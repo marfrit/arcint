@@ -211,7 +211,7 @@ By expected gain on decode, with the evidence each rests on:
    stacks, §2; our step cost unmeasured). The largest lever, and the reference implementation is MIT code in
    llama.cpp itself.
 2. **Window-sized SWA rings with position-indexed state**: up to ~+48 % *served* decode at 16k (estimate from the
-   `measured-here` bench/served pair); built as 0153, card figure owed; its position-indexed write is the
+   `measured-here` bench/served pair); built as 0153 and measured on the card (B60, q8_0 KV, after a 15,790-token prompt: 20.6 -> 30.5 t/s, `measured-here`, 2026-11-23); its position-indexed write is the
    rollback a drafter needs.
 3. **Decode-graph replay**: ceiling ~+25-30 % (estimate from `measured-here` launch costs); blocked on the driver.
 
