@@ -1,6 +1,6 @@
 # Admission tiers: "optimized for", "verified", "runs"
 
-Status: design note for 1.8.1, operator decision 2026-11-22. It is built after spill guard step 2 (a start that does
+Status: design note for 1.8.1, operator decision 2026-11-22; tier assignment decided 2026-11-23 (below). It is built after spill guard step 2 (a start that does
 not fit the card is refused from the load-time memory line, measured against the driver's card total, not OpenCL's).
 Nothing here is implemented yet.
 
@@ -75,17 +75,20 @@ The tiers are keyed like today's table: architecture plus geometry. One change m
 "optimized for" or "verified"; other sizes become "runs", with the Qwen dialect kept because the template carries
 the Qwen forms.
 
-| Model | Proposed tier | Evidence on the record (CHANGELOG) |
+Operator decision (2026-11-23): only measured sizes keep a tier; Qwen2-VL is verified; Gemma 4 E4B, Granite 4.2 8B and
+Mistral Small 24B (Cydonia) are "runs"; the "runs" defaults are as below.
+
+| Model | Tier | Evidence on the record (CHANGELOG) |
 |---|---|---|
 | Inkling 2 Mini | optimized for | the 1.8.0 gates |
 | Qwen3.8 27B (the agent, `qwen35` at its geometry) | optimized for | every release gate since 1.5 |
 | Qwen3.8 Flash-Next (`qwen4exp` at its geometry) | optimized for | every release gate since 1.5 |
 | The coder, iwolucion v4 (`qwen35moe` 35B-A3B) | verified | release A/Bs and acceptance 10/10 up to 1.7.0 |
 | Dory1.0-4B | verified | 11 of 11 checks, 1.6.2 and 1.7.0 |
-| Gemma 4 E4B | **operator's call**: verified or runs | KL and op gates with 0106/0107/0110 (1.6.1); never served by a unit |
-| Granite 4.2 8B | **operator's call** | prefill figures and 0 downgrades (1.6.1); no KL or acceptance recorded |
-| Mistral Small 24B (the writer, Cydonia) | **operator's call** | same text in both A/B arms (1.6.x gates); no KL recorded |
-| Qwen2-VL (`qwen2vl`, the VLM) | **operator's call** | the C1/C2 gate 9/9 (1.2.0); same text in the A/B arms |
+| Gemma 4 E4B | runs | KL and op gates with 0106/0107/0110 (1.6.1); never served by a unit |
+| Granite 4.2 8B | runs | prefill figures and 0 downgrades (1.6.1); no KL or acceptance recorded |
+| Mistral Small 24B (the writer, Cydonia) | runs | same text in both A/B arms (1.6.x gates); no KL recorded |
+| Qwen2-VL (`qwen2vl`, the VLM) | verified | the C1/C2 gate 9/9 (1.2.0); same text in the A/B arms |
 | Llama 2 7B | verified (`/v1/completions` only) | the KL arms of every ladder gate |
 | Qwen3-TTS (`--tts`) | verified (the speech routes) | B3/C4 (1.2.0) |
 
