@@ -13510,3 +13510,76 @@ existing shape applies the property rows per accepted line: 2 x 3 fixtures. Not 
 
 Same alignment class in the same kernel, not read by this rule and left on the roadmap backlog: the indices, the
 sinks, kpos / qpos, and the mask's `view_offs` (half, 16 per run, scalar per key today, so only `% 2` would apply).
+
+## 0233-opencl-kq-i8-arm-refusal.patch
+
+The int8 expert GEMM's refusal, named. A forced `GGML_OPENCL_KQ_MM_ID_I8` (`1` or `2`) that the gate turns away
+used to disappear into the fp16 path silently: no `DOWNGRADE`, no `TAKEN`, nothing. It now prints one
+`DOWNGRADE src=opencl op=MUL_MAT_ID type=… path=… reason=…` a key — 0222's rule, "a refusal under the knob is
+logged once a key, never silent" — which the base arm never got. The dispatch itself is unchanged: the fp16 path
+still runs wherever the conjunction fails.
+
+**The rule.** A pure host function in `kq_i8_ops.inc`, in the `#ifdef __cplusplus` block directly after
+`kq_i8_mode`, shared by the backend and the unit test:
+`kq_i8_arm_refusal(mode_wanted, short_batch, gemm_able, sg, kernels, type_i8, fmt_allowed, fmt_kernel, is_iq3s,
+ne00, ne01)` → one of `KQ_I8_ARM_{OK, NOT_ASKED, NO_GEMM, SG8, NO_KERNELS, FMT_LIST, FMT_KERNEL, SHAPE_NE00,
+SHAPE_NE01, SHORT_BATCH, TYPE}`, and two helpers: `kq_i8_arm_reason()` the `reason=` text and
+`kq_i8_arm_logged()` whether a verdict prints a line and counts one (a refusal does; `ok`, `not-asked` and
+`short-batch` do not). The order is the arm's own conjunction's:
+
+- `not-asked` — the switch is unset or 0 (`kq_i8_mode(env, 16, 1)` returns 0): no switch, nothing to say.
+- `short-batch` — `n_tok` under the GEMM's minimum (16; 64 for an expert cache's `.slots` / `.bank`): a decode
+  step or a verify. That batch is the matvec's designed route whatever the switch says; never printed, never
+  counted, exactly like the `auto` crossover.
+- `no-gemm` — a real refusal: no fp16 tile kernel for the type, or more than 512 experts.
+- `sg8` — a sub-group 8 device: the s8 DPAS is a 16-wide primitive.
+- `no-kernels` — the int8 program's kernels are missing.
+- `type` — the type has no int8 format (anything but IQ3_S / IQ4_NL, a Q4_K expert for one), tested before the
+  list so the line does not say a format was "left out".
+- `fmt-list` — the format is left out of `GGML_OPENCL_KQ_MM_ID_I8_FMT`.
+- `fmt-kernel` — no int8 kernel is built for the format.
+- `shape-ne00` — K or rows are ≤ 0, K is not a multiple of 256 (IQ3_S) or 32 (IQ4_NL).
+- `shape-ne01` — rows are not a multiple of 16 (the tile's conservative rule, as 0222 documents it for 64 pairs).
+
+**The `path=`.** What runs in the arm's place, the third helper's text: `matvec` (no GEMM), `i8-sg8`
+(sub-group 8's int8 arm), `id2` (the tokens-as-a kernel, the sub-group 16 default), `tile`.
+
+**The call site.** `ggml-opencl.cpp`, after `id2` is known: `i8_wanted` is the switch as asked
+(`kq_i8_mode(i8_env, 16, 1)`), `i8_short` the batch against the GEMM's minimum, `i8_gemm_able` the type's kernel
+and the 512-expert bound, and `i8_why` the gate's verdict; the line prints when `!i8 && kq_i8_arm_logged(i8_why)`.
+**The `auto` (`2`) crossover and the short batch are the two designed routes and print nothing**: an `auto`
+switch that declines by its crossover rule is `ok` there, and a decode step or a verify is the matvec's. A forced
+launch the gate turns away is a line.
+The served log gains no line for decode and verify batches: a unit that sets the switch sees a line only for a batch of GEMM size that the gate turns away.
+`kq_i8_mode`'s contract is
+unchanged (still 0 before the env is parsed on an SG-8 device or a missing kernel), and the log fires only when
+a switch is asked: with the env unset nothing prints, and the environment read stays a `static`.
+
+**Tests (CPU, `test-opencl-kq-i8`, `check_arm_refusal`, 27 rows, called after `check_dispatch`).**
+- the routes that print nothing: unset → not-asked, a forced decode step → short-batch, an `auto` verify →
+  short-batch, a short batch before every refusal → short-batch, and the short batch logged → 0;
+- the refusals: no tile kernel or 512 experts → no-gemm (logged), SG 8 → sg8, no kernels → no-kernels, a Q4_K
+  expert → type (its reason text `type`), the format left out → fmt-list, the format's kernel missing →
+  fmt-kernel;
+- the shapes: IQ3_S K 520 → shape-ne00, IQ4_NL K 520 → shape-ne00, 520 rows → shape-ne01, [256, 16] → ok;
+- the logging: ok and not-asked → 0, type and shape-ne01 → 1;
+- the paths: no GEMM → matvec (and it wins over ids8 / id2), sub-group 8 → i8-sg8, id2 → id2, else → tile;
+- the texts: `kq_i8_arm_reason` of short-batch, shape-ne01 and ok.
+
+**Runs (the recipe host, `measured-here`, the tree of the pin + 186 patches + 0233).**
+- A (red, the rows written before the rule): the target does not compile, `error: too many arguments to
+  function 'int kq_i8_arm_refusal(…)` and `'KQ_I8_ARM_SHORT_BATCH' was not declared in this scope` (and
+  `KQ_I8_ARM_TYPE`, `kq_i8_arm_logged`, `kq_i8_arm_path`), build rc 2.
+- B (green): `test-opencl-kq-i8: all OK`, rc 0, 0 `FAIL:` lines; the `ggml-opencl` target compiles rc 0, no
+  warning at the inserted lines.
+- D (mutation `-DCMAKE_CXX_FLAGS=-DKQ_I8_ARM_RED_SHORT_IS_NO_GEMM`, round 1's verdict): rc 1, exactly 4
+  `FAIL:` lines — the two short-batch rows, "a short batch comes before every refusal", "the short batch prints
+  no line".
+- E (mutation `-DCMAKE_CXX_FLAGS=-DKQ_I8_ARM_RED_NO_TYPE`, the type test out): rc 1, exactly 2 `FAIL:` lines,
+  the two Q4_K rows.
+- C (mutation `-DCMAKE_CXX_FLAGS=-DKQ_I8_ARM_RED_NO_SHAPE`, the shape rules out): rc 1, exactly 3 `FAIL:`
+  lines, the two 520-K shape-ne00 rows and the 520-row shape-ne01 row.
+- B2 (control): B's binary again, `all OK`, rc 0. No row was changed to fit.
+
+Owed: a card check of the served log (no new DOWNGRADE key on a decode or a verify under the switch), in a bundled card window. The rule and its rows are host-only.
+
