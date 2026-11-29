@@ -1202,7 +1202,7 @@ public:
                                          "(the flag is the DSpark drafter's)");
             // --llama-dflash-shortlist's value (dspark_shortlist_resolve): the flag's when given; absent, 512 for a
             // DSpark drafter and 0 (off) for a DFlash2 one — the drafter's kind is known only here. 512 on the card's
-            // measurement against DSpark off: +27.9 % at 32k and +15.8 % at 77k (the K512 card leg), 52.68 against
+            // measurement against DSpark off: +27.9 % at 32k and +15.8 % at 77k (the K512 card leg, the B60 at 165 W, width 3), 52.68 against
             // K = 256's 51.26 t/s at depth 0 (the K sweep). K = 256 met 0241's gate (+16.9 / +21.4 / +13.6 % at
             // d0 / 32k / 77k). The reference's coding profile serves 256; arcint defaults to 512 on that measurement
             const int shortlist = dspark_shortlist_resolve(cfg.llama_dflash_shortlist_given, cfg.llama_dflash_shortlist, dspark_);

@@ -773,7 +773,8 @@ service's production flags, Flash-Next's expert cache included
   line. One lane and named lanes are not affected. The answers stay right (every draft is verified); the cost is
   speed.
 - DSpark is measured on the Arc Pro B60 with Inkling 2 Mini only, at 165 W; its KL gate against the CPU base is
-  owed, and the fallback for a drafter the shortlist does not serve has not run on a card. `GGML_OPENCL_FA_DEC27`
+  owed, and the fallback for a drafter the shortlist does not serve has never executed anywhere (no drafter on
+  record is one the gate declines); only its rule is unit-tested. `GGML_OPENCL_FA_DEC27`
   is measured on the Arc Pro B60 only, on the dense 27B hybrid at q8_0 K / q4_0 V only.
 - **Inkling 2 Mini needs every layer on the card.** A partial offload (`-ngl` below the layer count) faulted in a
   test at `-ngl 12`: the depth-mix state store is written from every layer, and a CPU layer's copy into the card's

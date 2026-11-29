@@ -31,7 +31,7 @@
 - Version 1.8.4 (2026-11-29): NEW (opt-in) Inkling 2 Mini's DSpark drafter behind --llama-dflash-gguf, with
   --llama-dflash-kv, --llama-dflash-shortlist K (absent: 512 for DSpark) and its probe: decode +16.9 / +21.4 / +13.6 %
   at depth 0 / 32k / 77k (K 256) against DSpark off, B60 at 165 W. NEW (opt-in) GGML_OPENCL_FA_DEC27=1 for the dense
-  27B's verify at q8_0 K / q4_0 V: decode +29.5 % at 77k, +32.4 % at 131k. With no switch set: OpenCL takes F32 ARGMAX;
+  27B's verify at q8_0 K / q4_0 V: decode +16.4 % at 77k, +48.9 % at 131k (greedy pair, B60 at 165 W). With no switch set: OpenCL takes F32 ARGMAX;
   a partial write into a q8_0 / q4_0 tensor is refused and a range write into a split one performed (0230, 0231);
   test-backend-ops exits 1 on nothing tested and 77 on no device (0229, 0250). From 1.8.4 on, measured uncapped;
   earlier releases at 165 W (B60) / 220 W (B70).
@@ -333,8 +333,8 @@
 - GGML_OPENCL_FA_DEC27=1 (1.8.4, opt-in, off by default; patch 0227): the
   dense 27B hybrid's 4 to 8-row verify attention at q8_0 K / q4_0 V reads
   the cache in place from 8,192 keys on (2 forces it at every key count,
-  for tests). B60 at 165 W: decode +29.5 % at 77k, +32.4 % at 131k, level
-  at depth 0; KL inside the answer-level bar; B60 only.
+  for tests). B60 at 165 W, a greedy pair: decode 25.81 -> 30.05 t/s at 77k
+  (+16.4 %), 15.41 -> 22.94 at 131k (+48.9 %), level at depth 0; KL inside the answer-level bar; B60 only.
 - GGML_OPENCL_Q8_2D=1|2 (opt-in, off by default; patch 0220): dense Q8_0
   prompt products on the 2D-block GEMM, 1 fp16, 2 int8 (its KL price
   against 1 is in docs/switches.md).

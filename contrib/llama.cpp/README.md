@@ -13209,6 +13209,10 @@ work and costs a 2,304-float dequantization and a 9 KiB upload.
 ## 0241-dspark-shortlist.patch
 
 **Status: run on the card** (the Arc Pro B60 capped at 165 W, `measured-here`; the results below).
+**Limit (several lanes):** the graph's ids come back for the last ubatch of a draft decode only. Lanes in a
+non-unified draft context (no `--lane-ctx`) can be split into several ubatches, and a lane in an earlier one then
+gets no ids and drafts nothing that step (the default does not fall back for it: only a decode where no lane got
+ids is a declined drafter). One lane, and named lanes with a unified cache, are one ubatch.
 `llama_set_dspark_shortlist(ctx, K)`, arcint's `--llama-dflash-shortlist K` (0-1024; at 0241 opt-in, 0 the default,
 the full chain node for node). arcint's default became 512 later: an absent flag is the DSpark drafter's 512, `0` is
 the explicit off, a DFlash2 drafter stays off. This section's gate was met at K = 256 (below); the 512 rests on the

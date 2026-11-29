@@ -77,8 +77,8 @@ compared with a number of the other.
   the Arc Pro B60, uncapped, mean KL and top-1 agreement against the CPU base (`measured-here`): at 2k -0.000134
   nats / -0.05 pt, at 32k +0.000171 nats / +0.15 pt. What it buys is +2.0 % on the 4,096-token prompt pass,
   1,255.3 against 1,230.1 t/s: that pair is 1.8.3's measurement at 165 W (the 0220 entry below), not measured
-  again. `=2` is the default in the Inkling unit after the agent check; that is the unit's environment (the
-  operator's), not the code's default. The same row is in `docs/switches.md`.
+  again. The operator decided that `=2` becomes the Inkling unit's setting once its agent check passes; that is
+  the unit's environment (the operator's), not the code's default. The same row is in `docs/switches.md`.
 - **The depth-mix check's red band, closed.** 1.8.3's test requires the norm-weight red to land in a fixed NMSE
   band. On the card the per-row NMSE is 1.649, the CPU model's own value, with 36 of 36 rows in the band
   (`measured-here`, Arc Pro B60); the 0.622 read earlier was `test-backend-ops`' own NMSE, a different quantity,
@@ -181,7 +181,7 @@ compared with a number of the other.
   - **The full chain returns ids too** (patch 0243b; `--llama-dflash-shortlist 0`): the drafts are an in-graph
     ARGMAX instead of the host's pick over the block's logits (8 rows of the vocabulary copied a propose before).
     On the card (`measured-here`, the Arc Pro B60, six greedy prompts at 128 and 512 tokens against shortlist 512):
-    the ids path reached with no fallback warning, its accept 47.7-82.2 % a prompt against the shortlist's
+    the ids path reached with no fallback warning, its accept (the 512-token battery) 47.7-82.2 % a prompt against the shortlist's
     48.1-75.0 %. Owed: accepted / rejected counts equal to the logits path's, and any speed gain.
   - **The shortlist gathers each step's fold rows** (patch 0246): one GET_ROWS a step for the fold and one for the
     bias in place of one gather for the block and a copy of every step's strided slice. The arithmetic is unchanged,
@@ -238,7 +238,7 @@ compared with a number of the other.
 - **Tests only**: 0224's TAKEN-line cell covers 0223 / 0225's split state; the handler-level `InputError`
   refusals are pinned (chat and Responses, the 400 bodies); `CHECK_EQ`'s copy rule has a witness; a stub build
   compiles the 0209 case and names its skip.
-- Credits: 18 of the 20 code and test commits since 1.8.3 were implemented by meseeks (a private
+- Credits: 18 of the 20 commits since 1.8.3 (code, tests and one docs commit) were implemented by meseeks (a private
   DeepSeek-V4.1-Flash quant, run locally), briefed and reviewed by Claude; the commits carry the line.
 
 ## 1.8.3 — 2026-11-27
