@@ -1,0 +1,613 @@
+diff --git a/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc b/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc
+index 047e3b1..9b9e667 100644
+--- a/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc
++++ b/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc
+@@ -156,6 +156,12 @@ static inline int kq_idg_col(int i, int t, int ne11) { return i + t * ne11; }
+ static inline int kq_idg_col(int i, int t, int ne11) { return (i % ne11) + t * ne11; }
+ #endif
+ 
++// 0264 (stub): the 2D-block expert GEMM's route-packed activation; the bodies are the implementer's
++static inline int kq_id2d_col(int p, int n_used, int ne11) { (void) p; (void) n_used; (void) ne11; return -1; }
++static inline int kq_id2d_xq(int s, int k, int ne00) { (void) s; (void) k; (void) ne00; return -1; }
++static inline int kq_id2d_xd(int s, int kb, int tp) { (void) s; (void) kb; (void) tp; return -1; }
++static inline int kq_id2d_groups(int count) { (void) count; return -1; }
++
+ // ---- host-only: the dispatch rule, the format list and the launch sizing ----
+ // Nothing below is called by the kernels: it is the backend's and the test's
+ // decision text. It sits behind #ifdef __cplusplus so the OpenCL program never
+@@ -392,6 +398,28 @@ static inline int kq_idg_refusal(int asked, int min_rows, int built, int sg, int
+     return KQ_IDG_OK;
+ }
+ 
++// 0264 (stub): the 2D-block expert GEMM's switch, gate, fallback name and plan; the bodies are the implementer's
++enum { KQ_ID2D_OK = 0, KQ_ID2D_NOT_ASKED, KQ_ID2D_SHORT, KQ_ID2D_SG, KQ_ID2D_NOT_I8, KQ_ID2D_NOT_BUILT,
++       KQ_ID2D_CACHE, KQ_ID2D_TYPE, KQ_ID2D_SHAPE, KQ_ID2D_LIMIT, KQ_ID2D_ALIGN };
++struct kq_id2d_plan_t { int tile; long n_pairs; long max_tiles; long tp; long xq_bytes; long xd_count; };
++static inline const char * kq_id2d_reason(int r) { (void) r; return ""; }
++static inline int kq_id2d_wanted(const char * env) { (void) env; return 0; }
++static inline int kq_id2d_logged(int r) { (void) r; return 0; }
++static inline const char * kq_id2d_path(int i8_arm, int wide, int tile, const char * other) {
++    (void) i8_arm; (void) wide; (void) tile; (void) other; return "";
++}
++static inline int kq_id2d_refusal(int asked, int short_batch, int sg, int i8_arm, int built, int cache_src,
++                                  int type_ok, int align_ok, long ne00, long ne01, long n_expert, long n_used,
++                                  long ne11, long n_tok) {
++    (void) asked; (void) short_batch; (void) sg; (void) i8_arm; (void) built; (void) cache_src; (void) type_ok;
++    (void) align_ok; (void) ne00; (void) ne01; (void) n_expert; (void) n_used; (void) ne11; (void) n_tok;
++    return KQ_ID2D_NOT_ASKED;
++}
++static inline kq_id2d_plan_t kq_id2d_plan(long ne00, long n_expert, long n_used, long n_tok) {
++    (void) ne00; (void) n_expert; (void) n_used; (void) n_tok;
++    return kq_id2d_plan_t{ 0, 0, 0, 0, 0, 0 };
++}
++
+ // The group's mean routed pairs (rows) per expert. n_expert is the matrix's
+ // expert count; min(n_expert, n_pairs) is the upper bound of the experts a
+ // call touches, so the mean is never understated (Strata reads the real cnt
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 8f40741..726473c 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -203,7 +203,9 @@ if (GGML_OPENCL AND NOT GGML_BACKEND_DL)
+         KQ_I8_WIDE_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/kernels/mul_mm_kq_i8_wide.cl"
+         KQ_I8_WIDE_ASSEMBLED_PATH="${CMAKE_CURRENT_BINARY_DIR}/kq_i8_wide_assembled.cl"
+         KQ_I8_F16_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/kernels/mul_mm_kq_f16.cl"
+-        KQ_I8_ASSEMBLED_PATH="${CMAKE_CURRENT_BINARY_DIR}/kq_i8_assembled.cl")
++        KQ_I8_ASSEMBLED_PATH="${CMAKE_CURRENT_BINARY_DIR}/kq_i8_assembled.cl"
++        KQ_I8_OPENCL_SRC_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp"
++        KQ_I8_ID2D_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/kernels/mul_mm_id_i8_2d.cl")
+     add_test(NAME test-opencl-kq-i8 COMMAND $<TARGET_FILE:test-opencl-kq-i8>)
+ endif()
+ 
+diff --git a/tests/test-opencl-kq-i8.cpp b/tests/test-opencl-kq-i8.cpp
+index 8c437c0..edddf6e 100644
+--- a/tests/test-opencl-kq-i8.cpp
++++ b/tests/test-opencl-kq-i8.cpp
+@@ -958,6 +958,536 @@ static void check_xt64_text(void) {
+     CHECK(cl.find("if (slot >= te.y + te.z) continue;") != std::string::npos, "opencl-wide64: the store stops at the real count");
+ }
+ 
++// ---- 0264 T-G: the 2D-block expert GEMM's gate, fed the served prompt shapes ----
++// The gate is kq_id2d_refusal in kq_i8_ops.inc's host-only block: the function the dispatch calls directly after
++// the 0222 block of ggml_cl_mul_mat_id_kq and after the 64-pair gate of ggml_cl_mul_mat_id_q8_0_prompt. No GPU
++// here: a PATH test of the rule and a RULE test of the dispatch -- the CPU backend never runs the OpenCL
++// dispatch. B.5 checks the call sites' text and B.4 is the card check (its TAKEN line proves the launch).
++//
++// The shapes come from the served unit's 1,024-token prompt graph exports:
++//   contrib/refkernels/trellis-fa/fixtures/inkling-q8kv-ub1024.txt, MUL_MAT_ID lines 123-126 (the same four
++//   at 512 and 2,048 rows: lines 123-126 of inkling-q8kv-ub512.txt / inkling-q8kv-ub2048.txt)
++// In each group of four the order is Q8_0 down (ffn_moe_down-20), Q8_0 gate/up (ffn_moe_gate_up-20), IQ4_NL
++// down (ffn_moe_down-0), IQ4_NL gate/up (ffn_moe_gate_up-0). From a line: src0 is the expert matrix
++// [ne00, ne01, n_expert] (Q8_0 type 8, IQ4_NL type 20), src1 the activations [K, ne11, T] -- ne11 8 for down,
++// 1 for the broadcast gate/up -- and src2 the ids view [n_used, T] with nb1 512, so n_used 8. The last field
++// is the tensor's name, not a number. Down's K is 1,152 = 4.5 x 256: K is a multiple of 32, not the dense
++// gate's 256, and the two down rows are the checks that catch a copied 256 rule (RED 1).
++static void check_id2d_gate(void) {
++    struct shape { const char * what; long ne00, ne01, n_expert, ne11; int n_used; };
++    const shape served[] = {
++        { "q8_0 ffn_moe_down-20",     1152, 2304, 128, 8, 8 },   // line 123
++        { "q8_0 ffn_moe_gate_up-20",  2304, 2304, 128, 1, 8 },   // line 124
++        { "iq4_nl ffn_moe_down-0",    1152, 2304, 128, 8, 8 },   // line 125
++        { "iq4_nl ffn_moe_gate_up-0", 2304, 2304, 128, 1, 8 },   // line 126
++    };
++    // one launch's arguments: the accepted values, then the ones a check bends
++    struct args {
++        int asked, short_batch, sg, i8_arm, built, cache_src, type_ok, align_ok;
++        long ne00, ne01, n_expert, ne11, n_tok;
++        int n_used;
++    };
++    auto base = [](const shape & s, long n_tok) {
++        return args{ 1, 0, 16, 1, 1, 0, 1, 1, s.ne00, s.ne01, s.n_expert, s.ne11, n_tok, s.n_used };
++    };
++    auto ask = [](const args & a) {
++        return kq_id2d_refusal(a.asked, a.short_batch, a.sg, a.i8_arm, a.built, a.cache_src, a.type_ok, a.align_ok,
++                               a.ne00, a.ne01, a.n_expert, a.n_used, a.ne11, a.n_tok);
++    };
++    char msg[240];
++
++    // G1: the switch, only the exact text "1"
++    CHECK(kq_id2d_wanted(nullptr) == 0, "id2d gate: switch: unset -> 0");
++    CHECK(kq_id2d_wanted("") == 0, "id2d gate: switch: empty -> 0");
++    CHECK(kq_id2d_wanted("0") == 0, "id2d gate: switch: =0 -> 0");
++    CHECK(kq_id2d_wanted("2") == 0, "id2d gate: switch: =2 -> 0");
++    CHECK(kq_id2d_wanted("on") == 0, "id2d gate: switch: on -> 0");
++    CHECK(kq_id2d_wanted("11") == 0, "id2d gate: switch: =11 -> 0");
++    CHECK(kq_id2d_wanted("1 ") == 0, "id2d gate: switch: `1 ` -> 0");
++    CHECK(kq_id2d_wanted("1") == 1, "id2d gate: switch: =1 -> 1");
++
++    for (const shape & s : served) {
++        // G2: the export line at the three fixture row counts and the arm's tails
++        for (long n_tok : { 1024L, 512L, 2048L, 16L, 17L, 1000L }) {
++            std::snprintf(msg, sizeof(msg), "id2d gate: %s at %ld tokens -> ok", s.what, n_tok);
++            CHECK(ask(base(s, n_tok)) == KQ_ID2D_OK, msg);
++        }
++        // G3: one refusal a check, the rest the export line's
++        args a = base(s, 1024); a.asked = 0;
++        std::snprintf(msg, sizeof(msg), "id2d gate: %s, the switch off -> not-asked", s.what);
++        CHECK(ask(a) == KQ_ID2D_NOT_ASKED, msg);
++        a = base(s, 1024); a.short_batch = 1;
++        std::snprintf(msg, sizeof(msg), "id2d gate: %s, a decode step -> short-batch", s.what);
++        CHECK(ask(a) == KQ_ID2D_SHORT, msg);
++        a = base(s, 1024); a.sg = 8;
++        std::snprintf(msg, sizeof(msg), "id2d gate: %s, a sub-group 8 device -> sg8", s.what);
++        CHECK(ask(a) == KQ_ID2D_SG, msg);
++        a = base(s, 1024); a.i8_arm = 0;
++        std::snprintf(msg, sizeof(msg), "id2d gate: %s, a launch off the int8 arm -> not-i8", s.what);
++        CHECK(ask(a) == KQ_ID2D_NOT_I8, msg);
++        a = base(s, 1024); a.built = 0;
++        std::snprintf(msg, sizeof(msg), "id2d gate: %s, the program not built -> not-built", s.what);
++        CHECK(ask(a) == KQ_ID2D_NOT_BUILT, msg);
++        a = base(s, 1024); a.cache_src = 1;
++        std::snprintf(msg, sizeof(msg), "id2d gate: %s, an expert cache's slots / bank -> expert-cache", s.what);
++        CHECK(ask(a) == KQ_ID2D_CACHE, msg);
++        a = base(s, 1024); a.type_ok = 0;
++        std::snprintf(msg, sizeof(msg), "id2d gate: %s, a type the arm has no kernel for -> type", s.what);
++        CHECK(ask(a) == KQ_ID2D_TYPE, msg);
++        a = base(s, 1024); a.align_ok = 0;
++        std::snprintf(msg, sizeof(msg), "id2d gate: %s, weight planes not 64-byte aligned -> align", s.what);
++        CHECK(ask(a) == KQ_ID2D_ALIGN, msg);
++
++        // G4: the order of the tests, the first that holds is the verdict
++        const long limit = s.ne00 == 2304 ? 116509L : 233017L;   // ne00 * 8 * n_tok >= 2^31
++        a = base(s, 1024); a.asked = 0; a.short_batch = 1; a.sg = 8; a.i8_arm = 0; a.built = 0; a.cache_src = 1;
++        a.type_ok = 0; a.align_ok = 0; a.ne00 = s.ne00 - 2; a.n_expert = 513;
++        std::snprintf(msg, sizeof(msg), "id2d gate: %s, the switch off comes before every refusal", s.what);
++        CHECK(ask(a) == KQ_ID2D_NOT_ASKED, msg);
++        a = base(s, 1024); a.short_batch = 1; a.sg = 8; a.i8_arm = 0; a.built = 0; a.cache_src = 1;
++        std::snprintf(msg, sizeof(msg), "id2d gate: %s, short-batch comes before sg8 and not-built", s.what);
++        CHECK(ask(a) == KQ_ID2D_SHORT, msg);
++        a = base(s, 1024); a.sg = 8; a.i8_arm = 0; a.built = 0;
++        std::snprintf(msg, sizeof(msg), "id2d gate: %s, sg8 comes before not-i8 and not-built", s.what);
++        CHECK(ask(a) == KQ_ID2D_SG, msg);
++        a = base(s, 1024); a.i8_arm = 0; a.built = 0; a.cache_src = 1;
++        std::snprintf(msg, sizeof(msg), "id2d gate: %s, not-i8 comes before not-built", s.what);
++        CHECK(ask(a) == KQ_ID2D_NOT_I8, msg);
++        a = base(s, 1024); a.built = 0; a.cache_src = 1; a.type_ok = 0;
++        std::snprintf(msg, sizeof(msg), "id2d gate: %s, not-built comes before expert-cache", s.what);
++        CHECK(ask(a) == KQ_ID2D_NOT_BUILT, msg);
++        a = base(s, 1024); a.cache_src = 1; a.type_ok = 0; a.ne00 = s.ne00 - 2;
++        std::snprintf(msg, sizeof(msg), "id2d gate: %s, expert-cache comes before type", s.what);
++        CHECK(ask(a) == KQ_ID2D_CACHE, msg);
++        a = base(s, 1024); a.type_ok = 0; a.ne00 = s.ne00 - 2;
++        std::snprintf(msg, sizeof(msg), "id2d gate: %s, type comes before shape", s.what);
++        CHECK(ask(a) == KQ_ID2D_TYPE, msg);
++        a = base(s, 1024); a.ne00 = s.ne00 - 2; a.align_ok = 0;
++        std::snprintf(msg, sizeof(msg), "id2d gate: %s, shape comes before align", s.what);
++        CHECK(ask(a) == KQ_ID2D_SHAPE, msg);
++        a = base(s, limit); a.align_ok = 0;
++        std::snprintf(msg, sizeof(msg), "id2d gate: %s at the %ld-token limit, align 0 -> limit", s.what, limit);
++        CHECK(ask(a) == KQ_ID2D_LIMIT, msg);
++
++        // G5: shape, one field bent a check, the rest the export line's
++        a = base(s, 1024); a.ne00 = s.ne00 - 2;
++        std::snprintf(msg, sizeof(msg), "id2d gate: %s, ne00 %ld is not a multiple of 32 -> shape", s.what, s.ne00 - 2);
++        CHECK(ask(a) == KQ_ID2D_SHAPE, msg);
++        a = base(s, 1024); a.ne01 = 2306;
++        std::snprintf(msg, sizeof(msg), "id2d gate: %s, 2306 rows are not a multiple of 16 -> shape", s.what);
++        CHECK(ask(a) == KQ_ID2D_SHAPE, msg);
++        a = base(s, 1024); a.ne01 = 0;
++        std::snprintf(msg, sizeof(msg), "id2d gate: %s, 0 rows -> shape", s.what);
++        CHECK(ask(a) == KQ_ID2D_SHAPE, msg);
++        a = base(s, 1024); a.ne11 = 4;
++        std::snprintf(msg, sizeof(msg), "id2d gate: %s, ne11 4 is neither 1 nor n_used -> shape", s.what);
++        CHECK(ask(a) == KQ_ID2D_SHAPE, msg);
++        a = base(s, 1024); a.n_used = 17; a.ne11 = 17;
++        std::snprintf(msg, sizeof(msg), "id2d gate: %s, 17 slots -> shape", s.what);
++        CHECK(ask(a) == KQ_ID2D_SHAPE, msg);
++        a = base(s, 1024); a.n_expert = 513;
++        std::snprintf(msg, sizeof(msg), "id2d gate: %s, 513 experts -> shape", s.what);
++        CHECK(ask(a) == KQ_ID2D_SHAPE, msg);
++        a = base(s, 1024); a.n_expert = 4;
++        std::snprintf(msg, sizeof(msg), "id2d gate: %s, 4 experts with 8 slots -> shape", s.what);
++        CHECK(ask(a) == KQ_ID2D_SHAPE, msg);
++        a = base(s, 1024); a.n_tok = 15;
++        std::snprintf(msg, sizeof(msg), "id2d gate: %s, 15 tokens -> shape (under the GEMM's minimum)", s.what);
++        CHECK(ask(a) == KQ_ID2D_SHAPE, msg);
++        // the bounds' other side: 512 experts, 16 slots, 16 tokens are inside it
++        a = base(s, 16); a.n_expert = 512; a.n_used = 16; a.ne11 = 16;
++        std::snprintf(msg, sizeof(msg), "id2d gate: %s, 512 experts and 16 slots at 16 tokens -> ok", s.what);
++        CHECK(ask(a) == KQ_ID2D_OK, msg);
++
++        // G6: the limits, the 2D block surfaces and the host's int sizes
++        a = base(s, limit);
++        std::snprintf(msg, sizeof(msg), "id2d gate: %s at the %ld-token limit -> limit", s.what, limit);
++        CHECK(ask(a) == KQ_ID2D_LIMIT, msg);
++        a = base(s, limit - 1);
++        std::snprintf(msg, sizeof(msg), "id2d gate: %s one token below the limit -> ok", s.what);
++        CHECK(ask(a) == KQ_ID2D_OK, msg);
++    }
++    CHECK(ask(args{ 1, 0, 16, 1, 1, 0, 1, 1, 32, 16, 128, 8, 2097152, 8 }) == KQ_ID2D_LIMIT,
++          "id2d gate: ne00 32, 16 rows, 128 experts at 2,097,152 tokens -> limit (n_used * n_tok)");
++    CHECK(ask(args{ 1, 0, 16, 1, 1, 0, 1, 1, 1152, 32768, 512, 8, 1024, 8 }) == KQ_ID2D_LIMIT,
++          "id2d gate: 512 experts x 32,768 rows -> limit (n_expert * ne01)");
++    CHECK(ask(args{ 1, 0, 16, 1, 1, 0, 1, 1, 1152, 32752, 512, 8, 1024, 8 }) == KQ_ID2D_OK,
++          "id2d gate: 512 experts x 32,752 rows -> ok (one below the block surface)");
++
++    // G7: Flash-Next's down line, the shape check_xt64's table carries as "flash-next down"
++    CHECK(ask(args{ 1, 0, 16, 1, 1, 1, 1, 1, 640, 2560, 512, 10, 1024, 10 }) == KQ_ID2D_CACHE,
++          "id2d gate: flash-next down [640,2560,512] with the expert cache -> expert-cache");
++    CHECK(ask(args{ 1, 0, 16, 1, 1, 0, 1, 1, 640, 2560, 512, 10, 1024, 10 }) == KQ_ID2D_OK,
++          "id2d gate: flash-next down [640,2560,512] without a cache -> ok");
++
++    // G8: the DOWNGRADE line's reason=, the verdicts of the enum's order
++    struct txt { int r; const char * why; };
++    const txt reasons[] = {
++        { KQ_ID2D_OK, "ok" }, { KQ_ID2D_NOT_ASKED, "not-asked" }, { KQ_ID2D_SHORT, "short-batch" },
++        { KQ_ID2D_SG, "sg8" }, { KQ_ID2D_NOT_I8, "not-i8" }, { KQ_ID2D_NOT_BUILT, "not-built" },
++        { KQ_ID2D_CACHE, "expert-cache" }, { KQ_ID2D_TYPE, "type" }, { KQ_ID2D_SHAPE, "shape" },
++        { KQ_ID2D_LIMIT, "limit" }, { KQ_ID2D_ALIGN, "align" },
++    };
++    for (const txt & x : reasons) {
++        std::snprintf(msg, sizeof(msg), "id2d gate: the reason text of verdict %d is %s", x.r, x.why);
++        CHECK(std::strcmp(kq_id2d_reason(x.r), x.why) == 0, msg);
++    }
++    CHECK(std::strcmp(kq_id2d_reason(99), "unknown") == 0, "id2d gate: a verdict outside the enum is unknown");
++
++    // G9: which verdicts print and count a line: ok, not-asked and the short batch are the designed routes
++    struct log { int r; int want; };
++    const log logs[] = {
++        { KQ_ID2D_OK, 0 }, { KQ_ID2D_NOT_ASKED, 0 }, { KQ_ID2D_SHORT, 0 }, { KQ_ID2D_SG, 1 },
++        { KQ_ID2D_NOT_I8, 1 }, { KQ_ID2D_NOT_BUILT, 1 }, { KQ_ID2D_CACHE, 1 }, { KQ_ID2D_TYPE, 1 },
++        { KQ_ID2D_SHAPE, 1 }, { KQ_ID2D_LIMIT, 1 }, { KQ_ID2D_ALIGN, 1 },
++    };
++    for (const log & x : logs) {
++        std::snprintf(msg, sizeof(msg), "id2d gate: logged(%d) is %d", x.r, x.want);
++        CHECK(kq_id2d_logged(x.r) == x.want, msg);
++    }
++
++    // G10: the path= name of what runs in the arm's place
++    CHECK(std::strcmp(kq_id2d_path(1, 1, 64, "tile"), "xt64") == 0, "id2d gate: path, the wide tile at 64 pairs -> xt64");
++    CHECK(std::strcmp(kq_id2d_path(1, 1, 32, "tile"), "wide") == 0, "id2d gate: path, the wide tile at 32 pairs -> wide");
++    CHECK(std::strcmp(kq_id2d_path(1, 0, 32, "tile"), "i8") == 0, "id2d gate: path, the narrow int8 tile -> i8");
++    CHECK(std::strcmp(kq_id2d_path(1, 0, 64, "tile"), "i8") == 0, "id2d gate: path, no wide tile, tile 64 -> i8");
++    CHECK(std::strcmp(kq_id2d_path(0, 1, 64, "matvec"), "matvec") == 0, "id2d gate: path, off the int8 arm -> the caller's text");
++    CHECK(std::strcmp(kq_id2d_path(0, 0, 32, "tile"), "tile") == 0, "id2d gate: path, off the int8 arm -> the caller's tile");
++}
++
++// ---- 0264 T-P: the plan the dispatch sizes its pack buffers, its scale pitch and its route with ----
++// kq_id2d_plan in kq_i8_ops.inc's host-only block: the function the dispatch sizes its pack buffers (xq_bytes),
++// its scale pitch (tp) and its route (max_tiles) with. A path test of the rule, a rule test of the dispatch
++// (the CPU backend never runs the OpenCL dispatch; B.5 checks the call sites' text and B.4 is the card check).
++// The figures are literals, never computed by calling the product.
++static void check_id2d_plan(void) {
++    struct plan_row { long n_tok, n_pairs, max_tiles, tp, xq1152, xq2304, xd1152, xd2304; };
++    const plan_row rows[] = {
++        // n_tok, n_pairs = 8 x n_tok, max_tiles = ceil(n_pairs / 32) + min(128, n_pairs),
++        // tp = ceil((n_pairs + 62) / 32) * 32 (the pitch covers n_pairs + 31 scales, a multiple of 32),
++        // xq_bytes = n_pairs x K, xd_count = (K / 32) x tp
++        { 1024, 8192,  384, 8224,  9437184, 18874368, 296064, 592128 },   // 128 experts x 8 slots, 1,024 tokens
++        { 512,  4096,  256, 4128,  4718592, 9437184,  148608, 297216 },   // the 512-token fixture
++        { 2048, 16384, 640, 16416, 18874368, 37748736, 590976, 1181952 }, // the 2,048-token fixture
++        { 16,   128,   132, 160,   147456,  294912,   5760,   11520 },    // the GEMM's minimum
++        { 17,   136,   133, 192,   156672,  313344,   6912,   13824 },    // one pair past 16
++    };
++    char msg[220];
++    for (long K : { 1152L, 2304L }) {
++        for (const plan_row & p : rows) {
++            const kq_id2d_plan_t plan = kq_id2d_plan(K, 128, 8, p.n_tok);
++            std::snprintf(msg, sizeof(msg), "id2d plan: K %ld at %ld tokens: tile %d", K, p.n_tok, plan.tile);
++            CHECK(plan.tile == 32, msg);
++            std::snprintf(msg, sizeof(msg), "id2d plan: K %ld at %ld tokens: n_pairs %ld", K, p.n_tok, plan.n_pairs);
++            CHECK(plan.n_pairs == p.n_pairs, msg);
++            std::snprintf(msg, sizeof(msg), "id2d plan: K %ld at %ld tokens: max_tiles %ld", K, p.n_tok, plan.max_tiles);
++            CHECK(plan.max_tiles == p.max_tiles, msg);
++            std::snprintf(msg, sizeof(msg), "id2d plan: K %ld at %ld tokens: tp %ld", K, p.n_tok, plan.tp);
++            CHECK(plan.tp == p.tp, msg);
++            std::snprintf(msg, sizeof(msg), "id2d plan: K %ld at %ld tokens: xq_bytes %ld", K, p.n_tok, plan.xq_bytes);
++            CHECK(plan.xq_bytes == (K == 1152 ? p.xq1152 : p.xq2304), msg);
++            std::snprintf(msg, sizeof(msg), "id2d plan: K %ld at %ld tokens: xd_count %ld", K, p.n_tok, plan.xd_count);
++            CHECK(plan.xd_count == (K == 1152 ? p.xd1152 : p.xd2304), msg);
++        }
++    }
++}
++
++// ---- 0264 T-A: the route-packed activation's addressing (the shared part) ----
++// kq_id2d_col / kq_id2d_xq / kq_id2d_xd / kq_id2d_groups sit in the SHARED part of kq_i8_ops.inc (the part an
++// OpenCL program sees). The id2d program will get that file prepended (as the grouped matvec's program does),
++// so from then on one text serves this host test and the kernels: a path test. At this commit no kernel
++// includes these functions: a rule test of the shared text until the id2d program's prepend (B.5's S4 checks
++// it).
++//
++// The ids buffer has the EXPORT's layout: an int32 parent of 128 columns a token, the 8 used ids in columns
++// 0..7, read as the dispatch reads the view, at byte t * 512 + 4 * i (the ids line's nb `4 512`).
++// The route is a MODEL of kernel_moe_route_tiles' contract (kernels/mul_mm_kq_f16.cl:2173-2204), not the
++// kernel: the card cases of 0265 (B.4) run the kernel. The contract: pairs[] holds every pair p = t * 8 + i
++// once, grouped by expert ascending; the order INSIDE an expert is not defined (the kernel fills it with
++// atomics); the tiles are (expert, first, count) with count <= 32, an expert's tiles consecutive.
++struct id2d_tile { int expert, first, count; };
++
++static void id2d_route_model(const std::vector<int32_t> & ids, int n_cols, int n_tok, int n_used, int n_expert,
++                             bool desc, std::vector<int> & pairs, std::vector<id2d_tile> & tiles) {
++    std::vector<std::vector<int>> by((size_t) n_expert);
++    for (int t = 0; t < n_tok; ++t) {
++        for (int i = 0; i < n_used; ++i) {
++            const int e = ids[(size_t) t * n_cols + i];
++            if (e < 0) continue;                                   // an expert cache's other branch: no tile
++            by[e < n_expert ? e : n_expert - 1].push_back(t * n_used + i);   // the kernel's min(r, n_expert - 1)
++        }
++    }
++    pairs.clear();
++    tiles.clear();
++    for (int e = 0; e < n_expert; ++e) {
++        std::vector<int> & v = by[e];
++        if (desc) std::sort(v.rbegin(), v.rend());
++        else      std::sort(v.begin(), v.end());
++        const int base = (int) pairs.size();
++        pairs.insert(pairs.end(), v.begin(), v.end());
++        for (int s0 = 0; s0 < (int) v.size(); s0 += 32) {
++            tiles.push_back(id2d_tile{ e, base + s0, (int) std::min(32, (int) v.size() - s0) });
++        }
++    }
++}
++
++// a served launch's per-expert counts laid out by tests/test-backend-ops.cpp's rule (:6552-6573): the run-length
++// list L (expert e repeated cnt[e] times, e ascending), ids[t][i] = L[i * n + t]
++static void id2d_ids_replay(std::vector<int32_t> & ids, const int cnt[128], int n_tok) {
++    std::vector<int> list;
++    for (int e = 0; e < 128; ++e) for (int c = 0; c < cnt[e]; ++c) list.push_back(e);
++    ids.assign((size_t) 128 * n_tok, 0);
++    for (int t = 0; t < n_tok; ++t) {
++        for (int i = 0; i < 8; ++i) ids[(size_t) t * 128 + i] = list[(size_t) i * n_tok + t];
++    }
++}
++
++static void check_id2d_pack(void) {
++    // the three served launch count rows, copied from tests/test-backend-ops.cpp:6528-6530 (p5_replay rows
++    // 3 / 4 / 5), number for number
++    static const int cnt_a[128] = {
++        0, 83, 685, 0, 4, 0, 0, 122, 78, 0, 296, 25, 0, 0, 7, 0,
++        15, 0, 232, 0, 438, 82, 48, 0, 0, 4, 21, 151, 3, 2, 28, 20,
++        12, 28, 0, 71, 99, 0, 128, 131, 142, 1, 2, 4, 0, 0, 0, 0,
++        221, 0, 1, 109, 10, 6, 49, 4, 6, 0, 6, 36, 0, 3, 13, 0,
++        603, 2, 287, 129, 11, 148, 35, 0, 1, 553, 268, 0, 5, 202, 58, 193,
++        63, 138, 66, 1, 4, 17, 1, 85, 12, 275, 28, 63, 8, 20, 186, 44,
++        0, 1, 91, 30, 331, 3, 181, 8, 0, 131, 0, 26, 0, 49, 0, 5,
++        1, 2, 22, 20, 0, 23, 3, 144, 1, 1, 88, 81, 0, 13, 0, 5,
++    };
++    static const int cnt_b[128] = {
++        0, 61, 514, 0, 8, 0, 0, 179, 68, 0, 389, 41, 2, 0, 7, 0,
++        13, 0, 128, 4, 549, 65, 6, 4, 0, 3, 22, 173, 3, 2, 23, 20,
++        2, 0, 2, 44, 100, 1, 117, 126, 260, 11, 15, 15, 0, 0, 0, 0,
++        167, 2, 2, 171, 39, 12, 71, 9, 1, 1, 16, 33, 5, 11, 12, 0,
++        551, 5, 341, 59, 24, 39, 39, 0, 2, 538, 244, 30, 55, 211, 35, 146,
++        68, 124, 62, 7, 3, 16, 3, 152, 39, 348, 6, 28, 9, 24, 88, 28,
++        0, 0, 96, 23, 358, 2, 273, 3, 0, 122, 0, 21, 0, 45, 3, 4,
++        0, 3, 27, 20, 0, 52, 3, 120, 2, 1, 83, 30, 2, 43, 0, 3,
++    };
++    static const int cnt_c[128] = {
++        1, 67, 104, 280, 15, 2, 1, 2, 200, 8, 402, 0, 245, 263, 0, 97,
++        0, 44, 46, 118, 0, 316, 54, 12, 23, 40, 69, 7, 111, 13, 72, 5,
++        189, 0, 3, 4, 11, 0, 26, 189, 0, 15, 22, 4, 0, 5, 91, 1,
++        86, 3, 1, 97, 40, 0, 432, 27, 0, 204, 13, 25, 0, 2, 77, 63,
++        68, 28, 15, 219, 0, 3, 3, 3, 256, 3, 8, 159, 0, 29, 7, 10,
++        0, 157, 13, 5, 57, 25, 601, 14, 76, 100, 1, 0, 3, 97, 36, 4,
++        64, 41, 15, 0, 3, 21, 83, 80, 0, 13, 22, 122, 1, 7, 8, 18,
++        278, 39, 71, 7, 26, 47, 53, 28, 163, 2, 87, 244, 24, 12, 0, 366,
++    };
++    // the literals a routing must reproduce: tiles of 32 pairs, experts touched, the largest expert, the pairs
++    // and the sum of the 8-pair groups over the tiles. The served rows are the launches' own; bal, skew and
++    // tails are the other slopes (every expert 64 pairs, one expert all 8,192, and counts 1..64 twice).
++    struct route { const char * tag; int n; long tiles, touched, max_pairs, pairs, groups; };
++    const route lit[] = {
++        { "u1024a", 1024, 314, 96, 685, 8192, 1073 },
++        { "u1024b", 1024, 320, 104, 551, 8192, 1072 },
++        { "u1024c", 1024, 320, 110, 601, 8192, 1071 },
++        { "bal",    1024, 256, 128, 64, 8192, 1024 },
++        { "skew",   1024, 256, 1, 8192, 8192, 1024 },
++        { "tails",  520,  192, 128, 64, 4160, 576 },
++    };
++    const int n_used = 8;
++    char msg[300];
++    for (const route & r : lit) {
++        std::vector<int32_t> ids;
++        if (std::strcmp(r.tag, "u1024a") == 0) id2d_ids_replay(ids, cnt_a, r.n);
++        else if (std::strcmp(r.tag, "u1024b") == 0) id2d_ids_replay(ids, cnt_b, r.n);
++        else if (std::strcmp(r.tag, "u1024c") == 0) id2d_ids_replay(ids, cnt_c, r.n);
++        else if (std::strcmp(r.tag, "bal") == 0) {
++            ids.assign((size_t) 128 * r.n, 0);
++            for (int t = 0; t < r.n; ++t) for (int i = 0; i < n_used; ++i) ids[(size_t) t * 128 + i] = (8 * t + i) % 128;
++        } else if (std::strcmp(r.tag, "skew") == 0) {
++            ids.assign((size_t) 128 * r.n, 0);
++        } else {   // tails: expert e holds (e % 64) + 1 pairs, laid out by the served rows' rule
++            int cnt[128];
++            for (int e = 0; e < 128; ++e) cnt[e] = (e % 64) + 1;
++            id2d_ids_replay(ids, cnt, r.n);
++        }
++        const int n_pairs = n_used * r.n;
++        // the two in-expert orders: pairs ascending and pairs descending (the kernel's atomics define neither)
++        for (const char * ord : { "ascending", "descending" }) {
++            const bool desc = std::strcmp(ord, "descending") == 0;
++            std::vector<int> pairs;
++            std::vector<id2d_tile> tiles;
++            id2d_route_model(ids, 128, r.n, n_used, 128, desc, pairs, tiles);
++
++            // A1a: the model and the table -- every pair once, every tile row of the tile's expert, the counts
++            // summing to n_pairs, and the routing's literals
++            int dup = 0, off_expert = 0, out_range = 0, seen = 0;
++            std::vector<int> visits((size_t) n_pairs, 0);
++            for (const int p : pairs) {
++                if (p < 0 || p >= n_pairs) { ++out_range; continue; }
++                if (visits[p]++ != 0) ++dup; else ++seen;
++            }
++            for (const id2d_tile & tl : tiles) {
++                for (int s = tl.first; s < tl.first + tl.count; ++s) {
++                    const int p = pairs[s];
++                    if (ids[(size_t) (p / n_used) * 128 + (p % n_used)] != tl.expert) ++off_expert;
++                }
++            }
++            std::vector<int> cnt_by(128, 0);
++            for (int t = 0; t < r.n; ++t) for (int i = 0; i < n_used; ++i) ++cnt_by[ids[(size_t) t * 128 + i]];
++            int touched = 0, max_pairs = 0;
++            for (int c : cnt_by) { if (c > 0) ++touched; if (c > max_pairs) max_pairs = c; }
++            std::snprintf(msg, sizeof(msg),
++                          "id2d pack: %s %s order: the model and the table (unseen %d, twice %d, rows off "
++                          "their expert %d, tiles %d vs %ld, touched %d vs %ld, largest %d vs %ld, pairs %d vs %ld)",
++                          r.tag, ord, n_pairs - seen, dup, off_expert, (int) tiles.size(), r.tiles, touched,
++                          r.touched, max_pairs, r.max_pairs, n_pairs, r.pairs);
++            CHECK(dup == 0 && off_expert == 0 && out_range == 0 && seen == n_pairs && (int) pairs.size() == n_pairs &&
++                  (int) tiles.size() == r.tiles && touched == r.touched && max_pairs == r.max_pairs &&
++                  (long) n_pairs == r.pairs, msg);
++
++            // A1b: the 8-pair groups a slice of each tile's count runs, rounded up
++            long groups = 0;
++            for (const id2d_tile & tl : tiles) groups += kq_id2d_groups(tl.count);
++            std::snprintf(msg, sizeof(msg), "id2d pack: %s %s order: the 8-pair groups over the tiles %ld vs %ld",
++                          r.tag, ord, groups, r.groups);
++            CHECK(groups == r.groups, msg);
++
++            // A2: the source column of the quantized activation, for ne11 8 (the down lines 123 / 125) and
++            // ne11 1 (the gate/up lines 124 / 126), and the byte it names in the export's activation, with the
++            // export line's src1 strides as literals (down nb1 4608, nb2 36864; gate/up nb1 9216, nb2 9216)
++            for (int ne11 : { 8, 1 }) {
++                const long nb1 = ne11 == 8 ? 4608 : 9216;
++                const long nb2 = ne11 == 8 ? 36864 : 9216;
++                int miss = 0;
++                for (int s = 0; s < n_pairs; ++s) {
++                    const int p = pairs[s], t = p / n_used, i = p % n_used;
++                    const int col = kq_id2d_col(p, n_used, ne11);
++                    const bool right = ne11 == 8 ? col == p : col == t;
++                    if (!right || (long) col * nb1 != (long) t * nb2 + (long) (i % ne11) * nb1) ++miss;
++                }
++                std::snprintf(msg, sizeof(msg),
++                              "id2d pack: %s %s order: the source column for ne11 %d (%d rows miss)",
++                              r.tag, ord, ne11, miss);
++                CHECK(miss == 0, msg);
++            }
++
++            // A4: the codes and the scales in bounds, for (K 1152, ne11 8) the down line and (K 2304,
++            // ne11 1) the gate/up line, over the plan the dispatch sizes its buffers with
++            struct proj { long K; int ne11; };
++            const proj projs[] = { { 1152, 8 }, { 2304, 1 } };
++            for (const proj & pr : projs) {
++                const kq_id2d_plan_t plan = kq_id2d_plan(pr.K, 128, 8, r.n);
++                // A4a: a packed row is ne00 bytes of codes; a 32-row block read clamps to the surface's rows
++                int miss = 0;
++                for (const id2d_tile & tl : tiles) {
++                    if (kq_id2d_xq(tl.first, 0, (int) pr.K) != tl.first * pr.K) ++miss;
++                    const long last = std::min((long) tl.first + 31, (long) n_pairs - 1);
++                    const long b = kq_id2d_xq((int) last, (int) pr.K - 1, (int) pr.K);
++                    if (b != last * pr.K + pr.K - 1 || b < 0 || b >= plan.xq_bytes) ++miss;
++                }
++                std::snprintf(msg, sizeof(msg),
++                              "id2d pack: %s %s order: the codes of K %ld in bounds of xq_bytes %ld "
++                              "(%d tiles miss)", r.tag, ord, pr.K, plan.xq_bytes, miss);
++                CHECK(miss == 0, msg);
++                // A4b: the scales are block-major at pitch tp, which covers 32 scales from any packed row
++                miss = 0;
++                for (const id2d_tile & tl : tiles) {
++                    if (kq_id2d_xd(tl.first, 0, (int) plan.tp) != tl.first) ++miss;
++                    const long b = kq_id2d_xd(tl.first + 31, (int) (pr.K / 32) - 1, (int) plan.tp);
++                    const long want = ((long) (pr.K / 32) - 1) * plan.tp + tl.first + 31;
++                    if (b != want || b < 0 || b >= plan.xd_count) ++miss;
++                }
++                std::snprintf(msg, sizeof(msg),
++                              "id2d pack: %s %s order: the scales of K %ld at pitch %ld in bounds of "
++                              "xd_count %ld (%d tiles miss)", r.tag, ord, pr.K, plan.tp, plan.xd_count, miss);
++                CHECK(miss == 0, msg);
++            }
++
++            // A5: the rows a pair writes, at token * nb2 + slot * nb1. The output line gives the output's ne
++            // `2304 8 T 1` and not its strides: a contiguous f32 output has nb1 = 2304 * 4 = 9216 and
++            // nb2 = 8 * 9216 = 73728, derived here.
++            const long nb1 = 9216, nb2 = 73728;
++            int miss = 0;
++            std::vector<long> offs((size_t) n_pairs, 0);
++            for (int s = 0; s < n_pairs; ++s) {
++                const int p = pairs[s];
++                const long o = (long) kq_idg_tok(p, n_used) * nb2 + (long) kq_idg_slot(p, n_used) * nb1;
++                if (o < 0 || o >= (long) r.n * nb2) ++miss;
++                offs[s] = o;
++            }
++            std::sort(offs.begin(), offs.end());
++            for (int s = 1; s < n_pairs; ++s) if (offs[s] == offs[s - 1]) ++miss;
++            std::snprintf(msg, sizeof(msg),
++                          "id2d pack: %s %s order: the output rows (%d pairs miss or repeat a row set)",
++                          r.tag, ord, miss);
++            CHECK(miss == 0, msg);
++        }
++    }
++    // A6: the groups of a count are (count + 7) / 8, rounded up (a partial last group runs)
++    int miss = 0;
++    for (int c = 0; c <= 32; ++c) if (kq_id2d_groups(c) != (c + 7) / 8) ++miss;
++    std::snprintf(msg, sizeof(msg), "id2d pack: the 8-pair groups of a count 0..32 (%d counts miss (c + 7) / 8)", miss);
++    CHECK(miss == 0, msg);
++}
++
++// ---- 0264 T-S: the dispatch's call sites in the source (a text check) ----
++// Reads ggml-opencl.cpp and the id2d program's file through the paths tests/CMakeLists.txt defines. A source
++// check proves the dispatch names the rule; it does not prove the launch: B.4 with its TAKEN line does.
++static void check_id2d_source(void) {
++    bool ok_src = false, ok_id2d = false;
++    const std::string src   = read_text(KQ_I8_OPENCL_SRC_PATH, &ok_src);
++    const std::string prog  = read_text(KQ_I8_ID2D_PATH, &ok_id2d);
++    CHECK(ok_src, "id2d src: ggml-opencl.cpp is readable");
++    const std::string cl = strip_comments(src);
++    char msg[260];
++
++    // S1: the switch, the rule's calls, the two log texts and the program's file, anywhere in the source
++    const char * needs[] = {
++        "getenv(\"GGML_OPENCL_KQ_MM_ID_I8_2D\")",
++        "kq_id2d_wanted(",
++        "kq_id2d_logged(",
++        "kq_id2d_plan(",
++        "kq_id2d_path(",
++        "op=MUL_MAT_ID type=%s path=%s reason=%s what=id2d",
++        "TAKEN src=opencl op=MUL_MAT_ID type=%s path=id2d tile=32 skip=1",
++        "mul_mm_id_i8_2d.cl",
++    };
++    for (const char * n : needs) {
++        std::snprintf(msg, sizeof(msg), "id2d src: ggml-opencl.cpp holds `%s`", n);
++        CHECK(cl.find(n) != std::string::npos, msg);
++    }
++
++    // S2: in ggml_cl_mul_mat_id_kq, the gate is called after the 0222 block and before the kernel choice
++    const size_t kq_begin = cl.find("static bool ggml_cl_mul_mat_id_kq(");
++    const size_t kq_end   = kq_begin == std::string::npos ? std::string::npos
++                             : cl.find("static bool ggml_cl_mul_mat_id_q8_0(", kq_begin);
++    bool s2 = false;
++    if (kq_begin != std::string::npos && kq_end != std::string::npos && kq_end > kq_begin) {
++        const std::string span = cl.substr(kq_begin, kq_end - kq_begin);
++        const size_t xt = span.find("kq_i8_xt64_refusal(");
++        const size_t g  = span.find("kq_id2d_refusal(");
++        const size_t k  = span.find("cl_kernel kernel = ids8 ? ids8_kernel");
++        s2 = xt != std::string::npos && g != std::string::npos && k != std::string::npos && xt < g && g < k;
++    }
++    CHECK(s2, "id2d src: in ggml_cl_mul_mat_id_kq the gate lies after the 64-pair gate and before the kernel choice");
++
++    // S3: in ggml_cl_mul_mat_id_q8_0_prompt, the gate lies after its 64-pair gate and before the route
++    const size_t q_begin = cl.find("static bool ggml_cl_mul_mat_id_q8_0_prompt(");
++    const size_t q_end   = q_begin == std::string::npos ? std::string::npos
++                             : cl.find("static void ggml_cl_mul_mat_id(ggml_backend_t backend", q_begin);
++    bool s3 = false;
++    if (q_begin != std::string::npos && q_end != std::string::npos && q_end > q_begin) {
++        const std::string span = cl.substr(q_begin, q_end - q_begin);
++        const size_t xt = span.find("kq_i8_xt64_refusal(");
++        const size_t g  = span.find("kq_id2d_refusal(");
++        const size_t r  = xt == std::string::npos ? std::string::npos : span.find("kernel_moe_route_tiles", xt);
++        s3 = xt != std::string::npos && g != std::string::npos && r != std::string::npos && xt < g && g < r;
++    }
++    CHECK(s3, "id2d src: in ggml_cl_mul_mat_id_q8_0_prompt the gate lies after its 64-pair gate and before the route");
++
++    // S4: the id2d program's file is readable and uses the shared text's four functions as whole identifiers
++    CHECK(ok_id2d, "id2d src: kernels/mul_mm_id_i8_2d.cl is readable");
++    const std::string pc = strip_comments(prog);
++    for (const char * nm : { "kq_id2d_col", "kq_id2d_xq", "kq_id2d_xd", "kq_id2d_groups" }) {
++        std::snprintf(msg, sizeof(msg), "id2d src: the id2d program holds `%s` as a whole identifier", nm);
++        CHECK(has_ident(pc, nm), msg);
++    }
++}
++
+ int main() {
+     std::mt19937 rng(11);
+     check_iq3s(rng, 400);
+@@ -972,6 +1502,10 @@ int main() {
+     check_xt64();
+     check_idg();
+     check_idg_addr();
++    check_id2d_gate();
++    check_id2d_plan();
++    check_id2d_pack();
++    check_id2d_source();
+     check_columns();
+     check_opencl_part();
+     check_opencl_text();
