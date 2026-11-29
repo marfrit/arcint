@@ -28,6 +28,13 @@
 - Flash-Next's production quant is ISTA-DASLab's GSQ-RCO IQ3_S since
   2026-10-20 (operator): 33.3 t/s decode on six answers, KL 0.127 against
   Q8_0 (IQ3_XXS 38.0 t/s, 0.217, the rollback).
+- Version 1.8.4 (2026-11-29): NEW (opt-in) Inkling 2 Mini's DSpark drafter behind --llama-dflash-gguf, with
+  --llama-dflash-kv, --llama-dflash-shortlist K (absent: 512 for DSpark) and its probe: decode +16.9 / +21.4 / +13.6 %
+  at depth 0 / 32k / 77k (K 256) against DSpark off, B60 at 165 W. NEW (opt-in) GGML_OPENCL_FA_DEC27=1 for the dense
+  27B's verify at q8_0 K / q4_0 V: decode +29.5 % at 77k, +32.4 % at 131k. With no switch set: OpenCL takes F32 ARGMAX;
+  a partial write into a q8_0 / q4_0 tensor is refused and a range write into a split one performed (0230, 0231);
+  test-backend-ops exits 1 on nothing tested and 77 on no device (0229, 0250). From 1.8.4 on, measured uncapped;
+  earlier releases at 165 W (B60) / 220 W (B70).
 - Version 1.8.3 (2026-11-27): FIX q8_0 / q4_0 KV checkpoints for sliding-window caches on OpenCL (0209, the 1.8.1
   refusal lifted where the tree carries it). NEW --tool-grammar for Inkling 2 Mini (no raw control byte in a JSON
   string); opt-in Xe2 switches for Inkling (0220-0226): at 8:4 KV with all of them, prefill +18-20 %, decode +9 %
