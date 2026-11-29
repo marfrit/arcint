@@ -14068,8 +14068,9 @@ so the plain build's kernels are unchanged; the offline compile gate prints the 
 scratch and stack figures for both plain kernels as the unchanged file, and their ISA hashes equal the unchanged
 file's (`measured-here`). The extra build is made only with the switch on, and it runs the same program options; a
 failed build (logged by the build helper) leaves both kernels null and every match is refused with `not-built`.
-`GGML_OPENCL_CONV_ADD_OPTS` is appended to that build's options, for a card run's `-DSSM_CONV_ADD_RED=3`; nothing is
-printed.
+`GGML_OPENCL_CONV_ADD_OPTS`, when set and non-empty, is appended to that build's options for a card run's
+`-DSSM_CONV_ADD_RED=3`. It is a test hook and changes the program silently, so one WARN a process names it:
+`ggml_opencl: GGML_OPENCL_CONV_ADD_OPTS=<text>: the fused conv + add program is built with test options`.
 
 **The `opaque` guard** (`code`; the precedent is `measured-here`): under `-cl-mad-enable
 -cl-unsafe-math-optimizations -cl-finite-math-only -cl-fast-relaxed-math` IGC regrouped `(x * scale) * post` in
@@ -14092,7 +14093,7 @@ dispatch's text only: the include, the match call and the alias check with the D
 `ggml_opencl_can_fuse`, the pass's two-op call text, and the switch's reader). Green: 0 failing lines, its last line
 `conv-add rule: all OK device-free`. The mutations: dropping the residual contiguity term reds the 12 `layout` rows;
 dropping the `n-seqs` step reds the six two-stream graphs; deleting the conv-add branch from
-`ggml_opencl_can_fuse` reds T-S's second and third check; the five clause edits red 1 / 13 / 1 / 1 / 1 / 1 / 1.
+`ggml_opencl_can_fuse` reds T-S's second and third check; the seven clause edits red 1 / 13 / 1 / 1 / 1 / 1 / 1.
 0261 is the twin in `test-backend-ops`, 12 eval and 2 perf cases, **a card check and not a CPU proof**: on the CPU
 both halves run the same CPU code and are equal before and after the change. `SSM_CONV_ADD_TWIN` passes iff `err()`
 == 0 — zero differing 32-bit patterns between each buffer's two halves (a signed zero counts) and NMSE against the
@@ -14110,7 +14111,10 @@ taps. No card figure for the conv's tail exists today.
    {`not-adjacent` for the chain halves, `n-seqs` for the two two-stream cases} — any other reason there is red;
 3. the twin with the switch on and `GGML_OPENCL_CONV_ADD_OPTS=-DSSM_CONV_ADD_RED=3`: the ten one-stream cases fail
    (`ERR = <count> > 0.000000100`), the two two-stream cases pass — the per-case proof that each one-stream case took
-   the fused launch on a mutated body;
+   the fused launch on a mutated body. The red case flips the last bit of the conv's stored sum in both fused bodies
+   (`as_float(as_uint(sumf) ^ opaque ^ 1u) + r`), so the fused half's patterns differ from the chain half's wherever
+   the add's rounding does not absorb that one bit; the two-stream cases are refused `n-seqs` and both halves stay the
+   chain. The count is the card's, not predicted here.
 4. the served arm, the only check that reaches the in-place launch: the unit at its production flags,
    `GGML_OPENCL_FUSE_CONV_ADD=1` against unset, one card and one window — the answer-level bar, the `TAKEN` line in
    the unit log, and the log's DOWNGRADE reason set (`not-adjacent` expected from the dynamic-tap convolutions, an
