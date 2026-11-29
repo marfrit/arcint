@@ -1059,6 +1059,19 @@ if(ARCINT_TESTS)
                      "${Python3_EXECUTABLE}"
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_inkling_defaults_sites.py")
     set_tests_properties(inkling-defaults-sites PROPERTIES LABELS unit)
+    # 1.8.5 (red until the default lands): --llama-swa-window becomes three-state and an Inkling 2
+    # Mini unit runs the window-sized SWA cache by default - the parsed state, the per-model default,
+    # the Dory last_loop refusal, and the source cell for the load line's sites
+    add_executable(arcint-swa-window-default tests/test_swa_window_default.cpp)
+    target_link_libraries(arcint-swa-window-default PRIVATE arcint_core)
+    target_compile_options(arcint-swa-window-default PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME swa-window-default COMMAND arcint-swa-window-default)
+    set_tests_properties(swa-window-default PROPERTIES LABELS unit)
+    add_test(NAME swa-window-default-sites
+             COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
+                     "${Python3_EXECUTABLE}"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_swa_window_default_sites.py")
+    set_tests_properties(swa-window-default-sites PROPERTIES LABELS unit)
   endif()
 endif()
 

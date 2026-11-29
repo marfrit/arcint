@@ -142,6 +142,11 @@ struct Config {
     // history starts above the next query's window resumes from one (core/
     // swa_window.h). Off by default: prefix reuse is exact at the library default.
     bool llama_swa_window = false;
+    // --llama-swa-window as three state (tests first): -1 neither flag (the model's own default
+    // decides, src/core/swa_window.h), 1 --llama-swa-window, 0 --no-llama-swa-window. The bool above
+    // still decides every start until the load line reads this state through swa_window_effective;
+    // nothing reads the state yet, so today's behaviour is unchanged.
+    int llama_swa_window_state = -1;
     // --llama-allow-spill: opt out of the spill guard. A start whose
     // device demand plus the request-growth margin does not fit the card's driver
     // figure runs anyway, with a WARN that names every part; without it such a start
