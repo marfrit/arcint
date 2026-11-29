@@ -505,7 +505,14 @@ if(ARCINT_TESTS)
   # --allow-skip <case> (tests/harness.h's SKIP_UNLESS). Local, filtered runs
   # (`./build/arcint-test some_filter`) are unaffected; this only binds ctest's
   # own invocation.
-  add_test(NAME unit COMMAND arcint-test --max-skips 0)
+  # A stub build compiles swa_window_the_build_finds_0209_in_its_llama_tree and skips it (no libllama); the
+  # allow-list names that skip, so --max-skips 0 neither fails it nor lets the case disappear from the filter.
+  if(ARCINT_LLAMA)
+    add_test(NAME unit COMMAND arcint-test --max-skips 0)
+  else()
+    add_test(NAME unit COMMAND arcint-test --max-skips 0
+             --allow-skip swa_window_the_build_finds_0209_in_its_llama_tree)
+  endif()
   set_tests_properties(unit PROPERTIES LABELS unit)
 
   add_test(NAME roundtrip
