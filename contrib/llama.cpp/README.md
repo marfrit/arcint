@@ -14023,3 +14023,98 @@ afterwards and the `ggml_cl_downgrade` lines next to them are as 0254 left them.
 **Checked** (`measured-here`, no card): the applied tree's OpenCL backend compiles and links; `test-opencl-kq-i8`
 prints no `FAIL:` line and exits 0. The line itself needs a card (a value outside the two texts) and is owed
 there.
+
+## 0262-opencl-conv-add-fusion.patch
+
+Inkling 2 Mini's `convolve` ends every short convolution with `ssm_conv`, its `reshape_2d`, then
+`ggml_scale(ggml_add(cur, out), 1/sqrt(...))`: the nodes `SSM_CONV, RESHAPE, ADD, SCALE`, three launches a call,
+the conv's output written by the conv, read by the add and written again, then read and written by the scale (`code`,
+`src/models/inkling2.cpp:314-315`, `:335`). Two of the four calls a layer visit have no dynamic taps (the attention
+and FFN post convs); a conv with taps is followed by its first tap's VIEW, so its residual add is not the conv's
+neighbour and stays the chain.
+
+The stock `ggml_can_fuse` cannot match this chain — the ADD reads the RESHAPE, not the conv — so the fusion has its
+own branch in `ggml_opencl_can_fuse`, ahead of the stock adjacency refusal, taken only for the two-op pattern
+`{SSM_CONV, ADD}`. The rule (the match, the refusals and the switch) is `ggml-opencl-conv-add.h`, pure and
+CPU-testable; the dispatch runs it and then checks the kernels and the aliases. The fused form is
+`{SSM_CONV, [RESHAPE], ADD}`: the same-shape f32 residual is added in the conv kernel's store, an IEEE add of the two
+f32 values the chain also adds, one result in either operand order (`code`). The RESHAPE is a view and runs no kernel.
+
+**The SCALE stays its own node, its own kernel (`kernel_scale_f32(_4)`) and its own rounding** (`code`). Folding
+`x * scale + bias` into the conv's store would put a second body under `-cl-mad-enable`; whether the compiler
+contracts it the same way there is a compiler property, not a construction. The scale therefore runs today's kernel
+on the same bits the chain's scale reads.
+
+The switch is **`GGML_OPENCL_FUSE_CONV_ADD=1`**, opt-in, exactly the text `1`: unset or anything else leaves today's
+programs, kernels and launches, prints nothing, and the rule is never called (`code`). Single stream only: a conv over
+more than one stream is refused and the chain serves it (`code`).
+
+**The lines** (`code`, the tree's form):
+
+- `TAKEN src=opencl op=SSM_CONV_ADD path=fused scale=separate` — WARN, once a process, at the first fused launch.
+- `DOWNGRADE src=opencl op=SSM_CONV_ADD path=chain reason=<rule>` — WARN the first time a distinct line occurs in the
+  process, counted every call. `<rule>` is one of eight names: `type` (an operand off f32), `n-seqs` (a conv over
+  more than one stream), `residual-shape` (the residual off the ADD's shape, or the ADD off the conv's — a broadcast
+  bias is not a residual), `layout` (a non-contiguous operand), `uses` (the conv or its reshape read by another node,
+  or asked as a graph output), `not-adjacent` (a reshape of the conv then something other than the ADD; the
+  dynamic-tap convolutions land here by design), `alias` (the ADD's result over the conv's history or weight, or
+  partially over the residual), `not-built` (the add kernels did not build). A refusal leaves the three nodes to
+  today's kernels.
+
+**The second build of the same file** (`code`): `kernels/ssm_conv.cl` is built twice. With `-DSSM_CONV_ADD=1` its two
+kernels take their own names by a macro and gain three arguments — the residual's buffer, its offset and an `opaque`
+word — and the store adds the residual. Without the define the file's preprocessed text is token for token today's,
+so the plain build's kernels are unchanged; the offline compile gate prints the same register, SIMD, local-memory,
+scratch and stack figures for both plain kernels as the unchanged file, and their ISA hashes equal the unchanged
+file's (`measured-here`). The extra build is made only with the switch on, and it runs the same program options; a
+failed build (logged by the build helper) leaves both kernels null and every match is refused with `not-built`.
+`GGML_OPENCL_CONV_ADD_OPTS` is appended to that build's options, for a card run's `-DSSM_CONV_ADD_RED=3`; nothing is
+printed.
+
+**The `opaque` guard** (`code`; the precedent is `measured-here`): under `-cl-mad-enable
+-cl-unsafe-math-optimizations -cl-finite-math-only -cl-fast-relaxed-math` IGC regrouped `(x * scale) * post` in
+0049's rms_norm + scale into one multiply, and the texts changed. The same options build the conv, so the conv's sum
+passes through an XOR with a kernel argument that is always 0 before the residual is added:
+`d[0] = as_float(as_uint(sumf) ^ opaque) + r`, the conv's f32 sum, then one f32 add. The tap order is unchanged and
+the residual is read before the store, because the result may be the residual's own buffer (the in-place case; each
+work item reads and writes only its own element).
+
+**The alias rule** (`code`): the ADD's result may lie over the conv's history or weight — refused `alias` — and a
+partial overlap with the residual is a race — refused too. The same device buffer at the same start offset as the
+residual is the in-place case the allocator can produce, and it is allowed: the rule guarantees the same shape and
+contiguity. The ADD's result over the CONV node's own buffer needs no test, because the fused launch neither reads
+nor writes that buffer.
+
+**Tests** (`measured-here` on the recipe's builds; both test patches precede this one): 0260 is device-free — 102
+checks, T-R 66 (the shape rule on 84 export lines of six fixture files, a path test of the rule the dispatch calls),
+T-G 24 (the match on product-built graphs, a rule test of the dispatch's decision), the switch 7, T-S 5 (the
+dispatch's text only: the include, the match call and the alias check with the DOWNGRADE format string in
+`ggml_opencl_can_fuse`, the pass's two-op call text, and the switch's reader). Green: 0 failing lines, its last line
+`conv-add rule: all OK device-free`. The mutations: dropping the residual contiguity term reds the 12 `layout` rows;
+dropping the `n-seqs` step reds the six two-stream graphs; deleting the conv-add branch from
+`ggml_opencl_can_fuse` reds T-S's second and third check; the five clause edits red 1 / 13 / 1 / 1 / 1 / 1 / 1.
+0261 is the twin in `test-backend-ops`, 12 eval and 2 perf cases, **a card check and not a CPU proof**: on the CPU
+both halves run the same CPU code and are equal before and after the change. `SSM_CONV_ADD_TWIN` passes iff `err()`
+== 0 — zero differing 32-bit patterns between each buffer's two halves (a signed zero counts) and NMSE against the
+CPU at most 1e-7 — and the printed bound is 1e-7. The CPU control reads 12/12 and shows only that the graph is
+valid; the kernel, the launch and the alias test are compile-checked only.
+
+**Gain** (`inference`, not measured here): one launch and one read-and-write pass of the conv's output a call without
+taps. No card figure for the conv's tail exists today.
+
+**Card evidence owed** (the later window):
+
+1. the twin with the switch unset: 12/12, a known backend line asserted first, no `SSM_CONV_ADD` line anywhere — the
+   control for the 1e-7 term;
+2. the twin with `GGML_OPENCL_FUSE_CONV_ADD=1`: 12/12, the `TAKEN` line, and the DOWNGRADE reason set exactly
+   {`not-adjacent` for the chain halves, `n-seqs` for the two two-stream cases} — any other reason there is red;
+3. the twin with the switch on and `GGML_OPENCL_CONV_ADD_OPTS=-DSSM_CONV_ADD_RED=3`: the ten one-stream cases fail
+   (`ERR = <count> > 0.000000100`), the two two-stream cases pass — the per-case proof that each one-stream case took
+   the fused launch on a mutated body;
+4. the served arm, the only check that reaches the in-place launch: the unit at its production flags,
+   `GGML_OPENCL_FUSE_CONV_ADD=1` against unset, one card and one window — the answer-level bar, the `TAKEN` line in
+   the unit log, and the log's DOWNGRADE reason set (`not-adjacent` expected from the dynamic-tap convolutions, an
+   `alias` count reported);
+5. the graph export at the unit's full flag set and ubatch 1,024 (owed since the tests), and one switch-unset row of
+   a unit that serves a conv through the plain build — this patch changed that file's text, and the ISA hash above is
+   the offline evidence.
