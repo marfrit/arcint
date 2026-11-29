@@ -294,11 +294,14 @@ CPU_LISTING_LITERAL = ["Available devices:", "  (none)"]
 
 CPU_PROBE_LINES = ["printf 'Available devices:\\n  (none)\\n'", "exit 0"]
 
-GPU_DEVICES = (
-    ("OpenCL", "GPUOpenCL: Fake accelerator (8192 MiB, 8000 MiB free)"),
-    ("SYCL", "SYCL0: Fake accelerator (8192 MiB, 8000 MiB free)"),
-    ("Vulkan", "Vulkan0: Fake accelerator (8192 MiB, 8000 MiB free)"),
-    ("CUDA", "CUDA0: Fake accelerator (8192 MiB, 8000 MiB free)"),
+GPU_LISTINGS = (
+    ("OpenCL", ("GPUOpenCL: Fake accelerator (8192 MiB, 8000 MiB free)",)),
+    ("SYCL", ("SYCL0: Fake accelerator (8192 MiB, 8000 MiB free)",)),
+    ("Vulkan", ("Vulkan0: Fake accelerator (8192 MiB, 8000 MiB free)",)),
+    ("CUDA", ("CUDA0: Fake accelerator (8192 MiB, 8000 MiB free)",)),
+    ("two OpenCL devices",
+     ("GPUOpenCL: Fake accelerator (8192 MiB, 8000 MiB free)",
+      "GPUOpenCL1: Fake accelerator (8192 MiB, 8000 MiB free)")),
 )
 
 DEVICE_REFUSAL_TEMPLATE = (
@@ -309,14 +312,25 @@ PROBE_FAILURE_TEMPLATE = (
     "base arm: {bin} --list-devices failed (rc {rc}); a CPU-only base cannot "
     "be proven")
 
+DRY_RUN_PROBE_SKIP_LITERAL = "base arm: device probe skipped (--dry-run)"
+
 BEST_N = kc.balanced_n_ctx()[0]
+
+
+def _listing_probe_lines(devices):
+    """The shell lines a fake prints for `--list-devices`: the header and one
+    `  NAME: ...` line per device."""
+    lines = ["printf 'Available devices:\\n'"]
+    lines += ["printf '  " + device + "\\n'" for device in devices]
+    lines += ["exit 0"]
+    return lines
 
 
 def _write_fake_binary(directory, probe_lines):
     """A stand-in for `llama-perplexity`. Given `--list-devices` it prints the
-    listing built from `probe_lines`; given a capture invocation it writes its
-    environment and the capture file, whose path is the command's last
-    argument."""
+    listing built from `probe_lines`; given a capture invocation it records its
+    argv and environment and writes the capture file, whose path is the
+    command's last argument."""
     path = os.path.join(directory, "fake-perplexity")
     script = ["#!/bin/sh",
               'for a in "$@"; do',
@@ -325,6 +339,7 @@ def _write_fake_binary(directory, probe_lines):
     script += ["  fi", "done",
                'for a in "$@"; do last="$a"; done',
                '/usr/bin/env > "$last.child-env"',
+               "printf '%s\\n' \"$@\" > \"$last.argv\"",
                "printf logits > \"$last\"", ""]
     with open(path, "w") as fh:
         fh.write("\n".join(script))
@@ -616,6 +631,18 @@ class BaseArmLaunch(unittest.TestCase):
         if len(all_calls) != 3:
             problems.append(f"{len(all_calls)} calls on `subprocess` in the module")
 
+        enclosing = {}
+
+        def walk(node, inside):
+            if isinstance(node, ast.FunctionDef):
+                inside = node.name
+            if isinstance(node, ast.Call):
+                enclosing[id(node)] = inside
+            for child in ast.iter_child_nodes(node):
+                walk(child, inside)
+
+        walk(tree, None)
+
         forbidden = []
         for child in ast.walk(tree):
             if isinstance(child, ast.Call):
@@ -679,50 +706,88 @@ class BaseArmLaunch(unittest.TestCase):
                                 if assignment.lineno >= launch.lineno:
                                     problems.append("the assignment is not "
                                                     "before the launch")
+
+        others = [call for call in all_calls
+                  if enclosing.get(id(call)) not in ("main", "git_head")]
+        if len(others) != 1:
+            problems.append(f"{len(others)} subprocess calls outside main and "
+                            "git_head")
+        if any(enclosing.get(id(call)) is None for call in others):
+            problems.append("a probe call sits at module level")
         self.assertEqual(problems, [])
 
     def test_the_command_line_exits_three(self):
         module = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                               "kld_capture.py")
         problems = []
-        cases = ({"GGML_OPENCL_FA_PORT": "1"},
-                 {}, {"GGML_OPENCL_FA_PORT": "0"})
-        for case in cases:
-            with tempfile.TemporaryDirectory() as d:
-                f = self._fixture(d, CPU_PROBE_LINES)
+        cases = (
+            ("env offender, dry-run", {"GGML_OPENCL_FA_PORT": "1"},
+             CPU_PROBE_LINES, True),
+            ("env clean, dry-run", {}, CPU_PROBE_LINES, True),
+            ("switch at 0, dry-run", {"GGML_OPENCL_FA_PORT": "0"},
+             CPU_PROBE_LINES, True),
+            ("device listed", {}, _listing_probe_lines(GPU_LISTINGS[0][1]),
+             False),
+            ("probe failed", {}, ["exit 7"], False),
+        )
+        with tempfile.TemporaryDirectory() as root:
+            for i, (label, caller_env, probe_lines, dry_run) in enumerate(cases):
+                d = os.path.join(root, "case%d" % i)
+                os.mkdir(d)
+                f = self._fixture(d, probe_lines)
                 argv = [sys.executable, "-I", "-B", module,
                         "--reference-bin", f["fake"], "--model", "m",
-                        "--corpus", "c", "--out", "o", "--n-ctx",
-                        str(BEST_N), "--dry-run"]
+                        "--corpus", f["corpus"], "--out", f["out"],
+                        "--n-ctx", str(BEST_N)]
+                if dry_run:
+                    argv.append("--dry-run")
                 proc = subprocess.run(argv, capture_output=True, text=True,
-                                      env=case)
-                want = 3 if case else 0
-                if proc.returncode != want:
-                    problems.append(f"env {case!r}: rc {proc.returncode}, "
-                                    f"wanted {want}")
-                if want == 3:
-                    expected = "REFUSED: " + BASE_ENV_REFUSAL_ONE_LITERAL + "\n"
-                    if proc.stderr != expected:
-                        problems.append(f"env {case!r}: stderr "
-                                        f"{proc.stderr!r}")
+                                      env=caller_env)
+                if label == "env offender, dry-run":
+                    want_rc = 3
+                    want_err = ("REFUSED: " + BASE_ENV_REFUSAL_ONE_LITERAL
+                                + "\n")
+                elif label == "device listed":
+                    want_rc = 3
+                    want_err = ("REFUSED: " + DEVICE_REFUSAL_TEMPLATE.format(
+                        bin=f["fake"], line=GPU_LISTINGS[0][1][0]) + "\n")
+                elif label == "probe failed":
+                    want_rc = 3
+                    want_err = ("REFUSED: " + PROBE_FAILURE_TEMPLATE.format(
+                        bin=f["fake"], rc=7) + "\n")
+                else:
+                    want_rc = 0
+                    want_err = None
+                if proc.returncode != want_rc:
+                    problems.append(f"{label}: rc {proc.returncode}, "
+                                    f"wanted {want_rc}")
+                if want_rc == 3:
+                    if proc.stderr != want_err:
+                        problems.append(f"{label}: stderr {proc.stderr!r}")
                     if proc.stdout != "":
-                        problems.append(f"env {case!r}: stdout {proc.stdout!r}")
+                        problems.append(f"{label}: stdout {proc.stdout!r}")
+                    for suffix in ("", ".manifest.json", ".child-env"):
+                        if os.path.exists(f["out"] + suffix):
+                            problems.append(f"{label}: {f['out']}{suffix} written")
         self.assertEqual(problems, [])
 
     def test_the_manifest_records_the_block(self):
         problems = []
         with tempfile.TemporaryDirectory() as d:
-            fake = _write_fake_binary(d, CPU_PROBE_LINES)
+            bin_path = os.path.join(d, "bin")
+            with open(bin_path, "wb") as fh:
+                fh.write(b"\x7fELF")
             corpus = os.path.join(d, "corpus")
             with open(corpus, "wb") as fh:
                 fh.write(b"hello")
             out = os.path.join(d, "out")
             with open(out, "wb") as fh:
                 fh.write(b"logits")
-            args = Args(reference_bin=fake, corpus=corpus, out=out)
+            args = Args(reference_bin=bin_path, corpus=corpus, out=out)
             man = None
             try:
-                man = kc.manifest(args, (3, 2044), 0.0, 1.5, 0, "tail")
+                man = kc.manifest(args, (3, 2044), 0.0, 1.5, 0, "tail",
+                                  base_devices=CPU_LISTING_LITERAL)
             except Exception as exc:
                 problems.append(f"manifest raised {type(exc).__name__}: {exc}")
             if man is not None:
@@ -743,10 +808,9 @@ class BaseArmLaunch(unittest.TestCase):
 
     def test_a_gpu_backend_binary_is_refused(self):
         problems = []
-        for backend, line in GPU_DEVICES:
+        for label, devices in GPU_LISTINGS:
             with tempfile.TemporaryDirectory() as d:
-                f = self._fixture(d, ["printf 'Available devices:\\n  " + line
-                                      + "\\n'", "exit 0"])
+                f = self._fixture(d, _listing_probe_lines(devices))
                 captured = io.StringIO()
                 rc, raised, err = None, None, None
                 try:
@@ -758,24 +822,24 @@ class BaseArmLaunch(unittest.TestCase):
                 except Exception as exc:
                     err = exc
                 if err is not None:
-                    problems.append(f"{backend}: main raised "
+                    problems.append(f"{label}: main raised "
                                     f"{type(err).__name__}: {err}")
                     continue
                 if raised is None:
-                    problems.append(f"{backend}: no refusal, main returned {rc}")
+                    problems.append(f"{label}: no refusal, main returned {rc}")
                 else:
-                    expected = DEVICE_REFUSAL_TEMPLATE.format(bin=f["fake"],
-                                                              line=line)
+                    expected = DEVICE_REFUSAL_TEMPLATE.format(
+                        bin=f["fake"], line=devices[0])
                     if str(raised) != expected:
-                        problems.append(f"{backend}: the refusal text is "
+                        problems.append(f"{label}: the refusal text is "
                                         f"{str(raised)!r}")
                     elif "\n" in str(raised):
-                        problems.append(f"{backend}: the refusal is not one line")
+                        problems.append(f"{label}: the refusal is not one line")
                 for suffix in ("", ".child-env", ".manifest.json"):
                     if os.path.exists(f["out"] + suffix):
-                        problems.append(f"{backend}: {f['out']}{suffix} written")
+                        problems.append(f"{label}: {f['out']}{suffix} written")
                 if captured.getvalue() != "":
-                    problems.append(f"{backend}: stdout was "
+                    problems.append(f"{label}: stdout was "
                                     f"{captured.getvalue()!r}")
         self.assertEqual(problems, [])
 
@@ -805,6 +869,22 @@ class BaseArmLaunch(unittest.TestCase):
                     if child.get(name) != "0":
                         problems.append(f"the child's {name} is "
                                         f"{child.get(name)!r}")
+            recorded = None
+            argv_path = f["out"] + ".argv"
+            if not os.path.exists(argv_path):
+                problems.append("the child recorded no argv")
+            else:
+                with open(argv_path) as fh:
+                    recorded = fh.read().splitlines()
+            if recorded is None:
+                pass
+            elif "-ngl" not in recorded:
+                problems.append("the child's argv has no -ngl")
+            elif recorded[recorded.index("-ngl") + 1] != "0":
+                problems.append("the child's -ngl is "
+                                f"{recorded[recorded.index('-ngl') + 1]!r}")
+            if recorded is not None and "--no-op-offload" not in recorded:
+                problems.append("the child's argv has no --no-op-offload")
         self.assertEqual(problems, [])
 
     def test_the_manifest_records_the_device_listing(self):
@@ -870,6 +950,20 @@ class BaseArmLaunch(unittest.TestCase):
             cases.append(("not run", f_absent,
                           PROBE_FAILURE_TEMPLATE.format(bin=missing,
                                                         rc="not run")))
+            d_junk = os.path.join(root, "junk")
+            os.mkdir(d_junk)
+            f_junk = self._fixture(
+                d_junk, ["printf 'hello, not a device listing\\n'", "exit 0"])
+            cases.append(("rc 0, no header", f_junk,
+                          PROBE_FAILURE_TEMPLATE.format(bin=f_junk["fake"],
+                                                        rc=0)))
+            d_head = os.path.join(root, "header")
+            os.mkdir(d_head)
+            f_head = self._fixture(
+                d_head, ["printf 'Available devices:\\n'", "exit 0"])
+            cases.append(("rc 0, header only", f_head,
+                          PROBE_FAILURE_TEMPLATE.format(bin=f_head["fake"],
+                                                        rc=0)))
             for label, f, expected in cases:
                 captured = io.StringIO()
                 rc, raised, err = None, None, None
@@ -896,6 +990,102 @@ class BaseArmLaunch(unittest.TestCase):
                 if captured.getvalue() != "":
                     problems.append(f"{label}: stdout was "
                                     f"{captured.getvalue()!r}")
+        self.assertEqual(problems, [])
+
+    def test_dry_run_skips_the_probe_and_says_so(self):
+        problems = []
+        with tempfile.TemporaryDirectory() as d:
+            f = self._fixture(d, _listing_probe_lines(GPU_LISTINGS[0][1]))
+            captured = io.StringIO()
+            rc, raised, err = None, None, None
+            try:
+                with mock.patch.dict(os.environ, {}, clear=True):
+                    with contextlib.redirect_stdout(captured):
+                        rc = kc.main(f["argv"] + ["--dry-run"])
+            except kc.BaseEnvRefusal as exc:
+                raised = exc
+            except Exception as exc:
+                err = exc
+            if err is not None:
+                problems.append(f"main raised {type(err).__name__}: {err}")
+            elif raised is not None:
+                problems.append(f"--dry-run probed and refused: {raised}")
+            if rc != 0:
+                problems.append(f"--dry-run returned {rc}")
+            lines = captured.getvalue().splitlines()
+            seen = [line for line in lines
+                    if line in (DRY_RUN_PROBE_SKIP_LITERAL,
+                                "[kld-capture] " + DRY_RUN_PROBE_SKIP_LITERAL)]
+            if len(seen) != 1:
+                problems.append(f"the probe-skipped line occurs {len(seen)} times")
+            if os.path.exists(f["out"]):
+                problems.append("the dry run wrote the capture")
+        self.assertEqual(problems, [])
+
+    def test_the_env_block_is_checked_before_the_probe(self):
+        problems = []
+        with tempfile.TemporaryDirectory() as d:
+            f = self._fixture(d, _listing_probe_lines(GPU_LISTINGS[0][1]))
+            captured = io.StringIO()
+            rc, raised, err = None, None, None
+            try:
+                with mock.patch.dict(os.environ,
+                                     {"GGML_OPENCL_FA_PORT": "1"}, clear=True):
+                    with contextlib.redirect_stdout(captured):
+                        rc = kc.main(f["argv"])
+            except kc.BaseEnvRefusal as exc:
+                raised = exc
+            except Exception as exc:
+                err = exc
+            if err is not None:
+                problems.append(f"main raised {type(err).__name__}: {err}")
+            elif raised is not None:
+                if str(raised) != BASE_ENV_REFUSAL_ONE_LITERAL:
+                    problems.append(f"the printed refusal is {str(raised)!r}")
+            else:
+                problems.append(f"no refusal, main returned {rc}")
+            if captured.getvalue() != "":
+                problems.append(f"stdout was {captured.getvalue()!r}")
+            for suffix in ("", ".child-env", ".manifest.json"):
+                if os.path.exists(f["out"] + suffix):
+                    problems.append(f"{f['out']}{suffix} was written")
+        self.assertEqual(problems, [])
+
+    def test_a_probe_that_times_out_refuses(self):
+        problems = []
+        constants = [name for name in dir(kc)
+                     if "TIMEOUT" in name.upper()
+                     and isinstance(getattr(kc, name, None), (int, float))]
+        if not constants:
+            problems.append("no timeout constant to shorten")
+        with tempfile.TemporaryDirectory() as d:
+            f = self._fixture(d, ["sleep 5", "exit 0"])
+            captured = io.StringIO()
+            rc, raised, err = None, None, None
+            try:
+                with mock.patch.dict(os.environ, {}, clear=True):
+                    with contextlib.ExitStack() as stack:
+                        for name in constants:
+                            stack.enter_context(mock.patch.object(kc, name, 0.05))
+                        with contextlib.redirect_stdout(captured):
+                            rc = kc.main(f["argv"])
+            except kc.BaseEnvRefusal as exc:
+                raised = exc
+            except Exception as exc:
+                err = exc
+            expected = PROBE_FAILURE_TEMPLATE.format(bin=f["fake"],
+                                                     rc="timeout")
+            if err is not None:
+                problems.append(f"main raised {type(err).__name__}: {err}")
+            elif raised is None:
+                problems.append(f"no refusal, main returned {rc}")
+            elif str(raised) != expected:
+                problems.append(f"the refusal text is {str(raised)!r}")
+            if captured.getvalue() != "":
+                problems.append(f"stdout was {captured.getvalue()!r}")
+            for suffix in ("", ".child-env", ".manifest.json"):
+                if os.path.exists(f["out"] + suffix):
+                    problems.append(f"{f['out']}{suffix} was written")
         self.assertEqual(problems, [])
 
 
