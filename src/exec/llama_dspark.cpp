@@ -21,8 +21,10 @@
 // - a draft at pos0 is one drafter decode of the block [id_last, mask x 7] at
 //   pos0..pos0+7 (the trained block, as the reference's _block), the anchor row
 //   carrying the ring's f_rnn of pos0 - 1 as its state embedding; the graph runs
-//   the Markov chain over the first n_draft rows (0218) and returns the
-//   chained, softcapped logits; the drafts are their argmax (dspark_pick);
+//   the Markov chain over the first n_draft rows (0218) and returns the drafted
+//   ids, each the in-graph ARGMAX of the row's softcapped logits (0236); a
+//   configuration whose ids path the graph declines keeps the logits, and the
+//   drafts are then dspark_pick's argmax on the host (the same id either way);
 // - the block's K/V then leave the draft cache, so the verify's features land
 //   there; after the verify walk both contexts and the ring are cut at the
 //   accepted end.
@@ -196,6 +198,16 @@ public:
 #endif
         // 0241: the chain over each row's base top-K, the drafted ids out (0: the full chain, the logits out)
         llama_set_dspark_shortlist(ctx_dft_, static_cast<uint32_t>(shortlist_));
+        // 0236: the full chain's drafted ids out of the graph's ARGMAX: no 6.4 MB logits read back a lane a propose and
+        //       no scan on the host. The shortlist asks its own ids; a configuration the ids path does not serve (the
+        //       gate mirrors the shortlist's: a confidence head, a d2t scatter, an LoRA fold, no rnn head, a bias width
+        //       past the vocabulary) keeps the logits path, and draft_multi reads the block's logits then. A red-case
+        //       build keeps the logits path too: reds 3 and 11 mutate dspark_pick, which the ids path never calls (the
+        //       ids path's rule is the CPU test's; red 12's bound is reached either way)
+#if ARCINT_DSPARK_RED == 0
+        llama_set_dspark_ids(ctx_dft_, true);
+        ids_asked_ = true;
+#endif
         // 0243: --llama-dflash-shortlist-probe: a line a verified draft; with the shortlist, the graph's probe too
         if (!probe_path.empty()) {
             probe_ = std::fopen(probe_path.c_str(), "w");
@@ -229,7 +241,11 @@ public:
                   n_draft_, n_block_, n_draft_, ls.c_str(), n_swa_, causal ? "causal" : "non-causal", kvp.type_k.c_str(),
                   kvp.type_v.c_str(), llama_n_ctx(ctx_dft_), n_ubatch_dft_, n_draft_ + 1,
                   shortlist_ > 0 ? log::format("shortlist %d (the chain over each row's base top-%d, the ids out)", shortlist_, shortlist_).c_str()
-                                 : "the full chain (no shortlist)");
+#if ARCINT_DSPARK_RED == 0
+                                 : "the full chain, the ids out (an in-graph ARGMAX)");
+#else
+                                 : "the full chain, the block's logits out (a red-case build: the host's pick)");
+#endif
 #if ARCINT_DSPARK_RED != 0
         log::warn("dspark", "THIS BUILD IS THE DSPARK RED CASE %d (ARCINT_DSPARK_RED): not for serving", ARCINT_DSPARK_RED);
 #endif
@@ -342,25 +358,36 @@ public:
         for (size_t k = 0; k < n_parts; ++k) {
             if (beg[k] < 0) continue;
             DraftPart& p = parts[k];
-            if (rc == 0 && shortlist_ > 0) {
+            if (rc == 0) {
                 ids_.resize(static_cast<size_t>(n_block_));
                 const int n = llama_get_dspark_ids(ctx_dft_, p.seq, ids_.data(), n_block_);
-                if (n < 0 && no_ids_++ == 0)
-                    log::warn("dspark", "lane %d: --llama-dflash-shortlist %d: the drafter's graph returned no ids (the "
-                                        "shortlist path declined this drafter or block): no drafts (counted; logged once)",
-                              p.seq, shortlist_);
-                *p.out = dspark_ids_take(ids_.data(), n, dspark_step_drafts(n_draft_, p.n_max, block_), n_vocab_);
-            } else if (rc == 0) {
-                logits_.resize(static_cast<size_t>(n_block_) * vocab);
-                bool ok = true;
-                for (int i = 0; i < n_block_ && ok; ++i) {
-                    const float* l = llama_get_logits_ith(ctx_dft_, beg[k] + i);
-                    ok             = l != nullptr;
-                    if (ok) std::copy(l, l + vocab, logits_.begin() + static_cast<long>(static_cast<size_t>(i) * vocab));
+                if (n >= 0) {
+                    // 0241/0236: the graph's ids, the shortlist's or the full chain's ARGMAX: no logits were read
+                    *p.out = dspark_ids_take(ids_.data(), n, dspark_step_drafts(n_draft_, p.n_max, block_), n_vocab_);
+                } else if (shortlist_ > 0) {
+                    if (no_ids_++ == 0)
+                        log::warn("dspark", "lane %d: --llama-dflash-shortlist %d: the drafter's graph returned no ids (the "
+                                            "shortlist path declined this drafter or block): no drafts (counted; logged once)",
+                                  p.seq, shortlist_);
+                } else {
+                    // 0236: the full chain's ids path declined this drafter (the construction's gate note names the
+                    // configurations): the graph built the block's logits, the old path reads them and picks on the host
+                    if (ids_asked_ && fallback_++ == 0)
+                        log::warn("dspark", "lane %d: the drafter's graph returned no ids (the full chain's ids path does not "
+                                            "serve this drafter: a confidence head, a d2t scatter, an LoRA fold, no rnn head, "
+                                            "a bias width past the vocabulary): the block's logits are read and picked on the "
+                                            "host (counted; logged once)", p.seq);
+                    logits_.resize(static_cast<size_t>(n_block_) * vocab);
+                    bool ok = true;
+                    for (int i = 0; i < n_block_ && ok; ++i) {
+                        const float* l = llama_get_logits_ith(ctx_dft_, beg[k] + i);
+                        ok             = l != nullptr;
+                        if (ok) std::copy(l, l + vocab, logits_.begin() + static_cast<long>(static_cast<size_t>(i) * vocab));
+                    }
+                    if (ok)
+                        *p.out = dspark_pick(logits_.data(), static_cast<size_t>(n_block_), vocab,
+                                             dspark_step_drafts(n_draft_, p.n_max, block_));
                 }
-                if (ok)
-                    *p.out = dspark_pick(logits_.data(), static_cast<size_t>(n_block_), vocab,
-                                         dspark_step_drafts(n_draft_, p.n_max, block_));
             }
             if (probe_ != nullptr) probe_hold(p);
             // the block leaves; the verify's features land at pos0.. next
@@ -562,6 +589,8 @@ private:
     std::vector<int32_t>  ids_;      // 0241: one block's drafted ids (the shortlist path)
     int                   shortlist_ = 0;
     uint64_t              no_ids_    = 0;   // 0241: blocks the shortlist graph returned no ids for
+    uint64_t              fallback_  = 0;   // 0236: blocks the full chain's ids path declined (their logits were read)
+    bool                  ids_asked_ = false;   // 0236: the full chain's ids are asked for (not in a red-case build)
     // 0243: --llama-dflash-shortlist-probe
     std::FILE*                      probe_ = nullptr;
     std::vector<DsparkProbePending> probe_pending_;   // a lane's draft until its verify

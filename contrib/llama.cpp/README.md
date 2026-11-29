@@ -13616,3 +13616,93 @@ byte-identical to the landed ones): `100% tests passed, 0 tests failed out of 61
 arcint_1.8.3-1_amd64.deb | skipped 1: tls`, and `apply-series: 191 patches applied` (190 before 0234 there). The run
 compiles the kernel text, so a comment line that broke a kernel's syntax would fail the build; no file under
 `tests/` names either kernel, so no case compares their text and none was bent to make this green.
+
+## 0243b-dspark-full-chain-argmax-ids.patch
+
+**The number**: the campaign calls this change 0236, but `apply-series.sh` applies patches in byte order, and a
+`0236-` file would be applied before 0240-0243, whose code is this patch's base (0241's `use_short` gate, the
+ids accessor, 0243's `t_dspark_ids` extraction). It is therefore `0243b` — after 0243, before 0250 — and nothing
+but the file name and the number here changed with it.
+
+**Status: CPU test green; reached on the card with sound drafts, its gain not measured** (the card paragraph at the
+end of this section). Opt-in: `llama_set_dspark_ids(ctx, on)`; arcint's DSpark driver turns it on for the full chain
+(`src/exec/llama_dspark.cpp`). 0241's shortlist path is untouched; with a shortlist asked as well, its ids win.
+
+**Why.** The full chain's drafts were the host's pick over the block's logits: `n_block_` rows of the vocabulary
+(≈8 × 781 KiB = 6.4 MB a lane a propose) copied from the drafter's logits to the host, then `dspark_pick`'s scalar
+scan over ≈1.6M floats (`src/exec/dspark_ring.h`; the HIGHEST id on a tie). 0241 already returns the shortlist's ids
+from an in-graph ARGMAX (`src/models/dflash.cpp`, `ggml_argmax`, 0240's op on the card); the full chain can do the
+same. The device propose 0241 removed was measured on the card (0241's section): the full chain is 37.67 of the
+42.08 ms device propose — 14 vocabulary-wide ADDs at 1.75 ms, 7 cumulative CONCATs at 9.61 ms, 7 `markov_w2` GEMVs
+of 205 MB at 3.37 ms — and an earlier run's full-chain propose at width 3 was 27.65 ms a verify, against the
+shortlist's 6.75 ms. The read-back this patch removes is host-side and is not in those device timings: its
+gain over the logits path has not been measured on the card (owed).
+
+**What** (`src/models/dflash.cpp`, the full-chain branch; `src/llama-dspark-ids.h` the step the graph and the test
+share; `src/llama-cparams.h`, `src/llama-graph.h`, `src/llama-context.h` / `.cpp`, `src/llama-ext.h`: the cparam,
+its setter, the reuse check):
+- a gate modelled on 0241's `use_short`: `use_ids = !use_short && cparams.dspark_ids && is_rnn && !has_conf &&
+  !model.d2t && model.dspark_markov_w2_s == nullptr && w2->ne[1] == n_vocab && n_chain > i_draft_beg`;
+- a drafted step is `dspark_ids_step(base_i, bias, softcap)`: base + the Markov bias, the softcap where the full path
+  applies it (the ARGMAX sees what the host's pick sees), then `ggml_argmax` — [n_blocks] I32. The same node is the
+  chain's `prev`, so the step's logits are scanned once and no logits column is built (`cat` stays null);
+- the `[1, n_blocks]` step rows concat into `res->t_dspark_ids`, I32 [steps, n_blocks] (the layout 0241's accessor
+  reads: `dspark_ids[b*steps + s]`), the graph's output; `res->t_logits` is null on this path, and the rows past the
+  chain are not drafts (the ids path ends before them);
+- the host reads them with the existing `llama_get_dspark_ids` — its plumbing is the tensor's presence, not the
+  shortlist's flag, so no parallel accessor. arcint's driver asks for ids first and takes them through
+  `dspark_ids_take` and `dspark_step_drafts`, so no 6.4 MB copy and no scan on the CPU. The rows keep asking for
+  logits outputs (`shortlist_ == 0`, unchanged): with the ids present the graph has no `t_logits`, and
+  `llama-context.cpp`'s logits extraction is guarded on `t_logits`, so nothing is copied.
+
+**The tie rule is the same id.** `ggml_argmax`'s last maximum (ggml-cpu/vec.h's `ggml_vec_argmax_f32`:
+`if (max == x[i]) idx = i`) is the HIGHEST id among equal maxima — the id `dspark_pick`'s `>=` takes on the host
+logits (`dspark_ring.h:217/237`) and 0240's OpenCL ARGMAX takes on the card. The CPU test asserts it, and a mutation
+of the host rule to the first maximum fails that case (below).
+
+**Configurations that fall back** (each gate term keeps the logits path, as the code ran before this patch; arcint
+then reads the block's logits and picks them on the host with `dspark_pick`, and logs once a lane): a confidence head
+(`dspark_conf_proj`), a reduced draft vocabulary (`d2t`), a `markov_w2` LoRA (`dspark_markov_w2_s`), no rnn head
+(`dspark_joint_proj` absent), a bias width not the vocabulary (`w2->ne[1] != n_vocab`), and a chain with no drafted
+row (`n_chain == i_draft_beg`). The graph builds the block's logits in those (it declines the ids), and only a decode
+whose ids are absent is read on the host: the graph never yields stale logits for the ids path, it yields none. A
+red-case build (`ARCINT_DSPARK_RED != 0`) keeps the logits path as well — reds 3 and 11 mutate `dspark_pick`, which
+the ids path never calls, so their reach is kept; the ids path's own rule is the CPU test's, and red 12's vocabulary
+bound is reached either way.
+
+**Tests** (`test-dspark-shortlist`, the drafter's existing ggml-only unit file; the CPU backend, device-free, no new
+ctest case; the cases after the 0241 ones): `full` — the ids path on base/bias at the columns the full path's
+strided views read, three steps on three blocks: the graph's ids [steps, n_blocks] equal the host rule's pick on the
+same columns (the logits path's `base + bias`, softcapped), every id is inside [0, V), and one block's ids truncate
+to `n_take` like `dspark_step_drafts` cuts the block; `ftie` — two equal maxima on every drafted row (bias 0, the
+softcap on, equal in / equal out): the graph and the host rule both take the HIGHEST id (300 of 7 and 300); `foov` —
+an id outside [0, V) is refused exactly as `dspark_ids_take` refuses it (nothing drafted; negative too).
+
+**Runs** (the recipe host, a stub-free `-DLLAMA_BUILD_TESTS=ON -DGGML_OPENCL=OFF` build of the applied tree,
+`measured-here`): A (red, the tree before this patch: the test includes the ids step the patch adds) —
+`tests/test-dspark-shortlist.cpp:31:10: fatal error: ../src/llama-dspark-ids.h: No such file or directory`, build rc
+2. B (green) — build rc 0; `DSPARKIDS full PASS`, `DSPARKIDS ftie PASS`, `DSPARKIDS foov PASS`, every 0241
+`SHORTLIST` case still PASS, run rc 0. C (mutation, the host rule's `>=` turned into `>` — red 11's first maximum) —
+`DSPARKIDS ftie FAIL: s 0 b 0: graph 300 host 7 (tie at 7/300)` on every block, run rc 1; C2 (the same binary
+rebuilt after the restore) green again, no case changed.
+
+**Recipe** (`measured-here`, the recipe host, on the patch's own branch, with this patch file and the code edits
+byte-identical to the landed ones): `100% tests passed, 0 tests failed out of 61 EXIT 0 deb
+arcint_1.8.3-1_amd64.deb | skipped 1: tls`, and `apply-series: 194 patches applied` (193 before 0243b). The recipe builds arcint against the
+series-applied llama tree (`ARCINT_LLAMA=ON`), so `src/models/dflash.cpp` and the llama context compile there; the
+61 cases are arcint's, and llama's own `test-dspark-shortlist` build is the separate run above.
+
+**On the card** (`measured-here`; the Arc Pro B60, Inkling 2 Mini IQ4_NL, q8_0 K / q4_0 V, one lane of 262,144,
+width 3, greedy, six short prompts at 128 and at 512 completion tokens, the shortlist off against shortlist 512):
+- the ids path was reached: the load line names the full chain with the ids out, and the log of the 12 requests
+  carries no fallback warning;
+- its drafts are sound: at 512 tokens the accept rate is 47.7-82.2 % a prompt (accepted / rejected 37/8, 100/41,
+  114/60, 117/126, 32/22, 133/146), against the shortlist's 48.1-75.0 % (36/12, 99/45, 108/84, 117/126, 32/22,
+  134/142): above on three prompts, equal on two, below on one;
+- the answers, the reasoning text, the finish reasons and the token counts are the same bytes in both runs. That is
+  not the proof: under greedy decoding the verify emits the target's tokens whatever the drafter proposes, so it
+  holds for wrong drafts too.
+
+**Not shown, owed**: the accepted / rejected counts equal to the logits path's on a card run (the same ids), and any
+speed gain over the logits path. The full chain's propose cost 2-3 times the shortlist's a request in that window
+(0.27-1.78 s against 0.11-0.62 s at 512 tokens), which is 0241's reason, not a measurement of this patch.
