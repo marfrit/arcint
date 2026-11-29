@@ -14008,3 +14008,18 @@ cases (7 row counts x 4 projections) stay OK and the 84 `real` / `same` / `dup` 
 minimum 4 the T = 2 and T = 3 cases (32 = 4 routings x 2 row counts x 4 projections) stay on today's per-pair
 launch and are OK; of the 80 that take the arm the 20 `dist` ones (5 row counts x 4 projections) are OK: 60 FAIL /
 52 OK. Any other split is a finding, not a pass.
+
+## 0256-opencl-kq-idg-dispatch-ignored-once.patch
+
+0256: a correction to 0254 -- the two switch warnings that report an ignored value print at most once a process.
+
+**What** (`code`): each of the two lines sits in its own `static std::once_flag` with `std::call_once`, the form
+the TAKEN lines use (`ggml/src/ggml-opencl/ggml-opencl.cpp:3206-3208` and `:3213-3215`), instead of a bare
+`GGML_LOG_WARN` in the loader's body, which can be entered more than once. The conditions and the texts are
+0254's, unchanged: `ggml_opencl: GGML_OPENCL_KQ_ID_GROUP=%s ignored (0 or 1)` and
+`ggml_opencl: GGML_OPENCL_KQ_ID_GROUP_MIN=%s ignored (2..8)`. Nothing else changes: the build, the value used
+afterwards and the `ggml_cl_downgrade` lines next to them are as 0254 left them.
+
+**Checked** (`measured-here`, no card): the applied tree's OpenCL backend compiles and links; `test-opencl-kq-i8`
+prints no `FAIL:` line and exits 0. The line itself needs a card (a value outside the two texts) and is owed
+there.

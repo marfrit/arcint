@@ -1,0 +1,29 @@
+0256: the grouped expert matvec's two "ignored" switch warnings print at most once a process (a static std::once_flag a line, the TAKEN lines' form); the texts are unchanged. The brief's 0256 reserve, used for a correction to 0254.
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 2aac5c7..802d6d2 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -3200,13 +3200,20 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                 {
+                     const char * idg_env     = getenv("GGML_OPENCL_KQ_ID_GROUP");
+                     const char * idg_min_env = getenv("GGML_OPENCL_KQ_ID_GROUP_MIN");
++                    // at most one line a process, as the TAKEN lines' form
+                     if (idg_env != nullptr && idg_env[0] != 0 &&
+                         !(idg_env[0] == '0' && idg_env[1] == 0) && !(idg_env[0] == '1' && idg_env[1] == 0)) {
+-                        GGML_LOG_WARN("ggml_opencl: GGML_OPENCL_KQ_ID_GROUP=%s ignored (0 or 1)\n", idg_env);
++                        static std::once_flag idg_warn_env;
++                        std::call_once(idg_warn_env, [&] {
++                            GGML_LOG_WARN("ggml_opencl: GGML_OPENCL_KQ_ID_GROUP=%s ignored (0 or 1)\n", idg_env);
++                        });
+                     }
+                     if (idg_min_env != nullptr && idg_min_env[0] != 0 &&
+                         !(idg_min_env[0] >= '2' && idg_min_env[0] <= '8' && idg_min_env[1] == 0)) {
+-                        GGML_LOG_WARN("ggml_opencl: GGML_OPENCL_KQ_ID_GROUP_MIN=%s ignored (2..8)\n", idg_min_env);
++                        static std::once_flag idg_warn_min;
++                        std::call_once(idg_warn_min, [&] {
++                            GGML_LOG_WARN("ggml_opencl: GGML_OPENCL_KQ_ID_GROUP_MIN=%s ignored (2..8)\n", idg_min_env);
++                        });
+                     }
+                     if (kq_idg_wanted(idg_env) == 1) {
+                         std::string idg_inc;
