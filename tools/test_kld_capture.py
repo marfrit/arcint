@@ -6,11 +6,17 @@ The cell that matters is the boundary refusal: a capture that cannot serve the
 gate must be refused BY NAME, and the arithmetic of "cannot" has an off-by-one
 in it that is worth pinning from both sides.
 """
+import ast
+import contextlib
+import inspect
+import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -243,6 +249,654 @@ class CorpusLength(unittest.TestCase):
     def test_a_missing_corpus_is_the_runners_error_not_this_check(self):
         self.assertIsNone(
             kc.check_corpus_long_enough("/nonexistent/corpus", 2736))
+
+
+# THE BASE ARM'S FIXED ENVIRONMENT, written out by hand. These literals are
+# the contract; nothing here is derived from `kld_capture` or from its own
+# constants.
+BASE_ENV_BLOCK_LITERAL = (
+    ("GGML_OPENCL_DEPTH_MIX", "0"),
+    ("GGML_OPENCL_LOOP_CONTROL", "0"),
+    ("GGML_OPENCL_FA_PORT", "0"),
+)
+
+BASE_ENV_ZERO_LITERAL = {
+    "GGML_OPENCL_DEPTH_MIX": "0",
+    "GGML_OPENCL_LOOP_CONTROL": "0",
+    "GGML_OPENCL_FA_PORT": "0",
+}
+
+BASE_ENV_LINE_LITERAL = (
+    "[kld-capture] base env (fixed, base arm only): GGML_OPENCL_DEPTH_MIX=0 "
+    "GGML_OPENCL_LOOP_CONTROL=0 GGML_OPENCL_FA_PORT=0")
+
+BASE_ENV_REFUSAL_ONE_LITERAL = (
+    "base arm: GGML_OPENCL_FA_PORT='1' in the environment. The CPU base runs "
+    "only with GGML_OPENCL_DEPTH_MIX=0 GGML_OPENCL_LOOP_CONTROL=0 "
+    "GGML_OPENCL_FA_PORT=0 (each unset or the exact text 0): a base made with "
+    "one of these switches on is not a base. Unset it or set it to 0.")
+
+BASE_ENV_REFUSAL_TWO_LITERAL = (
+    "base arm: GGML_OPENCL_DEPTH_MIX='nofold', GGML_OPENCL_FA_PORT='1' in "
+    "the environment. The CPU base runs only with GGML_OPENCL_DEPTH_MIX=0 "
+    "GGML_OPENCL_LOOP_CONTROL=0 GGML_OPENCL_FA_PORT=0 (each unset or the "
+    "exact text 0): a base made with one of these switches on is not a base. "
+    "Unset it or set it to 0.")
+
+SWITCH_NAMES = ("GGML_OPENCL_DEPTH_MIX", "GGML_OPENCL_LOOP_CONTROL",
+                "GGML_OPENCL_FA_PORT")
+
+# WHAT A CPU-ONLY BINARY LISTS, and what a GPU-backend one names. The listing
+# comes from the pin's `--list-devices`: a header and either `  (none)` or one
+# `  NAME: DESC (...)` line per non-CPU device. The device names are the pin's
+# own: GPUOpenCL, SYCLn, Vulkan<idx>, CUDA<idx>.
+CPU_LISTING_LITERAL = ["Available devices:", "  (none)"]
+
+CPU_PROBE_LINES = ["printf 'Available devices:\\n  (none)\\n'", "exit 0"]
+
+GPU_DEVICES = (
+    ("OpenCL", "GPUOpenCL: Fake accelerator (8192 MiB, 8000 MiB free)"),
+    ("SYCL", "SYCL0: Fake accelerator (8192 MiB, 8000 MiB free)"),
+    ("Vulkan", "Vulkan0: Fake accelerator (8192 MiB, 8000 MiB free)"),
+    ("CUDA", "CUDA0: Fake accelerator (8192 MiB, 8000 MiB free)"),
+)
+
+DEVICE_REFUSAL_TEMPLATE = (
+    "base arm: {bin} lists a non-CPU device, so the base would not be "
+    "CPU-only: {line}")
+
+PROBE_FAILURE_TEMPLATE = (
+    "base arm: {bin} --list-devices failed (rc {rc}); a CPU-only base cannot "
+    "be proven")
+
+BEST_N = kc.balanced_n_ctx()[0]
+
+
+def _write_fake_binary(directory, probe_lines):
+    """A stand-in for `llama-perplexity`. Given `--list-devices` it prints the
+    listing built from `probe_lines`; given a capture invocation it writes its
+    environment and the capture file, whose path is the command's last
+    argument."""
+    path = os.path.join(directory, "fake-perplexity")
+    script = ["#!/bin/sh",
+              'for a in "$@"; do',
+              '  if [ "$a" = "--list-devices" ]; then']
+    script += ["    " + line for line in probe_lines]
+    script += ["  fi", "done",
+               'for a in "$@"; do last="$a"; done',
+               '/usr/bin/env > "$last.child-env"',
+               "printf logits > \"$last\"", ""]
+    with open(path, "w") as fh:
+        fh.write("\n".join(script))
+    os.chmod(path, 0o755)
+    return path
+
+
+def _child_env(out):
+    """The environment the fake child saw, as a dict, or None if it wrote
+    none."""
+    path = out + ".child-env"
+    if not os.path.exists(path):
+        return None
+    env = {}
+    with open(path) as fh:
+        for line in fh.read().splitlines():
+            if "=" in line:
+                name, value = line.split("=", 1)
+                env[name] = value
+    return env
+
+
+class BaseArmEnvironment(unittest.TestCase):
+    """The block `main` hands the base arm's child, as a pure function of the
+    caller's mapping: the three switches are forced to the exact text `0`, and
+    any other text is REFUSED rather than overridden."""
+
+    def test_the_block_is_the_three_switches_at_zero(self):
+        block = getattr(kc, "BASE_ENV_BLOCK", None)
+        self.assertEqual(block, BASE_ENV_BLOCK_LITERAL,
+                         f"the block is {block!r}")
+
+    def test_an_empty_environment_gets_the_block(self):
+        self.assertEqual(kc.base_env({}), BASE_ENV_ZERO_LITERAL)
+
+    def test_zero_is_accepted_and_stays_zero(self):
+        problems = []
+        for name in SWITCH_NAMES:
+            try:
+                got = kc.base_env({name: "0"})
+            except Exception as exc:                       # a refusal is wrong
+                problems.append(f"{name}='0' was refused: {exc}")
+                continue
+            if got != BASE_ENV_ZERO_LITERAL:
+                problems.append(f"{name}='0' gave {got!r}")
+        self.assertEqual(problems, [])
+
+    def test_the_callers_other_variables_are_kept_and_its_mapping_is_not_modified(self):
+        src = {"PATH": "/x", "GGML_OPENCL_PLATFORM": "0", "KLB_MARK": "m"}
+        before = dict(src)
+        expected = {
+            "PATH": "/x",
+            "GGML_OPENCL_PLATFORM": "0",
+            "KLB_MARK": "m",
+            "GGML_OPENCL_DEPTH_MIX": "0",
+            "GGML_OPENCL_LOOP_CONTROL": "0",
+            "GGML_OPENCL_FA_PORT": "0",
+        }
+        got, err = None, None
+        try:
+            got = kc.base_env(src)
+        except Exception as exc:
+            err = exc
+        problems = []
+        if err is not None:
+            problems.append(f"the caller's mapping was refused: {err}")
+        if got != expected:
+            problems.append(f"the result is {got!r}, not {expected!r}")
+        if src != before:
+            problems.append(f"the caller's mapping changed: {src!r}")
+        if got is src:
+            problems.append("the result is the caller's own mapping")
+        self.assertEqual(problems, [])
+
+    def test_any_other_text_is_refused(self):
+        values = ("1", "on", "nofold", "f32", "", " 0", "00", "off")
+        problems = []
+        for name in SWITCH_NAMES:
+            for value in values:
+                try:
+                    kc.base_env({name: value})
+                except kc.BaseEnvRefusal:
+                    continue
+                except Exception as exc:
+                    problems.append(f"{name}={value!r}: raised "
+                                    f"{type(exc).__name__}, not BaseEnvRefusal")
+                else:
+                    problems.append(f"{name}={value!r}: accepted")
+        self.assertEqual(problems, [])
+
+    def test_the_refusal_text_names_the_offenders_in_block_order(self):
+        with self.assertRaises(kc.BaseEnvRefusal) as caught:
+            kc.base_env({"GGML_OPENCL_FA_PORT": "1"})
+        self.assertEqual(str(caught.exception), BASE_ENV_REFUSAL_ONE_LITERAL)
+        with self.assertRaises(kc.BaseEnvRefusal) as caught:
+            kc.base_env({"GGML_OPENCL_FA_PORT": "1",
+                         "GGML_OPENCL_DEPTH_MIX": "nofold",
+                         "GGML_OPENCL_LOOP_CONTROL": "0"})
+        self.assertEqual(str(caught.exception), BASE_ENV_REFUSAL_TWO_LITERAL)
+
+    def test_the_refusal_has_its_own_exit_code(self):
+        problems = []
+        code = getattr(kc, "BASE_ENV_REFUSAL_EXIT", None)
+        if code != 3:
+            problems.append(f"BASE_ENV_REFUSAL_EXIT is {code!r}")
+        cls = getattr(kc, "BaseEnvRefusal", None)
+        if cls is None:
+            problems.append("BaseEnvRefusal is missing")
+        elif not issubclass(cls, RuntimeError):
+            problems.append("BaseEnvRefusal is not a RuntimeError")
+        elif issubclass(cls, kc.CaptureRefusal):
+            problems.append("BaseEnvRefusal is a CaptureRefusal")
+        self.assertEqual(problems, [])
+
+    def test_the_line_names_the_block(self):
+        self.assertEqual(kc.base_env_line(), BASE_ENV_LINE_LITERAL)
+
+
+class BaseArmLaunch(unittest.TestCase):
+    """The launch itself: from `kld_capture.main` down to `subprocess.run`,
+    with a real child process. The base arm is CPU-only, its three switches
+    are fixed to 0 in the child, and the device proof is recorded."""
+
+    def _fixture(self, directory, probe_lines):
+        fake = _write_fake_binary(directory, probe_lines)
+        corpus = os.path.join(directory, "corpus")
+        with open(corpus, "wb") as fh:
+            fh.write(b"x" * (8 * BEST_N))
+        out = os.path.join(directory, "out.dat")
+        argv = ["--reference-bin", fake, "--model", "m", "--corpus", corpus,
+                "--out", out, "--n-ctx", str(BEST_N)]
+        return {"fake": fake, "corpus": corpus, "out": out, "argv": argv}
+
+    def test_the_child_gets_the_block_when_the_caller_set_nothing(self):
+        problems = []
+        for case in ({}, dict(BASE_ENV_ZERO_LITERAL)):
+            with tempfile.TemporaryDirectory() as d:
+                f = self._fixture(d, CPU_PROBE_LINES)
+                captured = io.StringIO()
+                rc, err, added = None, None, []
+                try:
+                    with mock.patch.dict(os.environ, case, clear=True):
+                        with contextlib.redirect_stdout(captured):
+                            rc = kc.main(f["argv"])
+                        added = [n for n in SWITCH_NAMES
+                                 if n not in case and n in os.environ]
+                except Exception as exc:
+                    err = exc
+                label = "caller set nothing" if not case else "caller set 0"
+                if err is not None:
+                    problems.append(f"{label}: main raised "
+                                    f"{type(err).__name__}: {err}")
+                    continue
+                if rc != 0:
+                    problems.append(f"{label}: main returned {rc}")
+                child = _child_env(f["out"])
+                if child is None:
+                    problems.append(f"{label}: the child wrote no environment")
+                else:
+                    for name in SWITCH_NAMES:
+                        if child.get(name) != "0":
+                            problems.append(f"{label}: the child's {name} is "
+                                            f"{child.get(name)!r}")
+                if added:
+                    problems.append(f"{label}: os.environ gained {added}")
+        self.assertEqual(problems, [])
+
+    def test_the_child_keeps_the_callers_other_variables(self):
+        problems = []
+        with tempfile.TemporaryDirectory() as d:
+            f = self._fixture(d, CPU_PROBE_LINES)
+            captured = io.StringIO()
+            err = None
+            try:
+                with mock.patch.dict(os.environ, {"KLB_MARK": "m"},
+                                     clear=True):
+                    with contextlib.redirect_stdout(captured):
+                        kc.main(f["argv"])
+            except Exception as exc:
+                err = exc
+            if err is not None:
+                problems.append(f"main raised {type(err).__name__}: {err}")
+            child = _child_env(f["out"])
+            if child is None:
+                problems.append("the child wrote no environment")
+            else:
+                if child.get("KLB_MARK") != "m":
+                    problems.append("the child's KLB_MARK is "
+                                    f"{child.get('KLB_MARK')!r}")
+                for name in SWITCH_NAMES:
+                    if child.get(name) != "0":
+                        problems.append(f"the child's {name} is "
+                                        f"{child.get(name)!r}")
+        self.assertEqual(problems, [])
+
+    def test_a_switch_that_is_on_refuses_before_the_launch(self):
+        problems = []
+        for name in SWITCH_NAMES:
+            with tempfile.TemporaryDirectory() as d:
+                f = self._fixture(d, CPU_PROBE_LINES)
+                captured = io.StringIO()
+                rc, raised, err = None, False, None
+                try:
+                    with mock.patch.dict(os.environ, {name: "1"}, clear=True):
+                        with contextlib.redirect_stdout(captured):
+                            rc = kc.main(f["argv"])
+                except kc.BaseEnvRefusal:
+                    raised = True
+                except Exception as exc:
+                    err = exc
+                if err is not None:
+                    problems.append(f"{name}=1: main raised "
+                                    f"{type(err).__name__}: {err}")
+                    continue
+                if not raised:
+                    problems.append(f"{name}=1: no refusal, main returned {rc}")
+                for suffix in ("", ".child-env", ".manifest.json"):
+                    if os.path.exists(f["out"] + suffix):
+                        problems.append(f"{name}=1: {f['out']}{suffix} written")
+                if captured.getvalue() != "":
+                    problems.append(f"{name}=1: stdout was "
+                                    f"{captured.getvalue()!r}")
+        self.assertEqual(problems, [])
+
+    def test_dry_run_refuses_too(self):
+        problems = []
+        with tempfile.TemporaryDirectory() as d:
+            f = self._fixture(d, CPU_PROBE_LINES)
+            captured = io.StringIO()
+            raised, err = False, None
+            try:
+                with mock.patch.dict(os.environ,
+                                     {"GGML_OPENCL_LOOP_CONTROL": "f32"},
+                                     clear=True):
+                    with contextlib.redirect_stdout(captured):
+                        kc.main(f["argv"] + ["--dry-run"])
+            except kc.BaseEnvRefusal:
+                raised = True
+            except Exception as exc:
+                err = exc
+            if err is not None:
+                problems.append(f"main raised {type(err).__name__}: {err}")
+            elif not raised:
+                problems.append("--dry-run did not refuse")
+            if captured.getvalue() != "":
+                problems.append(f"stdout was {captured.getvalue()!r}")
+        self.assertEqual(problems, [])
+
+    def test_main_prints_the_line_once_directly_before_the_command(self):
+        problems = []
+        with tempfile.TemporaryDirectory() as d:
+            f = self._fixture(d, CPU_PROBE_LINES)
+            captured = io.StringIO()
+            rc = None
+            with mock.patch.dict(os.environ, {}, clear=True):
+                with contextlib.redirect_stdout(captured):
+                    rc = kc.main(f["argv"] + ["--dry-run"])
+            if rc != 0:
+                problems.append(f"--dry-run returned {rc}")
+            lines = captured.getvalue().splitlines()
+            seen = lines.count(BASE_ENV_LINE_LITERAL)
+            if seen != 1:
+                problems.append(f"the base env line occurs {seen} times")
+            expected = "[kld-capture] " + " ".join(kc.build_command(
+                Args(reference_bin=f["fake"], model="m", corpus=f["corpus"],
+                     out=f["out"], n_ctx=BEST_N, chunks=1)))
+            if seen == 1:
+                at = lines.index(BASE_ENV_LINE_LITERAL)
+                if at + 1 >= len(lines) or lines[at + 1] != expected:
+                    problems.append("the command does not follow the line")
+        self.assertEqual(problems, [])
+
+    def test_the_launch_passes_the_base_environment(self):
+        tree = ast.parse(inspect.getsource(kc))
+        problems = []
+
+        def subprocess_calls(node):
+            found = []
+            for child in ast.walk(node):
+                if isinstance(child, ast.Call):
+                    fn = child.func
+                    if (isinstance(fn, ast.Attribute)
+                            and isinstance(fn.value, ast.Name)
+                            and fn.value.id == "subprocess"):
+                        found.append(child)
+            return found
+
+        all_calls = subprocess_calls(tree)
+        if len(all_calls) != 3:
+            problems.append(f"{len(all_calls)} calls on `subprocess` in the module")
+
+        forbidden = []
+        for child in ast.walk(tree):
+            if isinstance(child, ast.Call):
+                fn = child.func
+                if (isinstance(fn, ast.Attribute)
+                        and isinstance(fn.value, ast.Name)
+                        and fn.value.id == "os"
+                        and (fn.attr in ("system", "popen")
+                             or fn.attr.startswith(("exec", "spawn",
+                                                    "posix_spawn")))):
+                    forbidden.append(fn.attr)
+        if forbidden:
+            problems.append(f"os process calls: {forbidden}")
+
+        main_fn = None
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name == "main":
+                main_fn = node
+        if main_fn is None:
+            problems.append("the module has no `main` function")
+        else:
+            main_calls = subprocess_calls(main_fn)
+            if len(main_calls) != 1:
+                problems.append(f"{len(main_calls)} subprocess calls in main")
+            else:
+                launch = main_calls[0]
+                env_kw = [kw for kw in launch.keywords if kw.arg == "env"]
+                if len(env_kw) != 1:
+                    problems.append("the launch has no single `env` keyword")
+                else:
+                    value = env_kw[0].value
+                    if not isinstance(value, ast.Name):
+                        problems.append("the launch's `env` is not a plain name")
+                    else:
+                        name = value.id
+                        assigns = [n for n in ast.walk(main_fn)
+                                   if isinstance(n, ast.Assign)
+                                   and any(isinstance(t, ast.Name)
+                                           and t.id == name
+                                           for t in n.targets)]
+                        if len(assigns) != 1:
+                            problems.append(f"{len(assigns)} assignments to "
+                                            f"`{name}` in main")
+                        else:
+                            assignment = assigns[0]
+                            call = assignment.value
+                            if not (isinstance(call, ast.Call)
+                                    and isinstance(call.func, ast.Name)
+                                    and call.func.id == "base_env"):
+                                problems.append(f"`{name}` is not base_env(...)")
+                            else:
+                                args = call.args
+                                if (call.keywords or len(args) != 1
+                                        or not isinstance(args[0], ast.Attribute)
+                                        or not isinstance(args[0].value,
+                                                          ast.Name)
+                                        or args[0].value.id != "os"
+                                        or args[0].attr != "environ"):
+                                    problems.append(f"`{name}` is not "
+                                                    "base_env(os.environ)")
+                                if assignment.lineno >= launch.lineno:
+                                    problems.append("the assignment is not "
+                                                    "before the launch")
+        self.assertEqual(problems, [])
+
+    def test_the_command_line_exits_three(self):
+        module = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "kld_capture.py")
+        problems = []
+        cases = ({"GGML_OPENCL_FA_PORT": "1"},
+                 {}, {"GGML_OPENCL_FA_PORT": "0"})
+        for case in cases:
+            with tempfile.TemporaryDirectory() as d:
+                f = self._fixture(d, CPU_PROBE_LINES)
+                argv = [sys.executable, "-I", "-B", module,
+                        "--reference-bin", f["fake"], "--model", "m",
+                        "--corpus", "c", "--out", "o", "--n-ctx",
+                        str(BEST_N), "--dry-run"]
+                proc = subprocess.run(argv, capture_output=True, text=True,
+                                      env=case)
+                want = 3 if case else 0
+                if proc.returncode != want:
+                    problems.append(f"env {case!r}: rc {proc.returncode}, "
+                                    f"wanted {want}")
+                if want == 3:
+                    expected = "REFUSED: " + BASE_ENV_REFUSAL_ONE_LITERAL + "\n"
+                    if proc.stderr != expected:
+                        problems.append(f"env {case!r}: stderr "
+                                        f"{proc.stderr!r}")
+                    if proc.stdout != "":
+                        problems.append(f"env {case!r}: stdout {proc.stdout!r}")
+        self.assertEqual(problems, [])
+
+    def test_the_manifest_records_the_block(self):
+        problems = []
+        with tempfile.TemporaryDirectory() as d:
+            fake = _write_fake_binary(d, CPU_PROBE_LINES)
+            corpus = os.path.join(d, "corpus")
+            with open(corpus, "wb") as fh:
+                fh.write(b"hello")
+            out = os.path.join(d, "out")
+            with open(out, "wb") as fh:
+                fh.write(b"logits")
+            args = Args(reference_bin=fake, corpus=corpus, out=out)
+            man = None
+            try:
+                man = kc.manifest(args, (3, 2044), 0.0, 1.5, 0, "tail")
+            except Exception as exc:
+                problems.append(f"manifest raised {type(exc).__name__}: {exc}")
+            if man is not None:
+                if man.get("base_env") != BASE_ENV_ZERO_LITERAL:
+                    problems.append(f"base_env is {man.get('base_env')!r}")
+                if man.get("base_devices") != CPU_LISTING_LITERAL:
+                    problems.append(f"base_devices is {man.get('base_devices')!r}")
+        self.assertEqual(problems, [])
+
+    def test_the_doc_string_says_what_the_tool_cannot_know(self):
+        doc = kc.__doc__ or ""
+        problems = []
+        for needle in (("THE BASE ARM'S FIXED ENVIRONMENT",) + SWITCH_NAMES
+                       + ("base_env", "cannot know")):
+            if needle not in doc:
+                problems.append(f"the doc string does not contain {needle!r}")
+        self.assertEqual(problems, [])
+
+    def test_a_gpu_backend_binary_is_refused(self):
+        problems = []
+        for backend, line in GPU_DEVICES:
+            with tempfile.TemporaryDirectory() as d:
+                f = self._fixture(d, ["printf 'Available devices:\\n  " + line
+                                      + "\\n'", "exit 0"])
+                captured = io.StringIO()
+                rc, raised, err = None, None, None
+                try:
+                    with mock.patch.dict(os.environ, {}, clear=True):
+                        with contextlib.redirect_stdout(captured):
+                            rc = kc.main(f["argv"])
+                except kc.BaseEnvRefusal as exc:
+                    raised = exc
+                except Exception as exc:
+                    err = exc
+                if err is not None:
+                    problems.append(f"{backend}: main raised "
+                                    f"{type(err).__name__}: {err}")
+                    continue
+                if raised is None:
+                    problems.append(f"{backend}: no refusal, main returned {rc}")
+                else:
+                    expected = DEVICE_REFUSAL_TEMPLATE.format(bin=f["fake"],
+                                                              line=line)
+                    if str(raised) != expected:
+                        problems.append(f"{backend}: the refusal text is "
+                                        f"{str(raised)!r}")
+                    elif "\n" in str(raised):
+                        problems.append(f"{backend}: the refusal is not one line")
+                for suffix in ("", ".child-env", ".manifest.json"):
+                    if os.path.exists(f["out"] + suffix):
+                        problems.append(f"{backend}: {f['out']}{suffix} written")
+                if captured.getvalue() != "":
+                    problems.append(f"{backend}: stdout was "
+                                    f"{captured.getvalue()!r}")
+        self.assertEqual(problems, [])
+
+    def test_a_cpu_only_binary_passes(self):
+        problems = []
+        with tempfile.TemporaryDirectory() as d:
+            f = self._fixture(d, CPU_PROBE_LINES)
+            captured = io.StringIO()
+            rc, err = None, None
+            try:
+                with mock.patch.dict(os.environ, {}, clear=True):
+                    with contextlib.redirect_stdout(captured):
+                        rc = kc.main(f["argv"])
+            except Exception as exc:
+                err = exc
+            if err is not None:
+                problems.append(f"main raised {type(err).__name__}: {err}")
+            if rc != 0:
+                problems.append(f"main returned {rc}")
+            if not os.path.exists(f["out"]):
+                problems.append("the capture was not written")
+            child = _child_env(f["out"])
+            if child is None:
+                problems.append("the child wrote no environment")
+            else:
+                for name in SWITCH_NAMES:
+                    if child.get(name) != "0":
+                        problems.append(f"the child's {name} is "
+                                        f"{child.get(name)!r}")
+        self.assertEqual(problems, [])
+
+    def test_the_manifest_records_the_device_listing(self):
+        problems = []
+        with tempfile.TemporaryDirectory() as d:
+            f = self._fixture(d, CPU_PROBE_LINES)
+            captured = io.StringIO()
+            rc = None
+            with mock.patch.dict(os.environ, {}, clear=True):
+                with contextlib.redirect_stdout(captured):
+                    rc = kc.main(f["argv"])
+            if rc != 0:
+                problems.append(f"main returned {rc}")
+            path = f["out"] + ".manifest.json"
+            man = None
+            if not os.path.exists(path):
+                problems.append("the manifest was not written")
+            else:
+                try:
+                    with open(path) as fh:
+                        man = json.load(fh)
+                except Exception as exc:
+                    problems.append(f"the manifest does not parse: {exc}")
+            if man is not None:
+                if man.get("base_devices") != CPU_LISTING_LITERAL:
+                    problems.append(f"base_devices is "
+                                    f"{man.get('base_devices')!r}")
+            if "Available devices:" in captured.getvalue():
+                problems.append("the device listing went to stdout")
+        self.assertEqual(problems, [])
+
+    def test_the_command_pins_the_base_arm_to_the_cpu(self):
+        problems = []
+        cmd = kc.build_command(Args(n_ctx=BEST_N, chunks=1))
+        if "-ngl" not in cmd:
+            problems.append("the command has no -ngl")
+        elif cmd[cmd.index("-ngl") + 1] != "0":
+            problems.append(f"-ngl is {cmd[cmd.index('-ngl') + 1]!r}")
+        if "--no-op-offload" not in cmd:
+            problems.append("the command has no --no-op-offload")
+        self.assertEqual(problems, [])
+
+    def test_a_probe_that_cannot_prove_the_cpu_refuses(self):
+        problems = []
+        cases = []
+        with tempfile.TemporaryDirectory() as root:
+            d_rc = os.path.join(root, "rc")
+            os.mkdir(d_rc)
+            f_rc = self._fixture(d_rc, ["exit 7"])
+            cases.append(("rc 7", f_rc,
+                          PROBE_FAILURE_TEMPLATE.format(bin=f_rc["fake"],
+                                                        rc=7)))
+            d_absent = os.path.join(root, "absent")
+            os.mkdir(d_absent)
+            corpus = os.path.join(d_absent, "corpus")
+            with open(corpus, "wb") as fh:
+                fh.write(b"x" * (8 * BEST_N))
+            missing = os.path.join(d_absent, "no-such-perplexity")
+            out = os.path.join(d_absent, "out.dat")
+            argv = ["--reference-bin", missing, "--model", "m", "--corpus",
+                    corpus, "--out", out, "--n-ctx", str(BEST_N)]
+            f_absent = {"fake": missing, "out": out, "argv": argv}
+            cases.append(("not run", f_absent,
+                          PROBE_FAILURE_TEMPLATE.format(bin=missing,
+                                                        rc="not run")))
+            for label, f, expected in cases:
+                captured = io.StringIO()
+                rc, raised, err = None, None, None
+                try:
+                    with mock.patch.dict(os.environ, {}, clear=True):
+                        with contextlib.redirect_stdout(captured):
+                            rc = kc.main(f["argv"])
+                except kc.BaseEnvRefusal as exc:
+                    raised = exc
+                except Exception as exc:
+                    err = exc
+                if err is not None:
+                    problems.append(f"{label}: main raised "
+                                    f"{type(err).__name__}: {err}")
+                    continue
+                if raised is None:
+                    problems.append(f"{label}: no refusal, main returned {rc}")
+                elif str(raised) != expected:
+                    problems.append(f"{label}: the refusal text is "
+                                    f"{str(raised)!r}")
+                for suffix in ("", ".child-env", ".manifest.json"):
+                    if os.path.exists(f["out"] + suffix):
+                        problems.append(f"{label}: {f['out']}{suffix} written")
+                if captured.getvalue() != "":
+                    problems.append(f"{label}: stdout was "
+                                    f"{captured.getvalue()!r}")
+        self.assertEqual(problems, [])
 
 
 if __name__ == "__main__":

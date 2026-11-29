@@ -110,6 +110,24 @@ class CaptureRefusal(RuntimeError):
     """A capture that would be taken but could not serve the gate."""
 
 
+# STUB (red): the base arm's fixed environment. The tests in test_kld_capture.py
+# demand the real block, refusal and line; the bodies are the implementer's.
+BASE_ENV_BLOCK = ()
+BASE_ENV_REFUSAL_EXIT = 0
+
+
+class BaseEnvRefusal(RuntimeError):
+    """A base-arm launch refused because of the caller's environment."""
+
+
+def base_env(inherited):
+    return dict(inherited)
+
+
+def base_env_line():
+    return ""
+
+
 def rows_past_boundary(n_ctx, boundary=QSA_BOUNDARY_TOKENS):
     """How many rows of a T-token window the QSA price touches.
 
