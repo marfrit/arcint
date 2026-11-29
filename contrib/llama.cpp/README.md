@@ -13385,7 +13385,9 @@ The Intel gated delta-net prompt kernel stages two token chunks in one local arr
 sub-group block reads; the second chunk starts 4 x CH_FLOATS bytes in (CH_FLOATS = TC x (2 x 128 + NSG x R + 2)),
 so an override `GGML_OPENCL_GDN_INTEL=r_tg,r_pp,nsg,tc` with CH_FLOATS not a multiple of 4 (for example TC 7 with
 NSG x R = 128) read 8 bytes off a 16-byte boundary, where cl_intel_subgroup_local_block_io requires a
-local block read's pointer to be 16-byte aligned (its section 6.13.X.1; a global block read needs 4). The shape check is now `ggml_cl_gdn_intel_shape_ok`
+local block read's pointer to be 16-byte aligned (its section 6.13.X.1, which states the rule for local reads and
+writes only; the 4-byte rule of a global block read is `cl_intel_subgroups`' own). The shape check is now
+`ggml_cl_gdn_intel_shape_ok`
 (ggml-opencl-gdn-shape.h, pure) and refuses such a shape: the existing warning, then the defaults. The default shapes
 (B60: 4, 4, 32, 8; A770: 2, 2, 64, 16) are aligned and unchanged; the kernel is unchanged.
 Tests (`contrib/refkernels/gdn-intel/gdn_shape_test.cpp`, CPU): 13 cases; green rc 0 (13 of 13); the red build
@@ -13486,11 +13488,17 @@ table 2 `SOA ROUTE2: 27 of 27 cases right`, no compiler warning; the red build `
 routing) rc 1, `SOA ROUTE2: 13 of 27 cases right`, its fourteen failures the PLANES rows 1, 6, 7, 8, 9, 10, 17, 18,
 19, 21, 22, 23, 24 and 25 (the four whole re-writes read CONVERT, rows 9 and 19 REFUSE_PARTIAL, the other eight
 REFUSE_VIEW); step 1's red build `-DGGML_CL_SOA_ROUTE_RED` stays red, rc 1, table 1 `4 of 8` (cases 4, 5, 6, 8),
-table 2 `26 of 27` (row 3). Not run on a card here.
+table 2 `26 of 27` (row 3). The tables are host-only; the card runs are the last paragraph of this section.
 `tests/test-opencl-kv-view-write.cpp` (the card): the split cases now expect the view write performed and no warning,
 and a KV-shaped case is added (a split base [4096, 64], rows 8..15 written through a view in two ranges, read back
 through the base) and cases that set a base whole twice (in a non-weights and in a weights buffer) and that
-re-initialise a split base in the same buffer and set it whole again; 88 cases. Not built and not run here (it needs a card).
+re-initialise a split base in the same buffer and set it whole again; 88 cases.
+
+**On the card** (`measured-here`, the Arc Pro B60 capped at 165 W, this series' build): `test-opencl-kv-view-write`
+88 of 88; `swa_ckpt_probe --exact` at q8_0 K / q4_0 V, 0 differing bytes; a KV-stream run with its needle found; the
+full op suite 14,127 of 14,284, its failing set equal to the 157 known (no new, none gone); Inkling 2 Mini, the
+dense 27B and Inkling with DSpark (and Flash-Next on the Arc Pro B70) load and answer right, with no refusal line
+and no CPU node reading a split weight.
 
 ## 0232-opencl-fa-port-bias-viewoffs.patch
 
@@ -13595,7 +13603,11 @@ a switch is asked: with the env unset nothing prints, and the environment read s
   lines, the two 520-K shape-ne00 rows and the 520-row shape-ne01 row.
 - B2 (control): B's binary again, `all OK`, rc 0. No row was changed to fit.
 
-Owed: a card check of the served log (no new DOWNGRADE key on a decode or a verify under the switch), in a bundled card window. The rule and its rows are host-only.
+**On the card** (`measured-here`, the landing card windows: the Arc Pro B60, Inkling 2 Mini served with the unit's
+switches, `GGML_OPENCL_KQ_MM_ID_I8=1` among them, DSpark at shortlist 512 and at 0, six greedy prompts at 128 and 512
+tokens an arm): 0 `MUL_MAT_ID` DOWNGRADE lines in the served logs, so no new key on a decode or a verify under the
+switch, and the 64-pair int8 route TAKEN for iq4_nl and q8_0. The rule and its rows are host-only. Flash-Next's unit
+does not set the switch; its served log on the same build has no `MUL_MAT_ID` DOWNGRADE line (`measured-here`).
 
 ## 0234-opencl-fa-surface-zero-read-comments.patch
 
@@ -13786,9 +13798,13 @@ block became a GET_ROWS a step (fold and bias). The `ml3` / `ml1` cases build th
 `dflash.cpp`'s branch is compiled by the recipe and executed by no test. Nothing was measured for timing; the
 copies' bytes are the code's own shapes.
 
-**Owed, in a bundled card window**: six greedy prompts at shortlist 512 on the card, the accepted / rejected counts
-equal to those of the series before this patch (0243b's section: 36/12, 99/45, 108/84, 117/126, 32/22, 134/142 at
-512 tokens).
+**On the card** (`measured-here`, the landing card windows: the Arc Pro B60, Inkling 2 Mini IQ4_NL at q8_0 K /
+q4_0 V, width 3, the six greedy prompts of 0243b's section at 512 tokens, on the build of the whole series): with
+`--llama-dflash-shortlist 512` given and with the flag absent the accepted / rejected counts equal those of the
+series before this patch exactly (0243b's section: 36/12, 99/45, 108/84, 117/126, 32/22, 134/142), the two arms
+equal in every field (counts, content, finish reasons, token counts); with `--llama-dflash-shortlist 0` given they
+equal 0243b's full-chain counts exactly (37/8, 100/41, 114/60, 117/126, 32/22, 133/146). No "returned no ids" line
+in any arm, no kernel fault. Nothing was measured for timing.
 
 **Recipe** (`measured-here`, the recipe host, on the patch's own branch, with the patch file byte-identical to the
 landed one): `100% tests passed, 0 tests failed out of 61 EXIT 0 deb arcint_1.8.3-1_amd64.deb | skipped 1: tls`.

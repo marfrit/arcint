@@ -291,6 +291,24 @@
   the same target, MTP 5 and MTP 7 10/10, not attributed; DFlash2 10/10 at
   32,768); /props dflash.drafts is the drafter's own count; the agent
   unit keeps MTP 5 (docs/campaigns/dflash2-agent.md on the qfndev branch).
+  Or, for Inkling 2 Mini only, its DSpark drafter (1.8.4, opt-in: the same
+  --llama-dflash-gguf FILE with a drafter converted by
+  tools/inkling2_dspark_to_gguf.py; /props dflash.kind "dspark"): four taps
+  of the target after every decode, one drafter decode of the trained 8-row
+  block, a Markov chain over the first --llama-dflash N rows (1-7), greedy
+  drafts verified by the target (lossless), rollback by recurrent snapshot.
+  --llama-dflash-shortlist K (0-1024; absent: 512 for DSpark, the
+  reference serves 256; 0: the full chain; refused nonzero for DFlash2) runs
+  the chain over each row's K best base logits and returns ids from the
+  graph; --llama-dflash-kv K[:V] sets the drafter context's cache types;
+  --llama-dflash-shortlist-probe FILE is a measurement aid (never in a
+  timing run). Refused with --llama-mtp, with --llama-dflash-min-p, for a
+  target that is not Inkling 2. B60 at 165 W, width 3, against DSpark off:
+  K 256 +16.9 / +21.4 / +13.6 % decode at depth 0 / 32k / 77k, K 512 +27.9 %
+  at 32k and +15.8 % at 77k. Limits: B60 and Inkling 2 Mini only; several
+  lanes without --lane-ctx can lose a block's ids to a split draft decode
+  (that lane drafts nothing that step; answers stay right); the KL gate
+  against the CPU base is owed.
 - Context checkpoints (--llama-checkpoints N, --llama-checkpoint-step T):
   per lane, the recurrent state at user messages and near the prompt's end,
   in host memory; a follow-up or an edited message resumes from the newest
@@ -305,6 +323,14 @@
   lazily.
 - Two cards by layers: --device GPU.0,GPU.1 --llama-layer-split K, an expert
   cache per card (--llama-expert-cache A,B), --llama-mtp-card N.
+- GGML_OPENCL_FA_DEC27=1 (1.8.4, opt-in, off by default; patch 0227): the
+  dense 27B hybrid's 4 to 8-row verify attention at q8_0 K / q4_0 V reads
+  the cache in place from 8,192 keys on (2 forces it at every key count,
+  for tests). B60 at 165 W: decode +29.5 % at 77k, +32.4 % at 131k, level
+  at depth 0; KL inside the answer-level bar; B60 only.
+- GGML_OPENCL_Q8_2D=1|2 (opt-in, off by default; patch 0220): dense Q8_0
+  prompt products on the 2D-block GEMM, 1 fp16, 2 int8 (its KL price
+  against 1 is in docs/switches.md).
 - Environment switches: docs/switches.md (operational, tuning, off, red
   case, diagnostic; the opt-in alternatives were removed in 0.8.1).
 
@@ -416,7 +442,10 @@ exists). Moving the pin: contrib/llama.cpp/README.md "Moving the pin".
   past N tokens of a slot's context it decodes one token a round without
   drafting; /props mtp.depth_max).
 - --llama-dflash-gguf FILE, --llama-dflash N (7), --llama-dflash-min-p P,
-  --llama-dflash-ubatch N (64).
+  --llama-dflash-ubatch N (64), --llama-dflash-kv K[:V] (DSpark: f16 as
+  trained, q8_0, q8_0:q4_0), --llama-dflash-shortlist K (0-1024; absent:
+  512 for a DSpark drafter, 0 for DFlash2), --llama-dflash-shortlist-probe
+  FILE (DSpark, a measurement aid).
 - --llama-checkpoints N (32), --llama-checkpoint-step T (8192).
 - --think-eog-mask (off; request field think_eog_mask): while a think block
   is open, the tokens that end the turn are not offered.

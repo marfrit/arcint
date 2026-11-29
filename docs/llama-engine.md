@@ -483,7 +483,8 @@ fall in the text differs between the drafters. Not attributed further
 Opt-in; without the flag nothing changes. A drafter GGUF whose metadata says `dflash.has_markov_context` goes to
 arcint's DSpark driver (`src/exec/llama_dspark.cpp`; every other `dflash` GGUF is DFlash2's, above). It is Inkling 2
 Mini's own speculative drafter, converted from the publisher's checkpoint by `tools/inkling2_dspark_to_gguf.py`
-(`markov_w1` as F32 by default, `--markov-w1`), and the series' patches 0214-0218 and 0240-0243 carry it; the patch
+(`markov_w1` as F32 by default, `--markov-w1`), and the series' patches 0214-0218, 0240-0243b, 0245 and 0246 carry
+it; the patch
 README's sections give the design, the lossless argument and every deviation from the vLLM-XPU reference.
 
 - **What it reads**: four taps of the target (the inputs of three layer visits and the final norm's output) after
@@ -501,7 +502,11 @@ README's sections give the design, the lossless argument and every deviation fro
   measurement. A drafter the shortlist does not serve (a confidence head, d2t, a `markov_w2` LoRA, no rnn head, a
   bias width that is not the vocabulary): with the flag absent it falls back to the full chain after one draft step,
   with one log line; a given K > 0 drafts nothing there and the warning names `--llama-dflash-shortlist 0`. A DFlash2
-  drafter has no Markov chain: it stays off unless the flag is given, and a given nonzero K is refused.
+  drafter has no Markov chain: it stays off unless the flag is given, and a given nonzero K is refused. With
+  `--llama-dflash-shortlist 0` the full chain's drafts are ids from an in-graph ARGMAX too (0243b).
+- **Several lanes**: the ids path needs the draft decode in one ubatch. Lanes without `--lane-ctx` share a draft
+  context that can split it; the ids then come back for the last ubatch's lanes only and the others draft nothing
+  that step, without a line (a known limit; one lane and named lanes are not affected; the answers stay right).
 - **`--llama-dflash-kv K[:V]`**: the drafter context's K/V (f16 as trained, q8_0, q8_0:q4_0).
 - **`--llama-dflash-shortlist-probe FILE`** (a measurement aid, off by default): a JSON line a verified draft with
   the full chain's pick at each position; `tools/dspark_probe_read.py` reads the shortlist's accept price from it. It
@@ -514,7 +519,7 @@ On the Arc Pro B60 capped at 165 W (`measured-here`; Inkling 2 Mini IQ4_NL at q8
 `markov_w1`, K = 256, 768-token code continuations, paired against DSpark off): +16.9 % decode t/s at depth 0,
 +21.4 % at 32,768 and +13.6 % at 77,000, each more than 2 SE; the shortlist's accept 48.6 % against 55.7 % for width
 3 without it, as its probe predicts within the run's spread. The figures and the K sweep are in the CHANGELOG
-("Unreleased") and the patch README's 0241 section. Owed: the KL gate against the CPU base, width 5 against 7.
+("1.8.4") and the patch README's 0241 section. Owed: the KL gate against the CPU base, width 5 against 7.
 
 ## Quantized KV (`--llama-kv K[:V]`)
 

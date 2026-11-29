@@ -583,8 +583,11 @@ service's production flags, Flash-Next's expert cache included
   acceptance task scored 0/10 (MTP 10/10, not attributed), so the agent's
   unit keeps MTP.
   Inkling 2 Mini's own DSpark drafter is opt-in the same way (`--llama-dflash-gguf`
-  with its converted drafter, `--llama-dflash-shortlist K`): on the Arc Pro B60 at
-  165 W it decodes 13.6-21.4 % faster than DSpark off from depth 0 to 77k.
+  with its converted drafter, `--llama-dflash-shortlist K`, absent: K = 512): on the
+  Arc Pro B60 at 165 W, width 3, it decodes faster than DSpark off by 16.9 % at depth 0,
+  21.4 % at 32k and 13.6 % at 77k with K = 256 (the reference's value), and by 27.9 % at
+  32k and 15.8 % at 77k with K = 512 (the default; 52.68 against K = 256's 51.26 t/s at
+  depth 0).
 - One process holds its card's VRAM for its whole lifetime: whatever else
   was serving that card has to stop first.
 - **One card per model on a host with several GPUs.** arcint never splits a
@@ -753,14 +756,25 @@ service's production flags, Flash-Next's expert cache included
   not evict the referenced stored response — it is a lookup, so it refreshes
   that entry's LRU rank like any other read.
 
-## Known limits (1.8.3)
+## Known limits (1.8.4)
 
 - **A build against a llama.cpp tree without patch 0209 keeps no context checkpoints for a sliding-window cache at
   q8_0 / q4_0 K/V on OpenCL** (1.8.1's refusal; a release applies the whole series and is not affected): a follow-up
   that changes earlier text re-reads its prompt there. The load log and `/props` `checkpoints` say so.
 - The q8_0 / q4_0 split conversion has no weights-only rule yet (open since 1.8.1): a whole-tensor write into a
-  non-weights q8_0 / q4_0 tensor converts it to the split layout, after which a checkpoint restore into it is dropped
-  with a WARN. No served path makes such a write (code reading).
+  non-weights q8_0 / q4_0 tensor converts it to the split layout. Since 1.8.4 (patch 0231) a checkpoint restore into
+  such a tensor is written into its two planes, where 1.8.3 dropped it with a WARN; a range that is not whole
+  blocks is refused with a WARN (`REFUSE_ALIGN`), and so is a partial write that would convert a tensor (0230). No
+  served path makes such a write (code reading). The IQ4_NL split set keeps a stale-entry exposure the two
+  others no longer have (a follow-up).
+- **DSpark with several lanes needs named lanes** (`--lane-ctx`). The default shortlist path returns the drafted
+  ids of one draft decode; with several lanes and no `--lane-ctx` that decode can be split into ubatches, the ids
+  come back for the last one only, and a lane that lost its block's ids drafts nothing that step, without a log
+  line. One lane and named lanes are not affected. The answers stay right (every draft is verified); the cost is
+  speed.
+- DSpark is measured on the Arc Pro B60 with Inkling 2 Mini only, at 165 W; its KL gate against the CPU base is
+  owed, and the fallback for a drafter the shortlist does not serve has not run on a card. `GGML_OPENCL_FA_DEC27`
+  is measured on the Arc Pro B60 only, on the dense 27B hybrid at q8_0 K / q4_0 V only.
 - **Inkling 2 Mini needs every layer on the card.** A partial offload (`-ngl` below the layer count) faulted in a
   test at `-ngl 12`: the depth-mix state store is written from every layer, and a CPU layer's copy into the card's
   buffer fails (measured on the development tree; by code also in 1.8.0). arcint's units load every layer.
