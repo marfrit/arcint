@@ -70,10 +70,10 @@ index e673c15..7743bed 100644
      CHECK(ggml_depth_mix_switch("1"), "1 is on");
 diff --git a/tests/test-inkling-defaults.cpp b/tests/test-inkling-defaults.cpp
 new file mode 100644
-index 0000000..aad170e
+index 0000000..aa2f695
 --- /dev/null
 +++ b/tests/test-inkling-defaults.cpp
-@@ -0,0 +1,177 @@
+@@ -0,0 +1,214 @@
 +// 0263 (test, red first): Inkling 2 Mini's four fused arms are environment switches, and today an
 +// unset switch means off - so a user who sets none gets the slow graph, while the production unit
 +// sets all four. The item: with no switch set, Inkling reads exactly what the unit's value reads.
@@ -85,22 +85,25 @@ index 0000000..aad170e
 +//   GGML_OPENCL_LOOP_CONTROL   ggml_loop_control_mode / _min_rows / _small_on / _all_layers (ggml.c)
 +//   GGML_OPENCL_FA_PORT        fa_port_switch                                          (fa_port_gate.h)
 +//   GGML_OPENCL_FA_PORT_SPLIT  fa_port_split_switch(text, force)                       (fa_port_gate.h)
-+// 104 checks: 16 texts x 4 loop-control functions, 9 x 2 depth-mix functions, 10 FA_PORT texts,
-+// 12 FA_PORT_SPLIT (text, force) pairs.
++// 106 checks: 16 texts x 4 loop-control functions, 9 x 2 depth-mix functions, 10 FA_PORT texts,
++// 12 FA_PORT_SPLIT (text, force) pairs, and 2 checks for the SITE's step from the parse function's
++// -1 to 0 (see the section "the site's step").
 +//
-+// PATH or RULE. The six ggml functions are what the product reads today - the model
-+// (src/models/inkling2.cpp), the graph inputs (src/llama-graph.cpp) and the OpenCL backend
-+// (ggml/src/ggml-opencl/ggml-opencl.cpp) call them with getenv's text - so their rows are a PATH
-+// test: the value asserted here is the value those sites compute. fa_port_switch and
-+// fa_port_split_switch have no caller yet: at this commit their rows are a RULE test, and they
-+// become a path test when the three FA_PORT readers and the split reader become calls of them,
-+// which the source cell tests/python/test_inkling_defaults_sites.py demands.
++// PATH or RULE. The six ggml functions are what the product reads today: the model
++// (src/models/inkling2.cpp) and the OpenCL backend (ggml/src/ggml-opencl/ggml-opencl.cpp) call
++// them with getenv's text, so their rows are a PATH test - the value asserted here is the value
++// those sites compute. The graph inputs (src/llama-graph.cpp) read none of the six: they read
++// GGML_OPENCL_FA_PORT themselves, today as an inline parse. fa_port_switch and
++// fa_port_split_switch have no caller yet, so their rows are a RULE test at this commit; they
++// become a path test when the three FA_PORT readers (model, graph inputs, backend) and the key
++// split's reader become calls of them, which the source cell
++// tests/python/test_inkling_defaults_sites.py demands.
 +//
 +// Red by design at this commit, exactly the unset rows: the tree still carries the 1.8.4 bodies of
 +// the six ggml functions and the 1.8.4 parse as the stub of the two fa_port functions. 8 checks
 +// fail - loop-control unset (mode, min_rows, small_on; all_layers is false before and after),
 +// depth-mix unset (switch, fold), FA_PORT unset, and FA_PORT_SPLIT unset with force 0 and force -1.
-+// The summary is "inkling defaults: 104 checks, 8 failed".
++// The summary is "inkling defaults: 106 checks, 8 failed".
 +//
 +// The functions take the text: no getenv and no setenv in this file. No device.
 +#include "ggml.h"
@@ -243,11 +246,45 @@ index 0000000..aad170e
 +    }
 +}
 +
++// -----------------------------------------------------------------------------------------
++// the site's step: GGML_OPENCL_LOOP_CONTROL=<unknown text> -> the arm is off.
++//
++// Both sites read the parse function and turn its -1 into 0 before the arm is consulted:
++// src/models/inkling2.cpp inkling2_loop_control_mode() and ggml/src/ggml-opencl/ggml-opencl.cpp
++// ggml_cl_loop_control_mode(). The rows above test the PARSE function (unknown text -> -1); the
++// rows here test the SITE's step (unknown text -> the arm off), the rule the sites must hold. The
++// sites read getenv() inside a function-local static, so a cell cannot drive them without the
++// process environment. The step is one expression, and the brief fixes it as a pure helper the
++// implementer extracts:
++//
++//     int ggml_loop_control_arm(int mode);   // < 0 -> 0, else mode
++//
++// (that name, in ggml.c next to the other loop-control functions and declared in ggml.h, is the
++// implementer's refactor - exactly as fa_port_switch is theirs for the port), and the source cell
++// tests/python/test_inkling_defaults_sites.py demands BOTH sites end in it. This cell asserts the
++// composition - the parse function's -1 for an unknown text becomes 0 (the arm OFF) at the site -
++// through a copy of the sites' expression, which stands in for that helper so the cell builds at
++// this commit; a site that drops the clamp is caught by the source cell, not here.
++// -----------------------------------------------------------------------------------------
++static int loop_control_site_step(int mode) { return mode < 0 ? 0 : mode; }
++
++static void check_loop_control_site_step(void) {
++    // an unknown text: mode -1 from the parse function, and the arm OFF (0) at the site
++    CHECK(loop_control_site_step(ggml_loop_control_mode("BF16")) == 0,
++          "GGML_OPENCL_LOOP_CONTROL BF16 (unknown): the arm is off at the site, got %d",
++          loop_control_site_step(ggml_loop_control_mode("BF16")));
++    // a known text: the mode is passed through, so the arm stays on
++    CHECK(loop_control_site_step(ggml_loop_control_mode("f32-t2")) == 1,
++          "GGML_OPENCL_LOOP_CONTROL f32-t2: the site keeps mode 1, got %d",
++          loop_control_site_step(ggml_loop_control_mode("f32-t2")));
++}
++
 +int main() {
 +    check_loop_control();
 +    check_depth_mix();
 +    check_fa_port();
 +    check_fa_port_split();
++    check_loop_control_site_step();
 +    std::printf("inkling defaults: %d checks, %d failed\n", g_checks, g_failed);
 +    return g_failed != 0 ? 1 : 0;
 +}

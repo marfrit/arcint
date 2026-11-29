@@ -35,7 +35,7 @@ import unittest
 from pathlib import Path
 
 PROD_DIRS = ("src", "ggml/src", "ggml/include")
-PROD_EXT = (".c", ".cpp", ".h")
+PROD_EXT = (".c", ".cpp", ".h", ".hpp")
 
 MODEL = "src/models/inkling2.cpp"
 GRAPH = "src/llama-graph.cpp"
@@ -91,7 +91,9 @@ class InklingDefaultsSites(unittest.TestCase):
     # ---- the two items 0263 asks for: the FA_PORT readers and the split reader ----
 
     def test_fa_port_sites(self):
-        needle = 'getenv("GGML_OPENCL_FA_PORT")'
+        # the QUOTED name, not the getenv form: a reader that reaches the switch through
+        # ggml_cl_port_env_int or any other helper is an offender here, not an unseen second parse
+        needle = '"GGML_OPENCL_FA_PORT"'
         call = re.compile(r'fa_port_switch\(\s*getenv\(\s*"GGML_OPENCL_FA_PORT"\s*\)\s*\)')
         want = {MODEL: 1, GRAPH: 1, OPENCL: 1}
         bad = []
@@ -100,7 +102,7 @@ class InklingDefaultsSites(unittest.TestCase):
             n, inside = text.count(needle), len(call.findall(text))
             w = want.get(rel, 0)
             if n != w or inside != w:
-                bad.append("%s: %d occurrences of getenv(\"GGML_OPENCL_FA_PORT\"), %d of them inside "
+                bad.append("%s: %d occurrences of \"GGML_OPENCL_FA_PORT\", %d of them inside "
                            "fa_port_switch(getenv(\"GGML_OPENCL_FA_PORT\")), want %d and %d" % (rel, n, inside, w, w))
         self.assertOffenders(bad, "each of the three FA_PORT readers must be the expression "
                                   "fa_port_switch(getenv(\"GGML_OPENCL_FA_PORT\")), and no other product file may read the switch")
@@ -136,7 +138,7 @@ class InklingDefaultsSites(unittest.TestCase):
     # ---- the controls: the two switches that already go through their function ----
 
     def test_depth_mix_sites(self):
-        needle = 'getenv("GGML_OPENCL_DEPTH_MIX")'
+        needle = '"GGML_OPENCL_DEPTH_MIX"'
         sw = re.compile(r'ggml_depth_mix_switch\(\s*getenv\(\s*"GGML_OPENCL_DEPTH_MIX"\s*\)\s*\)')
         fold = re.compile(r'ggml_depth_mix_fold_switch\(\s*getenv\(\s*"GGML_OPENCL_DEPTH_MIX"\s*\)\s*\)')
         want = {MODEL: (2, 1, 1), OPENCL: (1, 1, 0)}
@@ -146,14 +148,14 @@ class InklingDefaultsSites(unittest.TestCase):
             got = (text.count(needle), len(sw.findall(text)), len(fold.findall(text)))
             w = want.get(rel, (0, 0, 0))
             if got != w or got[0] != got[1] + got[2]:
-                bad.append("%s: %d occurrences of getenv(\"GGML_OPENCL_DEPTH_MIX\"), %d inside "
+                bad.append("%s: %d occurrences of \"GGML_OPENCL_DEPTH_MIX\", %d inside "
                            "ggml_depth_mix_switch(...) + %d inside ggml_depth_mix_fold_switch(...), want %s"
                            % (rel, got[0], got[1], got[2], str(w)))
         self.assertOffenders(bad, "the depth mix's three sites must each be a call of its switch's function, "
                                   "and no other product file may read the switch")
 
     def test_loop_control_sites(self):
-        needle = 'getenv("GGML_OPENCL_LOOP_CONTROL")'
+        needle = '"GGML_OPENCL_LOOP_CONTROL"'
         mode = re.compile(r'const char \* e = getenv\(\s*"GGML_OPENCL_LOOP_CONTROL"\s*\)\s*;\s*'
                           r'const int m = ggml_loop_control_mode\(e\)')
         mn = re.compile(r'ggml_loop_control_min_rows\(\s*getenv\(\s*"GGML_OPENCL_LOOP_CONTROL"\s*\)\s*\)')
@@ -167,7 +169,7 @@ class InklingDefaultsSites(unittest.TestCase):
                    len(allayers.findall(text)), len(small.findall(text)))
             w = want.get(rel, (0, 0, 0, 0, 0))
             if got != w or got[0] != got[1] + got[2] + got[3] + got[4]:
-                bad.append("%s: %d occurrences of getenv(\"GGML_OPENCL_LOOP_CONTROL\") (mode %d, min_rows %d, "
+                bad.append("%s: %d occurrences of \"GGML_OPENCL_LOOP_CONTROL\" (mode %d, min_rows %d, "
                            "all_layers %d, small_on %d), want %s" % (rel, got[0], got[1], got[2], got[3], got[4], str(w)))
         self.assertOffenders(bad, "the loop control's five sites must each be a call of the knob's function, the "
                                   "mode read the two-step form, and no other product file may read the switch")
@@ -182,6 +184,35 @@ class InklingDefaultsSites(unittest.TestCase):
                                % (rel, n, needle[-30:], 1 if rel == home else 0))
         self.assertOffenders(bad, "the two WARN texts must stay exactly as they are, once a process, each in its "
                                   "own file - no new line for the unset case, no lost line for an unknown text")
+
+    def test_unknown_loop_control_text_switches_the_arm_off(self):
+        """The site's own step from the parse function's -1 to 0, at both sites.
+
+        ggml_loop_control_mode returns -1 for a text that is not a value ("BF16", "F32", "f32-t3",
+        "on", "2", the empty text). Neither site may hand that -1 to the graph or the dispatch: the
+        model's step (src/models/inkling2.cpp) and the backend's step
+        (ggml/src/ggml-opencl/ggml-opencl.cpp) each read the mode into m, warn once a process and
+        return 0, so an unknown text leaves the unfused chain and the arm OFF - never a mode the
+        operator did not name. The step is a lambda in a translation unit the device-free cells
+        cannot enter (both functions are file-static and read getenv themselves), so what pins it is
+        the text: the mode read, the guard, the WARN with its exact text, and the return 0 must stand
+        in that order in both files. If the implementation extracts the step into a pure helper, as
+        it does for the port's switch, the helper's own rows belong to test-inkling-defaults.cpp and
+        this method must be extended to name it.
+        """
+        step = re.compile(r'const int m = ggml_loop_control_mode\(e\);\s*if \(m < 0\) \{\s*'
+                          r'(?:LLAMA_LOG_WARN|GGML_LOG_WARN)\([^;]*;\s*return 0;\s*\}\s*return m;')
+        warn = {MODEL: 'LLAMA_LOG_WARN("GGML_OPENCL_LOOP_CONTROL=%s is not a value',
+                OPENCL: 'GGML_LOG_WARN("ggml_opencl: GGML_OPENCL_LOOP_CONTROL=%s is not a value'}
+        bad = []
+        for rel in (MODEL, OPENCL):
+            text = read(rel)
+            n, guarded = len(step.findall(text)), text.count(warn[rel])
+            if (n, guarded) != (1, 1):
+                bad.append("%s: %d sites map the mode's -1 to a return 0 (%d of them right after the "
+                           "WARN of the exact text), want 1 and 1" % (rel, n, guarded))
+        self.assertOffenders(bad, "an unknown GGML_OPENCL_LOOP_CONTROL text must leave the model's chain and the "
+                                  "OpenCL arm off at the site, not hand -1 on: mode read, WARN, return 0, in that order")
 
     # ---- the scope: no other served model reads a switch or emits one of the ops ----
 
