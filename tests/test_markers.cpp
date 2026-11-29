@@ -112,3 +112,16 @@ TEST(no_chat_template_marker_is_typed_literally_in_source_tests_or_docs) {
     }
     CHECK(offenders.empty());
 }
+
+TEST(check_eq_copies_its_operands) {
+    // 48c60d45: CHECK_EQ copies (a) and (b). A `const auto&` binds a subobject of a temporary
+    // (f()[0].second) without lifetime extension; the reference dangles before the comparison.
+    std::ifstream in(kSourceDir + "/tests/harness.h");
+    CHECK(in.good());
+    const std::string h((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    CHECK(h.find("const auto lhs_ = (a);") != std::string::npos);
+    CHECK(h.find("const auto rhs_ = (b);") != std::string::npos);
+    CHECK(h.find("const auto& lhs_") == std::string::npos);
+    CHECK(h.find("const auto& rhs_") == std::string::npos);
+    CHECK(h.find("dangles") != std::string::npos);   // the comment names the trap
+}
