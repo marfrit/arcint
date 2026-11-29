@@ -13900,11 +13900,14 @@ switch on and min 2 / min 4, and the mutation's FAIL / OK sets).
 **Where this differs from the reference and from stage 3c** (`code`): the reference's tiny path runs 4..8 rows
 through its prefill fp16 DPAS tile (its own decode once per block, fp16 math, float out); this arm keeps the int8
 q8_1 dot and calls today's per-pair body once a pair -- the operator's decision is the rounding kept, and the
-reference route stays available through `GGML_OPENCL_KQ_MM_ID_MIN_TOK=4` without any code. Stage 3c's grouped
-`row_dot_multi` was slower: it expanded each 32-block's weight words once and applied them to up to four entries a
-pass (4 x 4 accumulators, a reduction a group), against a served routing with 68 % singleton groups. This kernel
-adds no per-entry work: every pair is the same call with the same arguments, and at 54-68 % singletons a group of
-one still runs one body once (the group's gain, if any, is the band's second and later reads).
+reference route stays available through `GGML_OPENCL_KQ_MM_ID_MIN_TOK=4` without any code. The earlier grouped
+arm, Strata's `row_dot_multi` with up to four entries a group, expanded each 32-block's weight words once and
+applied them to every entry a pass (4 x 4 accumulators, a reduction a group); `docs/concepts.md:1045` carries
+that comparison's measured rows (30.5 -> 29.5 t/s, its IQ2_S isolation 120.6 -> 146.9 us, the 2-15-token grouped
+matvec 7.85 -> 9.18 s on the A770, a 3-token window's measured overlap 28 %). No singleton share of a 4..8-row
+routing is measured in this repository, so no such figure is used here. This kernel adds no per-entry work: every
+pair is the same call with the same arguments, so a group of one still runs one body once (the group's gain, if
+any, is the band's second and later reads).
 
 
 ## 0254-opencl-kq-idg-dispatch.patch
