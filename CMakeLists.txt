@@ -178,7 +178,10 @@ if(ARCINT_LLAMA)
   # 3 the anchor's row drafted, 4 the llama.cpp port's n_max + 1-row block,
   # 5 a checkpoint carries later rows, 6 the step's budget ignored, 7 the anchor reads the row one
   # position early, 8 any target model taken, 9 a checkpoint payload read without its bounds, 10 failed
-  # restores neither counted nor warned. A test build only.
+  # restores neither counted nor warned, 11 the pick takes the first maximum on a tie, 12 a drafted id's
+  # vocabulary bound unchecked, 13 the probe write's results ignored, 14 the default shortlist refused
+  # like a given K, 15 an explicit shortlist 0 read as absent, 16 one lane without ids decides the fallback.
+  # A test build only.
   set(ARCINT_DSPARK_RED "0" CACHE STRING "DSpark red-case mutant (0: none; a test build only)")
   if(NOT ARCINT_DSPARK_RED STREQUAL "0")
     message(WARNING "ARCINT_DSPARK_RED=${ARCINT_DSPARK_RED}: a DSpark red-case build, not for serving")

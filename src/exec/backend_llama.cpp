@@ -66,6 +66,7 @@ extern "C" int stbi_info_from_memory(unsigned char const* buffer, int len, int* 
 #include "exec/llama_layer_split.h"
 #include "exec/opencl_card_select.h"
 #include "exec/llama_spec.h"
+#include "exec/dspark_ring.h"   // dspark_shortlist_resolve
 #include "exec/llama_toolgrammar.h"
 #include "exec/spec_depth.h"   // --llama-mtp-depth-max
 #include "exec/verify_walk.h"
@@ -1199,12 +1200,18 @@ public:
             if (!dspark_ && !cfg.llama_dflash_shortlist_probe.empty())
                 throw std::runtime_error("--llama-dflash-shortlist-probe: the DFlash2 drafter has no Markov chain "
                                          "(the flag is the DSpark drafter's)");
-            if (!dspark_ && cfg.llama_dflash_shortlist > 0)
+            // --llama-dflash-shortlist's value (dspark_shortlist_resolve): the flag's when given; absent, 512 for a
+            // DSpark drafter and 0 (off) for a DFlash2 one — the drafter's kind is known only here. 512 on the card's
+            // measurement against DSpark off: +27.9 % at 32k and +15.8 % at 77k (the K512 card leg), 52.68 against
+            // K = 256's 51.26 t/s at depth 0 (the K sweep). K = 256 met 0241's gate (+16.9 / +21.4 / +13.6 % at
+            // d0 / 32k / 77k). The reference's coding profile serves 256; arcint defaults to 512 on that measurement
+            const int shortlist = dspark_shortlist_resolve(cfg.llama_dflash_shortlist_given, cfg.llama_dflash_shortlist, dspark_);
+            if (!dspark_ && cfg.llama_dflash_shortlist_given && cfg.llama_dflash_shortlist > 0)
                 throw std::runtime_error(log::format("--llama-dflash-shortlist %d: the DFlash2 drafter has no Markov chain "
                                                      "(the flag is the DSpark drafter's)", cfg.llama_dflash_shortlist));
             spec_   = dspark_ ? make_llama_dspark(dflash_model_, ctx_, n_dft, lanes_, cfg.llama_dflash_ubatch, threads,
                                                   cfg.llama_dflash_min_p, cp.kv_unified, cfg.llama_dflash_kv_k,
-                                                  cfg.llama_dflash_kv_v, cfg.llama_dflash_shortlist,
+                                                  cfg.llama_dflash_kv_v, shortlist, cfg.llama_dflash_shortlist_given,
                                                   cfg.llama_dflash_shortlist_probe, err)
                               : make_llama_dflash(dflash_model_, ctx_, n_dft, lanes_, cfg.llama_dflash_ubatch, threads,
                                                   cfg.llama_dflash_min_p, cp.kv_unified, err);

@@ -183,11 +183,12 @@ bool llama_model_is_dspark_markov(const llama_model* model_dft);
 // context cannot be made (a K/V type it cannot take included).
 // kv_k / kv_v: --llama-dflash-kv's types for the draft context ("f16" as trained, "q8_0", "q4_0" for V).
 // shortlist: --llama-dflash-shortlist's K (0: the full chain; patch 0241).
+// shortlist_given: the flag was given; absent, a drafter the shortlist's graph declines falls back to 0.
 // probe_path: --llama-dflash-shortlist-probe's log (empty: off; patch 0243), a line a verified draft.
 std::unique_ptr<LlamaSpec> make_llama_dspark(llama_model* model_dft, llama_context* ctx_tgt, int& n_draft, int n_seq,
                                              int n_ubatch, int threads, double min_p, bool kv_unified,
                                              const std::string& kv_k, const std::string& kv_v, int shortlist,
-                                             const std::string& probe_path, std::string& err);
+                                             bool shortlist_given, const std::string& probe_path, std::string& err);
 
 }  // namespace lgc
 

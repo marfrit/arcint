@@ -5,7 +5,7 @@
 // on a synthetic target (draft, verify walk, rollback) whose output must be the
 // plain loop's, token for token, greedy and sampled.
 //
-// Each red case of dspark_ring.h (ARCINT_DSPARK_RED=1..10) fails at least one
+// Each red case of dspark_ring.h (ARCINT_DSPARK_RED=1..16) fails at least one
 // case here: tests/dflash/build-red.sh's form, run by hand.
 #include "exec/dspark_ring.h"
 #include "exec/verify_walk.h"
@@ -465,4 +465,49 @@ TEST(dspark_kv_plan_reaches_the_draft_context) {
     CHECK_EQ(h.type_k, std::string("q8_0"));
     CHECK_EQ(h.type_v, std::string("q4_0"));
     CHECK(h.flash_attn_on);
+}
+
+// --llama-dflash-shortlist at the load: the flag's value when given (0 is the explicit off), else 512 for a DSpark
+// drafter and 0 for a DFlash2 one. Red 15: an explicit 0 read as absent.
+TEST(dspark_shortlist_resolves_at_the_load) {
+    CHECK_EQ(kDsparkShortlistDefault, 512);
+    CHECK_EQ(dspark_shortlist_resolve(false, 0, true), 512);     // absent, a DSpark drafter: the default
+    CHECK_EQ(dspark_shortlist_resolve(false, 0, false), 0);      // absent, a DFlash2 drafter: off
+    CHECK_EQ(dspark_shortlist_resolve(true, 0, true), 0);        // an explicit 0: off, the full chain
+    CHECK_EQ(dspark_shortlist_resolve(true, 256, true), 256);
+    CHECK_EQ(dspark_shortlist_resolve(true, 1024, true), 1024);
+    CHECK_EQ(dspark_shortlist_resolve(true, 0, false), 0);       // DFlash2, an explicit 0: off
+    CHECK_EQ(dspark_shortlist_resolve(true, 256, false), 256);   // DFlash2, an explicit K: the value (the load refuses it)
+}
+
+// A drafter the graph's shortlist gate declines, as the driver sees it: no ids come back for a block built with
+// K > 0. The row stands for every declined shape (a confidence head, d2t, a markov_w2 LoRA, no rnn head, a bias
+// width off the vocabulary); the nearest to the served drafter is an rnn drafter exported with a markov_w2 LoRA
+// scale, which passes every load check of the driver. With the flag absent the default must not mean "draft
+// nothing": one step without drafts, then --llama-dflash-shortlist 0's path. Red 14: the default refused.
+TEST(dspark_shortlist_default_falls_back_on_a_declined_drafter) {
+    int k = dspark_shortlist_resolve(false, 0, true);            // the flag absent: the load's 512
+    CHECK_EQ(k, 512);
+    CHECK(!dspark_rows_ask_logits(k));                           // step 1: the block asks for no logits
+    CHECK(dspark_no_ids(k, false) == DsparkNoIds::FallBack);     // no ids came back: fall back
+    k = dspark_shortlist_next(k, false);
+    CHECK_EQ(k, 0);                                              // from step 2: the explicit-0 path
+    CHECK(dspark_rows_ask_logits(k));                            // its rows ask for the logits
+    CHECK(dspark_no_ids(k, false) == DsparkNoIds::Logits);       // which are read and picked on the host
+    CHECK_EQ(dspark_shortlist_next(k, false), 0);
+    // a K the flag gave, on the same drafter: refused at every step, the value stays
+    CHECK(dspark_no_ids(256, true) == DsparkNoIds::Refused);
+    CHECK_EQ(dspark_shortlist_next(256, true), 256);
+    CHECK(dspark_no_ids(512, true) == DsparkNoIds::Refused);     // 512 typed by hand is a given K too
+    CHECK(dspark_no_ids(0, true) == DsparkNoIds::Logits);        // an explicit 0: the full chain's own path
+}
+
+// Several lanes in one draft decode: a lane without ids next to a lane with ids is a split decode, not a declined
+// drafter; only a decode where no lane got ids is declined. Red 16: one lane without ids decides.
+TEST(dspark_shortlist_fallback_needs_every_lane_declined) {
+    CHECK(dspark_decode_declined(0, 1));     // one lane, no ids: declined
+    CHECK(dspark_decode_declined(0, 3));     // three lanes, none got ids: declined
+    CHECK(!dspark_decode_declined(1, 1));    // a split decode: one lane got ids
+    CHECK(!dspark_decode_declined(2, 0));    // all got ids
+    CHECK(!dspark_decode_declined(0, 0));    // no lane drafted
 }

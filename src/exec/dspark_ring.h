@@ -212,6 +212,60 @@ inline std::vector<int> dspark_ids_take(const int32_t* ids, int n, int n_take, i
     return out;
 }
 
+// --llama-dflash-shortlist's value at the load (backend_llama.cpp, where the drafter's kind is known): the flag's
+// when it was given (0 is the explicit off); absent, kDsparkShortlistDefault for a DSpark drafter and 0 (off) for a
+// DFlash2 one, which has no Markov chain. Red 15: an explicit 0 read as absent.
+constexpr int kDsparkShortlistDefault = 512;
+inline int dspark_shortlist_resolve(bool given, int value, bool is_dspark) {
+#if ARCINT_DSPARK_RED == 15
+    (void) given;
+    if (value > 0) return value;
+    return is_dspark ? kDsparkShortlistDefault : 0;
+#else
+    if (given) return value;
+    return is_dspark ? kDsparkShortlistDefault : 0;
+#endif
+}
+
+// Whether a draft block's rows ask for logits: only the full chain (K = 0) may read them; the shortlist's graph
+// returns ids and its rows ask for none.
+inline bool dspark_rows_ask_logits(int k_step) { return k_step == 0; }
+
+// What a draft step does when the drafter's graph returned no ids (llama_get_dspark_ids < 0 after a decode that
+// succeeded) for a block built with shortlist k_step. K = 0: the full chain's logits are read and picked on the
+// host. K > 0: the graph's shortlist gate declined this drafter (a confidence head, a d2t table, a markov_w2 LoRA,
+// no rnn head, a bias width that is not the vocabulary, no drafted row) and the block asked for no logits, so this
+// step has no drafts; a K the flag gave is refused at every step (the warning names --llama-dflash-shortlist 0),
+// the default falls back to 0 for the steps after it. Red 14: the default refused like a given K.
+enum class DsparkNoIds { Logits, FallBack, Refused };
+inline DsparkNoIds dspark_no_ids(int k_step, bool given) {
+    if (k_step <= 0) return DsparkNoIds::Logits;
+#if ARCINT_DSPARK_RED == 14
+    (void) given;
+    return DsparkNoIds::Refused;
+#else
+    return given ? DsparkNoIds::Refused : DsparkNoIds::FallBack;
+#endif
+}
+
+// The shortlist the next block is built with after such a step.
+inline int dspark_shortlist_next(int k_step, bool given) {
+    return dspark_no_ids(k_step, given) == DsparkNoIds::FallBack ? 0 : k_step;
+}
+
+// Whether this draft decode's no-ids lanes mean a declined drafter: only when no lane of the decode got ids. With
+// several lanes a non-unified draft context can split the decode into ubatches and the graph's ids come back for the
+// last one only, so a lane without ids next to a lane with ids is that split, not a declined drafter. Red 16: one
+// lane without ids decides, whatever the others got.
+inline bool dspark_decode_declined(int lanes_with_ids, int lanes_without_ids) {
+#if ARCINT_DSPARK_RED == 16
+    (void) lanes_with_ids;
+    return lanes_without_ids > 0;
+#else
+    return lanes_without_ids > 0 && lanes_with_ids == 0;
+#endif
+}
+
 // The greedy drafts of one block: the argmax of draft rows 1..n of the block's
 // logits (`n_rows` rows of `vocab` floats; row 0 is the anchor's and drafts
 // nothing), n = min(n_take, n_rows - 1). On a tie the HIGHEST id: ggml's ARGMAX

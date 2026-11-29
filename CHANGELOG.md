@@ -72,9 +72,13 @@ point into `DESIGN.md` at the tag `openvino-history` (`docs/history.md`).
   tie rule; no graph arcint serves has one today, the first upstream path it moves is mtmd's mimo-audio;
   `GGML_OPENCL_ARGMAX=0` leaves it to the CPU), `/props` carries `dflash.kind`, and the
   speculative path takes one more lock a request.
-  - **`--llama-dflash-shortlist K`** (patch 0241, opt-in, 1-1024): the Markov chain over each draft row's K best base
-    logits instead of the whole vocabulary, as the reference's coding profile (K = 256), and the drafter's graph
-    returns the drafted ids instead of the block's logits. New op variant `ggml_top_k_ordered` (ties at the cut to
+  - **`--llama-dflash-shortlist K`** (patch 0241; 0-1024, 0 off; absent: 512 for a DSpark drafter, a DFlash2 drafter
+    stays off): the Markov chain over each draft row's K best base logits instead of the whole vocabulary, and the
+    drafter's graph returns the drafted ids instead of the block's logits. The reference's coding profile serves
+    K = 256; arcint defaults to 512 on its card measurement against DSpark off on the Arc Pro B60 at 165 W,
+    width 3 (K = 512 +27.9 % at 32k and +15.8 % at 77k; 52.68 against K = 256's 51.26 t/s at depth 0). A drafter the shortlist does not serve falls back to the
+    full chain with one log line when the flag is absent; a given K > 0 drafts nothing there and the warning names
+    `--llama-dflash-shortlist 0`. New op variant `ggml_top_k_ordered` (ties at the cut to
     the higher index, ascending output; CPU and OpenCL). Before it, 37.7 of the 42.1 ms device propose (width 7,
     depth 0) was the vocabulary-wide chain.
   - **OpenCL ARGMAX** (patches 0240, 0242; on once applied, `GGML_OPENCL_ARGMAX=0` leaves it to the CPU): one

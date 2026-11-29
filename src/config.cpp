@@ -397,6 +397,14 @@ std::string usage_text() {
         "                            trained), q8_0 or q8_0:q4_0 (DFlash2: f16 only)\n"
         "  --llama-dflash-ubatch N   the DFlash2 drafter's ubatch, 8-512 (default 64):\n"
         "                            its compute buffer holds N rows of logits\n"
+        "  --llama-dflash-shortlist K the DSpark chain over each row's K best base\n"
+        "                            logits, the drafted ids out of the graph (0-1024;\n"
+        "                            0: off, the full chain; absent: 512, the DSpark\n"
+        "                            drafter's default). A drafter the shortlist does\n"
+        "                            not serve (a confidence head, d2t, a markov_w2\n"
+        "                            LoRA, rnn off): absent falls back to the full\n"
+        "                            chain (one log line); a given K > 0 drafts\n"
+        "                            nothing there: give 0\n"
         "  --llama-slot-loan MIB     lend the expert cache's tail layers' slots to a\n"
         "                            prompt of more than the resident chunk (2048) and\n"
         "                            reserve the compute buffers at the prompt's chunk\n"
@@ -658,10 +666,14 @@ ArgParse parse_args(int argc, char** argv, Config& cfg) {
             if (!(k == vt && (k == "f16" || k == "q8_0")) && !(k == "q8_0" && vt == "q4_0"))
                 return fail("--llama-dflash-kv takes f16, q8_0 or q8_0:q4_0");
         } else if (arg == "--llama-dflash-shortlist") {
-            // the reference's coding profile serves 256 (INKLING2_DSPARK_SHORTLIST); the ordered top-k sorts K <= 1024
-            if (!value(v) || !parse_int(v, cfg.llama_dflash_shortlist) || cfg.llama_dflash_shortlist < 1 ||
+            // the reference's coding profile serves 256 (INKLING2_DSPARK_SHORTLIST); the ordered top-k sorts K <= 1024.
+            // 0 is off (the full chain); an absent flag is the DSpark drafter's 512 default, which the load applies (the
+            // drafter's kind is known there, and a DFlash2 one refuses an explicit nonzero K)
+            if (!value(v) || !parse_int(v, cfg.llama_dflash_shortlist) || cfg.llama_dflash_shortlist < 0 ||
                 cfg.llama_dflash_shortlist > 1024)
-                return fail("--llama-dflash-shortlist needs a candidate count from 1 to 1024 (the reference serves 256)");
+                return fail("--llama-dflash-shortlist needs a candidate count from 0 to 1024 (0: off; absent: the DSpark "
+                            "drafter's 512; the reference serves 256)");
+            cfg.llama_dflash_shortlist_given = true;
         } else if (arg == "--llama-dflash-shortlist-probe") {
             // patch 0243, a measurement aid: a JSON line a verified draft (tools/dspark_probe_read.py)
             if (!value(v) || v.empty())

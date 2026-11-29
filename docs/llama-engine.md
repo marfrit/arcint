@@ -492,8 +492,16 @@ README's sections give the design, the lossless argument and every deviation fro
 - **A draft**: one drafter decode of the trained 8-row block at the anchor's position; the Markov chain over the first
   `--llama-dflash N` rows (1-7, default 7) gives N greedy drafts; the target verifies 1 + N rows and rolls back
   through its recurrent snapshots.
-- **`--llama-dflash-shortlist K`** (1-1024, off by default): the chain over each row's K best base logits only, the
-  drafted ids out of the graph instead of the logits; the reference's coding profile serves 256.
+- **`--llama-dflash-shortlist K`** (0-1024; 0 off; absent: 512 for a DSpark drafter, applied at the load): the chain
+  over each row's K best base logits only, the drafted ids out of the graph instead of the logits. Measured on the
+  Arc Pro B60 against DSpark off, paired: K = 256 +16.9 / +21.4 / +13.6 % at d0 / 32k / 77k (each more than 2 SE,
+  0241's gate); K = 512 +27.9 % at 32k and +15.8 % at 77k (the K512 card leg, Arc Pro B60 at 165 W, width 3:
+  ten pairs a depth, each more than 2 SE), and at d0 52.68 against K = 256's
+  51.26 t/s (the K sweep). The reference's coding profile serves 256, and arcint defaults to 512 on that
+  measurement. A drafter the shortlist does not serve (a confidence head, d2t, a `markov_w2` LoRA, no rnn head, a
+  bias width that is not the vocabulary): with the flag absent it falls back to the full chain after one draft step,
+  with one log line; a given K > 0 drafts nothing there and the warning names `--llama-dflash-shortlist 0`. A DFlash2
+  drafter has no Markov chain: it stays off unless the flag is given, and a given nonzero K is refused.
 - **`--llama-dflash-kv K[:V]`**: the drafter context's K/V (f16 as trained, q8_0, q8_0:q4_0).
 - **`--llama-dflash-shortlist-probe FILE`** (a measurement aid, off by default): a JSON line a verified draft with
   the full chain's pick at each position; `tools/dspark_probe_read.py` reads the shortlist's accept price from it. It

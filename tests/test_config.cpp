@@ -492,18 +492,34 @@ TEST(config_llama_cpu_moe_and_threads) {
 
 // --llama-dflash-kv: the drafter context's K/V type (f16 as trained, q8_0, q8_0:q4_0: the pairs the attention kernels
 // take, as --llama-kv); anything else, or the flag without a drafter, is refused
+// --llama-dflash-shortlist: 0 (off) and 1-1024 explicit, 1025 refused; absent, the field stays 0 and the DSpark driver's
+// 512 default applies at the load (the drafter's kind is known there); a drafter is required, and --stub refuses it
 TEST(config_llama_dflash_shortlist) {
     {
         Config cfg;
         CHECK(run({"--gguf", "/m/q.gguf", "--llama-dflash-gguf", "/m/d.gguf"}, cfg).ok);
-        CHECK_EQ(cfg.llama_dflash_shortlist, 0);   // off: the full chain
+        CHECK_EQ(cfg.llama_dflash_shortlist, 0);   // absent: the field's value; the DSpark drafter's 512 default is the load's
+        CHECK(!cfg.llama_dflash_shortlist_given);
+    }
+    {
+        Config cfg;
+        CHECK(run({"--gguf", "/m/q.gguf", "--llama-dflash-gguf", "/m/d.gguf", "--llama-dflash-shortlist", "0"}, cfg).ok);
+        CHECK_EQ(cfg.llama_dflash_shortlist, 0);   // explicit 0: off, the full chain
+        CHECK(cfg.llama_dflash_shortlist_given);
     }
     {
         Config cfg;
         CHECK(run({"--gguf", "/m/q.gguf", "--llama-dflash-gguf", "/m/d.gguf", "--llama-dflash-shortlist", "256"}, cfg).ok);
         CHECK_EQ(cfg.llama_dflash_shortlist, 256);
+        CHECK(cfg.llama_dflash_shortlist_given);
     }
-    for (const char* bad : {"0", "1025", "-1", "x", ""})
+    {
+        Config cfg;
+        CHECK(run({"--gguf", "/m/q.gguf", "--llama-dflash-gguf", "/m/d.gguf", "--llama-dflash-shortlist", "512"}, cfg).ok);
+        CHECK_EQ(cfg.llama_dflash_shortlist, 512);
+        CHECK(cfg.llama_dflash_shortlist_given);
+    }
+    for (const char* bad : {"1025", "-1", "x", ""})
         CHECK(rejected({"--gguf", "/m/q.gguf", "--llama-dflash-gguf", "/m/d.gguf", "--llama-dflash-shortlist", bad}));
     CHECK(rejected({"--gguf", "/m/q.gguf", "--llama-dflash-shortlist", "256"}));   // no drafter
     CHECK(rejected({"--stub", "--llama-dflash-shortlist", "256"}));

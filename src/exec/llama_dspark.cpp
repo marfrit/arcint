@@ -67,8 +67,8 @@ class LlamaDspark final : public LlamaSpec {
 public:
     LlamaDspark(llama_model* model, llama_context* ctx_tgt, int n_draft, int n_seq, int n_ubatch, int threads,
                 double min_p, bool kv_unified, const std::string& kv_k, const std::string& kv_v, int shortlist,
-                const std::string& probe_path, std::string& err)
-        : ctx_tgt_(ctx_tgt), shortlist_(shortlist) {
+                bool shortlist_given, const std::string& probe_path, std::string& err)
+        : ctx_tgt_(ctx_tgt), shortlist_(shortlist), shortlist_given_(shortlist_given) {
         char meta[64] = {};
         llama_model_meta_val_str(model, "general.architecture", meta, sizeof(meta));
         if (std::string(meta) != "dflash") {
@@ -337,7 +337,7 @@ public:
                 const llama_pos pos = static_cast<llama_pos>(p.pos0 + static_cast<size_t>(i));
                 llama_batch_ext_set_pos(bd_, idx, &pos);
                 // the shortlist's graph returns ids, not logits: its rows ask for none (no 6.4 MB read)
-                llama_batch_ext_set_output_logits(bd_, idx, shortlist_ == 0);
+                llama_batch_ext_set_output_logits(bd_, idx, dspark_rows_ask_logits(shortlist_));
                 // the state embedding: f_rnn on the anchor row, zero on the mask rows (0216)
                 float* st = state_.data() + used * w;
                 if (i == 0) std::memcpy(st, ctx, w * sizeof(float));
@@ -355,6 +355,8 @@ public:
         const int rc = llama_process(ctx_dft_, LLAMA_PROCESS_TYPE_DECODE, bd_);
         if (rc != 0) log::warn("dspark", "the drafter's decode failed (%d): no drafts this step", rc);
         const size_t vocab = static_cast<size_t>(n_vocab_);
+        bool fall_back    = false;
+        int  lanes_ids    = 0, lanes_no_ids = 0;
         for (size_t k = 0; k < n_parts; ++k) {
             if (beg[k] < 0) continue;
             DraftPart& p = parts[k];
@@ -362,13 +364,21 @@ public:
                 ids_.resize(static_cast<size_t>(n_block_));
                 const int n = llama_get_dspark_ids(ctx_dft_, p.seq, ids_.data(), n_block_);
                 if (n >= 0) {
+                    ++lanes_ids;
                     // 0241/0236: the graph's ids, the shortlist's or the full chain's ARGMAX: no logits were read
                     *p.out = dspark_ids_take(ids_.data(), n, dspark_step_drafts(n_draft_, p.n_max, block_), n_vocab_);
                 } else if (shortlist_ > 0) {
-                    if (no_ids_++ == 0)
+                    // no ids for this lane: a declined drafter (no lane got ids) or a split decode (another lane did);
+                    // either way no drafts this step. A given K is refused (logged once); the default falls back
+                    // after the loop when the whole decode was declined
+                    ++no_ids_;
+                    ++lanes_no_ids;
+                    if (dspark_no_ids(shortlist_, shortlist_given_) != DsparkNoIds::FallBack && no_ids_ == 1) {
                         log::warn("dspark", "lane %d: --llama-dflash-shortlist %d: the drafter's graph returned no ids (the "
-                                            "shortlist path declined this drafter or block): no drafts (counted; logged once)",
+                                            "shortlist path declined this drafter or block): no drafts; start with "
+                                            "--llama-dflash-shortlist 0 for the full chain (counted; logged once)",
                                   p.seq, shortlist_);
+                    }
                 } else {
                     // 0236: the full chain's ids path declined this drafter (the construction's gate note names the
                     // configurations): the graph built the block's logits, the old path reads them and picks on the host
@@ -392,6 +402,21 @@ public:
             if (probe_ != nullptr) probe_hold(p);
             // the block leaves; the verify's features land at pos0.. next
             llama_memory_seq_rm(llama_get_memory(ctx_dft_), p.seq, static_cast<llama_pos>(p.pos0), -1);
+        }
+        fall_back = dspark_no_ids(shortlist_, shortlist_given_) == DsparkNoIds::FallBack &&
+                    dspark_decode_declined(lanes_ids, lanes_no_ids);
+        if (fall_back) {
+            // the flag was absent: the default must not mean "draft nothing". shortlist_ stays as it was for the
+            // whole loop above (this step's block and its probe were built with it); the next block is the full
+            // chain's, exactly --llama-dflash-shortlist 0's path. Once a process: shortlist_ is 0 afterwards
+            log::warn("dspark", "the default shortlist %d: the drafter's graph returned no ids (the shortlist path does "
+                                "not serve this drafter: a confidence head, a d2t table, a markov_w2 LoRA, no rnn head, "
+                                "a bias width that is not the vocabulary, or no drafted row): no drafts this step, then "
+                                "the full chain as with --llama-dflash-shortlist 0",
+                      shortlist_);
+            shortlist_ = dspark_shortlist_next(shortlist_, shortlist_given_);
+            llama_set_dspark_shortlist(ctx_dft_, static_cast<uint32_t>(shortlist_));
+            if (probe_ != nullptr) llama_set_dspark_probe(ctx_dft_, false);   // as the load leaves it at shortlist 0
         }
     }
 
@@ -588,6 +613,7 @@ private:
     std::vector<float>    logits_;   // one block's logits rows
     std::vector<int32_t>  ids_;      // 0241: one block's drafted ids (the shortlist path)
     int                   shortlist_ = 0;
+    bool                  shortlist_given_ = false;   // --llama-dflash-shortlist was given: a declined K is refused, not replaced.
     uint64_t              no_ids_    = 0;   // 0241: blocks the shortlist graph returned no ids for
     uint64_t              fallback_  = 0;   // 0236: blocks the full chain's ids path declined (their logits were read)
     bool                  ids_asked_ = false;   // 0236: the full chain's ids are asked for (not in a red-case build)
@@ -646,9 +672,9 @@ private:
 std::unique_ptr<LlamaSpec> make_llama_dspark(llama_model* model_dft, llama_context* ctx_tgt, int& n_draft, int n_seq,
                                              int n_ubatch, int threads, double min_p, bool kv_unified,
                                              const std::string& kv_k, const std::string& kv_v, int shortlist,
-                                             const std::string& probe_path, std::string& err) {
+                                             bool shortlist_given, const std::string& probe_path, std::string& err) {
     auto s = std::make_unique<LlamaDspark>(model_dft, ctx_tgt, n_draft, n_seq, n_ubatch, threads, min_p, kv_unified,
-                                           kv_k, kv_v, shortlist, probe_path, err);
+                                           kv_k, kv_v, shortlist, shortlist_given, probe_path, err);
     if (!s->ok() || !err.empty()) return nullptr;
     n_draft = s->n_draft();
     return s;

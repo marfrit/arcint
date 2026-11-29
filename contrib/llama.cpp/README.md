@@ -13048,7 +13048,7 @@ loop that MTP and DFlash2 already run (`generate_spec`, `walk_verify`):
 - a draft is one drafter decode of the trained block at `pos0` (the reference's block; 0218 runs the chain over the
   first `n_draft` rows), the anchor's state embedding the ring's row of `pos0 - 1` (the reference's
   `f_ring[(start - 1) % ring]`); no draft when the ring lacks it (0216's rule). The drafts are the argmax of those rows
-  (the HIGHEST id on a tie: ggml's last maximum, `dspark_ring.h:217/237` and 0240's op; the reference's
+  (the HIGHEST id on a tie: ggml's last maximum, `dspark_ring.h`'s `dspark_pick`, and 0240's op; the reference's
   `argmax(dim=-1)` takes the first, and only an exact tie tells them apart), cut to the step's budget; the block then
   leaves the draft cache;
 - the verify is `1 + drafts` rows of the target (2 to 8: 0226's fused loop controller covers them); after the walk the
@@ -13208,10 +13208,13 @@ work and costs a 2,304-float dequantization and a 9 KiB upload.
 
 ## 0241-dspark-shortlist.patch
 
-**Status: run on the card** (the Arc Pro B60 capped at 165 W, `measured-here`; the results below). Opt-in:
-`llama_set_dspark_shortlist(ctx, K)`, arcint's `--llama-dflash-shortlist K` (1-1024; 0, the default, builds the full
-chain node for node). The reference's coding profile serves K = 256 (`INKLING2_DSPARK_SHORTLIST=256`,
-`scripts/serve-coding-agent.sh`; `inkling_xpu/dspark.py:282-318` at 6b71b90, `code`).
+**Status: run on the card** (the Arc Pro B60 capped at 165 W, `measured-here`; the results below).
+`llama_set_dspark_shortlist(ctx, K)`, arcint's `--llama-dflash-shortlist K` (0-1024; at 0241 opt-in, 0 the default,
+the full chain node for node). arcint's default became 512 later: an absent flag is the DSpark drafter's 512, `0` is
+the explicit off, a DFlash2 drafter stays off. This section's gate was met at K = 256 (below); the 512 rests on the
+K512 card leg and the K sweep (below). The reference's coding profile serves K = 256
+(`INKLING2_DSPARK_SHORTLIST=256`, `scripts/serve-coding-agent.sh`; `inkling_xpu/dspark.py:282-318` at 6b71b90,
+`code`), and arcint defaults to 512 on that measurement.
 
 **Why** (`measured-here`, the DSpark profile's kernel trace, the B60, width 7, depth 0): the full chain is
 37.67 of the 42.08 ms device propose: 14 vocabulary-wide ADDs at 1.75 ms (one work-group a row: V mod 4 = 2), 7
@@ -13280,8 +13283,17 @@ width 3, the F32 `markov_w1`, the unit's sampler, 768-token code continuations; 
   width-3 accept with its shortlist is 50.2 % (its benchmark notes at 6b71b90, `paper`);
 - K at depth 0 (two rounds of five): 128 / 256 / 512 accept 48.7 / 49.6 / 51.6 %, 48.55 / 51.26 / 52.68 t/s,
   propose 6.73 / 6.75 / 6.79 ms a verify;
+- K = 512 against DSpark off, paired (the K512 card leg, ten pairs a depth): +27.9 % at 32,768 (SE 1.36 t/s) and
+  +15.8 % at 77,000 (SE 0.92 t/s), each more than 2 SE;
 - an earlier run on the same card: width 3 with K = 256 against width 3 without the shortlist, 49.23 against 37.15
   t/s (+32.5 %), propose 27.65 -> 6.75 ms a verify, verify 42.59 / 42.43 ms.
+
+**A drafter the gate declines** (arcint's driver, `src/exec/llama_dspark.cpp`, the rules in `dspark_ring.h`): the
+graph returns no ids and the block asked for no logits, so that step drafts nothing. With the flag absent the driver
+then sets the shortlist to 0 (one log line naming the gate's terms) and the next draft step is the full chain's, as
+with `--llama-dflash-shortlist 0`; a K the flag gave is refused at every step, and the warning names
+`--llama-dflash-shortlist 0`. Unit cases `dspark_shortlist_resolves_at_the_load` and
+`dspark_shortlist_default_falls_back_on_a_declined_drafter` (`tests/test_dspark.cpp`; reds 14 and 15).
 
 ## 0242-opencl-argmax-topk-load-on-compute.patch
 
@@ -13659,11 +13671,11 @@ its setter, the reuse check):
 
 **The tie rule is the same id.** `ggml_argmax`'s last maximum (ggml-cpu/vec.h's `ggml_vec_argmax_f32`:
 `if (max == x[i]) idx = i`) is the HIGHEST id among equal maxima — the id `dspark_pick`'s `>=` takes on the host
-logits (`dspark_ring.h:217/237`) and 0240's OpenCL ARGMAX takes on the card. The CPU test asserts it, and a mutation
+logits (`dspark_ring.h`'s `dspark_pick`) and 0240's OpenCL ARGMAX takes on the card. The CPU test asserts it, and a mutation
 of the host rule to the first maximum fails that case (below).
 
 **Configurations that fall back** (each gate term keeps the logits path, as the code ran before this patch; arcint
-then reads the block's logits and picks them on the host with `dspark_pick`, and logs once a lane): a confidence head
+then reads the block's logits and picks them on the host with `dspark_pick`, and logs once a process): a confidence head
 (`dspark_conf_proj`), a reduced draft vocabulary (`d2t`), a `markov_w2` LoRA (`dspark_markov_w2_s`), no rnn head
 (`dspark_joint_proj` absent), a bias width not the vocabulary (`w2->ne[1] != n_vocab`), and a chain with no drafted
 row (`n_chain == i_draft_beg`). The graph builds the block's logits in those (it declines the ids), and only a decode
