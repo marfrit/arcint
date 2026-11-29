@@ -744,6 +744,7 @@ public:
     bool            seen_think_open = false;
     int             delay_ms       = 0;   // lets a cancel arrive mid-decode
     FinishReason    reason         = FinishReason::Stop;
+    bool            input_error    = false;   // generate() throws an InputError, the route's 400
     bool            throw_after    = false;
     size_t          throw_at       = 0;
     GenerationStats counters{};
@@ -757,6 +758,7 @@ public:
 
     FinishReason generate(const GenerationInput& in, int, const TokenCallback& on_piece,
                           GenerationStats& stats) override {
+        if (input_error) throw InputError("tool_grammar: the request's tools are not valid");
         stats.prompt_tokens = 4;
         seen_think_open = in.think_open;
         if (in.stop != nullptr && in.stop->load(std::memory_order_relaxed)) {
@@ -2283,6 +2285,29 @@ TEST(responses_truncation_auto_reports_in_the_non_streamed_resource) {
     CHECK_EQ(t["prompt_tokens_before"].get<int>(), full);
     CHECK_EQ(t["prompt_tokens_after"].get<int>(), one);
     CHECK_EQ(res.body["usage"]["input_tokens"].get<int>(), one);
+}
+
+// An InputError from generate() is the request's own content (the tool grammar
+// the tools cannot be built from): run_response answers it 400 with the
+// responses envelope -- invalid_request, param input -- not a 500.
+TEST(responses_input_error_is_a_400) {
+    Config        cfg;
+    PiecesBackend backend;
+    backend.input_error = true;
+    api::SlotPool slots(1);
+    api::Context  ctx{&cfg, &backend, &slots};
+    json body = base();                       // the file's own minimal response body helper
+    ResponseRequest r;
+    parse_ok(body, r);
+    PreparedResponse prep;
+    CHECK(!api::prepare_response(ctx, std::move(r), prep).has_value());
+    const auto lease = slots.acquire_for(0);
+    const api::HttpResult r2 = api::run_response(ctx, prep, lease.index());
+    CHECK_EQ(r2.status, 400);
+    const json e = r2.body;   // HttpResult::body is already a json: plumbing only
+    CHECK_EQ(e["error"]["type"].get<std::string>(), std::string("invalid_request"));
+    CHECK_EQ(e["error"]["code"].get<std::string>(), std::string("invalid_request"));
+    CHECK_EQ(e["error"]["param"].get<std::string>(), std::string("input"));
 }
 
 // The stream's arcint:truncated event: same fields, v, and before the terminal
