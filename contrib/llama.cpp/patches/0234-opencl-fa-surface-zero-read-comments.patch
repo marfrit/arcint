@@ -1,0 +1,33 @@
+0234: the two FA kernels state the zero-read rule in their text: rows and tokens past the surface height read zeros and their results are dropped (comments only; mul_mm_kq_2d's wording, flash_attn_port's paragraph completed, flash_attn_dpas2's read macros annotated).
+
+diff --git a/ggml/src/ggml-opencl/kernels/flash_attn_dpas2.cl b/ggml/src/ggml-opencl/kernels/flash_attn_dpas2.cl
+index d3a63dd..591b8e8 100644
+--- a/ggml/src/ggml-opencl/kernels/flash_attn_dpas2.cl
++++ b/ggml/src/ggml-opencl/kernels/flash_attn_dpas2.cl
+@@ -67,6 +67,10 @@
+ // The reads use IGC's builtins under the cl_intel_subgroup_2d_block_io
+ // functions: those write a private array, and IGC kept such arrays in
+ // memory (a store and a load a read). Width, height and pitch minus one.
++// Rows past the surface read zeros (the 2D block reads clamp to the surface
++// height, and the QREAD / QREAD2 / KREAD / VREAD macros below pass n_q - 1 and
++// n_kv - 1 and kw - 1 as the clamps); those rows' results are dropped. A shifted
++// row (FA2_RED) is an answer difference, not a fault.
+ ushort8 __builtin_IB_subgroup_block_read_flat_u16_m8k16v1(long base, int w, int h, int p, int2 c);
+ ushort16 __builtin_IB_subgroup_block_read_flat_u16_m8k16v2(long base, int w, int h, int p, int2 c);
+ uint8   __builtin_IB_subgroup_block_read_flat_transpose_u32_k8(long base, int w, int h, int p, int2 c);
+diff --git a/ggml/src/ggml-opencl/kernels/flash_attn_port.cl b/ggml/src/ggml-opencl/kernels/flash_attn_port.cl
+index 1767e77..7101447 100644
+--- a/ggml/src/ggml-opencl/kernels/flash_attn_port.cl
++++ b/ggml/src/ggml-opencl/kernels/flash_attn_port.cl
+@@ -50,8 +50,9 @@
+ //
+ // The red cases the build offers (GGML_OPENCL_FA_PORT_RED): GB_PAD_KEYS_OFF=1
+ // shifts every K/V read one key row up, so the scores are another token's and
+-// the answers differ (the 2D block read clamps at the surface height, so a
+-// shifted row is an answer difference, not a fault); GB_SKIP_SINK drops the
++// the answers differ. Rows and keys past the surface height read zeros (the 2D
++// block read clamps there) and their results are dropped. A shifted row is an
++// answer difference, not a fault. GB_SKIP_SINK drops the
+ // sink's term from the denominator. GB_NO_BIAS (GGML_OPENCL_FA_PORT_PROBE=nobias)
+ // is a timing probe, not a red case: the table is never read, so the difference
+ // to the full kernel is what the table's bytes cost.

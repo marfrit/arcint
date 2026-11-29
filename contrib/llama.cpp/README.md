@@ -13583,3 +13583,36 @@ a switch is asked: with the env unset nothing prints, and the environment read s
 
 Owed: a card check of the served log (no new DOWNGRADE key on a decode or a verify under the switch), in a bundled card window. The rule and its rows are host-only.
 
+## 0234-opencl-fa-surface-zero-read-comments.patch
+
+**The FA kernels' rule on rows past the surface, in their own text.** Both FA kernels read K/V/Q by 2D block reads
+whose clamps live in the read macros and say nothing about what a clamped row returns; `mul_mm_kq_2d.cl:29-30`
+states the rule in the series ("Rows past the matrix and tokens past the last read as zeros (the block loads clamp
+to the surface) and their results are dropped"), and the fact is recorded host-free in the arcint tree,
+`contrib/refkernels/trellis-fa/README.md:806` (the hardware's clamp at the surface height) and `:1400` ("a group
+wholly at or past the extent lands in zero rows"). This patch puts the same rule in the two FA kernels' comments.
+
+- `ggml/src/ggml-opencl/kernels/flash_attn_dpas2.cl`: a four-line block above the
+  `__builtin_IB_subgroup_block_read_flat_*` declarations (the applied tree's 70-73) says that rows past the surface
+  read zeros, that the QREAD / QREAD2 / KREAD / VREAD macros below pass `n_q - 1`, `n_kv - 1` and `kw - 1` as the
+  clamps, that those rows' results are dropped, and that a shifted row (FA2_RED) is an answer difference, not a
+  fault. The declarations and every macro line stay byte-identical.
+- `ggml/src/ggml-opencl/kernels/flash_attn_port.cl`: the red-case paragraph at 53-55 gains the zeros clause: rows
+  and keys past the surface height read zeros (the 2D block read clamps there) and their results are dropped, then,
+  in its own wording, a shifted row is an answer difference, not a fault. No line outside that paragraph moves and
+  the sink sentence keeps its words.
+
+**Comments only; no behaviour, no test, cannot go red.** The change adds no code path, no macro and no case: a
+kernel text that differs in comment lines only compiles to the same program, so there is nothing a red build could
+catch. The proof is (a) and (b):
+
+- (a) every added and removed line of the scoped diff of the two kernel files is a comment: one hunk adding four
+  `+//` lines at 70 in the dpas2 file, one hunk replacing two `-//` lines by three `+//` lines at 53 in the port
+  file; no line starts with anything else and no code token moves.
+- (b) the recipe green (the compile of the embedded kernel text included).
+
+**Recipe** (`measured-here`, the recipe host, on the patch's own branch, with this patch file and both `.cl` edits
+byte-identical to the landed ones): `100% tests passed, 0 tests failed out of 61 EXIT 0 deb
+arcint_1.8.3-1_amd64.deb | skipped 1: tls`, and `apply-series: 191 patches applied` (190 before 0234 there). The run
+compiles the kernel text, so a comment line that broke a kernel's syntax would fail the build; no file under
+`tests/` names either kernel, so no case compares their text and none was bent to make this green.
