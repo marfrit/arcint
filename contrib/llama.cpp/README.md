@@ -13998,8 +13998,13 @@ applied tree's OpenCL backend compiles and links and `test-opencl-kq-i8` is gree
 evidence owed**: the Q8_0 TAKEN line and the `verify=` rows at 4..8 rows with the switch on, and the mutation's
 FAIL / OK sets.
 
-**Card numbers this arm is expected to show** (`inferred`, arithmetic on the note's routing measurement; not
-measured): with `GGML_OPENCL_KQ_ID_GROUP_MIN=2` the 112 `verify=` cases should split 84 FAIL (`real`, `same`,
-`dup`) / 28 OK (`dist`) under the kernel mutation; with the default minimum 4 the T = 2 and T = 3 cases do not
-take the arm, so 60 FAIL / 52 OK. The mutation line is 0253's `KQ_IDG_RED=3` text exactly; any other split is a
-finding, not a pass.
+**Card numbers the arm is expected to show** (`code`, read off this repository's own tables): the 112 cases are
+4 routings x T 2..8 x 4 projections (`tests/test-backend-ops.cpp:14298-14304`), and the largest tile a routing's
+ids give is `real` 2..5, `same` 2..8, `dist` 1 everywhere, `dup` 8 (`tests/test-backend-ops.cpp:6629-6634`); the
+mutation line `if (te.z >= 2 && c == te.z - 1) continue;` (`kernels/mul_mv_iq_q8_1.cl:2681`, the Q8_0 one at
+`:2715`) skips a pair only in a group of two or more, so it acts only where the largest tile is over 1. With
+`GGML_OPENCL_KQ_ID_GROUP_MIN=2` all 112 cases take the arm (the row bound, `kq_i8_ops.inc:381`): the 28 `dist`
+cases (7 row counts x 4 projections) stay OK and the 84 `real` / `same` / `dup` cases FAIL. With the default
+minimum 4 the T = 2 and T = 3 cases (32 = 4 routings x 2 row counts x 4 projections) stay on today's per-pair
+launch and are OK; of the 80 that take the arm the 20 `dist` ones (5 row counts x 4 projections) are OK: 60 FAIL /
+52 OK. Any other split is a finding, not a pass.
