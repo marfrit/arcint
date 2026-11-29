@@ -34,7 +34,11 @@
   27B's verify at q8_0 K / q4_0 V: decode +16.4 % at 77k, +48.9 % at 131k (greedy pair, B60 at 165 W). With no switch set: OpenCL takes F32 ARGMAX;
   a partial write into a q8_0 / q4_0 tensor is refused and a range write into a split one performed (0230, 0231);
   test-backend-ops exits 1 on nothing tested and 77 on no device (0229, 0250). From 1.8.4 on, measured uncapped;
-  earlier releases at 165 W (B60) / 220 W (B70).
+  earlier releases at 165 W (B60) / 220 W (B70). Release evidence, uncapped, against 1.8.3 (B60, 6 pairs a depth):
+  Inkling decode level at depth 0 and 32k, prefill 32k +1.8 %; DSpark on (K 512) against off +27.8 / +21.7 % decode
+  at depth 0 / 32k, prefill 32k -5.1 %; the dense 27B with FA_DEC27 +18.1 % decode at 32k. Known limit: "With Intel
+  compute runtime 26.35 the driver holds about 341 MiB more device memory than with 26.27. For Inkling 2 Mini with
+  DSpark on a 24 GiB card, use --n-ctx 260608, or runtime 26.27; the spill guard refuses and names the size."
 - Version 1.8.3 (2026-11-27): FIX q8_0 / q4_0 KV checkpoints for sliding-window caches on OpenCL (0209, the 1.8.1
   refusal lifted where the tree carries it). NEW --tool-grammar for Inkling 2 Mini (no raw control byte in a JSON
   string); opt-in Xe2 switches for Inkling (0220-0226): at 8:4 KV with all of them, prefill +18-20 %, decode +9 %
@@ -312,7 +316,9 @@
   timing run). Refused with --llama-mtp, with --llama-dflash-min-p, for a
   target that is not Inkling 2. B60 at 165 W, width 3, against DSpark off:
   K 256 +16.9 / +21.4 / +13.6 % decode at depth 0 / 32k / 77k, K 512 +27.9 %
-  at 32k and +15.8 % at 77k. Limits: B60 and Inkling 2 Mini only; several
+  at 32k and +15.8 % at 77k. Uncapped (2026-11-29, K 512, 6 pairs a depth):
+  +27.8 % at depth 0, +21.7 % at 32k; the 32k prompt pass -5.1 % against
+  DSpark off. Limits: B60 and Inkling 2 Mini only; several
   lanes without --lane-ctx can lose a block's ids to a split draft decode
   (that lane drafts nothing that step; answers stay right); the KL gate
   against the CPU base is owed.
@@ -335,9 +341,12 @@
   the cache in place from 8,192 keys on (2 forces it at every key count,
   for tests). B60 at 165 W, a greedy pair: decode 25.81 -> 30.05 t/s at 77k
   (+16.4 %), 15.41 -> 22.94 at 131k (+48.9 %), level at depth 0; KL inside the answer-level bar; B60 only.
+  Uncapped, the 1.8.4 series against 1.8.3 (2026-11-29): 31.28 -> 36.94 t/s
+  at 32k (+18.1 %), level at depth 0.
 - GGML_OPENCL_Q8_2D=1|2 (opt-in, off by default; patch 0220): dense Q8_0
   prompt products on the 2D-block GEMM, 1 fp16, 2 int8 (its KL price
-  against 1 is in docs/switches.md).
+  against 1 is in docs/switches.md). 2 is the Inkling unit's setting (the
+  operator's decision after its agent check passed, 2026-11-29).
 - Environment switches: docs/switches.md (operational, tuning, off, red
   case, diagnostic; the opt-in alternatives were removed in 0.8.1).
 

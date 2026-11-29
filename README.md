@@ -587,7 +587,8 @@ service's production flags, Flash-Next's expert cache included
   Arc Pro B60 at 165 W, width 3, it decodes faster than DSpark off by 16.9 % at depth 0,
   21.4 % at 32k and 13.6 % at 77k with K = 256 (the reference's value), and by 27.9 % at
   32k and 15.8 % at 77k with K = 512 (the default; 52.68 against K = 256's 51.26 t/s at
-  depth 0).
+  depth 0). Uncapped (2026-11-29, K = 512, 6 pairs a depth): 27.8 % at depth 0 and 21.7 %
+  at 32k, with the 32k prompt pass 5.1 % slower than DSpark off.
 - One process holds its card's VRAM for its whole lifetime: whatever else
   was serving that card has to stop first.
 - **One card per model on a host with several GPUs.** arcint never splits a
@@ -758,6 +759,9 @@ service's production flags, Flash-Next's expert cache included
 
 ## Known limits (1.8.4)
 
+- **Intel compute runtime 26.35** (the operator's wording): "With Intel compute runtime 26.35 the driver holds
+  about 341 MiB more device memory than with 26.27. For Inkling 2 Mini with DSpark on a 24 GiB card, use --n-ctx
+  260608, or runtime 26.27; the spill guard refuses and names the size."
 - **A build against a llama.cpp tree without patch 0209 keeps no context checkpoints for a sliding-window cache at
   q8_0 / q4_0 K/V on OpenCL** (1.8.1's refusal; a release applies the whole series and is not affected): a follow-up
   that changes earlier text re-reads its prompt there. The load log and `/props` `checkpoints` say so.
@@ -772,10 +776,12 @@ service's production flags, Flash-Next's expert cache included
   come back for the last one only, and a lane that lost its block's ids drafts nothing that step, without a log
   line. One lane and named lanes are not affected. The answers stay right (every draft is verified); the cost is
   speed.
-- DSpark is measured on the Arc Pro B60 with Inkling 2 Mini only, at 165 W; its KL gate against the CPU base is
-  owed, and the fallback for a drafter the shortlist does not serve has never executed anywhere (no drafter on
-  record is one the gate declines); only its rule is unit-tested. `GGML_OPENCL_FA_DEC27`
-  is measured on the Arc Pro B60 only, on the dense 27B hybrid at q8_0 K / q4_0 V only.
+- DSpark is measured on the Arc Pro B60 with Inkling 2 Mini only (at 165 W; uncapped at depth 0 and 32k only);
+  its injection product at 9-15 rows runs on the generic kernel (one DOWNGRADE key, about 2.34 ms once a prompt;
+  a 1.8.5 item); its KL gate against the CPU base is owed, and the fallback for a drafter the shortlist does not
+  serve has never executed anywhere (no drafter on record is one the gate declines); only its rule is
+  unit-tested. `GGML_OPENCL_FA_DEC27` is measured on the Arc Pro B60 only, on the dense 27B hybrid at q8_0 K /
+  q4_0 V only.
 - **Inkling 2 Mini needs every layer on the card.** A partial offload (`-ngl` below the layer count) faulted in a
   test at `-ngl 12`: the depth-mix state store is written from every layer, and a CPU layer's copy into the card's
   buffer fails (measured on the development tree; by code also in 1.8.0). arcint's units load every layer.

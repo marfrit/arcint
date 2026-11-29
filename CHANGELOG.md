@@ -29,9 +29,35 @@ defaults of the opt-in switches are unchanged; the units are the operator's.
 
 **Power, for every number from here on.** From 1.8.4 on the cards are measured uncapped (a 1 kW supply, the cards
 at their default power limits); earlier releases were measured at 165 W (Arc Pro B60) / 220 W (Arc Pro B70). The
-DSpark and 0227 speed numbers below were still measured at 165 W and say so line by line; the KL rows of the
+DSpark and 0227 speed numbers in the entries below were measured at 165 W and say so line by line (the release
+evidence block is uncapped); the KL rows of the
 loop controller and of `GGML_OPENCL_Q8_2D` below are uncapped and say so too. A number of one kind is not
 compared with a number of the other.
+
+**Release evidence (uncapped).** `measured-here`, 2026-11-29: the release candidate (`development` df481c9c, the
+release code) against the installed 1.8.3 package, in alternating pairs; a 1 kW supply, the cards at their default
+power limits (Arc Pro B60 200 W, Arc Pro B70 275 W). SE: the standard error of the paired difference, in t/s.
+- **Inkling 2 Mini** (Arc Pro B60), the unit's flags with `GGML_OPENCL_Q8_2D=2`, 6 pairs a depth, at depth 0 and
+  32,768 only (77k was not measured on the release candidate):
+  - the gate, DSpark off against 1.8.3: decode at depth 0 42.12 against 42.06 t/s (+0.2 %, SE 0.005), at 32k 31.28
+    against 31.29 (level, SE 0.009); prefill at 32k 1,105.4 against 1,086.2 t/s (+1.8 %, SE 0.29);
+  - data, DSpark on (width 3, the F32 drafter, shortlist 512) against DSpark off: decode 53.84 against 42.12 t/s,
+    +27.8 % at depth 0 (SE 1.43), and 38.08 against 31.28, +21.7 % at 32k (SE 0.99); prefill at 32k -5.1 % (SE 0.32), which is -3.4 % against 1.8.3. DSpark on
+    is slower on the prompt pass;
+  - the answers 15 of 15 right (the capital and the needle);
+  - DOWNGRADE keys: on the DSpark arm the one known key, `MUL_MAT bf16 k=2304 cols=5-15 generic`: the drafter's
+    injection product at 9-15 rows, about 2.34 ms once a prompt, not the propose path (a 1.8.5 item). No other
+    key, none new.
+- **The dense 27B** (Arc Pro B60), the release candidate with `GGML_OPENCL_FA_DEC27=1` against 1.8.3, greedy, 6
+  pairs a depth: decode at depth 0 42.20 against 42.18 t/s (level, SE 0.057), at 32k 36.94 against 31.28 (+18.1 %,
+  SE 0.514). 0227 engaged at 32k (its `TAKEN` line, min_kv 8192). The answers right; 0 new DOWNGRADE keys. This is
+  0227 on the full 1.8.4 series.
+- **Flash-Next** (Arc Pro B70), the release candidate against 1.8.3, one pair at depth 0 (data, no SE): 41.70
+  against 41.21 t/s (+1.19 %); the capital right; 0 new DOWNGRADE keys.
+- **A fresh container** (Debian trixie; the release candidate's .deb installed with apt from the file, the
+  dependencies resolved, no unresolved library), on the Arc Pro B60 with the Inkling unit's flags and DSpark: at the unit's `--n-ctx 262144` the spill guard
+  refused the start (24,500 of the card's 24,480 MiB; see the runtime limit below), at `--n-ctx 260608` it loads, the capital is right, and a tool call with a tab in its string argument comes back
+  correct.
 
 **Read first — what changes with no switch set:**
 - **A write into a q8_0 / q4_0 tensor on OpenCL** (`ggml_backend_tensor_set`; 0230, 0231). A partial write that
@@ -77,8 +103,8 @@ compared with a number of the other.
   the Arc Pro B60, uncapped, mean KL and top-1 agreement against the CPU base (`measured-here`): at 2k -0.000134
   nats / -0.05 pt, at 32k +0.000171 nats / +0.15 pt. What it buys is +2.0 % on the 4,096-token prompt pass,
   1,255.3 against 1,230.1 t/s: that pair is 1.8.3's measurement at 165 W (the 0220 entry below), not measured
-  again. The operator decided that `=2` becomes the Inkling unit's setting once its agent check passes; that is
-  the unit's environment (the operator's), not the code's default. The same row is in `docs/switches.md`.
+  again. `=2` is now the Inkling unit's setting: the operator's decision, taken after its agent check passed.
+  That is the unit's environment (the operator's), not the code's default. The same row is in `docs/switches.md`.
 - **The depth-mix check's red band, closed.** 1.8.3's test requires the norm-weight red to land in a fixed NMSE
   band. On the card the per-row NMSE is 1.649, the CPU model's own value, with 36 of 36 rows in the band
   (`measured-here`, Arc Pro B60); the 0.622 read earlier was `test-backend-ops`' own NMSE, a different quantity,
@@ -93,6 +119,11 @@ compared with a number of the other.
   record here.
 
 **Known limits new in 1.8.4** (the README's list carries them):
+- The compute runtime (the operator's wording): "With Intel compute runtime 26.35 the driver holds about 341 MiB
+  more device memory than with 26.27. For Inkling 2 Mini with DSpark on a 24 GiB card, use --n-ctx 260608, or
+  runtime 26.27; the spill guard refuses and names the size."
+- DSpark's injection product at 9-15 rows runs on the generic kernel (the DOWNGRADE key `MUL_MAT bf16 k=2304
+  cols=5-15 generic`, about 2.34 ms once a prompt; not the propose path): a 1.8.5 item.
 - DSpark with several lanes and no `--lane-ctx`: a draft decode split into ubatches returns the last ubatch's
   ids only, so a lane can lose a block's ids and draft nothing that step, without a line. One lane and named lanes
   are not affected; the answers stay right (every draft is verified).
@@ -196,6 +227,8 @@ compared with a number of the other.
     the unit's sampler, 768-token code continuations; `measured-here`):
     - against DSpark off, paired (10 pairs a depth), K = 256: +16.9 % t/s at depth 0 (42.03 -> 49.12), +21.4 % at
       32,768 (31.30 -> 38.02), +13.6 % at 77,000 (27.74 -> 31.51), each more than 2 SE;
+    - the same comparison uncapped (2026-11-29, the release candidate, K = 512, 6 pairs a depth; the release
+      evidence above): +27.8 % at depth 0 and +21.7 % at 32,768; 77,000 was not measured uncapped;
     - the shortlist's accept price at depth 0 against width 3 without it: 48.6 % against 55.7 % (-7.1 points, SE_d
       3.9); the probe predicts 4.9 points from the positions outside the top 256, with no divergence inside it (so
       no gather defect); the rest of the gap is open, most likely the estimate of the accepts after a hit. The
