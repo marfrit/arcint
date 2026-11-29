@@ -18,6 +18,24 @@ plugin patch series, its patch level part of the package version (`+p1` …
 was retired in 0.8.0. Citations "DESIGN §x" in the entries before 0.8.0
 point into `DESIGN.md` at the tag `openvino-history` (`docs/history.md`).
 
+## Unreleased (development, toward 1.8.5)
+
+**Grouped expert verify, opt-in** (`GGML_OPENCL_KQ_ID_GROUP=1`, default off; patches 0251-0256). A
+MUL_MAT_ID call of 2 to 8 rows (a speculative verify) runs each routed expert once per group of rows that
+picked it, instead of once per (row, expert) pair; the per-pair matvec body is kept, so the sums and their order
+are today's. `GGML_OPENCL_KQ_ID_GROUP_MIN=2..8` sets the smallest row count that takes it (default 4). An
+invalid value of either switch prints one line a process and is ignored. Off, nothing changes.
+
+- Correctness, card-proven on the Arc Pro B60 (200 W): the verify cases with the arm 75 of 75 OK and without it
+  29 of 29; the MUL_MAT_ID suite subset of 293 cases gives the same OK / FAIL set with and without it; the
+  deliberate mutant (the last pair of a group skipped) fails exactly the cases its rule predicts (49 of 66 at
+  minimum 2, 13 of 36 at minimum 4); the verify-shape replays from Inkling 2 Mini's graph 8 of 8.
+- Speed, so far: op rows (one run an arm) arm / today 0.93-0.99 for IQ4_NL, 0.795-0.996 for Q8_0 down
+  (the larger the shared groups, the lower). Served Inkling 2 Mini with DSpark width 3: ONE pair, per verify step
+  -2.4 % and -2.6 %, no standard error yet. No speed claim is made until three or more served pairs with their
+  standard error are measured; the arm stays opt-in until then.
+- Not yet measured: the KL row against the CPU base, the Arc Pro B70 (Flash-Next), micro-batch 1.
+
 ## 1.8.4 — 2026-11-29
 
 Inkling 2 Mini's own speculative drafter, DSpark, behind `--llama-dflash-gguf` (opt-in; patches 0214-0218,
