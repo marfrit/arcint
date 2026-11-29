@@ -13813,3 +13813,96 @@ in any arm, no kernel fault. Nothing was measured for timing.
 **Recipe** (`measured-here`, the recipe host, on the patch's own branch, with the patch file byte-identical to the
 landed one): `100% tests passed, 0 tests failed out of 61 EXIT 0 deb arcint_1.8.3-1_amd64.deb | skipped 1: tls`.
 On a fresh pin the whole series reproduces the applied tree: both touched llama files byte-identical to it.
+
+## 0251-opencl-kq-idg-rule-tests.patch
+
+0251: the grouped expert matvec's addressing and its gate as red stubs in `kq_i8_ops.inc`, and their CPU tests on
+the served verify shapes.
+
+**What** (`code`): three helpers in the shared part of `kq_i8_ops.inc` -- the slot, the token and the activation
+column of a routed pair of a `[n_used, n_tok]` ids tensor -- and, in the host-only block, the gate
+`kq_idg_refusal` with its verdicts, the reason texts and the two switches' parsers. The bodies here are stubs: the
+three helpers return -1, the gate answers NOT_ASKED for every input and the parsers answer 0 / 0, so the tests are
+red before the implementation replaces them (0253).
+
+**Test** (`tests/test-opencl-kq-i8.cpp`, `check_idg` / `check_idg_addr`, fixed with this patch; `measured-here`
+before 0253: 1,545 FAIL lines, all `FAIL: idg`): the gate is fed only the four MUL_MAT_ID lines of the two
+verify-shape graph exports at 4 and 8 rows -- IQ4_NL and Q8_0, the down projection with an activation column a slot
+(src1 ne1 8) and the fused gate/up broadcast (ne1 1), 128 experts, a top-8 ids view -- at 1, 2, 3, 4..8, 9 and 15
+rows, with every verdict named and its order tested (an earlier verdict wins), one field bent a case for the shape
+rule, and the Flash-Next expert-cache shape refused with the cache and taken without it. The addressing is walked
+over n_used 8 and T = 2..8: each pair's (slot, token) covers 8 x T exactly once, the ne11 8 column is slot + 8 *
+token, the ne11 1 column is the token, and the T * 8 pair offsets are distinct and inside the output.
+
+**Mutants** (`measured-here`, CPU, the test binary only): `-DKQ_IDG_RED=1` drops the gate's `n_tok > 8` half ->
+exactly 8 FAIL lines (four shapes x 9 and 15 rows); `-DKQ_IDG_RED=2` drops the column's modulo -> exactly 245 FAIL
+lines (7 slots x 35 (slot, token) pairs over T 2..8, all on the ne11 1 checks; the ne11 8 checks stay green
+because the two forms agree there). RED=2 is a CPU mutation only: in a kernel build it would read past the
+activation buffer at small T.
+
+**Path**: the three helpers sit in the shared part, so 0254's second program (this file prepended) puts the same
+text in the grouped kernels; from then the addressing test is a path test. The gate is the exact function 0254's
+dispatch calls at its two sites; the CPU backend never runs that dispatch, so the gate's test is a path test of the
+rule and a rule test of the dispatch. T-K (0252) reaches the kernels and the route and has no CPU path test.
+
+## 0252-test-backend-ops-verify-rows-mul_mat_id.patch
+
+0252: `test-backend-ops`' MUL_MAT_ID cases for a verify of 2..8 rows over the four served expert projections,
+four routings: 112 correctness cases and the same 112 in the perf list.
+
+**What** (`code`): `test_mul_mat_id_verify` builds the served shapes -- IQ4_NL and Q8_0, K 1,152 with 2,304 rows
+(the down projections) and K 2,304 with 2,304 rows (the fused gate/up), 128 experts, a top-8 ids view with nb1 512
+-- at T = 2..8, with four routings a tag: `real` (the fixture's first served ids), `same` (every row the same
+eight), `dist` (every expert once, so every tile one pair) and `dup` (ids repeated inside a row, so an expert holds
+4T pairs and from T = 3 more than one 8-pair tile -- a group is a route tile, not an expert). Every case prints one
+`IDG ROUTE verify=<tag> n=<T> pairs=<pairs> groups=<tiles> max=<largest tile>` line and asserts the tiles
+of 8 pairs and the largest tile's count, so a routing table that changed cannot run. The perf cases keep the
+routing fixed over the iterations.
+
+**Card only** (`code`): the grouped matvec and the route kernel live in the OpenCL backend; on the CPU backend the
+cases compare the CPU with itself and are green before and after the arm. They are the card window's op rows:
+cases that ran, the TAKEN line, and the kernel mutation `KQ_IDG_RED=3` (a group of two or more pairs skips its last
+pair) where `real`, `same` and `dup` must FAIL and the all-distinct `dist` control stay OK. **Card evidence owed.**
+
+## 0253-opencl-kq-idg-iq4_nl-kernel.patch
+
+0253: the grouped expert matvec's rule bodies and its IQ4_NL kernel text.
+
+**The rule** (`code`): a verify of 2..8 rows on the q8_1 matvec is one work-group slice a routed pair today; the
+grouped arm makes a slice one route tile -- up to 8 pairs of one expert -- and computes the tile's pairs one after
+the other by today's per-pair body (`mv_iq4_nl`, unchanged, NCOLS 1) over the same row band, so the band's weight
+bytes come from card memory once for the group and each output value keeps today's rounding. No new dot, no new
+quantizer, no DPAS. The three helpers of the shared part (`kq_idg_slot(k, n_used) = k % n_used`,
+`kq_idg_tok(k, n_used) = k / n_used`, `kq_idg_col(i, t, ne11) = (i % ne11) + t * ne11`) take the rule out of the
+kernel text: one text serves the host test and the kernels. The gate `kq_idg_refusal` is the dispatch's rule:
+NOT_ASKED, ROWS (`n_tok < GGML_OPENCL_KQ_ID_GROUP_MIN` or over 8), NOT_BUILT, SG (sub-group 16 only), CACHE (an
+expert cache's slots / bank), TYPE, SHAPE (`ne00 % 32`, `ne01 > 0`, `n_used` in 1..16, at most 512 experts -- the
+route kernel's counters -- `ne11` 1 or n_used, at least n_used experts), in that order, then OK. Any other value
+is the fallback: today's per-pair launch, unchanged.
+
+**The kernel** (`code`): `kernel_mul_mv_idg_iq4_nl_q8_1` at the end of `kernels/mul_mv_iq_q8_1.cl`, inside
+`#ifdef KQ_IDG`, so today's builds of that file are byte-identical to before it: one work-group a route tile,
+`g = get_group_id(2)`; `if (g >= ntiles[0]) return;`; `LOCAL_TABLES(2)` (its barrier before the per-sub-group row
+test, as the per-pair kernel has it); `first_row = FIRST_ROW`, `if (first_row >= ne01) return;`; the tile record
+`int4 (expert, first index into pairs[], count, 0)`; then `for (c = 0; c < count; ++c)` with the route's pair
+index, the three helpers and the per-pair call token for token (`mv_iq4_nl(q + offq, dp, ((ulong)e * ne01 +
+first_row) * (ne00 / 32), ...)`, e = the tile's expert). No local accumulator, no hoisted load, no second column
+formula. Arguments: the per-pair kernel's weight, activation and output arguments without `ids` / `offi` / `nbi1`,
+without the expert-cache arguments and without `n_tok`, plus `pairs`, `tiles`, `ntiles`. Undefined in every product
+build: `KQ_IDG_RED` (2 the CPU test's column mutation, 3 the card gate's skip-last-pair mutation).
+
+**Compile** (`measured-here`, offline, no card): the program's text (`kq_i8_ops.inc` + `mul_mv_iq_q8_1.cl`, the
+one-column build's defines plus `-DKQ_IDG=1`) compiles for the B60's target; the kernel reads grf 128, simd 16,
+slm 1,024 (the codebook's local copy), scratch 0, no stack call, no `_1_` retry. The `KQ_IDG_RED=3` form compiles
+the same way. Nothing ran on a card: **card evidence owed** (the later window: the 112 `verify=` cases with the
+switch on and min 2 / min 4, and the mutation's FAIL / OK sets).
+
+**Where this differs from the reference and from stage 3c** (`code`): the reference's tiny path runs 4..8 rows
+through its prefill fp16 DPAS tile (its own decode once per block, fp16 math, float out); this arm keeps the int8
+q8_1 dot and calls today's per-pair body once a pair -- the operator's decision is the rounding kept, and the
+reference route stays available through `GGML_OPENCL_KQ_MM_ID_MIN_TOK=4` without any code. Stage 3c's grouped
+`row_dot_multi` was slower: it expanded each 32-block's weight words once and applied them to up to four entries a
+pass (4 x 4 accumulators, a reduction a group), against a served routing with 68 % singleton groups. This kernel
+adds no per-entry work: every pair is the same call with the same arguments, and at 54-68 % singletons a group of
+one still runs one body once (the group's gain, if any, is the band's second and later reads).
+
