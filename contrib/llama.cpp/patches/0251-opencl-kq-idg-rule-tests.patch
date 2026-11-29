@@ -1,0 +1,263 @@
+0251: the grouped expert matvec's addressing and gate as a red stub in kq_i8_ops.inc, and their CPU tests on the served verify shapes: the gate fed only the MUL_MAT_ID lines of the two verify-shape graph exports (93-96 one row, 97-100 T rows), the addressing over n_used 8 and T = 2..8.
+
+diff --git a/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc b/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc
+index ea6addc..14d523e 100644
+--- a/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc
++++ b/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc
+@@ -139,6 +139,19 @@ static inline int kq_i8_col(int p, int n_used, int ne11) {
+     return ne11 > 0 ? (i % ne11) + t * ne11 : t;
+ }
+ 
++// ---- 0251 (RED STUB): the grouped expert matvec's addressing ----
++// The rule (design note 1.8.5-01, section A): a routed pair k of a [n_used, n_tok] ids tensor
++// sits in a group of one expert's route tile at slot = k % n_used and token k / n_used; the
++// activation column of that pair is (slot % ne11) + token * ne11, the same form as kq_i8_col.
++// These three sit in the SHARED part: 0254's second program gets this file prepended, so from
++// then on one text serves the host test and the grouped kernels. Until that prepend exists the
++// kernel side is not reached and the test of these three is a rule test of the shared text.
++// The bodies come with the implementation; the stub returns -1 for every argument so the test
++// of the rule is red before them.
++static inline int kq_idg_slot(int k, int n_used) { (void) k; (void) n_used; return -1; }
++static inline int kq_idg_tok(int k, int n_used)  { (void) k; (void) n_used; return -1; }
++static inline int kq_idg_col(int i, int t, int ne11) { (void) i; (void) t; (void) ne11; return -1; }
++
+ // ---- host-only: the dispatch rule, the format list and the launch sizing ----
+ // Nothing below is called by the kernels: it is the backend's and the test's
+ // decision text. It sits behind #ifdef __cplusplus so the OpenCL program never
+@@ -328,6 +341,28 @@ static inline int kq_i8_xt64_refusal(int xt_wanted, int wide, int kernel64_built
+ // the tile in pairs the route cuts and the kernel carries: 64 when the gate passes, else 32
+ static inline int kq_i8_tile_pairs(int refusal) { return refusal == KQ_I8_XT_OK ? 64 : 32; }
+ 
++// ---- 0251 (RED STUB): the gate of the grouped expert matvec (host-only) ----
++// The rule (design note 1.8.5-01, section A): the tests run in the order NOT_ASKED (the switch
++// did not ask), ROWS (n_tok under GGML_OPENCL_KQ_ID_GROUP_MIN or over 8), NOT_BUILT (the type's
++// grouped kernel or the route kernel is missing), SG (sub-group size other than 16), CACHE (an
++// expert cache's slots / bank), TYPE (a type the arm has no kernel for), SHAPE (ne00 not a
++// multiple of 32, ne01 not positive, n_used outside 1..16, more than 512 experts, ne11 neither 1
++// nor n_used, or fewer experts than slots). The verdict's name is the DOWNGRADE line's reason=.
++// 0254 calls this at the head of the !gemm branch of ggml_cl_mul_mat_id_kq and in
++// ggml_cl_mul_mat_id_q8_0 after its expert-cache refusal. The body comes with the implementation;
++// the stub answers NOT_ASKED for every input, so the gate's test is red before it.
++enum { KQ_IDG_OK = 0, KQ_IDG_NOT_ASKED, KQ_IDG_ROWS, KQ_IDG_NOT_BUILT, KQ_IDG_SG, KQ_IDG_CACHE, KQ_IDG_TYPE,
++       KQ_IDG_SHAPE };
++static inline const char * kq_idg_reason(int r) { (void) r; return ""; }
++static inline int kq_idg_wanted(const char * env) { (void) env; return 0; }            // "1" -> 1, else 0
++static inline int kq_idg_min_rows(const char * env) { (void) env; return 0; }          // "2".."8" -> it, else 4
++static inline int kq_idg_refusal(int asked, int min_rows, int built, int sg, int cache_src, int type_ok,
++                                 long ne00, long ne01, long n_expert, long n_used, long ne11, long n_tok) {
++    (void) asked; (void) min_rows; (void) built; (void) sg; (void) cache_src; (void) type_ok; (void) ne00;
++    (void) ne01; (void) n_expert; (void) n_used; (void) ne11; (void) n_tok;
++    return KQ_IDG_NOT_ASKED;
++}
++
+ // The group's mean routed pairs (rows) per expert. n_expert is the matrix's
+ // expert count; min(n_expert, n_pairs) is the upper bound of the experts a
+ // call touches, so the mean is never understated (Strata reads the real cnt
+diff --git a/tests/test-opencl-kq-i8.cpp b/tests/test-opencl-kq-i8.cpp
+index 839b13a..8c437c0 100644
+--- a/tests/test-opencl-kq-i8.cpp
++++ b/tests/test-opencl-kq-i8.cpp
+@@ -359,6 +359,194 @@ static void check_xt64(void) {
+     CHECK(kq_i8_tile_pairs(KQ_I8_XT_OK) == 64 && kq_i8_tile_pairs(KQ_I8_XT_SHAPE) == 32, "xt64 gate: the tile from the verdict");
+ }
+ 
++// ---- 0251 T-G: the grouped expert matvec's gate, fed the served verify shapes ----
++// The gate is kq_idg_refusal in kq_i8_ops.inc's host-only block: the function the dispatch calls at
++// the head of the !gemm branch of ggml_cl_mul_mat_id_kq and in ggml_cl_mul_mat_id_q8_0 after its
++// expert-cache refusal. No GPU here: this is a path test of the rule and a RULE test of the
++// dispatch -- the CPU backend never runs the OpenCL dispatch.
++//
++// The shapes come ONLY from the served unit's verify-shape graph exports:
++//   contrib/refkernels/trellis-fa/fixtures/inkling-kv84-ub8.txt   the 8-row verify  (T = 8)
++//   contrib/refkernels/trellis-fa/fixtures/inkling-kv84-ub4.txt   the 4-row verify  (T = 4)
++// Each file holds eight MUL_MAT_ID lines: 93-96 of the one-row decode graph (T = 1) and 97-100 of
++// the T-row graph. In each group of four the order is Q8_0 down (ffn_moe_down-20), Q8_0 gate/up
++// (ffn_moe_gate_up-20), IQ4_NL down (ffn_moe_down-0), IQ4_NL gate/up (ffn_moe_gate_up-0). From a
++// line: src0 is the expert matrix [ne00, ne01, n_expert] (IQ4_NL type 20, Q8_0 type 8), src1 the
++// activations [K, ne11, T] -- ne11 8 for down, 1 for the broadcast gate/up, and ne1 is the row
++// count -- and src2 the ids view [n_used, T] with nb1 512, so n_used 8. The last field is the
++// tensor's name, not a number. inkling-q8kv-ub512.txt lines 123-126 carry the same four shapes at
++// 512 rows and agree with these files in every number but the token count.
++static void check_idg(void) {
++    // GGML_OPENCL_KQ_ID_GROUP=1 asks for the arm; GGML_OPENCL_KQ_ID_GROUP_MIN is the smallest row
++    // count it takes, 2..8, default 4 (the largest is fixed at 8).
++    CHECK(kq_idg_wanted(nullptr) == 0, "idg switch: unset -> off");
++    CHECK(kq_idg_wanted("") == 0, "idg switch: empty -> off");
++    CHECK(kq_idg_wanted("0") == 0, "idg switch: =0 -> off");
++    CHECK(kq_idg_wanted("2") == 0, "idg switch: =2 -> off (a number, not the switch)");
++    CHECK(kq_idg_wanted("on") == 0, "idg switch: on -> off (not the exact text)");
++    CHECK(kq_idg_wanted("11") == 0, "idg switch: =11 -> off");
++    CHECK(kq_idg_wanted("1") == 1, "idg switch: =1 -> on");
++    CHECK(kq_idg_min_rows(nullptr) == 4, "idg min: unset -> 4");
++    CHECK(kq_idg_min_rows("") == 4, "idg min: empty -> 4");
++    CHECK(kq_idg_min_rows("1") == 4, "idg min: =1 -> 4 (under the arm)");
++    CHECK(kq_idg_min_rows("9") == 4, "idg min: =9 -> 4 (over the arm)");
++    CHECK(kq_idg_min_rows("x") == 4, "idg min: not a number -> 4");
++    CHECK(kq_idg_min_rows("22") == 4, "idg min: =22 -> 4");
++    CHECK(kq_idg_min_rows("2") == 2, "idg min: =2 -> 2");
++    CHECK(kq_idg_min_rows("8") == 8, "idg min: =8 -> 8");
++
++    struct shape { const char * what; long ne00, ne01, n_expert, ne11; int n_used; };
++    const shape served[] = {
++        { "q8_0 ffn_moe_down-20",     1152, 2304, 128, 8, 8 },   // line 97 (93 at one row)
++        { "q8_0 ffn_moe_gate_up-20",  2304, 2304, 128, 1, 8 },   // line 98 (94)
++        { "iq4_nl ffn_moe_down-0",    1152, 2304, 128, 8, 8 },   // line 99 (95)
++        { "iq4_nl ffn_moe_gate_up-0", 2304, 2304, 128, 1, 8 },   // line 100 (96)
++    };
++    for (const shape & s : served) {
++        char msg[200];
++        // the served verify: asked, minimum 4, the kernels built, sub-group 16, plain card-resident
++        // weights, a type the arm has a kernel for (for the Q8_0 lines the dispatch passes the same
++        // 1), and the export line's shapes. The row counts are the two files' T (4 and 8) and the
++        // rows between them.
++        for (long n_tok : { 4L, 8L, 5L, 6L, 7L }) {
++            std::snprintf(msg, sizeof(msg), "idg gate: %s at %ld rows -> ok", s.what, n_tok);
++            CHECK(kq_idg_refusal(1, 4, 1, 16, 0, 1, s.ne00, s.ne01, s.n_expert, s.n_used, s.ne11, n_tok) == KQ_IDG_OK, msg);
++        }
++        // under the default minimum by the minimum that asks for it
++        for (long n_tok : { 2L, 3L }) {
++            std::snprintf(msg, sizeof(msg), "idg gate: %s at %ld rows, minimum 2 -> ok", s.what, n_tok);
++            CHECK(kq_idg_refusal(1, 2, 1, 16, 0, 1, s.ne00, s.ne01, s.n_expert, s.n_used, s.ne11, n_tok) == KQ_IDG_OK, msg);
++            std::snprintf(msg, sizeof(msg), "idg gate: %s at %ld rows, minimum 4 -> rows", s.what, n_tok);
++            CHECK(kq_idg_refusal(1, 4, 1, 16, 0, 1, s.ne00, s.ne01, s.n_expert, s.n_used, s.ne11, n_tok) == KQ_IDG_ROWS, msg);
++        }
++        // a decode step (the files' one-row lines) and a batch over the arm: rows, whatever the minimum
++        for (int min_rows : { 2, 4 }) {
++            std::snprintf(msg, sizeof(msg), "idg gate: %s at 1 row, minimum %d -> rows", s.what, min_rows);
++            CHECK(kq_idg_refusal(1, min_rows, 1, 16, 0, 1, s.ne00, s.ne01, s.n_expert, s.n_used, s.ne11, 1) == KQ_IDG_ROWS, msg);
++        }
++        // one check a (shape, row count): the row bound is what KQ_IDG_RED=1 mutates
++        for (long n_tok : { 9L, 15L }) {
++            std::snprintf(msg, sizeof(msg), "idg gate: %s at %ld rows, minimum 4 -> rows", s.what, n_tok);
++            CHECK(kq_idg_refusal(1, 4, 1, 16, 0, 1, s.ne00, s.ne01, s.n_expert, s.n_used, s.ne11, n_tok) == KQ_IDG_ROWS, msg);
++        }
++        // every refusal of its own, named
++        std::snprintf(msg, sizeof(msg), "idg gate: %s, the switch off -> not-asked", s.what);
++        CHECK(kq_idg_refusal(0, 4, 1, 16, 0, 1, s.ne00, s.ne01, s.n_expert, s.n_used, s.ne11, 4) == KQ_IDG_NOT_ASKED, msg);
++        std::snprintf(msg, sizeof(msg), "idg gate: %s, no grouped kernel -> not-built", s.what);
++        CHECK(kq_idg_refusal(1, 4, 0, 16, 0, 1, s.ne00, s.ne01, s.n_expert, s.n_used, s.ne11, 4) == KQ_IDG_NOT_BUILT, msg);
++        std::snprintf(msg, sizeof(msg), "idg gate: %s, a sub-group 8 device -> sg8", s.what);
++        CHECK(kq_idg_refusal(1, 4, 1, 8, 0, 1, s.ne00, s.ne01, s.n_expert, s.n_used, s.ne11, 4) == KQ_IDG_SG, msg);
++        std::snprintf(msg, sizeof(msg), "idg gate: %s, an expert cache's slots / bank -> expert-cache", s.what);
++        CHECK(kq_idg_refusal(1, 4, 1, 16, 1, 1, s.ne00, s.ne01, s.n_expert, s.n_used, s.ne11, 4) == KQ_IDG_CACHE, msg);
++        std::snprintf(msg, sizeof(msg), "idg gate: %s, a type with no grouped kernel -> type", s.what);
++        CHECK(kq_idg_refusal(1, 4, 1, 16, 0, 0, s.ne00, s.ne01, s.n_expert, s.n_used, s.ne11, 4) == KQ_IDG_TYPE, msg);
++        // the order of the tests: an earlier verdict wins
++        std::snprintf(msg, sizeof(msg), "idg gate: %s, the switch off comes before every refusal", s.what);
++        CHECK(kq_idg_refusal(0, 4, 0, 8, 1, 0, s.ne00 - 2, s.ne01, 513, 17, 4, 1) == KQ_IDG_NOT_ASKED, msg);
++        std::snprintf(msg, sizeof(msg), "idg gate: %s at 1 row: rows comes before not-built and expert-cache", s.what);
++        CHECK(kq_idg_refusal(1, 4, 0, 16, 1, 1, s.ne00, s.ne01, s.n_expert, s.n_used, s.ne11, 1) == KQ_IDG_ROWS, msg);
++        std::snprintf(msg, sizeof(msg), "idg gate: %s, not-built comes before sg8", s.what);
++        CHECK(kq_idg_refusal(1, 4, 0, 8, 0, 1, s.ne00, s.ne01, s.n_expert, s.n_used, s.ne11, 4) == KQ_IDG_NOT_BUILT, msg);
++        std::snprintf(msg, sizeof(msg), "idg gate: %s, sg8 comes before expert-cache", s.what);
++        CHECK(kq_idg_refusal(1, 4, 1, 8, 1, 1, s.ne00, s.ne01, s.n_expert, s.n_used, s.ne11, 4) == KQ_IDG_SG, msg);
++        std::snprintf(msg, sizeof(msg), "idg gate: %s, expert-cache comes before type", s.what);
++        CHECK(kq_idg_refusal(1, 4, 1, 16, 1, 0, s.ne00, s.ne01, s.n_expert, s.n_used, s.ne11, 4) == KQ_IDG_CACHE, msg);
++        std::snprintf(msg, sizeof(msg), "idg gate: %s, type comes before shape", s.what);
++        CHECK(kq_idg_refusal(1, 4, 1, 16, 0, 0, s.ne00 - 2, s.ne01, s.n_expert, s.n_used, s.ne11, 4) == KQ_IDG_TYPE, msg);
++        // shape, one field bent a check, the rest the export line's
++        std::snprintf(msg, sizeof(msg), "idg gate: %s, ne00 %ld is not a multiple of 32 -> shape", s.what, s.ne00 - 2);
++        CHECK(kq_idg_refusal(1, 4, 1, 16, 0, 1, s.ne00 - 2, s.ne01, s.n_expert, s.n_used, s.ne11, 4) == KQ_IDG_SHAPE, msg);
++        std::snprintf(msg, sizeof(msg), "idg gate: %s, ne11 4 is neither 1 nor n_used -> shape", s.what);
++        CHECK(kq_idg_refusal(1, 4, 1, 16, 0, 1, s.ne00, s.ne01, s.n_expert, s.n_used, 4, 4) == KQ_IDG_SHAPE, msg);
++        std::snprintf(msg, sizeof(msg), "idg gate: %s, 4 experts with 8 slots -> shape", s.what);
++        CHECK(kq_idg_refusal(1, 4, 1, 16, 0, 1, s.ne00, s.ne01, 4, 8, 8, 4) == KQ_IDG_SHAPE, msg);
++        std::snprintf(msg, sizeof(msg), "idg gate: %s, 17 slots -> shape", s.what);
++        CHECK(kq_idg_refusal(1, 4, 1, 16, 0, 1, s.ne00, s.ne01, s.n_expert, 17, 17, 4) == KQ_IDG_SHAPE, msg);
++        std::snprintf(msg, sizeof(msg), "idg gate: %s, 513 experts -> shape", s.what);
++        CHECK(kq_idg_refusal(1, 4, 1, 16, 0, 1, s.ne00, s.ne01, 513, s.n_used, s.ne11, 4) == KQ_IDG_SHAPE, msg);
++        // the bounds' other side: 512 experts and 16 slots are inside it
++        std::snprintf(msg, sizeof(msg), "idg gate: %s, 512 experts and 16 slots -> ok", s.what);
++        CHECK(kq_idg_refusal(1, 4, 1, 16, 0, 1, s.ne00, s.ne01, 512, 16, 16, 4) == KQ_IDG_OK, msg);
++    }
++    // Flash-Next's expert cache (the shape check_xt64's table carries as "flash-next down": IQ4_NL
++    // [640, 2560, 512], ten experts of 512, so n_used 10 and a down projection's ne11 10): its
++    // slots / bank are out of the arm. Without the cache the same shape is inside the 512 bound.
++    CHECK(kq_idg_refusal(1, 4, 1, 16, 1, 1, 640, 2560, 512, 10, 10, 4) == KQ_IDG_CACHE,
++          "idg gate: flash-next down [640,2560,512] with the expert cache -> expert-cache");
++    CHECK(kq_idg_refusal(1, 4, 1, 16, 0, 1, 640, 2560, 512, 10, 10, 4) == KQ_IDG_OK,
++          "idg gate: flash-next down [640,2560,512] without a cache -> ok (512 experts are inside the bound)");
++    // the DOWNGRADE line's reason=, a verdict a text
++    CHECK(std::strcmp(kq_idg_reason(KQ_IDG_OK), "ok") == 0, "idg gate: the reason text ok");
++    CHECK(std::strcmp(kq_idg_reason(KQ_IDG_NOT_ASKED), "not-asked") == 0, "idg gate: the reason text not-asked");
++    CHECK(std::strcmp(kq_idg_reason(KQ_IDG_ROWS), "rows") == 0, "idg gate: the reason text rows");
++    CHECK(std::strcmp(kq_idg_reason(KQ_IDG_NOT_BUILT), "not-built") == 0, "idg gate: the reason text not-built");
++    CHECK(std::strcmp(kq_idg_reason(KQ_IDG_SG), "sg8") == 0, "idg gate: the reason text sg8");
++    CHECK(std::strcmp(kq_idg_reason(KQ_IDG_CACHE), "expert-cache") == 0, "idg gate: the reason text expert-cache");
++    CHECK(std::strcmp(kq_idg_reason(KQ_IDG_TYPE), "type") == 0, "idg gate: the reason text type");
++    CHECK(std::strcmp(kq_idg_reason(KQ_IDG_SHAPE), "shape") == 0, "idg gate: the reason text shape");
++}
++
++// ---- 0251 T-A: the grouped expert matvec's addressing ----
++// kq_idg_slot / kq_idg_tok / kq_idg_col sit in the SHARED part of kq_i8_ops.inc (the part an OpenCL
++// program sees). 0254's second program gets that file prepended, so from then on one text serves
++// this host test and the grouped kernels: a path test. At this commit no kernel includes the file
++// yet, so what follows is a rule test of the shared text until 0254's prepend.
++static void check_idg_addr(void) {
++    // the served ids view of every export line: ne [8, T], so n_used 8 and T rows
++    const int n_used = 8;
++    for (int T = 2; T <= 8; ++T) {
++        char msg[200];
++        bool seen[8][8];
++        for (int a = 0; a < 8; ++a) for (int b = 0; b < 8; ++b) seen[a][b] = false;
++        for (int k = 0; k < n_used * T; ++k) {
++            const int slot = kq_idg_slot(k, n_used);
++            const int tok  = kq_idg_tok(k, n_used);
++            std::snprintf(msg, sizeof(msg), "idg addr: T=%d pair %d of %d: slot %d", T, k, n_used * T, k % n_used);
++            CHECK(slot == k % n_used, msg);
++            std::snprintf(msg, sizeof(msg), "idg addr: T=%d pair %d of %d: token %d", T, k, n_used * T, k / n_used);
++            CHECK(tok == k / n_used, msg);
++            if (slot >= 0 && slot < n_used && tok >= 0 && tok < T) seen[slot][tok] = true;
++        }
++        bool bijection = true;
++        for (int i = 0; i < n_used; ++i) {
++            for (int t = 0; t < T; ++t) {
++                if (!seen[i][t]) bijection = false;
++            }
++        }
++        std::snprintf(msg, sizeof(msg), "idg addr: T=%d the (slot, token) pairs are a bijection onto [0,8) x [0,%d)", T, T);
++        CHECK(bijection, msg);
++        // the activation column: ne11 8 is the down line's (src1 ne1 8 = n_used), ne11 1 the gate/up
++        // line's broadcast. Every slot of a token reads that token's one column there.
++        for (int t = 0; t < T; ++t) {
++            for (int i = 0; i < n_used; ++i) {
++                std::snprintf(msg, sizeof(msg), "idg addr: T=%d ne11=8 slot %d token %d: column %d", T, i, t, i + 8 * t);
++                CHECK(kq_idg_col(i, t, 8) == i + 8 * t, msg);
++                std::snprintf(msg, sizeof(msg), "idg addr: T=%d ne11=1 slot %d token %d: column %d", T, i, t, t);
++                CHECK(kq_idg_col(i, t, 1) == t, msg);
++            }
++        }
++        // the rows the pair writes: dst + token * nb2 + slot * nb1. The export line gives the
++        // output's type and ne only (f32, `0 2304 8 T 1`), not its strides: a contiguous f32 tensor
++        // of that ne has nb1 = 2304 * 4 = 9216 and nb2 = 8 * 9216 = 73728, derived here.
++        const long nb1 = 2304 * 4, nb2 = 8 * 9216;
++        long offs[64];
++        for (int k = 0; k < n_used * T; ++k) {
++            const long off = (long) kq_idg_tok(k, n_used) * nb2 + (long) kq_idg_slot(k, n_used) * nb1;
++            std::snprintf(msg, sizeof(msg), "idg addr: T=%d pair %d: the dst offset is inside the T x nb2 output", T, k);
++            CHECK(off >= 0 && off < (long) T * nb2, msg);
++            offs[k] = off;
++        }
++        bool distinct = true;
++        for (int a = 0; a < n_used * T; ++a) {
++            for (int b = a + 1; b < n_used * T; ++b) {
++                if (offs[a] == offs[b]) distinct = false;
++            }
++        }
++        std::snprintf(msg, sizeof(msg), "idg addr: T=%d the %d pairs write %d distinct row sets", T, n_used * T, n_used * T);
++        CHECK(distinct, msg);
++    }
++}
++
+ // ---- the activation's column mapping ----
+ // the fp16 tile kernel's column, (i % ne11) + t * ne11, not the route pair: a
+ // broadcast b (ne11 = 1, the served gate/up) holds one activation a token.
+@@ -782,6 +970,8 @@ int main() {
+     check_program();
+     check_wide();
+     check_xt64();
++    check_idg();
++    check_idg_addr();
+     check_columns();
+     check_opencl_part();
+     check_opencl_text();
