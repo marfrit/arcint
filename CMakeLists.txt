@@ -1046,6 +1046,19 @@ if(ARCINT_TESTS)
     target_compile_options(arcint-loop-control PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME loop-control COMMAND arcint-loop-control)
     set_tests_properties(loop-control PROPERTIES LABELS unit)
+    # patch 0263 (red until the switch defaults are implemented): the four Inkling switches parsed
+    # in their pure functions, and the source cell that every site of the model, the graph inputs
+    # and the backend reads one of them - so the three cannot disagree on what unset means
+    add_executable(arcint-inkling-defaults "${ARCINT_LLAMA_DIR}/tests/test-inkling-defaults.cpp")
+    target_link_libraries(arcint-inkling-defaults PRIVATE arcint_core)
+    target_include_directories(arcint-inkling-defaults PRIVATE "${ARCINT_LLAMA_DIR}/ggml/include")
+    add_test(NAME inkling-defaults COMMAND arcint-inkling-defaults)
+    set_tests_properties(inkling-defaults PROPERTIES LABELS unit)
+    add_test(NAME inkling-defaults-sites
+             COMMAND "${CMAKE_COMMAND}" -E env "LLAMA_SRC=${ARCINT_LLAMA_DIR}" "PYTHONDONTWRITEBYTECODE=1"
+                     "${Python3_EXECUTABLE}"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_inkling_defaults_sites.py")
+    set_tests_properties(inkling-defaults-sites PROPERTIES LABELS unit)
   endif()
 endif()
 

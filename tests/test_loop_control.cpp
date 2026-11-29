@@ -717,9 +717,10 @@ void check_small_plan_and_switch() {
     ggml_free(ctx);
 
     // the switch (ggml.h, 0226): mode, the model's least row count, whether <= 8 rows take the pair
+    // (unset is f32 since 1.8.5)
     struct kv { const char * v; int mode; int min_rows; bool small; };
     const kv t[] = {
-        { nullptr,      0, 0, false }, { "0",          0, 0, false }, { "off",       0, 0, false },
+        { nullptr,      1, 1, true  }, { "0",          0, 0, false }, { "off",       0, 0, false },
         { "1",          1, 1, true  }, { "f32",        1, 1, true  }, { "all-layers", 1, 1, true },
         { "f32-t2",     1, 2, true  }, { "f32-prompt", 1, 9, true  }, { "f32-onewg",  1, 1, false },
         { "bf16",       2, 9, false }, { "BF16",      -1, 0, false }, { "f32-t3",    -1, 0, false },
@@ -805,10 +806,10 @@ int main(int argc, char ** argv) {
     check_plan(ex);
 
     // the knob's values: an unknown value is not a value (-1: the callers keep the arm off and warn),
-    // so a mistyped "BF16" cannot run the f32 kernel (review F1)
+    // so a mistyped "BF16" cannot run the f32 kernel (review F1); unset is f32 since 1.8.5
     {
         struct kv { const char * v; int m; bool all; };
-        const kv t[] = { {nullptr, 0, false}, {"0", 0, false}, {"off", 0, false}, {"1", 1, false}, {"f32", 1, false},
+        const kv t[] = { {nullptr, 1, false}, {"0", 0, false}, {"off", 0, false}, {"1", 1, false}, {"f32", 1, false},
                          {"bf16", 2, false}, {"all-layers", 1, true}, {"BF16", -1, false}, {"on", -1, false}, {"2", -1, false} };
         for (const kv & e : t) {
             CHECK(ggml_loop_control_mode(e.v) == e.m && ggml_loop_control_all_layers(e.v) == e.all,

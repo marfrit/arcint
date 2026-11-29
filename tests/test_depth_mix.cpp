@@ -748,10 +748,12 @@ int main(int argc, char ** argv) {
     printf("rule green: %d checks fail over %d exported prefill calls\n", green, (int) production_calls().size());
 
     // the switches
-    CHECK(!ggml_depth_mix_switch(nullptr) && !ggml_depth_mix_switch("0") && !ggml_depth_mix_switch("off"), "unset, 0 and off are off");
+    CHECK(ggml_depth_mix_switch(nullptr), "unset is on (the 1.8.5 default)");
+    CHECK(!ggml_depth_mix_switch("0") && !ggml_depth_mix_switch("off"), "0 and off are off");
     CHECK(ggml_depth_mix_switch("1") && ggml_depth_mix_switch("nofold"), "1 and nofold turn the arm on");
-    CHECK(ggml_depth_mix_fold_switch("1") && !ggml_depth_mix_fold_switch("nofold") && !ggml_depth_mix_fold_switch(nullptr) &&
-          !ggml_depth_mix_fold_switch("0"), "the fold is on with the arm, off at nofold");
+    CHECK(ggml_depth_mix_fold_switch(nullptr), "unset folds (the 1.8.5 default)");
+    CHECK(ggml_depth_mix_fold_switch("1") && !ggml_depth_mix_fold_switch("nofold") && !ggml_depth_mix_fold_switch("0"),
+          "the fold is on with the arm, off at nofold and 0");
 
     // ---- part 4: the fault's read, red first ----
     const int fred = check_fault_shapes(ex, within_always, true);
