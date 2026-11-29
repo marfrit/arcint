@@ -36,6 +36,16 @@ invalid value of either switch prints one line a process and is ignored. Off, no
   standard error are measured; the arm stays opt-in until then.
 - Not yet measured: the KL row against the CPU base, the Arc Pro B70 (Flash-Next), micro-batch 1.
 
+**KL capture: the base arm is forced CPU-only, with device proof** (`tools/kld_capture.py`). The one launch the
+tool makes, the reference `llama-perplexity` capture, now runs with a fixed environment block,
+`GGML_OPENCL_DEPTH_MIX=0 GGML_OPENCL_LOOP_CONTROL=0 GGML_OPENCL_FA_PORT=0`: a caller's value for one of the three
+that is not the exact text `0` is refused (exit 3), never overridden. Before the launch the tool runs the reference
+binary's own `--list-devices` once and refuses (exit 3) a binary that lists a non-CPU device, or whose listing it
+cannot read; the command carries `-ngl 0 --no-op-offload`, and the manifest records the block (`base_env`) and the
+judged listing (`base_devices`). `--dry-run` checks the environment, skips the device probe and says so. A capture
+made before this change is not re-judged: its manifest has neither key. Shown so far by the tool's unit tests with
+a stand-in binary (48); the run against the real reference binary on a card host is owed.
+
 ## 1.8.4 — 2026-11-29
 
 Inkling 2 Mini's own speculative drafter, DSpark, behind `--llama-dflash-gguf` (opt-in; patches 0214-0218,
