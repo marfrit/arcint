@@ -327,14 +327,18 @@ def _listing_probe_lines(devices):
 
 
 def _write_fake_binary(directory, probe_lines):
-    """A stand-in for `llama-perplexity`. Given `--list-devices` it prints the
+    """A stand-in for `llama-perplexity`. Given `--list-devices` it appends one
+    line to the file named by `KLB_PROBE_COUNT` (when set) and prints the
     listing built from `probe_lines`; given a capture invocation it records its
     argv and environment and writes the capture file, whose path is the
     command's last argument."""
     path = os.path.join(directory, "fake-perplexity")
     script = ["#!/bin/sh",
               'for a in "$@"; do',
-              '  if [ "$a" = "--list-devices" ]; then']
+              '  if [ "$a" = "--list-devices" ]; then',
+              '    if [ -n "$KLB_PROBE_COUNT" ]; then',
+              "      printf 'probe\\n' >> \"$KLB_PROBE_COUNT\"",
+              '    fi']
     script += ["    " + line for line in probe_lines]
     script += ["  fi", "done",
                'for a in "$@"; do last="$a"; done',
@@ -795,6 +799,26 @@ class BaseArmLaunch(unittest.TestCase):
                     problems.append(f"base_env is {man.get('base_env')!r}")
                 if man.get("base_devices") != CPU_LISTING_LITERAL:
                     problems.append(f"base_devices is {man.get('base_devices')!r}")
+            count_path = os.path.join(d, "probe-count")
+            fake = _write_fake_binary(d, CPU_PROBE_LINES)
+            args_no = Args(reference_bin=fake, corpus=corpus, out=out)
+            man_no = None
+            with mock.patch.dict(os.environ, {"KLB_PROBE_COUNT": count_path},
+                                 clear=True):
+                try:
+                    man_no = kc.manifest(args_no, (3, 2044), 0.0, 1.5, 0, "tail")
+                except Exception as exc:
+                    problems.append("manifest without the keyword raised "
+                                    f"{type(exc).__name__}: {exc}")
+            if man_no is not None and man_no.get("base_devices") is not None:
+                problems.append("base_devices without the keyword is "
+                                f"{man_no.get('base_devices')!r}")
+            probes = 0
+            if os.path.exists(count_path):
+                with open(count_path) as fh:
+                    probes = len(fh.read().splitlines())
+            if probes:
+                problems.append(f"{probes} probes in a manifest() call")
         self.assertEqual(problems, [])
 
     def test_the_doc_string_says_what_the_tool_cannot_know(self):
@@ -892,12 +916,20 @@ class BaseArmLaunch(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             f = self._fixture(d, CPU_PROBE_LINES)
             captured = io.StringIO()
+            count_path = os.path.join(d, "probe-count")
             rc = None
-            with mock.patch.dict(os.environ, {}, clear=True):
+            with mock.patch.dict(os.environ, {"KLB_PROBE_COUNT": count_path},
+                                 clear=True):
                 with contextlib.redirect_stdout(captured):
                     rc = kc.main(f["argv"])
             if rc != 0:
                 problems.append(f"main returned {rc}")
+            probes = 0
+            if os.path.exists(count_path):
+                with open(count_path) as fh:
+                    probes = len(fh.read().splitlines())
+            if probes != 1:
+                problems.append(f"{probes} probes for a full run")
             path = f["out"] + ".manifest.json"
             man = None
             if not os.path.exists(path):
@@ -1058,6 +1090,11 @@ class BaseArmLaunch(unittest.TestCase):
                      and isinstance(getattr(kc, name, None), (int, float))]
         if not constants:
             problems.append("no timeout constant to shorten")
+        elif len(constants) != 1:
+            problems.append(f"{len(constants)} timeout constants: {constants}")
+        elif getattr(kc, constants[0]) != 60:
+            problems.append(f"the probe timeout is "
+                            f"{getattr(kc, constants[0])!r}, not 60")
         with tempfile.TemporaryDirectory() as d:
             f = self._fixture(d, ["sleep 5", "exit 0"])
             captured = io.StringIO()
