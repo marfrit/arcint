@@ -13966,3 +13966,37 @@ branch and no test for it; the behaviour is stated, not tested.
 **Checked** (`measured-here`, on the applied tree's build above the patches): the OpenCL backend compiles and
 links; `test-opencl-kq-i8` is green (0 FAIL lines, exit 0). **Card evidence owed** for
 everything the CPU cannot reach: the grouped launch, the route and the TAKEN lines (the later window's op rows).
+
+## 0255-opencl-kq-idg-q8_0.patch
+
+0255: the grouped expert matvec's Q8_0 arm -- the kernel and its dispatch site -- for the Inkling layers 20-23.
+
+**What** (`code`): `kernel_mul_mv_idg_q8_0_q8_1` beside the IQ4_NL one, inside the same `#ifdef KQ_IDG` block and
+under `#ifdef MV_Q8_0` (the one-column build defines it): the same slice and pair loop, the per-pair body
+`mv_q8_0(q + offq, dp, ((ulong)e * ne01 + first_row) * n32, n32, ...)` token for token, no local table (the Q8_0
+planes are read as they lie), `KQ_IDG_RED=3` skipping a group's last pair the same way. The program's second
+`clCreateKernel` in `load_cl_kernels`; the two kernel members were declared with 0254. The site in
+`ggml_cl_mul_mat_id_q8_0`: the gate after the function's expert-cache refusal (which returns above it) and before
+the activation's quantize, with `cache_src = 0` (a cache's tensors never reach it) and the Q8_0 kernel's type
+check as the arm's own `type_ok = 1`; the grouped launch after the function's declarations, the quantize already
+run, with `e0->q`, `offq = 0`, `e0->d` as the per-pair launch passes them, the same route helper, the same bounds
+list, the same grid and `dst` form, and one TAKEN line a process for this site. Every refusal prints its
+DOWNGRADE once a key, reason `not-built` / `sg8` / `type` / `shape` (the expert cache cannot occur here), and
+falls through to today's per-pair launch, which is untouched.
+
+**Switches and lines** (`code`): the same `GGML_OPENCL_KQ_ID_GROUP` (only `1`) and `GGML_OPENCL_KQ_ID_GROUP_MIN`
+(2..8, default 4) as the IQ4_NL site, read once a process; the same silent verdicts (not-asked, rows, and SHAPE's
+`ne01 <= 0` / `n_used < 1` clauses) and the same one-line WARN at load for a value outside them.
+
+**Checked** (`measured-here`, offline, no card): the program's text (both grouped kernels) compiles for the B60's
+target and the `KQ_IDG_RED=3` form does too; both kernels read grf 128, simd 16, scratch 0, no stack call, no
+`_1_` retry (the two retried kernels of the program are the pre-existing top-k ones, as in the base text); the
+applied tree's OpenCL backend compiles and links and `test-opencl-kq-i8` is green, 0 FAIL lines, exit 0. **Card
+evidence owed**: the Q8_0 TAKEN line and the `verify=` rows at 4..8 rows with the switch on, and the mutation's
+FAIL / OK sets.
+
+**Card numbers this arm is expected to show** (`inferred`, arithmetic on the note's routing measurement; not
+measured): with `GGML_OPENCL_KQ_ID_GROUP_MIN=2` the 112 `verify=` cases should split 84 FAIL (`real`, `same`,
+`dup`) / 28 OK (`dist`) under the kernel mutation; with the default minimum 4 the T = 2 and T = 3 cases do not
+take the arm, so 60 FAIL / 52 OK. The mutation line is 0253's `KQ_IDG_RED=3` text exactly; any other split is a
+finding, not a pass.
