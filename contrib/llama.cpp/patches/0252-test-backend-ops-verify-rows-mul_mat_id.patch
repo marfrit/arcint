@@ -1,0 +1,153 @@
+0252: test-backend-ops: the verify of 2..8 rows of a routed expert pair as 112 correctness and 112 perf MUL_MAT_ID cases, four routings (real, same, dist, dup) on the four served expert projections, one IDG ROUTE line a case that asserts the route the ids describe.
+
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 4ea512a..52cb779 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -6592,6 +6592,107 @@ struct test_mul_mat_id_p5 : public test_mul_mat_id {
+     void reinit_perf_iter(ggml_context * ctx) override { GGML_UNUSED(ctx); }
+ };
+ 
++// 0252 (T-K): a verify of 2..8 rows of the served expert projections, four routings.
++// CARD ONLY: the grouped expert matvec and kernel_moe_route_tiles live in the OpenCL backend; on the
++// CPU backend these cases compare the CPU with itself and are green before and after the arm. They
++// are the card window's op rows: the window counts the cases that RAN, requires the TAKEN line and
++// runs the kernel mutation (KQ_IDG_RED=3: in a group of two or more pairs the last pair is skipped)
++// there, where real, same and dup must FAIL and dist stay OK.
++// The shapes are the served unit's verify-shape graph exports (inkling-kv84-ub8.txt and
++// inkling-kv84-ub4.txt, MUL_MAT_ID lines 97-100, the same four at 512 rows in inkling-q8kv-ub512.txt
++// lines 123-126): ffn_moe_down-* [1152, 2304, 128] with an activation column a slot (src1 ne1 8) and
++// ffn_moe_gate_up-* [2304, 2304, 128] broadcast (src1 ne1 1), 128 experts, a top-8 ids view [8, T]
++// with nb1 512, IQ4_NL for the served layers and Q8_0 for layers 20-23, n = the row count T.
++// The routing, by tag (T rows, n_used 8 slots a row):
++//   real  the CPU route probe of the served model on the 2,048-token fixture (ffn_moe_topk-0): the
++//         fixture's first eight tokens' ids, so a served verify's overlap (at T = 8, 45 tiles for
++//         64 pairs; at T = 4, 26 tiles for 32)
++//   same  every row the first of those: eight experts, each holding all T rows (8 tiles, the largest
++//         one T pairs)
++//   dist  row t takes experts 8t..8t+7: no expert twice, so every tile holds one pair (the control
++//         of the kernel mutation, which changes nothing when no group holds two pairs)
++//   dup   every row 9,9,9,9,36,36,36,36: ids repeated inside a token's row, so one expert holds 4T
++//         pairs and from T = 3 more than one 8-pair tile (a group is a route tile, not an expert)
++// One line a case names the route the ids it set describe: the tiles of 8 pairs and the largest
++// tile's pair count. The case asserts them, so a wrong table cannot run.
++static const int32_t idg_real_ids[8][8] = {
++    {   9,  36,  12,  85, 101,  99, 127,  97 },
++    {  63,  83,  99,  17, 111,  59,  10, 123 },
++    { 104, 110,  83,  43,  37,  56, 105,  25 },
++    { 104,  83, 105,   7,  51,  63,  20,   8 },
++    {  69,  31,  63,  44, 114,   5,   9, 108 },
++    {   5,  57,  35, 102, 104, 114,  83, 115 },
++    {  90,  84,  57, 104, 102, 107,  83,  35 },
++    {  67,  92, 111,  47,  33,  26, 101,  86 },
++};
++struct idg_route_t { const char * tag; int groups[7]; int max[7]; };   // by T - 2, T = 2..8
++static const idg_route_t idg_route[] = {
++    { "real", { 15, 22, 26, 32, 36, 39, 45 }, { 2, 2, 3, 3, 4, 5, 5 } },
++    { "same", {  8,  8,  8,  8,  8,  8,  8 }, { 2, 3, 4, 5, 6, 7, 8 } },
++    { "dist", { 16, 24, 32, 40, 48, 56, 64 }, { 1, 1, 1, 1, 1, 1, 1 } },
++    { "dup",  {  2,  4,  4,  6,  6,  8,  8 }, { 8, 8, 8, 8, 8, 8, 8 } },
++};
++
++struct test_mul_mat_id_verify : public test_mul_mat_id {
++    const int tag;   // index into idg_route
++    test_mul_mat_id_verify(int tag, ggml_type type_a, ggml_type type_b, int n_mats, int n_used, bool b,
++                           int64_t m, int64_t n, int64_t k)
++        : test_mul_mat_id(type_a, type_b, n_mats, n_used, b, m, n, k), tag(tag) {
++        GGML_ASSERT(n_mats == 128 && n_used == 8);
++        GGML_ASSERT(tag >= 0 && tag < (int) (sizeof(idg_route) / sizeof(idg_route[0])));
++        GGML_ASSERT(n >= 2 && n <= 8);
++    }
++    std::string vars() override {
++        return test_mul_mat_id::vars() + ",verify=" + std::string(idg_route[tag].tag);
++    }
++    int32_t expert_of(int64_t t, int i) const {
++        switch (tag) {
++        case 0: return idg_real_ids[t][i];                                 // the fixture's first tokens
++        case 1: return idg_real_ids[0][i];                                 // one row, T times
++        case 2: return (int32_t) (8 * t + i);                              // every expert once
++        default: return i < 4 ? 9 : 36;                                    // repeated inside the row
++        }
++    }
++    void initialize_tensors(ggml_context * ctx) override {
++        std::vector<int> cnt(n_mats, 0);
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
++            if (t->type == GGML_TYPE_I32) {
++                if (ggml_is_view_op(t->op)) { continue; }
++                const int off = ids_offset ? 1 : 0;
++                for (int64_t r = 0; r < ggml_nrows(t); r++) {
++                    std::vector<int32_t> data(t->ne[0], 0);
++                    for (int i = 0; i < n_used; i++) {
++                        const int32_t e = expert_of(r, i);
++                        data[off + i] = e;
++                        cnt[e]++;
++                    }
++                    if (tag != 3) {
++                        for (int i = 0; i < n_used; i++) {
++                            for (int j = i + 1; j < n_used; j++) { GGML_ASSERT(data[off + i] != data[off + j]); }
++                        }
++                    }
++                    ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(int32_t));
++                }
++            } else {
++                init_tensor_uniform(t);
++            }
++        }
++        int groups = 0, max_pairs = 0;
++        for (int c : cnt) {
++            groups += (c + 7) / 8;                       // the tiles of 8 pairs the route cuts
++            max_pairs = std::max(max_pairs, std::min(c, 8));
++        }
++        printf("IDG ROUTE verify=%s n=%d pairs=%d groups=%d max=%d\n",
++               idg_route[tag].tag, (int) n, (int) (n * n_used), groups, max_pairs);
++        fflush(stdout);
++        const int ti = (int) n - 2;
++        GGML_ASSERT(groups == idg_route[tag].groups[ti]);
++        GGML_ASSERT(max_pairs == idg_route[tag].max[ti]);
++    }
++    // the routing is what the timing and the card check compare: keep it fixed across iterations
++    void reinit_perf_iter(ggml_context * ctx) override { GGML_UNUSED(ctx); }
++};
++
+ // FP4 W4A8 path on the MoE path (GGML_PREC_Q8 on src1 disallows 4-bit activations)
+ struct test_mul_mat_id_w4a8 : public test_mul_mat_id {
+     test_mul_mat_id_w4a8(ggml_type type_a = GGML_TYPE_NVFP4, ggml_type type_b = GGML_TYPE_F32,
+@@ -14190,6 +14291,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     // the Q8_0 prompt arm (Inkling's layers 20-23) on the same tails routing
+     test_cases.emplace_back(new test_mul_mat_id_p5(4, 0, GGML_TYPE_Q8_0,   GGML_TYPE_F32, 128, 8, false, 2304, 520, 1152));
+ 
++    // 0252 (T-K): the verify of 2..8 rows, four routings (real, same, dist, dup) on the four served
++    // expert projections -- IQ4_NL and Q8_0, down K 1,152 and fused gate/up K 2,304, 2,304 rows, 128
++    // experts, top-8: 4 tags x 7 row counts x 4 projections = 112 cases. CARD ONLY: on a CPU backend
++    // they compare the CPU with itself; on the card they are the grouped expert matvec's op rows.
++    for (int tag : { 0, 1, 2, 3 }) {
++        for (int n : { 2, 3, 4, 5, 6, 7, 8 }) {
++            test_cases.emplace_back(new test_mul_mat_id_verify(tag, GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 128, 8, false, 2304, n, 1152));
++            test_cases.emplace_back(new test_mul_mat_id_verify(tag, GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 128, 8, true,  2304, n, 2304));
++            test_cases.emplace_back(new test_mul_mat_id_verify(tag, GGML_TYPE_Q8_0,   GGML_TYPE_F32, 128, 8, false, 2304, n, 1152));
++            test_cases.emplace_back(new test_mul_mat_id_verify(tag, GGML_TYPE_Q8_0,   GGML_TYPE_F32, 128, 8, true,  2304, n, 2304));
++        }
++    }
++
+     // 0168's Q8_0 prompt arm refuses rows that are not a multiple of 16 and more
+     // than 512 experts; these two take its fallback, so that text is run too.
+     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8, 4, true, 520, 512, 256));
+@@ -16249,6 +16363,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+         test_cases.emplace_back(new test_mul_mat_id_p5(3, i, GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 128, 8, true,  2304, p5_replay[i].n, 2304));
+     }
+ 
++    // 0252 (T-K): the verify of 2..8 rows in the perf list too -- the card gate's ms rows time the
++    // grouped expert matvec against today on these same cases (the routing stays fixed across the
++    // iterations), 4 tags x 7 row counts x 4 projections = 112 cases.
++    for (int vtag : { 0, 1, 2, 3 }) {
++        for (int vt : { 2, 3, 4, 5, 6, 7, 8 }) {
++            test_cases.emplace_back(new test_mul_mat_id_verify(vtag, GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 128, 8, false, 2304, vt, 1152));
++            test_cases.emplace_back(new test_mul_mat_id_verify(vtag, GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 128, 8, true,  2304, vt, 2304));
++            test_cases.emplace_back(new test_mul_mat_id_verify(vtag, GGML_TYPE_Q8_0,   GGML_TYPE_F32, 128, 8, false, 2304, vt, 1152));
++            test_cases.emplace_back(new test_mul_mat_id_verify(vtag, GGML_TYPE_Q8_0,   GGML_TYPE_F32, 128, 8, true,  2304, vt, 2304));
++        }
++    }
++
+     // 0220: Inkling 2 Mini's dense Q8_0 products (M rows x K, the graph export's MUL_MAT lines) at
+     // 512, 1,024 and 2,048 tokens, for GGML_OPENCL_Q8_2D=0 / 1 / 2 against each other
+     for (int bs : {512, 1024, 2048}) {
