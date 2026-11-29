@@ -13906,3 +13906,63 @@ pass (4 x 4 accumulators, a reduction a group), against a served routing with 68
 adds no per-entry work: every pair is the same call with the same arguments, and at 54-68 % singletons a group of
 one still runs one body once (the group's gain, if any, is the band's second and later reads).
 
+
+## 0254-opencl-kq-idg-dispatch.patch
+
+0254: the grouped expert matvec's own program, its route and its IQ4_NL dispatch with every line.
+
+**The second program** (`code`): `GGML_OPENCL_KQ_ID_GROUP=1` builds one more program directly after the IQ matvec
+build loop -- `kq_i8_ops.inc` + `mul_mv_iq_q8_1.cl` with the one-column build's options as that build succeeded
+(`GGML_OPENCL_IQ_OPTS` is part of them, and `-DGGML_OPENCL_NO_Q3K` / `-DGGML_OPENCL_NO_Q2K` when the one-column
+program had to be built without that type's text) plus `-DKQ_IDG=1`, through the optional build path (a failed
+build is null, not fatal). The existing IQ builds' options and source string are today's, byte for byte. Why its
+own program: the IQ matvec program is built WITHOUT the `.inc`, and adding it there would put the grouped kernels'
+text -- and their compile -- into the program every fallback runs; here a failure costs the grouped arm alone and
+cannot become "IQ matvec not built, IQ weights go to the CPU". From the program only
+`kernel_mul_mv_idg_iq4_nl_q8_1` is created and the program is released (0255 adds the Q8_0 kernel's creation).
+Unset, `0` or any other value: nothing is built and no kernel is created -- today's programs, kernels and
+launches, node for node. A missing `.inc` text, an empty `.cl` text or no one-column program prints one
+`path=fallback reason=not-built what=idg` at load and one WARN line: the grouped matvec is not built, the per-pair
+matvec stays. `ggml_cl_downgrade` prints once a key, so an unbuilt run keeps one line.
+
+**The switches** (`code`): read once a process, as statics. `GGML_OPENCL_KQ_ID_GROUP` on only for the exact text
+`1`; any other non-empty text is off and warns once at load (`ggml_opencl: GGML_OPENCL_KQ_ID_GROUP=%s ignored (0 or
+1)`). `GGML_OPENCL_KQ_ID_GROUP_MIN` is the smallest row count the arm takes, 2..8, default 4; anything not one
+character `2`..`8` (unset and empty included) keeps 4 and -- when set to such a text -- warns once at load
+(`ggml_opencl: GGML_OPENCL_KQ_ID_GROUP_MIN=%s ignored (2..8)`). No `atoi` / `strtol`. The largest row count is 8,
+no switch.
+
+**The gate and the lines** (`code`): at the head of the `!gemm` branch of `ggml_cl_mul_mat_id_kq`, before today's
+activation quantize (which may reallocate its buffers, so it comes before every kernel argument). The verdicts are
+the rule's order (NOT_ASKED, ROWS, NOT_BUILT, SG, CACHE, TYPE, SHAPE, OK). OK: the quantize, the route, the
+grouped kernel's arguments, the bounds check, the launch, one TAKEN line a process for that site, today's function
+returns true. Every other verdict except the two designed ones prints one DOWNGRADE once a key
+(`op=MUL_MAT_ID type=<type> path=matvec reason=<not-built|sg8|expert-cache|type|shape> what=idg`) and falls
+through to today's per-pair launch, which is untouched (the miss publish, the pair order, the bank staging and the
+tile path's block included). Silent: NOT_ASKED and ROWS (a decode step, a designed short batch), and SHAPE's two
+clauses with no check in the fixed tests (`ne01 <= 0`, `n_used < 1`) -- those inputs are declined and the
+per-pair launch runs without a line; every other SHAPE cause prints.
+
+**The route** (`code`): one `static` helper before `ggml_cl_mul_mat_id_kq`, called by both sites. `n_pairs =
+n_used * n_tok`, `tile = 8`, `max_tiles = ceil(n_pairs / 8) + min(n_expert, n_pairs)` (never under: a tile holds
+at least one pair and an expert has `ceil(cnt / 8)` tiles); `prealloc_kq_pairs` / `_tiles` / `_ntiles` allocated
+to those sizes -- a first grouped launch of a process that never ran a prompt tile would otherwise set
+unallocated buffers; `kernel_moe_route_tiles` re-run only under the existing route cache with the existing key
+(ids, graph generation, memory, offset, tile, the three buffers, expert count, slots, rows, `i8 = false`) and the
+existing `GGML_OPENCL_KQ_ROUTE_CACHE`; one work-group of 256; no readback, no `clFinish`. A layer's gate/up and
+down launches share one route when their ids tensor is the same. The tile path's own route block is not edited.
+
+**The launch** (`code`): `global = { ceil(ne01 / (ndst * 4)) * 16, 4, max_tiles }`, `local = { 16, 4, 1 }`,
+`ndst * 4` rows a work-group (`N_DST` x 4 sub-groups); a slice past the device-side tile count returns at once
+(`if (g >= ntiles[0]) return;`). The bounds check covers `xq` (2 * n_vals), `xd` (2 * (n_vals / 32) floats),
+`pairs`, `tiles`, `ntiles` and `dst` to its last written byte.
+
+**Ids the route does not place** (`code`): `kernel_moe_route_tiles` clamps an id at or over the expert count to
+the last expert and gives a negative id no tile, while today's per-pair kernel indexes the weight with the id and
+writes zeros for a negative one. Neither occurs on a tensor this gate lets through: a non-cache MoE's ids come
+from the model's top-k over the expert count, and -1 is an expert cache's marker, which CACHE refuses. No kernel
+branch and no test for it; the behaviour is stated, not tested.
+
+**Checked** (`measured-here`, on the applied tree's build above the patches): the OpenCL backend compiles and
+links; `test-opencl-kq-i8` is green (0 FAIL lines, exit 0). **Card evidence owed** for
+everything the CPU cannot reach: the grouped launch, the route and the TAKEN lines (the later window's op rows).

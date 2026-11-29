@@ -1,0 +1,216 @@
+0254: the grouped expert matvec's second program in load_cl_kernels (kq_i8_ops.inc + mul_mv_iq_q8_1.cl with the one-column options plus -DKQ_IDG=1), the route helper, and the IQ4_NL dispatch at the head of the !gemm branch with its gate, its lines, its bounds and its launch.
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 7ec2a73..62914ee 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -1339,6 +1339,11 @@ struct ggml_backend_opencl_context {
+     // Q4_0 and Q8_0 (kq_mv_arm columns, 4 by default and then no arm)
+     cl_kernel kernel_mul_mv_q80_q8_1[8]   = {};
+     cl_kernel kernel_mul_mv_id_q8_0_q8_1 = nullptr;  // 0156: Q8_0 MUL_MAT_ID on the int8 dot (decode)
++    // 0254: the grouped expert matvec (GGML_OPENCL_KQ_ID_GROUP=1), one work-group a route tile of 8 pairs
++    // calling the per-pair body once a pair, in a program of its own (kq_i8_ops.inc + mul_mv_iq_q8_1.cl,
++    // -DKQ_IDG=1), so a failure there costs the grouped arm alone
++    cl_kernel kernel_mul_mv_idg_iq4_nl_q8_1 = nullptr;
++    cl_kernel kernel_mul_mv_idg_q8_0_q8_1    = nullptr;   // 0255: the Q8_0 expert layers
+     int       kq_mv_arm = 4;
+     cl_kernel kernel_mul_mm_q40_f16       = nullptr;
+     cl_kernel kernel_mul_mm_kq2d_q40      = nullptr;   // Xe2: Q4_0 on 2D block loads, fp16
+@@ -3118,6 +3123,10 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                 }
+                 // 0156: the decode MUL_MAT_ID kernel of Q8_0 is built in the one-column program
+                 // (always: -DMV_Q8_0); the q8_0 matvec above stays behind the 0115 arm.
++                // 0254: the one-column build's options as it succeeded with, and whether it built, for the
++                // grouped program below; the loop's own builds are unchanged
++                std::string iq_one_col_opts;
++                bool        iq_one_col_built = false;
+                 for (int nc = 1; nc <= backend_ctx->kq_mv_arm; ++nc) {
+                     const std::string opts = compile_opts + " -DN_DST=" + std::to_string(backend_ctx->kq_q8_1_ndst) +
+                         " -DN_SIMDGROUP=4 -DNCOLS=" + std::to_string(nc) + (nc > 1 ? " -cl-intel-256-GRF-per-thread" : "") +
+@@ -3131,6 +3140,11 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                         ggml_cl_downgrade("path=fallback reason=%s what=%s", "not-built", "iq_matvec"), GGML_LOG_WARN("ggml_opencl: IQ matvec for %d column(s) not built; IQ weights go to the CPU\n", nc);
+                         continue;
+                     }
++                    if (nc == 1) {
++                        iq_one_col_opts = opts + (q3k ? std::string() : std::string(" -DGGML_OPENCL_NO_Q3K")) +
++                                          (q2k ? std::string() : std::string(" -DGGML_OPENCL_NO_Q2K"));
++                        iq_one_col_built = true;
++                    }
+                     CL_CHECK((backend_ctx->kernel_mul_mv_q40_q8_1[nc - 1] = clCreateKernel(prog, "kernel_mul_mv_q4_0_q8_1", &err), err));
+                     if (backend_ctx->kq_mv_arm > 4) {
+                         CL_CHECK((backend_ctx->kernel_mul_mv_q80_q8_1[nc - 1] = clCreateKernel(prog, "kernel_mul_mv_q8_0_q8_1", &err), err));
+@@ -3175,6 +3189,52 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                     CL_CHECK(clReleaseProgram(prog));
+                     GGML_LOG_CONT(".");
+                 }
++
++                // 0254: the grouped expert matvec (GGML_OPENCL_KQ_ID_GROUP=1): its own program after the IQ
++                // matvec builds, never a change to them -- kq_i8_ops.inc prepended to mul_mv_iq_q8_1.cl, the
++                // options the one-column build succeeded with (its GGML_OPENCL_IQ_OPTS included) plus
++                // -DKQ_IDG=1, optional as 0222's second builds are. A failure costs the grouped arm alone; the
++                // per-pair kernels every fallback runs are the same binaries in both states. A missing .inc
++                // text, an empty .cl text or no one-column program means no grouped kernels at all. The two
++                // switch warnings are decided from the text itself, next to the build, every load.
++                {
++                    const char * idg_env     = getenv("GGML_OPENCL_KQ_ID_GROUP");
++                    const char * idg_min_env = getenv("GGML_OPENCL_KQ_ID_GROUP_MIN");
++                    if (idg_env != nullptr && idg_env[0] != 0 &&
++                        !(idg_env[0] == '0' && idg_env[1] == 0) && !(idg_env[0] == '1' && idg_env[1] == 0)) {
++                        GGML_LOG_WARN("ggml_opencl: GGML_OPENCL_KQ_ID_GROUP=%s ignored (0 or 1)\n", idg_env);
++                    }
++                    if (idg_min_env != nullptr && idg_min_env[0] != 0 &&
++                        !(idg_min_env[0] >= '2' && idg_min_env[0] <= '8' && idg_min_env[1] == 0)) {
++                        GGML_LOG_WARN("ggml_opencl: GGML_OPENCL_KQ_ID_GROUP_MIN=%s ignored (2..8)\n", idg_min_env);
++                    }
++                    if (kq_idg_wanted(idg_env) == 1) {
++                        std::string idg_inc;
++#ifdef GGML_OPENCL_EMBED_KERNELS
++                        const std::string idg_inc_src {
++                            #include "kq_i8_ops.inc.h"
++                        };
++                        idg_inc = idg_inc_src;
++#else
++                        idg_inc = read_file("kq_i8_ops.inc");
++#endif
++                        if (idg_inc.empty() || iq_src.empty() || !iq_one_col_built) {
++                            ggml_cl_downgrade("path=fallback reason=%s what=%s", "not-built", "idg");
++                            GGML_LOG_WARN("ggml_opencl: the grouped expert matvec is not built; the per-pair matvec stays\n");
++                        } else {
++                            const std::string idg_prog_src = idg_inc + iq_src;
++                            cl_program idg_prog = build_program_from_source_optional(backend_ctx, idg_prog_src.c_str(),
++                                                                                     iq_one_col_opts + " -DKQ_IDG=1");
++                            if (idg_prog == nullptr) {
++                                ggml_cl_downgrade("path=fallback reason=%s what=%s", "not-built", "idg");
++                                GGML_LOG_WARN("ggml_opencl: the grouped expert matvec is not built; the per-pair matvec stays\n");
++                            } else {
++                                CL_CHECK((backend_ctx->kernel_mul_mv_idg_iq4_nl_q8_1 = clCreateKernel(idg_prog, "kernel_mul_mv_idg_iq4_nl_q8_1", &err), err));
++                                CL_CHECK(clReleaseProgram(idg_prog));
++                            }
++                        }
++                    }
++                }
+             }
+ 
+             // the few-column product (mul_mm_kq_few.cl): from 2 columns on Xe2,
+@@ -39395,6 +39455,54 @@ static void moe_router_reoerder(ggml_backend_t backend, const ggml_tensor * src,
+ }
+ 
+ #ifdef GGML_OPENCL_SOA_Q
++// 0254: the grouped expert matvec's route, for its two dispatch sites (the IQ4_NL matvec branch and the Q8_0
++// decode arm). A route of 8-pair tiles, as kernel_moe_route_tiles writes it for the GEMM: the three buffers
++// allocated to this route's sizes (a first grouped launch of a process that never ran a prompt tile would
++// otherwise set unallocated buffers); a re-run only under the existing cache, with the existing key and its
++// GGML_OPENCL_KQ_ROUTE_CACHE (rc.i8 false: not the GEMM's route); one work-group of 256; no readback and no
++// clFinish. Returns the tile bound the grid's third dimension is sized to -- every tile holds at least one
++// pair and an expert has ceil(cnt / 8) tiles, so it is never under.
++static int ggml_cl_kq_route_grouped(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * ids,
++                                    int n_used, int n_tok, int n_expert, ggml_tensor * dst) {
++    const int n_pairs = n_used * n_tok;
++    const int tile = 8;
++    const int max_tiles = CEIL_DIV(n_pairs, tile) + std::min(n_expert, n_pairs);
++    backend_ctx->prealloc_kq_pairs.allocate(backend_ctx->context, (size_t)n_pairs * sizeof(cl_int));
++    backend_ctx->prealloc_kq_tiles.allocate(backend_ctx->context, (size_t)max_tiles * sizeof(cl_int4));
++    backend_ctx->prealloc_kq_ntiles.allocate(backend_ctx->context, sizeof(cl_int));
++    cl_mem pairs = backend_ctx->prealloc_kq_pairs.buffer, tiles = backend_ctx->prealloc_kq_tiles.buffer,
++           ntiles = backend_ctx->prealloc_kq_ntiles.buffer;
++    static const char * rc_env = getenv("GGML_OPENCL_KQ_ROUTE_CACHE");
++    static const bool   rc_on  = rc_env == nullptr || atoi(rc_env) != 0;
++    auto & rc = backend_ctx->kq_route;
++    ggml_tensor_extra_cl * extra2 = (ggml_tensor_extra_cl *)ids->extra;
++    const cl_ulong offseti = extra2->offset + ids->view_offs;
++    const cl_ulong nbi1 = ids->nb[1];
++    const bool routed = rc_on && rc.ids == ids && rc.gen == backend_ctx->graph_gen && rc.mem == extra2->data_device &&
++                        rc.off == offseti && rc.tile == tile && rc.pairs == pairs && rc.tiles == tiles && rc.ntiles == ntiles &&
++                        rc.n_expert == n_expert && rc.n_used == n_used && rc.n_tok == n_tok && rc.i8 == false;
++    if (!routed) {
++        cl_kernel kr = backend_ctx->kernel_moe_route_tiles;
++        CL_CHECK(clSetKernelArg(kr, 0, sizeof(cl_mem),   &extra2->data_device));
++        CL_CHECK(clSetKernelArg(kr, 1, sizeof(cl_ulong), &offseti));
++        CL_CHECK(clSetKernelArg(kr, 2, sizeof(cl_ulong), &nbi1));
++        CL_CHECK(clSetKernelArg(kr, 3, sizeof(int),      &n_used));
++        CL_CHECK(clSetKernelArg(kr, 4, sizeof(int),      &n_tok));
++        CL_CHECK(clSetKernelArg(kr, 5, sizeof(int),      &n_expert));
++        CL_CHECK(clSetKernelArg(kr, 6, sizeof(int),      &tile));
++        CL_CHECK(clSetKernelArg(kr, 7, sizeof(cl_mem),   &pairs));
++        CL_CHECK(clSetKernelArg(kr, 8, sizeof(cl_mem),   &tiles));
++        CL_CHECK(clSetKernelArg(kr, 9, sizeof(cl_mem),   &ntiles));
++        size_t r_local[1] = { 256 }, r_global[1] = { 256 };
++        backend_ctx->enqueue_ndrange_kernel(kr, 1, r_global, r_local, dst);
++        rc.ids = ids; rc.gen = backend_ctx->graph_gen; rc.mem = extra2->data_device; rc.off = offseti;
++        rc.tile = tile; rc.pairs = pairs; rc.tiles = tiles; rc.ntiles = ntiles;
++        rc.n_expert = n_expert; rc.n_used = n_used; rc.n_tok = n_tok; rc.i8 = false;
++        rc.stamp++;
++    }
++    return max_tiles;
++}
++
+ // Intel: MUL_MAT_ID with K-quant experts (src0 [ne00, ne01, n_expert], src1
+ // [ne00, ne11, n_tok], ids [n_used, n_tok] read on the device). One token:
+ // every (slot, token) column quantized to q8_1, one matvec per pair
+@@ -39680,6 +39788,66 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
+ 
+     cl_uint a = 0;
+     if (!gemm) {
++        // 0254: the grouped expert matvec's gate at the head of the matvec branch, before the activation's
++        // quantize (it may reallocate its buffers, so it comes before every kernel argument). OK: the
++        // grouped launch below; every other verdict except the designed route (not-asked, rows) prints its
++        // DOWNGRADE once a key and falls through to today's per-pair launch, untouched.
++        static const int idg_asked = kq_idg_wanted(getenv("GGML_OPENCL_KQ_ID_GROUP"));
++        static const int idg_min   = kq_idg_min_rows(getenv("GGML_OPENCL_KQ_ID_GROUP_MIN"));
++        const int idg_built = backend_ctx->kernel_mul_mv_idg_iq4_nl_q8_1 != nullptr &&
++                              backend_ctx->kernel_moe_route_tiles != nullptr;
++        const int idg_v = kq_idg_refusal(idg_asked, idg_min, idg_built ? 1 : 0, backend_ctx->kq_mm_sg,
++                                         cache_src ? 1 : 0, ti == 5 ? 1 : 0, (long) ne00, (long) ne01,
++                                         n_expert, n_used, ne11, n_tok);
++        if (idg_v == KQ_IDG_OK) {
++            ggml_cl_kq_quantize_src1(backend_ctx, src1, n_vals, dst);
++            const int idg_max_tiles = ggml_cl_kq_route_grouped(backend_ctx, ids, n_used, n_tok, n_expert, dst);
++            cl_kernel idg_k = backend_ctx->kernel_mul_mv_idg_iq4_nl_q8_1;
++            cl_uint g = 0;
++            ggml_cl_kq_weight_args(idg_k, src0, g);
++            CL_CHECK(clSetKernelArg(idg_k, g++, sizeof(cl_mem), &backend_ctx->prealloc_kq_xq.buffer));
++            CL_CHECK(clSetKernelArg(idg_k, g++, sizeof(cl_mem), &backend_ctx->prealloc_kq_xd.buffer));
++            CL_CHECK(clSetKernelArg(idg_k, g++, sizeof(int),      &n_used));
++            CL_CHECK(clSetKernelArg(idg_k, g++, sizeof(int),      &ne11));
++            CL_CHECK(clSetKernelArg(idg_k, g++, sizeof(cl_mem),   &extrad->data_device));
++            CL_CHECK(clSetKernelArg(idg_k, g++, sizeof(cl_ulong), &offsetd));
++            CL_CHECK(clSetKernelArg(idg_k, g++, sizeof(cl_ulong), &nb1));
++            CL_CHECK(clSetKernelArg(idg_k, g++, sizeof(cl_ulong), &nb2));
++            CL_CHECK(clSetKernelArg(idg_k, g++, sizeof(int),      &ne00));
++            CL_CHECK(clSetKernelArg(idg_k, g++, sizeof(int),      &ne01));
++            const cl_ulong idg_res = (cl_ulong) n_vals;
++            CL_CHECK(clSetKernelArg(idg_k, g++, sizeof(cl_ulong), &idg_res));
++            CL_CHECK(clSetKernelArg(idg_k, g++, sizeof(cl_mem),   &backend_ctx->prealloc_kq_pairs.buffer));
++            CL_CHECK(clSetKernelArg(idg_k, g++, sizeof(cl_mem),   &backend_ctx->prealloc_kq_tiles.buffer));
++            CL_CHECK(clSetKernelArg(idg_k, g++, sizeof(cl_mem),   &backend_ctx->prealloc_kq_ntiles.buffer));
++            // every buffer this launch touches, to the furthest byte the kernel can read or write
++            ggml_cl_bounds("op=MUL_MAT_ID idg", "xq", backend_ctx->prealloc_kq_xq.buffer, (size_t) 2 * n_vals);
++            ggml_cl_bounds("op=MUL_MAT_ID idg", "xd", backend_ctx->prealloc_kq_xd.buffer, (size_t) 2 * (n_vals / 32) * sizeof(float));
++            ggml_cl_bounds("op=MUL_MAT_ID idg", "pairs",  backend_ctx->prealloc_kq_pairs.buffer, (size_t) (n_used * n_tok) * sizeof(cl_int));
++            ggml_cl_bounds("op=MUL_MAT_ID idg", "tiles",  backend_ctx->prealloc_kq_tiles.buffer, (size_t) idg_max_tiles * sizeof(cl_int4));
++            ggml_cl_bounds("op=MUL_MAT_ID idg", "ntiles", backend_ctx->prealloc_kq_ntiles.buffer, sizeof(cl_int));
++            ggml_cl_bounds("op=MUL_MAT_ID idg", "dst",    extrad->data_device,
++                           (size_t) offsetd + (size_t) (n_tok - 1) * nb2 + (size_t) (n_used - 1) * nb1 + (size_t) ne01 * sizeof(float));
++            const int idg_rows_per_wg = backend_ctx->kq_q8_1_ndst * 4;
++            size_t idg_global[] = { (size_t)CEIL_DIV(ne01, idg_rows_per_wg) * 16, 4, (size_t) idg_max_tiles };
++            size_t idg_local[]  = { 16, 4, 1 };
++            backend_ctx->enqueue_ndrange_kernel(idg_k, 3, idg_global, idg_local, dst);
++            // the proof of reach: one TAKEN line a process for this arm's first grouped launch (a profile
++            // cannot tell the grouped kernels from the per-pair ones by name on the card)
++            static std::once_flag idg_taken;
++            std::call_once(idg_taken, [&] {
++                GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT_ID type=%s path=idg rows=2..8 min=%d\n",
++                              ggml_type_name(src0->type), idg_min);
++            });
++            return true;
++        }
++        // the reasons a launch prints; the designed route (a decode step, a designed short batch) is silent,
++        // and SHAPE's two never-tested clauses (ne01 <= 0, n_used < 1) fall through silently as well
++        if (idg_v != KQ_IDG_NOT_ASKED && idg_v != KQ_IDG_ROWS &&
++            (idg_v != KQ_IDG_SHAPE || (ne01 > 0 && n_used >= 1))) {
++            ggml_cl_downgrade("op=MUL_MAT_ID type=%s path=matvec reason=%s what=idg", ggml_type_name(src0->type),
++                              kq_idg_reason(idg_v));
++        }
+         ggml_cl_kq_quantize_src1(backend_ctx, src1, n_vals, dst);
+         ggml_cl_kq_weight_args(kernel, src0, a);
+         CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &backend_ctx->prealloc_kq_xq.buffer));
