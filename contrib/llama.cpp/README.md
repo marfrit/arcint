@@ -13048,7 +13048,9 @@ loop that MTP and DFlash2 already run (`generate_spec`, `walk_verify`):
 - a draft is one drafter decode of the trained block at `pos0` (the reference's block; 0218 runs the chain over the
   first `n_draft` rows), the anchor's state embedding the ring's row of `pos0 - 1` (the reference's
   `f_ring[(start - 1) % ring]`); no draft when the ring lacks it (0216's rule). The drafts are the argmax of those rows
-  (the lowest id on a tie, as `argmax(dim=-1)`), cut to the step's budget; the block then leaves the draft cache;
+  (the HIGHEST id on a tie: ggml's last maximum, `dspark_ring.h:217/237` and 0240's op; the reference's
+  `argmax(dim=-1)` takes the first, and only an exact tie tells them apart), cut to the step's budget; the block then
+  leaves the draft cache;
 - the verify is `1 + drafts` rows of the target (2 to 8: 0226's fused loop controller covers them); after the walk the
   target (its `n_rs_seq = --llama-dflash` snapshots, 0217 for the conv windows), the drafter and the ring are cut at
   the kept end;
