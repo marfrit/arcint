@@ -13720,3 +13720,27 @@ width 3, greedy, six short prompts at 128 and at 512 completion tokens, the shor
 **Not shown, owed**: the accepted / rejected counts equal to the logits path's on a card run (the same ids), and any
 speed gain over the logits path. The full chain's propose cost 2-3 times the shortlist's a request in that window
 (0.27-1.78 s against 0.11-0.62 s at 512 tokens), which is 0241's reason, not a measurement of this patch.
+
+## 0245-opencl-topk-ordered-loader-order.patch
+
+0245: the ordered top-k launch no longer loads the argsort program it never uses (the ordered kernel is loaded by 0242's supports_op/compute paths; startup-only, behaviour unchanged).
+
+**Status: compile and recipe green** (`measured-here`, the recipe host): `apply-series: 195 patches applied` and
+`100% tests passed, 0 tests failed out of 61`. Startup-only: the program the launch binds is the same one, so no
+behaviour changes.
+
+**What** (`code`, `ggml/src/ggml-opencl/ggml-opencl.cpp`, `ggml_cl_top_k`): the dispatch called
+`load_cl_kernels_argsort(backend_ctx)` on every launch, the ordered one included, and the ordered launch has no use
+for the argsort program: 0241's `kernel_top_k_f32_ordered` is its own program, loaded by 0242's `supports_op` and
+compute paths (`load_cl_kernels_top_k_ordered`), which refuse the op when it is not built. The loader stays for the
+stock kernel, whose `supports_op` case (`GGML_OP_TOP_K`) never loads it; the ordered branch asserts the ordered
+kernel pointer instead, which 0242 assures is non-null. The stock kernel's program is still built on its first
+`TOP_K`; nothing of the argsort program is built for an ordered-only run.
+
+**Why it was safe** (`code`): the two loaders keep separate `kernels_loaded_*` flags and build separate programs, so
+`load_cl_kernels_argsort` never supplied the ordered kernel — the call only built a program the launch did not bind.
+The saving is one program build a process (the first ordered launch), which no decode can see.
+
+**No test observes it**: a loader runs once a process, so no test line differs; counting the program builds is not
+something the backend exposes. The evidence is the compile and the recipe's 61 cases (195 patches applied, 194
+before 0245).
