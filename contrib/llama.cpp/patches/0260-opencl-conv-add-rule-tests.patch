@@ -49,10 +49,10 @@ index 8f40741..659c155 100644
      target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
 diff --git a/tests/test-opencl-conv-add.cpp b/tests/test-opencl-conv-add.cpp
 new file mode 100644
-index 0000000..ffb0cf3
+index 0000000..ab042f7
 --- /dev/null
 +++ b/tests/test-opencl-conv-add.cpp
-@@ -0,0 +1,586 @@
+@@ -0,0 +1,739 @@
 +// 0260: device-free tests for the {SSM_CONV, [RESHAPE], ADD} fusion's shape rule, its match rule and its
 +// switch (T-R, T-G, the switch), and for the dispatch's call sites (T-S). No GPU, no OpenCL runtime: the
 +// CPU never runs the OpenCL dispatch, so T-R and T-G test the rule a dispatch would call and T-S reads the
@@ -93,6 +93,30 @@ index 0000000..ffb0cf3
 +// the ssm_conv, its 2-D reshape, the add of cur and the reshape, and the scale 1/sqrt(n_conv + 1) behind
 +// it. The mutation the implementer runs: dropping the n-seqs step fails exactly the six S = 2 graphs,
 +// 6 FAIL lines, their reason becoming `residual-shape`.
++//
++// The clause variants (round 2): one product-built graph a clause, each with the one mutation of the
++// rule that reds exactly it:
++//   `type`         a residual off F32; dropping the type clause of the shape rule -> 1 FAIL line;
++//   `add-layout`   an ADD in place onto a strided residual view, so the ADD's own output inherits the
++//                  stride. An ADD's output is a duplicate or a view of its first source, and the first
++//                  source is the strided residual or the (contiguous) conv/RESHAPE, so a non-contiguous
++//                  ADD cannot be built with a contiguous residual and no single-term mutation isolates
++//                  the `add` term: dropping both the `add` and the `residual` contiguity terms reds it
++//                  together with T-R's 12 layout rows (13 FAIL lines), while dropping the `residual`
++//                  term alone leaves it refused by the `add` term;
++//   `conv`         no variant: the SSM_CONV node is a fresh contiguous tensor made by ggml_ssm_conv and
++//                  no product constructor gives it another stride, so clause 4's `conv` term cannot be
++//                  reddened through a product-built graph; reported, not decided here;
++//   `compute`      the product graph with the conv's COMPUTE flag cleared -> NONE; dropping the COMPUTE
++//                  test of step 1 -> 1 FAIL line;
++//   `output`       ggml_set_output on the reshape (it marks the conv too, the reshape's view source)
++//                  -> REFUSE `uses`; dropping the OUTPUT term of step 5 -> 1 FAIL line;
++//   `uses-reshape` a second use of the RESHAPE -> REFUSE `uses`; dropping the RESHAPE use-count term of
++//                  step 5 -> 1 FAIL line;
++//   `view`         a VIEW where the product has its RESHAPE -> NONE; accepting a VIEW in place of the
++//                  RESHAPE in step 2 -> 1 FAIL line;
++//   `last-conv`    the conv as the graph's last node -> NONE; treating step 3's past-the-graph case as
++//                  REFUSE `not-adjacent` -> 1 FAIL line.
 +//
 +// T-S: the dispatch's text only, read from GGML_OPENCL_SRC_PATH: that the header is included, that the
 +// can_fuse branch calls the match and the alias check and carries the DOWNGRADE format string, that the
@@ -379,7 +403,7 @@ index 0000000..ffb0cf3
 +    return -1;
 +}
 +
-+// the leaves and x of convolve (src/models/inkling2.cpp:303-310), refresed a graph
++// the leaves and x of convolve (src/models/inkling2.cpp:303-310), reused by every graph below
 +static void build_leaves(chain & c, int64_t C, int64_t T, int64_t S, int64_t n_conv) {
 +    c.cur  = ggml_new_tensor_2d(c.ctx, GGML_TYPE_F32, C, T * S);
 +    c.past = ggml_new_tensor_3d(c.ctx, GGML_TYPE_F32, n_conv - 1, C, S);   // :307's view, taken as a leaf
@@ -460,6 +484,77 @@ index 0000000..ffb0cf3
 +    ggml_build_forward_expand(c.gf, add);
 +    c.i_conv   = find_node(c.gf, c.conv);
 +    c.residual = c.cur;
++}
++
++// the residual off F32: the product's chain with a half-precision residual (the type clause)
++static void build_type(chain & c, int64_t C, int64_t T, int64_t S, int64_t n_conv) {
++    c.ctx = new_ctx();
++    build_leaves(c, C, T, S, n_conv);
++    c.conv     = ggml_ssm_conv(c.ctx, c.x, c.w);
++    c.reshaped = ggml_reshape_2d(c.ctx, c.conv, C, T * S);
++    ggml_tensor * r   = ggml_new_tensor_2d(c.ctx, GGML_TYPE_F16, C, T * S);
++    ggml_tensor * add = ggml_add(c.ctx, c.reshaped, r);
++    c.gf = ggml_new_graph(c.ctx);
++    ggml_build_forward_expand(c.gf, add);
++    c.i_conv   = find_node(c.gf, c.conv);
++    c.residual = r;
++}
++
++// a non-contiguous ADD: the ADD in place onto a strided residual view, so its own output inherits the
++// stride (clause 4's `add` and `residual`; the ADD's output is a dup or a view of its first source)
++static void build_add_layout(chain & c, int64_t C, int64_t T, int64_t S, int64_t n_conv) {
++    c.ctx = new_ctx();
++    build_leaves(c, C, T, S, n_conv);
++    c.conv     = ggml_ssm_conv(c.ctx, c.x, c.w);
++    c.reshaped = ggml_reshape_2d(c.ctx, c.conv, C, T * S);
++    ggml_tensor * big = ggml_new_tensor_2d(c.ctx, GGML_TYPE_F32, C + 1, T * S);
++    ggml_tensor * r   = ggml_view_2d(c.ctx, big, C, T * S, (size_t) (C + 1) * 4, 0);
++    ggml_tensor * add = ggml_add_inplace(c.ctx, r, c.reshaped);
++    c.gf = ggml_new_graph(c.ctx);
++    ggml_build_forward_expand(c.gf, add);
++    c.i_conv   = find_node(c.gf, c.conv);
++    c.residual = r;
++}
++
++// the product's graph with the conv's COMPUTE flag cleared (step 1's flag clause)
++static void build_compute(chain & c, int64_t C, int64_t T, int64_t S, int64_t n_conv) {
++    build_base(c, C, T, S, n_conv);
++    c.conv->flags &= ~GGML_TENSOR_FLAG_COMPUTE;
++}
++
++// the reshape's (and its view source the conv's) output requested (the OUTPUT clause of uses)
++static void build_output(chain & c, int64_t C, int64_t T, int64_t S, int64_t n_conv) {
++    build_base(c, C, T, S, n_conv);
++    ggml_set_output(c.reshaped);
++}
++
++// a second use of the RESHAPE (the reshape's use-count clause of uses)
++static void build_uses_reshape(chain & c, int64_t C, int64_t T, int64_t S, int64_t n_conv) {
++    build_base(c, C, T, S, n_conv);
++    ggml_build_forward_expand(c.gf, ggml_sqr(c.ctx, c.reshaped));
++}
++
++// a VIEW where the product has its RESHAPE: a RESHAPE is accepted, a VIEW is not
++static void build_view(chain & c, int64_t C, int64_t T, int64_t S, int64_t n_conv) {
++    c.ctx = new_ctx();
++    build_leaves(c, C, T, S, n_conv);
++    c.conv = ggml_ssm_conv(c.ctx, c.x, c.w);
++    ggml_tensor * v   = ggml_view_2d(c.ctx, c.conv, C, T * S, c.conv->nb[1], 0);
++    ggml_tensor * add = ggml_add(c.ctx, c.cur, v);
++    c.gf = ggml_new_graph(c.ctx);
++    ggml_build_forward_expand(c.gf, add);
++    c.i_conv   = find_node(c.gf, c.conv);
++    c.residual = c.cur;
++}
++
++// the conv as the graph's last node: no ADD follows (step 3's past-the-graph case)
++static void build_last_conv(chain & c, int64_t C, int64_t T, int64_t S, int64_t n_conv) {
++    c.ctx = new_ctx();
++    build_leaves(c, C, T, S, n_conv);
++    c.conv = ggml_ssm_conv(c.ctx, c.x, c.w);
++    c.gf = ggml_new_graph(c.ctx);
++    ggml_build_forward_expand(c.gf, c.conv);
++    c.i_conv = find_node(c.gf, c.conv);
 +}
 +
 +static bool plan_matches(ggml_cl_conv_add_plan p, int verdict, int iv, int ia,
@@ -554,6 +649,64 @@ index 0000000..ffb0cf3
 +        if (c.i_conv < 0) { CHECK(false, "T-G swap: the conv is in the graph"); }
 +        else { check_plan("swap C=1024 T=1024 S=1 add(out,cur)", ggml_cl_conv_add_match(c.gf, c.i_conv),
 +                          GGML_CL_CONV_ADD_FUSE, c.i_conv + 1, c.i_conv + 2, c.residual, "cur", nullptr, true); }
++        ggml_free(c.ctx);
++    }
++
++    // the clause variants: one graph a clause, with the mutation of the rule that reds exactly it
++    {
++        chain c;
++        build_type(c, 1024, 1024, 1, 4);
++        if (c.i_conv < 0) { CHECK(false, "T-G type: the conv is in the graph"); }
++        else { check_plan("type C=1024 T=1024 S=1 residual F16", ggml_cl_conv_add_match(c.gf, c.i_conv),
++                          GGML_CL_CONV_ADD_REFUSE, c.i_conv + 1, c.i_conv + 2, c.residual, "F16 residual", "type", true); }
++        ggml_free(c.ctx);
++    }
++    {
++        chain c;
++        build_add_layout(c, 1024, 1024, 1, 4);
++        if (c.i_conv < 0) { CHECK(false, "T-G add-layout: the conv is in the graph"); }
++        else { check_plan("add-layout C=1024 T=1024 S=1 add in place onto a strided view", ggml_cl_conv_add_match(c.gf, c.i_conv),
++                          GGML_CL_CONV_ADD_REFUSE, c.i_conv + 1, c.i_conv + 2, c.residual, "strided view", "layout", true); }
++        ggml_free(c.ctx);
++    }
++    {
++        chain c;
++        build_compute(c, 1024, 1024, 1, 4);
++        if (c.i_conv < 0) { CHECK(false, "T-G compute: the conv is in the graph"); }
++        else { check_plan("compute C=1024 T=1024 S=1 conv's COMPUTE flag cleared", ggml_cl_conv_add_match(c.gf, c.i_conv),
++                          GGML_CL_CONV_ADD_NONE, -1, -1, nullptr, "null", nullptr, true); }
++        ggml_free(c.ctx);
++    }
++    {
++        chain c;
++        build_output(c, 1024, 1024, 1, 4);
++        if (c.i_conv < 0) { CHECK(false, "T-G output: the conv is in the graph"); }
++        else { check_plan("output C=1024 T=1024 S=1 reshape's output requested", ggml_cl_conv_add_match(c.gf, c.i_conv),
++                          GGML_CL_CONV_ADD_REFUSE, c.i_conv + 1, c.i_conv + 2, c.residual, "cur", "uses", true); }
++        ggml_free(c.ctx);
++    }
++    {
++        chain c;
++        build_uses_reshape(c, 1024, 1024, 1, 4);
++        if (c.i_conv < 0) { CHECK(false, "T-G uses-reshape: the conv is in the graph"); }
++        else { check_plan("uses-reshape C=1024 T=1024 S=1 reshape used twice", ggml_cl_conv_add_match(c.gf, c.i_conv),
++                          GGML_CL_CONV_ADD_REFUSE, c.i_conv + 1, c.i_conv + 2, c.residual, "cur", "uses", true); }
++        ggml_free(c.ctx);
++    }
++    {
++        chain c;
++        build_view(c, 1024, 1024, 1, 4);
++        if (c.i_conv < 0) { CHECK(false, "T-G view: the conv is in the graph"); }
++        else { check_plan("view C=1024 T=1024 S=1 a VIEW where the RESHAPE is", ggml_cl_conv_add_match(c.gf, c.i_conv),
++                          GGML_CL_CONV_ADD_NONE, -1, -1, nullptr, "null", nullptr, true); }
++        ggml_free(c.ctx);
++    }
++    {
++        chain c;
++        build_last_conv(c, 1024, 1024, 1, 4);
++        if (c.i_conv < 0) { CHECK(false, "T-G last-conv: the conv is in the graph"); }
++        else { check_plan("last-conv C=1024 T=1024 S=1 the conv is the graph's last node", ggml_cl_conv_add_match(c.gf, c.i_conv),
++                          GGML_CL_CONV_ADD_NONE, -1, -1, nullptr, "null", nullptr, true); }
 +        ggml_free(c.ctx);
 +    }
 +}
