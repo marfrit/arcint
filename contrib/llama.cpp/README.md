@@ -8637,7 +8637,7 @@ scan must show no `op=MUL_MAT_ID ... kernels-missing` DOWNGRADE. SOFT_MAX over t
 keys is a width below the Intel kernel's required sub-group; three test cases now cover it.
 
 Gate on the card: `test-export-graph-ops` writes the graph's 294 unique op shapes, and
-`test-backend-ops -b OpenCL --test-file` replays them against the CPU reference; the SCALE view,
+`test-backend-ops -b GPUOpenCL --test-file` replays them against the CPU reference; the SCALE view,
 LOG, ARANGE and small SOFT_MAX cases are in the suite directly. No FA kernel is touched.
 
 ## 0146-inkling2-rel-bias-indexed-flash-attention.patch
@@ -10221,8 +10221,8 @@ the weights are re-read once a 512-column band, 2 and 4 times, so about 3.3 / 6.
 
 Card commands, perf mode:
 ```
-GGML_OPENCL_KQ_MM_ID_I8=1 test-backend-ops perf -b OpenCL -o MUL_MAT_ID -p 'routed=1'
-GGML_OPENCL_KQ_MM_ID_I8=1 GGML_OPENCL_KQ_MM_ID_I8_WIDE=1 test-backend-ops perf -b OpenCL -o MUL_MAT_ID -p 'routed=1'
+GGML_OPENCL_KQ_MM_ID_I8=1 test-backend-ops perf -b GPUOpenCL -o MUL_MAT_ID -p 'routed=1'
+GGML_OPENCL_KQ_MM_ID_I8=1 GGML_OPENCL_KQ_MM_ID_I8_WIDE=1 test-backend-ops perf -b GPUOpenCL -o MUL_MAT_ID -p 'routed=1'
 ```
 
 CPU gate: `test-backend-ops -b CPU -o MUL_MAT_ID -p 'routed=1'` gives 2/2 OK (the two new correctness
@@ -12354,3 +12354,1462 @@ lines with the split's state, and `TAKEN src=opencl op=FLASH_ATTN port=fa_kern k
 are WARN under `std::call_once`; its split-scratch growth line is WARN once a growth; its trace line is WARN a call,
 behind `GGML_OPENCL_FA_PORT_TRACE=1`. It needs nothing from 0224. `test_taken_lines_183.py` does not hold its split line
 yet, nor 0225's `kv=q8_0:q4_0` line (owed).
+
+## 0227-opencl-flash-attn-dec27.patch / 0227b-flash-attn-dec27-tests.patch
+
+**Status: on the 24 GB card the op cases, the reds, the kernels' own launch times, the served rounds, a greedy
+pair and the crossover sweep ran (on the tree before the key-count threshold), then the 77k on-against-off detector (identity run -0.000000 nats / 100 %, the one-ulp control 0.000137 / 99.751 %, the arm 0.000136 = 0.99 times the control / 99.774 %),
+and on the tree with the threshold its card check (8,191 keys on today's kernels with the ROUTE line, 8,192 on the
+arm, 8,191 forced on the arm; the 22 cases to 13,056 keys 22 of 22 at the switch's three values). The KL gate
+passed at 2k and 32k (the table at the end of this section).** Opt-in,
+`GGML_OPENCL_FA_DEC27=1`; unset, the dispatch is what it was.
+
+**The form (decided 2026-11-27, after the first card part).** `GGML_OPENCL_FA_DEC27=1` selects one kernel: the P V
+phase with the scale normalised a (32-key block, q4_0 block) by a power of two (called NORM or PVNORM below). There
+is no sub-switch. Three forms were built and measured (`measured-here`, the 24 GB card, the FA family's launch time
+a 6-row call, median (minimum) of one run, us; today = `flash_attn_gqa_dpas` + `flash_attn_f32_merge`):
+
+| | 77,297 keys | 131,072 keys | the V-floor case (nmse, bound 2e-5) | the other 28 cases |
+|---|---|---|---|---|
+| today's kernels | 2,811 (2,773) | 4,693 (4,641) | passes at its 5e-4 | 29 / 29, worst 4.8e-6 |
+| **NORM: the kernel** | **1,186 (1,134): -57.8 %** | **2,048 (1,924): -56.4 %** | **3.4e-6: OK** | 28 / 28, worst 3.3e-6 to 13,056 keys, 5.2e-6 from 32,768 |
+| F32 (P V in f32, no DPAS) | 1,793 (1,696): -36.2 % | 3,137 (2,961): -33.2 % | 3.3e-6: OK | 28 / 28, worst 3.3e-6 / 5.1e-6 |
+| f16(p 8 d), the first form | 976 (937) | 1,672 (1,651) | **4.9e-3: FAIL** | 28 / 28 |
+
+The rule set before the run: the default must be right on every input, and the cheaper correct form becomes the only
+one. The first form is wrong on the V-floor case, so it is out whatever its time. NORM and F32 are both right;
+NORM is a third faster in its own launch times at both depths, so F32 leaves the series. The record of the two
+forms that left is the paragraphs below, which describe the build that was measured: the kernel with all three
+forms and their switches `_PVNORM` / `_PV32`. That build is not in the series. The series'
+kernel is that build's NORM text with the other branches removed: offline its ISA is the NORM build's (main kernel
+md5 `a8c59f52da1f`, merge `43e3fb32fd65`, both targets). What NORM costs offline: its main kernel does not fit 256
+registers (3,648 bytes of scratch at 2 mask slots, 3,584 at 1, 4,416 at 8; no IGC recompile) - the launch times
+above are with that. The reds on the card (the NORM and F32 builds): the six fail every case they are run on; the
+red 7 fails the three odd key counts (7.02e-4 .. 3.98e-2) and passes at 4,096 keys.
+
+**The crossover (decided 2026-11-28): the arm from 8,192 keys on.** Fa_dec27 has a fixed cost of ~153 us a call against ~50 us for flash_attn_gqa_dpas, independent of the keys; below 8192 keys the dispatch keeps today's kernel. How it was
+found (`measured-here`, the 24 GB card): the served part passed (3 rotated rounds against the base series, decode
+means: depth 0 -2.4 %, 32k +3.4 %, 77k +29.5 %, 131k +32.4 %, the ranges overlapping under MTP's sampling); a
+greedy pair (temperature 0, MTP 5, 3 tasks x 2 rotated rounds, d = form - base a pair) then proved 77k (25.81 ->
+30.05 t/s, mean_d 4.24, SE_d 1.35) and 131k (15.41 -> 22.94 t/s, mean_d 7.53, SE_d 0.30) and read depth 0 level
+(42.20 -> 42.29 t/s); but the profiled 6-row verify at depth 0 had the FA family at 1.05 ms on today's kernels and
+2.61 ms on the arm (at 32k: 21.1 -> 8.6 ms). The rule set before that run: such a finding is answered by a key-count
+threshold in the dispatch, not by a revert. The sweep (the FA family's launch time a call from a profile a run, 512
+to 32,768 keys x 4 / 6 / 8 rows, today's kernels against the arm): at 4,096 keys the arm loses the 8-row case
+(+4.7 %), at 8,192 it wins every row (-68 / -46 / -44 %) and at every larger size measured. The threshold is the
+smallest measured size from which the arm wins every row - a measured point, not an interpolation:
+`FA_DEC27_MIN_KV` = 8192 in `fa_dec27_gate.h`. A call the shape's gate accepts with fewer keys is refused
+"below-crossover" and keeps today's kernels; that is the designed route, so it prints no DOWNGRADE line but one
+`ROUTE src=opencl op=FLASH_ATTN dec27=below-crossover ..` line a process. `GGML_OPENCL_FA_DEC27=2` takes the arm
+at every key count (the tests: most cases are below the threshold). The TAKEN line carries `min_kv=8192` (0 when
+forced). Device-free, red first, AS WRITTEN: the decisions check is to refuse 8,191 keys, accept 8,192 and accept
+8,191 forced (`GGML_TEST_FA_DEC27_DECISIONS=nomin` expects the call below the threshold accepted and must fail);
+the gate unit test the same, with a build without the rule (`-DFA_DEC27_GATE_RED_NO_MIN_KV`) that must fail. They were written two commits before they were first built (a card window was running and the host was
+to stay quiet); run on the recipe host since, CPU only: the decisions check rc 0 (its five crossover rows OK), its
+`nomin` mode rc 1 and its contiguous-layout mode rc 1, as they must; the gate unit rc 0 and its five red builds rc 1
+each (1, 23, 4, 15 and 1 failures by the test's own summary line: without the crossover, the stride rule, the
+extra sources, the wave bound, the row-block rule); the CPU check rc 0 on 28 cases; the text check PASS; the offline compile PASS on both targets
+with the seven red builds, the main kernel's ISA unchanged by the threshold (md5 `a8c59f52da1f`: the dispatch
+moved, not the kernel). The first run of the CPU check failed, and that is on the record: the crossover's own case
+of 8,191 keys has an odd key count, and the first build's mask read moves it by 7.95e-5, 7.9 times its bound and
+under the 10 the check asks of the cases that are there to catch that read. The case is in the list for the
+dispatch; the check now names it and does not ask the figure of it (a card would still fail the case on that
+read). Two eval cases, 8,191 and 8,192 keys at 6 rows, carry the rule to the card: with the switch at 1 the first
+runs on today's kernels ("[FA_DEC27] below the crossover", no launch of the arm), the second on the arm. **The
+threshold's card check passed (the status above).** **From the threshold on, every run that tests the arm - the op cases,
+the seven red builds, the perf case of 4,096 keys - needs the switch at 2:** at 1 every case below 8,192 keys runs
+today's kernels, so a red build would pass without the arm in the run and the perf case would time
+`flash_attn_gqa_dpas`. In the greedy pair the answers were the same in both rounds within an arm (9 of 9 each) and the same
+between the arms in 8 of 18: the arm is not bit-exact with today's kernels, and draft accept moved with the
+answers (77k: 44.9 -> 39.0 %); the speed gain is measured with that in it.
+
+Also from that run (`measured-here`): the cache question - at 8 rows NORM moves 492 GB/s gross (6 readers x 77,297
+keys x 1,664 B in 1,567 us), above the card's 456 GB/s read rate, so the cache serves the other tiles; the split
+rule's 32 is the fastest at 77,297 keys (8: 15,725, 16: 14,692, 32: 14,277, 64: 14,481 us wall, the first form); at
+4,096 keys 32 splits of 4 blocks ran 4.8 % faster than the rule's 8 (1,092 against 1,147 us wall) - a later item,
+not in this patch.
+
+**What it is for** (`measured-here`, the B60, the dense 27B hybrid as the agent unit serves it: 16 attention layers,
+head size 256, 24 query heads on 4, K q8_0 : V q4_0, MTP 5, so a verify is 6 rows). The agent's turns sit at a median
+depth of ~77k tokens. There `flash_attn_gqa_dpas` and its merge are 40.4 % of a 115-ms 6-row verify graph, and
+55.2 % of 167 ms at 131k; the kernel moves the cache at 30 to 48 GB/s, 6.5 to 10 % of what the card reads. It converts
+K and V to f16 a 32-key tile into local memory, with three barriers a tile; the 42 KB of local memory let one
+work-group run a core, 10 of a core's 32 threads.
+
+**What it adds.** A decode / verify kernel for **4 to 8 query rows over a q8_0 K and a q4_0 V at head size 256,
+both read in place** (`kernels/flash_attn_dec27.cl`), its pure gate and split rule (`fa_dec27_gate.h`), and the launch.
+
+- **The reads are the FA port's** (0199q1's q8_0 K, 0225's q4_0 V, `flash_attn_port.cl`): raw cache bytes by 2D block
+  reads, the key in the lane for K and the byte column in the lane for V; codes and nibbles become f16 by integer
+  operations on whole dwords (`0x6400 | x`), each block's scale multiplies in f32. No local memory, no barrier, no K
+  or V value rounded before its product.
+- **The class is today's**: Q goes through the DPAS as f16, as `flash_attn_gqa_dpas` has it at 4 to 8 rows. K's
+  codes are exact where today's kernel rounds `code x d` to f16. For V, p is rounded to f16 and then `p 8 d` once
+  more, where today's kernel rounds p and `(n - 8) d` each. Nothing is quantized to int8 (the decision of
+  2026-11-26).
+- **The rows.** A query row of a kv head is a (query head, token) pair, in `flash_attn_gqa_dpas`'s order. A
+  sub-group (one thread) owns 8 of them, a tile, and all 256 output columns: at 6 rows 5 tiles a kv head (36 rows),
+  at 4 rows 3, at 8 rows 6.
+- **Q** is re-read a key group from an f16 scratch that a prepass writes once a call (4,096 bytes a tile, already in
+  the lane order K's codes come out in, with the accumulator starts `-1152 sum q`). A tile's output is 128 of the
+  256 registers, so its Q (64 more) does not stay in registers: `flash_attn_dpas2`'s finding at this head size.
+- **The keys are split across threads**, each split with its own online-softmax state, and a merge kernel joins
+  the states (0045's form). The rule fills **one wave**: the most splits whose threads fit the device's (32 a core
+  at 256 GRF), stepped down to a thread count that is a multiple of the core count, and never less than 16 blocks
+  (512 keys) a split. On the B60 at 6 rows: 32 splits, 640 threads, 2,416 keys a split at 77k; 8 splits at 4,096
+  keys. At 4 rows 50 splits (600 threads), at 8 rows 25 (600).
+- **The mask** is read as runs of 16 halves, one run a token a tile holds (2 at 24 heads on 4), not a key at a time.
+- **The dispatch** asks the gate right after the port's check. An accepted call is three launches (the prepass,
+  the split kernel, the merge).
+- **Only the calls the model emits with 4 to 8 rows.** A 9 to 64-row call is cut by the dispatch into blocks of up
+  to 8 rows that re-enter it; such a block has a verify's shape, and the arm does **not** take it
+  (`fa_dec27_gate_call`, reason `row-block`): that would be a second path, with a prompt's shapes, that the cases
+  and the card rows below do not cover. Those calls keep today's kernels until they are covered. A call
+  of the arm's kind that it does not serve prints `DOWNGRADE src=opencl op=FLASH_ATTN dec27=declined reason=..`
+  (or `dec27=not-built ..`) once and keeps today's kernels; a 1-row step, a prompt and any other cache type are not
+  its kind and print nothing.
+- **The TAKEN line**, WARN once a process: `TAKEN src=opencl op=FLASH_ATTN dec27=in-place kv=q8_0:q4_0 head=256
+  grf=256 n_q=.. n_kv=.. kv_heads=.. tiles=.. mt=.. split=.. blocks=.. threads=.. wave=.. minblk=.. force=..
+  pv=f16|norm|f32` (the form of the P V phase; a red build adds ` RED-BUILD-WRONG-ANSWERS`).
+
+**The gate** refuses, each with its reason: another K/V type pair (`kv-type`), another head size (`head`), fewer
+than 4 or more than 8 rows (`rows`), a block of the row-block split (`row-block`), more than one stream, a sink, a page table, a ring, an indexed bias or the
+port's sources (`extra-sources`), ALiBi, a softcap, a mask that is not f16 with one head, and the strides the reads
+cannot take: a K row pitch below 332 bytes or off 16, a V row pitch below 204 or off 16, a head's first byte off
+the 4-byte grid, a backend alignment that is not a multiple of 64. The model's lines pass: q `[256, T, 24]` nb
+`[4, 24576, 1024]`, K `[256, n_kv, 4]` nb `[34, 1088, 272]`, V nb `[18, 576, 144]` (its graph export, a fixture of
+the gate's unit test).
+
+**Switches.** `GGML_OPENCL_FA_DEC27=1` turns the arm on for calls of 8,192 keys or more (`FA_DEC27_MIN_KV`, the
+measured crossover; a shorter call keeps today's kernels); `=2` turns it on at every key count (the tests, the red
+builds, a perf case below the threshold). `_SPLIT=N` sets the split count, `_MINBLK=N` the least
+32-key blocks a split walks (unset 16), `_CU=N` the compute units the wave is computed from, `_TRACE=1` logs a line
+a call. `_RED=1..7` builds a red kernel (the tests only, with the switch at 2): 1 takes V's scale from the next block, 2 drops the call's
+last key, 3 skips the first block of every split from the second on, 4 merges the states without their maxima, 5
+applies K's scale twice, 6 leaves out the `1 / c` that brings O back from a block's scale, 7 block-reads a mask
+run whatever its pointer.
+
+**The record of the three forms** (the measured build with all three; the series has NORM alone, see "The
+form" above). **The P V phase has three forms, and the first is not the one to adopt.** The kernel was written with 0225's scale in
+P, `pe = f16(p d 8)`. That keeps `p d` inside f16 from above, not from below: f16 has 11 bits down to 6.1e-5 and none
+below 6e-8, and the floor is on the product `p 8 d`, not on d alone. A key whose `p 8 d` is small loses bits or
+vanishes while the denominator still counts it. Today's kernel does not have that floor on V (a subnormal scale times
+an integer nibble is exact in f16); it shares only the floor on p (p is an f16 operand there too, gone below 3e-8).
+The default must be right for every input, so the f16 form stays in the patch as the time reference only, and two
+candidates are built beside it; the cheaper correct one becomes 0227's only form after the card window, the other
+is dropped.
+
+- **NORM** (`GGML_OPENCL_FA_DEC27_PVNORM=1`): the scale normalised a (32-key block, q4_0 block) by a power of two.
+  `c = 2^-e`, e the binary exponent of the largest `|d|` among the 32 keys; `pe = f16(p d c)`; O is taken to that
+  scale, through the two DPAS, and back (`1 / c`) in f32. Exact powers of two: only the rounding point moves, to 11
+  bits under the 32 keys' largest scale. p is still an f16 operand, as in today's kernel. A scale that is inf or
+  NaN is not normalised.
+- **F32** (`GGML_OPENCL_FA_DEC27_PV32=1`): V out of the f16 DPAS altogether. For each key, q4_0 block and row the
+  weight `p d` is a float (p in f32 too: this form has no f16 operand in P V); the key's nibbles come out of the same
+  byte read by shifts, become floats, and `O += w (nibble - 8)` is 16 multiply-adds a (key, block). 32 keys x 8
+  blocks x 16 multiply-adds a key block where the DPAS forms have 48 DPAS.
+
+The rounding of the P V phase alone, 131,072 keys (`dec27_kernel_model.py`, NMSE against a double sum,
+`measured-here`, a model):
+
+| the row's weights | V block maximum | f16 `f16(p 8 d)` | NORM | F32 | today's `f16(p) f16(v)` |
+|---|---|---|---|---|---|
+| flat, p in (0.5, 1] | 1 | 8e-8 | 8e-8 | - | 7e-8 |
+| | 1e-4 | 1.1e-7 | 8e-8 | - | 5e-8 |
+| | 1e-5 | 6.8e-6 | 1.1e-7 | - | 4e-8 |
+| | 1e-6 (the V-floor case) | **6.2e-4** | 5e-8 | lane model: 7e-9 | 4e-8 |
+| a dominant key over a tail at p 1e-6 .. 1e-3 (the tail 19 x the key) | 1 | 1.1e-9 | 1.1e-9 | 3e-11 | 1.6e-8 |
+| | 1e-1 | 1.4e-8 | 2.2e-9 | 4e-11 | 5e-8 |
+| | 1e-2 | 4.7e-7 | 9e-10 | 3e-11 | 2e-8 |
+| the same, the tail at p 1e-7 .. 1e-5 (0.28 x the key) | 1e-2 | 2.2e-7 | 4e-10 | 3e-11 | 2e-8 |
+
+So the f16 form falls off where `p 8 d` reaches f16's subnormals: with weights near 1 that is block maxima below
+~1e-5; under a dominant key with a deep tail it is already 20 to 500 times NORM's error at block maxima of 1e-1 and
+1e-2 (still below the op cases' bound there, which is why only the V-floor case shows it red). NORM stays at today's
+class everywhere; F32 is below both.
+
+**Both candidates spill at 256 registers** (ocloc 26.27.1, bmg-g21 and bmg-g31, `tools/ocloc_fa_dec27.sh`): NORM's
+main kernel 3,648 bytes of scratch (4,716 instructions against the f16 form's 3,744, 80 DPAS), F32's 2,560 bytes
+(11,111 instructions, 32 DPAS). Neither is IGC's retry build with rolled loops (no `_1_` dump, the DPAS counts are
+the unrolled ones). The f16 form's ISA is unchanged by the two (md5 b83a228636f4). What was tried for NORM without
+success: the scales loaded once for both the exponent and P (3,904 bytes), a pass of its own for the exponents
+(3,456), a uniform denominator to free 8 registers (3,008); the kernel's output alone is 128 of the 256. So a card
+time of either candidate carries its spill.
+
+**Context, deciding nothing:** the V blocks of this model on the CPU
+(`contrib/refkernels/dec27-fa/v_scale_hist.cpp`, the dense 27B hybrid at Q5_K_M, 1,024 tokens of C++ source, the 16
+attention layers' V projections, 1,572,864 blocks of 32; `measured-here`): block maxima from 0.19 to 124, median
+2.4, the lowest 0.1 % at 0.35; none below 0.1. On such V the f16 form's floor is the floor on p that today's
+kernel has too.
+
+**How it differs from the Inkling port** (0193-0199, 0223, 0225), whose reads it takes:
+
+| | the port | this arm |
+|---|---|---|
+| calls | a prompt, 9 rows and more, an indexed bias, positions, per-query sinks | 4 to 8 rows, an f16 mask, no bias and no sink |
+| head size | 128 | 256 |
+| a tile | 8 rows of one query head | 8 (query head, token) rows of a kv head: 5 threads at 6 rows where a tile a head would be 6 |
+| Q | held in registers, read from the op's f32 Q (no prepass) | re-read a key group from an f16 scratch (a prepass launch): the output takes 128 registers |
+| K, a key group | 5 dword reads (34 dwords) | 9 (68 dwords), three in flight |
+| the visible keys | group classes and positions, blocks skipped | the mask, runs of 16 halves a token; no block is skipped |
+| a work-group | the query heads of a kv head | one sub-group |
+| the split | opt-in; the fewest splits with a wave 95 % full, 128 blocks a split at least, 16 at most; unsplit calls write the output themselves | always a state and a merge; one wave, 16 blocks a split at least |
+
+The split differs from the port's rule because the two calls differ: a prompt has a thousand work-groups before
+any split and the port splits to fill a ragged wave; a 6-row call has 20 threads a split and needs 32 splits to
+occupy the card at all.
+
+**Deviation from the reference mechanism of today's kernel: the K/V read of a kv head is shared through the
+cache, not in registers and not in a staged copy.** The reference is NInfer's small-T form
+(`src/ops/attention/causal_softmax/small_t_bf16.cuh`, `code`), which `flash_attn_gqa_dpas` follows: one work-group
+reads K and V once, into shared memory, for every row of the kv head. Here the 8 rows of a tile share a read in
+registers, and the tiles of a kv head (5 at 6 rows, 3 at 4, 6 at 8) each issue the read themselves. The reason: one
+read in registers for all 36 rows of a 6-row call needs every tile's output in one thread, and 256 registers hold
+one tile's (128 of them); a staged copy is what the arm removes (local memory, the barriers, one work-group a
+core). It follows the other reference instead, the port's, where the query heads of a kv head read the same keys
+side by side. Whether the cache serves the other tiles' reads is a card question, and the card rows answer it two
+ways (row 6): the split kernel's time at 4, 6 and 8 rows over the same keys (3, 5 and 6 readers of each byte), and
+its time a key against the cache's size in bytes. If the cache does not serve it, the choice between this arm and
+a staged read is the operator's, with the measured price of each side on the record.
+
+**Without a device** (`measured-here`, the recipe host):
+
+- **ocloc 26.27.1**, bmg-g21 and bmg-g31 (`tools/ocloc_fa_dec27.sh`): the three kernels at 256 GRF, no scratch, no
+  retry dump, no local-memory send (the f16 form; the two candidates' main kernels spill, above). The main kernel a key block: 80 DPAS (32 for S, 48 for P V with its two bias
+  sums a block) and 46 2D block loads (K 18, Q 16, V 12), 36 other loads. Its two flag registers are spilled to a
+  general register (2 stores, 4 loads; not scratch). The five red builds each change the ISA. One set of Q reads
+  for both key groups of a block (8 instead of 16) spilled 3,264 bytes on both targets and is not in the kernel.
+- **The kernel a lane at a time** (`contrib/refkernels/dec27-fa/dec27_kernel_model.py`, on raw cache bytes from
+  ggml's quantizers, against a double-precision attention on the same blocks): 5e-8 to 8e-8 at 4 to 8 rows, 24
+  heads on 4 and 16 on 2, 1 to 4 splits, a split with nothing visible; every output cell written once. The five
+  reds move the answer by 1e-2 to 2.
+- **The kernel's text against the model** (`contrib/refkernels/dec27-fa/dec27_text_check.py`): the hand-written K
+  table (9 reads, 4 pairs of 17 dwords, each of the head's 68 dwords once) parsed out of the kernel; its lane maps
+  cut out, compiled on the host and compared with the model's; the three parameter lists against the launch's
+  `clSetKernelArg` sequences. PASS; two table entries swapped: rc 1.
+- **The gate unit** (`contrib/refkernels/dec27-fa/dec27_gate_test.cpp`, on the model's two FLASH_ATTN_EXT export
+  lines): green rc 0; the lines as exported (1 and 512 rows) refused `rows`, the decode line at 4 to 8 rows
+  accepted at 4,096, 77,297 and 262,144 keys, 32 bent calls refused with their reasons (the op's last source slot
+  among them), an 8-row block of the row-block split refused, the split table, and the crossover (8,191 keys
+  refused `below-crossover`, 8,192 accepted, 8,191 forced accepted). Red, five builds, rc 1 each, the failures as the test's
+  summary line counts them (failed expectations, the run on the head with the threshold): an f16 cache's
+  head-stride rule (23: the model refused; 19 before the crossover's four accepted calls were in the test), a rule
+  that looks at the page table only (4: a bias, the port's sink and the last slot accepted), the split without the
+  wave bound (15), the gate without the row-block rule (1), the gate without the crossover (1: 8,191 keys accepted). The header's slot numbers are checked against ggml-impl.h by static_asserts in the backend.
+- **test-backend-ops** (0227b): 28 cases in the model's layout (26 until the crossover's two, 8,191 and 8,192 keys), the mask as served, one in a layout the gate
+  refuses, and two of 12 and 16 rows, whose row blocks the arm must not take. Among the 26: 13,056 keys at 6 rows
+  (25 splits on 160 compute units, the 25th past the call's blocks: a split that walks nothing; 15 served depths
+  have one), 8,960 cells holding 8,705 tokens (the cache pads to 256: a last split hidden from every row but one),
+  131,072 keys (where the kernel is 55 % of a verify), and the V-floor case. A case the arm does not serve (the
+  switch unset, the refused layout, more than 8 rows) runs on today's kernels at their bound (5e-4) and fails if
+  the arm launched for it. `GGML_TEST_FA_DEC27_DECISIONS=1` rc 0 (every case through the gate, the split for both
+  cards with its empty splits named, the row blocks refused), `=red` rc 1. `GGML_TEST_FA_DEC27_CPU=1` rc 0, 26
+  cases: the CPU backend, which quantizes Q to q8_0, stands up to 2.9e-6 from the double reference to 13,056 keys
+  and 2.9e-6 to 4.7e-6 from 32,768 to 131,072; a dropped last key moves these cases by 7.3e-4 to 3.4e-2 and a
+  lost seam block a split by 1.35e-3 to 5.8e-2 (131,072 keys: 1.35e-3, 68 times its bound).
+- **The model on the new shapes:** the empty split and the hidden padded tail 8e-8 from the reference, each caught
+  by the lost-seam red (4e-2, 5e-2). The three forms lane by lane at 2,085 keys: on the cases' fill 8e-8 (f16 and
+  NORM) and 7e-9 (F32); on the V-floor fill f16 2.6e-3 (it fails), NORM 6e-8, F32 7e-9. Red 6: NORM without its
+  `1 / c` 2e29 or NaN, F32 without the key's scale 5e2 and 5e14. NORM with its operand kept to 4 bits: 5.8e-4 on
+  the V-floor case (the case can fail).
+- **The bound against the CPU, stated before any card run, for a case on the arm:** 1e-5 below 16,384 keys, 2e-5
+  from there. Two levels because the CPU's own distance from the double reference grows with the depth and the
+  card's kernel adds its rounding; 2e-5 is still a bound there because the lost-key reds sit far above it (1.35e-3
+  at least from 32,768 keys on).
+
+**The first card run and what it found** (`measured-here`, the 24 GB card; the cause from the dumps, off the
+card). The dry run of the first card part stopped at its first case: the first build stood 7.02e-4 from the CPU at
+1,013 keys and 6 rows (bound 1e-5). A diagnosis run (the test-only `contrib/llama.cpp/replay/fa_dec27_diag.diff`:
+the error a (token row, query head), both outputs dumped, a key-count sweep) gave:
+
+| keys (6 rows) | first build, all three forms and split 1 alike | today's kernels |
+|---|---|---|
+| 6, 992, 1,008, 1,012, 1,014, 1,024, 1,040, 1,056, 4,096, 8,960, 13,056, 32,768 | 1.3e-7 .. 3.3e-6: OK | 1.6e-7 .. 2.9e-6 |
+| 37 | 8.81e-3 | 1.4e-6 |
+| 1,009 | 3.32e-3 | 2.8e-6 |
+| 1,013 (4 / 5 / 6 / 7 / 8 rows; 2 x 8 heads) | 7.08e-4 / 5.89e-4 / 7.02e-4 / 5.61e-4 / 1.59e-3; 1.10e-3 | 2.7e-6 .. 2.9e-6 |
+| 1,023 | 7.39e-4 | 2.9e-6 |
+| 2,037 | 5.47e-4 | 3.0e-6 |
+| 77,297 | 3.97e-2 | not run |
+
+Every odd key count fails and every even one passes; the three forms and the split forced to 1 give the same
+figures; in a failing case the odd token rows carry the error in every head and column chunk, the even rows are
+clean (3e-6). The cause is one line: the mask run's 16-half block read (`intel_sub_group_block_read_us`). The
+mask is f16 `[n_kv, rows]`, so an odd row's run over an odd key count starts 2 bytes past a 4-byte boundary, and
+on the card such a read gives its odd lanes the cell two before their own. With exactly that read a
+double-precision reference stands 4.4e-7 from the card's dumped answers in every row (1,009, 1,013, 1,023 and
+2,037 keys; as written 5.4e-4 .. 3.3e-3), and the device-free check's figure for it (`GGML_TEST_FA_DEC27_CPU`,
+"a mask run block-read off 4 bytes") gives the card's numbers: 7.07e-4 / 5.89e-4 / 7.01e-4 / 5.60e-4 / 1.59e-3 at
+1,013 keys, 1.10e-3 on 2 x 8 heads, 8.81e-3 at 37, 3.97e-2 at 77,297 (the card: 7.08e-4 / 5.89e-4 / 7.02e-4 /
+5.61e-4 / 1.59e-3, 1.10e-3, 8.81e-3, 3.97e-2). The figure is divided by the read's own answer squared, as the
+harness divides a card's error by the card's output; over the CPU's output it reads 4.13e-2 at 77,297 keys, a
+4 % difference that is this normalisation and no second effect.
+The even rows also show the arm's own arithmetic on the card: 4.4e-7 from the double reference (the lane model
+said 5e-8 .. 9e-8; the CPU backend stands 2.8e-6 from it).
+
+**The fix:** a run that is not on 4 bytes is read a key at a time (`mal[]`); the block read stays for every other
+run, which is every run of a served call (the cache's key counts are multiples of 256). Offline the fixed main
+kernel compiles at 256 registers without scratch on both targets, and the red build 7
+(`GGML_OPENCL_FA_DEC27_RED=7`: the block read whatever the pointer) has the ISA of the first build's kernel
+(md5 `b83a228636f4`): the red is the kernel that failed. The fixed kernel passed the card rows below.
+
+**Why the lane model did not see it:** it took the mask by index (`mask[row, key]`: what the kernel means), not
+by address, so a read's alignment did not exist in it; the case (1,013 keys) was there, the device's read was
+not. Since then: the model reads the mask run by address with the card's measured behaviour and must fail the
+first build's read at an odd key count (0.4e-3 .. 8e-3 on its own fills) while the kernel's guard passes; the
+text check names every block read and write by pointer in the kernel (three: the mask run's under its guard,
+the split state's on float cells) and fails on a new one until its pointer's alignment is shown; the CPU check
+asks the device figure of every case with an odd key count (11 of the 28; a twelfth, the crossover's 8,191 keys, is named and not asked) to be above 10 times the bound.
+What stays unmodelled: the 2D block loads' own contract (their bases are on 64 bytes by the gate) and the
+DPAS's rounding - the even rows' 4.4e-7 on the card is the evidence for those, not the model.
+
+**The card results** (`measured-here`, the Arc Pro B60 capped at 165 W, the dense 27B hybrid at q8_0 K : q4_0 V,
+MTP 5; each row with its bar and what was run):
+
+| row | bar | result | what was run |
+|---|---|---|---|
+| the op cases and the red builds, the fixed kernel | every case on the arm inside its bound, the V-floor case among them; each red fails | PASS (the f16 form of the P V phase, run as the reference: its V-floor case FAILS at 4.9e-3, as expected) | test-backend-ops, the cases of the model's layout, the switch off and on, and the red builds |
+| the kernels' own launch time, a 6-row call | the arm against today's kernels (`flash_attn_gqa_dpas` + `flash_attn_f32_merge`), +-2 % counts as level | 77k keys 2,811 -> 1,186 us, 131k 4,693 -> 2,048 us | a profiling build, the sum of the family's kernel medians over one run, 77,297 and 131,072 keys, 6 rows |
+| KL, the gate, 2k (6 chunks) | within +0.03 nats and 1 point of the off arm, against the CPU base, `-b 6 -ub 6` | off 0.001817 / 99.039 % -> the arm 0.001803 / 99.055 % (-0.000014 nats, +0.016 point); the base series' build equals the off arm to every digit | perplexity, 6 chunks of 2,048 tokens, `-b 6 -ub 6`, the CPU base on the same chunks |
+| KL, the gate, 32k | the same | off 0.001764 / 99.029 % -> the arm 0.001769 / 99.097 % (+0.000005 nats, +0.068 point) | perplexity, 1 chunk of 32,768 tokens, `-b 6 -ub 6`, the CPU base on the same chunk |
+| served decode, 3 rotated rounds | the 77k row counts | depth 0 -2.4 %, 32k +3.4 %, 77k +29.5 %, 131k +32.4 % (the tree before the threshold: the depth 0 row is why there is one) | the served route, prompts at depth 0 / 32k / 77k / 131k, the base series against the arm |
+| a greedy pair | the same answers within an arm | 77k 25.81 -> 30.05 t/s, 131k 15.41 -> 22.94 t/s, depth 0 level | the served route, greedy, two rounds an arm at depth 0, 77k and 131k |
+| the crossover sweep | the smallest key count from which the arm wins at 4, 6 and 8 rows | 4,096 keys lose at 8 rows (+4.7 %), 8,192 win (-68 / -46 / -44 %): the threshold | the FA family's launch time a call at 4 / 6 / 8 rows over a ladder of key counts, today's kernels against the arm |
+| KL at 77k, the detector for a lost tail (no gate) | the arm's KL against the off arm's own logits at most 2 times a one-ulp control's, top-1 not more than 0.5 point under it | the identity run -0.000000 nats / 100 %, the control 0.000137 / 99.751 %, the arm 0.000136 = 0.99 times the control / 99.774 % | perplexity at 77,824 tokens, `-ub 6`, the off arm's own logits as the reference |
+| the threshold's check | 8,191 keys on today's kernels with the ROUTE line, 8,192 on the arm, 8,191 forced on the arm | PASS; the 22 cases to 13,056 keys 22 of 22 at the switch's three values | test-backend-ops on the tree with the threshold, the switch unset, 1 and 2 |
+
+How the rows were taken:
+
+- **KL, the gate (the operator's bar).** Decode-shaped forwards (`-b 6 -ub 6`: every forward is a 6-row call; a
+  batched arm runs the prompt kernels and is blind to the arm), paired on the same chunks. The reference arm is
+  the tree's own binary with the switch unset; that its off path is the base series' is the third figure of the
+  2k row.
+- **KL at 77k.** There is no CPU base at that depth (~60 GB of RAM and hours). The off arm writes its own logits
+  at 77,824 tokens; the arm is compared with them, and so is a control: the off arm with one ulp of noise in the
+  attention's own output at every 4 to 8-row call (`contrib/llama.cpp/replay/fa_noise_control.diff`, test only,
+  never in the series), the same op, the same chunks. The hook is a custom op on the CPU, so the control's graph
+  has a CPU island after every such attention; an identity run of the same hook (the output copied unchanged)
+  shows what the island alone does and the card's own run-to-run difference: nothing, on this card and run.
+- **The served rows** are the base series against the arm, the TAKEN line in the arm's log and no `dec27=`
+  DOWNGRADE key.
+
+Not measured: micro-batch 1 (a 1-row call is not the arm's: it takes 4 to 8 rows, so that path is today's kernels
+by the gate; the gate unit asserts the exported 1-row decode line refused "rows"), any card but the Arc Pro B60, and any model but the dense 27B hybrid at these cache types.
+
+## 0214-inkling2-dspark-target-taps.patch / 0215-dflash-inkling2-dspark-drafter.patch / 0216-speculative-dspark-markov-context.patch
+
+**Renumbered and rebased** (2026-11-25): written as 0210-0213 on `c2d1fc70`, now 0214-0217 on development
+`f81d6175`, where 0210 is the tokenizer's `ignore_merges` patch and the 1.8.3 branches hold 0211-0213. 0215, 0216
+and 0217 are byte-identical to the old 0211-0213. 0214 (the old 0210) was re-cut: 0206 rewrote
+`llama_model_inkling2::graph::build_output` (the depth mix can fold the output norm), and the old hunk no longer
+applied. The last feature is taken after that norm, whichever form it has: with the folded depth mix
+(`GGML_OPENCL_DEPTH_MIX` on) it is the op's own output `om`, not the reshape view of it the lm head reads,
+because ggml-alloc frees a view's source when the view's consumers are done even if the view is marked as an
+output (`ggml_gallocr_free_node` checks the flag of the node it frees, the source; `code`). Without the fold it
+is the norm node, as before. Write-trees and figures below were taken on the old numbering and base, without the
+depth mix; the renumbered series is checked by its own recipe run, and the CPU acceptance check is owed again
+on it with the depth mix on and off. The applied series (`git apply` of 0001-0217 on the extracted pin, then
+`git init` + `git add -A`): write-tree `60cb0c007defebe736429bcd6ccb640f990398d4`.
+
+Inkling 2's own speculative drafter (DSpark, the `mtp.safetensors` of the publisher's checkpoint) on the
+pin's stock `--spec-type draft-dspark`. Written and first checked on the CPU; arcint's own driver and the card runs
+are in 0218's and 0241's sections.
+
+**Reference followed** (`code`): llama.cpp PR #32218 "feat: Inkling 2 DSpark support" (open; head
+`9f57b445`, by Xuan Son Nguyen, Piotr Wilkin and ruixiang63), 974 commits ahead of the pin. Its hunks
+are ported into the pin's layout: the pin keeps DFlash and DSpark in one `src/models/dflash.cpp` and
+one driver struct in `common/speculative.cpp`, upstream has since split both. Licence of the ported
+code: MIT, as llama.cpp (the PR is a contribution to that project; head
+`9f57b4453570c6a5fef01fec8e65a44d783a63e0`); `THIRD_PARTY.md` lists it, and the converter carries the
+notice.
+
+**Opt-in.** Nothing changes unless a DSpark drafter with `dflash.has_markov_context` is loaded:
+the taps are pointer assignments that become graph outputs only when a drafter enables
+`llama_set_embeddings_layer_inp`; the mask flag defaults to off; the new tensors are optional.
+
+What each patch carries:
+
+- **0214, the target taps** (`src/models/inkling2.cpp`, `inkling2-loop.cpp`). `res->t_layer_inp[v]` is the
+  residual stream at the input of layer visit `v`, and `t_layer_inp[n_layer]` the final norm output of
+  every token, taken before `inp_out_ids` selects rows. In the looped model a visit is not a cache slot:
+  visits count in execution order (prelude, then each pass over the core, then the coda), 48 for
+  Inkling 2 Mini, and the drafter's `target_layers` are `[5, 23, 41, 48]`. An assert checks that the
+  visits add up to `n_layer`.
+- **0215, the drafter graph** (`src/models/dflash.cpp`, the arch tables, `llama-batch.cpp`, the attention mask).
+  - Loader: `dflash.has_markov_context`; per layer `ctx_mix` `[4]`, `ctx_norm`, `attn_k_ctx`, `attn_v_ctx`,
+    `attn_k_ctx_norm`; at the root `joint_proj` `{2*n_embd + 2*R, 3*R}` with its bias, `markov_ctx_mix`,
+    `markov_ctx_norm`, `mask_embd` `{n_embd, block_size - 1}`, `markov_w2.bias`, `token_embd_norm`. `fc`
+    and `enc.output_norm` are optional for such a drafter.
+  - Injection: no shared encoder. Each layer mixes the four raw target features itself,
+    `rms_norm(sum_i ctx_mix[i] * target_i) * ctx_norm`, and writes `k_ctx` / `v_ctx` of it into its cache.
+    The same mix with the head's weights (`f_rnn`) goes out as `h_nextn`.
+  - Block input: the anchor's token embedding through `token_embd_norm`, then one mask embedding per
+    draft slot (the mask token id is not used).
+  - The recurrent Markov head. The pin had only the first-order head (`bias = W2 * W1[prev]`). Now, per
+    block position, `joint_proj([state, W1[prev], hidden_i, f_rnn])` gives a gate, a candidate and the
+    Markov vector; `state = gate*state + (1 - gate)*cand`; the logits are
+    `softcap(lm_head(hidden_i) + W2*markov + b2)`, and the argmax is the next `prev`.
+  - A padded lm head borrowed from the target is cut to the vocabulary.
+  - Mask: `swa_block_uniform`. Every query of a block uses the sliding window of the block's first token,
+    so the block sees the trained window before the anchor.
+  - `f_rnn` reaches the head as the per-token state (`embd_state`) of the anchor row.
+- **0216, the driver** (`common/speculative.cpp`). It keeps `f_rnn` of the last `block_size + 1` injected
+  positions per sequence, hands the one of the token before the block to the anchor row, and drafts
+  nothing when that row was not injected.
+
+**Deviations from #32218**, each `code`:
+
+1. **Greedy drafting only.** #32218 also draws each block token in the graph at the request temperature
+   (`--spec-draft-sampling probabilistic`: top-64 candidates, an in-graph draw, the packed `q` rows for
+   rejection sampling). That part is not ported. Reason: the approved step is the greedy CPU check, and
+   the draw needs the verifier's dense-`q` lookup, which the pin does not have (upstream added it
+   during #32218's review after a 4e10-comparison stall). With this port a positive temperature drafts
+   the argmax chain. **Open, the operator's call** before any sampled serving.
+2. **Host features only.** Upstream can read the target's layer inputs from a device buffer
+   (`embd_row`); the pin has only the host copy, as its other DFlash drafters use.
+3. **The mask flag** is `p1 := the sequence's lowest position in the ubatch` in the sliding-window
+   test, not upstream's "reuse the first token's row". For a contiguous non-causal block the two are
+   the same mask (`inferred`).
+4. **The converter** is `tools/inkling2_dspark_to_gguf.py`, numpy only (the recipe host has no torch).
+   It writes #32218's tensor names, shapes and metadata; the tokenizer metadata is copied from a
+   target GGUF. `markov_w2` is stored as f32 (a float64 product has no bfloat16 source).
+
+**The drafter's origin.** `thinkingmachines/Inkling-2-Mini` (Hugging Face, revision `7a67ae23`):
+`mtp.safetensors`, 635,801,416 bytes, sha256
+`7c3b651317f01f73bcf4e1dceba66ef8b7e1a1eac6bc171e882e690a4b10a1d2`, 54 bfloat16 tensors, safetensors
+format; Apache-2.0 with the publisher's Model Acceptable Use Policy. The lm head and the embedding norm
+come from the same checkpoint's `model-00001-of-00001.safetensors` (sha256 `65e60f51...`), where both
+are plain bfloat16.
+
+### The CPU check: prediction and criteria, written before the run
+
+Run: the pin's stock `llama-speculative-simple`, CPU, `--spec-type draft-dspark --spec-draft-n-max 5`,
+greedy (`--temp 0`), target Inkling 2 Mini IQ4_NL, the converted drafter, the 4,096-token fixture prompt
+(prompt-id digest `400a7dd1...`), 256 tokens. The pin's tokenizer reproduces the fixture's ids from the
+prompt text (`measured-here`, 4,096 of 4,096).
+
+The reference on this prompt (vLLM on the 24 GB card, `measured-here`): mean acceptance length 4.52 /
+5.24 / 5.02 at draft max 5, counted as tokens per verification step with the target's own token.
+
+**Prediction** (`inference`):
+- tokens per verification step 4.0-5.3; as `llama-speculative-simple` prints it, `n_accept / n_drafted`
+  0.60-0.86. The target here is IQ4_NL, the reference's an exl3 quant, so the two targets do not agree
+  on every token and the figure can sit under the reference's;
+- the generated text equals plain greedy decoding;
+- no speed claim: a CPU run prices nothing on the card.
+
+**PASS** needs both:
+1. tokens per verification step within 4.0-5.3 (accepted drafts per step 3.0-4.3);
+2. the 256 generated tokens byte-equal to plain greedy decoding (`llama-completion --temp 0`) on the
+   same prompt and the same binary tree.
+
+**Reds, each must FAIL:**
+- R1, the tap shifted by one visit (each `t_layer_inp[visit++]` assigned after its layer, so the
+  drafter reads visits 6 / 24 / 42): tokens per step must fall under 2.0;
+- R2, no rollback (`n_rs_seq = 0` and the checkpoint fallback off, so rejected draft tokens stay in the
+  recurrent state): the text must differ from plain greedy.
+
+A red that passes voids the check that it guards.
+
+## 0217-inkling2-rollback-conv-windows-view.patch
+
+The recurrent-state rollback (`n_rs_seq > 0`) of `inkling2` / `inkling2_loop` aborted on every short
+ubatch. Found by the DSpark CPU check above: its first full-prompt run died in the target, before any
+draft was verified. It is a defect of the target's snapshot path and does not need a drafter.
+
+**Cause** (`code`, `measured-here`). `llm_graph_context::build_conv_state_store` (`src/llama-graph.cpp`,
+from 0134) takes the last `Kw = min(n, n_rs_seq + 1)` conv windows of a ubatch as ONE 4-D view on the
+conv input, `ne = [n_cols, Kw, channels, n_seqs]` with `nb[1]` = one element, so consecutive windows
+overlap; one `SET_ROWS` writes them to the snapshot planes. The pin's `ggml_new_tensor_impl` bounds a
+view by a contiguous tensor of its shape, computed before the strides are set:
+`n_cols*Kw*channels` elements plus the offset `n - Kw + 1` must fit in the source's
+`(n + n_cols)*channels`. With `n_cols = 3` that fails for every `2 <= n < ~3*(n_rs_seq + 1)`, although
+the windows stay inside the source. A verify step of 6 tokens (the last token and 5 drafts) is in that
+range, and so is a prompt whose last ubatch is short. Upstream changed the check itself (ggml #31584,
+"bound views by the bytes their strides reach", `bbb02c93e9`, 2026-11-04); the pin predates it and 0134
+ported a store written against it.
+
+**Fix.** The view is created with one window and its `ne[1]` widened afterwards, the idiom upstream's
+own delta-net store used before #31584. Because the widening skips ggml's check, the true bound is
+asserted right after it: `llm_graph_view_in_source`, offset plus the bytes the strides reach
+(`ggml_nbytes`) within the source's bytes, in `size_t`, a sum that would wrap counts as out of bounds.
+The operator's side decided this narrow fix; the port of #31584 is a later change that removes it.
+
+**What it does not touch** (`code`). `build_conv_state_store` has one caller, `inkling2.cpp`'s
+`convolve`. The GDN models store their conv snapshots elsewhere and with one single-window view and one
+copy per slot, which the pin's bound accepts at every batch size: `qwen35` / `qwen35moe` / `qwen3next`
+in `llm_build_delta_net_base::build_conv_state` (`delta-net-base.cpp`), `qwen4exp` in its own
+`build_conv_state_at`. No code those models run changes.
+
+**The unit**, a mode of `tests/test-llama-archs` (`--rs-rollback`; `--rs-cell <n_rs> <n>` for one
+`n_rs_seq` and batch size, since a failing cell can abort), CPU, the test's tiny random `inkling2` and
+`inkling2_loop` models. It is a standing gate: arcint's unit tests build that file as
+`arcint-llama-archs` against `tests/llama-archs-shim` (arcint does not build llama.cpp's common
+library) and run it as the ctest `inkling-rs-rollback`, which the recipe's `ctest -L unit` includes.
+- A cell: a 24-token prefix, then a batch of `n` tokens per sequence whose last `d` are wrong in
+  sequence 0, `llama_memory_seq_rm` of those `d`, then the next right token of every sequence. Each
+  sequence's logits are compared with a context without snapshot planes that never saw a wrong token.
+- The sweep: `n_rs_seq` 1..8 x `n` 1..16 x every `d` from 0 to `min(n_rs_seq, n - 1)` x one and two
+  sequences x 2 archs = 2,336 cells, 1,824 of them with a rollback. A rollback of `d` tokens reads
+  snapshot slot `d`, so every slot 1..8 is read back (480 / 392 / 312 / 240 / 176 / 120 / 72 / 32
+  cells). With two sequences the second is not rolled back and must keep its state.
+- The bound is NMSE <= 1e-6. The reference decodes the kept tokens one at a time and the cell as one
+  batch, so the two differ by float summation order only; a wrong state is orders above it (below).
+- The bound helper: every valid window view for `n` 1..16 x `Kw` 1..9 accepted, each view one window
+  too wide refused, a wrapping offset refused.
+
+`measured-here` (the recipe host's CPU, seed 1; applied series with 0210-0213 as then
+numbered (now 0214-0217) on c2d1fc70, write-tree
+`6b3c57422ad0cd18ab61f6a83e230c9946474553`):
+
+| arm | result |
+|---|---|
+| before the fix, one process per (`n_rs_seq`, batch), the largest rollback of each, one sequence | 158 of 256 abort at `ggml.c:1815`; `n_rs_seq` 5: batches 2..15; `n_rs_seq` 8: all 16 (the 24-token prefix is itself in range) |
+| after the fix | 2,336 of 2,336 cells pass, 1,824 with a rollback; worst NMSE 2.65e-08 (`inkling2`, two sequences, `n_rs_seq` 8, batch 16, 3 dropped); the 6-token verify at `n_rs_seq` 5 with 5 dropped: 9.6e-15 |
+| mutant: the bound helper returns true | the unit fails: a view one window too wide and a wrapping offset are accepted |
+| mutant: the snapshots written to the slots in ascending order | all 2,336 cells fail, NMSE up to 2.4e-02 (5.7e-04 in the first failing cell) |
+
+Not verified: the widened view on OpenCL. `SET_ROWS` with this source runs on the CPU backend here; a
+card run of the rollback followed in the served DSpark windows (the Arc Pro B60: every verify with a refused draft
+rolls back through it, the answers right; the runs in 0241's section and the CHANGELOG); which backend ran its
+`SET_ROWS` there was not read separately. Also not run at the time of this table: the rollback on Inkling 2 Mini
+itself (the DSpark check above is its first use).
+
+## DSpark CPU check (0214-0217): state after the short-prompt runs
+
+This section is the CPU record from before the card runs; the card runs are in 0241's and 0243's sections.
+
+The pre-registered check above is **not finished**: the full 4,096-token DSpark run has not run with
+the fixed rollback (its first attempt found 0217's defect). What exists is the short-prompt pair and
+four probes. All `measured-here` on the recipe host's CPU, applied series (then numbered 0210-0213, on
+c2d1fc70) write-tree
+`6b3c57422ad0cd18ab61f6a83e230c9946474553` unless a line says otherwise.
+
+**Which target file.** Every figure in this section, and the full-run figures below, are on a variant
+of the IQ4_NL file whose lm head is requantised: **target and drafter head `-out-q4k`, `output.weight`
+Q4_K; the card file has Q8_0** (`token_embd.weight` is Q8_0 in both, and the 12 tokenizer keys are
+identical). The drafter borrows the target's lm head and token embeddings at run time, so acceptance and
+the answer-level items are figures for that variant. The drafter file itself took only tokenizer
+metadata from it. The rollback fix, its unit and the rollback probes do not depend on the head's type.
+The same runs on the card file are queued and are reported beside these.
+
+**The drafter.** `tools/inkling2_dspark_to_gguf.py` on the publisher's checkpoint: 58 tensors,
+851,833,824 bytes, sha256 `12780e3e568af53ed781bfa627aa83c2c17bc36c09613029c46549507dc80e8c`
+(bfloat16 projections as in the source, `markov_w2` f32). It loads:
+`block_size=8, n_extract=4, sample_from_anchor=false, has_markov_context=true`.
+
+**Two slips on the way, corrected.** `-f` strips a prompt file's trailing newline, which made 4,095 ids
+of the fixture's 4,096; every run counted here reads the prompt with `-bf` (the tokenizer check: 4,096 of
+4,096 ids). The plain greedy run on the full prompt is done with the right ids (255 runs, 644 bytes).
+
+**Short prompt** (the last 602 ids of the fixture, 64 tokens, `--temp 0`, `--spec-draft-n-max 5`):
+
+| run | result |
+|---|---|
+| plain (`llama-completion`) | exit 0; 602 prompt tokens, 63 runs |
+| DSpark (`llama-speculative-simple`) | exit 0; `n_predict` 67, `n_drafted` 85, `n_accept` 50 (58.8 %); 17 verify steps, 3.94 tokens a step |
+| the same again, on the test build | the same text and the same counters |
+
+3.94 tokens a step is under the 4.0-5.3 band, which was set for the full prompt; it is not the PASS figure.
+
+**The equality criterion fails as written, and not because of the drafter or the rollback.** The DSpark
+text equals plain greedy for 39 tokens and then takes ` any` (id 1004) where plain takes ` int` (id 407).
+Probes on the short prompt and those 39 tokens, a small program on the built library (logits that predict
+each of the 40 positions; KL and the largest logit difference per position):
+
+| arms compared | worst max abs diff | worst KL | what it shows |
+|---|---|---|---|
+| B (6-token batches) vs B3 (the partition shifted by three), no rollback | 1.29e-05 | 1.02e-12 | the floor between two batched decodes |
+| C (3 right + 3 wrong tokens a batch, the wrong ones rolled back) vs B | 8.58e-06 | 1.83e-12 | the rollback adds nothing: under the floor in the logit difference; the KL is 1.8 times the floor's, below the resolution of the computation (single positions print -1e-15), neither pass nor fail |
+| C with the snapshot restore switched off (a test build) vs B | 13.51 | 0.770 | the red: 1e6 times the floor |
+| D (the real run's 17 batches, rejected tails and removals included) vs the run's own dumped logits | 0 | 0 | the replay is exact, 67 rows |
+| E' (the real run's tokens, no rejected tails, no rollback, no one-token batch) vs D | 1.14e-05 | 8.89e-13 | the real run is reproduced without any rollback, 67 rows |
+| A (one token at a time, plain greedy's path) vs B | 3.41 | 9.5e-03 | single-token decode against batched decode |
+| B'' (a partition whose last batch is one token) vs B | 0.407 at the last position, <= 1.3e-05 elsewhere | 7.9e-05 | the one row a one-token batch produced |
+
+A prediction that was wrong, with its cause: B'' (the partition shifted by two) was predicted to equal B
+within 1e-4 and came out 0.407 away. With 39 tokens that partition is 2 6 6 6 6 6 6 1, so its last batch is
+one token; the per-position table shows the whole difference at that last row. B'' was not a floor arm, B3 is.
+
+At position 39 the single-token arm's margin between ids 407 and 1004 is 0.043 logits. A, B, B3 and C
+take 407; D, E' and a partition that starts with a one-token batch take 1004.
+
+So: decodes without a one-token batch agree to 1.3e-05 whatever their partition and whatever they roll
+back; every row decoded by, or after, a one-token batch is 0.3 to 3.4 logits away. Plain greedy decodes
+one token at a time and a verify step decodes six, so a near-tie can fall either way. Why the one-token
+path differs is not established (open; the first differing graph node is the next step, after the
+check).
+
+Read from this result, not measured on other models: any batched verify has this property against
+single-token greedy on this CPU path, the served MTP verify included. A served text at a temperature
+above 0 is not affected; at temperature 0 it is not reproducible against a run without speculation.
+
+**Dispositions** (the operator's side, 2026-11-25). The flip at token 39 is closed as batching. The
+rollback passes in the logit difference (8.58e-06 against the floor 1.29e-05). "Byte-equal to plain greedy"
+is retired as a criterion on these numbers. The criteria that replace it, as agreed with the operator's
+side:
+
+(i) The rollback is exact: on a verify pattern (right + wrong tokens per batch, the wrong ones removed by
+seq_rm) the logits equal those of the same batches without any rollback within the floor, where the floor =
+two batch partitions of the same tokens WITHOUT a one-token batch and without rollback, in max |logit diff|
+and KL per position.
+
+(ii) A red that can fail: with the rollback disabled (the snapshot restore off), the logits must leave the
+no-rollback batches by more than 100x the floor, in max |logit diff| and KL.
+
+(iii) The answer level on the full 4,096-token fixture prompt:
+  - the acceptance figure in the pre-registered band, 4.0-5.3 tokens a step, else reported as a miss;
+  - the fixture's task answered right;
+  - the first divergence from plain greedy named with its margin in plain single-token decode;
+  - KL of the verified logits vs a batched reference without a one-token batch, within the floor.
+
+(iv) The same three on the card, in DSpark's card window.
+
+State against them: (i) and (ii) are met on the short prompt by the table above (the KL of (i) as
+recorded there); (iii) waits for the full run; (iv) for the card window. Red R2 as written
+("the text must differ from plain greedy") no longer tells anything, since the right text differs too;
+the rollback-off row above replaces it. Red R1 (the tap off by one) was unchanged at that point; its run follows.
+
+**Red R1, run** (the taps one visit late, the short prompt, the test build; its log line says the mutant
+is live): 67 tokens, 44 of 111 drafts accepted, 23 verify steps, 2.91 tokens a step, against the green's
+3.94 on the same prompt. **The pre-registered rule "under 2.0" is not met: 2.91, 26 % fewer than the
+green.** It stays on record so; no threshold is restated after the fact (the operator's side).
+
+**Reds R1b, R1c, R1d, written before they run** (the operator's side, 2026-11-25; the same short prompt,
+the test build, each mutant announced in its log):
+- R1b, the four target features in the wrong order (reversed): expected below 2.0 tokens a step;
+- R1c, the taps three visits late: expected below 2.0;
+- R1d, the features zeroed: expected at or near 1.0 (the drafter blind). It is the control that the
+  number depends on the features at all.
+
+If R1b and R1c do not collapse either, the statement is "acceptance is robust to tap errors", and
+criterion (iii) then proves little about the tap positions; they need a direct comparison of the tapped
+features with the reference's.
+
+**The full prompt** (`-out-q4k`; the 4,096-id fixture, 256 tokens; the test build with no red switch, so
+that its steps and verified logits are dumped): 259 tokens in 57 verify steps, **4.544 tokens a step**,
+202 of 283 drafts accepted; in the 4.0-5.3 band. The generated `binary_search` is right on 2,000 random
+sorted lists and the generated test in its complete lines passes. Its text equals plain greedy's for 409
+characters. The token index of that divergence and its margin are open: a first attempt located it by
+re-tokenising the generated text, which does not give back the generated ids, and is withdrawn. The KL
+item of (iii) is open too: on the full prompt the run's verified logits are 1.4e-03 mean KL from a
+batched reference already at the first row, before any rollback, so the short prompt's floor is not the
+floor at this depth; the floor there is measured next.
+
+**Reds R1b, R1c, R1d, run** (`-out-q4k`, the short prompt, steps counted from each run's dump, every
+mutant's line in its log; expectations as written above before the runs):
+
+| run | tokens / steps | tokens a step | accepted drafts | expectation | |
+|---|---|---|---|---|---|
+| green control | 67 / 17 | 3.941 | 50 of 85 | | text identical to the first short run |
+| R1, one visit late | 67 / 23 | 2.913 | 44 of 111 | under 2.0 | not met |
+| R1b, features reversed | 65 / 36 | 1.806 | 29 of 175 | below 2.0 | met |
+| R1c, three visits late | 65 / 37 | 1.757 | 28 of 178 | below 2.0 | met |
+| R1d, features zeroed | 65 / 59 | 1.102 | 6 of 288 | at or near 1.0 | met |
+
+Acceptance depends on the features, on their order and on the tap depth, in a graded way: one visit off
+costs a quarter, three visits off or the wrong order more than half, no features leave the drafter
+blind. Resident memory of each run: 29 GB, the mapped target file included.
+
+**The tap position against the reference** (`code`, both sides): the reference's runner appends the
+residual stream at the top of its visit loop, before the layer body, for the visit indices in
+`taps[:-1]`, and takes the final hidden state as the last feature
+(`patches/trellis-inkling-external-runner.patch` of the reference at `6b71b909`). That is the tensor and
+the indexing of 0214. A numeric comparison needs features dumped from the reference stack; none exist on
+the recipe host.
+
+**Not run when this was written:** the same runs on the card file, the full-prompt floor set, any card.
+
+## 0218-dspark-markov-chain-length.patch and the arcint DSpark driver
+
+**Status: run on the card** (the Arc Pro B60 capped at 165 W, Inkling 2 Mini IQ4_NL at q8_0:q4_0 K/V,
+`measured-here`): served at width 7 and width 3, the capital right in every arm; accept a round 32.6-37.5 % at width
+7 and 49.4-55.7 % at width 3 (three rounds of five code continuations); with 0240-0243 the decode against DSpark off is
+in 0241's section. The KL gate is owed (below). Opt-in: a unit serves it only with
+`--llama-dflash-gguf <the DSpark drafter>`.
+
+**0218.** The vLLM-XPU Inkling port (6b71b909, `inkling_xpu/dspark.py`, `_block`) drafts with the whole trained block,
+`[anchor, mask x 7]`, at every width, and runs the Markov head over the first `steps` rows of it only (`hidden =
+norm(x[1 : steps + 1])`, the loop over `len(hidden)`; `code`). The llama.cpp port (0215) runs its chain over every row
+of the block it is given, and its driver (0216) gives it `n_max + 1` rows, a block the trained model sees only at
+`n_max = 7` (`code`). `llama_set_dspark_chain(ctx, n)` (`llama-ext.h`; a cparam, part of the graph reuse check) stops
+the chain after `n` draft rows; the rows past it keep the base logits as same-shaped columns and are not drafts. `0`,
+the default, builds the old graph node for node. The 178 patches apply in byte order on the pin; the applied series'
+write-tree (`git apply` of every patch on the extracted pin, then `git init` + `git add -A`) is
+`ac5ddd9e7bd53c6c2c1cd7818ca70c38ad9c2408`.
+
+**The driver** (`src/exec/llama_dspark.cpp`, the rules in `src/exec/dspark_ring.h`). The backend reads the drafter's
+`dflash.has_markov_context`: true goes to this driver, everything else to DFlash2's. Per step, under the speculative
+loop that MTP and DFlash2 already run (`generate_spec`, `walk_verify`):
+- after every target decode (prompt chunks and verifies) the four taps (0214: three layer visits and the final norm's
+  output) go into the drafter as an embedding batch, and the f_rnn rows of the last `block + 1` positions into a ring
+  a lane, keyed by position (0216's ring; the reference's `f_ring[positions % ring]`); a prompt chunk farther than
+  that from the prompt's end or from a checkpoint the prefill saves does not copy its f_rnn rows to the host;
+- a draft is one drafter decode of the trained block at `pos0` (the reference's block; 0218 runs the chain over the
+  first `n_draft` rows), the anchor's state embedding the ring's row of `pos0 - 1` (the reference's
+  `f_ring[(start - 1) % ring]`); no draft when the ring lacks it (0216's rule). The drafts are the argmax of those rows
+  (the HIGHEST id on a tie: ggml's last maximum, `dspark_ring.h`'s `dspark_pick`, and 0240's op; the reference's
+  `argmax(dim=-1)` takes the first, and only an exact tie tells them apart), cut to the step's budget; the block then
+  leaves the draft cache;
+- the verify is `1 + drafts` rows of the target (2 to 8: 0226's fused loop controller covers them); after the walk the
+  target (its `n_rs_seq = --llama-dflash` snapshots, 0217 for the conv windows), the drafter and the ring are cut at
+  the kept end;
+- a context checkpoint carries the drafter's windowed layers (`PARTIAL_ONLY`; the global layer's cells below the cut
+  stay, as the target's do) and the ring's rows before it.
+
+`--llama-dflash N` is the width, 1 to 7, **default 7**: the reference's `INKLING2_DRAFT_MAX` default
+(`scripts/serve-vllm-exl3.sh:106`, `code`). The card leg measures 5 against 7; the default stays 7 unless 5 wins by the
+fixed rule (5's slowest run faster than 7's fastest). `--llama-dflash-min-p` must stay 0 (the drafter has no
+confidence head; the pin refuses it too). `/props` `dflash.kind` is `dspark` or `dflash2`.
+
+**Why it is lossless (`code` + the unit cases).** The drafts are greedy (the in-graph chain is argmax, `cur_p->data[0]`
+in the pin, `argmax` in the reference's greedy mode). The verify walk draws every verified row with the request's own
+sampler (the same chain: temperature, top-k, top-p, min-p, penalties, the tool grammar; the same random stream; the
+history it has itself accepted), emits the drawn token, and goes on to the next row only while the drawn token equals
+the draft at that position. Row `i` holds the target's logits for the prefix `[cells, id_last, d_1 .. d_i]`, and the
+walk reaches row `i` only when every earlier draw equalled its draft, so that prefix is the emitted text. Every emitted
+token is therefore a draw from the target's distribution given the emitted text, as in the plain loop.
+- Greedy (temperature 0): each emitted token is the argmax of the target's row given the emitted prefix.
+- Sampled: this is the standard speculative rejection rule with a one-hot proposal `q = delta(d)`. The draft is kept
+  with probability `p(d)`, and a rejected row's draw is distributed as `p` without `d`, renormalised, which is
+  `(p - q)+` normalised. The drafts move the acceptance rate, never the distribution. With the same seed the output is
+  the plain loop's token for token (`dspark_cycle_sampled_is_the_plain_loop_token_for_token`, 30 seeds x widths 5 and
+  7 x a right and a wrong drafter).
+- What is not covered by this argument: the target's verified rows are computed in a 2-to-8-row batch, not a one-row
+  decode, so their rounding differs (other kernel paths: 0226's small pair, the FA port at T rows, the expert products
+  at T rows). That is the card leg's KL gate (the answer-level bar), not a property of the driver. On the CPU it moved
+  a greedy text at a 0.11-logit near-tie (the DSpark CPU check above).
+
+**Deviations from the reference** (the vLLM-XPU Inkling port at 6b71b909, `code`), each with its reason:
+
+| # | the reference | arcint | why |
+|---|---|---|---|
+| 1 | verification by vLLM's rejection sampler (`standard`; `block` opt-in, `INKLING2_DSPARK_VERIFICATION`) | the sample-and-compare walk (`verify_walk.h`) | the same distribution and the same acceptance probability `p(d)` for a one-hot proposal (above); arcint's walk is the one every drafter uses. `block` verification (a joint acceptance over the block) is not ported |
+| 2 | draft sampling `greedy` by default, `probabilistic` (top-k draws, `INKLING2_DRAFT_SAMPLE_TOPK`) opt-in; its coding-agent profile serves probabilistic + block verification at width 3 | greedy only | the llama.cpp port drafts greedily in-graph (the chain conditions on argmax) and the pin has no verifier that reads a draft distribution `q`; porting #32218's probabilistic drafting is the operator's open question. Lossless either way; at temperature 1.0 greedy drafts accept less than probabilistic ones would (not measured) |
+| 3 | adaptive width (`INKLING2_DSPARK_ADAPTIVE`, a 0.75 confidence cut, requires probabilistic proposals), shortlist (`INKLING2_DSPARK_SHORTLIST`), FP8 global drafter KV (`INKLING2_DRAFT_FP8_GLOBAL`): all opt-in, off by default | not ported | the defaults are matched; each is an opt-in of the reference |
+| 4 | the taps stay on the device (`store()` on the GPU tensors) | the taps go to the host (`llama_get_embeddings_layer_inp`, 4 x 2,304 floats = 36 KiB a token) and back as an embedding batch; the f_rnn rows come back near the end only | libllama's drafter interface is a second context fed by embedding batches (DFlash2's path); a device path needs new libllama API. Its price is the card leg's prefill row |
+| 5 | rejected rows are overwritten in place: position-indexed rings for the drafter and the target's conv state (`attention_prep.sycl`), no rollback | the drafter's K/V of rejected positions are removed (`seq_rm`), the f_rnn ring is cut, the target rolls back through its `n_rs_seq` snapshots (0217) | the pin's memory model; the result is the same state. The snapshots cost a write a verify row: the card leg's verify ms |
+| 6 | the drafter's forward replayed as an XPU graph (`INKLING2_DSPARK_GRAPH`) | OpenCL launches in order, no replay | the installed OpenCL runtime has no command buffers (`flash-next-llama-engine` record); the drafter's launches are part of the propose ms the leg reports |
+| 7 | the f_rnn ring holds 16 positions (64 with the ring prefix cache) | 9 (`block + 1`, 0216's) | keyed by position either way; a draft reads one row, `pos0 - 1` |
+| 8 | the Markov head in bf16 steps (`raw.to(torch.bfloat16)`, the fold `lm @ hidden_out` held in bf16) | the port's f32 graph, `markov_w2` (the fold) in f32 | the llama.cpp port's numerics; precision moves acceptance only |
+| 9 | one sequence (`max_num_seqs` must be 1) | named lanes draft in one decode | arcint's lanes; the card leg is one lane |
+| 10 | `logits.argmax(dim=-1)`: on an exact tie the first maximum (torch) | the last maximum, in the chain's ARGMAX (ggml's CPU rule; the OpenCL op of 0240 keeps it) and in the host pick (`dspark_pick`, moved to it) | one rule for the drafts and the ids the chain conditions on; an OpenCL op must equal the CPU op it replaces |
+| 11 | `markov_w1` in bfloat16 | F32 (the converter's default since 0240, `--markov-w1`; the bfloat16 widened, exact, 204,859,392 B) | OpenCL takes no BF16 GET_ROWS: a BF16 table stays in host memory and its row is a CPU island every Markov step (0240's measurement) |
+
+On an exact tie the drafter takes the highest id where torch's argmax takes the first; the target verifies every draft,
+so the output is unchanged (lossless).
+
+Not deviations: the width default (7), the block (the trained 8 rows at every width, with 0218), the anchor's context
+row (`pos0 - 1`), greedy proposals by argmax, the drafter's K/V in f16 (the reference's serving type) with the global
+layer sized to the context (`max_context`) and the two local layers to their window.
+
+**Tests** (`tests/test_dspark.cpp`, in `arcint-test`, `ctest -L unit`): 13 cases on the ring (by position only, the
+rollback cut, the checkpoint's rows and their refusal), the anchor's row, the block and the verify width (2 to 8 rows,
+never more drafts than the target's snapshots), the argmax pick (not the anchor's row; the highest id on a tie, ggml's ARGMAX rule, since 0240: red 11, the old
+first-maximum pick, fails its case), the
+chunks whose rows come back, and a whole cycle on a synthetic target whose next token depends on the two tokens
+before it (so a draft needs the ring's row): greedy and sampled output equal to the plain loop's, a right drafter
+accepting every draft, a wrong one costing steps and no tokens, every rollback within the snapshots. Red first
+(`measured-here`, a device-free build of these files on the recipe host, `ARCINT_DSPARK_RED`, the CMake cache switch
+of the same name): green 13 of 13 (16 of 16 with the review's three cases below); red 1 (the anchor reads its own row) 5 failed, red 2 (the ring keeps rejected rows)
+1, red 3 (the anchor's row drafted) 4, red 4 (the port's `n_max + 1`-row block) 1, red 5 (a checkpoint carries later
+rows) 1, red 6 (the step's budget ignored) 2, red 7 (the anchor reads the row one position early) 4. The served reds
+for the card leg are the same builds: red 7 drafts from the wrong context (acceptance must fall, graded, as the tap
+reds R1-R1d did), red 1 drafts nothing (its rollback cuts the row it reads), red 4 is the port's own layout (an arm,
+data); and `ARCINT_DFLASH_RED=7` (every draft accepted whatever the target says: the answers must suffer; the backend's
+check, drafter-independent).
+
+**After the review** (a read-only review of the branch before its card leg; driver and patches "land for the card"):
+- the load refuses a target that is not `inkling2` / `inkling2_loop` (`dspark_target_refusal`): a model of the same
+  width and vocabulary size reached the graph's tap assert at its first decode before; red 8 (any target taken) fails
+  its case;
+- a drafter state that does not come back with a checkpoint (`set_carried_state`) is a warning and a cumulative
+  counter, the decode line's `dflash lane failures`: the lane's global drafter layer has no cell below the cut from
+  then on (acceptance falls, the output stays the target's), which was logged at the verbose level only before; the
+  payload's layout is checked by `dspark_state_split` (red 9, a payload read without its bounds; red 10, failures not
+  counted: each fails its case); 16 of 16 green, reds 1-7 fail as before;
+- the think tracker sees each verified token once: on this base the verify walk makes the observation itself
+  (`src/exec/verify_walk.h`; 1.8.3's fix of the twice-fed tracker under `--loop-guard`), and the DSpark cycle calls
+  the walk like every other drafter, so it inherits the single observation.
+
+**`--llama-dflash-kv K[:V]`** (after the review): the DSpark drafter context's K/V type, `f16` by default (as trained,
+the reference's serving type), `q8_0` or `q8_0:q4_0` (the pairs `--llama-kv` admits; anything else is refused at
+parse, the flag without a drafter too, and with a DFlash2 drafter at load). A quantized cache turns flash attention
+on for the draft context, so a context that cannot take the type refuses at load. It touches only the drafter: every
+draft is verified by the target, so the type moves the accept rate, not the output. Its purpose is the context: the
+global drafter layer at 262,144 cells is 1,024 MiB at f16, 544 MiB at q8_0, about 400 MiB at q8_0:q4_0. Precedent in
+the reference: an 8-bit global drafter K/V (`INKLING2_DRAFT_FP8_GLOBAL`, off by default); q4_0 has none. Red first:
+the parse case and the plan case (`dspark_kv_plan`) failed before the flag existed (1 of 1 each), green after; the
+device-free suite 997 cases, 0 failed.
+
+**Done on the card:** the recipe's unit cases; widths 7 and 3 served (tokens a verify, accept rate, verify and propose
+ms); the propose profile (0240's section); decode against DSpark off at depth 0, 32k and 77k with 0241's shortlist.
+**Owed:** n_max 5 against 7 at the three depths; the KL gate against the CPU base at T = 1 and at the verify widths;
+the memory at the unit's context (the drafter's weights, its f16 global layer at the context, its compute buffer); the
+CPU equivalence of this driver with the pin's on the fixture (draft for draft against the pin driver's step file, with
+0218's block at n_max 7, where both drive the same 8 rows).
+
+## 0240-opencl-argmax.patch
+
+**Status: run on the card** (the Arc Pro B60, `measured-here`): the op suite's ARGMAX cases, the scheduler test (ARGMAX in
+the device's split) and the served drafter graph without an ARGMAX on the CPU, with 0242. On by default once applied; `GGML_OPENCL_ARGMAX=0` leaves the op to the CPU (the A/B arm and the scheduler test's red).
+
+**Why.** The DSpark drafter's Markov chain takes `ggml_argmax` of a 200,058-float column at every step but the last
+(0215 / 0218, `build_dspark_markov_head`), and of the K-candidate column with 0241's shortlist. The pin's OpenCL backend has no `GGML_OP_ARGMAX` (`supports_op`'s default
+returns false), so each of those ARGMAX nodes was a CPU split: the queue drained, the column read to the host (781
+KiB), the CPU's argmax, and markov_w1's row (a BF16 weight OpenCL's GET_ROWS declines, so it stayed in host memory)
+gathered there too. Measured on the B60 (`measured-here`, the DSpark profile window, width 7, depth 0, the Inkling
+unit's settings): 16 splits a block graph, 8 on the CPU; a 4.43 ms device propose against 48.82 ms a verify for the
+propose unprofiled; 37.2 ms a propose in the CPU splits' input copies, 0.5 ms of CPU compute.
+
+**What.** `kernel_argmax_f32` (`kernels/argmax.cl`): one work-group a row (256 lanes, halved and rebuilt until both
+the device's and the built kernel's own work-group limits take it), each lane scanning its stride of the row in index
+order, then a tree over the lanes. A program that does not build leaves the op to the CPU with a `DOWNGRADE ...
+op=ARGMAX ... reason=no-kernel` line (`build_program_from_source_optional`), not an abort (the review). F32 rows with contiguous
+elements and any row stride (a view); I32 out, one index a row. Bounded at `ne00`: no padding, the V mod 4 = 2 tail
+of Inkling 2's vocabulary read with scalar loads. Built without the fast-math options (the scan starts at -inf and a
+row of -inf must give the CPU's answer).
+
+**The tie rule is ggml's CPU rule: the LAST maximum.** `ggml_vec_argmax_f32` (`ggml-cpu/vec.h`): `max = MAX(max,
+x[i]); if (max == x[i]) idx = i;`, so an equal value moves the index forward. The kernel keeps it (a lane takes a
+value `>=` its best; the tree keeps the larger index of two equal values): the OpenCL op equals the CPU op it
+replaces. A NaN is never selected by the kernel, where the CPU loop's `MAX` lets one reset its running maximum; a NaN
+in logits is a failure on both paths, named here, not matched. The drafter's host pick (`dspark_pick`) moved to the
+same rule in the same change, so the drafts and the ids the chain conditions on agree on a tie.
+
+**Tests.**
+- `test-backend-ops -o ARGMAX` (against the CPU backend, exact): the stock cases plus [200,058 x 1] and [200,058 x 8]
+  (unique values) and `test_argmax_tie` at 200,058 (rows: a tie between V / 3 and 200,057, the tail; a tie between two
+  neighbouring indices in the middle, an even and the next odd lane, which a lower-lane-wins tree meets in that order;
+  a tie one work-group stride apart, inside one lane; every value equal: the answer is 200,057), the same as a view
+  with a row stride of 200,064 floats starting one row into its tensor (the pad above every real value and a decoy
+  row 0 whose maximum is elsewhere: a kernel that reads past `ne00` or ignores the view offset is wrong), and at 1,000.
+  Red arms, `GGML_OPENCL_ARGMAX_RED`: 1 = the lowest index on a tie, 2 = the lower lane wins a tie in the tree. A
+  CPU emulation of the kernel (scan + tree, on these rows) gives: the green rule right on every row; red 1 wrong on all
+  four tie rows; red 2 wrong on the tail, middle and all-equal rows (the one-lane pair is red 1's row).
+  `GGML_OPENCL_ARGMAX=0`: the cases are "not supported" (the summary's counts asserted, not read as a pass).
+- `test-opencl-argmax-sched` (needs the card; built, run by name): one Markov step (the column -> ARGMAX -> GET_ROWS
+  of a [256 x 200,058] markov_w1 -> a device op) scheduled over OpenCL and the CPU as llama.cpp schedules the drafter:
+  `w1-f32` (the converter's F32 table in an OpenCL buffer) must give one split, no CPU node, the last maximum
+  (200,057) and w1's row exact; `w1-bf16-host` (today's drafter) and `GGML_OPENCL_ARGMAX=0` must fail it.
+- The served graph: the next profile window's block graph has 1 CPU split (the leading one: the anchor's GET_ROWS of
+  the target's host-resident `token_embd`, before any device work), and markov_w1's placement line is gone.
+
+**Not in the clang list** (`tests/opencl_clang_clean.txt`): the recipe host has no clang to measure it with.
+
+**The numbers behind it** (`measured-here`, the B60, width 7, depth 0): 7 islands a propose at 0.50-0.54 ms (3.15 ms;
+the DSpark profile's kernel trace); one island in isolation 0.48 ms of overhead with a round trip of 14.7
+us and the 781 KiB read 382 us (the island probe). With 0241's shortlist the ARGMAX is over K candidates; this op
+removes the island either way.
+
+**The anchor's row stays on the CPU**: the block graph's first split reads the target's
+input-layer `token_embd` (host memory by llama.cpp's input-layer rule, `llama-model.cpp`), which waits on no device
+work and costs a 2,304-float dequantization and a 9 KiB upload.
+
+## 0241-dspark-shortlist.patch
+
+**Status: run on the card** (the Arc Pro B60 capped at 165 W, `measured-here`; the results below).
+**Limit (several lanes):** the graph's ids come back for the last ubatch of a draft decode only. Lanes in a
+non-unified draft context (no `--lane-ctx`) can be split into several ubatches, and a lane in an earlier one then
+gets no ids and drafts nothing that step (the default does not fall back for it: only a decode where no lane got
+ids is a declined drafter). One lane, and named lanes with a unified cache, are one ubatch.
+`llama_set_dspark_shortlist(ctx, K)`, arcint's `--llama-dflash-shortlist K` (0-1024; at 0241 opt-in, 0 the default,
+the full chain node for node). arcint's default became 512 later: an absent flag is the DSpark drafter's 512, `0` is
+the explicit off, a DFlash2 drafter stays off. This section's gate was met at K = 256 (below); the 512 rests on the
+K512 card leg and the K sweep (below). The reference's coding profile serves K = 256
+(`INKLING2_DSPARK_SHORTLIST=256`, `scripts/serve-coding-agent.sh`; `inkling_xpu/dspark.py:282-318` at 6b71b90,
+`code`), and arcint defaults to 512 on that measurement.
+
+**Why** (`measured-here`, the DSpark profile's kernel trace, the B60, width 7, depth 0): the full chain is
+37.67 of the 42.08 ms device propose: 14 vocabulary-wide ADDs at 1.75 ms (one work-group a row: V mod 4 = 2), 7
+cumulative CONCATs (9.61 ms), 7 `markov_w2` GEMVs of 205 MB (3.37 ms, at bandwidth). The reference computes the
+Markov correction for each draft row's 256 best base logits only; nothing of the chain is vocabulary-wide there.
+
+**What** (`src/models/dflash.cpp`, `build_dspark_markov_head`, the `use_short` branch; inkling-shaped drafters only:
+the rnn head, no confidence head, no reduced vocabulary, no `markov_w2` scale):
+- once a propose: `idx = ggml_top_k_ordered(base, K)` over the head's rows; the candidates' base values, fold rows
+  (`markov_w2` [256, V] by GET_ROWS) and biases gathered by `idx`;
+- a step, for every block: the correction over the K (`mul_mat` of the gathered [256, K] fold by the step's markov
+  vector), the bias, the base, the softcap, `ggml_argmax` over the K, and the id it maps to (`GET_ROWS` of `idx`);
+  the next step's `markov_w1` row by that id (F32 with the converter's `--markov-w1 f32`: on the card);
+- the graph's output is the drafted ids, `t_dspark_ids` I32 [steps, blocks]; `res->t_logits` is null on this path (the
+  block's rows ask for no logits); `llama_get_dspark_ids(ctx, seq, out, n)` returns a sequence's ids after the decode
+  (each block's sequence read from its first token at the extraction: the graph's blocks are the ubatch's token runs,
+  whose order is the arrival order of the lanes, not the ascending sequence ids);
+- the fold rows and biases are gathered with the ids flattened (GET_ROWS pairs a 2-D id tensor's rows with the
+  source's third dimension); a shortlist the path cannot take (a confidence head, a reduced vocabulary, a scaled
+  `markov_w2`, K > V, a one-row block) builds the full chain, and the driver warns once that no ids came back.
+
+**`ggml_top_k_ordered`** (new op variant, `op_params[0] = 1` on `GGML_OP_TOP_K`): the k largest with the set
+determined and ordered: among equal values at the cut the higher index gets in (ggml_argmax's rule), and the k indices
+come back in ascending order. CPU: `std::partial_sort` with the total order (value, then index) and a sort of the k.
+OpenCL: `kernel_top_k_f32_ordered` (`top_k_ordered.cl`, its own optional program: a build failure leaves the op to the
+CPU with a DOWNGRADE line; k <= 1024): the stock kernel's radix select, then, when the keys equal to the k-th largest
+exceed the k still needed, the highest indices among them by a descending chunk scan, and a bitonic sort of the k in
+local memory. The stock `ggml_top_k` and its kernel are unchanged (the QSA indexer's path). CPU and OpenCL agree on
+rows without a NaN and without both -0 and +0 at the cut.
+
+**The tie rule is by token id, not by candidate position**: the candidates are in ascending id order, so
+the ARGMAX's last maximum is the highest id among equal maxima, whatever order the radix select found them in; the
+full chain's ARGMAX over the vocabulary picks the same id. The reference takes the lowest id among equal maxima in
+its shortlist (`amin`); lossless either way (the target verifies every draft), a deviation for exact ties only.
+
+**Tests.**
+- `test-backend-ops -o TOP_K`: `test_top_k_ordered` against the CPU backend, exact (the same k indices in the same
+  order): [200,058 x 7] k = 256 with unique values, with the stock case's duplicate fill (ties at the cut), and with
+  a constructed tie of three indices (9, V / 2, V - 1) at ranks 256-258 (the answer: V - 1); K = V at 1,000; k = 1024.
+  Perf: the stock and the ordered op at [200,058 x 7], k = 256 (pre-registered: <= 3 ms on the card, else the
+  shortlist is re-decided before the accept gate).
+- `test-dspark-shortlist` (CPU by default, the card with `gpu`; built, run by name): the shortlist pick against the
+  full chain's, the ops as `dflash.cpp` composes them: K = V on random rows (the same id), K = 256 with the full
+  chain's winner in the base top-256 (the same id), a K = V tie row (the higher id, by both paths), the tie at rank
+  256 / 257 (the higher id in, ascending), and 20 runs of one row (identical). `DSPARK_SHORTLIST_RED=1` (the
+  candidates in descending id order, the position taken as is) must fail the tie case.
+- arcint: `dspark_ids_take` (the budget's prefix; none for a lane the graph returned none for; none at all for an id
+  outside the vocabulary; red 12 drops the bound) and `config_llama_dflash_shortlist` (1-1024, a drafter required,
+  refused with `--stub`).
+- The served gates (card): the TOP_K perf case; accept at width 3 with and without the shortlist, inside the spread
+  of the earlier width-3 accept rounds (49.4-55.7 %); then decode at d0 / 32k / 77k against DSpark off in the same window (Inkling 2 Mini has no MTP head). The default stays off
+  until it beats off by more than 2 SE at the three depths, with the w3 accept inside the spread.
+
+**What stays vocabulary-wide a propose**: the head on the block's rows (1.16 ms on the B60), its pad cut (0.02 ms), and
+the ordered top-k over the 8 rows.
+
+**Measured on the card** (`measured-here`; the Arc Pro B60 capped at 165 W, Inkling 2 Mini IQ4_NL at q8_0:q4_0 K/V,
+width 3, the F32 `markov_w1`, the unit's sampler, 768-token code continuations; DSpark off has no drafter):
+- against DSpark off, paired (the same continuation in the same round, 10 pairs a depth), K = 256: 42.03 -> 49.12
+  t/s at depth 0 (+16.9 %, SE 1.31), 31.30 -> 38.02 at 32,768 (+21.4 %, SE 1.48), 27.74 -> 31.51 at 77,000 (+13.6 %,
+  SE 0.77): more than 2 SE at all three;
+- the accept price at depth 0, against width 3 without the shortlist on the same continuations: 48.58 % against
+  55.67 % (-7.09 points, SE_d 3.90; pooled over the offered drafts -6.96). 0243's probe predicts 4.91 points from
+  the positions whose full-chain pick lies outside the top 256 (12.4 % of the offered positions), with no inside
+  divergence and its membership check clean: read as the design's price (0243's reading). The reference's own
+  width-3 accept with its shortlist is 50.2 % (its benchmark notes at 6b71b90, `paper`);
+- K at depth 0 (two rounds of five): 128 / 256 / 512 accept 48.7 / 49.6 / 51.6 %, 48.55 / 51.26 / 52.68 t/s,
+  propose 6.73 / 6.75 / 6.79 ms a verify;
+- K = 512 against DSpark off, paired (the K512 card leg, ten pairs a depth): +27.9 % at 32,768 (SE 1.36 t/s) and
+  +15.8 % at 77,000 (SE 0.92 t/s), each more than 2 SE;
+- an earlier run on the same card: width 3 with K = 256 against width 3 without the shortlist, 49.23 against 37.15
+  t/s (+32.5 %), propose 27.65 -> 6.75 ms a verify, verify 42.59 / 42.43 ms.
+
+**A drafter the gate declines** (arcint's driver, `src/exec/llama_dspark.cpp`, the rules in `dspark_ring.h`): the
+graph returns no ids and the block asked for no logits, so that step drafts nothing. With the flag absent the driver
+then sets the shortlist to 0 (one log line naming the gate's terms) and the next draft step is the full chain's, as
+with `--llama-dflash-shortlist 0`; a K the flag gave is refused at every step, and the warning names
+`--llama-dflash-shortlist 0`. Unit cases `dspark_shortlist_resolves_at_the_load` and
+`dspark_shortlist_default_falls_back_on_a_declined_drafter` (`tests/test_dspark.cpp`; reds 14 and 15).
+
+## 0242-opencl-argmax-topk-load-on-compute.patch
+
+**Status: run on the card** (the Arc Pro B60: `test-dspark-shortlist gpu`, `test-opencl-argmax-sched direct` and
+`refuse`). A fix to 0240 and 0241.
+
+**What failed** (`measured-here`, the B60, the shortlist window's `test-dspark-shortlist gpu`): `GGML_ASSERT(backend_ctx->
+kernel_argmax_f32 != nullptr) failed` in `ggml_cl_argmax`. In the same window and binary, the op suite's ARGMAX and TOP_K
+cases passed and the scheduler test placed ARGMAX on the card in one split: the programs build on the B60.
+
+**Why** (`code`): 0240 and 0241 load their kernels lazily, and only `supports_op` called the loaders
+(`load_cl_kernels_argmax`, `load_cl_kernels_top_k_ordered`). A graph computed on the OpenCL backend directly
+(`ggml_backend_graph_compute`, as `test-dspark-shortlist` does) never asks `supports_op`, so the kernel pointer was
+still null when `ggml_cl_argmax` ran. Not a compile error, not a missing embed: the op suite and the scheduler ask
+`supports_op` first, and so does the served path (llama.cpp's scheduler), where the program loads.
+
+**Fix:** the compute dispatch loads the kernel too (both ops); without a kernel it refuses the op cleanly (the
+backend's own "op not supported" line) instead of asserting inside the kernel call. `supports_op` already says no when
+the kernel is not there. Test hooks `GGML_OPENCL_ARGMAX_FAIL=1` / `GGML_OPENCL_TOPK_ORDERED_FAIL=1` make the programs
+count as not built (one DOWNGRADE line each), and `GGML_OPENCL_ARGMAX_RED=4` is the red of the refusal (the op claimed
+without its kernel). After the review: both loaders build under a mutex (a second caller on the device's shared
+context waits for the first build's result instead of reading a null kernel), and the compute path keeps the ordered
+top-k's k <= 1024 bound that `supports_op` keeps.
+
+**Tests** (`test-opencl-argmax-sched`, two new modes):
+- `direct`: ARGMAX and `ggml_top_k_ordered` computed on the OpenCL backend directly, no scheduler, the top-k first:
+  the last maximum, the top 256 ascending with both tied maxima in. Red: the 0240 / 0241 build fails there, at the
+  top-k's null kernel first.
+- `refuse`: both programs counted as not built: `supports_op` must refuse both ops, and the scheduled step runs with
+  ARGMAX on the CPU (one CPU node, two splits) and the right answer, no assert; the window counts exactly one
+  ARGMAX DOWNGRADE line. Red:
+  `GGML_OPENCL_ARGMAX_RED=4` fails it.
+- The served path stays the proof that the program loads on the card: the shortlist window's served-graph row counts
+  0 ARGMAX nodes on the CPU and 0 ARGMAX / ordered TOP_K DOWNGRADE lines; any of them is red, not a pass on the CPU.
+
+## 0243-dspark-shortlist-probe.patch
+
+**Status: run on the card** (the Arc Pro B60 capped at 165 W, in two untimed runs; the reading below). A measurement
+aid for 0241, off by default.
+
+**Why:** the shortlist's served gate measured the acceptance about 5 points under DSpark without it (`measured-here`,
+the B60, w3, d0). A shortlist loses a draft exactly where the full chain's pick is not among the base top-K. The
+probe records, at every draft position of a shortlist run, whether it is, so the loss can be predicted from the same
+run and set against the measured one; a measured loss clearly above the prediction would be a defect in the shortlist
+path, not its price.
+
+**What it does** (`llama_set_dspark_probe(ctx, true)`, with the shortlist on): in the shortlist chain's step i, beside
+the shortlist's pick, the full path's step on the same state: the GEMV `w2 . m` (+ b), + the base logits, the softcap,
+the ARGMAX over the vocabulary (`src/llama-dspark-probe.h`, `dspark_probe_full_pick`). The chain goes on with the
+shortlist's pick, so the run's drafts are the shortlist's. The graph also outputs every step's pick of the full chain
+([steps, blocks]) and every row's K candidates ([K, n_tokens]); `llama_get_dspark_probe(ctx, seq, full, inside, n)`
+returns the full chain's picks of a sequence's block and, for each, whether it is among its step's candidates
+(`dspark_probe_inside`). The probe is part of the graph reuse check. It puts the full chain's cost back into every
+step: a probe run is never a timing run.
+
+**arcint** (`--llama-dflash-shortlist-probe FILE`, needs the DSpark drafter, with or without the shortlist): one JSON
+line a verified draft, written at the verify (`src/exec/dspark_ring.h`, `dspark_probe_line`): `seq`, `pos0`,
+`id_last`, the kept count `a`, `sl` (K, or 0), the drafts `d` and, with the shortlist, `f` and `in`. Without the
+shortlist `f` is `d`: that run gives the per-position accept rates the reader needs after a divergence.
+`tools/dspark_probe_read.py` reads the logs: the target's draw at a refused row is the next line's `id_last` (the
+verify samples a row and keeps a draft only when it draws it, `src/exec/verify_walk.h`), so the full chain's pick at
+the first divergence is judged against the same run's draw.
+
+**Tests** (`test-dspark-shortlist`, a new case and a check in the old ones): `probe` builds rows whose full-chain
+argmax lies outside the base top-256 (a base value of -5 under a top-256 cut near 8, a correction of +60): the probe's
+pick must be the full chain's id, not the shortlist's, and read "not inside". In every other case the probe's pick must
+equal the test's own full-chain composition. Red: `LLAMA_DSPARK_PROBE_RED=1` (test only) makes the probe the pick
+over the K candidates (the shortlist's own): `probe` fails, every row reading "inside" with the shortlist's id, and
+only `probe` fails (`measured-here`, the CPU backend).
+
+**The reading, pre-registered** (`tools/dspark_probe_read.py` prints it): measured = the mean paired accept difference
+of the shortlist against width 3 without it at depth 0 (the window's timed pairs) with its SE_d; prediction = the probe
+logs, outside only. GREEN iff |prediction - measured| <= max(2 points, 2 SE_d), inside_loss <= 0.5 points absolute and
+the membership tripwire (a position with in = 0 and f = d, impossible) is 0. INVALID, no verdict, when an arm's
+unpaired lines or the shortlist's refused rows with an unknown draw exceed 5 % of its lines; NOT READ without a
+measured value. The probe runs' own difference is data.
+
+**Run on the card** (`measured-here`, the Arc Pro B60 capped at 165 W, width 3, K = 256, one round of five
+continuations an arm): 1,594 and 1,441 lines, 6 unpaired in each (0.4 %, each request's last line), no unknown draw,
+no draft without a probe, no line lost; tripwire 0, inside_loss 0.00; 12.4 % of the offered positions outside the top
+256, at 176 of the 223 outside refused rows the full chain's pick was the target's draw. Prediction 4.91 points
+against the measured 7.09 (SE_d 3.90): GREEN, inside a band of 7.80 points that the measured side's spread sets; the
+prediction sits under every measured view (7.09 paired, 6.96 pooled, 9.08 between the two probe runs). Not read: the
+accepts after a counterfactual hit come from the run-without's per-position rates, and the positions after the round.
+
+## 0228-opencl-gdn-intel-shape-alignment.patch
+
+The Intel gated delta-net prompt kernel stages two token chunks in one local array and reads both with 16-byte
+sub-group block reads; the second chunk starts 4 x CH_FLOATS bytes in (CH_FLOATS = TC x (2 x 128 + NSG x R + 2)),
+so an override `GGML_OPENCL_GDN_INTEL=r_tg,r_pp,nsg,tc` with CH_FLOATS not a multiple of 4 (for example TC 7 with
+NSG x R = 128) read 8 bytes off a 16-byte boundary, where cl_intel_subgroup_local_block_io requires a
+local block read's pointer to be 16-byte aligned (its section 6.13.X.1, which states the rule for local reads and
+writes only; the 4-byte rule of a global block read is `cl_intel_subgroups`' own). The shape check is now
+`ggml_cl_gdn_intel_shape_ok`
+(ggml-opencl-gdn-shape.h, pure) and refuses such a shape: the existing warning, then the defaults. The default shapes
+(B60: 4, 4, 32, 8; A770: 2, 2, 64, 16) are aligned and unchanged; the kernel is unchanged.
+Tests (`contrib/refkernels/gdn-intel/gdn_shape_test.cpp`, CPU): 13 cases; green rc 0 (13 of 13); the red build
+`-DGGML_CL_GDN_SHAPE_RED_NO_ALIGN` rc 1 (2 of 13 failing, cases 3 and 6). Not run on a card here.
+
+## 0230-opencl-soa-partial-write-refused.patch
+
+A write into a q8_0 / q4_0 tensor on OpenCL that is not a view and that 0209's plain copy does not take (a weights
+tensor, or a non-weights tensor already in the split layout) goes to the split conversion, which uploads the whole
+tensor from the caller's data. A partial write there (offset not 0, or fewer bytes than the tensor) read past the
+caller's data and re-cut the split layout. It is now refused with a WARN, once per process and type
+(`ggml_cl_soa_write_route`, ggml-opencl-soa-route.h, pure); a whole write converts as before, a view keeps 0209's
+WARN. What is split stays as it was: a whole write of a q8_0 / q4_0 tensor converts it, in any buffer; a range or a
+view written into a tensor already split is refused, not written (writing it into the split planes is owed).
+Tests (`contrib/refkernels/soa-route/soa_route_test.cpp`, CPU): green `SOA ROUTE: 8 of 8 cases right`, rc 0, no
+compiler warning; the red build `-DGGML_CL_SOA_ROUTE_RED` (today's routing) `SOA ROUTE: 4 of 8 cases right`, rc 1,
+its four failures cases 4, 5, 6 and 8 (the short write, the offset-to-the-end write, the row range, the q4_0 short
+write), each read as CONVERT where it must be REFUSE_PARTIAL. Not run on a card here.
+
+## 0229-test-backend-ops-fail-on-nothing-run.patch
+
+test-backend-ops ended "OK" with exit 0 when it tested nothing: a `-b` naming no device skipped every device and
+counted each as passed (the OpenCL device is `GPUOpenCL`; three commands in this README said `-b OpenCL` and are
+fixed), and in test mode a backend on which the op / params filter matched no case passed with 0 of 0. Now a `-b`
+that matches no device prints the device names and exits 1, and a backend on which no case ran and none was "not
+supported" fails. A backend that refuses every matching case as not supported still passes (the summary prints the
+not-supported count; a refusal check relies on it). A run with no `-b` on a host where nothing but the CPU
+reference exists tested nothing too: instead of `OK`, it now prints `SKIP: no device to test besides the CPU
+reference` and exits 77 (the skip code this repository's test cells use; a ctest case marks it with SKIP_RETURN_CODE 77) — a check with nothing to run on must not read as passed or as a defect.
+
+The skip is counted apart from the devices tested: the CPU reference (skipped in test mode without `-b`) and a
+`-b` skip do not count, and `ggml_quantize_free()` still runs exactly once on that path — the call after the device
+loop is the single one, the skip block adds none.
+
+Checks (`measured-here`, this host, 2026-11-28: the CPU device is the only one; OpenCL finds no platform, so
+`GPUOpenCL` is not among its devices; `B=build/bin/test-backend-ops` of the build of section 5, one tree, red
+first):
+
+| command | before (0229 red) | after (0229) |
+|---|---|---|
+| `$B -b NOPE -o ADD` | exit 0, `1/1 backends passed`, last line `OK` (every device `Skipping`) | exit 1, `backend filter 'NOPE' matches no device; the devices are: CPU`, last line `FAIL` |
+| `$B -b CPU -o NO_SUCH_OP` | exit 0, `0/0 tests passed`, last line `OK` | exit 1, `0 test cases ran on this backend (the op / params filter matched none): FAIL`, last line `FAIL` |
+| `$B -b CPU -o ADD` | exit 0, last line `OK` | exit 0, last line `OK` (the control) |
+| `$B` (no arguments: test mode) | exit 0, `1/1 backends passed`, last line `OK` (`Skipping CPU backend`) | exit 77, `SKIP: no device to test besides the CPU reference` |
+
+The first two rows above, run again with the skip rule in place, still exit 1.
+
+The refusal stays a pass: `$B -b CPU -o SOFT_MAX_BACK -p 'max_bias=8.000000'` (24 cases the CPU backend refuses,
+0 run) prints `0/0 tests passed` and ends `OK`, exit 0, on the patched build; on the red build the same counters
+path ended `OK` (row 2 above, before). The mutation: with only the `-b` check's `if (!found)` block removed, the first
+row is back to exit 0 and `OK`. The second mutation: with the skip block's `return 77` turned into `return 0`, the
+no-argument run is back to exit 0 (row 4's before column); restored byte-exactly and rebuilt before the commit.
+
+## 0250-opencl-device-tests-skip-77.patch
+
+The three device tests that are built but are not ctest cases — `test-dspark-shortlist gpu`, `test-opencl-argmax-sched`
+and `test-opencl-kv-view-write` (the last one's default device name) — ended 2 / 2 / 1 when the host had no OpenCL
+device: a missing prerequisite read as a defect. They print `SKIP: no OpenCL device (<the reason>)` and exit 77 now,
+as `test-backend-ops` does. The caller-demanded rule stays: `test-opencl-kv-view-write SomeCard` on a host without
+that device still prints its FAIL line and exits 1, because the name was asked for. Numbered 0250: the DSpark series
+holds 0240-0249, and two of the files arrive in 0240 / 0241, after 0229 in the series' byte order.
+
+Checks (`measured-here`, the same host and tree as above, red first):
+
+| command | before (0250 red) | after (0250) |
+|---|---|---|
+| `build/bin/test-dspark-shortlist gpu` | exit 2, `no GPU device` | exit 77, `SKIP: no OpenCL device (no GPU device for the gpu mode)` |
+| `build/bin/test-opencl-argmax-sched` | exit 2, `no GPU device` | exit 77, `SKIP: no OpenCL device (no GPU device)` |
+| `build/bin/test-opencl-kv-view-write` | exit 1, `... FAIL (no device named GPUOpenCL; 0 cases)` | exit 77, `SKIP: no OpenCL device (no device named GPUOpenCL)` |
+| `build/bin/test-opencl-kv-view-write SomeCard` | exit 1, the FAIL line | exit 1, the same FAIL line (explicitly named) |
+
+The CPU modes are untouched: `test-dspark-shortlist` without `gpu` still runs its cases and ends `SHORTLIST PASS`,
+exit 0.
+
+## 0231-opencl-soa-range-write-planes.patch
+
+A q8_0 / q4_0 tensor on OpenCL that was written whole is split into scales and quants, two sub-buffers of its own
+allocation holding the blocks in order. A later write of a byte range of it, or through a view of it, was refused
+(0209's WARN for a view, 0230's for a partial write). In a non-weights buffer it is now performed:
+`ggml_cl_soa_range_write` splits the caller's blocks on the host and writes the scales at 2 bytes a block and the
+quants at 32 / 16 bytes a block into the BASE's planes, at the block that `view_offs + offset` names, with two
+blocking writes on the backend's in-order queue. The route is `ggml_cl_soa_write_route2` (ggml-opencl-soa-route.h,
+pure): a tensor that is not split keeps 0230's route (its first whole write converts); a range that is not whole
+blocks or runs past the tensor is refused with a WARN, once per process and type; in a build with
+`GGML_OPENCL_USE_ADRENO_KERNELS` (transposed and no-shuffle layouts, images, a scale copy) every write into a split
+tensor is refused with the same WARN. A view that covers its whole base is written into the planes, not converted.
+A second defect is closed with it: a WHOLE write into a base that was already split went to the conversion again,
+which read the tensor's extra as the plain one although it was the split one by then. Such a write now goes into the
+existing planes too, in a weights buffer as well; a split base is never converted a second time. A tensor
+re-initialised in the same buffer without a reset gets a fresh plain extra from init_tensor and is erased there from
+the split set, so its next whole write converts again instead of routing into planes the tensor no longer has.
+In a weights buffer that is the only change: a view of a split base keeps 0209's refusal, a partial write 0230's.
+Who is split is unchanged; no kernel changes. This replaces 0230's "writing it into the split planes is owed" for
+non-weights buffers.
+Not changed, known: get_tensor of a view of a split base ignores `view_offs` (read such a tensor through its base).
+Tests (`contrib/refkernels/soa-route/soa_route_test.cpp`, CPU): green rc 0, table 1 `SOA ROUTE: 8 of 8 cases right`,
+table 2 `SOA ROUTE2: 27 of 27 cases right`, no compiler warning; the red build `-DGGML_CL_SOA_ROUTE2_RED` (0230's
+routing) rc 1, `SOA ROUTE2: 13 of 27 cases right`, its fourteen failures the PLANES rows 1, 6, 7, 8, 9, 10, 17, 18,
+19, 21, 22, 23, 24 and 25 (the four whole re-writes read CONVERT, rows 9 and 19 REFUSE_PARTIAL, the other eight
+REFUSE_VIEW); step 1's red build `-DGGML_CL_SOA_ROUTE_RED` stays red, rc 1, table 1 `4 of 8` (cases 4, 5, 6, 8),
+table 2 `26 of 27` (row 3). The tables are host-only; the card runs are the last paragraph of this section.
+`tests/test-opencl-kv-view-write.cpp` (the card): the split cases now expect the view write performed and no warning,
+and a KV-shaped case is added (a split base [4096, 64], rows 8..15 written through a view in two ranges, read back
+through the base) and cases that set a base whole twice (in a non-weights and in a weights buffer) and that
+re-initialise a split base in the same buffer and set it whole again; 88 cases.
+
+**On the card** (`measured-here`, the Arc Pro B60 capped at 165 W, this series' build): `test-opencl-kv-view-write`
+88 of 88; `swa_ckpt_probe --exact` at q8_0 K / q4_0 V, 0 differing bytes; a KV-stream run with its needle found; the
+full op suite 14,127 of 14,284, its failing set equal to the 157 known (no new, none gone); Inkling 2 Mini, the
+dense 27B and Inkling with DSpark (and Flash-Next on the Arc Pro B70) load and answer right, with no refusal line
+and no CPU node reading a split weight.
+
+## 0232-opencl-fa-port-bias-viewoffs.patch
+
+The FA port gate checked the bias table's type, ne and nb/layout but never its `view_offs` (in fa_port_gate.h,
+directly above the indices check). The kernel reads the table through a typed float / uint pointer built from the
+entry's offset and the view's own offset (`eb->offset + fb_table->view_offs`), and its 16-bin run read is a
+sub-group DWORD block read at `tb + trow[r] + (d0 - 15)` floats, the per-key fallback a scalar `tb[...]`. Both
+need the address on a 4-byte boundary, so a table view whose `view_offs` is not a multiple of 4 passed the gate and
+was read through a misaligned uint / float pointer — 0227's mask-run class. The rule, after the layout check:
+`table->view_offs % 4 != 0` refuses `"bias-table-layout"`. 4 bytes, not 64: the run starts at `d0 - 15` floats, not
+on a 64-byte block. It narrows eligibility only: every call the gate accepts today still is accepted (the port's
+table is the consumed MUL_MAT output, contiguous today); no kernel, ggml-opencl.cpp, src/ or llama-tree test
+changes. No card needed (pure gate, CPU test).
+
+Tests (`contrib/refkernels/trellis-fa/port_gate_test.cpp`, inside "what the q8_0 build cannot read, one property at
+a time", after the K/V view-offset rows and before the paged rows): `table view offset 2` must be refused
+`"bias-table-layout"`, `table view offset 4` accepted. Compiled `g++ -std=c++17 -O2 -Wall -Wextra -I<dir>` with the
+header under test and the applied tree's ggml/include headers beside it (the series adds
+`ggml_flash_attn_ext_drop_port_sources` to ggml.h), run on `fixtures/inkling-q8kv-ub512/1024/2048.txt`
+(`measured-here`, the recipe host, no card):
+
+| run | build | result |
+|---|---|---|
+| 0 baseline | unchanged test, pre-edit header | `PASS: 0 failure(s)`, rc 0 |
+| A red | test with the two rows, pre-edit header | `FAIL: 6 failure(s)`, rc 1: exactly the "table view offset 2" rows fail, one at each accepted prompt line 222 and 223, in each of the three fixtures |
+| B green | test with the two rows, edited header | `PASS: 0 failure(s)`, rc 0: every offset-2 line refuses "bias-table-layout", every offset-4 line ACCEPTs |
+| C mutation | edited header with the new rule commented out | `FAIL: 6 failure(s)`, rc 1, the same six lines; rule restored |
+
+The count is 6 because each fixture holds two accepted prompt FLASH_ATTN_EXT lines (222 and 223) and the test's
+existing shape applies the property rows per accepted line: 2 x 3 fixtures. Not run on a card here.
+
+Same alignment class in the same kernel, not read by this rule and left on the roadmap backlog: the indices, the
+sinks, kpos / qpos, and the mask's `view_offs` (half, 16 per run, scalar per key today, so only `% 2` would apply).
+
+## 0233-opencl-kq-i8-arm-refusal.patch
+
+The int8 expert GEMM's refusal, named. A forced `GGML_OPENCL_KQ_MM_ID_I8` (`1` or `2`) that the gate turns away
+used to disappear into the fp16 path silently: no `DOWNGRADE`, no `TAKEN`, nothing. It now prints one
+`DOWNGRADE src=opencl op=MUL_MAT_ID type=… path=… reason=…` a key — 0222's rule, "a refusal under the knob is
+logged once a key, never silent" — which the base arm never got. The dispatch itself is unchanged: the fp16 path
+still runs wherever the conjunction fails.
+
+**The rule.** A pure host function in `kq_i8_ops.inc`, in the `#ifdef __cplusplus` block directly after
+`kq_i8_mode`, shared by the backend and the unit test:
+`kq_i8_arm_refusal(mode_wanted, short_batch, gemm_able, sg, kernels, type_i8, fmt_allowed, fmt_kernel, is_iq3s,
+ne00, ne01)` → one of `KQ_I8_ARM_{OK, NOT_ASKED, NO_GEMM, SG8, NO_KERNELS, FMT_LIST, FMT_KERNEL, SHAPE_NE00,
+SHAPE_NE01, SHORT_BATCH, TYPE}`, and two helpers: `kq_i8_arm_reason()` the `reason=` text and
+`kq_i8_arm_logged()` whether a verdict prints a line and counts one (a refusal does; `ok`, `not-asked` and
+`short-batch` do not). The order is the arm's own conjunction's:
+
+- `not-asked` — the switch is unset or 0 (`kq_i8_mode(env, 16, 1)` returns 0): no switch, nothing to say.
+- `short-batch` — `n_tok` under the GEMM's minimum (16; 64 for an expert cache's `.slots` / `.bank`): a decode
+  step or a verify. That batch is the matvec's designed route whatever the switch says; never printed, never
+  counted, exactly like the `auto` crossover.
+- `no-gemm` — a real refusal: no fp16 tile kernel for the type, or more than 512 experts.
+- `sg8` — a sub-group 8 device: the s8 DPAS is a 16-wide primitive.
+- `no-kernels` — the int8 program's kernels are missing.
+- `type` — the type has no int8 format (anything but IQ3_S / IQ4_NL, a Q4_K expert for one), tested before the
+  list so the line does not say a format was "left out".
+- `fmt-list` — the format is left out of `GGML_OPENCL_KQ_MM_ID_I8_FMT`.
+- `fmt-kernel` — no int8 kernel is built for the format.
+- `shape-ne00` — K or rows are ≤ 0, K is not a multiple of 256 (IQ3_S) or 32 (IQ4_NL).
+- `shape-ne01` — rows are not a multiple of 16 (the tile's conservative rule, as 0222 documents it for 64 pairs).
+
+**The `path=`.** What runs in the arm's place, the third helper's text: `matvec` (no GEMM), `i8-sg8`
+(sub-group 8's int8 arm), `id2` (the tokens-as-a kernel, the sub-group 16 default), `tile`.
+
+**The call site.** `ggml-opencl.cpp`, after `id2` is known: `i8_wanted` is the switch as asked
+(`kq_i8_mode(i8_env, 16, 1)`), `i8_short` the batch against the GEMM's minimum, `i8_gemm_able` the type's kernel
+and the 512-expert bound, and `i8_why` the gate's verdict; the line prints when `!i8 && kq_i8_arm_logged(i8_why)`.
+**The `auto` (`2`) crossover and the short batch are the two designed routes and print nothing**: an `auto`
+switch that declines by its crossover rule is `ok` there, and a decode step or a verify is the matvec's. A forced
+launch the gate turns away is a line.
+The served log gains no line for decode and verify batches: a unit that sets the switch sees a line only for a batch of GEMM size that the gate turns away.
+`kq_i8_mode`'s contract is
+unchanged (still 0 before the env is parsed on an SG-8 device or a missing kernel), and the log fires only when
+a switch is asked: with the env unset nothing prints, and the environment read stays a `static`.
+
+**Tests (CPU, `test-opencl-kq-i8`, `check_arm_refusal`, 27 rows, called after `check_dispatch`).**
+- the routes that print nothing: unset → not-asked, a forced decode step → short-batch, an `auto` verify →
+  short-batch, a short batch before every refusal → short-batch, and the short batch logged → 0;
+- the refusals: no tile kernel or 512 experts → no-gemm (logged), SG 8 → sg8, no kernels → no-kernels, a Q4_K
+  expert → type (its reason text `type`), the format left out → fmt-list, the format's kernel missing →
+  fmt-kernel;
+- the shapes: IQ3_S K 520 → shape-ne00, IQ4_NL K 520 → shape-ne00, 520 rows → shape-ne01, [256, 16] → ok;
+- the logging: ok and not-asked → 0, type and shape-ne01 → 1;
+- the paths: no GEMM → matvec (and it wins over ids8 / id2), sub-group 8 → i8-sg8, id2 → id2, else → tile;
+- the texts: `kq_i8_arm_reason` of short-batch, shape-ne01 and ok.
+
+**Runs (the recipe host, `measured-here`, the tree of the pin + 186 patches + 0233).**
+- A (red, the rows written before the rule): the target does not compile, `error: too many arguments to
+  function 'int kq_i8_arm_refusal(…)` and `'KQ_I8_ARM_SHORT_BATCH' was not declared in this scope` (and
+  `KQ_I8_ARM_TYPE`, `kq_i8_arm_logged`, `kq_i8_arm_path`), build rc 2.
+- B (green): `test-opencl-kq-i8: all OK`, rc 0, 0 `FAIL:` lines; the `ggml-opencl` target compiles rc 0, no
+  warning at the inserted lines.
+- D (mutation `-DCMAKE_CXX_FLAGS=-DKQ_I8_ARM_RED_SHORT_IS_NO_GEMM`, round 1's verdict): rc 1, exactly 4
+  `FAIL:` lines — the two short-batch rows, "a short batch comes before every refusal", "the short batch prints
+  no line".
+- E (mutation `-DCMAKE_CXX_FLAGS=-DKQ_I8_ARM_RED_NO_TYPE`, the type test out): rc 1, exactly 2 `FAIL:` lines,
+  the two Q4_K rows.
+- C (mutation `-DCMAKE_CXX_FLAGS=-DKQ_I8_ARM_RED_NO_SHAPE`, the shape rules out): rc 1, exactly 3 `FAIL:`
+  lines, the two 520-K shape-ne00 rows and the 520-row shape-ne01 row.
+- B2 (control): B's binary again, `all OK`, rc 0. No row was changed to fit.
+
+**On the card** (`measured-here`, the landing card windows: the Arc Pro B60, Inkling 2 Mini served with the unit's
+switches, `GGML_OPENCL_KQ_MM_ID_I8=1` among them, DSpark at shortlist 512 and at 0, six greedy prompts at 128 and 512
+tokens an arm): 0 `MUL_MAT_ID` DOWNGRADE lines in the served logs, so no new key on a decode or a verify under the
+switch, and the 64-pair int8 route TAKEN for iq4_nl and q8_0. The rule and its rows are host-only. Flash-Next's unit
+does not set the switch; its served log on the same build has no `MUL_MAT_ID` DOWNGRADE line (`measured-here`).
+
+## 0234-opencl-fa-surface-zero-read-comments.patch
+
+**The FA kernels' rule on rows past the surface, in their own text.** Both FA kernels read K/V/Q by 2D block reads
+whose clamps live in the read macros and say nothing about what a clamped row returns; `mul_mm_kq_2d.cl:29-30`
+states the rule in the series ("Rows past the matrix and tokens past the last read as zeros (the block loads clamp
+to the surface) and their results are dropped"), and the fact is recorded host-free in the arcint tree,
+`contrib/refkernels/trellis-fa/README.md:806` (the hardware's clamp at the surface height) and `:1400` ("a group
+wholly at or past the extent lands in zero rows"). This patch puts the same rule in the two FA kernels' comments.
+
+- `ggml/src/ggml-opencl/kernels/flash_attn_dpas2.cl`: a four-line block above the
+  `__builtin_IB_subgroup_block_read_flat_*` declarations (the applied tree's 70-73) says that rows past the surface
+  read zeros, that the QREAD / QREAD2 / KREAD / VREAD macros below pass `n_q - 1`, `n_kv - 1` and `kw - 1` as the
+  clamps, that those rows' results are dropped, and that a shifted row (FA2_RED) is an answer difference, not a
+  fault. The declarations and every macro line stay byte-identical.
+- `ggml/src/ggml-opencl/kernels/flash_attn_port.cl`: the red-case paragraph at 53-55 gains the zeros clause: rows
+  and keys past the surface height read zeros (the 2D block read clamps there) and their results are dropped, then,
+  in its own wording, a shifted row is an answer difference, not a fault. No line outside that paragraph moves and
+  the sink sentence keeps its words.
+
+**Comments only; no behaviour, no test, cannot go red.** The change adds no code path, no macro and no case: a
+kernel text that differs in comment lines only compiles to the same program, so there is nothing a red build could
+catch. The proof is (a) and (b):
+
+- (a) every added and removed line of the scoped diff of the two kernel files is a comment: one hunk adding four
+  `+//` lines at 70 in the dpas2 file, one hunk replacing two `-//` lines by three `+//` lines at 53 in the port
+  file; no line starts with anything else and no code token moves.
+- (b) the recipe green (the compile of the embedded kernel text included).
+
+**Recipe** (`measured-here`, the recipe host, on the patch's own branch, with this patch file and both `.cl` edits
+byte-identical to the landed ones): `100% tests passed, 0 tests failed out of 61 EXIT 0 deb
+arcint_1.8.3-1_amd64.deb | skipped 1: tls`, and `apply-series: 191 patches applied` (190 before 0234 there). The run
+compiles the kernel text, so a comment line that broke a kernel's syntax would fail the build; no file under
+`tests/` names either kernel, so no case compares their text and none was bent to make this green.
+
+## 0243b-dspark-full-chain-argmax-ids.patch
+
+**The number**: the campaign calls this change 0236, but `apply-series.sh` applies patches in byte order, and a
+`0236-` file would be applied before 0240-0243, whose code is this patch's base (0241's `use_short` gate, the
+ids accessor, 0243's `t_dspark_ids` extraction). It is therefore `0243b` — after 0243, before 0250 — and nothing
+but the file name and the number here changed with it.
+
+**Status: CPU test green; reached on the card with sound drafts, its gain not measured** (the card paragraph at the
+end of this section). Opt-in: `llama_set_dspark_ids(ctx, on)`; arcint's DSpark driver turns it on for the full chain
+(`src/exec/llama_dspark.cpp`). 0241's shortlist path is untouched; with a shortlist asked as well, its ids win.
+
+**Why.** The full chain's drafts were the host's pick over the block's logits: `n_block_` rows of the vocabulary
+(≈8 × 781 KiB = 6.4 MB a lane a propose) copied from the drafter's logits to the host, then `dspark_pick`'s scalar
+scan over ≈1.6M floats (`src/exec/dspark_ring.h`; the HIGHEST id on a tie). 0241 already returns the shortlist's ids
+from an in-graph ARGMAX (`src/models/dflash.cpp`, `ggml_argmax`, 0240's op on the card); the full chain can do the
+same. The device propose 0241 removed was measured on the card (0241's section): the full chain is 37.67 of the
+42.08 ms device propose — 14 vocabulary-wide ADDs at 1.75 ms, 7 cumulative CONCATs at 9.61 ms, 7 `markov_w2` GEMVs
+of 205 MB at 3.37 ms — and an earlier run's full-chain propose at width 3 was 27.65 ms a verify, against the
+shortlist's 6.75 ms. The read-back this patch removes is host-side and is not in those device timings: its
+gain over the logits path has not been measured on the card (owed).
+
+**What** (`src/models/dflash.cpp`, the full-chain branch; `src/llama-dspark-ids.h` the step the graph and the test
+share; `src/llama-cparams.h`, `src/llama-graph.h`, `src/llama-context.h` / `.cpp`, `src/llama-ext.h`: the cparam,
+its setter, the reuse check):
+- a gate modelled on 0241's `use_short`: `use_ids = !use_short && cparams.dspark_ids && is_rnn && !has_conf &&
+  !model.d2t && model.dspark_markov_w2_s == nullptr && w2->ne[1] == n_vocab && n_chain > i_draft_beg`;
+- a drafted step is `dspark_ids_step(base_i, bias, softcap)`: base + the Markov bias, the softcap where the full path
+  applies it (the ARGMAX sees what the host's pick sees), then `ggml_argmax` — [n_blocks] I32. The same node is the
+  chain's `prev`, so the step's logits are scanned once and no logits column is built (`cat` stays null);
+- the `[1, n_blocks]` step rows concat into `res->t_dspark_ids`, I32 [steps, n_blocks] (the layout 0241's accessor
+  reads: `dspark_ids[b*steps + s]`), the graph's output; `res->t_logits` is null on this path, and the rows past the
+  chain are not drafts (the ids path ends before them);
+- the host reads them with the existing `llama_get_dspark_ids` — its plumbing is the tensor's presence, not the
+  shortlist's flag, so no parallel accessor. arcint's driver asks for ids first and takes them through
+  `dspark_ids_take` and `dspark_step_drafts`, so no 6.4 MB copy and no scan on the CPU. The rows keep asking for
+  logits outputs (`shortlist_ == 0`, unchanged): with the ids present the graph has no `t_logits`, and
+  `llama-context.cpp`'s logits extraction is guarded on `t_logits`, so nothing is copied.
+
+**The tie rule is the same id.** `ggml_argmax`'s last maximum (ggml-cpu/vec.h's `ggml_vec_argmax_f32`:
+`if (max == x[i]) idx = i`) is the HIGHEST id among equal maxima — the id `dspark_pick`'s `>=` takes on the host
+logits (`dspark_ring.h`'s `dspark_pick`) and 0240's OpenCL ARGMAX takes on the card. The CPU test asserts it, and a mutation
+of the host rule to the first maximum fails that case (below).
+
+**Configurations that fall back** (each gate term keeps the logits path, as the code ran before this patch; arcint
+then reads the block's logits and picks them on the host with `dspark_pick`, and logs once a process): a confidence head
+(`dspark_conf_proj`), a reduced draft vocabulary (`d2t`), a `markov_w2` LoRA (`dspark_markov_w2_s`), no rnn head
+(`dspark_joint_proj` absent), a bias width not the vocabulary (`w2->ne[1] != n_vocab`), and a chain with no drafted
+row (`n_chain == i_draft_beg`). The graph builds the block's logits in those (it declines the ids), and only a decode
+whose ids are absent is read on the host: the graph never yields stale logits for the ids path, it yields none. A
+red-case build (`ARCINT_DSPARK_RED != 0`) keeps the logits path as well — reds 3 and 11 mutate `dspark_pick`, which
+the ids path never calls, so their reach is kept; the ids path's own rule is the CPU test's, and red 12's vocabulary
+bound is reached either way.
+
+**Tests** (`test-dspark-shortlist`, the drafter's existing ggml-only unit file; the CPU backend, device-free, no new
+ctest case; the cases after the 0241 ones): `full` — the ids path on base/bias at the columns the full path's
+strided views read, three steps on three blocks: the graph's ids [steps, n_blocks] equal the host rule's pick on the
+same columns (the logits path's `base + bias`, softcapped), every id is inside [0, V), and one block's ids truncate
+to `n_take` like `dspark_step_drafts` cuts the block; `ftie` — two equal maxima on every drafted row (bias 0, the
+softcap on, equal in / equal out): the graph and the host rule both take the HIGHEST id (300 of 7 and 300); `foov` —
+an id outside [0, V) is refused exactly as `dspark_ids_take` refuses it (nothing drafted; negative too).
+
+**Runs** (the recipe host, a stub-free `-DLLAMA_BUILD_TESTS=ON -DGGML_OPENCL=OFF` build of the applied tree,
+`measured-here`): A (red, the tree before this patch: the test includes the ids step the patch adds) —
+`tests/test-dspark-shortlist.cpp:31:10: fatal error: ../src/llama-dspark-ids.h: No such file or directory`, build rc
+2. B (green) — build rc 0; `DSPARKIDS full PASS`, `DSPARKIDS ftie PASS`, `DSPARKIDS foov PASS`, every 0241
+`SHORTLIST` case still PASS, run rc 0. C (mutation, the host rule's `>=` turned into `>` — red 11's first maximum) —
+`DSPARKIDS ftie FAIL: s 0 b 0: graph 300 host 7 (tie at 7/300)` on every block, run rc 1; C2 (the same binary
+rebuilt after the restore) green again, no case changed.
+
+**Recipe** (`measured-here`, the recipe host, on the patch's own branch, with this patch file and the code edits
+byte-identical to the landed ones): `100% tests passed, 0 tests failed out of 61 EXIT 0 deb
+arcint_1.8.3-1_amd64.deb | skipped 1: tls`, and `apply-series: 194 patches applied` (193 before 0243b). The recipe builds arcint against the
+series-applied llama tree (`ARCINT_LLAMA=ON`), so `src/models/dflash.cpp` and the llama context compile there; the
+61 cases are arcint's, and llama's own `test-dspark-shortlist` build is the separate run above.
+
+**On the card** (`measured-here`; the Arc Pro B60, Inkling 2 Mini IQ4_NL, q8_0 K / q4_0 V, one lane of 262,144,
+width 3, greedy, six short prompts at 128 and at 512 completion tokens, the shortlist off against shortlist 512):
+- the ids path was reached: the load line names the full chain with the ids out, and the log of the 12 requests
+  carries no fallback warning;
+- its drafts are sound: at 512 tokens the accept rate is 47.7-82.2 % a prompt (accepted / rejected 37/8, 100/41,
+  114/60, 117/126, 32/22, 133/146), against the shortlist's 48.1-75.0 % (36/12, 99/45, 108/84, 117/126, 32/22,
+  134/142): above on three prompts, equal on two, below on one;
+- the answers, the reasoning text, the finish reasons and the token counts are the same bytes in both runs. That is
+  not the proof: under greedy decoding the verify emits the target's tokens whatever the drafter proposes, so it
+  holds for wrong drafts too.
+
+**Not shown, owed**: the accepted / rejected counts equal to the logits path's on a card run (the same ids), and any
+speed gain over the logits path. The full chain's propose cost 2-3 times the shortlist's a request in that window
+(0.27-1.78 s against 0.11-0.62 s at 512 tokens), which is 0241's reason, not a measurement of this patch.
+
+## 0245-opencl-topk-ordered-loader-order.patch
+
+0245: the ordered top-k launch no longer loads the argsort program it never uses (the ordered kernel is loaded by 0242's supports_op/compute paths; startup-only, behaviour unchanged).
+
+**Status: compile and recipe green** (`measured-here`, the recipe host): `apply-series: 195 patches applied` and
+`100% tests passed, 0 tests failed out of 61`. Startup-only: the program the launch binds is the same one, so no
+behaviour changes.
+
+**What** (`code`, `ggml/src/ggml-opencl/ggml-opencl.cpp`, `ggml_cl_top_k`): the dispatch called
+`load_cl_kernels_argsort(backend_ctx)` on every launch, the ordered one included, and the ordered launch has no use
+for the argsort program: 0241's `kernel_top_k_f32_ordered` is its own program, loaded by 0242's `supports_op` and
+compute paths (`load_cl_kernels_top_k_ordered`), which refuse the op when it is not built. The loader stays for the
+stock kernel, whose `supports_op` case (`GGML_OP_TOP_K`) never loads it; the ordered branch asserts the ordered
+kernel pointer instead, which 0242 assures is non-null. The stock kernel's program is still built on its first
+`TOP_K`; nothing of the argsort program is built for an ordered-only run.
+
+**Why it was safe** (`code`): the two loaders keep separate `kernels_loaded_*` flags and build separate programs, so
+`load_cl_kernels_argsort` never supplied the ordered kernel — the call only built a program the launch did not bind.
+The saving is one program build a process (the first ordered launch), which no decode can see.
+
+**No test observes it**: a loader runs once a process, so no test line differs; counting the program builds is not
+something the backend exposes. The evidence is the compile and the recipe's 61 cases (195 patches applied, 194
+before 0245).
+
+## 0246-dspark-shortlist-per-step-gather.patch
+
+**Why** (`code`, multi-lane serving only): the 0241 shortlist gathers each step's fold rows and bias values once
+for every row of every block (`fold_k`, a `ggml_get_rows` of `[R, K, n_tok]`), and every step slices its
+`[K, n_blocks]` ids view, its `[R, K, n_blocks]` fold view and its `[K, n_blocks]` bias view out of those gathers
+through `contig()` - a `ggml_cont` whenever the view is strided. The lambda's own comment admits the condition:
+"a view that is already contiguous needs no copy (n_blocks = 1: every step's view is)". With one block there is
+indeed no copy; with `n_blocks > 1` every step carries one int copy of `[K, n_blocks]`, one float copy of
+`[K, n_blocks]` (bias) and `[K, n_blocks]` (base values), and - the wide one - a float copy of
+`[R, K, n_blocks]` for the fold. The copies feed one MUL_MAT a step and exist only because the fold is gathered
+for rows no step reads at once.
+
+**Change** (`code`): the step gathers its own rows. `idx_i` stays its one `contig()` copy (the flatten
+`idx_flat_i = ggml_reshape_1d(ctx0, idx_i, n_short * n_blocks)` asserts a contiguous source, and so does the tok
+gather's `ggml_reshape_3d` of `idx_i` - exactly one ggml_cont of the int ids stays, and none when n_blocks = 1);
+the fold is `fold_i = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, w2, idx_flat_i), rank, n_short, n_blocks)` - a
+GET_ROWS output is contiguous, so no step's float fold needs a copy; the bias the same way from the `bias_w`
+`[1, n_vocab]` reshape of the weight. `idx`, `base_k` (still gathered once for all steps, sliced per step) and
+everything from `corr` on - the softcap, the ARGMAX, the tok map, `ids_all`, the 0243 probe, the non-shortlist
+branch - stay byte-identical to 0241/0243b. Same weight rows, same ids, same arithmetic: the graph trades the
+per-step float copies for a GET_ROWS node a step (fold, bias).
+
+**Test** (`tests/test-dspark-shortlist.cpp`, the 0241 file; stub-free CPU build of the applied tree on the recipe
+host, `-DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_COMMON=ON -DGGML_OPENCL=OFF`): the `ml3` and `ml1` cases compose the
+use_short branch for 3 and 1 blocks a block row and walk the built graph (`struct ggml_cgraph` via the internal
+header, the `test-alloc.cpp` include): no CONT node over the step's fold view, none over the bias view, exactly
+one int ids copy a step (none for one block - the contiguous-view claim, pinned), the base_k copies untouched,
+and the graph's ids `[steps, n_blocks]` equal the single-lane composition's pick for the same rows. Run A (the
+change's red, before it, exit 1): `SHORTLIST ml3 FAIL: 3 ggml_cont copies of the [R, K, 3] fold view, first:
+node 13 " (reshaped) (view) (cont)": CONT of VIEW [256, 128, 3] over GET_ROWS [256, 1536, 1] 3 ggml_cont copies
+of the [K, 3] bias view` - the copies the patch removes; `ml1` passes there and after (one block has no step copy
+today). Run B (after): every case PASS, exit 0. The equality half is the mutation proof: a gather that changed a
+weight row, a stride or an order shows up as a named `(step, block)` id difference, not a silent graph difference.
+
+**The arithmetic is unchanged; the served graph is not** (`code`): each drafted step gathers the same `markov_w2`
+rows by the same ids and feeds the same MUL_MAT, with no kernel, no `ggml-opencl.cpp` and no memory change. The
+served shortlist graph's node list and gather shapes do change, for one lane too: one GET_ROWS for all rows of the
+block became a GET_ROWS a step (fold and bias). The `ml3` / `ml1` cases build their own copy of the composition, so
+`dflash.cpp`'s branch is compiled by the recipe and executed by no test. Nothing was measured for timing; the
+copies' bytes are the code's own shapes.
+
+**On the card** (`measured-here`, the landing card windows: the Arc Pro B60, Inkling 2 Mini IQ4_NL at q8_0 K /
+q4_0 V, width 3, the six greedy prompts of 0243b's section at 512 tokens, on the build of the whole series): with
+`--llama-dflash-shortlist 512` given and with the flag absent the accepted / rejected counts equal those of the
+series before this patch exactly (0243b's section: 36/12, 99/45, 108/84, 117/126, 32/22, 134/142), the two arms
+equal in every field (counts, content, finish reasons, token counts); with `--llama-dflash-shortlist 0` given they
+equal 0243b's full-chain counts exactly (37/8, 100/41, 114/60, 117/126, 32/22, 133/146). No "returned no ids" line
+in any arm, no kernel fault. Nothing was measured for timing.
+
+**Recipe** (`measured-here`, the recipe host, on the patch's own branch, with the patch file byte-identical to the
+landed one): `100% tests passed, 0 tests failed out of 61 EXIT 0 deb arcint_1.8.3-1_amd64.deb | skipped 1: tls`.
+On a fresh pin the whole series reproduces the applied tree: both touched llama files byte-identical to it.

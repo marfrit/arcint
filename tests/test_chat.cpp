@@ -33,6 +33,12 @@ public:
     // true: an engine fault (logic_error) that must not be read as the client's
     // 400; false: a minja runtime_error, the template's own failure.
     bool logic_error = false;
+    // true: generate() throws the request's own InputError (a tool grammar the
+    // tools cannot be built from), the route's 400, not a 500.
+    bool input_error = false;
+    // true: render_chat answers the stub's own template, so the case can reach
+    // generate() (this fixture's render otherwise always throws).
+    bool render_ok = false;
     ThrowingTemplateBackend() {
         st.id          = "stub";
         st.served_id   = "stub";
@@ -43,12 +49,14 @@ public:
     }
     const ModelStatus& status() const override { return st; }
     Tokenizer&         tokenizer() override { return tok_; }
-    std::string        render_chat(const ChatRequest&) const override {
+    std::string        render_chat(const ChatRequest& req) const override {
+        if (render_ok) return render_chatml_stub(req);
         if (logic_error) throw std::logic_error("an engine bug inside the render");
         throw std::runtime_error("the template rejected the request");
     }
     FinishReason generate(const GenerationInput&, int, const TokenCallback&,
                           GenerationStats&) override {
+        if (input_error) throw InputError("tool_grammar: the request's tools are not valid");
         return FinishReason::Stop;
     }
 
@@ -568,6 +576,30 @@ TEST(chat_template_render_error_is_a_400) {
     if (err.has_value()) CHECK_EQ(err->status, 400);
 }
 
+// An InputError from generate() is the request's own content (the tool grammar
+// the tools cannot be built from): guarded() answers it 400 with the chat
+// envelope -- invalid_request_error, param messages -- not a 500.
+TEST(chat_input_error_is_a_400) {
+    Config                 cfg;
+    ThrowingTemplateBackend backend;
+    backend.input_error = true;
+    backend.render_ok   = true;   // prepared here, so generate() is what throws
+    api::SlotPool          slots(1);
+    api::Context           ctx{&cfg, &backend, &slots};
+
+    // the element as an explicit json object: the braced literal alone builds an array of pairs
+    json body = json{{"messages", json::array({json{{"role", "user"}, {"content", "hi"}}})}};
+    api::PreparedChat prep;
+    const auto        perr = api::prepare_chat(ctx, body, prep);   // the stub render cannot fail: no error here
+    CHECK(!perr.has_value());
+    const api::HttpResult r = api::run_chat(ctx, prep, 0);
+    CHECK_EQ(r.status, 400);
+    const json e = r.body;   // HttpResult::body is already a json: plumbing only
+    CHECK_EQ(e["error"]["type"].get<std::string>(), std::string("invalid_request_error"));
+    CHECK_EQ(e["error"]["param"].get<std::string>(), std::string("messages"));
+    CHECK(e["error"]["message"].get<std::string>().find("tool_grammar") != std::string::npos);
+}
+
 TEST(chat_template_render_engine_fault_is_not_a_400) {
     // Only a minja runtime_error is the template's own failure. A logic_error
     // (or bad_alloc) is an engine fault: it must not be blamed on the request,
@@ -825,7 +857,7 @@ TEST(stub_render_keeps_reasoning_only_after_the_last_user_message) {
     CHECK_EQ(prompt.find("EARLY-REASONING"), std::string::npos);   // before the last user
     CHECK(prompt.find("LATE-REASONING") != std::string::npos);      // after the last user
     // The late block is the template's own shape: opener, reasoning, closer.
-    const auto& pairs = think_tag_pairs(false);
+    const auto& pairs = think_tag_pairs(ChatDialect::Qwen);
     CHECK(!pairs.empty());
     if (pairs.empty()) return;
     const std::string block = pairs[0].first + "\n" + "LATE-REASONING" + "\n" + pairs[0].second;

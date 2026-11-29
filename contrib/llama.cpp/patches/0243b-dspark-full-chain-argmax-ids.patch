@@ -1,0 +1,380 @@
+0243b: the DSpark full-chain drafter returns its draft ids from an in-graph ARGMAX (the host no longer copies 6.4 MB of logits a lane a propose and picks on the CPU).
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 4b7a5a9..a6eba1d 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -3162,7 +3162,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+             t_embd = res->get_embd_pooled();
+         }
+ 
+-        // 0241: the DSpark shortlist chain's drafted ids, [steps, blocks] I32, the blocks in the ubatch's sequence order
++        // 0241/0236: the drafted ids of the DSpark chain, [steps, blocks] I32, the blocks in the ubatch's sequence
++        // order — the shortlist's, or the full chain's with llama_set_dspark_ids
+         if (ggml_tensor * t_ids = res->t_dspark_ids) {
+             ggml_backend_t backend_ids = ggml_backend_sched_get_tensor_backend(sched.get(), t_ids);
+             GGML_ASSERT(backend_ids != nullptr && t_ids->type == GGML_TYPE_I32 && t_ids->ne[1] == (int64_t) ubatch.n_seqs_unq);
+@@ -5470,6 +5471,10 @@ void llama_set_dspark_probe(llama_context * ctx, bool on) {
+     ctx->set_dspark_probe(on);
+ }
+ 
++void llama_set_dspark_ids(llama_context * ctx, bool on) {
++    ctx->set_dspark_ids(on);                                                       // 0236
++}
++
+ int32_t llama_get_dspark_probe(llama_context * ctx, llama_seq_id seq, int32_t * full, int8_t * inside, int32_t n_max) {
+     return ctx->get_dspark_probe(seq, full, inside, n_max);
+ }
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 4dfe7db..98ad3ea 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -149,6 +149,7 @@ struct llama_context {
+     void set_dspark_shortlist(uint32_t k) { cparams.dspark_shortlist = k; }       // 0241
+     int32_t get_dspark_ids(llama_seq_id seq, int32_t * out, int32_t n_max);        // 0241
+     void set_dspark_probe(bool on) { cparams.dspark_probe = on; }                  // 0243
++    void set_dspark_ids(bool on) { cparams.dspark_ids = on; }                      // 0236
+     int32_t get_dspark_probe(llama_seq_id seq, int32_t * full, int8_t * inside, int32_t n_max);   // 0243
+     void set_embeddings_layer_inp(uint32_t lid, bool enable);
+     void set_nextn_layer_offset(int32_t offset);
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index d5c6d11..baa3a67 100644
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -29,6 +29,7 @@ struct llama_cparams {
+     uint32_t dspark_chain = 0; // 0218: Markov steps a DSpark draft block runs (rows 1..n); 0 = every row of the block
+     uint32_t dspark_shortlist = 0; // 0241: K > 0: the chain over each row's base top-K candidates, the drafted ids out; 0 = the full chain
+     bool     dspark_probe     = false; // 0243: with the shortlist, every step's full-chain pick and the K candidates out too
++    bool     dspark_ids       = false; // 0236: the full chain's drafted ids out (an in-graph ARGMAX), not the block's logits
+ 
+     float rope_freq_base;
+     float rope_freq_scale;
+diff --git a/src/llama-dspark-ids.h b/src/llama-dspark-ids.h
+new file mode 100644
+index 0000000..f74c4ee
+--- /dev/null
++++ b/src/llama-dspark-ids.h
+@@ -0,0 +1,22 @@
++// 0236: the DSpark full chain's drafted ids (llama_set_dspark_ids): a drafted step's pick is the graph's ARGMAX of
++// its logits, [n_blocks] I32 — the HIGHEST id among equal maxima (ggml's rule: ggml-cpu/vec.h's
++// ggml_vec_argmax_f32, and the OpenCL ARGMAX of patch 0240), the id the host's dspark_pick takes on the logits it
++// would otherwise copy (arcint src/exec/dspark_ring.h, the last maximum). Shared by src/models/dflash.cpp and
++// tests/test-dspark-shortlist.cpp; ggml only.
++#pragma once
++
++#include "ggml.h"
++
++#include <cstdint>
++
++// step i's pick: argmax_V( softcap(base_i + bias) ), the ops in the full path's order; [n_blocks] I32. bias is the
++// Markov correction w2 . m (+ b) as the caller built it (the d2t scatter, if any), softcap 0 when there is none: the
++// ARGMAX sees the logits the host's pick would see. The same node is the next step's conditioning (the chain's
++// `prev`), so the ids path scans the step's logits once.
++static inline ggml_tensor * dspark_ids_step(ggml_context * ctx, ggml_tensor * base_i, ggml_tensor * bias, float softcap) {
++    ggml_tensor * col = ggml_add(ctx, base_i, bias);
++    if (softcap > 0.0f) {
++        col = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, col, 1.0f/softcap)), softcap);
++    }
++    return ggml_argmax(ctx, col);
++}
+diff --git a/src/llama-ext.h b/src/llama-ext.h
+index 0987e4e..aa58d20 100644
+--- a/src/llama-ext.h
++++ b/src/llama-ext.h
+@@ -180,8 +180,19 @@ LLAMA_API void llama_set_dspark_chain(struct llama_context * ctx, uint32_t n_ste
+ // Another value is another graph (part of the reuse check).
+ LLAMA_API void llama_set_dspark_shortlist(struct llama_context * ctx, uint32_t k);
+ 
+-// 0241: the ids the last decode's shortlist chain drafted for sequence `seq` (up to n_max, in draft order);
+-// returns how many, or -1 when the last decode drafted none for it (no shortlist, another sequence)
++// 0236: the full chain's drafted ids (the same Markov chain as 0241's, without a shortlist): each drafted row's pick
++// is the graph's ARGMAX over its own logits (base + the Markov bias, softcapped as the chain caps them) — the same
++// id the host's pick takes on the block's logits, the HIGHEST among equal maxima; the graph outputs the ids,
++// [steps, n_blocks], and no logits (read them with llama_get_dspark_ids; the block's rows need no logits outputs,
++// so the host copies none). The configurations the full chain's ids path does not serve (a confidence head,
++// a d2t scatter, an LoRA fold, no rnn head, a bias width past the vocabulary) keep the logits path as they are.
++// With a shortlist asked too, the shortlist's ids are the output. Off by default: another value is another graph
++// (part of the reuse check).
++LLAMA_API void llama_set_dspark_ids(struct llama_context * ctx, bool on);
++
++// 0241/0236: the ids the last decode's DSpark chain drafted for sequence `seq` (up to n_max, in draft order): the
++// shortlist's (0241), or the full chain's with llama_set_dspark_ids (0236); returns how many, or -1 when the last
++// decode drafted none for it (no ids path, another sequence)
+ LLAMA_API int32_t llama_get_dspark_ids(struct llama_context * ctx, llama_seq_id seq, int32_t * out, int32_t n_max);
+ 
+ // 0243: the shortlist's probe, a measurement aid (off by default; it adds the full chain's GEMV and its ARGMAX over
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 4675909..2bdcc93 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -987,6 +987,11 @@ struct llm_graph_params {
+             return false;
+         }
+ 
++        // 0236: and the full chain's ids out
++        if (cparams.dspark_ids != other.cparams.dspark_ids) {
++            return false;
++        }
++
+         // ARC-LAB 0118: another loop count is another topology. LLAMA_DORY_RED_REUSE (test only) drops the check,
+         // the deliberately wrong build of the experiment
+         if (cparams.dory_loops != other.cparams.dory_loops) {
+diff --git a/src/models/dflash.cpp b/src/models/dflash.cpp
+index 21dddcb..b17c560 100644
+--- a/src/models/dflash.cpp
++++ b/src/models/dflash.cpp
+@@ -1,5 +1,6 @@
+ #include "models.h"
+ 
++#include "llama-dspark-ids.h"
+ #include "llama-dspark-probe.h"
+ #include "llama-impl.h"
+ #include "llama-kv-cache.h"
+@@ -498,6 +499,14 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model &
+     const bool    use_short = n_short > 0 && is_rnn && !has_conf && !model.d2t && model.dspark_markov_w2_s == nullptr &&
+                               n_short <= n_vocab && w2->ne[1] == n_vocab && n_chain > i_draft_beg;
+     ggml_tensor * idx = nullptr, * base_k = nullptr, * fold_k = nullptr, * bias_k = nullptr, * ids_all = nullptr;
++    // 0236: the full chain's ids (llama_set_dspark_ids): each drafted row's ARGMAX over its own logits (base +
++    //       bias, softcapped) instead of the block's logits — the same pick dspark_pick takes on the host, the
++    //       highest id among equal maxima; the graph outputs [steps, n_blocks] ids and the host copies no logits.
++    //       The gate is the shortlist's config list (a confidence head, a d2t scatter, an LoRA fold, no rnn head,
++    //       a bias width past the vocabulary: those need the logits, and the old path runs; the shortlist's ids
++    //       win when both are asked). The vLLM-XPU Inkling port's greedy _block, with no shortlist
++    const bool    use_ids  = !use_short && g.cparams.dspark_ids && is_rnn && !has_conf && !model.d2t &&
++                             model.dspark_markov_w2_s == nullptr && w2->ne[1] == n_vocab && n_chain > i_draft_beg;
+     // 0243: the probe (llama_set_dspark_probe): every step's full-chain pick on the same state, [steps, n_blocks]
+     const bool    probe    = use_short && g.cparams.dspark_probe;
+     ggml_tensor * full_all = nullptr;
+@@ -603,14 +612,24 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model &
+ 
+         // position i of every block: strided view [n_vocab, n_blocks]
+         ggml_tensor * base_i = ggml_view_2d(ctx0, base, n_vocab, n_blocks, base_stride, i*base->nb[1]);
+-        ggml_tensor * col    = ggml_add(ctx0, base_i, bias);
+-        if (softcap > 0.0f) {
+-            col = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, col, 1.0f/softcap)), softcap);
+-        }
++        // the ids path's step pick [n_blocks] I32, or the logits path's column [n_vocab, n_blocks]
++        ggml_tensor * am = nullptr;
++        ggml_tensor * col = nullptr;
++        if (use_ids) {
++            // 0236: the step's ARGMAX, the same node the chain conditions on; no logits column is built
++            am = dspark_ids_step(ctx0, base_i, bias, softcap);
++            ggml_tensor * step = ggml_reshape_2d(ctx0, am, 1, n_blocks);
++            ids_all = ids_all ? ggml_concat(ctx0, ids_all, step, 0) : step;                                     // [steps, n_blocks]
++        } else {
++            col = ggml_add(ctx0, base_i, bias);
++            if (softcap > 0.0f) {
++                col = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, col, 1.0f/softcap)), softcap);
++            }
+ 
+-        cat = cat ? ggml_concat(ctx0, cat, col, 1) : col;
++            cat = cat ? ggml_concat(ctx0, cat, col, 1) : col;
++        }
+ 
+-        if (has_conf) {
++        if (has_conf) {   // never in the ids path: its gate excludes a confidence head
+             // confidence head input: predicts per-position acceptance
+             ggml_tensor * conf_inp   = res->t_embd; // [n_embd, n_tok]
+             // conf(i) = sigmoid(conf_proj . [conf_inp(i); markov_w1[prev(i)]] + b)  -- [1, n_blocks]
+@@ -627,10 +646,21 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model &
+         }
+ 
+         if (i + 1 < n_chain) {
+-            prev = ggml_argmax(ctx0, col);
++            prev = use_ids ? am : ggml_argmax(ctx0, col);
+         }
+     }
+ 
++    if (use_ids) {
++        // 0236: the drafted ids are the graph's output, [steps, n_blocks]; no logits (the block's rows ask for none,
++        // the host reads ids) — the rows past the chain are not drafts and the ids path ends here
++        res->t_dspark_ids = ggml_cont(ctx0, ids_all);
++        ggml_set_name(res->t_dspark_ids, "dspark_ids");
++        ggml_set_output(res->t_dspark_ids);
++        ggml_build_forward_expand(g.gf, res->t_dspark_ids);
++        res->t_logits = nullptr;
++        return;
++    }
++
+     if (use_short) {
+         // 0241: the drafted ids are the graph's output; no logits (the block's rows ask for none)
+         res->t_dspark_ids = ggml_cont(ctx0, ids_all);
+diff --git a/tests/test-dspark-shortlist.cpp b/tests/test-dspark-shortlist.cpp
+index 7e8c76b..805db0e 100644
+--- a/tests/test-dspark-shortlist.cpp
++++ b/tests/test-dspark-shortlist.cpp
+@@ -13,6 +13,11 @@
+ //          argmax lies OUTSIDE the base top-256 (a low base value, a large correction): the probe's pick must be the
+ //          full chain's id, not the shortlist's, and must read "not inside"; in every other case the probe's pick
+ //          is the full chain's too
++//   full    0236 (llama-dspark-ids.h, as dflash.cpp's use_ids branch builds it): the full chain's ids [steps, n_blocks]
++//          equal the host's pick on the same logits (the full path's columns, dspark_pick's rule: the last maximum)
++//   ftie    0236: an exact tie at the maximum picks the HIGHEST id, in the graph and in the host's rule (red 11)
++//   foov    0236: an out-of-vocabulary id is refused exactly as dspark_ids_take refuses it, and the graph's ids are
++//          always inside [0, V)
+ // DSPARK_SHORTLIST_RED=1: the red pick: the candidates in descending id order (the ordered top-k reversed: an order
+ // that is not the ids') and the position from ARGMAX taken as it is: the last maximum is then the LOWER tied id, so the
+ // tie case must fail, deterministically.
+@@ -23,6 +28,7 @@
+ #include "ggml-backend.h"
+ #include "ggml-cpu.h"
+ 
++#include "../src/llama-dspark-ids.h"
+ #include "../src/llama-dspark-probe.h"
+ 
+ #include <algorithm>
+@@ -115,6 +121,88 @@ static void check(const char * name, bool ok, const std::string & why) {
+     if (!ok) g_fail = 1;
+ }
+ 
++// 0236: the same line for the full chain's ids, so a FAIL names its case beside the shortlist's
++static void check_ids(const char * name, bool ok, const std::string & why) {
++    printf("DSPARKIDS %-6s %s%s%s\n", name, ok ? "PASS" : "FAIL", why.empty() ? "" : ": ", why.c_str());
++    if (!ok) g_fail = 1;
++}
++
++// the host's pick of one row, arcint src/exec/dspark_ring.h's dspark_pick inner rule: the HIGHEST id among equal
++// maxima (>=, the last maximum; red 11 takes the first)
++static int host_pick_row(const float * row, size_t vocab) {
++    size_t best = 0;
++    for (size_t v = 1; v < vocab; ++v) {
++        if (row[v] >= row[best]) best = v;
++    }
++    return static_cast<int>(best);
++}
++
++// arcint src/exec/dspark_ring.h's dspark_ids_take: the first min(n, n_take), none when any id is outside [0, vocab)
++// (the graph's ids path only refuses through this host rule: an out-of-vocabulary id is never drafted)
++static std::vector<int> host_take(const std::vector<int32_t> & ids, int n, int n_take, int vocab) {
++    std::vector<int> out;
++    if (n <= 0 || n_take <= 0) return out;
++    const int m = std::min(n, n_take);
++    for (int i = 0; i < m; ++i) {
++        if (ids[(size_t) i] < 0 || ids[(size_t) i] >= vocab) return {};
++        out.push_back(ids[(size_t) i]);
++    }
++    return out;
++}
++
++// 0236: one graph, the ids path and the logits path on the same base/bias (base/bias [V, block_drafts * n_blocks],
++// position-major as dflash's strided views read them): ids [steps, n_blocks] I32 out of dspark_ids_step, the columns
++// [V, steps * n_blocks] the logits path builds (the host rule's input)
++struct Full {
++    std::vector<int32_t> ids;   // [steps, n_blocks]: ggml's ne0 is steps, so element (s, b) is at b*steps + s
++    std::vector<float>   cols;  // the full path's columns [V, steps * n_blocks]
++};
++
++static bool run_full(ggml_backend_t be, int V, int n_blocks, int i_beg, int n_steps, const std::vector<float> & base,
++                     const std::vector<float> & bias, Full & out, std::string & err) {
++    const int    block_drafts = i_beg + n_steps;
++    ggml_init_params ip = { 64 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
++    ggml_context * cw = ggml_init(ip);
++    ggml_tensor * tb = ggml_new_tensor_2d(cw, GGML_TYPE_F32, V, block_drafts * n_blocks);
++    ggml_tensor * tq = ggml_new_tensor_2d(cw, GGML_TYPE_F32, V, block_drafts * n_blocks);
++    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(cw, be);
++    ggml_backend_tensor_set(tb, base.data(), 0, ggml_nbytes(tb));
++    ggml_backend_tensor_set(tq, bias.data(), 0, ggml_nbytes(tq));
++    const size_t stride = (size_t) block_drafts * tb->nb[1];
++
++    ggml_context * cx = ggml_init(ip);
++    ggml_tensor * ids = nullptr, * cat = nullptr;
++    for (int i = i_beg; i < block_drafts; ++i) {
++        ggml_tensor * base_i = ggml_view_2d(cx, tb, V, n_blocks, stride, (size_t) i * tb->nb[1]);
++        ggml_tensor * bias_i = ggml_view_2d(cx, tq, V, n_blocks, stride, (size_t) i * tq->nb[1]);
++        // 0236: the ids path's step, then its row for the block's concat (dflash's use_ids branch)
++        ggml_tensor * am   = dspark_ids_step(cx, base_i, bias_i, CAP);
++        ggml_tensor * step = ggml_reshape_2d(cx, am, 1, n_blocks);
++        ids = ids ? ggml_concat(cx, ids, step, 0) : step;
++        // the logits path's column as the full path builds it: base_i + bias_i, softcapped
++        ggml_tensor * col = ggml_add(cx, base_i, bias_i);
++        col = ggml_scale(cx, ggml_tanh(cx, ggml_scale(cx, col, 1.0f / CAP)), CAP);
++        cat = cat ? ggml_concat(cx, cat, col, 1) : col;
++    }
++    ggml_set_output(ids);
++    ggml_set_output(cat);
++    ggml_cgraph * gf = ggml_new_graph_custom(cx, 256, false);
++    ggml_build_forward_expand(gf, ids);
++    ggml_build_forward_expand(gf, cat);
++    ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(be));
++    const bool alloc_ok = ggml_gallocr_alloc_graph(ga, gf);
++    const bool ran = alloc_ok && ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS;
++    if (!ran) err = "the graph did not run";
++    if (ran) {
++        out.ids.resize((size_t) n_steps * n_blocks);
++        out.cols.resize((size_t) V * n_steps * n_blocks);
++        ggml_backend_tensor_get(ids, out.ids.data(), 0, ggml_nbytes(ids));
++        ggml_backend_tensor_get(cat, out.cols.data(), 0, ggml_nbytes(cat));
++    }
++    ggml_gallocr_free(ga); ggml_free(cx); ggml_backend_buffer_free(buf); ggml_free(cw);
++    return ran;
++}
++
+ // 0243: the probe's pick is the full chain's, row for row
+ static std::string probe_vs_full(const Run & r) {
+     std::string why;
+@@ -187,6 +275,65 @@ int main(int argc, char ** argv) {
+         }
+         check("probe", ok, why);
+     }
++    // full (0236): the full chain's ids, the graph's ARGMAX a drafted step, against the host's pick on the same
++    // logits (the full path's columns: base + bias, softcapped), and the step cut's truncation through the take rule
++    V = 1000;
++    printf("DSPARKIDS backend %s\n", ggml_backend_name(be));
++    {
++        const int nb = 3, steps = 3, ib = 1, bd = ib + steps;   // an Inkling block: the anchor's row 0, three drafts
++        std::vector<float> bb((size_t) V * bd * nb), bq((size_t) V * bd * nb);
++        for (auto & v : bb) v = nd(rng) * 3.0f;
++        for (auto & v : bq) v = nd(rng) * 0.5f;
++        Full f; std::string err;
++        bool ok = run_full(be, V, nb, ib, steps, bb, bq, f, err);
++        std::string why = err;
++        if (ok && f.ids.size() != (size_t) steps * nb) { ok = false; why += " ids " + std::to_string(f.ids.size()); }
++        for (int s = 0; ok && s < steps; ++s) for (int b = 0; b < nb; ++b) {
++            const int32_t g = f.ids[(size_t) b * steps + s];   // the accessor's order: dspark_ids[b*steps + s]
++            const int     h = host_pick_row(f.cols.data() + (size_t) (s * nb + b) * V, V);
++            if (g < 0 || g >= V) { ok = false; why += " s " + std::to_string(s) + " b " + std::to_string(b) + ": id " + std::to_string(g) + " outside [0, V)"; }
++            else if (g != h) { ok = false; why += " s " + std::to_string(s) + " b " + std::to_string(b) + ": graph " + std::to_string(g) + " host " + std::to_string(h); }
++        }
++        // the cut: one block's ids are the chain's steps (an anchor's row is not one), the take rule truncates them
++        std::vector<int32_t> b0;   // block 0's ids are the contiguous first steps in the tensor
++        for (int s = 0; s < steps; ++s) b0.push_back(f.ids[(size_t) s]);
++        if (ok && host_take(b0, steps, 3, V) != std::vector<int>(b0.begin(), b0.end())) { ok = false; why += " the take rule dropped a step"; }
++        if (ok && host_take(b0, steps, 2, V) != std::vector<int>(b0.begin(), b0.begin() + 2)) { ok = false; why += " n_take 2"; }
++        check_ids("full", ok, why);
++    }
++    // ftie (0236): two equal maxima on every drafted row (bias 0, the softcap on: equal in, equal out): the HIGHEST
++    // id must win, in the graph and in the host's rule — red 11 (the first maximum) fails this case deterministically
++    {
++        const int nb = 3, steps = 3, ib = 1, bd = ib + steps;
++        std::vector<float> bb((size_t) V * bd * nb, 0.0f), bq((size_t) V * bd * nb, 0.0f);
++        const int lo = 7, hi = 300;
++        for (int i = ib; i < bd; ++i) for (int b = 0; b < nb; ++b) {
++            const size_t c = (size_t) (b * bd + i) * V;   // dflash's strided view reads column b*block_drafts + i
++            bb[c + lo] = 50.0f; bb[c + hi] = 50.0f;
++        }
++        Full f; std::string err;
++        bool ok = run_full(be, V, nb, ib, steps, bb, bq, f, err);
++        std::string why = err;
++        for (int s = 0; ok && s < steps; ++s) for (int b = 0; b < nb; ++b) {
++            const int32_t g = f.ids[(size_t) b * steps + s];
++            const int     h = host_pick_row(f.cols.data() + (size_t) (s * nb + b) * V, V);
++            if (g != hi || h != hi) {
++                ok = false;
++                why += " s " + std::to_string(s) + " b " + std::to_string(b) + ": graph " + std::to_string(g) +
++                       " host " + std::to_string(h) + " (tie at " + std::to_string(lo) + "/" + std::to_string(hi) + ")";
++            }
++        }
++        check_ids("ftie", ok, why);
++    }
++    // foov (0236): an out-of-vocabulary id is refused exactly as dspark_ids_take refuses it (nothing drafted); the
++    // full case above asserts the graph's ids are always inside [0, V), so the rule only guards a broken graph
++    {
++        const std::vector<int32_t> good = { 3, 0, 5 }, bad = { 3, V, 5 }, neg = { 3, -1, 5 };
++        const bool ok = host_take(good, 3, 3, V) == std::vector<int>{ 3, 0, 5 } &&
++                        host_take(good, 3, 2, V) == std::vector<int>{ 3, 0 } &&
++                        host_take(bad, 3, 3, V).empty() && host_take(neg, 3, 3, V).empty();
++        check_ids("foov", ok, ok ? "" : " the take rule did not refuse an id outside [0, V)");
++    }
+     // tie: K = V (1,000-wide rows); corrections zero, two equal base maxima: the higher id must win (id 7 in lane 7,
+     // id 300 in lane 44 of the next round of a 256-lane scan)
+     V = 1000;

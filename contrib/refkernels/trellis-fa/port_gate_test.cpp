@@ -216,6 +216,8 @@ int main(int argc, char ** argv) {
                 { call_t m = c; m.k.view_offs = 4;                    expect(file, l.no, "  K view offset 4", m, true, ""); }
                 { call_t m = c; m.k.view_offs = 136;                  expect(file, l.no, "  K view one head in", m, true, ""); }
                 { call_t m = c; m.k.view_offs = 1088 * 512;           expect(file, l.no, "  K view 512 rows in", m, true, ""); }
+                { call_t m = c; m.table.view_offs = 2;  expect(file, l.no, "  table view offset 2", m, false, "bias-table-layout"); }
+                { call_t m = c; m.table.view_offs = 4;  expect(file, l.no, "  table view offset 4", m, true,  ""); }
                 { call_t m = c; m.k.nb[2] = 138;                      expect(file, l.no, "  K head stride 138", m, false, "layout-k"); }
                 { call_t m = c; m.v.nb[2] = 134;                      expect(file, l.no, "  V head stride 134", m, false, "layout-v"); }
                 { call_t m = c; m.k.nb[1] = 1080;                     expect(file, l.no, "  K row pitch 1080", m, false, "layout-k"); }

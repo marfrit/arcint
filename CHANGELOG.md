@@ -18,6 +18,262 @@ plugin patch series, its patch level part of the package version (`+p1` …
 was retired in 0.8.0. Citations "DESIGN §x" in the entries before 0.8.0
 point into `DESIGN.md` at the tag `openvino-history` (`docs/history.md`).
 
+## 1.8.4 — 2026-11-29
+
+Inkling 2 Mini's own speculative drafter, DSpark, behind `--llama-dflash-gguf` (opt-in; patches 0214-0218,
+0240-0243b, 0245, 0246), and a decode flash-attention kernel for the dense 27B hybrid's verify rows at q8_0 K /
+q4_0 V (opt-in, `GGML_OPENCL_FA_DEC27=1`, patch 0227). Around them a batch of small corrections from the series'
+review: writes into a split q8_0 / q4_0 tensor (0230, 0231), checks that tested nothing and said OK (0229, 0250),
+and refusals that are now named or narrowed (0228, 0232, 0233). The series is 196 patches (174 in 1.8.3). The
+defaults of the opt-in switches are unchanged; the units are the operator's.
+
+**Power, for every number from here on.** From 1.8.4 on the cards are measured uncapped (a 1 kW supply, the cards
+at their default power limits); earlier releases were measured at 165 W (Arc Pro B60) / 220 W (Arc Pro B70). The
+DSpark and 0227 speed numbers in the entries below were measured at 165 W and say so line by line (the release
+evidence block is uncapped); the KL rows of the
+loop controller and of `GGML_OPENCL_Q8_2D` below are uncapped and say so too. A number of one kind is not
+compared with a number of the other.
+
+**Release evidence (uncapped).** `measured-here`, 2026-11-29: the release candidate (`development` df481c9c, the
+release code) against the installed 1.8.3 package, in alternating pairs; a 1 kW supply, the cards at their default
+power limits (Arc Pro B60 200 W, Arc Pro B70 275 W). SE: the standard error of the paired difference, in t/s.
+- **Inkling 2 Mini** (Arc Pro B60), the unit's flags with `GGML_OPENCL_Q8_2D=2`, 6 pairs a depth, at depth 0 and
+  32,768 only (77k was not measured on the release candidate):
+  - the gate, DSpark off against 1.8.3: decode at depth 0 42.12 against 42.06 t/s (+0.2 %, SE 0.005), at 32k 31.28
+    against 31.29 (level, SE 0.009); prefill at 32k 1,105.4 against 1,086.2 t/s (+1.8 %, SE 0.29);
+  - data, DSpark on (width 3, the F32 drafter, shortlist 512) against DSpark off: decode 53.84 against 42.12 t/s,
+    +27.8 % at depth 0 (SE 1.43), and 38.08 against 31.28, +21.7 % at 32k (SE 0.99); prefill at 32k -5.1 % (SE 0.32), which is -3.4 % against 1.8.3. DSpark on
+    is slower on the prompt pass;
+  - the answers 15 of 15 right (the capital and the needle);
+  - DOWNGRADE keys: on the DSpark arm the one known key, `MUL_MAT bf16 k=2304 cols=5-15 generic`: the drafter's
+    injection product at 9-15 rows, about 2.34 ms once a prompt, not the propose path (a 1.8.5 item). No other
+    key, none new.
+- **The dense 27B** (Arc Pro B60), the release candidate with `GGML_OPENCL_FA_DEC27=1` against 1.8.3, greedy, 6
+  pairs a depth: decode at depth 0 42.20 against 42.18 t/s (level, SE 0.057), at 32k 36.94 against 31.28 (+18.1 %,
+  SE 0.514). 0227 engaged at 32k (its `TAKEN` line, min_kv 8192). The answers right; 0 new DOWNGRADE keys. This is
+  0227 on the full 1.8.4 series.
+- **Flash-Next** (Arc Pro B70), the release candidate against 1.8.3, one pair at depth 0 (data, no SE): 41.70
+  against 41.21 t/s (+1.19 %); the capital right; 0 new DOWNGRADE keys.
+- **A fresh container** (Debian trixie; the release candidate's .deb installed with apt from the file, the
+  dependencies resolved, no unresolved library), on the Arc Pro B60 with the Inkling unit's flags and DSpark: at the unit's `--n-ctx 262144` the spill guard
+  refused the start (24,500 of the card's 24,480 MiB; see the runtime limit below), at `--n-ctx 260608` it loads, the capital is right, and a tool call with a tab in its string argument comes back
+  correct.
+
+**Read first — what changes with no switch set:**
+- **A write into a q8_0 / q4_0 tensor on OpenCL** (`ggml_backend_tensor_set`; 0230, 0231). A partial write that
+  would go to the split conversion (into a weights tensor, for one) is refused with a WARN, once a process and
+  type; it used to convert the whole tensor from the caller's shorter data (a read past the caller's buffer). A
+  range, a view or a second whole write into an already split non-weights tensor is now written into its two
+  planes (whole blocks; a range that is not whole blocks is refused); 1.8.3 dropped it with a WARN, and a second
+  whole write read the split layout as a plain one. No served path made either write (code reading); a tool built
+  on this tree's ggml that did sees the change.
+- **`test-backend-ops` and three device tests have new exit codes** (0229, 0250). `test-backend-ops` exits 1 where
+  it printed OK and exited 0 having tested nothing: a `-b` that names no device (it now lists the devices; the
+  OpenCL device is `GPUOpenCL`), or a backend on which the filter matched no case. With no `-b` and nothing but
+  the CPU reference it prints `SKIP: no device to test besides the CPU reference` and exits 77. A backend that
+  reports every matching case as not supported still passes. `test-dspark-shortlist gpu`,
+  `test-opencl-argmax-sched` and `test-opencl-kv-view-write` (its default device) print `SKIP: no OpenCL device`
+  and exit 77 where they exited 2 / 2 / 1; a device named explicitly and absent still fails. A script that reads
+  those codes reads them differently now.
+- **OpenCL takes any F32 ARGMAX node** (0240, exact: ggml's CPU tie rule; no graph arcint serves had one before
+  DSpark; `GGML_OPENCL_ARGMAX=0` leaves it to the CPU). `/props` carries `dflash.kind` (`"dflash2"` on a DFlash2
+  unit), and the speculative path takes one more lock a request.
+- **Refusals that only narrow**: a `GGML_OPENCL_GDN_INTEL=r_tg,r_pp,nsg,tc` override whose second local chunk
+  would start off a 16-byte boundary falls back to the defaults with the existing warning (0228; the default
+  shapes are unchanged), and the FA port's gate refuses a bias table that is a view at an offset not a multiple
+  of 4 (0232).
+- **With a switch already set, no new one**: under `GGML_OPENCL_KQ_MM_ID_I8` (`1` or `2`) a MUL_MAT_ID of GEMM
+  size that the int8 route turns away prints one `DOWNGRADE src=opencl op=MUL_MAT_ID type=… path=… reason=…` line
+  a key (type, reason), and `/props` gains that downgrade key; it fell to the fp16 path without a word (0233). A
+  short batch (every decode step and every verify) is the matvec's designed route: no line, no key. A unit that
+  gates on the downgrade count sees a new key where a batch was already turned away; on the landing card windows
+  the Inkling unit's configuration printed none (below).
+- **New with DSpark, and not the reference's value**: a DSpark drafter without `--llama-dflash-shortlist` runs
+  the shortlist at K = 512 (the reference's coding profile serves 256); `--llama-dflash-shortlist 0` is the full
+  chain. A DFlash2 drafter is unchanged (off, and a given nonzero K refused).
+
+**Measured and closed since 1.8.3:**
+- **The loop controller's KL at the 8:4 target** (1.8.3's "owed", twice: 0221 and 0226). Inkling 2 Mini at q8_0 K
+  / q4_0 V on the Arc Pro B60, uncapped, mean KL and top-1 agreement against the CPU base,
+  `GGML_OPENCL_LOOP_CONTROL=f32` minus off (`measured-here`): at 2k +0.000049 nats / -0.08 pt on 1,024-row
+  batches (0221's one-launch kernel) and -0.000021 nats / +0.05 pt on 8-row batches (0226's pair); at 32k
+  +0.000197 nats / -0.03 pt and +0.000011 nats / +0.11 pt. Far inside the answer-level bar (+0.03 nats, 1 point).
+- **`GGML_OPENCL_Q8_2D=2` (0220's int8 arm) stays opt-in; its price next to the switch.** In the code the switch
+  stays off unset, `1` the fp16 arm, `2` the int8 arm. `=2` against `=1`, Inkling 2 Mini at q8_0 K / q4_0 V on
+  the Arc Pro B60, uncapped, mean KL and top-1 agreement against the CPU base (`measured-here`): at 2k -0.000134
+  nats / -0.05 pt, at 32k +0.000171 nats / +0.15 pt. What it buys is +2.0 % on the 4,096-token prompt pass,
+  1,255.3 against 1,230.1 t/s: that pair is 1.8.3's measurement at 165 W (the 0220 entry below), not measured
+  again. `=2` is now the Inkling unit's setting: the operator's decision, taken after its agent check passed.
+  That is the unit's environment (the operator's), not the code's default. The same row is in `docs/switches.md`.
+- **The depth-mix check's red band, closed.** 1.8.3's test requires the norm-weight red to land in a fixed NMSE
+  band. On the card the per-row NMSE is 1.649, the CPU model's own value, with 36 of 36 rows in the band
+  (`measured-here`, Arc Pro B60); the 0.622 read earlier was `test-backend-ops`' own NMSE, a different quantity,
+  not a second result.
+- **The three coder cells** (`coder-equivalence`, `coder-concurrency`, `coder-served`) stay in
+  `tests/acceptance/run.py --all` and were not run for this release, as for 1.8.3: the coder role is retired.
+- **`GGML_OPENCL_LOOP_CONTROL=f32` on an Arc Pro B70, from GitHub issue #8**
+  (<https://github.com/marfrit/arcint/issues/8#issuecomment-7234727921>, the reporter's comment of 2026-11-28; the reporter's own
+  measurement, not `measured-here`; Inkling 2 Mini, the card's default power limit): decode +22 % at depth 0
+  (37.07 -> 45.25 t/s), +18 % at 4,096 and +23 % at 32k. Next to it ours on the Arc Pro B60 at 165 W in 1.8.3:
+  +9.3 % at depth 0 (39.24 -> 42.90 t/s) and +6.6 % at 32k. It is the first B70 measurement of a 1.8.3 switch on
+  record here.
+
+**Known limits new in 1.8.4** (the README's list carries them):
+- The compute runtime (the operator's wording): "With Intel compute runtime 26.35 the driver holds about 341 MiB
+  more device memory than with 26.27. For Inkling 2 Mini with DSpark on a 24 GiB card, use --n-ctx 260608, or
+  runtime 26.27; the spill guard refuses and names the size."
+- DSpark's injection product at 9-15 rows runs on the generic kernel (the DOWNGRADE key `MUL_MAT bf16 k=2304
+  cols=5-15 generic`, about 2.34 ms once a prompt; not the propose path): a 1.8.5 item.
+- DSpark with several lanes and no `--lane-ctx`: a draft decode split into ubatches returns the last ubatch's
+  ids only, so a lane can lose a block's ids and draft nothing that step, without a line. One lane and named lanes
+  are not affected; the answers stay right (every draft is verified).
+- DSpark is measured on the Arc Pro B60 with Inkling 2 Mini only; the KL gate against the CPU base and width 5
+  against 7 are owed; 0243b's ids equal to the logits path's on a card and its speed are owed; the driver's
+  fallback for a drafter the shortlist does not serve has not run (its rules are unit-tested; no test and no card
+  run has such a drafter).
+- 0227 is measured on the Arc Pro B60 only, on the dense 27B hybrid at q8_0 K / q4_0 V only; micro-batch 1 is not
+  measured.
+- 0231: the IQ4_NL split set keeps the stale-entry exposure that 0231 removes for the q8_0 / q4_0 sets (found in
+  its review, `code`); a follow-up.
+
+- **A decode flash-attention kernel that reads a q8_0 K and a q4_0 V in place, for the dense 27B hybrid's verify
+  rows** (patch 0227, opt-in: `GGML_OPENCL_FA_DEC27=1`; unset, nothing changes). The agent's turns sit at a median
+  depth of ~77k tokens, where `flash_attn_gqa_dpas` and its merge are 40.4 % of a 6-row verify graph (55.2 % at
+  131k; the Arc Pro B60 capped at 165 W, `measured-here`): it converts K and V to f16 a tile into local memory and
+  runs one work-group a core.
+  The new kernel takes the FA port's read forms to 4 to 8-row calls at head size 256: raw cache bytes by 2D block
+  reads, integer to f16, the block scale in f32, no local memory and no barrier, Q as f16 through the DPAS as today
+  (the same class; nothing quantized to int8). The keys are split across one wave of the card's threads (32 splits
+  at 6 rows on the B60) and a merge joins the states. It takes the calls the model emits with 4 to 8 rows only, not
+  the 8-row blocks of a longer call. The switch selects one kernel: in its P V phase the scale is normalised a
+  (32-key block, q4_0 block) by a power of two.
+  **On the card** (`measured-here`, the Arc Pro B60 capped at 165 W, the op cases and the kernels' own launch times):
+  the FA family's
+  launch time a 6-row call 1,186 us against today's 2,811 at 77,297 keys (-57.8 %) and 2,048 against 4,693 at 131,072
+  (-56.4 %); 29 of 29 cases within the bound against the CPU (1e-5, 2e-5 from 16,384 keys; worst 5.2e-6), the seven
+  red builds failing. Two other forms of the P V phase were built and measured and left out: `f16(p 8 d)` without the
+  normalisation was the fastest (976 / 1,672 us) and wrong on a V block of very small values (4.9e-3 on the V-floor
+  case), P V in f32 without the DPAS was right and slower (1,793 / 3,137 us). The first build was also wrong at odd
+  key counts (7.0e-4 at 1,013 keys; today's kernels 2.9e-6): its mask block read 2 bytes past a 4-byte boundary gave
+  the odd lanes the wrong cells; such a run is now read a key at a time (the served key counts are multiples of 256
+  and never took that path), and the first build's read is kept as a red build.
+  Served on that card: 3 rotated rounds against the base series gave decode means of -2.4 % at depth 0, +3.4 % at
+  32k, +29.5 % at 77k and +32.4 % at 131k; a greedy pair (temperature 0, 6 pairs a depth) proved 77k (25.81 -> 30.05
+  t/s) and 131k (15.41 -> 22.94 t/s) and read depth 0 level. The arm is taken from 8,192 keys on: fa_dec27 has a fixed
+  cost of ~153 us a call against ~50 us for flash_attn_gqa_dpas, independent of the keys; below 8192 keys the dispatch
+  keeps today's kernel. `GGML_OPENCL_FA_DEC27=2` forces
+  the arm at every key count (the tests, the red builds). The threshold's card check passed (8,191 keys on today's
+  kernels, 8,192
+  on the arm, 8,191 forced on the arm), and so did the 77k on-against-off detector (identity run -0.000000 nats / 100
+  %, the one-ulp control 0.000137 / 99.751 %, the arm 0.000136 = 0.99 times the control / 99.774 %); the device-free
+  checks
+  pass on the recipe host, their reds failing as they must.
+  The KL gate against the CPU base (the bar: +0.03 nats and 1 point against the off arm): at 2k 0.001817 / 99.039 %
+  -> 0.001803 / 99.055 %, at 32k 0.001764 / 99.029 % -> 0.001769 / 99.097 %. Offline (ocloc, bmg-g21 and bmg-g31) the
+  main kernel spills 3,648 bytes of scratch at 256 registers, without a recompile; the launch times above are with
+  that. Not measured: any card but the Arc Pro B60, any model but the dense 27B hybrid at these cache types. The units
+  are unchanged.
+
+- **Inkling 2 Mini's DSpark drafter, opt-in** (`--llama-dflash-gguf` with a drafter converted by
+  `tools/inkling2_dspark_to_gguf.py`; patches 0214-0218, 0240-0243b, 0245 and 0246, `src/exec/llama_dspark.cpp`;
+  without the flag nothing changes). The target's four taps feed the drafter after every decode; a draft is one decode
+  of the trained 8-row block with the Markov chain over the first `--llama-dflash N` rows (1-7, default 7, the
+  vLLM-XPU reference's); the target verifies 1 + N rows (0226's loop controller covers 2-8) and rolls back through its
+  recurrent snapshots (0217). Lossless: greedy drafts, every verified row drawn with the request's own sampler (the
+  argument and the deviations from the reference in the patch README, "0218 and the arcint DSpark driver"). The load
+  refuses a target that is not Inkling 2; a drafter state that does not come back with a checkpoint is warned and
+  counted ("dflash lane failures" on the decode line). `--llama-dflash-kv` sets the drafter context's K/V (f16 as
+  trained, q8_0, q8_0:q4_0); `/props` `dflash.kind` names the driver (`"dflash2"` on a DFlash2 unit too). With no
+  DSpark flag set, three things change all the same (the release's whole list is above): OpenCL takes any F32 ARGMAX
+  node (0240, exact: ggml's CPU tie rule; no graph arcint serves has one today, the first upstream path it moves is
+  mtmd's mimo-audio; `GGML_OPENCL_ARGMAX=0` leaves it to the CPU), `/props` carries `dflash.kind`, and the speculative
+  path takes one more lock a request.
+  - **`--llama-dflash-shortlist K`** (patch 0241; 0-1024, 0 off; absent: 512 for a DSpark drafter, a DFlash2 drafter
+    stays off): the Markov chain over each draft row's K best base logits instead of the whole vocabulary, and the
+    drafter's graph returns the drafted ids instead of the block's logits. The reference's coding profile serves
+    K = 256; arcint defaults to 512 on its card measurement against DSpark off on the Arc Pro B60 at 165 W,
+    width 3 (K = 512 +27.9 % at 32k and +15.8 % at 77k; 52.68 against K = 256's 51.26 t/s at depth 0). A drafter the
+    shortlist does not serve falls back to the full chain with one log line when the flag is absent; a given K > 0
+    drafts nothing there and the warning names `--llama-dflash-shortlist 0`. Several lanes without `--lane-ctx`:
+    the ids come back for the last ubatch of a split draft decode only, so a lane can draft nothing in a step (the
+    known limit above). New op variant `ggml_top_k_ordered` (ties at the cut to
+    the higher index, ascending output; CPU and OpenCL). Before it, 37.7 of the 42.1 ms device propose (width 7,
+    depth 0) was the vocabulary-wide chain.
+  - **OpenCL ARGMAX** (patches 0240, 0242; on once applied, `GGML_OPENCL_ARGMAX=0` leaves it to the CPU): one
+    work-group a row, ggml's CPU tie rule (the last maximum); the driver's host pick takes the same rule. With the
+    converter's F32 `markov_w1` (now its default, `--markov-w1`; exact, 204,859,392 B), which OpenCL's GET_ROWS takes,
+    the Markov chain has no CPU island left (before: 8 CPU splits a block graph). A drafter converted before needs
+    `--markov-w1 f32`.
+  - **`--llama-dflash-shortlist-probe FILE`** (patch 0243, a measurement aid, off by default): a JSON line a verified
+    draft, with the full chain's pick at each position on the same state and whether it was among the K candidates;
+    `tools/dspark_probe_read.py` predicts the shortlist's accept loss from it and reads it against the measured loss
+    (a pre-registered rule it prints). It puts the full chain's cost back into
+    every propose: never a timing run.
+  - **The full chain returns ids too** (patch 0243b; `--llama-dflash-shortlist 0`): the drafts are an in-graph
+    ARGMAX instead of the host's pick over the block's logits (8 rows of the vocabulary copied a propose before).
+    On the card (`measured-here`, the Arc Pro B60, six greedy prompts at 128 and 512 tokens against shortlist 512):
+    the ids path reached with no fallback warning, its accept (the 512-token battery) 47.7-82.2 % a prompt against the shortlist's
+    48.1-75.0 %. Owed: accepted / rejected counts equal to the logits path's, and any speed gain.
+  - **The shortlist gathers each step's fold rows** (patch 0246): one GET_ROWS a step for the fold and one for the
+    bias in place of one gather for the block and a copy of every step's strided slice. The arithmetic is unchanged,
+    the served shortlist graph's gather shape changes (for one lane too). On the landing card windows
+    (`measured-here`, the Arc Pro B60, six greedy prompts at 512 tokens): the accepted / rejected counts with the
+    flag given as 512 and with the flag absent both equal the series before the patch exactly (36/12, 99/45,
+    108/84, 117/126, 32/22, 134/142), the two arms equal in every field; with `--llama-dflash-shortlist 0` they
+    equal 0243b's full-chain counts exactly.
+  - Patch 0245: the ordered top-k launch no longer loads the argsort program it never binds (one program build
+    less a process; no behaviour change).
+  - **Runs** (the Arc Pro B60 capped at 165 W, Inkling 2 Mini IQ4_NL at q8_0:q4_0 K/V, width 3, the F32 `markov_w1`,
+    the unit's sampler, 768-token code continuations; `measured-here`):
+    - against DSpark off, paired (10 pairs a depth), K = 256: +16.9 % t/s at depth 0 (42.03 -> 49.12), +21.4 % at
+      32,768 (31.30 -> 38.02), +13.6 % at 77,000 (27.74 -> 31.51), each more than 2 SE;
+    - the same comparison uncapped (2026-11-29, the release candidate, K = 512, 6 pairs a depth; the release
+      evidence above): +27.8 % at depth 0 and +21.7 % at 32,768; 77,000 was not measured uncapped;
+    - the shortlist's accept price at depth 0 against width 3 without it: 48.6 % against 55.7 % (-7.1 points, SE_d
+      3.9); the probe predicts 4.9 points from the positions outside the top 256, with no divergence inside it (so
+      no gather defect); the rest of the gap is open, most likely the estimate of the accepts after a hit. The
+      reference's own width-3 accept with its shortlist is 50.2 % (its notes, `paper`);
+    - K at depth 0: 128 / 256 / 512 accept 48.7 / 49.6 / 51.6 %, 48.6 / 51.3 / 52.7 t/s;
+    - an earlier run: width 3 with K = 256 against width 3 without the shortlist, 49.2 against 37.2 t/s (+32.5 %);
+      accept a round 32.6-37.5 % at width 7, 49.4-55.7 % at width 3 without the shortlist;
+    - the capital right in every arm. Owed: the KL gate against the CPU base, width 5 against 7.
+  - The F32 `markov_w1` (204,859,392 B, 195 MiB) lives in VRAM. Not measured: any card but the Arc Pro B60, any target
+    but Inkling 2 Mini. The units are unchanged.
+
+- **llama.cpp patches 0230 / 0231: writes into a q8_0 / q4_0 tensor on OpenCL** (no switch; the first "read first"
+  item). 0230 routes a write through a pure function (`ggml-opencl-soa-route.h`) and refuses a partial write that
+  would go to the split conversion; 0231 writes a whole-block range, a view or a repeated whole write into an
+  already split non-weights base's scales and quants (two blocking writes on the one in-order queue), and
+  `init_tensor` erases a re-initialised base from both split sets. A weights buffer's view or partial write of a
+  split base stays refused; `REFUSE_ALIGN` for a range that is not whole blocks. CPU tables: 8 of 8 and 27 of 27,
+  the red builds 4 of 8 and 13 of 27. On the card (`measured-here`, the Arc Pro B60 at 165 W, the series' build):
+  `test-opencl-kv-view-write` 88 of 88; `swa_ckpt_probe --exact` at q8_0 K / q4_0 V 0 differing bytes; a KV-stream
+  run with its needle found; the full op suite 14,127 of 14,284, the failing set the 157 known; Inkling 2 Mini,
+  the dense 27B and Inkling with DSpark (and Flash-Next on the Arc Pro B70) load and answer right with no refusal
+  line (`contrib/llama.cpp/README.md`, 0230, 0231).
+- **llama.cpp patches 0229 / 0250: a check that tested nothing fails, one with no device says SKIP and exits 77**
+  (no switch; the second "read first" item). Five commands in the patch READMEs said `-b OpenCL`, which names no
+  device and so passed with nothing run; they say `-b GPUOpenCL` now (`contrib/llama.cpp/README.md`, 0229, 0250).
+- **llama.cpp patch 0233: the int8 expert GEMM's refusal is named** (under `GGML_OPENCL_KQ_MM_ID_I8`; the dispatch
+  is unchanged). The rule is a pure function with 27 unit rows; `path=` names what runs in the arm's place
+  (`matvec`, `i8-sg8`, `id2`, `tile`), `reason=` one of `no-gemm`, `sg8`, `no-kernels`, `type`, `fmt-list`,
+  `fmt-kernel`, `shape-ne00`, `shape-ne01`. On the landing card windows (`measured-here`, the Arc Pro B60, Inkling
+  2 Mini with the unit's switches, served): 0 `MUL_MAT_ID` DOWNGRADE lines over the batteries, the 64-pair int8
+  route TAKEN for iq4_nl and q8_0. Flash-Next's unit does not set the switch; its served log on the same build has
+  no `MUL_MAT_ID` DOWNGRADE line (`measured-here`; `contrib/llama.cpp/README.md`, 0233).
+- **llama.cpp patches 0228, 0232, 0234**: the Intel GDN kernel's shape check with the 16-byte term for its second
+  local chunk (0228; an override only, the default shapes aligned and unchanged); the FA port gate's view-offset
+  rule for the bias table (0232; narrows eligibility only); the two FA kernels' comments state that rows past the
+  surface read zeros and are dropped (0234; comments only, the same programs).
+- **Source level only**: `LlamaToolGrammar` has no default dialect (a caller that forgot it built the Qwen call
+  grammar for any model) and `ChatDialect`'s constructor from `bool` is explicit; both proven by `static_assert`s
+  that fail on the old headers. No behaviour change.
+- **Tests only**: 0224's TAKEN-line cell covers 0223 / 0225's split state; the handler-level `InputError`
+  refusals are pinned (chat and Responses, the 400 bodies); `CHECK_EQ`'s copy rule has a witness; a stub build
+  compiles the 0209 case and names its skip.
+- Credits: 18 of the 20 commits since 1.8.3 (code, tests and one docs commit) were implemented by meseeks (a private
+  DeepSeek-V4.1-Flash quant, run locally), briefed and reviewed by Claude; the commits carry the line.
+
 ## 1.8.3 — 2026-11-27
 
 Inkling 2 Mini's release on 1.8.2: context checkpoints come back at q8_0 / q4_0 K/V on OpenCL (patch 0209 performs

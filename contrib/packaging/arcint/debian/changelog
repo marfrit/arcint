@@ -1,3 +1,34 @@
+arcint (1.8.4-1) trixie; urgency=medium
+
+  * NEW (opt-in): Inkling 2 Mini's DSpark drafter behind
+    --llama-dflash-gguf (a drafter converted by
+    tools/inkling2_dspark_to_gguf.py; patches 0214-0218, 0240-0243b, 0245,
+    0246): --llama-dflash N (1-7), --llama-dflash-kv,
+    --llama-dflash-shortlist K (absent: 512 for a DSpark drafter, 0 the
+    full chain), --llama-dflash-shortlist-probe FILE. Lossless by
+    verification. Several lanes need --lane-ctx (a lane can otherwise
+    draft nothing in a step).
+  * NEW (opt-in, default off): GGML_OPENCL_FA_DEC27=1, a decode
+    flash-attention kernel reading a q8_0 K / q4_0 V cache in place for
+    the dense 27B hybrid's 4 to 8-row verify, from 8,192 keys on (0227).
+  * CHANGE (no switch): OpenCL takes F32 ARGMAX nodes
+    (GGML_OPENCL_ARGMAX=0 leaves them to the CPU); /props carries
+    dflash.kind.
+  * FIX (no switch): a partial write into a q8_0 / q4_0 tensor on OpenCL
+    is refused instead of converting from short data (0230); a range or a
+    repeated whole write into an already split tensor goes into its
+    planes instead of being dropped (0231).
+  * CHANGE: test-backend-ops exits 1 when it tested nothing (a -b naming
+    no device, no case run) and 77 with only the CPU; three OpenCL device
+    tests exit 77 without a device (0229, 0250).
+  * CHANGE: under GGML_OPENCL_KQ_MM_ID_I8 a refused GEMM-size batch prints
+    a named DOWNGRADE line a key, counted in /props (0233).
+  * FIX: a GGML_OPENCL_GDN_INTEL override with a misaligned second local
+    chunk falls back to the defaults (0228); the FA port gate refuses an
+    unaligned bias-table view (0232).
+
+ -- Markus Fritsche <mfritsche@reauktion.de>  Sun, 29 Nov 2026 12:00:00 +0100
+
 arcint (1.8.3-1) trixie; urgency=medium
 
   * FIX: context checkpoints at q8_0 / q4_0 K/V for a sliding-window cache
