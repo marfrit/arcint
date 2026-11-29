@@ -13,6 +13,22 @@ depth mix's TAKEN line to WARN for that reason. The 1.8.3 items' lines, read fro
   0222 64-pair tile  "TAKEN src=opencl op=MUL_MAT_ID type=%s path=xt64"         WARN, call_once (two sites)
   0226 loop control, "loop_control: TAKEN opencl f32 small two-launch"          WARN, call_once (0226): the small pair
        <= 8 rows                                                                  of a decode step has a line of its own
+  0223 FA-port q8_0  "TAKEN src=opencl op=FLASH_ATTN port=fa_kern kv=q8_0 grf=256 qhoist=1 qf32=1
+                      skip=%d uniform=1 qtw=%d%s%s"                             WARN, call_once (0223): a line of
+                                                                                  its own a K/V type
+  0223 FA-port f16   "TAKEN src=opencl op=FLASH_ATTN port=fa_kern grf=%d qhoist=%d qf32=%d skip=%d
+                      uniform=%d qtw=%d%s%s"                                    WARN, call_once: the generic form the
+                                                                                  f16 arm keeps
+  0225 FA-port v4    "TAKEN src=opencl op=FLASH_ATTN port=fa_kern kv=q8_0:q4_0 grf=256 qhoist=1 qf32=1
+                      skip=%d uniform=1 qtw=%d%s%s"                             WARN, call_once (0225): the pair as K:V
+  0223/0225 split    "TAKEN src=opencl op=FLASH_ATTN port=fa_kern kv=%s split=%d n_q=%d n_kv=%d nwg=%d
+                      wave=%d blocks=%d"                                        WARN, call_once on taken_split[kvi],
+                                                                                  inside if (n_split > 1)
+
+0223/0225's split state is read out of the same source: the three per-type lines carry the suffix split_desc
+(" split=on max=%d force=%d minblk=%d wave=%d" or " split=off"); the split itself prints a reach line of its own,
+inside if (n_split > 1), guarded by taken_split[kvi] -- an element of a three-entry once_flag array, so each K/V
+type prints that line once.
 
 The cell asserts for each: its GGML_LOG_* macro is one route_llama_log shows outside -v, and every call site is
 inside a std::call_once on a static std::once_flag (an element of a static once_flag array for a line a mode). It
@@ -37,6 +53,10 @@ LINES = [
     ("0221", r"loop_control: TAKEN opencl %s one-launch rows_wg=%d n_wg=%d\n", 1, None),
     ("0222", r"TAKEN src=opencl op=MUL_MAT_ID type=%s path=xt64 tile=64 skip=1\n", 2, None),
     ("0226", r"loop_control: TAKEN opencl f32 small two-launch rows=%d gate_wg=%d out_tr=%d\n", 1, None),
+    ("0223", r"TAKEN src=opencl op=FLASH_ATTN port=fa_kern kv=q8_0 grf=256 qhoist=1 qf32=1 skip=%d uniform=1 qtw=%d%s%s\n", 1, None),
+    ("0223", r"TAKEN src=opencl op=FLASH_ATTN port=fa_kern grf=%d qhoist=%d qf32=%d skip=%d uniform=%d qtw=%d%s%s\n", 1, None),
+    ("0225", r"TAKEN src=opencl op=FLASH_ATTN port=fa_kern kv=q8_0:q4_0 grf=256 qhoist=1 qf32=1 skip=%d uniform=1 qtw=%d%s%s\n", 1, None),
+    ("0223/0225", r"TAKEN src=opencl op=FLASH_ATTN port=fa_kern kv=%s split=%d n_q=%d n_kv=%d nwg=%d wave=%d blocks=%d\n", 1, "kvi"),
 ]
 
 
@@ -97,6 +117,18 @@ class TakenLines183(unittest.TestCase):
                     head = self.cl[max(0, pos - 500):pos]
                     self.assertIsNotNone(_guard(index).search(head),
                                          "%s: %r is not printed inside a std::call_once on a static once_flag" % (patch, needle))
+
+    def test_split_state_is_built(self):
+        self.assertIn('" split=on max=%d force=%d minblk=%d wave=%d"', self.cl)
+        self.assertIn('" split=off"', self.cl)
+        self.assertRegex(self.cl, r"snprintf\(split_desc, sizeof split_desc, \" split=on")
+
+    def test_split_line_is_a_reach_line(self):
+        sites = _sites(self.cl, LINES[-1][1])
+        self.assertEqual(len(sites), 1)
+        pos, macro = sites[0]
+        self.assertIn("if (n_split > 1)", self.cl[max(0, pos - 400):pos])
+        self.assertIn(macro[len("GGML_LOG_"):], self.shown)
 
 
 if __name__ == "__main__":
