@@ -13744,3 +13744,52 @@ The saving is one program build a process (the first ordered launch), which no d
 **No test observes it**: a loader runs once a process, so no test line differs; counting the program builds is not
 something the backend exposes. The evidence is the compile and the recipe's 61 cases (195 patches applied, 194
 before 0245).
+
+## 0246-dspark-shortlist-per-step-gather.patch
+
+**Why** (`code`, multi-lane serving only): the 0241 shortlist gathers each step's fold rows and bias values once
+for every row of every block (`fold_k`, a `ggml_get_rows` of `[R, K, n_tok]`), and every step slices its
+`[K, n_blocks]` ids view, its `[R, K, n_blocks]` fold view and its `[K, n_blocks]` bias view out of those gathers
+through `contig()` - a `ggml_cont` whenever the view is strided. The lambda's own comment admits the condition:
+"a view that is already contiguous needs no copy (n_blocks = 1: every step's view is)". With one block there is
+indeed no copy; with `n_blocks > 1` every step carries one int copy of `[K, n_blocks]`, one float copy of
+`[K, n_blocks]` (bias) and `[K, n_blocks]` (base values), and - the wide one - a float copy of
+`[R, K, n_blocks]` for the fold. The copies feed one MUL_MAT a step and exist only because the fold is gathered
+for rows no step reads at once.
+
+**Change** (`code`): the step gathers its own rows. `idx_i` stays its one `contig()` copy (the flatten
+`idx_flat_i = ggml_reshape_1d(ctx0, idx_i, n_short * n_blocks)` asserts a contiguous source, and so does the tok
+gather's `ggml_reshape_3d` of `idx_i` - exactly one ggml_cont of the int ids stays, and none when n_blocks = 1);
+the fold is `fold_i = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, w2, idx_flat_i), rank, n_short, n_blocks)` - a
+GET_ROWS output is contiguous, so no step's float fold needs a copy; the bias the same way from the `bias_w`
+`[1, n_vocab]` reshape of the weight. `idx`, `base_k` (still gathered once for all steps, sliced per step) and
+everything from `corr` on - the softcap, the ARGMAX, the tok map, `ids_all`, the 0243 probe, the non-shortlist
+branch - stay byte-identical to 0241/0243b. Same weight rows, same ids, same arithmetic: the graph trades the
+per-step float copies for a GET_ROWS node a step (fold, bias).
+
+**Test** (`tests/test-dspark-shortlist.cpp`, the 0241 file; stub-free CPU build of the applied tree on the recipe
+host, `-DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_COMMON=ON -DGGML_OPENCL=OFF`): the `ml3` and `ml1` cases compose the
+use_short branch for 3 and 1 blocks a block row and walk the built graph (`struct ggml_cgraph` via the internal
+header, the `test-alloc.cpp` include): no CONT node over the step's fold view, none over the bias view, exactly
+one int ids copy a step (none for one block - the contiguous-view claim, pinned), the base_k copies untouched,
+and the graph's ids `[steps, n_blocks]` equal the single-lane composition's pick for the same rows. Run A (the
+change's red, before it, exit 1): `SHORTLIST ml3 FAIL: 3 ggml_cont copies of the [R, K, 3] fold view, first:
+node 13 " (reshaped) (view) (cont)": CONT of VIEW [256, 128, 3] over GET_ROWS [256, 1536, 1] 3 ggml_cont copies
+of the [K, 3] bias view` - the copies the patch removes; `ml1` passes there and after (one block has no step copy
+today). Run B (after): every case PASS, exit 0. The equality half is the mutation proof: a gather that changed a
+weight row, a stride or an order shows up as a named `(step, block)` id difference, not a silent graph difference.
+
+**The arithmetic is unchanged; the served graph is not** (`code`): each drafted step gathers the same `markov_w2`
+rows by the same ids and feeds the same MUL_MAT, with no kernel, no `ggml-opencl.cpp` and no memory change. The
+served shortlist graph's node list and gather shapes do change, for one lane too: one GET_ROWS for all rows of the
+block became a GET_ROWS a step (fold and bias). The `ml3` / `ml1` cases build their own copy of the composition, so
+`dflash.cpp`'s branch is compiled by the recipe and executed by no test. Nothing was measured for timing; the
+copies' bytes are the code's own shapes.
+
+**Owed, in a bundled card window**: six greedy prompts at shortlist 512 on the card, the accepted / rejected counts
+equal to those of the series before this patch (0243b's section: 36/12, 99/45, 108/84, 117/126, 32/22, 134/142 at
+512 tokens).
+
+**Recipe** (`measured-here`, the recipe host, on the patch's own branch, with the patch file byte-identical to the
+landed one): `100% tests passed, 0 tests failed out of 61 EXIT 0 deb arcint_1.8.3-1_amd64.deb | skipped 1: tls`.
+On a fresh pin the whole series reproduces the applied tree: both touched llama files byte-identical to it.

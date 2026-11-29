@@ -1,0 +1,256 @@
+0246: the DSpark shortlist graph gathers each step's fold rows directly (no per-step ggml_cont of the [R, K, blocks] fold for multi-block serving; the ids and arithmetic unchanged).
+
+diff --git a/src/models/dflash.cpp b/src/models/dflash.cpp
+index b17c560..3c53516 100644
+--- a/src/models/dflash.cpp
++++ b/src/models/dflash.cpp
+@@ -498,7 +498,7 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model &
+     const int64_t n_short   = (int64_t) g.cparams.dspark_shortlist;
+     const bool    use_short = n_short > 0 && is_rnn && !has_conf && !model.d2t && model.dspark_markov_w2_s == nullptr &&
+                               n_short <= n_vocab && w2->ne[1] == n_vocab && n_chain > i_draft_beg;
+-    ggml_tensor * idx = nullptr, * base_k = nullptr, * fold_k = nullptr, * bias_k = nullptr, * ids_all = nullptr;
++    ggml_tensor * idx = nullptr, * base_k = nullptr, * bias_w = nullptr, * ids_all = nullptr;
+     // 0236: the full chain's ids (llama_set_dspark_ids): each drafted row's ARGMAX over its own logits (base +
+     //       bias, softcapped) instead of the block's logits — the same pick dspark_pick takes on the host, the
+     //       highest id among equal maxima; the graph outputs [steps, n_blocks] ids and the host copies no logits.
+@@ -517,12 +517,15 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model &
+         idx    = ggml_top_k_ordered(ctx0, base, (int) n_short);                                                   // I32 [K, n_tok]
+         base_k = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, base, 1, n_vocab, n_tok), idx);                       // [1, K, n_tok]
+         base_k = ggml_reshape_2d(ctx0, base_k, n_short, n_tok);
+-        // a 2-D source takes 1-D ids (GET_ROWS pairs a 2-D id tensor's rows with the source's third dimension)
+-        ggml_tensor * idx_flat = ggml_reshape_1d(ctx0, idx, n_short * n_tok);
+-        fold_k = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, w2, idx_flat), w2->ne[0], n_short, n_tok);            // [R, K, n_tok]
++        // 0246: the fold rows and the bias values are no longer gathered once for every row of every block: an
++        //       all-steps [R, K, n_tok] gather makes every step slice a strided [R, K, n_blocks] view and copy it
++        //       (ggml_cont, for n_blocks > 1). Gathered per step instead (the loop below), a step's fold arrives
++        //       from a GET_ROWS whose output is contiguous and no step's float tensor needs a copy. Same weight
++        //       rows, same ids, same arithmetic; only the graph layout changes (the 2-D source takes 1-D ids:
++        //       GET_ROWS pairs a 2-D id tensor's rows with the source's third dimension - the step's flatten
++        //       below is 1-D).
+         if (model.dspark_markov_w2_b) {
+-            bias_k = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, model.dspark_markov_w2_b, 1, n_vocab), idx_flat);  // [1, K n_tok]
+-            bias_k = ggml_reshape_2d(ctx0, bias_k, n_short, n_tok);
++            bias_w = ggml_reshape_2d(ctx0, model.dspark_markov_w2_b, 1, n_vocab);                                // [1, n_vocab]
+         }
+     }
+ 
+@@ -560,13 +563,17 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model &
+             const int64_t rank   = markov->ne[0];
+             const size_t  bs_idx = (size_t) block_drafts * idx->nb[1];
+             ggml_tensor * idx_i  = contig(ggml_view_2d(ctx0, idx, n_short, n_blocks, bs_idx, i*idx->nb[1]));                 // [K, n_blocks]
+-            ggml_tensor * fold_i = contig(ggml_view_3d(ctx0, fold_k, rank, n_short, n_blocks, fold_k->nb[1],
+-                                                       (size_t) block_drafts * fold_k->nb[2], i*fold_k->nb[2]));           // [R, K, n_blocks]
++            // 0246: this step's ids flattened once (the one int copy contig() already made above: ggml_reshape_1d
++            //       asserts a contiguous source, and so does the tok gather's ggml_reshape_3d of idx_i below) and
++            //       the step's fold rows gathered from it: the GET_ROWS output is contiguous - no ggml_cont of a
++            //       [R, K, n_blocks] float fold anywhere (the bias rows below the same way)
++            ggml_tensor * idx_flat_i = ggml_reshape_1d(ctx0, idx_i, n_short * n_blocks);                                     // [K*n_blocks]
++            ggml_tensor * fold_i = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, w2, idx_flat_i), rank, n_short, n_blocks);      // [R, K, n_blocks]
+             ggml_tensor * corr   = ggml_mul_mat(ctx0, fold_i, ggml_reshape_3d(ctx0, contig(markov), rank, 1, n_blocks));
+             corr = ggml_reshape_2d(ctx0, corr, n_short, n_blocks);                                                        // [K, n_blocks]
+-            if (bias_k) {
+-                corr = ggml_add(ctx0, corr, contig(ggml_view_2d(ctx0, bias_k, n_short, n_blocks,
+-                                                                 (size_t) block_drafts * bias_k->nb[1], i*bias_k->nb[1])));
++            if (bias_w) {
++                corr = ggml_add(ctx0, corr, ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, bias_w, idx_flat_i),
++                                                            n_short, n_blocks));                                           // [K, n_blocks]
+             }
+             ggml_tensor * col_k = ggml_add(ctx0, contig(ggml_view_2d(ctx0, base_k, n_short, n_blocks,
+                                                                      (size_t) block_drafts * base_k->nb[1], i*base_k->nb[1])), corr);
+diff --git a/tests/test-dspark-shortlist.cpp b/tests/test-dspark-shortlist.cpp
+index 805db0e..f700faf 100644
+--- a/tests/test-dspark-shortlist.cpp
++++ b/tests/test-dspark-shortlist.cpp
+@@ -18,6 +18,11 @@
+ //   ftie    0236: an exact tie at the maximum picks the HIGHEST id, in the graph and in the host's rule (red 11)
+ //   foov    0236: an out-of-vocabulary id is refused exactly as dspark_ids_take refuses it, and the graph's ids are
+ //          always inside [0, V)
++//   ml3    0246: the use_short branch as dflash.cpp composes it for 3 blocks a block row (every step gathering its
++//          own fold rows and bias values from its flattened ids view): the graph must hold no ggml_cont copy of the
++//          [R, K, 3] fold view or of the [K, 3] bias view, one int ids copy a step, and the drafted ids equal to
++//          the single-lane composition's (the kv/k256 ops) on the same rows
++//   ml1    the same graph for 1 block: every step view is already contiguous, the graph must hold no step copy at all
+ // DSPARK_SHORTLIST_RED=1: the red pick: the candidates in descending id order (the ordered top-k reversed: an order
+ // that is not the ids') and the position from ARGMAX taken as it is: the last maximum is then the LOWER tied id, so the
+ // tie case must fail, deterministically.
+@@ -27,6 +32,7 @@
+ #include "ggml-alloc.h"
+ #include "ggml-backend.h"
+ #include "ggml-cpu.h"
++#include "../ggml/src/ggml-impl.h"   // 0246: the structural walk of the built graph (the test-alloc.cpp include)
+ 
+ #include "../src/llama-dspark-ids.h"
+ #include "../src/llama-dspark-probe.h"
+@@ -203,6 +209,114 @@ static bool run_full(ggml_backend_t be, int V, int n_blocks, int i_beg, int n_st
+     return ran;
+ }
+ 
++// 0246: the shortlist graph as src/models/dflash.cpp's use_short branch composes it for nb blocks a block row: bd
++// rows a block (the anchor's row 0, the drafted rows i_beg..bd-1), the top-k ids and the base values gathered once
++// for every row of every block, and each step gathering its OWN fold rows and bias values from its flattened ids
++// view (a GET_ROWS output is contiguous, so no step's float tensor needs a copy; the ids view keeps the one int
++// copy contig() makes for it - the flatten and the tok gather's reshape both assert a contiguous source). Before
++// the patch this composition gathered the fold rows and the biases once for all steps and sliced every step's
++// strided view out of those gathers: for nb > 1 contig() copied each (a ggml_cont of [R, K, nb] floats a step, the
++// bias copy [K, nb]) - walk_step_copies holds that red on the graph. The markov state is fixed per row (the rnn
++// gate is not part of this case) and the bias weight is always present (the second gather the patch moves).
++// ids_out is the graph's ids_all, [steps, nb]: ggml's ne0 is the concat axis, so element (s, b) sits at
++// b*steps + s, as in run_full above.
++struct StepCopies {
++    int fold = 0, bias = 0, ids = 0, base = 0;   // CONT nodes over the step's fold / bias / ids / base_k view
++    std::string first_fold;                      // the first fold copy found: node index, name, ops and shapes
++};
++
++// walk a RESHAPE chain down to the node a view was sliced from
++static const ggml_tensor * deref_reshapes(const ggml_tensor * t) {
++    while (t && t->op == GGML_OP_RESHAPE) t = t->src[0];
++    return t;
++}
++
++static void walk_step_copies(ggml_cgraph * gf, int64_t K, int64_t nb, StepCopies & sc) {
++    for (int i = 0; i < gf->n_nodes; ++i) {
++        const ggml_tensor * c = gf->nodes[i];
++        if (c->op != GGML_OP_CONT || !c->src[0] || c->src[0]->op != GGML_OP_VIEW || !c->src[0]->src[0]) continue;
++        const ggml_tensor * v = c->src[0];                 // the step's strided view
++        const ggml_tensor * g = deref_reshapes(v->src[0]); // what that view slices (TOP_K ids, or a GET_ROWS gather)
++        if (c->ne[0] == R && c->ne[1] == K && c->ne[2] == nb) {
++            ++sc.fold;
++            if (sc.first_fold.empty()) {
++                char buf[256];
++                snprintf(buf, sizeof buf, "node %d \"%s\": %s of %s [%lld, %lld, %lld] over %s [%lld, %lld, %lld]",
++                         i, c->name, ggml_op_name(c->op), ggml_op_name(v->op),
++                         (long long) v->ne[0], (long long) v->ne[1], (long long) v->ne[2],
++                         ggml_op_name(g ? g->op : GGML_OP_NONE), g ? (long long) g->ne[0] : 0,
++                         g ? (long long) g->ne[1] : 0, g ? (long long) g->ne[2] : 0);
++                sc.first_fold = buf;
++            }
++        } else if (c->type == GGML_TYPE_I32 && c->ne[0] == K && c->ne[1] == nb) {
++            ++sc.ids;                                      // the [K, rows] TOP_K ids view
++        } else if (c->ne[0] == K && c->ne[1] == nb && g && g->op == GGML_OP_GET_ROWS &&
++                   g->src[0] && deref_reshapes(g->src[0])->ne[1] == 1) {
++            ++sc.bias;                                     // the gather over the [1, V] bias weight
++        } else if (c->ne[0] == K && c->ne[1] == nb && g && g->op == GGML_OP_GET_ROWS) {
++            ++sc.base;                                     // the gather over the base rows
++        }
++    }
++}
++
++static bool run_blocks(ggml_backend_t be, int K, int i_beg, int n_steps, int nb,
++                       const std::vector<float> & base, const std::vector<float> & w2,
++                       const std::vector<float> & b, const std::vector<float> & m,
++                       std::vector<int32_t> & ids_out, StepCopies & sc, std::string & err) {
++    const int     bd   = i_beg + n_steps;
++    const int64_t rows = (int64_t) bd * nb;
++    ggml_init_params ip = { 128 * ggml_tensor_overhead() + ggml_graph_overhead_custom(512, false), nullptr, true };
++    ggml_context * cw = ggml_init(ip);
++    ggml_tensor * tb = ggml_new_tensor_2d(cw, GGML_TYPE_F32, V, rows);
++    ggml_tensor * tw = ggml_new_tensor_2d(cw, GGML_TYPE_F32, R, V);
++    ggml_tensor * tbias = ggml_new_tensor_1d(cw, GGML_TYPE_F32, V);
++    ggml_tensor * tm = ggml_new_tensor_2d(cw, GGML_TYPE_F32, R, rows);
++    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(cw, be);
++    ggml_backend_tensor_set(tb, base.data(), 0, ggml_nbytes(tb));
++    ggml_backend_tensor_set(tw, w2.data(), 0, ggml_nbytes(tw));
++    ggml_backend_tensor_set(tbias, b.data(), 0, ggml_nbytes(tbias));
++    ggml_backend_tensor_set(tm, m.data(), 0, ggml_nbytes(tm));
++
++    ggml_context * cx = ggml_init(ip);
++    const auto contig = [&](ggml_tensor * t) { return ggml_is_contiguous(t) ? t : ggml_cont(cx, t); };   // dflash's contig
++    ggml_tensor * idx = ggml_top_k_ordered(cx, tb, K);                                                    // I32 [K, rows]
++    ggml_tensor * base_k = ggml_get_rows(cx, ggml_reshape_3d(cx, tb, 1, V, rows), idx);                    // [1, K, rows]
++    base_k = ggml_reshape_2d(cx, base_k, K, rows);
++    ggml_tensor * bias_w = ggml_reshape_2d(cx, tbias, 1, V);                                                               // [1, V]
++    ggml_tensor * ids_all = nullptr;
++    for (int i = i_beg; i < bd; ++i) {
++        // the step as dflash.cpp composes it (markov fixed per row here, no probe, no chain past the drafts)
++        ggml_tensor * markov = ggml_view_2d(cx, tm, R, nb, (size_t) bd * tm->nb[1], (size_t) i * tm->nb[1]);            // [R, nb]
++        ggml_tensor * idx_i  = contig(ggml_view_2d(cx, idx, K, nb, (size_t) bd * idx->nb[1], (size_t) i * idx->nb[1])); // [K, nb]
++        ggml_tensor * idx_flat_i = ggml_reshape_1d(cx, idx_i, (int64_t) K * nb);                                           // [K*nb]
++        ggml_tensor * fold_i = ggml_reshape_3d(cx, ggml_get_rows(cx, tw, idx_flat_i), R, K, nb);                         // [R, K, nb]
++        ggml_tensor * corr   = ggml_mul_mat(cx, fold_i, ggml_reshape_3d(cx, contig(markov), R, 1, nb));
++        corr = ggml_reshape_2d(cx, corr, K, nb);
++        corr = ggml_add(cx, corr, ggml_reshape_2d(cx, ggml_get_rows(cx, bias_w, idx_flat_i), K, nb));
++        ggml_tensor * col_k = ggml_add(cx, contig(ggml_view_2d(cx, base_k, K, nb, (size_t) bd * base_k->nb[1], (size_t) i * base_k->nb[1])), corr);
++        col_k = ggml_scale(cx, ggml_tanh(cx, ggml_scale(cx, col_k, 1.0f / CAP)), CAP);
++        ggml_tensor * am  = ggml_argmax(cx, col_k);                                                                                                  // [nb]
++        ggml_tensor * tok = ggml_get_rows(cx, ggml_reshape_3d(cx, idx_i, 1, K, nb), ggml_reshape_2d(cx, am, 1, nb));                                 // [1, 1, nb]
++        tok     = ggml_reshape_2d(cx, tok, 1, nb);
++        ids_all = ids_all ? ggml_concat(cx, ids_all, tok, 0) : tok;                                                                                   // [steps, nb]
++    }
++    ggml_set_output(ids_all);
++    ggml_cgraph * gf = ggml_new_graph_custom(cx, 512, false);
++    ggml_build_forward_expand(gf, ids_all);
++    walk_step_copies(gf, K, nb, sc);
++    ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(be));
++    const bool alloc_ok = ggml_gallocr_alloc_graph(ga, gf);
++    const bool ran = alloc_ok && ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS;
++    if (!ran) {
++        err = "the graph did not run";
++    } else {
++        ids_out.resize((size_t) n_steps * nb);
++        ggml_backend_tensor_get(ids_all, ids_out.data(), 0, ggml_nbytes(ids_all));
++    }
++    ggml_gallocr_free(ga); ggml_free(cx); ggml_backend_buffer_free(buf); ggml_free(cw);
++    return ran;
++}
++
+ // 0243: the probe's pick is the full chain's, row for row
+ static std::string probe_vs_full(const Run & r) {
+     std::string why;
+@@ -370,6 +484,57 @@ int main(int argc, char ** argv) {
+         for (int t = 0; t < 19 && same; ++t) { run(be, 256, bb, z0, zb, m, n, r); same = r.idx_row0 == first; }
+         check("det", same, same ? "" : " the set or its order changed between runs");
+     }
++    // ml (0246): the use_short branch for several blocks a row. Today the branch gathers the fold rows and the bias
++    // values once for every row of every block and slices each step's view out of them: for nb > 1 every such view is
++    // strided and contig() copies it, a ggml_cont of [R, K, nb] floats a step. The structural condition: the graph
++    // holds no fold copy and no bias copy, keeps exactly one int ids copy a step (the flatten of the ids view asserts
++    // a contiguous source, and so does the tok gather's reshape of idx_i) and the untouched base_k copies; and the
++    // drafted ids equal the single-lane composition's pick for the same rows: same weight rows, same ids, same
++    // arithmetic, whatever layout the gather is expressed in
++    V = 1000;
++    {
++        const int K = 128, steps = 3, ib = 1, bd = ib + steps;   // an Inkling block: the anchor's row 0, three drafts
++        std::vector<float> bb((size_t) V * bd * 3), ww((size_t) R * V), bq(V), mm((size_t) R * bd * 3);
++        for (auto & v : bb) v = nd(rng) * 3.0f;
++        for (auto & v : ww) v = nd(rng) * 0.05f;
++        for (auto & v : bq) v = nd(rng) * 0.1f;
++        for (auto & v : mm) v = std::tanh(nd(rng));
++        for (const int nb : { 3, 1 }) {
++            std::vector<int32_t> ids; StepCopies sc; std::string err;
++            bool ok = run_blocks(be, K, ib, steps, nb, bb, ww, bq, mm, ids, sc, err);
++            std::string why = err;
++            const int exp = nb > 1 ? steps : 0;   // one block: every step view is contiguous, no copy a step at all
++            if (ok && (sc.fold || sc.bias)) {
++                ok = false;
++                if (sc.fold) why += (why.empty() ? std::string() : " ") + std::to_string(sc.fold) + " ggml_cont copies of the [R, K, " +
++                                     std::to_string(nb) + "] fold view, first: " + sc.first_fold;
++                if (sc.bias) why += (why.empty() ? std::string() : " ") + std::to_string(sc.bias) +
++                                     " ggml_cont copies of the [K, " + std::to_string(nb) + "] bias view";
++            }
++            if (ok && (sc.ids != exp || sc.base != exp)) {
++                ok = false;
++                why += (why.empty() ? std::string() : " ") + " ids copies " + std::to_string(sc.ids) + " base_k copies " +
++                       std::to_string(sc.base) + " (expected " + std::to_string(exp) + " and " + std::to_string(exp) + ")";
++            }
++            if (ok) {   // the arithmetic pin: every (step, block) id equals the single-lane composition's on that row
++                const int n2 = steps * nb;
++                std::vector<float> bb2((size_t) V * n2), mm2((size_t) R * n2);
++                for (int s = 0; s < steps; ++s) for (int b = 0; b < nb; ++b) {
++                    const size_t row = (size_t) (b * bd + ib + s), dst = (size_t) (s * nb + b);
++                    std::copy(bb.begin() + (size_t) row * V,     bb.begin() + (size_t) (row + 1) * V,     bb2.begin() + dst * V);
++                    std::copy(mm.begin() + (size_t) row * R,     mm.begin() + (size_t) (row + 1) * R,     mm2.begin() + dst * R);
++                }
++                Run r2;
++                run(be, K, bb2, ww, bq, mm2, n2, r2);
++                for (int s = 0; ok && s < steps; ++s) for (int b = 0; ok && b < nb; ++b) {
++                    const int32_t g = ids[(size_t) b * steps + s], h = r2.shortl[(size_t) s * nb + b];
++                    if (g != h) ok = false, why += " s " + std::to_string(s) + " b " + std::to_string(b) +
++                                                  ": blocks " + std::to_string(g) + " single-lane " + std::to_string(h);
++                }
++            }
++            check(nb == 3 ? "ml3" : "ml1", ok, why);
++        }
++    }
+     printf("SHORTLIST %s\n", g_fail ? "FAIL" : "PASS");
+     ggml_backend_free(be);
+     return g_fail;
