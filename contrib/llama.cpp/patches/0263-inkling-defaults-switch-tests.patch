@@ -70,10 +70,10 @@ index e673c15..7743bed 100644
      CHECK(ggml_depth_mix_switch("1"), "1 is on");
 diff --git a/tests/test-inkling-defaults.cpp b/tests/test-inkling-defaults.cpp
 new file mode 100644
-index 0000000..aa2f695
+index 0000000..a7d9e4b
 --- /dev/null
 +++ b/tests/test-inkling-defaults.cpp
-@@ -0,0 +1,214 @@
+@@ -0,0 +1,216 @@
 +// 0263 (test, red first): Inkling 2 Mini's four fused arms are environment switches, and today an
 +// unset switch means off - so a user who sets none gets the slow graph, while the production unit
 +// sets all four. The item: with no switch set, Inkling reads exactly what the unit's value reads.
@@ -260,11 +260,13 @@ index 0000000..aa2f695
 +//     int ggml_loop_control_arm(int mode);   // < 0 -> 0, else mode
 +//
 +// (that name, in ggml.c next to the other loop-control functions and declared in ggml.h, is the
-+// implementer's refactor - exactly as fa_port_switch is theirs for the port), and the source cell
-+// tests/python/test_inkling_defaults_sites.py demands BOTH sites end in it. This cell asserts the
-+// composition - the parse function's -1 for an unknown text becomes 0 (the arm OFF) at the site -
-+// through a copy of the sites' expression, which stands in for that helper so the cell builds at
-+// this commit; a site that drops the clamp is caught by the source cell, not here.
++// implementer's refactor - exactly as fa_port_switch is theirs for the port). Either form is
++// allowed: the source cell tests/python/test_inkling_defaults_sites.py accepts the site's own step
++// (mode read, WARN of the exact text, return 0) or a return of that helper, and in the helper form
++// it demands the clamp in ggml.c and the declaration in ggml.h. This cell asserts the composition -
++// the parse function's -1 for an unknown text becomes 0 (the arm OFF) at the site - through a copy of
++// the sites' expression, which stands in for that helper so the cell builds at this commit; a site
++// that drops the clamp is caught by the source cell, not here.
 +// -----------------------------------------------------------------------------------------
 +static int loop_control_site_step(int mode) { return mode < 0 ? 0 : mode; }
 +

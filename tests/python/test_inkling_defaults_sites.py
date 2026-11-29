@@ -20,8 +20,9 @@ Red at the 0263 commit for the two FA_PORT items: the three GGML_OPENCL_FA_PORT 
 inline "e != nullptr && atoi(e) != 0" parses and the key split's reader still goes through
 ggml_cl_port_env_int, so nothing calls fa_port_switch or fa_port_split_switch yet. Green: the
 depth-mix and loop-control sites (they already go through the ggml functions), the two WARN texts,
-the model-side scope, the backend's reader counts, and the test's own reader in
-test-backend-ops.cpp.
+the loop-control site's clamp for an unknown text (in its inline form today, in the pure helper's
+form if the implementation extracts one), the model-side scope, the backend's reader counts, and
+the test's own reader in test-backend-ops.cpp.
 
 A source check, not a run: the switches decide which graph nodes exist and which kernel is launched,
 which needs the card. What text can show without a device is that the model, the graph inputs and
@@ -196,23 +197,44 @@ class InklingDefaultsSites(unittest.TestCase):
         operator did not name. The step is a lambda in a translation unit the device-free cells
         cannot enter (both functions are file-static and read getenv themselves), so what pins it is
         the text: the mode read, the guard, the WARN with its exact text, and the return 0 must stand
-        in that order in both files. If the implementation extracts the step into a pure helper, as
-        it does for the port's switch, the helper's own rows belong to test-inkling-defaults.cpp and
-        this method must be extended to name it.
+        in that order in both files - OR the site must end in the pure helper the brief allows the
+        implementation to extract, ggml_loop_control_arm(int mode), which then carries the clamp in
+        ggml.c and must be declared in ggml.h. Either form is green; a site that hands -1 on is red
+        in both, and the helper's own rows belong to test-inkling-defaults.cpp.
         """
         step = re.compile(r'const int m = ggml_loop_control_mode\(e\);\s*if \(m < 0\) \{\s*'
                           r'(?:LLAMA_LOG_WARN|GGML_LOG_WARN)\([^;]*;\s*return 0;\s*\}\s*return m;')
         warn = {MODEL: 'LLAMA_LOG_WARN("GGML_OPENCL_LOOP_CONTROL=%s is not a value',
                 OPENCL: 'GGML_LOG_WARN("ggml_opencl: GGML_OPENCL_LOOP_CONTROL=%s is not a value'}
+        helper_in = re.compile(r'return\s+ggml_loop_control_arm\(')
+        # the helper, if the sites use it, is defined once in ggml.c and declared once in ggml.h
+        gate = read("ggml/src/ggml.c")
+        decl = read("ggml/include/ggml.h")
+        arm = re.compile(r'int ggml_loop_control_arm\(int mode\)\s*\{[^}]*return mode < 0 \? 0 : mode;')
         bad = []
+        used_helper = 0
         for rel in (MODEL, OPENCL):
             text = read(rel)
-            n, guarded = len(step.findall(text)), text.count(warn[rel])
-            if (n, guarded) != (1, 1):
-                bad.append("%s: %d sites map the mode's -1 to a return 0 (%d of them right after the "
-                           "WARN of the exact text), want 1 and 1" % (rel, n, guarded))
+            n, guarded, via_helper = len(step.findall(text)), text.count(warn[rel]), len(helper_in.findall(text))
+            if n == 0 and via_helper == 0:
+                bad.append("%s: neither the site's own step (mode read, WARN of the exact text, return 0) "
+                           "nor a return ggml_loop_control_arm(...): %d inline step(s), %d helper call(s), "
+                           "%d WARN of that text"
+                           % (rel, n, via_helper, guarded))
+            if n and guarded != 1:
+                bad.append("%s: %d inline step(s) but %d WARN of the exact text, want the WARN once"
+                           % (rel, n, guarded))
+            used_helper += 1 if via_helper else 0
+        if used_helper:
+            if len(arm.findall(gate)) != 1:
+                bad.append("ggml/src/ggml.c: %d definition(s) of ggml_loop_control_arm(int mode) mapping "
+                           "mode < 0 to 0, want 1 (the sites call it)" % len(arm.findall(gate)))
+            if len(re.findall(r'\bggml_loop_control_arm\s*\(int', decl)) != 1:
+                bad.append("ggml/include/ggml.h: %d declaration(s) of ggml_loop_control_arm(int), want 1"
+                           % len(re.findall(r'\bggml_loop_control_arm\s*\(int', decl)))
         self.assertOffenders(bad, "an unknown GGML_OPENCL_LOOP_CONTROL text must leave the model's chain and the "
-                                  "OpenCL arm off at the site, not hand -1 on: mode read, WARN, return 0, in that order")
+                                  "OpenCL arm off at the site, not hand -1 on: the mode read, the WARN, the return 0 "
+                                  "in that order - or the pure helper that carries the clamp")
 
     # ---- the scope: no other served model reads a switch or emits one of the ops ----
 
