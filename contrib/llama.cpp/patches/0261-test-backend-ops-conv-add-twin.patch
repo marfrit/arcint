@@ -1,0 +1,119 @@
+0261: the conv + residual add twin in test-backend-ops: the fused pattern against the chain in one graph, the halves bit-equal on the card (a card check, not a CPU proof).
+
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 4ea512a..d0edcfd 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -5129,6 +5129,79 @@ struct test_ssm_conv_bias_silu : public test_case {
+     }
+ };
+ 
++// 0261: the {SSM_CONV, [RESHAPE], ADD} fusion against the chain it replaces, bit-equal halves in one run.
++// A card check, not a CPU proof: no CPU test reaches kernel_ssm_conv_f32_f32(_4) or the OpenCL dispatch,
++// and on the CPU backend both halves run the same CPU code and are equal before and after the patch.
++// The first half is the pattern the rule takes (the conv, its reshape, the add of cur); the second is the
++// same chain with a CONT between the reshape and the add, which the rule refuses with `not-adjacent`, so
++// the chain's own kernels run on the same device in the same run. Both halves read the same leaves, and
++// with_scale puts both through the separate SCALE (it is not folded into the conv's store).
++// err() is not the NMSE alone: it counts the positions whose 32-bit pattern differs between the two
++// halves of each buffer (memcmp, so a signed zero counts) and adds 1 when the backend's whole output
++// differs from the CPU's by more than 1e-7. A passing case reads 0; a changed store reads at least 1.
++// The coordinator runs it on the card in a bundled window with the switch unset and with
++// GGML_OPENCL_FUSE_CONV_ADD=1 (the fused arm asserts the TAKEN line in the run log), and runs the kernel
++// mutation there: the tap accumulator starting at the residual instead of 0 and the store adding nothing.
++// The ten S = 1 cases must then fail and the two S > 1 cases stay OK (their add is refused with `n-seqs`
++// and both halves run the chain). An S = 1 case that stays OK is reported, not explained away.
++struct test_conv_add_twin : public test_case {
++    const int64_t d_conv;
++    const int64_t C;
++    const int64_t T;
++    const int64_t S;
++    const bool with_scale;
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "SSM_CONV_ADD_TWIN";
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    std::string vars() override {
++        char buf[128];
++        std::snprintf(buf, sizeof buf, "conv_add=twin,d_conv=%d,C=%d,T=%d,S=%d,scale=%d",
++                      (int) d_conv, (int) C, (int) T, (int) S, with_scale ? 1 : 0);
++        return buf;
++    }
++
++    double max_err() override {
++        return 0.5;
++    }
++
++    double err(const float * a, const float * b, size_t n) override {
++        // the halves: the pattern in the first half, the chain in the second (the concat is along dim 1)
++        const size_t half = n / 2;
++        int bad = 0;
++        for (size_t k = 0; k < half; ++k) {
++            if (std::memcmp(&a[k], &a[k + half], sizeof(float)) != 0) bad++;
++            if (std::memcmp(&b[k], &b[k + half], sizeof(float)) != 0) bad++;
++        }
++        if (nmse(a, b, n) > 1e-7) bad++;
++        return (double) bad;
++    }
++
++    test_conv_add_twin(int64_t d_conv, int64_t C, int64_t T, int64_t S, bool with_scale)
++        : d_conv(d_conv), C(C), T(T), S(S), with_scale(with_scale) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * x   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_conv - 1 + T, C, S);
++        ggml_tensor * w   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_conv, C);
++        ggml_tensor * cur = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, T * S);
++
++        ggml_tensor * h1 = ggml_add(ctx, cur, ggml_reshape_2d(ctx, ggml_ssm_conv(ctx, x, w), C, T * S));
++        ggml_tensor * h2 = ggml_add(ctx, cur, ggml_cont(ctx, ggml_reshape_2d(ctx, ggml_ssm_conv(ctx, x, w), C, T * S)));
++        if (with_scale) {
++            const float s = 1.0f / sqrtf((float) d_conv + 1.0f);
++            h1 = ggml_scale(ctx, h1, s);
++            h2 = ggml_scale(ctx, h2, s);
++        }
++        ggml_tensor * out = ggml_concat(ctx, h1, h2, 1);
++        ggml_set_name(out, "out");
++        return out;
++    }
++};
++
+ // GGML_OP_SSM_SCAN
+ struct test_ssm_scan : public test_case {
+     const ggml_type type;
+@@ -13399,6 +13472,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         }
+     }
+ 
++    // 0261: the conv + residual add twin, the pattern against the chain, bit-equal halves in one graph.
++    // Production shapes are the SSM_CONV shapes of the fixture lines 224-227 (ub 512, 1024 and 2048): the
++    // two widths 1024 and 2304, the row counts 1, 512, 1024 and 2048, taps 4, one stream, the scale on.
++    for (int64_t C : {1024, 2304}) {
++        for (int64_t T : {1, 512, 1024, 2048}) {
++            test_cases.emplace_back(new test_conv_add_twin(4, C, T, 1, true));
++        }
++    }
++    // controls: the scalar kernel with a rounded launch tail, the scale off, and two stream counts the
++    // rule refuses (both halves stay the chain there)
++    test_cases.emplace_back(new test_conv_add_twin(3, 100, 7, 1, true));
++    test_cases.emplace_back(new test_conv_add_twin(4, 1024, 64, 1, false));
++    test_cases.emplace_back(new test_conv_add_twin(4, 1024, 64, 2, true));
++    test_cases.emplace_back(new test_conv_add_twin(4, 2304, 64, 4, true));
++
+     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 16, 1, 1024, 1, 32, 4)); // Mamba-1
+     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 96, 64, 128, 8, 1, 1)); // Nemotron-3-Puzzle decode (scan path, unused warp in last block)
+     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 96, 64, 16, 8, 300, 2, false, /*K=*/1, /*weak_decay=*/true)); // d_state=96 SSD multi-chunk (partial 2nd chunk, 2 seqs)
+@@ -15816,6 +15904,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+         }
+     }
+ 
++    // 0261: the conv + residual add twin at the two production widths and the chunk's row count
++    test_cases.emplace_back(new test_conv_add_twin(4, 2304, 1024, 1, true));
++    test_cases.emplace_back(new test_conv_add_twin(4, 1024, 1024, 1, true));
++
+     // prompt attention at depth, Mistral Small 24B's geometry (head size 128,
+     // 32 query heads on 8)
+     for (int64_t kv : {4096, 16384}) {
