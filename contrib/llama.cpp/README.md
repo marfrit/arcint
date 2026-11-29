@@ -13477,3 +13477,36 @@ table 2 `26 of 27` (row 3). Not run on a card here.
 and a KV-shaped case is added (a split base [4096, 64], rows 8..15 written through a view in two ranges, read back
 through the base) and cases that set a base whole twice (in a non-weights and in a weights buffer) and that
 re-initialise a split base in the same buffer and set it whole again; 88 cases. Not built and not run here (it needs a card).
+
+## 0232-opencl-fa-port-bias-viewoffs.patch
+
+The FA port gate checked the bias table's type, ne and nb/layout but never its `view_offs` (in fa_port_gate.h,
+directly above the indices check). The kernel reads the table through a typed float / uint pointer built from the
+entry's offset and the view's own offset (`eb->offset + fb_table->view_offs`), and its 16-bin run read is a
+sub-group DWORD block read at `tb + trow[r] + (d0 - 15)` floats, the per-key fallback a scalar `tb[...]`. Both
+need the address on a 4-byte boundary, so a table view whose `view_offs` is not a multiple of 4 passed the gate and
+was read through a misaligned uint / float pointer — 0227's mask-run class. The rule, after the layout check:
+`table->view_offs % 4 != 0` refuses `"bias-table-layout"`. 4 bytes, not 64: the run starts at `d0 - 15` floats, not
+on a 64-byte block. It narrows eligibility only: every call the gate accepts today still is accepted (the port's
+table is the consumed MUL_MAT output, contiguous today); no kernel, ggml-opencl.cpp, src/ or llama-tree test
+changes. No card needed (pure gate, CPU test).
+
+Tests (`contrib/refkernels/trellis-fa/port_gate_test.cpp`, inside "what the q8_0 build cannot read, one property at
+a time", after the K/V view-offset rows and before the paged rows): `table view offset 2` must be refused
+`"bias-table-layout"`, `table view offset 4` accepted. Compiled `g++ -std=c++17 -O2 -Wall -Wextra -I<dir>` with the
+header under test and the applied tree's ggml/include headers beside it (the series adds
+`ggml_flash_attn_ext_drop_port_sources` to ggml.h), run on `fixtures/inkling-q8kv-ub512/1024/2048.txt`
+(`measured-here`, the recipe host, no card):
+
+| run | build | result |
+|---|---|---|
+| 0 baseline | unchanged test, pre-edit header | `PASS: 0 failure(s)`, rc 0 |
+| A red | test with the two rows, pre-edit header | `FAIL: 6 failure(s)`, rc 1: exactly the "table view offset 2" rows fail, one at each accepted prompt line 222 and 223, in each of the three fixtures |
+| B green | test with the two rows, edited header | `PASS: 0 failure(s)`, rc 0: every offset-2 line refuses "bias-table-layout", every offset-4 line ACCEPTs |
+| C mutation | edited header with the new rule commented out | `FAIL: 6 failure(s)`, rc 1, the same six lines; rule restored |
+
+The count is 6 because each fixture holds two accepted prompt FLASH_ATTN_EXT lines (222 and 223) and the test's
+existing shape applies the property rows per accepted line: 2 x 3 fixtures. Not run on a card here.
+
+Same alignment class in the same kernel, not read by this rule and left on the roadmap backlog: the indices, the
+sinks, kpos / qpos, and the mask's `view_offs` (half, 16 per run, scalar per key today, so only `% 2` would apply).

@@ -136,6 +136,8 @@ static inline int fa_port_gate_why(
         table->ne[2] < rows || table->ne[3] != 1) REFUSE("bias-table");
     if (table->nb[0] != 4 || table->nb[1] != (size_t) (table->ne[0] * 4) ||
         table->nb[2] != (size_t) (n_head * table->ne[0] * 4)) REFUSE("bias-table-layout");
+    // 0232: the run read builds a typed float/uint pointer at offset + view_offs; 4 bytes is its alignment.
+    if (table->view_offs % 4 != 0) REFUSE("bias-table-layout");
     if (indices->type != GGML_TYPE_I32 || indices->ne[0] < n_kv || indices->ne[1] < rows) REFUSE("bias-indices");
     if (kpos->type != GGML_TYPE_I32 || qpos->type != GGML_TYPE_I32 || kpos->nb[0] != 4 || qpos->nb[0] != 4 ||
         kpos->ne[0] < n_kv || qpos->ne[0] < rows) REFUSE("positions");
