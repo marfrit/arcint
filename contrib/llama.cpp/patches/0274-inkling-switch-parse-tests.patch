@@ -479,7 +479,7 @@ index 0000000..4e3a8ad
 +}
 \ No newline at end of file
 diff --git a/tests/test-llama-archs.cpp b/tests/test-llama-archs.cpp
-index 0ab5fd1..7557b23 100644
+index 0ab5fd1..849cfe8 100644
 --- a/tests/test-llama-archs.cpp
 +++ b/tests/test-llama-archs.cpp
 @@ -11,6 +11,7 @@
@@ -499,16 +499,17 @@ index 0ab5fd1..7557b23 100644
      LOG("  -h, --help               Show this help message\n\n");
      LOG("Examples:\n");
      LOG("  %s\n", argv[0]);
-@@ -128,7 +131,7 @@ static bool host_experts_test(const llm_arch arch) {
+@@ -128,7 +131,8 @@ static bool host_experts_test(const llm_arch arch) {
      }
  }
  
 -static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
-+static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_embd_override = 0) {
++static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_embd_override = 0,
++                                     const uint32_t gate_rank_override = 0) {
      gguf_context_ptr ret(gguf_init_empty());
      llama_model_saver ms(arch, ret.get());
      const uint32_t n_ctx = 256;
-@@ -192,6 +195,13 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
+@@ -192,6 +196,13 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
          n_layer = 3;
      }
  
@@ -522,7 +523,16 @@ index 0ab5fd1..7557b23 100644
      uint32_t n_head_kv = n_head;
      if (arch == LLM_ARCH_QWEN3) {
          n_head_kv = 1; // MQA coverage
-@@ -1130,6 +1140,140 @@ static int test_rs_rollback(const std::string & arch_filter, const size_t seed,
+@@ -434,7 +445,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
+             ms.add_kv(LLM_KV_LOOP_START,     uint32_t(1));
+             ms.add_kv(LLM_KV_LOOP_END,       uint32_t(2));
+             ms.add_kv(LLM_KV_LOOP_COUNT,     uint32_t(2));
+-            ms.add_kv(LLM_KV_LOOP_GATE_RANK, uint32_t(8));
++            ms.add_kv(LLM_KV_LOOP_GATE_RANK, uint32_t(gate_rank_override != 0 ? gate_rank_override : 8));
+             ms.add_kv(LLM_KV_LOOP_VARYING,   false);
+         }
+         ms.add_kv(LLM_KV_SHORTCONV_L_CACHE,           uint32_t(4));
+@@ -1130,6 +1141,142 @@ static int test_rs_rollback(const std::string & arch_filter, const size_t seed,
      return all_ok && n_cells > 0 ? 0 : 1;
  }
  
@@ -576,10 +586,12 @@ index 0ab5fd1..7557b23 100644
 +}
 +
 +static int test_switch_cell(const size_t seed, const float stdev) {
-+    // n_embd 256: both fused arms want a whole 256-wide lane set (ggml_depth_mix_refuse and
-+    // ggml_loop_control_refuse, the "d-lanes" row); today's 128 tiny model is refused before the
-+    // switch's text is ever consulted, so the node counts could not move.
-+    gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_INKLING2_LOOP, true, 256);
++    // n_embd 256 and the op's own gate rank: both fused arms want a whole 256-wide lane set
++    // (ggml_depth_mix_refuse and ggml_loop_control_refuse, the "d-lanes" row), and the loop arm's
++    // down product wants GGML_LOOP_CONTROL_RANK rows (its "rank" row). Today's tiny model is
++    // refused on both before the switch's text is ever consulted, so the node counts could not
++    // move. Only this cell passes the two arguments; every other mode's model keeps its geometry.
++    gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_INKLING2_LOOP, true, 256, GGML_LOOP_CONTROL_RANK);
 +
 +    llama_model_params model_params = llama_model_default_params();
 +    model_params.progress_callback = silent_model_load_progress;
@@ -663,7 +675,7 @@ index 0ab5fd1..7557b23 100644
  static int test_backends(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity, const char * target_backend) {
      struct user_data_t {
          struct {
-@@ -1424,6 +1568,7 @@ int main(int argc, char ** argv) {
+@@ -1424,6 +1571,7 @@ int main(int argc, char ** argv) {
      bool     rs_rollback   = false;
      uint32_t rs_cell_rs    = 0;
      uint32_t rs_cell_batch = 0;
@@ -671,7 +683,7 @@ index 0ab5fd1..7557b23 100644
  
      int verbosity = LOG_LEVEL_ERROR;
  
-@@ -1478,6 +1623,8 @@ int main(int argc, char ** argv) {
+@@ -1478,6 +1626,8 @@ int main(int argc, char ** argv) {
                  usage(argv);
                  return 1;
              }
@@ -680,7 +692,7 @@ index 0ab5fd1..7557b23 100644
          } else if (strcmp(argv[i], "--rs-rollback") == 0) {
              rs_rollback = true;
          } else if (strcmp(argv[i], "--rs-cell") == 0) {
-@@ -1518,6 +1665,17 @@ int main(int argc, char ** argv) {
+@@ -1518,6 +1668,17 @@ int main(int argc, char ** argv) {
          if (!out.empty()) {
              return save_models(arch_filter, seed, stdev, verbosity, out);
          }
