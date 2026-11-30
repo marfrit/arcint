@@ -2731,3 +2731,81 @@ The rows:
 - the design's 32-row turn at 200k depth (the latency row);
 - the B70 block (op perf and the wave of 320);
 - the 261k chunk A/B (about 25 min).
+
+# The table-free bias: do f16 factors hold the model's bias? {#bias-factor-stat}
+
+Before the bias is computed in the kernel from its two factors, `bias-factor-stat/` measures what rounding the
+factors to f16 does to the bias on the real model (`measured-here`, the recipe host, the CPU backend only, the
+KL bases' fixed environment): one 1,024-token batch of the 2k KL base's text, every layer's `Rcur` against its
+`attn_rel_bias`, the f16-factor sum against the f64 sum, in nats. The full-attention layers are scaled to the
+last position of a 262,144-token context (`inference`: the error is taken as linear in tau).
+
+    cmake -S contrib/refkernels/trellis-fa/bias-factor-stat -B <build> -DCMAKE_BUILD_TYPE=Release -DLLAMA_DIR=<llama tree with the series applied>
+    cmake --build <build> --target bias_factor_stat
+    <build>/bias_factor_stat --selftest
+    GGML_OPENCL_DEPTH_MIX=0 GGML_OPENCL_LOOP_CONTROL=0 GGML_OPENCL_FA_PORT=0 <build>/bias_factor_stat -m <gguf> -f <text> -t 6
+
+The run (Inkling 2 Mini IQ4_NL):
+
+    env: GGML_OPENCL_DEPTH_MIX=0 GGML_OPENCL_LOOP_CONTROL=0 GGML_OPENCL_FA_PORT=0
+    devices: 1 registered, all CPU (CPU); model: n_gpu_layers 0, no offload device, op_offload 0, offload_kqv 0
+    model: Inkling-2-Mini-IQ4_NL.gguf 17627940768 bytes | arch inkling2_loop | layers 48 (swa 40, glb 8) | n_head 24 | extent 1024 window 1024 clip 8 alpha 0.1 floor 8192
+    text: ink1-gate.txt 132679 bytes | 44203 tokens | rows 1024 = tokens [0, 1024), positions 0..1023
+    columns: nats; glb rows scaled to position 262143; f16 = the candidate, res = main + residual, bf16 and drop15 = mutants, f64 = the control
+    layer  0 p  0 swa E 1024 scale 1.0000 | maxR 7.98441 maxB 1.13281 maxA 13.7985 | f16 max 3.256e-03 p999 1.981e-03 rms 5.491e-04 | res max 2.482e-06 rms 2.657e-07 | bf16 max 2.448e-02 rms 4.570e-03 | drop15 max 3.520e+00 rms 1.353e-01 | f64 max 0.000e+00
+    layer  1 p  1 swa E 1024 scale 1.0000 | maxR 7.93275 maxB 1.82812 maxA 15.1247 | f16 max 3.827e-03 p999 1.596e-03 rms 3.763e-04 | res max 2.184e-06 rms 1.469e-07 | bf16 max 3.200e-02 rms 3.000e-03 | drop15 max 4.593e+00 rms 4.431e-01 | f64 max 0.000e+00
+    layer  2 p  2 swa E 1024 scale 1.0000 | maxR 7.96263 maxB 1.32031 maxA 13.6034 | f16 max 3.147e-03 p999 1.596e-03 rms 3.406e-04 | res max 2.809e-06 rms 1.378e-07 | bf16 max 2.932e-02 rms 2.718e-03 | drop15 max 5.347e+00 rms 1.799e-01 | f64 max 0.000e+00
+    layer  3 p  3 swa E 1024 scale 1.0000 | maxR 7.97171 maxB 1.23438 maxA 14.685 | f16 max 3.566e-03 p999 2.054e-03 rms 4.895e-04 | res max 2.917e-06 rms 2.124e-07 | bf16 max 2.867e-02 rms 3.930e-03 | drop15 max 4.216e+00 rms 8.260e-01 | f64 max 0.000e+00
+    layer  4 p  4 swa E 1024 scale 1.0000 | maxR 7.97395 maxB 1.25781 maxA 13.3276 | f16 max 3.449e-03 p999 1.778e-03 rms 4.946e-04 | res max 2.747e-06 rms 2.250e-07 | bf16 max 2.908e-02 rms 3.950e-03 | drop15 max 3.558e+00 rms 5.482e-01 | f64 max 0.000e+00
+    layer  5 p  5 glb E 1024 scale 1.3466 | maxR 10.7428 maxB 1.73438 maxA 20.4257 | f16 max 5.101e-03 p999 1.286e-03 rms 2.474e-04 | res max 2.579e-06 rms 9.144e-08 | bf16 max 4.165e-02 rms 1.963e-03 | drop15 max 1.732e+01 rms 2.477e-01 | f64 max 0.000e+00
+    layer  6 p  6 swa E 1024 scale 1.0000 | maxR 7.74851 maxB 1.53125 maxA 15.1622 | f16 max 4.403e-03 p999 2.371e-03 rms 5.532e-04 | res max 3.280e-06 rms 2.710e-07 | bf16 max 3.352e-02 rms 4.415e-03 | drop15 max 5.400e+00 rms 5.790e-01 | f64 max 0.000e+00
+    layer  7 p  7 swa E 1024 scale 1.0000 | maxR 7.94718 maxB 1.40625 maxA 14.5383 | f16 max 3.541e-03 p999 1.911e-03 rms 4.276e-04 | res max 3.026e-06 rms 1.811e-07 | bf16 max 2.921e-02 rms 3.414e-03 | drop15 max 6.700e+00 rms 4.654e-01 | f64 max 0.000e+00
+    layer  8 p  8 swa E 1024 scale 1.0000 | maxR 7.93653 maxB 1.57812 maxA 15.4818 | f16 max 4.165e-03 p999 1.911e-03 rms 3.681e-04 | res max 2.867e-06 rms 1.658e-07 | bf16 max 3.314e-02 rms 2.959e-03 | drop15 max 3.995e+00 rms 2.498e-01 | f64 max 0.000e+00
+    layer  9 p  9 swa E 1024 scale 1.0000 | maxR 7.96177 maxB 1.70312 maxA 14.7957 | f16 max 3.797e-03 p999 1.540e-03 rms 3.025e-04 | res max 2.597e-06 rms 1.184e-07 | bf16 max 3.016e-02 rms 2.420e-03 | drop15 max 7.407e+00 rms 4.957e-01 | f64 max 0.000e+00
+    layer 10 p 10 swa E 1024 scale 1.0000 | maxR 7.94667 maxB 1.25 maxA 14.0749 | f16 max 3.058e-03 p999 1.596e-03 rms 3.655e-04 | res max 2.313e-06 rms 1.400e-07 | bf16 max 2.516e-02 rms 2.899e-03 | drop15 max 2.949e+00 rms 7.482e-01 | f64 max 0.000e+00
+    layer 11 p 11 glb E 1024 scale 1.3466 | maxR 10.7573 maxB 1.3125 maxA 19.937 | f16 max 3.795e-03 p999 9.647e-04 rms 1.637e-04 | res max 2.550e-06 rms 5.517e-08 | bf16 max 3.376e-02 rms 1.310e-03 | drop15 max 3.049e+00 rms 2.860e-01 | f64 max 0.000e+00
+    layer 12 p 12 swa E 1024 scale 1.0000 | maxR 7.86108 maxB 1.75 maxA 13.4694 | f16 max 3.933e-03 p999 2.129e-03 rms 4.815e-04 | res max 3.320e-06 rms 2.363e-07 | bf16 max 3.104e-02 rms 3.895e-03 | drop15 max 1.024e+01 rms 1.073e-01 | f64 max 0.000e+00
+    layer 13 p 13 swa E 1024 scale 1.0000 | maxR 7.81368 maxB 1.69531 maxA 13.0293 | f16 max 3.204e-03 p999 1.981e-03 rms 4.540e-04 | res max 3.467e-06 rms 2.280e-07 | bf16 max 2.676e-02 rms 3.604e-03 | drop15 max 2.972e+00 rms 8.071e-02 | f64 max 0.000e+00
+    layer 14 p 14 swa E 1024 scale 1.0000 | maxR 7.87899 maxB 1.48438 maxA 12.2167 | f16 max 3.281e-03 p999 1.911e-03 rms 3.852e-04 | res max 2.911e-06 rms 1.754e-07 | bf16 max 2.794e-02 rms 3.070e-03 | drop15 max 1.858e+00 rms 9.387e-02 | f64 max 0.000e+00
+    layer 15 p 15 swa E 1024 scale 1.0000 | maxR 7.89583 maxB 1.28125 maxA 14.1488 | f16 max 3.434e-03 p999 1.981e-03 rms 4.091e-04 | res max 3.410e-06 rms 2.195e-07 | bf16 max 2.681e-02 rms 3.311e-03 | drop15 max 1.574e+00 rms 1.539e-01 | f64 max 0.000e+00
+    layer 16 p 16 swa E 1024 scale 1.0000 | maxR 7.8774 maxB 1.52344 maxA 12.9822 | f16 max 3.736e-03 p999 1.843e-03 rms 4.552e-04 | res max 3.073e-06 rms 2.104e-07 | bf16 max 2.732e-02 rms 3.610e-03 | drop15 max 4.065e+00 rms 6.312e-01 | f64 max 0.000e+00
+    layer 17 p 17 glb E 1024 scale 1.3466 | maxR 10.5872 maxB 1.46094 maxA 20.4404 | f16 max 5.022e-03 p999 1.155e-03 rms 2.118e-04 | res max 2.825e-06 rms 6.597e-08 | bf16 max 4.314e-02 rms 1.694e-03 | drop15 max 5.627e+00 rms 2.810e-01 | f64 max 0.000e+00
+    layer 18 p 18 swa E 1024 scale 1.0000 | maxR 7.89349 maxB 1.47656 maxA 9.32955 | f16 max 2.126e-03 p999 1.433e-03 rms 3.273e-04 | res max 1.775e-06 rms 1.681e-07 | bf16 max 1.613e-02 rms 2.595e-03 | drop15 max 1.716e+00 rms 2.874e-01 | f64 max 0.000e+00
+    layer 19 p 19 swa E 1024 scale 1.0000 | maxR 7.87186 maxB 1.24219 maxA 10.3206 | f16 max 2.942e-03 p999 1.981e-03 rms 4.585e-04 | res max 2.700e-06 rms 2.198e-07 | bf16 max 2.131e-02 rms 3.690e-03 | drop15 max 2.816e+00 rms 6.017e-02 | f64 max 0.000e+00
+    layer 20 p 20 swa E 1024 scale 1.0000 | maxR 7.87534 maxB 1.19531 maxA 11.5738 | f16 max 2.502e-03 p999 1.241e-03 rms 2.991e-04 | res max 1.948e-06 rms 1.431e-07 | bf16 max 1.708e-02 rms 2.383e-03 | drop15 max 1.231e+00 rms 2.585e-01 | f64 max 0.000e+00
+    layer 21 p 21 swa E 1024 scale 1.0000 | maxR 7.89738 maxB 1.25781 maxA 11.6696 | f16 max 2.272e-03 p999 1.334e-03 rms 2.287e-04 | res max 1.775e-06 rms 1.069e-07 | bf16 max 1.726e-02 rms 1.815e-03 | drop15 max 4.177e+00 rms 7.486e-02 | f64 max 0.000e+00
+    layer 22 p 22 swa E 1024 scale 1.0000 | maxR 7.8206 maxB 1.21875 maxA 13.2344 | f16 max 2.726e-03 p999 1.286e-03 rms 2.553e-04 | res max 1.579e-06 rms 9.009e-08 | bf16 max 2.285e-02 rms 2.067e-03 | drop15 max 2.379e+00 rms 1.556e-01 | f64 max 0.000e+00
+    layer 23 p 23 glb E 1024 scale 1.3466 | maxR 10.6132 maxB 1.32812 maxA 20.5612 | f16 max 4.343e-03 p999 1.596e-03 rms 2.951e-04 | res max 2.502e-06 rms 8.514e-08 | bf16 max 4.000e-02 rms 2.345e-03 | drop15 max 3.003e+00 rms 4.144e-01 | f64 max 0.000e+00
+    layer 24 p  6 swa E 1024 scale 1.0000 | maxR 7.87357 maxB 1.53125 maxA 14.2131 | f16 max 3.758e-03 p999 2.288e-03 rms 5.326e-04 | res max 3.381e-06 rms 2.620e-07 | bf16 max 2.896e-02 rms 4.287e-03 | drop15 max 5.128e+00 rms 5.524e-01 | f64 max 0.000e+00
+    layer 25 p  7 swa E 1024 scale 1.0000 | maxR 7.93749 maxB 1.40625 maxA 14.4592 | f16 max 3.401e-03 p999 1.911e-03 rms 4.190e-04 | res max 2.512e-06 rms 1.749e-07 | bf16 max 3.139e-02 rms 3.353e-03 | drop15 max 6.701e+00 rms 4.900e-01 | f64 max 0.000e+00
+    layer 26 p  8 swa E 1024 scale 1.0000 | maxR 7.96033 maxB 1.57812 maxA 14.533 | f16 max 4.040e-03 p999 1.778e-03 rms 3.501e-04 | res max 2.857e-06 rms 1.578e-07 | bf16 max 2.822e-02 rms 2.784e-03 | drop15 max 3.991e+00 rms 2.047e-01 | f64 max 0.000e+00
+    layer 27 p  9 swa E 1024 scale 1.0000 | maxR 7.95917 maxB 1.70312 maxA 15.2663 | f16 max 3.347e-03 p999 1.433e-03 rms 2.857e-04 | res max 2.229e-06 rms 1.055e-07 | bf16 max 2.977e-02 rms 2.270e-03 | drop15 max 6.561e+00 rms 4.780e-01 | f64 max 0.000e+00
+    layer 28 p 10 swa E 1024 scale 1.0000 | maxR 7.95407 maxB 1.25 maxA 14.0667 | f16 max 2.783e-03 p999 1.596e-03 rms 3.550e-04 | res max 2.355e-06 rms 1.363e-07 | bf16 max 2.221e-02 rms 2.832e-03 | drop15 max 2.952e+00 rms 7.667e-01 | f64 max 0.000e+00
+    layer 29 p 11 glb E 1024 scale 1.3466 | maxR 10.7448 maxB 1.3125 maxA 18.7247 | f16 max 3.011e-03 p999 9.306e-04 rms 1.483e-04 | res max 2.492e-06 rms 5.069e-08 | bf16 max 2.822e-02 rms 1.198e-03 | drop15 max 3.703e+00 rms 2.638e-01 | f64 max 0.000e+00
+    layer 30 p 12 swa E 1024 scale 1.0000 | maxR 7.93433 maxB 1.75 maxA 12.5864 | f16 max 4.006e-03 p999 2.129e-03 rms 4.668e-04 | res max 3.375e-06 rms 2.312e-07 | bf16 max 2.966e-02 rms 3.724e-03 | drop15 max 1.068e+01 rms 9.598e-02 | f64 max 0.000e+00
+    layer 31 p 13 swa E 1024 scale 1.0000 | maxR 7.88785 maxB 1.69531 maxA 12.9077 | f16 max 3.083e-03 p999 2.129e-03 rms 4.474e-04 | res max 3.290e-06 rms 2.133e-07 | bf16 max 2.556e-02 rms 3.549e-03 | drop15 max 2.685e+00 rms 7.301e-02 | f64 max 0.000e+00
+    layer 32 p 14 swa E 1024 scale 1.0000 | maxR 7.85519 maxB 1.48438 maxA 12.1258 | f16 max 3.259e-03 p999 1.911e-03 rms 3.873e-04 | res max 2.744e-06 rms 1.738e-07 | bf16 max 2.607e-02 rms 3.134e-03 | drop15 max 1.833e+00 rms 8.584e-02 | f64 max 0.000e+00
+    layer 33 p 15 swa E 1024 scale 1.0000 | maxR 7.90093 maxB 1.28125 maxA 14.409 | f16 max 3.616e-03 p999 2.054e-03 rms 4.202e-04 | res max 3.737e-06 rms 2.207e-07 | bf16 max 2.693e-02 rms 3.352e-03 | drop15 max 1.563e+00 rms 1.475e-01 | f64 max 0.000e+00
+    layer 34 p 16 swa E 1024 scale 1.0000 | maxR 7.85433 maxB 1.52344 maxA 12.8588 | f16 max 3.629e-03 p999 1.911e-03 rms 4.508e-04 | res max 3.073e-06 rms 2.088e-07 | bf16 max 2.692e-02 rms 3.615e-03 | drop15 max 4.236e+00 rms 6.777e-01 | f64 max 0.000e+00
+    layer 35 p 17 glb E 1024 scale 1.3466 | maxR 10.6338 maxB 1.46094 maxA 20.0661 | f16 max 4.590e-03 p999 1.114e-03 rms 1.940e-04 | res max 2.278e-06 rms 6.147e-08 | bf16 max 4.244e-02 rms 1.552e-03 | drop15 max 5.637e+00 rms 2.669e-01 | f64 max 0.000e+00
+    layer 36 p  6 swa E 1024 scale 1.0000 | maxR 7.87988 maxB 1.53125 maxA 14.0853 | f16 max 3.556e-03 p999 2.288e-03 rms 5.331e-04 | res max 2.957e-06 rms 2.571e-07 | bf16 max 2.819e-02 rms 4.308e-03 | drop15 max 4.994e+00 rms 5.697e-01 | f64 max 0.000e+00
+    layer 37 p  7 swa E 1024 scale 1.0000 | maxR 7.91711 maxB 1.40625 maxA 14.6912 | f16 max 3.950e-03 p999 1.911e-03 rms 4.122e-04 | res max 2.838e-06 rms 1.698e-07 | bf16 max 3.104e-02 rms 3.291e-03 | drop15 max 6.690e+00 rms 4.907e-01 | f64 max 0.000e+00
+    layer 38 p  8 swa E 1024 scale 1.0000 | maxR 7.9313 maxB 1.57812 maxA 14.4384 | f16 max 3.731e-03 p999 1.715e-03 rms 3.417e-04 | res max 2.877e-06 rms 1.576e-07 | bf16 max 2.770e-02 rms 2.736e-03 | drop15 max 4.075e+00 rms 1.947e-01 | f64 max 0.000e+00
+    layer 39 p  9 swa E 1024 scale 1.0000 | maxR 7.96562 maxB 1.70312 maxA 14.9802 | f16 max 3.641e-03 p999 1.382e-03 rms 2.782e-04 | res max 3.462e-06 rms 1.040e-07 | bf16 max 2.992e-02 rms 2.226e-03 | drop15 max 6.341e+00 rms 4.364e-01 | f64 max 0.000e+00
+    layer 40 p 10 swa E 1024 scale 1.0000 | maxR 7.9565 maxB 1.25 maxA 14.2923 | f16 max 2.725e-03 p999 1.540e-03 rms 3.516e-04 | res max 2.112e-06 rms 1.363e-07 | bf16 max 2.788e-02 rms 2.826e-03 | drop15 max 2.953e+00 rms 7.728e-01 | f64 max 0.000e+00
+    layer 41 p 11 glb E 1024 scale 1.3466 | maxR 10.7462 maxB 1.3125 maxA 17.3197 | f16 max 3.655e-03 p999 8.977e-04 rms 1.413e-04 | res max 1.977e-06 rms 4.841e-08 | bf16 max 2.672e-02 rms 1.124e-03 | drop15 max 3.843e+00 rms 2.457e-01 | f64 max 0.000e+00
+    layer 42 p 12 swa E 1024 scale 1.0000 | maxR 7.95346 maxB 1.75 maxA 12.2035 | f16 max 3.814e-03 p999 2.129e-03 rms 4.744e-04 | res max 3.438e-06 rms 2.347e-07 | bf16 max 3.294e-02 rms 3.788e-03 | drop15 max 9.262e+00 rms 8.066e-02 | f64 max 0.000e+00
+    layer 43 p 13 swa E 1024 scale 1.0000 | maxR 7.91057 maxB 1.69531 maxA 13.301 | f16 max 3.125e-03 p999 2.054e-03 rms 4.555e-04 | res max 3.135e-06 rms 2.209e-07 | bf16 max 2.528e-02 rms 3.657e-03 | drop15 max 2.691e+00 rms 7.696e-02 | f64 max 0.000e+00
+    layer 44 p 14 swa E 1024 scale 1.0000 | maxR 7.88663 maxB 1.48438 maxA 12.1272 | f16 max 3.082e-03 p999 1.911e-03 rms 3.950e-04 | res max 2.405e-06 rms 1.792e-07 | bf16 max 2.582e-02 rms 3.135e-03 | drop15 max 1.885e+00 rms 8.511e-02 | f64 max 0.000e+00
+    layer 45 p 15 swa E 1024 scale 1.0000 | maxR 7.89237 maxB 1.28125 maxA 14.131 | f16 max 3.407e-03 p999 2.129e-03 rms 4.300e-04 | res max 3.469e-06 rms 2.335e-07 | bf16 max 2.984e-02 rms 3.452e-03 | drop15 max 1.493e+00 rms 1.469e-01 | f64 max 0.000e+00
+    layer 46 p 16 swa E 1024 scale 1.0000 | maxR 7.86989 maxB 1.52344 maxA 12.2934 | f16 max 3.062e-03 p999 1.843e-03 rms 4.538e-04 | res max 2.812e-06 rms 2.136e-07 | bf16 max 2.526e-02 rms 3.607e-03 | drop15 max 4.272e+00 rms 6.881e-01 | f64 max 0.000e+00
+    layer 47 p 17 glb E 1024 scale 1.3466 | maxR 10.6957 maxB 1.46094 maxA 18.7879 | f16 max 4.314e-03 p999 1.037e-03 rms 1.833e-04 | res max 2.170e-06 rms 5.552e-08 | bf16 max 3.798e-02 rms 1.467e-03 | drop15 max 6.292e+00 rms 2.575e-01 | f64 max 0.000e+00
+    thresholds: rms <= 1.0e-03, p999 <= 4.0e-03, max <= 1.6e-02
+    control f64: max 0.000e+00 over 48 layers: OK
+    mutant drop15: FAIL as it must (48 of 48 layers over a threshold)
+    mutant bf16: FAIL (48 of 48 layers over a threshold)
+    VERDICT f16: PASS (48 layers) -> PORT_BIAS_RES=0
+
+The self-test builds three synthetic layers and must report each of its four checks; built with `-DBFS_RED=1`
+(no rounding), `2` (no threshold) or `3` (no position scale) it reports itself broken.
+Not shown here: the order in which the card's matrix unit adds the sixteen products, and the kernel itself.
