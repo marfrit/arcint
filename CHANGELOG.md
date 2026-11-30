@@ -52,9 +52,11 @@ dynamic taps on a single stream the add now runs in the conv kernel's store, one
 output fewer a call; the scale stays its own node and its own kernel. Only the exact text `1` turns it on. A match
 the rule refuses runs the chain as before and says why once a reason. Off, nothing changes.
 
-- Card evidence, on the B60 at 200 W: the twin cases of `test-backend-ops` (the fused form against the chain it
-  replaces, in one run) bit-exact; KL against the CPU base unchanged at 2k and at 32k; one served pair, on against
-  off, inside the run-to-run spread. No speed claim; the arm stays opt-in.
+- Card evidence (`measured-here`, the B60 at 200 W): the twin cases of `test-backend-ops` (the fused form against
+  the chain it replaces, bit-equal halves in one run) green with the switch unset and with it on; the red kernel
+  case (`-DSSM_CONV_ADD_RED=3`) red by its rule; a build of the fused program made to fail refused `not-built`, as
+  specified; KL against the CPU base the same on and off at 2k and at 32k; served, the in-place arm and the off arm
+  answered right, the one pair inside the run-to-run spread. No speed claim; the arm stays opt-in.
 
 **Inkling 2 Mini: the code defaults are the production unit's** (patches 0263, 0268, 0269, and arcint's
 `--llama-swa-window`). With nothing set, Inkling 2 Mini now runs what its unit sets: `GGML_OPENCL_LOOP_CONTROL`
@@ -121,9 +123,13 @@ changes.
   arm on and off: 0.008307 nats / 96.676 % top-1 at 2k, 0.015284 nats / 96.686 % at 32k. Served prefill at 32k,
   two pairs: 1,048 and 1,046 t/s off, 1,098 and 1,094 t/s on (+4.6 %). Decode per verify step: level. MUL_MAT_ID in
   a 1,024-token chunk: 367.5 -> 324.3 ms. The op screen: 1.23x over 20 cases.
-- This entry records the op screen, the rates and the KL rows. It makes no statement on the other items owed at the
-  patch's landing (the full 40 op cases, the two TAKEN lines, the mutation on the card, a two-lane answer check).
-  The arm stays opt-in.
+- Also run on the card (`measured-here`, the B60 at 200 W): the 40 op cases with the arm off and with the arm on under
+  `GGML_OPENCL_BOUNDS=1`, both green; a random-data dry run (16 cases, the bounds check on); the RED-4 mutant red
+  by its rule (the option reached the program); Inkling 2 Mini's exported MUL_MAT_ID graph-op rows replayed with
+  the arm on, green; the not-i8 refusal and the ignored value `=2` as specified; served requests with 24-row and
+  9-row prompt tails answered right with the arm on; the served logs carry both TAKEN `path=id2d` lines (IQ4_NL
+  and Q8_0).
+- Not run: the two-lane check. It is owed before the arm can become a default; the arm stays opt-in.
 
 ## 1.8.4 — 2026-11-29
 
