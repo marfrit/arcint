@@ -82,6 +82,9 @@ on a default.
 - KL bases: a CPU reference run of Inkling made with a bare environment now carries the fused depth mix (the CPU
   serves the op) and the port's graph inputs. `tools/kld_capture.py` forces the three graph switches to `0` for its
   base arm and refuses any other value (the KL capture entry), so a base stays comparable with the earlier rows.
+- The P185DFLT window's verdict line read "FAIL (answers)" because all 12 greedy 256-token rows in every
+  arm, the baseline included, stop before a code fence, which the answer rule then scored as a wrong answer; the
+  rule since reads the name anywhere. Correctness rests on the KL rows and the capital: 12 of 12 right.
 - Not shown: the other served models' graphs node for node on a card, and a served start's load line (the unit
   tests and a source cell stand for both until the next card window).
 
