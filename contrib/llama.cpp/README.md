@@ -14122,3 +14122,83 @@ taps. No card figure for the conv's tail exists today.
 5. the graph export at the unit's full flag set and ubatch 1,024 (owed since the tests), and one switch-unset row of
    a unit that serves a conv through the plain build — this patch changed that file's text, and the ISA hash above is
    the offline evidence.
+
+## 0263-inkling-defaults-switch-tests.patch
+
+**Why** (`code`): Inkling 2 Mini's four fused arms are environment switches that read "unset" as off, so a start
+that sets nothing runs the unfused graph and the whole-context sliding-window cache, while the production unit
+sets all four switches and the window flag. The rule is "only the unset case changes": unset reads what the
+production unit sets, and every set text keeps its 1.8.4 meaning - `0` and `off` turn a switch off, any other
+text of the depth mix is on, the loop control keeps its value table (`f32`, `bf16`, `all-layers`, the range
+texts), an unknown loop-control text stays `-1` with the site's WARN and the arm off, and the port's texts parse
+by `atoi`. The window flag becomes three-state: -1 neither flag (the model's default decides), 1 the flag, 0 the
+`--no-` twin.
+
+**What the tests demand** (`code`, written as tests first by another session, red at this commit): one pure
+function a switch, at every site the switch is read - `ggml_depth_mix_switch` / `ggml_depth_mix_fold_switch`,
+`ggml_loop_control_mode` / `_min_rows` / `_small_on` / `_all_layers`, and the two port functions the model's
+graph, the graph inputs and the backend all call. `tests/test-inkling-defaults.cpp` carries 106 checks (16
+loop-control texts x 4 functions, 9 depth-mix texts x 2, 10 port texts, 12 split `(text, force)` pairs, and 2
+rows for the site's step from `-1` to off); `tests/python/test_inkling_defaults_sites.py` carries the source
+cell (9 methods): each switch name is quoted once in its own file inside its one call, no other product file
+names a switch, the two WARN texts stand character for character, and an unknown loop-control text leaves the
+model's chain and the OpenCL arm off. The window cell (`tests/test_swa_window_default.cpp`, 30 checks) reaches
+the parsed state and the three rules of `src/core/swa_window.h`; its source cell (5 methods) pins the load line,
+the keep texts, the Dory refusal and both flag texts.
+
+**At this commit** (`code`): the C++ cell is red on exactly the unset rows, "inkling defaults: 106 checks, 8
+failed" (loop-control mode, least rows and small pair; depth-mix switch and fold; the port; the split with force
+0 and -1), the source cell at `Ran 9 tests`, `failures=2`, the window cell across parse, model default and
+effective, and its source cell at `failures=5`. The product carries the 1.8.4 bodies and, for the port, a stub
+with the 1.8.4 parse; 0268 makes the sites call it, 0269 changes the unset bodies.
+
+## 0268-inkling-fa-port-switch-sites.patch
+
+**Why** (`code`): the port's switch was parsed inline in three places - the model's graph, the graph inputs and
+the OpenCL backend - and the key split's switch inline in the backend, so a default could differ between the
+readers without a build or a test noticing; the disagreement would show as a graph one site emits and the
+backend refuses.
+
+**Change** (`code`, no behaviour change): each site is the one call of its switch's pure function -
+`fa_port_switch` in `src/models/inkling2.cpp`, `src/llama-graph.cpp` and `ggml/src/ggml-opencl/ggml-opencl.cpp`,
+and `fa_port_split_switch` in the backend, handed the force value the backend still reads through its own
+integer reader. The functions' bodies still carry the 1.8.4 parse, so every set and unset text reads what it
+read before; each switch name is quoted exactly once in each file, inside its call, and in no other product
+file.
+
+**Test** (`code`): `tests/python/test_inkling_defaults_sites.py` at this commit: `Ran 9 tests`, `OK` - the two
+red port methods hold and the other seven stay green.
+
+**On the card** (`measured-here` owed): the served graph's node list and the port's launches are not reachable
+from a CPU cell; a served start's shapes go to a card window.
+
+## 0269-inkling-switch-defaults.patch
+
+**Change** (`code`, `ggml/src/ggml.c`, `ggml/include/ggml.h`, `ggml/src/ggml-opencl/fa_port_gate.h`, and
+comments only elsewhere): unset reads the production unit's value - the depth mix on with the fold, the loop
+control `f32` (mode 1, least rows 1, the small pair on, the layer guard kept), the port on and the key split
+on. Every set text keeps its 1.8.4 meaning; `0` or `off` turns a switch off; an unknown loop-control text is
+still `-1`, the site's WARN and the arm off. The NULL guards in the least-row count, the small pair's test and
+the fold keep the unset case from reading a missing text. The comments that stated "unset = off" now state the
+unset default; comments outside that list that still state it are listed for the coordinator.
+
+**The red hook** (`code`, `INKLING_DFLT_RED`, a test hook only; no product build defines it): 1 makes the
+depth-mix switch false for NULL; 2 makes the loop-control mode 0 for NULL; 3 makes the port switch 0 for NULL;
+4 makes the split switch `force > 0` for NULL; 5 makes the depth-mix switch true for every text; 6 makes the
+loop-control mode 1 for `0` and `off`; 7 makes the port switch 1 for every text; 8 makes the split switch 1
+always. Each arm is one line at the top of `ggml/src/ggml.c` or after the gate header's include guard.
+
+**Run B** (`code`, the series proof on a fresh pin then the recipe on the recipe host): `apply-series: 199
+patches applied`, the series' tree hash equal to the applied tree's, and the recipe's `100% tests passed, 0
+tests failed out of 65`.
+
+**Run C** (`measured-here` on scratch copies, no commit): the parse cell's eight arms red at 2, 3, 1, 2, 4, 6,
+5, 5 `FAIL: dflt` lines; the source cell's graph-input mutant at `FAILED (failures=1)`, `test_fa_port_sites`
+naming `src/llama-graph.cpp` and no other file; the window source cell's five mutants at failures 1, 1, 2, 1, 1
+(`test_load_line_resolves_the_state`; `test_each_text_names_the_path_that_prints_it`; the same method plus
+`test_load_line_names_who_decided`; `test_dory_site_uses_the_rule`; `test_config_offers_both_flags`).
+
+**On the card** (`measured-here` owed): which ops the served Inkling graph emits with nothing set, its `TAKEN`
+lines, the load line and the cache the context gets, the `DOWNGRADE` keys, the other served models' graphs
+node for node, a Dory start, and the op suite with the knobs unset. The CPU cells reach the parse and the
+source only.

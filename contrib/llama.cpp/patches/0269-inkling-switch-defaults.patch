@@ -1,0 +1,286 @@
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index b36d96b..7edc146 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -1867,8 +1867,8 @@ extern "C" {
+                                           const struct ggml_tensor * queries,
+                                           const struct ggml_tensor * norm_w);
+ 
+-    // the arm's switch: NULL (unset), "0" and "off" are off, any other value is on.
+-    // Opt-in: unset leaves the model's unfused chain and the dispatch as they are.
++    // the arm's switch: NULL (unset) is on, the production unit's value; "0" and "off" turn it
++    // off, any other value is on.
+     GGML_API bool ggml_depth_mix_switch(const char * env_value);
+     // the folded output norm's switch: on with the arm, off at the value "nofold" (the
+     // norms stay nodes; a card bisect of the fold against the mix itself)
+@@ -1932,8 +1932,9 @@ extern "C" {
+                                                    const struct ggml_tensor * gain,
+                                                    const struct ggml_tensor * forget);
+ 
+-    // the knob GGML_OPENCL_LOOP_CONTROL: NULL (unset), "0" and "off" are 0 (off); "bf16" is 2 (the
+-    // bf16-DPAS variant); "1" and "f32" are 1 (f32 math, the default arm); any other value is -1 (not a
++    // the knob GGML_OPENCL_LOOP_CONTROL: NULL (unset) is f32, mode 1, the production unit's value;
++    // "0" and "off" are 0 (off); "bf16" is 2 (the bf16-DPAS variant); "1" and "f32" are 1 (f32 math,
++    // the default arm); any other value is -1 (not a
+     // value: the model and the backend keep the arm off and log a WARN line). "all-layers" is 1 and
+     // also lifts the model's layer-backend guard (ggml_loop_control_all_layers): the op is then
+     // emitted on every layer whatever its backend, and the CPU serves it with the reference - the
+diff --git a/ggml/src/ggml-opencl/fa_port_gate.h b/ggml/src/ggml-opencl/fa_port_gate.h
+index 812715d..0e4d21e 100644
+--- a/ggml/src/ggml-opencl/fa_port_gate.h
++++ b/ggml/src/ggml-opencl/fa_port_gate.h
+@@ -352,12 +352,37 @@ static inline int fa_port_split_blocks(int64_t n_kv, int p) {
+     return (int) ((blocks + p - 1) / (p < 1 ? 1 : p));
+ }
+ 
+-// 0263 (stub: the 1.8.4 parse, unset = off): the port's switch and the key split's switch, pure
++// the port's switch and the key split's switch, pure: unset (NULL) is on, the production unit's value;
++// a set text keeps its parse (atoi: 0, off, the empty text and any word are off)
+ static inline int fa_port_switch(const char * env_value) {
+-    return env_value != NULL && atoi(env_value) != 0;
++#if defined(INKLING_DFLT_RED) && INKLING_DFLT_RED == 7
++    (void) env_value;
++    return 1;
++#else
++    if (env_value == NULL) {
++#if defined(INKLING_DFLT_RED) && INKLING_DFLT_RED == 3
++        return 0;
++#else
++        return 1;
++#endif
++    }
++    return atoi(env_value) != 0;
++#endif
+ }
+ static inline int fa_port_split_switch(const char * env_value, int force) {
+-    return (env_value != NULL && atoi(env_value) != 0) || force > 0;
++#if defined(INKLING_DFLT_RED) && INKLING_DFLT_RED == 8
++    (void) env_value; (void) force;
++    return 1;
++#else
++    if (env_value == NULL) {
++#if defined(INKLING_DFLT_RED) && INKLING_DFLT_RED == 4
++        return force > 0;
++#else
++        return 1;
++#endif
++    }
++    return atoi(env_value) != 0 || force > 0;
++#endif
+ }
+ 
+ // a split state's floats: O as a sub-group holds it (8 chunks x 8 rows x 16 lanes), then m (8) and l (8)
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index bae7156..14f3916 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -1134,13 +1134,15 @@ struct ggml_backend_opencl_context {
+     cl_kernel kernel_norm_clip_f32;
+     // 0205: Inkling 2 Mini's depth attention (depth_mix.cl), one token a work-group,
+     // an fp32 reduction over it. Built on first use, so a model that never emits
+-    // GGML_OP_DEPTH_MIX compiles nothing; unset, no node exists and no kernel is built.
++    // GGML_OP_DEPTH_MIX compiles nothing; unset is on, the production unit's value, so an
++    // emitting model compiles it; 0 or off: no node exists and no kernel is built.
+     cl_kernel kernel_depth_mix_f32 = nullptr;
+     int       depth_mix_calls_graph = 0;   // GGML_OPENCL_DEPTH_MIX_STATS=1: launches a graph
+     int       depth_mix_nodes_graph = 0;   // and the nodes the graph handed it
+     // 0221: Inkling 2 Mini's loop controller (loop_control.cl), one launch a control, f32 or
+-    // (GGML_OPENCL_LOOP_CONTROL=bf16) bf16 DPAS. Built on first use: unset, the model emits
+-    // the chain, no node exists and no kernel is built.
++    // (GGML_OPENCL_LOOP_CONTROL=bf16) bf16 DPAS. Built on first use: unset is f32, the
++    // production unit's value, so the op is emitted and this is built; 0 or off: the model
++    // emits the chain, no node exists and no kernel is built.
+     cl_kernel kernel_loop_control = nullptr;
+     bool        loop_control_tried  = false;     // per context (a device): a second device builds its own
+     const char * loop_control_reason = nullptr;  // why the build was refused, for the DOWNGRADE line
+@@ -12726,8 +12728,9 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+     for (int i = 0; i < cgraph->n_nodes; ++i) {
+         if (cgraph->nodes[i]->op == GGML_OP_DEPTH_MIX) backend_ctx->depth_mix_nodes_graph++;
+     }
+-    // 0221: the same count for the loop-control arm. Unset, the model emits no such node and
+-    // this loop does not run (the knob is read once)
++    // 0221: the same count for the loop-control arm. Unset is f32, the production unit's value,
++    // so the model emits such nodes and this loop runs for every graph; 0 or off: no such node,
++    // and the count stays zero (the knob is read once)
+     backend_ctx->loop_control_calls_graph = 0;
+     backend_ctx->loop_control_nodes_graph = 0;
+     if (ggml_cl_loop_control_mode() != 0) {
+@@ -13485,8 +13488,9 @@ static bool ggml_opencl_fa512_intel_supported(ggml_backend_opencl_context * back
+ 
+ // 0198: the port arm after trellis-serve's fa::Kern<128>. The kernel is
+ // flash_attn_port.cl; the plan and the reference are in the arcint tree
+-// (contrib/refkernels/trellis-fa/). GGML_OPENCL_FA_PORT=1 turns it on; unset,
+-// every path below is exactly the dispatch it was (0191/0192's).
++// (contrib/refkernels/trellis-fa/). Unset is on, the production unit's value;
++// GGML_OPENCL_FA_PORT=1 keeps it on, 0 or off turns it off and every path below is
++// exactly the dispatch it was (0191/0192's).
+ static bool ggml_cl_port_on() {
+     static const bool on = fa_port_switch(getenv("GGML_OPENCL_FA_PORT")) != 0;
+     return on;
+@@ -13700,8 +13704,9 @@ static cl_kernel ggml_cl_port_kernel(ggml_backend_opencl_context * backend_ctx,
+ }
+ 
+ // 0223: the key split of the port's global calls (fa_port_gate.h: fa_port_splits, 0045's rule on the
+-// port's wave). GGML_OPENCL_FA_PORT_SPLIT=1 turns it on (unset or 0: off, every call is the unsplit
+-// kernel, the program 0198 / 0199q1 built); it acts only where the port does (GGML_OPENCL_FA_PORT=1).
++// port's wave). Unset is on, the production unit's value; GGML_OPENCL_FA_PORT_SPLIT=1 keeps it on,
++// 0 or off turns it off and every call is the unsplit kernel, the program 0198 / 0199q1 built; it
++// acts only where the port does (GGML_OPENCL_FA_PORT=1).
+ // GGML_OPENCL_FA_PORT_SPLIT_MAX=N caps p (1: no call splits), GGML_OPENCL_FA_PORT_SPLIT_MINBLK=N sets the
+ // floor of 32-key blocks a split walks (unset: 128; 1: none, the reference's form; for pricing the floor),
+ // GGML_OPENCL_FA_PORT_SPLIT_FORCE=N sets p
+@@ -22497,8 +22502,9 @@ static void ggml_cl_norm_clip(ggml_backend_t backend, const ggml_tensor * src0,
+ // keeps them in registers, writes the output once. A token a work-group, n_embd/256 floats
+ // a lane; the reduction over the work-group is depth_mix.cl's.
+ //
+-// GGML_OPENCL_DEPTH_MIX=1 turns it on; unset, the model emits the chain and the dispatch is
+-// exactly today's. The shapes are ggml_depth_mix_eligible: a model that starts taking it
++// Unset is on, the production unit's value; GGML_OPENCL_DEPTH_MIX=1 keeps it on, 0 or off turns
++// it off and the model emits the chain with the dispatch exactly today's. The shapes are
++// ggml_depth_mix_eligible: a model that starts taking it
+ // prints one TAKEN line, and a shape it does not cover leaves a DOWNGRADE line with the
+ // reason (once a key, ggml_cl_downgrade).
+ static bool ggml_cl_depth_mix_on() {
+@@ -22644,8 +22650,9 @@ static void ggml_cl_depth_mix(ggml_backend_t backend, const ggml_tensor * blocks
+ // chunk). The kernel reads cur, msg and the three weights, keeps g in local memory and writes
+ // out once.
+ //
+-// GGML_OPENCL_LOOP_CONTROL: unset (or 0 / off) the model emits the chain and this is never
+-// reached; 1 (or all-layers) the f32 kernel; bf16 the bf16-DPAS build of the same text.
++// GGML_OPENCL_LOOP_CONTROL: unset is f32, the production unit's value, so this is reached; 0 or
++// off: the model emits the chain and this is never reached; 1 (or all-layers) the f32 kernel;
++// bf16 the bf16-DPAS build of the same text.
+ // GGML_OPENCL_LOOP_CONTROL_OPTS appends compiler options: the reds (-DLOOP_CONTROL_RED=1..5,
+ // loop_control.cl's header) - a test hook, as the depth mix's.
+ static int ggml_cl_loop_control_mode() {
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 80ab990..f593eda 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -4273,17 +4273,26 @@ const char * ggml_depth_mix_refuse(const struct ggml_tensor * blocks, const stru
+ }
+ 
+ bool ggml_depth_mix_switch(const char * env_value) {
++#if defined(INKLING_DFLT_RED) && INKLING_DFLT_RED == 5
++    (void) env_value;
++    return true;
++#else
+     if (env_value == NULL) {
++#if defined(INKLING_DFLT_RED) && INKLING_DFLT_RED == 1
+         return false;
++#else
++        return true;    // unset is the production unit's value
++#endif
+     }
+     if (strcmp(env_value, "0") == 0 || strcmp(env_value, "off") == 0) {
+         return false;
+     }
+     return true;
++#endif
+ }
+ 
+ bool ggml_depth_mix_fold_switch(const char * env_value) {
+-    return ggml_depth_mix_switch(env_value) && strcmp(env_value, "nofold") != 0;
++    return ggml_depth_mix_switch(env_value) && (env_value == NULL || strcmp(env_value, "nofold") != 0);
+ }
+ 
+ void ggml_depth_mix_plan_make(const struct ggml_tensor * dst, struct ggml_depth_mix_plan * plan) {
+@@ -4422,8 +4431,19 @@ const char * ggml_loop_control_refuse(const struct ggml_tensor * cur, const stru
+ }
+ 
+ int ggml_loop_control_mode(const char * env_value) {
+-    if (env_value == NULL || strcmp(env_value, "0") == 0 || strcmp(env_value, "off") == 0) {
++    if (env_value == NULL) {
++#if defined(INKLING_DFLT_RED) && INKLING_DFLT_RED == 2
++        return 0;
++#else
++        return 1;       // unset is f32, the production unit's value
++#endif
++    }
++    if (strcmp(env_value, "0") == 0 || strcmp(env_value, "off") == 0) {
++#if defined(INKLING_DFLT_RED) && INKLING_DFLT_RED == 6
++        return 1;
++#else
+         return 0;
++#endif
+     }
+     if (strcmp(env_value, "bf16") == 0) {
+         return 2;
+@@ -4445,17 +4465,17 @@ int ggml_loop_control_min_rows(const char * env_value) {
+     if (mode <= 0) {
+         return 0;
+     }
+-    if (mode == 2 || strcmp(env_value, "f32-prompt") == 0) {
++    if (mode == 2 || (env_value != NULL && strcmp(env_value, "f32-prompt") == 0)) {
+         return GGML_LOOP_CONTROL_SMALL_ROWS + 1;
+     }
+-    if (strcmp(env_value, "f32-t2") == 0) {
++    if (env_value != NULL && strcmp(env_value, "f32-t2") == 0) {
+         return 2;
+     }
+     return 1;
+ }
+ 
+ bool ggml_loop_control_small_on(const char * env_value) {
+-    return ggml_loop_control_mode(env_value) == 1 && strcmp(env_value, "f32-onewg") != 0;
++    return ggml_loop_control_mode(env_value) == 1 && (env_value == NULL || strcmp(env_value, "f32-onewg") != 0);
+ }
+ 
+ bool ggml_loop_control_all_layers(const char * env_value) {
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index d4b1747..8ca9c87 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -4545,7 +4545,8 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
+         ggml_set_input(*pk); ggml_set_input(*pq); ggml_set_input(*cf); ggml_set_input(*rf);
+         ggml_set_name(*pk, tag); ggml_set_name(*pq, tag); ggml_set_name(*cf, tag); ggml_set_name(*rf, tag);
+     };
+-    // only with the knob: unset, the graph has no tensor today's graph does not have
++    // with the knob off (0, off) the graph has no tensor today's graph does not have; unset is on,
++    // the production unit's value
+     static const bool port_env = fa_port_switch(getenv("GGML_OPENCL_FA_PORT")) != 0;
+     if (port_env) {
+         port_pos(ctx0, attn_ctx->get_base(), &inp->self_pos_k, &inp->self_pos_q, &inp->self_cflag, &inp->self_rflag, "attn_inp_port_pos");
+diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
+index 882e564..6335846 100644
+--- a/src/models/inkling2.cpp
++++ b/src/models/inkling2.cpp
+@@ -195,7 +195,7 @@ void llama_model_inkling2::graph::write_res_block(ggml_tensor * block, int j) {
+         ggml_view_3d(ctx0, stack, n_embd, 1, n_tokens, stack->nb[1], stack->nb[2], (n_slot - 1 - j)*stack->nb[1])));
+ }
+ 
+-// the arm's switch, read once: unset leaves the chain and the dispatch exactly as they are.
++// the arm's switch, read once: unset is on, the production unit's value; 0 or off turns it off.
+ // The name is the OpenCL arm's, but the emission is not gated to a backend: with it set the
+ // graph carries GGML_OP_DEPTH_MIX on every backend, the CPU op serves it there (that is the
+ // host's knob-on / knob-off logit check), and another GPU backend sends the node to the CPU.
+@@ -344,8 +344,9 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
+ // guard, fa_port_layer_attaches): every other layer - the CPU, another GPU backend, a remote
+ // one, no device - keeps the chain, so a CPU-only run with the knob set builds the graph it
+ // builds without it. The value "all-layers" lifts the guard (the device-free knob-on check, the
+-// CPU serving the op with its reference, and the guard's red). Unset, this is never reached and
+-// the chain below is today's graph node for node.
++// CPU serving the op with its reference, and the guard's red). Unset is f32, the production unit's
++// value; 0 or off, a text that is not a value, and a layer the guard keeps off stay on the chain
++// below.
+ static int inkling2_loop_control_mode() {
+     static const int mode = [] {
+         const char * e = getenv("GGML_OPENCL_LOOP_CONTROL");
+@@ -554,11 +555,12 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+         // project r on the bias table first, then gather by distance: only the gathered bias is n_kv x n_tokens x n_head
+         ggml_tensor * table = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
+ 
+-        // 0194: with the port off the graph is exactly today's: the sink is folded into every
+-        // bin (the model's exp(s-t)/(1+sum exp(s-t)) identity) and the op gets a zero sink.
+-        // With GGML_OPENCL_FA_PORT=1 the sink is unfolded - the table is bias only (the pad
+-        // bin is then zero) and the logit is the port's initial (m, l) at src[18] -, because
+-        // the port's far-key skip must not lose the sink (review finding 1).
++        // 0194: with the port off (0, off) the graph is exactly today's: the sink is folded into
++        // every bin (the model's exp(s-t)/(1+sum exp(s-t)) identity) and the op gets a zero sink.
++        // Unset is on, the production unit's value; with GGML_OPENCL_FA_PORT=1 the sink is
++        // unfolded - the table is bias only (the pad bin is then zero) and the logit is the
++        // port's initial (m, l) at src[18] -, because the port's far-key skip must not lose
++        // the sink (review finding 1).
+         // It is a prompt batch's graph only (more than 8 rows, one stream): a decode or
+         // verify step keeps today's graph and today's kernels whatever the knob says.
+         static const bool port_env = fa_port_switch(getenv("GGML_OPENCL_FA_PORT")) != 0;
