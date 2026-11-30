@@ -197,6 +197,21 @@ differently from the defaults entry above, whose set texts were 1.8.4's:
   answers right. With every switch unset the 2k KL against the registered CPU base is the unit's line (0.008307 nats,
   96.676 % same top-1).
 
+**The Fusionator trace, opt-in** (`GGML_OPENCL_FUSIONATOR_TRACE=<file>`, default off; patches 0276-0279). A served
+request can say what its device ran. The OpenCL backend adds device timestamps to its queue and measures the card once
+(a 1024 MiB read, 10000 minimal launches); the file then holds one record per graph node - its name, its inputs by
+tensor id, its kernel, its device and host time or the reason it has neither - plus the run's facts and a marker per
+ubatch. Off, nothing is read, measured, set or written.
+
+- Fixed first (`code`): the tests are their own commit - the rule driver's 133 checks, the writer's path driven
+  through the binary, the structure of the two files read from the source, the launch comparison, and the export tool's
+  structure-only mode - and the implementation is what turns them green.
+- Shown so far (`measured-here`, the recipe host, no card): the package's 71 tests pass with the four trace tests among
+  them; a test of another switch keeps the three lines it pins, byte-identical; each red arm is red on the rows it names.
+- Owed (`measured-here`): the device's own figures - that every launch is named, that naming changes nothing that runs,
+  and the two probe rows - need the card's four rows; no source test reaches them, and the file states its depth
+  (`format=v1-only`, `depth=schema`) so a reader cannot rebuild a graph from it.
+
 ## 1.8.4 — 2026-11-29
 
 Inkling 2 Mini's own speculative drafter, DSpark, behind `--llama-dflash-gguf` (opt-in; patches 0214-0218,

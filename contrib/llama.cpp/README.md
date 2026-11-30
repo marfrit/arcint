@@ -14504,3 +14504,86 @@ file, and that mutant's site cell at `FAILED (failures=3)`.
 mix, the loop control's mode and small pair) and the graph inputs' effect on a served graph; the served Inkling
 unit with each switch set to a word must print the same `TAKEN` lines and the line once a switch. The CPU cells
 reach the model's reader sites, the graph inputs' reader, the parse and the source.
+
+## 0276-ggml-ftrace-stub-and-tests.patch
+
+**What it is** (`code`; `ggml/include/ggml-ftrace.h`, the stub `ggml/src/ggml-ftrace.cpp`, `tests/test-ggml-ftrace.cpp`,
+`tests/python/test_ftrace_writer_run.py`, `tests/python/test_ftrace_export_run.py`, `tests/python/test_ftrace_sites.py`,
+`tests/python/test_ftrace_launch_compare.py`, `tests/ftrace/cl_launch_count.c`, `ggml/src/CMakeLists.txt`,
+`tests/CMakeLists.txt`): the tests of the trace, committed before the implementation. The public header is the contract:
+the writer's calls (open with a header, begin/node/skip/fused/end a graph, a run's facts, a ubatch, close), the queue's
+two calls (which properties a traced queue needs, whether a command's event may be kept), and the device's eleven calls
+(the probe, the graph brackets, the launch and command hooks). The stub answers as nothing: `queue_props` 0,
+`command_wants_event` false, every call a no-op, the file never opened. It is re-implemented by 0277; 0276 is never
+edited after this commit. The structure-only mode of `test-export-graph-ops` (the trace's depth, stated by a record)
+lands here too, so 0277 gives that mode its writer and 0279 its run facts.
+
+**Registered tests** (`code`, `measured-here` at 0276): `ftrace-rules` (the C++ rule driver, 133 checks),
+`ftrace-writer-run` (the writer's path driven through the binary), `ftrace-sites` (the structure of the two files,
+source-only), `ftrace-launch-compare` (the shim against the real enqueue, compile and no device); the export test runs
+outside CTest as a developer gate. At this commit the rules and the writer's path are red on purpose.
+
+## 0277-ggml-ftrace-writer.patch
+
+**Change** (`code`; `ggml/src/ggml-ftrace.cpp` only): the stub becomes the file. `fusionator-trace v1`, JSON lines, a
+header then one record per executed node; a line is flushed with every record, so a killed process leaves what it
+wrote. `format=v1-only` and `depth=schema`: the writer stores one record's worth per node and nothing that would let a
+reader rebuild an earlier graph, so a consumer cannot tell whether two records of the same name are the same node. The
+header's version, format and depth are printed by the writer, not handed it; a second open rewrites the header with a
+line-count field that grows; `GGML_FTRACE_FORCE_MEASURE` makes a trace be written when arcint's settings disable it.
+Records carry: `measured` or `not-measured` (never omitted), `reason` for a skipped node, `fused` with the group id the
+lead prints from its own index plus its split offset, `inputs` by tensor id with the producer's output slot and the
+element type, `n_inputs` even when the list is truncated (the truncation itself recorded), `kernel`, `command` for a
+command with no kernel, `us` as an integer with the full precision of the stamp difference and `host_us`, a `run`
+record with prompt tokens, ubatch count and largest ubatch, graph nodes and draft width (absent for a phase that knows
+no width), `unattributed` as one record per graph, a `ubatch` marker per ubatch in decode and speculative decoding and
+none in prompt processing, and `origin` only as the constant `graph`.
+
+**What reads differently** (`code`, `measured-here`): a path of an unrunnable kind (`::`, a directory that exists,
+`/nonexistent-dir-x/f.json`) prints
+`ggml: fusionator trace: cannot open <path> (<reason>): the knob is off for this process` once, at WARN, and the trace
+stays off; a node opened but never closed is written `not-measured` with the host time it has; a line a reader needs
+never depends on a later record, so a process killed mid-run leaves a valid file up to its last flushed line.
+
+**Cost** (`measured-here`, host only): off, the writer's `ggml_trace_*` calls are one atomic read on a relaxed flag; on,
+one `fprintf` plus flush per record. The device's own figures are not here: the two probe rows and the four card rows of
+the series (launch completeness, perturbation, the bandwidth and launch cost, and what the trace changes for the
+serving route) are owed, and they are the only way to fill them.
+
+## 0278-opencl-ftrace-hooks.patch
+
+**Change** (`code`; `ggml/src/ggml-opencl/ggml-opencl.cpp` only): the backend names the node it runs. On the knob it
+creates its queue with `CL_QUEUE_PROFILING_ENABLE` added to what it already asked for, and probes the machine once: a
+read kernel over 1024 MiB of random bytes with a read-back check, median of nine, and 10000 minimal launches end to
+end divided by 10000, median of nine — measured here, in the same backend that records the commands, not copied from
+another project. Its two source strings are the probe's method rows. Graph execution sets the current node, takes the
+kernel's name once per kernel (demangling the `_Z<len><name>` form), and keeps one event per launch through a per-thread
+slot, read at the node's end: a launch reached through a helper or a callee is attributed to the node the graph is in,
+a command that answers to no node is summed into one `unattributed` record. Every `clEnqueueNDRangeKernel` in the
+backend and in `fa_port_mm.cpp` and `fa_port_ops.cpp` is hooked (3425 of them), as are the copy and fill commands, which
+carry their command's name and no kernel; the 19 fused groups report their members, the gate's prepass of a gated
+delta-net node is skipped with a `reason`, and a node with no compute flag is skipped as `no-compute-flag`. Tracing is
+refused for a second device, with one WARN. An event whose stamps cannot be read writes the node `not-measured` and
+prints `ggml_opencl: fusionator: device stamps of a launch could not be read (<code>): its node is written
+not-measured` once a process per cause.
+
+**What it does not change** (`code`, `measured-here`): the three strings another switch's test pins — the copy queue's
+property line and the two commands of the paged FA self-tests — stay byte-identical; the trace's property is added where
+the queue is created and those two commands are attributed by the hook line that already followed them. They carry no
+device time, because they run outside any traced graph, and only their own item's knobs reach them. `fa-paged-lead`
+passes before this series and after it (29 tests, `measured-here`).
+
+**Cost** (`code`): off, one static atomic read per enqueue site and no event is created, no property is requested and no
+probe runs. The device's figures are the card rows.
+
+## 0279-llama-ftrace-ubatch-and-run.patch
+
+**Change** (`code`; `src/llama-context.cpp` only): the graph's owner states the run. A request's first graph carries
+the run's facts — prompt tokens, the ubatch count and largest ubatch the graph saw, the graph's node count, and the
+draft width, absent where a phase knows no width — and a ubatch marker is emitted for each ubatch of decode and
+speculative decoding and for none of prompt processing. The structure test reads these as one block after the graph's
+input copies and one in the ubatch loop; no rule of the engine changes, and with the knob off the calls are the
+writer's no-ops.
+
+**Cost** (`code`, `measured-here`): the build's warning count is unchanged by these files; the trace's own cells are the
+tests named above. The device rows are owed with 0277's and 0278's.
