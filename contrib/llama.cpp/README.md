@@ -14106,7 +14106,9 @@ taps. No card figure for the conv's tail exists today.
 **Card evidence** (`measured-here`, the B60 at 200 W): the twin green with the switch unset (step 1) and with it on
 (step 2); the red case of step 3 red by its rule; a build of the fused program made to fail through
 `GGML_OPENCL_CONV_ADD_OPTS` refused `not-built`, as specified; KL against the CPU base the same on and off at 2k
-and at 32k; served, the in-place arm and the off arm answered right (step 4). Step 5 is not recorded here. The
+and at 32k; served, the arm on and off answered right (step 4), but the log proves no fused launch (nothing counts
+them; `not-adjacent` 4,672 from the dynamic-tap convolutions, `alias` 0), so the in-place launch's use on the served
+graph is unproven. Step 5 is not recorded here. The
 steps as they were set before the window:
 
 1. the twin with the switch unset: 12/12, a known backend line asserted first, no `SSM_CONV_ADD` line anywhere — the

@@ -55,8 +55,10 @@ the rule refuses runs the chain as before and says why once a reason. Off, nothi
 - Card evidence (`measured-here`, the B60 at 200 W): the twin cases of `test-backend-ops` (the fused form against
   the chain it replaces, bit-equal halves in one run) green with the switch unset and with it on; the red kernel
   case (`-DSSM_CONV_ADD_RED=3`) red by its rule; a build of the fused program made to fail refused `not-built`, as
-  specified; KL against the CPU base the same on and off at 2k and at 32k; served, the in-place arm and the off arm
-  answered right, the one pair inside the run-to-run spread. No speed claim; the arm stays opt-in.
+  specified; KL against the CPU base the same on and off at 2k and at 32k; served, the arm on and off answered right,
+  the one pair inside the run-to-run spread. The served log does not prove a fused launch: nothing counts them, the
+  DOWNGRADE counters read `not-adjacent` 4,672 (the dynamic-tap convolutions) and `alias` 0, so whether the in-place
+  launch ran on the served graph is unproven. No speed claim; the arm stays opt-in.
 
 **Inkling 2 Mini: the code defaults are the production unit's** (patches 0263, 0268, 0269, and arcint's
 `--llama-swa-window`). With nothing set, Inkling 2 Mini now runs what its unit sets: `GGML_OPENCL_LOOP_CONTROL`
@@ -100,8 +102,9 @@ on a default.
   So the P185DFLT window ended FAIL (answers) on an answer check that is arm-independent: all arms alike, the
   sampled capital right in every row. A later window (2026-11-30) ran the defaults smoke clean.
 - The unset start, on the B60 at 200 W: with nothing set the KL row reproduces the unit's line (0.008307 nats at 2k,
-  exactly). Served, unset against all switches off: 54.2 against 81.3 ms a verify step, warm prefill 902 against
-  693 t/s.
+  exactly). Served, one sampled request an arm, unset against all switches off: 54.2 against 81.3 ms a verify step,
+  warm prefill 902 against 693 t/s; the off arm ran at 36,864 cells with the full-size cache, the unset arm at
+  262,144 with the window cache.
 - Not shown: the other served models' graphs node for node on a card, and a served start's load line (the unit
   tests and a source cell stand for both until the next card window).
 
