@@ -190,8 +190,12 @@ differently from the defaults entry above, whose set texts were 1.8.4's:
   `ggml_opencl: ... the arm is off`) are gone.
 - Shown so far (`measured-here`, the recipe host, no card): the parse cell 523 of 523 checks, the site cell (the
   model's reader sites and the graph inputs' reader, through the CPU graph) 17 of 17, the source cell 10 of 10, and
-  each red arm of the parse red on the rows it names. Owed: the OpenCL backend's five reader sites on a card (the
-  served Inkling unit with each switch set to a word: the same TAKEN lines, the line once a switch).
+  each red arm of the parse red on the rows it names.
+- On the card (`measured-here`, the B60 at 200 W, served Inkling 2 Mini, four fresh processes: every switch `on`;
+  `OFF`; mode words and non-values mixed; every switch `bogus`): the TAKEN lines of the OpenCL backend's five reader
+  sites and the model's follow each word's meaning, one WARN a switch a process for a word that is not a value, the
+  answers right. With every switch unset the 2k KL against the registered CPU base is the unit's line (0.008307 nats,
+  96.676 % same top-1).
 
 ## 1.8.4 — 2026-11-29
 
