@@ -1,0 +1,40 @@
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index a6eba1d..c2f3dc8 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -5,6 +5,7 @@
+ #include "llama-loan-book.h"
+ 
+ #include "ggml.h"
++#include "ggml-ftrace.h"
+ #include "llama-arch.h"
+ #include "llama-graph.h"
+ #include "llama-impl.h"
+@@ -422,6 +423,17 @@ llama_context::llama_context(
+     LLAMA_LOG_INFO("%s: n_outputs_max         = %u\n",   __func__, cparams.n_outputs_max);
+     LLAMA_LOG_INFO("%s: n_outputs_max_per_seq = %u\n",   __func__, cparams.n_outputs_max_per_seq);
+ 
++    // 0279: the Fusionator trace's run facts (the first context of a process sets them; arcint creates its target first)
++    {
++        char desc[128];
++        llama_model_desc(&model, desc, sizeof(desc));
++        ggml_ftrace_set_run_str("model", desc);
++        ggml_ftrace_set_run_int("n_ctx", cparams.n_ctx);
++        ggml_ftrace_set_run_int("n_ubatch", cparams.n_ubatch);
++        const std::string kv = std::string(ggml_type_name(params.type_k)) + ":" + ggml_type_name(params.type_v);
++        ggml_ftrace_set_run_str("kv_dtype", kv.c_str());
++    }
++
+     if (cparams.n_ctx_seq < hparams.n_ctx_train) {
+         LLAMA_LOG_INFO("%s: n_ctx_seq (%u) < n_ctx_train (%u) -- the full capacity of the model will not be utilized\n",
+                 __func__, cparams.n_ctx_seq, hparams.n_ctx_train);
+@@ -2536,6 +2548,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+     }
+ 
++#if !(defined(GGML_FTRACE_RED) && GGML_FTRACE_RED == 13)
++    ggml_ftrace_begin_ubatch(ubatch.n_tokens, ubatch.pos != nullptr ? (int64_t) ubatch.pos[0] : -1);
++#endif
+     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+     if (dt) dt->t_compute += ggml_time_us() - dt_t;
+     if (status != GGML_STATUS_SUCCESS) {
