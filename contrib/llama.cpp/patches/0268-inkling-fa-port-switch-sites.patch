@@ -1,8 +1,8 @@
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 7ec2a73..bae7156 100644
+index 9ec162f..c3dd642 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -13488,10 +13488,7 @@ static bool ggml_opencl_fa512_intel_supported(ggml_backend_opencl_context * back
+@@ -13766,10 +13766,7 @@ static bool ggml_opencl_fa512_intel_supported(ggml_backend_opencl_context * back
  // (contrib/refkernels/trellis-fa/). GGML_OPENCL_FA_PORT=1 turns it on; unset,
  // every path below is exactly the dispatch it was (0191/0192's).
  static bool ggml_cl_port_on() {
@@ -14,7 +14,7 @@ index 7ec2a73..bae7156 100644
      return on;
  }
  
-@@ -13716,8 +13713,7 @@ static int ggml_cl_port_env_int(const char * name, int dflt) {
+@@ -13994,8 +13991,7 @@ static int ggml_cl_port_env_int(const char * name, int dflt) {
      return e != nullptr ? atoi(e) : dflt;
  }
  static bool ggml_cl_port_split_on() {
