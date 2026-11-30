@@ -447,6 +447,8 @@ class Sites(unittest.TestCase):
         ("j", "gdn_cpy"),
         ("i + 1", "sigmoid_mul"),
         ("plan.i_add", "ssm_conv_add"),
+        ("tail.i_scale", "ssm_conv_add_scale"),
+        ("tail.i_add2", "ssm_conv_add_scale_add"),
         ("i + 1", "ssm_conv_silu"),
         ("i + 1", "rms_norm_scale"),
         ("i + 2", "mul_mat_glu"),
