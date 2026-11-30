@@ -689,7 +689,7 @@ service's production flags, Flash-Next's expert cache included
   sequence cut a token), when `truncation: "auto"` dropped a reasoning block, or when the new render does not
   start with the stored prompt and the emitted text (one INFO line a process for each of the three reasons). The
   request field `arcint.return_output_ids` (boolean) adds `arcint.output_ids_stored` to the terminal resource, and
-  with `true` also `arcint.output_ids` (`null` when the ids are not complete); without it every body is unchanged.
+  with `true` also `arcint.output_ids` (`null` when the ids are not complete); without it every body is unchanged, token counts of a spliced continuation aside (`input_tokens` / `cached_tokens` may differ).
   The ids count against `--responses-store-bytes`.
 - `chat_template_kwargs.preserve_thinking` (Chat Completions) and
   `arcint.preserve_thinking` (Responses) keep every assistant turn's thinking,

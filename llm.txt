@@ -258,7 +258,7 @@
   tokenized whole (one INFO line a process a reason: no-ids, truncated,
   render-differs). arcint.return_output_ids (boolean) adds
   arcint.output_ids_stored to the terminal resource, true also
-  arcint.output_ids (null when not complete); absent, the body is unchanged.
+  arcint.output_ids (null when not complete); absent, the body is unchanged, token counts of a spliced continuation aside (input_tokens / cached_tokens may differ).
   The ids count against --responses-store-bytes.
 - Sampling defaults: request > operator flags > the model card's row in the
   GGUF (general.sampling.*) > a provisional row; /props names the provenance

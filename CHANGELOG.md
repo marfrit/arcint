@@ -60,7 +60,8 @@ A continuation whose served ids reach the lane's context gets the same 400 as an
 field `arcint.return_output_ids` (a boolean, with `arcint.v: 1`; anything else is a 400) adds
 `arcint.output_ids_stored` to the terminal resource (`response.completed`, `response.incomplete`, the non-streamed
 body): true when the turn was stored with complete ids. With `true` it also adds `arcint.output_ids`, the turn's
-ids, or `null` when they are not complete. Without the field every body is byte-identical. A stored entry's bytes
+ids, or `null` when they are not complete. Without the field every body is byte-identical, token counts of a spliced continuation aside (`input_tokens` /
+`cached_tokens` may differ). A stored entry's bytes
 now count its prompt ids, its output ids (4 bytes an id) and its output text, so under the same
 `--responses-store-bytes` (16 MiB a lane) fewer long turns stay: a 100,000-token prompt's entry retains about
 400 KB more than before.
