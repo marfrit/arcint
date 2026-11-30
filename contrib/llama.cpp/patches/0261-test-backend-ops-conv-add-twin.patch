@@ -20,7 +20,7 @@ index 52cb779..2897030 100644
 +// differs from the CPU's by more than 1e-7. A passing case reads 0; a changed store reads at least 1.
 +// The coordinator runs it on the card in a bundled window with the switch unset and with
 +// GGML_OPENCL_FUSE_CONV_ADD=1 (the fused arm asserts the TAKEN line in the run log), and runs the kernel
-+// mutation there: the tap accumulator starting at the residual instead of 0 and the store adding nothing.
++// mutation there: -DSSM_CONV_ADD_RED=3 flips the last bit of the conv's sum before the residual is added.
 +// The ten S = 1 cases must then fail and the two S > 1 cases stay OK (their add is refused with `n-seqs`
 +// and both halves run the chain). An S = 1 case that stays OK is reported, not explained away.
 +struct test_conv_add_twin : public test_case {
