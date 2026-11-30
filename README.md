@@ -382,6 +382,13 @@ Inkling (tested on the B60 and the B70; other Xe2 cards untested): all five. Fro
 and `GGML_OPENCL_DEPTH_MIX` are on by default for Inkling 2 Mini, and `0` or `off` turns either off; the other
 three stay opt-in. Serve Inkling fully offloaded (see "Known limits").
 
+Two more opt-in switches for Inkling on Xe2 are in the development series toward 1.8.5 (`docs/switches.md` has both
+rows). `GGML_OPENCL_KQ_MM_ID_I8_2D=1` runs a prompt batch's expert products on the 2D-block int8 GEMM: on the B60
+at 200 W prefill at 32k 1,048 -> 1,098 t/s (+4.6 %, two pairs), decode level, KL against the CPU reference the same
+on and off; a two-lane check is owed before it can become a default. `GGML_OPENCL_FUSE_CONV_ADD=1` adds the short
+convolution's residual in the conv kernel's store: the fused form is bit-equal to the chain it replaces in the card's
+twin cases, KL the same on and off, and no speed is claimed for it.
+
 At q8_0 or q4_0 K/V on OpenCL, 1.8.1 and 1.8.2 kept no context checkpoints for Inkling (a restore did not write the
 sliding-window cells back): a follow-up that changed earlier text re-read its prompt (about 1,067 t/s at the unit's
 settings). Patch 0209 writes them, and a build whose llama.cpp tree carries it keeps checkpoints at every K/V type; a
