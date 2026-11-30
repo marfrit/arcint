@@ -85,6 +85,8 @@ on a default.
 - The P185DFLT window's verdict line read "FAIL (answers)" because all 12 greedy 256-token rows in every
   arm, the baseline included, stop before a code fence, which the answer rule then scored as a wrong answer; the
   rule since reads the name anywhere. Correctness rests on the KL rows and the capital: 12 of 12 right.
+  So the P185DFLT window ended FAIL (answers) on an answer check that is arm-independent: all arms alike, the
+  sampled capital right in every row. A later window (2026-11-30) ran the defaults smoke clean.
 - Not shown: the other served models' graphs node for node on a card, and a served start's load line (the unit
   tests and a source cell stand for both until the next card window).
 
