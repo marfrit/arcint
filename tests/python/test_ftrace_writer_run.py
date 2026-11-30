@@ -14,6 +14,10 @@ are one step each of the same rule: a new step on a new ubatch, the same step wh
 generation holds. `steps` limits the graphs recorded a phase, `skip` the graphs dropped before the
 first recording, so the seven calls of the driver give the return pattern arm 1 states.
 
+Method 15 drives a second mode, `--sequence-phases`, whose rows deliberately disagree with the phase names
+(4 rows for a verify, 1 for a draft): it is the rule that the step counter belongs to the phase and not to the
+ubatch's rows, which the seven calls of arm W cannot show because their rows match their phases.
+
 Run: ARCINT_GGML_FTRACE=<build>/bin/test-ggml-ftrace python3 -I -B tests/python/test_ftrace_writer_run.py
 A missing binary is a failure, never a skip. Red until the implementation (0277-0279) exists.
 """
@@ -98,7 +102,7 @@ class Writer(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
-    def arm(self, name, vars=None):
+    def arm(self, name, vars=None, mode="--sequence"):
         """One run of the driver: a fresh empty cwd under the tree, PATH + GGML_NO_BACKTRACE + the arm."""
         if not self.bin or not os.path.exists(self.bin):
             self.fail("%s names no test binary (%r)" % (BIN, self.bin))
@@ -107,7 +111,7 @@ class Writer(unittest.TestCase):
         env = {"PATH": os.environ.get("PATH", ""), "GGML_NO_BACKTRACE": "1"}
         for k, v in (vars or {}).items():
             env[k] = v
-        p = subprocess.run([self.bin, "--sequence"], env=env, cwd=os.path.join(d, "cwd"),
+        p = subprocess.run([self.bin, mode], env=env, cwd=os.path.join(d, "cwd"),
                            capture_output=True, text=True, timeout=120)
         r = {"rc": p.returncode, "out": p.stdout, "err": p.stderr, "dir": d,
              "cwd": os.path.join(d, "cwd"),
@@ -337,6 +341,47 @@ class Writer(unittest.TestCase):
             problems.append("ggml_ftrace lines %r, expected %r" % (r["ft"], want))
         if os.path.exists(trace):
             problems.append("the unwritable path was created")
+        if sorted(os.listdir(r["cwd"])) != []:
+            problems.append("the cwd holds %s" % sorted(os.listdir(r["cwd"])))
+        self.assertEqual(problems, [])
+
+    # ---------------------------------------------------------------- 15
+
+    def test_step_counter_is_the_phases_own(self):
+        """The step counter is the phase's own, not the ubatch's rows.
+
+        --sequence-phases (test-ggml-ftrace) names every phase itself and pairs the rows to mislead: a prefill
+        chunk and a dspark verify over 4 rows, a decode and an mtp draft of 1 row, two graphs per phase, under
+        STEPS 2 SKIP 1. A phase's counter starts at its own 0, so each of the four records one graph at its own
+        step 1 and the returns are 0 1 for every phase. Rows key nothing: a verify of several rows is a verify
+        and a draft of one row is a draft.
+        """
+        trace = os.path.join(self.tmp, "PH", "ph.ftrace.jsonl")
+        r = self.arm("PH", {K_TRACE: trace, K_STEPS: "2", K_SKIP: "1"}, mode="--sequence-phases")
+        problems = []
+        if r["rc"] != 0:
+            problems.append("rc %d, expected 0 (stderr: %r)" % (r["rc"], r["err"][:200]))
+        line = [l for l in r["out"].split("\n") if l.startswith("ggml ftrace phases: ")]
+        want = "ggml ftrace phases: enabled=1 returns 0 1 0 1 0 1 0 1"
+        if line != [want]:
+            problems.append("phases line %r, expected %r" % (line, want))
+        lines = self.file_lines(trace)
+        if lines is None:
+            self.assertEqual(["the trace file was not written"], [])
+            return
+        steps = {}
+        for l in lines[1:]:
+            if not l.strip():
+                continue
+            d = dict(parse(l))
+            if d.get("record") == "node":
+                steps.setdefault(d["phase"], set()).add(d["step"])
+        for ph in ("prefill", "decode", "mtp", "dspark-verify"):
+            got = sorted(steps.get(ph) or [])
+            if got != [1]:
+                problems.append("phase %s records steps %s, expected [1]: the graph of a phase counts in that "
+                                "phase's own counter, whose first recorded step under SKIP 1 is 1"
+                                % (ph, got))
         if sorted(os.listdir(r["cwd"])) != []:
             problems.append("the cwd holds %s" % sorted(os.listdir(r["cwd"])))
         self.assertEqual(problems, [])

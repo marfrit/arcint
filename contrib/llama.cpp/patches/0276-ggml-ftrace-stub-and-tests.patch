@@ -325,10 +325,10 @@ index 46ded13..947a09a 100644
  }
 diff --git a/tests/test-ggml-ftrace.cpp b/tests/test-ggml-ftrace.cpp
 new file mode 100644
-index 0000000..27912b9
+index 0000000..a6e0422
 --- /dev/null
 +++ b/tests/test-ggml-ftrace.cpp
-@@ -0,0 +1,248 @@
+@@ -0,0 +1,300 @@
 +// 0276: the Fusionator trace's rules, and the driver the path tests run through the product functions.
 +//
 +// Mode 1 (no argument) is a rule test: the four knob texts, the phase names, the phase setter and the
@@ -563,9 +563,61 @@ index 0000000..27912b9
 +    return 0;
 +}
 +
++// --sequence-phases: the rows of the ubatch say nothing about the phase, so this driver pairs them deliberately
++// wrong to be read apart: a prefill chunk and a dspark verify over more than one row, a decode and an mtp draft
++// of one row each, two graphs per phase. Under STEPS 2 SKIP 1 the rule is one graph of every phase recorded, at
++// that phase's own step 1, so eight returns of 0 1 0 1 0 1 0 1 and four phases in the file.
++static int run_phases(void) {
++    struct ggml_init_params params = {
++        /*.mem_size   =*/ (size_t) 16 * 1024 * 1024,
++        /*.mem_buffer =*/ NULL,
++        /*.no_alloc   =*/ true,
++    };
++
++    struct ggml_context * ctx = ggml_init(params);
++
++    if (!ctx) {
++        std::printf("ggml ftrace phases: ggml_init failed\n");
++        return 1;
++    }
++
++    struct ggml_cgraph * g = make_graph(ctx);
++    int                r[8];
++
++    ggml_ftrace_begin_ubatch(4, 200);
++    r[0] = ggml_ftrace_structure_graph(g, GGML_FTRACE_PHASE_PREFILL) ? 1 : 0;
++    ggml_ftrace_begin_ubatch(4, 201);
++    r[1] = ggml_ftrace_structure_graph(g, GGML_FTRACE_PHASE_PREFILL) ? 1 : 0;
++    ggml_ftrace_begin_ubatch(1, 202);
++    r[2] = ggml_ftrace_structure_graph(g, GGML_FTRACE_PHASE_DECODE) ? 1 : 0;
++    ggml_ftrace_begin_ubatch(1, 203);
++    r[3] = ggml_ftrace_structure_graph(g, GGML_FTRACE_PHASE_DECODE) ? 1 : 0;
++    ggml_ftrace_begin_ubatch(1, 204);
++    r[4] = ggml_ftrace_structure_graph(g, GGML_FTRACE_PHASE_MTP) ? 1 : 0;
++    ggml_ftrace_begin_ubatch(1, 205);
++    r[5] = ggml_ftrace_structure_graph(g, GGML_FTRACE_PHASE_MTP) ? 1 : 0;
++    ggml_ftrace_begin_ubatch(4, 206);
++    r[6] = ggml_ftrace_structure_graph(g, GGML_FTRACE_PHASE_DSPARK_VERIFY) ? 1 : 0;
++    ggml_ftrace_begin_ubatch(4, 207);
++    r[7] = ggml_ftrace_structure_graph(g, GGML_FTRACE_PHASE_DSPARK_VERIFY) ? 1 : 0;
++
++    ggml_ftrace_close();
++
++    std::printf("ggml ftrace phases: enabled=%d returns %d %d %d %d %d %d %d %d\n",
++                ggml_ftrace_config_env()->enabled, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
++
++    ggml_free(ctx);
++
++    return 0;
++}
++
 +int main(int argc, char ** argv) {
 +    if (argc > 1 && std::strcmp(argv[1], "--sequence") == 0) {
 +        return run_sequence();
++    }
++
++    if (argc > 1 && std::strcmp(argv[1], "--sequence-phases") == 0) {
++        return run_phases();
 +    }
 +
 +    test_config();
