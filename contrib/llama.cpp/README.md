@@ -14514,14 +14514,17 @@ reach the model's reader sites, the graph inputs' reader, the parse and the sour
 the writer's calls (open with a header, begin/node/skip/fused/end a graph, a run's facts, a ubatch, close), the queue's
 two calls (which properties a traced queue needs, whether a command's event may be kept), and the device's eleven calls
 (the probe, the graph brackets, the launch and command hooks). The stub answers as nothing: `queue_props` 0,
-`command_wants_event` false, every call a no-op, the file never opened. It is re-implemented by 0277; 0276 is never
-edited after this commit. The structure-only mode of `test-export-graph-ops` (the trace's depth, stated by a record)
+`command_wants_event` false, every call a no-op, the file never opened. It is re-implemented by 0277. The patch was
+re-cut once, by the coordinator and in a commit named for it, when the rule driver gained the mode that names a phase
+per call; every rule, expectation and assertion already in it stands as written, and that mode is where the writer's
+counter rule is measured. The structure-only mode of `test-export-graph-ops` (the trace's depth, stated by a record)
 lands here too, so 0277 gives that mode its writer and 0279 its run facts.
 
-**Registered tests** (`code`, `measured-here` at 0276): `ftrace-rules` (the C++ rule driver, 133 checks),
-`ftrace-writer-run` (the writer's path driven through the binary), `ftrace-sites` (the structure of the two files,
-source-only), `ftrace-launch-compare` (the shim against the real enqueue, compile and no device); the export test runs
-outside CTest as a developer gate. At this commit the rules and the writer's path are red on purpose.
+**Registered tests** (`code`, `measured-here` at 0276): `ftrace-rules` (the C++ rule driver, 133 checks; a second mode
+of the same binary names a phase per call and prints the step of each, which is what the writer's path test drives),
+`ftrace-writer-run` (the writer's path driven through the binary, 15 tests), `ftrace-sites` (the structure of the two
+files, source-only), `ftrace-launch-compare` (the shim against the real enqueue, compile and no device); the export
+test runs outside CTest as a developer gate. At this commit the rules and the writer's path are red on purpose.
 
 ## 0277-ggml-ftrace-writer.patch
 
@@ -14537,7 +14540,10 @@ element type, `n_inputs` even when the list is truncated (the truncation itself 
 command with no kernel, `us` as an integer with the full precision of the stamp difference and `host_us`, a `run`
 record with prompt tokens, ubatch count and largest ubatch, graph nodes and draft width (absent for a phase that knows
 no width), `unattributed` as one record per graph, a `ubatch` marker per ubatch in decode and speculative decoding and
-none in prompt processing, and `origin` only as the constant `graph`.
+none in prompt processing, and `origin` only as the constant `graph`. A record's `step` is the graph index of its own
+phase: the phase the producer names owns the counter, and only a phase left to the writer falls back to the ubatch's
+rows, so a verify of four rows counts in `dspark-verify` and a draft of one row in `mtp`, rather than inheriting
+the `prefill` and `decode` counters that a request's prompt pass already walked past.
 
 **What reads differently** (`code`, `measured-here`): a path of an unrunnable kind (`::`, a directory that exists,
 `/nonexistent-dir-x/f.json`) prints
@@ -14574,7 +14580,10 @@ device time, because they run outside any traced graph, and only their own item'
 passes before this series and after it (29 tests, `measured-here`).
 
 **Cost** (`code`): off, one static atomic read per enqueue site and no event is created, no property is requested and no
-probe runs. The device's figures are the card rows.
+probe runs. On, `graph_end` waits for the events of the graphs it records, and that wait is the trace's own completion
+point: it is added with the knob and runs only then. `graph_compute` on this backend has no completion point of its own
+(the launches are async and the host does not wait for them), so the design's phrase "existing completion point" names
+nothing here. The device's figures are the card rows.
 
 ## 0279-llama-ftrace-ubatch-and-run.patch
 
@@ -14583,7 +14592,8 @@ the run's facts — prompt tokens, the ubatch count and largest ubatch the graph
 draft width, absent where a phase knows no width — and a ubatch marker is emitted for each ubatch of decode and
 speculative decoding and for none of prompt processing. The structure test reads these as one block after the graph's
 input copies and one in the ubatch loop; no rule of the engine changes, and with the knob off the calls are the
-writer's no-ops.
+writer's no-ops. With the knob unset the run's facts are not asked for at all: the four calls sit behind the knob the
+writer reads, so no description text is formatted and nothing is allocated for a trace that will not be written.
 
 **Cost** (`code`, `measured-here`): the build's warning count is unchanged by these files; the trace's own cells are the
 tests named above. The device rows are owed with 0277's and 0278's.

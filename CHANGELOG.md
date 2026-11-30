@@ -201,9 +201,12 @@ differently from the defaults entry above, whose set texts were 1.8.4's:
 request can say what its device ran. The OpenCL backend adds device timestamps to its queue and measures the card once
 (a 1024 MiB read, 10000 minimal launches); the file then holds one record per graph node - its name, its inputs by
 tensor id, its kernel, its device and host time or the reason it has neither - plus the run's facts and a marker per
-ubatch. Off, nothing is read, measured, set or written.
+ubatch. Off, nothing is read, measured, set or written. Each record's `step` is the graph index of its own phase - the
+phase named by the producer, not the number of rows a batch happens to carry - and the wait that closes a traced graph
+is the trace's own, so a traced request pays a host wait no untraced request sees.
 
-- Fixed first (`code`): the tests are their own commit - the rule driver's 133 checks, the writer's path driven
+- Fixed first (`code`): the tests are their own commit - the rule driver's 133 checks, its mode that names a phase per
+  call, the writer's path driven
   through the binary, the structure of the two files read from the source, the launch comparison, and the export tool's
   structure-only mode - and the implementation is what turns them green.
 - Shown so far (`measured-here`, the recipe host, no card): the package's 71 tests pass with the four trace tests among
