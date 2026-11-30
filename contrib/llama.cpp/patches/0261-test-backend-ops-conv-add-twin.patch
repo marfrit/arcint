@@ -1,7 +1,7 @@
 0261: the conv + residual add twin in test-backend-ops: the fused pattern against the chain in one graph, the halves bit-equal on the card (a card check, not a CPU proof).
 
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 4ea512a..d0edcfd 100644
+index 52cb779..2897030 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
 @@ -5129,6 +5129,79 @@ struct test_ssm_conv_bias_silu : public test_case {
@@ -84,7 +84,7 @@ index 4ea512a..d0edcfd 100644
  // GGML_OP_SSM_SCAN
  struct test_ssm_scan : public test_case {
      const ggml_type type;
-@@ -13399,6 +13472,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -13500,6 +13573,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          }
      }
  
@@ -106,7 +106,7 @@ index 4ea512a..d0edcfd 100644
      test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 16, 1, 1024, 1, 32, 4)); // Mamba-1
      test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 96, 64, 128, 8, 1, 1)); // Nemotron-3-Puzzle decode (scan path, unused warp in last block)
      test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 96, 64, 16, 8, 300, 2, false, /*K=*/1, /*weak_decay=*/true)); // d_state=96 SSD multi-chunk (partial 2nd chunk, 2 seqs)
-@@ -15816,6 +15904,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -15930,6 +16018,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
          }
      }
  
