@@ -796,7 +796,7 @@ TEST(outids_partial_segment_keeps_no_ids) {
     // The Responses body has no stop field (the request mapping refuses an
     // unknown key), so the sampler the request runs with carries the stop
     // sequence; drive's stop matcher is the one the server uses.
-    p1.chat.input.sampler.stop = {"swe"};
+    p1.chat.input.sampler.stop = {"wer"};
     json b1;
     if (!run_turn(fx, p1, b1)) return;
     CHECK_EQ(str_field(b1, "status", "turn 1"), std::string("completed"));
@@ -1073,7 +1073,7 @@ TEST(outids_return_output_ids_is_a_boolean_and_null_when_cut) {
     body["arcint"] = json{{"v", 1}, {"return_output_ids", true}};
     PreparedResponse p1;
     if (!prepare_turn(fx, body, p1)) return;
-    p1.chat.input.sampler.stop = {"swe"};
+    p1.chat.input.sampler.stop = {"wer"};
     json b1;
     if (!run_turn(fx, p1, b1)) return;
     const json* a = nullptr;
@@ -1199,7 +1199,7 @@ TEST(outids_stored_flag_follows_the_request_field) {
         body["arcint"] = json{{"v", 1}, {"return_output_ids", false}};
         PreparedResponse p1;
         if (!prepare_turn(fx, body, p1)) return;
-        p1.chat.input.sampler.stop = {"swe"};
+        p1.chat.input.sampler.stop = {"wer"};
         json b1;
         if (!run_turn(fx, p1, b1)) return;
         const json* a = nullptr;
