@@ -14260,8 +14260,8 @@ modelled only.
 ## 0267-opencl-kq-id2d-dispatch.patch
 
 0267: the 2D-block int8 expert GEMM's switch, its program's build, its gate at the two MUL_MAT_ID sites and its
-launch. With `GGML_OPENCL_KQ_MM_ID_I8_2D` unset, empty or `0` nothing is read, compiled, created, allocated or
-printed, and every launch runs the kernels, the route, the tile and the grid it ran before.
+launch. With `GGML_OPENCL_KQ_MM_ID_I8_2D` unset, empty or `0` the switch's own `getenv` is read and nothing else
+is: nothing is compiled, created, allocated or printed, and every launch runs the kernels, the route, the tile and the grid it ran before.
 
 **The switch** (`code`, `ggml_cl_id2d_asked`): read once a process; only the exact text `1` turns the arm on
 (`kq_id2d_wanted`). Any other non-empty text but `0` is off and prints, at most once a process, level WARN,
