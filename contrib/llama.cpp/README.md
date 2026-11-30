@@ -14152,6 +14152,111 @@ failed" (loop-control mode, least rows and small pair; depth-mix switch and fold
 effective, and its source cell at `failures=5`. The product carries the 1.8.4 bodies and, for the port, a stub
 with the 1.8.4 parse; 0268 makes the sites call it, 0269 changes the unset bodies.
 
+## 0266-opencl-kq-id2d-kernels.patch
+
+0266: the 2D-block int8 expert GEMM's rule bodies and its program text -- MUL_MAT_ID for a prompt batch, IQ4_NL
+and Q8_0 experts, the arm `id2d`. Opt-in (`GGML_OPENCL_KQ_MM_ID_I8_2D=1`, read by 0267); this patch changes no
+launch: the text is not built until 0267 builds it. The tests are 0264 (the rule) and 0265 (the card cases).
+
+**Why** (`measured-here`, the Arc Pro B60): MUL_MAT_ID is 359.5 ms of a 1,013.7 ms 1,024-token chunk of served
+Inkling 2 Mini at depth 32,768 and of a 656.8 ms chunk at depth 0, 323.6 ms of it `kernel_mul_mm_id_iq4_nl_i8_wide`;
+on the same card the dense Q8_0 2D int8 kernel (`kernel_mul_mm_kq2d_q8_0_i8`, 0220) runs 77.4 TOPS and the expert
+tile 11.9 (op rows). `code`: the wide tile stages its activations in local memory with two barriers a 256 of K and
+gathers its weights per lane; the dense kernel reads both operands by 2D block reads and has no local memory. The
+operator ordered the expert GEMM onto that structure (2026-11-29), opt-in, and accepted that it leaves 0190's
+reference geometry (the staged block of the reference tile) and that its rounding order may differ: it is judged by
+the KL gate on the card.
+
+**The rule** (`code`, `kernels/kq_i8_ops.inc`; 0264's stubs get their bodies, nothing else in the file changes).
+Shared part, the text the id2d program gets prepended: `kq_id2d_col` (the source column of a packed row's pair,
+`((p % n_used) % ne11) + (p / n_used) * ne11`), `kq_id2d_xq` (`s * ne00 + k`: packed rows of K bytes, back to
+back), `kq_id2d_xd` (`kb * tp + s`: the scales block-major at pitch `tp`), `kq_id2d_groups` (`(count + 7) / 8`).
+Host part: `kq_id2d_wanted` (only the exact text `1`), `kq_id2d_refusal` with its verdicts in order -- not-asked,
+short-batch, sg8, not-i8, not-built, expert-cache, type, shape, limit, align -- `kq_id2d_reason`, `kq_id2d_logged`
+(every verdict but ok, not-asked and short-batch prints), `kq_id2d_path` (what runs instead: the caller's own
+name off the int8 arm, else `xt64`, `wide` or `i8`) and `kq_id2d_plan` (tile 32, the route's bound, the scale
+pitch `((n_pairs + 62) / 32) * 32`, the packed sizes). SHAPE takes K as a multiple of 32, not of 256 as the dense
+gate does: the served down projection is K 1,152 = 4.5 x 256, and a gate copied from the dense one would refuse
+half of the served launches. The mutations are in the product text behind `KQ_ID2D_RED`: 1 the dense K rule,
+2 the column's modulo dropped (CPU test only: it reads past the activation, never defined in a kernel build),
+3 the pitch without its overhang, 4 a slice's partial last group dropped (CPU and card).
+
+**The program** (`code`, `kernels/mul_mm_id_i8_2d.cl`, new; `kq_i8_ops.inc` is prepended, as for the grouped
+matvec's program). Four kernels:
+- `kernel_id2d_pack`: one sub-group a packed row. Routed pairs are not consecutive tokens and a block read takes
+  consecutive rows, so the per-column int8 activation (today's quantizer, its codes and per-32 scales unchanged)
+  is copied once a route into the route's order: row `s` holds the pair `pairs[s]`, by 512- and 64-byte block
+  copies; the scales go to the block-major plane and the pair's output offset (`kq_idg_tok * nb2 +
+  kq_idg_slot * nb1`) to an offset buffer, so no GEMM lane divides.
+- `kernel_mul_mm_id2d_q8_0_i8`, `kernel_mul_mm_id2d_iq4_nl_i8`: the dense kernel's structure. A lane is a weight
+  row; a sub-group's sixteen rows of a K block come by one transposed 2D block read from the flat code plane (one
+  surface of `n_expert * ne01` rows; 32 bytes are one Q8_0 block or two IQ4_NL blocks); the pairs are the DPAS a
+  operand, 32 packed rows x 32 codes a 2D block read, shared by the work-group's sub-groups through L1; no local
+  memory; the next block's codes and activation rows are read a block ahead; a work-group barrier every 256
+  blocks of K (the dense kernel's 32 super-blocks). A work-group is a (route tile, row band), the tile the fast
+  grid dimension.
+- `kernel_id2d_probe`: one work-item writes what the program was built with (`kq_id2d_groups(15)`, the mutation's
+  number, the pairing, the decode); 0267 reads it back at load, so a red build proves its option reached the
+  program.
+
+What differs from the dense kernel (`code`):
+- **Scales per 32 of K**, not per 256: the activation keeps today's quantizer, so the int8 codes and scales are
+  the wide tile's own and K need not be a multiple of 256. The sum is written as the wide tile writes it, `acc +=
+  float(dot) * ws * xs`, K ascending. The price is one multiply a DPAS a 32-block more than the dense kernel pays.
+  A scale per 256 would be cheaper and is not taken: it changes the quantization (the lossy class).
+- **Two route tiles a work-group** (`ID2D_PAIR`, default 1): the route stays at 32 pairs a tile (0264 fixes
+  that), and a work-group takes two consecutive tiles of one expert, so one weight read and one IQ4_NL decode
+  serve 64 pairs and an expert's weights are walked once per 64 pairs. A tile at an even place among its expert's
+  tiles leads and takes the next; one at an odd place returns at once; the place is found by halving back along
+  the tile list (ten loads at most). `-DID2D_PAIR=0` runs every tile alone.
+- **Group skip**: an 8-pair group past the tile's count is skipped by the whole work-group (`kq_id2d_groups`).
+  The K loop is built once for each state of the two tiles (both full / the second partial / one full / one
+  partial), so the loop taken has no branch on it.
+- **K not a multiple of 128**: the loop walks four blocks at a time (a lane's four block scales are one load) and
+  runs the remaining blocks one at a time; an IQ4_NL read never leaves its row, an odd block count included (the
+  last block is read with the one before it).
+- **IQ4_NL's decode**: a 256-entry table a code byte, 16 gathers a block (default), or `-DID2D_KV_MUX`, the
+  table as a mux tree with no memory read (`mul_mm_id_i8_sg8.cl`'s form).
+- **The extension's stated limits are kept** (`cl_intel_subgroup_2d_block_io`: origins on 64 bytes, widths of 64
+  bytes to 2^24, pitches multiples of 16, heights under 2^24, byte reads at multiples of 4). The packed codes have
+  64 rows of padding that the surface's height names, so a tile's read past the last pair is inside the surface;
+  a sub-group past the rows (a band's padding) reads the expert's last sixteen rows and stores nothing. A surface
+  narrower than 64 bytes (K under 64 for Q8_0, under 128 for IQ4_NL) is refused by 0267's geometry check.
+
+**Checked** (`measured-here`, the recipe host, no card):
+- `test-opencl-kq-i8` on this patch alone: 10 FAIL lines, all `id2d src` (the dispatch text is 0267's); the
+  rule's 347 checks (gate 178, plan 60, pack 109) and the 5 checks on the program's text are green.
+- The mutations, the test compiled with each: `KQ_ID2D_RED=1` 26 FAIL (gate; every one a K 1,152, K 640 or K 32
+  row, the K 2,304 rows green), `=2` 12 (pack, the broadcast column; `ne11 = 8` green), `=3` 32 (plan 20, pack
+  12), `=4` 9 (pack: the three served routings and the tails, twice each, and the count sweep; the two even
+  slopes green), `=0` 0. These are the numbers 0264 names.
+- Offline compile for the card's target (ocloc 26.27.1, `bmg-g21`, the backend's options, CL 3.0, 256 GRF), five
+  variants (default, `ID2D_PAIR=0`, `ID2D_KV_MUX`, both, `KQ_ID2D_RED=4`): 5 of 5 build; every kernel grf 256,
+  simd 16 (the probe 32), scratch 0, no stack call, no `_1_` retry, no private-memory access in the ISA.
+- The ISA of the K loop, both tiles full (instructions a DPAS; the loop is four 32-blocks): Q8_0 974 / 32 =
+  30.4, of them 8 conversions, 8 multiplies and 8 fused multiply-adds a DPAS, with 18 loads and 12 block reads a
+  loop; the dense kernel compiled the same way 711 / 32 = 22.2. IQ4_NL with the table 1,411 / 32 = 44.1 (82
+  loads, 64 of them the table's), with the mux tree 1,980 / 32 = 61.9 (18 loads). Unpaired: Q8_0 520 / 16 = 32.5,
+  IQ4_NL 967 / 16 = 60.4 (table), 1,534 / 16 = 95.9 (mux).
+- The programs that already get `kq_i8_ops.inc` prepended (the int8 tile, the wide tile at 32 and at 64 pairs,
+  the grouped matvec), compiled with the base's text and with this one: 169 of 169 kernels have the same ISA.
+- A host model of the kernels' index logic (the K loops' reads for 2 to 199 blocks, the IQ4_NL pair and half
+  choice, the table against `kq_i8_decode_iq4nl`'s values, the pairing against a count of 64-pair tiles over
+  3,000 routings): no mismatch. A model, not the kernels.
+
+**Not known** (`inference` where a reason is given): whether the pairing, and which decode, is faster on a card.
+The table is the default because the wide tile's lookup is also a gather and its cost is on record (IQ4_NL 3.68
+against Q8_0's 3.20 ms a launch on the same tile); the mux tree has 40 % more instructions a DPAS and no loads.
+The instruction counts say the Q8_0 loop is at 1.37 x the dense kernel's count a DPAS, the per-32 scale's
+multiply being the difference; they are not a rate. No inline vISA is used: that waits for a measured gap on the
+card and names its loop then (the candidates the ISA shows are the int-to-float conversions before the scaling
+and the table's index arithmetic).
+
+**Card evidence owed**: everything a card decides -- the launches, 0265's 40 cases, the TAKEN lines, the mutation
+on the card, the rates, the KL row. The steps and the expected numbers are in 0267's section. No card case reaches
+the blocks past a multiple of 128 of K (the served K are 1,152 and 2,304): that path is compile-checked and
+modelled only.
+
 ## 0268-inkling-fa-port-switch-sites.patch
 
 **Why** (`code`): the port's switch was parsed inline in three places - the model's graph, the graph inputs and
