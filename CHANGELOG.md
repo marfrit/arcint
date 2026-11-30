@@ -182,6 +182,9 @@ power limits (Arc Pro B60 200 W, Arc Pro B70 275 W). SE: the standard error of t
   chain. A DFlash2 drafter is unchanged (off, and a given nonzero K refused).
 
 **Measured and closed since 1.8.3:**
+- Footnote (added 2026-11-30) to the 32k KL rows: the 32k CPU base's original on the recipe host was
+  deleted; the kept copy is identified with it by size, mtime and the handover record; its log says no OpenCL
+  platform; sha256 195a5e8f3c1ba48d1f4b49fcc1cd01a14fe1325308689b284536938d9670f578.
 - **The loop controller's KL at the 8:4 target** (1.8.3's "owed", twice: 0221 and 0226). Inkling 2 Mini at q8_0 K
   / q4_0 V on the Arc Pro B60, uncapped, mean KL and top-1 agreement against the CPU base,
   `GGML_OPENCL_LOOP_CONTROL=f32` minus off (`measured-here`): at 2k +0.000049 nats / -0.08 pt on 1,024-row
@@ -394,7 +397,11 @@ answers right (`measured-here`). The defaults of the opt-in switches are unchang
   the new configuration above every round of the unit: prefill at 4k +17.9 % (1,304 against 1,106 t/s), at 32k
   +20.0 % (1,096 against 913), decode at depth 0 +9.4 % (42.96 against 39.27), at 32k +9.1 % (31.38 against 28.76).
   Token level the 8:4 cache costs what was known when it was chosen: KL against the CPU reference 0.0084 against
-  0.0026 at 2k and 0.0151 against 0.0059 at 32k, top-1 -1.4 to -1.7 pt. The agent-level check, one run on this
+  0.0026 at 2k and 0.0151 against 0.0059 at 32k, top-1 -1.4 to -1.7 pt.
+  Footnote (added 2026-11-30) to this release's 32k KL rows: the 32k CPU base's original on the recipe host was
+  deleted; the kept copy is identified with it by size, mtime and the handover record; its log says no OpenCL
+  platform; sha256 195a5e8f3c1ba48d1f4b49fcc1cd01a14fe1325308689b284536938d9670f578.
+  The agent-level check, one run on this
   configuration (a served unit, the pi agent, thinking medium; `measured-here`, verified on an x64 build host): the
   JIT task of the earlier agent runs (35 "bad argument type" trace aborts in one benchmark script: a fix, a regression
   test and the CI script), the same base and prompt. PASS: one commit after ~120 min (190 turns, 189 tool calls);
@@ -658,6 +665,8 @@ answers right (`measured-here`). The defaults of the opt-in switches are unchang
   top 98.03 % both; the capital, the 44k needle and the acceptance task right with it on. f32 is the arm (bf16 is not
   faster); the KL at the 8:4 target (q8_0:q4_0) is owed. The knob stays off by default until the operator changes it
   (`contrib/llama.cpp/README.md`, 0221).
+  Footnote (added 2026-11-30) to the KL row: its CPU base was made on the card host with `-ngl 0 --device none`,
+  the backend not logged; the timing (225 s per 4,096-token pass) says CPU.
   Served reach: the card window ran its served processes with arcint's `-v` and saw the TAKEN line (1,536 calls a
   4,096-token pass); the stacked series' first check ran a unit without `-v`, and the line was INFO, which arcint
   keeps for its verbose level, so it could not show. Since 0224 it is WARN (below). On the stacked series with every
