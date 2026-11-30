@@ -1,5 +1,5 @@
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 35ed9be..c7e3776 100644
+index 35ed9be..cdba772 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
 @@ -24,6 +24,7 @@
@@ -1556,26 +1556,25 @@ index 35ed9be..c7e3776 100644
  
      out_buf    = temp.data;
      out_offset = 0;
-@@ -26589,7 +27368,8 @@ static void ggml_cl_fa_paged_delay(ggml_backend_opencl_context * ctx) {
-     CL_CHECK(clSetKernelArg(o.delay_kernel, 0, sizeof(cl_mem), &o.delay_buf));
+@@ -26590,6 +27369,7 @@ static void ggml_cl_fa_paged_delay(ggml_backend_opencl_context * ctx) {
      CL_CHECK(clSetKernelArg(o.delay_kernel, 1, sizeof(cl_uint), &nn));
      const size_t gws[1] = { 1 };
--    CL_CHECK(clEnqueueNDRangeKernel(ctx->queue, o.delay_kernel, 1, nullptr, gws, nullptr, 0, nullptr, nullptr));
-+    CL_CHECK(clEnqueueNDRangeKernel(ctx->queue, o.delay_kernel, 1, nullptr, gws, nullptr, 0, nullptr, ggml_cl_ftrace_evp(ctx)));
+     CL_CHECK(clEnqueueNDRangeKernel(ctx->queue, o.delay_kernel, 1, nullptr, gws, nullptr, 0, nullptr, nullptr));
 +    ggml_cl_ftrace_launch(ctx, o.delay_kernel, nullptr);
      ++o.delay_kernels;   // 0130r: the request's summary says how many spans were lengthened
  }
  
-@@ -26858,7 +27638,7 @@ static void ggml_cl_fa_paged_overlap_graph(ggml_backend_opencl_context * ctx) {
-         // 0130p: profiling only for the copy queue when the switch is on; an off switch keeps
+@@ -26859,7 +27639,8 @@ static void ggml_cl_fa_paged_overlap_graph(ggml_backend_opencl_context * ctx) {
          // the queue exactly as before (properties 0). The compute queue's profiling is the
          // build's GGML_OPENCL_PROFILING, not a runtime choice.
--        const cl_command_queue_properties cqp = ggml_cl_fa_paged_timeline() ? CL_QUEUE_PROFILING_ENABLE : 0;
-+        const cl_command_queue_properties cqp = (ggml_cl_fa_paged_timeline() ? CL_QUEUE_PROFILING_ENABLE : 0) | ggml_cl_ftrace_queue_props();
-         o.q = clCreateCommandQueue(ctx->context, ctx->device, cqp, &err);
+         const cl_command_queue_properties cqp = ggml_cl_fa_paged_timeline() ? CL_QUEUE_PROFILING_ENABLE : 0;
+-        o.q = clCreateCommandQueue(ctx->context, ctx->device, cqp, &err);
++        // the trace's knob adds its property at the creation itself, the line above staying as the FA item pinned it
++        o.q = clCreateCommandQueue(ctx->context, ctx->device, cqp | ggml_cl_ftrace_queue_props(), &err);
          CL_CHECK(err);
      }
-@@ -27247,7 +28027,8 @@ static void ggml_cl_fa_paged_verify(ggml_backend_opencl_context * ctx, const ggm
+     if (ggml_cl_fa_paged_timeline() && o.tl_graph < 0 && o.tl_graphs_seen <= 4 && o.tl.empty()) {
+@@ -27247,7 +28028,8 @@ static void ggml_cl_fa_paged_verify(ggml_backend_opencl_context * ctx, const ggm
          CL_CHECK(clSetKernelArg(o.verify_kernel, 6, sizeof(cl_mem), &out));
          size_t gws[2] = { (size_t) nc, gy };
          CL_CHECK(clEnqueueNDRangeKernel(ctx->queue, o.verify_kernel, 2, nullptr, gws, nullptr,
@@ -1585,7 +1584,7 @@ index 35ed9be..c7e3776 100644
          std::vector<uint32_t> dev((size_t) nc*gy);
          CL_CHECK(clEnqueueReadBuffer(ctx->queue, out, CL_TRUE, 0, dev.size()*sizeof(uint32_t),
                  dev.data(), 0, nullptr, nullptr));
-@@ -27313,6 +28094,7 @@ static void ggml_cl_fa_paged_verify3_hash_read(ggml_backend_opencl_context * ctx
+@@ -27313,6 +28095,7 @@ static void ggml_cl_fa_paged_verify3_hash_read(ggml_backend_opencl_context * ctx
      cl_event wl[1] = { ws != nullptr ? *ws : nullptr };
      CL_CHECK(clEnqueueNDRangeKernel(ctx->queue, o.verify_kernel, 2, nullptr, gws, nullptr,
              nw, nw ? wl : nullptr, kev));
@@ -1593,17 +1592,15 @@ index 35ed9be..c7e3776 100644
      host.resize((size_t) nc*gy);
      // CL_FALSE: the graph does not wait for it; the event is waited at the next graph's start
      CL_CHECK(clEnqueueReadBuffer(ctx->queue, out, CL_FALSE, 0, host.size()*sizeof(uint32_t),
-@@ -27399,7 +28181,8 @@ static void ggml_cl_fa_paged_verify3_post(ggml_backend_opencl_context * ctx, boo
-         // the first streamed row's chunk 0: 1 byte, so exactly one chunk's hash changes
+@@ -27400,6 +28183,7 @@ static void ggml_cl_fa_paged_verify3_post(ggml_backend_opencl_context * ctx, boo
          const unsigned char pat = 0xA5;
          const cl_ulong off = e.base[0] + (cl_ulong) e.rows[0] * e.stride[0];
--        CL_CHECK(clEnqueueFillBuffer(ctx->queue, e.buf[0], &pat, 1, off, 1, 0, nullptr, nullptr));
-+        CL_CHECK(clEnqueueFillBuffer(ctx->queue, e.buf[0], &pat, 1, off, 1, 0, nullptr, ggml_cl_ftrace_evp(ctx)));
+         CL_CHECK(clEnqueueFillBuffer(ctx->queue, e.buf[0], &pat, 1, off, 1, 0, nullptr, nullptr));
 +        ggml_cl_ftrace_command(ctx, "clEnqueueFillBuffer", nullptr);
          o.v_self3_done = 1;
          ++o.self3_writes;   // 0130r: the request's summary counts the injected write
          GGML_LOG_WARN("ggml_opencl: paged FA post-FA self-test: node %d page %d chunk 0 one byte written after the FA\n",
-@@ -27464,7 +28247,8 @@ static void ggml_cl_fa_paged_verify4_selftest(ggml_backend_opencl_context * ctx,
+@@ -27464,7 +28248,8 @@ static void ggml_cl_fa_paged_verify4_selftest(ggml_backend_opencl_context * ctx,
      if (e == nullptr || e->rows.empty()) return;
      const unsigned char pat = 0xA5;
      const cl_ulong off = e->base[0] + (cl_ulong) e->rows[0] * e->stride[0];
@@ -1613,7 +1610,7 @@ index 35ed9be..c7e3776 100644
      o.v_self4_done = 1;
      ++o.self4_writes;
      GGML_LOG_WARN("ggml_opencl: paged FA post-read self-test: node %d page %d chunk 0 one byte written "
-@@ -27740,9 +28524,11 @@ static void ggml_cl_fa_kv_stream_pages(ggml_backend_opencl_context * backend_ctx
+@@ -27740,9 +28525,11 @@ static void ggml_cl_fa_kv_stream_pages(ggml_backend_opencl_context * backend_ctx
                             (unsigned long long) (sv_off + (cl_ulong) p*vb), vb, hv_size);
              }
              CL_CHECK(clEnqueueCopyBuffer(cq, sk, k_buf, so + (cl_ulong) p*kb,
@@ -1627,7 +1624,7 @@ index 35ed9be..c7e3776 100644
          } else {
              CL_CHECK(clEnqueueWriteBuffer(cq, k_buf, CL_FALSE, dk, (size_t) kb,
                                            hk + (size_t) p*kb, nw, nw ? wl : NULL, NULL));
-@@ -31288,9 +32074,11 @@ static void ggml_cl_mul_mat_q4_0_f32_adreno_ila(ggml_backend_t backend, const gg
+@@ -31288,9 +32075,11 @@ static void ggml_cl_mul_mat_q4_0_f32_adreno_ila(ggml_backend_t backend, const gg
                  (size_t)K * N_pad * sizeof(float), NULL, &err), err));
              const float zero = 0.0f;
              CL_CHECK(clEnqueueFillBuffer(backend_ctx->queue, b_padded, &zero, sizeof(zero),
@@ -1641,7 +1638,7 @@ index 35ed9be..c7e3776 100644
          } else {
              region.origin = offset1;
              region.size   = (size_t)K * N * sizeof(float);
-@@ -33198,8 +33986,10 @@ static void ggml_cl_mul_mat_q4_k_f32_adreno_ila(ggml_backend_t backend, const gg
+@@ -33198,8 +33987,10 @@ static void ggml_cl_mul_mat_q4_k_f32_adreno_ila(ggml_backend_t backend, const gg
          } else {
              CL_CHECK((b_padded = clCreateBuffer(context, CL_MEM_READ_WRITE, (size_t)K * N_pad * sizeof(float), NULL, &err), err));
              const float zero = 0.0f;
@@ -1654,7 +1651,7 @@ index 35ed9be..c7e3776 100644
              b_buf = b_padded;
          }
  
-@@ -33931,8 +34721,10 @@ static void ggml_cl_mul_mat_q6_K_f32_adreno_ila(ggml_backend_t backend, const gg
+@@ -33931,8 +34722,10 @@ static void ggml_cl_mul_mat_q6_K_f32_adreno_ila(ggml_backend_t backend, const gg
          } else {
              CL_CHECK((b_padded = clCreateBuffer(context, CL_MEM_READ_WRITE, (size_t)K * N_pad * sizeof(float), NULL, &err), err));
              const float zero = 0.0f;
@@ -1667,7 +1664,7 @@ index 35ed9be..c7e3776 100644
              b_buf = b_padded;
          }
  
-@@ -34519,8 +35311,10 @@ static void ggml_cl_mul_mat_q5_K_f32_adreno_ila(ggml_backend_t backend, const gg
+@@ -34519,8 +35312,10 @@ static void ggml_cl_mul_mat_q5_K_f32_adreno_ila(ggml_backend_t backend, const gg
          } else {
              CL_CHECK((b_padded = clCreateBuffer(context, CL_MEM_READ_WRITE, (size_t)K * N_pad * sizeof(float), NULL, &err), err));
              const float zero = 0.0f;
@@ -1680,7 +1677,7 @@ index 35ed9be..c7e3776 100644
              b_buf = b_padded;
          }
  
-@@ -34912,7 +35706,8 @@ static cl_mem ggml_cl_mul_mat_dequant_quant_to_f16(
+@@ -34912,7 +35707,8 @@ static cl_mem ggml_cl_mul_mat_dequant_quant_to_f16(
              size_t gws[] = { (size_t)(((p_ne01 + 63) / 64) * 64), 1, 1 };
              size_t lws[] = { 64, 1, 1 };
              ggml_cl_round_up_global_work_size(gws, lws, 3);
@@ -1690,7 +1687,7 @@ index 35ed9be..c7e3776 100644
              restored = true;
          } else if (tensor->type == GGML_TYPE_Q4_0 &&
                     use_adreno_kernels(backend_ctx, parent) &&
-@@ -34937,7 +35732,8 @@ static cl_mem ggml_cl_mul_mat_dequant_quant_to_f16(
+@@ -34937,7 +35733,8 @@ static cl_mem ggml_cl_mul_mat_dequant_quant_to_f16(
              size_t gws[] = { n_blk, 1, 1 };
              size_t lws[] = { 1, 1, 1 };
              ggml_cl_round_up_global_work_size(gws, lws, 3);
@@ -1700,7 +1697,7 @@ index 35ed9be..c7e3776 100644
  
              CL_CHECK(clReleaseMemObject(buf_tq));
              CL_CHECK(clReleaseMemObject(buf_td));
-@@ -34967,7 +35763,8 @@ static cl_mem ggml_cl_mul_mat_dequant_quant_to_f16(
+@@ -34967,7 +35764,8 @@ static cl_mem ggml_cl_mul_mat_dequant_quant_to_f16(
              size_t gws_rec[] = { n_blocks, 1, 1 };
              size_t lws_rec[] = { 1, 1, 1 };
              ggml_cl_round_up_global_work_size(gws_rec, lws_rec, 3);
@@ -1710,7 +1707,7 @@ index 35ed9be..c7e3776 100644
          }
  
          (void) parent_row_blocks;
-@@ -35042,7 +35839,8 @@ static cl_mem ggml_cl_mul_mat_dequant_quant_to_f16(
+@@ -35042,7 +35840,8 @@ static cl_mem ggml_cl_mul_mat_dequant_quant_to_f16(
      size_t gws[3] = { (size_t) nblk0, (size_t) ne1_, (size_t) (ne2_ * ne3_) };
      size_t lws[3] = { 1, 1, 1 };
      ggml_cl_round_up_global_work_size(gws, lws, 3);
@@ -1720,7 +1717,7 @@ index 35ed9be..c7e3776 100644
  
      // release the reconstructed aos if
      //  1. it was actually reconstructed
-@@ -35273,7 +36071,7 @@ static bool ggml_cl_bank_stream(ggml_backend_opencl_context * ctx, const ggml_te
+@@ -35273,7 +36072,7 @@ static bool ggml_cl_bank_stream(ggml_backend_opencl_context * ctx, const ggml_te
          if (it->second != 0 || bs.order.size() < 2) return false;
          // the first tensor again: a new graph, the order complete
          cl_int err;
@@ -1729,7 +1726,7 @@ index 35ed9be..c7e3776 100644
          if (bs.ring.empty()) bs.ring.resize(K);   // kept across a relearn (it only grows)
          for (auto & b : bs.ring) b.allocate(ctx->context, bs.max_bytes);
          size_t alias_blocks = 0;
-@@ -40194,7 +40992,8 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
+@@ -40194,7 +40993,8 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
          const bool cache_t = (ln > 6 && strcmp(nm + ln - 6, ".slots") == 0) || (ln > 5 && strcmp(nm + ln - 5, ".bank") == 0);
          if (cache_t && gemm) {   // the matvec writes a skipped pair's zeros itself
              const cl_float zero = 0.0f;
