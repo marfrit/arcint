@@ -248,12 +248,12 @@ index 0000000..c9dbc2e
 +// 0276 stub: no file was opened, so there is nothing to close.
 +void ggml_ftrace_close(void) {}
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index f6fcc61..d1312cb 100644
+index 766d766..81de9f4 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -495,6 +495,10 @@ target_compile_definitions(test-opencl-conv-add PRIVATE
- # unit's value, not off - in the pure parse functions of ggml.c and of fa_port_gate.h, device-free
- llama_build_and_test(test-inkling-defaults.cpp LINK ggml)
+@@ -499,6 +499,10 @@ llama_build_and_test(test-inkling-defaults.cpp LINK ggml)
+ # the switch's own functions on it, device-free (red until the parse helper is implemented)
+ llama_build_and_test(test-inkling-switch-parse.cpp LINK ggml)
  
 +# patch 0276 (the Fusionator trace): the knob's rules and the structure-only driver of the writer's path -
 +# the rules are red until the implementation (0277-0279)
