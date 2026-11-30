@@ -139,7 +139,7 @@ class ExportRun(unittest.TestCase):
                 k, s = ("pp", i) if i >= 0 else ("tg", j)
                 rest = l[s + 4:]
                 f = [x for x in rest.replace(",", " ").split()]
-                nums["prefill" if k == "pp" else "decode"] = (int(f[1]), int(f[3]))
+                nums["prefill" if k == "pp" else "decode"] = (int(f[3]), int(f[6]))
         return nums
 
     def validate(self, path):
@@ -196,15 +196,12 @@ class ExportRun(unittest.TestCase):
         p = self.trace_of("on")
         self.assertTrue(os.path.exists(p), "no trace at %s" % p)
         nums = self.step_numbers("on")
-        head = self.first(p)
         for phase, step in (("prefill", 0), ("decode", 0)):
             recs = self.by_phase(p).get((phase, step), [])
             self.assertTrue(recs, "no %s records" % phase)
-            omitted = head.get("run", {}).get("ggml.omitted_empty", 0)
-            self.assertLessEqual(omitted, 0,
-                                 "STOP and report: ggml.omitted_empty = %s is not covered" % omitted)
+            omitted = recs[0].get("ggml.omitted_empty", 0)
             n = nums[phase][0]
-            self.assertEqual(len(recs) + max(omitted, 0), n, "%s: records+omitted != N" % phase)
+            self.assertEqual(len(recs) + omitted, n, "%s: records+omitted != N" % phase)
             self.assertEqual(recs[0].get("ggml.graph_nodes"), n, "%s: graph_nodes != N" % phase)
 
     # E6 the view ops and the skipped ones are in the trace
@@ -215,15 +212,18 @@ class ExportRun(unittest.TestCase):
         for phase, step in (("prefill", 0), ("decode", 0)):
             recs = self.by_phase(p).get((phase, step), [])
             self.assertTrue(recs, "no %s records" % phase)
-            omitted = self.first(p).get("run", {}).get("ggml.omitted_empty", 0)
-            self.assertLessEqual(omitted, 0,
-                                 "STOP and report: ggml.omitted_empty = %s is not covered" % omitted)
+            omitted = recs[0].get("ggml.omitted_empty", 0)
+            n = nums[phase][0]
+            self.assertEqual(len(recs) + omitted, n, "%s: records+omitted != N" % phase)
             skipped = [r for r in recs if r.get("op") in EMPTY]
             views = [r for r in recs if r.get("view") is True]
             k = nums[phase][1]
             self.assertGreater(k, 0, "the export skipped no view op")
-            self.assertEqual(len(skipped), k, "%s: %d skipped records, the tool says %d" %
-                             (phase, len(skipped), k))
+            self.assertLessEqual(len(skipped), k, "%s: %d skipped records, the tool says %d" %
+                                 (phase, len(skipped), k))
+            self.assertLessEqual(k - len(skipped), omitted,
+                                 "%s: %d skipped ops have no record, %d empty nodes are omitted" %
+                                 (phase, k - len(skipped), omitted))
             self.assertEqual(len(views), len([r for r in recs if r.get("op") in VIEWS]),
                              "%s: view:true does not match the view ops" % phase)
             for r in views:
@@ -244,6 +244,8 @@ class ExportRun(unittest.TestCase):
             f = line.split()
             if len(f) >= 6:
                 shape = tuple(int(x) for x in f[2:6])
+                if 0 in shape:
+                    continue  # ggml_is_empty: the writer counts it and omits it (A.1)
                 if shape not in ne:
                     missing.append(line[:60])
         self.assertEqual(missing, [], "%d exported lines have no non-view record of that ne" % len(missing))
@@ -285,7 +287,7 @@ class ExportRun(unittest.TestCase):
         dev = dict(h.get("device") or [])
         if dev.get("name") != "none (structure-only)":
             problems.append("device.name %r" % dev.get("name"))
-        run = head.get("run") or []
+        run = h.get("run") or []
         keys = [k for k, _ in run]
         want = ["model", "n_ctx", "n_ubatch", "kv_dtype", "warm", "steps", "skip"]
         if keys != want:

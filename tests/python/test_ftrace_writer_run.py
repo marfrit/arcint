@@ -123,9 +123,9 @@ class Writer(unittest.TestCase):
         return r
 
     def w(self):
-        """Arm W: TRACE <tmp>/w.ftrace.jsonl, STEPS 2, SKIP 1, FLAGS cell "q" \ x."""
+        """Arm W: TRACE <tmp>/W/w.ftrace.jsonl, STEPS 2, SKIP 1, FLAGS cell "q" \ x."""
         if not hasattr(self, "_w"):
-            trace = os.path.join(self.tmp, "w.ftrace.jsonl")
+            trace = os.path.join(self.tmp, "W", "w.ftrace.jsonl")
             r = self.arm("W", {K_TRACE: trace, K_STEPS: "2", K_SKIP: "1",
                                K_FLAGS: 'cell "q" \\ x'})
             r["trace"] = trace
