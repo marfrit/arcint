@@ -14257,6 +14257,113 @@ on the card, the rates, the KL row. The steps and the expected numbers are in 02
 the blocks past a multiple of 128 of K (the served K are 1,152 and 2,304): that path is compile-checked and
 modelled only.
 
+## 0267-opencl-kq-id2d-dispatch.patch
+
+0267: the 2D-block int8 expert GEMM's switch, its program's build, its gate at the two MUL_MAT_ID sites and its
+launch. With `GGML_OPENCL_KQ_MM_ID_I8_2D` unset, empty or `0` nothing is read, compiled, created, allocated or
+printed, and every launch runs the kernels, the route, the tile and the grid it ran before.
+
+**The switch** (`code`, `ggml_cl_id2d_asked`): read once a process; only the exact text `1` turns the arm on
+(`kq_id2d_wanted`). Any other non-empty text but `0` is off and prints, at most once a process, level WARN,
+`ggml_opencl: GGML_OPENCL_KQ_MM_ID_I8_2D=%s ignored (0 or 1)`.
+
+**The program** (`code`, `ggml_cl_id2d_build`, called in `load_cl_kernels` after the int8 expert programs):
+`kq_i8_ops.inc` + `mul_mm_id_i8_2d.cl` through the optional build path, with the int8 tiles' options (the device's
+CL std, 256 GRF) and then `GGML_OPENCL_KQ_ID2D_OPTS` (measurement and the red case: `-DID2D_PAIR=0`,
+`-DID2D_KV_MUX`, `-DKQ_ID2D_RED=4`). It stands on a sub-group 16 device with the 2D block reads, a base alignment
+that is a multiple of 64 bytes, the int8 arm's quantizer (`kernel_kq_mm_id_quant_i8`) and the route kernel.
+Without one of them, with a source that is missing or empty, a failed compile, a kernel that cannot be created
+or a work-group under one sub-group, the arm is not built for the process: one
+`DOWNGRADE src=opencl path=fallback reason=not-built what=id2d` and one WARN line, `ggml_opencl: the 2D-block
+expert GEMM is not built; today's expert tile stays`. Built, `kernel_id2d_probe` runs once and is read back, and
+one line names what the program itself answers: INFO `ggml_opencl: the 2D-block expert GEMM (MUL_MAT_ID, id2d)
+built: up to %d sub-groups a work-group; the program answers red=%d groups(15)=%d pair=%d kv=%s`, or, when
+`GGML_OPENCL_KQ_ID2D_OPTS` is set, WARN `ggml_opencl: the 2D-block expert GEMM built with
+GGML_OPENCL_KQ_ID2D_OPTS=%s; the program answers red=%d groups(15)=%d pair=%d kv=%s`. A red build answers
+`red=4 groups(15)=1`; an option that did not reach the program answers `red=0 groups(15)=2`.
+
+**The gate** (`code`): the pure function `kq_id2d_refusal`, called for every launch at two sites.
+- `ggml_cl_mul_mat_id_kq` (IQ4_NL), after the 64-pair tile's rule and before the kernel choice, with
+  `short_batch` the int8 arm's own short-batch test, `i8_arm` the arm's verdict, `cache_src` an expert cache's
+  slots / bank or weights in host memory, `type_ok` the type is IQ4_NL.
+- `ggml_cl_mul_mat_id_q8_0_prompt` (Q8_0), after its 64-pair rule and before the route, with `short_batch` 0,
+  `i8_arm` 1, `cache_src` 0, `type_ok` 1 (the function has returned above for a short batch, an expert cache and
+  a switched-off prompt arm).
+- `align_ok` is `ggml_cl_id2d_geometry`: the device's base alignment and the code plane's own origin on 64 bytes,
+  and the surfaces inside the extension's stated limits -- 64 bytes wide at least, a pitch that is a multiple of
+  16. The code plane's row is K bytes for Q8_0 and K / 2 for IQ4_NL, so K under 64 (Q8_0) or under 128 (IQ4_NL)
+  is refused as `align` although SHAPE passes every multiple of 32: a narrower surface is undefined by the
+  extension's text. The scale plane is read by plain loads and needs none of it.
+
+**Both switches** (`code`, the coordinator's decision): with `GGML_OPENCL_KQ_MM_ID_I8_XT=64` and
+`GGML_OPENCL_KQ_MM_ID_I8_2D=1` both set the id2d gate is asked first. The 64-pair rule is still evaluated before
+it (a pure function; the DOWNGRADE line's `path=` needs its result), but its consequences -- the kernel, the
+`TAKEN ... path=xt64` line, its own DOWNGRADE -- now stand after the id2d gate and are reached only by a launch
+it declines. A launch id2d takes prints no line of the 64-pair tile.
+
+**Fallbacks and lines** (`code`): OK runs the arm and returns. Every other verdict runs the launch as before,
+unchanged: the same kernel (the wide tile at 64 or 32 pairs, the narrow tile, or whatever the int8 arm's own
+refusal chose), the same route, quantized activation and grid. No verdict aborts.
+- TAKEN, WARN, once a process a weight type at its first id2d launch:
+  `TAKEN src=opencl op=MUL_MAT_ID type=%s path=id2d tile=32 skip=1` (`iq4_nl` / `q8_0`).
+- DOWNGRADE, once a key, counted, for every verdict `kq_id2d_logged` names:
+  `DOWNGRADE src=opencl op=MUL_MAT_ID type=%s path=%s reason=%s what=id2d`, `path=` the name of what runs
+  instead. With the switch on and `GGML_OPENCL_KQ_MM_ID_I8` unset an IQ4_NL prompt launch gives
+  `type=iq4_nl path=id2 reason=not-i8 what=id2d`, deterministically.
+- not-asked and short-batch print nothing and count nothing.
+
+**The launch** (`code`, `ggml_cl_mul_mat_id_id2d`, one function for both sites; no state of a lane or request):
+- the plan, `kq_id2d_plan`;
+- the route at 32 pairs under the int8 tiles' cache entry and key (`kq_route`), so a layer's projections and a
+  launch the gate declines share it;
+- the activation: today's per-column quantizer under today's key (`kq_id8`), then `kernel_id2d_pack`. The pack's
+  buffers (`prealloc_kq_id2d_q` / `_d` / `_o`) and key live in the backend context beside the quantized
+  activation: the tensor, its buffer, offset and size, the graph count (`kq_id2d`), the route's stamp and the
+  output strides. Another lane's or request's graph is another graph count and repacks; a route that ran again
+  repacks (the order inside an expert is not defined); a layer's gate and up share one pack. The code buffer is
+  allocated with 64 rows of padding and the kernels are given that height;
+- the grid: `global = { max_tiles * 16 * sg, bands, 1 }`, `local = { 16 * sg, 1, 1 }`, the bands cut as the
+  dense 2D kernels cut them (`ggml_cl_q8_2d_shape`: 2,304 rows are 9 bands of 16 sub-groups); a work-group past
+  the device-side tile count, and a tile its neighbour took, return at once;
+- `GGML_OPENCL_BOUNDS=1` checks every buffer of the pack and of the GEMM to the furthest byte a kernel can
+  reach: the planes' whole surface, the packed codes with their padding, the scales to the pitch's end, the
+  offsets, the route, `dst`.
+
+**Checked** (`measured-here`, the recipe host, no card): the applied tree's OpenCL backend compiles and links,
+no warning from the added lines; `test-opencl-kq-i8` 0 FAIL lines, exit 0 (363 id2d checks with the 16 on this
+file's text); the mutation of this file -- the gate's call in `ggml_cl_mul_mat_id_kq` replaced by
+`KQ_ID2D_NOT_ASKED` -- gives 1 FAIL line (the call-site check) and the restored file 0; the CPU control of
+0265's cases 40 of 40 with 40 route lines (the CPU compares with itself: it shows the cases build, not the
+launch).
+
+**Not reached by any test here** (`code`): the launch, the pack and its key across lanes and requests, the three
+load lines, the TAKEN and DOWNGRADE lines at run time. A text check proves the dispatch names the rule, not that
+a launch takes it.
+
+**Card steps and the numbers the arm is expected to show** (`code`, read off 0265's tables and this patch's
+rule; `$U` = the served unit's int8 switches, `GGML_OPENCL_KQ_MM_ID_I8=1 GGML_OPENCL_KQ_MM_ID_I8_WIDE=1
+GGML_OPENCL_KQ_MM_ID_I8_XT=64`; `$T` = `test-backend-ops test -b GPUOpenCL -o MUL_MAT_ID -p 'id2d='`). In every
+step the count of cases that RAN is 40 (the summary line), with 40 `ID2D ROUTE` lines.
+1. Off: `$U $T` -- 40 of 40 OK, no line with `id2d` but the route lines, `TAKEN ... path=xt64` for `iq4_nl` and
+   `q8_0`.
+2. On: `$U GGML_OPENCL_KQ_MM_ID_I8_2D=1 GGML_OPENCL_BOUNDS=1 $T` -- the INFO built line with `red=0
+   groups(15)=2 pair=1 kv=table`; two TAKEN lines, `type=iq4_nl path=id2d tile=32 skip=1` and `type=q8_0
+   path=id2d tile=32 skip=1`; no `path=xt64` line and no `what=id2d` DOWNGRADE (every case is taken: K 1,152 and
+   2,304, 16 tokens and more); 40 of 40 OK.
+3. The refusal that must print: `GGML_OPENCL_KQ_MM_ID_I8_2D=1 $T` (the int8 switch unset) -- exactly one
+   `DOWNGRADE src=opencl op=MUL_MAT_ID type=iq4_nl path=id2 reason=not-i8 what=id2d`, one TAKEN line
+   (`type=q8_0 path=id2d`), 40 of 40 OK.
+4. The mutation: `$U GGML_OPENCL_KQ_MM_ID_I8_2D=1 GGML_OPENCL_KQ_ID2D_OPTS=-DKQ_ID2D_RED=4 $T` -- the WARN built
+   line with `red=4 groups(15)=1` (without it the run is not a red, whatever it counts); 32 FAIL, the cases
+   tagged `u1024a` / `u1024b` / `u1024c` / `tails` / `rand`, and 8 OK, `bal` and `skew`. Any other split is a
+   finding.
+5. An ignored text: `$U GGML_OPENCL_KQ_MM_ID_I8_2D=2 $T` -- one `ignored (0 or 1)` line, the rest as step 1.
+6. The screen (one run an arm, `perf` in place of `test`, 20 cases): off; on; on with
+   `GGML_OPENCL_KQ_ID2D_OPTS=-DID2D_PAIR=0`; on with `-DID2D_KV_MUX`. The arm's reason to exist is the rate: the
+   wide tile measured 11.9 TOPS on these shapes and the dense kernel 77.4.
+7. Served, the coordinator's: the KL row against the CPU base with the arm off and on, and a two-lane and a
+   two-request answer check (the pack's key).
+
 ## 0268-inkling-fa-port-switch-sites.patch
 
 **Why** (`code`): the port's switch was parsed inline in three places - the model's graph, the graph inputs and

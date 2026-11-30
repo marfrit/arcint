@@ -88,6 +88,23 @@ on a default.
 - Not shown: the other served models' graphs node for node on a card, and a served start's load line (the unit
   tests and a source cell stand for both until the next card window).
 
+**2D-block int8 expert GEMM, opt-in** (`GGML_OPENCL_KQ_MM_ID_I8_2D=1`, default off; patches 0264-0267). A prompt
+batch's MUL_MAT_ID over IQ4_NL or Q8_0 experts on Intel Xe2 runs on the structure of the dense Q8_0 2D int8
+kernel: both operands by 2D block reads, no local memory, the int8 activation packed once a route in the route's
+order, two route tiles (64 pairs) a weight decode. The int8 codes and scales are today's; the rounding order may
+differ, so the arm is KL-gated. It leaves the reference tile's geometry that the wide tile (0190) follows
+(operator, 2026-11-29). Asked together with the 64-pair wide tile it is asked first. A launch it declines runs
+as before and says why once a reason; an invalid value prints one line a process and is ignored. Off, nothing
+changes.
+
+- Why (measured on the Arc Pro B60): MUL_MAT_ID is 359.5 ms of a 1,013.7 ms 1,024-token chunk of served Inkling 2
+  Mini at depth 32,768; the dense Q8_0 2D int8 kernel runs 77.4 TOPS there and the expert tile 11.9.
+- Checked without a card: the rule's 363 checks green and each of its five mutations red on the checks it names;
+  the program compiles for the card's target in five variants at 256 GRF with no spill, no retry and no call;
+  the kernels of the programs that share its helper text are unchanged, 169 of 169.
+- **Card evidence owed, all of it**: the 40 op cases, the two TAKEN lines, the mutation on the card, the rate, the
+  KL row against the CPU base, a two-lane answer check. No correctness or speed claim is made until then.
+
 ## 1.8.4 — 2026-11-29
 
 Inkling 2 Mini's own speculative drafter, DSpark, behind `--llama-dflash-gguf` (opt-in; patches 0214-0218,
