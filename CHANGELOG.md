@@ -70,11 +70,14 @@ now count its prompt ids, its output ids (4 bytes an id) and its output text, so
   runner's 1,193 cases green; fourteen red builds, each failing exactly the cases its rule names (15 of the 16
   cases are failed by at least one; the entry-without-ids case is a control).
 - On the card (`measured-here`, the B60 at 200 W, served Inkling 2 Mini, a fresh unit): two-turn continuations
-  with `arcint.return_output_ids`, streamed and with a reasoning-bearing first turn: the second turn's cached
-  tokens equal the first turn's prompt plus output exactly (26 + 50 = 76, 32 + 55 = 87), `arcint.output_ids`
-  holds the first turn's output tokens, no fallback line, the answers right. A first turn cut by
-  `max_output_tokens` (status `incomplete`) is not re-rendered byte for byte, so its continuation takes the
+  with `arcint.return_output_ids`, one streamed and one non-streamed with a reasoning-bearing first turn: the
+  second turn's cached tokens equal the first turn's prompt plus output exactly (26 + 50 = 76, 32 + 55 = 87),
+  `arcint.output_ids` holds the first turn's output tokens, no fallback line, the answers right. A first turn cut
+  by `max_output_tokens` (status `incomplete`) is not re-rendered byte for byte, so its continuation takes the
   `render-differs` fallback (logged once) and is re-tokenized as before.
+- Card row owed: the non-streamed continuation of the re-tokenization class this item is for (a German first
+  answer with ' welches'), with a cap that lets both turns finish; until it is green the item is not in a
+  production unit or a release.
 
 **Conv + residual add fusion, opt-in** (`GGML_OPENCL_FUSE_CONV_ADD=1`, default off; patches 0260-0262). Inkling 2
 Mini's short convolution ends with `SSM_CONV`, its reshape, the add of the residual and a scale. For a conv without
