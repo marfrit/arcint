@@ -1,4 +1,5 @@
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <memory>
@@ -487,9 +488,19 @@ json thinking_next_turn(const std::string& id) {
 }
 
 // ------------------------------------------------------------ the child's log
-// Runs `body` in a child whose stderr is a pipe, at INFO, and returns what the
-// child wrote: the process-wide log guard is observable only there.
-std::string child_stderr(const std::function<void()>& body) {
+// The process-wide log guard is observable only in a fresh process: the runner
+// is one process, and by the time these cases run earlier cases have already
+// fallen back with the same reason words, so a fork's copy of that state would
+// print nothing. The child is therefore this binary re-executed, filtered to its
+// own case name (the runner's filter is a substring match) with a marker; the
+// marked process runs the case's fixture work and nothing else.
+constexpr const char* kLogChildMarker = "ARCINT_OUTIDS_LOG_CHILD";
+
+bool log_child() { return std::getenv(kLogChildMarker) != nullptr; }
+
+// Spawns the marked child with stderr on a pipe and returns what it wrote. Its
+// exit status is the runner's: a fixture failure inside it fails this case.
+std::string child_log(const char* case_name) {
     int fds[2];
     if (pipe(fds) != 0) {
         t::fail(__FILE__, __LINE__, "pipe failed");
@@ -504,9 +515,11 @@ std::string child_stderr(const std::function<void()>& body) {
         close(fds[0]);
         dup2(fds[1], STDERR_FILENO);
         close(fds[1]);
-        log::set_level(log::Level::Info);
-        body();
-        _exit(0);
+        setenv(kLogChildMarker, "1", 1);
+        const char* exe = "/proc/self/exe";
+        char* const argv[] = {const_cast<char*>(exe), const_cast<char*>(case_name), nullptr};
+        execv(exe, argv);
+        _exit(127);   // the exec failed: the parent's status check reports it
     }
     close(fds[1]);
     std::string msg;
@@ -517,6 +530,7 @@ std::string child_stderr(const std::function<void()>& body) {
     int st = 0;
     CHECK_EQ(waitpid(pid, &st, 0), pid);
     CHECK(WIFEXITED(st));
+    CHECK_EQ(WEXITSTATUS(st), 0);
     return msg;
 }
 
@@ -554,6 +568,60 @@ std::string child_marker(const std::string& msg, const std::string& tag) {
     for (const std::string& l : lines_of(msg))
         if (l.rfind(tag, 0) == 0) return l.substr(tag.size());
     return {};
+}
+
+// Test 10's fixture work, run in the marked child: two reasons, each fallen
+// back twice in the same fresh process.
+void log_reason_body() {
+    log::set_level(log::Level::Info);
+    // no-ids: the hand-built entry keeps prompt ids and no output ids.
+    {
+        Fixture fx;
+        fx.with_store();
+        fx.ctx.responses->put(hand_entry(fx, "hand-1"));
+        PreparedResponse a;
+        PreparedResponse b;
+        prepare_turn(fx, next_turn("hand-1"), a);
+        prepare_turn(fx, next_turn("hand-1"), b);
+    }
+    // render-differs: the stored reasoning is not replayed before the new user
+    // message.
+    {
+        Fixture fx;
+        fx.with_store();
+        recorded_word(fx.tok);
+        fx.backend.pieces = reasoning_pieces();
+        PreparedResponse p1;
+        json             b1;
+        if (!prepare_turn(fx, thinking_turn(), p1)) return;
+        if (!run_turn(fx, p1, b1)) return;
+        const std::string id = str_field(b1, "id", "turn 1");
+        if (id.empty()) return;
+        std::fprintf(stderr, "CHILD-ID %s\n", id.c_str());
+        PreparedResponse a;
+        PreparedResponse b;
+        prepare_turn(fx, thinking_next_turn(id), a);
+        prepare_turn(fx, thinking_next_turn(id), b);
+    }
+}
+
+// Test 11's: the spliced route prepares the same continuation twice.
+void log_splice_body() {
+    log::set_level(log::Level::Info);
+    Fixture fx;
+    fx.with_store();
+    recorded_word(fx.tok);
+    fx.backend.pieces = recorded_pieces();
+    PreparedResponse p1;
+    json             b1;
+    if (!prepare_turn(fx, first_turn(), p1)) return;
+    if (!run_turn(fx, p1, b1)) return;
+    const std::string id = str_field(b1, "id", "turn 1");
+    if (id.empty()) return;
+    PreparedResponse a;
+    PreparedResponse b;
+    prepare_turn(fx, next_turn(id), a);
+    prepare_turn(fx, next_turn(id), b);
 }
 
 }  // namespace
@@ -610,6 +678,11 @@ TEST(outids_sampled_split_continues_with_the_sampled_ids) {
     const std::vector<int> E = spliced_ids(ids1, S, P, O, R, fx.tok);
     CHECK_EQ(p2.chat.input.prompt_ids_text, E);
     CHECK_EQ(p2.chat.prompt_tokens, static_cast<int>(E.size()));
+#else
+    // A build without the pinned tree's vocabulary cannot run the path proof;
+    // a silent pass would hide the gap, so it is a skip the runner counts (a
+    // build with --max-skips 0 fails on it instead of passing quietly).
+    t::skip("no vocab-only GGUF in this build: ARCINT_LLAMA_VOCAB_GGUF is undefined");
 #endif
 }
 
@@ -775,10 +848,16 @@ TEST(outids_text_mismatch_falls_back) {
     if (output->size() < 2u) return;
     const std::string id = str_field(b1, "id", "turn 1");
     if (id.empty()) return;
+    const std::string F = p1.chat.input.prompt;
+    std::string       O;
+    for (const auto& [piece, token_id] : fx.backend.pieces) O += piece;
 
     PreparedResponse p2;
     if (!prepare_turn(fx, thinking_next_turn(id), p2)) return;
     const std::string R = p2.chat.input.prompt;
+    // The fixture's own guard: the render really did not replay the stored
+    // turn's block, so this case is the render-differs class and not a splice.
+    CHECK(R.rfind(F + O, 0) != 0);
     CHECK_EQ(p2.chat.input.prompt_ids_text, fx.tok.encode(R));
 }
 
@@ -795,7 +874,8 @@ TEST(outids_partial_segment_keeps_no_ids) {
     if (!prepare_turn(fx, first_turn(), p1)) return;
     // The Responses body has no stop field (the request mapping refuses an
     // unknown key), so the sampler the request runs with carries the stop
-    // sequence; drive's stop matcher is the one the server uses.
+    // sequence: this is the Responses route's only way to cut, and drive's stop
+    // matcher is the one the server uses.
     p1.chat.input.sampler.stop = {"wer"};
     json b1;
     if (!run_turn(fx, p1, b1)) return;
@@ -879,9 +959,13 @@ TEST(outids_truncated_turn_falls_back) {
         });
         PreparedResponse p2;
         if (!prepare_turn(fx, b2, p2)) return;
-        // The fixture's own guard: exactly the tail block went.
+        // The fixture's own guards: exactly the tail block went, and the render
+        // still starts with the stored prompt plus the emitted text — that is
+        // what makes the dropped block, not the bytes, the fallback's cause.
         CHECK_EQ(p2.chat.truncation.blocks_dropped, 1);
+        const std::string F = p1.chat.input.prompt;
         const std::string R = p2.chat.input.prompt;
+        CHECK(R.rfind(F + " welches", 0) == 0);
         CHECK_EQ(p2.chat.input.prompt_ids_text, fx.tok.encode(R));
     }
 }
@@ -904,39 +988,13 @@ TEST(outids_entry_without_ids_falls_back) {
 
 TEST(outids_fallback_logs_once_a_process_a_reason) {
     // Two reasons, each fallen back twice: the INFO line is one a process a
-    // reason word, so the child writes exactly two of them, and each names the
-    // stored id and the reason word.
-    const std::string msg = child_stderr([] {
-        // no-ids: the hand-built entry keeps prompt ids and no output ids.
-        {
-            Fixture fx;
-            fx.with_store();
-            fx.ctx.responses->put(hand_entry(fx, "hand-1"));
-            PreparedResponse a;
-            PreparedResponse b;
-            prepare_turn(fx, next_turn("hand-1"), a);
-            prepare_turn(fx, next_turn("hand-1"), b);
-        }
-        // render-differs: the stored reasoning is not replayed before the new
-        // user message.
-        {
-            Fixture fx;
-            fx.with_store();
-            recorded_word(fx.tok);
-            fx.backend.pieces = reasoning_pieces();
-            PreparedResponse p1;
-            json             b1;
-            if (!prepare_turn(fx, thinking_turn(), p1)) return;
-            if (!run_turn(fx, p1, b1)) return;
-            const std::string id = str_field(b1, "id", "turn 1");
-            if (id.empty()) return;
-            std::fprintf(stderr, "CHILD-ID %s\n", id.c_str());
-            PreparedResponse a;
-            PreparedResponse b;
-            prepare_turn(fx, thinking_next_turn(id), a);
-            prepare_turn(fx, thinking_next_turn(id), b);
-        }
-    });
+    // reason word, so the marked process writes exactly two of them, and each
+    // names the stored id and the reason word.
+    if (log_child()) {
+        log_reason_body();
+        return;
+    }
+    const std::string msg = child_log("outids_fallback_logs_once_a_process_a_reason");
     const std::string id = child_marker(msg, "CHILD-ID ");
     CHECK(!id.empty());
     if (id.empty()) return;
@@ -954,22 +1012,11 @@ TEST(outids_fallback_logs_once_a_process_a_reason) {
 TEST(outids_splice_logs_nothing) {
     // The spliced route is the quiet one: nothing is written for it, so the
     // fallback's line cannot appear in a process that only splices.
-    const std::string msg = child_stderr([] {
-        Fixture fx;
-        fx.with_store();
-        recorded_word(fx.tok);
-        fx.backend.pieces = recorded_pieces();
-        PreparedResponse p1;
-        json             b1;
-        if (!prepare_turn(fx, first_turn(), p1)) return;
-        if (!run_turn(fx, p1, b1)) return;
-        const std::string id = str_field(b1, "id", "turn 1");
-        if (id.empty()) return;
-        PreparedResponse a;
-        PreparedResponse b;
-        prepare_turn(fx, next_turn(id), a);
-        prepare_turn(fx, next_turn(id), b);
-    });
+    if (log_child()) {
+        log_splice_body();
+        return;
+    }
+    const std::string msg = child_log("outids_splice_logs_nothing");
     CHECK_EQ(fallback_lines(msg).size(), size_t(0));
 }
 
@@ -1209,7 +1256,8 @@ TEST(outids_stored_flag_follows_the_request_field) {
         CHECK_EQ(bool_field(*a, "output_ids_stored", "the arcint object"), false);
     }
     // (g) without the field the body is today's: no arcint object at all, on
-    // both routes.
+    // both routes — and when today's body does carry one (a timings request),
+    // neither key appears in it.
     {
         Fixture fx;
         fx.with_store();
@@ -1229,6 +1277,36 @@ TEST(outids_stored_flag_follows_the_request_field) {
         const json* resource = terminal_resource(s);
         if (resource == nullptr) return;
         CHECK(!has_key(*resource, "arcint"));
+
+        // The other half of R5: a request whose body already carries an arcint
+        // object by another key (timings) must not gain either new key.
+        json timed = first_turn();
+        timed["arcint"] = json{{"v", 1}, {"timings", true}};
+        PreparedResponse p3;
+        if (!prepare_turn(fx, timed, p3)) return;
+        json b3;
+        if (!run_turn(fx, p3, b3)) return;
+        const json* a3 = nullptr;
+        if (b3.is_object() && b3.contains("arcint") && b3["arcint"].is_object())
+            a3 = &b3["arcint"];
+        CHECK(a3 != nullptr);
+        if (a3 == nullptr) return;
+        CHECK(!a3->contains("output_ids") && !a3->contains("output_ids_stored"));
+
+        json timed_stream = first_turn();
+        timed_stream["stream"] = true;
+        timed_stream["arcint"] = json{{"v", 1}, {"timings", true}};
+        PreparedResponse p4;
+        if (!prepare_turn(fx, timed_stream, p4)) return;
+        const Sse  s4       = stream_turn(fx, p4);
+        const json* resource4 = terminal_resource(s4);
+        if (resource4 == nullptr) return;
+        const json* a4 = nullptr;
+        if (resource4->contains("arcint") && (*resource4)["arcint"].is_object())
+            a4 = &(*resource4)["arcint"];
+        CHECK(a4 != nullptr);
+        if (a4 == nullptr) return;
+        CHECK(!a4->contains("output_ids") && !a4->contains("output_ids_stored"));
     }
 }
 
