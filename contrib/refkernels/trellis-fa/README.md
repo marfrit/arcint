@@ -2738,7 +2738,8 @@ Before the bias is computed in the kernel from its two factors, `bias-factor-sta
 factors to f16 does to the bias on the real model (`measured-here`, the recipe host, the CPU backend only, the
 KL bases' fixed environment): one 1,024-token batch of the 2k KL base's text, every layer's `Rcur` against its
 `attn_rel_bias`, the f16-factor sum against the f64 sum, in nats. The full-attention layers are scaled to the
-last position of a 262,144-token context (`inference`: the error is taken as linear in tau).
+last position of a 262,144-token context (`inference`: the error is taken as linear in tau). Only positions
+0..1023 were measured; deeper positions enter through that scaling, not through a measurement.
 
     cmake -S contrib/refkernels/trellis-fa/bias-factor-stat -B <build> -DCMAKE_BUILD_TYPE=Release -DLLAMA_DIR=<llama tree with the series applied>
     cmake --build <build> --target bias_factor_stat
