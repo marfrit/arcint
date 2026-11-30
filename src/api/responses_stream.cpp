@@ -488,10 +488,25 @@ private:
                 resource["arcint"] = json::object();
             resource["arcint"]["dory"] = dory_json(stats);
         }
+        // arcint.return_output_ids: the turn's ids and whether they are stored, on
+        // the terminal resource only, and only when the request sent the field
+        OutputIds out = output_ids_of(pieces_);
+#if ARCINT_OUTIDS_RED == 11
+        out = OutputIds{};   // red case 11 (M-k): the stream path stores no ids
+#endif
+        const bool stored = will_remember(*ctx_, resp_) && out.complete;
+        json ext = resource.contains("arcint") && resource["arcint"].is_object() ? resource["arcint"]
+                                                                                 : json::object();
+#if ARCINT_OUTIDS_RED == 10
+        add_output_ids(ext, req_, out, stored, /*with_array=*/false);   // red case 10 (M-j)
+#else
+        add_output_ids(ext, req_, out, stored, /*with_array=*/true);
+#endif
+        if (!ext.empty()) resource["arcint"] = std::move(ext);
         if (!send(json{{"type", type}, {"response", resource}})) return false;
         // store=true retains the turn; store=false and an entries=0 store keep
         // nothing. A failed turn is not stored (the failed() path).
-        remember(*ctx_, resp_, resource, slot_);
+        remember(*ctx_, resp_, resource, slot_, out);
         return done_frame();
     }
 
@@ -506,6 +521,8 @@ private:
     int            slot_ = -1;
 
     json output_     = json::array();
+    // feyntalk "stored output_ids": every segment drive hands out, for the turn's ids
+    std::vector<std::pair<std::string, int>> pieces_;
     int  next_index_ = 0;
 
     // reasoning
@@ -667,7 +684,7 @@ bool Stream::run(const Context& ctx, int slot) {
                            }
                            return true;
                        },
-                       stats, raw, nullptr);
+                       stats, raw, &pieces_);
     } catch (const std::exception& e) {
         if (tracing_) {   // ARCINT_RAW_TRACE: the turn threw; its partial text, the split so far, the message
             try {

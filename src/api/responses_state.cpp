@@ -23,6 +23,10 @@ uint64_t entry_bytes(const StoredResponse& e) {
     uint64_t n = 256;
     n += e.prompt.size();
     n += e.prompt_ids.size() * sizeof(int);
+#if ARCINT_OUTIDS_RED != 8
+    n += e.output_ids.size() * sizeof(int);   // red case 8 (M-h) leaves them out
+#endif
+    n += e.output_text.size();
     for (const ChatMessage& m : e.chat.messages) {
         n += m.role.size() + m.content.size() + m.name.size() + m.tool_call_id.size();
         for (const ImagePart& img : m.images) n += img.url.size();
@@ -156,9 +160,13 @@ uint64_t ResponseStore::bytes() const {
 
 ResponseStore::Limits ResponseStore::limits() const { return limits_; }
 
+bool will_remember(const Context& ctx, const PreparedResponse& prep) {
+    return prep.req.store && ctx.responses && ctx.responses->limits().entries > 0;
+}
+
 void remember(const Context& ctx, const PreparedResponse& prep,
-              const nlohmann::json& resource, int slot) {
-    if (!prep.req.store || !ctx.responses || !resource.is_object()) return;
+              const nlohmann::json& resource, int slot, const OutputIds& out) {
+    if (!will_remember(ctx, prep) || !resource.is_object()) return;
     auto e = std::make_shared<StoredResponse>();
     e->id        = resource.value("id", "");
     e->created_at = resource.value("created_at", 0);
@@ -173,7 +181,14 @@ void remember(const Context& ctx, const PreparedResponse& prep,
     e->chat         = prep.chat.req;
     e->output_items = resource.contains("output") ? resource["output"] : nlohmann::json::array();
     e->prompt_tokens = prep.chat.prompt_tokens;
-    e->prompt_ids    = prep.chat.input.prompt_ids;
+    // feyntalk "stored output_ids": the ids of the prompt this turn served (the
+    // route's one tokenisation, or explicit ids) and the ids it emitted
+    e->prompt_ids          = prep.chat.input.prompt_ids.empty() ? prep.chat.input.prompt_ids_text
+                                                                : prep.chat.input.prompt_ids;
+    e->output_ids_complete = out.complete;
+    e->output_ids          = out.ids;
+    e->output_text         = out.text;
+    e->prompt_truncated    = prep.chat.truncation.blocks_dropped > 0;
     e->prompt        = prep.chat.input.prompt;
     // feyntalk W3.5: a truncated turn served a prompt with replayed reasoning
     // dropped, while e->chat keeps the full history. The continuation re-renders

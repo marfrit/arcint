@@ -118,6 +118,20 @@ target_include_directories(arcint_core PUBLIC
 target_compile_definitions(arcint_core PUBLIC CPPHTTPLIB_USE_POLL)
 target_link_libraries(arcint_core PUBLIC arcint_vendor Threads::Threads arcint_peg)
 
+# The stored-output-ids red cases (src/api/responses.cpp, responses_state.cpp, responses_stream.cpp;
+# tests/test_responses_outids.cpp): 1 the splice not applied, 2 the byte-prefix test skipped, 3 a dropped
+# reasoning block ignored, 4 an entry without output ids spliced, 5 the INFO line on the spliced route,
+# 6 the INFO line on every fallback, 7 a part's -1 kept as an id, 8 the output ids not counted in the
+# entry's bytes, 9 output_ids_stored always true, 10 the stream's terminal without output_ids, 11 the
+# stream stores no ids, 12 the splice without the stored prompt ids, 13 the keys without the request
+# field, 14 the non-streamed body without output_ids. A test build only; three sources take it.
+set(ARCINT_OUTIDS_RED "0" CACHE STRING "stored-output-ids red-case mutant (0: none; a test build only)")
+if(NOT ARCINT_OUTIDS_RED STREQUAL "0")
+  message(WARNING "ARCINT_OUTIDS_RED=${ARCINT_OUTIDS_RED}: a stored-output-ids red-case build, not for serving")
+endif()
+set_property(SOURCE src/api/responses.cpp src/api/responses_state.cpp src/api/responses_stream.cpp
+             APPEND PROPERTY COMPILE_DEFINITIONS ARCINT_OUTIDS_RED=${ARCINT_OUTIDS_RED})
+
 # TLS (--tls-cert/--tls-key) needs httplib's OpenSSL server. Off by default: the
 # default build neither finds nor links OpenSSL, so the package's Depends stay
 # unchanged (no libssl). ON is an extra arm, not the recipe: it exists so a

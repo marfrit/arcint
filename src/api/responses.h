@@ -2,6 +2,7 @@
 
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -55,6 +56,11 @@ struct ResponseRequest {
     // arcint.timings: the per-response timing object on the resource. Absent
     // keeps the resource byte-identical.
     bool           timings = false;
+    // arcint.return_output_ids: sent (true or false), the terminal resource
+    // carries arcint.output_ids_stored; true adds arcint.output_ids. Not sent
+    // keeps every resource byte-identical.
+    bool           has_return_output_ids = false;
+    bool           return_output_ids     = false;
     // Reasoning items of the input: accepted, kept for the store (W3), never
     // rendered into the prompt — parity with /v1/chat/completions, which has no
     // reasoning replay.
@@ -90,11 +96,30 @@ struct PreparedResponse {
 std::optional<HttpResult> prepare_response(const Context& ctx, ResponseRequest req,
                                            PreparedResponse& out, bool evict_on_error = true);
 
+// A turn's output ids (feyntalk "stored output_ids"): the id of every segment
+// drive handed out, in order, and the segments' text. `complete` only when every
+// segment carried an id >= 0; a turn with a part of a piece (id -1) keeps no ids
+// and no text.
+struct OutputIds {
+    std::vector<int> ids;
+    std::string      text;
+    bool             complete = false;
+};
+OutputIds output_ids_of(const std::vector<std::pair<std::string, int>>& segments);
+
+// arcint.return_output_ids on a terminal resource's arcint object `ext`: only
+// when the request sent the field, "v": 1 and "output_ids_stored": `stored`;
+// with the field true and `with_array`, "output_ids" (the ids, or null when they
+// are not complete).
+void add_output_ids(nlohmann::json& ext, const ResponseRequest& req, const OutputIds& out,
+                    bool stored, bool with_array);
+
 // The complete ResponseResource for a finished turn: every required key of the
 // 2026-04-24 OpenAPI document, output items (message, reasoning,
 // function_call) and usage. `gen` carries the shared reasoning/tool-call split.
 nlohmann::json response_resource(const ResponseRequest& req, const PreparedChat& prep,
-                                 const ChatGeneration& gen);
+                                 const ChatGeneration& gen, const OutputIds* out_ids = nullptr,
+                                 bool out_ids_stored = false);
 
 // The resource's variable half, shared by the non-streamed builder above and the
 // SSE writer's snapshots: every other key is the request/preparation echo and is
