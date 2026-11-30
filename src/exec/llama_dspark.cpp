@@ -46,6 +46,7 @@
 #include <vector>
 
 #include "exec/dspark_ring.h"
+#include "exec/ftrace_phase.h"
 #include "exec/spec_state.h"
 #include "util/log.h"
 
@@ -352,6 +353,7 @@ public:
         bool any = false;
         for (int32_t b : beg) any |= b >= 0;
         if (!any) return;
+        const FtracePhase ftp(GGML_FTRACE_PHASE_OTHER);
         const int rc = llama_process(ctx_dft_, LLAMA_PROCESS_TYPE_DECODE, bd_);
         if (rc != 0) log::warn("dspark", "the drafter's decode failed (%d): no drafts this step", rc);
         const size_t vocab = static_cast<size_t>(n_vocab_);
@@ -564,6 +566,7 @@ private:
                 llama_batch_ext_set_pos(bd_, idx, pos);
             }
             llama_set_embeddings_nextn_skip(ctx_dft_, !want);
+            const FtracePhase ftp(GGML_FTRACE_PHASE_OTHER);
             const int rc = llama_process(ctx_dft_, LLAMA_PROCESS_TYPE_DECODE, bd_);
             llama_set_embeddings_nextn_skip(ctx_dft_, false);
             if (rc != 0) {

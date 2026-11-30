@@ -5,6 +5,7 @@
 // llama.cpp keeps the weights, the tokenizer, the attention KV and the
 // recurrent (gated delta-net) state, one sequence per lane.
 #include "exec/backend.h"
+#include "exec/ftrace_phase.h"
 #include "exec/tokenize-once.h"
 #include "core/renderer_material.h"
 #include "exec/mtp_capture.h"   // the MTP head-fit capture (off by default, ARCINT_MTP_CAPTURE)
@@ -2173,6 +2174,7 @@ public:
                 stats.prefill_seconds = seconds_since(t_prefill);
                 return FinishReason::Abort;
             }
+            const FtracePhase ftp(GGML_FTRACE_PHASE_DECODE);
             if (!decode_locked(seq, &prompt.back(), 1, n_pre, true))
                 throw std::runtime_error("llama_decode failed during prefill");
             have.push_back(prompt.back());
@@ -2226,6 +2228,7 @@ public:
             const auto t_fwd = clock_type::now();
             {
                 std::lock_guard<std::mutex> lk(mu_);
+                const FtracePhase ftp(GGML_FTRACE_PHASE_DECODE);
                 if (!decode_locked(seq, &next, 1, have.size(), true))
                     throw std::runtime_error("llama_decode failed during decode");
                 have.push_back(next);
@@ -2400,6 +2403,7 @@ public:
             const auto t_fwd = clock_type::now();
             {
                 std::lock_guard<std::mutex> lk(mu_);
+                const FtracePhase ftp(GGML_FTRACE_PHASE_DECODE);
                 if (!decode_locked(seq, &next, 1, have.size(), true))
                     throw std::runtime_error("llama_decode failed during decode");
                 copy_logits_locked(logits);
@@ -3065,6 +3069,7 @@ private:
             if (stop_requested(in) || (in.peer_alive && !in.peer_alive())) return false;
             size_t e = at;
             if (step(at, list.empty(), newest(), e)) save_ckpt_locked(seq, at);
+            const FtracePhase ftp(GGML_FTRACE_PHASE_PREFILL);
             if (!decode(prompt.data() + at, e - at, at))
                 throw std::runtime_error("llama_decode failed during prefill");
             have.insert(have.end(), prompt.begin() + static_cast<long>(at), prompt.begin() + static_cast<long>(e));
@@ -3422,7 +3427,10 @@ private:
                 for (StepReq* q : reqs)
                     if (q->n_max > 0) dparts.push_back(DraftPart{ q->seq, q->id_last, q->pos, q->n_max, q->draft, q->probs });
                     else q->draft->clear();
-                if (!dparts.empty()) spec_->draft_multi(dparts.data(), dparts.size());
+                {
+                    const FtracePhase ftp(dflash_ ? GGML_FTRACE_PHASE_OTHER : GGML_FTRACE_PHASE_MTP);
+                    if (!dparts.empty()) spec_->draft_multi(dparts.data(), dparts.size());
+                }
                 t_p = seconds_since(t0);
                 const auto            t1 = clock_type::now();
                 std::vector<SpecPart> parts;
@@ -3447,6 +3455,7 @@ private:
                     }
                     return 0;
                 };
+                const FtracePhase ftp(dspark_ ? GGML_FTRACE_PHASE_DSPARK_VERIFY : GGML_FTRACE_PHASE_DECODE);
                 rc = spec_->decode_multi(parts.data(), parts.size());
                 if (rc == 0) rc = copy_rows(reqs);
                 for (StepReq* q : reqs) q->rc = rc;
@@ -3458,6 +3467,7 @@ private:
                     // the sequence ("inconsistent sequence positions", measured with an
                     // injected failure), that lane errors and generate_spec clears it
                     for (size_t k = 0; k < reqs.size(); ++k) {
+                        const FtracePhase ftp_k(dspark_ ? GGML_FTRACE_PHASE_DSPARK_VERIFY : GGML_FTRACE_PHASE_DECODE);
                         reqs[k]->rc = spec_->decode_multi(&parts[k], 1);
                         if (reqs[k]->rc == 0) reqs[k]->rc = copy_rows({ reqs[k] });
                     }
