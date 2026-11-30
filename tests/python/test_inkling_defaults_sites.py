@@ -84,6 +84,82 @@ def read(rel):
     return (ROOT / rel).read_text(encoding="utf-8", errors="replace")
 
 
+def strip_comments(text):
+    """The code without its comments: comment bytes become spaces, newlines are kept, and string and
+    character literals are left whole (so a // inside a literal is not a comment). A name that a
+    comment mentions is not a name the code reads."""
+    out = []
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if c in '"\'':
+            quote = c
+            out.append(c)
+            i += 1
+            while i < n:
+                if text[i] == '\\' and i + 1 < n:
+                    out.append(text[i])
+                    out.append(text[i + 1])
+                    i += 2
+                    continue
+                out.append(text[i])
+                if text[i] == quote:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if c == '/' and i + 1 < n and text[i + 1] == '/':
+            while i < n and text[i] != '\n':
+                out.append(' ')
+                i += 1
+            continue
+        if c == '/' and i + 1 < n and text[i + 1] == '*':
+            out.append('  ')
+            i += 2
+            while i < n and not (text[i] == '*' and i + 1 < n and text[i + 1] == '/'):
+                out.append('\n' if text[i] == '\n' else ' ')
+                i += 1
+            if i < n:
+                out.append('  ')
+                i += 2
+            continue
+        out.append(c)
+        i += 1
+    return ''.join(out)
+
+
+def code(rel):
+    return strip_comments(read(rel))
+
+
+# the reader-site functions of the loop control, by name: the clamp and the unknown-text line are
+# searched in these bodies only, not in the whole file (an unrelated "if (m < 0)" elsewhere in the
+# backend is not a site's clamp)
+SITE_FUNCTIONS = {
+    MODEL: ("inkling2_loop_control_mode", "inkling2_loop_control_min_rows", "inkling2_loop_control_all_layers"),
+    OPENCL: ("ggml_cl_loop_control_mode", "ggml_cl_loop_control_small_on"),
+}
+
+
+def function_body(rel, name):
+    """One file-static reader function's body, from its definition to the matching closing brace.
+    The forward declarations end with ';', so they are not definitions."""
+    text = code(rel)
+    m = re.search(r'^static\b[^;\n]*\b' + re.escape(name) + r'\(\)\s*\{', text, re.M)
+    if not m:
+        raise AssertionError("%s: the reader function %s() is not defined" % (rel, name))
+    depth, i = 0, m.end() - 1
+    while i < len(text):
+        if text[i] == '{':
+            depth += 1
+        elif text[i] == '}':
+            depth -= 1
+            if depth == 0:
+                return text[m.start():i + 1]
+        i += 1
+    raise AssertionError("%s: the body of %s() has no closing brace" % (rel, name))
+
+
 def occ(rel, needle):
     return read(rel).count(needle)
 
@@ -107,6 +183,8 @@ class InklingDefaultsSites(unittest.TestCase):
         want = {MODEL: 1, GRAPH: 1, OPENCL: 1}
         bad = []
         for rel in product_files():
+            if rel == GATE:
+                continue   # the helper's own body names the enum; it is not a reader site
             text = read(rel)
             n, inside = text.count(needle), len(call.findall(text))
             w = want.get(rel, 0)
@@ -124,6 +202,8 @@ class InklingDefaultsSites(unittest.TestCase):
         want = {OPENCL: 1}
         bad = []
         for rel in product_files():
+            if rel == GATE:
+                continue   # the helper's own body names the enum; it is not a reader site
             text = read(rel)
             n, inside = text.count(needle), len(call.findall(text))
             w = want.get(rel, 0)
@@ -213,11 +293,12 @@ class InklingDefaultsSites(unittest.TestCase):
         step = re.compile(r'ggml_loop_control_mode\([^;]*;\s*if \(m < 0\)')
         bad = []
         for rel in (MODEL, OPENCL):
-            text = read(rel)
+            text = "\n".join(function_body(rel, name) for name in SITE_FUNCTIONS[rel])
             n_step, n_clamp, n_warn = len(step.findall(text)), text.count('if (m < 0)'), text.count(' is not a value ')
             if n_step or n_clamp or n_warn:
-                bad.append("%s: %d mode read(s) followed by if (m < 0), %d if (m < 0) in the file, "
-                           "%d unknown-text line(s), want 0 of each" % (rel, n_step, n_clamp, n_warn))
+                bad.append("%s: in the reader functions %s: %d mode read(s) followed by if (m < 0), "
+                           "%d if (m < 0), %d unknown-text line(s), want 0 of each"
+                           % (rel, ", ".join(SITE_FUNCTIONS[rel]), n_step, n_clamp, n_warn))
         self.assertOffenders(bad, "an unknown text is the helper's business: a site can no longer receive -1, "
                                   "so neither the clamp nor the line may stay")
 
@@ -228,12 +309,12 @@ class InklingDefaultsSites(unittest.TestCase):
         for name in SWITCHES:
             needle = '"%s"' % name
             for rel in product_files():
-                n = occ(rel, needle)
+                n = code(rel).count(needle)
                 if n != (1 if rel == GATE else 0):
-                    bad.append("%s: %d occurrences of %s, want %d" % (rel, n, needle, 1 if rel == GATE else 0))
+                    bad.append("%s: %d occurrences of %s in the code, want %d" % (rel, n, needle, 1 if rel == GATE else 0))
         named = re.compile(r'\b(?:%s|%s)\b' % ("|".join(SWITCHES), "|".join(ENUMS)))
         for rel in product_files():
-            hits = [i + 1 for i, ln in enumerate(read(rel).splitlines()) if 'atoi(' in ln and named.search(ln)]
+            hits = [i + 1 for i, ln in enumerate(code(rel).splitlines()) if 'atoi(' in ln and named.search(ln)]
             if hits:
                 bad.append("%s: %d line(s) parse a switch with atoi: %s"
                            % (rel, len(hits), ", ".join(str(h) for h in hits[:8])))

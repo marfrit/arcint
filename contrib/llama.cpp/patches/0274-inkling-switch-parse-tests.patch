@@ -102,10 +102,10 @@ index 8582a92..0dc7c5e 100644
              return 1e-7;
          }
 diff --git a/tests/test-inkling-defaults.cpp b/tests/test-inkling-defaults.cpp
-index a7d9e4b..305265b 100644
+index a7d9e4b..e795412 100644
 --- a/tests/test-inkling-defaults.cpp
 +++ b/tests/test-inkling-defaults.cpp
-@@ -9,9 +9,10 @@
+@@ -9,25 +9,24 @@
  //   GGML_OPENCL_LOOP_CONTROL   ggml_loop_control_mode / _min_rows / _small_on / _all_layers (ggml.c)
  //   GGML_OPENCL_FA_PORT        fa_port_switch                                          (fa_port_gate.h)
  //   GGML_OPENCL_FA_PORT_SPLIT  fa_port_split_switch(text, force)                       (fa_port_gate.h)
@@ -117,9 +117,24 @@ index a7d9e4b..305265b 100644
 +// the four switches one text rule, and test-inkling-switch-parse.cpp holds those rows (the
 +// canonical text, the unknown flag, and the switch's functions on it).
  //
- // PATH or RULE. The six ggml functions are what the product reads today: the model
- // (src/models/inkling2.cpp) and the OpenCL backend (ggml/src/ggml-opencl/ggml-opencl.cpp) call
-@@ -27,7 +28,7 @@
+-// PATH or RULE. The six ggml functions are what the product reads today: the model
+-// (src/models/inkling2.cpp) and the OpenCL backend (ggml/src/ggml-opencl/ggml-opencl.cpp) call
+-// them with getenv's text, so their rows are a PATH test - the value asserted here is the value
+-// those sites compute. The graph inputs (src/llama-graph.cpp) read none of the six: they read
+-// GGML_OPENCL_FA_PORT themselves, today as an inline parse. fa_port_switch and
+-// fa_port_split_switch have no caller yet, so their rows are a RULE test at this commit; they
+-// become a path test when the three FA_PORT readers (model, graph inputs, backend) and the key
+-// split's reader become calls of them, which the source cell
+-// tests/python/test_inkling_defaults_sites.py demands.
++// PATH or RULE. The six ggml functions are what the product reads: the model
++// (src/models/inkling2.cpp), the graph inputs (src/llama-graph.cpp) and the OpenCL backend
++// (ggml/src/ggml-opencl/ggml-opencl.cpp) each call one of them - the port's three readers and the
++// key split's one since 0268 - so every row here is a PATH test: the value asserted is the value
++// those sites compute on the text they are handed. What the texts themselves may be is 0274's
++// rule, and its rows are test-inkling-switch-parse.cpp's; the sites' shape is the source cell
++// tests/python/test_inkling_defaults_sites.py's.
+ //
+ // Red by design at this commit, exactly the unset rows: the tree still carries the 1.8.4 bodies of
  // the six ggml functions and the 1.8.4 parse as the stub of the two fa_port functions. 8 checks
  // fail - loop-control unset (mode, min_rows, small_on; all_layers is false before and after),
  // depth-mix unset (switch, fold), FA_PORT unset, and FA_PORT_SPLIT unset with force 0 and force -1.
@@ -128,7 +143,7 @@ index a7d9e4b..305265b 100644
  //
  // The functions take the text: no getenv and no setenv in this file. No device.
  #include "ggml.h"
-@@ -170,47 +171,11 @@ static void check_fa_port_split() {
+@@ -170,47 +169,11 @@ static void check_fa_port_split() {
      }
  }
  
