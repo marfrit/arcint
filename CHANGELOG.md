@@ -211,9 +211,14 @@ is the trace's own, so a traced request pays a host wait no untraced request see
   structure-only mode - and the implementation is what turns them green.
 - Shown so far (`measured-here`, the recipe host, no card): the package's 71 tests pass with the four trace tests among
   them; a test of another switch keeps the three lines it pins, byte-identical; each red arm is red on the rows it names.
-- Owed (`measured-here`): the device's own figures - that every launch is named, that naming changes nothing that runs,
-  and the two probe rows - need the card's four rows; no source test reaches them, and the file states its depth
-  (`format=v1-only`, `depth=schema`) so a reader cannot rebuild a graph from it.
+- On the card (`measured-here`, the B60 at 200 W, served Inkling 2 Mini at the unit's line): with the knob unset no
+  trace line and no file, the same launch count for every kernel name as the build without the trace, the answers
+  right; with the knob set, every launch the independent launch counter saw is named in the trace (58 kernel names,
+  none differs; 0 unattributed), the probe reads 445.1 GB/s (98 % of the card's 456) and 2.28 us a launch, and the
+  traces of prefill, verify and decode validate (32,147 and 31,201 records), each phase's steps from the skip index.
+  The mtp-draft phase is not shown on this model (it has no MTP head). A build whose queue is not profiled writes no
+  trace at all (the probe refuses), as designed. The file states its depth (`format=v1-only`, `depth=schema`) so a
+  reader cannot rebuild a graph from it.
 
 ## 1.8.4 — 2026-11-29
 
