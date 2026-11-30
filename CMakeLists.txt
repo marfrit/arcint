@@ -1100,6 +1100,27 @@ if(ARCINT_TESTS)
                      "${Python3_EXECUTABLE}"
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_swa_window_default_sites.py")
     set_tests_properties(swa-window-default-sites PROPERTIES LABELS unit)
+    # patch 0276 (the Fusionator trace): the knob's rules, the writer's sequence, the adapter's sites and the
+    # launch counter's comparison; red until the implementation (0277-0279). The export run with the real
+    # validator (tests/python/test_ftrace_export_run.py) is a dev gate run by command, not a ctest.
+    add_executable(arcint-ggml-ftrace "${ARCINT_LLAMA_DIR}/tests/test-ggml-ftrace.cpp")
+    target_link_libraries(arcint-ggml-ftrace PRIVATE arcint_core)
+    target_include_directories(arcint-ggml-ftrace PRIVATE "${ARCINT_LLAMA_DIR}/ggml/include")
+    add_test(NAME ftrace-rules COMMAND arcint-ggml-ftrace)
+    set_tests_properties(ftrace-rules PROPERTIES LABELS unit)
+    add_test(NAME ftrace-writer-run
+             COMMAND "${CMAKE_COMMAND}" -E env "ARCINT_GGML_FTRACE=$<TARGET_FILE:arcint-ggml-ftrace>"
+                     "PYTHONDONTWRITEBYTECODE=1" "${Python3_EXECUTABLE}"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_ftrace_writer_run.py")
+    set_tests_properties(ftrace-writer-run PROPERTIES LABELS unit TIMEOUT 300)
+    add_test(NAME ftrace-sites
+             COMMAND "${CMAKE_COMMAND}" -E env "LLAMA_SRC=${ARCINT_LLAMA_DIR}" "PYTHONDONTWRITEBYTECODE=1"
+                     "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_ftrace_sites.py")
+    set_tests_properties(ftrace-sites PROPERTIES LABELS unit)
+    add_test(NAME ftrace-launch-compare
+             COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1" "${Python3_EXECUTABLE}"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_ftrace_launch_compare.py")
+    set_tests_properties(ftrace-launch-compare PROPERTIES LABELS unit)
   endif()
 endif()
 
