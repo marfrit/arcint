@@ -14180,7 +14180,7 @@ control `f32` (mode 1, least rows 1, the small pair on, the layer guard kept), t
 on. Every set text keeps its 1.8.4 meaning; `0` or `off` turns a switch off; an unknown loop-control text is
 still `-1`, the site's WARN and the arm off. The NULL guards in the least-row count, the small pair's test and
 the fold keep the unset case from reading a missing text. The comments that stated "unset = off" now state the
-unset default; comments outside that list that still state it are listed for the coordinator.
+unset default, the ones outside the brief's list included.
 
 **The red hook** (`code`, `INKLING_DFLT_RED`, a test hook only; no product build defines it): 1 makes the
 depth-mix switch false for NULL; 2 makes the loop-control mode 0 for NULL; 3 makes the port switch 0 for NULL;
