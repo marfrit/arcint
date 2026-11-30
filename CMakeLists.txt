@@ -1059,6 +1059,19 @@ if(ARCINT_TESTS)
                      "${Python3_EXECUTABLE}"
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_inkling_defaults_sites.py")
     set_tests_properties(inkling-defaults-sites PROPERTIES LABELS unit)
+    # patch 0274 (red until the one text rule is implemented): the four switches' texts parsed by
+    # the one helper, the source cell that every site hands it their text, and the site cell that
+    # runs the product's own reader sites one process a text
+    add_executable(arcint-inkling-switch-parse "${ARCINT_LLAMA_DIR}/tests/test-inkling-switch-parse.cpp")
+    target_link_libraries(arcint-inkling-switch-parse PRIVATE arcint_core)
+    target_include_directories(arcint-inkling-switch-parse PRIVATE "${ARCINT_LLAMA_DIR}/ggml/include")
+    add_test(NAME inkling-switch-parse COMMAND arcint-inkling-switch-parse)
+    set_tests_properties(inkling-switch-parse PROPERTIES LABELS unit)
+    add_test(NAME inkling-switch-sites-run
+             COMMAND "${CMAKE_COMMAND}" -E env "ARCINT_LLAMA_ARCHS=$<TARGET_FILE:arcint-llama-archs>"
+                     "PYTHONDONTWRITEBYTECODE=1" "${Python3_EXECUTABLE}"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_inkling_switch_sites_run.py")
+    set_tests_properties(inkling-switch-sites-run PROPERTIES LABELS unit TIMEOUT 900)
     # 1.8.5 (red until the default lands): --llama-swa-window becomes three-state and an Inkling 2
     # Mini unit runs the window-sized SWA cache by default - the parsed state, the per-model default,
     # the Dory last_loop refusal, and the source cell for the load line's sites
