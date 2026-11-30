@@ -14103,7 +14103,11 @@ valid; the kernel, the launch and the alias test are compile-checked only.
 **Gain** (`inference`, not measured here): one launch and one read-and-write pass of the conv's output a call without
 taps. No card figure for the conv's tail exists today.
 
-**Card evidence owed** (the later window):
+**Card evidence** (`measured-here`, the B60 at 200 W): the twin green with the switch unset (step 1) and with it on
+(step 2); the red case of step 3 red by its rule; a build of the fused program made to fail through
+`GGML_OPENCL_CONV_ADD_OPTS` refused `not-built`, as specified; KL against the CPU base the same on and off at 2k
+and at 32k; served, the in-place arm and the off arm answered right (step 4). Step 5 is not recorded here. The
+steps as they were set before the window:
 
 1. the twin with the switch unset: 12/12, a known backend line asserted first, no `SSM_CONV_ADD` line anywhere — the
    control for the 1e-7 term;
@@ -14252,8 +14256,9 @@ multiply being the difference; they are not a rate. No inline vISA is used: that
 card and names its loop then (the candidates the ISA shows are the int-to-float conversions before the scaling
 and the table's index arithmetic).
 
-**Card evidence owed**: everything a card decides -- the launches, 0265's 40 cases, the TAKEN lines, the mutation
-on the card, the rates, the KL row. The steps and the expected numbers are in 0267's section. No card case reaches
+**Card evidence** (`measured-here`, the B60 at 200 W): 0265's 40 cases green with the arm on, the mutation red by
+its rule, both TAKEN lines in the served logs, the rates and the KL rows; they are listed at the end of 0267's
+section, after the steps and the expected numbers. No card case reaches
 the blocks past a multiple of 128 of K (the served K are 1,152 and 2,304): that path is compile-checked and
 modelled only.
 
@@ -14363,6 +14368,17 @@ step the count of cases that RAN is 40 (the summary line), with 40 `ID2D ROUTE` 
    wide tile measured 11.9 TOPS on these shapes and the dense kernel 77.4.
 7. Served, the coordinator's: the KL row against the CPU base with the arm off and on, and a two-lane and a
    two-request answer check (the pack's key).
+
+**Card evidence** (`measured-here`, the B60 at 200 W): the 40 op cases with the arm off and with the arm on under
+`GGML_OPENCL_BOUNDS=1`, both green; a random-data dry run (16 cases, the bounds check on); the RED-4 mutant red
+by its rule (the option reached the program); Inkling 2 Mini's exported MUL_MAT_ID graph-op rows replayed with
+the arm on, green; the not-i8 refusal and the ignored value `=2` as specified; served requests with 24-row and
+9-row prompt tails answered right with the arm on; the served logs carry both TAKEN `path=id2d` lines (IQ4_NL
+and Q8_0). KL against the
+registered CPU bases, the same with the arm on and off: 0.008307 nats / 96.676 % top-1 at 2k, 0.015284 nats /
+96.686 % at 32k. Served prefill at 32k, two pairs: 1,048 and 1,046 t/s off, 1,098 and 1,094 t/s on (+4.6 %); decode
+per verify step level; MUL_MAT_ID in a 1,024-token chunk 367.5 -> 324.3 ms; the screen of step 6, on against off,
+1.23x over the 20 cases. Not run: the two-lane check of step 7, owed before the arm can become a default.
 
 ## 0268-inkling-fa-port-switch-sites.patch
 
