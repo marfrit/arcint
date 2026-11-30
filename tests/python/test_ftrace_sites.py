@@ -10,8 +10,9 @@ looks wrong on its own. So a text check runs beside the run checks:
   * the adapter is initialised once, after the switch that already exists, and its probe lives
     inside it (test_init_and_probe);
   * the single launch wrapper carries the attribution hook, and every clEnqueueNDRangeKernel
-    outside it - plus every direct copy and fill - carries one too (test_wrapper_attributes,
-    test_every_direct_launch_attributed);
+    outside it - plus every direct copy and fill - carries one of its own, at its own position: a hook
+    counts for the site it follows and before the next site of the same function, so one hook can never
+    stand for two enqueues (test_wrapper_attributes, test_every_direct_launch_attributed);
   * the graph entry point brackets its node loop with begin / node / skip / end, including the
     two skips it already has (test_graph_compute_hooks);
   * each of the fused arms declares its group once, with the span the arm covers
@@ -347,33 +348,43 @@ class Sites(unittest.TestCase):
     # ---------------------------------------------------------- 4
 
     def test_every_direct_launch_attributed(self):
-        problems = []
+        # One hook per enqueue site, matched by position: a site is covered only by a hook that sits
+        # after it and before the NEXT site of the same function, so a single hook can never stand for
+        # two enqueues (the 20667/20668/20670 and 10392/10396 shapes). No window.
+        KIND = {"clEnqueueNDRangeKernel(": "launch", "clEnqueueCopyBuffer(": "command",
+                "clEnqueueFillBuffer(": "command"}
+        HOOK = {"launch": "ggml_cl_ftrace_launch(", "command": "ggml_cl_ftrace_command("}
+        sites = []
         for i, line in enumerate(self.lines):
             if self.ws is not None and self.we is not None and self.ws <= i <= self.we:
                 continue
-            if "clEnqueueNDRangeKernel(" not in line:
+            for pat, kind in KIND.items():
+                if pat in line:
+                    sites.append((i, kind, pat.rstrip("(")))
+                    break
+        problems = []
+        for n, (i, kind, cmd) in enumerate(sites):
+            fn = self._fn(i)
+            stop = len(self.lines)
+            for j in range(n + 1, len(sites)):
+                if self._fn(sites[j][0]) == fn:
+                    stop = sites[j][0]
+                    break
+            want = HOOK[kind]
+            hit = [k + 1 for k in range(i, stop)
+                   if want in self.vis[k] and (kind == "launch" or '"%s"' % cmd in self.vis[k])]
+            if not hit:
+                problems.append("%s at line %d (in %s) has no %s before the next enqueue site of that "
+                                "function (line %d)" % (cmd, i + 1, fn, want, stop))
+            elif kind == "command" and not any('"cmd"' in self.vis[k - 1] or cmd in self.vis[k - 1]
+                                              for k in hit):
+                problems.append('%s at line %d (in %s): the hook does not name "%s"' % (cmd, i + 1, fn, cmd))
+        for sp in sorted((self.root / "ggml/src/ggml-opencl").rglob("*")):
+            if not sp.is_file() or sp.suffix not in PROD_EXT or sp.name == "ggml-opencl.cpp":
                 continue
-            win = "\n".join(self.vis[i:i + 13])
-            if "ggml_cl_ftrace_launch(" not in win:
-                problems.append("clEnqueueNDRangeKernel at line %d (in %s) has no "
-                                "ggml_cl_ftrace_launch( in its line or the 12 after"
-                                % (i + 1, self._fn(i)))
-        for cmd in ("clEnqueueCopyBuffer", "clEnqueueFillBuffer"):
-            for i, line in enumerate(self.lines):
-                if self.ws is not None and self.we is not None and self.ws <= i <= self.we:
-                    continue
-                if cmd + "(" not in line:
-                    continue
-                win = "\n".join(self.vis[i:i + 13])
-                if 'ggml_cl_ftrace_command(' not in win or '"%s"' % cmd not in win:
-                    problems.append('%s at line %d (in %s) has no ggml_cl_ftrace_command( with "%s" '
-                                    "in its line or the 12 after" % (cmd, i + 1, self._fn(i), cmd))
-        for p in sorted((self.root / "ggml/src/ggml-opencl").rglob("*")):
-            if not p.is_file() or p.suffix not in PROD_EXT or p.name == "ggml-opencl.cpp":
-                continue
-            for i, line in enumerate(strip_comments(p.read_text(encoding="utf-8", errors="replace"))):
+            for i, line in enumerate(strip_comments(sp.read_text(encoding="utf-8", errors="replace"))):
                 if ENQUEUE_RE.search(line):
-                    problems.append("clEnqueue outside ggml-opencl.cpp: %s:%d" % (p.name, i + 1))
+                    problems.append("clEnqueue outside ggml-opencl.cpp: %s:%d" % (sp.name, i + 1))
         self.assertEqual(problems, [])
 
     # ---------------------------------------------------------- 5
