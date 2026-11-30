@@ -71,10 +71,10 @@ index 812715d..0e4d21e 100644
  
  // a split state's floats: O as a sub-group holds it (8 chunks x 8 rows x 16 lanes), then m (8) and l (8)
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index bae7156..91f4ca7 100644
+index c3dd642..9674a16 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -1134,13 +1134,15 @@ struct ggml_backend_opencl_context {
+@@ -1152,13 +1152,15 @@ struct ggml_backend_opencl_context {
      cl_kernel kernel_norm_clip_f32;
      // 0205: Inkling 2 Mini's depth attention (depth_mix.cl), one token a work-group,
      // an fp32 reduction over it. Built on first use, so a model that never emits
@@ -93,7 +93,7 @@ index bae7156..91f4ca7 100644
      cl_kernel kernel_loop_control = nullptr;
      bool        loop_control_tried  = false;     // per context (a device): a second device builds its own
      const char * loop_control_reason = nullptr;  // why the build was refused, for the DOWNGRADE line
-@@ -1590,7 +1592,8 @@ struct ggml_backend_opencl_context {
+@@ -1627,7 +1629,8 @@ struct ggml_backend_opencl_context {
      // flash_attn_dpas2.cl (Xe2): K/V by 2D block reads, Q as f16 re-read a tile
      cl_kernel kernel_fa_dpas2_dk[3] = {}, kernel_fa_dpas2_carry_dk[3] = {}, kernel_fa_q_to_f16_dk[3] = {};
      cl_kernel kernel_fa_mask_cls = nullptr;       // the mask by 8 x 32 blocks (flash_attn_dpas2.cl)
@@ -103,7 +103,7 @@ index bae7156..91f4ca7 100644
      cl_kernel kernel_fa_port = nullptr, kernel_fa_port_q16 = nullptr;
      cl_program program_fa_port = nullptr;
      bool fa_port_tried = false;
-@@ -12726,8 +12729,9 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+@@ -12995,8 +12998,9 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
      for (int i = 0; i < cgraph->n_nodes; ++i) {
          if (cgraph->nodes[i]->op == GGML_OP_DEPTH_MIX) backend_ctx->depth_mix_nodes_graph++;
      }
@@ -115,7 +115,7 @@ index bae7156..91f4ca7 100644
      backend_ctx->loop_control_calls_graph = 0;
      backend_ctx->loop_control_nodes_graph = 0;
      if (ggml_cl_loop_control_mode() != 0) {
-@@ -13485,8 +13489,9 @@ static bool ggml_opencl_fa512_intel_supported(ggml_backend_opencl_context * back
+@@ -13763,8 +13767,9 @@ static bool ggml_opencl_fa512_intel_supported(ggml_backend_opencl_context * back
  
  // 0198: the port arm after trellis-serve's fa::Kern<128>. The kernel is
  // flash_attn_port.cl; the plan and the reference are in the arcint tree
@@ -127,7 +127,7 @@ index bae7156..91f4ca7 100644
  static bool ggml_cl_port_on() {
      static const bool on = fa_port_switch(getenv("GGML_OPENCL_FA_PORT")) != 0;
      return on;
-@@ -13700,8 +13705,9 @@ static cl_kernel ggml_cl_port_kernel(ggml_backend_opencl_context * backend_ctx,
+@@ -13978,8 +13983,9 @@ static cl_kernel ggml_cl_port_kernel(ggml_backend_opencl_context * backend_ctx,
  }
  
  // 0223: the key split of the port's global calls (fa_port_gate.h: fa_port_splits, 0045's rule on the
@@ -139,7 +139,7 @@ index bae7156..91f4ca7 100644
  // GGML_OPENCL_FA_PORT_SPLIT_MAX=N caps p (1: no call splits), GGML_OPENCL_FA_PORT_SPLIT_MINBLK=N sets the
  // floor of 32-key blocks a split walks (unset: 128; 1: none, the reference's form; for pricing the floor),
  // GGML_OPENCL_FA_PORT_SPLIT_FORCE=N sets p
-@@ -13995,8 +14001,9 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+@@ -14273,8 +14279,9 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
              // asked before any tensor is allocated (test-backend-ops) and again when the
              // scheduler assigns nodes, where `extra` is still null; a decision that read it
              // refused the op everywhere and the model's node went to the CPU silently
@@ -151,7 +151,7 @@ index bae7156..91f4ca7 100644
              // DOWNGRADE line with its reason, once a key.
              if (ggml_cl_depth_mix_on() == false) {
                  ggml_cl_downgrade("op=DEPTH_MIX path=cpu reason=switch-off");
-@@ -14017,7 +14024,8 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+@@ -14295,7 +14302,8 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
              return true;
          }
          case GGML_OP_LOOP_CONTROL: {
@@ -161,7 +161,7 @@ index bae7156..91f4ca7 100644
              // only (supports_op runs before allocation: no extra is read, 0205's lesson), on
              // Intel only (sub-groups of 16, and the bf16 build's DPAS). Every refusal leaves a
              // DOWNGRADE line with its reason, once a key.
-@@ -14423,7 +14431,7 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+@@ -14701,7 +14709,7 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                  // 0198: the port arm serves the calls that carry its sources (the model's
                  // prompt batches under the knob) and only what ggml_cl_port_decide accepts -
                  // the same function the launch asserts. A call without them (a decode step,
@@ -170,7 +170,7 @@ index bae7156..91f4ca7 100644
                  // dispatch below, untouched.
                  const char * why = nullptr;
                  if (!ggml_cl_port_decide(backend_ctx, op, &why)) {
-@@ -22497,8 +22505,9 @@ static void ggml_cl_norm_clip(ggml_backend_t backend, const ggml_tensor * src0,
+@@ -22855,8 +22863,9 @@ static void ggml_cl_norm_clip(ggml_backend_t backend, const ggml_tensor * src0,
  // keeps them in registers, writes the output once. A token a work-group, n_embd/256 floats
  // a lane; the reduction over the work-group is depth_mix.cl's.
  //
@@ -182,7 +182,7 @@ index bae7156..91f4ca7 100644
  // prints one TAKEN line, and a shape it does not cover leaves a DOWNGRADE line with the
  // reason (once a key, ggml_cl_downgrade).
  static bool ggml_cl_depth_mix_on() {
-@@ -22506,8 +22515,8 @@ static bool ggml_cl_depth_mix_on() {
+@@ -22864,8 +22873,8 @@ static bool ggml_cl_depth_mix_on() {
      return on;
  }
  
@@ -193,7 +193,7 @@ index bae7156..91f4ca7 100644
  static cl_kernel ggml_cl_depth_mix_kernel(ggml_backend_opencl_context * backend_ctx) {
      static bool tried = false;
      if (!tried && backend_ctx->kernel_depth_mix_f32 == nullptr) {
-@@ -22644,8 +22653,9 @@ static void ggml_cl_depth_mix(ggml_backend_t backend, const ggml_tensor * blocks
+@@ -23002,8 +23011,9 @@ static void ggml_cl_depth_mix(ggml_backend_t backend, const ggml_tensor * blocks
  // chunk). The kernel reads cur, msg and the three weights, keeps g in local memory and writes
  // out once.
  //
