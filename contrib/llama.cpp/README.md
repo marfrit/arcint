@@ -14583,7 +14583,7 @@ passes before this series and after it (29 tests, `measured-here`).
 probe runs. On, `graph_end` waits for the events of the graphs it records, and that wait is the trace's own completion
 point: it is added with the knob and runs only then. `graph_compute` on this backend has no completion point of its own
 (the launches are async and the host does not wait for them), so the design's phrase "existing completion point" names
-nothing here. The device's figures are the card rows.
+nothing here. The device's figures were measured on the card (see the CHANGELOG's entry for 0276-0279).
 
 ## 0279-llama-ftrace-ubatch-and-run.patch
 
@@ -14596,4 +14596,4 @@ writer's no-ops. With the knob unset the run's facts are not asked for at all: t
 writer reads, so no description text is formatted and nothing is allocated for a trace that will not be written.
 
 **Cost** (`code`, `measured-here`): the build's warning count is unchanged by these files; the trace's own cells are the
-tests named above. The device rows are owed with 0277's and 0278's.
+tests named above. The device rows ran with 0277's and 0278's on the card (the CHANGELOG's entry).
