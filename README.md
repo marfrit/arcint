@@ -369,8 +369,8 @@ on the B60 (llama-bench pp4096, each row on top of the previous where stated):
 | `GGML_OPENCL_KQ_MM_ID_I8=1` | the int8 DPAS expert tile for the IQ4_NL experts | ub 512 628.2 -> 676.6 |
 | `GGML_OPENCL_KQ_MM_ID_I8_WIDE=1` | that tile (and the Q8_0 prompt tile) at a 512-column band | ub 1024 712.1 -> 765.7 (I8 on) |
 | `GGML_OPENCL_CPY_TRANSPOSE=1` | the bias table's and the depth-mix stacks' transposing copies as a tiled transpose | ub 1024 763.6 -> 816.1; q8_0 KV 763.5 -> 816.3 |
-| `GGML_OPENCL_FA_PORT=1` | the prompt attention as one kernel after trellis-serve's `fa::Kern` (f16 or q8_0 K/V read in place) | q8_0 KV, ub 1024: 817.2 -> 945.8 |
-| `GGML_OPENCL_DEPTH_MIX=1` | the depth mix as one op | q8_0 KV, ub 1024: 816.4 -> 979.2 |
+| `GGML_OPENCL_FA_PORT` | the prompt attention as one kernel after trellis-serve's `fa::Kern` (f16 or q8_0 K/V read in place) | q8_0 KV, ub 1024: 817.2 -> 945.8 |
+| `GGML_OPENCL_DEPTH_MIX` | the depth mix as one op | q8_0 KV, ub 1024: 816.4 -> 979.2 |
 | `FA_PORT` and `DEPTH_MIX` together | the two savings add | q8_0 KV, ub 1024: 816.6 -> **1,171.4**; f16 KV 815.9 -> 1,215.7 |
 
 They keep the answers: KL against the CPU reference within about 0.0001 nats of the arm without them (0.00011 at most, both switches: 0.002571 against 0.002464; inside the one-ulp noise arms), the paired FA-port
@@ -378,8 +378,9 @@ measure at q8_0 inside one-ulp noise (0.002083 against 0.002069 nats), the task 
 off. Served once at an Inkling unit's own flags (262,144 cells, `--llama-swa-window`, q8_0 KV, ub 1,024, the
 400a7dd1 fixture, I8 + WIDE + CPY_TRANSPOSE on): prefill 764.3 t/s without the two, 908.0 with the depth mix, 874.5
 with the port, 1,067.5 with both; decode 35.3-35.4 in every arm; the answer right. Recommended on Xe2 cards for
-Inkling (tested on the B60 and the B70; other Xe2 cards untested): all five. `GGML_OPENCL_DEPTH_MIX` takes `0` or `1`;
-serve Inkling fully offloaded (see "Known limits").
+Inkling (tested on the B60 and the B70; other Xe2 cards untested): all five. From 1.8.5 `GGML_OPENCL_FA_PORT`
+and `GGML_OPENCL_DEPTH_MIX` are on by default for Inkling 2 Mini, and `0` or `off` turns either off; the other
+three stay opt-in. Serve Inkling fully offloaded (see "Known limits").
 
 At q8_0 or q4_0 K/V on OpenCL, 1.8.1 and 1.8.2 kept no context checkpoints for Inkling (a restore did not write the
 sliding-window cells back): a follow-up that changed earlier text re-read its prompt (about 1,067 t/s at the unit's
@@ -609,7 +610,8 @@ service's production flags, Flash-Next's expert cache included
   (the 1.8.0 behaviour). `/props` carries the accounting (`device_memory`). Without the xe figure (an i915 host, a
   build without `drm/xe_drm.h`) the guard falls back to OpenCL's global memory size, which on the B60 (23,256 MiB) is
   below what a full 24 GB unit uses, and the refusal says that the fallback's figure was used.
-- **`--llama-swa-window`** (opt-in) gives a model with sliding-window attention a window-sized cache for those layers
+- **`--llama-swa-window`** (default on for Inkling 2 Mini, off for every other model; `--no-llama-swa-window`
+  keeps the library's full-size cache) gives a model with sliding-window attention a window-sized cache for those layers
   (`n_swa + n_ubatch` cells) instead of one sized to the whole context: Inkling 2 Mini at 131,072 cells and f16 drops
   from 24,576 to 4,336 MiB of sliding-window cache. The cache cannot then be cut back to an arbitrary prefix; the
   context checkpoints carry the window, and a follow-up that changes earlier text resumes from the newest checkpoint
