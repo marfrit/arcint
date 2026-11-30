@@ -68,17 +68,14 @@ inline const char* checkpoints_status(int ckpt_max, bool can_snapshot, bool refu
 // --llama-swa-window, 0 set by --no-llama-swa-window. Only the unset case is new; a text of the
 // flag keeps today's meaning.
 //
-// STUB, tests first: the body below is today's rule - the option is opt-in, so unset is off for
-// every model - which keeps every start that sets a flag exactly as it is and leaves the rows that
-// name Inkling 2 Mini red until the body and the load line's call sites (src/exec/backend_llama.cpp:
-// the swa_window_ read, cp.swa_full, the Dory last_loop refusal) go through these functions.
+// The load line of src/exec/backend_llama.cpp resolves the state through these functions: the
+// window member, cp.swa_full, and the Dory last_loop refusal.
 //
 // The model's default: true where the window-sized sliding-window cache is the code default. Inkling
 // 2 Mini (arch "inkling2", and its loop model "inkling2_loop") runs it; every other architecture the
 // binary loads keeps the library's full-size cache, so its prefix reuse stays exact as measured.
 inline bool swa_window_model_default(const std::string& arch) {
-    (void) arch;  // stub: today no model's default is on (the tests demand Inkling's)
-    return false;
+    return arch == "inkling2" || arch == "inkling2_loop";
 }
 
 // What a start gets: the flag's value when a flag set it, the model's default when neither did.

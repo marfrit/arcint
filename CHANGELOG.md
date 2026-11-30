@@ -46,6 +46,45 @@ judged listing (`base_devices`). `--dry-run` checks the environment, skips the d
 made before this change is not re-judged: its manifest has neither key. Shown so far by the tool's unit tests with
 a stand-in binary (48); the run against the real reference binary on a card host is owed.
 
+**Inkling 2 Mini: the code defaults are the production unit's** (patches 0263, 0268, 0269, and arcint's
+`--llama-swa-window`). With nothing set, Inkling 2 Mini now runs what its unit sets: `GGML_OPENCL_LOOP_CONTROL`
+reads as `f32`, `GGML_OPENCL_DEPTH_MIX`, `GGML_OPENCL_FA_PORT` and `GGML_OPENCL_FA_PORT_SPLIT` read as `1`, and the
+sliding-window layers get the window-sized cache of `--llama-swa-window`. Only the unset case changes: every text
+a switch is set to keeps its 1.8.4 meaning, `0` or `off` turns a switch off, and the new `--no-llama-swa-window`
+keeps the library's full-size cache. The window cache is the default for Inkling 2 Mini only; every other model's
+cache, prefix reuse and checkpoint memory are as they were, and no other model's graph code reads one of the four
+switches. `GGML_OPENCL_Q8_2D` stays opt-in. The load line names who decided: `(the Inkling default;
+--no-llama-swa-window turns it off)` or `(set by --llama-swa-window)`. Dory's `--llama-dory-kv last_loop` is refused
+only with the flag itself, never by a default. The three readers of `GGML_OPENCL_FA_PORT` (the model, the graph
+inputs, the OpenCL backend) and the split's reader now go through one pure function each, so they cannot disagree
+on a default.
+- `measured-here`, 2026-11-29, Arc Pro B60 uncapped (200 W), the unit's flags, K q8_0 / V q4_0, ubatch 1,024; each
+  switch on against off with the others on. KL against the CPU base, on minus off, mean KL / top-1 agreement: at
+  2,048 tokens (6 chunks) the loop controller +0.00005 nats / -0.23 pt, the depth mix -0.00053 / +0.24, the port
+  with its split -0.00028 / -0.15, the window cache 0.00000 / 0.00; at 32,768 tokens (1 chunk) +0.00014 / +0.01,
+  +0.00019 / -0.01, -0.00008 / -0.10, -0.00017 / +0.06. All inside the answer-level bar (0.03 nats, 1 point). The
+  unit's arm itself: 0.0083 nats and 96.68 % at 2k, 0.0153 nats and 96.69 % at 32k.
+- Speed, served, two alternating pairs an arm, DSpark width 3, greedy. Prefill at 32k, on against off: the depth
+  mix 1,048 against 861 t/s (+21.7 %), the port with its split 1,048 against 850 (+23.4 %), the window cache 1,048
+  against 956 (+9.6 %, both at 36,864 cells: without the window cache a 262,144-cell start does not fit the 24 GB
+  card), the loop controller 1,048 against 1,009 (+3.9 %). Per verify step of decode: the loop controller 48.5
+  against 55.7 ms at depth 0 (-13 %) and 62.8 against 70.0 ms at 32k (-10 %); the depth mix -23 % and -18 %; the
+  window cache -36 % at 32k; the port level (it acts on prompt batches).
+- What did not improve: with the loop controller on, greedy decode at depth 0 read 45.5 against 49.9 t/s (-8.7 %).
+  The step is faster (above); on that greedy text the drafter's acceptance was 41 % with it on against 60 % off, so
+  a step yielded fewer tokens. At 32k the same pair reads 41.1 against 38.1 t/s (+7.8 %).
+- The price of the window cache as a default: a prefix cut below the window resumes from a checkpoint or prefills
+  again. In two agent-loop runs on the Inkling unit the re-prefilled share was 0.91 % and 1.53 %; the upper bound
+  of that cost was 22.8 s over about 96 minutes, the lower bound 0 (the hybrid's recurrent part restores from a
+  checkpoint in either case).
+- The agent check is covered: those two agent-loop runs ran on the unit with exactly these switches and the window
+  cache set, so the defaults serve no configuration that was not checked.
+- KL bases: a CPU reference run of Inkling made with a bare environment now carries the fused depth mix (the CPU
+  serves the op) and the port's graph inputs. `tools/kld_capture.py` forces the three graph switches to `0` for its
+  base arm and refuses any other value (the KL capture entry), so a base stays comparable with the earlier rows.
+- Not shown: the other served models' graphs node for node on a card, and a served start's load line (the unit
+  tests and a source cell stand for both until the next card window).
+
 ## 1.8.4 — 2026-11-29
 
 Inkling 2 Mini's own speculative drafter, DSpark, behind `--llama-dflash-gguf` (opt-in; patches 0214-0218,

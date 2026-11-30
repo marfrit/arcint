@@ -743,13 +743,20 @@ public:
         }
         if (model_ == nullptr)
             throw std::runtime_error(log::format("llama.cpp could not load %s", cfg.gguf_path.c_str()));
-        // --llama-swa-window: the model's window (0: none, the flag changes nothing)
-        swa_window_ = cfg.llama_swa_window;
+        // --llama-swa-window, three-state: a flag decides; with neither flag the model's own default does
+        // (core/swa_window.h: on for Inkling 2 Mini, off for every other architecture)
+        char swa_arch[64] = {};
+        llama_model_meta_val_str(model_, "general.architecture", swa_arch, sizeof(swa_arch));
+        swa_window_ = swa_window_effective(cfg.llama_swa_window_state, swa_arch);
         n_swa_      = llama_model_n_swa(model_);
-        if (swa_window_ && n_swa_ > 0)
-            log::info("load", "--llama-swa-window: the sliding-window layers keep %d cells + a ubatch", n_swa_);
-        else if (swa_window_)
+        if (swa_window_ && n_swa_ > 0) {
+            if (cfg.llama_swa_window_state < 0)
+                log::info("load", "--llama-swa-window: the sliding-window layers keep %d cells + a ubatch (the Inkling default; --no-llama-swa-window turns it off)", n_swa_);
+            else
+                log::info("load", "--llama-swa-window: the sliding-window layers keep %d cells + a ubatch (set by --llama-swa-window)", n_swa_);
+        } else if (swa_window_ && cfg.llama_swa_window_state > 0) {
             log::warn("load", "--llama-swa-window: this model has no sliding-window layers, the flag changes nothing");
+        }
 #ifdef ARCINT_LLAMA_EXPERT_CACHE
         if (ec_on) {
             llama_expert_cache_info ec{};
@@ -894,7 +901,7 @@ public:
             // the same prompt in another ubatch split). A checkpoint resume puts
             // the continuation on other boundaries, so the window cache cannot be
             // held to the probe's equivalence there: refused, per_loop serves.
-            if (cfg.llama_swa_window && ds.kv_mode == "last_loop")
+            if (swa_window_dory_refused(cfg.llama_swa_window_state, ds.kv_mode == "last_loop"))
                 throw std::runtime_error("--llama-swa-window with a last_loop Dory KV: that mode's prefill is chunk-boundary "
                                          "dependent by design, so a checkpoint resume cannot be held to the same logits; "
                                          "serve --llama-dory-kv per_loop or start without --llama-swa-window");
@@ -986,7 +993,7 @@ public:
         }
         n_batch_    = cfg.prefill_chunk > 0 ? cfg.prefill_chunk : 2048;
 #ifndef ARCINT_LLAMA_SWA_WINDOW
-        if (cfg.llama_swa_window)
+        if (swa_window_)
             throw std::runtime_error("--llama-swa-window: this build's llama.cpp lacks contrib/llama.cpp patch 0153 "
                                      "(llama_memory_attn_seq_pos_min)");
 #endif
@@ -1008,9 +1015,10 @@ public:
         cp.type_k          = kv_type(cfg.llama_kv_k);
         cp.type_v          = kv_type(cfg.llama_kv_v);
         // --llama-swa-window: the library default (true) gives the SWA layers the
-        // whole context, so a prefix trim is exact; false sizes them to
-        // n_swa + n_ubatch, and the saves below carry that window in a checkpoint
-        cp.swa_full        = !cfg.llama_swa_window;
+        // whole context, so a prefix trim is exact; false - the flag, or the model's
+        // default - sizes them to n_swa + n_ubatch, and the saves below carry that window
+        // in a checkpoint
+        cp.swa_full        = !swa_window_;
         // CPU threads: the CPU-side experts' decode is memory-bound, and the
         // physical cores beat the SMT threads (measured-here, Flash-Next on a
         // 8-core/16-thread host: 11.4 t/s at 8 threads, 9.0 at 16)

@@ -140,12 +140,13 @@ struct Config {
     // 4,336 MiB at f16). The cache then cannot be trimmed to an arbitrary prefix;
     // the context checkpoints carry the SWA window, and a cut whose retained
     // history starts above the next query's window resumes from one (core/
-    // swa_window.h). Off by default: prefix reuse is exact at the library default.
+    // swa_window.h). Default: the model's own (core/swa_window.h); this bool is true only for the
+    // flag itself.
     bool llama_swa_window = false;
-    // --llama-swa-window as three state (tests first): -1 neither flag (the model's own default
-    // decides, src/core/swa_window.h), 1 --llama-swa-window, 0 --no-llama-swa-window. The bool above
-    // still decides every start until the load line reads this state through swa_window_effective;
-    // nothing reads the state yet, so today's behaviour is unchanged.
+    // --llama-swa-window as three state: -1 neither flag (the model's own default decides,
+    // src/core/swa_window.h), 1 --llama-swa-window, 0 --no-llama-swa-window. The bool above is true
+    // only for the flag itself; the load line resolves this state through swa_window_effective, so
+    // the unset case follows the model's default.
     int llama_swa_window_state = -1;
     // --llama-allow-spill: opt out of the spill guard. A start whose
     // device demand plus the request-growth margin does not fit the card's driver
