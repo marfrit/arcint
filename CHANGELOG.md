@@ -46,6 +46,32 @@ judged listing (`base_devices`). `--dry-run` checks the environment, skips the d
 made before this change is not re-judged: its manifest has neither key. Shown so far by the tool's unit tests with
 a stand-in binary (48); the run against the real reference binary on a card host is owed.
 
+**Responses continuations are built from the model's own ids** (`previous_response_id`). A stored Responses turn
+now keeps the ids of the prompt it served and the id of every token it emitted (text mode and token mode,
+streamed and not; until now a stored turn kept no ids). A continuation serves the stored prompt's ids, then the
+stored turn's output ids, then the rest of its own render tokenized on its own, so a word the model sampled as a
+split the tokenizer would not produce (the miss 1.8.2 left) no longer costs the next turn its prefix cache. This
+holds when every piece of the stored turn kept its token id (a stop sequence that cuts a token leaves a part
+without one), no reasoning block was dropped by `truncation: "auto"` in either turn, and the new render starts
+with the stored prompt and the emitted text byte for byte; otherwise the turn is tokenized whole as before, and
+the first fallback of each reason prints one INFO line a process:
+`continuation re-tokenized, stored output ids not used: <no-ids|truncated|render-differs> (previous_response_id <id>); logged once a process for this reason`.
+A continuation whose served ids reach the lane's context gets the same 400 as an overflowing render. The request
+field `arcint.return_output_ids` (a boolean, with `arcint.v: 1`; anything else is a 400) adds
+`arcint.output_ids_stored` to the terminal resource (`response.completed`, `response.incomplete`, the non-streamed
+body): true when the turn was stored with complete ids. With `true` it also adds `arcint.output_ids`, the turn's
+ids, or `null` when they are not complete. Without the field every body is byte-identical. A stored entry's bytes
+now count its prompt ids, its output ids (4 bytes an id) and its output text, so under the same
+`--responses-store-bytes` (16 MiB a lane) fewer long turns stay: a 100,000-token prompt's entry retains about
+400 KB more than before.
+
+- Shown so far (`measured-here`, the unit tests, no card): the sixteen continuation cases green and the unit
+  runner's 1,193 cases green; fourteen red builds, each failing exactly the cases its rule names (15 of the 16
+  cases are failed by at least one; the entry-without-ids case is a control).
+- Owed on a card: two-turn continuations on served Inkling 2 Mini whose first answer has a sampled split: the
+  second turn's cached tokens cover the first turn's prompt and output, and `arcint.output_ids` holds the first
+  turn's output tokens.
+
 **Conv + residual add fusion, opt-in** (`GGML_OPENCL_FUSE_CONV_ADD=1`, default off; patches 0260-0262). Inkling 2
 Mini's short convolution ends with `SSM_CONV`, its reshape, the add of the residual and a scale. For a conv without
 dynamic taps on a single stream the add now runs in the conv kernel's store, one launch and one pass over the conv's

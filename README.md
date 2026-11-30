@@ -682,6 +682,15 @@ service's production flags, Flash-Next's expert cache included
   arcint serves other people's prompts, so this route names none of those. Off
   by default (without the flag the route does not exist), behind `--api-key`
   like every other route, and `/props` lists it only when it is served.
+- **Responses continuations** (`previous_response_id`) are built from the model's own token ids: a stored turn
+  keeps the ids of the prompt it served and of every token it emitted, and the next turn serves those ids and
+  tokenizes only the rest of its render, so a sampled split the tokenizer would not produce does not cost the
+  prefix cache. The turn is tokenized whole as before when a piece of the stored turn lost its id (a stop
+  sequence cut a token), when `truncation: "auto"` dropped a reasoning block, or when the new render does not
+  start with the stored prompt and the emitted text (one INFO line a process for each of the three reasons). The
+  request field `arcint.return_output_ids` (boolean) adds `arcint.output_ids_stored` to the terminal resource, and
+  with `true` also `arcint.output_ids` (`null` when the ids are not complete); without it every body is unchanged.
+  The ids count against `--responses-store-bytes`.
 - `chat_template_kwargs.preserve_thinking` (Chat Completions) and
   `arcint.preserve_thinking` (Responses) keep every assistant turn's thinking,
   not only the turns after the last user query, so a steering message does not

@@ -64,6 +64,17 @@ template's own switch `preserve_thinking` keeps it:
   coder template keeps reasoning only when `preserve_thinking` is true; the Qwen3.8 templates keep it unless it
   is false. `true` and `false` mean the same in both.
 
+## Continuations (`previous_response_id`)
+
+A stored Responses turn keeps the ids of the prompt it served and the ids the model emitted, and a turn that
+continues it serves those ids followed by the rest of its own render, tokenized on its own. The engine's prefix
+cache then holds the next turn's prompt even where the model sampled a word as a split the tokenizer would not
+produce. A turn falls back to tokenizing its whole render when a stored piece lost its id, when
+`truncation: "auto"` dropped a reasoning block, or when the render does not start with the stored prompt and the
+emitted text (the engine logs the first fallback of each reason). With `arcint: {v: 1, return_output_ids: true}`
+the terminal resource carries `arcint.output_ids` (the turn's ids, `null` when not complete) and
+`arcint.output_ids_stored`; `false` gives only the flag. Without the field nothing in the body changes.
+
 ## Setting it up
 
 **Engine.** Nothing to switch on: every llama unit that is not `--tts` serves token mode (a GGUF without a chat
