@@ -46,6 +46,16 @@ judged listing (`base_devices`). `--dry-run` checks the environment, skips the d
 made before this change is not re-judged: its manifest has neither key. Shown so far by the tool's unit tests with
 a stand-in binary (48); the run against the real reference binary on a card host is owed.
 
+**Conv + residual add fusion, opt-in** (`GGML_OPENCL_FUSE_CONV_ADD=1`, default off; patches 0260-0262). Inkling 2
+Mini's short convolution ends with `SSM_CONV`, its reshape, the add of the residual and a scale. For a conv without
+dynamic taps on a single stream the add now runs in the conv kernel's store, one launch and one pass over the conv's
+output fewer a call; the scale stays its own node and its own kernel. Only the exact text `1` turns it on. A match
+the rule refuses runs the chain as before and says why once a reason. Off, nothing changes.
+
+- Card evidence, on the B60 at 200 W: the twin cases of `test-backend-ops` (the fused form against the chain it
+  replaces, in one run) bit-exact; KL against the CPU base unchanged at 2k and at 32k; one served pair, on against
+  off, inside the run-to-run spread. No speed claim; the arm stays opt-in.
+
 **Inkling 2 Mini: the code defaults are the production unit's** (patches 0263, 0268, 0269, and arcint's
 `--llama-swa-window`). With nothing set, Inkling 2 Mini now runs what its unit sets: `GGML_OPENCL_LOOP_CONTROL`
 reads as `f32`, `GGML_OPENCL_DEPTH_MIX`, `GGML_OPENCL_FA_PORT` and `GGML_OPENCL_FA_PORT_SPLIT` read as `1`, and the
@@ -87,6 +97,9 @@ on a default.
   rule since reads the name anywhere. Correctness rests on the KL rows and the capital: 12 of 12 right.
   So the P185DFLT window ended FAIL (answers) on an answer check that is arm-independent: all arms alike, the
   sampled capital right in every row. A later window (2026-11-30) ran the defaults smoke clean.
+- The unset start, on the B60 at 200 W: with nothing set the KL row reproduces the unit's line (0.008307 nats at 2k,
+  exactly). Served, unset against all switches off: 54.2 against 81.3 ms a verify step, warm prefill 902 against
+  693 t/s.
 - Not shown: the other served models' graphs node for node on a card, and a served start's load line (the unit
   tests and a source cell stand for both until the next card window).
 
@@ -104,8 +117,13 @@ changes.
 - Checked without a card: the rule's 363 checks green and each of its five mutations red on the checks it names;
   the program compiles for the card's target in five variants at 256 GRF with no spill, no retry and no call;
   the kernels of the programs that share its helper text are unchanged, 169 of 169.
-- **Card evidence owed, all of it**: the 40 op cases, the two TAKEN lines, the mutation on the card, the rate, the
-  KL row against the CPU base, a two-lane answer check. No correctness or speed claim is made until then.
+- Card evidence, on the B60 at 200 W, served Inkling 2 Mini. KL against the registered CPU bases, the same with the
+  arm on and off: 0.008307 nats / 96.676 % top-1 at 2k, 0.015284 nats / 96.686 % at 32k. Served prefill at 32k,
+  two pairs: 1,048 and 1,046 t/s off, 1,098 and 1,094 t/s on (+4.6 %). Decode per verify step: level. MUL_MAT_ID in
+  a 1,024-token chunk: 367.5 -> 324.3 ms. The op screen: 1.23x over 20 cases.
+- This entry records the op screen, the rates and the KL rows. It makes no statement on the other items owed at the
+  patch's landing (the full 40 op cases, the two TAKEN lines, the mutation on the card, a two-lane answer check).
+  The arm stays opt-in.
 
 ## 1.8.4 — 2026-11-29
 
