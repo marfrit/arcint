@@ -405,6 +405,7 @@ if(ARCINT_TESTS)
     tests/test_tokenize_once.cpp
     tests/test_disconnect.cpp
     tests/test_responses.cpp
+    tests/test_responses_outids.cpp
     tests/test_metrics.cpp
     tests/test_slots.cpp
     tests/test_auth.cpp
