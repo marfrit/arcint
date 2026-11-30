@@ -1,8 +1,8 @@
 diff --git a/ggml/src/ggml-ftrace.cpp b/ggml/src/ggml-ftrace.cpp
-index c9dbc2e..35155cd 100644
+index c9dbc2e..c9e3187 100644
 --- a/ggml/src/ggml-ftrace.cpp
 +++ b/ggml/src/ggml-ftrace.cpp
-@@ -1,132 +1,881 @@
+@@ -1,132 +1,893 @@
 -// 0276: the Fusionator trace's stub. Every body below is today's behaviour: the knob is not read, the
 -// phase is not kept and nothing is ever written, so the trace's tests can state the contract before the
 -// adapter exists. The implementation (0277-0279) replaces these bodies; the header is the contract.
@@ -170,10 +170,10 @@ index c9dbc2e..35155cd 100644
 +            ft_config_log(&cfg);
 +        }
 +    };
-+
-+    static const ft_env once;
  
 -    return &cfg;
++    static const ft_env once;
++
 +    return &once.cfg;
  }
  
@@ -183,12 +183,12 @@ index c9dbc2e..35155cd 100644
 -    (void) n_rows;
 +// ---------------------------------------------------------------------------------------------
 +// the phase and the ubatch: process-wide atomics
-+
+ 
 +static std::atomic<int>       g_ft_phase{ (int) GGML_FTRACE_PHASE_AUTO };
 +static std::atomic<uint64_t>  g_ft_ubatch_gen{ 0 };
 +static std::atomic<int64_t>   g_ft_ubatch_rows{ 0 };
 +static std::atomic<int64_t>   g_ft_ubatch_pos0{ -1 };
- 
++
 +const char * ggml_ftrace_phase_name(enum ggml_ftrace_phase phase, int64_t n_rows) {
 +    if (phase == GGML_FTRACE_PHASE_AUTO) {
  #if defined(GGML_FTRACE_RED) && GGML_FTRACE_RED == 5
@@ -251,9 +251,8 @@ index c9dbc2e..35155cd 100644
      if (pos0) {
 -        *pos0 = -1;
 +        *pos0 = g_ft_ubatch_pos0.load();
-     }
- 
--    return 0;
++    }
++
 +    return gen;
 +}
 +
@@ -275,8 +274,9 @@ index c9dbc2e..35155cd 100644
 +        if (g_ft_run[i].first == key) {
 +            return;  // the first value set for a key stays
 +        }
-+    }
-+
+     }
+ 
+-    return 0;
 +    g_ft_run.emplace_back(key, value);
  }
  
@@ -564,22 +564,34 @@ index c9dbc2e..35155cd 100644
 +    std::fputs("}}\n", g_ft_file);
 +}
 +
-+// the phase of one graph call, the step it belongs to, and whether the window records it. The ubatch decides
-+// which phase's counter a graph runs in while one is live; with no ubatch the producer's phase is all there is.
++// the phase of one graph call, the step it belongs to, and whether the window records it. The phase the producer
++// named decides which counter a graph runs in; only a phase it left to the writer falls back to the ubatch's rows,
++// and rows alone decide nothing about a phase (a verify of four rows is a verify, a draft of one row is a draft).
++static int ft_phase_bucket(const char * name) {
++    if (std::strcmp(name, "prefill") == 0) {
++        return (int) GGML_FTRACE_PHASE_PREFILL;
++    }
++
++    if (std::strcmp(name, "decode") == 0) {
++        return (int) GGML_FTRACE_PHASE_DECODE;
++    }
++
++    if (std::strcmp(name, "mtp") == 0) {
++        return (int) GGML_FTRACE_PHASE_MTP;
++    }
++
++    if (std::strcmp(name, "dspark-verify") == 0) {
++        return (int) GGML_FTRACE_PHASE_DSPARK_VERIFY;
++    }
++
++    return (int) GGML_FTRACE_PHASE_OTHER;
++}
++
 +static bool ft_begin(const struct ggml_ftrace_config * cfg, enum ggml_ftrace_phase phase, int64_t n_rows,
 +                     int64_t pos0, uint64_t gen) {
 +    const char * name = ggml_ftrace_phase_name(phase, n_rows);
 +
-+    int bucket;
-+
-+    if (gen > 0) {
-+        bucket = n_rows > 1 ? (int) GGML_FTRACE_PHASE_PREFILL : (n_rows == 1 ? (int) GGML_FTRACE_PHASE_DECODE
-+                                                                             : (int) GGML_FTRACE_PHASE_OTHER);
-+    } else {
-+        bucket = ((int) phase >= (int) GGML_FTRACE_PHASE_AUTO && (int) phase < (int) GGML_FTRACE_PHASE_COUNT)
-+                     ? (int) phase
-+                     : (int) GGML_FTRACE_PHASE_OTHER;
-+    }
++    const int bucket = ft_phase_bucket(name);
 +
 +    bool new_step = !g_ft_have_call || gen != g_ft_prev_gen || std::strcmp(name, g_ft_prev_name.c_str()) != 0;
 +
