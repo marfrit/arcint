@@ -14432,3 +14432,75 @@ naming `src/llama-graph.cpp` and no other file; the window source cell's five mu
 lines, the load line and the cache the context gets, the `DOWNGRADE` keys, the other served models' graphs
 node for node, a Dory start, and the op suite with the knobs unset. The CPU cells reach the parse and the
 source only.
+
+## 0274-inkling-switch-parse-tests.patch
+
+**Why** (`code`): after 0269 the four Inkling 2 Mini switches had one default each but three text rules: the depth
+mix was on for any text but `0` and `off`, the loop control knew its own words and turned the arm off with a WARN at
+each of its two mode sites for any other text, and the port's two switches read `atoi`, so
+`GGML_OPENCL_FA_PORT=on` turned the port off while `GGML_OPENCL_DEPTH_MIX=on` turned the mix on.
+
+**What the tests demand** (`code`, written as tests first by another session, red at this commit): one pure parse
+for all four, `ggml_inkling_switch_value` in `ggml/src/ggml.c` behind `enum ggml_inkling_switch` in
+`ggml/include/ggml.h`, and `ggml_inkling_switch_env`, the process's value with one WARN a switch a process, handed
+by every reader site to its switch's per-switch function. `tests/test-inkling-switch-parse.cpp` carries 523 checks
+(32 texts a switch: the canonical text, the unknown flag, and the switch's functions on that text; 7 rows of the
+split's FORCE knob; 4 names). `tests/test-llama-archs.cpp` gains `--switch-cell`: the tiny `inkling2_loop` model
+(n_embd 256 and the loop op's gate rank, for this mode only) without a device, one context a row count, and at 1,
+2, 9 and 16 rows the depth-mix and loop-control nodes, the model's own DOWNGRADE lines and the unknown-text lines;
+`tests/python/test_inkling_switch_sites_run.py` (17 methods) runs it one process a text, and
+`tests/python/test_inkling_defaults_sites.py` (10 methods) checks that every reader site hands its function the
+helper's text and that the four names and the WARN text live in the helper only. `tests/test-backend-ops.cpp`
+reads the loop control and the key split through the helper; `tests/test-inkling-defaults.cpp` loses its copy of
+the sites' step (104 checks).
+
+**At this commit** (`measured-here`, the recipe host): the stub hands the text on, so the parse cell reads
+`523 checks, 273 failed`, the source cell `Ran 10 tests`, `failures=7`, the site cell `Ran 17 tests`,
+`failures=8`, the defaults cell 104 of 104; the recipe `3 tests failed out of 67`.
+
+## 0275-inkling-switch-parse.patch
+
+**Change** (`code`; `ggml/src/ggml.c` and the reader sites in `src/models/inkling2.cpp`, `src/llama-graph.cpp` and
+`ggml/src/ggml-opencl/ggml-opencl.cpp`; comments only in `ggml/include/ggml.h` and
+`ggml/src/ggml-opencl/fa_port_gate.h`): `ggml_inkling_switch_value` reads a switch's text by one rule. `1`, `on`,
+`true`, `yes` hand on `"1"`; `0`, `off`, `false`, `no` hand on `"0"`; a mode word of that switch (the depth mix's
+`nofold`; the loop control's `f32`, `bf16`, `f32-t2`, `f32-prompt`, `f32-onewg`, `all-layers`) is handed on in its
+lower-case spelling; letter case never matters (ASCII) and nothing is trimmed. Any other text, the empty one
+included, is no value: it is handed on as NULL, exactly the unset case, and `ggml_inkling_switch_env` prints
+`ggml: <NAME>=<text> is not a value of this switch (<values>): the unset value is used (<value>)` at WARN level once a
+switch a process, however many sites in however many libraries read it (an atomic flag a switch). The twelve
+reader sites (the depth mix's three, the loop control's five, the port's three, the key split's one) hand their
+per-switch function `ggml_inkling_switch_env(<switch>)` in place of `getenv`, so those functions only ever see NULL,
+`"1"`, `"0"` or a mode word; their code is unchanged. The two loop-control mode sites lose their own step from `-1`
+to off and their two WARN lines. `GGML_OPENCL_FA_PORT_SPLIT_FORCE` keeps its own integer reader. Every `TAKEN` and
+`DOWNGRADE` line is unchanged.
+
+**What reads differently** (`code`, against 0269, whose set texts were 1.8.4's): the loop control's unknown text runs
+`f32` after one line (was: two lines and the arm off), its `on` / `true` / `yes` run `f32` and its `false` / `no` /
+`OFF` are off, without a line, and its mode words read in any case; the depth mix's `false` / `no` / `OFF` are off
+(were on), `NOFOLD` is `nofold` (was on with the fold), and its unknown text is on with a line (was on without);
+the port's and the key split's `on` / `true` / `yes` are on (were off), a text with `atoi` 0 that is no off word
+(`x`, the empty text) is on after the line (was off), and a number other than `0` / `1` is on with the line (was on).
+
+**The red hook** (`code`, `INKLING_SWPARSE_RED`, a test hook only; no product build defines it; one line
+`#define INKLING_SWPARSE_RED n` at the top of `ggml/src/ggml.c`): 1 compares the bool words in their own case
+only; 11 the mode words in their own case only; 2 knows only `1`, `on`, `0`, `off`; 3 hands on `"0"` for no value;
+4 drops `nofold`; 51 to 56 drop one loop-control word each (`f32`, `bf16`, `f32-t2`, `f32-prompt`, `f32-onewg`,
+`all-layers`); 6 accepts a mode word for every switch; 7 prints the line on every read; 8 prints it for a known text
+too.
+
+**Run B** (`measured-here`, the recipe host): `apply-series: 214 patches applied`, the series' and the applied
+tree's write-tree hashes equal (`5d5cd0d5eacd53fe13fb1cc2cb7b84900fd60037`), and the recipe's `100% tests passed,
+0 tests failed out of 67`; the four cells `523 checks, 0 failed`, `104 checks, 0 failed`, `Ran 10 tests` `OK`, and
+`Ran 17 tests` `OK`.
+
+**Run C** (`measured-here` on scratch copies, no commit): the parse cell's `FAIL: swparse` lines 69, 8, 93, 154, 6,
+2, 10, 3, 3, 3, 3, 78, 0, 0 for the arms 1, 11, 2, 3, 4, 51, 52, 53, 54, 55, 56, 6, 7, 8; the site cell's failure
+counts 4, 1, 4, 4, 2, 1, 2, 1, 1, 1, 2, 0, 4, 12 in the same order; the source cell's site mutant at `FAILED
+(failures=2)`, `test_fa_port_sites` and `test_names_only_in_the_helper` naming `src/models/inkling2.cpp` and no other
+file, and that mutant's site cell at `FAILED (failures=3)`.
+
+**On the card** (`measured-here` owed): the OpenCL backend's five reader sites (the port, the key split, the depth
+mix, the loop control's mode and small pair) and the graph inputs' effect on a served graph; the served Inkling
+unit with each switch set to a word must print the same `TAKEN` lines and the line once a switch. The CPU cells
+reach the model's reader sites, the graph inputs' reader, the parse and the source.

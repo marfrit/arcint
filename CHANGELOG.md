@@ -134,6 +134,32 @@ changes.
   and Q8_0).
 - Not run: the two-lane check. It is owed before the arm can become a default; the arm stays opt-in.
 
+**Inkling 2 Mini: one text rule for the four switches** (patches 0274, 0275). `GGML_OPENCL_DEPTH_MIX`,
+`GGML_OPENCL_LOOP_CONTROL`, `GGML_OPENCL_FA_PORT` and `GGML_OPENCL_FA_PORT_SPLIT` now read their text through one
+parse in ggml, at every place they are read (the model's graph, the graph inputs, the OpenCL backend): `1`, `on`,
+`true`, `yes` are on; `0`, `off`, `false`, `no` are off; a mode word of the switch keeps its meaning (the depth mix's
+`nofold`; the loop control's `f32`, `bf16`, `f32-t2`, `f32-prompt`, `f32-onewg`, `all-layers`); letter case never
+matters, nothing is trimmed. Any other text, the empty one included, prints one line a switch a process,
+`ggml: <NAME>=<text> is not a value of this switch (<its values>): the unset value is used (<the default>)`, and
+then runs exactly what the unset switch runs. `GGML_OPENCL_FA_PORT_SPLIT_FORCE` keeps its own parse. What reads
+differently from the defaults entry above, whose set texts were 1.8.4's:
+- `GGML_OPENCL_LOOP_CONTROL`: a text that is not a value ran the chain after a line from the model and one from the
+  backend; it now runs `f32`, the unset value, after the one line. `on`, `true` and `yes` were such texts and now run
+  `f32` without a line; `false`, `no` and `OFF` were such texts and are now off without a line; `BF16`,
+  `All-Layers` and the other mode words in another letter case were such texts and now keep the word's meaning.
+- `GGML_OPENCL_DEPTH_MIX`: `false`, `no` and `OFF` (any case) were on and are now off; `NOFOLD` was on with the fold
+  and is now `nofold`; a text that is not a value (`bogus`, `2`, the empty text) was on without a line and is
+  still on, now with the line.
+- `GGML_OPENCL_FA_PORT` and `GGML_OPENCL_FA_PORT_SPLIT` read `atoi` before: `on`, `true` and `yes` (any case) were
+  off and are now on; a text whose `atoi` is 0 and that is no off word (`x`, `bogus`, the empty text) was off and is
+  now on after the line; a number other than `0` and `1` (`2`, `-1`, ` 1`) was on and is still on, now with the line.
+- The two old loop-control lines (`... is not a value (0, off, 1, ...): the chain is emitted` and
+  `ggml_opencl: ... the arm is off`) are gone.
+- Shown so far (`measured-here`, the recipe host, no card): the parse cell 523 of 523 checks, the site cell (the
+  model's reader sites and the graph inputs' reader, through the CPU graph) 17 of 17, the source cell 10 of 10, and
+  each red arm of the parse red on the rows it names. Owed: the OpenCL backend's five reader sites on a card (the
+  served Inkling unit with each switch set to a word: the same TAKEN lines, the line once a switch).
+
 ## 1.8.4 — 2026-11-29
 
 Inkling 2 Mini's own speculative drafter, DSpark, behind `--llama-dflash-gguf` (opt-in; patches 0214-0218,
