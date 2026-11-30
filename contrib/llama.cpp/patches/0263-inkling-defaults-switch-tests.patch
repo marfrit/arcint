@@ -26,12 +26,12 @@ index c5c6d1a..812715d 100644
  #define FA_PORT_SPLIT_STATE_FLOATS (8 * 128 + 16)
  
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 8f40741..f44bfdc 100644
+index 659c155..4d65615 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -482,6 +482,10 @@ llama_build_and_test(test-depth-mix.cpp LINK ggml)
- target_compile_definitions(test-depth-mix PRIVATE
-     DEPTH_MIX_OPENCL_SRC="${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp")
+@@ -489,6 +489,10 @@ target_include_directories(test-opencl-conv-add PRIVATE
+ target_compile_definitions(test-opencl-conv-add PRIVATE
+     GGML_OPENCL_SRC_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp")
  
 +# patch 0263: the four Inkling switches read their default - an unset switch is the production
 +# unit's value, not off - in the pure parse functions of ggml.c and of fa_port_gate.h, device-free
@@ -41,10 +41,10 @@ index 8f40741..f44bfdc 100644
  if (TARGET gguf-model-data)
      target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 4ea512a..457200c 100644
+index 2897030..8c11780 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -10207,7 +10207,7 @@ struct test_flash_attn_ext : public test_case {
+@@ -10381,7 +10381,7 @@ struct test_flash_attn_ext : public test_case {
          auto env = [](const char * n) { const char * e = getenv(n); return e ? atoi(e) : 0; };
          const int force = env("GGML_OPENCL_FA_PORT_SPLIT_FORCE"), cap = env("GGML_OPENCL_FA_PORT_SPLIT_MAX");
          const int minblk = env("GGML_OPENCL_FA_PORT_SPLIT_MINBLK");
