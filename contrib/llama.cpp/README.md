@@ -14889,3 +14889,77 @@ the CPU reference reading the next head's taps red on the twin's nine cases. **O
 the switch unset and on; the red builds red and the break refused; the site cell on an OpenCL layer with the op in the
 graph; the served graph's trace: the replaced nodes 6.274 to 0.907 ms a 1,024-row chunk and the launch check passed;
 served pairs -7.45 ms on the prompt pass; the greedy tokens identical to the switch off.
+
+## 0295-conv-direct-tests.patch
+
+The tests for every conv site as one op in the direct layout (0296), written before it and fixed since (`code`,
+`measured-here` on the recipe host), with what they need to compile: the direct layout's constructor
+`ggml_dyn_conv_direct` (the input, the weight, the taps, the history and the stream as sources 0-4, the layout in
+op_params word 3; item C3's constructor leaves it 0), the mode word `direct` in the switch helper's table and its
+WARN's value list, and stubs for the rule, the mode, the CPU reference and the store's small source.
+
+- `tests/test-conv-direct.cpp`, 125 checks, device-free. The rule (47): the four site kinds at the six row counts the
+  served graph ran, built with the model's own constructors, each first asserting the served trace's shapes and
+  strides; six rows accepted by design (two sequences, n_conv 3, a row step); one row a refusal term. The switch
+  through the helper (26). The model's, the backend's and the kernels' text, and the bytes of `ssm_conv.cl`,
+  `dyn_conv.cl` and the conv state store (46). Controls (6).
+- `tests/test-backend-ops.cpp`, `CONV_DIRECT_TWIN`: 24 cases and 4 perf cases, the op against the chain the model
+  emits over the same leaves (the history a channel view of a wider state row), half against half: bit for bit on a
+  GPU, within 1e-12 of the chain's square sum on the CPU.
+- `tests/test-llama-archs.cpp --conv-store-cell`: the store's windows from the small source against the full CONCAT,
+  byte for byte, 36 cells (a rule test); `-b` for `--rs-rollback` (the store itself on a device).
+- arcint's `tests/python/test_conv_direct_cell.py`: the mode word on the model's reader site, one process a text, on
+  the tiny `inkling2_loop` model; item C3's site cell names the new word in its WARN.
+
+Against the stubs 96 of the 125 checks, the 24 twin cases, the 36 store cells and 3 of the 4 site cases were red.
+
+## 0296-conv-direct.patch
+
+Inkling 2 Mini's `convolve` builds every short convolution's input as the CONCAT of the conv history and the
+transposed input: 192 sites a graph, 9.2 ms of a 1,024-row prompt chunk's device time in the served trace
+(`measured-here`). This patch makes every site one `GGML_OP_DYN_CONV` in the direct layout, which reads the input
+where it lies. Expected (`arith` over the trace's node times): about -8.75 ms a 1,024-row chunk, about 0 at a verify
+or decode step (the CONCAT stays there as the store's source), the launches a graph unchanged.
+
+**The model** (`code`): `convolve` takes the layer's stream (`inpSA` at the attention posts that do not start a
+residual block, `ffn_inp` at every FFN post, none elsewhere). In mode 2, before the CONCAT: the layer's device must
+declare the op (item C3's guard and line), then the shared rule must take the shapes; on `stream` it asks again
+without the stream. Taken: the conv state store gets `llm_graph_conv_store_src` (the history and each sequence's last
+`min(T, n_rs_seq + 3)` tokens, so the store reads the same bytes; the store itself is unchanged) and the op is the
+site's result; `build_layer` skips its ADD when the op took the stream. Otherwise the site as mode 1 builds it, after
+`DOWNGRADE src=llama op=DYN_CONV_DIRECT path=<concat reason=<why>|add reason=stream>`, WARN, once a key a process.
+
+**The rule** (`ggml_dyn_conv_direct_refuse`, pure, shared by the model and the backend; first hit wins): a missing
+input; an input not f32; then shape: more dimensions than the layout has, other channels in the weight or the
+history, a history of other than n_conv - 1 columns, tokens not a multiple of the sequences, taps not a multiple of
+n_conv, heads that do not divide the channels, taps of other tokens; then layout: rows not contiguous (the input, the
+history, the taps) or the weight not contiguous; then `stream`: a stream with taps, of another type, shape or row
+layout. Any n_conv from 2 and any number of sequences.
+
+**The backend** (`code`): `supports_op`'s case reads the layout word: item C3's x layout unchanged, the direct layout
+with its own refusals, each `DOWNGRADE src=opencl op=DYN_CONV_DIRECT path=cpu reason=<r>` once a key, then the CPU
+reference serves the node: `switch-off` (the mode is not 2), `not-intel`, the rule's reason, `n-conv`, `dst-layout`,
+`not-built`. The compute dispatch picks the arm by the layout word. The kernels (`kernels/conv_direct.cl`, its own
+program, built on first use): plain, with taps, with the stream, from one body on the conv kernel's map.
+
+**Bit-exact by construction** (`code`; the offline compile, `measured-here`). The four inputs a token reads are the
+bits the CONCAT copies. The conv's sum starts from a run-time zero, so the compiler keeps the plain conv kernel's add
+of the dot to 0 (a literal zero lets it drop that add, which turns a -0 dot into +0); the taps are item C3's lines;
+then the residual add, the scale's one `mad` with the bias as its addend, the stream's one add; every value entering
+an add or the `mad` passes a run-time zero XOR. The offline compile for both Arc Pro targets (B60, B70): no spill, no
+retry, no call; `mul mad mad mad add xor add xor mad` (plain), item C3's sequence token for token (taps), `mul mad mad
+mad add xor add xor mad xor add` (stream); the conv programs' instructions unchanged.
+
+**The switch** `GGML_OPENCL_DYN_CONV`: the mode word `direct` (any letter case) is mode 2; `1` and its words stay item
+C3 exactly; unset, the off words and any other text are off. `GGML_OPENCL_CONV_DIRECT_OPTS` appends build options to
+the program (one WARN a process): `-DCONV_DIRECT_RED=1` (the stored value's last bit flipped), `=2` (the lags summed
+3, 2, 1, 0), `=3` (the next head's taps), `=4` (the history's columns read at every token), and
+`-DCONV_DIRECT_BREAK=1` (the program does not build).
+
+**Tests** (0295, fixed before this patch; `measured-here`, the recipe host): the rule cell 125 of 125; the CPU twin 24
+of 24; the store cell 36 of 36; the site cell 4 of 4 and item C3's 7 of 7; each of the rule's 16 terms red on its own
+row when dropped, the store source's token count, the mode's two readings, the switch table's entry, the model's
+guard and the CPU reference's stream and input reads red on their rows. **Card evidence owed:** the twin on the B60
+and the B70 with the switch unset and `direct`, bit for bit; the four red builds and the break; the site cell and the
+rollback cells on an OpenCL layer; the served graph: no DOWNGRADE line, the trace's launches and device time against
+`1`, served pairs, and greedy tokens identical to the switch off.

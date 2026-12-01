@@ -344,6 +344,39 @@ path=cpu` line.
   1,024-token prompt pass 809.4 ms to 802.0 ms (-7.45 ms, outside the spread), the verify step -0.47 ms inside the
   spread (no claim). The switch stays opt-in; a default would take its own KL row and task battery.
 
+**Every conv site as one op in the direct layout, opt-in** (`GGML_OPENCL_DYN_CONV=direct`, default off; patches 0295,
+0296). Inkling 2 Mini's short convolutions, 192 sites a graph (the K and V convolutions of every layer, the
+attention-post and the FFN-post ones), each read the CONCAT of the conv history and the transposed input, a copy of
+every row of the input. With the switch's new mode word `direct`, the model emits one `GGML_OP_DYN_CONV` in the
+direct layout a site where the layer's backend declares the op and the shared rule takes the shapes: the op reads the
+input and the history where they lie, carries the dynamic taps at the sixteen sites that have them, and at the 88
+post sites whose layer adds the residual stream takes that stream as an input (the layer's ADD is then skipped). The
+CONCAT stays only as the conv state store's source, in a small form: the history and each sequence's last
+`n_rs_seq + 3` tokens (the whole CONCAT at a verify or decode step); the store itself is unchanged. The OpenCL backend
+runs the op as one launch, three kernels of one new program (`ssm_conv.cl` and `dyn_conv.cl` are unchanged). Each
+step is the chain kernel's own single f32 operation, in the chain's order, on a value a run-time zero XOR keeps out of
+the compiler's regrouping: the result is the chain's, bit for bit, by construction. The switch's values: unset and
+the off words off; `1`, `on`, `true`, `yes` item C3 alone (unchanged); `direct` in any letter case every site; any
+other text one line, then off. A layer whose backend does not declare the op keeps the chain after C3's
+`layer-backend` line; a site the rule refuses is built as with `1` after `DOWNGRADE src=llama op=DYN_CONV_DIRECT
+path=concat reason=<why>`; a refused stream leaves the op without it and the chain's ADD after `DOWNGRADE src=llama
+op=DYN_CONV_DIRECT path=add reason=stream`; a node the OpenCL backend refuses runs on the CPU reference after
+`DOWNGRADE src=opencl op=DYN_CONV_DIRECT path=cpu reason=<why>`.
+
+- Shown so far (`measured-here`, the recipe host, no card): the rule cell 125 of 125 checks; each of the rule's 16
+  terms, the store source's token count, the mode's two readings, the model's guard and the CPU reference's stream
+  and input reads red on their own rows when mutated; the CPU reference against the CPU chain at every served row
+  count of the three site kinds 24 of 24 (a bound, not bits); the store's small source against the full CONCAT 36 of
+  36 cells, byte for byte; the model's site cell 4 of 4 and item C3's 7 of 7; with the guard dropped on the CPU, every
+  site the op and the rollback cells all passed through the real store; the offline compile for both Arc Pro targets
+  (B60, B70) without a spill, the three kernels exactly the chain's operations, the conv programs' instructions
+  unchanged; the package's 81 tests pass.
+- Not yet run: the card (the twin's bit comparison on both cards, the red builds, the site cell and the rollback cells
+  on an OpenCL layer, the served graph's lines, the trace's device time and launches, the served pairs, the greedy
+  tokens). Expected from the served trace (`arith`): about -8.75 ms a 1,024-row prompt chunk against `1`, about 0 at
+  a verify or decode step, the launches a graph unchanged. The switch stays opt-in; its default is decided on the
+  card A/B.
+
 ## 1.8.4 — 2026-11-29
 
 Inkling 2 Mini's own speculative drafter, DSpark, behind `--llama-dflash-gguf` (opt-in; patches 0214-0218,
