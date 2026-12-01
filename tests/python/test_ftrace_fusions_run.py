@@ -12,10 +12,11 @@ items in the wrong order, or without the state a call carried, is a different tr
 are the ones arm W of test_ftrace_writer_run.py expects, with this arm's step and position: a declared fusion
 must not move a node record by one field.
 
-The warning sequence is pinned by what each line names. Which check rejected a call is the rule; the wording of a
-WARN line belongs to the writer, so a line is demanded by its prefix, its position and the fusion it refers to -
-the two refusals that have no name to refer to (the call with no struct and the one with no name) by the absence
-of every name of this run.
+The warning sequence is pinned to the line the brief fixes for each refusal, in the order of the driver's calls:
+the INFO line, then one WARN a rejected call - two unnamed calls, the name declared twice, chains absent, chains
+empty, a state outside the enum, a downgraded entry with no reason and with an empty one, the call with no struct,
+and the one made after the header is written. Nothing else may carry the trace's name in a run that declares a
+catalogue: no TAKEN line, no DOWNGRADE line.
 
 Run: ARCINT_GGML_FTRACE=<build>/bin/test-ggml-ftrace python3 -I -B tests/python/test_ftrace_fusions_run.py
 A missing binary is a failure, never a skip. Red until the writer keeps a catalogue (0285).
@@ -39,14 +40,17 @@ BIN = "ARCINT_GGML_FTRACE"
 # %s is the driver's own version text (ggml_version / ggml_commit).
 CAT_HEADER = r"""{"record":"header","schema":"fusionator-trace","version":"1.1","producer":{"name":"ggml","version":"%s","backend":"none","adapter":"ggml-ftrace 1 (structure-only)"},"device":{"name":"none (structure-only)","bandwidth_gbs":{"value":1,"method":"not measured: a structure-only trace has no device; placeholder 1"},"launch_cost_us":{"value":0,"method":"not measured: a structure-only trace has no device"}},"run":{"model":"tiny test graph","n_ctx":256,"kv_dtype":"f16:f16","warm":false,"steps":1,"skip":0,"depth_tokens":100},"fusion_catalogue":[{"name":"rms_norm_mul","chains":[["RMS_NORM","MUL"]],"state":"on","switch":"GGML_OPENCL_DISABLE_FUSION (set: every fusion off)"},{"name":"ssm_conv_add","chains":[["SSM_CONV","ADD"]],"state":"off","reason":"opt-in: GGML_OPENCL_FUSE_CONV_ADD=1 turns it on","switch":"GGML_OPENCL_FUSE_CONV_ADD (default off; 1 turns it on)"},{"name":"ngpt","chains":[["RMS_NORM","SCALE","SUB","MUL","ADD","RMS_NORM","SCALE"]],"state":"downgraded","reason":"path=fallback reason=not-built what=ngpt_slerp"}]}"""
 
-# the ten refusals, in the order of the driver's calls: the fusion a line has to name, None for a call that has
-# no name to name (the NULL struct, the entry with no name, the one with an empty name)
-REFUSALS = (None, None, "rms_norm_mul", "no_chains", "empty_chains", "bad_state", "no_reason", "empty_reason",
-            None, "late")
+# the six refusals, as the brief fixes their texts (WARN, each call once, no other line)
+A1 = "ggml_ftrace: a fusion without a name is not declared"
+A2 = 'ggml_ftrace: fusion "%s" not declared: the header is already written'
+A3 = 'ggml_ftrace: fusion "%s" not declared: the name is already declared'
+A4 = 'ggml_ftrace: fusion "%s" not declared: no chains'
+A5 = 'ggml_ftrace: fusion "%s" not declared: unknown state'
+A6 = 'ggml_ftrace: fusion "%s" not declared: a downgraded fusion needs a reason'
 
-# every name this run declares, for the lines that must name none of them
-CALLED = ("rms_norm_mul", "ssm_conv_add", "ngpt", "no_chains", "empty_chains", "bad_state", "no_reason",
-          "empty_reason", "late")
+# the ten refusals, in the order of the driver's calls
+REFUSALS = (A1, A1, A3 % "rms_norm_mul", A4 % "no_chains", A4 % "empty_chains", A5 % "bad_state",
+            A6 % "no_reason", A6 % "empty_reason", A1, A2 % "late")
 
 
 class Fusions(unittest.TestCase):
@@ -155,24 +159,9 @@ class Fusions(unittest.TestCase):
         if r["ft"][:1] != [want_info]:
             problems.append("first ggml_ftrace line %r, expected the INFO line %r" % (r["ft"][:1], want_info))
         got = r["ft"][1:]
-        if len(got) != len(REFUSALS):
-            problems.append("%d ggml_ftrace lines after INFO, expected %d (one per rejected call): %r"
-                            % (len(got), len(REFUSALS), got))
-        self.assertEqual(problems, [])
-        for i, want in enumerate(REFUSALS):
-            if i >= len(got):
-                problems.append("refusal %d (%s) has no line" % (i + 1, want or "no name"))
-                continue
-            line = got[i]
-            if not line.startswith("ggml_ftrace: "):
-                problems.append("line %d is not a ggml_ftrace line: %r" % (i + 1, line))
-            named = [n for n in CALLED if n in line]
-            if want is None:
-                if named:
-                    problems.append("refusal %d names %s, expected a call without a name: %r"
-                                    % (i + 1, named[0], line))
-            elif want not in named:
-                problems.append("refusal %d does not name %s: %r" % (i + 1, want, line))
+        if got != list(REFUSALS):
+            problems.append("the refusal lines are %r, expected the ten of the driver's calls in order: %r"
+                            % (got, list(REFUSALS)))
         self.assertEqual(problems, [])
 
     # ---------------------------------------------------------------- F5
