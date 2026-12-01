@@ -13,12 +13,14 @@ that touches a design decision, a mechanism, a milestone or a campaign:
 
 1. Read `docs/campaigns/README.md` (on `qfndev`), and the campaign document covering the
    work. Each is written to be sufficient on its own. (The campaign, design,
-   milestone and window documents live on the development branch, `qfndev`;
-   `main` carries the current state only — work from `qfndev`.)
+   milestone and window documents live on the `qfndev` branch only, not on
+   `development` or `main`; `git show origin/qfndev:<path>` reads them from any
+   checkout. AGENTS.md says how; its mandate section is what the session hook
+   injects every turn.)
 2. Check `docs/campaigns/research-*.md` — the prior art may already be
    surveyed.
 3. If the task cites an external project, read its SOURCE, not only its
-   paper (`~/src/FreeToken-ref`, `~/src/ninfer` are checked out). Where
+   paper (`~/src/Strata-ref`, `~/src/FreeToken-ref`, `~/src/ninfer` are checked out). Where
    paper and code disagree, the code wins.
 4. State the EVIDENCE CLASS of every disposition you write — `paper`,
    `code`, or `measured-here`. A row without one is not a disposition.

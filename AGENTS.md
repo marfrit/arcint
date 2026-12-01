@@ -15,12 +15,23 @@ Any turn that touches a design decision, a mechanism, a milestone, or a
 campaign STARTS by reading the repository's own record. Not after the
 measurement. Not after the implementation. First.
 
+<!-- mandate:begin -->
 The documents named below — `docs/campaigns/`, the design notes, the
 milestone and window records, DESIGN.md's full dated §7.0.x entries — live on
-the development branch, `qfndev`. `main` carries the current state only; work
-happens on `qfndev`.
+the `qfndev` branch, the commit collector (CONTRIBUTING.md: `main` is released
+code, `development` finished card-proven features). They are not carried into
+`development` or `main`. Read them from any checkout, without switching
+branches:
 
-**1. Read the campaign index.** `docs/campaigns/README.md` (on `qfndev`) lists every open
+    git fetch origin qfndev
+    git show origin/qfndev:docs/campaigns/README.md
+    git ls-tree --name-only origin/qfndev docs/campaigns/
+
+Every `docs/campaigns/…` path, design note, milestone or window record cited
+anywhere in this tree (code comments, patches, the CHANGELOG), with or without
+"(on `qfndev`)", names a file on `qfndev`.
+
+**1. Read the campaign index.** `docs/campaigns/README.md` on `qfndev` lists every open
 defect and lever, each with a charter, a gate, and a status. If a campaign
 covers the work, read that campaign document before touching code. Each one
 is written to be sufficient on its own — that is the directory's stated rule.
@@ -30,7 +41,7 @@ is written to be sufficient on its own — that is the directory's stated rule.
 sections are the starting point.
 
 **3. If the task cites an external project, read its SOURCE, not only its
-paper.** Checked out here: `~/src/FreeToken-ref`, `~/src/ninfer`. A paper
+paper.** Checked out here: `~/src/Strata-ref`, `~/src/FreeToken-ref`, `~/src/ninfer`. A paper
 describes intent; the code is what the project does. Where they disagree,
 the code wins.
 
@@ -49,6 +60,16 @@ on the host", "no code path needs it" are claims that require an attempt.
 **7. Touching a GPU? `docs/sop-card-window.md` first.** Sampler before the
 leg, card identity by PCI id (DRM numbering is INVERTED vs arcint's GPU.N), zombie
 sweep by pid. Every rule there has a dated incident behind it.
+
+**8. An arcint negative counts against a reference technique only if it
+tested the same mechanism.** A reference mechanism blocked by a DESIGN
+invariant or a `CLAUDE.md` rule is decided by the operator, with the measured
+price of each side (`docs/campaigns/research-reference-audit.md` on `qfndev`).
+
+**9. Correctness is judged at the answer, not at the bit:** the right facts,
+the needle, the task battery, and a mean KL against the reference at most
+0.03 nats worse than the baseline arm's (`CLAUDE.md`, the answer-level bar).
+<!-- mandate:end -->
 
 ---
 
