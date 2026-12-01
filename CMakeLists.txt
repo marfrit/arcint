@@ -1121,6 +1121,12 @@ if(ARCINT_TESTS)
              COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1" "${Python3_EXECUTABLE}"
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_ftrace_launch_compare.py")
     set_tests_properties(ftrace-launch-compare PROPERTIES LABELS unit)
+    # patch 0288 (red until the default lands): GGML_OPENCL_FUSE_CONV_ADD unset is `tail` - the helper's WARN
+    # names it and docs/switches.md states it; the value itself is the llama tree's conv-tail cell
+    add_test(NAME conv-add-default-text
+             COMMAND "${CMAKE_COMMAND}" -E env "LLAMA_SRC=${ARCINT_LLAMA_DIR}" "PYTHONDONTWRITEBYTECODE=1"
+                     "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_conv_add_default_text.py")
+    set_tests_properties(conv-add-default-text PROPERTIES LABELS unit)
   endif()
 endif()
 
