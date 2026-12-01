@@ -249,6 +249,17 @@ one form (without the stream's add, then without the scale) after a `DOWNGRADE` 
     spread); the verify step -0.36 ms, inside the spread (no claim).
   The switch stays opt-in in this entry; its default is decided by its own KL row.
 
+**The conv tail is the default** (`GGML_OPENCL_FUSE_CONV_ADD`, unset now `tail`; patch 0288). With nothing set, the
+OpenCL backend runs the conv + residual add fusion and the conv tail, both entries above. `1`, `on`, `true`, `yes`
+keep item C alone, exactly as card-proven; `tail` is the default spelled out; `0`, `off`, `false`, `no` turn both
+off; any other text, the empty one included, prints its one line, now ending `the unset value is used (tail)`, and
+runs the default. The switch belongs to the backend, not to a model: every model the OpenCL backend loads builds the
+two fused programs, and only the shape item C's rule accepts is fused (in this tree, Inkling 2 Mini's short
+convolution); elsewhere the graph runs as before, the Qwen gated-delta-net models without a line, an architecture
+whose convolution is followed by a reshape or by a bias add after item C's `DOWNGRADE ... op=SSM_CONV_ADD
+path=chain` line once a reason. KL against the CPU reference, the switch unset against `0`, one card, one window
+(`measured-here`, <card and cap>): <KL row: 2k a / b nats, top-1 c %; 32k ...>.
+
 ## 1.8.4 — 2026-11-29
 
 Inkling 2 Mini's own speculative drafter, DSpark, behind `--llama-dflash-gguf` (opt-in; patches 0214-0218,

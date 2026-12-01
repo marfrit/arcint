@@ -14681,3 +14681,28 @@ kernel builds compile clean. **Card evidence owed:** the twins on the B60 and th
 `-DSSM_CONV_ADD_RED=3` the first stage, `-DSSM_CONV_TAIL_BREAK=1` the `not-built` path); a case whose SCALE is read
 twice; and the served graph: the lines with their `inplace` values, the trace's device time against item C, served
 pairs, and the greedy tokens against item C.
+
+## 0288-opencl-conv-tail-default.patch
+
+`GGML_OPENCL_FUSE_CONV_ADD` unset now reads `tail`: item C (0262) and the conv tail (0283) run with nothing set,
+the operator's decision on the conv tail's card rows. `ggml_cl_conv_add_wanted` reads the helper's NULL (unset, and
+any text that is no value after patch 0274's one WARN) as 2, and the WARN names `tail` as the unset value. `1`,
+`on`, `true`, `yes` are item C alone exactly as 0262 built it; `tail` is the default spelled out; `0`, `off`,
+`false`, `no` are off. The rules, the dispatch, the kernels, the lines and the fallbacks are 0262's and 0283's,
+unchanged (`code`).
+
+**Scope** (`code`): the switch belongs to the OpenCL backend, read once a backend context from the process
+environment, not to a model. Every model the backend loads builds the two fused programs at its first buffer, and
+item C's rule decides node by node: the Qwen gated-delta-net models (a convolution followed by its activation) match
+nothing and print nothing; the architectures whose convolution is followed by a reshape print item C's
+`not-adjacent` line once and run as before; the Mamba layers (a bias add of another shape) print `residual-shape`
+once and run as before. Inkling 2 Mini started unset prints item C's `not-adjacent` line for its 16 dynamic-tap
+convolutions a graph, as `1` and `tail` did.
+
+**Tests** (`code`; `measured-here` on the recipe host): the switch rows of 0282's cell (unset and the six texts that
+are no value now expect 2: before the change exactly those seven were red), 0260's unset row (now 2), a text check
+that only mode 2 builds and takes the tail (two conditions in the dispatch), and arcint's
+`tests/python/test_conv_add_default_text.py` (the WARN's unset text, the switches row). Each red-first row was red
+on the product before the change and is red again under its mutation (unset read as 0; an on word read as 2). **Card
+evidence owed before the push:** the KL row of the default (unset against `0` at 2k and 32k) and the twins with the
+switch unset showing the tail's TAKEN lines.
