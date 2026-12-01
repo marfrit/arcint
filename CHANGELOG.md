@@ -201,8 +201,8 @@ differently from the defaults entry above, whose set texts were 1.8.4's:
 **The Fusionator trace, opt-in** (`GGML_OPENCL_FUSIONATOR_TRACE=<file>`, default off; patches 0276-0279). A served
 request can say what its device ran. The OpenCL backend adds device timestamps to its queue and measures the card once
 (a 1024 MiB read, 10000 minimal launches); the file then holds one record per graph node - its name, its inputs by
-tensor id, its kernel, its device and host time or the reason it has neither - plus the run's facts and a marker per
-ubatch. Off, nothing is read, measured, set or written. Each record's `step` is the graph index of its own phase - the
+tensor id, its kernel, its device time (`device_us`, or null with the reason it has none) - plus the run's facts in the header; the
+ubatch's rows and position are fields of the graph's first node. Off, nothing is read, measured, set or written. Each record's `step` is the graph index of its own phase - the
 phase named by the producer, not the number of rows a batch happens to carry - and the wait that closes a traced graph
 is the trace's own, so a traced request pays a host wait no untraced request sees.
 
@@ -225,8 +225,8 @@ is the trace's own, so a traced request pays a host wait no untraced request see
   prompt, 32 generated, the drafter on: 50, off: 48); counting every launch they name 68, eight of them only as a
   later launch of a multi-launch node. Other runs and another count: the two are not expected to agree.
   The mtp-draft phase is not shown on this model (it has no MTP head). A build whose queue is not profiled writes no
-  trace at all (the probe refuses), as designed. The file states its depth (`format=v1-only`, `depth=schema`) so a
-  reader cannot rebuild a graph from it.
+  trace at all (the probe refuses), as designed. The writer keeps one record per executed node and nothing from which
+  a reader could rebuild an earlier graph.
 
 **The conv tail, opt-in** (`GGML_OPENCL_FUSE_CONV_ADD=tail`, default off; patches 0282, 0283). Item C's fused conv
 store now carries Inkling 2 Mini's convolution tail too: the scale behind the residual add (`x * scale + bias`) and,

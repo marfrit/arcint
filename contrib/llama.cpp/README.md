@@ -14531,30 +14531,26 @@ test runs outside CTest as a developer gate. At this commit the rules and the wr
 ## 0277-ggml-ftrace-writer.patch
 
 **Change** (`code`; `ggml/src/ggml-ftrace.cpp` only): the stub becomes the file. `fusionator-trace v1`, JSON lines, a
-header then one record per executed node; a line is flushed with every record, so a killed process leaves what it
-wrote. `format=v1-only` and `depth=schema`: the writer stores one record's worth per node and nothing that would let a
-reader rebuild an earlier graph, so a consumer cannot tell whether two records of the same name are the same node. The
-header's version, format and depth are printed by the writer, not handed it; a second open rewrites the header with a
-line-count field that grows; `GGML_FTRACE_FORCE_MEASURE` makes a trace be written when arcint's settings disable it.
-Records carry: `measured` or `not-measured` (never omitted), `reason` for a skipped node, `fused` with the group id the
-lead prints from its own index plus its split offset, `inputs` by tensor id with the producer's output slot and the
-element type, `n_inputs` even when the list is truncated (the truncation itself recorded), `kernel`, `command` for a
-command with no kernel, `us` as an integer with the full precision of the stamp difference and `host_us`, a `run`
-record with prompt tokens, ubatch count and largest ubatch, graph nodes and draft width (absent for a phase that knows
-no width), `unattributed` as one record per graph, a `ubatch` marker per ubatch in decode and speculative decoding and
-none in prompt processing, and `origin` only as the constant `graph`. A record's `step` is the graph index of its own
+header then one record per executed node; the file is flushed once per graph, so a killed process leaves the graphs
+it finished. The writer stores one record's worth per node and nothing that would let a reader rebuild an earlier
+graph. The header carries `schema`, `version` 1.0, `producer`, `device` and `run`; the run's facts (model, `n_ctx`,
+`n_ubatch`, KV types, flags, `warm`, `steps`, `skip`, `depth_tokens`) are in the header's `run`. Records carry:
+`phase`, `step`, `id`, `op`, `dtype`, `ne`, `nb`, `inputs` by the producing node's id, `view`/`inplace`, `kernel`,
+`device_us` as the stamp difference at the stamp's precision (or null with `device_us_absent` `fused-member`, `view` or
+`not-measured`, never omitted), `launches`, `fused` (group, name, lead), `ggml.kernels`, `ggml.skipped` with its
+reason, and on a graph's first node `ggml.split`, `ggml.graph_nodes`, `ggml.omitted_empty`, `ggml.rows`, `ggml.pos0`
+and the launches no node owns (`ggml.unattributed_launches`, `ggml.unattributed_device_us`). A record's `step` is the graph index of its own
 phase: the phase the producer names owns the counter, and only a phase left to the writer falls back to the ubatch's
 rows, so a verify of four rows counts in `dspark-verify` and a draft of one row in `mtp`, rather than inheriting
 the `prefill` and `decode` counters that a request's prompt pass already walked past.
 
 **What reads differently** (`code`, `measured-here`): a path of an unrunnable kind (`::`, a directory that exists,
 `/nonexistent-dir-x/f.json`) prints
-`ggml: fusionator trace: cannot open <path> (<reason>): the knob is off for this process` once, at WARN, and the trace
-stays off; a node opened but never closed is written `not-measured` with the host time it has; a line a reader needs
-never depends on a later record, so a process killed mid-run leaves a valid file up to its last flushed line.
+`ggml_ftrace: cannot open <path> (<reason>): no trace is written` at WARN, and the trace stays off; a line a reader
+needs never depends on a later record, so a process killed mid-run leaves a valid file up to its last flushed graph.
 
 **Cost** (`measured-here`, host only): off, the writer's `ggml_trace_*` calls are one atomic read on a relaxed flag; on,
-one `fprintf` plus flush per record. The device's own figures are not here: the two probe rows and the four card rows of
+one `fprintf` per record and one flush per graph. The device's own figures are not here: the two probe rows and the four card rows of
 the series (launch completeness, perturbation, the bandwidth and launch cost, and what the trace changes for the
 serving route) are owed, and they are the only way to fill them.
 
@@ -14567,9 +14563,9 @@ end divided by 10000, median of nine — measured here, in the same backend that
 another project. Its two source strings are the probe's method rows. Graph execution sets the current node, takes the
 kernel's name once per kernel (demangling the `_Z<len><name>` form), and keeps one event per launch through a per-thread
 slot, read at the node's end: a launch reached through a helper or a callee is attributed to the node the graph is in,
-a command that answers to no node is summed into one `unattributed` record. Every `clEnqueueNDRangeKernel` in the
+a command that answers to no node is summed into the graph's first node record (`ggml.unattributed_launches`, `ggml.unattributed_device_us`). Every `clEnqueueNDRangeKernel` in the
 backend and in `fa_port_mm.cpp` and `fa_port_ops.cpp` is hooked (3425 of them), as are the copy and fill commands, which
-carry their command's name and no kernel; the 19 fused groups report their members, the gate's prepass of a gated
+carry their command's name and no kernel; the fused groups (19 when written, 21 since 0292) report their members, the gate's prepass of a gated
 delta-net node is skipped with a `reason`, and a node with no compute flag is skipped as `no-compute-flag`. Tracing is
 refused for a second device, with one WARN. An event whose stamps cannot be read writes the node `not-measured` and
 prints `ggml_opencl: fusionator: device stamps of a launch could not be read (<code>): its node is written
@@ -14595,10 +14591,10 @@ that run; 60 over the two phase traces, drafter on and off, which by every launc
 
 ## 0279-llama-ftrace-ubatch-and-run.patch
 
-**Change** (`code`; `src/llama-context.cpp` only): the graph's owner states the run. A request's first graph carries
-the run's facts — prompt tokens, the ubatch count and largest ubatch the graph saw, the graph's node count, and the
-draft width, absent where a phase knows no width — and a ubatch marker is emitted for each ubatch of decode and
-speculative decoding and for none of prompt processing. The structure test reads these as one block after the graph's
+**Change** (`code`; `src/llama-context.cpp` only): the graph's owner states the run. The first
+context of a process states the run's facts for the header (model, `n_ctx`, `n_ubatch`, the KV types), and each
+ubatch hands the writer its row count and first position, which land as `ggml.rows` and `ggml.pos0` on the graph's
+first node; no marker record is written. The structure test reads these as one block after the graph's
 input copies and one in the ubatch loop; no rule of the engine changes, and with the knob off the calls are the
 writer's no-ops. With the knob unset the run's facts are not asked for at all: the four calls sit behind the knob the
 writer reads, so no description text is formatted and nothing is allocated for a trace that will not be written.
@@ -14728,7 +14724,7 @@ still say 0284-0286.
 `tests/CMakeLists.txt`): the tests of the trace's fusion catalogue, committed before the implementation. The public
 header gains the contract: `ggml_ftrace_add_fusion` with a fusion's name, its chains as JSON text, its state (on, off,
 downgraded), a reason and the switch's text. The pure header `ggml-opencl-fusions.h` holds the facts the node loop's
-gates read, the table of the 19 fusions and the state rule; its stub has an empty table and calls every fusion on. The
+gates read, the table of the fusions (19 when written, 21 since 0292) and the state rule; its stub has an empty table and calls every fusion on. The
 rule test (235 checks, device-free) pins the table, the state of every fusion on an Intel build with no switch set,
 one row a changed fact, and the range; a third mode of the trace's driver declares twelve fusions, nine of them ones
 the writer must refuse, then one after the header is written. The patch was re-cut once, in a commit named for it, for
@@ -14756,7 +14752,7 @@ declaration after the header kept).
 
 **Change** (`code`; `ggml/src/ggml-opencl/ggml-opencl-fusions.h`, `ggml/src/ggml-opencl/ggml-opencl.cpp`): the OpenCL
 backend declares its catalogue once a process, at the traced context's first graph, after the knob's own check and
-before the first header is written: the node loop's 19 fusions in loop order, each with the op chains its groups carry
+before the first header is written: the node loop's fusions in loop order (19 when written, 21 since 0292), each with the op chains its groups carry
 (a unary or GLU node by its unary or GLU name; a run of one op as `{"op", "repeat": true}`), its switch's text, and its
 state from the facts the loop's gates read - the same context fields, the two switch texts its matchers read
 themselves, the built kernels, the device family and whether the build carries the Adreno kernels. The rule:
