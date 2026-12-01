@@ -14585,6 +14585,12 @@ point: it is added with the knob and runs only then. `graph_compute` on this bac
 (the launches are async and the host does not wait for them), so the design's phrase "existing completion point" names
 nothing here. The device's figures were measured on the card (see the CHANGELOG's entry for 0276-0279).
 
+**Counts** (`measured-here`, the B60 at 200 W, Inkling 2 Mini at the unit's line): a record's `kernel` is the
+node's first launch; a node that launched more than one distinct kernel lists them, by name and count, in
+`ggml.kernels`. So two counts of kernel names exist and must not be mixed: by every launch (what the independent
+launch counter counts: 58 names in the completeness run, the trace the same 58) and by each node's first launch (50 in
+that run; 60 over the two phase traces, drafter on and off, which by every launch name 68).
+
 ## 0279-llama-ftrace-ubatch-and-run.patch
 
 **Change** (`code`; `src/llama-context.cpp` only): the graph's owner states the run. A request's first graph carries
@@ -14597,3 +14603,64 @@ writer reads, so no description text is formatted and nothing is allocated for a
 
 **Cost** (`code`, `measured-here`): the build's warning count is unchanged by these files; the trace's own cells are the
 tests named above. The device rows ran with 0277's and 0278's on the card (the CHANGELOG's entry).
+
+## 0284-ftrace-fusion-catalogue-stub-and-tests.patch
+
+**What it is** (`code`; `ggml/include/ggml-ftrace.h`, the stubs in `ggml/src/ggml-ftrace.cpp` and
+`ggml/src/ggml-opencl/ggml-opencl-fusions.h`, `tests/test-opencl-fusions.cpp`, `tests/test-ggml-ftrace.cpp`,
+`tests/CMakeLists.txt`): the tests of the trace's fusion catalogue, committed before the implementation. The public
+header gains the contract: `ggml_ftrace_add_fusion` with a fusion's name, its chains as JSON text, its state (on, off,
+downgraded), a reason and the switch's text. The pure header `ggml-opencl-fusions.h` holds the facts the node loop's
+gates read, the table of the 19 fusions and the state rule; its stub has an empty table and calls every fusion on. The
+rule test (235 checks, device-free) pins the table, the state of every fusion on an Intel build with no switch set,
+one row a changed fact, and the range; a third mode of the trace's driver declares twelve fusions, nine of them ones
+the writer must refuse, then one after the header is written. The patch was re-cut once, in a commit named for it, for
+the wording of one comment; no check changed.
+
+**Registered tests** (`code`, `measured-here` at 0284): `ftrace-fusions-rules` (the rule test), and in arcint
+`ftrace-fusions-run` (the writer's path, 6 tests), `ftrace-fusions-sites` (the declaration's source cells, 6) and
+`fusionator-opmap` (the reviewed op map against the ops the applied tree can print, 4); a run with the two validators
+is a developer gate outside CTest. At this commit the rule, the run and the sites were red on purpose (165 of the 235
+checks, 2 of 6, 6 of 6).
+
+## 0285-ftrace-fusion-catalogue-writer.patch
+
+**Change** (`code`; `ggml/src/ggml-ftrace.cpp` only): the writer keeps a backend's declared fusions in call order and
+writes them into the header as `fusion_catalogue`, after the `run` object: each item its name, its chains verbatim,
+its state, and its reason and switch only where they are not empty. A header with a catalogue says `"version":"1.1"`;
+one without is the 1.0 header byte for byte, so a structure-only trace stays 1.0. With the knob unset a declaration
+does nothing. A declaration the header cannot carry is refused with one WARN and changes nothing: without a name
+`ggml_ftrace: a fusion without a name is not declared`; else `ggml_ftrace: fusion "<name>" not declared:` and one of
+`the header is already written`, `the name is already declared`, `no chains`, `unknown state`, `a downgraded fusion
+needs a reason`. Red arms 15 (the catalogue under a 1.0 header), 16 (a downgrade's reason dropped) and 17 (a
+declaration after the header kept).
+
+## 0286-opencl-fusion-catalogue.patch
+
+**Change** (`code`; `ggml/src/ggml-opencl/ggml-opencl-fusions.h`, `ggml/src/ggml-opencl/ggml-opencl.cpp`): the OpenCL
+backend declares its catalogue once a process, at the traced context's first graph, after the knob's own check and
+before the first header is written: the node loop's 19 fusions in loop order, each with the op chains its groups carry
+(a unary or GLU node by its unary or GLU name; a run of one op as `{"op", "repeat": true}`), its switch's text, and its
+state from the facts the loop's gates read - the same context fields, the two switch texts its matchers read
+themselves, the built kernels, the device family and whether the build carries the Adreno kernels. The rule:
+`GGML_OPENCL_DISABLE_FUSION` turns every fusion off; then a fusion's own switch (off); then what this process lacks
+(`downgraded`: a kernel not built, a device family the kernel was not written for, a build without the kernels); else
+on. A downgrade's reason is a `DOWNGRADE` key; where the backend already logs one for that condition it is that key
+(`path=fallback reason=not-built what=ngpt_slerp`, `op=SSM_CONV_ADD path=chain reason=not-built`); no new log line is
+printed. The state is the run's: a match an `on` fusion refuses in one place shows in the trace as an unfused chain.
+On an Intel build with no switch set: 16 on; `rms_norm_mul_rope` and `ssm_conv_add` off (opt-in); `mul_mat_glu`
+downgraded (`path=fallback reason=not-built what=mul_mat_glu`). The gating fold of 0051 is no entry: its nodes are
+skipped, never a fused group. Red arms 18 (`GGML_OPENCL_DISABLE_FUSION` ignored) and 19 (a downgrade read before the
+switch); a declaration moved before the knob's check is caught by the source cell.
+
+**Tests** (0284, fixed before these patches; `measured-here`, the recipe host): the rule 235 of 235, the writer's path
+6 of 6, the source cells 6 of 6, the op map 4 of 4, the trace's own cells unchanged (the rule driver 133 of 133, the
+writer's path 15 of 15, the sites 9 of 9); the written header validates with the 1.0 reader (rc 0, its version
+warning and the structure-only warning). Each red arm is red on its rows: 15 on the header test and both validator
+rows; 16 on the header test; 17 on the warning lines; 18 on the 36 checks of the disable row; 19 on the four checks of
+the two rows that turn a switch off and lack a kernel or build together; the moved declaration on one source cell.
+**Card evidence owed:** with the knob unset, the launch count of every kernel name equal to the build without the
+catalogue; with it set, on a served Inkling 2 Mini request, the header's 19 with the states above, item C on
+(`GGML_OPENCL_FUSE_CONV_ADD=1`) listing `ssm_conv_add` on with its groups `[SSM_CONV, ADD]`, a conv + add program that
+did not build listing it downgraded with 0262's key, and `GGML_OPENCL_DISABLE_FUSION=1` listing all 19 off with no
+fused group.
