@@ -235,9 +235,19 @@ one form (without the stream's add, then without the scale) after a `DOWNGRADE` 
   red on its own row when mutated; the CPU controls of the two twins 17 of 17 and 12 of 12 (well-formedness only);
   the offline compile for both Arc Pro targets (B60, B70) without a spill, the plain and item C's programs'
   instructions unchanged, the tail's store exactly the chain's three operations; the package's 71 tests pass.
-- Not yet run: the card (the twins' bit comparison on both cards, the red builds, the served graph's lines, the
-  trace's device time against item C, the served pairs, the greedy tokens). The switch stays opt-in; its default is
-  decided on the card A/B.
+- On the card (`measured-here`; Arc Pro B60 capped at 200 W, Inkling 2 Mini IQ4_NL on the unit's line, the build of
+  this entry's two patches; Arc Pro B70 capped at 275 W for the twins):
+  - the twins bit-equal against the unfused chain on both cards (every production shape, the nonzero-bias case, and a
+    case where the scale's result has a second reader, as at the 8 attention-post sites); every red build red;
+  - the generated ids identical with the switch unset, `1` and `tail` (3 prompts of 128 greedy ids, each repeated in
+    the process), and item C's `1` equal to the build before these patches;
+  - launches a graph: `tail` = `1` minus 264 on every one of 327 matched graphs (`1` = unset minus 176);
+  - the device time of the affected nodes in the Fusionator trace (6 traced requests an arm): a 1,024-row prefill
+    chunk 20.39 ms [20.34, 20.43] with `1`, 16.03 ms [16.01, 16.04] with `tail` (-4.36 ms; predicted -3.6 ms); a
+    draft-verify step 0.528 ms to 0.282 ms (-0.246 ms); item C and the tail together against unset -10.96 ms a chunk;
+  - served, untraced, 6 alternating pairs: the 1,024-token prompt pass 815.7 ms to 808.9 ms (-6.8 ms, outside the
+    spread); the verify step -0.36 ms, inside the spread (no claim).
+  The switch stays opt-in in this entry; its default is decided by its own KL row.
 
 ## 1.8.4 — 2026-11-29
 
