@@ -14715,7 +14715,13 @@ reads now): the KL row against the CPU references, 2k 0.008307 nats / top-1 96.6
 same as `0` and equal to `1` on every chunk; the tail's TAKEN lines in every `tail` arm; the start-up cost on the
 CHANGELOG's two models within one start's noise.
 
-## 0284-ftrace-fusion-catalogue-stub-and-tests.patch
+## 0289-ftrace-fusion-catalogue-stub-and-tests.patch
+
+**Renumbered** (`code`): written as 0284, 0285 and 0286 on development `02df1cb3` and carried onto the conv tail's
+default (0288) by a merge; they apply after it as 0289, 0290 and 0291, and 0284-0287 stay unused. 0290 is
+byte-identical to the old 0285; 0289 and 0291 are re-cut, their hunk positions and index lines only, the added and
+removed lines the old ones. The comments inside the three patches and the docstrings of the four arcint test files
+still say 0284-0286.
 
 **What it is** (`code`; `ggml/include/ggml-ftrace.h`, the stubs in `ggml/src/ggml-ftrace.cpp` and
 `ggml/src/ggml-opencl/ggml-opencl-fusions.h`, `tests/test-opencl-fusions.cpp`, `tests/test-ggml-ftrace.cpp`,
@@ -14728,13 +14734,13 @@ one row a changed fact, and the range; a third mode of the trace's driver declar
 the writer must refuse, then one after the header is written. The patch was re-cut once, in a commit named for it, for
 the wording of one comment; no check changed.
 
-**Registered tests** (`code`, `measured-here` at 0284): `ftrace-fusions-rules` (the rule test), and in arcint
+**Registered tests** (`code`, `measured-here` at 0289): `ftrace-fusions-rules` (the rule test), and in arcint
 `ftrace-fusions-run` (the writer's path, 6 tests), `ftrace-fusions-sites` (the declaration's source cells, 6) and
 `fusionator-opmap` (the reviewed op map against the ops the applied tree can print, 4); a run with the two validators
 is a developer gate outside CTest. At this commit the rule, the run and the sites were red on purpose (165 of the 235
 checks, 2 of 6, 6 of 6).
 
-## 0285-ftrace-fusion-catalogue-writer.patch
+## 0290-ftrace-fusion-catalogue-writer.patch
 
 **Change** (`code`; `ggml/src/ggml-ftrace.cpp` only): the writer keeps a backend's declared fusions in call order and
 writes them into the header as `fusion_catalogue`, after the `run` object: each item its name, its chains verbatim,
@@ -14746,7 +14752,7 @@ does nothing. A declaration the header cannot carry is refused with one WARN and
 needs a reason`. Red arms 15 (the catalogue under a 1.0 header), 16 (a downgrade's reason dropped) and 17 (a
 declaration after the header kept).
 
-## 0286-opencl-fusion-catalogue.patch
+## 0291-opencl-fusion-catalogue.patch
 
 **Change** (`code`; `ggml/src/ggml-opencl/ggml-opencl-fusions.h`, `ggml/src/ggml-opencl/ggml-opencl.cpp`): the OpenCL
 backend declares its catalogue once a process, at the traced context's first graph, after the knob's own check and
@@ -14764,7 +14770,7 @@ downgraded (`path=fallback reason=not-built what=mul_mat_glu`). The gating fold 
 skipped, never a fused group. Red arms 18 (`GGML_OPENCL_DISABLE_FUSION` ignored) and 19 (a downgrade read before the
 switch); a declaration moved before the knob's check is caught by the source cell.
 
-**Tests** (0284, fixed before these patches; `measured-here`, the recipe host): the rule 235 of 235, the writer's path
+**Tests** (0289, fixed before these patches; `measured-here`, the recipe host): the rule 235 of 235, the writer's path
 6 of 6, the source cells 6 of 6, the op map 4 of 4, the trace's own cells unchanged (the rule driver 133 of 133, the
 writer's path 15 of 15, the sites 9 of 9); the written header validates with the 1.0 reader (rc 0, its version
 warning and the structure-only warning). Each red arm is red on its rows: 15 on the header test and both validator

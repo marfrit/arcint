@@ -147,7 +147,7 @@ index 876b21e..d60f74a 100644
 +    return { GGML_FTRACE_FUSION_ON, nullptr };
  }
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index cdba772..4570281 100644
+index 37d7212..210d126 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
 @@ -20,6 +20,7 @@
@@ -158,7 +158,7 @@ index cdba772..4570281 100644
  #include <cstdarg>
  #include <cstdio>
  #include "ggml-backend-impl.h"
-@@ -13442,6 +13443,67 @@ static bool ggml_cl_fa_paged_overlap_on();
+@@ -13463,6 +13464,67 @@ static bool ggml_cl_fa_paged_overlap_on();
  static bool ggml_cl_fa_paged_verify_on();   // 0129z: the verify-only arm's totals
  static int ggml_cl_fa_paged_verify_mode();   // 0130d: the graph start and the summary ask for =3
  static bool ggml_cl_fa_paged_timeline();    // 0130p: the roll-up and the summary ask for its counters
@@ -226,7 +226,7 @@ index cdba772..4570281 100644
  // 0278: the graph bracket. The node loop is the only place that knows which node a command belongs
  // to, so it opens the record, names every node it reaches, says which ones it did not compute and
  // which ones one launch covers together, and closes the record with the device's own times.
-@@ -13455,6 +13517,7 @@ static void ggml_cl_ftrace_graph_begin (ggml_backend_opencl_context * ctx, const
+@@ -13476,6 +13538,7 @@ static void ggml_cl_ftrace_graph_begin (ggml_backend_opencl_context * ctx, const
          g_cl_ftrace_recording = false;
          return;
      }

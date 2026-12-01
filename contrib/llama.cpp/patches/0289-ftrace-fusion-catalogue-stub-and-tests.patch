@@ -89,10 +89,10 @@ index 0000000..876b21e
 +    return { GGML_FTRACE_FUSION_ON, nullptr };   // 0284 stub
 +}
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 81de9f4..44cc880 100644
+index f0543d1..4ed8852 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -503,6 +503,11 @@ llama_build_and_test(test-inkling-switch-parse.cpp LINK ggml)
+@@ -512,6 +512,11 @@ llama_build_and_test(test-inkling-switch-parse.cpp LINK ggml)
  # the rules are red until the implementation (0277-0279)
  llama_build_and_test(test-ggml-ftrace.cpp LINK ggml)
  

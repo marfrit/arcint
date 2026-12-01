@@ -274,7 +274,7 @@ MiB), no `DOWNGRADE` line; Qwen3.8-Flash-Next on the Arc Pro B70 capped at 275 W
 against 19.65 s, 42 MiB less memory after load, no line for the fusion. One start an arm: the time to listening
 moved with the page cache's order, not with the switch.
 
-**The trace's fusion catalogue** (with `GGML_OPENCL_FUSIONATOR_TRACE` only; patches 0284-0286). A trace now says which
+**The trace's fusion catalogue** (with `GGML_OPENCL_FUSIONATOR_TRACE` only; patches 0289-0291). A trace now says which
 fusions the OpenCL backend can make and the state of each in the run, not only the ones that fired: its header carries
 `fusion_catalogue` (fusionator-trace 1.1), the node loop's 19 fusions in loop order, each with the op chains its groups
 carry, its state (`on`, `off`, or `downgraded` when the settings ask for it and the process cannot make it), the reason
@@ -287,7 +287,7 @@ are built for Adreno only). A header with a catalogue says `"1.1"`; without one 
 With the knob unset nothing is declared and nothing prints. Why: the Fusionator's analyzer ranked the series' own
 opt-in conv + add fusion (0262) first as new work, because a fusion that did not fire left no mark in the trace.
 
-- Fixed first (`code`): the tests are their own commits (0284) - the state rule on every fact (235 checks,
+- Fixed first (`code`): the tests are their own commits (0289) - the state rule on every fact (235 checks,
   device-free), the writer's path with the six refusals of a declaration the header cannot carry, the source cells of
   the declaration, the reviewed op map against the ops the applied tree can print, and a developer gate with both
   validators.

@@ -1127,9 +1127,9 @@ if(ARCINT_TESTS)
              COMMAND "${CMAKE_COMMAND}" -E env "LLAMA_SRC=${ARCINT_LLAMA_DIR}" "PYTHONDONTWRITEBYTECODE=1"
                      "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_conv_add_default_text.py")
     set_tests_properties(conv-add-default-text PROPERTIES LABELS unit)
-    # patch 0284 (the trace's fusion catalogue): the OpenCL backend's 19 declared fusions and their state rule, the
+    # patch 0289 (the trace's fusion catalogue): the OpenCL backend's 19 declared fusions and their state rule, the
     # writer's catalogue in a 1.1 header, the declaration's sites, and the reviewed op map; red until the
-    # implementation (0285, 0286) and the op map's commit. The run with the two validators
+    # implementation (0290, 0291) and the op map's commit. The run with the two validators
     # (tests/python/test_ftrace_fusions_validate.py) is a dev gate run by command, not a ctest.
     add_executable(arcint-opencl-fusions "${ARCINT_LLAMA_DIR}/tests/test-opencl-fusions.cpp")
     target_link_libraries(arcint-opencl-fusions PRIVATE arcint_core)
