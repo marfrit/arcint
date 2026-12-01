@@ -243,7 +243,7 @@ analyzer's launch term does not show in device time; an already-fused lead hides
 - Patches on `development`: `contrib/llama.cpp/patches/0276`-`0279` (the trace) and `0289`-`0292` (the catalogue),
   each with its section in `contrib/llama.cpp/README.md`; the CHANGELOG's "toward 1.8.5" entries "The Fusionator
   trace, opt-in" and "The trace's fusion catalogue"; the switch rows in `docs/switches.md`
-  (`GGML_OPENCL_FUSIONATOR_TRACE`, `GGML_FTRACE_FORCE_MEASURE`).
+  (`GGML_OPENCL_FUSIONATOR_TRACE` and its `_STEPS`, `_SKIP` and `_FLAGS` settings).
 - In the applied tree: `ggml/include/ggml-ftrace.h` (the contract), `ggml/src/ggml-ftrace.cpp` (the writer),
   `ggml/src/ggml-opencl/ggml-opencl.cpp` (the hooks, the probe, the catalogue's declaration),
   `ggml/src/ggml-opencl/ggml-opencl-fusions.h` (the 21 entries and the state rule), `src/llama-context.cpp` (the run's
