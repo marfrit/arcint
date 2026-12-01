@@ -14045,9 +14045,11 @@ f32 values the chain also adds, one result in either operand order (`code`). The
 contracts it the same way there is a compiler property, not a construction. The scale therefore runs today's kernel
 on the same bits the chain's scale reads.
 
-The switch is **`GGML_OPENCL_FUSE_CONV_ADD=1`**, opt-in, exactly the text `1`: unset or anything else leaves today's
-programs, kernels and launches, prints nothing, and the rule is never called (`code`). Single stream only: a conv over
-more than one stream is refused and the chain serves it (`code`).
+The switch is **`GGML_OPENCL_FUSE_CONV_ADD=1`**, opt-in. As this patch built it, exactly the text `1` turned it on;
+since 0283 the switch reads patch 0274's text rule, where `1`, `on`, `true` and `yes` (any letter case) are this
+fusion and `tail` adds 0283's tail. The off words, unset and any other text (that one with the helper's one WARN)
+leave today's programs, kernels and launches, print nothing else, and the rule is never called (`code`). Single
+stream only: a conv over more than one stream is refused and the chain serves it (`code`).
 
 **The lines** (`code`, the tree's form):
 
@@ -14597,3 +14599,85 @@ writer reads, so no description text is formatted and nothing is allocated for a
 
 **Cost** (`code`, `measured-here`): the build's warning count is unchanged by these files; the trace's own cells are the
 tests named above. The device rows ran with 0277's and 0278's on the card (the CHANGELOG's entry).
+
+## 0282-opencl-conv-tail-tests.patch
+
+The tests for the conv tail (0283), written before it and fixed since (`code`, `measured-here` on the recipe host).
+
+- `tests/test-opencl-conv-tail.cpp`, 64 checks, device-free. The switch (25): every word of the table through patch
+  0274's text rule and `ggml_cl_conv_add_wanted`, `tail` no value of the other four switches, and two controls (the
+  fifth slot's name; an on word is item C, never the tail). The tail rule (32): graphs built with the product's calls
+  at the served graph's shapes (widths 1024 and 2304; 1, 4, 524 and 1,024 rows; the four- and the five-node form),
+  both operand orders, two streams, the site whose scale is read twice, and one variant a refusal term; one check a
+  graph on every field of the plan and the node order it assumes. The text (7): the rule called once, the line
+  texts, the two declared fusions, the tail program's build option and kernel names, the two stage expressions. A
+  path test of the switch's parse and of the pure rule; the dispatch and the kernel only as text.
+- `tests/test-opencl-conv-add.cpp`: its reader check now asks for the helper's text handed to
+  `ggml_cl_conv_add_wanted`; its seven raw-text rows keep their expectations.
+- `tests/test-backend-ops.cpp`, `SSM_CONV_TAIL_TWIN`: 17 cases and 2 perf cases, the fused form against the chain
+  it replaces in one graph, compared bit for bit half against half (0261's form), one case with a nonzero scale bias.
+  A card check: on the CPU both halves run the same code.
+- arcint's `tests/python/test_ftrace_sites.py` declares the two new fused records.
+
+Against the stubs (an empty rule, the switch's fifth slot without its mode word) 42 of the 64 checks, the reader
+check and the declared-fusions cell were red.
+
+## 0283-opencl-conv-tail.patch
+
+Item C (0262) runs `{SSM_CONV, [RESHAPE], ADD}` of a short convolution as one launch and leaves the SCALE behind it
+its own kernel. Inkling 2 Mini's `convolve` ends with that SCALE (`1/sqrt(5)` on these sites, bias 0), and at 88 of
+the 176 convolutions item C fuses a graph the layer adds the result to its stream right after
+(`ggml_add(stream, scaled)`); at the other 88 a reshape follows (`code`; the served graph's trace, `measured-here`).
+This patch carries item C's store through both: the four-node form `{SSM_CONV, [RESHAPE], ADD, SCALE}` writes the
+SCALE's result, the five-node form `{..., SCALE, ADD}` the second ADD's. Expected beyond item C (`inference` from the
+trace's device times and the card's bandwidth): about 3.6 ms a 1,024-row prompt chunk, about 0.23 ms a verify or
+decode step, 264 launches a graph.
+
+**Bit-exact by construction** (`code`; the offline compile, `measured-here`). The chain rounds three times, each in
+its own kernel: `t = sum + r` (one f32 add), `u = t * scale + bias` (the scale kernel's one `mad`, the bias its
+addend), `y = stream + u` (one f32 add). The fused store does the same three operations in that order. Each value
+entering a stage first passes an XOR with a kernel argument the host sets to 0 (0262's guard), so the program's
+relaxed-math options can neither distribute the scale over the add nor fold the stream into the `mad`. Scale and
+bias are run-time arguments read from the SCALE node as the scale kernel's host code reads them: a literal 0 bias
+would let the compiler emit a `mul`, which differs from the `mad` in the sign of an underflowed zero. The offline
+compile for both Arc Pro targets (B60, B70) shows the store as exactly `xor`, `add`, `xor`, `mad`, `xor`, `add`, no
+spill, and the plain and item C's programs' instructions unchanged.
+
+**The switch** keeps its name and reads patch 0274's one text rule (the helper's fifth slot): `1`, `on`, `true`,
+`yes` (any letter case) are item C exactly as 0262 built it; the mode word `tail` (any letter case) is item C plus
+the tail; `0`, `off`, `false`, `no` and unset are off; any other text prints the helper's one WARN and is off. Off is
+the default. The tail program is a third build of `ssm_conv.cl`, made only for `tail`, with
+`GGML_OPENCL_CONV_ADD_OPTS` appended as for item C's.
+
+**The rule** (`ggml-opencl-conv-add.h`, pure): behind an item C match, the next node a SCALE of the ADD; then, if the
+node after it is an ADD of that SCALE and a same-shape contiguous f32 stream (either operand order), the five-node
+form. Longest form first; a refused stage falls back one form. The scale stage refuses `uses` (the ADD's result read
+elsewhere, or a graph output) and `act` (a unary right behind the SCALE: the place of the scale + activation
+fusion), and defensively `type`, `shape`, `layout` (`ggml_scale` never builds those). The stream stage refuses
+`uses` (the SCALE's result read elsewhere, or a graph output), `type`, `shape`, `layout`. A SCALE read twice in the
+four-node form is taken: the fused store writes the SCALE's own buffer, which every reader reads. The dispatch adds
+`not-built` (the tail program failed: item C's form) and `alias` (the fused result over the conv's input or weight,
+or over the residual or the stream other than exactly in place: the next shorter form). Single stream only: item C
+refuses more than one.
+
+**The lines** (`code`):
+
+- `TAKEN src=opencl op=SSM_CONV_ADD_SCALE path=fused inplace=<none|residual>` and
+  `TAKEN src=opencl op=SSM_CONV_ADD_SCALE_ADD path=fused inplace=<none|residual|stream>` — WARN, each distinct line
+  once a process, before the first launch of that form and placement; `inplace` names the input the result lies
+  exactly over.
+- `DOWNGRADE src=opencl op=SSM_CONV_ADD_SCALE path=conv-add reason=<uses|type|shape|layout|act|not-built|alias>`
+  (item C's form runs) and
+  `DOWNGRADE src=opencl op=SSM_CONV_ADD_SCALE_ADD path=conv-add-scale reason=<uses|type|shape|layout|alias>` (the
+  four-node form runs) — WARN the first time a distinct line occurs, counted every time. Only with `tail`.
+- Item C's lines are unchanged and still print when item C's form runs.
+
+The Fusionator trace names the two forms `ssm_conv_add_scale` and `ssm_conv_add_scale_add`.
+
+**Tests** (0282, fixed before this patch; `measured-here`, the recipe host): the rule cell 64 of 64; 0262's cell
+green with its re-cut reader check; the declared fusions; each refusal term's mutation red on its own row; the red
+kernel builds compile clean. **Card evidence owed:** the twins on the B60 and the B70 with the switch unset, `1` and
+`tail`; the red builds (`-DSSM_CONV_TAIL_RED=1` the four-node store, `=2` the five-node store,
+`-DSSM_CONV_ADD_RED=3` the first stage, `-DSSM_CONV_TAIL_BREAK=1` the `not-built` path); a case whose SCALE is read
+twice; and the served graph: the lines with their `inplace` values, the trace's device time against item C, served
+pairs, and the greedy tokens against item C.

@@ -82,8 +82,9 @@ now count its prompt ids, its output ids (4 bytes an id) and its output text, so
 **Conv + residual add fusion, opt-in** (`GGML_OPENCL_FUSE_CONV_ADD=1`, default off; patches 0260-0262). Inkling 2
 Mini's short convolution ends with `SSM_CONV`, its reshape, the add of the residual and a scale. For a conv without
 dynamic taps on a single stream the add now runs in the conv kernel's store, one launch and one pass over the conv's
-output fewer a call; the scale stays its own node and its own kernel. Only the exact text `1` turns it on. A match
-the rule refuses runs the chain as before and says why once a reason. Off, nothing changes.
+output fewer a call; the scale stays its own node and its own kernel. `1` turns it on (since the conv tail below,
+any on word of the Inkling switches' text rule). A match the rule refuses runs the chain as before and says why once
+a reason. Off, nothing changes.
 
 - Card evidence (`measured-here`, the B60 at 200 W): the twin cases of `test-backend-ops` (the fused form against
   the chain it replaces, bit-equal halves in one run) green with the switch unset and with it on; the red kernel
@@ -219,6 +220,24 @@ is the trace's own, so a traced request pays a host wait no untraced request see
   The mtp-draft phase is not shown on this model (it has no MTP head). A build whose queue is not profiled writes no
   trace at all (the probe refuses), as designed. The file states its depth (`format=v1-only`, `depth=schema`) so a
   reader cannot rebuild a graph from it.
+
+**The conv tail, opt-in** (`GGML_OPENCL_FUSE_CONV_ADD=tail`, default off; patches 0282, 0283). Item C's fused conv
+store now carries Inkling 2 Mini's convolution tail too: the scale behind the residual add (`x * scale + bias`) and,
+where the layer adds the result to its stream right after, that add. Of the 176 convolutions item C fuses a graph, 88
+end at the scale and 88 at the stream's add; each runs as one launch where item C ran two or three. Each of the three
+steps is the chain kernel's own single f32 operation, on a value a run-time zero XOR keeps out of the compiler's
+regrouping, so the result is the chain's, bit for bit, by construction. The switch now reads the Inkling switches' one
+text rule: `1`, `on`, `true`, `yes` are item C exactly as before, `tail` is item C plus the tail, `0`, `off`, `false`,
+`no` and unset are off, any other text prints one line and is off. A stage the rule or the device refuses falls back
+one form (without the stream's add, then without the scale) after a `DOWNGRADE` line.
+
+- Shown so far (`measured-here`, the recipe host, no card): the rule cell 64 of 64 checks, each of its refusal terms
+  red on its own row when mutated; the CPU controls of the two twins 17 of 17 and 12 of 12 (well-formedness only);
+  the offline compile for both Arc Pro targets (B60, B70) without a spill, the plain and item C's programs'
+  instructions unchanged, the tail's store exactly the chain's three operations; the package's 71 tests pass.
+- Not yet run: the card (the twins' bit comparison on both cards, the red builds, the served graph's lines, the
+  trace's device time against item C, the served pairs, the greedy tokens). The switch stays opt-in; its default is
+  decided on the card A/B.
 
 ## 1.8.4 — 2026-11-29
 
