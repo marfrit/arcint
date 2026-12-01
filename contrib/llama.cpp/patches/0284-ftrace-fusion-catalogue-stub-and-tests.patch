@@ -88,6 +88,22 @@ index 0000000..876b21e
 +    (void) f;
 +    return { GGML_FTRACE_FUSION_ON, nullptr };   // 0284 stub
 +}
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 81de9f4..44cc880 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -503,6 +503,11 @@ llama_build_and_test(test-inkling-switch-parse.cpp LINK ggml)
+ # the rules are red until the implementation (0277-0279)
+ llama_build_and_test(test-ggml-ftrace.cpp LINK ggml)
+ 
++# patch 0284: the OpenCL backend's fusion catalogue and the state of each fusion in a run, pure (the node loop's
++# 19 fusions, their switches and their kernels) - red until the catalogue is written (0286)
++llama_build_and_test(test-opencl-fusions.cpp LINK ggml)
++target_include_directories(test-opencl-fusions PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl)
++
+ llama_build(test-export-graph-ops.cpp)
+ if (TARGET gguf-model-data)
+     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
 diff --git a/tests/test-ggml-ftrace.cpp b/tests/test-ggml-ftrace.cpp
 index a6e0422..b53e9ce 100644
 --- a/tests/test-ggml-ftrace.cpp

@@ -14600,18 +14600,20 @@ tests named above. The device rows ran with 0277's and 0278's on the card (the C
 
 ## 0284-ftrace-fusion-catalogue-stub-and-tests.patch
 
-**Change** (`design`; five files): the contract of the trace's fusion catalogue, and the tests that hold it, with the
+**Change** (`design`; six files): the contract of the trace's fusion catalogue, and the tests that hold it, with the
 product code left red. `ggml/include/ggml-ftrace.h` gains `ggml_ftrace_add_fusion` with its state and its struct: a
 backend declares a fusion it holds — the name, the chains as JSON text, and the state of that fusion in the run —
 before its first recorded graph, and the header the writer builds then says 1.1 and lists them in call order. The
 writer's body is the stub that keeps nothing; `ggml/src/ggml-opencl/ggml-opencl-fusions.h` is the pure face of the
 node loop's nineteen fusions, an empty table with every state ON, so the rule tests reach it without a backend.
-`tests/test-opencl-fusions.cpp` is that rule driver and `tests/test-ggml-ftrace.cpp` gains the mode that builds the
-graph and reads the catalogue back from the file.
+`tests/test-opencl-fusions.cpp` is that rule driver, registered in `tests/CMakeLists.txt` after the trace's own
+driver, and `tests/test-ggml-ftrace.cpp` gains the mode that builds the graph and reads the catalogue back from the
+file.
 
 **Cost** (`measured-here`): red by design. The rule driver reports `235 checks, 165 failed`; the four suite cells fail
-(the declaration's sites, because the node loop declares nothing; the op map, because the file is not committed); the
-validator gate fails because a file with no catalogue is a 1.0 header. What this commit must not move is the trace as
+(the graph run, because the writer's stub keeps nothing; the declaration's sites, because the node loop declares
+nothing; the op map, because its file is not committed); the validator gate fails because a file with no catalogue is
+a 1.0 header. What this commit must not move is the trace as
 it runs today: the rule driver's `133 checks, 0 failed`, the writer's path at 15 tests, and the site check at 9 stand
 unchanged. The catalogue itself is 0285 (the writer) and 0286 (the backend's table); the op map and the card rows
 CF1-CF4 are named by the briefs that ask for them.
