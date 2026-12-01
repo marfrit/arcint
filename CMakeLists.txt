@@ -1150,6 +1150,24 @@ if(ARCINT_TESTS)
              COMMAND "${CMAKE_COMMAND}" -E env "LLAMA_SRC=${ARCINT_LLAMA_DIR}" "PYTHONDONTWRITEBYTECODE=1"
                      "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_fusionator_opmap.py")
     set_tests_properties(fusionator-opmap PROPERTIES LABELS unit)
+    # patch 0293 (red until the op is implemented, 0294): the dynamic-tap convolution as one op - its rule on the
+    # served graph's shapes and strides, its switch through the one text rule, the model's, the backend's and the
+    # kernel's text; and the site cell that reserves the tiny inkling2_loop graph one process a switch text
+    add_executable(arcint-dyn-conv "${ARCINT_LLAMA_DIR}/tests/test-dyn-conv.cpp")
+    target_link_libraries(arcint-dyn-conv PRIVATE arcint_core)
+    target_include_directories(arcint-dyn-conv PRIVATE "${ARCINT_LLAMA_DIR}/ggml/include")
+    target_compile_definitions(arcint-dyn-conv PRIVATE
+        GGML_DYN_CONV_INKLING_PATH="${ARCINT_LLAMA_DIR}/src/models/inkling2.cpp"
+        GGML_DYN_CONV_OPENCL_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp"
+        GGML_DYN_CONV_CL_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/kernels/dyn_conv.cl"
+        GGML_DYN_CONV_SSM_CL_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/kernels/ssm_conv.cl")
+    add_test(NAME dyn-conv-rules COMMAND arcint-dyn-conv)
+    set_tests_properties(dyn-conv-rules PROPERTIES LABELS unit)
+    add_test(NAME dyn-conv-cell
+             COMMAND "${CMAKE_COMMAND}" -E env "ARCINT_LLAMA_ARCHS=$<TARGET_FILE:arcint-llama-archs>"
+                     "PYTHONDONTWRITEBYTECODE=1" "${Python3_EXECUTABLE}"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_dyn_conv_cell.py")
+    set_tests_properties(dyn-conv-cell PROPERTIES LABELS unit TIMEOUT 900)
   endif()
 endif()
 

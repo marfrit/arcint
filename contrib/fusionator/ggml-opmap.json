@@ -343,6 +343,9 @@
   "LOOP_CONTROL": {
    "class": "opaque"
   },
+  "DYN_CONV": {
+   "class": "opaque"
+  },
   "ABS": {
    "class": "pointwise",
    "order_free": true,
