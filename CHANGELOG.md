@@ -371,11 +371,17 @@ op=DYN_CONV_DIRECT path=add reason=stream`; a node the OpenCL backend refuses ru
   site the op and the rollback cells all passed through the real store; the offline compile for both Arc Pro targets
   (B60, B70) without a spill, the three kernels exactly the chain's operations, the conv programs' instructions
   unchanged; the package's 81 tests pass.
-- Not yet run: the card (the twin's bit comparison on both cards, the red builds, the site cell and the rollback cells
-  on an OpenCL layer, the served graph's lines, the trace's device time and launches, the served pairs, the greedy
-  tokens). Expected from the served trace (`arith`): about -8.75 ms a 1,024-row prompt chunk against `1`, about 0 at
-  a verify or decode step, the launches a graph unchanged. The switch stays opt-in; its default is decided on the
-  card A/B.
+- On the card (`measured-here`; Arc Pro B60 capped at 200 W, Inkling 2 Mini IQ4_NL on the unit's line, against the
+  build before these patches; the twins also on the Arc Pro B70 at 275 W): the twin bit-equal on both cards with the
+  switch at `direct` (unset and `1` report the op unsupported, as they must), including attention-post stream sites and short block starts (the window's own cases,
+  with inputs every kernel reproduces exactly); the red builds red and the break refused; the site cell and the
+  rollback cells on an OpenCL layer; the generated ids identical before, unset and `direct` (3 prompts of 128 greedy
+  ids, the first repeated in the process). The whole graph's device time, 6 traced requests an arm, against the build
+  before: a 1,024-row prompt chunk 691.1 ms to 669.7 ms (-21.4 ms), a 4-row verify step -0.415 ms, a 1-row step
+  -0.365 ms, each outside the spread; against `1` the chunk moved -15.8 ms inside the whole graph's 20 ms spread (the
+  expected -8.75 ms is not resolved at that spread), the steps about 0 as expected. Served, untraced, 6 pairs: the
+  1,024-token prompt pass 810.9 ms to 791.7 ms (-19.3 ms, outside the spread), the verify step -0.30 ms inside the
+  spread (no claim). The switch stays opt-in; a default would take its own KL row and task battery.
 
 ## 1.8.4 — 2026-11-29
 

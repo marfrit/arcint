@@ -14959,7 +14959,8 @@ the program (one WARN a process): `-DCONV_DIRECT_RED=1` (the stored value's last
 **Tests** (0295, fixed before this patch; `measured-here`, the recipe host): the rule cell 125 of 125; the CPU twin 24
 of 24; the store cell 36 of 36; the site cell 4 of 4 and item C3's 7 of 7; each of the rule's 16 terms red on its own
 row when dropped, the store source's token count, the mode's two readings, the switch table's entry, the model's
-guard and the CPU reference's stream and input reads red on their rows. **Card evidence owed:** the twin on the B60
-and the B70 with the switch unset and `direct`, bit for bit; the four red builds and the break; the site cell and the
-rollback cells on an OpenCL layer; the served graph: no DOWNGRADE line, the trace's launches and device time against
-`1`, served pairs, and greedy tokens identical to the switch off.
+guard and the CPU reference's stream and input reads red on their rows. **On the card**
+(`measured-here`, Arc Pro B60 at 200 W, the twins also on the Arc Pro B70 at 275 W): the twin bit-equal on both cards with
+the switch at `direct` (unset and `1` report the op unsupported); the red builds red and the break refused; the site cell and the rollback cells on an
+OpenCL layer; the whole graph's device time -21.4 ms a 1,024-row chunk and -0.415 ms a verify step against the build
+before; served pairs -19.3 ms on the prompt pass; the greedy tokens identical to the switch off.
