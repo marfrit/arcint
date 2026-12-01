@@ -217,6 +217,13 @@ is the trace's own, so a traced request pays a host wait no untraced request see
   right; with the knob set, every launch the independent launch counter saw is named in the trace (58 kernel names,
   none differs; 0 unattributed), the probe reads 445.1 GB/s (98 % of the card's 456) and 2.28 us a launch, and the
   traces of prefill, verify and decode validate (32,147 and 31,201 records), each phase's steps from the skip index.
+  The two kernel-name counts of this work measure different things: 58 is the number of distinct names the
+  independent launch counter (an LD_PRELOAD library) saw in the completeness run (64 prompt tokens, 16 generated,
+  the drafter off), every launch counted and a copy or fill named by its command; the trace of that run names the
+  same 58 when every launch is counted, and 50 when only each node's first launch is. 60 is the number of distinct
+  first-launch kernel names per node (the records' `kernel` field) over the two phase traces together (3600-token
+  prompt, 32 generated, the drafter on: 50, off: 48); counting every launch they name 68, eight of them only as a
+  later launch of a multi-launch node. Other runs and another count: the two are not expected to agree.
   The mtp-draft phase is not shown on this model (it has no MTP head). A build whose queue is not profiled writes no
   trace at all (the probe refuses), as designed. The file states its depth (`format=v1-only`, `depth=schema`) so a
   reader cannot rebuild a graph from it.
@@ -266,6 +273,30 @@ Qwen3.8-27B on the Arc Pro B60, its program phase 25.00 s against 29.56 s, the m
 MiB), no `DOWNGRADE` line; Qwen3.8-Flash-Next on the Arc Pro B70 capped at 275 W, its program phase 19.85 s
 against 19.65 s, 42 MiB less memory after load, no line for the fusion. One start an arm: the time to listening
 moved with the page cache's order, not with the switch.
+
+**The trace's fusion catalogue** (with `GGML_OPENCL_FUSIONATOR_TRACE` only; patches 0284-0286). A trace now says which
+fusions the OpenCL backend can make and the state of each in the run, not only the ones that fired: its header carries
+`fusion_catalogue` (fusionator-trace 1.1), the node loop's 19 fusions in loop order, each with the op chains its groups
+carry, its state (`on`, `off`, or `downgraded` when the settings ask for it and the process cannot make it), the reason
+where there is one, and the switch that owns it. The state is read once a process, at the first graph, from the same
+fields, switch texts and built kernels the loop's gates read: `GGML_OPENCL_DISABLE_FUSION` turns every fusion off; then
+a fusion's own switch; then a kernel, device family or build the process lacks makes it `downgraded`, its reason a
+`DOWNGRADE` key and, where the backend already logs one for that condition, that key. On an Intel build with no switch
+set, 16 are on, `rms_norm_mul_rope` and `ssm_conv_add` are off (opt-in) and `mul_mat_glu` is downgraded (its kernels
+are built for Adreno only). A header with a catalogue says `"1.1"`; without one it is the 1.0 header, byte for byte.
+With the knob unset nothing is declared and nothing prints. Why: the Fusionator's analyzer ranked the series' own
+opt-in conv + add fusion (0262) first as new work, because a fusion that did not fire left no mark in the trace.
+
+- Fixed first (`code`): the tests are their own commits (0284) - the state rule on every fact (235 checks,
+  device-free), the writer's path with the six refusals of a declaration the header cannot carry, the source cells of
+  the declaration, the reviewed op map against the ops the applied tree can print, and a developer gate with both
+  validators.
+- Shown so far (`measured-here`, the recipe host, no card): the package's 75 tests pass; the rule 235 of 235; the
+  written header validates with the 1.0 reader (rc 0, its version warning on top, as a 1.0 reader of a 1.1 file
+  must); each of the six red arms is red on the rows it names.
+- Not yet run: the card (a served Inkling 2 Mini trace with the default switches, with item C on, with a conv + add
+  program that did not build, and with every fusion disabled; and the knob unset against the build without the
+  catalogue).
 
 ## 1.8.4 — 2026-11-29
 

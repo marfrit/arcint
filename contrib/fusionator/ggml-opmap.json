@@ -1,0 +1,481 @@
+{
+ "schema": "fusionator-opmap",
+ "version": "1.0",
+ "producer": "ggml (arcint's llama.cpp series)",
+ "note": "ggml op map for the Fusionator analyzer, reviewed 2026-11-30. Every name ggml_op_desc can print in the applied series is a key (tests/python/test_fusionator_opmap.py checks it against the applied tree's ggml.c); classes follow the Fusionator DESIGN 4.1. A pointwise op is order_free when it is a pure per-element function, GELU and its variants included. Opaque on purpose: the GLU ops (the one-input form reads two halves of a row), ROPE and ROPE_APPLY (pairs of elements), and the series' own ops. The Inkling 2 Mini op set was checked against card traces (every op named, classes right). The Flash-Next op set was read from the model's graph builder (code) and was checked only against a structure-only fixture that is Inkling's, so it proves nothing for Flash-Next: the check that counts is the first Flash-Next card trace.",
+ "ops": {
+  "NONE": {
+   "class": "opaque"
+  },
+  "DUP": {
+   "class": "layout"
+  },
+  "ADD": {
+   "class": "pointwise",
+   "order_free": true,
+   "arity": 2
+  },
+  "ADD_ID": {
+   "class": "gather"
+  },
+  "ADD1": {
+   "class": "pointwise",
+   "order_free": true,
+   "arity": 2
+  },
+  "ACC": {
+   "class": "opaque"
+  },
+  "SUB": {
+   "class": "pointwise",
+   "order_free": true,
+   "arity": 2
+  },
+  "MUL": {
+   "class": "pointwise",
+   "order_free": true,
+   "arity": 2
+  },
+  "DIV": {
+   "class": "pointwise",
+   "order_free": true,
+   "arity": 2
+  },
+  "SQR": {
+   "class": "pointwise",
+   "order_free": true,
+   "arity": 1
+  },
+  "SQRT": {
+   "class": "pointwise",
+   "order_free": true,
+   "arity": 1
+  },
+  "LOG": {
+   "class": "pointwise",
+   "order_free": true,
+   "arity": 1
+  },
+  "SIN": {
+   "class": "pointwise",
+   "order_free": true,
+   "arity": 1
+  },
+  "COS": {
+   "class": "pointwise",
+   "order_free": true,
+   "arity": 1
+  },
+  "SUM": {
+   "class": "reduction"
+  },
+  "SUM_ROWS": {
+   "class": "reduction"
+  },
+  "CUMSUM": {
+   "class": "reduction"
+  },
+  "MEAN": {
+   "class": "reduction"
+  },
+  "ARGMAX": {
+   "class": "reduction"
+  },
+  "COUNT_EQUAL": {
+   "class": "reduction"
+  },
+  "REPEAT": {
+   "class": "layout"
+  },
+  "REPEAT_BACK": {
+   "class": "opaque"
+  },
+  "CONCAT": {
+   "class": "layout"
+  },
+  "SILU_BACK": {
+   "class": "opaque"
+  },
+  "NORM": {
+   "class": "reduction"
+  },
+  "RMS_NORM": {
+   "class": "reduction"
+  },
+  "RMS_NORM_BACK": {
+   "class": "opaque"
+  },
+  "GROUP_NORM": {
+   "class": "reduction"
+  },
+  "L2_NORM": {
+   "class": "reduction"
+  },
+  "MUL_MAT": {
+   "class": "contraction"
+  },
+  "MUL_MAT_ID": {
+   "class": "contraction"
+  },
+  "OUT_PROD": {
+   "class": "contraction"
+  },
+  "SCALE": {
+   "class": "pointwise",
+   "order_free": true,
+   "arity": 1
+  },
+  "SET": {
+   "class": "opaque"
+  },
+  "CPY": {
+   "class": "layout",
+   "cast": true
+  },
+  "CONT": {
+   "class": "layout"
+  },
+  "RESHAPE": {
+   "class": "layout"
+  },
+  "VIEW": {
+   "class": "layout"
+  },
+  "PERMUTE": {
+   "class": "layout"
+  },
+  "TRANSPOSE": {
+   "class": "layout"
+  },
+  "GET_ROWS": {
+   "class": "gather"
+  },
+  "GET_ROWS_BACK": {
+   "class": "opaque"
+  },
+  "SET_ROWS": {
+   "class": "gather"
+  },
+  "DIAG": {
+   "class": "opaque"
+  },
+  "DIAG_MASK_INF": {
+   "class": "opaque"
+  },
+  "DIAG_MASK_ZERO": {
+   "class": "opaque"
+  },
+  "SOFT_MAX": {
+   "class": "reduction"
+  },
+  "SOFT_MAX_BACK": {
+   "class": "opaque"
+  },
+  "ROPE": {
+   "class": "opaque"
+  },
+  "ROPE_BACK": {
+   "class": "opaque"
+  },
+  "CLAMP": {
+   "class": "pointwise",
+   "order_free": true,
+   "arity": 1
+  },
+  "NORM_CLIP": {
+   "class": "reduction"
+  },
+  "DEPTH_MIX": {
+   "class": "opaque"
+  },
+  "CONV_TRANSPOSE_1D": {
+   "class": "contraction"
+  },
+  "IM2COL": {
+   "class": "opaque"
+  },
+  "IM2COL_BACK": {
+   "class": "opaque"
+  },
+  "IM2COL_3D": {
+   "class": "opaque"
+  },
+  "COL2IM_1D": {
+   "class": "opaque"
+  },
+  "CONV_2D": {
+   "class": "contraction"
+  },
+  "CONV_3D": {
+   "class": "contraction"
+  },
+  "CONV_2D_DW": {
+   "class": "contraction"
+  },
+  "CONV_TRANSPOSE_2D": {
+   "class": "contraction"
+  },
+  "POOL_1D": {
+   "class": "opaque"
+  },
+  "POOL_2D": {
+   "class": "opaque"
+  },
+  "POOL_2D_BACK": {
+   "class": "opaque"
+  },
+  "UPSCALE": {
+   "class": "opaque"
+  },
+  "PAD": {
+   "class": "layout"
+  },
+  "PAD_REFLECT_1D": {
+   "class": "layout"
+  },
+  "ROLL": {
+   "class": "layout"
+  },
+  "ARANGE": {
+   "class": "opaque"
+  },
+  "TIMESTEP_EMBEDDING": {
+   "class": "opaque"
+  },
+  "ARGSORT": {
+   "class": "opaque"
+  },
+  "TOP_K": {
+   "class": "opaque"
+  },
+  "LEAKY_RELU": {
+   "class": "pointwise",
+   "order_free": true,
+   "arity": 1
+  },
+  "TRI": {
+   "class": "opaque"
+  },
+  "FILL": {
+   "class": "opaque"
+  },
+  "FLASH_ATTN_EXT": {
+   "class": "attention"
+  },
+  "FLASH_ATTN_BACK": {
+   "class": "opaque"
+  },
+  "SSM_CONV": {
+   "class": "contraction"
+  },
+  "SSM_SCAN": {
+   "class": "opaque"
+  },
+  "WIN_PART": {
+   "class": "layout"
+  },
+  "WIN_UNPART": {
+   "class": "layout"
+  },
+  "GET_REL_POS": {
+   "class": "opaque"
+  },
+  "ADD_REL_POS": {
+   "class": "opaque"
+  },
+  "RWKV_WKV6": {
+   "class": "opaque"
+  },
+  "GATED_LINEAR_ATTN": {
+   "class": "opaque"
+  },
+  "RWKV_WKV7": {
+   "class": "opaque"
+  },
+  "SOLVE_TRI": {
+   "class": "opaque"
+  },
+  "GATED_DELTA_NET": {
+   "class": "opaque"
+  },
+  "LIGHTNING_INDEXER": {
+   "class": "opaque"
+  },
+  "DSV4_HC_COMB": {
+   "class": "opaque"
+  },
+  "DSV4_HC_PRE": {
+   "class": "opaque"
+  },
+  "DSV4_HC_POST": {
+   "class": "opaque"
+  },
+  "MAP_CUSTOM1": {
+   "class": "opaque"
+  },
+  "MAP_CUSTOM2": {
+   "class": "opaque"
+  },
+  "MAP_CUSTOM3": {
+   "class": "opaque"
+  },
+  "CUSTOM": {
+   "class": "opaque"
+  },
+  "CROSS_ENTROPY_LOSS": {
+   "class": "opaque"
+  },
+  "CROSS_ENTROPY_LOSS_BACK": {
+   "class": "opaque"
+  },
+  "OPT_STEP_ADAMW": {
+   "class": "opaque"
+  },
+  "OPT_STEP_SGD": {
+   "class": "opaque"
+  },
+  "ROPE_APPLY": {
+   "class": "opaque"
+  },
+  "GATED_DELTA_NET_REPLAY": {
+   "class": "opaque"
+  },
+  "LOOP_CONTROL": {
+   "class": "opaque"
+  },
+  "ABS": {
+   "class": "pointwise",
+   "order_free": true,
+   "arity": 1
+  },
+  "SGN": {
+   "class": "pointwise",
+   "order_free": true,
+   "arity": 1
+  },
+  "NEG": {
+   "class": "pointwise",
+   "order_free": true,
+   "arity": 1
+  },
+  "STEP": {
+   "class": "pointwise",
+   "order_free": true,
+   "arity": 1
+  },
+  "TANH": {
+   "class": "pointwise",
+   "order_free": true,
+   "arity": 1
+  },
+  "ELU": {
+   "class": "pointwise",
+   "order_free": true,
+   "arity": 1
+  },
+  "RELU": {
+   "class": "pointwise",
+   "order_free": true,
+   "arity": 1
+  },
+  "SIGMOID": {
+   "class": "pointwise",
+   "order_free": true,
+   "arity": 1
+  },
+  "GELU": {
+   "class": "pointwise",
+   "order_free": true,
+   "arity": 1
+  },
+  "GELU_QUICK": {
+   "class": "pointwise",
+   "order_free": true,
+   "arity": 1
+  },
+  "SILU": {
+   "class": "pointwise",
+   "order_free": true,
+   "arity": 1
+  },
+  "HARDSWISH": {
+   "class": "pointwise",
+   "order_free": true,
+   "arity": 1
+  },
+  "HARDSIGMOID": {
+   "class": "pointwise",
+   "order_free": true,
+   "arity": 1
+  },
+  "EXP": {
+   "class": "pointwise",
+   "order_free": true,
+   "arity": 1
+  },
+  "EXPM1": {
+   "class": "pointwise",
+   "order_free": true,
+   "arity": 1
+  },
+  "SOFTPLUS": {
+   "class": "pointwise",
+   "order_free": true,
+   "arity": 1
+  },
+  "GELU_ERF": {
+   "class": "pointwise",
+   "order_free": true,
+   "arity": 1
+  },
+  "XIELU": {
+   "class": "pointwise",
+   "order_free": true,
+   "arity": 1
+  },
+  "FLOOR": {
+   "class": "pointwise",
+   "order_free": true,
+   "arity": 1
+  },
+  "CEIL": {
+   "class": "pointwise",
+   "order_free": true,
+   "arity": 1
+  },
+  "ROUND": {
+   "class": "pointwise",
+   "order_free": true,
+   "arity": 1
+  },
+  "TRUNC": {
+   "class": "pointwise",
+   "order_free": true,
+   "arity": 1
+  },
+  "REGLU": {
+   "class": "opaque"
+  },
+  "GEGLU": {
+   "class": "opaque"
+  },
+  "SWIGLU": {
+   "class": "opaque"
+  },
+  "SWIGLU_OAI": {
+   "class": "opaque"
+  },
+  "GEGLU_ERF": {
+   "class": "opaque"
+  },
+  "GEGLU_QUICK": {
+   "class": "opaque"
+  },
+  "SWIGLU_CLAMP": {
+   "class": "opaque"
+  },
+  "SITU": {
+   "class": "opaque"
+  }
+ }
+}
