@@ -1168,6 +1168,29 @@ if(ARCINT_TESTS)
                      "PYTHONDONTWRITEBYTECODE=1" "${Python3_EXECUTABLE}"
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_dyn_conv_cell.py")
     set_tests_properties(dyn-conv-cell PROPERTIES LABELS unit TIMEOUT 900)
+    # patch 0295 (red until the direct layout is implemented, 0296): every conv site as one op in the direct layout -
+    # its rule on the served graph's shapes and strides, the switch's mode word, the model's, the backend's and the
+    # kernels' text and the card-proven sources' bytes; the site cell for the mode word; and the conv state store's
+    # small source against the full CONCAT, byte for byte (a rule test on the CPU)
+    add_executable(arcint-conv-direct "${ARCINT_LLAMA_DIR}/tests/test-conv-direct.cpp")
+    target_link_libraries(arcint-conv-direct PRIVATE arcint_core)
+    target_include_directories(arcint-conv-direct PRIVATE "${ARCINT_LLAMA_DIR}/ggml/include")
+    target_compile_definitions(arcint-conv-direct PRIVATE
+        GGML_CONV_DIRECT_INKLING_PATH="${ARCINT_LLAMA_DIR}/src/models/inkling2.cpp"
+        GGML_CONV_DIRECT_OPENCL_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp"
+        GGML_CONV_DIRECT_CL_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/kernels/conv_direct.cl"
+        GGML_CONV_DIRECT_SSM_CL_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/kernels/ssm_conv.cl"
+        GGML_CONV_DIRECT_DYN_CL_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/kernels/dyn_conv.cl"
+        GGML_CONV_DIRECT_GRAPH_PATH="${ARCINT_LLAMA_DIR}/src/llama-graph.cpp")
+    add_test(NAME conv-direct-rules COMMAND arcint-conv-direct)
+    set_tests_properties(conv-direct-rules PROPERTIES LABELS unit)
+    add_test(NAME conv-direct-cell
+             COMMAND "${CMAKE_COMMAND}" -E env "ARCINT_LLAMA_ARCHS=$<TARGET_FILE:arcint-llama-archs>"
+                     "PYTHONDONTWRITEBYTECODE=1" "${Python3_EXECUTABLE}"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_conv_direct_cell.py")
+    set_tests_properties(conv-direct-cell PROPERTIES LABELS unit TIMEOUT 900)
+    add_test(NAME conv-store-rules COMMAND arcint-llama-archs -s 1 --conv-store-cell)
+    set_tests_properties(conv-store-rules PROPERTIES LABELS unit)
   endif()
 endif()
 

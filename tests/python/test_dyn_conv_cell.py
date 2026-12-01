@@ -28,8 +28,9 @@ import unittest
 ROWS = (1, 4, 16)
 SWITCH = "GGML_OPENCL_DYN_CONV"
 LINE_CPU = "DOWNGRADE src=llama op=DYN_CONV path=chain reason=layer-backend device=CPU"
+# 0295: the WARN names every value the switch reads, its mode word direct included
 WARN_BOGUS = ("ggml: GGML_OPENCL_DYN_CONV=bogus is not a value of this switch "
-              "(1, on, true, yes, 0, off, false, no): the unset value is used (off)")
+              "(1, on, true, yes, 0, off, false, no, direct): the unset value is used (off)")
 
 # the reserved graph of the chain at each row count, as the 0293 tree reserves it for every text: (SSM_CONV,
 # CONT, MUL, nodes, the signature of the node sequence). The dynamic sites' chain is in these counts.
