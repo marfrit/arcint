@@ -27,7 +27,7 @@ model's campaign is [inkling2-mini-b60](inkling2-mini-b60.md). The earlier draft
 
 | reference | mechanism | arcint | class |
 |---|---|---|---|
-| The vLLM-XPU Inkling port (`Danmoreng/intel-b70-inkling2-mini-vllm` at `6b71b909`), `inkling_xpu/dspark.py:130-164` (`store`) | after every target forward the four taps are mixed, normed and projected into each drafter layer's context K/V on the device; a fused `draft_mix_norm` up to 8 rows (`:134-135`); a position-keyed ring `f_ring` of the Markov context (`:159-163`) | the taps go to the host and back as an embedding batch (0214, 0216; the driver); the f_rnn ring keyed by position, 9 rows (`block + 1`) | `code` |
+| The vLLM-XPU Inkling port at `6b71b909`, `inkling_xpu/dspark.py:130-164` (`store`) | after every target forward the four taps are mixed, normed and projected into each drafter layer's context K/V on the device; a fused `draft_mix_norm` up to 8 rows (`:134-135`); a position-keyed ring `f_ring` of the Markov context (`:159-163`) | the taps go to the host and back as an embedding batch (0214, 0216; the driver); the f_rnn ring keyed by position, 9 rows (`block + 1`) | `code` |
 | the same, `:222-271` (`_block`), `:276` | the whole trained block `[anchor, mask x 7]` at every width, the chain over its first `steps` rows (`hidden = norm(x[1 : steps + 1])`); the anchor's context row `f_ring[(start - 1) % ring]` | 0218 (`llama_set_dspark_chain`): the same block and chain length; the anchor reads the ring's row of `pos0 - 1` | `code` |
 | the same, `:282-320` | `INKLING2_DSPARK_SHORTLIST=K` (`:41`, off by default): the chain over each row's `topk(K)` base logits with the fold rows gathered by index; greedy pick `argmax` (first maximum) on the full chain, `amin` of the tied ids on the shortlist (`:316-320`) | 0241 (`ggml_top_k_ordered`, the gathered fold), default K = 512 for a DSpark drafter; ties go to the HIGHEST id on both paths (ggml's ARGMAX rule) | `code` |
 | the same, `scripts/serve-vllm-exl3.sh:106-110`; `scripts/serve-coding-agent.sh:20-22` | width default 7 (`INKLING2_DRAFT_MAX`), greedy drafts and `standard` verification by default; the coding profile serves width 3, K = 256, probabilistic drafts (top-20) and `block` verification | `--llama-dflash N` default 7; greedy drafts only; the sample-and-compare verify walk | `code` |
@@ -38,7 +38,7 @@ model's campaign is [inkling2-mini-b60](inkling2-mini-b60.md). The earlier draft
 | Strata (`5f0ae5b5`) DeepSeek-V4.1 DSpark drafter, `src/dsv41/ds4_model.cu:10830-10960` (`draft_`) | the Markov bias over the whole vocabulary every step, its head as Q8_0 blocks (`:2319-2326`, half the bytes a step); the greedy pick written on the device into `d_ints` (`:10956`), no host scan of the logits; the taps through pinned host memory (`:1186`) | the device pick: 0240 + 0243b; the host taps: as arcint; the vocabulary-wide step: replaced by the shortlist | `code` |
 | Strata, `ds4_model.cu:11243-11290` (`verify`) | a draft kept with probability `min(1, p(d)/q(d))`, `q` a point at the drafter's argmax, a rejected row drawn from `max(0, p - q)` | the same rule through arcint's verify walk (below) | `code` |
 | Strata, `ds4_model.cu:10994-11000` (`can_draft_multi`); `:2838-2849` | several conversations' blocks in one drafter pass; `--dspark auto` does not load the drafter where its verify rounds cannot pay | named lanes draft in one decode (the multi-lane limit below); no auto gate | `code` |
-| Strata `docs/release-notes-0.2.4.md:42` | DSpark on DeepSeek-V4.1: four R9700 31 -> 55-69 t/s; +2-13 % on an RTX 3060 PC; no gain on a CPU-bound PC | — | `paper` |
+| Strata `docs/release-notes-0.2.4.md:42` | DSpark on DeepSeek-V4.1: four R9700 31 -> 55-69 t/s; +2-13 % on an RTX 3060 PC; off on CPU-bound PCs | — | `paper` |
 | FreeToken (`ba31db2`), `python/freetoken/models/deepseek_v41/__init__.py:7`, `weight.py:12` | DSpark is not served; the `mtp.*` stage is dropped | nothing to follow | `code` |
 
 The reference's speed is its own claim and was not measured here. Its acceptance on our target was: vLLM on the
@@ -78,8 +78,8 @@ Pre-registered in the patch README (0214, 0218, 0241, 0243) before the runs it g
 Speed rows `measured-here` on the Arc Pro B60 **capped at 165 W**, Inkling 2 Mini IQ4_NL, K q8_0 / V q4_0, width 3,
 the converter's F32 `markov_w1`, the unit's sampler, 768-token code continuations, unless a row says otherwise. The
 release evidence of 1.8.4 is **uncapped** (the B60 at its default 200 W) and is not compared with a 165 W number.
-The production configuration serves DSpark at width 3 ([inkling2-conv-chain](inkling2-conv-chain.md), Current
-state).
+Width 3 is the width the rows here and in [inkling2-conv-chain](inkling2-conv-chain.md) were measured at (the
+CHANGELOG's 1.8.4 entry and that document's Current state).
 
 ### What is built
 
@@ -216,28 +216,34 @@ paths have kernels for 1, 2-8 and 16+ columns (`code`, 0110's dispatch comment);
 - **The KL gate**, the answer-level bar at T = 1 and at the served verify widths, against the CPU base, DSpark off
   as the baseline arm. The base arm is captured CPU-only with device proof since `tools/kld_capture.py`'s change
   (CHANGELOG, toward 1.8.5); its run against the real reference binary on a card host is itself owed.
-- **Width 5 against 7** at the three depths, by 0218's rule. The served point is width 3; 7 is only the code's
-  default.
+- **Width 5 against 7** at the three depths, by 0218's rule. The rows on record are at width 3 (and the accept
+  rows at 7); 7 is the code's default.
 - **0243b**: accepted / rejected counts equal to the logits path's on a card run, and its speed against the logits
   path.
 - **The 9-15-row injection product** (a 1.8.5 item): an f16 kernel for 9-15 columns, or the driver cutting such a
   chunk into 8 + rest; each priced against the 2.34 ms once a prompt (`inferred`, no card leg).
-- **The prompt pass, -5.1 % at 32k.** The reference keeps the taps on the device and projects them there
-  (`dspark.py:130-164`); a device path needs new libllama API for a second context's input. Following it is the
-  operator's question, priced by this row.
+- **Device-resident taps** (the reference's `store()`, `dspark.py:130-164`: the taps mixed and projected on the
+  device): the reference's mechanism, not built here; an operator question. Priced by the prompt pass's -5.1 % at
+  32k and the 36 KiB a token the taps cross the bus twice for (`inferred`: no profile separates the round trip
+  from the drafter's injection forward).
 - **Several lanes without `--lane-ctx`**: a draft decode split into ubatches returns the last ubatch's ids only,
   so a lane can draft nothing that step, without a line; the answers stay right. Strata drafts several
   conversations' blocks in one pass (`ds4_model.cu:10994`).
 - **The shortlist's unexplained accept gap**: 7.09 measured against 4.91 predicted points (inside the gate's band).
 - **A drafter the shortlist does not serve**: the fallback to the full chain is unit-tested (reds 14 and 15) and has
   never run; no drafter with a confidence head, reduced vocabulary or scaled `markov_w2` exists here.
-- **Greedy drafts only.** The reference's coding profile serves probabilistic drafts with block verification;
-  #32218's in-graph draw needs a verifier that reads a draft distribution `q`, which the pin lacks. Lossless either
-  way; whether to port it before sampled serving is the operator's question. The acceptance it would buy at the
-  unit's temperature is not measured.
-- **Not ported, each opt-in in the reference**: adaptive width (a 0.75 confidence cut, needs probabilistic
-  proposals), the 8-bit global drafter K/V (`--llama-dflash-kv q8_0` is the nearest form), the drafter forward as a
-  replayed graph (the OpenCL runtime here has no command buffers).
+- **Probabilistic drafts with block verification** (the reference's coding profile, `serve-coding-agent.sh:22`;
+  #32218's in-graph draw with a verifier that reads the draft distribution `q`): the reference's mechanism, not
+  built here; an operator question. Lossless either way; its price is acceptance at the served temperature, not
+  measured (no reading from the code).
+- **Adaptive width** (`dspark.py:322-327`, a 0.75 confidence cut over probabilistic proposals): the reference's
+  mechanism, not built here; an operator question. Not priced (acceptance, no reading from the code).
+- **The 8-bit global drafter K/V** (`INKLING2_DRAFT_FP8_GLOBAL`): the reference's mechanism, not built here; an
+  operator question. At 262,144 cells one byte an element is 512 MiB against `--llama-dflash-kv q8_0`'s 544 MiB and
+  f16's 1,024 MiB (`inferred` from the layer's shape).
+- **The drafter forward as a replayed graph** (`INKLING2_DSPARK_GRAPH`): the reference's mechanism, not built here;
+  an operator question. Its ceiling is the host side of the propose, at most the 6.75 ms a verify that the whole
+  propose takes at width 3 with K = 256 (`inferred`).
 - **The CPU check (iii)**: the first divergence's token index and margin, and the KL item at the fixture's depth
   (the run's verified logits are 1.4e-03 mean KL from a batched reference at the first row, so the short prompt's
   floor is not the floor there); the same runs on the card file; the CPU equivalence of arcint's driver with the
