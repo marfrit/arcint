@@ -292,8 +292,8 @@ opt-in conv + add fusion (0262) first as new work, because a fusion that did not
   device-free), the writer's path with the six refusals of a declaration the header cannot carry, the source cells of
   the declaration, the reviewed op map against the ops the applied tree can print, and a developer gate with both
   validators.
-- Shown so far (`measured-here`, the recipe host, no card): the package's 75 tests pass; the rule 235 of 235; the
-  written header validates with the 1.0 reader (rc 0, its version warning on top, as a 1.0 reader of a 1.1 file
+- Shown before the conv tail's entries (`measured-here`, the recipe host, no card): the package's 75 tests pass; the
+  rule 235 of 235; the written header validates with the 1.0 reader (rc 0, its version warning on top, as a 1.0 reader of a 1.1 file
   must); each of the six red arms is red on the rows it names.
 - The conv tail in the catalogue (0292; `code`, `measured-here` on the recipe host, no card): the tail's two fusions
   are declared after `ssm_conv_add`, `ssm_conv_add_scale` (`[SSM_CONV, ADD, SCALE]`) and `ssm_conv_add_scale_add`
@@ -304,9 +304,15 @@ opt-in conv + add fusion (0262) first as new work, because a fusion that did not
   the dispatch reaches the tail only through item C's gate); the tail's alone, its two (`op=SSM_CONV_ADD_SCALE
   path=conv-add reason=not-built`). The rule 285 of 285 (57 red under the 19-entry rule), the source cells 6 of 6, the
   package's 76 tests; the red arms 21, 22 and 23 on their rows.
-- Not yet run: the card (a served Inkling 2 Mini trace with the default switches, with item C on, with a conv + add
-  program that did not build, and with every fusion disabled; and the knob unset against the build without the
-  catalogue).
+- On the card (`measured-here`; Arc Pro B60 capped at 200 W, a served Inkling 2 Mini request with the knob set; every
+  row has a red twin that fails on the same check): the knob unset prints no trace line and keeps every kernel name's
+  launch count (on the catalogue's build before 0292, the renumbering being context-only); the default switches list the 21 as above, `ssm_conv_add`, `ssm_conv_add_scale` and
+  `ssm_conv_add_scale_add` on and the tail's two with 176 groups each; `1` lists the tail's two off with item C's
+  reason and no tail group; `0` the three off; a conv + add program and a tail program made not to build each list
+  their fusions downgraded with exactly the key the backend printed; `GGML_OPENCL_DISABLE_FUSION=1` lists every fusion
+  off with no fused group; each trace validates with the 1.0 and the 1.1 reader, the 1.1 reader without its
+  newer-minor warning. The Fusionator analyzer, run on the default switches' trace, finds the catalogue matched, the
+  tail's two entries on with their groups, and ranks no tail chain as new work.
 
 ## 1.8.4 — 2026-11-29
 

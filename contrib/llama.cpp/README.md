@@ -14776,11 +14776,11 @@ writer's path 15 of 15, the sites 9 of 9); the written header validates with the
 warning and the structure-only warning). Each red arm is red on its rows: 15 on the header test and both validator
 rows; 16 on the header test; 17 on the warning lines; 18 on the 36 checks of the disable row; 19 on the four checks of
 the two rows that turn a switch off and lack a kernel or build together; the moved declaration on one source cell.
-**Card evidence owed:** with the knob unset, the launch count of every kernel name equal to the build without the
-catalogue; with it set, on a served Inkling 2 Mini request, the header's 19 with the states above, item C on
-(`GGML_OPENCL_FUSE_CONV_ADD=1`) listing `ssm_conv_add` on with its groups `[SSM_CONV, ADD]`, a conv + add program that
-did not build listing it downgraded with 0262's key, and `GGML_OPENCL_DISABLE_FUSION=1` listing all 19 off with no
-fused group.
+**On the card** (`measured-here`, Arc Pro B60 capped at 200 W): with the knob unset the launch count of every kernel
+name equal to the build without the catalogue; with it set, on a served Inkling 2 Mini request, the header's fusions with
+the states above, item C's `ssm_conv_add` on with its groups, a conv + add program that did not build listing it
+downgraded with 0262's key, and `GGML_OPENCL_DISABLE_FUSION=1` listing every fusion off with no fused group (0292 adds
+the conv tail's two entries: 21).
 
 ## 0292-opencl-fusion-catalogue-conv-tail.patch
 
@@ -14807,7 +14807,8 @@ conv programs built, S2 and S3 at the mode 1, S32 at the mode 0, S33-S35 at the 
 285 checks, of which 57 were red under 0291's rule with this patch's contract (the table's 16, F0's 4, the state
 rows' 37); the source cells' fact list with the tail's two kernels (red before the change, as was the table against
 the loop's 21 names). Each red arm red on its rows: 21 on 8 checks (S2, S3), 22 on 2 (S34's reasons), 23 on 2 (S32's
-`ssm_conv_add`); 18 on 41 and 19 on 18; the tail's fact line removed on one source cell. **Card evidence owed:** a
-served Inkling 2 Mini trace with the switch unset listing the three on and groups `ssm_conv_add_scale` and
-`ssm_conv_add_scale_add` with the ops above; both conv programs failing to build listing the three downgraded with
-item C's key; the tail's program alone failing listing its two downgraded with its key.
+`ssm_conv_add`); 18 on 41 and 19 on 18; the tail's fact line removed on one source cell. **On the card**
+(`measured-here`, Arc Pro B60 capped at 200 W): a served Inkling 2 Mini trace with the switch unset lists the three on
+and 176 groups each of `ssm_conv_add_scale` and `ssm_conv_add_scale_add`; `1` lists the tail's two off with item C's
+reason, `0` the three off; both conv programs failing to build list the three downgraded with item C's key, the tail's
+program alone its two with its key. The Fusionator analyzer finds the catalogue matched and ranks no tail chain as new.
