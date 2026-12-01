@@ -85,10 +85,10 @@ index 81de9f4..f0543d1 100644
  # unit's value, not off - in the pure parse functions of ggml.c and of fa_port_gate.h, device-free
  llama_build_and_test(test-inkling-defaults.cpp LINK ggml)
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 0dc7c5e..e9e71e9 100644
+index 0dc7c5e..222bc3a 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -5202,6 +5202,80 @@ struct test_conv_add_twin : public test_case {
+@@ -5202,6 +5202,91 @@ struct test_conv_add_twin : public test_case {
      }
  };
  
@@ -102,7 +102,9 @@ index 0dc7c5e..e9e71e9 100644
 +// (memcmp, so a signed zero counts), plus 1 when the backend's whole output differs from the CPU's by more than
 +// 1e-7. A passing case reads 0; a changed store reads at least 1, and ERR = C*T when a fused form's store
 +// differs at every position. The coordinator runs it on the card with the switch unset, with 1 and with tail,
-+// and with the tail's mutation arms.
++// and with the tail's mutation arms. One case carries a nonzero scale bias (`x*scale + bias`, the scale op's
++// general form, read from the SCALE node's op_params word 1 by the fused launch): both halves use the same SCALE
++// node, so the fused store has to reproduce the chain's one mad with the bias as its addend.
 +struct test_conv_tail_twin : public test_case {
 +    const int64_t d_conv;
 +    const int64_t C;
@@ -110,6 +112,7 @@ index 0dc7c5e..e9e71e9 100644
 +    const int64_t S;
 +    const int64_t form;   // 4: the SCALE behind the add; 5: the SCALE and the second ADD
 +    const bool    swap;   // form 5: the ADD2 reads the SCALE first and the stream second
++    const float   bias;   // the SCALE's bias; 0 for ggml_scale's form, nonzero for ggml_scale_bias
 +
 +    std::string op_desc(ggml_tensor * t) override {
 +        GGML_UNUSED(t);
@@ -119,9 +122,13 @@ index 0dc7c5e..e9e71e9 100644
 +    bool run_whole_graph() override { return true; }
 +
 +    std::string vars() override {
-+        char buf[160];
++        char buf[192];
 +        std::snprintf(buf, sizeof buf, "conv_tail=twin,d_conv=%d,C=%d,T=%d,S=%d,form=%d,swap=%d",
 +                      (int) d_conv, (int) C, (int) T, (int) S, (int) form, swap ? 1 : 0);
++        if (bias != 0.0f) {
++            const int n = (int) std::strlen(buf);
++            std::snprintf(buf + n, sizeof buf - n, ",bias=%g", (double) bias);
++        }
 +        return buf;
 +    }
 +
@@ -141,8 +148,9 @@ index 0dc7c5e..e9e71e9 100644
 +        return (double) bad;
 +    }
 +
-+    test_conv_tail_twin(int64_t d_conv, int64_t C, int64_t T, int64_t S, int64_t form, bool swap)
-+        : d_conv(d_conv), C(C), T(T), S(S), form(form), swap(swap) {}
++    test_conv_tail_twin(int64_t d_conv, int64_t C, int64_t T, int64_t S, int64_t form, bool swap,
++                        float bias = 0.0f)
++        : d_conv(d_conv), C(C), T(T), S(S), form(form), swap(swap), bias(bias) {}
 +
 +    ggml_tensor * build_graph(ggml_context * ctx) override {
 +        ggml_tensor * x    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_conv - 1 + T, C, S);
@@ -150,8 +158,11 @@ index 0dc7c5e..e9e71e9 100644
 +        ggml_tensor * cur  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, T * S);
 +
 +        const float s = 1.0f / sqrtf((float) d_conv + 1.0f);
-+        ggml_tensor * u1 = ggml_scale(ctx, ggml_add(ctx, cur, ggml_reshape_2d(ctx, ggml_ssm_conv(ctx, x, w), C, T * S)), s);
-+        ggml_tensor * u2 = ggml_scale(ctx, ggml_add(ctx, cur, ggml_cont(ctx, ggml_reshape_2d(ctx, ggml_ssm_conv(ctx, x, w), C, T * S))), s);
++        auto sc = [&](ggml_tensor * a) {
++            return bias == 0.0f ? ggml_scale(ctx, a, s) : ggml_scale_bias(ctx, a, s, bias);
++        };
++        ggml_tensor * u1 = sc(ggml_add(ctx, cur, ggml_reshape_2d(ctx, ggml_ssm_conv(ctx, x, w), C, T * S)));
++        ggml_tensor * u2 = sc(ggml_add(ctx, cur, ggml_cont(ctx, ggml_reshape_2d(ctx, ggml_ssm_conv(ctx, x, w), C, T * S))));
 +
 +        ggml_tensor * h1 = u1;
 +        ggml_tensor * h2 = u2;
@@ -169,7 +180,7 @@ index 0dc7c5e..e9e71e9 100644
  // GGML_OP_SSM_SCAN
  struct test_ssm_scan : public test_case {
      const ggml_type type;
-@@ -13692,6 +13766,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -13692,6 +13777,24 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_conv_add_twin(4, 1024, 64, 2, true));
      test_cases.emplace_back(new test_conv_add_twin(4, 2304, 64, 4, true));
  
@@ -185,6 +196,8 @@ index 0dc7c5e..e9e71e9 100644
 +        test_cases.emplace_back(new test_conv_tail_twin(4, 2304, T, 1, 5, false));
 +    }
 +    test_cases.emplace_back(new test_conv_tail_twin(4, 2304, 1024, 1, 5, true));
++    // round 1: a nonzero scale bias at a served shape (form 4, the SCALE's x*scale + bias form)
++    test_cases.emplace_back(new test_conv_tail_twin(4, 2304, 1024, 1, 4, false, 0.5f));
 +    test_cases.emplace_back(new test_conv_tail_twin(3, 100, 7, 1, 4, false));
 +    test_cases.emplace_back(new test_conv_tail_twin(3, 100, 7, 1, 5, false));
 +    test_cases.emplace_back(new test_conv_tail_twin(4, 2304, 64, 2, 5, false));
@@ -192,7 +205,7 @@ index 0dc7c5e..e9e71e9 100644
      test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 16, 1, 1024, 1, 32, 4)); // Mamba-1
      test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 96, 64, 128, 8, 1, 1)); // Nemotron-3-Puzzle decode (scan path, unused warp in last block)
      test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 96, 64, 16, 8, 300, 2, false, /*K=*/1, /*weak_decay=*/true)); // d_state=96 SSD multi-chunk (partial 2nd chunk, 2 seqs)
-@@ -16147,6 +16237,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -16147,6 +16250,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
      test_cases.emplace_back(new test_conv_add_twin(4, 2304, 1024, 1, true));
      test_cases.emplace_back(new test_conv_add_twin(4, 1024, 1024, 1, true));
  
@@ -248,10 +261,10 @@ index ab042f7..170873d 100644
  
 diff --git a/tests/test-opencl-conv-tail.cpp b/tests/test-opencl-conv-tail.cpp
 new file mode 100644
-index 0000000..f5eeb1a
+index 0000000..3f0ef38
 --- /dev/null
 +++ b/tests/test-opencl-conv-tail.cpp
-@@ -0,0 +1,545 @@
+@@ -0,0 +1,586 @@
 +// 0282: device-free tests for the conv tail behind item C's fused {SSM_CONV, [RESHAPE], ADD}: the switch's mode
 +// word (T2-W), the tail rule on product-built graphs (T2-G) and the dispatch's and the kernel's text (T2-S). No
 +// GPU, no OpenCL runtime: the CPU never runs the OpenCL dispatch, so T2-W and T2-G test the rule a dispatch would
@@ -270,8 +283,10 @@ index 0000000..f5eeb1a
 +// T2-W: the switch table through the two functions the dispatch's reader calls (a PATH test: the reader is
 +// `ggml_cl_conv_add_wanted(ggml_inkling_switch_env(GGML_INKLING_SWITCH_FUSE_CONV_ADD))`, and
 +// ggml_inkling_switch_env is getenv plus ggml_inkling_switch_value). Every text of the table is one check on the
-+// canonical text, the unknown flag and the wanted mode together. Run A (0282's stubs): exactly the three `tail`
-+// rows fail, because the mode table row is 0283's. Mutations (0283's run C): dropping the mode table row
++// canonical text, the unknown flag and the wanted mode together; one control row pins that the mode 1 is item C
++// exactly and never the tail. Run A (0282's stubs): exactly the three `tail` rows fail, because the mode table
++// row is 0283's; the control row is green (the stub reads "1" as 1, the tail as 0, so it tells them apart).
++// Mutations (0283's run C): dropping the mode table row
 +// (INKLING_SWPARSE_RED=57) reds the same three; ggml_cl_conv_add_wanted returning 1 for `tail`
 +// (GGML_CL_CONV_ADD_RED=21) reds the same three.
 +//
@@ -279,11 +294,16 @@ index 0000000..f5eeb1a
 +// from src/models/inkling2.cpp:303-336 and :659/:697, not from an export; the shapes are the served trace's.
 +// `i` is the conv's node index; every check compares all six fields of ggml_cl_conv_tail_plan at once, pointers by
 +// identity, strings by strcmp. Each check's condition also asserts the node order the case assumes, so a builder
-+// that does not give that order fails instead of being silently read. Run A: all 31 fail (0282's stub), because
++// that does not give that order fails instead of being silently read. Run A: all 32 fail (0282's stub), because
 +// ggml_cl_conv_tail_match answers { -1, -1, -1, null, "stub", "stub" }. The mutations (0283's run C, an exact edit):
 +// dropping one term of the rule reds exactly the variants that term owns, numbered in the brief.
 +// The scale stage's `type`, `shape` and `layout` are defensive: ggml_scale makes a fresh contiguous f32 tensor of
 +// its source's shape, so no product-built graph reaches them; no case for them here, by the brief.
++// Round 1 adds the attention-post site: the four-node form with the SCALE's result read twice (8 sites of the
++// served trace). DESIGN 1.8.6-C2's dispatch passes `out = nodes[tail.i_scale]` to the fused launch, so the fused
++// store writes exactly the buffer the second consumer reads and the tail is taken; the rule has no
++// `scale-shared` refusal, and the `uses` term of the add2 stage does not apply where there is no add2. The case
++// pins that decision: expected form SCALE, silent, with the SCALE's use count 2 asserted in the same condition.
 +//
 +// T2-S: the dispatch's and the kernel's text only, from GGML_OPENCL_SRC_PATH and GGML_OPENCL_CONV_CL_PATH: the
 +// rule is called once, the two DOWNGRADE format strings and the two TAKEN format strings occur once, the name's
@@ -358,6 +378,17 @@ index 0000000..f5eeb1a
 +    std::snprintf(what, sizeof what, "T2-W the fifth slot's name: expected GGML_OPENCL_FUSE_CONV_ADD, got %s",
 +                  name != nullptr ? name : "(null)");
 +    CHECK(std::strcmp(name, "GGML_OPENCL_FUSE_CONV_ADD") == 0, what);
++    // a control row, green at run A: the mode 1 is item C exactly and never the tail; the tail path is mode 2
++    // and only `tail` is 2 (the table above). The stub reads "1" as 1 and the tail as 0, so it tells them apart.
++    {
++        bool unknown = false;
++        const int w1 = ggml_cl_conv_add_wanted(
++            ggml_inkling_switch_value(GGML_INKLING_SWITCH_FUSE_CONV_ADD, "1", &unknown));
++        char what[256];
++        std::snprintf(what, sizeof what,
++                      "T2-W control mode 1: expected wanted 1 (item C exactly, never the tail), got %d", w1);
++        CHECK(w1 == 1 && !unknown, what);
++    }
 +}
 +
 +// ---------------------------------------------------------------- T2-G: the tail rule
@@ -430,6 +461,7 @@ index 0000000..f5eeb1a
 +    enum ggml_op       node3;      // the op the graph must have at nodes[i+3]
 +    enum ggml_op       node4;      // the op it must have at nodes[i+4]; GGML_OP_NONE: not used
 +    bool               base_refuse;// C's match must refuse (a two-stream graph)
++    int                scale_uses = 0; // the SCALE's use count to assert too; 0: not asserted
 +};
 +
 +static bool text_eq(const char * a, const char * b) {
@@ -467,8 +499,11 @@ index 0000000..f5eeb1a
 +    if (ok) {
 +        base = ggml_cl_conv_add_match(c.gf, i);
 +        p    = ggml_cl_conv_tail_match(c.gf, &base);
-+        ok   = base.verdict == (e.base_refuse ? GGML_CL_CONV_ADD_REFUSE : GGML_CL_CONV_ADD_FUSE) &&
-+               plan_eq(p, e, i);
++        ok   = base.verdict == (e.base_refuse ? GGML_CL_CONV_ADD_REFUSE : GGML_CL_CONV_ADD_FUSE);
++        if (ok && e.scale_uses > 0) {
++            ok = ggml_node_get_use_count(c.gf, i + 3) == e.scale_uses;   // the case's premise
++        }
++        ok = ok && plan_eq(p, e, i);
 +    }
 +    char got[256], want[256];
 +    describe(p, got, sizeof got);
@@ -476,8 +511,9 @@ index 0000000..f5eeb1a
 +                  e.form, e.i_scale < 0 ? -1 : i + e.i_scale, e.i_add2 < 0 ? -1 : i + e.i_add2,
 +                  e.stream != nullptr ? "<ptr>" : "null",
 +                  e.stage != nullptr ? e.stage : "null", e.reason != nullptr ? e.reason : "null");
-+    std::snprintf(what, sizeof what, "%s: expected %s base=%s, got %s base=%s%s", label, want,
-+                  e.base_refuse ? "REFUSE" : "FUSE", got, base.verdict == GGML_CL_CONV_ADD_REFUSE ? "REFUSE" :
++    std::snprintf(what, sizeof what, "%s: expected %s base=%s%s, got %s base=%s%s", label, want,
++                  e.base_refuse ? "REFUSE" : "FUSE", e.scale_uses > 0 ? " scale-uses asserted" : "", got,
++                  base.verdict == GGML_CL_CONV_ADD_REFUSE ? "REFUSE" :
 +                  base.verdict == GGML_CL_CONV_ADD_FUSE ? "FUSE" : "NONE",
 +                  order ? "" : " (the graph does not have the node order the case assumes)");
 +    CHECK(ok, what);
@@ -692,10 +728,27 @@ index 0000000..f5eeb1a
 +        c.st = ggml_new_tensor_2d(c.ctx, GGML_TYPE_F32, C, T);
 +        finish(c, ggml_add(c.ctx, c.res, ggml_sqr(c.ctx, c.st)));
 +        const expect_tail e = { GGML_CL_CONV_TAIL_SCALE, 3, -1, nullptr, nullptr, nullptr,
-+                                GGML_OP_SCALE, GGML_OP_UNARY, false };
++                                GGML_OP_SCALE, GGML_OP_SQR, false };
 +        check_tail("T2-G add2-not-adjacent C=2304 T=1024 S=1 (a square between)", c, e);
 +        ggml_free(c.ctx);
 +    }
++}
++
++// the attention-post site: the four-node form with the SCALE's result read twice
++static void test_tail_scale_shared() {
++    // 8 sites of the served trace read the SCALE's result twice (the reshape into the depth mix and a second
++    // consumer). DESIGN 1.8.6-C2's dispatch passes `out = nodes[tail.i_scale]` to the fused launch, so the fused
++    // store writes exactly the buffer the second consumer reads and the tail is taken; the rule's `uses` term
++    // belongs to the add2 stage, which does not exist here. The case pins that: form SCALE, silent, with the
++    // SCALE's use count 2 asserted in the same condition.
++    tail_chain c;
++    build_base(c, 2304, 1024, 1, 4);
++    finish(c, form4_out(c, 2304, 1024, 1));
++    ggml_build_forward_expand(c.gf, ggml_sqr(c.ctx, c.res));
++    const expect_tail e = { GGML_CL_CONV_TAIL_SCALE, 3, -1, nullptr, nullptr, nullptr,
++                            GGML_OP_SCALE, GGML_OP_RESHAPE, false, 2 };
++    check_tail("T2-G scale-shared C=2304 T=1024 S=1 (the SCALE's result read twice, form 4)", c, e);
++    ggml_free(c.ctx);
 +}
 +
 +// ---------------------------------------------------------------- T2-S: the dispatch's and the kernel's text
@@ -784,6 +837,7 @@ index 0000000..f5eeb1a
 +    test_tail_production();
 +    test_tail_two_streams();
 +    test_tail_variants();
++    test_tail_scale_shared();
 +#ifdef GGML_OPENCL_SRC_PATH
 +#ifdef GGML_OPENCL_CONV_CL_PATH
 +    test_dispatch_text(GGML_OPENCL_SRC_PATH, GGML_OPENCL_CONV_CL_PATH);
