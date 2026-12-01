@@ -63,6 +63,9 @@ FACT_NEEDLES = (
     "backend_ctx->kernel_sigmoid_mul_f32",
     "backend_ctx->kernel_ssm_conv_add_f32_f32",
     "backend_ctx->kernel_ssm_conv_add_f32_f32_4",
+    # 0292: the conv tail's two kernels (0283), the fact of the tail's two entries
+    "backend_ctx->kernel_ssm_conv_tail_f32_f32",
+    "backend_ctx->kernel_ssm_conv_tail_f32_f32_4",
     "backend_ctx->gpu_family",
     "GGML_OPENCL_USE_ADRENO_KERNELS",
 )
