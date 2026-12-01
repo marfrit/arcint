@@ -247,7 +247,7 @@ one form (without the stream's add, then without the scale) after a `DOWNGRADE` 
     draft-verify step 0.528 ms to 0.282 ms (-0.246 ms); item C and the tail together against unset -10.96 ms a chunk;
   - served, untraced, 6 alternating pairs: the 1,024-token prompt pass 815.7 ms to 808.9 ms (-6.8 ms, outside the
     spread); the verify step -0.36 ms, inside the spread (no claim).
-  The switch stays opt-in in this entry; its default is decided by its own KL row.
+  This entry left the switch opt-in; the entry below makes `tail` the default.
 
 **The conv tail is the default** (`GGML_OPENCL_FUSE_CONV_ADD`, unset now `tail`; patch 0288). With nothing set, the
 OpenCL backend runs the conv + residual add fusion and the conv tail, both entries above. `1`, `on`, `true`, `yes`
@@ -258,7 +258,14 @@ two fused programs, and only the shape item C's rule accepts is fused (in this t
 convolution); elsewhere the graph runs as before, the Qwen gated-delta-net models without a line, an architecture
 whose convolution is followed by a reshape or by a bias add after item C's `DOWNGRADE ... op=SSM_CONV_ADD
 path=chain` line once a reason. KL against the CPU reference, the switch unset against `0`, one card, one window
-(`measured-here`, <card and cap>): <KL row: 2k a / b nats, top-1 c %; 32k ...>.
+(`measured-here`, the Arc Pro B60 capped at 200 W, Inkling 2 Mini IQ4_NL on the unit's line, the build of
+0282/0283 with the switch set to `tail`, which is what unset reads now): 2k 0.008307 nats, top-1 96.676 %; 32k
+0.015284 nats, top-1 96.686 %; `0` gave exactly the same numbers, and `tail` equalled `1` on every chunk. The
+start-up cost of the default, `tail` against `0`, one cold driver cache and one start an arm (`measured-here`):
+Qwen3.8-27B on the Arc Pro B60, its program phase 25.00 s against 29.56 s, the memory after load equal (23,261
+MiB), no `DOWNGRADE` line; Qwen3.8-Flash-Next on the Arc Pro B70 capped at 275 W, its program phase 19.85 s
+against 19.65 s, 42 MiB less memory after load, no line for the fusion. One start an arm: the time to listening
+moved with the page cache's order, not with the switch.
 
 ## 1.8.4 — 2026-11-29
 

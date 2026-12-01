@@ -14676,11 +14676,11 @@ The Fusionator trace names the two forms `ssm_conv_add_scale` and `ssm_conv_add_
 
 **Tests** (0282, fixed before this patch; `measured-here`, the recipe host): the rule cell 64 of 64; 0262's cell
 green with its re-cut reader check; the declared fusions; each refusal term's mutation red on its own row; the red
-kernel builds compile clean. **Card evidence owed:** the twins on the B60 and the B70 with the switch unset, `1` and
-`tail`; the red builds (`-DSSM_CONV_TAIL_RED=1` the four-node store, `=2` the five-node store,
-`-DSSM_CONV_ADD_RED=3` the first stage, `-DSSM_CONV_TAIL_BREAK=1` the `not-built` path); a case whose SCALE is read
-twice; and the served graph: the lines with their `inplace` values, the trace's device time against item C, served
-pairs, and the greedy tokens against item C.
+kernel builds compile clean. **On the card** (`measured-here`; Arc Pro B60 capped at 200 W, Arc Pro B70 capped at 275 W): the twins
+bit-equal on both cards with the switch unset, `1` and `tail`, including a case whose SCALE is read twice; every red build
+red; the served graph's tail lines with their `inplace` values; the generated ids identical for unset, `1` and `tail`;
+launches a graph `tail` = `1` minus 264; the trace's device time of the affected nodes -4.36 ms a 1,024-row chunk
+against item C (the CHANGELOG has the full rows).
 
 ## 0288-opencl-conv-tail-default.patch
 
@@ -14703,6 +14703,8 @@ convolutions a graph, as `1` and `tail` did.
 are no value now expect 2: before the change exactly those seven were red), 0260's unset row (now 2), a text check
 that only mode 2 builds and takes the tail (two conditions in the dispatch), and arcint's
 `tests/python/test_conv_add_default_text.py` (the WARN's unset text, the switches row). Each red-first row was red
-on the product before the change and is red again under its mutation (unset read as 0; an on word read as 2). **Card
-evidence owed before the push:** the KL row of the default (unset against `0` at 2k and 32k) and the twins with the
-switch unset showing the tail's TAKEN lines.
+on the product before the change and is red again under its mutation (unset read as 0; an on word read as 2). **On the
+card** (`measured-here`, Arc Pro B60 capped at 200 W, the build of 0282/0283 with the switch at `tail`, the value unset
+reads now): the KL row against the CPU references, 2k 0.008307 nats / top-1 96.676 % and 32k 0.015284 / 96.686 %, the
+same as `0` and equal to `1` on every chunk; the tail's TAKEN lines in every `tail` arm; the start-up cost on the
+CHANGELOG's two models within one start's noise.
