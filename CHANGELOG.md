@@ -274,16 +274,17 @@ MiB), no `DOWNGRADE` line; Qwen3.8-Flash-Next on the Arc Pro B70 capped at 275 W
 against 19.65 s, 42 MiB less memory after load, no line for the fusion. One start an arm: the time to listening
 moved with the page cache's order, not with the switch.
 
-**The trace's fusion catalogue** (with `GGML_OPENCL_FUSIONATOR_TRACE` only; patches 0289-0291). A trace now says which
+**The trace's fusion catalogue** (with `GGML_OPENCL_FUSIONATOR_TRACE` only; patches 0289-0292). A trace now says which
 fusions the OpenCL backend can make and the state of each in the run, not only the ones that fired: its header carries
-`fusion_catalogue` (fusionator-trace 1.1), the node loop's 19 fusions in loop order, each with the op chains its groups
+`fusion_catalogue` (fusionator-trace 1.1), the node loop's 21 fusions in loop order, each with the op chains its groups
 carry, its state (`on`, `off`, or `downgraded` when the settings ask for it and the process cannot make it), the reason
 where there is one, and the switch that owns it. The state is read once a process, at the first graph, from the same
 fields, switch texts and built kernels the loop's gates read: `GGML_OPENCL_DISABLE_FUSION` turns every fusion off; then
 a fusion's own switch; then a kernel, device family or build the process lacks makes it `downgraded`, its reason a
 `DOWNGRADE` key and, where the backend already logs one for that condition, that key. On an Intel build with no switch
-set, 16 are on, `rms_norm_mul_rope` and `ssm_conv_add` are off (opt-in) and `mul_mat_glu` is downgraded (its kernels
-are built for Adreno only). A header with a catalogue says `"1.1"`; without one it is the 1.0 header, byte for byte.
+set (the conv tail the default since 0288), 19 of the 21 are on, `rms_norm_mul_rope` is off (opt-in) and `mul_mat_glu`
+is downgraded (its kernels are built for Adreno only). A header with a catalogue says `"1.1"`; without one it is the
+1.0 header, byte for byte.
 With the knob unset nothing is declared and nothing prints. Why: the Fusionator's analyzer ranked the series' own
 opt-in conv + add fusion (0262) first as new work, because a fusion that did not fire left no mark in the trace.
 
@@ -294,6 +295,15 @@ opt-in conv + add fusion (0262) first as new work, because a fusion that did not
 - Shown so far (`measured-here`, the recipe host, no card): the package's 75 tests pass; the rule 235 of 235; the
   written header validates with the 1.0 reader (rc 0, its version warning on top, as a 1.0 reader of a 1.1 file
   must); each of the six red arms is red on the rows it names.
+- The conv tail in the catalogue (0292; `code`, `measured-here` on the recipe host, no card): the tail's two fusions
+  are declared after `ssm_conv_add`, `ssm_conv_add_scale` (`[SSM_CONV, ADD, SCALE]`) and `ssm_conv_add_scale_add`
+  (`[SSM_CONV, ADD, SCALE, ADD]`), and the switch is read as its mode: unset and `tail` the three on; `1`
+  `ssm_conv_add` on and the tail's two off (`GGML_OPENCL_FUSE_CONV_ADD=1 is item C alone: the tail not active`); `0`
+  the three off (`switched off by GGML_OPENCL_FUSE_CONV_ADD=0`). A conv program that did not build makes them
+  `downgraded` with the key the backend prints: item C's, the three (`op=SSM_CONV_ADD path=chain reason=not-built`;
+  the dispatch reaches the tail only through item C's gate); the tail's alone, its two (`op=SSM_CONV_ADD_SCALE
+  path=conv-add reason=not-built`). The rule 285 of 285 (57 red under the 19-entry rule), the source cells 6 of 6, the
+  package's 76 tests; the red arms 21, 22 and 23 on their rows.
 - Not yet run: the card (a served Inkling 2 Mini trace with the default switches, with item C on, with a conv + add
   program that did not build, and with every fusion disabled; and the knob unset against the build without the
   catalogue).

@@ -1,11 +1,14 @@
 diff --git a/ggml/src/ggml-opencl/ggml-opencl-fusions.h b/ggml/src/ggml-opencl/ggml-opencl-fusions.h
-index d60f74a..d6e8fa1 100644
+index d60f74a..108d54c 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl-fusions.h
 +++ b/ggml/src/ggml-opencl/ggml-opencl-fusions.h
-@@ -5,11 +5,13 @@
+@@ -4,12 +4,15 @@
+ // facts the loop's gates read, filled by ggml-opencl.cpp.
  // 0286: the table and the state rule. GGML_OPENCL_DISABLE_FUSION first (off, every fusion); then the fusion's own
  // switch (off); then a kernel, a device family or a build this process lacks (downgraded, the reason in the
- // DOWNGRADE key grammar); else on. Red arms (GGML_FTRACE_RED, never defined by a product build): 18, 19.
+-// DOWNGRADE key grammar); else on. Red arms (GGML_FTRACE_RED, never defined by a product build): 18, 19.
++// DOWNGRADE key grammar); else on. Red arms (GGML_FTRACE_RED, never defined by a product build): 18, 19; 21, 22,
++// 23 (0292).
 +// 0292: the conv tail (0283) is two more fusions of the node loop, and GGML_OPENCL_FUSE_CONV_ADD is a mode (0 off,
 +// 1 item C alone, 2 item C and the tail; unset 2 since 0288): 21 entries, the mode and the tail's kernels as facts.
  #include "ggml-ftrace.h"
@@ -17,7 +20,7 @@ index d60f74a..d6e8fa1 100644
  
  struct ggml_cl_fusion_desc {
      const char * name;
-@@ -22,12 +24,14 @@ struct ggml_cl_fusion_facts {
+@@ -22,12 +25,14 @@ struct ggml_cl_fusion_facts {
      bool         adreno_build;            // GGML_OPENCL_USE_ADRENO_KERNELS defined
      bool         family_ok;               // gpu_family INTEL or ADRENO
      bool         fuse_ngpt, fuse_cpy_run, fuse_moe_bias_glu, fuse_moe_bias_combine, fuse_moe_combine;
@@ -33,6 +36,82 @@ index d60f74a..d6e8fa1 100644
  };
  
  struct ggml_cl_fusion_verdict {
+@@ -35,7 +40,7 @@ struct ggml_cl_fusion_verdict {
+     const char * reason;   // NULL for ON and for -1
+ };
+ 
+-// the node loop's 19 fusions in loop order, one entry a line: the name its groups carry, its chains, its switch
++// the node loop's 21 fusions in loop order, one entry a line: the name its groups carry, its chains, its switch
+ static const ggml_cl_fusion_desc ggml_cl_fusion_descs[GGML_CL_FUSION_COUNT] = {
+     { "ngpt", "[[\"RMS_NORM\",\"SCALE\",\"SUB\",\"MUL\",\"ADD\",\"RMS_NORM\",\"SCALE\"]]", "GGML_OPENCL_FUSE_NGPT (default on; 0 turns it off)" },
+     { "scale_act", "[[\"SCALE\",\"SILU\"],[\"SCALE\",\"SIGMOID\",\"SCALE\"],[\"SCALE\",\"SIGMOID\"]]", "GGML_OPENCL_FUSE_SCALE_ACT (default on; 0 turns it off)" },
+@@ -52,7 +57,9 @@ static const ggml_cl_fusion_desc ggml_cl_fusion_descs[GGML_CL_FUSION_COUNT] = {
+     { "rms_norm_mul", "[[\"RMS_NORM\",\"MUL\"]]", "GGML_OPENCL_DISABLE_FUSION (set: every fusion off)" },
+     { "gdn_cpy", "[[\"GATED_DELTA_NET\",\"CPY\"]]", "GGML_OPENCL_FUSE_0050 bit 1 (default 3: on)" },
+     { "sigmoid_mul", "[[\"SIGMOID\",\"MUL\"]]", "GGML_OPENCL_FUSE_0049 bit 4 (default 7: on)" },
+-    { "ssm_conv_add", "[[\"SSM_CONV\",\"ADD\"]]", "GGML_OPENCL_FUSE_CONV_ADD (default off; 1 turns it on)" },
++    { "ssm_conv_add", "[[\"SSM_CONV\",\"ADD\"]]", "GGML_OPENCL_FUSE_CONV_ADD (default tail: on; 1, on, true, yes: on, item C alone; 0, off, false, no: off)" },
++    { "ssm_conv_add_scale", "[[\"SSM_CONV\",\"ADD\",\"SCALE\"]]", "GGML_OPENCL_FUSE_CONV_ADD (default tail: on; 1, on, true, yes: off, item C alone; 0, off, false, no: off)" },
++    { "ssm_conv_add_scale_add", "[[\"SSM_CONV\",\"ADD\",\"SCALE\",\"ADD\"]]", "GGML_OPENCL_FUSE_CONV_ADD (default tail: on; 1, on, true, yes: off, item C alone; 0, off, false, no: off)" },
+     { "ssm_conv_silu", "[[\"SSM_CONV\",\"SILU\"]]", "GGML_OPENCL_FUSE_0049 bit 2 (default 7: on)" },
+     { "rms_norm_scale", "[[\"RMS_NORM\",\"SCALE\"]]", "GGML_OPENCL_FUSE_0049 bit 1 (default 7: on)" },
+     { "mul_mat_glu", "[[\"MUL_MAT\",\"MUL_MAT\",\"REGLU\"],[\"MUL_MAT\",\"MUL_MAT\",\"GEGLU\"],[\"MUL_MAT\",\"MUL_MAT\",\"SWIGLU\"],[\"MUL_MAT\",\"MUL_MAT\",\"GEGLU_ERF\"],[\"MUL_MAT\",\"MUL_MAT\",\"GEGLU_QUICK\"],[\"MUL_MAT\",\"MUL_MAT\",\"SWIGLU_CLAMP\"],[\"MUL_MAT\",\"MUL_MAT\",\"SITU\"]]", "GGML_OPENCL_FUSE_MM_GLU (default on; 0 turns it off; Adreno builds only)" },
+@@ -126,17 +133,37 @@ static inline ggml_cl_fusion_verdict ggml_cl_fusion_state(int id, const ggml_cl_
+             off  = (f->fuse_0049 & 4) ? nullptr : "GGML_OPENCL_FUSE_0049 bit 4 clear";
+             down = f->k_sigmoid_mul ? nullptr : "path=fallback reason=not-built what=sigmoid_mul";
+             break;
+-        case 15:  // ssm_conv_add: patch 0262's own key for its kernels not built
+-            off  = f->fuse_conv_add ? nullptr : "opt-in: GGML_OPENCL_FUSE_CONV_ADD=1 turns it on";
++        case 15:  // ssm_conv_add: on in the modes 1 and 2; patch 0262's own key for its kernels not built
++#if !(defined(GGML_FTRACE_RED) && GGML_FTRACE_RED == 23)
++            off  = f->fuse_conv_add == 0 ? "switched off by GGML_OPENCL_FUSE_CONV_ADD=0" : nullptr;
++#endif
+             down = f->k_ssm_conv_add ? nullptr : "op=SSM_CONV_ADD path=chain reason=not-built";
+             break;
+-        case 16:  // ssm_conv_silu
++        case 16:  // ssm_conv_add_scale, 0283's four-node form
++        case 17:  // ssm_conv_add_scale_add, 0283's five-node form: the mode 2 only. Item C's kernels are read before
++                  // the tail's: the dispatch reaches the tail only through item C's gate, which prints 0262's key
++            if (f->fuse_conv_add == 0) {
++                off = "switched off by GGML_OPENCL_FUSE_CONV_ADD=0";
++            } else if (f->fuse_conv_add == 1) {
++#if !(defined(GGML_FTRACE_RED) && GGML_FTRACE_RED == 21)
++                off = "GGML_OPENCL_FUSE_CONV_ADD=1 is item C alone: the tail not active";
++#endif
++            }
++#if defined(GGML_FTRACE_RED) && GGML_FTRACE_RED == 22
++            down = !f->k_ssm_conv_tail ? "op=SSM_CONV_ADD_SCALE path=conv-add reason=not-built" :   // arm 22: the tail's kernels first
++                   !f->k_ssm_conv_add  ? "op=SSM_CONV_ADD path=chain reason=not-built" : nullptr;
++#else
++            down = !f->k_ssm_conv_add  ? "op=SSM_CONV_ADD path=chain reason=not-built" :
++                   !f->k_ssm_conv_tail ? "op=SSM_CONV_ADD_SCALE path=conv-add reason=not-built" : nullptr;
++#endif
++            break;
++        case 18:  // ssm_conv_silu
+             off  = (f->fuse_0049 & 2) ? nullptr : "GGML_OPENCL_FUSE_0049 bit 2 clear";
+             break;
+-        case 17:  // rms_norm_scale
++        case 19:  // rms_norm_scale
+             off  = (f->fuse_0049 & 1) ? nullptr : "GGML_OPENCL_FUSE_0049 bit 1 clear";
+             break;
+-        case 18:  // mul_mat_glu: its kernels exist in Adreno builds only
++        case 20:  // mul_mat_glu: its kernels exist in Adreno builds only
+             off  = f->fuse_mm_glu ? nullptr : "switched off by GGML_OPENCL_FUSE_MM_GLU";
+             down = f->adreno_build ? nullptr : "path=fallback reason=not-built what=mul_mat_glu";
+             break;
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 210d126..7dc5997 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -13498,6 +13498,8 @@ static ggml_cl_fusion_facts ggml_cl_fusion_facts_of(const ggml_backend_opencl_co
+     f.k_sigmoid_mul         = backend_ctx->kernel_sigmoid_mul_f32 != nullptr;
+     f.k_ssm_conv_add        = backend_ctx->kernel_ssm_conv_add_f32_f32 != nullptr &&
+                               backend_ctx->kernel_ssm_conv_add_f32_f32_4 != nullptr;
++    f.k_ssm_conv_tail       = backend_ctx->kernel_ssm_conv_tail_f32_f32 != nullptr &&
++                              backend_ctx->kernel_ssm_conv_tail_f32_f32_4 != nullptr;
+ 
+     return f;
+ }
 diff --git a/tests/test-opencl-fusions.cpp b/tests/test-opencl-fusions.cpp
 index eb1ec37..c9edac1 100644
 --- a/tests/test-opencl-fusions.cpp

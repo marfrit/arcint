@@ -14781,3 +14781,33 @@ catalogue; with it set, on a served Inkling 2 Mini request, the header's 19 with
 (`GGML_OPENCL_FUSE_CONV_ADD=1`) listing `ssm_conv_add` on with its groups `[SSM_CONV, ADD]`, a conv + add program that
 did not build listing it downgraded with 0262's key, and `GGML_OPENCL_DISABLE_FUSION=1` listing all 19 off with no
 fused group.
+
+## 0292-opencl-fusion-catalogue-conv-tail.patch
+
+**Change** (`code`; `ggml/src/ggml-opencl/ggml-opencl-fusions.h`, `ggml/src/ggml-opencl/ggml-opencl.cpp`,
+`tests/test-opencl-fusions.cpp`): the catalogue of 0291 meets the conv tail (0283) and its default (0288). The node
+loop has 21 fusions since 0283, so the table has 21: after `ssm_conv_add` the tail's `ssm_conv_add_scale`
+(`[["SSM_CONV","ADD","SCALE"]]`, the four-node form) and `ssm_conv_add_scale_add`
+(`[["SSM_CONV","ADD","SCALE","ADD"]]`, the five-node form), the names the dispatch gives their groups; each is an
+entry of its own because a catalogue entry is one `fused.name`. `GGML_OPENCL_FUSE_CONV_ADD` is a fact as its mode (0
+off, 1 item C alone, 2 item C and the tail), and the tail's two kernels are a fact beside item C's. Unset and `tail`
+(the mode 2): the three on. `1`: `ssm_conv_add` on, the tail's two off (`GGML_OPENCL_FUSE_CONV_ADD=1 is item C alone:
+the tail not active`). `0`: the three off (`switched off by GGML_OPENCL_FUSE_CONV_ADD=0`). Downgraded, with the key the
+backend prints for that condition: item C's program not built, the three (`op=SSM_CONV_ADD path=chain
+reason=not-built`; the dispatch reaches the tail only through item C's gate, which prints it); the tail's program
+alone not built, its two (`op=SSM_CONV_ADD_SCALE path=conv-add reason=not-built`). A stage the tail rule or the
+dispatch refuses at one place (`uses`, `type`, `shape`, `layout`, `act`, `alias`) is no state of the run: that site
+runs the next shorter form after its `DOWNGRADE` line, and the trace shows it as that form's group. The three entries'
+switch text names the default and the words. On an Intel build with no switch set: 19 of the 21 on,
+`rms_norm_mul_rope` off (opt-in), `mul_mat_glu` downgraded. Red arms 21 (the mode 1 read as the tail), 22 (the tail's
+kernels read before item C's) and 23 (the mode 0 not read for `ssm_conv_add`).
+
+**Tests** (`code`, `measured-here` on the recipe host): the rule test's table at 21 entries, F0 at the mode 2 with both
+conv programs built, S2 and S3 at the mode 1, S32 at the mode 0, S33-S35 at the mode 2 with a conv program not built:
+285 checks, of which 57 were red under 0291's rule with this patch's contract (the table's 16, F0's 4, the state
+rows' 37); the source cells' fact list with the tail's two kernels (red before the change, as was the table against
+the loop's 21 names). Each red arm red on its rows: 21 on 8 checks (S2, S3), 22 on 2 (S34's reasons), 23 on 2 (S32's
+`ssm_conv_add`); 18 on 41 and 19 on 18; the tail's fact line removed on one source cell. **Card evidence owed:** a
+served Inkling 2 Mini trace with the switch unset listing the three on and groups `ssm_conv_add_scale` and
+`ssm_conv_add_scale_add` with the ops above; both conv programs failing to build listing the three downgraded with
+item C's key; the tail's program alone failing listing its two downgraded with its key.
