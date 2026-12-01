@@ -31,7 +31,7 @@ invalid value of either switch prints one line a process and is ignored. Off, no
   deliberate mutant (the last pair of a group skipped) fails exactly the cases its rule predicts (49 of 66 at
   minimum 2, 13 of 36 at minimum 4); the verify-shape replays from Inkling 2 Mini's graph 8 of 8.
 - Speed, so far: op rows (one run an arm) arm / today 0.93-0.99 for IQ4_NL, 0.795-0.996 for Q8_0 down
-  (the larger the shared groups, the lower). Served Inkling 2 Mini with DSpark width 3: ONE pair, per verify step
+  (the larger the shared groups, the lower). Served Inkling 2 Mini (IQ4_NL, Q8_0 experts in layers 20-23) with DSpark width 3; its depth, KV precision and power cap are not recorded: ONE pair, per verify step
   -2.4 % and -2.6 %, no standard error yet. No speed claim is made until three or more served pairs with their
   standard error are measured; the arm stays opt-in until then.
 - Not yet measured: the KL row against the CPU base, the Arc Pro B70 (Flash-Next), micro-batch 1.
@@ -553,7 +553,7 @@ power limits (Arc Pro B60 200 W, Arc Pro B70 275 W). SE: the standard error of t
   counted ("dflash lane failures" on the decode line). `--llama-dflash-kv` sets the drafter context's K/V (f16 as
   trained, q8_0, q8_0:q4_0); `/props` `dflash.kind` names the driver (`"dflash2"` on a DFlash2 unit too). With no
   DSpark flag set, three things change all the same (the release's whole list is above): OpenCL takes any F32 ARGMAX
-  node (0240, exact: ggml's CPU tie rule; no graph arcint serves has one today, the first upstream path it moves is
+  node (0240, exact: ggml's CPU tie rule; no graph arcint serves without the DSpark flag has one today, the first upstream path it moves is
   mtmd's mimo-audio; `GGML_OPENCL_ARGMAX=0` leaves it to the CPU), `/props` carries `dflash.kind`, and the speculative
   path takes one more lock a request.
   - **`--llama-dflash-shortlist K`** (patch 0241; 0-1024, 0 off; absent: 512 for a DSpark drafter, a DFlash2 drafter

@@ -13862,7 +13862,7 @@ routing fixed over the iterations.
 **Card only** (`code`): the grouped matvec and the route kernel live in the OpenCL backend; on the CPU backend the
 cases compare the CPU with itself and are green before and after the arm. They are the card window's op rows:
 cases that ran, the TAKEN line, and the kernel mutation `KQ_IDG_RED=3` (a group of two or more pairs skips its last
-pair) where `real`, `same` and `dup` must FAIL and the all-distinct `dist` control stay OK. **Card evidence owed.**
+pair) where `real`, `same` and `dup` must FAIL and the all-distinct `dist` control stay OK. Card evidence (CHANGELOG, Arc Pro B60 at 200 W, `measured-here`): the verify cases ran 75 of 75 OK with the arm and 29 of 29 without; the mutation counts are under 0255. Owed: how the 75 and 29 divide over the 112 cases.
 
 ## 0253-opencl-kq-idg-iq4_nl-kernel.patch
 
@@ -13894,8 +13894,7 @@ build: `KQ_IDG_RED` (2 the CPU test's column mutation, 3 the card gate's skip-la
 **Compile** (`measured-here`, offline, no card): the program's text (`kq_i8_ops.inc` + `mul_mv_iq_q8_1.cl`, the
 one-column build's defines plus `-DKQ_IDG=1`) compiles for the B60's target; the kernel reads grf 128, simd 16,
 slm 1,024 (the codebook's local copy), scratch 0, no stack call, no `_1_` retry. The `KQ_IDG_RED=3` form compiles
-the same way. Nothing ran on a card: **card evidence owed** (the later window: the 112 `verify=` cases with the
-switch on and min 2 / min 4, and the mutation's FAIL / OK sets).
+the same way. This section's compile check ran on no card. Card evidence (CHANGELOG, Arc Pro B60 at 200 W, `measured-here`): the verify cases with the arm 75 of 75 OK; the MUL_MAT_ID subset of 293 cases gives the same OK / FAIL set with and without it; the verify-shape replays 8 of 8; op rows IQ4_NL arm / today 0.93-0.99. Owed: the 112 `verify=` cases counted at min 2 and min 4.
 
 **Where this differs from the reference and from stage 3c** (`code`): the reference's tiny path runs 4..8 rows
 through its prefill fp16 DPAS tile (its own decode once per block, fp16 math, float out); this arm keeps the int8
@@ -13967,8 +13966,7 @@ from the model's top-k over the expert count, and -1 is an expert cache's marker
 branch and no test for it; the behaviour is stated, not tested.
 
 **Checked** (`measured-here`, on the applied tree's build above the patches): the OpenCL backend compiles and
-links; `test-opencl-kq-i8` is green (0 FAIL lines, exit 0). **Card evidence owed** for
-everything the CPU cannot reach: the grouped launch, the route and the TAKEN lines (the later window's op rows).
+links; `test-opencl-kq-i8` is green (0 FAIL lines, exit 0). Card evidence for what the CPU cannot reach (CHANGELOG, Arc Pro B60 at 200 W, `measured-here`): the grouped launch and the route ran in the 75 of 75 OK verify cases and the 8 of 8 replays. Owed: the TAKEN lines are not recorded.
 
 ## 0255-opencl-kq-idg-q8_0.patch
 
@@ -13994,9 +13992,8 @@ falls through to today's per-pair launch, which is untouched.
 **Checked** (`measured-here`, offline, no card): the program's text (both grouped kernels) compiles for the B60's
 target and the `KQ_IDG_RED=3` form does too; both kernels read grf 128, simd 16, scratch 0, no stack call, no
 `_1_` retry (the two retried kernels of the program are the pre-existing top-k ones, as in the base text); the
-applied tree's OpenCL backend compiles and links and `test-opencl-kq-i8` is green, 0 FAIL lines, exit 0. **Card
-evidence owed**: the Q8_0 TAKEN line and the `verify=` rows at 4..8 rows with the switch on, and the mutation's
-FAIL / OK sets.
+applied tree's OpenCL backend compiles and links and `test-opencl-kq-i8` is green, 0 FAIL lines, exit 0. Card
+evidence (CHANGELOG, Arc Pro B60 at 200 W, `measured-here`): Q8_0 down op rows arm / today 0.795-0.996, the mutant's counts below. Owed: the Q8_0 TAKEN line is not recorded, nor are the counts split by type.
 
 **Card numbers the arm is expected to show** (`code`, read off this repository's own tables): the 112 cases are
 4 routings x T 2..8 x 4 projections (`tests/test-backend-ops.cpp:14298-14304`), and the largest tile a routing's
@@ -14007,7 +14004,7 @@ mutation line `if (te.z >= 2 && c == te.z - 1) continue;` (`kernels/mul_mv_iq_q8
 cases (7 row counts x 4 projections) stay OK and the 84 `real` / `same` / `dup` cases FAIL. With the default
 minimum 4 the T = 2 and T = 3 cases (32 = 4 routings x 2 row counts x 4 projections) stay on today's per-pair
 launch and are OK; of the 80 that take the arm the 20 `dist` ones (5 row counts x 4 projections) are OK: 60 FAIL /
-52 OK. Any other split is a finding, not a pass.
+52 OK. Any other split is a finding, not a pass. Measured (CHANGELOG, Arc Pro B60 at 200 W): the mutant failed 49 of 66 cases at min 2 and 13 of 36 at min 4. These are not the 84 and 60 above, and the record names neither the cases counted nor why the arm's run held 75 verify cases, not 112; the prediction is the code's count over all 112 and the two are not reconciled. Owed: the 112-case run with each case's OK / FAIL.
 
 ## 0256-opencl-kq-idg-dispatch-ignored-once.patch
 
@@ -14022,7 +14019,7 @@ afterwards and the `ggml_cl_downgrade` lines next to them are as 0254 left them.
 
 **Checked** (`measured-here`, no card): the applied tree's OpenCL backend compiles and links; `test-opencl-kq-i8`
 prints no `FAIL:` line and exits 0. The line itself needs a card (a value outside the two texts) and is owed
-there.
+there: the CHANGELOG states the one-line behaviour and records no card run of it.
 
 ## 0262-opencl-conv-add-fusion.patch
 

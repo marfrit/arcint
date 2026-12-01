@@ -519,7 +519,7 @@ On the Arc Pro B60 capped at 165 W (`measured-here`; Inkling 2 Mini IQ4_NL at q8
 `markov_w1`, K = 256, 768-token code continuations, paired against DSpark off): +16.9 % decode t/s at depth 0,
 +21.4 % at 32,768 and +13.6 % at 77,000, each more than 2 SE; the shortlist's accept 48.6 % against 55.7 % for width
 3 without it, as its probe predicts within the run's spread. The figures and the K sweep are in the CHANGELOG
-("1.8.4") and the patch README's 0241 section. Owed: the KL gate against the CPU base, width 5 against 7.
+("1.8.4"), whose release evidence is uncapped: decode +27.8 % at depth 0 and +21.7 % at 32k, prefill at 32k -5.1 %, a different set from the 165 W rows here. The figures are also in the patch README's 0241 section. Owed: the KL gate against the CPU base, width 5 against 7.
 
 ## Quantized KV (`--llama-kv K[:V]`)
 
