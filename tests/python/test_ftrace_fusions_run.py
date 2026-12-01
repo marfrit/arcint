@@ -12,7 +12,7 @@ items in the wrong order, or without the state a call carried, is a different tr
 are the ones arm W of test_ftrace_writer_run.py expects, with this arm's step and position: a declared fusion
 must not move a node record by one field.
 
-The warning sequence is pinned to the line the brief fixes for each refusal, in the order of the driver's calls:
+The warning sequence is pinned to the line the rule fixes for each refusal, in the order of the driver's calls:
 the INFO line, then one WARN a rejected call - two unnamed calls, the name declared twice, chains absent, chains
 empty, a state outside the enum, a downgraded entry with no reason and with an empty one, the call with no struct,
 and the one made after the header is written. Nothing else may carry the trace's name in a run that declares a
@@ -40,7 +40,7 @@ BIN = "ARCINT_GGML_FTRACE"
 # %s is the driver's own version text (ggml_version / ggml_commit).
 CAT_HEADER = r"""{"record":"header","schema":"fusionator-trace","version":"1.1","producer":{"name":"ggml","version":"%s","backend":"none","adapter":"ggml-ftrace 1 (structure-only)"},"device":{"name":"none (structure-only)","bandwidth_gbs":{"value":1,"method":"not measured: a structure-only trace has no device; placeholder 1"},"launch_cost_us":{"value":0,"method":"not measured: a structure-only trace has no device"}},"run":{"model":"tiny test graph","n_ctx":256,"kv_dtype":"f16:f16","warm":false,"steps":1,"skip":0,"depth_tokens":100},"fusion_catalogue":[{"name":"rms_norm_mul","chains":[["RMS_NORM","MUL"]],"state":"on","switch":"GGML_OPENCL_DISABLE_FUSION (set: every fusion off)"},{"name":"ssm_conv_add","chains":[["SSM_CONV","ADD"]],"state":"off","reason":"opt-in: GGML_OPENCL_FUSE_CONV_ADD=1 turns it on","switch":"GGML_OPENCL_FUSE_CONV_ADD (default off; 1 turns it on)"},{"name":"ngpt","chains":[["RMS_NORM","SCALE","SUB","MUL","ADD","RMS_NORM","SCALE"]],"state":"downgraded","reason":"path=fallback reason=not-built what=ngpt_slerp"}]}"""
 
-# the six refusals, as the brief fixes their texts (WARN, each call once, no other line)
+# the six refusals, as the rule fixes their texts (WARN, each call once, no other line)
 A1 = "ggml_ftrace: a fusion without a name is not declared"
 A2 = 'ggml_ftrace: fusion "%s" not declared: the header is already written'
 A3 = 'ggml_ftrace: fusion "%s" not declared: the name is already declared'

@@ -13,7 +13,7 @@ the wiring. So these are text checks beside them.
   * the pure header is included once (test_include);
   * the writer's entry point is declared once, defined once, called once (test_add_fusion_sites).
 
-What text cannot show is that the states are right on a card: those are the card rows CF1-CF4, the coordinator's.
+What text cannot show is that the states are right on a card: the card rows CF1-CF4 show that.
 
 Run: LLAMA_SRC=<the applied llama tree> python3 -I -B tests/python/test_ftrace_fusions_sites.py
 A tree that is not named is a failure, never a skip. Red until the catalogue is written (0286).

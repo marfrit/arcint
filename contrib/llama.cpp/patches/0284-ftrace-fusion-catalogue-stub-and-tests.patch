@@ -206,7 +206,7 @@ index a6e0422..b53e9ce 100644
      test_setter();
 diff --git a/tests/test-opencl-fusions.cpp b/tests/test-opencl-fusions.cpp
 new file mode 100644
-index 0000000..83a0adf
+index 0000000..eb1ec37
 --- /dev/null
 +++ b/tests/test-opencl-fusions.cpp
 @@ -0,0 +1,600 @@
@@ -227,8 +227,8 @@ index 0000000..83a0adf
 +// the table's 57, f0's 6, the state rows' 100 and the range's 2. The rows whose expectation is ON with no reason
 +// (S2, S11, S23, S29) pass, and the others checks pass: they compare two calls of the same stub.
 +//
-+// The summary line is "opencl fusions rules: 235 checks, 165 failed" at the stub. Changing a check here is a
-+// question to the coordinator, not a fix.
++// The summary line is "opencl fusions rules: 235 checks, 165 failed" at the stub. The checks are the rule: an
++// implementation changes until they pass, a check does not.
 +#include "ggml-opencl-fusions.h"
 +
 +#include <cstdio>
