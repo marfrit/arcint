@@ -14812,3 +14812,79 @@ the loop's 21 names). Each red arm red on its rows: 21 on 8 checks (S2, S3), 22 
 and 176 groups each of `ssm_conv_add_scale` and `ssm_conv_add_scale_add`; `1` lists the tail's two off with item C's
 reason, `0` the three off; both conv programs failing to build list the three downgraded with item C's key, the tail's
 program alone its two with its key. The Fusionator analyzer finds the catalogue matched and ranks no tail chain as new.
+
+## 0293-dyn-conv-op-tests.patch
+
+The tests for the dynamic-tap convolution as one op (0294), written before it and fixed since (`code`,
+`measured-here` on the recipe host), with what they need to compile: `GGML_OP_DYN_CONV` appended after
+`GGML_OP_LOOP_CONTROL` with its constructor (the op's definition), the sixth slot of patch 0274's text rule
+(`GGML_OPENCL_DYN_CONV`, unset off), the capability's name (`GGML_DYN_CONV_CAPABILITY_PROC`), the CPU dispatch, and
+stubs for the rule, the switch's reading and the CPU reference.
+
+- `tests/test-dyn-conv.cpp`, 71 checks, device-free. The rule (19): the six row counts the served graph ran, built
+  with the model's own constructors, each first asserting the served trace's shapes and strides; three rows
+  accepted by design (two sequences, n_conv 3, a row step between the tap columns); one row a refusal term. The
+  switch through the helper (20). The model's, the backend's and the kernel's text, and `ssm_conv.cl` byte for byte
+  (28). Controls (4).
+- `tests/test-backend-ops.cpp`, `DYN_CONV_TWIN`: 9 cases and 2 perf cases, the op against the chain the model emits
+  over the same leaves (taps that nearly cancel the conv's sum, so a regrouped sum shows), half against half: bit
+  for bit on a GPU, within 1e-12 of the chain's square sum on the CPU.
+- `tests/test-llama-archs.cpp --dyn-conv-cell` and arcint's `tests/python/test_dyn_conv_cell.py`: the model's reader
+  site, one process a text, on the tiny `inkling2_loop` model: the chain node for node on a CPU layer, and exactly
+  the model's line or the helper's one WARN.
+- arcint's op map gains `DYN_CONV`; the conv default's text cell and the GDN replay cell follow the sixth slot and the
+  appended op.
+
+Against the stubs 51 of the 71 checks, the 9 twin cases and 4 of the 7 site cases were red.
+
+## 0294-dyn-conv-op.patch
+
+Inkling 2 Mini's `convolve` gives the K and V convolutions of its eight full-attention layers input-dependent taps:
+per lag, a copy of the conv input's window, its product with the head's tap, an add; then the add of the
+convolution's input and the scale (`1/3` here). That is 16 sites and 224 launches a graph that item C (0262) cannot
+fuse: the node after the conv is a view, and the taps' product comes after the conv in node order (`code`; the
+served graph's trace, `measured-here`). This patch makes each site one op, `GGML_OP_DYN_CONV`, emitted by the model.
+Expected (`arith` over the trace's device times): about 5.4 ms a 1,024-row prompt chunk, 0.41 ms a verify step, 0.40
+ms a decode step, 224 launches a graph.
+
+**The model** (`code`): `convolve` takes the layer index. At a site with taps, with the switch on, the layer's device
+must declare the op through its registry (the loop control's guard), then the shared rule must take the shapes;
+then the op replaces the conv and the chain. The CONCAT that builds the conv's input and the state store are
+unchanged. Otherwise the chain, node for node, after `DOWNGRADE src=llama op=DYN_CONV path=chain
+reason=<layer-backend device=<name|none>|missing|type|shape|layout>`, WARN, once a key a process.
+
+**The rule** (`ggml_dyn_conv_refuse`, pure, shared by the model and the backend; first hit wins): a missing input;
+an input not f32; then shape: a fourth dimension, a weight of other channels, taps not a multiple of n_conv, heads
+that do not divide the channels, a token count other than the taps' columns; then layout: the input or the weight
+not contiguous, the taps' rows not contiguous. Any n_conv and any number of sequences.
+
+**The backend** (`code`): the OpenCL registry declares the op. `supports_op` refuses, each with `DOWNGRADE
+src=opencl op=DYN_CONV path=cpu reason=<r>` once a key, then the CPU reference serves the node: `switch-off`,
+`not-intel`, the rule's reason, `n-conv` (the kernel takes n_conv 4), `dst-layout`, `not-built`. The kernel
+(`kernels/dyn_conv.cl`, its own program, built on first use) runs on the conv kernel's map: a channel, a token, a
+sequence.
+
+**Bit-exact by construction** (`code`; the offline compile, `measured-here`). The chain rounds to f32 after every
+node: the conv's sum, each lag's product, each add, the add of the token's own input, the scale. The kernel does
+the same operations in that order: the conv's dot exactly as `ssm_conv.cl` forms it, then per lag one product and
+one add, then the residual add, then the scale's one `mad` with the bias as its addend (the scale and the bias
+run-time arguments, as the scale kernel takes them). Every value entering an add or the `mad` first passes an XOR
+with a kernel argument the host sets to 0, so the program's relaxed-math options can neither contract a product
+into an add nor regroup the sums. The head index comes from an integer `mul_hi`, not a division, which the device
+would emulate with float operations. The offline compile for both Arc Pro targets (B60, B70): no spill, no retry, no
+call; after the conv's dot exactly four products, five adds and one `mad`, each add and the `mad` reading XORed
+values; the conv programs' instructions unchanged.
+
+**The switch** `GGML_OPENCL_DYN_CONV`, the sixth slot of patch 0274's text rule: `1`, `on`, `true`, `yes` (any
+letter case) on; `0`, `off`, `false`, `no` and unset off; any other text the helper's one WARN, then off. Off is the
+default; the default is decided on the card A/B. `GGML_OPENCL_DYN_CONV_OPTS` appends build options to the program
+(one WARN a process): the red cases `-DDYN_CONV_RED=1` (the stored value's last bit flipped), `=2` (the lags summed
+3, 2, 1, 0), `=3` (the next head's taps), and `-DDYN_CONV_BREAK=1` (the program does not build).
+
+**Tests** (0293, fixed before this patch; `measured-here`, the recipe host): the rule cell 71 of 71; the CPU twin 9
+of 9; the site cell 7 of 7; each of the rule's nine terms red on its own row when dropped, the switch read as on
+when unset and as off for `1` each red on its rows, the model's guard dropped red on the site cell's three on cases,
+the CPU reference reading the next head's taps red on the twin's nine cases. **Card evidence owed:** the twin on the
+B60 and the B70 with the switch unset and on, bit for bit; the three red builds and the break; the site cell on an
+OpenCL layer (the op in the graph); the served graph: no `not-adjacent` line left, the trace's launches and device
+time against the conv tail, served pairs, and greedy tokens identical to the switch off.

@@ -314,6 +314,31 @@ opt-in conv + add fusion (0262) first as new work, because a fusion that did not
   newer-minor warning. The Fusionator analyzer, run on the default switches' trace, finds the catalogue matched, the
   tail's two entries on with their groups, and ranks no tail chain as new work.
 
+**The dynamic-tap convolutions as one op, opt-in** (`GGML_OPENCL_DYN_CONV=1`, default off; patches 0293, 0294).
+Inkling 2 Mini's K and V convolutions on its eight full-attention layers carry input-dependent taps: 16 sites a
+graph, each a chain of the conv, four window copies, four products, five adds and the scale (14 launches a site, 224
+a graph), which item C cannot fuse (its `not-adjacent` refusal). With the switch on, the model emits one
+`GGML_OP_DYN_CONV` a site where the layer's backend declares the op and the shared rule takes the shapes, and the
+OpenCL backend runs it as one launch, in a program of its own (`ssm_conv.cl` and its three programs are unchanged).
+The op reads the conv's input, its weight and the taps and writes the scale's result; the residual is the conv
+input's newest column, so nothing else is read. Each step is the chain kernel's own single f32 operation, in the
+chain's order, on a value a run-time zero XOR keeps out of the compiler's regrouping: the result is the chain's, bit
+for bit, by construction. The switch reads the Inkling switches' one text rule: `1`, `on`, `true`, `yes` on; `0`,
+`off`, `false`, `no` and unset off; any other text prints one line and is off. A layer whose backend does not
+declare the op, or shapes the rule refuses, keep the chain after a `DOWNGRADE src=llama op=DYN_CONV path=chain`
+line; a node the OpenCL backend refuses runs on the CPU reference after a `DOWNGRADE src=opencl op=DYN_CONV
+path=cpu` line.
+
+- Shown so far (`measured-here`, the recipe host, no card): the rule cell 71 of 71 checks; each of the rule's nine
+  terms, the switch's two readings, the model's guard and the CPU reference red on their own rows when mutated; the
+  CPU reference against the CPU chain at every served row count 9 of 9 (a bound, not bits); the model's site cell 7
+  of 7; the offline compile for both Arc Pro targets (B60, B70) without a spill, the store exactly the chain's
+  operations, the conv programs' instructions unchanged; the package's 78 tests pass.
+- Not yet run: the card (the twin's bit comparison on both cards, the red builds, the site cell on an OpenCL layer,
+  the served graph's lines, the trace's device time and launches, the served pairs, the greedy tokens). Expected
+  from the served trace (`arith`): about 5.4 ms a 1,024-row prompt chunk, about 0.41 ms a verify step, 224 launches
+  a graph. The switch stays opt-in; its default is decided on the card A/B.
+
 ## 1.8.4 — 2026-11-29
 
 Inkling 2 Mini's own speculative drafter, DSpark, behind `--llama-dflash-gguf` (opt-in; patches 0214-0218,
