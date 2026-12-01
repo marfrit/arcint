@@ -14884,7 +14884,8 @@ default; the default is decided on the card A/B. `GGML_OPENCL_DYN_CONV_OPTS` app
 **Tests** (0293, fixed before this patch; `measured-here`, the recipe host): the rule cell 71 of 71; the CPU twin 9
 of 9; the site cell 7 of 7; each of the rule's nine terms red on its own row when dropped, the switch read as on
 when unset and as off for `1` each red on its rows, the model's guard dropped red on the site cell's three on cases,
-the CPU reference reading the next head's taps red on the twin's nine cases. **Card evidence owed:** the twin on the
-B60 and the B70 with the switch unset and on, bit for bit; the three red builds and the break; the site cell on an
-OpenCL layer (the op in the graph); the served graph: no `not-adjacent` line left, the trace's launches and device
-time against the conv tail, served pairs, and greedy tokens identical to the switch off.
+the CPU reference reading the next head's taps red on the twin's nine cases. **On the card**
+(`measured-here`, Arc Pro B60 at 200 W, the twins also on the Arc Pro B70 at 275 W): the twin bit-equal on both cards with
+the switch unset and on; the red builds red and the break refused; the site cell on an OpenCL layer with the op in the
+graph; the served graph's trace: the replaced nodes 6.274 to 0.907 ms a 1,024-row chunk and the launch check passed;
+served pairs -7.45 ms on the prompt pass; the greedy tokens identical to the switch off.

@@ -246,7 +246,7 @@ one form (without the stream's add, then without the scale) after a `DOWNGRADE` 
   this entry's two patches; Arc Pro B70 capped at 275 W for the twins):
   - the twins bit-equal against the unfused chain on both cards (every production shape, the nonzero-bias case, and a
     case where the scale's result has a second reader, as at the 8 attention-post sites); every red build red;
-  - the generated ids identical with the switch unset, `1` and `tail` (3 prompts of 128 greedy ids, each repeated in
+  - the generated ids identical with the switch unset, `1` and `tail` (3 prompts of 128 greedy ids, the first repeated in
     the process), and item C's `1` equal to the build before these patches;
   - launches a graph: `tail` = `1` minus 264 on every one of 327 matched graphs (`1` = unset minus 176);
   - the device time of the affected nodes in the Fusionator trace (6 traced requests an arm): a 1,024-row prefill
@@ -334,10 +334,15 @@ path=cpu` line.
   CPU reference against the CPU chain at every served row count 9 of 9 (a bound, not bits); the model's site cell 7
   of 7; the offline compile for both Arc Pro targets (B60, B70) without a spill, the store exactly the chain's
   operations, the conv programs' instructions unchanged; the package's 78 tests pass.
-- Not yet run: the card (the twin's bit comparison on both cards, the red builds, the site cell on an OpenCL layer,
-  the served graph's lines, the trace's device time and launches, the served pairs, the greedy tokens). Expected
-  from the served trace (`arith`): about 5.4 ms a 1,024-row prompt chunk, about 0.41 ms a verify step, 224 launches
-  a graph. The switch stays opt-in; its default is decided on the card A/B.
+- On the card (`measured-here`; Arc Pro B60 capped at 200 W, Inkling 2 Mini IQ4_NL on the unit's line, against the
+  build of the commit before these patches; the twins also on the Arc Pro B70 at 275 W): the twin bit-equal on both
+  cards with the switch unset and on, the red builds red and the break refused; the site cell on an OpenCL layer with
+  the op in the graph (4 sites a cell layer); the generated ids identical off and on (3 prompts of 128 greedy ids,
+  the first repeated in the process); the trace's device time of the nodes the op replaces, 6 traced requests an arm: a
+  1,024-row prompt chunk 6.274 ms [6.263, 6.290] off, 0.907 ms [0.906, 0.908] on (-5.37 ms; expected about -5.4), a
+  4-row verify step -0.410 ms, a 1-row step -0.400 ms, the launch check passed; served, untraced, 6 pairs: the
+  1,024-token prompt pass 809.4 ms to 802.0 ms (-7.45 ms, outside the spread), the verify step -0.47 ms inside the
+  spread (no claim). The switch stays opt-in; a default would take its own KL row and task battery.
 
 ## 1.8.4 — 2026-11-29
 
