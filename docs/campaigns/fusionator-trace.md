@@ -8,10 +8,11 @@ Arc Pro B60; the analyzer's calibration is paused (operator, 2026-12-01); per-ke
 A fusion removes launches and round trips through device memory, and what it buys depends on which nodes it removes,
 how long each of them ran on the device, and how many launches a graph loses. Before this line none of that was on
 one record: the pin's profiling build names each launch's kernel and tensor, but not the graph's edges, the phase or
-the fused groups, and it is a build of its own; and a fusion that did not fire left no mark anywhere. This campaign gives the OpenCL backend an opt-in trace: one record per executed graph node with its
-kernel, its device time from the launch's own event, its inputs by tensor id, its phase and step and its fused group,
-plus a header with the run's facts, a device probe and, since 0289-0292, the catalogue of the fusions the node loop
-can make with the state of each in the run.
+the fused groups, and it is a build of its own; and a fusion that did not fire left no mark anywhere. This campaign
+gives the OpenCL backend an opt-in trace: one record per executed graph node with its kernel, its device time from
+the launch's own event, its inputs by tensor id, its phase and step and its fused group, plus a header with the run's
+facts, a device probe and, since 0289-0292, the catalogue of the fusions the node loop can make with the state of
+each in the run.
 
 The trace is producer-neutral: a separate tool, the trace's analyzer, reads it and ranks chains of launches that
 could be one launch. The analyzer is not part of this repository. This campaign owns the producer side (the patches),
@@ -58,20 +59,21 @@ JSON lines (`code`, `ggml/src/ggml-ftrace.cpp` in the applied tree):
 | line | what it carries |
 |---|---|
 | header (once, at the first recorded graph) | `schema`, `version`; `producer` (ggml's version and commit, the backend, the adapter); `device`: its name, driver, `bandwidth_gbs` and `launch_cost_us`, each a `value` with the `method` that measured it; `run`: the model, `n_ctx`, `n_ubatch`, the KV types, the flags, `warm`, `steps`, `skip`, `depth_tokens`; from 1.1 `fusion_catalogue` |
-| node (one per executed node, in the order the graph runs them) | `phase`, `step`, `id`; `op`, `dtype`, `ne`, `nb`; `inputs` by the producing node's id (a leaf by its name and kind); `view`/`view_of`, `inplace`/`inplace_of`; `kernel` (the node's first launch), `device_us`, `launches`; `fused` (`group`, `name`, `lead`); `ggml.kernels` (launch counts by name, when a node launched more than one kernel); `ggml.skipped` with its reason |
+| node (one per executed node, in the order the graph runs them) | `phase`, `step`, `id`; `op`, `dtype`, `ne`, `nb`; `inputs` by the producing node's id (a leaf by its name and kind); `view`/`view_of`, `inplace`/`inplace_of`; `kernel` (the node's first launch), `device_us` (or `device_us: null` with `device_us_absent`: `view`, `fused-member` or `not-measured`), `launches`; `fused` (`group`, `name`, `lead`); `ggml.kernels` (launch counts by name, when a node launched more than one kernel); `ggml.skipped` with its reason |
 | the first node of each graph, in addition | `ggml.split`, `ggml.graph_nodes`, `ggml.omitted_empty`, the ubatch's `ggml.rows` and `ggml.pos0`, and the launches no node owns (`ggml.unattributed_launches`, `ggml.unattributed_device_us`) |
 
 - **Device time** (`code`, 0278) is the sum over a node's launches of each event's `END - START`. The gap between two
   launches is in no record, so a launch's host-side cost never shows in `device_us`. A fused group's launches land on
-  its lead; its members are written with `device_us: null` and the reason `fused-member`. A node whose stamps could not
-  be read is written `not-measured`, never left out, with one WARN a process per cause.
+  its lead; its members are written with `device_us: null` and `device_us_absent: "fused-member"`. A node whose stamps
+  could not be read is written with `device_us_absent: "not-measured"`, never left out, with one WARN a process per
+  cause.
 - **Phase and step** (`code`, 0277/0279): the producer names the phase (`prefill`, `decode`, `mtp`, `dspark-verify`,
   `other`), and a record's `step` is the graph index within that phase; only a phase the producer did not name falls
   back to the ubatch's rows. A graph of the same ubatch as the one before it is a split of its step.
   `GGML_OPENCL_FUSIONATOR_STEPS` (default 2) and `GGML_OPENCL_FUSIONATOR_SKIP` (default 0) choose which graphs of
   each phase are recorded.
-- **Depth.** The writer keeps one record's worth per node and nothing that would let a reader rebuild an earlier
-  graph; the CHANGELOG names this `format=v1-only`, `depth=schema`.
+- **Depth** (`code`). The writer keeps one record's worth per node and nothing that would let a reader rebuild an
+  earlier graph.
 - **The probe** (`code`, 0278): once, at the traced context's creation, a read kernel over 1024 MiB of random bytes
   with a read-back check, and 10,000 minimal launches end to end; each the median of nine, its method text written
   into the header. Its buffers (1 GiB on the device, 1 GiB of host memory) are released after it. A queue that cannot
@@ -86,7 +88,7 @@ On the card (`measured-here`):
   the answers right.
 - Knob set: every launch the independent counter saw is named in the trace, 58 kernel names, none differs,
   0 unattributed (64 prompt tokens, 16 generated, the drafter off). The probe read 445.1 GB/s (98 % of the card's
-  456 GB/s) and 2.28 us a launch; the traces of the conv-chain arms read 2.18 to 2.21 us. Two phase traces (a
+  456 GB/s) and 2.28 us a launch; the traces of the conv-chain arms read about 2.2 us. Two phase traces (a
   3,600-token prompt, 32 generated, the drafter on and off) validate with 32,147 and 31,201 records.
 - Two counts of kernel names exist and are not to be mixed: by every launch (what the launch counter counts: 58 in
   the completeness run, the trace the same 58) and by each node's first launch (50 in that run; 60 over the two
@@ -99,7 +101,7 @@ On the card (`measured-here`):
   event is created, no queue property requested, no probe run, no file opened, and the run's facts are not asked for.
 - **On** (`code`): the queue is created with profiling; every launch keeps its event; the end of each traced graph
   waits for that graph's own events, a host wait an untraced request does not pay (the backend's `graph_compute` has
-  no completion point of its own: its launches are asynchronous); one write and flush per record; the probe once.
+  no completion point of its own: its launches are asynchronous); one write a record, one flush a graph; the probe once.
   The process says so at start: `timings under this knob are not speed figures`.
 - **Not measured:** how much slower a traced request is than an untraced one. The line never reads a speed from a
   trace; served figures come from untraced pairs.
@@ -174,28 +176,24 @@ name's launch count; the default lists the 21 as above, with 176 groups each of 
 tail's two off with item C's reason and no tail group; `0` the three off; a conv + add program and a tail program made
 not to build each list their entries downgraded with exactly the key the backend printed;
 `GGML_OPENCL_DISABLE_FUSION=1` lists every entry off with no fused group; each trace validates with the 1.0 and the
-1.1 reader. The analyzer, run on the default trace, finds the catalogue matched (every entry consistent with the
-groups the trace shows, no undeclared group) and ranks no tail chain as new work.
+1.1 reader. The analyzer, run on the default trace, finds the catalogue matched, the tail's two entries on with their
+groups, and ranks no tail chain as new work.
 
-**Why the catalogue.** The analyzer's first reading of an Inkling 2 Mini trace ranked the series' own opt-in
-conv + add fusion (0262, off in that run) as new work: its first five prefill rows and first two verify rows were that
-chain, about 21 ms modelled a prefill step (`measured-here`). A fusion that did not fire left no mark in the trace,
-so nothing told the analyzer it existed.
+**Why the catalogue.** The analyzer ranked the series' own opt-in conv + add fusion (0262, off in that run) first as
+new work (`measured-here`), because a fusion that did not fire left no mark in the trace.
 
 ### How the traces priced fusion candidates
 
 A trace gives a candidate four things: the device time of each node it would remove, by phase and step; the graph's
 edges (whether an intermediate has a single consumer, and what the fused kernel would still have to read); the fused
 groups and the catalogue (what is already fused, and what could be switched on); and the card's bandwidth and launch
-cost from the probe. Two pricings were made from them (`code` for the method, `measured-here` for the inputs):
+cost from the probe. Two pricings were made from them (`measured-here` for the inputs):
 
 - **The design's arithmetic**, written into each item's design before the card: the removed nodes' device time,
   minus the bytes the fused kernel must still read at the probe's bandwidth; launches counted from the graph, apart
   from the time.
-- **The analyzer's**: a chain's *at stake* figure is the removed nodes' device time plus the removed launches times
-  the probe's launch cost, an upper bound; its *modelled saving* is the launch term plus the removed round trips' bytes
-  at the probe's bandwidth, capped at the at-stake figure. It ranks by modelled saving within a phase. It holds no
-  constant for any card: both terms come from the trace's header.
+- **The analyzer's**: it reads the trace and ranks chains of launches that could be one launch, pricing a chain by the
+  removed nodes' device time plus a launch term of about 2.2 us a removed launch; it charges no added bytes.
 
 Each built item was then measured the same way: the device time of the replaced nodes in the trace, 6 traced requests
 an arm, the mean with its range; the launches a graph compared graph by graph (on the conv tail, 327 matched graphs);
@@ -215,9 +213,7 @@ analyzer's launch term does not show in device time; an already-fused lead hides
   2026-11-29.
 - The bandwidth and launch-cost probe ships with the adapter and is measured by the backend that records the
   commands: operator, 2026-11-29.
-- The analyzer may extend a declared fused lead: a chain led by a declared fusion's kernel that is on in the run, and
-  whose following single-consumer nodes could join it, is ranked as `extends <fusion>`, a status of its own, apart
-  from new work and from a declared fusion that is off or downgraded: operator, 2026-12-01.
+- The analyzer may extend a declared fused lead, ranked as `extends <fusion>`: operator, 2026-12-01.
 - The analyzer's calibration is paused: operator, 2026-12-01.
 
 ### Open
@@ -226,22 +222,20 @@ analyzer's launch term does not show in device time; an already-fused lead hides
   extended or epilogue kernel still reads is not charged, and the launch term is charged in full on a verify step,
   where the served pairs show at most about 0.4 us a removed launch (`measured-here`, the conv-chain lessons 2 and 3).
   No bar is on the record, and none is set while it is paused.
-- **`extends <fusion>`** (decided 2026-12-01). An analyzer build that carries the rule, run on the trace with item C
-  on, finds the conv tail as three extensions of `ssm_conv_add`: 264 launches a graph removed, the count measured;
-  modelled 6.04 ms a 1,024-row chunk against 4.36 ms measured (0.72), and 0.61 ms a verify step against 0.246 ms
-  (`measured-here`, the B60 at 200 W, Inkling 2 Mini as above). The shape is now the one that was built; the figures
-  carry the two terms of the calibration above. An extension is classed for the answer-level gate, not as bit-exact,
-  because the fused kernel's own rounding is not visible in a trace (`code`, the analyzer's rule).
+- **`extends <fusion>`** (decided 2026-12-01). Before the rule, the analyzer run on the trace with item C on stopped
+  its chains at the declared fusion and modelled the conv tail as 168 launches and 1.43 ms a 1,024-row chunk, against
+  264 launches and 4.36 ms measured (the 1.43 of inkling2-conv-chain's lesson 4). After the rule, an analyzer build
+  that carries it, run on the same trace, extends `ssm_conv_add` by the tail: 264 launches, and 6.04 ms modelled
+  against 4.36 ms measured a chunk (`measured-here`, the B60 at 200 W, Inkling 2 Mini as above). The shape is now the
+  one that was built; the over-count comes from the launch term and from the fused kernel's growth, which the analyzer
+  does not charge: the two terms of the calibration above.
 - **Per-kernel device time (schema 1.2).** A node's `kernel` is its first launch, `ggml.kernels` counts launches by
   name, and `device_us` is the node's whole (`code`, 0277/0278). So for a multi-launch node the trace cannot say which
   kernel took the time, and a report that prints the node's kernel can name a cheap preparation kernel for an
   expensive node (`kernel_mul_mm_fewq_prep`, `kernel_moe_route_tiles` are the two cases on record). The proposal is a
   node field `launch_detail: [{"kernel", "launches", "device_us"}]`, written from the events the backend already keeps
   per launch, in a schema 1.2 (`inferred`: not designed in detail, not written).
-- **The analyzer's stage-1 bar** (operator, 2026-11-29): traces of two models, Inkling 2 Mini and Qwen3.8-27B, across
-  all four phases; (a) the declared fusions it finds match the switches one for one, (b) with known fusions switched
-  off it rediscovers them, (c) at least one of its new proposals built by hand and measured against its model. (a) is
-  met on the Inkling 2 Mini default trace (above); (b), (c), the 27B traces and the `mtp` phase are not on the record.
+- **The `mtp` phase**: not shown on Inkling 2 Mini (no MTP head); a trace of a model with one is owed.
 - **The B70**: no trace has run on it; the probe's figures and the completeness row would be its own.
 
 ## Where it lives
@@ -254,11 +248,11 @@ analyzer's launch term does not show in device time; an already-fused lead hides
   `ggml/src/ggml-opencl/ggml-opencl.cpp` (the hooks, the probe, the catalogue's declaration),
   `ggml/src/ggml-opencl/ggml-opencl-fusions.h` (the 21 entries and the state rule), `src/llama-context.cpp` (the run's
   facts and the ubatch).
-- In arcint: `src/exec/ftrace_phase.h` (the phase a scope's graphs are computed in); `contrib/fusionator/ggml-opmap.json`
+- In arcint (on `development`): `src/exec/ftrace_phase.h` (the phase a scope's graphs are computed in); `contrib/fusionator/ggml-opmap.json`
   (the reviewed op map: every op name the applied tree can print, with its class, for the analyzer);
   `tools/ftrace_launch_compare.py`.
 - Tests: in the applied tree `tests/test-ggml-ftrace.cpp` (`ftrace-rules`) and `tests/test-opencl-fusions.cpp`
-  (`ftrace-fusions-rules`); in arcint `tests/ftrace/cl_launch_count.c` (the independent launch counter),
+  (`ftrace-fusions-rules`); in arcint (on `development`) `tests/ftrace/cl_launch_count.c` (the independent launch counter),
   `tests/python/test_ftrace_writer_run.py`, `test_ftrace_export_run.py`, `test_ftrace_sites.py`,
   `test_ftrace_launch_compare.py`, `test_ftrace_fusions_run.py`, `test_ftrace_fusions_sites.py`,
   `test_ftrace_fusions_validate.py`, `test_fusionator_opmap.py`.
