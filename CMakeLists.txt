@@ -1121,6 +1121,29 @@ if(ARCINT_TESTS)
              COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1" "${Python3_EXECUTABLE}"
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_ftrace_launch_compare.py")
     set_tests_properties(ftrace-launch-compare PROPERTIES LABELS unit)
+    # patch 0284 (the trace's fusion catalogue): the OpenCL backend's 19 declared fusions and their state rule, the
+    # writer's catalogue in a 1.1 header, the declaration's sites, and the reviewed op map; red until the
+    # implementation (0285, 0286) and the op map's commit. The run with the two validators
+    # (tests/python/test_ftrace_fusions_validate.py) is a dev gate run by command, not a ctest.
+    add_executable(arcint-opencl-fusions "${ARCINT_LLAMA_DIR}/tests/test-opencl-fusions.cpp")
+    target_link_libraries(arcint-opencl-fusions PRIVATE arcint_core)
+    target_include_directories(arcint-opencl-fusions PRIVATE "${ARCINT_LLAMA_DIR}/ggml/include"
+                               "${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl")
+    add_test(NAME ftrace-fusions-rules COMMAND arcint-opencl-fusions)
+    set_tests_properties(ftrace-fusions-rules PROPERTIES LABELS unit)
+    add_test(NAME ftrace-fusions-run
+             COMMAND "${CMAKE_COMMAND}" -E env "ARCINT_GGML_FTRACE=$<TARGET_FILE:arcint-ggml-ftrace>"
+                     "PYTHONDONTWRITEBYTECODE=1" "${Python3_EXECUTABLE}"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_ftrace_fusions_run.py")
+    set_tests_properties(ftrace-fusions-run PROPERTIES LABELS unit TIMEOUT 300)
+    add_test(NAME ftrace-fusions-sites
+             COMMAND "${CMAKE_COMMAND}" -E env "LLAMA_SRC=${ARCINT_LLAMA_DIR}" "PYTHONDONTWRITEBYTECODE=1"
+                     "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_ftrace_fusions_sites.py")
+    set_tests_properties(ftrace-fusions-sites PROPERTIES LABELS unit)
+    add_test(NAME fusionator-opmap
+             COMMAND "${CMAKE_COMMAND}" -E env "LLAMA_SRC=${ARCINT_LLAMA_DIR}" "PYTHONDONTWRITEBYTECODE=1"
+                     "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_fusionator_opmap.py")
+    set_tests_properties(fusionator-opmap PROPERTIES LABELS unit)
   endif()
 endif()
 
