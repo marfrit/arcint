@@ -1,8 +1,8 @@
 # inkling2-fa-port — Inkling 2 Mini's prompt attention as one kernel after trellis-serve's `fa::Kern`, reading the served cache in place
 
 **Open.** The port (0193-0199q2), its key split (0223) and its q8_0 K / q4_0 V read (0225) are on `development`
-and, since 0269, Inkling 2 Mini's default: prefill at 32k +23.4 % on against off on the Arc Pro B60 uncapped, KL
-inside the bar. Open: the Arc Pro B70, the record's card rows, the reference mechanisms not built here (operator
+and, since 0269, Inkling 2 Mini's default: prefill at 32k +23.4 % on against off on the Arc Pro B60
+uncapped (the default limit, 200 W on the Arc Pro B60 / 275 W on the Arc Pro B70), KL inside the bar. Open: the Arc Pro B70, the record's card rows, the reference mechanisms not built here (operator
 questions), and the table-free bias (implemented, no card rows, not on `development`).
 
 ## Charter
@@ -26,7 +26,7 @@ verify-row kernel that reuses the port's read forms (0227) is [gqa-small-t-decod
 | reference | mechanism | arcint | class |
 |---|---|---|---|
 | trellis-serve `8f8e2fcc`, `xpu/csrc/inkling2_ops.sycl:513-654` (`fa::Kern<128>`), launch `:656-671`; caller `xpu/exl3xpu/inkling2/sgl_model.py:404-430` | a work-group of G heads x QTW 8-row tiles of one KV head; 32-key blocks; K/V f16 by `lsc_load_2d` (`:567`, `:633`); the bias a bf16 table `[rows, heads, E]` gathered a key (`:576-597`); the sink as the initial `(m, l)` (`:549-550`); a tile's key range `[lo, hi)` from scalar positions (`:551-556`); no key split | the port (0198): the same tile, block and online softmax, the sink as the initial state, the table f32 read as one block read and a shuffle a 16-key group; positions as arrays with a per-block skip test (a ring cache has a seam, a cache has empty cells); the record and the vendored kernel: `contrib/refkernels/trellis-fa/README.md` (on `development`) | `code` |
-| the same, `attn_triton.py:658-668`; `sgl_model.py:411-425` | the caller casts K/V to f16 every call: a ring slice for the windowed layers, `gather_f16` from the fp8 page pool for the global ones | 0199q1/q2 and 0225 read q8_0 and q4_0 in place, nothing staged (Decisions) | `code` |
+| the same, `attn_triton.py:658-668`; `sgl_model.py:411-425` | the caller casts K/V to f16 every call: a ring slice for the windowed layers, `gather_f16` from the fp8 page pool for the global ones | 0199q1/q2 and 0225 read q8_0 and q4_0 in place, nothing staged (Open) | `code` |
 | the same, `inkling2_ops.sycl:345-440`, `attn_triton.py:456-472`, `sgl_model.py:40` | decode rows: keys split (`INKLING2_NSPLIT`, default 64), merged on the host by log-sum-exp; the bias computed in the kernel from its factors, `rrel[16] . proj[:, dist]` (`:435`) | 0223's merge for prompt calls; the factored bias is F2 (Open) | `code` |
 | the vLLM XPU Inkling port `6b71b909`, `inkling_xpu/prefix_attention.py:8-45`, `vllm_model.py:72`, `:143-166`; on in `scripts/serve-coding-agent.sh:14` | a global prompt call's keys older than the bias extent (no bias) in 8,192-key blocks, cast to f16, through a plain SDPA kernel; the near band through `fa::Kern` with its table; merged by log-sum-exp. Off by default (`INKLING2_ONEDNN_PREFIX_BLOCK=0`) | F1 (Decisions, Open) | `code` |
 | the same, `patches/llama-sycl-inkling-esimd-prefill.patch:187-211` | its llama.cpp SYCL form of `fa::Kern`: a Q8_0 cache unpacked into f16 temporaries, calls up to 16,384 keys | the in-place read | `code` |
@@ -37,8 +37,8 @@ verify-row kernel that reuses the port's read forms (0227) is [gqa-small-t-decod
 | inferzero `39e8d1a`, `zero/engine.h:1443-1530`; `zero/engine_qwen.h:213` | OpenCL on Xe2: decode and verify rows split their keys to about 512 sub-groups; prompt chunks unsplit | — | `code` |
 | ninfer `64d10fbf`, `src/ops/softmax_attention/sliding_window/plan.cpp:8-55`; FreeToken `ba31db2`, `python/freetoken/attention/trtllm.py:62-63` | ninfer splits windowed attention for 1-16 query rows only; FreeToken's attention is flashinfer's, no relative bias | — | `code` |
 
-The reference's own kernel, compiled from its SPIR-V by the same IGC and run on our card as the oracle at 256 GRF:
-533 / 1,457 / 1,909 us at the three op shapes below. At 128 GRF (IGC's default) it spills 2,112 B, which is why
+The reference's own kernel, compiled from its SPIR-V by the same IGC and run on our card as the oracle at 256 GRF
+(Arc Pro B60 at 165 W): 533 / 1,457 / 1,909 us at the three op shapes below. At 128 GRF (IGC's default) it spills 2,112 B, which is why
 its first timings here were slower (`measured-here`, the record §GRF and §round3).
 
 ## Gate
@@ -59,7 +59,8 @@ its first timings here were slower (`measured-here`, the record §GRF and §roun
 
 ## Current state
 
-All figures `measured-here` on the Arc Pro B60, Inkling 2 Mini IQ4_NL, flash attention on, every layer on the card.
+Figures are `measured-here` on the Arc Pro B60 unless a row says `code` or `inferred`; the served and KL rows ran
+Inkling 2 Mini IQ4_NL with flash attention on and every layer on the card, the op rows name no model.
 Rows through 1.8.3 ran at 165 W (B60) / 220 W (B70); 1.8.4's red-23 row and the 0269 and 0275 rows uncapped (the
 default limit, 200 W on the Arc Pro B60 / 275 W on the Arc Pro B70). Each row names its K/V types and batch.
 
@@ -72,6 +73,7 @@ default limit, 200 W on the Arc Pro B60 / 275 W on the Arc Pro B70). Each row na
 | 0198 | the gate as pure functions (`fa_port_gate.h`), one decision for `supports_op` and the launch, the port first in the dispatch, the kernel `flash_attn_port.cl` at 256 GRF, one TAKEN line a process, a DOWNGRADE line a refusal | 1.8.1 |
 | 0199 | the port cases from the graph export, twins on today's kernels, the pad case, three device-free checks with reds | 1.8.1 |
 | 0199q1, 0199q2 | the q8_0 cache read in place (`-DPORT_KV8`): K by transposed dword reads, the codes to f16 by integer operations, K's scale on the f32 sum, V's in P; its cases and reds | 1.8.1 |
+| 0212 | the bias's GQA decode variant falls back to the split kernel's variant when it cannot build (decode rows, not the port) | 1.8.3 |
 | 0223, 0223b | the key split of the global calls (`GGML_OPENCL_FA_PORT_SPLIT`) and its cases | 1.8.3 |
 | 0223c, 0223d | the f16 split bound 1e-4; the seam check's margins (10x for q8_0, 1.5x for f16) | 1.8.3 |
 | 0225, 0225b | q8_0 K with a q4_0 V in place (`-DPORT_V4`), the scale in P `f16(p d 8)` | 1.8.3 |
@@ -93,7 +95,8 @@ The op in us a call, window 1,024, 24 heads on 8, head 128, 1,025 bins, f16 K/V:
 
 The probe (`GGML_OPENCL_FA_PORT_PROBE=nobias`, wrong answers) drops the table read: without it the port's loop is
 under the oracle, so the table read is the whole gap to the reference's kernel. At q8_0 K/V the table's share
-(full minus probe) is 449 / 1,204 / 1,509 us against 344 / 978 / 1,276 at f16 (the record §q8-card).
+(full minus probe, Arc Pro B60 at 165 W) is 449 / 1,204 / 1,509 us against 344 / 978 / 1,276 at f16, the latter from
+the record's f16 twin run (736 / 2,078 / 2,906 us full; the record §q8-card).
 
 Prefill, pp4096, t/s, the port off / on: at f16 K/V 769.2 / 909.8 (ub 512), 816.0 / 973.9 (ub 1,024), 763.9 / 980.8
 (ub 2,048), 749.5 / 975.7 (ub 4,096); at q8_0 K/V, ub 1,024, three interleaved rounds, 817.2 / 945.8 (+15.7 %;
@@ -130,7 +133,8 @@ The f16 split cases failed their first bound, 1e-5, because the unsplit f16 port
 only (at 1.76x); the split's red of record is the split-vs-unsplit compare at 1e-5, where the red stands 17x or more
 above. A single key lost or doubled at a seam stayed invisible to both (1.7e-7 against 1e-5) until 0226b put a
 dominant key either side of every seam and in the call's tail. Its tail-clip red (23) on the card reads a per-row
-NMSE of 1.649 at kv 12,288, the CPU model's value, 36 of 36 rows in its band (1.8.4).
+NMSE of 1.649 at kv 12,288, the CPU model's value, 36 of 36 rows in its band (`measured-here`, Arc Pro B60
+uncapped (the default limit, 200 W on the Arc Pro B60 / 275 W on the Arc Pro B70), the 1.8.4 evidence; CHANGELOG 1.8.4 files it under the depth mix's red band, which it is not).
 
 ### The served cache: q8_0 K with a q4_0 V (0225, 1.8.3)
 
@@ -148,7 +152,7 @@ TAKEN line `port=fa_kern kv=q8_0:q4_0`, the 44k needle right with 288 split call
 
 Unset, `GGML_OPENCL_FA_PORT` and `GGML_OPENCL_FA_PORT_SPLIT` read on; `0`, `off`, `false`, `no` turn either off
 (`docs/switches.md`). The model, the graph inputs and the backend read the port's switch through one function each,
-so a graph the model emits is never one the backend refuses by a different default. On the card, uncapped, the
+so a graph the model emits is never one the backend refuses by a different default. On the card, uncapped (the default limit, 200 W on the Arc Pro B60 / 275 W on the Arc Pro B70), the
 unit's flags, K q8_0 / V q4_0, ub 1,024, each switch on against off with the others on: the port with its split
 -0.00028 nats / -0.15 pt at 2,048 tokens (6 chunks) and -0.00008 / -0.10 at 32,768 (1 chunk); prefill at 32k
 1,048 against 850 t/s (+23.4 %, two alternating pairs, DSpark width 3, greedy); decode per verify step level. With
@@ -156,36 +160,47 @@ every switch unset the 2k KL against the registered CPU base is the unit's line,
 
 ### Decisions
 
-- The cache is read in place, nothing staged: the decision recorded with 0199q1 (the record §q8), where the reference
-  casts K/V to f16 every call. The price on record: a staged f16 copy of one global layer at 262,144 keys is 1,074 MB beside a cache that fills
-  the card; the in-kernel read costs 31.3 ms a 1,024-row ubatch against the f16 port (the record §q8, §q8-card).
-- For the global calls' far prefix the operator reversed that on 2026-11-29: staged f16 windows over 0223's split
-  states, opt-in (F1). Ordered, not built.
-- Leave the reference's mechanism where ours can be smarter (the factored bias): operator, 2026-11-24 (the record
-  §round3).
 - The f16 split bound 1e-4: operator, after the card run (0223c). The seam check's stricter margins: operator (0223d).
-- The port and its split are Inkling 2 Mini's default (0269): operator, 2026-11-29.
+- The port and its split are Inkling 2 Mini's code default (0269), the production unit's values (CHANGELOG, toward
+  1.8.5).
+- A staged f16 window for the global calls' far prefix, over 0223's split states, opt-in (F1): the operator's
+  decision; no `development` document records it yet. Not built (Open).
 
 ### Open
 
 - **The Arc Pro B70.** No port row. The split's wave there is 320 (`code`); its op perf and the wave are owed.
-- **The record of the card rows.** 0226b's other needle rows ran on the B60 in the 1.8.3 evidence window, every
-  mechanism check passing (`measured-here`), and are not yet in `development`'s docs. Owed on a card: 0223's wave and
+- **The record of the card rows.** 0226b's other needle rows ran on the B60 in the 1.8.3 evidence window
+  (`measured-here`); their figures are not in `development`'s docs, which still call them owed. Owed on a card: 0223's wave and
   floor prices (the record §split, row 2), the 32-row turn at 200k depth, the 261k chunk A/B.
-- **0212's device runs** (the decode rows' bias, the forced and unforced `test-backend-ops` suites). Its KL row is
-  on record: the forced fallback equals the `GGML_OPENCL_FA_GQA_MIN_ROWS=9` route bit for bit, and against the
-  unforced kernel 0.001345 nats / 98.431 % (f16 K/V, batch 8, 2026-11-25).
+- **0212's device runs** (the decode rows' bias, the forced and unforced `test-backend-ops` suites). What is on
+  record (`measured-here`, Arc Pro B60 at 165 W, f16 K/V, `llama-perplexity` over 1,024 scored rows at batch 8,
+  2026-11-25): the forced fallback equals the `GGML_OPENCL_FA_GQA_MIN_ROWS=9` route bit for bit (KL 0.000000, same top
+  100 %); against the unforced kernel it measures 0.001345 nats and same top 98.431 % (-1.57 pt), the same as that
+  existing route. That 98.431 % is the agreement of one arm with the other, not either arm against a reference: the
+  record compares the arms only with each other, and the CHANGELOG applies no answer-level bar to it. Owed: the bar
+  against the CPU base (each arm's KL and top-1 agreement against it, the fallback's at most 0.03 nats worse and 1
+  point lower than the unforced kernel's), which the patch README also names as not on record at the 8:4 target.
 - **The table-free bias, F2** (`GGML_OPENCL_FA_PORT_BIAS`, `factored` / `table`, patches 0270-0273): the bias as
-  one more DPAS a 16-key group from the tile's 16 factors and the bin-reversed weight, no table MUL_MAT. Implemented,
-  no card rows, not on `development`. Its step 0 is: f16 factors hold the bias on all 48 layers (rms at most 5.5e-4
+  one more DPAS a 16-key group from the tile's 16 factors and the bin-reversed weight, no table MUL_MAT. The prompt kernel of the
+  reference reads a table; its decode kernel computes the bias from the factors (`:435`), as TensorFold does. The
+  operator approved this direction for the port on 2026-11-24 (the record §round3). Implemented, no card rows, not on
+  `development`. Its step 0 is: f16 factors hold the bias on all 48 layers (rms at most 5.5e-4
   nats, max 5.1e-3, against the thresholds 1e-3 / 1.6e-2; bf16 fails every layer; the CPU, 1,024 tokens;
   `contrib/refkernels/trellis-fa/README.md` §bias-factor-stat). Its price is the table's share above, about 1.0 ms
   of a 2.1-ms call at q2048 x kv2048 (`measured-here`), and the table MUL_MAT's 201 MB a layer call (`code`).
 - **The reference's half-width table** (bf16 or f16, written once a call by the port from the same factors, the
   record's arm B): the reference's mechanism, not built here; an operator question. It reads half the table's bytes
   (25 MB at 512 rows, 100 MB at 2,048 against 50 / 201 MB in f32; `inferred`).
-- **F1, the far prefix staged** (the vLLM port's hybrid prefill): ordered, not built. Priced at about 140 ms a
-  1,024-row chunk at depth 32k (`inferred`, a design study).
+- **The reference's per-call staged f16 K/V copy**: the reference's mechanism, not built here (the far prefix
+  apart, F1 below); an operator question. Priced: a staged copy of one global layer at 262,144 keys is 1,074 MB beside
+  a cache that fills the card (`code`, the record §q8); the in-kernel read costs 31.3 ms a 1,024-row ubatch against
+  the f16 port at f16 K/V (`measured-here`, Arc Pro B60 at 165 W, pp4096 ub 1,024, q8_0 K/V; the record §q8-card).
+  The record names the staged form the fallback if the card refused the kernel.
+- **F1, the far prefix staged** (the vLLM port's hybrid prefill): decided, not built. The staging traffic at depth
+  32k for a 1,024-row chunk: 33,792 keys x 8 KV heads x (208 B of q8_0 K and q4_0 V read + 512 B of f16 written +
+  512 B read again) x 8 global layers = about 2.66 GB, about 6 ms at 445 GB/s, the card's probe in
+  [fusionator-trace](fusionator-trace.md) (`inferred`). What it saves, the q8_0 read loop against the f16 loop on the
+  far keys at that depth, is not priced from the record's figures.
 - **Windowed prompt calls split** (the pin's CUDA, which splits every call): the reference's mechanism, not built here; an operator question.
   Priced at -5 to +3 ms a ubatch: the 40 windowed calls take 85 ms, the fill gain at most 5-9 ms, forty merges
   6-10 ms (`inferred`, the record §split).
@@ -194,16 +209,17 @@ every switch unset the 2k KL against the registered CPU base is the unit's line,
   repeated setup and the merge cost (`inferred`); the card row that prices it is owed.
 - **The tile's key range from its positions** (`fa::Kern`'s `[lo, hi)`, TensorFold's `pos - window + 1`): the
   reference's mechanism, not built here; an operator question. The port walks every block of the call and tests
-  each. With a full-size windowed cache (`--no-llama-swa-window`) the skipped prefix's trip count is priced at 1.5-3 %
-  of a 1,024-row chunk at depth 40,960 and 1-3 % over a 32k prompt (`inferred`, a design study, no code); with the window-sized cache, Inkling's
-  default since 0269, a windowed call's cache holds little more than the window (`inferred`).
+  each; what a skipped block costs is not measured, so the bound is not priced. With the window-sized cache,
+  Inkling's default since 0269, the windowed layers' cache is sized to the window (`code`, `--llama-swa-window`), so
+  the walk there is already short.
 - **Inline vISA on the code expansion** (the q8_0 and q4_0 builds' integer work, about 12 % of the executed loop):
   about 9 ms a ubatch (`inferred`, the record §q8-card); not built.
 - **The two unexplained q8_0 costs** (the table's part larger than in the f16 build, the rest 2.0-2.3x where the
   ISA says 1.8x): the op case that would settle them is designed in the record, not built.
 - **The debug and tuning hooks in production code**: `GGML_OPENCL_FA_PORT_GRF`, `_QHOIST`, `_QF32`, `_SKIP`,
-  `_UNIFORM`, `_QTW`, `_RED`, `_PROBE`, `_TRACE`, `_WAVE`, `_SPLIT_MAX`, `_SPLIT_MINBLK`, `_SPLIT_FORCE`, and
-  `GGML_OPENCL_FA_BIAS_GQA_FAIL`; none is for serving, and `docs/switches.md` lists none of them.
+  `_UNIFORM`, `_QTW`, `_RED`, `_PROBE`, `_TRACE`, `_WAVE`, `_SPLIT_MAX`, `_SPLIT_MINBLK` and
+  `GGML_OPENCL_FA_BIAS_GQA_FAIL`; none is for serving, and `docs/switches.md` lists none of them (it lists
+  `_SPLIT_FORCE`, a test knob, in the split's row).
 - **Alignment rules not in the gate** (0232's note): the indices, the sinks, `kpos` / `qpos` and the mask's view
   offset.
 
