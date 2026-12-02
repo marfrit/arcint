@@ -32,6 +32,18 @@ struct SpecPart {
     bool       all_logits = false;
 };
 
+// The combined verify's row map (step_combined, src/exec/backend_llama.cpp):
+// part k's logits row i is the batch's row off_k + i, off_k the earlier parts'
+// n summed. That holds only when every part asks for every token's logits: a
+// part with all_logits false has no rows in the batch (decode above), and the
+// rows of every later part would be read from the wrong lane. The combiner
+// calls this before its target decode; it throws std::logic_error naming the
+// first part without them. A stub until the fix: it checks nothing.
+inline void spec_require_all_logits(const SpecPart* parts, size_t n_parts) {
+    (void) parts;
+    (void) n_parts;
+}
+
 // One lane's drafting in a draft step shared by several lanes: up to n_max
 // drafts after id_last at pos0, into *out
 struct DraftPart {

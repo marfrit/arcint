@@ -37,4 +37,52 @@ inline int spec_width(int n_draft, int budget, int depth_max, size_t depth) {
     return spec_drafting_at(depth, depth_max) ? n_max : 0;
 }
 
+// The plain loop's emit check (generate(), src/exec/backend_llama.cpp): the
+// token sampled after the lane's `have` tokens is emitted while max_tokens is
+// not reached and have + 1 < cap, else the request ends with Length. The
+// emitted token is then decoded at position have, so with the context binding
+// the last decode is at cap - 2 and the answer has cap - 1 - P tokens (P the
+// prompt's).
+inline bool plain_may_emit(int cap, size_t have, int max_tokens, int completion_tokens) {
+    if (max_tokens >= 0 && completion_tokens >= max_tokens) return false;
+    return static_cast<int>(have) + 1 < cap;
+}
+
+// The drafting loop's round head (generate_spec_lane). `have` is the lane's
+// tokens before the round WITHOUT id_last, which the round's verify decodes at
+// position have: one less than the plain loop's count at the same point of an
+// answer (the prefill leaves the prompt's last token as the first id_last).
+// The request ends with Length at have + 1 >= cap; otherwise the round may emit
+// `budget` tokens, the plain loop's context and max_tokens checks in this
+// count: a verify of 1 + n_max rows (n_max <= budget - 1, spec_width) ends at
+// position have + budget - 1 <= cap - 3, and a round at budget 0 decodes
+// id_last alone at cap - 2 -- the last emitted token, where the plain loop
+// decodes it -- and draws a token it does not emit.
+struct SpecRoundHead {
+    bool length = false;   // the request ends with Length before this round
+    int  budget = 0;       // the tokens this round may emit (walk_verify's budget)
+};
+
+inline SpecRoundHead spec_round_head(int cap, size_t have, int max_tokens, int completion_tokens) {
+    SpecRoundHead h;
+    if (static_cast<int>(have) + 1 >= cap) {
+        h.length = true;
+        return h;
+    }
+#if defined(ARCINT_SPEC_ROUND_RED) && ARCINT_SPEC_ROUND_RED == 1
+    int budget = cap - static_cast<int>(have) - 1;   // the red case: one token more than the plain loop's check
+#else
+    int budget = cap - static_cast<int>(have) - 2;
+#endif
+    if (max_tokens >= 0) budget = std::min(budget, max_tokens - completion_tokens);
+#if defined(ARCINT_SPEC_ROUND_RED) && ARCINT_SPEC_ROUND_RED == 2
+    if (budget <= 0) {   // the red case: the request ends before the round that decodes the last emitted token
+        h.length = true;
+        return h;
+    }
+#endif
+    h.budget = budget;
+    return h;
+}
+
 }  // namespace lgc
