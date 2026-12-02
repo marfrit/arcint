@@ -127,12 +127,6 @@ The 1.8.2 card gate on the Inkling unit's flags: 21 of 21 word turns and 4 of 4 
   - the contexts' ids at 4 bytes an id, about 6.4 MB for 16 contexts of 100k tokens.
 
   Today arcint shows a miss only as a drop in `cached_tokens`.
-- **The record.** The code's comments cite a feyntalk section "stored output_ids" (`src/api/responses.cpp:992`,
-  `:1156`, `:1482`; `responses_state.cpp:184`; `responses_stream.cpp:524`). [feyntalk](feyntalk.md) has no section
-  or heading of that name: the words appear only inside its token-mode rule, the `arcint.input_ids` concatenation
-  `stored.prompt_ids ∪ stored output_ids ∪ input_ids` (refused on `development`), and its State section carries the
-  unspliced text-mode rule `stored.prompt ∪ stored output ∪ new input`. The spliced continuation's record is this
-  document; on `development` its description is `docs/feyntalk.md` "Continuations".
 
 ## Where it lives
 
@@ -150,5 +144,8 @@ The 1.8.2 card gate on the Inkling unit's flags: 21 of 21 word turns and 4 of 4 
     `arcint.return_output_ids`);
   - the red arms behind the CMake option `ARCINT_OUTIDS_RED`.
 - Tests: `tests/test_responses_outids.cpp`.
+- The code's comments cite `feyntalk "stored output_ids"` (`src/api/responses.cpp:992`, `:1156`, `:1482`;
+  `responses_state.cpp:184`; `responses_stream.cpp:524`): the section "Stored output_ids" of
+  [feyntalk](feyntalk.md), the API surface. The spliced continuation's record is this document.
 - Related: [feyntalk](feyntalk.md), [kv-checkpoint-restore](kv-checkpoint-restore.md),
   [inkling2-mini-b60](inkling2-mini-b60.md), [clean-turns](clean-turns.md).

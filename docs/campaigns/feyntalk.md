@@ -1,11 +1,18 @@
 # feyntalk — Open Responses for agent harnesses in 1.3.0
 
-**Open.** Design note (2026-10-31), nothing built. arcint serves OpenAI Chat
-Completions; agent harnesses need server-side conversation state, cancel by id,
-typed events. Decision taken (operator): arcint implements **Open Responses**
-(`/v1/responses`, the Linux-Foundation specification) over HTTP + SSE in 1.3.0,
-WebSocket and the rest in 1.3.x, plus a versioned `arcint:` extension
-namespace and an optional token mode.
+**Open.** Released: the text surface (W1-W5, W3.2, W3.4, W3.5) in 1.3.0; token
+mode's engine side (W6a, W6b) and one assistant turn per call run (W6g) in 1.4.0;
+call ids unique across turns in 1.8.2. Toward 1.8.5 on `development`:
+continuations from the stored output ids (`arcint.return_output_ids`). Open: a
+tool call cut by `max_output_tokens` reaches the client as text, not as a
+`function_call` item (a product defect); `arcint.input_ids` (W6f); WebSocket,
+compaction, background, `allowed_tools`.
+
+The decision (operator, 2026-10-31): arcint implements **Open Responses**
+(`/v1/responses`, the Linux-Foundation specification) over HTTP + SSE, WebSocket
+and the rest later, plus a versioned `arcint:` extension namespace and an
+optional token mode. Agent harnesses need server-side conversation state, cancel
+by id and typed events, which Chat Completions does not give.
 
 ## Charter
 
@@ -48,6 +55,16 @@ namespace and an optional token mode.
   the prefill boundary 1951, the prefix reuse 1110-1129),
   `src/exec/backend_stub.cpp` (120-200), `src/core/{chat,toolcall,reasoning,
   sampler,sampling}.{h,cpp}`, `src/api/error.h`. `code`.
+- **A tool call while it is generated** (read 2026-12-02 for the open defect
+  below): the pin's server, llama.cpp `3e4dfa8`, parses the partial message on
+  every piece and streams a call's name and argument deltas
+  (`tools/server/server-task.cpp:159-230`); Strata `5f0ae5b5` opens the
+  `function_call` item at the call's start, streams its arguments, and closes
+  a call still open at the end `incomplete` (`serve/responses.py:580-603`,
+  `:646-651`). `code`.
+- **A continuation from the stored ids**: the six reference trees and what each
+  serves are surveyed in [turn-prefix-reuse](turn-prefix-reuse.md); none splices
+  the emitted ids (`code`).
 
 ## Gate
 
@@ -99,7 +116,7 @@ namespace and an optional token mode.
    prefilled after 1.28 s, the socket-close control at 14,336 after 1.25 s;
    `response.created` reached the client after 0.01 s. The extra 0.6 ubatch is
    the existing boundary check's property (the ubatch in flight at the check),
-   identical for the control arm; recorded honestly, not narrowed to one.
+   identical for the control arm; recorded as measured, not narrowed to one.
 
 **Knowingly skipped in 1.3.0** (each is refused loudly or absent from the
 served surface, never silently accepted): every WebSocket test; `/responses/
@@ -239,7 +256,8 @@ process (`Context` owns it), guarded by a mutex:
 | `lane`, `slot`, `previous_response_id` | affinity and the chain (`code`: `Lane`, `SlotPool`) |
 | `chat` | the `ChatRequest` after mapping (messages, tools, tool_choice, sampler, thinking) — the input half of the spec's concatenation |
 | `output_items` | the spec items the turn produced (message/reasoning/function_call), for the output half |
-| `prompt_tokens`, `prompt_ids` | the prompt as served; ids required for the token-mode concat, tokens for the affinity gate |
+| `prompt_tokens`, `prompt_ids` | the prompt as served; tokens for the affinity gate; the ids, in text mode too since the stored output ids (below) |
+| `output_ids`, `output_ids_complete`, `output_text`, `prompt_truncated` | the ids and text the turn emitted, whether every piece kept its id, whether `truncation: "auto"` dropped reasoning (toward 1.8.5; [Stored output_ids](#stored-output_ids)) |
 | `prefix_hash` | sha256 of the rendered prompt (text mode) or of the id vector (token mode) — a mismatch means the render can no longer reproduce the prefix, and the continuation is refused |
 | `renderer_hash` | the artifact/template material hash of the turn (Token mode) |
 | `usage`, `error`, `incomplete_details` | the terminal accounting |
@@ -265,7 +283,9 @@ Semantics, decided:
   rebuilds `ChatRequest` = stored messages + the stored assistant turn + the
   new mapped items, re-renders with the same template, and serves
   `stored.prompt ∪ stored output ∪ new input` in that order (`paper`
-  §`previous_response_id`).
+  §`previous_response_id`). Toward 1.8.5 the first two halves are served as the
+  stored ids where they still match the render ([Stored output_ids](#stored-output_ids);
+  the mechanism and its evidence: [turn-prefix-reuse](turn-prefix-reuse.md)).
 - **Eviction on error**: a continuation turn that ends 4xx/5xx or `failed`
   evicts the referenced entry, so a retry cannot silently continue from a state
   the server already treated as broken (`paper` §WebSocket Continuation, applied
@@ -281,6 +301,45 @@ Semantics, decided:
   1110-1129 reuses the longest common prefix and always re-runs one token).
 - **No persistence** unless the spec forces it. It does not: the state
   machines are explicitly not storage (`paper` §Items are state machines).
+
+### Stored output_ids
+
+Toward 1.8.5, on `development`. This section records the API surface; the
+mechanism, its reference survey and its card rows are recorded in
+[turn-prefix-reuse](turn-prefix-reuse.md). The code's comments cite this
+section as `feyntalk "stored output_ids"`.
+
+- **What a stored turn keeps.** The ids of the prompt it served and the id of
+  every piece it emitted, with the emitted text, in text and token mode,
+  streamed and not (`src/api/responses_state.cpp:184-191`; `OutputIds`,
+  `src/api/responses.h:99-108`). A piece without an id (a stop sequence that
+  cut a token) leaves the turn without ids (`code`).
+- **The continuation rule.** A `previous_response_id` turn serves the stored
+  prompt ids, then the stored output ids, then the rest of its own render
+  tokenized alone (`src/api/responses.cpp:1156-1214`), when the ids are
+  complete, `truncation: "auto"` dropped no reasoning block in either turn, and
+  the render starts with the stored prompt and the emitted text byte for byte.
+  Otherwise the whole render is tokenized, as in the rule above, and the first
+  fallback of each reason prints one INFO line a process (`no-ids`,
+  `truncated`, `render-differs`; `:992-1012`). A spliced count that reaches the
+  lane's context gets the same 400 as an overflowing render (`code`; CHANGELOG
+  toward 1.8.5). Token mode's `arcint.input_ids` rule (D1) concatenates the
+  same two stored halves with the gateway's delta ids; it is not served.
+- **The request field.** `arcint.return_output_ids`, a boolean, with
+  `arcint.v: 1`; anything else is a 400. The terminal resource
+  (`response.completed`, `response.incomplete`, the non-streamed body) then
+  carries `arcint.output_ids_stored`, true when the turn was stored with
+  complete ids, and with `true` also `arcint.output_ids`, the turn's ids or
+  `null` when they are not complete (`add_output_ids`,
+  `src/api/responses.h:110-116`). Without the field every body is unchanged,
+  except a spliced continuation's `input_tokens` / `cached_tokens` (`code`).
+- **Store cost.** An entry's bytes now count its prompt ids and output ids at
+  4 bytes an id, and its output text, against `--responses-store-bytes` (16 MiB
+  a lane). A 100,000-token prompt's entry retains about 400 KB more than
+  before, so fewer long turns stay (`code`; CHANGELOG toward 1.8.5).
+- **Tests.** `tests/test_responses_outids.cpp`, 16 cases, red builds behind
+  the CMake option `ARCINT_OUTIDS_RED` (`measured-here`, counts in
+  [turn-prefix-reuse](turn-prefix-reuse.md)).
 
 ## Cancel (point 5)
 
@@ -504,7 +563,7 @@ Trigger: the rendered prompt leaves no room for generation,
 answer room, or the request's own `max_output_tokens` when that is smaller (a
 larger `max_output_tokens` does not enlarge the reserve: the length stop still
 bounds the answer, and reserving a client's 16k ask would drop nearly every
-reasoning block instead of failing honestly). Evidence for the rule: operator
+reasoning block instead of failing with a 400). Evidence for the rule: operator
 decision (`paper`/operator), the arithmetic and the fit pass `code`.
 
 The fit pass lives in `prepare_from_chat`'s optional `PromptFit` (W3.5), so
@@ -577,7 +636,8 @@ deterministic. On a first turn, `input_ids` is the whole rendered prompt; on a
 `previous_response_id` turn it is only this turn's rendered delta (the prior
 assistant turn's template suffix, plus the new items and the next assistant
 opener), and the server concatenates `stored.prompt_ids ∪ stored output_ids ∪
-input_ids`. The standard `input` items are still required and are what the
+input_ids` (the stored halves as in [Stored output_ids](#stored-output_ids); the
+continuation's cache: [turn-prefix-reuse](turn-prefix-reuse.md)). The standard `input` items are still required and are what the
 resource records; the server does not verify them against `input_ids` (the
 renderer test does). `arcint.renderer_hash` is required; a mismatch with the
 served one → **409 `renderer_mismatch`** before any token, so a stale renderer
@@ -741,7 +801,9 @@ byte equality by construction. `code`.
 gateway renders and encodes, the engine serves the ids and checks
 `sha256(concat(decode_one(id))) == render.prompt_sha256`. The ids are the
 prompt; the continuation concatenates `stored.prompt_ids ∪ stored
-output_ids ∪ input_ids` (the campaign's original rule). Until the renderer's
+output_ids ∪ input_ids` (the campaign's original rule; the stored halves are
+served in text mode since [Stored output_ids](#stored-output_ids), recorded in
+[turn-prefix-reuse](turn-prefix-reuse.md)). Until the renderer's
 encoder passes its corpus, the served path is the engine's render — the
 first step the brief asks about, and the one that needs no BPE in the gateway.
 
@@ -1024,7 +1086,7 @@ mapping duplication; `code` for the engine side.
 A template the renderer cannot render (an unsupported construct, a filter it
 does not ship) is a **refusal**, never a guess: `RenderError` names the
 construct, the gateway marks the backend text-only for the session and logs one
-line. That is the honest boundary of a jinja2-based renderer; the byte corpus
+line. That is the stated boundary of a jinja2-based renderer; the byte corpus
 decides which templates are in.
 
 **Detokenisation.** `bytes(pieces_b64[id])` concatenated, through
@@ -1307,7 +1369,7 @@ and W7 (the extension's WebSocket half). W6f is not a 1.3.0 gate.
 9. **Token mode with `truncation: "auto"`.** The engine's fit pass drops
    replayed reasoning before the hash is taken, while a gateway that renders the
    full history hashes the un-dropped render — the turn gets a 409, which is the
-   honest outcome but not a usable one. Options: (a) token-mode clients send
+   correct outcome, and not a usable one. Options: (a) token-mode clients send
    `truncation: "disabled"` until the gateway applies the same fit from the
    material (recommended; the 409 stays as the guard); (b) the gateway ports the
    fit rule and hashes the dropped render — it needs the template's
@@ -1398,7 +1460,7 @@ existing unit suite and roundtrip stay green unchanged.
    all. The stub template mirrors the Qwen3 rule so the path is unit-tested.
    The stored continuation rebuilds one assistant `ChatMessage` per output item
    (reasoning paired the same way), so its prompt equals a full-history request's
-   on the same items; what can remain is the template's own formatting and the
+   on the same items (the continuation's cache: [turn-prefix-reuse](turn-prefix-reuse.md)); what can remain is the template's own formatting and the
    client's item shape (a client that sends a message and a function_call as one
    combined chat turn, or sends a different content form, renders differently —
    that is the template's difference, not arcint's policy). No "keep the last N"
@@ -1437,6 +1499,92 @@ marked); the note's decisions stand except where a row says otherwise.
 | R8 | feyntalk-render "lives outside this repository" — its home is not named. | Operator decision before W6 (own repository; public or private). Not a 1.3.0 text-mode blocker. |
 
 ## Current state
+
+### The surface on `development` (2026-12-02)
+
+Read from `origin/development` (CHANGELOG 1.3.0-1.8.4 and the entry toward
+1.8.5, the code at the lines named). The paragraphs after this block record the
+1.3.0 / 1.4.0 build rounds and stay true.
+
+- **Released.** 1.3.0: `POST /v1/responses` with SSE, the store and
+  `previous_response_id`, cancel by id, the vendored compliance gate. 1.4.0:
+  token mode's engine side (`GET /v1/responses/renderer`, `arcint.token_mode`
+  with `arcint.renderer_hash` and `arcint.render.prompt_sha256`, `arcint:token`
+  and `arcint:span`), W6g (`[reasoning]? [message]? [function_call]+` is one
+  assistant turn, input and stored alike; a duplicate `call_id` inside one run
+  is a 400), and `arcint.preserve_thinking`. The gateway half (llm-proxy 1.3.0)
+  and the renderer (feyntalk-render 1.0.0) were released beside it, outside this
+  repository; `docs/feyntalk.md` on `development` describes the chain (`code`,
+  CHANGELOG 1.4.0).
+- **Token mode (W6).** `arcint.input_ids` is still refused by its own name until
+  W6f (`src/api/responses.cpp:571-583`, `code`). Since 1.8.1, Gemma 4 E4B,
+  Granite 4.2 8B and Mistral Small 3.2 24B are tier "runs" and serve no token
+  mode and no renderer material (`code`, CHANGELOG 1.8.1). 1.5.3's gate has no
+  token-mode leg: `token_mode: ready` on `/props` is the load pre-flight, not a
+  served turn. A gateway that did not apply the request's reasoning effort fell
+  back to text on every such turn from 1.5.1; the fix is in the gateway
+  (llm-proxy 1.3.3), not here (`code`, CHANGELOG 1.5.3). A W6e card leg is not
+  recorded on `development`.
+- **Call ids (1.8.2).** A response's calls are numbered after the highest
+  `call_N` in the request's history, which on `/v1/responses` includes the
+  `function_call` / `function_call_output` `call_id`s, input and stored alike;
+  an id not of the form `call_<digits>` is ignored, and a history without call
+  ids still starts at `call_0` (`next_call_index`, `src/core/toolcall.cpp:559`,
+  called at `src/api/responses_stream.cpp:765` and `src/api/generate.cpp:256`;
+  `code`). Why it matters for the cache: [turn-prefix-reuse](turn-prefix-reuse.md).
+- **Refusals.** 1.8.1 refuses 15 Chat Completions request fields at a
+  non-default value and warns on 19 more; the Responses surface is unchanged by
+  it (`code`, CHANGELOG 1.8.1). 1.8.4 pins the handler-level `InputError`
+  refusals as 400 bodies on both routes; on Responses it is
+  `invalid_request`, param `input`, not a 500
+  (`responses_input_error_is_a_400`, `tests/test_responses.cpp:2293`; `code`).
+- **Stored output ids (toward 1.8.5).** [Stored output_ids](#stored-output_ids)
+  above; on the Arc Pro B60, uncapped (the default limit, 200 W on the Arc Pro
+  B60 / 275 W on the Arc Pro B70), served Inkling 2 Mini, the second turn's
+  cached tokens were the first turn's prompt plus output exactly (26 + 50 = 76,
+  32 + 55 = 87; `measured-here`, CHANGELOG). The card row of the class it is for
+  is owed; until then the item is not in a production unit or a release.
+
+### Open (2026-12-02)
+
+- **A tool call cut by `max_output_tokens` yields no `function_call` item**
+  (a product defect). On `/v1/responses` in text mode the stream holds every
+  byte from a tool-call marker on (`src/api/responses_stream.cpp:669-685`). At
+  the turn's end the parse finds the call unterminated, logs `returned as raw
+  content`, and the held markup goes out as ONE `response.output_text.delta`
+  (`:764-789`), followed by `response.incomplete` with reason
+  `max_output_tokens`. A long call that is cut is silent until then, and the
+  client never gets a call item. Token mode already ends the tool-call span
+  `truncated: true` (`close_spans`, `:396-408`). The non-streamed body and the
+  Chat Completions route return the markup as content the same way
+  (`src/api/generate.cpp:257-258`, `src/api/handlers.cpp:1660-1661`) (`code`).
+  Seen on the served Flash-Next unit at `development` 7d1dbf8c on the Arc Pro
+  B70, uncapped (the default limit, 275 W; `measured-here`). This departs from the event table above,
+  where a turn cut by `Length` closes its open item `incomplete`.
+  **Planned design, not built:** the cut call becomes a `function_call` item
+  with `status: "incomplete"` and `arguments` as far as they were parsed,
+  instead of raw markup text, with the Chat Completions route alike. The spec
+  allows an `incomplete` item as the last item of an `incomplete` response
+  (`paper`, §Items).
+- **Calls streamed as they are generated** is the references' mechanism, not
+  built here; an operator question. The pin's server parses the partial message
+  on every piece and sends a call's name, then its argument deltas
+  (`tools/server/server-task.cpp:159-230`, llama.cpp `3e4dfa8`, `code`).
+  Strata opens the `function_call` item at the call's start, sends
+  `response.function_call_arguments.delta` as the arguments arrive, and closes a
+  call still open at the end `incomplete`, whatever the finish
+  (`serve/responses.py:580-603`, `:646-651`, `5f0ae5b5`, `code`). arcint parses
+  only the finished call and sends its arguments as one delta (`emit_calls`,
+  `src/api/responses_stream.cpp:210-240`, `code`). Price (`inferred`): one
+  incremental parse per piece after a tool marker instead of one parse a turn;
+  not measured here.
+- **`arcint.input_ids` (W6f)**, the encoder corpus and the id-concatenating
+  continuation; the WebSocket transport (W7); compaction, background,
+  `allowed_tools` and `text.format` (W8); the bundle (W9). Unchanged since the
+  build rounds below.
+- **The context guard's card check** (W3.4) is owed.
+
+### The build rounds (2026-10-31 to 2026-11-01)
 
 W1–W4, W3.2, W3.4 and W3.5 are built and accepted (2026-10-31); W5's fix round landed: the request mapping and the
 non-stream/non-SSE `ResponseResource` (`src/api/responses.*`), the SSE event
@@ -1557,7 +1705,7 @@ differs) until W6c applies the fit — open question 9, (a).
 **W6 follow-up round (2026-11-01, `feyntalk-w6fu` from the merged qfndev tip).**
 All eight non-blocking follow-ups closed: the stub's split comment corrected
 (first part carries the id, unlike StopMatcher's last part); a load-time UTF-8
-pre-flight so `/props` is honest before the first build; `/props` reads the
+pre-flight so `/props` is truthful before the first build; `/props` reads the
 cached hash through a try_lock and never waits a build; the body serialization
 moved inside the build's try; the JSON tree dropped after serialization (one
 body-sized cache stays); the two span/token edge sentences in D3; the record's
@@ -1604,9 +1752,8 @@ declarations and ran red once with the sink disabled. Gate: `ctest -L unit`
 default; the off path is byte-identical. The card-side shadow/hash checks and
 the two-load material hash remain W6e / the maintainer's W6a recipe.
 
-W5 still owes the live token-mode leg (W6e). `GET /v1/responses/{id}` is not in
-the 2026-04-24 OpenAPI document and was not added. No WebSocket, no
-compact/background, no W6c/W6d/W6f work.
+`GET /v1/responses/{id}` is not in the 2026-04-24 OpenAPI document and was not
+added.
 
 ## Where it lives
 
@@ -1642,6 +1789,13 @@ compact/background, no W6c/W6d/W6f work.
   `feyntalk-render/1` and the canonical hash over the five hashable parts.
 - `src/util/{canonical_json,sha256}.{h,cpp}` — the JCS subset and the hash it
   uses; `sha256_hex` moved out of `responses_state.cpp` for the executor.
+- `src/api/responses.{h,cpp}`, `responses_state.cpp`, `responses_stream.cpp` —
+  the stored output ids and `arcint.return_output_ids` (toward 1.8.5); the
+  splice and its evidence: [turn-prefix-reuse](turn-prefix-reuse.md).
+- `src/core/toolcall.cpp` (`next_call_index`, 1.8.2) — call ids after the
+  history's highest `call_N`.
+- `tests/test_responses_outids.cpp` (the stored ids, red builds behind
+  `ARCINT_OUTIDS_RED`).
 - `tests/test_responses.cpp`, `tests/test_context_guard.cpp`, `tests/roundtrip.sh`,
   `tests/feyntalk/` (vendored compliance library + runner),
   `tools/feyntalk_live.py`, `tools/feyntalk_cancel.py`.
