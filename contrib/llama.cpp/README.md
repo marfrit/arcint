@@ -10046,8 +10046,9 @@ unit's settings).
 - the split builds: 256 GRF, scratch 0;
 - the reds are visible in the ISA.
 
-**Not run on a card.** The card rows and their EXPECT lines are in `contrib/refkernels/trellis-fa/README.md`
-§split. A served unit does not use the knob until those rows have passed.
+**On the card:** the rows are under "Card result" above and in the CHANGELOG's 1.8.3 entry for 0223 / 0223b / 0223c. The
+EXPECT lines are in `contrib/refkernels/trellis-fa/README.md` §split. The knob is on by default for Inkling 2 Mini since
+0269.
 
 **0223c-flash-attn-port-split-f16-bound.patch** (`test-backend-ops.cpp`, tests only)
 - **The change:** the f16 key-split cases are bounded at NMSE 1e-4 against the CPU reference, not 1e-5. The q8_0
@@ -10109,7 +10110,8 @@ unit's settings).
     seams elsewhere. Not with the operator's own `GGML_OPENCL_FA_PORT_WAVE` (0223's red of the check); the needle cases
     are then still held to the launch's own seams.
   - **Counts:** the decisions table counts the six apart (`needle 6`); `GGML_TEST_FA_PORT_SEAM` leaves them to the needle
-    check (its 18 cells unchanged). **Not run on a card**; the card rows are owed.
+    check (its 18 cells unchanged). On the card (CHANGELOG 1.8.4, `measured-here`, Arc Pro B60): red 23, the tail clip, at the per-row NMSE 1.649 with 36 of 36
+    rows in the band. Owed: the card rows of the reds 21 and 22 and of the green needle cases, which the CHANGELOG does not record.
 
 ## 0225-opencl-flash-attn-port-q4_0-v.patch / 0225b-flash-attn-port-q4_0-v-tests.patch
 
@@ -10191,9 +10193,10 @@ every 1.8.3 switch). Before it the gate took f16:f16 and q8_0:q8_0 only. An 8:4 
   fix; the q4_0 V build, unsplit and split, at 256 GRF, scratch 0, no retry dump; RED=16 gives the first form's
   ISA exactly. The guard: `DKQ=96` with `PORT_KV8` stops at the new `#error`; the first form compiled it.
 
-**Not run on a card.** The card rows: the port cases and the reds (RED=16 on the large-V case); split against
-unsplit by the dump hook (≤ 1e-5); KL at 4k and 40k against the CPU base for the 8:4 port-on arm beside 8:8 and
-8:4 port-off; the served TAKEN line; the "row-blocks" key gone from the journal.
+**On the card** (CHANGELOG 1.8.3, `measured-here`, Arc Pro B60): the red builds caught; the q8_0:q4_0 cases 31 / 31; split
+against unsplit within 1e-5; KL of 0225 plus the 1.8.3 switches against 8:4 port-off at 2k -0.0004 nats / -0.13 pt and at
+32k +0.00003 nats / -0.25 pt (the CHANGELOG records 2k and 32k, not 4k and 40k); the served TAKEN line; the 44k needle right
+with 288 split calls; the "row-blocks" fallback gone.
 
 ## 0208-test-backend-ops-inkling-expert-projection-perf.patch
 
@@ -13860,7 +13863,7 @@ routing fixed over the iterations.
 **Card only** (`code`): the grouped matvec and the route kernel live in the OpenCL backend; on the CPU backend the
 cases compare the CPU with itself and are green before and after the arm. They are the card window's op rows:
 cases that ran, the TAKEN line, and the kernel mutation `KQ_IDG_RED=3` (a group of two or more pairs skips its last
-pair) where `real`, `same` and `dup` must FAIL and the all-distinct `dist` control stay OK. Card evidence (CHANGELOG, Arc Pro B60 at 200 W, `measured-here`): the verify cases ran 75 of 75 OK with the arm and 29 of 29 without; the mutation counts are under 0255. Owed: how the 75 and 29 divide over the 112 cases.
+pair) where `real`, `same` and `dup` must FAIL and the all-distinct `dist` control stay OK. Card evidence (CHANGELOG, Arc Pro B60 uncapped (the default limit, 200 W), `measured-here`): the verify cases ran 75 of 75 OK with the arm and 29 of 29 without; the mutation counts are under 0255. Owed: how the 75 and 29 divide over the 112 cases.
 
 ## 0253-opencl-kq-idg-iq4_nl-kernel.patch
 
@@ -13892,7 +13895,7 @@ build: `KQ_IDG_RED` (2 the CPU test's column mutation, 3 the card gate's skip-la
 **Compile** (`measured-here`, offline, no card): the program's text (`kq_i8_ops.inc` + `mul_mv_iq_q8_1.cl`, the
 one-column build's defines plus `-DKQ_IDG=1`) compiles for the B60's target; the kernel reads grf 128, simd 16,
 slm 1,024 (the codebook's local copy), scratch 0, no stack call, no `_1_` retry. The `KQ_IDG_RED=3` form compiles
-the same way. This section's compile check ran on no card. Card evidence (CHANGELOG, Arc Pro B60 at 200 W, `measured-here`): the verify cases with the arm 75 of 75 OK; the MUL_MAT_ID subset of 293 cases gives the same OK / FAIL set with and without it; the verify-shape replays 8 of 8; op rows IQ4_NL arm / today 0.93-0.99. Owed: the 112 `verify=` cases counted at min 2 and min 4.
+the same way. This section's compile check ran on no card. Card evidence (CHANGELOG, Arc Pro B60 uncapped (the default limit, 200 W), `measured-here`): the verify cases with the arm 75 of 75 OK; the MUL_MAT_ID subset of 293 cases gives the same OK / FAIL set with and without it; the verify-shape replays 8 of 8; op rows IQ4_NL arm / today 0.93-0.99. Owed: the 112 `verify=` cases counted at min 2 and min 4.
 
 **Where this differs from the reference and from stage 3c** (`code`): the reference's tiny path runs 4..8 rows
 through its prefill fp16 DPAS tile (its own decode once per block, fp16 math, float out); this arm keeps the int8
@@ -13964,7 +13967,7 @@ from the model's top-k over the expert count, and -1 is an expert cache's marker
 branch and no test for it; the behaviour is stated, not tested.
 
 **Checked** (`measured-here`, on the applied tree's build above the patches): the OpenCL backend compiles and
-links; `test-opencl-kq-i8` is green (0 FAIL lines, exit 0). Card evidence for what the CPU cannot reach (CHANGELOG, Arc Pro B60 at 200 W, `measured-here`): the grouped launch and the route ran in the 75 of 75 OK verify cases and the 8 of 8 replays. Owed: the TAKEN lines are not recorded.
+links; `test-opencl-kq-i8` is green (0 FAIL lines, exit 0). Card evidence for what the CPU cannot reach (CHANGELOG, Arc Pro B60 uncapped (the default limit, 200 W), `measured-here`): the grouped launch and the route ran in the 75 of 75 OK verify cases and the 8 of 8 replays. Owed: the TAKEN lines are not recorded.
 
 ## 0255-opencl-kq-idg-q8_0.patch
 
@@ -13991,7 +13994,7 @@ falls through to today's per-pair launch, which is untouched.
 target and the `KQ_IDG_RED=3` form does too; both kernels read grf 128, simd 16, scratch 0, no stack call, no
 `_1_` retry (the two retried kernels of the program are the pre-existing top-k ones, as in the base text); the
 applied tree's OpenCL backend compiles and links and `test-opencl-kq-i8` is green, 0 FAIL lines, exit 0. Card
-evidence (CHANGELOG, Arc Pro B60 at 200 W, `measured-here`): Q8_0 down op rows arm / today 0.795-0.996, the mutant's counts below. Owed: the Q8_0 TAKEN line is not recorded, nor are the counts split by type.
+evidence (CHANGELOG, Arc Pro B60 uncapped (the default limit, 200 W), `measured-here`): Q8_0 down op rows arm / today 0.795-0.996, the mutant's counts below. Owed: the Q8_0 TAKEN line is not recorded, nor are the counts split by type.
 
 **Card numbers the arm is expected to show** (`code`, read off this repository's own tables): the 112 cases are
 4 routings x T 2..8 x 4 projections (`tests/test-backend-ops.cpp:14298-14304`), and the largest tile a routing's
@@ -14002,7 +14005,7 @@ mutation line `if (te.z >= 2 && c == te.z - 1) continue;` (`kernels/mul_mv_iq_q8
 cases (7 row counts x 4 projections) stay OK and the 84 `real` / `same` / `dup` cases FAIL. With the default
 minimum 4 the T = 2 and T = 3 cases (32 = 4 routings x 2 row counts x 4 projections) stay on today's per-pair
 launch and are OK; of the 80 that take the arm the 20 `dist` ones (5 row counts x 4 projections) are OK: 60 FAIL /
-52 OK. Any other split is a finding, not a pass. Measured (CHANGELOG, Arc Pro B60 at 200 W): the mutant failed 49 of 66 cases at min 2 and 13 of 36 at min 4. These are not the 84 and 60 above, and the record names neither the cases counted nor why the arm's run held 75 verify cases, not 112; the prediction is the code's count over all 112 and the two are not reconciled. Owed: the 112-case run with each case's OK / FAIL.
+52 OK. Any other split is a finding, not a pass. Measured (CHANGELOG, Arc Pro B60 uncapped (the default limit, 200 W)): the mutant failed 49 of 66 cases at min 2 and 13 of 36 at min 4. These are not the 84 and 60 above, and the record names neither the cases counted nor why the arm's run held 75 verify cases, not 112; the prediction is the code's count over all 112 and the two are not reconciled. Owed: the 112-case run with each case's OK / FAIL.
 
 ## 0256-opencl-kq-idg-dispatch-ignored-once.patch
 
@@ -14100,7 +14103,7 @@ valid; the kernel, the launch and the alias test are compile-checked only.
 **Gain** (`inference`, not measured here): one launch and one read-and-write pass of the conv's output a call without
 taps. No card figure for the conv's tail exists today.
 
-**Card evidence** (`measured-here`, the B60 at 200 W): the twin green with the switch unset (step 1) and with it on
+**Card evidence** (`measured-here`, the B60 uncapped (the default limit, 200 W)): the twin green with the switch unset (step 1) and with it on
 (step 2); the red case of step 3 red by its rule; a build of the fused program made to fail through
 `GGML_OPENCL_CONV_ADD_OPTS` refused `not-built`, as specified; KL against the CPU base the same on and off at 2k
 and at 32k; served, the arm on and off answered right (step 4), but the log proves no fused launch (nothing counts
@@ -14255,7 +14258,7 @@ multiply being the difference; they are not a rate. No inline vISA is used: that
 card and names its loop then (the candidates the ISA shows are the int-to-float conversions before the scaling
 and the table's index arithmetic).
 
-**Card evidence** (`measured-here`, the B60 at 200 W): 0265's 40 cases green with the arm on, the mutation red by
+**Card evidence** (`measured-here`, the B60 uncapped (the default limit, 200 W)): 0265's 40 cases green with the arm on, the mutation red by
 its rule, both TAKEN lines in the served logs, the rates and the KL rows; they are listed at the end of 0267's
 section, after the steps and the expected numbers. No card case reaches
 the blocks past a multiple of 128 of K (the served K are 1,152 and 2,304): that path is compile-checked and
@@ -14368,7 +14371,7 @@ step the count of cases that RAN is 40 (the summary line), with 40 `ID2D ROUTE` 
 7. Served: the KL row against the CPU base with the arm off and on, and a two-lane and a
    two-request answer check (the pack's key).
 
-**Card evidence** (`measured-here`, the B60 at 200 W): the 40 op cases with the arm off and with the arm on under
+**Card evidence** (`measured-here`, the B60 uncapped (the default limit, 200 W)): the 40 op cases with the arm off and with the arm on under
 `GGML_OPENCL_BOUNDS=1`, both green; a random-data dry run (16 cases, the bounds check on); the RED-4 mutant red
 by its rule (the option reached the program); Inkling 2 Mini's exported MUL_MAT_ID graph-op rows replayed with
 the arm on, green; the not-i8 refusal and the ignored value `=2` as specified; served requests with 24-row and
@@ -14396,8 +14399,10 @@ file.
 **Test** (`code`): `tests/python/test_inkling_defaults_sites.py` at this commit: `Ran 9 tests`, `OK` - the two
 red port methods hold and the other seven stay green.
 
-**On the card** (`measured-here` owed): the served graph's node list and the port's launches are not reachable
-from a CPU cell; a served start's shapes go to a card window.
+**On the card** (CHANGELOG, "Inkling 2 Mini: the code defaults are the production unit's", `measured-here`, Arc Pro B60
+uncapped (the default limit, 200 W)): the port with its split on against off, -0.00028 nats / -0.15 pt at 2k and -0.00008 /
+-0.10 pt at 32k, prefill at 32k +23.4 %. Owed: the served graph's node list and the port's launches, which a CPU cell
+cannot reach.
 
 ## 0269-inkling-switch-defaults.patch
 
@@ -14572,7 +14577,7 @@ point: it is added with the knob and runs only then. `graph_compute` on this bac
 (the launches are async and the host does not wait for them), so the design's phrase "existing completion point" names
 nothing here. The device's figures were measured on the card (see the CHANGELOG's entry for 0276-0279).
 
-**Counts** (`measured-here`, the B60 at 200 W, Inkling 2 Mini at the unit's line): a record's `kernel` is the
+**Counts** (`measured-here`, the B60 uncapped (the default limit, 200 W), Inkling 2 Mini at the unit's line): a record's `kernel` is the
 node's first launch; a node that launched more than one distinct kernel lists them, by name and count, in
 `ggml.kernels`. So two counts of kernel names exist and must not be mixed: by every launch (what the independent
 launch counter counts: 58 names in the completeness run, the trace the same 58) and by each node's first launch (50 in
@@ -14870,7 +14875,7 @@ default; the default is decided on the card A/B. `GGML_OPENCL_DYN_CONV_OPTS` app
 of 9; the site cell 7 of 7; each of the rule's nine terms red on its own row when dropped, the switch read as on
 when unset and as off for `1` each red on its rows, the model's guard dropped red on the site cell's three on cases,
 the CPU reference reading the next head's taps red on the twin's nine cases. **On the card**
-(`measured-here`, Arc Pro B60 at 200 W, the twins also on the Arc Pro B70 at 275 W): the twin bit-equal on both cards with
+(`measured-here`, Arc Pro B60 uncapped (the default limit, 200 W), the twins also on the Arc Pro B70 uncapped (the default limit, 275 W)): the twin bit-equal on both cards with
 the switch unset and on; the red builds red and the break refused; the site cell on an OpenCL layer with the op in the
 graph; the served graph's trace: the replaced nodes 6.274 to 0.907 ms a 1,024-row chunk and the launch check passed;
 served pairs -7.45 ms on the prompt pass; the greedy tokens identical to the switch off.
@@ -14945,7 +14950,7 @@ the program (one WARN a process): `-DCONV_DIRECT_RED=1` (the stored value's last
 of 24; the store cell 36 of 36; the site cell 4 of 4 and item C3's 7 of 7; each of the rule's 16 terms red on its own
 row when dropped, the store source's token count, the mode's two readings, the switch table's entry, the model's
 guard and the CPU reference's stream and input reads red on their rows. **On the card**
-(`measured-here`, Arc Pro B60 at 200 W, the twins also on the Arc Pro B70 at 275 W): the twin bit-equal on both cards with
+(`measured-here`, Arc Pro B60 uncapped (the default limit, 200 W), the twins also on the Arc Pro B70 uncapped (the default limit, 275 W)): the twin bit-equal on both cards with
 the switch at `direct` (unset and `1` report the op unsupported); the red builds red and the break refused; the site cell and the rollback cells on an
 OpenCL layer; the whole graph's device time -21.4 ms a 1,024-row chunk and -0.415 ms a verify step against the build
 before; served pairs -19.3 ms on the prompt pass; the greedy tokens identical to the switch off.

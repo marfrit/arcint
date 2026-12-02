@@ -363,7 +363,7 @@
 - GGML_OPENCL_KQ_MM_ID_I8_2D=1 (development toward 1.8.5, opt-in, off by
   default; patches 0264-0267): a prompt batch's MUL_MAT_ID over IQ4_NL or
   Q8_0 experts on Xe2 on the 2D-block int8 GEMM (2D block reads, no local
-  memory). B60 at 200 W, Inkling 2 Mini: KL against the CPU bases the same
+  memory). B60 uncapped (the default limit, 200 W), Inkling 2 Mini: KL against the CPU bases the same
   on and off (0.008307 nats at 2k, 0.015284 at 32k), prefill at 32k +4.6 %
   (1,048 -> 1,098 t/s, two pairs), decode level. A two-lane check is owed
   before a default.
@@ -372,7 +372,7 @@
   its residual in the conv kernel's store (one launch fewer a call), and
   with the tail the scale behind it and the stream's add too. Unset reads
   `tail`; `1` keeps the residual add alone, `0` or `off` turns it off.
-  B60 at 200 W: the fused form bit-equal to the chain in the twin cases,
+  B60 uncapped (the default limit, 200 W): the fused form bit-equal to the chain in the twin cases,
   KL the same on and off at 2k and 32k.
 - Environment switches: docs/switches.md (operational, tuning, off, red
   case, diagnostic; the opt-in alternatives were removed in 0.8.1).

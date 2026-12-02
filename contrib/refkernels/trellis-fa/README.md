@@ -2555,7 +2555,9 @@ the code expansion only, not the two unexplained items above.
 
 `GGML_OPENCL_FA_PORT_SPLIT=1` (with `GGML_OPENCL_FA_PORT=1`; unset or 0: off). 0045's rule
 (llama.cpp CUDA's `parallel_blocks`) on the port's wave, for the global calls only.
-Built, not yet on a card.
+Card rows (`measured-here`, the B60 at 165 W): the CHANGELOG's 1.8.3 entry for 0223 / 0223b / 0223c (+2.0 % at depth 40,960,
+the split against the unsplit output 1.6e-9 to 5.9e-8 per case, KL 0.003425 nats / 98.57 % same top, the capital and the 44k
+needle right). Still owed: what is listed under "Owed, not in these rows" below.
 
 **Why** (`measured-here`, the B60, the unit's settings, a 1,024-token chunk at depth 40,960):
 the 8 global port calls take 455.7 ms of a 1,290-ms ubatch, 57 ms each; the 40 SWA calls

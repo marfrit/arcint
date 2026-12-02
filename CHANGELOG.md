@@ -26,7 +26,7 @@ picked it, instead of once per (row, expert) pair; the per-pair matvec body is k
 are today's. `GGML_OPENCL_KQ_ID_GROUP_MIN=2..8` sets the smallest row count that takes it (default 4). An
 invalid value of either switch prints one line a process and is ignored. Off, nothing changes.
 
-- Correctness, card-proven on the Arc Pro B60 (200 W): the verify cases with the arm 75 of 75 OK and without it
+- Correctness, card-proven on the Arc Pro B60 uncapped (the default limit, 200 W): the verify cases with the arm 75 of 75 OK and without it
   29 of 29; the MUL_MAT_ID suite subset of 293 cases gives the same OK / FAIL set with and without it; the
   deliberate mutant (the last pair of a group skipped) fails exactly the cases its rule predicts (49 of 66 at
   minimum 2, 13 of 36 at minimum 4); the verify-shape replays from Inkling 2 Mini's graph 8 of 8.
@@ -69,7 +69,7 @@ now count its prompt ids, its output ids (4 bytes an id) and its output text, so
 - Shown so far (`measured-here`, the unit tests, no card): the sixteen continuation cases green and the unit
   runner's 1,193 cases green; fourteen red builds, each failing exactly the cases its rule names (15 of the 16
   cases are failed by at least one; the entry-without-ids case is a control).
-- On the card (`measured-here`, the B60 at 200 W, served Inkling 2 Mini, a fresh unit): two-turn continuations
+- On the card (`measured-here`, the B60 uncapped (the default limit, 200 W), served Inkling 2 Mini, a fresh unit): two-turn continuations
   with `arcint.return_output_ids`, one streamed and one non-streamed with a reasoning-bearing first turn: the
   second turn's cached tokens equal the first turn's prompt plus output exactly (26 + 50 = 76, 32 + 55 = 87),
   `arcint.output_ids` holds the first turn's output tokens, no fallback line, the answers right. A first turn cut
@@ -86,7 +86,7 @@ output fewer a call; the scale stays its own node and its own kernel. `1` turns 
 any on word of the Inkling switches' text rule). A match the rule refuses runs the chain as before and says why once
 a reason. Off, nothing changes.
 
-- Card evidence (`measured-here`, the B60 at 200 W): the twin cases of `test-backend-ops` (the fused form against
+- Card evidence (`measured-here`, the B60 uncapped (the default limit, 200 W)): the twin cases of `test-backend-ops` (the fused form against
   the chain it replaces, bit-equal halves in one run) green with the switch unset and with it on; the red kernel
   case (`-DSSM_CONV_ADD_RED=3`) red by its rule; a build of the fused program made to fail refused `not-built`, as
   specified; KL against the CPU base the same on and off at 2k and at 32k; served, the arm on and off answered right,
@@ -135,7 +135,7 @@ on a default.
   rule since reads the name anywhere. Correctness rests on the KL rows and the capital: 12 of 12 right.
   So the P185DFLT window ended FAIL (answers) on an answer check that is arm-independent: all arms alike, the
   sampled capital right in every row. A later window (2026-11-30) ran the defaults smoke clean.
-- The unset start, on the B60 at 200 W: with nothing set the KL row reproduces the unit's line (0.008307 nats at 2k,
+- The unset start, on the B60 uncapped (the default limit, 200 W): with nothing set the KL row reproduces the unit's line (0.008307 nats at 2k,
   exactly). Served, one sampled request an arm, unset against all switches off: 54.2 against 81.3 ms a verify step,
   warm prefill 902 against 693 t/s; the off arm ran at 36,864 cells with the full-size cache, the unset arm at
   262,144 with the window cache.
@@ -156,11 +156,11 @@ changes.
 - Checked without a card: the rule's 363 checks green and each of its five mutations red on the checks it names;
   the program compiles for the card's target in five variants at 256 GRF with no spill, no retry and no call;
   the kernels of the programs that share its helper text are unchanged, 169 of 169.
-- Card evidence, on the B60 at 200 W, served Inkling 2 Mini. KL against the registered CPU bases, the same with the
+- Card evidence, on the B60 uncapped (the default limit, 200 W), served Inkling 2 Mini. KL against the registered CPU bases, the same with the
   arm on and off: 0.008307 nats / 96.676 % top-1 at 2k, 0.015284 nats / 96.686 % at 32k. Served prefill at 32k,
   two pairs: 1,048 and 1,046 t/s off, 1,098 and 1,094 t/s on (+4.6 %). Decode per verify step: level. MUL_MAT_ID in
   a 1,024-token chunk: 367.5 -> 324.3 ms. The op screen: 1.23x over 20 cases.
-- Also run on the card (`measured-here`, the B60 at 200 W): the 40 op cases with the arm off and with the arm on under
+- Also run on the card (`measured-here`, the B60 uncapped (the default limit, 200 W)): the 40 op cases with the arm off and with the arm on under
   `GGML_OPENCL_BOUNDS=1`, both green; a random-data dry run (16 cases, the bounds check on); the RED-4 mutant red
   by its rule (the option reached the program); Inkling 2 Mini's exported MUL_MAT_ID graph-op rows replayed with
   the arm on, green; the not-i8 refusal and the ignored value `=2` as specified; served requests with 24-row and
@@ -192,7 +192,7 @@ differently from the defaults entry above, whose set texts were 1.8.4's:
 - Shown so far (`measured-here`, the recipe host, no card): the parse cell 523 of 523 checks, the site cell (the
   model's reader sites and the graph inputs' reader, through the CPU graph) 17 of 17, the source cell 10 of 10, and
   each red arm of the parse red on the rows it names.
-- On the card (`measured-here`, the B60 at 200 W, served Inkling 2 Mini, four fresh processes: every switch `on`;
+- On the card (`measured-here`, the B60 uncapped (the default limit, 200 W), served Inkling 2 Mini, four fresh processes: every switch `on`;
   `OFF`; mode words and non-values mixed; every switch `bogus`): the TAKEN lines of the OpenCL backend's five reader
   sites and the model's follow each word's meaning, one WARN a switch a process for a word that is not a value, the
   answers right. With every switch unset the 2k KL against the registered CPU base is the unit's line (0.008307 nats,
@@ -212,7 +212,7 @@ is the trace's own, so a traced request pays a host wait no untraced request see
   structure-only mode - and the implementation is what turns them green.
 - Shown so far (`measured-here`, the recipe host, no card): the package's 71 tests pass with the four trace tests among
   them; a test of another switch keeps the three lines it pins, byte-identical; each red arm is red on the rows it names.
-- On the card (`measured-here`, the B60 at 200 W, served Inkling 2 Mini at the unit's line): with the knob unset no
+- On the card (`measured-here`, the B60 uncapped (the default limit, 200 W), served Inkling 2 Mini at the unit's line): with the knob unset no
   trace line and no file, the same launch count for every kernel name as the build without the trace, the answers
   right; with the knob set, every launch the independent launch counter saw is named in the trace (58 kernel names,
   none differs; 0 unattributed), the probe reads 445.1 GB/s (98 % of the card's 456) and 2.28 us a launch, and the
@@ -335,7 +335,7 @@ path=cpu` line.
   of 7; the offline compile for both Arc Pro targets (B60, B70) without a spill, the store exactly the chain's
   operations, the conv programs' instructions unchanged; the package's 78 tests pass.
 - On the card (`measured-here`; Arc Pro B60 uncapped (the default limit, 200 W), Inkling 2 Mini IQ4_NL on the unit's line, against the
-  build of the commit before these patches; the twins also on the Arc Pro B70 at 275 W): the twin bit-equal on both
+  build of the commit before these patches; the twins also on the Arc Pro B70 uncapped (the default limit, 275 W)): the twin bit-equal on both
   cards with the switch unset and on, the red builds red and the break refused; the site cell on an OpenCL layer with
   the op in the graph (4 sites a cell layer); the generated ids identical off and on (3 prompts of 128 greedy ids,
   the first repeated in the process); the trace's device time of the nodes the op replaces, 6 traced requests an arm: a
@@ -372,7 +372,7 @@ op=DYN_CONV_DIRECT path=add reason=stream`; a node the OpenCL backend refuses ru
   (B60, B70) without a spill, the three kernels exactly the chain's operations, the conv programs' instructions
   unchanged; the package's 81 tests pass.
 - On the card (`measured-here`; Arc Pro B60 uncapped (the default limit, 200 W), Inkling 2 Mini IQ4_NL on the unit's line, against the
-  build before these patches; the twins also on the Arc Pro B70 at 275 W): the twin bit-equal on both cards with the
+  build before these patches; the twins also on the Arc Pro B70 uncapped (the default limit, 275 W)): the twin bit-equal on both cards with the
   switch at `direct` (unset and `1` report the op unsupported, as they must), including attention-post stream sites and short block starts (the window's own cases,
   with inputs every kernel reproduces exactly); the red builds red and the break refused; the site cell and the
   rollback cells on an OpenCL layer; the generated ids identical before, unset and `direct` (3 prompts of 128 greedy
@@ -473,8 +473,8 @@ power limits (Arc Pro B60 200 W, Arc Pro B70 275 W). SE: the standard error of t
   1,255.3 against 1,230.1 t/s: that pair is 1.8.3's measurement at 165 W (the 0220 entry below), not measured
   again. `=2` is now the Inkling unit's setting: the operator's decision, taken after its agent check passed.
   That is the unit's environment (the operator's), not the code's default. The same row is in `docs/switches.md`.
-- **The depth-mix check's red band, closed.** 1.8.3's test requires the norm-weight red to land in a fixed NMSE
-  band. On the card the per-row NMSE is 1.649, the CPU model's own value, with 36 of 36 rows in the band
+- **The FA port's tail-clip red band (0226b, RED=23, kv 12,288), closed.** 1.8.3's needle test requires the tail-clip
+  red to land in a fixed NMSE band. On the card the per-row NMSE is 1.649, the CPU model's own value, with 36 of 36 rows in the band
   (`measured-here`, Arc Pro B60); the 0.622 read earlier was `test-backend-ops`' own NMSE, a different quantity,
   not a second result.
 - **The three coder cells** (`coder-equivalence`, `coder-concurrency`, `coder-served`) stay in
@@ -963,7 +963,7 @@ contained one of 337 vocabulary words the tokenizer split (the `ignore_merges` r
 support, 1.8.0), and after the second tool call (tool call ids repeated across turns). Conversations begun on 1.8.1
 re-read once. A rare miss remains when the model samples a split the tokenizer would not produce; at q8_0 / q4_0
 K/V such a turn re-reads the whole prompt (1.8.1's checkpoint refusal; the write fix is planned for 1.8.3).
-Tested: the recipe's suite (51 / 51) and a card gate on the B60 (`measured-here`, the Inkling unit's flags: 21 of
+Tested: the recipe's suite (51 / 51) and a card gate on the B60 (`measured-here`, power not recorded, the Inkling unit's flags: 21 of
 21 word turns and 4 of 4 tool turns reused the cache, against 1 of 4 on 1.8.1; the agent and Dory answer and number
 their calls across turns) on the build ce51085d, whose code this release carries unchanged; on the release binary
 the tokenizer check only.
