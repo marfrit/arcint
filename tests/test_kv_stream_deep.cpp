@@ -2,7 +2,7 @@
 // layers over a context whose pages STREAM (the pool smaller than the context),
 // at the agent's shapes, q8_0 K / q4_0 V and f16. The streamed run's attention
 // output is compared byte for byte with an all-resident run over the same bytes.
-// Window 273 (B60): at 261,000 tokens a served chain answered garbage where
+// A card window (B60): at 261,000 tokens a served chain answered garbage where
 // every depth that fits the pool answered right -- the depth where pages moved.
 // This is the device-free arm of that finding: the CPU paged path moves each
 // layer's pages into the shared ring before its attention (0123zzzzz3), and the

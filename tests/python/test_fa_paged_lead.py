@@ -1,7 +1,7 @@
 """Patches 0129x/0129y/0129z's device-free gate: the dead next-graph lead's cause,
 its named early returns, and the verify-only request totals.
 
-Window 292 (`measured-here`, 65k B60): OVERLAP+DEBUG printed 2,240 "commands (lead)"
+A card window (`measured-here`, 65k B60): OVERLAP+DEBUG printed 2,240 "commands (lead)"
 lines and not one "next-graph lead" line; every request-end summary read "0 reused, 0
 re-copied"; and the VERIFY=1 arm with OVERLAP unset printed no totals at all.
 

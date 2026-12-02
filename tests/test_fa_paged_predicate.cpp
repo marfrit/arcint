@@ -1,6 +1,6 @@
 // Patch 0123zz's device-free cell: the paged FLASH_ATTN_EXT predicate's logic.
 //
-// Claude's a card window found every paged case "not supported [OpenCL]" on the B60
+// A card window found every paged case "not supported [OpenCL]" on the B60
 // before the kernel had run: the predicate is in
 // ggml/src/ggml-opencl/ggml-opencl-fa-paged.h, and supports_op calls it with the
 // tensors' values. This cell drives the same function over the agent's shapes and
@@ -14,7 +14,7 @@
 // tests/python/test_fa_gqa_i8.py's source-text cell (the kernel is not compiled
 // on the recipe host).
 //
-// Window 228 exposed two wrong values: the KV pair compared literals (Q4_0 is 2 in
+// A card window exposed two wrong values: the KV pair compared literals (Q4_0 is 2 in
 // ggml.h, not 4), so the agent's q8_0:q4_0 was declined while f16 passed; the test
 // now names the enums. The companion crash was the device-side page table: the
 // backend passed the tensor's base and ignored the used row, row 0 held INT32_MAX,
@@ -107,8 +107,8 @@ int main() {
     // agent has 6 (head, token) rows a token, so 10 tokens fill 60 rows on 8 tiles
     { auto s = agent_decode(); s.q_ne1 = 10; s.mask_ne1 = 10; CHECK(ggml_cl_fa_paged_form(s, agent_caps()) == 1, "a 10-token (60-row) verify takes the wide GQA call"); }
     // 0131m: past the cap a paged call never takes 0028's row blocks (their 8-row
-    // re-entries copied outside the overlap's chain; the 1.7.0 gate, card windows and
-    // 171a-e): 9-64 rows that are not wide take the conversion. Red: the row-block clause
+    // re-entries copied outside the overlap's chain; the 1.7.0 gate's card windows):
+    // 9-64 rows that are not wide take the conversion. Red: the row-block clause
     // of 0131k back in the predicate, and these read 1 (or refused)
     { auto s = agent_decode(); s.q_ne1 = 11; s.mask_ne1 = 11; CHECK(ggml_cl_fa_paged_form(s, agent_caps()) == 2, "11 tokens (66 rows) past the cap take the conversion, not the row blocks"); }
     { auto s = agent_decode(); s.q_ne1 = 20; s.mask_ne1 = 20; CHECK(ggml_cl_fa_paged_form(s, agent_caps()) == 2, "a 20-token question prefill (120 rows) takes the conversion"); }

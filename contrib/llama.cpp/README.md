@@ -5185,7 +5185,7 @@ return moved after the wrap (`FAIL: a copy larger than the ring does not finish
 the ring`).
 
 
-**Window 47 (`measured-here`, Claude, 2026-11-01, the A770, the coder with its unit's flags, the 1.3.0 package
+**Card window (`measured-here`, Claude, 2026-11-01, the A770, the coder with its unit's flags, the 1.3.0 package
 against this branch's binary f3ec32b, two rounds alternated):** a 40,365-token prompt sent twice with different
 final questions; the second request hits 97.5 % of the prefix (39,337 tokens) and so takes the checkpoint
 restore. Time to the first streamed byte: request 1 (cold) package 48.04 / 48.22 s, branch 47.92 / 47.96 s;
@@ -5416,7 +5416,7 @@ not promised to agree either way. The gate is the answer-level bar
 (`CLAUDE.md`) with an md5/argmax tripwire per fusion; `test-backend-ops`' NMSE
 cannot see the rounding-order mutation, which is why the tripwire exists.
 
-**Window 42, `measured-here` (the first card run).** Switch off 227/227 on both
+**Card window, `measured-here` (the first card run).** Switch off 227/227 on both
 cards; on, the A770 fails 45 of 227 and the B60 exits 134 after 6 failures
 (`clWaitForEvents` error -14, `CL_EXEC_STATUS_ERROR_FOR_EVENTS_IN_WAIT_LIST`).
 Every failure is `mode=40` (IMROPE) with `[ROPE] ERR 1.1-2.4`; the A770's values
@@ -5427,7 +5427,7 @@ right everywhere, the default path equal to the package binary: coder (A770)
 (B60) 39.37/39.35 vs 42.40/42.32 (-7 %), acceptance 39.0 -> 34.9 %; Flash-Next
 33.35/34.58 vs 33.95/33.93, expert hits 81.2 -> 83.5/82.9 %.
 
-**Window 43, `measured-here`: the defect, found and fixed (`code`).** The
+**Card window, `measured-here`: the defect, found and fixed (`code`).** The
 diagnostic print of round 3 read **pos=0/0/0/0 for all four position streams of
 every dispatch, 67 of 67** (`~/w42/diag74-a770.log`: `theta=0, cos=1, sin=0`,
 e.g. `n_dims=8192 ... sect=8190 secs=2730/2730/2730/0 pos=0/0/0/0`), while the
@@ -5509,7 +5509,7 @@ default-off switch, one hint in every row function, the volatile touch and the
 on, the guard removed) were each seen failing, and the C cells' two (stride,
 distance) likewise. Both cells are **source-text assertions**, not numerics.
 
-**Window 42, `measured-here` (the card run; the record).** Flash-Next,
+**Card window, `measured-here` (the card run; the record).** Flash-Next,
 `GGML_OPENCL_CPU_MISS_MAX=64`: level 0 34.12/34.40 t/s with **0 and 10 major
 faults** over the leg, level 1 34.28 t/s (in the run's spread), level 2
 30.12 and 33.73 with one leg at **+479,730 major faults**. The premise holds
@@ -5598,10 +5598,10 @@ Card arms (owed; Claude runs them in a card window, **not yet measured**):
    arm; if the accept counters differ, the switch stays off and the finding is
    recorded, not absorbed.
 
-Window 58 (`measured-here`, 2 rounds an arm, the bundle `LLAMA_MTP_KV_ONLY=1 LLAMA_SYNC_TRIM=2` against off):
+A card window (`measured-here`, 2 rounds an arm, the bundle `LLAMA_MTP_KV_ONLY=1 LLAMA_SYNC_TRIM=2` against off):
 the coder (A770) PASS, texts md5 identical, decode +1.8 / +2.0 / +1.8 %, prefill-41k 729.75 -> 777.80 (+6.6 %);
 the agent (B60) PASS, md5 identical, prefill equal (55k 715.85 -> 714.95, 138k 503.25 -> 502.70); Flash-Next (B60)
-PASS, prefill equal, decode 32.40 -> 32.90 inside a 4 % run spread. Window 57 (one run each) put the coder's
+PASS, prefill equal, decode 32.40 -> 32.90 inside a 4 % run spread. A card window (one run each) put the coder's
 prefill gain on 0080 and its decode gain on 0083 bit 2.
 
 
@@ -5891,10 +5891,10 @@ Bar: decode (the target phase with MTP on) improves; prefill stays inside the
 run's spread. The fork's own numbers (2 syncs + 2 blocking copies a graph,
 ~0.2 ms a small read) are its stack's; the B60 price is this window's to say.
 
-Window 58 (`measured-here`, 2 rounds an arm, the bundle `LLAMA_MTP_KV_ONLY=1 LLAMA_SYNC_TRIM=2` against off):
+A card window (`measured-here`, 2 rounds an arm, the bundle `LLAMA_MTP_KV_ONLY=1 LLAMA_SYNC_TRIM=2` against off):
 the coder (A770) PASS, texts md5 identical, decode +1.8 / +2.0 / +1.8 %, prefill-41k 729.75 -> 777.80 (+6.6 %);
 the agent (B60) PASS, md5 identical, prefill equal (55k 715.85 -> 714.95, 138k 503.25 -> 502.70); Flash-Next (B60)
-PASS, prefill equal, decode 32.40 -> 32.90 inside a 4 % run spread. Window 57 (one run each) put the coder's
+PASS, prefill equal, decode 32.40 -> 32.90 inside a 4 % run spread. A card window (one run each) put the coder's
 prefill gain on 0080 and its decode gain on 0083 bit 2.
 
 
@@ -6409,10 +6409,10 @@ reuse) now serves the recurrent input and all three hybrid inputs. The op-level 
 `tests/python/test_gdn_replay_hybrid_input.py` (text). Served (the agent on the B60, one run, `measured-here`): capital and the 138k needle right, texts
 md5 identical to off, no refused rollback; prefill 715.4 -> 690.5 t/s at 55k (-3.5 %) and 501.1 -> 494.1 at
 138k (-1.4 %). The agent A/B carries no decode metric, so there is no case for a default yet.
-Window 59 (the agent on the B60 at a 115,395-token prompt, one run an arm, `measured-here`): resident VRAM
+A card window (the agent on the B60 at a 115,395-token prompt, one run an arm, `measured-here`): resident VRAM
 22,814 against 23,390 MiB after load and 23,725 against 24,301 after the request (-576 MiB), decode 20.96 against
 21.03 t/s, prefill 214.9 against 211.5 s; the answer opens the same, its bytes differ (KL not measured).
-Window 61 (the agent on the B60, `measured-here`): the acceptance task greedy without thinking 10/10 with
+A card window (the agent on the B60, `measured-here`): the acceptance task greedy without thinking 10/10 with
 replay and 10/10 without (a different program); at `--n-ctx 262144` (the model's trained length) with replay the
 unit loads at 23,256 MiB resident (245,760 without replay: 23,390), a needle at 40 % of a 254,970-token prompt is
 right (731.5 s, 348.6 t/s), the peak is 24,199 of 24,480 MiB and GTT stays flat (64 MiB). A verify costs the same
@@ -6442,7 +6442,7 @@ The ids now go through `ggml_backend_tensor_set`.
 
 Turns on by default the two switches that measured a gain with nothing degrading: 0080's MTP KV-only pass
 (`LLAMA_MTP_KV_ONLY`, now on unless `=0`) and 0083's bit 2, the KV-cache rotation matrices kept on the device
-(`LLAMA_SYNC_TRIM` now 2 unless set; `0` restores upstream). Window 58 (`measured-here`, 2 rounds an arm against
+(`LLAMA_SYNC_TRIM` now 2 unless set; `0` restores upstream). A card window (`measured-here`, 2 rounds an arm against
 off): the coder (A770) decode +1.8 / +2.0 / +1.8 %, prefill-41k +6.6 %, texts md5 identical; the agent and
 Flash-Next equal (Flash-Next's qwen4exp graph has no KV-only pass). Every other switch of the series stays off:
 0081 rows, 0082, 0083 bits 1 and 4 and 0084 gave nothing; 0088/0089 cost decode; replay (0086/0087/0091) is a
@@ -6922,7 +6922,7 @@ The index math was checked without a device (`tools/q3k_layout_emul.py`, `measur
 
 **The review's lows** (on ca3111ac / a05b036e). A view that is one whole slice of a planar base at a slice-aligned offset (a 2-D slice of a 3-D weight: the base's ne0 ne1, offset a multiple of the slice) is accepted again (`ggml_cl_lb_whole_slice`), since the kernels take their planes at the view's offset and its block count from it, which is that slice's; `test_mul_mat_reshape3d` has the case (slice 2 of 3). The Q3_K 2D branch has the K-quant branch's `ne00 < 2^23` guard. `tests/test_planes.cpp` compares the direct path's planes against the block struct's layout and checks the slice rule. Kernel text unchanged: the card numbers of a05b036e apply.
 
-Card record (`measured-here`, the operator's windows): a card window on aa0720c3 green on both cards, Q3_K `MUL_MAT` 178 OK / 0 FAIL, the full `MUL_MAT` 2,725 OK / 0 FAIL to completion, `GET_ROWS` green; `-DQ3K_RED` 179 FAIL; `-DQ3K_BREAK_BUILD` drops Q3_K alone, keyed per program; `GGML_OPENCL_KQ_FEW=0` and `GGML_OPENCL_KQ_MV_NCOLS=8` green, their reds red; `MUL_MAT_ID` only the B60's 76 MXFP4 failures of the tree without 0116; no engine reset. Window 190 on a05b036e: the dry runs clean (the 2D case without a fallback key, the crash case declined `reason=view`).
+Card record (`measured-here`, the operator's windows): a card window on aa0720c3 green on both cards, Q3_K `MUL_MAT` 178 OK / 0 FAIL, the full `MUL_MAT` 2,725 OK / 0 FAIL to completion, `GET_ROWS` green; `-DQ3K_RED` 179 FAIL; `-DQ3K_BREAK_BUILD` drops Q3_K alone, keyed per program; `GGML_OPENCL_KQ_FEW=0` and `GGML_OPENCL_KQ_MV_NCOLS=8` green, their reds red; `MUL_MAT_ID` only the B60's 76 MXFP4 failures of the tree without 0116; no engine reset. A card window on a05b036e: the dry runs clean (the 2D case without a fallback key, the crash case declined `reason=view`).
 
 **The first card numbers** (b6d0e532, `measured-here`, the operator's runs). Correctness: the kernels build on both cards, `-DQ3K_RED` fails 86 cases, `GET_ROWS` green; `MUL_MAT` crashed (above). The B60's 76 MXFP4 `MUL_MAT_ID` failures occur on the tree without 0116 too. B60, us a product, Q3_K / Q4_K, 4096 x 14336: 78 / 78 at 1 column, 78-79 / 85-87 at 2-8, 97-99 / 136-140 at 9-16; at 6 columns ffn_down 129 / 158, ffn_gate / up 112 / 122. Prompts on the tile GEMM about 2x Q4_K: 4096 x 14336 at 512 columns 1,816 / 826, ffn_down 2,442 / 1,191. Arms: `GGML_OPENCL_KQ_MV_NCOLS=8` 145-475 us at 2-8 columns (far worse: the few-column kernel stays the default), `-DQ3K_ONE_TERM` about equal (75 us at 1 column; the two-term default stays).
 
@@ -7322,7 +7322,7 @@ kernel stayed null. Evidence `code` (the source order) + `measured-here`
   `GGML_OPENCL_FA_PAGED_DUMP=1` logs what a paged launch is handed: `n_kv`,
   page size, the table row and its byte offset, the pool's and the ring's row
   counts and nb1/nb2 for K and V, and the table row's entries read back.
-- **Window 232's bindings are right and the failure is inside one type path.**
+- **Card window's bindings are right and the failure is inside one type path.**
   The dump shows, for a failing q8_0:q4_0 ring case and the passing f16 ring case
   at the same shape, the same table, the same pool/ring row counts and the
   strides the tensors have (q8_0 K 1088/272, q4_0 V 576/144; f16 2048/512); the
@@ -7345,7 +7345,7 @@ kernel stayed null. Evidence `code` (the source order) + `measured-here`
   (true) and flips every clause (each must refuse), plus prompts and 1-row
   decode; `tests/python/test_fa_gqa_i8.py` asserts the attribute is immediately
   followed by the kernel (nothing between).
-- **Window 228's two bugs, fixed:** the KV clause compared enum *literals*
+- **Card window's two bugs, fixed:** the KV clause compared enum *literals*
   (`Q4_0` is 2 in ggml.h, not 4), so the agent's q8_0:q4_0 pair was declined
   while f16 passed; the header now names `GGML_TYPE_*`. And the table row: the
   backend passed a device tensor's base and ignored the used row, so the kernel
@@ -7366,7 +7366,7 @@ kernel stayed null. Evidence `code` (the source order) + `measured-here`
 
 ## 0123zzz-tests-fa-paged-pair-isolation.patch
 
-Window 232's pair isolation, three paged cases next to 0123's (design: increment
+A card window's pair isolation, three paged cases next to 0123's (design: increment
 I3; no kernel change). The bindings were cleared by the dump: a failing
 q8_0:q4_0 ring case and the passing f16 ring case at the same shape get the same
 table, pool/ring row counts and the strides those tensors have. So the failure
@@ -7552,7 +7552,7 @@ Two defects the round-3 build hit on the B60, a card window (`measured-here`).
    in the backend's ordinary buffer, while the serving stream uses USM. The
    dispatcher now copies a regular host store on the device (`clEnqueueCopyBuffer`
    from the host store's one AOS region, the plan through `clEnqueueReadBuffer`,
-   at most 1024 pages) and keeps the USM write path for serving. Window 273 then
+   at most 1024 pages) and keeps the USM write path for serving. A card window then
    showed the same case aborting on "neither USM nor one AOS region": the op test
    uploads its host store whole, and a whole q8_0/q4_0 write splits it into SoA
    planes (`measured-here`, 2026-11-14, facet 2). The dispatcher now
@@ -7691,7 +7691,7 @@ the tile-sized kernel arrays back (wide-verify3 f165bf9c has them).
 
 *Retracted* (2026-11-14). A first reading called the 16-tile
 build defective: one greedy 256-token answer after a 22-token question over
-122,880 tokens came back empty in all five 16-tile arms. Window 248 then gave
+122,880 tokens came back empty in all five 16-tile arms. A card window then gave
 the same empty answer at 8 tiles, and a card window measured the position: the
 package 1.6.2 itself answers it empty, and 30 samples at temperature 1 end at
 once 16 times on the package, 12 on this patch and 11 with it switched off.
@@ -7760,7 +7760,7 @@ it streamed.
 
 ## 0129j-kv-stream-paged-layers-table-both-rows.patch
 
-Window 284 (`measured-here`) read `max slot 2147483647 of pool pages 19, max
+A card window (`measured-here`) read `max slot 2147483647 of pool pages 19, max
 ring -1` for the 2-layer op case: its `initialize_tensors` filled only one
 table row (`table[n_pages() + i]`), so row 0 held the `INT32_MAX` fill and
 layer 0's kernel read slot `INT32_MAX` / no ring entry, and the queue failed
@@ -7799,7 +7799,7 @@ red arm that reads right proves nothing. `synchronize` drains the copy queue.
 
 ## 0129m-kv-stream-request-end-on-seq-rm.patch
 
-Window 284's served log: seven requests, two prepare lines, no request-end
+A card window's served log: seven requests, two prepare lines, no request-end
 line. The served path ends a request by removing its sequence from the cache
 (`llama_kv_cache::seq_rm`), not by `clear()`. The stream's `request_end()` is
 now called there when the removal covers the whole sequence (`p0 < 0 &&
@@ -7808,7 +7808,7 @@ once and not twice.
 
 ## 0129n-kv-stream-paged-overlap-one-layer-lead.patch
 
-Window 286 (`code` + `measured-here`) shows 0129l's form is serial by
+A card window (`code` + `measured-here`) shows 0129l's form is serial by
 construction: its copies sit inside their own layer's FA dispatch and wait a
 marker of the compute queue taken there, so a copy starts only when the
 compute queue reaches that layer, and the FA waits for it -- plus a marker, a
@@ -7831,7 +7831,7 @@ after coalescing and the bytes. The plan-text byte count is `2 x pages` before.
 
 ## 0129p-kv-stream-request-end-api.patch
 
-Window 286 (`measured-here`): zero request-end lines in four served arms. A
+A card window (`measured-here`): zero request-end lines in four served arms. A
 served request is not ended by `seq_rm` -- the cache keeps the prefix for reuse
 and the removal comes at the NEXT request on the divergent tail. The line now
 sits where a completion ends: `llama_memory_request_end(mem)` (llama.h;
@@ -7867,7 +7867,7 @@ Five corrections to `0129n`, all from reading it (`code`):
 
 ## 0129r-kv-stream-request-end-counts.patch
 
-Window 288 (`code` + `measured-here`): zero request-end lines with 0129p in every served
+A card window (`code` + `measured-here`): zero request-end lines with 0129p in every served
 arm, though `generate_spec_lane` calls it (backend_llama.cpp:2605, the MTP-5 path). From the
 code: `llama_kv_stream::request_end()` returned when `logged_first` was false, but
 `logged_first` stays true after the first line a stream ever printed, and `prepare()` prints
@@ -7921,7 +7921,7 @@ one chunk must mismatch -- proof the comparison can fail without a race. `=1` un
 
 ## 0129u-kv-stream-paged-next-graph-head-lead.patch
 
-Window 289b (`measured-here`) + `0129n`'s code: node 0's copies are the exposed 28.0 ms gap
+A card window (`measured-here`) + `0129n`'s code: node 0's copies are the exposed 28.0 ms gap
 before the first paged FA of every graph. From the code, node 0's copy waits a compute-queue
 marker taken at that dispatch, so it starts only after every kernel before FA 0 (the graph's
 stems and the first GDN layers), and node 1's copies follow it on one in-order copy queue;
@@ -7957,7 +7957,7 @@ DEBUG line now carries both chain lengths ("chain %d, prefetched by chain %d").
 
 ## 0129w-kv-stream-request-summary-and-hybrid-request-end.patch
 
-Window 290 (`measured-here` + `code`): the VERIFY=2 self-test fired correctly (1 of 312 chunk
+A card window (`measured-here` + `code`): the VERIFY=2 self-test fired correctly (1 of 312 chunk
 hashes differed, the flipped byte), but three lines stayed silent.
 - The self-test line tested `o.v_nodes == 0` after `o.v_nodes++`, so it could never print;
   the flag is taken before the increment.
@@ -7981,7 +7981,7 @@ The red half of 0130b (`code`): the 4-7 row decode kernel's depths with quantize
 op case. 0016's depth arms stop at 131,072 and are f16, and the 0088 arms reach 131,072 at 1-3
 rows only, so the served decode (q8_0 K / q4_0 V, head 256, 24 query heads on 4, 4-7 rows) was
 tested at 4,096 and 1,013 but never at 65k or 240k. Added: those types at 4, 5, 6 and 7 rows,
-4,096 / 65,536 / 245,760 keys, eval and perf. Window 291's unitrace says a call at 240k reads
+4,096 / 65,536 / 245,760 keys, eval and perf. A card window's unitrace says a call at 240k reads
 ~938 keys a split and takes 8.34 ms in this form, so this is the case the switch is red against.
 
 ## 0130b-fa-decode-v2-double-buffered-v-stage.patch
@@ -8001,7 +8001,7 @@ built count and the local bytes. The 1-3 row q8q4 split kernel is untouched.
 
 ## 0130c-kv-stream-paged-lead-reachability-and-request-totals.patch
 
-Window 292 (`measured-here`) + `code`. This patch carries 0129x, 0129y and 0129z folded
+A card window (`measured-here`) + `code`. This patch carries 0129x, 0129y and 0129z folded
 (numbers kept in its comments):
 - **0129x, the dead lead's cause.** `ggml_cl_fa_paged_overlap_after` -- which issues the next
   layer's copies one layer ahead AND, at a graph's last paged FA, calls
@@ -8074,7 +8074,7 @@ buffer P V reads, before the products: the red op cases. The gate is device-free
 
 ## 0130g-fa-paged-post-selftest.patch
 
-`code` for the mechanism; the card number is owed (no GPU in this session). Window 294's
+`code` for the mechanism; the card number is owed (no GPU in this session). A card window's
 NOCONSUME arms printed `post-FA changes 0` on every request-end line at both depths, so
 VERIFY=3's collect and compare path had never been seen to fire. `GGML_OPENCL_FA_PAGED_VERIFY_SELFTEST=3`
 writes ONE byte (pattern 1 byte, offset = the first streamed row's chunk 0) into the K slot on
@@ -8225,7 +8225,7 @@ review that wants them apart splits the hunks).
 
 - **0131c, no marker.** 0130p stamped with `clEnqueueMarkerWithWaitList`, four with output
   events on the compute queue per split-decode FA, a copy-start marker carrying the copy's
-  same wait list and an unflushed copy-end marker on the copy queue. Window 299 measured
+  same wait list and an unflushed copy-end marker on the copy queue. A card window measured
   the overlap's whole gain gone with the switch unset (451.9 ms/step against 261.3/262.1
   before 0130p) and 0131b's early return only hid it while the switch was off. Now:
   `enqueue_ndrange_kernel` hands out its command's event on request, `k_split`'s event is
@@ -8365,15 +8365,15 @@ prefetch into ring slot 0 was neither waited nor invalidated, and the next graph
 pages (`code`).
 
 Found by the 1.7.0 gate (`measured-here`, the B60, Qwen3.8-27B UD-Q5_K_M, q8_0:q4_0, MTP 5): with
-the overlap the served answer moved with timing and differed from the serial stream's (window
-170n at 120k; 171a at 30k with a 256 MiB window: answer md5 1759821941af against 5f932b72915b).
-Switching the prefetch off, or never reusing it, gave the serial answer bit for bit (171a);
+the overlap the served answer moved with timing and differed from the serial stream's (at 120k;
+at 30k with a 256 MiB window: answer md5 1759821941af against 5f932b72915b).
+Switching the prefetch off, or never reusing it, gave the serial answer bit for bit;
 `VERIFY=1` found node 0's reused ring row 0 different from host page 0 in all 8,216 chunks, once
-a run (171b): the question's prefill (about 20 tokens, 120 rows) is the one row-block graph of
+a run: the question's prefill (about 20 tokens, 120 rows) is the one row-block graph of
 each request, and the question's K/V cached from it changed the next request's answer. A store
-generation guarding the host store (an earlier 0131m) refused nothing and cured nothing (171c);
+generation guarding the host store (an earlier 0131m) refused nothing and cured nothing;
 `GGML_OPENCL_FA_ROW_BLOCKS=0` on the unchanged release candidate made the timing-slowed overlap equal
-to the serial stream for the first time (171e: 30k and 120k, md5, accepted drafts and verifies),
+to the serial stream for the first time (30k and 120k, md5, accepted drafts and verifies),
 while at full speed the answer still moved: a second defect, 0131n.
 
 The wide call's dispatch condition (`gqa_wide`) also requires the split's merge kernel, which its
@@ -8405,12 +8405,12 @@ The prompt's K/V went into the cache from attention that may have read another l
 (reasoning: that is how a wrong read in the prompt changes the next request's answer; the read
 itself was not observed, VERIFY's host waits close the window).
 
-Found by the 1.7.0 gate's a card window (`measured-here`, the B60, Q5, 256 MiB window, 30k, row
+Found by a card window of the 1.7.0 gate (`measured-here`, the B60, Q5, 256 MiB window, 30k, row
 blocks off in every arm): the overlap without the cross-step reuse (`NOREUSE` x2, `NOLEAD` x2) still
 gave three answers other than the serial one (md5 5f932b72915b x3, 4477046395ac against
 98d05d0226bc), while the arm that issues no copy ahead of its own attention (`NOAHEAD`, reuse on)
 equalled the serial stream in both runs, as did `VERIFY=4` (0 pre-read mismatches). The cross-step
-reuse was not the cause; NOLEAD's equality in 171a was timing.
+reuse was not the cause; NOLEAD's equality in that run was timing.
 
 Gate: `tests/python/test_fa_paged_overlap_order.py` (the after-step is the guard, and no exit
 calls it by hand; red on the 0131m tree). Card arms: a card window (0131m + 0131n, the B60, Q5): the
