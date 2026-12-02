@@ -41,7 +41,7 @@ checkpoint is [kv-checkpoint-restore](kv-checkpoint-restore.md); finding the pre
 ## Current state
 
 The CPU rows are the recipe host's 8-thread CPU build at f16 KV (2026-11-22). The 1.8.0 and 1.8.1 card rows are on
-the Arc Pro B60 at 165 W (B60) / 220 W (B70), Inkling 2 Mini IQ4_NL, q8_0 KV. The default row toward 1.8.5 is on the
+the Arc Pro B60 at 165 W, Inkling 2 Mini, q8_0 KV. The default row toward 1.8.5 is on the
 Arc Pro B60 uncapped (the default limit, 200 W on the Arc Pro B60 / 275 W on the Arc Pro B70), the served
 configuration, K q8_0 / V q4_0, ubatch 1,024.
 
@@ -77,16 +77,16 @@ configuration, K q8_0 / V q4_0, ubatch 1,024.
 | resume against a full prefill (`swa_ckpt_probe`) | same top token in every arm; mean KL Inkling 0.001496, Dory `per_loop` 0.011592, Gemma 4 E4B 0.022537, inside the bar; the batch-shape floor 0 for each. Trim only (red): Dory 5.887903, Gemma 22.814130, top token differs; skipped on Inkling (its recurrent part refuses the trim) | CPU, f16 | `measured-here` |
 | Dory `last_loop` floor | the same prompt in another ubatch split 0.026827 nats; why the flag refuses it | CPU, f16 | `measured-here` |
 | depth 16,384, llama-bench, one repetition | Gemma 4 E4B pp 48.33 -> 61.56 t/s (+27 %), tg64 8.67 -> 12.56 (+45 %); Inkling pp 18.79 -> 19.87, tg16 7.34 -> 7.94 (weight-bound on the CPU, no separable effect) | CPU, f16 | `measured-here` |
-| the full-size cache in 1.8.0 | about 99.6 KB of KV a token at q8_0: the B60 unit at 49,152 tokens; served decode after a 15,790-token prompt 20.5 t/s (q8_0) / 24.3 (f16) against llama-bench's 30.4 / 31.9 at 16,384 with the window | Arc Pro B60 | `measured-here` |
-| the window, 1.8.1 | 49,152 cells: VRAM 21,334 -> 17,382 MiB; decode after the 15,790-token prompt 20.6 -> 30.5 t/s (+48 %), prefill 333 -> 370; 131,072 and 262,144 cells: decode 30.4, needles at 120k and 250k right; 262,144: 20,918 MiB after load, 22,031 after the needle | Arc Pro B60, served | `measured-here` |
-| the spill guard's rows, 1.8.1 | the full-size cache at 65,536 cells fits (23,459 MiB predicted, 23,585 measured); at 131,072 it is refused (30,834) | Arc Pro B60 | `measured-here` |
+| the full-size cache in 1.8.0 | about 99.6 KB of KV a token at q8_0: the B60 unit at 49,152 tokens; served decode after a 15,790-token prompt 20.5 t/s (q8_0) / 24.3 (f16) against llama-bench's 30.4 / 31.9 at 16,384 with the window | Arc Pro B60 at 165 W | `measured-here` |
+| the window, 1.8.1 | 49,152 cells: VRAM 21,334 -> 17,382 MiB; decode after the 15,790-token prompt 20.6 -> 30.5 t/s (+48 %), prefill 333 -> 370; 131,072 and 262,144 cells: decode 30.4, needles at 120k and 250k right; 262,144: 20,918 MiB after load, 22,031 after the needle | Arc Pro B60 at 165 W, served | `measured-here` |
+| the spill guard's rows, 1.8.1 | the full-size cache at 65,536 cells fits (23,459 MiB predicted, 23,585 measured); at 131,072 it is refused (30,834) | Arc Pro B60 at 165 W | `measured-here` |
 | the default, toward 1.8.5 (window on minus off) | KL against the CPU base 0.00000 nats / 0.00 pt at 2,048 tokens, -0.00017 / +0.06 at 32,768; prefill at 32k 1,048 against 956 t/s (+9.6 %, both at 36,864 cells: without the window 262,144 cells do not start on the card); time per verify step at 32k -36 % | Arc Pro B60 uncapped, served, DSpark width 3, greedy, two alternating pairs an arm | `measured-here` |
-| two served agent runs (219 requests, prompts 19.6k to 128k tokens) | one full prefill each (the first request), 212 appends, 0 exact trims, 5 checkpoint restores (19-23 ms, 68.7 MiB at q8_0:q4_0), which re-read 1,156-4,291 tokens a turn, 22.8 s of 270 s of prefill wall | Arc Pro B60, Inkling 2 Mini with DSpark on the served configuration; cap not recorded | `measured-here` |
+| two served agent runs (219 requests, prompts 19.6k to 128k tokens) | one full prefill each (the first request), 212 appends, 0 exact trims, 5 checkpoint restores (19-23 ms, 68.7 MiB at q8_0:q4_0; each re-read 1,156-4,291 tokens); prompt tokens re-read 0.91 % and 1.53 % of each run's; the restores' re-read cost bounded above by 22.8 s of 270 s of prefill wall, below by 0. At most 4,291 tokens each at the 1,048 t/s of the 32k prefill row, the five re-read in about 20.5 s or less (`inferred`) | Arc Pro B60, Inkling 2 Mini with DSpark on the served configuration; cap not recorded | `measured-here` |
 
 The last row's cause is not separated: Inkling 2 Mini is hybrid, and the pin's hybrid `seq_rm` asks the recurrent
 part first (`src/llama-memory-hybrid-iswa.cpp:148-154`), which rolls back a bounded number of tokens, so a diverging
-turn restores without the window too. Two of the five restores cut back 63 and 78 tokens, inside the window rule's
-exact range, which points to the recurrent part (`inferred`).
+turn restores without the window too. Two of the five restores cut back 63 and 78 tokens (`measured-here`, the same two runs), inside the window
+rule's exact range, which points to the recurrent part (`inferred`).
 
 ### Open
 
@@ -97,7 +97,8 @@ exact range, which points to the recurrent part (`inferred`).
   `last_loop`, which today is refused only with the explicit flag (`code`).
 - **FreeToken's SWA pool** (windows kept at many cached prefixes, 0.2 of the full pool by default): the reference's
   mechanism, not built here; an operator question. Priced (`inferred`): what it can save is at most the restores'
-  re-reads, 22.8 s of 270 s of prefill wall in the two runs above, and as little as nothing where the recurrent
+  re-reads, the upper bound of 22.8 s of 270 s of prefill wall in the two runs above (about 20.5 s by the five
+  restores' sizes), and as little as nothing where the recurrent
   part forces the restore anyway; its memory is the pool beside the window.
 - **The ring's position-indexed write** of the vLLM port (a speculative rollback without a copy): the reference's
   mechanism, not built here; an operator question. Not priced: no measured rollback cost on record for arcint's

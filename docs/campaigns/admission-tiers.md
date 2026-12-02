@@ -22,14 +22,14 @@ needs, the tier of each model, operator decisions 2026-11-22 and 2026-11-23) is 
   projects the cache's on-card bytes for a flag value without allocating).
 - `/props`: `admission_tier` and `device_memory`.
 
-**Numbers** (`measured-here`; 1.8.1 at 165 W (B60) / 220 W (B70), 1.8.4 uncapped (the default limit, 200 W on the
-Arc Pro B60 / 275 W on the Arc Pro B70)):
+**Numbers** (`measured-here`; 1.8.1 at 165 W (B60) / 220 W (B70); 1.8.4 power not stated, the figures are memory
+sizes):
 - 1.8.1: every served configuration starts, the prediction within 106-172 MiB of the VRAM after the first request
   (the 27B agent on the B60 23,902 / 24,027 MiB, Flash-Next on the B70 26,122 / 26,294). Inkling 2 Mini on the B60 with
   the full-size SWA cache: 65,536 cells fit (23,459 / 23,585, a 60k needle answered), 131,072 refused (30,834).
   Flash-Next with a 40,000 MiB expert cache refused (53,627), `--llama-expert-cache 19107` suggested; that start
   measures 32,402 of the B70's 32,656 MiB after the first request (32,192 predicted).
-- 1.8.4: Inkling 2 Mini with DSpark at 262,144 cells on the B60 in a fresh container refused (24,500 of 24,480 MiB);
+- 1.8.4 (power not stated): Inkling 2 Mini with DSpark at 262,144 cells on the B60 in a fresh container refused (24,500 of 24,480 MiB);
   260,608 starts. A known limit since: with compute runtime 26.35 the driver holds about 341 MiB more than with
   26.27.
 
