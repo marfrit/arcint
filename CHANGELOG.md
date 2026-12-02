@@ -403,10 +403,16 @@ that the unit tests replay.
   12 of them new (both loops replayed at the lane's context and at `max_tokens`, the scope's begin and refill texts,
   the part check, and source scans that hold the engine to them), each new case red under at least one mutation; the
   package's 81 tests pass.
-- Card rows owed: the plain and the drafting loop at the lane's context (the same completion tokens) and a
-  continuation's cached tokens on the Arc Pro B60; a begin made to throw with the slot loan on, on the Arc Pro B70
-  (refused before the prefill with the begin text, the next request served); two concurrent drafting lanes on the
-  Arc Pro B60.
+- Card results (`measured-here`, 2026-12-02, a build of the code before the fix (patches and sources equal to development before it) against the fix build; power uncapped, the
+  default limit: 200 W on the Arc Pro B60, 275 W on the Arc Pro B70):
+  - Arc Pro B60, Qwen3.8-27B, one lane at a 2,048-token context with a 1,925-token prompt: 122 completion tokens with
+    MTP on and off, on base and fix alike (2048 - 1 - 1925; the drafting loop's budget matches the plain loop's).
+  - A stored two-turn Responses conversation (the second turn 493 tokens in the 2,048-token context): 476 cached tokens on base and fix.
+  - Two concurrent MTP lanes, five rounds: the answers are right on both builds; the combined verify's part check
+    never refused.
+  - Arc Pro B70, Qwen3.8-Flash-Next with the slot loan: the fix build lends and returns the slots (the server logs the refill as verified) on
+    a 9,250-token prompt. A build whose begin hook throws refuses the request with the begin message, runs no prefill
+    and keeps `/health` at 200. No kernel fault.
 
 ## 1.8.4 — 2026-11-29
 
