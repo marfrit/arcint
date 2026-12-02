@@ -248,7 +248,7 @@ times by width (Strata's `STRATA_SPEC_COST_TABLE` form, `generate.cpp:16495-1651
   measure rather than to assume: a verify of 4 tokens routes 40 (token, expert) pairs per layer and ~19 % of those
   are missed (`measured-here`, window 1), so each added row buys more misses, over a CPU-miss path with a cap
   (`measured-here`: caps 32-128 inside spread, 16 binds). The row cost is not linear and depends on the cache
-  state, so a measured cost, which includes the misses, is the only honest input. The ceiling stays 3 with the
+  state, so a measured cost, which includes the misses, is the only accurate input. The ceiling stays 3 with the
   0.5 floor; arm ceiling 4 (the fixed width 4 lost 5.5 %, but the policy would verify it only where `E/cost`
   rises, `inferred`). Prize: the oracle per answer is +2.5 % over width 3 (`measured-here`); a policy that learns
   within an answer collects part, so plan for 1-2 % and do not gate on more (an adoption does not need a minimum

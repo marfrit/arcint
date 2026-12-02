@@ -64,7 +64,7 @@ What the replay CANNOT be exact on, and what covers it:
      exit (the doc's open question); Strata's cost(t) is start-to-end inside
      the round (generate.cpp:16752-16767). The replay prints tp + tv against
      ms so the gap is visible; it feeds `ms` to the policy, as the whole-round
-     cost Strata learns is the honest one. A line with `ms` <= 0 is unknown:
+     cost Strata learns is the accurate one. A line with `ms` <= 0 is unknown:
      the replay learns no cost from it and says so.
   6. The trace's own host cost. On, the writer computes the head's top
      probability per draft (src/exec/mtp_trace.h): one host pass over the

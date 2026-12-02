@@ -2,7 +2,7 @@
 """The TTS gate: intelligibility of synthesized German, by round-trip
 (`docs/milestone-1.2.0.md` C4).
 
-There is no reference waveform: TTS is stochastic, and the honest answer-level
+There is no reference waveform: TTS is stochastic, and the accurate answer-level
 gate for "does it say the words" is the STT round trip. Each fixed sentence is
 synthesized through `/v1/audio/speech` (OpenAI shape, `voice` a name from the
 server's enrolled list, D5), saved as WAV, transcribed by the STT unit, and

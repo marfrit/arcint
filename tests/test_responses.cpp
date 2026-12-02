@@ -3118,7 +3118,7 @@ TEST(renderer_404_uses_the_responses_not_found_type) {
     CHECK_EQ(json::parse(r.error)["error"]["type"].get<std::string>(), std::string("not_found"));
 }
 
-// W6 follow-up 2: the load-time pre-flight that keeps /props honest before the
+// W6 follow-up 2: the load-time pre-flight that keeps /props accurate before the
 // first build. A non-UTF-8 vocabulary text or template means the material can
 // never be built; the loader marks the capability off at load.
 TEST(renderer_text_probe_refuses_non_utf8_vocabulary_or_template) {

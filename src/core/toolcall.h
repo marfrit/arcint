@@ -55,7 +55,7 @@ struct ToolCallParse {
 
 // `schemas` is optional. When present, the XML form's string parameter values
 // are coerced to the declared JSON types; without it every value stays a
-// string, which is the honest reading of the wire format.
+// string, which is the faithful reading of the wire format.
 ToolCallParse parse_qwen_tool_calls(std::string_view text, const ToolSchemas* schemas = nullptr);
 
 // Gemma 4's form (ChatDialect::Gemma4): its own tool-call marker pair around

@@ -240,7 +240,7 @@ frame-granularity.
 8. **Lazy population.** Whether a `clCreateBuffer` of 22 GiB makes the memory resident at creation or at first use
    is unknown (`inferred`: a first-use population would make the arena's first prefill the same cliff, only once).
    Touch at load (4.1) and read the fdinfo resident figure to see (question 3).
-9. **Accounting stays honest.** llama's memory breakdown asks buffer sizes (`llama-model.cpp:2528`); arena-backed
+9. **Accounting stays accurate.** llama's memory breakdown asks buffer sizes (`llama-model.cpp:2528`); arena-backed
    buffers report their own size, so those figures stay valid; the arena's total is added next to them.
 
 Not adopted from the references, with the reason (the README's "scoping out is a deviation" rule): the **elastic

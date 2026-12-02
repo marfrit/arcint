@@ -1546,7 +1546,7 @@ round 16's 26 layers. Growth would need the sum to cross 23,456 MiB, i.e.
 about 20 layers -- the tail has ~22 candidate layers beyond the ask, so the
 refusal is the outcome of such a demand.
 
-**The honest caveat: the parts do not reconcile with the measured peak.** The
+**The accurate caveat: the parts do not reconcile with the measured peak.** The
 round-16 depth arm peaked 24,438 MiB (`measured-here`), 5,698 MiB above what the
 parts above predict; §24a already recorded that the delta is not explained and
 owed the `need`/`reserve_matches` figures. So the card rule's accounting may

@@ -227,7 +227,7 @@ def test_foresight_reaches_the_oracle_without_the_verify_rows(tmp_path):
         ids = [x[t * k:(t + 1) * k] for t in range(1, 2) for x in g["ids"].values()]
         row_based.append(ecr._future_from_ids(layers, ids))
     old = sim("plan", lambda si: ecr.normalize(row_based[si]))
-    assert old < oracle, "the verify rows were enough (%r against %r): the synthetic is not honest" % (old, oracle)
+    assert old < oracle, "the verify rows were enough (%r against %r): the synthetic is not accurate" % (old, oracle)
 
 
 def test_learned_map_stays_in_its_request():

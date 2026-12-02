@@ -252,7 +252,7 @@ void Sampler::start_in_think_block(bool open, bool after_close) {
     think_lead_.clear();
     // loop-guard door: a fresh request starts with the door shut and no forced
     // closer in flight; the counters are per request too (a new Sampler per
-    // request anyway, but this keeps a reused sampler honest).
+    // request anyway, but this keeps a reused sampler accurate).
     loop_door_open_     = false;
     loop_door_lifted_   = false;
     loop_door_opened_   = false;
