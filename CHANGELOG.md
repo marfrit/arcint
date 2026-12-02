@@ -383,6 +383,31 @@ op=DYN_CONV_DIRECT path=add reason=stream`; a node the OpenCL backend refuses ru
   1,024-token prompt pass 810.9 ms to 791.7 ms (-19.3 ms, outside the spread), the verify step -0.30 ms inside the
   spread (no claim). The switch stays opt-in; a default would take its own KL row and task battery.
 
+**A slot-loan begin that throws is refused before the prefill, under its own name; the combined verify checks its
+parts** (the libllama engine; no switch). When the context's slot-loan begin (`--llama-slot-loan`) threw before it
+reported, the request ran its prefill on an unknown loan state and was then refused with the refill's text (`the slot
+loan's refill did not get the slots back exactly; the decode would read wrong rows`), which names the wrong
+mechanism. It is now refused right after the begin, before any prefill, with `the slot loan's begin threw before it
+reported; the loan's state is unknown, so the request is refused (a lent slot must never be read as an expert)`. A
+refill that did not get the slots back keeps its text and its refusal after the prefill; a loan not wanted, refused
+by the context or returned exactly is served as before. A target decode shared by several lanes reads each lane's
+logits rows at the earlier lanes' token counts summed, which holds only when every lane's part asks for all of its
+logits, as every verify the engine builds does. A part that asks for none now fails the step with `step_combined:
+part <k> (lane <seq>) asks for no logits; the rows of every later part would be read from the wrong lane` in the
+existing `slot: a shared step failed` line (a throw, so the release build keeps the check), and every lane in the
+step fails as for any failed step. The drafting loop's token budget at the lane's context and its round at budget 0
+were examined and found consistent with the plain loop (`code`); their arithmetic is unchanged, now in shared helpers
+that the unit tests replay.
+
+- Shown so far (`measured-here`, the recipe host, no card): the unit runner's 1,205 cases pass in the libllama build,
+  12 of them new (both loops replayed at the lane's context and at `max_tokens`, the scope's begin and refill texts,
+  the part check, and source scans that hold the engine to them), each new case red under at least one mutation; the
+  package's 81 tests pass.
+- Card rows owed: the plain and the drafting loop at the lane's context (the same completion tokens) and a
+  continuation's cached tokens on the Arc Pro B60; a begin made to throw with the slot loan on, on the Arc Pro B70
+  (refused before the prefill with the begin text, the next request served); two concurrent drafting lanes on the
+  Arc Pro B60.
+
 ## 1.8.4 — 2026-11-29
 
 Inkling 2 Mini's own speculative drafter, DSpark, behind `--llama-dflash-gguf` (opt-in; patches 0214-0218,
