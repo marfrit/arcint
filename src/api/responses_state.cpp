@@ -181,7 +181,7 @@ void remember(const Context& ctx, const PreparedResponse& prep,
     e->chat         = prep.chat.req;
     e->output_items = resource.contains("output") ? resource["output"] : nlohmann::json::array();
     e->prompt_tokens = prep.chat.prompt_tokens;
-    // feyntalk "stored output_ids": the ids of the prompt this turn served (the
+    // docs/campaigns/feyntalk.md "Stored output_ids" (on the qfndev branch): the ids of the prompt this turn served (the
     // route's one tokenisation, or explicit ids) and the ids it emitted
     e->prompt_ids          = prep.chat.input.prompt_ids.empty() ? prep.chat.input.prompt_ids_text
                                                                 : prep.chat.input.prompt_ids;

@@ -96,7 +96,7 @@ struct PreparedResponse {
 std::optional<HttpResult> prepare_response(const Context& ctx, ResponseRequest req,
                                            PreparedResponse& out, bool evict_on_error = true);
 
-// A turn's output ids (feyntalk "stored output_ids"): the id of every segment
+// A turn's output ids (docs/campaigns/feyntalk.md "Stored output_ids" (on the qfndev branch)): the id of every segment
 // drive handed out, in order, and the segments' text. `complete` only when every
 // segment carried an id >= 0; a turn with a part of a piece (id -1) keeps no ids
 // and no text.

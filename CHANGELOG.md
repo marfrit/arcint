@@ -762,7 +762,7 @@ answers right (`measured-here`). The defaults of the opt-in switches are unchang
   has it (`code`). On the B60 (`measured-here`, 2026-11-25): 0209's op test, 34 of 64 cases failing without 0209 and
   64 of 64 passing with it, over q8_0, q4_0, f16 and bf16 views; the probe's exact arms with the state read back, at
   q8_0 K / q4_0 V: without 0209 65.1 M / 79.1 M differing bytes and 129 of 129 differing logit rows, with it 0 bytes
-  and 1 of 129 rows (the decode row); and a served arcint at the Inkling unit's settings of the day (q8_0:q8_0) at
+  and 1 of 129 rows (the decode row), at `GGML_OPENCL_FA_DPAS2_SPLIT=1`; and a served arcint at the Inkling unit's settings of the day (q8_0:q8_0) at
   about 40k tokens: the read-back equal, KL against a full re-read 0.0010-0.0033 nats against a bar of 0.0317, the
   answers right, the restore 23-29 ms against a 45.5 s re-read. The probe's answer-level arm did not separate the
   trees and is not evidence (contrib/llama.cpp/README.md, 0209's section).

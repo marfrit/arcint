@@ -336,7 +336,7 @@
   (that lane drafts nothing that step; answers stay right); the KL gate
   against the CPU base is owed.
 - Context checkpoints (--llama-checkpoints N, --llama-checkpoint-step T):
-  per lane, the recurrent state at user messages and near the prompt's end,
+  per lane, the recurrent state (hybrid or recurrent models) or the window-sized SWA cache at user messages and near the prompt's end,
   in host memory; a follow-up or an edited message resumes from the newest
   at or below the shared prefix. No prefix cache across lanes or restarts.
 - Expert cache (Flash-Next; --llama-cpu-moe 48 --llama-expert-cache MIB

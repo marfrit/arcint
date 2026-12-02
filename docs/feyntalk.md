@@ -73,7 +73,7 @@ produce. A turn falls back to tokenizing its whole render when a stored piece lo
 `truncation: "auto"` dropped a reasoning block, or when the render does not start with the stored prompt and the
 emitted text (the engine logs the first fallback of each reason). With `arcint: {v: 1, return_output_ids: true}`
 the terminal resource carries `arcint.output_ids` (the turn's ids, `null` when not complete) and
-`arcint.output_ids_stored`; `false` gives only the flag. Without the field nothing in the body changes.
+`arcint.output_ids_stored`; `false` gives only the flag. Without the field the body is unchanged, token counts of a spliced continuation aside (`input_tokens` / `cached_tokens` may differ).
 
 ## Setting it up
 

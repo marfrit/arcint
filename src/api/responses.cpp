@@ -989,7 +989,7 @@ std::vector<ChatMessage> assistant_turns_of(const nlohmann::json& output_items) 
     return out;
 }
 
-// feyntalk "stored output_ids": why a continuation is tokenized whole. One INFO
+// docs/campaigns/feyntalk.md "Stored output_ids" (on the qfndev branch): why a continuation is tokenized whole. One INFO
 // line a process for each reason (at most three a process); the splice prints
 // nothing.
 enum class OutIdsFallback { NoIds = 0, Truncated = 1, RenderDiffers = 2 };
@@ -1153,7 +1153,7 @@ std::optional<HttpResult> prepare_response(const Context& ctx, ResponseRequest r
                                      "engine's differ", "arcint.render.prompt_sha256");
         }
     }
-    // feyntalk "stored output_ids": a continuation serves the stored prompt's
+    // docs/campaigns/feyntalk.md "Stored output_ids" (on the qfndev branch): a continuation serves the stored prompt's
     // ids, then the ids the model emitted for the stored turn, then the rest of
     // this turn's render tokenized on its own -- when the stored ids are
     // complete, no reasoning block was dropped, and the render starts with the
@@ -1479,7 +1479,7 @@ HttpResult run_response(const Context& ctx, PreparedResponse& prep, int slot) {
         r.content        = gen.content;
         raw_trace_write(r);
     }
-    // feyntalk "stored output_ids": the turn's ids, kept with the turn and, when
+    // docs/campaigns/feyntalk.md "Stored output_ids" (on the qfndev branch): the turn's ids, kept with the turn and, when
     // the request asked (arcint.return_output_ids), on the body
     const OutputIds out_ids = output_ids_of(pieces);
     const bool      stored  = will_remember(ctx, prep) && out_ids.complete;

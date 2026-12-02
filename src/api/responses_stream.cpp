@@ -521,7 +521,7 @@ private:
     int            slot_ = -1;
 
     json output_     = json::array();
-    // feyntalk "stored output_ids": every segment drive hands out, for the turn's ids
+    // docs/campaigns/feyntalk.md "Stored output_ids" (on the qfndev branch): every segment drive hands out, for the turn's ids
     std::vector<std::pair<std::string, int>> pieces_;
     int  next_index_ = 0;
 

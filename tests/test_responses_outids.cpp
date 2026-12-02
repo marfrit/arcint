@@ -31,7 +31,7 @@
 #endif
 
 // The stored output token ids of a Responses turn and the continuation built
-// from them (docs/campaigns/feyntalk.md, the previous_response_id state and the
+// from them (docs/campaigns/feyntalk.md (on the qfndev branch), the previous_response_id state and the
 // token-mode concatenation). Red first: every case below is written against the
 // store and the continuation path as they are — a stored turn keeps only the
 // rendered prompt and the output items, so a continuation re-tokenises the

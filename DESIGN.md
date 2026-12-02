@@ -1218,8 +1218,9 @@ before a move past it).
   reuses them on token equality (`include/strata/core/conversation_cache.hpp`,
   `conversation_snapshot.hpp`); FreeToken snapshots recurrent state at
   tool-call anchors (`python/freetoken/scheduler/cache.py:151`).
-- **arcint now**: checkpoints in process only (§3.4); the campaign is
-  `kv-checkpoint-restore` (backlog).
+- **arcint now**: in-process context checkpoints are built and
+  shipped (§3.4); what stays open in the `kv-checkpoint-restore` campaign is
+  keeping them across a restart.
 
 ### 8.5 DFlash2 on the agent
 
