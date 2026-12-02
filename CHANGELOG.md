@@ -122,7 +122,7 @@ on a default.
   The step is faster (above); on that greedy text the drafter's acceptance was 41 % with it on against 60 % off, so
   a step yielded fewer tokens. At 32k the same pair reads 41.1 against 38.1 t/s (+7.8 %).
 - The price of the window cache as a default: a prefix cut below the window resumes from a checkpoint or prefills
-  again. In two agent-loop runs on the Inkling unit the re-prefilled share was 0.91 % and 1.53 %; the upper bound
+  again. In two agent-loop runs on the Inkling unit the re-prefilled share (denominator not recorded) was 0.91 % and 1.53 %; the upper bound
   of that cost was 22.8 s over about 96 minutes, the lower bound 0 (the hybrid's recurrent part restores from a
   checkpoint in either case).
 - The agent check is covered: those two agent-loop runs ran on the unit with exactly these switches and the window
@@ -732,7 +732,7 @@ answers right (`measured-here`). The defaults of the opt-in switches are unchang
   +24 to +48, every call valid with no raw tab in a string (28 / 28), where the unmasked control at the same bias
   leaks raw tabs into the strings (+24: 3 / 3) or destroys the call (+32 / +48: 0 / 6 formed).
   After review: the trigger skips whitespace after the header (`<\|message_model\|>\s*([^<\s])`) and the grammar
-  admits up to 8 bytes of it before the call marker, since the parser trims the name: with mainline's trigger a space after the header
+  skips it, and the grammar admits up to 8 bytes of whitespace between the tool name and the call marker (`ink-name-ws`), since the parser trims the name: with mainline's trigger a space after the header
   desynced the grammar and the call ran unconstrained; a header, layout and a content marker is still no call. A
   `\u` escape may not be a lone surrogate (nlohmann refuses one). The Inkling 1 refusal reads the prompt's last token
   ids, layout after the header ignored, so a request given as ids is judged too; it happens before the prefill. The

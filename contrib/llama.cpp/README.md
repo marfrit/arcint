@@ -1032,7 +1032,7 @@ Measured (`measured-here`, llama-bench `-fa 1 -r 2`; t/s):
 
 Decode and MTP-verify attention on Xe2 (the B60) in one pass over K and V
 per KV head (`docs/campaigns/gqa-small-t-decode.md`), after NInfer's small-T
-kernel (`src/ops/attention/causal_softmax/small_t_bf16.cuh`, `code`).
+kernel (`src/ops/softmax_attention/kernels/causal/bf16/` (NInfer `64d10fbf`; there is no `small_t_bf16.cuh` at that commit), `code`).
 
 0007/0015's split kernel gives every (query head, row, split) its own
 sub-group. Every verify row re-reads the whole KV, so 6 rows cost 5.4x one
@@ -8059,7 +8059,7 @@ filter prints `us/run` for the kernel's own served shapes.
 
 ## 0130f-fa-decode-v-register-prefetch.patch
 
-`code` for the mechanism; the card number is owed (no GPU in this session). 0130b's V2
+`code` for the mechanism; the card number for this arm (`GGML_OPENCL_FA_DECODE_PRE`) is +17.7 % ms a step on the streamed decode, slower than base, a measured negative (CHANGELOG 1.7.0, `measured-here`, Arc Pro B60; depth as that entry records it). 0130b's V2
 double buffer stores the loaded halves to local memory immediately after the loads, so the
 thread stalls at the store before tile t's products run; the second buffer hides nothing
 within a sub-group. 0130f loads tile t+1's V halves into the thread's private registers at
@@ -8135,7 +8135,9 @@ kernel that does not preprocess.
 
 ## 0130n-fa-gqa-no-private-host-route.patch
 
-`code`, no host change: the host builds the GQA kernel through
+There is no patch file 0130n: this entry was documentation only (it landed as a README and design note, with no source
+change), and the route it describes is already in the series, in `0000-04-attention-at-depth.patch` and the downgrade
+record of `0100-opencl-downgrade-lines-and-counts.patch` (both carry the `flash_attn_gqa_dpas.cl not built` line). `code`, no host change: the host builds the GQA kernel through
 `build_program_from_source_optional`, so a refused programme is never silent. Base failing
 (`pg == nullptr`) leaves `kernel_fa_gqa_dk[di][i]` null; the V2/PRE/NOPRIV arms skip that pair
 and each warns; the tail prints `ggml_opencl: flash_attn_gqa_dpas.cl not built;
@@ -12562,7 +12564,7 @@ occupy the card at all.
 
 **Deviation from the reference mechanism of today's kernel: the K/V read of a kv head is shared through the
 cache, not in registers and not in a staged copy.** The reference is NInfer's small-T form
-(`src/ops/attention/causal_softmax/small_t_bf16.cuh`, `code`), which `flash_attn_gqa_dpas` follows: one work-group
+(`src/ops/softmax_attention/kernels/causal/bf16/` (NInfer `64d10fbf`; there is no `small_t_bf16.cuh` at that commit), `code`), which `flash_attn_gqa_dpas` follows: one work-group
 reads K and V once, into shared memory, for every row of the kv head. Here the 8 rows of a tile share a read in
 registers, and the tiles of a kv head (5 at 6 rows, 3 at 4, 6 at 8) each issue the read themselves. The reason: one
 read in registers for all 36 rows of a 6-row call needs every tile's output in one thread, and 256 registers hold
