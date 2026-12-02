@@ -1,18 +1,19 @@
 # flash-next-llama-engine — Qwen3.8-Flash-Next served by the libllama engine on one Arc card + RAM
 
-**Open.** Stage 2b (expert cache: slots on the card, a USM bank) passed
-2026-10-06: prefill 235 t/s at 20k, decode 12.4-13.0 (UD-Q3_K_XL). Stage 3
-(2026-10-06): the GSQ-RCO IQ2_XS file runs (patch 0022), 326 t/s prefill;
-decode 21.3 t/s plain and 27.0 with MTP 2 after stage 3b, answers right. Strata on the same card
-reads 620.5 / 37.2-37.8 (`strata-sycl-b60.md`).
+**Open.** Served on the Arc Pro B70 alone at its full 262,144-token context, the experts the card does not hold in a
+host-RAM bank: decode 53.8 / 34.9 / 24.6 / 15.9 t/s at 4k / 65k / 131k / 261k tokens, the needle found at 104k
+(README). Every release gate since 1.8.0 runs it there, one or two runs an arm. Open: a KL row, a prompt row and
+speed rows with a spread on the B70.
 
 ## Charter
 
-Serve Flash-Next (`qwen4exp`, 48 layers, 512 experts of which 10 a token,
-the UD-Q3_K_XL GGUF: 52 GiB of experts in IQ3_XXS / IQ4_NL / IQ4_XS / Q8_0,
-a 26.8 GiB per-layer embedding table, ~4 GiB of Q8_0 rest) through
-`--engine llama` on the B60, the experts that do not fit VRAM in RAM and on
-NVMe, with the mechanisms of the roadmap's P1-P6 rebuilt in this engine.
+Serve Qwen3.8-Flash-Next (`qwen4exp`, 48 layers, 512 experts of which 10 a token, a 26.8 GiB per-layer n-gram
+embedding table, ~4 GiB of Q8_0 rest) through `--engine llama` on one Arc card, the experts that do not fit VRAM
+in host RAM, with the mechanisms of the roadmap's P1-P6 rebuilt in this engine. The file was UD-Q3_K_XL at the
+start (52 GiB of experts in IQ3_XXS / IQ4_NL / IQ4_XS / Q8_0) and is ISTA-DASLab's GSQ-RCO IQ3_S since 2026-10-20
+(46.84 GiB of experts, stage 11), with IQ3_XXS and IQ2_XS as the faster options (README, llm.txt). The card was the
+Arc Pro B60 through the 1.7.0 release gate (2026-11-18; stages 1-11 below are its record) and is the Arc Pro B70
+from the 1.8.0 gate (2026-11-22) on, Flash-Next alone on it (README; CHANGELOG 1.7.0, 1.8.0).
 
 Stage 1: whole layers' experts on the card as far as they fit, the rest
 computed by llama.cpp's CPU backend from RAM; the IQ types' matrix kernels
@@ -23,27 +24,40 @@ link, the doorbell), replacing the per-layer split.
 
 ## Reference to follow
 
-- Strata (`~/src/Strata-ref`, `code`; source map and effects in
-  `expert-hot-set-lru.md` and `tier-handoff-doorbell.md` (at the tag `openvino-history`), which built the
-  same mechanisms on the OpenVINO path): the expert cache
-  (`src/core/expert_cache.cpp`, `src/program/generate.cpp:4413-4482`), the
-  miss split (`src/core/expert_source.cpp:1614-1696`), the doorbell
-  (`src/core/layer.cpp:995`, `src/kernels/cuda/elementwise.cu:186-311`).
-- llama.cpp at the pin (`code`): `--n-cpu-moe` / `-ot` place a layer's
-  experts per tensor (`src/llama-model-loader.cpp:1235-1260`); the CPU
-  backend's `MUL_MAT_ID` touches only the selected experts
-  (`ggml/src/ggml-cpu/ggml-cpu.c:1663-1667`); the OpenCL backend declares no
+- Strata (`~/src/Strata-ref` at `5f0ae5b5`, `code`; the source map in `expert-hot-set-lru.md` and
+  `tier-handoff-doorbell.md` (at the tag `openvino-history`), which built the same mechanisms on the OpenVINO
+  path):
+  - the expert cache: `src/core/expert_cache.cpp:764` (`ExpertCache::admit`) and the adapt rule,
+    `src/program/generate.cpp:888-896`: every `adapt_every` rounds up to `adapt_swaps` of the most-routed missing
+    experts replace the least-routed resident ones, the counts multiplied by 0.7 after each adaptation;
+  - the miss split: `src/core/expert_source.cpp:4934-4960` (`expert_pool_dispatch_multi`): the resident experts and
+    the last `pcie_num`/256 of the missed ones go to the GPU, the rest to the CPU, the GPU's share published first;
+  - the doorbell: `src/core/layer.cpp:424-439`, `src/kernels/cuda/elementwise.cu:186-226`, `:311`.
+- Strata on the Arc Pro B70 (`docs/INTEL.md:188-219`, `paper`): Flash-Next IQ3_S with about 11.5k of its 24,576
+  experts in VRAM and the rest in a pinned host mirror the card reads over PCIe, INT8 KV, `--spec 4 --spec-min-p 0.5
+  --mtp`, greedy: a 4,095-token prompt at 980-1,002 tok/s (`--prefill 4096`), 8,169 tokens at 1,117 tok/s
+  (`--prefill 8192`, cache slots lent to the prompt), decode 30.5 tok/s on a 200-token story (66 % of drafts
+  accepted) and 40.8 on a code answer (90 %); its fused int8 expert prompt path +21 % / +12 % at 1,024 / 4,095
+  tokens against its FP16 chain; `--spec 6` against `--spec 4` +6.5 % on code and -1.5 % on prose, so 4 stays its
+  default (`:216-217`).
+- Infernix (`~/src/Infernix-ref`, read at `fd2aa93c`, `code`; `research-infernix.md` has the source map): one global
+  LFRU pool of expert frames with budgeted admission, no credit for rejected drafts, and a GPU-planned CPU miss
+  service; arcint's measured pricing of both (0055, 0056) is below and in `research-infernix.md`.
+- llama.cpp at the pin `3e4dfa8` (`code`): `--n-cpu-moe` / `-ot` place a layer's
+  experts per tensor (`src/llama-model-loader.cpp:1235-1240`); the CPU
+  backend's `MUL_MAT_ID` counts the rows per expert and skips an expert no row picked
+  (`ggml/src/ggml-cpu/ggml-cpu.c:1645-1676`); the OpenCL backend declares no
   mmap support, which turns mmap off for the whole model under
-  `--load-mode auto` (`src/llama-model.cpp:1512-1519`), and no `offload_op`.
+  `--load-mode auto` (`src/llama-model.cpp:1576-1585`), and no `offload_op`.
   The IQ dequantizers to follow: `ggml/src/ggml-quants.c`
   (`dequantize_row_iq3_xxs`, `_iq4_nl`, `_iq4_xs`) and the CUDA MMVQ dots
   (`ggml/src/ggml-cuda/vecdotq.cuh`).
 
 ## Gate
 
-On the B60, the Flash-Next GGUF from NVMe, against the stage's baseline arm
-(stage 1: every expert on the CPU, `-ot exps=CPU --load-mode mmap`) in the
-same window:
+On the serving card (the Arc Pro B60 for stages 1-11, the Arc Pro B70 since the 1.8.0 gate), the Flash-Next GGUF
+from local NVMe, against the stage's baseline arm (stage 1: every expert on the CPU,
+`-ot exps=CPU --load-mode mmap`) in the same window:
 - the answer-level bar (`CLAUDE.md`): the capital check and the 20,085-token
   needle answered; mean KL against the baseline arm's reference within 0.03
   nats of the baseline, top-1 agreement down by at most 1 point;
@@ -58,13 +72,80 @@ patches 0076/0077, `measured-here` 2026-10-02) decodes 12.7 t/s after the
 
 ## Current state
 
+### The served layout
+
+Flash-Next alone on the Arc Pro B70 (32,656 MiB by the xe driver's figure, CHANGELOG 1.8.1) at 262,144 tokens,
+the GSQ-RCO IQ3_S file, MTP 3 (the 1.8.0 gate's row), the expert cache's slots on the card and the other experts in
+a pinned host bank (README, llm.txt). `measured-here` (README): decode 53.8 / 34.9 / 24.6 / 15.9 t/s at 4k / 65k /
+131k / 261k tokens, the needle found at 104k; the README states no date, power cap, KV precision or slot budget for
+these, so the cap is not recorded. Since 1.8.0 a start loads on the card `--device` names; before it, two
+Battlemage cards on one OpenCL platform got the model spread over both, and Flash-Next's own unit arguments now
+load on their card only and answer (CHANGELOG 1.8.0, `--device`).
+
+### Release evidence on the B70
+
+All `measured-here`, from the CHANGELOG entry of each release, at the served flags unless named.
+
+| release | power | arms | figure |
+|---|---|---|---|
+| 1.8.0 (2026-11-22) | 220 W | 1.7.0 against the release candidate, 12 answers an arm, IQ3_S, MTP 3 | decode 42.50 against 42.95 / 43.56 t/s, identical texts, draft acceptance 73.0 % in every run; the downgrade keys the accepted ones |
+| 1.8.1 (2026-11-25) | 220 W | 1.8.0 against the release binary, three greedy answers of 110, 267 and 600 tokens, one run an arm | the texts identical; decode 37.6 / 42.5 / 52.1 against 39.7 / 44.6 / 53.1 t/s |
+| 1.8.4 (2026-11-29) | uncapped (the default limit, 275 W on the Arc Pro B70) | the release candidate against 1.8.3, one pair at depth 0 | 41.70 against 41.21 t/s (+1.19 %, no standard error); the capital right; 0 new DOWNGRADE keys |
+| toward 1.8.5 | uncapped (275 W) | `GGML_OPENCL_FUSE_CONV_ADD` unset (`tail`) against `0`, one start an arm, a cold driver cache | the program phase 19.85 against 19.65 s; 42 MiB less memory after load; no line for the fusion |
+
+### The spill guard on Flash-Next (1.8.1, the Arc Pro B70 at 220 W)
+
+- At the served flags the guard's prediction is 26,122 MiB against 26,294 measured after the first request.
+- A 40,000 MiB expert cache predicts 53,627 MiB and is refused; the refusal suggests `--llama-expert-cache 19107`,
+  projected through the cache's own accounting (0173). Started with it: 32,402 of the card's 32,656 MiB after the
+  first request, 32,192 predicted. The guard and its 422 MiB growth margin are
+  [admission-tiers](admission-tiers.md)'s.
+
+### Kernels of 1.8.1-1.8.5 on Flash-Next
+
+- **The Q8_0 expert prompt tile (0167-0169) and the F32 tiny-K / small-M arms (0171-0179)**, both on by default:
+  with layers 28-47's experts on the card, no expert cache (`-ncmoe 28`, 512-token ubatches), neither is reached,
+  and their red builds give the same logits as the green ones; with every expert on the CPU the F32 arms give the
+  same logits on and off (CHANGELOG 1.8.1; the card is not named, the entry's default is the B60 at 165 W).
+- **The wide int8 expert tile (0190-0192, opt-in)** on the B70 at 220 W: reached with layers 28-47's experts on the
+  card and no expert cache (its red build gives 0.96); with the expert cache at the served flags the greedy texts
+  are the same on and off, its reach on that route not shown (CHANGELOG 1.8.1).
+- **Writes into split q8_0 / q4_0 tensors (0230, 0231)**: Flash-Next on the B70 loads and answers right with no
+  refusal line (CHANGELOG 1.8.4; power not named for that row).
+- **The int8 expert GEMM's named refusal (0233)**: Flash-Next's served configuration does not set
+  `GGML_OPENCL_KQ_MM_ID_I8`; its served log on the same build has no `MUL_MAT_ID` DOWNGRADE line (CHANGELOG 1.8.4).
+- **Grouped expert verify (0251-0256, opt-in)**: no B70 row (CHANGELOG, toward 1.8.5); Flash-Next's served down
+  projection is refused with the expert cache and taken without it ([grouped-expert-verify](grouped-expert-verify.md),
+  `code`).
+
+### Open
+
+- **The answer-level bar on the B70.** The served KL on record is the B60's (IQ3_S 0.127 against Q8_0, top-1
+  92.1 %, stage 11, 1.2.1); no B70 row exists. A KL row against the CPU reference at the served flags, power named.
+- **Speed with a spread on the B70.** The rows above are one run or one pair an arm, and the README's depth row
+  names no conditions. Three or more pairs at 4k / 65k / 131k / 261k with the standard error, power, KV precision and
+  slot budget named.
+- **The prompt on the B70.** development's docs carry no Flash-Next prefill figure on the B70. Strata's B70 rows
+  (Reference, `paper`): 980-1,002 tok/s at 4,095 tokens, 1,117 at 8,169 with lent slots. The same-window row at those
+  prompt lengths is owed; the lent-slot mechanism is [prefill-slot-loan](prefill-slot-loan.md)'s, the int8 prompt
+  tile [int8-dpas-prompt-experts](int8-dpas-prompt-experts.md)'s.
+- **Strata's draft length on the B70** (`--spec 4 --spec-min-p 0.5`, `docs/INTEL.md:208-217`): the reference's
+  setting, not measured here on the B70 against the served MTP 3; an operator question. Unpriced: the reference
+  compares 4 with 6 only.
+- **The layer-ahead prefetch**: [expert-foresight](expert-foresight.md)'s.
+- **The record.** development's README model table, DESIGN.md §2's model table and `docs/llama-engine.md`'s
+  "Flash-Next" section still place Flash-Next on the Arc Pro B60 (the README table and DESIGN at 131,072 tokens,
+  DESIGN with IQ3_XXS as the served file), against the README's opening paragraph and llm.txt.
+
+### Stage 1 — whole expert layers on the card (2026-10-03, the B60)
+
 - Stage 1 built (`contrib/llama.cpp/patches/0002`: IQ3_XXS / IQ4_XS / IQ4_NL
   matvec and GEMM on Intel; arcint `--llama-cpu-moe N --llama-threads N`,
   `qwen4exp` admitted). `measured-here` 2026-10-03, B60, the GGUF from NVMe:
   - llama-bench (512-token prefill / 64 decode tokens, page cache warm):
     every expert on the CPU 0.2 t/s decode (A770, from ZFS); 14 expert
     layers on the card 44.4 / 9.0 t/s; 17 layers, CPU repacking on, 8 CPU
-    threads 54.0 / 12.6 t/s (more layers overcommit the B60's 22.7 GB, and
+    threads 54.0 / 12.6 t/s (more layers overcommit the B60's 24,480 MiB, and
     xe then pages VRAM over the link: 0.05 t/s on the A770 at 15.9 GB);
   - served through arcint (16 expert layers on the card, 32,768 context):
     the capital check "Paris"; the 20,045-token needle answered
@@ -77,10 +158,12 @@ patches 0076/0077, `measured-here` 2026-10-02) decodes 12.7 t/s after the
   (every expert layer on the CPU, `-ncmoe 48`) mean KL 0.0289 +- 0.0018,
   top-1 95.54 %; stage 1 (16 expert layers on the card, `-ncmoe 32`) 0.0294
   +- 0.0019, 95.59 %: +0.0006 nats, top-1 +0.05 points. Passes.
-- Owed for the stage gate: the baseline arm's decode at 4k and 20k on the B60
-  from NVMe (the 0.2 t/s above is the A770 from ZFS).
+- The baseline arm's decode at 4k and 20k on the B60 from NVMe was never
+  measured: stage 2 replaced the per-layer split first (the 0.2 t/s above is
+  the A770 from ZFS).
 - Under `--load-mode auto` the load reads the whole model into anonymous
-  memory and is OOM-killed; arcint sets mmap whenever experts stay on the CPU.
+  memory and is OOM-killed; arcint sets mmap whenever experts stay on the CPU
+  (`src/exec/backend_llama.cpp`, `code`).
 
 ## Stage 2 — the per-expert cache (opened 2026-10-05, operator)
 
@@ -329,17 +412,17 @@ slots); prefill gathers overlapped with the previous layer's compute.
 `measured-here`, B60, IQ2_XS, MTP 2 from the MTP-only file, 13,500 MiB of
 slots, the gate's requests, greedy; answers right in every arm (Paris,
 ORANGE-FALCON-77, the long answer), and the long text identical between the
-two window-22 arms.
+two arms of one B60 window (2026-10-06).
 
 | change (cumulative) | MTP 2 decode | propose / verify (500 tokens) | accepted | needle prefill |
 |---|---|---|---|---|
-| stage 3b, gather (window 22, same binary as the next row) | 26.0 | 2.28 / 16.87 s | 73.5 % | 296.6 |
+| stage 3b, gather (the same window, same binary as the next row) | 26.0 | 2.28 / 16.87 s | 73.5 % | 296.6 |
 | the expert matvec reads a missed expert from the USM bank itself | 28.2 | 2.29 / 15.40 s | 73.5 % | 295.8 |
 | + a 2D weight times columns lying back to back (an MTP step's [K, 4, tokens]) as one few-column product; the F32 GEMV up to 1,024 rows | 29.9 | 1.56 / 15.11 s | 73.5 % | 324.7 |
 | + the MTP file's routed down experts IQ4_NL instead of Q5_0 | **31.0** | 1.34 / 14.73 s | 74.8 % | 339.5 |
 
 Plain decode with the direct read: 21.9 t/s (21.4 with the gather in
-window 20).
+an earlier B60 window the same day).
 
 - **The direct read** is Strata's mechanism (the expert kernels read the
   pinned host mirror, `strata-sycl-b60.md`; `code`): ids at or above the
@@ -359,7 +442,7 @@ window 20).
 - **The draft pass's batched products** ([K, 4 streams, tokens] against a 2D
   weight) went to the tiled GEMM through the F16 dequant (Q8_0 `eh_proj`
   0.96 ms at 2 tokens against 0.06 at one), the F32 router (512 rows) to the
-  tiled GEMM (0.37 ms). Profiled at window 21.
+  tiled GEMM (0.37 ms). Profiled in a B60 window on 2026-10-06.
 
 - **The Q2_0 down projections, 4 lanes a row**: a 2560 x 640 row is 20
   sub-blocks, so the matvec's 16 lanes a row left 12 idle in their second
@@ -481,7 +564,7 @@ arms of the same configuration).
   expert-cache slots for its buffers and refills them after the prompt",
   `prefill.cpp:513-721`; `--prefill auto` takes the largest chunk, up to
   8,192, whose buffers the slots can lend). arcint reserves the prefill's
-  3,048 MiB compute buffer for the whole session; decode needs a fraction of
+  3,048 MiB compute buffer for the process's lifetime; decode needs a fraction of
   it. Lent to the slots between prompts, it is worth about what the 1,024
   chunk measured (+6-8 % decode for 1.5 GiB) without the prefill's loss, and
   a larger chunk could take the borrowed memory during a prompt (fewer bank
@@ -555,7 +638,7 @@ arms of the same configuration).
   the activation and marks the first N missed pairs -1 in the combined ids
   (the card's three projections then skip them) and publishes those pairs
   and their bank rows to USM host memory with a system-scope release; a
-  coordinator thread with a spinning pool computes their gate, up, SwiGLU
+  host thread with a spinning pool computes their gate, up, SwiGLU
   and down from the bank in host RAM with ggml-cpu's dot products (the
   planar bank rows gathered per row); after the down projection a kernel
   polls the done flag with L1/L3-uncached loads (0077's form) and copies the
@@ -688,7 +771,7 @@ arms of the same configuration).
   overlap more of the slot pairs' work; bank-first is the default
   (`GGML_OPENCL_PAIR_ORDER`). The earlier bank-first attempt that lost (below)
   scanned the ids in every work-group.
-- **Where the expert matvecs spend it** (window 25, a profiling build): 456 to
+- **Where the expert matvecs spend it** (a B60 window on 2026-10-06, a profiling build): 456 to
   953 us a layer averaged over 207 verifies (the gate's, up's and down's
   together), ~330 us with every expert on the card: the misses cost ~12 ms
   of an ~80 ms round, concentrated in some layers and some verifies (layer 3
@@ -715,7 +798,7 @@ arms of the same configuration).
   F16 dequantizer (16+ columns): 320 x 10240 at 512 tokens 1,907 -> 468 us,
   the inject 1,769 -> 416, 10240 x 320 786 -> 161 (test-backend-ops perf);
   the needle 342.8 -> 383.4 t/s on one binary, answers right. Strata
-  prefills it at 620.5. What the chunk spends besides (window 25): the
+  prefills it at 620.5. What the chunk spends besides (the same profile): the
   expert GEMMs of both branches ~1.5 s, the bank gathers 0.81 s (the link),
   attention 0.37 s.
 
@@ -823,7 +906,7 @@ unordered as ggml-cpu leaves them), CPY F32->I32 and I32->F32, FILL, REPEAT
 and SET_ROWS for F16. test-backend-ops against the CPU (B60): CPY 144/144,
 FILL 6/6 (two F16 cases added), REPEAT 12/12, SET_ROWS 91/91, TOP_K 525/525;
 the red kernels (each new path broken) fail 2, 2, 2, 16 and abort. Served,
-one session, the long text identical across the arms (`measured-here`):
+one process an arm, the long text identical across the arms (`measured-here`):
 
 | build | decode | needle prefill |
 |---|---|---|
@@ -918,18 +1001,13 @@ overlap them with the slot pairs' work): 30.3 -> 26.5 t/s, verify 15.11 ->
 
 With the direct read the expert matvecs take 204-207 us a call (IQ2_S,
 Q2_0; 135 and 122 us reading the card-side mirror), 28.3 of the target
-verify's 60.1 ms of kernels (window 25, a profiling build): the misses' link
+verify's 60.1 ms of kernels (the 2026-10-06 profiling build): the misses' link
 time adds to the slot pairs' instead of overlapping it.
 
 Where the host spends a verify: spinning in `clFinish` (60 % of samples),
 so the host is ahead and the GPU-side gaps between ~3,800 kernels are what
 the wall time adds to the kernel time (82.5 ms a verify against 65.4 ms of
-kernels at window 21).
-
-## Where it lives
-
-`contrib/llama.cpp/patches/` (ggml-opencl kernels, later the expert tier);
-`src/exec/backend_llama.cpp` (placement flags).
+kernels in the 2026-10-06 profile).
 
 ### Stage 5 — the B70 projects' tricks on the B60 (2026-10-10)
 
@@ -1048,9 +1126,9 @@ The levers from `research-b70-field.md`, tried on the B60. All
     ~220 MiB of the card free in that configuration (24.26 of 24.48 GB),
     and the xe eviction lesson says thin margins bite. Turning it on for
     the unit is the operator's call.
-- **In service** (2026-10-11): `arcint-flashnext` runs arcint 0.7.2 with
+- **In service** (2026-10-11): the Flash-Next service runs arcint 0.7.2 with
   llama.cpp 0001-0033 and `GGML_OPENCL_BANK_STREAM=1` (operator).
-  - Measured through the unit on :8089: needle prefill 645.1 t/s, decode
+  - Measured through the service: needle prefill 645.1 t/s, decode
     27.3 / 28.4 t/s, answers right, nothing evicted (VRAM peak 24,267 MiB).
   - Neither change touches the dense agent (no experts) or the coder (its
     experts are resident: no bank; on the B60 they take the tokens-as-a
@@ -1129,10 +1207,10 @@ kernel):
   - The coder on the A770: 42.1 t/s both ways.
   - A 22-39 % kernel gain gives ~5 % served: the expert matvecs are only a
     part of the decode round. Their share after 0034 is not measured yet.
-  - **In the unit** (`measured-here`, 2026-10-11): `arcint-flashnext` runs
+  - **In the unit** (`measured-here`, 2026-10-11): the Flash-Next service runs
     0.7.2 + 0001-0034 since 0034's adoption, in the deployed configuration
     (9,500 MiB, 131,072 ctx, MTP 2, 0032's stream). The live check through
-    Roundhouse:
+    the service:
     - answers right (capital, needle);
     - 20k prefill 648.0 t/s;
     - decode 27.5 / 29.3 t/s, against 27.3 / 28.4 on the 0033 binary. That
@@ -1173,8 +1251,8 @@ kernel):
   - Bit-identical outputs.
 - **Release 0.7.3 in service** (`measured-here`, 2026-10-11, the package's
   `/usr/bin/arcint`, `87259ef`):
-  - `arcint-flashnext` (B60, 9,500 MiB of slots, 131,072 context, MTP 2,
-    `GGML_OPENCL_BANK_STREAM=1`), live through Roundhouse: the capital, the
+  - the Flash-Next service (B60, 9,500 MiB of slots, 131,072 context, MTP 2,
+    `GGML_OPENCL_BANK_STREAM=1`), live through the service: the capital, the
     needle and both long answers right; 20k prefill 648.5 t/s; decode 28.2
     / 29.9 t/s; VRAM peak 24.24 GB.
   - The coder (A770, 98,304 context): decode 42.9 / 41.8 t/s, answers right.
@@ -1325,7 +1403,7 @@ restores the f32 recurrent state only; 0036's README section).
   | q8_0 KV, 11,300 MiB | 662.7 t/s | 31.7 t/s | 24,241 MiB |
   | f16 KV, 9,500 MiB | 660.9 t/s | 28.9 t/s | 24,278 MiB |
 
-  An earlier f16 run in the same session decoded at 31.2 t/s, so decode is
+  An earlier f16 run in the same window decoded at 31.2 t/s, so decode is
   equal within that spread. 0.7.4's attention kernels against 0.7.3's on
   f16: 664.6 / 31.2 against 653.0 / 31.1, answers the same.
 - **The served GGUF's first shard** is a real file on the NVMe since
@@ -1756,7 +1834,7 @@ gate as before: the answers right, the KL against unsloth's Q8_0.
     across the two runs.
   - KL as served against Q8_0 (16 x 512): **0.1066 ± 0.0052** / top-1
     92.65 % at ubatch 512, 0.1068 ± 0.0052 / 92.67 % at ubatch 4, against
-    IQ3_XXS's 0.2188 / 89.71 % in the same session: the CPU's 0.1002
+    IQ3_XXS's 0.2188 / 89.71 % in the same window: the CPU's 0.1002
     reproduced as served, 0.112 nats better than the default.
   - So UD-Q3_K_XL halves the KL and costs ~63 % of the decode (12.5
     against 33.4-33.9 t/s) and ~66 % of the prefill on this card: under the
@@ -1875,3 +1953,17 @@ the NVMe as the rollback. The served KL (0.127) is still above the
 answer-level bar against Q8_0, as every quant that fits this host is; the
 operator accepted that shortfall for the default in 0.7.x (A2).
 
+## Where it lives
+
+- Patches on `development`: `contrib/llama.cpp/patches/` (the IQ kernels from 0002, the expert cache with its slots
+  and pinned bank, the bank stream, the CPU misses; 0001-0096 folded into the `0000-*` files, `FOLDED.md` resolves
+  the old numbers), each with its section in `contrib/llama.cpp/README.md`.
+- arcint: `src/exec/backend_llama.cpp` (the placement and expert-cache flags, mmap for CPU-held experts),
+  `src/core/spill_guard.h` / `.cpp` (the start-time accounting with the expert cache's projection),
+  `src/core/admission.cpp` (`is_qwen4exp_flash`, the "optimized for" tier); `tools/flash_next_mtp_gguf.sh` (the
+  MTP-only GGUF).
+- Related: [strata-sycl-b60](strata-sycl-b60.md), [mtp-cycle-wall](mtp-cycle-wall.md),
+  [prefill-expert-streaming](prefill-expert-streaming.md), [prefill-slot-loan](prefill-slot-loan.md),
+  [expert-foresight](expert-foresight.md), [layer-split-two-cards](layer-split-two-cards.md),
+  [grouped-expert-verify](grouped-expert-verify.md), [int8-dpas-prompt-experts](int8-dpas-prompt-experts.md),
+  [admission-tiers](admission-tiers.md), [qwen4exp-dense](qwen4exp-dense.md).
