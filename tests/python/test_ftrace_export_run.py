@@ -22,7 +22,7 @@ It is a dev gate, run by command:
   ARCINT_TREE_BIN=<the tree build>/bin FUSIONATOR_BIN=<the staged fusionator> \
   python3 -I -B tests/python/test_ftrace_export_run.py
 
-A missing binary FAILS, it never skips. Two recorded departures, both the coordinator's answers:
+A missing binary FAILS, it never skips. Two recorded departures, both settled by the design review:
 the model is `inkling2` and the fixture `inkling2-s1-ops.txt` (`test-llama-archs -a inkling2_loop`
 cannot save it - src/llama-model-saver.cpp:25 refuses the arch and tests/test-llama-archs.cpp:765
 demands a moe tensor), and every export arm carries `--verbosity 4` because that is what makes the

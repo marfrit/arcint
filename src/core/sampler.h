@@ -50,7 +50,7 @@ public:
     // One desync per request, counted once: the helper latches, not the
     // callers. A second loss of sync in the same request still re-logs (the
     // error line is the incident record) but does not re-count, so the stats
-    // line stays honest no matter how many paths record through it. Public,
+    // line stays accurate no matter how many paths record through it. Public,
     // not protected: the sampler's mask guard records a thrown mask through
     // it too -- the constraint's own guard (like allows') handles its engine,
     // and the sampler's backstop handles whatever constraint throws anyway.

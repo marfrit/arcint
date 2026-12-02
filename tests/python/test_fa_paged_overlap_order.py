@@ -62,7 +62,7 @@ rb = rb[:rb.index("for (int r0 = 0; r0 < n_q; r0 += 8)")]
 check("0131m: the row blocks take no paged call", "kv_pages == nullptr" in rb)
 
 # 0131n: the after-step runs on every exit of the dispatch (the conversion returned without it,
-# window 171g). Red: the 0131m tree, which calls it at two of the exits and has no guard
+# a card window). Red: the 0131m tree, which calls it at two of the exits and has no guard
 fa_body = fa[:fa.index("\n}\n")]
 k = fa_body.index("ggml_cl_fa_kv_stream_pages(backend_ctx, dst,")
 after_copy = fa_body[k:]

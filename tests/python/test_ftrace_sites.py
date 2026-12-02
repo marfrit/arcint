@@ -26,7 +26,7 @@ looks wrong on its own. So a text check runs beside the run checks:
 What the text cannot show is that the numbers are right on a device: that the queue property
 really yields stamps, that the probe measures the card it names, and that the attributed set of
 launches equals the set the driver made. Those are the card rows C2 (device profile and device
-time) and C3 (launch completeness, against the independent LD_PRELOAD counter), the coordinator's.
+time) and C3 (launch completeness, against the independent LD_PRELOAD counter), which run on a card host.
 
 This file also carries the launch audit (--audit) that row C3's --outside-graph list is built
 from: one line per device-command occurrence in the backend, with its enclosing function, its

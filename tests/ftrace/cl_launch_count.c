@@ -17,7 +17,7 @@
  * tools/ftrace_launch_compare.py turns the two sides into the row's PASS or FAIL.
  *
  * Links only -ldl; the originals come from dlsym(RTLD_NEXT, ...). Compile-checked on the recipe
- * host (run A1); the card leg is the coordinator's.
+ * host (run A1); the card leg runs on a card host.
  */
 #define _GNU_SOURCE
 #define CL_TARGET_OPENCL_VERSION 120

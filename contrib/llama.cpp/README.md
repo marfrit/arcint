@@ -4676,7 +4676,7 @@ OpenCL part`). Also (`code`): `opencl_part` counts nesting; the parser accepts
 `\n`/`\r`, compares case-insensitively, and a no-token value is both; the
 duplicate `const` on `qq` in the shared `mul_mm_kq_f16.cl` text is dropped.
 
-Card round 8 (`measured-here`, a B60, windows 27 and 28, `cecdea0`'s build; no
+Card round 8 (`measured-here`, a B60, `cecdea0`'s build; no
 kernel change): clang-18 on the assembled program at SG16 and SG8, 0 errors,
 the test with `CLANG` all OK; Intel's offline compiler for the B60 (`-device
 bmg`, the backend's options, `-DSG=16`) 0 errors. `test-backend-ops`
@@ -4690,7 +4690,7 @@ patch), fp16 12/12 and int8 12/12, no multi-tile defect inside the NMSE bar
 the reference: KL 0, argmax 1.000): red PPL 429,684, KL +11.49; IQ3_S gate/up
 only +0.0059 / +0.0039 nats, argmax -2.95 / -2.47 points; IQ4_NL down only
 +0.0117, -4.18 points; both +0.0098, -4.27 points. The KL bar (0.03) passes
-every arm, the argmax bar (1 point) fails every arm; window 24's -1.07 points
+every arm, the argmax bar (1 point) fails every arm; a card window's -1.07 points
 came from twins at 0.9692, a noisy floor that day. Served Flash-Next
 (`measured-here`, fp16 vs int8 IQ3_S only, two rounds reversed): 8k with the
 loan 463.8/478.7 vs 475.6/469.7 t/s, 19k 513.0/483.6 vs 511.2/512.1, 8k
@@ -4946,7 +4946,7 @@ failures, exit 1 (a stub clang standing in for that compiler failure here;
 Claude runs the half with clang-18). Refresh: compile `kernels/*.cl` with the
 command above and keep the names that report no error in both texts.
 
-Card window 33 (`measured-here`: Claude, 2026-10-31, `2ba3656`'s build (that round's backend text is byte-identical to this commit's; only the test half changed since),
+Card window (`measured-here`: Claude, 2026-10-31, `2ba3656`'s build (that round's backend text is byte-identical to this commit's; only the test half changed since),
 compute-runtime 26.27.39122.11, the same binaries under both drivers):
 - `clang-18 -target spir64 -x cl -cl-std=CL3.0 -Xclang -finclude-default-header
   -fsyntax-only` on every kernel file the patch touches, the pre-0072 text
@@ -4981,7 +4981,7 @@ container, and its LEO prefill loss (-5.3 % at 41k) is unexplained, owed a
 profile under both drivers.
 
 Trajectory: at stage 2a's first window the eval stopped at the first ragged
-launch under LEO (the set_tensor converts, -54) before any op; window 33 above
+launch under LEO (the set_tensor converts, -54) before any op; a card window above
 is the full eval, and the earlier 75xx-case run that produced
 A770 7522/7525 and B60 7451/7525 is superseded by the 12,881-case suite.
 
@@ -5124,7 +5124,7 @@ with tests off, so they do not run there.
 **Dropped from the series in 1.4.1** (operator, 2026-11-01): it cost
 Flash-Next 2.2 % of its decode. The 1.4.0 release gate measured 32.97 against
 1.3.0's 33.70 t/s, pooled over nine runs of each build in three passes on the
-B60 (window 48). The bisect in window 50 (`measured-here`, ab.py flashnext, four
+B60. The bisect in a card window (`measured-here`, ab.py flashnext, four
 rounds each against the 1.4.0 package) named this patch:
 
 | 1.4.0 minus | decode, variant against 1.4.0 (t/s) | |
@@ -5137,7 +5137,7 @@ The mechanism is not measured. The likely path is the CPU-island copies, which
 0078 sends through the same scheduler function as the graph inputs: Flash-Next
 is the only unit with CPU islands (`--llama-cpu-moe 48`), and the coder's and
 the agent's numbers did not move. The coder's checkpoint-restore gain (time to
-first token 2.07 / 2.07 s against 2.17 / 2.37 s, window 47) goes with the patch.
+first token 2.07 / 2.07 s against 2.17 / 2.37 s) goes with the patch.
 A narrowed 0078 (graph inputs only, CPU-island copies on the old path) is owed
 and must clear Flash-Next's decode before it returns. The record below is the
 1.4.0 patch as it was.
@@ -5384,10 +5384,10 @@ asserts it and the fused kernel's `ic % sect_dims` would divide by zero on the
 GPU without a word (`code`).
 
 Switch: `GGML_OPENCL_FUSE_QK_NORM_ROPE=1`, **off by default** (`code`). It
-**failed on the cards (window 42, `measured-here`)**: with the switch on,
+**failed on the cards (`measured-here`)**: with the switch on,
 `test-backend-ops -o RMS_NORM_MUL_ROPE` was 45 of 227 failing on the A770 and a
 device fault on the B60, because the kernel stepped the positions' offset in
-elements instead of bytes (round 4, `code`). **Fixed and re-run (window 45,
+elements instead of bytes (round 4, `code`). **Fixed and re-run (a card window,
 `measured-here`):** fused-on 227/227 on both cards; served, off vs on, coder
 55.10/55.75 vs 53.92/55.08 t/s, agent 41.97/42.47 vs 42.05/42.40, Flash-Next
 inconclusive; no decode gain, so it stays **off**.
@@ -6122,7 +6122,7 @@ run with replay off and on, a rollback of 4 after 22 tokens then 4 new tokens,
 gives the same logits (`after 22` and the 64-logit sum equal, `measured-here`).
 Device-free cell: `tests/python/test_gdn_replay_model_branches.py` (text, red
 on the fault with the qwen35moe branch dropped, green with it). Card arms
-unchanged; the coder's served replay arm is recorded under 0127 (window 270).
+unchanged; the coder's served replay arm is recorded under 0127.
 
 ## 0088-opencl-gqa-int8-qk.patch
 
@@ -6321,7 +6321,7 @@ card number yet; the defaults stay off until the operator's A/B. The gate's
 per-layer bar is the audit's: the 6-row call below 0016's 4.83 ms at 131k and
 the 1-row call below 0015's 1.91 ms, answers right, KL inside 0.03 nats.
 
-Served price (windows 58 and 60, the agent on the B60, a 115,395-token prompt, one run an arm, the same answer
+Served price (the agent on the B60, a 115,395-token prompt, one run an arm, the same answer
 in every arm, `measured-here`): decode off 21.03 t/s, `GGML_OPENCL_FA_GQA_I8=1` alone 15.83 (-25 %),
 `GGML_OPENCL_FA_GQA_MIN_ROWS=1` (0089) alone 19.05 (-9 %), both 13.27 (-37 %). Not a verdict on the fork's
 technique: its build is SYCL s8 x s4 over q4_0 keys, ours OpenCL s8 x s8 over q8_0 keys with Q quantized a call
@@ -6384,15 +6384,15 @@ the 2D recurrent cache, but both Intel kernels (`kernel_gated_delta_net_pp` and 
 base for the WRITES: the verify snapshots (`snap_buf + slot * snap_stride + state_base`) and the final state in
 `dst` (`data_dst + s_off + state_base`). Those buffers have the per-sequence layout the CPU reference writes
 (`ggml-cpu/ops.cpp`: `s_out = state_out_base + (seq * H + head) * S_v * S_v`, `code`), so on the card the state
-landed at the wrong offset. Measured (window 57, the A770 coder, one run, `measured-here`): with the switch on an
+landed at the wrong offset. Measured (the A770 coder, one run, `measured-here`): with the switch on an
 answer gate failed, the output md5 differed and decode fell from 51 to 21 t/s. The fix splits the base:
 `state_base_rd` (the cache row, rows form only) for the read, `state_base` (per sequence) for every write. The generic kernel (`gated_delta_net.cl`) had the same defect in its K == 1 final write only (its snapshots already used `state_out_base`); it now writes to `state_out_base` too. Why the card cases missed it: 0081 registered its rows cases only in `make_test_cases_perf`, which times and never compares; 0090 adds them (plus a small 2-sequence case) to the eval list.
-Device-free cell: `tests/python/test_gdn_rows_write_layout.py` (text). Card arms (window 58, `measured-here`, with 0092 and 0093): test-backend-ops GATED_DELTA_NET eval 60 of 60
+Device-free cell: `tests/python/test_gdn_rows_write_layout.py` (text). Card arms (`measured-here`, with 0092 and 0093): test-backend-ops GATED_DELTA_NET eval 60 of 60
 on the A770 and on the B60 (rows 5 of 5); the pre-0090 kernels fail 7 cases on the A770 (rows 0 of 5) and on
 the B60 the first rows case faults the compute engine (CAT error: the writes leave the buffer), the fault that
-preceded window 56's Flash-Next abort (`the CPU misses' publish never arrived`). Served: the coder with the
+preceded a card window's Flash-Next abort (`the CPU misses' publish never arrived`). Served: the coder with the
 switch on, texts md5 identical to off, decode 51.5 -> 51.2 t/s (one run: no gain); Flash-Next with the exact
-bundle completes, answers right, prefill-20k 536.9 and decode 32.8 t/s (window 56 off arm 534.2 / 33.1).
+bundle completes, answers right, prefill-20k 536.9 and decode 32.8 t/s (a card window off arm 534.2 / 33.1).
 
 
 ## 0091-replay-hybrid-input.patch
@@ -6403,10 +6403,10 @@ plus gated delta-net). The replay controls (`s_rpl_rows`, `s_rpl_ctrl`, `s_rpl_w
 (`llm_graph_input_mem_hybrid`, `_k`, `_iswa`) carry their own copy of the recurrent part and copied only `s_copy`,
 so on a hybrid model the controls stayed unset and no records were ever counted. The first draft rollback was then
 refused (`seq_rm: cannot roll back 4 tokens, only 0 kept`, then `llama.cpp refused the draft rollback` and HTTP 500;
-window 56, the agent on the B60, `measured-here`). One helper (`rs_set_input_rpl`, and `rs_can_reuse_rpl` for graph
+a card window, the agent on the B60, `measured-here`). One helper (`rs_set_input_rpl`, and `rs_can_reuse_rpl` for graph
 reuse) now serves the recurrent input and all three hybrid inputs. The op-level replay cases (test-backend-ops
 `GATED_DELTA_NET_REPLAY` chains) could not see this: they build the op, not a model's graph input. Device-free cell:
-`tests/python/test_gdn_replay_hybrid_input.py` (text). Served (window 58, the agent on the B60, one run, `measured-here`): capital and the 138k needle right, texts
+`tests/python/test_gdn_replay_hybrid_input.py` (text). Served (the agent on the B60, one run, `measured-here`): capital and the 138k needle right, texts
 md5 identical to off, no refused rollback; prefill 715.4 -> 690.5 t/s at 55k (-3.5 %) and 501.1 -> 494.1 at
 138k (-1.4 %). The agent A/B carries no decode metric, so there is no case for a default yet.
 Window 59 (the agent on the B60 at a 115,395-token prompt, one run an arm, `measured-here`): resident VRAM
@@ -6425,7 +6425,7 @@ the answers' draft acceptance only. KL by perplexity cannot see replay (it never
 test-backend-ops only. 0086's `test_gdn_replay_chain` builds a whole chain of launches in one graph and ran out
 of the case context's 128-tensor pool (`ggml_new_object: not enough space in the context's memory pool (needed
 130080, available 129712)`, `GGML_ASSERT(obj_new)`), which aborted the eval run at the first chain case. So no
-chain case and none of the cases after it (0090's rows cases among them) had ever completed on a card (window 58,
+chain case and none of the cases after it (0090's rows cases among them) had ever completed on a card (a card window,
 the A770, `measured-here`). `test_case` gets a `max_tensors()` hook (default 128, the upstream budget) used by
 its four context sites; the chain case returns 4096.
 
@@ -6434,7 +6434,7 @@ its four context sites; the chain case returns 4096.
 
 test-backend-ops only. 0081's rows case wrote its row ids through `(int32_t *) t->data`, which is host memory only
 on the CPU backend; on a GPU backend it is a device-buffer address, so the first rows case on a card killed the
-test (SIGSEGV, exit 139; the B60 logged a copy-engine CAT error as the context died; window 58, `measured-here`).
+test (SIGSEGV, exit 139; the B60 logged a copy-engine CAT error as the context died; a card window, `measured-here`).
 The ids now go through `ggml_backend_tensor_set`.
 
 
@@ -6476,16 +6476,16 @@ Qwen3.8-27B (B60, q8_0:q4_0 KV, 262,144 tokens, replay, MTP 5) a verify step 59.
 35.0 -> 33.1 ms (-5.5 %), prefill 775.9 -> 781.1 at 41k, every answer right, draft acceptance lower on all 3 prompts
 (37.9 -> 36.2, 39.2 -> 33.7, 30.0 -> 28.8 %) so decode t/s stayed mixed (+1.1, -4.5, +3.2 %) with the texts differing;
 Flash-Next (B60, one round) prefill 534.5 -> 538.5, decode 33.1 -> 31.8 t/s at acceptance 69.3 -> 62.7 %, inconclusive; three
-rounds of the release A/B (window 75) gave 32.63 -> 32.67 t/s, acceptance 66-70 % in both arms, PASS.
+rounds of the release A/B gave 32.63 -> 32.67 t/s, acceptance 66-70 % in both arms, PASS.
 
-Against draft acceptance and at the answer (`measured-here`, window 76, the main-merge RC 31e021e4 with `GGML_OPENCL_FWHT=0` against
+Against draft acceptance and at the answer (`measured-here`, the main-merge RC 31e021e4 with `GGML_OPENCL_FWHT=0` against
 on, the deployed unit flags, 12 greedy answers of up to 300 tokens per run, two rounds an arm). The coder (A770) 72.26 and 71.83 t/s off, 74.47
 and 75.33 on (+4.0 %), acceptance 72.0 and 72.6 % off, 72.1 and 72.6 % on, a verify step 27.4 -> 26.3 ms. The agent (B60) 46.23 and 46.38 off,
 47.59 and 47.51 on (+2.7 %), acceptance 47.0 and 47.2 % off, 46.9 and 46.5 % on, a verify step 59.1 -> 57.2 ms. KL of the agent against
-window 61's CPU reference (16 x 512, q8_0:q4_0 KV): 0.004946 -> 0.004095 nats at `-ub 512`, 0.006860 -> 0.006872 at `-ub 1`, top-1 96.96 ->
+a card window's CPU reference (16 x 512, q8_0:q4_0 KV): 0.004946 -> 0.004095 nats at `-ub 512`, 0.006860 -> 0.006872 at `-ub 1`, top-1 96.96 ->
 96.94 % and 96.74 -> 96.89 %. Inside the answer-level bar on all of them.
 
-The release A/B against 1.5.0 (window 75) went red on the coder's `decode-b`: 53.75 -> 51.50 t/s, the only metric of the leg below the old arm,
+The release A/B against 1.5.0 went red on the coder's `decode-b`: 53.75 -> 51.50 t/s, the only metric of the leg below the old arm,
 with decode-a +2.3 %, decode-c +2.6 %, prefill-41k +0.8 %. That answer's text moved with the rounding and its draft acceptance fell 39.2 -> 33.7 %
 while its verify step went 34.7 -> 32.5 ms. Three answers each carried one md5 per arm, so `ab.py` gated every run instead of a majority answer.
 The wider set above shows no acceptance cost on the coder, so this is one answer's text, not the kernel's speed. The operator accepted the
@@ -6500,7 +6500,7 @@ nibbles 16..31) with the value n - 8, so the path is IQ4_NL's: up to 4 columns `
 integer-dot matvec), from 16 columns `kernel_mul_mm_q4_0_f16` (the fp16 XMX GEMM, n - 8 taken in integers); 5 to 15 columns
 stay on upstream's path, unmeasured. A KV cache's Q4_0 is AoS and declines. `GGML_OPENCL_Q40_XMX=0` keeps the float kernels.
 
-Measured (`measured-here`, window 73/74, both cards, A770 GT pinned at 2000 MHz; arcint at qfndev cb8151bd, served through
+Measured (`measured-here`, both cards, A770 GT pinned at 2000 MHz; arcint at qfndev cb8151bd, served through
 `tools/llama_scoreboard.py`, n_ctx 4096, f16 KV, 5 repetitions):
 
 | Chip | pp512 before -> after | tg128 before -> after |
@@ -6845,7 +6845,7 @@ Deployed units, the coder measured in the 1.6.2 gate (`measured-here`, A770, the
 
 Tests (`test-backend-ops -o MUL_MAT`): the four types at 2, 3, 5, 6, 8, 12 and 16 columns, M x K 256 x 2560 (10 chunks over 4 sub-groups: uneven), 1001 x 2560, 256 x 4096, 77 x 4096, 512 x 14336, 1001 x 14336; Q4_0, Q8_0 and IQ4_NL also at K 2080 (one tail block) and 96 (no full chunk), M 129; a src1 broadcast over dimension 2 at 2, 4 and 8 columns (flattened to 4, 8, 16); 222 cases, plus the older few-row cases that now reach the kernel (48 x 2560, Q4_0's 40 x 32 ... 17408 x 512). Perf: the four types and Q4_K at 6, 7, 9, 12, 15 and 16 columns at 4096 x 14336 (the shape's loop has 1-5 and 8), and the coder's shared-expert shapes 512 x 2048 and 2048 x 512 in Q8_0 at 1 and 5. Compiled on the recipe host with the OpenCL backend and embedded kernels (no device there); the kernel builds, the red case, the curve and the served check are the card's.
 
-**After the first card window** (`measured-here`, window 167/168, 6222b3f9). Ops: 626/626 on both cards with 8 few-column log lines; `-DFEWQ_RED` fails 412 (B60) and 328 (A770) with the built-with line; `GGML_OPENCL_FEWQ=0` green with 40 `no-few-col` keys; the K-quants 315/315. Perf, 4096 x 14336, us off -> on:
+**After the first card window** (`measured-here`, 6222b3f9). Ops: 626/626 on both cards with 8 few-column log lines; `-DFEWQ_RED` fails 412 (B60) and 328 (A770) with the built-with line; `GGML_OPENCL_FEWQ=0` green with 40 `no-few-col` keys; the K-quants 315/315. Perf, 4096 x 14336, us off -> on:
 
 | card | type | 2 | 3 | 4 | 5 | 8 | 9 | 16 |
 |---|---|---|---|---|---|---|---|---|
@@ -6868,7 +6868,7 @@ The changes on that record:
 - **Flash-Next** (`code`, the GGUF headers): the served IQ3_S file's 2-D dense weights are IQ4_XS (attention, shared gate / up, the embedding), IQ4_NL (shared down, K 640), Q4_K-Q6_K, one Q8_0 (a shared down, K 640), BF16 (the hyper-connection products, the router), F16 / F32; the MTP head adds Q8_0 attention, shared expert, `eh_proj` and hyper-connection products (K 320 to 10,240). None of IQ3_XXS, IQ2_*, Q2_K, Q3_K, Q4_1, Q5_0 / Q5_1, Q1_0 or MXFP4 is a dense weight there, so the keys the review expected have no tensor to come from, and `tests/acceptance/expected-downgrades.json` stays as it was. The rollback file (IQ3_XXS) has dense IQ3_S (attention, shared gate / up, `ssm_out`) and Q2_0 (shared down), which would report `path=gemm reason=no-few-col` at 5-15 columns.
 - `GGML_OPENCL_FEWQ_LOG=2` logs each shape and the path it took once (`few-column int8 product: q8_0 k=2048 m=512 x 5 columns: declined by choice (window, size, K)`), to see what a served model routes where.
 
-**The tuned build on the cards** (`measured-here`, windows 169/170, 20179f79): ops 638/638 on both cards with the size rule on and off, the red case failing (built), `GGML_OPENCL_FEWQ=0` 42 keys, the K-quants 318, the stride cases passing; no width slower than before on either card. The coder (A770, deployed flags) against 807d9a11's code: 86.72 / 86.13 / 86.95 -> 84.96 / 85.33 / 85.33 t/s, 24.73 / 24.22 / 24.74 -> 24.82 / 24.84 / 24.88 ms a verify, the task 10/10 in both, no keys; -1.6 % decode, and its greedy texts moved, so a product still took the kernel. `GGML_OPENCL_FEWQ_LOG=2` printed nothing in arcint's log.
+**The tuned build on the cards** (`measured-here`, 20179f79): ops 638/638 on both cards with the size rule on and off, the red case failing (built), `GGML_OPENCL_FEWQ=0` 42 keys, the K-quants 318, the stride cases passing; no width slower than before on either card. The coder (A770, deployed flags) against 807d9a11's code: 86.72 / 86.13 / 86.95 -> 84.96 / 85.33 / 85.33 t/s, 24.73 / 24.22 / 24.74 -> 24.82 / 24.84 / 24.88 ms a verify, the task 10/10 in both, no keys; -1.6 % decode, and its greedy texts moved, so a product still took the kernel. `GGML_OPENCL_FEWQ_LOG=2` printed nothing in arcint's log.
 
 - **Why the coder still took it** (`code`): the size rule counted the products sharing a prep by the activation's buffer and offset. The graph allocator gives each layer's normed activation the same offset, so the 40 layers' gate / up counted as about 80 products sharing one prep, 80 x 1 MiB, above the 6 MiB bar: gate and up took the kernel at 3-5 columns (2 is outside the A770's window), down stayed off on the K rule. The count is now keyed by the activation tensor (`ggml_cl_fewq_key`); a flattened 3-D src1, a stack copy, maps back to the graph's tensor. With it the coder's three Q8_0 products (`code`, the GGUF headers: `ffn_gate_shexp` and `ffn_up_shexp` 512 x 2048, `ffn_down_shexp` 2048 x 512, 40 each; no Q4_0, IQ4_XS or IQ4_NL among its 2-D weights, its experts are 3-D and never reach this path; the MTP head's 2-D weights are Q4_K, Q6_K and F32) all keep the old path at every verify width (2-5 columns under the cost policy), so its greedy texts should be the base's.
 - **The A770's windows** already leave Q8_0 at 2 columns and Q4_0 / IQ4 up to 4 on the old paths, where they are as fast.
@@ -6908,7 +6908,7 @@ A Q3_K weight the loader puts on the CPU after a decline also reports 0111's `sr
 
 **Tests** (`test-backend-ops`): `MUL_MAT` Q3_K at 1, 2, 3, 4, 5, 6, 8, 9, 12, 16, 17 and 512 columns on M x K 256 x 2560 and 1001 x 2560 (10 super-blocks: the K split uneven), 77 x 4096, 129 x 512 (rows ragged), 8 x 1024 (below a sub-group), 512 x 14336, and 129 x 256 (an odd block count: declined); a src1 broadcast over dimension 2 (flattened) and a permuted `[K, 1, n]` src1; the AREX-2 roles (17408 x 5120, 5120 x 17408, 10240 x 5120, 6144 x 5120, 5120 x 6144, 12288 x 5120, 1024 x 5120, the head 248320 x 5120) at 1, 2, 6, 8, 16 and 512 columns. `GET_ROWS` Q3_K at 5120 x 4096 (64 rows), 512 x 5, a 512 x 6 x 3 x 2 batch, a viewed src1, and 256 x 5 (odd: declined). Perf: Q3_K at 6, 7, 9, 12, 15 and 16 columns at 4096 x 14336 (1-5, 8 and 512 come from the shape's loop), and Q3_K and Q4_K at the AREX-2 roles' shapes at 1, 2, 6, 8, 16 and 512.
 
-The index math was checked without a device (`tools/q3k_layout_emul.py`, `measured-here`, an emulation of the kernels' arithmetic in Python): the planes round-trip; the tile GEMM's and `GET_ROWS`' decode equals `dequantize_row_q3_K` on every weight of 24 random blocks; the matvec's lane map and the few-column product's codes against swapped activations give the reference dot product to rounding (relative 1e-14, 3e-13); `--red` (the `-DQ3K_RED` mutation) breaks all three. **The first card run, and the fixes** (window 186, the b6d0e532 build, `measured-here`). The kernels built on both cards. `-o MUL_MAT -p type_a=q3_K` gave 86 OK and 12 not supported, then died with SIGSEGV (rc 139) on both cards, in the case after `m=256, n=8, k=1024, nr=[2,1]`: the permuted `[K, 1, n]` case (`m=256, n=1, k=2048, nr=[4,1], per=[0,2,1,3]`). The kernel log showed a write fault in libc; the full `-o MUL_MAT` on the B60 hit the same case, once with a copy-engine page fault and engine reset. The cause (`measured-here`, the b6d0e532 conversion copied verbatim into a host program under AddressSanitizer, the case's own tensors): test-backend-ops sets every tensor of a case, views too, and the permuted view `[2048, 256]` of the `[2048, 1, 256]` weight was converted with its own ne0 ne1 and nb[2], 256 "slices" of the whole matrix: 57,671,680 bytes touched for a 225,280-byte write, `heap-buffer-overflow` in memcpy. 0022's code had the defect for every planar type; no earlier case wrote a planar view. The copy-engine fault is `inferred` to be the same corruption (not reproduced apart).
+The index math was checked without a device (`tools/q3k_layout_emul.py`, `measured-here`, an emulation of the kernels' arithmetic in Python): the planes round-trip; the tile GEMM's and `GET_ROWS`' decode equals `dequantize_row_q3_K` on every weight of 24 random blocks; the matvec's lane map and the few-column product's codes against swapped activations give the reference dot product to rounding (relative 1e-14, 3e-13); `--red` (the `-DQ3K_RED` mutation) breaks all three. **The first card run, and the fixes** (the b6d0e532 build, `measured-here`). The kernels built on both cards. `-o MUL_MAT -p type_a=q3_K` gave 86 OK and 12 not supported, then died with SIGSEGV (rc 139) on both cards, in the case after `m=256, n=8, k=1024, nr=[2,1]`: the permuted `[K, 1, n]` case (`m=256, n=1, k=2048, nr=[4,1], per=[0,2,1,3]`). The kernel log showed a write fault in libc; the full `-o MUL_MAT` on the B60 hit the same case, once with a copy-engine page fault and engine reset. The cause (`measured-here`, the b6d0e532 conversion copied verbatim into a host program under AddressSanitizer, the case's own tensors): test-backend-ops sets every tensor of a case, views too, and the permuted view `[2048, 256]` of the `[2048, 1, 256]` weight was converted with its own ne0 ne1 and nb[2], 256 "slices" of the whole matrix: 57,671,680 bytes touched for a 225,280-byte write, `heap-buffer-overflow` in memcpy. 0022's code had the defect for every planar type; no earlier case wrote a planar view. The copy-engine fault is `inferred` to be the same corruption (not reproduced apart).
 
 - The layout moved to a device-free header, `ggml/src/ggml-opencl/ggml-opencl-planes.h` (`ggml_cl_lb_fields`, `ggml_cl_lb_base`, `ggml_cl_lb_planar`, `ggml_cl_lb_convert`, `ggml_cl_lb_io`). A tensor's bytes are its base's (a view's at its offset), and `set_tensor` / `get_tensor` (device and USM) go through `ggml_cl_lb_io`: the base's slices the range touches are converted whole, and a slice covered in part is read, patched and written back, so any range is exact. arcint's `tests/test_planes.cpp` runs the header against a bounds-checked host buffer: the permuted view, a partial range, a reshape of a 3-D base and an offset view of its rows; its red cases (the base taken as the tensor itself; the read of a partly covered slice skipped) fail it (`measured-here`, the recipe host).
 - The view rule in `supports_op`: a Q3_K view must be a whole slice of a planar parent (the same ne0 ne1, offset 0). A `[K, N, E]` parent reshaped to `[K, N E]` had the elements and passed the old count check. New case `test_mul_mat_reshape3d` (declined).
@@ -6920,15 +6920,15 @@ The index math was checked without a device (`tools/q3k_layout_emul.py`, `measur
 
 **The second review** (on aa0720c3). (1) The view rule covers every planar type: 0022's IQ2_XXS, IQ2_XS, IQ2_S, Q2_0 and IQ3_S accepted a contiguous offset-0 view of fewer rows, or a `[K, N, E]` reshape to `[K, N E]`, while their kernels take a slice's block count from the view (`mul_mv_iq_q8_1.cl` `mv_lb`, `nblk = ne01 nbr`) against planes laid per slice of the base; now they are declined with `op=MUL_MAT type=<t> k= path=cpu reason=view`, and `GGML_OPENCL_LB_VIEW_RED=1` accepts them again (the red case). `test_mul_mat_reshape3d` runs for all six planar types, as a reshape and as the first 32 of 64 rows. (2) A range of whole slices converts straight between the caller's bytes and the planes (on USM in place, else through one uninitialized staging buffer and one transfer: the cost before 0116); only a partial range reads, patches and writes back. (3) `tests/test_planes.cpp`: a partial range across slice boundaries, IQ2_XS through the same code, the expected planes built from `ggml-common.h`'s block structs rather than the field table, the direct path calling no transfer; red cases R2 (the partial read skipped: 3 cases fail), R3 (the base taken as the tensor: fails, then aborts) and R4 (Q3_K's d and hmask fields swapped: the struct case fails), `measured-here` on the recipe host.
 
-**The review's lows** (on ca3111ac / a05b036e). A view that is one whole slice of a planar base at a slice-aligned offset (a 2-D slice of a 3-D weight: the base's ne0 ne1, offset a multiple of the slice) is accepted again (`ggml_cl_lb_whole_slice`), since the kernels take their planes at the view's offset and its block count from it, which is that slice's; `test_mul_mat_reshape3d` has the case (slice 2 of 3). The Q3_K 2D branch has the K-quant branch's `ne00 < 2^23` guard. `tests/test_planes.cpp` compares the direct path's planes against the block struct's layout and checks the slice rule. Kernel text unchanged: the card numbers of a05b036e (window 190) apply.
+**The review's lows** (on ca3111ac / a05b036e). A view that is one whole slice of a planar base at a slice-aligned offset (a 2-D slice of a 3-D weight: the base's ne0 ne1, offset a multiple of the slice) is accepted again (`ggml_cl_lb_whole_slice`), since the kernels take their planes at the view's offset and its block count from it, which is that slice's; `test_mul_mat_reshape3d` has the case (slice 2 of 3). The Q3_K 2D branch has the K-quant branch's `ne00 < 2^23` guard. `tests/test_planes.cpp` compares the direct path's planes against the block struct's layout and checks the slice rule. Kernel text unchanged: the card numbers of a05b036e apply.
 
-Card record (`measured-here`, the operator's windows): window 189 on aa0720c3 green on both cards, Q3_K `MUL_MAT` 178 OK / 0 FAIL, the full `MUL_MAT` 2,725 OK / 0 FAIL to completion, `GET_ROWS` green; `-DQ3K_RED` 179 FAIL; `-DQ3K_BREAK_BUILD` drops Q3_K alone, keyed per program; `GGML_OPENCL_KQ_FEW=0` and `GGML_OPENCL_KQ_MV_NCOLS=8` green, their reds red; `MUL_MAT_ID` only the B60's 76 MXFP4 failures of the tree without 0116; no engine reset. Window 190 on a05b036e: the dry runs clean (the 2D case without a fallback key, the crash case declined `reason=view`).
+Card record (`measured-here`, the operator's windows): a card window on aa0720c3 green on both cards, Q3_K `MUL_MAT` 178 OK / 0 FAIL, the full `MUL_MAT` 2,725 OK / 0 FAIL to completion, `GET_ROWS` green; `-DQ3K_RED` 179 FAIL; `-DQ3K_BREAK_BUILD` drops Q3_K alone, keyed per program; `GGML_OPENCL_KQ_FEW=0` and `GGML_OPENCL_KQ_MV_NCOLS=8` green, their reds red; `MUL_MAT_ID` only the B60's 76 MXFP4 failures of the tree without 0116; no engine reset. Window 190 on a05b036e: the dry runs clean (the 2D case without a fallback key, the crash case declined `reason=view`).
 
-**The first card numbers** (window 186, b6d0e532, `measured-here`, the operator's runs). Correctness: the kernels build on both cards, `-DQ3K_RED` fails 86 cases, `GET_ROWS` green; `MUL_MAT` crashed (above). The B60's 76 MXFP4 `MUL_MAT_ID` failures occur on the tree without 0116 too. B60, us a product, Q3_K / Q4_K, 4096 x 14336: 78 / 78 at 1 column, 78-79 / 85-87 at 2-8, 97-99 / 136-140 at 9-16; at 6 columns ffn_down 129 / 158, ffn_gate / up 112 / 122. Prompts on the tile GEMM about 2x Q4_K: 4096 x 14336 at 512 columns 1,816 / 826, ffn_down 2,442 / 1,191. Arms: `GGML_OPENCL_KQ_MV_NCOLS=8` 145-475 us at 2-8 columns (far worse: the few-column kernel stays the default), `-DQ3K_ONE_TERM` about equal (75 us at 1 column; the two-term default stays).
+**The first card numbers** (b6d0e532, `measured-here`, the operator's runs). Correctness: the kernels build on both cards, `-DQ3K_RED` fails 86 cases, `GET_ROWS` green; `MUL_MAT` crashed (above). The B60's 76 MXFP4 `MUL_MAT_ID` failures occur on the tree without 0116 too. B60, us a product, Q3_K / Q4_K, 4096 x 14336: 78 / 78 at 1 column, 78-79 / 85-87 at 2-8, 97-99 / 136-140 at 9-16; at 6 columns ffn_down 129 / 158, ffn_gate / up 112 / 122. Prompts on the tile GEMM about 2x Q4_K: 4096 x 14336 at 512 columns 1,816 / 826, ffn_down 2,442 / 1,191. Arms: `GGML_OPENCL_KQ_MV_NCOLS=8` 145-475 us at 2-8 columns (far worse: the few-column kernel stays the default), `-DQ3K_ONE_TERM` about equal (75 us at 1 column; the two-term default stays).
 
 **The prompt path on Xe2** (after those numbers). `kernel_mul_mm_kq2d_q3_K` (`mul_mm_kq_2d.cl`) is Q6_K's 2D-block GEMM on Q3_K's planes: a lane a weight row, its hmask and qs bytes by transposed 32-bit block reads (surfaces of ne01 rows of nb x 32 and nb x 64 bytes), d and the 12 scale bytes per lane; a sub-block's two bits and hmask bit as halves `1024 + u`, `(p - 1028) sc` in halves (`hscale3`), the activations the a operand in the P4 order; Q4_K's tile (64 tokens, 16 sub-groups). It takes Q3_K from 5 columns where the few-column kernel does not, when the hmask and qs planes start 64-byte aligned (a slice's block count a multiple of 32: every AREX-2 role) and the weight is in device memory; otherwise the tile GEMM, keyed `op=MUL_MAT type=q3_K k= cols=16+|5-15 path=tile reason=2d-shape`. In the 2D program, built with the Q3_K-only fallback (`what=kq_2d:kernel_mul_mm_kq2d_q3_K`), its work-group fit its own. Not int8: Q3_K's scales are per 16 weights and the int8 DPAS sums 32 (Q4_K's int8 kernels have one scale per 32); Xe-HPG (the A770, no 2D block reads) keeps the tile, as Q5_K and Q6_K do there. The target is Q4_K's 512-column numbers (826 us at 4096 x 14336 on the B60); the curve is owed. `tools/q3k_layout_emul.py` checks its operand packing (every weight back at its k).
 
-On the recipe host (no device), tree `d3444fc8`: the package recipe applies the series, builds and passes arcint's unit tests (`RECIPE d3444fc: 100% tests passed, 0 tests failed out of 36 EXIT 0`), and `test-backend-ops` with the new cases compiles against the pin plus the series. The OpenCL C kernels are compiled only by a device's driver: their builds, the op suites and the red case ran on both cards in window 189 (above); the 1.6.2 gate's candidate, RC 9c0c730e, gives 186 of 186 on both cards and the red build 0 of 186 (the B60 in the gate window, the A770 the evening before; `measured-here`). The 2D GEMM's curve against Q4_K is not measured and no Q3_K model was run through the server.
+On the recipe host (no device), tree `d3444fc8`: the package recipe applies the series, builds and passes arcint's unit tests (`RECIPE d3444fc: 100% tests passed, 0 tests failed out of 36 EXIT 0`), and `test-backend-ops` with the new cases compiles against the pin plus the series. The OpenCL C kernels are compiled only by a device's driver: their builds, the op suites and the red case ran on both cards in a card window (above); the 1.6.2 gate's candidate, RC 9c0c730e, gives 186 of 186 on both cards and the red build 0 of 186 (the B60 in the gate window, the A770 the evening before; `measured-here`). The 2D GEMM's curve against Q4_K is not measured and no Q3_K model was run through the server.
 
 ## 0117-opencl-q2_K.patch
 
@@ -7296,10 +7296,10 @@ is 0037's block (`GGML_OPENCL_FA_DPAS_F16KV_BLOCK`), not the fork's
 ## 0123zz-opencl-fa-paged-predicate.patch
 
 The paged `FLASH_ATTN_EXT` predicate as tested logic, and the kernel fix that
-window 226 exposed: every paged case reported "not supported [OpenCL]" on the
+a card window exposed: every paged case reported "not supported [OpenCL]" on the
 B60, 0 of 10 run, because the GQA program failed its optional build and the
 kernel stayed null. Evidence `code` (the source order) + `measured-here`
-(window 226: unpaged agent shapes supported and passing on the same tree).
+(a card window: unpaged agent shapes supported and passing on the same tree).
 
 - **The kernel** (`flash_attn_gqa_dpas.cl`): 0122 put `fa_gqa_page_row` between
   `__attribute__((intel_reqd_sub_group_size(16)))` and `kernel void
@@ -7339,7 +7339,7 @@ kernel stayed null. Evidence `code` (the source order) + `measured-here`
     conversion's block boundary; a NaN that moves with the block names the
     conversion, one that stays at the same output index is the row read.
   **The fix is owed after those three lines**; this patch carries no kernel
-  change for window 232.
+  change for a card window.
 - **Tests**: arcint's `tests/test_fa_paged_predicate.cpp` (`fa-paged-predicate`,
   ctest LABELS unit) drives `ggml_cl_fa_paged_ok` over the agent's decode shape
   (true) and flips every clause (each must refuse), plus prompts and 1-row
@@ -7350,7 +7350,7 @@ kernel stayed null. Evidence `code` (the source order) + `measured-here`
   while f16 passed; the header now names `GGML_TYPE_*`. And the table row: the
   backend passed a device tensor's base and ignored the used row, so the kernel
   read row 0 -- `INT32_MAX` in the paged case -- and a pool row of 2^31 rows went
-  out of bounds (the CL_EXEC_STATUS_ERROR and the assertion in window 228). The
+  out of bounds (the CL_EXEC_STATUS_ERROR and the assertion in a card window). The
   used row is now passed with its byte offset (`ulong table_off`, a device
   tensor's row), or a host row is uploaded; the conversion kernel takes the same
   offset. The debug line reports both: `kv` and the kernel-clause flags.
@@ -7412,7 +7412,7 @@ from the pool or the ring into f16 blocks, then the f16 kernel); paged f16 now
 takes it too. One condition, `kv_pages == nullptr`, on the in-place branch
 (`code`).
 
-Measured on the B60 (`measured-here`, 2026-11-14, window 250): all 18 paged
+Measured on the B60 (`measured-here`, 2026-11-14): all 18 paged
 cases pass on the series through this patch (pin + 8658e830); the tree without
 it (03fcccd9) fails exactly the f16 ring prefill (17 of 18). The full
 `FLASH_ATTN_EXT` suite on the fixed tree: 3,115 of 3,115.
@@ -7425,7 +7425,7 @@ delta-net and attention layers) `has_kv` is true for the recurrent layers too,
 while the attention cache holds only `il < n_layer() && !is_recr(il)`; the
 cache's `map_layer_ids.at()` then threw at context creation
 (`llama_init_from_model: failed to initialize the context: unordered_map::at`,
-`measured-here`, B60, windows 252 and 253: the agent's command line with
+`measured-here`, B60, card windows: the agent's command line with
 UD-Q5_K_M and `--llama-kv-resident 3584`, with and without MTP). The ring
 views are now built only for the layers the cache holds
 (`llama_kv_cache::kv_has_layer`); the page table is set on those layers' FA
@@ -7434,7 +7434,7 @@ the stream ran only in op tests and unit cases, none of them on a hybrid model.
 
 ## 0123zzzzz2-kv-stream-partial-writes-refusal.patch
 
-The first served run of the KV stream beyond its pool (window 255, the dense 27B
+The first served run of the KV stream beyond its pool (the dense 27B
 as UD-Q5_K_M at 262,144 with `--llama-kv-resident 3584`, B60) served to 131,072
 tokens and then ended in a page fault: xe reset the compute and copy engines
 (`measured-here`, no wedge). Two defects, both in the stream's page moves
@@ -7450,7 +7450,7 @@ tokens and then ended in a page fault: xe reset the compute and copy engines
   never split; every other write keeps the old paths. The cache itself never
   met this: `SET_ROWS` writes it. (A first form asserted on a partial write
   into a split tensor; `test-backend-ops` initializes such tensors in parts
-  and stopped on it, window 266, so the old paths stay for them.)
+  and stopped on it, so the old paths stay for them.)
 - **The page moves are not per layer.** The stream has two ring slots, a layer
   using `slots[ikv % 2]`, and `prepare()` fills them for every layer before the
   graph runs, so each layer but the last two would read another layer's pages.
@@ -7461,7 +7461,7 @@ tokens and then ended in a page fault: xe reset the compute and copy engines
   serving wrong attention; `LLAMA_KV_STREAM_UNSAFE=1` lets the stream run for
   its development.
 
-Measured on the B60 (`measured-here`, 2026-11-14, window 257, UD-Q5_K_M at
+Measured on the B60 (`measured-here`, 2026-11-14, UD-Q5_K_M at
 262,144 with a 3,584 MiB budget): the start is refused ("the resident budget
 holds 551 of 1024 pages; streaming the rest needs the per-layer copy (I5)").
 With `LLAMA_KV_STREAM_UNSAFE=1` the server answers the capital and then ends
@@ -7518,7 +7518,7 @@ kv-stream-layers cell from 0123zzzzz3.
 KV stream puts three sources at 9/10/11 (`GGML_FA_SRC_HOST_K/HOST_V/PLAN`,
 ggml-impl.h), so `ggml_flash_attn_ext_set_host` wrote past the array into the
 tensor's following fields and every FA node read garbage as its plan. Measured
-on the B60, window 266 (`measured-here`): the first `FLASH_ATTENTION_EXT` op case
+on the B60, a card window (`measured-here`): the first `FLASH_ATTENTION_EXT` op case
 asserted `host_k && host_v && ring_k && ring_v` at ggml-opencl.cpp:23577 before
 any OK; the CPU arm passed because its nodes did not reach the OpenCL check.
 `ggml-impl.h` now carries a `static_assert(GGML_FA_SRC_PLAN < GGML_MAX_SRC)` for
@@ -7537,7 +7537,7 @@ layers cell's source read would then read outside `src[]`.
 
 ## 0129-kv-stream-usm-clear-and-test-host-store.patch
 
-Two defects the round-3 build hit on the B60, window 269 (`measured-here`).
+Two defects the round-3 build hit on the B60, a card window (`measured-here`).
 
 1. The served start never came up: the stream's USM host buffer is a placeholder
    `cl_mem` of 64 bytes beside host bytes, and `buffer_clear` filled
@@ -7555,13 +7555,13 @@ Two defects the round-3 build hit on the B60, window 269 (`measured-here`).
    at most 1024 pages) and keeps the USM write path for serving. Window 273 then
    showed the same case aborting on "neither USM nor one AOS region": the op test
    uploads its host store whole, and a whole q8_0/q4_0 write splits it into SoA
-   planes (`measured-here`, 2026-11-14, window 273, facet 2). The dispatcher now
+   planes (`measured-here`, 2026-11-14, facet 2). The dispatcher now
    rebuilds a SoA store with the restore kernel into a temporary AOS buffer (the
    same form the ring's reconstruct uses) and copies pages from it; a store whose
    K and V layouts differ aborts with its own message.
 
 The copy geometry is now asserted where the offsets are built (`measured-here`,
-reasoned from window 269's fault): the plan's page count equals both host
+reasoned from a card window's fault): the plan's page count equals both host
 stores' page counts, a host page's bytes equal the ring's page row span, and the
 ring's row stride equals a row of all its heads. A mismatch aborts with the
 message instead of faulting the device; the layers cell checks the same three
@@ -7660,7 +7660,7 @@ rows, where the blocks stage it once per block. The kernel is unchanged.
 
 Measured on the B60 (`measured-here`, 2026-11-14):
 
-- **Op suite** (window 242, trees of 38f96336): wide calls take `form=gqa`; every
+- **Op suite** (trees of 38f96336): wide calls take `form=gqa`; every
   q8_0 / q4_0 and paged case passes, wide and switched off. The red copy (a wide
   call launches one tile fewer) fails exactly the wide cases (9 and 10 rows,
   the paged 10; ERR 0.07-0.23); the block cases stay green. f16 at 32,768 keys
@@ -7668,13 +7668,13 @@ Measured on the B60 (`measured-here`, 2026-11-14):
   hence the 4,096 / 8,192 arms. Full `FLASH_ATTN_EXT` suite: 3,109 of 3,115, the
   failures those f16 cases and the f16 paged prefill with a ring (0123's open
   case).
-- **Served** (window 243, dev binary of f165bf9c at 8 tiles, the agent's
+- **Served** (dev binary of f165bf9c at 8 tiles, the agent's
   command line, a 122,880-token prefix, 16 follow-up tails each, arms in
   A B C C B A order): a 10-token tail took 561 / 560 ms against 653 / 652 with
   the switch off (-14 %); a 20-token tail (120 rows, the blocks) 851 ms on both;
   prefill 232.4-232.7 s on every arm. Decode's 4-8-row verify keeps its kernel and
-  route (`code`); at 8 tiles it took 144.5-147.5 ms a verify step (window 245).
-- **Answers** (window 244, `llama-perplexity`, the agent's Q4_K_M with q8_0 /
+  route (`code`); at 8 tiles it took 144.5-147.5 ms a verify step.
+- **Answers** (`llama-perplexity`, the agent's Q4_K_M with q8_0 /
   q4_0 KV and FA against the Q8_0 CPU reference, 32 chunks of 512 at ubatch 10,
   so 60-row calls): mean KLD 0.009329 against 0.009322 switched off, same top
   96.752 % against 96.777 % (bar: 0.03 nats, 1 point). The red build gives
@@ -7682,17 +7682,17 @@ Measured on the B60 (`measured-here`, 2026-11-14):
 
 **16 tiles (128 rows): left out, open.** A 16-tile build passes the op suite
 (wide calls to 21 tokens, the red fails them), served a 20-token tail in 747 ms
-against 851 (-12 %, window 243), and at ubatch 20 gives the switched-off KL
-bit for bit (window 244). Its 4-8-row verify step, which runs the same kernel
+against 851 (-12 %), and at ubatch 20 gives the switched-off KL
+bit for bit. Its 4-8-row verify step, which runs the same kernel
 built with larger local arrays, took 147.7-148.7 ms against 144.5-147.5 at 8
-tiles (window 245, on greedy texts that diverged), so the trade between those
+tiles (on greedy texts that diverged), so the trade between those
 tails and every decode step is not measured yet. It needs the tile switch and
 the tile-sized kernel arrays back (wide-verify3 f165bf9c has them).
 
-*Retracted* (2026-11-14, windows 245-249). A first reading called the 16-tile
+*Retracted* (2026-11-14). A first reading called the 16-tile
 build defective: one greedy 256-token answer after a 22-token question over
 122,880 tokens came back empty in all five 16-tile arms. Window 248 then gave
-the same empty answer at 8 tiles, and window 249 measured the position: the
+the same empty answer at 8 tiles, and a card window measured the position: the
 package 1.6.2 itself answers it empty, and 30 samples at temperature 1 end at
 once 16 times on the package, 12 on this patch and 11 with it switched off.
 The model puts about 40-50 % on ending there, so the greedy pick flips with the
@@ -7702,7 +7702,7 @@ History. The first form of this patch never ran its kernel. Wide calls reached
 the prompt kernel first, and its two red cases mutated dead code. Its perf
 figures (32 rows at 64k keys: 44.5 ms against 139) were the prompt kernel in one
 call. Served, that one call is slower than the blocks: a 20-23-token tail over
-122,880 tokens took 1,178 ms against 845 ms (window 240, package 1.6.2 with
+122,880 tokens took 1,178 ms against 845 ms (package 1.6.2 with
 `GGML_OPENCL_FA_ROW_BLOCKS=0`), which confirms 0028's own measurement.
 `test-backend-ops` perf is no basis for that comparison with quantized K/V: its
 K/V tensors are flattened, and the dispatcher rebuilds them to blocks once per
@@ -7723,7 +7723,7 @@ only at SG; which size the compiler picked was not read back (`inferred`). The c
 is the evidence: the replay state is wrong from the first launch without the declaration and
 right with it.
 
-**Measured (`measured-here`, 2026-11-14, window 267, the replay-coder tree before this patch,
+**Measured (`measured-here`, 2026-11-14, the replay-coder tree before this patch,
 `test-backend-ops -b GPUOpenCL -o 'GATED_DELTA_NET.*'`, `LLAMA_GDN_REPLAY=1`, one process an
 arm)**: 58/66 on the A770 **and** 58/66 on the B60, the same 8 `GATED_DELTA_NET_REPLAY` chain
 cases failing on both (4 shapes × exact/precision). The exact arms, `[replay != snapshot: max
@@ -7735,20 +7735,20 @@ why the defect survived: the chain cases had never run on a card — the plain `
 GATED_DELTA_NET` matches that name exactly and excludes every `GATED_DELTA_NET_REPLAY` case, and
 the earlier card arms used it.
 
-**Red before, green after** (`measured-here`, 2026-11-14, window 270, the tree with 0127 and
+**Red before, green after** (`measured-here`, 2026-11-14, the tree with 0127 and
 0128): 68/68 on the A770 and 68/68 on the B60; the same tree without 0127 (the red) 58/68 on the
 A770, the 8 chain cases failing again (max `|diff|` 1.50). The no-replay cases stay green. The
 device-free cell is `tests/python/test_gdn_replay_model_branches.py`'s 0127 checks: the replay
 kernel declares the sub-group size, as the other two kernels do (red on the pre-patch tree).
 0128 adds the coder's chain geometry (16 key heads, 2 v repeats = 32 value heads, K 5) beside
-the existing shapes, so the served unit's head counts are in the op suite. Served (window 270):
+the existing shapes, so the served unit's head counts are in the op suite. Served:
 the coder with `LLAMA_GDN_REPLAY=1` on the A770 answers the capital, prefills 32k at 1031.5 t/s
 (1065.9 without replay), decodes at 65k at 34.6-39.7 t/s and scores the acceptance task 10/10;
 the dense agent with replay on the B60 answers the capital, no assert.
 
 ## 0129h-kv-stream-paged-read-bounds-and-request-end-log.patch
 
-Two follow-ups of window 283 (`measured-here`). The paged FA's copy bounds
+Two follow-ups of a card window (`measured-here`). The paged FA's copy bounds
 (0129f) cover what the copies write, not what the kernel reads: under
 `GGML_OPENCL_FA_PAGED_DEBUG=1` the dispatch now reads this layer's table row
 (`GGML_FA_PARAM_PAGES_ROW`), prints its largest ring index and slot against
@@ -7772,7 +7772,7 @@ the sentinel.
 ## 0129k-kv-stream-paged-read-sentinel-abort.patch
 
 `INT32_MAX` (an unwritten table row's fill) now aborts under
-`GGML_OPENCL_FA_PAGED_DEBUG=1` beside the range checks: window 284's arm
+`GGML_OPENCL_FA_PAGED_DEBUG=1` beside the range checks: a card window's arm
 printed a violation and continued, and a check that prints and continues is
 not a check. It cannot fire on a correct table; the sentinel is named in the
 abort message.
@@ -7897,7 +7897,7 @@ that print gate. Now `prepare()` keeps `att_last`/`streamed_last` every ubatch, 
   enough ahead (or the sync drain covers them) and the check is not reaching the race --
   say so rather than claim it; the arm's log then does.
 - The overlap summary line: 0129q printed it from the LAST chain node's dispatch tail, which
-  needs that dispatch to take the tail and its `ov` to hold; window 288's zero count says no
+  needs that dispatch to take the tail and its `ov` to hold; a card window's zero count says no
   dispatch satisfied both, while the DEBUG lead lines prove the 16 issues. It is printed at
   the next graph's start now -- `ggml_backend_opencl_graph_compute` always runs -- with the
   previous graph's "issued ahead / fell back" and the VERIFY totals.
@@ -7988,7 +7988,7 @@ tested at 4,096 and 1,013 but never at 65k or 240k. Added: those types at 4, 5, 
 
 `GGML_OPENCL_FA_DECODE_V2=1` (default off), 4-8 row form of `flash_attn_gqa_dpas.cl`
 (`code`): the kernel staged each tile's V between its Q K^T and its P V, so the global loads
-sat on the critical path and the DPAS units were idle while they ran -- window 291 measures
+sat on the critical path and the DPAS units were idle while they ran -- a card window measures
 ~48 GB/s at 240k, and the 2026-10-04 ablations showed staging and products adding up rather
 than overlapping. Now two V stages (16 KB each at head 256, BK 32 -> `local` 42 KB becomes
 58 KB a work-group, still one work-group a core per 0045, 64 KB device limit), the tile t+1
@@ -8009,7 +8009,7 @@ Window 292 (`measured-here`) + `code`. This patch carries 0129x, 0129y and 0129z
   `ggml_cl_flash_attn` (`ggml-opencl.cpp:26102`). The split-decode branch, which the served
   decode takes (the GQA kernel runs through `fd_k_split` with `f32_merge`), `return`s at
   :25979 (`code`), before that tail. So on a decode neither the one-layer lead nor the tail
-  prefetch ever ran: window 292's DEBUG arm printed 2,240 "commands (lead)" lines and not one
+  prefetch ever ran: a card window's DEBUG arm printed 2,240 "commands (lead)" lines and not one
   "next-graph lead" line, every node's copies were issued by its own dispatch (`before`'s
   fallback), and every request-end summary read "0 reused, 0 re-copied". The branch now calls
   the tail too, after both kernels are enqueued.
@@ -8019,7 +8019,7 @@ Window 292 (`measured-here`) + `code`. This patch carries 0129x, 0129y and 0129z
   N re-copied", so "the tail never prefetched" is distinguishable from "it prefetched and the
   next graph rejected it".
 - **0129z, the verify-only arm's totals.** The counters rolled up only under `OVERLAP`, so
-  window 292's A-uverify arm (VERIFY=1, OVERLAP unset) printed no totals and could not show it
+  a card window's A-uverify arm (VERIFY=1, OVERLAP unset) printed no totals and could not show it
   had checked anything. The roll-up and the zeroing now run when either switch is on; the
   chain (0129n's lead) stays overlap-only. 0129s/0129t's verification itself is unchanged.
 
@@ -8052,7 +8052,7 @@ seen failing.
 
 `code` for the mechanism; the timed number is owed (no GPU in this session). 0130a added the
 4-7 row decode kernel's depth cases to the TEST list only; `make_test_cases_perf()` builds
-its own list, so window 293b's perf arms matched nothing (`test-backend-ops perf -o
+its own list, so a card window's perf arms matched nothing (`test-backend-ops perf -o
 FLASH_ATTN_EXT -p '<depth regex>'` ran 0 cases). This patch puts the same 3 K/V pairs x
 {4,5,6,7} rows x {4,096, 65,536, 245,760} keys into the perf list, so a red-first run of the
 filter prints `us/run` for the kernel's own served shapes.
@@ -8097,7 +8097,7 @@ one-work-item kernel on the compute queue, enqueued BETWEEN this FA's split kern
 inside FA j (nonzero `post-FA changes`); with the consumed wait on, the same delay reads
 `post-FA changes 0` -- the measured proof of 0130c. The cross-step prefetch's consumed wait is
 not part of NOCONSUME (0130d's exactly-one-wait arm): it stays unconditional, which is why
-window 294's red arm could not land. Gate: `FaPagedForcedRace`, three mutations run and seen
+a card window's red arm could not land. Gate: `FaPagedForcedRace`, three mutations run and seen
 failing.
 
 ## 0130k-fa-gqa-no-private-memory.patch
@@ -8178,7 +8178,7 @@ prefetch's consumed wait -- 0130c's own site -- and `NOCONSUME` keeps its meanin
 intra-graph wait in `issue` only). Every development switch prints one line with its value
 when first read (NOCONSUME, NOFIX, DELAY n, VERIFY mode, VERIFY_SELFTEST, TIMELINE), and
 the request-end summary gains `NOCONSUME consumed waits dropped N; NOFIX cross-step waits
-dropped N; delay kernels N; self-test writes N`, so window 296's defect -- no line saying
+dropped N; delay kernels N; self-test writes N`, so a card window's defect -- no line saying
 the red arm had run red -- cannot recur.
 
 ## 0130r-fa-paged-timeline-nofix-gate.patch
@@ -8192,7 +8192,7 @@ the summary's dev-switch line renamed.
 
 ## 0130w-fa-paged-timeline-slot-and-host-time.patch
 
-`code`: window 298b's timeline paired once per ring slot and could not say why a copy did
+`code`: a card window's timeline paired once per ring slot and could not say why a copy did
 not land inside an FA, so this patch carries the three mechanisms as one file -- they are
 one timeline build's measurements, and none changes a runtime default.
 
@@ -8243,7 +8243,7 @@ review that wants them apart splits the hunks).
   copies. The compute-side markers ran only under the switch. A marker is a command: ICC
   schedules it as its own node, and its event exists only to be released. Whether that
   costs 190 ms/step as a submission boundary or as an event-scheduling stall cannot be
-  decided on this host; window 299's numbers are the measurement that matters.
+  decided on this host; a card window's numbers are the measurement that matters.
 - **0131d, VERIFY=4: a post-read pair that waits nothing in the graph.** The same pre-read
   hash 0130s/0130d use, plus a hash of the slot's rows enqueued after the reader's split
   kernels and merge (`verify3_post`'s second hash), plus a re-hash when the slot's next
@@ -8298,14 +8298,14 @@ and the serial stream without the overlap is ordered by the in-order compute que
 
 Gate: `tests/python/test_fa_paged_overlap_order.py` (`fa-paged-overlap-order`), red on the
 series up to 0131i (all three checks fail), green with 0131j. The card arm is the 1.7.0
-gate's KV-window smoke (window 170).
+gate's KV-window smoke.
 
 ## 0131k-fa-paged-predicate-gqa-kernel-and-split-slot.patch
 
 The paged FLASH_ATTN_EXT predicate (`ggml-opencl-fa-paged.h`, 0123zzzzz6) now follows the
 dispatcher's own order, and a paged call can no longer reach a kernel that does not read the page
 table without an abort. The 1.7.0 gate's op suite found the first defect, on the A770 with the new
-tools (window 170, evidence class `measured-here`): the first paged case aborted with "a paged
+tools (evidence class `measured-here`): the first paged case aborted with "a paged
 decode FLASH_ATTN_EXT reached a kernel without a page table". The review of the first fix found
 the rest (`code`). arcint's serving cannot reach any of them: it refuses the KV window off the
 B60, and on the B60 with the agent's shapes (6 query heads per KV head, at most 6 tokens a decode
@@ -8351,7 +8351,7 @@ by assertion on the 0131j header: a split without a GQA kernel, 6 tokens over 4 
 without the split, 11 tokens past the cap (row blocks, not the conversion), the wide verify off.
 The file itself does not compile there (the slot map and the `row_blocks_on` and `merge` caps
 are new); with those removed, the listed cases fail. The card arm is the A770 and B60
-FLASH_ATTN_EXT suites and the KV-window smoke on the release tools (window 170k).
+FLASH_ATTN_EXT suites and the KV-window smoke on the release tools.
 
 ## 0131m-fa-paged-no-row-blocks.patch
 
@@ -8390,7 +8390,7 @@ order on the one compute queue.
 Gate: `tests/test_fa_paged_predicate.cpp` (9-64 rows that are not wide take the conversion: 11
 tokens, a 20-token prefill, without the split, without the direct kernel, the wide verify off)
 and `tests/python/test_fa_paged_overlap_order.py` (the row-block condition excludes paged calls).
-Card arm: with 0131n, window 171f (below).
+Card arm: with 0131n, a card window (below).
 
 ## 0131n-fa-paged-overlap-after-every-exit.patch
 
@@ -8405,7 +8405,7 @@ The prompt's K/V went into the cache from attention that may have read another l
 (reasoning: that is how a wrong read in the prompt changes the next request's answer; the read
 itself was not observed, VERIFY's host waits close the window).
 
-Found by the 1.7.0 gate's window 171g (`measured-here`, the B60, Q5, 256 MiB window, 30k, row
+Found by the 1.7.0 gate's a card window (`measured-here`, the B60, Q5, 256 MiB window, 30k, row
 blocks off in every arm): the overlap without the cross-step reuse (`NOREUSE` x2, `NOLEAD` x2) still
 gave three answers other than the serial one (md5 5f932b72915b x3, 4477046395ac against
 98d05d0226bc), while the arm that issues no copy ahead of its own attention (`NOAHEAD`, reuse on)
@@ -8413,7 +8413,7 @@ equalled the serial stream in both runs, as did `VERIFY=4` (0 pre-read mismatche
 reuse was not the cause; NOLEAD's equality in 171a was timing.
 
 Gate: `tests/python/test_fa_paged_overlap_order.py` (the after-step is the guard, and no exit
-calls it by hand; red on the 0131m tree). Card arms: window 171f (0131m + 0131n, the B60, Q5): the
+calls it by hand; red on the 0131m tree). Card arms: a card window (0131m + 0131n, the B60, Q5): the
 overlap at full speed equal to the serial stream bit for bit (md5, accepted and proposed drafts,
 verifies) in 3 runs at 30k (256 MiB window) and 3 at 120k (1,024 MiB, both requests), with the
 host's timing varied, `VERIFY=1` (1,232 nodes, 0 mismatches) and `VERIFY=4` (0); the release

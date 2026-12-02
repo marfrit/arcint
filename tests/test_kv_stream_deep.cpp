@@ -167,7 +167,7 @@ void arm(ggml_type tk, ggml_type tv) {
     s2.set_input_pages(pages2);
     {
         // 0129c: the stream's line says pages sit in slots; the TABLE the kernel reads
-        // must carry them (window 275b read an all-zero table). Both are filled from
+        // must carry them (a card window read an all-zero table). Both are filled from
         // the same state, so a table entry is -1-ring for a streamed page, a slot
         // otherwise -- a table that disagrees with the plan sends the kernel elsewhere.
         const int32_t * pl = (const int32_t *) s1.plan()->data;
@@ -199,7 +199,7 @@ void arm(ggml_type tk, ggml_type tv) {
     }
 }
 
-// 0129c: window 275b -- a request AFTER a streamed one answers wrong although its
+// 0129c: a card window -- a request AFTER a streamed one answers wrong although its
 // own stream line says "0 streamed, 0 page moves". The CPU arm: stream a six-page
 // context, clear, serve a one-page request, and compare with a fresh stream that
 // never streamed anything. A residency bookkeeping left stale by the streamed

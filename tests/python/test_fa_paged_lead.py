@@ -8,11 +8,11 @@ re-copied"; and the VERIFY=1 arm with OVERLAP unset printed no totals at all.
 Red mutations, each run and seen failing before it was restored:
   (a) the tail call in the split-decode branch dropped (the `return` kept, the
       `ggml_cl_fa_paged_overlap_after` call removed): the branch cell fails -- that is
-      window 292's code, and it is why the lead was dead;
+      a card window's code, and it is why the lead was dead;
   (b) the `runs < 0` early return made silent (its WARN removed): the named-fallbacks
       cell fails (CLAUDE.md: no silent fallbacks);
   (c) the roll-up gated on `overlap_on()` only (the verify switch dropped): the
-      verify-only cell fails -- window 292's A-uverify arm.
+      verify-only cell fails -- a card window's A-uverify arm.
 Source-text assertions, not numerics.
 """
 import os
@@ -232,7 +232,7 @@ class FaPagedForcedRace(unittest.TestCase):
     """Patch 0130h's device-free gate: the busy-wait between the FA's split kernels and the
     merge, on the compute queue, so it lengthens FA j's hold of its slot and adds nothing
     before FA j starts; the NOCONSUME drop is in `issue` only, and the cross-step prefetch's
-    consumed wait stays -- that is why window 294's red arm did not land.
+    consumed wait stays -- that is why a card window's red arm did not land.
 
     Red mutations, each run and seen failing before it was restored:
       (a) the delay enqueued before the split kernel's dispatch: the ordering cell fails --
@@ -288,7 +288,7 @@ class FaPagedTimelineAndNoFix(unittest.TestCase):
           would be taken against the merge, not against the FA's read;
       (b) NOFIX applied to `issue`'s consumed wait instead of the prefetch's: the site cell
           fails -- the red must be at 0130c, not the intra-graph wait;
-      (c) the request-end dev-switch line removed: the counted cell fails -- window 296's
+      (c) the request-end dev-switch line removed: the counted cell fails -- a card window's
           defect was a log that could not say the red arm had run red.
     """
 
@@ -315,7 +315,7 @@ class FaPagedTimelineAndNoFix(unittest.TestCase):
         self.assertNotIn("ggml_cl_fa_paged_tl_mark", t)
 
     def test_timeline_marker_wait_list_null_when_empty_0130v(self):
-        # 0130v (window 298's -57 abort) guarded a marker's wait list. 0131c removed the
+        # 0130v (a card window's -57 abort) guarded a marker's wait list. 0131c removed the
         # timeline's markers; the hash kernel's wait list is the only new one and it is
         # guarded the same way, so the rule survives in its new place.
         t = self.t

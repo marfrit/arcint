@@ -1354,7 +1354,7 @@ public:
         // dialect_from_template): the admission table is the fallback for a model
         // it does not name yet, the served template wins where it is Inkling's.
         dialect_ = dialect_from_template(template_src_, dialect_);
-        // W6 follow-up 2: the pre-flight, so /props is honest from the first
+        // W6 follow-up 2: the pre-flight, so /props is accurate from the first
         // second, not only after the first GET. The canonical hash and the
         // served body's dump admit valid UTF-8 only; a vocabulary or template
         // whose text is not will never build the material. One pass over the

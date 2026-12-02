@@ -71,7 +71,7 @@ class Compare(unittest.TestCase):
         self.assertIn("k2\tshim=1\ttrace=1\tok", out)
         self.assertIn("launch compare: 2 names, 1 differ: FAIL", out)
 
-    # L3 a shim-only name the coordinator classes outside-graph -> it passes
+    # L3 a shim-only name the comparison classes outside-graph -> it passes
     def test_L3_outside_graph_passes(self):
         t = self.trace([node(kernel="k1", launches=2), node(kernel="k2")])
         c = self.counts([("convert_q4", 5), ("k1", 2), ("k2", 1)])
