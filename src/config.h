@@ -154,10 +154,11 @@ struct Config {
     // is refused at load. Off by default: no silent fallback.
     bool llama_allow_spill = false;
     // --llama-checkpoints N / --llama-checkpoint-step T: per lane, up to N
-    // snapshots of the state llama.cpp cannot roll back (a hybrid model's
-    // recurrent layers), taken where llama.cpp's server takes its context
-    // checkpoints (near the prompt's end, at the last user message, at
-    // earlier user messages T apart; 32 a slot, 8192), so a request sharing
+    // snapshots of the state llama.cpp cannot roll back (a recurrent or
+    // hybrid model's recurrent layers, or a window-sized SWA cache), taken
+    // where llama.cpp's server takes its context checkpoints (near the
+    // prompt's end, at the last user message, at earlier user messages T
+    // apart; 32 a slot, 8192), so a request sharing
     // a prefix with an earlier one resumes from the newest snapshot inside it
     // instead of prefilling from token 0. 0 off.
     int llama_checkpoints     = 32;
