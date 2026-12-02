@@ -119,8 +119,9 @@ public:
                 } catch (...) {
                 }
             }
-            ended_ = true;
-            ok_    = false;
+            ended_       = true;
+            ok_          = false;
+            begin_threw_ = true;
             return false;
         }
         if (!ok_begin) {
@@ -156,8 +157,8 @@ public:
     bool ok()    const { return ok_; }
     // true when the begin hook threw before it could report: the loan's state is
     // unknown and the request is refused before its prefill (failure_text names
-    // begin). A stub until the fix: false.
-    bool begin_threw() const { return false; }
+    // begin).
+    bool begin_threw() const { return begin_threw_; }
 
 private:
     Rule     rule_;
@@ -167,15 +168,19 @@ private:
     bool     begun_ = false;
     bool     ended_ = false;
     bool     ok_    = true;
+    bool     begin_threw_ = false;
 };
 
 // The text a failed scope fails its request with; null while the scope is ok (no
 // loan wanted, a loan the context refused, a loan returned exactly). A begin that
 // threw and a refill that did not get the slots back are different mechanisms
-// and are named apart. A stub until the fix: every failure is named the refill.
+// and are named apart.
 inline const char* failure_text(const Scope& s) {
-    return s.ok() ? nullptr
-                  : "the slot loan's refill did not get the slots back exactly; the decode would read wrong rows";
+    if (s.ok()) return nullptr;
+    if (s.begin_threw())
+        return "the slot loan's begin threw before it reported; the loan's state is unknown, so the request is refused "
+               "(a lent slot must never be read as an expert)";
+    return "the slot loan's refill did not get the slots back exactly; the decode would read wrong rows";
 }
 
 }  // namespace slot_loan

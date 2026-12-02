@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <ggml.h>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -38,10 +39,12 @@ struct SpecPart {
 // part with all_logits false has no rows in the batch (decode above), and the
 // rows of every later part would be read from the wrong lane. The combiner
 // calls this before its target decode; it throws std::logic_error naming the
-// first part without them. A stub until the fix: it checks nothing.
+// first part without them.
 inline void spec_require_all_logits(const SpecPart* parts, size_t n_parts) {
-    (void) parts;
-    (void) n_parts;
+    for (size_t k = 0; k < n_parts; ++k)
+        if (!parts[k].all_logits)
+            throw std::logic_error("step_combined: part " + std::to_string(k) + " (lane " + std::to_string(parts[k].seq) +
+                                   ") asks for no logits; the rows of every later part would be read from the wrong lane");
 }
 
 // One lane's drafting in a draft step shared by several lanes: up to n_max

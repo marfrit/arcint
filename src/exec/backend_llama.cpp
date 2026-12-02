@@ -2207,11 +2207,8 @@ public:
                 break;
             }
             if (is_stop_token(next)) break;
-            if (in.sampler.max_tokens >= 0 && stats.completion_tokens >= in.sampler.max_tokens) {
-                reason = FinishReason::Length;
-                break;
-            }
-            if (static_cast<int>(have.size()) + 1 >= cap) {
+            // max_tokens and the lane's context (exec/spec_depth.h)
+            if (!plain_may_emit(cap, have.size(), in.sampler.max_tokens, stats.completion_tokens)) {
                 reason = FinishReason::Length;
                 break;
             }
@@ -2815,16 +2812,17 @@ private:
                 reason            = FinishReason::Abort;
                 break;
             }
-            if (static_cast<int>(have.size()) + 1 >= cap) {
+            // the round's head (exec/spec_depth.h): Length at the lane's
+            // context, else the tokens that may still be emitted, the plain
+            // loop's max_tokens and context checks; the verify of 1 + n_max
+            // then ends below the lane's cap, so a lane's cells never reach
+            // into the other lanes' share of the pool
+            const SpecRoundHead head = spec_round_head(cap, have.size(), in.sampler.max_tokens, stats.completion_tokens);
+            if (head.length) {
                 reason = FinishReason::Length;
                 break;
             }
-            // tokens that may still be emitted: the plain loop's max_tokens
-            // and context checks (it emits a token while have + 1 < cap); the
-            // verify of 1 + n_max then ends below the lane's cap, so a lane's
-            // cells never reach into the other lanes' share of the pool
-            int budget = cap - static_cast<int>(have.size()) - 2;
-            if (in.sampler.max_tokens >= 0) budget = std::min(budget, in.sampler.max_tokens - stats.completion_tokens);
+            const int budget = head.budget;
             // the round's own bookkeeping: its start, the depth it starts at, and
             // the start-to-start time the trace records (the doc's open question)
             const size_t pos0 = have.size();
@@ -2915,9 +2913,7 @@ private:
             if (log::enabled(log::Level::Debug))
                 log::debug("spec", "lane %d: verify at %zu: accepted %d/%zu, emitted %d", seq, have.size(), w.accepted,
                            draft.size(), w.emitted);
-            have.push_back(id_last);
-            have.insert(have.end(), draft.begin(), draft.begin() + w.accepted);
-            id_last = w.last;
+            spec_round_commit(have, id_last, draft, w);   // exec/verify_walk.h
             const auto t_r = clock_type::now();
             {
                 std::lock_guard<std::mutex> lk(mu_);
@@ -3440,6 +3436,8 @@ private:
                     q->batch->insert(q->batch->end(), q->draft->begin(), q->draft->end());
                     parts.push_back(SpecPart{ q->seq, q->batch->data(), q->batch->size(), q->pos, true });
                 }
+                // the rows below are read at the earlier parts' n summed: every part asks for all of its rows
+                spec_require_all_logits(parts.data(), parts.size());
                 // the rows of `idx` parts of `reqs`, decoded from batch offset 0
                 auto copy_rows = [&](const std::vector<StepReq*>& qs) {
                     size_t off = 0;
@@ -3587,13 +3585,22 @@ private:
 #ifdef ARCINT_LLAMA_SLOT_LOAN
         const size_t left = to > from ? to - from : 0;
         slot_loan::Scope loan(loan_rule_, loan_chunk_,
+#if defined(ARCINT_SLOT_LOAN_RED) && ARCINT_SLOT_LOAN_RED == 1
+                              [this](uint32_t chunk) -> bool {
+                                  // the red case (a card row): the loan goes out, then begin throws before it reports
+                                  (void) llama_context_slot_loan_begin(ctx_, chunk);
+                                  throw std::runtime_error("the red case: the slot loan's begin threw");
+                              },
+#else
                               [this](uint32_t chunk) { return llama_context_slot_loan_begin(ctx_, chunk); },
+#endif
                               [this]() { return llama_context_slot_loan_end(ctx_); });
         loan.begin(left);
+        // a begin that threw left the loan's state unknown: no prefill on it
+        if (loan.begin_threw()) throw std::runtime_error(slot_loan::failure_text(loan));
         if (!prefill(prompt, from, to, have)) return false;
         loan.end();   // before the caller's last-token decode: the refill's wait precedes it
-        if (!loan.ok())
-            throw std::runtime_error("the slot loan's refill did not get the slots back exactly; the decode would read wrong rows");
+        if (const char* why = slot_loan::failure_text(loan)) throw std::runtime_error(why);
         return true;
 #else
         return prefill(prompt, from, to, have);
