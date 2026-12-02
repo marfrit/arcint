@@ -25,7 +25,7 @@ event mapping) is recorded in [feyntalk](feyntalk.md). Checkpoint restore is rec
 | reference | what a continuation serves | how arcint compares | class |
 |---|---|---|---|
 | llama.cpp, the pin (`3e4dfa8`): `tools/server/server-context.cpp:582`, `:3608-3610`; `server-common.h:248`; `server-chat.cpp:10-11`; `server-common.cpp:925-938` | the slot appends each sampled token; the next prompt is re-tokenized and matched on ids; `/v1/responses` refuses `previous_response_id`; a prompt may be sent as ids, so only a client that keeps them avoids the re-tokenization | the same match; arcint keeps the ids on the server side for a Responses continuation | `code` |
-| Strata (`5f0ae5b5`): `serve/responses.py:430-434`; `tools/strata_tokenizer.py:416-432`, wired at `serve/server.py:5013-5023`; `serve/split.py:188`, `:356` | stateless Responses (`previous_response_id` refused); `PromptEncoder` takes an earlier prompt's ids up to a special-token boundary, proven equal to a full encode (an encode-time saving, the ids stay the tokenizer's); the engine reuses the common id prefix | the tokenizer's ids, as on arcint's Chat Completions route: a sampled split ends the match there | `code` |
+| Strata (`5f0ae5b5`): `serve/responses.py:432-436`; `tools/strata_tokenizer.py:416-432`, wired at `serve/server.py:5013-5023`; `serve/split.py:188`, `:356` | stateless Responses (`previous_response_id` refused); `PromptEncoder` reuses an earlier prompt's ids at a special-token boundary; the engine reuses the common id prefix (Open) | the tokenizer's ids, as on arcint's Chat Completions route: a sampled split ends the match there | `code` |
 | NInfer (`64d10fbf`): `src/serve/openai_responses_store.h:3-5`, `:21-39`; `src/models/common/qwen/prefix_identity.h:22`, `:55`, `:46-47` | a stored Responses context is kept as chat turns, flattened and re-rendered; the resident prefix appends the generated tokens and an exact token comparison decides reuse | re-rendered and re-tokenized; no splice of the emitted ids found | `code` |
 | Infernix (`b741710c`): `src/serve/prefix_miss.h:3-4`, `:28-45`, `:53-56` | a prefix-miss record: a request that computes at least 4,096 prompt tokens is compared with the last 16 contexts (prompt and output), classed Diverged or Evicted, with 64 tokens on each side of the divergence | not built here (Open) | `code` |
 | inferzero (`39e8d1a`): `tools/server.cpp:821`, `:903-910` | the common id prefix, then the largest resume point inside it | the same match and checkpoint rule | `code` |
@@ -53,7 +53,8 @@ The splice described under Current state is arcint's own mechanism.
 
 The card figures are from the Arc Pro B60 with served Inkling 2 Mini. The 1.8.1-1.8.3 rows ran at 165 W (B60). The
 stored-ids rows ran uncapped (the default limit, 200 W on the Arc Pro B60 / 275 W on the Arc Pro B70), on a freshly
-started unit. Depth and KV precision are given where the CHANGELOG states them.
+started unit. Depth and KV precision are given where the CHANGELOG states them, and named as not recorded where it
+does not.
 
 ### The causes and their fixes
 
@@ -65,7 +66,7 @@ started unit. Depth and KV precision are given where the CHANGELOG states them.
 | the model samples a split the tokenizer would not produce | the stored turn's text re-tokenizes to other ids | stored output ids, below | below |
 
 The 1.8.2 card gate on the Inkling unit's flags: 21 of 21 word turns and 4 of 4 tool turns reused the cache, where
-1.8.1 reused 1 of 4 (`measured-here`).
+1.8.1 reused 1 of 4 (`measured-here`; KV precision and depth not recorded).
 
 ### Stored output ids (toward 1.8.5, Responses only)
 
@@ -88,8 +89,8 @@ The 1.8.2 card gate on the Inkling unit's flags: 21 of 21 word turns and 4 of 4 
   - the 16 cases of `tests/test_responses_outids.cpp` are green, and so is the unit runner's 1,193;
   - 14 red builds (`ARCINT_OUTIDS_RED=1..14`) each fail the cases their rule names;
   - 15 of the 16 cases are failed by at least one red build; the entry-without-ids case is a control.
-- **Card evidence** (`measured-here`, uncapped as above): two two-turn continuations with
-  `arcint.return_output_ids`, one streamed and one non-streamed whose first turn carried reasoning.
+- **Card evidence** (`measured-here`, uncapped as above; KV precision and depth not recorded): two two-turn
+  continuations with `arcint.return_output_ids`, one streamed and one non-streamed whose first turn carried reasoning.
   - The second turn's cached tokens were the first turn's prompt plus output exactly: 26 + 50 = 76 and
     32 + 55 = 87.
   - `arcint.output_ids` held the first turn's output, no fallback line was logged, and the answers were right.
@@ -114,15 +115,24 @@ The 1.8.2 card gate on the Inkling unit's flags: 21 of 21 word turns and 4 of 4 
   match there. Since 1.8.3 the lane resumes from its newest checkpoint inside the prefix (`code`). The rate of
   sampled splits the tokenizer would not produce is not measured.
 - **Other models and the Arc Pro B70.** Only Inkling 2 Mini on the Arc Pro B60 has rows.
+- **Strata's `PromptEncoder`** (`tools/strata_tokenizer.py:416-432`, wired at `serve/server.py:5013-5023`) is the
+  reference's mechanism, not built here; an operator question. It takes the ids of an earlier prompt up to a
+  special-token boundary both prompts share and encodes only the rest, with the same ids as a full encode. Price:
+  arcint tokenizes the whole render each turn, and that encode time is not measured here; the reference's own
+  comment puts a full re-encode at hundreds of milliseconds at 100K tokens (`tools/strata_tokenizer.py:419-421`,
+  `code`; for arcint `inferred`).
 - **Infernix's prefix-miss record** is the reference's mechanism, not built here; an operator question. Price
   (`inferred`):
   - per request that prefills 4,096 tokens or more, one id comparison against up to 16 kept contexts;
   - the contexts' ids at 4 bytes an id, about 6.4 MB for 16 contexts of 100k tokens.
 
   Today arcint shows a miss only as a drop in `cached_tokens`.
-- **The record.** The code's comments cite feyntalk "stored output_ids" (`src/api/responses.cpp:992`, `:1156`,
-  `:1482`; `responses_state.cpp:184`; `responses_stream.cpp:524`). [feyntalk](feyntalk.md) has no section of that
-  name; the mechanism's record is this document.
+- **The record.** The code's comments cite a feyntalk section "stored output_ids" (`src/api/responses.cpp:992`,
+  `:1156`, `:1482`; `responses_state.cpp:184`; `responses_stream.cpp:524`). [feyntalk](feyntalk.md) has no section
+  or heading of that name: the words appear only inside its token-mode rule, the `arcint.input_ids` concatenation
+  `stored.prompt_ids ∪ stored output_ids ∪ input_ids` (refused on `development`), and its State section carries the
+  unspliced text-mode rule `stored.prompt ∪ stored output ∪ new input`. The spliced continuation's record is this
+  document; on `development` its description is `docs/feyntalk.md` "Continuations".
 
 ## Where it lives
 
