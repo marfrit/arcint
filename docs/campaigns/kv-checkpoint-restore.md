@@ -17,7 +17,7 @@ prefix match itself, and the causes of a lost prefix between turns, are [turn-pr
 | llama.cpp, the pin (`3e4dfa8`): `tools/server/server-context.cpp:2542-2605` (save, eviction, supersede), `:4016-4085` (where), `:3698-3787` (restore); defaults `common/common.h:639-641` | context checkpoints: the partial state at the last user message, at a user message past the step, and 4 + n_ubatch and 4 tokens before the prompt's end; 32 a slot, step 8,192 | built, two deviations named in `docs/llama-engine.md` | `code` |
 | the pin's prompt cache: `common/common.h:642` (`--cache-ram`, 8,192 MiB), `tools/server/server-task.cpp:1714-1880`, `server-context.cpp:308-336`, `:1785-1808` | a slot that takes another conversation moves its whole state, drafter state and checkpoints to host RAM; a later request restores the entry with the best shared prefix | not built (Open) | `code` |
 | the pin's slot files: `common/arg.cpp:3635` (`--slot-save-path`), `server-context.cpp:5306-5330` (`POST /slots/{id}?action=save\|restore`), `:2909-3020`, `:2607-2733` | the slot's tokens and state in a file, the checkpoints appended (a recurrent state cannot be rewound); a restore checks the tokens against the vocabulary and the slot's context | not built (Open) | `code` |
-| Strata (`5f0ae5b5`), in RAM: `include/strata/core/conversation_cache.hpp:257`, `src/program/generate.cpp:1113-1114`, `docs/DETAILS.md:715-777` | up to 6 checkpoints in RAM, the system-prompt one kept; parked conversations under a budget from the free RAM, up to 8,192 MiB; validated before restore (`conversation_kv_validate`, `conversation_snapshot.hpp:24`) | not built (Open) | `code` |
+| Strata (`5f0ae5b5`), in RAM: `include/strata/core/conversation_cache.hpp:257`, `src/program/generate.cpp:1113-1114`, `docs/DETAILS.md:715-777` | up to 6 checkpoints in RAM, the system-prompt one kept; parked conversations under a budget from the free RAM, up to 8,192 MiB; the image carries the attention KV with the QSA indexer state and the recurrent state; reuse needs equal tokens, the image's identity and the same steering mode; validated before restore (`conversation_kv_validate`, `conversation_snapshot.hpp:24`) | not built (Open) | `code` |
 | Strata, on disk: `include/strata/core/conversation_file.hpp:25-90`, `:162-234`, `serve/server.py:3017`, `docs/DETAILS.md:779-820` | a conversation file bound to an identity (the model files sampled by size and first and last MiB, engine version, backend, KV type, context, RoPE, control vectors), refused before its payload is parsed; the deepest checkpoint only; about 1.2 GB for a 63K-token conversation | not built (Open) | `code`; size `paper` |
 | Infernix (`b741710c`): `docs/maintainer/hybrid-prefix-cache-spec.md:384-425`, `src/models/qwen3_5/program/prefix/hybrid_cache.h:83` | the host tier (64-token KV blocks, recurrent snapshots) saved at an orderly stop and loaded at start when its fingerprint matches (artifact path, size and time, KV storage, speculative backend, RoPE, the binary's build id) | not built (Open) | `code` |
 | inferzero (`39e8d1a`): `tools/server_cache.h:55-62`, `:390-420`; `tools/server.cpp:1112`, `:1129` | on disk: the state after a client's system prompt, and saved conversations, each under a size cap | not built (Open) | `code` |
@@ -45,14 +45,16 @@ Card rows are from the Arc Pro B60 unless named. The 2026-10-05 rows: cap not re
 
 ### In process (libllama engine)
 
-- **Where and what** (`code`, `src/exec/backend_llama.cpp:2989-3161`): the pin's rule above, per lane. A checkpoint
-  is the `LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY` state (a hybrid or recurrent model's recurrent part, and the sliding
-  window when `--llama-swa-window` sizes it) in host memory, with the drafter's carried state (MTP's row, DFlash2's
-  window, DSpark's; a DSpark state that does not come back is warned and counted). A request resumes from the newest
-  at or below the shared prefix, then trims the attention KV; `cache_prompt: false` never resumes.
-- **Which models** (`code`, `:1251-1262`): hybrid, recurrent, and a window-sized SWA cache. A count above 0 on any
-  other model is refused at start (1.6.0). A window checkpoint no larger than an empty lane's state is dropped with
-  one warning. The bytes are allocated, not zero-filled (1.7.0).
+- **Where and what** (`code`, `src/exec/backend_llama.cpp:2989-3161`): the pin's rule above, per lane. A checkpoint is
+  the `LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY` state (a hybrid or recurrent model's recurrent part, and the sliding window
+  when `--llama-swa-window` sizes it, the default for Inkling 2 Mini on `development`) in host memory, with the
+  drafter's carried state (MTP's row, DFlash2's window, DSpark's; a DSpark state that does not come back is warned and
+  counted). A request resumes from the newest at or below the shared prefix, then trims the attention KV;
+  `cache_prompt: false` never resumes.
+- **Which models** (`code`, `:1251-1262`): hybrid, recurrent, and a window-sized SWA cache. An explicit
+  `--llama-checkpoints` above 0 on any other model is refused at start (1.6.0); the default of 32 is not a request and
+  keeps none there (`code`, `checkpoints_refusal`, `src/core/admission.cpp:82`). A window checkpoint no larger than an
+  empty lane's state is dropped with one warning. The bytes are allocated, not zero-filled (1.7.0).
 - **Measured** (`measured-here`, 2026-10-05, a 24.3k-token conversation, temperature 0): a thinking follow-up's
   prefill 38.75 -> 0.61 s on the dense 27B (Arc Pro B60, MTP 5, q8_0 KV) and 34.06 -> 0.54 s on the coder (Arc A770,
   MTP 4, q8_0:q4_0); taking them cost 39.05 -> 39.89 s on the first turn. A checkpoint is 149.6 MiB (dense 27B) and
@@ -91,15 +93,16 @@ on the Arc Pro B70) load and answer right.
 
 ### Across a restart
 
-Nothing is written. Checkpoints and the lane's KV live in the process; arcint's `GET /slots` reports and saves
-nothing (`src/api/slots.h`, `code`).
+Nothing is written. Checkpoints and the lane's KV live in the process. arcint's `GET /slots` reports slot state only
+(id, lane, `n_ctx`, `is_processing`, `n_cache`, the request id) and saves nothing (`src/api/slots.h`, `code`).
 
 ## Open
 
 - **Across a restart** (the charter): the references' mechanism (the pin's slot files with their checkpoints,
   Strata's bound conversation files, Infernix's host-tier file), not built here; an operator question. Price
   (`inferred`): per saved conversation, the lane's KV at its depth plus one checkpoint (88.7-163.7 MiB measured above)
-  on disk, and a file identity carrying the gate's tuple. Against that, a 40k-token Inkling prompt re-read takes
+  on disk, and a file identity carrying the gate's tuple. The reference's own figure for the sum is about 1.2 GB for a
+  63K-token conversation (Strata, `paper`). Against that, a 40k-token Inkling prompt re-read takes
   45.5 s (`measured-here`).
 - **Parking across conversations**: the pin's `--cache-ram` and Strata's parked conversations, not built here; an
   operator question. Today a lane keeps one history, so a lane that serves another conversation in between re-reads
@@ -107,10 +110,11 @@ nothing (`src/api/slots.h`, `code`).
   8,192 MiB) and a copy of the lane's state at each switch.
 - **The weights-only rule** for the split conversion (promised in 1.8.1, not delivered): a whole write into any
   non-weights q8_0 / q4_0 tensor still converts it. arcint's trimmed draft head relies on that
-  (`src/exec/llama_spec.cpp:257-266`: a buffer with no weights usage, written whole, then a matmul operand, `code`);
-  a reading of the series found test-backend-ops' sources, LoRA adapters and the on-device state copies in the same
-  position (`inferred`). A rule keyed on the buffer's usage would leave them plain where the matmul arms expect the
-  split; 0231 took the other way. Whether the rule is still wanted is an operator question.
+  (`src/exec/llama_spec.cpp:257-266`: a buffer with no weights usage, written whole, then a matmul operand, `code`).
+  So do the pin's LoRA adapters (`src/llama-adapter.cpp:392`, `:413`: no weights usage set, written whole, `code`) and
+  test-backend-ops' sources, which sit in a plain buffer and are set whole (`inferred`, from a reading of the series).
+  A rule keyed on the buffer's usage would leave them plain where the matmul arms expect the split; 0231 took the
+  other way. Whether the rule is still wanted is an operator question.
 - **The IQ4_NL split set** keeps the stale-entry exposure 0231 removed for q8_0 / q4_0 (0231's review, `code`). A
   reading of the series found no served path that re-initialises an IQ4_NL tensor inside a live buffer (`inferred`);
   the erase is a follow-up.
