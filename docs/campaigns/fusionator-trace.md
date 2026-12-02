@@ -48,7 +48,7 @@ The pin's profiling option says it increases overhead (its CMake text); its over
 
 ## Current state
 
-All figures `measured-here` on the Arc Pro B60 capped at 200 W, a served Inkling 2 Mini IQ4_NL request in its
+All figures `measured-here` on the Arc Pro B60 uncapped (the default limit, 200 W), a served Inkling 2 Mini IQ4_NL request in its
 production configuration (K q8_0 / V q4_0, ubatch 1,024, DSpark width 3), unless a row says otherwise. The trace has
 not run on the Arc Pro B70.
 
@@ -226,7 +226,7 @@ analyzer's launch term does not show in device time; an already-fused lead hides
   its chains at the declared fusion and modelled the conv tail as 168 launches and 1.43 ms a 1,024-row chunk, against
   264 launches and 4.36 ms measured (the 1.43 of inkling2-conv-chain's lesson 4). After the rule, an analyzer build
   that carries it, run on the same trace, extends `ssm_conv_add` by the tail: 264 launches, and 6.04 ms modelled
-  against 4.36 ms measured a chunk (`measured-here`, the B60 at 200 W, Inkling 2 Mini as above). The shape is now the
+  against 4.36 ms measured a chunk (`measured-here`, the B60 uncapped (200 W), Inkling 2 Mini as above). The shape is now the
   one that was built; the over-count comes from the launch term and from the fused kernel's growth, which the analyzer
   does not charge: the two terms of the calibration above.
 - **Per-kernel device time (schema 1.2).** A node's `kernel` is its first launch, `ggml.kernels` counts launches by

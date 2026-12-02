@@ -47,9 +47,9 @@ plan §0).
 
 ## Current state
 
-All figures `measured-here` on the Arc Pro B60 capped at 200 W, Inkling 2 Mini IQ4_NL in its production
+All figures `measured-here` on the Arc Pro B60 uncapped (the default limit, 200 W), Inkling 2 Mini IQ4_NL in its production
 configuration (K q8_0 / V q4_0, ubatch 1,024, DSpark width 3), unless a row says otherwise. Twins also ran on the
-Arc Pro B70 capped at 275 W. A "chunk" is a 1,024-row prompt chunk; a "verify step" is a 4-row DSpark verify.
+Arc Pro B70 uncapped (the default limit, 275 W). A "chunk" is a 1,024-row prompt chunk; a "verify step" is a 4-row DSpark verify.
 
 ### The chain, as ported
 
@@ -151,7 +151,7 @@ inside the spread (no claim).
   underflowed zero. C3's head index comes from an integer `mul_hi`, not a division. C4's conv sum starts from a
   run-time zero, because a literal zero lets the compiler drop the add that turns a -0 dot into +0. The stores read:
   C2 `xor add xor mad xor add`; C4 plain `mul mad mad mad add xor add xor mad`, with the stream `... xor add`.
-- **Twins bit-equal on both Arc Pro cards** (`measured-here`, the B60 at 200 W, the B70 at 275 W): C2's 17 cases
+- **Twins bit-equal on both Arc Pro cards** (`measured-here`, the B60 uncapped (200 W), the B70 uncapped (275 W)): C2's 17 cases
   with the switch unset, `1` and `tail` (so item C's form too), including a case whose SCALE has a second reader and a
   nonzero scale bias; C3's 9; C4's 24 and the 11 production-site cases. Every red build red by its rule; each
   `-DBREAK` build refused with its `not-built` line and the chain served.
@@ -167,8 +167,8 @@ inside the spread (no claim).
 
 - The conv tail is the default (`GGML_OPENCL_FUSE_CONV_ADD` unset reads `tail`, patch 0288): operator, 2026-12-01,
   on the tail's card rows. Its start-up cost, one cold driver cache and one start an arm: Qwen3.8-27B on the B60
-  25.00 s against 29.56 s for `0` in the program phase, memory after load equal; Qwen3.8-Flash-Next on the B70 at
-  275 W 19.85 s against 19.65 s, 42 MiB less memory after load (`measured-here`).
+  25.00 s against 29.56 s for `0` in the program phase, memory after load equal; Qwen3.8-Flash-Next on the B70
+  uncapped (275 W) 19.85 s against 19.65 s, 42 MiB less memory after load (`measured-here`).
 - C4 takes form (b), every site on C3's op in the direct layout, with C and C2 as the fallback whenever the op is not
   in the graph: operator, 2026-12-01.
 - (b'), the strided store, is its own commit after (b): operator, 2026-12-01.

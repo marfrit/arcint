@@ -274,7 +274,7 @@ All `measured-here`; the Arc Pro B60 at 165 W.
 ## Open
 
 - **A served Inkling 2 Mini row on the Arc Pro B70**: an operator question, undecided. What exists: 1.8.0's
-  llama-bench and needle rows at 220 W (above), the conv line's twins and ISA on the B70 at 275 W, and GitHub issue
+  llama-bench and needle rows at 220 W (above), the conv line's twins and ISA on the B70 uncapped (275 W), and GitHub issue
   #8's B70 row for `GGML_OPENCL_LOOP_CONTROL=f32` (the reporter's, at the card's default limit: decode +22 % at depth
   0, 37.07 -> 45.25 t/s, +18 % at 4,096, +23 % at 32k; `paper`, not measured here). No served configuration, DSpark or
   default row runs on it.
@@ -294,7 +294,7 @@ All `measured-here`; the Arc Pro B60 at 165 W.
 - **The dense projections on oneDNN's bf16 GEMM** (trellis-serve `dense.py:68`): the reference's mechanism, not built
   here; an operator question. oneDNN's tile is not checked out, so it is not priced; 0220's section names reading it as
   the next step if the int8 arm stopped near 50-60 TOPS, and the dense Q8_0 2D int8 kernel runs 77.4 TOPS at a
-  1,024-token chunk on the B60 at 200 W (`measured-here`, the CHANGELOG's 2D-block expert entry).
+  1,024-token chunk on the B60 uncapped (200 W) (`measured-here`, the CHANGELOG's 2D-block expert entry).
 - **The bias computed in the kernel** from the static per-layer weight (GodGMN's form, 16 MACs a row and key, no
   per-token table of 98.4 KB): the reference's mechanism, not built here; an operator question. Not priced (no reading
   from the code).

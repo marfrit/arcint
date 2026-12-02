@@ -63,7 +63,7 @@ verdict on this arm (`code`).
 
 ## Current state
 
-All figures `measured-here` on the Arc Pro B60 at 200 W (the cap the CHANGELOG entry names), Inkling 2 Mini IQ4_NL
+All figures `measured-here` on the Arc Pro B60 uncapped (the default limit, 200 W; the CHANGELOG entry names it), Inkling 2 Mini IQ4_NL
 with its Q8_0 experts in layers 20-23 (README 0255), DSpark width 3 (a 4-row verify), unless a row says otherwise.
 The CHANGELOG entry states no depth and no KV precision for the served pair.
 
