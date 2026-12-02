@@ -122,6 +122,7 @@ paths under `~/src/Strata-ref/`.
 | [prefill-expert-streaming](prefill-expert-streaming.md) | `contrib/llama.cpp` 0032/0044: the bank stream; Flash-Next's 20k needle 408 -> 645 t/s (0.7.3), 690 in 0.7.12 (B60) |
 | [llama-engine-kquant-kernels](llama-engine-kquant-kernels.md) | `contrib/llama.cpp` patch 0001: Intel K-quant matvec and XMX GEMM in ggml-opencl; dense 27B 10.3 -> 18.0 t/s decode (B60), coder 7.7 -> 37.7 (A770) |
 | [pruefstand-cell-remote](pruefstand-cell-remote.md) | `ARCINT_ACCEPTANCE_PRUEFSTAND` manifest key, 10/10 |
+| [admission-tiers](admission-tiers.md) | 1.8.1, `src/core/admission.cpp` + the spill guard (0160, 0173, `src/core/spill_guard.h`): three tiers (`/props` `admission_tier`), no architecture refused at load; a start that does not fit the card's driver total (+ 422 MiB margin) refused with the `--n-ctx` or expert cache that fits, `--llama-allow-spill` opts out; the prediction within 106-172 MiB of the VRAM after the first request (the Arc Pro B60 / B70 at 165 / 220 W, `measured-here`) |
 
 ## Research
 
