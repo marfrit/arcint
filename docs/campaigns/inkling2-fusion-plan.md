@@ -1,7 +1,33 @@
 # Inkling 2 Mini decode: a fusion plan read out of a reference engine's source
 
-Item b2 of the 1.8.1 plan. A study, no product code, no GPU run (the cards are in
-another session's hands). Everything below is read out of code; the classes are marked.
+**Open (a study, 2026-11-22).** Rows 1, 2, 5 and 6 are built and on by default for Inkling 2 Mini; row 3 is its own
+campaign with its first items in the default; row 9 is built for the drafter; rows 4, 7, 8 and 10 are not on
+`development`.
+
+Item b2 of the 1.8.1 plan. A study: it wrote no product code and ran nothing on a card. Everything below §0 is read
+out of code as of 2026-11-22, with the classes marked; the status block that follows maps its rows to what was built
+since.
+
+## Current state: the rows on `development`
+
+Each row of §5 against what landed. Numbers are Inkling 2 Mini on the Arc Pro B60; the power state and the
+configuration are named per figure. Details are in the CHANGELOG entry and the patch's section of
+`contrib/llama.cpp/README.md`.
+
+| row | fusion (§5) | on `development` | evidence |
+|---|---|---|---|
+| 1 | the three clips as one op | **built**: 0158, `GGML_OP_NORM_CLIP`, on with no switch (1.8.1). Measured together with 0156 and 0157 (other decode kernels), so the row's own "KL exactly unchanged" was not isolated: KL against the CPU base at micro-batch 1 0.00201 -> 0.00208 nats, decode +6.4 % at depth 0 and +5.8 % at 4k, at 165 W | `measured-here` |
+| 2 | the sigmoid router as one launch | **built**: 0159, 0064's top-k kernel with a sigmoid arm and the selection bias, on (`GGML_OPENCL_FUSE_TOPK_MOE=0` turns it off). KL 0.001950 nats against 0158's 0.001999 (default batch), decode at 4k +0.6 to +1.2 %, at 165 W. The FFN norm as its prologue is not in it: the matcher starts at the sigmoid | `measured-here`; `code` |
+| 3 | the conv without the copy | **its own campaign**, [inkling2-conv-chain](inkling2-conv-chain.md): the residual, scale and stream in the conv's store (0260-0262, 0282/0283) are the default since 0288, 440 fewer launches a graph, bit-exact; the dynamic-tap op (0293/0294) and every site in a direct layout (0295/0296) are opt-in; the store without the copy and the conv in its consumer's epilogue are open there | `measured-here` |
+| 4 | the rel bias computed inside the attention kernel | **not on `development`**. The FA port (0193-0199q2), Inkling's default since 0269, reads the bias table as a run of 16 bins on prompt batches. The table-free bias from its two factors is F2 in [inkling2-fa-port](inkling2-fa-port.md)'s Open list | `code` |
+| 5 | the controller in two launches | **built**: 0221 (more than 8 rows, one launch) and 0226 (1 to 8 rows, a pair of kernels a control, the vLLM-XPU port's geometry), `GGML_OPENCL_LOOP_CONTROL`, `f32` the Inkling default since 0269. The three Q/K/V sites are not batched into one launch: 96 controls a graph. 0226 alone: plain decode +9.35 % at depth 0, +6.59 % at 32k (q8_0:q8_0 K/V, at 165 W). In the default, on against off: a verify step -13 % at depth 0, -10 % at 32k (K q8_0 / V q4_0, ubatch 1,024, DSpark width 3, uncapped (the default limit, 200 W on the Arc Pro B60 / 275 W on the Arc Pro B70)) | `measured-here`; `code` |
+| 6 | the depth mix as one launch | **built for more than one row**: 0204-0207, `GGML_OP_DEPTH_MIX`, the Inkling default since 0269; a one-row decode step keeps the chain. On against off in the default (configuration and power as row 5): prefill at 32k 1,048 against 861 t/s (+21.7 %), a verify step -23 % at depth 0, -18 % at 32k. Beside it: 0170-0180 move the mix's products off the generic F32 matvec (on), 0187 runs its transposing copy and the bias table's permute as a tiled transpose (opt-in, `GGML_OPENCL_CPY_TRANSPOSE=1`) | `measured-here`; `code` |
+| 7 | one row stack for the attention projections | not built | `code` |
+| 8 | scales and biases in the GEMV epilogue | not built | `code` |
+| 9 | the answer read on the card | **built for the drafter**: the OpenCL ARGMAX (0240, 0242) keeps the DSpark drafter's chain on the card, [inkling2-dspark](inkling2-dspark.md). The target's verify still reads full logit rows on the host (`src/exec/verify_walk.h`, `walk_verify`) | `code` |
+| 10 | the LM head with the output norm folded | not built | `code` |
+
+The rows not built, and the parts of built rows left out, are in §10.
 
 ## 0. What was read, and what may be believed
 
@@ -10,7 +36,7 @@ another session's hands). Everything below is read out of code; the classes are 
 | `zig/kernels/xpu/inkling2/ink2.cl` (2,247 lines), `zig/src/families/inkling2/xpu_main.zig`, `zig/src/families/inkling2/kernels.zig` at TensorFold tag `b70-inkling2-mini-20261121` (`e47dc7ae8`) | the launch sequence and every kernel it enqueues | `code` |
 | TensorFold `git log ea5576501..e47dc7ae8` (21 commits), esp. `e47dc7ae8` (the v2 path, "~8 launches a plain visit") and `7781c611b` (the conv scales) | intent, defaults chosen by their A/Bs | `code` |
 | `src/models/inkling2.cpp`, `src/models/inkling2-loop.cpp`, `src/llama-graph.cpp`, `ggml/src/ggml-opencl/ggml-opencl.cpp` at the 1.8.0 series (`de47865`), patches 0133-0152 in `contrib/llama.cpp` | our graph, our existing fusions | `code` |
-| the per-token kernel profile quoted in §4 (kernel name, count, device time, the 24 GB card) | measured, not by this session | `measured-here` (quoted) |
+| the per-token kernel profile quoted in §4 (kernel name, count, device time, the Arc Pro B60, cap not recorded) | taken before this study, quoted | `measured-here` (quoted) |
 
 TensorFold's ~2-3× decode advantage is their number. This document only checks the
 part of it that is structural — the launch count — and never treats the speed claim
@@ -248,7 +274,7 @@ Their f32 reference (`tools/xpu/inkling2_ref.py`) and their comparison script
 (`tools/xpu/inkling2_cmp.py`) are the only place their numerics are pinned; a comparison of
 their served output against ours is owed before any of their kernels is ported.
 
-## 9. Gates for the follow-up (no card run in this session)
+## 9. Gates for the follow-up (the study itself ran no card leg)
 
 For each row, the campaign's shape (`docs/campaigns/inkling2-mini-b60.md`):
 
@@ -270,11 +296,26 @@ For each row, the campaign's shape (`docs/campaigns/inkling2-mini-b60.md`):
 
 ## 10. Open items
 
+TensorFold's mechanisms not built here; each an operator question, priced from §5 in launches a token (`inferred`):
+
+* **Row 4**, the bias from `attn_rel_bias` and `r` inside the kernel: ~576 launches on the decode graph and the
+  table's ~15 MB a token. Its prompt form is F2 in [inkling2-fa-port](inkling2-fa-port.md).
+* **Row 7**, one Q8_0 row stack for q, rel, gate, k and v: ~192, ~240 with the norm folded.
+* **Row 8**, per-tensor scales and biases in the GEMV epilogue: ~192-384, every model with `w_scale`.
+* **Row 10**, the output norm folded into the LM head: ~2.
+* **Row 5's batching**: TensorFold runs the controller's three Q/K/V sites in one launch pair (`xpu_main.zig:930`,
+  grid `.y = 3`); ours is a pair per site, 96 controls a graph.
+* **Row 6 at one row**: `ink2_mix3n` / `ink2_mix3` run at every decode step; ours keeps the chain at one row.
+* **Row 2's prologue**: the FFN norm inside the router launch (`ink2_router_k:1802`): ~48.
+* **Row 9 for the target**: the target's answer read on the card where no per-token logprob is asked.
+
+Still open from the study:
+
 * The ~400-launch residual between §3's arithmetic and the measured ~6,400 has not been
   attributed line by line; a launch dump with the graph node names alongside would close it,
   and it is the number the follow-up's "before" must use.
 * Whether the served graph takes 0143's in-kernel bias variant or the dense fallback on the
-  24 GB card was not verified here (`supports_op` declines on shape; the profile's
+  Arc Pro B60 was not verified here (`supports_op` declines on shape; the profile's
   `get_rows` 97 says the fallback is not running, but the `DOWNGRADE` line is the evidence).
   Row 4's size depends on it.
 * Their conv-scale fix (`7781c611b`) against our loader's three conv scales: matches in
