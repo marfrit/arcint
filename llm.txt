@@ -154,7 +154,7 @@
 - Version 1.0.0 (2026-10-16): the 1.0 charter met (docs/milestone-1.0.0.md);
   DFlash2 drafting opt-in. 0.8.1 removed the series' opt-in alternatives
   (54 patches); 0.8.0 removed the OpenVINO engine (charter A6).
-- Production: the agent on the B60 (245,760 ctx, q8_0:q4_0 KV, MTP 5), the
+- Production at 1.1.0 (2026-10; Flash-Next has been on the B70 at 262,144 since 1.8.x): the agent on the B60 (245,760 ctx, q8_0:q4_0 KV, MTP 5), the
   coder on the A770 (98,304 ctx, q8_0:q4_0 KV, MTP 4), Flash-Next on the
   B60 on demand (IQ3_XXS since 2026-10-15, IQ2_XS the faster option;
   131,072 ctx, q8_0 KV, expert cache 12,000 MiB, MTP 3), the writer on the B60 on demand.
@@ -168,7 +168,7 @@
   the needle at 138k; acceptance task 10/10.
 - coder, A770: prefill 724.3 t/s at 40,841 tokens; decode 51.1 / 47.5 /
   44.0 t/s on three 300-token answers; the needle; acceptance task 9/10.
-- Flash-Next IQ3_XXS (the default), B60 + 28.72 GiB host bank: prefill
+- Flash-Next IQ3_XXS (the default at 1.1.0; IQ3_S since 2026-10-20), B60 + 28.72 GiB host bank: prefill
   617.2 t/s at 20,045 tokens right after the capital (1.0.0 595.2); decode
   35.2-35.4 t/s; the needle. The IQ2_XS option (0.8.0): 665.6 t/s and 42.3 t/s.
 - images, B60: Z-Image Turbo 1024², 8 steps: 2.14 s a step, VAE 6.3 s, peak

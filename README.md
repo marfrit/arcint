@@ -216,11 +216,17 @@ block closes. `--loop-guard door` is the mask alone (never nudge or slap),
 nudge at detection, no mask), so one binary can compare both;
 `--loop-guard-door-grace` (default 20) is the counted lines after detection
 before the nudge, and `/props` reports it. Once the door is open the ladder
-counts lines, not the share — the nudge at the door grace and the slap at its
-own grace whatever the repeat share — so a share that dips below the threshold
-without a close cannot run the turn to the token cap, and a `door`-mode mask
-that never gets a close lifts itself after the door and slap graces so the
-turn goes on as with the switch off.
+decides at two budget points, the door grace (the nudge) and the grace after
+it (the slap), counted in lines rather than in repeat share. A share still at
+or above the low mark (the threshold minus 0.1) at a point nudges, then slaps;
+a share below the low mark means the model recovered, and the door lifts its
+masks instead (latched, with no nudge or slap), so a recovered turn keeps its
+reasoning. After a lift a renewed loop follows `ladder-nodoor`'s rule. A
+budget point reached by 64-token stretches, with no counted line, judges
+recovery on a token repeat share: the share of 8-token grams in the stretch
+that occurred earlier within the last 2,048 generated ids, recovered when it
+is below the low mark. A `door`-mode mask that never gets a close lifts itself
+after the door and slap graces so the turn goes on as with the switch off.
 After a turn in which the door opened, the answer is watched too, so a looping
 answer ends the turn on `loop` from a clean detector window at the block's
 close, and restating a line or two of the reasoning once stays normal. While
@@ -295,7 +301,7 @@ request; llama.cpp's issue for a line-based detector went stale.
 |---|---|---|---|---|
 | agent | Qwen3.8-27B (`qwen35`, dense, 64 layers, MTP layer) | Q4_K_M GGUF | Arc Pro B60 | 245,760 tokens, q8_0:q4_0 KV, MTP 5 |
 | coder (historical) | Qwen3.6-27B-A3B-Coder (`qwen35moe`, 184 experts, MTP layer) | a searched per-layer quant mix (14.6 GB) | Arc A770, retired; last run with 1.7.0 | 98,304 tokens, q8_0:q4_0 KV, MTP 4 |
-| Flash-Next | Qwen3.8-Flash-Next (`qwen4exp`, 125B-A6B, 512 experts, n-gram table) | ISTA-DASLab's IQ3_S GGUF since 2026-10-20 (IQ3_XXS and IQ2_XS as the faster options) through an expert cache: the hot experts in VRAM, the rest in host RAM, read over the link or computed on the CPU; its MTP layer from the checkpoint | Arc Pro B60 + host RAM, on demand | 131,072 tokens, q8_0 KV, MTP 3 |
+| Flash-Next | Qwen3.8-Flash-Next (`qwen4exp`, 125B-A6B, 512 experts, n-gram table) | ISTA-DASLab's IQ3_S GGUF since 2026-10-20 (IQ3_XXS and IQ2_XS as the faster options) through an expert cache: the hot experts in VRAM, the rest in host RAM, read over the link or computed on the CPU; its MTP layer from the checkpoint | Arc Pro B70 + host RAM (the B60 at 131,072 tokens before 1.8.x) | 262,144 tokens, q8_0 KV, MTP 3 |
 | Inkling | Inkling 2 Mini (26.4B total / 3.4B active MoE) | IQ4_NL GGUF from ggml-org's conversion | Arc Pro B60 and B70 (the 1.8.0 rows; the later switches' served rows are on the B60, their op twins on both cards) | see "Inkling 2 Mini" below |
 | writer | Cydonia 24B v4.3 (Mistral Small 3.2, `llama`) | imatrix Q4_K_M | Arc Pro B60, on demand | 98,304 tokens, q8_0 KV |
 | images | Z-Image Turbo (6B DiT) with the Qwen3-4B-Instruct-2507 encoder and the FLUX autoencoder | Q8_0 GGUFs, `ae.safetensors` | Arc Pro B60, on demand | 1024x1024, 8 steps |

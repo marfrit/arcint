@@ -125,7 +125,7 @@ replaced it at no measured decode cost on either card.
 
 ## Flash-Next
 
-Qwen3.8-Flash-Next (`qwen4exp`) serves on the B60 from ISTA-DASLab's GGUFs
+Qwen3.8-Flash-Next (`qwen4exp`) serves on the B70 since 1.8.x (on the B60 before, and the record below is mostly the B60's) from ISTA-DASLab's GGUFs
 (`ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF`): IQ3_S by default since 2026-10-20,
 IQ3_XXS from 2026-10-15 to then and kept as the rollback, IQ2_XS before that and as the
 faster option ("Flash-Next quant options" below). The record below is mostly IQ2_XS's. It serves
