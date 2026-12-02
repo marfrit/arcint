@@ -242,8 +242,8 @@ one form (without the stream's add, then without the scale) after a `DOWNGRADE` 
   red on its own row when mutated; the CPU controls of the two twins 17 of 17 and 12 of 12 (well-formedness only);
   the offline compile for both Arc Pro targets (B60, B70) without a spill, the plain and item C's programs'
   instructions unchanged, the tail's store exactly the chain's three operations; the package's 71 tests pass.
-- On the card (`measured-here`; Arc Pro B60 capped at 200 W, Inkling 2 Mini IQ4_NL on the unit's line, the build of
-  this entry's two patches; Arc Pro B70 capped at 275 W for the twins):
+- On the card (`measured-here`; Arc Pro B60 uncapped (the default limit, 200 W), Inkling 2 Mini IQ4_NL on the unit's line, the build of
+  this entry's two patches; Arc Pro B70 uncapped (the default limit, 275 W) for the twins):
   - the twins bit-equal against the unfused chain on both cards (every production shape, the nonzero-bias case, and a
     case where the scale's result has a second reader, as at the 8 attention-post sites); every red build red;
   - the generated ids identical with the switch unset, `1` and `tail` (3 prompts of 128 greedy ids, the first repeated in
@@ -265,12 +265,12 @@ two fused programs, and only the shape item C's rule accepts is fused (in this t
 convolution); elsewhere the graph runs as before, the Qwen gated-delta-net models without a line, an architecture
 whose convolution is followed by a reshape or by a bias add after item C's `DOWNGRADE ... op=SSM_CONV_ADD
 path=chain` line once a reason. KL against the CPU reference, the switch unset against `0`, one card, one window
-(`measured-here`, the Arc Pro B60 capped at 200 W, Inkling 2 Mini IQ4_NL on the unit's line, the build of
+(`measured-here`, the Arc Pro B60 uncapped (the default limit, 200 W), Inkling 2 Mini IQ4_NL on the unit's line, the build of
 0282/0283 with the switch set to `tail`, which is what unset reads now): 2k 0.008307 nats, top-1 96.676 %; 32k
 0.015284 nats, top-1 96.686 %; `0` gave exactly the same numbers, and `tail` equalled `1` on every chunk. The
 start-up cost of the default, `tail` against `0`, one cold driver cache and one start an arm (`measured-here`):
 Qwen3.8-27B on the Arc Pro B60, its program phase 25.00 s against 29.56 s, the memory after load equal (23,261
-MiB), no `DOWNGRADE` line; Qwen3.8-Flash-Next on the Arc Pro B70 capped at 275 W, its program phase 19.85 s
+MiB), no `DOWNGRADE` line; Qwen3.8-Flash-Next on the Arc Pro B70 uncapped (the default limit, 275 W), its program phase 19.85 s
 against 19.65 s, 42 MiB less memory after load, no line for the fusion. One start an arm: the time to listening
 moved with the page cache's order, not with the switch.
 
@@ -304,7 +304,7 @@ opt-in conv + add fusion (0262) first as new work, because a fusion that did not
   the dispatch reaches the tail only through item C's gate); the tail's alone, its two (`op=SSM_CONV_ADD_SCALE
   path=conv-add reason=not-built`). The rule 285 of 285 (57 red under the 19-entry rule), the source cells 6 of 6, the
   package's 76 tests; the red arms 21, 22 and 23 on their rows.
-- On the card (`measured-here`; Arc Pro B60 capped at 200 W, a served Inkling 2 Mini request with the knob set; every
+- On the card (`measured-here`; Arc Pro B60 uncapped (the default limit, 200 W), a served Inkling 2 Mini request with the knob set; every
   row has a red twin that fails on the same check): the knob unset prints no trace line and keeps every kernel name's
   launch count (on the catalogue's build before 0292, the renumbering being context-only); the default switches list the 21 as above, `ssm_conv_add`, `ssm_conv_add_scale` and
   `ssm_conv_add_scale_add` on and the tail's two with 176 groups each; `1` lists the tail's two off with item C's
@@ -334,7 +334,7 @@ path=cpu` line.
   CPU reference against the CPU chain at every served row count 9 of 9 (a bound, not bits); the model's site cell 7
   of 7; the offline compile for both Arc Pro targets (B60, B70) without a spill, the store exactly the chain's
   operations, the conv programs' instructions unchanged; the package's 78 tests pass.
-- On the card (`measured-here`; Arc Pro B60 capped at 200 W, Inkling 2 Mini IQ4_NL on the unit's line, against the
+- On the card (`measured-here`; Arc Pro B60 uncapped (the default limit, 200 W), Inkling 2 Mini IQ4_NL on the unit's line, against the
   build of the commit before these patches; the twins also on the Arc Pro B70 at 275 W): the twin bit-equal on both
   cards with the switch unset and on, the red builds red and the break refused; the site cell on an OpenCL layer with
   the op in the graph (4 sites a cell layer); the generated ids identical off and on (3 prompts of 128 greedy ids,
@@ -371,7 +371,7 @@ op=DYN_CONV_DIRECT path=add reason=stream`; a node the OpenCL backend refuses ru
   site the op and the rollback cells all passed through the real store; the offline compile for both Arc Pro targets
   (B60, B70) without a spill, the three kernels exactly the chain's operations, the conv programs' instructions
   unchanged; the package's 81 tests pass.
-- On the card (`measured-here`; Arc Pro B60 capped at 200 W, Inkling 2 Mini IQ4_NL on the unit's line, against the
+- On the card (`measured-here`; Arc Pro B60 uncapped (the default limit, 200 W), Inkling 2 Mini IQ4_NL on the unit's line, against the
   build before these patches; the twins also on the Arc Pro B70 at 275 W): the twin bit-equal on both cards with the
   switch at `direct` (unset and `1` report the op unsupported, as they must), including attention-post stream sites and short block starts (the window's own cases,
   with inputs every kernel reproduces exactly); the red builds red and the break refused; the site cell and the

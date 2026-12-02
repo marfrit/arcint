@@ -50,8 +50,11 @@
 - Version 1.8.1 (2026-11-25): FIX the q8_0 / q4_0 KV checkpoint restore on OpenCL (positions restored, bytes not;
   Inkling's sliding-window layers read stale K/V after a resume). New defaults: the spill guard (--llama-allow-spill),
   admission tiers, the request-field split (15 refused, 19 ignored with a warning), default-on OpenCL paths. New:
-  --llama-swa-window; Inkling's prefill switches (I8_WIDE and CPY_TRANSPOSE opt-in; FA_PORT incl. q8_0 and DEPTH_MIX,
-  the default from 1.8.5: pp4096 816.6 -> 1,171.4 t/s at q8_0 KV on the B60 with FA_PORT + DEPTH_MIX); ggml tensors +64 bytes (0193).
+  --llama-swa-window; Inkling's prefill switches (I8_WIDE and CPY_TRANSPOSE opt-in; FA_PORT incl. q8_0 and DEPTH_MIX:
+  pp4096 816.6 -> 1,171.4 t/s at q8_0 KV on the B60 with FA_PORT + DEPTH_MIX). Defaults from 1.8.5 (development), with
+  nothing set: Inkling 2 Mini runs FA_PORT, FA_PORT_SPLIT and DEPTH_MIX on, LOOP_CONTROL at f32 and the
+  --llama-swa-window cache (--no-llama-swa-window keeps the full cache); every model on the OpenCL backend reads
+  FUSE_CONV_ADD as `tail`; `0` or `off` turns a switch off; ggml tensors +64 bytes (0193).
 - Version 1.8.0 (2026-11-22): NEW Thinking Machines' Inkling 2 Mini (inkling2_loop, 26.4B total / 3.4B active, a
   looped core, relative-position bias and sinks in flash attention: patches 0133-0146), served on the B60 (165 W) at
   pp512 429.1 / 397.4 / 337.5 and tg128 36.6 / 33.7 / 29.9 t/s at depth 0 / 4k / 32k (mainline Vulkan, same card:
@@ -364,12 +367,13 @@
   on and off (0.008307 nats at 2k, 0.015284 at 32k), prefill at 32k +4.6 %
   (1,048 -> 1,098 t/s, two pairs), decode level. A two-lane check is owed
   before a default.
-- GGML_OPENCL_FUSE_CONV_ADD=1 (development toward 1.8.5, opt-in, off by
-  default; patches 0260-0262): Inkling's short convolution without dynamic
-  taps adds its residual in the conv kernel's store (one launch fewer a
-  call; the scale stays its own kernel). B60 at 200 W: the fused form
-  bit-equal to the chain in the twin cases, KL the same on and off at 2k
-  and 32k, one served pair inside the spread; no speed claim.
+- GGML_OPENCL_FUSE_CONV_ADD (development toward 1.8.5; patches 0260-0262,
+  0282-0283, 0288): Inkling's short convolution without dynamic taps adds
+  its residual in the conv kernel's store (one launch fewer a call), and
+  with the tail the scale behind it and the stream's add too. Unset reads
+  `tail`; `1` keeps the residual add alone, `0` or `off` turns it off.
+  B60 at 200 W: the fused form bit-equal to the chain in the twin cases,
+  KL the same on and off at 2k and 32k.
 - Environment switches: docs/switches.md (operational, tuning, off, red
   case, diagnostic; the opt-in alternatives were removed in 0.8.1).
 

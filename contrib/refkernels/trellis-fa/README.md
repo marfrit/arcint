@@ -717,7 +717,7 @@ with and without `-doubleGRF`), loaded by `fa_ref_host` with
 `clCreateProgramWithBinary`; device time from `clGetEventProfilingInfo`, median of
 20 launches:
 
-| shape | fa::Kern SYCL / L0 (coordinator) | oracle 128 GRF (default; 2,112 B scratch) | oracle 256 GRF (`-doubleGRF`; no scratch) | today's kernel |
+| shape | fa::Kern SYCL / L0 (the reference measurement) | oracle 128 GRF (default; 2,112 B scratch) | oracle 256 GRF (`-doubleGRF`; no scratch) | today's kernel |
 |---|---|---|---|---|
 | q2048 × kv3072 | 2,473-3,500 | 2,271 | **1,909** | 12,583 |
 | q2048 × kv2048 | 1,828 | 1,795 | **1,457** | 9,938 |
@@ -986,12 +986,12 @@ takes the head slice from `nb[2]`; the sink is attached as the raw
 `[n_head, n_tokens]` tensor (head fastest, which is the layout the kernel reads),
 without the permute/copy the first form built.
 
-## Prediction before the first card run (the coordinator, inference)
+## Prediction before the first card run (inference)
 
 (Kept as written. The implementer's prediction for the restructured kernel, per
 register mode, is §prediction2.)
 
-Written 2026-11-24, before the first card run, by the coordinator, not the port session. Inferred from the plan: the port
+Written 2026-11-24, before the first card run, separately from the port. Inferred from the plan: the port
 follows fa::Kern's structure, so its base loop should sit near the reference's no-table times, plus our table read.
 The 256-GRF build halves the threads a core against a 128-GRF build. fa::Kern's own measured numbers came from its
 default build, which spills at 128 GRF.
@@ -1497,7 +1497,7 @@ batch: flash attention, causal, standard window, more than 8 rows, one stream):
 | `ggml_cont(ggml_permute(table))` (a second copy of the table) | yes | no | no |
 | `Rcur`, `sinks_tok`, the positions and classes | yes | yes | yes |
 
-That is the rest of what the coordinator's profile calls P1 (about 320 ms a
+That is the rest of what the profile calls P1 (about 320 ms a
 pass, `measured-here`, theirs): the table is not written at all. The op carries,
 instead of `src[12]` (the table): `R` = `Rcur` as it is (f32 `[16, 24, rows]`,
 nb `[4, 64, 1536]`, no copy) and `B` = the weight `attn_rel_bias` (f32
@@ -2045,7 +2045,7 @@ rule); the export's prompt lines are 222 / 223; the model's f16 K/V views are
 `[128, n_kv, 8]`, nb `[2, 2048, 256]`. All three hold. The f16 fixtures were
 exported with f16 KV, so they say nothing about q8_0 strides.
 
-## Why (the coordinator's numbers, `measured-here`, the card host, B60 at 165 W)
+## Why (the numbers, `measured-here`, the card host, B60 at 165 W)
 
 The Inkling units serve q8_0 KV. There the knob changes nothing: pp4096 ub 1024
 is 816.3 t/s off and 816.6 on, 7 refusals logged. At f16 KV the port gives 974,

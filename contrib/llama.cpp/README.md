@@ -4583,8 +4583,7 @@ that field's default): the default path pays
 no second program compile a unit start and does not read the int8 sources; a
 build failure there costs the int8 arm only; the dispatch falls back when the
 kernels are null. Switches: `GGML_OPENCL_KQ_MM_ID_I8`
-unset = `0`, fp16 (this patch keeps int8 opt-in; a later commit flips the
-default to auto after recording the B60's KL/task/speed), `0` = fp16,
+unset = `0`, fp16 (int8 stays opt-in: the flip to auto that this patch promised was never made), `0` = fp16,
 `1` = int8 wherever the format is handled and the device is sub-group 16
 with its kernels present, `auto` = int8 while the group's
 mean routed pairs per expert are at or under
@@ -9646,8 +9645,7 @@ column past `ne01`, the partial super-block and the empty-tile tail are all reac
 
 Bounds under `GGML_OPENCL_BOUNDS=1` follow the weight arguments the kernel is given (`ggml_cl_kq_weight_args`): the SoA
 planes with their offset, or the gathered stage an expert cache hands the kernel. The helper carries no branch for a
-Q8_0 tensor stored as it came (not in SoA planes): unreachable (`code`), the wide int8 arm is IQ4_NL only (its
-kernel exists only for type index 5), and the Q8_0 prompt arm returns before the call unless
+Q8_0 tensor stored as it came (not in SoA planes): unreachable (`code`): the IQ4_NL wide kernel exists only for type index 5, and the Q8_0 wide kernel is entered from the Q8_0 prompt arm, which returns before the call unless
 `ggml_cl_is_q8_0_soa(src0)` holds, under `ggml_cl_mul_mat_id`'s `GGML_ASSERT(src0->extra)`. An expert bank in USM host memory
 would be a pointer argument with no buffer size to compare against; the helper returns without bounding it and logs
 nothing. For the wide tile that route does not occur (`code`): an IQ4_NL bank in USM is always gathered first, and the
@@ -13573,7 +13571,7 @@ SHAPE_NE01, SHORT_BATCH, TYPE}`, and two helpers: `kq_i8_arm_reason()` the `reas
 **The call site.** `ggml-opencl.cpp`, after `id2` is known: `i8_wanted` is the switch as asked
 (`kq_i8_mode(i8_env, 16, 1)`), `i8_short` the batch against the GEMM's minimum, `i8_gemm_able` the type's kernel
 and the 512-expert bound, and `i8_why` the gate's verdict; the line prints when `!i8 && kq_i8_arm_logged(i8_why)`.
-**The `auto` (`2`) crossover and the short batch are the two designed routes and print nothing**: an `auto`
+**The `auto` (text starting with `a`) crossover and the short batch are the two designed routes and print nothing**: an `auto`
 switch that declines by its crossover rule is `ok` there, and a decode step or a verify is the matvec's. A forced
 launch the gate turns away is a line.
 The served log gains no line for decode and verify batches: a unit that sets the switch sees a line only for a batch of GEMM size that the gate turns away.
@@ -14301,7 +14299,7 @@ GGML_OPENCL_KQ_ID2D_OPTS=%s; the program answers red=%d groups(15)=%d pair=%d kv
   is refused as `align` although SHAPE passes every multiple of 32: a narrower surface is undefined by the
   extension's text. The scale plane is read by plain loads and needs none of it.
 
-**Both switches** (`code`, the coordinator's decision): with `GGML_OPENCL_KQ_MM_ID_I8_XT=64` and
+**Both switches** (`code`, decided after the card rows): with `GGML_OPENCL_KQ_MM_ID_I8_XT=64` and
 `GGML_OPENCL_KQ_MM_ID_I8_2D=1` both set the id2d gate is asked first. The 64-pair rule is still evaluated before
 it (a pure function; the DOWNGRADE line's `path=` needs its result), but its consequences -- the kernel, the
 `TAKEN ... path=xt64` line, its own DOWNGRADE -- now stand after the id2d gate and are reached only by a launch
@@ -14367,7 +14365,7 @@ step the count of cases that RAN is 40 (the summary line), with 40 `ID2D ROUTE` 
 6. The screen (one run an arm, `perf` in place of `test`, 20 cases): off; on; on with
    `GGML_OPENCL_KQ_ID2D_OPTS=-DID2D_PAIR=0`; on with `-DID2D_KV_MUX`. The arm's reason to exist is the rate: the
    wide tile measured 11.9 TOPS on these shapes and the dense kernel 77.4.
-7. Served, the coordinator's: the KL row against the CPU base with the arm off and on, and a two-lane and a
+7. Served: the KL row against the CPU base with the arm off and on, and a two-lane and a
    two-request answer check (the pack's key).
 
 **Card evidence** (`measured-here`, the B60 at 200 W): the 40 op cases with the arm off and with the arm on under
@@ -14427,10 +14425,7 @@ naming `src/llama-graph.cpp` and no other file; the window source cell's five mu
 (`test_load_line_resolves_the_state`; `test_each_text_names_the_path_that_prints_it`; the same method plus
 `test_load_line_names_who_decided`; `test_dory_site_uses_the_rule`; `test_config_offers_both_flags`).
 
-**On the card** (`measured-here` owed): which ops the served Inkling graph emits with nothing set, its `TAKEN`
-lines, the load line and the cache the context gets, the `DOWNGRADE` keys, the other served models' graphs
-node for node, a Dory start, and the op suite with the knobs unset. The CPU cells reach the parse and the
-source only.
+**On the card** (`measured-here`, Arc Pro B60 uncapped (the default limit, 200 W), served Inkling 2 Mini; CHANGELOG, "Inkling 2 Mini: the code defaults are the production unit's"): KL against the CPU base with each switch on against off, inside the answer-level bar at 2k and 32k; with nothing set the 2k KL is the unit's line (0.008307 nats); served prefill and verify step with each switch on against off. Still owed: the other served models' graphs node for node, and a served start's load line. The CPU cells reach the parse and the source only.
 
 ## 0274-inkling-switch-parse-tests.patch
 
@@ -14499,10 +14494,7 @@ counts 4, 1, 4, 4, 2, 1, 2, 1, 1, 1, 2, 0, 4, 12 in the same order; the source c
 (failures=2)`, `test_fa_port_sites` and `test_names_only_in_the_helper` naming `src/models/inkling2.cpp` and no other
 file, and that mutant's site cell at `FAILED (failures=3)`.
 
-**On the card** (`measured-here` owed): the OpenCL backend's five reader sites (the port, the key split, the depth
-mix, the loop control's mode and small pair) and the graph inputs' effect on a served graph; the served Inkling
-unit with each switch set to a word must print the same `TAKEN` lines and the line once a switch. The CPU cells
-reach the model's reader sites, the graph inputs' reader, the parse and the source.
+**On the card** (`measured-here`, Arc Pro B60 uncapped (the default limit, 200 W), served Inkling 2 Mini, four fresh processes: every switch `on`; `OFF`; mode words and non-values mixed; every switch `bogus`): the `TAKEN` lines of the OpenCL backend's five reader sites and the model's follow each word's meaning, one WARN a switch a process for a word that is not a value, the answers right; with every switch unset the 2k KL is the unit's line (0.008307 nats, 96.676 %). The CPU cells reach the model's reader sites, the graph inputs' reader, the parse and the source.
 
 ## 0276-ggml-ftrace-stub-and-tests.patch
 
@@ -14514,7 +14506,7 @@ the writer's calls (open with a header, begin/node/skip/fused/end a graph, a run
 two calls (which properties a traced queue needs, whether a command's event may be kept), and the device's eleven calls
 (the probe, the graph brackets, the launch and command hooks). The stub answers as nothing: `queue_props` 0,
 `command_wants_event` false, every call a no-op, the file never opened. It is re-implemented by 0277. The patch was
-re-cut once, by the coordinator and in a commit named for it, when the rule driver gained the mode that names a phase
+re-cut once, in a commit named for it, when the rule driver gained the mode that names a phase
 per call; every rule, expectation and assertion already in it stands as written, and that mode is where the writer's
 counter rule is measured. The structure-only mode of `test-export-graph-ops` (the trace's depth, stated by a record)
 lands here too, so 0277 gives that mode its writer and 0279 its run facts.
@@ -14675,7 +14667,7 @@ The Fusionator trace names the two forms `ssm_conv_add_scale` and `ssm_conv_add_
 
 **Tests** (0282, fixed before this patch; `measured-here`, the recipe host): the rule cell 64 of 64; 0262's cell
 green with its re-cut reader check; the declared fusions; each refusal term's mutation red on its own row; the red
-kernel builds compile clean. **On the card** (`measured-here`; Arc Pro B60 capped at 200 W, Arc Pro B70 capped at 275 W): the twins
+kernel builds compile clean. **On the card** (`measured-here`; Arc Pro B60 uncapped (the default limit, 200 W), Arc Pro B70 uncapped (the default limit, 275 W)): the twins
 bit-equal on both cards with the switch unset, `1` and `tail`, including a case whose SCALE is read twice; every red build
 red; the served graph's tail lines with their `inplace` values; the generated ids identical for unset, `1` and `tail`;
 launches a graph `tail` = `1` minus 264; the trace's device time of the affected nodes -4.36 ms a 1,024-row chunk
@@ -14703,7 +14695,7 @@ are no value now expect 2: before the change exactly those seven were red), 0260
 that only mode 2 builds and takes the tail (two conditions in the dispatch), and arcint's
 `tests/python/test_conv_add_default_text.py` (the WARN's unset text, the switches row). Each red-first row was red
 on the product before the change and is red again under its mutation (unset read as 0; an on word read as 2). **On the
-card** (`measured-here`, Arc Pro B60 capped at 200 W, the build of 0282/0283 with the switch at `tail`, the value unset
+card** (`measured-here`, Arc Pro B60 uncapped (the default limit, 200 W), the build of 0282/0283 with the switch at `tail`, the value unset
 reads now): the KL row against the CPU references, 2k 0.008307 nats / top-1 96.676 % and 32k 0.015284 / 96.686 %, the
 same as `0` and equal to `1` on every chunk; the tail's TAKEN lines in every `tail` arm; the start-up cost on the
 CHANGELOG's two models within one start's noise.
@@ -14769,7 +14761,7 @@ writer's path 15 of 15, the sites 9 of 9); the written header validates with the
 warning and the structure-only warning). Each red arm is red on its rows: 15 on the header test and both validator
 rows; 16 on the header test; 17 on the warning lines; 18 on the 36 checks of the disable row; 19 on the four checks of
 the two rows that turn a switch off and lack a kernel or build together; the moved declaration on one source cell.
-**On the card** (`measured-here`, Arc Pro B60 capped at 200 W): with the knob unset the launch count of every kernel
+**On the card** (`measured-here`, Arc Pro B60 uncapped (the default limit, 200 W)): with the knob unset the launch count of every kernel
 name equal to the build without the catalogue; with it set, on a served Inkling 2 Mini request, the header's fusions with
 the states above, item C's `ssm_conv_add` on with its groups, a conv + add program that did not build listing it
 downgraded with 0262's key, and `GGML_OPENCL_DISABLE_FUSION=1` listing every fusion off with no fused group (0292 adds
@@ -14801,7 +14793,7 @@ conv programs built, S2 and S3 at the mode 1, S32 at the mode 0, S33-S35 at the 
 rows' 37); the source cells' fact list with the tail's two kernels (red before the change, as was the table against
 the loop's 21 names). Each red arm red on its rows: 21 on 8 checks (S2, S3), 22 on 2 (S34's reasons), 23 on 2 (S32's
 `ssm_conv_add`); 18 on 41 and 19 on 18; the tail's fact line removed on one source cell. **On the card**
-(`measured-here`, Arc Pro B60 capped at 200 W): a served Inkling 2 Mini trace with the switch unset lists the three on
+(`measured-here`, Arc Pro B60 uncapped (the default limit, 200 W)): a served Inkling 2 Mini trace with the switch unset lists the three on
 and 176 groups each of `ssm_conv_add_scale` and `ssm_conv_add_scale_add`; `1` lists the tail's two off with item C's
 reason, `0` the three off; both conv programs failing to build list the three downgraded with item C's key, the tail's
 program alone its two with its key. The Fusionator analyzer finds the catalogue matched and ranks no tail chain as new.

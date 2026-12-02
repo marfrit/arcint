@@ -378,16 +378,19 @@ measure at q8_0 inside one-ulp noise (0.002083 against 0.002069 nats), the task 
 off. Served once at an Inkling unit's own flags (262,144 cells, `--llama-swa-window`, q8_0 KV, ub 1,024, the
 400a7dd1 fixture, I8 + WIDE + CPY_TRANSPOSE on): prefill 764.3 t/s without the two, 908.0 with the depth mix, 874.5
 with the port, 1,067.5 with both; decode 35.3-35.4 in every arm; the answer right. Recommended on Xe2 cards for
-Inkling (tested on the B60 and the B70; other Xe2 cards untested): all five. From 1.8.5 `GGML_OPENCL_FA_PORT`
-and `GGML_OPENCL_DEPTH_MIX` are on by default for Inkling 2 Mini, and `0` or `off` turns either off; the other
-three stay opt-in. Serve Inkling fully offloaded (see "Known limits").
+Inkling (tested on the B60, not on the B70; other Xe2 cards untested): all five. From 1.8.5, with nothing set,
+Inkling 2 Mini runs `GGML_OPENCL_FA_PORT`, `GGML_OPENCL_FA_PORT_SPLIT` and `GGML_OPENCL_DEPTH_MIX` on,
+`GGML_OPENCL_LOOP_CONTROL` at `f32`, and the sliding-window layers on the window-sized cache of `--llama-swa-window`
+(`--no-llama-swa-window` keeps the full-size cache); `0` or `off` turns a switch off. The other three stay opt-in.
+`GGML_OPENCL_FUSE_CONV_ADD` unset reads `tail` for every model the backend loads (below). Serve Inkling fully offloaded (see "Known limits").
 
-Two more opt-in switches for Inkling on Xe2 are in the development series toward 1.8.5 (`docs/switches.md` has both
+Two more switches for Inkling on Xe2 are in the development series toward 1.8.5 (`docs/switches.md` has both
 rows). `GGML_OPENCL_KQ_MM_ID_I8_2D=1` runs a prompt batch's expert products on the 2D-block int8 GEMM: on the B60
 at 200 W prefill at 32k 1,048 -> 1,098 t/s (+4.6 %, two pairs), decode level, KL against the CPU reference the same
-on and off; a two-lane check is owed before it can become a default. `GGML_OPENCL_FUSE_CONV_ADD=1` adds the short
-convolution's residual in the conv kernel's store: the fused form is bit-equal to the chain it replaces in the card's
-twin cases, KL the same on and off, and no speed is claimed for it.
+on and off; a two-lane check is owed before it can become a default. `GGML_OPENCL_FUSE_CONV_ADD` (unset reads
+`tail`, since 0288) adds the short convolution's residual, the scale behind it and, where the layer adds the result to
+its stream right after, that add in the conv kernel's store: the fused form is bit-equal to the chain it replaces in
+the card's twin cases, KL the same on and off; `1` keeps the residual add alone and `0` or `off` turns the fusion off.
 
 At q8_0 or q4_0 K/V on OpenCL, 1.8.1 and 1.8.2 kept no context checkpoints for Inkling (a restore did not write the
 sliding-window cells back): a follow-up that changed earlier text re-read its prompt (about 1,067 t/s at the unit's
@@ -435,8 +438,9 @@ think-block tracker would not see that header. The model's end-of-generation tok
 is the GGUF's eos and eot id (ggml-org's IQ4_NL file), so a completed call can end the turn. A block the parser
 rejects is still returned as raw content, and the log line names the reason and the failing byte, without the
 model's text: `tools: <|message_model|> block rejected: JSON parse error: ... (at byte N of the block); returned as
-raw content`. Evidence so far is device-free (`code`, the unit tests on a real vocabulary); a served card test is
-owed.
+raw content`. On the card (B60, served, `measured-here`): the tab heredoc, the call-syntax reasoning with the
+thinking mask off and on, two calls in one turn and the forced reject with its reason line all pass, and decode with
+the grammar on equals off.
 
 Known limits: the grammar is dormant in the **first** thinking block of a turn only. A later thinking block (after a
 text block, or right after the first) reaches the trigger, so a call the model spells there starts the grammar
