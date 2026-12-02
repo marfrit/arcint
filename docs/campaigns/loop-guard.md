@@ -207,7 +207,12 @@ is measured, not owed).
 - **vLLM's token-cycle trigger** (#52673/#52677, `paper`): the reference's
   mechanism, not built here; an operator question. The 8-gram share of 1.2.6
   reads tokens only at a stretch's budget point once the door is open
-  (`code`); it does not detect.
+  (`code`); it does not detect. Its price (`inferred`, from the parameters
+  recorded above): a check every 16 tokens compares, for each period 4-128,
+  the last three repeats, 2p ids a period, about 16,500 integer compares a
+  check or about 1,000 a token on the host, beside a decode step of tens of
+  milliseconds; its effect on answers is not priced, as no code path here
+  runs it.
 
 The two review notes on the door rung are closed (2026-10-24); neither
 changes the draw.
