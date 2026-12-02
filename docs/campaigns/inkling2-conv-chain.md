@@ -1,7 +1,7 @@
 # inkling2-conv-chain — Inkling 2 Mini's short convolutions in as few launches as the arithmetic allows, bit for bit
 
-**Open.** Items C, C2 (default since 0288), C3 and C4 (b) are on `development` and card-proven; (b') has its test
-patch only; C5 is designed.
+**Open.** Items C, C2 (default since 0288), C3 and C4 (b) are on `development` and card-proven; (b') was built and
+measured, a negative, and is not landed; C5 is designed.
 
 ## Charter
 
@@ -89,7 +89,7 @@ same at any depth; only its share falls as attention grows.
 | the catalogue | 0289-0292 | the Fusionator trace's header names each of the node loop's 21 fusions with its state in the run (`on`, `off`, `downgraded` with the `DOWNGRADE` key), so a fusion that did not fire is visible; 0292 adds the tail's two entries and reads the switch as its mode | with `GGML_OPENCL_FUSIONATOR_TRACE` only | 0 | card-proven (written as 0284-0286, applied as 0289-0291; 0284-0287 unused) |
 | C3 | 0293, 0294 | each dynamic-tap site one `GGML_OP_DYN_CONV`, emitted by the model where the layer's backend declares it, its own program `dyn_conv.cl`; the residual is the conv input's newest column, so nothing else is read | `GGML_OPENCL_DYN_CONV=1`, opt-in | -224 | card-proven |
 | C4 (b) | 0295, 0296 | every one of the 192 sites one `GGML_OP_DYN_CONV` in a direct layout: the input and the history read where they lie, the taps where present, the stream an op input at the 88 post sites (the layer's ADD skipped); the CONCAT kept only as the store's source, cut to the history and each sequence's last `n_rs_seq + 3` tokens; program `conv_direct.cl` (three kernels from one body) | `GGML_OPENCL_DYN_CONV=direct`, opt-in | 0 | card-proven |
-| (b') | 0297, 0298 | at `T >= n_rs_seq + 3` the shared store reads a strided view of the input, no small CONCAT | rides `direct` | -192 | 0297 written and reviewed, not on `development`; 0298 not written |
+| (b') | 0297, 0298 | at `T >= n_rs_seq + 3` the shared store reads a strided view of the input, no small CONCAT | rides `direct` | -192 | measured negative, not landed (below); tests and implementation stay on their own branch |
 | C5 | 0299, 0300 | at `T < n_rs_seq + 3` (verify, decode) one `GGML_OP_CONV_STATE_STORE` a layer copies the whole state row's rollback windows as 32-bit words, replacing every site's CONCAT, slot-order chain and SET_ROWS | `GGML_OPENCL_CONV_STORE`, opt-in (`1` a layer, `site` a site) | at verify 960 -> 48 with `direct`, 960 -> 240 without | designed |
 
 Each patch pair is a red-first test commit, then an implementation commit, each reviewed. `ssm_conv.cl` and
@@ -114,6 +114,9 @@ CHANGELOG gives one):
 | C3, against off | verify step / 1-row step | -0.41 / -0.40 ms | — | -0.410 / -0.400 ms | 1.00 |
 | C4 (b), against `1` | chunk | -8.75 ms plus an unpriced conv-read term (0 to 6.3 ms, `inferred`) | — | -15.8 ms, inside the whole graph's 20 ms spread | not resolved |
 | C4 (b), against the build before | whole graph, chunk / verify step / 1-row step | — | — | -21.4 ms (691.1 -> 669.7) / -0.415 / -0.365 ms, each outside the spread | — |
+| (b'), against C4 (b) | the store's own device time, chunk | -0.46 ms | — | **+0.53 ms**: 1.781 [1.748, 1.810] -> 2.307 [2.284, 2.319] | wrong sign |
+| (b'), against C4 (b) | launches, 1,024-row chunk | -192 | — | -192 (CONCAT, ARANGE, SCALE, cast, SET_ROWS each -192; CPY +768) | 1.00 |
+| (b'), against C4 (b) | whole chunk / verify step / served prompt pass | — | — | +0.57 ms / inside the spread / -2.07 ms a pair, inside the spread | no claim |
 
 Served, untraced, 6 alternating pairs: the 1,024-token prompt pass C2 815.7 -> 808.9 ms (-6.8 ms), C3 809.4 -> 802.0 ms
 (-7.45 ms), C4 810.9 -> 791.7 ms (-19.3 ms), each outside the spread; the verify step -0.36, -0.47 and -0.30 ms, each
@@ -163,6 +166,26 @@ inside the spread (no claim).
 - **Rollback.** C4's store source writes the same state bytes as the full CONCAT (36 of 36 CPU cells byte for byte);
   the rollback cells pass on an OpenCL layer.
 
+### (b'), the strided store: measured, not landed
+
+`measured-here` on the Arc Pro B60 uncapped (the default limit, 200 W), Inkling 2 Mini IQ4_NL in the production
+configuration, against the build with C4 (b) and `GGML_OPENCL_DYN_CONV=direct`; 6 traced requests an arm.
+
+- **Correctness held.** The rollback cells passed 2,336 of 2,336 under unset and under `direct`; the three red builds
+  failed 2,336, 2,336 and 304 cells, the CPU's counts; no kernel fault. The card graph under `direct` drops the 16 store
+  CONCATs (690, 683 and 683 nodes). The greedy ids were identical across the three arms (the 0296 build under `direct`,
+  the (b') build under `direct` and unset) on every round. KL against the CPU base was identical to the last digit: 2k
+  0.008307 nats / 96.676 % top-1, 32k 0.015284 / 96.686 %.
+- **Launches fell as designed, device time rose.** A 1,024-row chunk launches 192 fewer kernels. But the store's own
+  device time went up from 1.781 [1.748, 1.810] ms to 2.307 [2.284, 2.319] ms a chunk, +0.53 ms, where the design
+  predicted -0.46 ms. The whole chunk (+0.57 ms) and the verify step stayed inside the spread; the served prompt pass
+  moved -2.07 ms a pair, inside the spread. No speed claim either way.
+- **Cause** (`inferred` from the trace and the code). Four strided copies a site cost more than the one CONCAT and
+  SET_ROWS they replace, and the backend's copy-run fusion only merges copies with `nb[0] == sizeof(float)`, so it
+  cannot merge the strided ones.
+
+C5 does not depend on (b'): it covers `T < n_rs_seq + 3` and is built on its own boundary.
+
 ### Decisions
 
 - The conv tail is the default (`GGML_OPENCL_FUSE_CONV_ADD` unset reads `tail`, patch 0288): operator, 2026-12-01,
@@ -171,7 +194,9 @@ inside the spread (no claim).
   uncapped (275 W) 19.85 s against 19.65 s, 42 MiB less memory after load (`measured-here`).
 - C4 takes form (b), every site on C3's op in the direct layout, with C and C2 as the fallback whenever the op is not
   in the graph: operator, 2026-12-01.
-- (b'), the strided store, is its own commit after (b): operator, 2026-12-01.
+- (b'), the strided store, is its own commit after (b): operator, 2026-12-01. It is measured and not landed (the
+  store's device time +0.53 ms a chunk against -0.46 ms designed; the tests and implementation stay on their own
+  branch): operator, 2026-12-02.
 - C4's card rows are the twins and the ISA on both cards and the served A/B on the B60: operator, 2026-12-01.
 - C5 is form C now; form D (the store inside the direct conv kernel) after `direct` becomes the default; form E (the
   deferred commit) a follow-on: operator, 2026-12-02.
@@ -221,7 +246,6 @@ is the Gate above, with the default decided on its own served A/B.
   both cards and the served A/B on the B60.
 - **The analyzer's calibration** (paused, operator 2026-12-01): whether an extension of a declared fusion is charged
   for its added reads, and the launch term at a verify step.
-- **(b')**: 0298 after 0297; its card rows.
 - **C5**: 0299 and 0300, then its card rows; **D** after `direct` is the default; **E** a follow-on.
 - **The defaults of C3 and C4**: each takes its own KL row and the task battery on one card, one window.
 - **The conv in its consumer's epilogue** (TensorFold's form, the fusion plan's row 3): not designed here.

@@ -109,7 +109,7 @@ drops under 9.8, for a given true mean:
 | 9.77 (the measured point estimate) | 2864 | 4402 |
 | 9.80 | never | never |
 
-And the protection it buys: the worst batch measured in this session, 9.233,
+And the protection it buys: the worst batch measured here, 9.233,
 would fail the unit under a naive per-batch reading (its own upper 95 % bound
 is 9.53 pooled, 9.60 overdispersed — well under the bar). Under the rule as
 set it cannot, because the floor is 90 pooled runs.

@@ -2,7 +2,7 @@
 
 Merged from the records at 2-3 (43 commits into 20 concepts; fixes and reverts folded in). The
 fork's numbers are `paper` for us; source readings are `code`; nothing was measured here. Scores
-1-10 are this session's judgement against the three served units, with the pass-1 score in
+1-10 are the author's judgement against the three served units, with the pass-1 score in
 parentheses. Status is the fork's final state.
 
 ## Corrections the top-10 re-read forced

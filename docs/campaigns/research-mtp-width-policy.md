@@ -3,7 +3,7 @@
 Status: research + build plan; section 6 step 1 (the trace and the replay tool) built on branch `mtpw`
 (2026-10-30/31, section 7; rounds 2 and 3 fixed the reviews' findings). The serving path is unchanged. Date 2026-10-30, tree qfndev at d725dd6; the round-1 line
 numbers are read at branch base qfndev `450eca9`.
-Evidence classes: `code` (path:line, read in this session), `paper` (a document or commit message says so),
+Evidence classes: `code` (path:line, read for this document), `paper` (a document or commit message says so),
 `inferred` (reasoned here, not measured), `measured-here` (arcint's own window). References are cited as
 `Strata-ref:`, `Infernix-ref:`, `llama-port:` (the checked-out trees, files read at origin/HEAD or the working tree).
 
@@ -315,7 +315,7 @@ policy into it (§5.2's "Built" note, §7.6's card traces).
 
 ### 7.1 Where the code disagrees with this document (`code`, the reference's source wins)
 
-Read this session: Strata-ref `4b9e05a2`, Infernix-ref `b741710c`, arcint `mtpw`. A label in §1-§6 is not
+Read for this document: Strata-ref `4b9e05a2`, Infernix-ref `b741710c`, arcint `mtpw`. A label in §1-§6 is not
 evidence; these are the citations and mechanisms that differed when the code was read:
 
 1. **`keep_draft`'s call sites** are `generate.cpp:16513` (the MTP chain) and `:11221` (the suffix path), not

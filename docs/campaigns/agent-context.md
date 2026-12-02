@@ -108,7 +108,7 @@ card has 24,480 MiB (24,433 free when idle, xe debugfs `vram_mm`; Flash-Next run
 - GTT flat at both depths;
 - speed: **amended after the measurement.** The gate named the 8:8 unit's
   2026-10-08 record (36.6 / 19.3 t/s decode, 824-910 / 252-272 t/s
-  prefill). This session's own 8:8 arm on these prompts falls below that
+  prefill). The 8:8 arm on these prompts falls below that
   record too (4k prefill 786.8; 128k decode 16.6), so the record's prompts
   and build are not comparable. The comparison made is 8:4 against the
   same-session 8:8 arm, one run per cell: equal within one run's spread.

@@ -8026,7 +8026,7 @@ Window 292 (`measured-here`) + `code`. This patch carries 0129x, 0129y and 0129z
 
 ## 0130d-kv-stream-paged-verify-post-fa.patch
 
-`code` for the mechanism; the card number is owed (no GPU in this session). The gate is
+`code` for the mechanism; the card number is owed (not measured on the card yet). The gate is
 device-free: `tests/python/test_fa_paged_lead.py`'s `FaPagedPostFA`, three mutations run and
 seen failing.
 - **VERIFY=3, the post-FA hash.** 0129s/0129t's `fa_paged_verify` hashes the streamed rows
@@ -8051,7 +8051,7 @@ seen failing.
 
 ## 0130e-fa-decode-perf-depth-cases.patch
 
-`code` for the mechanism; the timed number is owed (no GPU in this session). 0130a added the
+`code` for the mechanism; the timed number is owed (not measured on the card yet). 0130a added the
 4-7 row decode kernel's depth cases to the TEST list only; `make_test_cases_perf()` builds
 its own list, so window 293b's perf arms matched nothing (`test-backend-ops perf -o
 FLASH_ATTN_EXT -p '<depth regex>'` ran 0 cases). This patch puts the same 3 K/V pairs x
@@ -8060,7 +8060,7 @@ filter prints `us/run` for the kernel's own served shapes.
 
 ## 0130f-fa-decode-v-register-prefetch.patch
 
-`code` for the mechanism; the card number is owed (no GPU in this session). 0130b's V2
+`code` for the mechanism; the card number is owed (not measured on the card yet). 0130b's V2
 double buffer stores the loaded halves to local memory immediately after the loads, so the
 thread stalls at the store before tile t's products run; the second buffer hides nothing
 within a sub-group. 0130f loads tile t+1's V halves into the thread's private registers at
@@ -8075,7 +8075,7 @@ buffer P V reads, before the products: the red op cases. The gate is device-free
 
 ## 0130g-fa-paged-post-selftest.patch
 
-`code` for the mechanism; the card number is owed (no GPU in this session). Window 294's
+`code` for the mechanism; the card number is owed (not measured on the card yet). The NOCONSUME window's
 NOCONSUME arms printed `post-FA changes 0` on every request-end line at both depths, so
 VERIFY=3's collect and compare path had never been seen to fire. `GGML_OPENCL_FA_PAGED_VERIFY_SELFTEST=3`
 writes ONE byte (pattern 1 byte, offset = the first streamed row's chunk 0) into the K slot on
@@ -8090,7 +8090,7 @@ seen failing.
 
 ## 0130h-fa-paged-forced-race-delay.patch
 
-`code` for the mechanism; the card number is owed (no GPU in this session).
+`code` for the mechanism; the card number is owed (not measured on the card yet).
 `GGML_OPENCL_FA_PAGED_DELAY=<n>`, development only: a busy-wait of n iterations in its own
 one-work-item kernel on the compute queue, enqueued BETWEEN this FA's split kernels and its
 `k_merge`, so it lengthens FA j's hold of its slot and adds nothing before FA j starts. With

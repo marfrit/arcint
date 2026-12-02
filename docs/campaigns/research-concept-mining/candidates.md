@@ -7,7 +7,7 @@ agent's decode. PCIe transfer and host CPU tuning score as first-class (ARCINT.m
 
 Evidence class: `paper` = what an engine's commit message or doc states it measured; `code` = what this
 session read in the source (only where marked). Every number below is quoted as its commit states it.
-Porting judgements arcint has not measured are marked "(inferred)". Scores 1–10 are this session's
+Porting judgements arcint has not measured are marked "(inferred)". Scores 1–10 are the author's
 judgement; pass 1's 0–3 score is in the evidence column as `p1:3` where useful.
 
 Status language is the engine's final state — where an engine later reverted or made a concept opt-in,
