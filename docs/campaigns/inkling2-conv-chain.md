@@ -168,23 +168,27 @@ inside the spread (no claim).
 
 ### (b'), the strided store: measured, not landed
 
-`measured-here` on the Arc Pro B60 uncapped (the default limit, 200 W), Inkling 2 Mini IQ4_NL in the production
-configuration, against the build with C4 (b) and `GGML_OPENCL_DYN_CONV=direct`; 6 traced requests an arm.
+All figures `measured-here` on the Arc Pro B60 uncapped (the default limit, 200 W on the Arc Pro B60), Inkling 2 Mini
+IQ4_NL in the production configuration, against the build with C4 (b) and `GGML_OPENCL_DYN_CONV=direct`; 6 traced
+requests an arm.
 
-- **Correctness held.** The rollback cells passed 2,336 of 2,336 under unset and under `direct`; the three red builds
-  failed 2,336, 2,336 and 304 cells, the CPU's counts; no kernel fault. The card graph under `direct` drops the 16 store
-  CONCATs (690, 683 and 683 nodes). The greedy ids were identical across the three arms (the 0296 build under `direct`,
-  the (b') build under `direct` and unset) on every round. KL against the CPU base was identical to the last digit: 2k
-  0.008307 nats / 96.676 % top-1, 32k 0.015284 / 96.686 %.
-- **Launches fell as designed, device time rose.** A 1,024-row chunk launches 192 fewer kernels. But the store's own
-  device time went up from 1.781 [1.748, 1.810] ms to 2.307 [2.284, 2.319] ms a chunk, +0.53 ms, where the design
-  predicted -0.46 ms. The whole chunk (+0.57 ms) and the verify step stayed inside the spread; the served prompt pass
-  moved -2.07 ms a pair, inside the spread. No speed claim either way.
-- **Cause** (`inferred` from the trace and the code). Four strided copies a site cost more than the one CONCAT and
-  SET_ROWS they replace, and the backend's copy-run fusion only merges copies with `nb[0] == sizeof(float)`, so it
-  cannot merge the strided ones.
-
-C5 does not depend on (b'): it covers `T < n_rs_seq + 3` and is built on its own boundary.
+- **Correctness held** (`measured-here`). The rollback cells passed 2,336 of 2,336 under unset and under `direct`; the
+  three red builds failed 2,336, 2,336 and 304 cells, the CPU's counts; no kernel fault. The card graph under `direct`
+  drops the 16 store CONCATs (690, 683 and 683 nodes). The greedy ids were identical across the three arms (the 0296
+  build under `direct`, the (b') build under `direct` and unset) on every round. KL against the CPU base was identical
+  to the last printed digit: 2k 0.008307 nats / 96.676 % top-1, 32k 0.015284 / 96.686 %.
+- **Launches fell as designed, device time rose** (`measured-here`). A 1,024-row chunk launches 192 fewer kernels
+  (CONCAT, ARANGE, SCALE, cast and SET_ROWS each -192; CPY +768). But the store's own device time went up from
+  1.781 [1.748, 1.810] ms to 2.307 [2.284, 2.319] ms a chunk, +0.53 ms, where the design predicted -0.46 ms. The whole
+  chunk (+0.57 ms) and the verify step (-0.003 ms) stayed inside the spread; the served prompt pass moved -2.07 ms a
+  pair, inside the spread. No speed claim either way.
+- **Cause** (`inferred`: the trace shows the store's time rising and the code shows the fusion's condition, but no run
+  isolates the cause). Four strided copies a site cost more than the one CONCAT and SET_ROWS they replace, and the
+  backend's copy-run fusion (`ggml_opencl_can_fuse_cpy_run`, patch `0000-06-graph-launches-and-transfers`, in the
+  applied tree `ggml/src/ggml-opencl/ggml-opencl.cpp`) returns 0 unless the source and destination have
+  `nb[0] == sizeof(float)` (`code`), so it cannot merge the strided ones.
+- **C5 is independent of (b')** (`code`, C5's design): C5 uses its own op on the verify path and does not call the
+  strided store.
 
 ### Decisions
 
@@ -207,8 +211,7 @@ C5 does not depend on (b'): it covers `T < n_rs_seq + 3` and is built on its own
 Form C (`inferred` from the trace's node times, `measured-here` for those): one store a layer at
 `T < n_rs_seq + 3`, a word-copy kernel (`kernels/conv_store.cl`, no float operation, so -0 and NaN payloads pass bit
 for bit). Predicted at a 4-row verify step **-1.24 to -1.41 ms** (2.8-3.2 % of 43.96 ms) with `direct`, -0.77 to
--0.94 ms without; at a 1-row step -1.26 to -1.31 ms (5.2-5.5 % of 23.98 ms); prefill unchanged. (b') and C5 cover
-complementary token ranges with the same boundary, so either can land first (`code`). The mode word `site` (one store a
+-0.94 ms without; at a 1-row step -1.26 to -1.31 ms (5.2-5.5 % of 23.98 ms); prefill unchanged. (b') was measured and not landed; C5 covers the verify and decode side (`code`). The mode word `site` (one store a
 site, -1.02 ms predicted) measures what the grouping buys. Forms D and E, priced: D at most 0.26 ms more than C at a
 verify step; E at most 0.09 ms, and it rewrites the recurrent memory's rollback and state save (`inferred`). The
 store's dst lives in the cache buffer, so a node the OpenCL backend refused cannot fall to the CPU as C3's and C4's
