@@ -1,10 +1,10 @@
 # loop-guard — detect a reasoning loop, escalate, end the turn cleanly
 
-**Shipping in 1.2.3 (2026-10-24).** A coder model can circle inside its think block until
-the token cap: no answer, a wasted round. The operator approved an escalation
-ladder **detect → door → nudge → slap → abort**, behind a switch that is off
-by default. The door rung (2026-10-24) lets the model close by its own draw
-before anything is injected.
+**Open.** Shipped in 1.2.3 (2026-10-24), off by default; the door rung in 1.2.4, the door's budget in 1.2.5 and
+1.2.6, and since 1.8.3 the speculative verify walk feeds the guard once per emitted token (`code`; no card run of
+that fix is recorded). A coder model can circle inside its think block until the token cap: no answer, a wasted
+round. The operator approved an escalation ladder **detect → door → nudge → slap → abort**, behind a switch that is
+off by default. The door rung lets the model close by its own draw before anything is injected.
 
 ## Charter
 
@@ -41,6 +41,14 @@ before anything is injected.
   `--loop-guard-door-grace` more counted lines (default 20) if the loop
   persists; the slap keeps its own grace after the nudge (40). When the block
   closes the door is gone; content is never touched.
+- **the door's budget** (1.2.5, 1.2.6): the ladder decides at two budget
+  points, the nudge point and the slap point. A share still at or above the
+  low mark (threshold - 0.1) escalates; a share below it lifts the door's
+  masks, latched, with no nudge or slap. Each 64 generated tokens with no
+  counted line count as one line-equivalent for the budget only, and a point
+  reached that way judges recovery on a token repeat share (8-token grams seen
+  in the last 2,048 ids) instead of the stale line share. `door` mode lifts
+  its masks after `door_grace + grace` without a close.
 - **abort:** if the answer phase itself loops after a slap, or after a turn
   in which the door opened (the model closed the block itself), end the turn on
   a distinct finish reason, `loop`. The answer's detector starts from a clean
@@ -59,7 +67,7 @@ before anything is injected.
 - **Observability:** detections, nudges, slaps, aborts, `self_closes` (the
   block closed by the model's own draw while the door was open, not by a slap)
   and `door_masked` (draws at which the mask was active and a masked token sat
-  in the row's top-k candidates; whether the model would otherwise have taken
+  in the draw's candidate set after truncation; whether the model would otherwise have taken
   it is not knowable), and `door_eog_masked` (the same, for an
   end-of-generation id the door removed inside the open block) last after
   `door_masked`, in the per-request stats (the decode line), a
@@ -76,6 +84,11 @@ before anything is injected.
   decoding, counter `thinking_loop_breaks_total`, per-request opt-out. The
   token-cycle detector is not built here; the line detector is, and either may
   trigger (a follow-up can add the cycle test beside it).
+- llama.cpp, the pin `3e4dfa8`, `common/sampling.cpp:690-722`
+  (`common_sampler_sample_and_accept_n`, `code`): a speculative verify samples
+  each row and accepts the drawn id into the sampler once, then stops at the
+  first mismatch, as the plain loop accepts one id a step. The verify walk's
+  one observation per emitted token (1.8.3) is that rule.
 - llama.cpp issue #21264 (`paper`): line-level detection with a temporary
   temperature boost instead of truncation. That "shake" is not a rung here;
   the line detector is reusable for it.
@@ -116,7 +129,34 @@ speculative lane: the door mask applies inside `sample()`, so the verify walk
 sees it like any other mask -- a draft token the mask forbids is a mismatch and
 drops the rest; the forced-token boundary of the nudge/slap is unchanged.
 
-Card battery (`measured-here`, 2026-10-23/24, the coder on the A770, its
+**One observation per emitted token on the speculative lane (1.8.3, `code`).**
+From 2026-10-23's tracker change to 1.8.3, a unit with `--llama-mtp` or
+`--llama-dflash-gguf` and `--loop-guard` fed each accepted token to the think
+tracker twice: the backend's emit called it, then the verify walk's own
+`observe` did again. Before a detection that changed nothing (the second feed
+carried an empty piece, and the only id feed sits behind the open door). Once
+the door was open its token budget advanced twice per emitted token (a 64-token
+stretch every 32 tokens, so the nudge and the slap came early) and the 8-token
+gram window held each id twice. The walk now owns the one observation, the id
+with its text (`src/exec/verify_walk.h`, `walk_verify`), and the emit only
+decodes and hands the piece on, call for call the plain loop's order. Red
+first: `tests/test_walk_feed.cpp` drives the walk and the plain loop over the
+same rows with the ladder, the door open through a nudge and a slap and the
+context guard armed, and compares everything `observe` feeds at every round's
+end; on the old walk the stretch counter runs one ahead after the detection's
+token and the nudge lands at token 114 against 209. A second case (a text
+closer drawn mid-span, an answer presence penalty, no detection) keeps the
+same state on both walks and fails the old one on the tracker's call count
+alone (120 for 60 tokens). Two `-vv` lines make it checkable on a served log:
+each request on plain decode, multimodal input and the speculative lane ends
+with `think-tracker: lane N: observe calls C, emitted E (thinking T)`, C equal
+to E (2E on the old walk); and the stretch line `the door's budget advances by
+a 64-token stretch without a counted line` names `emitted`, the door's
+recorded ids and the budget points `spent`, so its step reads 64 emitted
+tokens (32 under the defect). The stretch line needs a detection. No card run
+of the fix is recorded.
+
+Card battery (`measured-here`, 2026-10-23/24, cap not recorded, the coder on the Arc A770, its
 card's thinking row, seed 1, 64k cap, `ladder`; 30 post-cutoff
 competitive-programming tasks, judged in a network-less sandbox against a
 reference and generated tests). Screening without the guard: 19 fully
@@ -156,7 +196,20 @@ is measured, not owed).
 
 ## Open points
 
-The two review notes on the door handover are closed (2026-10-24); neither
+- **The 1.2.6 residuals** (`code`): a short-line loop with one varying token a
+  cycle (a counter in lines of 20 characters or less) has few exact 8-gram
+  repeats and reads as recovered at a stretch's budget point; a long stretch of
+  legitimately repetitive text without counted lines (a table of short lines,
+  a long newline-free JSON) can read as looping once the door is open.
+- **A card run of the 1.8.3 fix**: a served speculative unit with the guard on,
+  its `-vv` log showing observe calls equal to emitted tokens and the stretch
+  line stepping by 64. Not recorded.
+- **vLLM's token-cycle trigger** (#52673/#52677, `paper`): the reference's
+  mechanism, not built here; an operator question. The 8-gram share of 1.2.6
+  reads tokens only at a stretch's budget point once the door is open
+  (`code`); it does not detect.
+
+The two review notes on the door rung are closed (2026-10-24); neither
 changes the draw.
 
 - **Door-id scan, thread safety: closed.** The ids are now scanned once at model
@@ -169,8 +222,8 @@ changes the draw.
 - **`door_masked` without a full vocabulary pass: closed.** The mask keeps its
   `-inf` writes where they were and stores only the masked ids' logits at mask
   time. The draw then reads that small list against the floor of the candidate
-  set it collects anyway (the effective row's top-k, or the argmax on a greedy
-  row), so the counter no longer walks the vocabulary per draw. The stored
+  set it collects anyway (since 1.2.5 the set the draw samples from after the
+  row's truncation: top-k, top-p, min-p), so the counter no longer walks the vocabulary per draw. The stored
   logits are pre-penalty and the floor is post-penalty; a masked id whose
   penalty would have lowered it can over-report, which is the counter's
   documented slack. A fixed-row test proves the drawn ids are unchanged from
@@ -184,7 +237,9 @@ thresholds and the request override;
 `src/core/chat.cpp` — the `loop_guard` request field; `src/config.{h,cpp}` —
 the flags and `/props` defaults; `src/exec/backend_llama.cpp` — the
 vocabulary scan for the door ids, nudge tokenisation, per-request counters,
-`FinishReason::Loop` checks and the spec-lane comment; `src/exec/verify_walk.h` — the forced-token boundary and the
-abort latch; `src/api/handlers.cpp` — the decode suffix, the response object
+`FinishReason::Loop` checks and the spec-lane comment; `src/exec/verify_walk.h` — the one observation per emitted
+token, the forced-token boundary and the abort latch; `src/api/handlers.cpp` — the decode suffix, the response object
 and `/props`; `tests/test_loop_guard.cpp` (red-first cases),
-`tests/test_props.cpp`.
+`tests/test_walk_feed.cpp` (the walk against the plain loop),
+`tests/test_props.cpp`. Records: README "Loop guard for small models", the
+CHANGELOG entries of 1.2.3-1.2.6 and 1.8.3.
