@@ -183,9 +183,14 @@ Evidence:
 - **A later thinking block reaches the Inkling trigger** (known limit, counted, not changed; operator, 2026-11-26):
   the tracker settles after the first block, so a call spelled in a later block starts the grammar inside reasoning.
   It logs one line and adds `grammar after a later think block 1` to the decode line. Mainline feeds every block.
+- **The grammar dormant in the think block** (both forms): the pin ends reasoning at the Qwen call opener and
+  triggers the grammar there; arcint keeps it dormant until the block closes. A deviation from the pin, the
+  operator's to accept or send back; an operator question. Price (`inferred`): with the pin's form a call spelled in
+  the reasoning is constrained and then parsed as a call, which arcint's API, parsing calls from the content only,
+  does not do today.
 - **`tool_choice: required`** (Qwen and Inkling) and a named function stay lazy: the references' mechanism (mainline's
   non-lazy grammar for `required`, `inkling.cpp:146`; NInfer's grammar starting at the opener, `tool_grammar.cpp:76-78`)
-  is not built here; an operator question. Price (`inferred`): a grammar from the first generated token, carrying a
+  is not built here; the operator's to accept or send back, an operator question. Price (`inferred`): a grammar from the first generated token, carrying a
   reasoning prefix as NInfer's does, since arcint renders the generation prefix itself. No agent in the baseline sent
   either.
 - **A grammar cache** keyed on the declared tools (NInfer's compiled-grammar cache): not built; an operator question.
@@ -195,7 +200,8 @@ Evidence:
 - **The tool-name 400** has a device-free cell on the grammar function, no handler-level case (`code`).
 - **The empty answer after a closed block** (the coder) is a model-quality matter outside the mask; whether to pursue
   it is the operator's call.
-- **Cards:** the Inkling rows are the Arc Pro B60's; no Arc Pro B70 row. Flash-Next, where the mid-block stop was
+- **Cards:** the Qwen grammar's gate (the endpoint pair, the CSV rows) ran on the coder on the Arc A770 only; no
+  gate row on the Arc Pro B60's models (the 1.6.2 served traces of AREX-2 name no card). The Inkling rows are the Arc Pro B60's; no Arc Pro B70 row. Flash-Next, where the mid-block stop was
   first seen, has no masked arm on record in development's documents.
 
 ## Where it lives

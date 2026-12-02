@@ -3,8 +3,8 @@
 **Open.** Started 2026-10-04. On `development`: 0016's shared pass for 4-8 query rows (the route since 0.5.7), three
 measured negatives on its staging (0130b, 0130f, 0130k, opt-in), and since 1.8.4 0227, an opt-in arm for the dense
 27B hybrid's 4-8 row calls that reads a q8_0 K and a q4_0 V in place (`GGML_OPENCL_FA_DEC27=1`): the attention's own
-launch time -57.8 % at 77,297 keys, served greedy decode +16 % at 77k and +49 % at 131k, the KL gate passed, on the
-Arc Pro B60 only.
+launch time -57.8 % at 77,297 keys, served greedy decode +16 % at 77k and +49 % at 131k, the KL gate passed (the
+Arc Pro B60 at 165 W, `measured-here`); no other card is measured.
 
 ## Charter
 
@@ -29,7 +29,7 @@ attention of the dense 27B at 1-8 rows on Intel Xe2; the prompt attention at dep
 | llama.cpp, the pin (`3e4dfa8`): CUDA `fattn.cu:648-656`, `fattn-vec.cuh:96-101`, `fattn-common.cuh:304` (`vec_dot_fattn_vec_KQ_q8_0`), `:409` (`dequantize_V_q4_0`), `:1031-1056`, `:1136-1139`, `:924` | the vector kernel reads a q8_0 K and a q4_0 V in place, at up to 2 query columns (Ada and later; 1 on Turing); above that the cache is converted to f16 into a scratch buffer before the MMA kernel; the key splits sized from the occupancy, merged by `flash_attn_combine_results` | 0227 takes the in-place read to 4-8 rows; 0045/0097's split and merge are this shape | `code` |
 | inferzero (`39e8d1a`) `zero/kernels/ops_attn.cl:743-751` (`attn_split`), `:213-217`, `:236-237`, `:832-840` (`attn_decode`), `:1074` (`attn_combine`) | flash-decoding for a few rows: one work-group per (split, KV head) covers every row and head slice, each K/V tile copied once into local memory; int8 throughout (DP4a QKᵀ, P quantized to 8 bits a tile against an int8 V); an optional double buffer; single-row decode shares the KV head's reads through L1 | the shared pass is 0016's; the int8 P V is not built (Open) | `code`; its "1.5x" for the double buffer at head 512 `paper` |
 | Strata (`5f0ae5b5`) `sycl/src/kernels/cuda/qsa_decode_attn.dp.cpp:186`, `:305`, `:326`; `sycl/src/kernels/cuda/qsa_prompt_attn_esimd.dp.cpp:1-16` | the Intel port's decode attention is sparse (QSA, over selected cells): scores in local memory, three barriers a chunk, cells read straight from global, no staged tile, no double buffer | a different mechanism (dense GQA here); read for how its Intel loop issues loads | `code` |
-| FreeToken (`ba31db2`) `python/freetoken/attention/fa.py:169`, `:194` | paged decode handed to FlashAttention's `flash_attn_with_kvcache` with `num_splits` and `pack_gqa` | no mainloop of its own to follow | `code` |
+| FreeToken (`ba31db2`) `python/freetoken/attention/fa.py:169-170`, `:194-195` | paged decode handed to FlashAttention's `flash_attn_with_kvcache` with `num_splits` and `pack_gqa` | no mainloop of its own to follow | `code` |
 
 NInfer's measured effect: 54.8 t/s decode with 260,096-token prompts on the dense 27B, RTX 5090 (its model card,
 `paper`).
@@ -200,8 +200,8 @@ compared with an uncapped one.
 
 - **The default.** 0227 is opt-in in the code; the units' environment is the operator's. On record for it: the gate
   rows above. Not on record: any card but the Arc Pro B60, any uncapped row past 32k.
-- **The Arc Pro B70** has no row: the split rule reads the compute units from the device, but no case, KL or served
-  row ran there.
+- **The Arc Pro B70** has no row. The split rule reads the compute units from the device. No case, KL or served row
+  ran there.
 - **Micro-batch 1** is not measured. A 1-row step is not the arm's kind (the gate refuses `rows`); it stays on the
   split kernel, whose call at 240k costs what the 6-row call does (8.74 against 8.34 ms, above).
 - **Other cache types and models.** The arm takes q8_0 K / q4_0 V at head 256 only; f16, q8_0:q8_0 and other head
@@ -218,16 +218,19 @@ compared with an uncapped one.
   memory and barriers back in the loop, which 0227 removed; its ceiling is the unique-byte time, ~282 us a 6-row call
   at 77,297 keys at ~456 GB/s against the arm's 1,186 us.
 - **inferzero's int8 P V** (P quantized to 8 bits a tile against an int8 V, DP4a): the reference's mechanism, not
-  built here; an operator question. It is a lossy arm, opt-in at most under the decision of 2026-11-26
-  (`docs/decisions/2026-11-26-no-int8-requantised-q6k-q5k.md`, on `development`), and it needs its own int8 cache
-  layout in place of ggml's q8_0 / q4_0 blocks (`code`).
+  built here; an operator question. Price (`inferred`, from its source): P and V each rounded to 8 bits, a second
+  rounding where 0227 keeps the cache's own values, so it is a lossy arm that needs its own KL row and agent-level
+  check; its own int8 cache layout in 16-key blocks (`ops_attn.cl:213-217`) in place of ggml's q8_0 / q4_0 blocks, so
+  every cache write and the checkpoint restore change with it. Its gain on this card is not known: inferzero's source
+  gives no figure for the P V form alone.
 - **0016's bar** (6 rows at most 2x 1 row at 131k) is not met and not re-measured with 0227.
 
 ## Where it lives
 
 - `development`: `contrib/llama.cpp/patches/0000-04-attention-at-depth.patch` (0016, with 0007, 0015, 0045, 0088, 0089;
-  `patches/FOLDED.md`), `0130a`-`0130o` (the depth cases and the three variants), `0227` and `0227b` (the arm and its
-  test-backend-ops cases); `contrib/llama.cpp/README.md` sections 0016, 0097, 0098, 0130a-0130o, 0227; CHANGELOG 1.8.4;
+  `patches/FOLDED.md`); `0130a`, `0130b`, `0130b1`, `0130e`, `0130f`, `0130k`, `0130l`, `0130o` (the depth cases and the
+  three variants); `0227` and `0227b` (the arm and its test-backend-ops cases); `contrib/llama.cpp/README.md` sections
+  0016, 0097, 0098, those 0130 patches and 0130n (a README section with no patch file), 0227; CHANGELOG 1.8.4;
   `docs/switches.md` (`GGML_OPENCL_FA_GQA_MIN_ROWS`, `GGML_OPENCL_FA_DEC27*`, the three variants).
 - In the llama tree: `ggml/src/ggml-opencl/kernels/flash_attn_gqa_dpas.cl`, `kernels/flash_attn_dec27.cl`,
   `fa_dec27_gate.h`, the dispatch in `ggml-opencl.cpp`.
