@@ -210,7 +210,7 @@ Arc Pro B60 at 165 W unless the row says otherwise.
 | the short convolutions | 0260-0262, 0282, 0283, 0288, 0293-0296 | `tail` since 0288; C3 and C4 opt-in | [inkling2-conv-chain](inkling2-conv-chain.md) | there |
 | the verify's routed experts once per row group | 0251-0256 | opt-in | [grouped-expert-verify](grouped-expert-verify.md) | there |
 | the device trace and its fusion catalogue | 0276-0279, 0289-0292 | opt-in | [fusionator-trace](fusionator-trace.md) | there |
-| the window-sized SWA cache with checkpoint resume | 0153; `src/core/swa_window.h` | on for Inkling since the defaults entry | KV at 131,072 cells, f16, 24,576 -> 4,336 MiB (CPU); a full Inkling window checkpoint 163.7 MiB at f16; 1.8.1, q8_0 KV, 49,152 cells: VRAM 21,334 -> 17,382 MiB, decode after a 15,790-token prompt 20.6 -> 30.5 t/s, needles at 120k and 250k at 262,144 cells | a default for any other model (Dory and Gemma have no card row with the flag) |
+| the window-sized SWA cache with checkpoint resume | 0153; `src/core/swa_window.h` | on for Inkling since the defaults entry | [swa-window-cache](swa-window-cache.md) | there |
 | the spill guard and the admission tiers | 0160, 0173 | on | [admission-tiers](admission-tiers.md); Inkling is "optimized for" | there |
 
 Measured and not taken (`measured-here`, CPU, 2026-11-22): a loop self-draft (one pass: same top 70.4 %, two
@@ -318,5 +318,5 @@ All `measured-here`; the Arc Pro B60 at 165 W.
   [grouped-expert-verify](grouped-expert-verify.md), [fusionator-trace](fusionator-trace.md),
   [inkling2-fusion-plan](inkling2-fusion-plan.md), [inkling2-fa-bias-design](inkling2-fa-bias-design.md),
   [int8-dpas-prompt-experts](int8-dpas-prompt-experts.md), [kv-checkpoint-restore](kv-checkpoint-restore.md),
-  [clean-turns](clean-turns.md), [admission-tiers](admission-tiers.md); the survey
+  [clean-turns](clean-turns.md), [admission-tiers](admission-tiers.md), [swa-window-cache](swa-window-cache.md); the survey
   [research-exl3-dspark-inkling](research-exl3-dspark-inkling.md).
