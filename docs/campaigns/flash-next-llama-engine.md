@@ -1,8 +1,8 @@
 # flash-next-llama-engine — Qwen3.8-Flash-Next served by the libllama engine on one Arc card + RAM
 
-**Open.** Served on the Arc Pro B70 alone at its full 262,144-token context, the experts the card does not hold in a
+**Open.** Served on the Arc Pro B70 at its full 262,144-token context, the experts the card does not hold in a
 host-RAM bank: decode 53.8 / 34.9 / 24.6 / 15.9 t/s at 4k / 65k / 131k / 261k tokens, the needle found at 104k
-(README). Every release gate since 1.8.0 runs it there, one or two runs an arm. Open: a KL row, a prompt row and
+(README). The 1.8.0, 1.8.1 and 1.8.4 release gates run it there (12 answers an arm, three greedy answers, one pair). Open: a KL row, a prompt row and
 speed rows with a spread on the B70.
 
 ## Charter
@@ -13,7 +13,8 @@ in host RAM, with the mechanisms of the roadmap's P1-P6 rebuilt in this engine. 
 start (52 GiB of experts in IQ3_XXS / IQ4_NL / IQ4_XS / Q8_0) and is ISTA-DASLab's GSQ-RCO IQ3_S since 2026-10-20
 (46.84 GiB of experts, stage 11), with IQ3_XXS and IQ2_XS as the faster options (README, llm.txt). The card was the
 Arc Pro B60 through the 1.7.0 release gate (2026-11-18; stages 1-11 below are its record) and is the Arc Pro B70
-from the 1.8.0 gate (2026-11-22) on, Flash-Next alone on it (README; CHANGELOG 1.7.0, 1.8.0).
+from the 1.8.0 gate (2026-11-22) on, serving Flash-Next while the B60 serves the 27B and Inkling (README;
+CHANGELOG 1.7.0, 1.8.0).
 
 Stage 1: whole layers' experts on the card as far as they fit, the rest
 computed by llama.cpp's CPU backend from RAM; the IQ types' matrix kernels
@@ -33,13 +34,13 @@ link, the doorbell), replacing the per-layer split.
   - the miss split: `src/core/expert_source.cpp:4934-4960` (`expert_pool_dispatch_multi`): the resident experts and
     the last `pcie_num`/256 of the missed ones go to the GPU, the rest to the CPU, the GPU's share published first;
   - the doorbell: `src/core/layer.cpp:424-439`, `src/kernels/cuda/elementwise.cu:186-226`, `:311`.
-- Strata on the Arc Pro B70 (`docs/INTEL.md:188-219`, `paper`): Flash-Next IQ3_S with about 11.5k of its 24,576
+- Strata on the Arc Pro B70 (`docs/INTEL.md:188-223`, `paper`): Flash-Next IQ3_S with about 11.5k of its 24,576
   experts in VRAM and the rest in a pinned host mirror the card reads over PCIe, INT8 KV, `--spec 4 --spec-min-p 0.5
   --mtp`, greedy: a 4,095-token prompt at 980-1,002 tok/s (`--prefill 4096`), 8,169 tokens at 1,117 tok/s
   (`--prefill 8192`, cache slots lent to the prompt), decode 30.5 tok/s on a 200-token story (66 % of drafts
   accepted) and 40.8 on a code answer (90 %); its fused int8 expert prompt path +21 % / +12 % at 1,024 / 4,095
   tokens against its FP16 chain; `--spec 6` against `--spec 4` +6.5 % on code and -1.5 % on prose, so 4 stays its
-  default (`:216-217`).
+  default (`:222-223`).
 - Infernix (`~/src/Infernix-ref`, read at `fd2aa93c`, `code`; `research-infernix.md` has the source map): one global
   LFRU pool of expert frames with budgeted admission, no credit for rejected drafts, and a GPU-planned CPU miss
   service; arcint's measured pricing of both (0055, 0056) is below and in `research-infernix.md`.
@@ -74,9 +75,9 @@ patches 0076/0077, `measured-here` 2026-10-02) decodes 12.7 t/s after the
 
 ### The served layout
 
-Flash-Next alone on the Arc Pro B70 (32,656 MiB by the xe driver's figure, CHANGELOG 1.8.1) at 262,144 tokens,
-the GSQ-RCO IQ3_S file, MTP 3 (the 1.8.0 gate's row), the expert cache's slots on the card and the other experts in
-a pinned host bank (README, llm.txt). `measured-here` (README): decode 53.8 / 34.9 / 24.6 / 15.9 t/s at 4k / 65k /
+Flash-Next on the Arc Pro B70 (32,656 MiB by the xe driver's figure, CHANGELOG 1.8.1) at 262,144 tokens, the
+GSQ-RCO IQ3_S file, MTP 3 (the 1.8.0 gate's row), the expert cache's slots on the card and the other experts in
+host RAM (README); the B60 serves the 27B and Inkling, so Flash-Next has the B70 to itself (`inferred`). `measured-here` (README): decode 53.8 / 34.9 / 24.6 / 15.9 t/s at 4k / 65k /
 131k / 261k tokens, the needle found at 104k; the README states no date, power cap, KV precision or slot budget for
 these, so the cap is not recorded. Since 1.8.0 a start loads on the card `--device` names; before it, two
 Battlemage cards on one OpenCL platform got the model spread over both, and Flash-Next's own unit arguments now
@@ -89,7 +90,7 @@ All `measured-here`, from the CHANGELOG entry of each release, at the served fla
 | release | power | arms | figure |
 |---|---|---|---|
 | 1.8.0 (2026-11-22) | 220 W | 1.7.0 against the release candidate, 12 answers an arm, IQ3_S, MTP 3 | decode 42.50 against 42.95 / 43.56 t/s, identical texts, draft acceptance 73.0 % in every run; the downgrade keys the accepted ones |
-| 1.8.1 (2026-11-25) | 220 W | 1.8.0 against the release binary, three greedy answers of 110, 267 and 600 tokens, one run an arm | the texts identical; decode 37.6 / 42.5 / 52.1 against 39.7 / 44.6 / 53.1 t/s |
+| 1.8.1 (2026-11-25) | 220 W | 1.8.0 against the release binary, three greedy answers of 110, 267 and 600 tokens | the texts identical; decode 37.6 / 42.5 / 52.1 against 39.7 / 44.6 / 53.1 t/s |
 | 1.8.4 (2026-11-29) | uncapped (the default limit, 275 W on the Arc Pro B70) | the release candidate against 1.8.3, one pair at depth 0 | 41.70 against 41.21 t/s (+1.19 %, no standard error); the capital right; 0 new DOWNGRADE keys |
 | toward 1.8.5 | uncapped (275 W) | `GGML_OPENCL_FUSE_CONV_ADD` unset (`tail`) against `0`, one start an arm, a cold driver cache | the program phase 19.85 against 19.65 s; 42 MiB less memory after load; no line for the fusion |
 
@@ -122,20 +123,20 @@ All `measured-here`, from the CHANGELOG entry of each release, at the served fla
 
 - **The answer-level bar on the B70.** The served KL on record is the B60's (IQ3_S 0.127 against Q8_0, top-1
   92.1 %, stage 11, 1.2.1); no B70 row exists. A KL row against the CPU reference at the served flags, power named.
-- **Speed with a spread on the B70.** The rows above are one run or one pair an arm, and the README's depth row
-  names no conditions. Three or more pairs at 4k / 65k / 131k / 261k with the standard error, power, KV precision and
+- **Speed with a spread on the B70.** The rows above carry no standard error: 1.8.0 one old run against two new of
+  12 answers each, 1.8.1 three greedy answers, 1.8.4 one pair; the README's depth row names no conditions. Three or more pairs at 4k / 65k / 131k / 261k with the standard error, power, KV precision and
   slot budget named.
 - **The prompt on the B70.** development's docs carry no Flash-Next prefill figure on the B70. Strata's B70 rows
   (Reference, `paper`): 980-1,002 tok/s at 4,095 tokens, 1,117 at 8,169 with lent slots. The same-window row at those
   prompt lengths is owed; the lent-slot mechanism is [prefill-slot-loan](prefill-slot-loan.md)'s, the int8 prompt
   tile [int8-dpas-prompt-experts](int8-dpas-prompt-experts.md)'s.
-- **Strata's draft length on the B70** (`--spec 4 --spec-min-p 0.5`, `docs/INTEL.md:208-217`): the reference's
+- **Strata's draft length on the B70** (`--spec 4 --spec-min-p 0.5`, `docs/INTEL.md:208-210`, `:222-223`): the reference's
   setting, not measured here on the B70 against the served MTP 3; an operator question. Unpriced: the reference
   compares 4 with 6 only.
 - **The layer-ahead prefetch**: [expert-foresight](expert-foresight.md)'s.
-- **The record.** development's README model table, DESIGN.md §2's model table and `docs/llama-engine.md`'s
-  "Flash-Next" section still place Flash-Next on the Arc Pro B60 (the README table and DESIGN at 131,072 tokens,
-  DESIGN with IQ3_XXS as the served file), against the README's opening paragraph and llm.txt.
+- **The record.** development's README model table, DESIGN.md §2, llm.txt (its Production line and Current
+  numbers) and `docs/llama-engine.md`'s "Flash-Next" section still place Flash-Next on the Arc Pro B60 (at 131,072
+  tokens, DESIGN and llm.txt with IQ3_XXS as the served file), against the README's opening paragraph.
 
 ### Stage 1 — whole expert layers on the card (2026-10-03, the B60)
 
