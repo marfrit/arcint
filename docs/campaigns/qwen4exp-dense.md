@@ -83,6 +83,8 @@ Evidence (`measured-here`, the patch README's 0161-0165 sections and the 1.8.1 C
   `full_attention_interval` fails to load; 1.8.0 assumed an interval of 4 (`code`, 0161).
 - **vLLM's model file at source**: the rule is cited from the patch README; reading it (and its handling of a dense
   MTP block) is owed before the real checkpoint's conversion.
+- **Qwen4-35B-A3B is a different campaign.** The release is MoE (256 experts), not the dense path:
+  [qwen4-35b-a3b](qwen4-35b-a3b.md).
 
 ## Where it lives
 
@@ -94,4 +96,5 @@ Evidence (`measured-here`, the patch README's 0161-0165 sections and the 1.8.1 C
   `tools/qwen4-dense-fixture-check.sh`, `tools/qwen4-dense-fixture-compare.py`, `tools/qwen4-v-reorder-check.py`,
   `tools/qwen4exp-moe-frozen-check.sh`.
 - arcint: `src/core/admission.cpp` (`is_qwen4exp_flash`, `admit_model`).
-- Related: [flash-next-llama-engine](flash-next-llama-engine.md), [admission-tiers](admission-tiers.md).
+- Related: [flash-next-llama-engine](flash-next-llama-engine.md), [admission-tiers](admission-tiers.md),
+  [qwen4-35b-a3b](qwen4-35b-a3b.md).
