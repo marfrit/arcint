@@ -33,11 +33,16 @@ silently absent is a model that silently differs.
 Metadata (every value read from the sidecar, never from a code default,
 operator decision 1): `general.architecture` = qwen4exp_loop and the typed keys
 
-    <arch>.loop.{start,end,count,max_passes,entry_rank,mixer_rank,lora_rank,
+    <arch>.loop.{start,end,count,max_passes,entry_rank,gate_rank,mixer_rank,lora_rank,
                  lora_alpha,coda_lora_layers,cd_omega,cd_ref,hc_count}
 
 in the style of the existing loop keys (`%s.loop.start` and friends, patch
-0137). `<arch>.loop.{s_hat_mode,mixer_source,loop_cd_rms_mode,
+0137). `gate_rank` is that patch's `LLM_KV_LOOP_GATE_RANK`, the key FX-graph's
+loop loader reads for the workspace-entry projection; it carries the sidecar's
+`entry_rank` (128 for the v3 artifact) while `entry_rank`, `mixer_rank`,
+`lora_rank` and `lora_alpha` keep their own values. A file without `gate_rank`
+is refused at load, so the key is written even though it duplicates a name.
+`<arch>.loop.{s_hat_mode,mixer_source,loop_cd_rms_mode,
 loop_cd_rms_match,max_trained_passes}` are written only with --with-mode-keys,
 for the case FX-core's loader reads them; a knob neither sidecar states is an
 error, not a default.
@@ -485,6 +490,11 @@ LOOP_KEYS = [
     ("count", ("num_passes", "n_passes"), "u32"),
     ("max_passes", ("max_passes", "T_max"), "u32"),
     ("entry_rank", ("entry_rank",), "u32"),
+    # The loop loader reads the projection rank as patch 0137's
+    # LLM_KV_LOOP_GATE_RANK (`<arch>.loop.gate_rank`); for this adapter that is the
+    # workspace entry's rank. The typed key stays, and mixer_rank/lora_rank keep
+    # their own values: one sidecar knob, two names for it, no collapsing.
+    ("gate_rank", ("entry_rank",), "u32"),
     ("mixer_rank", ("mixer_rank",), "u32"),
     ("lora_rank", ("lora_rank", "gate_lora_rank"), "u32"),
     ("lora_alpha", ("lora_alpha",), "f32"),
@@ -740,6 +750,8 @@ def verify(adapter, sidecar_path, out, mode_sidecar=None, quiet=False):
     written = [k for k, _t, _r in g.kv if k.startswith(ARCH + ".loop.")]
     extra_keys = sorted(set(written) - set(ARCH + ".loop." + s for s, _n, _k in LOOP_KEYS))
 
+    ranks = {s: g.value(ARCH + ".loop." + s) for s in
+             ("gate_rank", "entry_rank", "mixer_rank", "lora_rank", "lora_alpha")}
     rep = {"adapter_tensors": ad_n, "adapter_params": ad_p,
            "sidecar_tensors": want_n, "sidecar_params": want_p,
            "dropped_tensors": len(dropped), "dropped_params": drop_params,
@@ -747,7 +759,7 @@ def verify(adapter, sidecar_path, out, mode_sidecar=None, quiet=False):
            "file_tensors": len(g.names), "file_params": g.params(),
            "file_loop_tensors": file_loop, "file_loop_params": file_loop_params,
            "groups": groups, "metadata_ok": meta_ok, "extra_keys": extra_keys,
-           "path": out}
+           "ranks": ranks, "path": out}
     if not quiet:
         print(rep)
     return rep
@@ -769,6 +781,13 @@ def print_report(rep, out):
     print("file     %s: %d tensors (%d of them loop), %s params"
           % (out, rep["file_tensors"], rep["file_loop_tensors"], f(rep["file_params"])))
     print("metadata general.architecture = %s, %d loop keys OK" % (ARCH, len(LOOP_KEYS)))
+    r = rep["ranks"]
+    print("ranks    gate_rank %s = entry_rank %s, mixer_rank %s, lora_rank %s, lora_alpha %s"
+          % (r["gate_rank"], r["entry_rank"], r["mixer_rank"], r["lora_rank"], r["lora_alpha"]))
+    if r["entry_rank"] != r["mixer_rank"]:
+        print("         note: %s.loop.gate_rank is one key for both projections, so a loader "
+              "that\n         sizes the mixer by gate_rank needs %s.loop.mixer_rank as well "
+              "(here %d != %d)" % (ARCH, ARCH, r["mixer_rank"], r["entry_rank"]))
     if rep["extra_keys"]:
         print("         written beyond the fixed keys: %s" % ", ".join(rep["extra_keys"]))
     print("CHECK OK")
@@ -817,12 +836,13 @@ def main(argv=None):
         print("%s: %d loop tensors, %s params, F32" % (a.out, len(built["placed"]), f"{keep:,}"))
         print("        dropped %d tensors / %s params (%s)" % (len(built["dropped"]), f"{drop:,}",
                                                               ", ".join(DROP_PREFIXES)))
-        print("        window blk.%d..blk.%d, coda blk.%d..blk.%d, %d passes (max %d), "
-              "ranks entry/mixer/lora %d/%d/%d, alpha %g"
+        print("        window blk.%d..blk.%d, coda blk.%d..blk.%d, %d passes (max %d)"
               % (cfg["start"][1], cfg["end"][1] - 1, cfg["end"][1],
                  cfg["end"][1] + cfg["coda_lora_layers"][1] - 1, cfg["count"][1],
-                 cfg["max_passes"][1], cfg["entry_rank"][1], cfg["mixer_rank"][1],
-             cfg["lora_rank"][1], cfg["lora_alpha"][1]))
+                 cfg["max_passes"][1]))
+        print("        ranks gate=%d entry=%d mixer=%d lora=%d, alpha %g"
+              % (cfg["gate_rank"][1], cfg["entry_rank"][1], cfg["mixer_rank"][1],
+                 cfg["lora_rank"][1], cfg["lora_alpha"][1]))
         print("        cd_ref %s (from %s), cd_omega %g, hc_count %d, coda_lora_layers %d"
               % (cfg["cd_ref"][1], cfg["cd_ref"][2], cfg["cd_omega"][1], cfg["hc_count"][1],
                  cfg["coda_lora_layers"][1]))

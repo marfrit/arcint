@@ -28,10 +28,13 @@ What is asserted, and the mutation that turns each case red:
  4. `dflash_bridges.*` is dropped (operator decision 5) and nothing else is.
     Mutation: the drop prefix removed -> 863 tensors exported, the loader
     meets names it has no slot for.
- 5. The metadata: 12 typed keys with the sidecar's values, read back with our
-    own reader; `general.architecture` is `qwen4exp_loop`; the mode keys are
-    absent unless asked for, and when asked for they come from the sidecar.
-    Mutation: `lora_alpha` written as a uint32 -> the loader reads 0.
+ 5. The metadata: 13 typed keys with the sidecar's values, read back with our
+    own reader; `general.architecture` is `qwen4exp_loop`; `gate_rank` (patch
+    0137's key, the one FX-graph's loader reads) carries the entry rank while
+    `entry_rank`, `mixer_rank` and `lora_rank` keep their own values; the mode
+    keys are absent unless asked for, and when asked for they come from the
+    sidecar. Mutation: `lora_alpha` written as a uint32 -> the loader reads 0;
+    `gate_rank` dropped -> every converted file is refused at load (defect D1).
  6. Every knob comes from the sidecar, never from a default: a sidecar with
     different numbers moves the metadata and the mapping; a sidecar that
     lacks a knob fails, and a `loop_cd_ref` neither sidecar states fails.
@@ -50,7 +53,9 @@ What is asserted, and the mutation that turns each case red:
 10. A tensor of a dtype the loader has no table for (BF16) is refused.
     Mutation: pass-through of any dtype -> an F32 graph reads BF16 bytes.
 """
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import struct
@@ -386,7 +391,8 @@ class TestRoundTrip(Temp):
 
 class TestMetadata(Temp):
     def test_arch_and_typed_keys(self):
-        """(5) 12 keys, typed, with the sidecar's values; read back with our own reader."""
+        """(5) 13 keys, typed, with the sidecar's values; read back with our own reader.
+        `gate_rank` is patch 0137's name for the entry projection's rank (defect D1)."""
         out, _sp = self.convert()
         g = lag.Gguf(out)
         self.assertEqual(g.text("general.architecture"), "qwen4exp_loop")
@@ -395,6 +401,7 @@ class TestMetadata(Temp):
                 "qwen4exp_loop.loop.count": (lag.T_U32, 2),
                 "qwen4exp_loop.loop.max_passes": (lag.T_U32, 8),
                 "qwen4exp_loop.loop.entry_rank": (lag.T_U32, 128),
+                "qwen4exp_loop.loop.gate_rank": (lag.T_U32, 128),   # = entry_rank (D1)
                 "qwen4exp_loop.loop.mixer_rank": (lag.T_U32, 128),
                 "qwen4exp_loop.loop.lora_rank": (lag.T_U32, 16),
                 "qwen4exp_loop.loop.lora_alpha": (lag.T_F32, 32.0),
@@ -410,6 +417,36 @@ class TestMetadata(Temp):
                 self.assertEqual(g.text(k), val, k)
             else:
                 self.assertAlmostEqual(g.scalar(k), val, places=6, msg=k)
+        self.assertEqual(g.scalar("qwen4exp_loop.loop.gate_rank"),
+                         g.scalar("qwen4exp_loop.loop.entry_rank"))
+
+    def test_gate_rank_is_the_entry_rank_and_the_ranks_stay_distinct(self):
+        """(5, D1) the file carries gate_rank = entry_rank while entry, mixer and lora
+        keep their own values: three numbers written, none collapsed into one."""
+        side = json.loads(json.dumps(SIDECAR))
+        side["loop_config"].update({"entry_rank": 64, "mixer_rank": 128, "lora_rank": 32})
+        # the entry projection is the tensor whose shape follows entry_rank
+        shapes = {"workspace_entry.entry_a": (64, 2 * HC_HIDDEN),
+                  "workspace_entry.entry_b": (HC_HIDDEN, 64)}
+        out, _sp = self.convert(sidecar=side, shapes=shapes, set_counts=True)
+        g = lag.Gguf(out)
+        self.assertEqual(g.scalar("qwen4exp_loop.loop.entry_rank"), 64)
+        self.assertEqual(g.scalar("qwen4exp_loop.loop.gate_rank"), 64)
+        self.assertEqual(g.scalar("qwen4exp_loop.loop.mixer_rank"), 128)
+        self.assertEqual(g.scalar("qwen4exp_loop.loop.lora_rank"), 32)
+        self.assertEqual(g.entry("qwen4exp_loop.loop.gate_rank")[0], lag.T_U32)
+        self.assertEqual(g.info("loop.workspace_entry.entry_a")[1], [2 * HC_HIDDEN, 64])
+        rep = lag.verify(self.a, self.s, out)          # the check mode passes on it too
+        self.assertEqual(rep["ranks"]["gate_rank"], rep["ranks"]["entry_rank"])
+        self.assertEqual(rep["ranks"]["mixer_rank"], 128)
+        self.assertEqual(rep["ranks"]["lora_rank"], 32)
+        self.assertEqual(rep["metadata_ok"], True)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            lag.print_report(rep, out)
+        text = buf.getvalue()
+        self.assertIn("gate_rank 64 = entry_rank 64, mixer_rank 128, lora_rank 32", text)
+        self.assertIn("mixer_rank as well", text)  # entry != mixer is said out loud
 
     def test_mode_keys_on_request(self):
         """(5) the optional keys only when asked for, and then from the sidecar."""
@@ -476,6 +513,26 @@ class TestCheck(Temp):
         self.assertEqual(rep["groups"], {"workspace_entry": 10, "loop_mixer": 144,
                                          "loop_lora.core": 560, "loop_lora.coda": 140})
         self.assertEqual(rep["metadata_ok"], True)
+        self.assertEqual(rep["ranks"], {"gate_rank": 128, "entry_rank": 128, "mixer_rank": 128,
+                                        "lora_rank": 16, "lora_alpha": 32.0})
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            lag.print_report(rep, out)
+        text = buf.getvalue()
+        self.assertIn("gate_rank 128 = entry_rank 128, mixer_rank 128, lora_rank 16", text)
+        self.assertNotIn("as well", text)          # the ranks agree, so no divergence note
+
+    def test_a_file_without_gate_rank_is_refused(self):
+        """(5, D1) a file written before gate_rank existed fails the check, so nobody
+        converts with the old tool and loads with the new loader."""
+        out, _sp = self.convert()
+        g = lag.Gguf(out)
+        kv = [list(e) for e in g.kv if e[0] != "qwen4exp_loop.loop.gate_rank"]
+        self.assertEqual(len(kv), len(g.kv) - 1)
+        bad = self.p("no_gate.gguf")
+        lag.write_gguf(bad, kv, [g.tensor(n) for n in g.names])
+        with self.assertRaisesRegex(lag.SpecError, "qwen4exp_loop.loop.gate_rank is absent"):
+            lag.verify([self.a], self.s, bad)
 
     def test_sidecar_disagreeing_with_the_header_fails(self):
         """(7, 8) a count the file does not carry is a loud failure."""
