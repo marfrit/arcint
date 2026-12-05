@@ -683,6 +683,17 @@ if(ARCINT_TESTS)
                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_qwen4_conv_metadata.py")
   set_tests_properties(qwen4-conv-metadata PROPERTIES LABELS unit)
 
+  # tools/loop_adapter_gguf.py: the v3 loop adapter's tensor names -> the
+  # qwen4exp_loop GGUF's, the loop geometry as typed metadata, the counts re-read
+  # from the written file. Synthetic tensors built to the shipped adapter's tensor
+  # table, so no artifact is read and no device is used; device-free.
+  # Set LOOP_ADAPTER_REF_HEADER to a ckpt_final.safetensors header dump and the first case
+  # also compares the fabricated table against it cell for cell (it skips without it).
+  add_test(NAME loop-adapter-gguf
+           COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_loop_adapter_gguf.py")
+  set_tests_properties(loop-adapter-gguf PROPERTIES LABELS unit)
+
   # tools/llama_scoreboard.py: what makes a row of the community GPU tables comparable.
   add_test(NAME llama-scoreboard
            COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
