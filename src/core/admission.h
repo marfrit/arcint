@@ -33,6 +33,11 @@ enum class AdmittedModel {
     Qwen35,
     Qwen35Moe,
     Qwen4Exp,
+    // No entry for the looped editions of these families: an architecture is an identity, not a variant.
+    // 'qwen35_loop' (the 27B's loop series 0305-0314) is admitted AS Qwen35 — same family, same dialect,
+    // same tier, see admit_model; 'inkling2_loop' and 'dory' are looped models with identities of their
+    // own because their families are different models. 'qwen4exp_loop' is not admitted (its package owns
+    // that decision).
     Qwen2Vl,
     MistralSmall24B,  // 'llama', 40 x 5120, 32/8 heads
     Llama2_7B,        // 'llama', 32 x 4096, 32/32 heads

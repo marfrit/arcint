@@ -125,6 +125,64 @@ TEST(admission_a_near_miss_keeps_the_family_and_is_runs_not_refused) {
     CHECK(a("inkling2", inkling2_mini()).tier == AdmissionTier::Runs);   // the loop-less arch
 }
 
+// The looped edition of the 27B dense agent (`qwen35_loop`, the loop series 0305-0314): the same
+// family, the same widths, the same chat dialect, and the same tier as the plain file when the
+// geometry matches (operator 06.12.2026: admit it under the same tier). Before this, the arch string
+// was not in the table at all, so a looped file took AdmittedModel::None and the NEUTRAL dialect:
+// the model family's tool calls parsed as plain text on a served looped file.
+//
+// The layer count of a looped file is its CACHE-SLOT space, not an executed count: the shipped file
+// has 36 physical blocks (16 base + 4 core + 16 coda) and reserves 8 passes, so it reports
+// 36 + 7 x 4 = 64 rows (`code`: 0306's loader, n_slot = n_phys + (reserved - 1) * n_core). Lowering
+// the reserve with the engine's own knob is a memory decision, not a different model: every row
+// count of the same artifact's slot space keeps the identity AND the tier.
+TEST(admission_the_looped_27b_is_the_27b_agent) {
+    const ModelGeometry looped_full_reserve = qwen35_agent();   // 64 rows: the shipped reserve
+    CHECK(a("qwen35_loop", looped_full_reserve).model == AdmittedModel::Qwen35);
+    CHECK(a("qwen35_loop", looped_full_reserve).tier == AdmissionTier::Optimized);
+    // the same artifact with a smaller reserve: 48 rows (4 passes), 40 (2), 36 (1) — memory, not identity
+    for (int rows : {48, 40, 36}) {
+        ModelGeometry g = looped_full_reserve;
+        g.n_layer = rows;
+        CHECK(a("qwen35_loop", g).model == AdmittedModel::Qwen35);
+        CHECK(a("qwen35_loop", g).tier == AdmissionTier::Optimized);
+    }
+    // and it speaks the family's dialect, not the neutral one: that is what the item is for
+    CHECK(dialect_of(a("qwen35_loop", looped_full_reserve).model) == ChatDialect::Qwen);
+    CHECK(!dialect_of(a("qwen35_loop", looped_full_reserve).model).neutral());
+}
+
+TEST(admission_a_looped_file_of_another_size_keeps_no_promise) {
+    for (int field = 0; field < 5; ++field) {
+        ModelGeometry g = qwen35_agent();
+        switch (field) {
+            case 0: g.n_embd = 2560; break;      // a looped Flash-Next-sized file
+            case 1: g.n_head = 16; break;
+            case 2: g.n_head_kv = 2; break;
+            case 3: g.head_dim = 128; break;
+            default: g.n_vocab = 152064; break;
+        }
+        const Admission d = a("qwen35_loop", g);
+        CHECK(d.model == AdmittedModel::Qwen35);   // the family is named by the arch
+        CHECK(d.tier == AdmissionTier::Runs);       // but it is not the measured size
+    }
+    // more rows than the family's slot space can hold is not this artifact
+    ModelGeometry wide = qwen35_agent();
+    wide.n_layer = 92;
+    CHECK(a("qwen35_loop", wide).tier == AdmissionTier::Runs);
+    // a looped file with no rows named is not a geometry match either
+    ModelGeometry blank = qwen35_agent();
+    blank.n_layer = 0;
+    CHECK(a("qwen35_loop", blank).tier == AdmissionTier::Runs);
+}
+
+TEST(admission_the_looped_editions_of_other_families_are_not_touched_here) {
+    // the looped Flash-Next file is the sibling package's arch (its loader is 0300-0304, its
+    // admission is not this item): it stays without an identity until that package says otherwise
+    CHECK(a("qwen4exp_loop", qwen4exp_flash()).model == AdmittedModel::None);
+    CHECK(a("qwen4exp_loop", qwen4exp_flash()).tier == AdmissionTier::Runs);
+}
+
 TEST(admission_any_unknown_architecture_is_runs) {
     const ModelGeometry none{};
     for (const char* arch : {"mamba", "qwen3", "gemma3", "granitehybrid", "granitemoe", "whisper"}) {

@@ -59,6 +59,21 @@ bool is_qwen35_agent(std::string_view arch, const ModelGeometry& g) {
            g.head_dim == 256 && g.n_vocab == 248320;   // Qwen3.8-27B, the dense agent
 }
 
+// The looped edition of that same agent (`qwen35_loop`: Qwen3.8-27B-Loop, the loop series 0305-0314) —
+// the same weights read by the same trunk, the same widths, the same dialect, admitted under the same
+// tier (operator 06.12.2026). Its layer count is a CACHE-SLOT space, not an executed count: 36 physical
+// blocks (16 base + 4 core + 16 coda) and a reserve of 8 passes give 36 + 7 x 4 = 64 rows, and the
+// reserve is a memory knob the operator may lower (`code`: 0306's loader, n_slot = n_phys +
+// (reserved - 1) * n_core). So the count cannot be an equality here the way it is for the plain file:
+// every row count the family's own slot space can hold keeps the size's tier, and a lower reserve must
+// not silently move the file to the neutral dialect. What makes the file the measured artifact is the
+// arch name — which only a GGUF with a valid loop schema gets, the loader refusing one without it —
+// plus the widths and the vocabulary of is_qwen35_agent.
+bool is_qwen35_loop_agent(std::string_view arch, const ModelGeometry& g) {
+    return arch == "qwen35_loop" && g.n_layer > 0 && g.n_layer <= 64 && g.n_embd == 5120 && g.n_head == 24 &&
+           g.n_head_kv == 4 && g.head_dim == 256 && g.n_vocab == 248320;
+}
+
 bool is_qwen35moe_coder(std::string_view arch, const ModelGeometry& g) {
     return arch == "qwen35moe" && g.n_layer == 40 && g.n_embd == 2048 && g.n_head == 16 && g.n_head_kv == 2 &&
            g.head_dim == 256 && g.n_vocab == 248320;   // Qwen3.6-27B-A3B, the coder. llama_model_n_layer is
@@ -89,6 +104,11 @@ Admission admit_model(std::string_view arch, const ModelGeometry& g, bool tts) {
     if (tts && arch == "qwen3tts") return {AdmittedModel::Qwen3Tts, AdmissionTier::Verified};
     if (arch == "qwen35")
         return {AdmittedModel::Qwen35, is_qwen35_agent(arch, g) ? AdmissionTier::Optimized : AdmissionTier::Runs};
+    // The looped edition of the measured agent is the same model family, so the same identity (and so the
+    // same chat dialect) and the same tier. At T = 1 it is the plain file's trunk bit for bit (0305, 0306);
+    // what a pass count above 1 is worth is the loop branch's acceptance measurement, not this table.
+    if (arch == "qwen35_loop")
+        return {AdmittedModel::Qwen35, is_qwen35_loop_agent(arch, g) ? AdmissionTier::Optimized : AdmissionTier::Runs};
     if (arch == "qwen35moe")
         return {AdmittedModel::Qwen35Moe, is_qwen35moe_coder(arch, g) ? AdmissionTier::Verified : AdmissionTier::Runs};
     if (arch == "qwen4exp")
