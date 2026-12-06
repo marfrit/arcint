@@ -16,7 +16,7 @@ Development and every published measurement ran on:
 ## Dependencies
 
 - C++20 compiler, CMake >= 3.20.
-- For a serving build: a llama.cpp tree at the pinned commit (`3e4dfa8`,
+- For a serving build: a llama.cpp tree at the pinned commit (`74e7f44`,
   `contrib/packaging/arcint/build-deb.sh` names it with the tarball's
   sha256) with `contrib/llama.cpp/patches/*.patch` applied in order, and the
   OpenCL headers and ICD loader. llama.cpp builds as a static subproject

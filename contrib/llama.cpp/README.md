@@ -14998,3 +14998,37 @@ and the whole FLASH_ATTN_EXT suite finishes: 3654/3654 passed, rc 0, no fault (t
 Since the re-export of the series in series order, the hunks of the prompt launch and the first two further sites are
 delivered in the text of 0296 (the last earlier patch touching ggml-opencl.cpp) and this patch carries the split kernel's
 paged/bias bits.
+
+## 0400-opencl-f16-mv-9-15-columns.patch
+
+A MUL_MAT of 9 to 15 columns with f16 or bf16 weights (bf16 is stored as f16 on the device) fell to the tiled
+generic GEMM and printed `DOWNGRADE ... cols=5-15 path=generic`; DSpark's injection product (k=2304) was one, once a
+prompt. **The change** (`code`): the few-column rule moves into `ggml-opencl-f16-nc.h` (`ggml_cl_f16_nc_plan`), and a
+9-15 column product runs the 8-column nc / ksplit kernel twice, columns 0-7 and then the rest; each column is
+bit-identical to an 8-column launch. A device-free test holds the rule (red hooks `GGML_CL_F16_NC_RED` 1-3), and
+`test-backend-ops` carries 108 eval and 30 perf cases (`-p f16nc`, card only).
+
+Card (`measured-here`, Arc Pro B70 uncapped, the default limit of 275 W): 108 of 108 right against the CPU with
+and without the patch (the tiled path was right, only slow); the red build `-DGGML_CL_F16_NC_RED=3` fails exactly
+the 84 cases at 9-15 columns and passes the 24 at 8 and 16. Median of three interleaved rounds, before -> after at
+9-15 columns: 2x to 25x faster on all six shapes (the 128-row index projection 296.5 -> 11.8 us at 12 columns, the
+4096 x 4096 square 641.5 -> 244.0 us, the 8192-row PLE key 360.0 -> 184.4 us); at 8 and 16 columns level (0.995 to
+1.022). At 15 columns the 8192-row shape takes 195 us against the 16-column tile's 185: two launches read the
+weight twice. The kernel-fault count did not move.
+
+## 0401-opencl-f32-mv-few-columns.patch
+
+An f32 weight of 257 to 1,024 rows times 9-15 columns fell to ggml's tiled GEMM and printed `DOWNGRADE type=f32
+cols=5-15 path=generic`: the Flash-Next MTP head's f32 router (2,560 -> 512), at prompt time (a cold prompt's tail
+piece, a short follow-up turn after a prefix-cache hit, or several lanes' pending rows in one decode). **The change**
+(`code`): the rule moves into `ggml-opencl-f32-nc.h` (`ggml_cl_f32_gemv_take`), and those products run on
+`kernel_gemv_f32_f32_mc`, the f32 GEMV the 2-8 column products use (an output a work-group), in one launch; weights
+and sums stay f32. A device-free test holds the rule (red hooks `GGML_CL_F32_NC_RED` 1-3); `test-backend-ops`
+carries 85 eval and 51 perf cases (`-p f32nc`, card only). The 256-row router (Qwen4-35B-A3B's) is not taken.
+
+Card (`measured-here`, Arc Pro B70 uncapped, 275 W): 85 of 85 right against the CPU with and without the patch; the
+red build `-DGGML_CL_F32_NC_RED=2` (fewer work-groups launched) fails exactly the 21 cases at 9-15 columns. Median of
+three interleaved rounds at 9-15 columns: the 512-row router 0.067 to 0.100 of before (10x to 15x), the 1,024-row
+shape 0.125 to 0.193 (5x to 8x); the 256-row router level (0.998 to 1.002); 1-8 and 16-17 columns level (0.977 to
+1.006). The router runs once a prompt, so the value is the removed DOWNGRADE key, not a decode speed; no t/s claim.
+The kernel-fault count did not move.

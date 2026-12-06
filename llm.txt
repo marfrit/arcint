@@ -15,7 +15,7 @@
 > (dense, the agent), Qwen3.6-27B-A3B-Coder (MoE, the coder) and
 > Qwen3.8-Flash-Next (512-expert MoE on one card plus host RAM), plus
 > Cydonia 24B (llama architecture) for writing. One engine: libllama
-> (llama.cpp at pinned commit 3e4dfa8) with ggml's OpenCL backend and
+> (llama.cpp at pinned commit 74e7f44) with ggml's OpenCL backend and
 > arcint's Intel kernel series (contrib/llama.cpp/patches: 0001-0096
 > folded into 12 files, then 0097-0131n; FOLDED.md resolves old numbers).
 > arcint owns the HTTP surface, chat templates, tool calls, the sampler,
@@ -51,7 +51,7 @@
   Inkling's sliding-window layers read stale K/V after a resume). New defaults: the spill guard (--llama-allow-spill),
   admission tiers, the request-field split (15 refused, 19 ignored with a warning), default-on OpenCL paths. New:
   --llama-swa-window; Inkling's prefill switches (I8_WIDE and CPY_TRANSPOSE opt-in; FA_PORT incl. q8_0 and DEPTH_MIX:
-  pp4096 816.6 -> 1,171.4 t/s at q8_0 KV on the B60 with FA_PORT + DEPTH_MIX). Defaults from 1.8.5 (development), with
+  pp4096 816.6 -> 1,171.4 t/s at q8_0 KV on the B60 with FA_PORT + DEPTH_MIX). Defaults from 1.9.0, with
   nothing set: Inkling 2 Mini runs FA_PORT, FA_PORT_SPLIT and DEPTH_MIX on, LOOP_CONTROL at f32 and the
   --llama-swa-window cache (--no-llama-swa-window keeps the full cache); every model on the OpenCL backend reads
   FUSE_CONV_ADD as `tail`; `0` or `off` turns a switch off; ggml tensors +64 bytes (0193).
@@ -360,14 +360,14 @@
   prompt products on the 2D-block GEMM, 1 fp16, 2 int8 (its KL price
   against 1 is in docs/switches.md). 2 is the Inkling unit's setting (the
   operator's decision after its agent check passed, 2026-11-29).
-- GGML_OPENCL_KQ_MM_ID_I8_2D=1 (development toward 1.8.5, opt-in, off by
+- GGML_OPENCL_KQ_MM_ID_I8_2D=1 (1.9.0, opt-in, off by
   default; patches 0264-0267): a prompt batch's MUL_MAT_ID over IQ4_NL or
   Q8_0 experts on Xe2 on the 2D-block int8 GEMM (2D block reads, no local
   memory). B60 uncapped (the default limit, 200 W), Inkling 2 Mini: KL against the CPU bases the same
   on and off (0.008307 nats at 2k, 0.015284 at 32k), prefill at 32k +4.6 %
   (1,048 -> 1,098 t/s, two pairs), decode level. A two-lane check is owed
   before a default.
-- GGML_OPENCL_FUSE_CONV_ADD (development toward 1.8.5; patches 0260-0262,
+- GGML_OPENCL_FUSE_CONV_ADD (1.9.0; patches 0260-0262,
   0282-0283, 0288): Inkling's short convolution without dynamic taps adds
   its residual in the conv kernel's store (one launch fewer a call), and
   with the tail the scale behind it and the stream's add too. Unset reads
@@ -543,7 +543,7 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build
 ctest --test-dir build --output-on-failure -L unit
 ./build/arcint --stub --port 8090 -v
 
-Serving build: -DARCINT_LLAMA=ON -DARCINT_LLAMA_DIR=<llama.cpp at 3e4dfa8
+Serving build: -DARCINT_LLAMA=ON -DARCINT_LLAMA_DIR=<llama.cpp at 74e7f44
 with contrib/llama.cpp/patches applied> -DGGML_OPENCL_USE_ADRENO_KERNELS=OFF;
 needs OpenCL headers and the ICD loader, and Intel's compute runtime to run.
 -DARCINT_WERROR=ON is warning-clean; ASan+UBSan clean on x86_64.
