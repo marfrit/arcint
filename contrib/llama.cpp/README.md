@@ -10,7 +10,7 @@ order `LC_ALL=C` sorts the names: `0129-` before `0129a-`, `0130b-` before
 `patches/*.patch` glob under en_US.UTF-8 puts `0129-` after `0129k-` and stops
 at `0129b` (GitHub issue #6):
 
-    git -C <llama.cpp> checkout 3e4dfa8
+    git -C <llama.cpp> checkout 74e7f44
     <arcint>/contrib/llama.cpp/apply-series.sh <llama.cpp>
 
 A patch that does not apply cleanly to the pin is a bug in this directory, not
