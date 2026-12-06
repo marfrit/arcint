@@ -694,6 +694,16 @@ if(ARCINT_TESTS)
                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_loop_adapter_gguf.py")
   set_tests_properties(loop-adapter-gguf PROPERTIES LABELS unit)
 
+  # tools/loop27b_adapter_gguf.py (the 27B loop adapter): the 27B loop
+  # adapter's ckpt_final.safetensors + ckpt_final.json -> the qwen35_loop GGUF the landed
+  # 0306 loader + 0314 LoopCD read, and with --base-gguf the served file. The fixtures are
+  # synthetic (the 27B naming of SPEC-looped-27b.md 8.1, 649 loop tensors of the real 682),
+  # so no artifact is read and no device is used; device-free.
+  add_test(NAME loop27b-adapter-gguf
+           COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_loop27b_adapter_gguf.py")
+  set_tests_properties(loop27b-adapter-gguf PROPERTIES LABELS unit)
+
   # tools/llama_scoreboard.py: what makes a row of the community GPU tables comparable.
   add_test(NAME llama-scoreboard
            COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
