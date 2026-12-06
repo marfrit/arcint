@@ -831,3 +831,15 @@ class TestSplitBase(Temp):
             lag.main(["--adapter", a, "--sidecar", s, "--out", self.p("x.gguf"),
                       "--base-gguf", shards[0], "--base-gguf", shards[1],
                       "--base-gguf", shards[2]])
+
+
+class TestGgmlTypes(Temp):
+    """The pin's quant types beyond 29: a trunk that uses them must convert, not refuse."""
+
+    def test_newer_quant_types_resolve(self):
+        # values a block / bytes a block, from the pin's ggml-common.h and type_traits
+        for ty, blck, size, name in ((39, 32, 17, "MXFP4"), (41, 128, 18, "Q1_0"),
+                                     (42, 64, 18, "Q2_0")):
+            self.assertEqual(lag.GGML[ty], (name, blck, size))
+            self.assertEqual(lag.nbytes((256, 256), ty),
+                             (256 * 256 // blck) * size)
