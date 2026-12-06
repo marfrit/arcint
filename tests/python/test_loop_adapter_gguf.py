@@ -649,3 +649,166 @@ class TestGuards(Temp):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def make_trunk(d, name="base", block_count=48, arch="qwen4exp"):
+    """A small trunk GGUF: 48 blk.* tensors plus an output tensor and a raw-array
+    metadata entry, the same shape the split has to re-deliver."""
+    kv = [["general.architecture", lag.T_STR, lag.enc("general.architecture", "str", arch)[1]],
+          ["qwen4exp.block_count", lag.T_U32, struct.pack("<I", block_count)],
+          ["qwen4exp.embedding_length", lag.T_U32, struct.pack("<I", HIDDEN)],
+          ["tokenizer.ggml.tokens", lag.T_ARR,
+           lag.enc("tokenizer.ggml.tokens", "str_arr", ["a", "b"])[1]]]
+    ts = []
+    for blk in range(block_count):
+        name_t = "blk.%d.attn_norm.weight" % blk
+        ts.append(lag.Tensor(name_t, [HIDDEN], lag.F32,
+                             lambda d=b"\x00" * (HIDDEN * 4): (d,)))
+    ts.append(lag.Tensor("output.weight", [HIDDEN, 8], lag.F32,
+                         lambda d=b"\x11" * (HIDDEN * 8 * 4): (d,)))
+    path = os.path.join(d, name + ".gguf")
+    lag.write_gguf(path, kv, ts, align=32)
+    return path, {t.name: t.data() for t in ts}, kv
+
+
+def write_split(trunk_path, prefix, count):
+    """Split a trunk GGUF into `count` shards (contiguous tensor ranges, the same
+    metadata in every shard, the split.* keys written per shard). Returns the paths."""
+    g = lag.Gguf(trunk_path)
+    names = list(g.names)
+    per = (len(names) + count - 1) // count
+    paths = []
+    for i in range(count):
+        piece = names[i * per:(i + 1) * per]
+        kv = [list(e) for e in g.kv if e[0] not in ("split.count", "split.no", "split.tensors.count")]
+        kv += [["split.no", lag.T_U16, struct.pack("<H", i)],
+               ["split.count", lag.T_U16, struct.pack("<H", count)],
+               ["split.tensors.count", lag.T_U32, struct.pack("<I", len(names))]]
+        ts = [g.tensor(n) for n in piece]
+        out = "%s-%05d-of-%05d.gguf" % (prefix, i + 1, count)
+        lag.write_gguf(out, kv, ts, align=g.alignment)
+        paths.append(out)
+    return paths
+
+
+class TestSplitBase(Temp):
+    def split_base(self, count=3, arch="qwen4exp"):
+        trunk, trunks, kv = make_trunk(self.d, arch=arch)
+        shards = write_split(trunk, self.p("base"), count)
+        return trunk, trunks, kv, shards
+
+    def convert_split(self, shards):
+        a, s, m, sp = self.make_adapter()
+        argv = ["--adapter", a, "--sidecar", s, "--out", self.p("loop.gguf")]
+        if m:
+            argv += ["--mode-sidecar", m]
+        for p in shards:
+            argv += ["--base-gguf", p]
+        rc = lag.main(argv)
+        self.assertEqual(rc, 0)
+        return self.p("loop.gguf"), sp
+
+    def test_split_converts_bit_identical_to_the_unsplit_trunk(self):
+        """(split) the 3-shard trunk and the unsplit trunk produce byte-identical files."""
+        trunk, trunks, kv, shards = self.split_base()
+        single = self.p("unsplit.gguf")
+        a, s, m, sp = self.make_adapter()
+        argv = ["--adapter", a, "--sidecar", s, "--out", single, "--base-gguf", trunk]
+        if m:
+            argv += ["--mode-sidecar", m]
+        self.assertEqual(lag.main(argv), 0)
+        out, _sp = self.convert_split(shards)
+        with open(single, "rb") as f:
+            want = f.read()
+        with open(out, "rb") as f:
+            got = f.read()
+        self.assertEqual(got, want)
+        g = lag.Gguf(out)
+        self.assertEqual(g.text("general.architecture"), "qwen4exp_loop")
+        for key in ("split.count", "split.no", "split.tensors.count"):
+            self.assertFalse(g.has(key), "%s must be removed" % key)
+        self.assertEqual(g.scalar("qwen4exp.block_count"), 48)
+
+    def test_discovery_through_the_split_name(self):
+        """(split) one split-named path is discovered through split.count."""
+        trunk, trunks, kv, shards = self.split_base()
+        out = self.p("loop.gguf")
+        a, s, m, sp = self.make_adapter()
+        argv = ["--adapter", a, "--sidecar", s, "--out", out,
+                "--base-gguf", shards[0]]
+        if m:
+            argv += ["--mode-sidecar", m]
+        self.assertEqual(lag.main(argv), 0)
+        g = lag.Gguf(out)
+        self.assertEqual([t for t in g.names if t.endswith(".attn_norm.weight")],
+                         ["blk.%d.attn_norm.weight" % b for b in range(48)])
+
+    def test_missing_shard_is_refused_by_name(self):
+        trunk, trunks, kv, shards = self.split_base()
+        os.remove(shards[2])
+        a, s, m, sp = self.make_adapter()
+        with self.assertRaisesRegex(lag.SpecError, shards[2]):
+            lag.main(["--adapter", a, "--sidecar", s, "--out", self.p("x.gguf"),
+                      "--base-gguf", shards[0]])
+
+    def test_duplicate_split_no_is_refused_by_name(self):
+        trunk, trunks, kv, shards = self.split_base()
+        g = lag.Gguf(shards[1])
+        kv2 = [e for e in g.kv if e[0] != "split.no"]
+        kv2.append(["split.no", lag.T_U16, struct.pack("<H", 0)])
+        lag.write_gguf(shards[1], kv2, [g.tensor(n) for n in g.names], align=g.alignment)
+        a, s, m, sp = self.make_adapter()
+        with self.assertRaisesRegex(lag.SpecError, "split.no"):
+            lag.main(["--adapter", a, "--sidecar", s, "--out", self.p("x.gguf"),
+                      "--base-gguf", shards[0], "--base-gguf", shards[1],
+                      "--base-gguf", shards[2]])
+
+    def test_architecture_differing_is_refused_by_name(self):
+        trunk, trunks, kv, shards = self.split_base()
+        g = lag.Gguf(shards[1])
+        kv2 = [e for e in g.kv if e[0] != "general.architecture"]
+        kv2.append(["general.architecture", lag.T_STR,
+                    lag.enc("general.architecture", "str", "qwen35moe")[1]])
+        lag.write_gguf(shards[1], kv2, [g.tensor(n) for n in g.names], align=g.alignment)
+        a, s, m, sp = self.make_adapter()
+        with self.assertRaisesRegex(lag.SpecError, shards[1]):
+            lag.main(["--adapter", a, "--sidecar", s, "--out", self.p("x.gguf"),
+                      "--base-gguf", shards[0], "--base-gguf", shards[1],
+                      "--base-gguf", shards[2]])
+
+    def test_count_disagreeing_with_the_paths_is_refused(self):
+        trunk, trunks, kv, shards = self.split_base()
+        a, s, m, sp = self.make_adapter()
+        with self.assertRaisesRegex(lag.SpecError, "split.count"):
+            lag.main(["--adapter", a, "--sidecar", s, "--out", self.p("x.gguf"),
+                      "--base-gguf", shards[0], "--base-gguf", shards[1]])
+
+    def test_tensor_in_two_shards_is_refused_by_name(self):
+        trunk, trunks, kv, shards = self.split_base()
+        # hand a second copy of a tensor into shard 2's metadata and payload
+        g2 = lag.Gguf(shards[2])
+        g0 = lag.Gguf(shards[0])
+        name = g0.names[0]
+        shard2_names = list(g2.names) + [name]
+        ts = [g2.tensor(n) for n in list(g2.names)] + [g0.tensor(name)]
+        kv2 = [list(e) for e in g2.kv]
+        kv2 = [e for e in kv2 if e[0] != "split.tensors.count"]
+        kv2.append(["split.tensors.count", lag.T_U32, struct.pack("<I", len(shard2_names))])
+        lag.write_gguf(shards[2], kv2, ts, align=g2.alignment)
+        a, s, m, sp = self.make_adapter()
+        with self.assertRaisesRegex(lag.SpecError, "two shards"):
+            lag.main(["--adapter", a, "--sidecar", s, "--out", self.p("x.gguf"),
+                      "--base-gguf", shards[0], "--base-gguf", shards[1],
+                      "--base-gguf", shards[2]])
+
+    def test_tensors_count_disagreeing_is_refused(self):
+        trunk, trunks, kv, shards = self.split_base()
+        g0 = lag.Gguf(shards[0])
+        kv2 = [list(e) for e in g0.kv if e[0] != "split.tensors.count"]
+        kv2.append(["split.tensors.count", lag.T_U32, struct.pack("<I", 1000)])
+        lag.write_gguf(shards[0], kv2, [g0.tensor(n) for n in g0.names], align=g0.alignment)
+        a, s, m, sp = self.make_adapter()
+        with self.assertRaisesRegex(lag.SpecError, "split.tensors.count"):
+            lag.main(["--adapter", a, "--sidecar", s, "--out", self.p("x.gguf"),
+                      "--base-gguf", shards[0], "--base-gguf", shards[1],
+                      "--base-gguf", shards[2]])

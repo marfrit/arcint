@@ -10,8 +10,8 @@ and writes one file. Standard library only: no torch, no safetensors package,
 no model library, and no numpy (the payloads pass through as bytes).
 
     tools/loop_adapter_gguf.py --adapter ckpt_final.safetensors --sidecar ckpt_final.json \
-        --out loop.gguf [--base-gguf base.gguf] [--mode-sidecar mlx.json] \
-        [--with-mode-keys] [--mirror-hparams] [--check | --verify-only]
+        --out loop.gguf [--base-gguf base.gguf | --base-gguf shard1.gguf --base-gguf shard2.gguf] \
+        [--mode-sidecar mlx.json] [--with-mode-keys] [--mirror-hparams] [--check | --verify-only]
 
 Naming contract (fixed with FX-core; `<sub>` is verbatim from the adapter key):
 
@@ -63,7 +63,13 @@ names (operator decision 8), and --check re-reads the produced file and prints
 the per-group counts against those numbers.
 
 With --base-gguf the loop tensors are appended to a copy of the trunk's GGUF:
-the trunk's tensors and every metadata entry are written back byte for byte
+the trunk's tensors and every metadata entry are written back byte for byte.
+The trunk may be a split GGUF (`split.count`/`split.no`/`split.tensors.count` metadata):
+repeat --base-gguf for its shards (the contract; explicit beats guessing file
+naming), or pass one split-named path and the siblings are discovered by the
+canonical `%s-%05d-of-%05d.gguf` suffix. The split keys are removed from the
+output; the whole tensor set must match split.tensors.count and no tensor may
+appear in two shards.
 (the tokenizer array included, which a numpy round trip would not survive),
 only `general.architecture` moves, and the loop keys are added. Without it the
 output is a standalone loop fragment: the loop tensors plus the loop metadata,
@@ -83,6 +89,7 @@ multi-GB trunk's quantized tensors verbatim.
 import argparse
 import json
 import os
+import re
 import struct
 import sys
 
@@ -293,6 +300,199 @@ class Gguf:
                 p *= d
             n += p
         return n
+
+
+SPLIT_KEYS = ("split.count", "split.no", "split.tensors.count")
+
+
+class SplitTrunk:
+    """A split trunk read as one GGUF: the shards' tensor payloads in shard order,
+    the metadata kept once (from the first shard) with the split keys removed.
+
+    Upstream gguf-split merges the same way (first shard's metadata, the other
+    shards' tensors in order); this is the port the tool needed. The shards may
+    be given explicitly (``--base-gguf`` repeated) or, for one path, discovered
+    by the ``split.no``/``split.count`` metadata and the canonical
+    ``%s-%05d-of-%05d.gguf`` naming. Discovery is convenience, never the
+    contract: the repeated flags make every shard explicit. A tensor that
+    appears in two shards, a ``split.no`` that does not form exactly
+    ``0..count-1``, a ``split.tensors.count`` that disagrees with the actual
+    tensors, or an architecture that differs between shards is a refusal,
+    naming the file.
+    """
+
+    def __init__(self, paths):
+        self.paths = list(paths)
+        self.shards = []
+        try:
+            for p in self.paths:
+                self.shards.append(Gguf(p))
+        except FileNotFoundError as e:
+            raise SpecError("%s: %s" % (e.filename, e.strerror))
+        self.path = ", ".join(self.paths)
+        nos, counts = [], set()
+        for p, g in zip(self.paths, self.shards):
+            if not g.has("split.no") or not g.has("split.count"):
+                raise SpecError("%s: not a split trunk (no split.no / split.count; pass the whole set as repeated --base-gguf or a split-named path)" % p)
+            counts.add(g.scalar("split.count"))
+            nos.append(g.scalar("split.no"))
+        if len(counts) != 1:
+            raise SpecError("split.count disagrees between shards: %s" % ", ".join(
+                "%s=%d" % (p, g.scalar("split.count")) for p, g in zip(self.paths, self.shards)))
+        count = counts.pop()
+        if count != len(self.paths):
+            raise SpecError("split.count %d in %s disagrees with the %d shards given"
+                            % (count, self.paths[0], len(self.paths)))
+        if sorted(nos) != list(range(count)):
+            dup = len(nos) != len(set(nos))
+            raise SpecError("split.no %s forms %s; it must be exactly 0..%d"
+                            % (", ".join("%s=%d" % (p, n) for p, n in zip(self.paths, nos)),
+                               "a duplicate" if dup else "a non-contiguous set",
+                               count - 1))
+        order = sorted(range(count), key=lambda i: self.shards[i].scalar("split.no"))
+        self.paths = [self.paths[i] for i in order]
+        self.shards = [self.shards[i] for i in order]
+        arch = self.shards[0].text("general.architecture")
+        for p, g in zip(self.paths, self.shards):
+            if g.text("general.architecture") != arch:
+                raise SpecError("%s: architecture %s differs from %s's %s"
+                                % (p, g.text("general.architecture"), self.paths[0], arch))
+        aligns = {g.alignment for g in self.shards}
+        if len(aligns) != 1:
+            raise SpecError("shards disagree on general.alignment: %s"
+                            % ", ".join("%s=%d" % (p, g.alignment) for p, g in zip(self.paths, self.shards)))
+        self.alignment = aligns.pop()
+        # merged metadata: the first shard's, with the split keys removed
+        self.kv = [[k, t, bytes(raw)] for k, t, raw in self.shards[0].kv
+                   if k not in SPLIT_KEYS]
+        # the tensor set, in shard order then the file's own order; one name once
+        self.infos = []
+        self._owner = {}
+        for shard_i, g in enumerate(self.shards):
+            for name, dims, ty, off in g.infos:
+                if name in self._owner:
+                    raise SpecError("%s: %s appears in two shards (also in %s)"
+                                    % (self.paths[shard_i], name, self.paths[self._owner[name]]))
+                self._owner[name] = shard_i
+                self.infos.append((name, dims, ty, off, shard_i))
+        if self.shards[0].has("split.tensors.count"):
+            want = self.shards[0].scalar("split.tensors.count")
+            if want != len(self.infos):
+                raise SpecError("%s: split.tensors.count says %d tensors, the set holds %d"
+                                % (self.paths[0], want, len(self.infos)))
+        else:
+            raise SpecError("%s: no split.tensors.count" % self.paths[0])
+        self.names = [i[0] for i in self.infos]
+
+    def has(self, key):
+        return any(e[0] == key for e in self.kv)
+
+    def entry(self, key):
+        for k, t, raw in self.kv:
+            if k == key:
+                return t, raw
+        raise SpecError("%s: no metadata key %s" % (self.path, key))
+
+    def scalar(self, key, default=None):
+        for k, t, raw in self.kv:
+            if k == key:
+                if t not in _FMT:
+                    raise SpecError("%s is not a numeric scalar (type %d)" % (key, t))
+                return struct.unpack(_FMT[t], raw)[0]
+        if default is None:
+            raise SpecError("%s: no metadata key %s" % (self.path, key))
+        return default
+
+    def text(self, key, default=None):
+        for k, t, raw in self.kv:
+            if k == key:
+                if t != T_STR:
+                    raise SpecError("%s is not a string (type %d)" % (key, t))
+                return raw[8:].decode("utf-8")
+        if default is None:
+            raise SpecError("%s: no metadata key %s" % (self.path, key))
+        return default
+
+    def bool_value(self, key):
+        for k, t, raw in self.kv:
+            if k == key:
+                if t != T_BOOL:
+                    raise SpecError("%s is not a bool (type %d)" % (key, t))
+                return bool(raw[0])
+        raise SpecError("%s: no metadata key %s" % (self.path, key))
+
+    def value(self, key):
+        t, raw = self.entry(key)
+        if t == T_STR:
+            return raw[8:].decode("utf-8")
+        if t == T_BOOL:
+            return bool(raw[0])
+        if t in _FMT:
+            return struct.unpack(_FMT[t], raw)[0]
+        raise SpecError("%s: not a scalar (type %d)" % (key, t))
+
+    def info(self, name):
+        for i in self.infos:
+            if i[0] == name:
+                return i[:4]
+        raise SpecError("%s: no tensor %s" % (self.path, name))
+
+    def tensor(self, name):
+        _name, dims, ty, off, shard_i = self.info(name)[0:4] + (self._owner[name],)
+        g = self.shards[shard_i]
+        size = nbytes(dims, ty)
+        path, start = g.path, g.data_start + off
+
+        def chunks():
+            with open(path, "rb") as f:
+                f.seek(start)
+                left = size
+                while left:
+                    b = f.read(min(CHUNK, left))
+                    if not b:
+                        raise SpecError("%s: %s is cut short" % (path, name))
+                    left -= len(b)
+                    yield b
+        return Tensor(name, dims, ty, chunks, size)
+
+    def params(self):
+        n = 0
+        for _name, dims, _ty, _off, _i in self.infos:
+            p = 1
+            for d in dims:
+                p *= d
+            n += p
+        return n
+
+
+def resolve_base(paths):
+    """The declared --base-gguf values -> the trunk the converter reads.
+
+    One path with split metadata: discover the siblings from the canonical
+    name and split.count. Otherwise take the paths as given; SplitTrunk
+    refuses a set whose split.no/count/tensors.count disagree.
+    """
+    declared = list(paths)
+    if len(declared) == 1:
+        first = declared[0]
+        try:
+            g = Gguf(first)
+        except FileNotFoundError as e:
+            raise SpecError("%s: %s" % (e.filename, e.strerror))
+        if g.has("split.count"):
+            count = g.scalar("split.count")
+            if count > 1:
+                m = re.match(r"^(.*)-\d{5}-of-\d{5}\.gguf$", os.path.basename(first))
+                if not m:
+                    raise SpecError("%s: split trunk, but the name carries no -NNNNN-of-NNNNN suffix; repeat --base-gguf" % first)
+                prefix = os.path.join(os.path.dirname(first), m.group(1))
+                paths = ["%s-%05d-of-%05d.gguf" % (prefix, i + 1, count) for i in range(count)]
+                for p in paths:
+                    if not os.path.exists(p):
+                        raise SpecError("missing shard %s" % p)
+                return SplitTrunk(paths)
+        return g
+    return SplitTrunk(declared)
 
 
 # ----------------------------------------------------------------- GGUF write
@@ -808,7 +1008,10 @@ def parse_args(argv=None):
     ap.add_argument("--sidecar", required=True, help="the adapter's *.json (ckpt_final.json)")
     ap.add_argument("--mode-sidecar", help="a second metadata file for the mode keys (the mlx sidecar)")
     ap.add_argument("--out", required=True, help="the loop GGUF to write")
-    ap.add_argument("--base-gguf", help="append to a copy of this trunk GGUF instead of a standalone fragment")
+    ap.add_argument("--base-gguf", action="append",
+                    help="append to a copy of this trunk GGUF instead of a standalone fragment; "
+                         "repeat for the shards of a split trunk (or pass one split-named path and the "
+                         "siblings are discovered by the split.count metadata)")
     ap.add_argument("--with-mode-keys", action="store_true",
                     help="also write the mode keys FX-core may read (s_hat_mode, mixer_source, "
                          "loop_cd_rms_mode, loop_cd_rms_match, max_trained_passes)")
@@ -823,7 +1026,8 @@ def parse_args(argv=None):
 
 def main(argv=None):
     a = parse_args(argv)
-    if os.path.abspath(a.out) in {os.path.abspath(p) for p in ([a.base_gguf] if a.base_gguf else []) + [a.sidecar] + a.adapter}:
+    base_declared = a.base_gguf or []
+    if os.path.abspath(a.out) in {os.path.abspath(p) for p in base_declared + [a.sidecar] + a.adapter}:
         raise SpecError("--out must not name an input")
     if a.verify_only:
         if not os.path.exists(a.out):
@@ -831,7 +1035,9 @@ def main(argv=None):
         rep = verify(a.adapter, a.sidecar, a.out, a.mode_sidecar, quiet=True)
         print_report(rep, a.out)
         return 0
-    src = Gguf(a.base_gguf) if a.base_gguf else None
+    src = resolve_base(base_declared) if base_declared else None
+    if src is not None and hasattr(src, "paths") and os.path.abspath(a.out) in {os.path.abspath(p) for p in src.paths}:
+        raise SpecError("--out must not name an input")
     built = build(a.adapter, a.sidecar, a.out, mode_sidecar=a.mode_sidecar, base=src,
                   mode_keys=a.with_mode_keys, mirror=a.mirror_hparams)
     if not a.quiet:
