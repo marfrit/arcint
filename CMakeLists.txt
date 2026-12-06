@@ -963,6 +963,14 @@ if(ARCINT_TESTS)
                      "${Python3_EXECUTABLE}"
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_gdn_replay_model_branches.py")
     set_tests_properties(gdn-replay-model-branches PROPERTIES LABELS unit)
+    # 0354: under GDN record replay rs_rep_n has no reader (the upstream replay op reads it, the
+    # record-replay op does not), so it is created only without record replay; the unread input
+    # had no buffer and the first decode's set_input_rep hit GGML_ASSERT(buffer).
+    add_test(NAME gdn-replay-rep-n
+             COMMAND "${CMAKE_COMMAND}" -E env "LLAMA_SRC=${ARCINT_LLAMA_DIR}" "PYTHONDONTWRITEBYTECODE=1"
+                     "${Python3_EXECUTABLE}"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_gdn_replay_rep_n.py")
+    set_tests_properties(gdn-replay-rep-n PROPERTIES LABELS unit)
     # 0131j: the KV window's copy-queue overlap keeps the slots' last readers across a
     # graph boundary, flushes the waited compute marker, and keys the prefetch reuse by the
     # layer's host store (the 1.7.0 release review's three overlap orderings).

@@ -14999,6 +14999,34 @@ Since the re-export of the series in series order, the hunks of the prompt launc
 delivered in the text of 0296 (the last earlier patch touching ggml-opencl.cpp) and this patch carries the split kernel's
 paged/bias bits.
 
+## 0354-gdn-replay-rep-n-unread.patch
+
+**Fault (`measured-here`, Qwen3.8-27B Q4_K_M on the B70, one lane, MTP 5 with a draft vocabulary,
+`LLAMA_GDN_REPLAY=1`):** the model loads, and the first chat request aborts with `GGML_ASSERT(buffer)` in
+`ggml_backend_buffer_get_type` (`ggml/src/ggml-backend.cpp:347`). The same binary serves Qwen4-35B-A3B (no
+`LLAMA_GDN_REPLAY`), `llama-perplexity` on the 27B (no MTP) matches the 3e4dfa8 series, and the 3e4dfa8 series serves
+the same command.
+
+**Cause (`code`):** two GDN rollback mechanisms are on together. Upstream's replay (d35dc4d9e, #31669) sets
+`cparams.rs_replay` for qwen35/qwen35moe/qwen4exp whenever `n_rs_seq > 0` (`src/llama-context.cpp:205`), and its
+`build_rs_inp_impl` adds the inputs `rs_rep_cols` and `rs_rep_n`. The series' record replay (0086/0087, folded into
+0000-07) is on with `LLAMA_GDN_REPLAY` for one sequence on the OpenCL backend. `rs_rep_cols` is read by the conv
+window in both modes; `rs_rep_n` is read only by `ggml_gated_delta_net_ext` in `build_recurrent_attn_replay`, and
+`build_recurrent_attn` builds the record-replay op and returns before that dispatch. The graph allocator gives an
+unread input no buffer, and `set_input_rep` asserted `ggml_backend_buffer_is_host(rep_n->buffer)` on the first decode.
+The 3e4dfa8 series has no upstream replay, so no `rs_rep_n`. Same class as the qwen35moe `rs_s_rpl_rows` fault under
+0087.
+
+**Fix:** `build_rs_inp_impl` creates `rs_rep_n` only when `!get_rpl()`, and `set_input_rep` skips it when absent (the
+conv columns are still written). No node changes: under record replay nothing read the tensor. Without
+`LLAMA_GDN_REPLAY` the graph and the inputs are unchanged.
+
+**Test:** `tests/python/test_gdn_replay_rep_n.py` (text cell, `LLAMA_SRC`): `rs_rep_n`'s only reader is
+`build_recurrent_attn_replay`, the record-replay block returns before it, so the input must be created only without
+record replay and `set_input_rep` must accept its absence. Red on the tree without this patch (2 of 7 FAIL), green
+with it. The record-replay gate needs every recurrent layer on the OpenCL backend, so no CPU process engages it: the
+abort and its absence are shown on a card (the served command above).
+
 ## 0400-opencl-f16-mv-9-15-columns.patch
 
 A MUL_MAT of 9 to 15 columns with f16 or bf16 weights (bf16 is stored as f16 on the device) fell to the tiled
