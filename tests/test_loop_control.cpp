@@ -327,12 +327,23 @@ call_tensors build_call(ggml_context * ctx, int64_t d, int64_t nt) {
     return c;
 }
 
+// the exported lines are two ahead of the tree under test: the export tool ran where LOOP_CONTROL was op 105,
+// the pin has it at 103 (ADD1, DIAG_MASK_INF and DIAG_MASK_ZERO left the op table, TOP_K_MASK came)
+constexpr int kExportedAhead = 2;
+
 int check_rule(rule_fn rule, const std::vector<export_line> & ex) {
     const int before = g_failures;
     ggml_init_params p = { 512*ggml_tensor_overhead(), nullptr, true };
     ggml_context * ctx = ggml_init(p);
     for (const export_line & l : ex) {
-        CHECK(l.op == GGML_OP_LOOP_CONTROL, "%s:%d is not op %d", l.file.c_str(), l.line, (int) GGML_OP_LOOP_CONTROL);
+        // the lines are verbatim exports: their op number is the enum as the exporting tree had it (105; the
+        // pinned llama.cpp dropped ADD1, DIAG_MASK_INF and DIAG_MASK_ZERO and added TOP_K_MASK, which puts
+        // the op at 103 now), so the line is compared with the number it was written with and the op is
+        // identified by its name in the tree under test
+        CHECK(l.op == (int) GGML_OP_LOOP_CONTROL + kExportedAhead, "%s:%d is not op %d + %d", l.file.c_str(), l.line,
+              (int) GGML_OP_LOOP_CONTROL, kExportedAhead);
+        CHECK(strcmp(ggml_op_name(GGML_OP_LOOP_CONTROL), "LOOP_CONTROL") == 0, "GGML_OP_LOOP_CONTROL is named %s",
+              ggml_op_name(GGML_OP_LOOP_CONTROL));
         call_tensors c = build_call(ctx, l.ne[0], l.ne[1]);
         CHECK(same_layout(c.cur, l.src[0]) && same_layout(c.msg, l.src[1]) && same_layout(c.down, l.src[2]) &&
               same_layout(c.gain, l.src[3]) && same_layout(c.forget, l.src[4]),

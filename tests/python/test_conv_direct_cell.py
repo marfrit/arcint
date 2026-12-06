@@ -35,9 +35,11 @@ WARN_DIRECTS = ("ggml: GGML_OPENCL_DYN_CONV=directs is not a value of this switc
 # the reserved graph of the chain at each row count, as the 0293 tree reserves it for every text: (SSM_CONV,
 # CONT, MUL, nodes, the signature of the node sequence)
 CHAIN = {
-    1: (16, 41, 58, 846, "283790f11e3aa5c1"),
-    4: (16, 41, 58, 855, "f5b07c1127840ccf"),
-    16: (16, 41, 58, 855, "f5b07c1127840ccf"),
+    # 74e7f44 (measured on the restored series): upstream's Inkling 2 graph is 22 nodes shorter at one row
+    # (4 CONT, 8 MUL fewer) than the 3e4dfa8 tree's 846 / 855; the dynamic sites' chain is in these counts
+    1: (16, 37, 50, 824, "7cc52fafe48eb1e9"),
+    4: (16, 37, 50, 833, "5372ae83d89d9adb"),
+    16: (16, 37, 50, 833, "5372ae83d89d9adb"),
 }
 
 CELL = re.compile(r"^dyn-conv-cell rows=(\d+) dyn_conv=(\d+) ssm_conv=(\d+) cont=(\d+) mul=(\d+) nodes=(\d+) "

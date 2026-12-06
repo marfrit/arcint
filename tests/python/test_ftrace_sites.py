@@ -184,6 +184,28 @@ def func_body(lines, starts, s):
     return s, len(lines) - 1
 
 
+def adreno_off_lines(lines):
+    """The line indices that arcint's build leaves out: the taken branch of `#ifdef
+    GGML_OPENCL_USE_ADRENO_KERNELS` (CMakeLists.txt forces the option OFF), found with a plain
+    #if / #else / #endif stack. Upstream's Adreno-only paths enqueue commands of their own."""
+    dead = set()
+    stack = []   # (is the adreno ifdef, in its #else branch)
+    for i, line in enumerate(lines):
+        t = line.strip()
+        m = re.match(r"#\s*(ifdef|ifndef|if|elif|else|endif)\b\s*(\S*)", t)
+        if m:
+            kw, arg = m.group(1), m.group(2)
+            if kw in ("ifdef", "ifndef", "if"):
+                stack.append((kw == "ifdef" and arg == "GGML_OPENCL_USE_ADRENO_KERNELS", False))
+            elif kw in ("else", "elif") and stack:
+                stack[-1] = (stack[-1][0], True)
+            elif kw == "endif" and stack:
+                stack.pop()
+        if any(a and not e for a, e in stack):
+            dead.add(i)
+    return dead
+
+
 def wrapper_bounds(lines):
     """The wrapper body: from the line holding WRAPPER_DEF to the first later line that is exactly
     four spaces and '}'. Returns (start, end) indices, with the definition line inside."""
@@ -355,9 +377,12 @@ class Sites(unittest.TestCase):
                 "clEnqueueFillBuffer(": "command"}
         HOOK = {"launch": "ggml_cl_ftrace_launch(", "command": "ggml_cl_ftrace_command("}
         sites = []
+        off = adreno_off_lines(self.lines)
         for i, line in enumerate(self.lines):
             if self.ws is not None and self.we is not None and self.ws <= i <= self.we:
                 continue
+            if i in off:
+                continue   # Adreno-only code, not in arcint's build
             for pat, kind in KIND.items():
                 if pat in line:
                     sites.append((i, kind, pat.rstrip("(")))

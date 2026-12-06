@@ -926,7 +926,7 @@ TEST(the_plain_moe_path_is_unchanged_without_an_expert_cache) {
     // exist when llama_expert_cache_lookup() finds the layer's down tensor. The
     // dense agent has no cache at all, the coder's cache is empty.
     CHECK(has_between("llama-graph.cpp", "llama_expert_cache_layer * ecl =", "if (!weight_before_ffn)",
-                      {"} else {", "build_experts(cur, up_exps, gate_exps, gate_up_exps, down_exps, selected_experts)"}));
+                      {"} else {", "build_experts(cur, selected_experts, nullptr, true)"}));
 }
 
 TEST(the_lend_loop_skips_a_cache_without_a_lend) {
@@ -1524,7 +1524,7 @@ TEST(the_context_reads_the_fdinfo_after_sched_new_and_drain_and_refuses_eviction
     // R68/R70's red cases on the call sites.
     std::vector<std::string> lines;
     CHECK(has_between("llama-context.cpp", "bool llama_context::slot_loan_begin", "bool llama_context::slot_loan_end",
-                       {"llama_loan_book::drain_now()", "sched_new(max_nodes", "scan_fdinfo(\"/proc/self/fdinfo\"",
+                       {"llama_loan_book::drain_now()", "sched_new({", "scan_fdinfo(\"/proc/self/fdinfo\"",
                         "llama_loan_book::read_resident(fdinfo, props.device_id, sum)",
                         "rd.evicted", "already evicted to GTT", "first_touch_bytes(ring_k, ring, max_bank)",
                         "GGML_OPENCL_BANK_STREAM_RING", "llama_loan_book::card_fits(c.second, lend_on_card(c.first))",
@@ -1532,7 +1532,7 @@ TEST(the_context_reads_the_fdinfo_after_sched_new_and_drain_and_refuses_eviction
                         "llama_loan_book::eviction_guard"}, &lines));
     int sched = -1, drain = -1, scan = -1, lend = -1;
     for (size_t i = 0; i < lines.size(); ++i) {
-        if (sched < 0 && lines[i].find("sched_new(max_nodes") != std::string::npos) sched = (int) i;
+        if (sched < 0 && lines[i].find("sched_new({") != std::string::npos) sched = (int) i;
         if (drain < 0 && lines[i].find("llama_loan_book::drain_now()") != std::string::npos) drain = (int) i;
         if (scan < 0 && lines[i].find("scan_fdinfo(\"/proc/self/fdinfo\"") != std::string::npos) scan = (int) i;
         if (lend < 0 && lines[i].find("the lend: tables relayed") != std::string::npos) lend = (int) i;
@@ -1666,7 +1666,7 @@ TEST(a_lent_sizing_throw_takes_the_resident_refusal) {
     std::vector<std::string> lines;
     CHECK(has_between("llama-context.cpp", "bool sized = true;",
                       "if (!llama_loan_book::size_fits(need, lend))",
-                      {"try {", "sched_new(max_nodes, cparams.pipeline_parallel)",
+                      {"try {", "sched_new({", "/*.parallel   =*/ cparams.pipeline_parallel,",
                        "catch (const std::exception & e)", "sized = false;",
                        "if (!sized) {", "slot_loan_reserve(cparams.n_ubatch_reserve)",
                        "ec->rebind(sched.get())"}, &lines));

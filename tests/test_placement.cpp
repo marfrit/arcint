@@ -208,8 +208,8 @@ TEST(the_loader_reports_only_probe_selections_after_the_mmap_swap) {
     std::ifstream f(std::string(ARCINT_LLAMA_SRC_DIR) + "/src/llama-model-loader.cpp");
     CHECK(f.good());
     const std::string src((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    const size_t override_sel = src.find("buft = select_weight_buft(hparams, t_meta, op, buft_list_cpu);");
-    const size_t probe_sel    = src.find("buft = select_weight_buft(hparams, t_meta, op, buft_list);");
+    const size_t override_sel = src.find("buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list_cpu);");
+    const size_t probe_sel    = src.find("buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list);");
     const size_t probed_set   = src.find("probed = true;");
     const size_t swap         = src.find("// avoid using a host buffer when using mmap");
     const size_t report       = src.find("llama_placement::declined_to_host(");
@@ -233,10 +233,11 @@ TEST(the_loader_reports_only_probe_selections_after_the_mmap_swap) {
 }
 
 TEST(the_ple_conv_kernel_is_probed_as_its_cast) {
-    // 0112: the loader probes a weight with its tensor's op (LLM_TENSOR_INFOS); Flash-Next's
-    // f16 PLE conv kernel was probed as SSM_CONV, which the card declines for an f16 weight,
-    // while qwen4exp's graph only takes column views of it and casts them (CONT, CPY), which the
-    // card runs. The probe must be the cast, and the graph must still read the kernel that way.
+    // 0112: the loader probes a weight with its tensor's op (LLM_TENSOR_INFOS). Flash-Next's
+    // f16 PLE conv kernel must not be probed as SSM_CONV (the card declines it for an f16 weight);
+    // the probe has to be the op qwen4exp's graph runs on it. The pin's graph read it as column
+    // views cast to F32 (CPY); this tree's qwen4exp reads it through ggml_mul_mat, so the probe is
+    // GGML_OP_MUL_MAT and the graph must be the mat_mul path, not the view/cast one.
     std::ifstream fa(std::string(ARCINT_LLAMA_SRC_DIR) + "/src/llama-arch.cpp");
     std::ifstream fm(std::string(ARCINT_LLAMA_SRC_DIR) + "/src/models/qwen4exp.cpp");
     CHECK(fa.good() && fm.good());
@@ -246,18 +247,19 @@ TEST(the_ple_conv_kernel_is_probed_as_its_cast) {
     CHECK(info != std::string::npos);
     if (info == std::string::npos) return;
     const std::string line = arch.substr(info, arch.find('\n', info) - info);
-    CHECK(line.find("GGML_OP_CPY") != std::string::npos);
-    // every read of the kernel in the graph is the column view, and the view is cast
+    CHECK(line.find("GGML_OP_MUL_MAT") != std::string::npos);
+    CHECK(line.find("GGML_OP_CPY") == std::string::npos);
+    // every read of the kernel in the graph is the mat_mul one, never a view or a cast
     const std::string use = "model.layers[il].ple_conv1d";
-    size_t n = 0, viewed = 0;
+    size_t n = 0, mul = 0;
     for (size_t at = model.find(use); at != std::string::npos; at = model.find(use, at + 1)) {
         ++n;
-        const size_t view = model.rfind("ggml_view_2d(", at);
-        viewed += view != std::string::npos && at - view < 160;
+        const size_t mm = model.find("ggml_mul_mat(ctx0, w, x)", at);
+        mul += mm != std::string::npos && mm - at < 500;
     }
     CHECK(n >= 1);
-    CHECK_EQ(viewed, n);
-    CHECK(model.find("wk = ggml_cast(ctx0, wk, GGML_TYPE_F32);") != std::string::npos);
+    CHECK_EQ(mul, n);
+    CHECK(model.find("wk = ggml_cast(ctx0, wk, GGML_TYPE_F32);") == std::string::npos);
     CHECK_EQ(model.find("ggml_ssm_conv(ctx0, padded"), std::string::npos);
 }
 #endif

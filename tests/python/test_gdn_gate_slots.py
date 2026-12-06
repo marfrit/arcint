@@ -77,7 +77,9 @@ class GdnGateSlots(unittest.TestCase):
 
     def test_builders_announce_the_mode(self):
         t = self.t[GGML_C]
-        plain = _body(t, "struct ggml_tensor * ggml_gated_delta_net(\n")
+        # upstream's ggml_gated_delta_net_ext and the deprecated ggml_gated_delta_net share one builder: the plain
+        # (gathered) node is made there. Its pending inputs (upstream's replay) take src[6..9] only when given.
+        plain = _body(t, "static struct ggml_tensor * ggml_gated_delta_net_impl(")
         rows = _body(t, "struct ggml_tensor * ggml_gated_delta_net_rows(")
         replay = _body(t, "struct ggml_tensor * ggml_gated_delta_net_replay(")
         for b, want, name in ((plain, "GGML_GDN_MODE_GATHERED", "plain"),
@@ -89,10 +91,22 @@ class GdnGateSlots(unittest.TestCase):
         self.assertIn("result->src[6] = rows;", rows, "the rows index stays on src[6]")
         self.assertIn("result->src[6] = rec;", replay, "the replay's records stay on src[6]")
         self.assertIn("result->src[7] = ctrl;", replay, "the replay's control stays on src[7]")
-        for b, name in ((plain, "plain"), (rows, "rows"), (replay, "replay")):
+        for b, name in ((rows, "rows"), (replay, "replay")):
             for slot in ("src[8]", "src[9]"):
                 self.assertNotIn("result->" + slot + " =", b,
                                  name + " builder must not write the gating slots")
+        # the plain builder writes src[8] / src[9] only in its pending-input block (pend_gb, n_rep), never
+        # for a node built without pending inputs, which is the node the gating inputs ride on
+        head, pend = plain.split("if (replay) {", 1)
+        for slot in ("src[6]", "src[7]", "src[8]", "src[9]"):
+            self.assertNotIn("result->" + slot + " =", head, "plain builder writes " + slot + " outside the pending block")
+        self.assertIn("result->src[8] = pend_gb;", pend)
+        self.assertIn("result->src[9] = n_rep;", pend)
+        # and the gating inputs are attached to a node made without pending inputs
+        base = self.t[DELTA_BASE]
+        site = base.split("ggml_gated_delta_net_ext(ctx0, q, k, v, g, b, s, nullptr, nullptr, nullptr, nullptr, false);", 1)
+        self.assertEqual(len(site), 2, "the gathered node is built without pending inputs")
+        self.assertTrue(site[1].lstrip().startswith("gdn_keep_gating_inputs(result, g, b);"))
 
     def test_cpu_selects_by_mode(self):
         t = self.t[CPU_OPS]

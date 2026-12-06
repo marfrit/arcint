@@ -261,7 +261,8 @@ class FaPagedForcedRace(unittest.TestCase):
         t = self.t
         split = t.find("backend_ctx->enqueue_ndrange_kernel(k_split, 3, fd_gws, fd_lws, dst, tl_now ? &ev_split : nullptr);")
         call  = t.find("if (!ggml_cl_fa_paged_delay_at_splits()) ggml_cl_fa_paged_delay(backend_ctx);")
-        merge = t.find("cl_kernel k_merge = backend_ctx->fa.f32_merge.at(dk_dv);")
+        # 0296a: the merge kernel is picked per NULL pattern, the same statement otherwise
+        merge = t.find("cl_kernel k_merge = ggml_cl_kernel_for_null_pattern(backend_ctx->fa.f32_merge.at(dk_dv),")
         self.assertTrue(split >= 0 and call >= 0 and merge >= 0)
         self.assertGreater(call, split, "the delay must follow the FA's split kernels")
         self.assertLess(call, merge, "the delay must precede the merge")

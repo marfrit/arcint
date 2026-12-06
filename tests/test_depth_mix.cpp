@@ -35,8 +35,9 @@
 //     [n_embd, n_tokens, 4] with the chain's strides (row step nb[2] = n_embd*n_tokens*4
 //     bytes: one row at the start of every [2304, T] slab, 512 slabs, the tensor ends
 //     after 4). ggml_view_within_src flags that view and passes the fixed column view;
-//     `arcint-depth-mix fault-before` computes the old read on the CPU backend (a crash:
-//     under ASan a heap-buffer-overflow READ in the copy), `fault-after` the fixed one.
+//     `arcint-depth-mix fault-before` builds the old read on the CPU backend: on 74e7f44 that view
+//     aborts at graph build (ggml_view_impl's bound assert in ggml.c; on 3e4dfa8 the copy crashed
+//     under ASan with a heap-buffer-overflow READ), `fault-after` computes the fixed one.
 //
 // No GPU, no OpenCL runtime.
 
@@ -654,6 +655,22 @@ ggml_tensor * message_view_before(ggml_context * ctx, ggml_tensor * messages, in
     return ggml_view_2d(ctx, messages, n_embd, n_tokens, messages->nb[2], ctrl*messages->nb[1]);
 }
 
+// 74e7f44: ggml_view_impl asserts that a view stays inside its source (ggml.c, view_size + view_offs <=
+// ggml_nbytes(view_src)), so the old read of the arm's dst can no longer be built as a node: building it aborts,
+// which is the fault caught at graph construction. The reach check gets the descriptor that view_2d made before,
+// assembled by hand on a no-alloc context (ne, nb, view_src, view_offs as ggml_view_2d set them).
+ggml_tensor * message_view_before_desc(ggml_context * ctx, ggml_tensor * messages, int64_t ctrl, int64_t n_embd, int64_t n_tokens) {
+    ggml_tensor * v = ggml_new_tensor_2d(ctx, messages->type, n_embd, n_tokens);
+    v->nb[1]     = messages->nb[2];
+    v->nb[2]     = v->nb[1]*n_tokens;
+    v->nb[3]     = v->nb[2];
+    v->op        = GGML_OP_VIEW;
+    v->src[0]    = messages;
+    v->view_src  = messages;
+    v->view_offs = (size_t) ctrl*messages->nb[1];
+    return v;
+}
+
 typedef bool (*within_fn)(const ggml_tensor *);
 bool within_always(const ggml_tensor *) { return true; }
 
@@ -675,7 +692,7 @@ int check_fault_shapes(const std::vector<export_line> & ex, within_fn within, bo
         nodes r = build_nodes(h.ctx, {2, 1, nt, 4, false});
         ggml_tensor * dst = ggml_depth_mix(h.ctx, r.blocks, r.cur, r.q, nullptr, 1e-6f, 1e-5f, 1.0f/48.0f);
         for (int64_t ctrl = 0; ctrl < 4; ++ctrl) {
-            ggml_tensor * old = message_view_before(h.ctx, dst, ctrl, 2304, nt);
+            ggml_tensor * old = message_view_before_desc(h.ctx, dst, ctrl, 2304, nt);
             // the fault's signature: a row a slab, the slab [2304, T] f32
             CHECK(old->nb[1] == (uint64_t) 2304*nt*4, "the old read steps one [2304, T] slab a token");
             CHECK(!within(old), "the old read of the arm's dst leaves the tensor: flagged");
@@ -703,13 +720,18 @@ int run_fault(bool before) {
     ggml_tensor * dst = ggml_depth_mix(ctx, r.blocks, r.cur, r.q, nullptr, 1e-6f, 1e-5f, 1.0f/48.0f);
     ggml_cgraph * gf = ggml_new_graph(ctx);
     std::vector<ggml_tensor *> msgs;
+    if (before) {
+        // 74e7f44: building the old view aborts in ggml_view_impl (its bound assert), before any compute
+        printf("message path, the old read: building its view (expected to abort at graph build)\n");
+        fflush(stdout);
+    }
     for (int64_t ctrl = 0; ctrl < 4; ++ctrl) {
         ggml_tensor * m = before ? ggml_cont(ctx, message_view_before(ctx, dst, ctrl, n_embd, nt))
                                  : ggml_cont(ctx, ggml_depth_mix_column(ctx, dst, ctrl));
         ggml_build_forward_expand(gf, m);
         msgs.push_back(m);
     }
-    printf("message path, %s: computing on the CPU backend\n", before ? "the old read (expected to crash)" : "the fixed read");
+    printf("message path, %s: computing on the CPU backend\n", before ? "the old read (built: 3e4dfa8 behaviour)" : "the fixed read");
     fflush(stdout);
     ggml_graph_compute_with_ctx(ctx, gf, 1);
     int bad = 0;
