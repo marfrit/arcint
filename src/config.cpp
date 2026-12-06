@@ -640,13 +640,16 @@ ArgParse parse_args(int argc, char** argv, Config& cfg) {
             // engine's job; here only what cannot be meant is refused. Above 4 the band is unmeasured
             // (ckpt_final runs 4 of its 8), so it is an experiment and says so.
             if (!value(v) || !parse_int(v, cfg.llama_qwen35_loop_passes) || cfg.llama_qwen35_loop_passes < 1)
-                return fail("--llama-qwen35-loop-passes needs a pass count >= 1 (0: the file's own count)");
+                return fail("--llama-qwen35-loop-passes needs a pass count >= 1 (an absent or 0 "
+                            "value means the switch is off: one pass, an unlooped trunk; the count the "
+                            "artifact was trained at is its own, reported on /props, not a value here)");
             if (cfg.llama_qwen35_loop_passes > 4 &&
                 !(std::getenv("ARCINT_EXPERIMENT") && std::atoi(std::getenv("ARCINT_EXPERIMENT")) != 0))
                 return fail("--llama-qwen35-loop-passes " + std::to_string(cfg.llama_qwen35_loop_passes) +
-                            ": above 4 is an experimental opt-in (the artifact runs 4 of its 8 passes, the band "
-                            "above is unmeasured, and the count sets how many passes the model reserves state "
-                            "for); set ARCINT_EXPERIMENT=1 to serve it");
+                            ": above 4 is an experimental opt-in (the artifact runs 4 of its 8 passes and the "
+                            "band above is unmeasured); set ARCINT_EXPERIMENT=1 to serve it. What a context "
+                            "asks and what the load pays are different switches: this flag moves the first, "
+                            "the rows of recurrent state come from LLAMA_QWEN35_LOOP_PASSES at the load");
         } else if (arg == "--llama-mtp-card") {
             if (!value(v) || !parse_int(v, cfg.llama_mtp_card) || cfg.llama_mtp_card < 0)
                 return fail("--llama-mtp-card needs a card index (0: the first --device card)");

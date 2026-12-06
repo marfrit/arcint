@@ -6,6 +6,8 @@
 #include <cstdlib>
 #include <cstdio>
 #include <vector>
+#include <fstream>
+#include <string>
 
 using namespace lgc;
 
@@ -1502,4 +1504,47 @@ TEST(config_llama_qwen35_loop_passes) {
         unsetenv("ARCINT_EXPERIMENT");
     }
     // and the flag is documented in --help
-    CHECK(usage_text().find("--llama-qwen35-loop-passes") != std::string::npos);}
+    CHECK(usage_text().find("--llama-qwen35-loop-passes") != std::string::npos);
+}
+
+/* Two sentences that were here were wrong, and a geometry was the fixture's.
+ * The reserve is a property of the load, fixed by LLAMA_QWEN35_LOOP_PASSES;
+ * `--llama-qwen35-loop-passes` moves a context within it and never buys rows.
+ * The shipped file: 64 physical blocks, core 24..40 (`code`: the port spec's
+ * layout, qwen35-loop.cpp's "a 16-block core ... the native 64 blocks"),
+ * loop.max_passes 8 -> (8 - 1) x 16 = 112 rows reserved per sequence and
+ * llama_model_n_layer answers 176. The row said "36 physical blocks, 4 of
+ * them core", which is the wide fixture. And the served default is ONE pass:
+ * a looped file served without the switch answers unlooped. */
+TEST(config_loop_passes_messages_and_docs_row_state_the_reserve) {
+    unsetenv("ARCINT_EXPERIMENT");
+    Config cfg;
+    const ArgParse r = run({"--gguf", "/m/l.gguf", "--llama-qwen35-loop-passes", "6"}, cfg);
+    CHECK(!r.ok);
+    CHECK(r.error.find("LLAMA_QWEN35_LOOP_PASSES") != std::string::npos);
+    CHECK(r.error.find("the count sets how many passes the model reserves") ==
+          std::string::npos);   // the sentence that was here, gone
+
+    Config c0;
+    const ArgParse r0 = run({"--gguf", "/m/l.gguf", "--llama-qwen35-loop-passes", "0"}, c0);
+    CHECK(!r0.ok);
+    CHECK(r0.error.find("the file's own count") == std::string::npos);
+    CHECK(r0.error.find("one pass") != std::string::npos);
+
+    std::ifstream doc(std::string(ARCINT_SOURCE_DIR) + "/docs/switches.md");
+    std::string text((std::istreambuf_iterator<char>(doc)), std::istreambuf_iterator<char>());
+    CHECK(!text.empty());
+    size_t at = text.find("`LLAMA_QWEN35_LOOP_PASSES`");   // the file's row (one line)
+    CHECK(at != std::string::npos);
+    std::string row = text.substr(at, text.find('\n', at) - at);
+    CHECK(row.find("64 physical blocks") != std::string::npos);
+    CHECK(row.find("112") != std::string::npos);
+    CHECK(row.find("176") != std::string::npos);
+    CHECK(row.find("36 physical blocks, 4 of them core") == std::string::npos);  // not the fixture
+    CHECK(row.find("sets it before the load") == std::string::npos);  // the flag buys no rows
+    CHECK(row.find("not a load-time knob") != std::string::npos);
+    CHECK(row.find("(passes - 1)") != std::string::npos);
+    CHECK(row.find("T = 1") != std::string::npos);
+    CHECK(row.find("opt-in") != std::string::npos);
+    CHECK(row.find("re-prefill") != std::string::npos);
+}
