@@ -161,9 +161,9 @@ index 688812c68..d85a977ea 100644
  #include <cstdio>
  #include "ggml-backend-impl.h"
 @@ -16791,6 +16792,67 @@ static void ggml_cl_fewq_prepass(ggml_backend_opencl_context * ctx, const ggml_c
- static bool ggml_cl_fa_paged_overlap_on();
  static bool ggml_cl_fa_paged_verify_on();   // 0129z: the verify-only arm's totals
  static int ggml_cl_fa_paged_verify_mode();   // 0130d: the graph start and the summary ask for =3
+ static bool ggml_cl_fa_paged_timeline();    // 0130p: the roll-up and the summary ask for its counters
 +// 0286: the facts the node loop's fusion gates read, taken from the same fields and environment texts. The
 +// fields are final at the first graph: the trace's init runs before the backend reads its fusion switches.
 +static ggml_cl_fusion_facts ggml_cl_fusion_facts_of(const ggml_backend_opencl_context * backend_ctx) {

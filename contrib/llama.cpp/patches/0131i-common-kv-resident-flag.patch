@@ -1,5 +1,27 @@
 0131i: --kv-resident MIB for the common tools (llama-perplexity's KL with KV streaming on).
 
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 7b9db4263..803d29191 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -1685,6 +1685,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.swa_full = true;
+         }
+     ).set_env("LLAMA_ARG_SWA_FULL"));
++    add_opt(common_arg(
++        {"--kv-resident"}, "MIB",
++        "0131i: KV streaming, the resident pool's device MiB (0 = the whole cache resident; needs flash attention, "
++        "one sequence, q8_0 K / q4_0 V, head size 256). For the tools (perplexity's KL) what arcint's --llama-kv-resident is for the server.",
++        [](common_params & params, int value) {
++            if (value < 0 || value >= 4096) {
++                throw std::invalid_argument("--kv-resident takes 0..4095 MiB (the context parameter is 32-bit bytes)");
++            }
++            params.kv_resident_mib = (uint32_t) value;
++        }
++    ).set_env("LLAMA_ARG_KV_RESIDENT"));
+     add_opt(common_arg(
+         {"-ctxcp", "--ctx-checkpoints", "--swa-checkpoints"}, "N",
+         string_format("max number of context checkpoints to create per slot (default: %d)"
 diff --git a/common/common.cpp b/common/common.cpp
 index 9ea6b51ee..483047636 100644
 --- a/common/common.cpp
