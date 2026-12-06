@@ -1,3 +1,37 @@
+arcint (1.9.0-1) trixie; urgency=medium
+
+  * CHANGE: llama.cpp pin 3e4dfa8 -> 74e7f44 (2026-12-03), the patch
+    series ported and re-exported onto it (235 patches); 0135, 0216 and
+    0240 dropped as upstream carries them (GGML_OPENCL_ARGMAX=0 left with
+    0240). Tools built against the 1.8.4 headers must be rebuilt.
+  * NEW: Qwen4-35B-A3B's own chat template renders (minja gains Jinja's
+    sort filter; sort and float are reserved template-context keys).
+  * CHANGE (no switch): 9-15 column products with f16 / bf16 weights
+    (0400) and with f32 weights of 257 to 1,024 rows (0401) run on the
+    few-column kernels instead of the generic GEMM; their DOWNGRADE keys
+    are gone.
+  * FIX (port): IQ3_XXS, IQ1_M and IQ4_XS stay in GGUF blocks on the
+    card (0000-02); one FA kernel object per NULL-argument pattern
+    (0296a); the ordered top-k sets its own kernel arguments (0241);
+    Inkling 2 Mini's depth mix reads upstream's orientation (0206).
+  * CHANGE: Inkling 2 is not supported in 1.9.0: arcint refuses the
+    inkling2 architecture at load ("start refused: Inkling 2 is not
+    supported in 1.9.0 (new llama.cpp base); use arcint 1.8.4"). Keep
+    Inkling 2 on 1.8.4 until 1.9.1.
+  * FIX (port): the FA port slot keeps the dense table layout (0353);
+    rs_rep_n is not created under the GDN record replay (0354); ARGSORT
+    in descending order takes the stock kernel again (0403); SILU and
+    SCALE on f16 are declined by the OpenCL backend (0404, 0405).
+  * CHANGE: a refused prefix cut prints one WARN line
+    ("prefix reuse refused: ...").
+  * Also the development entries since 1.8.4 (CHANGELOG.md): the Inkling
+    2 Mini code defaults, the conv tail default, the grouped expert
+    verify, the 2D-block int8 expert GEMM, the dynamic-tap convolutions
+    as one op and the Fusionator trace (all opt-in), Responses
+    continuations from stored ids, the slot loan's begin refusal.
+
+ -- Markus Fritsche <mfritsche@reauktion.de>  Mon, 07 Dec 2026 09:00:00 +0100
+
 arcint (1.8.4-1) trixie; urgency=medium
 
   * NEW (opt-in): Inkling 2 Mini's DSpark drafter behind

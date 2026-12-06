@@ -28,6 +28,16 @@
 - Flash-Next's production quant is ISTA-DASLab's GSQ-RCO IQ3_S since
   2026-10-20 (operator): 33.3 t/s decode on six answers, KL 0.127 against
   Q8_0 (IQ3_XXS 38.0 t/s, 0.217, the rollback).
+- Version 1.9.0 (2026-12-07): CHANGE llama.cpp pin 3e4dfa8 -> 74e7f44 (2026-12-03), the series ported and
+  re-exported (235 patches; 0135, 0216, 0240 dropped as upstream, GGML_OPENCL_ARGMAX=0 gone with 0240). NEW
+  Qwen4-35B-A3B's own chat template renders (minja sort filter). 9-15 column products on the few-column kernels:
+  f16 / bf16 (0400, 2x-25x at 9-15 columns, B70) and f32 at 257-1,024 rows (0401, the Flash-Next MTP router):
+  their DOWNGRADE keys are gone. FIX (port) IQ3_XXS / IQ1_M / IQ4_XS in GGUF blocks on the card, FA kernel objects
+  per NULL pattern, Inkling's depth mix in upstream's orientation. A refused prefix cut prints one WARN line. Also
+  the development entries since 1.8.4 (Inkling code defaults, the conv tail default, opt-in switches). FIX 0353, 0354,
+  0403-0405 (ARGSORT DESC, SILU / SCALE f16 declined). NOT SUPPORTED: Inkling 2 (refused at load: on this base its
+  attention takes a wrong dense bias path; keep it on 1.8.4 until 1.9.1). Known: no KL reference for Qwen4 /
+  Flash-Next; Flash-Next 32k prefill -20.6 % (the MTP head's prompt work), the 27B's prefill -2.5 % for +18.1 % decode.
 - Version 1.8.4 (2026-11-29): NEW (opt-in) Inkling 2 Mini's DSpark drafter behind --llama-dflash-gguf, with
   --llama-dflash-kv, --llama-dflash-shortlist K (absent: 512 for DSpark) and its probe: decode +16.9 / +21.4 / +13.6 %
   at depth 0 / 32k / 77k (K 256) against DSpark off, B60 at 165 W. NEW (opt-in) GGML_OPENCL_FA_DEC27=1 for the dense
