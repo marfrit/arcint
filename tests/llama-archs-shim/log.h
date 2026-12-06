@@ -35,3 +35,4 @@ inline int common_log_get_verbosity(enum ggml_log_level level) {
 #define LOG_WRN(...) do { fprintf(stderr, __VA_ARGS__); } while (0)
 #define LOG_ERR(...) do { fprintf(stderr, __VA_ARGS__); } while (0)
 #define LOG_DBG(...) do { } while (0)
+#define LOG_CNT(...) do { fprintf(stderr, __VA_ARGS__); } while (0)

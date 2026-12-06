@@ -10,7 +10,7 @@ beside the analyzer, reviewed once, keyed by the name.
   * every entry is well-formed for its class: order_free and arity belong to a pointwise op, cast to a layout
     one (test_classes_and_flags);
   * the entries the review settled are those values (test_reviewed_entries) - the four GELU variants and XIELU
-    pointwise and order-free, ADD1 pointwise of two, CPY layout with cast, ROPE / SITU / SWIGLU opaque,
+    pointwise and order-free, CPY layout with cast, ROPE / SITU / SWIGLU opaque,
     SSM_CONV a contraction.
 
 Run: LLAMA_SRC=<the applied llama tree> python3 -I -B tests/python/test_fusionator_opmap.py
@@ -33,7 +33,6 @@ REVIEWED = {
     "GELU_QUICK": {"class": "pointwise", "order_free": True, "arity": 1},
     "GELU_ERF":   {"class": "pointwise", "order_free": True, "arity": 1},
     "XIELU":      {"class": "pointwise", "order_free": True, "arity": 1},
-    "ADD1":       {"class": "pointwise", "order_free": True, "arity": 2},
     "CPY":        {"class": "layout", "cast": True},
     "ROPE":       {"class": "opaque"},
     "SITU":       {"class": "opaque"},

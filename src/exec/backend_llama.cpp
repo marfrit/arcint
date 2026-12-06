@@ -2488,7 +2488,16 @@ public:
         }
 
         std::unique_ptr<mtmd_helper::gen_audio>& pipe = tts_gen_[static_cast<size_t>(seq)];
-        if (!pipe) pipe = std::make_unique<mtmd_helper::gen_audio>(ctx_, mctx_);
+        if (!pipe) {
+            // as tools/server/server-context.cpp (slot.tts.ctx.init, then the validity check)
+            pipe = std::make_unique<mtmd_helper::gen_audio>();
+            pipe->init(ctx_, mctx_);
+            if (!pipe->valid()) {
+                pipe.reset();
+                error = "the context cannot run the audio generation of this model";
+                return false;
+            }
+        }
 
         Sampler sampler(in.sampler, sseed);
         mtmd_helper_gen_audio_inp inp{};
@@ -3542,18 +3551,21 @@ private:
             }
         }
 #endif
-        llama_batch b = llama_batch_init(static_cast<int32_t>(n), 0, 1);
+        llama_batch_ext* b = llama_batch_ext_init(ctx_);
         for (size_t i = 0; i < n; ++i) {
-            b.token[i]     = toks[i];
-            b.pos[i]       = static_cast<llama_pos>(pos + i);
-            b.n_seq_id[i]  = 1;
-            b.seq_id[i][0] = seq;
-            b.logits[i]    = want_last && i + 1 == n;
+            const int32_t idx = llama_batch_ext_add_token(b, seq, toks[i]);
+            if (idx < 0) {
+                log::error("llama", "llama_batch_ext_add_token returned %d", idx);
+                llama_batch_ext_free(b);
+                return false;
+            }
+            const llama_pos p = static_cast<llama_pos>(pos + i);
+            llama_batch_ext_set_pos(b, idx, &p);
+            llama_batch_ext_set_output_logits(b, idx, want_last && i + 1 == n);
         }
-        b.n_tokens  = static_cast<int32_t>(n);
-        const int r = llama_decode(ctx_, b);
-        llama_batch_free(b);
-        if (r != 0) log::error("llama", "llama_decode returned %d", r);
+        const int r = llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, b);
+        llama_batch_ext_free(b);
+        if (r != 0) log::error("llama", "llama_process returned %d", r);
         return r == 0;
     }
 

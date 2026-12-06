@@ -18,11 +18,6 @@
   "ADD_ID": {
    "class": "gather"
   },
-  "ADD1": {
-   "class": "pointwise",
-   "order_free": true,
-   "arity": 2
-  },
   "ACC": {
    "class": "opaque"
   },
@@ -157,12 +152,6 @@
    "class": "gather"
   },
   "DIAG": {
-   "class": "opaque"
-  },
-  "DIAG_MASK_INF": {
-   "class": "opaque"
-  },
-  "DIAG_MASK_ZERO": {
    "class": "opaque"
   },
   "SOFT_MAX": {
@@ -478,6 +467,15 @@
    "class": "opaque"
   },
   "SITU": {
+   "class": "opaque"
+  },
+  "TOP_K_MASK": {
+   "class": "opaque"
+  },
+  "SLEEP": {
+   "class": "opaque"
+  },
+  "SIGMOID_BACK": {
    "class": "opaque"
   }
  }

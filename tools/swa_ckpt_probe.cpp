@@ -127,17 +127,16 @@ struct Result {
 };
 
 bool decode_chunk(llama_context* ctx, const std::vector<llama_token>& t, int from, int to, int p0, bool last) {
-    llama_batch b = llama_batch_init(to - from, 0, 1);
+    llama_batch_ext* b = llama_batch_ext_init(ctx);
     for (int i = from; i < to; ++i) {
-        b.token[i - from]    = t[i];
-        b.pos[i - from]      = p0 + i;
-        b.n_seq_id[i - from] = 1;
-        b.seq_id[i - from][0] = 0;
-        b.logits[i - from]   = (last && i == to - 1) ? 1 : 0;
+        const int32_t idx = llama_batch_ext_add_token(b, 0, t[i]);
+        if (idx < 0) { llama_batch_ext_free(b); return false; }
+        const llama_pos p = p0 + i;
+        llama_batch_ext_set_pos(b, idx, &p);
+        llama_batch_ext_set_output_logits(b, idx, last && i == to - 1);
     }
-    b.n_tokens = to - from;
-    const int rc = llama_decode(ctx, b);
-    llama_batch_free(b);
+    const int rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b);
+    llama_batch_ext_free(b);
     return rc == 0;
 }
 
@@ -230,17 +229,16 @@ ByteDiff diff_bytes(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b
 // every row's logits: one batch with a logit asked for each token
 bool decode_rows(llama_context* ctx, const std::vector<llama_token>& t, int p0, std::vector<float>& rows) {
     const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
-    llama_batch b = llama_batch_init((int) t.size(), 0, 1);
+    llama_batch_ext* b = llama_batch_ext_init(ctx);
     for (int i = 0; i < (int) t.size(); ++i) {
-        b.token[i]     = t[i];
-        b.pos[i]       = p0 + i;
-        b.n_seq_id[i]  = 1;
-        b.seq_id[i][0] = 0;
-        b.logits[i]    = 1;
+        const int32_t idx = llama_batch_ext_add_token(b, 0, t[i]);
+        if (idx < 0) { llama_batch_ext_free(b); return false; }
+        const llama_pos p = p0 + i;
+        llama_batch_ext_set_pos(b, idx, &p);
+        llama_batch_ext_set_output_logits(b, idx, true);
     }
-    b.n_tokens = (int) t.size();
-    const int rc = llama_decode(ctx, b);
-    llama_batch_free(b);
+    const int rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b);
+    llama_batch_ext_free(b);
     if (rc != 0) return false;
     for (int i = 0; i < (int) t.size(); ++i) {
         const float* l = llama_get_logits_ith(ctx, i);

@@ -84,16 +84,18 @@ static std::string esc(const std::string & s) {
 static bool dec(llama_context * c, const std::vector<tok> & t, int pos0, int lf, rows * out, int nb) {
     for (size_t o = 0; o < t.size(); o += nb) {
         int n = (int) std::min<size_t>(nb, t.size() - o);
-        llama_batch b = llama_batch_init(n, 0, 1);
+        llama_batch_ext * b = llama_batch_ext_init(c);
         for (int i = 0; i < n; ++i) {
-            b.token[i] = t[o + i]; b.pos[i] = pos0 + (int) o + i; b.n_seq_id[i] = 1; b.seq_id[i][0] = 0;
-            b.logits[i] = ((int) (o + i) >= lf) || (o + i + 1 == t.size());
+            const int32_t idx = llama_batch_ext_add_token(b, 0, t[o + i]);
+            if (idx < 0) { fprintf(stderr, "llama_batch_ext_add_token rc=%d\n", idx); llama_batch_ext_free(b); return false; }
+            const llama_pos p = pos0 + (int) o + i;
+            llama_batch_ext_set_pos(b, idx, &p);
+            llama_batch_ext_set_output_logits(b, idx, ((int) (o + i) >= lf) || (o + i + 1 == t.size()));
         }
-        b.n_tokens = n;
-        int r = llama_decode(c, b);
-        if (r != 0) { fprintf(stderr, "llama_decode rc=%d\n", r); llama_batch_free(b); return false; }
+        int r = llama_process(c, LLAMA_PROCESS_TYPE_DECODE, b);
+        if (r != 0) { fprintf(stderr, "llama_process rc=%d\n", r); llama_batch_ext_free(b); return false; }
         if (out) for (int i = 0; i < n; ++i) if ((int) (o + i) >= lf) { const float * l = llama_get_logits_ith(c, i); out->emplace_back(l, l + NV); }
-        llama_batch_free(b);
+        llama_batch_ext_free(b);
     }
     return true;
 }
