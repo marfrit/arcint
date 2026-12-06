@@ -1459,3 +1459,47 @@ TEST(config_tool_call_cut_takes_item_or_text) {
     CHECK_EQ(r.error, std::string("--tool-call-cut takes item (the default) or text"));
     CHECK(usage_text().find("--tool-call-cut") != std::string::npos);
 }
+
+// --llama-qwen35-loop-passes N (the looped 27B, arch 'qwen35_loop'; the loop series 0305-0314): the
+// served pass count T. The shape is dory's switch pair (0108's --llama-dory-loops, 0118's
+// --llama-dory-max-loops): 0 keeps the file's own, a number asks the context for it, and a value the
+// unit's build or the file cannot serve is a refusal here or at the load, never a quiet fallback.
+// What is new for a loop count is the memory half: the count also lowers the reserve the loader
+// installs (exec/backend_llama.cpp), so the flag is the one place that says how many passes the
+// served model may ever run.
+TEST(config_llama_qwen35_loop_passes) {
+    {
+        Config cfg;
+        CHECK(run({"--gguf", "/m/l.gguf"}, cfg).ok);
+        CHECK_EQ(cfg.llama_qwen35_loop_passes, 0);   // off: the file's own count
+    }
+    for (const char* n : {"1", "2", "3", "4"}) {
+        Config cfg;
+        const ArgParse r = run({"--gguf", "/m/l.gguf", "--llama-qwen35-loop-passes", n}, cfg);
+        CHECK(r.ok);
+        CHECK_EQ(cfg.llama_qwen35_loop_passes, std::atoi(n));
+    }
+    CHECK(rejected({"--gguf", "/m/l.gguf", "--llama-qwen35-loop-passes", "0"}));   // 0 means the flag's off
+    // not a number, no value, a negative
+    CHECK(rejected({"--gguf", "/m/l.gguf", "--llama-qwen35-loop-passes", "x"}));
+    CHECK(rejected({"--gguf", "/m/l.gguf", "--llama-qwen35-loop-passes", "-1"}));
+    CHECK(rejected({"--gguf", "/m/l.gguf", "--llama-qwen35-loop-passes"}));
+    // an option of the libllama engine, not of the stub
+    CHECK(rejected({"--stub", "--llama-qwen35-loop-passes", "3"}));
+    // above the served cap (4) is an experiment: the shipped artifact runs 4 at most
+    // (`code`: ckpt_final's loop.count = 4 of max_passes = 8), and the band above it is unmeasured.
+    unsetenv("ARCINT_EXPERIMENT");
+    {
+        Config cfg;
+        const ArgParse r = run({"--gguf", "/m/l.gguf", "--llama-qwen35-loop-passes", "6"}, cfg);
+        CHECK(!r.ok);
+        CHECK(r.error.find("--llama-qwen35-loop-passes") != std::string::npos);
+        CHECK(r.error.find("ARCINT_EXPERIMENT=1") != std::string::npos);
+        setenv("ARCINT_EXPERIMENT", "1", 1);
+        Config cfg2;
+        CHECK(run({"--gguf", "/m/l.gguf", "--llama-qwen35-loop-passes", "6"}, cfg2).ok);
+        CHECK_EQ(cfg2.llama_qwen35_loop_passes, 6);   // the engine still refuses what the file cannot do
+        unsetenv("ARCINT_EXPERIMENT");
+    }
+    // and the flag is documented in --help
+    CHECK(usage_text().find("--llama-qwen35-loop-passes") != std::string::npos);}
