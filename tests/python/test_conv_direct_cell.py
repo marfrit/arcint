@@ -35,11 +35,24 @@ WARN_DIRECTS = ("ggml: GGML_OPENCL_DYN_CONV=directs is not a value of this switc
 # the reserved graph of the chain at each row count, as the 0293 tree reserves it for every text: (SSM_CONV,
 # CONT, MUL, nodes, the signature of the node sequence)
 CHAIN = {
-    # 74e7f44 (measured on the restored series): upstream's Inkling 2 graph is 22 nodes shorter at one row
-    # (4 CONT, 8 MUL fewer) than the 3e4dfa8 tree's 846 / 855; the dynamic sites' chain is in these counts
-    1: (16, 37, 50, 824, "7cc52fafe48eb1e9"),
-    4: (16, 37, 50, 833, "5372ae83d89d9adb"),
-    16: (16, 37, 50, 833, "5372ae83d89d9adb"),
+    # 74e7f44 with the series: 835 / 844 nodes against the 3e4dfa8 tree's 846 / 855, 11 fewer. Derived per
+    # upstream commit from an op-by-op diff of both trees' reserved graphs (4 layers, each with its MoE block and its
+    # loop control; 11 chain mix column reads):
+    #   -32  a38695013 (#28898) the expert scale is a source of ggml_mul_mat_id_ext: for gate_up and down of each
+    #        layer the RESHAPE of the scale, its REPEAT, GET_ROWS and the MUL are gone (-8 of each)
+    #   -8   2d5b3ddde (#33053) the indexed bias: each layer's kq_b PERMUTE and its CONT are gone (-4 of each)
+    #   +5   abca69200 (#32948) control() as one rms_norm over two rows: per control -1 RMS_NORM, +2 RESHAPE (the
+    #        rows) +1 RESHAPE (back to 2-D), 4 controls = +8; the zero sinks one FILL a graph, cached by head
+    #        count: -3 FILL. Its mix_stack() is not reached: the port's mix() keeps 0148's store
+    #   0    0a7675746 (#31913) the state cleared with FILL instead of SCALE(0): -4 SCALE, +4 FILL
+    #   +13  7b74cb92d (#30139) recurrent states read in place: per layer the move CPY and two VIEWs of the cache
+    #        (the move's destination, the readers' source), +12; the s_copy rows' VIEW once, +1
+    #   +11  396ed2cce (#32855) mix() returns [n_queries, n_embd, n_tokens]: each chain column read is
+    #        reshape_2d(cont(view_3d)), one RESHAPE more a read (0206 reads it so since the 74e7f44 port), 11 reads
+    # Sum -11 (CONT 41 -> 37, MUL 58 -> 50). The dynamic sites' chain itself is unchanged (16 SSM_CONV).
+    1: (16, 37, 50, 835, "b05cc6f2fe2ebe98"),
+    4: (16, 37, 50, 844, "4437b5293bf5af0c"),
+    16: (16, 37, 50, 844, "4437b5293bf5af0c"),
 }
 
 CELL = re.compile(r"^dyn-conv-cell rows=(\d+) dyn_conv=(\d+) ssm_conv=(\d+) cont=(\d+) mul=(\d+) nodes=(\d+) "

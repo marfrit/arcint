@@ -1,7 +1,7 @@
 0206: diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
 
 diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
-index a4b426f90..e9a1cc646 100644
+index a4b426f90..da95cd988 100644
 --- a/src/models/inkling2.cpp
 +++ b/src/models/inkling2.cpp
 @@ -5,6 +5,10 @@
@@ -15,7 +15,7 @@ index a4b426f90..e9a1cc646 100644
  void llama_model_inkling2::load_arch_hparams(llama_model_loader & ml) {
      ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
      ml.get_key(LLM_KV_ATTENTION_QK_CLIP,           hparams.f_qk_clip);
-@@ -208,9 +212,52 @@ void llama_model_inkling2::graph::write_res_block(ggml_tensor * block, int j) {
+@@ -208,9 +212,54 @@ void llama_model_inkling2::graph::write_res_block(ggml_tensor * block, int j) {
          ggml_view_3d(ctx0, stack, n_embd, 1, n_tokens, stack->nb[1], stack->nb[2], (n_slot - 1 - j)*stack->nb[1])));
  }
  
@@ -44,9 +44,11 @@ index a4b426f90..e9a1cc646 100644
 +    if (mixed->op == GGML_OP_DEPTH_MIX) {
 +        return ggml_depth_mix_column(ctx, mixed, col);
 +    }
-+    ggml_tensor * view = ggml_view_2d(ctx, mixed, n_embd, n_tokens, mixed->nb[2], col*mixed->nb[1]);
++    // the chain's mix() returns [n_queries, n_embd, n_tokens] since upstream 396ed2cce (the scores as src0): column
++    // col is every n_queries-th value, read as upstream's readers read it (a view, its copy, the 2-D shape)
++    ggml_tensor * view = ggml_view_3d(ctx, mixed, 1, n_embd, n_tokens, mixed->nb[1], mixed->nb[2], col*mixed->nb[0]);
 +    GGML_ASSERT(ggml_view_within_src(view));
-+    return ggml_cont(ctx, view);
++    return ggml_reshape_2d(ctx, ggml_cont(ctx, view), n_embd, n_tokens);
 +}
 +
 +// one DOWNGRADE line a key: the reason the arm did not take this call's shapes
@@ -69,7 +71,7 @@ index a4b426f90..e9a1cc646 100644
      if (!stack) {
          stack = res_stack_tensor();
      }
-@@ -219,6 +266,25 @@ ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *>
+@@ -219,6 +268,25 @@ ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *>
      const int64_t n_block = (int64_t) blocks.size();
      GGML_ASSERT(n_block + 1 <= stack->ne[1]);
  
@@ -95,7 +97,7 @@ index a4b426f90..e9a1cc646 100644
      // cur goes to the last row, the blocks are already in their rows from the block starts
      ggml_build_forward_expand(gf, ggml_cpy(ctx0,
          ggml_reshape_2d(ctx0, cur, n_embd, n_tokens),
-@@ -341,8 +407,10 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+@@ -341,8 +409,10 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
      const int64_t n_embd_k_gqa = n_embd_head*n_head_kv;
  
      // the message of controller ctrl, [n_embd, n_tokens]
@@ -107,7 +109,7 @@ index a4b426f90..e9a1cc646 100644
      };
  
      ggml_tensor * state   = recr->mctx->get_r_l(il);
-@@ -353,10 +421,17 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+@@ -353,10 +423,17 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
  
      // attention inputs: SWA layers mix one, full-attention layers one each for Q, K and V
      ggml_tensor * inputs[3] = {cur, cur, cur};
@@ -127,7 +129,7 @@ index a4b426f90..e9a1cc646 100644
          }
      }
  
-@@ -372,7 +447,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+@@ -372,7 +449,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
              inputs[j] = build_norm(inputs[j], layer.attn_norm, nullptr, LLM_NORM_RMS, il);
          }
      } else if (is_swa) {
@@ -138,7 +140,7 @@ index a4b426f90..e9a1cc646 100644
          inputs[1] = inputs[2] = inputs[0];
      } else {
          inputs[0] = build_norm(inputs[0], layer.attn_q_inp_norm, nullptr, LLM_NORM_RMS, il);
-@@ -536,11 +613,15 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+@@ -536,11 +615,15 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
      cb(ffn_inp, "ffn_inp", il);
  
      // MoE
@@ -156,7 +158,7 @@ index a4b426f90..e9a1cc646 100644
  
      cur = build_moe_ffn(cur,
              layer.ffn_gate_inp,
-@@ -568,8 +649,12 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+@@ -568,8 +651,12 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
  }
  
  void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vector<ggml_tensor *> & blocks) {
