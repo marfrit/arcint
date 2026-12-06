@@ -123,6 +123,14 @@ std::string decode_suffix_for(const GenerationStats& stats) {
                                      stats.stalled_steps == 1 ? "" : "s",
                                      stats.stall_total_seconds);
     }
+    // the looped 27B (contrib/llama.cpp 0305-0310): the pass count this request's loop ran at, on
+    // the decode line where the answer's own cost is named. Printed only when it is set, so a
+    // request to any other model keeps the line it always had.
+    if (stats.loop_passes > 0) decode_suffix += log::format(" | loop passes %d", stats.loop_passes);
+    // the looped 27B (contrib/llama.cpp 0305-0314): the pass count this request's loop ran at, on
+    // the decode line where the answer's own cost is named. Printed only when it is set, so a
+    // request to any other model keeps the line it always had.
+    if (stats.loop_passes > 0) decode_suffix += log::format(" | loop passes %d", stats.loop_passes);
     // loop-guard: the ladder's counters, printed only when one moved, so a
     // request without the switch keeps exactly the line it always had.
     if (loop_guard_moved(stats)) {
@@ -609,6 +617,19 @@ json props(const Context& ctx) {
                               for (const auto& [e, n] : dory_effort_map(st.dory.loops, st.dory.max_loops, unit_effort)) m[e] = n;
                               return m;
                           }()}};
+         }()},
+        // The looped 27B (arch qwen35_loop, contrib/llama.cpp 0305-0314): the pass count the context
+        // runs, what the file allows (loop.max_passes), what its cache rows cover and what it was
+        // trained at. null for every other model. The count belongs to the context and lives as long
+        // as the process: a request cannot ask for another one, and the switch is opt-in, so a
+        // `passes` of 1 with `switch` 0 is a looped file served unlooped.
+        {"qwen35_loop", [&]() {
+             if (!st.loop_present) return json(nullptr);
+             return json{{"passes", st.loop_passes},
+                         {"max_passes", st.loop_passes_max},
+                         {"reserved_passes", st.loop_passes_reserved},
+                         {"file_passes", st.loop_passes_file},
+                         {"switch", cfg.llama_qwen35_loop_passes}};
          }()},
         // The unit's --chat-template-kwarg defaults, next to the sampler's: the
         // typed enable_thinking and every generic key, as the value a request

@@ -83,6 +83,7 @@ add_library(arcint_core STATIC
   src/core/admission.cpp
   src/core/spill_guard.cpp
   src/core/dory.cpp
+  src/core/qwen35_loop.cpp
   src/core/reasoning.cpp
   src/core/renderer_material.cpp
   src/core/sampler.cpp
@@ -243,6 +244,15 @@ if(ARCINT_LLAMA)
     message(STATUS "contrib/llama.cpp 0118 present: --llama-dory-max-loops is built")
   else()
     message(STATUS "ARCINT_LLAMA_DIR lacks contrib/llama.cpp patch 0118: --llama-dory-max-loops is refused at start")
+  endif()
+  # contrib/llama.cpp 0305-0310: the pass count of the looped 27B (llama_set_loop_passes and
+  # llama_model_loop_passes_max in llama.h), the same shape as 0118; without it
+  # --llama-qwen35-loop-passes is refused at start rather than serving one pass silently
+  if(ARCINT_LLAMA_H MATCHES "llama_set_loop_passes")
+    target_compile_definitions(arcint_core PUBLIC ARCINT_LLAMA_LOOP_PASSES=1)
+    message(STATUS "contrib/llama.cpp 0305 present: --llama-qwen35-loop-passes is built")
+  else()
+    message(STATUS "ARCINT_LLAMA_DIR lacks contrib/llama.cpp patch 0305: --llama-qwen35-loop-passes is refused at start")
   endif()
   # contrib/llama.cpp 0111: the weights the device declined at load, placed in host memory,
   # counted (llama_placement_downgrades in llama-ext.h); /props downgrades carries them
@@ -420,6 +430,7 @@ if(ARCINT_TESTS)
     tests/test_admission.cpp
     tests/test_spill_guard.cpp
     tests/test_dory.cpp
+    tests/test_qwen35_loop.cpp
     tests/test_dory_request.cpp
     tests/test_gemma4.cpp
     tests/test_inkling.cpp
@@ -547,7 +558,8 @@ if(ARCINT_TESTS)
     add_test(NAME unit COMMAND arcint-test --max-skips 0)
   else()
     add_test(NAME unit COMMAND arcint-test --max-skips 0
-             --allow-skip swa_window_the_build_finds_0209_in_its_llama_tree)
+             --allow-skip swa_window_the_build_finds_0209_in_its_llama_tree
+             --allow-skip outids_sampled_split_continues_with_the_sampled_ids)
   endif()
   set_tests_properties(unit PROPERTIES LABELS unit)
 

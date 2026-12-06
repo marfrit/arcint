@@ -16,6 +16,7 @@
 #include "core/spill_guard.h"
 #include "core/dory.h"
 #include "core/prefix_reuse.h"
+#include "core/qwen35_loop.h"
 #include "core/swa_window.h"
 #include "exec/kv_prefix.h"
 #include "core/markers.h"
@@ -730,6 +731,12 @@ public:
                 kv_overrides_.push_back(llama_model_kv_override{});   // the terminator: an empty key
                 mp.kv_overrides = kv_overrides_.data();
             }
+            // The looped 27B (contrib/llama.cpp 0305-0314) takes the opposite shape from dory here,
+            // on purpose: --llama-qwen35-loop-passes is the count the CONTEXT runs, and the rows it
+            // runs on are reserved at the load by the engine's own LLAMA_QWEN35_LOOP_PASSES, which
+            // arcint does NOT overwrite from a flag. Setting it would make a served count silently
+            // shrink the reserve, and every later count above it would have no rows to run on. What
+            // the load installed is read back below and refused against there (core/qwen35_loop.h).
         }
         const auto t_load     = clock_type::now();
         std::string model_buffer_lines;
@@ -911,6 +918,37 @@ public:
 #else
         if (admitted.model == AdmittedModel::Dory1_0_4B)
             throw std::runtime_error("a dory model: this build's llama.cpp lacks contrib/llama.cpp patch 0108");
+#endif
+        // The looped 27B: what the file allows, what the load reserved and what the context runs,
+        // read back from the engine (contrib/llama.cpp 0306) rather than believed from the flag, so
+        // that a looped file cannot be served as an unlooped one by accident.
+#ifdef ARCINT_LLAMA_LOOP_PASSES
+        if (a == "qwen35_loop") {
+            loop_.present  = true;
+            loop_.max      = static_cast<int>(llama_model_loop_passes_max(model_));
+            loop_.reserved = static_cast<int>(llama_model_loop_passes_reserved(model_));
+            loop_.file     = static_cast<int>(llama_model_loop_passes_default(model_));
+            // the rows a pass costs are the core's blocks, and the file states the core (the engine
+            // sizes its slot space the same way: n_slot = n_phys + (reserved - 1) * (end - start))
+            auto loop_meta = [&](const std::string& key) {
+                char buf[64] = {};
+                return llama_model_meta_val_str(model_, key.c_str(), buf, sizeof(buf)) >= 0 ? std::atoi(buf) : 0;
+            };
+            loop_.core = loop_meta(a + ".loop.end") - loop_meta(a + ".loop.start");
+            loop_passes_ask_ = cfg.llama_qwen35_loop_passes;
+            if (const std::string no = qwen35_loop_refusal(loop_passes_ask_, loop_, spec_ != nullptr); !no.empty())
+                throw std::runtime_error(no);
+            status_.loop_present         = loop_.present;
+            status_.loop_passes_max      = loop_.max;
+            status_.loop_passes_reserved = loop_.reserved;
+            status_.loop_passes_file     = loop_.file;
+            log::info("load", "qwen35_loop: the file allows %d passes (it was trained at %d), the load reserved rows for %d, the context runs %d%s",
+                      loop_.max, loop_.file, loop_.reserved, loop_passes_ask_ > 0 ? loop_passes_ask_ : qwen35_loop_implicit_passes(),
+                      loop_passes_ask_ > 0 ? "" : " (no --llama-qwen35-loop-passes: one pass is the unlooped model)");
+        }
+#else
+        if (a == "qwen35_loop" && cfg.llama_qwen35_loop_passes > 0)
+            throw std::runtime_error("--llama-qwen35-loop-passes: this build's llama.cpp lacks contrib/llama.cpp patch 0305");
 #endif
         // The "runs" tier parses no tool calls, so --tool-grammar would constrain a syntax no
         // caller reads: refused at start.
@@ -1252,6 +1290,32 @@ public:
             dory_ctx_loops_  = status_.dory.loops;
             slot_loops_.assign(static_cast<size_t>(lanes_), status_.dory.loops);
         }
+#ifdef ARCINT_LLAMA_LOOP_PASSES
+        // The pass count once per context, before a lane exists: the dory frame sets its count per
+        // lane between decodes, a request can move it, and a change clears that lane's memory. There
+        // is no per-request lever here (nothing in the request says how many passes it wants) and the
+        // geometry cannot say whether a lane's cached GDN states were written at another count, so
+        // the count is the process's, set before the first decode. Read back, and a context that does
+        // not run it is a refusal: the rule of a dory loop count that did not take effect.
+        if (loop_passes_ask_ > 0 && loop_.present) {
+            if (!llama_set_loop_passes(ctx_, static_cast<uint32_t>(loop_passes_ask_))) {
+                if (const std::string no = qwen35_loop_refusal(loop_passes_ask_, loop_, spec_ != nullptr); !no.empty())
+                    throw std::runtime_error(no);
+                throw std::runtime_error("llama_set_loop_passes(" + std::to_string(loop_passes_ask_) +
+                                         ") was refused for a count the file allows and the load reserved");
+            }
+            loop_.passes = static_cast<int>(llama_get_loop_passes(ctx_));
+            if (loop_.passes != loop_passes_ask_)
+                throw std::runtime_error("the context runs " + std::to_string(loop_.passes) + " passes, --llama-qwen35-loop-passes asked for " +
+                                         std::to_string(loop_passes_ask_) + ": the count did not take effect");
+            status_.loop_passes = loop_.passes;
+            log::info("load", "qwen35_loop: the context runs %d passes of the %d the file allows (a count that changes clears the cache and re-prefills)",
+                      loop_.passes, loop_.max);
+        } else if (loop_.present) {
+            loop_.passes      = static_cast<int>(llama_get_loop_passes(ctx_));
+            status_.loop_passes = loop_.passes;
+        }
+#endif
         comb_decoding_.assign(static_cast<size_t>(lanes_), false);
         comb_stalled_.assign(static_cast<size_t>(lanes_), false);
         // context checkpoints only where llama.cpp makes them: a memory that
@@ -2112,6 +2176,12 @@ public:
         stats.prompt_tokens = static_cast<int>(prompt.size());
         // the count this request is served at, named in the response even where it ends before a decode
         if (dory_turn_) stats.dory_loops = dory_run_loops(in.dory_loops, status_.dory.loops);
+#ifdef ARCINT_LLAMA_LOOP_PASSES
+        // the looped 27B: the count this request runs at, the same way dory names its loop count in
+        // the response's stats line. The context holds it for the life of the process, so a request
+        // cannot ask for another one, and with the switch off it is the engine's default.
+        if (loop_.passes > 0) stats.loop_passes = loop_.passes;
+#endif
         if (prompt.empty()) return FinishReason::Stop;
         if (static_cast<int>(prompt.size()) >= cap) {
             log::warn("slot", "lane %d: prompt of %zu tokens does not fit n_ctx %d", seq, prompt.size(), cap);
@@ -3591,6 +3661,18 @@ private:
             }
         }
 #endif
+#ifdef ARCINT_LLAMA_LOOP_PASSES
+        // the context's count, set once at the load, and nothing here changes it: the only thing that
+        // loses it is a memory clear, which the loop series makes a no-op for this arch. A context
+        // that no longer runs the served count would be an unlogged serving difference at the answer.
+        if (loop_passes_ask_ > 0) {
+            const uint32_t here = llama_get_loop_passes(ctx_);
+            if (static_cast<int>(here) != loop_passes_ask_) {
+                log::error("llama", "the context runs %u passes, not the served %d", here, loop_passes_ask_);
+                return false;
+            }
+        }
+#endif
         llama_batch_ext* b = llama_batch_ext_init(ctx_);
         for (size_t i = 0; i < n; ++i) {
             const int32_t idx = llama_batch_ext_add_token(b, seq, toks[i]);
@@ -3744,6 +3826,15 @@ private:
     bool                                  comb_leader_   = false;
     std::vector<bool>                     comb_decoding_;   // per lane: in its decode loop
     std::vector<bool>                     comb_stalled_;    // per lane: missed a round's deadline
+    // the looped 27B: the frame that sets the pass count once per context (patch 0306). The count
+    // belongs to the context, not to a lane and not to a request: dory keeps a per-lane value so a
+    // request can raise or lower it between decodes and a change clears that lane's memory. There is
+    // no per-request knob for the loop, and the geometry cannot answer whether a lane's cached GDN
+    // states already hold the recurrent span, so the count is fixed for the process and every lane's
+    // cells are written at it. want is the flag's number (0: off, the context keeps the engine's
+    // default), got is what llama_get_loop_passes answered after the set.
+    int                                   loop_passes_ask_ = 0;  // --llama-qwen35-loop-passes (0: off)
+    LoopServed                            loop_;                 // what the load installed and the context runs
     uint64_t                              n_combined_    = 0;   // steps shared with another lane's
     uint64_t                              n_uneven_      = 0;   // of them, verifies of different lengths
     std::chrono::microseconds             comb_wait_{ 20000 };
