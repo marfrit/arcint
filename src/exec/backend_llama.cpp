@@ -15,6 +15,7 @@
 #include "core/admission.h"
 #include "core/spill_guard.h"
 #include "core/dory.h"
+#include "core/prefix_reuse.h"
 #include "core/swa_window.h"
 #include "exec/kv_prefix.h"
 #include "core/markers.h"
@@ -2143,13 +2144,19 @@ public:
                 const bool swa_ok = !(swa_window_ && n_swa_ > 0) ||
                                     swa_window_trim_complete(n_swa_, llama_memory_attn_seq_pos_min(mem, seq), common);
                 if (!swa_ok || !llama_memory_seq_rm(mem, seq, static_cast<llama_pos>(common), -1)) {
-                    const Checkpoint* c = in.cache_prompt ? restore_ckpt_locked(seq, common) : nullptr;
+                    const size_t       prefix = common;
+                    PrefixCheckpoint   ck     = PrefixCheckpoint::none;
+                    const Checkpoint*  c      = in.cache_prompt ? restore_ckpt_locked(seq, common) : nullptr;
                     if (c != nullptr && llama_memory_seq_rm(mem, seq, static_cast<llama_pos>(c->n_tokens), -1)) {
                         common = c->n_tokens;
+                        ck     = PrefixCheckpoint::restored;
                     } else {
+                        if (c != nullptr) ck = PrefixCheckpoint::cut_refused;
                         llama_memory_seq_rm(mem, seq, -1, -1);
                         common = 0;
                     }
+                    log::warn("slot", "%s", prefix_reuse_refused_line(seq, have.size(), prefix, swa_ok, false, ck,
+                                                                      common, prompt.size(), common).c_str());
                 }
             }
             drop_ckpts_after_locked(seq, common);
@@ -2761,12 +2768,22 @@ private:
                 const bool swa_ok = !(swa_window_ && n_swa_ > 0) ||
                                     swa_window_trim_complete(n_swa_, llama_memory_attn_seq_pos_min(llama_get_memory(ctx_), seq), common);
                 const Checkpoint* c = nullptr;
+                const size_t      prefix = common;
+                bool              target_refused = false;
                 if (!swa_ok || !llama_memory_seq_rm(llama_get_memory(ctx_), seq, static_cast<llama_pos>(common), -1)) {
+                    target_refused = true;
                     c      = in.cache_prompt ? restore_ckpt_locked(seq, common) : nullptr;
                     common = c != nullptr ? c->n_tokens : 0;
                 }
-                if (!spec_->seq_rm(seq, common)) common = 0;
+                const bool spec_refused = !spec_->seq_rm(seq, common);
+                if (spec_refused) common = 0;
                 else if (c != nullptr) spec_->set_carried_state(seq, common, c->dft_state);
+                if (target_refused || spec_refused) {
+                    const PrefixCheckpoint ck = spec_refused || c == nullptr ? PrefixCheckpoint::none
+                                                                               : PrefixCheckpoint::restored;
+                    log::warn("slot", "%s", prefix_reuse_refused_line(seq, have.size(), prefix, swa_ok, spec_refused && !target_refused,
+                                                                      ck, common, n_pre + 1, common).c_str());
+                }
             }
             drop_ckpts_after_locked(seq, common);
             have.resize(common);
