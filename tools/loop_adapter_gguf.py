@@ -823,7 +823,13 @@ def build(adapter, sidecar_path, out, mode_sidecar=None, base=None, mode_keys=Fa
             raise SpecError("%s: block_count %d has no blk.%d for the coda (the loop needs %d..%d)"
                             % (base.path, n_layer, core_end + coda_layers - 1, core_start,
                                core_end + coda_layers - 1))
-        if mirror:
+        # The loader reads its hparams under its own arch prefix, and a trunk converted
+        # without the mirror keeps qwen4exp.context_length: the real IQ3_S trunk then came
+        # up as "key not found in model: qwen4exp_loop.context_length". So the alias copy is
+        # the default whenever the trunk prefix differs from the loop arch; --mirror-hparams
+        # forces it, --no-mirror-hparams writes the pass-through bytes on purpose.
+        want_mirror = mirror if mirror is not None else trunk_arch != ARCH
+        if want_mirror:
             for k, t, raw in base.kv:
                 if k.startswith(trunk_arch + "."):
                     alias = ARCH + k[len(trunk_arch):]
@@ -1019,8 +1025,11 @@ def parse_args(argv=None):
     ap.add_argument("--with-mode-keys", action="store_true",
                     help="also write the mode keys FX-core may read (s_hat_mode, mixer_source, "
                          "loop_cd_rms_mode, loop_cd_rms_match, max_trained_passes)")
-    ap.add_argument("--mirror-hparams", action="store_true",
-                    help="with --base-gguf: also copy the trunk's hparams under the %s prefix" % ARCH)
+    ap.add_argument("--mirror-hparams", action="store_true", default=None,
+                    help="copy the trunk's hparams under the loop arch's prefix (the default "
+                         "when the trunk is qwen4exp-shaped; a file without it does not load)")
+    ap.add_argument("--no-mirror-hparams", dest="mirror_hparams", action="store_false",
+                    help="write the trunk's metadata as it is, no %s aliases" % ARCH)
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--check", action="store_true", help="re-read the written file and verify its counts")
     g.add_argument("--verify-only", action="store_true", help="verify --out, convert nothing")

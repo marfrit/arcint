@@ -617,6 +617,24 @@ class TestBaseMode(Temp):
         self.assertEqual(g.scalar("qwen4exp_loop.block_count"), 48)
         self.assertEqual(g.scalar("qwen4exp_loop.embedding_length"), HIDDEN)
 
+    def test_mirror_is_the_default_for_a_trunk_shaped_base(self):
+        """A base conversion without the flag still gets the loop arch's own hparams:
+        a real trunk converted without them came up as "key not found in model:
+        qwen4exp_loop.context_length", so the alias copy is not an option a user forgets."""
+        base, _trunks, _kv = self.small_base()
+        out, _sp = self.convert(out="full.gguf", argv_extra=["--base-gguf", base])
+        g = lag.Gguf(out)
+        self.assertEqual(g.scalar("qwen4exp_loop.embedding_length"), HIDDEN)
+        self.assertEqual(g.scalar("qwen4exp_loop.block_count"), 48)
+
+    def test_no_mirror_writes_the_pass_through(self):
+        base, _trunks, _kv = self.small_base()
+        out, _sp = self.convert(out="full.gguf",
+                                argv_extra=["--base-gguf", base, "--no-mirror-hparams"])
+        g = lag.Gguf(out)
+        self.assertFalse(g.has("qwen4exp_loop.block_count"))
+        self.assertEqual(g.scalar("qwen4exp.block_count"), 48)
+
     def test_foreign_arch_is_refused(self):
         base, _trunks, _kv = self.small_base()
         g = lag.Gguf(base)
