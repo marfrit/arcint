@@ -328,6 +328,44 @@ TEST(props_reports_the_dory_loops_and_kv_mode) {
     }
 }
 
+// The looped 27B (contrib/llama.cpp 0305-0314): what a served loop must say out loud - the
+// count the context runs, the file's ceiling, the reserve's rows - and null for every other model.
+TEST(props_reports_the_looped_27b_and_what_its_reserve_costs) {
+    {
+        Config cfg;
+        cfg.llama_qwen35_loop_passes = 3;
+        FakeBackend backend;
+        backend.st.loaded               = true;
+        backend.st.arch                 = "qwen35_loop";
+        backend.st.n_layer              = 64;   // the weights' blocks, not the slot space
+        backend.st.loop_present         = true;
+        backend.st.loop_passes          = 3;
+        backend.st.loop_passes_max      = 8;
+        backend.st.loop_passes_reserved = 8;
+        backend.st.loop_passes_file     = 4;
+        backend.st.loop_state_rows      = 176;  // 64 + (8 - 1) x 16
+        SlotPool slots(1);
+        Context  ctx{&cfg, &backend, &slots};
+        const nlohmann::json j = lgc::api::props(ctx);
+        const auto&            l = j.at("qwen35_loop");
+        CHECK_EQ(l.at("passes").get<int>(), 3);
+        CHECK_EQ(l.at("max_passes").get<int>(), 8);
+        CHECK_EQ(l.at("reserved_passes").get<int>(), 8);
+        CHECK_EQ(l.at("file_passes").get<int>(), 4);
+        CHECK_EQ(l.at("switch").get<int>(), 3);
+        // the reserve is why T = 4 pays 8 passes of memory, and the row count is where that shows
+        CHECK_EQ(l.at("state_rows").get<int>(), 176);
+        CHECK_EQ(j.at("model").at("n_layer").get<int>(), 64);
+    }
+    {
+        Config      cfg;
+        FakeBackend backend;   // any other model
+        SlotPool    slots(1);
+        Context     ctx{&cfg, &backend, &slots};
+        CHECK(lgc::api::props(ctx).at("qwen35_loop").is_null());
+    }
+}
+
 // --llama-dory-max-loops: /props names the largest count a request may run and, with it on, the
 // effort -> loops map. Off: max_loops 0 and effort_loops null, nothing else moves.
 TEST(props_reports_the_dory_max_loops_and_the_effort_map) {

@@ -837,11 +837,13 @@ public:
         // function that is unit-tested with no model. The geometry's key length
         // is the architecture's own metadata key (absent: 0).
         ModelGeometry geometry;
-        // a looped model's llama_model_n_layer is the executed count (112 at 2 loops, 192 at 4):
-        // admission matches the physical blocks, the file's block_count (contrib/llama.cpp 0108)
+        // a looped model's llama_model_n_layer is the executed count (112 at 2 loops, 192 at 4), and for
+        // the looped 27B it is the cache-slot space the reserve sizes (176 at 8 passes of a 16-block
+        // core): admission matches the physical blocks, the file's block_count (contrib/llama.cpp 0108)
 #ifdef ARCINT_LLAMA_DORY
-        geometry.n_layer   = (a == "dory" || a == "inkling2_loop") ? llama_model_n_layer_physical(model_)
-                                                                 : llama_model_n_layer(model_);
+        geometry.n_layer = (a == "dory" || a == "inkling2_loop" || a == "qwen35_loop")
+                               ? llama_model_n_layer_physical(model_)
+                               : llama_model_n_layer(model_);
 #else
         geometry.n_layer   = llama_model_n_layer(model_);
 #endif
@@ -949,6 +951,10 @@ public:
             if (const std::string no = qwen35_loop_refusal(loop_passes_ask_, loop_, spec_ != nullptr); !no.empty())
                 throw std::runtime_error(no);
             status_.loop_present         = loop_.present;
+            // the slot space the reserve pays for: llama_model_n_layer carries it for this arch, and
+            // it is the number an operator needs to know the switch's cost (64 + 7 x 16 = 176 rows
+            // per sequence for the shipped file at its default reserve of 8)
+            status_.loop_state_rows = static_cast<int>(llama_model_n_layer(model_));
             status_.loop_passes_max      = loop_.max;
             status_.loop_passes_reserved = loop_.reserved;
             status_.loop_passes_file     = loop_.file;
@@ -1490,8 +1496,16 @@ public:
         status_.loaded      = true;
         status_.n_ctx       = n_ctx_;
         status_.n_ctx_train = llama_model_n_ctx_train(model_);
-        // a looped model reports the weights' blocks here and the executed layers under /props "dory"
+        // a looped model reports the weights' blocks here and the executed layers under /props "dory";
+        // the looped 27B's executed count is its slot space, so the same choice, and /props "qwen35_loop"
+        // carries the reserve's rows
+#ifdef ARCINT_LLAMA_DORY
+        status_.n_layer =
+            status_.dory_present ? status_.dory.physical_layers
+                                 : (status_.loop_present ? llama_model_n_layer_physical(model_) : llama_model_n_layer(model_));
+#else
         status_.n_layer     = status_.dory_present ? status_.dory.physical_layers : llama_model_n_layer(model_);
+#endif
         status_.weights_bytes = llama_model_size(model_);
         status_.kv_precision  = llama_kv_dtype(cfg);
         status_.kv_stream.resident_mib = cfg.llama_kv_resident_mib;

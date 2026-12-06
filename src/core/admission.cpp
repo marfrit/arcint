@@ -61,16 +61,18 @@ bool is_qwen35_agent(std::string_view arch, const ModelGeometry& g) {
 
 // The looped edition of that same agent (`qwen35_loop`: Qwen3.8-27B-Loop, the loop series 0305-0314) —
 // the same weights read by the same trunk, the same widths, the same dialect, admitted under the same
-// tier (operator 06.12.2026). Its layer count is a CACHE-SLOT space, not an executed count: 36 physical
-// blocks (16 base + 4 core + 16 coda) and a reserve of 8 passes give 36 + 7 x 4 = 64 rows, and the
-// reserve is a memory knob the operator may lower (`code`: 0306's loader, n_slot = n_phys +
-// (reserved - 1) * n_core). So the count cannot be an equality here the way it is for the plain file:
-// every row count the family's own slot space can hold keeps the size's tier, and a lower reserve must
-// not silently move the file to the neutral dialect. What makes the file the measured artifact is the
-// arch name — which only a GGUF with a valid loop schema gets, the loader refusing one without it —
-// plus the widths and the vocabulary of is_qwen35_agent.
+// tier (operator 06.12.2026). The count it is matched on is the PHYSICAL block count, 64 as for the
+// plain file: what the loop adds is a cache-slot space — the shipped file is 64 blocks with a 16-block
+// core (prelude 0..23, core 24..39, coda 40..63) and a reserve of 8 passes, so its row space is
+// 64 + 7 x 16 = 176 and the engine's plain count answers that (`code`: 0306's n_slot = n_phys +
+// (reserved - 1) * n_core, then n_layer_all = n_slot + n_nextn) — and the reserve is a memory knob the
+// operator may lower. An identity that moved with it would move the dialect and the tier with it, so
+// the count here has to be the one the weights have: the backend passes llama_model_n_layer_physical,
+// as it does for dory and inkling2_loop. What makes the file the measured artifact is the arch name —
+// which only a GGUF with a valid loop schema gets, the loader refusing one without it — plus the widths
+// and the vocabulary of is_qwen35_agent.
 bool is_qwen35_loop_agent(std::string_view arch, const ModelGeometry& g) {
-    return arch == "qwen35_loop" && g.n_layer > 0 && g.n_layer <= 64 && g.n_embd == 5120 && g.n_head == 24 &&
+    return arch == "qwen35_loop" && g.n_layer == 64 && g.n_embd == 5120 && g.n_head == 24 &&
            g.n_head_kv == 4 && g.head_dim == 256 && g.n_vocab == 248320;
 }
 

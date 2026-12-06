@@ -212,10 +212,13 @@ struct ModelStatus {
 
     // The looped 27B (arch qwen35_loop, contrib/llama.cpp 0305-0314): the pass count the context
     // runs, the file's ceiling (loop.max_passes), the passes its cache rows cover and the count it
-    // was trained at (loop.count). present is false for every other model and for the stub, which
-    // /props prints as null.
+    // was trained at (loop.count), and the row space that reserve costs the sequence: the looped
+    // trunk's blocks plus (reserved - 1) * (loop.end - loop.start) slot rows, which is what
+    // llama_model_n_layer answers for this arch (n_layer_physical answers the blocks). present is
+    // false for every other model and for the stub, which /props prints as null.
     bool loop_present          = false;
     int    loop_passes = 0, loop_passes_max = 0, loop_passes_reserved = 0, loop_passes_file = 0;
+    int    loop_state_rows     = 0;
 
     // The KV precision actually served, as --llama-kv set it ("f16", "q8_0",
     // "q8_0:q4_0"; config.h's llama_kv_dtype): /props reads this instead of

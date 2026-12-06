@@ -629,6 +629,10 @@ json props(const Context& ctx) {
                          {"max_passes", st.loop_passes_max},
                          {"reserved_passes", st.loop_passes_reserved},
                          {"file_passes", st.loop_passes_file},
+                         // the recurrent rows the reserve costs each sequence: blocks + (reserved - 1)
+                         // * (loop.end - loop.start), so T = 4 on a file that allows 8 pays 8 passes
+                         // of memory until LLAMA_QWEN35_LOOP_PASSES says otherwise
+                         {"state_rows", st.loop_state_rows},
                          {"switch", cfg.llama_qwen35_loop_passes}};
          }()},
         // The unit's --chat-template-kwarg defaults, next to the sampler's: the

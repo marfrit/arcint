@@ -3,6 +3,8 @@
 #include "core/toolcall.h"
 #include "harness.h"
 
+#include <fstream>
+#include <sstream>
 #include <string>
 
 using namespace lgc;
@@ -131,25 +133,48 @@ TEST(admission_a_near_miss_keeps_the_family_and_is_runs_not_refused) {
 // was not in the table at all, so a looped file took AdmittedModel::None and the NEUTRAL dialect:
 // the model family's tool calls parsed as plain text on a served looped file.
 //
-// The layer count of a looped file is its CACHE-SLOT space, not an executed count: the shipped file
-// has 36 physical blocks (16 base + 4 core + 16 coda) and reserves 8 passes, so it reports
-// 36 + 7 x 4 = 64 rows (`code`: 0306's loader, n_slot = n_phys + (reserved - 1) * n_core). Lowering
-// the reserve with the engine's own knob is a memory decision, not a different model: every row
-// count of the same artifact's slot space keeps the identity AND the tier.
+// The layer count of a looped file is its CACHE-SLOT space, not the blocks the weights have: the
+// shipped 27B is 64 physical blocks (24 prelude + 16 core + 24 coda, core_start 24 core_end 40) and
+// reserves 8 passes of 16 core rows, so llama_model_n_layer answers 64 + 7 x 16 = 176 (`code`:
+// 0306's n_slot = n_phys + (reserved - 1) * n_core and n_layer_all = n_slot + n_nextn, against
+// SPEC-looped-27b.md's layer map). The identity of a model cannot depend on a memory knob - a
+// reserve lowered to save VRAM would move a served file out of its tier and its dialect - so the
+// backend hands admission the PHYSICAL count, the same choice dory and inkling2_loop already make
+// (contrib/llama.cpp 0108), and 64 here means blocks, not rows.
 TEST(admission_the_looped_27b_is_the_27b_agent) {
-    const ModelGeometry looped_full_reserve = qwen35_agent();   // 64 rows: the shipped reserve
-    CHECK(a("qwen35_loop", looped_full_reserve).model == AdmittedModel::Qwen35);
-    CHECK(a("qwen35_loop", looped_full_reserve).tier == AdmissionTier::Optimized);
-    // the same artifact with a smaller reserve: 48 rows (4 passes), 40 (2), 36 (1) — memory, not identity
-    for (int rows : {48, 40, 36}) {
-        ModelGeometry g = looped_full_reserve;
-        g.n_layer = rows;
-        CHECK(a("qwen35_loop", g).model == AdmittedModel::Qwen35);
-        CHECK(a("qwen35_loop", g).tier == AdmissionTier::Optimized);
+    const ModelGeometry looped = qwen35_agent();   // 64 physical blocks, the shipped file
+    CHECK(a("qwen35_loop", looped).model == AdmittedModel::Qwen35);
+    CHECK(a("qwen35_loop", looped).tier == AdmissionTier::Optimized);
+    // and the same promise the plain file has: same identity, same dialect
+    CHECK(a("qwen35", looped).tier == a("qwen35_loop", looped).tier);
+    CHECK(dialect_of(a("qwen35_loop", looped).model) == ChatDialect::Qwen);
+    CHECK(!dialect_of(a("qwen35_loop", looped).model).neutral());
+}
+
+TEST(admission_a_looped_file_is_not_matched_on_its_slot_space) {
+    // the executed counts of the shipped file's reserve (SPEC: max_passes 8, core 16). A geometry
+    // built on the slot space is not this artifact's block count, and admitting it would make the
+    // tier depend on LLAMA_QWEN35_LOOP_PASSES: 176 rows at the default reserve, 112 at 4 passes.
+    for (int rows : {176, 112, 80, 352}) {
+        ModelGeometry g = qwen35_agent();
+        g.n_layer       = rows;
+        CHECK(a("qwen35_loop", g).model == AdmittedModel::Qwen35);   // the family is still named
+        CHECK(a("qwen35_loop", g).tier == AdmissionTier::Runs);      // but this is not its blocks
     }
-    // and it speaks the family's dialect, not the neutral one: that is what the item is for
-    CHECK(dialect_of(a("qwen35_loop", looped_full_reserve).model) == ChatDialect::Qwen);
-    CHECK(!dialect_of(a("qwen35_loop", looped_full_reserve).model).neutral());
+}
+
+// The accessor is the fix: a call site that reads the plain count silently serves the shipped file
+// as an unknown size, so the branch has to name the looped arch next to dory and inkling2_loop.
+TEST(the_backend_admits_a_looped_file_on_physical_blocks) {
+    std::ifstream in(std::string(ARCINT_SOURCE_DIR) + "/src/exec/backend_llama.cpp");
+    CHECK(in.good());
+    std::stringstream ss;
+    ss << in.rdbuf();
+    std::string nows;
+    for (char c : ss.str())
+        if (c != ' ' && c != '\t' && c != '\n' && c != '\r') nows += c;
+    CHECK(nows.find("(a==\"dory\"||a==\"inkling2_loop\"||a==\"qwen35_loop\")?llama_model_n_layer_physical(model_)") !=
+          std::string::npos);
 }
 
 TEST(admission_a_looped_file_of_another_size_keeps_no_promise) {
@@ -166,7 +191,7 @@ TEST(admission_a_looped_file_of_another_size_keeps_no_promise) {
         CHECK(d.model == AdmittedModel::Qwen35);   // the family is named by the arch
         CHECK(d.tier == AdmissionTier::Runs);       // but it is not the measured size
     }
-    // more rows than the family's slot space can hold is not this artifact
+    // blocks the weights do not have are not the measured size, whichever count they came from
     ModelGeometry wide = qwen35_agent();
     wide.n_layer = 92;
     CHECK(a("qwen35_loop", wide).tier == AdmissionTier::Runs);
