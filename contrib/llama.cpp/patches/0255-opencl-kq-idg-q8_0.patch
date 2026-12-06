@@ -1,10 +1,10 @@
 0255: the grouped expert matvec's Q8_0 arm -- kernel_mul_mv_idg_q8_0_q8_1 beside the IQ4_NL one, its clCreateKernel in the second program, and the Q8_0 decode site's gate, bounds and launch.
 
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 62914ee..2aac5c7 100644
+index 53a3416bd..2b862ca87 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -3230,6 +3230,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -4853,6 +4853,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
                                  GGML_LOG_WARN("ggml_opencl: the grouped expert matvec is not built; the per-pair matvec stays\n");
                              } else {
                                  CL_CHECK((backend_ctx->kernel_mul_mv_idg_iq4_nl_q8_1 = clCreateKernel(idg_prog, "kernel_mul_mv_idg_iq4_nl_q8_1", &err), err));
@@ -12,7 +12,7 @@ index 62914ee..2aac5c7 100644
                                  CL_CHECK(clReleaseProgram(idg_prog));
                              }
                          }
-@@ -40119,6 +40120,23 @@ static bool ggml_cl_mul_mat_id_q8_0(ggml_backend_opencl_context * backend_ctx, c
+@@ -50637,6 +50638,23 @@ static bool ggml_cl_mul_mat_id_q8_0(ggml_backend_opencl_context * backend_ctx, c
      if ((ln > 6 && strcmp(nm + ln - 6, ".slots") == 0) || (ln > 5 && strcmp(nm + ln - 5, ".bank") == 0)) {
          return false;
      }
@@ -36,7 +36,7 @@ index 62914ee..2aac5c7 100644
      const int n_vals = ne00 * ne11 * ne12;
      ggml_cl_kq_quantize_src1(backend_ctx, src1, n_vals, dst);
      ggml_tensor_extra_cl_q8_0 * e0 = (ggml_tensor_extra_cl_q8_0 *) soa0->extra;
-@@ -40131,6 +40149,47 @@ static bool ggml_cl_mul_mat_id_q8_0(ggml_backend_opencl_context * backend_ctx, c
+@@ -50649,6 +50667,47 @@ static bool ggml_cl_mul_mat_id_q8_0(ggml_backend_opencl_context * backend_ctx, c
      const cl_ulong nb1 = dst->nb[1];
      const cl_ulong nb2 = dst->nb[2];
      const cl_ulong res = (cl_ulong) n_vals;
@@ -85,10 +85,10 @@ index 62914ee..2aac5c7 100644
      cl_kernel kernel = backend_ctx->kernel_mul_mv_id_q8_0_q8_1;
      CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &e0->q));
 diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl b/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
-index 0573c04..792787d 100644
+index 8b3d7321a..e33ac42ca 100644
 --- a/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
 +++ b/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
-@@ -2691,4 +2691,40 @@ kernel void kernel_mul_mv_idg_iq4_nl_q8_1(global const uchar * q, ulong offq, gl
+@@ -2735,4 +2735,40 @@ kernel void kernel_mul_mv_idg_iq4_nl_q8_1(global const uchar * q, ulong offq, gl
      }
  }
  

@@ -1,8 +1,10 @@
+0193: flash attn port op sources
+
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index 8661cf4..2cdaeff 100644
+index 390f8c394..14032bff4 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
-@@ -229,9 +229,16 @@
+@@ -56,9 +56,16 @@
  // source index beyond the array is undefined behaviour; the static_assert in
  // ggml-impl.h keeps the two constants in step.
  // 0140: 14, so the indexed bias table/indices at 12/13 fit beside the paged sources.
@@ -21,7 +23,7 @@ index 8661cf4..2cdaeff 100644
  
  #ifndef GGML_MAX_NAME
  #   define GGML_MAX_NAME        64
-@@ -2573,6 +2580,40 @@ extern "C" {
+@@ -2385,6 +2392,40 @@ extern "C" {
              struct ggml_tensor * table,
              struct ggml_tensor * indices);
  
@@ -63,10 +65,10 @@ index 8661cf4..2cdaeff 100644
      // sequence is pages->ne[0]*page_size rows long (the mask's ne[0]). pages (I32 [n_pages, n_tables]) holds page tables,
      // of which row `table` is used (e.g. one table per layer in one input). In it, entry i >= 0 is the pool page that
 diff --git a/ggml/src/ggml-impl.h b/ggml/src/ggml-impl.h
-index 7c68b0c..74fede7 100644
+index 08b73fcd8..f360ce85f 100644
 --- a/ggml/src/ggml-impl.h
 +++ b/ggml/src/ggml-impl.h
-@@ -203,6 +203,12 @@ static void ggml_set_op_params_f32(struct ggml_tensor * tensor, uint32_t i, floa
+@@ -236,6 +236,12 @@ static void ggml_set_op_params_f32(struct ggml_tensor * tensor, uint32_t i, floa
  #define GGML_FA_PARAM_BIAS_FLAG  15  // i32: 0 = no indexed bias, 1 = table and indices are set
  #define GGML_FA_SRC_BIAS_TABLE   12  // F32 contiguous [n_head, n_bins, n_query*n_streams]
  #define GGML_FA_SRC_BIAS_IDX     13  // I32 contiguous [n_kv, n_query*n_streams], values in [0, n_bins)
@@ -79,7 +81,7 @@ index 7c68b0c..74fede7 100644
  // the sources live in ggml_tensor::src[GGML_MAX_SRC]; an index past it is UB (window 266)
  #ifdef __cplusplus
  static_assert(GGML_FA_SRC_PLAN < GGML_MAX_SRC, "GGML_MAX_SRC must hold every paged FA source");
-@@ -210,12 +216,16 @@ static_assert(GGML_FA_SRC_BIAS_IDX < GGML_MAX_SRC, "GGML_MAX_SRC must hold the i
+@@ -243,12 +249,16 @@ static_assert(GGML_FA_SRC_BIAS_IDX < GGML_MAX_SRC, "GGML_MAX_SRC must hold the i
  static_assert(GGML_FA_SRC_PLAN < GGML_FA_SRC_BIAS_TABLE, "an indexed bias source must not overwrite a paged FA source");
  static_assert(GGML_FA_PARAM_BIAS_FLAG < GGML_MAX_OP_PARAMS/sizeof(int32_t), "op_params must hold the indexed bias flag");
  static_assert(GGML_FA_PARAM_PAGES_ROW < GGML_FA_PARAM_BIAS_FLAG, "the indexed bias flag must not overwrite a paged FA param");
@@ -97,10 +99,10 @@ index 7c68b0c..74fede7 100644
  
  static inline const uint32_t * ggml_flash_attn_ext_get_ready(const struct ggml_tensor * t) {
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 9a57c18..2f36ba4 100644
+index 62cc22b3d..30da58cef 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
-@@ -5692,6 +5692,51 @@ bool ggml_flash_attn_ext_has_indexed_bias(const struct ggml_tensor * a) {
+@@ -5800,6 +5800,51 @@ bool ggml_flash_attn_ext_has_indexed_bias(const struct ggml_tensor * a) {
      return ggml_get_op_params_i32(a, GGML_FA_PARAM_BIAS_FLAG) != 0;
  }
  
@@ -152,7 +154,7 @@ index 9a57c18..2f36ba4 100644
  void ggml_flash_attn_ext_add_indexed_bias(
          struct ggml_tensor * a,
          struct ggml_tensor * table,
-@@ -5714,8 +5759,16 @@ void ggml_flash_attn_ext_add_indexed_bias(
+@@ -5822,8 +5867,16 @@ void ggml_flash_attn_ext_add_indexed_bias(
      GGML_ASSERT(mask && mask->ne[0] == ggml_flash_attn_ext_n_kv(a));
      GGML_ASSERT(mask->ne[1] == q->ne[1]);
      GGML_ASSERT(mask->ne[2] == 1 && mask->ne[3] == q->ne[3]);

@@ -1,10 +1,10 @@
 0161: decide MoE or dense per qwen4exp layer from metadata and load dense FFN tensors
 
 diff --git a/gguf-py/gguf/constants.py b/gguf-py/gguf/constants.py
-index 0c98722..2df26bb 100644
+index 16ee0e640..9493c3b78 100644
 --- a/gguf-py/gguf/constants.py
 +++ b/gguf-py/gguf/constants.py
-@@ -3203,6 +3203,9 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
+@@ -4007,6 +4007,9 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
          MODEL_TENSOR.NEXTN_EH_PROJ,
          MODEL_TENSOR.NEXTN_ENORM,
          MODEL_TENSOR.NEXTN_HNORM,
@@ -15,34 +15,34 @@ index 0c98722..2df26bb 100644
          MODEL_TENSOR.NEXTN_HC_HEAD_DOWN,
          MODEL_TENSOR.NEXTN_HC_HEAD_UP,
 diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
-index 0dcec14..1cc7e4e 100644
+index 7a6cc8d0e..571356505 100644
 --- a/src/llama-arch.cpp
 +++ b/src/llama-arch.cpp
-@@ -231,6 +231,7 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
+@@ -259,6 +259,7 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
      { LLM_KV_EXPERT_GROUP_SCALE,                "%s.expert_group_scale"                },
      { LLM_KV_EXPERTS_PER_GROUP,                 "%s.experts_per_group"                 },
      { LLM_KV_MOE_EVERY_N_LAYERS,                "%s.moe_every_n_layers"                },
 +    { LLM_KV_MLP_ONLY_LAYERS,                   "%s.mlp_only_layers"                   },
      { LLM_KV_MOE_LATENT_SIZE,                   "%s.moe_latent_size"                   },
+     { LLM_KV_POST_NORM_EPS,                     "%s.post_norm_epsilon"                 },
      { LLM_KV_NEXTN_PREDICT_LAYERS,              "%s.nextn_predict_layers"              },
-     { LLM_KV_NUM_DEEPSTACK_LAYERS,              "%s.n_deepstack_layers"                },
 diff --git a/src/llama-arch.h b/src/llama-arch.h
-index 75e38da..7d64554 100644
+index fbd15859b..0d966c6c4 100644
 --- a/src/llama-arch.h
 +++ b/src/llama-arch.h
-@@ -236,6 +236,7 @@ enum llm_kv {
+@@ -263,6 +263,7 @@ enum llm_kv {
      LLM_KV_EXPERT_GROUP_SCALE,
      LLM_KV_EXPERTS_PER_GROUP,
      LLM_KV_MOE_EVERY_N_LAYERS,
 +    LLM_KV_MLP_ONLY_LAYERS,
      LLM_KV_MOE_LATENT_SIZE,
+     LLM_KV_POST_NORM_EPS,
      LLM_KV_NEXTN_PREDICT_LAYERS,
-     LLM_KV_NUM_DEEPSTACK_LAYERS,
 diff --git a/src/llama-hparams.cpp b/src/llama-hparams.cpp
-index 9dd6f60..f276f79 100644
+index b50731c52..d93ed86dc 100644
 --- a/src/llama-hparams.cpp
 +++ b/src/llama-hparams.cpp
-@@ -262,6 +262,14 @@ uint32_t llama_hparams::n_embd_s() const {
+@@ -277,6 +277,14 @@ uint32_t llama_hparams::n_embd_s() const {
      return ssm_d_state * ssm_d_inner;
  }
  
@@ -58,10 +58,10 @@ index 9dd6f60..f276f79 100644
      if (il < n_layer_all) {
          return is_recr_impl[il];
 diff --git a/src/llama-hparams.h b/src/llama-hparams.h
-index d8b3e0a..0fb31d7 100644
+index d4d10eeb0..765c225e5 100644
 --- a/src/llama-hparams.h
 +++ b/src/llama-hparams.h
-@@ -199,6 +199,9 @@ struct llama_hparams {
+@@ -206,6 +206,9 @@ struct llama_hparams {
  
      // for hybrid state space models
      std::array<uint32_t, LLAMA_MAX_LAYERS> is_recr_impl;
@@ -71,16 +71,16 @@ index d8b3e0a..0fb31d7 100644
  
      // for State Space Models
      uint32_t ssm_d_conv  = 0;
-@@ -335,7 +338,7 @@ struct llama_hparams {
+@@ -378,7 +381,7 @@ struct llama_hparams {
      uint32_t dsv4_hash_layer_count     = 0;
      float    dsv4_compress_rope_base   = 0.0f;
      float    dsv4_hc_eps               = 0.0f;
 -    std::array<uint32_t, LLAMA_MAX_LAYERS> dsv4_compress_ratios;
 +    std::array<uint32_t, LLAMA_MAX_LAYERS> dsv4_compress_ratios = {};
  
-     // 0 = full rank (DeepSeek-V4)
-     uint32_t hc_low_rank = 0;
-@@ -437,6 +440,7 @@ struct llama_hparams {
+     // deepseek41
+     std::array<int32_t, LLAMA_MAX_LAYERS> dsv41_kv_src;   // layer whose compressed KV this layer reads, -1 = none
+@@ -494,6 +497,7 @@ struct llama_hparams {
  
      // whether or not the given layer is recurrent (for hybrid models)
      bool is_recr(uint32_t il) const;
@@ -89,10 +89,10 @@ index d8b3e0a..0fb31d7 100644
      uint32_t n_head(uint32_t il = 0) const;
  
 diff --git a/src/llama-model-saver.cpp b/src/llama-model-saver.cpp
-index e05d85f..a9400c6 100644
+index 8dd14236c..769bdf041 100644
 --- a/src/llama-model-saver.cpp
 +++ b/src/llama-model-saver.cpp
-@@ -252,6 +252,11 @@ void llama_model_saver::add_kv_from_model() {
+@@ -229,6 +229,11 @@ void llama_model_saver::add_kv_from_model() {
      add_kv(LLM_KV_EXPERT_GROUP_SCALE,                hparams.expert_group_scale);
      add_kv(LLM_KV_EXPERTS_PER_GROUP,                 hparams.n_group_experts);
      add_kv(LLM_KV_MOE_EVERY_N_LAYERS,                hparams.moe_every_n_layers);
@@ -105,10 +105,10 @@ index e05d85f..a9400c6 100644
      add_kv(LLM_KV_NUM_DEEPSTACK_LAYERS,              hparams.n_deepstack_layers);
      add_kv(LLM_KV_DEEPSTACK_MAPPING,                 hparams.deepstack_mapping_arr);
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 8442bd6..49ed476 100644
+index dfa893fd8..9230d76f8 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -3264,10 +3264,16 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3590,10 +3590,16 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
                          };
  
                          if (arch == LLM_ARCH_QWEN4EXP && hparams.indexer_head_size > 0) {
@@ -129,7 +129,7 @@ index 8442bd6..49ed476 100644
                          }
  
                          // the MTP draft context holds the MTP block alone: its attention and indexer, no recurrent layer
-@@ -3275,7 +3281,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3601,7 +3607,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
                              filter_attn = [&](uint32_t il) { return il >= hparams.n_layer(); };
                              filter_recr = [&](uint32_t)    { return false; };
                              if (filter_idx) {
@@ -139,7 +139,7 @@ index 8442bd6..49ed476 100644
                          }
                      }
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 1f8f03f..add073a 100644
+index a9d68855c..90095ea44 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -53,13 +53,16 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
@@ -166,7 +166,7 @@ index 1f8f03f..add073a 100644
  
      // QSA pools the indexer keys of blocks of compress_ratio cells, one block size for the whole model
      hparams.indexer_kpool = 0;
-@@ -145,16 +148,33 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
+@@ -148,16 +151,33 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
          }
      }
  
@@ -203,17 +203,17 @@ index 1f8f03f..add073a 100644
      // the PLE conv history is a row of the recurrent cache, which linear layers alone have
      for (uint32_t i = 0; i < hparams.n_layer_all; ++i) {
          if (hparams.is_ple(i) && !hparams.is_recr(i)) {
-@@ -217,9 +237,6 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+@@ -226,9 +246,6 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
      auto load_block = [&](int il, int flags) {
          auto & layer = layers[il];
  
--        const int64_t n_ff_exp   = hparams.n_ff_exp() ? hparams.n_ff_exp() : n_ff / n_expert_used;
+-        const int64_t n_ff_exp   = hparams.n_ff_exp() ? hparams.n_ff_exp() : n_ff / std::max<int64_t>(n_expert_used, 1);
 -        const int64_t n_ff_shexp = hparams.n_ff_shexp ? hparams.n_ff_shexp : n_ff;
 -
          const int64_t head_k_dim = hparams.ssm_d_state;
          const int64_t head_v_dim = hparams.ssm_d_state;
          const int64_t n_k_heads  = hparams.ssm_n_group;
-@@ -246,11 +263,21 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+@@ -272,11 +289,21 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
              layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", il), { n_embd_head_k }, flags);
              layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", il), { n_embd_head_k }, flags);
  
@@ -238,10 +238,10 @@ index 1f8f03f..add073a 100644
 +                }
 +            }
          } else {
-             layer.wqkv       = create_tensor(tn(LLM_TENSOR_ATTN_QKV,   "weight", il), { n_embd, key_dim * 2 + value_dim }, flags);
-             layer.wqkv_gate  = create_tensor(tn(LLM_TENSOR_ATTN_GATE,  "weight", il), { n_embd, value_dim }, flags);
-@@ -272,14 +299,27 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
-             layer.ple_conv1d     = create_tensor(tn(LLM_TENSOR_PLE_CONV1D,     "weight", il), { hparams.ple_conv_kernel, hc_dim }, flags);
+             create_merged(LLM_TENSOR_ATTN_QKV_GATE, LLM_TENSOR_ATTN_QKV, LLM_TENSOR_ATTN_GATE, n_embd, key_dim * 2 + value_dim, value_dim,
+                     layer.wqkv_z, layer.wqkv, layer.wqkv_gate);
+@@ -305,14 +332,27 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+             return;
          }
  
 -        layer.ffn_gate_inp  = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", il), { n_embd, n_expert }, flags);
@@ -275,7 +275,7 @@ index 1f8f03f..add073a 100644
      };
  
      for (int il = 0; il < n_layer; ++il) {
-@@ -295,10 +335,28 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+@@ -328,10 +368,28 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
          nextn.enorm        = create_tensor(tn(LLM_TENSOR_NEXTN_ENORM,        "weight", il), { n_embd }, mtp_flags);
          // RMS per hc stream of the trunk residual, so the gammas load as [n_embd, hc] like the mixer norms
          nextn.hnorm        = create_tensor(tn(LLM_TENSOR_NEXTN_HNORM,        "weight", il), { n_embd, hc }, mtp_flags | TENSOR_ALLOW_RESHAPE);
@@ -304,7 +304,7 @@ index 1f8f03f..add073a 100644
  }
  
  std::unique_ptr<llm_graph_context> llama_model_qwen4exp::build_arch_graph(const llm_graph_params & params) const {
-@@ -957,8 +1015,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+@@ -1046,8 +1104,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
      const int64_t n_embd_head = hparams.n_embd_head_v();
      GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
  
@@ -313,27 +313,5 @@ index 1f8f03f..add073a 100644
 +    // indexer reads the same block input as q/k/v; no cache, no ratio or no indexer tensors means dense
 +    const bool qsa = inp_kpool != nullptr && hparams.dsv4_compress_ratios[il] > 0 && model.layers[il].index_q_proj != nullptr;
  
-     ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, inp->get_kq_mask(), sections, il) : nullptr;
+     ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, il) : nullptr;
  
-@@ -1196,6 +1254,21 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
- }
- 
- ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il) {
-+    // a dense layer from the per-layer rule: no router, a plain SwiGLU MLP(intermediate_size)
-+    if (model.layers[il].ffn_gate_inp == nullptr) {
-+        GGML_ASSERT(model.layers[il].ffn_up != nullptr && model.layers[il].ffn_gate != nullptr && model.layers[il].ffn_down != nullptr &&
-+                "dense MLP tensors missing, the file does not match its metadata");
-+        ggml_tensor * cur_dense =
-+            build_ffn(cur,
-+                model.layers[il].ffn_up,   NULL, model.layers[il].ffn_up_s,
-+                model.layers[il].ffn_gate, NULL, model.layers[il].ffn_gate_s,
-+                model.layers[il].ffn_down, NULL, model.layers[il].ffn_down_s,
-+                NULL,
-+                LLM_FFN_SILU, LLM_FFN_PAR, il);
-+        cb(cur_dense, "ffn_out", il);
-+        return cur_dense;
-+    }
-+
-     GGML_ASSERT(model.layers[il].ffn_gate_inp != nullptr);
- 
-     ggml_tensor * moe_out =

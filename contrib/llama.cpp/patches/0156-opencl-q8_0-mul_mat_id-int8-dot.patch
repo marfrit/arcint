@@ -1,9 +1,10 @@
 0156: Q8_0 MUL_MAT_ID on the int8 dot for a decode batch (Inkling 2 Mini's coda experts)
 
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index af2bab520..379901bd7 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -1253,6 +1253,7 @@ struct ggml_backend_opencl_context {
+@@ -1430,6 +1430,7 @@ struct ggml_backend_opencl_context {
      // 0115's arm (GGML_OPENCL_KQ_MV_NCOLS): Strata's form, the q8_1 matvec at up to 8 columns for the IQ types,
      // Q4_0 and Q8_0 (kq_mv_arm columns, 4 by default and then no arm)
      cl_kernel kernel_mul_mv_q80_q8_1[8]   = {};
@@ -11,7 +12,7 @@ diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-op
      int       kq_mv_arm = 4;
      cl_kernel kernel_mul_mm_q40_f16       = nullptr;
      cl_kernel kernel_mul_mm_kq2d_q40      = nullptr;   // Xe2: Q4_0 on 2D block loads, fp16
-@@ -2796,10 +2797,12 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -4505,10 +4506,12 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
                  if (const char * e = getenv("GGML_OPENCL_KQ_MV_NCOLS")) {
                      backend_ctx->kq_mv_arm = std::max(4, std::min(8, atoi(e)));
                  }
@@ -25,7 +26,7 @@ diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-op
                          iq_extra_opts;   // the IQ4 codebook in local memory on every card (0035; -DIQ4_KV_SELECT: the A770's selects before)
                      bool q3k = false, q2k = false;   // 0116 / 0117: a Q3_K or Q2_K failure costs that type alone
                      cl_program prog = ggml_cl_build_program_q3k_q2k(backend_ctx, iq_src.c_str(), opts,
-@@ -2822,6 +2825,9 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -4531,6 +4534,9 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
                              CL_CHECK((backend_ctx->kernel_mul_mv_id_kq_q8_1[3 + i] = clCreateKernel(prog, iq_id_n[i], &err), err));
                          }
                      }
@@ -35,7 +36,7 @@ diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-op
                      if (nc == 1 && q3k) {
                          CL_CHECK((backend_ctx->kernel_get_rows_q3_K = clCreateKernel(prog, "kernel_get_rows_q3_K", &err), err));
                      }
-@@ -36857,6 +36863,85 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
+@@ -47470,6 +47476,85 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
  }
  #endif // GGML_OPENCL_SOA_Q
  
@@ -119,9 +120,9 @@ diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-op
 +#endif // GGML_OPENCL_SOA_Q
 +
  static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
-     GGML_ASSERT(src0);
-     GGML_ASSERT(src0->extra);
-@@ -36949,6 +37034,9 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
+     if (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16) {
+         ggml_cl_mul_mat_id_float(backend, src0, src1, dst);
+@@ -47567,6 +47652,9 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
          }
          return;
      }
@@ -132,6 +133,7 @@ diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-op
      if (backend_ctx->gpu_family == INTEL) {
          ggml_cl_downgrade("op=MUL_MAT_ID type=%s k=%d path=generic reason=no-fast-path", ggml_type_name(src0->type), (int) src0->ne[0]);
 diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl b/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
+index 8c00b86fe..1d7d30aa6 100644
 --- a/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
 +++ b/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
 @@ -1884,6 +1884,27 @@ kernel void kernel_mul_mv_q8_0_q8_1(global const uchar * q, ulong offq, global c
@@ -163,9 +165,10 @@ diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl b/ggml/src/ggml-open
  MV_KERNEL(kernel_mul_mv_iq2_xxs_q8_1, 6)
  MV_KERNEL(kernel_mul_mv_iq2_s_q8_1, 7)
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 5dacf2b99..93df5b94e 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -11921,6 +11921,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15131,6 +15131,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
  
      test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 128, 128, false, 8192, 2, 5120)); // Llama-4-Maverick-17B-128E-PAB-Q8_0
      test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 128, 128, false, 8192, 1, 5120)); // Llama-4-Maverick-17B-128E-PAB-Q8_0
@@ -178,7 +181,7 @@ diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
      test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8192, 1, 5120, {128, 1}, {1, 1}));
      test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8192, 512, 5120, {128, 1}, {1, 1}));
  #endif
-@@ -14140,6 +14146,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -18227,6 +18233,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
      // 2560 -> 640 and IQ4_NL down 640 -> 2560, 512 experts, 10 used, at a
      // prefill batch (>= 16 tokens takes the GEMM, not the matvec). The perf
      // and correctness modes cover both the fp16 and the int8 arm.

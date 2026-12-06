@@ -1,10 +1,10 @@
 0254: the grouped expert matvec's second program in load_cl_kernels (kq_i8_ops.inc + mul_mv_iq_q8_1.cl with the one-column options plus -DKQ_IDG=1), the route helper, and the IQ4_NL dispatch at the head of the !gemm branch with its gate, its lines, its bounds and its launch.
 
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 7ec2a73..62914ee 100644
+index aa62f9fd9..53a3416bd 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -1339,6 +1339,11 @@ struct ggml_backend_opencl_context {
+@@ -1516,6 +1516,11 @@ struct ggml_backend_opencl_context {
      // Q4_0 and Q8_0 (kq_mv_arm columns, 4 by default and then no arm)
      cl_kernel kernel_mul_mv_q80_q8_1[8]   = {};
      cl_kernel kernel_mul_mv_id_q8_0_q8_1 = nullptr;  // 0156: Q8_0 MUL_MAT_ID on the int8 dot (decode)
@@ -16,7 +16,7 @@ index 7ec2a73..62914ee 100644
      int       kq_mv_arm = 4;
      cl_kernel kernel_mul_mm_q40_f16       = nullptr;
      cl_kernel kernel_mul_mm_kq2d_q40      = nullptr;   // Xe2: Q4_0 on 2D block loads, fp16
-@@ -3118,6 +3123,10 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -4743,6 +4748,10 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
                  }
                  // 0156: the decode MUL_MAT_ID kernel of Q8_0 is built in the one-column program
                  // (always: -DMV_Q8_0); the q8_0 matvec above stays behind the 0115 arm.
@@ -27,7 +27,7 @@ index 7ec2a73..62914ee 100644
                  for (int nc = 1; nc <= backend_ctx->kq_mv_arm; ++nc) {
                      const std::string opts = compile_opts + " -DN_DST=" + std::to_string(backend_ctx->kq_q8_1_ndst) +
                          " -DN_SIMDGROUP=4 -DNCOLS=" + std::to_string(nc) + (nc > 1 ? " -cl-intel-256-GRF-per-thread" : "") +
-@@ -3131,6 +3140,11 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -4756,6 +4765,11 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
                          ggml_cl_downgrade("path=fallback reason=%s what=%s", "not-built", "iq_matvec"), GGML_LOG_WARN("ggml_opencl: IQ matvec for %d column(s) not built; IQ weights go to the CPU\n", nc);
                          continue;
                      }
@@ -39,7 +39,7 @@ index 7ec2a73..62914ee 100644
                      CL_CHECK((backend_ctx->kernel_mul_mv_q40_q8_1[nc - 1] = clCreateKernel(prog, "kernel_mul_mv_q4_0_q8_1", &err), err));
                      if (backend_ctx->kq_mv_arm > 4) {
                          CL_CHECK((backend_ctx->kernel_mul_mv_q80_q8_1[nc - 1] = clCreateKernel(prog, "kernel_mul_mv_q8_0_q8_1", &err), err));
-@@ -3175,6 +3189,52 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -4798,6 +4812,52 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
                      CL_CHECK(clReleaseProgram(prog));
                      GGML_LOG_CONT(".");
                  }
@@ -92,7 +92,7 @@ index 7ec2a73..62914ee 100644
              }
  
              // the few-column product (mul_mm_kq_few.cl): from 2 columns on Xe2,
-@@ -39395,6 +39455,54 @@ static void moe_router_reoerder(ggml_backend_t backend, const ggml_tensor * src,
+@@ -49913,6 +49973,54 @@ static void ggml_cl_mul_mat_id_float(ggml_backend_t backend, const ggml_tensor *
  }
  
  #ifdef GGML_OPENCL_SOA_Q
@@ -147,7 +147,7 @@ index 7ec2a73..62914ee 100644
  // Intel: MUL_MAT_ID with K-quant experts (src0 [ne00, ne01, n_expert], src1
  // [ne00, ne11, n_tok], ids [n_used, n_tok] read on the device). One token:
  // every (slot, token) column quantized to q8_1, one matvec per pair
-@@ -39680,6 +39788,66 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
+@@ -50198,6 +50306,66 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
  
      cl_uint a = 0;
      if (!gemm) {

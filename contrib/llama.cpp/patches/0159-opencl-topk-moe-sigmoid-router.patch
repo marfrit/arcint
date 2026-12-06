@@ -1,8 +1,10 @@
 0159: fuse Inkling 2 Mini's SIGMOID MoE router (norm + top-k + renormalised weights) into 0064's top-k kernel.
 
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 8c9922097..7407afb09 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -1232,6 +1232,9 @@ struct ggml_backend_opencl_context {
+@@ -1409,6 +1409,9 @@ struct ggml_backend_opencl_context {
      // the MoE router's softmax + top-k + normalized weights in one kernel, Intel:
      // NPER buckets 4, 8, 16, 32, 64 (n_expert <= 64, 128, 256, 512, 1024)
      cl_kernel kernel_topk_moe[5] = {};
@@ -12,7 +14,7 @@
      cl_kernel kernel_topk_moe_legacy = nullptr;      // GGML_OPENCL_TOPK_MOE_LEGACY=1: the old work-group-per-token kernel
      bool topk_moe_legacy = false;
      // SCALE -> SILU / SCALE -> SIGMOID -> SCALE fused, Intel
-@@ -2865,6 +2868,11 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -4572,6 +4575,11 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
                          CL_CHECK((backend_ctx->kernel_topk_moe[2] = clCreateKernel(prog, "kernel_topk_moe_softmax_norm_n16", &err), err));
                          CL_CHECK((backend_ctx->kernel_topk_moe[3] = clCreateKernel(prog, "kernel_topk_moe_softmax_norm_n32", &err), err));
                          CL_CHECK((backend_ctx->kernel_topk_moe[4] = clCreateKernel(prog, "kernel_topk_moe_softmax_norm_n64", &err), err));
@@ -24,7 +26,7 @@
                          CL_CHECK((backend_ctx->kernel_topk_moe_legacy = clCreateKernel(prog, "kernel_topk_moe_softmax_norm_legacy", &err), err));
                          CL_CHECK((backend_ctx->kernel_scale_act = clCreateKernel(prog, "kernel_scale_act_f32", &err), err));
                      }
-@@ -11620,6 +11628,183 @@ static void ggml_cl_topk_moe_fused(ggml_backend_t backend, ggml_cgraph * cgraph,
+@@ -15041,6 +15049,183 @@ static void ggml_cl_topk_moe_fused(ggml_backend_t backend, ggml_cgraph * cgraph,
      backend_ctx->enqueue_ndrange_kernel(kk, 1, gws, lws, n[8]);
  }
  
@@ -208,7 +210,7 @@
  // SCALE (s, bias b) -> SILU, or SCALE -> SIGMOID [-> SCALE (s2, no bias)], on
  // contiguous f32 of one shape: the count of nodes fused (0: none)
  static int ggml_opencl_can_fuse_scale_act(const ggml_backend_opencl_context * backend_ctx, const ggml_cgraph * cgraph, int i,
-@@ -12261,6 +12446,14 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+@@ -15668,6 +15853,14 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
              i += 9;
              continue;
          }
@@ -223,7 +225,7 @@
          if (!backend_ctx->disable_fusion && ggml_opencl_can_fuse(backend_ctx, cgraph, i, { GGML_OP_NORM, GGML_OP_MUL, GGML_OP_ADD })) {
              ggml_opencl_op_norm_fused(backend, node, cgraph->nodes[i+1], cgraph->nodes[i+2]);
              i += 2;
-@@ -18532,6 +18725,9 @@ static void ggml_backend_opencl_reserve_gather(ggml_backend_dev_t dev, size_t q,
+@@ -24053,6 +24246,9 @@ static void ggml_backend_opencl_reserve_gather(ggml_backend_dev_t dev, size_t q,
  }
  
  static void * ggml_backend_opencl_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
@@ -233,6 +235,8 @@
      if (strcmp(name, "ggml_backend_opencl_set_tensor_slices") == 0) {
          return (void *) ggml_backend_opencl_set_tensor_slices;
      }
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl b/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
+index 1d7d30aa6..8a00dd9bb 100644
 --- a/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
 +++ b/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
 @@ -2577,3 +2577,74 @@ kernel void kernel_scale_act_f32(global const char * x, ulong offx, global char
@@ -310,10 +314,12 @@
 +TOPK_MOE_SIG_KERNEL(16)
 +TOPK_MOE_SIG_KERNEL(32)
 +TOPK_MOE_SIG_KERNEL(64)
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index aa7c46273..12258b9bd 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -1299,6 +1299,10 @@ struct test_case {
-     virtual bool run_whole_graph() { return false; }
+@@ -1370,6 +1370,10 @@ struct test_case {
+     }
      virtual std::vector<ggml_tensor *> fusion_test_nodes() { return {}; }
      virtual bool use_weight_context() { return false; }
 +    // patch 0159: a whole-graph case that is meant to land on a fused arm says so,
@@ -323,7 +329,7 @@
  
      ggml_cgraph * gf = nullptr;
      ggml_cgraph * gb = nullptr;
-@@ -1476,6 +1480,15 @@ struct test_case {
+@@ -1547,6 +1551,15 @@ struct test_case {
              ggml_graph_add_node(gf, sentinel);
          }
  
@@ -339,7 +345,7 @@
          // randomize tensors
          initialize_tensors(ctx.get());
          if (ctx_weights) {
-@@ -1561,13 +1574,41 @@ struct test_case {
+@@ -1639,10 +1652,37 @@ struct test_case {
          if (fused_nodes_to_verify.size() == 0 && run_whole_graph()) {
              fused_nodes_to_verify.push_back(out);
          }
@@ -374,6 +380,11 @@
 +            }
 +        }
 +
+         // compare backend1 with itself: a second copy of the graph must give the same bytes
+         if (deterministic(backend1)) {
+             auto callback_same = [](int index, ggml_tensor * t1, ggml_tensor * t2, void * user_data) -> bool {
+@@ -1663,7 +1703,8 @@ struct test_case {
+ 
          // Create test result
          bool        test_passed = ud.ok && cmp_ok;
 -        std::string error_msg   = test_passed ? "" : (!cmp_ok ? "compare failed" : "test failed");
@@ -382,42 +393,70 @@
          test_result result(ggml_backend_name(backend1), current_op_name, vars(), "test", supported, test_passed,
                             error_msg);
  
-@@ -8148,6 +8189,8 @@ struct test_topk_moe : public test_case {
-     const bool bias_probs;
-     const MoeGatingFunc gating_func;
-     const float scale_w;
+@@ -9909,6 +9950,8 @@ struct test_topk_moe : public test_case {
+     ggml_tensor * logits {};
+     ggml_tensor * exp_probs_b {};
+     const bool norm_bias;
 +    const float norm_eps;
 +    const float bias_mag;   // 1.0 keeps the uniform init; larger pins a bias the fused arm must carry
      ggml_tensor * weights {};
      ggml_tensor * selected_experts {};
  
-@@ -8156,17 +8199,22 @@ struct test_topk_moe : public test_case {
-                   bool                   with_norm       = false,
-                   bool                   bias_probs      = false,
+@@ -9919,7 +9962,9 @@ struct test_topk_moe : public test_case {
                    MoeGatingFunc          gating_func     = GATING_FUNC_SOFTMAX,
--                  float                  scale_w         = 0.0f) :
-+                  float                  scale_w         = 0.0f,
+                   float                  scale_w         = 0.0f,
+                   int                    n_expert_groups = 1,
+-                  bool                   norm_bias       = false) :
++                  bool                   norm_bias       = false,
 +                  float                  norm_eps        = 0.0f,
 +                  float                  bias_mag        = 1.0f) :
          ne(ne),
          n_expert_used(n_expert_used),
          with_norm(with_norm),
-         bias_probs(bias_probs),
+@@ -9927,14 +9972,17 @@ struct test_topk_moe : public test_case {
          gating_func(gating_func),
--        scale_w(scale_w) {
-+        scale_w(scale_w),
+         scale_w(scale_w),
+         n_expert_groups(n_expert_groups),
+-        norm_bias(norm_bias) {
++        norm_bias(norm_bias),
 +        norm_eps(norm_eps),
 +        bias_mag(bias_mag) {
          GGML_ASSERT(n_expert_used <= ne[0]);
+         GGML_ASSERT(ne[0] % n_expert_groups == 0);
+         GGML_ASSERT(n_expert_used <= ne[0] / n_expert_groups);
+         GGML_ASSERT(!norm_bias || with_norm);
 +        GGML_ASSERT(!norm_eps || with_norm);
      }
  
--    std::string vars() override { return VARS_TO_STR6(ne, n_expert_used, with_norm, bias_probs, gating_func, scale_w); }
-+    std::string vars() override { return VARS_TO_STR8(ne, n_expert_used, with_norm, bias_probs, gating_func, scale_w, norm_eps, bias_mag); }
+-    std::string vars() override { return VARS_TO_STR8(ne, n_expert_used, with_norm, norm_bias, bias_probs, gating_func, scale_w, n_expert_groups); }
++    std::string vars() override { return VARS_TO_STR10(ne, n_expert_used, with_norm, norm_bias, bias_probs, gating_func, scale_w, n_expert_groups, norm_eps, bias_mag); }
  
      std::string op_desc(ggml_tensor * t) override {
          GGML_UNUSED(t);
-@@ -8186,6 +8234,11 @@ struct test_topk_moe : public test_case {
+@@ -10033,6 +10081,22 @@ struct test_topk_moe : public test_case {
+                 init_tensor_uniform(t);
+             }
+         }
++
++        // patch 0159: a bias large enough that a fused arm which carries the biased
++        // selection value as the weight fails clearly, not in the last bits (merged into
++        // the existing grid initializer, which already randomizes logits and exp_probs_b)
++        if (bias_mag > 1.0f) {
++            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
++                if (t->name && strcmp(t->name, "exp_probs_b") == 0) {
++                    const size_t nels = ggml_nelements(t);
++                    std::vector<float> data(nels);
++                    for (size_t i = 0; i < nels; ++i) {
++                        data[i] = (i & 1) ? -bias_mag : bias_mag;
++                    }
++                    ggml_backend_tensor_set(t, data.data(), 0, nels * sizeof(float));
++                }
++            }
++        }
+     }
+ 
+     ggml_tensor * build_graph(ggml_context * ctx) override {
+@@ -10049,6 +10113,11 @@ struct test_topk_moe : public test_case {
              (gating_func == GATING_FUNC_SQRT_SOFTPLUS) ? ggml_sqrt(ctx, ggml_softplus(ctx, logits)) : logits;
          ggml_set_name(probs, "probs");
  
@@ -428,8 +467,8 @@
 +
          ggml_tensor * selection_probs = probs;
          if (bias_probs) {
-             ggml_tensor * exp_probs_b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
-@@ -8197,7 +8250,7 @@ struct test_topk_moe : public test_case {
+             exp_probs_b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
+@@ -10078,7 +10147,7 @@ struct test_topk_moe : public test_case {
          selected_experts = ggml_argsort_top_k(ctx, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
          ggml_set_name(selected_experts, "selected_experts");
  
@@ -438,43 +477,19 @@
          ggml_set_name(weights, "weights");
  
          if (gating_func == GATING_FUNC_SOFTMAX_WEIGHT) {
-@@ -8211,7 +8264,12 @@ struct test_topk_moe : public test_case {
+@@ -10092,7 +10161,10 @@ struct test_topk_moe : public test_case {
              ggml_tensor * weights_sum = ggml_sum_rows(ctx, weights); // [1, n_tokens]
              ggml_set_name(weights_sum, "weights_sum");
  
--            weights_sum = ggml_clamp(ctx, weights_sum, 6.103515625e-5, INFINITY);
+-            if (norm_bias) {
 +            if (norm_eps > 0.0f) {
 +                // llama-graph's expert_weights_norm_eps arm: SCALE(sum, 1, eps)
 +                weights_sum = ggml_scale_bias(ctx, weights_sum, 1.0f, norm_eps);
-+            } else {
-+                weights_sum = ggml_clamp(ctx, weights_sum, 6.103515625e-5, INFINITY);
-+            }
-             weights = ggml_div(ctx, weights, weights_sum); // [n_expert_used, n_tokens]
-             weights = ggml_reshape_3d(ctx, weights, 1, n_expert_used, n_tokens);
-         }
-@@ -8223,9 +8281,66 @@ struct test_topk_moe : public test_case {
-         ggml_set_name(weights, "weights");
-         return weights;
-     }
-+    // patch 0159: a bias large enough that a fused arm which carries the biased
-+    // selection value as the weight fails clearly, not in the last bits
-+    void initialize_tensors(ggml_context * ctx) override {
-+        test_case::initialize_tensors(ctx);
-+        if (bias_mag <= 1.0f) {
-+            return;
-+        }
-+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
-+            if (t->name && strcmp(t->name, "exp_probs_b") == 0) {
-+                const size_t nels = ggml_nelements(t);
-+                std::vector<float> data(nels);
-+                for (size_t i = 0; i < nels; ++i) {
-+                    data[i] = (i & 1) ? -bias_mag : bias_mag;
-+                }
-+                ggml_backend_tensor_set(t, data.data(), 0, nels * sizeof(float));
-+            }
-+        }
-+    }
-+
++            } else if (norm_bias) {
+                 weights_sum = ggml_scale_bias(ctx, weights_sum, 1.0f, 1e-20f);
+             } else {
+                 weights_sum = ggml_clamp(ctx, weights_sum, 6.103515625e-5, INFINITY);
+@@ -10111,6 +10183,44 @@ struct test_topk_moe : public test_case {
      // Verify two outputs
      std::vector<ggml_tensor *> fusion_test_nodes() override { return { selected_experts, weights }; }
  
@@ -519,7 +534,7 @@
      // allow output in arbitrary order
      double err(const float * a, const float * b, size_t n) override {
          std::vector<float> a2(n);
-@@ -13738,6 +13853,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -17599,6 +17709,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      // the smallest and the largest private-array bucket
      test_cases.emplace_back(new test_topk_moe({64, 1, 1, 1}, 8, true, false, GATING_FUNC_SOFTMAX, 0.0f));
      test_cases.emplace_back(new test_topk_moe({1024, 1, 1, 1}, 10, true, false, GATING_FUNC_SOFTMAX, 0.0f));
@@ -529,8 +544,8 @@
 +    // renormalised by SCALE(sum, 1, 1e-20), one decode token and a 512-token
 +    // prefill chunk. The softmax cases above stay as they
 +    // are: the SIGMOID arm is a separate kernel and dispatch.
-+    test_cases.emplace_back(new test_topk_moe({128, 1, 1, 1},   8, true, true, GATING_FUNC_SIGMOID, 0.0f, 1e-20f, 3.0f));
-+    test_cases.emplace_back(new test_topk_moe({128, 512, 1, 1}, 8, true, true, GATING_FUNC_SIGMOID, 0.0f, 1e-20f, 3.0f));
++    test_cases.emplace_back(new test_topk_moe({128, 1, 1, 1},   8, true, true, GATING_FUNC_SIGMOID, 0.0f, 1, false, 1e-20f, 3.0f));
++    test_cases.emplace_back(new test_topk_moe({128, 512, 1, 1}, 8, true, true, GATING_FUNC_SIGMOID, 0.0f, 1, false, 1e-20f, 3.0f));
  
      // Cover the supported boundaries, common k = 8 shapes, interleaved views and adds, and k = 16 fallback.
      test_cases.emplace_back(new test_moe_reduce(63,  2, 17));

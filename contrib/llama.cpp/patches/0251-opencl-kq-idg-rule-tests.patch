@@ -1,7 +1,7 @@
 0251: the grouped expert matvec's addressing and gate as a red stub in kq_i8_ops.inc, and their CPU tests on the served verify shapes: the gate fed only the MUL_MAT_ID lines of the two verify-shape graph exports (93-96 one row, 97-100 T rows), the addressing over n_used 8 and T = 2..8.
 
 diff --git a/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc b/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc
-index ea6addc..14d523e 100644
+index ea6addc00..14d523ee3 100644
 --- a/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc
 +++ b/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc
 @@ -139,6 +139,19 @@ static inline int kq_i8_col(int p, int n_used, int ne11) {
@@ -53,8 +53,60 @@ index ea6addc..14d523e 100644
  // The group's mean routed pairs (rows) per expert. n_expert is the matrix's
  // expert count; min(n_expert, n_pairs) is the upper bound of the experts a
  // call touches, so the mean is never understated (Strata reads the real cnt
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl b/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
+index 8a00dd9bb..0573c047a 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
+@@ -2648,3 +2648,47 @@ TOPK_MOE_SIG_KERNEL(8)
+ TOPK_MOE_SIG_KERNEL(16)
+ TOPK_MOE_SIG_KERNEL(32)
+ TOPK_MOE_SIG_KERNEL(64)
++
++// ---- 0253: the grouped expert matvec's IQ4_NL kernel (GGML_OPENCL_KQ_ID_GROUP=1) ----
++// One work-group a route tile: a group is up to 8 routed pairs of one expert
++// (kernel_moe_route_tiles, tile 8). Every pair of the group is computed one after the other by
++// the per-pair body (mv_iq4_nl, unchanged, NCOLS = 1) over the same row band, so the band's
++// weight bytes come from card memory once for the group. The tile record is
++// (expert, first index into pairs[], pairs in this tile, 0); a pair index k is token * n_used +
++// slot, its activation column (slot % ne11) + token * ne11 (kq_idg_slot / _tok / _col). This
++// kernel is its own build: kq_i8_ops.inc + this file with -DKQ_IDG=1 (load_cl_kernels), so the
++// per-pair programs' text is today's. A slice past the device-side tile count returns at once.
++// KQ_IDG_RED == 3 is the card gate's mutation (the last pair of a group with two or more
++// skipped); it is never defined in a product build.
++#ifdef KQ_IDG
++
++__attribute__((intel_reqd_sub_group_size(16)))
++kernel void kernel_mul_mv_idg_iq4_nl_q8_1(global const uchar * q, ulong offq, global const half * dp,
++                                          global const char * xq, global const float * xd,
++                                          int n_used, int ne11,
++                                          global char * dst, ulong offd, ulong nb1, ulong nb2,
++                                          int ne00, int ne01, ulong res,
++                                          global const int * pairs, global const int4 * tiles,
++                                          global const int * ntiles) {
++    const int g = (int)get_group_id(2);
++    if (g >= ntiles[0]) return;
++    LOCAL_TABLES(2)
++    const int first_row = FIRST_ROW;
++    if (first_row >= ne01) return;
++    const int4 te = tiles[g];
++    for (int c = 0; c < te.z; ++c) {
++#if defined(KQ_IDG_RED) && KQ_IDG_RED == 3
++        if (te.z >= 2 && c == te.z - 1) continue;
++#endif
++        const int k = pairs[te.y + c];
++        const int i = kq_idg_slot(k, n_used);
++        const int t = kq_idg_tok(k, n_used);
++        const int col = kq_idg_col(i, t, ne11);
++        const int e = te.x;
++        mv_iq4_nl(q + offq, dp, ((ulong)e * ne01 + first_row) * (ne00 / 32), ne00 / 32, first_row, ne01,
++                  xq + (ulong)col * ne00, xd + (ulong)col * (ne00 / 32), res,
++                  (global float *)(dst + offd + t * nb2 + i * nb1), 0, (local const uint *)lsigns);
++    }
++}
++
++#endif
 diff --git a/tests/test-opencl-kq-i8.cpp b/tests/test-opencl-kq-i8.cpp
-index 839b13a..8c437c0 100644
+index 839b13a4c..8c437c0f1 100644
 --- a/tests/test-opencl-kq-i8.cpp
 +++ b/tests/test-opencl-kq-i8.cpp
 @@ -359,6 +359,194 @@ static void check_xt64(void) {

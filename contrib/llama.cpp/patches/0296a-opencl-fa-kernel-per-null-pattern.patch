@@ -1,0 +1,19 @@
+0296a: the FA prompt/tile launch takes one kernel object per pattern of NULL buffer arguments (mask, sinks, K/V/mask pad, blk) -- NEO on the B70 faulted or hung when a call passed NULL where the same kernel object had bound a since-released temporary
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 6cdcf8ed5..80d095532 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -37577,7 +37577,11 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+         }
+ 
+         // one kernel object per NULL pattern of its optional buffers (see ggml_cl_kernel_for_null_pattern)
+-        const uint32_t split_null_pattern = mask_buffer != nullptr ? 1u : 0u;
++        // (mask; page table; ring K / V; indexed-bias table / bins)
++        const uint32_t split_null_pattern = (mask_buffer != nullptr ? 1u : 0u) | (kv_pages != nullptr ? 2u : 0u) |
++            (rk_aos || dst->src[GGML_FA_SRC_RING_K] != nullptr ? 4u : 0u) |
++            (rv_aos || dst->src[GGML_FA_SRC_RING_V] != nullptr ? 8u : 0u) |
++            (dst->src[GGML_FA_SRC_BIAS_TABLE] != nullptr ? 16u : 0u) | (dst->src[GGML_FA_SRC_BIAS_IDX] != nullptr ? 32u : 0u);
+         cl_kernel k_split = ggml_cl_kernel_for_null_pattern(fd_k_split, split_null_pattern);
+         int argi = 0;
+         cl_mem kv_tmp_table = NULL;   // a host page table uploaded for a paged FA launch

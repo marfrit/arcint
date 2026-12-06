@@ -1,7 +1,7 @@
 0231: set_tensor writes into an already split q8_0 / q4_0 tensor's scales and quants (ggml_cl_soa_range_write): a range or a view in a non-weights buffer instead of refusing it, and a whole write in any buffer instead of converting a second time; a weights buffer's view and partial write, unaligned ranges and Adreno layouts stay refused.
 
 diff --git a/ggml/src/ggml-opencl/ggml-opencl-soa-route.h b/ggml/src/ggml-opencl/ggml-opencl-soa-route.h
-index b72557c..97ef28d 100644
+index b72557c71..97ef28d7f 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl-soa-route.h
 +++ b/ggml/src/ggml-opencl/ggml-opencl-soa-route.h
 @@ -11,6 +11,9 @@ enum ggml_cl_soa_route {
@@ -46,10 +46,10 @@ index b72557c..97ef28d 100644
 +#endif
 +}
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index b20b345..8b660d7 100644
+index 86efdff75..844cee3d9 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -15296,6 +15296,10 @@ static enum ggml_status ggml_backend_opencl_buffer_init_tensor(ggml_backend_buff
+@@ -19233,6 +19233,10 @@ static enum ggml_status ggml_backend_opencl_buffer_init_tensor(ggml_backend_buff
              extra->actual_size = ggml_nbytes(tensor);
  
              tensor->extra = extra;
@@ -60,7 +60,7 @@ index b20b345..8b660d7 100644
          }
      }
      return GGML_STATUS_SUCCESS;
-@@ -15680,6 +15684,78 @@ static void ggml_cl_warn_partial_write_refused(const ggml_tensor * tensor, ggml_
+@@ -19617,6 +19621,78 @@ static void ggml_cl_warn_partial_write_refused(const ggml_tensor * tensor, ggml_
                    ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS ? "weights" : "non-weights");
  }
  
@@ -139,44 +139,50 @@ index b20b345..8b660d7 100644
  static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
      if (((ggml_backend_opencl_buffer_context *) buffer->context)->usm) {
          ggml_cl_usm_set_tensor((ggml_backend_opencl_buffer_context *) buffer->context, tensor, data, offset, size);
-@@ -15816,8 +15892,15 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
-     // conversion kernel.
-     if (tensor->type == GGML_TYPE_Q4_0) {
-         // Views can't SoA-ify here — parent owns the layout (see q8_0 guard). 0230: nor can a partial write.
--        const ggml_cl_soa_route route = ggml_cl_soa_write_route(tensor->view_src != nullptr || !ggml_is_contiguous(tensor),
--                                                                offset, size, ggml_nbytes(tensor));
-+        const ggml_cl_soa_route route = ggml_cl_soa_route2_of(buffer, tensor, offset, size);   // 0231 (0230's route inside)
-+        if (route == GGML_CL_SOA_PLANES) {
-+            ggml_cl_soa_range_write(backend_ctx, tensor, data, offset, size);   // 0231: into the base's scales and quants
-+            return;
-+        }
-+        if (route == GGML_CL_SOA_REFUSE_ALIGN || route == GGML_CL_SOA_REFUSE_LAYOUT) {
-+            ggml_cl_warn_range_write_refused(tensor, offset, size, route);   // 0231
-+            return;
-+        }
-         if (route == GGML_CL_SOA_REFUSE_VIEW) {
-             ggml_cl_warn_view_write_dropped(tensor, buffer);   // 0209: never silent
+@@ -20539,9 +20615,17 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
              return;
-@@ -16559,8 +16642,15 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
-     }
-     if (tensor->type == GGML_TYPE_Q8_0) {
-         // Views share the parent's buffer; parent owns SoA conversion. 0230: a partial write is refused.
--        const ggml_cl_soa_route route = ggml_cl_soa_write_route(tensor->view_src != nullptr || !ggml_is_contiguous(tensor),
--                                                                offset, size, ggml_nbytes(tensor));
-+        const ggml_cl_soa_route route = ggml_cl_soa_route2_of(buffer, tensor, offset, size);   // 0231 (0230's route inside)
+         }
+ 
+-        // 0230: a partial write would run the SoA conversion past the slot (it writes ggml_nbytes from `data`
+-        // at `offset`), so it is refused with a WARN instead of not performed silently
+-        const ggml_cl_soa_route route = ggml_cl_soa_write_route(false, offset, size, ggml_nbytes(tensor));
++        // 0230's partial refusal, and 0231: a range of a split base goes into its scales and quants, an
++        // unaligned or out-of-tensor range is refused with a WARN instead of not performed silently
++        const ggml_cl_soa_route route = ggml_cl_soa_route2_of(buffer, tensor, offset, size);
 +        if (route == GGML_CL_SOA_PLANES) {
-+            ggml_cl_soa_range_write(backend_ctx, tensor, data, offset, size);   // 0231: into the base's scales and quants
++            ggml_cl_soa_range_write(backend_ctx, tensor, data, offset, size);
 +            return;
 +        }
 +        if (route == GGML_CL_SOA_REFUSE_ALIGN || route == GGML_CL_SOA_REFUSE_LAYOUT) {
-+            ggml_cl_warn_range_write_refused(tensor, offset, size, route);   // 0231
++            ggml_cl_warn_range_write_refused(tensor, offset, size, route);
 +            return;
 +        }
-         if (route == GGML_CL_SOA_REFUSE_VIEW) {
-             ggml_cl_warn_view_write_dropped(tensor, buffer);   // 0209: never silent
+         if (route == GGML_CL_SOA_REFUSE_PARTIAL) {
+             ggml_cl_warn_partial_write_refused(tensor, buffer, offset, size);
+             return;
+@@ -21295,9 +21379,17 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+             return;
+         }
+ 
+-        // 0230: a partial write would run the SoA conversion past the slot (it writes ggml_nbytes from `data`
+-        // at `offset`), so it is refused with a WARN instead of not performed silently
+-        const ggml_cl_soa_route route = ggml_cl_soa_write_route(false, offset, size, ggml_nbytes(tensor));
++        // 0230's partial refusal, and 0231: a range of a split base goes into its scales and quants, an
++        // unaligned or out-of-tensor range is refused with a WARN instead of not performed silently
++        const ggml_cl_soa_route route = ggml_cl_soa_route2_of(buffer, tensor, offset, size);
++        if (route == GGML_CL_SOA_PLANES) {
++            ggml_cl_soa_range_write(backend_ctx, tensor, data, offset, size);
++            return;
++        }
++        if (route == GGML_CL_SOA_REFUSE_ALIGN || route == GGML_CL_SOA_REFUSE_LAYOUT) {
++            ggml_cl_warn_range_write_refused(tensor, offset, size, route);
++            return;
++        }
+         if (route == GGML_CL_SOA_REFUSE_PARTIAL) {
+             ggml_cl_warn_partial_write_refused(tensor, buffer, offset, size);
              return;
 diff --git a/tests/test-opencl-kv-view-write.cpp b/tests/test-opencl-kv-view-write.cpp
-index 24acbc2..ae871d4 100644
+index 24acbc266..ae871d45b 100644
 --- a/tests/test-opencl-kv-view-write.cpp
 +++ b/tests/test-opencl-kv-view-write.cpp
 @@ -14,10 +14,24 @@

@@ -1,5 +1,7 @@
+0288: opencl conv tail default
+
 diff --git a/ggml/src/ggml-opencl/ggml-opencl-conv-add.h b/ggml/src/ggml-opencl/ggml-opencl-conv-add.h
-index 973c3fa..3a1ff61 100644
+index 973c3fa39..3a1ff6158 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl-conv-add.h
 +++ b/ggml/src/ggml-opencl/ggml-opencl-conv-add.h
 @@ -14,15 +14,24 @@ struct ggml_cl_conv_add_plan {
@@ -31,10 +33,10 @@ index 973c3fa..3a1ff61 100644
  #if defined(GGML_CL_CONV_ADD_RED) && GGML_CL_CONV_ADD_RED == 21
      return strcmp(env, "tail") == 0 ? 1 : 0;   // the red case: the tail read as item C
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 0694437..37d7212 100644
+index e872c5776..688812c68 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -1086,10 +1086,11 @@ struct ggml_backend_opencl_context {
+@@ -1102,10 +1102,11 @@ struct ggml_backend_opencl_context {
      std::set<std::tuple<int, int, int>> ngpt_told;   // the (fused, in place, refused) counts a graph has logged
      int  fuse_0049 = 7;                          // patch 0049's fusions, a bit each: 1 rms_norm + scale, 2 ssm_conv + silu,
                                                   // 4 sigmoid + mul (GGML_OPENCL_FUSE_0049=<mask>; 0: off)
@@ -50,7 +52,7 @@ index 0694437..37d7212 100644
      bool f16_mrow = true;                        // opt-out GGML_OPENCL_F16_MROW=0 (multi-row-per-WG f16 decode GEMV for attn proj + lm_head)
      int  f16_mrow_rpt = 1;                       // GGML_OPENCL_F16_MROW_RPT={1,2,4,8,16} rows-per-subgroup register blocking
  
-@@ -13985,7 +13986,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+@@ -17308,7 +17309,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
              }
          }
          // ssm_conv + [reshape] + add of a same-shape f32 residual: the add in the conv's store, the scale
@@ -60,10 +62,10 @@ index 0694437..37d7212 100644
              ggml_opencl_can_fuse(backend_ctx, cgraph, i, { GGML_OP_SSM_CONV, GGML_OP_ADD })) {
              const ggml_cl_conv_add_plan plan = ggml_cl_conv_add_match(cgraph, i);
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 649775a..7e42642 100644
+index 073df7c44..e1d10a132 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
-@@ -4327,7 +4327,7 @@ static const char * const ggml_inkling_switch_values[GGML_INKLING_SWITCH_COUNT]
+@@ -4365,7 +4365,7 @@ static const char * const ggml_inkling_switch_values[GGML_INKLING_SWITCH_COUNT]
      "1, on, true, yes, 0, off, false, no",
      "1, on, true, yes, 0, off, false, no, tail",
  };
@@ -73,7 +75,7 @@ index 649775a..7e42642 100644
  // text equals word (a lower-case word); with fold, an ASCII upper-case letter of text counts as its lower case
  static bool ggml_inkling_switch_word_eq(const char * text, const char * word, bool fold) {
 diff --git a/tests/test-opencl-conv-add.cpp b/tests/test-opencl-conv-add.cpp
-index 170873d..a3f3d70 100644
+index 170873dac..a3f3d703d 100644
 --- a/tests/test-opencl-conv-add.cpp
 +++ b/tests/test-opencl-conv-add.cpp
 @@ -6,11 +6,11 @@
@@ -111,7 +113,7 @@ index 170873d..a3f3d70 100644
      for (const sw & c : k_cases) {
          const int got = ggml_cl_conv_add_wanted(c.env);
 diff --git a/tests/test-opencl-conv-tail.cpp b/tests/test-opencl-conv-tail.cpp
-index 3f0ef38..a27577a 100644
+index 3f0ef3810..a27577ab5 100644
 --- a/tests/test-opencl-conv-tail.cpp
 +++ b/tests/test-opencl-conv-tail.cpp
 @@ -8,10 +8,10 @@

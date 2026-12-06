@@ -2,8 +2,8 @@
 
 The `--engine llama` executor (`src/exec/backend_llama.cpp`,
 `docs/llama-engine.md`) builds llama.cpp as a subproject from
-`ARCINT_LLAMA_DIR`. The pin is ggml-org/llama.cpp commit `3e4dfa8`
-(2026-10-15; until then `bed0a85` of 2026-10-02, see "Moving the pin"); the
+`ARCINT_LLAMA_DIR`. The pin is ggml-org/llama.cpp commit `74e7f44`
+(2026-12-03; until then `3e4dfa8` of 2026-10-15, see "Moving the pin"); the
 tree is that commit with the patches below applied one by one in byte order (the
 order `LC_ALL=C` sorts the names: `0129-` before `0129a-`, `0130b-` before
 `0130b1-`). `apply-series.sh` does that whatever the shell's locale; a plain
@@ -14956,3 +14956,45 @@ guard and the CPU reference's stream and input reads red on their rows. **On the
 the switch at `direct` (unset and `1` report the op unsupported); the red builds red and the break refused; the site cell and the rollback cells on an
 OpenCL layer; the whole graph's device time -21.4 ms a 1,024-row chunk and -0.415 ms a verify step against the build
 before; served pairs -19.3 ms on the prompt pass; the greedy tokens identical to the switch off.
+
+## 0000-02: IQ3_XXS, IQ1_M and IQ4_XS stay in GGUF blocks on the card
+
+Upstream 74e7f44 (060b2fea4, e6192de0a) flattens IQ3_XXS, IQ1_M and IQ4_XS at `set_tensor` into its own extras
+(qs / sas / d planes). Under `GGML_OPENCL_SOA_Q` supports_op gives their MUL_MAT and MUL_MAT_ID only to the kq
+kernels, which read the blocks as stored through `ggml_tensor_extra_cl` (`ggml_cl_kq_as_stored`), so they took the
+flattened extra for a buffer and offset: every MUL_MAT case of the three types and every MUL_MAT_ID iq4_xs case was
+NaN / inf on the B70 (198 + 36 failing). **The change** (`code`, carried in 0000-02 next to
+`ggml_cl_kq_as_stored`): their upstream `set_tensor` / `get_tensor` branches stay off for the types the kq kernels
+read as stored (`ggml_cl_upstream_iq_planes`); upstream's kernels for them are not reached in this build. Card (B70):
+MUL_MAT 198/198, MUL_MAT_ID 35/36 for the three types. The one left is the skipped-id case (`skip=1`,
+negative ids), which the kq MUL_MAT_ID kernels fail for every type (q4_K, iq4_nl, q8_0 too): not a layout defect.
+The Qwen4-35B-A3B UD-Q4_K_M file holds 16 IQ4_XS tensors (ffn_gate/up_exps of 8 layers), no IQ3_XXS or IQ1_M.
+
+## 0296a-opencl-fa-kernel-per-null-pattern.patch
+
+On the B70 (NEO 26.27) the FLASH_ATTN_EXT op suite stopped after the same 91 cases: a hang, or a segfault inside
+`clEnqueueNDRangeKernel` (libigdrcl, gdb on a RelWithDebInfo build), at the first hsk=40 kv=512 nb=3 case. Reduced on
+the card (`measured-here`): a 3-row call on the generic f32_f16 prompt kernel that passes
+NULL for an optional buffer (the K/V/mask pads when n_kv is a multiple of BLOCK_N; the mask and blk without a mask)
+after an earlier call of the same `cl_kernel` had bound a since-released temporary there. A padded call followed by
+an unpadded one and a masked call followed by a mask-less one failed 7 of 8 and 6 of 6 runs; each call alone passes;
+unbinding the arguments after the enqueue did not help.
+
+**The change** (`code`): `ggml_cl_flash_attn` takes, for the prompt/tile launch, a clone of the selected kernel per
+pattern of NULL buffer arguments (mask, sinks, K pad, V pad, mask pad, blk; `ggml_cl_kernel_for_null_pattern`, at most
+64 clones of a kernel, made once), so every argument of a kernel object is either always NULL or always a live
+buffer. No path, kernel or result changes. With it the reduced sequences pass 3 of 3 each and all 224 hsk=40 cases
+pass.
+
+**Further sites** (three more changes): the whole suite then faulted at the next launch of
+the same kind, so the split-decode kernel (mask, page table, ring K/V, bias table/bins), its merge (sinks), the dpas
+prompt kernels (mask, sinks, bias, mask class, carry, parts), the dpas2 combine (sinks) and the K/V-to-f16 conversion
+(page table, ring) take their kernel objects the same way. Card (B70): 91 -> 2838 -> 5948 -> 5953 of 6616 cases with
+0 FAIL; the last of those runs still faulted the GPU (page fault, engine reset) at the first unpaged GQA decode call
+(hsk=256 nr23=[6,1] kv=2048 nb=6) after the paged ring cases, whose page table and ring arguments the same kernel
+object had bound. With the split kernel's paged/bias bits that case passes alone and after the ring cases,
+and the whole FLASH_ATTN_EXT suite finishes: 3654/3654 passed, rc 0, no fault (twice).
+
+Since the re-export of the series in series order, the hunks of the prompt launch and the first two further sites are
+delivered in the text of 0296 (the last earlier patch touching ggml-opencl.cpp) and this patch carries the split kernel's
+paged/bias bits.

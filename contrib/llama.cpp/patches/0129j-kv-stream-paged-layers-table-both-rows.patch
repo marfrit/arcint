@@ -1,8 +1,10 @@
+0129j: j kv stream paged layers table both rows
+
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index c67d4b3..c5a4e93 100644
+index 17f8ba6be..999df90c3 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -9476,14 +9476,19 @@ struct test_flash_attn_ext_paged_layers : public test_case {
+@@ -11529,14 +11529,19 @@ struct test_flash_attn_ext_paged_layers : public test_case {
                  std::vector<int32_t> slots(n_slots);
                  std::iota(slots.begin(), slots.end(), 0);
                  std::shuffle(slots.begin(), slots.end(), std::mt19937(1234));

@@ -1,5 +1,7 @@
 0131k: the paged FA predicate follows the dispatcher (GQA decode only with the GQA kernel and the tile fit, row blocks, the conversion for 9+ rows only), the caps read the split and prompt kernels by their own slot after the lazy build, and any paged call off a table-reading kernel aborts (1.7.0 release gate: the A770 op suite aborted).
 
+diff --git a/ggml/src/ggml-opencl/ggml-opencl-fa-paged.h b/ggml/src/ggml-opencl/ggml-opencl-fa-paged.h
+index b25380818..11ca2dfaa 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl-fa-paged.h
 +++ b/ggml/src/ggml-opencl/ggml-opencl-fa-paged.h
 @@ -16,6 +16,7 @@
@@ -107,9 +109,11 @@
      if (!c.kernels_gqa_direct && !c.kernels_gqa_staged &&
          !c.kernels_prefill)       return "no-kernel";
      return "no-form";
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index af5f4078b..fe3e960f8 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -13256,23 +13256,39 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+@@ -17055,23 +17055,39 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                                op->src[GGML_FA_SRC_RING_V]->ne[1] == op->src[GGML_FA_SRC_RING_K]->ne[1]);
  
                  load_cl_kernels(backend_ctx);
@@ -152,7 +156,7 @@
                  const bool ok = ggml_cl_fa_paged_ok(sh, cp);
                  if (getenv("GGML_OPENCL_FA_PAGED_DEBUG")) {
                      GGML_LOG_INFO("ggml_opencl: paged FA: form %d (reason %s) kv %d shape %d mask %d params %d ring %d "
-@@ -26056,6 +26072,10 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -32425,6 +32441,10 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
              }
              return;
          }
@@ -163,7 +167,7 @@
          cl_kernel kd = kd_sel;
          // sub-group 8 built with FA_QG: Q to f16 a-operand blocks first, the
          // kernel reads them in place of Q (q_nb* unused)
-@@ -26430,17 +26450,26 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -32799,17 +32819,26 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
          ggml_cl_fa_paged_caps cp{};
          cp.kernels_gqa_direct = backend_ctx->kernel_fa_gqa_dk[0][pgi] != nullptr;
          cp.kernels_gqa_staged = backend_ctx->kernel_fa_gqa_st_dk[0][pgi] != nullptr;
@@ -193,7 +197,7 @@
          paged_form = ggml_cl_fa_paged_form(sh, cp);
          if (paged_form == 0) {
              GGML_ABORT("ggml_opencl: a paged FLASH_ATTN_EXT reached the dispatcher with a declined shape (%s)",
-@@ -26465,10 +26494,12 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -32834,10 +32863,12 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
              use_fd_intel = true;
          }
      }

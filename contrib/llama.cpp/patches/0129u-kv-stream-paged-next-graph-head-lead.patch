@@ -1,7 +1,10 @@
+0129u: u kv stream paged next graph head lead
+
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index ecfc17e77..97dd43ddc 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -1325,6 +1325,13 @@
+@@ -1505,6 +1505,13 @@ struct ggml_backend_opencl_context {
          int     v_first_bad = 0;
          cl_program verify_prog = nullptr;        // 0129s: GGML_OPENCL_FA_PAGED_VERIFY
          cl_kernel  verify_kernel = nullptr;
@@ -15,7 +18,7 @@ diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-op
      } fa_paged;
      int             kq_mm_sg = 16;
      ggml_cl_kq_tile kq_mm_plain, kq_mm_id;
-@@ -23753,6 +23760,52 @@
+@@ -30167,6 +30174,52 @@ static int ggml_cl_fa_paged_overlap_slot(ggml_backend_opencl_context * ctx, cons
      return -1;
  }
  
@@ -68,7 +71,7 @@ diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-op
  // enqueue node `ni`'s pages on the copy queue; `after_inputs` (node 0) waits the compute
  // queue's uploads, per 0042's measured placement: a graph-start prefetch ordered after them
  static bool ggml_cl_fa_paged_overlap_issue(ggml_backend_opencl_context * ctx, int ni, bool after_inputs) {
-@@ -23805,8 +23858,42 @@
+@@ -30219,8 +30272,42 @@ static bool ggml_cl_fa_paged_overlap_issue(ggml_backend_opencl_context * ctx, in
  static void ggml_cl_fa_paged_overlap_before(ggml_backend_opencl_context * ctx, int ni) {
      auto & o = ctx->fa_paged;
      if (ni == 0) {
@@ -113,7 +116,7 @@ diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-op
      }
      if (!o.issued[ni] && !ggml_cl_fa_paged_overlap_issue(ctx, ni, false)) {
          return;   // cannot issue here (a host store this path does not copy): the dispatch's loop
-@@ -23825,6 +23912,9 @@
+@@ -30239,6 +30326,9 @@ static void ggml_cl_fa_paged_overlap_after(ggml_backend_opencl_context * ctx, in
      if (o.consumed[parity]) { CL_CHECK(clReleaseEvent(o.consumed[parity])); o.consumed[parity] = nullptr; }
      CL_CHECK(clEnqueueMarkerWithWaitList(ctx->queue, 0, nullptr, &o.consumed[parity]));
      if (ni + 1 < (int) o.chain.size()) ggml_cl_fa_paged_overlap_issue(ctx, ni + 1, false);

@@ -1,21 +1,10 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Markus Fritsche <mfritsche@reauktion.de>
-Date: Thu, 5 Nov 2026 23:38:19 +0000
-Subject: [PATCH] 0099-opencl-q4_0-q8_0-int8-gemm
-
----
- ggml/src/ggml-opencl/CMakeLists.txt           |   1 +
- ggml/src/ggml-opencl/ggml-opencl.cpp          | 230 ++++++++++++++++++
- ggml/src/ggml-opencl/kernels/mul_mm_kq_2d.cl  | 146 +++++++++++
- .../ggml-opencl/kernels/mul_mm_q40_i8_sg8.cl  | 167 +++++++++++++
- 4 files changed, 544 insertions(+)
- create mode 100644 ggml/src/ggml-opencl/kernels/mul_mm_q40_i8_sg8.cl
+0099: 0099-opencl-q4_0-q8_0-int8-gemm
 
 diff --git a/ggml/src/ggml-opencl/CMakeLists.txt b/ggml/src/ggml-opencl/CMakeLists.txt
-index ac99715..108880f 100644
+index f28c6b890..54659f779 100644
 --- a/ggml/src/ggml-opencl/CMakeLists.txt
 +++ b/ggml/src/ggml-opencl/CMakeLists.txt
-@@ -144,6 +144,7 @@ set(GGML_OPENCL_KERNELS
+@@ -297,6 +297,7 @@ set(GGML_OPENCL_KERNELS
      mul_mm_kq_i8
      mul_mm_kq_few
      mul_mm_kq_2d
@@ -24,10 +13,10 @@ index ac99715..108880f 100644
      mul_mv_q5_0_f32_flat
      mul_mv_q5_1_f32
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 68424f1..5a68d08 100644
+index 84d4d0b36..5f9ec9675 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -1162,6 +1162,12 @@ struct ggml_backend_opencl_context {
+@@ -1341,6 +1341,12 @@ struct ggml_backend_opencl_context {
      // ARC-LAB 0096: dense Q4_0 on the integer-dot matvec and the XMX GEMM
      cl_kernel kernel_mul_mv_q40_q8_1[4]   = {};
      cl_kernel kernel_mul_mm_q40_f16       = nullptr;
@@ -40,7 +29,7 @@ index 68424f1..5a68d08 100644
      cl_kernel kernel_mul_mm_f16w_f16      = nullptr;   // F16 / BF16 weights on the XMX tiles
      cl_kernel kernel_mul_mm_q8_0_f16     = nullptr;   // Q8_0 code+scale on the same XMX tiles (0058)
      cl_kernel kernel_mul_mm_id_kq_f16[12] = {};
-@@ -2602,6 +2608,51 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -4309,6 +4315,51 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
                  }
              }
  
@@ -92,7 +81,7 @@ index 68424f1..5a68d08 100644
              // the GEMM on 2D block loads (mul_mm_kq_2d.cl), Xe2 only: a lane per
              // weight row, the tokens read straight from global memory as the a
              // operand, no local memory -- marfrit-openvino patch 0029's shape,
-@@ -2672,6 +2723,24 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -4379,6 +4430,24 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
                              GGML_LOG_WARN("ggml_opencl: Q4_K int8 2D GEMM not built or does not fit a work-group; the fp16 kernel takes Q4_K\n");
                          }
                      }
@@ -117,7 +106,7 @@ index 68424f1..5a68d08 100644
                      if (!fits) {
                          for (int i = 0; i < 3; ++i) {
                              CL_CHECK(clReleaseKernel(backend_ctx->kernel_mul_mm_kq2d[i]));
-@@ -29177,6 +29246,113 @@ static bool ggml_cl_mul_mat_q4_0_xmx(ggml_backend_opencl_context * backend_ctx,
+@@ -38525,6 +38594,113 @@ static bool ggml_cl_mul_mat_q4_0_xmx(ggml_backend_opencl_context * backend_ctx,
          backend_ctx->enqueue_ndrange_kernel(k, 3, gws, lws, dst);
          return true;
      }
@@ -231,7 +220,7 @@ index 68424f1..5a68d08 100644
      cl_kernel k = backend_ctx->kernel_mul_mm_q40_f16;
      if (ncols < 16 || k == nullptr) {
          return false;
-@@ -29448,6 +29624,60 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+@@ -38801,6 +38977,60 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
          }
      }
  
@@ -293,7 +282,7 @@ index 68424f1..5a68d08 100644
      // durable image form; 0058 q8_0 XMX GEMM). Only a flattened (SoA) Q8_0
      // tensor carries the code/scale split; a view reads its view_src's.
 diff --git a/ggml/src/ggml-opencl/kernels/mul_mm_kq_2d.cl b/ggml/src/ggml-opencl/kernels/mul_mm_kq_2d.cl
-index c1f9428..262c2f2 100644
+index c1f942839..262c2f2ba 100644
 --- a/ggml/src/ggml-opencl/kernels/mul_mm_kq_2d.cl
 +++ b/ggml/src/ggml-opencl/kernels/mul_mm_kq_2d.cl
 @@ -332,6 +332,62 @@ kernel void kernel_mul_mm_kq2d_q6_K(global const uchar * ql, global const uchar
@@ -455,7 +444,7 @@ index c1f9428..262c2f2 100644
 +}
 diff --git a/ggml/src/ggml-opencl/kernels/mul_mm_q40_i8_sg8.cl b/ggml/src/ggml-opencl/kernels/mul_mm_q40_i8_sg8.cl
 new file mode 100644
-index 0000000..dcbc9fa
+index 000000000..dcbc9fab7
 --- /dev/null
 +++ b/ggml/src/ggml-opencl/kernels/mul_mm_q40_i8_sg8.cl
 @@ -0,0 +1,167 @@
@@ -626,6 +615,3 @@ index 0000000..dcbc9fa
 +        }
 +    }
 +}
--- 
-2.47.3
-

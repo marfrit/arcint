@@ -1,5 +1,7 @@
+0283: opencl conv tail
+
 diff --git a/ggml/src/ggml-opencl/ggml-opencl-conv-add.h b/ggml/src/ggml-opencl/ggml-opencl-conv-add.h
-index 2010ca4..973c3fa 100644
+index 2010ca46a..973c3fa39 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl-conv-add.h
 +++ b/ggml/src/ggml-opencl/ggml-opencl-conv-add.h
 @@ -14,9 +14,21 @@ struct ggml_cl_conv_add_plan {
@@ -134,10 +136,10 @@ index 2010ca4..973c3fa 100644
 +    return { GGML_CL_CONV_TAIL_SCALE_ADD, k, m, stream, nullptr, nullptr };                    // step 6
  }
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index cdba772..0694437 100644
+index 834dcf385..e872c5776 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -1086,8 +1086,10 @@ struct ggml_backend_opencl_context {
+@@ -1102,8 +1102,10 @@ struct ggml_backend_opencl_context {
      std::set<std::tuple<int, int, int>> ngpt_told;   // the (fused, in place, refused) counts a graph has logged
      int  fuse_0049 = 7;                          // patch 0049's fusions, a bit each: 1 rms_norm + scale, 2 ssm_conv + silu,
                                                   // 4 sigmoid + mul (GGML_OPENCL_FUSE_0049=<mask>; 0: off)
@@ -150,15 +152,15 @@ index cdba772..0694437 100644
      bool f16_mrow = true;                        // opt-out GGML_OPENCL_F16_MROW=0 (multi-row-per-WG f16 decode GEMV for attn proj + lm_head)
      int  f16_mrow_rpt = 1;                       // GGML_OPENCL_F16_MROW_RPT={1,2,4,8,16} rows-per-subgroup register blocking
  
-@@ -1794,6 +1796,7 @@ struct ggml_backend_opencl_context {
-     cl_kernel kernel_conv_3d_f16_f32;                     // 0059: f16 weights
+@@ -1976,6 +1978,7 @@ struct ggml_backend_opencl_context {
+     cl_kernel kernel_conv2d_dw_f32_f32, kernel_conv2d_dwf16_f32;
      cl_kernel kernel_ssm_conv_f32_f32, kernel_ssm_conv_f32_f32_4;
      cl_kernel kernel_ssm_conv_add_f32_f32 = nullptr, kernel_ssm_conv_add_f32_f32_4 = nullptr;   // 0262
 +    cl_kernel kernel_ssm_conv_tail_f32_f32 = nullptr, kernel_ssm_conv_tail_f32_f32_4 = nullptr;   // 0283
      cl_kernel kernel_sigmoid_mul_f32 = nullptr;   // sigmoid(a) * b (patch 0049)
-     // [size_idx][kda][tgpp] where size_idx: 0=S_V=16, 1=32, 2=64, 3=128; kda: 0 or 1.
+     // [size_idx][kda][tgpp][replay] where size_idx: 0=S_V=16, 1=32, 2=64, 3=128; kda: 0 or 1.
      // tgpp 0 = TG variant (COLS_PER_LANE_GROUP=1), tgpp 1 = prefill variant (COLS_PER_LANE_GROUP=4).
-@@ -5864,6 +5867,19 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -7656,6 +7659,19 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
                  CL_CHECK((backend_ctx->kernel_ssm_conv_add_f32_f32_4 = clCreateKernel(prog_add, "kernel_ssm_conv_add_f32_f32_4", &err), err));
                  CL_CHECK(clReleaseProgram(prog_add));
              }
@@ -178,7 +180,7 @@ index cdba772..0694437 100644
          }
          GGML_LOG_CONT(".");
      }
-@@ -10772,9 +10788,7 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
+@@ -13746,9 +13762,7 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
      if (const char * env = getenv("GGML_OPENCL_FUSE_0049")) {
          backend_ctx->fuse_0049 = atoi(env);
      }
@@ -189,7 +191,7 @@ index cdba772..0694437 100644
      if (const char * env = getenv("GGML_OPENCL_FUSE_NGPT")) {
          backend_ctx->fuse_ngpt = atoi(env) != 0;
      }
-@@ -12005,6 +12019,12 @@ static void ggml_cl_ssm_conv_impl(ggml_backend_t backend, const ggml_tensor * sr
+@@ -15337,6 +15351,12 @@ static void ggml_cl_ssm_conv_impl(ggml_backend_t backend, const ggml_tensor * sr
                                    int act, ggml_tensor * out);
  static void ggml_cl_ssm_conv_add(ggml_backend_t backend, const ggml_tensor * conv, const ggml_tensor * residual,
                                   ggml_tensor * add);   // 0262
@@ -202,7 +204,7 @@ index cdba772..0694437 100644
  
  static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx, const struct ggml_cgraph * cgraph, int node_idx, std::initializer_list<enum ggml_op> ops) {
  
-@@ -13969,6 +13989,25 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+@@ -17292,6 +17312,25 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
          if (!backend_ctx->disable_fusion && backend_ctx->fuse_conv_add && node->op == GGML_OP_SSM_CONV &&
              ggml_opencl_can_fuse(backend_ctx, cgraph, i, { GGML_OP_SSM_CONV, GGML_OP_ADD })) {
              const ggml_cl_conv_add_plan plan = ggml_cl_conv_add_match(cgraph, i);
@@ -228,7 +230,7 @@ index cdba772..0694437 100644
              ggml_cl_ssm_conv_add(backend, node, plan.residual, cgraph->nodes[plan.i_add]);
              ggml_cl_ftrace_fused(backend_ctx, i, plan.i_add, "ssm_conv_add");
              i = plan.i_add;   // the reshape (a view, no kernel) and the add are done
-@@ -23225,6 +23264,182 @@ static void ggml_cl_ssm_conv_add(ggml_backend_t backend, const ggml_tensor * con
+@@ -28581,6 +28620,182 @@ static void ggml_cl_ssm_conv_add(ggml_backend_t backend, const ggml_tensor * con
      backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, add);
  }
  
@@ -412,7 +414,7 @@ index cdba772..0694437 100644
      GGML_ASSERT(src0);
      GGML_ASSERT(src0->extra);
 diff --git a/ggml/src/ggml-opencl/kernels/ssm_conv.cl b/ggml/src/ggml-opencl/kernels/ssm_conv.cl
-index 42a76c8..1e1fa56 100644
+index 42a76c886..1e1fa5624 100644
 --- a/ggml/src/ggml-opencl/kernels/ssm_conv.cl
 +++ b/ggml/src/ggml-opencl/kernels/ssm_conv.cl
 @@ -1,9 +1,18 @@
@@ -538,10 +540,10 @@ index 42a76c8..1e1fa56 100644
      d[0] = as_float(as_uint(sumf) ^ opaque ^ 1u) + r;   // the red case: the stored sum's last bit flipped
  #else
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 38386e1..649775a 100644
+index 70bf35fbe..073df7c44 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
-@@ -4314,6 +4314,9 @@ static const struct {
+@@ -4352,6 +4352,9 @@ static const struct {
  #if !(defined(INKLING_SWPARSE_RED) && INKLING_SWPARSE_RED == 56)
      { GGML_INKLING_SWITCH_LOOP_CONTROL, "all-layers" },
  #endif

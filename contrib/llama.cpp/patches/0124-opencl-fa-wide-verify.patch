@@ -1,6 +1,10 @@
+0124: opencl fa wide verify
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 09f235437..b2a4522f9 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -1404,6 +1404,7 @@
+@@ -1592,6 +1592,7 @@ struct ggml_backend_opencl_context {
      // 1-3 row form; only the q8_0 K pairs have one
      cl_kernel kernel_fa_gqa_st_dk[2][4] = {};
      int       fa_gqa_sides = 2;                   // sub-groups per 8 rows the kernels were built for
@@ -8,7 +12,7 @@
      int       fa_dpas_bq = 0, fa_dpas_nthr = 0;   // query rows and work-items a work-group
      cl_kernel kernel_gdn_intel_pp = nullptr;
      // LLAMA_GDN_REPLAY=1: gated_delta_net_intel.cl's replay kernel (the same
-@@ -23544,35 +23545,6 @@
+@@ -30033,35 +30034,6 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
      const int n_head_kv = k->ne[2];
      const int n_batch = q->ne[3];
  
@@ -44,7 +48,7 @@
  
  #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
      if (ggml_cl_adreno_xmem_attn_can_use(backend_ctx, q, k, dst)) {
-@@ -23763,6 +23735,55 @@
+@@ -30267,6 +30239,55 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
      max_bias      = params[1];
      logit_softcap = params[2];
  
@@ -100,7 +104,7 @@
  
      bool use_q1_vec = false;
      bool use_q1_vec_mq = false;
-@@ -23905,11 +23926,11 @@
+@@ -30409,11 +30430,11 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
      // Xe2 at head size 512 has flash_attn_dpas2.cl only: f16 K/V in place, or
      // any pair through its carry path's f16 blocks
      const bool fa_v2_512 = fa_pi == 2 && kd_sel == nullptr && ggml_opencl_fa_dpas512_ready(backend_ctx, is_mixed, kvq);
@@ -114,7 +118,7 @@
          ggml_cl_downgrade("op=FLASH_ATTN head=%d kv=%s n_q=9+ path=f32_f16 reason=%s", (int) d_head_q, ggml_type_name(k->type),
                            kd_sel == nullptr && !fa_v2_512 ? "no-dpas-kernel" : "shape");
      }
-@@ -24324,7 +24345,7 @@
+@@ -30832,7 +30853,7 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
      // For q4_0 or q8_0 cases that fail kernel compilation, dequant happens in GPU;
      // for types that do not have FA kernels, dequant happens on host.
      if (!use_native_q8_0_q1 && !use_native_q8_0 &&
@@ -123,7 +127,7 @@
          // for q4_0, q8_0 FA kernels that fail to compile
          bool k_done = false;
          bool v_done = false;
-@@ -24590,8 +24611,8 @@
+@@ -31098,8 +31119,8 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
      // the whole layer
      const int fg_min_rows_paged = kv_pages ? 1 : fg_min_rows;
      bool use_fd_gqa = false;
@@ -134,7 +138,7 @@
          const int gi = is_mixed ? 0 : kvq >= 0 ? kvq + 1 : -1;
          // 0089: 1-3 rows take the staged form when the int8 switch built it
          // (GGML_OPENCL_FA_GQA_MIN_ROWS=1 routes them here); 4+ rows and any
-@@ -24602,6 +24623,9 @@
+@@ -31110,6 +31131,9 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
          if (kg != nullptr) {
              fd_k_split = kg;
              use_fd_gqa = true;
@@ -144,7 +148,7 @@
          }
      }
      // a paged op must end up on the GQA kernel; any other kernel would read the
-@@ -24622,6 +24646,13 @@
+@@ -31130,6 +31154,13 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
          }
      }
      const bool use_fd = (fd_k_split != NULL);
@@ -158,7 +162,7 @@
  
      const int n_q_blocks = n_q > 1 ? (n_q + block_m - 1) / block_m : 0;
      const int n_kv_blocks = (n_kv > 0 && block_n > 0) ? (n_kv + block_n - 1) / block_n : 0;
-@@ -24964,6 +24995,7 @@
+@@ -31472,6 +31503,7 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
          if (use_fd_gqa) {
              // a work-group per (KV head, batch, split): two sub-groups per 8 rows
              const size_t n_tiles = (size_t) CEIL_DIV((n_head / n_head_kv) * n_q, 8);
@@ -166,9 +170,11 @@
              fd_lws[0] = fd_gws[0] = (size_t) backend_ctx->fa_gqa_sides * n_tiles * 16;
              fd_gws[1] = (size_t)(n_head_kv * n_batch);
              fd_gws[2] = (size_t) n_splits;
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 223a5d33c..d2f4c18ac 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -12975,6 +12975,20 @@
+@@ -16688,6 +16688,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
              }
          }
      }
@@ -189,7 +195,7 @@
      // 0119/0122: paged K/V at the agent's geometry (head 256, 4 KV heads x 6,
  // q8_0 K / q4_0 V), decode and 6-row verify, kv 1k to 262k, pools smaller than
      // the context with every second page in the ring. The last two arms are all-ring
-@@ -12986,6 +13000,9 @@
+@@ -16699,6 +16713,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          test_cases.emplace_back(new test_flash_attn_ext_paged(256, 4, 6, kv, 1, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 1, 4));
      }
      test_cases.emplace_back(new test_flash_attn_ext_paged(256, 4, 6, 8192, 6, GGML_TYPE_F16, GGML_TYPE_F16, 2, 16));

@@ -2,7 +2,7 @@
 
 diff --git a/ggml/src/ggml-opencl/ggml-opencl-conv-add.h b/ggml/src/ggml-opencl/ggml-opencl-conv-add.h
 new file mode 100644
-index 0000000..2b4dd92
+index 000000000..2b4dd9287
 --- /dev/null
 +++ b/ggml/src/ggml-opencl/ggml-opencl-conv-add.h
 @@ -0,0 +1,23 @@
@@ -30,10 +30,10 @@ index 0000000..2b4dd92
 +    return { -1, -1, -1, nullptr, "stub" };
 +}
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 8f40741..659c155 100644
+index cb913c551..73131ce75 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -482,6 +482,13 @@ llama_build_and_test(test-depth-mix.cpp LINK ggml)
+@@ -546,6 +546,13 @@ llama_build_and_test(test-depth-mix.cpp LINK ggml)
  target_compile_definitions(test-depth-mix PRIVATE
      DEPTH_MIX_OPENCL_SRC="${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp")
  
@@ -49,7 +49,7 @@ index 8f40741..659c155 100644
      target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
 diff --git a/tests/test-opencl-conv-add.cpp b/tests/test-opencl-conv-add.cpp
 new file mode 100644
-index 0000000..ab042f7
+index 000000000..ab042f73a
 --- /dev/null
 +++ b/tests/test-opencl-conv-add.cpp
 @@ -0,0 +1,739 @@

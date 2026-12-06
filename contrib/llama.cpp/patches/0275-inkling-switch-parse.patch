@@ -1,8 +1,10 @@
+0275: inkling switch parse
+
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index 8134004..fa4b387 100644
+index 6aadc3e7e..a63df58b7 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
-@@ -1953,8 +1953,8 @@ extern "C" {
+@@ -1779,8 +1779,8 @@ extern "C" {
  
      // the knob GGML_OPENCL_LOOP_CONTROL: NULL (unset) is f32, mode 1, the production unit's value;
      // "0" and "off" are 0 (off); "bf16" is 2 (the bf16-DPAS variant); "1" and "f32" are 1 (f32 math,
@@ -14,7 +16,7 @@ index 8134004..fa4b387 100644
      // emitted on every layer whatever its backend, and the CPU serves it with the reference - the
      // device-free knob-on check and the guard's red.
 diff --git a/ggml/src/ggml-opencl/fa_port_gate.h b/ggml/src/ggml-opencl/fa_port_gate.h
-index 0e4d21e..806bd38 100644
+index 0e4d21e21..806bd38be 100644
 --- a/ggml/src/ggml-opencl/fa_port_gate.h
 +++ b/ggml/src/ggml-opencl/fa_port_gate.h
 @@ -353,7 +353,8 @@ static inline int fa_port_split_blocks(int64_t n_kv, int p) {
@@ -28,10 +30,10 @@ index 0e4d21e..806bd38 100644
  #if defined(INKLING_DFLT_RED) && INKLING_DFLT_RED == 7
      (void) env_value;
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 9674a16..35ed9be 100644
+index 28deaa410..6e496f626 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -13771,7 +13771,7 @@ static bool ggml_opencl_fa512_intel_supported(ggml_backend_opencl_context * back
+@@ -17353,7 +17353,7 @@ static bool ggml_opencl_fa512_intel_supported(ggml_backend_opencl_context * back
  // GGML_OPENCL_FA_PORT=1 keeps it on, 0 or off turns it off and every path below is
  // exactly the dispatch it was (0191/0192's).
  static bool ggml_cl_port_on() {
@@ -40,7 +42,7 @@ index 9674a16..35ed9be 100644
      return on;
  }
  
-@@ -13997,7 +13997,7 @@ static int ggml_cl_port_env_int(const char * name, int dflt) {
+@@ -17579,7 +17579,7 @@ static int ggml_cl_port_env_int(const char * name, int dflt) {
      return e != nullptr ? atoi(e) : dflt;
  }
  static bool ggml_cl_port_split_on() {
@@ -49,7 +51,7 @@ index 9674a16..35ed9be 100644
      return on;
  }
  
-@@ -22869,7 +22869,7 @@ static void ggml_cl_norm_clip(ggml_backend_t backend, const ggml_tensor * src0,
+@@ -28298,7 +28298,7 @@ static void ggml_cl_norm_clip(ggml_backend_t backend, const ggml_tensor * src0,
  // prints one TAKEN line, and a shape it does not cover leaves a DOWNGRADE line with the
  // reason (once a key, ggml_cl_downgrade).
  static bool ggml_cl_depth_mix_on() {
@@ -58,7 +60,7 @@ index 9674a16..35ed9be 100644
      return on;
  }
  
-@@ -23017,15 +23017,7 @@ static void ggml_cl_depth_mix(ggml_backend_t backend, const ggml_tensor * blocks
+@@ -28446,15 +28446,7 @@ static void ggml_cl_depth_mix(ggml_backend_t backend, const ggml_tensor * blocks
  // GGML_OPENCL_LOOP_CONTROL_OPTS appends compiler options: the reds (-DLOOP_CONTROL_RED=1..5,
  // loop_control.cl's header) - a test hook, as the depth mix's.
  static int ggml_cl_loop_control_mode() {
@@ -75,7 +77,7 @@ index 9674a16..35ed9be 100644
      return mode;
  }
  
-@@ -23091,7 +23083,7 @@ static cl_kernel ggml_cl_loop_control_kernel(ggml_backend_opencl_context * backe
+@@ -28520,7 +28512,7 @@ static cl_kernel ggml_cl_loop_control_kernel(ggml_backend_opencl_context * backe
  // 0226: whether a node of at most 8 rows takes the small pair: every f32 value but f32-onewg
  // (ggml.h, ggml_loop_control_small_on); bf16 keeps its own kernel at any row count
  static bool ggml_cl_loop_control_small_on() {
@@ -85,10 +87,10 @@ index 9674a16..35ed9be 100644
  }
  
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index cc0e0e9..0a283a9 100644
+index 480b24cb7..24127da9c 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
-@@ -4272,20 +4272,153 @@ const char * ggml_depth_mix_refuse(const struct ggml_tensor * blocks, const stru
+@@ -4310,20 +4310,153 @@ const char * ggml_depth_mix_refuse(const struct ggml_tensor * blocks, const stru
      return NULL;
  }
  
@@ -247,7 +249,7 @@ index cc0e0e9..0a283a9 100644
  }
  
  bool ggml_depth_mix_switch(const char * env_value) {
-@@ -4471,7 +4604,7 @@ int ggml_loop_control_mode(const char * env_value) {
+@@ -4509,7 +4642,7 @@ int ggml_loop_control_mode(const char * env_value) {
      if (strcmp(env_value, "f32-t2") == 0 || strcmp(env_value, "f32-prompt") == 0 || strcmp(env_value, "f32-onewg") == 0) {
          return 1;
      }
@@ -257,10 +259,10 @@ index cc0e0e9..0a283a9 100644
  
  // 0226: the least T the model emits the op for. 0221 emitted it for T > 8 only; the reference
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 8ca9c87..771ae8e 100644
+index d05dad00c..dffcecea9 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -4547,7 +4547,7 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
+@@ -5016,7 +5016,7 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
      };
      // with the knob off (0, off) the graph has no tensor today's graph does not have; unset is on,
      // the production unit's value
@@ -270,10 +272,10 @@ index 8ca9c87..771ae8e 100644
          port_pos(ctx0, attn_ctx->get_base(), &inp->self_pos_k, &inp->self_pos_q, &inp->self_cflag, &inp->self_rflag, "attn_inp_port_pos");
          port_pos(ctx0, attn_ctx->get_swa(),  &inp->self_pos_k_swa, &inp->self_pos_q_swa, &inp->self_cflag_swa, &inp->self_rflag_swa, "attn_inp_port_pos_swa");
 diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
-index ca84532..43ca8b4 100644
+index 6ff5f07d8..74a6e598d 100644
 --- a/src/models/inkling2.cpp
 +++ b/src/models/inkling2.cpp
-@@ -200,13 +200,13 @@ void llama_model_inkling2::graph::write_res_block(ggml_tensor * block, int j) {
+@@ -217,13 +217,13 @@ void llama_model_inkling2::graph::write_res_block(ggml_tensor * block, int j) {
  // graph carries GGML_OP_DEPTH_MIX on every backend, the CPU op serves it there (that is the
  // host's knob-on / knob-off logit check), and another GPU backend sends the node to the CPU.
  static bool inkling2_depth_mix_on() {
@@ -289,7 +291,7 @@ index ca84532..43ca8b4 100644
      return on;
  }
  
-@@ -346,27 +346,19 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
+@@ -369,27 +369,19 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
  // one, no device - keeps the chain, so a CPU-only run with the knob set builds the graph it
  // builds without it. The value "all-layers" lifts the guard (the device-free knob-on check, the
  // CPU serving the op with its reference, and the guard's red). Unset is f32, the production unit's
@@ -322,7 +324,7 @@ index ca84532..43ca8b4 100644
      return all;
  }
  static bool inkling2_loop_control_layer_attaches(ggml_backend_dev_t dev) {
-@@ -564,7 +556,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+@@ -589,7 +581,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
          // the sink (review finding 1).
          // It is a prompt batch's graph only (more than 8 rows, one stream): a decode or
          // verify step keeps today's graph and today's kernels whatever the knob says.

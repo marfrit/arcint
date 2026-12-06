@@ -1,84 +1,10 @@
-diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index cac6c7b..8b65f5c 100644
---- a/ggml/include/ggml.h
-+++ b/ggml/include/ggml.h
-@@ -1880,6 +1880,7 @@ extern "C" {
-     // disagree on what a text means and an unknown text is exactly the unset case (the same NULL).
-     // 0282: GGML_OPENCL_FUSE_CONV_ADD (the conv + add fusion and its tail) reads the same rule.
-     // 0293: GGML_OPENCL_DYN_CONV (the dynamic-tap convolution as one op) reads the same rule.
-+    // 0295: GGML_OPENCL_DYN_CONV gains its own mode word, direct (every conv site in the direct layout).
-     enum ggml_inkling_switch {
-         GGML_INKLING_SWITCH_DEPTH_MIX = 0,
-         GGML_INKLING_SWITCH_LOOP_CONTROL,
-@@ -2016,6 +2017,43 @@ extern "C" {
-     // serves GGML_OP_DYN_CONV; the model emits the op only on a layer whose backend declares it
-     #define GGML_DYN_CONV_CAPABILITY_PROC "ggml_backend_dyn_conv"
- 
-+    // 0295 (stubs) / 0296: the CONCAT lever (C4). Every short convolution of Inkling 2 Mini (convolve(): the K and V
-+    // sites, the attention-post and the FFN-post sites) as one GGML_OP_DYN_CONV in the direct layout: the op reads cur
-+    // and the history's view where they lie, not the CONCAT x = [history | transpose(cur)], with
-+    //   x[t+i, c] = past[t+i, c, s]                  while t+i < n_conv-1
-+    //             = cur[c, s*T + t+i-(n_conv-1)]      otherwise                  (the bits the CONCAT copies)
-+    // and computes the chain's value in the chain's order: the conv's sum; with taps the n_conv lag terms of
-+    // ggml_dyn_conv; the add of the token's own input cur[c, s*T + t]; the scale (* scale + 0); with a stream, the
-+    // layer's add of the stream (build_layer()'s ADD after an attention-post or FFN-post site). cur [C, T*S] f32, rows
-+    // contiguous; past [n_conv-1, C, S] f32, rows contiguous; w [n_conv, C] f32; dyn NULL or [n_conv*H, T*S] f32;
-+    // stream NULL or [C, T*S] f32; dst [C, T*S] f32, contiguous. src: cur, w, dyn, past, stream (0 .. 4, NULL where
-+    // there is none). op_params: f32 scale (word 0), f32 bias +0 (word 1), i32 H, 0 without taps (word 2), i32 layout
-+    // GGML_DYN_CONV_LAYOUT_DIRECT (word 3; ggml_dyn_conv's x layout leaves it GGML_DYN_CONV_LAYOUT_X).
-+    #define GGML_DYN_CONV_LAYOUT_X      0
-+    #define GGML_DYN_CONV_LAYOUT_DIRECT 1
-+    GGML_API struct ggml_tensor * ggml_dyn_conv_direct(
-+            struct ggml_context * ctx,
-+            struct ggml_tensor  * cur,
-+            struct ggml_tensor  * past,
-+            struct ggml_tensor  * w,
-+            struct ggml_tensor  * dyn,
-+            struct ggml_tensor  * stream,
-+            float                 scale);
-+
-+    // the direct layout's pure rule, shared by the model and the OpenCL backend: NULL when covered, else "missing",
-+    // "type", "shape", "layout", or "stream" when only the stream is refused (the model then asks without it and adds
-+    // the stream with the chain's ADD). Any n_conv from 2: the OpenCL kernels' 4 is their supports_op's "n-conv".
-+    GGML_API const char * ggml_dyn_conv_direct_refuse(const struct ggml_tensor * cur,
-+                                                      const struct ggml_tensor * past,
-+                                                      const struct ggml_tensor * w,
-+                                                      const struct ggml_tensor * dyn,
-+                                                      const struct ggml_tensor * stream);
-+
-+    // GGML_OPENCL_DYN_CONV's mode on the canonical text of ggml_inkling_switch_env: 0 off (NULL, "0"), 1 the
-+    // dynamic-tap sites in the x layout (item C3, "1"), 2 every site in the direct layout ("direct").
-+    // ggml_dyn_conv_switch(text) is ggml_dyn_conv_mode(text) != 0.
-+    GGML_API int ggml_dyn_conv_mode(const char * env_value);
-+
-     // the fused kernel's fixed geometry (loop_control.cl): 32 sub-groups of 16 lanes a
-     // work-group, rank 64, at most 64 rows a work-group, phase A row tiles of 16 (a tail of 8)
-     #define GGML_LOOP_CONTROL_NSG      32
-diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index af0e8a0..40a2247 100644
---- a/ggml/src/ggml-cpu/ops.cpp
-+++ b/ggml/src/ggml-cpu/ops.cpp
-@@ -6763,6 +6763,15 @@ void ggml_compute_forward_dyn_conv(
-         const ggml_compute_params * params,
-         ggml_tensor * dst) {
- 
-+    if (ggml_get_op_params_i32(dst, 3) == GGML_DYN_CONV_LAYOUT_DIRECT) {
-+        // 0295: the direct layout's reference is 0296's; this stub writes zeros, so every case of test-backend-ops'
-+        // CONV_DIRECT_TWIN fails on the CPU until then (the op's half against the chain's)
-+        if (params->ith == 0) {
-+            memset(dst->data, 0, ggml_nbytes(dst));
-+        }
-+        return;
-+    }
-+
-     switch (dst->src[0]->type) {
-         case GGML_TYPE_F32:
-             {
+0295: port: archs test gains the 0217 rs-rollback blocks, the graph header and <map>
+
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 5497d5e..9a3f73b 100644
+index d4b2a1a03..15391f87b 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
-@@ -4319,6 +4319,9 @@ static const struct {
+@@ -4357,6 +4357,9 @@ static const struct {
  #if !(defined(INKLING_SWPARSE_RED) && INKLING_SWPARSE_RED == 57)
      { GGML_INKLING_SWITCH_FUSE_CONV_ADD, "tail"       },
  #endif
@@ -88,7 +14,7 @@ index 5497d5e..9a3f73b 100644
  };
  
  // the WARN's two texts a switch: every value it reads, and what the unset value is
-@@ -4328,7 +4331,7 @@ static const char * const ggml_inkling_switch_values[GGML_INKLING_SWITCH_COUNT]
+@@ -4366,7 +4369,7 @@ static const char * const ggml_inkling_switch_values[GGML_INKLING_SWITCH_COUNT]
      "1, on, true, yes, 0, off, false, no",
      "1, on, true, yes, 0, off, false, no",
      "1, on, true, yes, 0, off, false, no, tail",
@@ -97,7 +23,7 @@ index 5497d5e..9a3f73b 100644
  };
  static const char * const ggml_inkling_switch_unset[GGML_INKLING_SWITCH_COUNT] = { "on", "f32", "on", "on", "tail", "off" };
  
-@@ -4835,6 +4838,56 @@ bool ggml_dyn_conv_switch(const char * env_value) {
+@@ -4873,6 +4876,56 @@ bool ggml_dyn_conv_switch(const char * env_value) {
  #endif
  }
  
@@ -155,11 +81,11 @@ index 5497d5e..9a3f73b 100644
      struct ggml_context * ctx,
      struct ggml_tensor  * a,
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 771ae8e..17324f5 100644
+index dffcecea9..0c7a5293a 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -4376,6 +4376,17 @@ bool llm_graph_view_in_source(const ggml_tensor * view) {
-     return n_view <= n_src && view->view_offs <= n_src - n_view;
+@@ -4746,6 +4746,17 @@ ggml_tensor * llm_graph_context::build_rs(
+                     get_state_rows, in_place, from_cache);
  }
  
 +ggml_tensor * llm_graph_conv_store_src(ggml_context * ctx, ggml_tensor * past, ggml_tensor * cur,
@@ -177,12 +103,12 @@ index 771ae8e..17324f5 100644
          llm_graph_input_rs * inp,
          ggml_tensor * s,
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index 2bdcc93..9dd2048 100644
+index c8be61c28..8e62b01a6 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
-@@ -1138,6 +1138,14 @@ bool llama_gdn_state_rows_enabled(const llama_cparams & cparams, int64_t n_seqs,
- // shape was widened after ggml's own check (overlapping conv windows, build_conv_state_store).
- bool llm_graph_view_in_source(const ggml_tensor * view);
+@@ -1213,6 +1213,18 @@ struct llm_graph_amax_src1 {
+ // batch the autoregressive path would serve.
+ bool llama_gdn_state_rows_enabled(const llama_cparams & cparams, int64_t n_seqs, int64_t n_seq_tokens);
  
 +// 0295 (stub) / 0296: the conv state store's source in the direct layout (C4), where no CONCAT of the whole of cur
 +// exists: the history past [n_cols, C, S] and the last m tokens of each sequence of cur [C, n_seq_tokens*n_seqs],
@@ -192,14 +118,18 @@ index 2bdcc93..9dd2048 100644
 +ggml_tensor * llm_graph_conv_store_src(ggml_context * ctx, ggml_tensor * past, ggml_tensor * cur,
 +                                       int64_t n_seq_tokens, int64_t n_seqs, uint32_t n_rs_seq);
 +
++// true when a view's offset plus the bytes its strides reach fit in its source. For a view whose
++// shape was widened after ggml's own check (overlapping conv windows, build_conv_state_store).
++bool llm_graph_view_in_source(const ggml_tensor * view);
++
  struct llm_graph_context {
-     const llm_arch arch;
- 
+     const llama_model   & model;
+     const llama_hparams & hparams;
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index d489a54..6c2f526 100644
+index 0fb0d480d..4578923ee 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -526,6 +526,18 @@ target_compile_definitions(test-dyn-conv PRIVATE
+@@ -598,6 +598,18 @@ target_compile_definitions(test-dyn-conv PRIVATE
      GGML_DYN_CONV_CL_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/kernels/dyn_conv.cl"
      GGML_DYN_CONV_SSM_CL_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/kernels/ssm_conv.cl")
  
@@ -218,212 +148,12 @@ index d489a54..6c2f526 100644
  llama_build(test-export-graph-ops.cpp)
  if (TARGET gguf-model-data)
      target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
-diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index baac8ea..8f67bdc 100644
---- a/tests/test-backend-ops.cpp
-+++ b/tests/test-backend-ops.cpp
-@@ -5419,6 +5419,159 @@ struct test_dyn_conv_twin : public test_case {
-     }
- };
- 
-+// 0295: the short convolution in the direct layout (GGML_OP_DYN_CONV, layout word 1) against the chain
-+// src/models/inkling2.cpp's convolve() and build_layer() emit for a site, both halves in one graph over the same leaves.
-+// The history is a channel view of a wider state row, as the model takes it; the chain half builds the conv's input x
-+// as convolve() does (the CONCAT of that view and the transposed cur) and then its nodes written again here: the conv,
-+// at a dynamic-tap site the four lag terms (a view of the taps, a view of x, its CONT of the transpose, the MUL, the
-+// ADD) in the model's order, the ADD of cur, the SCALE by 1/sqrt((taps ? 2 : 1)*n_conv + 1), and at a post site the
-+// layer's ADD of the stream. The op's half reads cur, the history's view, the taps and the stream where they lie. It
-+// is the card's comparison, not a CPU proof of the model. On a GPU backend err() counts the positions whose 32-bit
-+// pattern differs between the op's half and the chain's half (memcmp: a signed zero counts) - bit-exact by
-+// construction there - and adds 1 when the backend's whole output differs from the CPU's by more than 1e-7. On the
-+// CPU backend the halves are the CPU reference and the CPU chain, which may contract a product into a sum: err() adds
-+// 1 when their squared difference exceeds 1e-12 of the chain half's square sum instead of counting bits, and the
-+// comparison with the CPU is the same. A passing case reads 0; on a GPU, a store that differs at every position reads
-+// C*T*S. At a dynamic-tap site the leaves are drawn so the lag terms nearly cancel the conv's own sum (w the same
-+// within a head, each tap -w of its lag times 1 + r/256), so a regrouped or reordered sum shows in the low bits.
-+struct test_conv_direct_twin : public test_case {
-+    const int64_t C;
-+    const int64_t H;        // 0: no taps
-+    const int64_t T;
-+    const int64_t S;
-+    const bool    stream;
-+    bool on_cpu = false;
-+
-+    std::string op_desc(ggml_tensor * t) override {
-+        GGML_UNUSED(t);
-+        return "CONV_DIRECT_TWIN";
-+    }
-+
-+    bool run_whole_graph() override { return true; }
-+
-+    std::string vars() override {
-+        char buf[160];
-+        std::snprintf(buf, sizeof buf, "conv_direct=twin,C=%d,H=%d,T=%d,S=%d,stream=%d", (int) C, (int) H, (int) T,
-+                      (int) S, stream ? 1 : 0);
-+        return buf;
-+    }
-+
-+    double max_err() override {
-+        return 0.5;
-+    }
-+
-+    void note_before_eval(ggml_backend_t backend) override {
-+        on_cpu = ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_CPU;
-+    }
-+
-+    double err(const float * a, const float * b, size_t n) override {
-+        // the halves: the op in the first half, the chain in the second (the concat is along dim 1)
-+        const size_t half = n / 2;
-+        double bad = 0.0;
-+        if (!on_cpu) {
-+            for (size_t k = 0; k < half; ++k) {
-+                if (std::memcmp(&a[k], &a[k + half], sizeof(float)) != 0) bad += 1.0;
-+            }
-+        } else {
-+            double num = 0.0, den = 0.0;
-+            for (size_t k = 0; k < half; ++k) {
-+                const double d = (double) a[k] - (double) a[k + half];
-+                num += d*d;
-+                den += (double) a[k + half] * (double) a[k + half];
-+            }
-+            if (!(num <= 1e-12 * den)) bad += 1.0;
-+        }
-+        if (nmse(a, b, n) > 1e-7) bad += 1.0;
-+        return bad;
-+    }
-+
-+    void initialize_tensors(ggml_context * ctx) override {
-+        std::mt19937 rng(187);
-+        std::uniform_real_distribution<float> u(-1.0f, 1.0f);
-+        const int64_t hh = H > 0 ? H : 1;
-+        std::vector<float> a((size_t) (4*hh));   // a[i*H + h]: conv tap i's weight in head h
-+        for (float & v : a) {
-+            v = u(rng);
-+        }
-+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
-+            if (H > 0 && std::strcmp(ggml_get_name(t), "w") == 0) {
-+                std::vector<float> d((size_t) (4*C));
-+                for (int64_t c = 0; c < C; ++c) {
-+                    for (int64_t i = 0; i < 4; ++i) {
-+                        d[(size_t) (c*4 + i)] = a[(size_t) (i*H + c/(C/H))];
-+                    }
-+                }
-+                ggml_backend_tensor_set(t, d.data(), 0, d.size()*sizeof(float));
-+            } else if (H > 0 && std::strcmp(ggml_get_name(t), "dyn") == 0) {
-+                // lag l multiplies x[t+3-l], the input conv tap 3-l multiplies: its tap is -w[3-l] * (1 + r/256)
-+                std::vector<float> d((size_t) (4*H*T*S));
-+                for (int64_t k = 0; k < T*S; ++k) {
-+                    for (int64_t h = 0; h < H; ++h) {
-+                        for (int64_t l = 0; l < 4; ++l) {
-+                            d[(size_t) (k*4*H + h*4 + l)] = -a[(size_t) ((3 - l)*H + h)] * (1.0f + u(rng)/256.0f);
-+                        }
-+                    }
-+                }
-+                ggml_backend_tensor_set(t, d.data(), 0, d.size()*sizeof(float));
-+            } else {
-+                init_tensor_uniform(t);
-+            }
-+        }
-+    }
-+
-+    test_conv_direct_twin(int64_t C, int64_t H, int64_t T, int64_t S, bool stream)
-+        : C(C), H(H), T(T), S(S), stream(stream) {}
-+
-+    ggml_tensor * build_graph(ggml_context * ctx) override {
-+        const int64_t nc = 4;
-+        ggml_tensor * cur  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, T * S);
-+        ggml_set_name(cur, "cur");
-+        // the state row of every conv of a layer, the site's channels at an offset (inkling2.cpp build_layer(),
-+        // convolve()): 64 channels before the site's and 32 after it
-+        ggml_tensor * rows = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, nc - 1, C + 96, S);
-+        ggml_set_name(rows, "rows");
-+        ggml_tensor * past = ggml_view_3d(ctx, rows, nc - 1, C, S, rows->nb[1], rows->nb[2], 64 * rows->nb[1]);
-+        ggml_tensor * w    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nc, C);
-+        ggml_set_name(w, "w");
-+        ggml_tensor * dyn  = nullptr;
-+        if (H > 0) {
-+            dyn = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nc * H, T * S);
-+            ggml_set_name(dyn, "dyn");
-+        }
-+        ggml_tensor * st   = nullptr;
-+        if (stream) {
-+            st = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, T * S);
-+            ggml_set_name(st, "stream");
-+        }
-+        const float s = 1.0f / sqrtf((float) ((H > 0 ? 2 : 1) * nc + 1));
-+
-+        ggml_tensor * y1 = ggml_dyn_conv_direct(ctx, cur, past, w, dyn, st, s);
-+
-+        // the chain (inkling2.cpp convolve(): the CONCAT, the conv, the lag terms, the ADD of cur and the SCALE;
-+        // build_layer(): the stream's ADD, the stream its first operand)
-+        ggml_tensor * x   = ggml_concat(ctx, past, ggml_transpose(ctx, ggml_reshape_3d(ctx, cur, C, T, S)), 0);
-+        ggml_tensor * out = ggml_reshape_2d(ctx, ggml_ssm_conv(ctx, x, w), C, T * S);
-+        if (H > 0) {
-+            ggml_tensor * d3 = ggml_reshape_3d(ctx, dyn, nc, H, T * S);
-+            for (int64_t lag = 0; lag < nc; ++lag) {
-+                ggml_tensor * tap    = ggml_view_3d(ctx, d3, 1, H, T * S, d3->nb[1], d3->nb[2], lag * d3->nb[0]);
-+                ggml_tensor * window = ggml_view_3d(ctx, x, T, C, S, x->nb[1], x->nb[2], (nc - 1 - lag) * x->nb[0]);
-+                window = ggml_cont(ctx, ggml_transpose(ctx, window));
-+                window = ggml_reshape_3d(ctx, window, C / H, H, T * S);
-+                out = ggml_add(ctx, out, ggml_reshape_2d(ctx, ggml_mul(ctx, window, tap), C, T * S));
-+            }
-+        }
-+        ggml_tensor * y2 = ggml_scale(ctx, ggml_add(ctx, cur, out), s);
-+        if (stream) {
-+            y2 = ggml_add(ctx, st, y2);
-+        }
-+
-+        ggml_tensor * res = ggml_concat(ctx, y1, y2, 1);
-+        ggml_set_name(res, "out");
-+        return res;
-+    }
-+};
-+
- // GGML_OP_SSM_SCAN
- struct test_ssm_scan : public test_case {
-     const ggml_type type;
-@@ -13937,6 +14090,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
-     test_cases.emplace_back(new test_dyn_conv_twin(1024, 8, 7, 1));
-     test_cases.emplace_back(new test_dyn_conv_twin(256, 2, 64, 1));
- 
-+    // 0295: the direct layout's twin at every served row count of the three site kinds (the plain K and V sites C
-+    // 1024; the dynamic-tap ones C 1024, 8 heads; the post sites with the layer's stream C 2304: the two prefill
-+    // chunks, the verify steps of 4, 3 and 2 rows, decode), the block-start post site without a stream, two streams
-+    // of each kind, an odd row count and a narrower control (C 256)
-+    for (int64_t T : {1024, 524, 4, 3, 2, 1}) {
-+        test_cases.emplace_back(new test_conv_direct_twin(1024, 0, T, 1, false));
-+        test_cases.emplace_back(new test_conv_direct_twin(1024, 8, T, 1, false));
-+        test_cases.emplace_back(new test_conv_direct_twin(2304, 0, T, 1, true));
-+    }
-+    test_cases.emplace_back(new test_conv_direct_twin(2304, 0, 1024, 1, false));
-+    test_cases.emplace_back(new test_conv_direct_twin(1024, 0, 4, 2, false));
-+    test_cases.emplace_back(new test_conv_direct_twin(1024, 8, 4, 2, false));
-+    test_cases.emplace_back(new test_conv_direct_twin(2304, 0, 4, 2, true));
-+    test_cases.emplace_back(new test_conv_direct_twin(1024, 8, 7, 1, false));
-+    test_cases.emplace_back(new test_conv_direct_twin(256, 0, 64, 1, true));
-+
-     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 16, 1, 1024, 1, 32, 4)); // Mamba-1
-     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 96, 64, 128, 8, 1, 1)); // Nemotron-3-Puzzle decode (scan path, unused warp in last block)
-     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 96, 64, 16, 8, 300, 2, false, /*K=*/1, /*weak_decay=*/true)); // d_state=96 SSD multi-chunk (partial 2nd chunk, 2 seqs)
-@@ -16400,6 +16569,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
-     test_cases.emplace_back(new test_dyn_conv_twin(1024, 8, 1024, 1));
-     test_cases.emplace_back(new test_dyn_conv_twin(1024, 8, 4, 1));
- 
-+    // 0295: the direct layout's twin at the chunk's row count, one case a site kind, and the verify step's stream site
-+    test_cases.emplace_back(new test_conv_direct_twin(1024, 0, 1024, 1, false));
-+    test_cases.emplace_back(new test_conv_direct_twin(1024, 8, 1024, 1, false));
-+    test_cases.emplace_back(new test_conv_direct_twin(2304, 0, 1024, 1, true));
-+    test_cases.emplace_back(new test_conv_direct_twin(2304, 0, 4, 1, true));
-+
-     // prompt attention at depth, Mistral Small 24B's geometry (head size 128,
-     // 32 query heads on 8)
-     for (int64_t kv : {4096, 16384}) {
 diff --git a/tests/test-conv-direct.cpp b/tests/test-conv-direct.cpp
 new file mode 100644
-index 0000000..34471ff
+index 000000000..e13d21f4f
 --- /dev/null
 +++ b/tests/test-conv-direct.cpp
-@@ -0,0 +1,597 @@
+@@ -0,0 +1,598 @@
 +// 0295 (tests, red first): Inkling 2 Mini's short convolutions in the direct layout, device-free. Every conv site of
 +// the model (192 a served graph: 80 plain K/V sites, 16 dynamic-tap K/V sites, 88 post sites whose layer adds the
 +// stream after them, 8 block-start attention-post sites) becomes one GGML_OP_DYN_CONV in the direct layout (layout
@@ -944,9 +674,10 @@ index 0000000..34471ff
 +    {
 +        char what[256];
 +        std::snprintf(what, sizeof what,
-+                      "T4-P P1: GGML_OP_DYN_CONV %d, GGML_OP_COUNT %d: expected no new op (DYN_CONV still the last)",
-+                      (int) GGML_OP_DYN_CONV, (int) GGML_OP_COUNT);
-+        CHECK(GGML_OP_COUNT == GGML_OP_DYN_CONV + 1 && GGML_OP_COUNT == 107, what);
++                      "T4-P P1: GGML_OP_DYN_CONV %d, GGML_OP_COUNT %d: expected no new op (DYN_CONV still the last of the "
++                      "series' ops, upstream's SLEEP and SIGMOID_BACK after it)", (int) GGML_OP_DYN_CONV, (int) GGML_OP_COUNT);
++        // 74e7f44: upstream's GGML_OP_SLEEP and GGML_OP_SIGMOID_BACK stay the enum's last two ops
++        CHECK(GGML_OP_SLEEP == GGML_OP_DYN_CONV + 1 && GGML_OP_COUNT == GGML_OP_SLEEP + 2 && GGML_OP_COUNT == 107, what);
 +    }
 +    ggml_context * ctx = new_ctx();
 +    struct kind_row {
@@ -1022,10 +753,10 @@ index 0000000..34471ff
 +    return g_bad != 0;
 +}
 diff --git a/tests/test-llama-archs.cpp b/tests/test-llama-archs.cpp
-index f9073b2..230eeaa 100644
+index 254966d35..cf338615a 100644
 --- a/tests/test-llama-archs.cpp
 +++ b/tests/test-llama-archs.cpp
-@@ -2,6 +2,7 @@
+@@ -2,11 +2,13 @@
  #include "log.h"
  #include "ggml-backend.h"
  #include "ggml.h"
@@ -1033,13 +764,28 @@ index f9073b2..230eeaa 100644
  #include "gguf.h"
  #include "ggml-cpp.h"
  #include "llama.h"
-@@ -98,12 +99,14 @@ static void usage(char ** argv) {
+ #include "llama-cpp.h"
+ #include "../src/llama-ext.h"
++#include "../src/llama-graph.h"   // 0274/0295: llm_graph_view_in_source, llm_graph_conv_store_src
+ 
+ #include <algorithm>
+ #include <cinttypes>
+@@ -15,6 +17,7 @@
+ #include <cstdio>
+ #include <cstring>
+ #include <cstdint>
++#include <map>
+ #include <filesystem>
+ #include <memory>
+ #include <random>
+@@ -189,11 +192,16 @@ static void usage(char ** argv) {
      LOG("  -v <N>                   Set log verbosity level\n");
      LOG("  -b, --backend <backend>  Run only on the given backend device\n");
-     LOG("  --rs-rollback            Check the recurrent-state rollback on the CPU: n_rs_seq 1..8, batches of 1..16 tokens,\n");
--    LOG("                           every rollback depth, one and two sequences\n");
+     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
++    LOG("  --rs-rollback            Check the recurrent-state rollback on the CPU: n_rs_seq 1..8, batches of 1..16 tokens,\n");
 +    LOG("                           every rollback depth, one and two sequences; -b puts the layers on that device\n");
-     LOG("  --rs-cell <n_rs> <n>     The same for one n_rs_seq and one batch size\n");
++    LOG("  --rs-cell <n_rs> <n>     The same for one n_rs_seq and one batch size\n");
+     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
      LOG("  --switch-cell            The four Inkling switches as the product's reader sites read them: the reserved\n");
      LOG("                           graph's nodes and the model's own lines at 1, 2, 9 and 16 rows, on the CPU\n");
      LOG("  --dyn-conv-cell          GGML_OPENCL_DYN_CONV as the model's reader site reads it: the reserved graph's\n");
@@ -1049,29 +795,7 @@ index f9073b2..230eeaa 100644
      LOG("  -h, --help               Show this help message\n\n");
      LOG("Examples:\n");
      LOG("  %s\n", argv[0]);
-@@ -1071,7 +1074,8 @@ struct rs_rollback_fixture {
- 
- // cell_rs / cell_batch > 0: only the cells of that n_rs_seq and batch size (a failing cell can abort the
- // process, so a caller can walk the cells one process each)
--static int test_rs_rollback(const std::string & arch_filter, const size_t seed, const float stdev, const uint32_t cell_rs, const uint32_t cell_batch) {
-+static int test_rs_rollback(const std::string & arch_filter, const size_t seed, const float stdev, const uint32_t cell_rs, const uint32_t cell_batch,
-+        const char * target_backend) {
-     const uint32_t n_vocab = 128;
- 
-     bool all_ok = cell_rs > 0 || test_view_bound();
-@@ -1089,7 +1093,10 @@ static int test_rs_rollback(const std::string & arch_filter, const size_t seed,
-             continue;
-         }
-         gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true);
--        auto model_and_ctx = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, { ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU) });
-+        // 0295: -b puts the layers on that device (the card's run of the conv state store); the CPU otherwise
-+        ggml_backend_dev_t dev = target_backend != nullptr ? ggml_backend_dev_by_name(target_backend)
-+                                                           : ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-+        auto model_and_ctx = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, { dev });
-         model_and_ctx.second.reset();
- 
-         rs_rollback_fixture fx;
-@@ -1369,6 +1376,99 @@ static int test_dyn_conv_cell(const size_t seed, const float stdev, const char *
+@@ -1685,6 +1693,339 @@ static int test_dyn_conv_cell(const size_t seed, const float stdev, const char *
      return 0;
  }
  
@@ -1168,42 +892,307 @@ index f9073b2..230eeaa 100644
 +    return n_bad == 0 ? 0 : 1;
 +}
 +
++static const double RS_ROLLBACK_NMSE_MAX = 1e-6;
++
++// the bound that guards the widened conv windows of build_conv_state_store (llama-graph.cpp):
++// Kw overlapping windows of n_cols columns, the last one ending at the source's last column, are inside;
++// one window more reaches one element past the source and must be refused
++static bool test_view_bound() {
++    bool ok = true;
++    const int64_t n_cols = 3, channels = 5, n_seqs = 1;
++    for (int64_t n = 1; n <= 16; n++) {
++        for (int64_t Kw = 1; Kw <= std::min<int64_t>(n, 9); Kw++) {
++            ggml_init_params params = { 16*1024*1024, nullptr, false };
++            ggml_context_ptr ctx(ggml_init(params));
++            ggml_tensor * x = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, n + n_cols, channels, n_seqs);
++            ggml_tensor * w = ggml_view_4d(ctx.get(), x, n_cols, 1, channels, n_seqs,
++                    ggml_element_size(x), x->nb[1], x->nb[2], ggml_row_size(x->type, n - (Kw - 1)));
++            w->ne[1] = Kw;
++            const bool in  = llm_graph_view_in_source(w);
++            w->ne[1] = Kw + 1;
++            const bool out = !llm_graph_view_in_source(w);
++            if (!in || !out) {
++                LOG("%s: n=%d Kw=%d: %s\n", __func__, (int) n, (int) Kw, !in ? "FAIL (a valid view refused)" : "FAIL (a view one window too wide accepted)");
++                ok = false;
++            }
++        }
++    }
++    // an offset near SIZE_MAX must not wrap into bounds
++    {
++        ggml_init_params params = { 1024*1024, nullptr, false };
++        ggml_context_ptr ctx(ggml_init(params));
++        ggml_tensor * x = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 8);
++        ggml_tensor * w = ggml_view_1d(ctx.get(), x, 4, 0);
++        w->view_offs = SIZE_MAX - 8;
++        if (llm_graph_view_in_source(w)) {
++            LOG("%s: FAIL (a wrapping offset accepted)\n", __func__);
++            ok = false;
++        }
++    }
++    LOG("%s: %s\n", __func__, ok ? "passed" : "FAILED");
++    return ok;
++}
++
++// recurrent-state rollback (n_rs_seq), on the CPU. A cell: after a prefix, a batch of n_batch tokens per
++// sequence; the last n_drop of sequence 0 are wrong and are removed with llama_memory_seq_rm(), then every
++// sequence gets its next right token. The logits of each must be the ones of a context without snapshot
++// planes that never saw a wrong token. This is what a speculative verify step does to the target.
++// A rollback of d tokens reads snapshot slot d, so the sweep over n_drop reads every slot back.
++// With two sequences the second one is not rolled back and must keep its state.
++struct rs_rollback_fixture {
++    llama_model * model;
++    uint32_t      n_vocab;
++    std::vector<llama_token> tokens[2]; // one stream per sequence
++
++    static constexpr uint32_t n_prefix = 24;
++
++    // reference logits of the token at position pos of a stream, after its right tokens [0, pos)
++    std::map<std::pair<int, uint32_t>, std::vector<float>> refs;
++
++    llama_context_ptr make_ctx(uint32_t n_rs, uint32_t n_seq) const {
++        llama_context_params ctx_params = llama_context_default_params();
++        ctx_params.n_ctx           = 0;
++        ctx_params.n_threads       = 4;
++        ctx_params.n_threads_batch = 4;
++        ctx_params.n_ubatch        = 64;
++        ctx_params.n_seq_max       = n_seq;
++        ctx_params.n_rs_seq        = n_rs;
++        llama_context_ptr lctx(llama_init_from_model(model, ctx_params));
++        if (!lctx) {
++            throw std::runtime_error("failed to create llama context");
++        }
++        return lctx;
++    }
++
++    // one batch: for each sequence the tokens [beg[s], end[s]) of stream[s], the last n_wrong of sequence 0 replaced
++    // returns the logits of the first row of each sequence
++    std::vector<std::vector<float>> decode(llama_context * lctx, const int * stream, uint32_t n_seq,
++            const uint32_t * beg, const uint32_t * end, uint32_t n_wrong) const {
++        common_batch batch(lctx);
++        std::vector<int32_t> first;
++        for (uint32_t s = 0; s < n_seq; s++) {
++            first.push_back(batch.size());
++            for (uint32_t pos = beg[s]; pos < end[s]; pos++) {
++                const llama_token tok   = tokens[stream[s]][pos];
++                const bool        wrong = s == 0 && pos >= end[s] - n_wrong;
++                batch.add(wrong ? (tok + 1) % n_vocab : tok, pos, s, true);
++            }
++        }
++        if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
++            throw std::runtime_error("failed to decode batch");
++        }
++        std::vector<std::vector<float>> ret;
++        for (uint32_t s = 0; s < n_seq; s++) {
++            const float * logits = llama_get_logits_ith(lctx, first[s]);
++            ret.emplace_back(logits, logits + n_vocab);
++        }
++        return ret;
++    }
++
++    const std::vector<float> & ref(int stream, uint32_t pos) {
++        const auto key = std::make_pair(stream, pos);
++        auto it = refs.find(key);
++        if (it != refs.end()) {
++            return it->second;
++        }
++        // the prefix as one batch, then one token at a time, in a context without snapshot planes
++        llama_context_ptr lctx = make_ctx(0, 1);
++        const uint32_t b0 = 0, e0 = n_prefix;
++        decode(lctx.get(), &stream, 1, &b0, &e0, 0);
++        for (uint32_t p = n_prefix; p <= pos; p++) {
++            const uint32_t b = p, e = p + 1;
++            auto logits = decode(lctx.get(), &stream, 1, &b, &e, 0);
++            refs[std::make_pair(stream, p)] = std::move(logits[0]);
++        }
++        return refs.at(key);
++    }
++
++    // returns 0 = ok, 1 = wrong logits, 2 = the removal was refused; err = the worst NMSE of the cell
++    int cell(uint32_t n_rs_seq, uint32_t n_batch, uint32_t n_drop, uint32_t n_seq, double & err) {
++        GGML_ASSERT(n_drop <= n_rs_seq && n_drop < n_batch && n_seq >= 1 && n_seq <= 2);
++        GGML_ASSERT(n_prefix + n_batch + 1 <= tokens[0].size());
++
++        const int      stream[2] = { 0, 1 };
++        const uint32_t n_all     = n_prefix + n_batch;
++        const uint32_t n_keep    = n_all - n_drop; // the tokens of sequence 0 that stay
++
++        llama_context_ptr lctx = make_ctx(n_rs_seq, n_seq);
++        if (llama_n_rs_seq(lctx.get()) != n_rs_seq) {
++            throw std::runtime_error("the context did not take n_rs_seq");
++        }
++        {
++            const uint32_t beg[2] = { 0, 0 }, end[2] = { n_prefix, n_prefix };
++            decode(lctx.get(), stream, n_seq, beg, end, 0);
++        }
++        {
++            const uint32_t beg[2] = { n_prefix, n_prefix }, end[2] = { n_all, n_all };
++            decode(lctx.get(), stream, n_seq, beg, end, n_drop);
++        }
++        if (n_drop > 0 && !llama_memory_seq_rm(llama_get_memory(lctx.get()), 0, n_keep, -1)) {
++            return 2;
++        }
++        const uint32_t beg[2] = { n_keep, n_all }, end[2] = { n_keep + 1, n_all + 1 };
++        const auto got = decode(lctx.get(), stream, n_seq, beg, end, 0);
++
++        // the bound: the kept tokens are decoded one at a time in the reference and as one batch here, so the
++        // two differ by float summation order only (1e-8 class on these models); a state that kept a wrong
++        // token's conv input, or a snapshot read from the wrong slot, is off by 1e-4 and more
++        err = 0.0;
++        for (uint32_t s = 0; s < n_seq; s++) {
++            err = std::max(err, nmse(ref(stream[s], beg[s]), got[s]));
++        }
++        return err > RS_ROLLBACK_NMSE_MAX ? 1 : 0;
++    }
++};
++
++// cell_rs / cell_batch > 0: only the cells of that n_rs_seq and batch size (a failing cell can abort the
++// process, so a caller can walk the cells one process each)
++static int test_rs_rollback(const std::string & arch_filter, const size_t seed, const float stdev, const uint32_t cell_rs, const uint32_t cell_batch,
++        const char * target_backend) {
++    const uint32_t n_vocab = 128;
++
++    bool all_ok = cell_rs > 0 || test_view_bound();
++    size_t n_cells = 0, n_rollback = 0, n_failed = 0, n_refused = 0;
++    double worst = 0.0;
++    std::string worst_cell = "none";
++    // slots_read[d]: cells that rolled back d tokens, i.e. read snapshot slot d
++    std::vector<size_t> slots_read(9, 0);
++
++    for (const llm_arch & arch : llm_arch_all()) {
++        if (arch != LLM_ARCH_INKLING2 && arch != LLM_ARCH_INKLING2_LOOP) {
++            continue; // the archs whose conv state store is checked here
++        }
++        if (!arch_matches(arch_filter, arch)) {
++            continue;
++        }
++        gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true);
++        // 0295: -b puts the layers on that device (the card's run of the conv state store); the CPU otherwise
++        ggml_backend_dev_t dev = target_backend != nullptr ? ggml_backend_dev_by_name(target_backend)
++                                                           : ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
++        auto model_and_ctx = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, { dev });
++        model_and_ctx.second.reset();
++
++        rs_rollback_fixture fx;
++        fx.model     = model_and_ctx.first.get();
++        fx.n_vocab   = n_vocab;
++        fx.tokens[0] = get_tokens(64, n_vocab, seed);
++        fx.tokens[1] = get_tokens(64, n_vocab, seed + 1);
++
++        for (uint32_t n_seq = 1; n_seq <= 2; n_seq++) {
++            for (uint32_t n_rs = 1; n_rs <= 8; n_rs++) {
++                if (cell_rs > 0 && cell_rs != n_rs) {
++                    continue;
++                }
++                for (uint32_t n_batch = 1; n_batch <= 16; n_batch++) {
++                    if (cell_batch > 0 && cell_batch != n_batch) {
++                        continue;
++                    }
++                    // every rollback the batch allows: 0 (nothing removed) up to the plane count
++                    for (uint32_t n_drop = 0; n_drop <= std::min(n_rs, n_batch - 1); n_drop++) {
++                        double err = 0.0;
++                        const int rc = fx.cell(n_rs, n_batch, n_drop, n_seq, err);
++                        // 74e7f44 (upstream's llama_memory_recurrent::seq_rm and its rs_max): a ubatch keeps its
++                        // snapshots only when it is verify-sized (n_batch <= n_rs_seq + 1, the speculative verify
++                        // step); a rollback after a longer ubatch is refused by design, and the cell must see that
++                        const bool by_rule = n_drop > 0 && n_batch > n_rs + 1;
++                        const bool cell_ok = by_rule ? rc == 2 : rc == 0;
++                        n_refused += by_rule && rc == 2;
++                        n_cells++;
++                        n_rollback += n_drop > 0;
++                        slots_read[n_drop]++;
++                        const std::string name = std::string(llm_arch_name(arch)) + " seqs=" + std::to_string(n_seq) + " n_rs_seq=" + std::to_string(n_rs) +
++                                " batch=" + std::to_string(n_batch) + " drop=" + std::to_string(n_drop);
++                        if (err >= worst) {
++                            worst      = err;
++                            worst_cell = name;
++                        }
++                        if (!cell_ok) {
++                            n_failed++;
++                            if (n_failed <= 16 || cell_rs > 0) {
++                                LOG("%s: %s: %s (nmse %.2e)\n", __func__, name.c_str(),
++                                        by_rule ? "FAIL (a rollback past a verify-sized ubatch was not refused)"
++                                                : rc == 1 ? "FAIL (logits)" : "FAIL (seq_rm refused)", err);
++                            }
++                        }
++                        all_ok = all_ok && cell_ok;
++                    }
++                }
++            }
++        }
++    }
++    std::string slots;
++    for (size_t d = 1; d < slots_read.size(); d++) {
++        slots += (d > 1 ? " " : "") + std::to_string(slots_read[d]);
++    }
++    LOG("%s: %zu cell(s), %zu with a rollback (%zu of them refused by the verify-sized rule), %zu failed; cells per rollback depth 1..8: %s\n",
++            __func__, n_cells, n_rollback, n_refused, n_failed, slots.c_str());
++    LOG("%s: %s; worst nmse %.2e (%s), bound %.0e\n", __func__, all_ok && n_cells > 0 ? "all passed" : "FAILED",
++            worst, worst_cell.c_str(), RS_ROLLBACK_NMSE_MAX);
++    common_log_flush(common_log_main());
++    return all_ok && n_cells > 0 ? 0 : 1;
++}
++
  static int test_backends(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity, const char * target_backend) {
      struct user_data_t {
          struct {
-@@ -1665,6 +1765,7 @@ int main(int argc, char ** argv) {
-     uint32_t rs_cell_batch = 0;
-     bool     switch_cell   = false;
-     bool     dyn_conv_cell = false;
-+    bool     conv_store_cell = false;
+@@ -2334,6 +2675,10 @@ int main(int argc, char ** argv) {
+     bool kv_shift = false;
+     bool switch_cell = false;
+     bool dyn_conv_cell = false;
++    bool conv_store_cell = false;
++    bool     rs_rollback   = false;
++    uint32_t rs_cell_rs    = 0;
++    uint32_t rs_cell_batch = 0;
  
      int verbosity = LOG_LEVEL_ERROR;
  
-@@ -1723,6 +1824,8 @@ int main(int argc, char ** argv) {
+@@ -2388,6 +2733,17 @@ int main(int argc, char ** argv) {
+                 usage(argv);
+                 return 1;
+             }
++        } else if (strcmp(argv[i], "--rs-rollback") == 0) {
++            rs_rollback = true;
++        } else if (strcmp(argv[i], "--rs-cell") == 0) {
++            if (i + 2 < argc) {
++                rs_rollback   = true;
++                rs_cell_rs    = (uint32_t) std::stoul(argv[++i]);
++                rs_cell_batch = (uint32_t) std::stoul(argv[++i]);
++            } else {
++                usage(argv);
++                return 1;
++            }
+         } else if (strcmp(argv[i], "-b") == 0 || strcmp(argv[i], "--backend") == 0) {
+             if (i + 1 < argc) {
+                 const char * backend_name = argv[++i];
+@@ -2417,6 +2773,8 @@ int main(int argc, char ** argv) {
              switch_cell = true;
          } else if (strcmp(argv[i], "--dyn-conv-cell") == 0) {
              dyn_conv_cell = true;
 +        } else if (strcmp(argv[i], "--conv-store-cell") == 0) {
 +            conv_store_cell = true;
-         } else if (strcmp(argv[i], "--rs-rollback") == 0) {
-             rs_rollback = true;
-         } else if (strcmp(argv[i], "--rs-cell") == 0) {
-@@ -1785,6 +1888,9 @@ int main(int argc, char ** argv) {
+         } else {
+             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
+             usage(argv);
+@@ -2457,9 +2815,22 @@ int main(int argc, char ** argv) {
              }, nullptr);
              return test_dyn_conv_cell(seed, stdev, target_backend);
          }
 +        if (conv_store_cell) {
 +            return test_conv_store_cell(seed);
 +        }
-         if (rs_rollback) {
-             static int rs_verbosity;
-             rs_verbosity = verbosity;
-@@ -1793,7 +1899,7 @@ int main(int argc, char ** argv) {
-                     fputs(text, stderr);
-                 }
-             }, nullptr);
--            return test_rs_rollback(arch_filter, seed, stdev, rs_cell_rs, rs_cell_batch);
-+            return test_rs_rollback(arch_filter, seed, stdev, rs_cell_rs, rs_cell_batch, target_backend);
+         if (kv_shift) {
+             return test_kv_shift(arch_filter, seed, stdev, verbosity);
          }
++        if (rs_rollback) {
++            static int rs_verbosity;
++            rs_verbosity = verbosity;
++            llama_log_set([](ggml_log_level level, const char * text, void *) {
++                if (common_log_get_verbosity(level) <= rs_verbosity) {
++                    fputs(text, stderr);
++                }
++            }, nullptr);
++            return test_rs_rollback(arch_filter, seed, stdev, rs_cell_rs, rs_cell_batch, target_backend);
++        }
          return test_backends(arch_filter, seed, stdev, verbosity, target_backend);
      } catch (const std::exception & err) {
+         fprintf(stderr, "encountered runtime error: %s\n", err.what());

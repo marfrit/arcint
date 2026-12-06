@@ -1,8 +1,10 @@
+0274: diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index 7edc146..8134004 100644
+index fa1c3494e..6aadc3e7e 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
-@@ -1874,6 +1874,25 @@ extern "C" {
+@@ -1700,6 +1700,25 @@ extern "C" {
      // norms stay nodes; a card bisect of the fold against the mix itself)
      GGML_API bool ggml_depth_mix_fold_switch(const char * env_value);
  
@@ -29,10 +31,10 @@ index 7edc146..8134004 100644
      // kernel is handed and the furthest byte each argument reaches past its tensor's own
      // offset. The OpenCL dispatch binds exactly these, and a host replay of the kernel
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index f593eda..cc0e0e9 100644
+index efe92836b..480b24cb7 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
-@@ -4272,6 +4272,22 @@ const char * ggml_depth_mix_refuse(const struct ggml_tensor * blocks, const stru
+@@ -4310,6 +4310,22 @@ const char * ggml_depth_mix_refuse(const struct ggml_tensor * blocks, const stru
      return NULL;
  }
  
@@ -56,10 +58,10 @@ index f593eda..cc0e0e9 100644
  #if defined(INKLING_DFLT_RED) && INKLING_DFLT_RED == 5
      (void) env_value;
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index f6fcc61..766d766 100644
+index 2c5ca3814..bfb18e76d 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -495,6 +495,10 @@ target_compile_definitions(test-opencl-conv-add PRIVATE
+@@ -559,6 +559,10 @@ target_compile_definitions(test-opencl-conv-add PRIVATE
  # unit's value, not off - in the pure parse functions of ggml.c and of fa_port_gate.h, device-free
  llama_build_and_test(test-inkling-defaults.cpp LINK ggml)
  
@@ -71,10 +73,10 @@ index f6fcc61..766d766 100644
  if (TARGET gguf-model-data)
      target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 8582a92..0dc7c5e 100644
+index 9e79fd1f1..dc8cf10bf 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -7610,7 +7610,7 @@ struct test_loop_control : public test_case {
+@@ -9100,7 +9100,7 @@ struct test_loop_control : public test_case {
      // chain's sums only: the norms as scales after the down product, one K-split order); the
      // bf16 build (GGML_OPENCL_LOOP_CONTROL=bf16) rounds the activations to bf16 and gets its own
      double max_nmse_err() override {
@@ -83,7 +85,7 @@ index 8582a92..0dc7c5e 100644
          return ggml_loop_control_mode(e) == 2 ? 1e-4 : 1e-6;
      }
  
-@@ -10485,7 +10485,7 @@ struct test_flash_attn_ext : public test_case {
+@@ -12435,7 +12435,7 @@ struct test_flash_attn_ext : public test_case {
          auto env = [](const char * n) { const char * e = getenv(n); return e ? atoi(e) : 0; };
          const int force = env("GGML_OPENCL_FA_PORT_SPLIT_FORCE"), cap = env("GGML_OPENCL_FA_PORT_SPLIT_MAX");
          const int minblk = env("GGML_OPENCL_FA_PORT_SPLIT_MINBLK");
@@ -92,7 +94,7 @@ index 8582a92..0dc7c5e 100644
          const int p = (int) now[2], wave = (int) now[3], nwg = (int) now[4];
          const int want = on ? fa_port_splits(nwg, wave, kv, window, cap, force, minblk) : 1;
          const bool qtw1 = getenv("GGML_OPENCL_FA_PORT_QTW") == nullptr;
-@@ -12090,7 +12090,7 @@ struct test_generic_op : public test_case {
+@@ -14621,7 +14621,7 @@ struct test_generic_op : public test_case {
              return 1e-10;
          case GGML_OP_LOOP_CONTROL:
              // 0221: a replayed LOOP_CONTROL line takes test_loop_control's bound
@@ -102,7 +104,7 @@ index 8582a92..0dc7c5e 100644
              return 1e-7;
          }
 diff --git a/tests/test-inkling-defaults.cpp b/tests/test-inkling-defaults.cpp
-index a7d9e4b..e795412 100644
+index a7d9e4b68..e7954127e 100644
 --- a/tests/test-inkling-defaults.cpp
 +++ b/tests/test-inkling-defaults.cpp
 @@ -9,25 +9,24 @@
@@ -193,7 +195,7 @@ index a7d9e4b..e795412 100644
  }
 diff --git a/tests/test-inkling-switch-parse.cpp b/tests/test-inkling-switch-parse.cpp
 new file mode 100644
-index 0000000..4e3a8ad
+index 000000000..4e3a8ad28
 --- /dev/null
 +++ b/tests/test-inkling-switch-parse.cpp
 @@ -0,0 +1,295 @@
@@ -494,37 +496,29 @@ index 0000000..4e3a8ad
 +}
 \ No newline at end of file
 diff --git a/tests/test-llama-archs.cpp b/tests/test-llama-archs.cpp
-index 0ab5fd1..849cfe8 100644
+index e84a10daa..bd175aabc 100644
 --- a/tests/test-llama-archs.cpp
 +++ b/tests/test-llama-archs.cpp
-@@ -11,6 +11,7 @@
- #include "../src/llama-arch.h"
- #include "../src/llama-model-saver.h"
- #include "../src/llama-graph.h" // llm_graph_view_in_source
-+#include "../src/llama-ext.h"   // llama_graph_reserve (the switch cell)
- 
- #include <cinttypes>
- #include <cmath>
-@@ -99,6 +100,8 @@ static void usage(char ** argv) {
-     LOG("  --rs-rollback            Check the recurrent-state rollback on the CPU: n_rs_seq 1..8, batches of 1..16 tokens,\n");
-     LOG("                           every rollback depth, one and two sequences\n");
-     LOG("  --rs-cell <n_rs> <n>     The same for one n_rs_seq and one batch size\n");
+@@ -190,6 +190,8 @@ static void usage(char ** argv) {
+     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
+     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
+     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
 +    LOG("  --switch-cell            The four Inkling switches as the product's reader sites read them: the reserved\n");
 +    LOG("                           graph's nodes and the model's own lines at 1, 2, 9 and 16 rows, on the CPU\n");
      LOG("  -h, --help               Show this help message\n\n");
      LOG("Examples:\n");
      LOG("  %s\n", argv[0]);
-@@ -128,7 +131,8 @@ static bool host_experts_test(const llm_arch arch) {
+@@ -260,7 +262,8 @@ struct kv_writer {
      }
- }
+ };
  
--static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
+-static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_layer_min = 0) {
 +static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_embd_override = 0,
-+                                     const uint32_t gate_rank_override = 0) {
++                                     const uint32_t gate_rank_override = 0, const uint32_t n_layer_min = 0) {
      gguf_context_ptr ret(gguf_init_empty());
-     llama_model_saver ms(arch, ret.get());
+     kv_writer ms(arch, ret.get());
      const uint32_t n_ctx = 256;
-@@ -192,6 +196,13 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
+@@ -351,6 +354,13 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const
          n_layer = 3;
      }
  
@@ -538,7 +532,7 @@ index 0ab5fd1..849cfe8 100644
      uint32_t n_head_kv = n_head;
      if (arch == LLM_ARCH_QWEN3) {
          n_head_kv = 1; // MQA coverage
-@@ -434,7 +445,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
+@@ -770,7 +780,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const
              ms.add_kv(LLM_KV_LOOP_START,     uint32_t(1));
              ms.add_kv(LLM_KV_LOOP_END,       uint32_t(2));
              ms.add_kv(LLM_KV_LOOP_COUNT,     uint32_t(2));
@@ -547,8 +541,8 @@ index 0ab5fd1..849cfe8 100644
              ms.add_kv(LLM_KV_LOOP_VARYING,   false);
          }
          ms.add_kv(LLM_KV_SHORTCONV_L_CACHE,           uint32_t(4));
-@@ -1130,6 +1141,142 @@ static int test_rs_rollback(const std::string & arch_filter, const size_t seed,
-     return all_ok && n_cells > 0 ? 0 : 1;
+@@ -1447,6 +1457,142 @@ static std::string get_device_label(ggml_backend_dev_t dev) {
+     return std::string(desc) + " (" + name + ")";
  }
  
 +// 0274: the switch cell. Inkling 2 Mini's four environment switches are read by the model's own
@@ -690,24 +684,33 @@ index 0ab5fd1..849cfe8 100644
  static int test_backends(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity, const char * target_backend) {
      struct user_data_t {
          struct {
-@@ -1424,6 +1571,7 @@ int main(int argc, char ** argv) {
-     bool     rs_rollback   = false;
-     uint32_t rs_cell_rs    = 0;
-     uint32_t rs_cell_batch = 0;
-+    bool     switch_cell   = false;
+@@ -1943,7 +2089,7 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
+             // at least 4 layers, so that "every 4th layer" patterns (NoPE, full attention) are covered
+             // exaone4 is SWA only with 64 layers, smallthinker always ropes with 4
+             const uint32_t n_layer_min = arch == LLM_ARCH_EXAONE4 ? 64 : arch == LLM_ARCH_SMALLTHINKER ? 8 : 4;
+-            gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe, n_layer_min);
++            gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe, 0, 0, n_layer_min);
+             // different bases, so that a shift using the wrong one is caught
+             gguf_set_val_f32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_ROPE_FREQ_BASE).c_str(),     20000.0f);
+             gguf_set_val_f32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_ROPE_FREQ_BASE_SWA).c_str(), 10000.0f);
+@@ -2094,6 +2240,7 @@ int main(int argc, char ** argv) {
+     std::string out;
+     const char * target_backend = nullptr;
+     bool kv_shift = false;
++    bool switch_cell = false;
  
      int verbosity = LOG_LEVEL_ERROR;
  
-@@ -1478,6 +1626,8 @@ int main(int argc, char ** argv) {
-                 usage(argv);
-                 return 1;
+@@ -2173,6 +2320,8 @@ int main(int argc, char ** argv) {
              }
+         } else if (strcmp(argv[i], "--kv-shift") == 0) {
+             kv_shift = true;
 +        } else if (strcmp(argv[i], "--switch-cell") == 0) {
 +            switch_cell = true;
-         } else if (strcmp(argv[i], "--rs-rollback") == 0) {
-             rs_rollback = true;
-         } else if (strcmp(argv[i], "--rs-cell") == 0) {
-@@ -1518,6 +1668,17 @@ int main(int argc, char ** argv) {
+         } else {
+             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
+             usage(argv);
+@@ -2191,6 +2340,17 @@ int main(int argc, char ** argv) {
          if (!out.empty()) {
              return save_models(arch_filter, seed, stdev, verbosity, out);
          }
@@ -722,6 +725,6 @@ index 0ab5fd1..849cfe8 100644
 +            }, nullptr);
 +            return test_switch_cell(seed, stdev);
 +        }
-         if (rs_rollback) {
-             static int rs_verbosity;
-             rs_verbosity = verbosity;
+         if (kv_shift) {
+             return test_kv_shift(arch_filter, seed, stdev, verbosity);
+         }

@@ -1,22 +1,10 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Markus Fritsche <mfritsche@reauktion.de>
-Date: Sat, 7 Nov 2026 12:00:00 +0000
-Subject: [PATCH] 0113-dory-scales-folded-at-load
-
----
- src/llama-model-loader.cpp |  11 ++
- src/llama-model-loader.h   |   1 +
- src/llama-model.cpp        |  24 +++++
- src/llama-model.h          |  12 +++
- src/models/dory.cpp        | 249 ++++++++++++++++++++++++++++++++++++++++---
- src/models/models.h        |  16 +++
- 6 files changed, 296 insertions(+), 17 deletions(-)
+0113: 0113-dory-scales-folded-at-load
 
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
-index 98009af..3fbc034 100644
+index d381c8540..ea06c6371 100644
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
-@@ -1224,6 +1224,17 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1377,6 +1377,17 @@ struct ggml_tensor * llama_model_loader::create_tensor(
              return lazy_read::buft();
          }
  
@@ -35,22 +23,22 @@ index 98009af..3fbc034 100644
          const buft_list_t * buft_list;
          switch (info.layer) {
 diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
-index 24cca2c..218d257 100644
+index ef6b87efc..c0d8bf9ac 100644
 --- a/src/llama-model-loader.h
 +++ b/src/llama-model-loader.h
-@@ -68,6 +68,7 @@ struct llama_model_loader {
-     static const int TENSOR_SKIP_IF_VIRTUAL = 1 << 3;
+@@ -69,6 +69,7 @@ struct llama_model_loader {
      static const int TENSOR_ALLOW_RESHAPE   = 1 << 4;
      static const int TENSOR_READ_LAZY       = 1 << 5; // read rows on demand instead of loading whole tensor; requires mmap for now
-+    static const int TENSOR_HOST_ONLY       = 1 << 6; // ARC-LAB 0113: not read by the graph, kept for a load-time derivation: the CPU's own buffer type, no probe
+     static const int TENSOR_NO_SCALE        = 1 << 6; // this weight takes no dequantization scale
++    static const int TENSOR_HOST_ONLY       = 1 << 7; // ARC-LAB 0113: not read by the graph, kept for a load-time derivation: the CPU's own buffer type, no probe
  
      int n_kv      = 0;
      int n_tensors = 0;
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index d96673d..a29c863 100644
+index 6ecdf12e4..1daefb7cd 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -2001,6 +2001,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2140,6 +2140,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
      }
  
      if (ml.no_alloc) {
@@ -58,7 +46,7 @@ index d96673d..a29c863 100644
          return true;
      }
  
-@@ -2027,6 +2028,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2170,6 +2171,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
  
      load_tensors_hadamard();
  
@@ -67,7 +55,7 @@ index d96673d..a29c863 100644
      // LLAMA_EXPERT_CACHE_MIB / LLAMA_EXPERT_CACHE_PROFILE: the same for tools
      // that do not set the parameters (llama-bench, llama-perplexity); "A,B"
      // gives one budget per device, as expert_cache_bytes_dev
-@@ -2282,6 +2285,12 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
+@@ -2433,6 +2436,12 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
      }
  }
  
@@ -80,7 +68,7 @@ index d96673d..a29c863 100644
  // make one Hadamard matrix per block size and one sign vector per width (the GGUF does not contain them)
  // each tensor goes on the buffer type of its weights (never a CPU extra type), and each transform goes in hdmd.rot or hdmd.inv
  void llama_model_base::load_tensors_hadamard() {
-@@ -2826,6 +2835,21 @@ ggml_backend_buffer_type_t llama_model::select_buft(int il) const {
+@@ -3031,6 +3040,21 @@ ggml_backend_buffer_type_t llama_model::select_buft(int il) const {
              });
  }
  
@@ -103,10 +91,10 @@ index d96673d..a29c863 100644
      return pimpl->has_tensor_overrides;
  }
 diff --git a/src/llama-model.h b/src/llama-model.h
-index c8f9f0f..a658274 100644
+index 66699b8cc..edb9a692e 100644
 --- a/src/llama-model.h
 +++ b/src/llama-model.h
-@@ -959,6 +959,18 @@ struct llama_model_base : public llama_model {
+@@ -1148,6 +1148,18 @@ struct llama_model_base : public llama_model {
      // helper: make the prism.hadamard rotation and sign tensors for the folded weights
      void load_tensors_hadamard();
  
@@ -126,7 +114,7 @@ index c8f9f0f..a658274 100644
      void load_swa_pattern(llama_model_loader & ml, uint32_t n_pattern, bool dense_first = false);
  
 diff --git a/src/models/dory.cpp b/src/models/dory.cpp
-index e450789..2871bd7 100644
+index e3d9f25b8..c73adc92a 100644
 --- a/src/models/dory.cpp
 +++ b/src/models/dory.cpp
 @@ -1,5 +1,9 @@
@@ -439,7 +427,7 @@ index e450789..2871bd7 100644
 +                gate = ggml_sigmoid(ctx0, ggml_mul(ctx0, gate, sg));
 +            }
              // Repeated writes replace only the current chunk; older tokens retain final-loop KV.
-             cur = build_attn(attn, nullptr, nullptr, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f / sqrtf(hd), model.cache_layer[il]);
+             cur = build_attn(attn, nullptr, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f / sqrtf(hd), model.cache_layer[il]);
              cur = norm(ggml_mul(ctx0, cur, gate));
              cur = build_lora_mm(l.wo, cur);
          }
@@ -465,10 +453,10 @@ index e450789..2871bd7 100644
      res->t_logits = cur;
      ggml_build_forward_expand(gf, cur);
 diff --git a/src/models/models.h b/src/models/models.h
-index 96480cf..1509c00 100644
+index d2108e7e5..d281fc505 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
-@@ -163,6 +163,22 @@ struct llama_model_dory : public llama_model_base {
+@@ -188,6 +188,22 @@ struct llama_model_dory : public llama_model_base {
      };
      std::vector<scales> scale;
      ggml_tensor * logit_scale = nullptr;

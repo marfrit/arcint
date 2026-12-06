@@ -1,10 +1,10 @@
 0170: the F32 wide-N products of a 2-D shared weight onto the tiled GEMM: no row bound above 8 columns, K a multiple of the tile's BK 16, and a batched (3-D) src1 with one K slice.
 
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index ec685b0..df35ce9 100644
+index d41b44b2b..18136f54f 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -33816,9 +33860,13 @@ static bool ggml_cl_mul_mat_f32_skinny(ggml_backend_t backend, const ggml_tensor
+@@ -42976,9 +42976,13 @@ static bool ggml_cl_mul_mat_f32_skinny(ggml_backend_t backend, const ggml_tensor
      // up to 8 columns take the GEMV up to 1,024 rows (an MTP step's F32 router,
      // 512 x 2,560, went to the tiled GEMM: 0.37 ms at 2 tokens, B60, profiled);
      // more columns the split-K kernel up to 256
@@ -19,7 +19,7 @@ index ec685b0..df35ce9 100644
          !ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) {
          return false;
      }
-@@ -33914,6 +33962,14 @@ static bool ggml_cl_mul_mat_f32_skinny(ggml_backend_t backend, const ggml_tensor
+@@ -43074,6 +43078,14 @@ static bool ggml_cl_mul_mat_f32_skinny(ggml_backend_t backend, const ggml_tensor
      }
      const int kslice = ne00 / ks;
      const int n_out  = ne01 * ne11;
@@ -34,7 +34,7 @@ index ec685b0..df35ce9 100644
      backend_ctx->prealloc_f32_splitk.allocate(backend_ctx->context, (size_t)ks * n_out * sizeof(float));
      cl_kernel k = backend_ctx->kernel_mul_mm_f32_f32_l4_lm;
      const int one = 1;
-@@ -33929,16 +33985,16 @@ static bool ggml_cl_mul_mat_f32_skinny(ggml_backend_t backend, const ggml_tensor
+@@ -43089,16 +43101,16 @@ static bool ggml_cl_mul_mat_f32_skinny(ggml_backend_t backend, const ggml_tensor
      CL_CHECK(clSetKernelArg(k,  7, sizeof(int),      &ne01));
      CL_CHECK(clSetKernelArg(k,  8, sizeof(int),      &ks));       // ne02
      CL_CHECK(clSetKernelArg(k,  9, sizeof(int),      &ne11));

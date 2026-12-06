@@ -1,8 +1,10 @@
+0266: opencl kq id2d kernels
+
 diff --git a/ggml/src/ggml-opencl/CMakeLists.txt b/ggml/src/ggml-opencl/CMakeLists.txt
-index f6db394..943aeae 100644
+index f0b0c1fbe..ad6c4aab6 100644
 --- a/ggml/src/ggml-opencl/CMakeLists.txt
 +++ b/ggml/src/ggml-opencl/CMakeLists.txt
-@@ -154,6 +154,7 @@ set(GGML_OPENCL_KERNELS
+@@ -306,6 +306,7 @@ set(GGML_OPENCL_KERNELS
      mul_mm_kq_2d
      mul_mm_q40_i8_sg8
      mul_mm_id_i8_sg8
@@ -11,7 +13,7 @@ index f6db394..943aeae 100644
      mul_mv_q5_0_f32_flat
      mul_mv_q5_1_f32
 diff --git a/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc b/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc
-index 9b9e667..0ba0fe6 100644
+index 9b9e66710..0ba0fe683 100644
 --- a/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc
 +++ b/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc
 @@ -156,11 +156,33 @@ static inline int kq_idg_col(int i, int t, int ne11) { return i + t * ne11; }
@@ -161,7 +163,7 @@ index 9b9e667..0ba0fe6 100644
  // The group's mean routed pairs (rows) per expert. n_expert is the matrix's
 diff --git a/ggml/src/ggml-opencl/kernels/mul_mm_id_i8_2d.cl b/ggml/src/ggml-opencl/kernels/mul_mm_id_i8_2d.cl
 new file mode 100644
-index 0000000..27265ed
+index 000000000..27265ed6a
 --- /dev/null
 +++ b/ggml/src/ggml-opencl/kernels/mul_mm_id_i8_2d.cl
 @@ -0,0 +1,440 @@

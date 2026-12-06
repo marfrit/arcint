@@ -1,8 +1,10 @@
+0267: opencl kq id2d dispatch
+
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 0fe3a31..9ec162f 100644
+index 100dd4679..2aa4c0220 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -781,6 +781,21 @@ static int ggml_cl_q8_2d_mode() {
+@@ -796,6 +796,21 @@ static int ggml_cl_q8_2d_mode() {
      return mode;
  }
  
@@ -24,7 +26,7 @@ index 0fe3a31..9ec162f 100644
  size_t ggml_backend_opencl_downgrades(char * buf, size_t size) {
      std::string out;
      {
-@@ -1391,6 +1406,19 @@ struct ggml_backend_opencl_context {
+@@ -1568,6 +1583,19 @@ struct ggml_backend_opencl_context {
      // 8-pair groups skipped), only when GGML_OPENCL_KQ_MM_ID_I8_XT=64 asks for it
      cl_kernel kernel_mul_mm_id_iq4_nl_i8_wide64 = nullptr;
      cl_kernel kernel_mul_mm_id_q8_0_i8_wide64   = nullptr;
@@ -44,7 +46,7 @@ index 0fe3a31..9ec162f 100644
      // the route in prealloc_kq_pairs / _tiles / _ntiles: a MoE layer's gate,
      // up and down share their ids tensor, so it is computed once a layer
      struct {
-@@ -2454,6 +2482,105 @@ static void ggml_cl_q8_2d_build(ggml_backend_opencl_context * backend_ctx, const
+@@ -3349,6 +3377,105 @@ static void ggml_cl_q8_2d_build(ggml_backend_opencl_context * backend_ctx, const
      CL_CHECK(clReleaseProgram(p));
  }
  
@@ -150,7 +152,7 @@ index 0fe3a31..9ec162f 100644
  static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
      if (backend_ctx->kernels_loaded) {
          return;
-@@ -3928,6 +4055,9 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -5551,6 +5678,9 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
                          }
                      }
                  }
@@ -160,7 +162,7 @@ index 0fe3a31..9ec162f 100644
              }
          }
      }
-@@ -39671,6 +39801,188 @@ static int ggml_cl_kq_route_grouped(ggml_backend_opencl_context * backend_ctx, c
+@@ -50189,6 +50319,188 @@ static int ggml_cl_kq_route_grouped(ggml_backend_opencl_context * backend_ctx, c
      return max_tiles;
  }
  
@@ -349,7 +351,7 @@ index 0fe3a31..9ec162f 100644
  // Intel: MUL_MAT_ID with K-quant experts (src0 [ne00, ne01, n_expert], src1
  // [ne00, ne11, n_tok], ids [n_used, n_tok] read on the device). One token:
  // every (slot, token) column quantized to q8_1, one matvec per pair
-@@ -39800,10 +40112,45 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
+@@ -50318,10 +50630,45 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
      // today's tile and route). A refusal under the knob is logged once a key (DOWNGRADE), never silent.
      static const int i8xt_wanted = kq_i8_xt_wanted(getenv("GGML_OPENCL_KQ_MM_ID_I8_XT"));
      int i8_tile = 32;
@@ -397,7 +399,7 @@ index 0fe3a31..9ec162f 100644
          if (i8_tile == 64) {
              i8_kernel = w64;
              // the proof of reach (the 64-pair kernels carry the 32-pair kernels' names, so a profile cannot tell
-@@ -40455,6 +40802,26 @@ static bool ggml_cl_mul_mat_id_q8_0_prompt(ggml_backend_opencl_context * backend
+@@ -50973,6 +51320,26 @@ static bool ggml_cl_mul_mat_id_q8_0_prompt(ggml_backend_opencl_context * backend
      const int  xt_why = kq_i8_xt64_refusal(xt_wanted, wide0, backend_ctx->kernel_mul_mm_id_q8_0_i8_wide64 != nullptr, 0,
                                             ne00, ne01, (long) src0->ne[2], n_tok);
      const int tile = kq_i8_tile_pairs(xt_why);

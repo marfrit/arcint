@@ -2,7 +2,7 @@
 
 diff --git a/ggml/src/ggml-opencl/ggml-opencl-q8-2d.h b/ggml/src/ggml-opencl/ggml-opencl-q8-2d.h
 new file mode 100644
-index 0000000..d7a8c89
+index 000000000..d7a8c892a
 --- /dev/null
 +++ b/ggml/src/ggml-opencl/ggml-opencl-q8-2d.h
 @@ -0,0 +1,139 @@
@@ -146,7 +146,7 @@ index 0000000..d7a8c89
 +
 +#endif // GGML_OPENCL_Q8_2D_H
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 89c7963..d5a150d 100644
+index bdb5a9e68..88d53d957 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
 @@ -15,6 +15,7 @@
@@ -157,7 +157,7 @@ index 89c7963..d5a150d 100644
  #include <cstdarg>
  #include <cstdio>
  #include "ggml-backend-impl.h"
-@@ -746,6 +747,27 @@ static void ggml_cl_downgrade(const char * fmt, ...) {
+@@ -765,6 +766,27 @@ static void ggml_cl_downgrade(const char * fmt, ...) {
      }
  }
  
@@ -185,7 +185,7 @@ index 89c7963..d5a150d 100644
  size_t ggml_backend_opencl_downgrades(char * buf, size_t size) {
      std::string out;
      {
-@@ -925,6 +947,16 @@ struct ggml_backend_opencl_context {
+@@ -953,6 +975,16 @@ struct ggml_backend_opencl_context {
      ggml_cl_buffer prealloc_kq_ids8_q, prealloc_kq_ids8_d, prealloc_kq_ids8_s, prealloc_kq_ids8_o;
      // what the activation buffers hold, and the graph count that dates it
      ggml_cl_kq_act kq_q8, kq_f16, kq_few, kq_i8, kq_id8, kq_ids8, kq_fewq;
@@ -202,7 +202,7 @@ index 89c7963..d5a150d 100644
      // kq_ids8 also holds to one route and the output's strides (the offsets it packed)
      uint64_t       kq_ids8_route = 0;
      cl_ulong       kq_ids8_nb1 = 0, kq_ids8_nb2 = 0;
-@@ -1296,6 +1328,11 @@ struct ggml_backend_opencl_context {
+@@ -1484,6 +1516,11 @@ struct ggml_backend_opencl_context {
      int       kq40_sg8_tm = 32, kq40_sg8_wg = 8;
      cl_kernel kernel_mul_mm_f16w_f16      = nullptr;   // F16 / BF16 weights on the XMX tiles
      cl_kernel kernel_mul_mm_q8_0_f16     = nullptr;   // Q8_0 code+scale on the same XMX tiles (0058)
@@ -214,7 +214,7 @@ index 89c7963..d5a150d 100644
      cl_kernel kernel_mul_mm_id_kq_f16[14] = {};   // null for Q3_K and Q2_K (0116, 0117)
      // MUL_MAT_ID with the tokens as the DPAS a operand (kernel_mul_mm_id2_*):
      // KQ_ID2_XT pairs x KQ_ID2_XSG sub-groups of rows per work-group
-@@ -2193,6 +2230,52 @@ static std::string ggml_opencl_make_compile_opts(const ggml_backend_opencl_conte
+@@ -3191,6 +3228,52 @@ static std::string ggml_opencl_make_compile_opts(const ggml_backend_opencl_conte
      return compile_opts;
  }
  
@@ -267,7 +267,7 @@ index 89c7963..d5a150d 100644
  static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
      if (backend_ctx->kernels_loaded) {
          return;
-@@ -3303,6 +3386,10 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -5029,6 +5112,10 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
                              }
                          }
                      }
@@ -278,7 +278,7 @@ index 89c7963..d5a150d 100644
                      if (!fits) {
                          for (int i = 0; i < 3; ++i) {
                              CL_CHECK(clReleaseKernel(backend_ctx->kernel_mul_mm_kq2d[i]));
-@@ -12448,6 +12535,8 @@ static bool ggml_cl_fa_paged_timeline();    // 0130p: the roll-up and the summar
+@@ -15879,6 +15966,8 @@ static int ggml_cl_fa_paged_verify_mode();   // 0130d: the graph start and the s
  static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
      ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
      backend_ctx->graph_gen++;
@@ -287,7 +287,7 @@ index 89c7963..d5a150d 100644
      // 0205: the depth-mix arm's count for this graph, printed at the graph's end
      // with GGML_OPENCL_DEPTH_MIX_STATS=1
      backend_ctx->depth_mix_calls_graph = 0;
-@@ -12784,6 +12873,19 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+@@ -16232,6 +16321,19 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
          }
      }
  
@@ -307,7 +307,7 @@ index 89c7963..d5a150d 100644
      return GGML_STATUS_SUCCESS;
  }
  
-@@ -33488,6 +33590,12 @@ static void ggml_cl_kq_forget(ggml_backend_opencl_context * backend_ctx, const g
+@@ -43055,6 +43157,12 @@ static void ggml_cl_kq_forget(ggml_backend_opencl_context * backend_ctx, const g
              *a = {};
          }
      }
@@ -320,7 +320,7 @@ index 89c7963..d5a150d 100644
  }
  
  static void ggml_cl_kq_quantize_src1(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * src1,
-@@ -35179,6 +35287,169 @@ static bool ggml_cl_mul_mat_f16_copy(ggml_backend_t backend, const ggml_tensor *
+@@ -44746,6 +44854,169 @@ static bool ggml_cl_mul_mat_f16_copy(ggml_backend_t backend, const ggml_tensor *
      return true;
  }
  
@@ -490,7 +490,7 @@ index 89c7963..d5a150d 100644
  static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
      GGML_ASSERT(src0);
      GGML_ASSERT(src0->extra);
-@@ -35313,6 +35584,12 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+@@ -44885,6 +45156,12 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
          }
      }
  
@@ -504,7 +504,7 @@ index 89c7963..d5a150d 100644
      // durable image form; 0058 q8_0 XMX GEMM). Only a flattened (SoA) Q8_0
      // tensor carries the code/scale split; a view reads its view_src's.
 diff --git a/ggml/src/ggml-opencl/kernels/mul_mm_kq_2d.cl b/ggml/src/ggml-opencl/kernels/mul_mm_kq_2d.cl
-index 7f138d6..c699ec1 100644
+index 7f138d6cc..c699ec1d4 100644
 --- a/ggml/src/ggml-opencl/kernels/mul_mm_kq_2d.cl
 +++ b/ggml/src/ggml-opencl/kernels/mul_mm_kq_2d.cl
 @@ -190,6 +190,7 @@ kernel void kernel_cvt_f32_f16_p4(global const char * src, ulong offs, global ha
@@ -744,120 +744,3 @@ index 7f138d6..c699ec1 100644
 +    EPILOGUE
 +}
 +#endif // Q8_2D_KERNELS
-diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 46bae67..c3e5760 100644
---- a/tests/test-backend-ops.cpp
-+++ b/tests/test-backend-ops.cpp
-@@ -5836,6 +5836,12 @@ struct test_mul_mat : public test_case {
-         return 5e-4;
-     }
- 
-+    // 0220: a Q8_0 case prints its error pass or fail, so a red's margin (and a red the fill cannot see)
-+    // is a number in the log, not only a verdict
-+    const char * err_tag() override {
-+        return type_a == GGML_TYPE_Q8_0 && type_b == GGML_TYPE_F32 ? "MUL_MAT q8_0" : nullptr;
-+    }
-+
-     double max_nmse_err(ggml_backend_t backend) override {
-         // for blackwell we quantize activations to mxfp4 instead of q8_1 so we add higher tolerance
-         if ((type_a == GGML_TYPE_MXFP4 || type_a == GGML_TYPE_NVFP4) &&
-@@ -5954,6 +5960,45 @@ struct test_mul_mat : public test_case {
-     }
- };
- 
-+// 0220: MUL_MAT with a fill that tells the scales apart. On the uniform fill every Q8_0 block scale and
-+// every activation scale per 256 is nearly the same number, so a kernel that reads the wrong one passes
-+// (an activation scale of the wrong token or 256-block stays near 5e-5 NMSE). Here weight row r, 32-block
-+// b is scaled by 2^((r + b) % 8 - 4) and activation token t, 256-block s by 2^((t + s) % 8 - 4); with
-+// big = 1 every token t % 61 == 7 is also scaled by 2^15, past the f16 conversion's 16,384 (its column
-+// scale then moves). The weights are quantized from that fill as init_tensor_uniform quantizes.
-+struct test_mul_mat_spread : public test_mul_mat {
-+    const int big;
-+    test_mul_mat_spread(ggml_type type_a, int64_t m, int64_t n, int64_t k, int big = 0)
-+        : test_mul_mat(type_a, GGML_TYPE_F32, m, n, k, { 1, 1 }, { 1, 1 }), big(big) {}
-+    std::string vars() override { return test_mul_mat::vars() + ",spread=1,big=" + std::to_string(big); }
-+    void initialize_tensors(ggml_context * ctx) override {
-+        std::mt19937 rng(20261125u);
-+        std::uniform_real_distribution<float> u(-1.0f, 1.0f);
-+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
-+            const bool is_a = strcmp(t->name, "a") == 0, is_b = strcmp(t->name, "b") == 0;
-+            if (!is_a && !is_b) {
-+                init_tensor_uniform(t);   // the sentinels and the rest, as the base case fills them
-+                continue;
-+            }
-+            const int64_t ne0 = t->ne[0], nr = ggml_nrows(t), blk = is_a ? 32 : 256;
-+            std::vector<float> data(ne0 * nr);
-+            for (int64_t r = 0; r < nr; ++r) {
-+                const float extra = (!is_a && big && r % 61 == 7) ? 32768.0f : 1.0f;
-+                for (int64_t i = 0; i < ne0; ++i) {
-+                    data[r * ne0 + i] = u(rng) * std::ldexp(1.0f, (int) ((r + i / blk) % 8) - 4) * extra;
-+                }
-+            }
-+            if (t->type == GGML_TYPE_F32) {
-+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
-+            } else {
-+                std::vector<uint8_t> q(ggml_row_size(t->type, ne0) * nr);
-+                ggml_quantize_chunk(t->type, data.data(), q.data(), 0, nr, ne0, nullptr);
-+                ggml_backend_tensor_set(t, q.data(), 0, q.size());
-+            }
-+        }
-+    }
-+};
-+
- // ARC-LAB 0116: a 2-D view of a quantized weight that is not a whole slice of it: [K, N, E] reshaped to
- // [K, N E] (the elements of the parent, not its slices), or (rows > 0) the first `rows` rows of a [K, N]
- // weight at offset 0. OpenCL keeps the low-bit types and Q3_K in planes per slice of the parent, so a
-@@ -13405,6 +13450,37 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
-     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8, 4, true, 520, 512, 256));
-     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 520, 8, true, 512, 512, 256));
- 
-+    // 0220: Inkling 2 Mini's dense Q8_0 products (the graph export's MUL_MAT lines at ub 512 /
-+    // 1024 / 2048, M rows x K): wq and wqkv_gate 3072 x 2304, wo 2304 x 3072, wk and wv 1024 x
-+    // 2304, attn_rel 384 x 2304, attn_sink_proj 24 x 2304, the k/v conv projections 32 x 2304,
-+    // and the fused attention bundle 6552 x 2304; then the tails: 17, 1023 and 1025 tokens (the
-+    // int8 arm pads the tokens to 32, the fp16 one to 64), 255 and 257 rows (a sub-group of 16),
-+    // one super-block of K (256), and K 64, which the 2D GEMM refuses (the tile keeps it)
-+    for (int n : { 512, 1024, 2048 }) {
-+        for (auto [m, k] : std::vector<std::pair<int64_t, int64_t>>{ { 3072, 2304 }, { 2304, 3072 }, { 1024, 2304 }, { 384, 2304 },
-+                                                                     { 24, 2304 }, { 32, 2304 }, { 6552, 2304 } }) {
-+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, n, k, { 1, 1 }, { 1, 1 }));
-+        }
-+    }
-+    for (int n : { 17, 1023, 1025 }) {
-+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 3072, n, 2304, { 1, 1 }, { 1, 1 }));
-+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 24, n, 2304, { 1, 1 }, { 1, 1 }));
-+    }
-+    for (int64_t m : { 255, 257 }) {
-+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, 512, 2304, { 1, 1 }, { 1, 1 }));
-+    }
-+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 1024, 512, 256, { 1, 1 }, { 1, 1 }));
-+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2304, 512, 64, { 1, 1 }, { 1, 1 }));
-+    // the same products on a fill that tells the block and activation scales apart (the reds' fill):
-+    // 3072 x 2304 at 1,024 tokens, 24 rows at 1,025, 257 rows at 512, one super-block of K; and two with
-+    // tokens past the f16 conversion's 16,384
-+    for (auto [m, n, k] : std::vector<std::array<int64_t, 3>>{ { 3072, 1024, 2304 }, { 24, 1025, 2304 }, { 257, 512, 2304 },
-+                                                               { 1024, 512, 256 } }) {
-+        test_cases.emplace_back(new test_mul_mat_spread(GGML_TYPE_Q8_0, m, n, k));
-+    }
-+    test_cases.emplace_back(new test_mul_mat_spread(GGML_TYPE_Q8_0, 3072, 1024, 2304, 1));
-+    test_cases.emplace_back(new test_mul_mat_spread(GGML_TYPE_Q8_0, 24, 1025, 2304, 1));
-+
-     // multiple blocks per row: exercises the block-stride loop and the
-     // per-expert base offset, which k == 256 alone leaves untested
-     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_TQ1_0, GGML_TYPE_F32, 28, 10, false, 1024, 1, 4096));
-@@ -15242,6 +15318,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
-         test_cases.emplace_back(new test_mul_mat_id_p5(3, i, GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 128, 8, true,  2304, p5_replay[i].n, 2304));
-     }
- 
-+    // 0220: Inkling 2 Mini's dense Q8_0 products (M rows x K, the graph export's MUL_MAT lines) at
-+    // 512, 1,024 and 2,048 tokens, for GGML_OPENCL_Q8_2D=0 / 1 / 2 against each other
-+    for (int bs : {512, 1024, 2048}) {
-+        for (auto [m, k] : std::vector<std::pair<int64_t, int64_t>>{ { 3072, 2304 }, { 2304, 3072 }, { 1024, 2304 }, { 384, 2304 },
-+                                                                     { 24, 2304 }, { 32, 2304 }, { 6552, 2304 } }) {
-+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, bs, k, { 1, 1 }, { 1, 1 }));
-+        }
-+    }
-+
-     // Qwen3.8-Flash-Next GSQ-RCO IQ2_XS: 512 experts, 10 used, gate/up 2560 -> 640, down 640 -> 2560; decode and a verify
-     for (int bs : {1, 3}) {
-         for (ggml_type type_a : {GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_XXS, GGML_TYPE_Q2_0, GGML_TYPE_IQ2_XS}) {

@@ -1,10 +1,10 @@
 0158: fuse Inkling 2 Mini's three norm clips into one ggml op, with a CPU reference and an f32 OpenCL kernel.
 
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index 4b9695f..8661cf4 100644
+index 5d2f5f723..390f8c394 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
-@@ -552,6 +552,7 @@ extern "C" {
+@@ -381,6 +381,7 @@ extern "C" {
          GGML_OP_ROPE,
          GGML_OP_ROPE_BACK,
          GGML_OP_CLAMP,
@@ -12,7 +12,7 @@ index 4b9695f..8661cf4 100644
          GGML_OP_CONV_TRANSPOSE_1D,
          GGML_OP_IM2COL,
          GGML_OP_IM2COL_BACK,
-@@ -1816,6 +1817,15 @@ extern "C" {
+@@ -1642,6 +1643,15 @@ extern "C" {
              float                 min,
              float                 max);
  
@@ -29,10 +29,10 @@ index 4b9695f..8661cf4 100644
      GGML_API struct ggml_tensor * ggml_clamp_inplace(
              struct ggml_context * ctx,
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index b8325ba..6f7afd6 100644
+index f6c8ce4aa..1ddb597a7 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
-@@ -1945,6 +1945,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
+@@ -2090,6 +2090,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
              {
                  ggml_compute_forward_clamp(params, tensor);
              } break;
@@ -43,7 +43,7 @@ index b8325ba..6f7afd6 100644
          case GGML_OP_CONV_TRANSPOSE_1D:
              {
                  ggml_compute_forward_conv_transpose_1d(params, tensor);
-@@ -2413,6 +2417,10 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+@@ -2564,6 +2568,10 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
              {
                  n_tasks = 1; //TODO
              } break;
@@ -55,10 +55,10 @@ index b8325ba..6f7afd6 100644
              {
                  n_tasks = MIN(n_threads, ggml_nrows(node->src[0]));
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index 1492020..517eba9 100644
+index 880dd6291..71ae87a78 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
-@@ -6401,6 +6401,87 @@ void ggml_compute_forward_clamp(
+@@ -6469,6 +6469,87 @@ void ggml_compute_forward_clamp(
      }
  }
  
@@ -147,10 +147,10 @@ index 1492020..517eba9 100644
  
  void ggml_compute_forward_rope_apply(const ggml_compute_params * params, ggml_tensor * dst) {
 diff --git a/ggml/src/ggml-cpu/ops.h b/ggml/src/ggml-cpu/ops.h
-index ca648df..bfef2a8 100644
+index bb3a0b4c5..4838ca070 100644
 --- a/ggml/src/ggml-cpu/ops.h
 +++ b/ggml/src/ggml-cpu/ops.h
-@@ -64,6 +64,7 @@ void ggml_compute_forward_rope_apply(const struct ggml_compute_params * params,
+@@ -63,6 +63,7 @@ void ggml_compute_forward_rope_apply(const struct ggml_compute_params * params,
  void ggml_compute_forward_rope(const struct ggml_compute_params * params, struct ggml_tensor * dst);
  void ggml_compute_forward_rope_back(const struct ggml_compute_params * params, struct ggml_tensor * dst);
  void ggml_compute_forward_clamp(const struct ggml_compute_params * params, struct ggml_tensor * dst);
@@ -159,38 +159,38 @@ index ca648df..bfef2a8 100644
  void ggml_compute_forward_im2col(const struct ggml_compute_params * params, struct ggml_tensor * dst);
  void ggml_compute_forward_im2col_back_f32(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 diff --git a/ggml/src/ggml-opencl/CMakeLists.txt b/ggml/src/ggml-opencl/CMakeLists.txt
-index 1e92643..9e22349 100644
+index 3d53d1818..c8b5b8b7f 100644
 --- a/ggml/src/ggml-opencl/CMakeLists.txt
 +++ b/ggml/src/ggml-opencl/CMakeLists.txt
-@@ -108,6 +108,7 @@ set(GGML_OPENCL_KERNELS
-     tri
-     fill
+@@ -186,6 +186,7 @@ set(GGML_OPENCL_KERNELS
+     arange
+     fwht
      clamp
 +    norm_clip
      cpy
      cvt
-     diag_mask_inf
+     diag
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index c9fdae3..b0cf381 100644
+index 9f36c00c0..8c9922097 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -987,6 +987,7 @@ struct ggml_backend_opencl_context {
+@@ -1029,6 +1029,7 @@ struct ggml_backend_opencl_context {
      cl_program program_add_id;
      cl_program program_moe_add_id_glu;
      cl_program program_clamp;
 +    cl_program program_norm_clip;
      cl_program program_cvt;
-     cl_program program_diag_mask_inf;
      cl_program program_gelu;
-@@ -1072,6 +1073,7 @@ struct ggml_backend_opencl_context {
-     cl_kernel kernel_fill;
+     cl_program program_gemv_noshuffle_general;
+@@ -1116,6 +1117,7 @@ struct ggml_backend_opencl_context {
      cl_kernel kernel_fill_f16 = nullptr;
+     cl_kernel kernel_arange_f32;
      cl_kernel kernel_clamp, kernel_clamp_nc;
 +    cl_kernel kernel_norm_clip_f32;
      cl_kernel kernel_geglu, kernel_reglu, kernel_swiglu, kernel_swiglu_oai, kernel_swiglu_clamp, kernel_geglu_erf,
-               kernel_geglu_quick, kernel_geglu_f16, kernel_reglu_f16, kernel_swiglu_f16, kernel_swiglu_clamp_f16,
+               kernel_geglu_quick, kernel_geglu_f16, kernel_reglu_f16, kernel_swiglu_f16, kernel_swiglu_oai_f16, kernel_swiglu_clamp_f16,
                kernel_geglu_erf_f16, kernel_geglu_quick_f16, kernel_situ_f32;
-@@ -2268,6 +2270,22 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -3300,6 +3302,22 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
          GGML_LOG_CONT(".");
      }
  
@@ -213,8 +213,8 @@ index c9fdae3..b0cf381 100644
      // cpy
      {
  #ifdef GGML_OPENCL_EMBED_KERNELS
-@@ -13038,6 +13056,14 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
-             return (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) && ggml_is_contiguous(op);
+@@ -16710,6 +16728,14 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+             return op->type == GGML_TYPE_F32 && ggml_is_contiguous(op);
          case GGML_OP_CLAMP:
              return op->src[0]->type == GGML_TYPE_F32;
 +        case GGML_OP_NORM_CLIP:
@@ -228,7 +228,7 @@ index c9fdae3..b0cf381 100644
          case GGML_OP_SOFT_MAX:
          case GGML_OP_NORM:
              return true;
-@@ -21174,6 +21200,77 @@ static void ggml_cl_fill(ggml_backend_t backend, const ggml_tensor * src0, const
+@@ -26698,6 +26724,77 @@ static void ggml_cl_arange(ggml_backend_t backend, const ggml_tensor * src0, con
      backend_ctx->enqueue_ndrange_kernel(kernel, 1, global_work_size, local_work_size, dst);
  }
  
@@ -306,7 +306,7 @@ index c9fdae3..b0cf381 100644
  static void ggml_cl_clamp(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
      GGML_ASSERT(src0);
      GGML_ASSERT(src0->extra);
-@@ -41557,6 +41654,12 @@ bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor * tensor
+@@ -53114,6 +53211,12 @@ bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor * tensor
              }
              func = ggml_cl_clamp;
              break;
@@ -321,7 +321,7 @@ index c9fdae3..b0cf381 100644
                  return false;
 diff --git a/ggml/src/ggml-opencl/kernels/norm_clip.cl b/ggml/src/ggml-opencl/kernels/norm_clip.cl
 new file mode 100644
-index 0000000..c344b26
+index 000000000..c344b26fa
 --- /dev/null
 +++ b/ggml/src/ggml-opencl/kernels/norm_clip.cl
 @@ -0,0 +1,80 @@
@@ -406,10 +406,10 @@ index 0000000..c344b26
 +    }
 +}
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 5881344..9a57c18 100644
+index c683d71f8..62cc22b3d 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
-@@ -1054,6 +1054,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+@@ -1057,6 +1057,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
      "ROPE",
      "ROPE_BACK",
      "CLAMP",
@@ -417,8 +417,8 @@ index 5881344..9a57c18 100644
      "CONV_TRANSPOSE_1D",
      "IM2COL",
      "IM2COL_BACK",
-@@ -1114,7 +1115,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
-     "GATED_DELTA_NET_REPLAY",
+@@ -1123,7 +1124,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "SIGMOID_BACK",
  };
  
 -static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
@@ -426,7 +426,7 @@ index 5881344..9a57c18 100644
  
  static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
      "none",
-@@ -1171,6 +1172,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+@@ -1177,6 +1178,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
      "rope(x)",
      "rope_back(x)",
      "clamp(x)",
@@ -434,8 +434,8 @@ index 5881344..9a57c18 100644
      "conv_transpose_1d(x)",
      "im2col(x)",
      "im2col_back(x)",
-@@ -1231,7 +1233,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
-     "gated_delta_net_replay(q, k, v, g, beta, s, rec, ctrl)",
+@@ -1243,7 +1245,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "sigmoid_back(x)",
  };
  
 -static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
@@ -443,7 +443,7 @@ index 5881344..9a57c18 100644
  
  static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
  
-@@ -4183,6 +4185,35 @@ struct ggml_tensor * ggml_clamp(
+@@ -4221,6 +4223,35 @@ struct ggml_tensor * ggml_clamp(
      return ggml_clamp_impl(ctx, a, min, max, false);
  }
  
@@ -480,10 +480,10 @@ index 5881344..9a57c18 100644
      struct ggml_context * ctx,
      struct ggml_tensor  * a,
 diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
-index d163849..5fec3cb 100644
+index f03103a5c..37ed9dd48 100644
 --- a/src/models/inkling2.cpp
 +++ b/src/models/inkling2.cpp
-@@ -162,16 +162,7 @@ std::unique_ptr<llm_graph_context> llama_model_inkling2::build_arch_graph(const
+@@ -163,12 +163,7 @@ std::unique_ptr<llm_graph_context> llama_model_inkling2::build_arch_graph(const
  
  // scale each row down to an L2 norm of at most threshold, after the optional per-channel scale
  ggml_tensor * llama_model_inkling2::graph::clip(ggml_tensor * cur, ggml_tensor * scale, float threshold) {
@@ -491,21 +491,17 @@ index d163849..5fec3cb 100644
 -        cur = ggml_mul(ctx0, cur, scale);
 -    }
 -
--    ggml_tensor * norm = ggml_sqrt(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, cur)));
--    norm = ggml_scale_bias(ctx0, norm, 1.0f, 1e-6f);
--
--    ggml_tensor * factor = ggml_div(ctx0, ggml_fill(ctx0, norm, threshold), norm);
--
--    return ggml_mul(ctx0, cur, ggml_clamp(ctx0, factor, 0.0f, 1.0f));
+-    // x*min(1, t/|x|) = t*x/max(|x|, t), and l2_norm(x, eps) = x/max(|x|, eps)
+-    return ggml_scale(ctx0, ggml_l2_norm(ctx0, cur, threshold), threshold);
 +    return ggml_norm_clip(ctx0, cur, scale, threshold, 1e-6f);
  }
  
- ggml_tensor * llama_model_inkling2::graph::res_stack_tensor() {
+ // the normalized states of list, last first: [norm(l_n-1), ..., norm(l_0)]
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 7b53c55..26b5a10 100644
+index 39fabdad6..aa7c46273 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -6645,6 +6645,38 @@ struct test_clamp : public test_case {
+@@ -8211,6 +8211,38 @@ struct test_clamp : public test_case {
      }
  };
  
@@ -544,7 +540,7 @@ index 7b53c55..26b5a10 100644
  // GGML_OP_FLOOR
  struct test_floor : public test_case {
      const ggml_type type;
-@@ -12676,6 +12708,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -16092,6 +16124,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          test_cases.emplace_back(new test_trunc     (type, {1024, 1024, 1, 1}));
      }
  
@@ -559,6 +555,6 @@ index 7b53c55..26b5a10 100644
 +    test_cases.emplace_back(new test_norm_clip({13, 3, 5, 1}, true));
 +    test_cases.emplace_back(new test_norm_clip({7, 5, 2, 2}, false, 8.0f));
 +
-     test_cases.emplace_back(new test_diag_mask_inf(GGML_TYPE_F32, {10, 10, 1, 1}, 5));
-     test_cases.emplace_back(new test_diag_mask_inf(GGML_TYPE_F32, {10, 10, 3, 1}, 5));
-     test_cases.emplace_back(new test_diag_mask_inf(GGML_TYPE_F32, {10, 10, 3, 2}, 5));
+ #if 0
+     std::uniform_int_distribution<> dist_ne1(1, 50);
+     int exponent = 1;

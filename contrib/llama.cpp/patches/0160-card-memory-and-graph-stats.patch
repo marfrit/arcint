@@ -1,7 +1,7 @@
 0160: the card's memory (llama_device_card_memory, the driver's region total) and graph stats for the spill guard
 
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index d5d3db0..7c33303 100644
+index 5681a6e7b..48540f1b2 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -1,6 +1,7 @@
@@ -12,7 +12,7 @@ index d5d3db0..7c33303 100644
  
  #include "ggml.h"
  #include "llama-arch.h"
-@@ -857,6 +858,11 @@ void llama_context::sched_reserve() {
+@@ -925,6 +926,11 @@ void llama_context::sched_reserve() {
          }
      }
  
@@ -24,7 +24,7 @@ index d5d3db0..7c33303 100644
      for (size_t i = 0; i < backend_ptrs.size(); ++i) {
          ggml_backend_t             backend = backend_ptrs[i];
          ggml_backend_buffer_type_t buft    = backend_buft[i];
-@@ -4822,6 +4828,13 @@ void llama_context::perf_reset() {
+@@ -5312,6 +5318,13 @@ void llama_context::perf_reset() {
      // note: the reallocation counters are not reset - they track the lifetime totals for this context
  }
  
@@ -38,7 +38,7 @@ index d5d3db0..7c33303 100644
  llama_memory_breakdown llama_context::memory_breakdown() const {
      std::map<ggml_backend_buffer_type_t, llama_memory_breakdown_data> ret;
      for (const auto & [buft, size] : model.memory_breakdown()) {
-@@ -5911,6 +5924,43 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
+@@ -6431,6 +6444,43 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
      return ctx->memory_breakdown();
  }
  
@@ -83,10 +83,10 @@ index d5d3db0..7c33303 100644
  // a request, so a continuous trace loses nothing. Nothing when the trace is off
  void llama_expert_route_trace_flush(llama_context * ctx) {
 diff --git a/src/llama-context.h b/src/llama-context.h
-index 1ed7483..c1d7bbd 100644
+index 3c9fc5a9f..c012a9ffa 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
-@@ -225,6 +225,8 @@ struct llama_context {
+@@ -241,6 +241,8 @@ struct llama_context {
      void perf_reset();
  
      llama_memory_breakdown memory_breakdown() const;
@@ -95,7 +95,9 @@ index 1ed7483..c1d7bbd 100644
  
      //
      // training
-@@ -464,6 +466,12 @@ private:
+@@ -508,6 +510,12 @@ private:
+     std::vector<draft_trace_record> draft_trace_pending;
+     void flush_draft_trace();
  
 +    // 0160: the reserve's graph sizes, for the "runs" tier's start warning
 +    int32_t graph_n_nodes_pp = -1;
@@ -106,15 +108,13 @@ index 1ed7483..c1d7bbd 100644
      // graph reallocations during inference where the backend assignments did not change, split by whether the
      // graph size is the same as the previously scheduled one (unexpected) or different
      int32_t n_reallocs_same = 0;
-     int32_t n_reallocs_diff = 0;
- 
 diff --git a/src/llama-ext.h b/src/llama-ext.h
-index d80faae..5eb4700 100644
+index 2888df998..034b36b84 100644
 --- a/src/llama-ext.h
 +++ b/src/llama-ext.h
-@@ -103,6 +103,36 @@ LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * m
+@@ -130,6 +130,36 @@ LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_c
  
- LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
+ LLAMA_API std::vector<ggml_tensor *> llama_memory_get_tensors(const llama_memory_t mem);
  
 +// 0160: the driver's own card figure, for the spill guard. DRM_XE_DEVICE_QUERY_MEM_REGIONS on a
 +// render fd of this process's clients on the device: total is the region total allocations come

@@ -1,8 +1,10 @@
+0125: kv stream review fixes
+
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index 9fc1d17..8ca15f7 100644
+index 4f9e840e9..c1b252bb0 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
-@@ -3025,14 +3025,19 @@ struct ggml_cplan ggml_graph_plan(
+@@ -3176,14 +3176,19 @@ struct ggml_cplan ggml_graph_plan(
                              const struct ggml_tensor * v = node->src[2];
                              const int64_t n_kv = pages->ne[0]*ggml_get_op_params_i32(node, GGML_FA_PARAM_PAGE_SIZE);
                              cur += n_kv*(ggml_row_size(k->type, k->ne[0])*k->ne[2] + ggml_row_size(v->type, v->ne[0])*v->ne[2]);
@@ -29,7 +31,7 @@ index 9fc1d17..8ca15f7 100644
                  case GGML_OP_FLASH_ATTN_BACK:
                      {
 diff --git a/ggml/src/ggml-opencl/ggml-opencl-fa-paged.h b/ggml/src/ggml-opencl/ggml-opencl-fa-paged.h
-index 8a64801..b253808 100644
+index 8a648017d..b25380818 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl-fa-paged.h
 +++ b/ggml/src/ggml-opencl/ggml-opencl-fa-paged.h
 @@ -2,9 +2,17 @@
@@ -167,10 +169,10 @@ index 8a64801..b253808 100644
 +    return "no-form";
  }
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index efa9e9d..fa51979 100644
+index b2a4522f9..e536c8cee 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -12841,18 +12841,29 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+@@ -16652,18 +16652,29 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                  const ggml_tensor * k = op->src[1];
                  const ggml_tensor * v = op->src[2];
                  const ggml_tensor * pages = op->src[GGML_FA_SRC_PAGES];
@@ -202,7 +204,7 @@ index efa9e9d..fa51979 100644
                  sh.ring_ok = op->src[GGML_FA_SRC_RING_K] == nullptr ||
                               (op->src[GGML_FA_SRC_RING_K]->ne[1] % 256 == 0 &&
                                op->src[GGML_FA_SRC_RING_V] != nullptr &&
-@@ -12861,17 +12872,30 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+@@ -16672,17 +16683,30 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                  load_cl_kernels(backend_ctx);
                  const int gi = k->type == GGML_TYPE_Q8_0 ? (v->type == GGML_TYPE_Q8_0 ? 1 : 2)
                               : k->type == GGML_TYPE_Q4_0 ? 3 : 0;
@@ -243,7 +245,7 @@ index efa9e9d..fa51979 100644
                  }
                  return ok;
              }
-@@ -24689,6 +24713,56 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -31118,6 +31142,56 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
      // form (0089) rather than the split kernel, which would attend the pool as
      // the whole layer
      const int fg_min_rows_paged = kv_pages ? 1 : fg_min_rows;
@@ -300,7 +302,7 @@ index efa9e9d..fa51979 100644
      bool use_fd_gqa = false;
      if ((use_fd_intel || (gqa_wide && !is_causal)) && n_q >= fg_min_rows_paged && fa_dki >= 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
          n_head_kv > 0 && n_head % n_head_kv == 0 && (n_head / n_head_kv) * n_q <= backend_ctx->fa_gqa_tiles * 8) {
-@@ -24707,10 +24781,11 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -31136,10 +31210,11 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
              use_fd_intel = true;
          }
      }
@@ -317,10 +319,10 @@ index efa9e9d..fa51979 100644
      if (fd_k_split == NULL &&
          n_q >= 1 && n_q <= fd_max_n_q && n_kv >= FD_MIN_N_KV && !is_causal &&
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 3be9906..f7885cc 100644
+index cb803a2a5..4c791b0d3 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -3432,7 +3432,14 @@ ggml_tensor * llm_graph_context::build_attn(
+@@ -3825,7 +3825,14 @@ ggml_tensor * llm_graph_context::build_attn(
      // the streamed pages from its ring slot; build_attn_mha already expanded the node
      if (inp->self_kv_pages && inp->self_kv_ring_k[(size_t) il] != nullptr) {
          const auto & fa = res->get_fused_nodes().back();
@@ -337,10 +339,10 @@ index 3be9906..f7885cc 100644
                  llama_kv_stream::page_size, inp->self_kv_ring_k[(size_t) il], inp->self_kv_ring_v[(size_t) il]);
          ggml_flash_attn_ext_set_host(fa.tensor, inp->self_kv_host_k[(size_t) il],
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index 1a35c36..1e91a3e 100644
+index c2f7ecf91..ab232823a 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
-@@ -477,6 +477,11 @@ void llama_kv_cache::clear(bool data) {
+@@ -532,6 +532,11 @@ void llama_kv_cache::clear(bool data) {
          win_head[i] = win_base[i];
      }
  
@@ -352,7 +354,7 @@ index 1a35c36..1e91a3e 100644
      if (data) {
          for (auto & [_, buf] : ctxs_bufs) {
              ggml_backend_buffer_clear(buf.get(), 0);
-@@ -1292,7 +1297,12 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch &
+@@ -1347,7 +1352,12 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch &
      // with its write-back) and copy the attended pages that stream into the ring slots,
      // before the graph's store writes and its attention reads them
      if (stream) {
@@ -366,7 +368,7 @@ index 1a35c36..1e91a3e 100644
          stream->prepare(sinfo.idxs[0], get_n_kv(sinfo));
      }
  
-@@ -1838,7 +1848,10 @@ void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ub
+@@ -1994,7 +2004,10 @@ void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ub
          const int64_t offs = sinfo.strm[s]*get_size();
  
          for (uint32_t i = 0; i < sinfo.size(); ++i) {
@@ -378,7 +380,7 @@ index 1a35c36..1e91a3e 100644
          }
      }
  }
-@@ -1855,7 +1868,8 @@ void llama_kv_cache::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ub
+@@ -2011,7 +2024,8 @@ void llama_kv_cache::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ub
              const int64_t offs = sinfo.strm[s]*get_size();
  
              for (uint32_t i = 0; i < sinfo.size(); ++i) {
@@ -388,7 +390,7 @@ index 1a35c36..1e91a3e 100644
              }
          }
      } else {
-@@ -2633,7 +2647,14 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
+@@ -2939,7 +2953,14 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
          for (const auto & range : cr.data) {
              const size_t range_size = range.second - range.first;
              const size_t buf_size = range_size * k_size_row;
@@ -404,7 +406,7 @@ index 1a35c36..1e91a3e 100644
          }
      }
  
-@@ -2660,7 +2681,13 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
+@@ -2966,7 +2987,13 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
              for (const auto & range : cr.data) {
                  const size_t range_size = range.second - range.first;
                  const size_t buf_size = range_size * v_size_row;
@@ -419,7 +421,7 @@ index 1a35c36..1e91a3e 100644
              }
          }
      } else {
-@@ -2969,7 +2996,15 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
+@@ -3275,7 +3302,15 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
          }
  
          for (const auto & r : runs) {
@@ -436,7 +438,7 @@ index 1a35c36..1e91a3e 100644
          }
      }
  
-@@ -3003,7 +3038,14 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
+@@ -3309,7 +3344,14 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
              }
  
              for (const auto & r : runs) {
@@ -453,7 +455,7 @@ index 1a35c36..1e91a3e 100644
          }
      } else {
 diff --git a/src/llama-kv-stream.cpp b/src/llama-kv-stream.cpp
-index 7eb2add..7f459ef 100644
+index 7eb2add0a..7f459effe 100644
 --- a/src/llama-kv-stream.cpp
 +++ b/src/llama-kv-stream.cpp
 @@ -99,7 +99,7 @@ void llama_kv_stream::host_set_page(int32_t ikv, bool is_v, uint32_t page, const
@@ -475,7 +477,7 @@ index 7eb2add..7f459ef 100644
      ggml_tensor * pool = is_v ? layers[ikv].v : layers[ikv].k;
  
 diff --git a/src/llama-kv-stream.h b/src/llama-kv-stream.h
-index ce824d0..bba09f3 100644
+index ce824d050..bba09f36f 100644
 --- a/src/llama-kv-stream.h
 +++ b/src/llama-kv-stream.h
 @@ -106,7 +106,7 @@ public:

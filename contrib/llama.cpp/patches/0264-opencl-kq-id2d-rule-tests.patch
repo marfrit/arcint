@@ -1,5 +1,7 @@
+0264: opencl kq id2d rule tests
+
 diff --git a/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc b/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc
-index 047e3b1..9b9e667 100644
+index 047e3b198..9b9e66710 100644
 --- a/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc
 +++ b/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc
 @@ -156,6 +156,12 @@ static inline int kq_idg_col(int i, int t, int ne11) { return i + t * ne11; }
@@ -45,10 +47,10 @@ index 047e3b1..9b9e667 100644
  // expert count; min(n_expert, n_pairs) is the upper bound of the experts a
  // call touches, so the mean is never understated (Strata reads the real cnt
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 8f40741..726473c 100644
+index 9e2742371..2c5ca3814 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -203,7 +203,9 @@ if (GGML_OPENCL AND NOT GGML_BACKEND_DL)
+@@ -206,7 +206,9 @@ if (GGML_OPENCL AND NOT GGML_BACKEND_DL)
          KQ_I8_WIDE_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/kernels/mul_mm_kq_i8_wide.cl"
          KQ_I8_WIDE_ASSEMBLED_PATH="${CMAKE_CURRENT_BINARY_DIR}/kq_i8_wide_assembled.cl"
          KQ_I8_F16_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/kernels/mul_mm_kq_f16.cl"
@@ -60,7 +62,7 @@ index 8f40741..726473c 100644
  endif()
  
 diff --git a/tests/test-opencl-kq-i8.cpp b/tests/test-opencl-kq-i8.cpp
-index 8c437c0..edddf6e 100644
+index 8c437c0f1..edddf6ea0 100644
 --- a/tests/test-opencl-kq-i8.cpp
 +++ b/tests/test-opencl-kq-i8.cpp
 @@ -958,6 +958,536 @@ static void check_xt64_text(void) {

@@ -1,26 +1,26 @@
 0171: a batched F32 product of a tiny K (1-8 rows) over a wide N on its own kernel: one lane a row, the K loop in registers; the weight is an activation, so the tiled and GEMV paths both decline the shape.
 
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index ec685b0..df35ce9 100644
+index 18136f54f..5e9d50980 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -1112,6 +1112,7 @@ struct ggml_backend_opencl_context {
+@@ -1168,6 +1168,7 @@ struct ggml_backend_opencl_context {
      cl_kernel kernel_cpy_f32_f32_flat = nullptr;
      cl_kernel kernel_cpy_f32_f32_rows = nullptr;
      cl_kernel kernel_mul_mat_f32_f32;
 +    cl_kernel kernel_mul_mat_f32_f32_smallk = nullptr;   // a batched product of a tiny K (Inkling's depth mix)
-     cl_kernel kernel_mul_mat_f16_f16;
-     cl_kernel kernel_mul_mat_f16_f32_1row;
-     cl_program program_mul_mv_f16_f32_mrow;
-@@ -3933,6 +3934,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+     cl_kernel kernel_mul_mv_f32_f32_r2 = nullptr;
+     cl_kernel kernel_fwht[2] = {};
+     size_t fwht_workgroup_size[2] = {};
+@@ -5640,6 +5641,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
              build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
  
          CL_CHECK((backend_ctx->kernel_mul_mat_f32_f32 = clCreateKernel(backend_ctx->program_mul_mv_f32_f32, "kernel_mul_mat_f32_f32", &err), err));
 +        CL_CHECK((backend_ctx->kernel_mul_mat_f32_f32_smallk = clCreateKernel(backend_ctx->program_mul_mv_f32_f32, "kernel_mul_mat_f32_f32_smallk", &err), err));
-         GGML_LOG_CONT(".");
-     }
- 
-@@ -33808,6 +33810,48 @@ static int ggml_cl_flat_cols(const ggml_tensor * src0, const ggml_tensor * src1,
+         if (backend_ctx->adreno_gen == ADRENO_GPU_GEN::A8X) {
+             cl_kernel kernel = clCreateKernel(backend_ctx->program_mul_mv_f32_f32, "kernel_mul_mv_f32_f32_r2", &err);
+             CL_CHECK(err);
+@@ -42968,6 +42970,48 @@ static int ggml_cl_flat_cols(const ggml_tensor * src0, const ggml_tensor * src1,
      return (int) (src1->ne[1] * src1->ne[2] * src1->ne[3]);
  }
  
@@ -69,7 +69,7 @@ index ec685b0..df35ce9 100644
  static bool ggml_cl_mul_mat_f32_skinny(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
      ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *)backend->context;
      static const char * env = getenv("GGML_OPENCL_F32_SKINNY");
-@@ -34135,6 +34191,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+@@ -43312,6 +43356,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
      if (ggml_cl_mul_mat_f32_skinny(backend, src0, src1, dst)) {
          return;
      }
@@ -80,14 +80,13 @@ index ec685b0..df35ce9 100644
  #ifdef GGML_OPENCL_SOA_Q
      // ARC-LAB 0115: Q4_0, Q8_0, IQ4_XS, IQ4_NL x 2-16 columns, ahead of the Q8_0 GEMMs below (16 columns
 diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_f32_f32.cl b/ggml/src/ggml-opencl/kernels/mul_mv_f32_f32.cl
-index ec71b87..f8fbfa6 100644
+index 1ac250a84..15bed7fd7 100644
 --- a/ggml/src/ggml-opencl/kernels/mul_mv_f32_f32.cl
 +++ b/ggml/src/ggml-opencl/kernels/mul_mv_f32_f32.cl
-@@ -116,3 +116,27 @@ kernel void kernel_mul_mat_f32_f32(
-         }
+@@ -117,6 +117,30 @@ kernel void kernel_mul_mat_f32_f32(
      }
  }
-+
+ 
 +// a batched F32 product of a tiny K over a wide N: out[r] of column c = sum_k a[k][r] * b[k][c],
 +// with a's rows the wide N (an activation, not a weight) and a column a token as the batch.
 +// One work-item a row, the K loop (1-8) in registers; a broadcast weight would read a's row
@@ -111,3 +110,7 @@ index ec71b87..f8fbfa6 100644
 +    global float * d = (global float *)((global char *) dst + offsetd);
 +    d[(ulong) c * ne01 + r] = s;
 +}
++
+ // Each group computes two rows and four columns, with 32 lanes per row.
+ kernel void kernel_mul_mv_f32_f32_r2(
+         global const char * src0,

@@ -1,17 +1,10 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Markus Fritsche <mfritsche@reauktion.de>
-Date: Sat, 14 Nov 2026 18:30:00 +0000
-Subject: [PATCH] 0128-tbo-replay-chain-coder
-
----
- tests/test-backend-ops.cpp | 2 ++
- 1 file changed, 2 insertions(+), 0 deletions(-)
+0128: 0128-tbo-replay-chain-coder
 
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index b0f18c5..c5227a5 100644
+index d2f4c18ac..8d7d43a19 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -13404,6 +13404,8 @@
+@@ -17412,6 +17412,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          test_cases.emplace_back(new test_gdn_replay_chain(4, 1, 5, chain_a, exact));
          test_cases.emplace_back(new test_gdn_replay_chain(2, 3, 5, chain_b, exact));
          test_cases.emplace_back(new test_gdn_replay_chain(16, 3, 5, chain_a, exact));

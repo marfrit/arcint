@@ -1,7 +1,10 @@
+0129q: q kv stream paged overlap slot and no fallback
+
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index faa738112..163e4c98c 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -1313,6 +1313,13 @@
+@@ -1493,6 +1493,13 @@ struct ggml_backend_opencl_context {
          std::vector<const ggml_tensor *> chain;
          std::vector<char>   issued;
          int cur = 0;
@@ -15,7 +18,7 @@ diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-op
      } fa_paged;
      int             kq_mm_sg = 16;
      ggml_cl_kq_tile kq_mm_plain, kq_mm_id;
-@@ -23704,12 +23711,37 @@
+@@ -30118,12 +30125,37 @@ static void ggml_cl_fa_paged_overlap_graph(ggml_backend_opencl_context * ctx) {
      }
  }
  
@@ -55,7 +58,7 @@ diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-op
      if (o.ready[parity]) { CL_CHECK(clReleaseEvent(o.ready[parity])); o.ready[parity] = nullptr; }
      cl_event wl[2] = { nullptr, nullptr };
      cl_uint  nw = 0;
-@@ -23722,7 +23754,28 @@
+@@ -30136,7 +30168,28 @@ static bool ggml_cl_fa_paged_overlap_issue(ggml_backend_opencl_context * ctx, in
      }
      const int runs = ggml_cl_fa_paged_enqueue_pages(ctx, o.chain[ni], o.q, nw, nw ? wl : NULL);
      if (mark) CL_CHECK(clReleaseEvent(mark));
@@ -85,7 +88,7 @@ diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-op
      if (o.consumed[parity]) { CL_CHECK(clReleaseEvent(o.consumed[parity])); o.consumed[parity] = nullptr; }
      CL_CHECK(clEnqueueMarkerWithWaitList(o.q, 0, nullptr, &o.ready[parity]));
      CL_CHECK(clFlush(o.q));
-@@ -23739,7 +23792,8 @@
+@@ -30153,7 +30206,8 @@ static void ggml_cl_fa_paged_overlap_before(ggml_backend_opencl_context * ctx, i
      if (!o.issued[ni] && !ggml_cl_fa_paged_overlap_issue(ctx, ni, false)) {
          return;   // cannot issue here (a host store this path does not copy): the dispatch's loop
      }
@@ -95,7 +98,7 @@ diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-op
      if (!ggml_cl_fa_paged_overlap_nowait()) {
          CL_CHECK(clEnqueueBarrierWithWaitList(ctx->queue, 1, &o.ready[parity], nullptr));
      }
-@@ -23747,10 +23801,18 @@
+@@ -30161,10 +30215,18 @@ static void ggml_cl_fa_paged_overlap_before(ggml_backend_opencl_context * ctx, i
  // after node `ni`'s kernels: the slot may be refilled, and the next layer's pages go now
  static void ggml_cl_fa_paged_overlap_after(ggml_backend_opencl_context * ctx, int ni) {
      auto & o = ctx->fa_paged;
@@ -115,7 +118,7 @@ diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-op
  }
  
  // 0123zzzzz3: the streamed pages of this attention layer, from the host store (USM host memory)
-@@ -23967,8 +24029,10 @@
+@@ -30381,8 +30443,10 @@ static void ggml_cl_fa_kv_stream_pages(ggml_backend_opencl_context * backend_ctx
          *overlap_copied = true;
      }
      if (getenv("GGML_OPENCL_FA_PAGED_DEBUG") && cmd_before >= 0) {

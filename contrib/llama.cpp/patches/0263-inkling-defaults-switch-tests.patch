@@ -1,5 +1,7 @@
+0263: inkling defaults switch tests
+
 diff --git a/ggml/src/ggml-opencl/fa_port_gate.h b/ggml/src/ggml-opencl/fa_port_gate.h
-index c5c6d1a..812715d 100644
+index c5c6d1adf..812715d7a 100644
 --- a/ggml/src/ggml-opencl/fa_port_gate.h
 +++ b/ggml/src/ggml-opencl/fa_port_gate.h
 @@ -35,6 +35,7 @@
@@ -26,10 +28,10 @@ index c5c6d1a..812715d 100644
  #define FA_PORT_SPLIT_STATE_FLOATS (8 * 128 + 16)
  
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 659c155..4d65615 100644
+index 73131ce75..9e2742371 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -489,6 +489,10 @@ target_include_directories(test-opencl-conv-add PRIVATE
+@@ -553,6 +553,10 @@ target_include_directories(test-opencl-conv-add PRIVATE
  target_compile_definitions(test-opencl-conv-add PRIVATE
      GGML_OPENCL_SRC_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp")
  
@@ -41,10 +43,10 @@ index 659c155..4d65615 100644
  if (TARGET gguf-model-data)
      target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 2897030..8c11780 100644
+index 584684585..d7e2c62ff 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -10381,7 +10381,7 @@ struct test_flash_attn_ext : public test_case {
+@@ -12331,7 +12331,7 @@ struct test_flash_attn_ext : public test_case {
          auto env = [](const char * n) { const char * e = getenv(n); return e ? atoi(e) : 0; };
          const int force = env("GGML_OPENCL_FA_PORT_SPLIT_FORCE"), cap = env("GGML_OPENCL_FA_PORT_SPLIT_MAX");
          const int minblk = env("GGML_OPENCL_FA_PORT_SPLIT_MINBLK");
@@ -54,7 +56,7 @@ index 2897030..8c11780 100644
          const int want = on ? fa_port_splits(nwg, wave, kv, window, cap, force, minblk) : 1;
          const bool qtw1 = getenv("GGML_OPENCL_FA_PORT_QTW") == nullptr;
 diff --git a/tests/test-depth-mix.cpp b/tests/test-depth-mix.cpp
-index e673c15..7743bed 100644
+index e673c1511..7743bedd8 100644
 --- a/tests/test-depth-mix.cpp
 +++ b/tests/test-depth-mix.cpp
 @@ -211,8 +211,8 @@ int main(void) {
@@ -70,7 +72,7 @@ index e673c15..7743bed 100644
      CHECK(ggml_depth_mix_switch("1"), "1 is on");
 diff --git a/tests/test-inkling-defaults.cpp b/tests/test-inkling-defaults.cpp
 new file mode 100644
-index 0000000..a7d9e4b
+index 000000000..a7d9e4b68
 --- /dev/null
 +++ b/tests/test-inkling-defaults.cpp
 @@ -0,0 +1,216 @@

@@ -1,20 +1,10 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Markus Fritsche <mfritsche@reauktion.de>
-Date: Sat, 7 Nov 2026 10:00:00 +0000
-Subject: [PATCH] 0106-opencl-fa-head-512
-
----
- ggml/src/ggml-opencl/ggml-opencl.cpp          | 319 ++++++++++++++++--
- .../ggml-opencl/kernels/flash_attn_dpas.cl    |  50 ++-
- .../ggml-opencl/kernels/flash_attn_dpas2.cl   |  59 +++-
- tests/test-backend-ops.cpp                    |  53 +++
- 4 files changed, 416 insertions(+), 65 deletions(-)
+0106: 0106-opencl-fa-head-512
 
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 3d931ba..e90be68 100644
+index fc8de5071..bc61a0bb0 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -1337,19 +1337,26 @@ struct ggml_backend_opencl_context {
+@@ -1524,19 +1524,26 @@ struct ggml_backend_opencl_context {
      // (one token) and prompt kernels and their shapes
      cl_kernel kernel_gdn_intel_tg = nullptr;
      // Intel, prompt attention on the XMX units (flash_attn_dpas.cl; SG 16 or 8)
@@ -48,7 +38,7 @@ index 3d931ba..e90be68 100644
      int       fa_dpas2_wave = 0;
      // Intel Xe2, decode / verify rows on the XMX units, a KV head's query
      // heads and rows in one pass (flash_attn_gqa_dpas.cl): f16, q8q8, q8q4, q4q4
-@@ -4901,7 +4908,11 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -6799,7 +6806,11 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
              const char * vblk_env = getenv("GGML_OPENCL_FA_SG8_VBLK");
              const std::string vblk_opt = sg8 && (vblk_env == nullptr || atoi(vblk_env) != 0) ? " -DFA_VBLK" : "";
              const int nthr = nsg * sg, bq = sg8 ? nsg / 2 * 8 : nsg * 8;
@@ -61,7 +51,7 @@ index 3d931ba..e90be68 100644
              for (int di = 0; di < 2; ++di) {
                  const int dk = di == 0 ? 256 : 128;
                  cl_program p = build_program_from_source_optional(backend_ctx, kernel_src.c_str(),
-@@ -5063,6 +5074,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -6961,6 +6972,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
                      if (ok) {
                          backend_ctx->fa_dpas2_bq = nsg2 * 8;
                          backend_ctx->fa_dpas2_nthr = nthr2;
@@ -69,7 +59,7 @@ index 3d931ba..e90be68 100644
                          // a wave: Xe2's compute units are its vector engines, 8 a core,
                          // each with 4 threads at 256 GRF a thread, so a core holds 32
                          // sub-groups (20 work-groups of 32 on the B60's 160 engines).
-@@ -7154,7 +7166,7 @@ static void ggml_opencl_log_fa_kernel_spill(ggml_backend_opencl_context * backen
+@@ -10216,7 +10228,7 @@ static void ggml_opencl_log_fa_kernel_spill(ggml_backend_opencl_context * backen
      }
  }
  
@@ -78,7 +68,7 @@ index 3d931ba..e90be68 100644
      const std::pair<int, int> dk_dv = {dk, dv};
  
      const ggml_opencl_fa_dim * cfg = nullptr;
-@@ -7177,7 +7189,8 @@ static void ggml_opencl_ensure_fa_pre_kernels(ggml_backend_opencl_context * back
+@@ -10239,7 +10251,8 @@ static void ggml_opencl_ensure_fa_pre_kernels(ggml_backend_opencl_context * back
      backend_ctx->fa.bm[{dk, dv}]              = cfg->bm;
      backend_ctx->fa.bn[{dk, dv}]              = cfg->bn;
  
@@ -88,7 +78,7 @@ index 3d931ba..e90be68 100644
  
      GGML_LOG_INFO("ggml_opencl: lazy-compiling flash_attn prepass for DK=%d DV=%d\n", dk, dv);
      cl_int err;
-@@ -7383,6 +7396,151 @@ static bool ggml_opencl_ensure_fa_f32_f16_prefill_512(ggml_backend_opencl_contex
+@@ -10457,6 +10470,151 @@ static bool ggml_opencl_ensure_fa_f32_f16_prefill_512(ggml_backend_opencl_contex
      return true;
  }
  
@@ -240,7 +230,7 @@ index 3d931ba..e90be68 100644
  // Compile one (variant, dk, dv); memoised. false = compiler rejected.
  static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_ctx, int dk, int dv, ggml_opencl_fa_variant variant) {
      const std::pair<int, int> dk_dv = {dk, dv};
-@@ -7489,6 +7647,13 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
+@@ -10563,6 +10721,13 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
      const bool fa_decode_only = (variant == FA_VARIANT_F32_F16 && dk == 512);
      if (fa_decode_only) {
          opts += " -D FA_DECODE_ONLY -D FA_DECODE_MINIMAL";
@@ -254,8 +244,8 @@ index 3d931ba..e90be68 100644
      }
  
      // c8 cluster width (GGML_OPENCL_FA_CL_C overrides): value = GQA4 cluster
-@@ -11610,6 +11775,62 @@ inline bool use_q5_k_bin_kernels(const ggml_backend_opencl_context *backend_ctx,
- #endif
+@@ -15309,6 +15474,62 @@ static bool ggml_cl_mul_mat_can_use_fwht(const ggml_backend_opencl_context * bac
+            ggml_is_contiguous_rows(b) && ggml_is_contiguous(op) && ggml_are_same_shape(b, op);
  }
  
 +// ARC-LAB 0106: head size 512 on Intel (Gemma 4's full-attention layers). ggml
@@ -317,7 +307,7 @@ index 3d931ba..e90be68 100644
  static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
      ggml_backend_opencl_device_context * dev_ctx     = (ggml_backend_opencl_device_context *)dev->context;
      ggml_backend_opencl_context *        backend_ctx = dev_ctx->backend_ctx;
-@@ -12180,7 +12401,7 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+@@ -15994,7 +16215,7 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
  
              if (dk == 512) {
                  if (backend_ctx->gpu_family == INTEL) {
@@ -326,7 +316,7 @@ index 3d931ba..e90be68 100644
                  }
                  if (!is_f32_f16) {
                      return false;
-@@ -22611,12 +22832,16 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -29023,12 +29244,16 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
  
      // Compile DK512 decode separately from the prefill programs.
      const bool fa_decode_only_512 = (d_head_q == 512);
@@ -344,7 +334,7 @@ index 3d931ba..e90be68 100644
      }
  
      cl_kernel kernel = NULL;
-@@ -22646,6 +22871,9 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -29058,6 +29283,9 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
  
      if (is_f16) {
          ggml_opencl_ensure_fa_variant(backend_ctx, d_head_q, d_head_v, FA_VARIANT_F16);
@@ -354,7 +344,7 @@ index 3d931ba..e90be68 100644
      } else if (is_mixed) {
          if (fa_decode_only_512 && n_q == 1) {
              GGML_ASSERT(ggml_opencl_ensure_fa_f32_f16_vec_512(backend_ctx));
-@@ -22791,7 +23019,9 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -29218,7 +29446,9 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
      // KV-head-coalesced gate: gqa_ratio == compile-time MQ_GQA
      // restricts to DK=DV=256 for now due to local memory size
      const int gqa_ratio_dispatch = n_head_kv > 0 ? (n_head / n_head_kv) : 0;
@@ -365,7 +355,7 @@ index 3d931ba..e90be68 100644
          if (use_native_q8_0_q1) {
              if (d_head_v >= 256 &&
                  backend_ctx->fa.f32_q8_0_q1_vec.count(dk_dv) > 0) {
-@@ -22867,7 +23097,7 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -29294,7 +29524,7 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
      }
  
      // Intel goes to the basic q1 kernel
@@ -374,7 +364,7 @@ index 3d931ba..e90be68 100644
          use_q1_vec = use_q1_vec_mq = use_local_tile = false;
          if (is_mixed && backend_ctx->fa.f32_f16_q1.count(dk_dv))      { kernel = backend_ctx->fa.f32_f16_q1.at(dk_dv); }
          else if (is_f16 && backend_ctx->fa.f16_q1.count(dk_dv))       { kernel = backend_ctx->fa.f16_q1.at(dk_dv); }
-@@ -22875,7 +23105,7 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -29302,7 +29532,7 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
          else if (is_q4_0 && backend_ctx->fa.f32_q4_0_q1.count(dk_dv)) { kernel = backend_ctx->fa.f32_q4_0_q1.at(dk_dv); }
          else if (backend_ctx->fa.f32_q1.count(dk_dv))                 { kernel = backend_ctx->fa.f32_q1.at(dk_dv); }
      }
@@ -383,7 +373,7 @@ index 3d931ba..e90be68 100644
  
      ggml_cl_flash_attn_temp_buffer temp_k;
      ggml_cl_flash_attn_temp_buffer temp_v;
-@@ -22905,24 +23135,31 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -29332,24 +29562,31 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
      // Intel, a prompt: flash_attn_dpas.cl (the XMX units), f16 or quantized K/V
      // head size 256 or 128 (index 0 / 1 of the kernel arrays)
      const int fa_dki = d_head_q == 256 && d_head_v == 256 ? 0 : d_head_q == 128 && d_head_v == 128 ? 1 : -1;
@@ -422,7 +412,7 @@ index 3d931ba..e90be68 100644
          // (the surface is a head's rows, d halves wide: the pitch must cover them)
          auto surf_ok = [](cl_ulong off, cl_ulong nb1, cl_ulong nb2, cl_ulong nb3, int64_t d) {
              return off % 64 == 0 && nb1 % 16 == 0 && nb1 >= 64 && nb1 >= (cl_ulong) d * 2 && nb1 < (1u << 24) &&
-@@ -23035,7 +23272,7 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -29462,7 +29699,7 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
              }
              const size_t bq   = (size_t) (v2 ? backend_ctx->fa_dpas2_bq   : backend_ctx->fa_dpas_bq);
              const size_t nthr = (size_t) (v2 ? backend_ctx->fa_dpas2_nthr : backend_ctx->fa_dpas_nthr);
@@ -431,7 +421,7 @@ index 3d931ba..e90be68 100644
              size_t lws[3] = { nthr, 1, 1 };
              backend_ctx->enqueue_ndrange_kernel(kd, 3, gws, lws, dst);
          };
-@@ -23049,7 +23286,7 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -29476,7 +29713,7 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
          // the agent's 512-row ubatch gives 48 of them, three waves of 20 on
          // the B60 with the last 40 % full. GGML_OPENCL_FA_DPAS2_SPLIT: at most
          // that many splits (1: none)
@@ -440,7 +430,7 @@ index 3d931ba..e90be68 100644
          auto fa2_splits = [&](int nkv) {
              static const char * fs_env = getenv("GGML_OPENCL_FA_DPAS2_SPLIT");
              const int smax = std::min(fs_env ? atoi(fs_env) : 16, CEIL_DIV(nkv, 32));
-@@ -23057,7 +23294,7 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -29484,7 +29721,7 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
              if (kcomb == nullptr || k2c == nullptr || wave <= 0 || smax <= 1) {
                  return 1;
              }
@@ -449,7 +439,7 @@ index 3d931ba..e90be68 100644
              int best = 1, eff_best = 0, nw_best = 0;
              for (int p = 1; p <= smax; ++p) {
                  const int nb = ntiles * p, nw = CEIL_DIV(nb, wave), eff = 100 * nb / (nw * wave);
-@@ -23071,10 +23308,10 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -29498,10 +29735,10 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
              return best;
          };
          // the states of a call's splits: split 0's in the carry, the others'
@@ -462,7 +452,7 @@ index 3d931ba..e90be68 100644
              cr = &backend_ctx->scratch_buffer("fa_dpas_carry");
              cr->allocate(backend_ctx->context, slot);
              pr = &backend_ctx->scratch_buffer("fa_dpas2_parts");
-@@ -23095,7 +23332,7 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -29522,7 +29759,7 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
              CL_CHECK(clSetKernelArg(kcomb, a++, sizeof(int),      &n_batch));
              CL_CHECK(clSetKernelArg(kcomb, a++, sizeof(int),      &carry_out));
              const size_t n_g = (size_t) CEIL_DIV(n_q, backend_ctx->fa_dpas2_bq) * backend_ctx->fa_dpas2_bq / 8;
@@ -471,7 +461,7 @@ index 3d931ba..e90be68 100644
              size_t lws[3] = { 16, 1, 1 };
              backend_ctx->enqueue_ndrange_kernel(kcomb, 3, gws, lws, dst);
          };
-@@ -23128,8 +23365,12 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -29555,8 +29792,12 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
          // GGML_OPENCL_FA_DPAS_F16KV_BLOCK: keys a block (16384)
          static const char * f16kv_env  = getenv("GGML_OPENCL_FA_DPAS_F16KV");
          static const char * f16kvb_env = getenv("GGML_OPENCL_FA_DPAS_F16KV_BLOCK");
@@ -486,7 +476,7 @@ index 3d931ba..e90be68 100644
              const int blk = std::max(32, f16kvb_env ? atoi(f16kvb_env) / 32 * 32 : 16384);
              const int nkb = std::min(blk, n_kv);
              ggml_cl_buffer & kf = backend_ctx->scratch_buffer("fa_dpas_kf16");
-@@ -23138,11 +23379,12 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -29565,11 +29806,12 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
              kf.allocate(backend_ctx->context, (size_t) d_head_q * nkb * k->ne[2] * k->ne[3] * sizeof(cl_half));
              vf.allocate(backend_ctx->context, (size_t) d_head_v * nkb * v->ne[2] * v->ne[3] * sizeof(cl_half));
              const bool v2 = fa2 && k2c != nullptr;
@@ -501,7 +491,7 @@ index 3d931ba..e90be68 100644
              }
              cl_mem carry = n_kv > blk ? cr.buffer : kf.buffer;   // unread unless there are blocks to carry
              // rows [kv0, kv0 + nb) of a K/V view to [dim][key][head][batch] f16
-@@ -23150,7 +23392,8 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -29577,7 +29819,8 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
                                 int kv0, int nb, cl_mem out) {
                  cl_kernel kq = backend_ctx->kernel_fa_kv_to_f16;
                  const cl_ulong soff = off + (cl_ulong) kv0 * nb1;
@@ -511,7 +501,7 @@ index 3d931ba..e90be68 100644
                  CL_CHECK(clSetKernelArg(kq, 0, sizeof(cl_mem),   &src));
                  CL_CHECK(clSetKernelArg(kq, 1, sizeof(cl_ulong), &soff));
                  CL_CHECK(clSetKernelArg(kq, 2, sizeof(cl_ulong), &nb1));
-@@ -23195,8 +23438,9 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -29622,8 +29865,9 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
          // kernel reads them in place of Q (q_nb* unused)
          cl_mem   q_arg  = extra_q->data_device;
          cl_ulong q_off  = offset_q;
@@ -523,7 +513,7 @@ index 3d931ba..e90be68 100644
              const cl_int n_g = CEIL_DIV(n_q, backend_ctx->fa_dpas_bq) * (backend_ctx->fa_dpas_bq / 8);
              ggml_cl_buffer & qbuf = backend_ctx->scratch_buffer("fa_dpas_qblk");
              qbuf.allocate(backend_ctx->context, (size_t) n_batch * n_head * n_g * 8 * d_head_q * sizeof(cl_half));
-@@ -23246,7 +23490,7 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -29673,7 +29917,7 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
          CL_CHECK(clSetKernelArg(kd, a++, sizeof(int), &k_ne3));
          CL_CHECK(clSetKernelArg(kd, a++, sizeof(int), &v_ne3));
          const size_t bq = (size_t) backend_ctx->fa_dpas_bq, nthr = (size_t) backend_ctx->fa_dpas_nthr;
@@ -532,7 +522,7 @@ index 3d931ba..e90be68 100644
          size_t lws[3] = { nthr, 1, 1 };
          backend_ctx->enqueue_ndrange_kernel(kd, 3, gws, lws, dst);
          return;
-@@ -23861,6 +24105,9 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -30288,6 +30532,9 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
          backend_ctx->enqueue_ndrange_kernel(k_merge, 3, merge_gws, merge_lws, dst);
          return;
      }
@@ -543,7 +533,7 @@ index 3d931ba..e90be68 100644
      cl_mem prefill_k_img = nullptr;
      if (use_prefill_k_img) {
 diff --git a/ggml/src/ggml-opencl/kernels/flash_attn_dpas.cl b/ggml/src/ggml-opencl/kernels/flash_attn_dpas.cl
-index 9a29458..61ab4a7 100644
+index 9a29458ea..61ab4a79f 100644
 --- a/ggml/src/ggml-opencl/kernels/flash_attn_dpas.cl
 +++ b/ggml/src/ggml-opencl/kernels/flash_attn_dpas.cl
 @@ -25,6 +25,14 @@
@@ -665,7 +655,7 @@ index 9a29458..61ab4a7 100644
          }
      }
 diff --git a/ggml/src/ggml-opencl/kernels/flash_attn_dpas2.cl b/ggml/src/ggml-opencl/kernels/flash_attn_dpas2.cl
-index 0eb4baf..484e06e 100644
+index 0eb4bafed..484e06e23 100644
 --- a/ggml/src/ggml-opencl/kernels/flash_attn_dpas2.cl
 +++ b/ggml/src/ggml-opencl/kernels/flash_attn_dpas2.cl
 @@ -31,6 +31,18 @@
@@ -818,10 +808,10 @@ index 0eb4baf..484e06e 100644
          }
      }
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index b17a14f..3eaf5ee 100644
+index db26b2ace..e2cc7bae5 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -12574,6 +12574,59 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -16157,6 +16157,59 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
              }
          }
      }

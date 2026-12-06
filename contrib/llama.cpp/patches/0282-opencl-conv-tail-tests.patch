@@ -1,8 +1,10 @@
+0282: opencl conv tail tests
+
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index fa4b387..ddf8d28 100644
+index a63df58b7..cfcf5dbad 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
-@@ -1877,11 +1877,13 @@ extern "C" {
+@@ -1703,11 +1703,13 @@ extern "C" {
      // 0274: one text rule for Inkling 2 Mini's four switches. Every reader site hands its switch's
      // per-switch function the canonical text of ggml_inkling_switch_env, so the four cannot
      // disagree on what a text means and an unknown text is exactly the unset case (the same NULL).
@@ -17,7 +19,7 @@ index fa4b387..ddf8d28 100644
      };
      // the variable's name, e.g. "GGML_OPENCL_DEPTH_MIX"
 diff --git a/ggml/src/ggml-opencl/ggml-opencl-conv-add.h b/ggml/src/ggml-opencl/ggml-opencl-conv-add.h
-index 562566b..2010ca4 100644
+index 562566bc1..2010ca46a 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl-conv-add.h
 +++ b/ggml/src/ggml-opencl/ggml-opencl-conv-add.h
 @@ -100,3 +100,20 @@ static inline ggml_cl_conv_add_plan ggml_cl_conv_add_match(const ggml_cgraph * c
@@ -42,10 +44,10 @@ index 562566b..2010ca4 100644
 +    return { -1, -1, -1, nullptr, "stub", "stub" };
 +}
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 0a283a9..38386e1 100644
+index 24127da9c..70bf35fbe 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
-@@ -4279,6 +4279,7 @@ const char * ggml_depth_mix_refuse(const struct ggml_tensor * blocks, const stru
+@@ -4317,6 +4317,7 @@ const char * ggml_depth_mix_refuse(const struct ggml_tensor * blocks, const stru
  const char * ggml_inkling_switch_name(enum ggml_inkling_switch sw) {
      static const char * const names[GGML_INKLING_SWITCH_COUNT] = {
          "GGML_OPENCL_DEPTH_MIX", "GGML_OPENCL_LOOP_CONTROL", "GGML_OPENCL_FA_PORT", "GGML_OPENCL_FA_PORT_SPLIT",
@@ -53,7 +55,7 @@ index 0a283a9..38386e1 100644
      };
      return names[sw];
  }
-@@ -4321,8 +4322,9 @@ static const char * const ggml_inkling_switch_values[GGML_INKLING_SWITCH_COUNT]
+@@ -4359,8 +4360,9 @@ static const char * const ggml_inkling_switch_values[GGML_INKLING_SWITCH_COUNT]
      "1, on, true, yes, 0, off, false, no, f32, f32-t2, f32-prompt, f32-onewg, bf16, all-layers",
      "1, on, true, yes, 0, off, false, no",
      "1, on, true, yes, 0, off, false, no",
@@ -65,10 +67,10 @@ index 0a283a9..38386e1 100644
  // text equals word (a lower-case word); with fold, an ASCII upper-case letter of text counts as its lower case
  static bool ggml_inkling_switch_word_eq(const char * text, const char * word, bool fold) {
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 81de9f4..f0543d1 100644
+index 6bb333c7c..442288da9 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -491,6 +491,15 @@ target_include_directories(test-opencl-conv-add PRIVATE
+@@ -555,6 +555,15 @@ target_include_directories(test-opencl-conv-add PRIVATE
  target_compile_definitions(test-opencl-conv-add PRIVATE
      GGML_OPENCL_SRC_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp")
  
@@ -85,10 +87,10 @@ index 81de9f4..f0543d1 100644
  # unit's value, not off - in the pure parse functions of ggml.c and of fa_port_gate.h, device-free
  llama_build_and_test(test-inkling-defaults.cpp LINK ggml)
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 0dc7c5e..222bc3a 100644
+index dc8cf10bf..104c7024c 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -5202,6 +5202,91 @@ struct test_conv_add_twin : public test_case {
+@@ -6210,6 +6210,91 @@ struct test_conv_add_twin : public test_case {
      }
  };
  
@@ -178,9 +180,9 @@ index 0dc7c5e..222bc3a 100644
 +};
 +
  // GGML_OP_SSM_SCAN
- struct test_ssm_scan : public test_case {
-     const ggml_type type;
-@@ -13692,6 +13777,24 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+ // xbc_graph: x, B and C are views of one tensor with rows [xbc_off | x | B | C | pad], as in the Mamba-2 graph.
+ // off: s, dt, A and ids start off elements into their tensors.
+@@ -16717,6 +16802,24 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_conv_add_twin(4, 1024, 64, 2, true));
      test_cases.emplace_back(new test_conv_add_twin(4, 2304, 64, 4, true));
  
@@ -203,9 +205,9 @@ index 0dc7c5e..222bc3a 100644
 +    test_cases.emplace_back(new test_conv_tail_twin(4, 2304, 64, 2, 5, false));
 +
      test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 16, 1, 1024, 1, 32, 4)); // Mamba-1
-     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 96, 64, 128, 8, 1, 1)); // Nemotron-3-Puzzle decode (scan path, unused warp in last block)
-     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 96, 64, 16, 8, 300, 2, false, /*K=*/1, /*weak_decay=*/true)); // d_state=96 SSD multi-chunk (partial 2nd chunk, 2 seqs)
-@@ -16147,6 +16250,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 64, 64, 112, 2, 32, 4)); // Zamba2 (real hparams: d_inner=7168, dt_rank=112, n_group=2 -> head_dim=7168/112=64)
+     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 64, 64, 112, 2, 1, 1)); // Zamba2 decode (single-token, matches real per-token decode workload)
+@@ -20048,6 +20151,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
      test_cases.emplace_back(new test_conv_add_twin(4, 2304, 1024, 1, true));
      test_cases.emplace_back(new test_conv_add_twin(4, 1024, 1024, 1, true));
  
@@ -217,7 +219,7 @@ index 0dc7c5e..222bc3a 100644
      // 32 query heads on 8)
      for (int64_t kv : {4096, 16384}) {
 diff --git a/tests/test-opencl-conv-add.cpp b/tests/test-opencl-conv-add.cpp
-index ab042f7..170873d 100644
+index ab042f73a..170873dac 100644
 --- a/tests/test-opencl-conv-add.cpp
 +++ b/tests/test-opencl-conv-add.cpp
 @@ -5,8 +5,12 @@
@@ -261,7 +263,7 @@ index ab042f7..170873d 100644
  
 diff --git a/tests/test-opencl-conv-tail.cpp b/tests/test-opencl-conv-tail.cpp
 new file mode 100644
-index 0000000..3f0ef38
+index 000000000..3f0ef3810
 --- /dev/null
 +++ b/tests/test-opencl-conv-tail.cpp
 @@ -0,0 +1,586 @@

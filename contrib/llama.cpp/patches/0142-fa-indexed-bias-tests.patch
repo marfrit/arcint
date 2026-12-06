@@ -1,57 +1,61 @@
 0142: test-backend-ops flash-attention cases gain bias, n_bins and sinks_zeros, at the model shape (head 128, 24 query heads over 8 K/V heads, 1025 bins, kv 1024/1025/1088, nb 1/4/8/512, four K/V type pairs, a zero sink, 8 streams); tests/test-flash-attn-indexed-bias.cpp checks the contract by hand-computed expectation, a constant bin against a dense mask, and the F16 rounding.
 
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index c283cf4fe..701fffb5a 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -393,6 +393,8 @@ endif()
+@@ -451,6 +451,8 @@ endif()
  
- llama_build(test-backend-ops.cpp LINK ggml)
+ llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
  
 +llama_build_and_test(test-flash-attn-indexed-bias.cpp LINK ggml)
 +
- llama_build_and_test(test-tiled-mulmat.cpp LINK ggml)
- llama_build_and_test(test-model-load-cancel.cpp LABEL "model")
- llama_build_and_test(test-autorelease.cpp       LABEL "model")
+ llama_build_and_test(test-backend-tensor.cpp LINK ggml)
+ llama_build_and_test(test-sleep.cpp LINK ggml)
+ llama_build_and_test(test-backend-sched.cpp LINK ggml)
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index f6cbd96db..a16dc27ba 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -465,6 +465,9 @@ static std::string var_to_str(ggml_scale_mode mode) {
- #define VARS_TO_STR15(a, b, c, d, e, f, g, h, i, j, k, l, m, n, o) VAR_TO_STR(a) + "," + VARS_TO_STR14(b, c, d, e, f, g, h, i, j, k, l, m, n, o)
- #define VARS_TO_STR16(a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p) VAR_TO_STR(a) + "," + VARS_TO_STR15(b, c, d, e, f, g, h, i, j, k, l, m, n, o, p)
- #define VARS_TO_STR17(a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q) VAR_TO_STR(a) + "," + VARS_TO_STR16(b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q)
-+#define VARS_TO_STR18(a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r) VAR_TO_STR(a) + "," + VARS_TO_STR17(b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r)
-+#define VARS_TO_STR19(a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s) VAR_TO_STR(a) + "," + VARS_TO_STR18(b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s)
-+#define VARS_TO_STR20(a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t) VAR_TO_STR(a) + "," + VARS_TO_STR19(b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t)
+@@ -496,6 +496,9 @@ static std::string var_to_str(ggml_scale_mode mode) {
+ #define VARS_TO_STR18(a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r) VAR_TO_STR(a) + "," + VARS_TO_STR17(b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r)
+ #define VARS_TO_STR19(a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s) VAR_TO_STR(a) + "," + VARS_TO_STR18(b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s)
+ #define VARS_TO_STR20(a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t) VAR_TO_STR(a) + "," + VARS_TO_STR19(b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t)
++#define VARS_TO_STR21(a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u) VAR_TO_STR(a) + "," + VARS_TO_STR20(b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u)
++#define VARS_TO_STR22(a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v) VAR_TO_STR(a) + "," + VARS_TO_STR21(b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v)
++#define VARS_TO_STR23(a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w) VAR_TO_STR(a) + "," + VARS_TO_STR22(b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w)
  
  // accept FLT_MAX as infinity
  static bool isinf_or_max(float f) {
-@@ -9154,8 +9157,12 @@ struct test_flash_attn_ext : public test_case {
-     const bool v_is_view_of_k;
-     const int64_t n_kv_max;
+@@ -11227,8 +11230,12 @@ struct test_flash_attn_ext : public test_case {
+     const int64_t mask_heads;
+     const bool mask_padded;
  
 +    const bool bias; // indexed relative-position bias (0140): table[head, indices[key, query], query]
 +    const int64_t n_bins; // table->ne[1]; 0 when bias is off
 +    const bool sinks_zeros; // fill the sinks with zeros, as the model with a folded-in sink logit does
 +
      std::string vars() override {
--        return VARS_TO_STR17(hsk, hsv, nh, nr23, kv, nb, mask, sinks, max_bias, logit_softcap, prec, type_K, type_V, permute, kv_view, v_is_view_of_k, n_kv_max);
-+        return VARS_TO_STR20(hsk, hsv, nh, nr23, kv, nb, mask, sinks, max_bias, logit_softcap, prec, type_K, type_V, permute, kv_view, v_is_view_of_k, n_kv_max, bias, n_bins, sinks_zeros);
+-        return VARS_TO_STR20(hsk, hsv, nh, nr23, kv, nb, mask, sinks, max_bias, logit_softcap, prec, type_K, type_V, permute, kv_view, v_is_view_of_k, n_kv_max, q_head_padding, mask_heads, mask_padded);
++        return VARS_TO_STR23(hsk, hsv, nh, nr23, kv, nb, mask, sinks, max_bias, logit_softcap, prec, type_K, type_V, permute, kv_view, v_is_view_of_k, n_kv_max, q_head_padding, mask_heads, mask_padded, bias, n_bins, sinks_zeros);
      }
  
      double max_nmse_err() override {
-@@ -9172,9 +9179,11 @@ struct test_flash_attn_ext : public test_case {
+@@ -11245,9 +11252,11 @@ struct test_flash_attn_ext : public test_case {
      test_flash_attn_ext(int64_t hsk = 128, int64_t hsv = 128, int64_t nh = 32, std::array<int64_t, 2> nr23 = {1, 1}, int64_t kv = 96, int64_t nb = 8,
                          bool mask = true, bool sinks = false, float max_bias = 0.0f, float logit_softcap = 0.0f, ggml_prec prec = GGML_PREC_F32,
                          ggml_type type_K = GGML_TYPE_F16, ggml_type type_V = GGML_TYPE_F16, std::array<int32_t, 4> permute = {0, 1, 2, 3},
--                        bool kv_view = true, bool v_is_view_of_k = false, int64_t n_kv_max = 0)
-+                        bool kv_view = true, bool v_is_view_of_k = false, int64_t n_kv_max = 0,
+-                        bool kv_view = true, bool v_is_view_of_k = false, int64_t n_kv_max = 0, int64_t q_head_padding = 0, int64_t mask_heads = 1, bool mask_padded = false)
++                        bool kv_view = true, bool v_is_view_of_k = false, int64_t n_kv_max = 0, int64_t q_head_padding = 0, int64_t mask_heads = 1, bool mask_padded = false,
 +                        bool bias = false, int64_t n_bins = 0, bool sinks_zeros = false)
          : hsk(hsk), hsv(hsv), nh(nh), nr23(nr23), kv(kv), nb(nb), mask(mask), sinks(sinks), max_bias(max_bias), logit_softcap(logit_softcap), prec(prec),
--          type_K(type_K), type_V(type_V), permute(permute), kv_view(kv_view), v_is_view_of_k(v_is_view_of_k), n_kv_max(n_kv_max) {}
-+          type_K(type_K), type_V(type_V), permute(permute), kv_view(kv_view), v_is_view_of_k(v_is_view_of_k), n_kv_max(n_kv_max),
+-          type_K(type_K), type_V(type_V), permute(permute), kv_view(kv_view), v_is_view_of_k(v_is_view_of_k), n_kv_max(n_kv_max), q_head_padding(q_head_padding), mask_heads(mask_heads), mask_padded(mask_padded) {}
++          type_K(type_K), type_V(type_V), permute(permute), kv_view(kv_view), v_is_view_of_k(v_is_view_of_k), n_kv_max(n_kv_max), q_head_padding(q_head_padding), mask_heads(mask_heads), mask_padded(mask_padded),
 +          bias(bias), n_bins(n_bins), sinks_zeros(sinks_zeros) {}
  
      ggml_tensor * build_graph(ggml_context * ctx) override {
          const int64_t hsk_padded = GGML_PAD(hsk, ggml_blck_size(type_K));
-@@ -9232,9 +9241,20 @@ struct test_flash_attn_ext : public test_case {
+@@ -11309,9 +11318,20 @@ struct test_flash_attn_ext : public test_case {
              ggml_set_name(s, "s");
          }
  
@@ -66,13 +70,13 @@
 +        }
 +
          ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf(hsk), max_bias, logit_softcap);
-         ggml_flash_attn_ext_add_sinks(out, s);
+         ggml_flash_attn_ext_set_sinks(out, s);
          ggml_flash_attn_ext_set_n_kv_max(out, n_kv_max);
 +        ggml_flash_attn_ext_add_indexed_bias(out, bt, bi);
          ggml_prec_set_acc(out, prec);
          ggml_set_name(out, "out");
  
-@@ -9244,8 +9264,26 @@ struct test_flash_attn_ext : public test_case {
+@@ -11321,8 +11341,26 @@ struct test_flash_attn_ext : public test_case {
      void initialize_tensors(ggml_context * ctx) override {
          for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
              if (strcmp(t->name, "s") == 0) {
@@ -99,30 +103,35 @@
 +                }
 +                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int32_t));
              } else if (strcmp(t->name, "m") == 0) {
-                 if (n_kv_max > 0) {
-                     init_tensor_kq_mask_sparse(t, n_kv_max);
-@@ -13375,6 +13413,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
-                                                         GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+                 if (mask_heads > 1) {
+                     std::vector<ggml_fp16_t> data(ggml_nelements(t));
+@@ -17117,6 +17155,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         }
      }
  
 +    // 0140's indexed bias at Inkling 2 Mini's shape: head 128, 24 query heads over 8 K/V heads,
 +    // 1025 bins (a 1024-token window plus the pad bin), a zero sink beside the random ones
++    // (the bias, n_bins and sinks_zeros arguments follow this struct's q_head_padding, mask_heads and
++    //  mask_padded, which upstream added before them - the 0, 1, false below are those defaults)
 +    for (int kv : {1024, 1025, 1088}) {
 +        for (int nb : {1, 4, 8}) {
-+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, kv, nb, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, true, 1025));
++            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, kv, nb, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 0, 1, false, true, 1025));
 +        }
-+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, kv, 1, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, true, 1025, true));
++        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, kv, 1, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 0, 1, false, true, 1025, true));
 +    }
 +    for (auto [tk, tv] : std::vector<std::pair<ggml_type, ggml_type>> {{GGML_TYPE_Q8_0, GGML_TYPE_Q8_0}, {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}, {GGML_TYPE_Q4_0, GGML_TYPE_Q4_0}}) {
-+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, 1025, 4, true, true, 0, 0, GGML_PREC_F32, tk, tv, {0, 1, 2, 3}, true, false, 0, true, 1025));
++        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, 1025, 4, true, true, 0, 0, GGML_PREC_F32, tk, tv, {0, 1, 2, 3}, true, false, 0, 0, 1, false, true, 1025));
 +    }
 +    // prefill, and the flattened queries of 8 streams
-+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, 1025, 512, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, true, 1025));
-+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 24, {1, 8}, 1024, 2, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, true, 1025));
++    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, 1025, 512, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 0, 1, false, true, 1025));
++    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 24, {1, 8}, 1024, 2, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 0, 1, false, true, 1025));
 +
      test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1},   512, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
      test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1},  4096,  64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
      test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1},  4096,  16, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+diff --git a/tests/test-flash-attn-indexed-bias.cpp b/tests/test-flash-attn-indexed-bias.cpp
+new file mode 100644
+index 000000000..675e08302
 --- /dev/null
 +++ b/tests/test-flash-attn-indexed-bias.cpp
 @@ -0,0 +1,311 @@

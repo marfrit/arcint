@@ -1,16 +1,18 @@
+0293: diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index ddf8d28..cac6c7b 100644
+index cfcf5dbad..34edf4ee6 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
-@@ -621,6 +621,7 @@ extern "C" {
+@@ -451,6 +451,7 @@ extern "C" {
  
          GGML_OP_GATED_DELTA_NET_REPLAY,
          GGML_OP_LOOP_CONTROL,   // 0221: appended, so every earlier op keeps its id
 +        GGML_OP_DYN_CONV,       // 0293: appended after LOOP_CONTROL, so every earlier op keeps its id
  
-         GGML_OP_COUNT,
-     };
-@@ -1878,12 +1879,14 @@ extern "C" {
+         GGML_OP_SLEEP,
+ 
+@@ -1704,12 +1705,14 @@ extern "C" {
      // per-switch function the canonical text of ggml_inkling_switch_env, so the four cannot
      // disagree on what a text means and an unknown text is exactly the unset case (the same NULL).
      // 0282: GGML_OPENCL_FUSE_CONV_ADD (the conv + add fusion and its tail) reads the same rule.
@@ -25,7 +27,7 @@ index ddf8d28..cac6c7b 100644
          GGML_INKLING_SWITCH_COUNT
      };
      // the variable's name, e.g. "GGML_OPENCL_DEPTH_MIX"
-@@ -1980,6 +1983,39 @@ extern "C" {
+@@ -1806,6 +1809,39 @@ extern "C" {
      // pointer) when it serves GGML_OP_LOOP_CONTROL; the model emits the op only on such a layer
      #define GGML_LOOP_CONTROL_CAPABILITY_PROC "ggml_backend_loop_control"
  
@@ -66,10 +68,10 @@ index ddf8d28..cac6c7b 100644
      // work-group, rank 64, at most 64 rows a work-group, phase A row tiles of 16 (a tail of 8)
      #define GGML_LOOP_CONTROL_NSG      32
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index 1731c3e..717c6f6 100644
+index a4805498a..11a39d689 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
-@@ -1957,6 +1957,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
+@@ -2102,6 +2102,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
              {
                  ggml_compute_forward_loop_control(params, tensor);
              } break;
@@ -80,7 +82,7 @@ index 1731c3e..717c6f6 100644
          case GGML_OP_CONV_TRANSPOSE_1D:
              {
                  ggml_compute_forward_conv_transpose_1d(params, tensor);
-@@ -2437,6 +2441,10 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+@@ -2588,6 +2592,10 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
              {
                  n_tasks = MIN(n_threads, (int) node->ne[1]);
              } break;
@@ -92,10 +94,10 @@ index 1731c3e..717c6f6 100644
              {
                  n_tasks = MIN(n_threads, ggml_nrows(node->src[0]));
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index 4d6c77c..9ae5104 100644
+index aca352184..1815c381e 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
-@@ -6694,6 +6694,18 @@ void ggml_compute_forward_loop_control(
+@@ -6762,6 +6762,18 @@ void ggml_compute_forward_loop_control(
      }
  }
  
@@ -115,10 +117,10 @@ index 4d6c77c..9ae5104 100644
  
  void ggml_compute_forward_rope_apply(const ggml_compute_params * params, ggml_tensor * dst) {
 diff --git a/ggml/src/ggml-cpu/ops.h b/ggml/src/ggml-cpu/ops.h
-index a1826ab..2b5b64c 100644
+index bb37eb7a9..b7aac286d 100644
 --- a/ggml/src/ggml-cpu/ops.h
 +++ b/ggml/src/ggml-cpu/ops.h
-@@ -67,6 +67,7 @@ void ggml_compute_forward_clamp(const struct ggml_compute_params * params, struc
+@@ -66,6 +66,7 @@ void ggml_compute_forward_clamp(const struct ggml_compute_params * params, struc
  void ggml_compute_forward_norm_clip(const struct ggml_compute_params * params, struct ggml_tensor * dst);
  void ggml_compute_forward_depth_mix(const struct ggml_compute_params * params, struct ggml_tensor * dst);
  void ggml_compute_forward_loop_control(const struct ggml_compute_params * params, struct ggml_tensor * dst);
@@ -127,14 +129,18 @@ index a1826ab..2b5b64c 100644
  void ggml_compute_forward_im2col(const struct ggml_compute_params * params, struct ggml_tensor * dst);
  void ggml_compute_forward_im2col_back_f32(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 7e42642..7a30472 100644
+index e1d10a132..86a5e9e6b 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
-@@ -1115,9 +1115,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
-     "ROPE_APPLY",
+@@ -1120,13 +1120,14 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+ 
      "GATED_DELTA_NET_REPLAY",
      "LOOP_CONTROL",
 +    "DYN_CONV",
+ 
+     "SLEEP",
+ 
+     "SIGMOID_BACK",
  };
  
 -static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
@@ -142,11 +148,15 @@ index 7e42642..7a30472 100644
  
  static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
      "none",
-@@ -1235,9 +1236,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
-     "rope_apply(x,pe)",
+@@ -1243,13 +1244,14 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+ 
      "gated_delta_net_replay(q, k, v, g, beta, s, rec, ctrl)",
      "loop_control(cur, msg, down, gain, forget)",
 +    "dyn_conv(x, w, dyn)",
+ 
+     "sleep(x)",
+ 
+     "sigmoid_back(x)",
  };
  
 -static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
@@ -154,7 +164,7 @@ index 7e42642..7a30472 100644
  
  static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
  
-@@ -4279,7 +4281,7 @@ const char * ggml_depth_mix_refuse(const struct ggml_tensor * blocks, const stru
+@@ -4317,7 +4319,7 @@ const char * ggml_depth_mix_refuse(const struct ggml_tensor * blocks, const stru
  const char * ggml_inkling_switch_name(enum ggml_inkling_switch sw) {
      static const char * const names[GGML_INKLING_SWITCH_COUNT] = {
          "GGML_OPENCL_DEPTH_MIX", "GGML_OPENCL_LOOP_CONTROL", "GGML_OPENCL_FA_PORT", "GGML_OPENCL_FA_PORT_SPLIT",
@@ -163,7 +173,7 @@ index 7e42642..7a30472 100644
      };
      return names[sw];
  }
-@@ -4326,8 +4328,9 @@ static const char * const ggml_inkling_switch_values[GGML_INKLING_SWITCH_COUNT]
+@@ -4364,8 +4366,9 @@ static const char * const ggml_inkling_switch_values[GGML_INKLING_SWITCH_COUNT]
      "1, on, true, yes, 0, off, false, no",
      "1, on, true, yes, 0, off, false, no",
      "1, on, true, yes, 0, off, false, no, tail",
@@ -174,7 +184,7 @@ index 7e42642..7a30472 100644
  
  // text equals word (a lower-case word); with fold, an ASCII upper-case letter of text counts as its lower case
  static bool ggml_inkling_switch_word_eq(const char * text, const char * word, bool fold) {
-@@ -4726,6 +4729,51 @@ struct ggml_tensor * ggml_loop_control(
+@@ -4764,6 +4767,51 @@ struct ggml_tensor * ggml_loop_control(
      return result;
  }
  
@@ -227,10 +237,10 @@ index 7e42642..7a30472 100644
      struct ggml_context * ctx,
      struct ggml_tensor  * a,
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 4ed8852..d489a54 100644
+index 44274918f..0fb0d480d 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -517,6 +517,15 @@ llama_build_and_test(test-ggml-ftrace.cpp LINK ggml)
+@@ -589,6 +589,15 @@ llama_build_and_test(test-ggml-ftrace.cpp LINK ggml)
  llama_build_and_test(test-opencl-fusions.cpp LINK ggml)
  target_include_directories(test-opencl-fusions PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl)
  
@@ -247,10 +257,10 @@ index 4ed8852..d489a54 100644
  if (TARGET gguf-model-data)
      target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 222bc3a..baac8ea 100644
+index dbf7d5d4b..12cc24968 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -5287,6 +5287,138 @@ struct test_conv_tail_twin : public test_case {
+@@ -6370,6 +6370,138 @@ struct test_conv_tail_twin : public test_case {
      }
  };
  
@@ -387,9 +397,9 @@ index 222bc3a..baac8ea 100644
 +};
 +
  // GGML_OP_SSM_SCAN
- struct test_ssm_scan : public test_case {
-     const ggml_type type;
-@@ -13795,6 +13927,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+ // xbc_graph: x, B and C are views of one tensor with rows [xbc_off | x | B | C | pad], as in the Mamba-2 graph.
+ // off: s, dt, A and ids start off elements into their tensors.
+@@ -16901,6 +17033,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_conv_tail_twin(3, 100, 7, 1, 5, false));
      test_cases.emplace_back(new test_conv_tail_twin(4, 2304, 64, 2, 5, false));
  
@@ -404,9 +414,9 @@ index 222bc3a..baac8ea 100644
 +    test_cases.emplace_back(new test_dyn_conv_twin(256, 2, 64, 1));
 +
      test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 16, 1, 1024, 1, 32, 4)); // Mamba-1
-     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 96, 64, 128, 8, 1, 1)); // Nemotron-3-Puzzle decode (scan path, unused warp in last block)
-     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 96, 64, 16, 8, 300, 2, false, /*K=*/1, /*weak_decay=*/true)); // d_state=96 SSD multi-chunk (partial 2nd chunk, 2 seqs)
-@@ -16254,6 +16396,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 64, 64, 112, 2, 32, 4)); // Zamba2 (real hparams: d_inner=7168, dt_rank=112, n_group=2 -> head_dim=7168/112=64)
+     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 64, 64, 112, 2, 1, 1)); // Zamba2 decode (single-token, matches real per-token decode workload)
+@@ -20236,6 +20378,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
      test_cases.emplace_back(new test_conv_tail_twin(4, 2304, 1024, 1, 5, false));
      test_cases.emplace_back(new test_conv_tail_twin(4, 1024, 1024, 1, 4, false));
  
@@ -419,10 +429,10 @@ index 222bc3a..baac8ea 100644
      for (int64_t kv : {4096, 16384}) {
 diff --git a/tests/test-dyn-conv.cpp b/tests/test-dyn-conv.cpp
 new file mode 100644
-index 0000000..110d108
+index 000000000..5bf935d1f
 --- /dev/null
 +++ b/tests/test-dyn-conv.cpp
-@@ -0,0 +1,423 @@
+@@ -0,0 +1,426 @@
 +// 0293 (tests, red first): Inkling 2 Mini's dynamic-tap convolution as one op, GGML_OP_DYN_CONV, device-free.
 +//
 +// The K and V convolutions of the eight full-attention layers carry input-dependent taps (src/models/inkling2.cpp,
@@ -791,9 +801,12 @@ index 0000000..110d108
 +        char what[256];
 +        std::snprintf(what, sizeof what,
 +                      "T3-P P1: GGML_OP_DYN_CONV %d, GGML_OP_LOOP_CONTROL %d, GGML_OP_COUNT %d: expected the op "
-+                      "appended after LOOP_CONTROL and last", (int) GGML_OP_DYN_CONV, (int) GGML_OP_LOOP_CONTROL,
-+                      (int) GGML_OP_COUNT);
-+        CHECK(GGML_OP_DYN_CONV == GGML_OP_LOOP_CONTROL + 1 && GGML_OP_COUNT == GGML_OP_DYN_CONV + 1, what);
++                      "appended after LOOP_CONTROL, only upstream's SLEEP and SIGMOID_BACK after it",
++                      (int) GGML_OP_DYN_CONV, (int) GGML_OP_LOOP_CONTROL, (int) GGML_OP_COUNT);
++        // 74e7f44: upstream's GGML_OP_SLEEP and GGML_OP_SIGMOID_BACK stay the last two ops (the series appends before
++        // them), so the op is the last of the series' ops, not of the enum
++        CHECK(GGML_OP_DYN_CONV == GGML_OP_LOOP_CONTROL + 1 && GGML_OP_SLEEP == GGML_OP_DYN_CONV + 1 &&
++              GGML_OP_SIGMOID_BACK == GGML_OP_SLEEP + 1 && GGML_OP_COUNT == GGML_OP_SIGMOID_BACK + 1, what);
 +    }
 +    {
 +        const char * n = ggml_op_name(GGML_OP_DYN_CONV);
@@ -847,11 +860,11 @@ index 0000000..110d108
 +    return g_bad != 0;
 +}
 diff --git a/tests/test-llama-archs.cpp b/tests/test-llama-archs.cpp
-index 849cfe8..f9073b2 100644
+index bd175aabc..254966d35 100644
 --- a/tests/test-llama-archs.cpp
 +++ b/tests/test-llama-archs.cpp
-@@ -102,6 +102,8 @@ static void usage(char ** argv) {
-     LOG("  --rs-cell <n_rs> <n>     The same for one n_rs_seq and one batch size\n");
+@@ -192,6 +192,8 @@ static void usage(char ** argv) {
+     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
      LOG("  --switch-cell            The four Inkling switches as the product's reader sites read them: the reserved\n");
      LOG("                           graph's nodes and the model's own lines at 1, 2, 9 and 16 rows, on the CPU\n");
 +    LOG("  --dyn-conv-cell          GGML_OPENCL_DYN_CONV as the model's reader site reads it: the reserved graph's\n");
@@ -859,7 +872,7 @@ index 849cfe8..f9073b2 100644
      LOG("  -h, --help               Show this help message\n\n");
      LOG("Examples:\n");
      LOG("  %s\n", argv[0]);
-@@ -1277,6 +1279,96 @@ static int test_switch_cell(const size_t seed, const float stdev) {
+@@ -1593,6 +1595,96 @@ static int test_switch_cell(const size_t seed, const float stdev) {
      return 0;
  }
  
@@ -956,24 +969,24 @@ index 849cfe8..f9073b2 100644
  static int test_backends(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity, const char * target_backend) {
      struct user_data_t {
          struct {
-@@ -1572,6 +1664,7 @@ int main(int argc, char ** argv) {
-     uint32_t rs_cell_rs    = 0;
-     uint32_t rs_cell_batch = 0;
-     bool     switch_cell   = false;
-+    bool     dyn_conv_cell = false;
+@@ -2241,6 +2333,7 @@ int main(int argc, char ** argv) {
+     const char * target_backend = nullptr;
+     bool kv_shift = false;
+     bool switch_cell = false;
++    bool dyn_conv_cell = false;
  
      int verbosity = LOG_LEVEL_ERROR;
  
-@@ -1628,6 +1721,8 @@ int main(int argc, char ** argv) {
-             }
+@@ -2322,6 +2415,8 @@ int main(int argc, char ** argv) {
+             kv_shift = true;
          } else if (strcmp(argv[i], "--switch-cell") == 0) {
              switch_cell = true;
 +        } else if (strcmp(argv[i], "--dyn-conv-cell") == 0) {
 +            dyn_conv_cell = true;
-         } else if (strcmp(argv[i], "--rs-rollback") == 0) {
-             rs_rollback = true;
-         } else if (strcmp(argv[i], "--rs-cell") == 0) {
-@@ -1679,6 +1774,17 @@ int main(int argc, char ** argv) {
+         } else {
+             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
+             usage(argv);
+@@ -2351,6 +2446,17 @@ int main(int argc, char ** argv) {
              }, nullptr);
              return test_switch_cell(seed, stdev);
          }
@@ -988,6 +1001,6 @@ index 849cfe8..f9073b2 100644
 +            }, nullptr);
 +            return test_dyn_conv_cell(seed, stdev, target_backend);
 +        }
-         if (rs_rollback) {
-             static int rs_verbosity;
-             rs_verbosity = verbosity;
+         if (kv_shift) {
+             return test_kv_shift(arch_filter, seed, stdev, verbosity);
+         }

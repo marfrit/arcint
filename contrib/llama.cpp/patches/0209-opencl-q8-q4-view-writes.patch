@@ -1,8 +1,10 @@
+0209: diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 7b04b86..f16401c 100644
+index d8aa2d193..8bd92869c 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -15133,6 +15133,25 @@ static void ggml_cl_f16_copy_build(ggml_backend_opencl_context * backend_ctx, gg
+@@ -19214,6 +19214,25 @@ static void ggml_cl_f16_copy_build(ggml_backend_opencl_context * backend_ctx, gg
      ctx->f16_copies.push_back(std::move(c));
  }
  
@@ -28,10 +30,10 @@ index 7b04b86..f16401c 100644
  static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
      if (((ggml_backend_opencl_buffer_context *) buffer->context)->usm) {
          ggml_cl_usm_set_tensor((ggml_backend_opencl_buffer_context *) buffer->context, tensor, data, offset, size);
-@@ -15159,20 +15178,26 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+@@ -19945,20 +19964,26 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+         return;
      }
  
- #ifdef GGML_OPENCL_SOA_Q
 -    // 0123zzzzz2: a partial write of a q8_0 / q4_0 tensor that is not a weight, not a view and never split
 -    // takes a plain copy. The KV stream moves single pages into its pool and ring slots, which the attention
 -    // reads as blocks; the SoA split below converts a whole tensor (it writes ggml_nbytes from `data` at
@@ -63,53 +65,29 @@ index 7b04b86..f16401c 100644
                                            size, data, 0, NULL, NULL));
          }
          return;
-@@ -15264,6 +15289,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
-     if (tensor->type == GGML_TYPE_Q4_0) {
-         // Views can't SoA-ify here — parent owns the layout (see q8_0 guard).
-         if (tensor->view_src != nullptr || !ggml_is_contiguous(tensor)) {
-+            ggml_cl_warn_view_write_dropped(tensor, buffer);   // 0209: never silent
+@@ -20124,6 +20149,8 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+                     queue, extra_aos->data_device, CL_TRUE,
+                     extra_aos->offset + tensor->view_offs + offset,
+                     size, data, 0, NULL, NULL));
++            } else {
++                ggml_cl_warn_view_write_dropped(tensor, buffer);   // 0209: never silent
+             }
              return;
          }
-         // Tensors should have been preallocated, therefore they should
-@@ -16000,6 +16026,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
-     if (tensor->type == GGML_TYPE_Q8_0) {
-         // Views share the parent's buffer; parent owns SoA conversion.
-         if (tensor->view_src != nullptr || !ggml_is_contiguous(tensor)) {
-+            ggml_cl_warn_view_write_dropped(tensor, buffer);   // 0209: never silent
+@@ -20869,6 +20896,8 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+                     queue, extra_aos->data_device, CL_TRUE,
+                     extra_aos->offset + tensor->view_offs + offset,
+                     size, data, 0, NULL, NULL));
++            } else {
++                ggml_cl_warn_view_write_dropped(tensor, buffer);   // 0209: never silent
+             }
              return;
          }
- 
-@@ -16828,7 +16855,8 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
-         GGML_ASSERT(extra);
- 
-         cl_ulong n_elements = size / sizeof(ggml_fp16_t);
--        cl_ulong off_dst = (extra->offset + offset) / sizeof(ggml_fp16_t);
-+        // 0209: a view's bytes start at view_offs (the extra is its base's), as get_tensor reads them
-+        cl_ulong off_dst = (extra->offset + tensor->view_offs + offset) / sizeof(ggml_fp16_t);
- 
-         cl_int err;
-         cl_mem data_device = clCreateBuffer(context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
-@@ -16857,9 +16885,13 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
-     ggml_tensor_extra_cl * extra = (ggml_tensor_extra_cl *) tensor->extra;
-     GGML_ASSERT(extra);
- 
--    if (!ggml_cl_stage_write(backend_ctx, buffer, extra->data_device, extra->offset + offset, data, size)) {
-+    // 0209: a view's bytes start at view_offs (the extra is its base's, init_tensor), as get_tensor reads
-+    // them. Without it a write into a view at view_offs != 0 (a KV stream s > 0's view in
-+    // state_read_data) landed at the base's start.
-+    const size_t off_gen = extra->offset + tensor->view_offs + offset;
-+    if (!ggml_cl_stage_write(backend_ctx, buffer, extra->data_device, off_gen, data, size)) {
-         CL_CHECK(clEnqueueWriteBuffer(
--            queue, extra->data_device, CL_TRUE, extra->offset + offset,
-+            queue, extra->data_device, CL_TRUE, off_gen,
-             size, data, 0, NULL, NULL));
-     }
-     ggml_cl_f16_copy_build(backend_ctx, buffer, tensor, data, offset, size);   // 0110
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 956e4f7..1b4eb35 100644
+index 8f10465e2..fe1686cca 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -258,6 +258,13 @@ if (GGML_OPENCL AND NOT GGML_BACKEND_DL)
+@@ -261,6 +261,13 @@ if (GGML_OPENCL AND NOT GGML_BACKEND_DL)
      add_test(NAME test-opencl-image-limit COMMAND $<TARGET_FILE:test-opencl-image-limit> ${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp)
  endif()
  
@@ -122,10 +100,10 @@ index 956e4f7..1b4eb35 100644
 +
  if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
      # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
-     llama_build_and_test(test-unicode.cpp LINK llama)
+     llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama)
 diff --git a/tests/test-opencl-kv-view-write.cpp b/tests/test-opencl-kv-view-write.cpp
 new file mode 100644
-index 0000000..24acbc2
+index 000000000..24acbc266
 --- /dev/null
 +++ b/tests/test-opencl-kv-view-write.cpp
 @@ -0,0 +1,249 @@

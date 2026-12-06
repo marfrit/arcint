@@ -1,8 +1,10 @@
+0198: diff --git a/ggml/src/ggml-opencl/CMakeLists.txt b/ggml/src/ggml-opencl/CMakeLists.txt
+
 diff --git a/ggml/src/ggml-opencl/CMakeLists.txt b/ggml/src/ggml-opencl/CMakeLists.txt
-index a1c914b..63a481f 100644
+index 8c48c2f28..0659c1c61 100644
 --- a/ggml/src/ggml-opencl/CMakeLists.txt
 +++ b/ggml/src/ggml-opencl/CMakeLists.txt
-@@ -272,6 +272,7 @@ set(GGML_OPENCL_KERNELS
+@@ -442,6 +442,7 @@ set(GGML_OPENCL_KERNELS
      gated_delta_net_intel
      flash_attn_dpas
      flash_attn_dpas2
@@ -12,7 +14,7 @@ index a1c914b..63a481f 100644
      sum_rows
 diff --git a/ggml/src/ggml-opencl/fa_port_gate.h b/ggml/src/ggml-opencl/fa_port_gate.h
 new file mode 100644
-index 0000000..4fc068b
+index 000000000..4fc068b0b
 --- /dev/null
 +++ b/ggml/src/ggml-opencl/fa_port_gate.h
 @@ -0,0 +1,237 @@
@@ -254,7 +256,7 @@ index 0000000..4fc068b
 +#endif
 +#endif
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index df2ec85..239983e 100644
+index a102bf8d5..d93264f5b 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
 @@ -8,6 +8,7 @@
@@ -265,15 +267,15 @@ index df2ec85..239983e 100644
  #include "ggml-opencl-planes.h"   // 0022 / 0116: the planar layout, device-free
  #include "ggml-backend.h"
  #include "ggml-impl.h"
-@@ -723,6 +724,7 @@ struct ggml_cl_kq_act {
+@@ -738,6 +739,7 @@ struct ggml_cl_kq_act {
  static std::mutex g_cl_downgrade_mu;
  static std::map<std::string, uint64_t> g_cl_downgrades;
  
 +static void ggml_cl_bounds(const char * arm, const char * which, cl_mem buf, size_t upto);   // 0198: defined below, used by the port arm
  static void ggml_cl_downgrade(const char * fmt, ...) GGML_ATTRIBUTE_FORMAT(1, 2);
+ static void ggml_cl_downgrade_few_gemm(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * src0, int ncols);
  static void ggml_cl_downgrade(const char * fmt, ...) {
-     char buf[256];
-@@ -1499,6 +1501,12 @@ struct ggml_backend_opencl_context {
+@@ -1686,6 +1688,12 @@ struct ggml_backend_opencl_context {
      // flash_attn_dpas2.cl (Xe2): K/V by 2D block reads, Q as f16 re-read a tile
      cl_kernel kernel_fa_dpas2_dk[3] = {}, kernel_fa_dpas2_carry_dk[3] = {}, kernel_fa_q_to_f16_dk[3] = {};
      cl_kernel kernel_fa_mask_cls = nullptr;       // the mask by 8 x 32 blocks (flash_attn_dpas2.cl)
@@ -286,7 +288,7 @@ index df2ec85..239983e 100644
      int       fa_dpas2_bq = 0, fa_dpas2_nthr = 0;
      // 0106: the build options of the head-256 prompt kernels, so that the
      // head-512 builds made on first use match them (sub-group, sub-groups a
-@@ -13094,6 +13102,160 @@ static bool ggml_opencl_fa512_intel_supported(ggml_backend_opencl_context * back
+@@ -16760,6 +16768,160 @@ static bool ggml_opencl_fa512_intel_supported(ggml_backend_opencl_context * back
      return true;
  }
  
@@ -447,7 +449,7 @@ index df2ec85..239983e 100644
  static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
      ggml_backend_opencl_device_context * dev_ctx     = (ggml_backend_opencl_device_context *)dev->context;
      ggml_backend_opencl_context *        backend_ctx = dev_ctx->backend_ctx;
-@@ -13641,6 +13803,26 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+@@ -17409,6 +17571,26 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
              // 0143: an indexed bias (table and bins at src 12/13) runs on the intel
              // split decode kernels, compiled on demand with -DFA_BIAS_TABLE=<n_bins>;
              // the prompt kernels have no bias yet, so those shapes go to ggml
@@ -474,7 +476,7 @@ index df2ec85..239983e 100644
              if (ggml_flash_attn_ext_has_indexed_bias(op)) {
                  const ggml_tensor * q = op->src[0], * k = op->src[1], * v = op->src[2];
                  const ggml_tensor * mask = op->src[3];
-@@ -18778,6 +18960,12 @@ static void ggml_backend_opencl_reserve_gather(ggml_backend_dev_t dev, size_t q,
+@@ -24299,6 +24481,12 @@ static void ggml_backend_opencl_reserve_gather(ggml_backend_dev_t dev, size_t q,
  }
  
  static void * ggml_backend_opencl_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
@@ -487,7 +489,7 @@ index df2ec85..239983e 100644
      if (strcmp(name, "ggml_backend_opencl_topk_moe_sigmoid_fused_count") == 0) {
          return (void *) ggml_backend_opencl_topk_moe_sigmoid_fused_count;
      }
-@@ -26014,6 +26202,194 @@ static void ggml_cl_fa_kv_stream_pages(ggml_backend_opencl_context * backend_ctx
+@@ -32238,6 +32426,194 @@ static void ggml_cl_fa_kv_stream_pages(ggml_backend_opencl_context * backend_ctx
      // the clReleaseMemObject -38 abort of window 280 (the 2-layer case's SoA host store)
  }
  
@@ -682,7 +684,7 @@ index df2ec85..239983e 100644
  static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst) {
      const ggml_tensor * v = dst->src[2];
      const ggml_tensor * mask = dst->src[3];
-@@ -26033,6 +26409,13 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -32257,6 +32633,13 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
  
      ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
  
@@ -696,7 +698,7 @@ index df2ec85..239983e 100644
      // 0123zzzzz3: this layer's streamed pages into its ring slot, before anything reads it
  
      const int n_q = q->ne[1];
-@@ -26277,6 +26660,12 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -32516,6 +32899,12 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
      {
          static const char * rb_env = getenv("GGML_OPENCL_FA_ROW_BLOCKS");
          static const bool   rb_on  = rb_env == nullptr || atoi(rb_env) != 0;
@@ -709,7 +711,7 @@ index df2ec85..239983e 100644
          if (rb_on && kv_pages == nullptr && !gqa_wide && backend_ctx->gpu_family == INTEL && n_q > 8 && n_q <= 64 && n_batch == 1 &&
              q->type == GGML_TYPE_F32 && mask != nullptr && mask->ne[2] == 1) {
              for (int r0 = 0; r0 < n_q; r0 += 8) {
-@@ -26482,6 +26871,7 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -32721,6 +33110,7 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
          max_bias == 0.0f && logit_softcap == 0.0f &&
          q->nb[0] == sizeof(float) && k->nb[0] == ggml_type_size(k->type) && v->nb[0] == ggml_type_size(v->type) &&
          (mask == nullptr || (mask->type == GGML_TYPE_F16 && mask->ne[0] >= n_kv && mask->ne[1] >= n_q));
@@ -719,7 +721,7 @@ index df2ec85..239983e 100644
                            kd_sel == nullptr && !fa_v2_512 ? "no-dpas-kernel" : "shape");
 diff --git a/ggml/src/ggml-opencl/kernels/flash_attn_port.cl b/ggml/src/ggml-opencl/kernels/flash_attn_port.cl
 new file mode 100644
-index 0000000..66c415e
+index 000000000..66c415e12
 --- /dev/null
 +++ b/ggml/src/ggml-opencl/kernels/flash_attn_port.cl
 @@ -0,0 +1,366 @@
@@ -1089,3 +1091,82 @@ index 0000000..66c415e
 +        }
 +    }
 +}
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 2371d1b86..b2b4c5e5e 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1373,14 +1373,6 @@ void llm_graph_input_attn_cross::set_input(const llama_ubatch * ubatch) {
+     } else {
+         fill_mask((float *) cross_attn_mask.raw->data);
+     }
+-
+-    // 0194: the port arm's positions and linearity flags, from the same pair walk
+-    if (self_pos_k != nullptr && self_pos_k->buffer) {
+-        attn_ctx->get_base()->set_input_port_pos(self_pos_k, self_pos_q, self_cflag, self_rflag, ubatch);
+-    }
+-    if (self_pos_k_swa != nullptr && self_pos_k_swa->buffer) {
+-        attn_ctx->get_swa()->set_input_port_pos(self_pos_k_swa, self_pos_q_swa, self_cflag_swa, self_rflag_swa, ubatch);
+-    }
+ }
+ 
+ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
+@@ -1434,16 +1426,6 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
+     res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
+     res &= rs_can_reuse_rpl(inp_rs.get(), mctx->get_recr(), params.ubatch);
+ 
+-    // 0194: the port's position and flag tensors follow the same shapes
+-    if (self_pos_k != nullptr) {
+-        res &= self_pos_k->ne[0] == attn_ctx->get_base()->get_n_kv();
+-        res &= self_pos_q->ne[0] == params.ubatch.n_tokens;
+-        res &= self_cflag->ne[0] == (attn_ctx->get_base()->get_n_kv() + 15) / 16;
+-        res &= self_rflag->ne[0] == (params.ubatch.n_tokens + 7) / 8;
+-        res &= self_pos_k_swa->ne[0] == attn_ctx->get_swa()->get_n_kv();
+-        res &= self_pos_q_swa->ne[0] == params.ubatch.n_tokens;
+-    }
+-
+     return res;
+ }
+ 
+@@ -1614,6 +1596,14 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
+         attn_ctx->get_swa()->set_input_relative_pos(self_rel_pos_swa, ubatch, extent_swa);
+     }
+ 
++    // 0194: the port arm's positions and linearity flags, from the same pair walk
++    if (self_pos_k != nullptr && self_pos_k->buffer) {
++        attn_ctx->get_base()->set_input_port_pos(self_pos_k, self_pos_q, self_cflag, self_rflag, ubatch);
++    }
++    if (self_pos_k_swa != nullptr && self_pos_k_swa->buffer) {
++        attn_ctx->get_swa()->set_input_port_pos(self_pos_k_swa, self_pos_q_swa, self_cflag_swa, self_rflag_swa, ubatch);
++    }
++
+     const int64_t n_rs = mctx->get_recr()->get_n_rs();
+ 
+     if (inp_rs->s_copy) {
+@@ -1668,6 +1658,16 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
+     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+     res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
+ 
++    // 0194: the port's position and flag tensors follow the same shapes
++    if (self_pos_k != nullptr) {
++        res &= self_pos_k->ne[0] == attn_ctx->get_base()->get_n_kv();
++        res &= self_pos_q->ne[0] == params.ubatch.n_tokens;
++        res &= self_cflag->ne[0] == (attn_ctx->get_base()->get_n_kv() + 15) / 16;
++        res &= self_rflag->ne[0] == (params.ubatch.n_tokens + 7) / 8;
++        res &= self_pos_k_swa->ne[0] == attn_ctx->get_swa()->get_n_kv();
++        res &= self_pos_q_swa->ne[0] == params.ubatch.n_tokens;
++    }
++
+     return res;
+ }
+ 
+@@ -3530,8 +3530,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
+                 // only if that backend accepts this op; no scheduler backend for the layer's
+                 // device (the op would run on the CPU fallback) drops them too
+                 GGML_ASSERT(fa_port_next.table_today != nullptr);
+-                if (!fa_port_settle(cur, backend, backend_is_layers ? 1 : 0, fa_port_next.table_today, bias_indices)) {
+-                    bias_table = fa_port_next.table_today;
++                if (!fa_port_settle(cur, backend, backend_is_layers ? 1 : 0, fa_port_next.table_today, bias_idxs)) {
++                    bias = fa_port_next.table_today;
+                     static std::atomic<int> said{0};
+                     if (said.load() < 6) {      // a line for the first few, the counter stops there
+                         said.fetch_add(1);

@@ -1,10 +1,10 @@
 0175: the depth mix's batched tiny-K arm, corrected and gated: rows against dst's ne0 (not its columns), the tensors' own strides, the K=16 wide-N GEMM on shapes the old selection declined with its slice sum only above one slice, and both arms off by default behind GGML_OPENCL_F32_SMALLK / GGML_OPENCL_F32_WIDE_N.
 
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index df35ce9..28c4f48 100644
+index 5e9d50980..d322da395 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -33814,18 +33814,24 @@ static int ggml_cl_flat_cols(const ggml_tensor * src0, const ggml_tensor * src1,
+@@ -42974,18 +42974,24 @@ static int ggml_cl_flat_cols(const ggml_tensor * src0, const ggml_tensor * src1,
  // (2304 rows, K = a block count 1-6, one or three columns a token, a column a token as the
  // batch). The tiled GEMMs' BK is 16 and the GEMV's K is 64, so both decline it and the
  // generic matvec runs one work-group a (row block, column): the weight is an activation, so
@@ -36,7 +36,7 @@ index df35ce9..28c4f48 100644
          return false;
      }
      const int ne00 = (int) src0->ne[0], ne01 = (int) src0->ne[1];
-@@ -33843,9 +33849,20 @@ static bool ggml_cl_mul_mat_f32_smallk(ggml_backend_t backend, const ggml_tensor
+@@ -43003,9 +43009,20 @@ static bool ggml_cl_mul_mat_f32_smallk(ggml_backend_t backend, const ggml_tensor
      CL_CHECK(clSetKernelArg(k, 3, sizeof(cl_ulong), &offset1));
      CL_CHECK(clSetKernelArg(k, 4, sizeof(cl_mem),   &extrad->data_device));
      CL_CHECK(clSetKernelArg(k, 5, sizeof(cl_ulong), &offsetd));
@@ -57,7 +57,7 @@ index df35ce9..28c4f48 100644
      size_t gws[2] = { (size_t)CEIL_DIV(ne01, 64) * 64, (size_t)n_cols };
      size_t lws[2] = { 64, 1 };
      backend_ctx->enqueue_ndrange_kernel(k, 2, gws, lws, dst);
-@@ -33862,7 +33879,12 @@ static bool ggml_cl_mul_mat_f32_skinny(ggml_backend_t backend, const ggml_tensor
+@@ -43022,7 +43039,12 @@ static bool ggml_cl_mul_mat_f32_skinny(ggml_backend_t backend, const ggml_tensor
      // more columns the split-K kernel up to 256
      // a GEMM (more than 8 columns) has no row bound and takes a 2-D shared weight with a
      // batched src1; its K is the tiled kernel's BK multiples (16), not the GEMV's 64
@@ -71,7 +71,7 @@ index df35ce9..28c4f48 100644
      if (!on || backend_ctx->gpu_family != INTEL || backend_ctx->kernel_sum_slices_f32 == nullptr ||
          src0->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
          (ne11 <= 8 ? ne01 > 1024 : !gemm && ne01 > 256) || (ne00 % 64 != 0 && !gemm) ||
-@@ -33970,7 +33992,9 @@ static bool ggml_cl_mul_mat_f32_skinny(ggml_backend_t backend, const ggml_tensor
+@@ -43130,7 +43152,9 @@ static bool ggml_cl_mul_mat_f32_skinny(ggml_backend_t backend, const ggml_tensor
      }
      const int n_b  = b_batches > 1 ? b_batches : ks;
      const int bslc = b_batches > 1 ? ne00 * ne11 : kslice;
@@ -82,7 +82,7 @@ index df35ce9..28c4f48 100644
      cl_kernel k = backend_ctx->kernel_mul_mm_f32_f32_l4_lm;
      const int one = 1;
      cl_ulong zero = 0;
-@@ -33979,8 +34003,8 @@ static bool ggml_cl_mul_mat_f32_skinny(ggml_backend_t backend, const ggml_tensor
+@@ -43139,8 +43163,8 @@ static bool ggml_cl_mul_mat_f32_skinny(ggml_backend_t backend, const ggml_tensor
      CL_CHECK(clSetKernelArg(k,  1, sizeof(cl_ulong), &offset0));
      CL_CHECK(clSetKernelArg(k,  2, sizeof(cl_mem),   &extra1->data_device));
      CL_CHECK(clSetKernelArg(k,  3, sizeof(cl_ulong), &offset1));
@@ -93,7 +93,7 @@ index df35ce9..28c4f48 100644
      CL_CHECK(clSetKernelArg(k,  6, sizeof(int),      &kslice));   // ne00: K of one slice
      CL_CHECK(clSetKernelArg(k,  7, sizeof(int),      &ne01));
      CL_CHECK(clSetKernelArg(k,  8, sizeof(int),      &ks));       // ne02
-@@ -33997,6 +34021,9 @@ static bool ggml_cl_mul_mat_f32_skinny(ggml_backend_t backend, const ggml_tensor
+@@ -43157,6 +43181,9 @@ static bool ggml_cl_mul_mat_f32_skinny(ggml_backend_t backend, const ggml_tensor
      size_t gws[3] = { (size_t)CEIL_DIV(ne01, 64) * 128, (size_t)CEIL_DIV(ne11, 64), (size_t)ks * (size_t)b_batches };
      size_t lws[3] = { 128, 1, 1 };
      backend_ctx->enqueue_ndrange_kernel(k, 3, gws, lws, dst);
@@ -104,10 +104,10 @@ index df35ce9..28c4f48 100644
      cl_kernel kr = backend_ctx->kernel_sum_slices_f32;
      CL_CHECK(clSetKernelArg(kr, 0, sizeof(cl_mem),   &backend_ctx->prealloc_f32_splitk.buffer));
 diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_f32_f32.cl b/ggml/src/ggml-opencl/kernels/mul_mv_f32_f32.cl
-index f8fbfa6..7c27ef7 100644
+index 15bed7fd7..3ffd0c396 100644
 --- a/ggml/src/ggml-opencl/kernels/mul_mv_f32_f32.cl
 +++ b/ggml/src/ggml-opencl/kernels/mul_mv_f32_f32.cl
-@@ -119,24 +119,27 @@ kernel void kernel_mul_mat_f32_f32(
+@@ -119,26 +119,29 @@ kernel void kernel_mul_mat_f32_f32(
  
  // a batched F32 product of a tiny K over a wide N: out[r] of column c = sum_k a[k][r] * b[k][c],
  // with a's rows the wide N (an activation, not a weight) and a column a token as the batch.
@@ -144,3 +144,5 @@ index f8fbfa6..7c27ef7 100644
 +    global float * d = (global float *)(dst + offsetd);
 +    d[(ulong) c * rd + (ulong) r * kd] = s;
  }
+ 
+ // Each group computes two rows and four columns, with 32 lanes per row.

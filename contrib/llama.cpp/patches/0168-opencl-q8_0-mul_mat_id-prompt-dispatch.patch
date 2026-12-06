@@ -1,10 +1,10 @@
 0168: route a prompt batch of a Q8_0 MUL_MAT_ID (16 tokens and up) onto 0167's tile: the int8 program is built when either arm wants it, the Q8_0 dispatch is placed after 0156's.
 
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index e68d735..ec685b0 100644
+index 7407afb09..d41b44b2b 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -1287,6 +1287,7 @@ struct ggml_backend_opencl_context {
+@@ -1464,6 +1464,7 @@ struct ggml_backend_opencl_context {
      // (mul_mm_kq_i8.cl), so a failure there leaves the fp16 tile kernels up.
      cl_kernel kernel_mul_mm_id_iq3_s_i8  = nullptr;
      cl_kernel kernel_mul_mm_id_iq4_nl_i8 = nullptr;
@@ -12,7 +12,7 @@ index e68d735..ec685b0 100644
      cl_kernel kernel_kq_mm_id_quant_i8   = nullptr;   // q8_1-style int8 activation per (column, 32)
      // the route in prealloc_kq_pairs / _tiles / _ntiles: a MoE layer's gate,
      // up and down share their ids tensor, so it is computed once a layer
-@@ -3365,7 +3366,8 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -5072,7 +5073,8 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
                  // device's sub-group directly (sg8), not kq_mm_sg, which is still
                  // its default here.
                  const bool i8_wanted = !sg8 &&
@@ -22,7 +22,7 @@ index e68d735..ec685b0 100644
                  std::string i8_prog_src;
                  if (i8_wanted) {
  #ifdef GGML_OPENCL_EMBED_KERNELS
-@@ -3497,11 +3499,12 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -5204,11 +5206,12 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
                      const std::string i8_opts = compile_opts + " -cl-intel-256-GRF-per-thread -DSG=16";
                      cl_program i8_prog = build_program_from_source_optional(backend_ctx, i8_prog_src.c_str(), i8_opts);
                      if (i8_prog == nullptr) {
@@ -36,7 +36,7 @@ index e68d735..ec685b0 100644
                          CL_CHECK(clReleaseProgram(i8_prog));
                          GGML_LOG_INFO("ggml_opencl: int8 DPAS expert GEMM (MUL_MAT_ID) built\n");
                      }
-@@ -37343,6 +37346,147 @@ static bool ggml_cl_mul_mat_id_q8_0(ggml_backend_opencl_context * backend_ctx, c
+@@ -47956,6 +47959,147 @@ static bool ggml_cl_mul_mat_id_q8_0(ggml_backend_opencl_context * backend_ctx, c
  }
  #endif // GGML_OPENCL_SOA_Q
  
@@ -182,9 +182,9 @@ index e68d735..ec685b0 100644
 +#endif // GGML_OPENCL_SOA_Q
 +
  static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
-     GGML_ASSERT(src0);
-     GGML_ASSERT(src0->extra);
-@@ -37438,6 +37582,10 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
+     if (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16) {
+         ggml_cl_mul_mat_id_float(backend, src0, src1, dst);
+@@ -48056,6 +48200,10 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
      if (ggml_cl_mul_mat_id_q8_0(backend_ctx, src0, src1, src2, dst)) {
          return;
      }

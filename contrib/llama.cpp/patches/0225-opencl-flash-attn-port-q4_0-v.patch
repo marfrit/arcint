@@ -1,3 +1,5 @@
+0225: opencl flash attn port q4_0 v
+
 diff --git a/ggml/src/ggml-opencl/fa_port_gate.h b/ggml/src/ggml-opencl/fa_port_gate.h
 index b84e8035d..695e66da4 100644
 --- a/ggml/src/ggml-opencl/fa_port_gate.h
@@ -57,10 +59,10 @@ index b84e8035d..695e66da4 100644
  static inline int fa_port_gate_op(const struct ggml_tensor * op, size_t buf_align, size_t wg_max, int is_intel,
                                    const char ** why_out) {
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index e83801ad0..61d33f9e4 100644
+index 58fb9fa7e..f320a0ed2 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -1580,13 +1580,19 @@ struct ggml_backend_opencl_context {
+@@ -1766,13 +1766,19 @@ struct ggml_backend_opencl_context {
      cl_program program_fa_port_kv8 = nullptr;
      bool fa_port_kv8_tried = false;
      size_t fa_port_kv8_wg = 0;
@@ -85,7 +87,7 @@ index e83801ad0..61d33f9e4 100644
      int fa_port_n_cu = -1;   // CL_DEVICE_MAX_COMPUTE_UNITS, asked once (-1: not yet)
      int       fa_dpas2_bq = 0, fa_dpas2_nthr = 0;
      // 0106: the build options of the head-256 prompt kernels, so that the
-@@ -13356,7 +13362,7 @@ static bool ggml_cl_port_on() {
+@@ -17021,7 +17027,7 @@ static bool ggml_cl_port_on() {
  // model attaches them to a prompt batch only) and that its gate covers; anything else
  // carrying them is declined with a reason, never served by a kernel that would read it
  // another way. The rules are fa_port_gate.h's pure function; this is only its argument list.
@@ -94,7 +96,7 @@ index e83801ad0..61d33f9e4 100644
  
  // THE decision whether the port serves an op that carries its sources. supports_op and the
  // launch both call this, and neither has a rule of its own: the pure gate on the op
-@@ -13374,12 +13380,15 @@ static bool ggml_cl_port_decide(ggml_backend_opencl_context * backend_ctx, const
+@@ -17039,12 +17045,15 @@ static bool ggml_cl_port_decide(ggml_backend_opencl_context * backend_ctx, const
      }
      // 0199q1: a q8_0 cache has its own build of the kernel (the gate accepted f16 / f16 or
      // q8_0 / q8_0 and nothing else); the f16 build also needs its Q prepass
@@ -114,7 +116,7 @@ index e83801ad0..61d33f9e4 100644
          *why = "no-fit";
          return false;
      }
-@@ -13387,8 +13396,12 @@ static bool ggml_cl_port_decide(ggml_backend_opencl_context * backend_ctx, const
+@@ -17052,8 +17061,12 @@ static bool ggml_cl_port_decide(ggml_backend_opencl_context * backend_ctx, const
  }
  
  // built once a device and K/V type, on the first call the gate lets through
@@ -129,7 +131,7 @@ index e83801ad0..61d33f9e4 100644
          if (backend_ctx->kernel_fa_port_kv8 != nullptr) return backend_ctx->kernel_fa_port_kv8;
          if (backend_ctx->fa_port_kv8_tried) return nullptr;
          backend_ctx->fa_port_kv8_tried = true;
-@@ -13449,6 +13462,7 @@ static cl_kernel ggml_cl_port_kernel(ggml_backend_opencl_context * backend_ctx,
+@@ -17114,6 +17127,7 @@ static cl_kernel ggml_cl_port_kernel(ggml_backend_opencl_context * backend_ctx,
          }
          grf = 256; qhoist = 1; qf32 = 1;
          opts += " -DPORT_KV8=1";
@@ -137,7 +139,7 @@ index e83801ad0..61d33f9e4 100644
      }
      if (grf == 256) {
          opts += " -cl-intel-256-GRF-per-thread";
-@@ -13492,13 +13506,19 @@ static cl_kernel ggml_cl_port_kernel(ggml_backend_opencl_context * backend_ctx,
+@@ -17157,13 +17171,19 @@ static cl_kernel ggml_cl_port_kernel(ggml_backend_opencl_context * backend_ctx,
          // FAIL the q8_0 cases (the f16 build has neither and passes)
          if (r == 6) opts += " -DGB_KV8_K_SCALE2";
          if (r == 7) opts += " -DGB_KV8_V_BLOCK";
@@ -159,7 +161,7 @@ index e83801ad0..61d33f9e4 100644
          return nullptr;
      }
      cl_int err = CL_SUCCESS;
-@@ -13512,6 +13532,15 @@ static cl_kernel ggml_cl_port_kernel(ggml_backend_opencl_context * backend_ctx,
+@@ -17177,6 +17197,15 @@ static cl_kernel ggml_cl_port_kernel(ggml_backend_opencl_context * backend_ctx,
      }
      size_t wg = 0;
      CL_CHECK(clGetKernelWorkGroupInfo(k, backend_ctx->device, CL_KERNEL_WORK_GROUP_SIZE, sizeof wg, &wg, nullptr));
@@ -175,7 +177,7 @@ index e83801ad0..61d33f9e4 100644
      if (kv8) {
          // the Q prepass is the f16 build's; skip and the probe are read the same way for both
          // builds, so either build's store of them is the same value
-@@ -13566,8 +13595,8 @@ static void ggml_backend_opencl_fa_port_split_stats(int64_t out[5]) {
+@@ -17231,8 +17260,8 @@ static void ggml_backend_opencl_fa_port_split_stats(int64_t out[5]) {
  
  // the split build of the port kernel and its merge, once a device and K/V type, after the unsplit
  // build (whose options it takes). A failure is said once and the calls stay unsplit.
@@ -186,7 +188,7 @@ index e83801ad0..61d33f9e4 100644
      if (backend_ctx->kernel_fa_port_split[i] != nullptr) return true;
      if (backend_ctx->fa_port_split_tried[i]) return false;
      backend_ctx->fa_port_split_tried[i] = true;
-@@ -13587,7 +13616,7 @@ static bool ggml_cl_port_split_kernels(ggml_backend_opencl_context * backend_ctx
+@@ -17252,7 +17281,7 @@ static bool ggml_cl_port_split_kernels(ggml_backend_opencl_context * backend_ctx
      if (r == 13) opts += " -DGB_SPLIT_RED_SEAM";     // the first block of every split >= 1 skipped (a lost seam block)
      cl_program p = src.empty() ? nullptr : build_program_from_source_optional(backend_ctx, src.c_str(), opts);
      if (p == nullptr) {
@@ -195,7 +197,7 @@ index e83801ad0..61d33f9e4 100644
          return false;
      }
      cl_int err = CL_SUCCESS;
-@@ -26996,20 +27025,24 @@ static void ggml_cl_flash_attn_port(ggml_backend_t backend, ggml_tensor * dst) {
+@@ -33216,20 +33245,24 @@ static void ggml_cl_flash_attn_port(ggml_backend_t backend, ggml_tensor * dst) {
      const float scale = ((const float *) dst->op_params)[0];
      // 0199q1: a q8_0 cache is read in place by the kernel's q8_0 build (the gate accepted
      // f16 / f16 or q8_0 / q8_0); kv_bytes is what a (key, kv head) holds
@@ -223,7 +225,7 @@ index e83801ad0..61d33f9e4 100644
          static const char * qtw_env = getenv("GGML_OPENCL_FA_PORT_QTW");
          int qtw = qtw_env != nullptr ? std::max(1, atoi(qtw_env)) : 1;
          if ((size_t) 16 * G * qtw > wg_limit) {
-@@ -27041,11 +27074,11 @@ static void ggml_cl_flash_attn_port(ggml_backend_t backend, ggml_tensor * dst) {
+@@ -33261,11 +33294,11 @@ static void ggml_cl_flash_attn_port(ggml_backend_t backend, ggml_tensor * dst) {
              static const int minblk   = ggml_cl_port_env_int("GGML_OPENCL_FA_PORT_SPLIT_MINBLK", 0);
              wave = wave_env > 0 ? wave_env : fa_port_split_wave(backend_ctx->fa_port_n_cu, kv8 ? 256 : backend_ctx->fa_port_grf, G * qtw);
              n_split = fa_port_splits(nwg, wave, n_kv, window, cap, force, minblk);
@@ -237,7 +239,7 @@ index e83801ad0..61d33f9e4 100644
                  ggml_cl_downgrade("op=FLASH_ATTN port=split-declined reason=%s", "work-group");
                  n_split = 1;
              }
-@@ -27058,7 +27091,7 @@ static void ggml_cl_flash_attn_port(ggml_backend_t backend, ggml_tensor * dst) {
+@@ -33278,7 +33311,7 @@ static void ggml_cl_flash_attn_port(ggml_backend_t backend, ggml_tensor * dst) {
              static const bool trace = ggml_cl_port_env_int("GGML_OPENCL_FA_PORT_TRACE", 0) != 0;
              if (trace) {
                  GGML_LOG_WARN("FA_PORT call kv=%s n_q=%d n_kv=%d window=%d nwg=%d wave=%d split=%d\n",
@@ -246,7 +248,7 @@ index e83801ad0..61d33f9e4 100644
              }
          }
  
-@@ -27088,7 +27121,9 @@ static void ggml_cl_flash_attn_port(ggml_backend_t backend, ggml_tensor * dst) {
+@@ -33308,7 +33341,9 @@ static void ggml_cl_flash_attn_port(ggml_backend_t backend, ggml_tensor * dst) {
              const bool rk = ggml_cl_flash_attn_reconstruct_aos(backend_ctx, k, kv8_temp_k, bk, ok, k_nb1p, k_nb2p, nb3);
              const bool rv = ggml_cl_flash_attn_reconstruct_aos(backend_ctx, v, kv8_temp_v, bv, ov, v_nb1p, v_nb2p, nb3);
              if (rk || rv) {
@@ -257,7 +259,7 @@ index e83801ad0..61d33f9e4 100644
              }
          }
          // the 2D block reads want a 64-byte aligned base. f16: each head's base itself. q8_0:
-@@ -27132,7 +27167,7 @@ static void ggml_cl_flash_attn_port(ggml_backend_t backend, ggml_tensor * dst) {
+@@ -33352,7 +33387,7 @@ static void ggml_cl_flash_attn_port(ggml_backend_t backend, ggml_tensor * dst) {
              ggml_cl_bounds("op=FLASH_ATTN port", "q16", qsrc, q16_size);
          }
          ggml_cl_bounds("op=FLASH_ATTN port", "k",  bk,  ok  + (size_t)(n_head_kv - 1) * k_nb2p + (size_t)(n_kv - 1) * k_nb1p + kv_bytes);
@@ -266,7 +268,7 @@ index e83801ad0..61d33f9e4 100644
          ggml_cl_bounds("op=FLASH_ATTN port", "o",  bo,  oo  + (size_t)(n_head - 1) * dst->nb[1] + (size_t)(rows - 1) * o_nb2p + (size_t) d_head_q * sizeof(float));
          ggml_cl_bounds("op=FLASH_ATTN port", "mask", bm, om + (size_t)(rows - 1) * mask_nb1 + (size_t)n_kv * sizeof(cl_half));
          ggml_cl_bounds("op=FLASH_ATTN port", "sink", bs, os + (size_t)rows * n_head * sizeof(float));
-@@ -27168,7 +27203,16 @@ static void ggml_cl_flash_attn_port(ggml_backend_t backend, ggml_tensor * dst) {
+@@ -33388,7 +33423,16 @@ static void ggml_cl_flash_attn_port(ggml_backend_t backend, ggml_tensor * dst) {
          } else {
              snprintf(split_desc, sizeof split_desc, " split=off");
          }
@@ -284,7 +286,7 @@ index e83801ad0..61d33f9e4 100644
              // a line of its own, once a process: the f16 line below keeps its text
              static std::once_flag taken8;
              std::call_once(taken8, [&] {
-@@ -27187,12 +27231,12 @@ static void ggml_cl_flash_attn_port(ggml_backend_t backend, ggml_tensor * dst) {
+@@ -33407,12 +33451,12 @@ static void ggml_cl_flash_attn_port(ggml_backend_t backend, ggml_tensor * dst) {
          }
          if (n_split > 1) {
              // the first call that splits, a line of its own a K/V type
@@ -301,7 +303,7 @@ index e83801ad0..61d33f9e4 100644
          }
  
          if (!qf32) {
-@@ -27262,7 +27306,7 @@ static void ggml_cl_flash_attn_port(ggml_backend_t backend, ggml_tensor * dst) {
+@@ -33482,7 +33526,7 @@ static void ggml_cl_flash_attn_port(ggml_backend_t backend, ggml_tensor * dst) {
          size_t gws[3] = { 16, (size_t) G, (size_t) n_head_kv * n_split * ngroups * qtw };
          backend_ctx->enqueue_ndrange_kernel(kp, 3, gws, lws, dst);
          if (n_split > 1) {

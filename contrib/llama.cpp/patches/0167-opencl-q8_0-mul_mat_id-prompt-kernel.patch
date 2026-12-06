@@ -1,7 +1,7 @@
 0167: Q8_0's prompt MUL_MAT_ID on the int8 DPAS expert tile (I8XT 32 pairs, sub-group 16), the arm the IQ4_NL experts take, plus its gate; 0156's decode arm is unchanged.
 
 diff --git a/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc b/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc
-index ffba89e..1f520c8 100644
+index ffba89ea1..1f520c878 100644
 --- a/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc
 +++ b/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc
 @@ -209,6 +209,19 @@ static inline int kq_i8_program_wanted(const char *env) {
@@ -25,7 +25,7 @@ index ffba89e..1f520c8 100644
  // expert count; min(n_expert, n_pairs) is the upper bound of the experts a
  // call touches, so the mean is never understated (Strata reads the real cnt
 diff --git a/ggml/src/ggml-opencl/kernels/mul_mm_kq_i8.cl b/ggml/src/ggml-opencl/kernels/mul_mm_kq_i8.cl
-index e8006d3..0b18c45 100644
+index e8006d345..0b18c45d0 100644
 --- a/ggml/src/ggml-opencl/kernels/mul_mm_kq_i8.cl
 +++ b/ggml/src/ggml-opencl/kernels/mul_mm_kq_i8.cl
 @@ -14,6 +14,9 @@

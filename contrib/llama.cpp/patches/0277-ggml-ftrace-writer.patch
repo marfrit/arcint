@@ -1,5 +1,7 @@
+0277: ggml ftrace writer
+
 diff --git a/ggml/src/ggml-ftrace.cpp b/ggml/src/ggml-ftrace.cpp
-index c9dbc2e..c9e3187 100644
+index c9dbc2e7b..c9e31876a 100644
 --- a/ggml/src/ggml-ftrace.cpp
 +++ b/ggml/src/ggml-ftrace.cpp
 @@ -1,132 +1,893 @@

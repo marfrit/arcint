@@ -1,8 +1,10 @@
 0131a: the timeline's submit times on the device stamps' axis (host base = CLOCK_MONOTONIC beside the timer, shifted by the device lag at the base); roles 8/9 printed.
 
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 6736afe0c..87bf20686 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -24194,11 +24194,16 @@
+@@ -30562,11 +30562,16 @@ static void ggml_cl_fa_paged_tl_finish(ggml_backend_opencl_context * ctx) {
              ev.size());
      for (int slot = 0; slot < 2; ++slot) {
          struct one { int node; long long st, en, host; };
@@ -21,7 +23,7 @@
              if (x.role == 0) cs.push_back(e);
              else if (x.role == 1) ce.push_back(e);
              else if (x.role == 2) fs.push_back(e);
-@@ -24206,6 +24211,8 @@
+@@ -30574,6 +30579,8 @@ static void ggml_cl_fa_paged_tl_finish(ggml_backend_opencl_context * ctx) {
              else if (x.role == 4) me.push_back(e);
              else if (x.role == 5) cons.push_back(e);
              else if (x.role == 6) post.push_back(e);
@@ -30,7 +32,7 @@
          }
          for (size_t k = 0; k < cs.size(); ++k) {
              GGML_LOG_WARN("ggml_opencl: paged FA timeline: slot %d node %d copy start %lld end %lld submit %lld "
-@@ -24219,7 +24226,8 @@
+@@ -30587,7 +30594,8 @@ static void ggml_cl_fa_paged_tl_finish(ggml_backend_opencl_context * ctx) {
          if (!fs.empty()) {   // the FA dispatch's host side, one line a slot per FA
              for (size_t k = 0; k < fs.size(); ++k) {
                  GGML_LOG_WARN("ggml_opencl: paged FA timeline host: slot %d node %d FA entry %lld exit %lld ns; "
@@ -40,7 +42,7 @@
                          fs[k].st, fs[k].st - fs[k].host);
              }
          }
-@@ -24301,9 +24309,12 @@
+@@ -30669,9 +30677,12 @@ static void ggml_cl_fa_paged_overlap_graph(ggml_backend_opencl_context * ctx) {
          // clock alone (device stamps stay relative to the base event).
          cl_ulong devb = 0, hostb = 0;
          if (clGetDeviceAndHostTimer(ctx->device, &devb, &hostb) == CL_SUCCESS) {

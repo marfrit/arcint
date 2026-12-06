@@ -1,18 +1,23 @@
-diff --git a/src/llama-kv-stream.h b/src/llama-kv-stream.h
---- a/src/llama-kv-stream.h	2026-11-15 21:05:25.716438050 +0100
-+++ b/src/llama-kv-stream.h	2026-11-15 21:04:13.177028466 +0100
-@@ -98,6 +98,7 @@
-     // forget every page (the cache was cleared); pages that were written stay in
-     // the host store only if they were written back first
-     void clear();
-+    void request_end();   // 0129m: the served path clears a request through seq_rm, not clear()
+0129m: m kv stream request end on seq rm
+
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index ab232823a..5f3bc83c1 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -550,6 +550,8 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+         return true;
+     }
  
-     uint32_t n_pool() const { return n_slots; }
-     uint32_t n_ring() const { return slots[0].k ? (uint32_t) (slots[0].k->ne[1]/page_size) : 0; }
++    // 0129m: a whole sequence's removal is where a served request ends
++    const bool whole_seq = p0 < 0 && p1 < 0;
+     // TODO: fix incosistent handling of `seq_id < 0` and `seq_id == -1` in the codebase [TAG_LLAMA_SEQ_ID_NEG]
+     GGML_ASSERT(seq_id == -1 || (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()));
+ 
 diff --git a/src/llama-kv-stream.cpp b/src/llama-kv-stream.cpp
---- a/src/llama-kv-stream.cpp	2026-11-15 21:05:25.716531545 +0100
-+++ b/src/llama-kv-stream.cpp	2026-11-15 21:04:13.177101102 +0100
-@@ -299,6 +299,22 @@
+index a39cbde03..cb7c1cb38 100644
+--- a/src/llama-kv-stream.cpp
++++ b/src/llama-kv-stream.cpp
+@@ -299,6 +299,22 @@ std::vector<llama_kv_stream::run> llama_kv_stream::runs(uint32_t n_kv) const {
      return res;
  }
  
@@ -35,7 +40,7 @@ diff --git a/src/llama-kv-stream.cpp b/src/llama-kv-stream.cpp
  void llama_kv_stream::clear() {
      page_slot.assign(n_pages, -1);
      slot_page.assign(n_slots, -1);
-@@ -308,13 +324,7 @@
+@@ -308,13 +324,7 @@ void llama_kv_stream::clear() {
      // 0129i: one line per request for its LAST ubatch too -- the cache clears pages at a
      // new request's start, so the previous request's final counts are still here: the
      // 261k request never printed before (window 283 held two lines over seven requests)
@@ -50,15 +55,15 @@ diff --git a/src/llama-kv-stream.cpp b/src/llama-kv-stream.cpp
      n_streamed = 0;
      logged_first = logged_stream = false;
      layout_id++;
-diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
---- a/src/llama-kv-cache.cpp	2026-11-15 21:05:25.688733922 +0100
-+++ b/src/llama-kv-cache.cpp	2026-11-15 21:06:04.964764473 +0100
-@@ -495,6 +495,8 @@
-         return true;
-     }
+diff --git a/src/llama-kv-stream.h b/src/llama-kv-stream.h
+index 9d26d0e0e..080dcb13f 100644
+--- a/src/llama-kv-stream.h
++++ b/src/llama-kv-stream.h
+@@ -98,6 +98,7 @@ public:
+     // forget every page (the cache was cleared); pages that were written stay in
+     // the host store only if they were written back first
+     void clear();
++    void request_end();   // 0129m: the served path clears a request through seq_rm, not clear()
  
-+    // 0129m: a whole sequence's removal is where a served request ends
-+    const bool whole_seq = p0 < 0 && p1 < 0;
-     // TODO: fix incosistent handling of `seq_id < 0` and `seq_id == -1` in the codebase [TAG_LLAMA_SEQ_ID_NEG]
-     GGML_ASSERT(seq_id == -1 || (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()));
- 
+     uint32_t n_pool() const { return n_slots; }
+     uint32_t n_ring() const { return slots[0].k ? (uint32_t) (slots[0].k->ne[1]/page_size) : 0; }

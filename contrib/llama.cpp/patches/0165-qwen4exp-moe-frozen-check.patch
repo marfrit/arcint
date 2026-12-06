@@ -2,7 +2,7 @@
 
 diff --git a/tools/qwen4exp-moe-frozen-check.sh b/tools/qwen4exp-moe-frozen-check.sh
 new file mode 100755
-index 0000000..0096dac
+index 000000000..0096dacb5
 --- /dev/null
 +++ b/tools/qwen4exp-moe-frozen-check.sh
 @@ -0,0 +1,36 @@

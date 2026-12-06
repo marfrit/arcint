@@ -1,10 +1,10 @@
 0178: the depth mix's first product (K 2,304, M 2, N 4, batch 512) leaves the tiled F32 GEMM for the split-K GEMV: one work-group a (token, column, row), K split into 16-aligned slices (36 slices of 64 floats), a token's slab the tensor's own step, the slices summed. Behind GGML_OPENCL_F32_SMALL_M (unset: off). A launch's furthest byte is checked against the buffer's allocation (GGML_OPENCL_BOUNDS=1 aborts a violation).
 
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index f446fc2..2fd7496 100644
+index cb57603b9..1dbaabd91 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -1565,6 +1565,7 @@ struct ggml_backend_opencl_context {
+@@ -1774,6 +1774,7 @@ struct ggml_backend_opencl_context {
      cl_kernel kernel_mul_mm_f32_f32_l4_lm;
      cl_kernel kernel_gemv_f32_f32_mc;  // multi-column (small-N) f32 GEMV for spec/MTP verify
      cl_kernel kernel_gemv_f32_f32_splitk = nullptr;  // 0151: one column, few rows, K split over work-groups
@@ -12,15 +12,15 @@ index f446fc2..2fd7496 100644
      cl_kernel kernel_sum_slices_f32 = nullptr;   // split-K slices of kernel_mul_mm_f32_f32_l4_lm summed
      // ARC-LAB 0095: fast Walsh-Hadamard transforms for MUL_MAT with GGML_HINT_SRC0_IS_HADAMARD
      cl_kernel kernel_fwht_f32_64 = nullptr, kernel_fwht_f32_128 = nullptr;
-@@ -4038,6 +4039,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -5756,6 +5757,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
          CL_CHECK((backend_ctx->kernel_mul_mm_f32_f32_l4_lm = clCreateKernel(backend_ctx->program_mul_mm_f32_f32_l4_lm, "kernel_mul_mm_f32_f32_l4_lm", &err), err));
          CL_CHECK((backend_ctx->kernel_gemv_f32_f32_mc = clCreateKernel(backend_ctx->program_mul_mm_f32_f32_l4_lm, "kernel_gemv_f32_f32_mc", &err), err));
          CL_CHECK((backend_ctx->kernel_gemv_f32_f32_splitk = clCreateKernel(backend_ctx->program_mul_mm_f32_f32_l4_lm, "kernel_gemv_f32_f32_splitk", &err), err));
 +        CL_CHECK((backend_ctx->kernel_gemv_f32_f32_splitk_batch = clCreateKernel(backend_ctx->program_mul_mm_f32_f32_l4_lm, "kernel_gemv_f32_f32_splitk_batch", &err), err));
          CL_CHECK((backend_ctx->kernel_sum_slices_f32 = clCreateKernel(backend_ctx->program_mul_mm_f32_f32_l4_lm, "kernel_sum_slices_f32", &err), err));
-         GGML_LOG_CONT(".");
-     }
-@@ -33810,6 +33812,30 @@ static int ggml_cl_flat_cols(const ggml_tensor * src0, const ggml_tensor * src1,
+ 
+         cl_kernel mcr = clCreateKernel(backend_ctx->program_mul_mm_f32_f32_l4_lm, "kernel_gemv_f32_f32_mcr", &err);
+@@ -42970,6 +42972,30 @@ static int ggml_cl_flat_cols(const ggml_tensor * src0, const ggml_tensor * src1,
      return (int) (src1->ne[1] * src1->ne[2] * src1->ne[3]);
  }
  
@@ -51,7 +51,7 @@ index f446fc2..2fd7496 100644
  // a batched F32 product of a tiny K (1-8 rows) over a wide N: Inkling 2 Mini's depth mix
  // (2304 rows, K = a block count 1-6, one or three columns a token, a column a token as the
  // batch). The tiled GEMMs' BK is 16 and the GEMV's K is 64, so both decline it and the
-@@ -33874,10 +33900,109 @@ static bool ggml_cl_mul_mat_f32_smallk(ggml_backend_t backend, const ggml_tensor
+@@ -43034,10 +43060,109 @@ static bool ggml_cl_mul_mat_f32_smallk(ggml_backend_t backend, const ggml_tensor
      return true;
  }
  
@@ -162,7 +162,7 @@ index f446fc2..2fd7496 100644
      // up to 8 columns take the GEMV up to 1,024 rows (an MTP step's F32 router,
      // 512 x 2,560, went to the tiled GEMM: 0.37 ms at 2 tokens, B60, profiled);
 diff --git a/ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_l4_lm.cl b/ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_l4_lm.cl
-index 5b0a2fd..24f57f6 100644
+index 0a5f27f93..2d0c62d41 100644
 --- a/ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_l4_lm.cl
 +++ b/ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_l4_lm.cl
 @@ -247,6 +247,61 @@ kernel void kernel_gemv_f32_f32_splitk(
@@ -228,10 +228,10 @@ index 5b0a2fd..24f57f6 100644
  // floats, slice s at s * n; dst[i] = the sum over s.
  kernel void kernel_sum_slices_f32(
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index a4e7f5c..701982d 100644
+index 95541f263..91cb58e8b 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -6366,6 +6366,53 @@ struct test_mul_mat_f32_mix : public test_case {
+@@ -7931,6 +7931,53 @@ struct test_mul_mat_f32_mix : public test_case {
      }
  };
  
@@ -285,7 +285,7 @@ index a4e7f5c..701982d 100644
  // GGML_OP_MUL_MAT_ID + GGML_OP_ADD or GGML_OP_MUL
  struct test_mul_mat_id_fusion : public test_case {
      const ggml_type type_a;
-@@ -12592,6 +12639,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15958,6 +16005,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_mul_mat_f32_mix(2304, 6, 4, 512));
      test_cases.emplace_back(new test_mul_mat_f32_mix(2304, 6, 1, 1));
      test_cases.emplace_back(new test_mul_mat_f32_mix(2304, 1, 1, 512));

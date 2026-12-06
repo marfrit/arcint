@@ -2,7 +2,7 @@
 
 diff --git a/ggml/src/ggml-opencl/ggml-opencl-soa-route.h b/ggml/src/ggml-opencl/ggml-opencl-soa-route.h
 new file mode 100644
-index 0000000..b72557c
+index 000000000..b72557c71
 --- /dev/null
 +++ b/ggml/src/ggml-opencl/ggml-opencl-soa-route.h
 @@ -0,0 +1,25 @@
@@ -32,7 +32,7 @@ index 0000000..b72557c
 +    return GGML_CL_SOA_CONVERT;
 +}
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 12edaf8..b20b345 100644
+index a826dd412..86efdff75 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
 @@ -18,6 +18,7 @@
@@ -43,7 +43,7 @@ index 12edaf8..b20b345 100644
  #include <cstdarg>
  #include <cstdio>
  #include "ggml-backend-impl.h"
-@@ -15663,6 +15664,22 @@ static void ggml_cl_warn_view_write_dropped(const ggml_tensor * tensor, ggml_bac
+@@ -19600,6 +19601,22 @@ static void ggml_cl_warn_view_write_dropped(const ggml_tensor * tensor, ggml_bac
                    ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS ? "weights" : "non-weights");
  }
  
@@ -66,43 +66,34 @@ index 12edaf8..b20b345 100644
  static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
      if (((ggml_backend_opencl_buffer_context *) buffer->context)->usm) {
          ggml_cl_usm_set_tensor((ggml_backend_opencl_buffer_context *) buffer->context, tensor, data, offset, size);
-@@ -15798,11 +15815,17 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
-     // buffers for quantized bits and scales, which are then populated by the
-     // conversion kernel.
-     if (tensor->type == GGML_TYPE_Q4_0) {
--        // Views can't SoA-ify here — parent owns the layout (see q8_0 guard).
--        if (tensor->view_src != nullptr || !ggml_is_contiguous(tensor)) {
-+        // Views can't SoA-ify here — parent owns the layout (see q8_0 guard). 0230: nor can a partial write.
-+        const ggml_cl_soa_route route = ggml_cl_soa_write_route(tensor->view_src != nullptr || !ggml_is_contiguous(tensor),
-+                                                                offset, size, ggml_nbytes(tensor));
-+        if (route == GGML_CL_SOA_REFUSE_VIEW) {
-             ggml_cl_warn_view_write_dropped(tensor, buffer);   // 0209: never silent
+@@ -20521,6 +20538,15 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+             }
              return;
          }
++
++        // 0230: a partial write would run the SoA conversion past the slot (it writes ggml_nbytes from `data`
++        // at `offset`), so it is refused with a WARN instead of not performed silently
++        const ggml_cl_soa_route route = ggml_cl_soa_write_route(false, offset, size, ggml_nbytes(tensor));
 +        if (route == GGML_CL_SOA_REFUSE_PARTIAL) {
-+            ggml_cl_warn_partial_write_refused(tensor, buffer, offset, size);   // 0230
++            ggml_cl_warn_partial_write_refused(tensor, buffer, offset, size);
 +            return;
 +        }
++
          // Tensors should have been preallocated, therefore they should
          // already have ggml_tensor_extra_cl as extra.
          ggml_tensor_extra_cl * extra_orig = (ggml_tensor_extra_cl *)tensor->extra;
-@@ -16535,11 +16558,17 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
-         return;
-     }
-     if (tensor->type == GGML_TYPE_Q8_0) {
--        // Views share the parent's buffer; parent owns SoA conversion.
--        if (tensor->view_src != nullptr || !ggml_is_contiguous(tensor)) {
-+        // Views share the parent's buffer; parent owns SoA conversion. 0230: a partial write is refused.
-+        const ggml_cl_soa_route route = ggml_cl_soa_write_route(tensor->view_src != nullptr || !ggml_is_contiguous(tensor),
-+                                                                offset, size, ggml_nbytes(tensor));
-+        if (route == GGML_CL_SOA_REFUSE_VIEW) {
-             ggml_cl_warn_view_write_dropped(tensor, buffer);   // 0209: never silent
+@@ -21269,6 +21295,14 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
              return;
          }
+ 
++        // 0230: a partial write would run the SoA conversion past the slot (it writes ggml_nbytes from `data`
++        // at `offset`), so it is refused with a WARN instead of not performed silently
++        const ggml_cl_soa_route route = ggml_cl_soa_write_route(false, offset, size, ggml_nbytes(tensor));
 +        if (route == GGML_CL_SOA_REFUSE_PARTIAL) {
-+            ggml_cl_warn_partial_write_refused(tensor, buffer, offset, size);   // 0230
++            ggml_cl_warn_partial_write_refused(tensor, buffer, offset, size);
 +            return;
 +        }
- 
++
          ggml_tensor_extra_cl * extra_orig = (ggml_tensor_extra_cl *)tensor->extra;
          GGML_ASSERT(extra_orig && "Tesnors in OpenCL backend should have been allocated and initialized");
+ 

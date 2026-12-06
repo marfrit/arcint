@@ -1,5 +1,7 @@
+0292: opencl fusion catalogue conv tail
+
 diff --git a/ggml/src/ggml-opencl/ggml-opencl-fusions.h b/ggml/src/ggml-opencl/ggml-opencl-fusions.h
-index d60f74a..108d54c 100644
+index d60f74a37..108d54c18 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl-fusions.h
 +++ b/ggml/src/ggml-opencl/ggml-opencl-fusions.h
 @@ -4,12 +4,15 @@
@@ -100,10 +102,10 @@ index d60f74a..108d54c 100644
              down = f->adreno_build ? nullptr : "path=fallback reason=not-built what=mul_mat_glu";
              break;
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 210d126..7dc5997 100644
+index d85a977ea..cc619cf81 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -13498,6 +13498,8 @@ static ggml_cl_fusion_facts ggml_cl_fusion_facts_of(const ggml_backend_opencl_co
+@@ -16826,6 +16826,8 @@ static ggml_cl_fusion_facts ggml_cl_fusion_facts_of(const ggml_backend_opencl_co
      f.k_sigmoid_mul         = backend_ctx->kernel_sigmoid_mul_f32 != nullptr;
      f.k_ssm_conv_add        = backend_ctx->kernel_ssm_conv_add_f32_f32 != nullptr &&
                                backend_ctx->kernel_ssm_conv_add_f32_f32_4 != nullptr;
@@ -113,7 +115,7 @@ index 210d126..7dc5997 100644
      return f;
  }
 diff --git a/tests/test-opencl-fusions.cpp b/tests/test-opencl-fusions.cpp
-index eb1ec37..c9edac1 100644
+index eb1ec37eb..c9edac1ba 100644
 --- a/tests/test-opencl-fusions.cpp
 +++ b/tests/test-opencl-fusions.cpp
 @@ -17,6 +17,13 @@

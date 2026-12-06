@@ -2,7 +2,7 @@
 
 diff --git a/ggml/src/ggml-opencl/ggml-opencl-cpy-t01.h b/ggml/src/ggml-opencl/ggml-opencl-cpy-t01.h
 new file mode 100644
-index 0000000..2d64648
+index 000000000..2d6464898
 --- /dev/null
 +++ b/ggml/src/ggml-opencl/ggml-opencl-cpy-t01.h
 @@ -0,0 +1,50 @@
@@ -57,7 +57,7 @@ index 0000000..2d64648
 +
 +#endif // GGML_OPENCL_CPY_T01_H
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 71d61fd..11ce300 100644
+index 492ee27eb..a4948b7f9 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
 @@ -12,6 +12,7 @@
@@ -68,15 +68,15 @@ index 71d61fd..11ce300 100644
  #include <cstdarg>
  #include <cstdio>
  #include "ggml-backend-impl.h"
-@@ -1107,6 +1108,7 @@ struct ggml_backend_opencl_context {
+@@ -1164,6 +1165,7 @@ struct ggml_backend_opencl_context {
      cl_kernel kernel_rope_apply_f32;   // the fused precomputed-RoPE op (GGML_OP_ROPE_APPLY)
-     cl_kernel kernel_cpy_f16_f16, kernel_cpy_f16_f32, kernel_cpy_f32_f16, kernel_cpy_f32_f32, kernel_cpy_i32_i32;
+     cl_kernel kernel_cpy_f16_f16, kernel_cpy_f16_f32, kernel_cpy_f32_f16, kernel_cpy_f32_f32, kernel_cpy_i32_i32, kernel_cpy_i32_f32, kernel_cpy_f32_i32;
      cl_kernel kernel_cpy_f32_f32_pack = nullptr;
 +    cl_kernel kernel_cpy_f32_f32_t01 = nullptr;   // 0187: a (0,1)-swapped f32 copy, tiled transpose
      cl_kernel kernel_cpy_f32_f32_run = nullptr;   // a run of narrow strided copies, one launch
-     cl_kernel kernel_cpy_f32_i32 = nullptr, kernel_cpy_i32_f32 = nullptr;   // the casts
      cl_kernel kernel_cpy_f32_f32_flat = nullptr;
-@@ -2303,8 +2305,12 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+     cl_kernel kernel_cpy_f32_f32_rows = nullptr;
+@@ -3335,8 +3337,12 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
  #endif
          const bool no_cpy_pack = backend_ctx->adreno_gen == ADRENO_GPU_GEN::A6X;
  
@@ -90,7 +90,7 @@ index 71d61fd..11ce300 100644
  
          CL_CHECK((backend_ctx->kernel_cpy_f16_f16 = clCreateKernel(prog, "kernel_cpy_f16_f16", &err), err));
          CL_CHECK((backend_ctx->kernel_cpy_f16_f32 = clCreateKernel(prog, "kernel_cpy_f16_f32", &err), err));
-@@ -2313,6 +2319,8 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -3345,6 +3351,8 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
          if (!no_cpy_pack) {
              CL_CHECK((backend_ctx->kernel_cpy_f32_f32_pack = clCreateKernel(prog, "kernel_cpy_f32_f32_pack", &err), err));
          }
@@ -99,7 +99,7 @@ index 71d61fd..11ce300 100644
          {   // optional: without it ggml_cl_cpy keeps the row-mapped kernel
              cl_int err_flat = CL_SUCCESS;
              cl_kernel k = clCreateKernel(prog, "kernel_cpy_f32_f32_flat", &err_flat);
-@@ -40353,6 +40361,78 @@ static void ggml_cl_cpy(ggml_backend_t backend, const ggml_tensor * src0, const
+@@ -51410,6 +51418,78 @@ static void ggml_cl_cpy(ggml_backend_t backend, const ggml_tensor * src0, const
          return;
      }
  
@@ -179,10 +179,10 @@ index 71d61fd..11ce300 100644
  
      switch (src0t) {
 diff --git a/ggml/src/ggml-opencl/kernels/cpy.cl b/ggml/src/ggml-opencl/kernels/cpy.cl
-index e71994f..3ae623f 100644
+index d6866824f..46642f229 100644
 --- a/ggml/src/ggml-opencl/kernels/cpy.cl
 +++ b/ggml/src/ggml-opencl/kernels/cpy.cl
-@@ -244,6 +244,53 @@ kernel void kernel_cpy_f32_f32_pack(
+@@ -230,6 +230,53 @@ kernel void kernel_cpy_f32_f32_pack(
  }
  #endif // GGML_CL_NO_CPY_PACK
  
@@ -237,10 +237,10 @@ index e71994f..3ae623f 100644
  // destination layouts and differ only in the byte offset: the recurrent-state
  // rollback snapshots. One work item per (channel, seq) row writes all K windows.
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 444b36f..16ebe21 100644
+index 91cb58e8b..36fa6f295 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -3506,6 +3506,18 @@ struct test_cont : public test_case {
+@@ -3841,6 +3841,18 @@ struct test_cont : public test_case {
      }
  };
  
@@ -259,7 +259,7 @@ index 444b36f..16ebe21 100644
  // GGML_OP_ADD
  // GGML_OP_SUB
  // GGML_OP_MUL
-@@ -11038,6 +11050,17 @@ static const ggml_type other_types[] = {
+@@ -13651,6 +13663,17 @@ static const ggml_type other_types[] = {
  // Test cases for evaluation: should try to cover edge cases while using small input sizes to keep the runtime low
  static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      std::vector<std::unique_ptr<test_case>> test_cases;
@@ -277,7 +277,7 @@ index 444b36f..16ebe21 100644
      std::default_random_engine rng(0);
  
      // unary ops
-@@ -14569,6 +14592,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -18651,6 +18674,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
  
      // Qwen3-VL-8B https://github.com/ggml-org/llama.cpp/issues/17012
      test_cases.emplace_back(new test_flash_attn_ext(72, 72, 16, {1, 1}, 5776, 5776, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
@@ -286,6 +286,6 @@ index 444b36f..16ebe21 100644
 +    test_cases.emplace_back(new test_cont_t01(GGML_TYPE_F32, {1025, 24, 2048, 1}, false, {1, 0, 2, 3}));
 +    test_cases.emplace_back(new test_cont_t01(GGML_TYPE_F32, {2304, 4, 512, 1}, false, {1, 0, 2, 3}));
 +    test_cases.emplace_back(new test_cont_t01(GGML_TYPE_F32, {33, 17, 3, 1}, false, {1, 0, 2, 3}));
- 
-     // Sparse flash attention (n_kv_max hint) decode across KV depths.
-     // Shapes: 576/512 DeepSeek MLA, 512/512 DeepSeek-V4/GLM-5.2, 256/256 gqa12 Qwen QSA.
+     // Same non-causal vision-encoder shape for the other head size padded in-kernel by the CUDA MMA kernels
+     test_cases.emplace_back(new test_flash_attn_ext(40, 40, 16, {1, 1}, 5776, 5776, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+     // Same for the Qwen2.5-VL head size

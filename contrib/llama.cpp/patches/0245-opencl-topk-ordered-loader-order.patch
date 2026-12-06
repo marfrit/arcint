@@ -1,14 +1,13 @@
 0245: the ordered top-k launch no longer loads the argsort program it never uses (the ordered kernel is loaded by 0242's supports_op/compute paths; startup-only, behaviour unchanged).
 
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 3f7cc4e..8682405 100644
+index f3b844337..aa62f9fd9 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -43707,7 +43707,13 @@
-     GGML_ASSERT(src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_I32);
+@@ -55108,6 +55108,14 @@ static void ggml_cl_argsort(ggml_backend_t backend, const ggml_tensor * src0, co
  
      ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
--    load_cl_kernels_argsort(backend_ctx);
+ 
 +    // 0245: the argsort program is the stock kernel's only; the ordered kernel (0241) is loaded by 0242's supports_op
 +    // and compute paths, so the ordered launch asserts it instead of building the program it never uses
 +    if (ggml_get_op_params_i32(dst, 0) == 1) {
@@ -16,6 +15,7 @@ index 3f7cc4e..8682405 100644
 +    } else {
 +        load_cl_kernels_argsort(backend_ctx);
 +    }
- 
++
      ggml_tensor_extra_cl * extra0 = (ggml_tensor_extra_cl *)src0->extra;
      ggml_tensor_extra_cl * extrad = (ggml_tensor_extra_cl *)dst->extra;
+ 

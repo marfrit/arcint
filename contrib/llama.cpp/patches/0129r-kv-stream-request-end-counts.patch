@@ -1,7 +1,10 @@
+0129r: r kv stream request end counts
+
 diff --git a/src/llama-kv-stream.cpp b/src/llama-kv-stream.cpp
+index cb7c1cb38..5979b7453 100644
 --- a/src/llama-kv-stream.cpp
 +++ b/src/llama-kv-stream.cpp
-@@ -236,12 +236,14 @@
+@@ -236,12 +236,14 @@ void llama_kv_stream::prepare(const std::vector<uint32_t> & cells, uint32_t n_kv
          logged_first  = true;
          logged_stream = n_streamed > 0;
          const uint32_t moved = n_streamed*layers.size()*2;
@@ -18,7 +21,7 @@ diff --git a/src/llama-kv-stream.cpp b/src/llama-kv-stream.cpp
          LLAMA_LOG_WARN("%s: KV streaming: attended %u pages, %u resident, %u streamed, %u page moves this request"
                  " (%u ring rows; context: %u of %u pages resident)\n",
                  __func__, n_att, res_att, n_streamed, moved, n_streamed, n_pages - n_streamed, n_pages);
-@@ -304,9 +306,10 @@
+@@ -304,9 +306,10 @@ std::vector<llama_kv_stream::run> llama_kv_stream::runs(uint32_t n_kv) const {
  // the sequence's cells, so that is where the request's last counts are logged; clear() prints
  // through it too (a cleared cache was a request's end as well).
  void llama_kv_stream::request_end() {

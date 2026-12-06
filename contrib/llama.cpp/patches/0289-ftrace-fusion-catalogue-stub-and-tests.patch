@@ -1,5 +1,7 @@
+0289: ftrace fusion catalogue stub and tests
+
 diff --git a/ggml/include/ggml-ftrace.h b/ggml/include/ggml-ftrace.h
-index 207236f..3feecd0 100644
+index 207236f37..3feecd015 100644
 --- a/ggml/include/ggml-ftrace.h
 +++ b/ggml/include/ggml-ftrace.h
 @@ -61,6 +61,22 @@ struct ggml_ftrace_device {
@@ -26,7 +28,7 @@ index 207236f..3feecd0 100644
      const char * kernel;        // the node's first launch's kernel name; NULL: no launch
      const char * kernels_json;  // NULL, or {"name":count,...} when the node launched more than one distinct kernel
 diff --git a/ggml/src/ggml-ftrace.cpp b/ggml/src/ggml-ftrace.cpp
-index c9e3187..e472294 100644
+index c9e31876a..e472294e8 100644
 --- a/ggml/src/ggml-ftrace.cpp
 +++ b/ggml/src/ggml-ftrace.cpp
 @@ -274,6 +274,8 @@ void ggml_ftrace_set_device(const char * backend, const struct ggml_ftrace_devic
@@ -40,7 +42,7 @@ index c9e3187..e472294 100644
  
 diff --git a/ggml/src/ggml-opencl/ggml-opencl-fusions.h b/ggml/src/ggml-opencl/ggml-opencl-fusions.h
 new file mode 100644
-index 0000000..876b21e
+index 000000000..876b21ea6
 --- /dev/null
 +++ b/ggml/src/ggml-opencl/ggml-opencl-fusions.h
 @@ -0,0 +1,44 @@
@@ -89,10 +91,10 @@ index 0000000..876b21e
 +    return { GGML_FTRACE_FUSION_ON, nullptr };   // 0284 stub
 +}
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index f0543d1..4ed8852 100644
+index 442288da9..8d6698052 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -512,6 +512,11 @@ llama_build_and_test(test-inkling-switch-parse.cpp LINK ggml)
+@@ -576,6 +576,11 @@ llama_build_and_test(test-inkling-switch-parse.cpp LINK ggml)
  # the rules are red until the implementation (0277-0279)
  llama_build_and_test(test-ggml-ftrace.cpp LINK ggml)
  
@@ -105,7 +107,7 @@ index f0543d1..4ed8852 100644
  if (TARGET gguf-model-data)
      target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
 diff --git a/tests/test-ggml-ftrace.cpp b/tests/test-ggml-ftrace.cpp
-index a6e0422..b53e9ce 100644
+index a6e042202..b53e9cecf 100644
 --- a/tests/test-ggml-ftrace.cpp
 +++ b/tests/test-ggml-ftrace.cpp
 @@ -280,6 +280,84 @@ static int run_phases(void) {
@@ -206,7 +208,7 @@ index a6e0422..b53e9ce 100644
      test_setter();
 diff --git a/tests/test-opencl-fusions.cpp b/tests/test-opencl-fusions.cpp
 new file mode 100644
-index 0000000..eb1ec37
+index 000000000..eb1ec37eb
 --- /dev/null
 +++ b/tests/test-opencl-fusions.cpp
 @@ -0,0 +1,600 @@

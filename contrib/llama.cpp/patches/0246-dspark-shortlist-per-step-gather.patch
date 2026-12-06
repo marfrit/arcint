@@ -1,19 +1,19 @@
 0246: the DSpark shortlist graph gathers each step's fold rows directly (no per-step ggml_cont of the [R, K, blocks] fold for multi-block serving; the ids and arithmetic unchanged).
 
-diff --git a/src/models/dflash.cpp b/src/models/dflash.cpp
-index b17c560..3c53516 100644
---- a/src/models/dflash.cpp
-+++ b/src/models/dflash.cpp
-@@ -498,7 +498,7 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model &
+diff --git a/src/models/dspark.cpp b/src/models/dspark.cpp
+index 7bafd1e9f..2dfdfd267 100644
+--- a/src/models/dspark.cpp
++++ b/src/models/dspark.cpp
+@@ -363,7 +363,7 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model &
      const int64_t n_short   = (int64_t) g.cparams.dspark_shortlist;
-     const bool    use_short = n_short > 0 && is_rnn && !has_conf && !model.d2t && model.dspark_markov_w2_s == nullptr &&
+     const bool    use_short = n_short > 0 && is_rnn && !has_conf && !model.d2t &&
                                n_short <= n_vocab && w2->ne[1] == n_vocab && n_chain > i_draft_beg;
 -    ggml_tensor * idx = nullptr, * base_k = nullptr, * fold_k = nullptr, * bias_k = nullptr, * ids_all = nullptr;
 +    ggml_tensor * idx = nullptr, * base_k = nullptr, * bias_w = nullptr, * ids_all = nullptr;
      // 0236: the full chain's ids (llama_set_dspark_ids): each drafted row's ARGMAX over its own logits (base +
      //       bias, softcapped) instead of the block's logits — the same pick dspark_pick takes on the host, the
      //       highest id among equal maxima; the graph outputs [steps, n_blocks] ids and the host copies no logits.
-@@ -517,12 +517,15 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model &
+@@ -382,12 +382,15 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model &
          idx    = ggml_top_k_ordered(ctx0, base, (int) n_short);                                                   // I32 [K, n_tok]
          base_k = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, base, 1, n_vocab, n_tok), idx);                       // [1, K, n_tok]
          base_k = ggml_reshape_2d(ctx0, base_k, n_short, n_tok);
@@ -34,7 +34,7 @@ index b17c560..3c53516 100644
          }
      }
  
-@@ -560,13 +563,17 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model &
+@@ -427,13 +430,17 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model &
              const int64_t rank   = markov->ne[0];
              const size_t  bs_idx = (size_t) block_drafts * idx->nb[1];
              ggml_tensor * idx_i  = contig(ggml_view_2d(ctx0, idx, n_short, n_blocks, bs_idx, i*idx->nb[1]));                 // [K, n_blocks]
@@ -58,7 +58,7 @@ index b17c560..3c53516 100644
              ggml_tensor * col_k = ggml_add(ctx0, contig(ggml_view_2d(ctx0, base_k, n_short, n_blocks,
                                                                       (size_t) block_drafts * base_k->nb[1], i*base_k->nb[1])), corr);
 diff --git a/tests/test-dspark-shortlist.cpp b/tests/test-dspark-shortlist.cpp
-index 805db0e..f700faf 100644
+index add514944..b6629fade 100644
 --- a/tests/test-dspark-shortlist.cpp
 +++ b/tests/test-dspark-shortlist.cpp
 @@ -18,6 +18,11 @@

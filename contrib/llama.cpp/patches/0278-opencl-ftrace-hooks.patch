@@ -1,5 +1,7 @@
+0278: diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 35ed9be..cdba772 100644
+index 6e496f626..834dcf385 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
 @@ -24,6 +24,7 @@
@@ -10,7 +12,7 @@ index 35ed9be..cdba772 100644
  
  #include "cl-program-cache.h"
  #include "ggml-opencl-miss-cpu.h"
-@@ -79,6 +80,8 @@ typedef const void * (*get_adreno_bin_kernel_func_t)(
+@@ -87,6 +88,8 @@ typedef const void * (*get_adreno_bin_kernel_func_t)(
  #include <atomic>
  #include <functional>
  #include <chrono>
@@ -19,7 +21,7 @@ index 35ed9be..cdba772 100644
  
  #undef MIN
  #undef MAX
-@@ -506,6 +509,186 @@ static void populateProfilingInfo(
+@@ -519,6 +522,186 @@ static void populateProfilingInfo(
  }
  
  struct ggml_backend_opencl_context;
@@ -206,7 +208,7 @@ index 35ed9be..cdba772 100644
  
  #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
  static void ggml_cl_adreno_xmem_attn_release_scratch(ggml_backend_opencl_context * backend_ctx);
-@@ -1881,6 +2064,7 @@ struct ggml_backend_opencl_context {
+@@ -2087,6 +2270,7 @@ struct ggml_backend_opencl_context {
  #ifdef GGML_OPENCL_PROFILING
          cl_event evt;
          CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, work_dim, NULL, global_work_size, local_work_size, 0, NULL, &evt));
@@ -214,7 +216,7 @@ index 35ed9be..cdba772 100644
          if (ev_out != nullptr) { CL_CHECK(clRetainEvent(evt)); *ev_out = evt; }   // 0131c: the caller's stamp
  
          profiling_info.emplace_back();
-@@ -1892,7 +2076,8 @@ struct ggml_backend_opencl_context {
+@@ -2098,7 +2282,8 @@ struct ggml_backend_opencl_context {
          GGML_UNUSED(tensor);
          // 0131c: with a stamp requested the command's own event is kept; without one, no event
          CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, work_dim, NULL, global_work_size, local_work_size, 0, NULL,
@@ -224,7 +226,7 @@ index 35ed9be..cdba772 100644
  #endif
      }
  
-@@ -2560,7 +2745,8 @@ static void ggml_cl_id2d_build(ggml_backend_opencl_context * backend_ctx, const
+@@ -3455,7 +3640,8 @@ static void ggml_cl_id2d_build(ggml_backend_opencl_context * backend_ctx, const
          if (perr == CL_SUCCESS) {
              const size_t one = 1;
              if (clSetKernelArg(k[3], 0, sizeof(cl_mem), &pb) == CL_SUCCESS &&
@@ -234,7 +236,7 @@ index 35ed9be..cdba772 100644
                  if (clEnqueueReadBuffer(backend_ctx->queue, pb, CL_TRUE, 0, sizeof(answer), answer, 0, NULL, NULL) != CL_SUCCESS) {
                      answer[0] = answer[1] = answer[2] = answer[3] = -1;
                  }
-@@ -10026,6 +10212,270 @@ static bool ggml_cl_image_texels_ok(const ggml_backend_opencl_context * backend_
+@@ -12997,6 +13183,270 @@ static bool ggml_cl_image_texels_ok(const ggml_backend_opencl_context * backend_
      };
      return ggml_cl_image_allowed(mode, texels) != 0;
  }
@@ -505,7 +507,7 @@ index 35ed9be..cdba772 100644
  
  // Initialize device if it is supported (returns nullptr if it is not).
  static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
-@@ -10265,7 +10715,9 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
+@@ -13239,7 +13689,9 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
              GGML_LOG_INFO("ggml_opencl: compute queue profiling on for GGML_OPENCL_FA_PAGED_TIMELINE (0130u)\n");
          }
      }
@@ -515,7 +517,7 @@ index 35ed9be..cdba772 100644
  
      // USM entry points of this device's platform (an expert cache's host bank);
      // null where the platform lacks cl_intel_unified_shared_memory
-@@ -10386,14 +10838,17 @@ static void transpose_2d(
+@@ -13360,14 +13812,17 @@ static void transpose_2d(
      size_t global_size[3] = {(size_t)stride, (size_t)rows, 1};;
      ggml_cl_round_up_global_work_size(global_size, auto_local ? NULL : local_size, 3);
      CL_CHECK(clEnqueueNDRangeKernel(backend_ctx->queue, kernel, 3, NULL,
@@ -535,7 +537,7 @@ index 35ed9be..cdba772 100644
      }
  
      CL_CHECK(clReleaseMemObject(trans));
-@@ -11448,7 +11903,8 @@ static void ggml_cl_moe_bias_combine_fused(ggml_backend_t backend, const ggml_te
+@@ -14780,7 +15235,8 @@ static void ggml_cl_moe_bias_combine_fused(ggml_backend_t backend, const ggml_te
      const size_t w_bytes = ggml_nbytes(weights);
      backend_ctx->prealloc_moe_combine_w.allocate(backend_ctx->context, w_bytes);
      CL_CHECK(clEnqueueCopyBuffer(backend_ctx->queue, ew->data_device, backend_ctx->prealloc_moe_combine_w.buffer,
@@ -545,7 +547,7 @@ index 35ed9be..cdba772 100644
      cl_mem   w_dev = backend_ctx->prealloc_moe_combine_w.buffer;
      cl_ulong w_off = 0;
  
-@@ -11507,7 +11963,8 @@ static void ggml_cl_moe_combine_fused(ggml_backend_t backend, const ggml_tensor
+@@ -14839,7 +15295,8 @@ static void ggml_cl_moe_combine_fused(ggml_backend_t backend, const ggml_tensor
      const size_t w_bytes = ggml_nbytes(weights);
      backend_ctx->prealloc_moe_combine_w.allocate(backend_ctx->context, w_bytes);
      CL_CHECK(clEnqueueCopyBuffer(backend_ctx->queue, ew->data_device, backend_ctx->prealloc_moe_combine_w.buffer,
@@ -555,10 +557,10 @@ index 35ed9be..cdba772 100644
      cl_mem   w_dev = backend_ctx->prealloc_moe_combine_w.buffer;
      cl_ulong w_off = 0;
  
-@@ -12985,10 +13442,240 @@ static bool ggml_cl_fa_paged_overlap_on();
+@@ -16313,10 +16770,240 @@ static void ggml_cl_fewq_prepass(ggml_backend_opencl_context * ctx, const ggml_c
+ static bool ggml_cl_fa_paged_overlap_on();
  static bool ggml_cl_fa_paged_verify_on();   // 0129z: the verify-only arm's totals
  static int ggml_cl_fa_paged_verify_mode();   // 0130d: the graph start and the summary ask for =3
- static bool ggml_cl_fa_paged_timeline();    // 0130p: the roll-up and the summary ask for its counters
 +// 0278: the graph bracket. The node loop is the only place that knows which node a command belongs
 +// to, so it opens the record, names every node it reaches, says which ones it did not compute and
 +// which ones one launch covers together, and closes the record with the device's own times.
@@ -796,7 +798,7 @@ index 35ed9be..cdba772 100644
      // 0220: the Q8_0 2D GEMM's counts for this graph (GGML_OPENCL_Q8_2D_STATS=1 prints them at its end)
      backend_ctx->q8_2d_calls = backend_ctx->q8_2d_quants = backend_ctx->q8_2d_hits = 0;
      // 0205: the depth-mix arm's count for this graph, printed at the graph's end
-@@ -13070,6 +13757,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+@@ -16393,6 +17080,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
  
      for (int i = 0; i < cgraph->n_nodes; i++) {
          ggml_tensor * node = cgraph->nodes[i];
@@ -804,7 +806,7 @@ index 35ed9be..cdba772 100644
  
          // NOTE: this may oversynchronize by synchronizing with
          //       backends/devices which don't compute 'cgraph's
-@@ -13081,9 +13769,11 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+@@ -16404,9 +17092,11 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
          }
  
          if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
@@ -816,7 +818,7 @@ index 35ed9be..cdba772 100644
              continue;   // a gating op the GDN kernel computes itself (patch 0051)
          }
  
-@@ -13091,6 +13781,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+@@ -16414,6 +17104,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
          if (!backend_ctx->disable_fusion && node->op == GGML_OP_RMS_NORM && ggml_opencl_can_fuse_ngpt(backend_ctx, cgraph, i)) {
              ggml_cl_ngpt_fused(backend, cgraph->nodes + i);
              backend_ctx->ngpt_fused++;
@@ -824,7 +826,7 @@ index 35ed9be..cdba772 100644
              i += 6;
              continue;
          }
-@@ -13100,6 +13791,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+@@ -16423,6 +17114,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
              const int nf = ggml_opencl_can_fuse_scale_act(backend_ctx, cgraph, i, &act, &s2);
              if (nf > 0) {
                  ggml_cl_scale_act_fused(backend, cgraph, i, nf, act, s2);
@@ -832,7 +834,7 @@ index 35ed9be..cdba772 100644
                  i += nf - 1;
                  continue;
              }
-@@ -13109,12 +13801,14 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+@@ -16432,12 +17124,14 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
              ggml_opencl_cpy_run run;
              if (ggml_opencl_can_fuse_cpy_run(cgraph, i, &run) > 0) {
                  ggml_cl_cpy_run_fused(backend, run);
@@ -847,7 +849,7 @@ index 35ed9be..cdba772 100644
              i += 9;
              continue;
          }
-@@ -13122,17 +13816,20 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+@@ -16445,17 +17139,20 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
              ggml_opencl_topk_moe_sigmoid sig;
              if (ggml_opencl_can_fuse_topk_moe_sigmoid(backend_ctx, cgraph, i, &sig)) {
                  ggml_cl_topk_moe_sigmoid_fused(backend, cgraph, i, &sig);
@@ -868,7 +870,7 @@ index 35ed9be..cdba772 100644
              i += 2;
              continue;
          }
-@@ -13146,6 +13843,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+@@ -16469,6 +17166,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
              ggml_opencl_can_fuse_moe_bias_glu(cgraph, i)) {
              ggml_cl_moe_bias_glu_fused(backend, node, cgraph->nodes[i+1], cgraph->nodes[i+2],
                                         cgraph->nodes[i+3], cgraph->nodes[i+4]);
@@ -876,7 +878,7 @@ index 35ed9be..cdba772 100644
              i += 4;
              continue;
          }
-@@ -13158,6 +13856,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+@@ -16481,6 +17179,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
              const ggml_tensor * bias_combine_out = nullptr;
              if (ggml_opencl_can_fuse_moe_bias_combine(cgraph, i, &bias_combine_out)) {
                  ggml_cl_moe_bias_combine_fused(backend, node, cgraph->nodes[i+1], bias_combine_out);
@@ -884,7 +886,7 @@ index 35ed9be..cdba772 100644
                  i += 2 * (int)node->ne[1];   // ADD_ID + MUL + k VIEWs + (k-1) ADDs
                  continue;
              }
-@@ -13167,6 +13866,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+@@ -16490,6 +17189,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
              const ggml_tensor * combine_out = nullptr;
              if (ggml_opencl_can_fuse_moe_combine(cgraph, i, &combine_out)) {
                  ggml_cl_moe_combine_fused(backend, node, combine_out);
@@ -892,7 +894,7 @@ index 35ed9be..cdba772 100644
                  i += 2 * (int)node->ne[1] - 1;   // skip the k VIEWs + (k-1) ADDs
                  continue;
              }
-@@ -13178,6 +13878,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+@@ -16501,6 +17201,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
          if (!backend_ctx->disable_fusion && backend_ctx->fuse_rms_add &&
              ggml_opencl_can_fuse(backend_ctx, cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD })) {
              ggml_opencl_op_rms_norm_mul_add_fused(backend, node, cgraph->nodes[i+1], cgraph->nodes[i+2]);
@@ -900,7 +902,7 @@ index 35ed9be..cdba772 100644
              i += 2;
              continue;
          }
-@@ -13186,11 +13887,13 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+@@ -16509,11 +17210,13 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
          if (!backend_ctx->disable_fusion && backend_ctx->fuse_qk_norm_rope &&
              ggml_opencl_can_fuse(backend_ctx, cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE })) {
              ggml_opencl_op_rms_norm_rope_fused(backend, node, cgraph->nodes[i+1], cgraph->nodes[i+2]);
@@ -914,7 +916,7 @@ index 35ed9be..cdba772 100644
              i++;
              continue;
          }
-@@ -13222,6 +13925,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+@@ -16545,6 +17248,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
                      ggml_cl_gdn_snap snap;
                      snap.cpy_dst = cd;
                      if (ggml_cl_gated_delta_net_impl(backend, node, &snap)) {
@@ -922,7 +924,7 @@ index 35ed9be..cdba772 100644
                          i = j;   // the cpy is done
                          continue;
                      }
-@@ -13255,6 +13959,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+@@ -16578,6 +17282,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
                  CL_CHECK(clSetKernelArg(k, 5, sizeof(cl_ulong), &od));
                  size_t gws[] = { (size_t) ggml_nelements(m), 1, 1 };
                  bctx->enqueue_ndrange_kernel(k, 1, gws, nullptr, m);
@@ -930,7 +932,7 @@ index 35ed9be..cdba772 100644
                  i++;
                  continue;
              }
-@@ -13265,6 +13970,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+@@ -16588,6 +17293,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
              ggml_opencl_can_fuse(backend_ctx, cgraph, i, { GGML_OP_SSM_CONV, GGML_OP_ADD })) {
              const ggml_cl_conv_add_plan plan = ggml_cl_conv_add_match(cgraph, i);
              ggml_cl_ssm_conv_add(backend, node, plan.residual, cgraph->nodes[plan.i_add]);
@@ -938,7 +940,7 @@ index 35ed9be..cdba772 100644
              i = plan.i_add;   // the reshape (a view, no kernel) and the add are done
              continue;
          }
-@@ -13278,6 +13984,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+@@ -16601,6 +17307,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
              if (u->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32 && ggml_are_same_shape(u, node) &&
                  ggml_is_contiguous(u) && ggml_is_contiguous(node)) {
                  ggml_cl_ssm_conv_impl(backend, node->src[0], node->src[1], node, 1, u);
@@ -946,7 +948,7 @@ index 35ed9be..cdba772 100644
                  i++;
                  continue;
              }
-@@ -13294,6 +14001,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+@@ -16617,6 +17324,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
                  ggml_are_same_shape(sc, node)) {
                  static const bool red = getenv("GGML_OPENCL_FUSE_0049_RED") != nullptr && atoi(getenv("GGML_OPENCL_FUSE_0049_RED")) != 0;
                  ggml_cl_rms_norm_impl(backend, node->src[0], node, red ? 1.0f : s0, sc);   // red: the folded scale dropped
@@ -954,7 +956,7 @@ index 35ed9be..cdba772 100644
                  i++;
                  continue;
              }
-@@ -13309,6 +14017,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+@@ -16632,6 +17340,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
          if (backend_ctx->fuse_mm_glu && !backend_ctx->disable_fusion &&
              ggml_opencl_can_fuse(backend_ctx, cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU })) {
              ggml_cl_mul_mat_q4_k_glu_fused(backend, node, cgraph->nodes[i+1], cgraph->nodes[i+2]);
@@ -962,7 +964,7 @@ index 35ed9be..cdba772 100644
              i += 2;
              continue;
          }
-@@ -13372,6 +14081,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+@@ -16695,6 +17404,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
          }
      }
  
@@ -970,7 +972,7 @@ index 35ed9be..cdba772 100644
      return GGML_STATUS_SUCCESS;
  }
  
-@@ -16144,6 +16854,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+@@ -20832,6 +21542,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
          cl_event evt;
          ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
          CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
@@ -978,7 +980,7 @@ index 35ed9be..cdba772 100644
          CL_CHECK(clWaitForEvents(1, &evt));
          CL_CHECK(clReleaseMemObject(data_device));
  
-@@ -16264,6 +16975,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+@@ -21032,6 +21743,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
              cl_event evt;
              ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
              CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
@@ -986,7 +988,7 @@ index 35ed9be..cdba772 100644
              CL_CHECK(clWaitForEvents(1, &evt));
              CL_CHECK(clReleaseMemObject(data_device));
  
-@@ -16306,6 +17018,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+@@ -21074,6 +21786,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
          cl_event evt;
          ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
          CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
@@ -994,7 +996,7 @@ index 35ed9be..cdba772 100644
          CL_CHECK(clWaitForEvents(1, &evt));
          CL_CHECK(clReleaseMemObject(data_device));
  
-@@ -16422,6 +17135,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+@@ -21190,6 +21903,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
              cl_event evt;
              ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
              CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
@@ -1002,7 +1004,7 @@ index 35ed9be..cdba772 100644
              CL_CHECK(clWaitForEvents(1, &evt));
              CL_CHECK(clReleaseMemObject(data_device));
  
-@@ -16463,6 +17177,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+@@ -21231,6 +21945,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
          cl_event evt;
          ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
          CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
@@ -1010,7 +1012,7 @@ index 35ed9be..cdba772 100644
          CL_CHECK(clWaitForEvents(1, &evt));
          CL_CHECK(clReleaseMemObject(data_device));
  
-@@ -16552,6 +17267,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+@@ -21320,6 +22035,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
              cl_event evt;
              ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
              CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
@@ -1018,7 +1020,7 @@ index 35ed9be..cdba772 100644
              CL_CHECK(clWaitForEvents(1, &evt));
              CL_CHECK(clReleaseMemObject(data_device));
  
-@@ -16588,6 +17304,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+@@ -21356,6 +22072,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
                      cl_event evt;
                      ggml_cl_round_up_global_work_size(eg, el, 3);
                      CL_CHECK(clEnqueueNDRangeKernel(queue, ek, 3, NULL, eg, el, 0, NULL, &evt));
@@ -1026,7 +1028,7 @@ index 35ed9be..cdba772 100644
                      CL_CHECK(clWaitForEvents(1, &evt));
                  }
              }
-@@ -16612,6 +17329,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+@@ -21380,6 +22097,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
              cl_event evt;
              ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
              CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
@@ -1034,7 +1036,7 @@ index 35ed9be..cdba772 100644
              CL_CHECK(clWaitForEvents(1, &evt));
              CL_CHECK(clReleaseMemObject(data_device));
  
-@@ -16645,6 +17363,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+@@ -21413,6 +22131,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
          cl_event evt;
          ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
          CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
@@ -1042,7 +1044,7 @@ index 35ed9be..cdba772 100644
          CL_CHECK(clWaitForEvents(1, &evt));
          CL_CHECK(clReleaseMemObject(data_device));
  
-@@ -16730,6 +17449,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+@@ -21498,6 +22217,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
              cl_event evt;
              ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
              CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
@@ -1050,7 +1052,7 @@ index 35ed9be..cdba772 100644
              CL_CHECK(clWaitForEvents(1, &evt));
              CL_CHECK(clReleaseMemObject(data_device));
  
-@@ -16765,6 +17485,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+@@ -21533,6 +22253,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
              cl_event evt;
              ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
              CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
@@ -1058,7 +1060,7 @@ index 35ed9be..cdba772 100644
              CL_CHECK(clWaitForEvents(1, &evt));
              CL_CHECK(clReleaseMemObject(data_device));
  
-@@ -16801,6 +17522,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+@@ -21569,6 +22290,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
          cl_event evt;
          ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
          CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
@@ -1066,7 +1068,7 @@ index 35ed9be..cdba772 100644
          CL_CHECK(clWaitForEvents(1, &evt));
          CL_CHECK(clReleaseMemObject(data_device));
  
-@@ -16864,6 +17586,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+@@ -21632,6 +22354,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
              cl_event evt;
              ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
              CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
@@ -1074,7 +1076,7 @@ index 35ed9be..cdba772 100644
              CL_CHECK(clWaitForEvents(1, &evt));
              CL_CHECK(clReleaseMemObject(data_device));
              tensor->extra = extra;
-@@ -16897,6 +17620,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+@@ -21665,6 +22388,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
          cl_event evt;
          ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
          CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
@@ -1082,7 +1084,7 @@ index 35ed9be..cdba772 100644
          CL_CHECK(clWaitForEvents(1, &evt));
          CL_CHECK(clReleaseMemObject(data_device));
  
-@@ -16992,6 +17716,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+@@ -21773,6 +22497,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
          cl_event evt;
          ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
          CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
@@ -1090,7 +1092,7 @@ index 35ed9be..cdba772 100644
          CL_CHECK(clWaitForEvents(1, &evt));
          CL_CHECK(clReleaseMemObject(data_device));
  
-@@ -17022,6 +17747,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+@@ -21803,6 +22528,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
                  cl_event evt;
                  ggml_cl_round_up_global_work_size(eg, el, 3);
                  CL_CHECK(clEnqueueNDRangeKernel(queue, ek, 3, NULL, eg, el, 0, NULL, &evt));
@@ -1098,7 +1100,7 @@ index 35ed9be..cdba772 100644
                  CL_CHECK(clWaitForEvents(1, &evt));
              }
          }
-@@ -17083,6 +17809,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+@@ -21864,6 +22590,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
          cl_event evt;
          ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
          CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
@@ -1106,7 +1108,7 @@ index 35ed9be..cdba772 100644
          CL_CHECK(clWaitForEvents(1, &evt));
          CL_CHECK(clReleaseMemObject(data_device));
  
-@@ -17181,6 +17908,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+@@ -22043,6 +22770,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
              cl_event evt;
              ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
              CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
@@ -1114,7 +1116,7 @@ index 35ed9be..cdba772 100644
              CL_CHECK(clWaitForEvents(1, &evt));
              CL_CHECK(clReleaseMemObject(data_device));
  
-@@ -17226,6 +17954,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+@@ -22088,6 +22816,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
              cl_event tevt;
              ggml_cl_round_up_global_work_size(gws, lws, 3);
              CL_CHECK(clEnqueueNDRangeKernel(queue, tk, 3, NULL, gws, lws, 0, NULL, &tevt));
@@ -1122,7 +1124,7 @@ index 35ed9be..cdba772 100644
              CL_CHECK(clWaitForEvents(1, &tevt));
              CL_CHECK(clReleaseMemObject(data_device));
  
-@@ -17261,6 +17990,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+@@ -22123,6 +22852,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
          cl_event evt;
          ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
          CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
@@ -1130,7 +1132,7 @@ index 35ed9be..cdba772 100644
          CL_CHECK(clWaitForEvents(1, &evt));
          CL_CHECK(clReleaseMemObject(data_device));
  
-@@ -17392,6 +18122,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+@@ -22254,6 +22984,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
              cl_event evt;
              ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
              CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
@@ -1138,7 +1140,7 @@ index 35ed9be..cdba772 100644
              CL_CHECK(clWaitForEvents(1, &evt));
              CL_CHECK(clReleaseMemObject(data_device));
  
-@@ -17430,6 +18161,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+@@ -22292,6 +23023,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
                      cl_event evt;
                      ggml_cl_round_up_global_work_size(eg, el, 3);
                      CL_CHECK(clEnqueueNDRangeKernel(queue, ek, 3, NULL, eg, el, 0, NULL, &evt));
@@ -1146,7 +1148,7 @@ index 35ed9be..cdba772 100644
                      CL_CHECK(clWaitForEvents(1, &evt));
                  }
              }
-@@ -17467,6 +18199,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+@@ -22329,6 +23061,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
          cl_event evt;
          ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
          CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
@@ -1154,7 +1156,7 @@ index 35ed9be..cdba772 100644
          CL_CHECK(clWaitForEvents(1, &evt));
          CL_CHECK(clReleaseMemObject(data_device));
  
-@@ -17592,6 +18325,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+@@ -22454,6 +23187,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
              cl_event evt;
              ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
              CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
@@ -1162,7 +1164,7 @@ index 35ed9be..cdba772 100644
              CL_CHECK(clWaitForEvents(1, &evt));
              CL_CHECK(clReleaseMemObject(data_device));
  
-@@ -17662,6 +18396,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+@@ -22524,6 +23258,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
              cl_event evt;
              ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
              CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
@@ -1170,7 +1172,7 @@ index 35ed9be..cdba772 100644
              CL_CHECK(clWaitForEvents(1, &evt));
              CL_CHECK(clReleaseMemObject(data_device));
  
-@@ -17701,6 +18436,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+@@ -22563,6 +23298,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
          cl_event evt;
          ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
          CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
@@ -1178,7 +1180,7 @@ index 35ed9be..cdba772 100644
          CL_CHECK(clWaitForEvents(1, &evt));
          CL_CHECK(clReleaseMemObject(data_device));
  
-@@ -17787,6 +18523,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+@@ -22648,6 +23384,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
          cl_event evt;
          ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
          CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
@@ -1186,7 +1188,7 @@ index 35ed9be..cdba772 100644
          CL_CHECK(clWaitForEvents(1, &evt));
          CL_CHECK(clReleaseMemObject(data_device));
          CL_CHECK(clReleaseEvent(evt));
-@@ -17873,6 +18610,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
+@@ -23193,6 +23930,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
              cl_event evt;
              ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
              CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
@@ -1194,7 +1196,7 @@ index 35ed9be..cdba772 100644
              CL_CHECK(clWaitForEvents(1, &evt));
              CL_CHECK(clEnqueueReadBuffer(queue, buf_unpacked.buffer, CL_TRUE, offset, size, data, 0, NULL, NULL));
              return;
-@@ -17894,6 +18632,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
+@@ -23214,6 +23952,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
          cl_event evt;
          ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
          CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
@@ -1202,7 +1204,7 @@ index 35ed9be..cdba772 100644
          CL_CHECK(clWaitForEvents(1, &evt));
          CL_CHECK(clEnqueueReadBuffer(queue, data_device, CL_TRUE, offset, size, data, 0, NULL, NULL));
          CL_CHECK(clReleaseMemObject(data_device));
-@@ -17942,6 +18681,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
+@@ -23309,6 +24048,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
              ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
              CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
                  global_work_size, local_work_size, 0, NULL, &evt));
@@ -1210,7 +1212,7 @@ index 35ed9be..cdba772 100644
              CL_CHECK(clWaitForEvents(1, &evt));
              CL_CHECK(clEnqueueReadBuffer(
                  queue, data_device, CL_TRUE, offset,
-@@ -17989,7 +18729,8 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
+@@ -23356,7 +24096,8 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
              CL_CHECK(clSetKernelArg(kernel, 4, sizeof(cl_uchar), &mask_F0));
  
              ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
@@ -1220,7 +1222,7 @@ index 35ed9be..cdba772 100644
              CL_CHECK(clEnqueueReadBuffer(queue, buf_unpacked.buffer, CL_TRUE, offset, size, data, 0, NULL, NULL));
              return;
          }
-@@ -18010,6 +18751,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
+@@ -23377,6 +24118,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
          ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
          CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
              global_work_size, local_work_size, 0, NULL, &evt));
@@ -1228,7 +1230,7 @@ index 35ed9be..cdba772 100644
          CL_CHECK(clWaitForEvents(1, &evt));
          CL_CHECK(clEnqueueReadBuffer(
              queue, data_device, CL_TRUE, offset,
-@@ -18043,6 +18785,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
+@@ -23410,6 +24152,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
              ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
              CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
                  global_work_size, local_work_size, 0, NULL, &evt));
@@ -1236,7 +1238,7 @@ index 35ed9be..cdba772 100644
              CL_CHECK(clWaitForEvents(1, &evt));
              CL_CHECK(clEnqueueReadBuffer(
                  queue, data_device, CL_TRUE, offset,
-@@ -18091,7 +18834,8 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
+@@ -23458,7 +24201,8 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
              CL_CHECK(clSetKernelArg(kernel, 5, sizeof(cl_uchar), &mask_F0));
  
              ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
@@ -1246,7 +1248,7 @@ index 35ed9be..cdba772 100644
              CL_CHECK(clEnqueueReadBuffer(queue, buf_unpacked.buffer, CL_TRUE, offset, size, data, 0, NULL, NULL));
              return;
          }
-@@ -18113,6 +18857,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
+@@ -23480,6 +24224,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
          ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
          CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
              global_work_size, local_work_size, 0, NULL, &evt));
@@ -1254,7 +1256,7 @@ index 35ed9be..cdba772 100644
          CL_CHECK(clWaitForEvents(1, &evt));
          CL_CHECK(clEnqueueReadBuffer(
              queue, data_device, CL_TRUE, offset,
-@@ -18148,6 +18893,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
+@@ -23515,6 +24260,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
              ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
              CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
                  global_work_size, local_work_size, 0, NULL, &evt));
@@ -1262,7 +1264,7 @@ index 35ed9be..cdba772 100644
              CL_CHECK(clWaitForEvents(1, &evt));
              CL_CHECK(clEnqueueReadBuffer(
                  queue, data_device, CL_TRUE, offset,
-@@ -18194,7 +18940,8 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
+@@ -23561,7 +24307,8 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
              CL_CHECK(clSetKernelArg(kernel, 5, sizeof(cl_uchar), &mask_F0));
  
              ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
@@ -1272,7 +1274,7 @@ index 35ed9be..cdba772 100644
              CL_CHECK(clEnqueueReadBuffer(queue, buf_unpacked.buffer, CL_TRUE, offset, size, data, 0, NULL, NULL));
              return;
          }
-@@ -18218,6 +18965,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
+@@ -23585,6 +24332,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
          ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
          CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
              global_work_size, local_work_size, 0, NULL, &evt));
@@ -1280,7 +1282,7 @@ index 35ed9be..cdba772 100644
          CL_CHECK(clWaitForEvents(1, &evt));
          CL_CHECK(clEnqueueReadBuffer(
              queue, data_device, CL_TRUE, offset,
-@@ -18254,6 +19002,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
+@@ -23621,6 +24369,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
              ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
              CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
                  global_work_size, local_work_size, 0, NULL, &evt));
@@ -1288,7 +1290,7 @@ index 35ed9be..cdba772 100644
              CL_CHECK(clWaitForEvents(1, &evt));
              CL_CHECK(clEnqueueReadBuffer(
                  queue, data_device, CL_TRUE, offset,
-@@ -18306,7 +19055,8 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
+@@ -23673,7 +24422,8 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
              CL_CHECK(clSetKernelArg(kernel, 6, sizeof(cl_uchar), &mask_F0));
  
              ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
@@ -1298,7 +1300,7 @@ index 35ed9be..cdba772 100644
              CL_CHECK(clEnqueueReadBuffer(queue, buf_unpacked.buffer, CL_TRUE, offset, size, data, 0, NULL, NULL));
              return;
          }
-@@ -18330,6 +19080,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
+@@ -23697,6 +24447,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
          ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
          CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
              global_work_size, local_work_size, 0, NULL, &evt));
@@ -1306,7 +1308,7 @@ index 35ed9be..cdba772 100644
          CL_CHECK(clWaitForEvents(1, &evt));
          CL_CHECK(clEnqueueReadBuffer(
              queue, data_device, CL_TRUE, offset,
-@@ -18363,6 +19114,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
+@@ -23730,6 +24481,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
              ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
              CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
                  global_work_size, local_work_size, 0, NULL, &evt));
@@ -1314,7 +1316,7 @@ index 35ed9be..cdba772 100644
              CL_CHECK(clWaitForEvents(1, &evt));
              CL_CHECK(clEnqueueReadBuffer(
                  queue, data_device, CL_TRUE, offset,
-@@ -18384,6 +19136,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
+@@ -23751,6 +24503,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
          ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
          CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
              global_work_size, local_work_size, 0, NULL, &evt));
@@ -1322,7 +1324,7 @@ index 35ed9be..cdba772 100644
          CL_CHECK(clWaitForEvents(1, &evt));
          CL_CHECK(clEnqueueReadBuffer(
              queue, data_device, CL_TRUE, offset,
-@@ -18430,6 +19183,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
+@@ -23797,6 +24550,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
              ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
              CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
                  global_work_size, local_work_size, 0, NULL, &evt));
@@ -1330,7 +1332,7 @@ index 35ed9be..cdba772 100644
              CL_CHECK(clWaitForEvents(1, &evt));
  
              CL_CHECK(clEnqueueReadBuffer(
-@@ -18451,6 +19205,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
+@@ -23818,6 +24572,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
          ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
          CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
              global_work_size, local_work_size, 0, NULL, &evt));
@@ -1338,7 +1340,7 @@ index 35ed9be..cdba772 100644
          CL_CHECK(clWaitForEvents(1, &evt));
          CL_CHECK(clEnqueueReadBuffer(
              queue, data_device, CL_TRUE, offset,
-@@ -18503,7 +19258,8 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
+@@ -23870,7 +24625,8 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
              size_t local_work_size[] = {1, 1, 1};
  
              ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
@@ -1348,7 +1350,7 @@ index 35ed9be..cdba772 100644
              CL_CHECK(clEnqueueReadBuffer(queue, buf_unpacked.buffer, CL_TRUE, offset, size, data, 0, NULL, NULL));
              return;
          }
-@@ -18523,6 +19279,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
+@@ -23890,6 +24646,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
          ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
          CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
              global_work_size, local_work_size, 0, NULL, &evt));
@@ -1356,7 +1358,7 @@ index 35ed9be..cdba772 100644
          CL_CHECK(clWaitForEvents(1, &evt));
          CL_CHECK(clEnqueueReadBuffer(
              queue, data_device, CL_TRUE, offset,
-@@ -18614,6 +19371,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
+@@ -24036,6 +24793,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
              ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
              CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
                  global_work_size, local_work_size, 0, NULL, &evt));
@@ -1364,7 +1366,7 @@ index 35ed9be..cdba772 100644
              CL_CHECK(clWaitForEvents(1, &evt));
              CL_CHECK(clEnqueueReadBuffer(
                  queue, data_device, CL_TRUE, offset,
-@@ -18664,7 +19422,8 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
+@@ -24086,7 +24844,8 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
  
              ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
              CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
@@ -1374,7 +1376,7 @@ index 35ed9be..cdba772 100644
              CL_CHECK(clEnqueueReadBuffer(queue, data_device, CL_TRUE, offset,
                  size, data, 0, NULL, NULL));
              CL_CHECK(clReleaseMemObject(data_device));
-@@ -18688,6 +19447,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
+@@ -24110,6 +24869,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
          ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
          CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
              global_work_size, local_work_size, 0, NULL, &evt));
@@ -1382,7 +1384,7 @@ index 35ed9be..cdba772 100644
          CL_CHECK(clWaitForEvents(1, &evt));
          CL_CHECK(clEnqueueReadBuffer(
              queue, data_device, CL_TRUE, offset,
-@@ -18731,6 +19491,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
+@@ -24153,6 +24913,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
              ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
              CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
                  global_work_size, local_work_size, 0, NULL, &evt));
@@ -1390,7 +1392,7 @@ index 35ed9be..cdba772 100644
              CL_CHECK(clWaitForEvents(1, &evt));
              CL_CHECK(clEnqueueReadBuffer(
                  queue, data_device, CL_TRUE, offset,
-@@ -18789,7 +19550,8 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
+@@ -24211,7 +24972,8 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
  
              ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
              CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
@@ -1400,7 +1402,7 @@ index 35ed9be..cdba772 100644
              CL_CHECK(clEnqueueReadBuffer(queue, data_device, CL_TRUE, offset,
                  size, data, 0, NULL, NULL));
              CL_CHECK(clReleaseMemObject(data_device));
-@@ -18814,6 +19576,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
+@@ -24236,6 +24998,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
          ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
          CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
              global_work_size, local_work_size, 0, NULL, &evt));
@@ -1408,7 +1410,7 @@ index 35ed9be..cdba772 100644
          CL_CHECK(clWaitForEvents(1, &evt));
          CL_CHECK(clEnqueueReadBuffer(
              queue, data_device, CL_TRUE, offset,
-@@ -18909,6 +19672,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
+@@ -24331,6 +25094,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
              ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
              CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
                  global_work_size, local_work_size, 0, NULL, &evt));
@@ -1416,7 +1418,7 @@ index 35ed9be..cdba772 100644
              CL_CHECK(clWaitForEvents(1, &evt));
              CL_CHECK(clEnqueueReadBuffer(
                  queue, data_device, CL_TRUE, offset,
-@@ -18973,6 +19737,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
+@@ -24395,6 +25159,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
              cl_event evt;
              ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
              CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
@@ -1424,7 +1426,7 @@ index 35ed9be..cdba772 100644
              CL_CHECK(clWaitForEvents(1, &evt));
              CL_CHECK(clEnqueueReadBuffer(queue, buf_unpacked.buffer, CL_TRUE, offset, size, data, 0, NULL, NULL));
  
-@@ -19001,6 +19766,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
+@@ -24423,6 +25188,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
          ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
          CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL,
              global_work_size, local_work_size, 0, NULL, &evt));
@@ -1432,7 +1434,7 @@ index 35ed9be..cdba772 100644
          CL_CHECK(clWaitForEvents(1, &evt));
          CL_CHECK(clEnqueueReadBuffer(
              queue, data_device, CL_TRUE, offset,
-@@ -19036,6 +19802,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
+@@ -24458,6 +25224,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
          cl_event evt;
          ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
          CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, 3, NULL, global_work_size, local_work_size, 0, NULL, &evt));
@@ -1440,7 +1442,7 @@ index 35ed9be..cdba772 100644
          CL_CHECK(clWaitForEvents(1, &evt));
          CL_CHECK(clReleaseEvent(evt));
  
-@@ -19070,7 +19837,8 @@ static void ggml_backend_opencl_buffer_clear(ggml_backend_buffer_t buffer, uint8
+@@ -24492,7 +25259,8 @@ static void ggml_backend_opencl_buffer_clear(ggml_backend_buffer_t buffer, uint8
          return;
      }
      for (cl_mem buf : ctx->buffer) {
@@ -1450,7 +1452,7 @@ index 35ed9be..cdba772 100644
      }
      CL_CHECK(clFinish(queue));
  }
-@@ -19968,7 +20736,8 @@ static void ggml_cl_miss_publish(ggml_backend_opencl_context * ctx, const ggml_t
+@@ -25394,7 +26162,8 @@ static void ggml_cl_miss_publish(ggml_backend_opencl_context * ctx, const ggml_t
      CL_CHECK(clSetKernelArg(k, 9, sizeof(int),      &n_cpu_max));
      size_t gws[1] = { 256 }, lws[1] = { 256 };
      ggml_cl_round_up_global_work_size(gws, lws, 1);
@@ -1460,7 +1462,7 @@ index 35ed9be..cdba772 100644
      CL_CHECK(clFlush(ctx->queue));   // the publish must reach the card: the CPU spins on it
      // the coordinator's job
      ggml_cl_miss_pool & P = *g_miss_pool;
-@@ -20001,7 +20770,8 @@ static void ggml_cl_miss_merge(ggml_backend_opencl_context * ctx, const ggml_ten
+@@ -25427,7 +26196,8 @@ static void ggml_cl_miss_merge(ggml_backend_opencl_context * ctx, const ggml_ten
      CL_CHECK(clSetKernelArg(k, 6, sizeof(int),      &y_rows));
      size_t gws[1] = { 256 }, lws[1] = { 256 };
      ggml_cl_round_up_global_work_size(gws, lws, 1);
@@ -1470,7 +1472,7 @@ index 35ed9be..cdba772 100644
  }
  
  // an expert cache's gather mirror, allocated at load (not inside a request)
-@@ -20664,10 +21434,13 @@ static void ggml_backend_opencl_exchange_slices(ggml_tensor * a, int64_t sa, ggm
+@@ -26090,10 +26860,13 @@ static void ggml_backend_opencl_exchange_slices(ggml_tensor * a, int64_t sa, ggm
              CL_CHECK(clEnqueueWriteBuffer(queue, scratch.buffer, CL_FALSE, 0, per, rb[i].usm + (size_t) sb * per, 0, NULL, NULL));
              CL_CHECK(clEnqueueReadBuffer(queue, ra[i].mem, CL_FALSE, oa, per, rb[i].usm + (size_t) sb * per, 0, NULL, NULL));
          } else {
@@ -1487,7 +1489,7 @@ index 35ed9be..cdba772 100644
      }
  }
  
-@@ -20681,7 +21454,7 @@ static ggml_backend_opencl_context * ggml_cl_adapt_ctx(const ggml_tensor * t) {
+@@ -26107,7 +26880,7 @@ static ggml_backend_opencl_context * ggml_cl_adapt_ctx(const ggml_tensor * t) {
      ggml_backend_opencl_context * bctx = dev_ctx->backend_ctx;
      if (bctx->astream.q == nullptr) {
          cl_int err;
@@ -1496,7 +1498,7 @@ index 35ed9be..cdba772 100644
      }
      return bctx;
  }
-@@ -20699,7 +21472,8 @@ static void ggml_backend_opencl_adapt_copy(ggml_tensor * dst, int64_t di, const
+@@ -26125,7 +26898,8 @@ static void ggml_backend_opencl_adapt_copy(ggml_tensor * dst, int64_t di, const
          GGML_ASSERT(rd[i].per == rs[i].per);
          const size_t per = rd[i].per, od = rd[i].off + (size_t) di * per, os = rs[i].off + (size_t) si * per;
          if (rd[i].mem && rs[i].mem) {
@@ -1506,7 +1508,7 @@ index 35ed9be..cdba772 100644
          } else if (rd[i].mem) {
              CL_CHECK(clEnqueueWriteBuffer(q, rd[i].mem, CL_FALSE, od, per, rs[i].usm + (size_t) si * per, 0, NULL, NULL));
          } else if (rs[i].mem) {
-@@ -20808,7 +21582,8 @@ static void ggml_backend_opencl_lend_write(ggml_tensor * dst, int64_t di, ggml_t
+@@ -26234,7 +27008,8 @@ static void ggml_backend_opencl_lend_write(ggml_tensor * dst, int64_t di, ggml_t
              // host memcpy the caller would have had to keep alive
              CL_CHECK(clEnqueueWriteBuffer(queue, rd[i].mem, CL_FALSE, od, (size_t) n * per, rs[i].usm + os, 0, NULL, NULL));
          } else if (rd[i].mem != nullptr && rs[i].mem != nullptr) {
@@ -1516,7 +1518,7 @@ index 35ed9be..cdba772 100644
          } else if (rd[i].usm != nullptr && rs[i].mem != nullptr) {
              CL_CHECK(clEnqueueReadBuffer(queue, rs[i].mem, CL_FALSE, os, (size_t) n * per, rd[i].usm + od, 0, NULL, NULL));
          } else {
-@@ -20846,7 +21621,8 @@ static void ggml_backend_opencl_lend_zero(ggml_tensor * dst, int64_t row) {
+@@ -26272,7 +27047,8 @@ static void ggml_backend_opencl_lend_zero(ggml_tensor * dst, int64_t row) {
          backend_ctx->prealloc_lend_zero.allocate(backend_ctx->context, max_per);
          static const cl_uchar z = 0;
          CL_CHECK(clEnqueueFillBuffer(queue, backend_ctx->prealloc_lend_zero.buffer, &z, sizeof(z), 0,
@@ -1526,7 +1528,7 @@ index 35ed9be..cdba772 100644
          CL_CHECK(clFinish(queue));   // the page's zeros are the page's, not whatever the allocation held
          backend_ctx->lend_zero_ready = true;
      }
-@@ -20856,7 +21632,8 @@ static void ggml_backend_opencl_lend_zero(ggml_tensor * dst, int64_t row) {
+@@ -26282,7 +27058,8 @@ static void ggml_backend_opencl_lend_zero(ggml_tensor * dst, int64_t row) {
              continue;
          }
          CL_CHECK(clEnqueueCopyBuffer(queue, backend_ctx->prealloc_lend_zero.buffer, r[i].mem, 0,
@@ -1536,7 +1538,7 @@ index 35ed9be..cdba772 100644
      }
  }
  
-@@ -25213,7 +25990,8 @@ static bool ggml_cl_flash_attn_reconstruct_aos(
+@@ -30638,7 +31415,8 @@ static bool ggml_cl_flash_attn_reconstruct_aos(
      size_t local_work_size[]  = { 1, 1, 1 };
      ggml_cl_round_up_global_work_size(global_work_size, local_work_size, 3);
      CL_CHECK(clEnqueueNDRangeKernel(backend_ctx->queue, kernel, 3, NULL,
@@ -1546,7 +1548,7 @@ index 35ed9be..cdba772 100644
  
      out_buf    = temp.data;
      out_offset = tensor->view_offs;
-@@ -25293,7 +26071,8 @@ static bool ggml_cl_flash_attn_dequant_kv_gpu(
+@@ -30718,7 +31496,8 @@ static bool ggml_cl_flash_attn_dequant_kv_gpu(
  
      size_t global_ws[3] = { (size_t) nblk0_arg, (size_t) ne1_arg, (size_t) ne2_arg * (size_t) ne3_arg };
      CL_CHECK(clEnqueueNDRangeKernel(backend_ctx->queue, kernel, 3, NULL,
@@ -1556,15 +1558,15 @@ index 35ed9be..cdba772 100644
  
      out_buf    = temp.data;
      out_offset = 0;
-@@ -26590,6 +27369,7 @@ static void ggml_cl_fa_paged_delay(ggml_backend_opencl_context * ctx) {
+@@ -32739,6 +33518,7 @@ static void ggml_cl_fa_paged_delay(ggml_backend_opencl_context * ctx) {
      CL_CHECK(clSetKernelArg(o.delay_kernel, 1, sizeof(cl_uint), &nn));
      const size_t gws[1] = { 1 };
      CL_CHECK(clEnqueueNDRangeKernel(ctx->queue, o.delay_kernel, 1, nullptr, gws, nullptr, 0, nullptr, nullptr));
 +    ggml_cl_ftrace_launch(ctx, o.delay_kernel, nullptr);
-     ++o.delay_kernels;   // 0130r: the request's summary says how many spans were lengthened
  }
  
-@@ -26859,7 +27639,8 @@ static void ggml_cl_fa_paged_overlap_graph(ggml_backend_opencl_context * ctx) {
+ // 0129n (C7): the streamed pages of `dst` from its USM host store into its ring on `cq`.
+@@ -33007,7 +33787,8 @@ static void ggml_cl_fa_paged_overlap_graph(ggml_backend_opencl_context * ctx) {
          // the queue exactly as before (properties 0). The compute queue's profiling is the
          // build's GGML_OPENCL_PROFILING, not a runtime choice.
          const cl_command_queue_properties cqp = ggml_cl_fa_paged_timeline() ? CL_QUEUE_PROFILING_ENABLE : 0;
@@ -1574,7 +1576,7 @@ index 35ed9be..cdba772 100644
          CL_CHECK(err);
      }
      if (ggml_cl_fa_paged_timeline() && o.tl_graph < 0 && o.tl_graphs_seen <= 4 && o.tl.empty()) {
-@@ -27247,7 +28028,8 @@ static void ggml_cl_fa_paged_verify(ggml_backend_opencl_context * ctx, const ggm
+@@ -33382,7 +34163,8 @@ static void ggml_cl_fa_paged_verify(ggml_backend_opencl_context * ctx, const ggm
          CL_CHECK(clSetKernelArg(o.verify_kernel, 6, sizeof(cl_mem), &out));
          size_t gws[2] = { (size_t) nc, gy };
          CL_CHECK(clEnqueueNDRangeKernel(ctx->queue, o.verify_kernel, 2, nullptr, gws, nullptr,
@@ -1584,7 +1586,7 @@ index 35ed9be..cdba772 100644
          std::vector<uint32_t> dev((size_t) nc*gy);
          CL_CHECK(clEnqueueReadBuffer(ctx->queue, out, CL_TRUE, 0, dev.size()*sizeof(uint32_t),
                  dev.data(), 0, nullptr, nullptr));
-@@ -27313,6 +28095,7 @@ static void ggml_cl_fa_paged_verify3_hash_read(ggml_backend_opencl_context * ctx
+@@ -33448,6 +34230,7 @@ static void ggml_cl_fa_paged_verify3_hash_read(ggml_backend_opencl_context * ctx
      cl_event wl[1] = { ws != nullptr ? *ws : nullptr };
      CL_CHECK(clEnqueueNDRangeKernel(ctx->queue, o.verify_kernel, 2, nullptr, gws, nullptr,
              nw, nw ? wl : nullptr, kev));
@@ -1592,15 +1594,15 @@ index 35ed9be..cdba772 100644
      host.resize((size_t) nc*gy);
      // CL_FALSE: the graph does not wait for it; the event is waited at the next graph's start
      CL_CHECK(clEnqueueReadBuffer(ctx->queue, out, CL_FALSE, 0, host.size()*sizeof(uint32_t),
-@@ -27400,6 +28183,7 @@ static void ggml_cl_fa_paged_verify3_post(ggml_backend_opencl_context * ctx, boo
+@@ -33530,6 +34313,7 @@ static void ggml_cl_fa_paged_verify3_post(ggml_backend_opencl_context * ctx, boo
          const unsigned char pat = 0xA5;
          const cl_ulong off = e.base[0] + (cl_ulong) e.rows[0] * e.stride[0];
          CL_CHECK(clEnqueueFillBuffer(ctx->queue, e.buf[0], &pat, 1, off, 1, 0, nullptr, nullptr));
 +        ggml_cl_ftrace_command(ctx, "clEnqueueFillBuffer", nullptr);
          o.v_self3_done = 1;
-         ++o.self3_writes;   // 0130r: the request's summary counts the injected write
          GGML_LOG_WARN("ggml_opencl: paged FA post-FA self-test: node %d page %d chunk 0 one byte written after the FA\n",
-@@ -27464,7 +28248,8 @@ static void ggml_cl_fa_paged_verify4_selftest(ggml_backend_opencl_context * ctx,
+                 e.node, e.pages[0]);
+@@ -33593,7 +34377,8 @@ static void ggml_cl_fa_paged_verify4_selftest(ggml_backend_opencl_context * ctx,
      if (e == nullptr || e->rows.empty()) return;
      const unsigned char pat = 0xA5;
      const cl_ulong off = e->base[0] + (cl_ulong) e->rows[0] * e->stride[0];
@@ -1610,7 +1612,7 @@ index 35ed9be..cdba772 100644
      o.v_self4_done = 1;
      ++o.self4_writes;
      GGML_LOG_WARN("ggml_opencl: paged FA post-read self-test: node %d page %d chunk 0 one byte written "
-@@ -27740,9 +28525,11 @@ static void ggml_cl_fa_kv_stream_pages(ggml_backend_opencl_context * backend_ctx
+@@ -33869,9 +34654,11 @@ static void ggml_cl_fa_kv_stream_pages(ggml_backend_opencl_context * backend_ctx
                             (unsigned long long) (sv_off + (cl_ulong) p*vb), vb, hv_size);
              }
              CL_CHECK(clEnqueueCopyBuffer(cq, sk, k_buf, so + (cl_ulong) p*kb,
@@ -1624,7 +1626,7 @@ index 35ed9be..cdba772 100644
          } else {
              CL_CHECK(clEnqueueWriteBuffer(cq, k_buf, CL_FALSE, dk, (size_t) kb,
                                            hk + (size_t) p*kb, nw, nw ? wl : NULL, NULL));
-@@ -31288,9 +32075,11 @@ static void ggml_cl_mul_mat_q4_0_f32_adreno_ila(ggml_backend_t backend, const gg
+@@ -37723,9 +38510,11 @@ static void ggml_cl_mul_mat_q4_0_f32_adreno_ila(ggml_backend_t backend, const gg
                  (size_t)K * N_pad * sizeof(float), NULL, &err), err));
              const float zero = 0.0f;
              CL_CHECK(clEnqueueFillBuffer(backend_ctx->queue, b_padded, &zero, sizeof(zero),
@@ -1638,7 +1640,7 @@ index 35ed9be..cdba772 100644
          } else {
              region.origin = offset1;
              region.size   = (size_t)K * N * sizeof(float);
-@@ -33198,8 +33987,10 @@ static void ggml_cl_mul_mat_q4_k_f32_adreno_ila(ggml_backend_t backend, const gg
+@@ -40338,8 +41127,10 @@ static void ggml_cl_mul_mat_q4_k_f32_adreno_ila(ggml_backend_t backend, const gg
          } else {
              CL_CHECK((b_padded = clCreateBuffer(context, CL_MEM_READ_WRITE, (size_t)K * N_pad * sizeof(float), NULL, &err), err));
              const float zero = 0.0f;
@@ -1651,7 +1653,7 @@ index 35ed9be..cdba772 100644
              b_buf = b_padded;
          }
  
-@@ -33931,8 +34722,10 @@ static void ggml_cl_mul_mat_q6_K_f32_adreno_ila(ggml_backend_t backend, const gg
+@@ -41342,8 +42133,10 @@ static void ggml_cl_mul_mat_q6_K_f32_adreno_ila(ggml_backend_t backend, const gg
          } else {
              CL_CHECK((b_padded = clCreateBuffer(context, CL_MEM_READ_WRITE, (size_t)K * N_pad * sizeof(float), NULL, &err), err));
              const float zero = 0.0f;
@@ -1664,7 +1666,7 @@ index 35ed9be..cdba772 100644
              b_buf = b_padded;
          }
  
-@@ -34519,8 +35312,10 @@ static void ggml_cl_mul_mat_q5_K_f32_adreno_ila(ggml_backend_t backend, const gg
+@@ -42080,8 +42873,10 @@ static void ggml_cl_mul_mat_q5_K_f32_adreno_ila(ggml_backend_t backend, const gg
          } else {
              CL_CHECK((b_padded = clCreateBuffer(context, CL_MEM_READ_WRITE, (size_t)K * N_pad * sizeof(float), NULL, &err), err));
              const float zero = 0.0f;
@@ -1677,7 +1679,7 @@ index 35ed9be..cdba772 100644
              b_buf = b_padded;
          }
  
-@@ -34912,7 +35707,8 @@ static cl_mem ggml_cl_mul_mat_dequant_quant_to_f16(
+@@ -42483,7 +43278,8 @@ static cl_mem ggml_cl_mul_mat_dequant_quant_to_f16(
              size_t gws[] = { (size_t)(((p_ne01 + 63) / 64) * 64), 1, 1 };
              size_t lws[] = { 64, 1, 1 };
              ggml_cl_round_up_global_work_size(gws, lws, 3);
@@ -1687,7 +1689,7 @@ index 35ed9be..cdba772 100644
              restored = true;
          } else if (tensor->type == GGML_TYPE_Q4_0 &&
                     use_adreno_kernels(backend_ctx, parent) &&
-@@ -34937,7 +35733,8 @@ static cl_mem ggml_cl_mul_mat_dequant_quant_to_f16(
+@@ -42508,7 +43304,8 @@ static cl_mem ggml_cl_mul_mat_dequant_quant_to_f16(
              size_t gws[] = { n_blk, 1, 1 };
              size_t lws[] = { 1, 1, 1 };
              ggml_cl_round_up_global_work_size(gws, lws, 3);
@@ -1697,7 +1699,7 @@ index 35ed9be..cdba772 100644
  
              CL_CHECK(clReleaseMemObject(buf_tq));
              CL_CHECK(clReleaseMemObject(buf_td));
-@@ -34967,7 +35764,8 @@ static cl_mem ggml_cl_mul_mat_dequant_quant_to_f16(
+@@ -42538,7 +43335,8 @@ static cl_mem ggml_cl_mul_mat_dequant_quant_to_f16(
              size_t gws_rec[] = { n_blocks, 1, 1 };
              size_t lws_rec[] = { 1, 1, 1 };
              ggml_cl_round_up_global_work_size(gws_rec, lws_rec, 3);
@@ -1707,7 +1709,7 @@ index 35ed9be..cdba772 100644
          }
  
          (void) parent_row_blocks;
-@@ -35042,7 +35840,8 @@ static cl_mem ggml_cl_mul_mat_dequant_quant_to_f16(
+@@ -42613,7 +43411,8 @@ static cl_mem ggml_cl_mul_mat_dequant_quant_to_f16(
      size_t gws[3] = { (size_t) nblk0, (size_t) ne1_, (size_t) (ne2_ * ne3_) };
      size_t lws[3] = { 1, 1, 1 };
      ggml_cl_round_up_global_work_size(gws, lws, 3);
@@ -1717,7 +1719,7 @@ index 35ed9be..cdba772 100644
  
      // release the reconstructed aos if
      //  1. it was actually reconstructed
-@@ -35273,7 +36072,7 @@ static bool ggml_cl_bank_stream(ggml_backend_opencl_context * ctx, const ggml_te
+@@ -44338,7 +45137,7 @@ static bool ggml_cl_bank_stream(ggml_backend_opencl_context * ctx, const ggml_te
          if (it->second != 0 || bs.order.size() < 2) return false;
          // the first tensor again: a new graph, the order complete
          cl_int err;
@@ -1726,7 +1728,7 @@ index 35ed9be..cdba772 100644
          if (bs.ring.empty()) bs.ring.resize(K);   // kept across a relearn (it only grows)
          for (auto & b : bs.ring) b.allocate(ctx->context, bs.max_bytes);
          size_t alias_blocks = 0;
-@@ -40194,7 +40993,8 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
+@@ -50712,7 +51511,8 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
          const bool cache_t = (ln > 6 && strcmp(nm + ln - 6, ".slots") == 0) || (ln > 5 && strcmp(nm + ln - 5, ".bank") == 0);
          if (cache_t && gemm) {   // the matvec writes a skipped pair's zeros itself
              const cl_float zero = 0.0f;

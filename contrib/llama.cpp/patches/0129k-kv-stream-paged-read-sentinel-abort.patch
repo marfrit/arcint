@@ -1,7 +1,10 @@
+0129k: k kv stream paged read sentinel abort
+
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 35186bf33..a07d4662e 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -23781,15 +23781,19 @@
+@@ -30097,15 +30097,19 @@ static void ggml_cl_fa_kv_stream_pages(ggml_backend_opencl_context * backend_ctx
                      entries.size()*sizeof(int32_t), entries.data(), 0, NULL, NULL));
              if (tb.uploaded) CL_CHECK(clReleaseMemObject(tb.mem));
              int32_t max_ring = -1, max_slot = -1;
@@ -22,3 +25,20 @@ diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-op
                  GGML_ABORT("ggml_opencl: a paged FA kernel would read past its ring or pool "
                             "(layer row %d: max ring %d of %lld, max slot %d of %lld)", tr,
                             (int) max_ring, (long long) ring_pages, (int) max_slot, (long long) pool_pages);
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index f18117851..1d8411de9 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1445,12 +1445,6 @@ void llm_graph_input_mem_hybrid_k::set_input(const llama_ubatch * ubatch) {
+         mctx->get_attn()->set_input_kv_pages(inp_attn->self_kv_pages);
+     }
+ 
+-    // 0129d: KV streaming on a hybrid model -- the attention input of the hybrid memory is
+-    // filled here, not by llm_graph_input_attn_kv::set_input, so the page table was never
+-    // written (windows 275b/279: every dumped table row all zero on Qwen3.8-27B)
+-    if (inp_attn->self_kv_pages && inp_attn->self_kv_pages->buffer) {
+-        mctx->get_attn()->set_input_kv_pages(inp_attn->self_kv_pages);
+-    }
+ 
+     const int64_t n_rs = mctx->get_recr()->get_n_rs();
+ 

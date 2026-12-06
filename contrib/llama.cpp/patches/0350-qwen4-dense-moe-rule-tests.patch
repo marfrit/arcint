@@ -1,0 +1,1514 @@
+0350: device-free red tests for the Qwen4 dense/MoE per-layer rule (mlp_only_layers + decoder_sparse_step); the loader's rule is the test's witness (GGML_QWEN4_RULE_RED)
+
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 34edf4ee6..97dcd7c9c 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -1706,6 +1706,7 @@ extern "C" {
+     // disagree on what a text means and an unknown text is exactly the unset case (the same NULL).
+     // 0282: GGML_OPENCL_FUSE_CONV_ADD (the conv + add fusion and its tail) reads the same rule.
+     // 0293: GGML_OPENCL_DYN_CONV (the dynamic-tap convolution as one op) reads the same rule.
++    // 0295: GGML_OPENCL_DYN_CONV gains its own mode word, direct (every conv site in the direct layout).
+     enum ggml_inkling_switch {
+         GGML_INKLING_SWITCH_DEPTH_MIX = 0,
+         GGML_INKLING_SWITCH_LOOP_CONTROL,
+@@ -1842,6 +1843,43 @@ extern "C" {
+     // serves GGML_OP_DYN_CONV; the model emits the op only on a layer whose backend declares it
+     #define GGML_DYN_CONV_CAPABILITY_PROC "ggml_backend_dyn_conv"
+ 
++    // 0295 (stubs) / 0296: the CONCAT lever (C4). Every short convolution of Inkling 2 Mini (convolve(): the K and V
++    // sites, the attention-post and the FFN-post sites) as one GGML_OP_DYN_CONV in the direct layout: the op reads cur
++    // and the history's view where they lie, not the CONCAT x = [history | transpose(cur)], with
++    //   x[t+i, c] = past[t+i, c, s]                  while t+i < n_conv-1
++    //             = cur[c, s*T + t+i-(n_conv-1)]      otherwise                  (the bits the CONCAT copies)
++    // and computes the chain's value in the chain's order: the conv's sum; with taps the n_conv lag terms of
++    // ggml_dyn_conv; the add of the token's own input cur[c, s*T + t]; the scale (* scale + 0); with a stream, the
++    // layer's add of the stream (build_layer()'s ADD after an attention-post or FFN-post site). cur [C, T*S] f32, rows
++    // contiguous; past [n_conv-1, C, S] f32, rows contiguous; w [n_conv, C] f32; dyn NULL or [n_conv*H, T*S] f32;
++    // stream NULL or [C, T*S] f32; dst [C, T*S] f32, contiguous. src: cur, w, dyn, past, stream (0 .. 4, NULL where
++    // there is none). op_params: f32 scale (word 0), f32 bias +0 (word 1), i32 H, 0 without taps (word 2), i32 layout
++    // GGML_DYN_CONV_LAYOUT_DIRECT (word 3; ggml_dyn_conv's x layout leaves it GGML_DYN_CONV_LAYOUT_X).
++    #define GGML_DYN_CONV_LAYOUT_X      0
++    #define GGML_DYN_CONV_LAYOUT_DIRECT 1
++    GGML_API struct ggml_tensor * ggml_dyn_conv_direct(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * cur,
++            struct ggml_tensor  * past,
++            struct ggml_tensor  * w,
++            struct ggml_tensor  * dyn,
++            struct ggml_tensor  * stream,
++            float                 scale);
++
++    // the direct layout's pure rule, shared by the model and the OpenCL backend: NULL when covered, else "missing",
++    // "type", "shape", "layout", or "stream" when only the stream is refused (the model then asks without it and adds
++    // the stream with the chain's ADD). Any n_conv from 2: the OpenCL kernels' 4 is their supports_op's "n-conv".
++    GGML_API const char * ggml_dyn_conv_direct_refuse(const struct ggml_tensor * cur,
++                                                      const struct ggml_tensor * past,
++                                                      const struct ggml_tensor * w,
++                                                      const struct ggml_tensor * dyn,
++                                                      const struct ggml_tensor * stream);
++
++    // GGML_OPENCL_DYN_CONV's mode on the canonical text of ggml_inkling_switch_env: 0 off (NULL, "0"), 1 the
++    // dynamic-tap sites in the x layout (item C3, "1"), 2 every site in the direct layout ("direct").
++    // ggml_dyn_conv_switch(text) is ggml_dyn_conv_mode(text) != 0.
++    GGML_API int ggml_dyn_conv_mode(const char * env_value);
++
+     // the fused kernel's fixed geometry (loop_control.cl): 32 sub-groups of 16 lanes a
+     // work-group, rank 64, at most 64 rows a work-group, phase A row tiles of 16 (a tail of 8)
+     #define GGML_LOOP_CONTROL_NSG      32
+@@ -2894,6 +2932,9 @@ extern "C" {
+ #define GGML_GDN_MODE_GATHERED 0   // ggml_gated_delta_net: a 4D gathered state
+ #define GGML_GDN_MODE_ROWS     1   // ggml_gated_delta_net_rows: the 2D cache, read at rows[seq]
+ #define GGML_GDN_MODE_REPLAY   2   // ggml_gated_delta_net_replay: base state plus records
++    // op_params slot of the pending-token count of ggml_gated_delta_net_ext (upstream's replay):
++    // op_params[1] is the mode word above, so n_pend may not share it ([0] K, [2] keep)
++#define GGML_GDN_PARAM_N_PEND  3
+ 
+     // rows form: the recurrent state is read straight from the cache, no gather
+     // scratch. `states` is the 2D cache view (rows of D = S_v*S_v*H_v floats) and
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index d5ee1f3ca..d6ebdf853 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -6827,10 +6827,99 @@ static void ggml_compute_forward_dyn_conv_f32(
+     }
+ }
+ 
++// 0296: the direct layout's reference (layout word 1): the chain src/models/inkling2.cpp's convolve() and
++// build_layer() emit for a site, in f32 and in its order, a channel and a token at a time. The conv's input x[t+i]
++// read where it lies (the history's column t+i while t+i < n_conv-1, else cur's token t+i-(n_conv-1) of the
++// sequence: the bits the CONCAT copies); the conv's sum as ggml_compute_forward_ssm_conv_f32 forms it; with taps, for
++// the lags 0 .. n_conv-1 in that order the product of x[t + n_conv-1 - lag] and the head's tap, added to the sum; the
++// add of the token's own input (cur); the scale as ggml_compute_forward_scale_f32 forms it (x*s when the bias is 0,
++// else x*s + b); with a stream, the stream's add last. The channels are split over the threads as the conv's rows
++// are. GGML_CONV_DIRECT_RED 21 (the stream not added) and 22 (the inputs of token 0 read at every token) are
++// test-only hooks.
++static void ggml_compute_forward_dyn_conv_direct_f32(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++
++    const ggml_tensor * cur  = dst->src[0];
++    const ggml_tensor * w    = dst->src[1];
++    const ggml_tensor * dyn  = dst->src[2];
++    const ggml_tensor * past = dst->src[3];
++    const ggml_tensor * st   = dst->src[4];
++
++    const float   scale = ggml_get_op_params_f32(dst, 0);
++    const float   bias  = ggml_get_op_params_f32(dst, 1);
++    const int64_t n_h   = ggml_get_op_params_i32(dst, 2);
++
++    const int64_t nc  = w->ne[0];
++    const int64_t C   = cur->ne[0];
++    const int64_t S   = past->ne[2];
++    const int64_t T   = cur->ne[1]/S;
++    const int64_t cph = dyn != nullptr ? C/n_h : 1;
++
++    GGML_ASSERT(cur->nb[0] == sizeof(float) && past->nb[0] == sizeof(float) && w->nb[0] == sizeof(float));
++    GGML_ASSERT(dyn == nullptr || dyn->nb[0] == sizeof(float));
++    GGML_ASSERT(st == nullptr || st->nb[0] == sizeof(float));
++    GGML_ASSERT(dst->nb[0] == sizeof(float));
++
++    const int ith = params->ith;
++    const int nth = params->nth;
++
++    // channels per thread
++    const int64_t dr  = (C + nth - 1)/nth;
++    const int64_t ir0 = dr*ith;
++    const int64_t ir1 = MIN(ir0 + dr, C);
++
++    for (int64_t s = 0; s < S; ++s) {
++        for (int64_t t = 0; t < T; ++t) {
++            const int64_t tok = t + s*T;
++#if defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 22
++            const int64_t tx = 0;   // the red case: the inputs of token 0
++#else
++            const int64_t tx = t;
++#endif
++            float * y = (float *) ((char *) dst->data + tok*dst->nb[1]);
++            for (int64_t c = ir0; c < ir1; ++c) {
++                // x[j] of channel c: the history's column j, else cur's token j - (nc - 1) of this sequence
++                auto x = [&](int64_t j) -> float {
++                    return j < nc - 1
++                        ? *(const float *) ((const char *) past->data + j*past->nb[0] + c*past->nb[1] + s*past->nb[2])
++                        : *(const float *) ((const char *) cur->data + c*cur->nb[0] + (s*T + j - (nc - 1))*cur->nb[1]);
++                };
++                const float * cw = (const float *) ((const char *) w->data + c*w->nb[1]);
++                float o = 0.0f;
++                for (int64_t i0 = 0; i0 < nc; ++i0) {
++                    o += x(tx + i0)*cw[i0];
++                }
++                if (dyn != nullptr) {
++                    const float * tp = (const float *) ((const char *) dyn->data + tok*dyn->nb[1]) + nc*(c/cph);
++                    for (int64_t lag = 0; lag < nc; ++lag) {
++                        const float p = x(tx + nc - 1 - lag)*tp[lag];
++                        o = o + p;
++                    }
++                }
++                const float r  = x(tx + nc - 1) + o;
++                float       yv = bias == 0.0f ? r*scale : r*scale + bias;
++#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 21)
++                if (st != nullptr) {
++                    yv = *(const float *) ((const char *) st->data + c*st->nb[0] + tok*st->nb[1]) + yv;
++                }
++#endif
++                y[c] = yv;
++            }
++        }
++    }
++}
++
+ void ggml_compute_forward_dyn_conv(
+         const ggml_compute_params * params,
+         ggml_tensor * dst) {
+ 
++    if (ggml_get_op_params_i32(dst, 3) == GGML_DYN_CONV_LAYOUT_DIRECT) {
++        // 0296: the direct layout (the shared rule admitted only f32 inputs)
++        ggml_compute_forward_dyn_conv_direct_f32(params, dst);
++        return;
++    }
++
+     switch (dst->src[0]->type) {
+         case GGML_TYPE_F32:
+             {
+@@ -12177,12 +12266,13 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+     const int64_t state_row_stride = src_rows ? (int64_t) (src_state->nb[1] / sizeof(float)) : 0;
+     const int32_t * state_rows     = src_rows ? (const int32_t *) src_rows->data : nullptr;
+ 
+-    // replay: pending tokens to run before the new ones (see ggml_gated_delta_net_ext)
+-    const ggml_tensor * src_pk    = dst->src[6];
+-    const ggml_tensor * src_pv    = dst->src[7];
+-    const ggml_tensor * src_pgb   = dst->src[8];
+-    const ggml_tensor * src_n_rep = dst->src[9];
+-    const int64_t n_pend = src_pk ? ggml_get_op_params_i32(dst, 1) : 0;
++    // replay: pending tokens to run before the new ones (see ggml_gated_delta_net_ext); gathered
++    // form only -- in rows mode src[6] is the I32 row index and src[7..9] are unset
++    const ggml_tensor * src_pk    = rows_mode ? nullptr : dst->src[6];
++    const ggml_tensor * src_pv    = rows_mode ? nullptr : dst->src[7];
++    const ggml_tensor * src_pgb   = rows_mode ? nullptr : dst->src[8];
++    const ggml_tensor * src_n_rep = rows_mode ? nullptr : dst->src[9];
++    const int64_t n_pend = src_pk ? ggml_get_op_params_i32(dst, GGML_GDN_PARAM_N_PEND) : 0;
+     const bool    keep   = src_pk && ggml_get_op_params_i32(dst, 2) != 0;
+ 
+     const int64_t per_thread = S_v + (K > 1 || keep ? S_v * S_v : 0);
+diff --git a/ggml/src/ggml-cuda/gated_delta_net.cu b/ggml/src/ggml-cuda/gated_delta_net.cu
+index c38684e8f..f20028c18 100644
+--- a/ggml/src/ggml-cuda/gated_delta_net.cu
++++ b/ggml/src/ggml-cuda/gated_delta_net.cu
+@@ -469,7 +469,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
+         rep.sg1    = src_pgb->nb[1] / sizeof(float);
+         rep.sg2    = src_pgb->nb[2] / sizeof(float);
+         rep.sg3    = src_pgb->nb[3] / sizeof(float);
+-        rep.n_pend = ggml_get_op_params_i32(dst, 1);
++        rep.n_pend = ggml_get_op_params_i32(dst, GGML_GDN_PARAM_N_PEND);
+         rep.keep   = ggml_get_op_params_i32(dst, 2) != 0;
+         if (cache != nullptr) {
+             for (int i = 0; i < 4; ++i) {
+diff --git a/ggml/src/ggml-hexagon/htp-kparams.cpp b/ggml/src/ggml-hexagon/htp-kparams.cpp
+index 7762b9276..c2b0109ef 100644
+--- a/ggml/src/ggml-hexagon/htp-kparams.cpp
++++ b/ggml/src/ggml-hexagon/htp-kparams.cpp
+@@ -599,7 +599,7 @@ static bool htp_kparams_solve_gated_delta_net(
+         return false;
+     }
+     if (replay) {
+-        const int64_t n_pend = ggml_get_op_params_i32(op, 1);
++        const int64_t n_pend = ggml_get_op_params_i32(op, GGML_GDN_PARAM_N_PEND);
+ 
+         if (K != 1 || n_pend < 0 || pend_k->type != GGML_TYPE_F32 || pend_v->type != GGML_TYPE_F32 ||
+             pend_gb->type != GGML_TYPE_F32 || n_rep->type != GGML_TYPE_I32 ||
+diff --git a/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.c b/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.c
+index 159a12a7e..bc065e8f0 100644
+--- a/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.c
++++ b/ggml/src/ggml-hexagon/htp/gated-delta-net-ops.c
+@@ -3223,7 +3223,7 @@ static int gated_delta_net_f32_hmx_chunked(
+     const float    scale      = kparams->scale;
+     const uint32_t chunk_size = kparams->chunk_size;
+     const uint32_t n_chunks   = kparams->n_chunks;
+-    const uint32_t n_pend     = replay ? (uint32_t) octx->op_params[1] : 0;
++    const uint32_t n_pend     = replay ? (uint32_t) octx->op_params[3] : 0;  // GGML_GDN_PARAM_N_PEND
+     const bool     keep       = replay && octx->op_params[2] != 0;
+ 
+     struct htp_gdn_hmx_vtcm_layout L;
+@@ -3473,7 +3473,7 @@ int op_gated_delta_net(struct htp_ops_context * octx) {
+     gctx.ids_type   = ids ? ids->type : 0;
+     gctx.ids_data   = replay ? NULL : aux_buf;
+     gctx.n_rep_data = replay ? (const int32_t *) aux_buf : NULL;
+-    gctx.n_pend     = replay ? (uint32_t) octx->op_params[1] : 0;
++    gctx.n_pend     = replay ? (uint32_t) octx->op_params[3] : 0;  // GGML_GDN_PARAM_N_PEND
+     gctx.replay     = replay;
+     gctx.keep       = replay && octx->op_params[2] != 0;
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 8856ef254..206555be4 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -2170,7 +2170,7 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
+         /*.nb2  =*/ nb2,
+         /*.nb3  =*/ nb3,
+         /*.nb_out =*/ nb_out,
+-        /*.n_pend =*/ pk  ? ggml_get_op_params_i32(op, 1) : 0,
++        /*.n_pend =*/ pk  ? ggml_get_op_params_i32(op, GGML_GDN_PARAM_N_PEND) : 0,
+         /*.keep   =*/ pk  ? ggml_get_op_params_i32(op, 2) : 0,
+         /*.nb61   =*/ pk  ? pk->nb[1]  : 0,
+         /*.nb62   =*/ pk  ? pk->nb[2]  : 0,
+diff --git a/ggml/src/ggml-opencl/kernels/cpy.cl b/ggml/src/ggml-opencl/kernels/cpy.cl
+index 46642f229..abb4c1372 100644
+--- a/ggml/src/ggml-opencl/kernels/cpy.cl
++++ b/ggml/src/ggml-opencl/kernels/cpy.cl
+@@ -422,97 +422,6 @@ kernel void kernel_cpy_f32_f32_rows(
+     }
+ }
+ 
+-// the casts F32 -> I32 (truncation, as ggml-cpu) and I32 -> F32, laid out as kernel_cpy_i32_i32
+-kernel void kernel_cpy_f32_i32(
+-        global float * src0,
+-        ulong offset0,
+-        global int * dst,
+-        ulong offsetd,
+-        int ne00,
+-        int ne01,
+-        int ne02,
+-        int ne03,
+-        ulong nb00,
+-        ulong nb01,
+-        ulong nb02,
+-        ulong nb03,
+-        int ne0,
+-        int ne1,
+-        int ne2,
+-        int ne3,
+-        ulong nb0,
+-        ulong nb1,
+-        ulong nb2,
+-        ulong nb3
+-) {
+-    src0 = (global float*)((global char*)src0 + offset0);
+-    dst = (global int*)((global char*)dst + offsetd);
+-
+-    int i03 = get_group_id(2);
+-    int i02 = get_group_id(1);
+-    int i01 = get_group_id(0);
+-
+-    int n = i03*ne02*ne01*ne00 + i02*ne01*ne00 + i01*ne00;
+-
+-    int i3 = n / (ne2*ne1*ne0);
+-    int i2 = (n - i3*ne2*ne1*ne0) / (ne1*ne0);
+-    int i1 = (n - i3*ne2*ne1*ne0 - i2*ne1*ne0) / ne0;
+-    int i0 = (n - i3*ne2*ne1*ne0 - i2*ne1*ne0 - i1*ne0);
+-
+-    global int * dst_data = (global int *) ((global char *) dst + i3*nb3 + i2*nb2 + i1*nb1 + i0*nb0);
+-
+-    for (int i00 = get_local_id(0); i00 < ne00; i00 += get_local_size(0)) {
+-        global const float * src = (global float *)((global char *) src0 + i03*nb03 + i02*nb02 + i01*nb01 + i00*nb00);
+-
+-        dst_data[i00] = (int) src[0];   // truncation, as ggml-cpu casts
+-    }
+-}
+-
+-kernel void kernel_cpy_i32_f32(
+-        global int * src0,
+-        ulong offset0,
+-        global float * dst,
+-        ulong offsetd,
+-        int ne00,
+-        int ne01,
+-        int ne02,
+-        int ne03,
+-        ulong nb00,
+-        ulong nb01,
+-        ulong nb02,
+-        ulong nb03,
+-        int ne0,
+-        int ne1,
+-        int ne2,
+-        int ne3,
+-        ulong nb0,
+-        ulong nb1,
+-        ulong nb2,
+-        ulong nb3
+-) {
+-    src0 = (global int*)((global char*)src0 + offset0);
+-    dst = (global float*)((global char*)dst + offsetd);
+-
+-    int i03 = get_group_id(2);
+-    int i02 = get_group_id(1);
+-    int i01 = get_group_id(0);
+-
+-    int n = i03*ne02*ne01*ne00 + i02*ne01*ne00 + i01*ne00;
+-
+-    int i3 = n / (ne2*ne1*ne0);
+-    int i2 = (n - i3*ne2*ne1*ne0) / (ne1*ne0);
+-    int i1 = (n - i3*ne2*ne1*ne0 - i2*ne1*ne0) / ne0;
+-    int i0 = (n - i3*ne2*ne1*ne0 - i2*ne1*ne0 - i1*ne0);
+-
+-    global float * dst_data = (global float *) ((global char *) dst + i3*nb3 + i2*nb2 + i1*nb1 + i0*nb0);
+-
+-    for (int i00 = get_local_id(0); i00 < ne00; i00 += get_local_size(0)) {
+-        global const int * src = (global int *)((global char *) src0 + i03*nb03 + i02*nb02 + i01*nb01 + i00*nb00);
+-
+-        dst_data[i00] = (float) src[0];
+-    }
+-}
+-
+ kernel void kernel_cpy_i32_f32(
+         global int * src0,
+         ulong offset0,
+diff --git a/ggml/src/ggml-opencl/kernels/gated_delta_net.cl b/ggml/src/ggml-opencl/kernels/gated_delta_net.cl
+index 8c88054db..cf29d44b2 100644
+--- a/ggml/src/ggml-opencl/kernels/gated_delta_net.cl
++++ b/ggml/src/ggml-opencl/kernels/gated_delta_net.cl
+@@ -331,13 +331,15 @@ kernel void kernel_gated_delta_net(
+         return;
+     }
+ #endif
++    // the new state goes to the per-sequence layout of dst (state_out_base); state_base is where the
++    // state was READ, which in rows mode is the cache row ids[seq] and lies past dst
+     if (K == 1u) {
+         #pragma unroll
+         for (uint cg = 0; cg < COLS_PER_LANE_GROUP; cg++) {
+             const uint col = sg_col_base + cg * LANE_GROUPS_PER_SG + lane_group;
+             #pragma unroll
+             for (uint r = 0; r < ROWS_PER_LANE; r++) {
+-                data_dst[s_off + state_base + col * S_V + r * LANES_PER_COLUMN + lane] = s_shard[cg][r];
++                data_dst[s_off + state_out_base + col * S_V + r * LANES_PER_COLUMN + lane] = s_shard[cg][r];
+             }
+         }
+     }
+diff --git a/ggml/src/ggml-opencl/kernels/get_rows.cl b/ggml/src/ggml-opencl/kernels/get_rows.cl
+index ce68c1aa9..127153957 100644
+--- a/ggml/src/ggml-opencl/kernels/get_rows.cl
++++ b/ggml/src/ggml-opencl/kernels/get_rows.cl
+@@ -153,51 +153,6 @@ kernel void kernel_get_rows_i32(
+     }
+ }
+ 
+-// int32 rows, copied as ints (an expert cache's residency tables)
+-kernel void kernel_get_rows_i32(
+-        global void * src0,
+-        ulong offset0,
+-        global int * src1,
+-        ulong offset1,
+-        global int * dst,
+-        ulong offsetd,
+-        int ne00,
+-        ulong nb01,
+-        ulong nb02,
+-        ulong nb03,
+-        int ne10,
+-        ulong nb10,
+-        ulong nb11,
+-        ulong nb12,
+-        ulong nb1,
+-        ulong nb2,
+-        ulong nb3
+-) {
+-    src0 = (global void*)((global char*)src0 + offset0);
+-    src1 = (global int*)((global char*)src1 + offset1);
+-    dst = (global int*)((global char*)dst + offsetd);
+-
+-    int nchunks = get_num_groups(0) / ne10;
+-    int g       = get_group_id(0);
+-    int i10     = g / nchunks;
+-    int chunk   = g - i10 * nchunks;
+-    int i11     = get_group_id(1);
+-    int i12     = get_group_id(2);
+-
+-    int r = ((global int *) ((global char *) src1 + i12*nb12 + i11*nb11 + i10*nb10))[0];
+-
+-    global int * dst_row = (global int *) ((global char *) dst  + i12*nb3 + i11*nb2 + i10*nb1);
+-    global int * src_row = (global int *) ((global char *) src0 + r*nb01 + i11*nb02 + i12*nb03);
+-
+-    int span  = (ne00 + nchunks - 1) / nchunks;
+-    int start = chunk * span;
+-    int end   = min(start + span, ne00);
+-
+-    for (int ind = start + get_local_id(0); ind < end; ind += get_local_size(0)) {
+-        dst_row[ind] = src_row[ind];
+-    }
+-}
+-
+ kernel void kernel_get_rows_f16(
+         global void * src0,
+         ulong offset0,
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_id_mxfp4_f32_flat.cl b/ggml/src/ggml-opencl/kernels/mul_mv_id_mxfp4_f32_flat.cl
+index 962ddd76d..150aafbb8 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_id_mxfp4_f32_flat.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_id_mxfp4_f32_flat.cl
+@@ -65,6 +65,14 @@ static inline float e8m0_to_fp32(uchar x) {
+ #define SRC0Q_IMG
+ #endif
+ 
++// the lane split below (ix = lane / 2 over N_SIMDWIDTH / 2 blocks) is written for a sub-group of
++// N_SIMDWIDTH lanes: pinned as kernel_mul_mv_mxfp4_f32_flat and kernel_mul_mv_id_mxfp4_f32 pin it
++// (unpinned, the Intel compiler may pick SIMD32 and every row sums blocks twice)
++#ifdef INTEL_GPU
++REQD_SUBGROUP_SIZE_16
++#elif defined (ADRENO_GPU)
++REQD_SUBGROUP_SIZE_64
++#endif
+ kernel void kernel_mul_mv_id_mxfp4_f32_flat(
+ #ifdef SRC0Q_IMG
+     __read_only image1d_buffer_t src0_q,
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl b/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
+index e33ac42ca..792787d99 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
+@@ -2691,50 +2691,6 @@ kernel void kernel_mul_mv_idg_iq4_nl_q8_1(global const uchar * q, ulong offq, gl
+     }
+ }
+ 
+-#endif
+-
+-// ---- 0253: the grouped expert matvec's IQ4_NL kernel (GGML_OPENCL_KQ_ID_GROUP=1) ----
+-// One work-group a route tile: a group is up to 8 routed pairs of one expert
+-// (kernel_moe_route_tiles, tile 8). Every pair of the group is computed one after the other by
+-// the per-pair body (mv_iq4_nl, unchanged, NCOLS = 1) over the same row band, so the band's
+-// weight bytes come from card memory once for the group. The tile record is
+-// (expert, first index into pairs[], pairs in this tile, 0); a pair index k is token * n_used +
+-// slot, its activation column (slot % ne11) + token * ne11 (kq_idg_slot / _tok / _col). This
+-// kernel is its own build: kq_i8_ops.inc + this file with -DKQ_IDG=1 (load_cl_kernels), so the
+-// per-pair programs' text is today's. A slice past the device-side tile count returns at once.
+-// KQ_IDG_RED == 3 is the card gate's mutation (the last pair of a group with two or more
+-// skipped); it is never defined in a product build.
+-#ifdef KQ_IDG
+-
+-__attribute__((intel_reqd_sub_group_size(16)))
+-kernel void kernel_mul_mv_idg_iq4_nl_q8_1(global const uchar * q, ulong offq, global const half * dp,
+-                                          global const char * xq, global const float * xd,
+-                                          int n_used, int ne11,
+-                                          global char * dst, ulong offd, ulong nb1, ulong nb2,
+-                                          int ne00, int ne01, ulong res,
+-                                          global const int * pairs, global const int4 * tiles,
+-                                          global const int * ntiles) {
+-    const int g = (int)get_group_id(2);
+-    if (g >= ntiles[0]) return;
+-    LOCAL_TABLES(2)
+-    const int first_row = FIRST_ROW;
+-    if (first_row >= ne01) return;
+-    const int4 te = tiles[g];
+-    for (int c = 0; c < te.z; ++c) {
+-#if defined(KQ_IDG_RED) && KQ_IDG_RED == 3
+-        if (te.z >= 2 && c == te.z - 1) continue;
+-#endif
+-        const int k = pairs[te.y + c];
+-        const int i = kq_idg_slot(k, n_used);
+-        const int t = kq_idg_tok(k, n_used);
+-        const int col = kq_idg_col(i, t, ne11);
+-        const int e = te.x;
+-        mv_iq4_nl(q + offq, dp, ((ulong)e * ne01 + first_row) * (ne00 / 32), ne00 / 32, first_row, ne01,
+-                  xq + (ulong)col * ne00, xd + (ulong)col * (ne00 / 32), res,
+-                  (global float *)(dst + offd + t * nb2 + i * nb1), 0, (local const uint *)lsigns);
+-    }
+-}
+-
+ // ---- 0255: the grouped expert matvec's Q8_0 kernel (the Inkling layers 20-23) ----
+ // The same slice and the same pair loop as the IQ4_NL one, with the Q8_0 per-pair body
+ // (mv_q8_0, unchanged, NCOLS = 1) and no local table: the Q8_0 planes are read as they lie.
+diff --git a/ggml/src/ggml-opencl/kernels/repeat.cl b/ggml/src/ggml-opencl/kernels/repeat.cl
+index 081a3a649..97fdf62e7 100644
+--- a/ggml/src/ggml-opencl/kernels/repeat.cl
++++ b/ggml/src/ggml-opencl/kernels/repeat.cl
+@@ -38,44 +38,6 @@ kernel void kernel_repeat_##SUFFIX(
+     }                                                                             \
+ }
+ 
+-kernel void kernel_repeat_f16(
+-        global const char * src0,
+-        ulong               offset0,
+-        global       char * dst,
+-        ulong               offsetd,
+-        int     ne00,
+-        int     ne01,
+-        int     ne02,
+-        int     ne03,
+-        ulong   nb00,
+-        ulong   nb01,
+-        ulong   nb02,
+-        ulong   nb03,
+-        int     ne0,
+-        ulong   nb0,
+-        ulong   nb1,
+-        ulong   nb2,
+-        ulong   nb3
+-) {
+-    src0 = src0 + offset0;
+-    dst  = dst  + offsetd;
+-
+-    const int i3 = get_group_id(2);
+-    const int i2 = get_group_id(1);
+-    const int i1 = get_group_id(0);
+-
+-    const int i03 = i3%ne03;
+-    const int i02 = i2%ne02;
+-    const int i01 = i1%ne01;
+-
+-    global const char * src0_ptr = src0 + i03*nb03 + i02*nb02 + i01*nb01;
+-    global       char * dst_ptr  = dst  +  i3*nb3  +  i2*nb2  +  i1*nb1;
+-
+-    for (int i0 = get_local_id(0); i0 < ne0; i0 += get_local_size(0)) {
+-        const int i00 = i0%ne00;
+-        *((global ushort *)(dst_ptr + i0*nb0)) = *((global const ushort *)(src0_ptr + i00*nb00));
+-    }
+-}
+ 
+ // small shapes: one work item copies one element of the whole output.
+ // The generic kernel above walks ne0 with a strided step in one work item, which is
+diff --git a/ggml/src/ggml-opencl/kernels/scale.cl b/ggml/src/ggml-opencl/kernels/scale.cl
+index 5eaa27d2f..af20a0606 100644
+--- a/ggml/src/ggml-opencl/kernels/scale.cl
++++ b/ggml/src/ggml-opencl/kernels/scale.cl
+@@ -40,24 +40,6 @@ kernel void kernel_scale_f32_4(
+     dst[i] = src0[i] * scale + bias;
+ }
+ 
+-// stride-addressed scale for a row-contiguous but not contiguous input (a view):
+-// the same walk as unary_ext's _nc kernels, with the scale and bias
+-kernel void kernel_scale_f32_nc(
+-        global const char * src0, ulong offset0,
+-        global       char * dst,  ulong offsetd,
+-        int ne00, ulong nb00, ulong nb01, ulong nb02, ulong nb03,
+-        ulong nb0, ulong nb1, ulong nb2, ulong nb3,
+-        float scale, float bias) {
+-    src0 = src0 + offset0; dst = dst + offsetd;
+-    const int i3 = get_group_id(2);
+-    const int i2 = get_group_id(1);
+-    const int i1 = get_group_id(0);
+-    for (int i0 = get_local_id(0); i0 < ne00; i0 += get_local_size(0)) {
+-        float x = *(global const float *)(src0 + i3*nb03 + i2*nb02 + i1*nb01 + i0*nb00);
+-        *(global float *)(dst + i3*nb3 + i2*nb2 + i1*nb1 + i0*nb0) = x * scale + bias;
+-    }
+-}
+-
+ kernel void kernel_scale_f16(
+         global const half * src0,
+         ulong               offset0,
+diff --git a/ggml/src/ggml-opencl/kernels/unary_ext.cl b/ggml/src/ggml-opencl/kernels/unary_ext.cl
+index ac6adf172..2fd3556ea 100644
+--- a/ggml/src/ggml-opencl/kernels/unary_ext.cl
++++ b/ggml/src/ggml-opencl/kernels/unary_ext.cl
+@@ -89,25 +89,10 @@ UNARY_EXT(ceil,         ceil(x),                                           ceil(
+ UNARY_EXT(round,        round(x),                                          round(x))
+ UNARY_EXT(trunc,        trunc(x),                                          trunc(x))
+ 
+-// 0146: GGML_OP_LOG (natural log) for the log-scaled positions of the model
+-kernel void kernel_log_f32(
+-        global const float * src0, ulong offset0,
+-        global       float * dst,  ulong offsetd, int n) {
+-    if ((int) get_global_id(0) >= n) { return; }
+-    src0 = (global float*)((global char*)src0 + offset0);
+-    dst  = (global float*)((global char*)dst  + offsetd);
+-    dst[get_global_id(0)] = log(src0[get_global_id(0)]);
+-}
+-
+-kernel void kernel_log_f32_4(
+-        global const float4 * src0, ulong offset0,
+-        global       float4 * dst,  ulong offsetd, int n) {
+-    if ((int) get_global_id(0) >= n) { return; }
+-    src0 = (global float4*)((global char*)src0 + offset0);
+-    dst  = (global float4*)((global char*)dst  + offsetd);
+-    float4 x = src0[get_global_id(0)];
+-    dst[get_global_id(0)] = (float4)(log(x.x), log(x.y), log(x.z), log(x.w));
+-}
++// 0146: GGML_OP_LOG (natural log) is the UNARY_EXT(log, ...) instance above;
++// upstream generates kernel_log_f32, kernel_log_f32_4, kernel_log_f16, ...
++// from that macro, so no separate literal belongs here (a second literal copy
++// of the same name makes the program fail to build: redefinition).
+ 
+ // xielu has more args, cannot fit in UNARY_EXT
+ inline float xielu(float x, float alpha_n, float alpha_p, float beta, float eps) {
+diff --git a/ggml/src/ggml-openvino/openvino/op/gated_delta_net.cpp b/ggml/src/ggml-openvino/openvino/op/gated_delta_net.cpp
+index 92648e212..5c5658821 100644
+--- a/ggml/src/ggml-openvino/openvino/op/gated_delta_net.cpp
++++ b/ggml/src/ggml-openvino/openvino/op/gated_delta_net.cpp
+@@ -402,7 +402,7 @@ static OutputVector translate_gdn_snapshots(const Output<Node> & q,
+ }
+ 
+ OutputVector translate_gated_delta_net(const NodeContext & context) {
+-    FRONT_END_OP_CONVERSION_CHECK(context.get_output_op_params()[1] == 0,
++    FRONT_END_OP_CONVERSION_CHECK(context.get_output_op_params()[GGML_GDN_PARAM_N_PEND] == 0,
+                                   "GATED_DELTA_NET replay requires a complete recurrent cache group");
+     auto v_shape = context.get_input_shape(2).to_shape();  // [B, T, H_v, S_v]
+     auto q_shape = context.get_input_shape(0).to_shape();  // [B, T, H_k, S_k]
+diff --git a/ggml/src/ggml-sycl/gated_delta_net.cpp b/ggml/src/ggml-sycl/gated_delta_net.cpp
+index a3873b5a4..620e76227 100644
+--- a/ggml/src/ggml-sycl/gated_delta_net.cpp
++++ b/ggml/src/ggml-sycl/gated_delta_net.cpp
+@@ -587,7 +587,7 @@ static void ggml_sycl_op_gated_delta_net_impl(ggml_backend_sycl_context & ctx, g
+         rep.sg1    = src_pgb->nb[1] / sizeof(float);
+         rep.sg2    = src_pgb->nb[2] / sizeof(float);
+         rep.sg3    = src_pgb->nb[3] / sizeof(float);
+-        rep.n_pend = ggml_get_op_params_i32(dst, 1);
++        rep.n_pend = ggml_get_op_params_i32(dst, GGML_GDN_PARAM_N_PEND);
+         rep.keep   = ggml_get_op_params_i32(dst, 2) != 0;
+         for (int i = 0; i < 4; ++i) {
+             rep.st[i]  = cache != nullptr ? cache->in_dst[i] : nullptr;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index d28e94f4e..8a46d37d7 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -12294,7 +12294,7 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx,
+         neq1, rq3,
+         scale,
+         K,
+-        src_pk  ? (uint32_t)ggml_get_op_params_i32(dst, 1) : 0u,
++        src_pk  ? (uint32_t)ggml_get_op_params_i32(dst, GGML_GDN_PARAM_N_PEND) : 0u,
+         src_pk  ? (uint32_t)ggml_get_op_params_i32(dst, 2) : 0u,
+         src_pk  ? (uint32_t)(src_pk->nb[1]  / sizeof(float)) : 0u,
+         src_pk  ? (uint32_t)(src_pk->nb[2]  / sizeof(float)) : 0u,
+diff --git a/ggml/src/ggml-webgpu/ggml-webgpu.cpp b/ggml/src/ggml-webgpu/ggml-webgpu.cpp
+index 327834b19..39834ffe1 100644
+--- a/ggml/src/ggml-webgpu/ggml-webgpu.cpp
++++ b/ggml/src/ggml-webgpu/ggml-webgpu.cpp
+@@ -1631,7 +1631,7 @@ static webgpu_encoded_op ggml_webgpu_gated_delta_net(webgpu_context & ctx,
+         dst_fuse ? (uint32_t) (dst_fuse->nb[2] / ggml_type_size(dst_fuse->type)) : 0,
+         dst_fuse ? (uint32_t) (ggml_webgpu_tensor_misalignment(ctx, dst_fuse) / ggml_type_size(dst_fuse->type)) : 0,
+ 
+-        pend_k ? (uint32_t) ggml_get_op_params_i32(dst, 1) : 0,  // n_pend
++        pend_k ? (uint32_t) ggml_get_op_params_i32(dst, GGML_GDN_PARAM_N_PEND) : 0,  // n_pend
+         pend_k ? (uint32_t) ggml_get_op_params_i32(dst, 2) : 0,  // keep
+ 
+         pend_k ? (uint32_t) (pend_k->nb[1] / ggml_type_size(pend_k->type)) : 0,
+@@ -1678,7 +1678,7 @@ static webgpu_encoded_op ggml_webgpu_gated_delta_net(webgpu_context & ctx,
+         (uint32_t) src0->ne[1],
+         dst_fuse ? (uint32_t) (ggml_webgpu_tensor_misalignment(ctx, dst_fuse) / ggml_type_size(dst_fuse->type)) :
+                    s_v * h * n_tokens * n_seqs,
+-        (uint32_t) ggml_get_op_params_i32(dst, 1),  // n_pend
++        (uint32_t) ggml_get_op_params_i32(dst, GGML_GDN_PARAM_N_PEND),  // n_pend
+ 
+         (uint32_t) (pend_k->nb[1] / ggml_type_size(pend_k->type)),
+         (uint32_t) (pend_k->nb[2] / ggml_type_size(pend_k->type)),
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 15391f87b..bc126f442 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -4859,7 +4859,8 @@ const char * ggml_dyn_conv_refuse(const struct ggml_tensor * x, const struct ggm
+ }
+ 
+ // 0294: the canonical text of patch 0274's helper: NULL (unset, or a text that is no value) is off, "1" (any on
+-// word) is on, "0" (any off word) is off
++// word) is on, "0" (any off word) is off. 0296: the mode word "direct" is on too (ggml_dyn_conv_mode reads it as 2),
++// so item C3's readers serve the dynamic-tap sites the direct layout refuses.
+ bool ggml_dyn_conv_switch(const char * env_value) {
+ #if defined(GGML_DYN_CONV_RED) && GGML_DYN_CONV_RED == 10
+     if (env_value == NULL) {
+@@ -4872,13 +4873,12 @@ bool ggml_dyn_conv_switch(const char * env_value) {
+ #if defined(GGML_DYN_CONV_RED) && GGML_DYN_CONV_RED == 11
+     return false;       // the red case: "1" read as off
+ #else
+-    return strcmp(env_value, "1") == 0;
++    return strcmp(env_value, "1") == 0 || strcmp(env_value, "direct") == 0;
+ #endif
+ }
+ 
+-// 0295: the direct layout (ggml.h, ggml_dyn_conv_direct); the constructor is its definition. The rule and the mode
+-// below are stubs that 0296 replaces (the rule answers "stub", the mode reads every text as 0), so the device-free
+-// tests (tests/test-conv-direct.cpp) are red until then.
++// 0295: the direct layout (ggml.h, ggml_dyn_conv_direct); the constructor is its definition. 0296: the rule the model
++// and the OpenCL backend share, and the switch's mode, below it.
+ struct ggml_tensor * ggml_dyn_conv_direct(
+         struct ggml_context * ctx,
+         struct ggml_tensor  * cur,
+@@ -4910,20 +4910,123 @@ struct ggml_tensor * ggml_dyn_conv_direct(
+     return result;
+ }
+ 
++// 0296: first hit wins; n_conv is the weight's first dimension. Any n_conv from 2 and any number of sequences: the
++// OpenCL kernels' n_conv 4 is their supports_op's own refusal. "stream" refuses only the stream: the model then asks
++// again without it and adds the stream with the chain's ADD. GGML_CONV_DIRECT_RED 1-16 drop one term each: test-only
++// mutation hooks, defined by no product build.
+ const char * ggml_dyn_conv_direct_refuse(const struct ggml_tensor * cur, const struct ggml_tensor * past,
+                                          const struct ggml_tensor * w, const struct ggml_tensor * dyn,
+                                          const struct ggml_tensor * stream) {
+-    GGML_UNUSED(cur);
+-    GGML_UNUSED(past);
+-    GGML_UNUSED(w);
+-    GGML_UNUSED(dyn);
+-    GGML_UNUSED(stream);
+-    return "stub";   // 0295's stub; 0296 writes the rule
++    if (cur == NULL || past == NULL || w == NULL) {
++        return "missing";
++    }
++#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 1)
++    if (cur->type != GGML_TYPE_F32 || past->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 ||
++        (dyn != NULL && dyn->type != GGML_TYPE_F32)) {
++        return "type";
++    }
++#endif
++    const int64_t n_conv = w->ne[0];
++#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 2)
++    if (cur->ne[2] != 1 || cur->ne[3] != 1 || past->ne[3] != 1 || w->ne[2] != 1 || w->ne[3] != 1 ||
++        (dyn != NULL && (dyn->ne[2] != 1 || dyn->ne[3] != 1))) {
++        return "shape";   // dims
++    }
++#endif
++#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 3)
++    if (w->ne[1] != cur->ne[0] || past->ne[1] != cur->ne[0]) {
++        return "shape";   // channels
++    }
++#endif
++#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 4)
++    if (n_conv < 2 || past->ne[0] != n_conv - 1) {
++        return "shape";   // history
++    }
++#endif
++#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 5)
++    if (past->ne[2] < 1 || cur->ne[1] % past->ne[2] != 0) {
++        return "shape";   // tokens: T*S over S sequences
++    }
++#endif
++    if (dyn != NULL) {
++#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 6)
++        if (dyn->ne[0] < n_conv || dyn->ne[0] % n_conv != 0) {
++            return "shape";   // taps
++        }
++#endif
++#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 7)
++        if (dyn->ne[0] < n_conv || cur->ne[0] % (dyn->ne[0]/n_conv) != 0) {
++            return "shape";   // heads
++        }
++#endif
++#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 8)
++        if (dyn->ne[1] != cur->ne[1]) {
++            return "shape";   // tap tokens
++        }
++#endif
++    }
++#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 9)
++    if (cur->nb[0] != sizeof(float)) {
++        return "layout";  // cur's rows contiguous, at any row step
++    }
++#endif
++#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 10)
++    if (past->nb[0] != sizeof(float)) {
++        return "layout";  // the history's rows contiguous
++    }
++#endif
++#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 11)
++    if (!ggml_is_contiguous(w)) {
++        return "layout";
++    }
++#endif
++#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 12)
++    if (dyn != NULL && dyn->nb[0] != sizeof(float)) {
++        return "layout";  // the taps' rows contiguous, at any row step
++    }
++#endif
++    if (stream != NULL) {
++#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 13)
++        if (dyn != NULL) {
++            return "stream";   // taps and a stream: no such site, no such kernel
++        }
++#endif
++#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 14)
++        if (stream->type != GGML_TYPE_F32) {
++            return "stream";
++        }
++#endif
++#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 15)
++        if (stream->ne[0] != cur->ne[0] || stream->ne[1] != cur->ne[1] || stream->ne[2] != 1 || stream->ne[3] != 1) {
++            return "stream";
++        }
++#endif
++#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 16)
++        if (stream->nb[0] != sizeof(float)) {
++            return "stream";   // the stream's rows contiguous, at any row step
++        }
++#endif
++    }
++    return NULL;
+ }
+ 
++// 0296: the mode on the canonical text of patch 0274's helper: 0 when ggml_dyn_conv_switch reads it off, 2 for the
++// mode word "direct", else 1 (item C3's x layout). GGML_CONV_DIRECT_RED 18 (direct read as 1) and 19 (unset read as
++// 2) are test-only mutation hooks.
+ int ggml_dyn_conv_mode(const char * env_value) {
+-    GGML_UNUSED(env_value);
+-    return 0;        // 0295's stub; 0296 reads "1" as 1 and "direct" as 2
++#if defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 19
++    if (env_value == NULL) {
++        return 2;       // the red case: unset read as direct
++    }
++#endif
++    if (!ggml_dyn_conv_switch(env_value)) {
++        return 0;
++    }
++#if defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 18
++    return 1;           // the red case: direct read as 1
++#else
++    return env_value != NULL && strcmp(env_value, "direct") == 0 ? 2 : 1;
++#endif
+ }
+ 
+ struct ggml_tensor * ggml_clamp_inplace(
+@@ -7520,7 +7623,7 @@ static struct ggml_tensor * ggml_gated_delta_net_impl(
+         GGML_ASSERT(pend_gb->ne[0] == g->ne[0] && pend_gb->ne[1] == H        && pend_gb->ne[2] == 2*n_pend && pend_gb->ne[3] == n_seqs);
+         GGML_ASSERT(ggml_is_contiguous(n_rep) && ggml_nelements(n_rep) == n_seqs);
+ 
+-        ggml_set_op_params_i32(result, 1, (int32_t) n_pend);
++        ggml_set_op_params_i32(result, GGML_GDN_PARAM_N_PEND, (int32_t) n_pend);
+         ggml_set_op_params_i32(result, 2, keep ? 1 : 0);
+ 
+         result->src[6] = pend_k;
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 90095ea44..c065aefb7 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -164,14 +164,27 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
+ 
+     // the dense/MoE rule, as vLLM reads it: MoE iff the layer is not in mlp_only_layers,
+     // num_experts > 0, and (il+1) % decoder_sparse_step == 0; otherwise a dense MLP(intermediate_size)
+-    ml.get_key_or_arr(LLM_KV_MLP_ONLY_LAYERS, hparams.is_mlp_only_impl, hparams.n_layer_all, false);
+-    if (!ml.get_key(LLM_KV_MOE_EVERY_N_LAYERS, hparams.moe_every_n_layers, false)) {
++    //
++    // GGML_QWEN4_RULE_RED (test-only hook, tests/test-qwen4-a3b-rule.cpp): read both keys as absent,
++    // i.e. today's behaviour before 0161 - every layer MoE where the file has experts. Any non-zero
++    // value arms it; unset or 0 leaves this exactly as it was, and the read happens once per process.
++    static const bool rule_red = [] {
++        const char * e = getenv("GGML_QWEN4_RULE_RED");
++        return e != nullptr && atoi(e) != 0;
++    }();
++    if (!rule_red) {
++        ml.get_key_or_arr(LLM_KV_MLP_ONLY_LAYERS, hparams.is_mlp_only_impl, hparams.n_layer_all, false);
++        if (!ml.get_key(LLM_KV_MOE_EVERY_N_LAYERS, hparams.moe_every_n_layers, false)) {
++            hparams.moe_every_n_layers = 1;
++        }
++        if (hparams.moe_every_n_layers == 0) {
++            throw std::runtime_error(format("%s must be at least 1, got 0",
++                                            ml.llm_kv(LLM_KV_MOE_EVERY_N_LAYERS).c_str()));
++        }
++    } else {
++        hparams.is_mlp_only_impl.fill(0);
+         hparams.moe_every_n_layers = 1;
+     }
+-    if (hparams.moe_every_n_layers == 0) {
+-        throw std::runtime_error(format("%s must be at least 1, got 0",
+-                                        ml.llm_kv(LLM_KV_MOE_EVERY_N_LAYERS).c_str()));
+-    }
+     for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+         const bool is_moe = hparams.n_expert > 0 && !hparams.is_mlp_only_impl[il] &&
+                 (il + 1) % hparams.moe_every_n_layers == 0;
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 4578923ee..0abf0f123 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -294,6 +294,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+     llama_build_and_test(test-grammar-integration.cpp  LABEL behavior)
+     llama_build_and_test(test-llama-grammar.cpp  LABEL behavior  LINK llama)
+     llama_build_and_test(test-batch-alloc.cpp  LABEL behavior  LINK llama)
++    llama_build_and_test(test-qwen4-a3b-rule.cpp  LABEL behavior  LINK llama)
+     llama_build_and_test(test-kv-cache.cpp LABEL behavior)
+     target_include_directories(test-kv-cache PRIVATE ${PROJECT_SOURCE_DIR}/src)
+     llama_build_and_test(test-chat.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 12cc24968..682a9ac21 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -6502,6 +6502,159 @@ struct test_dyn_conv_twin : public test_case {
+     }
+ };
+ 
++// 0295: the short convolution in the direct layout (GGML_OP_DYN_CONV, layout word 1) against the chain
++// src/models/inkling2.cpp's convolve() and build_layer() emit for a site, both halves in one graph over the same leaves.
++// The history is a channel view of a wider state row, as the model takes it; the chain half builds the conv's input x
++// as convolve() does (the CONCAT of that view and the transposed cur) and then its nodes written again here: the conv,
++// at a dynamic-tap site the four lag terms (a view of the taps, a view of x, its CONT of the transpose, the MUL, the
++// ADD) in the model's order, the ADD of cur, the SCALE by 1/sqrt((taps ? 2 : 1)*n_conv + 1), and at a post site the
++// layer's ADD of the stream. The op's half reads cur, the history's view, the taps and the stream where they lie. It
++// is the card's comparison, not a CPU proof of the model. On a GPU backend err() counts the positions whose 32-bit
++// pattern differs between the op's half and the chain's half (memcmp: a signed zero counts) - bit-exact by
++// construction there - and adds 1 when the backend's whole output differs from the CPU's by more than 1e-7. On the
++// CPU backend the halves are the CPU reference and the CPU chain, which may contract a product into a sum: err() adds
++// 1 when their squared difference exceeds 1e-12 of the chain half's square sum instead of counting bits, and the
++// comparison with the CPU is the same. A passing case reads 0; on a GPU, a store that differs at every position reads
++// C*T*S. At a dynamic-tap site the leaves are drawn so the lag terms nearly cancel the conv's own sum (w the same
++// within a head, each tap -w of its lag times 1 + r/256), so a regrouped or reordered sum shows in the low bits.
++struct test_conv_direct_twin : public test_case {
++    const int64_t C;
++    const int64_t H;        // 0: no taps
++    const int64_t T;
++    const int64_t S;
++    const bool    stream;
++    bool on_cpu = false;
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "CONV_DIRECT_TWIN";
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    std::string vars() override {
++        char buf[160];
++        std::snprintf(buf, sizeof buf, "conv_direct=twin,C=%d,H=%d,T=%d,S=%d,stream=%d", (int) C, (int) H, (int) T,
++                      (int) S, stream ? 1 : 0);
++        return buf;
++    }
++
++    double max_err() override {
++        return 0.5;
++    }
++
++    void note_before_eval(ggml_backend_t backend) override {
++        on_cpu = ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_CPU;
++    }
++
++    double err(const float * a, const float * b, size_t n) override {
++        // the halves: the op in the first half, the chain in the second (the concat is along dim 1)
++        const size_t half = n / 2;
++        double bad = 0.0;
++        if (!on_cpu) {
++            for (size_t k = 0; k < half; ++k) {
++                if (std::memcmp(&a[k], &a[k + half], sizeof(float)) != 0) bad += 1.0;
++            }
++        } else {
++            double num = 0.0, den = 0.0;
++            for (size_t k = 0; k < half; ++k) {
++                const double d = (double) a[k] - (double) a[k + half];
++                num += d*d;
++                den += (double) a[k + half] * (double) a[k + half];
++            }
++            if (!(num <= 1e-12 * den)) bad += 1.0;
++        }
++        if (nmse(a, b, n) > 1e-7) bad += 1.0;
++        return bad;
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        std::mt19937 rng(187);
++        std::uniform_real_distribution<float> u(-1.0f, 1.0f);
++        const int64_t hh = H > 0 ? H : 1;
++        std::vector<float> a((size_t) (4*hh));   // a[i*H + h]: conv tap i's weight in head h
++        for (float & v : a) {
++            v = u(rng);
++        }
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
++            if (H > 0 && std::strcmp(ggml_get_name(t), "w") == 0) {
++                std::vector<float> d((size_t) (4*C));
++                for (int64_t c = 0; c < C; ++c) {
++                    for (int64_t i = 0; i < 4; ++i) {
++                        d[(size_t) (c*4 + i)] = a[(size_t) (i*H + c/(C/H))];
++                    }
++                }
++                ggml_backend_tensor_set(t, d.data(), 0, d.size()*sizeof(float));
++            } else if (H > 0 && std::strcmp(ggml_get_name(t), "dyn") == 0) {
++                // lag l multiplies x[t+3-l], the input conv tap 3-l multiplies: its tap is -w[3-l] * (1 + r/256)
++                std::vector<float> d((size_t) (4*H*T*S));
++                for (int64_t k = 0; k < T*S; ++k) {
++                    for (int64_t h = 0; h < H; ++h) {
++                        for (int64_t l = 0; l < 4; ++l) {
++                            d[(size_t) (k*4*H + h*4 + l)] = -a[(size_t) ((3 - l)*H + h)] * (1.0f + u(rng)/256.0f);
++                        }
++                    }
++                }
++                ggml_backend_tensor_set(t, d.data(), 0, d.size()*sizeof(float));
++            } else {
++                init_tensor_uniform(t);
++            }
++        }
++    }
++
++    test_conv_direct_twin(int64_t C, int64_t H, int64_t T, int64_t S, bool stream)
++        : C(C), H(H), T(T), S(S), stream(stream) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        const int64_t nc = 4;
++        ggml_tensor * cur  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, T * S);
++        ggml_set_name(cur, "cur");
++        // the state row of every conv of a layer, the site's channels at an offset (inkling2.cpp build_layer(),
++        // convolve()): 64 channels before the site's and 32 after it
++        ggml_tensor * rows = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, nc - 1, C + 96, S);
++        ggml_set_name(rows, "rows");
++        ggml_tensor * past = ggml_view_3d(ctx, rows, nc - 1, C, S, rows->nb[1], rows->nb[2], 64 * rows->nb[1]);
++        ggml_tensor * w    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nc, C);
++        ggml_set_name(w, "w");
++        ggml_tensor * dyn  = nullptr;
++        if (H > 0) {
++            dyn = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nc * H, T * S);
++            ggml_set_name(dyn, "dyn");
++        }
++        ggml_tensor * st   = nullptr;
++        if (stream) {
++            st = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, T * S);
++            ggml_set_name(st, "stream");
++        }
++        const float s = 1.0f / sqrtf((float) ((H > 0 ? 2 : 1) * nc + 1));
++
++        ggml_tensor * y1 = ggml_dyn_conv_direct(ctx, cur, past, w, dyn, st, s);
++
++        // the chain (inkling2.cpp convolve(): the CONCAT, the conv, the lag terms, the ADD of cur and the SCALE;
++        // build_layer(): the stream's ADD, the stream its first operand)
++        ggml_tensor * x   = ggml_concat(ctx, past, ggml_transpose(ctx, ggml_reshape_3d(ctx, cur, C, T, S)), 0);
++        ggml_tensor * out = ggml_reshape_2d(ctx, ggml_ssm_conv(ctx, x, w), C, T * S);
++        if (H > 0) {
++            ggml_tensor * d3 = ggml_reshape_3d(ctx, dyn, nc, H, T * S);
++            for (int64_t lag = 0; lag < nc; ++lag) {
++                ggml_tensor * tap    = ggml_view_3d(ctx, d3, 1, H, T * S, d3->nb[1], d3->nb[2], lag * d3->nb[0]);
++                ggml_tensor * window = ggml_view_3d(ctx, x, T, C, S, x->nb[1], x->nb[2], (nc - 1 - lag) * x->nb[0]);
++                window = ggml_cont(ctx, ggml_transpose(ctx, window));
++                window = ggml_reshape_3d(ctx, window, C / H, H, T * S);
++                out = ggml_add(ctx, out, ggml_reshape_2d(ctx, ggml_mul(ctx, window, tap), C, T * S));
++            }
++        }
++        ggml_tensor * y2 = ggml_scale(ctx, ggml_add(ctx, cur, out), s);
++        if (stream) {
++            y2 = ggml_add(ctx, st, y2);
++        }
++
++        ggml_tensor * res = ggml_concat(ctx, y1, y2, 1);
++        ggml_set_name(res, "out");
++        return res;
++    }
++};
++
+ // GGML_OP_SSM_SCAN
+ // xbc_graph: x, B and C are views of one tensor with rows [xbc_off | x | B | C | pad], as in the Mamba-2 graph.
+ // off: s, dt, A and ids start off elements into their tensors.
+@@ -16055,14 +16208,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     for (ggml_type kvt : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
+         for (auto c : std::vector<std::array<int64_t, 3>>{ { 16384, 1024, 0 }, { 12288, 36, 0 }, { 16384, 64, 8000 } }) {
+             test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, c[0], c[1], true, true, 0, 0,
+-                GGML_PREC_F32, kvt, kvt, {0, 2, 1, 3}, false, false, 0, true, 1025, false,
++                GGML_PREC_F32, kvt, kvt, {0, 2, 1, 3}, false, false, 0, 0, 1, false, true, 1025, false,
+                 1, 0, 0, c[2], 0.0f, 1));
+         }
+     }
+     // 0225: the same three with a q8_0 K and a q4_0 V
+     for (auto c : std::vector<std::array<int64_t, 3>>{ { 16384, 1024, 0 }, { 12288, 36, 0 }, { 16384, 64, 8000 } }) {
+         test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, c[0], c[1], true, true, 0, 0,
+-            GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, {0, 2, 1, 3}, false, false, 0, true, 1025, false,
++            GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, {0, 2, 1, 3}, false, false, 0, 0, 1, false, true, 1025, false,
+             1, 0, 0, c[2], 0.0f, 1));
+     }
+     // 0223: the price of the 128-block floor (a scoping choice against 0045 / CUDA, which have none):
+@@ -16072,7 +16225,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     for (ggml_type kvt : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
+         for (auto c : std::vector<std::array<int64_t, 2>>{ { 4096, 1024 }, { 8192, 32 } }) {
+             test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, c[0], c[1], true, true, 0, 0,
+-                GGML_PREC_F32, kvt, kvt, {0, 2, 1, 3}, false, false, 0, true, 1025, false,
++                GGML_PREC_F32, kvt, kvt, {0, 2, 1, 3}, false, false, 0, 0, 1, false, true, 1025, false,
+                 1, 0, 0, 0));
+         }
+     }
+@@ -17043,6 +17196,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_dyn_conv_twin(1024, 8, 7, 1));
+     test_cases.emplace_back(new test_dyn_conv_twin(256, 2, 64, 1));
+ 
++    // 0295: the direct layout's twin at every served row count of the three site kinds (the plain K and V sites C
++    // 1024; the dynamic-tap ones C 1024, 8 heads; the post sites with the layer's stream C 2304: the two prefill
++    // chunks, the verify steps of 4, 3 and 2 rows, decode), the block-start post site without a stream, two streams
++    // of each kind, an odd row count and a narrower control (C 256)
++    for (int64_t T : {1024, 524, 4, 3, 2, 1}) {
++        test_cases.emplace_back(new test_conv_direct_twin(1024, 0, T, 1, false));
++        test_cases.emplace_back(new test_conv_direct_twin(1024, 8, T, 1, false));
++        test_cases.emplace_back(new test_conv_direct_twin(2304, 0, T, 1, true));
++    }
++    test_cases.emplace_back(new test_conv_direct_twin(2304, 0, 1024, 1, false));
++    test_cases.emplace_back(new test_conv_direct_twin(1024, 0, 4, 2, false));
++    test_cases.emplace_back(new test_conv_direct_twin(1024, 8, 4, 2, false));
++    test_cases.emplace_back(new test_conv_direct_twin(2304, 0, 4, 2, true));
++    test_cases.emplace_back(new test_conv_direct_twin(1024, 8, 7, 1, false));
++    test_cases.emplace_back(new test_conv_direct_twin(256, 0, 64, 1, true));
++
+     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 16, 1, 1024, 1, 32, 4)); // Mamba-1
+     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 64, 64, 112, 2, 32, 4)); // Zamba2 (real hparams: d_inner=7168, dt_rank=112, n_group=2 -> head_dim=7168/112=64)
+     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 64, 64, 112, 2, 1, 1)); // Zamba2 decode (single-token, matches real per-token decode workload)
+@@ -17845,7 +18014,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         }
+         test_cases.emplace_back(new test_mul_mat_id_dup(type_a, GGML_TYPE_F32, 8, 4, true,  64, 64, 512));
+         test_cases.emplace_back(new test_mul_mat_id_dup(type_a, GGML_TYPE_F32, 8, 4, false, 64, 64, 256));
+-        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 4, true, 64, 64, 256, 1.0f, 0, true));
++        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 4, true, 64, 64, 256, 0, false, true));
+         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 4, 4, true, 50, 33, 256));
+         // 0104: rows that end inside a sub-group's sets of 8 at NR 2 and at NR 4
+         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 4, 4, true,  24, 33, 512));
+@@ -19675,7 +19844,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     for (ggml_type kvt : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
+         for (auto c : std::vector<std::array<int64_t, 3>>{ { 16384, 1024, 0 }, { 12288, 36, 0 }, { 16384, 64, 8000 } }) {
+             test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, c[0], c[1], true, true, 0, 0,
+-                GGML_PREC_F32, kvt, kvt, {0, 2, 1, 3}, false, false, 0, true, 1025, false,
++                GGML_PREC_F32, kvt, kvt, {0, 2, 1, 3}, false, false, 0, 0, 1, false, true, 1025, false,
+                 1, 0, 0, c[2], 0.0f, 1));
+         }
+     }
+@@ -19690,12 +19859,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+             { 1040,   20, 0,    0,   17 }, {  160,   12, 0,    0,   60 },
+         }) {
+         test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, c[0], c[1], true, true, 0, 0,
+-            GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false, false, 0, true, 1025, false,
++            GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false, false, 0, 0, 1, false, true, 1025, false,
+             1, (int32_t) c[2], (int32_t) c[3], c[4]));
+     }
+     for (auto c : std::vector<std::array<int64_t, 5>>{ { 1536, 512, 2, 1024, 0 }, { 4096, 512, 0, 0, 2560 } }) {
+         test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, c[0], c[1], true, true, 0, 0,
+-            GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false, false, 0, true, 1025, false,
++            GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false, false, 0, 0, 1, false, true, 1025, false,
+             2, (int32_t) c[2], (int32_t) c[3], c[4]));
+     }
+     // 0225: the port on a q8_0 K with a q4_0 V (the kernel's PORT_KV8 + PORT_V4 build; the Inkling unit's 8:4 cache), the
+@@ -19708,12 +19877,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+             { 1040,   20, 0,    0,   17 }, {  160,   12, 0,    0,   60 },
+         }) {
+         test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, c[0], c[1], true, true, 0, 0,
+-            GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, {0, 2, 1, 3}, false, false, 0, true, 1025, false,
++            GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, {0, 2, 1, 3}, false, false, 0, 0, 1, false, true, 1025, false,
+             1, (int32_t) c[2], (int32_t) c[3], c[4]));
+     }
+     for (auto c : std::vector<std::array<int64_t, 3>>{ { 16384, 1024, 0 }, { 12288, 36, 0 }, { 16384, 64, 8000 } }) {
+         test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, c[0], c[1], true, true, 0, 0,
+-            GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, {0, 2, 1, 3}, false, false, 0, true, 1025, false,
++            GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, {0, 2, 1, 3}, false, false, 0, 0, 1, false, true, 1025, false,
+             1, 0, 0, c[2], 0.0f, 1));
+     }
+     // 0225: the large-V case: V's values x 4,000 (block maxima 1,000 .. 8,000, about half of the blocks with a
+@@ -19722,7 +19891,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     // error where the fmin clamps a d > 511.75 (up to about half the block's value), or by -inf in P where
+     // d < -511.75 and p > 65504 / (128 |d|). Bound: 1e-5, as the other q8_0:q4_0 cases
+     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, 1040, 20, true, true, 0, 0,
+-        GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, {0, 2, 1, 3}, false, false, 0, true, 1025, false,
++        GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, {0, 2, 1, 3}, false, false, 0, 0, 1, false, true, 1025, false,
+         1, 0, 0, 17, 0.0f, 0, 4000.0f));
+     // 0226b: the needle cases (review of 0223, F2): the key split's seams, one key either side of each, as dominant keys
+     // with their own V dims (needle=1, test_flash_attn_ext::needle_keys), for f16, q8_0 and the served 8:4 (q8_0 K /
+@@ -19734,7 +19903,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     for (auto kvt : std::vector<std::array<ggml_type, 2>>{ { GGML_TYPE_F16, GGML_TYPE_F16 }, { GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 }, { GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 } }) {
+         for (auto c : std::vector<std::array<int64_t, 2>>{ { 16384, 1024 }, { 12288, 36 } }) {
+             test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, c[0], c[1], true, true, 0, 0,
+-                GGML_PREC_F32, kvt[0], kvt[1], {0, 2, 1, 3}, false, false, 0, true, 1025, false,
++                GGML_PREC_F32, kvt[0], kvt[1], {0, 2, 1, 3}, false, false, 0, 0, 1, false, true, 1025, false,
+                 1, 0, 0, 0, 0.0f, 1, 0.0f, 1));
+         }
+     }
+@@ -20382,6 +20551,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+     test_cases.emplace_back(new test_dyn_conv_twin(1024, 8, 1024, 1));
+     test_cases.emplace_back(new test_dyn_conv_twin(1024, 8, 4, 1));
+ 
++    // 0295: the direct layout's twin at the chunk's row count, one case a site kind, and the verify step's stream site
++    test_cases.emplace_back(new test_conv_direct_twin(1024, 0, 1024, 1, false));
++    test_cases.emplace_back(new test_conv_direct_twin(1024, 8, 1024, 1, false));
++    test_cases.emplace_back(new test_conv_direct_twin(2304, 0, 1024, 1, true));
++    test_cases.emplace_back(new test_conv_direct_twin(2304, 0, 4, 1, true));
++
+     // prompt attention at depth, Mistral Small 24B's geometry (head size 128,
+     // 32 query heads on 8)
+     for (int64_t kv : {4096, 16384}) {
+@@ -20438,7 +20613,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+     for (auto c : std::vector<std::array<int64_t, 2>>{ { 1536, 512 }, { 2048, 2048 }, { 3072, 2048 } }) {
+         for (int32_t port : { 1, 2 }) {
+             test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, c[0], c[1], true, true, 0, 0,
+-                GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false, false, 0, true, 1025, false,
++                GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false, false, 0, 0, 1, false, true, 1025, false,
+                 port, 0, 1024, 0));
+         }
+     }
+diff --git a/tests/test-qwen4-a3b-rule.cpp b/tests/test-qwen4-a3b-rule.cpp
+new file mode 100644
+index 000000000..fadb66048
+--- /dev/null
++++ b/tests/test-qwen4-a3b-rule.cpp
+@@ -0,0 +1,306 @@
++// arcint qwen4 lane, patch 0350: the qwen4exp dense/MoE per-layer rule, on a synthetic GGUF, device-free.
++//
++// What the rule is (ported by 0161 into src/models/qwen4exp.cpp::load_arch_hparams):
++//   <arch>.mlp_only_layers     (bool array, one entry per block, what conversion/qwen4exp.py 0162 writes
++//                               from the HF mlp_only_layers plus the MTP block's mtp_dense)
++//                               -> hparams.is_mlp_only_impl[il]
++//   <arch>.moe_every_n_layers  (the HF decoder_sparse_step; absent means 1)
++//                               -> hparams.moe_every_n_layers
++//   a layer runs MoE iff  n_expert > 0 && !is_mlp_only[il] && (il+1) % moe_every_n_layers == 0,
++//   otherwise it runs a dense MLP(feed_forward_length[il]); that decision is hparams.is_dense_mlp(il)
++//   and load_arch_tensors builds one shape or the other from it. The MTP block is a block like every
++//   other, so the rule covers it through the same array.
++//
++// How the hparams are read here: the same llama_model_loader + llama_model_base::load_hparams path
++// that tests/test-llama-archs.cpp walks when it calls llama_model_init_from_user, stopped after the
++// hparams. The rule is metadata, so this needs no tensors, no allocation and no device. The GGUF is
++// built in memory with gguf_init_empty and arch-resolved key names, the kv_writer pattern of that
++// test (see tests/test-llama-archs.cpp, "writes arch-resolved GGUF keys into the fixture context").
++//
++// Red: GGML_QWEN4_RULE_RED=1 makes the reader ignore both keys, i.e. read the file as if it carried
++// neither - the behaviour before 0161. Case (a) must then FAIL, and the binary exits 1; a runner
++// counts that run's failure as the red passing. Without the env the hook is inert and every case
++// passes.
++
++#include "llama.h"
++#include "gguf.h"
++#include "ggml.h"
++#include "llama-cpp.h"
++
++#include "../src/llama-arch.h"       // llm_arch, llm_kv
++#include "../src/llama-ext.h"        // llama_arch_kv_name
++#include "../src/llama-hparams.h"
++#include "../src/llama-model.h"      // llama_model, llama_model_create
++#include "../src/llama-model-loader.h"
++
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include <memory>
++#include <string>
++#include <vector>
++
++static const llm_arch ARCH = LLM_ARCH_QWEN4EXP;
++
++static int g_checks = 0;
++static int g_failed = 0;
++
++static void check(bool ok, const std::string & what) {
++    g_checks++;
++    if (!ok) {
++        g_failed++;
++        printf("  FAIL %s\n", what.c_str());
++    }
++}
++
++// the rule as 0161 states it, spelled out here independently of the loader
++static bool rule_says_moe(uint32_t il, uint32_t n_expert, bool is_mlp_only, uint32_t step) {
++    return n_expert > 0 && !is_mlp_only && (il + 1) % step == 0;
++}
++
++// one synthetic file: the metadata the converter (0162) writes for a qwen4exp checkpoint
++struct fixture {
++    uint32_t         n_layer_trunk;   // HF num_hidden_layers
++    uint32_t         n_layer_nextn;   // MTP blocks
++    uint32_t         n_expert;        // 0: the file carries no expert metadata at all (dense checkpoint)
++    uint32_t         step;            // 0: the moe_every_n_layers key is absent
++    std::vector<int> mlp_only;        // trunk layer ids listed in mlp_only_layers; empty: key absent
++    bool             mtp_mlp_only;    // the mtp_dense entry the converter appends for the MTP block
++
++    uint32_t n_layer_all() const { return n_layer_trunk + n_layer_nextn; }
++};
++
++// arch-resolved GGUF key name, the test-side equivalent of llama_model_loader::llm_kv
++static std::string key(llm_kv kid) {
++    return llama_arch_kv_name(ARCH, kid);
++}
++
++static gguf_context_ptr make_gguf(const fixture & f) {
++    gguf_context_ptr ctx(gguf_init_empty());
++    const uint32_t n_all = f.n_layer_all();
++
++    auto u32 = [&](llm_kv kid, uint32_t v) { gguf_set_val_u32(ctx.get(), key(kid).c_str(), v); };
++    auto f32 = [&](llm_kv kid, float    v) { gguf_set_val_f32(ctx.get(), key(kid).c_str(), v); };
++    auto str = [&](llm_kv kid, const char * v) { gguf_set_val_str(ctx.get(), key(kid).c_str(), v); };
++    // the arrays qwen4exp reads per block are bool arrays, exactly as gguf_writer.add_array emits them
++    auto bools = [&](llm_kv kid, const std::vector<int> & v) {
++        std::vector<int8_t> d(v.size());
++        for (size_t i = 0; i < v.size(); ++i) {
++            d[i] = v[i] ? 1 : 0;
++        }
++        gguf_set_arr_data(ctx.get(), key(kid).c_str(), GGUF_TYPE_BOOL, d.data(), d.size());
++    };
++
++    str(LLM_KV_GENERAL_ARCHITECTURE, llama_arch_name(ARCH));
++    str(LLM_KV_GENERAL_NAME,         "qwen4exp-rule-fixture");
++    u32(LLM_KV_VOCAB_SIZE,           128);
++    u32(LLM_KV_CONTEXT_LENGTH,       128);
++    u32(LLM_KV_EMBEDDING_LENGTH,     64);
++    u32(LLM_KV_BLOCK_COUNT,          n_all);
++    u32(LLM_KV_NEXTN_PREDICT_LAYERS, f.n_layer_nextn);
++    u32(LLM_KV_FEED_FORWARD_LENGTH,  128);
++    u32(LLM_KV_ATTENTION_HEAD_COUNT, 2);
++    u32(LLM_KV_ATTENTION_HEAD_COUNT_KV, 1);
++    f32(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, 1e-5f);
++
++    // rope.dimension_sections is required by qwen4exp and read as 4 entries
++    {
++        std::vector<uint32_t> sections{ 16, 16, 16, 16 };
++        gguf_set_arr_data(ctx.get(), key(LLM_KV_ROPE_DIMENSION_SECTIONS).c_str(),
++                          GGUF_TYPE_UINT32, sections.data(), sections.size());
++    }
++
++    // the GDN state geometry: required keys of the arch, none of them zero
++    u32(LLM_KV_SSM_CONV_KERNEL,    4);
++    u32(LLM_KV_SSM_INNER_SIZE,     128);
++    u32(LLM_KV_SSM_STATE_SIZE,     32);
++    u32(LLM_KV_SSM_TIME_STEP_RANK, 2);
++    u32(LLM_KV_SSM_GROUP_COUNT,    2);
++
++    // hyper-connections: required, count must be > 1, low_rank must be > 0
++    u32(LLM_KV_HYPER_CONNECTION_COUNT,    4);
++    u32(LLM_KV_HYPER_CONNECTION_LOW_RANK, 8);
++
++    // the GDN/full-attention schedule, as the converter writes it: one flag per block, the MTP
++    // block is a full-attention layer and therefore not recurrent
++    {
++        std::vector<int> rec;
++        for (uint32_t il = 0; il < n_all; ++il) {
++            rec.push_back(il < f.n_layer_trunk && (il + 1) % 2 != 0);
++        }
++        bools(LLM_KV_ATTENTION_RECURRENT_LAYERS, rec);
++    }
++
++    // the dense/MoE metadata under test
++    if (f.n_expert > 0) {
++        u32(LLM_KV_EXPERT_COUNT,      f.n_expert);
++        u32(LLM_KV_EXPERT_USED_COUNT, 2);
++    }
++    if (f.step > 0) {
++        u32(LLM_KV_MOE_EVERY_N_LAYERS, f.step);
++    }
++    if (!f.mlp_only.empty() || f.n_layer_nextn > 0) {
++        std::vector<int> mlp_only(n_all, 0);
++        for (int il : f.mlp_only) {
++            mlp_only[il] = 1;
++        }
++        for (uint32_t il = f.n_layer_trunk; il < n_all; ++il) {
++            mlp_only[il] = f.mtp_mlp_only ? 1 : 0;
++        }
++        bools(LLM_KV_MLP_ONLY_LAYERS, mlp_only);
++    }
++
++    return ctx;
++}
++
++struct loaded {
++    bool           ok = false;
++    std::string    err;
++    llama_hparams  hp;
++};
++
++// the loader path of the archs test, up to and including load_arch_hparams
++static loaded load_hparams(gguf_context * meta) {
++    loaded r;
++    std::vector<std::string> splits;
++
++    try {
++        llama_model_loader ml(meta, /*set_tensor_data*/ nullptr, /*ud*/ nullptr,
++                              /*fname*/ std::string(), splits, /*file*/ nullptr,
++                              LLAMA_LOAD_MODE_NONE, /*check_tensors*/ false, /*no_alloc*/ true,
++                              /*load_mtp*/ true, /*kv_overrides*/ nullptr, /*buft_overrides*/ nullptr);
++
++        std::unique_ptr<llama_model> model(llama_model_create(ml, llama_model_default_params()));
++        if (!model) {
++            r.err = "llama_model_create returned null";
++            return r;
++        }
++        model->load_hparams(ml);
++        r.hp = model->hparams;
++        r.ok = true;
++    } catch (const std::exception & e) {
++        r.err = e.what();
++    }
++
++    return r;
++}
++
++// the flag set that describes the layers the loader picked
++static std::string layer_set(const llama_hparams & hp, uint32_t n_all, bool dense) {
++    std::string s;
++    for (uint32_t il = 0; il < n_all; ++il) {
++        if (hp.is_dense_mlp(il) == (dense ? 1u : 0u)) {
++            if (!s.empty()) {
++                s += ",";
++            }
++            s += std::to_string(il);
++        }
++    }
++    return s.empty() ? "-" : s;
++}
++
++static void run_case(const char * label, const fixture & f, const std::vector<uint32_t> & must_dense,
++                     const std::vector<uint32_t> & must_moe, const std::vector<uint32_t> & must_mlp_only) {
++    gguf_context_ptr meta = make_gguf(f);
++    const uint32_t   n_all = f.n_layer_all();
++    const uint32_t   step  = f.step > 0 ? f.step : 1;   // the absent key means 1
++
++    loaded l = load_hparams(meta.get());
++
++    std::string mlp_only_list;
++    for (size_t i = 0; i < f.mlp_only.size(); ++i) {
++        if (i) {
++            mlp_only_list += ",";
++        }
++        mlp_only_list += std::to_string(f.mlp_only[i]);
++    }
++    if (mlp_only_list.empty()) {
++        mlp_only_list = "-";
++    }
++
++    char head[256];
++    snprintf(head, sizeof(head), "%s: trunk=%u mtp=%u experts=%u step=%s mlp_only={%s}",
++             label, f.n_layer_trunk, f.n_layer_nextn, f.n_expert,
++             (f.step > 0 ? std::to_string(f.step) : std::string("absent")).c_str(),
++             mlp_only_list.c_str());
++
++    if (!l.ok) {
++        g_checks++;
++        g_failed++;
++        printf("%s -> load FAILED: %s\n", head, l.err.c_str());
++        return;
++    }
++
++    const int before = g_failed;
++
++    check(l.hp.n_layer_all == n_all, "hparams.n_layer_all matches the file");
++    check(l.hp.moe_every_n_layers == step, "hparams.moe_every_n_layers reads the key (absent means 1)");
++
++    for (uint32_t il : must_mlp_only) {
++        check(l.hp.is_mlp_only_impl[il] != 0, "is_mlp_only_impl[" + std::to_string(il) + "] is set");
++    }
++    for (uint32_t il = 0; il < n_all; ++il) {
++        if (std::find(must_mlp_only.begin(), must_mlp_only.end(), il) == must_mlp_only.end()) {
++            check(l.hp.is_mlp_only_impl[il] == 0, "is_mlp_only_impl[" + std::to_string(il) + "] is clear");
++        }
++    }
++
++    for (uint32_t il : must_dense) {
++        check(l.hp.is_dense_mlp(il), "layer " + std::to_string(il) + " is a dense MLP");
++    }
++    for (uint32_t il : must_moe) {
++        check(!l.hp.is_dense_mlp(il), "layer " + std::to_string(il) + " is MoE");
++    }
++
++    // the whole schedule, against the rule spelled out here: a layer neither in the dense nor in the
++    // MoE list would be a gap the named checks above could miss
++    for (uint32_t il = 0; il < n_all; ++il) {
++        const bool mlp_only = std::find(must_mlp_only.begin(), must_mlp_only.end(), il) != must_mlp_only.end();
++        const bool want_moe = rule_says_moe(il, f.n_expert, mlp_only, step);
++        check(l.hp.is_dense_mlp(il) != (want_moe ? 1u : 0u),
++              "rule holds on layer " + std::to_string(il) + " (want " + (want_moe ? "MoE" : "dense") + ")");
++    }
++
++    printf("%s -> dense on %s, MoE on %s: %s\n", head,
++           layer_set(l.hp, n_all, true).c_str(), layer_set(l.hp, n_all, false).c_str(),
++           g_failed == before ? "ok" : "FAILED");
++    fflush(stdout);
++}
++
++int main(int argc, char ** argv) {
++    (void) argc;
++    (void) argv;
++
++    const char * red = getenv("GGML_QWEN4_RULE_RED");
++    printf("qwen4-a3b-rule: GGML_QWEN4_RULE_RED=%s\n", red ? red : "unset");
++    fflush(stdout);
++
++    llama_backend_init();
++
++    // (a) the rule's file: experts, step 2, block 3 listed as mlp_only. The rule in the code is
++    //     (il + 1) % moe_every_n_layers == 0, so MoE falls on the odd 0-based indices: block 1 is
++    //     the only MoE layer here, 0 and 2 are dense through the step, and 3 is dense only because
++    //     mlp_only_layers lists it - without that flag block 3 would be MoE, so the mlp_only gate
++    //     and the step are each tested by a different layer.
++    run_case("a keys",
++             fixture{ /*trunk*/ 4, /*mtp*/ 0, /*experts*/ 8, /*step*/ 2, /*mlp_only*/ {3}, /*mtp mlp_only*/ false },
++             /*dense*/ {0, 2, 3}, /*MoE*/ {1}, /*mlp_only flags*/ {3});
++
++    // (b) the same file without the rule's keys: all-MoE, what a file from before 0161 reads as
++    run_case("b no-keys",
++             fixture{ 4, 0, 8, /*step*/ 0, /*mlp_only*/ {}, false },
++             /*dense*/ {}, /*MoE*/ {0, 1, 2, 3}, /*mlp_only flags*/ {});
++
++    // (c) a dense checkpoint (no expert metadata) whose MTP block the converter marks mlp_only:
++    //     every block, the MTP block included, runs a dense MLP
++    run_case("c dense-mtp",
++             fixture{ 4, 1, /*experts*/ 0, 0, /*mlp_only*/ {}, /*mtp mlp_only*/ true },
++             /*dense*/ {0, 1, 2, 3, 4}, /*MoE*/ {}, /*mlp_only flags*/ {4});
++
++    llama_backend_free();
++
++    printf("qwen4-a3b-rule: %d checks, %d failed\n", g_checks, g_failed);
++    fflush(stdout);
++
++    return g_failed ? 1 : 0;
++}

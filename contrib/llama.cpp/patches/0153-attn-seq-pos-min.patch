@@ -1,6 +1,7 @@
 0153: expose the attention memory's own oldest retained position (llama_memory_attn_seq_pos_min), so a window-sized SWA cache can tell whether a prefix trim is exact.
 
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 7a96f280e..5681a6e7b 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -12,6 +12,8 @@
@@ -12,7 +13,7 @@ diff --git a/src/llama-context.cpp b/src/llama-context.cpp
  #include "llama-mmap.h"
  #include "llama-model.h"
  #include "llama-moe-cache.h"
-@@ -5416,6 +5418,23 @@ llama_memory_t llama_get_memory(const struct llama_context * ctx) {
+@@ -5961,6 +5963,23 @@ llama_memory_t llama_get_memory(const struct llama_context * ctx) {
      return ctx->get_memory();
  }
  
@@ -37,9 +38,10 @@ diff --git a/src/llama-context.cpp b/src/llama-context.cpp
      ctx->synchronize();
  
 diff --git a/src/llama-ext.h b/src/llama-ext.h
+index 2e2e3541f..2888df998 100644
 --- a/src/llama-ext.h
 +++ b/src/llama-ext.h
-@@ -106,6 +106,14 @@ LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_c
+@@ -133,6 +133,14 @@ LLAMA_API std::vector<ggml_tensor *> llama_memory_get_tensors(const llama_memory
  // the backend buffers that a state write of this memory would touch - empty caches report none
  LLAMA_API std::vector<ggml_backend_buffer_t> llama_memory_get_buffers(const llama_memory_t mem);
  

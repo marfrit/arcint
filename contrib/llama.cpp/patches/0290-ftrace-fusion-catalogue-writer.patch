@@ -1,5 +1,7 @@
+0290: ftrace fusion catalogue writer
+
 diff --git a/ggml/src/ggml-ftrace.cpp b/ggml/src/ggml-ftrace.cpp
-index e472294..9f73033 100644
+index e472294e8..9f7303364 100644
 --- a/ggml/src/ggml-ftrace.cpp
 +++ b/ggml/src/ggml-ftrace.cpp
 @@ -10,7 +10,8 @@

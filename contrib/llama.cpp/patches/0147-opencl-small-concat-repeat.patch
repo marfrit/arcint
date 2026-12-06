@@ -1,19 +1,19 @@
 0147: the OpenCL CONCAT and REPEAT kernels copy one element per work item for outputs up to 16384 elements, so the small decode shapes stop walking a row in a strided loop per work item while large copies keep the old geometry.
 
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 4ee80ae..bcc49a3 100644
+index f98801ba7..d5cf6b1de 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -1430,7 +1430,7 @@ struct ggml_backend_opencl_context {
-     cl_kernel kernel_argsort_f32_i32;
-     cl_kernel kernel_sum_rows_f32, kernel_sum_rows_f32_4;
+@@ -1615,7 +1615,7 @@ struct ggml_backend_opencl_context {
+     size_t local_dsv4_hc_pre = 0;
+     size_t local_dsv4_hc_post[2] = {};
      cl_kernel kernel_cumsum_blk, kernel_cumsum_add;
--    cl_kernel kernel_repeat_f32;
-+    cl_kernel kernel_repeat_f32, kernel_repeat_f32_small;
-     cl_kernel kernel_repeat_f16 = nullptr;
+-    cl_kernel kernel_repeat_f32, kernel_repeat_f16, kernel_repeat_i32;
++    cl_kernel kernel_repeat_f32, kernel_repeat_f16, kernel_repeat_i32, kernel_repeat_f32_small;
      cl_kernel kernel_pad;
      cl_kernel kernel_tanh_f32, kernel_tanh_f32_4, kernel_tanh_f32_nc;
-@@ -1457,7 +1457,7 @@ struct ggml_backend_opencl_context {
+     cl_kernel kernel_tanh_f16, kernel_tanh_f16_4, kernel_tanh_f16_nc;
+@@ -1644,7 +1644,7 @@ struct ggml_backend_opencl_context {
      cl_kernel kernel_softplus_f16, kernel_softplus_f16_4, kernel_softplus_f16_nc;
      cl_kernel kernel_upscale;
      cl_kernel kernel_upscale_bilinear;
@@ -22,15 +22,15 @@ index 4ee80ae..bcc49a3 100644
      cl_kernel kernel_conv_2d_f16;
      cl_kernel kernel_conv_2d_f32;
      cl_kernel kernel_conv_2d_f16_f32;
-@@ -4652,6 +4652,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -6513,6 +6513,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
              build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
          CL_CHECK((backend_ctx->kernel_repeat_f32 = clCreateKernel(prog, "kernel_repeat_f32", &err), err));
          CL_CHECK((backend_ctx->kernel_repeat_f16 = clCreateKernel(prog, "kernel_repeat_f16", &err), err));
 +        CL_CHECK((backend_ctx->kernel_repeat_f32_small = clCreateKernel(prog, "kernel_repeat_f32_small", &err), err));
+         CL_CHECK((backend_ctx->kernel_repeat_i32 = clCreateKernel(prog, "kernel_repeat_i32", &err), err));
          CL_CHECK(clReleaseProgram(prog));
          GGML_LOG_CONT(".");
-     }
-@@ -4909,6 +4910,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -6772,6 +6773,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
          CL_CHECK((backend_ctx->kernel_concat_b4 = clCreateKernel(prog, "kernel_concat_b4", &err), err));
          CL_CHECK((backend_ctx->kernel_concat_b8 = clCreateKernel(prog, "kernel_concat_b8", &err), err));
          CL_CHECK((backend_ctx->kernel_concat_b4_pack = clCreateKernel(prog, "kernel_concat_b4_pack", &err), err));
@@ -38,26 +38,28 @@ index 4ee80ae..bcc49a3 100644
          CL_CHECK(clReleaseProgram(prog));
          GGML_LOG_CONT(".");
      }
-@@ -22280,7 +22282,17 @@ static void ggml_cl_repeat(ggml_backend_t backend, const ggml_tensor * src0, con
+@@ -28029,10 +28031,19 @@ static void ggml_cl_repeat(ggml_backend_t backend, const ggml_tensor * src0, con
      const cl_ulong nb2 = dst->nb[2];
      const cl_ulong nb3 = dst->nb[3];
  
--    cl_kernel kernel = dst->type == GGML_TYPE_F16 ? backend_ctx->kernel_repeat_f16 : backend_ctx->kernel_repeat_f32;
 +    // small copies: one work item per element. The generic kernel walks ne0 in a
 +    // strided loop per work item, which is latency bound at a few kilobytes.
 +    const bool repeat_small = dst->type == GGML_TYPE_F32 &&
 +        (size_t)ne0*ne1*ne2*ne3 <= 16384;
 +
-+    cl_kernel kernel;
-+    if (repeat_small) {
-+        kernel = backend_ctx->kernel_repeat_f32_small;
-+    } else {
-+        kernel = dst->type == GGML_TYPE_F16 ? backend_ctx->kernel_repeat_f16 : backend_ctx->kernel_repeat_f32;
-+    }
- 
-     CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &extra0->data_device));
-     CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_ulong), &offset0));
-@@ -22300,6 +22312,16 @@ static void ggml_cl_repeat(ggml_backend_t backend, const ggml_tensor * src0, con
+     cl_kernel kernel;
+     switch (src0->type) {
+         case GGML_TYPE_F32:
+-            kernel = backend_ctx->kernel_repeat_f32;
++            if (repeat_small) {
++                kernel = backend_ctx->kernel_repeat_f32_small;
++            } else {
++                kernel = backend_ctx->kernel_repeat_f32;
++            }
+             break;
+         case GGML_TYPE_F16:
+         case GGML_TYPE_I16:
+@@ -28064,6 +28075,16 @@ static void ggml_cl_repeat(ggml_backend_t backend, const ggml_tensor * src0, con
      CL_CHECK(clSetKernelArg(kernel, 15, sizeof(cl_ulong), &nb2));
      CL_CHECK(clSetKernelArg(kernel, 16, sizeof(cl_ulong), &nb3));
  
@@ -74,7 +76,7 @@ index 4ee80ae..bcc49a3 100644
      int nth = 64;
  
      size_t global_work_size[] = {(size_t)ne1*nth, (size_t)ne2, (size_t)ne3};
-@@ -22560,9 +22582,14 @@ static void ggml_cl_concat(ggml_backend_t backend, const ggml_tensor * src0, con
+@@ -28324,9 +28345,14 @@ static void ggml_cl_concat(ggml_backend_t backend, const ggml_tensor * src0, con
      const size_t ts = ggml_type_size(dst->type);
      // the pack kernel copies 4-byte elements, so it is only valid for those.
      const bool concat_pack = (dim == 0 && ne0 < 32 && ts == 4);
@@ -89,7 +91,7 @@ index 4ee80ae..bcc49a3 100644
      } else {
          switch (ts) {
              case 1:  kernel = backend_ctx->kernel_concat_b1; break;
-@@ -22614,6 +22641,14 @@ static void ggml_cl_concat(ggml_backend_t backend, const ggml_tensor * src0, con
+@@ -28378,6 +28404,14 @@ static void ggml_cl_concat(ggml_backend_t backend, const ggml_tensor * src0, con
          size_t global_work_size[] = {(size_t)nwg*lsz, 1, 1};
          size_t local_work_size[]  = {(size_t)lsz, 1, 1};
          backend_ctx->enqueue_ndrange_kernel(kernel, 1, global_work_size, local_work_size, dst);
@@ -105,7 +107,7 @@ index 4ee80ae..bcc49a3 100644
          size_t global_work_size[] = {(size_t)ne1*nth, (size_t)ne2, (size_t)ne3};
          size_t local_work_size[] = {(size_t)nth, 1, 1};
 diff --git a/ggml/src/ggml-opencl/kernels/concat.cl b/ggml/src/ggml-opencl/kernels/concat.cl
-index 8ecf746..7d65878 100644
+index 8ecf7466d..7d6587851 100644
 --- a/ggml/src/ggml-opencl/kernels/concat.cl
 +++ b/ggml/src/ggml-opencl/kernels/concat.cl
 @@ -126,3 +126,62 @@ kernel void kernel_concat_b4_pack(
@@ -172,14 +174,13 @@ index 8ecf746..7d65878 100644
 +    *y = *x;
 +}
 diff --git a/ggml/src/ggml-opencl/kernels/repeat.cl b/ggml/src/ggml-opencl/kernels/repeat.cl
-index 53d9673..ba3e8d9 100644
+index e1dddf072..081a3a649 100644
 --- a/ggml/src/ggml-opencl/kernels/repeat.cl
 +++ b/ggml/src/ggml-opencl/kernels/repeat.cl
-@@ -75,3 +75,45 @@ kernel void kernel_repeat_f16(
-         *((global ushort *)(dst_ptr + i0*nb0)) = *((global const ushort *)(src0_ptr + i00*nb00));
+@@ -77,6 +77,48 @@ kernel void kernel_repeat_f16(
      }
  }
-+
+ 
 +// small shapes: one work item copies one element of the whole output.
 +// The generic kernel above walks ne0 with a strided step in one work item, which is
 +// latency bound for a few kilobytes.
@@ -221,11 +222,15 @@ index 53d9673..ba3e8d9 100644
 +
 +    *((global float *)(dst_ptr + i0*nb0)) = *((global const float *)(src0_ptr + (i0%ne00)*nb00));
 +}
++
+ KERNEL_REPEAT(f32, float)
+ KERNEL_REPEAT(f16, ushort)
+ KERNEL_REPEAT(i32, int)
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index b9f2c7a..c7fac6b 100644
+index e4636ac29..e021a1f14 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -11387,6 +11387,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -14299,6 +14299,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          test_cases.emplace_back(new test_repeat(GGML_TYPE_BF16, {10, 5, 4, ne3}, {2, 1, 1, 1}));
      }
  
@@ -238,9 +243,9 @@ index b9f2c7a..c7fac6b 100644
      for (bool view : {false, true}) {
          test_cases.emplace_back(new test_repeat_back(GGML_TYPE_F32, {8, 6, 4, 2}, {1, 1, 1, 1}, view));
          test_cases.emplace_back(new test_repeat_back(GGML_TYPE_F32, {8, 6, 4, 2}, {2, 1, 1, 1}, view));
-@@ -12849,6 +12855,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
-         test_cases.emplace_back(new test_concat(GGML_TYPE_Q8_0, {8192, 2, 1, 1}, dim == 0 ? 4096 : 1, dim, 0));
+@@ -16351,6 +16357,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      }
+ 
  
 +    // small copies at the Inkling 2 Mini decode shapes: dim 1 pieces of a 2304-wide
 +    // row, the dim 0 2304+2304 split, and narrow 4-wide rows.
@@ -254,7 +259,7 @@ index b9f2c7a..c7fac6b 100644
      for (ggml_sort_order order : {GGML_SORT_ORDER_ASC, GGML_SORT_ORDER_DESC}) {
          for (uint32_t i = 4; i <= 1024*1024; i *= 2) {
              test_cases.emplace_back(new test_argsort(GGML_TYPE_F32, {i-1, 1, 1, 1}));
-@@ -14430,6 +14445,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -18614,6 +18629,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
          test_cases.emplace_back(new test_l2_norm_batch(GGML_TYPE_F32, { n, 16, 16, 1 }, 4, 1e-12f, true));
      }
  

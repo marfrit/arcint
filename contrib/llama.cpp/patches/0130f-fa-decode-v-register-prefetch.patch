@@ -1,8 +1,10 @@
+0130f: f fa decode v register prefetch
+
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 1563c6d..bba21a1 100644
+index 4e47532f2..ccc918bc1 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -5565,6 +5565,65 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -7464,6 +7464,65 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
                                    "double-buffered V stage, local %llu B a work-group at head 256 q8_0 K/q4_0 V\n",
                                    fdv_broken ? " BROKEN (the red op cases)" : "", n_v2, (unsigned long long) v2_lm);
                  }
@@ -69,7 +71,7 @@ index 1563c6d..bba21a1 100644
                  // key rows staged once a work-group), only when the int8 switch
                  // is on and only for the q8_0 K pairs (KT 1). It is a second
 diff --git a/ggml/src/ggml-opencl/kernels/flash_attn_gqa_dpas.cl b/ggml/src/ggml-opencl/kernels/flash_attn_gqa_dpas.cl
-index cc397bb..e2f9788 100644
+index cc397bbf3..e2f9788c9 100644
 --- a/ggml/src/ggml-opencl/kernels/flash_attn_gqa_dpas.cl
 +++ b/ggml/src/ggml-opencl/kernels/flash_attn_gqa_dpas.cl
 @@ -210,9 +210,11 @@ kernel void flash_attn_gqa_dpas(

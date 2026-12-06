@@ -1,10 +1,10 @@
 0227: decode / verify flash attention for a q8_0 K and a q4_0 V cache at head size 256, read in place (GGML_OPENCL_FA_DEC27=1, default off; unset, the dispatch is what it was). The dense 27B hybrid's 4 to 8-row attention calls (the 6-row verify of a 5-token draft) run flash_attn_gqa_dpas today: K and V are converted to f16 a 32-key tile into local memory, three barriers a tile, one work-group a core. kernels/flash_attn_dec27.cl takes the read forms of the FA port's q8_0:q4_0 build (0199q1 / 0225) to these calls: raw cache bytes by 2D block reads, codes and nibbles made f16 by integer operations, each block's scale in f32, no local memory, no barrier, Q as f16 through the DPAS as today. A sub-group owns 8 (query head, token) rows of a kv head and all 256 output columns (128 of the 256 registers); Q is re-read a key group from an f16 scratch a prepass writes (flash_attn_dpas2's form at this head size); the keys are split across threads so that one wave of the device is full (fa_dec27_gate.h: fa_dec27_splits - 32 splits at 6 rows on 160 compute units, 640 threads; a split walks 16 blocks at least), and a merge kernel joins the split states. fa_dec27_gate.h is the arm's pure gate (q8_0 K, q4_0 V, head 256, 4 to 8 rows, an f16 mask of one head, the strides the reads need, no sink / indexed bias / port sources / pages / ALiBi / softcap) and split rule. The dispatch asks the gate first, after the port's check: an accepted call is three launches (kernel_fa_dec27_q, kernel_fa_dec27, kernel_fa_dec27_merge); an 8-row block of a 9 to 64-row call (the row-block split) is not the arm's and keeps today's kernels (fa_dec27_gate_call, "row-block"); a call of the arm's kind that it does not serve is a DOWNGRADE line (dec27=declined reason=.., dec27=not-built ..) and keeps today's kernels. A TAKEN line, WARN once a process: "TAKEN src=opencl op=FLASH_ATTN dec27=in-place kv=q8_0:q4_0 head=256 grf=256 n_q=.. n_kv=.. kv_heads=.. tiles=.. mt=.. split=.. blocks=.. threads=.. wave=.. minblk=.. force=.. pv=norm". Knobs: GGML_OPENCL_FA_DEC27_SPLIT=N (the split count), _MINBLK=N (the least blocks a split, unset 16), _CU=N (the compute units of the wave), _TRACE=1 (a line a call), _RED=1..7 (red builds: V's scale from the next block, the last key dropped, a seam block a split lost, the merge without the maxima, K's scale twice, the P V phase without its 1 / c, the mask run block-read whatever its pointer), The P V phase has one form: the scale in P normalised a (32-key block, q4_0 block) by a power of two, pe = f16(p d c), O taken to that scale for the two DPAS and back in f32; offline its main kernel spills 3,648 bytes of scratch at 256 registers (no recompile). Two other forms were built and measured on the 24 GB card and are not in the series (the README's record): f16(p d 8) without the normalisation fails the V-floor case (4.9e-3; this form 3.4e-6), and P V in f32 without the DPAS is right and slower (1,793 against 1,186 us a 6-row call at 77,297 keys; today's kernels 2,811). The TAKEN line says pv=norm. fa_dec27_gate.h's slot numbers are checked against ggml-impl.h by static_asserts in the backend, and the gate looks at every source slot of the op (5 .. 19). get_proc_address "ggml_backend_opencl_fa_dec27_stats": the launches and the last one's split, for the tests. The dispatch takes the arm from FA_DEC27_MIN_KV = 8192 keys on: fa_dec27 has a fixed cost of ~153 us a call against ~50 us for flash_attn_gqa_dpas, independent of the keys; below 8192 keys the dispatch keeps today's kernel; at 4,096 keys the arm loses the 8-row case (+4.7 %), at 8,192 it wins at 4, 6 and 8 rows (-68 / -46 / -44 %); a shorter call is refused "below-crossover" (a ROUTE line once, no DOWNGRADE), GGML_OPENCL_FA_DEC27=2 forces the arm at every key count (the tests), and the TAKEN line carries min_kv. The mask run of a key group is a 16-half block read only where its pointer is on a 4-byte boundary, else a read a key: on the 24 GB card the first build's block read of an odd row over an odd key count (2 bytes past a boundary) gave the odd lanes the cell two before their own, and a call of 1,013 keys stood 7.0e-4 from the CPU; the served cache's key counts are multiples of 256, where every run is on 4 bytes.
 
 diff --git a/ggml/src/ggml-opencl/CMakeLists.txt b/ggml/src/ggml-opencl/CMakeLists.txt
-index 52a91f7..aa9d15a 100644
+index cb8d1cb6f..56a81c3ef 100644
 --- a/ggml/src/ggml-opencl/CMakeLists.txt
 +++ b/ggml/src/ggml-opencl/CMakeLists.txt
-@@ -276,6 +276,7 @@ set(GGML_OPENCL_KERNELS
+@@ -446,6 +446,7 @@ set(GGML_OPENCL_KERNELS
      flash_attn_dpas
      flash_attn_dpas2
      flash_attn_port
@@ -14,7 +14,7 @@ index 52a91f7..aa9d15a 100644
      sum_rows
 diff --git a/ggml/src/ggml-opencl/fa_dec27_gate.h b/ggml/src/ggml-opencl/fa_dec27_gate.h
 new file mode 100644
-index 0000000..c9f5884
+index 000000000..c9f5884cd
 --- /dev/null
 +++ b/ggml/src/ggml-opencl/fa_dec27_gate.h
 @@ -0,0 +1,236 @@
@@ -255,7 +255,7 @@ index 0000000..c9f5884
 +#endif
 +#endif
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index d5e6f08..dd99fbb 100644
+index 30ddfb220..892e4a97c 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
 @@ -9,6 +9,7 @@
@@ -266,7 +266,7 @@ index d5e6f08..dd99fbb 100644
  #include "ggml-opencl-planes.h"   // 0022 / 0116: the planar layout, device-free
  #include "ggml-backend.h"
  #include "ggml-impl.h"
-@@ -728,6 +729,8 @@ static std::map<std::string, uint64_t> g_cl_downgrades;
+@@ -743,6 +744,8 @@ static std::map<std::string, uint64_t> g_cl_downgrades;
  
  static void ggml_cl_bounds(const char * arm, const char * which, cl_mem buf, size_t upto);   // 0198: defined below, used by the port arm
  static void ggml_cl_downgrade(const char * fmt, ...) GGML_ATTRIBUTE_FORMAT(1, 2);
@@ -275,7 +275,7 @@ index d5e6f08..dd99fbb 100644
  // 0205: the depth-mix arm, defined below; supports_op at the top reaches it
  static bool ggml_cl_depth_mix_on();
  static cl_kernel ggml_cl_depth_mix_kernel(ggml_backend_opencl_context * backend_ctx);
-@@ -1604,6 +1607,12 @@ struct ggml_backend_opencl_context {
+@@ -1790,6 +1793,12 @@ struct ggml_backend_opencl_context {
      bool fa_port_split_tried[3] = {};
      size_t fa_port_split_wg[3] = {};
      int fa_port_n_cu = -1;   // CL_DEVICE_MAX_COMPUTE_UNITS, asked once (-1: not yet)
@@ -288,7 +288,7 @@ index d5e6f08..dd99fbb 100644
      int       fa_dpas2_bq = 0, fa_dpas2_nthr = 0;
      // 0106: the build options of the head-256 prompt kernels, so that the
      // head-512 builds made on first use match them (sub-group, sub-groups a
-@@ -19474,6 +19483,10 @@ static void * ggml_backend_opencl_reg_get_proc_address(ggml_backend_reg_t reg, c
+@@ -24991,6 +25000,10 @@ static void * ggml_backend_opencl_reg_get_proc_address(ggml_backend_reg_t reg, c
      if (strcmp(name, "ggml_backend_opencl_topk_moe_sigmoid_fused_count") == 0) {
          return (void *) ggml_backend_opencl_topk_moe_sigmoid_fused_count;
      }
@@ -299,7 +299,7 @@ index d5e6f08..dd99fbb 100644
      if (strcmp(name, "ggml_backend_opencl_fa_port_split_stats") == 0) {
          g_fa_port_stats_wanted = true;   // 0226b: the launches record split_blocks / n_kv from now on
          // 0223: the port's launches and the last one's split, for test-backend-ops' split cases
-@@ -27484,6 +27497,292 @@ static void ggml_cl_flash_attn_port(ggml_backend_t backend, ggml_tensor * dst) {
+@@ -33704,6 +33717,292 @@ static void ggml_cl_flash_attn_port(ggml_backend_t backend, ggml_tensor * dst) {
      }
  }
  
@@ -592,7 +592,7 @@ index d5e6f08..dd99fbb 100644
  static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst) {
      const ggml_tensor * v = dst->src[2];
      const ggml_tensor * mask = dst->src[3];
-@@ -27510,6 +27809,13 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -33730,6 +34029,13 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
          return;
      }
  
@@ -606,7 +606,7 @@ index d5e6f08..dd99fbb 100644
      // 0123zzzzz3: this layer's streamed pages into its ring slot, before anything reads it
  
      const int n_q = q->ne[1];
-@@ -27774,7 +28080,9 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -34009,7 +34315,9 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
                  mv.ne[1]     = nr;
                  mv.view_offs = mask->view_offs + (size_t) r0 * mask->nb[1];
                  dv.src[3]    = &mv;
@@ -618,7 +618,7 @@ index d5e6f08..dd99fbb 100644
          }
 diff --git a/ggml/src/ggml-opencl/kernels/flash_attn_dec27.cl b/ggml/src/ggml-opencl/kernels/flash_attn_dec27.cl
 new file mode 100644
-index 0000000..d805866
+index 000000000..d805866aa
 --- /dev/null
 +++ b/ggml/src/ggml-opencl/kernels/flash_attn_dec27.cl
 @@ -0,0 +1,484 @@

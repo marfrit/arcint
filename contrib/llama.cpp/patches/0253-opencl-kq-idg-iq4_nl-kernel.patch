@@ -1,7 +1,7 @@
 0253: the grouped expert matvec's rule bodies in kq_i8_ops.inc (the three addressing helpers and the gate) and the IQ4_NL kernel text at the end of mul_mv_iq_q8_1.cl inside #ifdef KQ_IDG, one work-group a route tile of 8 pairs calling today's per-pair body once a pair.
 
 diff --git a/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc b/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc
-index 14d523e..047e3b1 100644
+index 14d523ee3..047e3b198 100644
 --- a/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc
 +++ b/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc
 @@ -139,18 +139,22 @@ static inline int kq_i8_col(int p, int n_used, int ne11) {
@@ -106,13 +106,13 @@ index 14d523e..047e3b1 100644
  
  // The group's mean routed pairs (rows) per expert. n_expert is the matrix's
 diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl b/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
-index 8a00dd9..0573c04 100644
+index 0573c047a..8b3d7321a 100644
 --- a/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
 +++ b/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
-@@ -2648,3 +2648,47 @@ TOPK_MOE_SIG_KERNEL(8)
- TOPK_MOE_SIG_KERNEL(16)
- TOPK_MOE_SIG_KERNEL(32)
- TOPK_MOE_SIG_KERNEL(64)
+@@ -2692,3 +2692,47 @@ kernel void kernel_mul_mv_idg_iq4_nl_q8_1(global const uchar * q, ulong offq, gl
+ }
+ 
+ #endif
 +
 +// ---- 0253: the grouped expert matvec's IQ4_NL kernel (GGML_OPENCL_KQ_ID_GROUP=1) ----
 +// One work-group a route tile: a group is up to 8 routed pairs of one expert

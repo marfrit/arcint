@@ -1,10 +1,10 @@
 0229: test-backend-ops fails when -b names no device or no test case ran on a backend in test mode, and says SKIP and exits 77 when there is no device to test besides the CPU reference.
 
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 9ab86f8..4ea512a 100644
+index 79005b940..19ae94d61 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -17851,6 +17851,7 @@ static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mo
+@@ -21897,6 +21897,7 @@ static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mo
  
          std::atomic<size_t> n_ok = 0;
          std::atomic<size_t> tests_run = 0;
@@ -12,22 +12,24 @@ index 9ab86f8..4ea512a 100644
          std::vector<std::string> failed_tests;
          std::mutex failed_tests_mutex;
  
-@@ -17875,7 +17876,11 @@ static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mo
+@@ -21921,7 +21922,13 @@ static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mo
                  for (size_t i = my_begin; i < my_end; ++i) {
                      auto & test = test_cases[i];
                      test_status_t status = test->eval(b, b_cpu, op_names_filter, output_printer);
--                    if (status == test_status_t::SKIPPED || status == test_status_t::NOT_SUPPORTED) {
+-                    if (status == test_status_t::SKIPPED || status == test_status_t::NOT_SUPPORTED) { continue; }
 +                    if (status == test_status_t::NOT_SUPPORTED) {
 +                        tests_not_supported++;
 +                        continue;
 +                    }
 +                    if (status == test_status_t::SKIPPED) {
-                         continue;
-                     }
++                        continue;
++                    }
                      tests_run++;
-@@ -17934,6 +17939,12 @@ static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mo
+                     if (status == test_status_t::OK) {
+                         n_ok++;
+@@ -21984,6 +21991,13 @@ static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mo
  
-         const bool slice_ok = run_fa_vec_slice(backend, backend_cpu.get(), op_names_filter);
+         const bool slice_ok = run_fa_vec_slice(backend, backend_cpu.get(), op_names_filter, params_filter, test_file_path);
  
 +        // 0229: a backend on which no case ran and none was "not supported" tested nothing (the op or params
 +        // filter matched no case): a failure, not a pass. All cases refused as not supported stays a pass.
@@ -35,10 +37,11 @@ index 9ab86f8..4ea512a 100644
 +            printf("  0 test cases ran on this backend (the op / params filter matched none): FAIL\n");
 +            return false;
 +        }
-         return n_ok == tests_run && slice_ok;
++
+         return n_ok == tests_run && slice_ok && ran_any;
      }
  
-@@ -18196,7 +18207,26 @@ int main(int argc, char ** argv) {
+@@ -22250,7 +22264,26 @@ int main(int argc, char ** argv) {
  
      output_printer->print_testing_start(testing_start_info(ggml_backend_dev_count()));
  
@@ -65,15 +68,15 @@ index 9ab86f8..4ea512a 100644
  
      for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
          ggml_backend_dev_t dev = ggml_backend_dev_get(i);
-@@ -18231,6 +18261,7 @@ int main(int argc, char ** argv) {
+@@ -22285,6 +22318,7 @@ int main(int argc, char ** argv) {
                                                               total / 1024 / 1024, free / 1024 / 1024, true));
  
-         bool ok = test_backend(backend.get(), dev, mode, op_names_filter, params_filter, output_printer.get(), test_file_path, parallel_workers);
+         bool ok = test_backend(backend.get(), dev, mode, op_names_filter, params_filter, output_printer.get(), test_file_path, parallel_workers, backend_filter != NULL);
 +        n_tested++;
  
-         if (ok) {
-             n_ok++;
-@@ -18245,6 +18276,12 @@ int main(int argc, char ** argv) {
+         if (ok) { n_ok++; }
+         output_printer->print_backend_status(backend_status_info(ggml_backend_name(backend.get()), ok ? test_status_t::OK : test_status_t::FAIL));
+@@ -22296,6 +22330,12 @@ int main(int argc, char ** argv) {
          output_printer->print_footer();
      }
  

@@ -1,19 +1,10 @@
 MoE routing and GEMM tiles
 
-Folded from the old patches: 0033, 0064, 0071.
-
-Expert-routed matmul: the B60 mm_id tile, the sub-group top-k MoE router, and the int8 DPAS MoE GEMM.
-
-The old patch files (named in FOLDED.md) are history; the section for each old number
-in contrib/llama.cpp/README.md still describes its measurements. This file is the
-diff between the tree after the previous folded patch and the tree after this one;
-the sum of all folded patches is byte-identical to the old series applied in order.
-
 diff --git a/ggml/src/ggml-opencl/CMakeLists.txt b/ggml/src/ggml-opencl/CMakeLists.txt
-index 0a41652..ac99715 100644
+index c6df359e1..f28c6b890 100644
 --- a/ggml/src/ggml-opencl/CMakeLists.txt
 +++ b/ggml/src/ggml-opencl/CMakeLists.txt
-@@ -62,6 +62,27 @@ function(ggml_opencl_add_kernel KNAME)
+@@ -134,6 +134,27 @@ function(ggml_opencl_add_kernel KNAME)
      endif ()
  endfunction()
  
@@ -41,7 +32,7 @@ index 0a41652..ac99715 100644
  # 0088: the int8 Q K^T of the GQA decode kernel -- the Q quantizer and the
  # q8_0 block arithmetic, one text for the kernel (prepended to its program when
  # the arm is built) and tests/test-opencl-fa-gqa-i8.cpp.
-@@ -120,6 +141,7 @@ set(GGML_OPENCL_KERNELS
+@@ -273,6 +294,7 @@ set(GGML_OPENCL_KERNELS
      mul_mv_kq_q8_1
      mul_mv_iq_q8_1
      mul_mm_kq_f16
@@ -50,7 +41,7 @@ index 0a41652..ac99715 100644
      mul_mm_kq_2d
      mul_mv_q5_0_f32
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 8ce2b01..3ab9373 100644
+index dcd3008c9..559e7dad3 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
 @@ -15,6 +15,8 @@
@@ -62,7 +53,7 @@ index 8ce2b01..3ab9373 100644
  // 0072: the uniform-work-group rounding rule, shared with the device-free test
  #include "ggml-opencl-uniform.h"
  // 0079: the DG2 + LEO image1d_buffer bound, shared with the device-free test
-@@ -798,8 +800,13 @@ struct ggml_backend_opencl_context {
+@@ -822,8 +824,13 @@ struct ggml_backend_opencl_context {
      ggml_cl_buffer prealloc_fa_partial;   // flash-decoding partial records (split -> merge)
      ggml_cl_buffer prealloc_kq_xd;   // per-32 scale (float)
      ggml_cl_buffer prealloc_kq_xs;   // per-32 sum (float)
@@ -77,7 +68,7 @@ index 8ce2b01..3ab9373 100644
      uint64_t       graph_gen = 0;
      cl_kernel kernel_miss_publish = nullptr, kernel_miss_wait = nullptr;   // patch 0056
      ggml_cl_buffer prealloc_kq_xh;     // f16 activation of the K-quant GEMMs
-@@ -1101,8 +1108,11 @@ struct ggml_backend_opencl_context {
+@@ -1280,8 +1287,11 @@ struct ggml_backend_opencl_context {
      int    stage_on   = -1;          // -1: not decided yet
      char * stage_ring = nullptr;
      size_t stage_size = 0, stage_head = 0;
@@ -91,7 +82,7 @@ index 8ce2b01..3ab9373 100644
      // SCALE -> SILU / SCALE -> SIGMOID -> SCALE fused, Intel
      cl_kernel kernel_scale_act = nullptr;
      // Intel: x f16 GEMM on the XMX units (mul_mm_kq_f16.cl), per type, plain
-@@ -1127,6 +1137,13 @@ struct ggml_backend_opencl_context {
+@@ -1306,6 +1316,13 @@ struct ggml_backend_opencl_context {
      // KQ_ID2_XT pairs x KQ_ID2_XSG sub-groups of rows per work-group
      cl_kernel kernel_mul_mm_id2_kq_f16[12] = {};   // null past index 5: the low-bit types have none
      int       kq_id2_xt = 32, kq_id2_xsg = 16;
@@ -105,7 +96,7 @@ index 8ce2b01..3ab9373 100644
      // the route in prealloc_kq_pairs / _tiles / _ntiles: a MoE layer's gate,
      // up and down share their ids tensor, so it is computed once a layer
      struct {
-@@ -1134,6 +1151,7 @@ struct ggml_backend_opencl_context {
+@@ -1313,6 +1330,7 @@ struct ggml_backend_opencl_context {
          cl_mem   mem = nullptr, pairs = nullptr, tiles = nullptr, ntiles = nullptr;
          cl_ulong off = 0;
          int      tile = 0, n_expert = 0, n_used = 0, n_tok = 0;
@@ -113,10 +104,10 @@ index 8ce2b01..3ab9373 100644
          uint64_t gen = 0;
      } kq_route;
      cl_kernel kernel_moe_route_tiles = nullptr;
-@@ -2485,7 +2503,12 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
-                         CL_CHECK((backend_ctx->kernel_dsv4_hc_pre  = clCreateKernel(prog, "kernel_dsv4_hc_pre",  &err), err));
+@@ -4192,7 +4210,12 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                         CL_CHECK((backend_ctx->kernel_mul_mv_f16_f32_nc = clCreateKernel(prog, "kernel_mul_mv_f16_f32_nc", &err), err));
+                         CL_CHECK((backend_ctx->kernel_mul_mv_f16_f32_ksplit = clCreateKernel(prog, "kernel_mul_mv_f16_f32_ksplit", &err), err));
                          CL_CHECK((backend_ctx->kernel_moe_pair_perm = clCreateKernel(prog, "kernel_moe_pair_perm", &err), err));
-                         CL_CHECK((backend_ctx->kernel_dsv4_hc_post = clCreateKernel(prog, "kernel_dsv4_hc_post", &err), err));
 -                        CL_CHECK((backend_ctx->kernel_topk_moe = clCreateKernel(prog, "kernel_topk_moe_softmax_norm", &err), err));
 +                        CL_CHECK((backend_ctx->kernel_topk_moe[0] = clCreateKernel(prog, "kernel_topk_moe_softmax_norm_n4",  &err), err));
 +                        CL_CHECK((backend_ctx->kernel_topk_moe[1] = clCreateKernel(prog, "kernel_topk_moe_softmax_norm_n8",  &err), err));
@@ -127,7 +118,7 @@ index 8ce2b01..3ab9373 100644
                          CL_CHECK((backend_ctx->kernel_scale_act = clCreateKernel(prog, "kernel_scale_act_f32", &err), err));
                      }
                      CL_CHECK(clReleaseProgram(prog));
-@@ -2681,7 +2704,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -4388,7 +4411,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
              // the GEMM: fp16 DPAS at the device's DPAS sub-group size. Tiles
              // (measured-here: an A770 at 2000 MHz, a B60), as RG,TG,NSGM,NSGN:
              // plain 4,4,2,8 on both; MUL_MAT_ID (tiles of one expert's pairs)
@@ -136,7 +127,7 @@ index 8ce2b01..3ab9373 100644
              // GGML_OPENCL_KQ_MM=0 keeps ggml's GEMM; GGML_OPENCL_KQ_MM_TILE /
              // GGML_OPENCL_KQ_MM_ID_TILE = "RG,TG,NSGM,NSGN" override.
              static const char * mm_env = getenv("GGML_OPENCL_KQ_MM");
-@@ -2694,6 +2717,35 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -4401,6 +4424,35 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
  #else
                  const std::string mm_src = read_file("mul_mm_kq_f16.cl");
  #endif
@@ -172,7 +163,7 @@ index 8ce2b01..3ab9373 100644
                  cl_ulong local_mem = 0;
                  clGetDeviceInfo(backend_ctx->device, CL_DEVICE_LOCAL_MEM_SIZE, sizeof(local_mem), &local_mem, NULL);
                  backend_ctx->kq_mm_sg = sg8 ? 8 : 16;
-@@ -2702,7 +2754,11 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -4409,7 +4461,11 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
                  // prefill (measured-here: 1,613 -> 1,740 t/s at 512 tokens,
                  // 1,345 -> 1,431 at 4,096; KL unchanged)
                  backend_ctx->kq_mm_plain = ggml_cl_kq_tile{ 4, 4, 2, 8 };
@@ -185,7 +176,7 @@ index 8ce2b01..3ab9373 100644
                  for (auto [env, tile] : { std::pair<const char *, ggml_cl_kq_tile *>{ "GGML_OPENCL_KQ_MM_TILE", &backend_ctx->kq_mm_plain },
                                            std::pair<const char *, ggml_cl_kq_tile *>{ "GGML_OPENCL_KQ_MM_ID_TILE", &backend_ctx->kq_mm_id } }) {
                      if (const char * t = getenv(env)) {
-@@ -2752,7 +2808,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -4459,7 +4515,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
                          " -DTG=" + std::to_string(t.tg) + " -DNSGM=" + std::to_string(t.nsgm) + " -DNSGN=" + std::to_string(t.nsgn) +
                          // GGML_OPENCL_IQ_OPTS reaches the low-bit GEMM's decode too (0054, measurement)
                          (getenv("GGML_OPENCL_IQ_OPTS") ? std::string(" ") + getenv("GGML_OPENCL_IQ_OPTS") : std::string());
@@ -194,7 +185,7 @@ index 8ce2b01..3ab9373 100644
                      if (mm_prog == nullptr) {
                          GGML_LOG_WARN("ggml_opencl: XMX GEMM (%s) not built; ggml's kernels take the K-quants, the IQ types go to the CPU\n", pass == 0 ? "MUL_MAT" : "MUL_MAT_ID");
                          continue;
-@@ -2782,8 +2838,26 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -4489,8 +4545,26 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
                          }
                      }
                      CL_CHECK(clReleaseProgram(mm_prog));
@@ -221,7 +212,7 @@ index 8ce2b01..3ab9373 100644
              }
          }
      }
-@@ -8539,6 +8613,9 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
+@@ -11616,6 +11690,9 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
      if (const char * env = getenv("GGML_OPENCL_FUSE_0049")) {
          backend_ctx->fuse_0049 = atoi(env);
      }
@@ -231,7 +222,7 @@ index 8ce2b01..3ab9373 100644
      if (const char * env = getenv("GGML_OPENCL_F16_MROW")) {
          backend_ctx->f16_mrow = atoi(env) != 0;
      }
-@@ -10294,7 +10371,7 @@ static void ggml_opencl_op_rms_norm_rope_fused(ggml_backend_t backend, ggml_tens
+@@ -13734,7 +13811,7 @@ static void ggml_opencl_op_rms_norm_rope_fused(ggml_backend_t backend, ggml_tens
  // CLAMP, DIV, RESHAPE (the weights) -> one kernel, as ggml-cuda's topk_moe
  static bool ggml_opencl_can_fuse_topk_moe(const ggml_backend_opencl_context * backend_ctx, const ggml_cgraph * cgraph, int i) {
      static const char * env = getenv("GGML_OPENCL_FUSE_TOPK_MOE");
@@ -240,7 +231,7 @@ index 8ce2b01..3ab9373 100644
          return false;
      }
      ggml_tensor ** n = cgraph->nodes + i;
-@@ -10341,7 +10418,11 @@ static void ggml_cl_topk_moe_fused(ggml_backend_t backend, ggml_cgraph * cgraph,
+@@ -13781,7 +13858,11 @@ static void ggml_cl_topk_moe_fused(ggml_backend_t backend, ggml_cgraph * cgraph,
      float cmin = 0.0f, cmax = 0.0f;
      memcpy(&cmin, (const float *) n[7]->op_params + 0, sizeof(float));
      memcpy(&cmax, (const float *) n[7]->op_params + 1, sizeof(float));
@@ -253,7 +244,7 @@ index 8ce2b01..3ab9373 100644
      int a = 0;
      CL_CHECK(clSetKernelArg(kk, a++, sizeof(cl_mem),   &el->data_device));
      CL_CHECK(clSetKernelArg(kk, a++, sizeof(cl_ulong), &offl));
-@@ -10354,9 +10435,18 @@ static void ggml_cl_topk_moe_fused(ggml_backend_t backend, ggml_cgraph * cgraph,
+@@ -13794,9 +13875,18 @@ static void ggml_cl_topk_moe_fused(ggml_backend_t backend, ggml_cgraph * cgraph,
      CL_CHECK(clSetKernelArg(kk, a++, sizeof(cl_ulong), &nbw1));
      CL_CHECK(clSetKernelArg(kk, a++, sizeof(int),      &n_expert));
      CL_CHECK(clSetKernelArg(kk, a++, sizeof(int),      &k));
@@ -273,7 +264,7 @@ index 8ce2b01..3ab9373 100644
      backend_ctx->enqueue_ndrange_kernel(kk, 1, gws, lws, n[8]);
  }
  
-@@ -28411,7 +28501,8 @@ static bool ggml_cl_kq_cached(const ggml_cl_kq_act & c, const ggml_backend_openc
+@@ -37759,7 +37849,8 @@ static bool ggml_cl_kq_cached(const ggml_cl_kq_act & c, const ggml_backend_openc
  // same buffer offset and hand it this one's conversion. Forget the temporary after the
  // product (the slots are keyed by the tensor, its buffer, offset and size in this graph)
  static void ggml_cl_kq_forget(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * tmp) {
@@ -283,7 +274,7 @@ index 8ce2b01..3ab9373 100644
          if (a->src1 == tmp) {
              *a = {};
          }
-@@ -31797,6 +31888,41 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
+@@ -42598,6 +42689,41 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
      const bool   cache_src = (ln0 > 6 && strcmp(nm0 + ln0 - 6, ".slots") == 0) || (ln0 > 5 && strcmp(nm0 + ln0 - 5, ".bank") == 0);
      const bool gemm = n_tok >= (cache_src ? std::max(mm_id_min_tok, mm_id_cache_min_tok) : mm_id_min_tok) &&
                        backend_ctx->kernel_mul_mm_id_kq_f16[ti] != nullptr && n_expert <= 512;
@@ -325,7 +316,7 @@ index 8ce2b01..3ab9373 100644
      // the tokens-as-a kernel (kernel_mul_mm_id2_*) beat the tile kernel at its
      // old tile (the coder's prefill on an A770 1,032 -> 1,231 t/s at 512
      // tokens). With its tile searched (2,4,2,2) the tile kernel is faster than
-@@ -31807,7 +31933,9 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
+@@ -42608,7 +42734,9 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
      static const char * id2_env = getenv("GGML_OPENCL_KQ_MM_ID2");
      const bool id2_default = backend_ctx->kq_mm_sg != 8;
      const bool id2 = gemm && (id2_env == nullptr ? id2_default : atoi(id2_env) != 0) && backend_ctx->kernel_mul_mm_id2_kq_f16[ti] != nullptr;
@@ -336,7 +327,7 @@ index 8ce2b01..3ab9373 100644
                         gemm ? backend_ctx->kernel_mul_mm_id_kq_f16[ti] : backend_ctx->kernel_mul_mv_id_kq_q8_1[ti];
      if (kernel == nullptr) {
          return false;
-@@ -32017,14 +32145,16 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
+@@ -42818,14 +42946,16 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
          return true;
      }
  
@@ -357,7 +348,7 @@ index 8ce2b01..3ab9373 100644
      const int max_tiles = CEIL_DIV(n_pairs, tile) + std::min(n_expert, n_pairs);
      backend_ctx->prealloc_kq_pairs.allocate(backend_ctx->context, (size_t)n_pairs * sizeof(cl_int));
      backend_ctx->prealloc_kq_tiles.allocate(backend_ctx->context, (size_t)max_tiles * sizeof(cl_int4));
-@@ -32036,7 +32166,7 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
+@@ -42837,7 +42967,7 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
      auto & rc = backend_ctx->kq_route;
      const bool routed = rc_on && rc.ids == ids && rc.gen == backend_ctx->graph_gen && rc.mem == extra2->data_device &&
                          rc.off == offseti && rc.tile == tile && rc.pairs == pairs && rc.tiles == tiles && rc.ntiles == ntiles &&
@@ -366,7 +357,7 @@ index 8ce2b01..3ab9373 100644
      if (!routed) {
          cl_kernel kr = backend_ctx->kernel_moe_route_tiles;
          CL_CHECK(clSetKernelArg(kr, 0, sizeof(cl_mem),   &extra2->data_device));
-@@ -32053,12 +32183,44 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
+@@ -42854,12 +42984,44 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
          backend_ctx->enqueue_ndrange_kernel(kr, 1, r_global, r_local, dst);
          rc.ids = ids; rc.gen = backend_ctx->graph_gen; rc.mem = extra2->data_device; rc.off = offseti;
          rc.tile = tile; rc.pairs = pairs; rc.tiles = tiles; rc.ntiles = ntiles;
@@ -414,7 +405,7 @@ index 8ce2b01..3ab9373 100644
      CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &pairs));
      CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &tiles));
      CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &ntiles));
-@@ -32070,6 +32232,14 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
+@@ -42871,6 +43033,14 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
      CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &nb2));
      CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &ne00));
      CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &ne01));
@@ -431,7 +422,7 @@ index 8ce2b01..3ab9373 100644
          size_t local_work_size[]  = { (size_t)sg, (size_t)id2_xsg, 1 };
 diff --git a/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc b/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc
 new file mode 100644
-index 0000000..ffba89e
+index 000000000..ffba89ea1
 --- /dev/null
 +++ b/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc
 @@ -0,0 +1,230 @@
@@ -666,7 +657,7 @@ index 0000000..ffba89e
 +
 +#endif  // KQ_I8_OPS_INC
 diff --git a/ggml/src/ggml-opencl/kernels/mul_mm_kq_f16.cl b/ggml/src/ggml-opencl/kernels/mul_mm_kq_f16.cl
-index 57189f1..1491b43 100644
+index 57189f1dd..1491b43c7 100644
 --- a/ggml/src/ggml-opencl/kernels/mul_mm_kq_f16.cl
 +++ b/ggml/src/ggml-opencl/kernels/mul_mm_kq_f16.cl
 @@ -2059,7 +2059,7 @@ static inline void deq_q8_0(local half * wt, global const uchar * q, ulong offq,
@@ -680,7 +671,7 @@ index 57189f1..1491b43 100644
          const bool zero = kzero > 0 && ib * QK_K + c * 16 >= n32 * 32 - kzero;
 diff --git a/ggml/src/ggml-opencl/kernels/mul_mm_kq_i8.cl b/ggml/src/ggml-opencl/kernels/mul_mm_kq_i8.cl
 new file mode 100644
-index 0000000..e8006d3
+index 000000000..e8006d345
 --- /dev/null
 +++ b/ggml/src/ggml-opencl/kernels/mul_mm_kq_i8.cl
 @@ -0,0 +1,208 @@
@@ -893,7 +884,7 @@ index 0000000..e8006d3
 +}
 +#endif  // SG == 16
 diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl b/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
-index e6fce80..f850997 100644
+index e6fce80bb..f8509979b 100644
 --- a/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
 +++ b/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
 @@ -2049,13 +2049,91 @@ kernel void kernel_dsv4_hc_post(global const char * x, ulong offx, global const
@@ -1003,10 +994,10 @@ index e6fce80..f850997 100644
      const int nsg = get_num_sub_groups();
      global const float * x = (global const float *)(lg + offl + (ulong)t * nbl1);
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index ef78168..6d32e41 100644
+index 638e9776f..c9eac0f21 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -186,6 +186,25 @@ if (GGML_OPENCL AND NOT GGML_BACKEND_DL)
+@@ -189,6 +189,25 @@ if (GGML_OPENCL AND NOT GGML_BACKEND_DL)
      add_test(NAME test-opencl-miss-cpu COMMAND $<TARGET_FILE:test-opencl-miss-cpu>)
  endif()
  
@@ -1033,10 +1024,10 @@ index ef78168..6d32e41 100644
  # the header the backend includes) and a text check that every launch site with
  # a local size rounds its global size before enqueueing.
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 84ce1a9..d5425d4 100644
+index affec5408..4062793f2 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -11798,6 +11798,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15205,6 +15205,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      }
      test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_0, GGML_TYPE_F32, 32, 2, false, 2880, 32, 2880));
  
@@ -1055,9 +1046,9 @@ index 84ce1a9..d5425d4 100644
      // multiple blocks per row: exercises the block-stride loop and the
      // per-expert base offset, which k == 256 alone leaves untested
      test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_TQ1_0, GGML_TYPE_F32, 28, 10, false, 1024, 1, 4096));
-@@ -12782,6 +12794,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
-         }
-     }
+@@ -16641,6 +16653,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_topk_moe({384, 1, 1, 1}, 6, true, true, GATING_FUNC_SQRT_SOFTPLUS, 1.5f, 1, true)); // DeepSeek-V4.1
+     test_cases.emplace_back(new test_topk_moe({128, 1, 1, 1}, 8, true, true, GATING_FUNC_SIGMOID, 8.0f, 1, true)); // Inkling 2 Mini
  
 +    // The router shapes the fused top-k runs on: 184 experts with k = 10 (one
 +    // decode token, a 5-token speculative verify, a 512-token prefill chunk),
@@ -1076,7 +1067,7 @@ index 84ce1a9..d5425d4 100644
      // Cover the supported boundaries, common k = 8 shapes, interleaved views and adds, and k = 16 fallback.
      test_cases.emplace_back(new test_moe_reduce(63,  2, 17));
      test_cases.emplace_back(new test_moe_reduce(2048, 8, 128));
-@@ -13207,6 +13233,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -17292,6 +17318,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
          }
      }
  
@@ -1094,7 +1085,7 @@ index 84ce1a9..d5425d4 100644
          for (ggml_type type_a : {GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_XXS, GGML_TYPE_Q2_0, GGML_TYPE_IQ2_XS}) {
 diff --git a/tests/test-opencl-kq-i8.cpp b/tests/test-opencl-kq-i8.cpp
 new file mode 100644
-index 0000000..f66d63c
+index 000000000..f66d63c57
 --- /dev/null
 +++ b/tests/test-opencl-kq-i8.cpp
 @@ -0,0 +1,597 @@

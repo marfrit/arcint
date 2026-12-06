@@ -28,9 +28,9 @@ ARCINT_TARBALL_SHA256=${ARCINT_TARBALL_SHA256:-917060b72fe6755be9f4f546fd4386522
 # The libllama engine (--engine llama) builds against llama.cpp at this pin
 # with contrib/llama.cpp/patches applied (contrib/llama.cpp/README.md): the
 # GitHub tarball of the commit, checked by sha256.
-LLAMA_COMMIT=3e4dfa8f39f904e681737d9f512a6e6338d848aa
+LLAMA_COMMIT=74e7f44650e264c311e777cd894e24f9847dc050
 LLAMA_URL="https://github.com/ggml-org/llama.cpp/archive/${LLAMA_COMMIT}.tar.gz"
-LLAMA_TARBALL_SHA256=f9046074c9b71eaf9abd5491001e4d09c327591fed6b9e2bfcfddbb575dc5255
+LLAMA_TARBALL_SHA256=f87b6d9bc75ff26a60f706751634f5409c9aea9551499b9421fb1585bb611898
 # 0.7.12 and older link the OpenVINO engine and depend on marfrit-openvino:
 # building one of them here would re-issue a released version without that
 # Depends. Refused; their recipe is the one at their tag.

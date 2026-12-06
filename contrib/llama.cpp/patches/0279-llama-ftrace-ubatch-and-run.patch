@@ -1,5 +1,7 @@
+0279: llama ftrace ubatch and run
+
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index a6eba1d..1ba2137 100644
+index 97d5f3f97..f5c476a4c 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -5,6 +5,7 @@
@@ -10,7 +12,7 @@ index a6eba1d..1ba2137 100644
  #include "llama-arch.h"
  #include "llama-graph.h"
  #include "llama-impl.h"
-@@ -422,6 +423,18 @@ llama_context::llama_context(
+@@ -444,6 +445,18 @@ llama_context::llama_context(
      LLAMA_LOG_INFO("%s: n_outputs_max         = %u\n",   __func__, cparams.n_outputs_max);
      LLAMA_LOG_INFO("%s: n_outputs_max_per_seq = %u\n",   __func__, cparams.n_outputs_max_per_seq);
  
@@ -29,7 +31,7 @@ index a6eba1d..1ba2137 100644
      if (cparams.n_ctx_seq < hparams.n_ctx_train) {
          LLAMA_LOG_INFO("%s: n_ctx_seq (%u) < n_ctx_train (%u) -- the full capacity of the model will not be utilized\n",
                  __func__, cparams.n_ctx_seq, hparams.n_ctx_train);
-@@ -2536,6 +2549,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -2854,6 +2867,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
          //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
      }
  

@@ -1,8 +1,11 @@
+0129d: d kv stream hybrid page table input
+
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 33bce6a74..f18117851 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -1225,6 +1225,13 @@
-         mctx->get_attn()->set_input_v_rot(inp_attn->self_v_rot);
+@@ -1445,6 +1445,13 @@ void llm_graph_input_mem_hybrid_k::set_input(const llama_ubatch * ubatch) {
+         mctx->get_attn()->set_input_kv_pages(inp_attn->self_kv_pages);
      }
  
 +    // 0129d: KV streaming on a hybrid model -- the attention input of the hybrid memory is
@@ -15,3 +18,31 @@ diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
      const int64_t n_rs = mctx->get_recr()->get_n_rs();
  
      if (inp_rs->s_copy) {
+@@ -3890,6 +3897,12 @@ static std::unique_ptr<llm_graph_input_attn_k> build_attn_inp_k_impl(
+         inp->self_kv_pages = mctx_cur->build_input_kv_pages(ctx0);
+     }
+ 
++    // KV streaming (I3): a hybrid model's attention input is this one, so the page table
++    // is built here too (0129d: the hybrid set_input wrote nothing without it)
++    if (mctx_cur->kv_stream_on()) {
++        inp->self_kv_pages = mctx_cur->build_input_kv_pages(ctx0);
++    }
++
+     return inp;
+ }
+ 
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 175e1771f..1e7e02f64 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -689,6 +689,10 @@ public:
+ 
+     ggml_tensor * self_k_idxs = nullptr; // I64 [n_batch]
+ 
++    // KV streaming (I3, 0119/0122): a hybrid model's attention is this input, so the page
++    // table is written from here as well; the ring and host views live in the attn_kv input
++    ggml_tensor * self_kv_pages = nullptr;
++
+     llm_attn_mask self_attn_mask;
+ 
+     std::vector<ggml_tensor *> self_k_rot;

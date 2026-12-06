@@ -1,137 +1,33 @@
-diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index 40a2247..379b0c1 100644
---- a/ggml/src/ggml-cpu/ops.cpp
-+++ b/ggml/src/ggml-cpu/ops.cpp
-@@ -6759,16 +6759,96 @@ static void ggml_compute_forward_dyn_conv_f32(
-     }
- }
- 
-+// 0296: the direct layout's reference (layout word 1): the chain src/models/inkling2.cpp's convolve() and
-+// build_layer() emit for a site, in f32 and in its order, a channel and a token at a time. The conv's input x[t+i]
-+// read where it lies (the history's column t+i while t+i < n_conv-1, else cur's token t+i-(n_conv-1) of the
-+// sequence: the bits the CONCAT copies); the conv's sum as ggml_compute_forward_ssm_conv_f32 forms it; with taps, for
-+// the lags 0 .. n_conv-1 in that order the product of x[t + n_conv-1 - lag] and the head's tap, added to the sum; the
-+// add of the token's own input (cur); the scale as ggml_compute_forward_scale_f32 forms it (x*s when the bias is 0,
-+// else x*s + b); with a stream, the stream's add last. The channels are split over the threads as the conv's rows
-+// are. GGML_CONV_DIRECT_RED 21 (the stream not added) and 22 (the inputs of token 0 read at every token) are
-+// test-only hooks.
-+static void ggml_compute_forward_dyn_conv_direct_f32(
-+        const ggml_compute_params * params,
-+        ggml_tensor * dst) {
-+
-+    const ggml_tensor * cur  = dst->src[0];
-+    const ggml_tensor * w    = dst->src[1];
-+    const ggml_tensor * dyn  = dst->src[2];
-+    const ggml_tensor * past = dst->src[3];
-+    const ggml_tensor * st   = dst->src[4];
-+
-+    const float   scale = ggml_get_op_params_f32(dst, 0);
-+    const float   bias  = ggml_get_op_params_f32(dst, 1);
-+    const int64_t n_h   = ggml_get_op_params_i32(dst, 2);
-+
-+    const int64_t nc  = w->ne[0];
-+    const int64_t C   = cur->ne[0];
-+    const int64_t S   = past->ne[2];
-+    const int64_t T   = cur->ne[1]/S;
-+    const int64_t cph = dyn != nullptr ? C/n_h : 1;
-+
-+    GGML_ASSERT(cur->nb[0] == sizeof(float) && past->nb[0] == sizeof(float) && w->nb[0] == sizeof(float));
-+    GGML_ASSERT(dyn == nullptr || dyn->nb[0] == sizeof(float));
-+    GGML_ASSERT(st == nullptr || st->nb[0] == sizeof(float));
-+    GGML_ASSERT(dst->nb[0] == sizeof(float));
-+
-+    const int ith = params->ith;
-+    const int nth = params->nth;
-+
-+    // channels per thread
-+    const int64_t dr  = (C + nth - 1)/nth;
-+    const int64_t ir0 = dr*ith;
-+    const int64_t ir1 = MIN(ir0 + dr, C);
-+
-+    for (int64_t s = 0; s < S; ++s) {
-+        for (int64_t t = 0; t < T; ++t) {
-+            const int64_t tok = t + s*T;
-+#if defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 22
-+            const int64_t tx = 0;   // the red case: the inputs of token 0
-+#else
-+            const int64_t tx = t;
-+#endif
-+            float * y = (float *) ((char *) dst->data + tok*dst->nb[1]);
-+            for (int64_t c = ir0; c < ir1; ++c) {
-+                // x[j] of channel c: the history's column j, else cur's token j - (nc - 1) of this sequence
-+                auto x = [&](int64_t j) -> float {
-+                    return j < nc - 1
-+                        ? *(const float *) ((const char *) past->data + j*past->nb[0] + c*past->nb[1] + s*past->nb[2])
-+                        : *(const float *) ((const char *) cur->data + c*cur->nb[0] + (s*T + j - (nc - 1))*cur->nb[1]);
-+                };
-+                const float * cw = (const float *) ((const char *) w->data + c*w->nb[1]);
-+                float o = 0.0f;
-+                for (int64_t i0 = 0; i0 < nc; ++i0) {
-+                    o += x(tx + i0)*cw[i0];
-+                }
-+                if (dyn != nullptr) {
-+                    const float * tp = (const float *) ((const char *) dyn->data + tok*dyn->nb[1]) + nc*(c/cph);
-+                    for (int64_t lag = 0; lag < nc; ++lag) {
-+                        const float p = x(tx + nc - 1 - lag)*tp[lag];
-+                        o = o + p;
-+                    }
-+                }
-+                const float r  = x(tx + nc - 1) + o;
-+                float       yv = bias == 0.0f ? r*scale : r*scale + bias;
-+#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 21)
-+                if (st != nullptr) {
-+                    yv = *(const float *) ((const char *) st->data + c*st->nb[0] + tok*st->nb[1]) + yv;
-+                }
-+#endif
-+                y[c] = yv;
-+            }
-+        }
-+    }
-+}
-+
- void ggml_compute_forward_dyn_conv(
-         const ggml_compute_params * params,
-         ggml_tensor * dst) {
- 
-     if (ggml_get_op_params_i32(dst, 3) == GGML_DYN_CONV_LAYOUT_DIRECT) {
--        // 0295: the direct layout's reference is 0296's; this stub writes zeros, so every case of test-backend-ops'
--        // CONV_DIRECT_TWIN fails on the CPU until then (the op's half against the chain's)
--        if (params->ith == 0) {
--            memset(dst->data, 0, ggml_nbytes(dst));
--        }
-+        // 0296: the direct layout (the shared rule admitted only f32 inputs)
-+        ggml_compute_forward_dyn_conv_direct_f32(params, dst);
-         return;
-     }
- 
+0296: port: the Intel FA prompt kernels, their combine and the K/V-to-f16 conversion take per-NULL-pattern kernel objects
+
 diff --git a/ggml/src/ggml-opencl/CMakeLists.txt b/ggml/src/ggml-opencl/CMakeLists.txt
-index 8caee4b..5f4095f 100644
+index a10cd4a76..9b032ab96 100644
 --- a/ggml/src/ggml-opencl/CMakeLists.txt
 +++ b/ggml/src/ggml-opencl/CMakeLists.txt
-@@ -115,6 +115,7 @@ set(GGML_OPENCL_KERNELS
+@@ -191,6 +191,7 @@ set(GGML_OPENCL_KERNELS
+     depth_mix
      loop_control
      loop_control_small
-     dyn_conv
 +    conv_direct
+     dyn_conv
      cpy
      cvt
-     diag_mask_inf
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 2711f99..484fd6a 100644
+index 1ac0625b5..6ebacade4 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -933,6 +933,10 @@ static void ggml_cl_loop_control(ggml_backend_t backend, const ggml_tensor * cur
- static bool ggml_cl_dyn_conv_on();
- static cl_kernel ggml_cl_dyn_conv_kernel(ggml_backend_opencl_context * backend_ctx);
- static void ggml_cl_dyn_conv(ggml_backend_t backend, const ggml_tensor * x, const ggml_tensor * w, ggml_tensor * dst);
+@@ -944,6 +944,10 @@ static cl_kernel ggml_cl_loop_control_kernel(ggml_backend_opencl_context * backe
+ static bool ggml_cl_loop_control_small_on();
+ static bool ggml_cl_loop_control_small_kernels(ggml_backend_opencl_context * backend_ctx, const char ** why);
+ static void ggml_cl_loop_control(ggml_backend_t backend, const ggml_tensor * cur, const ggml_tensor * msg, ggml_tensor * dst);
 +// 0296: the direct layout's arm (every conv site), defined below; supports_op at the top reaches it
 +static int ggml_cl_dyn_conv_mode();
 +static cl_kernel ggml_cl_conv_direct_kernels(ggml_backend_opencl_context * backend_ctx);
 +static void ggml_cl_conv_direct(ggml_backend_t backend, const ggml_tensor * cur, const ggml_tensor * w, ggml_tensor * dst);
- // 0178's bounds helper, defined below supports_op
- static void ggml_cl_bounds(const char * arm, const char * which, cl_mem buf, size_t upto);
- static void ggml_cl_bounds_always(const char * arm, const char * which, cl_mem buf, size_t upto);
-@@ -1367,6 +1371,12 @@ struct ggml_backend_opencl_context {
+ // 0294: the dynamic-tap convolution's arm, defined below; supports_op at the top reaches it
+ static bool ggml_cl_dyn_conv_on();
+ static cl_kernel ggml_cl_dyn_conv_kernel(ggml_backend_opencl_context * backend_ctx);
+@@ -1409,6 +1413,12 @@ struct ggml_backend_opencl_context {
      // supports_op is asked about, once a context (a device); a failed build leaves it null
      cl_kernel kernel_dyn_conv_f32_4 = nullptr;
      bool      dyn_conv_tried        = false;
@@ -142,18 +38,18 @@ index 2711f99..484fd6a 100644
 +    cl_kernel kernel_conv_direct_stream_f32_4 = nullptr;
 +    bool      conv_direct_tried               = false;
      cl_kernel kernel_geglu, kernel_reglu, kernel_swiglu, kernel_swiglu_oai, kernel_swiglu_clamp, kernel_geglu_erf,
-               kernel_geglu_quick, kernel_geglu_f16, kernel_reglu_f16, kernel_swiglu_f16, kernel_swiglu_clamp_f16,
+               kernel_geglu_quick, kernel_geglu_f16, kernel_reglu_f16, kernel_swiglu_f16, kernel_swiglu_oai_f16, kernel_swiglu_clamp_f16,
                kernel_geglu_erf_f16, kernel_geglu_quick_f16, kernel_situ_f32;
-@@ -15164,6 +15174,39 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+@@ -18774,6 +18784,39 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
              return true;
          }
          case GGML_OP_DYN_CONV: {
++            // 0296: the direct layout's arm (the op's layout word 1, ggml_dyn_conv_direct): the mode 2
++            // ("direct"), the rule the model asked before it emitted the node (types, shapes and strides only:
++            // supports_op runs before allocation), the kernels' n_conv 4, an f32 contiguous result, Intel only, the
++            // program built. Every refusal leaves a DOWNGRADE line with its reason, once a key, and the scheduler
++            // runs the CPU reference.
 +            if (ggml_get_op_params_i32(op, 3) == GGML_DYN_CONV_LAYOUT_DIRECT) {
-+                // 0296: the direct layout (every conv site): the switch's mode 2 ("direct"; every other value
-+                // leaves a direct node to the CPU, and only a test builds one then), Intel only, the rule the model
-+                // asked before it emitted the node, the kernels' n_conv 4, an f32 contiguous result, the program
-+                // built. Every refusal leaves a DOWNGRADE line with its reason, once a key, and the scheduler runs
-+                // the CPU reference.
 +                if (ggml_cl_dyn_conv_mode() != 2) {
 +                    ggml_cl_downgrade("op=DYN_CONV_DIRECT path=cpu reason=switch-off");
 +                    return false;
@@ -184,7 +80,53 @@ index 2711f99..484fd6a 100644
              // 0294: GGML_OPENCL_DYN_CONV (unset is off), the rule the model asked before it emitted the node (types,
              // shapes and strides only: supports_op runs before allocation), the kernel's n_conv 4, an f32
              // contiguous result, Intel only, the program built. Every refusal leaves a DOWNGRADE line with its
-@@ -24231,6 +24274,154 @@ static void ggml_cl_dyn_conv(ggml_backend_t backend, const ggml_tensor * x, cons
+@@ -22581,23 +22624,28 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+         CL_CHECK(clWaitForEvents(1, &evt));
+         CL_CHECK(clReleaseMemObject(data_device));
+ 
+-        // Create image for Q, unless the DG2 + LEO bound refuses it.  The
+-        // mxfp4 kernels this backend selects on Intel read the q buffer (the
+-        // MoE wimg variants are Adreno-only), so a skipped image changes no
+-        // kernel selected here.
+-        const size_t q_img_texels = static_cast<size_t>(ggml_nelements(tensor)/32*2);
+-        if (ggml_cl_image_texels_ok(backend_ctx, q_img_texels)) {
+-            cl_image_format img_format_q = {CL_RG, CL_UNSIGNED_INT32};
+-            cl_image_desc img_desc_q = {
+-                CL_MEM_OBJECT_IMAGE1D_BUFFER,
+-                q_img_texels,
+-                0, 0, 0, 0, 0, 0, 0,
+-                { extra->q }
+-            };
+-            extra->q_img = clCreateImage(context, CL_MEM_READ_ONLY, &img_format_q, &img_desc_q, NULL, &err);
+-        } else {
+-            extra->q_img = nullptr;
+-            GGML_LOG_INFO("ggml_opencl: mxfp4 weight image skipped (%zu texels, DG2 + LEO)\n", q_img_texels);
++        // Create image for Q on Adreno only, unless the DG2 + LEO bound refuses it.
++        // The RG image1d_buffer is the Adreno weight form (the ADRENO branches of
++        // the mxfp4 mul_mv / mul_mv_id dispatch and the MoE wimg kernels read it);
++        // the Intel mxfp4 kernels read the q buffer, and Intel NEO aborts creating
++        // this image over the q sub-buffer (neo/opencl/source/mem_obj/image.cpp:1206
++        // on bmg-g31). Decided by the device family at run time, not by the build flag.
++        extra->q_img = nullptr;
++        if (backend_ctx->gpu_family == ADRENO) {
++            const size_t q_img_texels = static_cast<size_t>(ggml_nelements(tensor)/32*2);
++            if (ggml_cl_image_texels_ok(backend_ctx, q_img_texels)) {
++                cl_image_format img_format_q = {CL_RG, CL_UNSIGNED_INT32};
++                cl_image_desc img_desc_q = {
++                    CL_MEM_OBJECT_IMAGE1D_BUFFER,
++                    q_img_texels,
++                    0, 0, 0, 0, 0, 0, 0,
++                    { extra->q }
++                };
++                extra->q_img = clCreateImage(context, CL_MEM_READ_ONLY, &img_format_q, &img_desc_q, NULL, &err);
++                CL_CHECK(err);
++            } else {
++                GGML_LOG_INFO("ggml_opencl: mxfp4 weight image skipped (%zu texels, DG2 + LEO)\n", q_img_texels);
++            }
+         }
+         tensor->extra = extra;
+ 
+@@ -29704,6 +29752,154 @@ static void ggml_cl_dyn_conv(ggml_backend_t backend, const ggml_tensor * x, cons
      backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
  }
  
@@ -339,19 +281,179 @@ index 2711f99..484fd6a 100644
  // 0221: Inkling 2 Mini's loop controller as one launch (loop_control.cl). The unfused chain is,
  // a control: rms_norm(cur), rms_norm(msg), concat, the down product (a K-split GEMM and its
  // slice sum), the forget and gain products, two tanh, mul, sub, mul, add - 12 launches, each
-@@ -46824,7 +47015,8 @@ bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor * tensor
+@@ -35811,6 +36007,34 @@ static bool ggml_cl_flash_attn_dec27(ggml_backend_t backend, ggml_tensor * dst)
+     return true;
+ }
+ 
++// One kernel object per pattern of NULL buffer arguments. The prompt kernels take
++// optional buffers (mask, sinks, K/V/mask pads, blk) that are NULL in one call and a fresh
++// temporary in the next; on the B70 (NEO 26.27) a call that passed NULL where the same kernel
++// object's previous call had bound a since-released temporary faulted in
++// clEnqueueNDRangeKernel or hung the GPU. A clone per pattern keeps every argument of a
++// kernel object either always NULL or always a live buffer.
++static cl_kernel ggml_cl_kernel_for_null_pattern(cl_kernel base, uint32_t pattern) {
++    static std::mutex mtx;
++    static std::map<std::pair<cl_kernel, uint32_t>, cl_kernel> clones;
++    std::lock_guard<std::mutex> lock(mtx);
++    auto it = clones.find({base, pattern});
++    if (it != clones.end()) {
++        return it->second;
++    }
++    cl_program prog = nullptr;
++    CL_CHECK(clGetKernelInfo(base, CL_KERNEL_PROGRAM, sizeof(prog), &prog, nullptr));
++    size_t name_len = 0;
++    CL_CHECK(clGetKernelInfo(base, CL_KERNEL_FUNCTION_NAME, 0, nullptr, &name_len));
++    std::string name(name_len, '\0');
++    CL_CHECK(clGetKernelInfo(base, CL_KERNEL_FUNCTION_NAME, name_len, name.data(), nullptr));
++    name.resize(strlen(name.c_str()));
++    cl_int err = CL_SUCCESS;
++    cl_kernel k = clCreateKernel(prog, name.c_str(), &err);
++    CL_CHECK(err);
++    clones[{base, pattern}] = k;
++    return k;
++}
++
+ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst) {
+     const ggml_tensor * v = dst->src[2];
+     const ggml_tensor * mask = dst->src[3];
+@@ -36396,6 +36620,11 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+                           cl_mem vbuf, cl_ulong voff, cl_ulong vnb1, cl_ulong vnb2, cl_ulong vnb3, int nkv,
+                           bool carried, cl_mem carry, int kv0, int carry_in, int carry_out,
+                           cl_mem parts = nullptr, int n_split = 1, int split_len = 0) {
++            // one kernel object per NULL pattern of its optional buffers (ggml_cl_kernel_for_null_pattern)
++            kd = ggml_cl_kernel_for_null_pattern(kd,
++                    (mask_buffer != nullptr ? 1u : 0u) | (sinks != nullptr ? 2u : 0u) |
++                    (fb_table != nullptr && fb_idx != nullptr ? 4u : 0u) | (mcls != nullptr ? 8u : 0u) |
++                    (carry != nullptr ? 16u : 0u) | (parts != nullptr ? 32u : 0u));
+             int a = 0;
+             CL_CHECK(clSetKernelArg(kd, a++, sizeof(cl_mem),   v2 ? &q16 : &extra_q->data_device));
+             CL_CHECK(clSetKernelArg(kd, a++, sizeof(cl_ulong), v2 ? &zero_ul : &offset_q));
+@@ -36484,7 +36713,9 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+         // the agent's 512-row ubatch gives 48 of them, three waves of 20 on
+         // the B60 with the last 40 % full. GGML_OPENCL_FA_DPAS2_SPLIT: at most
+         // that many splits (1: none)
+-        cl_kernel kcomb = backend_ctx->kernel_fa_dpas2_comb_dk[fa_pi];
++        cl_kernel kcomb = backend_ctx->kernel_fa_dpas2_comb_dk[fa_pi] != nullptr
++            ? ggml_cl_kernel_for_null_pattern(backend_ctx->kernel_fa_dpas2_comb_dk[fa_pi], sinks != nullptr ? 1u : 0u)
++            : nullptr;
+         auto fa2_splits = [&](int nkv) {
+             static const char * fs_env = getenv("GGML_OPENCL_FA_DPAS2_SPLIT");
+             const int smax = std::min(fs_env ? atoi(fs_env) : 16, CEIL_DIV(nkv, 32));
+@@ -36621,7 +36852,10 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+             // rows [kv0, kv0 + nb) of a K/V view to [dim][key][head][batch] f16
+             auto dequant = [&](const ggml_tensor * t, cl_mem src, cl_ulong off, cl_ulong nb1, cl_ulong nb2, cl_ulong nb3,
+                                int kv0, int nb, cl_mem out, bool is_v) {
+-                cl_kernel kq = backend_ctx->kernel_fa_kv_to_f16;
++                const ggml_tensor * rt_pat = kv_pages ? (is_v ? conv_ring_v : conv_ring_k) : nullptr;
++                const bool rbuf_pat = kv_pages && ((is_v ? rv_aos : rk_aos) || rt_pat != nullptr);
++                cl_kernel kq = ggml_cl_kernel_for_null_pattern(backend_ctx->kernel_fa_kv_to_f16,
++                    (kv_pages && conv_table != NULL ? 1u : 0u) | (rbuf_pat ? 2u : 0u));
+                 // paged: the logical key is kv0 + key and the row comes from the table;
+                 // the pool's base is `off`, the ring's is passed beside it
+                 const cl_ulong soff = kv_pages ? off : off + (cl_ulong) kv0 * nb1;
+@@ -37386,7 +37620,9 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+             partial_buffer = temp_partial.data;
+         }
+ 
+-        cl_kernel k_split = fd_k_split;
++        // one kernel object per NULL pattern of its optional buffers (see ggml_cl_kernel_for_null_pattern)
++        const uint32_t split_null_pattern = mask_buffer != nullptr ? 1u : 0u;
++        cl_kernel k_split = ggml_cl_kernel_for_null_pattern(fd_k_split, split_null_pattern);
+         int argi = 0;
+         cl_mem kv_tmp_table = NULL;   // a host page table uploaded for a paged FA launch
+         CL_CHECK(clSetKernelArg(k_split, argi++, sizeof(cl_mem),   &extra_q->data_device));
+@@ -37415,6 +37651,7 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+                 } else {
+                     k_split = backend_ctx->fa.f32_f16_q1_vec_mq_split_g8.at(dk_dv);
+                 }
++                k_split = ggml_cl_kernel_for_null_pattern(k_split, split_null_pattern);
+                 use_fa_k_img = false;
+                 CL_CHECK(clSetKernelArg(k_split, argi++, sizeof(cl_mem),   &k_data_device));
+                 CL_CHECK(clSetKernelArg(k_split, argi++, sizeof(cl_ulong), &offset_k));
+@@ -37597,7 +37834,8 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+         // 0130h: the forced race's busy-wait, after the split kernels and before the merge;
+         // 0130y: with DELAY_AT=splits it went out before the split kernels above instead
+         if (!ggml_cl_fa_paged_delay_at_splits()) ggml_cl_fa_paged_delay(backend_ctx);
+-        cl_kernel k_merge = backend_ctx->fa.f32_merge.at(dk_dv);
++        cl_kernel k_merge = ggml_cl_kernel_for_null_pattern(backend_ctx->fa.f32_merge.at(dk_dv),
++                                                            sinks_buffer != nullptr ? 1u : 0u);
+         argi = 0;
+         CL_CHECK(clSetKernelArg(k_merge, argi++, sizeof(cl_mem),   &partial_buffer));
+         CL_CHECK(clSetKernelArg(k_merge, argi++, sizeof(cl_mem),   &extra_o->data_device));
+@@ -37659,6 +37897,12 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+         }
+     }
+ 
++    {
++        const uint32_t null_pattern = (mask_buffer     != nullptr ? 1u  : 0u) | (sinks_buffer != nullptr ? 2u  : 0u) |
++                                      (k_pad_buffer    != nullptr ? 4u  : 0u) | (v_pad_buffer != nullptr ? 8u  : 0u) |
++                                      (mask_pad_buffer != nullptr ? 16u : 0u) | (blk_buffer   != nullptr ? 32u : 0u);
++        kernel = ggml_cl_kernel_for_null_pattern(kernel, null_pattern);
++    }
+     CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem),    &extra_q->data_device));
+     CL_CHECK(clSetKernelArg(kernel, 1, sizeof(cl_ulong),  &offset_q));
+     CL_CHECK(clSetKernelArg(kernel, 2, sizeof(cl_mem),    use_prefill_k_img ? &prefill_k_img : &k_data_device));
+@@ -51145,6 +51389,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+                 nth1 = 2;
+                 ndst = nth1*2;
+ 
++                GGML_ASSERT(extra0_mxfp4->q_img != nullptr && "mxfp4 on Adreno reads the q image");
+                 q = extra0_mxfp4->q_img;
+             } else {
+                 GGML_ASSERT(false && "TODO: Unknown GPU");
+@@ -55501,6 +55746,7 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
+                 nsg  = 1;
+                 ndst = 4;
+ 
++                GGML_ASSERT(extra0_mxfp4->q_img != nullptr && "mxfp4 on Adreno reads the q image");
+                 q = extra0_mxfp4->q_img;
+             } else {
+                 GGML_ASSERT(false && "TODO: Unknown GPU");
+@@ -57734,7 +57980,7 @@ static bool ggml_cl_gated_delta_net_impl(ggml_backend_t backend, ggml_tensor * d
+     const cl_uint K        = (cl_uint) ggml_get_op_params_i32(dst, 0);
+     const int gdn_mode     = ggml_get_op_params_i32(dst, 1);
+     const bool replay      = gdn_mode == GGML_GDN_MODE_GATHERED && dst->src[6] != nullptr;
+-    const cl_uint n_pend   = replay ? (cl_uint) ggml_get_op_params_i32(dst, 1) : 0;
++    const cl_uint n_pend   = replay ? (cl_uint) ggml_get_op_params_i32(dst, GGML_GDN_PARAM_N_PEND) : 0;
+     const cl_uint keep     = replay ? (cl_uint) ggml_get_op_params_i32(dst, 2) : 0;
+ 
+     int si;
+@@ -57770,7 +58016,19 @@ static bool ggml_cl_gated_delta_net_impl(ggml_backend_t backend, ggml_tensor * d
+     const int spw  = (tgpp == 0) ? 1 : 1;
+ 
+     cl_kernel kernel = backend_ctx->kernel_gated_delta_net_f32[si][kda][tgpp][replay];
+-    const bool gdn_intel = S_v == 128 && kda == 0 && backend_ctx->kernel_gdn_intel_tg != nullptr && !replay;
++    // gated_delta_net_intel.cl reads k at the offsets of q (one base for both) with sub-group block
++    // reads: it takes a call whose q and k share their strides and whose rows start 16-byte aligned.
++    // Any other layout (a padded q, a permuted k) runs kernel_gated_delta_net, which takes q and k
++    // strides of their own -- the kernel upstream runs for every Intel call.
++    const bool gdn_qk_shared = src_q->nb[1] == src_k->nb[1] && src_q->nb[2] == src_k->nb[2] && src_q->nb[3] == src_k->nb[3] &&
++        src_q->nb[1] % 16 == 0 && src_q->nb[2] % 16 == 0 && src_q->nb[3] % 16 == 0 &&
++        (((ggml_tensor_extra_cl *) src_q->extra)->offset + src_q->view_offs) % 16 == 0 &&
++        (((ggml_tensor_extra_cl *) src_k->extra)->offset + src_k->view_offs) % 16 == 0;
++    const bool gdn_intel_built = S_v == 128 && kda == 0 && backend_ctx->kernel_gdn_intel_tg != nullptr && !replay;
++    const bool gdn_intel = gdn_intel_built && gdn_qk_shared;
++    if (gdn_intel_built && !gdn_qk_shared) {
++        ggml_cl_downgrade("op=GATED_DELTA_NET path=generic reason=q-k-layout");
++    }
+     if (gdn_intel) {
+         // the generation kernel (one sub-group per R rows, the tokens in a loop, the K snapshots
+         // written per token) also takes batches of up to 8 tokens, a speculative verify's size; the
+@@ -58331,7 +58589,10 @@ bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor * tensor
              if (!any_on_device) {
                  return false;
              }
 -            func = ggml_cl_dyn_conv;
-+            // 0296: the layout word picks the arm: item C3's x layout or the direct layout
-+            func = ggml_get_op_params_i32(tensor, 3) == GGML_DYN_CONV_LAYOUT_DIRECT ? ggml_cl_conv_direct : ggml_cl_dyn_conv;
++            // 0296: the op's layout word picks the arm, the two programs of the two patches; supports_op admitted
++            // the node for its arm
++            func = ggml_get_op_params_i32(tensor, 3) == GGML_DYN_CONV_LAYOUT_DIRECT ? ggml_cl_conv_direct
++                                                                                    : ggml_cl_dyn_conv;
              break;
          case GGML_OP_NORM:
              if (!any_on_device) {
 diff --git a/ggml/src/ggml-opencl/kernels/conv_direct.cl b/ggml/src/ggml-opencl/kernels/conv_direct.cl
 new file mode 100644
-index 0000000..65e2fa9
+index 000000000..65e2fa959
 --- /dev/null
 +++ b/ggml/src/ggml-opencl/kernels/conv_direct.cl
 @@ -0,0 +1,139 @@
@@ -494,175 +596,12 @@ index 0000000..65e2fa9
 +kernel void kernel_conv_direct_stream_f32_4(CONV_DIRECT_PARAMS) {
 +    conv_direct(CONV_DIRECT_PASS, 0, 1);
 +}
-diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 9a3f73b..55bdb83 100644
---- a/ggml/src/ggml.c
-+++ b/ggml/src/ggml.c
-@@ -4821,7 +4821,8 @@ const char * ggml_dyn_conv_refuse(const struct ggml_tensor * x, const struct ggm
- }
- 
- // 0294: the canonical text of patch 0274's helper: NULL (unset, or a text that is no value) is off, "1" (any on
--// word) is on, "0" (any off word) is off
-+// word) is on, "0" (any off word) is off. 0296: the mode word "direct" is on too (ggml_dyn_conv_mode reads it as 2),
-+// so item C3's readers serve the dynamic-tap sites the direct layout refuses.
- bool ggml_dyn_conv_switch(const char * env_value) {
- #if defined(GGML_DYN_CONV_RED) && GGML_DYN_CONV_RED == 10
-     if (env_value == NULL) {
-@@ -4834,13 +4835,12 @@ bool ggml_dyn_conv_switch(const char * env_value) {
- #if defined(GGML_DYN_CONV_RED) && GGML_DYN_CONV_RED == 11
-     return false;       // the red case: "1" read as off
- #else
--    return strcmp(env_value, "1") == 0;
-+    return strcmp(env_value, "1") == 0 || strcmp(env_value, "direct") == 0;
- #endif
- }
- 
--// 0295: the direct layout (ggml.h, ggml_dyn_conv_direct); the constructor is its definition. The rule and the mode
--// below are stubs that 0296 replaces (the rule answers "stub", the mode reads every text as 0), so the device-free
--// tests (tests/test-conv-direct.cpp) are red until then.
-+// 0295: the direct layout (ggml.h, ggml_dyn_conv_direct); the constructor is its definition. 0296: the rule the model
-+// and the OpenCL backend share, and the switch's mode, below it.
- struct ggml_tensor * ggml_dyn_conv_direct(
-         struct ggml_context * ctx,
-         struct ggml_tensor  * cur,
-@@ -4872,20 +4872,123 @@ struct ggml_tensor * ggml_dyn_conv_direct(
-     return result;
- }
- 
-+// 0296: first hit wins; n_conv is the weight's first dimension. Any n_conv from 2 and any number of sequences: the
-+// OpenCL kernels' n_conv 4 is their supports_op's own refusal. "stream" refuses only the stream: the model then asks
-+// again without it and adds the stream with the chain's ADD. GGML_CONV_DIRECT_RED 1-16 drop one term each: test-only
-+// mutation hooks, defined by no product build.
- const char * ggml_dyn_conv_direct_refuse(const struct ggml_tensor * cur, const struct ggml_tensor * past,
-                                          const struct ggml_tensor * w, const struct ggml_tensor * dyn,
-                                          const struct ggml_tensor * stream) {
--    GGML_UNUSED(cur);
--    GGML_UNUSED(past);
--    GGML_UNUSED(w);
--    GGML_UNUSED(dyn);
--    GGML_UNUSED(stream);
--    return "stub";   // 0295's stub; 0296 writes the rule
-+    if (cur == NULL || past == NULL || w == NULL) {
-+        return "missing";
-+    }
-+#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 1)
-+    if (cur->type != GGML_TYPE_F32 || past->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 ||
-+        (dyn != NULL && dyn->type != GGML_TYPE_F32)) {
-+        return "type";
-+    }
-+#endif
-+    const int64_t n_conv = w->ne[0];
-+#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 2)
-+    if (cur->ne[2] != 1 || cur->ne[3] != 1 || past->ne[3] != 1 || w->ne[2] != 1 || w->ne[3] != 1 ||
-+        (dyn != NULL && (dyn->ne[2] != 1 || dyn->ne[3] != 1))) {
-+        return "shape";   // dims
-+    }
-+#endif
-+#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 3)
-+    if (w->ne[1] != cur->ne[0] || past->ne[1] != cur->ne[0]) {
-+        return "shape";   // channels
-+    }
-+#endif
-+#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 4)
-+    if (n_conv < 2 || past->ne[0] != n_conv - 1) {
-+        return "shape";   // history
-+    }
-+#endif
-+#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 5)
-+    if (past->ne[2] < 1 || cur->ne[1] % past->ne[2] != 0) {
-+        return "shape";   // tokens: T*S over S sequences
-+    }
-+#endif
-+    if (dyn != NULL) {
-+#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 6)
-+        if (dyn->ne[0] < n_conv || dyn->ne[0] % n_conv != 0) {
-+            return "shape";   // taps
-+        }
-+#endif
-+#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 7)
-+        if (dyn->ne[0] < n_conv || cur->ne[0] % (dyn->ne[0]/n_conv) != 0) {
-+            return "shape";   // heads
-+        }
-+#endif
-+#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 8)
-+        if (dyn->ne[1] != cur->ne[1]) {
-+            return "shape";   // tap tokens
-+        }
-+#endif
-+    }
-+#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 9)
-+    if (cur->nb[0] != sizeof(float)) {
-+        return "layout";  // cur's rows contiguous, at any row step
-+    }
-+#endif
-+#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 10)
-+    if (past->nb[0] != sizeof(float)) {
-+        return "layout";  // the history's rows contiguous
-+    }
-+#endif
-+#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 11)
-+    if (!ggml_is_contiguous(w)) {
-+        return "layout";
-+    }
-+#endif
-+#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 12)
-+    if (dyn != NULL && dyn->nb[0] != sizeof(float)) {
-+        return "layout";  // the taps' rows contiguous, at any row step
-+    }
-+#endif
-+    if (stream != NULL) {
-+#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 13)
-+        if (dyn != NULL) {
-+            return "stream";   // taps and a stream: no such site, no such kernel
-+        }
-+#endif
-+#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 14)
-+        if (stream->type != GGML_TYPE_F32) {
-+            return "stream";
-+        }
-+#endif
-+#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 15)
-+        if (stream->ne[0] != cur->ne[0] || stream->ne[1] != cur->ne[1] || stream->ne[2] != 1 || stream->ne[3] != 1) {
-+            return "stream";
-+        }
-+#endif
-+#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 16)
-+        if (stream->nb[0] != sizeof(float)) {
-+            return "stream";   // the stream's rows contiguous, at any row step
-+        }
-+#endif
-+    }
-+    return NULL;
- }
- 
-+// 0296: the mode on the canonical text of patch 0274's helper: 0 when ggml_dyn_conv_switch reads it off, 2 for the
-+// mode word "direct", else 1 (item C3's x layout). GGML_CONV_DIRECT_RED 18 (direct read as 1) and 19 (unset read as
-+// 2) are test-only mutation hooks.
- int ggml_dyn_conv_mode(const char * env_value) {
--    GGML_UNUSED(env_value);
--    return 0;        // 0295's stub; 0296 reads "1" as 1 and "direct" as 2
-+#if defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 19
-+    if (env_value == NULL) {
-+        return 2;       // the red case: unset read as direct
-+    }
-+#endif
-+    if (!ggml_dyn_conv_switch(env_value)) {
-+        return 0;
-+    }
-+#if defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 18
-+    return 1;           // the red case: direct read as 1
-+#else
-+    return env_value != NULL && strcmp(env_value, "direct") == 0 ? 2 : 1;
-+#endif
- }
- 
- struct ggml_tensor * ggml_clamp_inplace(
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 17324f5..faf65e3 100644
+index 0c7a5293a..03ce10a62 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -4376,15 +4376,20 @@ bool llm_graph_view_in_source(const ggml_tensor * view) {
-     return n_view <= n_src && view->view_offs <= n_src - n_view;
+@@ -4746,15 +4746,34 @@ ggml_tensor * llm_graph_context::build_rs(
+                     get_state_rows, in_place, from_cache);
  }
  
 +// 0296: the history and each sequence's last m tokens of cur, m = min(n_seq_tokens, n_rs_seq + n_cols), concatenated
@@ -686,17 +625,52 @@ index 17324f5..faf65e3 100644
 +    ggml_tensor * tail = ggml_view_3d(ctx, cur, cur->ne[0], m, n_seqs, cur->nb[1], n_seq_tokens*cur->nb[1],
 +                                      (n_seq_tokens - m)*cur->nb[1]);
 +    return ggml_concat(ctx, past, ggml_transpose(ctx, tail), 0);
++}
++
++// a view stays inside its source over the bytes its strides actually reach (ggml_nbytes), not over
++// a contiguous tensor of its shape; size_t arithmetic, an overflowing sum is out of bounds
++// view_src and view_offs are ggml's root source and the offset into it: for the conv windows that
++// is conv_x itself today (a fresh concat); were conv_x a view, the bound would be its root's bytes
++bool llm_graph_view_in_source(const ggml_tensor * view) {
++    const ggml_tensor * src = view->view_src;
++    if (src == nullptr) {
++        return false;
++    }
++    const size_t n_view = ggml_nbytes(view);
++    const size_t n_src  = ggml_nbytes(src);
++    return n_view <= n_src && view->view_offs <= n_src - n_view;
  }
  
  void llm_graph_context::build_conv_state_store(
+@@ -4804,10 +4823,16 @@ void llm_graph_context::build_conv_state_store(
+ 
+     // window w starts at column n - (Kw - 1) + w (ascending time) and is rollback slot Kw - 1 - w,
+     // consecutive windows start one element apart, so they overlap
++    // ggml bounds a view by a contiguous tensor of its shape, which overlapping windows exceed for a
++    // short ubatch (2 <= n < ~16) although they stay inside conv_x: the view is created with one window
++    // and widened after that check (upstream checks the bytes the strides reach instead, ggml #31584)
+     ggml_tensor * windows = ggml_view_4d(ctx0, conv_x,
+-            n_cols, Kw, channels, n_seqs,
++            n_cols, 1, channels, n_seqs,
+             ggml_element_size(conv_x), conv_x->nb[1], conv_x->nb[2],
+             ggml_row_size(conv_x->type, n - (Kw - 1)));
++    windows->ne[1] = Kw;
++    // the true bound, in place of the one the widening skipped
++    GGML_ASSERT(llm_graph_view_in_source(windows));
+ 
+     // [n_cols, slot, channel, seq] view of the cells of this ubatch
+     ggml_tensor * slots = ggml_view_4d(ctx0, s,
 diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
-index 1fe9df4..3500789 100644
+index 799fec005..d7494a1f3 100644
 --- a/src/models/inkling2.cpp
 +++ b/src/models/inkling2.cpp
-@@ -293,9 +293,15 @@ ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *>
- // 0294: the dynamic-tap convolution as one op (GGML_OP_DYN_CONV). Its switch, read once a process through patch
- // 0274's helper: unset is off, the on words turn it on. The op is emitted only on a layer whose backend declares
- // it through its registry, the loop control's guard.
+@@ -305,13 +305,17 @@ ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *>
+     return ggml_mul_mat(ctx0, scores, ggml_cont(ctx0, ggml_transpose(ctx0, states))); // [n_queries, n_embd, n_tokens]
+ }
+ 
+-// 0294: the dynamic-tap convolution as one op (GGML_OP_DYN_CONV). Its switch, read once a process through patch
+-// 0274's helper: unset is off, the on words turn it on. The op is emitted only on a layer whose backend declares
+-// it through its registry, the loop control's guard.
 +// 0296: the switch's mode, read once a process: 0 off, 1 the dynamic-tap sites in the x layout (item C3), 2 every
 +// conv site in the direct layout. Item C3's switch is the mode's not-off: in mode 2 its op serves the dynamic-tap
 +// sites the direct layout refuses.
@@ -709,9 +683,11 @@ index 1fe9df4..3500789 100644
 -    return on;
 +    return inkling2_dyn_conv_mode() != 0;
  }
++// 0294: the layer's backend declares the op through its registry (the loop control's guard)
  static bool inkling2_dyn_conv_layer_declares(ggml_backend_dev_t dev) {
      if (dev == nullptr) {
-@@ -318,12 +324,33 @@ static void inkling2_dyn_conv_refused(const std::string & key) {
+         return false;
+@@ -333,12 +337,33 @@ static void inkling2_dyn_conv_refused(const std::string & key) {
      }
  }
  
@@ -745,7 +721,7 @@ index 1fe9df4..3500789 100644
          ggml_tensor * state,
          ggml_tensor * history,
          llm_graph_input_rs * inp,
-@@ -336,6 +363,36 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
+@@ -356,6 +381,36 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
  
      ggml_tensor * past = ggml_view_3d(ctx0, history, n_conv - 1, n_channels, n_seqs, history->nb[1], history->nb[2], offset*history->nb[1]);
  
@@ -782,7 +758,7 @@ index 1fe9df4..3500789 100644
      ggml_tensor * x = ggml_transpose(ctx0, ggml_reshape_3d(ctx0, cur, n_channels, n_seq_tokens, n_seqs));
      x = ggml_concat(ctx0, past, x, 0);
  
-@@ -567,9 +624,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+@@ -592,9 +647,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
      {
          ggml_tensor * Qcur = build_lora_mm(layer.wq, inputs[0]);
          ggml_tensor * Kcur = convolve(build_lora_mm(layer.wk, inputs[1]), layer.attn_k_conv,
@@ -794,7 +770,7 @@ index 1fe9df4..3500789 100644
          ggml_tensor * Rcur = build_lora_mm(layer.attn_rel, inputs[0]);
  
          Qcur = clip(ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_tokens), layer.attn_q_clip, hparams.f_qk_clip);
-@@ -697,7 +754,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+@@ -725,7 +780,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
          GGML_ASSERT(fa_port_next.sinks_q == nullptr && "the port's sources were not attached");
  
          cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, inputs[0])));
@@ -805,35 +781,37 @@ index 1fe9df4..3500789 100644
          cb(cur, "attn_out", il);
      }
  
-@@ -705,7 +764,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+@@ -733,7 +790,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
      if (ip % hparams.attn_res_block_size == 0) {
          write_res_block(inpSA, (int) blocks.size());
          blocks.push_back(inpSA);
 -    } else {
 +    } else if (!inkling2_conv_took_stream(cur, inpSA)) {
          cur = ggml_add(ctx0, inpSA, cur);
+         ggml_build_forward_expand(gf, cur); // right after the conv, so backends can fuse the add into it
      }
- 
-@@ -741,10 +800,12 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
-             layer.ffn_gate_exps_s,
-             layer.ffn_down_exps_s);
+@@ -767,11 +824,13 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+             nullptr,
+             layer.ffn_gate_up_exps);
  
 -    cur = convolve(cur, layer.ffn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa + n_embd, il);
 +    cur = convolve(cur, layer.ffn_post_conv, nullptr, ffn_inp, state, history, recr, 2*n_embd_k_gqa + n_embd, il);
      cb(cur, "ffn_out", il);
  
 -    cur = ggml_add(ctx0, ffn_inp, cur);
+-    ggml_build_forward_expand(gf, cur);
 +    if (!inkling2_conv_took_stream(cur, ffn_inp)) {
 +        cur = ggml_add(ctx0, ffn_inp, cur);
++        ggml_build_forward_expand(gf, cur);
 +    }
      cb(cur, "l_out", il);
  
      return cur;
 diff --git a/src/models/models.h b/src/models/models.h
-index 4949169..578b6c3 100644
+index 84a2a0d14..cc78b4cde 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
-@@ -2307,6 +2307,7 @@ struct llama_model_inkling2 : public llama_model_base {
+@@ -2745,6 +2745,7 @@ struct llama_model_inkling2 : public llama_model_base {
                  ggml_tensor * cur,
                  ggml_tensor * weight,
                  ggml_tensor * dynamic,

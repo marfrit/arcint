@@ -1,8 +1,10 @@
+0294: diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index 9ae5104..af0e8a0 100644
+index 1815c381e..d5ee1f3ca 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
-@@ -6696,13 +6696,82 @@ void ggml_compute_forward_loop_control(
+@@ -6764,13 +6764,82 @@ void ggml_compute_forward_loop_control(
  
  // ggml_compute_forward_dyn_conv
  
@@ -90,22 +92,22 @@ index 9ae5104..af0e8a0 100644
  }
  
 diff --git a/ggml/src/ggml-opencl/CMakeLists.txt b/ggml/src/ggml-opencl/CMakeLists.txt
-index 943aeae..8caee4b 100644
+index ad6c4aab6..a10cd4a76 100644
 --- a/ggml/src/ggml-opencl/CMakeLists.txt
 +++ b/ggml/src/ggml-opencl/CMakeLists.txt
-@@ -114,6 +114,7 @@ set(GGML_OPENCL_KERNELS
+@@ -191,6 +191,7 @@ set(GGML_OPENCL_KERNELS
      depth_mix
      loop_control
      loop_control_small
 +    dyn_conv
      cpy
      cvt
-     diag_mask_inf
+     diag
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 7dc5997..2711f99 100644
+index 37efcdbf6..1ac0625b5 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -929,6 +929,10 @@ static cl_kernel ggml_cl_loop_control_kernel(ggml_backend_opencl_context * backe
+@@ -944,6 +944,10 @@ static cl_kernel ggml_cl_loop_control_kernel(ggml_backend_opencl_context * backe
  static bool ggml_cl_loop_control_small_on();
  static bool ggml_cl_loop_control_small_kernels(ggml_backend_opencl_context * backend_ctx, const char ** why);
  static void ggml_cl_loop_control(ggml_backend_t backend, const ggml_tensor * cur, const ggml_tensor * msg, ggml_tensor * dst);
@@ -114,9 +116,9 @@ index 7dc5997..2711f99 100644
 +static cl_kernel ggml_cl_dyn_conv_kernel(ggml_backend_opencl_context * backend_ctx);
 +static void ggml_cl_dyn_conv(ggml_backend_t backend, const ggml_tensor * x, const ggml_tensor * w, ggml_tensor * dst);
  // 0178's bounds helper, defined below supports_op
- static void ggml_cl_bounds(const char * arm, const char * which, cl_mem buf, size_t upto);
  static void ggml_cl_bounds_always(const char * arm, const char * which, cl_mem buf, size_t upto);
-@@ -1359,6 +1363,10 @@ struct ggml_backend_opencl_context {
+ static void ggml_cl_downgrade_few_gemm(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * src0, int ncols);
+@@ -1401,6 +1405,10 @@ struct ggml_backend_opencl_context {
      const char * loop_control_small_reason = nullptr;
      int       loop_control_calls_graph = 0;   // GGML_OPENCL_LOOP_CONTROL_STATS=1: controls served a graph
      int       loop_control_nodes_graph = 0;   // and the nodes the graph handed it
@@ -125,9 +127,9 @@ index 7dc5997..2711f99 100644
 +    cl_kernel kernel_dyn_conv_f32_4 = nullptr;
 +    bool      dyn_conv_tried        = false;
      cl_kernel kernel_geglu, kernel_reglu, kernel_swiglu, kernel_swiglu_oai, kernel_swiglu_clamp, kernel_geglu_erf,
-               kernel_geglu_quick, kernel_geglu_f16, kernel_reglu_f16, kernel_swiglu_f16, kernel_swiglu_clamp_f16,
+               kernel_geglu_quick, kernel_geglu_f16, kernel_reglu_f16, kernel_swiglu_f16, kernel_swiglu_oai_f16, kernel_swiglu_clamp_f16,
                kernel_geglu_erf_f16, kernel_geglu_quick_f16, kernel_situ_f32;
-@@ -15155,6 +15163,38 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+@@ -18765,6 +18773,38 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
              }
              return true;
          }
@@ -166,7 +168,7 @@ index 7dc5997..2711f99 100644
          case GGML_OP_NORM_CLIP:
              return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
                     ggml_is_contiguous_rows(op->src[0]) &&
-@@ -20893,6 +20933,12 @@ static void * ggml_backend_opencl_reg_get_proc_address(ggml_backend_reg_t reg, c
+@@ -26363,6 +26403,12 @@ static void * ggml_backend_opencl_reg_get_proc_address(ggml_backend_reg_t reg, c
          static const int declares_lc = 1;
          return (void *) &declares_lc;
      }
@@ -179,7 +181,7 @@ index 7dc5997..2711f99 100644
      if (strcmp(name, FA_PORT_CAPABILITY_PROC) == 0) {
          // 0198: this backend reads the port arm's sources (fa_port_gate.h); the pointer is a
          // declaration, not something to call
-@@ -24062,6 +24108,129 @@ static void ggml_cl_depth_mix(ggml_backend_t backend, const ggml_tensor * blocks
+@@ -29535,6 +29581,129 @@ static void ggml_cl_depth_mix(ggml_backend_t backend, const ggml_tensor * blocks
      backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
  }
  
@@ -309,7 +311,7 @@ index 7dc5997..2711f99 100644
  // 0221: Inkling 2 Mini's loop controller as one launch (loop_control.cl). The unfused chain is,
  // a control: rms_norm(cur), rms_norm(msg), concat, the down product (a K-split GEMM and its
  // slice sum), the forget and gain products, two tanh, mul, sub, mul, add - 12 launches, each
-@@ -46651,6 +46820,12 @@ bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor * tensor
+@@ -58158,6 +58327,12 @@ bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor * tensor
              }
              func = ggml_cl_loop_control;
              break;
@@ -324,7 +326,7 @@ index 7dc5997..2711f99 100644
                  return false;
 diff --git a/ggml/src/ggml-opencl/kernels/dyn_conv.cl b/ggml/src/ggml-opencl/kernels/dyn_conv.cl
 new file mode 100644
-index 0000000..4f9e93f
+index 000000000..4f9e93f7e
 --- /dev/null
 +++ b/ggml/src/ggml-opencl/kernels/dyn_conv.cl
 @@ -0,0 +1,92 @@
@@ -421,10 +423,10 @@ index 0000000..4f9e93f
 +#endif
 +}
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 7a30472..5497d5e 100644
+index 86a5e9e6b..d4b2a1a03 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
-@@ -4729,9 +4729,8 @@ struct ggml_tensor * ggml_loop_control(
+@@ -4767,9 +4767,8 @@ struct ggml_tensor * ggml_loop_control(
      return result;
  }
  
@@ -436,7 +438,7 @@ index 7a30472..5497d5e 100644
  struct ggml_tensor * ggml_dyn_conv(
          struct ggml_context * ctx,
          struct ggml_tensor  * x,
-@@ -4761,17 +4760,79 @@ struct ggml_tensor * ggml_dyn_conv(
+@@ -4799,17 +4798,79 @@ struct ggml_tensor * ggml_dyn_conv(
      return result;
  }
  
@@ -523,11 +525,11 @@ index 7a30472..5497d5e 100644
  
  struct ggml_tensor * ggml_clamp_inplace(
 diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
-index 43ca8b4..1fe9df4 100644
+index 74a6e598d..799fec005 100644
 --- a/src/models/inkling2.cpp
 +++ b/src/models/inkling2.cpp
-@@ -290,6 +290,34 @@ ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *>
-     return ggml_mul_mat(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, states)), scores);
+@@ -305,6 +305,34 @@ ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *>
+     return ggml_mul_mat(ctx0, scores, ggml_cont(ctx0, ggml_transpose(ctx0, states))); // [n_queries, n_embd, n_tokens]
  }
  
 +// 0294: the dynamic-tap convolution as one op (GGML_OP_DYN_CONV). Its switch, read once a process through patch
@@ -561,7 +563,7 @@ index 43ca8b4..1fe9df4 100644
  // causal short convolution with a residual; dynamic adds input-dependent taps per head
  // the last n_conv - 1 inputs of each sequence live in the recurrent state at channel offset `offset`
  ggml_tensor * llama_model_inkling2::graph::convolve(
-@@ -299,7 +327,8 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
+@@ -314,7 +342,8 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
          ggml_tensor * state,
          ggml_tensor * history,
          llm_graph_input_rs * inp,
@@ -571,7 +573,7 @@ index 43ca8b4..1fe9df4 100644
      const int64_t n_conv       = hparams.n_shortconv_l_cache;
      const int64_t n_channels   = cur->ne[0];
      const int64_t n_seq_tokens = ubatch.n_seq_tokens;
-@@ -312,6 +341,27 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
+@@ -332,6 +361,27 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
  
      build_conv_state_store(inp, state, x, n_conv - 1, offset*(n_conv - 1)*ggml_element_size(state));
  
@@ -599,7 +601,7 @@ index 43ca8b4..1fe9df4 100644
      ggml_tensor * out = ggml_ssm_conv(ctx0, x, weight);
      out = ggml_reshape_2d(ctx0, out, n_channels, n_tokens);
  
-@@ -517,9 +567,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+@@ -542,9 +592,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
      {
          ggml_tensor * Qcur = build_lora_mm(layer.wq, inputs[0]);
          ggml_tensor * Kcur = convolve(build_lora_mm(layer.wk, inputs[1]), layer.attn_k_conv,
@@ -611,7 +613,7 @@ index 43ca8b4..1fe9df4 100644
          ggml_tensor * Rcur = build_lora_mm(layer.attn_rel, inputs[0]);
  
          Qcur = clip(ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_tokens), layer.attn_q_clip, hparams.f_qk_clip);
-@@ -647,7 +697,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+@@ -675,7 +725,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
          GGML_ASSERT(fa_port_next.sinks_q == nullptr && "the port's sources were not attached");
  
          cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, inputs[0])));
@@ -620,9 +622,9 @@ index 43ca8b4..1fe9df4 100644
          cb(cur, "attn_out", il);
      }
  
-@@ -691,7 +741,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
-             layer.ffn_gate_exps_s,
-             layer.ffn_down_exps_s);
+@@ -717,7 +767,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+             nullptr,
+             layer.ffn_gate_up_exps);
  
 -    cur = convolve(cur, layer.ffn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa + n_embd);
 +    cur = convolve(cur, layer.ffn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa + n_embd, il);
@@ -630,10 +632,10 @@ index 43ca8b4..1fe9df4 100644
  
      cur = ggml_add(ctx0, ffn_inp, cur);
 diff --git a/src/models/models.h b/src/models/models.h
-index 9630470..4949169 100644
+index f79426f9b..84a2a0d14 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
-@@ -2310,7 +2310,8 @@ struct llama_model_inkling2 : public llama_model_base {
+@@ -2748,7 +2748,8 @@ struct llama_model_inkling2 : public llama_model_base {
                  ggml_tensor * state,
                  ggml_tensor * history,
                  llm_graph_input_rs * inp,

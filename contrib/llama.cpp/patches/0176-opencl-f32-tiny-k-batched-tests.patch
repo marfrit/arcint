@@ -1,10 +1,10 @@
 0176: test-backend-ops at the depth mix's own shapes: 2304 rows, K 1 and 6, one, three and four columns a token at 512 tokens, and the decode shape, src0 the transposed stack made contiguous as the graph passes it.
 
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index a64b4ac..a4e7f5c 100644
+index e73520fa6..95541f263 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -6322,6 +6322,50 @@ struct test_mul_mat_f32_wide : public test_case {
+@@ -7887,6 +7887,50 @@ struct test_mul_mat_f32_wide : public test_case {
      }
  };
  
@@ -55,7 +55,7 @@ index a64b4ac..a4e7f5c 100644
  // GGML_OP_MUL_MAT_ID + GGML_OP_ADD or GGML_OP_MUL
  struct test_mul_mat_id_fusion : public test_case {
      const ggml_type type_a;
-@@ -12542,6 +12586,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15908,6 +15952,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_mul_mat_f32_wide(2304, 3, 6, 512));
      test_cases.emplace_back(new test_mul_mat_f32_wide(2304, 1, 1, 512));
      test_cases.emplace_back(new test_mul_mat_f32_wide(2304, 1, 6, 2048));

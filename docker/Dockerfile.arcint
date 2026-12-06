@@ -42,8 +42,8 @@ COPY . /src/arcint
 # to the pin is a bug in contrib/llama.cpp/patches, not a reason to move the
 # pin. The pin and checksum are gated against the recipe below, so the image
 # cannot claim an engine the recipe does not build.
-ARG LLAMA_COMMIT=3e4dfa8f39f904e681737d9f512a6e6338d848aa
-ARG LLAMA_TARBALL_SHA256=f9046074c9b71eaf9abd5491001e4d09c327591fed6b9e2bfcfddbb575dc5255
+ARG LLAMA_COMMIT=74e7f44650e264c311e777cd894e24f9847dc050
+ARG LLAMA_TARBALL_SHA256=f87b6d9bc75ff26a60f706751634f5409c9aea9551499b9421fb1585bb611898
 ARG LLAMA_URL=https://github.com/ggml-org/llama.cpp/archive
 COPY contrib/packaging/arcint/build-deb.sh /opt/recipe-build-deb.sh
 RUN set -eu; \

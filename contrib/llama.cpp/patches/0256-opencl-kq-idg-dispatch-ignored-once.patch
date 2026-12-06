@@ -1,10 +1,10 @@
 0256: the grouped expert matvec's two "ignored" switch warnings print at most once a process (a static std::once_flag a line, the TAKEN lines' form); the texts are unchanged. The brief's 0256 reserve, used for a correction to 0254.
 
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 2aac5c7..802d6d2 100644
+index 2b862ca87..1030e9ead 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -3200,13 +3200,20 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -4823,13 +4823,20 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
                  {
                      const char * idg_env     = getenv("GGML_OPENCL_KQ_ID_GROUP");
                      const char * idg_min_env = getenv("GGML_OPENCL_KQ_ID_GROUP_MIN");

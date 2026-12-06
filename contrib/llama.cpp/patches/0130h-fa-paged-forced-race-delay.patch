@@ -1,8 +1,10 @@
+0130h: h fa paged forced race delay
+
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 89722da..944df54 100644
+index d0329c0a5..1bce4dad6 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -1363,6 +1363,10 @@ struct ggml_backend_opencl_context {
+@@ -1543,6 +1543,10 @@ struct ggml_backend_opencl_context {
          int  v_post_warned = 0;
          int  v_post_nopost_warned = 0;
          int  v_self3_done = 0;   // 0130g: the device-side write went out once this request
@@ -13,7 +15,7 @@ index 89722da..944df54 100644
      } fa_paged;
      int             kq_mm_sg = 16;
      ggml_cl_kq_tile kq_mm_plain, kq_mm_id;
-@@ -23861,6 +23865,49 @@ static bool ggml_cl_fa_paged_noconsume() {
+@@ -30275,6 +30279,49 @@ static bool ggml_cl_fa_paged_noconsume() {
      return on;
  }
  
@@ -63,7 +65,7 @@ index 89722da..944df54 100644
  // 0129n (C7): the streamed pages of `dst` from its USM host store into its ring on `cq`.
  // Consecutive plan rows whose ring rows are consecutive coalesce into ONE command, so a plan
  // that assigns ring rows in host-store order is one command a layer instead of n_pages.
-@@ -26273,6 +26320,8 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -32702,6 +32749,8 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
              clReleaseMemObject(kv_tmp_table);
          }
  
