@@ -353,8 +353,11 @@ class SplitTrunk:
         self.paths = [self.paths[i] for i in order]
         self.shards = [self.shards[i] for i in order]
         arch = self.shards[0].text("general.architecture")
-        for p, g in zip(self.paths, self.shards):
-            if g.text("general.architecture") != arch:
+        # a non-first shard may carry only split.* keys: a real IQ3_S pair ships the whole
+        # model metadata in shard 0 and the tail shard with split.no/count and
+        # split.tensors.count and nothing else. Absent is fine; a different arch is a refusal.
+        for p, g in zip(self.paths[1:], self.shards[1:]):
+            if g.has("general.architecture") and g.text("general.architecture") != arch:
                 raise SpecError("%s: architecture %s differs from %s's %s"
                                 % (p, g.text("general.architecture"), self.paths[0], arch))
         aligns = {g.alignment for g in self.shards}

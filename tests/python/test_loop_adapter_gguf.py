@@ -776,6 +776,25 @@ class TestSplitBase(Temp):
                       "--base-gguf", shards[0], "--base-gguf", shards[1],
                       "--base-gguf", shards[2]])
 
+    def test_tail_shards_with_only_split_keys_are_accepted(self):
+        """A real IQ3_S pair: shard 0 carries the whole model metadata, the tail shard
+        only split.no/split.count/split.tensors.count. That shape is a valid split trunk."""
+        trunk, trunks, kv, shards = self.split_base()
+        g0 = lag.Gguf(shards[0])
+        for sh in shards[1:]:
+            g = lag.Gguf(sh)
+            kv2 = [list(e) for e in g.kv if e[0] in ("split.no", "split.count", "split.tensors.count")]
+            lag.write_gguf(sh, kv2, [g.tensor(n) for n in g.names], align=g0.alignment)
+        a, s, m, sp = self.make_adapter()
+        rc = lag.main(["--adapter", a, "--sidecar", s, "--out", self.p("x.gguf"),
+                       "--base-gguf", shards[0], "--base-gguf", shards[1],
+                       "--base-gguf", shards[2]])
+        self.assertEqual(rc, 0)
+        out = lag.Gguf(self.p("x.gguf"))
+        self.assertEqual(out.text("general.architecture"), "qwen4exp_loop")
+        self.assertFalse(out.has("split.no"))
+        self.assertFalse(out.has("split.count"))
+
     def test_count_disagreeing_with_the_paths_is_refused(self):
         trunk, trunks, kv, shards = self.split_base()
         a, s, m, sp = self.make_adapter()
