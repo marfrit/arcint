@@ -52,4 +52,36 @@ std::string qwen35_loop_refusal(int asked, const LoopServed& served, bool drafte
     return std::string();
 }
 
+// atoi, as the engine reads the variable: leading spaces, an optional sign, then digits; a value
+// that does not start that way, or starts with zeros, is 0, and 0 means the replay list was never
+// consulted. Testing something wider (a non-empty string, say) would refuse a start the engine
+// serves with replay off, which is the right behaviour for a looped file, so the parity is the
+// whole function. Past int range atoi is UB in theory; a magnitude that large is on either way.
+namespace {
+bool replay_env_means_on(const std::string& v) {
+    size_t i = 0;
+    while (i < v.size() && (v[i] == ' ' || v[i] == '\t' || v[i] == '\n' || v[i] == '\r' || v[i] == '\f' || v[i] == '\v')) ++i;
+    if (i < v.size() && (v[i] == '+' || v[i] == '-')) ++i;  // the sign cannot make a non-zero value zero
+    long       value = 0;
+    bool       any   = false;
+    for (; i < v.size() && v[i] >= '0' && v[i] <= '9'; ++i) {
+        any   = true;
+        value = value < 1000000000L ? value * 10 + (v[i] - '0') : 1000000000L;
+    }
+    return any && value != 0;
+}
+}  // namespace
+
+std::string qwen35_loop_replay_refusal(std::string_view arch, const std::string& gdn_replay) {
+    if (arch != "qwen35_loop" || !replay_env_means_on(gdn_replay)) return std::string();
+    return std::string("LLAMA_GDN_REPLAY=") + gdn_replay + " on a looped file (arch qwen35_loop): rollback by "
+           "replay is a list of arches in the engine's recurrent memory, and it holds qwen35, qwen35moe and "
+           "qwen4exp - not this one. The load goes on with the snapshot rollback planes of the earlier patch, "
+           "and its only note is that replay is 'off (snapshot planes)', without saying that the arch was the "
+           "reason: the lane then evicts and restores a sequence's state by another mechanism than a qwen35 "
+           "lane does, which is what the variable was set to avoid. Either unset LLAMA_GDN_REPLAY (or set it "
+           "to 0) to serve the looped file as it stands, or admit qwen35_loop to that list - an engine change, "
+           "and one that needs the looped trunk's cache rows checked against what replay restores.";
+}
+
 }  // namespace lgc

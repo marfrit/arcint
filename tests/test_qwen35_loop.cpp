@@ -99,6 +99,55 @@ TEST(an_artifact_that_declares_nothing_is_refused) {
     CHECK(!lgc::qwen35_loop_refusal(0, s, false).empty());   // off is fine with no count to check
 }
 
+// GDN rollback by replay (LLAMA_GDN_REPLAY=1) is the second way a looped file can lose the loop
+// without anyone noticing. The replay list in the engine's recurrent memory names qwen35, qwen35moe
+// and qwen4exp; a file whose arch string is qwen35_loop is not in it, so with the variable set the
+// engine keeps the snapshot rollback planes of the earlier patch - the lane rolls back by a
+// different mechanism than every other qwen35 lane, which changes what a rewind costs and how an
+// evicted row comes back. That is a revert, not a failure, and the engine's only note is that
+// replay is "off (snapshot planes)", which does not name the arch as the reason: nothing here tells
+// the operator the loop is why. The server refuses it out loud instead. Admitting the arch to the
+// list is an engine change (a numbered llama patch), not something this tree may do on its own: the
+// question and a ready patch are on record.
+TEST(replay_on_a_loop_file_that_is_not_admitted_is_refused) {
+    const std::string r = lgc::qwen35_loop_replay_refusal("qwen35_loop", "1");
+    CHECK(!r.empty());
+    CHECK(r.find("LLAMA_GDN_REPLAY") != std::string::npos);   // names the variable to act on
+    CHECK(r.find("qwen35_loop") != std::string::npos);        // names the arch that lost its replay
+    CHECK(r.find("snapshot") != std::string::npos);           // names what it silently falls back to
+    CHECK(r.find("unset") != std::string::npos);              // and says what the operator can do
+    // it must not read as though replay were running
+    CHECK(r.find("replay is on") == std::string::npos);
+    CHECK(r.find("enabled") == std::string::npos);
+}
+
+TEST(the_replay_refusal_uses_the_engines_own_idea_of_on) {
+    // The engine's test for the variable is atoi(env) != 0. Refusing a wider set than that would
+    // reject a start the server runs correctly; a narrower one would keep the silent revert.
+    for (const char* v : {"", "0", "00", " 0", "on", "yes", "abc", "false", "no"})
+        CHECK(lgc::qwen35_loop_replay_refusal("qwen35_loop", v).empty());
+    for (const char* v : {"1", "2", "-1", "1x", " 7"})
+        CHECK(!lgc::qwen35_loop_replay_refusal("qwen35_loop", v).empty());
+}
+
+TEST(the_replay_refusal_leaves_an_unlooped_file_alone) {
+    // qwen35 and its siblings ARE in the replay list; a looped file is the only one that is not
+    for (const char* a : {"qwen35", "qwen35moe", "qwen4exp", "qwen3", "", "gpt2"})
+        CHECK(lgc::qwen35_loop_replay_refusal(a, "1").empty());
+}
+
+TEST(the_backend_refuses_the_silent_revert_before_it_serves) {
+    std::ifstream in(std::string(ARCINT_SOURCE_DIR) + "/src/exec/backend_llama.cpp");
+    CHECK(in.good());
+    std::stringstream ss;
+    ss << in.rdbuf();
+    std::string nows;
+    for (char c : ss.str())
+        if (c != ' ' && c != '\t' && c != '\n' && c != '\r') nows += c;
+    CHECK(nows.find("qwen35_loop_replay_refusal(") != std::string::npos);
+    CHECK(nows.find("getenv(\"LLAMA_GDN_REPLAY\")") != std::string::npos);
+}
+
 // The call site itself needs a card to reach, so this is the tripwire, as the other backend scans:
 // the looped file's count must be SET, READ BACK, and land on the answer's stats line. A build whose
 // llama.cpp lacks the API must refuse the switch instead of serving one pass quietly.

@@ -45,4 +45,17 @@ std::string qwen35_loop_refusal(int asked, const LoopServed& served, bool drafte
 // so the log line, /props and the tests all say the same number.
 int qwen35_loop_implicit_passes();
 
+// The refusal for starting a looped file with GDN rollback by replay asked for. The replay list in
+// the engine's recurrent memory names qwen35, qwen35moe and qwen4exp and is matched on the arch, so
+// a qwen35_loop file is not in it: with `LLAMA_GDN_REPLAY` set it keeps the snapshot rollback planes
+// and rolls back by the other mechanism, and its only note is that replay is off, not why. `gdn_replay` is the variable's
+// value as the environment holds it; on means what the engine means by it, `atoi(value) != 0`, so a
+// value the engine reads as off is not refused here either. Empty text: nothing to refuse, because
+// the arch is not the looped one or nothing was asked for.
+//
+// This is the loud version of the revert, not its fix. Admitting the arch to the list is a decision
+// about the looped trunk's cache geometry - the rows a pass writes must be the rows replay restores
+// - and it belongs to the engine, not to this tree.
+std::string qwen35_loop_replay_refusal(std::string_view arch, const std::string& gdn_replay);
+
 }  // namespace lgc
