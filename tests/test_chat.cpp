@@ -527,11 +527,11 @@ TEST(chat_refuses_reserved_template_context_kwargs) {
 // reserved too. The table is read from that function.
 static constexpr const char* kMinjaBuiltins[] = {
     "==",       "count",  "default",   "dictsort", "e",        "equalto",
-    "escape",   "in",     "indent",    "int",      "items",    "join",
-    "joiner",   "last",   "length",    "list",     "lower",    "map",
-    "namespace", "raise_exception", "range", "reject", "rejectattr", "safe",
-    "select",   "selectattr", "string", "tojson",  "trim",     "unique",
-    "upper",
+    "escape",   "float",  "in",        "indent",   "int",      "items",
+    "join",     "joiner", "last",      "length",   "list",     "lower",
+    "map",      "namespace", "raise_exception", "range", "reject", "rejectattr",
+    "safe",     "select", "selectattr", "sort",    "string",   "tojson",
+    "trim",     "unique", "upper",
 };
 
 TEST(template_context_refuses_builtin_keys) {
