@@ -492,5 +492,45 @@ class TestBaseMode(Temp):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
 
 
+
+class TestTypeTable(unittest.TestCase):
+    """The GGML table is the only thing that makes a trunk's tensor offsets and sizes
+    readable, and both converters carry a copy of it. A trunk quantized to any of the
+    IQ types must not read as a truncated file, so the ids 16..29 are here, and both
+    tables must say the same thing: a reader that disagrees with the writer silently
+    mis-aligns the data section."""
+
+    def test_both_tools_agree(self):
+        import importlib.util
+        fx = os.path.join(ROOT, "tools", "loop_adapter_gguf.py")
+        spec = importlib.util.spec_from_file_location("fxgg", fx)
+        B = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(B)
+        self.assertEqual(sorted(L.GGML), sorted(B.GGML))
+        for tid in sorted(L.GGML):
+            self.assertEqual(L.GGML[tid], B.GGML[tid], "ggml type %d differs" % tid)
+
+    def test_the_i_and_iq_types_are_present_with_their_block_sizes(self):
+        want = {16: ("IQ2_XXS", 256, 66), 17: ("IQ2_XS", 256, 74), 18: ("IQ3_XXS", 256, 98),
+                19: ("IQ1_S", 256, 50), 20: ("IQ4_NL", 32, 18), 21: ("IQ3_S", 256, 110),
+                22: ("IQ2_S", 256, 82), 23: ("IQ4_XS", 256, 136), 24: ("I8", 1, 1),
+                25: ("I16", 1, 2), 26: ("I32", 1, 4), 27: ("I64", 1, 8), 28: ("F64", 1, 8),
+                29: ("IQ1_M", 256, 56)}
+        for tid, w in want.items():
+            self.assertEqual(L.GGML.get(tid), w, "ggml type %d" % tid)
+        # 0 has no IQ meaning here: Q4_2 and Q4_3 (ids 4, 5) left ggml and stay out
+        self.assertNotIn(4, L.GGML)
+        self.assertNotIn(5, L.GGML)
+
+    def test_sizes_block_round_up(self):
+        self.assertEqual(L.nbytes([256], 23), 136)              # one IQ4_XS block
+        with self.assertRaises(L.SpecError):                      # a partial block is a lie
+            L.nbytes([300], 23)
+        self.assertEqual(L.nbytes([5120], 24), 5120)            # I8 is one byte a value
+        self.assertEqual(L.nbytes([5120], 28), 5120 * 8)        # F64
+        self.assertEqual(L.nbytes([64, 32], 20), 64 * 32 // 32 * 18)   # IQ4_NL, 32 a block
+        self.assertEqual(L.nbytes([7], 25), 14)                 # I16, values not blocks
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
