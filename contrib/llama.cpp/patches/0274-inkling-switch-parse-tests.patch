@@ -496,7 +496,7 @@ index 000000000..4e3a8ad28
 +}
 \ No newline at end of file
 diff --git a/tests/test-llama-archs.cpp b/tests/test-llama-archs.cpp
-index e84a10daa..bd175aabc 100644
+index e84a10d..774506c 100644
 --- a/tests/test-llama-archs.cpp
 +++ b/tests/test-llama-archs.cpp
 @@ -190,6 +190,8 @@ static void usage(char ** argv) {
@@ -533,6 +533,15 @@ index e84a10daa..bd175aabc 100644
      if (arch == LLM_ARCH_QWEN3) {
          n_head_kv = 1; // MQA coverage
 @@ -770,7 +780,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const
+             ms.add_kv(LLM_KV_LOOP_START,     uint32_t(1));
+             ms.add_kv(LLM_KV_LOOP_END,       uint32_t(2));
+             ms.add_kv(LLM_KV_LOOP_COUNT,     uint32_t(2));
+-            ms.add_kv(LLM_KV_LOOP_GATE_RANK, uint32_t(8));
++            ms.add_kv(LLM_KV_LOOP_GATE_RANK, uint32_t(gate_rank_override != 0 ? gate_rank_override : 8));
+             ms.add_kv(LLM_KV_LOOP_VARYING,   false);
+         }
+         ms.add_kv(LLM_KV_SHORTCONV_L_CACHE,           uint32_t(4));
+@@ -839,7 +849,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const
              ms.add_kv(LLM_KV_LOOP_START,     uint32_t(1));
              ms.add_kv(LLM_KV_LOOP_END,       uint32_t(2));
              ms.add_kv(LLM_KV_LOOP_COUNT,     uint32_t(2));
