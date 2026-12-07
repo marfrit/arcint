@@ -15060,3 +15060,14 @@ three interleaved rounds at 9-15 columns: the 512-row router 0.067 to 0.100 of b
 shape 0.125 to 0.193 (5x to 8x); the 256-row router level (0.998 to 1.002); 1-8 and 16-17 columns level (0.977 to
 1.006). The router runs once a prompt, so the value is the removed DOWNGRADE key, not a decode speed; no t/s claim.
 The kernel-fault count did not move.
+
+## 0403-opencl-argsort-order-not-ordered-topk.patch
+
+Every unfused ARGSORT in descending order aborted on the OpenCL backend (`GGML_ASSERT` on
+`kernel_top_k_f32_ordered` in `ggml_cl_argsort`), and with it every `ggml_argsort_top_k` (TOPK_MOE). **Cause**
+(`code`): on this pin 0245's block sits in `ggml_cl_argsort` and reads `op_params[0] == 1` as 0241's ordered flag;
+for ARGSORT that slot is the sort order (`GGML_SORT_ORDER_DESC` = 1). Ordered top-k is a TOP_K op: the dispatch sends
+`GGML_OP_TOP_K` to `ggml_cl_top_k` (which handles the ordered kernel itself) and only `GGML_OP_ARGSORT` to
+`ggml_cl_argsort`, and the ordered kernel is loaded only on the TOP_K paths. **The change**: `ggml_cl_argsort` loads
+the stock argsort program unconditionally and launches `kernel_argsort_f32_i32` with the order as its argument, for
+both orders, as before the pin move. Card rows owed: ARGSORT and TOPK_MOE.
