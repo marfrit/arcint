@@ -348,6 +348,10 @@ private:
 
     bool update_spans(std::string_view piece, int token_id, int index, bool was_reasoning,
                       bool is_reasoning, std::string_view content) {
+        // The frame is followed token by token: `piece` and the retained tail
+        // `tool_scan_` carry every byte a span decision reads, so the held-back
+        // content of the turn is not needed here.
+        (void)content;
         // thinking: the template's opener is a start at index 0; a model's own
         // opener starts at its token; the closer's token ends it.
         if (prep_.think_open && index == 0 && !thinking_started_) {
