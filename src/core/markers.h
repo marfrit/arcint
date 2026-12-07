@@ -79,8 +79,16 @@ inline constexpr std::string_view kHarmonyEnd       = "<" "|en" "d|>";
 inline constexpr std::string_view kHarmonyConstrain = "<" "|cons" "train|>";
 inline constexpr std::string_view kHarmonyChannelAnalysis   = "analy" "sis";
 inline constexpr std::string_view kHarmonyChannelFinal      = "fin" "al";
+// The visible-message channel, and what a call rides in on. The split needs it to know a
+// channel name that is still arriving token by token, before its content marker shows up.
+inline constexpr std::string_view kHarmonyChannelCommentary = "comm" "entary";
 // The recipient prefix a call block carries in its header, before the function name.
 inline constexpr std::string_view kHarmonyFunctions = "to=func" "tions.";
+// The analysis opener the reasoning split keys on: the channel marker, the analysis
+// name and the content marker in one string (the channel a reasoning block always
+// opens on, with no recipient or reply type between). Assembled from the parts above.
+inline constexpr std::string_view kHarmonyAnalysisOpen =
+    "<" "|chan" "nel|>" "analy" "sis" "<" "|mes" "sage|>";
 
 // ChatML's turn framing: the start-of-turn and end-of-turn markers.
 inline constexpr std::string_view kTurnStart = "<" "|im_" "start" "|>";

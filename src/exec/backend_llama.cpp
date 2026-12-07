@@ -950,6 +950,11 @@ public:
         think_ids_ext_   = build_think_ids(ChatDialect::Extended);
         think_ids_gemma_ = build_think_ids(ChatDialect::Gemma4);
         think_ids_inkling_ = build_think_ids(ChatDialect::Inkling);
+        // Harmony's own pair: the analysis opener is three tokens in this vocabulary, so it
+        // stays -1 and the header is read as text, while the closer is one special token and
+        // decides every channel block by its id (the closer is not EOG here: the turn survives
+        // its analysis block).
+        think_ids_harmony_ = build_think_ids(ChatDialect::Harmony);
         think_ids_neutral_ = build_think_ids(ChatDialect::Neutral);
         // One line, at load: what the id rule found, and where the text
         // fallback is in force. A served artifact whose tags the vocabulary
@@ -1977,6 +1982,7 @@ public:
             case ChatDialect::Extended: return think_ids_ext_;
             case ChatDialect::Gemma4: return think_ids_gemma_;
             case ChatDialect::Inkling: return think_ids_inkling_;
+            case ChatDialect::Harmony: return think_ids_harmony_;
             case ChatDialect::Neutral: return think_ids_neutral_;
             default: return think_ids_qwen_;
         }
@@ -3690,6 +3696,7 @@ private:
     ThinkBlockIds                         think_ids_ext_;    // the full tag family
     ThinkBlockIds                         think_ids_gemma_;  // Gemma 4's channel
     ThinkBlockIds                         think_ids_inkling_;  // Inkling's message framing
+    ThinkBlockIds                         think_ids_harmony_;  // GPT-OSS's channel framing
     ThinkBlockIds                         think_ids_neutral_;  // the "runs" tier: id-only tags
     ChatDialect                           dialect_;          // the admitted model's tags and call form
     AdmissionTier                         tier_ = AdmissionTier::Runs;   // the admission decision's tier
