@@ -15071,3 +15071,12 @@ for ARGSORT that slot is the sort order (`GGML_SORT_ORDER_DESC` = 1). Ordered to
 `ggml_cl_argsort`, and the ordered kernel is loaded only on the TOP_K paths. **The change**: `ggml_cl_argsort` loads
 the stock argsort program unconditionally and launches `kernel_argsort_f32_i32` with the order as its argument, for
 both orders, as before the pin move. Card rows owed: ARGSORT and TOPK_MOE.
+
+## 0404-opencl-silu-f32-only.patch
+
+Contiguous f16 SILU aborted (`clSetKernelArg(kernel, 4)` -> `CL_INVALID_ARG_INDEX`; UNARY_SCALE_FUSION reached the
+same launch). **Cause** (`code`): the base's `kernel_silu_f16` / `kernel_silu_f16_4` take four arguments, the f32
+kernels five (0072's count); the host sets argument 4 for both. The f16 kernels also lack 0072's tail exit, so even
+with four arguments the rounded uniform launch would write past `dst`: there is no correct dense f16 kernel.
+**The change**: `supports_op` takes SILU in f32 only, as before the pin move; f16 SILU falls back to another backend.
+The f32 kernels (dense and the base's non-contiguous one) are unchanged. Card rows owed: SILU, UNARY_SCALE_FUSION.
