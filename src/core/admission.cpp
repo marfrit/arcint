@@ -85,6 +85,11 @@ std::string checkpoints_refusal(bool asked, bool can_snapshot, std::string_view 
            "' model has no recurrent memory to snapshot (its attention cache trims); drop the flag or pass 0";
 }
 
+std::string inkling2_refusal(std::string_view arch) {
+    if (arch.rfind("inkling2", 0) != 0) return {};
+    return "start refused: Inkling 2 is not supported in 1.9.0 (new llama.cpp base); use arcint 1.8.4";
+}
+
 Admission admit_model(std::string_view arch, const ModelGeometry& g, bool tts) {
     if (tts && arch == "qwen3tts") return {AdmittedModel::Qwen3Tts, AdmissionTier::Verified};
     if (arch == "qwen35")

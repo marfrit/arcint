@@ -64,6 +64,11 @@ const char* admission_tier_name(AdmissionTier t);   // "optimized for", "verifie
 // passed a count above 0; the default of 32 is not a request. Empty when fine.
 std::string checkpoints_refusal(bool asked, bool can_snapshot, std::string_view arch);
 
+// Inkling 2 (inkling2, inkling2_loop) is not supported in this release: on the new llama.cpp base its
+// attention takes the dense bias path with the FA port on or off (wrong outputs, or a graph-reserve
+// abort), so the start is refused before the load. Empty when fine.
+std::string inkling2_refusal(std::string_view arch);
+
 // Qwen3-TTS is an audio-generation backbone, not a language model: it serves on the speech
 // routes only under --tts, and without the flag the start is refused.
 std::string tts_backbone_refusal(std::string_view arch, bool tts);
