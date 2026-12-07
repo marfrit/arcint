@@ -39,11 +39,17 @@ inline const std::string* tool_result_call_name(const ChatRequest& req, size_t i
 
 // `name_tool_results` (ChatDialect::names_tool_results, Inkling): a tool result the
 // client sent without a `name` gets the name of the call it answers, so the template
-// does not resolve it over the whole history. A client's own `name` is kept. No
-// default: every call site states it (a site that dropped it would render Inkling's
-// repeated ids merged again, and the tests could not see it).
+// does not resolve it over the whole history. A client's own `name` is kept.
+// `thinking_field` (ChatDialect::replays_reasoning_as_thinking, Harmony): the reasoning
+// of an assistant turn also reaches the template under `thinking`, which is the key its
+// own template reads, and a turn that carries calls loses its `content` - that template
+// raises on a call turn holding both. Upstream's gpt-oss parser makes the same two moves
+// on the same condition (common/parsers/gpt-oss.cpp:7-16 at the pin).
+// No default: every call site states it (a site that dropped it would render Inkling's
+// repeated ids merged again, or Harmony's reasoning vanishing, and the tests could not
+// see it).
 inline nlohmann::json chat_messages_json(const ChatRequest& req, bool object_arguments,
-                                         bool name_tool_results) {
+                                         bool name_tool_results, bool thinking_field) {
     nlohmann::json out = nlohmann::json::array();
     for (size_t index = 0; index < req.messages.size(); ++index) {
         const ChatMessage& m = req.messages[index];
@@ -67,6 +73,15 @@ inline nlohmann::json chat_messages_json(const ChatRequest& req, bool object_arg
             }
             msg["tool_calls"] = std::move(calls);
             if (m.content.empty()) msg["content"] = nullptr;
+        }
+        // The Harmony turn shape, on upstream's condition: a reasoning string turns the
+        // OpenAI-style key into the one its template reads, and only a call turn loses
+        // its content. Last, after the null write above, so a dropped key stays dropped.
+        // A call turn with no reasoning keeps its content (a visible preamble the
+        // template renders as its analysis block), as upstream does.
+        if (thinking_field && !m.reasoning.empty()) {
+            msg["thinking"] = m.reasoning;
+            if (!m.tool_calls.empty()) msg.erase("content");
         }
         out.push_back(std::move(msg));
     }

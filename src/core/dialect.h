@@ -68,7 +68,22 @@ struct ChatDialect {
     // to the header, so a history whose ids repeat (a proxy that rewrites them per turn)
     // renders "readbash" and changes earlier prompt text between turns. With a `name` on
     // the result the template takes that name and does no lookup (exec/chat_json.h).
-    constexpr bool names_tool_results() const { return kind == Inkling; }   // Harmony: the template takes the name itself
+    constexpr bool names_tool_results() const { return kind == Inkling; }
+    // Harmony needs no name: its template takes the function from the call before the
+    // result and raises on a result with no call (read off the artifact's bytes, and
+    // tests/test_chat_render.cpp keeps both).
+    // A replayed assistant turn carries its reasoning under `thinking`, and a call
+    // turn drops its content. Not a preference about key names: the Harmony
+    // artifact's own template reads `message.thinking` and never `reasoning_content`
+    // (its assistant branch renders the analysis block from `thinking`), and it
+    // raises on a call turn that has both content and thinking
+    // ("Cannot pass both content and thinking in an assistant message with tool
+    // calls!"). No other template this tree renders against reads the key - the Inkling,
+    // Qwen and Gemma texts in the render cases do not - so the copy is Harmony's alone.
+    // Upstream makes the same two moves on the same condition (a string
+    // reasoning_content, then a non-empty tool_calls array) before it renders:
+    // common/parsers/gpt-oss.cpp:7-16 at the pin.
+    constexpr bool replays_reasoning_as_thinking() const { return kind == Harmony; }
     friend constexpr bool operator==(ChatDialect a, ChatDialect b) { return a.kind == b.kind; }
     friend constexpr bool operator!=(ChatDialect a, ChatDialect b) { return a.kind != b.kind; }
 };

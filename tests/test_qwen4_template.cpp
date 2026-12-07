@@ -52,7 +52,8 @@ std::string render(const ChatRequest& req) {
     const ChatDialect    d = dialect_from_template(src, ChatDialect(ChatDialect::Qwen));
     const bool object_arguments = tmpl.original_caps().requires_object_arguments || d.replays_arguments_as_object();
     minja::chat_template_inputs in;
-    in.messages              = chat_messages_json(req, object_arguments, d.names_tool_results());
+    in.messages              = chat_messages_json(req, object_arguments, d.names_tool_results(),
+                                                 d.replays_reasoning_as_thinking());
     in.add_generation_prompt = true;
     const nlohmann::ordered_json tools = chat_tools_json(req);
     if (!tools.is_null()) in.tools = tools;
