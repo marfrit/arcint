@@ -15080,3 +15080,11 @@ kernels five (0072's count); the host sets argument 4 for both. The f16 kernels 
 with four arguments the rounded uniform launch would write past `dst`: there is no correct dense f16 kernel.
 **The change**: `supports_op` takes SILU in f32 only, as before the pin move; f16 SILU falls back to another backend.
 The f32 kernels (dense and the base's non-contiguous one) are unchanged. Card rows owed: SILU, UNARY_SCALE_FUSION.
+
+## 0405-opencl-scale-f32-only.patch
+
+f16 SCALE wrote past its output (`test-backend-ops`: sentinel mismatch on `SCALE(type=f16, ne=[10,10,10,10])` and
+`ne=[100,10,10,10]`). **Cause** (`code`): the base's dense `kernel_scale_f16` / `kernel_scale_f16_4` lack 0072's
+tail exit, and the launch rounds the global size up to a whole work-group (10,000 elements = 2,500 half4 -> 2,560
+work-items). **The change**: `supports_op` takes SCALE in f32 only; f32 is unchanged. Card rows owed: SCALE f16
+(now not supported) and f32.
