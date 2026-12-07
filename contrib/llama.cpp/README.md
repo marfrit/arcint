@@ -14999,6 +14999,40 @@ Since the re-export of the series in series order, the hunks of the prompt launc
 delivered in the text of 0296 (the last earlier patch touching ggml-opencl.cpp) and this patch carries the split kernel's
 paged/bias bits.
 
+## 0350-qwen4-dense-moe-rule-tests.patch
+
+Its title names its own content: device-free red tests for Qwen4's dense/MoE per-layer rule (`mlp_only_layers` and
+`decoder_sparse_step`), with the loader's rule as the test's witness (`GGML_QWEN4_RULE_RED`, `tests/test-qwen4-a3b-rule.cpp`,
+the `qwen4exp.cpp` loader hook). The re-export of the series onto 74e7f44 also placed port content in this patch that
+belongs to earlier patches (`code`): the direct-layout dynamic-tap convolution API and its CPU reference
+(`ggml_dyn_conv_direct` in `ggml.h`, `ggml.c`, `ggml-cpu/ops.cpp`; 0295/0296's content), the gated-delta-net pending
+parameter (`GGML_GDN_PARAM_N_PEND`) in every backend and its `state_out_base` write, and the removal of kernel
+definitions that earlier patches had duplicated in `get_rows.cl`, `scale.cl`, `repeat.cl`, `unary_ext.cl` and
+`mul_mv_iq_q8_1.cl` (a second copy fails the OpenCL program build). The series is therefore whole only from 0350 on:
+applied up to an earlier patch, the OpenCL programs do not build. The applied 235-patch tree has one definition of each
+kernel and is the tree the 1.9.0 card evidence ran on.
+
+## 0353-fa-port-dense-table-layout.patch
+
+**Fault (`measured-here`, Inkling 2 Mini IQ4_NL on the Arc Pro B70 with the production unit's switches,
+`GGML_OPENCL_FA_PORT=1`):** every start aborted while the graph was reserved, `GGML_ASSERT(ggml_nelements(a) ==
+ne0*ne1*ne2*ne3)` in `ggml_reshape_4d`, under `build_attn_mha`; `llama-perplexity` of the same tree aborted the same
+way.
+
+**Cause (`code`):** Inkling 2 passed the port slot a permuted copy of its indexed-bias table (`[n_head, n_bins, rows]`).
+When the port op is refused, `build_attn_mha`'s dense fallback permutes the table itself to gather by head, so it
+gathered rows of the wrong count and the reshape asserted.
+
+**Fix:** the slot carries the table as the model passes it, `[n_bins, n_head, rows]`, the layout the port kernels
+and the fallback both read. `test-backend-ops` gains a device-free check of the fallback chain on both layouts
+(`GGML_TEST_FA_PORT_DENSE=1`; its red, `GGML_TEST_FA_PORT_DENSE_RED=1`, fails the row count).
+
+**Outcome on the card (`measured-here`, B70):** with this patch the graph builds, but on this llama.cpp base Inkling 2's
+attention takes the dense bias path with the FA port on and off alike: 51,219 MiB of compute buffers and a mean KL of
+0.3367 against 0.0083 for the 1.8.x build (2k, same top 79.29 % against 96.68 %). Without the patch, the graph reserve
+aborts with the port off too. arcint 1.9.0 therefore refuses the `inkling2` architecture at load; the patch stays
+because it is the correct table layout and touches no other model.
+
 ## 0354-gdn-replay-rep-n-unread.patch
 
 **Fault (`measured-here`, Qwen3.8-27B Q4_K_M on the B70, one lane, MTP 5 with a draft vocabulary,

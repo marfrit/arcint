@@ -17,7 +17,7 @@
 > Cydonia 24B (llama architecture) for writing. One engine: libllama
 > (llama.cpp at pinned commit 74e7f44) with ggml's OpenCL backend and
 > arcint's Intel kernel series (contrib/llama.cpp/patches: 0001-0096
-> folded into 12 files, then 0097-0131n; FOLDED.md resolves old numbers).
+> folded into 12 files, then 0097-0405, 235 patches; FOLDED.md resolves old numbers).
 > arcint owns the HTTP surface, chat templates, tool calls, the sampler,
 > named lanes, MTP speculative decoding, context checkpoints and the expert
 > cache's policy. The OpenVINO engine of 0.1-0.7.12 was retired in 0.8.0;
@@ -51,8 +51,8 @@
   Inkling's sliding-window layers read stale K/V after a resume). New defaults: the spill guard (--llama-allow-spill),
   admission tiers, the request-field split (15 refused, 19 ignored with a warning), default-on OpenCL paths. New:
   --llama-swa-window; Inkling's prefill switches (I8_WIDE and CPY_TRANSPOSE opt-in; FA_PORT incl. q8_0 and DEPTH_MIX:
-  pp4096 816.6 -> 1,171.4 t/s at q8_0 KV on the B60 with FA_PORT + DEPTH_MIX). Defaults from 1.9.0, with
-  nothing set: Inkling 2 Mini runs FA_PORT, FA_PORT_SPLIT and DEPTH_MIX on, LOOP_CONTROL at f32 and the
+  pp4096 816.6 -> 1,171.4 t/s at q8_0 KV on the B60 with FA_PORT + DEPTH_MIX). Defaults on development (in effect once
+  1.9.1 serves Inkling 2 again; 1.9.0 refuses it), with nothing set: Inkling 2 Mini runs FA_PORT, FA_PORT_SPLIT and DEPTH_MIX on, LOOP_CONTROL at f32 and the
   --llama-swa-window cache (--no-llama-swa-window keeps the full cache); every model on the OpenCL backend reads
   FUSE_CONV_ADD as `tail`; `0` or `off` turns a switch off; ggml tensors +64 bytes (0193).
 - Version 1.8.0 (2026-11-22): NEW Thinking Machines' Inkling 2 Mini (inkling2_loop, 26.4B total / 3.4B active, a

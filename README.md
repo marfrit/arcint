@@ -10,8 +10,8 @@
 An inference server for Intel Arc Pro B70 and B60 (Battlemage): OpenAI-compatible endpoints for a
 short list of models. The 32 GB B70 serves the 512-expert Qwen3.8-Flash-Next at its full 262,144-token
 context with an expert cache in host RAM (decode 53.8 / 34.9 / 24.6 / 15.9 t/s at 4k / 65k / 131k / 261k
-tokens; the needle found at 104k). The 24 GB B60 serves the dense Qwen3.8-27B and, since 1.8.0, Thinking
-Machines' Inkling 2 Mini. Since 1.1.0 arcint also does text-to-image: Z-Image Turbo, Qwen-Image (lettering,
+tokens; the needle found at 104k). The 24 GB B60 serves the dense Qwen3.8-27B and, from 1.8.0 to 1.8.4, Thinking
+Machines' Inkling 2 Mini (1.9.0 refuses it at load: keep it on 1.8.4 until 1.9.1, see "Known limits"). Since 1.1.0 arcint also does text-to-image: Z-Image Turbo, Qwen-Image (lettering,
 German included), FLUX.2 klein with image editing, and an ESRGAN upscaler; since 1.2.0 voice and vision:
 image input to the chat endpoint, speech to text, and German text to speech that clones enrolled voices.
 
@@ -302,7 +302,7 @@ request; llama.cpp's issue for a line-based detector went stale.
 | agent | Qwen3.8-27B (`qwen35`, dense, 64 layers, MTP layer) | Q4_K_M GGUF | Arc Pro B60 | 245,760 tokens, q8_0:q4_0 KV, MTP 5 |
 | coder (historical) | Qwen3.6-27B-A3B-Coder (`qwen35moe`, 184 experts, MTP layer) | a searched per-layer quant mix (14.6 GB) | Arc A770, retired; last run with 1.7.0 | 98,304 tokens, q8_0:q4_0 KV, MTP 4 |
 | Flash-Next | Qwen3.8-Flash-Next (`qwen4exp`, 125B-A6B, 512 experts, n-gram table) | ISTA-DASLab's IQ3_S GGUF since 2026-10-20 (IQ3_XXS and IQ2_XS as the faster options) through an expert cache: the hot experts in VRAM, the rest in host RAM, read over the link or computed on the CPU; its MTP layer from the checkpoint | Arc Pro B70 + host RAM (the B60 at 131,072 tokens before 1.8.x) | 262,144 tokens, q8_0 KV, MTP 3 |
-| Inkling | Inkling 2 Mini (26.4B total / 3.4B active MoE) | IQ4_NL GGUF from ggml-org's conversion | Arc Pro B60 and B70 (the 1.8.0 rows; the later switches' served rows are on the B60, their op twins on both cards) | see "Inkling 2 Mini" below |
+| Inkling | Inkling 2 Mini (26.4B total / 3.4B active MoE); 1.8.0 to 1.8.4, refused at load by 1.9.0 | IQ4_NL GGUF from ggml-org's conversion | Arc Pro B60 and B70 (the 1.8.0 rows; the later switches' served rows are on the B60, their op twins on both cards) | see "Inkling 2 Mini" below |
 | writer | Cydonia 24B v4.3 (Mistral Small 3.2, `llama`) | imatrix Q4_K_M | Arc Pro B60, on demand | 98,304 tokens, q8_0 KV |
 | images | Z-Image Turbo (6B DiT) with the Qwen3-4B-Instruct-2507 encoder and the FLUX autoencoder | Q8_0 GGUFs, `ae.safetensors` | Arc Pro B60, on demand | 1024x1024, 8 steps |
 | images, lettering | Qwen-Image (20B MMDiT) with the Qwen2.5-VL-7B encoder and the Wan VAE | Q4_K_M GGUFs | Arc Pro B60, on demand | 1024x1024, 20 steps |
@@ -314,7 +314,7 @@ request; llama.cpp's issue for a line-based detector went stale.
 The engine admits these architectures (`qwen35`, `qwen35moe`, `qwen4exp`,
 `llama` at the Mistral Small 24B and Llama 2 7B geometries, `qwen2vl` for vision, `gemma4` at
 the E4B geometry, `granite` at the 8B geometry, `dory` at the 1.0-4B geometry, `inkling2_loop` at the Inkling 2
-Mini geometry (24 physical blocks x 2304, 24/8 heads), and under `--tts`
+Mini geometry (24 physical blocks x 2304, 24/8 heads; 1.9.0 refuses `inkling2` and `inkling2_loop` at load), and under `--tts`
 `qwen3tts`). Since 1.8.1 it admits a model in three tiers (DESIGN §2, `src/core/admission.cpp`):
 **optimized for** (Inkling 2 Mini, the Qwen3.8 27B agent, Qwen3.8-Flash-Next), **verified** (the Qwen3.6 coder,
 Dory1.0-4B, Llama 2 7B, Qwen3-TTS under `--tts`, Qwen2.5-VL-7B) and **runs**: anything else libllama loads that
@@ -331,6 +331,9 @@ faster and less exact, and UD-Q3_K_XL, inside the KL bar once the host has
 the RAM for its bank (DESIGN §7.2).
 
 ## Inkling 2 Mini (1.8.0)
+
+**arcint 1.9.0 refuses Inkling 2 at load; serve it with 1.8.4 until 1.9.1** (see "Known limits"). This section
+describes the 1.8.x series, where it was measured.
 
 Thinking Machines' Inkling 2 Mini is a
 mixture-of-experts model with 26.4B parameters in total and 3.4B active per
@@ -384,13 +387,13 @@ measure at q8_0 inside one-ulp noise (0.002083 against 0.002069 nats), the task 
 off. Served once at an Inkling unit's own flags (262,144 cells, `--llama-swa-window`, q8_0 KV, ub 1,024, the
 400a7dd1 fixture, I8 + WIDE + CPY_TRANSPOSE on): prefill 764.3 t/s without the two, 908.0 with the depth mix, 874.5
 with the port, 1,067.5 with both; decode 35.3-35.4 in every arm; the answer right. Recommended on Xe2 cards for
-Inkling (tested on the B60, not on the B70; other Xe2 cards untested): all five. From 1.9.0, with nothing set,
-Inkling 2 Mini runs `GGML_OPENCL_FA_PORT`, `GGML_OPENCL_FA_PORT_SPLIT` and `GGML_OPENCL_DEPTH_MIX` on,
+Inkling (tested on the B60, not on the B70; other Xe2 cards untested): all five. With the code defaults that
+landed after 1.8.4 (in effect once 1.9.1 serves Inkling 2 again; 1.9.0 refuses it), with nothing set, Inkling 2 Mini runs `GGML_OPENCL_FA_PORT`, `GGML_OPENCL_FA_PORT_SPLIT` and `GGML_OPENCL_DEPTH_MIX` on,
 `GGML_OPENCL_LOOP_CONTROL` at `f32`, and the sliding-window layers on the window-sized cache of `--llama-swa-window`
 (`--no-llama-swa-window` keeps the full-size cache); `0` or `off` turns a switch off. The other three stay opt-in.
 `GGML_OPENCL_FUSE_CONV_ADD` unset reads `tail` for every model the backend loads (below). Serve Inkling fully offloaded (see "Known limits").
 
-Two more switches for Inkling on Xe2 are in 1.9.0, opt-in (`docs/switches.md` has both
+Two more switches for Inkling on Xe2 landed after 1.8.4, opt-in (`docs/switches.md` has both
 rows). `GGML_OPENCL_KQ_MM_ID_I8_2D=1` runs a prompt batch's expert products on the 2D-block int8 GEMM: on the B60
 uncapped (the default limit, 200 W), prefill at 32k 1,048 -> 1,098 t/s (+4.6 %, two pairs), decode level, KL against the CPU reference the same
 on and off; a two-lane check is owed before it can become a default. `GGML_OPENCL_FUSE_CONV_ADD` (unset reads
@@ -787,6 +790,20 @@ service's production flags, Flash-Next's expert cache included
 
 ## Known limits (1.9.0)
 
+- **Inkling 2 is not supported in 1.9.0.** arcint refuses the `inkling2` and `inkling2_loop` architectures at load
+  (`start refused: Inkling 2 is not supported in 1.9.0 (new llama.cpp base); use arcint 1.8.4`, exit 1, nothing held
+  on the card). On this llama.cpp base the attention takes the dense bias path with `GGML_OPENCL_FA_PORT` on and off
+  alike: a mean KL of 0.3367 nats against the CPU base and 51,219 MiB of compute buffers, where the 1.8.x production
+  build reads 0.0083 nats (`measured-here`, Inkling 2 Mini IQ4_NL, Arc Pro B70 uncapped, 275 W, 2k tokens). **Keep
+  Inkling 2 on 1.8.4 until 1.9.1.** The Inkling 2 lines below describe 1.8.4.
+- Inkling 2 DSpark (the report in GitHub #11; not measured here): "Inkling 2 DSpark: the unsloth
+  dspark-Inkling-2-Mini-Q8_0 drafter keeps its markov/joint weights in NVFP4; on OpenCL that lookup runs on the CPU
+  and the drafter is slower than none. Convert the drafter with tools/inkling2_dspark_to_gguf.py (F32 markov
+  weights) instead. (GitHub #11)"
+- **Accepted for 1.9.0, to be fixed in 1.9.1** (`measured-here`, the release census in the CHANGELOG): the
+  Qwen3.8-27B agent's prefill -2.5 % at 4k and -1.9 % at 32k against 1.8.4, for +18.1 % decode at 4k; Qwen3.8-Flash-Next's
+  prefill at 32k -20.6 % against the 1.8.4 line, located in the MTP head's prompt-time work (with MTP off the release
+  prefills 32k at the earlier level).
 - **Intel compute runtime 26.35** (the operator's wording): "With Intel compute runtime 26.35 the driver holds
   about 341 MiB more device memory than with 26.27. For Inkling 2 Mini with DSpark on a 24 GiB card, use --n-ctx
   260608, or runtime 26.27; the spill guard refuses and names the size."
@@ -813,19 +830,18 @@ service's production flags, Flash-Next's expert cache included
   test at `-ngl 12`: the depth-mix state store is written from every layer, and a CPU layer's copy into the card's
   buffer fails (measured on the development tree; by code also in 1.8.0). arcint's units load every layer.
 - The opt-in Inkling prefill switches are measured on the B60 only.
-- **The FA port's dense fallback aborts** (1.9.0, `code`): with `GGML_OPENCL_FA_PORT` on (Inkling 2 Mini's
-  default), a prompt batch of 9 to 64 rows whose port op and indexed-bias op are both refused takes the dense
-  fallback, which reads the head-fastest bias table as bins-fastest and fails an element-count assert in
-  `ggml_reshape_4d`. The port refuses on, among others, a non-Intel device, a paged cache, a KV pair other than
-  f16/f16, q8_0/q8_0 or q8_0/q4_0, a head size other than 128, or several streams; the Inkling unit's configuration
-  is none of these. Qwen4-35B-A3B cannot reach it.
 - `GGML_OPENCL_ARGMAX=0` is gone in 1.9.0 (patch 0240 left the series: upstream's OpenCL ARGMAX takes the node), so
   no switch keeps ARGMAX on the CPU.
 - The tools block's key order (1.9.0): arcint writes a request's tool definitions with their keys sorted, so a
   template renders them in another key order than transformers' render of the client's dict.
 - No KL reference against a CPU base is on record for Qwen4-35B-A3B and Qwen3.8-Flash-Next on 1.9.0's tree; their
   gate is the answers, the needle and the acceptance task. f32 weights at 16 and more columns still take the
-  generic path (a DOWNGRADE key on Flash-Next's prompt chunks).
+  generic path: on Flash-Next the prompt-only DOWNGRADE key `f32 k=2560 cols=16+` (the MTP head's router), about
+  1.1 % of a 4k prefill and 1.4 % of a 32k one (`measured-here`, extrapolated linearly from 17 columns).
+- Open op-suite cases for 1.9.1 (`measured-here`, `test-backend-ops` of the release tree, Arc Pro B70), new coverage
+  of the 74e7f44 suite that no served model takes: ADD with an f16 and an f32 source at the tolerance edge
+  (1.33e-7 against 1e-7); MUL_MAT_ID and MUL_MAT_FUSION with skipped ids (id -1); an f16 SCALE kernel (declined,
+  0405); TOPK_MOE with expert groups (`n_expert_groups` > 1).
 - `GGML_OPENCL_FA_PORT_PROBE`, `GGML_OPENCL_FA_PORT_RED`, `GGML_OPENCL_CPY_TRANSPOSE_RED` and
   `GGML_OPENCL_DEPTH_MIX_OPTS` are debug arms (the probe and the reds give wrong answers by design); none acts
   unless its feature's switch is on. Never set them on a serving unit.
