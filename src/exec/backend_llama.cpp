@@ -1316,7 +1316,9 @@ public:
             // naming the cause; /v1/completions (token ids and text) serves. The template object
             // is still built from empty text so /props' capability read does not crash; no chat
             // request can reach it (handlers.cpp's has_chat_template gate).
-            if (!cfg.tts && !llama2_7b_ && !runs_builds_renderer(tier_)) {
+            // The tier's question alone, not the dialect's: with NO template there is nothing
+            // that could carry call framing, so the 400 path stands for every runs dialect.
+            if (!cfg.tts && !llama2_7b_ && tier_ == AdmissionTier::Runs) {
                 status_.has_chat_template = false;
                 template_source_ = "none";
                 log::warn("load", "%s carries no chat template: chat routes answer 400 ('%s'), /v1/completions "
@@ -1365,12 +1367,21 @@ public:
         // served body's dump admit valid UTF-8 only; a vocabulary or template
         // whose text is not will never build the material. One pass over the
         // vocabulary's text at load; Qwen vocabularies pass it.
-        if (!runs_builds_renderer(tier_)) {
-            // The "runs" tier builds no renderer material: its parser rows advertise the Qwen
-            // call form, which an unknown model's output would not match. Token mode is off.
+        if (template_source_ == "none") {
+            // Carried from the branch above: the unit serves no chat template at all, so no
+            // dialect's framing is there to build from. Chat routes answer 400.
             material_failed_.store(true, std::memory_order_relaxed);
-            log::warn("load", "renderer material will not be built: the 'runs' tier parses no tool calls; "
-                              "token mode is off on this unit");
+            log::warn("load", "renderer material will not be built: the unit carries no chat "
+                              "template; token mode is off on this unit");
+        } else if (!runs_builds_renderer(tier_, dialect_)) {
+            // The "runs" tier builds no renderer material for a dialect whose call form the
+            // parser cannot know from the template: its parser rows advertise the Qwen call
+            // form, which an unknown model's output would not match. Token mode is off. A unit
+            // that speaks Harmony is the exception -- the same decision, in one line, in
+            // core/admission.cpp, and the start warning reads it from there.
+            material_failed_.store(true, std::memory_order_relaxed);
+            log::warn("load", "renderer material will not be built: the 'runs' tier parses no tool calls "
+                              "with this dialect; token mode is off on this unit");
         } else if (dialect_.gemma4() || dialect_.inkling()) {
             // The gateway's renderer material carries the Qwen parser rows only
             // ("qwen3-coder/1"); advertising them for this model would be wrong.
@@ -1771,7 +1782,8 @@ public:
             for (const auto& d : dg) occ += d.second;
             llama_graph_stats gs{};
             llama_context_graph_stats(ctx_, &gs);
-            log::warn("load", "%s", runs_start_warning(tier_, keys, occ, gs.n_splits_pp, gs.n_splits_tg).c_str());
+            log::warn("load", "%s",
+                      runs_start_warning(tier_, keys, occ, gs.n_splits_pp, gs.n_splits_tg, dialect_).c_str());
         } else {
             log::info("load", "admission: %s", admission_tier_name(tier_));
         }

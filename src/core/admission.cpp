@@ -1,6 +1,6 @@
 #include "core/admission.h"
 
-#include <cstdio>
+#include <string>
 
 namespace lgc {
 namespace {
@@ -139,23 +139,35 @@ ChatDialect dialect_of(AdmittedModel m) {
     }
 }
 
-bool runs_builds_renderer(AdmissionTier t) { return t != AdmissionTier::Runs; }
+// The "runs" tier's material answer, in ONE line because it is ONE decision: the tier builds
+// no material because a unit it cannot name parses no tool calls, and that reason is the
+// DIALECT's, not the tier's -- the routes key the call parse on the dialect (api/handlers.cpp),
+// so a runs unit whose served template frames calls in a form the parser reads is parsed on
+// every tier already and its material describes bytes the unit really writes. Keyed on the
+// dialect, never on a model name: an override is a flip here and nowhere else. It raises no
+// tier and opens nothing else: --tool-grammar stays refused (runs_may_use_tool_grammar) and a
+// unit with no template at all stays on the 400 path (exec/backend_llama.cpp).
+bool runs_builds_renderer(AdmissionTier t, ChatDialect d) { return t != AdmissionTier::Runs || d.harmony(); }
 
 bool runs_may_use_tool_grammar(AdmissionTier t) { return t != AdmissionTier::Runs; }
 
 std::string runs_no_chat_template_refusal() { return "no chat template: use /v1/completions"; }
 
 std::string runs_start_warning(AdmissionTier t, int downgrade_keys, uint64_t downgrade_occurrences,
-                              int splits_pp, int splits_tg) {
+                              int splits_pp, int splits_tg, ChatDialect d) {
     if (t != AdmissionTier::Runs) return {};
-    char buf[512];
-    std::snprintf(buf, sizeof(buf),
-                  "admission: tier runs (no promise): %d downgrade key(s), %llu placement(s) on the CPU-side path, "
-                  "graph splits %d prompt / %d token; renderer material and token mode off; the known dialect is kept "
-                  "for a table-named model and the neutral one otherwise, which parses no tool calls unless the "
-                  "template carries the Qwen form; --tool-grammar refused; a chat route without a template answers 400",
-                  downgrade_keys, static_cast<unsigned long long>(downgrade_occurrences), splits_pp, splits_tg);
-    return std::string(buf);
+    // The line reads the decision above rather than repeating it, so it cannot claim a thing
+    // the load did not do. A unit that builds keeps today's text byte for byte.
+    const std::string material =
+        runs_builds_renderer(t, d)
+            ? "renderer material is built for the dialect's call framing, so token mode is ready"
+            : "renderer material and token mode off; the known dialect is kept "
+              "for a table-named model and the neutral one otherwise, which parses no tool calls unless the "
+              "template carries the Qwen form";
+    return "admission: tier runs (no promise): " + std::to_string(downgrade_keys) + " downgrade key(s), " +
+           std::to_string(downgrade_occurrences) + " placement(s) on the CPU-side path, graph splits " +
+           std::to_string(splits_pp) + " prompt / " + std::to_string(splits_tg) + " token; " + material +
+           "; --tool-grammar refused; a chat route without a template answers 400";
 }
 
 }  // namespace lgc

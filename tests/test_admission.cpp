@@ -163,9 +163,22 @@ TEST(runs_the_neutral_dialect_becomes_qwen_only_from_the_template) {
 }
 
 TEST(runs_builds_no_renderer_material_and_no_token_mode) {
-    CHECK(!runs_builds_renderer(AdmissionTier::Runs));
-    CHECK(runs_builds_renderer(AdmissionTier::Verified));    // red: a "runs" build would advertise Qwen parser rows
-    CHECK(runs_builds_renderer(AdmissionTier::Optimized));
+    // The tier's answer, for a dialect the template does not name: no material, no token mode.
+    CHECK(!runs_builds_renderer(AdmissionTier::Runs, ChatDialect(ChatDialect::Neutral)));
+    CHECK(runs_builds_renderer(AdmissionTier::Verified, ChatDialect(ChatDialect::Neutral)));    // red: a "runs" build would advertise Qwen parser rows
+    CHECK(runs_builds_renderer(AdmissionTier::Optimized, ChatDialect(ChatDialect::Neutral)));
+    // The exception is the DIALECT's, not the model name's: a runs unit that speaks Harmony
+    // builds the material of the framing its template carries. One line, core/admission.cpp.
+    CHECK(runs_builds_renderer(AdmissionTier::Runs, ChatDialect(ChatDialect::Harmony)));        // red before the exception
+    // Every other dialect keeps the tier's answer (a Qwen runs unit builds nothing today, and
+    // Extended/Gemma4/Inkling are refused their parser rows by the branch after this one).
+    CHECK(!runs_builds_renderer(AdmissionTier::Runs, ChatDialect(ChatDialect::Qwen)));
+    CHECK(!runs_builds_renderer(AdmissionTier::Runs, ChatDialect(ChatDialect::Extended)));
+    CHECK(!runs_builds_renderer(AdmissionTier::Runs, ChatDialect(ChatDialect::Gemma4)));
+    CHECK(!runs_builds_renderer(AdmissionTier::Runs, ChatDialect(ChatDialect::Inkling)));
+    // Above the tier the dialect does not decide anything: every dialect builds.
+    CHECK(runs_builds_renderer(AdmissionTier::Verified, ChatDialect(ChatDialect::Harmony)));
+    CHECK(runs_builds_renderer(AdmissionTier::Optimized, ChatDialect(ChatDialect::Neutral)));
 }
 
 TEST(runs_parses_no_tool_calls_and_refuses_the_grammar) {
@@ -186,13 +199,19 @@ TEST(runs_a_chat_route_without_a_template_names_completions) {
 }
 
 TEST(runs_the_start_warning_counts_the_downgrades_and_splits) {
-    const std::string w = runs_start_warning(AdmissionTier::Runs, 3, 17, 4, 2);
+    const std::string w = runs_start_warning(AdmissionTier::Runs, 3, 17, 4, 2, ChatDialect(ChatDialect::Neutral));
     CHECK(w.find("3 downgrade key") != std::string::npos);
     CHECK(w.find("17 placement") != std::string::npos);
     CHECK(w.find("4 prompt / 2 token") != std::string::npos);
     CHECK(w.find("token mode off") != std::string::npos);
     CHECK(w.find("--tool-grammar refused") != std::string::npos);
-    CHECK(runs_start_warning(AdmissionTier::Verified, 0, 0, 0, 0).empty());   // red: a promise tier warns nothing
+    // The served line's bytes are the contract: the neutral unit's warning is what it was
+    // before the dialect entered the decision, unchanged.
+    CHECK(w == "admission: tier runs (no promise): 3 downgrade key(s), 17 placement(s) on the CPU-side path, "
+               "graph splits 4 prompt / 2 token; renderer material and token mode off; the known dialect is kept "
+               "for a table-named model and the neutral one otherwise, which parses no tool calls unless the "
+               "template carries the Qwen form; --tool-grammar refused; a chat route without a template answers 400");
+    CHECK(runs_start_warning(AdmissionTier::Verified, 0, 0, 0, 0, ChatDialect(ChatDialect::Neutral)).empty());   // red: a promise tier warns nothing
 }
 
 TEST(checkpoints_the_flag_is_refused_where_nothing_can_be_snapshotted) {

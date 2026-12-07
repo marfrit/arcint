@@ -1,9 +1,12 @@
+#include "api/handlers.h"
+#include "config.h"
 #include "core/admission.h"
 #include "core/chat.h"
 #include "core/dialect.h"
 #include "core/markers.h"
 #include "core/reasoning.h"
 #include "core/toolcall.h"
+#include "exec/backend.h"
 #include "harness.h"
 
 #include <string>
@@ -113,8 +116,9 @@ TEST(harmony_probe_leaves_the_other_templates_alone) {
 
 TEST(harmony_arch_gpt_oss_is_the_harmony_dialect_at_runs) {
     // The architecture alone names it, whatever the geometry says: there is no
-    // measured row in the table. D3: identity and dialect, the tier is not
-    // upgraded (token mode and --tool-grammar stay off on a "runs" unit).
+    // measured row in the table. D3: identity and dialect; the tier is not
+    // raised and --tool-grammar stays refused on a "runs" unit. The renderer
+    // material is the dialect's question, not the tier's (core/admission.cpp).
     for (const ModelGeometry& g : {ModelGeometry{}, ModelGeometry{1, 1, 1, 1, 1, 1}}) {
         const Admission d = admit_model("gpt-oss", g, false);
         CHECK(d.model == AdmittedModel::GptOss);
@@ -122,7 +126,9 @@ TEST(harmony_arch_gpt_oss_is_the_harmony_dialect_at_runs) {
         CHECK(dialect_of(d.model) == ChatDialect::Harmony);
     }
     CHECK(std::string(admission_tier_name(AdmissionTier::Runs)) == "runs");
-    CHECK(!runs_builds_renderer(AdmissionTier::Runs));   // token mode off, no renderer material
+    const Admission oss = admit_model("gpt-oss", ModelGeometry{}, false);
+    CHECK(runs_builds_renderer(oss.tier, dialect_of(oss.model)));   // the material describes its framing
+    CHECK(!runs_builds_renderer(AdmissionTier::Runs, ChatDialect(ChatDialect::Neutral)));   // token mode off there
     CHECK(!runs_may_use_tool_grammar(AdmissionTier::Runs));
 
     // An unmeasured size of another family and an unknown architecture stay as
@@ -751,4 +757,178 @@ TEST(harmony_artifact_call_marker_is_held_in_the_stream) {
                              hchan(markers::kHarmonyChannelFinal);
     CHECK_EQ(tool_call_hold_point(turn, 0, ChatDialect::Harmony, op),
              turn.find(markers::kHarmonyStart));
+}
+
+// --- The "runs" tier's answer for a unit that speaks Harmony -------------------------------
+//
+// The decision (operator 07.12.2026): the "runs" tier builds no renderer material because a
+// unit it cannot name parses no tool calls. That reason is the dialect's, not the tier's: the
+// routes key the call parse on the dialect (api/handlers.cpp), so a "runs" unit whose served
+// template frames calls in a form the parser reads is parsed on every tier already, and its
+// material describes bytes the unit really writes. The exception is keyed on the dialect and
+// never on a model name; the tests below are the whole contract, in one place. Everything else
+// the tier refuses stays: --tool-grammar refused, no tier raised, the neutral unit's answer.
+
+namespace {
+
+// A stub backend carrying what the load's admission decision puts in ModelStatus: the dialect
+// the served template's probe answered and the tier's name. No device, no vocabulary.
+class DialectUnit final : public Backend {
+public:
+    DialectUnit(ChatDialect d, std::vector<std::pair<std::string, int>> script)
+        : script_(std::move(script)) {
+        status_.id             = "stub";
+        status_.served_id      = "stub";
+        status_.n_ctx_train    = kStubNCtxTrain;
+        status_.loaded         = true;
+        status_.stub           = true;
+        status_.n_ctx          = 4096;
+        status_.admission_tier = "runs";
+        status_.dialect        = d;
+    }
+    const ModelStatus& status() const override { return status_; }
+    Tokenizer&         tokenizer() override { return tok_; }
+    std::string        render_chat(const ChatRequest&) const override { return "prompt"; }
+    FinishReason       generate(const GenerationInput&, int, const TokenCallback& on_piece,
+                                GenerationStats& stats) override {
+        for (const auto& [piece, id] : script_) {
+            ++stats.completion_tokens;
+            if (on_piece(piece, id) != Control::Continue) return FinishReason::Stop;
+        }
+        return FinishReason::Stop;
+    }
+
+private:
+    struct Tok final : public Tokenizer {
+        std::vector<int> encode(std::string_view) override { return {}; }
+        std::string      decode(const std::vector<int>&) override { return {}; }
+        std::string      decode_one(int) override { return {}; }
+        int              eos_id() const override { return 0; }
+    } tok_;
+    std::vector<std::pair<std::string, int>> script_;
+    ModelStatus                              status_;
+};
+
+json runs_unit_request() {
+    return json{{"model", "stub"},
+                {"messages", json::array({{{"role", "user"}, {"content", "weather in Berlin?"}}})},
+                {"tools", json::array({json{{"type", "function"},
+                                            {"function", json{{"name", "get_weather"},
+                                                              {"parameters", json{{"type", "object"},
+                                                                                  {"properties",
+                                                                                   json{{"city", json{{"type", "string"}}}}}}}}}}})},
+                {"max_tokens", 64}};
+}
+
+// The turn the artifact's own template writes (the cell above takes its bytes out of the GGUF):
+// the analysis block the prompt opened, then the call in the header order, closed on the call
+// marker. Split into the pieces a stream delivers: the block, then the call.
+std::vector<std::pair<std::string, int>> artifact_call_turn() {
+    return {{hchan(markers::kHarmonyChannelAnalysis) + hbox() + "We need to call function." + hend(), -1},
+            {hstart() + hto("get_weather") + hchan(markers::kHarmonyChannelCommentary) + " json" + hbox() +
+                 "{\"city\": \"Berlin\"}" + std::string(markers::kHarmonyCall),
+             -1}};
+}
+
+std::string turn_text(const std::vector<std::pair<std::string, int>>& t) {
+    std::string s;
+    for (const auto& [piece, id] : t) s += piece;
+    return s;
+}
+
+// the served answer of a "runs" unit of dialect `d` for that turn
+json runs_unit_answer(ChatDialect d) {
+    DialectUnit   backend(d, artifact_call_turn());
+    Config        cfg;
+    cfg.stub    = true;
+    api::SlotPool slots(1);
+    api::Context  ctx{&cfg, &backend, &slots};
+    api::PreparedChat prep;
+    CHECK(!api::prepare_chat(ctx, runs_unit_request(), prep).has_value());
+    const api::HttpResult r = api::run_chat(ctx, prep, 0);
+    CHECK_EQ(r.status, 200);
+    return r.body["choices"][0]["message"];
+}
+
+}  // namespace
+
+TEST(runs_a_harmony_unit_builds_the_material_of_its_template) {
+    // The decision, keyed on the dialect: the Harmony unit builds, the neutral one it would
+    // otherwise fall back to does not, and every other dialect keeps today's answer.
+    CHECK(runs_builds_renderer(AdmissionTier::Runs, ChatDialect(ChatDialect::Harmony)));
+    CHECK(!runs_builds_renderer(AdmissionTier::Runs, ChatDialect(ChatDialect::Neutral)));
+    for (ChatDialect d : {ChatDialect::Qwen, ChatDialect::Extended, ChatDialect::Gemma4,
+                          ChatDialect::Inkling}) {
+        if (d.harmony()) continue;
+        CHECK(!runs_builds_renderer(AdmissionTier::Runs, d));
+    }
+    // The key is the dialect, so what brings a unit to it is the template's probe, not the
+    // table's row: an architecture the table does not name, whose template is Harmony's, builds.
+    CHECK(runs_builds_renderer(
+        AdmissionTier::Runs,
+        dialect_from_template(harmony_template(markers::kHarmonyChannelFinal), ChatDialect(ChatDialect::Neutral))));
+    // A promise tier's answer never reads the dialect.
+    for (ChatDialect d : {ChatDialect::Neutral, ChatDialect::Qwen, ChatDialect::Harmony}) {
+        CHECK(runs_builds_renderer(AdmissionTier::Verified, d));
+        CHECK(runs_builds_renderer(AdmissionTier::Optimized, d));
+    }
+    // gpt-oss's own row: the architecture names the dialect, the dialect answers the material,
+    // the tier is not raised and the grammar stays refused.
+    const Admission g = admit_model("gpt-oss", ModelGeometry{}, false);
+    CHECK(g.tier == AdmissionTier::Runs);
+    CHECK(runs_builds_renderer(g.tier, dialect_of(g.model)));
+    CHECK(!runs_may_use_tool_grammar(g.tier));
+}
+
+TEST(runs_start_warning_of_a_harmony_unit_says_what_the_unit_does) {
+    // The line the load prints reads the same decision, so it cannot claim a thing the load
+    // did not do. The neutral unit's line is today's, byte for byte.
+    const std::string neutral = runs_start_warning(AdmissionTier::Runs, 3, 17, 4, 2, ChatDialect(ChatDialect::Neutral));
+    CHECK(neutral.find("3 downgrade key") != std::string::npos);
+    CHECK(neutral.find("17 placement") != std::string::npos);
+    CHECK(neutral.find("4 prompt / 2 token") != std::string::npos);
+    CHECK(neutral.find("token mode off") != std::string::npos);
+    CHECK(neutral.find("--tool-grammar refused") != std::string::npos);
+    // The Harmony unit: the material is built, so the line must not say it is off. The rest of
+    // the tier's refusals are still in it.
+    const std::string harmony = runs_start_warning(AdmissionTier::Runs, 3, 17, 4, 2, ChatDialect(ChatDialect::Harmony));
+    CHECK(harmony.find("token mode off") == std::string::npos);
+    CHECK(harmony.find("material") != std::string::npos);
+    CHECK(harmony.find("--tool-grammar refused") != std::string::npos);
+    CHECK(harmony.find("tier runs (no promise)") != std::string::npos);
+    CHECK(runs_start_warning(AdmissionTier::Verified, 0, 0, 0, 0, ChatDialect(ChatDialect::Harmony)).empty());
+}
+
+TEST(runs_harmony_unit_answers_the_artifact_bytes_with_parsed_tool_calls) {
+    // The route, not only the parser: a "runs" unit whose dialect is Harmony answers the
+    // artifact's call turn with the call in `tool_calls`, the arguments parsed, the analysis
+    // block in `reasoning_content`, and no framing byte in `content`.
+    const json msg = runs_unit_answer(ChatDialect(ChatDialect::Harmony));
+    CHECK(msg.contains("tool_calls"));
+    if (!msg.contains("tool_calls")) return;
+    CHECK_EQ(msg["tool_calls"].size(), static_cast<size_t>(1));
+    if (msg["tool_calls"].size() != 1) return;
+    CHECK_EQ(msg["tool_calls"][0]["function"]["name"].get<std::string>(), std::string("get_weather"));
+    CHECK_EQ(msg["tool_calls"][0]["function"]["arguments"].get<std::string>(),
+             std::string("{\"city\":\"Berlin\"}"));
+    CHECK(msg.contains("content"));
+    // The analysis block the prompt opened comes back as reasoning, not as content.
+    CHECK(msg.contains("reasoning_content"));
+    if (msg.contains("reasoning_content"))
+        CHECK_EQ(msg["reasoning_content"].get<std::string>(), std::string("We need to call function."));
+    // The call is the whole turn: what is left to say as content is nothing, and the handler
+    // answers an empty content as null when the turn carries calls. No framing byte survives.
+    CHECK(msg["content"].is_null() || msg["content"].is_string());
+    const std::string content = msg["content"].is_string() ? msg["content"].get<std::string>() : std::string();
+    CHECK(content.empty());
+    check_no_framing_in(content);
+}
+
+TEST(runs_neutral_unit_answer_is_unchanged) {
+    // The regression cell: the same bytes on a "runs" unit of the neutral dialect are still the
+    // raw answer, no call parsed, nothing eaten. This is the shipped behaviour the goldens hold.
+    const json msg = runs_unit_answer(ChatDialect(ChatDialect::Neutral));
+    CHECK(!msg.contains("tool_calls"));
+    CHECK_EQ(msg["content"].get<std::string>(), turn_text(artifact_call_turn()));
+    CHECK(!msg.contains("reasoning_content"));
 }
