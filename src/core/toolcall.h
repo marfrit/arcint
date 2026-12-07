@@ -23,6 +23,8 @@
 //   </function>
 //   </tool_call>
 //
+//   to=functions.NAME[ <|constrain|>json]<|message|>{"a": 1}<|end|>   (Harmony)
+//
 // Callers must not invoke the parser at all when the request declared no
 // tools: a parser that eats tags on tool-less requests makes the content
 // silently vanish, which the fleet's proxy learned the expensive way.
@@ -62,13 +64,14 @@ struct ToolCallParse {
     bool truncated = false;
 
     // Why a block was returned as raw content, for the log line
-    // (tool_call_reject_message). Set by the Inkling parser, whose `truncated`
-    // covers five different rejects of a block that may well be terminated:
-    // no `{` after the call marker, an object that never closes (unbalanced
-    // braces or an unclosed string), a JSON parse error (its message), a name /
-    // args mismatch, no block closer right after the object. `reject_offset`
-    // is the byte of the failure counted from the block's header. Empty / npos
-    // for the other dialects, whose only reject is a missing closer.
+    // (tool_call_reject_message). Set by the Inkling and Harmony parsers, whose
+    // `truncated` covers several different rejects of a block that may well be
+    // terminated: no `{` after the call marker, an object that never closes
+    // (unbalanced braces or an unclosed string), a JSON parse error (its
+    // message), a name / args mismatch or a name no schema declares, no block
+    // closer right after the object. `reject_offset` is the byte of the failure
+    // counted from the block's header. Empty / npos for the other dialects,
+    // whose only reject is a missing closer.
     std::string reject_reason;
     size_t      reject_offset = std::string::npos;
 };
@@ -127,6 +130,9 @@ void number_calls(std::vector<ToolCall>& calls, size_t base);
 
 // The marker that starts / ends a call in this dialect: the streaming callers
 // hold the text back from the opener on, and need it spelled once, from here.
+// Harmony's call has no opener token of its own: both of its orders carry the
+// recipient, so the anchor is `to=functions.` (the channel on its own is a
+// visible message, not a call) and the closer is the block's `<|end|>`.
 std::string_view tool_call_open(ChatDialect dialect);
 std::string_view tool_call_close(ChatDialect dialect);
 

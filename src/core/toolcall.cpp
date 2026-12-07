@@ -658,6 +658,45 @@ ToolCallParse parse_gemma_tool_calls(std::string_view text, const ToolSchemas* s
 // `open` and `tool_choice`). The header name and the JSON name must agree; the
 // arguments are one JSON object, whose strings may contain the block closer.
 
+// The brace/string-balanced walk over one JSON object, shared by the parsers
+// whose body is an object (Inkling's `args`, Harmony's arguments): `text[start]`
+// is the opening brace. A string's braces and quotes are skipped, so a heredoc
+// value may contain the closer. `closed` says the object balanced before the end
+// of the text; `end` is the byte after the closing brace, or the byte the scan
+// stopped at (the end of the text) when it did not; `open_string` says a string
+// was still unterminated there, which is a different line in the log.
+struct ObjectWalk {
+    size_t end        = 0;
+    bool   closed     = false;
+    bool   open_string = false;
+};
+
+ObjectWalk walk_json_object(std::string_view text, size_t start) {
+    ObjectWalk w;
+    int  depth = 0;
+    bool in_str = false, escaped = false;
+    size_t i = start;
+    for (; i < text.size(); ++i) {
+        const char c = text[i];
+        if (in_str) {
+            if (escaped) escaped = false;
+            else if (c == '\\') escaped = true;
+            else if (c == '"') in_str = false;
+            continue;
+        }
+        if (c == '"') in_str = true;
+        else if (c == '{') ++depth;
+        else if (c == '}' && --depth == 0) {
+            w.end    = i + 1;   // past the closing brace
+            w.closed = true;
+            return w;
+        }
+    }
+    w.end        = i;
+    w.open_string = in_str;
+    return w;
+}
+
 // A JSON exception's text as one log line: nlohmann appends "; last read:
 // '<the token so far>'", which for a string is the model's text up to the
 // failure (a whole heredoc, newlines and all) and is cut here; any control
@@ -697,7 +736,6 @@ ToolCallParse parse_inkling_tool_calls(std::string_view text, ParseEnd end) {
         }
         const std::string name(text::trim(text.substr(name_start, tj - name_start)));
         const size_t json_start = tj + markers::kInkContentToolJson.size();
-        size_t       json_end   = json_start;
         if (json_start >= text.size() || text[json_start] != '{') {
             result.truncated = true;
             // The marker closed but no object byte arrived: the header's name
@@ -716,24 +754,9 @@ ToolCallParse parse_inkling_tool_calls(std::string_view text, ParseEnd end) {
             result.content.append(text.substr(cursor));
             break;
         }
-        int  depth = 0;
-        bool in_str = false, escaped = false;
-        for (; json_end < text.size(); ++json_end) {
-            const char c = text[json_end];
-            if (in_str) {
-                if (escaped) escaped = false;
-                else if (c == '\\') escaped = true;
-                else if (c == '"') in_str = false;
-                continue;
-            }
-            if (c == '"') in_str = true;
-            else if (c == '{') ++depth;
-            else if (c == '}' && --depth == 0) {
-                ++json_end;   // past the closing brace
-                break;
-            }
-        }
-        if (depth != 0 || in_str) {
+        const ObjectWalk walk = walk_json_object(text, json_start);
+        const size_t     json_end = walk.end;
+        if (!walk.closed) {
             result.truncated = true;
             // The object itself reached the cut (unbalanced braces or an open
             // string): the call marker and the header's name are complete,
@@ -783,8 +806,9 @@ ToolCallParse parse_inkling_tool_calls(std::string_view text, ParseEnd end) {
                 result.calls.push_back(std::move(call));
                 break;
             }
-            result.reject_reason = in_str ? "the object never closes: a string is still open at the end of the text"
-                                          : "the object never closes: unbalanced braces";
+            result.reject_reason = walk.open_string
+                                      ? "the object never closes: a string is still open at the end of the text"
+                                      : "the object never closes: unbalanced braces";
             result.reject_offset = json_end - h;
             result.content.append(text.substr(cursor));
             break;
@@ -866,16 +890,320 @@ ToolCallParse parse_inkling_tool_calls(std::string_view text, ParseEnd end) {
     return result;
 }
 
+// --- HARMONY TOOL CALLS (gpt-oss) -------------------------------------------
+//
+// The channel form, which is what the model writes:
+//   <|start|>assistant<|channel|>commentary to=functions.get_weather
+//       <|constrain|>json<|message|>{"city":"Berlin"}<|end|>
+// and the header form, the same block with the recipient moved in front of the
+// channel and the channel name behind the header:
+//   <|start|>assistant to=functions.lookup<|channel|>analysis<|message|>{"q":"x"}<|end|>
+// Both orderings are real: llama.cpp's parser at the pin takes either
+// (common/parsers/gpt-oss.cpp:117 and :121). The recipient is what makes a block
+// a call: a `<|channel|>` block with no recipient is visible commentary and a
+// `<|constrain|>` on a `final` channel is a reply format, so neither is a call.
+// The name is not in a tag - it is the tail of the recipient - and the body
+// between `<|message|>` and the closer is the arguments object.
+
+// The recipient keyword, cut out of the marker table's prefix so that this file
+// spells no marker (tests/test_markers.cpp reads tests/ and src/ alike).
+constexpr std::string_view kHmRecipientKw = markers::kHarmonyFunctions.substr(0, 3);
+
+bool hm_space(char c) { return c == ' ' || c == '\n' || c == '\t' || c == '\r'; }
+
+// The characters upstream's grammar spells [A-Za-z0-9_-], plus '.' because a
+// recipient is dotted (`functions.search.api`).
+bool hm_word_char(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+           c == '_' || c == '-' || c == '.';
+}
+
+// The byte after `m` when it starts at `pos`, npos when it does not.
+size_t hm_here(std::string_view text, size_t pos, std::string_view m) {
+    return pos <= text.size() && text.size() - pos >= m.size() && text.compare(pos, m.size(), m) == 0
+               ? pos + m.size()
+               : std::string_view::npos;
+}
+
+size_t hm_skip_ws(std::string_view text, size_t pos) {
+    while (pos < text.size() && hm_space(text[pos])) ++pos;
+    return pos;
+}
+
+void hm_skip_word(std::string_view text, size_t& pos) {
+    while (pos < text.size() && hm_word_char(text[pos])) ++pos;
+}
+
+// The byte after a recipient part - ` to=` and the name - when one begins at or
+// after `pos`. A recipient is framing whether it names a tool or the return
+// address upstream's stray-channel rule carries (` to=assistant`,
+// gpt-oss.cpp:76), so this accepts both: only the functions prefix reaches the
+// call path, and the rest must not stay in visible content either.
+size_t hm_recipient_at(std::string_view text, size_t pos) {
+    const size_t i = hm_skip_ws(text, pos);
+    size_t       j = hm_here(text, i, kHmRecipientKw);
+    if (j == std::string_view::npos) return std::string_view::npos;
+    hm_skip_word(text, j);   // the dotted name after the ` to=`
+    return j;
+}
+
+// Walk back over a block's lead: whitespace, a word, then `<|channel|>` or
+// `<|start|>`, at most twice - a header is `[<|start|>]<role>[<|channel|>]<name>`
+// and the recipient sits behind one of the two orderings. It stops at the first
+// byte that cannot belong to such a lead, which for a real header is the byte
+// after the previous block's closer. Used only to widen what is held from the
+// client: stripping is not required to complete, so a lead that reaches too far
+// costs one safe byte while a lead that stops short leaks a marker.
+size_t hm_lead_back(std::string_view text, size_t from, size_t at) {
+    size_t pos = at;
+    for (int round = 0; round < 2 && pos > from; ++round) {
+        size_t q = pos;
+        while (q > from && hm_space(text[q - 1])) --q;
+        const size_t word_end = q;
+        while (q > from && hm_word_char(text[q - 1])) --q;
+        if (q == word_end) break;   // no word before the recipient: not this block's lead
+        const size_t chan = q >= markers::kHarmonyChannel.size() ? q - markers::kHarmonyChannel.size() : 0;
+        if (chan >= from && hm_here(text, chan, markers::kHarmonyChannel) == q) { pos = chan; continue; }
+        const size_t start = q >= markers::kHarmonyStart.size() ? q - markers::kHarmonyStart.size() : 0;
+        if (start >= from && hm_here(text, start, markers::kHarmonyStart) == q) { pos = start; continue; }
+        break;
+    }
+    return pos;
+}
+
+// Drop one block's framing - `<|start|>`, `<|channel|>`, `<|constrain|>` and the
+// word after each, a recipient, `<|message|>`, `<|end|>` - and keep the text
+// between them. Bytes this does not recognise stay as they are, which is the
+// right failure: visible text nobody asked to hide.
+std::string hm_strip(std::string_view seg) {
+    std::string out;
+    size_t      i = 0;
+    while (i < seg.size()) {
+        // The space upstream's grammar puts in front of a reply type belongs to
+        // it (`optional(space + optional("<|constrain|>") + type)`), so it goes
+        // with the marker and not into the text.
+        if (hm_space(seg[i])) {
+            size_t k = hm_skip_ws(seg, i);
+            k = hm_here(seg, k, markers::kHarmonyConstrain);
+            if (k != std::string_view::npos) { hm_skip_word(seg, k); i = k; continue; }
+        }
+        size_t j = hm_here(seg, i, markers::kHarmonyStart);
+        if (j != std::string_view::npos) {
+            hm_skip_word(seg, j);                     // the role, when present
+            const size_t r = hm_recipient_at(seg, j);  // and its recipient
+            i = r != std::string_view::npos ? r : j;
+            continue;
+        }
+        j = hm_here(seg, i, markers::kHarmonyChannel);
+        if (j != std::string_view::npos) {
+            hm_skip_word(seg, j);                     // the channel name
+            const size_t r = hm_recipient_at(seg, j);
+            i = r != std::string_view::npos ? r : j;
+            continue;
+        }
+        j = hm_here(seg, i, markers::kHarmonyConstrain);
+        if (j != std::string_view::npos) { hm_skip_word(seg, j); i = j; continue; }   // the reply type
+        j = hm_here(seg, i, markers::kHarmonyMessage);
+        if (j != std::string_view::npos) { i = j; continue; }
+        j = hm_here(seg, i, markers::kHarmonyEnd);
+        if (j != std::string_view::npos) { i = j; continue; }   // the closer is framing, never text
+        out += seg[i];
+        ++i;
+    }
+    return out;
+}
+
+ToolCallParse parse_harmony_tool_calls(std::string_view text, const ToolSchemas* schemas, ParseEnd end) {
+    ToolCallParse result;
+    size_t        cursor = 0;
+    while (cursor < text.size()) {
+        const size_t at = text.find(markers::kHarmonyFunctions, cursor);
+        if (at == std::string_view::npos) {
+            result.content += hm_strip(text.substr(cursor));
+            break;
+        }
+        // The block this recipient belongs to, walked back over its lead. What
+        // came before is content of its own, framing stripped.
+        const size_t block = hm_lead_back(text, cursor, at);
+        result.content += hm_strip(text.substr(cursor, block - cursor));
+
+        // `to=functions.<name>`: the name runs to the next whitespace or to the
+        // next marker, every one of which opens with '<'.
+        const size_t ns = at + markers::kHarmonyFunctions.size();
+        size_t       np = ns;
+        while (np < text.size() && !hm_space(text[np]) && text[np] != '<') ++np;
+        const std::string name(text.substr(ns, np - ns));
+        if (name.empty()) {
+            result.truncated     = true;
+            result.reject_reason = "the recipient names no function";
+            result.reject_offset = at - block;
+            result.content.append(text.substr(cursor));
+            break;
+        }
+        if (schemas && !schemas->count(name)) {
+            // The name comes from the channel, so nothing else here can bind it
+            // to a declared tool: a function the operator never offered is a
+            // reject, never a synthesized call - Inkling's rule for an
+            // unsolicited `namespace.name` is the precedent (:431-439).
+            result.truncated     = true;
+            result.reject_reason = "unknown function \"" + name + "\": not among the declared tools";
+            result.reject_offset = at - block;
+            result.content.append(text.substr(cursor));
+            break;
+        }
+
+        // The rest of the block's header: the channel (the header form carries
+        // it after the recipient), an optional `<|constrain|>` and its type, and
+        // the `<|message|>` that opens the body.
+        size_t p           = np;
+        bool   saw_message = false;
+        for (int guard = 0; guard < 8; ++guard) {
+            p = hm_skip_ws(text, p);
+            size_t q = hm_here(text, p, markers::kHarmonyChannel);
+            if (q != std::string_view::npos) { hm_skip_word(text, q); p = q; continue; }
+            q = hm_here(text, p, markers::kHarmonyStart);   // a header inside the block
+            if (q != std::string_view::npos) { hm_skip_word(text, q); p = q; continue; }
+            q = hm_here(text, p, markers::kHarmonyConstrain);
+            if (q != std::string_view::npos) { hm_skip_word(text, q); p = q; continue; }
+            q = hm_here(text, p, markers::kHarmonyMessage);
+            if (q != std::string_view::npos) { p = q; saw_message = true; break; }
+            q = hm_recipient_at(text, p);
+            if (q != std::string_view::npos) { p = q; continue; }
+            break;
+        }
+        p = hm_skip_ws(text, p);
+        // A body no `<|message|>` opens, or one that opens with no '{', is not a
+        // call this parser can bound; its bytes stay visible for whoever reads
+        // the turn.
+        if (!saw_message || p >= text.size() || text[p] != '{') {
+            result.truncated     = true;
+            result.reject_reason = saw_message ? "the call body opens with no '{'"
+                                               : "the call channel carries no message marker";
+            result.reject_offset = p - block;
+            result.content.append(text.substr(cursor));
+            break;
+        }
+
+        const ObjectWalk walk = walk_json_object(text, p);
+        if (!walk.closed) {
+            result.truncated = true;
+            // --tool-call-cut item (DESIGN-190): the turn stopped in the middle
+            // of the arguments object. The block's framing is consumed and the
+            // call is emitted incomplete, its arguments the bytes the model had
+            // generated - the object as it stands, trailing whitespace and a
+            // codepoint the cut split dropped. This body is the arguments
+            // object itself, so there is no `args` member to read out of it, as
+            // there is in Inkling's pair; the raw prefix is the value.
+            if (end != ParseEnd::text) {
+                ToolCall call;
+                call.id         = log::format("call_%zu", result.calls.size());
+                call.name       = name;
+                call.arguments  = std::string(rtrim_partial_codepoint(
+                    rtrim_ws(text.substr(p, walk.end - p))));
+                call.incomplete = true;
+                result.calls.push_back(std::move(call));
+                break;
+            }
+            // A turn cut at length arrives here with the object half written.
+            // The calls already whole stay emitted; this block's text stays
+            // verbatim in the content, which is the tail the caller sees.
+            result.truncated     = true;
+            result.reject_reason = walk.open_string
+                                       ? "the arguments object never closes: a string is still open at the end of the turn"
+                                       : "the arguments object never closes: unbalanced braces at the end of the turn";
+            result.reject_offset = walk.end - block;
+            result.content.append(text.substr(cursor));
+            break;
+        }
+        json parsed;
+        try {
+            parsed = json::parse(text.substr(p, walk.end - p));
+        } catch (const json::parse_error& e) {
+            result.truncated     = true;
+            result.reject_reason = "JSON parse error: " + one_line_json_error(e.what());
+            result.reject_offset = p - block + (e.byte > 0 ? e.byte - 1 : 0);
+            result.content.append(text.substr(cursor));
+            break;
+        } catch (const json::exception& e) {
+            result.truncated     = true;
+            result.reject_reason = "JSON parse error: " + one_line_json_error(e.what());
+            result.reject_offset = p - block;
+            result.content.append(text.substr(cursor));
+            break;
+        }
+        if (!parsed.is_object()) {
+            result.truncated     = true;
+            result.reject_reason = "the arguments are not a JSON object";
+            result.reject_offset = p - block;
+            result.content.append(text.substr(cursor));
+            break;
+        }
+        size_t after      = hm_skip_ws(text, walk.end);
+        bool   no_closer  = false;
+        if (const size_t closed = hm_here(text, after, markers::kHarmonyEnd); closed != std::string_view::npos) {
+            after = closed;   // the closer ends the block; the turn may hold the next
+        } else if (after < text.size()) {
+            // A non-empty prefix of the block's closer at the end of the turn is
+            // the block's own cut markup, not the model's data: in item mode the
+            // finished object is the call, incomplete, its arguments exactly as
+            // parsed. Text mode keeps today's reject.
+            const std::string_view rest = text.substr(after);
+            const bool closer_start = !rest.empty() && rest.size() < markers::kHarmonyEnd.size() &&
+                                      markers::kHarmonyEnd.substr(0, rest.size()) == rest;
+            if (end != ParseEnd::text && closer_start) {
+                result.truncated = true;
+                ToolCall call;
+                call.id         = log::format("call_%zu", result.calls.size());
+                call.name       = name;
+                call.arguments  = parsed.dump();
+                call.incomplete = true;
+                result.calls.push_back(std::move(call));
+                break;
+            }
+            result.truncated     = true;
+            result.reject_reason = "no " + std::string(markers::kHarmonyEnd) + " after the arguments object";
+            result.reject_offset = after - block;
+            result.content.append(text.substr(cursor));
+            break;
+        } else {
+            no_closer = true;   // the turn ended on the whole object
+        }
+        // else: the turn ended on the whole object, with no closer in it. The
+        // call is real and is emitted - losing a call the model finished is the
+        // worse failure for an agent - and there is no framing
+        // after it that could reach a client as text. In item mode the cut says
+        // the block never closed, so the call is the last one and incomplete.
+        if (end != ParseEnd::text && no_closer) result.truncated = true;
+
+        ToolCall call;
+        call.id        = log::format("call_%zu", result.calls.size());
+        call.name      = name;
+        call.arguments = parsed.dump();   // the block body is the arguments
+        call.incomplete = end != ParseEnd::text && no_closer;
+        result.calls.push_back(std::move(call));
+        cursor = after;
+    }
+    return result;
+}
+
 }  // namespace
 
 std::string_view tool_call_open(ChatDialect dialect) {
     if (dialect.neutral()) return {};
     if (dialect.inkling()) return markers::kInkMessageModel;
+    // A Harmony call block is named by its recipient, and both orderings carry
+    // it: `<|channel|>commentary to=functions.f` and `<|start|>assistant
+    // to=functions.f<|channel|>commentary`. The channel alone is not a call - a
+    // recipient-less `commentary` is a visible message - so the earliest text
+    // that says "this is a call" is the recipient prefix, and the hold-back
+    // never lets it or a part of it reach a client.
+    if (dialect.harmony()) return markers::kHarmonyFunctions;
     return dialect.gemma4() ? markers::kGemmaToolOpen : kOpen;
 }
 std::string_view tool_call_close(ChatDialect dialect) {
     if (dialect.neutral()) return {};
     if (dialect.inkling()) return markers::kInkEndMessage;
+    if (dialect.harmony()) return markers::kHarmonyEnd;   // every block, call or not
     return dialect.gemma4() ? markers::kGemmaToolClose : kClose;
 }
 
@@ -977,6 +1305,7 @@ ToolCallParse parse_tool_calls(std::string_view text, ChatDialect dialect, const
         return plain;
     }
     if (dialect.inkling()) return parse_inkling_tool_calls(text, end);
+    if (dialect.harmony()) return parse_harmony_tool_calls(text, schemas, end);
     return dialect.gemma4() ? parse_gemma_tool_calls(text, schemas, end)
                             : parse_qwen_tool_calls(text, schemas, end);
 }

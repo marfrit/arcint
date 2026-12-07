@@ -336,3 +336,294 @@ TEST(harmony_streaming_one_byte_at_a_time_matches_the_whole_text) {
     CHECK_EQ(s.reasoning, std::string("Think first."));
     CHECK_EQ(s.content, std::string("Berlin, 21 degrees."));
 }
+#include "util/text.h"
+#include <nlohmann/json.hpp>
+using nlohmann::json;
+
+
+// --- The call parser ---------------------------------------------------------
+//
+// The fixtures below are the issue's own bytes, assembled from the marker table:
+// a call block is `<|start|>assistant<|channel|>commentary to=functions.<name>
+// [<|constrain|><type>]<|message|><json>` in the channel order and the same block
+// with the recipient moved behind the role in the header order
+// (common/parsers/gpt-oss.cpp:117, :121). Both reach one ToolCall.
+namespace {
+
+std::string hstart(std::string_view role = "assistant") {
+    return std::string(markers::kHarmonyStart) + std::string(role);
+}
+std::string hchan(std::string_view channel) {
+    return std::string(markers::kHarmonyChannel) + std::string(channel);
+}
+std::string hto(std::string_view fn) {
+    return " " + std::string(markers::kHarmonyFunctions) + std::string(fn);
+}
+std::string htype(std::string_view type) {
+    return " " + std::string(markers::kHarmonyConstrain) + std::string(type);
+}
+std::string hbox() { return std::string(markers::kHarmonyMessage); }
+std::string hend() { return std::string(markers::kHarmonyEnd); }
+
+bool ends_with(const std::string& s, std::string_view tail) {
+    return s.size() >= tail.size() && s.compare(s.size() - tail.size(), tail.size(), tail) == 0;
+}
+
+// The turn the issue reports: an analysis block, closed, then the call on the
+// commentary channel. The call is the last thing the model wrote, so the turn is
+// cut where its arguments end: no closer follows the object.
+std::string issue_turn() {
+    return hchan(markers::kHarmonyChannelAnalysis) + hbox() + "We need to call function." + hend() +
+           hstart() + hchan("commentary") + hto("get_weather") + htype("json") + hbox() +
+           "{\"city\":\"Berlin\"}";
+}
+
+ToolSchemas weather_and_lookup() {
+    return {{"get_weather", {{"city", "string"}}}, {"lookup", {{"q", "string"}}}};
+}
+
+// Every marker this dialect's framing is made of.
+std::vector<std::string_view> all_markers() {
+    return {markers::kHarmonyStart, markers::kHarmonyChannel, markers::kHarmonyMessage,
+            markers::kHarmonyEnd, markers::kHarmonyConstrain, markers::kHarmonyFunctions};
+}
+
+void check_no_framing_in(const std::string& content) {
+    for (const std::string_view m : all_markers()) CHECK(content.find(m) == std::string::npos);
+}
+
+}  // namespace
+
+TEST(harmony_issue_bytes_are_one_call) {
+    const ToolSchemas schemas = weather_and_lookup();
+    const ToolCallParse p = parse_tool_calls(issue_turn(), ChatDialect::Harmony, &schemas);
+
+    CHECK(!p.truncated);
+    CHECK(p.reject_reason.empty());
+    CHECK_EQ(p.calls.size(), 1u);
+    if (p.calls.size() == 1) {
+        CHECK_EQ(p.calls[0].name, std::string("get_weather"));
+        CHECK_EQ(p.calls[0].id, std::string("call_0"));
+        CHECK_EQ(p.calls[0].arguments, std::string("{\"city\":\"Berlin\"}"));
+    }
+    // The analysis block is the split's, not this parser's: what is left of it
+    // here is its text, with none of the framing.
+    CHECK_EQ(p.content, std::string("We need to call function."));
+    check_no_framing_in(p.content);
+}
+
+TEST(harmony_two_calls_in_one_turn) {
+    // Several calls are several blocks, in order, each closed: the first in the
+    // channel order, the second in the header order.
+    std::string t = hstart() + hchan("commentary") + hto("get_weather") + htype("json") + hbox() +
+                    "{\"city\":\"Berlin\"}" + hend();
+    t += hstart() + hto("lookup") + hchan(markers::kHarmonyChannelAnalysis) + hbox() +
+         "{\"q\":\"tz\"}" + hend();
+    const ToolSchemas schemas = weather_and_lookup();
+    const ToolCallParse p = parse_tool_calls(t, ChatDialect::Harmony, &schemas);
+
+    CHECK(!p.truncated);
+    CHECK_EQ(p.calls.size(), 2u);
+    if (p.calls.size() == 2) {
+        CHECK_EQ(p.calls[0].name, std::string("get_weather"));
+        CHECK_EQ(p.calls[0].arguments, std::string("{\"city\":\"Berlin\"}"));
+        CHECK_EQ(p.calls[1].name, std::string("lookup"));
+        CHECK_EQ(p.calls[1].arguments, std::string("{\"q\":\"tz\"}"));
+        CHECK_EQ(p.calls[0].id, std::string("call_0"));
+        CHECK_EQ(p.calls[1].id, std::string("call_1"));
+    }
+    CHECK_EQ(p.content, std::string(""));
+}
+
+TEST(harmony_recipient_in_the_header_order_parses) {
+    // The order the model reaches for when the generation prompt already opened
+    // the header: recipient first, channel after it. A call on the analysis
+    // channel counts too - the recipient, not the channel, says "call" (D2).
+    const std::string t = hstart() + hto("lookup") + hchan(markers::kHarmonyChannelAnalysis) + hbox() +
+                          "{\"q\":\"Berlin\"}" + hend();
+    const ToolSchemas schemas = weather_and_lookup();
+    const auto        p = parse_tool_calls(t, ChatDialect::Harmony, &schemas);
+    CHECK_EQ(p.calls.size(), 1u);
+    CHECK_EQ(p.calls[0].name, std::string("lookup"));
+    CHECK(!p.truncated);
+    check_no_framing_in(p.content);
+    // Without the schema table the name is nobody's: the caller decides, and the
+    // declared set is what makes an unknown function a reject.
+    const auto open = parse_tool_calls(t, ChatDialect::Harmony, nullptr);
+    CHECK_EQ(open.calls.size(), 1u);
+    CHECK(!open.truncated);
+}
+
+TEST(harmony_recipient_without_a_name_is_rejected) {
+    const std::string t = hstart() + hchan("commentary") +
+                          std::string(markers::kHarmonyFunctions) + htype("json") + hbox() +
+                          "{\"a\":1}" + hend();
+    const ToolSchemas schemas = weather_and_lookup();
+    const auto        p = parse_tool_calls(t, ChatDialect::Harmony, &schemas);
+    CHECK(p.truncated);
+    CHECK_EQ(p.calls.size(), 0u);
+    CHECK(p.reject_reason.find("no function") != std::string::npos);
+}
+
+TEST(harmony_commentary_reply_is_content_not_a_call) {
+    // A recipient-less commentary is the model's visible message (upstream
+    // gpt-oss.cpp:86, the `preamble` rule) and its text stays content.
+    const std::string t = hstart() + hchan("commentary") + hbox() + "Let me check." + hend() +
+                          hstart() + hchan(markers::kHarmonyChannelFinal) + hbox() + "Done." + hend();
+    const ToolSchemas schemas = weather_and_lookup();
+    const auto        p = parse_tool_calls(t, ChatDialect::Harmony, &schemas);
+    CHECK_EQ(p.calls.size(), 0u);
+    CHECK(!p.truncated);
+    CHECK(p.content.find("Let me check.") != std::string::npos);
+    CHECK(p.content.find("Done.") != std::string::npos);
+    check_no_framing_in(p.content);
+}
+
+TEST(harmony_stray_commentary_carries_no_recipient_into_content) {
+    // What gpt-oss-20b writes before a real channel: `<|channel|>commentary`
+    // with a ` to=assistant` recipient (gpt-oss.cpp:76). It is framing, so it is
+    // skipped, and no part of it - not even the recipient - reaches the client.
+    // Upstream's own recipient word for it, cut from the table's prefix so this
+    // file spells no marker: the stray channel points at the assistant, not at a
+    // function, so nothing here is a call.
+    const std::string to = " " + std::string(markers::kHarmonyFunctions).substr(0, 3);
+    const std::string t = hchan("commentary") + to + "assistant" +
+                          hchan(markers::kHarmonyChannelFinal) + hbox() + "The answer is 42." + hend();
+    const ToolSchemas schemas = weather_and_lookup();
+    const auto        p = parse_tool_calls(t, ChatDialect::Harmony, &schemas);
+    CHECK_EQ(p.calls.size(), 0u);
+    CHECK(!p.truncated);
+    CHECK_EQ(p.content, std::string("The answer is 42."));
+}
+
+TEST(harmony_constrain_on_the_final_channel_is_no_call) {
+    // `<|constrain|><type>` says the reply's format. On the answer channel it
+    // rides a message, not a call: the object that follows is the answer.
+    const std::string t = hstart() + hchan(markers::kHarmonyChannelFinal) + htype("json") + hbox() +
+                          "{\"answer\":42}" + hend();
+    const ToolSchemas schemas = weather_and_lookup();
+    const auto        p = parse_tool_calls(t, ChatDialect::Harmony, &schemas);
+    CHECK_EQ(p.calls.size(), 0u);
+    CHECK(!p.truncated);
+    CHECK_EQ(p.content, std::string("{\"answer\":42}"));
+}
+
+TEST(harmony_unknown_function_is_a_reject) {
+    // The name comes from `to=`, so a function nobody declared cannot be bound
+    // to a schema: reject, never synthesize (the Inkling rule, toolcall.cpp
+    // :431-439). The calls already parsed stay emitted.
+    const std::string t = hstart() + hchan("commentary") + hto("get_weather") + hbox() +
+                          "{\"city\":\"Berlin\"}" + hend() +
+                          hstart() + hchan("commentary") + hto("get_forecast") + hbox() +
+                          "{\"city\":\"Berlin\"}" + hend();
+    const ToolSchemas schemas = weather_and_lookup();
+    const auto        p = parse_tool_calls(t, ChatDialect::Harmony, &schemas);
+    CHECK(p.truncated);
+    CHECK_EQ(p.calls.size(), 1u);   // the declared one, before the unknown
+    CHECK(p.reject_reason.find("get_forecast") != std::string::npos);
+    CHECK(p.reject_reason.find("unknown function") != std::string::npos);
+    CHECK(p.reject_offset != std::string::npos);
+    // The rejected block stays visible, framing and all, so the turn can be read.
+    CHECK(p.content.find(markers::kHarmonyFunctions) != std::string::npos);
+    const std::string line = tool_call_reject_message(p, ChatDialect::Harmony);
+    CHECK(line.find("get_forecast") != std::string::npos);
+    CHECK(line.find(std::string(markers::kHarmonyFunctions)) != std::string::npos);
+}
+
+TEST(harmony_turn_cut_mid_object_keeps_the_earlier_calls) {
+    // A turn stopped at length in the middle of the arguments: the whole call
+    // stays emitted, the half object stays in content, and the log names the
+    // shape of the failure.
+    const std::string t = hstart() + hchan("commentary") + hto("get_weather") + hbox() +
+                          "{\"city\":\"Berlin\"}" + hend() +
+                          hstart() + hchan("commentary") + hto("lookup") + hbox() +
+                          "{\"q\":\"Ber";
+    const ToolSchemas schemas = weather_and_lookup();
+    const auto        p = parse_tool_calls(t, ChatDialect::Harmony, &schemas);
+    CHECK_EQ(p.calls.size(), 1u);
+    CHECK_EQ(p.calls[0].name, std::string("get_weather"));
+    CHECK(p.truncated);
+    CHECK(!p.reject_reason.empty());
+    CHECK(p.content.find("{\"q\":\"Ber") != std::string::npos);
+    CHECK(p.content.find(markers::kHarmonyChannel) != std::string::npos);   // the verbatim tail
+}
+
+TEST(harmony_unclosed_object_at_the_end_of_the_turn_is_rejected) {
+    const std::string t = hstart() + hchan("commentary") + hto("get_weather") + htype("json") + hbox() +
+                          "{\"city\":\"Berlin";
+    const ToolSchemas schemas = weather_and_lookup();
+    const auto        p = parse_tool_calls(t, ChatDialect::Harmony, &schemas);
+    CHECK(p.truncated);
+    CHECK_EQ(p.calls.size(), 0u);
+    CHECK(p.reject_reason.find("never closes") != std::string::npos);
+    CHECK(p.content == t);   // nothing parsed: the turn's bytes stay as they came
+}
+
+TEST(harmony_body_without_a_message_marker_is_rejected) {
+    // A recipient with no `<|message|>` at all: the arguments never open, so the
+    // block cannot be bounded and its bytes stay visible.
+    const std::string t = hstart() + hchan("commentary") + hto("get_weather") + "{\"city\":\"Berlin\"}";
+    const ToolSchemas schemas = weather_and_lookup();
+    const auto        p = parse_tool_calls(t, ChatDialect::Harmony, &schemas);
+    CHECK(p.truncated);
+    CHECK_EQ(p.calls.size(), 0u);
+    CHECK(!p.reject_reason.empty());
+}
+
+TEST(harmony_arguments_keep_a_marker_inside_a_string) {
+    // A brace or a closer inside a string value is text: the walk is
+    // string-balanced, so the object ends where its own quoting says.
+    const std::string args = "{\"q\":\"to=functions.x { \\\"inner\\\": 1 }\"}";
+    const std::string t    = hstart() + hchan("commentary") + hto("lookup") + hbox() + args + hend();
+    const ToolSchemas schemas = weather_and_lookup();
+    const auto        p = parse_tool_calls(t, ChatDialect::Harmony, &schemas);
+    CHECK(!p.truncated);
+    CHECK_EQ(p.calls.size(), 1u);
+    if (p.calls.size() == 1) {
+        CHECK_EQ(json::parse(p.calls[0].arguments)["q"].get<std::string>(),
+                 std::string("to=functions.x { \"inner\": 1 }"));
+    }
+    check_no_framing_in(p.content);
+}
+
+TEST(harmony_call_anchor_never_streams_and_never_in_pieces) {
+    // The streaming hold-back (handlers.cpp:1575-1590) is generic over
+    // tool_call_open(dialect). Replay it piecewise over a call turn and no piece
+    // of the anchor may reach the client: the streamed text is what the client
+    // watched, and the remainder comes back as a tool_calls delta.
+    const std::string anchor(tool_call_open(ChatDialect::Harmony));
+    CHECK_EQ(anchor, std::string(markers::kHarmonyFunctions));
+    CHECK_EQ(std::string(tool_call_close(ChatDialect::Harmony)), std::string(markers::kHarmonyEnd));
+    const ToolSchemas schemas = weather_and_lookup();
+
+    for (const std::string& turn : {issue_turn(),
+                                   hstart() + hto("lookup") + hchan(markers::kHarmonyChannelAnalysis) +
+                                       hbox() + "{\"q\":\"x\"}" + hend()}) {
+        for (size_t piece = 1; piece <= turn.size(); ++piece) {
+            std::string accumulated, emitted;
+            size_t      streamed = 0;
+            for (size_t off = 0; off < turn.size(); off += piece) {
+                accumulated += turn.substr(off, piece);
+                const size_t scan_from = streamed >= anchor.size() ? streamed - anchor.size() + 1 : 0;
+                const size_t marker = accumulated.find(anchor, scan_from);
+                const size_t safe_end = marker != std::string::npos
+                                            ? marker
+                                            : accumulated.size() - text::partial_stop_suffix(accumulated, anchor);
+                if (safe_end > streamed) {
+                    emitted += accumulated.substr(streamed, safe_end - streamed);
+                    streamed = safe_end;
+                }
+                CHECK(emitted.find(anchor) == std::string::npos);
+                for (size_t k = 1; k < anchor.size(); ++k) CHECK(!ends_with(emitted, anchor.substr(0, k)));
+            }
+            // The hold-back stops exactly at the anchor: what streamed is the
+            // turn's text before the recipient, and the parsed turn answers with
+            // the call and no framing in its content.
+            CHECK_EQ(emitted, turn.substr(0, turn.find(anchor)));
+            const ToolCallParse p = parse_tool_calls(turn, ChatDialect::Harmony, &schemas);
+            CHECK_EQ(p.calls.size(), 1u);
+            CHECK(!p.truncated);
+            check_no_framing_in(p.content);
+        }
+    }
+}
