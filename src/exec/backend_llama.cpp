@@ -1867,7 +1867,11 @@ public:
                                                    {"param_open", std::string(tags.param_open)},
                                                    {"param_end", std::string(tags.param_end)}}}};
             parts.parser = {{"reasoning", think_ids ? "ids/1" : "tags/1"},
-                            {"tag_set", status_.dialect.extended() ? "extended" : "qwen"},
+                            // The tag family this model's parser keys on. Harmony's framing is not
+                            // Qwen's, so the set names it rather than claiming qwen's call rows.
+                            {"tag_set", status_.dialect.harmony()  ? "harmony"
+                                         : status_.dialect.extended() ? "extended"
+                                                                     : "qwen"},
                             {"tool_calls", "qwen3-coder/1"}};
             std::string why;
             json material = assemble_renderer_material(parts, &why);

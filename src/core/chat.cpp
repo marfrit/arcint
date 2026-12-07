@@ -840,10 +840,25 @@ bool is_inkling_template(std::string_view template_src) {
            template_src.find(markers::kInkContentImage) != std::string_view::npos;
 }
 
+bool is_harmony_template(std::string_view template_src) {
+    // A Harmony template writes the turn header and the channel opener, and at
+    // least one channel name in its own text; the channel name alone is not
+    // enough (a template that renders the word in a sentence is not Harmony's
+    // framing).
+    return template_src.find(markers::kHarmonyStart) != std::string_view::npos &&
+           template_src.find(markers::kHarmonyChannel) != std::string_view::npos &&
+           (template_src.find(markers::kHarmonyChannelAnalysis) != std::string_view::npos ||
+            template_src.find(markers::kHarmonyChannelFinal) != std::string_view::npos);
+}
+
 std::string chat_template_text(const char* embedded) { return embedded ? embedded : ""; }
 
 ChatDialect dialect_from_template(std::string_view template_src, ChatDialect fallback) {
     if (is_inkling_template(template_src)) return ChatDialect(ChatDialect::Inkling);
+    // Harmony is decided by the template ahead of the neutral/Qwen rule: a model
+    // the admission table names, and any other unit whose template is Harmony's,
+    // speaks it; the table's answer is only the fallback.
+    if (is_harmony_template(template_src)) return ChatDialect(ChatDialect::Harmony);
     // The "runs" tier's neutral default becomes Qwen only when the template carries the
     // Qwen call form; a family whose identity is Qwen keeps it (an unmeasured size).
     if (fallback.neutral() &&

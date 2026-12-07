@@ -101,6 +101,9 @@ Admission admit_model(std::string_view arch, const ModelGeometry& g, bool tts) {
     if (is_granite_8b(arch, g)) return {AdmittedModel::Granite8B, AdmissionTier::Runs};
     if (is_dory_4b(arch, g)) return {AdmittedModel::Dory1_0_4B, AdmissionTier::Verified};
     if (is_inkling2_mini(arch, g)) return {AdmittedModel::Inkling2Mini, AdmissionTier::Optimized};
+    // GPT-OSS: the architecture alone names it. No measured size, so no geometry row and the
+    // "runs" tier: the Harmony dialect is set, token mode and --tool-grammar stay off.
+    if (arch == "gpt-oss") return {AdmittedModel::GptOss, AdmissionTier::Runs};
     // Anything libllama loads that the memory guard passed: no identity, neutral dialect.
     return {AdmittedModel::None, AdmissionTier::Runs};
 }
@@ -129,6 +132,8 @@ ChatDialect dialect_of(AdmittedModel m) {
         case AdmittedModel::Dory1_0_4B: return ChatDialect::Qwen;
         // Inkling 2 Mini: its own message-block framing and JSON calls (core/dialect.h)
         case AdmittedModel::Inkling2Mini: return ChatDialect::Inkling;
+        // GPT-OSS: Harmony's framing; the template probe agrees and wins where it disagrees
+        case AdmittedModel::GptOss: return ChatDialect::Harmony;
         case AdmittedModel::None: return ChatDialect::Neutral;
         default: return ChatDialect::Qwen;
     }

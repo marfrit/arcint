@@ -213,6 +213,11 @@ bool reserved_template_context_key(std::string_view key);
 // function from its template text, so a unit whose admission table does not
 // know the model yet still speaks its chat form.
 bool is_inkling_template(std::string_view template_src);
+// GPT-OSS's Harmony framing: the templates that write the turn header marker,
+// the channel marker and an analysis or final channel name. Same shape and same
+// purpose as the Inkling probe: the template text decides the dialect for a unit
+// the admission table does not name, and the served template wins over the table.
+bool is_harmony_template(std::string_view template_src);
 ChatDialect dialect_from_template(std::string_view template_src, ChatDialect fallback);
 
 // The `extra_context` a request produces: the typed switches

@@ -40,6 +40,7 @@ enum class AdmittedModel {
     Granite8B,        // 'granite', see admission.cpp
     Dory1_0_4B,       // 'dory', 72 physical blocks x 2560, 16/4 heads, key length 256 (core/dory.h)
     Inkling2Mini,     // 'inkling2_loop', 24 physical blocks x 2304, 24/8 heads, key length 128
+    GptOss,           // 'gpt-oss', no measured size: identity from the architecture alone, tier runs
     Qwen3Tts,         // only under --tts
 };
 

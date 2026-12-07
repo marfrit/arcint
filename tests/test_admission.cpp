@@ -69,6 +69,14 @@ TEST(admission_the_measured_only_promises_are_runs) {
     CHECK(std::string(admission_tier_name(AdmissionTier::Runs)) == "runs");
 }
 
+TEST(admission_gpt_oss_keeps_identity_at_runs) {
+    // D3: the architecture alone names it (no measured size row), and the tier is not
+    // upgraded: token mode and --tool-grammar stay off.
+    const Admission d = a("gpt-oss", ModelGeometry{});
+    CHECK(d.model == AdmittedModel::GptOss);
+    CHECK(d.tier == AdmissionTier::Runs);
+}
+
 TEST(admission_every_unmeasured_qwen_size_is_runs_but_keeps_its_identity) {
     ModelGeometry g = qwen35_agent();
     g.n_layer = 32;
@@ -139,6 +147,8 @@ TEST(admission_dialects_and_the_runs_neutral_default) {
     CHECK(dialect_of(AdmittedModel::Qwen2Vl) == ChatDialect::Qwen);
     CHECK(dialect_of(AdmittedModel::Llama2_7B) == ChatDialect::Qwen);
     CHECK(dialect_of(AdmittedModel::Qwen3Tts) == ChatDialect::Qwen);
+    CHECK(dialect_of(AdmittedModel::GptOss) == ChatDialect::Harmony);   // its template agrees; the table also names it
+    CHECK(dialect_of(AdmittedModel::GptOss).harmony());
     CHECK(dialect_of(AdmittedModel::None) == ChatDialect::Neutral);
     CHECK(dialect_of(AdmittedModel::None).neutral());
 }

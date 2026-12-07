@@ -61,6 +61,27 @@ inline constexpr std::string_view kInkContentToolJson = "<" "|content_" "invoke_
 inline constexpr std::string_view kInkEndMessage    = "<" "|end_" "message" "|>";
 inline constexpr std::string_view kInkModelEnd      = "<" "|content_" "model_end_sampling" "|>";
 
+// GPT-OSS Harmony's message-block framing. A turn is a header marker (the role
+// name follows it), a channel marker opening a named channel, an optional
+// recipient on the channel, a reply-type marker, a content marker opening the
+// body, the body, and the closer. The channel names are plain text between the
+// channel and content markers. `kHarmonyFunctions` is the recipient prefix a
+// call rides on (the calling side, `to=functions.` and then the name);
+// `kHarmonyConstrain` precedes a reply type. The analysis opener the reasoning
+// split keys on is the channel marker, the analysis name and the content
+// marker in one string; the call parser anchors on the recipient prefix and
+// the channel marker and closes a block on the closer (both later packages,
+// reusing these names so this table stays single).
+inline constexpr std::string_view kHarmonyStart     = "<" "|star" "t|>";
+inline constexpr std::string_view kHarmonyChannel   = "<" "|chan" "nel|>";
+inline constexpr std::string_view kHarmonyMessage   = "<" "|mes" "sage|>";
+inline constexpr std::string_view kHarmonyEnd       = "<" "|en" "d|>";
+inline constexpr std::string_view kHarmonyConstrain = "<" "|cons" "train|>";
+inline constexpr std::string_view kHarmonyChannelAnalysis   = "analy" "sis";
+inline constexpr std::string_view kHarmonyChannelFinal      = "fin" "al";
+// The recipient prefix a call block carries in its header, before the function name.
+inline constexpr std::string_view kHarmonyFunctions = "to=func" "tions.";
+
 // ChatML's turn framing: the start-of-turn and end-of-turn markers.
 inline constexpr std::string_view kTurnStart = "<" "|im_" "start" "|>";
 inline constexpr std::string_view kTurnEnd   = "<" "|im_" "end" "|>";
