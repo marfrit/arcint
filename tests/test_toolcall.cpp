@@ -660,22 +660,22 @@ TEST(toolcut_harmony_a_closer_prefix_at_the_end_is_cut_markup) {
     using namespace lgc::markers;
     const ToolSchemas schemas = {{"get_weather", {{"city", "string"}}}};
     const std::string head = "We need.\n" + hturn("get_weather", "{\"city\":\"Berlin\"}");
-    const std::string close(kHarmonyEnd);
-    for (size_t n = 1; n < close.size(); ++n) {
-        const std::string text = head + close.substr(0, n);
-        // text mode keeps today's reject: unknown trailing bytes after the object
-        const ToolCallParse t = parse_tool_calls(text, ChatDialect::Harmony, &schemas);
-        CHECK(t.truncated);
-        CHECK_EQ(t.calls.size(), 0u);
-        CHECK(t.reject_reason.find("after the arguments object") != std::string::npos);
-        // item mode: the object is whole, the bytes are the block's own cut markup
-        const ToolCallParse r = hcut(text, &schemas);
-        CHECK(r.truncated);
-        CHECK_EQ(r.content, std::string("We need.\n"));
-        CHECK_EQ(r.calls.size(), 1u);
-        if (r.calls.size() == 1u) {
-            CHECK(r.calls[0].incomplete);
-            CHECK_EQ(r.calls[0].arguments, std::string("{\"city\":\"Berlin\"}"));
+    for (const std::string_view close : {markers::kHarmonyEnd, markers::kHarmonyCall})
+        for (size_t n = 1; n < close.size(); ++n) {
+            const std::string text = head + std::string(close.substr(0, n));
+            // text mode keeps today's reject: unknown trailing bytes after the object
+            const ToolCallParse t = parse_tool_calls(text, ChatDialect::Harmony, &schemas);
+            CHECK(t.truncated);
+            CHECK_EQ(t.calls.size(), 0u);
+            CHECK(t.reject_reason.find("after the arguments object") != std::string::npos);
+            // item mode: the object is whole, the bytes are the block's own cut markup
+            const ToolCallParse r = hcut(text, &schemas);
+            CHECK(r.truncated);
+            CHECK_EQ(r.content, std::string("We need.\n"));
+            CHECK_EQ(r.calls.size(), 1u);
+            if (r.calls.size() == 1u) {
+                CHECK(r.calls[0].incomplete);
+                CHECK_EQ(r.calls[0].arguments, std::string("{\"city\":\"Berlin\"}"));
+            }
         }
-    }
 }

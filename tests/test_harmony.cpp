@@ -698,3 +698,57 @@ TEST(harmony_hold_point_names_the_call_block_and_no_other) {
         }
     }
 }
+
+// The bytes the artifact's own chat template writes for a call block, read out of
+// gpt-oss-20b-MXFP4.gguf (`tokenizer.chat_template`, measured-here): the recipient sits in
+// the block header ahead of the channel, the reply type is a bare word with no
+// `<|constrain|>` in front of it, and the arguments object ends on the call marker, not on
+// the block closer. Upstream's grammar says the same (`constraint` makes the marker
+// optional, common/parsers/gpt-oss.cpp:74-75). A turn in this shape is a whole call: the
+// parser names it, keeps no framing in the content and reports no reject.
+TEST(harmony_artifact_template_bytes_are_a_call_not_a_reject) {
+    const ToolSchemas schemas = weather_and_lookup();
+    const std::string call(hstart() + hto("get_weather") +
+                           hchan(markers::kHarmonyChannelCommentary) + " json" + hbox() +
+                           "{\"city\": \"Berlin\"}" + std::string(markers::kHarmonyCall));
+    const std::string swapped = hstart() + hchan(markers::kHarmonyChannelCommentary) +
+                                hto("get_weather") + " json" + hbox() +
+                                "{\"city\": \"Berlin\"}" + std::string(markers::kHarmonyCall);
+    for (const std::string& t : {call, swapped}) {
+        const ToolCallParse p = parse_tool_calls(t, ChatDialect::Harmony, &schemas);
+        CHECK_EQ(p.calls.size(), 1u);
+        CHECK(!p.truncated);
+        CHECK(p.reject_reason.empty());
+        if (!p.calls.empty()) {
+            CHECK_EQ(p.calls[0].name, std::string("get_weather"));
+            CHECK_EQ(p.calls[0].arguments, std::string("{\"city\":\"Berlin\"}"));
+        }
+        check_no_framing_in(p.content);
+        CHECK(p.content.empty());   // the whole turn was the call
+    }
+    // A call turn the model ended on the marker, with a further block behind it: the call is
+    // still whole, and what follows is read on its own.
+    const std::string more = call + hstart() + hchan(markers::kHarmonyChannelFinal) + hbox() +
+                             "later";
+    const ToolCallParse p = parse_tool_calls(more, ChatDialect::Harmony, &schemas);
+    CHECK_EQ(p.calls.size(), 1u);
+    CHECK(p.reject_reason.empty());
+    CHECK_EQ(p.content, std::string("later"));
+}
+
+// The same marker is framing while the stream runs: half of it arrives, the tail waits.
+TEST(harmony_artifact_call_marker_is_held_in_the_stream) {
+    const std::string_view op = tool_call_open(ChatDialect::Harmony);
+    auto ph = [&](std::string_view t) { return tool_call_partial_hold(t, ChatDialect::Harmony, op); };
+    const std::string body = hstart() + hto("get_weather") +
+                             hchan(markers::kHarmonyChannelCommentary) + " json" + hbox() +
+                             "{\"city\": \"Berlin\"}";
+    CHECK_EQ(ph(body + "<|ca"), std::string("<|ca").size());
+    CHECK_EQ(ph(body + std::string(markers::kHarmonyCall)), 0u);
+    // the marker ends the block: a recipient that follows it belongs to a later block, so the
+    // hold point stops at the call's own lead, not at the next channel
+    const std::string turn = body + std::string(markers::kHarmonyCall) + hstart() +
+                             hchan(markers::kHarmonyChannelFinal);
+    CHECK_EQ(tool_call_hold_point(turn, 0, ChatDialect::Harmony, op),
+             turn.find(markers::kHarmonyStart));
+}

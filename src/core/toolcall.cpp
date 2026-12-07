@@ -1058,6 +1058,7 @@ ToolCallParse parse_harmony_tool_calls(std::string_view text, const ToolSchemas*
         // the `<|message|>` that opens the body.
         size_t p           = np;
         bool   saw_message = false;
+        bool   type_seen   = false;
         for (int guard = 0; guard < 8; ++guard) {
             p = hm_skip_ws(text, p);
             size_t q = hm_here(text, p, markers::kHarmonyChannel);
@@ -1070,6 +1071,18 @@ ToolCallParse parse_harmony_tool_calls(std::string_view text, const ToolSchemas*
             if (q != std::string_view::npos) { p = q; saw_message = true; break; }
             q = hm_recipient_at(text, p);
             if (q != std::string_view::npos) { p = q; continue; }
+            if (!type_seen) {
+                // The reply type also arrives as a bare word, with no `<|constrain|>`
+                // in front of it: the artifact's own template writes the call header
+                // as `...<|channel|>commentary json<|message|>...`, and upstream's
+                // grammar makes the marker optional around the type word
+                // (common/parsers/gpt-oss.cpp:74-75, `constraint`). One word only,
+                // so a body that is not an object still reaches the reject below.
+                const size_t w = hm_skip_ws(text, p);
+                size_t       e = w;
+                hm_skip_word(text, e);
+                if (e > w) { p = e; type_seen = true; continue; }
+            }
             break;
         }
         p = hm_skip_ws(text, p);
@@ -1143,14 +1156,24 @@ ToolCallParse parse_harmony_tool_calls(std::string_view text, const ToolSchemas*
         bool   no_closer  = false;
         if (const size_t closed = hm_here(text, after, markers::kHarmonyEnd); closed != std::string_view::npos) {
             after = closed;   // the closer ends the block; the turn may hold the next
+        } else if (const size_t called = hm_here(text, after, markers::kHarmonyCall);
+                   called != std::string_view::npos) {
+            // The form the model's own turn ends on: the arguments object, then the
+            // call marker that stops generation (`<|message|>{..}<|call|>`). It is
+            // framing, never body, and it is what the artifact's template writes for
+            // a replayed call - so a turn that carries it is a whole call.
+            after = called;
         } else if (after < text.size()) {
-            // A non-empty prefix of the block's closer at the end of the turn is
-            // the block's own cut markup, not the model's data: in item mode the
-            // finished object is the call, incomplete, its arguments exactly as
+            // A non-empty prefix of one of the block's end markers at the end of the
+            // turn is the block's own cut markup, not the model's data: in item mode
+            // the finished object is the call, incomplete, its arguments exactly as
             // parsed. Text mode keeps today's reject.
             const std::string_view rest = text.substr(after);
-            const bool closer_start = !rest.empty() && rest.size() < markers::kHarmonyEnd.size() &&
-                                      markers::kHarmonyEnd.substr(0, rest.size()) == rest;
+            const bool closer_start =
+                (!rest.empty() && rest.size() < markers::kHarmonyEnd.size() &&
+                 markers::kHarmonyEnd.substr(0, rest.size()) == rest) ||
+                (!rest.empty() && rest.size() < markers::kHarmonyCall.size() &&
+                 markers::kHarmonyCall.substr(0, rest.size()) == rest);
             if (end != ParseEnd::text && closer_start) {
                 result.truncated = true;
                 ToolCall call;
@@ -1162,7 +1185,8 @@ ToolCallParse parse_harmony_tool_calls(std::string_view text, const ToolSchemas*
                 break;
             }
             result.truncated     = true;
-            result.reject_reason = "no " + std::string(markers::kHarmonyEnd) + " after the arguments object";
+            result.reject_reason = "no " + std::string(markers::kHarmonyEnd) + " or " +
+                                   std::string(markers::kHarmonyCall) + " after the arguments object";
             result.reject_offset = after - block;
             result.content.append(text.substr(cursor));
             break;
@@ -1227,6 +1251,8 @@ std::size_t tool_call_hold_point(std::string_view text, std::size_t scan_from, C
             stop = std::min(stop, m);
         if (const std::size_t e = text.find(markers::kHarmonyEnd, ch); e != std::string_view::npos)
             stop = std::min(stop, e);
+        if (const std::size_t c = text.find(markers::kHarmonyCall, ch); c != std::string_view::npos)
+            stop = std::min(stop, c);   // the call marker ends this block as well
         const std::size_t rec = text.find(markers::kHarmonyFunctions,
                                          ch + markers::kHarmonyChannel.size());
         if (rec == std::string_view::npos || rec >= stop) continue;   // not a call block
@@ -1253,6 +1279,8 @@ std::size_t tool_call_partial_hold(std::string_view text, ChatDialect dialect,
     // would otherwise show a client half of it.
     hold = std::max(hold, text::partial_stop_suffix(text, markers::kHarmonyEnd));
     hold = std::max(hold, text::partial_stop_suffix(text, markers::kHarmonyChannel));
+    // A spelled call marker is a block end, so half of it is framing mid-arrival.
+    hold = std::max(hold, text::partial_stop_suffix(text, markers::kHarmonyCall));
     // A Harmony header is decided only by what follows it: `<|start|>assistant`
     // turns into a call at its recipient and into a visible block at its content
     // marker. A tail that is still inside such a header - a block lead with no
@@ -1260,7 +1288,7 @@ std::size_t tool_call_partial_hold(std::string_view text, ChatDialect dialect,
     // its lead rather than streamed and taken back a piece later, which is what
     // a header arriving in pieces would otherwise do.
     std::size_t base = 0;
-    for (const std::string_view m : {markers::kHarmonyEnd, markers::kHarmonyMessage})
+    for (const std::string_view m : {markers::kHarmonyEnd, markers::kHarmonyMessage, markers::kHarmonyCall})
         if (const std::size_t p = text.rfind(m); p != std::string_view::npos && p + m.size() > base)
             base = p + m.size();
     const std::string_view tail = text.substr(base);
@@ -1275,7 +1303,7 @@ std::size_t tool_call_partial_hold(std::string_view text, ChatDialect dialect,
     if (const std::size_t ch = text.rfind(markers::kHarmonyChannel); ch != std::string_view::npos) {
         const bool decided = text.find(markers::kHarmonyMessage, ch) != std::string_view::npos
                              || text.find(markers::kHarmonyEnd, ch) != std::string_view::npos
-;
+                             || text.find(markers::kHarmonyCall, ch) != std::string_view::npos;
         if (!decided) hold = std::max(hold, text.size() - hm_lead_back(text, 0, ch));
     }
     return hold;

@@ -84,6 +84,12 @@ inline constexpr std::string_view kHarmonyChannelFinal      = "fin" "al";
 inline constexpr std::string_view kHarmonyChannelCommentary = "comm" "entary";
 // The recipient prefix a call block carries in its header, before the function name.
 inline constexpr std::string_view kHarmonyFunctions = "to=func" "tions.";
+// What a finished call block ends on. The artifact's own chat template closes the
+// arguments object with this marker rather than with the block closer, and its
+// vocabulary carries it as a control token (`<|call|>`, id 200012 of the 201088
+// tokens read out of gpt-oss-20b-MXFP4.gguf); the block closer never appears
+// between the object and it. Assembled from parts like the rest of this table.
+inline constexpr std::string_view kHarmonyCall = "<" "|call" "|>";
 // The analysis opener the reasoning split keys on: the channel marker, the analysis
 // name and the content marker in one string (the channel a reasoning block always
 // opens on, with no recipient or reply type between). Assembled from the parts above.
