@@ -1,30 +1,10 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Markus Fritsche <mfritsche@reauktion.de>
-Date: Sat, 7 Nov 2026 12:00:00 +0000
-Subject: [PATCH] 0108-dory-looped-ngpt
-
----
- common/fit.cpp             |   2 +-
- src/llama-arch.cpp         |  24 ++++++
- src/llama-arch.h           |  17 ++++
- src/llama-context.cpp      |   9 +-
- src/llama-ext.h            |   3 +
- src/llama-kv-cache.cpp     |   4 +
- src/llama-model-loader.cpp |   5 ++
- src/llama-model-saver.cpp  |   1 +
- src/llama-model.cpp        |  37 +++++---
- src/llama-model.h          |   4 +
- src/llama-quant.cpp        |   9 ++
- src/models/dory.cpp        | 209 +++++++++++++++++++++++++++++++++++++++++++++
- src/models/models.h        |  29 +++++++
- tests/test-llama-archs.cpp |   6 ++
- 14 files changed, 344 insertions(+), 15 deletions(-)
+0108: 0108-dory-looped-ngpt
 
 diff --git a/common/fit.cpp b/common/fit.cpp
-index 7a03008..95b54ab 100644
+index 7ab89cc09..44eb09876 100644
 --- a/common/fit.cpp
 +++ b/common/fit.cpp
-@@ -137,7 +137,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
+@@ -149,7 +149,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
          devs.push_back(llama_model_get_device(model, i));
      }
  
@@ -34,10 +14,10 @@ index 7a03008..95b54ab 100644
          hp_ngl    += llama_model_n_layer_nextn(model);
      }
 diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
-index d1dd4cb..883ce0f 100644
+index 7ce297e19..992705344 100644
 --- a/src/llama-arch.cpp
 +++ b/src/llama-arch.cpp
-@@ -6,6 +6,7 @@
+@@ -7,6 +7,7 @@
  #include <vector>
  
  static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
@@ -45,7 +25,7 @@ index d1dd4cb..883ce0f 100644
      { LLM_ARCH_CLIP,             "clip"             }, // dummy, only used by llama-quantize
      { LLM_ARCH_LLAMA,            "llama"            },
      { LLM_ARCH_LLAMA4,           "llama4"           },
-@@ -254,6 +255,16 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
+@@ -288,6 +289,16 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
      { LLM_KV_INTERLEAVE_MOE_LAYER_STEP,         "%s.interleave_moe_layer_step"         },
      { LLM_KV_FULL_ATTENTION_INTERVAL,           "%s.full_attention_interval"           },
      { LLM_KV_NUM_LOOPS,                         "%s.num_loops"                         },
@@ -62,7 +42,7 @@ index d1dd4cb..883ce0f 100644
      { LLM_KV_SKIP_LOOP_FINAL_NORM,              "%s.skip_loop_final_norm"              },
      { LLM_KV_HRM_LAYERS_PER_STACK,              "%s.hrm.layers_per_stack"              },
      { LLM_KV_HRM_H_CYCLES,                      "%s.hrm.h_cycles"                      },
-@@ -472,6 +483,12 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
+@@ -547,6 +558,12 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
  };
  
  static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
@@ -75,7 +55,7 @@ index d1dd4cb..883ce0f 100644
      { LLM_TENSOR_TOKEN_EMBD,                             "token_embd" },
      { LLM_TENSOR_OUTPUT_NORM,                            "output_norm" },
      { LLM_TENSOR_OUTPUT_NORM_LFM2,                       "token_embd_norm" }, // fix for wrong tensor name
-@@ -797,6 +814,12 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
+@@ -984,6 +1001,12 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
  // example: https://github.com/ggml-org/llama.cpp/pull/17548
  //
  static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
@@ -88,16 +68,16 @@ index d1dd4cb..883ce0f 100644
      {LLM_TENSOR_TOKEN_EMBD,                 {LLM_TENSOR_LAYER_INPUT,     GGML_OP_GET_ROWS}},
      {LLM_TENSOR_POS_EMBD,                   {LLM_TENSOR_LAYER_INPUT,     GGML_OP_GET_ROWS}},
      {LLM_TENSOR_TOKEN_TYPES,                {LLM_TENSOR_LAYER_INPUT,     GGML_OP_GET_ROWS}},
-@@ -1266,6 +1289,7 @@ bool llm_arch_supports_mixed_batch(const llm_arch & arch) {
- 
- bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
-     switch (arch) {
+@@ -1590,6 +1613,7 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
+         case LLM_ARCH_APERTUS:
+         case LLM_ARCH_CLOVER_MOE:
+         case LLM_ARCH_ZAYA1:
 +        case LLM_ARCH_DORY:
          case LLM_ARCH_GROK:
          case LLM_ARCH_MPT:
-         case LLM_ARCH_PLAMO2:
+         case LLM_ARCH_BLOOM:  // ALiBi
 diff --git a/src/llama-arch.h b/src/llama-arch.h
-index 4e8e534..84d19c3 100644
+index 9e7eb99aa..fbd15859b 100644
 --- a/src/llama-arch.h
 +++ b/src/llama-arch.h
 @@ -11,6 +11,7 @@
@@ -108,7 +88,7 @@ index 4e8e534..84d19c3 100644
      LLM_ARCH_CLIP,
      LLM_ARCH_LLAMA,
      LLM_ARCH_LLAMA4,
-@@ -259,6 +260,16 @@ enum llm_kv {
+@@ -292,6 +293,16 @@ enum llm_kv {
      LLM_KV_INTERLEAVE_MOE_LAYER_STEP,
      LLM_KV_FULL_ATTENTION_INTERVAL,
      LLM_KV_NUM_LOOPS,
@@ -125,7 +105,7 @@ index 4e8e534..84d19c3 100644
      LLM_KV_SKIP_LOOP_FINAL_NORM,
      LLM_KV_HRM_LAYERS_PER_STACK,
      LLM_KV_HRM_H_CYCLES,
-@@ -476,6 +487,12 @@ enum llm_kv {
+@@ -550,6 +561,12 @@ enum llm_kv {
  };
  
  enum llm_tensor {
@@ -137,12 +117,12 @@ index 4e8e534..84d19c3 100644
 +    LLM_TENSOR_OUTPUT_SCALE,
      LLM_TENSOR_TOKEN_EMBD,
      LLM_TENSOR_TOKEN_EMBD_NORM,
-     LLM_TENSOR_TOKEN_TYPES,
+     LLM_TENSOR_TOKEN_EMBD_PROJ,
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index f61c06a..c9e4acb 100644
+index d56cf2ba4..6ac92e069 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -527,7 +527,7 @@ llama_context::llama_context(
+@@ -575,7 +575,7 @@ llama_context::llama_context(
          // enabling pipeline parallelism in the scheduler increases memory usage, so it is only done when necessary
          bool pipeline_parallel =
              model.n_devices() > 1 &&
@@ -151,19 +131,21 @@ index f61c06a..c9e4acb 100644
              model.split_mode() == LLAMA_SPLIT_MODE_LAYER &&
              cparams.offload_kqv &&
              !model.has_tensor_overrides() &&
-@@ -3600,7 +3600,10 @@ void llama_context::output_reorder() {
+@@ -4032,6 +4032,13 @@ void llama_context::output_reorder() {
  
- uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
-     uint32_t res;
--    if (model.arch == LLM_ARCH_KIMI_K3 || model.arch == LLM_ARCH_GLM5_NEXT) {
+ uint32_t llama_context::graph_max_nodes() const {
+     uint32_t res = std::max<uint32_t>(1024u, model.graph_nodes_per_tensor()*model.n_tensors());
++
++    // shared weights do not reflect the expanded recurrent graph size, which the per-tensor estimate
++    // above is based on -- reserve 128 nodes per expanded layer
 +    if (model.arch == LLM_ARCH_DORY) {
-+        // Shared weights do not reflect the expanded recurrent graph size.
-+        res = std::max<uint32_t>(1024u, 128u * model.hparams.n_layer());
-+    } else if (model.arch == LLM_ARCH_KIMI_K3 || model.arch == LLM_ARCH_GLM5_NEXT) {
-         // the n_tokens*40 budget below is exhausted at ubatch 3840
-         res = std::max<uint32_t>(n_tokens * 160, 64u * model.n_tensors());
-     } else if (model.arch == LLM_ARCH_HRM_TEXT) {
-@@ -3949,7 +3952,7 @@ llm_graph_cb llama_context::graph_get_cb() const {
++        res = std::max<uint32_t>(res, 128u*model.hparams.n_layer());
++    }
++
+     for (const auto & lora : model.loras) {
+         res += lora->get_n_nodes();
+     }
+@@ -4387,7 +4394,7 @@ llm_graph_cb llama_context::graph_get_cb() const {
          // - norm may be automatically assigned to the backend of the previous layer, increasing data transfer between backends
          // - force the last op of the layer on the specified backend to avoid running it on the backend of the next layer due to scheduling
          // FIXME: fix in ggml_backend_sched
@@ -173,10 +155,10 @@ index f61c06a..c9e4acb 100644
              if (il != -1 && (strcmp(name, "norm") == 0 || strcmp(name, "l_last") == 0)) {
                  const auto & dev_layer = model.dev_layer(il);
 diff --git a/src/llama-ext.h b/src/llama-ext.h
-index ab8be70..c64761e 100644
+index 1402193c5..0bebe62b7 100644
 --- a/src/llama-ext.h
 +++ b/src/llama-ext.h
-@@ -17,6 +17,9 @@ LLAMA_API struct ggml_cgraph * llama_graph_reserve(
+@@ -42,6 +42,9 @@ LLAMA_API struct ggml_cgraph * llama_graph_reserve(
          uint32_t n_seqs,
          uint32_t n_outputs);
  
@@ -187,10 +169,10 @@ index ab8be70..c64761e 100644
  LLAMA_API ggml_type llama_ftype_get_default_type(llama_ftype ftype);
  
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index a43fb7d..92ca529 100644
+index 3e3626a93..e4fd04e4f 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
-@@ -1422,6 +1422,10 @@ bool llama_kv_cache::set_seq_windows(const uint32_t * n_cells, int32_t n_seq) {
+@@ -1480,6 +1480,10 @@ bool llama_kv_cache::set_seq_windows(const uint32_t * n_cells, int32_t n_seq) {
  }
  
  bool llama_kv_cache::get_can_shift() const {
@@ -202,18 +184,18 @@ index a43fb7d..92ca529 100644
      if (model.arch == LLM_ARCH_STEP35) {
          return false;
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
-index fbb11c2..2bb2f0b 100644
+index 4db1d3e4c..1818189af 100644
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
-@@ -414,6 +414,7 @@ namespace GGUFMeta {
+@@ -416,6 +416,7 @@ namespace GGUFMeta {
      template bool llama_model_loader::get_arr<std::vector<int32_t>>(enum llm_kv kid, std::vector<int32_t> & result, bool required);
      template bool llama_model_loader::get_arr<std::array<uint32_t, LLAMA_MAX_LAYERS>>(enum llm_kv kid, std::array<uint32_t, LLAMA_MAX_LAYERS> & result, bool required);
      template bool llama_model_loader::get_arr<std::vector<uint32_t>>(enum llm_kv kid, std::vector<uint32_t> & result, bool required);
 +    template bool llama_model_loader::get_arr<uint32_t>(const std::string & key, std::vector<uint32_t> & result, bool required);
+     template bool llama_model_loader::get_arr<std::vector<uint64_t>>(enum llm_kv kid, std::vector<uint64_t> & result, bool required);
      template bool llama_model_loader::get_arr<std::array<uint64_t, LLAMA_MAX_PLE_NGRAM>>(enum llm_kv kid, std::array<uint64_t, LLAMA_MAX_PLE_NGRAM> & result, bool required);
      template bool llama_model_loader::get_arr<std::array<uint64_t, LLAMA_MAX_PLE_HEADS>>(enum llm_kv kid, std::array<uint64_t, LLAMA_MAX_PLE_HEADS> & result, bool required);
- 
-@@ -1049,6 +1050,10 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
+@@ -1145,6 +1146,10 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
                  ggml_tensor * b = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n_embd_inp, w->ne[1], 1, 1);
                  op_tensor = ggml_im2col(ctx, w, b, 1, 0, 0, 0, 1, 0, false, GGML_TYPE_F16);
              } break;
@@ -225,22 +207,24 @@ index fbb11c2..2bb2f0b 100644
              {
                  op_tensor = ggml_scale(ctx, w, 1.0f);
 diff --git a/src/llama-model-saver.cpp b/src/llama-model-saver.cpp
-index e011e24..55dd45c 100644
+index c39acf16d..8dd14236c 100644
 --- a/src/llama-model-saver.cpp
 +++ b/src/llama-model-saver.cpp
-@@ -15,6 +15,7 @@
+@@ -19,6 +19,9 @@
  
- bool llama_model_saver_supports_arch(llm_arch arch) {
-     switch (arch) {
-+        case LLM_ARCH_DORY: // physical weights and executed layers differ in count; a saved file would carry the unrolled one
-         case LLM_ARCH_GEMMA3N:
-         case LLM_ARCH_BITNET:
-         case LLM_ARCH_T5:
+ llama_model_saver::llama_model_saver(const struct llama_model * model) :
+         gguf_ctx(gguf_init_empty()), model(model), llm_kv(model->arch) {
++    // 0108: physical weights and executed layers differ in count;
++    // a saved file would carry the unrolled one
++    GGML_ASSERT(model->arch != LLM_ARCH_DORY);
+     GGML_ASSERT(llama_arch_supports_save(model->arch));
+ }
+ 
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 7ee95a7..d96673d 100644
+index b983b68a6..6ecdf12e4 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -45,6 +45,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
+@@ -46,6 +46,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
      switch (arch) {
          case LLM_ARCH_CLIP:
              return new llama_model_clip(params);
@@ -249,7 +233,7 @@ index 7ee95a7..d96673d 100644
          case LLM_ARCH_LLAMA:
              return new llama_model_llama(params);
          case LLM_ARCH_LLAMA4:
-@@ -1568,6 +1570,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -1843,6 +1845,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
      const auto & tensor_split = params.tensor_split;
  
      const int n_layer_all = hparams.n_layer_all;
@@ -257,7 +241,7 @@ index 7ee95a7..d96673d 100644
      const int n_gpu_layers = this->n_gpu_layers();
  
      const bool use_mmap_buffer = true;
-@@ -1651,8 +1654,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -1926,8 +1929,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
          splits[i] = split_sum != 0.0f ? splits[i] / split_sum : float(i + 1) / n_devices();
      }
  
@@ -268,7 +252,7 @@ index 7ee95a7..d96673d 100644
      auto get_layer_buft_list = [&](int il) -> llama_model::impl::layer_dev {
          const bool is_swa = il < n_layer_all && hparams.is_swa(il);
          if (il < i_gpu_start || (il - i_gpu_start) >= act_gpu_layers) {
-@@ -1670,13 +1673,13 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -1945,13 +1948,13 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
      pimpl->dev_input = { cpu_dev, &pimpl->cpu_buft_list };
  
      // assign the repeating layers to the devices according to the splits
@@ -285,7 +269,7 @@ index 7ee95a7..d96673d 100644
  
      const auto TENSOR_NOT_REQUIRED = llama_model_loader::TENSOR_NOT_REQUIRED;
  
-@@ -1974,7 +1977,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2113,7 +2116,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
      }
  
      if (llama_supports_gpu_offload()) {
@@ -294,7 +278,7 @@ index 7ee95a7..d96673d 100644
  
          int n_repeating = n_gpu;
          if (n_repeating > 0) {
-@@ -1983,8 +1986,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2122,8 +2125,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
          }
          LLAMA_LOG_INFO("%s: offloading %d repeating layers to GPU\n", __func__, n_repeating);
  
@@ -305,7 +289,7 @@ index 7ee95a7..d96673d 100644
  
          LLAMA_LOG_INFO("%s: offloaded %d/%d layers to GPU\n", __func__, std::min(n_gpu_layers, max_offloadable_layers), max_backend_supported_layers);
      }
-@@ -2511,7 +2514,7 @@ const float * llama_model::tensor_split() const {
+@@ -2709,7 +2712,7 @@ const float * llama_model::tensor_split() const {
  
  uint32_t llama_model::n_gpu_layers() const {
      // note: plus 1 for the "output" layer
@@ -314,7 +298,7 @@ index 7ee95a7..d96673d 100644
  }
  
  llama_split_mode llama_model::split_mode() const {
-@@ -2766,7 +2769,7 @@ void llama_model::print_info() const {
+@@ -2971,7 +2974,7 @@ void llama_model::print_info() const {
  }
  
  ggml_backend_dev_t llama_model::dev_layer(int il) const {
@@ -323,7 +307,7 @@ index 7ee95a7..d96673d 100644
  }
  
  ggml_backend_dev_t llama_model::dev_output() const {
-@@ -2815,7 +2818,7 @@ static ggml_backend_buffer_type_t select_buft(const buft_list_t & buft_list, con
+@@ -3020,7 +3023,7 @@ static ggml_backend_buffer_type_t select_buft(const buft_list_t & buft_list, con
  
  ggml_backend_buffer_type_t llama_model::select_buft(int il) const {
      return ::select_buft(
@@ -332,7 +316,7 @@ index 7ee95a7..d96673d 100644
              [&](ggml_context * ctx) {
                  ggml_tensor * cur = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hparams.n_embd);
                  ggml_tensor * layer_dir = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hparams.n_embd);
-@@ -3306,6 +3309,13 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3644,6 +3647,13 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
                      llama_memory_i::layer_reuse_cb reuse = nullptr;
                      llama_kv_cache::layer_share_cb share = nullptr;
  
@@ -344,9 +328,9 @@ index 7ee95a7..d96673d 100644
 +                    }
 +
                      if (arch == LLM_ARCH_GEMMA3N || arch == LLM_ARCH_GEMMA4) {
-                         reuse = [&](uint32_t il) {
-                             GGML_ASSERT(hparams.n_layer_kv_from_start >= 2);
-@@ -3499,6 +3509,10 @@ int32_t llama_model_n_layer(const llama_model * model) {
+                         reuse = [&](int32_t il) -> int32_t {
+                             return hparams.has_kv(il) ? -1 : (int32_t) hparams.kv_source(il);
+@@ -3831,6 +3841,10 @@ int32_t llama_model_n_layer(const llama_model * model) {
      return model->hparams.n_layer();
  }
  
@@ -357,8 +341,8 @@ index 7ee95a7..d96673d 100644
  int32_t llama_model_n_layer_nextn(const llama_model * model) {
      return model->hparams.n_layer_nextn;
  }
-@@ -3638,6 +3652,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
-             return LLAMA_ROPE_TYPE_NORM;
+@@ -3992,6 +4006,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
+             return model->hparams.use_mrope() ? LLAMA_ROPE_TYPE_IMROPE : LLAMA_ROPE_TYPE_NORM;
  
          // the pairs of head values are offset by n_rot/2
 +        case LLM_ARCH_DORY:
@@ -366,12 +350,12 @@ index 7ee95a7..d96673d 100644
          case LLM_ARCH_FALCON_H1:
          case LLM_ARCH_GROK:
 diff --git a/src/llama-model.h b/src/llama-model.h
-index 1c72cfb..c8f9f0f 100644
+index 6fbbf7831..66699b8cc 100644
 --- a/src/llama-model.h
 +++ b/src/llama-model.h
-@@ -864,6 +864,10 @@ struct llama_model {
-     uint32_t n_gpu_layers() const;
+@@ -1033,6 +1033,10 @@ struct llama_model {
      llama_split_mode split_mode() const;
+     bool no_alloc() const;
  
 +    // Weight placement uses physical blocks; graph and KV indices use execution layers.
 +    virtual uint32_t n_layer_physical() const { return hparams.n_layer_all; }
@@ -381,28 +365,28 @@ index 1c72cfb..c8f9f0f 100644
  
      // total number of parameters in the model
 diff --git a/src/llama-quant.cpp b/src/llama-quant.cpp
-index 9c60667..20f0d63 100644
+index 2c93e16dc..23f799315 100644
 --- a/src/llama-quant.cpp
 +++ b/src/llama-quant.cpp
-@@ -943,6 +943,15 @@ static void init_quantize_state_counters(quantize_state_impl & qs, std::vector<t
-         }
+@@ -3208,6 +3208,15 @@ static void init_quantize_state_counters(quantize_state_impl & qs, std::vector<t
      }
+ 
      qs.n_ffn_down = qs.n_ffn_gate = qs.n_ffn_up = (int)qs.model.hparams.n_layer_all;
 +    if (qs.model.arch == LLM_ARCH_DORY) {
 +        // The mixed recipe counts physical FFNs, not recurrent cache slots.
 +        qs.n_ffn_down = qs.n_ffn_gate = qs.n_ffn_up = 0;
 +        for (const auto & tm : metadata) {
-+            if (tm.category == tensor_category::FFN_DOWN) { ++qs.n_ffn_down; }
-+            if (tm.category == tensor_category::FFN_GATE) { ++qs.n_ffn_gate; }
-+            if (tm.category == tensor_category::FFN_UP)   { ++qs.n_ffn_up; }
++            if (tm.category == TENSOR_CATEGORY_FFN_DOWN) { ++qs.n_ffn_down; }
++            if (tm.category == TENSOR_CATEGORY_FFN_GATE) { ++qs.n_ffn_gate; }
++            if (tm.category == TENSOR_CATEGORY_FFN_UP)   { ++qs.n_ffn_up; }
 +        }
 +    }
  }
  
- //
+ // main quantization driver
 diff --git a/src/models/dory.cpp b/src/models/dory.cpp
 new file mode 100644
-index 0000000..e450789
+index 000000000..e3d9f25b8
 --- /dev/null
 +++ b/src/models/dory.cpp
 @@ -0,0 +1,209 @@
@@ -584,7 +568,7 @@ index 0000000..e450789
 +            auto * sg = ggml_sqr(ctx0, ggml_scale(ctx0, f32(s.gate), sqrtf(model.gate_init) / model.init_std));
 +            gate = ggml_sigmoid(ctx0, ggml_mul(ctx0, gate, sg));
 +            // Repeated writes replace only the current chunk; older tokens retain final-loop KV.
-+            cur = build_attn(attn, nullptr, nullptr, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f / sqrtf(hd), model.cache_layer[il]);
++            cur = build_attn(attn, nullptr, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f / sqrtf(hd), model.cache_layer[il]);
 +            cur = norm(ggml_mul(ctx0, cur, gate));
 +            cur = build_lora_mm(l.wo, cur);
 +        }
@@ -616,10 +600,10 @@ index 0000000..e450789
 +    }
 +}
 diff --git a/src/models/models.h b/src/models/models.h
-index 31f0b65..96480cf 100644
+index 17177ae5c..d2108e7e5 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
-@@ -142,6 +142,35 @@ struct llm_build_rwkv7_base : public llm_graph_context {
+@@ -167,6 +167,35 @@ struct llm_build_rwkv7_base : public llm_graph_context {
  // models
  //
  
@@ -656,12 +640,12 @@ index 31f0b65..96480cf 100644
      llama_model_llama(const struct llama_model_params & params) : llama_model_base(params) {}
      void load_arch_hparams(llama_model_loader & ml) override;
 diff --git a/tests/test-llama-archs.cpp b/tests/test-llama-archs.cpp
-index 3dd8f06..0eba951 100644
+index 479b5d284..77588b281 100644
 --- a/tests/test-llama-archs.cpp
 +++ b/tests/test-llama-archs.cpp
-@@ -753,6 +753,9 @@ static bool arch_supported(const llm_arch arch) {
-     if (arch == LLM_ARCH_GEMMA4 || arch == LLM_ARCH_GEMMA4_ASSISTANT) {
-         return false; // FIXME @ngxson
+@@ -1296,6 +1296,9 @@ static bool arch_supported(const llm_arch arch) {
+     if (arch == LLM_ARCH_WAVTOKENIZER_DEC) {
+         return false; // FIXME CUDA backend crashes.
      }
 +    if (arch == LLM_ARCH_DORY) {
 +        return false; // the generic fixture carries no recurrence metadata (input/recurrent/output counts, pattern, RoPE profile)
@@ -669,13 +653,13 @@ index 3dd8f06..0eba951 100644
      if (arch == LLM_ARCH_GRANITE_SWITCH) {
          return false; // FIXME adapter fixture
      }
-@@ -973,6 +976,9 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
-         if (arch == LLM_ARCH_GEMMA4 || arch == LLM_ARCH_GEMMA4_ASSISTANT) {
-             continue; // FIXME: ISWA KV cache initialization needs more fixture params
+@@ -1530,6 +1533,9 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
+         if (arch == LLM_ARCH_EAGLE3 || arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+             continue;
          }
 +        if (arch == LLM_ARCH_DORY) {
 +            continue; // needs the recurrence fixture; upstream's own Dory test is not carried (README, 0108)
 +        }
-         if (arch == LLM_ARCH_EAGLE3 || arch == LLM_ARCH_DFLASH) {
-             continue;
-         }
+ 
+         const bool encode = arch == LLM_ARCH_T5 || arch == LLM_ARCH_DREAM || arch == LLM_ARCH_LLADA || arch == LLM_ARCH_LLADA_MOE || arch == LLM_ARCH_RND1;
+         for (bool moe : {false, true}) {

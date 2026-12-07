@@ -1,0 +1,159 @@
+0253: the grouped expert matvec's rule bodies in kq_i8_ops.inc (the three addressing helpers and the gate) and the IQ4_NL kernel text at the end of mul_mv_iq_q8_1.cl inside #ifdef KQ_IDG, one work-group a route tile of 8 pairs calling today's per-pair body once a pair.
+
+diff --git a/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc b/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc
+index 14d523ee3..047e3b198 100644
+--- a/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc
++++ b/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc
+@@ -139,18 +139,22 @@ static inline int kq_i8_col(int p, int n_used, int ne11) {
+     return ne11 > 0 ? (i % ne11) + t * ne11 : t;
+ }
+ 
+-// ---- 0251 (RED STUB): the grouped expert matvec's addressing ----
+-// The rule (design note 1.8.5-01, section A): a routed pair k of a [n_used, n_tok] ids tensor
+-// sits in a group of one expert's route tile at slot = k % n_used and token k / n_used; the
+-// activation column of that pair is (slot % ne11) + token * ne11, the same form as kq_i8_col.
+-// These three sit in the SHARED part: 0254's second program gets this file prepended, so from
+-// then on one text serves the host test and the grouped kernels. Until that prepend exists the
+-// kernel side is not reached and the test of these three is a rule test of the shared text.
+-// The bodies come with the implementation; the stub returns -1 for every argument so the test
+-// of the rule is red before them.
+-static inline int kq_idg_slot(int k, int n_used) { (void) k; (void) n_used; return -1; }
+-static inline int kq_idg_tok(int k, int n_used)  { (void) k; (void) n_used; return -1; }
+-static inline int kq_idg_col(int i, int t, int ne11) { (void) i; (void) t; (void) ne11; return -1; }
++// ---- the grouped expert matvec's addressing (the shared part) ----
++// The rule: a routed pair k of a [n_used, n_tok] ids tensor sits at slot k % n_used and token
++// k / n_used (the route's pair index is token * n_used + slot); its activation column is
++// (slot % ne11) + token * ne11, the same form as kq_i8_col. With a broadcast b (ne11 = 1, the
++// served gate/up) a token's n_used slots share one column, so the activation is stored once a
++// column and not once a pair. These three sit in the SHARED part: the grouped matvec's program
++// gets this file prepended (load_cl_kernels), so one text serves the host test and the kernels.
++// KQ_IDG_RED == 2 is the CPU test's mutation of the column (the modulo dropped); it reads past
++// the activation buffer at small T, so it is never defined in a product or kernel build.
++static inline int kq_idg_slot(int k, int n_used) { return k % n_used; }
++static inline int kq_idg_tok(int k, int n_used)  { return k / n_used; }
++#if defined(KQ_IDG_RED) && KQ_IDG_RED == 2
++static inline int kq_idg_col(int i, int t, int ne11) { return i + t * ne11; }
++#else
++static inline int kq_idg_col(int i, int t, int ne11) { return (i % ne11) + t * ne11; }
++#endif
+ 
+ // ---- host-only: the dispatch rule, the format list and the launch sizing ----
+ // Nothing below is called by the kernels: it is the backend's and the test's
+@@ -341,26 +345,51 @@ static inline int kq_i8_xt64_refusal(int xt_wanted, int wide, int kernel64_built
+ // the tile in pairs the route cuts and the kernel carries: 64 when the gate passes, else 32
+ static inline int kq_i8_tile_pairs(int refusal) { return refusal == KQ_I8_XT_OK ? 64 : 32; }
+ 
+-// ---- 0251 (RED STUB): the gate of the grouped expert matvec (host-only) ----
+-// The rule (design note 1.8.5-01, section A): the tests run in the order NOT_ASKED (the switch
+-// did not ask), ROWS (n_tok under GGML_OPENCL_KQ_ID_GROUP_MIN or over 8), NOT_BUILT (the type's
++// ---- the gate of the grouped expert matvec (host-only) ----
++// The rule: the grouped matvec of a MUL_MAT_ID whose weights are plain card-resident IQ4_NL or
++// Q8_0 tensors takes a launch at 2..8 rows and min_rows (GGML_OPENCL_KQ_ID_GROUP_MIN) at least;
++// GGML_OPENCL_KQ_ID_GROUP=1 asks for it (only that exact text). The tests run in the order
++// NOT_ASKED (the switch did not ask), ROWS (n_tok under min_rows or over 8), NOT_BUILT (the type's
+ // grouped kernel or the route kernel is missing), SG (sub-group size other than 16), CACHE (an
+ // expert cache's slots / bank), TYPE (a type the arm has no kernel for), SHAPE (ne00 not a
+-// multiple of 32, ne01 not positive, n_used outside 1..16, more than 512 experts, ne11 neither 1
+-// nor n_used, or fewer experts than slots). The verdict's name is the DOWNGRADE line's reason=.
+-// 0254 calls this at the head of the !gemm branch of ggml_cl_mul_mat_id_kq and in
+-// ggml_cl_mul_mat_id_q8_0 after its expert-cache refusal. The body comes with the implementation;
+-// the stub answers NOT_ASKED for every input, so the gate's test is red before it.
++// multiple of 32, ne01 not positive, n_used outside 1..16, more than 512 experts -- the route
++// kernel's counters -- ne11 neither 1 nor n_used, or fewer experts than slots); anything else is
++// OK. The verdict's name is the DOWNGRADE line's reason=. The dispatch calls this at the head of
++// the !gemm branch of ggml_cl_mul_mat_id_kq and in ggml_cl_mul_mat_id_q8_0 after its
++// expert-cache refusal. KQ_IDG_RED == 1 is the CPU test's mutation of the row bound (n_tok > 8
++// dropped).
+ enum { KQ_IDG_OK = 0, KQ_IDG_NOT_ASKED, KQ_IDG_ROWS, KQ_IDG_NOT_BUILT, KQ_IDG_SG, KQ_IDG_CACHE, KQ_IDG_TYPE,
+        KQ_IDG_SHAPE };
+-static inline const char * kq_idg_reason(int r) { (void) r; return ""; }
+-static inline int kq_idg_wanted(const char * env) { (void) env; return 0; }            // "1" -> 1, else 0
+-static inline int kq_idg_min_rows(const char * env) { (void) env; return 0; }          // "2".."8" -> it, else 4
++static inline const char * kq_idg_reason(int r) {
++    return r == KQ_IDG_OK ? "ok" : r == KQ_IDG_NOT_ASKED ? "not-asked" : r == KQ_IDG_ROWS ? "rows" :
++           r == KQ_IDG_NOT_BUILT ? "not-built" : r == KQ_IDG_SG ? "sg8" : r == KQ_IDG_CACHE ? "expert-cache" :
++           r == KQ_IDG_TYPE ? "type" : r == KQ_IDG_SHAPE ? "shape" : "unknown";
++}
++// the switch as asked: only the exact text "1" is on
++static inline int kq_idg_wanted(const char * env) {
++    return env != 0 && env[0] == '1' && env[1] == 0 ? 1 : 0;
++}
++// the smallest row count the arm takes: only the one-character texts "2" .. "8", else 4
++static inline int kq_idg_min_rows(const char * env) {
++    return env != 0 && env[0] >= '2' && env[0] <= '8' && env[1] == 0 ? env[0] - '0' : 4;
++}
+ static inline int kq_idg_refusal(int asked, int min_rows, int built, int sg, int cache_src, int type_ok,
+                                  long ne00, long ne01, long n_expert, long n_used, long ne11, long n_tok) {
+-    (void) asked; (void) min_rows; (void) built; (void) sg; (void) cache_src; (void) type_ok; (void) ne00;
+-    (void) ne01; (void) n_expert; (void) n_used; (void) ne11; (void) n_tok;
+-    return KQ_IDG_NOT_ASKED;
++    if (asked == 0) return KQ_IDG_NOT_ASKED;
++#if defined(KQ_IDG_RED) && KQ_IDG_RED == 1
++    if (n_tok < min_rows) return KQ_IDG_ROWS;
++#else
++    if (n_tok < min_rows || n_tok > 8) return KQ_IDG_ROWS;
++#endif
++    if (built == 0) return KQ_IDG_NOT_BUILT;
++    if (sg != 16) return KQ_IDG_SG;
++    if (cache_src != 0) return KQ_IDG_CACHE;
++    if (type_ok == 0) return KQ_IDG_TYPE;
++    if (ne00 % 32 != 0 || ne01 <= 0 || n_used < 1 || n_used > 16 || n_expert > 512 ||
++        !(ne11 == 1 || ne11 == n_used) || n_expert < n_used) {
++        return KQ_IDG_SHAPE;
++    }
++    return KQ_IDG_OK;
+ }
+ 
+ // The group's mean routed pairs (rows) per expert. n_expert is the matrix's
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl b/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
+index 0573c047a..8b3d7321a 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
+@@ -2692,3 +2692,47 @@ kernel void kernel_mul_mv_idg_iq4_nl_q8_1(global const uchar * q, ulong offq, gl
+ }
+ 
+ #endif
++
++// ---- 0253: the grouped expert matvec's IQ4_NL kernel (GGML_OPENCL_KQ_ID_GROUP=1) ----
++// One work-group a route tile: a group is up to 8 routed pairs of one expert
++// (kernel_moe_route_tiles, tile 8). Every pair of the group is computed one after the other by
++// the per-pair body (mv_iq4_nl, unchanged, NCOLS = 1) over the same row band, so the band's
++// weight bytes come from card memory once for the group. The tile record is
++// (expert, first index into pairs[], pairs in this tile, 0); a pair index k is token * n_used +
++// slot, its activation column (slot % ne11) + token * ne11 (kq_idg_slot / _tok / _col). This
++// kernel is its own build: kq_i8_ops.inc + this file with -DKQ_IDG=1 (load_cl_kernels), so the
++// per-pair programs' text is today's. A slice past the device-side tile count returns at once.
++// KQ_IDG_RED == 3 is the card gate's mutation (the last pair of a group with two or more
++// skipped); it is never defined in a product build.
++#ifdef KQ_IDG
++
++__attribute__((intel_reqd_sub_group_size(16)))
++kernel void kernel_mul_mv_idg_iq4_nl_q8_1(global const uchar * q, ulong offq, global const half * dp,
++                                          global const char * xq, global const float * xd,
++                                          int n_used, int ne11,
++                                          global char * dst, ulong offd, ulong nb1, ulong nb2,
++                                          int ne00, int ne01, ulong res,
++                                          global const int * pairs, global const int4 * tiles,
++                                          global const int * ntiles) {
++    const int g = (int)get_group_id(2);
++    if (g >= ntiles[0]) return;
++    LOCAL_TABLES(2)
++    const int first_row = FIRST_ROW;
++    if (first_row >= ne01) return;
++    const int4 te = tiles[g];
++    for (int c = 0; c < te.z; ++c) {
++#if defined(KQ_IDG_RED) && KQ_IDG_RED == 3
++        if (te.z >= 2 && c == te.z - 1) continue;
++#endif
++        const int k = pairs[te.y + c];
++        const int i = kq_idg_slot(k, n_used);
++        const int t = kq_idg_tok(k, n_used);
++        const int col = kq_idg_col(i, t, ne11);
++        const int e = te.x;
++        mv_iq4_nl(q + offq, dp, ((ulong)e * ne01 + first_row) * (ne00 / 32), ne00 / 32, first_row, ne01,
++                  xq + (ulong)col * ne00, xd + (ulong)col * (ne00 / 32), res,
++                  (global float *)(dst + offd + t * nb2 + i * nb1), 0, (local const uint *)lsigns);
++    }
++}
++
++#endif

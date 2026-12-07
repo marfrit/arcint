@@ -1,8 +1,10 @@
+0211: opencl depth mix taken line level
+
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 7b04b8664..e43666627 100644
+index 8bd92869c..4292a0f95 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -21952,11 +21952,13 @@ static void ggml_cl_depth_mix(ggml_backend_t backend, const ggml_tensor * blocks
+@@ -27504,11 +27504,13 @@ static void ggml_cl_depth_mix(ggml_backend_t backend, const ggml_tensor * blocks
      size_t global_work_size[] = { (size_t) plan.nt*lsz, 1, 1 };
      size_t local_work_size[]  = { lsz, 1, 1 };
  

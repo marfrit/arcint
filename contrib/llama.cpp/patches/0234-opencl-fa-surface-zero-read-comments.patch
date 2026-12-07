@@ -1,7 +1,7 @@
 0234: the two FA kernels state the zero-read rule in their text: rows and tokens past the surface height read zeros and their results are dropped (comments only; mul_mm_kq_2d's wording, flash_attn_port's paragraph completed, flash_attn_dpas2's read macros annotated).
 
 diff --git a/ggml/src/ggml-opencl/kernels/flash_attn_dpas2.cl b/ggml/src/ggml-opencl/kernels/flash_attn_dpas2.cl
-index d3a63dd..591b8e8 100644
+index d3a63ddb4..591b8e89e 100644
 --- a/ggml/src/ggml-opencl/kernels/flash_attn_dpas2.cl
 +++ b/ggml/src/ggml-opencl/kernels/flash_attn_dpas2.cl
 @@ -67,6 +67,10 @@
@@ -16,7 +16,7 @@ index d3a63dd..591b8e8 100644
  ushort16 __builtin_IB_subgroup_block_read_flat_u16_m8k16v2(long base, int w, int h, int p, int2 c);
  uint8   __builtin_IB_subgroup_block_read_flat_transpose_u32_k8(long base, int w, int h, int p, int2 c);
 diff --git a/ggml/src/ggml-opencl/kernels/flash_attn_port.cl b/ggml/src/ggml-opencl/kernels/flash_attn_port.cl
-index 1767e77..7101447 100644
+index 1767e7747..7101447da 100644
 --- a/ggml/src/ggml-opencl/kernels/flash_attn_port.cl
 +++ b/ggml/src/ggml-opencl/kernels/flash_attn_port.cl
 @@ -50,8 +50,9 @@

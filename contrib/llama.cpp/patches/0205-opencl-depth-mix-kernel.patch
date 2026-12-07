@@ -1,20 +1,22 @@
+0205: diff --git a/ggml/src/ggml-opencl/CMakeLists.txt b/ggml/src/ggml-opencl/CMakeLists.txt
+
 diff --git a/ggml/src/ggml-opencl/CMakeLists.txt b/ggml/src/ggml-opencl/CMakeLists.txt
-index 63a481f..1d9faef 100644
+index 0659c1c61..fe61c4df5 100644
 --- a/ggml/src/ggml-opencl/CMakeLists.txt
 +++ b/ggml/src/ggml-opencl/CMakeLists.txt
-@@ -109,6 +109,7 @@ set(GGML_OPENCL_KERNELS
-     fill
+@@ -187,6 +187,7 @@ set(GGML_OPENCL_KERNELS
+     fwht
      clamp
      norm_clip
 +    depth_mix
      cpy
      cvt
-     diag_mask_inf
+     diag
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 239983e..47604d5 100644
+index 8b3067743..d8aa2d193 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -726,6 +726,13 @@ static std::map<std::string, uint64_t> g_cl_downgrades;
+@@ -741,6 +741,12 @@ static std::map<std::string, uint64_t> g_cl_downgrades;
  
  static void ggml_cl_bounds(const char * arm, const char * which, cl_mem buf, size_t upto);   // 0198: defined below, used by the port arm
  static void ggml_cl_downgrade(const char * fmt, ...) GGML_ATTRIBUTE_FORMAT(1, 2);
@@ -23,21 +25,20 @@ index 239983e..47604d5 100644
 +static cl_kernel ggml_cl_depth_mix_kernel(ggml_backend_opencl_context * backend_ctx);
 +static void ggml_cl_depth_mix(ggml_backend_t backend, const ggml_tensor * blocks, const ggml_tensor * cur, ggml_tensor * dst);
 +// 0178's bounds helper, defined below supports_op
-+static void ggml_cl_bounds(const char * arm, const char * which, cl_mem buf, size_t upto);
 +static void ggml_cl_bounds_always(const char * arm, const char * which, cl_mem buf, size_t upto);
+ static void ggml_cl_downgrade_few_gemm(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * src0, int ncols);
  static void ggml_cl_downgrade(const char * fmt, ...) {
      char buf[256];
-     va_list args;
-@@ -991,6 +998,7 @@ struct ggml_backend_opencl_context {
+@@ -1033,6 +1039,7 @@ struct ggml_backend_opencl_context {
      cl_program program_moe_add_id_glu;
      cl_program program_clamp;
      cl_program program_norm_clip;
 +
      cl_program program_cvt;
-     cl_program program_diag_mask_inf;
      cl_program program_gelu;
-@@ -1077,6 +1085,12 @@ struct ggml_backend_opencl_context {
-     cl_kernel kernel_fill_f16 = nullptr;
+     cl_program program_gemv_noshuffle_general;
+@@ -1121,6 +1128,12 @@ struct ggml_backend_opencl_context {
+     cl_kernel kernel_arange_f32;
      cl_kernel kernel_clamp, kernel_clamp_nc;
      cl_kernel kernel_norm_clip_f32;
 +    // 0205: Inkling 2 Mini's depth attention (depth_mix.cl), one token a work-group,
@@ -47,9 +48,9 @@ index 239983e..47604d5 100644
 +    int       depth_mix_calls_graph = 0;   // GGML_OPENCL_DEPTH_MIX_STATS=1: launches a graph
 +    int       depth_mix_nodes_graph = 0;   // and the nodes the graph handed it
      cl_kernel kernel_geglu, kernel_reglu, kernel_swiglu, kernel_swiglu_oai, kernel_swiglu_clamp, kernel_geglu_erf,
-               kernel_geglu_quick, kernel_geglu_f16, kernel_reglu_f16, kernel_swiglu_f16, kernel_swiglu_clamp_f16,
+               kernel_geglu_quick, kernel_geglu_f16, kernel_reglu_f16, kernel_swiglu_f16, kernel_swiglu_oai_f16, kernel_swiglu_clamp_f16,
                kernel_geglu_erf_f16, kernel_geglu_quick_f16, kernel_situ_f32;
-@@ -12397,6 +12411,13 @@ static bool ggml_cl_fa_paged_timeline();    // 0130p: the roll-up and the summar
+@@ -15814,6 +15827,13 @@ static int ggml_cl_fa_paged_verify_mode();   // 0130d: the graph start and the s
  static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
      ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
      backend_ctx->graph_gen++;
@@ -63,7 +64,7 @@ index 239983e..47604d5 100644
      // 0130d: the previous graph's pre/post pairs: their events are waited here, the frame's
      // first point that is not inside a dispatch
      if (ggml_cl_fa_paged_verify_mode() == 3 && g_fa_paged_verify3_ctx)
-@@ -12709,6 +12730,23 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+@@ -16121,6 +16141,23 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
                        backend_ctx->ngpt_fused, cgraph->n_nodes, backend_ctx->ngpt_inplace, backend_ctx->ngpt_refused);
      }
  
@@ -87,8 +88,8 @@ index 239983e..47604d5 100644
      return GGML_STATUS_SUCCESS;
  }
  
-@@ -13464,6 +13502,32 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
-             return (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) && ggml_is_contiguous(op);
+@@ -17180,6 +17217,32 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+             return op->type == GGML_TYPE_F32 && ggml_is_contiguous(op);
          case GGML_OP_CLAMP:
              return op->src[0]->type == GGML_TYPE_F32;
 +        case GGML_OP_DEPTH_MIX: {
@@ -120,7 +121,7 @@ index 239983e..47604d5 100644
          case GGML_OP_NORM_CLIP:
              return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
                     ggml_is_contiguous_rows(op->src[0]) &&
-@@ -21708,6 +21772,152 @@ static void ggml_cl_norm_clip(ggml_backend_t backend, const ggml_tensor * src0,
+@@ -27276,6 +27339,152 @@ static void ggml_cl_norm_clip(ggml_backend_t backend, const ggml_tensor * src0,
      backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
  }
  
@@ -273,7 +274,7 @@ index 239983e..47604d5 100644
  static void ggml_cl_clamp(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
      GGML_ASSERT(src0);
      GGML_ASSERT(src0->extra);
-@@ -34260,6 +34470,14 @@ static bool ggml_cl_bounds_on() {
+@@ -43500,6 +43709,14 @@ static bool ggml_cl_bounds_on() {
      }();
      return on;
  }
@@ -288,7 +289,7 @@ index 239983e..47604d5 100644
  static void ggml_cl_bounds(const char * arm, const char * which, cl_mem buf, size_t upto) {
      if (!ggml_cl_bounds_on()) {
          return;
-@@ -42848,6 +43066,12 @@ bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor * tensor
+@@ -54485,6 +54702,12 @@ bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor * tensor
              }
              func = ggml_cl_norm_clip;
              break;
@@ -303,7 +304,7 @@ index 239983e..47604d5 100644
                  return false;
 diff --git a/ggml/src/ggml-opencl/kernels/depth_mix.cl b/ggml/src/ggml-opencl/kernels/depth_mix.cl
 new file mode 100644
-index 0000000..bdebf46
+index 000000000..bdebf467f
 --- /dev/null
 +++ b/ggml/src/ggml-opencl/kernels/depth_mix.cl
 @@ -0,0 +1,309 @@

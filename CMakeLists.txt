@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(arcint VERSION 1.8.4 LANGUAGES CXX)
+project(arcint VERSION 1.9.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -117,6 +117,20 @@ target_include_directories(arcint_core PUBLIC
 # read as "gone". poll has neither the fd limit nor the errno ambiguity.
 target_compile_definitions(arcint_core PUBLIC CPPHTTPLIB_USE_POLL)
 target_link_libraries(arcint_core PUBLIC arcint_vendor Threads::Threads arcint_peg)
+
+# The stored-output-ids red cases (src/api/responses.cpp, responses_state.cpp, responses_stream.cpp;
+# tests/test_responses_outids.cpp): 1 the splice not applied, 2 the byte-prefix test skipped, 3 a dropped
+# reasoning block ignored, 4 an entry without output ids spliced, 5 the INFO line on the spliced route,
+# 6 the INFO line on every fallback, 7 a part's -1 kept as an id, 8 the output ids not counted in the
+# entry's bytes, 9 output_ids_stored always true, 10 the stream's terminal without output_ids, 11 the
+# stream stores no ids, 12 the splice without the stored prompt ids, 13 the keys without the request
+# field, 14 the non-streamed body without output_ids. A test build only; three sources take it.
+set(ARCINT_OUTIDS_RED "0" CACHE STRING "stored-output-ids red-case mutant (0: none; a test build only)")
+if(NOT ARCINT_OUTIDS_RED STREQUAL "0")
+  message(WARNING "ARCINT_OUTIDS_RED=${ARCINT_OUTIDS_RED}: a stored-output-ids red-case build, not for serving")
+endif()
+set_property(SOURCE src/api/responses.cpp src/api/responses_state.cpp src/api/responses_stream.cpp
+             APPEND PROPERTY COMPILE_DEFINITIONS ARCINT_OUTIDS_RED=${ARCINT_OUTIDS_RED})
 
 # TLS (--tls-cert/--tls-key) needs httplib's OpenSSL server. Off by default: the
 # default build neither finds nor links OpenSSL, so the package's Depends stay
@@ -363,6 +377,7 @@ if(ARCINT_TESTS)
     tests/test_text.cpp
     tests/test_config.cpp
     tests/test_swa_window.cpp
+    tests/test_prefix_reuse.cpp
     tests/test_verify_walk.cpp
     tests/test_walk_feed.cpp
     tests/test_mtp_trace.cpp
@@ -393,6 +408,7 @@ if(ARCINT_TESTS)
     tests/test_dory_request.cpp
     tests/test_gemma4.cpp
     tests/test_inkling.cpp
+    tests/test_qwen4_template.cpp
     tests/test_markers.cpp
     tests/test_stream_utf8.cpp
     tests/test_stop_think_ids.cpp
@@ -405,6 +421,7 @@ if(ARCINT_TESTS)
     tests/test_tokenize_once.cpp
     tests/test_disconnect.cpp
     tests/test_responses.cpp
+    tests/test_responses_outids.cpp
     tests/test_metrics.cpp
     tests/test_slots.cpp
     tests/test_auth.cpp
@@ -946,6 +963,14 @@ if(ARCINT_TESTS)
                      "${Python3_EXECUTABLE}"
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_gdn_replay_model_branches.py")
     set_tests_properties(gdn-replay-model-branches PROPERTIES LABELS unit)
+    # 0354: under GDN record replay rs_rep_n has no reader (the upstream replay op reads it, the
+    # record-replay op does not), so it is created only without record replay; the unread input
+    # had no buffer and the first decode's set_input_rep hit GGML_ASSERT(buffer).
+    add_test(NAME gdn-replay-rep-n
+             COMMAND "${CMAKE_COMMAND}" -E env "LLAMA_SRC=${ARCINT_LLAMA_DIR}" "PYTHONDONTWRITEBYTECODE=1"
+                     "${Python3_EXECUTABLE}"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_gdn_replay_rep_n.py")
+    set_tests_properties(gdn-replay-rep-n PROPERTIES LABELS unit)
     # 0131j: the KV window's copy-queue overlap keeps the slots' last readers across a
     # graph boundary, flushes the waited compute marker, and keys the prefetch reuse by the
     # layer's host store (the 1.7.0 release review's three overlap orderings).
@@ -1046,6 +1071,136 @@ if(ARCINT_TESTS)
     target_compile_options(arcint-loop-control PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME loop-control COMMAND arcint-loop-control)
     set_tests_properties(loop-control PROPERTIES LABELS unit)
+    # patch 0263 (red until the switch defaults are implemented): the four Inkling switches parsed
+    # in their pure functions, and the source cell that every site of the model, the graph inputs
+    # and the backend reads one of them - so the three cannot disagree on what unset means
+    add_executable(arcint-inkling-defaults "${ARCINT_LLAMA_DIR}/tests/test-inkling-defaults.cpp")
+    target_link_libraries(arcint-inkling-defaults PRIVATE arcint_core)
+    target_include_directories(arcint-inkling-defaults PRIVATE "${ARCINT_LLAMA_DIR}/ggml/include")
+    add_test(NAME inkling-defaults COMMAND arcint-inkling-defaults)
+    set_tests_properties(inkling-defaults PROPERTIES LABELS unit)
+    add_test(NAME inkling-defaults-sites
+             COMMAND "${CMAKE_COMMAND}" -E env "LLAMA_SRC=${ARCINT_LLAMA_DIR}" "PYTHONDONTWRITEBYTECODE=1"
+                     "${Python3_EXECUTABLE}"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_inkling_defaults_sites.py")
+    set_tests_properties(inkling-defaults-sites PROPERTIES LABELS unit)
+    # patch 0274 (red until the one text rule is implemented): the four switches' texts parsed by
+    # the one helper, the source cell that every site hands it their text, and the site cell that
+    # runs the product's own reader sites one process a text
+    add_executable(arcint-inkling-switch-parse "${ARCINT_LLAMA_DIR}/tests/test-inkling-switch-parse.cpp")
+    target_link_libraries(arcint-inkling-switch-parse PRIVATE arcint_core)
+    target_include_directories(arcint-inkling-switch-parse PRIVATE "${ARCINT_LLAMA_DIR}/ggml/include")
+    add_test(NAME inkling-switch-parse COMMAND arcint-inkling-switch-parse)
+    set_tests_properties(inkling-switch-parse PROPERTIES LABELS unit)
+    add_test(NAME inkling-switch-sites-run
+             COMMAND "${CMAKE_COMMAND}" -E env "ARCINT_LLAMA_ARCHS=$<TARGET_FILE:arcint-llama-archs>"
+                     "PYTHONDONTWRITEBYTECODE=1" "${Python3_EXECUTABLE}"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_inkling_switch_sites_run.py")
+    set_tests_properties(inkling-switch-sites-run PROPERTIES LABELS unit TIMEOUT 900)
+    # 1.8.5 (red until the default lands): --llama-swa-window becomes three-state and an Inkling 2
+    # Mini unit runs the window-sized SWA cache by default - the parsed state, the per-model default,
+    # the Dory last_loop refusal, and the source cell for the load line's sites
+    add_executable(arcint-swa-window-default tests/test_swa_window_default.cpp)
+    target_link_libraries(arcint-swa-window-default PRIVATE arcint_core)
+    target_compile_options(arcint-swa-window-default PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME swa-window-default COMMAND arcint-swa-window-default)
+    set_tests_properties(swa-window-default PROPERTIES LABELS unit)
+    add_test(NAME swa-window-default-sites
+             COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
+                     "${Python3_EXECUTABLE}"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_swa_window_default_sites.py")
+    set_tests_properties(swa-window-default-sites PROPERTIES LABELS unit)
+    # patch 0276 (the Fusionator trace): the knob's rules, the writer's sequence, the adapter's sites and the
+    # launch counter's comparison; red until the implementation (0277-0279). The export run with the real
+    # validator (tests/python/test_ftrace_export_run.py) is a dev gate run by command, not a ctest.
+    add_executable(arcint-ggml-ftrace "${ARCINT_LLAMA_DIR}/tests/test-ggml-ftrace.cpp")
+    target_link_libraries(arcint-ggml-ftrace PRIVATE arcint_core)
+    target_include_directories(arcint-ggml-ftrace PRIVATE "${ARCINT_LLAMA_DIR}/ggml/include")
+    add_test(NAME ftrace-rules COMMAND arcint-ggml-ftrace)
+    set_tests_properties(ftrace-rules PROPERTIES LABELS unit)
+    add_test(NAME ftrace-writer-run
+             COMMAND "${CMAKE_COMMAND}" -E env "ARCINT_GGML_FTRACE=$<TARGET_FILE:arcint-ggml-ftrace>"
+                     "PYTHONDONTWRITEBYTECODE=1" "${Python3_EXECUTABLE}"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_ftrace_writer_run.py")
+    set_tests_properties(ftrace-writer-run PROPERTIES LABELS unit TIMEOUT 300)
+    add_test(NAME ftrace-sites
+             COMMAND "${CMAKE_COMMAND}" -E env "LLAMA_SRC=${ARCINT_LLAMA_DIR}" "PYTHONDONTWRITEBYTECODE=1"
+                     "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_ftrace_sites.py")
+    set_tests_properties(ftrace-sites PROPERTIES LABELS unit)
+    add_test(NAME ftrace-launch-compare
+             COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1" "${Python3_EXECUTABLE}"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_ftrace_launch_compare.py")
+    set_tests_properties(ftrace-launch-compare PROPERTIES LABELS unit)
+    # patch 0288 (red until the default lands): GGML_OPENCL_FUSE_CONV_ADD unset is `tail` - the helper's WARN
+    # names it and docs/switches.md states it; the value itself is the llama tree's conv-tail cell
+    add_test(NAME conv-add-default-text
+             COMMAND "${CMAKE_COMMAND}" -E env "LLAMA_SRC=${ARCINT_LLAMA_DIR}" "PYTHONDONTWRITEBYTECODE=1"
+                     "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_conv_add_default_text.py")
+    set_tests_properties(conv-add-default-text PROPERTIES LABELS unit)
+    # patch 0289 (the trace's fusion catalogue): the OpenCL backend's 19 declared fusions and their state rule, the
+    # writer's catalogue in a 1.1 header, the declaration's sites, and the reviewed op map; red until the
+    # implementation (0290, 0291) and the op map's commit. The run with the two validators
+    # (tests/python/test_ftrace_fusions_validate.py) is a dev gate run by command, not a ctest.
+    add_executable(arcint-opencl-fusions "${ARCINT_LLAMA_DIR}/tests/test-opencl-fusions.cpp")
+    target_link_libraries(arcint-opencl-fusions PRIVATE arcint_core)
+    target_include_directories(arcint-opencl-fusions PRIVATE "${ARCINT_LLAMA_DIR}/ggml/include"
+                               "${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl")
+    add_test(NAME ftrace-fusions-rules COMMAND arcint-opencl-fusions)
+    set_tests_properties(ftrace-fusions-rules PROPERTIES LABELS unit)
+    add_test(NAME ftrace-fusions-run
+             COMMAND "${CMAKE_COMMAND}" -E env "ARCINT_GGML_FTRACE=$<TARGET_FILE:arcint-ggml-ftrace>"
+                     "PYTHONDONTWRITEBYTECODE=1" "${Python3_EXECUTABLE}"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_ftrace_fusions_run.py")
+    set_tests_properties(ftrace-fusions-run PROPERTIES LABELS unit TIMEOUT 300)
+    add_test(NAME ftrace-fusions-sites
+             COMMAND "${CMAKE_COMMAND}" -E env "LLAMA_SRC=${ARCINT_LLAMA_DIR}" "PYTHONDONTWRITEBYTECODE=1"
+                     "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_ftrace_fusions_sites.py")
+    set_tests_properties(ftrace-fusions-sites PROPERTIES LABELS unit)
+    add_test(NAME fusionator-opmap
+             COMMAND "${CMAKE_COMMAND}" -E env "LLAMA_SRC=${ARCINT_LLAMA_DIR}" "PYTHONDONTWRITEBYTECODE=1"
+                     "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_fusionator_opmap.py")
+    set_tests_properties(fusionator-opmap PROPERTIES LABELS unit)
+    # patch 0293 (red until the op is implemented, 0294): the dynamic-tap convolution as one op - its rule on the
+    # served graph's shapes and strides, its switch through the one text rule, the model's, the backend's and the
+    # kernel's text; and the site cell that reserves the tiny inkling2_loop graph one process a switch text
+    add_executable(arcint-dyn-conv "${ARCINT_LLAMA_DIR}/tests/test-dyn-conv.cpp")
+    target_link_libraries(arcint-dyn-conv PRIVATE arcint_core)
+    target_include_directories(arcint-dyn-conv PRIVATE "${ARCINT_LLAMA_DIR}/ggml/include")
+    target_compile_definitions(arcint-dyn-conv PRIVATE
+        GGML_DYN_CONV_INKLING_PATH="${ARCINT_LLAMA_DIR}/src/models/inkling2.cpp"
+        GGML_DYN_CONV_OPENCL_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp"
+        GGML_DYN_CONV_CL_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/kernels/dyn_conv.cl"
+        GGML_DYN_CONV_SSM_CL_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/kernels/ssm_conv.cl")
+    add_test(NAME dyn-conv-rules COMMAND arcint-dyn-conv)
+    set_tests_properties(dyn-conv-rules PROPERTIES LABELS unit)
+    add_test(NAME dyn-conv-cell
+             COMMAND "${CMAKE_COMMAND}" -E env "ARCINT_LLAMA_ARCHS=$<TARGET_FILE:arcint-llama-archs>"
+                     "PYTHONDONTWRITEBYTECODE=1" "${Python3_EXECUTABLE}"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_dyn_conv_cell.py")
+    set_tests_properties(dyn-conv-cell PROPERTIES LABELS unit TIMEOUT 900)
+    # patch 0295 (red until the direct layout is implemented, 0296): every conv site as one op in the direct layout -
+    # its rule on the served graph's shapes and strides, the switch's mode word, the model's, the backend's and the
+    # kernels' text and the card-proven sources' bytes; the site cell for the mode word; and the conv state store's
+    # small source against the full CONCAT, byte for byte (a rule test on the CPU)
+    add_executable(arcint-conv-direct "${ARCINT_LLAMA_DIR}/tests/test-conv-direct.cpp")
+    target_link_libraries(arcint-conv-direct PRIVATE arcint_core)
+    target_include_directories(arcint-conv-direct PRIVATE "${ARCINT_LLAMA_DIR}/ggml/include")
+    target_compile_definitions(arcint-conv-direct PRIVATE
+        GGML_CONV_DIRECT_INKLING_PATH="${ARCINT_LLAMA_DIR}/src/models/inkling2.cpp"
+        GGML_CONV_DIRECT_OPENCL_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp"
+        GGML_CONV_DIRECT_CL_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/kernels/conv_direct.cl"
+        GGML_CONV_DIRECT_SSM_CL_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/kernels/ssm_conv.cl"
+        GGML_CONV_DIRECT_DYN_CL_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/kernels/dyn_conv.cl"
+        GGML_CONV_DIRECT_GRAPH_PATH="${ARCINT_LLAMA_DIR}/src/llama-graph.cpp")
+    add_test(NAME conv-direct-rules COMMAND arcint-conv-direct)
+    set_tests_properties(conv-direct-rules PROPERTIES LABELS unit)
+    add_test(NAME conv-direct-cell
+             COMMAND "${CMAKE_COMMAND}" -E env "ARCINT_LLAMA_ARCHS=$<TARGET_FILE:arcint-llama-archs>"
+                     "PYTHONDONTWRITEBYTECODE=1" "${Python3_EXECUTABLE}"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_conv_direct_cell.py")
+    set_tests_properties(conv-direct-cell PROPERTIES LABELS unit TIMEOUT 900)
+    add_test(NAME conv-store-rules COMMAND arcint-llama-archs -s 1 --conv-store-cell)
+    set_tests_properties(conv-store-rules PROPERTIES LABELS unit)
   endif()
 endif()
 

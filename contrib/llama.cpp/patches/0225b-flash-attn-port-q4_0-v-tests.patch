@@ -1,8 +1,10 @@
+0225b: diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index c5c8bdc94..1fa095839 100644
+index 239b62234..5a7082dc7 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -10008,6 +10008,9 @@ struct test_flash_attn_ext : public test_case {
+@@ -12033,6 +12033,9 @@ struct test_flash_attn_ext : public test_case {
      // 0223: a key split case (port 1): with GGML_OPENCL_FA_PORT_SPLIT=1 its launch must split
      // (p > 1, the rule's p). Named in vars() only when set, so the other cases keep their names
      const int32_t split_case;
@@ -12,7 +14,7 @@ index c5c8bdc94..1fa095839 100644
      // 0223 (GGML_TEST_FA_PORT_SEAM only): cells [lo, hi) taken as empty, so that a CPU run shows what a
      // kernel that loses those keys (a split's lost seam block, RED=13) does to the answer
      std::vector<std::array<int64_t, 2>> hide_cells;
-@@ -10017,6 +10020,11 @@ struct test_flash_attn_ext : public test_case {
+@@ -12042,6 +12045,11 @@ struct test_flash_attn_ext : public test_case {
          if (split_case != 0) {
              s += ",split_case=" + std::to_string(split_case);
          }
@@ -24,21 +26,21 @@ index c5c8bdc94..1fa095839 100644
          return s;
      }
  
-@@ -10101,11 +10109,11 @@ struct test_flash_attn_ext : public test_case {
-                         bool kv_view = true, bool v_is_view_of_k = false, int64_t n_kv_max = 0,
+@@ -12126,11 +12134,11 @@ struct test_flash_attn_ext : public test_case {
+                         bool kv_view = true, bool v_is_view_of_k = false, int64_t n_kv_max = 0, int64_t q_head_padding = 0, int64_t mask_heads = 1, bool mask_padded = false,
                          bool bias = false, int64_t n_bins = 0, bool sinks_zeros = false,
                          int32_t port = 0, int32_t wrap = 0, int32_t window = 0, int64_t n_empty = 0, float pad_bias = 0.0f,
 -                        int32_t split_case = 0)
 +                        int32_t split_case = 0, float v_amp = 0.0f)
          : hsk(hsk), hsv(hsv), nh(nh), nr23(nr23), kv(kv), nb(nb), mask(mask), sinks(sinks), max_bias(max_bias), logit_softcap(logit_softcap), prec(prec),
-           type_K(type_K), type_V(type_V), permute(permute), kv_view(kv_view), v_is_view_of_k(v_is_view_of_k), n_kv_max(n_kv_max),
+           type_K(type_K), type_V(type_V), permute(permute), kv_view(kv_view), v_is_view_of_k(v_is_view_of_k), n_kv_max(n_kv_max), q_head_padding(q_head_padding), mask_heads(mask_heads), mask_padded(mask_padded),
            bias(bias), n_bins(n_bins), sinks_zeros(sinks_zeros), port(port), wrap(wrap), window(window), n_empty(n_empty), pad_bias(pad_bias),
 -          split_case(split_case) {}
 +          split_case(split_case), v_amp(v_amp) {}
  
      ggml_tensor * build_graph(ggml_context * ctx) override {
          const int64_t hsk_padded = GGML_PAD(hsk, ggml_blck_size(type_K));
-@@ -10261,8 +10269,8 @@ struct test_flash_attn_ext : public test_case {
+@@ -12290,8 +12298,8 @@ struct test_flash_attn_ext : public test_case {
              ggml_tensor * base = tv->view_src ? tv->view_src : tv;
              const size_t off = tv->view_src ? tv->view_offs : 0;
              std::vector<uint8_t> buf(ggml_nbytes(base), 0);
@@ -49,7 +51,7 @@ index c5c8bdc94..1fa095839 100644
                  // that depends on (head, key, q8_0 block) - 0.25 .. 2, so that neighbouring
                  // blocks have different scales and a scale taken from the wrong block, or
                  // applied twice, moves the answer - then ggml's own quantizer, a (key, head) a
-@@ -10272,13 +10280,14 @@ struct test_flash_attn_ext : public test_case {
+@@ -12301,13 +12309,14 @@ struct test_flash_attn_ext : public test_case {
                  static const bool flat = getenv("GGML_TEST_FA_PORT_FLAT_AMP") != nullptr;
                  GGML_ASSERT(tv->ne[3] == 1 && tv->ne[0] % 32 == 0);
                  std::vector<float> row(tv->ne[0]);
@@ -67,9 +69,22 @@ index c5c8bdc94..1fa095839 100644
                      GGML_ASSERT(off + i1*tv->nb[1] + i2*tv->nb[2] + rb <= buf.size());
                  }
                  // the base's only write, and all of it: offset 0, its full byte size (zero where
-@@ -14860,6 +14869,32 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15086,6 +15095,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                  1, 0, 0, c[2], 0.0f, 1));
          }
+     }
++    // 0225: the same three with a q8_0 K and a q4_0 V
++    for (auto c : std::vector<std::array<int64_t, 3>>{ { 16384, 1024, 0 }, { 12288, 36, 0 }, { 16384, 64, 8000 } }) {
++        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, c[0], c[1], true, true, 0, 0,
++            GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, {0, 2, 1, 3}, false, false, 0, true, 1025, false,
++            1, 0, 0, c[2], 0.0f, 1));
++    }
+     // 0223: the price of the 128-block floor (a scoping choice against 0045 / CUDA, which have none):
+     // the 4k global call the floor keeps unsplit (kv 4096 x nb 1024) and the short turn it limits
+     // (kv 8192 x nb 32: p 2 with the floor, p 6 on the B60 without it). Not split cases: the window runs
+@@ -18571,6 +18586,32 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+             GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false, false, 0, true, 1025, false,
+             2, (int32_t) c[2], (int32_t) c[3], c[4]));
      }
 +    // 0225: the port on a q8_0 K with a q4_0 V (the kernel's PORT_KV8 + PORT_V4 build; the Inkling unit's 8:4 cache), the
 +    // model's layout (V nb [18, 576, 72]): the five q8_0 port shapes and the three key-split shapes (split_case). Bound:
@@ -100,20 +115,7 @@ index c5c8bdc94..1fa095839 100644
      // 0199: a table whose pad bin is not zero, with keys far past the extent (2,200 keys, no
      // window): the port must read the bin (GGML_OPENCL_FA_PORT_RED=4 assumes zero and must
      // FAIL this case), and its twin gives today's kernels the same table
-@@ -15282,6 +15317,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
-                 1, 0, 0, c[2], 0.0f, 1));
-         }
-     }
-+    // 0225: the same three with a q8_0 K and a q4_0 V
-+    for (auto c : std::vector<std::array<int64_t, 3>>{ { 16384, 1024, 0 }, { 12288, 36, 0 }, { 16384, 64, 8000 } }) {
-+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, c[0], c[1], true, true, 0, 0,
-+            GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, {0, 2, 1, 3}, false, false, 0, true, 1025, false,
-+            1, 0, 0, c[2], 0.0f, 1));
-+    }
-     // 0223: the price of the 128-block floor (a scoping choice against 0045 / CUDA, which have none):
-     // the 4k global call the floor keeps unsplit (kv 4096 x nb 1024) and the short turn it limits
-     // (kv 8192 x nb 32: p 2 with the floor, p 6 on the B60 without it). Not split cases: the window runs
-@@ -16183,6 +16224,10 @@ static const int FA_PORT_EVAL_PORT2_Q8  = 2;
+@@ -20411,6 +20452,10 @@ static const int FA_PORT_EVAL_PORT2_Q8  = 2;
  // at the B60's wave (200) and the B70's (320) once GGML_OPENCL_FA_PORT_SPLIT=1
  static const int FA_PORT_EVAL_SPLIT     = 3;
  static const int FA_PORT_EVAL_SPLIT_Q8  = 3;
@@ -124,7 +126,7 @@ index c5c8bdc94..1fa095839 100644
  
  static std::vector<std::unique_ptr<test_case>> make_test_cases_eval();
  
-@@ -16195,13 +16240,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval();
+@@ -20423,13 +20468,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval();
  static bool test_fa_port_decisions() {
      const bool red = getenv("GGML_TEST_FA_PORT_ROUTE_RED") != nullptr;
      auto cases = make_test_cases_eval();
@@ -135,13 +137,13 @@ index c5c8bdc94..1fa095839 100644
          if (fa == nullptr || fa->port == 0) {
              continue;
          }
--        const bool q8 = fa->type_K == GGML_TYPE_Q8_0;
+-        const bool q8 = fa->type_K == GGML_TYPE_Q8_0;   // 0223: this tree counts port=1 cases by type here
 +        const bool q84 = fa->type_K == GGML_TYPE_Q8_0 && fa->type_V == GGML_TYPE_Q4_0;
-+        const bool q8 = fa->type_K == GGML_TYPE_Q8_0 && !q84;
++        const bool q8 = fa->type_K == GGML_TYPE_Q8_0 && !q84;   // 0223: this tree counts port=1 cases by type here
          if (fa->port == 2) {
              if (q8) { n2_q8++; continue; }
              n2++; n2_pad += fa->pad_bias != 0.0f;
-@@ -16216,8 +16262,8 @@ static bool test_fa_port_decisions() {
+@@ -20444,8 +20490,8 @@ static bool test_fa_port_decisions() {
                     (long long) fa->kv, (long long) fa->nb, (long long) fa->n_empty, p60, p70,
                     fa_port_split_blocks(fa->kv, p60), fa_port_split_blocks(fa->kv, p70), sok ? "OK" : "FAIL, a split case the rule does not split");
              n_fail += !sok;
@@ -152,7 +154,7 @@ index c5c8bdc94..1fa095839 100644
          ggml_init_params params = { ggml_tensor_overhead()*64 + ggml_graph_overhead(), NULL, true };
          ggml_context * ctx = ggml_init(params);
          ggml_tensor * op = fa->build_graph(ctx);
-@@ -16229,8 +16275,10 @@ static bool test_fa_port_decisions() {
+@@ -20457,8 +20503,10 @@ static bool test_fa_port_decisions() {
              lau[gqa_wide] = fa_port_gate_at_launch(op, red ? 0 : 1, gqa_wide, 1, 4096, 256, 1, &wl[gqa_wide]);
              ok = ok && sup != 0 && lau[gqa_wide] == sup;
          }
@@ -165,21 +167,19 @@ index c5c8bdc94..1fa095839 100644
                 sup ? "ACCEPT" : "refuse ", sup ? "" : ws, lau[0] ? "ACCEPT" : "refuse ", lau[0] ? "" : wl[0],
                 lau[1] ? "ACCEPT" : "refuse ", lau[1] ? "" : wl[1], ok ? "OK" : "FAIL");
          n_fail += !ok;
-@@ -16239,9 +16287,10 @@ static bool test_fa_port_decisions() {
+@@ -20467,8 +20515,9 @@ static bool test_fa_port_decisions() {
      const bool counts = n1 == FA_PORT_EVAL_PORT1 && n1_pad == FA_PORT_EVAL_PORT1_PAD &&
                          n2 == FA_PORT_EVAL_PORT2 && n2_pad == FA_PORT_EVAL_PORT2_PAD &&
                          n1_q8 == FA_PORT_EVAL_PORT1_Q8 && n2_q8 == FA_PORT_EVAL_PORT2_Q8 &&
 -                        ns == FA_PORT_EVAL_SPLIT && ns_q8 == FA_PORT_EVAL_SPLIT_Q8;
--    printf("  eval cases: f16 port=1 %d (pad %d), port=2 %d (pad %d); q8_0 port=1 %d, port=2 %d; split f16 %d, q8_0 %d: %s\n",
--           n1, n1_pad, n2, n2_pad, n1_q8, n2_q8, ns, ns_q8,
+-    printf("  eval cases: f16 port=1 %d (pad %d), port=2 %d (pad %d); q8_0 port=1 %d, port=2 %d; split f16 %d, q8_0 %d: %s\n", n1, n1_pad, n2, n2_pad, n1_q8, n2_q8, ns, ns_q8,
 +                        ns == FA_PORT_EVAL_SPLIT && ns_q8 == FA_PORT_EVAL_SPLIT_Q8 &&
 +                        n1_q84 == FA_PORT_EVAL_PORT1_Q84 && ns_q84 == FA_PORT_EVAL_SPLIT_Q84;
-+    printf("  eval cases: f16 port=1 %d (pad %d), port=2 %d (pad %d); q8_0 port=1 %d, port=2 %d; split f16 %d, q8_0 %d; q8_0:q4_0 port=1 %d, split %d: %s\n",
-+           n1, n1_pad, n2, n2_pad, n1_q8, n2_q8, ns, ns_q8, n1_q84, ns_q84,
++    printf("  eval cases: f16 port=1 %d (pad %d), port=2 %d (pad %d); q8_0 port=1 %d, port=2 %d; split f16 %d, q8_0 %d; q8_0:q4_0 port=1 %d, split %d: %s\n", n1, n1_pad, n2, n2_pad, n1_q8, n2_q8, ns, ns_q8, n1_q84, ns_q84,
             counts ? "as the table says" : "FAIL, the table above is stale");
      printf("  port decisions%s: %s\n", red ? " (the old dispatch order)" : "", n_fail == 0 && counts ? "OK" : "FAIL");
      return n_fail == 0 && counts;
-@@ -16517,14 +16566,14 @@ static bool test_fa_port_seam(ggml_backend_t backend) {
+@@ -21042,14 +21091,14 @@ static bool test_fa_port_seam(ggml_backend_t backend) {
              const double nmse = den > 0.0 ? num/den : 0.0, bound = base.max_nmse_err();
              const double margin = fa->type_K == GGML_TYPE_Q8_0 ? 10.0 : 1.5;   // 0223d: per type, see above
              const bool ok = nmse > margin * bound;
@@ -197,4 +197,4 @@ index c5c8bdc94..1fa095839 100644
 +    return n_fail == 0 && n_run == 18;   // 0225: the q8_0:q4_0 split cases too (9 cases x 2 waves)
  }
  
- // 0199q2: GGML_TEST_FA_PORT_KV8=1 (the CPU backend; no device): flash_attn_port.cl's q8_0
+ static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mode mode, const char * op_names_filter, const char * params_filter,

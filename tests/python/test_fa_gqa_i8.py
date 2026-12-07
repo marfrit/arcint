@@ -128,7 +128,7 @@ class FaGqaI8(unittest.TestCase):
         # between `__attribute__((intel_reqd_sub_group_size(16)))` and `kernel void`
         # takes the attribute for itself; the DPAS builtins then fail to compile, the
         # optional program build leaves the kernel null, and every paged case is
-        # declined on the card (window 226: 0 of 10 paged cases supported).
+        # declined on the card (a card window: 0 of 10 paged cases supported).
         i_attr = k.find("__attribute__((intel_reqd_sub_group_size(16)))")
         i_kern = k.find("kernel void flash_attn_gqa_dpas(")
         self.assertGreater(i_attr, 0, "the GQA kernel keeps its reqd sub-group size")

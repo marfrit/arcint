@@ -1,10 +1,10 @@
 0233: the int8 expert GEMM's refusal is named and logged: a forced GGML_OPENCL_KQ_MM_ID_I8 the gate turns away prints one DOWNGRADE line a key instead of disappearing into the fp16 tile (the pure rule in kq_i8_ops.inc, the unit rows in test-opencl-kq-i8).
 
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 910c4f4..33ce189 100644
+index 844cee3d9..fe34cd3ba 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -39352,6 +39352,19 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
+@@ -49968,6 +49968,19 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
      static const char * id2_env = getenv("GGML_OPENCL_KQ_MM_ID2");
      const bool id2_default = backend_ctx->kq_mm_sg != 8;
      const bool id2 = gemm && (id2_env == nullptr ? id2_default : atoi(id2_env) != 0) && backend_ctx->kernel_mul_mm_id2_kq_f16[ti] != nullptr;
@@ -25,7 +25,7 @@ index 910c4f4..33ce189 100644
      // 0190: the wide tile (512-column band a work-group) of the same program's
      // format, when GGML_OPENCL_KQ_MM_ID_I8_WIDE asks for it. Unset is off, so the
 diff --git a/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc b/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc
-index 8a29c34..ea6addc 100644
+index 8a29c34c2..ea6addc00 100644
 --- a/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc
 +++ b/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc
 @@ -167,6 +167,56 @@ static inline int kq_i8_mode(const char *env, int sg, int kernels) {
@@ -86,7 +86,7 @@ index 8a29c34..ea6addc 100644
  // GGML_OPENCL_KQ_MM_ID_I8_FMT: a comma or whitespace separated list of iq3_s
  // and iq4_nl (case-insensitive), the formats the int8 arm may take. Unset,
 diff --git a/tests/test-opencl-kq-i8.cpp b/tests/test-opencl-kq-i8.cpp
-index 02c5ea0..839b13a 100644
+index 02c5ea0ae..839b13a4c 100644
 --- a/tests/test-opencl-kq-i8.cpp
 +++ b/tests/test-opencl-kq-i8.cpp
 @@ -201,6 +201,42 @@ static void check_dispatch(void) {

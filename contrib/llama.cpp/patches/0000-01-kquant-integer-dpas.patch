@@ -1,20 +1,11 @@
 K-quant and IQ integer-dot and DPAS matmul
 
-Folded from the old patches: 0001, 0002, 0004, 0005, 0006, 0009, 0011, 0012, 0013, 0014.
-
-The Intel OpenCL matmul family for K-quant and IQ weights: the integer-dot GEMV, the XMX (DPAS) GEMM with 2D block loads and its tile search, the few-column and few-row variants, and the small decode ops around them.
-
-The old patch files (named in FOLDED.md) are history; the section for each old number
-in contrib/llama.cpp/README.md still describes its measurements. This file is the
-diff between the tree after the previous folded patch and the tree after this one;
-the sum of all folded patches is byte-identical to the old series applied in order.
-
 diff --git a/ggml/src/ggml-opencl/CMakeLists.txt b/ggml/src/ggml-opencl/CMakeLists.txt
-index 97b862a..2b9a61c 100644
+index 66d32a88a..378d754f3 100644
 --- a/ggml/src/ggml-opencl/CMakeLists.txt
 +++ b/ggml/src/ggml-opencl/CMakeLists.txt
-@@ -98,6 +98,11 @@ set(GGML_OPENCL_KERNELS
-     mul_mv_q4_1_f32_flat
+@@ -251,6 +251,11 @@ set(GGML_OPENCL_KERNELS
+     mul_mm_q2_k_f32_l4_lm
      mul_mv_q4_k_f32
      mul_mv_q4_k_f32_flat
 +    mul_mv_kq_q8_1
@@ -26,10 +17,10 @@ index 97b862a..2b9a61c 100644
      mul_mv_q5_0_f32_flat
      mul_mv_q5_1_f32
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 17ceacc..cca550c 100644
+index 635dcc011..5656a7628 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -637,6 +637,24 @@ struct ggml_cl_adreno_xmem_attn_state {
+@@ -645,6 +645,24 @@ struct ggml_cl_adreno_xmem_attn_state {
  #endif
  
  // backend context
@@ -54,8 +45,8 @@ index 17ceacc..cca550c 100644
  struct ggml_backend_opencl_context {
      int ref_count;
  
-@@ -665,6 +683,8 @@ struct ggml_backend_opencl_context {
-     bool has_vector_subgroup_broadcast;
+@@ -675,6 +693,8 @@ struct ggml_backend_opencl_context {
+     bool has_khr_subgroup_shuffle = false;
      bool has_subgroup_shuffle = false;       // cl_khr_subgroup_shuffle or cl_qcom_subgroup_shuffle
      bool has_integer_dot      = false;       // cl_khr_integer_dot_product or cl_qcom_dot_product8
 +    bool has_intel_dpas       = false;       // cl_intel_subgroup_matrix_multiply_accumulate
@@ -63,8 +54,8 @@ index 17ceacc..cca550c 100644
      bool has_qcom_subgroup_shuffle = false;  // specifically cl_qcom_subgroup_shuffle
      bool disable_fusion;
      bool fuse_mm_glu = true;                     // opt-out GGML_OPENCL_FUSE_MM_GLU=0 (byte-identical gate+up GEMV + GLU, q4_K FFN)
-@@ -722,6 +742,24 @@ struct ggml_backend_opencl_context {
-     ggml_cl_buffer prealloc_moe_sa;   // per-block s  [tok_slots * ne00/32] (half)
+@@ -739,6 +759,24 @@ struct ggml_backend_opencl_context {
+     ggml_cl_buffer prealloc_moe_qda_on_chip;
      // scratch copy of the router weights to avoid dst aliasing
      ggml_cl_buffer prealloc_moe_combine_w;
 +    ggml_cl_buffer prealloc_kq_xq;   // q8_1 activation of the K-quant matvec: int8 codes
@@ -88,8 +79,8 @@ index 17ceacc..cca550c 100644
      ggml_cl_buffer prealloc_splitk_partial;  // [ksplit * M] partials for split-K GEMV
  
      // pool of persistent image1d_buffer views over kv-cache layers, keyed by
-@@ -956,6 +994,49 @@ struct ggml_backend_opencl_context {
-     cl_kernel kernel_mul_mv_q5_1_f32_flat;
+@@ -1131,6 +1169,49 @@ struct ggml_backend_opencl_context {
+     cl_kernel kernel_mul_mv_iq4_xs_f32;
      cl_kernel kernel_mul_mv_q4_K_f32;
      cl_kernel kernel_mul_mv_q4_K_f32_flat;
 +    // Intel: K-quant x q8_1 matvec with integer dot products (mul_mv_kq_q8_1.cl)
@@ -138,15 +129,15 @@ index 17ceacc..cca550c 100644
      cl_kernel kernel_mul_mv_q5_K_f32;
      cl_kernel kernel_mul_mv_q5_K_f32_flat;
      cl_kernel kernel_mul_mv_q6_K_f32;
-@@ -1045,6 +1126,7 @@ struct ggml_backend_opencl_context {
+@@ -1252,6 +1333,7 @@ struct ggml_backend_opencl_context {
      cl_kernel kernel_mul_mv_id_mxfp4_f32_flat;
      cl_kernel kernel_mul_mm_f32_f32_l4_lm;
      cl_kernel kernel_gemv_f32_f32_mc;  // multi-column (small-N) f32 GEMV for spec/MTP verify
 +    cl_kernel kernel_sum_slices_f32 = nullptr;   // split-K slices of kernel_mul_mm_f32_f32_l4_lm summed
+     cl_kernel kernel_gemv_f32_f32_mcr = nullptr;
      cl_kernel kernel_mul_mm_f16_f32_l4_lm;
-     cl_kernel kernel_mul_mm_q1_0_f32_l4_lm;
-     cl_kernel kernel_mul_mm_q4_0_f32_l4_lm;
-@@ -1422,6 +1504,22 @@ static cl_program build_program_from_source(ggml_backend_opencl_context * backen
+     cl_kernel kernel_mul_mm_f16_f32_l4_lm_n8;
+@@ -1752,6 +1834,22 @@ static cl_program build_program_from_source(ggml_backend_opencl_context * backen
      return p;
  }
  
@@ -169,9 +160,9 @@ index 17ceacc..cca550c 100644
  static cl_program build_program_from_binary(cl_context ctx, cl_device_id dev, const char* program_buffer, const std::string &compile_opts, size_t bin_size = 0) {
      cl_program p;
      char *program_log;
-@@ -1486,6 +1584,41 @@ static bool use_adreno_bin_kernels(ggml_backend_opencl_context * backend_ctx) {
- #endif // GGML_OPENCL_USE_ADRENO_BIN_KERNELS
- }
+@@ -2464,6 +2562,41 @@ static void load_cl_kernels_coopmat(ggml_backend_opencl_context * backend_ctx) {
+ 
+ #endif
  
 +#ifndef CL_DEVICE_SUB_GROUP_SIZES_INTEL
 +#define CL_DEVICE_SUB_GROUP_SIZES_INTEL 0x4108   // cl_intel_required_subgroup_size
@@ -211,7 +202,7 @@ index 17ceacc..cca550c 100644
  static std::string ggml_opencl_make_compile_opts(const ggml_backend_opencl_context * backend_ctx) {
      auto opencl_c_std =
          std::string("CL") + std::to_string(backend_ctx->opencl_c_version.major) + "." + std::to_string(backend_ctx->opencl_c_version.minor);
-@@ -2045,6 +2178,371 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -3756,6 +3889,371 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
          GGML_LOG_CONT(".");
      }
  
@@ -583,15 +574,15 @@ index 17ceacc..cca550c 100644
      // mul_mv_q5_0_f32
      {
  #ifdef GGML_OPENCL_EMBED_KERNELS
-@@ -2566,6 +3064,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -4288,6 +4786,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
  
          CL_CHECK((backend_ctx->kernel_mul_mm_f32_f32_l4_lm = clCreateKernel(backend_ctx->program_mul_mm_f32_f32_l4_lm, "kernel_mul_mm_f32_f32_l4_lm", &err), err));
          CL_CHECK((backend_ctx->kernel_gemv_f32_f32_mc = clCreateKernel(backend_ctx->program_mul_mm_f32_f32_l4_lm, "kernel_gemv_f32_f32_mc", &err), err));
 +        CL_CHECK((backend_ctx->kernel_sum_slices_f32 = clCreateKernel(backend_ctx->program_mul_mm_f32_f32_l4_lm, "kernel_sum_slices_f32", &err), err));
-         GGML_LOG_CONT(".");
-     }
  
-@@ -6930,6 +7429,12 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
+         cl_kernel mcr = clCreateKernel(backend_ctx->program_mul_mm_f32_f32_l4_lm, "kernel_gemv_f32_f32_mcr", &err);
+         if (err == CL_SUCCESS) {
+@@ -10008,6 +10507,12 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
      // while cl_khr_integer_dot_product uses signed * signed -- we stick with khr for now
      backend_ctx->has_integer_dot =
          strstr(ext_buffer.data(), "cl_khr_integer_dot_product") != NULL;
@@ -604,7 +595,7 @@ index 17ceacc..cca550c 100644
  
      cl_uint base_align_in_bits;
      CL_CHECK(clGetDeviceInfo(device, CL_DEVICE_MEM_BASE_ADDR_ALIGN, sizeof(cl_uint), &base_align_in_bits, NULL));
-@@ -8610,6 +9115,7 @@ static void ggml_opencl_op_rms_norm_mul_add_fused(ggml_backend_t backend, ggml_t
+@@ -12055,6 +12560,7 @@ static void ggml_opencl_op_rms_norm_mul_add_fused(ggml_backend_t backend, ggml_t
  
  static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
      ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
@@ -612,10 +603,10 @@ index 17ceacc..cca550c 100644
  
      for (int i = 0; i < cgraph->n_nodes; i++) {
          ggml_tensor * node = cgraph->nodes[i];
-@@ -9261,6 +9767,23 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
-         case GGML_OP_GROUP_NORM:
-             return ggml_is_contiguous(op->src[0]);
-         case GGML_OP_MUL_MAT:
+@@ -13005,6 +13511,23 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+             if (ggml_cl_mul_mat_can_use_fwht(backend_ctx, op)) {
+                 return true;
+             }
 +#ifdef GGML_OPENCL_SOA_Q
 +            // Intel: the K-quant and IQ kernels take any column count
 +            // (ggml_cl_mul_mv_kq_q8_1, ggml_cl_mul_mm_kq_f16), and are the only
@@ -636,7 +627,7 @@ index 17ceacc..cca550c 100644
              if (op->src[0]->type == GGML_TYPE_F16) {
                  return true;
              } else if (op->src[0]->type == GGML_TYPE_BF16) {
-@@ -9332,6 +9855,13 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+@@ -13133,6 +13656,13 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                      return ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]);
                  }
              }
@@ -650,7 +641,7 @@ index 17ceacc..cca550c 100644
              // q4_0, q8_0 and mxfp4 have general MUL_MAT_ID support,
              // the quantizations here currently do not - they are only supported by Adreno with certain shapes
              if (op->src[0]->type == GGML_TYPE_Q4_1 ||
-@@ -14196,7 +14726,10 @@ static void ggml_cl_mul(ggml_backend_t backend, const ggml_tensor * src0, const
+@@ -19784,7 +20314,10 @@ static void ggml_cl_mul(ggml_backend_t backend, const ggml_tensor * src0, const
  
          backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size_ptr, dst);
      } else {
@@ -662,8 +653,8 @@ index 17ceacc..cca550c 100644
          size_t global_work_size[] = {ne01*nth, (size_t)ne02, (size_t)ne03};
          size_t local_work_size[] = {nth, 1, 1};
  
-@@ -23686,6 +24219,472 @@ static cl_mem ggml_cl_img_pool_get_or_create(
-     return img;
+@@ -33120,6 +33653,472 @@ static bool ggml_cl_mcr_wide_enough(int ne00, int ne01) {
+     return CEIL_DIV((size_t) ne01, rows_per_wg) >= 256;
  }
  
 +
@@ -1135,9 +1126,9 @@ index 17ceacc..cca550c 100644
  static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
      GGML_ASSERT(src0);
      GGML_ASSERT(src0->extra);
-@@ -23700,6 +24699,10 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
- 
-     ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
+@@ -33139,6 +34138,10 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+         return;
+     }
  
 +    if (ggml_cl_mul_mat_f32_skinny(backend, src0, src1, dst)) {
 +        return;
@@ -1146,7 +1137,7 @@ index 17ceacc..cca550c 100644
      // quant kv without FA
      // used for non-contiguous src0 (the usual head-major permuted K view when n_head_kv>1)
      // AND for the contiguous case that occurs when n_head_kv==1 (e.g. Gemma-4 E2B)
-@@ -23771,6 +24774,13 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+@@ -33221,6 +34224,13 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
  
      GGML_ASSERT(ne00 == ne10);
  
@@ -1160,8 +1151,8 @@ index 17ceacc..cca550c 100644
  #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
      // adreno GEMM/GEMV kernels do not support broadcast, assuming ne2 and ne3 are 1 for src1
      // so we handle broadcast here
-@@ -26103,6 +27113,155 @@ static void moe_router_reoerder(ggml_backend_t backend, const ggml_tensor * src,
-     CL_CHECK(clReleaseMemObject(emap_buf));
+@@ -36990,6 +38000,155 @@ static void ggml_cl_mul_mat_id_float(ggml_backend_t backend, const ggml_tensor *
+     backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
  }
  
 +#ifdef GGML_OPENCL_SOA_Q
@@ -1314,9 +1305,9 @@ index 17ceacc..cca550c 100644
 +#endif // GGML_OPENCL_SOA_Q
 +
  static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
-     GGML_ASSERT(src0);
-     GGML_ASSERT(src0->extra);
-@@ -26187,6 +27346,12 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
+     if (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16) {
+         ggml_cl_mul_mat_id_float(backend, src0, src1, dst);
+@@ -37079,6 +38238,12 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
  
      const int r2 = ne12/ne02;
      const int r3 = ne13/ne03;
@@ -1329,7 +1320,7 @@ index 17ceacc..cca550c 100644
      const int dst_rows = ne20*ne21; // ne20 = n_used_experts, ne21 = n_rows
  
      GGML_ASSERT(ne00 == ne10);
-@@ -29729,9 +30894,15 @@ static void ggml_cl_glu(ggml_backend_t backend, const ggml_tensor * src0, const
+@@ -41565,9 +42730,15 @@ static void ggml_cl_glu(ggml_backend_t backend, const ggml_tensor * src0, const
          CL_CHECK(clSetKernelArg(kernel, 13, sizeof(float), &alpha));
      }
  
@@ -1348,7 +1339,7 @@ index 17ceacc..cca550c 100644
  
      backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
 diff --git a/ggml/src/ggml-opencl/kernels/glu.cl b/ggml/src/ggml-opencl/kernels/glu.cl
-index 30bad00..be91ba2 100644
+index d8d85c709..9361809eb 100644
 --- a/ggml/src/ggml-opencl/kernels/glu.cl
 +++ b/ggml/src/ggml-opencl/kernels/glu.cl
 @@ -30,7 +30,7 @@ kernel void kernel_geglu(
@@ -1414,7 +1405,7 @@ index 30bad00..be91ba2 100644
          float x0 = src0_row[i0];
          float x1 = src1_row[i0];
  
-@@ -269,7 +269,7 @@ kernel void kernel_swiglu_clamp(
+@@ -307,7 +307,7 @@ kernel void kernel_swiglu_clamp(
      global float * src1_row = (global float *) ((global char *) src1 + get_group_id(0)*nb11) + ne10_off;
      global float * dst_row  = (global float *) ((global char *) dst  + get_group_id(0)*nb1);
  
@@ -1423,7 +1414,7 @@ index 30bad00..be91ba2 100644
          const float gate = min(src0_row[i0], limit);
          const float up = clamp(src1_row[i0], -limit, limit);
  
-@@ -300,7 +300,7 @@ kernel void kernel_swiglu_clamp_f16(
+@@ -338,7 +338,7 @@ kernel void kernel_swiglu_clamp_f16(
      global half * src1_row = (global half *) ((global char *) src1 + get_group_id(0)*nb11) + ne10_off;
      global half * dst_row  = (global half *) ((global char *) dst  + get_group_id(0)*nb1);
  
@@ -1432,7 +1423,7 @@ index 30bad00..be91ba2 100644
          const float gate = min((float) src0_row[i0], limit);
          const float up = clamp((float) src1_row[i0], -limit, limit);
  
-@@ -333,7 +333,7 @@ kernel void kernel_geglu_erf(
+@@ -371,7 +371,7 @@ kernel void kernel_geglu_erf(
      global float * src1_row = (global float *) ((global char *) src1 + get_group_id(0)*nb11) + ne10_off;
      global float * dst_row  = (global float *) ((global char *) dst  + get_group_id(0)*nb1);
  
@@ -1441,7 +1432,7 @@ index 30bad00..be91ba2 100644
          const float x0 = src0_row[i0];
          const float x1 = src1_row[i0];
  
-@@ -365,7 +365,7 @@ kernel void kernel_geglu_erf_f16(
+@@ -403,7 +403,7 @@ kernel void kernel_geglu_erf_f16(
      global half * src1_row = (global half *) ((global char *) src1 + get_group_id(0)*nb11) + ne10_off;
      global half * dst_row  = (global half *) ((global char *) dst  + get_group_id(0)*nb1);
  
@@ -1450,7 +1441,7 @@ index 30bad00..be91ba2 100644
          const half x0 = src0_row[i0];
          const half x1 = src1_row[i0];
  
-@@ -400,7 +400,7 @@ kernel void kernel_geglu_quick(
+@@ -438,7 +438,7 @@ kernel void kernel_geglu_quick(
      global float * src1_row = (global float *) ((global char *) src1 + get_group_id(0)*nb11) + ne10_off;
      global float * dst_row  = (global float *) ((global char *) dst  + get_group_id(0)*nb1);
  
@@ -1459,7 +1450,7 @@ index 30bad00..be91ba2 100644
          const float x0 = src0_row[i0];
          const float x1 = src1_row[i0];
  
-@@ -432,7 +432,7 @@ kernel void kernel_geglu_quick_f16(
+@@ -470,7 +470,7 @@ kernel void kernel_geglu_quick_f16(
      global half * src1_row = (global half *) ((global char *) src1 + get_group_id(0)*nb11) + ne10_off;
      global half * dst_row  = (global half *) ((global char *) dst  + get_group_id(0)*nb1);
  
@@ -1469,14 +1460,13 @@ index 30bad00..be91ba2 100644
          const half x1 = src1_row[i0];
  
 diff --git a/ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_l4_lm.cl b/ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_l4_lm.cl
-index 9dc9862..6990965 100644
+index 017988969..e9c42d4b6 100644
 --- a/ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_l4_lm.cl
 +++ b/ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_l4_lm.cl
-@@ -194,3 +194,23 @@ kernel void kernel_gemv_f32_f32_mc(
-     }
+@@ -195,6 +195,26 @@ kernel void kernel_gemv_f32_f32_mc(
      if (lane == 0) dst[(ulong)n * (uint)stride_d + m] = red[0];
  }
-+
+ 
 +// The K slices of a split-K product summed: src holds nslices slices of n
 +// floats, slice s at s * n; dst[i] = the sum over s.
 +kernel void kernel_sum_slices_f32(
@@ -1496,9 +1486,13 @@ index 9dc9862..6990965 100644
 +    }
 +    dst[i] = s;
 +}
++
+ // Reuse each weight row across the narrow batch, with one accumulator per column.
+ kernel void kernel_gemv_f32_f32_mcr(
+     global const float * src0, ulong offset0,
 diff --git a/ggml/src/ggml-opencl/kernels/mul_mm_kq_2d.cl b/ggml/src/ggml-opencl/kernels/mul_mm_kq_2d.cl
 new file mode 100644
-index 0000000..c1f9428
+index 000000000..c1f942839
 --- /dev/null
 +++ b/ggml/src/ggml-opencl/kernels/mul_mm_kq_2d.cl
 @@ -0,0 +1,520 @@
@@ -2024,7 +2018,7 @@ index 0000000..c1f9428
 +}
 diff --git a/ggml/src/ggml-opencl/kernels/mul_mm_kq_f16.cl b/ggml/src/ggml-opencl/kernels/mul_mm_kq_f16.cl
 new file mode 100644
-index 0000000..ffa87e7
+index 000000000..ffa87e7d2
 --- /dev/null
 +++ b/ggml/src/ggml-opencl/kernels/mul_mm_kq_f16.cl
 @@ -0,0 +1,865 @@
@@ -2895,7 +2889,7 @@ index 0000000..ffa87e7
 +}
 diff --git a/ggml/src/ggml-opencl/kernels/mul_mm_kq_few.cl b/ggml/src/ggml-opencl/kernels/mul_mm_kq_few.cl
 new file mode 100644
-index 0000000..3052094
+index 000000000..305209459
 --- /dev/null
 +++ b/ggml/src/ggml-opencl/kernels/mul_mm_kq_few.cl
 @@ -0,0 +1,343 @@
@@ -3244,7 +3238,7 @@ index 0000000..3052094
 +}
 diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl b/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
 new file mode 100644
-index 0000000..127ee84
+index 000000000..127ee84d2
 --- /dev/null
 +++ b/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
 @@ -0,0 +1,328 @@
@@ -3578,7 +3572,7 @@ index 0000000..127ee84
 +MV_ID_KERNEL(kernel_mul_mv_id_iq4_nl_q8_1, 2)
 diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl b/ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl
 new file mode 100644
-index 0000000..454d62b
+index 000000000..454d62be4
 --- /dev/null
 +++ b/ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl
 @@ -0,0 +1,380 @@
@@ -3963,10 +3957,10 @@ index 0000000..454d62b
 +    mv_q6_K(ql, qh, s, d, blk0, nb, first_row, ne01, cxq, cxd, out, 0, res);
 +}
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index ba7f7eb..5b9cc3f 100644
+index 520f31470..628ecaeab 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -10711,6 +10711,34 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -13937,6 +13937,34 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          test_cases.emplace_back(new test_mul_mat(type_a,    GGML_TYPE_F32, 16,  8, 16*256, { 1,  1}, {1, 1}));
      }
  
@@ -3998,12 +3992,12 @@ index ba7f7eb..5b9cc3f 100644
 +        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 256, 4, 1024, { 1, 1 }, { 2, 1 }));
 +    }
 +
-     // Multi-column MMVQ coverage for the Q4_K weight-reuse path and a Q5_K control.
-     for (ggml_type type_a : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K }) {
+     // Multi-column MMVQ coverage for the Q4_K and IQ4 weight-reuse paths and a Q5_K control.
+     for (ggml_type type_a : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS }) {
          for (int n = 1; n <= 8; ++n) {
-@@ -10747,6 +10775,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
-     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F16, 16, 8400000, 32, {1, 1}, {2, 1}));
+@@ -13998,6 +14026,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 16, 8400000, 32, {1, 1}, {2, 1}));
+ #endif
  
 +    // F32 weights of few rows (the gated delta-net's ssm_alpha / ssm_beta, a
 +    // MoE router), one token to a prompt; a split K on some backends
@@ -4015,10 +4009,10 @@ index ba7f7eb..5b9cc3f 100644
 +        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 256, n, 2048, {1, 1}, {1, 1}));
 +    }
      test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 31, 509, 2051, {1, 1}, {1, 1}));
-     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 32, 509, 2112, {1, 1}, {1, 1}));
-     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 32, 509, 2112, {1, 1}, {1, 1}));
-@@ -12244,6 +12281,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
-         }
+ 
+     // a few rows of a few columns against many rows, batched (the weighted sum over the depth states of Inkling 2)
+@@ -16328,6 +16365,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 14336, n, 4096, {1, 1}, {1, 1}));
      }
  
 +    // a dense 27B's prompt GEMMs (Qwen3.8-27B, 512 tokens): arcint's

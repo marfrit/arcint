@@ -852,10 +852,10 @@ bool reserved_template_context_key(std::string_view key) {
         // The builtins (minja.hpp, Context::builtins()). extra_context is set on
         // a child of that context, so a key naming one shadows the builtin and
         // a template that calls it throws.
-        "==", "count", "default", "dictsort", "e", "equalto", "escape", "in", "indent",
-        "int", "items", "join", "joiner", "last", "length", "list", "lower", "map",
+        "==", "count", "default", "dictsort", "e", "equalto", "escape", "float", "in",
+        "indent", "int", "items", "join", "joiner", "last", "length", "list", "lower", "map",
         "namespace", "raise_exception", "range", "reject", "rejectattr", "safe", "select",
-        "selectattr", "string", "tojson", "trim", "unique", "upper",
+        "selectattr", "sort", "string", "tojson", "trim", "unique", "upper",
     };
     for (std::string_view r : kReserved)
         if (key == r) return true;

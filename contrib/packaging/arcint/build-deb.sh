@@ -14,7 +14,7 @@
 # (docs/history.md), and older tags are built with the recipe at their tag.
 set -euo pipefail
 
-PKGVER=1.8.4
+PKGVER=1.9.0
 UPSTREAM_TAG=v${PKGVER}
 PKGREL=1
 # The public repository, not the fleet one. The fleet repo (still named
@@ -22,15 +22,15 @@ PKGREL=1
 # and carries operator-local notes; the published tree is the same code without
 # them, so the package is built from what anyone can check.
 SRC_URL="https://github.com/marfrit/arcint/archive/refs/tags/${UPSTREAM_TAG}.tar.gz"
-# sha256 of https://github.com/marfrit/arcint/archive/refs/tags/v1.8.4.tar.gz,
-# taken after the tag was pushed (recorded in the follow-up commit, as for every tag).
+# sha256 of the release tag's tarball, taken after the tag was pushed (recorded in the follow-up commit, as
+# for every tag). Until then this is v1.8.4's (917060b7...); pass ARCINT_TARBALL_SHA256 for an rc build.
 ARCINT_TARBALL_SHA256=${ARCINT_TARBALL_SHA256:-917060b72fe6755be9f4f546fd4386522c3f077df9af518cab368fa0f57b5436}
 # The libllama engine (--engine llama) builds against llama.cpp at this pin
 # with contrib/llama.cpp/patches applied (contrib/llama.cpp/README.md): the
 # GitHub tarball of the commit, checked by sha256.
-LLAMA_COMMIT=3e4dfa8f39f904e681737d9f512a6e6338d848aa
+LLAMA_COMMIT=74e7f44650e264c311e777cd894e24f9847dc050
 LLAMA_URL="https://github.com/ggml-org/llama.cpp/archive/${LLAMA_COMMIT}.tar.gz"
-LLAMA_TARBALL_SHA256=f9046074c9b71eaf9abd5491001e4d09c327591fed6b9e2bfcfddbb575dc5255
+LLAMA_TARBALL_SHA256=f87b6d9bc75ff26a60f706751634f5409c9aea9551499b9421fb1585bb611898
 # 0.7.12 and older link the OpenVINO engine and depend on marfrit-openvino:
 # building one of them here would re-issue a released version without that
 # Depends. Refused; their recipe is the one at their tag.

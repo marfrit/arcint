@@ -100,3 +100,28 @@ recursive key sorter was a `std::function` held by a `shared_ptr` that the
 function captured by value, a self-cycle created on every `tojson` call,
 sorting or not (~100 B a call). It is now a local `std::function` captured by
 reference, which lives for the call. Local code; nothing upstream.
+
+## `sort` filter (2026-12-06)
+
+`minja.hpp`, a new global `sort`: upstream minja has none, so the name
+resolves to null and a template that pipes through it throws
+`Value is not callable: null`. Qwen4-35B-A3B's `chat_template` (unsloth GGUF
+rev 85a51187) orders every tool-result run with
+`order.pending | sort(attribute='position')` on each pass of its message loop,
+so every chat request was refused with a 400 and the model could not be served.
+
+The filter follows Jinja2's `do_sort` (jinja2/filters.py):
+`sort(value, reverse=false, case_sensitive=false, attribute=none)`, a stable
+sort (Python's `sorted`; reverse keeps equal keys in input order), strings
+compared lowercased unless `case_sensitive`, `attribute` a dotted path whose
+digit parts index a list, and a comma separating several keys compared in
+order. Lowercasing is ASCII only; Python's `str.lower` is Unicode, so non-ASCII
+keys can order differently (no admitted template sorts strings).
+
+Upstream: google/minja as of llama.cpp's last sync (ee3a5a10a) has no `sort`.
+llama.cpp at the pin (74e7f44) carries its own engine, whose `sort`
+(`common/jinja/value.cpp`) takes the same arguments but uses `std::sort` (not
+stable) and is always case-sensitive (its FIXME); the signature is followed,
+the semantics are Jinja2's. The reserved template-context keys
+(`core/chat.cpp`) now name `sort`, and `float`, which its 2026-11-22 entry added
+without reserving. Tests: `tests/test_qwen4_template.cpp`.

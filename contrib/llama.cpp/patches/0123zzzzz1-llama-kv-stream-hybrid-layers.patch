@@ -1,6 +1,10 @@
+0123zzzzz1: --- a/src/llama-graph.cpp
+
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 0a84d2407..892c16bdb 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -3306,7 +3306,9 @@
+@@ -3677,7 +3677,9 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
          inp->self_kv_ring_k.assign(hparams.n_layer_all, nullptr);
          inp->self_kv_ring_v.assign(hparams.n_layer_all, nullptr);
          for (int32_t il = 0; il < (int32_t) hparams.n_layer_all; ++il) {
@@ -11,9 +15,11 @@
              inp->self_kv_ring_k[il] = mctx_cur->build_ring_k(ctx0, il);
              inp->self_kv_ring_v[il] = mctx_cur->build_ring_v(ctx0, il);
          }
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 5b70c4fa1..a06106de9 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
-@@ -3283,6 +3283,10 @@
+@@ -3597,6 +3597,10 @@ int32_t llama_kv_cache_context::kv_layer_index(int32_t il) const {
      return kv->kv_layer_index(il);
  }
  
@@ -24,9 +30,11 @@
  uint64_t llama_kv_cache_context::kv_stream_layout() const {
      return kv->kv_stream_on() ? kv->get_kv_stream()->layout() : 0;
  }
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index 6bd75c3d5..6aa0b4bf6 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
-@@ -219,6 +219,8 @@
+@@ -230,6 +230,8 @@ public:
      // KV streaming (0119-0122, docs/campaigns/kv-streaming-design.md, I3)
      bool kv_stream_on() const { return stream != nullptr; }
      int32_t kv_layer_index(int32_t il) const { return map_layer_ids.at(il); }
@@ -35,7 +43,7 @@
      llama_kv_stream * get_kv_stream() const { return stream.get(); }
      // the page table as a host I32 graph input: [n_kv/page_size, n_layer]
      ggml_tensor * build_input_kv_pages(ggml_context * ctx, uint32_t n_kv) const;
-@@ -470,6 +472,7 @@
+@@ -499,6 +501,7 @@ public:
      // KV streaming (I3): the page table input and the ring views the attention reads
      bool         kv_stream_on() const;
      int32_t      kv_layer_index(int32_t il) const;

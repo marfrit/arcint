@@ -1,8 +1,10 @@
 0143: the indexed bias in the OpenCL decode kernels (flash_attn_gqa_dpas.cl, the flash_attn_*q1_split_intel family) as build-time variants -DFA_BIAS_TABLE=<n_bins>, compiled on first use and bound behind the plain arguments; supports_op declines only the shapes no variant covers and names the reason on a DOWNGRADE line.
 
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index bcd10de48..f33559a39 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -1498,6 +1498,9 @@ struct ggml_backend_opencl_context {
+@@ -1688,6 +1688,9 @@ struct ggml_backend_opencl_context {
      // 1-3 row form; only the q8_0 K pairs have one
      cl_kernel kernel_fa_gqa_st_dk[2][4] = {};
      int       fa_gqa_sides = 2;                   // sub-groups per 8 rows the kernels were built for
@@ -12,7 +14,7 @@
      int       fa_gqa_tiles = 8;                   // 8-row tiles a work-group holds (64 rows; 0124's wide cap)
      int       fa_dpas_bq = 0, fa_dpas_nthr = 0;   // query rows and work-items a work-group
      cl_kernel kernel_gdn_intel_pp = nullptr;
-@@ -8680,7 +8683,72 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
+@@ -11757,7 +11760,72 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
      return true;
  }
  
@@ -86,7 +88,7 @@
  // overrides the default fa_dims tuning, for the DK values where the default
  // N_SPLIT is degenerate for quant prefill:
  //   DK=256: default N_SPLIT=16 leaves DK/32=8 blocks -> 0 blocks/split.
-@@ -13246,9 +13314,50 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+@@ -17045,9 +17113,50 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
          case GGML_OP_MEAN:
              return op->src[0]->type == GGML_TYPE_F32;
          case GGML_OP_FLASH_ATTN_EXT: {
@@ -139,7 +141,7 @@
              }
              // 0119's paged K/V: 0122 teaches the GQA decode kernel (0016, with 0088's int8
              // Q K^T and 0089's staged 1-3 row form) to resolve every K/V row through the
-@@ -26565,6 +26674,28 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -32934,6 +33043,28 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
      if (kv_pages && !use_fd_gqa) {
          GGML_ABORT("ggml_opencl: a paged decode FLASH_ATTN_EXT reached a kernel without a page table");
      }
@@ -168,7 +170,7 @@
      if (fd_k_split == NULL &&
          n_q >= 1 && n_q <= fd_max_n_q && n_kv >= FD_MIN_N_KV && !is_causal &&
          d_head_q <= FD_MAX_DK &&
-@@ -26921,6 +27052,24 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -33290,6 +33421,24 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
              CL_CHECK(clSetKernelArg(k_split, argi++, sizeof(cl_ulong), &rv_nb2));
              CL_CHECK(clSetKernelArg(k_split, argi++, sizeof(cl_ulong), &rv_nb3));
          }
@@ -193,6 +195,8 @@
  
          // MQ split kernel uses MQ_NSG_SPLIT subgroups and one WG per (kv_head, batch, split)
          // matches Q1_WG_SIZE * NSG (MQ_GQA=4 -> 256; MQ_GQA=8 -> 192)
+diff --git a/ggml/src/ggml-opencl/kernels/flash_attn_f32_f16.cl b/ggml/src/ggml-opencl/kernels/flash_attn_f32_f16.cl
+index a2512c13b..02093c572 100644
 --- a/ggml/src/ggml-opencl/kernels/flash_attn_f32_f16.cl
 +++ b/ggml/src/ggml-opencl/kernels/flash_attn_f32_f16.cl
 @@ -1,5 +1,11 @@
@@ -304,6 +308,8 @@
  #endif
  #endif
  
+diff --git a/ggml/src/ggml-opencl/kernels/flash_attn_gqa_dpas.cl b/ggml/src/ggml-opencl/kernels/flash_attn_gqa_dpas.cl
+index 6975fae96..ab1c10dc9 100644
 --- a/ggml/src/ggml-opencl/kernels/flash_attn_gqa_dpas.cl
 +++ b/ggml/src/ggml-opencl/kernels/flash_attn_gqa_dpas.cl
 @@ -46,6 +46,10 @@

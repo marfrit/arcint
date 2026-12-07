@@ -5,9 +5,10 @@ patch series `contrib/llama.cpp/patches`: 98 patch files, the 12 folded ones
 (`0000-01` to `0000-12`, the former 0001-0096; `FOLDED.md` there resolves the old
 numbers) and 0097-0131n (0119-0123, 0125, 0126 and 0129-0131n are the KV window, an opt-in; 0126 also widens `GGML_MAX_SRC` for every tensor). One engine: libllama with
 ggml's OpenCL backend and arcint's Intel kernels. Three language services run
-in production on two Intel Arc cards: the dense Qwen3.8-27B agent and
-Qwen3.8-Flash-Next (125B-A6B, on demand) on the 24 GB Arc Pro B60, the MoE
-coder on the 16 GiB Arc A770. Since 1.1.0 an image service (Z-Image Turbo;
+in production on Intel Arc cards: the dense Qwen3.8-27B agent on the 24 GB Arc
+Pro B60, Qwen3.8-Flash-Next (125B-A6B) on the 32 GB Arc Pro B70 since 1.8.x
+(on demand on the B60 before), and since 1.8.0 Inkling 2 Mini on the B60; the MoE coder on the 16 GiB Arc A770
+was retired with that card after 1.7.0. Since 1.1.0 an image service (Z-Image Turbo;
 since 1.1.1 also Qwen-Image and FLUX.2 klein, one unit each)
 runs on the B60 on demand: stable-diffusion.cpp's `sd-server` built against
 the same patched ggml tree, a separate binary (§3.11). Since 1.2.0 voice
@@ -419,7 +420,7 @@ measured on 2026-11-07.
 |---|---|---|---|---|
 | agent | Qwen3.8-27B | `qwen35`, 64 layers (48 GDN + 16 attention), dense, MTP layer | Q4_K_M GGUF | B60, production |
 | coder | Qwen3.6-27B-A3B-Coder | `qwen35moe`, 40 layers (30 + 10), 184 experts (the 35B pruned), MTP layer | a searched per-layer quant mix (`c5f495ac-shq8`, 14.6 GB, `docs/llama-engine.md`) | A770, production |
-| Flash-Next | Qwen3.8-Flash-Next | `qwen4exp`, 48 layers (36 GDN + 12 sparse attention), 512 experts, top-10 + shared, n-gram embedding table | ISTA-DASLab's IQ3_XXS GGUF (GSQ-RCO; IQ2_XS as the faster option), the MTP layer from a separate GGUF built from the checkpoint | B60 + host RAM, on demand |
+| Flash-Next | Qwen3.8-Flash-Next | `qwen4exp`, 48 layers (36 GDN + 12 sparse attention), 512 experts, top-10 + shared, n-gram embedding table | ISTA-DASLab's IQ3_S GGUF since 2026-10-20 (GSQ-RCO; IQ3_XXS was the default from 2026-10-15 to then, IQ2_XS is the faster option), the MTP layer from a separate GGUF built from the checkpoint | B70 + host RAM since 1.8.x (B60 before) |
 | writer | Cydonia 24B v4.3 (Mistral Small 3.2) | `llama`, 40 attention layers | imatrix Q4_K_M | B60, on demand |
 
 Geometry is `code` (the GGUFs' metadata); Flash-Next's 36 + 12 split and its
@@ -1094,9 +1095,9 @@ drifts by up to 0.3 % (prefill) and 1 % (decode) over a day (§5).
 |---|---|---|---|---|---|
 | agent | B60 | Q4_K_M, 245,760 ctx, q8_0:q4_0 KV, MTP 5 | 708.7 / 708.6 t/s at 54,895 tokens, 498.4 / 498.5 at 138,028 | not in the pre-tag check | Paris, the needle at 138k, the task 10/10 |
 | coder | A770 | `c5f495ac-shq8`, 98,304 ctx, q8_0:q4_0 KV, MTP 4 | 724.0 / 724.5 t/s at 40,841 tokens | 51.1 / 47.5 / 43.9 and 51.0 / 47.4 / 44.0 t/s on three answers | Paris, the needle, the task 9/10 |
-| Flash-Next | B60 + host | IQ3_XXS, 131,072 ctx, q8_0 KV, 12,000 MiB of slots (7,208 slots), bank 28.72 GiB, MTP 3 with min-p 0.5, Q4_K draft head, the bank stream, the CPU misses | 617.2 / 617.6 / 616.7 t/s at 20,045 tokens | 35.4 / 35.2 / 35.2 t/s | Paris, the needle |
+| Flash-Next (1.1.0 pre-tag; B60, IQ3_XXS) | B60 + host | IQ3_XXS, 131,072 ctx, q8_0 KV, 12,000 MiB of slots (7,208 slots), bank 28.72 GiB, MTP 3 with min-p 0.5, Q4_K draft head, the bank stream, the CPU misses | 617.2 / 617.6 / 616.7 t/s at 20,045 tokens | 35.4 / 35.2 / 35.2 t/s | Paris, the needle |
 | images | B60 | Z-Image Turbo Q8_0, Qwen3-4B Q8_0, `ae.safetensors`; 1024², 8 steps, the unit's flags (§3.11) | | 2.14 s a step, the VAE 6.33 s, peak 13,373 MiB | the image gate PASS, 42.59 dB against the CPU reference |
-| Flash-Next, IQ2_XS option | B60 + host | IQ2_XS, 13,400 MiB of slots (9,724), bank 20.32 GiB, the rest as above | 665.8 / 665.4 t/s | 42.2 / 42.3 t/s | Paris, the needle |
+| Flash-Next, IQ2_XS option (1.1.0 pre-tag) | B60 + host | IQ2_XS, 13,400 MiB of slots (9,724), bank 20.32 GiB, the rest as above | 665.8 / 665.4 t/s | 42.2 / 42.3 t/s | Paris, the needle |
 
 The agent's decode, not in the release gate: 38.9 / 25.6 / 16.6 / 13.5 t/s
 at 4k / 55k / 130k / 200k prompt tokens, 59.2 on a code answer and 33.0 on
@@ -1218,8 +1219,9 @@ before a move past it).
   reuses them on token equality (`include/strata/core/conversation_cache.hpp`,
   `conversation_snapshot.hpp`); FreeToken snapshots recurrent state at
   tool-call anchors (`python/freetoken/scheduler/cache.py:151`).
-- **arcint now**: checkpoints in process only (§3.4); the campaign is
-  `kv-checkpoint-restore` (backlog).
+- **arcint now**: in-process context checkpoints are built and
+  shipped (§3.4); what stays open in the `kv-checkpoint-restore` campaign is
+  keeping them across a restart.
 
 ### 8.5 DFlash2 on the agent
 

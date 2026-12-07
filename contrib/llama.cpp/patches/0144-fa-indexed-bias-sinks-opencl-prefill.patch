@@ -1,8 +1,10 @@
 0144: the indexed bias and the sinks in the XMX prompt kernels (flash_attn_dpas.cl sub-group 16 and 8, flash_attn_dpas2.cl and its split combine), taken as unconditional trailing arguments; fa_dpas_ok checks their shapes instead of declining them.
 
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index f33559a39..5d05c0f30 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -13329,6 +13329,7 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+@@ -17128,6 +17128,7 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                                     k->type == GGML_TYPE_Q4_0 && v->type == GGML_TYPE_Q4_0 ? 2 : -1;
                  static const char * fdi_env = getenv("GGML_OPENCL_FA_INTEL_SPLIT");
                  const char * why = nullptr;
@@ -10,7 +12,7 @@
                  if (fdi_env != nullptr && atoi(fdi_env) == 0) {
                      why = "switched-off";
                  } else if (op->src[GGML_FA_SRC_PAGES] || op->src[GGML_FA_SRC_PLAN] || op->src[GGML_FA_SRC_TAG]) {
-@@ -13337,21 +13338,57 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+@@ -17136,21 +17137,57 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                      why = "device";
                  } else if (q->type != GGML_TYPE_F32 || (!f16kv && kvq < 0)) {
                      why = "kv-type";
@@ -80,7 +82,7 @@
                      }
                  }
                  if (why != nullptr) {
-@@ -25899,8 +25936,21 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -32268,8 +32305,21 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
      // Xe2 at head size 512 has flash_attn_dpas2.cl only: f16 K/V in place, or
      // any pair through its carry path's f16 blocks
      const bool fa_v2_512 = fa_pi == 2 && kd_sel == nullptr && ggml_opencl_fa_dpas512_ready(backend_ctx, is_mixed, kvq);
@@ -104,7 +106,7 @@
          q->nb[0] == sizeof(float) && k->nb[0] == ggml_type_size(k->type) && v->nb[0] == ggml_type_size(v->type) &&
          (mask == nullptr || (mask->type == GGML_TYPE_F16 && mask->ne[0] >= n_kv && mask->ne[1] >= n_q));
      if (backend_ctx->gpu_family == INTEL && n_q > 8 && !fa_dpas_ok && !gqa_wide) {
-@@ -25952,7 +26002,9 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -32321,7 +32371,9 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
          cl_int   mcls_tiles = 0;
          auto prep_mcls = [&]() {
              cl_kernel km = backend_ctx->kernel_fa_mask_cls;
@@ -115,7 +117,7 @@
                  return;
              }
              mcls_tiles = CEIL_DIV(n_kv, 32);
-@@ -26025,6 +26077,33 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -32394,6 +32446,33 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
                      CL_CHECK(clSetKernelArg(kd, a++, sizeof(int),    &sl));
                  }
              }
@@ -149,7 +151,7 @@
              const size_t bq   = (size_t) (v2 ? backend_ctx->fa_dpas2_bq   : backend_ctx->fa_dpas_bq);
              const size_t nthr = (size_t) (v2 ? backend_ctx->fa_dpas2_nthr : backend_ctx->fa_dpas_nthr);
              size_t gws[3] = { (size_t) CEIL_DIV(n_q, (int) bq) * nthr * (size_t) n_split, (size_t) n_head * fa_nvh, (size_t) n_batch };
-@@ -26086,6 +26165,16 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -32455,6 +32534,16 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
              CL_CHECK(clSetKernelArg(kcomb, a++, sizeof(int),      &n_head));
              CL_CHECK(clSetKernelArg(kcomb, a++, sizeof(int),      &n_batch));
              CL_CHECK(clSetKernelArg(kcomb, a++, sizeof(int),      &carry_out));
@@ -166,7 +168,7 @@
              const size_t n_g = (size_t) CEIL_DIV(n_q, backend_ctx->fa_dpas2_bq) * backend_ctx->fa_dpas2_bq / 8;
              size_t gws[3] = { n_g * 16, (size_t) n_head * fa_nvh, (size_t) n_batch };
              size_t lws[3] = { 16, 1, 1 };
-@@ -26682,6 +26771,9 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -33051,6 +33140,9 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
      if (fa_bias) {
          const ggml_tensor * bt = dst->src[GGML_FA_SRC_BIAS_TABLE];
          fa_bias_bins = bt != nullptr ? (int) bt->ne[1] : 0;
@@ -176,6 +178,8 @@
          GGML_ASSERT(!kv_pages && "a paged FLASH_ATTN_EXT cannot take an indexed bias");
          fd_k_split = use_fd_gqa ? ggml_opencl_fa_bias_kernel(backend_ctx, 0, d_head_q, d_head_v,
                                                              is_mixed ? 0 : kvq + 1, fa_bias_bins)
+diff --git a/ggml/src/ggml-opencl/kernels/flash_attn_dpas.cl b/ggml/src/ggml-opencl/kernels/flash_attn_dpas.cl
+index 43212a644..0fa96660a 100644
 --- a/ggml/src/ggml-opencl/kernels/flash_attn_dpas.cl
 +++ b/ggml/src/ggml-opencl/kernels/flash_attn_dpas.cl
 @@ -176,6 +176,12 @@ kernel void flash_attn_f32_f16_dpas(
@@ -313,6 +317,8 @@
      for (int c = 0; c < NDC; ++c) {
          const float ov[8] = { o[c].s0, o[c].s1, o[c].s2, o[c].s3, o[c].s4, o[c].s5, o[c].s6, o[c].s7 };
          for (int r = 0; r < 8; ++r) {
+diff --git a/ggml/src/ggml-opencl/kernels/flash_attn_dpas2.cl b/ggml/src/ggml-opencl/kernels/flash_attn_dpas2.cl
+index 484e06e23..23d4c9745 100644
 --- a/ggml/src/ggml-opencl/kernels/flash_attn_dpas2.cl
 +++ b/ggml/src/ggml-opencl/kernels/flash_attn_dpas2.cl
 @@ -151,6 +151,12 @@ kernel void flash_attn_f32_f16_dpas2(

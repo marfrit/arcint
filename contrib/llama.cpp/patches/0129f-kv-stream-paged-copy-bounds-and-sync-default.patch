@@ -1,8 +1,10 @@
+0129f: f kv stream paged copy bounds and sync default
+
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 46ba4c5..390610e 100644
+index 8a37419e2..1e2349466 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -23650,6 +23650,25 @@ static void ggml_cl_fa_kv_stream_pages(ggml_backend_opencl_context * backend_ctx
+@@ -30064,6 +30064,25 @@ static void ggml_cl_fa_kv_stream_pages(ggml_backend_opencl_context * backend_ctx
      const size_t vb = (size_t) host_v->nb[2];
      const size_t rb = rk_aos_buf ? (size_t) rk_aos_nb1 : (size_t) ring_k->nb[1];   // the slot's row (all its heads of a cell)
      const size_t rvb = rv_aos_buf ? (size_t) rv_aos_nb1 : (size_t) ring_v->nb[1];
@@ -28,7 +30,7 @@ index 46ba4c5..390610e 100644
      for (int64_t p = 0; p < n_pages; ++p) {
          const int32_t row = pl[p];
          if (row < 0) {
-@@ -23657,27 +23676,40 @@ static void ggml_cl_fa_kv_stream_pages(ggml_backend_opencl_context * backend_ctx
+@@ -30071,27 +30090,40 @@ static void ggml_cl_fa_kv_stream_pages(ggml_backend_opencl_context * backend_ctx
          }
          const cl_ulong off_k = k_off;
          const cl_ulong off_v = v_off;
@@ -78,7 +80,7 @@ index 46ba4c5..390610e 100644
      }
      // the restore buffers are temp_hk/temp_hv's: their destructors release them, and the
 diff --git a/src/llama-kv-stream.cpp b/src/llama-kv-stream.cpp
-index 06c1d74..2b9841a 100644
+index 06c1d747e..2b9841ae9 100644
 --- a/src/llama-kv-stream.cpp
 +++ b/src/llama-kv-stream.cpp
 @@ -236,8 +236,13 @@ void llama_kv_stream::prepare(const std::vector<uint32_t> & cells, uint32_t n_kv
@@ -98,10 +100,10 @@ index 06c1d74..2b9841a 100644
  
      // the plan: the ring row of each streamed page, -1 for a resident one. The
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 8e06c57..c67d4b3 100644
+index 60e795394..17f8ba6be 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -9479,8 +9479,10 @@ struct test_flash_attn_ext_paged_layers : public test_case {
+@@ -11532,8 +11532,10 @@ struct test_flash_attn_ext_paged_layers : public test_case {
                  std::vector<int32_t> table(2*n_pages(), INT32_MAX);
                  int32_t res = 0, ring = 0;
                  for (int64_t i = 0; i < n_pages(); ++i) {

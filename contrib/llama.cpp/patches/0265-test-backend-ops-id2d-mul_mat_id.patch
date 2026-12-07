@@ -1,0 +1,168 @@
+0265: test backend ops id2d mul_mat_id
+
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index d7e2c62ff..9e79fd1f1 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -8182,6 +8182,110 @@ struct test_mul_mat_id_verify : public test_mul_mat_id {
+     void reinit_perf_iter(ggml_context * ctx) override { GGML_UNUSED(ctx); }
+ };
+ 
++// 0265 (T-K id2d): the 2D-block int8 expert GEMM's op cases, on the served unit's four expert projections.
++// CARD ONLY: the id2d program, the pack kernel and kernel_moe_route_tiles live in the OpenCL backend; on the
++// CPU backend these cases compare the CPU with itself and are green before and after the arm. The coordinator
++// runs them on the card (switch unset and switch on), counts the cases that RAN, requires the TAKEN line and
++// runs RED 4 there; the route line below and its assert make a wrong routing unrunable.
++// The four projections are the export's MUL_MAT_ID lines 123-126 at the 1,024-token prompt: IQ4_NL and Q8_0
++// down (K 1,152, 2,304 rows, a column a slot) and gate/up (K 2,304, broadcast), 128 experts, top-8. The ids are
++// the export's layout: an int32 parent of 128 columns a token, the 8 used ids in columns 0..7, read as the
++// dispatch reads the view (byte t * 512 + 4 * i).
++struct id2d_route_line { const char * tag; int64_t n; int tiles, touched, max_pairs, groups; };
++static const id2d_route_line id2d_lines[] = {
++    { "u1024a", 1024, 314, 96, 685, 1073 },
++    { "u1024b", 1024, 320, 104, 551, 1072 },
++    { "u1024c", 1024, 320, 110, 601, 1071 },
++    { "bal",    1024, 256, 128, 64, 1024 },
++    { "skew",   1024, 256, 1, 8192, 1024 },
++    { "tails",  520,  192, 128, 64, 576 },
++    { "rand",   1024, 318, 128, 91, 1079 },
++    { "rand",   1000, 310, 128, 87, 1057 },
++    { "rand",   17,   88,  88,  4,  88 },
++    { "rand",   16,   87,  87,  4,  87 },
++};
++
++struct test_mul_mat_id_id2d : public test_mul_mat_id {
++    const std::string tag;
++    test_mul_mat_id_id2d(const char * tag, ggml_type type_a, ggml_type type_b, int n_mats, int n_used, bool b,
++                         int64_t m, int64_t n, int64_t k)
++        : test_mul_mat_id(type_a, type_b, n_mats, n_used, b, m, n, k), tag(tag) {
++        GGML_ASSERT(n_mats == 128 && n_used == 8);
++    }
++    std::string vars() override { return test_mul_mat_id::vars() + ",id2d=" + tag; }
++    void initialize_tensors(ggml_context * ctx) override {
++        // the routing, by tag: the served launches' per-expert counts laid out by test_mul_mat_id_p5's rule
++        // (the run-length list L, ids[t][i] = L[i * n + t]), the balanced and one-expert slopes, and
++        // test_mul_mat_id_routed's fixed seed
++        std::vector<int32_t> list;
++        const int replay = tag == "u1024a" ? 3 : tag == "u1024b" ? 4 : tag == "u1024c" ? 5 : -1;
++        if (replay >= 0) {
++            GGML_ASSERT(n == p5_replay[replay].n);
++            for (int e = 0; e < 128; ++e) for (int c = 0; c < p5_replay[replay].cnt[e]; ++c) list.push_back(e);
++            GGML_ASSERT((int64_t) list.size() == n * n_used);
++        } else if (tag == "tails") {
++            GGML_ASSERT(n == 520);
++            for (int e = 0; e < 128; ++e) for (int c = 0; c < (e % 64) + 1; ++c) list.push_back(e);
++            GGML_ASSERT((int64_t) list.size() == n * n_used);
++        }
++        std::mt19937 rng(20261124u);   // rand: the routed case's seed, eight distinct experts a token
++        std::vector<int> cnt(n_mats, 0);
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
++            if (t->type == GGML_TYPE_I32) {
++                if (ggml_is_view_op(t->op)) { continue; }
++                const int off = ids_offset ? 1 : 0;
++                for (int64_t r = 0; r < ggml_nrows(t); r++) {
++                    std::vector<int32_t> data(t->ne[0], 0);
++                    std::set<int32_t> used;
++                    for (int i = 0; i < n_used; i++) {
++                        int32_t e;
++                        if (replay >= 0 || tag == "tails") {
++                            e = list[(size_t) i * n + r];
++                        } else if (tag == "bal") {
++                            e = (int32_t) ((n_used * r + i) % n_mats);
++                        } else if (tag == "skew") {
++                            e = 0;   // every slot expert 0: one expert holds all the pairs
++                        } else {
++                            do { e = (int32_t) (rng() % n_mats); } while (used.count(e) != 0);
++                            used.insert(e);
++                        }
++                        data[off + i] = e;
++                        cnt[e]++;
++                    }
++                    if (tag != "skew") {
++                        for (int i = 0; i < n_used; i++) {
++                            for (int j = i + 1; j < n_used; j++) { GGML_ASSERT(data[off + i] != data[off + j]); }
++                        }
++                    }
++                    ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(int32_t));
++                }
++            } else {
++                init_tensor_uniform(t);
++            }
++        }
++        // the route the ids set, one line a case, then the table above: a wrong routing cannot run
++        int tiles = 0, touched = 0, max_pairs = 0, groups = 0;
++        for (int c : cnt) {
++            tiles += (c + 31) / 32;
++            touched += c > 0;
++            max_pairs = std::max(max_pairs, c);
++            groups += (c + 7) / 8;
++        }
++        printf("ID2D ROUTE id2d=%s n=%lld pairs=%lld tiles32=%d touched=%d max=%d groups8=%d\n",
++               tag.c_str(), (long long) n, (long long) (n * n_used), tiles, touched, max_pairs, groups);
++        fflush(stdout);
++        const id2d_route_line * line = nullptr;
++        for (const id2d_route_line & x : id2d_lines) {
++            if (tag == x.tag && n == x.n) { line = &x; }
++        }
++        GGML_ASSERT(line != nullptr);
++        GGML_ASSERT(tiles == line->tiles && touched == line->touched && max_pairs == line->max_pairs &&
++                    groups == line->groups);
++    }
++    // the routing is what the timing and the card check compare: keep it fixed across iterations
++    void reinit_perf_iter(ggml_context * ctx) override { GGML_UNUSED(ctx); }
++};
++
+ // FP4 W4A8 path on the MoE path (GGML_PREC_Q8 on src1 disallows 4-bit activations)
+ struct test_mul_mat_id_w4a8 : public test_mul_mat_id {
+     test_mul_mat_id_w4a8(ggml_type type_a = GGML_TYPE_NVFP4, ggml_type type_b = GGML_TYPE_F32,
+@@ -17725,6 +17829,27 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         }
+     }
+ 
++    // 0265 (T-K id2d): the 2D-block int8 expert GEMM's op cases on the four served expert projections: the six
++    // served routings at 1,024 tokens, tails at 520, and rand at 16, 17 and 1,000 -- 4 x 6 + 4 + 4 x 3 = 40
++    // cases. CARD ONLY (on the CPU backend they compare the CPU with itself); the card window counts the cases
++    // that RAN and runs RED 4 there: the tags with a partial 8-pair group FAIL, bal and skew stay OK.
++    {
++        struct id2d_proj { ggml_type type_a; bool b; int64_t k; };
++        const id2d_proj id2d_P[] = {
++            { GGML_TYPE_IQ4_NL, false, 1152 }, { GGML_TYPE_IQ4_NL, true, 2304 },
++            { GGML_TYPE_Q8_0,   false, 1152 }, { GGML_TYPE_Q8_0,   true, 2304 },
++        };
++        for (const id2d_proj & p : id2d_P) {
++            for (const char * tg : { "u1024a", "u1024b", "u1024c", "bal", "skew", "rand" }) {
++                test_cases.emplace_back(new test_mul_mat_id_id2d(tg, p.type_a, GGML_TYPE_F32, 128, 8, p.b, 2304, 1024, p.k));
++            }
++            test_cases.emplace_back(new test_mul_mat_id_id2d("tails", p.type_a, GGML_TYPE_F32, 128, 8, p.b, 2304, 520, p.k));
++            for (int64_t n : { 16, 17, 1000 }) {
++                test_cases.emplace_back(new test_mul_mat_id_id2d("rand", p.type_a, GGML_TYPE_F32, 128, 8, p.b, 2304, n, p.k));
++            }
++        }
++    }
++
+     // 0168's Q8_0 prompt arm refuses rows that are not a multiple of 16 and more
+     // than 512 experts; these two take its fallback, so that text is run too.
+     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8, 4, true, 520, 512, 256));
+@@ -20463,6 +20588,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+         }
+     }
+ 
++    // 0265 (T-K id2d): the 2D-block int8 expert GEMM's perf rows: the four served expert projections on five
++    // routings at 1,024 tokens -- 4 x 5 = 20 cases. CARD ONLY: the timing compares today's expert tile with the
++    // id2d arm on the same routing (the routing stays fixed across iterations).
++    {
++        struct id2d_proj { ggml_type type_a; bool b; int64_t k; };
++        const id2d_proj id2d_P[] = {
++            { GGML_TYPE_IQ4_NL, false, 1152 }, { GGML_TYPE_IQ4_NL, true, 2304 },
++            { GGML_TYPE_Q8_0,   false, 1152 }, { GGML_TYPE_Q8_0,   true, 2304 },
++        };
++        for (const id2d_proj & p : id2d_P) {
++            for (const char * tg : { "u1024a", "u1024b", "u1024c", "bal", "rand" }) {
++                test_cases.emplace_back(new test_mul_mat_id_id2d(tg, p.type_a, GGML_TYPE_F32, 128, 8, p.b, 2304, 1024, p.k));
++            }
++        }
++    }
++
+     // 0220: Inkling 2 Mini's dense Q8_0 products (M rows x K, the graph export's MUL_MAT lines) at
+     // 512, 1,024 and 2,048 tokens, for GGML_OPENCL_Q8_2D=0 / 1 / 2 against each other
+     for (int bs : {512, 1024, 2048}) {

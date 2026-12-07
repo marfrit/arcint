@@ -58,17 +58,23 @@ class RoundTripTrim(unittest.TestCase):
         self.assertIn("sync_pending = false;", self.ctx)
 
     def test_rotations_kept_on_device(self):
-        self.assertIn("(llama_sync_trim() & 2) && ctxs_bufs.size() == 1", self.kv)
+        # the cache's buffers are a llama_memory_bufs now (it was a vector of buffers): "one buffer type only"
+        # reads as the size of its memory breakdown, and a no_alloc cache has no buffer to read
+        self.assertIn("(llama_sync_trim() & 2) && !ctxs_bufs.no_alloc", self.kv)
+        self.assertIn("breakdown.size() == 1", self.kv)
         self.assertIn("ggml_backend_alloc_ctx_tensors_from_buft(attn_rot_dev_ctx.get(), buft)", self.kv)
         self.assertIn("std::unordered_map<int64_t, ggml_tensor *> attn_rot_dev;", self.kvh)
-        # both builders return the device copy before allocating a host input
-        k = self.kv.split("llama_kv_cache::build_input_k_rot", 1)[1].split("llama_kv_cache::build_input_v_rot", 1)[0]
-        v = self.kv.split("llama_kv_cache::build_input_v_rot", 1)[1]
-        for body in (k, v):
-            self.assertIn("attn_rot_dev.find(", body)
-            self.assertRegex(body, r"return it->second;")
-        # both setters skip a non-input tensor (the device copy, already filled)
-        self.assertEqual(self.kv.count("if (!(dst->flags & GGML_TENSOR_FLAG_INPUT))"), 2)
+        # the rotation matrices are layer tensors now (the cache builds k_rot / v_rot once; there are no
+        # build_input_k_rot / build_input_v_rot input builders): the layer takes the device copy of its size
+        # before a per-layer host matrix is allocated, when it sits in the cache's own buffer type
+        pick = self.kv.split("const auto it_rot_dev = attn_rot_dev.find(n_rot);", 1)[1].split("auto & ctx = ctx_map[buft];", 1)[0]
+        self.assertIn("ggml_backend_buffer_get_type(it_rot_dev->second->buffer) == buft", pick)
+        self.assertIn("(is_k ? layer.k_rot : layer.v_rot) = it_rot_dev->second;", pick)
+        self.assertRegex(pick, r"continue;")
+        # the filler skips the device copy (already set in the constructor)
+        fill = self.kv.split("if (!attn_rot_bufs.no_alloc) {", 1)[1]
+        self.assertIn("it_rot_dev->second == t", fill)
+        self.assertRegex(fill, r"it_rot_dev->second == t\) \{\s*continue;")
 
     def test_one_sampled_id_read(self):
         self.assertIn("(llama_sync_trim() & 4) && n_rows > 1", self.graph)

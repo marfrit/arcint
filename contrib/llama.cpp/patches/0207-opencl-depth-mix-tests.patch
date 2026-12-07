@@ -1,11 +1,13 @@
+0207: diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 2e4e2cb..5fc7f30 100644
+index 00aa9f7af..d9444763b 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -1571,6 +1571,11 @@ struct test_case {
-             if (ud->tc->err_tag() != nullptr) {
-                 printf("[%s] nmse = %.3g (bound %.3g) ", ud->tc->err_tag(), err, ud->tc->max_err(ud->backend1));
+@@ -1641,6 +1641,11 @@ struct test_case {
              }
+ 
+             double err = ud->tc->err(f1.data(), f2.data(), f1.size());
 +            if (t1->op == GGML_OP_DEPTH_MIX) {
 +                // 0207: the depth mix's error is printed for every case, pass or fail - its bound is
 +                // stated before the card run, and a passing line must carry the number it passed with
@@ -14,7 +16,7 @@ index 2e4e2cb..5fc7f30 100644
              if (err > ud->tc->max_err(ud->backend1)) {
                  printf("[%s] ERR = %.9f > %.9f ", ggml_op_desc(t1), err, ud->tc->max_err(ud->backend1));
                  //for (int i = 0; i < (int) f1.size(); i++) {
-@@ -6896,6 +6901,124 @@ struct test_norm_clip : public test_case {
+@@ -8454,6 +8459,124 @@ struct test_norm_clip : public test_case {
      }
  };
  
@@ -33,7 +35,7 @@ index 2e4e2cb..5fc7f30 100644
 +// norm is the model's too: a 1-D weight through reshape_2d, on the nq 1 calls.
 +// `cols` adds the readers of the result's columns as the model has them (a contiguous
 +// view a column, then an RMS norm): the loop's message() and the full-attention inputs.
-+struct test_depth_mix : public test_case {
++struct test_depth_mix_op : public test_case {
 +    const int64_t n_slot;  // the store's rows: 5 (the main store) or 2 (the loop's bank)
 +    const int64_t k;       // block rows
 +    const int64_t nt;      // tokens
@@ -59,7 +61,7 @@ index 2e4e2cb..5fc7f30 100644
 +        return "DEPTH_MIX";
 +    }
 +
-+    test_depth_mix(int64_t n_slot = 5, int64_t k = 4, int64_t nt = 512, int64_t nq = 1, bool with_norm = false, bool cols = false)
++    test_depth_mix_op(int64_t n_slot = 5, int64_t k = 4, int64_t nt = 512, int64_t nq = 1, bool with_norm = false, bool cols = false)
 +        : n_slot(n_slot), k(k), nt(nt), nq(nq), with_norm(with_norm), cols(cols) {}
 +
 +    // the store at a different scale a row and cur at a third, so each state's 1/rms matters:
@@ -139,7 +141,7 @@ index 2e4e2cb..5fc7f30 100644
  // GGML_OP_FLOOR
  struct test_floor : public test_case {
      const ggml_type type;
-@@ -10799,6 +10922,10 @@ struct test_generic_op : public test_case {
+@@ -13341,6 +13464,10 @@ struct test_generic_op : public test_case {
              const int64_t kv = sources[1].ne[1];
              return 5e-4 * std::max(1.0, kv / 20000.0);
          }
@@ -150,7 +152,7 @@ index 2e4e2cb..5fc7f30 100644
          default:
              return 1e-7;
          }
-@@ -13322,6 +13449,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -16664,6 +16791,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_norm_clip({13, 3, 5, 1}, true));
      test_cases.emplace_back(new test_norm_clip({7, 5, 2, 2}, false, 8.0f));
  
@@ -159,28 +161,28 @@ index 2e4e2cb..5fc7f30 100644
 +    // norm, and the loop's bank store (2 rows, k 1) with its four message columns
 +    for (int64_t nt : {512, 1024, 2048}) {
 +        for (int64_t k : {1, 2, 3, 4}) {
-+            test_cases.emplace_back(new test_depth_mix(5, k, nt, 1, false));
-+            test_cases.emplace_back(new test_depth_mix(5, k, nt, 1, true));
-+            test_cases.emplace_back(new test_depth_mix(5, k, nt, 3, false));
++            test_cases.emplace_back(new test_depth_mix_op(5, k, nt, 1, false));
++            test_cases.emplace_back(new test_depth_mix_op(5, k, nt, 1, true));
++            test_cases.emplace_back(new test_depth_mix_op(5, k, nt, 3, false));
 +        }
-+        test_cases.emplace_back(new test_depth_mix(2, 1, nt, 4, false));
++        test_cases.emplace_back(new test_depth_mix_op(2, 1, nt, 4, false));
 +        // the columns' readers: the loop's messages and a full-attention layer's inputs
-+        test_cases.emplace_back(new test_depth_mix(2, 1, nt, 4, false, true));
-+        test_cases.emplace_back(new test_depth_mix(5, 4, nt, 3, false, true));
++        test_cases.emplace_back(new test_depth_mix_op(2, 1, nt, 4, false, true));
++        test_cases.emplace_back(new test_depth_mix_op(5, 4, nt, 3, false, true));
 +    }
 +
-     test_cases.emplace_back(new test_diag_mask_inf(GGML_TYPE_F32, {10, 10, 1, 1}, 5));
-     test_cases.emplace_back(new test_diag_mask_inf(GGML_TYPE_F32, {10, 10, 3, 1}, 5));
-     test_cases.emplace_back(new test_diag_mask_inf(GGML_TYPE_F32, {10, 10, 3, 2}, 5));
-@@ -14561,6 +14703,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
- static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
-     std::vector<std::unique_ptr<test_case>> test_cases;
- 
+ #if 0
+     std::uniform_int_distribution<> dist_ne1(1, 50);
+     int exponent = 1;
+@@ -18434,6 +18576,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+     // Qwen3.8-Flash-Next pooled indexer prefill.
+     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_F32));
+     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_Q4_0));
 +    // Inkling 2 Mini's depth mix as one launch a call - the shape it replaced is 8 nodes
 +    for (int64_t k : {1, 4}) {
 +        for (int64_t nt : {512, 2048}) {
-+            test_cases.emplace_back(new test_depth_mix(5, k, nt, 1, false));
-+            test_cases.emplace_back(new test_depth_mix(5, k, nt, 1, true));
++            test_cases.emplace_back(new test_depth_mix_op(5, k, nt, 1, false));
++            test_cases.emplace_back(new test_depth_mix_op(5, k, nt, 1, true));
 +        }
 +    }
 +

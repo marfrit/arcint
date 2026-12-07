@@ -1,8 +1,10 @@
+0130e: e fa decode perf depth cases
+
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index beed944..2d0ec4d 100644
+index 20ddb499c..5799ac388 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -13722,6 +13722,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -17686,6 +17686,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
              }
          }
      }

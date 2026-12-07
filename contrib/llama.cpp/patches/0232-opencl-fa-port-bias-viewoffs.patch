@@ -1,7 +1,7 @@
 0232: the FA port gate refuses a bias table that is a view whose view_offs is not 4-byte aligned (the kernel's 16-bin run read through a typed float/uint pointer).
 
 diff --git a/ggml/src/ggml-opencl/fa_port_gate.h b/ggml/src/ggml-opencl/fa_port_gate.h
-index 695e66d..c5c6d1a 100644
+index 695e66da4..c5c6d1adf 100644
 --- a/ggml/src/ggml-opencl/fa_port_gate.h
 +++ b/ggml/src/ggml-opencl/fa_port_gate.h
 @@ -136,6 +136,8 @@ static inline int fa_port_gate_why(

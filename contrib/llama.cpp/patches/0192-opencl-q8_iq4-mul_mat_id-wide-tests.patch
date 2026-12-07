@@ -1,10 +1,10 @@
 0192: the wide tile's tests: the knob's parse, the assembled wide program, and the shapes in the constructor's own order (rows m, tokens n, K k), 128 experts top-8 at 512 and 2048 tokens: ten IQ4_NL correctness cases (gate/up 2,304 rows K 2,304, a 4,608-row expert K 2,304 (the 9-band launch), down 2,304 rows K 1,152 (the partial super-block), and test_mul_mat_id_skew at 2,304 rows K 2,304 and K 1,152), two Q8_0 cases that take 0168's fallback (rows not a multiple of 16, more than 512 experts), no other Q8_0 correctness case (those are 0169's), and a perf list of the three IQ4_NL shapes, the two Q8_0 shapes and the K 1,152 skew.
 
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 9320206..33e79ea 100644
+index 701fffb5a..b378e08fc 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -200,6 +200,8 @@ if (GGML_OPENCL AND NOT GGML_BACKEND_DL)
+@@ -203,6 +203,8 @@ if (GGML_OPENCL AND NOT GGML_BACKEND_DL)
      target_compile_definitions(test-opencl-kq-i8 PRIVATE
          KQ_I8_INC_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc"
          KQ_I8_KR_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/kernels/mul_mm_kq_i8.cl"
@@ -14,10 +14,10 @@ index 9320206..33e79ea 100644
          KQ_I8_ASSEMBLED_PATH="${CMAKE_CURRENT_BINARY_DIR}/kq_i8_assembled.cl")
      add_test(NAME test-opencl-kq-i8 COMMAND $<TARGET_FILE:test-opencl-kq-i8>)
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 701982d..f7e1cdc 100644
+index 36fa6f295..a9daa5fa3 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -6252,6 +6252,29 @@ struct test_mul_mat_id_dup : public test_mul_mat_id {
+@@ -7756,6 +7756,29 @@ struct test_mul_mat_id_dup : public test_mul_mat_id {
      }
  };
  
@@ -47,7 +47,7 @@ index 701982d..f7e1cdc 100644
  // FP4 W4A8 path on the MoE path (GGML_PREC_Q8 on src1 disallows 4-bit activations)
  struct test_mul_mat_id_w4a8 : public test_mul_mat_id {
      test_mul_mat_id_w4a8(ggml_type type_a = GGML_TYPE_NVFP4, ggml_type type_b = GGML_TYPE_F32,
-@@ -12820,6 +12843,33 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -16246,6 +16269,33 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          }
      }
  
@@ -81,7 +81,7 @@ index 701982d..f7e1cdc 100644
      // multiple blocks per row: exercises the block-stride loop and the
      // per-expert base offset, which k == 256 alone leaves untested
      test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_TQ1_0, GGML_TYPE_F32, 28, 10, false, 1024, 1, 4096));
-@@ -14499,6 +14549,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -18621,6 +18671,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
          test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ3_S,  GGML_TYPE_F32, 512, 10, false, 640, bs, 2560));
          test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 512, 10, false, 2560, bs, 640));
      }
@@ -101,7 +101,7 @@ index 701982d..f7e1cdc 100644
      // Qwen3.8-Flash-Next GSQ-RCO IQ2_XS: 512 experts, 10 used, gate/up 2560 -> 640, down 640 -> 2560; decode and a verify
      for (int bs : {1, 3}) {
 diff --git a/tests/test-opencl-kq-i8.cpp b/tests/test-opencl-kq-i8.cpp
-index f66d63c..70cf464 100644
+index f66d63c57..70cf464a9 100644
 --- a/tests/test-opencl-kq-i8.cpp
 +++ b/tests/test-opencl-kq-i8.cpp
 @@ -260,6 +260,21 @@ static void check_program(void) {

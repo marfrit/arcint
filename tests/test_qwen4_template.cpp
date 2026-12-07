@@ -1,0 +1,222 @@
+#include "core/chat.h"
+#include "core/dialect.h"
+#include "core/markers.h"
+#include "exec/chat_json.h"
+#include "harness.h"
+
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <utility>
+
+// minja declares `using json = nlohmann::ordered_json` at global scope, which
+// clashes with `using nlohmann::json`; this file keeps to ordered_json, as
+// test_inkling.cpp does.
+#include <minja/chat-template.hpp>
+
+using namespace lgc;
+
+namespace {
+
+// The artifact's own template: the chat_template of unsloth/Qwen4-35B-A3B-GGUF
+// (revision 85a51187, UD-Q4_K_M), Apache-2.0, extracted from the GGUF unchanged
+// into third_party/model-templates/qwen4-35b-a3b/chat_template.jinja
+// (third_party: vendored as shipped, outside test_markers.cpp's scan). The expected strings
+// below are Python Jinja2 3.1.6's renders of that file, set up as transformers'
+// apply_chat_template sets it up (ImmutableSandboxedEnvironment, trim_blocks,
+// lstrip_blocks, loopcontrols, the generation tag, tojson with
+// ensure_ascii=False), on the same messages and tools chat_messages_json and
+// chat_tools_json build here (tools with sorted keys: nlohmann::json).
+std::string qwen4_template() {
+    std::ifstream in(std::string(ARCINT_SOURCE_DIR) + "/third_party/model-templates/qwen4-35b-a3b/chat_template.jinja");
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+}
+
+// The llama backend's render_chat (exec/backend_llama.cpp): the dialect from the
+// template, object arguments when the template's caps or the dialect ask for them,
+// the template context, minja with polyfills off.
+std::string render(const ChatRequest& req) {
+    const std::string    src = qwen4_template();
+    CHECK(!src.empty());
+    std::string          err;
+    const nlohmann::json ctx = template_context(req, err, src);
+    CHECK(err.empty());
+    minja::chat_template tmpl(src, "", "");
+    const ChatDialect    d = dialect_from_template(src, ChatDialect(ChatDialect::Qwen));
+    const bool object_arguments = tmpl.original_caps().requires_object_arguments || d.replays_arguments_as_object();
+    minja::chat_template_inputs in;
+    in.messages              = chat_messages_json(req, object_arguments, d.names_tool_results());
+    in.add_generation_prompt = true;
+    const nlohmann::json tools = chat_tools_json(req);
+    if (!tools.is_null()) in.tools = nlohmann::ordered_json(tools);
+    if (!ctx.empty()) in.extra_context = nlohmann::ordered_json(ctx);
+    minja::chat_template_options opts;
+    opts.apply_polyfills = false;
+    try {
+        return tmpl.apply(in, opts);
+    } catch (const std::exception& e) {
+        return std::string("THROW: ") + e.what();
+    }
+}
+
+std::string render_inline(const std::string& src) {
+    try {
+        auto root = minja::Parser::parse(src, {});
+        auto ctx  = minja::Context::make(minja::Value::object());
+        return root->render(ctx);
+    } catch (const std::exception& e) {
+        return std::string("THROW: ") + e.what();
+    }
+}
+
+// The expected texts spell the chat markers as @S@ / @E@ (turn start / end) and
+// @T@ / @/T@ (think pair): markers are built from parts (core/markers.h,
+// test_markers.cpp's rule).
+std::string expand(std::string s) {
+    const std::pair<const char*, std::string_view> subs[] = {
+        {"@S@", markers::kTurnStart}, {"@E@", markers::kTurnEnd},
+        {"@/T@", markers::kThinkClose}, {"@T@", markers::kThinkOpen}};
+    for (const auto& [from, to] : subs) {
+        const std::string f(from);
+        for (size_t at = s.find(f); at != std::string::npos; at = s.find(f, at + to.size()))
+            s.replace(at, f.size(), to);
+    }
+    return s;
+}
+
+}  // namespace
+
+// The census window's 400 (Qwen4-35B-A3B, 1.8.4): every chat request threw
+// `Value is not callable: null` at `order.pending | sort(attribute='position')`.
+// Mutation: drop minja's `sort` builtin and all three renders throw that.
+TEST(qwen4_template_plain_user_message) {
+    ChatRequest req;
+    req.model = "qwen4-35b-a3b";
+    req.messages.push_back({"user", "What is the capital of France?", {}, {}, {}, {}, {}});
+    CHECK_EQ(render(req),
+             expand("@S@system\nReasoning effort is set to high.@E@\n"
+                         "@S@user\nWhat is the capital of France?@E@\n"
+                         "@S@assistant\n@T@"));
+}
+
+TEST(qwen4_template_multi_turn_with_reasoning) {
+    ChatRequest req;
+    req.model = "qwen4-35b-a3b";
+    req.messages.push_back({"system", "You are concise.", {}, {}, {}, {}, {}});
+    req.messages.push_back({"user", "What is the capital of France?", {}, {}, {}, {}, {}});
+    ChatMessage assistant;
+    assistant.role      = "assistant";
+    assistant.content   = "Paris.";
+    assistant.reasoning = "The user asks for France's capital.";
+    req.messages.push_back(assistant);
+    req.messages.push_back({"user", "And of Germany?", {}, {}, {}, {}, {}});
+    CHECK_EQ(render(req),
+             expand("@S@system\nReasoning effort is set to high.@E@\n"
+                         "@S@system\nYou are concise.@E@\n"
+                         "@S@user\nWhat is the capital of France?@E@\n"
+                         "@S@assistant\n@T@The user asks for France's capital.@/T@Paris.@E@\n"
+                         "@S@user\nAnd of Germany?@E@\n"
+                         "@S@assistant\n@T@"));
+}
+
+// Two calls answered out of order: the template sorts the run by the calls'
+// positions (the sort this case exists for), so call_1's result comes first.
+TEST(qwen4_template_tool_calls_and_results_reordered) {
+    ChatRequest req;
+    req.model = "qwen4-35b-a3b";
+    req.messages.push_back({"user", "Weather in Berlin and Paris?", {}, {}, {}, {}, {}});
+    ChatMessage assistant;
+    assistant.role       = "assistant";
+    assistant.reasoning  = "Two cities, two calls.";
+    assistant.tool_calls = {{"call_1", "get_weather", R"({"city":"Berlin"})"},
+                            {"call_2", "get_weather", R"({"city":"Paris"})"}};
+    req.messages.push_back(assistant);
+    req.messages.push_back({"tool", "9 C", {}, "", "call_2", {}, {}});
+    req.messages.push_back({"tool", "12 C", {}, "", "call_1", {}, {}});
+    req.tools.push_back({"get_weather", "Current weather for a city",
+                         nlohmann::json::parse(R"({"type":"object","properties":{"city":{"type":"string"}},)"
+                                               R"("required":["city"]})")});
+    CHECK_EQ(render(req),
+             expand(
+                 "@S@system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to "
+                 "assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML "
+                 "tags:\n<tools>\n"
+                 R"({"function": {"description": "Current weather for a city", "name": "get_weather", "parameters": )"
+                 R"({"properties": {"city": {"type": "string"}}, "required": ["city"], "type": "object"}}, "type": "function"})"
+                 "\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-"
+                 "name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>@E@\n"
+                 "@S@user\nWeather in Berlin and Paris?@E@\n"
+                 "@S@assistant\n@T@Two cities, two calls.@/T@"
+                 "<tool_call>\n<function=get_weather>\n<parameter=city>\nBerlin\n</parameter>\n</function>\n</tool_call>"
+                 "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>"
+                 "@E@\n"
+                 "@S@tool\n12 C\n@E@\n"
+                 "@S@tool\n9 C\n@E@\n"
+                 "@S@assistant\n@T@"));
+}
+
+// The template's caps probe renders through the same filter: with it the
+// template is seen to take tool calls with object arguments (the case above
+// depends on it: string arguments make the template raise).
+TEST(qwen4_template_caps_object_arguments) {
+    minja::chat_template tmpl(qwen4_template(), "", "");
+    CHECK(tmpl.original_caps().supports_tool_calls);
+    CHECK(tmpl.original_caps().requires_object_arguments);
+    CHECK(tmpl.original_caps().supports_tool_responses);
+}
+
+// The filter itself against Jinja2 3.1.6 (do_sort): stable, case-insensitive by
+// default, reverse keeps equal items in order, dotted and comma attributes, list
+// indices. Mutation: std::sort for std::stable_sort can reorder the equal keys;
+// dropping the lowercasing turns `A,a,b,C` into `A,C,a,b`.
+TEST(minja_sort_filter_matches_jinja2) {
+    CHECK_EQ(render_inline("{{ [3, 1, 2] | sort | join(',') }}"), std::string("1,2,3"));
+    CHECK_EQ(render_inline("{{ ['b', 'A', 'a', 'C'] | sort | join(',') }}"), std::string("A,a,b,C"));
+    CHECK_EQ(render_inline("{{ ['b', 'A', 'a', 'C'] | sort(case_sensitive=true) | join(',') }}"), std::string("A,C,a,b"));
+    CHECK_EQ(render_inline("{{ ['b', 'A', 'a', 'C'] | sort(reverse=true) | join(',') }}"), std::string("C,b,A,a"));
+    CHECK_EQ(render_inline("{%- for x in [{'p': 2, 'n': 'a'}, {'p': 1, 'n': 'b'}, {'p': 2, 'n': 'c'}] | sort(attribute='p') -%}"
+                           "{{ x.n }}{%- endfor -%}"),
+             std::string("bac"));
+    CHECK_EQ(render_inline("{%- for x in [{'p': 2, 'n': 'a'}, {'p': 1, 'n': 'b'}, {'p': 2, 'n': 'c'}] | sort(attribute='p', "
+                           "reverse=true) -%}{{ x.n }}{%- endfor -%}"),
+             std::string("acb"));
+    CHECK_EQ(render_inline("{%- for x in [{'k': {'v': 2}, 'n': 'x'}, {'k': {'v': 1}, 'n': 'y'}] | sort(attribute='k.v') -%}"
+                           "{{ x.n }}{%- endfor -%}"),
+             std::string("yx"));
+    CHECK_EQ(render_inline("{%- for x in [{'a': 1, 'b': 2, 'n': 'x'}, {'a': 1, 'b': 1, 'n': 'y'}, {'a': 0, 'b': 9, 'n': 'z'}]"
+                           " | sort(attribute='a,b') -%}{{ x.n }}{%- endfor -%}"),
+             std::string("zyx"));
+    CHECK_EQ(render_inline("{%- for x in [[2, 'x'], [1, 'y']] | sort(attribute='0') -%}{{ x[1] }}{%- endfor -%}"),
+             std::string("yx"));
+    CHECK_EQ(render_inline("{{ [] | sort | length }}"), std::string("0"));
+}
+
+namespace {
+bool throws_with(const std::string& src, const std::string& what) {
+    const std::string got = render_inline(src);
+    return got.rfind("THROW: ", 0) == 0 && got.find(what) != std::string::npos;
+}
+}  // namespace
+
+// Where the filter departs from Jinja2 3.1.6 (third_party/minja/PATCHES.md), pinned so a
+// change to any of them is deliberate. Each throws (a render error, never a silent order)
+// except the case fold, which is ASCII only. Jinja2's output is named per case.
+TEST(minja_sort_filter_pinned_divergences) {
+    // Jinja2: [0, True, 2] (bool is an int there); minja's bool is not a number.
+    CHECK(throws_with("{{ [true, 0, 2] | sort }}", "Cannot compare values"));
+    // Jinja2: 'abc' and 'ab' (it sorts a string's characters, a dict's keys).
+    CHECK(throws_with("{{ 'cba' | sort | join }}", "sort: value is not a list"));
+    CHECK(throws_with("{{ {'b': 1, 'a': 2} | sort | join }}", "sort: value is not a list"));
+    // Jinja2: [[1], [2]] (lists compare element-wise).
+    CHECK(throws_with("{{ [[2], [1]] | sort }}", "Cannot compare values"));
+    // Jinja2: 1,2 (an attribute missing on every item is Undefined, and they compare equal).
+    CHECK(throws_with("{{ [{'a': 1}, {'a': 2}] | sort(attribute='x') }}", "Undefined value or reference"));
+    // Non-ASCII: Jinja2 folds with str.lower, here bytes outside ASCII stay as they are.
+    // Jinja2: \u00e9\u00c9 (equal keys, input order); here \u00c9 sorts before \u00e9 by bytes.
+    CHECK_EQ(render_inline("{{ ['\u00e9', '\u00c9'] | sort | join }}"), std::string("\u00c9\u00e9"));
+    // Where they agree: lowercase non-ASCII after ASCII. Jinja2: E,f,Z,\u00e9.
+    CHECK_EQ(render_inline("{{ ['\u00e9', 'E', 'f', 'Z'] | sort | join(',') }}"), std::string("E,f,Z,\u00e9"));
+}

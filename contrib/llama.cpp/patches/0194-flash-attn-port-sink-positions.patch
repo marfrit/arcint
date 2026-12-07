@@ -1,8 +1,10 @@
+0194: diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index 517eba9..5b253b0 100644
+index 71ae87a78..7269889ff 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
-@@ -9197,6 +9197,18 @@ void ggml_compute_forward_top_k(
+@@ -9254,6 +9254,18 @@ void ggml_compute_forward_top_k(
  }
  
  // the indexed bias of a GGML_OP_FLASH_ATTN_EXT: table[head, indices[key, query], query], 0.0f when there is none
@@ -21,7 +23,7 @@ index 517eba9..5b253b0 100644
  static inline float ggml_flash_attn_ext_get_indexed_bias(const ggml_tensor * dst, int64_t query, int64_t head, int64_t key) {
      const ggml_tensor * table   = dst->src[GGML_FA_SRC_BIAS_TABLE];
      const ggml_tensor * indices = dst->src[GGML_FA_SRC_BIAS_IDX];
-@@ -9205,12 +9217,21 @@ static inline float ggml_flash_attn_ext_get_indexed_bias(const ggml_tensor * dst
+@@ -9262,12 +9274,21 @@ static inline float ggml_flash_attn_ext_get_indexed_bias(const ggml_tensor * dst
          return 0.0f;
      }
  
@@ -46,8 +48,8 @@ index 517eba9..5b253b0 100644
  }
  
  static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
-@@ -9417,9 +9438,9 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
-             }
+@@ -9471,9 +9492,9 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
+             S = S*ms + vs; // scale and increment sum with partial sum
          }
  
 -        // sinks - apply only on the first kv-chunk
@@ -59,7 +61,7 @@ index 517eba9..5b253b0 100644
  
              float ms = 1.0f;
              float vs = 1.0f;
-@@ -9716,11 +9737,10 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
+@@ -9788,11 +9809,10 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
              simd_gemm(VKQ32, KQ, V32, Q_TILE_SZ, KV_TILE_SZ, DV);
          }
  
@@ -75,7 +77,7 @@ index 517eba9..5b253b0 100644
                  float vs = 1.0f;
  
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 358f614..1f2c0d2 100644
+index 2d214b435..2371d1b86 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -1,3 +1,4 @@
@@ -90,10 +92,10 @@ index 358f614..1f2c0d2 100644
 +#include <atomic>
  #include <cassert>
  #include <cmath>
- #include <cstring>
-@@ -1423,6 +1425,14 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
-     if (self_rel_pos_swa->buffer) {
-         attn_ctx->get_swa()->set_input_relative_pos(self_rel_pos_swa, ubatch, extent_swa);
+ #include <algorithm>
+@@ -1371,6 +1373,14 @@ void llm_graph_input_attn_cross::set_input(const llama_ubatch * ubatch) {
+     } else {
+         fill_mask((float *) cross_attn_mask.raw->data);
      }
 +
 +    // 0194: the port arm's positions and linearity flags, from the same pair walk
@@ -105,10 +107,10 @@ index 358f614..1f2c0d2 100644
 +    }
  }
  
- bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & params) {
-@@ -1435,6 +1445,16 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
-     res &= self_rel_pos_swa->ne[0] == attn_ctx->get_swa()->get_n_kv();
-     res &= self_rel_pos_swa->ne[1] == params.ubatch.n_tokens;
+ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
+@@ -1424,6 +1434,16 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
+     res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
+     res &= rs_can_reuse_rpl(inp_rs.get(), mctx->get_recr(), params.ubatch);
  
 +    // 0194: the port's position and flag tensors follow the same shapes
 +    if (self_pos_k != nullptr) {
@@ -123,9 +125,9 @@ index 358f614..1f2c0d2 100644
      return res;
  }
  
-@@ -3154,16 +3174,45 @@ ggml_tensor * llm_graph_context::build_attn_mha(
-             // the backend of the layer must support the op with the bias attached, or the
-             // kernel would read a mask without it; find that backend, the CPU is the fallback
+@@ -3482,16 +3502,45 @@ ggml_tensor * llm_graph_context::build_attn_mha(
+             // layer must support the op with the bias attached, or the kernel would read a
+             // mask without it; find that backend, the CPU is the fallback
              ggml_backend_t backend = backend_cpu;
 +            bool backend_is_layers = false;   // 0194: the scheduler has a backend for the layer's device
              const ggml_backend_dev_t dev = model.dev_layer(il);
@@ -167,9 +169,9 @@ index 358f614..1f2c0d2 100644
 +                fa_port_next = {};
 +            }
              if (!ggml_backend_supports_op(backend, cur)) {
-                 ggml_flash_attn_ext_add_indexed_bias(cur, nullptr, nullptr);
+                 ggml_flash_attn_ext_set_bias(cur, nullptr, nullptr);
                  cur->src[3] = dense_bias_mask();
-@@ -4461,6 +4510,27 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
+@@ -4949,6 +4998,27 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
      ggml_set_input(inp->self_rel_pos_swa);
      ggml_set_name(inp->self_rel_pos_swa, "attn_inp_rel_pos_swa");
  
@@ -198,10 +200,10 @@ index 358f614..1f2c0d2 100644
  }
  
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index 88565ce..e85582e 100644
+index 3888f0e11..4a6cd583b 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
-@@ -816,6 +816,17 @@ public:
+@@ -876,6 +876,17 @@ public:
      ggml_tensor * self_rel_pos     = nullptr; // I32 [n_kv,     n_batch]
      ggml_tensor * self_rel_pos_swa = nullptr; // I32 [n_kv_swa, n_batch]
  
@@ -219,7 +221,7 @@ index 88565ce..e85582e 100644
      const uint32_t extent;
      const uint32_t extent_swa;
  };
-@@ -1138,6 +1149,22 @@ struct llm_graph_context {
+@@ -1217,6 +1228,22 @@ struct llm_graph_context {
  
      ggml_backend_t backend_cpu; // TODO: needed by build_attn_mha, figure out a way to remove?
  
@@ -243,11 +245,11 @@ index 88565ce..e85582e 100644
      const llama_adapter_loras    * loras;
      const llama_memory_context_i * mctx;
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index dea7fca..5391512 100644
+index ecb635579..d04fa0920 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
-@@ -2208,6 +2208,53 @@ void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatc
-     }
+@@ -2555,6 +2555,53 @@ void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatc
+     ggml_backend_tensor_set(dst, data.data(), 0, ggml_nbytes(dst));
  }
  
 +void llama_kv_cache::set_input_port_pos(ggml_tensor * dst_k, ggml_tensor * dst_q, ggml_tensor * dst_c, ggml_tensor * dst_r,
@@ -297,10 +299,10 @@ index dea7fca..5391512 100644
 +    }
 +}
 +
- void llama_kv_cache::set_input_k_rot(ggml_tensor * dst) const {
-     if (!(dst->flags & GGML_TENSOR_FLAG_INPUT)) {
-         return;  // the device copy (attn_rot_dev), already filled
-@@ -3449,6 +3496,11 @@ void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const lla
+ void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
+     const uint32_t n_tokens = ubatch.n_tokens;
+ 
+@@ -3771,6 +3818,11 @@ void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const lla
      kv->set_input_relative_pos(dst, ubatch, extent, sinfos.empty() ? 0 : sinfos[i_cur].kv_off);
  }
  
@@ -310,13 +312,13 @@ index dea7fca..5391512 100644
 +}
 +
  void llama_kv_cache_context::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const {
-     kv->set_input_pos_bucket(dst, ubatch, sinfos.empty() ? 0 : sinfos[i_cur].kv_off);
+     kv->set_input_pos_bucket(dst, ubatch, get_kv_off());
  }
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index 4546729..658f613 100644
+index d4d526e23..e0c487885 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
-@@ -280,6 +280,14 @@ public:
+@@ -294,6 +294,14 @@ public:
      void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t kv_off = 0) const;
      void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent, uint32_t kv_off = 0) const;
  
@@ -328,22 +330,22 @@ index 4546729..658f613 100644
 +    void set_input_port_pos(ggml_tensor * dst_k, ggml_tensor * dst_q, ggml_tensor * dst_c, ggml_tensor * dst_r,
 +                            const llama_ubatch * ubatch, uint32_t kv_off = 0) const;
 +
-     void set_input_k_rot(ggml_tensor * dst) const;
-     void set_input_v_rot(ggml_tensor * dst) const;
- 
-@@ -527,6 +535,10 @@ public:
-     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+     // pools of kpool consecutive tokens of a sequence, in the order of their positions, for a pooled indexer (hy_v4_flash)
+     // the pools are rebuilt from the cells for every ubatch, so no sequence edit can leave them stale
+     //   pool_idxs [kpool, n_pool]          I32: member cells of each complete pool, cell 0 for an unused one
+@@ -561,6 +569,10 @@ public:
+             const llama_ubatch * ubatch, uint32_t kpool) const;
      void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
  
 +    // 0194: the port arm's positions and linearity flags (see llama_kv_cache::set_input_port_pos)
 +    void set_input_port_pos(ggml_tensor * dst_k, ggml_tensor * dst_q, ggml_tensor * dst_c, ggml_tensor * dst_r,
 +                            const llama_ubatch * ubatch) const;
 +
-     void set_input_k_rot(ggml_tensor * dst) const;
-     void set_input_v_rot(ggml_tensor * dst) const;
+     // see llama_kv_cache::get_prev_tokens()
+     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
  
 diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
-index 5fec3cb..5ef500b 100644
+index 37ed9dd48..a4b426f90 100644
 --- a/src/models/inkling2.cpp
 +++ b/src/models/inkling2.cpp
 @@ -1,4 +1,8 @@
@@ -355,25 +357,24 @@ index 5fec3cb..5ef500b 100644
  #include "../llama-memory-hybrid-iswa.h"
  
  void llama_model_inkling2::load_arch_hparams(llama_model_loader & ml) {
-@@ -380,27 +384,111 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
-         const int64_t n_stream = (is_swa ? attn->self_kq_mask_swa : attn->self_kq_mask)->ne[3];
-         const int64_t n_kv     = rel_pos->ne[0];
+@@ -400,12 +404,85 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+         cb(Vcur, "Vcur", il);
+         cb(Rcur, "Rcur", il);
  
 -        ggml_tensor * sinks = build_lora_mm(layer.attn_sink_proj, inputs[0]);
+-
+-        ggml_tensor * bias = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
++        auto * attn = inp->get_attn();
++
++        const int64_t n_stream = (is_swa ? attn->self_attn_mask_swa : attn->self_attn_mask).raw->ne[3];
++        ggml_tensor * rel_pos  = is_swa ? inp->self_rel_pos_swa : inp->self_rel_pos;   // I32 [n_kv, n_tokens]
++
 +        ggml_tensor * sinks_tok = build_lora_mm(layer.attn_sink_proj, inputs[0]);   // [n_head, n_tokens]: the per-token logit
 +        ggml_tensor * sinks = sinks_tok;
- 
-         // project r on the bias table first, then gather by distance: only the gathered bias is n_kv x n_tokens x n_head
-         ggml_tensor * table = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
- 
--        // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
--        table = ggml_sub(ctx0, table, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
--        table = ggml_cont(ctx0, ggml_permute(ctx0, table, 1, 0, 2, 3));
--
--        ggml_tensor * kq_b = ggml_get_rows(ctx0, table, rel_pos);
--        kq_b = ggml_reshape_4d(ctx0, kq_b, n_head, n_kv, n_tokens/n_stream, n_stream);
--        kq_b = ggml_cont(ctx0, ggml_permute(ctx0, kq_b, 2, 0, 1, 3));
--        cb(kq_b, "kq_b", il);
++
++        // project r on the bias table first, then gather by distance: only the gathered bias is n_kv x n_tokens x n_head
++        ggml_tensor * table = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
++
 +        // 0194: with the port off the graph is exactly today's: the sink is folded into every
 +        // bin (the model's exp(s-t)/(1+sum exp(s-t)) identity) and the op gets a zero sink.
 +        // With GGML_OPENCL_FA_PORT=1 the sink is unfolded - the table is bias only (the pad
@@ -432,25 +433,23 @@ index 5fec3cb..5ef500b 100644
 +                LLAMA_LOG_WARN("DOWNGRADE src=llama op=FLASH_ATTN port=off reason=%s device=%s\n", "layer-backend", dname.c_str());
 +            }
 +        }
-+        // today's table, the sink folded in: the op's table when the port is off, and what it
-+        // falls back to when the layer's backend refuses the op with the port's sources (then
-+        // these nodes are in the graph; otherwise nothing refers to them and they are not)
+ 
+         // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
+-        bias = ggml_sub(ctx0, bias, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
 +        ggml_tensor * table_today = ggml_sub(ctx0, table, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
-+        table_today = ggml_cont(ctx0, ggml_permute(ctx0, table_today, 1, 0, 2, 3));
++
++        // today's table, the sink folded in: what the op gets when the port is off, and - as
++        // fa_port_next.table_today, in the layout of an indexed-bias table - what a refused
++        // port op falls back to
 +        if (!port_on) {
 +            table = table_today;
 +        }
-+        // the dense gather is the fallback with flash attention off; the port's graph is a
-+        // flash-attention graph and its table is bin-fastest, which this gather cannot read
-+        ggml_tensor * kq_b = nullptr;
-+        if (!port_on) {
-+            kq_b = ggml_get_rows(ctx0, table, rel_pos);
-+            kq_b = ggml_reshape_4d(ctx0, kq_b, n_head, n_kv, n_tokens/n_stream, n_stream);
-+            kq_b = ggml_cont(ctx0, ggml_permute(ctx0, kq_b, 2, 0, 1, 3));
-+            cb(kq_b, "kq_b", il);
-+        }
  
-         sinks = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_head), 0.0f);
+         // one zero tensor per head count for the whole graph
+         ggml_tensor *& zero = zero_sinks[n_head];
+@@ -414,9 +491,32 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+         }
+         sinks = zero;
  
 +        // 0194: the port arm's inputs, handed to build_attn_mha so that they are on the op
 +        // before the layer's backend is asked whether it serves it: the positions and group
@@ -464,14 +463,20 @@ index 5fec3cb..5ef500b 100644
 +            fa_port_next.cflag   = is_swa ? inp->self_cflag_swa : inp->self_cflag;
 +            fa_port_next.rflag   = is_swa ? inp->self_rflag_swa : inp->self_rflag;
 +            fa_port_next.window  = is_swa ? (int32_t) hparams.n_swa : 0;
-+            fa_port_next.table_today = table_today;
++            // this tree reads the op's bias bins-fastest (it is the ggml_mul_mat form, and
++            // build_attn_mha permutes it for the dense fallback), while the plain indexed bias
++            // of a refused op is head-fastest (fa_port_settle, fa_port_gate.h): a permute here
++            fa_port_next.table_today = ggml_cont(ctx0, ggml_permute(ctx0, table_today, 1, 0, 2, 3));
 +        }
 +
-         // flash attention takes the compact table and the indices, the dense gather stays
-         // the fallback: with flash attention off, or on a backend that declines the op
++        // flash attention takes the compact table and the indices, the dense gather stays
++        // the fallback: with flash attention off, or on a backend that declines the op. The
++        // gather itself is this tree's build_attn_mha (0146), so the model hands it the table
++        // and the distance indices and builds no dense kq_b of its own.
          cur = build_attn(inp,
-                 nullptr, nullptr, nullptr,
-                 Qcur, Kcur, Vcur, kq_b, sinks, table, rel_pos, 1.0f/sqrtf(n_embd_head), il);
+                 nullptr, nullptr,
+-                Qcur, Kcur, Vcur, bias, sinks, nullptr, nullptr, 1.0f/sqrtf(n_embd_head), il);
++                Qcur, Kcur, Vcur, table, sinks, table, rel_pos, 1.0f/sqrtf(n_embd_head), il);
 +        GGML_ASSERT(fa_port_next.sinks_q == nullptr && "the port's sources were not attached");
  
          cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, inputs[0])));

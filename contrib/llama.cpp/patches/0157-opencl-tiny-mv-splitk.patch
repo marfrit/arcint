@@ -1,10 +1,10 @@
 0157: split-K for one-column decode matvecs of few output rows (f32 GEMV and q8_0 flat), carried from 0151
 
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index b9141f2..c9fdae3 100644
+index 379901bd7..9f36c00c0 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -1424,6 +1424,7 @@ struct ggml_backend_opencl_context {
+@@ -1603,6 +1603,7 @@ struct ggml_backend_opencl_context {
      cl_kernel kernel_mul_mv_q6_K_f32_flat;
      cl_kernel kernel_mul_mv_mxfp4_f32, kernel_mul_mv_mxfp4_f32_flat;
      cl_kernel kernel_mul_mv_q8_0_f32, kernel_mul_mv_q8_0_f32_flat;
@@ -12,7 +12,7 @@ index b9141f2..c9fdae3 100644
      cl_kernel kernel_mul_mv_iq4_nl_f32;
      cl_kernel kernel_mul_mv_iq4_nl_f32_flat;
      cl_kernel kernel_solve_tri_f32;
-@@ -1556,6 +1557,7 @@ struct ggml_backend_opencl_context {
+@@ -1765,6 +1766,7 @@ struct ggml_backend_opencl_context {
      cl_kernel kernel_mul_mv_id_mxfp4_f32_flat;
      cl_kernel kernel_mul_mm_f32_f32_l4_lm;
      cl_kernel kernel_gemv_f32_f32_mc;  // multi-column (small-N) f32 GEMV for spec/MTP verify
@@ -20,7 +20,7 @@ index b9141f2..c9fdae3 100644
      cl_kernel kernel_sum_slices_f32 = nullptr;   // split-K slices of kernel_mul_mm_f32_f32_l4_lm summed
      // ARC-LAB 0095: fast Walsh-Hadamard transforms for MUL_MAT with GGML_HINT_SRC0_IS_HADAMARD
      cl_kernel kernel_fwht_f32_64 = nullptr, kernel_fwht_f32_128 = nullptr;
-@@ -3651,6 +3653,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -5358,6 +5360,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
              build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
  
          CL_CHECK((backend_ctx->kernel_mul_mv_q8_0_f32_flat = clCreateKernel(backend_ctx->program_mul_mv_q8_0_f32_flat, "kernel_mul_mv_q8_0_f32_flat", &err), err));
@@ -28,15 +28,15 @@ index b9141f2..c9fdae3 100644
          GGML_LOG_CONT(".");
      }
  
-@@ -4003,6 +4006,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -5721,6 +5724,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
  
          CL_CHECK((backend_ctx->kernel_mul_mm_f32_f32_l4_lm = clCreateKernel(backend_ctx->program_mul_mm_f32_f32_l4_lm, "kernel_mul_mm_f32_f32_l4_lm", &err), err));
          CL_CHECK((backend_ctx->kernel_gemv_f32_f32_mc = clCreateKernel(backend_ctx->program_mul_mm_f32_f32_l4_lm, "kernel_gemv_f32_f32_mc", &err), err));
 +        CL_CHECK((backend_ctx->kernel_gemv_f32_f32_splitk = clCreateKernel(backend_ctx->program_mul_mm_f32_f32_l4_lm, "kernel_gemv_f32_f32_splitk", &err), err));
          CL_CHECK((backend_ctx->kernel_sum_slices_f32 = clCreateKernel(backend_ctx->program_mul_mm_f32_f32_l4_lm, "kernel_sum_slices_f32", &err), err));
-         GGML_LOG_CONT(".");
-     }
-@@ -33533,8 +33537,60 @@ static bool ggml_cl_mul_mat_f32_skinny(ggml_backend_t backend, const ggml_tensor
+ 
+         cl_kernel mcr = clCreateKernel(backend_ctx->program_mul_mm_f32_f32_l4_lm, "kernel_gemv_f32_f32_mcr", &err);
+@@ -42693,8 +42697,60 @@ static bool ggml_cl_mul_mat_f32_skinny(ggml_backend_t backend, const ggml_tensor
      }
  
      if (ne11 <= 8) {
@@ -98,7 +98,7 @@ index b9141f2..c9fdae3 100644
          CL_CHECK(clSetKernelArg(k,  0, sizeof(cl_mem),   &extra0->data_device));
          CL_CHECK(clSetKernelArg(k,  1, sizeof(cl_ulong), &offset0));
          CL_CHECK(clSetKernelArg(k,  2, sizeof(cl_mem),   &extra1->data_device));
-@@ -35729,6 +35785,58 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+@@ -45591,6 +45647,58 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
          }
          case GGML_TYPE_Q8_0: {
  #ifdef GGML_OPENCL_SOA_Q
@@ -158,7 +158,7 @@ index b9141f2..c9fdae3 100644
              kernel = backend_ctx->kernel_mul_mv_q8_0_f32_flat;
  
 diff --git a/ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_l4_lm.cl b/ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_l4_lm.cl
-index 6990965..5b0a2fd 100644
+index e9c42d4b6..0a5f27f93 100644
 --- a/ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_l4_lm.cl
 +++ b/ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_l4_lm.cl
 @@ -195,6 +195,58 @@ kernel void kernel_gemv_f32_f32_mc(
@@ -221,7 +221,7 @@ index 6990965..5b0a2fd 100644
  // floats, slice s at s * n; dst[i] = the sum over s.
  kernel void kernel_sum_slices_f32(
 diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl b/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl
-index 71d159f..f11a21c 100644
+index 71d159fd5..f11a21ccc 100644
 --- a/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl
 +++ b/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl
 @@ -200,3 +200,70 @@ kernel void kernel_mul_mv_q8_0_f32_flat(
@@ -296,12 +296,12 @@ index 71d159f..f11a21c 100644
 +    }
 +}
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 31c96a8..7b53c55 100644
+index 93df5b94e..39fabdad6 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -12109,6 +12109,27 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
-     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
+@@ -15320,6 +15320,27 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP4, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
+ 
  
 +    // 0151: the tiny matvecs of the Inkling 2 Mini decode token, one activation
 +    // row and K=2304: the f32 router/projection rows and the q8_0 small-out rows
@@ -327,7 +327,7 @@ index 31c96a8..7b53c55 100644
      // m == 1, with n on both sides of MMVF_MAX_BATCH_SIZE (8): mmvf below, operand swap above
      for (int64_t n : {1, 7, 8, 9, 16, 127, 128, 511, 512}) {
          test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 1, n, 2048, {1, 1}, {1, 1}));
-@@ -14483,6 +14504,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -18667,6 +18688,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
      test_cases.emplace_back(new test_repeat(GGML_TYPE_F32, {2304, 1, 1, 1}, {1, 3, 1, 1}));
      test_cases.emplace_back(new test_repeat(GGML_TYPE_F32, {2304, 1, 1, 1}, {1, 4, 1, 1}));
  

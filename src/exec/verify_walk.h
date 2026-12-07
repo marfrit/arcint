@@ -85,4 +85,16 @@ inline VerifyWalk walk_verify(float* rows, size_t n_rows, size_t vocab, const st
     return w;
 }
 
+// The drafting loop's round tail (generate_spec_lane): id_last and the drafts
+// the walk accepted join the lane's tokens (the KV is then cut to them); the
+// walk's last draw becomes the next round's id_last and stands in no lane
+// token until a round decodes it. So the lane's tokens are the prompt and the
+// emitted tokens at every round's end, as the plain loop's are.
+inline void spec_round_commit(std::vector<int>& have, int& id_last, const std::vector<int>& draft,
+                              const VerifyWalk& w) {
+    have.push_back(id_last);
+    have.insert(have.end(), draft.begin(), draft.begin() + w.accepted);
+    id_last = w.last;
+}
+
 }  // namespace lgc

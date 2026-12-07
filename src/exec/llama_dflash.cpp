@@ -44,6 +44,7 @@
 #include <vector>
 
 #include "exec/dflash_walk.h"
+#include "exec/ftrace_phase.h"
 #include "exec/spec_state.h"
 #include "util/log.h"
 
@@ -288,6 +289,7 @@ public:
         bool any = false;
         for (int32_t b : beg) any |= b >= 0;
         if (!any) return;
+        const FtracePhase ftp(GGML_FTRACE_PHASE_OTHER);
         const int rc = llama_process(ctx_dft_, LLAMA_PROCESS_TYPE_DECODE, bd_);
         const float* lattice = rc == 0 ? llama_get_embeddings_nextn(ctx_dft_) : nullptr;
         if (lattice == nullptr) log::warn("dflash", "the drafter's decode failed (%d): no drafts this step", rc);
@@ -449,6 +451,7 @@ private:
                 const llama_pos pos[4] = { q, q, q, 0 };
                 llama_batch_ext_set_pos(bd_, idx, pos);
             }
+            const FtracePhase ftp(GGML_FTRACE_PHASE_OTHER);
             const int rc = llama_process(ctx_dft_, LLAMA_PROCESS_TYPE_DECODE, bd_);
             if (rc != 0) {
                 log::error("dflash", "lane %d: injecting %zu rows at %d into the drafter failed (%d)", p.seq, n_chunk,

@@ -2927,6 +2927,83 @@ inline std::shared_ptr<Context> Context::builtins() {
     }
     return res;
   }));
+  // Local patch (2026-12-06): Jinja's sort filter, to Jinja2's semantics
+  // (jinja2/filters.py do_sort): sort(value, reverse=false, case_sensitive=false,
+  // attribute=none). Stable, as Python's sorted() is (reverse keeps equal items in
+  // their order too); strings compare lowercased unless case_sensitive; attribute
+  // is a dotted path whose digit parts index a list, and a comma separates several
+  // keys compared in order. Qwen4-35B-A3B's template orders a tool-result run with
+  // `order.pending | sort(attribute='position')`; without the filter the name is
+  // null and every render throws `Value is not callable: null`. See PATCHES.md.
+  globals.set("sort", simple_function("sort", { "value", "reverse", "case_sensitive", "attribute" }, [](const std::shared_ptr<Context> &, Value & args) -> Value {
+    auto value = args.get("value");
+    if (!value.is_array()) throw std::runtime_error("sort: value is not a list: " + value.dump());
+    const bool reverse        = args.get("reverse").to_bool();
+    const bool case_sensitive = args.get("case_sensitive").to_bool();
+    std::vector<std::vector<Value>> paths;
+    auto attribute = args.get("attribute");
+    if (attribute.is_number_integer()) {
+      paths.push_back({attribute});
+    } else if (!attribute.is_null()) {
+      std::string spec = attribute.to_str();
+      size_t start = 0;
+      while (true) {
+        const size_t comma = spec.find(',', start);
+        const std::string field = spec.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+        std::vector<Value> path;
+        size_t pos = 0;
+        while (true) {
+          const size_t dot = field.find('.', pos);
+          const std::string part = field.substr(pos, dot == std::string::npos ? std::string::npos : dot - pos);
+          const bool digits = !part.empty() && std::all_of(part.begin(), part.end(), [](unsigned char c) { return std::isdigit(c); });
+          path.push_back(digits ? Value(static_cast<int64_t>(std::stoll(part))) : Value(part));
+          if (dot == std::string::npos) break;
+          pos = dot + 1;
+        }
+        paths.push_back(std::move(path));
+        if (comma == std::string::npos) break;
+        start = comma + 1;
+      }
+    }
+    auto fold = [&](Value v) -> Value {
+      if (case_sensitive || !v.is_string()) return v;
+      auto text = v.get<std::string>();
+      std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+      return Value(text);
+    };
+    std::vector<std::pair<std::vector<Value>, Value>> keyed;
+    keyed.reserve(value.size());
+    for (size_t i = 0, n = value.size(); i < n; ++i) {
+      auto item = value.at(i);
+      std::vector<Value> keys;
+      if (paths.empty()) {
+        keys.push_back(fold(item));
+      } else {
+        for (const auto & path : paths) {
+          Value v = item;
+          for (const auto & part : path) {
+            if (!v.is_object() && !v.is_array()) throw std::runtime_error("sort: no attribute " + part.dump() + " on " + v.dump());
+            v = v.get(part);
+          }
+          keys.push_back(fold(v));
+        }
+      }
+      keyed.emplace_back(std::move(keys), item);
+    }
+    auto less = [](const std::vector<Value> & a, const std::vector<Value> & b) {
+      for (size_t i = 0; i < a.size() && i < b.size(); ++i) {
+        if (a[i] < b[i]) return true;
+        if (b[i] < a[i]) return false;
+      }
+      return a.size() < b.size();
+    };
+    std::stable_sort(keyed.begin(), keyed.end(), [&](const auto & a, const auto & b) {
+      return reverse ? less(b.first, a.first) : less(a.first, b.first);
+    });
+    auto res = Value::array();
+    for (auto & [keys, item] : keyed) res.push_back(item);
+    return res;
+  }));
   globals.set("join", simple_function("join", { "items", "d" }, [](const std::shared_ptr<Context> &, Value & args) {
     auto do_join = [](Value & items, const std::string & sep) {
       if (!items.is_array()) throw std::runtime_error("object is not iterable: " + items.dump());

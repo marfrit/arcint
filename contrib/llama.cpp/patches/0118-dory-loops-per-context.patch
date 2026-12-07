@@ -1,24 +1,10 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Markus Fritsche <mfritsche@reauktion.de>
-Date: Thu, 12 Nov 2026 12:00:00 +0000
-Subject: [PATCH] 0118-dory-loops-per-context
-
----
- include/llama.h       |  6 ++++++
- src/llama-context.cpp | 33 +++++++++++++++++++++++++++++++++
- src/llama-context.h   |  2 ++
- src/llama-cparams.h   |  2 ++
- src/llama-graph.h     |  9 +++++++++
- src/llama-model.h     |  4 ++++
- src/models/dory.cpp   | 28 +++++++++++++++++++++++++---
- src/models/models.h   | 11 +++++++++++
- 8 files changed, 92 insertions(+), 3 deletions(-)
+0118: 0118-dory-loops-per-context
 
 diff --git a/include/llama.h b/include/llama.h
-index 0f40aed15..84597b7df 100644
+index 5a5d53a24..6e763859b 100644
 --- a/include/llama.h
 +++ b/include/llama.h
-@@ -1208,6 +1208,12 @@ extern "C" {
+@@ -1226,6 +1226,12 @@ extern "C" {
      // Returns whether the context is currently using causal attention
      LLAMA_API bool llama_get_causal_attn(const struct llama_context * ctx);
  
@@ -28,14 +14,14 @@ index 0f40aed15..84597b7df 100644
 +    LLAMA_API uint32_t llama_get_dory_loops(const struct llama_context * ctx);
 +    LLAMA_API uint32_t llama_model_dory_loops_max(const struct llama_model * model);
 +
-     // Set whether the model is in warmup mode or not
-     // If true, all model tensors are activated during llama_decode() to load and cache their weights.
-     //
+     // Set abort callback
+     LLAMA_API void llama_set_abort_callback(struct llama_context * ctx, ggml_abort_callback abort_callback, void * abort_callback_data);
+ 
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index c9e4acbac..6a1dd000a 100644
+index 6ac92e069..eeba5ab99 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -2289,6 +2289,21 @@ bool llama_context::get_causal_attn() const {
+@@ -2627,6 +2627,21 @@ bool llama_context::get_causal_attn() const {
      return cparams.causal_attn;
  }
  
@@ -54,10 +40,10 @@ index c9e4acbac..6a1dd000a 100644
 +    return cparams.dory_loops ? cparams.dory_loops : model.loops_default();
 +}
 +
- void llama_context::set_warmup(bool value) {
-     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
- 
-@@ -3748,7 +3763,13 @@ ggml_cgraph * llama_context::graph_reserve(
+ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
+     if (!sampler && sampling.samplers.count(seq_id) == 0) {
+         return true;
+@@ -4164,7 +4179,13 @@ ggml_cgraph * llama_context::graph_reserve(
  
      auto * res = gf_res_reserve.get();
  
@@ -71,7 +57,7 @@ index c9e4acbac..6a1dd000a 100644
  
      res->reset();
  
-@@ -5308,6 +5329,18 @@ bool llama_get_causal_attn(const llama_context * ctx) {
+@@ -5826,6 +5847,18 @@ bool llama_get_causal_attn(const llama_context * ctx) {
      return ctx->get_causal_attn();
  }
  
@@ -87,27 +73,27 @@ index c9e4acbac..6a1dd000a 100644
 +    return model->loops_max();
 +}
 +
- void llama_set_warmup(llama_context * ctx, bool warmup) {
-     ctx->set_warmup(warmup);
+ void llama_synchronize(llama_context * ctx) {
+     ctx->synchronize();
  }
 diff --git a/src/llama-context.h b/src/llama-context.h
-index 9fa3787ea..18f8e8da1 100644
+index 8b55a0b43..3c9fc5a9f 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
-@@ -148,6 +148,8 @@ struct llama_context {
-     void set_embeddings_layer_inp(uint32_t lid, bool enable);
+@@ -165,6 +165,8 @@ struct llama_context {
+     bool supports_state_row() const;
      void set_nextn_layer_offset(int32_t offset);
      void set_causal_attn(bool value);
 +    bool set_dory_loops(uint32_t n_loops);   // ARC-LAB 0118
 +    uint32_t get_dory_loops() const;
-     void set_warmup(bool value);
  
      void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
+ 
 diff --git a/src/llama-cparams.h b/src/llama-cparams.h
-index bd5eadbd7..8fb6c98db 100644
+index 8577e6439..af59c43d1 100644
 --- a/src/llama-cparams.h
 +++ b/src/llama-cparams.h
-@@ -23,6 +23,8 @@ struct llama_cparams {
+@@ -24,6 +24,8 @@ struct llama_cparams {
  
      int32_t  nextn_layer_offset = 0;
  
@@ -117,10 +103,10 @@ index bd5eadbd7..8fb6c98db 100644
      float rope_freq_scale;
  
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index 808aecbf6..82269bb21 100644
+index deacf0bf1..2907980ca 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
-@@ -917,6 +917,15 @@ struct llm_graph_params {
+@@ -1010,6 +1010,15 @@ struct llm_graph_params {
              return false;
          }
  
@@ -137,10 +123,10 @@ index 808aecbf6..82269bb21 100644
              cparams.embeddings              == other.cparams.embeddings              &&
              cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
 diff --git a/src/llama-model.h b/src/llama-model.h
-index a6582740e..93416b067 100644
+index edb9a692e..8221aefad 100644
 --- a/src/llama-model.h
 +++ b/src/llama-model.h
-@@ -867,6 +867,10 @@ struct llama_model {
+@@ -1036,6 +1036,10 @@ struct llama_model {
      // Weight placement uses physical blocks; graph and KV indices use execution layers.
      virtual uint32_t n_layer_physical() const { return hparams.n_layer_all; }
      virtual int layer_physical(int il) const { return il; }
@@ -152,7 +138,7 @@ index a6582740e..93416b067 100644
      std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
  
 diff --git a/src/models/dory.cpp b/src/models/dory.cpp
-index 2871bd73b..1940c3b8d 100644
+index c73adc92a..8de03df2c 100644
 --- a/src/models/dory.cpp
 +++ b/src/models/dory.cpp
 @@ -29,8 +29,20 @@ void llama_model_dory::load_arch_hparams(llama_model_loader & ml) {
@@ -220,10 +206,10 @@ index 2871bd73b..1940c3b8d 100644
          const auto & l = model.layers[il];
          const auto & s = model.scale[il];
 diff --git a/src/models/models.h b/src/models/models.h
-index 1509c0083..3b7550863 100644
+index d281fc505..00c0d7edf 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
-@@ -145,6 +145,12 @@ struct llm_build_rwkv7_base : public llm_graph_context {
+@@ -170,6 +170,12 @@ struct llm_build_rwkv7_base : public llm_graph_context {
  struct llama_model_dory : public llama_model_base {
      llama_model_dory(const llama_model_params & params) : llama_model_base(params) {}
      uint32_t n_input = 0, n_recurrent = 0, n_output = 0, n_loops = 0;
@@ -236,7 +222,7 @@ index 1509c0083..3b7550863 100644
      float init_std = 0.0f, alpha_init = 0.0f, gate_init = 0.0f;
      float theta_1 = 0.0f, theta_2 = 0.0f;
      std::string pattern;
-@@ -154,6 +160,11 @@ struct llama_model_dory : public llama_model_base {
+@@ -179,6 +185,11 @@ struct llama_model_dory : public llama_model_base {
      std::vector<int> cache_layer;
      uint32_t n_layer_physical() const override { return n_input + n_recurrent + n_output; }
      int layer_physical(int il) const override { return physical.at(il); }

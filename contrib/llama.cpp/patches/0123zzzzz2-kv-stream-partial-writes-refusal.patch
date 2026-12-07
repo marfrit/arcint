@@ -1,9 +1,15 @@
+0123zzzzz2: the KV stream's partial writes are refused
+
+Co-Authored-By: meseeks (private DeepSeek-V4.1-Flash quant) <noreply@example.invalid>
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 09553926e..89c7975ab 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -13929,6 +13929,24 @@
+@@ -18759,6 +18759,24 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+         return;
      }
  
- #ifdef GGML_OPENCL_SOA_Q
 +    // 0123zzzzz2: a partial write of a q8_0 / q4_0 tensor that is not a weight, not a view and never split
 +    // takes a plain copy. The KV stream moves single pages into its pool and ring slots, which the attention
 +    // reads as blocks; the SoA split below converts a whole tensor (it writes ggml_nbytes from `data` at
@@ -25,6 +31,8 @@
      if (tensor->type == GGML_TYPE_Q1_0) {
          ggml_tensor_extra_cl * extra_orig = (ggml_tensor_extra_cl *)tensor->extra;
          GGML_ASSERT(extra_orig && "Tesnors in OpenCL backend should have been allocated and initialized");
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index a06106de9..40036b84e 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -1,5 +1,7 @@
@@ -35,7 +43,7 @@
  #include "llama-impl.h"
  #include "llama-io.h"
  #include "llama-model.h"
-@@ -126,6 +128,15 @@
+@@ -126,6 +128,15 @@ llama_kv_cache::llama_kv_cache(
              throw std::runtime_error("KV streaming: the resident budget holds " + std::to_string(stream_n_slots) +
                                       " pages, at least 8 are needed");
          }

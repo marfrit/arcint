@@ -1,0 +1,18 @@
+0404: SILU on f16 is declined in supports_op, as before the pin move. The base's dense f16 kernels take four arguments while the host sets a fifth (the 0072 count; CL_INVALID_ARG_INDEX), and they lack 0072's tail exit, so the rounded launch would write past dst. f32 (dense and the base's non-contiguous kernel) is unchanged.
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 9884737..9901b24 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -18658,8 +18658,9 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+         case GGML_OP_UNARY:
+             switch (ggml_get_unary_op(op)) {
+                 case GGML_UNARY_OP_SILU:
+-                    return op->src[0]->type == op->type &&
+-                           (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16);
++                    // 0404: f32 only, as before the pin move: the dense f16 kernels take no count (the host's
++                    // argument 4 fails) and lack 0072's tail exit, so the rounded launch would write past dst
++                    return op->src[0]->type == op->type && op->type == GGML_TYPE_F32;
+                 case GGML_UNARY_OP_XIELU:
+                     for (int64_t ne : op->src[0]->ne) {
+                         if (ne > INT_MAX) {

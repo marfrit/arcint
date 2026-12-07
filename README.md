@@ -10,8 +10,8 @@
 An inference server for Intel Arc Pro B70 and B60 (Battlemage): OpenAI-compatible endpoints for a
 short list of models. The 32 GB B70 serves the 512-expert Qwen3.8-Flash-Next at its full 262,144-token
 context with an expert cache in host RAM (decode 53.8 / 34.9 / 24.6 / 15.9 t/s at 4k / 65k / 131k / 261k
-tokens; the needle found at 104k). The 24 GB B60 serves the dense Qwen3.8-27B and, since 1.8.0, Thinking
-Machines' Inkling 2 Mini. Since 1.1.0 arcint also does text-to-image: Z-Image Turbo, Qwen-Image (lettering,
+tokens; the needle found at 104k). The 24 GB B60 serves the dense Qwen3.8-27B and, from 1.8.0 to 1.8.4, Thinking
+Machines' Inkling 2 Mini (1.9.0 refuses it at load: keep it on 1.8.4 until 1.9.1, see "Known limits"). Since 1.1.0 arcint also does text-to-image: Z-Image Turbo, Qwen-Image (lettering,
 German included), FLUX.2 klein with image editing, and an ESRGAN upscaler; since 1.2.0 voice and vision:
 image input to the chat endpoint, speech to text, and German text to speech that clones enrolled voices.
 
@@ -216,11 +216,17 @@ block closes. `--loop-guard door` is the mask alone (never nudge or slap),
 nudge at detection, no mask), so one binary can compare both;
 `--loop-guard-door-grace` (default 20) is the counted lines after detection
 before the nudge, and `/props` reports it. Once the door is open the ladder
-counts lines, not the share — the nudge at the door grace and the slap at its
-own grace whatever the repeat share — so a share that dips below the threshold
-without a close cannot run the turn to the token cap, and a `door`-mode mask
-that never gets a close lifts itself after the door and slap graces so the
-turn goes on as with the switch off.
+decides at two budget points, the door grace (the nudge) and the grace after
+it (the slap), counted in lines rather than in repeat share. A share still at
+or above the low mark (the threshold minus 0.1) at a point nudges, then slaps;
+a share below the low mark means the model recovered, and the door lifts its
+masks instead (latched, with no nudge or slap), so a recovered turn keeps its
+reasoning. After a lift a renewed loop follows `ladder-nodoor`'s rule. A
+budget point reached by 64-token stretches, with no counted line, judges
+recovery on a token repeat share: the share of 8-token grams in the stretch
+that occurred earlier within the last 2,048 generated ids, recovered when it
+is below the low mark. A `door`-mode mask that never gets a close lifts itself
+after the door and slap graces so the turn goes on as with the switch off.
 After a turn in which the door opened, the answer is watched too, so a looping
 answer ends the turn on `loop` from a clean detector window at the block's
 close, and restating a line or two of the reasoning once stays normal. While
@@ -295,8 +301,8 @@ request; llama.cpp's issue for a line-based detector went stale.
 |---|---|---|---|---|
 | agent | Qwen3.8-27B (`qwen35`, dense, 64 layers, MTP layer) | Q4_K_M GGUF | Arc Pro B60 | 245,760 tokens, q8_0:q4_0 KV, MTP 5 |
 | coder (historical) | Qwen3.6-27B-A3B-Coder (`qwen35moe`, 184 experts, MTP layer) | a searched per-layer quant mix (14.6 GB) | Arc A770, retired; last run with 1.7.0 | 98,304 tokens, q8_0:q4_0 KV, MTP 4 |
-| Flash-Next | Qwen3.8-Flash-Next (`qwen4exp`, 125B-A6B, 512 experts, n-gram table) | ISTA-DASLab's IQ3_S GGUF since 2026-10-20 (IQ3_XXS and IQ2_XS as the faster options) through an expert cache: the hot experts in VRAM, the rest in host RAM, read over the link or computed on the CPU; its MTP layer from the checkpoint | Arc Pro B60 + host RAM, on demand | 131,072 tokens, q8_0 KV, MTP 3 |
-| Inkling | Inkling 2 Mini (26.4B total / 3.4B active MoE) | IQ4_NL GGUF from ggml-org's conversion | Arc Pro B60 | see "Inkling 2 Mini" below |
+| Flash-Next | Qwen3.8-Flash-Next (`qwen4exp`, 125B-A6B, 512 experts, n-gram table) | ISTA-DASLab's IQ3_S GGUF since 2026-10-20 (IQ3_XXS and IQ2_XS as the faster options) through an expert cache: the hot experts in VRAM, the rest in host RAM, read over the link or computed on the CPU; its MTP layer from the checkpoint | Arc Pro B70 + host RAM (the B60 at 131,072 tokens before 1.8.x) | 262,144 tokens, q8_0 KV, MTP 3 |
+| Inkling | Inkling 2 Mini (26.4B total / 3.4B active MoE); 1.8.0 to 1.8.4, refused at load by 1.9.0 | IQ4_NL GGUF from ggml-org's conversion | Arc Pro B60 and B70 (the 1.8.0 rows; the later switches' served rows are on the B60, their op twins on both cards) | see "Inkling 2 Mini" below |
 | writer | Cydonia 24B v4.3 (Mistral Small 3.2, `llama`) | imatrix Q4_K_M | Arc Pro B60, on demand | 98,304 tokens, q8_0 KV |
 | images | Z-Image Turbo (6B DiT) with the Qwen3-4B-Instruct-2507 encoder and the FLUX autoencoder | Q8_0 GGUFs, `ae.safetensors` | Arc Pro B60, on demand | 1024x1024, 8 steps |
 | images, lettering | Qwen-Image (20B MMDiT) with the Qwen2.5-VL-7B encoder and the Wan VAE | Q4_K_M GGUFs | Arc Pro B60, on demand | 1024x1024, 20 steps |
@@ -308,7 +314,7 @@ request; llama.cpp's issue for a line-based detector went stale.
 The engine admits these architectures (`qwen35`, `qwen35moe`, `qwen4exp`,
 `llama` at the Mistral Small 24B and Llama 2 7B geometries, `qwen2vl` for vision, `gemma4` at
 the E4B geometry, `granite` at the 8B geometry, `dory` at the 1.0-4B geometry, `inkling2_loop` at the Inkling 2
-Mini geometry (24 physical blocks x 2304, 24/8 heads), and under `--tts`
+Mini geometry (24 physical blocks x 2304, 24/8 heads; 1.9.0 refuses `inkling2` and `inkling2_loop` at load), and under `--tts`
 `qwen3tts`). Since 1.8.1 it admits a model in three tiers (DESIGN §2, `src/core/admission.cpp`):
 **optimized for** (Inkling 2 Mini, the Qwen3.8 27B agent, Qwen3.8-Flash-Next), **verified** (the Qwen3.6 coder,
 Dory1.0-4B, Llama 2 7B, Qwen3-TTS under `--tts`, Qwen2.5-VL-7B) and **runs**: anything else libllama loads that
@@ -326,12 +332,15 @@ the RAM for its bank (DESIGN §7.2).
 
 ## Inkling 2 Mini (1.8.0)
 
+**arcint 1.9.0 refuses Inkling 2 at load; serve it with 1.8.4 until 1.9.1** (see "Known limits"). This section
+describes the 1.8.x series, where it was measured.
+
 Thinking Machines' Inkling 2 Mini is a
 mixture-of-experts model with 26.4B parameters in total and 3.4B active per
 token. Its core is 12 blocks run three times, attention carries a
 relative-position bias, and the context is 1M tokens. arcint serves the GGUF
 from ggml-org's conversion; IQ4_NL weights are used here. It runs on the Arc
-Pro B60 with flash attention that carries the model's relative bias and
+Pro B60 and B70 with flash attention that carries the model's relative bias and
 sinks inside the OpenCL kernels.
 
 `measured-here`, one Arc Pro B60 at a 165 W power cap (the B70 row: one Arc Pro B70 at 220 W), IQ4_NL weights,
@@ -369,8 +378,8 @@ on the B60 (llama-bench pp4096, each row on top of the previous where stated):
 | `GGML_OPENCL_KQ_MM_ID_I8=1` | the int8 DPAS expert tile for the IQ4_NL experts | ub 512 628.2 -> 676.6 |
 | `GGML_OPENCL_KQ_MM_ID_I8_WIDE=1` | that tile (and the Q8_0 prompt tile) at a 512-column band | ub 1024 712.1 -> 765.7 (I8 on) |
 | `GGML_OPENCL_CPY_TRANSPOSE=1` | the bias table's and the depth-mix stacks' transposing copies as a tiled transpose | ub 1024 763.6 -> 816.1; q8_0 KV 763.5 -> 816.3 |
-| `GGML_OPENCL_FA_PORT=1` | the prompt attention as one kernel after trellis-serve's `fa::Kern` (f16 or q8_0 K/V read in place) | q8_0 KV, ub 1024: 817.2 -> 945.8 |
-| `GGML_OPENCL_DEPTH_MIX=1` | the depth mix as one op | q8_0 KV, ub 1024: 816.4 -> 979.2 |
+| `GGML_OPENCL_FA_PORT` | the prompt attention as one kernel after trellis-serve's `fa::Kern` (f16 or q8_0 K/V read in place) | q8_0 KV, ub 1024: 817.2 -> 945.8 |
+| `GGML_OPENCL_DEPTH_MIX` | the depth mix as one op | q8_0 KV, ub 1024: 816.4 -> 979.2 |
 | `FA_PORT` and `DEPTH_MIX` together | the two savings add | q8_0 KV, ub 1024: 816.6 -> **1,171.4**; f16 KV 815.9 -> 1,215.7 |
 
 They keep the answers: KL against the CPU reference within about 0.0001 nats of the arm without them (0.00011 at most, both switches: 0.002571 against 0.002464; inside the one-ulp noise arms), the paired FA-port
@@ -378,8 +387,19 @@ measure at q8_0 inside one-ulp noise (0.002083 against 0.002069 nats), the task 
 off. Served once at an Inkling unit's own flags (262,144 cells, `--llama-swa-window`, q8_0 KV, ub 1,024, the
 400a7dd1 fixture, I8 + WIDE + CPY_TRANSPOSE on): prefill 764.3 t/s without the two, 908.0 with the depth mix, 874.5
 with the port, 1,067.5 with both; decode 35.3-35.4 in every arm; the answer right. Recommended on Xe2 cards for
-Inkling (tested on the B60 and the B70; other Xe2 cards untested): all five. `GGML_OPENCL_DEPTH_MIX` takes `0` or `1`;
-serve Inkling fully offloaded (see "Known limits").
+Inkling (tested on the B60, not on the B70; other Xe2 cards untested): all five. With the code defaults that
+landed after 1.8.4 (in effect once 1.9.1 serves Inkling 2 again; 1.9.0 refuses it), with nothing set, Inkling 2 Mini runs `GGML_OPENCL_FA_PORT`, `GGML_OPENCL_FA_PORT_SPLIT` and `GGML_OPENCL_DEPTH_MIX` on,
+`GGML_OPENCL_LOOP_CONTROL` at `f32`, and the sliding-window layers on the window-sized cache of `--llama-swa-window`
+(`--no-llama-swa-window` keeps the full-size cache); `0` or `off` turns a switch off. The other three stay opt-in.
+`GGML_OPENCL_FUSE_CONV_ADD` unset reads `tail` for every model the backend loads (below). Serve Inkling fully offloaded (see "Known limits").
+
+Two more switches for Inkling on Xe2 landed after 1.8.4, opt-in (`docs/switches.md` has both
+rows). `GGML_OPENCL_KQ_MM_ID_I8_2D=1` runs a prompt batch's expert products on the 2D-block int8 GEMM: on the B60
+uncapped (the default limit, 200 W), prefill at 32k 1,048 -> 1,098 t/s (+4.6 %, two pairs), decode level, KL against the CPU reference the same
+on and off; a two-lane check is owed before it can become a default. `GGML_OPENCL_FUSE_CONV_ADD` (unset reads
+`tail`, since 0288) adds the short convolution's residual, the scale behind it and, where the layer adds the result to
+its stream right after, that add in the conv kernel's store: the fused form is bit-equal to the chain it replaces in
+the card's twin cases, KL the same on and off; `1` keeps the residual add alone and `0` or `off` turns the fusion off.
 
 At q8_0 or q4_0 K/V on OpenCL, 1.8.1 and 1.8.2 kept no context checkpoints for Inkling (a restore did not write the
 sliding-window cells back): a follow-up that changed earlier text re-read its prompt (about 1,067 t/s at the unit's
@@ -427,8 +447,9 @@ think-block tracker would not see that header. The model's end-of-generation tok
 is the GGUF's eos and eot id (ggml-org's IQ4_NL file), so a completed call can end the turn. A block the parser
 rejects is still returned as raw content, and the log line names the reason and the failing byte, without the
 model's text: `tools: <|message_model|> block rejected: JSON parse error: ... (at byte N of the block); returned as
-raw content`. Evidence so far is device-free (`code`, the unit tests on a real vocabulary); a served card test is
-owed.
+raw content`. On the card (B60, served, `measured-here`): the tab heredoc, the call-syntax reasoning with the
+thinking mask off and on, two calls in one turn and the forced reject with its reason line all pass, and decode with
+the grammar on equals off.
 
 Known limits: the grammar is dormant in the **first** thinking block of a turn only. A later thinking block (after a
 text block, or right after the first) reaches the trigger, so a call the model spells there starts the grammar
@@ -526,7 +547,7 @@ unit tests run against:
     ctest --test-dir build --output-on-failure -L unit
     ./build/arcint --stub --port 8090 -v
 
-A serving build needs a llama.cpp tree at the pinned commit (`3e4dfa8`) with
+A serving build needs a llama.cpp tree at the pinned commit (`74e7f44`) with
 `contrib/llama.cpp/patches` applied, and the OpenCL headers and ICD loader:
 
     <arcint>/contrib/llama.cpp/apply-series.sh <llama.cpp>
@@ -609,7 +630,8 @@ service's production flags, Flash-Next's expert cache included
   (the 1.8.0 behaviour). `/props` carries the accounting (`device_memory`). Without the xe figure (an i915 host, a
   build without `drm/xe_drm.h`) the guard falls back to OpenCL's global memory size, which on the B60 (23,256 MiB) is
   below what a full 24 GB unit uses, and the refusal says that the fallback's figure was used.
-- **`--llama-swa-window`** (opt-in) gives a model with sliding-window attention a window-sized cache for those layers
+- **`--llama-swa-window`** (default on for Inkling 2 Mini, off for every other model; `--no-llama-swa-window`
+  keeps the library's full-size cache) gives a model with sliding-window attention a window-sized cache for those layers
   (`n_swa + n_ubatch` cells) instead of one sized to the whole context: Inkling 2 Mini at 131,072 cells and f16 drops
   from 24,576 to 4,336 MiB of sliding-window cache. The cache cannot then be cut back to an arbitrary prefix; the
   context checkpoints carry the window, and a follow-up that changes earlier text resumes from the newest checkpoint
@@ -673,6 +695,15 @@ service's production flags, Flash-Next's expert cache included
   arcint serves other people's prompts, so this route names none of those. Off
   by default (without the flag the route does not exist), behind `--api-key`
   like every other route, and `/props` lists it only when it is served.
+- **Responses continuations** (`previous_response_id`) are built from the model's own token ids: a stored turn
+  keeps the ids of the prompt it served and of every token it emitted, and the next turn serves those ids and
+  tokenizes only the rest of its render, so a sampled split the tokenizer would not produce does not cost the
+  prefix cache. The turn is tokenized whole as before when a piece of the stored turn lost its id (a stop
+  sequence cut a token), when `truncation: "auto"` dropped a reasoning block, or when the new render does not
+  start with the stored prompt and the emitted text (one INFO line a process for each of the three reasons). The
+  request field `arcint.return_output_ids` (boolean) adds `arcint.output_ids_stored` to the terminal resource, and
+  with `true` also `arcint.output_ids` (`null` when the ids are not complete); without it every body is unchanged, token counts of a spliced continuation aside (`input_tokens` / `cached_tokens` may differ).
+  The ids count against `--responses-store-bytes`.
 - `chat_template_kwargs.preserve_thinking` (Chat Completions) and
   `arcint.preserve_thinking` (Responses) keep every assistant turn's thinking,
   not only the turns after the last user query, so a steering message does not
@@ -757,8 +788,22 @@ service's production flags, Flash-Next's expert cache included
   not evict the referenced stored response — it is a lookup, so it refreshes
   that entry's LRU rank like any other read.
 
-## Known limits (1.8.4)
+## Known limits (1.9.0)
 
+- **Inkling 2 is not supported in 1.9.0.** arcint refuses the `inkling2` and `inkling2_loop` architectures at load
+  (`start refused: Inkling 2 is not supported in 1.9.0 (new llama.cpp base); use arcint 1.8.4`, exit 1, nothing held
+  on the card). On this llama.cpp base the attention takes the dense bias path with `GGML_OPENCL_FA_PORT` on and off
+  alike: a mean KL of 0.3367 nats against the CPU base and 51,219 MiB of compute buffers, where the 1.8.x production
+  build reads 0.0083 nats (`measured-here`, Inkling 2 Mini IQ4_NL, Arc Pro B70 uncapped, 275 W, 2k tokens). **Keep
+  Inkling 2 on 1.8.4 until 1.9.1.** The Inkling 2 lines below describe 1.8.4.
+- Inkling 2 DSpark (the report in GitHub #11; not measured here): "Inkling 2 DSpark: the unsloth
+  dspark-Inkling-2-Mini-Q8_0 drafter keeps its markov/joint weights in NVFP4; on OpenCL that lookup runs on the CPU
+  and the drafter is slower than none. Convert the drafter with tools/inkling2_dspark_to_gguf.py (F32 markov
+  weights) instead. (GitHub #11)"
+- **Accepted for 1.9.0, to be fixed in 1.9.1** (`measured-here`, the release census in the CHANGELOG): the
+  Qwen3.8-27B agent's prefill -2.5 % at 4k and -1.9 % at 32k against 1.8.4, for +18.1 % decode at 4k; Qwen3.8-Flash-Next's
+  prefill at 32k -20.6 % against the 1.8.4 line, located in the MTP head's prompt-time work (with MTP off the release
+  prefills 32k at the earlier level).
 - **Intel compute runtime 26.35** (the operator's wording): "With Intel compute runtime 26.35 the driver holds
   about 341 MiB more device memory than with 26.27. For Inkling 2 Mini with DSpark on a 24 GiB card, use --n-ctx
   260608, or runtime 26.27; the spill guard refuses and names the size."
@@ -777,8 +822,7 @@ service's production flags, Flash-Next's expert cache included
   line. One lane and named lanes are not affected. The answers stay right (every draft is verified); the cost is
   speed.
 - DSpark is measured on the Arc Pro B60 with Inkling 2 Mini only (at 165 W; uncapped at depth 0 and 32k only);
-  its injection product at 9-15 rows runs on the generic kernel (one DOWNGRADE key, about 2.34 ms once a prompt;
-  a 1.8.5 item); its KL gate against the CPU base is owed, and the fallback for a drafter the shortlist does not
+  its injection product at 9-15 rows runs on the few-column kernels since 1.9.0 (0400); its KL gate against the CPU base is owed, and the fallback for a drafter the shortlist does not
   serve has never executed anywhere (no drafter on record is one the gate declines); only its rule is
   unit-tested. `GGML_OPENCL_FA_DEC27` is measured on the Arc Pro B60 only, on the dense 27B hybrid at q8_0 K /
   q4_0 V only.
@@ -786,6 +830,18 @@ service's production flags, Flash-Next's expert cache included
   test at `-ngl 12`: the depth-mix state store is written from every layer, and a CPU layer's copy into the card's
   buffer fails (measured on the development tree; by code also in 1.8.0). arcint's units load every layer.
 - The opt-in Inkling prefill switches are measured on the B60 only.
+- `GGML_OPENCL_ARGMAX=0` is gone in 1.9.0 (patch 0240 left the series: upstream's OpenCL ARGMAX takes the node), so
+  no switch keeps ARGMAX on the CPU.
+- The tools block's key order (1.9.0): arcint writes a request's tool definitions with their keys sorted, so a
+  template renders them in another key order than transformers' render of the client's dict.
+- No KL reference against a CPU base is on record for Qwen4-35B-A3B and Qwen3.8-Flash-Next on 1.9.0's tree; their
+  gate is the answers, the needle and the acceptance task. f32 weights at 16 and more columns still take the
+  generic path: on Flash-Next the prompt-only DOWNGRADE key `f32 k=2560 cols=16+` (the MTP head's router), about
+  1.1 % of a 4k prefill and 1.4 % of a 32k one (`measured-here`, extrapolated linearly from 17 columns).
+- Open op-suite cases for 1.9.1 (`measured-here`, `test-backend-ops` of the release tree, Arc Pro B70), new coverage
+  of the 74e7f44 suite that no served model takes: ADD with an f16 and an f32 source at the tolerance edge
+  (1.33e-7 against 1e-7); MUL_MAT_ID and MUL_MAT_FUSION with skipped ids (id -1); an f16 SCALE kernel (declined,
+  0405); TOPK_MOE with expert groups (`n_expert_groups` > 1).
 - `GGML_OPENCL_FA_PORT_PROBE`, `GGML_OPENCL_FA_PORT_RED`, `GGML_OPENCL_CPY_TRANSPOSE_RED` and
   `GGML_OPENCL_DEPTH_MIX_OPTS` are debug arms (the probe and the reds give wrong answers by design); none acts
   unless its feature's switch is on. Never set them on a serving unit.

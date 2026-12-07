@@ -1,8 +1,10 @@
+0129: kv stream usm clear and test host store
+
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 6c8eb09..7c07d1c 100644
+index e536c8cee..c56bee6f7 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -16918,6 +16918,12 @@ static void ggml_backend_opencl_buffer_clear(ggml_backend_buffer_t buffer, uint8
+@@ -22478,6 +22478,12 @@ static void ggml_backend_opencl_buffer_clear(ggml_backend_buffer_t buffer, uint8
  
      ggml_backend_opencl_buffer_context * ctx = (ggml_backend_opencl_buffer_context *) buffer->context;
      ctx->drop_f16_copies();   // 0110: they would hold the old values
@@ -15,7 +17,7 @@ index 6c8eb09..7c07d1c 100644
      for (cl_mem buf : ctx->buffer) {
          CL_CHECK(clEnqueueFillBuffer(queue, buf, &value, sizeof(value), 0, buffer->size, 0, NULL, NULL));
      }
-@@ -23579,8 +23585,40 @@ static void ggml_cl_fa_kv_stream_pages(ggml_backend_opencl_context * backend_ctx
+@@ -29993,8 +29999,40 @@ static void ggml_cl_fa_kv_stream_pages(ggml_backend_opencl_context * backend_ctx
      const char * hk = (const char *) ggml_backend_opencl_usm_ptr(host_k);
      const char * hv = (const char *) ggml_backend_opencl_usm_ptr(host_v);
      const int32_t * pl = (const int32_t *) ggml_backend_opencl_usm_ptr(plan);
@@ -58,7 +60,7 @@ index 6c8eb09..7c07d1c 100644
      }
  
      ggml_cl_region rk[2], rv[2];
-@@ -23593,9 +23631,6 @@ static void ggml_cl_fa_kv_stream_pages(ggml_backend_opencl_context * backend_ctx
+@@ -30007,9 +30045,6 @@ static void ggml_cl_fa_kv_stream_pages(ggml_backend_opencl_context * backend_ctx
      const size_t vb = (size_t) host_v->nb[2];
      const size_t rb = (size_t) ring_k->nb[1];   // the K slot's row (all its heads of a cell)
      const size_t rvb = (size_t) ring_v->nb[1];
@@ -68,7 +70,7 @@ index 6c8eb09..7c07d1c 100644
      for (int64_t p = 0; p < n_pages; ++p) {
          const int32_t row = pl[p];
          if (row < 0) {
-@@ -23603,11 +23638,25 @@ static void ggml_cl_fa_kv_stream_pages(ggml_backend_opencl_context * backend_ctx
+@@ -30017,11 +30052,25 @@ static void ggml_cl_fa_kv_stream_pages(ggml_backend_opencl_context * backend_ctx
          }
          const cl_ulong off_k = rk[0].off + (cl_ulong) ring_k->view_offs;
          const cl_ulong off_v = rv[0].off + (cl_ulong) ring_v->view_offs;

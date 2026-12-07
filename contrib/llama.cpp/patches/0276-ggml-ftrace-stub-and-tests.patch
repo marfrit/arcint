@@ -1,0 +1,633 @@
+0276: ggml ftrace stub and tests
+
+diff --git a/ggml/include/ggml-ftrace.h b/ggml/include/ggml-ftrace.h
+new file mode 100644
+index 000000000..207236f37
+--- /dev/null
++++ b/ggml/include/ggml-ftrace.h
+@@ -0,0 +1,85 @@
++#pragma once
++// 0276: the Fusionator trace (fusionator-trace v1): the knob, the producer's phase, the record writer.
++// Off by default. A backend calls ggml_ftrace_graph_begin / _end around its graph; a CPU tool calls
++// ggml_ftrace_structure_graph. Nothing is written unless the knob names a file.
++#include "ggml.h"
++#include <stdbool.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum ggml_ftrace_phase {
++    GGML_FTRACE_PHASE_AUTO = 0,       // not set by the producer: rows > 1 prefill, rows == 1 decode, else other
++    GGML_FTRACE_PHASE_PREFILL,
++    GGML_FTRACE_PHASE_DECODE,
++    GGML_FTRACE_PHASE_MTP,
++    GGML_FTRACE_PHASE_DSPARK_VERIFY,
++    GGML_FTRACE_PHASE_OTHER,
++    GGML_FTRACE_PHASE_COUNT
++};
++
++struct ggml_ftrace_config {
++    bool         enabled;       // the trace text is set and not empty
++    const char * path;          // the trace text when enabled, else NULL
++    int          steps;         // graphs recorded a phase: 1..1000000, default 2
++    int          skip;          // graphs of a phase skipped before recording: 0..1000000, default 0
++    const char * flags;         // the flags text (may be empty), NULL when unset
++    bool         empty_trace;   // the trace text is set and empty
++    bool         bad_steps;     // the steps text is set and is not a count 1..1000000
++    bool         bad_skip;      // the skip text is set and is not a count 0..1000000
++};
++
++// PURE: the four knob texts (NULL = unset): the trace file, steps, skip, flags
++GGML_API struct ggml_ftrace_config ggml_ftrace_config_parse(const char * trace, const char * steps, const char * skip, const char * flags);
++// the process's knob: read once from the environment through ggml_ftrace_config_parse; its log lines once
++GGML_API const struct ggml_ftrace_config * ggml_ftrace_config_env(void);
++
++// PURE: the schema's phase text: "prefill", "decode", "mtp", "dspark-verify" or "other"
++GGML_API const char * ggml_ftrace_phase_name(enum ggml_ftrace_phase phase, int64_t n_rows);
++// the producer's phase, process-wide; a value other than AUTO..OTHER is stored as OTHER
++GGML_API void                   ggml_ftrace_set_phase(enum ggml_ftrace_phase phase);
++GGML_API enum ggml_ftrace_phase ggml_ftrace_get_phase(void);
++// llama's ubatch, once before its graph is computed: its rows and first position
++GGML_API void     ggml_ftrace_begin_ubatch(int64_t n_rows, int64_t pos0);
++// the number of begin_ubatch calls so far; the last call's rows and pos0 (0 and -1 before the first)
++GGML_API uint64_t ggml_ftrace_get_ubatch(int64_t * n_rows, int64_t * pos0);
++
++// the header's run facts; the first value set for a key stays
++GGML_API void ggml_ftrace_set_run_str(const char * key, const char * value);
++GGML_API void ggml_ftrace_set_run_int(const char * key, int64_t value);
++
++struct ggml_ftrace_device {
++    const char * name;
++    const char * driver;              // NULL: not written
++    double       bandwidth_gbs;
++    const char * bandwidth_method;
++    double       launch_cost_us;
++    const char * launch_cost_method;
++};
++// the traced device and its backend's name; never set: the structure-only placeholder
++GGML_API void ggml_ftrace_set_device(const char * backend, const struct ggml_ftrace_device * dev);
++
++struct ggml_ftrace_node {
++    const char * kernel;        // the node's first launch's kernel name; NULL: no launch
++    const char * kernels_json;  // NULL, or {"name":count,...} when the node launched more than one distinct kernel
++    int          launches;
++    double       device_us;     // < 0: not measured
++    const char * fused_group;   // NULL: not part of a fused launch
++    const char * fused_name;
++    bool         fused_lead;
++    const char * skipped;       // NULL, "no-compute-flag" or "gdn-prepass"
++};
++// a backend's graph: begin before its node loop (true: this graph is recorded), end after it with one entry a node
++GGML_API bool ggml_ftrace_graph_begin(void);
++GGML_API void ggml_ftrace_graph_end(const struct ggml_cgraph * cgraph, const struct ggml_ftrace_node * nodes,
++                                    const char * unattributed_json, double unattributed_device_us);
++// the structure-only mode: begin + end without node data, with this phase
++GGML_API bool ggml_ftrace_structure_graph(const struct ggml_cgraph * cgraph, enum ggml_ftrace_phase phase);
++// flush and close the trace file; a second call does nothing
++GGML_API void ggml_ftrace_close(void);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/ggml/src/CMakeLists.txt b/ggml/src/CMakeLists.txt
+index 20de5a864..6c3cf44b8 100644
+--- a/ggml/src/CMakeLists.txt
++++ b/ggml/src/CMakeLists.txt
+@@ -187,6 +187,7 @@ add_library(ggml-base
+             ../include/ggml.h
+             ../include/ggml-alloc.h
+             ../include/ggml-backend.h
++            ../include/ggml-ftrace.h
+             ../include/ggml-cpp.h
+             ../include/ggml-opt.h
+             ../include/gguf.h
+@@ -195,6 +196,7 @@ add_library(ggml-base
+             ggml-alloc.c
+             ggml-backend.cpp
+             ggml-backend-meta.cpp
++            ggml-ftrace.cpp
+             ggml-opt.cpp
+             ggml-threading.cpp
+             ggml-threading.h
+diff --git a/ggml/src/ggml-ftrace.cpp b/ggml/src/ggml-ftrace.cpp
+new file mode 100644
+index 000000000..c9dbc2e7b
+--- /dev/null
++++ b/ggml/src/ggml-ftrace.cpp
+@@ -0,0 +1,132 @@
++// 0276: the Fusionator trace's stub. Every body below is today's behaviour: the knob is not read, the
++// phase is not kept and nothing is ever written, so the trace's tests can state the contract before the
++// adapter exists. The implementation (0277-0279) replaces these bodies; the header is the contract.
++#include "ggml-ftrace.h"
++
++#include <stdlib.h>
++
++// 0276 stub: the knob is not read, so no trace is enabled whatever the four texts say.
++struct ggml_ftrace_config ggml_ftrace_config_parse(const char * trace, const char * steps, const char * skip, const char * flags) {
++    (void) trace;
++    (void) steps;
++    (void) skip;
++    (void) flags;
++
++    struct ggml_ftrace_config cfg;
++
++    cfg.enabled     = false;
++    cfg.path        = NULL;
++    cfg.steps       = 0;
++    cfg.skip        = 0;
++    cfg.flags       = NULL;
++    cfg.empty_trace = false;
++    cfg.bad_steps   = false;
++    cfg.bad_skip    = false;
++
++#if defined(GGML_FTRACE_RED) && GGML_FTRACE_RED == 1
++    // B.7 mutation 1: an unset trace text counts as enabled, with a default path
++    if (!trace) {
++        cfg.enabled = true;
++        cfg.path    = "ggml-ftrace.jsonl";
++    }
++#endif
++
++    return cfg;
++}
++
++// 0276 stub: the process's knob, read once; nothing is logged because nothing is traced.
++const struct ggml_ftrace_config * ggml_ftrace_config_env(void) {
++    static const struct ggml_ftrace_config cfg = ggml_ftrace_config_parse(
++        getenv("GGML_OPENCL_FUSIONATOR_TRACE"),
++        getenv("GGML_OPENCL_FUSIONATOR_STEPS"),
++        getenv("GGML_OPENCL_FUSIONATOR_SKIP"),
++        getenv("GGML_OPENCL_FUSIONATOR_FLAGS"));
++
++    return &cfg;
++}
++
++// 0276 stub: no phase name is produced, the schema's "other" is what every question gets.
++const char * ggml_ftrace_phase_name(enum ggml_ftrace_phase phase, int64_t n_rows) {
++    (void) phase;
++    (void) n_rows;
++
++#if defined(GGML_FTRACE_RED) && GGML_FTRACE_RED == 5
++    // B.7 mutation 5: AUTO with one row is called prefill
++    if (phase == GGML_FTRACE_PHASE_AUTO && n_rows == 1) {
++        return "prefill";
++    }
++#endif
++
++    return "other";
++}
++
++// 0276 stub: the phase is not kept.
++void ggml_ftrace_set_phase(enum ggml_ftrace_phase phase) {
++    (void) phase;
++}
++
++// 0276 stub: no phase was ever set.
++enum ggml_ftrace_phase ggml_ftrace_get_phase(void) {
++    return GGML_FTRACE_PHASE_AUTO;
++}
++
++// 0276 stub: the ubatch is not remembered.
++void ggml_ftrace_begin_ubatch(int64_t n_rows, int64_t pos0) {
++    (void) n_rows;
++    (void) pos0;
++}
++
++// 0276 stub: no ubatch was begun: generation 0, 0 rows, position -1.
++uint64_t ggml_ftrace_get_ubatch(int64_t * n_rows, int64_t * pos0) {
++    if (n_rows) {
++        *n_rows = 0;
++    }
++    if (pos0) {
++        *pos0 = -1;
++    }
++
++    return 0;
++}
++
++// 0276 stub: the run facts are not kept.
++void ggml_ftrace_set_run_str(const char * key, const char * value) {
++    (void) key;
++    (void) value;
++}
++
++// 0276 stub: the run facts are not kept.
++void ggml_ftrace_set_run_int(const char * key, int64_t value) {
++    (void) key;
++    (void) value;
++}
++
++// 0276 stub: the device is not kept.
++void ggml_ftrace_set_device(const char * backend, const struct ggml_ftrace_device * dev) {
++    (void) backend;
++    (void) dev;
++}
++
++// 0276 stub: a graph is never recorded.
++bool ggml_ftrace_graph_begin(void) {
++    return false;
++}
++
++// 0276 stub: nothing to write.
++void ggml_ftrace_graph_end(const struct ggml_cgraph * cgraph, const struct ggml_ftrace_node * nodes,
++                           const char * unattributed_json, double unattributed_device_us) {
++    (void) cgraph;
++    (void) nodes;
++    (void) unattributed_json;
++    (void) unattributed_device_us;
++}
++
++// 0276 stub: the structure-only mode writes nothing.
++bool ggml_ftrace_structure_graph(const struct ggml_cgraph * cgraph, enum ggml_ftrace_phase phase) {
++    (void) cgraph;
++    (void) phase;
++
++    return false;
++}
++
++// 0276 stub: no file was opened, so there is nothing to close.
++void ggml_ftrace_close(void) {}
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index bfb18e76d..6bb333c7c 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -563,6 +563,10 @@ llama_build_and_test(test-inkling-defaults.cpp LINK ggml)
+ # the switch's own functions on it, device-free (red until the parse helper is implemented)
+ llama_build_and_test(test-inkling-switch-parse.cpp LINK ggml)
+ 
++# patch 0276 (the Fusionator trace): the knob's rules and the structure-only driver of the writer's path -
++# the rules are red until the implementation (0277-0279)
++llama_build_and_test(test-ggml-ftrace.cpp LINK ggml)
++
+ llama_build(test-export-graph-ops.cpp)
+ if (TARGET gguf-model-data)
+     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
+diff --git a/tests/test-export-graph-ops.cpp b/tests/test-export-graph-ops.cpp
+index 46ded1398..947a09a93 100644
+--- a/tests/test-export-graph-ops.cpp
++++ b/tests/test-export-graph-ops.cpp
+@@ -7,6 +7,7 @@
+ #include "gguf-model-data.h"
+ #include "gguf.h"
+ #include "ggml-backend.h"
++#include "ggml-ftrace.h"
+ #include "download.h"
+ 
+ #include <array>
+@@ -129,6 +130,24 @@ int main(int argc, char ** argv) {
+     common_params params;
+     params.out_file = "tests.txt";
+ 
++    // 0276: --fusionator-trace FILE sets the trace knob (GGML_OPENCL_FUSIONATOR_TRACE) for this run: the
++    // structure-only trace of the reserved graphs; the knob alone does the same
++    for (int i = 1; i < argc; i++) {
++        if (strcmp(argv[i], "--fusionator-trace") != 0) {
++            continue;
++        }
++        if (i + 1 >= argc) {
++            fprintf(stderr, "--fusionator-trace needs a file\n");
++            return 1;
++        }
++        setenv("GGML_OPENCL_FUSIONATOR_TRACE", argv[i + 1], 1);
++        for (int j = i; j + 2 < argc; j++) {
++            argv[j] = argv[j + 2];
++        }
++        argc -= 2;
++        i--;
++    }
++
+     common_init();
+ 
+     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_EXPORT_GRAPH_OPS)) {
+@@ -205,6 +224,7 @@ int main(int argc, char ** argv) {
+         return 1;
+     }
+     extract_graph_ops(gf_pp, "pp", tests);
++    ggml_ftrace_structure_graph(gf_pp, GGML_FTRACE_PHASE_PREFILL);
+ 
+     auto * gf_tg = llama_graph_reserve(ctx, n_seqs, n_seqs, n_seqs);
+     if (!gf_tg) {
+@@ -212,6 +232,7 @@ int main(int argc, char ** argv) {
+         return 1;
+     }
+     extract_graph_ops(gf_tg, "tg", tests);
++    ggml_ftrace_structure_graph(gf_tg, GGML_FTRACE_PHASE_DECODE);
+ 
+     LOG_INF("%d unique ops total\n", (int) tests.size());
+ 
+@@ -226,5 +247,7 @@ int main(int argc, char ** argv) {
+         test.serialize(f);
+     }
+ 
++    ggml_ftrace_close();
++
+     return 0;
+ }
+diff --git a/tests/test-ggml-ftrace.cpp b/tests/test-ggml-ftrace.cpp
+new file mode 100644
+index 000000000..a6e042202
+--- /dev/null
++++ b/tests/test-ggml-ftrace.cpp
+@@ -0,0 +1,300 @@
++// 0276: the Fusionator trace's rules, and the driver the path tests run through the product functions.
++//
++// Mode 1 (no argument) is a rule test: the four knob texts, the phase names, the phase setter and the
++// ubatch counter, as the header states them. Mode 2 (--sequence) is a driver, not a judge: it makes a real
++// ggml graph, calls the writer's entry points in the order the OpenCL adapter and the export tool call them,
++// keeps its results and prints them, and writes nothing itself. The path tests
++// (tests/python/test_ftrace_writer_run.py) hold the expected trace and read the file.
++//
++// Red by design at 0276: ggml-ftrace.cpp is a stub, so 72 of the 133 checks fail and every --sequence
++// return is 0. The implementation (0277-0279) turns them green; changing a check here is a question to the
++// coordinator, not a fix.
++//
++// The summary line is "ggml ftrace rules: 133 checks, 72 failed" at the stub.
++// No getenv and no setenv in this file: the env belongs to the caller of --sequence. No device.
++
++#include "ggml.h"
++#include "ggml-ftrace.h"
++
++#include <cstdio>
++#include <cstring>
++
++static int g_checks = 0;
++static int g_failed = 0;
++
++#define CHECK(cond, ...) do { ++g_checks; if (!(cond)) { ++g_failed; std::printf("FAIL: ftrace "); std::printf(__VA_ARGS__); std::printf("\n"); } } while (0)
++
++// how a text is named in a FAIL line
++static const char * shown(const char * v) {
++    return v == nullptr ? "(unset)" : (v[0] == '\0' ? "(empty)" : v);
++}
++
++// ---------------------------------------------------------------------------------------------
++// group config: ggml_ftrace_config_parse(trace, steps, skip, flags). Pure: eight checks a row,
++// the path and the flags text compared as pointers to the inputs, so the parse cannot copy a text
++// into a buffer of its own and no row can pass on a string that merely looks alike.
++
++static void cfg_row(const char * id,
++                    const char * trace, const char * steps, const char * skip, const char * flags,
++                    int enabled, const char * path, int n_steps, int n_skip, const char * out_flags,
++                    int empty_trace, int bad_steps, int bad_skip) {
++    struct ggml_ftrace_config c = ggml_ftrace_config_parse(trace, steps, skip, flags);
++
++    CHECK(c.enabled == (bool) enabled, "config %s enabled (%d expected, %s given)", id, enabled, shown(trace));
++    CHECK(c.path == path,             "config %s path (%s expected, %s given)", id, shown(path), shown(trace));
++    CHECK(c.steps == n_steps,         "config %s steps (%d)", id, n_steps);
++    CHECK(c.skip == n_skip,           "config %s skip (%d)", id, n_skip);
++    CHECK(c.flags == out_flags,       "config %s flags (%s expected, %s given)", id, shown(out_flags), shown(flags));
++    CHECK(c.empty_trace == (bool) empty_trace, "config %s empty_trace (%d)", id, empty_trace);
++    CHECK(c.bad_steps == (bool) bad_steps,     "config %s bad_steps (%d)", id, bad_steps);
++    CHECK(c.bad_skip == (bool) bad_skip,       "config %s bad_skip (%d)", id, bad_skip);
++}
++
++static void test_config(void) {
++    static const char * T = "/x/t.jsonl";
++
++    //      id   trace          steps        skip         flags        en path  steps skip flags empty badS badK
++    cfg_row("C1", NULL,        NULL,        NULL,        NULL,        0, NULL,   2,    0,    NULL, 0,   0,   0);
++    cfg_row("C2", "",          NULL,        NULL,        NULL,        0, NULL,   2,    0,    NULL, 1,   0,   0);
++    cfg_row("C3", T,           NULL,        NULL,        NULL,        1, T,      2,    0,    NULL, 0,   0,   0);
++    cfg_row("C4", T,           "5",         "1",         "cell a",    1, T,      5,    1,    "cell a", 0, 0, 0);
++    cfg_row("C5", T,           "0",         "0",         NULL,        1, T,      2,    0,    NULL, 0,   1,   0);
++    cfg_row("C6", T,           "-3",        "-1",        NULL,        1, T,      2,    0,    NULL, 0,   1,   1);
++    cfg_row("C7", T,           "abc",       "x",         NULL,        1, T,      2,    0,    NULL, 0,   1,   1);
++    cfg_row("C8", T,           " 4",        "1 ",        NULL,        1, T,      2,    0,    NULL, 0,   1,   1);
++    cfg_row("C9", T,           "1000000",   "1000000",   "",          1, T,      1000000, 1000000, "", 0, 0, 0);
++    cfg_row("C10", T,          "1000001",   "1000001",   NULL,        1, T,      2,    0,    NULL, 0,   1,   1);
++    cfg_row("C11", T,          "",          "",          NULL,        1, T,      2,    0,    NULL, 0,   1,   1);
++    cfg_row("C12", T,          "+3",        "007",       NULL,        1, T,      2,    7,    NULL, 0,   1,   0);
++    // an unset trace disables the write but does not skip the parse: the pure function reads all four texts
++    cfg_row("C13", NULL,       "bogus",     "bogus",     "f",         0, NULL,   2,    0,    "f",  0,   1,   1);
++}
++
++// ---------------------------------------------------------------------------------------------
++// group phase: ggml_ftrace_phase_name(phase, rows). AUTO maps the row count: more than one row is
++// a prefill, one row a decode, no row and a negative count neither of the two. A value outside the
++// enum is other, and so are the two ends of the enum that are not phases.
++
++static void test_phase(void) {
++    CHECK(std::strcmp(ggml_ftrace_phase_name(GGML_FTRACE_PHASE_AUTO, 2), "prefill") == 0, "phase P1 name");
++    CHECK(std::strcmp(ggml_ftrace_phase_name(GGML_FTRACE_PHASE_AUTO, 512), "prefill") == 0, "phase P2 name");
++    CHECK(std::strcmp(ggml_ftrace_phase_name(GGML_FTRACE_PHASE_AUTO, 1), "decode") == 0, "phase P3 name");
++    CHECK(std::strcmp(ggml_ftrace_phase_name(GGML_FTRACE_PHASE_AUTO, 0), "other") == 0, "phase P4 name");
++    CHECK(std::strcmp(ggml_ftrace_phase_name(GGML_FTRACE_PHASE_AUTO, -1), "other") == 0, "phase P5 name");
++    CHECK(std::strcmp(ggml_ftrace_phase_name(GGML_FTRACE_PHASE_PREFILL, 1), "prefill") == 0, "phase P6 name");
++    CHECK(std::strcmp(ggml_ftrace_phase_name(GGML_FTRACE_PHASE_DECODE, 7), "decode") == 0, "phase P7 name");
++    CHECK(std::strcmp(ggml_ftrace_phase_name(GGML_FTRACE_PHASE_MTP, 1), "mtp") == 0, "phase P8 name");
++    CHECK(std::strcmp(ggml_ftrace_phase_name(GGML_FTRACE_PHASE_MTP, 4), "mtp") == 0, "phase P9 name");
++    CHECK(std::strcmp(ggml_ftrace_phase_name(GGML_FTRACE_PHASE_DSPARK_VERIFY, 4), "dspark-verify") == 0, "phase P10 name");
++    CHECK(std::strcmp(ggml_ftrace_phase_name(GGML_FTRACE_PHASE_OTHER, 1), "other") == 0, "phase P11 name");
++    CHECK(std::strcmp(ggml_ftrace_phase_name((enum ggml_ftrace_phase) 99, 1), "other") == 0, "phase P12 name");
++    CHECK(std::strcmp(ggml_ftrace_phase_name(GGML_FTRACE_PHASE_COUNT, 1), "other") == 0, "phase P13 name");
++    CHECK(std::strcmp(ggml_ftrace_phase_name((enum ggml_ftrace_phase) -1, 1), "other") == 0, "phase P14 name");
++}
++
++// ---------------------------------------------------------------------------------------------
++// group setter: the phase is process-wide and a value the enum does not have is stored as other, so
++// a producer's mistake cannot name a phase the analyzer has never seen.
++
++static void test_setter(void) {
++    CHECK(ggml_ftrace_get_phase() == GGML_FTRACE_PHASE_AUTO, "setter S1 initial");
++
++    ggml_ftrace_set_phase(GGML_FTRACE_PHASE_PREFILL);
++    CHECK(ggml_ftrace_get_phase() == GGML_FTRACE_PHASE_PREFILL, "setter S2 prefill");
++
++    ggml_ftrace_set_phase(GGML_FTRACE_PHASE_DSPARK_VERIFY);
++    CHECK(ggml_ftrace_get_phase() == GGML_FTRACE_PHASE_DSPARK_VERIFY, "setter S3 dspark-verify");
++
++    ggml_ftrace_set_phase(GGML_FTRACE_PHASE_COUNT);
++    CHECK(ggml_ftrace_get_phase() == GGML_FTRACE_PHASE_OTHER, "setter S4 out of range");
++
++    ggml_ftrace_set_phase((enum ggml_ftrace_phase) -1);
++    CHECK(ggml_ftrace_get_phase() == GGML_FTRACE_PHASE_OTHER, "setter S5 negative");
++
++    ggml_ftrace_set_phase(GGML_FTRACE_PHASE_AUTO);
++    CHECK(ggml_ftrace_get_phase() == GGML_FTRACE_PHASE_AUTO, "setter S6 back to auto");
++}
++
++// ---------------------------------------------------------------------------------------------
++// group ubatch: every llama ubatch raises the generation, and the generation is what separates one
++// step from the next when a phase's graphs are counted.
++
++static void test_ubatch(void) {
++    int64_t rows = 12345, pos0 = 12345;
++
++    // U1: before the first ubatch
++    uint64_t g = ggml_ftrace_get_ubatch(&rows, &pos0);
++    CHECK(g == 0, "ubatch U1 generation");
++    CHECK(rows == 0, "ubatch U1 rows");
++    CHECK(pos0 == -1, "ubatch U1 pos0");
++
++    ggml_ftrace_begin_ubatch(5, 0);
++    g = ggml_ftrace_get_ubatch(&rows, &pos0);
++    CHECK(g == 1, "ubatch U2 generation");
++    CHECK(rows == 5, "ubatch U2 rows");
++    CHECK(pos0 == 0, "ubatch U2 pos0");
++
++    ggml_ftrace_begin_ubatch(1, 5);
++    g = ggml_ftrace_get_ubatch(&rows, &pos0);
++    CHECK(g == 2, "ubatch U3 generation");
++    CHECK(rows == 1, "ubatch U3 rows");
++    CHECK(pos0 == 5, "ubatch U3 pos0");
++}
++
++// ---------------------------------------------------------------------------------------------
++// mode 2: the driver. The graph is seven nodes, one of them empty; the calls are the ones the export
++// tool and the OpenCL adapter make, in the order that produces two prefill steps with a split, one
++// prefill step beyond the window and a decode step of its own.
++
++static struct ggml_cgraph * make_graph(struct ggml_context * ctx) {
++    struct ggml_tensor * a  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 8, 4);
++    struct ggml_tensor * w  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 8, 4);
++    struct ggml_tensor * c  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 16);
++
++    ggml_set_name(a, "a");
++    ggml_set_name(w, "w");
++    ggml_set_name(c, "c");
++    ggml_set_input(a);
++
++    struct ggml_tensor * sum    = ggml_add(ctx, a, w);
++    struct ggml_tensor * flat   = ggml_reshape_1d(ctx, sum, 32);
++    struct ggml_tensor * scaled = ggml_scale(ctx, flat, 0.5f);
++    struct ggml_tensor * half   = ggml_view_1d(ctx, scaled, 16, 64);
++    struct ggml_tensor * act    = ggml_silu(ctx, half);
++    struct ggml_tensor * out    = ggml_cpy(ctx, act, c);
++    struct ggml_tensor * empty  = ggml_view_1d(ctx, sum, 0, 0);
++
++    ggml_set_name(sum, "sum");
++    ggml_set_name(flat, "flat");
++    ggml_set_name(scaled, "scaled");
++    ggml_set_name(half, "half");
++    ggml_set_name(act, "act");
++    ggml_set_name(out, "out");
++    ggml_set_name(empty, "empty");
++
++    struct ggml_cgraph * g = ggml_new_graph(ctx);
++
++    ggml_build_forward_expand(g, out);
++    ggml_build_forward_expand(g, empty);
++
++    return g;
++}
++
++static int run_sequence(void) {
++    ggml_ftrace_set_run_str("model", "tiny test graph");
++    ggml_ftrace_set_run_int("n_ctx", 256);
++    ggml_ftrace_set_run_int("n_ctx", 999);            // the first value for a key stays
++    ggml_ftrace_set_run_str("kv_dtype", "f16:f16");
++
++    struct ggml_init_params params = {
++        /*.mem_size   =*/ (size_t) 16 * 1024 * 1024,
++        /*.mem_buffer =*/ NULL,
++        /*.no_alloc   =*/ true,
++    };
++
++    struct ggml_context * ctx = ggml_init(params);
++
++    if (!ctx) {
++        std::printf("ggml ftrace sequence: ggml_init failed\n");
++        return 1;
++    }
++
++    struct ggml_cgraph * g = make_graph(ctx);
++
++    for (int i = 0; i < ggml_graph_n_nodes(g); i++) {
++        struct ggml_tensor * node = ggml_graph_node(g, i);
++
++        std::printf("ggml ftrace sequence: node %d %s %s\n", i, node->name, ggml_op_desc(node));
++    }
++
++    ggml_ftrace_begin_ubatch(4, 100);
++    int r1 = ggml_ftrace_structure_graph(g, GGML_FTRACE_PHASE_PREFILL) ? 1 : 0;
++    ggml_ftrace_begin_ubatch(4, 104);
++    int r2 = ggml_ftrace_structure_graph(g, GGML_FTRACE_PHASE_PREFILL) ? 1 : 0;
++    int r3 = ggml_ftrace_structure_graph(g, GGML_FTRACE_PHASE_PREFILL) ? 1 : 0;   // no new ubatch: a split
++    ggml_ftrace_begin_ubatch(4, 108);
++    int r4 = ggml_ftrace_structure_graph(g, GGML_FTRACE_PHASE_PREFILL) ? 1 : 0;
++    ggml_ftrace_begin_ubatch(4, 112);
++    int r5 = ggml_ftrace_structure_graph(g, GGML_FTRACE_PHASE_PREFILL) ? 1 : 0;
++    ggml_ftrace_begin_ubatch(1, 116);
++    int r6 = ggml_ftrace_structure_graph(g, GGML_FTRACE_PHASE_DECODE) ? 1 : 0;
++    ggml_ftrace_begin_ubatch(1, 117);
++    int r7 = ggml_ftrace_structure_graph(g, GGML_FTRACE_PHASE_DECODE) ? 1 : 0;
++
++    ggml_ftrace_close();
++
++    std::printf("ggml ftrace sequence: enabled=%d returns %d %d %d %d %d %d %d\n",
++                ggml_ftrace_config_env()->enabled, r1, r2, r3, r4, r5, r6, r7);
++    std::printf("ggml ftrace sequence: version %s %s\n", ggml_version(), ggml_commit());
++
++    ggml_free(ctx);
++
++    return 0;
++}
++
++// --sequence-phases: the rows of the ubatch say nothing about the phase, so this driver pairs them deliberately
++// wrong to be read apart: a prefill chunk and a dspark verify over more than one row, a decode and an mtp draft
++// of one row each, two graphs per phase. Under STEPS 2 SKIP 1 the rule is one graph of every phase recorded, at
++// that phase's own step 1, so eight returns of 0 1 0 1 0 1 0 1 and four phases in the file.
++static int run_phases(void) {
++    struct ggml_init_params params = {
++        /*.mem_size   =*/ (size_t) 16 * 1024 * 1024,
++        /*.mem_buffer =*/ NULL,
++        /*.no_alloc   =*/ true,
++    };
++
++    struct ggml_context * ctx = ggml_init(params);
++
++    if (!ctx) {
++        std::printf("ggml ftrace phases: ggml_init failed\n");
++        return 1;
++    }
++
++    struct ggml_cgraph * g = make_graph(ctx);
++    int                r[8];
++
++    ggml_ftrace_begin_ubatch(4, 200);
++    r[0] = ggml_ftrace_structure_graph(g, GGML_FTRACE_PHASE_PREFILL) ? 1 : 0;
++    ggml_ftrace_begin_ubatch(4, 201);
++    r[1] = ggml_ftrace_structure_graph(g, GGML_FTRACE_PHASE_PREFILL) ? 1 : 0;
++    ggml_ftrace_begin_ubatch(1, 202);
++    r[2] = ggml_ftrace_structure_graph(g, GGML_FTRACE_PHASE_DECODE) ? 1 : 0;
++    ggml_ftrace_begin_ubatch(1, 203);
++    r[3] = ggml_ftrace_structure_graph(g, GGML_FTRACE_PHASE_DECODE) ? 1 : 0;
++    ggml_ftrace_begin_ubatch(1, 204);
++    r[4] = ggml_ftrace_structure_graph(g, GGML_FTRACE_PHASE_MTP) ? 1 : 0;
++    ggml_ftrace_begin_ubatch(1, 205);
++    r[5] = ggml_ftrace_structure_graph(g, GGML_FTRACE_PHASE_MTP) ? 1 : 0;
++    ggml_ftrace_begin_ubatch(4, 206);
++    r[6] = ggml_ftrace_structure_graph(g, GGML_FTRACE_PHASE_DSPARK_VERIFY) ? 1 : 0;
++    ggml_ftrace_begin_ubatch(4, 207);
++    r[7] = ggml_ftrace_structure_graph(g, GGML_FTRACE_PHASE_DSPARK_VERIFY) ? 1 : 0;
++
++    ggml_ftrace_close();
++
++    std::printf("ggml ftrace phases: enabled=%d returns %d %d %d %d %d %d %d %d\n",
++                ggml_ftrace_config_env()->enabled, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
++
++    ggml_free(ctx);
++
++    return 0;
++}
++
++int main(int argc, char ** argv) {
++    if (argc > 1 && std::strcmp(argv[1], "--sequence") == 0) {
++        return run_sequence();
++    }
++
++    if (argc > 1 && std::strcmp(argv[1], "--sequence-phases") == 0) {
++        return run_phases();
++    }
++
++    test_config();
++    test_phase();
++    test_setter();
++    test_ubatch();
++
++    std::printf("ggml ftrace rules: %d checks, %d failed\n", g_checks, g_failed);
++
++    return g_failed ? 1 : 0;
++}

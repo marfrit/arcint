@@ -1,0 +1,60 @@
+0268: inkling fa port switch sites
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 2aa4c0220..a693a0c84 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -17348,10 +17348,7 @@ static bool ggml_opencl_fa512_intel_supported(ggml_backend_opencl_context * back
+ // (contrib/refkernels/trellis-fa/). GGML_OPENCL_FA_PORT=1 turns it on; unset,
+ // every path below is exactly the dispatch it was (0191/0192's).
+ static bool ggml_cl_port_on() {
+-    static const bool on = [] {
+-        const char * e = getenv("GGML_OPENCL_FA_PORT");
+-        return e != nullptr && atoi(e) != 0;
+-    }();
++    static const bool on = fa_port_switch(getenv("GGML_OPENCL_FA_PORT")) != 0;
+     return on;
+ }
+ 
+@@ -17576,8 +17573,7 @@ static int ggml_cl_port_env_int(const char * name, int dflt) {
+     return e != nullptr ? atoi(e) : dflt;
+ }
+ static bool ggml_cl_port_split_on() {
+-    static const bool on = ggml_cl_port_env_int("GGML_OPENCL_FA_PORT_SPLIT", 0) != 0 ||
+-                           ggml_cl_port_env_int("GGML_OPENCL_FA_PORT_SPLIT_FORCE", 0) > 0;
++    static const bool on = fa_port_split_switch(getenv("GGML_OPENCL_FA_PORT_SPLIT"), ggml_cl_port_env_int("GGML_OPENCL_FA_PORT_SPLIT_FORCE", 0)) != 0;
+     return on;
+ }
+ 
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 8e55365a6..af8b34cfd 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -5015,10 +5015,7 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
+         ggml_set_name(*pk, tag); ggml_set_name(*pq, tag); ggml_set_name(*cf, tag); ggml_set_name(*rf, tag);
+     };
+     // only with the knob: unset, the graph has no tensor today's graph does not have
+-    static const bool port_env = [] {
+-        const char * e = getenv("GGML_OPENCL_FA_PORT");
+-        return e != nullptr && atoi(e) != 0;
+-    }();
++    static const bool port_env = fa_port_switch(getenv("GGML_OPENCL_FA_PORT")) != 0;
+     if (port_env) {
+         port_pos(ctx0, attn_ctx->get_base(), &inp->self_pos_k, &inp->self_pos_q, &inp->self_cflag, &inp->self_rflag, "attn_inp_port_pos");
+         port_pos(ctx0, attn_ctx->get_swa(),  &inp->self_pos_k_swa, &inp->self_pos_q_swa, &inp->self_cflag_swa, &inp->self_rflag_swa, "attn_inp_port_pos_swa");
+diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
+index cefa15b77..4de9a403f 100644
+--- a/src/models/inkling2.cpp
++++ b/src/models/inkling2.cpp
+@@ -586,10 +586,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+         // the port's far-key skip must not lose the sink (review finding 1).
+         // It is a prompt batch's graph only (more than 8 rows, one stream): a decode or
+         // verify step keeps today's graph and today's kernels whatever the knob says.
+-        static const bool port_env = [] {
+-            const char * e = getenv("GGML_OPENCL_FA_PORT");
+-            return e != nullptr && atoi(e) != 0;
+-        }();
++        static const bool port_env = fa_port_switch(getenv("GGML_OPENCL_FA_PORT")) != 0;
+         // The port decides visibility by compares (key position <= query position, and
+         // inside the window): that is a causal mask and the standard sliding window, so any
+         // other attention keeps today's graph.

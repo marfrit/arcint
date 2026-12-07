@@ -1,8 +1,10 @@
+0126: ggml max src paged attention
+
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index 6319c6e..e427bee 100644
+index 9e884e10f..fd3351137 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
-@@ -221,7 +221,14 @@
+@@ -48,7 +48,14 @@
  
  #define GGML_MAX_DIMS           4
  #define GGML_MAX_PARAMS         2048
@@ -19,10 +21,10 @@ index 6319c6e..e427bee 100644
  #define GGML_MAX_OP_PARAMS      64
  
 diff --git a/ggml/src/ggml-impl.h b/ggml/src/ggml-impl.h
-index 34bc169..9bcc075 100644
+index 7c3c2fac1..1aee45e64 100644
 --- a/ggml/src/ggml-impl.h
 +++ b/ggml/src/ggml-impl.h
-@@ -197,6 +197,12 @@ static void ggml_set_op_params_f32(struct ggml_tensor * tensor, uint32_t i, floa
+@@ -230,6 +230,12 @@ static void ggml_set_op_params_f32(struct ggml_tensor * tensor, uint32_t i, floa
  #define GGML_FA_SRC_HOST_K      9   // the host store of this attention layer: [n_embd, page_size, n_pages]
  #define GGML_FA_SRC_HOST_V      10
  #define GGML_FA_SRC_PLAN        11  // I32 [n_pages]: the ring row of each streamed page, -1 for a resident one

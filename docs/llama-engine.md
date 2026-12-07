@@ -8,7 +8,7 @@ the lanes; llama.cpp keeps the weights, tokenizer, attention KV and the gated
 delta-net state, one sequence per lane.
 
 Build: `-DARCINT_LLAMA=ON -DARCINT_LLAMA_DIR=<llama.cpp tree>`, the tree at
-commit `3e4dfa8` (ggml-org/llama.cpp, 2026-10-15; `bed0a85` until then) with
+commit `74e7f44` (ggml-org/llama.cpp, 2026-12-03; `3e4dfa8` until 1.8.4) with
 `contrib/llama.cpp/patches` applied (`contrib/llama.cpp/README.md`; configure
 warns when they are missing). It builds as a static subproject with
 `GGML_OPENCL=ON`, Adreno kernels off, kernels embedded. `--device GPU.N` is
@@ -125,7 +125,7 @@ replaced it at no measured decode cost on either card.
 
 ## Flash-Next
 
-Qwen3.8-Flash-Next (`qwen4exp`) serves on the B60 from ISTA-DASLab's GGUFs
+Qwen3.8-Flash-Next (`qwen4exp`) serves on the B70 since 1.8.x (on the B60 before, and the record below is mostly the B60's) from ISTA-DASLab's GGUFs
 (`ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF`): IQ3_S by default since 2026-10-20,
 IQ3_XXS from 2026-10-15 to then and kept as the rollback, IQ2_XS before that and as the
 faster option ("Flash-Next quant options" below). The record below is mostly IQ2_XS's. It serves
@@ -519,7 +519,7 @@ On the Arc Pro B60 capped at 165 W (`measured-here`; Inkling 2 Mini IQ4_NL at q8
 `markov_w1`, K = 256, 768-token code continuations, paired against DSpark off): +16.9 % decode t/s at depth 0,
 +21.4 % at 32,768 and +13.6 % at 77,000, each more than 2 SE; the shortlist's accept 48.6 % against 55.7 % for width
 3 without it, as its probe predicts within the run's spread. The figures and the K sweep are in the CHANGELOG
-("1.8.4") and the patch README's 0241 section. Owed: the KL gate against the CPU base, width 5 against 7.
+("1.8.4"), whose release evidence is uncapped: decode +27.8 % at depth 0 and +21.7 % at 32k, prefill at 32k -5.1 %, a different set from the 165 W rows here. The figures are also in the patch README's 0241 section. Owed: the KL gate against the CPU base, width 5 against 7.
 
 ## Quantized KV (`--llama-kv K[:V]`)
 

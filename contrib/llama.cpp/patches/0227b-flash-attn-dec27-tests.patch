@@ -1,7 +1,7 @@
 0227b: test-backend-ops cases for the decode FA arm (0227). test_flash_attn_dec27: FLASH_ATTN_EXT in the dense 27B hybrid's layout (q a permuted view [256, T, 24] nb [4, 24576, 1024]; K q8_0 and V q4_0 permuted views [256, n_kv, 4] of a longer cache, nb [34, 1088, 272] and [18, 576, 144]), the mask as served (row t sees the keys up to its own token), 28 eval cases (two at the dispatch's crossover, 8,191 and 8,192 keys at 6 rows: with the switch at 1 the first must run on today's kernels and the second on the arm; the decisions check asks the gate the same, red first with GGML_TEST_FA_DEC27_DECISIONS=nomin; from the threshold on a run that tests the arm - the op cases, the red builds, a perf case below 8,192 keys - needs GGML_OPENCL_FA_DEC27=2, since at 1 those cases run today's kernels; 13,056 keys with a split that walks nothing, 8,960 cells with a hidden padded tail, 131,072 keys and the V-floor case - block maxima ~1e-6 under a row with no dominant key, which the kernel must pass (a P V phase without the normalised scale fails it) - among them): 4 to 8 rows at 1,013 and 4,096 keys, 4 / 6 / 8 rows at 32,768 and 77,297 keys, a hidden stretch, 16 query heads on 2, calls of 6 and 37 keys; one in the contiguous layout the gate refuses, and two of 12 and 16 rows whose row blocks the arm must not take. A case the arm does not serve runs on today's kernels at their bound, 5e-4. The fill: an amplitude a (kv head, key, block), and the last 8 keys carrying a good part of a row's weight at any depth, so a wrong scale, a dropped tail key and a lost block all move the answer. The bound against the CPU backend for a case on the arm, stated before any card run: 1e-5 below 16,384 keys, 2e-5 from there (the CPU's own distance from a double reference grows with depth; the lost-key reds sit more than 10 times above 2e-5). With GGML_OPENCL_FA_DEC27=1 a case fails when the backend's record shows no launch of the arm for it or a split count that is not the rule's ("[FA_DEC27] split=.."); without the switch the cases run on today's kernels and the arm must not have launched. Device-free: GGML_TEST_FA_DEC27_DECISIONS=1 (every case through the pure gate, the split for both cards; =red: every case in the contiguous layout must FAIL) and GGML_TEST_FA_DEC27_CPU=1 (every case on the CPU backend against a double-precision attention on ggml's dequantization: the CPU within half the bound, a dropped last key and a lost seam block a split each more than 10 times the bound; and what the card does with a 16-half block read of a mask run 2 bytes past a 4-byte boundary - the first build's read, the kernel's red build 7 - more than 10 times the bound in every case of an odd key count but one - the crossover's own case of 8,191 keys shows it at 7.9 times its bound and is named, not asked (11 cases ask the 10 times) - its figures the card's: 7.01e-4 against 7.02e-4 at 1,013 keys and 6 rows, 3.97e-2 at 77,297). Perf cases: 6 rows at 4,096, 32,768, 77,297 and 131,072 keys, 4 and 8 rows at 77,297.
 
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index f4c2e15..eae05c7 100644
+index 67f37f302..79005b940 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
 @@ -20,6 +20,7 @@
@@ -12,7 +12,7 @@ index f4c2e15..eae05c7 100644
  #include "../ggml/src/ggml-backend-impl.h"          // 0199: the registry structs, for the guard test's mock backends
  
  #include <algorithm>
-@@ -10554,6 +10555,226 @@ struct test_flash_attn_ext : public test_case {
+@@ -12597,6 +12598,226 @@ struct test_flash_attn_ext : public test_case {
      }
  };
  
@@ -239,7 +239,7 @@ index f4c2e15..eae05c7 100644
  // large Q values, so the online softmax has to rescale the partial results
  // GGML_OP_FLASH_ATTN_EXT over paged K/V (0119/0122, ggml_flash_attn_ext_set_pages):
  // a pool laid out like the KV cache (all heads of a token in one row) holds the
-@@ -14682,6 +14903,53 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -18281,6 +18502,53 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
              }
          }
      }
@@ -293,10 +293,10 @@ index f4c2e15..eae05c7 100644
      // 0119/0122: paged K/V at the agent's geometry (head 256, 4 KV heads x 6,
  // q8_0 K / q4_0 V), decode and 6-row verify, kv 1k to 262k, pools smaller than
      // the context with every second page in the ring. The last two arms are all-ring
-@@ -15376,6 +15644,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
- static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
-     std::vector<std::unique_ptr<test_case>> test_cases;
- 
+@@ -19358,6 +19626,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+     // Qwen3.8-Flash-Next pooled indexer prefill.
+     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_F32));
+     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_Q4_0));
 +    // 0227: the 6-row verify at the agent's depths (4,096, 32,768, the median 77,297, 131,072 keys) and
 +    // 4 and 8 rows at the median: GGML_OPENCL_FA_DEC27=1 against today's flash_attn_gqa_dpas
 +    for (int64_t kv : {4096, 32768, 77297, 131072}) {
@@ -308,7 +308,7 @@ index f4c2e15..eae05c7 100644
      // 0221: the loop controller, the op (one launch) against the chain it replaces (12 launches)
      for (int64_t nt : {1024, 1027}) {
          test_cases.emplace_back(new test_loop_control(nt, 0, 1));
-@@ -16381,6 +16657,228 @@ static const int FA_PORT_EVAL_NEEDLE = 6;
+@@ -20609,6 +20885,228 @@ static const int FA_PORT_EVAL_NEEDLE = 6;
  
  static std::vector<std::unique_ptr<test_case>> make_test_cases_eval();
  
@@ -537,9 +537,9 @@ index f4c2e15..eae05c7 100644
  // 0199: GGML_TEST_FA_PORT_DECISIONS=1 (no device needed): every port=1 eval case's op goes
  // through the supports_op decision and through the launch-time decision - the same pure
  // gate (fa_port_gate.h), on the op as the launch is handed it - and any disagreement, or
-@@ -17133,6 +17631,12 @@ static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mo
-     if (getenv("GGML_TEST_FA_PORT_KV8") != nullptr) {
-         return test_fa_port_kv8(backend);
+@@ -21361,6 +21859,12 @@ static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mo
+     if (getenv("GGML_TEST_FA_PORT_SEAM") != nullptr) {
+         return test_fa_port_seam(backend);
      }
 +    if (getenv("GGML_TEST_FA_DEC27_CPU") != nullptr) {
 +        return test_fa_dec27_cpu(backend);

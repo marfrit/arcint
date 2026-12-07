@@ -1,8 +1,10 @@
 0141: the CPU flash-attention reference adds the indexed bias to the mask in both score loops (one chunk and the tiled path), rounds mask+bias to F16 once, applies the ALiBi slope after it, reads a bin past n_bins as no bias and keeps a -INFINITY mask entry -INFINITY.
 
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index dd6d3ffe4..aa2b179a6 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
-@@ -8960,6 +8960,23 @@ void ggml_compute_forward_top_k(
+@@ -9086,6 +9086,23 @@ void ggml_compute_forward_top_k(
      }
  }
  
@@ -26,8 +28,8 @@
  static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
          const ggml_compute_params * params,
          ggml_tensor * dst,
-@@ -9068,6 +9085,8 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
-         }
+@@ -9194,6 +9211,8 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
+         memset(VKQ32, 0, DV*sizeof(float));
  
          const ggml_fp16_t * mp = mask ? (ggml_fp16_t *)((char *) mask->data + iq1*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]) : NULL;
 +        const int64_t query = iq3*neq1 + iq1;
@@ -35,24 +37,25 @@
  
          // k indices
          const int ik3 = iq3 / rk3;
-@@ -9085,10 +9104,15 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
-         // ref: https://arxiv.org/pdf/2112.05682.pdf
+@@ -9218,10 +9237,17 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
  
          for (int64_t ic = ic_start; ic < ic_end; ++ic) {
--            const float mv = mp ? slope*GGML_CPU_FP16_TO_FP32(mp[ic]) : 0.0f;
-+            float mv = mp ? GGML_CPU_FP16_TO_FP32(mp[ic]) : 0.0f;
-             if (mv == -INFINITY) {
-                 continue;
+             float mv = mp ? GGML_CPU_FP16_TO_FP32(mp[ic]) : 0.0f;
++            if (mv == -INFINITY) {
++                continue;
++            }
+             if (bias_row) {
+                 GGML_ASSERT(bins[ic] >= 0 && bins[ic] < n_bins);
+                 mv += bias_row[bins[ic]];
              }
 +            if (has_bias && mp) {
 +                // the bias is added to the mask value before its F16 rounding; a -INFINITY mask entry stays -INFINITY
 +                mv = GGML_CPU_FP16_TO_FP32(GGML_FP32_TO_FP16(mv + ggml_flash_attn_ext_get_indexed_bias(dst, query, h, ic)));
 +            }
-+            mv *= slope;
- 
-             float s; // KQ value
- 
-@@ -9346,11 +9370,18 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
+             mv *= slope;
+             if (mv == -INFINITY) {
+                 continue;
+@@ -9479,9 +9505,11 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
  
              // skip the tile entirely if all the masks are -inf
              if (mask) {
@@ -61,14 +64,17 @@
                  for (int tq = 0; tq < tile_rows; tq++) {
                      const ggml_fp16_t * mp_row = (const ggml_fp16_t *)((const char *) mask->data + (iq1 + tq)*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]);
 +                    const int64_t query = iq3*neq1 + iq1 + tq;
+                     const float   * bias_row = bias      ? (const float   *) ((const char *) bias->data      + (iq3*neq1 + iq1 + tq)*bias->nb[2] + iq2*bias->nb[1]) : nullptr;
+                     const int32_t * bins     = bias_idxs ? (const int32_t *) ((const char *) bias_idxs->data + (iq3*neq1 + iq1 + tq)*bias_idxs->nb[1]) : nullptr;
                      for (int tk = 0; tk < kv_tile; tk++) {
--                        mask32[tq * KV_TILE_SZ + tk] = slope * GGML_CPU_FP16_TO_FP32(mp_row[ic + tk]);
-+                        float mv = GGML_CPU_FP16_TO_FP32(mp_row[ic + tk]);
-+                        if (has_bias && mv != -INFINITY) {
+@@ -9490,6 +9518,10 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
+                             GGML_ASSERT(bins[ic + tk] >= 0 && bins[ic + tk] < n_bins);
+                             m += bias_row[bins[ic + tk]];
+                         }
++                        if (has_bias && m != -INFINITY) {
 +                            // the bias is added to the mask value before its F16 rounding
-+                            mv = GGML_CPU_FP16_TO_FP32(GGML_FP32_TO_FP16(mv + ggml_flash_attn_ext_get_indexed_bias(dst, query, h, ic + tk)));
++                            m = GGML_CPU_FP16_TO_FP32(GGML_FP32_TO_FP16(m + ggml_flash_attn_ext_get_indexed_bias(dst, query, h, ic + tk)));
 +                        }
-+                        mask32[tq * KV_TILE_SZ + tk] = slope * mv;
+                         mask32[tq * KV_TILE_SZ + tk] = slope * m;
                          if (mask32[tq * KV_TILE_SZ + tk] != -INFINITY) {
                              can_skip = false;
-                         }

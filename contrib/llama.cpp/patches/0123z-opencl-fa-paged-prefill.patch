@@ -1,14 +1,10 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: arcint <dev@arcint.invalid>
-Date: Sat, 14 Nov 2026 00:00:00 +0000
-Subject: [PATCH] 0123z-opencl-fa-paged-prefill
+0123z: 0123z-opencl-fa-paged-prefill
 
----
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 063bb6a..2b69429 100644
+index d8577b5f5..c714b9f1f 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -12847,7 +12847,6 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+@@ -16658,7 +16658,6 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                  const bool shape_ok = q->type == GGML_TYPE_F32 && q->ne[0] == 256 && v->ne[0] == 256 &&
                                        k->ne[0] == 256 && k->ne[3] == 1 && v->ne[3] == 1 && q->ne[3] == 1 &&
                                        k->ne[2] > 0 && v->ne[2] == k->ne[2] && q->ne[2] % k->ne[2] == 0 &&
@@ -16,7 +12,7 @@ index 063bb6a..2b69429 100644
                                        (op->src[GGML_FA_SRC_RING_K] == nullptr ||
                                         (op->src[GGML_FA_SRC_RING_K]->ne[1] % 256 == 0 &&
                                          op->src[GGML_FA_SRC_RING_V] != nullptr));
-@@ -12856,8 +12855,16 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+@@ -16667,8 +16666,16 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                  load_cl_kernels(backend_ctx);
                  const int gi = k->type == GGML_TYPE_Q8_0 ? (v->type == GGML_TYPE_Q8_0 ? 1 : 2)
                               : k->type == GGML_TYPE_Q4_0 ? 3 : 0;
@@ -34,8 +30,8 @@ index 063bb6a..2b69429 100644
 +                                     : prefill_ok;
                  return page_table_ok && kv_ok && shape_ok && mask_ok && kernel_ok;
              }
- #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
-@@ -24080,7 +24087,12 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+             // K/V row lists and bias are not supported
+@@ -30509,7 +30516,12 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
          // 0106: at head size 512 on Xe2 this is the only path besides f16 in
          // place, for the quantized pairs and for f16 K/V the 2D reads cannot
          // take (copied to f16 blocks as they are)
@@ -49,7 +45,7 @@ index 063bb6a..2b69429 100644
              backend_ctx->kernel_fa_kv_to_f16 != nullptr) {
              const int blk = std::max(32, f16kvb_env ? atoi(f16kvb_env) / 32 * 32 : 16384);
              const int nkb = std::min(blk, n_kv);
-@@ -24098,11 +24110,30 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -30527,11 +30539,30 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
                  cr.allocate(backend_ctx->context, (size_t) n_batch * n_head * fa_nvh * n_g * (d_head_v / fa_nvh / 16 + 2) * 128 * sizeof(float));
              }
              cl_mem carry = n_kv > blk ? cr.buffer : kf.buffer;   // unread unless there are blocks to carry
@@ -82,7 +78,7 @@ index 063bb6a..2b69429 100644
                  // load8's types: 0 f16 (0106: a copy), 1 q8_0, 2 q4_0
                  const cl_int tt = t->type == GGML_TYPE_Q8_0 ? 1 : t->type == GGML_TYPE_Q4_0 ? 2 : 0, d = (cl_int) t->ne[0], ne2 = (cl_int) t->ne[2];
                  CL_CHECK(clSetKernelArg(kq, 0, sizeof(cl_mem),   &src));
-@@ -24115,6 +24146,32 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -30544,6 +30575,32 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
                  CL_CHECK(clSetKernelArg(kq, 7, sizeof(cl_int),   &nb));
                  CL_CHECK(clSetKernelArg(kq, 8, sizeof(cl_int),   &ne2));
                  CL_CHECK(clSetKernelArg(kq, 9, sizeof(cl_mem),   &out));
@@ -115,7 +111,7 @@ index 063bb6a..2b69429 100644
                  size_t lws[3] = { (size_t) d / 8, 4, 1 };
                  size_t gws[3] = { (size_t) d / 8, (size_t) CEIL_DIV(nb, 4) * 4, (size_t) ne2 * (size_t) t->ne[3] };
                  backend_ctx->enqueue_ndrange_kernel(kq, 3, gws, lws, dst);
-@@ -24125,8 +24182,8 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -30554,8 +30611,8 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
              }
              for (int kv0 = 0; kv0 < n_kv; kv0 += blk) {
                  const int nb = std::min(blk, n_kv - kv0);
@@ -126,7 +122,7 @@ index 063bb6a..2b69429 100644
                  const cl_ulong fk1 = (cl_ulong) d_head_q * sizeof(cl_half), fk2 = fk1 * nb, fk3 = fk2 * k->ne[2];
                  const cl_ulong fv1 = (cl_ulong) d_head_v * sizeof(cl_half), fv2 = fv1 * nb, fv3 = fv2 * v->ne[2];
                  const int ns = v2 ? fa2_splits(nb) : 1;
-@@ -24142,6 +24199,10 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -30571,6 +30628,10 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
                  run_fa(v2 ? k2c : kc, v2, kf.buffer, 0, fk1, fk2, fk3, vf.buffer, 0, fv1, fv2, fv3, nb,
                         true, carry, kv0, kv0 > 0, kv0 + nb < n_kv);
              }
@@ -137,7 +133,7 @@ index 063bb6a..2b69429 100644
              return;
          }
          cl_kernel kd = kd_sel;
-@@ -24714,6 +24775,7 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -31143,6 +31204,7 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
  
          cl_kernel k_split = fd_k_split;
          int argi = 0;
@@ -145,7 +141,7 @@ index 063bb6a..2b69429 100644
          CL_CHECK(clSetKernelArg(k_split, argi++, sizeof(cl_mem),   &extra_q->data_device));
          CL_CHECK(clSetKernelArg(k_split, argi++, sizeof(cl_ulong), &offset_q));
          if (use_fa_k_img) {
-@@ -24788,9 +24850,24 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -31217,9 +31279,24 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
              const ggml_tensor * rv = dst->src[GGML_FA_SRC_RING_V];
              ggml_tensor_extra_cl * extra_rk = rk ? (ggml_tensor_extra_cl *)rk->extra : NULL;
              ggml_tensor_extra_cl * extra_rv = rv ? (ggml_tensor_extra_cl *)rv->extra : NULL;
@@ -173,7 +169,7 @@ index 063bb6a..2b69429 100644
              cl_mem   rk_buffer = extra_rk ? extra_rk->data_device : NULL;
              const cl_ulong offset_rk = extra_rk ? extra_rk->offset + rk->view_offs : 0;
              const cl_ulong rk_nb1 = rk ? rk->nb[1] : 0, rk_nb2 = rk ? rk->nb[2] : 0, rk_nb3 = rk ? rk->nb[3] : 0;
-@@ -24834,6 +24911,10 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -31263,6 +31340,10 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
              fd_gws[2] = (size_t) n_splits;
          }
          backend_ctx->enqueue_ndrange_kernel(k_split, 3, fd_gws, fd_lws, dst);
@@ -185,7 +181,7 @@ index 063bb6a..2b69429 100644
          cl_kernel k_merge = backend_ctx->fa.f32_merge.at(dk_dv);
          argi = 0;
 diff --git a/ggml/src/ggml-opencl/kernels/flash_attn_dpas.cl b/ggml/src/ggml-opencl/kernels/flash_attn_dpas.cl
-index 61ab4a7..44929d3 100644
+index 61ab4a79f..44929d33f 100644
 --- a/ggml/src/ggml-opencl/kernels/flash_attn_dpas.cl
 +++ b/ggml/src/ggml-opencl/kernels/flash_attn_dpas.cl
 @@ -125,11 +125,26 @@ static inline half8 load8(const int t, const global char * row, const int c8) {
@@ -218,10 +214,10 @@ index 61ab4a7..44929d3 100644
  }
  #endif
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 3168fec..724cf8f 100644
+index 4f2fc60e6..84f8dbcbf 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -12987,6 +12987,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -16570,6 +16570,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      }
      test_cases.emplace_back(new test_flash_attn_ext_paged(256, 4, 6, 8192, 6, GGML_TYPE_F16, GGML_TYPE_F16, 2, 16));
      test_cases.emplace_back(new test_flash_attn_ext_paged(256, 4, 6, 8192, 6, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 0, 32));

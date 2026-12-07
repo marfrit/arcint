@@ -1,11 +1,13 @@
+0223c: diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 1d76aa2a3..b741e0de3 100644
+index dda07fd0b..d929a1035 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -10069,12 +10069,16 @@ struct test_flash_attn_ext : public test_case {
-         if (port == 1 && type_K == GGML_TYPE_Q8_0) {
-             return 1e-5;
-         }
+@@ -12034,12 +12034,16 @@ struct test_flash_attn_ext : public test_case {
+     }
+ 
+     double max_nmse_err() override {
 -        // 0223: the split cases, f16 as well, at 1e-5 (stated before their card run; the q8_0 port cases ran
 -        // at 1.9e-6 .. 2.2e-6 on the card, the CPU twins agree to 1.5e-6). 5e-4 would hide the red it needs:
 -        // a lost seam block moves these cases' f16 answer by NMSE 1.8e-4 .. 3.5e-4 only (a numpy model of the
@@ -24,7 +26,7 @@ index 1d76aa2a3..b741e0de3 100644
          }
          return 5e-4;
      }
-@@ -16471,7 +16475,9 @@ static bool test_fa_port_twins(ggml_backend_t backend) {
+@@ -20486,7 +20490,9 @@ static bool test_fa_port_twins(ggml_backend_t backend) {
  // case. The kernel's RED=13 skips the first 32-key block of every split >= 1; here those cells are taken as
  // empty (the same keys missing) and the CPU's answer is compared with the case's own, at the split the
  // rule gives on the B60 (200) and the B70 (320). The red is visible only if that NMSE is above the case's
@@ -35,7 +37,7 @@ index 1d76aa2a3..b741e0de3 100644
  static bool test_fa_port_seam(ggml_backend_t backend) {
      auto run = [&](test_flash_attn_ext & tc, std::vector<float> & out) {
          ggml_init_params params = { ggml_tensor_overhead()*64 + ggml_graph_overhead(), NULL, true };
-@@ -16508,10 +16514,10 @@ static bool test_fa_port_seam(ggml_backend_t backend) {
+@@ -20523,10 +20529,10 @@ static bool test_fa_port_seam(ggml_backend_t backend) {
              double num = 0.0, den = 0.0;
              for (size_t e = 0; e < ref.size(); ++e) { const double d = (double) out[e] - ref[e]; num += d*d; den += (double) ref[e]*ref[e]; }
              const double nmse = den > 0.0 ? num/den : 0.0, bound = base.max_nmse_err();

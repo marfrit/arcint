@@ -1,8 +1,10 @@
 0208b: test cases on 0208 for the routing replay's card check: a balanced routing (routed=2) at 128 and 512 tokens and nine served launches replayed (routed=3, row B of the fixture 400a7dd1), down and gate/up each; one P5 ROUTE line a case with the tile statistics of its ids; two correctness cases. Test-only.
 
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 26761838d..77b5a45ea 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -6320,6 +6320,84 @@
+@@ -7824,6 +7824,84 @@ struct test_mul_mat_id_routed : public test_mul_mat_id {
      void reinit_perf_iter(ggml_context * ctx) override { GGML_UNUSED(ctx); }
  };
  
@@ -87,7 +89,7 @@
  // FP4 W4A8 path on the MoE path (GGML_PREC_Q8 on src1 disallows 4-bit activations)
  struct test_mul_mat_id_w4a8 : public test_mul_mat_id {
      test_mul_mat_id_w4a8(ggml_type type_a = GGML_TYPE_NVFP4, ggml_type type_b = GGML_TYPE_F32,
-@@ -12943,6 +13021,9 @@
+@@ -16642,6 +16720,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      // column a token.
      test_cases.emplace_back(new test_mul_mat_id_routed(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 128, 8, false, 2304, 512, 1152));
      test_cases.emplace_back(new test_mul_mat_id_routed(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 128, 8, true,  2304, 512, 2304));
@@ -97,7 +99,7 @@
  
      // 0168's Q8_0 prompt arm refuses rows that are not a multiple of 16 and more
      // than 512 experts; these two take its fallback, so that text is run too.
-@@ -14657,6 +14738,16 @@
+@@ -19132,6 +19213,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
          test_cases.emplace_back(new test_mul_mat_id_routed(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 128, 8, false, 2304, bs, 1152));
          test_cases.emplace_back(new test_mul_mat_id_routed(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 128, 8, true,  2304, bs, 2304));
      }

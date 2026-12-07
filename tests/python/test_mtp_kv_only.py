@@ -87,23 +87,23 @@ class MtpKvOnly(unittest.TestCase):
             full = self._full(t)
             self.assertRegex(full, r"build_qkv\(layer, cur,[^;]*\n\s*il, false\);", f)
             for line in (
-                "ggml_tensor * Kcur = build_lora_mm(layer.wk, cur, layer.wk_s);",
-                "ggml_tensor * Vcur = build_lora_mm(layer.wv, cur, layer.wv_s);",
+                "ggml_tensor * Kcur = build_lora_mm(layer.wk, cur);",
+                "ggml_tensor * Vcur = build_lora_mm(layer.wv, cur);",
                 "Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);",
                 "Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);",
                 "Kcur = build_norm(Kcur, layer.attn_k_norm, nullptr, LLM_NORM_RMS, il);",
-                "ggml_rope_multi(ctx0, Kcur, inp_pos, nullptr,",
+                "Kcur = build_rope(Kcur, inp_pos, il);",
             ):
                 self.assertIn(line, b, f + ": the branch must build " + line)
             # the norm and rope the full graph runs after build_qkv
             self.assertIn("Kcur = build_norm(Kcur, layer.attn_k_norm, nullptr, LLM_NORM_RMS, il);", full, f)
-            self.assertIn("ggml_rope_multi(ctx0, Kcur, inp_pos, nullptr,", full, f)
+            self.assertIn("Kcur = build_rope(Kcur, inp_pos, il);", full, f)
 
     def test_store_order_and_rotations(self):
         for f, t in self.texts.items():
             b = self._branch(t)
-            i_krot = b.find("Kcur = llama_mul_mat_hadamard(ctx0, Kcur, inp_attn->self_k_rot);")
-            i_vrot = b.find("Vcur = llama_mul_mat_hadamard(ctx0, Vcur, inp_attn->self_v_rot);")
+            i_krot = b.find("Kcur = llama_mul_mat_hadamard(ctx0, Kcur, inp_attn->self_k_rot[il]);")
+            i_vrot = b.find("Vcur = llama_mul_mat_hadamard(ctx0, Vcur, inp_attn->self_v_rot[il]);")
             i_ev = b.find("ggml_build_forward_expand(gf, Vcur);")
             i_ek = b.find("ggml_build_forward_expand(gf, Kcur);")
             i_ck = b.find("cpy_k(ctx0, Kcur, inp_attn->get_k_idxs(), il)")

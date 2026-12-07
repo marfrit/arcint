@@ -1048,7 +1048,7 @@ std::optional<HttpResult> prepare_from_chat(const Context& ctx, ChatRequest req,
         // render any of it, so the whole pass is skipped and nothing is
         // counted. The llama backend reports that capability explicitly; a
         // backend without the key (the stub) is treated as "may render", so
-        // the pass stays honest instead of guessing.
+        // the pass stays accurate instead of guessing.
         const json caps = ctx.backend->template_caps();
         const bool template_renders_reasoning =
             !caps.contains("supports_preserve_reasoning")

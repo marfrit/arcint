@@ -1,0 +1,238 @@
+0291: diff --git a/ggml/src/ggml-opencl/ggml-opencl-fusions.h b/ggml/src/ggml-opencl/ggml-opencl-fusions.h
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl-fusions.h b/ggml/src/ggml-opencl/ggml-opencl-fusions.h
+index 876b21ea6..d60f74a37 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl-fusions.h
++++ b/ggml/src/ggml-opencl/ggml-opencl-fusions.h
+@@ -1,7 +1,10 @@
+ #pragma once
+ // 0284: the OpenCL backend's declared fusions (the trace's fusion_catalogue) and the state of each in a run, pure
+ // (CPU-testable). The table is the node loop's 19 fusions in loop order, one entry a line; the state reads the
+-// facts the loop's gates read, filled by ggml-opencl.cpp. 0284 stub: an empty table and every state ON.
++// facts the loop's gates read, filled by ggml-opencl.cpp.
++// 0286: the table and the state rule. GGML_OPENCL_DISABLE_FUSION first (off, every fusion); then the fusion's own
++// switch (off); then a kernel, a device family or a build this process lacks (downgraded, the reason in the
++// DOWNGRADE key grammar); else on. Red arms (GGML_FTRACE_RED, never defined by a product build): 18, 19.
+ #include "ggml-ftrace.h"
+ 
+ #include <cstdlib>
+@@ -32,13 +35,126 @@ struct ggml_cl_fusion_verdict {
+     const char * reason;   // NULL for ON and for -1
+ };
+ 
++// the node loop's 19 fusions in loop order, one entry a line: the name its groups carry, its chains, its switch
++static const ggml_cl_fusion_desc ggml_cl_fusion_descs[GGML_CL_FUSION_COUNT] = {
++    { "ngpt", "[[\"RMS_NORM\",\"SCALE\",\"SUB\",\"MUL\",\"ADD\",\"RMS_NORM\",\"SCALE\"]]", "GGML_OPENCL_FUSE_NGPT (default on; 0 turns it off)" },
++    { "scale_act", "[[\"SCALE\",\"SILU\"],[\"SCALE\",\"SIGMOID\",\"SCALE\"],[\"SCALE\",\"SIGMOID\"]]", "GGML_OPENCL_FUSE_SCALE_ACT (default on; 0 turns it off)" },
++    { "cpy_run", "[[{\"op\":\"CPY\",\"repeat\":true}]]", "GGML_OPENCL_FUSE_CPY_RUN (default on; 0 turns it off)" },
++    { "topk_moe", "[[\"SOFT_MAX\",\"ARGSORT\",\"GET_ROWS\",\"SUM_ROWS\",\"CLAMP\",\"DIV\"]]", "GGML_OPENCL_FUSE_TOPK_MOE (default on; 0 turns it off)" },
++    { "topk_moe_sigmoid", "[[\"SIGMOID\",\"ARGSORT\",\"GET_ROWS\",\"SUM_ROWS\",\"CLAMP\",\"DIV\"],[\"SIGMOID\",\"ARGSORT\",\"GET_ROWS\",\"SUM_ROWS\",\"SCALE\",\"DIV\"],[\"SIGMOID\",\"ADD\",\"ARGSORT\",\"GET_ROWS\",\"SUM_ROWS\",\"CLAMP\",\"DIV\"],[\"SIGMOID\",\"ADD\",\"ARGSORT\",\"GET_ROWS\",\"SUM_ROWS\",\"SCALE\",\"DIV\"]]", "GGML_OPENCL_FUSE_TOPK_MOE (default on; 0 turns it off)" },
++    { "norm_mul_add", "[[\"NORM\",\"MUL\",\"ADD\"]]", "GGML_OPENCL_DISABLE_FUSION (set: every fusion off)" },
++    { "group_norm_mul_add", "[[\"GROUP_NORM\",\"MUL\",\"ADD\"]]", "GGML_OPENCL_DISABLE_FUSION (set: every fusion off)" },
++    { "moe_bias_glu", "[[\"MUL_MAT_ID\",\"ADD_ID\",\"MUL_MAT_ID\",\"ADD_ID\",\"SWIGLU_OAI\"]]", "GGML_OPENCL_FUSE_MOE_BIAS_GLU (default on; 0 turns it off)" },
++    { "moe_bias_combine", "[[\"ADD_ID\",\"MUL\",{\"op\":\"ADD\",\"repeat\":true}]]", "GGML_OPENCL_FUSE_MOE_BIAS_COMBINE and GGML_OPENCL_FUSE_MOE_COMBINE (default on; 0 in either turns it off)" },
++    { "moe_combine", "[[\"MUL\",{\"op\":\"ADD\",\"repeat\":true}]]", "GGML_OPENCL_FUSE_MOE_COMBINE (default on; 0 turns it off)" },
++    { "rms_norm_mul_add", "[[\"RMS_NORM\",\"MUL\",\"ADD\"]]", "GGML_OPENCL_FUSE_RMS_ADD (default on; 0 turns it off)" },
++    { "rms_norm_mul_rope", "[[\"RMS_NORM\",\"MUL\",\"ROPE\"]]", "GGML_OPENCL_FUSE_QK_NORM_ROPE (default off; 1 turns it on)" },
++    { "rms_norm_mul", "[[\"RMS_NORM\",\"MUL\"]]", "GGML_OPENCL_DISABLE_FUSION (set: every fusion off)" },
++    { "gdn_cpy", "[[\"GATED_DELTA_NET\",\"CPY\"]]", "GGML_OPENCL_FUSE_0050 bit 1 (default 3: on)" },
++    { "sigmoid_mul", "[[\"SIGMOID\",\"MUL\"]]", "GGML_OPENCL_FUSE_0049 bit 4 (default 7: on)" },
++    { "ssm_conv_add", "[[\"SSM_CONV\",\"ADD\"]]", "GGML_OPENCL_FUSE_CONV_ADD (default off; 1 turns it on)" },
++    { "ssm_conv_silu", "[[\"SSM_CONV\",\"SILU\"]]", "GGML_OPENCL_FUSE_0049 bit 2 (default 7: on)" },
++    { "rms_norm_scale", "[[\"RMS_NORM\",\"SCALE\"]]", "GGML_OPENCL_FUSE_0049 bit 1 (default 7: on)" },
++    { "mul_mat_glu", "[[\"MUL_MAT\",\"MUL_MAT\",\"REGLU\"],[\"MUL_MAT\",\"MUL_MAT\",\"GEGLU\"],[\"MUL_MAT\",\"MUL_MAT\",\"SWIGLU\"],[\"MUL_MAT\",\"MUL_MAT\",\"GEGLU_ERF\"],[\"MUL_MAT\",\"MUL_MAT\",\"GEGLU_QUICK\"],[\"MUL_MAT\",\"MUL_MAT\",\"SWIGLU_CLAMP\"],[\"MUL_MAT\",\"MUL_MAT\",\"SITU\"]]", "GGML_OPENCL_FUSE_MM_GLU (default on; 0 turns it off; Adreno builds only)" },
++};
++
+ static inline const ggml_cl_fusion_desc * ggml_cl_fusion_table(void) {
+-    static const ggml_cl_fusion_desc table[GGML_CL_FUSION_COUNT] = {};   // 0284 stub
+-    return table;
++    return ggml_cl_fusion_descs;
+ }
+ 
+ static inline ggml_cl_fusion_verdict ggml_cl_fusion_state(int id, const ggml_cl_fusion_facts * f) {
+-    (void) id;
+-    (void) f;
+-    return { GGML_FTRACE_FUSION_ON, nullptr };   // 0284 stub
++    if (id < 0 || id >= GGML_CL_FUSION_COUNT || f == nullptr) {
++        return { -1, nullptr };
++    }
++
++#if !(defined(GGML_FTRACE_RED) && GGML_FTRACE_RED == 18)
++    if (f->disable_fusion) {
++        return { GGML_FTRACE_FUSION_OFF, "GGML_OPENCL_DISABLE_FUSION is set" };
++    }
++#endif
++
++    // the matchers read these two texts with atoi: set and 0 is off; unset or any other value is on
++    const bool scale_act_off = f->env_scale_act != nullptr && std::atoi(f->env_scale_act) == 0;
++    const bool topk_moe_off  = f->env_topk_moe  != nullptr && std::atoi(f->env_topk_moe)  == 0;
++
++    const char * off  = nullptr;   // the fusion's own switch says no
++    const char * down = nullptr;   // asked for, and this process cannot make it
++
++    switch (id) {
++        case 0:   // ngpt: the kernel before the device family, as its gate reads them
++            off  = f->fuse_ngpt ? nullptr : "switched off by GGML_OPENCL_FUSE_NGPT";
++            down = !f->k_ngpt_slerp ? "path=fallback reason=not-built what=ngpt_slerp" :
++                   !f->family_ok    ? "path=fallback reason=device what=ngpt" : nullptr;
++            break;
++        case 1:   // scale_act
++            off  = scale_act_off ? "switched off by GGML_OPENCL_FUSE_SCALE_ACT" : nullptr;
++            down = f->k_scale_act ? nullptr : "path=fallback reason=not-built what=scale_act";
++            break;
++        case 2:   // cpy_run
++            off  = f->fuse_cpy_run ? nullptr : "switched off by GGML_OPENCL_FUSE_CPY_RUN";
++            down = f->k_cpy_run ? nullptr : "path=fallback reason=not-built what=cpy_run";
++            break;
++        case 3:   // topk_moe
++            off  = topk_moe_off ? "switched off by GGML_OPENCL_FUSE_TOPK_MOE" : nullptr;
++            down = f->k_topk_moe ? nullptr : "path=fallback reason=not-built what=topk_moe";
++            break;
++        case 4:   // topk_moe_sigmoid
++            off  = topk_moe_off ? "switched off by GGML_OPENCL_FUSE_TOPK_MOE" : nullptr;
++            down = f->k_topk_moe_sigmoid ? nullptr : "path=fallback reason=not-built what=topk_moe_sigmoid";
++            break;
++        case 7:   // moe_bias_glu
++            off  = f->fuse_moe_bias_glu ? nullptr : "switched off by GGML_OPENCL_FUSE_MOE_BIAS_GLU";
++            break;
++        case 8:   // moe_bias_combine: its own switch before moe_combine's
++            off  = !f->fuse_moe_bias_combine ? "switched off by GGML_OPENCL_FUSE_MOE_BIAS_COMBINE" :
++                   !f->fuse_moe_combine      ? "switched off by GGML_OPENCL_FUSE_MOE_COMBINE" : nullptr;
++            break;
++        case 9:   // moe_combine
++            off  = f->fuse_moe_combine ? nullptr : "switched off by GGML_OPENCL_FUSE_MOE_COMBINE";
++            break;
++        case 10:  // rms_norm_mul_add
++            off  = f->fuse_rms_add ? nullptr : "switched off by GGML_OPENCL_FUSE_RMS_ADD";
++            break;
++        case 11:  // rms_norm_mul_rope
++            off  = f->fuse_qk_norm_rope ? nullptr : "opt-in: GGML_OPENCL_FUSE_QK_NORM_ROPE=1 turns it on";
++            down = f->k_rms_norm_mul_rope ? nullptr : "path=fallback reason=not-built what=rms_norm_mul_rope";
++            break;
++        case 13:  // gdn_cpy
++            off  = (f->fuse_0050 & 1) ? nullptr : "GGML_OPENCL_FUSE_0050 bit 1 clear";
++            break;
++        case 14:  // sigmoid_mul
++            off  = (f->fuse_0049 & 4) ? nullptr : "GGML_OPENCL_FUSE_0049 bit 4 clear";
++            down = f->k_sigmoid_mul ? nullptr : "path=fallback reason=not-built what=sigmoid_mul";
++            break;
++        case 15:  // ssm_conv_add: patch 0262's own key for its kernels not built
++            off  = f->fuse_conv_add ? nullptr : "opt-in: GGML_OPENCL_FUSE_CONV_ADD=1 turns it on";
++            down = f->k_ssm_conv_add ? nullptr : "op=SSM_CONV_ADD path=chain reason=not-built";
++            break;
++        case 16:  // ssm_conv_silu
++            off  = (f->fuse_0049 & 2) ? nullptr : "GGML_OPENCL_FUSE_0049 bit 2 clear";
++            break;
++        case 17:  // rms_norm_scale
++            off  = (f->fuse_0049 & 1) ? nullptr : "GGML_OPENCL_FUSE_0049 bit 1 clear";
++            break;
++        case 18:  // mul_mat_glu: its kernels exist in Adreno builds only
++            off  = f->fuse_mm_glu ? nullptr : "switched off by GGML_OPENCL_FUSE_MM_GLU";
++            down = f->adreno_build ? nullptr : "path=fallback reason=not-built what=mul_mat_glu";
++            break;
++        default:  // 5 norm_mul_add, 6 group_norm_mul_add, 12 rms_norm_mul: only GGML_OPENCL_DISABLE_FUSION
++            break;
++    }
++
++#if defined(GGML_FTRACE_RED) && GGML_FTRACE_RED == 19
++    if (down != nullptr) {   // arm 19: a downgrade read before the switch
++        return { GGML_FTRACE_FUSION_DOWNGRADED, down };
++    }
++#endif
++    if (off != nullptr) {
++        return { GGML_FTRACE_FUSION_OFF, off };
++    }
++    if (down != nullptr) {
++        return { GGML_FTRACE_FUSION_DOWNGRADED, down };
++    }
++
++    return { GGML_FTRACE_FUSION_ON, nullptr };
+ }
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 688812c68..d85a977ea 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -20,6 +20,7 @@
+ #include "ggml-opencl-gdn-shape.h"   // 0228: the Intel GDN kernel's shape check, pure (CPU-testable)
+ #include "ggml-opencl-soa-route.h"   // 0230: the split conversion's write route, pure (CPU-testable)
+ #include "ggml-opencl-conv-add.h"   // 0262: the conv + residual add fusion's match and refusal, pure (CPU-testable)
++#include "ggml-opencl-fusions.h"   // 0286: the trace's fusion catalogue and each fusion's state in a run, pure (CPU-testable)
+ #include <cstdarg>
+ #include <cstdio>
+ #include "ggml-backend-impl.h"
+@@ -16791,6 +16792,67 @@ static void ggml_cl_fewq_prepass(ggml_backend_opencl_context * ctx, const ggml_c
+ static bool ggml_cl_fa_paged_verify_on();   // 0129z: the verify-only arm's totals
+ static int ggml_cl_fa_paged_verify_mode();   // 0130d: the graph start and the summary ask for =3
+ static bool ggml_cl_fa_paged_timeline();    // 0130p: the roll-up and the summary ask for its counters
++// 0286: the facts the node loop's fusion gates read, taken from the same fields and environment texts. The
++// fields are final at the first graph: the trace's init runs before the backend reads its fusion switches.
++static ggml_cl_fusion_facts ggml_cl_fusion_facts_of(const ggml_backend_opencl_context * backend_ctx) {
++    ggml_cl_fusion_facts f = {};
++
++    f.disable_fusion        = backend_ctx->disable_fusion;
++#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
++    f.adreno_build          = true;
++#else
++    f.adreno_build          = false;
++#endif
++    f.family_ok             = backend_ctx->gpu_family == INTEL || backend_ctx->gpu_family == ADRENO;
++    f.fuse_ngpt             = backend_ctx->fuse_ngpt;
++    f.fuse_cpy_run          = backend_ctx->fuse_cpy_run;
++    f.fuse_moe_bias_glu     = backend_ctx->fuse_moe_bias_glu != 0;
++    f.fuse_moe_bias_combine = backend_ctx->fuse_moe_bias_combine != 0;
++    f.fuse_moe_combine      = backend_ctx->fuse_moe_combine != 0;
++    f.fuse_rms_add          = backend_ctx->fuse_rms_add;
++    f.fuse_qk_norm_rope     = backend_ctx->fuse_qk_norm_rope;
++    f.fuse_conv_add         = backend_ctx->fuse_conv_add;
++    f.fuse_mm_glu           = backend_ctx->fuse_mm_glu;
++    f.fuse_0049             = backend_ctx->fuse_0049;
++    f.fuse_0050             = backend_ctx->fuse_0050;
++    f.env_scale_act         = getenv("GGML_OPENCL_FUSE_SCALE_ACT");
++    f.env_topk_moe          = getenv("GGML_OPENCL_FUSE_TOPK_MOE");
++    f.k_ngpt_slerp          = backend_ctx->kernel_ngpt_slerp != nullptr;
++    f.k_scale_act           = backend_ctx->kernel_scale_act != nullptr;
++    f.k_cpy_run             = backend_ctx->kernel_cpy_f32_f32_run != nullptr;
++    f.k_topk_moe            = backend_ctx->kernel_topk_moe[4] != nullptr;
++    f.k_topk_moe_sigmoid    = backend_ctx->kernel_topk_moe_sigmoid[4] != nullptr;
++    f.k_rms_norm_mul_rope   = backend_ctx->kernel_rms_norm_mul_rope_multi != nullptr;
++    f.k_sigmoid_mul         = backend_ctx->kernel_sigmoid_mul_f32 != nullptr;
++    f.k_ssm_conv_add        = backend_ctx->kernel_ssm_conv_add_f32_f32 != nullptr &&
++                              backend_ctx->kernel_ssm_conv_add_f32_f32_4 != nullptr;
++
++    return f;
++}
++
++// 0286: the trace's fusion catalogue, declared once a process at the traced context's first graph: every fusion
++// of the node loop with its state in this run. The writer puts them into the header of the first recorded graph.
++static void ggml_cl_ftrace_declare_fusions(ggml_backend_opencl_context * ctx) {
++    static bool declared = false;
++    if (declared) {
++        return;
++    }
++    declared = true;
++
++    load_cl_kernels(ctx);   // the kernel facts are the built kernels; a no-op once they are loaded
++
++    const ggml_cl_fusion_facts  facts = ggml_cl_fusion_facts_of(ctx);
++    const ggml_cl_fusion_desc * table = ggml_cl_fusion_table();
++
++    for (int id = 0; id < GGML_CL_FUSION_COUNT; id++) {
++        const ggml_cl_fusion_verdict v = ggml_cl_fusion_state(id, &facts);
++        const struct ggml_ftrace_fusion fusion = {
++            table[id].name, table[id].chains, (enum ggml_ftrace_fusion_state) v.state, v.reason, table[id].sw,
++        };
++        ggml_ftrace_add_fusion(&fusion);
++    }
++}
++
+ // 0278: the graph bracket. The node loop is the only place that knows which node a command belongs
+ // to, so it opens the record, names every node it reaches, says which ones it did not compute and
+ // which ones one launch covers together, and closes the record with the device's own times.
+@@ -16804,6 +16866,7 @@ static void ggml_cl_ftrace_graph_begin (ggml_backend_opencl_context * ctx, const
+         g_cl_ftrace_recording = false;
+         return;
+     }
++    ggml_cl_ftrace_declare_fusions(ctx);   // 0286: once a process, before the first header is written
+     const bool rec = ggml_ftrace_graph_begin();
+     g_cl_ftrace_recording = rec;
+     if (!rec) {

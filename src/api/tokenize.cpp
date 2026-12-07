@@ -25,7 +25,7 @@ using json = nlohmann::json;
 // on its own, otherwise the array of its byte values. A byte-level
 // detokenizer hands out half a multi-byte character routinely, and a JSON
 // string cannot carry those bytes (nlohmann's dump would throw or replace
-// them), so the bytes are the honest representation.
+// them), so the bytes are the faithful representation.
 json piece_json(const std::string& piece) {
     if (utf8::is_valid(piece)) return piece;
     json bytes = json::array();

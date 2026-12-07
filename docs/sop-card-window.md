@@ -105,6 +105,6 @@ line containing its own pattern killed the connection.
 ## 6. When the host does not come back
 
 The local journal dies with the box; the kernel log does not. The netconsole
-listener on the coordinator host holds it (path in `CLAUDE.local.md`). Check
+listener on another host holds it (path in `CLAUDE.local.md`). Check
 it FIRST after a freeze — a `global_oom` burst, a panic, or nothing at all
 are three different diagnoses and only that log separates them.

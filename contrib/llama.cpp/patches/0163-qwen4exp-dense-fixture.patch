@@ -2,7 +2,7 @@
 
 diff --git a/tools/qwen4-dense-fixture-check.sh b/tools/qwen4-dense-fixture-check.sh
 new file mode 100755
-index 0000000..9d8fe75
+index 000000000..9d8fe75d5
 --- /dev/null
 +++ b/tools/qwen4-dense-fixture-check.sh
 @@ -0,0 +1,93 @@
@@ -101,7 +101,7 @@ index 0000000..9d8fe75
 +echo "GREEN: dense qwen4exp fixtures loaded and ran on the CPU, PPL $ppl_mixed (mixed) / $ppl_noqsa (no QSA) / $ppl_mtp (MTP trunk)"
 diff --git a/tools/qwen4-dense-fixture-compare.py b/tools/qwen4-dense-fixture-compare.py
 new file mode 100755
-index 0000000..4b48168
+index 000000000..4b48168c3
 --- /dev/null
 +++ b/tools/qwen4-dense-fixture-compare.py
 @@ -0,0 +1,90 @@
@@ -197,7 +197,7 @@ index 0000000..4b48168
 +    raise SystemExit(main())
 diff --git a/tools/qwen4-dense-fixture.py b/tools/qwen4-dense-fixture.py
 new file mode 100755
-index 0000000..7755679
+index 000000000..77556791d
 --- /dev/null
 +++ b/tools/qwen4-dense-fixture.py
 @@ -0,0 +1,561 @@
@@ -764,7 +764,7 @@ index 0000000..7755679
 +    raise SystemExit(main())
 diff --git a/tools/qwen4-v-reorder-check.py b/tools/qwen4-v-reorder-check.py
 new file mode 100755
-index 0000000..3212d6a
+index 000000000..3212d6a0c
 --- /dev/null
 +++ b/tools/qwen4-v-reorder-check.py
 @@ -0,0 +1,103 @@

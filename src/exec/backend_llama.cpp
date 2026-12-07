@@ -5,6 +5,7 @@
 // llama.cpp keeps the weights, the tokenizer, the attention KV and the
 // recurrent (gated delta-net) state, one sequence per lane.
 #include "exec/backend.h"
+#include "exec/ftrace_phase.h"
 #include "exec/tokenize-once.h"
 #include "core/renderer_material.h"
 #include "exec/mtp_capture.h"   // the MTP head-fit capture (off by default, ARCINT_MTP_CAPTURE)
@@ -14,6 +15,7 @@
 #include "core/admission.h"
 #include "core/spill_guard.h"
 #include "core/dory.h"
+#include "core/prefix_reuse.h"
 #include "core/swa_window.h"
 #include "exec/kv_prefix.h"
 #include "core/markers.h"
@@ -697,6 +699,8 @@ public:
         const DoryOptions dory_opt{ cfg.llama_dory_loops, cfg.llama_dory_kv, cfg.llama_dory_max_loops };
         {
             const std::string arch_pre = gguf_architecture(cfg.gguf_path);
+            if (const std::string no = inkling2_refusal(arch_pre); !no.empty())
+                throw std::runtime_error(no);
             if (const std::string no = dory_option_refusal(arch_pre, cfg.llama_mtp > 0 || !cfg.llama_mtp_gguf.empty(),
                                                            cfg.llama_dflash_on(), cfg.llama_layer_split > 0, dory_opt,
                                                            cfg.tts || !cfg.mmproj_path.empty());
@@ -743,13 +747,20 @@ public:
         }
         if (model_ == nullptr)
             throw std::runtime_error(log::format("llama.cpp could not load %s", cfg.gguf_path.c_str()));
-        // --llama-swa-window: the model's window (0: none, the flag changes nothing)
-        swa_window_ = cfg.llama_swa_window;
+        // --llama-swa-window, three-state: a flag decides; with neither flag the model's own default does
+        // (core/swa_window.h: on for Inkling 2 Mini, off for every other architecture)
+        char swa_arch[64] = {};
+        llama_model_meta_val_str(model_, "general.architecture", swa_arch, sizeof(swa_arch));
+        swa_window_ = swa_window_effective(cfg.llama_swa_window_state, swa_arch);
         n_swa_      = llama_model_n_swa(model_);
-        if (swa_window_ && n_swa_ > 0)
-            log::info("load", "--llama-swa-window: the sliding-window layers keep %d cells + a ubatch", n_swa_);
-        else if (swa_window_)
+        if (swa_window_ && n_swa_ > 0) {
+            if (cfg.llama_swa_window_state < 0)
+                log::info("load", "--llama-swa-window: the sliding-window layers keep %d cells + a ubatch (the Inkling default; --no-llama-swa-window turns it off)", n_swa_);
+            else
+                log::info("load", "--llama-swa-window: the sliding-window layers keep %d cells + a ubatch (set by --llama-swa-window)", n_swa_);
+        } else if (swa_window_ && cfg.llama_swa_window_state > 0) {
             log::warn("load", "--llama-swa-window: this model has no sliding-window layers, the flag changes nothing");
+        }
 #ifdef ARCINT_LLAMA_EXPERT_CACHE
         if (ec_on) {
             llama_expert_cache_info ec{};
@@ -894,7 +905,7 @@ public:
             // the same prompt in another ubatch split). A checkpoint resume puts
             // the continuation on other boundaries, so the window cache cannot be
             // held to the probe's equivalence there: refused, per_loop serves.
-            if (cfg.llama_swa_window && ds.kv_mode == "last_loop")
+            if (swa_window_dory_refused(cfg.llama_swa_window_state, ds.kv_mode == "last_loop"))
                 throw std::runtime_error("--llama-swa-window with a last_loop Dory KV: that mode's prefill is chunk-boundary "
                                          "dependent by design, so a checkpoint resume cannot be held to the same logits; "
                                          "serve --llama-dory-kv per_loop or start without --llama-swa-window");
@@ -986,7 +997,7 @@ public:
         }
         n_batch_    = cfg.prefill_chunk > 0 ? cfg.prefill_chunk : 2048;
 #ifndef ARCINT_LLAMA_SWA_WINDOW
-        if (cfg.llama_swa_window)
+        if (swa_window_)
             throw std::runtime_error("--llama-swa-window: this build's llama.cpp lacks contrib/llama.cpp patch 0153 "
                                      "(llama_memory_attn_seq_pos_min)");
 #endif
@@ -1008,9 +1019,10 @@ public:
         cp.type_k          = kv_type(cfg.llama_kv_k);
         cp.type_v          = kv_type(cfg.llama_kv_v);
         // --llama-swa-window: the library default (true) gives the SWA layers the
-        // whole context, so a prefix trim is exact; false sizes them to
-        // n_swa + n_ubatch, and the saves below carry that window in a checkpoint
-        cp.swa_full        = !cfg.llama_swa_window;
+        // whole context, so a prefix trim is exact; false - the flag, or the model's
+        // default - sizes them to n_swa + n_ubatch, and the saves below carry that window
+        // in a checkpoint
+        cp.swa_full        = !swa_window_;
         // CPU threads: the CPU-side experts' decode is memory-bound, and the
         // physical cores beat the SMT threads (measured-here, Flash-Next on a
         // 8-core/16-thread host: 11.4 t/s at 8 threads, 9.0 at 16)
@@ -1345,7 +1357,7 @@ public:
         // dialect_from_template): the admission table is the fallback for a model
         // it does not name yet, the served template wins where it is Inkling's.
         dialect_ = dialect_from_template(template_src_, dialect_);
-        // W6 follow-up 2: the pre-flight, so /props is honest from the first
+        // W6 follow-up 2: the pre-flight, so /props is accurate from the first
         // second, not only after the first GET. The canonical hash and the
         // served body's dump admit valid UTF-8 only; a vocabulary or template
         // whose text is not will never build the material. One pass over the
@@ -2134,13 +2146,19 @@ public:
                 const bool swa_ok = !(swa_window_ && n_swa_ > 0) ||
                                     swa_window_trim_complete(n_swa_, llama_memory_attn_seq_pos_min(mem, seq), common);
                 if (!swa_ok || !llama_memory_seq_rm(mem, seq, static_cast<llama_pos>(common), -1)) {
-                    const Checkpoint* c = in.cache_prompt ? restore_ckpt_locked(seq, common) : nullptr;
+                    const size_t       prefix = common;
+                    PrefixCheckpoint   ck     = PrefixCheckpoint::none;
+                    const Checkpoint*  c      = in.cache_prompt ? restore_ckpt_locked(seq, common) : nullptr;
                     if (c != nullptr && llama_memory_seq_rm(mem, seq, static_cast<llama_pos>(c->n_tokens), -1)) {
                         common = c->n_tokens;
+                        ck     = PrefixCheckpoint::restored;
                     } else {
+                        if (c != nullptr) ck = PrefixCheckpoint::cut_refused;
                         llama_memory_seq_rm(mem, seq, -1, -1);
                         common = 0;
                     }
+                    log::warn("slot", "%s", prefix_reuse_refused_line(seq, have.size(), prefix, swa_ok, false, ck,
+                                                                      common, prompt.size(), common).c_str());
                 }
             }
             drop_ckpts_after_locked(seq, common);
@@ -2165,6 +2183,7 @@ public:
                 stats.prefill_seconds = seconds_since(t_prefill);
                 return FinishReason::Abort;
             }
+            const FtracePhase ftp(GGML_FTRACE_PHASE_DECODE);
             if (!decode_locked(seq, &prompt.back(), 1, n_pre, true))
                 throw std::runtime_error("llama_decode failed during prefill");
             have.push_back(prompt.back());
@@ -2197,11 +2216,8 @@ public:
                 break;
             }
             if (is_stop_token(next)) break;
-            if (in.sampler.max_tokens >= 0 && stats.completion_tokens >= in.sampler.max_tokens) {
-                reason = FinishReason::Length;
-                break;
-            }
-            if (static_cast<int>(have.size()) + 1 >= cap) {
+            // max_tokens and the lane's context (exec/spec_depth.h)
+            if (!plain_may_emit(cap, have.size(), in.sampler.max_tokens, stats.completion_tokens)) {
                 reason = FinishReason::Length;
                 break;
             }
@@ -2218,6 +2234,7 @@ public:
             const auto t_fwd = clock_type::now();
             {
                 std::lock_guard<std::mutex> lk(mu_);
+                const FtracePhase ftp(GGML_FTRACE_PHASE_DECODE);
                 if (!decode_locked(seq, &next, 1, have.size(), true))
                     throw std::runtime_error("llama_decode failed during decode");
                 have.push_back(next);
@@ -2392,6 +2409,7 @@ public:
             const auto t_fwd = clock_type::now();
             {
                 std::lock_guard<std::mutex> lk(mu_);
+                const FtracePhase ftp(GGML_FTRACE_PHASE_DECODE);
                 if (!decode_locked(seq, &next, 1, have.size(), true))
                     throw std::runtime_error("llama_decode failed during decode");
                 copy_logits_locked(logits);
@@ -2479,7 +2497,16 @@ public:
         }
 
         std::unique_ptr<mtmd_helper::gen_audio>& pipe = tts_gen_[static_cast<size_t>(seq)];
-        if (!pipe) pipe = std::make_unique<mtmd_helper::gen_audio>(ctx_, mctx_);
+        if (!pipe) {
+            // as tools/server/server-context.cpp (slot.tts.ctx.init, then the validity check)
+            pipe = std::make_unique<mtmd_helper::gen_audio>();
+            pipe->init(ctx_, mctx_);
+            if (!pipe->valid()) {
+                pipe.reset();
+                error = "the context cannot run the audio generation of this model";
+                return false;
+            }
+        }
 
         Sampler sampler(in.sampler, sseed);
         mtmd_helper_gen_audio_inp inp{};
@@ -2743,12 +2770,22 @@ private:
                 const bool swa_ok = !(swa_window_ && n_swa_ > 0) ||
                                     swa_window_trim_complete(n_swa_, llama_memory_attn_seq_pos_min(llama_get_memory(ctx_), seq), common);
                 const Checkpoint* c = nullptr;
+                const size_t      prefix = common;
+                bool              target_refused = false;
                 if (!swa_ok || !llama_memory_seq_rm(llama_get_memory(ctx_), seq, static_cast<llama_pos>(common), -1)) {
+                    target_refused = true;
                     c      = in.cache_prompt ? restore_ckpt_locked(seq, common) : nullptr;
                     common = c != nullptr ? c->n_tokens : 0;
                 }
-                if (!spec_->seq_rm(seq, common)) common = 0;
+                const bool spec_refused = !spec_->seq_rm(seq, common);
+                if (spec_refused) common = 0;
                 else if (c != nullptr) spec_->set_carried_state(seq, common, c->dft_state);
+                if (target_refused || spec_refused) {
+                    const PrefixCheckpoint ck = spec_refused || c == nullptr ? PrefixCheckpoint::none
+                                                                               : PrefixCheckpoint::restored;
+                    log::warn("slot", "%s", prefix_reuse_refused_line(seq, have.size(), prefix, swa_ok, spec_refused && !target_refused,
+                                                                      ck, common, n_pre + 1, common).c_str());
+                }
             }
             drop_ckpts_after_locked(seq, common);
             have.resize(common);
@@ -2803,16 +2840,17 @@ private:
                 reason            = FinishReason::Abort;
                 break;
             }
-            if (static_cast<int>(have.size()) + 1 >= cap) {
+            // the round's head (exec/spec_depth.h): Length at the lane's
+            // context, else the tokens that may still be emitted, the plain
+            // loop's max_tokens and context checks; the verify of 1 + n_max
+            // then ends below the lane's cap, so a lane's cells never reach
+            // into the other lanes' share of the pool
+            const SpecRoundHead head = spec_round_head(cap, have.size(), in.sampler.max_tokens, stats.completion_tokens);
+            if (head.length) {
                 reason = FinishReason::Length;
                 break;
             }
-            // tokens that may still be emitted: the plain loop's max_tokens
-            // and context checks (it emits a token while have + 1 < cap); the
-            // verify of 1 + n_max then ends below the lane's cap, so a lane's
-            // cells never reach into the other lanes' share of the pool
-            int budget = cap - static_cast<int>(have.size()) - 2;
-            if (in.sampler.max_tokens >= 0) budget = std::min(budget, in.sampler.max_tokens - stats.completion_tokens);
+            const int budget = head.budget;
             // the round's own bookkeeping: its start, the depth it starts at, and
             // the start-to-start time the trace records (the doc's open question)
             const size_t pos0 = have.size();
@@ -2903,9 +2941,7 @@ private:
             if (log::enabled(log::Level::Debug))
                 log::debug("spec", "lane %d: verify at %zu: accepted %d/%zu, emitted %d", seq, have.size(), w.accepted,
                            draft.size(), w.emitted);
-            have.push_back(id_last);
-            have.insert(have.end(), draft.begin(), draft.begin() + w.accepted);
-            id_last = w.last;
+            spec_round_commit(have, id_last, draft, w);   // exec/verify_walk.h
             const auto t_r = clock_type::now();
             {
                 std::lock_guard<std::mutex> lk(mu_);
@@ -3057,6 +3093,7 @@ private:
             if (stop_requested(in) || (in.peer_alive && !in.peer_alive())) return false;
             size_t e = at;
             if (step(at, list.empty(), newest(), e)) save_ckpt_locked(seq, at);
+            const FtracePhase ftp(GGML_FTRACE_PHASE_PREFILL);
             if (!decode(prompt.data() + at, e - at, at))
                 throw std::runtime_error("llama_decode failed during prefill");
             have.insert(have.end(), prompt.begin() + static_cast<long>(at), prompt.begin() + static_cast<long>(e));
@@ -3414,7 +3451,10 @@ private:
                 for (StepReq* q : reqs)
                     if (q->n_max > 0) dparts.push_back(DraftPart{ q->seq, q->id_last, q->pos, q->n_max, q->draft, q->probs });
                     else q->draft->clear();
-                if (!dparts.empty()) spec_->draft_multi(dparts.data(), dparts.size());
+                {
+                    const FtracePhase ftp(dflash_ ? GGML_FTRACE_PHASE_OTHER : GGML_FTRACE_PHASE_MTP);
+                    if (!dparts.empty()) spec_->draft_multi(dparts.data(), dparts.size());
+                }
                 t_p = seconds_since(t0);
                 const auto            t1 = clock_type::now();
                 std::vector<SpecPart> parts;
@@ -3424,6 +3464,8 @@ private:
                     q->batch->insert(q->batch->end(), q->draft->begin(), q->draft->end());
                     parts.push_back(SpecPart{ q->seq, q->batch->data(), q->batch->size(), q->pos, true });
                 }
+                // the rows below are read at the earlier parts' n summed: every part asks for all of its rows
+                spec_require_all_logits(parts.data(), parts.size());
                 // the rows of `idx` parts of `reqs`, decoded from batch offset 0
                 auto copy_rows = [&](const std::vector<StepReq*>& qs) {
                     size_t off = 0;
@@ -3439,6 +3481,7 @@ private:
                     }
                     return 0;
                 };
+                const FtracePhase ftp(dspark_ ? GGML_FTRACE_PHASE_DSPARK_VERIFY : GGML_FTRACE_PHASE_DECODE);
                 rc = spec_->decode_multi(parts.data(), parts.size());
                 if (rc == 0) rc = copy_rows(reqs);
                 for (StepReq* q : reqs) q->rc = rc;
@@ -3450,6 +3493,7 @@ private:
                     // the sequence ("inconsistent sequence positions", measured with an
                     // injected failure), that lane errors and generate_spec clears it
                     for (size_t k = 0; k < reqs.size(); ++k) {
+                        const FtracePhase ftp_k(dspark_ ? GGML_FTRACE_PHASE_DSPARK_VERIFY : GGML_FTRACE_PHASE_DECODE);
                         reqs[k]->rc = spec_->decode_multi(&parts[k], 1);
                         if (reqs[k]->rc == 0) reqs[k]->rc = copy_rows({ reqs[k] });
                     }
@@ -3526,18 +3570,21 @@ private:
             }
         }
 #endif
-        llama_batch b = llama_batch_init(static_cast<int32_t>(n), 0, 1);
+        llama_batch_ext* b = llama_batch_ext_init(ctx_);
         for (size_t i = 0; i < n; ++i) {
-            b.token[i]     = toks[i];
-            b.pos[i]       = static_cast<llama_pos>(pos + i);
-            b.n_seq_id[i]  = 1;
-            b.seq_id[i][0] = seq;
-            b.logits[i]    = want_last && i + 1 == n;
+            const int32_t idx = llama_batch_ext_add_token(b, seq, toks[i]);
+            if (idx < 0) {
+                log::error("llama", "llama_batch_ext_add_token returned %d", idx);
+                llama_batch_ext_free(b);
+                return false;
+            }
+            const llama_pos p = static_cast<llama_pos>(pos + i);
+            llama_batch_ext_set_pos(b, idx, &p);
+            llama_batch_ext_set_output_logits(b, idx, want_last && i + 1 == n);
         }
-        b.n_tokens  = static_cast<int32_t>(n);
-        const int r = llama_decode(ctx_, b);
-        llama_batch_free(b);
-        if (r != 0) log::error("llama", "llama_decode returned %d", r);
+        const int r = llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, b);
+        llama_batch_ext_free(b);
+        if (r != 0) log::error("llama", "llama_process returned %d", r);
         return r == 0;
     }
 
@@ -3569,13 +3616,22 @@ private:
 #ifdef ARCINT_LLAMA_SLOT_LOAN
         const size_t left = to > from ? to - from : 0;
         slot_loan::Scope loan(loan_rule_, loan_chunk_,
+#if defined(ARCINT_SLOT_LOAN_RED) && ARCINT_SLOT_LOAN_RED == 1
+                              [this](uint32_t chunk) -> bool {
+                                  // the red case (a card row): the loan goes out, then begin throws before it reports
+                                  (void) llama_context_slot_loan_begin(ctx_, chunk);
+                                  throw std::runtime_error("the red case: the slot loan's begin threw");
+                              },
+#else
                               [this](uint32_t chunk) { return llama_context_slot_loan_begin(ctx_, chunk); },
+#endif
                               [this]() { return llama_context_slot_loan_end(ctx_); });
         loan.begin(left);
+        // a begin that threw left the loan's state unknown: no prefill on it
+        if (loan.begin_threw()) throw std::runtime_error(slot_loan::failure_text(loan));
         if (!prefill(prompt, from, to, have)) return false;
         loan.end();   // before the caller's last-token decode: the refill's wait precedes it
-        if (!loan.ok())
-            throw std::runtime_error("the slot loan's refill did not get the slots back exactly; the decode would read wrong rows");
+        if (const char* why = slot_loan::failure_text(loan)) throw std::runtime_error(why);
         return true;
 #else
         return prefill(prompt, from, to, have);

@@ -1,0 +1,647 @@
+0294: diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 1815c381e..d5ee1f3ca 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -6764,13 +6764,82 @@ void ggml_compute_forward_loop_control(
+ 
+ // ggml_compute_forward_dyn_conv
+ 
+-// 0293: the dynamic-tap convolution's CPU reference is 0294's; this stub writes zeros, so every case of
+-// test-backend-ops' DYN_CONV_TWIN fails on the CPU until then (the op's half against the chain's).
++// 0294: the dynamic-tap convolution's reference: the chain src/models/inkling2.cpp's convolve() emits, in f32 and in
++// its order, a channel and a token at a time. The conv's sum as ggml_compute_forward_ssm_conv_f32 forms it; for the
++// lags 0 .. n_conv-1 in that order the product of the input at t - lag (x[t + n_conv-1 - lag]) and the head's tap,
++// added to the sum; the add of the token's own input x[t + n_conv-1] (the chain's ADD of cur); the scale as
++// ggml_compute_forward_scale_f32 forms it (x*s when the bias is 0, else x*s + b). The channels are split over the
++// threads as the conv's rows are. GGML_DYN_CONV_RED 12 (a test-only hook) reads the next head's taps.
++static void ggml_compute_forward_dyn_conv_f32(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++
++    const ggml_tensor * x   = dst->src[0];
++    const ggml_tensor * w   = dst->src[1];
++    const ggml_tensor * dyn = dst->src[2];
++
++    const float   scale = ggml_get_op_params_f32(dst, 0);
++    const float   bias  = ggml_get_op_params_f32(dst, 1);
++    const int64_t n_h   = ggml_get_op_params_i32(dst, 2);
++
++    const int64_t nc  = w->ne[0];
++    const int64_t C   = x->ne[1];
++    const int64_t T   = x->ne[0] - (nc - 1);
++    const int64_t S   = x->ne[2];
++    const int64_t cph = C/n_h;
++
++    GGML_ASSERT(x->nb[0] == sizeof(float) && w->nb[0] == sizeof(float) && dyn->nb[0] == sizeof(float));
++    GGML_ASSERT(dst->nb[0] == sizeof(float));
++
++    const int ith = params->ith;
++    const int nth = params->nth;
++
++    // channels per thread
++    const int64_t dr  = (C + nth - 1)/nth;
++    const int64_t ir0 = dr*ith;
++    const int64_t ir1 = MIN(ir0 + dr, C);
++
++    for (int64_t s = 0; s < S; ++s) {
++        for (int64_t t = 0; t < T; ++t) {
++            const int64_t tok = t + s*T;
++            const float * taps = (const float *) ((const char *) dyn->data + tok*dyn->nb[1]);
++            float       * y    = (float *)       ((char *)       dst->data + tok*dst->nb[1]);
++            for (int64_t c = ir0; c < ir1; ++c) {
++                const float * xs = (const float *) ((const char *) x->data + c*x->nb[1] + t*x->nb[0] + s*x->nb[2]);
++                const float * cw = (const float *) ((const char *) w->data + c*w->nb[1]);
++#if defined(GGML_DYN_CONV_RED) && GGML_DYN_CONV_RED == 12
++                const float * tp = taps + nc*((c/cph + 1) % n_h);   // the red case: the next head's taps
++#else
++                const float * tp = taps + nc*(c/cph);
++#endif
++                float o = 0.0f;
++                for (int64_t i0 = 0; i0 < nc; ++i0) {
++                    o += xs[i0]*cw[i0];
++                }
++                for (int64_t lag = 0; lag < nc; ++lag) {
++                    const float p = xs[nc - 1 - lag]*tp[lag];
++                    o = o + p;
++                }
++                const float r = xs[nc - 1] + o;
++                y[c] = bias == 0.0f ? r*scale : r*scale + bias;
++            }
++        }
++    }
++}
++
+ void ggml_compute_forward_dyn_conv(
+         const ggml_compute_params * params,
+         ggml_tensor * dst) {
+-    if (params->ith == 0) {
+-        memset(dst->data, 0, ggml_nbytes(dst));
++
++    switch (dst->src[0]->type) {
++        case GGML_TYPE_F32:
++            {
++                ggml_compute_forward_dyn_conv_f32(params, dst);
++            } break;
++        default:
++            {
++                GGML_ABORT("fatal error");
++            }
+     }
+ }
+ 
+diff --git a/ggml/src/ggml-opencl/CMakeLists.txt b/ggml/src/ggml-opencl/CMakeLists.txt
+index ad6c4aab6..a10cd4a76 100644
+--- a/ggml/src/ggml-opencl/CMakeLists.txt
++++ b/ggml/src/ggml-opencl/CMakeLists.txt
+@@ -191,6 +191,7 @@ set(GGML_OPENCL_KERNELS
+     depth_mix
+     loop_control
+     loop_control_small
++    dyn_conv
+     cpy
+     cvt
+     diag
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 37efcdbf6..1ac0625b5 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -944,6 +944,10 @@ static cl_kernel ggml_cl_loop_control_kernel(ggml_backend_opencl_context * backe
+ static bool ggml_cl_loop_control_small_on();
+ static bool ggml_cl_loop_control_small_kernels(ggml_backend_opencl_context * backend_ctx, const char ** why);
+ static void ggml_cl_loop_control(ggml_backend_t backend, const ggml_tensor * cur, const ggml_tensor * msg, ggml_tensor * dst);
++// 0294: the dynamic-tap convolution's arm, defined below; supports_op at the top reaches it
++static bool ggml_cl_dyn_conv_on();
++static cl_kernel ggml_cl_dyn_conv_kernel(ggml_backend_opencl_context * backend_ctx);
++static void ggml_cl_dyn_conv(ggml_backend_t backend, const ggml_tensor * x, const ggml_tensor * w, ggml_tensor * dst);
+ // 0178's bounds helper, defined below supports_op
+ static void ggml_cl_bounds_always(const char * arm, const char * which, cl_mem buf, size_t upto);
+ static void ggml_cl_downgrade_few_gemm(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * src0, int ncols);
+@@ -1401,6 +1405,10 @@ struct ggml_backend_opencl_context {
+     const char * loop_control_small_reason = nullptr;
+     int       loop_control_calls_graph = 0;   // GGML_OPENCL_LOOP_CONTROL_STATS=1: controls served a graph
+     int       loop_control_nodes_graph = 0;   // and the nodes the graph handed it
++    // 0294: Inkling 2 Mini's dynamic-tap convolution (dyn_conv.cl), one launch a site. Built on the first node
++    // supports_op is asked about, once a context (a device); a failed build leaves it null
++    cl_kernel kernel_dyn_conv_f32_4 = nullptr;
++    bool      dyn_conv_tried        = false;
+     cl_kernel kernel_geglu, kernel_reglu, kernel_swiglu, kernel_swiglu_oai, kernel_swiglu_clamp, kernel_geglu_erf,
+               kernel_geglu_quick, kernel_geglu_f16, kernel_reglu_f16, kernel_swiglu_f16, kernel_swiglu_oai_f16, kernel_swiglu_clamp_f16,
+               kernel_geglu_erf_f16, kernel_geglu_quick_f16, kernel_situ_f32;
+@@ -18765,6 +18773,38 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+             }
+             return true;
+         }
++        case GGML_OP_DYN_CONV: {
++            // 0294: GGML_OPENCL_DYN_CONV (unset is off), the rule the model asked before it emitted the node (types,
++            // shapes and strides only: supports_op runs before allocation), the kernel's n_conv 4, an f32
++            // contiguous result, Intel only, the program built. Every refusal leaves a DOWNGRADE line with its
++            // reason, once a key, and the scheduler runs the CPU reference.
++            if (!ggml_cl_dyn_conv_on()) {
++                ggml_cl_downgrade("op=DYN_CONV path=cpu reason=switch-off");
++                return false;
++            }
++            if (backend_ctx->gpu_family != GPU_FAMILY::INTEL) {
++                ggml_cl_downgrade("op=DYN_CONV path=cpu reason=not-intel");
++                return false;
++            }
++            const char * why = ggml_dyn_conv_refuse(op->src[0], op->src[1], op->src[2]);
++            if (why != nullptr) {
++                ggml_cl_downgrade("op=DYN_CONV path=cpu reason=%s", why);
++                return false;
++            }
++            if (op->src[1]->ne[0] != 4) {
++                ggml_cl_downgrade("op=DYN_CONV path=cpu reason=n-conv");
++                return false;
++            }
++            if (op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op)) {
++                ggml_cl_downgrade("op=DYN_CONV path=cpu reason=dst-layout");
++                return false;
++            }
++            if (ggml_cl_dyn_conv_kernel(backend_ctx) == nullptr) {
++                ggml_cl_downgrade("op=DYN_CONV path=cpu reason=not-built");
++                return false;
++            }
++            return true;
++        }
+         case GGML_OP_NORM_CLIP:
+             return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                    ggml_is_contiguous_rows(op->src[0]) &&
+@@ -26363,6 +26403,12 @@ static void * ggml_backend_opencl_reg_get_proc_address(ggml_backend_reg_t reg, c
+         static const int declares_lc = 1;
+         return (void *) &declares_lc;
+     }
++    if (strcmp(name, GGML_DYN_CONV_CAPABILITY_PROC) == 0) {
++        // 0294: this backend serves GGML_OP_DYN_CONV; the model emits the op only on a layer whose backend
++        // declares it (a declaration, not something to call)
++        static int declares_dc = 1;   // not const: the cast to void * keeps its qualifiers
++        return (void *) &declares_dc;
++    }
+     if (strcmp(name, FA_PORT_CAPABILITY_PROC) == 0) {
+         // 0198: this backend reads the port arm's sources (fa_port_gate.h); the pointer is a
+         // declaration, not something to call
+@@ -29535,6 +29581,129 @@ static void ggml_cl_depth_mix(ggml_backend_t backend, const ggml_tensor * blocks
+     backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
+ }
+ 
++// 0294: Inkling 2 Mini's dynamic-tap convolution as one launch (dyn_conv.cl). The chain it replaces, a K or V site
++// of a full-attention layer: the conv, four window copies, four products, five adds and the scale, 14 launches.
++// GGML_OPENCL_DYN_CONV through patch 0274's helper, read once a process: unset is off, so the model emits the
++// chain and nothing here is reached; the on words turn it on.
++static bool ggml_cl_dyn_conv_on() {
++    static const bool on = ggml_dyn_conv_switch(ggml_inkling_switch_env(GGML_INKLING_SWITCH_DYN_CONV));
++    return on;
++}
++
++// the program, built on the first node supports_op is asked about, once a context: a failed build leaves the
++// kernel null and supports_op refuses every node. GGML_OPENCL_DYN_CONV_OPTS appends build options (the red cases
++// in dyn_conv.cl's header): a test hook that changes the program silently, so it is named in one WARN a process.
++static cl_kernel ggml_cl_dyn_conv_kernel(ggml_backend_opencl_context * backend_ctx) {
++    if (!backend_ctx->dyn_conv_tried) {
++        backend_ctx->dyn_conv_tried = true;
++#ifdef GGML_OPENCL_EMBED_KERNELS
++        const std::string kernel_src {
++            #include "dyn_conv.cl.h"
++        };
++#else
++        const std::string kernel_src = read_file("dyn_conv.cl");
++#endif
++        const char * extra = getenv("GGML_OPENCL_DYN_CONV_OPTS");
++        if (extra != nullptr && extra[0] != '\0') {
++            static std::once_flag told;
++            std::call_once(told, [&] {
++                GGML_LOG_WARN("ggml_opencl: GGML_OPENCL_DYN_CONV_OPTS=%s: the dyn conv program is built with test options\n", extra);
++            });
++        }
++        const std::string opts = backend_ctx->kernel_compile_opts +
++                                 (extra != nullptr ? std::string(" ") + extra : std::string());
++        cl_program prog = build_program_from_source_optional(backend_ctx, kernel_src.c_str(), opts);
++        if (prog != nullptr) {
++            cl_int err;
++            CL_CHECK((backend_ctx->kernel_dyn_conv_f32_4 = clCreateKernel(prog, "kernel_dyn_conv_f32_4", &err), err));
++            CL_CHECK(clReleaseProgram(prog));
++        }
++    }
++    return backend_ctx->kernel_dyn_conv_f32_4;
++}
++
++// x [n_conv-1+T, C, S], the conv weight [n_conv, C], the taps [n_conv*H, T*S] (dst->src[2]); dst [C, T*S]. The
++// scale and its bias are the op's words 0 and 1, handed over as run-time arguments as the scale kernel takes them,
++// H is word 2. supports_op admitted the node: the kernel exists and n_conv is 4.
++static void ggml_cl_dyn_conv(ggml_backend_t backend, const ggml_tensor * x, const ggml_tensor * w, ggml_tensor * dst) {
++    const ggml_tensor * dyn = dst->src[2];
++    GGML_ASSERT(x && x->extra);
++    GGML_ASSERT(w && w->extra);
++    GGML_ASSERT(dyn && dyn->extra);
++    GGML_ASSERT(dst->extra);
++
++    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *) backend->context;
++
++    cl_kernel kernel = backend_ctx->kernel_dyn_conv_f32_4;
++    GGML_ASSERT(kernel != nullptr);
++
++    ggml_tensor_extra_cl * extra0 = (ggml_tensor_extra_cl *) x->extra;
++    ggml_tensor_extra_cl * extra1 = (ggml_tensor_extra_cl *) w->extra;
++    ggml_tensor_extra_cl * extra2 = (ggml_tensor_extra_cl *) dyn->extra;
++    ggml_tensor_extra_cl * extrad = (ggml_tensor_extra_cl *) dst->extra;
++
++    cl_ulong offset0 = extra0->offset + x->view_offs;
++    cl_ulong offset1 = extra1->offset + w->view_offs;
++    cl_ulong offset2 = extra2->offset + dyn->view_offs;
++    cl_ulong offsetd = extrad->offset + dst->view_offs;
++
++    cl_ulong nb00 = x->nb[0];
++    cl_ulong nb01 = x->nb[1];
++    cl_ulong nb02 = x->nb[2];
++    int      ne10 = (int) w->ne[0];
++    cl_ulong nb11 = w->nb[1];
++    cl_ulong nb21 = dyn->nb[1];
++    cl_ulong nb1  = dst->nb[1];
++    int      ne01 = (int) x->ne[1];
++    int      n_t  = (int) (x->ne[0] - (w->ne[0] - 1));
++    int      n_s  = (int) x->ne[2];
++
++    float   scale;
++    float   bias;
++    int32_t heads;
++    memcpy(&scale, ((const int32_t *) dst->op_params) + 0, sizeof(float));
++    memcpy(&bias,  ((const int32_t *) dst->op_params) + 1, sizeof(float));
++    memcpy(&heads, ((const int32_t *) dst->op_params) + 2, sizeof(int32_t));
++    cl_uint n_h    = (cl_uint) heads;
++    cl_uint cph    = (cl_uint) ne01 / n_h;
++    cl_uint hmul   = 0xFFFFFFFFu / cph;   // floor((2^32 - 1)/cph): the kernel's head index without a division
++    cl_uint opaque = 0;                   // the compiler cannot contract or regroup a step through it
++
++    CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &extra0->data_device));
++    CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_ulong), &offset0));
++    CL_CHECK(clSetKernelArg(kernel,  2, sizeof(cl_mem),   &extra1->data_device));
++    CL_CHECK(clSetKernelArg(kernel,  3, sizeof(cl_ulong), &offset1));
++    CL_CHECK(clSetKernelArg(kernel,  4, sizeof(cl_mem),   &extra2->data_device));
++    CL_CHECK(clSetKernelArg(kernel,  5, sizeof(cl_ulong), &offset2));
++    CL_CHECK(clSetKernelArg(kernel,  6, sizeof(cl_mem),   &extrad->data_device));
++    CL_CHECK(clSetKernelArg(kernel,  7, sizeof(cl_ulong), &offsetd));
++    CL_CHECK(clSetKernelArg(kernel,  8, sizeof(cl_ulong), &nb00));
++    CL_CHECK(clSetKernelArg(kernel,  9, sizeof(cl_ulong), &nb01));
++    CL_CHECK(clSetKernelArg(kernel, 10, sizeof(cl_ulong), &nb02));
++    CL_CHECK(clSetKernelArg(kernel, 11, sizeof(int),      &ne10));
++    CL_CHECK(clSetKernelArg(kernel, 12, sizeof(cl_ulong), &nb11));
++    CL_CHECK(clSetKernelArg(kernel, 13, sizeof(cl_ulong), &nb21));
++    CL_CHECK(clSetKernelArg(kernel, 14, sizeof(cl_ulong), &nb1));
++    CL_CHECK(clSetKernelArg(kernel, 15, sizeof(int),      &ne01));
++    CL_CHECK(clSetKernelArg(kernel, 16, sizeof(int),      &n_t));
++    CL_CHECK(clSetKernelArg(kernel, 17, sizeof(cl_uint),  &cph));
++    CL_CHECK(clSetKernelArg(kernel, 18, sizeof(cl_uint),  &hmul));
++    CL_CHECK(clSetKernelArg(kernel, 19, sizeof(cl_uint),  &n_h));
++    CL_CHECK(clSetKernelArg(kernel, 20, sizeof(float),    &scale));
++    CL_CHECK(clSetKernelArg(kernel, 21, sizeof(float),    &bias));
++    CL_CHECK(clSetKernelArg(kernel, 22, sizeof(cl_uint),  &opaque));
++
++    size_t global_work_size[] = {(size_t) ne01, (size_t) n_t, (size_t) n_s};
++    size_t local_work_size[]  = {64, 1, 1};
++
++    // what the launch reaches: the input's, the taps' and the result's last byte
++    ggml_cl_bounds("op=DYN_CONV", "x",   extra0->data_device, offset0 + ggml_nbytes(x));
++    ggml_cl_bounds("op=DYN_CONV", "dyn", extra2->data_device, offset2 + ggml_nbytes(dyn));
++    ggml_cl_bounds("op=DYN_CONV", "dst", extrad->data_device, offsetd + ggml_nbytes(dst));
++
++    backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
++}
++
+ // 0221: Inkling 2 Mini's loop controller as one launch (loop_control.cl). The unfused chain is,
+ // a control: rms_norm(cur), rms_norm(msg), concat, the down product (a K-split GEMM and its
+ // slice sum), the forget and gain products, two tanh, mul, sub, mul, add - 12 launches, each
+@@ -58158,6 +58327,12 @@ bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor * tensor
+             }
+             func = ggml_cl_loop_control;
+             break;
++        case GGML_OP_DYN_CONV:
++            if (!any_on_device) {
++                return false;
++            }
++            func = ggml_cl_dyn_conv;
++            break;
+         case GGML_OP_NORM:
+             if (!any_on_device) {
+                 return false;
+diff --git a/ggml/src/ggml-opencl/kernels/dyn_conv.cl b/ggml/src/ggml-opencl/kernels/dyn_conv.cl
+new file mode 100644
+index 000000000..4f9e93f7e
+--- /dev/null
++++ b/ggml/src/ggml-opencl/kernels/dyn_conv.cl
+@@ -0,0 +1,92 @@
++// 0294: Inkling 2 Mini's dynamic-tap convolution (GGML_OP_DYN_CONV) as one launch, n_conv 4, its own program.
++// A work item is a channel ir (gid 0), a token i2 of its sequence (gid 1) and a sequence i3 (gid 2), the map of
++// ssm_conv.cl's kernel_ssm_conv_f32_f32_4, whose conv loop it keeps as it is. The chain it replaces rounds to f32
++// after every node: the conv's sum; for the lags 0, 1, 2, 3 in that order one product (the input at t - lag times
++// the head's tap of that lag) and one add; the add of the token's own input (x's newest column, the chain's
++// residual); the scale's one mad with its bias. Each value entering an add or the mad first passes an XOR with
++// `opaque`, an argument the host sets to 0, so the program's relaxed-math options can neither contract a product
++// into an add nor regroup the sums: each operation stays the chain kernel's own single f32 operation.
++// Test options (GGML_OPENCL_DYN_CONV_OPTS): -DDYN_CONV_RED=1 flips the stored value's last bit, =2 sums the lags
++// 3, 2, 1, 0, =3 reads the taps of the head (h + 1) mod H; -DDYN_CONV_BREAK=1 makes the program fail to build.
++#if defined(DYN_CONV_BREAK)
++#error the dyn conv program is broken on purpose (a test option)
++#endif
++
++kernel void kernel_dyn_conv_f32_4(
++    global char * src0,     // x [n_conv-1+T, C, S], contiguous
++    ulong         offset0,
++    global char * src1,     // the conv weight [n_conv, C]
++    ulong         offset1,
++    global char * src2,     // the taps [n_conv*H, T*S], rows contiguous
++    ulong         offset2,
++    global char * dst,      // [C, T*S]
++    ulong         offsetd,
++    ulong         nb00,
++    ulong         nb01,
++    ulong         nb02,
++    int           ne10,     // n_conv
++    ulong         nb11,
++    ulong         nb21,     // the taps' row step
++    ulong         nb1,      // dst's row step
++    int           ne01,     // C: the rounded launch's tail exits at it
++    int           n_t,      // the tokens a sequence
++    uint          cph,      // the channels a head, C/H
++    uint          hmul,     // floor((2^32 - 1)/cph), from the host: the head index without a division
++    uint          n_h,      // H
++    float         scale,    // the chain's SCALE, run-time arguments (a literal 0 bias allows a mul)
++    float         bias,
++    uint          opaque    // 0 from the host
++) {
++    src0 = src0 + offset0;
++    src1 = src1 + offset1;
++    src2 = src2 + offset2;
++    dst  = dst  + offsetd;
++
++    int ir = get_global_id(0);
++    int i2 = get_global_id(1);
++    int i3 = get_global_id(2);
++
++    if (ir >= ne01) {
++        return;
++    }
++
++    int nc = ne10;
++
++    global float4 * s = (global float4 *) (src0 + ir*nb01 + i2*nb00 + i3*nb02);
++    global float4 * c = (global float4 *) (src1 + ir*nb11);
++    global float  * d = (global float  *) (dst  + ir*sizeof(float) + (i2 + i3*n_t)*nb1);
++
++    float sumf = 0.0f;
++
++    for (int i0 = 0; i0 < nc/4; ++i0) {
++        sumf += dot(s[i0], c[i0]);
++    }
++
++    // the head ir/cph: mul_hi undershoots by at most one, the compare adds it back (integer only; the device
++    // emulates an integer division with float operations, which would mix into the store's sequence)
++    uint h = mul_hi((uint) ir, hmul);
++    h += (h + 1)*cph <= (uint) ir ? 1u : 0u;
++#if defined(DYN_CONV_RED) && DYN_CONV_RED == 3
++    h = h + 1 == n_h ? 0u : h + 1;
++#endif
++    const float4 tp = *(global float4 *) (src2 + h*4*sizeof(float) + (i2 + i3*n_t)*nb21);   // the head's taps, lag 0 .. 3
++    const float4 xs = s[0];   // x[t .. t+3]: lag l multiplies x[t+3-l], xs.w is the token's own input
++
++    float o = sumf;
++#if defined(DYN_CONV_RED) && DYN_CONV_RED == 2
++    o = as_float(as_uint(o) ^ opaque) + as_float(as_uint(tp.s3 * xs.x) ^ opaque);
++    o = as_float(as_uint(o) ^ opaque) + as_float(as_uint(tp.s2 * xs.y) ^ opaque);
++    o = as_float(as_uint(o) ^ opaque) + as_float(as_uint(tp.s1 * xs.z) ^ opaque);
++    o = as_float(as_uint(o) ^ opaque) + as_float(as_uint(tp.s0 * xs.w) ^ opaque);
++#else
++    o = as_float(as_uint(o) ^ opaque) + as_float(as_uint(xs.w * tp.s0) ^ opaque);
++    o = as_float(as_uint(o) ^ opaque) + as_float(as_uint(xs.z * tp.s1) ^ opaque);
++    o = as_float(as_uint(o) ^ opaque) + as_float(as_uint(xs.y * tp.s2) ^ opaque);
++    o = as_float(as_uint(o) ^ opaque) + as_float(as_uint(xs.x * tp.s3) ^ opaque);
++#endif
++    const float r = xs.w + as_float(as_uint(o) ^ opaque);
++    d[0] = as_float(as_uint(r) ^ opaque) * scale + bias;
++#if defined(DYN_CONV_RED) && DYN_CONV_RED == 1
++    d[0] = as_float(as_uint(d[0]) ^ 1u);
++#endif
++}
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 86a5e9e6b..d4b2a1a03 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -4767,9 +4767,8 @@ struct ggml_tensor * ggml_loop_control(
+     return result;
+ }
+ 
+-// 0293: the dynamic-tap convolution as one op (ggml.h). The constructor is the op's definition and stays as it is;
+-// the rule and the switch below are stubs that 0294 replaces (the rule answers "stub", the switch reads every text
+-// as off), so the device-free tests (tests/test-dyn-conv.cpp) are red until then.
++// 0293: the dynamic-tap convolution as one op (ggml.h); the constructor is the op's definition. 0294: the rule the
++// model and the OpenCL backend share, and the switch's reading, below it.
+ struct ggml_tensor * ggml_dyn_conv(
+         struct ggml_context * ctx,
+         struct ggml_tensor  * x,
+@@ -4799,17 +4798,79 @@ struct ggml_tensor * ggml_dyn_conv(
+     return result;
+ }
+ 
++// 0294: first hit wins; n_conv is the weight's first dimension. Any n_conv and any number of sequences: the
++// OpenCL kernel's n_conv 4 is its supports_op's own refusal. GGML_DYN_CONV_RED 1-9 drop one term each and 10-11
++// misread the switch: test-only mutation hooks, defined by no product build.
+ const char * ggml_dyn_conv_refuse(const struct ggml_tensor * x, const struct ggml_tensor * w,
+                                   const struct ggml_tensor * dyn) {
+-    GGML_UNUSED(x);
+-    GGML_UNUSED(w);
+-    GGML_UNUSED(dyn);
+-    return "stub";   // 0293's stub; 0294 writes the rule
++    if (x == NULL || w == NULL || dyn == NULL) {
++        return "missing";
++    }
++#if !(defined(GGML_DYN_CONV_RED) && GGML_DYN_CONV_RED == 1)
++    if (x->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || dyn->type != GGML_TYPE_F32) {
++        return "type";
++    }
++#endif
++    const int64_t n_conv = w->ne[0];
++#if !(defined(GGML_DYN_CONV_RED) && GGML_DYN_CONV_RED == 2)
++    if (x->ne[3] != 1 || w->ne[2] != 1 || w->ne[3] != 1 || dyn->ne[2] != 1 || dyn->ne[3] != 1) {
++        return "shape";   // dims
++    }
++#endif
++#if !(defined(GGML_DYN_CONV_RED) && GGML_DYN_CONV_RED == 3)
++    if (w->ne[1] != x->ne[1]) {
++        return "shape";   // channels
++    }
++#endif
++#if !(defined(GGML_DYN_CONV_RED) && GGML_DYN_CONV_RED == 4)
++    if (n_conv < 1 || dyn->ne[0] < n_conv || dyn->ne[0] % n_conv != 0) {
++        return "shape";   // taps
++    }
++#endif
++#if !(defined(GGML_DYN_CONV_RED) && GGML_DYN_CONV_RED == 5)
++    if (x->ne[1] % (dyn->ne[0]/n_conv) != 0) {
++        return "shape";   // heads
++    }
++#endif
++#if !(defined(GGML_DYN_CONV_RED) && GGML_DYN_CONV_RED == 6)
++    if (x->ne[0] < n_conv || dyn->ne[1] != (x->ne[0] - (n_conv - 1))*x->ne[2]) {
++        return "shape";   // tokens: at least one a sequence, and the taps' columns T*S
++    }
++#endif
++#if !(defined(GGML_DYN_CONV_RED) && GGML_DYN_CONV_RED == 7)
++    if (!ggml_is_contiguous(x)) {
++        return "layout";
++    }
++#endif
++#if !(defined(GGML_DYN_CONV_RED) && GGML_DYN_CONV_RED == 8)
++    if (!ggml_is_contiguous(w)) {
++        return "layout";
++    }
++#endif
++#if !(defined(GGML_DYN_CONV_RED) && GGML_DYN_CONV_RED == 9)
++    if (dyn->nb[0] != sizeof(float)) {
++        return "layout";  // the taps' rows contiguous, at any row step
++    }
++#endif
++    return NULL;
+ }
+ 
++// 0294: the canonical text of patch 0274's helper: NULL (unset, or a text that is no value) is off, "1" (any on
++// word) is on, "0" (any off word) is off
+ bool ggml_dyn_conv_switch(const char * env_value) {
+-    GGML_UNUSED(env_value);
+-    return false;    // 0293's stub; 0294 reads "1" as on
++#if defined(GGML_DYN_CONV_RED) && GGML_DYN_CONV_RED == 10
++    if (env_value == NULL) {
++        return true;    // the red case: unset read as on
++    }
++#endif
++    if (env_value == NULL) {
++        return false;
++    }
++#if defined(GGML_DYN_CONV_RED) && GGML_DYN_CONV_RED == 11
++    return false;       // the red case: "1" read as off
++#else
++    return strcmp(env_value, "1") == 0;
++#endif
+ }
+ 
+ struct ggml_tensor * ggml_clamp_inplace(
+diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
+index 54f893df8..d136447b8 100644
+--- a/src/models/inkling2.cpp
++++ b/src/models/inkling2.cpp
+@@ -307,6 +307,34 @@ ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *>
+     return ggml_mul_mat(ctx0, scores, ggml_cont(ctx0, ggml_transpose(ctx0, states))); // [n_queries, n_embd, n_tokens]
+ }
+ 
++// 0294: the dynamic-tap convolution as one op (GGML_OP_DYN_CONV). Its switch, read once a process through patch
++// 0274's helper: unset is off, the on words turn it on. The op is emitted only on a layer whose backend declares
++// it through its registry, the loop control's guard.
++static bool inkling2_dyn_conv_on() {
++    static const bool on = ggml_dyn_conv_switch(ggml_inkling_switch_env(GGML_INKLING_SWITCH_DYN_CONV));
++    return on;
++}
++static bool inkling2_dyn_conv_layer_declares(ggml_backend_dev_t dev) {
++    if (dev == nullptr) {
++        return false;
++    }
++    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
++    return reg != nullptr && ggml_backend_reg_get_proc_address(reg, GGML_DYN_CONV_CAPABILITY_PROC) != nullptr;
++}
++// one DOWNGRADE line a key a process: why a dynamic-tap site kept the chain
++static void inkling2_dyn_conv_refused(const std::string & key) {
++    static std::mutex said_mu;
++    static std::map<std::string, int> said;
++    bool say = false;
++    {
++        std::lock_guard<std::mutex> lock(said_mu);
++        say = said[key]++ == 0;
++    }
++    if (say) {
++        LLAMA_LOG_WARN("DOWNGRADE src=llama op=DYN_CONV path=chain %s\n", key.c_str());
++    }
++}
++
+ // causal short convolution with a residual; dynamic adds input-dependent taps per head
+ // the last n_conv - 1 inputs of each sequence live in the recurrent state at channel offset `offset`
+ ggml_tensor * llama_model_inkling2::graph::convolve(
+@@ -316,7 +344,8 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
+         ggml_tensor * state,
+         ggml_tensor * history,
+         llm_graph_input_rs * inp,
+-        int64_t offset) {
++        int64_t offset,
++        int il) {
+     const int64_t n_conv       = hparams.n_shortconv_l_cache;
+     const int64_t n_channels   = cur->ne[0];
+     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
+@@ -334,6 +363,27 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
+ 
+     build_conv_state_store(inp, state, x, n_conv - 1, offset*(n_conv - 1)*ggml_element_size(state));
+ 
++    // 0294: a dynamic-tap site as one op when the switch is on, the layer's device declares the op and the rule
++    // takes the shapes; otherwise the chain below, node for node, after one line a key. GGML_DYN_CONV_RED 20 (a
++    // test-only hook) drops the guard.
++    if (dynamic && inkling2_dyn_conv_on()) {
++        ggml_backend_dev_t dev = model.dev_layer(il);
++#if defined(GGML_DYN_CONV_RED) && GGML_DYN_CONV_RED == 20
++        const bool declares = true;
++#else
++        const bool declares = inkling2_dyn_conv_layer_declares(dev);
++#endif
++        if (!declares) {
++            inkling2_dyn_conv_refused(std::string("reason=layer-backend device=") + (dev ? ggml_backend_dev_name(dev) : "none"));
++        } else {
++            const char * why = ggml_dyn_conv_refuse(x, weight, dynamic);
++            if (why == nullptr) {
++                return ggml_dyn_conv(ctx0, x, weight, dynamic, 1.0f/sqrtf(2*n_conv + 1));
++            }
++            inkling2_dyn_conv_refused(std::string("reason=") + why);
++        }
++    }
++
+     ggml_tensor * out = ggml_ssm_conv(ctx0, x, weight);
+     out = ggml_reshape_2d(ctx0, out, n_channels, n_tokens);
+ 
+@@ -544,9 +594,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+     {
+         ggml_tensor * Qcur = build_lora_mm(layer.wq, inputs[0]);
+         ggml_tensor * Kcur = convolve(build_lora_mm(layer.wk, inputs[1]), layer.attn_k_conv,
+-                is_swa ? nullptr : build_lora_mm(layer.attn_k_conv_proj, inputs[1]), state, history, recr, 0);
++                is_swa ? nullptr : build_lora_mm(layer.attn_k_conv_proj, inputs[1]), state, history, recr, 0, il);
+         ggml_tensor * Vcur = convolve(build_lora_mm(layer.wv, inputs[2]), layer.attn_v_conv,
+-                is_swa ? nullptr : build_lora_mm(layer.attn_v_conv_proj, inputs[2]), state, history, recr, n_embd_k_gqa);
++                is_swa ? nullptr : build_lora_mm(layer.attn_v_conv_proj, inputs[2]), state, history, recr, n_embd_k_gqa, il);
+         ggml_tensor * Rcur = build_lora_mm(layer.attn_rel, inputs[0]);
+ 
+         Qcur = clip(ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_tokens), layer.attn_q_clip, hparams.f_qk_clip);
+@@ -677,7 +727,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+         GGML_ASSERT(fa_port_next.sinks_q == nullptr && "the port's sources were not attached");
+ 
+         cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, inputs[0])));
+-        cur = convolve(build_lora_mm(layer.wo, cur), layer.attn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa);
++        cur = convolve(build_lora_mm(layer.wo, cur), layer.attn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa, il);
+         cb(cur, "attn_out", il);
+     }
+ 
+@@ -719,7 +769,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+             nullptr,
+             layer.ffn_gate_up_exps);
+ 
+-    cur = convolve(cur, layer.ffn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa + n_embd);
++    cur = convolve(cur, layer.ffn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa + n_embd, il);
+     cb(cur, "ffn_out", il);
+ 
+     cur = ggml_add(ctx0, ffn_inp, cur);
+diff --git a/src/models/models.h b/src/models/models.h
+index f79426f9b..84a2a0d14 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -2748,7 +2748,8 @@ struct llama_model_inkling2 : public llama_model_base {
+                 ggml_tensor * state,
+                 ggml_tensor * history,
+                 llm_graph_input_rs * inp,
+-                int64_t offset);
++                int64_t offset,
++                int il);
+         ggml_tensor * control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl, int il);
+ 
+     protected:

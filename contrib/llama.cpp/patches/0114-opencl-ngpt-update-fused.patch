@@ -1,19 +1,10 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Markus Fritsche <mfritsche@reauktion.de>
-Date: Sat, 7 Nov 2026 12:00:00 +0000
-Subject: [PATCH] 0114-opencl-ngpt-update-fused
-
----
- ggml/src/ggml-opencl/ggml-opencl.cpp     | 169 +++++++++++++++++++++++++++++
- ggml/src/ggml-opencl/kernels/rms_norm.cl |  89 +++++++++++++++
- tests/test-backend-ops.cpp               |  70 ++++++++++++
- 3 files changed, 328 insertions(+)
+0114: 0114-opencl-ngpt-update-fused
 
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 5e8da87..962bb08 100644
+index fb9c9cbdc..3e36d3393 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -812,6 +812,11 @@ struct ggml_backend_opencl_context {
+@@ -829,6 +829,11 @@ struct ggml_backend_opencl_context {
      struct gdn_gate_src { const ggml_tensor * alpha, * dt, * a, * beta; int parts; };
      std::unordered_map<const ggml_tensor *, gdn_gate_src> gdn_gate;
      std::vector<uint8_t> gdn_skip;               // by node index
@@ -25,7 +16,7 @@ index 5e8da87..962bb08 100644
      int  fuse_0049 = 7;                          // patch 0049's fusions, a bit each: 1 rms_norm + scale, 2 ssm_conv + silu,
                                                   // 4 sigmoid + mul (GGML_OPENCL_FUSE_0049=<mask>; 0: off)
      bool f16_mrow = true;                        // opt-out GGML_OPENCL_F16_MROW=0 (multi-row-per-WG f16 decode GEMV for attn proj + lm_head)
-@@ -1043,6 +1048,7 @@ struct ggml_backend_opencl_context {
+@@ -1089,6 +1094,7 @@ struct ggml_backend_opencl_context {
      cl_kernel kernel_norm, kernel_norm_mul_add;
      cl_kernel kernel_rms_norm, kernel_rms_norm_mul;
      cl_kernel kernel_rms_norm_mul_add = nullptr;   // fused rms_norm(x)*w + b (residual)
@@ -33,7 +24,7 @@ index 5e8da87..962bb08 100644
      cl_kernel kernel_rms_norm_mul_rope_multi = nullptr;   // fused rms_norm(x)*w then the interleaved M-RoPE (patch 0074)
      cl_kernel kernel_l2_norm_f32;
      cl_kernel kernel_group_norm, kernel_group_norm_mul_add;
-@@ -3904,6 +3910,13 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -5704,6 +5710,13 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
          CL_CHECK((backend_ctx->kernel_rms_norm_mul = clCreateKernel(backend_ctx->program_rms_norm, "kernel_rms_norm_mul", &err), err));
          CL_CHECK((backend_ctx->kernel_rms_norm_mul_add = clCreateKernel(backend_ctx->program_rms_norm, "kernel_rms_norm_mul_add", &err), err));
          CL_CHECK((backend_ctx->kernel_rms_norm_mul_rope_multi = clCreateKernel(backend_ctx->program_rms_norm, "kernel_rms_norm_mul_rope_multi_f32", &err), err));
@@ -47,7 +38,7 @@ index 5e8da87..962bb08 100644
          GGML_LOG_CONT(".");
      }
  
-@@ -8999,6 +9012,15 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
+@@ -12076,6 +12089,15 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
      if (const char * env = getenv("GGML_OPENCL_FUSE_0049")) {
          backend_ctx->fuse_0049 = atoi(env);
      }
@@ -63,7 +54,7 @@ index 5e8da87..962bb08 100644
      if (const char * env = getenv("GGML_OPENCL_TOPK_MOE_LEGACY")) {
          backend_ctx->topk_moe_legacy = atoi(env) != 0;
      }
-@@ -11237,6 +11259,136 @@ static void ggml_cl_cpy_run_fused(ggml_backend_t backend, const ggml_opencl_cpy_
+@@ -14677,6 +14699,136 @@ static void ggml_cl_cpy_run_fused(ggml_backend_t backend, const ggml_opencl_cpy_
      backend_ctx->enqueue_ndrange_kernel(kernel, 1, global_work_size, local_work_size, run.dst[run.n - 1]);
  }
  
@@ -200,7 +191,7 @@ index 5e8da87..962bb08 100644
  static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
      ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
      backend_ctx->graph_gen++;
-@@ -11248,6 +11400,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+@@ -14688,6 +14840,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
                        backend_ctx->device_name.c_str(), (long long) backend_ctx->f16_copy_n, backend_ctx->f16_copy_bytes / (1024.0 * 1024.0));
      }
      ggml_cl_gdn_gate_prepass(backend_ctx, cgraph);
@@ -208,7 +199,7 @@ index 5e8da87..962bb08 100644
  
      for (int i = 0; i < cgraph->n_nodes; i++) {
          ggml_tensor * node = cgraph->nodes[i];
-@@ -11268,6 +11421,14 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+@@ -14708,6 +14861,14 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
              continue;   // a gating op the GDN kernel computes itself (patch 0051)
          }
  
@@ -223,7 +214,7 @@ index 5e8da87..962bb08 100644
          if (!backend_ctx->disable_fusion) {
              int act = 0; float s2 = 1.0f;
              const int nf = ggml_opencl_can_fuse_scale_act(backend_ctx, cgraph, i, &act, &s2);
-@@ -11477,6 +11638,14 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+@@ -14917,6 +15078,14 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
          GGML_ASSERT(ok);
      }
  
@@ -239,7 +230,7 @@ index 5e8da87..962bb08 100644
  }
  
 diff --git a/ggml/src/ggml-opencl/kernels/rms_norm.cl b/ggml/src/ggml-opencl/kernels/rms_norm.cl
-index 79043fe..68811bb 100644
+index 79043fea3..68811bb0a 100644
 --- a/ggml/src/ggml-opencl/kernels/rms_norm.cl
 +++ b/ggml/src/ggml-opencl/kernels/rms_norm.cl
 @@ -556,3 +556,92 @@ kernel void kernel_rms_norm_mul_rope_multi_f32(
@@ -336,10 +327,10 @@ index 79043fe..68811bb 100644
 +    }
 +}
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index a04f4f9..5b04891 100644
+index 3a39eafd7..a136d4d56 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -3973,6 +3973,64 @@ struct test_rms_norm_back : public test_case {
+@@ -4386,6 +4386,64 @@ struct test_rms_norm_back : public test_case {
      }
  };
  
@@ -404,9 +395,9 @@ index a04f4f9..5b04891 100644
  // GGML_OP_RMS_NORM + GGML_OP_MUL + GGML_OP_ADD (+ GGML_OP_MUL)
  struct test_rms_norm_mul_add : public test_case {
      const ggml_type type;
-@@ -11271,6 +11329,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
-     test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, { 1536, 1, 1, 1 }, 1e-6f, false, false, false, true));
-     test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, { 256, 4, 1, 1 }, 1e-6f, false, false, false, true));
+@@ -14318,6 +14376,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     }
+ 
  
 +    // ARC-LAB 0114: Dory's width 2560 at decode, a few rows, a prompt ubatch, 3-D rows; the operand
 +    // order; controls the fusion does not take: the in-place ops (views), a bias, a width not a multiple of 4

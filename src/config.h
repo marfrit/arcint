@@ -140,18 +140,25 @@ struct Config {
     // 4,336 MiB at f16). The cache then cannot be trimmed to an arbitrary prefix;
     // the context checkpoints carry the SWA window, and a cut whose retained
     // history starts above the next query's window resumes from one (core/
-    // swa_window.h). Off by default: prefix reuse is exact at the library default.
+    // swa_window.h). Default: the model's own (core/swa_window.h); this bool is true only for the
+    // flag itself.
     bool llama_swa_window = false;
+    // --llama-swa-window as three state: -1 neither flag (the model's own default decides,
+    // src/core/swa_window.h), 1 --llama-swa-window, 0 --no-llama-swa-window. The bool above is true
+    // only for the flag itself; the load line resolves this state through swa_window_effective, so
+    // the unset case follows the model's default.
+    int llama_swa_window_state = -1;
     // --llama-allow-spill: opt out of the spill guard. A start whose
     // device demand plus the request-growth margin does not fit the card's driver
     // figure runs anyway, with a WARN that names every part; without it such a start
     // is refused at load. Off by default: no silent fallback.
     bool llama_allow_spill = false;
     // --llama-checkpoints N / --llama-checkpoint-step T: per lane, up to N
-    // snapshots of the state llama.cpp cannot roll back (a hybrid model's
-    // recurrent layers), taken where llama.cpp's server takes its context
-    // checkpoints (near the prompt's end, at the last user message, at
-    // earlier user messages T apart; 32 a slot, 8192), so a request sharing
+    // snapshots of the state llama.cpp cannot roll back (a recurrent or
+    // hybrid model's recurrent layers, or a window-sized SWA cache), taken
+    // where llama.cpp's server takes its context checkpoints (near the
+    // prompt's end, at the last user message, at earlier user messages T
+    // apart; 32 a slot, 8192), so a request sharing
     // a prefix with an earlier one resumes from the newest snapshot inside it
     // instead of prefilling from token 0. 0 off.
     int llama_checkpoints     = 32;

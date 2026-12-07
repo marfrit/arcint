@@ -1,19 +1,10 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Markus Fritsche <mfritsche@reauktion.de>
-Date: Sat, 7 Nov 2026 11:00:00 +0000
-Subject: [PATCH] 0107-opencl-f16-matvec-x8-q-staging
-
----
- ggml/src/ggml-opencl/ggml-opencl.cpp          | 15 ++++++++++++--
- .../ggml-opencl/kernels/mul_mv_f16_f32_l4.cl  | 20 +++++++++++++------
- tests/test-backend-ops.cpp                    | 16 +++++++++++++++
- 3 files changed, 43 insertions(+), 8 deletions(-)
+0107: 0107-opencl-f16-matvec-x8-q-staging
 
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index e90be68..257033f 100644
+index bc61a0bb0..49051a26f 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -31559,11 +31559,22 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+@@ -41547,11 +41547,22 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                      // each V slab once per K-head and emits all r2 Q-heads
                      static const char * mm_kqv_gqa_env = getenv("GGML_OPENCL_MM_KQV_GQA");
                      static const bool mm_kqv_gqa_on = (mm_kqv_gqa_env != nullptr && mm_kqv_gqa_env[0] != '0');
@@ -39,7 +30,7 @@ index e90be68..257033f 100644
                          kernel = backend_ctx->kernel_mul_mat_f16_f32_l4_x8_pair;
                          nrows = 1;
 diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_f16_f32_l4.cl b/ggml/src/ggml-opencl/kernels/mul_mv_f16_f32_l4.cl
-index 97148d3..03f3418 100644
+index 97148d370..03f341873 100644
 --- a/ggml/src/ggml-opencl/kernels/mul_mv_f16_f32_l4.cl
 +++ b/ggml/src/ggml-opencl/kernels/mul_mv_f16_f32_l4.cl
 @@ -439,9 +439,13 @@ kernel void kernel_mul_mat_f16_f32_l4_x8(
@@ -77,10 +68,10 @@ index 97148d3..03f3418 100644
      barrier(CLK_LOCAL_MEM_FENCE);
  
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 3eaf5ee..5753410 100644
+index e2cc7bae5..5f844a295 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -12627,6 +12627,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -16210,6 +16210,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
              }
          }
      }

@@ -1,6 +1,6 @@
 # IPEX-LLM, mined for arcint (2026-11-05)
 
-## The result: patch 0099 (`measured-here`, 2026-11-06, windows 99-105)
+## The result: patch 0099 (`measured-here`, 2026-11-06)
 
 The lead was real, and most of it was a path arcint had not given Q4_0. The record's "the only mechanism that explains it" (below) was right about the place and wrong about the remedy: no library and no materialized f16 operand was needed.
 
@@ -14,7 +14,7 @@ The lead was real, and most of it was a path arcint had not given Q4_0. The reco
 | A770, 0099 int8 | 2813 | 70.6 | 0.00104 | 98.65 % |
 | A770, IPEX-LLM wheel, no flash attention | 2604 | decode broken | 0.0162 | |
 
-How it was priced, from public interfaces only. The wheel's oneDNN verbose log (1.5.1's window 93) has a time per primitive: on the B60 the f16 GEMM takes 0.28 ms for `512x4096:4096x4096`, 0.56 for `512x4096:4096x11008`, 0.74 for `512x11008:11008x4096`, about 95 ms of a 192 ms prefill, 31-41 TMAC/s; dequantization about 40 ms under unitrace. arcint's tile took about 160 ms for the same products with the dequantization inside it (20.7 TMAC/s). oneDNN's public kernel catalog (`src/gpu/intel/jit/gemm/selector/db/kernel.db`, v3.6.1, the wheel's version) lists most Xe2 f16 strategies with direct block loads from global memory, prefetch and no copies to shared local memory, and most XeHPG ones with such copies (`cab`, `code`). Which entry its selector takes for these shapes was not read.
+How it was priced, from public interfaces only. The wheel's oneDNN verbose log (1.5.1's release gate) has a time per primitive: on the B60 the f16 GEMM takes 0.28 ms for `512x4096:4096x4096`, 0.56 for `512x4096:4096x11008`, 0.74 for `512x11008:11008x4096`, about 95 ms of a 192 ms prefill, 31-41 TMAC/s; dequantization about 40 ms under unitrace. arcint's tile took about 160 ms for the same products with the dequantization inside it (20.7 TMAC/s). oneDNN's public kernel catalog (`src/gpu/intel/jit/gemm/selector/db/kernel.db`, v3.6.1, the wheel's version) lists most Xe2 f16 strategies with direct block loads from global memory, prefetch and no copies to shared local memory, and most XeHPG ones with such copies (`cab`, `code`). Which entry its selector takes for these shapes was not read.
 
 That pointed at local memory, and arcint already had a GEMM without it: `mul_mm_kq_2d.cl`, for the K-quants on Xe2. 0096 had put Q4_0 on the older tile. The 2D kernel with fp16 DPAS alone gave +44 %, with the same KL to the digit; int8 DPAS +77 %.
 
@@ -34,7 +34,7 @@ The other candidates, on the same evidence:
 | 6, fp8 KV | Listed; answer-changing | `code` |
 | 7, MoE route; 10, prefill attention | No gap, as audited | `code` |
 
-## Measured on our cards, after the mining (`measured-here`, 2026-11-05, windows 92-94)
+## Measured on our cards, after the mining (`measured-here`, 2026-11-05)
 
 The wheel `bigdl_core_cpp` 2.7.0b20260110, run in a test container on the card host (compute runtime 26.35, oneAPI runtime libraries 2025.0.2 from PyPI, Level Zero loader 1.34, xe). arcint's rows in the same container, the same hour: B60 2328 / 80.8, A770 1951 / 70.6, within 0.5 % of its rows at runtime 26.27. Llama 2 7B Q4_0, llama-bench, 5 repetitions. `paper` rows are a different, older build on other machines; these do not settle what those did.
 

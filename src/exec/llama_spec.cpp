@@ -51,6 +51,7 @@
 #include <fstream>
 #include <sstream>
 
+#include "exec/ftrace_phase.h"
 #include "exec/mtp_capture.h"
 #include "exec/mtp_trace.h"
 #include "exec/spec_state.h"
@@ -585,6 +586,7 @@ public:
             // (ARCINT_MTP_CAPTURE holds the skip off: the head's rows are what it records)
             const bool skip = head_ && !cap_;
             if (skip) llama_set_embeddings_nextn_skip(ctx_dft_, true);
+            const FtracePhase ftp(GGML_FTRACE_PHASE_MTP);
             const int rd = llama_process(ctx_dft_, LLAMA_PROCESS_TYPE_DECODE, bd_);
             if (skip) llama_set_embeddings_nextn_skip(ctx_dft_, false);
             if (rd != 0) return rd;
@@ -667,6 +669,7 @@ public:
                 }
                 if (!any) break;
             }
+            const FtracePhase ftp(GGML_FTRACE_PHASE_MTP);
             if (llama_process(ctx_dft_, LLAMA_PROCESS_TYPE_DECODE, bd_) != 0) {
                 if (i == 0)
                     for (size_t k = 0; k < n_parts; ++k)

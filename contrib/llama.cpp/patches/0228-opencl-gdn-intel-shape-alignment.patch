@@ -2,7 +2,7 @@
 
 diff --git a/ggml/src/ggml-opencl/ggml-opencl-gdn-shape.h b/ggml/src/ggml-opencl/ggml-opencl-gdn-shape.h
 new file mode 100644
-index 0000000..eab327f
+index 000000000..eab327f20
 --- /dev/null
 +++ b/ggml/src/ggml-opencl/ggml-opencl-gdn-shape.h
 @@ -0,0 +1,22 @@
@@ -29,7 +29,7 @@ index 0000000..eab327f
 +    return true;
 +}
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index b69f926..12edaf8 100644
+index 892e4a97c..a826dd412 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
 @@ -17,6 +17,7 @@
@@ -40,7 +40,7 @@ index b69f926..12edaf8 100644
  #include <cstdarg>
  #include <cstdio>
  #include "ggml-backend-impl.h"
-@@ -5609,10 +5610,8 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -7369,10 +7370,8 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
          }
          cl_ulong local_mem = 0;
          clGetDeviceInfo(backend_ctx->device, CL_DEVICE_LOCAL_MEM_SIZE, sizeof(local_mem), &local_mem, NULL);

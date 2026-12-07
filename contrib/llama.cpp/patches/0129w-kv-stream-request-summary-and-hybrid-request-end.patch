@@ -1,7 +1,10 @@
+0129w: w kv stream request summary and hybrid request end
+
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index c0ec786f9..0ba44fd85 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -11691,6 +11691,24 @@
+@@ -15132,6 +15132,24 @@ static void ggml_cl_ngpt_fused(ggml_backend_t backend, ggml_tensor * const * n)
      backend_ctx->enqueue_ndrange_kernel(k, 1, gws, lws, y);
  }
  
@@ -26,7 +29,7 @@ diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-op
  static void ggml_cl_fewq_prepass(ggml_backend_opencl_context * ctx, const ggml_cgraph * cgraph);   // 0115
  // 0129n: defined below, used by graph_compute's chain walk
  static bool ggml_cl_fa_paged_overlap_on();
-@@ -11708,17 +11726,16 @@
+@@ -15149,17 +15167,16 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
          }
          o.issued.assign(o.chain.size(), 0);
          o.cur = 0;
@@ -54,7 +57,7 @@ diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-op
          o.issued_n = o.fell_back = 0;
          o.v_nodes = o.v_bytes = o.v_mismatch = 0;
          o.last_n = (int) o.chain.size();
-@@ -24057,10 +24074,11 @@
+@@ -30471,10 +30488,11 @@ static void ggml_cl_fa_paged_verify(ggml_backend_opencl_context * ctx, const ggm
      }
      CL_CHECK(clReleaseMemObject(rowsbuf));
      CL_CHECK(clReleaseMemObject(out));
@@ -67,96 +70,11 @@ diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-op
          GGML_LOG_WARN("%s: paged FA verify self-test (VERIFY=2): one host byte flipped on node %d; "
                  "expect exactly 1 mismatching chunk, got %lld\n", __func__, node, (long long) bad);
      }
-diff --git a/src/llama-kv-stream.cpp b/src/llama-kv-stream.cpp
---- a/src/llama-kv-stream.cpp
-+++ b/src/llama-kv-stream.cpp
-@@ -305,6 +305,9 @@
- // requests: clear() is not the call a served request ends with. The cache's seq_rm releases
- // the sequence's cells, so that is where the request's last counts are logged; clear() prints
- // through it too (a cleared cache was a request's end as well).
-+// 0129w: the OpenCL backend's request totals (weak: a build without that backend links)
-+extern "C" void ggml_backend_opencl_fa_paged_summary(void) __attribute__((weak));
-+
- void llama_kv_stream::request_end() {
-     // 0129r: unconditional. 0129m gated this on logged_first, and a served request that
-     // streams after one already logged leaves that flag set -- its own prepare() line is
-@@ -316,6 +319,7 @@
-             __func__, att_last, att_last - streamed_last, streamed_last, moved, streamed_last,
-             n_pages - n_streamed, n_pages);
-     logged_first = logged_stream = false;
-+    if (ggml_backend_opencl_fa_paged_summary) ggml_backend_opencl_fa_paged_summary();
- }
- 
- void llama_kv_stream::clear() {
-diff --git a/src/llama-memory-hybrid.h b/src/llama-memory-hybrid.h
---- a/src/llama-memory-hybrid.h
-+++ b/src/llama-memory-hybrid.h
-@@ -61,6 +61,7 @@
-     bool get_can_shift() const override;
- 
-     void clear(bool data) override;
-+    void request_end() override;   // 0129w: the attention cache carries the KV stream
- 
-     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
-     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
-diff --git a/src/llama-memory-hybrid.cpp b/src/llama-memory-hybrid.cpp
---- a/src/llama-memory-hybrid.cpp
-+++ b/src/llama-memory-hybrid.cpp
-@@ -138,6 +138,12 @@
-     return mem_attn->get_can_shift();
- }
- 
-+// 0129w: llama_memory_i's request_end is a no-op, and a hybrid model's memory is this
-+// wrapper: a served completion's request_end must reach the attention cache's KV stream.
-+void llama_memory_hybrid::request_end() {
-+    if (mem_attn) mem_attn->request_end();
-+}
-+
- void llama_memory_hybrid::clear(bool data) {
-     mem_attn->clear(data);
-     mem_recr->clear(data);
-diff --git a/src/llama-memory-hybrid-iswa.h b/src/llama-memory-hybrid-iswa.h
---- a/src/llama-memory-hybrid-iswa.h
-+++ b/src/llama-memory-hybrid-iswa.h
-@@ -59,6 +59,7 @@
-     bool get_can_shift() const override;
- 
-     void clear(bool data) override;
-+    void request_end() override;   // 0129w: the attention cache carries the KV stream
- 
-     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
-     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
-diff --git a/src/llama-memory-hybrid-iswa.cpp b/src/llama-memory-hybrid-iswa.cpp
---- a/src/llama-memory-hybrid-iswa.cpp
-+++ b/src/llama-memory-hybrid-iswa.cpp
-@@ -140,6 +140,12 @@
-     return mem_attn->get_can_shift();
- }
- 
-+// 0129w: llama_memory_i's request_end is a no-op, and a hybrid model's memory is this
-+// wrapper: a served completion's request_end must reach the attention cache's KV stream.
-+void llama_memory_hybrid_iswa::request_end() {
-+    if (mem_attn) mem_attn->request_end();
-+}
-+
- void llama_memory_hybrid_iswa::clear(bool data) {
-     mem_attn->clear(data);
-     mem_recr->clear(data);
-diff --git a/src/llama-kv-cache-iswa.h b/src/llama-kv-cache-iswa.h
---- a/src/llama-kv-cache-iswa.h
-+++ b/src/llama-kv-cache-iswa.h
-@@ -66,6 +66,7 @@
-     bool get_can_shift() const override;
- 
-     void clear(bool data) override;
-+    void request_end() override;   // 0129w: both caches carry their stream
- 
-     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
-     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
 diff --git a/src/llama-kv-cache-iswa.cpp b/src/llama-kv-cache-iswa.cpp
+index 8ce8e0165..7a9e1f16d 100644
 --- a/src/llama-kv-cache-iswa.cpp
 +++ b/src/llama-kv-cache-iswa.cpp
-@@ -105,6 +105,13 @@
+@@ -105,6 +105,13 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
              hparams.n_swa, hparams.swa_type, mem_other_swa, filter_swa, reuse, share);
  }
  
@@ -170,3 +88,95 @@ diff --git a/src/llama-kv-cache-iswa.cpp b/src/llama-kv-cache-iswa.cpp
  void llama_kv_cache_iswa::clear(bool data) {
      kv_base->clear(data);
      kv_swa ->clear(data);
+diff --git a/src/llama-kv-cache-iswa.h b/src/llama-kv-cache-iswa.h
+index 65aba2af7..e7e903347 100644
+--- a/src/llama-kv-cache-iswa.h
++++ b/src/llama-kv-cache-iswa.h
+@@ -66,6 +66,7 @@ public:
+     bool get_can_shift() const override;
+ 
+     void clear(bool data) override;
++    void request_end() override;   // 0129w: both caches carry their stream
+ 
+     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
+     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
+diff --git a/src/llama-kv-stream.cpp b/src/llama-kv-stream.cpp
+index 5979b7453..11c01483b 100644
+--- a/src/llama-kv-stream.cpp
++++ b/src/llama-kv-stream.cpp
+@@ -305,6 +305,9 @@ std::vector<llama_kv_stream::run> llama_kv_stream::runs(uint32_t n_kv) const {
+ // requests: clear() is not the call a served request ends with. The cache's seq_rm releases
+ // the sequence's cells, so that is where the request's last counts are logged; clear() prints
+ // through it too (a cleared cache was a request's end as well).
++// 0129w: the OpenCL backend's request totals (weak: a build without that backend links)
++extern "C" void ggml_backend_opencl_fa_paged_summary(void) __attribute__((weak));
++
+ void llama_kv_stream::request_end() {
+     // 0129r: unconditional. 0129m gated this on logged_first, and a served request that
+     // streams after one already logged leaves that flag set -- its own prepare() line is
+@@ -316,6 +319,7 @@ void llama_kv_stream::request_end() {
+             __func__, att_last, att_last - streamed_last, streamed_last, moved, streamed_last,
+             n_pages - n_streamed, n_pages);
+     logged_first = logged_stream = false;
++    if (ggml_backend_opencl_fa_paged_summary) ggml_backend_opencl_fa_paged_summary();
+ }
+ 
+ void llama_kv_stream::clear() {
+diff --git a/src/llama-memory-hybrid-iswa.cpp b/src/llama-memory-hybrid-iswa.cpp
+index 569a09ee2..2670e8796 100644
+--- a/src/llama-memory-hybrid-iswa.cpp
++++ b/src/llama-memory-hybrid-iswa.cpp
+@@ -142,6 +142,12 @@ bool llama_memory_hybrid_iswa::get_can_shift() const {
+     return mem_attn->get_can_shift();
+ }
+ 
++// 0129w: llama_memory_i's request_end is a no-op, and a hybrid model's memory is this
++// wrapper: a served completion's request_end must reach the attention cache's KV stream.
++void llama_memory_hybrid_iswa::request_end() {
++    if (mem_attn) mem_attn->request_end();
++}
++
+ void llama_memory_hybrid_iswa::clear(bool data) {
+     mem_attn->clear(data);
+     mem_recr->clear(data);
+diff --git a/src/llama-memory-hybrid-iswa.h b/src/llama-memory-hybrid-iswa.h
+index 52c885ac9..51216c99a 100644
+--- a/src/llama-memory-hybrid-iswa.h
++++ b/src/llama-memory-hybrid-iswa.h
+@@ -59,6 +59,7 @@ public:
+     bool get_can_shift() const override;
+ 
+     void clear(bool data) override;
++    void request_end() override;   // 0129w: the attention cache carries the KV stream
+ 
+     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
+     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
+diff --git a/src/llama-memory-hybrid.cpp b/src/llama-memory-hybrid.cpp
+index 23f7ec937..ccca5e93f 100644
+--- a/src/llama-memory-hybrid.cpp
++++ b/src/llama-memory-hybrid.cpp
+@@ -141,6 +141,12 @@ bool llama_memory_hybrid::get_can_shift() const {
+     return mem_attn->get_can_shift();
+ }
+ 
++// 0129w: llama_memory_i's request_end is a no-op, and a hybrid model's memory is this
++// wrapper: a served completion's request_end must reach the attention cache's KV stream.
++void llama_memory_hybrid::request_end() {
++    if (mem_attn) mem_attn->request_end();
++}
++
+ void llama_memory_hybrid::clear(bool data) {
+     mem_attn->clear(data);
+     mem_recr->clear(data);
+diff --git a/src/llama-memory-hybrid.h b/src/llama-memory-hybrid.h
+index 6fa0aa555..b0bea2cda 100644
+--- a/src/llama-memory-hybrid.h
++++ b/src/llama-memory-hybrid.h
+@@ -62,6 +62,7 @@ public:
+     bool get_can_shift() const override;
+ 
+     void clear(bool data) override;
++    void request_end() override;   // 0129w: the attention cache carries the KV stream
+ 
+     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
+     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;

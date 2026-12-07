@@ -1,10 +1,10 @@
 0190: the wide int8 expert tile's kernel: one work-group a (route tile, 512-column band), 16 sub-groups of 16 lanes, two columns a lane. A 2,304-row expert is 5 bands instead of 18, so a tile's staged block is filled once for 512 columns rather than four times, and a launch's work-groups are 5 of 18. Its own program (mul_mm_kq_i8_wide.cl), built only when GGML_OPENCL_KQ_MM_ID_I8_WIDE asks; unset keeps the narrow tile. Design followed from trellis-serve xpu/csrc/exl3_moe.sycl @8f8e2fcc (MIT), no code copied.
 
 diff --git a/ggml/src/ggml-opencl/CMakeLists.txt b/ggml/src/ggml-opencl/CMakeLists.txt
-index 9e22349..a1c914b 100644
+index c8b5b8b7f..8c48c2f28 100644
 --- a/ggml/src/ggml-opencl/CMakeLists.txt
 +++ b/ggml/src/ggml-opencl/CMakeLists.txt
-@@ -143,6 +143,7 @@ set(GGML_OPENCL_KERNELS
+@@ -296,6 +296,7 @@ set(GGML_OPENCL_KERNELS
      mul_mv_iq_q8_1
      mul_mm_kq_f16
      mul_mm_kq_i8
@@ -14,7 +14,7 @@ index 9e22349..a1c914b 100644
      mul_mm_kq_2d
 diff --git a/ggml/src/ggml-opencl/kernels/mul_mm_kq_i8_wide.cl b/ggml/src/ggml-opencl/kernels/mul_mm_kq_i8_wide.cl
 new file mode 100644
-index 0000000..7cf4611
+index 000000000..7cf46118e
 --- /dev/null
 +++ b/ggml/src/ggml-opencl/kernels/mul_mm_kq_i8_wide.cl
 @@ -0,0 +1,197 @@

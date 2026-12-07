@@ -1,7 +1,10 @@
+0129p: p kv stream request end api
+
 diff --git a/include/llama.h b/include/llama.h
+index 54d4b4993..0638c2d87 100644
 --- a/include/llama.h
 +++ b/include/llama.h
-@@ -853,6 +853,11 @@
+@@ -880,6 +880,11 @@ extern "C" {
                   llama_pos p0,
                   llama_pos p1);
  
@@ -14,9 +17,10 @@ diff --git a/include/llama.h b/include/llama.h
      // p0 < 0 : [0,  p1]
      // p1 < 0 : [p0, inf)
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index be79ddd45..581866a48 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -5531,6 +5531,15 @@
+@@ -6075,6 +6075,15 @@ void llama_memory_clear(llama_memory_t mem, bool data) {
      mem->clear(data);
  }
  
@@ -32,37 +36,12 @@ diff --git a/src/llama-context.cpp b/src/llama-context.cpp
  bool llama_memory_seq_rm(
          llama_memory_t mem,
            llama_seq_id seq_id,
-diff --git a/src/llama-memory.h b/src/llama-memory.h
---- a/src/llama-memory.h
-+++ b/src/llama-memory.h
-@@ -82,6 +82,10 @@
- 
-     virtual ~llama_memory_i() = default;
- 
-+    // 0129p: a request's end, for a memory that keeps a log across requests (the KV
-+    // stream); a memory without one does nothing
-+    virtual void request_end() {}
-+
-     // split the input batch into a set of ubatches and verify that they can fit into the cache
-     // return a context object containing the ubatches and memory state required to process them
-     // check the llama_memory_context_i::get_status() for the result
-diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
---- a/src/llama-kv-cache.h
-+++ b/src/llama-kv-cache.h
-@@ -142,6 +142,8 @@
-     bool get_can_shift() const override;
- 
-     void clear(bool data) override;
-+    // 0129p: the stream's log at a served request's end (arcint calls it after the completion)
-+    void request_end();
- 
-     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
-     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 5f3bc83c1..f4a50fb9e 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
-@@ -467,6 +467,12 @@
-     debug = LLAMA_KV_CACHE_DEBUG ? atoi(LLAMA_KV_CACHE_DEBUG) : 0;
+@@ -522,6 +522,12 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
+     }
  }
  
 +void llama_kv_cache::request_end() {
@@ -74,3 +53,31 @@ diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
  void llama_kv_cache::clear(bool data) {
      for (uint32_t s = 0; s < n_stream; ++s) {
          v_cells[s].reset();
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index 37809bff8..080645b44 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -144,6 +144,8 @@ public:
+     bool get_can_shift() const override;
+ 
+     void clear(bool data) override;
++    // 0129p: the stream's log at a served request's end (arcint calls it after the completion)
++    void request_end();
+ 
+     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
+     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
+diff --git a/src/llama-memory.h b/src/llama-memory.h
+index 37d01ed11..a54b85bbb 100644
+--- a/src/llama-memory.h
++++ b/src/llama-memory.h
+@@ -113,6 +113,10 @@ struct llama_memory_i {
+ 
+     virtual ~llama_memory_i() = default;
+ 
++    // 0129p: a request's end, for a memory that keeps a log across requests (the KV
++    // stream); a memory without one does nothing
++    virtual void request_end() {}
++
+     // split the input batch into a set of ubatches and verify that they can fit into the cache
+     // return a context object containing the ubatches and memory state required to process them
+     // check the llama_memory_context_i::get_status() for the result

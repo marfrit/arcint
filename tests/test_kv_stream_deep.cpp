@@ -2,7 +2,7 @@
 // layers over a context whose pages STREAM (the pool smaller than the context),
 // at the agent's shapes, q8_0 K / q4_0 V and f16. The streamed run's attention
 // output is compared byte for byte with an all-resident run over the same bytes.
-// Window 273 (B60): at 261,000 tokens a served chain answered garbage where
+// A card window (B60): at 261,000 tokens a served chain answered garbage where
 // every depth that fits the pool answered right -- the depth where pages moved.
 // This is the device-free arm of that finding: the CPU paged path moves each
 // layer's pages into the shared ring before its attention (0123zzzzz3), and the
@@ -167,7 +167,7 @@ void arm(ggml_type tk, ggml_type tv) {
     s2.set_input_pages(pages2);
     {
         // 0129c: the stream's line says pages sit in slots; the TABLE the kernel reads
-        // must carry them (window 275b read an all-zero table). Both are filled from
+        // must carry them (a card window read an all-zero table). Both are filled from
         // the same state, so a table entry is -1-ring for a streamed page, a slot
         // otherwise -- a table that disagrees with the plan sends the kernel elsewhere.
         const int32_t * pl = (const int32_t *) s1.plan()->data;
@@ -199,7 +199,7 @@ void arm(ggml_type tk, ggml_type tv) {
     }
 }
 
-// 0129c: window 275b -- a request AFTER a streamed one answers wrong although its
+// 0129c: a card window -- a request AFTER a streamed one answers wrong although its
 // own stream line says "0 streamed, 0 page moves". The CPU arm: stream a six-page
 // context, clear, serve a one-page request, and compare with a fresh stream that
 // never streamed anything. A residency bookkeeping left stale by the streamed

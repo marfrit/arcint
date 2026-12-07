@@ -1,5 +1,7 @@
+0206: diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
+
 diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
-index 5ef500b..723dd0f 100644
+index a4b426f90..da95cd988 100644
 --- a/src/models/inkling2.cpp
 +++ b/src/models/inkling2.cpp
 @@ -5,6 +5,10 @@
@@ -13,7 +15,7 @@ index 5ef500b..723dd0f 100644
  void llama_model_inkling2::load_arch_hparams(llama_model_loader & ml) {
      ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
      ml.get_key(LLM_KV_ATTENTION_QK_CLIP,           hparams.f_qk_clip);
-@@ -191,9 +195,52 @@ void llama_model_inkling2::graph::write_res_block(ggml_tensor * block, int j) {
+@@ -208,9 +212,54 @@ void llama_model_inkling2::graph::write_res_block(ggml_tensor * block, int j) {
          ggml_view_3d(ctx0, stack, n_embd, 1, n_tokens, stack->nb[1], stack->nb[2], (n_slot - 1 - j)*stack->nb[1])));
  }
  
@@ -42,9 +44,11 @@ index 5ef500b..723dd0f 100644
 +    if (mixed->op == GGML_OP_DEPTH_MIX) {
 +        return ggml_depth_mix_column(ctx, mixed, col);
 +    }
-+    ggml_tensor * view = ggml_view_2d(ctx, mixed, n_embd, n_tokens, mixed->nb[2], col*mixed->nb[1]);
++    // the chain's mix() returns [n_queries, n_embd, n_tokens] since upstream 396ed2cce (the scores as src0): column
++    // col is every n_queries-th value, read as upstream's readers read it (a view, its copy, the 2-D shape)
++    ggml_tensor * view = ggml_view_3d(ctx, mixed, 1, n_embd, n_tokens, mixed->nb[1], mixed->nb[2], col*mixed->nb[0]);
 +    GGML_ASSERT(ggml_view_within_src(view));
-+    return ggml_cont(ctx, view);
++    return ggml_reshape_2d(ctx, ggml_cont(ctx, view), n_embd, n_tokens);
 +}
 +
 +// one DOWNGRADE line a key: the reason the arm did not take this call's shapes
@@ -67,7 +71,7 @@ index 5ef500b..723dd0f 100644
      if (!stack) {
          stack = res_stack_tensor();
      }
-@@ -202,6 +249,25 @@ ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *>
+@@ -219,6 +268,25 @@ ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *>
      const int64_t n_block = (int64_t) blocks.size();
      GGML_ASSERT(n_block + 1 <= stack->ne[1]);
  
@@ -93,19 +97,19 @@ index 5ef500b..723dd0f 100644
      // cur goes to the last row, the blocks are already in their rows from the block starts
      ggml_build_forward_expand(gf, ggml_cpy(ctx0,
          ggml_reshape_2d(ctx0, cur, n_embd, n_tokens),
-@@ -316,8 +382,10 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+@@ -341,8 +409,10 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
      const int64_t n_embd_k_gqa = n_embd_head*n_head_kv;
  
      // the message of controller ctrl, [n_embd, n_tokens]
 +    // messages is a mix result (inkling2-loop.cpp): the chain's [n_embd, LOOP_CTRL_COUNT,
 +    // n_tokens] or the arm's [n_embd, n_tokens, LOOP_CTRL_COUNT]
      auto message = [&](int ctrl) {
--        return ggml_cont(ctx0, ggml_view_2d(ctx0, messages, n_embd, n_tokens, messages->nb[2], ctrl*messages->nb[1]));
+-        return ggml_reshape_2d(ctx0, ggml_cont(ctx0, ggml_view_3d(ctx0, messages, 1, n_embd, n_tokens, messages->nb[1], messages->nb[2], ctrl*messages->nb[0])), n_embd, n_tokens);
 +        return inkling2_mix_column(ctx0, messages, ctrl, n_embd, n_tokens);
      };
  
      ggml_tensor * state   = recr->mctx->get_r_l(il);
-@@ -328,10 +396,17 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+@@ -353,10 +423,17 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
  
      // attention inputs: SWA layers mix one, full-attention layers one each for Q, K and V
      ggml_tensor * inputs[3] = {cur, cur, cur};
@@ -120,12 +124,12 @@ index 5ef500b..723dd0f 100644
 +        ggml_tensor * mixed = mix(blocks, cur, layer.attn_res_query, nullptr, fuse_norm ? layer.attn_norm : nullptr);
 +        attn_norm_fused = mixed->op == GGML_OP_DEPTH_MIX && mixed->src[3] != nullptr;
          for (int j = 0; j < 3; ++j) {
--            inputs[j] = ggml_cont(ctx0, ggml_view_2d(ctx0, mixed, n_embd, n_tokens, mixed->nb[2], (is_swa ? 0 : j)*mixed->nb[1]));
+-            inputs[j] = ggml_reshape_2d(ctx0, ggml_cont(ctx0, ggml_view_3d(ctx0, mixed, 1, n_embd, n_tokens, mixed->nb[1], mixed->nb[2], (is_swa ? 0 : j)*mixed->nb[0])), n_embd, n_tokens);
 +            inputs[j] = inkling2_mix_column(ctx0, mixed, is_swa ? 0 : j, n_embd, n_tokens);
          }
      }
  
-@@ -347,7 +422,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+@@ -372,7 +449,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
              inputs[j] = build_norm(inputs[j], layer.attn_norm, nullptr, LLM_NORM_RMS, il);
          }
      } else if (is_swa) {
@@ -136,7 +140,7 @@ index 5ef500b..723dd0f 100644
          inputs[1] = inputs[2] = inputs[0];
      } else {
          inputs[0] = build_norm(inputs[0], layer.attn_q_inp_norm, nullptr, LLM_NORM_RMS, il);
-@@ -507,11 +584,15 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+@@ -536,11 +615,15 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
      cb(ffn_inp, "ffn_inp", il);
  
      // MoE
@@ -154,7 +158,7 @@ index 5ef500b..723dd0f 100644
  
      cur = build_moe_ffn(cur,
              layer.ffn_gate_inp,
-@@ -541,8 +622,12 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+@@ -568,8 +651,12 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
  }
  
  void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vector<ggml_tensor *> & blocks) {
@@ -167,13 +171,13 @@ index 5ef500b..723dd0f 100644
 +        cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
 +    }
  
-     if (inp_out_ids) {
-         cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+     // DSpark target features: the last one is the final norm output of every token
+     res->t_layer_inp[n_layer] = cur;
 diff --git a/src/models/models.h b/src/models/models.h
-index 86397b1..c33bd28 100644
+index 94a9cc101..0035c37d1 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
-@@ -2301,7 +2301,7 @@ struct llama_model_inkling2 : public llama_model_base {
+@@ -2739,7 +2739,7 @@ struct llama_model_inkling2 : public llama_model_base {
      struct graph : public llm_graph_context {
          graph(const llm_graph_params & params);
          ggml_tensor * mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query,
@@ -183,11 +187,11 @@ index 86397b1..c33bd28 100644
          ggml_tensor * convolve(
                  ggml_tensor * cur,
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 33e79ea..956e4f7 100644
+index b378e08fc..8f10465e2 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -455,6 +455,12 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
-     llama_build_and_test(test-alloc.cpp LINK ggml)
+@@ -526,6 +526,12 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
+     llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
  endif()
  
 +# patch 0206: the depth-mix arm's rule (ggml_depth_mix_refuse / ggml_depth_mix_switch)
@@ -201,7 +205,7 @@ index 33e79ea..956e4f7 100644
      target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
 diff --git a/tests/test-depth-mix.cpp b/tests/test-depth-mix.cpp
 new file mode 100644
-index 0000000..e673c15
+index 000000000..e673c1511
 --- /dev/null
 +++ b/tests/test-depth-mix.cpp
 @@ -0,0 +1,244 @@

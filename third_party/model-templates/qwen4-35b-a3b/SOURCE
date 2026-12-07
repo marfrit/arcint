@@ -1,0 +1,18 @@
+chat_template.jinja: the chat_template metadata of unsloth/Qwen4-35B-A3B-GGUF, revision 85a51187
+(UD-Q4_K_M), extracted unchanged. Licence: Apache License 2.0,
+https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/85a51187/LICENSE
+Used by tests/test_qwen4_template.cpp.
+
+The expected strings there were rendered from this file by Python Jinja2 3.1.6, set up as
+transformers' apply_chat_template sets it up: jinja2.sandbox.ImmutableSandboxedEnvironment with
+trim_blocks=True, lstrip_blocks=True, extensions jinja2.ext.loopcontrols and a `generation` tag that
+renders its body, the tojson filter as json.dumps(x, ensure_ascii=False, indent=None, separators=None,
+sort_keys=False), raise_exception as a global; render(messages=..., tools=..., add_generation_prompt=True,
+bos_token="", eos_token="").
+
+The inputs are the ones arcint's backend builds (src/exec/chat_json.h): chat_messages_json's messages and
+chat_tools_json's tools. chat_tools_json builds nlohmann::json, whose objects keep their keys sorted, so in
+the tool-call case the tools block reads {"function": {"description": ..., "name": ..., "parameters": ...},
+"type": "function"}. transformers renders a client's tool dict in its own key order (usually
+{"type": "function", "function": {"name": ..., "description": ..., "parameters": ...}}), so arcint's
+prompt text for a request with tools differs from an HF render of the same request in that block.

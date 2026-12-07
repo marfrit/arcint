@@ -1,8 +1,10 @@
+0129h: h kv stream paged read bounds and request end log
+
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 390610e..39bfd54 100644
+index 1e2349466..35186bf33 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -23668,6 +23668,35 @@ static void ggml_cl_fa_kv_stream_pages(ggml_backend_opencl_context * backend_ctx
+@@ -30082,6 +30082,35 @@ static void ggml_cl_fa_kv_stream_pages(ggml_backend_opencl_context * backend_ctx
                  "k_buf %zu off %llu, v_buf %zu off %llu, hk %zu, hv %zu\n", __func__, (int) n_pages, ps,
                  (int) (ring_k->ne[1]/ps), kb, vb, rb, rvb, k_size, (unsigned long long) k_off,
                  v_size, (unsigned long long) v_off, hk_size, hv_size);
@@ -39,7 +41,7 @@ index 390610e..39bfd54 100644
      for (int64_t p = 0; p < n_pages; ++p) {
          const int32_t row = pl[p];
 diff --git a/src/llama-kv-stream.cpp b/src/llama-kv-stream.cpp
-index 2b9841a..a39cbde 100644
+index 2b9841ae9..a39cbde03 100644
 --- a/src/llama-kv-stream.cpp
 +++ b/src/llama-kv-stream.cpp
 @@ -240,6 +240,8 @@ void llama_kv_stream::prepare(const std::vector<uint32_t> & cells, uint32_t n_kv
@@ -69,7 +71,7 @@ index 2b9841a..a39cbde 100644
      logged_first = logged_stream = false;
      layout_id++;
 diff --git a/src/llama-kv-stream.h b/src/llama-kv-stream.h
-index baffcc6..9d26d0e 100644
+index baffcc6d5..9d26d0e0e 100644
 --- a/src/llama-kv-stream.h
 +++ b/src/llama-kv-stream.h
 @@ -160,6 +160,7 @@ private:

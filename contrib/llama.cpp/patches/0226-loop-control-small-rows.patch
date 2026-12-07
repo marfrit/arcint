@@ -1,10 +1,10 @@
 0226: the fused loop controller (GGML_OP_LOOP_CONTROL, 0221) for 1 .. 8 rows: a decode step, a draft's verify rows, a short prompt tail. That is the range the reference fuses (the vLLM-XPU Inkling port's loop_control.sycl, check_rows: 1 .. 8 rows) and the one 0221 left on the chain (it emitted the op for more than 8 rows only). 0221's kernel owns a work-group a Xe core, so at most 8 rows are ONE work-group: one core reading the control's 2.36 MB of weights. The small pair spreads the work as the reference does, in two launches (loop_control_small.cl): kernel_loop_control_gate, a work-group of 64 lanes a (row, half, output) - the half's down product and its sum of squares in one pass, the partial s_h*(Wd_h[r] . x_h) to a scratch [T][2][64] of the backend context - and kernel_loop_control_out, a lane a column - the two partials summed to g, the gain and forget products, tanh and the combine, T rows in one pass over the weight rows (row templates 1, 2, 4, 8). The switch stays GGML_OPENCL_LOOP_CONTROL: 1, f32 and all-layers now emit the op from one row; f32-t2 from two rows (one-row decode keeps the chain); f32-prompt is 0221's range (more than 8 rows); f32-onewg emits from one row and serves at most 8 rows with 0221's one-work-group kernel (the geometry's comparison arm); bf16 is unchanged (more than 8 rows, its own kernel). Unset, nothing changes: the chain is emitted node for node. ggml.h/ggml.c: ggml_loop_control_min_rows, ggml_loop_control_small_on, the plan's small launch. The model: n_tokens >= the switch's least row count, every other guard as it was. A second TAKEN line, WARN once a process: "loop_control: TAKEN opencl f32 small two-launch rows=.. gate_wg=.. out_tr=..". Reds through GGML_OPENCL_LOOP_CONTROL_OPTS=-DLOOP_CONTROL_RED=n: 1 - 4 as 0221's, 6 (the scratch's row step) and 7 (the tail row not stored) for 2 .. 8 rows. test-backend-ops: LOOP_CONTROL cases at 2, 3, 4, 5, 6, 8 rows (plain, a mix column's view; 6 rows is the verify of a 5-token draft), rows at a padded step (view=2) at 1 .. 57 rows, twins at 1, 2, 4, 6, 8 rows, perf cases op against chain at 1, 2, 4, 6, 8 rows.
 
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index ed4ad33..0607d59 100644
+index bb4c198bf..5e30f0e2f 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
-@@ -1924,7 +1924,8 @@ extern "C" {
+@@ -1750,7 +1750,8 @@ extern "C" {
      // when covered, else a fixed reason for the DOWNGRADE line. Covered: F32 everywhere, n_embd a
      // multiple of 256 (16 K-split parts of a half, each a multiple of 16), rank 64, cur and msg
      // [n_embd, T] with contiguous rows at any row step (a mix column's view), the three weights
@@ -14,7 +14,7 @@ index ed4ad33..0607d59 100644
      GGML_API const char * ggml_loop_control_refuse(const struct ggml_tensor * cur,
                                                     const struct ggml_tensor * msg,
                                                     const struct ggml_tensor * down,
-@@ -1940,6 +1941,19 @@ extern "C" {
+@@ -1766,6 +1767,19 @@ extern "C" {
      GGML_API int  ggml_loop_control_mode(const char * env_value);
      GGML_API bool ggml_loop_control_all_layers(const char * env_value);
  
@@ -34,7 +34,7 @@ index ed4ad33..0607d59 100644
      // the capability a backend declares through its registry's get_proc_address (any non-null
      // pointer) when it serves GGML_OP_LOOP_CONTROL; the model emits the op only on such a layer
      #define GGML_LOOP_CONTROL_CAPABILITY_PROC "ggml_backend_loop_control"
-@@ -1951,6 +1965,15 @@ extern "C" {
+@@ -1777,6 +1791,15 @@ extern "C" {
      #define GGML_LOOP_CONTROL_RANK     64
      #define GGML_LOOP_CONTROL_ROWS_MAX 64
  
@@ -50,7 +50,7 @@ index ed4ad33..0607d59 100644
      // what a launch reads and writes, from the node and the device's core count alone (no
      // device): the geometry, the strides the kernel is handed and the furthest byte each argument
      // reaches past its tensor's own offset. The OpenCL dispatch binds exactly these, and the host
-@@ -1965,6 +1988,13 @@ extern "C" {
+@@ -1791,6 +1814,13 @@ extern "C" {
          uint64_t nbw1, nbg1, nbf1;              // down, gain, forget row steps, bytes
          uint64_t reach_cur, reach_msg, reach_down, reach_gain, reach_forget, reach_dst;   // bytes
          uint64_t local_floats;  // g store (rows_wg*64) + K-split partials (NSG*16*16) + row sums (NSG*16)
@@ -65,22 +65,22 @@ index ed4ad33..0607d59 100644
      GGML_API void ggml_loop_control_plan_make(const struct ggml_tensor * dst, int n_cores,
                                                struct ggml_loop_control_plan * plan);
 diff --git a/ggml/src/ggml-opencl/CMakeLists.txt b/ggml/src/ggml-opencl/CMakeLists.txt
-index c1eac5e..52a91f7 100644
+index 517dc933c..cb8d1cb6f 100644
 --- a/ggml/src/ggml-opencl/CMakeLists.txt
 +++ b/ggml/src/ggml-opencl/CMakeLists.txt
-@@ -111,6 +111,7 @@ set(GGML_OPENCL_KERNELS
+@@ -189,6 +189,7 @@ set(GGML_OPENCL_KERNELS
      norm_clip
      depth_mix
      loop_control
 +    loop_control_small
      cpy
      cvt
-     diag_mask_inf
+     diag
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 61d33f9..3901fa0 100644
+index f320a0ed2..a0e4743fb 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -735,6 +735,9 @@ static void ggml_cl_depth_mix(ggml_backend_t backend, const ggml_tensor * blocks
+@@ -750,6 +750,9 @@ static void ggml_cl_depth_mix(ggml_backend_t backend, const ggml_tensor * blocks
  // 0221: the loop-controller arm, defined below; supports_op at the top reaches it
  static int ggml_cl_loop_control_mode();
  static cl_kernel ggml_cl_loop_control_kernel(ggml_backend_opencl_context * backend_ctx, const char ** why);
@@ -89,8 +89,8 @@ index 61d33f9..3901fa0 100644
 +static bool ggml_cl_loop_control_small_kernels(ggml_backend_opencl_context * backend_ctx, const char ** why);
  static void ggml_cl_loop_control(ggml_backend_t backend, const ggml_tensor * cur, const ggml_tensor * msg, ggml_tensor * dst);
  // 0178's bounds helper, defined below supports_op
- static void ggml_cl_bounds(const char * arm, const char * which, cl_mem buf, size_t upto);
-@@ -938,6 +941,7 @@ struct ggml_backend_opencl_context {
+ static void ggml_cl_bounds_always(const char * arm, const char * which, cl_mem buf, size_t upto);
+@@ -962,6 +965,7 @@ struct ggml_backend_opencl_context {
      ggml_cl_buffer prealloc_moe_combine_w;
      ggml_cl_buffer prealloc_kq_xq;   // q8_1 activation of the K-quant matvec: int8 codes
      ggml_cl_buffer prealloc_f32_splitk;   // K slices of the skinny F32 GEMM (ggml_cl_mul_mat_f32_skinny)
@@ -98,7 +98,7 @@ index 61d33f9..3901fa0 100644
      ggml_cl_buffer prealloc_fa_partial;   // flash-decoding partial records (split -> merge)
      ggml_cl_buffer prealloc_kq_xd;   // per-32 scale (float)
      ggml_cl_buffer prealloc_kq_xs;   // per-32 sum (float)
-@@ -1134,7 +1138,13 @@ struct ggml_backend_opencl_context {
+@@ -1177,7 +1181,13 @@ struct ggml_backend_opencl_context {
      cl_kernel kernel_loop_control = nullptr;
      bool        loop_control_tried  = false;     // per context (a device): a second device builds its own
      const char * loop_control_reason = nullptr;  // why the build was refused, for the DOWNGRADE line
@@ -112,8 +112,8 @@ index 61d33f9..3901fa0 100644
 +    int       loop_control_calls_graph = 0;   // GGML_OPENCL_LOOP_CONTROL_STATS=1: controls served a graph
      int       loop_control_nodes_graph = 0;   // and the nodes the graph handed it
      cl_kernel kernel_geglu, kernel_reglu, kernel_swiglu, kernel_swiglu_oai, kernel_swiglu_clamp, kernel_geglu_erf,
-               kernel_geglu_quick, kernel_geglu_f16, kernel_reglu_f16, kernel_swiglu_f16, kernel_swiglu_clamp_f16,
-@@ -13894,6 +13904,15 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+               kernel_geglu_quick, kernel_geglu_f16, kernel_reglu_f16, kernel_swiglu_f16, kernel_swiglu_oai_f16, kernel_swiglu_clamp_f16,
+@@ -17565,6 +17575,15 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                  return false;
              }
              const char * kwhy = nullptr;
@@ -129,7 +129,7 @@ index 61d33f9..3901fa0 100644
              if (ggml_cl_loop_control_kernel(backend_ctx, &kwhy) == nullptr) {
                  ggml_cl_downgrade("op=LOOP_CONTROL path=cpu reason=%s", kwhy ? kwhy : "not-built");
                  return false;
-@@ -22350,7 +22369,7 @@ static int ggml_cl_loop_control_mode() {
+@@ -27870,7 +27889,7 @@ static int ggml_cl_loop_control_mode() {
          const char * e = getenv("GGML_OPENCL_LOOP_CONTROL");
          const int m = ggml_loop_control_mode(e);
          if (m < 0) {
@@ -138,7 +138,7 @@ index 61d33f9..3901fa0 100644
              return 0;
          }
          return m;
-@@ -22417,6 +22436,64 @@ static cl_kernel ggml_cl_loop_control_kernel(ggml_backend_opencl_context * backe
+@@ -27937,6 +27956,64 @@ static cl_kernel ggml_cl_loop_control_kernel(ggml_backend_opencl_context * backe
      return backend_ctx->kernel_loop_control;
  }
  
@@ -203,7 +203,7 @@ index 61d33f9..3901fa0 100644
  static void ggml_cl_loop_control(ggml_backend_t backend, const ggml_tensor * cur, const ggml_tensor * msg, ggml_tensor * dst) {
      ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *)backend->context;
  
-@@ -22455,11 +22532,81 @@ static void ggml_cl_loop_control(ggml_backend_t backend, const ggml_tensor * cur
+@@ -27975,11 +28052,81 @@ static void ggml_cl_loop_control(ggml_backend_t backend, const ggml_tensor * cur
      ggml_cl_bounds_always("loop control", "forget", ef->data_device, (size_t) (offf + plan.reach_forget));
      ggml_cl_bounds_always("loop control", "dst",    ed->data_device, (size_t) (offd + plan.reach_dst));
  
@@ -289,7 +289,7 @@ index 61d33f9..3901fa0 100644
      CL_CHECK(clSetKernelArg(kernel,  2, sizeof(cl_ulong), &nbc1));
 diff --git a/ggml/src/ggml-opencl/kernels/loop_control_small.cl b/ggml/src/ggml-opencl/kernels/loop_control_small.cl
 new file mode 100644
-index 0000000..199675a
+index 000000000..199675a1a
 --- /dev/null
 +++ b/ggml/src/ggml-opencl/kernels/loop_control_small.cl
 @@ -0,0 +1,253 @@
@@ -547,10 +547,10 @@ index 0000000..199675a
 +    }
 +}
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 488323c..7c74694 100644
+index 07f2bacc1..8d277d9dd 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
-@@ -4431,9 +4431,33 @@ int ggml_loop_control_mode(const char * env_value) {
+@@ -4469,9 +4469,33 @@ int ggml_loop_control_mode(const char * env_value) {
      if (strcmp(env_value, "1") == 0 || strcmp(env_value, "f32") == 0 || strcmp(env_value, "all-layers") == 0) {
          return 1;
      }
@@ -584,7 +584,7 @@ index 488323c..7c74694 100644
  bool ggml_loop_control_all_layers(const char * env_value) {
      return env_value != NULL && strcmp(env_value, "all-layers") == 0;
  }
-@@ -4491,6 +4515,17 @@ void ggml_loop_control_plan_make(const struct ggml_tensor * dst, int n_cores, st
+@@ -4529,6 +4553,17 @@ void ggml_loop_control_plan_make(const struct ggml_tensor * dst, int n_cores, st
      plan->local_floats = (uint64_t) rows*GGML_LOOP_CONTROL_RANK +
                           (uint64_t) GGML_LOOP_CONTROL_NSG*GGML_LOOP_CONTROL_SG*16 +
                           (uint64_t) GGML_LOOP_CONTROL_NSG*16;
@@ -603,10 +603,10 @@ index 488323c..7c74694 100644
  
  struct ggml_tensor * ggml_loop_control(
 diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
-index d6fdaaa..f994646 100644
+index 21af3499b..cefa15b77 100644
 --- a/src/models/inkling2.cpp
 +++ b/src/models/inkling2.cpp
-@@ -336,7 +336,10 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
+@@ -359,7 +359,10 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
  }
  
  // 0221: the loop controller's arm. GGML_OPENCL_LOOP_CONTROL set (ggml_loop_control_mode != 0)
@@ -618,7 +618,7 @@ index d6fdaaa..f994646 100644
  // declares the op (GGML_LOOP_CONTROL_CAPABILITY_PROC through its registry; the FA port's layer
  // guard, fa_port_layer_attaches): every other layer - the CPU, another GPU backend, a remote
  // one, no device - keeps the chain, so a CPU-only run with the knob set builds the graph it
-@@ -348,13 +351,18 @@ static int inkling2_loop_control_mode() {
+@@ -371,13 +374,18 @@ static int inkling2_loop_control_mode() {
          const char * e = getenv("GGML_OPENCL_LOOP_CONTROL");
          const int m = ggml_loop_control_mode(e);
          if (m < 0) {
@@ -638,7 +638,7 @@ index d6fdaaa..f994646 100644
  static bool inkling2_loop_control_all_layers() {
      static const bool all = ggml_loop_control_all_layers(getenv("GGML_OPENCL_LOOP_CONTROL"));
      return all;
-@@ -390,7 +398,7 @@ static void inkling2_loop_control_refused(const void * gf, const std::string & k
+@@ -413,7 +421,7 @@ static void inkling2_loop_control_refused(const void * gf, const std::string & k
  
  // mix a cross-pass message into a looped layer input: (1 - forget)*cur + gain*message, both gated on cur and message
  ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl, int il) {
@@ -648,10 +648,10 @@ index d6fdaaa..f994646 100644
          // the chain's products go through build_lora_mm: an adapter, a Hadamard rotation or a
          // precision entry on one of the three weights changes them, so the chain serves those
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 1fa0958..f53c695 100644
+index 5a7082dc7..b81293f82 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -7236,14 +7236,17 @@ struct test_depth_mix : public test_case {
+@@ -8801,14 +8801,17 @@ struct test_depth_mix_op : public test_case {
  //         BACKEND (both halves of the backend's own output), and on the CPU the same pair;
  // mode 2: the chain alone (the perf list's knob-off arm).
  // The shapes are the model's: n_embd 2304, rank 64; cur / msg are a mix column's view
@@ -672,7 +672,7 @@ index 1fa0958..f53c695 100644
  
      std::string vars() override {
          return VARS_TO_STR3(nt, mode, view);
-@@ -7280,7 +7283,7 @@ struct test_loop_control : public test_case {
+@@ -8845,7 +8848,7 @@ struct test_loop_control : public test_case {
          return (uint64_t) 2*nt*(2*2304*64 + 2*64*2304);
      }
  
@@ -681,7 +681,7 @@ index 1fa0958..f53c695 100644
  
      void initialize_tensors(ggml_context * ctx) override {
          std::mt19937 gen(2211);
-@@ -7314,12 +7317,16 @@ struct test_loop_control : public test_case {
+@@ -8879,12 +8882,16 @@ struct test_loop_control : public test_case {
  
      ggml_tensor * build_graph(ggml_context * ctx) override {
          const int64_t d = 2304, rank = 64;
@@ -702,7 +702,7 @@ index 1fa0958..f53c695 100644
          if (view) {
              ggml_set_name(cur, "cur");
              ggml_set_name(msg, "msg");
-@@ -13941,14 +13948,25 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -17373,14 +17380,25 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      // 8-row tail, more rows than one wave's work-groups hold at 1,027), plain and as a mix
      // column's view, then the twin against the unfused chain at the same row counts
      for (int64_t nt : {1, 7, 9, 16, 1024, 1027}) {
@@ -732,9 +732,9 @@ index 1fa0958..f53c695 100644
 +        test_cases.emplace_back(new test_loop_control(nt, 1, 1));
      }
  
-     test_cases.emplace_back(new test_diag_mask_inf(GGML_TYPE_F32, {10, 10, 1, 1}, 5));
-@@ -15236,8 +15254,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
- 
+ #if 0
+@@ -19218,8 +19236,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_Q4_0));
      // 0221: the loop controller, the op (one launch) against the chain it replaces (12 launches)
      for (int64_t nt : {1024, 1027}) {
 -        test_cases.emplace_back(new test_loop_control(nt, 0, true));

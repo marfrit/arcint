@@ -33,7 +33,7 @@ nlohmann::json assemble_renderer_material(const RendererMaterialParts& parts,
 // W6 follow-up 2: the cheap pre-flight at load. The canonical hash and the
 // served body's dump admit valid UTF-8 only; a vocabulary or template whose
 // text is not valid UTF-8 cannot serve the material. Checking it here keeps
-// `/props` honest from the first second instead of until the first GET. The
+// `/props` accurate from the first second instead of until the first GET. The
 // caller supplies one string view per id (the vocabulary's text) and the
 // template text; no copy.
 bool renderer_text_utf8_ok(int count, const std::function<std::string_view(int)>& text_of,

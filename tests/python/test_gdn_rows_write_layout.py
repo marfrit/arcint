@@ -26,7 +26,7 @@ check("generic kernel: the final state goes to the per-sequence base",
 check("generic kernel: snapshots use the per-sequence base", "target_slot * state_size_per_snap + state_out_base" in g)
 tb = open(os.path.join(os.environ.get("LLAMA_SRC", ""), "tests/test-backend-ops.cpp")).read()
 ev = tb[tb.index("make_test_cases_eval("):tb.index("make_test_cases_perf()")]
-check("test-backend-ops runs the rows cases in eval mode", ev.count("false, false, 1, true));") >= 3)
+check("test-backend-ops runs the rows cases in eval mode", ev.count("false, false, false, false, false, false, -20.0f, true));") >= 3)
 case = tb[tb.index("struct test_gated_delta_net : public test_case"):]
 case = case[:case.index("\n};\n")]
 check("0093: the row ids go through the backend, not t->data", "(int32_t *) t->data" not in case

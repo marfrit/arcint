@@ -1,7 +1,7 @@
 0173: the expert cache's projected bytes at a budget, for the spill guard's cache suggestion
 
 diff --git a/src/llama-expert-cache.cpp b/src/llama-expert-cache.cpp
-index 09c8a8a..2a8de6c 100644
+index 09c8a8ab5..2a8de6c81 100644
 --- a/src/llama-expert-cache.cpp
 +++ b/src/llama-expert-cache.cpp
 @@ -569,6 +569,7 @@ bool llama_expert_cache::init(llama_model & model, const llama_model_loader & ml
@@ -131,7 +131,7 @@ index 09c8a8a..2a8de6c 100644
      llama_expert_cache_stats s;
      s.decode_hits   = n_hits;
 diff --git a/src/llama-expert-cache.h b/src/llama-expert-cache.h
-index 37d9de2..82b1eea 100644
+index 37d9de2de..82b1eea51 100644
 --- a/src/llama-expert-cache.h
 +++ b/src/llama-expert-cache.h
 @@ -211,6 +211,9 @@ struct llama_expert_cache {
@@ -164,10 +164,10 @@ index 37d9de2..82b1eea 100644
  };
  
 diff --git a/src/llama-ext.h b/src/llama-ext.h
-index 5eb4700..215e3f6 100644
+index 034b36b84..a37caa7c4 100644
 --- a/src/llama-ext.h
 +++ b/src/llama-ext.h
-@@ -96,6 +96,11 @@ struct llama_device_memory_data {
+@@ -121,6 +121,11 @@ struct llama_device_memory_data {
  // TODO: convert to C-style data structure
  using llama_memory_breakdown = std::map<ggml_backend_buffer_type_t, llama_memory_breakdown_data>;
  
@@ -180,10 +180,10 @@ index 5eb4700..215e3f6 100644
  LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
  
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 8442bd6..40d924c 100644
+index 9230d76f8..4a92a7aa1 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -2114,6 +2114,11 @@ static void llama_expert_cache_info_from(const llama_expert_cache_stats & s, lla
+@@ -2247,6 +2247,11 @@ static void llama_expert_cache_info_from(const llama_expert_cache_stats & s, lla
      info->bank_bytes    = s.bank_bytes;
  }
  
@@ -195,8 +195,8 @@ index 8442bd6..40d924c 100644
  bool llama_model_expert_cache_info(const llama_model * model, llama_expert_cache_info * info) {
      if (model == nullptr || model->expert_caches.empty() || info == nullptr) {
          return false;
-@@ -3555,6 +3560,7 @@ int32_t llama_model_n_layer_nextn(const llama_model * model) {
-     return model->hparams.n_layer_nextn;
+@@ -3899,6 +3904,7 @@ llama_dflash_variant llama_model_dflash_variant(const llama_model * model) {
+     return LLAMA_DFLASH_VARIANT_NONE;
  }
  
 +

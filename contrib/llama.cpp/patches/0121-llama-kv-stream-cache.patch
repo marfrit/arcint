@@ -1,14 +1,10 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: arcint <dev@arcint.invalid>
-Date: Sat, 14 Nov 2026 00:00:00 +0000
-Subject: [PATCH] 0121-llama-kv-stream-cache
+0121: 0121-llama-kv-stream-cache
 
----
 diff --git a/include/llama.h b/include/llama.h
-index d91e93e..6ee488d 100644
+index 6e763859b..54d4b4993 100644
 --- a/include/llama.h
 +++ b/include/llama.h
-@@ -454,6 +454,11 @@ extern "C" {
+@@ -465,6 +465,11 @@ extern "C" {
          // batch's ubatches are cut so that ubatch tokens x cells stay within n_ubatch x n_kv_reserve:
          // a long context does not reserve a full-context prompt's buffers for the whole session
          uint32_t n_kv_reserve;
@@ -21,10 +17,10 @@ index d91e93e..6ee488d 100644
  
      struct llama_model_tensor_override {
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 48074d4..0a0ca8b 100644
+index eeba5ab99..be79ddd45 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -343,6 +343,7 @@ llama_context::llama_context(
+@@ -333,6 +333,7 @@ llama_context::llama_context(
      cparams.n_ubatch_reserve = std::min(cparams.n_ubatch, params.n_ubatch_reserve == 0 ? cparams.n_ubatch : params.n_ubatch_reserve);
      reserve_ubatch = cparams.n_ubatch_reserve;
      cparams.n_kv_reserve = params.n_kv_reserve == 0 ? 0 : GGML_PAD(params.n_kv_reserve, 256);
@@ -32,7 +28,7 @@ index 48074d4..0a0ca8b 100644
  
      cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
      cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
-@@ -5135,6 +5136,7 @@ llama_context_params llama_context_default_params() {
+@@ -5621,6 +5622,7 @@ llama_context_params llama_context_default_params() {
          /*.n_sampler                   =*/ 0,
          /*.ctx_other                   =*/ nullptr,
          /*.n_kv_reserve                =*/ 0,
@@ -41,7 +37,7 @@ index 48074d4..0a0ca8b 100644
  
      return result;
 diff --git a/src/llama-cparams.h b/src/llama-cparams.h
-index 8c7bb4a..6ded57e 100644
+index af59c43d1..5b4c5f1b1 100644
 --- a/src/llama-cparams.h
 +++ b/src/llama-cparams.h
 @@ -14,6 +14,7 @@ struct llama_cparams {
@@ -51,24 +47,32 @@ index 8c7bb4a..6ded57e 100644
 +    uint32_t kv_resident_size = 0; // KV streaming: device bytes of the resident pages (0119-0122)
      uint32_t n_seq_max;
      uint32_t n_rs_seq;        // number of recurrent-state snapshots per seq for rollback
-     uint32_t n_outputs_max;   // max outputs supported by the context
+     bool     rs_replay;       // roll back by replaying kept tokens instead of keeping n_rs_seq snapshots
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 89b1cab..fef5699 100644
+index f7955044f..0a84d2407 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -596,6 +596,11 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
-     if (self_v_rot && self_v_rot->buffer) {
-         mctx->set_input_v_rot(self_v_rot);
+@@ -599,6 +599,7 @@ static void rs_set_input_rpl(const llm_graph_input_rs * inp, const llama_memory_
+         ctrl[2*i + 1] = bank;
+         wrow[i]       = bank ^ 1;
      }
++
+ }
+ 
+ static bool rs_can_reuse_rpl(const llm_graph_input_rs * inp, const llama_memory_recurrent_context * mctx,
+@@ -806,6 +807,11 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
+     // (e.g. DFlash's KV-injection pass)
+     if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
+         mctx->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
 +
 +    // KV streaming: the page table is filled per ubatch; the ring views are the slots
 +    if (self_kv_pages && self_kv_pages->buffer) {
 +        mctx->set_input_kv_pages(self_kv_pages);
 +    }
+     }
  }
  
- bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
-@@ -608,6 +613,11 @@ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
+@@ -819,6 +825,11 @@ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
      // the parts' views carry their windows' offsets and sizes
      res &= mctx->get_win_parts() == win_parts;
  
@@ -80,9 +84,9 @@ index 89b1cab..fef5699 100644
      res &= self_k_idxs->ne[0] == params.ubatch.n_tokens;
    //res &= self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
  
-@@ -3289,6 +3299,19 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
-     inp->self_k_rot = mctx_cur->build_input_k_rot(ctx0);
-     inp->self_v_rot = mctx_cur->build_input_v_rot(ctx0);
+@@ -3659,6 +3670,19 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
+     inp->self_k_rot = mctx_cur->get_k_rot();
+     inp->self_v_rot = mctx_cur->get_v_rot();
  
 +    // KV streaming (I3): the page table input and every attention layer's ring views
 +    if (mctx_cur->kv_stream_on()) {
@@ -100,8 +104,8 @@ index 89b1cab..fef5699 100644
      return inp;
  }
  
-@@ -3398,6 +3421,18 @@ ggml_tensor * llm_graph_context::build_attn(
-     ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, 0, kq_scale, il);
+@@ -3790,6 +3814,18 @@ ggml_tensor * llm_graph_context::build_attn(
+             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
      cb(cur, "kqv_out", il);
  
 +    // KV streaming (I3): the attention reads the pool through the layer's page table and
@@ -116,16 +120,16 @@ index 89b1cab..fef5699 100644
 +        ggml_build_forward_expand(gf, inp->self_kv_ring_v[(size_t) il]);
 +    }
 +
-     if (inp->self_v_rot) {
-         cur = llama_mul_mat_hadamard(ctx0, cur, inp->self_v_rot);
+     if (inp->self_v_rot[il]) {
+         cur = llama_mul_mat_hadamard(ctx0, cur, inp->self_v_rot[il]);
      }
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index 1a87d51..b9abd0d 100644
+index 2907980ca..1b950f138 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
-@@ -388,6 +388,13 @@ public:
-     ggml_tensor * self_k_rot = nullptr;
-     ggml_tensor * self_v_rot = nullptr;
+@@ -459,6 +459,13 @@ public:
+     std::vector<ggml_tensor *> self_k_rot;
+     std::vector<ggml_tensor *> self_v_rot;
  
 +    // KV streaming (I3, 0119/0122): the page table [n_kv/256, n_layer] as a host input,
 +    // each attention layer's ring slot views, and the layout the graph was built around
@@ -138,22 +142,20 @@ index 1a87d51..b9abd0d 100644
      //       need to carry these parameters with them. otherwise, they can point to freed
      //       llm_graph_params from a previous batch, causing stack-use-after-return
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index 92ca529..1086e51 100644
+index e4fd04e4f..5b70c4fa1 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
-@@ -79,7 +79,8 @@ llama_kv_cache::llama_kv_cache(
-     const layer_filter_cb & filter,
+@@ -80,6 +80,7 @@ llama_kv_cache::llama_kv_cache(
      const  layer_reuse_cb & reuse,
      const  layer_share_cb & share,
--             const char *   name_tag) :
-+             const char *   name_tag,
-+                 uint32_t   stream_resident_bytes) :
+                const char * name_tag,
++                 uint32_t   stream_resident_bytes,
+                      bool   is_indexer) :
      model(model), hparams(hparams), v_trans(v_trans),
-     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_pad(n_pad), n_swa(n_swa), swa_type(swa_type),
-     other(static_cast<llama_kv_cache *>(mem_other)),
+     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
 @@ -99,6 +100,39 @@ llama_kv_cache::llama_kv_cache(
- 
-     GGML_ASSERT(kv_size % n_pad == 0);
+         }
+     }
  
 +    // KV streaming (I3): the K/V tensors become a pool of resident pages; the rest of the
 +    // context lives in a host store and is read through a page table (0119/0122)
@@ -219,7 +221,7 @@ index 92ca529..1086e51 100644
  
          map_layer_ids[il] = layers.size();
 @@ -249,6 +288,16 @@ llama_kv_cache::llama_kv_cache(
-         layers.push_back({ il, k, v, k_stream, v_stream, });
+         layers.push_back({ il, k, v, model.layers[il].k_cache_s, model.layers[il].v_cache_s, k_stream, v_stream, });
      }
  
 +    if (stream_resident_bytes > 0) {
@@ -235,7 +237,7 @@ index 92ca529..1086e51 100644
      if (reuse) {
          LLAMA_LOG_DEBUG("%s: reusing layers:\n", __func__);
  
-@@ -1236,6 +1285,14 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch &
+@@ -1291,6 +1340,14 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch &
          return;
      }
  
@@ -250,7 +252,7 @@ index 92ca529..1086e51 100644
      // keep track of the max sequence position that we would overwrite with this ubatch
      // for non-SWA cache, this would be always empty
      llama_seq_id seq_pos_max_rm[LLAMA_MAX_SEQ];
-@@ -1534,6 +1591,11 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
+@@ -1686,6 +1743,11 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
  
      const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
  
@@ -262,7 +264,7 @@ index 92ca529..1086e51 100644
      return ggml_view_4d(ctx, k,
              hparams.n_embd_head_k(il), hparams.n_head_kv(il), n_kv, ns,
              ggml_row_size(k->type, hparams.n_embd_head_k(il)),
-@@ -1555,6 +1617,11 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
+@@ -1707,6 +1769,11 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
  
      const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
  
@@ -274,8 +276,8 @@ index 92ca529..1086e51 100644
      if (!v_trans) {
          // note: v->nb[1] <= v->nb[2]
          return ggml_view_4d(ctx, v,
-@@ -1574,6 +1641,38 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
-             ggml_row_size(v->type, kv_size*n_embd_v_gqa)*sinfo.s0 + ggml_row_size(v->type, sinfo.kv_off));
+@@ -1746,6 +1813,38 @@ ggml_tensor * llama_kv_cache::get_v_scale(int32_t il) const {
+     return layers[ikv].v_scale;
  }
  
 +ggml_tensor * llama_kv_cache::build_input_kv_pages(ggml_context * ctx, uint32_t n_kv) const {
@@ -313,7 +315,7 @@ index 92ca529..1086e51 100644
  ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const {
      GGML_UNUSED(sinfo);
  
-@@ -3176,6 +3275,34 @@ uint32_t llama_kv_cache_context::get_kv_off() const {
+@@ -3490,6 +3589,34 @@ uint32_t llama_kv_cache_context::get_kv_off() const {
      return sinfos.empty() ? 0 : sinfos[i_cur].kv_off;
  }
  
@@ -349,7 +351,7 @@ index 92ca529..1086e51 100644
      return kv->type_k();
  }
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index d5c3ce7..b48834d 100644
+index 1384af40b..6bd75c3d5 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
 @@ -3,6 +3,7 @@
@@ -360,18 +362,16 @@ index d5c3ce7..b48834d 100644
  #include "llama-memory.h"
  
  #include <unordered_map>
-@@ -119,7 +120,9 @@ public:
-         const  layer_reuse_cb & reuse,
+@@ -120,6 +121,8 @@ public:
          const  layer_share_cb & share,
          // a model can hold more than one cache, so the tensor names have to stay unique
--                 const char *   name_tag = "");
-+                 const char *   name_tag = "",
+                  const char *   name_tag = "",
 +        // KV streaming (0119-0122): device bytes for the resident KV pages, 0 = the whole cache
-+                     uint32_t   stream_resident_bytes = 0);
++                     uint32_t   stream_resident_bytes = 0,
+         // lightning indexer keys are rotated with the indexer RoPE parameters
+                        bool   is_indexer = false);
  
-     ~llama_kv_cache() = default;
- 
-@@ -212,6 +215,18 @@ public:
+@@ -223,6 +226,18 @@ public:
  
      // get views of the current state of the cache
      ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
@@ -389,8 +389,8 @@ index d5c3ce7..b48834d 100644
 +    void prepare_stream(const std::vector<uint32_t> & cells, uint32_t n_kv);
      ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
  
-     // store k_cur and v_cur in the cache based on the provided head location
-@@ -349,6 +364,16 @@ private:
+     ggml_tensor * get_k_scale(int32_t il) const;
+@@ -380,6 +395,16 @@ private:
  
      std::vector<kv_layer> layers;
  
@@ -407,7 +407,7 @@ index d5c3ce7..b48834d 100644
      // model layer id -> KV cache layer id
      std::unordered_map<int32_t, int32_t> map_layer_ids;
  
-@@ -442,6 +467,15 @@ public:
+@@ -471,6 +496,15 @@ public:
      ggml_tensor * get_k_part(ggml_context * ctx, int32_t il, const llama_kv_cache::win_part & p) const;
      ggml_tensor * get_v_part(ggml_context * ctx, int32_t il, const llama_kv_cache::win_part & p) const;
  
@@ -424,10 +424,10 @@ index d5c3ce7..b48834d 100644
      ggml_type type_v() const;
  
 diff --git a/src/llama-memory-hybrid.cpp b/src/llama-memory-hybrid.cpp
-index bbd4bee..66443a2 100644
+index a93e256b0..23f7ec937 100644
 --- a/src/llama-memory-hybrid.cpp
 +++ b/src/llama-memory-hybrid.cpp
-@@ -29,7 +29,8 @@ llama_memory_hybrid::llama_memory_hybrid(
+@@ -30,7 +30,8 @@ llama_memory_hybrid::llama_memory_hybrid(
                       bool   unified,
                              /* layer filters */
      const layer_filter_cb & filter_attn,
@@ -437,7 +437,7 @@ index bbd4bee..66443a2 100644
      hparams(model.hparams),
      mem_attn(new llama_kv_cache(
          model,
-@@ -49,7 +50,9 @@ llama_memory_hybrid::llama_memory_hybrid(
+@@ -50,7 +51,9 @@ llama_memory_hybrid::llama_memory_hybrid(
              [&](int32_t il) { return !hparams.is_recr(il); }
              : filter_attn,
          nullptr,
@@ -449,10 +449,10 @@ index bbd4bee..66443a2 100644
      mem_recr(new llama_memory_recurrent(
          model,
 diff --git a/src/llama-memory-hybrid.h b/src/llama-memory-hybrid.h
-index 484eafb..27b09a2 100644
+index b4df21f15..6fa0aa555 100644
 --- a/src/llama-memory-hybrid.h
 +++ b/src/llama-memory-hybrid.h
-@@ -39,7 +39,9 @@ public:
+@@ -40,7 +40,9 @@ public:
                       bool   unified,
                              /* layer filters */
      const layer_filter_cb & filter_attn = nullptr,
@@ -464,10 +464,10 @@ index 484eafb..27b09a2 100644
      ~llama_memory_hybrid() = default;
  
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index a29c863..bcc7421 100644
+index 1daefb7cd..176988af0 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -3326,7 +3326,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3664,7 +3664,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
                              /* offload           */ cparams.offload_kqv,
                              /* unified           */ cparams.kv_unified,
                              /* filter_attn       */ std::move(filter_attn),

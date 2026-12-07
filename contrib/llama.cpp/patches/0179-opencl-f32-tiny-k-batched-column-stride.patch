@@ -1,10 +1,10 @@
 0179: the tiny-K batched arm splits a batch's flattened column into (token, column) and steps b and dst by their own slab strides; before, a token's step was multiplied by the column count, so n=3 and n=4 read and wrote past the buffer (an out-of-bounds read and a timed-out job on the card). src0's slab step is the token index alone. A launch's furthest byte is checked against the buffer's allocation.
 
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 2fd7496..ef20f74 100644
+index 1dbaabd91..39ef54ab6 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -33884,16 +33884,35 @@ static bool ggml_cl_mul_mat_f32_smallk(ggml_backend_t backend, const ggml_tensor
+@@ -43044,16 +43044,35 @@ static bool ggml_cl_mul_mat_f32_smallk(ggml_backend_t backend, const ggml_tensor
      // a 3-D src0 is a batch: a slab a token, its step the tensor's own (a view of the stack keeps
      // the stack's stride) — skipping it read token 0's states for every column, wrong outputs
      const int ba = src0->ne[2] > 1 ? (int) (src0->nb[2] / sizeof(float)) : 0;
@@ -48,10 +48,10 @@ index 2fd7496..ef20f74 100644
      size_t lws[2] = { 64, 1 };
      backend_ctx->enqueue_ndrange_kernel(k, 2, gws, lws, dst);
 diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_f32_f32.cl b/ggml/src/ggml-opencl/kernels/mul_mv_f32_f32.cl
-index a1f9a40..3e676ea 100644
+index d28295add..a99b374c4 100644
 --- a/ggml/src/ggml-opencl/kernels/mul_mv_f32_f32.cl
 +++ b/ggml/src/ggml-opencl/kernels/mul_mv_f32_f32.cl
-@@ -130,18 +130,24 @@ kernel void kernel_mul_mat_f32_f32_smallk(
+@@ -130,20 +130,26 @@ kernel void kernel_mul_mat_f32_f32_smallk(
          ulong offsetd,
          int ne00,
          int ne01,
@@ -82,3 +82,5 @@ index a1f9a40..3e676ea 100644
 -    d[(ulong) c * rd + (ulong) r * kd] = s;
 +    d[(ulong) c1 * rd + (ulong) c2 * bd + (ulong) r * kd] = s;
  }
+ 
+ // Each group computes two rows and four columns, with 32 lanes per row.

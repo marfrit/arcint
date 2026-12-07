@@ -1,0 +1,191 @@
+0288: opencl conv tail default
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl-conv-add.h b/ggml/src/ggml-opencl/ggml-opencl-conv-add.h
+index 973c3fa39..3a1ff6158 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl-conv-add.h
++++ b/ggml/src/ggml-opencl/ggml-opencl-conv-add.h
+@@ -14,15 +14,24 @@ struct ggml_cl_conv_add_plan {
+     const char * reason;            // the refusal's rule name, null unless REFUSE
+ };
+ 
+-// The switch's rule (0283): the reader hands in the canonical text of patch 0274's helper for
++// The switch's rule (0283, 0288): the reader hands in the canonical text of patch 0274's helper for
+ // GGML_OPENCL_FUSE_CONV_ADD. "1" (any on word) is item C exactly (1); "tail" is item C plus the tail (2);
+-// NULL (unset or no value) and "0" (any off word) are off (0). A raw text other than those is off too.
++// NULL (unset, or no value after the helper's WARN) is the tail too (2, the default since 0288); "0" (any off
++// word) is off (0). A raw text other than those is off; the reader never hands one.
+ static inline int ggml_cl_conv_add_wanted(const char * env) {
+     if (env == nullptr) {
+-        return 0;
++#if defined(GGML_CL_CONV_ADD_RED) && GGML_CL_CONV_ADD_RED == 23
++        return 0;   // the red case: unset read as off, the default before 0288
++#else
++        return 2;
++#endif
+     }
+     if (strcmp(env, "1") == 0) {
++#if defined(GGML_CL_CONV_ADD_RED) && GGML_CL_CONV_ADD_RED == 24
++        return 2;   // the red case: an on word read as the tail
++#else
+         return 1;
++#endif
+     }
+ #if defined(GGML_CL_CONV_ADD_RED) && GGML_CL_CONV_ADD_RED == 21
+     return strcmp(env, "tail") == 0 ? 1 : 0;   // the red case: the tail read as item C
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index e872c5776..688812c68 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -1102,10 +1102,11 @@ struct ggml_backend_opencl_context {
+     std::set<std::tuple<int, int, int>> ngpt_told;   // the (fused, in place, refused) counts a graph has logged
+     int  fuse_0049 = 7;                          // patch 0049's fusions, a bit each: 1 rms_norm + scale, 2 ssm_conv + silu,
+                                                  // 4 sigmoid + mul (GGML_OPENCL_FUSE_0049=<mask>; 0: off)
+-    int  fuse_conv_add = 0;                      // GGML_OPENCL_FUSE_CONV_ADD through patch 0274's text rule: 0 off,
+-                                                 // 1 item C (0262: ssm_conv + [reshape] + a same-shape residual add in
+-                                                 // the conv's store), 2 item C plus the tail (0283: the SCALE and the
+-                                                 // second ADD in the same store)
++    int  fuse_conv_add = 0;                      // GGML_OPENCL_FUSE_CONV_ADD through patch 0274's text rule, set by
++                                                 // the reader at backend init: 0 off, 1 item C (0262: ssm_conv +
++                                                 // [reshape] + a same-shape residual add in the conv's store), 2 item
++                                                 // C plus the tail (0283: the SCALE and the second ADD in the same
++                                                 // store; unset and no value since 0288)
+     bool f16_mrow = true;                        // opt-out GGML_OPENCL_F16_MROW=0 (multi-row-per-WG f16 decode GEMV for attn proj + lm_head)
+     int  f16_mrow_rpt = 1;                       // GGML_OPENCL_F16_MROW_RPT={1,2,4,8,16} rows-per-subgroup register blocking
+ 
+@@ -17308,7 +17309,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+             }
+         }
+         // ssm_conv + [reshape] + add of a same-shape f32 residual: the add in the conv's store, the scale
+-        // behind it left its own kernel (patch 0262; opt-in GGML_OPENCL_FUSE_CONV_ADD=1)
++        // behind it left its own kernel (patch 0262, GGML_OPENCL_FUSE_CONV_ADD=1; unset takes the tail below, 0288)
+         if (!backend_ctx->disable_fusion && backend_ctx->fuse_conv_add && node->op == GGML_OP_SSM_CONV &&
+             ggml_opencl_can_fuse(backend_ctx, cgraph, i, { GGML_OP_SSM_CONV, GGML_OP_ADD })) {
+             const ggml_cl_conv_add_plan plan = ggml_cl_conv_add_match(cgraph, i);
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 073df7c44..e1d10a132 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -4365,7 +4365,7 @@ static const char * const ggml_inkling_switch_values[GGML_INKLING_SWITCH_COUNT]
+     "1, on, true, yes, 0, off, false, no",
+     "1, on, true, yes, 0, off, false, no, tail",
+ };
+-static const char * const ggml_inkling_switch_unset[GGML_INKLING_SWITCH_COUNT] = { "on", "f32", "on", "on", "off" };
++static const char * const ggml_inkling_switch_unset[GGML_INKLING_SWITCH_COUNT] = { "on", "f32", "on", "on", "tail" };
+ 
+ // text equals word (a lower-case word); with fold, an ASCII upper-case letter of text counts as its lower case
+ static bool ggml_inkling_switch_word_eq(const char * text, const char * word, bool fold) {
+diff --git a/tests/test-opencl-conv-add.cpp b/tests/test-opencl-conv-add.cpp
+index 170873dac..a3f3d703d 100644
+--- a/tests/test-opencl-conv-add.cpp
++++ b/tests/test-opencl-conv-add.cpp
+@@ -6,11 +6,11 @@
+ //
+ // The rule's form, its refusals and their names are the brief's: {SSM_CONV, [RESHAPE], ADD} only, the
+ // SCALE left its own node and its own rounding. GGML_OPENCL_FUSE_CONV_ADD reads patch 0274's one text rule
+-// (the helper's fifth slot, GGML_INKLING_SWITCH_FUSE_CONV_ADD): unset is NULL and wanted 0; the words 1, on,
+-// true and yes are "1" and wanted 1 (item C exactly as today); 0, off, false and no are "0" and wanted 0;
+-// the mode word tail in any case is "tail" and wanted 2 (item C plus the tail); any other text is NULL and
+-// unknown (0274's one WARN) and wanted 0, so off. Unset, the off words and no value leave every route as at
+-// the base, with no line. The rule is reached from a branch placed
++// (the helper's fifth slot, GGML_INKLING_SWITCH_FUSE_CONV_ADD): unset is NULL and wanted 2 (the default since
++// 0288, item C plus the tail); the words 1, on, true and yes are "1" and wanted 1 (item C exactly as
++// card-proven); 0, off, false and no are "0" and wanted 0; the mode word tail in any case is "tail" and wanted
++// 2; any other text is NULL and unknown (0274's one WARN) and wanted 2, as unset. The off words leave every
++// route as at the base, with no line. The rule is reached from a branch placed
+ // before the stock adjacency refusal in ggml_opencl_can_fuse; its refuse reasons are `type`, `n-seqs`,
+ // `residual-shape`, `layout`, `uses`, `not-adjacent`, and the dispatch-only `alias` and `not-built`.
+ //
+@@ -660,14 +660,14 @@ static void test_match() {
+     }
+ }
+ 
+-// the switch: "1" takes it, null, "", "0", "2", "on" and "11" leave today's routes
++// the switch on raw texts: "1" is item C, null (unset) the tail (0288), and "", "0", "2", "on" and "11" are off
+ static void test_switch() {
+     struct sw {
+         const char * env;
+         int want;
+     };
+     static const sw k_cases[] = {
+-        { nullptr, 0 }, { "", 0 }, { "0", 0 }, { "2", 0 }, { "on", 0 }, { "11", 0 }, { "1", 1 },
++        { nullptr, 2 }, { "", 0 }, { "0", 0 }, { "2", 0 }, { "on", 0 }, { "11", 0 }, { "1", 1 },
+     };
+     for (const sw & c : k_cases) {
+         const int got = ggml_cl_conv_add_wanted(c.env);
+diff --git a/tests/test-opencl-conv-tail.cpp b/tests/test-opencl-conv-tail.cpp
+index 3f0ef3810..a27577ab5 100644
+--- a/tests/test-opencl-conv-tail.cpp
++++ b/tests/test-opencl-conv-tail.cpp
+@@ -8,10 +8,10 @@
+ // four-node form) and, if nodes[i_add+2] is an ADD of that SCALE and a same-shape contiguous f32 stream (either
+ // operand order), the five-node form. Longest first; a refused stage returns the shorter form and names the stage
+ // and the rule that refused it. The switch is the existing GGML_OPENCL_FUSE_CONV_ADD read through patch 0274's one
+-// text rule as a fifth slot, GGML_INKLING_SWITCH_FUSE_CONV_ADD, with the mode word `tail`: unset and the off words
+-// are off, an on word is item C exactly as today (1), `tail` is item C plus the tail (2), any other text is no
+-// value (off, 0274's one WARN). The switch's reader in the dispatch hands ggml_cl_conv_add_wanted the helper's
+-// canonical text; the C test's T-S5 pins that call site.
++// text rule as a fifth slot, GGML_INKLING_SWITCH_FUSE_CONV_ADD, with the mode word `tail`: the off words are off,
++// an on word is item C exactly as card-proven (1), `tail` is item C plus the tail (2), and since 0288 unset and any
++// other text (no value, after 0274's one WARN) are the tail too (2). The switch's reader in the dispatch hands
++// ggml_cl_conv_add_wanted the helper's canonical text; the C test's T-S5 pins that call site.
+ //
+ // T2-W: the switch table through the two functions the dispatch's reader calls (a PATH test: the reader is
+ // `ggml_cl_conv_add_wanted(ggml_inkling_switch_env(GGML_INKLING_SWITCH_FUSE_CONV_ADD))`, and
+@@ -22,6 +22,10 @@
+ // Mutations (0283's run C): dropping the mode table row
+ // (INKLING_SWPARSE_RED=57) reds the same three; ggml_cl_conv_add_wanted returning 1 for `tail`
+ // (GGML_CL_CONV_ADD_RED=21) reds the same three.
++// 0288 (the default): unset and every text that is no value expect 2. Run A of 0288 (the product before its
++// change, where they read 0): exactly those seven rows fail; the on-word rows and the control row stay green.
++// Mutations (0288's run C): ggml_cl_conv_add_wanted reading unset as 0 (GGML_CL_CONV_ADD_RED=23) reds the same
++// seven; reading "1" as 2 (GGML_CL_CONV_ADD_RED=24) reds the five on-word rows and the control row.
+ //
+ // T2-G: the tail rule on product-built graphs. No export shows the tail's node order, so these graphs are derived
+ // from src/models/inkling2.cpp:303-336 and :659/:697, not from an export; the shapes are the served trace's.
+@@ -45,6 +49,9 @@
+ // stage expressions twice each. A source check proves the code names the rule; it does not prove the launch.
+ // Run A: all 7 fail. Mutation (0283's run C): the two tail ggml_cl_ftrace_fused lines deleted -> T2-S5 fails and
+ // the python cell of the declared fusions fails.
++// 0288 adds T2-S8: `backend_ctx->fuse_conv_add == 2` occurs exactly twice in the dispatch (the tail program's build
++// and the tail's resolve), so an on word, mode 1, never builds or takes the tail now that unset is the tail. Green
++// at 0288's run A (a control); 0288's run C turns it red by an exact edit of those two conditions.
+ #include "ggml-opencl-conv-add.h"
+ 
+ #include <cmath>
+@@ -68,15 +75,15 @@ static void test_switch_words() {
+         int          want;
+         bool         want_unk;
+     };
+-    // the brief's table: every on word is 1, every off word 0, `tail` in any case is 2, any other text is no
+-    // value (NULL, unknown) and 0
++    // the brief's table: every on word is 1, every off word 0, `tail` in any case is 2, unset is 2 (0288), and any
++    // other text is no value (NULL, unknown) and 2 (0288: the unset value)
+     static const sw k_cases[] = {
+-        { nullptr, 0, false },
++        { nullptr, 2, false },
+         { "1", 1, false }, { "on", 1, false }, { "ON", 1, false }, { "true", 1, false }, { "Yes", 1, false },
+         { "0", 0, false }, { "off", 0, false }, { "False", 0, false }, { "no", 0, false },
+         { "tail", 2, false }, { "TAIL", 2, false }, { "Tail", 2, false },
+-        { "", 0, true }, { "2", 0, true }, { "11", 0, true }, { "tails", 0, true }, { "nofold", 0, true },
+-        { "f32", 0, true },
++        { "", 2, true }, { "2", 2, true }, { "11", 2, true }, { "tails", 2, true }, { "nofold", 2, true },
++        { "f32", 2, true },
+     };
+     for (const sw & c : k_cases) {
+         bool unknown = false;
+@@ -562,6 +569,15 @@ static void test_dispatch_text(const char * opencl_src, const char * conv_cl) {
+                       "expected twice each (one a kernel body)", n1, n2);
+         CHECK(n1 == 2 && n2 == 2, what);
+     }
++    {
++        // 0288: the tail is mode 2 only; mode 1 (an on word) is item C alone, never the tail
++        const int n = count_sub(cpp, "backend_ctx->fuse_conv_add == 2");
++        char what[320];
++        std::snprintf(what, sizeof what,
++                      "T2-S8: backend_ctx->fuse_conv_add == 2 occurs %d times, expected two (the tail program's "
++                      "build and the dispatch's tail resolve)", n);
++        CHECK(n == 2, what);
++    }
+ }
+ 
+ int main() {

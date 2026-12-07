@@ -9,6 +9,8 @@ takes the head-group offset, and the second half of item 8 -- the bf16 48-row
 gate matvec -- is already what the dispatcher gives: BF16 is stored as F16 on
 device and the F16 nc/ksplit matvec takes 1-8 columns with <= 64 rows
 (a work-group a row), so no kernel work was added for it (code; README 0082).
+Since patch 0400 that column and row rule is ggml-opencl-f16-nc.h's (1-8 columns
+a launch, 9-15 in two), and the dispatch calls it.
 
 Red mutations, each run and seen failing before it was restored:
   (a) the switch's default flipped on: the default-off cell fails;
@@ -16,8 +18,8 @@ Red mutations, each run and seen failing before it was restored:
       cell fails;
   (c) the k view's offset loses `num_k_heads *`: the head-group cell fails;
   (d) the joint view's group stride set contiguous: the stride cell fails;
-  (e) the bf16 matvec condition narrowed (ne01 <= 64 -> 48): the dispatch cell
-      fails.
+  (e) the bf16 matvec condition narrowed (ne01 <= 64 -> 48, in
+      ggml-opencl-f16-nc.h since 0400): the dispatch cell fails.
 Source-text assertions, not numerics.
 """
 import os
@@ -27,6 +29,7 @@ from pathlib import Path
 HELPER = "src/models/gdn-qk-l2-norm.h"
 MODELS_H = "src/models/models.h"
 OPENCL = "ggml/src/ggml-opencl/ggml-opencl.cpp"
+F16NC = "ggml/src/ggml-opencl/ggml-opencl-f16-nc.h"   # patch 0400: the F16 nc/ksplit rule
 MODELS = ("src/models/qwen35.cpp", "src/models/qwen35moe.cpp", "src/models/qwen4exp.cpp")
 
 
@@ -45,7 +48,7 @@ class GdnQkL2Norm(unittest.TestCase):
 
     def setUp(self):
         self.root = _llama_root()
-        self.t = {f: (self.root / f).read_text() for f in (HELPER, MODELS_H, OPENCL) + MODELS}
+        self.t = {f: (self.root / f).read_text() for f in (HELPER, MODELS_H, OPENCL, F16NC) + MODELS}
 
     def test_switch_is_default_off(self):
         for f in MODELS:
@@ -88,11 +91,14 @@ class GdnQkL2Norm(unittest.TestCase):
         t = self.t[OPENCL]
         self.assertIn("const enum ggml_type src0t = (src0->type == GGML_TYPE_BF16) ? GGML_TYPE_F16 : src0->type;", t,
                       "bf16 is stored as f16 on device")
-        # the F16 nc/ksplit matvec: 1-8 columns, a work-group (or sub-group) a row
-        self.assertIn("const bool f16_ksplit = backend_ctx->kernel_mul_mv_f16_f32_ksplit != nullptr && src0->ne[0] >= 1024 &&",
-                      t)
-        self.assertIn("src1->ne[1] <= 8 && src0->ne[0] % 8 == 0", t, "2-8 columns take it")
-        self.assertIn("(src0->ne[1] <= 64 ||", t, "a 48-row weight is under the 64-row term")
+        # the F16 nc/ksplit matvec: 1-8 columns a launch (9-15 in two, 0400), a work-group (or sub-group) a row;
+        # the column and row rule is ggml-opencl-f16-nc.h's and the dispatch calls it
+        r = self.t[F16NC]
+        self.assertIn("ggml_cl_f16_nc_plan(backend_ctx->kernel_mul_mv_f16_f32_nc != nullptr,", t, "the dispatch calls the rule")
+        self.assertIn("const bool ksplit = has_ksplit && ne00 >= 1024 &&", r)
+        self.assertIn("ne11 < (ksplit ? 1 : 2)", r, "one column under ksplit, 2 and up otherwise take it")
+        self.assertIn("ne00 % 8 != 0", r)
+        self.assertIn("(ne01 <= 64 ||", r, "a 48-row weight is under the 64-row term")
         self.assertIn("kernel_mul_mv_f16_f32_ksplit", t)
 
 

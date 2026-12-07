@@ -18,6 +18,578 @@ plugin patch series, its patch level part of the package version (`+p1` …
 was retired in 0.8.0. Citations "DESIGN §x" in the entries before 0.8.0
 point into `DESIGN.md` at the tag `openvino-history` (`docs/history.md`).
 
+## 1.9.0 — 2026-12-07
+
+The llama.cpp pin moves from `3e4dfa8` (2026-10-15) to upstream `74e7f44` (2026-12-03), with the series ported
+onto it patch by patch and re-exported in series order; Qwen4-35B-A3B serves with its own chat template (minja
+gains Jinja's `sort` filter); two kernel patches take the 9-15 column products that fell to the generic GEMM
+(0400 for f16 / bf16 weights, 0401 for f32 weights of 257 to 1,024 rows); a lane whose prefix cut is refused says
+so in one log line. 1.9.0 refuses Inkling 2 at load (Read first). The development entries after this section's
+evidence (from "Grouped expert verify" on) landed after 1.8.4 and are part of this release. The series is 235
+patches (229 on development before the move, 196 in 1.8.4). Patch 0350 carries, besides its Qwen4 rule tests, port content of earlier patches that the re-export placed
+there, so the series is whole only from 0350 on (the patch README says what). The units are the operator's.
+
+**Runtime dependency:** llama.cpp `74e7f44` (ggml-org/llama.cpp, 2026-12-03; the GitHub tarball's sha256
+`f87b6d9bc75ff26a60f706751634f5409c9aea9551499b9421fb1585bb611898`) with `contrib/llama.cpp/patches` applied in
+byte order (`apply-series.sh`), compiled into arcint; the host needs the OpenCL ICD loader and Intel's compute
+runtime. Tools and libraries built against the 1.8.4 tree's headers must be rebuilt from this tree. The
+`arcint-imggen` and `arcint-stt` recipes keep their own pin (`3e4dfa8`); they are not part of this move.
+
+**Read first — what changes with no switch set:**
+- **Inkling 2 is not supported in 1.9.0.** arcint refuses the `inkling2` and `inkling2_loop` architectures at load,
+  before anything is allocated: `start refused: Inkling 2 is not supported in 1.9.0 (new llama.cpp base); use arcint
+  1.8.4`, exit 1, nothing held on the card (`measured-here`, the release build: refused in 4 s on the Arc Pro B70, in
+  2 s on the Arc Pro B60). Why (`measured-here`, Inkling 2 Mini IQ4_NL, Arc Pro B70 uncapped, 275 W, 2k tokens): on
+  this llama.cpp base the attention takes the dense bias path with `GGML_OPENCL_FA_PORT` on and off alike. With 0353
+  the graph builds, but it reserves 51,219 MiB of compute buffers and reads a mean KL of 0.3367 nats against the CPU
+  base with the same top-1 token 79.29 % of the time, where the 1.8.x production build reads 0.0083 nats and 96.68 %;
+  the numbers are identical with the port on and off. Without 0353 the graph reserve aborts in `ggml_reshape_4d`.
+  That is far outside the answer-level bar, so the release refuses the model instead of serving wrong answers.
+  **Keep Inkling 2 on 1.8.4 until 1.9.1.** The Inkling 2 Mini work in this section (the 0206 fix below, the
+  development entries after 1.8.4) takes effect when 1.9.1 serves the model again.
+- **The engine is upstream's of 2026-12-03.** Three patches left the series because upstream now carries the
+  mechanism: 0135 (the expert weight scales load generically), 0216 (the DSpark markov context), 0240 (the OpenCL
+  ARGMAX kernel: upstream's takes the node now, and 0240's `GGML_OPENCL_ARGMAX=0`, which left it to the CPU, is gone
+  with it). Upstream removed `GGML_OP_ADD1`,
+  `DIAG_MASK_INF` and `DIAG_MASK_ZERO` and added `TOP_K_MASK`, `SLEEP` and `SIGMOID_BACK`, so every op after `ADD`
+  is numbered one lower: graph exports written on 1.8.4 carry the old numbers, and the Fusionator's op map follows
+  the new set (the three new ops opaque).
+- **IQ3_XXS, IQ1_M and IQ4_XS stay in GGUF blocks on the card** (0000-02). Upstream flattens them at `set_tensor`
+  into planes of its own; the kq kernels read them as stored, so the upstream branches stay off for those types.
+  Without this every MUL_MAT of the three types was NaN / inf on the card (Qwen4-35B-A3B's UD-Q4_K_M file holds 16
+  IQ4_XS expert tensors).
+- **The FA kernels take one kernel object per pattern of NULL buffer arguments** (0296a and the sites folded into
+  0296). On the Arc Pro B70 the runtime faulted or hung when a call passed NULL where the same kernel object had
+  bound a since-released temporary. No path, kernel or result changes.
+- **9-15 column products no longer print a DOWNGRADE line** for f16 / bf16 weights (0400: two launches of the
+  8-column nc / ksplit kernel) and for f32 weights of 257 to 1,024 rows (0401: one launch of the f32 GEMV). Those
+  keys leave `/props` `downgrades`; 1.8.4's known DSpark key (`MUL_MAT bf16 k=2304 cols=5-15 generic`) is one of
+  them. f32 weights at 16 and more columns still take the generic path.
+- **A refused prefix cut prints one WARN line** on the slot channel: `prefix reuse refused: lane N, cached C
+  tokens, common prefix P, reason R, re-prefilled K tokens` (R: `seq_rm refused`, `swa window trim incomplete` or
+  `speculative seq_rm refused`, then `no checkpoint`, `checkpoint at N` or `checkpoint cut refused`). The path the
+  request takes is unchanged; a turn that resumes from its checkpoint prints the line too.
+- **Chat templates may call `sort`** (Jinja2's do_sort semantics with its documented departures pinned in the
+  tests); `sort` and `float` are reserved template-context keys. Qwen4-35B-A3B's own template rendered nothing
+  before: every chat request was a 400 (`Value is not callable: null at row 131, column 79`).
+- **mtmd's audio generation pipeline** is built by `init()` and checked with `valid()` on this tree; a context
+  that cannot run it answers with an error instead of building a pipeline around a null handle.
+
+**Card evidence** (`measured-here`, Arc Pro B70 uncapped, the default limit of 275 W, unless named otherwise):
+- The port: MUL_MAT / MUL_MAT_ID mxfp4 180 of 180, GATED_DELTA_NET 120 of 120; MUL_MAT of the three IQ types 198 of
+  198, MUL_MAT_ID 35 of 36 (the one left is the skipped-id case, which the kq MUL_MAT_ID kernels fail for every type,
+  q4_K, iq4_nl and q8_0 too: not a layout defect); FLASH_ATTN_EXT 3,654 of 3,654, rc 0, no fault; ARGMAX 11 of 11,
+  TOP_K 540 of 540 (0241 sets the ordered top-k's own twelve kernel arguments; the stock host path sets fifteen on
+  this tree, an abort), the argmax scheduling test green in every mode.
+- 0206 (Inkling 2 Mini's depth mix): its column read assumed the 3e4dfa8 orientation of `mix()`; on this tree every
+  mix with more than one query read wrong values until the fix. Inkling 2 Mini IQ4_NL, 2x128 tokens: chain
+  perplexity 13,969.08 before and 1.0999 after on the card (the depth-mix op 1.1009, one-token decode 1.0981
+  against 12,520.99); on the CPU 12,047.9 before and 1.0965 after. 1.8.4 was not affected (its pin had the old
+  orientation). The release refuses Inkling 2 (Read first), so the fix takes effect with 1.9.1.
+- 0400: 108 of 108 cases right against the CPU with and without the patch; the red build fails exactly the 84 cases
+  at 9-15 columns and passes the 24 at 8 and 16; the six shapes run 2x to 25x faster at 9-15 columns (median of three
+  interleaved rounds), level at 8 and 16 (0.995 to 1.022).
+- 0401: 85 of 85 cases right with and without the patch; the red build fails exactly the 21 cases at 9-15 columns;
+  at 9-15 columns the 512-row router 10x to 15x faster and the 1,024-row shape 5x to 8x, level at 1-8 and 16-17
+  columns and on the 256-row router the rule does not take. The router runs once a prompt (the Flash-Next MTP
+  head's, at prompt time), so its value is the removed DOWNGRADE key, not a decode speed-up; no t/s claim.
+- Qwen4-35B-A3B (UD-Q4_K_M, MTP 3, KV q8_0, 262,144 cells, the card's sampling row), a pre-release build of this
+  series (before the 0241, 0295 and 0206 fixes and the test corrections; exploratory, not the release proof): 42 of
+  42 layers on the card, no op on the CPU but the host input-layer lookups (placements), 0 DOWNGRADE lines; the
+  capital and three more answers right; the needle right at 200,000 of 240,000 tokens; the CSV acceptance task 10
+  of 10; MTP acceptance 66.3 % (547 of 825) over two turns, decode 64.4 / 63.8 t/s; prefill about 1,530 t/s at
+  4k, 1,512 at 8k, 1,250 at 32k; a second turn restores its checkpoint (41 of 45 prompt tokens cached) and a third
+  turn after an 8,307-token prompt hits 8,290 cached tokens: no re-prefill, the same shape as 1.8.4's Flash-Next
+  unit; the sparse-attention indexer runs.
+- 0353 (the FA port's fallback table keeps the dense layout): Inkling 2 passed the port slot a permuted copy of its
+  indexed-bias table, so the dense fallback of a refused port op gathered rows of the wrong count and the graph
+  reserve aborted in `ggml_reshape_4d` (`measured-here`). With 0353 the graph builds on the card; what it then
+  computes is the wrong dense bias path of Read first, so the release refuses Inkling 2 at load and 0353 stays in the
+  series for the attention port of 1.9.1. `test-backend-ops` carries a device-free check of the fallback chain on
+  both layouts (`GGML_TEST_FA_PORT_DENSE=1`; its red, `GGML_TEST_FA_PORT_DENSE_RED=1`, fails the row count; `code`).
+- 0354 (record replay creates no `rs_rep_n`): on this base upstream's own delta-net replay adds the graph input
+  `rs_rep_n` whenever MTP is on; the series' record replay (`LLAMA_GDN_REPLAY=1`) returns before the only op that
+  reads it, the graph allocator gave the unread input no buffer, and the first decode aborted in
+  `ggml_backend_buffer_get_type` (`GGML_ASSERT(buffer)`): Qwen3.8-27B with MTP and `LLAMA_GDN_REPLAY=1`, the agent's
+  production flags, died on its first request (`measured-here`, the Arc Pro B70). With 0354 the abort is gone
+  (`measured-here`, the B70, a release candidate) and the agent's census below runs those flags on the B60. The text
+  cell `tests/python/test_gdn_replay_rep_n.py` is red without the patch (2 of 7 FAIL) and green with it. Without
+  `LLAMA_GDN_REPLAY` the graph and its inputs are unchanged. One served pair, the series' record replay against
+  replay off: 72.7 against 71.7 t/s, MTP acceptance 58.5 % against 59.9 % (one pair, no speed claim).
+- The op suites (`measured-here`, `test-backend-ops` of the release tree, every op family in a process of its own):
+  part a 9,550 cases, 9,494 OK, 56 FAIL; part b 9,825 cases, 9,818 OK, 7 FAIL; four families aborted. Against
+  v1.8.4's suite on the same card three were new regressions, each now fixed by a patch:
+  - 0403: ARGSORT in descending order, and with it TOPK_MOE (`ggml_argsort_top_k`), hit the ordered top-k's assert
+    at the first case: 0245's block sits in `ggml_cl_argsort` on this base and read the sort order (1 = DESC) as the
+    ordered top-k flag. ARGSORT now runs the stock argsort kernel for both orders. v1.8.4 passed ARGSORT DESC up to
+    1,024 elements and 426 TOPK_MOE cases. The served MoE routers take the fused top-k path and never reached the
+    assert (the census: no abort).
+  - 0404: SILU on f16 aborted at its first case (`clSetKernelArg` -49: the base's f16 kernels take four arguments
+    and the host sets five, and they lack 0072's tail exit), UNARY_SCALE_FUSION with it. `supports_op` takes SILU in
+    f32 only, as v1.8.4 did (it declined f16 SILU).
+  - 0405: SCALE on f16 wrote past `dst` (a sentinel mismatch: no tail exit, the launch rounded up to a whole
+    work-group). `supports_op` takes SCALE in f32 only; the served graphs scale f32.
+  - Re-run on the release tree, OK / FAIL: SCALE 9 / 0, SILU 7 / 0, UNARY_SCALE_FUSION 15 / 0, ARGSORT 49 / 0,
+    TOPK_MOE 694 / 10; every family reaches its end. v1.8.4's 74 MUL_MAT_ID failures (mxfp4 among them) are gone in 1.9.0.
+  - Open for 1.9.1, new coverage of the 74e7f44 suite that no served model takes: ADD with an f16 and an f32
+    source at the tolerance edge (1.33e-7 against 1e-7); MUL_MAT_ID (54 cases) and MUL_MAT_FUSION (4) with skipped
+    ids (`skip=1`, id -1); an f16 SCALE kernel (declined meanwhile, 0405); TOPK_MOE with expert groups
+    (`n_expert_groups` > 1, all 11 of its failures; the served models carry no expert-group count, `code`).
+    DYN_CONV_TWIN, CONV_DIRECT_TWIN and GDN_REPLAY have no OpenCL cases in `test-backend-ops`; their model paths are
+    card-proven in their own entries.
+
+**Release census** (`measured-here`, the release build, 2026-12-07; power uncapped, the default limit: 275 W on the
+Arc Pro B70, 200 W on the Arc Pro B60; the kernel-fault count did not move in any window, 0 new faults):
+- **Qwen4-35B-A3B** (UD-Q4_K_M, MTP 3, KV q8_0, 262,144 cells), Arc Pro B70: no op on the CPU in any phase (the
+  load, a 1.5k prompt, decode, a 32k prompt) but the host input-layer lookups (three GET_ROWS, placements); 0
+  DOWNGRADE lines, `/props` `downgrades` empty. The capital and three more answers right; the needle right at
+  100,000 of 120,000 tokens; the CSV acceptance task 10 of 10. MTP acceptance 72.4 % (911 of 1,259) over two turns;
+  greedy decode 79.0 t/s with MTP and 72.9 without (1.08x), 75.3 at 4k; prefill 1,529 / 1,558 t/s at 4k and 1,253 /
+  1,259 at 32k (two runs); the CPU's share 0.29 % of prefill time and 0.04 % of decode. No KL row and no speed pair:
+  the model is new in 1.9.0, so there is no baseline arm; its gate is the answers, the needle and the task
+  (operator).
+- **Qwen3.8-Flash-Next** (IQ3_S, the production unit's flags), Arc Pro B70, against the production unit's binary
+  (the 1.8.4 line with later development) in the same window: the answers 4 of 4 and the CSV task 10 of 10 on both;
+  the needle right at 64,000 of 80,000 tokens; MTP acceptance 83.9 %. No op on the CPU but three GET_ROWS
+  (placements); the expert misses run on the CPU by design (48 of 48 layers). Decode at 4k 40.6 against 37.1 t/s
+  (+9.4 %); prefill at 4k 445 / 577 against 482 / 643 t/s (-9.1 %, inside the run-to-run spread of 28.6 %); prefill
+  at 32k 639 / 651 against 808 / 817 t/s (-20.6 %, spread 2.0 %: a loss, accepted below). One DOWNGRADE key, at
+  prompt time only: `f32 k=2560 cols=16+` (the MTP head's router), about 88.6 ms of a 4k prompt (about 1.1 % of its
+  prefill) and about 705.7 ms of a 32k prompt (about 1.4 %), extrapolated linearly from the widest measured case (17
+  columns). The CPU-miss path: decode 37.5 / 40.4 t/s with the misses on the CPU against 17.7 / 18.3 without.
+- **Qwen3.8-27B agent** (the production unit's flags: MTP 5 with the draft vocabulary, `LLAMA_GDN_REPLAY=1`, KV
+  q8_0:q4_0, 262,144 cells), Arc Pro B60: 0 DOWNGRADE lines; device memory 22,990 of 24,480 MiB; the answers 4 of 4;
+  the CSV task 10 of 10; MTP acceptance 52.4 %; the second turn finds 1,575 of its 1,609 prompt tokens cached. KL
+  against the registered CPU bases, identical to the 1.8.4 package's: 0.001865 nats and the same top-1 token
+  99.169 % of the time at 2k, 0.001632 nats and 99.133 % at 32k. Speed, from a release candidate with the same code
+  paths on the Arc Pro B70 against the 1.8.4 package in the same window: decode at 4k 70.5 against 59.7 t/s
+  (+18.1 %); prefill at 4k 1,274 / 1,279 against 1,305 / 1,312 t/s (-2.5 %), at 32k 1,161 / 1,159 against 1,183 /
+  1,181 (-1.9 %), spread 2.0 % (accepted below); the needle right at 80,000 of 96,000 tokens there.
+- **Inkling 2 Mini:** refused at load (Read first).
+
+**Accepted losses** (operator; both to be fixed in 1.9.1):
+- The agent's prefill: -2.5 % at 4k and -1.9 % at 32k, for +18.1 % decode at 4k.
+- Flash-Next's prefill at 32k: -20.6 %. The cause is located (`measured-here`, the B70): with MTP off the release
+  prefills 32k at 821.8 t/s, the production binary's level, with MTP on at 632.3. The loss sits in the MTP head's
+  prompt-time work (at most 23.1 % of a 32k prefill); the prompt-only `f32 k=2560 cols=16+` key above is a small
+  part of it (about 1.4 %).
+
+**Known follow-ups** (the README's list carries them):
+- Inkling 2 (refused in 1.9.0; for 1.9.1): the attention path on the new base (Read first). Known issue for its
+  DSpark drafter (the report in GitHub #11; not measured here): "Inkling 2 DSpark: the unsloth
+  dspark-Inkling-2-Mini-Q8_0 drafter keeps its markov/joint weights in NVFP4; on OpenCL that lookup runs on the CPU
+  and the drafter is slower than none. Convert the drafter with tools/inkling2_dspark_to_gguf.py (F32 markov
+  weights) instead. (GitHub #11)"
+- KL references for Qwen4-35B-A3B and Qwen3.8-Flash-Next against a CPU base are not on record for this tree; their
+  gate here is the answers, the needle and the acceptance task.
+- The tools block's key order: arcint writes a request's tool definitions with their keys sorted (nlohmann::json),
+  so a template that renders the tools sees them in another key order than transformers' render of the client's
+  dict. The model gets the same tools; the rendered bytes differ from the reference's.
+- f32 weights at 16 and more columns still take the generic path: on Flash-Next the prompt-only key `f32 k=2560
+  cols=16+`, priced in the census (about 1.1 % of a 4k prefill, 1.4 % of a 32k one).
+- The accepted losses above and the op suite's open items (the card evidence above), all for 1.9.1.
+- `GGML_OPENCL_ARGMAX=0` left with 0240 (`code`): no switch keeps ARGMAX on the CPU now; whether upstream's
+  kernel keeps the CPU's tie rule is not measured here.
+
+**Landed on development after 1.8.4, part of 1.9.0:**
+
+The release refuses Inkling 2 at load (Read first), so the entries below that describe Inkling 2 Mini work take
+effect when 1.9.1 serves the model again; their card rows were measured before the pin move.
+
+**Grouped expert verify, opt-in** (`GGML_OPENCL_KQ_ID_GROUP=1`, default off; patches 0251-0256). A
+MUL_MAT_ID call of 2 to 8 rows (a speculative verify) runs each routed expert once per group of rows that
+picked it, instead of once per (row, expert) pair; the per-pair matvec body is kept, so the sums and their order
+are today's. `GGML_OPENCL_KQ_ID_GROUP_MIN=2..8` sets the smallest row count that takes it (default 4). An
+invalid value of either switch prints one line a process and is ignored. Off, nothing changes.
+
+- Correctness, card-proven on the Arc Pro B60 uncapped (the default limit, 200 W): the verify cases with the arm 75 of 75 OK and without it
+  29 of 29; the MUL_MAT_ID suite subset of 293 cases gives the same OK / FAIL set with and without it; the
+  deliberate mutant (the last pair of a group skipped) fails exactly the cases its rule predicts (49 of 66 at
+  minimum 2, 13 of 36 at minimum 4); the verify-shape replays from Inkling 2 Mini's graph 8 of 8.
+- Speed, so far: op rows (one run an arm) arm / today 0.93-0.99 for IQ4_NL, 0.795-0.996 for Q8_0 down
+  (the larger the shared groups, the lower). Served Inkling 2 Mini (IQ4_NL, Q8_0 experts in layers 20-23) with DSpark width 3; its depth, KV precision and power cap are not recorded: ONE pair, per verify step
+  -2.4 % and -2.6 %, no standard error yet. No speed claim is made until three or more served pairs with their
+  standard error are measured; the arm stays opt-in until then.
+- Not yet measured: the KL row against the CPU base, the Arc Pro B70 (Flash-Next), micro-batch 1.
+
+**KL capture: the base arm is forced CPU-only, with device proof** (`tools/kld_capture.py`). The one launch the
+tool makes, the reference `llama-perplexity` capture, now runs with a fixed environment block,
+`GGML_OPENCL_DEPTH_MIX=0 GGML_OPENCL_LOOP_CONTROL=0 GGML_OPENCL_FA_PORT=0`: a caller's value for one of the three
+that is not the exact text `0` is refused (exit 3), never overridden. Before the launch the tool runs the reference
+binary's own `--list-devices` once and refuses (exit 3) a binary that lists a non-CPU device, or whose listing it
+cannot read; the command carries `-ngl 0 --no-op-offload`, and the manifest records the block (`base_env`) and the
+judged listing (`base_devices`). `--dry-run` checks the environment, skips the device probe and says so. A capture
+made before this change is not re-judged: its manifest has neither key. Shown so far by the tool's unit tests with
+a stand-in binary (48); the run against the real reference binary on a card host is owed.
+
+**Responses continuations are built from the model's own ids** (`previous_response_id`). A stored Responses turn
+now keeps the ids of the prompt it served and the id of every token it emitted (text mode and token mode,
+streamed and not; until now a stored turn kept no ids). A continuation serves the stored prompt's ids, then the
+stored turn's output ids, then the rest of its own render tokenized on its own, so a word the model sampled as a
+split the tokenizer would not produce (the miss 1.8.2 left) no longer costs the next turn its prefix cache. This
+holds when every piece of the stored turn kept its token id (a stop sequence that cuts a token leaves a part
+without one), no reasoning block was dropped by `truncation: "auto"` in either turn, and the new render starts
+with the stored prompt and the emitted text byte for byte; otherwise the turn is tokenized whole as before, and
+the first fallback of each reason prints one INFO line a process:
+`continuation re-tokenized, stored output ids not used: <no-ids|truncated|render-differs> (previous_response_id <id>); logged once a process for this reason`.
+A continuation whose served ids reach the lane's context gets the same 400 as an overflowing render. The request
+field `arcint.return_output_ids` (a boolean, with `arcint.v: 1`; anything else is a 400) adds
+`arcint.output_ids_stored` to the terminal resource (`response.completed`, `response.incomplete`, the non-streamed
+body): true when the turn was stored with complete ids. With `true` it also adds `arcint.output_ids`, the turn's
+ids, or `null` when they are not complete. Without the field every body is byte-identical, token counts of a spliced continuation aside (`input_tokens` /
+`cached_tokens` may differ). A stored entry's bytes
+now count its prompt ids, its output ids (4 bytes an id) and its output text, so under the same
+`--responses-store-bytes` (16 MiB a lane) fewer long turns stay: a 100,000-token prompt's entry retains about
+400 KB more than before.
+
+- Shown so far (`measured-here`, the unit tests, no card): the sixteen continuation cases green and the unit
+  runner's 1,193 cases green; fourteen red builds, each failing exactly the cases its rule names (15 of the 16
+  cases are failed by at least one; the entry-without-ids case is a control).
+- On the card (`measured-here`, the B60 uncapped (the default limit, 200 W), served Inkling 2 Mini, a fresh unit): two-turn continuations
+  with `arcint.return_output_ids`, one streamed and one non-streamed with a reasoning-bearing first turn: the
+  second turn's cached tokens equal the first turn's prompt plus output exactly (26 + 50 = 76, 32 + 55 = 87),
+  `arcint.output_ids` holds the first turn's output tokens, no fallback line, the answers right. A first turn cut
+  by `max_output_tokens` (status `incomplete`) is not re-rendered byte for byte, so its continuation takes the
+  `render-differs` fallback (logged once) and is re-tokenized as before.
+- Card row owed: the non-streamed continuation of the re-tokenization class this item is for (a German first
+  answer with ' welches'), with a cap that lets both turns finish; until it is green the item is not in a
+  production unit or a release.
+
+**Conv + residual add fusion, opt-in** (`GGML_OPENCL_FUSE_CONV_ADD=1`, default off; patches 0260-0262). Inkling 2
+Mini's short convolution ends with `SSM_CONV`, its reshape, the add of the residual and a scale. For a conv without
+dynamic taps on a single stream the add now runs in the conv kernel's store, one launch and one pass over the conv's
+output fewer a call; the scale stays its own node and its own kernel. `1` turns it on (since the conv tail below,
+any on word of the Inkling switches' text rule). A match the rule refuses runs the chain as before and says why once
+a reason. Off, nothing changes.
+
+- Card evidence (`measured-here`, the B60 uncapped (the default limit, 200 W)): the twin cases of `test-backend-ops` (the fused form against
+  the chain it replaces, bit-equal halves in one run) green with the switch unset and with it on; the red kernel
+  case (`-DSSM_CONV_ADD_RED=3`) red by its rule; a build of the fused program made to fail refused `not-built`, as
+  specified; KL against the CPU base the same on and off at 2k and at 32k; served, the arm on and off answered right,
+  the one pair inside the run-to-run spread. The served log does not prove a fused launch: nothing counts them, the
+  DOWNGRADE counters read `not-adjacent` 4,672 (the dynamic-tap convolutions) and `alias` 0, so whether the in-place
+  launch ran on the served graph is unproven. No speed claim; the arm stays opt-in.
+
+**Inkling 2 Mini: the code defaults are the production unit's** (patches 0263, 0268, 0269, and arcint's
+`--llama-swa-window`). With nothing set, Inkling 2 Mini now runs what its unit sets: `GGML_OPENCL_LOOP_CONTROL`
+reads as `f32`, `GGML_OPENCL_DEPTH_MIX`, `GGML_OPENCL_FA_PORT` and `GGML_OPENCL_FA_PORT_SPLIT` read as `1`, and the
+sliding-window layers get the window-sized cache of `--llama-swa-window`. Only the unset case changes: every text
+a switch is set to keeps its 1.8.4 meaning, `0` or `off` turns a switch off, and the new `--no-llama-swa-window`
+keeps the library's full-size cache. The window cache is the default for Inkling 2 Mini only; every other model's
+cache, prefix reuse and checkpoint memory are as they were, and no other model's graph code reads one of the four
+switches. `GGML_OPENCL_Q8_2D` stays opt-in. The load line names who decided: `(the Inkling default;
+--no-llama-swa-window turns it off)` or `(set by --llama-swa-window)`. Dory's `--llama-dory-kv last_loop` is refused
+only with the flag itself, never by a default. The three readers of `GGML_OPENCL_FA_PORT` (the model, the graph
+inputs, the OpenCL backend) and the split's reader now go through one pure function each, so they cannot disagree
+on a default.
+- `measured-here`, 2026-11-29, Arc Pro B60 uncapped (200 W), the unit's flags, K q8_0 / V q4_0, ubatch 1,024; each
+  switch on against off with the others on. KL against the CPU base, on minus off, mean KL / top-1 agreement: at
+  2,048 tokens (6 chunks) the loop controller +0.00005 nats / -0.23 pt, the depth mix -0.00053 / +0.24, the port
+  with its split -0.00028 / -0.15, the window cache 0.00000 / 0.00; at 32,768 tokens (1 chunk) +0.00014 / +0.01,
+  +0.00019 / -0.01, -0.00008 / -0.10, -0.00017 / +0.06. All inside the answer-level bar (0.03 nats, 1 point). The
+  unit's arm itself: 0.0083 nats and 96.68 % at 2k, 0.0153 nats and 96.69 % at 32k.
+- Speed, served, two alternating pairs an arm, DSpark width 3, greedy. Prefill at 32k, on against off: the depth
+  mix 1,048 against 861 t/s (+21.7 %), the port with its split 1,048 against 850 (+23.4 %), the window cache 1,048
+  against 956 (+9.6 %, both at 36,864 cells: without the window cache a 262,144-cell start does not fit the 24 GB
+  card), the loop controller 1,048 against 1,009 (+3.9 %). Per verify step of decode: the loop controller 48.5
+  against 55.7 ms at depth 0 (-13 %) and 62.8 against 70.0 ms at 32k (-10 %); the depth mix -23 % and -18 %; the
+  window cache -36 % at 32k; the port level (it acts on prompt batches).
+- What did not improve: with the loop controller on, greedy decode at depth 0 read 45.5 against 49.9 t/s (-8.7 %).
+  The step is faster (above); on that greedy text the drafter's acceptance was 41 % with it on against 60 % off, so
+  a step yielded fewer tokens. At 32k the same pair reads 41.1 against 38.1 t/s (+7.8 %).
+- The price of the window cache as a default: a prefix cut below the window resumes from a checkpoint or prefills
+  again. In two agent-loop runs on the Inkling unit the re-prefilled share (denominator not recorded) was 0.91 % and 1.53 %; the upper bound
+  of that cost was 22.8 s over about 96 minutes, the lower bound 0 (the hybrid's recurrent part restores from a
+  checkpoint in either case).
+- The agent check is covered: those two agent-loop runs ran on the unit with exactly these switches and the window
+  cache set, so the defaults serve no configuration that was not checked.
+- KL bases: a CPU reference run of Inkling made with a bare environment now carries the fused depth mix (the CPU
+  serves the op) and the port's graph inputs. `tools/kld_capture.py` forces the three graph switches to `0` for its
+  base arm and refuses any other value (the KL capture entry), so a base stays comparable with the earlier rows.
+- The P185DFLT window's verdict line read "FAIL (answers)" because all 12 greedy 256-token rows in every
+  arm, the baseline included, stop before a code fence, which the answer rule then scored as a wrong answer; the
+  rule since reads the name anywhere. Correctness rests on the KL rows and the capital: 12 of 12 right.
+  So the P185DFLT window ended FAIL (answers) on an answer check that is arm-independent: all arms alike, the
+  sampled capital right in every row. A later window (2026-11-30) ran the defaults smoke clean.
+- The unset start, on the B60 uncapped (the default limit, 200 W): with nothing set the KL row reproduces the unit's line (0.008307 nats at 2k,
+  exactly). Served, one sampled request an arm, unset against all switches off: 54.2 against 81.3 ms a verify step,
+  warm prefill 902 against 693 t/s; the off arm ran at 36,864 cells with the full-size cache, the unset arm at
+  262,144 with the window cache.
+- Not shown: the other served models' graphs node for node on a card, and a served start's load line (the unit
+  tests and a source cell stand for both until the next card window).
+
+**2D-block int8 expert GEMM, opt-in** (`GGML_OPENCL_KQ_MM_ID_I8_2D=1`, default off; patches 0264-0267). A prompt
+batch's MUL_MAT_ID over IQ4_NL or Q8_0 experts on Intel Xe2 runs on the structure of the dense Q8_0 2D int8
+kernel: both operands by 2D block reads, no local memory, the int8 activation packed once a route in the route's
+order, two route tiles (64 pairs) a weight decode. The int8 codes and scales are today's; the rounding order may
+differ, so the arm is KL-gated. It leaves the reference tile's geometry that the wide tile (0190) follows
+(operator, 2026-11-29). Asked together with the 64-pair wide tile it is asked first. A launch it declines runs
+as before and says why once a reason; an invalid value prints one line a process and is ignored. Off, nothing
+changes.
+
+- Why (measured on the Arc Pro B60): MUL_MAT_ID is 359.5 ms of a 1,013.7 ms 1,024-token chunk of served Inkling 2
+  Mini at depth 32,768; the dense Q8_0 2D int8 kernel runs 77.4 TOPS there and the expert tile 11.9.
+- Checked without a card: the rule's 363 checks green and each of its five mutations red on the checks it names;
+  the program compiles for the card's target in five variants at 256 GRF with no spill, no retry and no call;
+  the kernels of the programs that share its helper text are unchanged, 169 of 169.
+- Card evidence, on the B60 uncapped (the default limit, 200 W), served Inkling 2 Mini. KL against the registered CPU bases, the same with the
+  arm on and off: 0.008307 nats / 96.676 % top-1 at 2k, 0.015284 nats / 96.686 % at 32k. Served prefill at 32k,
+  two pairs: 1,048 and 1,046 t/s off, 1,098 and 1,094 t/s on (+4.6 %). Decode per verify step: level. MUL_MAT_ID in
+  a 1,024-token chunk: 367.5 -> 324.3 ms. The op screen: 1.23x over 20 cases.
+- Also run on the card (`measured-here`, the B60 uncapped (the default limit, 200 W)): the 40 op cases with the arm off and with the arm on under
+  `GGML_OPENCL_BOUNDS=1`, both green; a random-data dry run (16 cases, the bounds check on); the RED-4 mutant red
+  by its rule (the option reached the program); Inkling 2 Mini's exported MUL_MAT_ID graph-op rows replayed with
+  the arm on, green; the not-i8 refusal and the ignored value `=2` as specified; served requests with 24-row and
+  9-row prompt tails answered right with the arm on; the served logs carry both TAKEN `path=id2d` lines (IQ4_NL
+  and Q8_0).
+- Not run: the two-lane check. It is owed before the arm can become a default; the arm stays opt-in.
+
+**Inkling 2 Mini: one text rule for the four switches** (patches 0274, 0275). `GGML_OPENCL_DEPTH_MIX`,
+`GGML_OPENCL_LOOP_CONTROL`, `GGML_OPENCL_FA_PORT` and `GGML_OPENCL_FA_PORT_SPLIT` now read their text through one
+parse in ggml, at every place they are read (the model's graph, the graph inputs, the OpenCL backend): `1`, `on`,
+`true`, `yes` are on; `0`, `off`, `false`, `no` are off; a mode word of the switch keeps its meaning (the depth mix's
+`nofold`; the loop control's `f32`, `bf16`, `f32-t2`, `f32-prompt`, `f32-onewg`, `all-layers`); letter case never
+matters, nothing is trimmed. Any other text, the empty one included, prints one line a switch a process,
+`ggml: <NAME>=<text> is not a value of this switch (<its values>): the unset value is used (<the default>)`, and
+then runs exactly what the unset switch runs. `GGML_OPENCL_FA_PORT_SPLIT_FORCE` keeps its own parse. What reads
+differently from the defaults entry above, whose set texts were 1.8.4's:
+- `GGML_OPENCL_LOOP_CONTROL`: a text that is not a value ran the chain after a line from the model and one from the
+  backend; it now runs `f32`, the unset value, after the one line. `on`, `true` and `yes` were such texts and now run
+  `f32` without a line; `false`, `no` and `OFF` were such texts and are now off without a line; `BF16`,
+  `All-Layers` and the other mode words in another letter case were such texts and now keep the word's meaning.
+- `GGML_OPENCL_DEPTH_MIX`: `false`, `no` and `OFF` (any case) were on and are now off; `NOFOLD` was on with the fold
+  and is now `nofold`; a text that is not a value (`bogus`, `2`, the empty text) was on without a line and is
+  still on, now with the line.
+- `GGML_OPENCL_FA_PORT` and `GGML_OPENCL_FA_PORT_SPLIT` read `atoi` before: `on`, `true` and `yes` (any case) were
+  off and are now on; a text whose `atoi` is 0 and that is no off word (`x`, `bogus`, the empty text) was off and is
+  now on after the line; a number other than `0` and `1` (`2`, `-1`, ` 1`) was on and is still on, now with the line.
+- The two old loop-control lines (`... is not a value (0, off, 1, ...): the chain is emitted` and
+  `ggml_opencl: ... the arm is off`) are gone.
+- Shown so far (`measured-here`, the recipe host, no card): the parse cell 523 of 523 checks, the site cell (the
+  model's reader sites and the graph inputs' reader, through the CPU graph) 17 of 17, the source cell 10 of 10, and
+  each red arm of the parse red on the rows it names.
+- On the card (`measured-here`, the B60 uncapped (the default limit, 200 W), served Inkling 2 Mini, four fresh processes: every switch `on`;
+  `OFF`; mode words and non-values mixed; every switch `bogus`): the TAKEN lines of the OpenCL backend's five reader
+  sites and the model's follow each word's meaning, one WARN a switch a process for a word that is not a value, the
+  answers right. With every switch unset the 2k KL against the registered CPU base is the unit's line (0.008307 nats,
+  96.676 % same top-1).
+
+**The Fusionator trace, opt-in** (`GGML_OPENCL_FUSIONATOR_TRACE=<file>`, default off; patches 0276-0279). A served
+request can say what its device ran. The OpenCL backend adds device timestamps to its queue and measures the card once
+(a 1024 MiB read, 10000 minimal launches); the file then holds one record per graph node - its name, its inputs by
+tensor id, its kernel, its device time (`device_us`, or null with the reason it has none) - plus the run's facts in the header; the
+ubatch's rows and position are fields of the graph's first node. Off, nothing is read, measured, set or written. Each record's `step` is the graph index of its own phase - the
+phase named by the producer, not the number of rows a batch happens to carry - and the wait that closes a traced graph
+is the trace's own, so a traced request pays a host wait no untraced request sees.
+
+- Fixed first (`code`): the tests are their own commit - the rule driver's 133 checks, its mode that names a phase per
+  call, the writer's path driven
+  through the binary, the structure of the two files read from the source, the launch comparison, and the export tool's
+  structure-only mode - and the implementation is what turns them green.
+- Shown so far (`measured-here`, the recipe host, no card): the package's 71 tests pass with the four trace tests among
+  them; a test of another switch keeps the three lines it pins, byte-identical; each red arm is red on the rows it names.
+- On the card (`measured-here`, the B60 uncapped (the default limit, 200 W), served Inkling 2 Mini at the unit's line): with the knob unset no
+  trace line and no file, the same launch count for every kernel name as the build without the trace, the answers
+  right; with the knob set, every launch the independent launch counter saw is named in the trace (58 kernel names,
+  none differs; 0 unattributed), the probe reads 445.1 GB/s (98 % of the card's 456) and 2.28 us a launch, and the
+  traces of prefill, verify and decode validate (32,147 and 31,201 records), each phase's steps from the skip index.
+  The two kernel-name counts of this work measure different things: 58 is the number of distinct names the
+  independent launch counter (an LD_PRELOAD library) saw in the completeness run (64 prompt tokens, 16 generated,
+  the drafter off), every launch counted and a copy or fill named by its command; the trace of that run names the
+  same 58 when every launch is counted, and 50 when only each node's first launch is. 60 is the number of distinct
+  first-launch kernel names per node (the records' `kernel` field) over the two phase traces together (3600-token
+  prompt, 32 generated, the drafter on: 50, off: 48); counting every launch they name 68, eight of them only as a
+  later launch of a multi-launch node. Other runs and another count: the two are not expected to agree.
+  The mtp-draft phase is not shown on this model (it has no MTP head). A build whose queue is not profiled writes no
+  trace at all (the probe refuses), as designed. The writer keeps one record per executed node and nothing from which
+  a reader could rebuild an earlier graph.
+
+**The conv tail, opt-in** (`GGML_OPENCL_FUSE_CONV_ADD=tail`, default off; patches 0282, 0283). Item C's fused conv
+store now carries Inkling 2 Mini's convolution tail too: the scale behind the residual add (`x * scale + bias`) and,
+where the layer adds the result to its stream right after, that add. Of the 176 convolutions item C fuses a graph, 88
+end at the scale and 88 at the stream's add; each runs as one launch where item C ran two or three. Each of the three
+steps is the chain kernel's own single f32 operation, on a value a run-time zero XOR keeps out of the compiler's
+regrouping, so the result is the chain's, bit for bit, by construction. The switch now reads the Inkling switches' one
+text rule: `1`, `on`, `true`, `yes` are item C exactly as before, `tail` is item C plus the tail, `0`, `off`, `false`,
+`no` and unset are off, any other text prints one line and is off. A stage the rule or the device refuses falls back
+one form (without the stream's add, then without the scale) after a `DOWNGRADE` line.
+
+- Shown so far (`measured-here`, the recipe host, no card): the rule cell 64 of 64 checks, each of its refusal terms
+  red on its own row when mutated; the CPU controls of the two twins 17 of 17 and 12 of 12 (well-formedness only);
+  the offline compile for both Arc Pro targets (B60, B70) without a spill, the plain and item C's programs'
+  instructions unchanged, the tail's store exactly the chain's three operations; the package's 71 tests pass.
+- On the card (`measured-here`; Arc Pro B60 uncapped (the default limit, 200 W), Inkling 2 Mini IQ4_NL on the unit's line, the build of
+  this entry's two patches; Arc Pro B70 uncapped (the default limit, 275 W) for the twins):
+  - the twins bit-equal against the unfused chain on both cards (every production shape, the nonzero-bias case, and a
+    case where the scale's result has a second reader, as at the 8 attention-post sites); every red build red;
+  - the generated ids identical with the switch unset, `1` and `tail` (3 prompts of 128 greedy ids, the first repeated in
+    the process), and item C's `1` equal to the build before these patches;
+  - launches a graph: `tail` = `1` minus 264 on every one of 327 matched graphs (`1` = unset minus 176);
+  - the device time of the affected nodes in the Fusionator trace (6 traced requests an arm): a 1,024-row prefill
+    chunk 20.39 ms [20.34, 20.43] with `1`, 16.03 ms [16.01, 16.04] with `tail` (-4.36 ms; predicted -3.6 ms); a
+    draft-verify step 0.528 ms to 0.282 ms (-0.246 ms); item C and the tail together against unset -10.96 ms a chunk;
+  - served, untraced, 6 alternating pairs: the 1,024-token prompt pass 815.7 ms to 808.9 ms (-6.8 ms, outside the
+    spread); the verify step -0.36 ms, inside the spread (no claim).
+  This entry left the switch opt-in; the entry below makes `tail` the default.
+
+**The conv tail is the default** (`GGML_OPENCL_FUSE_CONV_ADD`, unset now `tail`; patch 0288). With nothing set, the
+OpenCL backend runs the conv + residual add fusion and the conv tail, both entries above. `1`, `on`, `true`, `yes`
+keep item C alone, exactly as card-proven; `tail` is the default spelled out; `0`, `off`, `false`, `no` turn both
+off; any other text, the empty one included, prints its one line, now ending `the unset value is used (tail)`, and
+runs the default. The switch belongs to the backend, not to a model: every model the OpenCL backend loads builds the
+two fused programs, and only the shape item C's rule accepts is fused (in this tree, Inkling 2 Mini's short
+convolution); elsewhere the graph runs as before, the Qwen gated-delta-net models without a line, an architecture
+whose convolution is followed by a reshape or by a bias add after item C's `DOWNGRADE ... op=SSM_CONV_ADD
+path=chain` line once a reason. KL against the CPU reference, the switch unset against `0`, one card, one window
+(`measured-here`, the Arc Pro B60 uncapped (the default limit, 200 W), Inkling 2 Mini IQ4_NL on the unit's line, the build of
+0282/0283 with the switch set to `tail`, which is what unset reads now): 2k 0.008307 nats, top-1 96.676 %; 32k
+0.015284 nats, top-1 96.686 %; `0` gave exactly the same numbers, and `tail` equalled `1` on every chunk. The
+start-up cost of the default, `tail` against `0`, one cold driver cache and one start an arm (`measured-here`):
+Qwen3.8-27B on the Arc Pro B60, its program phase 25.00 s against 29.56 s, the memory after load equal (23,261
+MiB), no `DOWNGRADE` line; Qwen3.8-Flash-Next on the Arc Pro B70 uncapped (the default limit, 275 W), its program phase 19.85 s
+against 19.65 s, 42 MiB less memory after load, no line for the fusion. One start an arm: the time to listening
+moved with the page cache's order, not with the switch.
+
+**The trace's fusion catalogue** (with `GGML_OPENCL_FUSIONATOR_TRACE` only; patches 0289-0292). A trace now says which
+fusions the OpenCL backend can make and the state of each in the run, not only the ones that fired: its header carries
+`fusion_catalogue` (fusionator-trace 1.1), the node loop's 21 fusions in loop order, each with the op chains its groups
+carry, its state (`on`, `off`, or `downgraded` when the settings ask for it and the process cannot make it), the reason
+where there is one, and the switch that owns it. The state is read once a process, at the first graph, from the same
+fields, switch texts and built kernels the loop's gates read: `GGML_OPENCL_DISABLE_FUSION` turns every fusion off; then
+a fusion's own switch; then a kernel, device family or build the process lacks makes it `downgraded`, its reason a
+`DOWNGRADE` key and, where the backend already logs one for that condition, that key. On an Intel build with no switch
+set (the conv tail the default since 0288), 19 of the 21 are on, `rms_norm_mul_rope` is off (opt-in) and `mul_mat_glu`
+is downgraded (its kernels are built for Adreno only). A header with a catalogue says `"1.1"`; without one it is the
+1.0 header, byte for byte.
+With the knob unset nothing is declared and nothing prints. Why: the Fusionator's analyzer ranked the series' own
+opt-in conv + add fusion (0262) first as new work, because a fusion that did not fire left no mark in the trace.
+
+- Fixed first (`code`): the tests are their own commits (0289) - the state rule on every fact (235 checks,
+  device-free), the writer's path with the six refusals of a declaration the header cannot carry, the source cells of
+  the declaration, the reviewed op map against the ops the applied tree can print, and a developer gate with both
+  validators.
+- Shown before the conv tail's entries (`measured-here`, the recipe host, no card): the package's 75 tests pass; the
+  rule 235 of 235; the written header validates with the 1.0 reader (rc 0, its version warning on top, as a 1.0 reader of a 1.1 file
+  must); each of the six red arms is red on the rows it names.
+- The conv tail in the catalogue (0292; `code`, `measured-here` on the recipe host, no card): the tail's two fusions
+  are declared after `ssm_conv_add`, `ssm_conv_add_scale` (`[SSM_CONV, ADD, SCALE]`) and `ssm_conv_add_scale_add`
+  (`[SSM_CONV, ADD, SCALE, ADD]`), and the switch is read as its mode: unset and `tail` the three on; `1`
+  `ssm_conv_add` on and the tail's two off (`GGML_OPENCL_FUSE_CONV_ADD=1 is item C alone: the tail not active`); `0`
+  the three off (`switched off by GGML_OPENCL_FUSE_CONV_ADD=0`). A conv program that did not build makes them
+  `downgraded` with the key the backend prints: item C's, the three (`op=SSM_CONV_ADD path=chain reason=not-built`;
+  the dispatch reaches the tail only through item C's gate); the tail's alone, its two (`op=SSM_CONV_ADD_SCALE
+  path=conv-add reason=not-built`). The rule 285 of 285 (57 red under the 19-entry rule), the source cells 6 of 6, the
+  package's 76 tests; the red arms 21, 22 and 23 on their rows.
+- On the card (`measured-here`; Arc Pro B60 uncapped (the default limit, 200 W), a served Inkling 2 Mini request with the knob set; every
+  row has a red twin that fails on the same check): the knob unset prints no trace line and keeps every kernel name's
+  launch count (on the catalogue's build before 0292, the renumbering being context-only); the default switches list the 21 as above, `ssm_conv_add`, `ssm_conv_add_scale` and
+  `ssm_conv_add_scale_add` on and the tail's two with 176 groups each; `1` lists the tail's two off with item C's
+  reason and no tail group; `0` the three off; a conv + add program and a tail program made not to build each list
+  their fusions downgraded with exactly the key the backend printed; `GGML_OPENCL_DISABLE_FUSION=1` lists every fusion
+  off with no fused group; each trace validates with the 1.0 and the 1.1 reader, the 1.1 reader without its
+  newer-minor warning. The Fusionator analyzer, run on the default switches' trace, finds the catalogue matched, the
+  tail's two entries on with their groups, and ranks no tail chain as new work.
+
+**The dynamic-tap convolutions as one op, opt-in** (`GGML_OPENCL_DYN_CONV=1`, default off; patches 0293, 0294).
+Inkling 2 Mini's K and V convolutions on its eight full-attention layers carry input-dependent taps: 16 sites a
+graph, each a chain of the conv, four window copies, four products, five adds and the scale (14 launches a site, 224
+a graph), which item C cannot fuse (its `not-adjacent` refusal). With the switch on, the model emits one
+`GGML_OP_DYN_CONV` a site where the layer's backend declares the op and the shared rule takes the shapes, and the
+OpenCL backend runs it as one launch, in a program of its own (`ssm_conv.cl` and its three programs are unchanged).
+The op reads the conv's input, its weight and the taps and writes the scale's result; the residual is the conv
+input's newest column, so nothing else is read. Each step is the chain kernel's own single f32 operation, in the
+chain's order, on a value a run-time zero XOR keeps out of the compiler's regrouping: the result is the chain's, bit
+for bit, by construction. The switch reads the Inkling switches' one text rule: `1`, `on`, `true`, `yes` on; `0`,
+`off`, `false`, `no` and unset off; any other text prints one line and is off. A layer whose backend does not
+declare the op, or shapes the rule refuses, keep the chain after a `DOWNGRADE src=llama op=DYN_CONV path=chain`
+line; a node the OpenCL backend refuses runs on the CPU reference after a `DOWNGRADE src=opencl op=DYN_CONV
+path=cpu` line.
+
+- Shown so far (`measured-here`, the recipe host, no card): the rule cell 71 of 71 checks; each of the rule's nine
+  terms, the switch's two readings, the model's guard and the CPU reference red on their own rows when mutated; the
+  CPU reference against the CPU chain at every served row count 9 of 9 (a bound, not bits); the model's site cell 7
+  of 7; the offline compile for both Arc Pro targets (B60, B70) without a spill, the store exactly the chain's
+  operations, the conv programs' instructions unchanged; the package's 78 tests pass.
+- On the card (`measured-here`; Arc Pro B60 uncapped (the default limit, 200 W), Inkling 2 Mini IQ4_NL on the unit's line, against the
+  build of the commit before these patches; the twins also on the Arc Pro B70 uncapped (the default limit, 275 W)): the twin bit-equal on both
+  cards with the switch unset and on, the red builds red and the break refused; the site cell on an OpenCL layer with
+  the op in the graph (4 sites a cell layer); the generated ids identical off and on (3 prompts of 128 greedy ids,
+  the first repeated in the process); the trace's device time of the nodes the op replaces, 6 traced requests an arm: a
+  1,024-row prompt chunk 6.274 ms [6.263, 6.290] off, 0.907 ms [0.906, 0.908] on (-5.37 ms; expected about -5.4), a
+  4-row verify step -0.410 ms, a 1-row step -0.400 ms, the launch check passed; served, untraced, 6 pairs: the
+  1,024-token prompt pass 809.4 ms to 802.0 ms (-7.45 ms, outside the spread), the verify step -0.47 ms inside the
+  spread (no claim). The switch stays opt-in; a default would take its own KL row and task battery.
+
+**Every conv site as one op in the direct layout, opt-in** (`GGML_OPENCL_DYN_CONV=direct`, default off; patches 0295,
+0296). Inkling 2 Mini's short convolutions, 192 sites a graph (the K and V convolutions of every layer, the
+attention-post and the FFN-post ones), each read the CONCAT of the conv history and the transposed input, a copy of
+every row of the input. With the switch's new mode word `direct`, the model emits one `GGML_OP_DYN_CONV` in the
+direct layout a site where the layer's backend declares the op and the shared rule takes the shapes: the op reads the
+input and the history where they lie, carries the dynamic taps at the sixteen sites that have them, and at the 88
+post sites whose layer adds the residual stream takes that stream as an input (the layer's ADD is then skipped). The
+CONCAT stays only as the conv state store's source, in a small form: the history and each sequence's last
+`n_rs_seq + 3` tokens (the whole CONCAT at a verify or decode step); the store itself is unchanged. The OpenCL backend
+runs the op as one launch, three kernels of one new program (`ssm_conv.cl` and `dyn_conv.cl` are unchanged). Each
+step is the chain kernel's own single f32 operation, in the chain's order, on a value a run-time zero XOR keeps out of
+the compiler's regrouping: the result is the chain's, bit for bit, by construction. The switch's values: unset and
+the off words off; `1`, `on`, `true`, `yes` item C3 alone (unchanged); `direct` in any letter case every site; any
+other text one line, then off. A layer whose backend does not declare the op keeps the chain after C3's
+`layer-backend` line; a site the rule refuses is built as with `1` after `DOWNGRADE src=llama op=DYN_CONV_DIRECT
+path=concat reason=<why>`; a refused stream leaves the op without it and the chain's ADD after `DOWNGRADE src=llama
+op=DYN_CONV_DIRECT path=add reason=stream`; a node the OpenCL backend refuses runs on the CPU reference after
+`DOWNGRADE src=opencl op=DYN_CONV_DIRECT path=cpu reason=<why>`.
+
+- Shown so far (`measured-here`, the recipe host, no card): the rule cell 125 of 125 checks; each of the rule's 16
+  terms, the store source's token count, the mode's two readings, the model's guard and the CPU reference's stream
+  and input reads red on their own rows when mutated; the CPU reference against the CPU chain at every served row
+  count of the three site kinds 24 of 24 (a bound, not bits); the store's small source against the full CONCAT 36 of
+  36 cells, byte for byte; the model's site cell 4 of 4 and item C3's 7 of 7; with the guard dropped on the CPU, every
+  site the op and the rollback cells all passed through the real store; the offline compile for both Arc Pro targets
+  (B60, B70) without a spill, the three kernels exactly the chain's operations, the conv programs' instructions
+  unchanged; the package's 81 tests pass.
+- On the card (`measured-here`; Arc Pro B60 uncapped (the default limit, 200 W), Inkling 2 Mini IQ4_NL on the unit's line, against the
+  build before these patches; the twins also on the Arc Pro B70 uncapped (the default limit, 275 W)): the twin bit-equal on both cards with the
+  switch at `direct` (unset and `1` report the op unsupported, as they must), including attention-post stream sites and short block starts (the window's own cases,
+  with inputs every kernel reproduces exactly); the red builds red and the break refused; the site cell and the
+  rollback cells on an OpenCL layer; the generated ids identical before, unset and `direct` (3 prompts of 128 greedy
+  ids, the first repeated in the process). The whole graph's device time, 6 traced requests an arm, against the build
+  before: a 1,024-row prompt chunk 691.1 ms to 669.7 ms (-21.4 ms), a 4-row verify step -0.415 ms, a 1-row step
+  -0.365 ms, each outside the spread; against `1` the chunk moved -15.8 ms inside the whole graph's 20 ms spread (the
+  expected -8.75 ms is not resolved at that spread), the steps about 0 as expected. Served, untraced, 6 pairs: the
+  1,024-token prompt pass 810.9 ms to 791.7 ms (-19.3 ms, outside the spread), the verify step -0.30 ms inside the
+  spread (no claim). The switch stays opt-in; a default would take its own KL row and task battery.
+
+**A slot-loan begin that throws is refused before the prefill, under its own name; the combined verify checks its
+parts** (the libllama engine; no switch). When the context's slot-loan begin (`--llama-slot-loan`) threw before it
+reported, the request ran its prefill on an unknown loan state and was then refused with the refill's text (`the slot
+loan's refill did not get the slots back exactly; the decode would read wrong rows`), which names the wrong
+mechanism. It is now refused right after the begin, before any prefill, with `the slot loan's begin threw before it
+reported; the loan's state is unknown, so the request is refused (a lent slot must never be read as an expert)`. A
+refill that did not get the slots back keeps its text and its refusal after the prefill; a loan not wanted, refused
+by the context or returned exactly is served as before. A target decode shared by several lanes reads each lane's
+logits rows at the earlier lanes' token counts summed, which holds only when every lane's part asks for all of its
+logits, as every verify the engine builds does. A part that asks for none now fails the step with `step_combined:
+part <k> (lane <seq>) asks for no logits; the rows of every later part would be read from the wrong lane` in the
+existing `slot: a shared step failed` line (a throw, so the release build keeps the check), and every lane in the
+step fails as for any failed step. The drafting loop's token budget at the lane's context and its round at budget 0
+were examined and found consistent with the plain loop (`code`); their arithmetic is unchanged, now in shared helpers
+that the unit tests replay.
+
+- Shown so far (`measured-here`, the recipe host, no card): the unit runner's 1,205 cases pass in the libllama build,
+  12 of them new (both loops replayed at the lane's context and at `max_tokens`, the scope's begin and refill texts,
+  the part check, and source scans that hold the engine to them), each new case red under at least one mutation; the
+  package's 81 tests pass.
+- Card results (`measured-here`, 2026-12-02, a build of the code before the fix (patches and sources equal to development before it) against the fix build; power uncapped, the
+  default limit: 200 W on the Arc Pro B60, 275 W on the Arc Pro B70):
+  - Arc Pro B60, Qwen3.8-27B, one lane at a 2,048-token context with a 1,925-token prompt: 122 completion tokens with
+    MTP on and off, on base and fix alike (2048 - 1 - 1925; the drafting loop's budget matches the plain loop's).
+  - A stored two-turn Responses conversation (the second turn 493 tokens in the 2,048-token context): 476 cached tokens on base and fix.
+  - Two concurrent MTP lanes, five rounds: the answers are right on both builds; the combined verify's part check
+    never refused.
+  - Arc Pro B70, Qwen3.8-Flash-Next with the slot loan: the fix build lends and returns the slots (the server logs the refill as verified) on
+    a 9,250-token prompt. A build whose begin hook throws refuses the request with the begin message, runs no prefill
+    and keeps `/health` at 200. No kernel fault.
+
 ## 1.8.4 — 2026-11-29
 
 Inkling 2 Mini's own speculative drafter, DSpark, behind `--llama-dflash-gguf` (opt-in; patches 0214-0218,
@@ -93,6 +665,9 @@ power limits (Arc Pro B60 200 W, Arc Pro B70 275 W). SE: the standard error of t
   chain. A DFlash2 drafter is unchanged (off, and a given nonzero K refused).
 
 **Measured and closed since 1.8.3:**
+- Footnote (added 2026-11-30) to the 32k KL rows: the 32k CPU base's original on the recipe host was
+  deleted; the kept copy is identified with it by size, mtime and the handover record; its log says no OpenCL
+  platform; sha256 195a5e8f3c1ba48d1f4b49fcc1cd01a14fe1325308689b284536938d9670f578.
 - **The loop controller's KL at the 8:4 target** (1.8.3's "owed", twice: 0221 and 0226). Inkling 2 Mini at q8_0 K
   / q4_0 V on the Arc Pro B60, uncapped, mean KL and top-1 agreement against the CPU base,
   `GGML_OPENCL_LOOP_CONTROL=f32` minus off (`measured-here`): at 2k +0.000049 nats / -0.08 pt on 1,024-row
@@ -105,8 +680,8 @@ power limits (Arc Pro B60 200 W, Arc Pro B70 275 W). SE: the standard error of t
   1,255.3 against 1,230.1 t/s: that pair is 1.8.3's measurement at 165 W (the 0220 entry below), not measured
   again. `=2` is now the Inkling unit's setting: the operator's decision, taken after its agent check passed.
   That is the unit's environment (the operator's), not the code's default. The same row is in `docs/switches.md`.
-- **The depth-mix check's red band, closed.** 1.8.3's test requires the norm-weight red to land in a fixed NMSE
-  band. On the card the per-row NMSE is 1.649, the CPU model's own value, with 36 of 36 rows in the band
+- **The FA port's tail-clip red band (0226b, RED=23, kv 12,288), closed.** 1.8.3's needle test requires the tail-clip
+  red to land in a fixed NMSE band. On the card the per-row NMSE is 1.649, the CPU model's own value, with 36 of 36 rows in the band
   (`measured-here`, Arc Pro B60); the 0.622 read earlier was `test-backend-ops`' own NMSE, a different quantity,
   not a second result.
 - **The three coder cells** (`coder-equivalence`, `coder-concurrency`, `coder-served`) stay in
@@ -185,7 +760,7 @@ power limits (Arc Pro B60 200 W, Arc Pro B70 275 W). SE: the standard error of t
   counted ("dflash lane failures" on the decode line). `--llama-dflash-kv` sets the drafter context's K/V (f16 as
   trained, q8_0, q8_0:q4_0); `/props` `dflash.kind` names the driver (`"dflash2"` on a DFlash2 unit too). With no
   DSpark flag set, three things change all the same (the release's whole list is above): OpenCL takes any F32 ARGMAX
-  node (0240, exact: ggml's CPU tie rule; no graph arcint serves has one today, the first upstream path it moves is
+  node (0240, exact: ggml's CPU tie rule; no graph arcint serves without the DSpark flag has one today, the first upstream path it moves is
   mtmd's mimo-audio; `GGML_OPENCL_ARGMAX=0` leaves it to the CPU), `/props` carries `dflash.kind`, and the speculative
   path takes one more lock a request.
   - **`--llama-dflash-shortlist K`** (patch 0241; 0-1024, 0 off; absent: 512 for a DSpark drafter, a DFlash2 drafter
@@ -305,7 +880,11 @@ answers right (`measured-here`). The defaults of the opt-in switches are unchang
   the new configuration above every round of the unit: prefill at 4k +17.9 % (1,304 against 1,106 t/s), at 32k
   +20.0 % (1,096 against 913), decode at depth 0 +9.4 % (42.96 against 39.27), at 32k +9.1 % (31.38 against 28.76).
   Token level the 8:4 cache costs what was known when it was chosen: KL against the CPU reference 0.0084 against
-  0.0026 at 2k and 0.0151 against 0.0059 at 32k, top-1 -1.4 to -1.7 pt. The agent-level check, one run on this
+  0.0026 at 2k and 0.0151 against 0.0059 at 32k, top-1 -1.4 to -1.7 pt.
+  Footnote (added 2026-11-30) to this release's 32k KL rows: the 32k CPU base's original on the recipe host was
+  deleted; the kept copy is identified with it by size, mtime and the handover record; its log says no OpenCL
+  platform; sha256 195a5e8f3c1ba48d1f4b49fcc1cd01a14fe1325308689b284536938d9670f578.
+  The agent-level check, one run on this
   configuration (a served unit, the pi agent, thinking medium; `measured-here`, verified on an x64 build host): the
   JIT task of the earlier agent runs (35 "bad argument type" trace aborts in one benchmark script: a fix, a regression
   test and the CI script), the same base and prompt. PASS: one commit after ~120 min (190 turns, 189 tool calls);
@@ -360,7 +939,7 @@ answers right (`measured-here`). The defaults of the opt-in switches are unchang
   +24 to +48, every call valid with no raw tab in a string (28 / 28), where the unmasked control at the same bias
   leaks raw tabs into the strings (+24: 3 / 3) or destroys the call (+32 / +48: 0 / 6 formed).
   After review: the trigger skips whitespace after the header (`<\|message_model\|>\s*([^<\s])`) and the grammar
-  admits up to 8 bytes of it before the call marker, since the parser trims the name: with mainline's trigger a space after the header
+  skips it, and the grammar admits up to 8 bytes of whitespace between the tool name and the call marker (`ink-name-ws`), since the parser trims the name: with mainline's trigger a space after the header
   desynced the grammar and the call ran unconstrained; a header, layout and a content marker is still no call. A
   `\u` escape may not be a lone surrogate (nlohmann refuses one). The Inkling 1 refusal reads the prompt's last token
   ids, layout after the header ignored, so a request given as ids is judged too; it happens before the prefill. The
@@ -390,7 +969,7 @@ answers right (`measured-here`). The defaults of the opt-in switches are unchang
   has it (`code`). On the B60 (`measured-here`, 2026-11-25): 0209's op test, 34 of 64 cases failing without 0209 and
   64 of 64 passing with it, over q8_0, q4_0, f16 and bf16 views; the probe's exact arms with the state read back, at
   q8_0 K / q4_0 V: without 0209 65.1 M / 79.1 M differing bytes and 129 of 129 differing logit rows, with it 0 bytes
-  and 1 of 129 rows (the decode row); and a served arcint at the Inkling unit's settings of the day (q8_0:q8_0) at
+  and 1 of 129 rows (the decode row), at `GGML_OPENCL_FA_DPAS2_SPLIT=1`; and a served arcint at the Inkling unit's settings of the day (q8_0:q8_0) at
   about 40k tokens: the read-back equal, KL against a full re-read 0.0010-0.0033 nats against a bar of 0.0317, the
   answers right, the restore 23-29 ms against a 45.5 s re-read. The probe's answer-level arm did not separate the
   trees and is not evidence (contrib/llama.cpp/README.md, 0209's section).
@@ -569,6 +1148,8 @@ answers right (`measured-here`). The defaults of the opt-in switches are unchang
   top 98.03 % both; the capital, the 44k needle and the acceptance task right with it on. f32 is the arm (bf16 is not
   faster); the KL at the 8:4 target (q8_0:q4_0) is owed. The knob stays off by default until the operator changes it
   (`contrib/llama.cpp/README.md`, 0221).
+  Footnote (added 2026-11-30) to the KL row: its CPU base was made on the card host with `-ngl 0 --device none`,
+  the backend not logged; the timing (225 s per 4,096-token pass) says CPU.
   Served reach: the card window ran its served processes with arcint's `-v` and saw the TAKEN line (1,536 calls a
   4,096-token pass); the stacked series' first check ran a unit without `-v`, and the line was INFO, which arcint
   keeps for its verbose level, so it could not show. Since 0224 it is WARN (below). On the stacked series with every
@@ -589,7 +1170,7 @@ contained one of 337 vocabulary words the tokenizer split (the `ignore_merges` r
 support, 1.8.0), and after the second tool call (tool call ids repeated across turns). Conversations begun on 1.8.1
 re-read once. A rare miss remains when the model samples a split the tokenizer would not produce; at q8_0 / q4_0
 K/V such a turn re-reads the whole prompt (1.8.1's checkpoint refusal; the write fix is planned for 1.8.3).
-Tested: the recipe's suite (51 / 51) and a card gate on the B60 (`measured-here`, the Inkling unit's flags: 21 of
+Tested: the recipe's suite (51 / 51) and a card gate on the B60 (`measured-here`, power not recorded, the Inkling unit's flags: 21 of
 21 word turns and 4 of 4 tool turns reused the cache, against 1 of 4 on 1.8.1; the agent and Dory answer and number
 their calls across turns) on the build ce51085d, whose code this release carries unchanged; on the release binary
 the tokenizer check only.
@@ -997,21 +1578,21 @@ Release gate against 1.7.0 (`measured-here`, 2026-11-22, RC 64ad74b0 = the relea
 
 ## 1.7.0 — 2026-11-18
 
-Release gate against 1.6.2, same window (`measured-here`, 2026-11-18, window 172, RC 8588e41f = the release tree, the deployed units' flags, A770 GT at 2000 MHz; windows 170 and 170k on the earlier trees found 0131k and the overlap defects below). Llama-bench-style rows of the candidate (pp512 / tg128), Llama 2 7B Q4_0: A770 2608.53 / 70.21, 2375.13 / 66.00 at q8_0:q4_0; B60 3986.91 / 80.69, 3802.60 / 78.88. The coder and the agent A/Bs pass (figures as 1.6.2 / candidate). The coder (the unit's iwolucion v4 model with the GDN replay; the baseline arm its own 1.6.2-era build): prefill at 41k 892.30 / 892.35, decode means 50.80 / 50.80, 54.45 / 54.45, 48.75 / 48.70 with identical texts in every run of both arms, 12 answers 75.52-75.85 / 76.25-76.32 t/s, the task 10/10 x3. Flash-Next (IQ3_S, 4 rounds): prefill at 20k 538.72 / 538.67; the decode cell is **red, accepted, variance class (precedent 1.5.2/1.5.4)**: decode means 33.45 / 33.38, spreads 5.68 % / 7.79 %, the sampled answers 3 / 3 distinct texts across the arms' 4 runs each, so no run carries a majority answer and every run is gated; in window 170 the same cell read 33.60 / 33.90, spreads 3.87 % / 0.59 %, 2 / 3 distinct texts, gated on the majority answer. Flash-Next does not run the KV window. The agent (with the replay): prefill at 55k 706.85 / 707.75, at 138k 499.70 / 500.15, identical texts, 12 answers 48.76-48.88 / 50.35-50.36 t/s (the texts differ, 56.3 / 56.2 ms a verify); at the unit's full context (262,144) the needle at token 104,000 of a 256,144-token prompt found, prefill 346.8 t/s, decode 12.68 t/s, a peak of 24,196 MiB; the server logged 4 lines `seq_rm: cannot roll back 1 (2) tokens, only 0 kept` on that request, as in window 170 (a known item, the answer unaffected). Answers: mean KL to the CPU reference identical to the last printed digit for Llama 2 7B Q4_0 on both cards (A770 0.001041 / 98.652 % top-1 at batch 512, 0.000375 / 99.118 % at batch 1; B60 0.001046 / 98.824 %, 0.000375 / 99.118 %) and for the agent's 27B Q4_K_M at micro-batch 1 on the B60 (0.010389, 96.313 %, per chunk too). The op suites pass on both cards (Q4_0 223, Q8_0 213, Q4_K 132, Q6_K 81, `GET_ROWS` 53, `GATED_DELTA_NET` 68 with the replay); FLASH_ATTN_EXT on the release tools: B60 3154 of 3154 (1.6.2's tools 3077), A770 3133 of 3133 with the 21 paged cases declined (on RC a6aae398 it aborted at the first of them: 0131k below). Downgrade lines: none new on the coder, the agent and Flash-Next. Dory's checks (11 of 11), AREX's tool call and the agent's thinking budget pass. The KV window refuses a start without `LLAMA_KV_STREAM_UNSAFE=1` and, with it, answers the capital before and after and finds the needle at 120,000 tokens of 131,072 with a 1,024 MiB window: 170.5 ms a decode step (22.00 t/s), the overlap 1,591 nodes issued ahead, none fallen back. The xe kernel log on the card host counts no wedge, CAT error or job timeout.
+Release gate against 1.6.2, same window (`measured-here`, 2026-11-18, RC 8588e41f = the release tree, the deployed units' flags, A770 GT at 2000 MHz; card windows on the earlier trees found 0131k and the overlap defects below). Llama-bench-style rows of the candidate (pp512 / tg128), Llama 2 7B Q4_0: A770 2608.53 / 70.21, 2375.13 / 66.00 at q8_0:q4_0; B60 3986.91 / 80.69, 3802.60 / 78.88. The coder and the agent A/Bs pass (figures as 1.6.2 / candidate). The coder (the unit's iwolucion v4 model with the GDN replay; the baseline arm its own 1.6.2-era build): prefill at 41k 892.30 / 892.35, decode means 50.80 / 50.80, 54.45 / 54.45, 48.75 / 48.70 with identical texts in every run of both arms, 12 answers 75.52-75.85 / 76.25-76.32 t/s, the task 10/10 x3. Flash-Next (IQ3_S, 4 rounds): prefill at 20k 538.72 / 538.67; the decode cell is **red, accepted, variance class (precedent 1.5.2/1.5.4)**: decode means 33.45 / 33.38, spreads 5.68 % / 7.79 %, the sampled answers 3 / 3 distinct texts across the arms' 4 runs each, so no run carries a majority answer and every run is gated; in a card window the same cell read 33.60 / 33.90, spreads 3.87 % / 0.59 %, 2 / 3 distinct texts, gated on the majority answer. Flash-Next does not run the KV window. The agent (with the replay): prefill at 55k 706.85 / 707.75, at 138k 499.70 / 500.15, identical texts, 12 answers 48.76-48.88 / 50.35-50.36 t/s (the texts differ, 56.3 / 56.2 ms a verify); at the unit's full context (262,144) the needle at token 104,000 of a 256,144-token prompt found, prefill 346.8 t/s, decode 12.68 t/s, a peak of 24,196 MiB; the server logged 4 lines `seq_rm: cannot roll back 1 (2) tokens, only 0 kept` on that request, as in a card window (a known item, the answer unaffected). Answers: mean KL to the CPU reference identical to the last printed digit for Llama 2 7B Q4_0 on both cards (A770 0.001041 / 98.652 % top-1 at batch 512, 0.000375 / 99.118 % at batch 1; B60 0.001046 / 98.824 %, 0.000375 / 99.118 %) and for the agent's 27B Q4_K_M at micro-batch 1 on the B60 (0.010389, 96.313 %, per chunk too). The op suites pass on both cards (Q4_0 223, Q8_0 213, Q4_K 132, Q6_K 81, `GET_ROWS` 53, `GATED_DELTA_NET` 68 with the replay); FLASH_ATTN_EXT on the release tools: B60 3154 of 3154 (1.6.2's tools 3077), A770 3133 of 3133 with the 21 paged cases declined (on RC a6aae398 it aborted at the first of them: 0131k below). Downgrade lines: none new on the coder, the agent and Flash-Next. Dory's checks (11 of 11), AREX's tool call and the agent's thinking budget pass. The KV window refuses a start without `LLAMA_KV_STREAM_UNSAFE=1` and, with it, answers the capital before and after and finds the needle at 120,000 tokens of 131,072 with a 1,024 MiB window: 170.5 ms a decode step (22.00 t/s), the overlap 1,591 nodes issued ahead, none fallen back. The xe kernel log on the card host counts no wedge, CAT error or job timeout.
 
 - **New, opt-in and experimental: the KV window (KV streaming), so a context larger than the card's free memory can be served** (patches 0119-0123, 0125, 0126 and 0129-0131n; the design and its increments I1-I5 in `docs/campaigns/kv-streaming-design.md` (on the `qfndev` branch), the patch record in `contrib/llama.cpp/README.md`). A fixed pool of KV-cache pages stays on the card (`--llama-kv-resident MiB`); the rest of the cache lives in USM host memory, and before each attention layer reads it, that layer's streamed pages are copied into one of two ring slots. Flash attention reads the pool and the ring through a page table (`ggml_flash_attn_ext_set_pages`, `ggml_flash_attn_ext_set_host`). With `GGML_OPENCL_FA_PAGED_OVERLAP=1` the copies run on a second (copy) queue beside the attention of the layer before, ordered by events: a copy into a slot waits for that slot's last reader, and an attention waits for its slot's copy. The next step's first layer is copied during the current step's last attention layers.
   - **Turning it on:** `LLAMA_KV_STREAM_UNSAFE=1` in the environment *and* `--llama-kv-resident MiB` (1-4095) on the command line; on the 24 GB card only, with `--llama-kv q8_0:q4_0` and flash attention. Without the environment switch a start with a budget is refused (`src/config.cpp`); a card or a KV type it cannot serve is refused before the model loads (`src/exec/kv_stream_refusal.h`). Nothing streams without the flag: the default path builds no page table and enqueues no extra command (`code`, the release review).
   - **Why opt-in:** it is measured, not production-proven. No unit serves it; every number below comes from development windows on one card, and the link it streams over decides its worth (the 24 GB card on PCIe 4.0 x8 here).
-  - **Measured** (`measured-here`, the release tree, the B60 on PCIe 4.0 x8, Qwen3.8-27B UD-Q5_K_M, q8_0:q4_0, MTP 5, greedy 256-token answers after a prefix of public source code, window 171f): with the overlap the answers are the serial stream's bit for bit (the full answer's md5, accepted and proposed drafts, verifies) in every run at full speed and with the host's timing varied, and `GGML_OPENCL_FA_PAGED_VERIFY=1` (every streamed row an attention reads, hashed against the host store; 1,232 nodes) and `=4` find no mismatch. At 30,000 tokens with a 256 MiB window 92.5 ms a decode step with the overlap against 127.0 without; at 120,000 of a 131,072 context with a 1,024 MiB window 170.6 against 292.6 (22.0 against 12.8 t/s), the needle at token 104,000 found. Answer level at micro-batch 1 (window 301k, every token its own decode): context 8,192 with a 64 MiB window, KL against the CPU Q8_0 reference over 8,192 scored tokens equal with and without the overlap to the last printed digit (mean KL 0.003293, top-1 98.266 %). The development windows' overlap figures before 0131m/0131n (262 against 453 ms at 261,000 tokens, window 295; 116 against 161 at 65,536, window 293b) were taken with the two ordering defects below and are withdrawn; 261,000 tokens were not re-measured.
+  - **Measured** (`measured-here`, the release tree, the B60 on PCIe 4.0 x8, Qwen3.8-27B UD-Q5_K_M, q8_0:q4_0, MTP 5, greedy 256-token answers after a prefix of public source code): with the overlap the answers are the serial stream's bit for bit (the full answer's md5, accepted and proposed drafts, verifies) in every run at full speed and with the host's timing varied, and `GGML_OPENCL_FA_PAGED_VERIFY=1` (every streamed row an attention reads, hashed against the host store; 1,232 nodes) and `=4` find no mismatch. At 30,000 tokens with a 256 MiB window 92.5 ms a decode step with the overlap against 127.0 without; at 120,000 of a 131,072 context with a 1,024 MiB window 170.6 against 292.6 (22.0 against 12.8 t/s), the needle at token 104,000 found. Answer level at micro-batch 1 (every token its own decode): context 8,192 with a 64 MiB window, KL against the CPU Q8_0 reference over 8,192 scored tokens equal with and without the overlap to the last printed digit (mean KL 0.003293, top-1 98.266 %). The development windows' overlap figures before 0131m/0131n (262 against 453 ms at 261,000 tokens; 116 against 161 at 65,536) were taken with the two ordering defects below and are withdrawn; 261,000 tokens were not re-measured.
   - **Diagnostic and test switches** (development only; each says its value in the log and counts its effect): `GGML_OPENCL_FA_PAGED_VERIFY=1..4` (hashes of the copied pages before and after the reads; 4 checks without a host wait), `GGML_OPENCL_FA_PAGED_VERIFY_SELFTEST` (writes a byte so the detector must fire), `GGML_OPENCL_FA_PAGED_DELAY` / `_DELAY_AT` (lengthens the reads to widen a race window), `GGML_OPENCL_FA_PAGED_NOFIX` / `_NOCONSUME` / `_OVERLAP_NOWAIT` (red arms: drop one ordering), `GGML_OPENCL_FA_PAGED_TIMELINE` (device timestamps of the request's first split-decode graph), `GGML_OPENCL_FA_PAGED_SYNC`, `_DEBUG`, `_DUMP`. Kernel variants tried for the streamed decode and kept behind switches as measured negatives: `GGML_OPENCL_FA_DECODE_V2` (double-buffered V stage, +8 % ms a step), `GGML_OPENCL_FA_DECODE_PRE` (V register prefetch, +17.7 %), `GGML_OPENCL_FA_GQA_NOPRIV` (no private memory, neutral to +1.5 %); their `_BROKEN` forms are red arms. Set, V2/PRE/NOPRIV replace the production GQA decode kernel for every model.
-  - **Known gaps:** the timeline records no copy stamps on the build that stamps the commands' own events (window 301), so its copy-versus-read ordering is not shown on a card yet; VERIFY=4's "read vs re-hash" counter is high on every arm, the red included, and is not explained; the request-end totals lag by one graph, and VERIFY=4's counts print on the next request's line (or never for the last); NOPRIV skips the work-group and local-memory check V2 and PRE make; the three overlap orderings 0131j closes (below) were found by reading the code, not seen failing, and no card arm exercises them. Bytes over the link are not hidden on a prefill. The budget is a 32-bit byte count (below 4096 MiB). The request-end summary's totals lag one graph, so a mismatch in a request's last graph is counted in the next request (window 171b showed a mismatch line beside a summary of 0). A served lane layout (`--parallel` or named lanes) with the KV window fails at the first decode, not at the start (`kv_stream_refusal.h` has no lane rule).
+  - **Known gaps:** the timeline records no copy stamps on the build that stamps the commands' own events, so its copy-versus-read ordering is not shown on a card yet; VERIFY=4's "read vs re-hash" counter is high on every arm, the red included, and is not explained; the request-end totals lag by one graph, and VERIFY=4's counts print on the next request's line (or never for the last); NOPRIV skips the work-group and local-memory check V2 and PRE make; the three overlap orderings 0131j closes (below) were found by reading the code, not seen failing, and no card arm exercises them. Bytes over the link are not hidden on a prefill. The budget is a 32-bit byte count (below 4096 MiB). The request-end summary's totals lag one graph, so a mismatch in a request's last graph is counted in the next request (a card window showed a mismatch line beside a summary of 0). A served lane layout (`--parallel` or named lanes) with the KV window fails at the first decode, not at the start (`kv_stream_refusal.h` has no lane rule).
 - **0131j: the overlap keeps each slot's last reader across a graph, flushes the marker the copy queue waits, and keys the next-step prefetch by the layer** (the 1.7.0 release review, `code`). Node 1's copy in the reused-prefetch branch had no wait once the previous graph's readers were dropped at a new graph, so a graph that follows without a host drain could overwrite a slot its predecessor's last attention still read; a decode step drains through the logits read, which is why the windows above could not meet it. Device-free cell `fa-paged-overlap-order`, red on the series up to 0131i.
-- **0131k, found and fixed before release: the paged attention predicate accepted shapes the dispatcher aborts on or runs without the page table, and read the split-decode kernels from the wrong slot** (the 1.7.0 gate, window 170, `measured-here`, and its review, `code`). The release tools' FLASH_ATTN_EXT suite aborted on the A770 at the first paged case. A 1-8-row paged decode runs on the GQA kernel; the predicate checked only the split decode that opens the path, so a card with the split but no GQA kernel (the A770) was accepted by `supports_op` and aborted in the dispatcher. Every other 1-8-row shape counted as the f16 conversion, which takes 9+ rows only, so on the B60 such a call (reachable with `GGML_OPENCL_FA_GQA=0`, `GGML_OPENCL_FA_INTEL_SPLIT=0`, or a model with 16 query heads per KV head) ran the split kernel (or, with the split off, the generic decode kernels) over the pool rows without the table, silently. Both callers also indexed the split-decode array (q8q8, q8q4, q4q4) with the GQA arrays' index, which starts at f16: the agent's q8_0/q4_0 pair read q4q4's kernel, q4_0/q4_0 read past the end of the array, and `supports_op` saw none of these kernels before the dispatcher's first lazy build. Serving could reach none of it: arcint refuses the KV window off the B60, and with the agent's shapes and no switch set both predicates accept the same shapes and dispatch them the same way. The predicate now follows the dispatcher's order (GQA decode for 1-8 rows, the wide call or 0028's row blocks for 9-64, the conversion for the rest, which needs the pair's prompt kernel); declined shapes go to the CPU, which reads the table. The caps read each kernel by its own slot after the same lazy build. Any paged call that still reaches a kernel without the table aborts. Device-free cell `fa-paged-predicate`, its new cases red on the 0131j header. On the release tree (window 170k): A770 FLASH_ATTN_EXT 3133 of 3133, the 21 paged cases declined; B60 3154 of 3154.
-- **0131m and 0131n, found and fixed before release: the overlap changed served answers with timing** (the 1.7.0 gate, windows 170n and 171a-171h, `measured-here`; the mechanisms `code`). At 30,000 tokens the overlap's answer differed from the serial stream's (md5 1759821941af against 5f932b72915b) and moved between runs. Two defects: (0131m) 0028's row blocks split a 9-64-row call that does not fit the wide GQA call into 8-row calls that re-enter the dispatcher with a copy of the node, so for a paged call (a question's prefill of about 20 tokens) the copies ran outside the overlap's chain, and the next graph reused a ring slot the blocks had overwritten (`VERIFY=1`: node 0's ring row 0 wrong in all 8,216 chunks); paged calls now take the conversion instead, in both streams, and the wide call also requires the merge kernel it launches. (0131n) the overlap's after-step, which arms the slot's last-reader event and issues the next layer's copies, ran only on two of the dispatch's exits, and the prompt conversion returned without it, so a copy two layers on waited nothing while the conversion could still read the slot; it now runs on every exit. With 0131m alone the answer still moved at full speed (171e; window 171h, 0131m without 0131n: md5 5f932b72915b and c1da3368f9af against the serial 98d05d0226bc at full speed, equal only under VERIFY=1's host waits); with both it equals the serial stream (171f). A store-generation guard tried first refused nothing and is not in the release.
+- **0131k, found and fixed before release: the paged attention predicate accepted shapes the dispatcher aborts on or runs without the page table, and read the split-decode kernels from the wrong slot** (the 1.7.0 gate, `measured-here`, and its review, `code`). The release tools' FLASH_ATTN_EXT suite aborted on the A770 at the first paged case. A 1-8-row paged decode runs on the GQA kernel; the predicate checked only the split decode that opens the path, so a card with the split but no GQA kernel (the A770) was accepted by `supports_op` and aborted in the dispatcher. Every other 1-8-row shape counted as the f16 conversion, which takes 9+ rows only, so on the B60 such a call (reachable with `GGML_OPENCL_FA_GQA=0`, `GGML_OPENCL_FA_INTEL_SPLIT=0`, or a model with 16 query heads per KV head) ran the split kernel (or, with the split off, the generic decode kernels) over the pool rows without the table, silently. Both callers also indexed the split-decode array (q8q8, q8q4, q4q4) with the GQA arrays' index, which starts at f16: the agent's q8_0/q4_0 pair read q4q4's kernel, q4_0/q4_0 read past the end of the array, and `supports_op` saw none of these kernels before the dispatcher's first lazy build. Serving could reach none of it: arcint refuses the KV window off the B60, and with the agent's shapes and no switch set both predicates accept the same shapes and dispatch them the same way. The predicate now follows the dispatcher's order (GQA decode for 1-8 rows, the wide call or 0028's row blocks for 9-64, the conversion for the rest, which needs the pair's prompt kernel); declined shapes go to the CPU, which reads the table. The caps read each kernel by its own slot after the same lazy build. Any paged call that still reaches a kernel without the table aborts. Device-free cell `fa-paged-predicate`, its new cases red on the 0131j header. On the release tree: A770 FLASH_ATTN_EXT 3133 of 3133, the 21 paged cases declined; B60 3154 of 3154.
+- **0131m and 0131n, found and fixed before release: the overlap changed served answers with timing** (the 1.7.0 gate, `measured-here`; the mechanisms `code`). At 30,000 tokens the overlap's answer differed from the serial stream's (md5 1759821941af against 5f932b72915b) and moved between runs. Two defects: (0131m) 0028's row blocks split a 9-64-row call that does not fit the wide GQA call into 8-row calls that re-enter the dispatcher with a copy of the node, so for a paged call (a question's prefill of about 20 tokens) the copies ran outside the overlap's chain, and the next graph reused a ring slot the blocks had overwritten (`VERIFY=1`: node 0's ring row 0 wrong in all 8,216 chunks); paged calls now take the conversion instead, in both streams, and the wide call also requires the merge kernel it launches. (0131n) the overlap's after-step, which arms the slot's last-reader event and issues the next layer's copies, ran only on two of the dispatch's exits, and the prompt conversion returned without it, so a copy two layers on waited nothing while the conversion could still read the slot; it now runs on every exit. With 0131m alone the answer still moved at full speed (0131m without 0131n: md5 5f932b72915b and c1da3368f9af against the serial 98d05d0226bc at full speed, equal only under VERIFY=1's host waits); with both it equals the serial stream. A store-generation guard tried first refused nothing and is not in the release.
 - **`--kv-resident MIB` for llama.cpp's common tools** (0131i): `llama-perplexity` and the other common tools take a KV window, which is how the answer-level arm above ran. It has no opt-in gate (libllama's own refusal went with 0123zzzzz3); the tools are not in the package.
 - **`GGML_MAX_SRC` is 12** (0126): the paged attention node carries the page table, the plan and the two host stores as sources. Every `ggml_tensor` grows by 16 bytes.
-- **Verify rows 9 to 64 run as one call on the B60's GQA kernel** (patch 0124, on by default; `GGML_OPENCL_FA_WIDE_VERIFY=0` keeps 0028's blocks of 8 rows). A verify of several sequences in one ubatch, or a short prompt tail, took the GQA kernel once per 8 rows and staged K/V once per block. Measured on the B60 (`measured-here`, the agent's command line, a 122,880-token prefix): a 10-token tail 561 / 560 ms against 653 / 652 switched off (-14 %, window 243); answers (window 244, the 27B Q4_K_M at ubatch 10, 32 chunks of 512 against the CPU Q8_0 reference) mean KLD 0.009329 against 0.009322 switched off, top-1 96.752 % against 96.777 %; the op suite's red copy fails exactly the wide cases. The A770 builds no GQA kernel: no change there. A 16-tile build (128 rows) is left out, its trade against every decode step unmeasured.
-- **The GDN replay (`LLAMA_GDN_REPLAY=1`) is right on both cards, and the coder can use it** (patches 0127, 0128 and a fix in 0000-07's qwen35moe builder). The replay kernel carried no sub-group size declaration, and its block reads and `m*SG` indices hold only at that size: the replay state was wrong from the first launch on the A770 and the B60 alike (`measured-here`, window 267: 58/66 `GATED_DELTA_NET` cases, the 8 replay chain cases failing with max |diff| 1.3-1.6). The dense agent's served replay arms had passed the answer-level bar regardless (their KL and needle did not reach the state), which is how the defect survived 1.6.x; the chain cases had never run on a card. qwen35moe (the coder) left the replay rows input unread and asserted on the first decode. With the fixes: 68/68 on both cards (window 270; without 0127 the same 8 fail again); the coder with replay on the A770 answers the capital, prefills 32k at 1,031.5 t/s (1,065.9 without), decodes at 65k at 34.6-39.7 t/s and scores the acceptance task 10/10. 0128 puts the coder's head geometry in the op suite.
+- **Verify rows 9 to 64 run as one call on the B60's GQA kernel** (patch 0124, on by default; `GGML_OPENCL_FA_WIDE_VERIFY=0` keeps 0028's blocks of 8 rows). A verify of several sequences in one ubatch, or a short prompt tail, took the GQA kernel once per 8 rows and staged K/V once per block. Measured on the B60 (`measured-here`, the agent's command line, a 122,880-token prefix): a 10-token tail 561 / 560 ms against 653 / 652 switched off (-14 %); answers (the 27B Q4_K_M at ubatch 10, 32 chunks of 512 against the CPU Q8_0 reference) mean KLD 0.009329 against 0.009322 switched off, top-1 96.752 % against 96.777 %; the op suite's red copy fails exactly the wide cases. The A770 builds no GQA kernel: no change there. A 16-tile build (128 rows) is left out, its trade against every decode step unmeasured.
+- **The GDN replay (`LLAMA_GDN_REPLAY=1`) is right on both cards, and the coder can use it** (patches 0127, 0128 and a fix in 0000-07's qwen35moe builder). The replay kernel carried no sub-group size declaration, and its block reads and `m*SG` indices hold only at that size: the replay state was wrong from the first launch on the A770 and the B60 alike (`measured-here`, a card window: 58/66 `GATED_DELTA_NET` cases, the 8 replay chain cases failing with max |diff| 1.3-1.6). The dense agent's served replay arms had passed the answer-level bar regardless (their KL and needle did not reach the state), which is how the defect survived 1.6.x; the chain cases had never run on a card. qwen35moe (the coder) left the replay rows input unread and asserted on the first decode. With the fixes: 68/68 on both cards (a card window; without 0127 the same 8 fail again); the coder with replay on the A770 answers the capital, prefills 32k at 1,031.5 t/s (1,065.9 without), decodes at 65k at 34.6-39.7 t/s and scores the acceptance task 10/10. 0128 puts the coder's head geometry in the op suite.
 - **A checkpoint's bytes are allocated, not zero-filled** (`src/exec/bytes.h`). The slot checkpoint (about 150 MiB on the 27B agent, inferred from the state's size) and the drafter's carried state were value-initialised before llama.cpp overwrote every byte; `Bytes` default-initialises instead (same interface, same bytes at every call site; `tests/test_bytes.cpp`, red on `std::vector<uint8_t>`).
 - **Documents:** llama.cpp forks and engines read at source against arcint (an RDNA4 fork, inferzero's Level Zero kernels, Strata's pull request #4185, with the IQ4 select tree timed on the B60: not adopted); `docs/llama-engine.md` names Flash-Next's default quant (IQ3_S since 2026-10-20, IQ3_XXS the rollback).
 - **Dory's start-time card memory forecast is rebuilt from a measurement, and every Dory start logs it.** Up to and including 1.6.2 the forecast was the file's tensor bytes plus the KV cache against 92 % of the card's OpenCL memory. Measured against the driver's resident VRAM (`measured-here`, 2026-11-12, the A770, 1.6.2, the Q5_K_M file, 2 loops, `last_loop`, `q8_0:q4_0`, one lane, contexts of 8,192 / 32,768 / 65,536 / 131,072 cells with prompts to 90 % of each at micro-batch 512; at micro-batch 256 the load lines at 8,192 and 131,072 cells and one filled peak at 8,192) that figure was 269 / 325 / 405 / 533 MiB below the four peaks: it counted 642 MiB of the file that libllama keeps in a host buffer (`code`: the input layer with the token embedding), and had no term for the compute buffer or for the memory the card holds outside libllama's buffers; the 8 % margin covered the difference. The terms now: the weights libllama placed on the card, read from the load's own "model buffer size" lines (2,854 MiB); the cache as before (59,904 bytes a cell here, which libllama's KV lines match to 0.04 MiB at 131,072 cells); the compute buffer, micro-batch x (127,020 + 4 x cells) bytes, which reproduces libllama's four figures (39.01 / 78.02 MiB at 8,192 cells and 159.01 / 318.02 at 131,072 for micro-batch 256 / 512) and whose context part is two f16 attention masks over one sequence's cells (`code`; a lane's share with `--parallel N`, not run; the cell counts are the ones libllama allocates, padded to 256, and with `--llama-reserve-cells R` the mask spans R cells at most, because libllama then keeps the buffer there and cuts deeper batches into smaller micro-batches: `code`, not run for Dory; at micro-batch 512 a batch deeper than 256 x R cells is the exception in that code and is not modelled); and 858 MiB of backend memory, the largest of the six measured values (833.1 / 841.2 / 857.3 / 857.4 at the four peaks, 825.6 at micro-batch 256, 857.8 in the later run at 196,608 cells: 134 at load, 678 more with the first request, 14 to 46 more by the deepest fill, 14 being the micro-batch 256 run; its origin is not measured). The sum gives 4,258 / 5,710 / 7,646 / 11,518 MiB against measured peaks of 4,233 / 5,693 / 7,645 / 11,517: never below one, 24.9 / 16.8 / 0.7 / 0.6 MiB above, so under 1 MiB at the two deepest points of the series the constants come from. Served (`measured-here`, 2026-11-12, the A770, a build of this change with the arguments of a served Dory start, micro-batch 512), the start line read `dory: card memory forecast 15390 MiB at the peak of the card's 15474 MiB (OpenCL's figure): weights 2854 (libllama's card buffers), KV 11232, compute 446 at micro-batch 512, backend 858 (measured on an A770)` at 196,608 cells, and the process held 15,389.1 MiB resident (peak 15,389.4) with prompts of 49,096 / 98,250 / 176,888 tokens, the needle found at each and no line of the process' log matching `RESOURCES`, `ALLOCATION_FAILURE`, `alloc.*fail`, `out of memory`, `CL_OUT`, `CL_MEM` or `error`: the peak is 0.2 MiB under the forecast's 15,389.6, the resident figure 0.5 under; it is the one point measured after the constants were set, and no prompt deeper than those 176,888 tokens has been run. At 8,192 cells the line read 4258 MiB against a filled peak of 4,232.7. The binary of that window and this commit differ in comments, tests and `dory_start_forecast`, one function composing the same calls that the start and the tests now share (`code`, a diff of the two sources); the arithmetic is the same and the tests hold the window's forecast lines at 196,608 and 204,800 cells and its warning character for character. The card figure is Intel's `CL_DEVICE_GLOBAL_MEM_SIZE`, the query the start itself makes, read with clinfo on the card host as 16,225,243,136 bytes (15,473.6 MiB; ggml prints it truncated as 15473 MB, the line rounds it to 15474) of the A770's 16,288 MiB, and the warning is raised when the sum passes it. **The new rule warns later than the old one**: against that figure from 198,030 cells at micro-batch 512 (201,892 at 256) by the arithmetic, which with libllama's steps of 256 cells is any `--n-ctx` above 197,888 (201,728 at 256), where the old rule warned from about 187,996, a point at which the new forecast stands 593 MiB under the figure at micro-batch 512 (807 at 256). The new rule has no margin of its own. Between OpenCL's figure and the card's memory by the driver's count lie 814 MiB on the A770. 196,608 cells forecast 15,390 MiB (84 MiB under the figure), 204,800 cells 15,874, 262,144 cells 19,262 (`code`, the forecast's arithmetic). Still a warning and not a refusal: in the same window a start at 204,800 cells logged the warning, loaded, and answered prompts of 18, 600 and 2,000 tokens with 15,838.9 MiB resident, 365 MiB past OpenCL's figure and 449 MiB under the driver's count; a deep prompt at that size has not been run. The two constants are the A770's at 2 loops `last_loop`; other loop counts, `per_loop`, f16, more than one lane and the B60 are not measured and take the same constants. `tests/test_dory.cpp` pins the compute figures, the distance to each of the six peaks, the first warning cell count, libllama's padding, the reserve cap, the load-line parser and the served forecast lines and warning through the function the start calls; a build with the seven computations bent (no compute term, the host buffer counted as the card's, no backend term, the 92 % rule, no padding, no reserve cap, the start's cache term on the unpadded pool) compiles and fails 54 distinct lines of that file, a build with only the start's cache term bent fails 5, and the change passes the recipe's 36 of 36 tests (the recipe host).
@@ -1029,10 +1610,10 @@ Release gate against 1.6.1, same window (`measured-here`, 2026-11-12, RC 9c0c730
 - **`--tool-grammar` lets a call end when the model closes a parameter inline.** The grammar took only the canonical `\n</parameter>\n` as the parameter closer, as llama.cpp's Qwen3-Coder grammar does; AREX-2 27B closes short values inline (`<parameter=kind>\nfinding</parameter>`, `measured-here`, a served raw trace), so the rest of the call stayed inside the value, the grammar never completed and masked the end of generation, and the turn ran to max_tokens or repeated the call, which the parser returned as 67-96 calls. The closer is now `</parameter>` with or without the newline before it, then an optional newline, for free-text and JSON-typed values alike; a free-text value ends at its first `</parameter>`, where the parser has always ended it (so a value cannot carry that text). A deviation from the reference, recorded in `src/core/toolgrammar.h`. The canonical form is accepted as before and the parser is unchanged. Red on b4a5deef with the new cases added (871 run, 4 failed): 4 of 5 new cases in `tests/test_toolgrammar.cpp` (the inline-closed served call, mixed closers, `<` in inline-closed values and the literal closer, the parallel and non-parallel end); the canonical case is green on both.
 - **`ARCINT_RAW_TRACE=<file>` writes one JSON line a chat or Responses turn** (streamed or not, token mode included): the generated text exactly as the reasoning split received it, before the split and the tool-call parse, next to the split's reasoning, the parser's input, the parsed calls with their arguments, the content that remained and, for a turn that threw, the error, so a malformed call body (such as a parameter opened inside another one's value, which the parser turns into that opener's text as the value) is told from a parser defect on served traffic, with `--tool-grammar` on or off. Unset, nothing is built or opened and the responses are the same bytes (`docs/switches.md`). The file is created with mode 0600, since it holds generated text and call arguments (an existing file keeps its mode), and the writer does not throw: three of its call sites sit outside a try block, where a line that could not be built would have turned a finished turn into an error (review, `code`; the mode test red on the recipe host with 0644).
 - **A think closer the model repeats at the start of the answer no longer reaches `content`.** With thinking off the Qwen templates end the generation prompt with an empty, closed think block; AREX-2 27B wrote the closer once more and its answer began with it and two line breaks (`measured-here`, served, a needle request with `enable_thinking=false`; the base Qwen3.8-27B on the same flags answers clean). Its embedded template renders thinking on and off exactly as the base model's (`code`, the GGUF headers: the generation-prompt branch is identical; the diff is Unsloth's system-message merge and tool-call argument checks), and the think tags are the same added tokens, so the cause is the fine-tune's output, not its template (`inferred`). The split now knows a prompt that ends right after a closed block (`ThinkStart::Closed`, from `prompt_ends_after_think_block`), and after any closed block, the template's or the model's, a closer at the answer's lead is dropped with the layout around it, on the chat route (streamed and not) and the Responses route. Where the vocabulary spells the closer as one token it is matched by that id alone, so the same text from ordinary tokens stays answer; without such a token its text is matched, also across pieces, and the lead is held while it is still a prefix of the closer. The sampler's think tracker gets the same start and the same rule (`repeated_closer_step`), so a block the model opens after a dropped closer is masked and watched as the split reads it. A closer later in the answer stays content. Answers without the repeat are unchanged byte for byte. Red on 988f25cd: 8 cases in `tests/test_think_lead.cpp`, among them the measured content exactly; tool calls with `<` in an argument (a SQL comparison and `<>`, markup, a trailing `<`) and reasoning that holds `<` were already right on the parser, the stream and the grammar, and have regression cases now.
-- **Q4_0, Q8_0, IQ4_XS and IQ4_NL at 2 to 16 columns read each weight once** (patch 0115). A verify took Q8_0 one column at a time below 16 columns, Q4_0 from 5, and IQ4_XS / IQ4_NL from 5 on a tile GEMM that costs the same at 5 columns as at 512 (`measured-here`, B60, 4096 x 14336, 8 columns: Q8_0 972, Q4_0 415, IQ4_XS 974 us against Q4_K's 92; an AREX-2 27B mix verified MTP 5 in 184 against 56 ms, 16 against 49 t/s). A few-column kernel on int8 DPAS (the K-quants' few-column shape with the matvec's two-term int8 activation) takes them on both cards; `GGML_OPENCL_FEWQ=0` keeps the old paths. Paths that are still slow below 16 columns now report DOWNGRADE keys, `path=matvec-per-col` (2-15 columns) and `path=gemm` (5-15), `reason=no-few-col`; the coder's Q8_0 shared experts at its 5-column verify were one such path, unreported; a product the size and window rules keep on its old path by choice reports no key, which is the coder's case below. Strata's form (an integer-dot matvec up to 8 columns) is an arm, `GGML_OPENCL_KQ_MV_NCOLS=8`. On the cards (`measured-here`, first build, 4096 x 14336, 8 columns): B60 Q8_0 963 -> 153, Q4_0 415 -> 83, IQ4_XS 974 -> 153 us; A770 Q8_0 963 -> 197, IQ4_XS 674 -> 195. The column windows are per card and type so that no width is slower, and Q8_0 / Q4_0 weights too small to pay their activation prep (the coder's 1 MiB shared experts: verify 24.6 -> 25.6 ms with them on the kernel) keep the old path; On the tuned build (`measured-here`, windows 169/170): the op suites 638/638 on both cards with the size rule on and off, no width slower than before on either card; the coder still took the kernel on its gate / up products (decode 86.72 / 86.13 / 86.95 -> 84.96 / 85.33 / 85.33 t/s, -1.6 %, the task 10/10 in both), because the size rule counted the products sharing a prep by the activation's buffer and offset, which the graph allocator reuses a layer. The count is keyed by the activation tensor now (`code`, `ggml_cl_fewq_key`), so the coder's three Q8_0 shared-expert products keep the old path at every verify width; `GGML_OPENCL_FEWQ_TRACE=<file>` writes each shape's path once. In the 1.6.2 gate (`measured-here`, A770, the unit's flags) the trace shows the three shared-expert weights of all 40 layers "declined by choice" at 2, 3, 4 and 5 columns, and the A/B against 1.6.1 is equal with identical texts (the figures in the gate paragraph).
-- **Dense Q3_K runs on the OpenCL backend at every column count** (patch 0116). Q3_K was "not supported" at 1 to 512 columns, so a Q3_K tensor ran on the CPU in a served graph (`measured-here`, B60, `test-backend-ops perf -o MUL_MAT`, 4096 x 14336); upstream's OpenCL backend has no Q3_K kernel either (`code`). The weights are kept in planes (d, hmask, qs, scales); 1 to 4 columns take an integer-dot matvec on the two-term int8 activation, 2 to 16 columns 0009's few-column fp16 DPAS product, more columns on Xe2 a 2D-block GEMM and elsewhere a dequantizing tile GEMM, and `GET_ROWS` has a kernel; `MUL_MAT_ID` stays on the CPU with its key. DOWNGRADE keys name what is declined: an odd block count a slice, a view, a shape, missing kernels, and the tile GEMM on Xe2 (`reason=2d-shape`). A compile failure of the Q3_K text costs Q3_K alone. `GGML_OPENCL_Q3K_OPTS=-DQ3K_RED` is the red case. Strata's single q8_1 term (`-DQ3K_ONE_TERM`) and its integer-dot matvec up to 8 columns (`GGML_OPENCL_KQ_MV_NCOLS=8`) are arms. On the cards (`measured-here`, the operator's windows): window 189 (aa0720c3), both cards, Q3_K `MUL_MAT` 178 OK / 0 FAIL, the full `MUL_MAT` 2,725 OK / 0 FAIL to completion, `GET_ROWS` green, `-DQ3K_RED` 179 FAIL, no engine reset. Window 186 (b6d0e532), B60, us a product, Q3_K against Q4_K at 4096 x 14336: 78 / 78 at 1 column, 78-79 / 85-87 at 2-8, 97-99 / 136-140 at 9-16; the first prompt path, the tile GEMM, took about 2x Q4_K at 512 columns (1,816 / 826), which the Xe2 2D GEMM is meant to close; the Strata matvec arm took 145-475 us at 2-8 columns and stays an arm. In the 1.6.2 gate (`measured-here`): the op suite 186 of 186 on both cards, the red build 0 of 186 (the A770's the evening before, the same candidate), KL on Llama 2 7B Q3_K_S 0.0011-0.0012 below the CPU's on the same file, llama-bench 1928.99 / 74.86 (A770) and 3389.67 / 79.64 t/s (B60; Q4_0 on the same card 4411.88 / 81.85). The 2D GEMM's per-shape curve against Q4_K is not measured, and no Q3_K model was run through the server.
+- **Q4_0, Q8_0, IQ4_XS and IQ4_NL at 2 to 16 columns read each weight once** (patch 0115). A verify took Q8_0 one column at a time below 16 columns, Q4_0 from 5, and IQ4_XS / IQ4_NL from 5 on a tile GEMM that costs the same at 5 columns as at 512 (`measured-here`, B60, 4096 x 14336, 8 columns: Q8_0 972, Q4_0 415, IQ4_XS 974 us against Q4_K's 92; an AREX-2 27B mix verified MTP 5 in 184 against 56 ms, 16 against 49 t/s). A few-column kernel on int8 DPAS (the K-quants' few-column shape with the matvec's two-term int8 activation) takes them on both cards; `GGML_OPENCL_FEWQ=0` keeps the old paths. Paths that are still slow below 16 columns now report DOWNGRADE keys, `path=matvec-per-col` (2-15 columns) and `path=gemm` (5-15), `reason=no-few-col`; the coder's Q8_0 shared experts at its 5-column verify were one such path, unreported; a product the size and window rules keep on its old path by choice reports no key, which is the coder's case below. Strata's form (an integer-dot matvec up to 8 columns) is an arm, `GGML_OPENCL_KQ_MV_NCOLS=8`. On the cards (`measured-here`, first build, 4096 x 14336, 8 columns): B60 Q8_0 963 -> 153, Q4_0 415 -> 83, IQ4_XS 974 -> 153 us; A770 Q8_0 963 -> 197, IQ4_XS 674 -> 195. The column windows are per card and type so that no width is slower, and Q8_0 / Q4_0 weights too small to pay their activation prep (the coder's 1 MiB shared experts: verify 24.6 -> 25.6 ms with them on the kernel) keep the old path; On the tuned build (`measured-here`): the op suites 638/638 on both cards with the size rule on and off, no width slower than before on either card; the coder still took the kernel on its gate / up products (decode 86.72 / 86.13 / 86.95 -> 84.96 / 85.33 / 85.33 t/s, -1.6 %, the task 10/10 in both), because the size rule counted the products sharing a prep by the activation's buffer and offset, which the graph allocator reuses a layer. The count is keyed by the activation tensor now (`code`, `ggml_cl_fewq_key`), so the coder's three Q8_0 shared-expert products keep the old path at every verify width; `GGML_OPENCL_FEWQ_TRACE=<file>` writes each shape's path once. In the 1.6.2 gate (`measured-here`, A770, the unit's flags) the trace shows the three shared-expert weights of all 40 layers "declined by choice" at 2, 3, 4 and 5 columns, and the A/B against 1.6.1 is equal with identical texts (the figures in the gate paragraph).
+- **Dense Q3_K runs on the OpenCL backend at every column count** (patch 0116). Q3_K was "not supported" at 1 to 512 columns, so a Q3_K tensor ran on the CPU in a served graph (`measured-here`, B60, `test-backend-ops perf -o MUL_MAT`, 4096 x 14336); upstream's OpenCL backend has no Q3_K kernel either (`code`). The weights are kept in planes (d, hmask, qs, scales); 1 to 4 columns take an integer-dot matvec on the two-term int8 activation, 2 to 16 columns 0009's few-column fp16 DPAS product, more columns on Xe2 a 2D-block GEMM and elsewhere a dequantizing tile GEMM, and `GET_ROWS` has a kernel; `MUL_MAT_ID` stays on the CPU with its key. DOWNGRADE keys name what is declined: an odd block count a slice, a view, a shape, missing kernels, and the tile GEMM on Xe2 (`reason=2d-shape`). A compile failure of the Q3_K text costs Q3_K alone. `GGML_OPENCL_Q3K_OPTS=-DQ3K_RED` is the red case. Strata's single q8_1 term (`-DQ3K_ONE_TERM`) and its integer-dot matvec up to 8 columns (`GGML_OPENCL_KQ_MV_NCOLS=8`) are arms. On the cards (`measured-here`, the operator's windows): a card window (aa0720c3), both cards, Q3_K `MUL_MAT` 178 OK / 0 FAIL, the full `MUL_MAT` 2,725 OK / 0 FAIL to completion, `GET_ROWS` green, `-DQ3K_RED` 179 FAIL, no engine reset. A card window (b6d0e532), B60, us a product, Q3_K against Q4_K at 4096 x 14336: 78 / 78 at 1 column, 78-79 / 85-87 at 2-8, 97-99 / 136-140 at 9-16; the first prompt path, the tile GEMM, took about 2x Q4_K at 512 columns (1,816 / 826), which the Xe2 2D GEMM is meant to close; the Strata matvec arm took 145-475 us at 2-8 columns and stays an arm. In the 1.6.2 gate (`measured-here`): the op suite 186 of 186 on both cards, the red build 0 of 186 (the A770's the evening before, the same candidate), KL on Llama 2 7B Q3_K_S 0.0011-0.0012 below the CPU's on the same file, llama-bench 1928.99 / 74.86 (A770) and 3389.67 / 79.64 t/s (B60; Q4_0 on the same card 4411.88 / 81.85). The 2D GEMM's per-shape curve against Q4_K is not measured, and no Q3_K model was run through the server.
 - **Dense Q2_K runs on the OpenCL backend, on by default** (patch 0117, in 0116's structure). Before, `supports_op` declined Q2_K `MUL_MAT` and the tensor ran on the CPU (`code`); Strata has no Q2_K kernel (`code`), so the forms are arcint's own: Q3_K's lane map and per-16 scales with Q4_K's min term (the q8_1 matvec at 1 to 4 columns, the few-column fp16 DPAS product at 2 to 16, the Xe2 2D GEMM or the tile GEMM for prompts, `GET_ROWS`). The switch is `GGML_OPENCL_Q2K_OPTS` (`-DQ2K_RED`, `-DQ2K_BREAK_BUILD`); 0116's build fallback now drops Q2_K's text, Q3_K's or both. What is measured (`measured-here`, the recipe host and Python, no device): the unit tests, `tools/q2k_layout_emul.py` PASS with `--red` FAIL, and `tests/test_planes.cpp` with the Q2_K planes against `block_q2_K`, its red case failing. On the cards (`measured-here`, the 1.6.2 gate above): the op suite 193 of 193 on both cards, the red build 0 of 193 on both (the A770's the evening before, the same candidate), the break build (run with Q3_K's break switch as well) declined on the card with both types' keys, KL 0.0008 below the CPU's on the same file, llama-bench on Llama 2 7B Q2_K 1952.29 / 77.95 (A770) and 3491.61 / 98.54 t/s (B60). The 1-16 column curve against Q4_K is not measured, and no Q2_K model was run through the server.
-- **A view of a planar low-bit weight that is not a whole slice of its parent is declined to the CPU** (patch 0116's second review, `code` and `measured-here`). 0022's IQ2_XXS, IQ2_XS, IQ2_S, Q2_0 and IQ3_S, and now Q3_K and Q2_K, keep their weights in planes laid per slice of the base, while their kernels take a slice's block count from the view; a contiguous offset-0 view of fewer rows, or a `[K, N, E]` reshape to `[K, N E]`, was accepted as `MUL_MAT` src0 and read the planes wrongly. It is now declined with the key `op=MUL_MAT type=<t> k= path=cpu reason=view`; one whole slice at a slice-aligned offset is still accepted. `GGML_OPENCL_LB_VIEW_RED=1` accepts the views again (the red case of `test_mul_mat_reshape3d`, which runs for every planar type). The same review made `set_tensor` / `get_tensor` convert planar tensors through their base (a permuted view was converted through its own shape, 57,671,680 bytes touched for a 225,280-byte write under AddressSanitizer, and crashed test-backend-ops on both cards in window 186), and moved the layout to `ggml-opencl-planes.h` with a host test.
+- **A view of a planar low-bit weight that is not a whole slice of its parent is declined to the CPU** (patch 0116's second review, `code` and `measured-here`). 0022's IQ2_XXS, IQ2_XS, IQ2_S, Q2_0 and IQ3_S, and now Q3_K and Q2_K, keep their weights in planes laid per slice of the base, while their kernels take a slice's block count from the view; a contiguous offset-0 view of fewer rows, or a `[K, N, E]` reshape to `[K, N E]`, was accepted as `MUL_MAT` src0 and read the planes wrongly. It is now declined with the key `op=MUL_MAT type=<t> k= path=cpu reason=view`; one whole slice at a slice-aligned offset is still accepted. `GGML_OPENCL_LB_VIEW_RED=1` accepts the views again (the red case of `test_mul_mat_reshape3d`, which runs for every planar type). The same review made `set_tensor` / `get_tensor` convert planar tensors through their base (a permuted view was converted through its own shape, 57,671,680 bytes touched for a 225,280-byte write under AddressSanitizer, and crashed test-backend-ops on both cards in a card window), and moved the layout to `ggml-opencl-planes.h` with a host test.
 - **Dory's forward has a third fewer graph nodes and about half the OpenCL launches** (patches 0113, 0114; a deviation from the upstream pull request's graph, which the operator allowed for Dory). The scale vectors' constant chains are computed once at load (217 vectors, 4.3 MiB F32), the q norm's scale moves into its vector, the SwiGLU is one node, a residual that is already normalised is not normalised again, and OpenCL runs the nGPT residual update (seven nodes) as one kernel. Launching nodes a forward (`measured-here`, the CPU graph builder): 2 loops q8_0:q4_0 3,771 -> 2,535, f16 3,547 -> 2,311, 4 loops 6,461 -> 4,341; OpenCL launches about 3,151 -> 1,580 at 2 loops and 5,397 -> 2,704 at 4 (`inferred`). On the CPU the folded vectors give the PR graph's logits exactly, and dropping the repeated norms gives KL 0.0080 against it, below the 0.0090 of a one-ulp control (`measured-here`). `LLAMA_DORY_FOLD=0` builds the PR's graph, `GGML_OPENCL_FUSE_NGPT=0` keeps the separate kernels. On the cards (`measured-here`, served, decode from the slot's own timing, base 0111/0112 against the new build, interleaved): B60 2 loops q8_0:q4_0 28.6 -> 39.1 t/s decode (+37 %), prefill 2,522 -> 2,731; 4 loops 17.2 -> 23.6 (+37 %); 2 loops f16 30.5 -> 42.8 (+40 %, the same answer); A770 2 loops q8_0:q4_0 19.1 -> 28.5 (+49 %), 4 loops 11.5 -> 17.2 (+50 %); prefill +6-9 %. The fold alone gives 38.4 t/s on the B60 and the fused update alone 38.1, so the fold carries most of it. KL against the CPU running the PR graph, base -> new: B60 2 loops f16 0.00787 -> 0.00787 (ubatch 1 0.00792 -> 0.00792), 4 loops 0.01128 -> 0.01153, A770 0.00796 -> 0.00792 and 0.01126 -> 0.01125; q8_0:q4_0 0.0126 (B60), 0.0123 (A770); top-1 within 0.05 points. `test-backend-ops -o NGPT_SLERP` 9/9 on both cards; the red switch fails exactly the 6 fused cases.
 - **A weight the card declines at load is reported** (patch 0111). When the device's `supports_op` declines a weight's op, libllama's loader puts the weight in host memory and the graph splits around it; nothing said so (Dory without 0109: 14.7 instead of 23.7 t/s decode, no DOWNGRADE line). Now the loader logs `DOWNGRADE src=llama op=<op> type=<type> weight=<pattern> buft=<buffer type> reason=device-declines` once a key and counts the weights, and `/props` `downgrades` carries the keys, so the release check sees them. Overrides (`--llama-cpu-moe`, the expert cache), lazily read tensors and the input layer (`token_embd`, `per_layer_token_embd`) are placements on purpose and not reported; device memory is told by the buffer type's owner, not by `is_host`, which the CPU's repacking buffer type leaves unset (ruling on it reported every input embedding on the cards). Red on the card (`measured-here`): Dory without 0109 reports its six BF16 scale keys, 217 weights. Served in the 1.6.2 gate (`measured-here`): the coder and the agent report no key at all, Flash-Next no `src=llama` key (its accepted OpenCL keys only); expected from the headers (`code`, not run): Gemma 4 E4B and Granite 4.2 8B none. The one key it found is fixed in patch 0112: Flash-Next's f16 PLE conv kernel (`blk.N.ple_conv1d.weight`) was probed as `SSM_CONV`, which the card declines for f16, and so sat in host memory with its four casts a forward on the CPU; the graph only casts column views of it, so it is now probed as that cast and lives on the card (80 KiB). No A/B isolates it; the 1.6.2 gate's Flash-Next A/B against 1.6.1 carries it with the rest of the range (prefill 538.38 / 539.35, decode 34.05 / 34.38 t/s).
 - **`--chat-template-file PATH` replaces the GGUF's embedded chat template** (llama.cpp's flag of the same name, `code`, `common/arg.cpp`: the file's text is read verbatim and becomes the template). The text replaces the embedded one at the one place the backend reads it (`llama_model_chat_template`, `src/exec/backend_llama.cpp`; a source scan in `tests/test_template_file.cpp` counts the reads), so the render, the capability scan and the renderer material with its hash all use the file; the source reads `file` in `chat_template_caps.template_source` and in the material. `parse_args` reads the file and parses it with the vendored minja before any model load: a missing or non-regular path, an empty or blank file and a template minja cannot parse stop the start with a message that names the path; there is no fallback to the embedded template, and `--stub` refuses the flag (it has no template to replace). The model's dialect is chosen from its architecture, not from the template text (`code`, `dialect_of`), so it is unaffected. Served (`measured-here`, the A770, Dory1.0-4B, 2026-11-11, a file that adds a system text to the embedded template): `template_source` reads `file`, the prompt of `Hello.` takes 30 tokens against 18 with the embedded template, and the model answers the word only the file's system text names. Not tested: that a template which parses renders correctly for a model it was not written for. A repeated `--chat-template-file` is a start failure ("given twice"), as a repeated kwarg is. Red (recipe log): `chat_template_file_*` x4, `config_chat_template_file` and the backend source scan; review fix, red with the new case added: `config_chat_template_file_given_twice_fails`.
@@ -1101,7 +1682,7 @@ batch of opt-in mechanisms from the arc-b580 fork's concept mining
 - **On by default** (patch 0094; `=0` restores either): the MTP head's prompt
   pass builds only its layer's K/V (0080, `LLAMA_MTP_KV_ONLY`), and the
   KV-cache rotation matrices stay on the card (0083 bit 2, `LLAMA_SYNC_TRIM`
-  now 2). Window 58 (`measured-here`, 2 rounds an arm): the coder (A770)
+  now 2). A card window (`measured-here`, 2 rounds an arm): the coder (A770)
   decode +1.8 / +2.0 / +1.8 %, prefill at 41k +6.6 %, texts identical; the
   agent and Flash-Next equal.
 - **Rollback by replay** (0086/0087, fixed for hybrid models in 0091;
@@ -1109,7 +1690,7 @@ batch of opt-in mechanisms from the arc-b580 fork's concept mining
   small per-token records instead of whole state copies for MTP rollbacks.
   On the agent 576 MiB less VRAM at equal decode (prefill -1.6 to -3.5 %), which
   buys the model's trained length: the sample `arcint-agent.service` serves
-  262,144 tokens (window 61: the needle right at 254,970, peak 24,199 of
+  262,144 tokens (a card window: the needle right at 254,970, peak 24,199 of
   24,480 MiB, nothing evicted, the acceptance task 10/10, a verify's cost
   unchanged).
 - **`--llama-mtp-depth-max`** (default 0, off): stop drafting past a context
@@ -1143,7 +1724,7 @@ The series 0080-0089 and `--llama-mtp-depth-max` were implemented by meseeks (a 
 DeepSeek-V4.1-Flash quant, run locally) from the concept mining; briefed and reviewed by
 Claude, who wrote the fixes 0090-0094.
 
-Release gate (window 62, `measured-here`, the release candidate against 1.4.2 in the same window):
+Release gate (`measured-here`, the release candidate against 1.4.2 in the same window):
 the coder's decode 51.50 / 52.70 / 45.25 -> 52.50 / 53.65 / 46.10 t/s and its prefill at 41k 730.25 ->
 778.10 t/s (two rounds), its answers byte-identical, the acceptance task 10/10 greedy x3; Flash-Next
 equal (three rounds); the writer and the VLM byte-identical at equal speed. The agent with replay:
@@ -1187,7 +1768,7 @@ Implemented by Qwen3.8-Flash-Next, served by arcint itself in token mode (HTTP
 plumbing only; no generation, sampling or template path). The gateway half (llm-proxy 1.3.2:
 one id per request, sent and logged) follows this release.
 
-Release gate (window 53, `measured-here`, the release candidate against 1.4.1 in the same
+Release gate (`measured-here`, the release candidate against 1.4.1 in the same
 window): Flash-Next prefill 534.93 against 535.33 t/s and decode 34.03 against 32.83 t/s
 (three rounds, inside the old arm's spread); the coder's decode equal and its answers
 byte-identical, the acceptance task 10/10 greedy x3; the agent's prefill equal and its
@@ -1204,7 +1785,7 @@ One patch dropped, nothing added: Flash-Next decodes at 1.3.0's rate again.
 
 - **0078 dropped** (the graph-input staging bound, on in 1.4.0). 1.4.0's release
   gate measured Flash-Next's decode 2.2 % below 1.3.0 (32.97 against 33.70 t/s,
-  nine runs of each build). The bisect (`measured-here`, window 50, four rounds
+  nine runs of each build). The bisect (`measured-here`, four rounds
   each against the 1.4.0 package) named 0078: 1.4.0 without it decodes 33.75
   against 32.85 t/s, back at 1.3.0; dropping 0077 as well adds nothing, and
   dropping 0075 gains nothing. The mechanism is not measured; the likely path is
@@ -1212,7 +1793,7 @@ One patch dropped, nothing added: Flash-Next decodes at 1.3.0's rate again.
   islands). The coder's small checkpoint-restore gain from 0078 goes with it.
   `GGML_OPENCL_STAGE_MB` is gone; `GGML_OPENCL_STAGE_INPUTS` works as in 1.3.0.
 
-Release gate (window 51, `measured-here`, the release candidate in the same window):
+Release gate (`measured-here`, the release candidate in the same window):
 - Flash-Next (B60) against 1.3.0, four rounds: decode 34.20 against 34.15 t/s on the
   runs with the majority answer, back at 1.3.0; prefill 534.77 against 535.45 t/s,
   ab.py's verdict a spread FAIL (one run at 531.2), no slowdown in the mean.
@@ -1331,25 +1912,25 @@ thinking replay below).
     staging ring without a wrap, otherwise one blocking write; the ring size is
     `GGML_OPENCL_STAGE_MB` (8-1024, default 32). The coder's checkpoint restore
     does not regress: time to first token 2.07 / 2.07 s against 1.3.0's
-    2.17 / 2.37 s (A770, window 47, `measured-here`).
+    2.17 / 2.37 s (A770, `measured-here`).
   - 0079: under the compute runtime's LEO mode on a DG2 card (the A770) an
     image1d_buffer above 16,384 texels aborts in the runtime; arcint now skips
     such an image and takes the buffer kernel. With it the A770 runs under LEO
     (test-backend-ops 12,867 of 12,881, the default driver's pass set); the
     coder under LEO decodes +6 % and prefills -5.6 % against the default
-    driver, so the units stay on the default driver (`measured-here`, window 43;
+    driver, so the units stay on the default driver (`measured-here`;
     `docs/campaigns/vram-user-space.md`). The default driver and the B60 take
     the same images as before.
   - 0074 (the q/k norm + IMRoPE in one kernel) and 0075 (the CPU miss rows'
     prefetch) are in the series, off: 0074 is correct on both cards and buys no
-    decode, 0075's levels buy nothing or cost (`measured-here`, windows 42 and
-    45). 0076 is retired, 0073 (the prefill expert gather) is not in 1.4.0.
+    decode, 0075's levels buy nothing or cost (`measured-here`, card windows).
+    0076 is retired, 0073 (the prefill expert gather) is not in 1.4.0.
 - `docs/switches.md`: every environment switch of 0059-0079 and of the tools,
   with its default and the code line it is read at.
 - The container image's builder stage carries diffutils (the 1.3.0 image build
   failed on the golden compare).
 
-Release gate (window 48, `measured-here`, the release candidate against 1.3.0 in the same
+Release gate (`measured-here`, the release candidate against 1.3.0 in the same
 window):
 - Coder (A770): decode 51.55 / 52.75 / 45.25 t/s on both builds, prefill at 41k 729.3 against
   730.5 (inside the spread), the answers byte-identical; the acceptance task 10/10 greedy x3,
