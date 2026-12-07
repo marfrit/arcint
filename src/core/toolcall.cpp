@@ -1,5 +1,6 @@
 #include "core/toolcall.h"
 
+#include <algorithm>
 #include <charconv>
 #include <limits>
 #include <system_error>
@@ -1200,6 +1201,86 @@ std::string_view tool_call_open(ChatDialect dialect) {
     if (dialect.harmony()) return markers::kHarmonyFunctions;
     return dialect.gemma4() ? markers::kGemmaToolOpen : kOpen;
 }
+// The byte a streamed hold-back stops at, or npos when the text holds no call
+// begin. The dialect's opener marks the earliest text that says "this is a
+// call"; for a dialect that frames a call block with markers of its own, the
+// client must not see the framing that precedes it either, because the split
+// hands a call block's header to the content stream whole - so the hold-back
+// stops at the block's lead instead of at the marker inside it.
+std::size_t tool_call_hold_point(std::string_view text, std::size_t scan_from, ChatDialect dialect,
+                                 std::string_view opener) {
+    const std::size_t at = text.find(opener, scan_from);
+    if (!dialect.harmony()) return at;
+    // GPT-OSS writes the recipient in either order, and the channel-first one is
+    // the form `<|channel|>commentary to=functions.f`: the channel marker begins
+    // that block and sits before the recipient, so it is where the hold must
+    // stop. A channel that names no recipient before its body opens is an
+    // analysis or final block - visible content the split hands over with its
+    // header stripped, and never a call - so it holds nothing back.
+    std::size_t best = at;
+    for (std::size_t ch = text.find(markers::kHarmonyChannel, scan_from);
+         ch != std::string_view::npos && (best == std::string_view::npos || ch < best);
+         ch = text.find(markers::kHarmonyChannel, ch + markers::kHarmonyChannel.size())) {
+        // the block this channel marker opens, bounded by its body marker or its closer
+        std::size_t stop = text.size();
+        if (const std::size_t m = text.find(markers::kHarmonyMessage, ch); m != std::string_view::npos)
+            stop = std::min(stop, m);
+        if (const std::size_t e = text.find(markers::kHarmonyEnd, ch); e != std::string_view::npos)
+            stop = std::min(stop, e);
+        const std::size_t rec = text.find(markers::kHarmonyFunctions,
+                                         ch + markers::kHarmonyChannel.size());
+        if (rec == std::string_view::npos || rec >= stop) continue;   // not a call block
+        best = ch;
+        break;
+    }
+    return best == std::string_view::npos ? best : hm_lead_back(text, 0, best);
+}
+
+// The trailing bytes of a stream tail that could still grow into a call begin:
+// held rather than sent, so a marker split across two pieces never goes out.
+// A Harmony channel marker whose block has opened no body and closed no closer is
+// such a tail even when it is whole: the recipient that would make it a call can
+// still arrive in the next piece.
+std::size_t tool_call_partial_hold(std::string_view text, ChatDialect dialect,
+                                   std::string_view opener) {
+    std::size_t hold = text::partial_stop_suffix(text, opener);
+    if (!dialect.harmony()) {
+        // A stream that is not Harmony's holds back its opener's tail and
+        // nothing else: the caller's rule, unchanged.
+        return hold;
+    }
+    // The call block's closer is framing too. A model that spells it in text
+    // would otherwise show a client half of it.
+    hold = std::max(hold, text::partial_stop_suffix(text, markers::kHarmonyEnd));
+    hold = std::max(hold, text::partial_stop_suffix(text, markers::kHarmonyChannel));
+    // A Harmony header is decided only by what follows it: `<|start|>assistant`
+    // turns into a call at its recipient and into a visible block at its content
+    // marker. A tail that is still inside such a header - a block lead with no
+    // recipient, no body marker and no closer behind it - is therefore held from
+    // its lead rather than streamed and taken back a piece later, which is what
+    // a header arriving in pieces would otherwise do.
+    std::size_t base = 0;
+    for (const std::string_view m : {markers::kHarmonyEnd, markers::kHarmonyMessage})
+        if (const std::size_t p = text.rfind(m); p != std::string_view::npos && p + m.size() > base)
+            base = p + m.size();
+    const std::string_view tail = text.substr(base);
+    const std::size_t      q    = hm_skip_ws(tail, 0);
+    const std::string_view rest = tail.substr(std::min(q, tail.size()));
+    const bool open_lead = hm_here(tail, q, markers::kHarmonyStart) != std::string_view::npos
+                           || (!rest.empty() && rest.size() < markers::kHarmonyStart.size()
+                              && rest == markers::kHarmonyStart.substr(0, rest.size()));
+    if (open_lead && text.find(markers::kHarmonyFunctions, base) == std::string_view::npos)
+        hold = std::max(hold, text.size() - (base + q));
+    // an undecided channel marker with no body and no closer behind it: same rule
+    if (const std::size_t ch = text.rfind(markers::kHarmonyChannel); ch != std::string_view::npos) {
+        const bool decided = text.find(markers::kHarmonyMessage, ch) != std::string_view::npos
+                             || text.find(markers::kHarmonyEnd, ch) != std::string_view::npos
+;
+        if (!decided) hold = std::max(hold, text.size() - hm_lead_back(text, 0, ch));
+    }
+    return hold;
+}
+
 std::string_view tool_call_close(ChatDialect dialect) {
     if (dialect.neutral()) return {};
     if (dialect.inkling()) return markers::kInkEndMessage;

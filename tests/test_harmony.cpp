@@ -587,10 +587,13 @@ TEST(harmony_arguments_keep_a_marker_inside_a_string) {
 }
 
 TEST(harmony_call_anchor_never_streams_and_never_in_pieces) {
-    // The streaming hold-back (handlers.cpp:1575-1590) is generic over
-    // tool_call_open(dialect). Replay it piecewise over a call turn and no piece
-    // of the anchor may reach the client: the streamed text is what the client
-    // watched, and the remainder comes back as a tool_calls delta.
+    // The streaming hold-back (tool_call_hold_point, used by handlers.cpp and
+    // responses_stream.cpp) is generic over tool_call_open(dialect). Replay it
+    // piecewise over a call turn and no piece of the anchor may reach the client:
+    // the streamed text is what the client watched, and the remainder comes back
+    // as a tool_calls delta. A Harmony call block is framed on both sides of the
+    // anchor, so the hold-back stops at the block's lead - what the client
+    // watched is the turn before the block, with no marker bytes in it at all.
     const std::string anchor(tool_call_open(ChatDialect::Harmony));
     CHECK_EQ(anchor, std::string(markers::kHarmonyFunctions));
     CHECK_EQ(std::string(tool_call_close(ChatDialect::Harmony)), std::string(markers::kHarmonyEnd));
@@ -599,16 +602,19 @@ TEST(harmony_call_anchor_never_streams_and_never_in_pieces) {
     for (const std::string& turn : {issue_turn(),
                                    hstart() + hto("lookup") + hchan(markers::kHarmonyChannelAnalysis) +
                                        hbox() + "{\"q\":\"x\"}" + hend()}) {
+        CHECK_EQ(tool_call_hold_point(turn, 0, ChatDialect::Harmony, tool_call_open(ChatDialect::Harmony)),
+                 turn.find(markers::kHarmonyStart));   // the call's block, not the analysis channel ahead of it
         for (size_t piece = 1; piece <= turn.size(); ++piece) {
             std::string accumulated, emitted;
             size_t      streamed = 0;
             for (size_t off = 0; off < turn.size(); off += piece) {
                 accumulated += turn.substr(off, piece);
                 const size_t scan_from = streamed >= anchor.size() ? streamed - anchor.size() + 1 : 0;
-                const size_t marker = accumulated.find(anchor, scan_from);
-                const size_t safe_end = marker != std::string::npos
-                                            ? marker
-                                            : accumulated.size() - text::partial_stop_suffix(accumulated, anchor);
+                const size_t marker    = tool_call_hold_point(accumulated, scan_from, ChatDialect::Harmony, tool_call_open(ChatDialect::Harmony));
+                const size_t safe_end =
+                    marker != std::string::npos
+                        ? marker
+                        : accumulated.size() - tool_call_partial_hold(accumulated, ChatDialect::Harmony, tool_call_open(ChatDialect::Harmony));
                 if (safe_end > streamed) {
                     emitted += accumulated.substr(streamed, safe_end - streamed);
                     streamed = safe_end;
@@ -616,14 +622,79 @@ TEST(harmony_call_anchor_never_streams_and_never_in_pieces) {
                 CHECK(emitted.find(anchor) == std::string::npos);
                 for (size_t k = 1; k < anchor.size(); ++k) CHECK(!ends_with(emitted, anchor.substr(0, k)));
             }
-            // The hold-back stops exactly at the anchor: what streamed is the
-            // turn's text before the recipient, and the parsed turn answers with
+            // The hold-back stops exactly at the block's lead: what streamed is the
+            // turn's text before that block, and the parsed turn answers with
             // the call and no framing in its content.
-            CHECK_EQ(emitted, turn.substr(0, turn.find(anchor)));
+            CHECK_EQ(emitted, turn.substr(0, tool_call_hold_point(turn, 0, ChatDialect::Harmony, tool_call_open(ChatDialect::Harmony))));
             const ToolCallParse p = parse_tool_calls(turn, ChatDialect::Harmony, &schemas);
             CHECK_EQ(p.calls.size(), 1u);
             CHECK(!p.truncated);
             check_no_framing_in(p.content);
+        }
+    }
+}
+
+TEST(harmony_hold_point_names_the_call_block_and_no_other) {
+    // The two seam functions the streamed routes call. Everything here is the
+    // content stream a client watches, so a block that is not a call must not
+    // hold a byte of it back, and a call must be held from its lead.
+    auto hp = [](std::string_view t, size_t from) {
+        return tool_call_hold_point(t, from, ChatDialect::Harmony, tool_call_open(ChatDialect::Harmony));
+    };
+    auto ph = [](std::string_view t) { return tool_call_partial_hold(t, ChatDialect::Harmony, tool_call_open(ChatDialect::Harmony)); };
+    const size_t npos = std::string_view::npos;
+
+    // reasoning and an answer, framing and all: no call, nothing held
+    CHECK_EQ(hp(hchan(markers::kHarmonyChannelAnalysis) + hbox() + "weigh it" + hend(), 0), npos);
+    CHECK_EQ(hp(hchan(markers::kHarmonyChannelFinal) + hbox() + "It is raining." + hend(), 0), npos);
+    // a recipient named after a content marker is inside a block's body, not a header
+    CHECK_EQ(hp(hchan(markers::kHarmonyChannelFinal) + hbox() + "use to=functions.f next" + hend(), 0),
+             std::string(hchan(markers::kHarmonyChannelFinal) + hbox() + "use ").size());
+
+    // the channel-first header: the hold stops at `<|start|>`, ahead of the channel
+    // marker and ahead of the recipient inside the header
+    const std::string cf = "Sure. " + hstart() + hchan("commentary") + hto("f") + htype("json") + hbox() +
+                           "{\"a\":1}" + hend();
+    CHECK_EQ(hp(cf, 0), std::string("Sure. ").size());
+    // the recipient-first header, same rule
+    const std::string rf = "Sure. " + hstart() + hto("f") + hchan("commentary") + hbox() + "{\"a\":1}" + hend();
+    CHECK_EQ(hp(rf, 0), std::string("Sure. ").size());
+    // and a scan that starts behind an already-held call still names the next one
+    CHECK_EQ(hp(cf + "Then " + hstart() + hchan("commentary") + hto("g") + hbox() + "{\"b\":2}",
+                cf.size()),
+             std::string(cf + "Then ").size());
+
+    // The split hands a header over whole, so a held tail is the ordinary case:
+    // an undecided channel marker (no body, no closer behind it) is held from its
+    // lead, and once the body opens the tail is the answer's text again.
+    CHECK_EQ(ph(hstart() + hchan("commentary")), (hstart() + hchan("commentary")).size());
+    // a header whose recipient has only just started is undecided too: all of it
+    // is held, and the hold point would have caught it a piece earlier anyway
+    CHECK_EQ(ph(hstart() + hchan("commentary") + hto("f")), (hstart() + hchan("commentary") + hto("f")).size());
+    // the body opened: the block is a message, so only the generic tail rule is
+    // left, which holds the trailing `t` that could still grow into `to=`
+    CHECK_EQ(ph(hstart() + hchan("commentary") + hbox() + "plain text"), 1u);
+    CHECK_EQ(ph("half a mark<|chan"), std::string("<|chan").size());
+    // a closer spelled in two parts is framing of the block, not the last letters
+    // of the answer: the first half stays back until the next piece decides it
+    CHECK_EQ(ph("Done<|en"), std::string("<|en").size());
+    CHECK_EQ(ph("Done<|end|>"), 0u);
+    // a whole turn of answer text holds nothing
+    CHECK_EQ(ph(hchan(markers::kHarmonyChannelFinal) + hbox() + "It is raining." + hend()), 0u);
+
+    // No other dialect's rule moved: both functions are that dialect's old scan,
+    // exactly, on the same inputs.
+    for (ChatDialect d : {ChatDialect::Neutral, ChatDialect::Inkling, ChatDialect::Extended,
+                          ChatDialect::Qwen, ChatDialect::Gemma4}) {
+        if (d.harmony()) continue;
+        const std::string_view op = tool_call_open(d);
+        for (const std::string& t :
+             {cf, rf, std::string("plain answer"), std::string("ends with hal<|chan"),
+              std::string("a to=functions.b call in text"), std::string("<tool_cal")}) {
+            for (size_t from : {size_t{0}, size_t{3}, t.size()}) {
+                CHECK_EQ(tool_call_hold_point(t, from, d, op), t.find(op, from));
+                CHECK_EQ(tool_call_partial_hold(t, d, op), text::partial_stop_suffix(t, op));
+            }
         }
     }
 }

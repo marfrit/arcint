@@ -34,6 +34,11 @@ using nlohmann::json;
 namespace {
 
 constexpr int kOpenId = 248068, kCloseId = 248069, kCallOpenId = 248058, kCallCloseId = 248059, kEogId = 248046;
+// The o200k framing ids of a Harmony vocabulary: every marker is one added token, the
+// channel names and the argument text are ordinary sub-word tokens. Only the identity of
+// the closer is a rule here (it ends a block by id), so these numbers are the fixture's.
+constexpr int kHmStartId = 200000, kHmChannelId = 200001, kHmMessageId = 200002, kHmEndId = 200003,
+              kHmConstrainId = 200004;
 
 std::string s(std::string_view v) { return std::string(v); }
 std::string head() {
@@ -53,6 +58,7 @@ struct Case {
     bool         with_ids = true;
     bool         stop_end = false;                // chat only: the request stops at "END"
     bool         throws   = false;                // the backend throws after the script
+    ChatDialect  dialect  = ChatDialect::Qwen;    // the loaded model's dialect
 };
 
 class GoldenBackend final : public Backend {
@@ -64,13 +70,24 @@ public:
         status_.loaded      = true;
         status_.stub        = true;
         status_.n_ctx       = 4096;
-        status_.dialect     = ChatDialect::Qwen;
+        status_.dialect     = c.dialect;
     }
     const ModelStatus& status() const override { return status_; }
     Tokenizer&         tokenizer() override { return tok_; }
     std::string        render_chat(const ChatRequest&) const override { return c_.prompt; }
     ThinkBlockIds      think_block_ids(ChatDialect) const override {
         ThinkBlockIds ids;
+        if (c_.dialect.harmony()) {
+            // Harmony's opener is three tokens, so it has no single id; the closer is one
+            // added token in this vocabulary and is what ends a block.
+            if (c_.with_ids) ids.open_close_ids = {{-1, kHmEndId}};
+            else ids.open_close_ids = {{-1, -1}};
+            if (c_.with_ids) ids.close_ids = {kHmEndId};
+            ids.open_tags  = {s(markers::kHarmonyAnalysisOpen)};
+            ids.close_tags = {s(markers::kHarmonyEnd)};
+            ids.eog        = {kEogId};
+            return ids;
+        }
         if (c_.with_ids) {
             ids.open_close_ids = {{kOpenId, kCloseId}};
             ids.open_ids       = {kOpenId};
@@ -159,6 +176,103 @@ std::vector<Case> cases() {
     // the generation throws mid-answer: the error frames
     v.push_back({"throws_mid_answer", prompt_on(), {{"weigh it", 5}, {c, kCloseId}, {"\n\n", 271}, {"half an ans", 6}},
                  FinishReason::Stop, true, true, false, true});
+
+    // --- Harmony: the same two routes over a gpt-oss turn -------------------
+    // The generation prompt the artifact's own template ends with: the turn header and
+    // the channel marker, so the model writes the channel name first.
+    const std::string hm_head = s(markers::kTurnStart) + "user\nhi" + s(markers::kTurnEnd) + "\n" +
+                                s(markers::kHarmonyStart) + "assistant" + s(markers::kHarmonyChannel);
+    const std::string hm_chan = s(markers::kHarmonyChannel), hm_msg = s(markers::kHarmonyMessage);
+    const std::string hm_end = s(markers::kHarmonyEnd), hm_start = s(markers::kHarmonyStart);
+    const std::string hm_cons = s(markers::kHarmonyConstrain);
+    // An analysis block, then the call on the commentary channel: the issue's bytes, one
+    // piece per token, the framing on its own id and the text spelled by sub-words.
+    const Script hm_call = {{"analysis", 60}, {hm_msg, kHmMessageId}, {"We need to query.", 61},
+                            {hm_end, kHmEndId}, {hm_start, kHmStartId}, {"assistant", 62}, {hm_chan, kHmChannelId},
+                            {"commentary", 63}, {" to=functions.", 64}, {"run_query", 65},
+                            {" " + hm_cons, kHmConstrainId}, {"json", 66}, {hm_msg, kHmMessageId},
+                            {"{\"sql\":\"SELECT 1\"}", 67}, {hm_end, kHmEndId}};
+    v.push_back({"harmony_call_turn", hm_head, hm_call, FinishReason::Stop, true, true, false, false,
+                 ChatDialect::Harmony});
+    // The same turn with the length limit arriving after the arguments object is whole and
+    // before the block's closer: the call was issued, so the answer is still a call.
+    Script hm_cut = hm_call;
+    hm_cut.pop_back();
+    v.push_back({"harmony_call_length", hm_head, hm_cut, FinishReason::Length, true, true, false, false,
+                 ChatDialect::Harmony});
+    // A plain answer: the analysis block and the final channel, no call. The framing of a
+    // content block never reaches the client and the hold-back must not hold the answer.
+    v.push_back({"harmony_final_answer",
+                 hm_head,
+                 {{"analysis", 60}, {hm_msg, kHmMessageId}, {"The user asks.", 61}, {hm_end, kHmEndId},
+                  {hm_start, kHmStartId}, {"assistant", 62}, {hm_chan, kHmChannelId}, {"final", 63},
+                  {hm_msg, kHmMessageId}, {"It is ", 64}, {"raining", 65}, {".", 66}, {hm_end, kHmEndId}},
+                 FinishReason::Stop, true, true, false, false, ChatDialect::Harmony});
+    // The same bytes on a neutral model: the gate keeps the parse off, so the framing is
+    // the answer and the turn ends `stop`. Pinned as the no-regression row for the route.
+    v.push_back({"neutral_harmony_bytes", head(), hm_call, FinishReason::Stop, true, true, false, false,
+                 ChatDialect::Neutral});
+    // A call written on the analysis channel, between two reasoning blocks and before
+    // the answer: the call is a tool call wherever its block sits, and the reasoning on
+    // both sides of it stays reasoning.
+    const Script hm_analysis_call = {{"analysis", 60}, {hm_msg, kHmMessageId}, {"Two steps first.", 61},
+                                     {hm_end, kHmEndId}, {hm_start, kHmStartId}, {"assistant", 62},
+                                     {hm_chan, kHmChannelId}, {"analysis", 63}, {" to=functions.", 64},
+                                     {"run_query", 65}, {" " + hm_cons, kHmConstrainId}, {"json", 66},
+                                     {hm_msg, kHmMessageId}, {"{\"sql\":\"SELECT 2\"}", 67}, {hm_end, kHmEndId},
+                                     {hm_start, kHmStartId}, {"assistant", 62}, {hm_chan, kHmChannelId},
+                                     {"analysis", 63}, {hm_msg, kHmMessageId}, {"Now its shape.", 64},
+                                     {hm_end, kHmEndId}, {hm_start, kHmStartId}, {"assistant", 62},
+                                     {hm_chan, kHmChannelId}, {"final", 63}, {hm_msg, kHmMessageId}, {"42", 64},
+                                     {hm_end, kHmEndId}};
+    v.push_back({"harmony_analysis_call", hm_head, hm_analysis_call, FinishReason::Stop, true, true, false, false,
+                 ChatDialect::Harmony});
+    // A marker that straddles two pieces. A partial token carries its id on the LAST
+    // part, so the piece that completes `<|start|>` is where the block becomes known -
+    // and the bytes of the part before it are already in the stream. The hold-back must
+    // never let a piece of a marker go out, however the tokenizer cut it.
+    Script hm_split_open = {{"analysis", 60}, {hm_msg, kHmMessageId}, {"We need to query.", 61},
+                            {hm_end, kHmEndId}, {"<|star", -1}, {"t|>assistant", kHmStartId},
+                            {hm_chan, kHmChannelId}, {"commentary", 63}, {" to=functions.", 64},
+                            {"run_query", 65}, {" " + hm_cons, kHmConstrainId}, {"json", 66},
+                            {hm_msg, kHmMessageId}, {"{\"sql\":\"SELECT 1\"}", 67}, {hm_end, kHmEndId}};
+    v.push_back({"harmony_split_opener", hm_head, hm_split_open, FinishReason::Stop, true, true, false, false,
+                 ChatDialect::Harmony});
+    Script hm_split_chan = {{"analysis", 60}, {hm_msg, kHmMessageId}, {"Which channel?", 61}, {hm_end, kHmEndId},
+                            {hm_start, kHmStartId}, {"assistant", 62}, {"<|chan", -1},
+                            {"nel|>commentary", kHmChannelId}, {" to=functions.", 64}, {"run_query", 65},
+                            {hm_msg, kHmMessageId}, {"{\"sql\":\"SELECT 3\"}", 67}};
+    v.push_back({"harmony_split_marker", hm_head, hm_split_chan, FinishReason::Stop, true, true, false, false,
+                 ChatDialect::Harmony});
+    // The closer of an answer block, spelled in two parts: the answer is content and
+    // streams, and neither half of its closer may follow it.
+    v.push_back({"harmony_split_closer",
+                 hm_head,
+                 {{"analysis", 60}, {hm_msg, kHmMessageId}, {"A cut closer.", 61}, {hm_end, kHmEndId},
+                  {hm_start, kHmStartId}, {"assistant", 62}, {hm_chan, kHmChannelId}, {"final", 63},
+                  {hm_msg, kHmMessageId}, {"Done", 64}, {"<|en", -1}, {"d|>", kHmEndId}},
+                 FinishReason::Stop, true, true, false, false, ChatDialect::Harmony});
+    // A turn that answers and then calls: the answer streamed before the call was known
+    // to come, and the call's own header and body never do.
+    const Script hm_final_then_call = {{"analysis", 60}, {hm_msg, kHmMessageId}, {"One look.", 61},
+                                       {hm_end, kHmEndId}, {hm_start, kHmStartId}, {"assistant", 62},
+                                       {hm_chan, kHmChannelId}, {"final", 63}, {hm_msg, kHmMessageId},
+                                       {"Let me check.", 64}, {hm_end, kHmEndId}, {hm_start, kHmStartId},
+                                       {"assistant", 62}, {hm_chan, kHmChannelId}, {"commentary", 63},
+                                       {" to=functions.", 64}, {"run_query", 65}, {hm_msg, kHmMessageId},
+                                       {"{\"sql\":\"SELECT 4\"}", 67}, {hm_end, kHmEndId}};
+    v.push_back({"harmony_final_then_call", hm_head, hm_final_then_call, FinishReason::Stop, true, true, false,
+                 false, ChatDialect::Harmony});
+    // The other order: a call and then, in the same turn, an answer block. The held span
+    // runs to the end of what the call owns and the answer behind it arrives with the
+    // turn's tail, so no client sees a second copy of the framing.
+    Script hm_call_then_final = hm_call;
+    for (const std::pair<std::string, int>& p :
+         Script{{hm_start, kHmStartId}, {"assistant", 62}, {hm_chan, kHmChannelId}, {"final", 63},
+                {hm_msg, kHmMessageId}, {"Called.", 64}, {hm_end, kHmEndId}})
+        hm_call_then_final.push_back(p);
+    v.push_back({"harmony_call_then_final", hm_head, hm_call_then_final, FinishReason::Stop, true, true, false,
+                 false, ChatDialect::Harmony});
     return v;
 }
 
@@ -259,11 +373,15 @@ TEST(stream_golden_frames_are_pinned) {
 // --tool-call-cut text (DESIGN-190) restores the base's frames byte for byte:
 // every case's frames equal the pinned ones, except a turn that ends inside a
 // named call block, whose text frames are pinned apart (text_<route>_<case>,
-// taken from the base before the switch existed)
+// taken from the base before the switch existed). The Harmony turns of that
+// shape are among them: their text frames are the pre-switch bytes, pinned
+// apart as text_chat_harmony_* / text_responses_harmony_*.
 TEST(stream_golden_frames_text_mode_are_todays) {
     ::unsetenv("ARCINT_RAW_TRACE");
     for (const Case& c : cases()) {
-        const std::string pre = c.name == "length_in_call_args" ? "text_" : "";
+        const bool text_pin = c.name == "length_in_call_args" || c.name == "harmony_call_length" ||
+                              c.name == "harmony_split_marker";
+        const std::string pre = text_pin ? "text_" : "";
         const std::string chat = chat_frames(c, "text");
         CHECK_EQ(chat_frames(c, "text"), chat);
         check_golden(pre + "chat_" + c.name, chat);
@@ -271,6 +389,179 @@ TEST(stream_golden_frames_text_mode_are_todays) {
         const std::string resp = response_frames(c, "text");
         CHECK_EQ(response_frames(c, "text"), resp);
         check_golden(pre + "responses_" + c.name, resp);
+    }
+}
+
+// ------------------------------------------------------------ the frame, held
+namespace {
+// The routes' contract on a Harmony turn, read out of the frames rather than
+// only from their pin: what a client may see is the answer and the call, never
+// the block's framing.
+Case case_named(const std::string& name) {
+    for (const Case& c : cases())
+        if (c.name == name) return c;
+    t::fail(__FILE__, __LINE__, "no golden case named " + name);
+    static const Case kDummy{};
+    return kDummy;
+}
+
+std::vector<json> payloads(const std::string& frames) {
+    std::vector<json> out;
+    size_t            p = 0;
+    while ((p = frames.find("data: ", p)) != std::string::npos) {
+        const size_t e = frames.find("\n\n", p);
+        if (e == std::string::npos) break;
+        const std::string body = frames.substr(p + 6, e - p - 6);
+        p                      = e + 2;
+        if (body == "[DONE]") continue;
+        json j = json::parse(body, nullptr, false);
+        if (!j.is_discarded()) out.push_back(std::move(j));
+    }
+    return out;
+}
+
+// None of the frame's own text, not even the bytes of a marker that straddled
+// two pieces.
+std::string frame_hit(std::string_view text) {
+    for (const std::string_view m : {markers::kHarmonyStart, markers::kHarmonyChannel,
+                                     markers::kHarmonyMessage, markers::kHarmonyEnd,
+                                     markers::kHarmonyConstrain, markers::kHarmonyFunctions})
+        if (text.find(m) != std::string_view::npos) return std::string(m);
+    return {};
+}
+
+}  // namespace
+
+TEST(stream_harmony_frames_show_the_answer_and_the_call_only) {
+    for (const char* name : {"harmony_call_turn", "harmony_call_length", "harmony_analysis_call",
+                             "harmony_final_answer", "harmony_split_opener", "harmony_split_marker",
+                             "harmony_split_closer", "harmony_final_then_call", "harmony_call_then_final"}) {
+        const Case c = case_named(name);
+        // What each turn is made of, named here rather than derived: a call, or
+        // only an answer, and the analysis block's text ahead of it. Two of the
+        // nine cases hold no call at all - and the assertion that a call arrives
+        // must not be the reason a plain answer's frame is checked loosely.
+        struct Want {
+            bool         call;
+            std::string  analysis;   // empty: the case writes no analysis block
+            std::string  finish;      // the chat route's finish_reason
+        };
+        static const std::map<std::string, Want> kWant = {
+            {"harmony_call_turn",       {true,  "We need to query.", "tool_calls"}},
+            {"harmony_call_length",     {true,  "We need to query.", "length"}},
+            {"harmony_analysis_call",   {true,  "Two steps first.",  "tool_calls"}},
+            {"harmony_final_answer",    {false, "The user asks.",    "stop"}},
+            {"harmony_split_opener",    {true,  "We need to query.", "tool_calls"}},
+            {"harmony_split_marker",    {true,  "Which channel?",    "stop"}},
+            {"harmony_split_closer",    {false, "A cut closer.",     "stop"}},
+            {"harmony_final_then_call", {true,  "One look.",         "tool_calls"}},
+            {"harmony_call_then_final", {true,  "We need to query.", "tool_calls"}},
+        };
+        const Want w = kWant.at(name);
+        const bool expects_call = w.call;
+
+        // --- the chat route
+        std::string finish, seen_reasoning, seen_args;
+        for (const json& f : payloads(chat_frames(c))) {
+            if (!f.contains("choices") || !f["choices"].is_array() || f["choices"].empty()) continue;
+            const json& ch = f["choices"][0];
+            const json& d  = ch.value("delta", json::object());
+            for (const char* key : {"content", "reasoning_content"})
+                if (d.contains(key) && d[key].is_string()) {
+                    const std::string v   = d[key].get<std::string>();
+                    const std::string hit = frame_hit(v);
+                    if (!hit.empty())
+                        t::fail(__FILE__, __LINE__, std::string(name) + ": delta." + key + " carries " + hit);
+                    if (key[0] == 'r') seen_reasoning += v;
+                }
+            if (d.contains("tool_calls"))
+                for (const json& tc : d["tool_calls"]) {
+                    const std::string v   = tc["function"]["arguments"].get<std::string>();
+                    const std::string hit = frame_hit(v);
+                    CHECK(hit.empty());
+                    seen_args += v;
+                }
+            if (ch.contains("finish_reason") && ch["finish_reason"].is_string())
+                finish = ch["finish_reason"].get<std::string>();
+        }
+        // A turn whose call block closed answers tool_calls; a call the turn cut
+        // short is issued with its arguments but is incomplete, and the finish
+        // names the cut (the length limit, or the natural stop behind an
+        // unclosed block), so a client never reads it as a served tool_calls.
+        // Pinned, not inferred.
+        if (finish != w.finish)
+            t::fail(__FILE__, __LINE__, std::string(name) + ": chat finish_reason " + finish
+                    + ", want " + w.finish);
+        // the analysis block ahead of the call stays reasoning on this route too
+        if (seen_reasoning.find(w.analysis) == std::string::npos)
+            t::fail(__FILE__, __LINE__, std::string(name) + ": chat reasoning delta lost the analysis block ("
+                    + seen_reasoning + ")");
+        if (expects_call && seen_args.find("SELECT") == std::string::npos)
+            t::fail(__FILE__, __LINE__, std::string(name) + ": chat tool_calls delta has no arguments ("
+                    + seen_args + ")");
+
+        // --- the Responses route: the same turn as items
+        std::vector<std::string> item_types;
+        std::string              text, reasoning, args;
+        for (const json& f : payloads(response_frames(c))) {
+            const std::string type = f.value("type", "");
+            if (type == "response.output_item.added") item_types.push_back(f["item"]["type"].get<std::string>());
+            if (type == "response.output_text.delta" || type == "response.reasoning_summary_text.delta" ||
+                type == "response.reasoning.delta" || type == "response.function_call_arguments.delta") {
+                const std::string v   = f["delta"].get<std::string>();
+                const std::string hit = frame_hit(v);
+                if (!hit.empty())
+                    t::fail(__FILE__, __LINE__, std::string(name) + ": " + type + " carries " + hit);
+                if (type == "response.output_text.delta") text += v;
+                else if (type == "response.reasoning_summary_text.delta" || type == "response.reasoning.delta")
+                    reasoning += v;
+                else args += v;
+            }
+            if (type == "response.output_item.done" && f["item"]["type"] == "function_call")
+                CHECK_EQ(f["item"]["name"].get<std::string>(), std::string("run_query"));
+            if ((type == "response.completed" || type == "response.incomplete") && expects_call) {
+                bool saw_call = false;
+                for (const json& it : f["response"]["output"])
+                    if (it["type"] == "function_call") saw_call = true;
+                if (!saw_call)
+                    t::fail(__FILE__, __LINE__, std::string(name) + ": the response's output has no function_call");
+            }
+        }
+        if (expects_call && args.find("SELECT") == std::string::npos)
+            t::fail(__FILE__, __LINE__, std::string(name) + ": no function_call_arguments delta (" + args + ")");
+        if (std::string_view(name) == "harmony_analysis_call") {
+            // Lossless: both reasoning blocks, the call as an item of its own, the answer.
+            // The items come out in the route's event order - content end, then the parsed
+            // call - which is how every dialect's call has always been added, so the call
+            // follows the answer rather than sitting between the two reasoning items.
+            const std::vector<std::string> want = {"reasoning", "reasoning", "message", "function_call"};
+            CHECK_EQ(item_types.size(), want.size());
+            for (size_t i = 0; i < want.size() && i < item_types.size(); ++i) CHECK_EQ(item_types[i], want[i]);
+            CHECK(reasoning.find("Two steps first.") != std::string::npos);
+            CHECK(reasoning.find("Now its shape.") != std::string::npos);
+            CHECK_EQ(text, std::string("42"));
+            CHECK(seen_reasoning.find("Two steps first.") != std::string::npos);
+            CHECK(seen_reasoning.find("Now its shape.") != std::string::npos);
+        } else if (std::string_view(name) == "harmony_call_turn") {
+            // The call sits ahead of nothing else: a reasoning item and the call, no
+            // empty message item in between.
+            const std::vector<std::string> want = {"reasoning", "function_call"};
+            CHECK_EQ(item_types.size(), want.size());
+            for (size_t i = 0; i < want.size() && i < item_types.size(); ++i) CHECK_EQ(item_types[i], want[i]);
+            CHECK(reasoning.find("We need to query.") != std::string::npos);
+            CHECK_EQ(text, std::string(""));
+        } else if (std::string_view(name) == "harmony_final_answer") {
+            CHECK_EQ(text, std::string("It is raining."));
+        } else if (std::string_view(name) == "harmony_split_closer") {
+            // The half closer the model spelled in text is held while the stream
+            // runs, so no delta carries it with the answer in front of it. The
+            // turn's last step releases what the hold kept back - the same rule
+            // every dialect has, so an answer that truly ends in those bytes is
+            // never truncated by the hold - and no complete marker is in it.
+            CHECK_EQ(text, std::string("Done<|en"));
+            CHECK(frame_hit(text).empty());
+            CHECK_EQ(item_types.size(), size_t(2));
+        }
     }
 }
 

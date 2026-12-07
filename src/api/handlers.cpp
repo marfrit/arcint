@@ -1590,17 +1590,24 @@ void stream_chat(const Context& ctx, const PreparedChat& prep, int slot,
             // to the first marker streams as usual; from the marker on the text
             // is buffered and comes back as a tool_calls delta at the end. The
             // partial-suffix hold-back is what stops "<tool" going out on its
-            // own when the marker straddles two pieces.
+            // own when the marker straddles two pieces. Where a dialect frames a
+            // call in block markers, the hold starts at that frame, not at the
+            // marker inside it: the split writes a call block's header to this
+            // stream whole, and a header is framing, never an answer.
             // Scan only the unexamined tail plus enough overlap for a marker
             // that straddles the boundary. Rescanning from zero on every token
             // is quadratic, and this path runs at 262k context.
             const size_t scan_from =
                 streamed >= kToolOpen.size() ? streamed - kToolOpen.size() + 1 : 0;
-            const size_t marker = accumulated.find(kToolOpen, scan_from);
+            const size_t marker   = tool_call_hold_point(accumulated, scan_from, prep.dialect,
+                                                         kToolOpen);
+            const size_t hold     = tool_call_partial_hold(accumulated, prep.dialect, kToolOpen);
             const size_t safe_end =
-                marker != std::string::npos
+                marker != std::string_view::npos
                     ? marker
-                    : accumulated.size() - text::partial_stop_suffix(accumulated, kToolOpen);
+                    : (hold == std::string_view::npos
+                           ? accumulated.size()
+                           : accumulated.size() - hold);
             if (safe_end > streamed) {
                 const std::string_view pending =
                     std::string_view(accumulated).substr(streamed, safe_end - streamed);

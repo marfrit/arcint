@@ -136,6 +136,24 @@ void number_calls(std::vector<ToolCall>& calls, size_t base);
 std::string_view tool_call_open(ChatDialect dialect);
 std::string_view tool_call_close(ChatDialect dialect);
 
+// Where that marker stops a stream. `tool_call_open` says which text first
+// identifies a call; this says which byte of the streamed text a client must
+// not see, because a dialect that frames its calls with block markers writes
+// the call's header into the content stream and the header belongs to the
+// frame, not to the answer. npos when the text holds no call begin.
+// scan_from is the caller's resume point (the overlap of a marker straddling
+// two pieces is already in the text before it). `opener` is the marker the
+// caller searches for: the request's own, so a route that was handed one keeps
+// holding back exactly what it held back before this existed.
+std::size_t tool_call_hold_point(std::string_view text, std::size_t scan_from, ChatDialect dialect,
+                                 std::string_view opener);
+// How many trailing bytes of a stream tail to keep back: enough for a marker
+// that is only partly there, plus - for Harmony - the block's own framing, so a
+// header that is not yet decided and a closer spelled in text stay unseen. A
+// stream that never writes a call header holds nothing extra.
+std::size_t tool_call_partial_hold(std::string_view text, ChatDialect dialect,
+                                   std::string_view opener);
+
 // The coder's call tags, written once here so the parser and the grammar
 // (clean-turns step 2) cannot drift. The open/close are single special tokens
 // on the coder vocabulary (measured); the inner tags are spelled as text.
