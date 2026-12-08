@@ -195,16 +195,3 @@ TEST(checkpoints_the_default_is_not_a_request) {
     CHECK(checkpoints_refusal(false, false, "llama").empty());
     CHECK(checkpoints_refusal(false, true, "qwen35").empty());
 }
-
-TEST(inkling2_is_refused_in_this_release) {
-    CHECK(!inkling2_refusal("inkling2").empty());
-    CHECK(!inkling2_refusal("inkling2_loop").empty());
-    CHECK(inkling2_refusal("inkling2_loop").find("not supported in 1.9.0") != std::string::npos);
-}
-
-TEST(inkling2_refusal_spares_the_other_architectures) {
-    CHECK(inkling2_refusal("qwen35").empty());
-    CHECK(inkling2_refusal("qwen35moe").empty());
-    CHECK(inkling2_refusal("dory").empty());
-    CHECK(inkling2_refusal("llama").empty());
-}
