@@ -15012,6 +15012,15 @@ definitions that earlier patches had duplicated in `get_rows.cl`, `scale.cl`, `r
 applied up to an earlier patch, the OpenCL programs do not build. The applied 235-patch tree has one definition of each
 kernel and is the tree the 1.9.0 card evidence ran on.
 
+## 0351-qwen4-loader-shape-tests.patch
+
+Tests only (`code`): loader-shape red cases for Qwen4's dense/MoE per-layer rule in `tests/test-qwen4-a3b-rule.cpp`.
+A synthetic GGUF carries the dense trio or the expert trio per block, `n_ff` as a scalar or as one array entry a
+block, and both mismatched shapes are refused by the loader; the fixture names a `no_vocab` tokenizer so the loader
+takes the dummy-token path for the embedding table. arcint's `tests/python/test_qwen4_conv_metadata.py` covers the
+converter's side: the rule block cut out of the patched `conversion/qwen4exp.py` and run against a recording writer
+(6 tests; 4 fail with the predicate inverted).
+
 ## 0353-fa-port-dense-table-layout.patch
 
 **Fault (`measured-here`, Inkling 2 Mini IQ4_NL on the Arc Pro B70 with the production unit's switches,
@@ -15060,6 +15069,133 @@ conv columns are still written). No node changes: under record replay nothing re
 record replay and `set_input_rep` must accept its absence. Red on the tree without this patch (2 of 7 FAIL), green
 with it. The record-replay gate needs every recurrent layer on the OpenCL backend, so no CPU process engages it: the
 abort and its absence are shown on a card (the served command above).
+
+## 0355-fa-port-model-path-cell.patch
+
+Tests only (`code`). The card reached `build_attn_mha`'s slot-table assert while the graph was reserved, which the
+synthetic tensor test could not see. `test-llama-archs --fa-port-cell` reserves the Inkling 2 graph at 1, 2, 9 and
+16 rows with the port path forced through the product's own red switch and prints the port's sources a row; arcint's
+`tests/python/test_fa_port_model_path.py` asserts them. The dense fallback arm needs a device that declines the op
+and stays the card's (1.9.1's op suites: the dense-fallback cell OK on the Arc Pro B70, `measured-here`).
+
+## 0356-mul-mat-id-skipped-slot.patch
+
+A skipped expert id (-1) left its MUL_MAT_ID dst row unwritten on the OpenCL routes (`code`): the per-pair K-quant
+and Q8_0 matvecs returned before writing the skipped pair's rows, and the routed GEMM and grouped matvec arms wrote
+only the pairs their route holds. The matvecs write the row zero; every route-driven launch zeroes the skipped rows
+first with the existing dst-zero kernel. `test-backend-ops` rows: a decode step and a short verify for IQ4_XS,
+IQ4_NL, Q4_K and Q8_0 experts. Card (`measured-here`, Arc Pro B70 uncapped, 275 W): MUL_MAT_ID's skipped-id cases
+right in 1.9.1's op suites (6,903 of 6,903 over the nine families).
+
+## 0357-dsa-indexer-cache-stream-args.patch
+
+The DSA indexer cache call passed its trailing two arguments in the wrong slots (`code`): the resident-pages argument
+sits between the cache name tag and the indexer flag, so the indexer cache asked for KV streaming on an F16 K/V cache
+and lost its indexer flag. The call passes the cache name and the indexer flag where they belong.
+
+## 0358-opencl-fa-variant-require.patch
+
+Every FA dispatcher call site dropped `ensure_fa_variant`'s false, and the selection after it used `std::map::at`: a
+failed compile died as an uncaught `std::out_of_range` out of a C dispatcher, without a reason (`code`). The variants
+are required through one helper that stops with the variant's name; a failed native quantized build takes the
+documented f32 fallback and requires that.
+
+## 0359-opencl-mul-mat-id-no-arm.patch
+
+With Adreno compiled out, six quantized cases of the MUL_MAT_ID type switch had empty bodies and no break, so the
+V-format types fell into the Q8_0 body and the K-quant types into the MXFP4 tail (`code`). Each case aborts by name on
+the compiled-out path; `GGML_TEST_KQ_ID_REFUSE=<type>` forces the refusal as the red.
+
+## 0360-opencl-fa-dpas-opts-warn.patch
+
+`GGML_OPENCL_FA_DPAS_OPTS`'s five build sites took the variable silently, unlike the q3k options' site, so a stray red
+define could ship a wrong answer without a line (`code`). One WARN a process names it and its value when it carries
+text.
+
+## 0361-fa-dec27-gate-test.patch
+
+A CPU unit test of the decode flash-attention gate's pure functions (`tests/test-fa-dec27-gate.cpp`, `code`): 81
+checks over the served call, the crossover and the tile/split cells at the B70's and the B60's counts; the five
+`FA_DEC27_*_RED` macros are its red builds, three of them built by arcint as `WILL_FAIL` twins. It found
+`fa_dec27_split_blocks` returning blocks-1 for p < 1, clamped here.
+
+## 0362-gdn-conv-state-store-op.patch
+
+Opt-in (`GGML_OPENCL_CONV_STORE`: unset off, `1` one op a layer, `site` one op a site). A verify or decode step
+writes each conv site's rollback windows with a CONCAT, a slot order and a SET_ROWS chain: 5 launches a site, 960 a
+served graph. `GGML_OP_CONV_STATE_STORE` (105, between `DYN_CONV` and `SLEEP`; `GGML_OP_COUNT` 108) writes those
+windows directly, as 32-bit words to the places the state row tiles them. A CPU reference and an Intel OpenCL kernel
+implement the chain's rule as twins; a layout the shared rule cannot prove, or a device without the capability,
+keeps the chain after one DOWNGRADE line a key. `test-conv-store` (`code`): the op's rule and its red arms, the
+switch's words, the model's, the backend's and the kernel's text, and the chain's bytes; 99 checks, 69 fail on the
+tree without the op. No card row yet.
+
+## 0363-opencl-scale-f16-tail.patch
+
+The launch rounds its global size up to a whole local size, so work-items past the element count still executed the
+store: an f16 SCALE wrote 480 bytes past dst at `[10,10,10,10]` and 192 at `[100,10,10,10]` (`code`; the sentinel
+mismatch 0405 declined). Both dense f16 kernels take the element count and return at it, as the f32 kernels did; the
+row-contiguous kernels are unchanged (their grid steps over rows). `supports_op` still takes SCALE in f32 only
+(0405). `test-opencl-scale-tail` replays the kernels' text against a bounded dst with a sentinel (33 checks; it
+reports the 480 and 192 bytes with the exit removed).
+
+## 0364-opencl-add-f16-round-once.patch
+
+An f16 dst with an f32 src1 rounded the src1 to f16 before the add, so the dst carried two roundings where the CPU
+converts both operands to f32, adds and rounds once (`code`): some elements sat one f16 ulp off, the suite's nmse
+around 1e-7 against the 1e-7 bound (1.9.0's open ADD cases). Both f16 add kernels keep the operands in f32 and round
+the sum once. `test-opencl-add-f16` replays the arithmetic at the suite's shapes: green, and 109 of 330 elements one
+ulp off (nmse 1.03e-07) with the two-rounding text. Card (`measured-here`, B70): ADD right in 1.9.1's op suites.
+
+## 0365-fa-indexed-bias-forms.patch
+
+**Fault (`measured-here`, 1.9.0, Inkling 2 Mini IQ4_NL on the Arc Pro B70):** the attention took the dense bias path
+with `GGML_OPENCL_FA_PORT` on and off alike: 51,219 MiB of compute buffers, a mean KL of 0.3367 against the CPU base;
+1.9.0 refused the model at load.
+
+**Cause (`code`):** the port's settle drop installs the table at the op's indexed-bias slots (src 12/13), and every
+biased op was handed the compact bins-major table through the plain form (src 6/7). At the pin the plain form is
+bins-major (`bias[bias_idxs[key, query], head, query]`, the bin count `bias->ne[0]`); on OpenCL, though, src 6/7 are
+the paged ring slots: the gate read the table as ring slots, so the port op was refused, the indexed-bias op
+declined and every attention layer built the fully dense per-head mask. The fallback cleared only the plain form,
+so a backend that read the indexed slots added the bias a second time on top of the mask.
+
+**Fix:** the flag form for a layer whose backend declares the port's sources, the plain bins-major form for the
+others; the slot a refused port hands back carries the head-major `[n_head, n_bins, rows]` table; the dense fallback
+and the non-FA bias fold accept both layouts (a table whose ne0 is not the head count is permuted first), and the
+fallback leaves neither form on the op. The dense-layout test asks both layouts green and the
+unconditional permute red; a row asserts the fallback leaves neither bias form set.
+
+**Outcome (`measured-here`, Arc Pro B70 uncapped, 275 W, against the 1.8.x production build):** compute buffers 1,852
+MiB; KL 0.005266 against 0.008307 at 2k, 0.009484 against 0.015284 at 32k; the answers and the needle right; the B60
+reads the same KL. arcint 1.9.1 admits `inkling2` and `inkling2_loop` again.
+
+## 0366-opencl-moe-skip-negative-ids.patch
+
+The fused MoE bias + GLU epilogue skipped only the bias for a negative id and still read both matmul rows, so its row
+was whatever `swiglu_oai` made of them; the dst-zero kernel zeroed only -1, while the arms and the CPU backend treat
+every negative id as skipped (`code`). The epilogue writes the row zero and reads neither matmul row nor a bias row;
+the zero kernel covers any id below zero. `test-opencl-moe-skip` replays the epilogue, the zero kernel and the
+per-pair band arithmetic from the kernels' text with 12 mutations (six failures with the epilogue's skip branch
+removed). Card (`measured-here`, B70): MUL_MAT_FUSION's skipped-id cases right in 1.9.1's op suites.
+
+## 0367-opencl-topk-moe-grouped-arm-gate.patch
+
+The port's SIGMOID top-k arm claim, added after the grouped cases were in the suite, did not check `n_expert_groups`,
+so a grouped graph claimed an arm whose 10/11-node window it cannot hold: `validate_graph`, backend-independent and
+before any op, failed 10 cases on every backend (`code`). Grouped routers fuse in CUDA/HIP only upstream; the grouped
+cases run the unfused chain, as every other backend does. `fusion_arm()` requires `n_expert_groups == 1`;
+`test-opencl-topk-moe-groups` scans the predicate over the grouped graphs, audits the gate's text and replays the
+unfused chain's selection arithmetic. Card (`measured-here`, B70): TOPK_MOE right in 1.9.1's op suites.
+
+## 0368-opencl-moe-skip-ids-below-zero.patch
+
+A skipped expert slot is any id below zero: the CPU backend zeroes the row for `i02 < 0`, and the dst-zero kernel
+skips on `expert >= 0`. Ten OpenCL branches still tested `== -1` (or `!= -1`): `add_id`, the fused combine bias add,
+the router histogram and scatter, and the six generic-switch matvecs (`code`). They read below zero now. Every
+producer emits -1 or a positive id today, so nothing served changes; an id other than -1 would have read a bias row,
+a routed pair or an expert plane at a negative index. `test-opencl-moe-skip` gains the spelling audit and a replay of
+a negative id that is not -1 through each branch.
 
 ## 0400-opencl-f16-mv-9-15-columns.patch
 
