@@ -37,10 +37,13 @@ double decode_other_seconds(const GenerationStats& stats) {
 bool prompt_ends_inside_think_block(std::string_view prompt, ChatDialect dialect) {
     if (dialect.neutral()) return false;   // the neutral dialect has no text tags
     // Built on think_tag_pairs(), the one table the split and the sampler's mask
-    // read, so no marker is written out here. An opener that already ends in a
+    // read, so no marker is written out here. The opener ends the prompt with or
+    // without one line break after it: the Qwen3.x templates write the break,
+    // Qwen4-35B-A3B's ends on the opener itself. An opener that already ends in a
     // newline (Gemma 4's) is the prompt's end as it stands.
     for (const auto& [open, close] : think_tag_pairs(dialect)) {
-        if (open.ends_with('\n') ? prompt.ends_with(open) : prompt.ends_with(open + "\n")) return true;
+        if (prompt.ends_with(open)) return true;
+        if (!open.ends_with('\n') && prompt.ends_with(open + "\n")) return true;
     }
     return false;
 }

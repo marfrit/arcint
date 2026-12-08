@@ -2008,7 +2008,9 @@ TEST(completions_start_inside_an_open_block_like_chat) {
     const std::string opener = think_tag_pairs(ChatDialect::Qwen)[0].first;
     CHECK(prepared("a raw prompt").input.think_open == false);
     CHECK(prepared("reasoning so far\n" + opener + "\n").input.think_open);
-    CHECK(prepared("reasoning so far\n" + opener).input.think_open == false);   // no newline
+    // no line break: the opener itself ends the prompt (the Qwen4-35B-A3B template's layout)
+    CHECK(prepared("reasoning so far\n" + opener).input.think_open);
+    CHECK(prepared(opener + " then text").input.think_open == false);
 }
 
 // (3) One opener check for both paths, built on the shared tag table. The chat
