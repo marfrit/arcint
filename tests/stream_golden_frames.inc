@@ -498,7 +498,7 @@ data: {"choices":[{"delta":{"reasoning_content":"Which channel?"},"finish_reason
 
 data: {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"{\"sql\":\"SELECT 3\"}","name":"run_query"},"id":"call_0","index":0,"type":"function"}]},"finish_reason":null,"index":0}],"created":0,"id":"X","model":"stub","object":"chat.completion.chunk"}
 
-data: {"choices":[{"delta":{"reasoning_closed":true},"finish_reason":"stop","index":0}],"created":0,"id":"X","model":"stub","object":"chat.completion.chunk"}
+data: {"choices":[{"delta":{"reasoning_closed":true},"finish_reason":"tool_calls","index":0}],"created":0,"id":"X","model":"stub","object":"chat.completion.chunk"}
 
 data: {"choices":[],"created":0,"id":"X","model":"stub","object":"chat.completion.chunk","usage":{"completion_tokens":12,"completion_tokens_details":{"accepted_prediction_tokens":0,"rejected_prediction_tokens":0},"prompt_tokens":0,"total_tokens":12}}
 

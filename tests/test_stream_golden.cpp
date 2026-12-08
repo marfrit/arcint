@@ -452,7 +452,9 @@ TEST(stream_harmony_frames_show_the_answer_and_the_call_only) {
             {"harmony_analysis_call",   {true,  "Two steps first.",  "tool_calls"}},
             {"harmony_final_answer",    {false, "The user asks.",    "stop"}},
             {"harmony_split_opener",    {true,  "We need to query.", "tool_calls"}},
-            {"harmony_split_marker",    {true,  "Which channel?",    "stop"}},
+            // harmony_split_marker ends at the call boundary (the dialect's closer is the EOG that
+            // stopped the turn), so the answer carries a complete call: the chat route names tool_calls.
+            {"harmony_split_marker",    {true,  "Which channel?",    "tool_calls"}},
             {"harmony_split_closer",    {false, "A cut closer.",     "stop"}},
             {"harmony_final_then_call", {true,  "One look.",         "tool_calls"}},
             {"harmony_call_then_final", {true,  "We need to query.", "tool_calls"}},
