@@ -1,3 +1,32 @@
+arcint (1.9.1-1) trixie; urgency=medium
+
+  * CHANGE: Inkling 2 is served again: 0365 puts one bias on the indexed
+    attention op, and 1.9.0's refusal of inkling2 / inkling2_loop at load
+    is lifted. Known: Inkling's CSV task flips at temperature 0 (10/10
+    with the model card's sampling on both builds); decode at 4k -8.1 %
+    on the B70 (greedy; DSpark acceptance lower in that cell; not located
+    yet, work in 1.9.2; a separate profiled request shows a verify step's
+    f32 copy and an FWHT rotation costing more kernel time).
+  * FIX: Qwen4-35B-A3B's reasoning lands in reasoning_content (a prompt
+    that ends on the bare think opener starts inside the block).
+  * NEW: --tool-call-cut item|text (default item): a tool call the turn
+    ends inside is the turn's last call, flagged incomplete; the
+    Responses route marks the response incomplete with a reason.
+  * FIX: the tools block keeps the key order the client sent; minja's
+    `in` on a sequence tests membership by equality.
+  * FIX (OpenCL): skipped expert ids below zero leave their rows zero on
+    every arm (0356, 0366, 0368); the f16 SCALE kernels' tail (0363); the
+    f16 ADD kernels round once (0364); the fused top-k arm is not claimed
+    for grouped experts (0367); a failed FA variant stops by name (0358);
+    the MUL_MAT_ID type switch stops for a type without an arm (0359);
+    the DSA indexer cache's arguments (0357).
+  * NEW (opt-in): GGML_OPENCL_CONV_STORE, the conv state store as one op
+    (0362); GGML_OP_CONV_STATE_STORE renumbers the ops after DYN_CONV:
+    tools built against the 1.9.0 headers must be rebuilt.
+  * Tests: 0351, 0355, 0361 and their cells (250 patches).
+
+ -- Markus Fritsche <mfritsche@reauktion.de>  Tue, 08 Dec 2026 09:00:00 +0100
+
 arcint (1.9.0-1) trixie; urgency=medium
 
   * CHANGE: llama.cpp pin 3e4dfa8 -> 74e7f44 (2026-12-03), the patch

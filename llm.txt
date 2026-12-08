@@ -28,6 +28,17 @@
 - Flash-Next's production quant is ISTA-DASLab's GSQ-RCO IQ3_S since
   2026-10-20 (operator): 33.3 t/s decode on six answers, KL 0.127 against
   Q8_0 (IQ3_XXS 38.0 t/s, 0.217, the rollback).
+- Version 1.9.1 (2026-12-08): Inkling 2 served again (0365, one bias on the indexed attention op; 1.9.0's refusal
+  lifted): KL 0.0053 / 0.0095 nats at 2k / 32k against 0.0083 / 0.0153 for the 1.8.x build, B70 and B60. FIX
+  Qwen4-35B-A3B's reasoning_content split (bare think opener). NEW --tool-call-cut item|text (default item). FIX the
+  tools block keeps the client's key order; minja `in`. FIX (OpenCL) 0356-0360, 0363-0368: skipped expert ids,
+  f16 SCALE tail, f16 ADD rounding, grouped top-k arm; op suites 6,903 of 6,903 (B70). NEW (opt-in)
+  GGML_OPENCL_CONV_STORE (0362; the op renumbers the ops after DYN_CONV). 250 patches. Known: Inkling's CSV task
+  0/10 at temperature 0 (10/10 at the card's sampling, both builds), Inkling decode at 4k -8.1 % greedy on the B70
+  with DSpark acceptance lower in that cell (capital 0.37 vs 0.49; a separate profiled request: verify step +4.8 %
+  kernel time from an f32 copy on a slower path of the new base and an FWHT rotation, kernel time a token level at
+  fewer verify steps; the -8.1 % not located yet, work in 1.9.2), two pre-existing Inkling decode keys (0.69 % and
+  0.10-0.28 % of decode device time); 1.9.0's accepted losses still open.
 - Version 1.9.0 (2026-12-07): CHANGE llama.cpp pin 3e4dfa8 -> 74e7f44 (2026-12-03), the series ported and
   re-exported (235 patches; 0135, 0216, 0240 dropped as upstream, GGML_OPENCL_ARGMAX=0 gone with 0240). NEW
   Qwen4-35B-A3B's own chat template renders (minja sort filter). 9-15 column products on the few-column kernels:
