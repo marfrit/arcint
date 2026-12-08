@@ -1,11 +1,9 @@
-0405: SCALE on f16 is declined in supports_op. The base's dense f16 kernels lack 0072's tail exit, so the rounded launch writes past dst (test-backend-ops: sentinel mismatch). f32 is unchanged.
+0405: SCALE on f16 is declined in supports_op. The sentinel mismatch that made it f32-only is bounded by 0363's tail exit in the dense f16 kernels; the f16 arm stays declined until a card run asks it again. f32 is unchanged.
 
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 9901b24..88b092d 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -18629,8 +18629,9 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
-         }
+@@ -18690,6 +18690,8 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
          case GGML_OP_SCALE:
              // 0145: a row-contiguous view (one half of the merged gate_up result) takes
 -            // the stride-addressed kernel; the dense one keeps the vec4 kernels
@@ -16,4 +14,3 @@ index 9901b24..88b092d 100644
 +            return op->type == GGML_TYPE_F32 &&
                     op->src[0]->type == op->type && ggml_is_contiguous_rows(op->src[0]) &&
                     ggml_is_contiguous_rows(op);
-         case GGML_OP_ADD:
