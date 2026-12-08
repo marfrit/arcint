@@ -1680,10 +1680,16 @@ void stream_chat(const Context& ctx, const PreparedChat& prep, int slot,
     const std::string& final_text  = promoted ? forced_reasoning : content;
     ToolCallParse parsed;
     if (parse_calls) {
+        // The Harmony dialect's call closer is an end-of-generation token (`<|call|>` is in the
+        // artifact's EOG list), so a turn that stopped at the call boundary is a whole call, not a
+        // cut: that is eog_call_stop. Every other finish, and every other dialect, keeps the rule
+        // above (a turn cut on budget, cancel or guard reads as a cut call).
         const ParseEnd end = !prep.tool_call_cut_item
                                  ? ParseEnd::text
-                                 : reason == FinishReason::Stop ? ParseEnd::cut_call_stop
-                                                                : ParseEnd::cut_call;
+                                 : reason == FinishReason::Stop
+                                       ? (prep.dialect.harmony() ? ParseEnd::eog_call_stop
+                                                                 : ParseEnd::cut_call_stop)
+                                       : ParseEnd::cut_call;
         parsed = parse_tool_calls(content, prep.dialect, &prep.schemas, end);
         // ids unique across turns (core/toolcall.h): after the history's call_N
         number_calls(parsed.calls, next_call_index(prep.req));

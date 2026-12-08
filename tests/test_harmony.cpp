@@ -418,6 +418,38 @@ TEST(harmony_issue_bytes_are_one_call) {
     check_no_framing_in(p.content);
 }
 
+TEST(harmony_call_ended_by_the_eog_reads_whole) {
+    // The served defect: the model writes the call block's object and then `<|call|>`,
+    // which is in the artifact's EOG list, so generation stops at the call boundary and
+    // the closer token is never part of the text. The parse must read that as a whole
+    // call (the closer ended the turn), and finish_reason then follows the calls, not the
+    // cut rule. A turn cut on budget keeps the cut reading (the object's own text ends
+    // inside the block, the turn did not stop at the call boundary).
+    std::string t = hstart() + hto("get_weather") + htype("json") + hchan("commentary") + hbox() +
+                    R"({"city":"Berlin"})";
+    const ToolSchemas schemas = weather_and_lookup();
+    const ToolCallParse stop = parse_tool_calls(t, ChatDialect::Harmony, &schemas, ParseEnd::eog_call_stop);
+    CHECK(stop.calls.size() == 1u);
+    if (stop.calls.size() == 1) {
+        CHECK_EQ(stop.calls[0].name, std::string("get_weather"));
+        CHECK_EQ(stop.calls[0].arguments, std::string(R"({"city":"Berlin"})"));
+        CHECK(!stop.calls[0].incomplete);
+    }
+    CHECK(!stop.truncated);
+    // the same bytes on any other finish stay a cut call
+    for (ParseEnd end : {ParseEnd::cut_call, ParseEnd::cut_call_stop}) {
+        const ToolCallParse cut = parse_tool_calls(t, ChatDialect::Harmony, &schemas, end);
+        CHECK(cut.calls.size() == 1u);
+        if (cut.calls.size() == 1) CHECK(cut.calls[0].incomplete);
+        CHECK(cut.truncated);
+    }
+    // a partial closer in the text is the turn stopping inside the marker: still a cut
+    const std::string partial = t + std::string(markers::kHarmonyCall).substr(0, 3);
+    const ToolCallParse p2 = parse_tool_calls(partial, ChatDialect::Harmony, &schemas, ParseEnd::eog_call_stop);
+    CHECK(p2.calls.size() == 1u);
+    if (p2.calls.size() == 1) CHECK(p2.calls[0].incomplete);
+}
+
 TEST(harmony_two_calls_in_one_turn) {
     // Several calls are several blocks, in order, each closed: the first in the
     // channel order, the second in the header order.

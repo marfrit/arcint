@@ -92,7 +92,13 @@ std::string tool_call_reject_message(const ToolCallParse& parsed, ChatDialect di
 //                  XML-form block whose function closer was generated is a
 //                  complete call with today's arguments (only the wrapper's
 //                  closer is missing).
-enum class ParseEnd { text, cut_call, cut_call_stop };
+//   eog_call_stop  the dialect's own call closer is an end-of-generation token
+//                  (Harmony's `<|call|>`): a turn that stopped with the arguments
+//                  object whole and no closer bytes left is a complete call, not
+//                  a cut. A partial closer at the end of the text is still a cut
+//                  (the turn stopped inside the marker), and every other finish
+//                  reads as cut_call_stop.
+enum class ParseEnd { text, cut_call, cut_call_stop, eog_call_stop };
 
 // `schemas` is optional. When present, the XML form's string parameter values
 // are coerced to the declared JSON types; without it every value stays a

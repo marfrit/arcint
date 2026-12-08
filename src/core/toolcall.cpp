@@ -1191,14 +1191,24 @@ ToolCallParse parse_harmony_tool_calls(std::string_view text, const ToolSchemas*
             result.content.append(text.substr(cursor));
             break;
         } else {
-            no_closer = true;   // the turn ended on the whole object
+            // The turn ended on the whole object with no closer byte in it. In this
+            // dialect the closer is an end-of-generation token: when the turn stopped
+            // on it (eog_call_stop) the call is whole; any other finish leaves it a
+            // cut, and the call is emitted either way (losing a call the model
+            // finished is the worse failure for an agent).
+            no_closer = end != ParseEnd::eog_call_stop;
         }
         // else: the turn ended on the whole object, with no closer in it. The
         // call is real and is emitted - losing a call the model finished is the
         // worse failure for an agent - and there is no framing
         // after it that could reach a client as text. In item mode the cut says
-        // the block never closed, so the call is the last one and incomplete.
-        if (end != ParseEnd::text && no_closer) result.truncated = true;
+        // the block never closed, so the call is the last one and incomplete -
+        // except where the dialect's closer ended the turn (eog_call_stop).
+        if (end == ParseEnd::cut_call || end == ParseEnd::cut_call_stop) {
+            if (no_closer) result.truncated = true;
+        } else if (end == ParseEnd::eog_call_stop) {
+            result.truncated = false;
+        }
 
         ToolCall call;
         call.id        = log::format("call_%zu", result.calls.size());
