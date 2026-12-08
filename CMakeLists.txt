@@ -1186,6 +1186,27 @@ if(ARCINT_TESTS)
       add_test(NAME opencl-moe-skip COMMAND arcint-opencl-moe-skip)
       set_tests_properties(opencl-moe-skip PROPERTIES LABELS unit)
     endif()
+    # patch 0362's device-free cell: the conv state store op's rule and its red arms, the switch's words, the
+    # model's, the backend's and the kernel's text, and the chain's bytes the op must equal
+    if(EXISTS "${ARCINT_LLAMA_DIR}/tests/test-conv-store.cpp")
+      add_executable(arcint-conv-store "${ARCINT_LLAMA_DIR}/tests/test-conv-store.cpp")
+      target_link_libraries(arcint-conv-store PRIVATE arcint_core)
+      target_include_directories(arcint-conv-store PRIVATE
+          "${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl" "${ARCINT_LLAMA_DIR}/ggml/include")
+      target_compile_definitions(arcint-conv-store PRIVATE
+          GGML_CONV_STORE_INKLING_PATH="${ARCINT_LLAMA_DIR}/src/models/inkling2.cpp"
+          GGML_CONV_STORE_OPENCL_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp"
+          GGML_CONV_STORE_CL_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/kernels/conv_store.cl"
+          GGML_CONV_STORE_GRAPH_PATH="${ARCINT_LLAMA_DIR}/src/llama-graph.cpp"
+          GGML_CONV_STORE_SSM_CL_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/kernels/ssm_conv.cl"
+          GGML_CONV_STORE_DYN_CL_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/kernels/dyn_conv.cl"
+          GGML_CONV_STORE_DIRECT_CL_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/kernels/conv_direct.cl"
+          GGML_CONV_STORE_SET_ROWS_CL_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/kernels/set_rows.cl"
+          GGML_CONV_STORE_CPY_CL_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/kernels/cpy.cl")
+      target_compile_options(arcint-conv-store PRIVATE -Wall -Wextra -Wpedantic)
+      add_test(NAME conv-store COMMAND arcint-conv-store)
+      set_tests_properties(conv-store PROPERTIES LABELS unit)
+    endif()
     # 1.8.5 (red until the default lands): --llama-swa-window becomes three-state and an Inkling 2
     # Mini unit runs the window-sized SWA cache by default - the parsed state, the per-model default,
     # the Dory last_loop refusal, and the source cell for the load line's sites
