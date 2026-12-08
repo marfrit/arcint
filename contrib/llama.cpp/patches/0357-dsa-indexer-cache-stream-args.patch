@@ -1,0 +1,15 @@
+0357: the DSA indexer cache call passes the cache name and the indexer flag, not the resident bytes
+
+diff --git a/src/llama-kv-cache-dsa.cpp b/src/llama-kv-cache-dsa.cpp
+index 42d2ae263..93451ea50 100644
+--- a/src/llama-kv-cache-dsa.cpp
++++ b/src/llama-kv-cache-dsa.cpp
+@@ -60,7 +60,7 @@ llama_kv_cache_dsa::llama_kv_cache_dsa(
+     kv_lid = std::make_unique<llama_kv_cache>(
+             model, no_alloc, hparams_lid, type_k, type_v,
+             v_trans, offload, unified, kv_size, n_seq_max,
+-            n_swa, swa_type, nullptr, filter_lid, nullptr, nullptr, "", true);
++            n_swa, swa_type, nullptr, filter_lid, nullptr, nullptr, "", 0, true);
+ }
+ 
+ void llama_kv_cache_dsa::clear(bool data) {
