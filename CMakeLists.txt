@@ -1114,6 +1114,39 @@ if(ARCINT_TESTS)
                      "PYTHONDONTWRITEBYTECODE=1" "${Python3_EXECUTABLE}"
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_fa_port_model_path.py")
     set_tests_properties(fa-port-model-path PROPERTIES LABELS unit TIMEOUT 900)
+    # patch 0361's device-free cell: the decode flash-attention gate's pure functions (fa_dec27_gate.h) at
+    # the B70 and B60 tile/split cells and an 8-CU-0-wave device. The red twins compile the gate's rule
+    # before 0361 with its FA_DEC27_*_RED macros and must fail; the row-block and no-min-kv reds are
+    # FA_DEC27_GATE_RED_ROW_BLOCK / _RED_NO_MIN_KV and FA_DEC27_SPLIT_RED_NO_WAVE, run the same way.
+    if(EXISTS "${ARCINT_LLAMA_DIR}/tests/test-fa-dec27-gate.cpp")
+      add_executable(arcint-fa-dec27-gate "${ARCINT_LLAMA_DIR}/tests/test-fa-dec27-gate.cpp")
+      target_include_directories(arcint-fa-dec27-gate PRIVATE
+          "${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl" "${ARCINT_LLAMA_DIR}/ggml/include")
+      target_compile_options(arcint-fa-dec27-gate PRIVATE -Wall -Wextra -Wpedantic)
+      add_test(NAME fa-dec27-gate COMMAND arcint-fa-dec27-gate)
+      set_tests_properties(fa-dec27-gate PROPERTIES LABELS unit)
+      add_executable(arcint-fa-dec27-gate-red-extra "${ARCINT_LLAMA_DIR}/tests/test-fa-dec27-gate.cpp")
+      target_include_directories(arcint-fa-dec27-gate-red-extra PRIVATE
+          "${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl" "${ARCINT_LLAMA_DIR}/ggml/include")
+      target_compile_definitions(arcint-fa-dec27-gate-red-extra PRIVATE FA_DEC27_GATE_RED_EXTRA)
+      target_compile_options(arcint-fa-dec27-gate-red-extra PRIVATE -Wall -Wextra -Wpedantic)
+      add_test(NAME fa-dec27-gate-red-extra COMMAND arcint-fa-dec27-gate-red-extra)
+      set_tests_properties(fa-dec27-gate-red-extra PROPERTIES LABELS unit WILL_FAIL TRUE)
+      add_executable(arcint-fa-dec27-gate-red-stride "${ARCINT_LLAMA_DIR}/tests/test-fa-dec27-gate.cpp")
+      target_include_directories(arcint-fa-dec27-gate-red-stride PRIVATE
+          "${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl" "${ARCINT_LLAMA_DIR}/ggml/include")
+      target_compile_definitions(arcint-fa-dec27-gate-red-stride PRIVATE FA_DEC27_GATE_RED_STRIDE)
+      target_compile_options(arcint-fa-dec27-gate-red-stride PRIVATE -Wall -Wextra -Wpedantic)
+      add_test(NAME fa-dec27-gate-red-stride COMMAND arcint-fa-dec27-gate-red-stride)
+      set_tests_properties(fa-dec27-gate-red-stride PROPERTIES LABELS unit WILL_FAIL TRUE)
+      add_executable(arcint-fa-dec27-gate-red-row "${ARCINT_LLAMA_DIR}/tests/test-fa-dec27-gate.cpp")
+      target_include_directories(arcint-fa-dec27-gate-red-row PRIVATE
+          "${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl" "${ARCINT_LLAMA_DIR}/ggml/include")
+      target_compile_definitions(arcint-fa-dec27-gate-red-row PRIVATE FA_DEC27_GATE_RED_ROW_BLOCK)
+      target_compile_options(arcint-fa-dec27-gate-red-row PRIVATE -Wall -Wextra -Wpedantic)
+      add_test(NAME fa-dec27-gate-red-row COMMAND arcint-fa-dec27-gate-red-row)
+      set_tests_properties(fa-dec27-gate-red-row PROPERTIES LABELS unit WILL_FAIL TRUE)
+    endif()
     # 1.8.5 (red until the default lands): --llama-swa-window becomes three-state and an Inkling 2
     # Mini unit runs the window-sized SWA cache by default - the parsed state, the per-model default,
     # the Dory last_loop refusal, and the source cell for the load line's sites
