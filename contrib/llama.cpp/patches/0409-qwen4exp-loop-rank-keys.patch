@@ -1,0 +1,442 @@
+0409: qwen4exp_loop - the adapter ranks from their own keys, gate_rank back to the gates
+
+diff --git a/include/llama.h b/include/llama.h
+index 8027d45c..6d880b4b 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -1253,6 +1253,12 @@ extern "C" {
+     LLAMA_API uint32_t llama_model_loop_passes_default(const struct llama_model * model);
+     // the LoopCD knobs as the artifact carries them: omega 0..1 and the reference step
+     // (0 = "first", 1 = "prev", 2 = "absent"); 0 and 0 for a model that is not looped
++    // the adapter's low ranks as the file declares them: the workspace entry, one cross-pass mixer,
++    // and every LoRA leaf. loop.gate_rank means the loop's gate projections and is only the fallback
++    // of the entry and mixer widths in files written before the keys were split.
++    LLAMA_API uint32_t  llama_model_loop_entry_rank(const struct llama_model * model);
++    LLAMA_API uint32_t  llama_model_loop_mixer_rank(const struct llama_model * model);
++    LLAMA_API uint32_t  llama_model_loop_lora_rank (const struct llama_model * model);
+     LLAMA_API float     llama_model_loop_cd_omega(const struct llama_model * model);
+     LLAMA_API int32_t   llama_model_loop_cd_ref  (const struct llama_model * model);
+     // the physical layer whose weights a cache slot runs
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index 4cfbb851..ad734acd 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -390,6 +390,8 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
+     { LLM_KV_LOOP_END,                               "%s.loop.end"                              },
+     { LLM_KV_LOOP_COUNT,                             "%s.loop.count"                            },
+     { LLM_KV_LOOP_GATE_RANK,                         "%s.loop.gate_rank"                        },
++    { LLM_KV_LOOP_ENTRY_RANK,                        "%s.loop.entry_rank"                       },
++    { LLM_KV_LOOP_MIXER_RANK,                        "%s.loop.mixer_rank"                       },
+     { LLM_KV_LOOP_VARYING,                           "%s.loop.varying"                          },
+     { LLM_KV_LOOP_MAX_PASSES,                        "%s.loop.max_passes"                       },
+     { LLM_KV_LOOP_LORA_RANK,                         "%s.loop.lora_rank"                        },
+diff --git a/src/llama-arch.h b/src/llama-arch.h
+index e145bb59..a48f388a 100644
+--- a/src/llama-arch.h
++++ b/src/llama-arch.h
+@@ -394,6 +394,8 @@ enum llm_kv {
+     LLM_KV_LOOP_END,
+     LLM_KV_LOOP_COUNT,
+     LLM_KV_LOOP_GATE_RANK,
++    LLM_KV_LOOP_ENTRY_RANK,
++    LLM_KV_LOOP_MIXER_RANK,
+     LLM_KV_LOOP_VARYING,
+     LLM_KV_LOOP_MAX_PASSES,
+     LLM_KV_LOOP_LORA_RANK,
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 5af3bfce..0f3fcec7 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -5991,6 +5991,18 @@ uint32_t llama_model_loop_passes_default(const llama_model * model) {
+     return model->loop_passes_default();
+ }
+ 
++uint32_t llama_model_loop_entry_rank(const llama_model * model) {
++    return model->hparams.loop_entry_rank;
++}
++
++uint32_t llama_model_loop_mixer_rank(const llama_model * model) {
++    return model->hparams.loop_mixer_rank;
++}
++
++uint32_t llama_model_loop_lora_rank(const llama_model * model) {
++    return model->hparams.loop_lora_rank;
++}
++
+ float llama_model_loop_cd_omega(const llama_model * model) {
+     return model->hparams.loop_cd_omega;
+ }
+diff --git a/src/llama-hparams.h b/src/llama-hparams.h
+index 9d54298b..b351c527 100644
+--- a/src/llama-hparams.h
++++ b/src/llama-hparams.h
+@@ -375,6 +375,12 @@ struct llama_hparams {
+     // DeepSeek-V4
+     uint32_t dsv4_o_group_count        = 0;
+     uint32_t dsv4_o_lora_rank          = 0;
++    // the low ranks of a looped arch's adapter, each from its own key. loop.gate_rank means the rank
++    // of the loop's gate projections (patch 0137) and is only the fallback of the entry and mixer
++    // width for files written before the ranks were split; it is never the LoRA rank
++    uint32_t loop_entry_rank         = 0;
++    uint32_t loop_mixer_rank         = 0;
++    uint32_t loop_lora_rank          = 0;
+     // the LoopCD knobs of a looped arch, as the artifact carries them (the loader validates the
+     // domain, the graph owns the math): the cross-pass dependency's weight and which step it reads
+     float    loop_cd_omega             = 0.0f;  // 0..1, 0 = the cross-pass term carries nothing
+diff --git a/src/models/models.h b/src/models/models.h
+index df260293..a791c077 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -3764,8 +3764,8 @@ struct llama_model_qwen4exp_loop : public llama_model_qwen4exp {
+     // one cross-pass mixer, the nine tensors of the checkpoint (SPEC 1.2), indexed by physical layer
+     struct loop_block {
+         ggml_tensor * mix_norm = nullptr;       // [H], 1.0-centred in the file
+-        ggml_tensor * mix_a    = nullptr;       // [gate_rank, H]
+-        ggml_tensor * mix_b    = nullptr;       // [H, gate_rank]
++        ggml_tensor * mix_a    = nullptr;       // [mixer_rank, H]
++        ggml_tensor * mix_b    = nullptr;       // [H, mixer_rank]
+         ggml_tensor * gamma    = nullptr;       // [H]
+         ggml_tensor * delta_k  = nullptr;       // [H]
+         ggml_tensor * gamma_p  = nullptr;       // [max_passes - 1, H]
+@@ -3777,8 +3777,8 @@ struct llama_model_qwen4exp_loop : public llama_model_qwen4exp {
+ 
+     // the workspace entry, one instance for every core pass, outside the block index space (SPEC 1.1)
+     struct {
+-        ggml_tensor * entry_a      = nullptr;   // [gate_rank, 2*H] over concat[n_s ; n_a]
+-        ggml_tensor * entry_b      = nullptr;   // [H, gate_rank]
++        ggml_tensor * entry_a      = nullptr;   // [entry_rank, 2*H] over concat[n_s ; n_a]
++        ggml_tensor * entry_b      = nullptr;   // [H, entry_rank]
+         ggml_tensor * g_state_base = nullptr;   // [H]
+         ggml_tensor * g_state_pass = nullptr;   // [max_passes - 1, H]
+         ggml_tensor * g_state_rem  = nullptr;   // [max_passes - 1, H]
+@@ -3800,8 +3800,11 @@ struct llama_model_qwen4exp_loop : public llama_model_qwen4exp {
+     uint32_t n_passes       = 0;   // passes the slot space was reserved for
+     uint32_t n_passes_max   = 0;   // passes the artifact allows
+     uint32_t n_passes_file  = 0;   // the file's loop.count, the pass count it was trained at
+-    uint32_t lora_rank   = 0;
+-    uint32_t gate_rank   = 0;   // the entry and mixer low rank (128 as shipped)
++    uint32_t lora_rank   = 0;   // loop.lora_rank, the width of every adapter LoRA leaf (16 as shipped)
++    uint32_t entry_rank  = 0;   // loop.entry_rank, the workspace entry's low rank (128 as shipped)
++    uint32_t mixer_rank  = 0;   // loop.mixer_rank, the cross-pass mixer's low rank (128 as shipped)
++    uint32_t gate_rank   = 0;   // loop.gate_rank: the rank of the loop's gate projections (0137's
++                                // meaning), and the fallback of entry_rank and mixer_rank only
+     float    lora_alpha  = 0.0f;
+ 
+     int layer_phys(int il) const;
+diff --git a/src/models/qwen4exp-loop.cpp b/src/models/qwen4exp-loop.cpp
+index 7e6c0cae..6210a1bb 100644
+--- a/src/models/qwen4exp-loop.cpp
++++ b/src/models/qwen4exp-loop.cpp
+@@ -79,7 +79,8 @@ int llama_model_qwen4exp_loop::layer_physical(int il) const {
+ void llama_model_qwen4exp_loop::load_arch_hparams(llama_model_loader & ml) {
+     llama_model_qwen4exp::load_arch_hparams(ml);
+ 
+-    uint32_t start, end, count, max_passes, g_rank, coda_lora, hc_count;
++    uint32_t start, end, count, max_passes, coda_lora, hc_count;
++    uint32_t g_rank = 0, e_rank = 0, m_rank = 0;   // 0 as read = the key is not in the file
+     float    alpha     = 0.0f;   // the optional keys keep their read value out of the refusal
+     float    cd_omega  = 0.0f;
+     std::string cd_ref;          // empty = the key is absent
+@@ -89,7 +90,9 @@ void llama_model_qwen4exp_loop::load_arch_hparams(llama_model_loader & ml) {
+     ml.get_key(LLM_KV_LOOP_END,              end);
+     ml.get_key(LLM_KV_LOOP_COUNT,            count);
+     ml.get_key(LLM_KV_LOOP_MAX_PASSES,       max_passes);
+-    ml.get_key(LLM_KV_LOOP_GATE_RANK,          g_rank);
++    ml.get_key(LLM_KV_LOOP_ENTRY_RANK,       e_rank, false);
++    ml.get_key(LLM_KV_LOOP_MIXER_RANK,       m_rank, false);
++    ml.get_key(LLM_KV_LOOP_GATE_RANK,        g_rank, false);
+     ml.get_key(LLM_KV_LOOP_LORA_RANK,        lora_rank);
+     ml.get_key(LLM_KV_LOOP_LORA_ALPHA,       alpha, false);
+     ml.get_key(LLM_KV_LOOP_CODA_LORA_LAYERS, coda_lora);
+@@ -106,6 +109,13 @@ void llama_model_qwen4exp_loop::load_arch_hparams(llama_model_loader & ml) {
+     core_end     = end;
+     lora_alpha   = alpha;
+     gate_rank    = g_rank;
++    // The entry and the mixer have their own keys, which is what the converter writes today. Files
++    // from before that split carry only loop.gate_rank, and gate_rank in 0137 is the rank of the
++    // loop's gate projections - neither the LoRA rank nor a mixer width - so it serves as the
++    // fallback for the two widths and for nothing else. The entry and the mixer may differ (the v4
++    // recipe does), so they are never conflated: each is checked against its own tensors.
++    entry_rank   = e_rank ? e_rank : g_rank;
++    mixer_rank   = m_rank ? m_rank : g_rank;
+ 
+     // an MTP block is optional: the shipped Flash-Next GGUF is 48 blocks with no nextn_predict_layers
+     // and its MTP head arrives as a separate file. n_layer_nextn 0 maps no rows and the slot space
+@@ -119,8 +129,14 @@ void llama_model_qwen4exp_loop::load_arch_hparams(llama_model_loader & ml) {
+     if (max_passes < 1 || count < 1 || count > max_passes) {
+         fail(format("loop.count %u is outside 1..loop.max_passes %u", count, max_passes));
+     }
+-    if (!gate_rank || !lora_rank) {
+-        fail(format("ranks must be positive (gate %u, lora %u)", gate_rank, lora_rank));
++    if (!lora_rank) {
++        fail("loop.lora_rank is missing or zero, the width every adapter LoRA leaf is checked against");
++    }
++    if (!entry_rank) {
++        fail("no entry width: the file has neither loop.entry_rank nor loop.gate_rank");
++    }
++    if (!mixer_rank) {
++        fail("no mixer width: the file has neither loop.mixer_rank nor loop.gate_rank");
+     }
+     if (alpha <= 0.0f) {
+         fail(format("loop.lora_alpha must be positive, got %g", (double) alpha));
+@@ -148,6 +164,9 @@ void llama_model_qwen4exp_loop::load_arch_hparams(llama_model_loader & ml) {
+     }
+     hparams.loop_cd_omega = cd_omega;
+     hparams.loop_cd_ref   = cd_ref_mode;
++    hparams.loop_entry_rank = entry_rank;
++    hparams.loop_mixer_rank = mixer_rank;
++    hparams.loop_lora_rank  = lora_rank;
+ 
+     n_passes       = max_passes;   // the reserve: at the artifact's maximum unless the env says less
+     n_passes_max   = max_passes;   // the ceiling of the env, of the context and of the gates
+@@ -170,6 +189,10 @@ void llama_model_qwen4exp_loop::load_arch_hparams(llama_model_loader & ml) {
+         fail(format("%d cache slots for %u passes exceed the maximum of %d layers", n_slot, n_passes, LLAMA_MAX_LAYERS));
+     }
+ 
++    LLAMA_LOG_INFO("%s: ranks entry %u, mixer %u, lora %u (alpha %g)%s\n", __func__,
++            entry_rank, mixer_rank, lora_rank, (double) alpha,
++            e_rank && m_rank ? "" : ", from loop.gate_rank");
++
+     LLAMA_LOG_INFO("%s: %d blocks + %d MTP, core [%u, %u), %u passes reserved (the file runs %u of at "
+                    "most %u), %d cache slots\n",
+             __func__, n_phys, (int) hparams.n_layer_nextn, start, end, n_passes, n_passes_file,
+@@ -213,8 +236,9 @@ void llama_model_qwen4exp_loop::load_arch_tensors(llama_model_loader & ml) {
+     // complete file carries. Everything else, the loader takes from the file.
+     const int64_t P      = hparams.n_embd * (int64_t) hparams.dsv4_hc_mult;
+     const int64_t GR     = (int64_t) (n_passes_max - 1);
+-    const int64_t rank   = (int64_t) lora_rank;
+-    const int64_t gk     = (int64_t) gate_rank;
++    const int64_t rank   = (int64_t) lora_rank;    // every LoRA leaf, never gate_rank
++    const int64_t ek     = (int64_t) entry_rank;   // the workspace entry's width
++    const int64_t mk     = (int64_t) mixer_rank;   // the cross-pass mixer's width
+     const int     flags  = 0;   // the loop schema is required: a missing adapter tensor is a broken file
+ 
+     // every tensor the loop loader claimed, so the leftovers can be skipped by name below
+@@ -361,8 +385,8 @@ void llama_model_qwen4exp_loop::load_arch_tensors(llama_model_loader & ml) {
+     // one cross-pass mixer, the nine tensors of SPEC 1.2
+     const auto load_mixer = [&](int il, loop_block & lb) {
+         lb.mix_norm = loop_vec(LLM_TENSOR_LOOP_MIXER, "norm.weight", il);
+-        lb.mix_a    = loop_mat(LLM_TENSOR_LOOP_MIXER, "mix_a", il, gk, P);
+-        lb.mix_b    = loop_mat(LLM_TENSOR_LOOP_MIXER, "mix_b", il, P, gk);
++        lb.mix_a    = loop_mat(LLM_TENSOR_LOOP_MIXER, "mix_a", il, mk, P);
++        lb.mix_b    = loop_mat(LLM_TENSOR_LOOP_MIXER, "mix_b", il, P, mk);
+         lb.gamma    = loop_vec(LLM_TENSOR_LOOP_MIXER, "gamma", il);
+         lb.delta_k  = loop_vec(LLM_TENSOR_LOOP_MIXER, "delta_kappa", il);
+         lb.gamma_p  = loop_gate(LLM_TENSOR_LOOP_MIXER, "gamma_pass", il, P);
+@@ -391,8 +415,8 @@ void llama_model_qwen4exp_loop::load_arch_tensors(llama_model_loader & ml) {
+     }
+ 
+     // the workspace entry: one instance for every core pass, outside the block index space (SPEC 1.1)
+-    ws.entry_a      = loop_mat(LLM_TENSOR_LOOP_WS, "entry_a",      -1, gk, 2 * P);
+-    ws.entry_b      = loop_mat(LLM_TENSOR_LOOP_WS, "entry_b",      -1, P, gk);
++    ws.entry_a      = loop_mat(LLM_TENSOR_LOOP_WS, "entry_a",      -1, ek, 2 * P);
++    ws.entry_b      = loop_mat(LLM_TENSOR_LOOP_WS, "entry_b",      -1, P, ek);
+     ws.g_state_base = loop_vec(LLM_TENSOR_LOOP_WS, "g_state_base", -1);
+     ws.g_state_pass = loop_gate(LLM_TENSOR_LOOP_WS, "g_state_pass", -1, P);
+     ws.g_state_rem  = loop_gate(LLM_TENSOR_LOOP_WS, "g_state_rem",  -1, P);
+diff --git a/tests/test-qwen4exp-loop.cpp b/tests/test-qwen4exp-loop.cpp
+index 15bd3024..a9b49d22 100644
+--- a/tests/test-qwen4exp-loop.cpp
++++ b/tests/test-qwen4exp-loop.cpp
+@@ -73,6 +73,13 @@ static bool make_fixtures() {
+         { "badcdref",  "bad-cd-ref",      ""           },
+         { "overlap",   "overlap-mtp",     ""           },
+         { "dflash",    "dflash",          ""           },
++        // the rank keys, in both generations and split apart (defect D1: the converter writes
++        // loop.entry_rank and loop.mixer_rank and no loop.gate_rank at all)
++        { "legacy",    "legacy-ranks",    ""           },
++        { "noranks",   "no-ranks",        ""           },
++        { "badentryrank", "bad-entry-rank", ""         },
++        { "badmixerrank", "bad-mixer-rank", ""         },
++        { "splitranks",  "none",          "--entry-rank 128 --mixer-rank 64" },
+     };
+     for (const auto & v : vars) {
+         const std::string out = model_path(v.tag);
+@@ -380,6 +387,64 @@ static void test_r6_loader() {
+                   (double) llama_model_loop_cd_omega(m.model));
+         }
+     }
++    {
++        // D1: the ranks come from their own keys, they reach the model, and the LoRA width is never
++        // taken from loop.gate_rank (0137's gate_rank is the rank of the loop's gate projections)
++        loaded m(model_path("loop") + ".gguf");
++        CHECK((bool) m, "R6: the converter's key set must load: %s", g_log.c_str());
++        if (m) {
++            CHECK(llama_model_loop_entry_rank(m.model) == 128, "R6: entry_rank must reach the model, got %u",
++                  llama_model_loop_entry_rank(m.model));
++            CHECK(llama_model_loop_mixer_rank(m.model) == 128, "R6: mixer_rank must reach the model, got %u",
++                  llama_model_loop_mixer_rank(m.model));
++            CHECK(llama_model_loop_lora_rank(m.model) == 16, "R6: lora_rank must reach the model, got %u",
++                  llama_model_loop_lora_rank(m.model));
++        }
++    }
++    {
++        // the generation that names only loop.gate_rank loads through the fallback, and stays stock at
++        // T=1: the file's entry and mixer tensors are 128 wide while its LoRA leaves are 16, so a
++        // loader that read gate_rank for the LoRAs would refuse it and one that ignored it could not
++        // find the entry width at all
++        loaded m(model_path("legacy") + ".gguf");
++        CHECK((bool) m, "R6: a file with only loop.gate_rank must load: %s", g_log.c_str());
++        if (m) {
++            CHECK(llama_model_loop_entry_rank(m.model) == 128, "R6: the fallback must give entry_rank 128, got %u",
++                  llama_model_loop_entry_rank(m.model));
++            CHECK(llama_model_loop_mixer_rank(m.model) == 128, "R6: the fallback must give mixer_rank 128, got %u",
++                  llama_model_loop_mixer_rank(m.model));
++            CHECK(llama_model_loop_lora_rank(m.model) == 16, "R6: lora_rank is not gate_rank, got %u",
++                  llama_model_loop_lora_rank(m.model));
++        }
++        check_stock_identity("legacy");
++    }
++    {
++        // the v4 recipe's case: entry and mixer widths differ, each tensor answers to its own key
++        loaded m(model_path("splitranks") + ".gguf");
++        CHECK((bool) m, "R6: entry_rank != mixer_rank must load, refused: %s", g_log.c_str());
++        if (m) {
++            CHECK(llama_model_loop_entry_rank(m.model) == 128, "R6: split entry_rank got %u",
++                  llama_model_loop_entry_rank(m.model));
++            CHECK(llama_model_loop_mixer_rank(m.model) == 64, "R6: split mixer_rank got %u",
++                  llama_model_loop_mixer_rank(m.model));
++        }
++    }
++    {
++        loaded m(model_path("noranks") + ".gguf");
++        CHECK(!m, "R6: a file with no entry width at all must be refused");
++        CHECK(refused("no entry width"), "R6: the refusal must name the keys it looked for, said: %s",
++              g_log.c_str());
++    }
++    {
++        loaded m(model_path("badentryrank") + ".gguf");
++        CHECK(!m, "R6: an entry_rank that disagrees with entry_a must be refused");
++        CHECK(refused("entry_a"), "R6: the refusal must name the tensor, said: %s", g_log.c_str());
++    }
++    {
++        loaded m(model_path("badmixerrank") + ".gguf");
++        CHECK(!m, "R6: a mixer_rank that disagrees with mix_a must be refused");
++        CHECK(refused("mix_a"), "R6: the refusal must name the tensor, said: %s", g_log.c_str());
++    }
+     {
+         loaded base(model_path("loop") + ".base.gguf");
+         if (base) {
+diff --git a/tools/qwen4-loop-fixture.py b/tools/qwen4-loop-fixture.py
+index 51ed7794..23155c4d 100644
+--- a/tools/qwen4-loop-fixture.py
++++ b/tools/qwen4-loop-fixture.py
+@@ -25,13 +25,17 @@ the loop campaign's decision record):
+ 
+ Leaf names and shapes are the adapter checkpoint's own (fn_ckpt_final_header.json, 863 tensors),
+ under the GGUF-side prefixes above: H = hc_count*n_embd is the flat hyper-connection width, the
+-entry and mixer projections run at loop.gate_rank, the LoRA sites at loop.lora_rank, and every
++entry and mixer projections run at loop.entry_rank and loop.mixer_rank (128 and 128 as shipped),
++the LoRA sites at loop.lora_rank (16), and every
+ pass- or remainder-varying gate is ONE tensor of max_passes - 1 rows, not one tensor a pass.
+ Written in HF (out, in) order, which is how the loader sees them reversed as {in, out}.
+ The three norm weights are 1.0-centred in the file, like the checkpoint's.
+ 
+ Mutators for the loader's refusal paths: --mutate bad-count, bad-start, bad-coda, bad-rank,
+-bad-alpha, bad-hc-count, bad-gates, bad-entry, skip-loop-keys, overlap-mtp, dflash.
++bad-alpha, bad-hc-count, bad-gates, bad-entry, skip-loop-keys, overlap-mtp, dflash, and for the
++rank keys: legacy-ranks (only loop.gate_rank, the generation before the split), no-ranks (neither
++entry_rank, mixer_rank nor gate_rank), bad-entry-rank and bad-mixer-rank (a declared width that
++disagrees with the tensors). --entry-rank / --mixer-rank differ for the v4 recipe's case.
+ 
+     python3 tools/qwen4-loop-fixture.py --out /tmp/loop            # default dims
+     python3 tools/qwen4-loop-fixture.py --out /tmp/loop --mutate bad-count
+@@ -242,7 +246,8 @@ def write_loop(out: Path, args, dense) -> dict:
+         "loop.end":             (core_end,                       gguf.GGUFValueType.UINT32),
+         "loop.count":           (args.count,                     gguf.GGUFValueType.UINT32),
+         "loop.max_passes":      (args.max_passes,                gguf.GGUFValueType.UINT32),
+-        "loop.gate_rank":       (args.gate_rank,                 gguf.GGUFValueType.UINT32),
++        "loop.entry_rank":      (args.entry_rank,                gguf.GGUFValueType.UINT32),
++        "loop.mixer_rank":      (args.mixer_rank,                gguf.GGUFValueType.UINT32),
+         "loop.lora_rank":       (args.lora_rank,                 gguf.GGUFValueType.UINT32),
+         "loop.lora_alpha":      (args.lora_alpha,                gguf.GGUFValueType.FLOAT32),
+         "loop.coda_lora_layers": (args.n_coda,                   gguf.GGUFValueType.UINT32),
+@@ -251,6 +256,17 @@ def write_loop(out: Path, args, dense) -> dict:
+         "loop.cd_ref":          (args.cd_ref,                    gguf.GGUFValueType.STRING),
+     }
+ 
++    if args.mutate == "legacy-ranks":
++        # what loop_adapter_gguf.py did not always do: the file names only loop.gate_rank, whose 0137
++        # meaning is the rank of the loop's gate projections, and the loader reads it as the fallback
++        # width of entry and mixer. The adapter's LoRA leaves still come from loop.lora_rank.
++        del loop_keys["loop.entry_rank"]
++        del loop_keys["loop.mixer_rank"]
++        loop_keys["loop.gate_rank"] = (args.gate_rank, gguf.GGUFValueType.UINT32)
++    if args.mutate == "no-ranks":
++        del loop_keys["loop.entry_rank"]
++        del loop_keys["loop.mixer_rank"]
++
+     n_t = 0
+ 
+     def T(name, shape):
+@@ -268,6 +284,10 @@ def write_loop(out: Path, args, dense) -> dict:
+                 v = args.n_coda + args.n_core
+             if args.mutate == "bad-rank" and k == "loop.lora_rank":
+                 v = 0
++            if args.mutate == "bad-entry-rank" and k == "loop.entry_rank":
++                v = v // 2   # the entry tensors stay at the width the file was built with
++            if args.mutate == "bad-mixer-rank" and k == "loop.mixer_rank":
++                v = v // 2
+             if args.mutate == "bad-alpha" and k == "loop.lora_alpha":
+                 v = -1.0
+             if args.mutate == "bad-gates" and k == "loop.max_passes":
+@@ -291,7 +311,7 @@ def write_loop(out: Path, args, dense) -> dict:
+ 
+     if args.mutate != "skip-loop-tensors":
+         G = args.max_passes - 1 - (1 if args.mutate == "bad-gates" else 0)  # the gate rows
+-        R, gr = args.lora_rank, args.gate_rank
++        R, er, mr = args.lora_rank, args.entry_rank, args.mixer_rank
+ 
+         # GGUF orientation: a torch weight [out, in] is stored reversed, as [in, out], and that is
+         # what the loop leaves get here too - the same thing convert_hf_to_gguf will write for the
+@@ -302,8 +322,8 @@ def write_loop(out: Path, args, dense) -> dict:
+ 
+         # the workspace entry, one instance for every core pass (SPEC 1.1)
+         E = "loop.workspace_entry."
+-        T_gguf(E + "entry_a",      (gr, 2 * P))
+-        T_gguf(E + "entry_b",      (P, gr) if args.mutate != "bad-entry" else (gr, 2 * P))
++        T_gguf(E + "entry_a",      (er, 2 * P))
++        T_gguf(E + "entry_b",      (P, er) if args.mutate != "bad-entry" else (er, 2 * P))
+         for g in ("g_state", "g_mix"):
+             T(f"{E}{g}_base", (P,))
+             T_gguf(f"{E}{g}_pass", (G, P))
+@@ -315,8 +335,8 @@ def write_loop(out: Path, args, dense) -> dict:
+         for i in range(args.n_core):
+             m = f"blk.{core_start + i}.loop_mixer."
+             T(m + "norm.weight", (P,))
+-            T_gguf(m + "mix_a",       (gr, P))
+-            T_gguf(m + "mix_b",       (P, gr))
++            T_gguf(m + "mix_a",       (mr, P))
++            T_gguf(m + "mix_b",       (P, mr))
+             T(m + "gamma",       (P,))
+             T(m + "delta_kappa", (P,))
+             T_gguf(m + "gamma_pass",  (G, P))
+@@ -364,9 +384,13 @@ def main() -> int:
+     ap.add_argument("--n-coda", type=int, default=2, help="coda blocks behind the core")
+     ap.add_argument("--count", type=int, default=2, help="loop.count, the default passes")
+     ap.add_argument("--max-passes", type=int, default=8, help="loop.max_passes, the reserve")
+-    ap.add_argument("--gate-rank", type=int, default=16, help="loop.gate_rank, entry and mix width")
+-    ap.add_argument("--lora-rank", type=int, default=4)
+-    ap.add_argument("--lora-alpha", type=float, default=8.0, help="scale = alpha/rank")
++    ap.add_argument("--entry-rank", type=int, default=128, help="loop.entry_rank, entry_a's short side")
++    ap.add_argument("--mixer-rank", type=int, default=128, help="loop.mixer_rank, mix_a's short side")
++    ap.add_argument("--gate-rank", type=int, default=128,
++                    help="loop.gate_rank, the gate projections' rank (0137); only the legacy-ranks "
++                         "mutator writes it, where it also stands for the entry and mixer width")
++    ap.add_argument("--lora-rank", type=int, default=16)
++    ap.add_argument("--lora-alpha", type=float, default=32.0, help="scale = alpha/rank")
+     ap.add_argument("--hc-count", type=int, default=4, help="loop.hc_count, must equal the arch's hc count")
+     ap.add_argument("--cd-omega", type=float, default=0.0)
+     ap.add_argument("--cd-ref", default="first")
+@@ -376,7 +400,8 @@ def main() -> int:
+     ap.add_argument("--mutate", default="none",
+                     choices=["none", "skip-loop-keys", "skip-loop-tensors", "bad-count", "bad-start",
+                              "bad-coda", "bad-rank", "bad-alpha", "bad-hc-count", "bad-gates",
+-                             "bad-entry", "overlap-mtp", "dflash", "cd-prev", "bad-cd", "bad-cd-ref"])
++                             "bad-entry", "overlap-mtp", "dflash", "cd-prev", "bad-cd", "bad-cd-ref",
++                             "legacy-ranks", "no-ranks", "bad-entry-rank", "bad-mixer-rank"])
+     args = ap.parse_args()
+     if args.n_base + args.n_core != 6:
+         sys.exit("the dense fixture's trunk is 6 blocks: keep n_base + n_core == 6")
+
+Co-Authored-By: meseeks (private DeepSeek-V4.1-Flash quant) <noreply@example.invalid>

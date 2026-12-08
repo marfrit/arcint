@@ -1,0 +1,862 @@
+0408: qwen4exp_loop - the review round: LoopCD values load, the MTP head is optional, one reserve
+
+diff --git a/include/llama.h b/include/llama.h
+index 9807131a..8027d45c 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -1247,6 +1247,14 @@ extern "C" {
+     LLAMA_API bool llama_set_loop_passes(struct llama_context * ctx, uint32_t n_passes);
+     LLAMA_API uint32_t llama_get_loop_passes(const struct llama_context * ctx);
+     LLAMA_API uint32_t llama_model_loop_passes_max(const struct llama_model * model);
++    // the count the cache slots were reserved for (1..max, the artifact's maximum unless
++    // LLAMA_QWEN4EXP_LOOP_PASSES lowered it at load), and the count the file was trained at
++    LLAMA_API uint32_t llama_model_loop_passes_reserved(const struct llama_model * model);
++    LLAMA_API uint32_t llama_model_loop_passes_default(const struct llama_model * model);
++    // the LoopCD knobs as the artifact carries them: omega 0..1 and the reference step
++    // (0 = "first", 1 = "prev", 2 = "absent"); 0 and 0 for a model that is not looped
++    LLAMA_API float     llama_model_loop_cd_omega(const struct llama_model * model);
++    LLAMA_API int32_t   llama_model_loop_cd_ref  (const struct llama_model * model);
+     // the physical layer whose weights a cache slot runs
+     LLAMA_API int32_t llama_model_loop_layer_phys(const struct llama_model * model, int32_t il);
+     // true when the slot shares its weight bytes with its physical layer instead of holding copies
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 053f2c8d..5af3bfce 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -5936,9 +5936,21 @@ uint32_t llama_model_dory_loops_max(const llama_model * model) {
+ }
+ 
+ bool llama_context::set_loop_passes(uint32_t n_passes) {
+-    // both the ceiling the artifact declares and the slot space this model was loaded for bind
+-    const uint32_t max = std::min(model.loop_passes_max(), model.loop_passes_reserved());
+-    if (n_passes < 1 || n_passes > max) {
++    // the ceiling is the slot space this model was loaded for, and that space is reserved at the
++    // artifact's loop.max_passes unless LLAMA_QWEN4EXP_LOOP_PASSES said less: a count above the
++    // reserve has no cache rows to run on, so it is a refusal with the reason and never a clamp
++    const uint32_t reserved = model.loop_passes_reserved();
++    if (n_passes < 1 || n_passes > reserved) {
++        LLAMA_LOG_ERROR("%s: %u passes are outside the 1..%u this model reserved (the artifact allows "
++                        "%u); the pass count is unchanged\n",
++                        __func__, n_passes, reserved, model.loop_passes_max());
++        return false;
++    }
++    const uint32_t supported = model.loop_passes_supported();
++    if (n_passes > supported) {
++        LLAMA_LOG_ERROR("%s: %u passes cannot run yet: this build's graph runs at most %u, the slots "
++                        "are reserved for %u of at most %u; the pass count is unchanged\n",
++                        __func__, n_passes, supported, reserved, model.loop_passes_max());
+         return false;
+     }
+     if (n_passes == get_loop_passes()) {
+@@ -5952,10 +5964,10 @@ bool llama_context::set_loop_passes(uint32_t n_passes) {
+ 
+ uint32_t llama_context::get_loop_passes() const {
+     if (!model.loop_passes_reserved()) {
+-        return 0;
++        return 0;   // not a looped model
+     }
+-    // the looped graph is a later package: until it exists a context runs the trunk once per token,
+-    // whatever the slot space was reserved for
++    // the pass count the context carries. What a graph does with it is the looped graph's business;
++    // set_loop_passes only accepts a count this build can run, so the count here is always runnable.
+     return cparams.loop_passes ? cparams.loop_passes : 1;
+ }
+ 
+@@ -5971,6 +5983,22 @@ uint32_t llama_model_loop_passes_max(const llama_model * model) {
+     return model->loop_passes_max();
+ }
+ 
++uint32_t llama_model_loop_passes_reserved(const llama_model * model) {
++    return model->loop_passes_reserved();
++}
++
++uint32_t llama_model_loop_passes_default(const llama_model * model) {
++    return model->loop_passes_default();
++}
++
++float llama_model_loop_cd_omega(const llama_model * model) {
++    return model->hparams.loop_cd_omega;
++}
++
++int32_t llama_model_loop_cd_ref(const llama_model * model) {
++    return model->hparams.loop_cd_ref;
++}
++
+ int32_t llama_model_loop_layer_phys(const llama_model * model, int32_t il) {
+     return model->layer_physical(il);
+ }
+diff --git a/src/llama-hparams.h b/src/llama-hparams.h
+index 765c225e..9d54298b 100644
+--- a/src/llama-hparams.h
++++ b/src/llama-hparams.h
+@@ -375,6 +375,17 @@ struct llama_hparams {
+     // DeepSeek-V4
+     uint32_t dsv4_o_group_count        = 0;
+     uint32_t dsv4_o_lora_rank          = 0;
++    // the LoopCD knobs of a looped arch, as the artifact carries them (the loader validates the
++    // domain, the graph owns the math): the cross-pass dependency's weight and which step it reads
++    float    loop_cd_omega             = 0.0f;  // 0..1, 0 = the cross-pass term carries nothing
++    int      loop_cd_ref               = 0;     // enum llama_loop_cd_ref: first, prev, absent
++
++    enum llama_loop_cd_ref {
++        LLM_LOOP_CD_REF_FIRST  = 0,  // every pass reads the first step's output
++        LLM_LOOP_CD_REF_PREV   = 1,  // a pass reads the previous step's output
++        LLM_LOOP_CD_REF_ABSENT = 2,  // the artifact trains no cross-pass dependency
++    };
++
+     uint32_t dsv4_hc_mult              = 0;
+     bool     dsv4_hc_single_pass       = false; // DeepSeek-V4.1 DSpark draft: lagged pre-mix, no hc_head
+     uint32_t dsv4_hc_sinkhorn_iters    = 0;
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 8111a1f4..50b50126 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -1040,10 +1040,18 @@ struct llama_model {
+     // ARC-LAB 0118: the loop counts a context may run (Dory: 1..max, the file's count by default); 0 elsewhere
+     virtual uint32_t loops_max() const { return 0; }
+ 
+-    // ARC-LAB qwen4exp_loop: the pass counts a context may run. loop_passes_max is the ceiling the
+-    // artifact declares, loop_passes_reserved the count the cache slots were built for. 0 elsewhere.
++    // ARC-LAB qwen4exp_loop: the pass counts of a looped model, Dory's shape (0118) in three words.
++    // loop_passes_max is the ceiling the artifact declares; loop_passes_reserved is the count the
++    // cache slots were built for, fixed at load, and a context may be set to any count up to it -
++    // never past it, and never clamped to it; loop_passes_default is the count the file was trained
++    // at (its loop.count), which is what a looped graph starts from. 0 for an unlooped model.
+     virtual uint32_t loop_passes_max() const      { return 0; }
+     virtual uint32_t loop_passes_reserved() const { return 0; }
++    virtual uint32_t loop_passes_default() const  { return 0; }
++    // how many passes this build's graph runs. Reserved slots and a graph that walks them are two
++    // different things: a looped model whose graph is not written yet supports one pass and says so,
++    // so llama_set_loop_passes can refuse with the reason instead of taking a count it cannot run.
++    virtual uint32_t loop_passes_supported() const { return 0; }
+     virtual uint32_t loops_min() const { return 0; }
+     virtual uint32_t loops_default() const { return 0; }
+ 
+diff --git a/src/models/models.h b/src/models/models.h
+index ad07fba4..df260293 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -3731,8 +3731,9 @@ struct llama_model_domyn_edge : public llama_model_base {
+ 
+ // qwen4exp_loop: the looped Flash-Next port. The trunk blocks of qwen4exp, the core [start, end)
+ // run once per pass with the v3 adapter's workspace entry, per-step mixers and per-projection LoRAs,
+-// and the MTP block behind the coda. Weights live in the physical blocks, cache slots and the graph
+-// in the expanded layer list - the same split inkling2_loop uses.
++// and the MTP block behind the coda when the file has one (the shipped Flash-Next GGUF has 48 blocks
++// and no nextn: the MTP head arrives as its own file). Weights live in the physical blocks, cache
++// slots and the graph in the expanded layer list - the same split inkling2_loop uses.
+ struct llama_model_qwen4exp_loop : public llama_model_qwen4exp {
+     llama_model_qwen4exp_loop(const struct llama_model_params & params) : llama_model_qwen4exp(params) {}
+ 
+@@ -3745,9 +3746,13 @@ struct llama_model_qwen4exp_loop : public llama_model_qwen4exp {
+ 
+     uint32_t loop_passes_max() const override      { return n_passes_max; }
+     uint32_t loop_passes_reserved() const override { return n_passes; }
++    uint32_t loop_passes_default() const override  { return n_passes_file; }
++    // one pass until the looped graph exists; see llama_model_qwen4exp_loop::build_arch_graph
++    uint32_t loop_passes_supported() const override { return 1; }
+ 
+-    // one projection's LoRA, in the file's shape: a is [in, r], b is [r, out], the deltas are [out]
+-    // one LoRA site of a block, at the checkpoint's own leaf names (SPEC 1.3)
++    // one LoRA site of a block, at the checkpoint's own leaf names (SPEC 1.3). The leaves carry the
++    // rank on one side; the other side is the site's own width in the CHECKPOINT, which is not the
++    // engine's tensor width (wq folds the gate half in), so the loader never compares it to a block.
+     struct loop_lora {
+         std::string    subpath;                 // e.g. "linear_attn.in_proj_qkv"
+         ggml_tensor *  a    = nullptr;          // [lora_rank, in]
+@@ -3792,8 +3797,9 @@ struct llama_model_qwen4exp_loop : public llama_model_qwen4exp {
+     uint32_t core_start  = 0;
+     uint32_t core_end    = 0;
+     uint32_t n_coda      = 0;   // coda steps, the blocks behind the core
+-    uint32_t n_passes    = 0;   // passes the slot space was reserved for
+-    uint32_t n_passes_max = 0;  // passes the artifact allows
++    uint32_t n_passes       = 0;   // passes the slot space was reserved for
++    uint32_t n_passes_max   = 0;   // passes the artifact allows
++    uint32_t n_passes_file  = 0;   // the file's loop.count, the pass count it was trained at
+     uint32_t lora_rank   = 0;
+     uint32_t gate_rank   = 0;   // the entry and mixer low rank (128 as shipped)
+     float    lora_alpha  = 0.0f;
+diff --git a/src/models/qwen4exp-loop.cpp b/src/models/qwen4exp-loop.cpp
+index eadb4fe2..7e6c0cae 100644
+--- a/src/models/qwen4exp-loop.cpp
++++ b/src/models/qwen4exp-loop.cpp
+@@ -15,7 +15,24 @@
+ //
+ // What is NOT here: the looped graph. The adapter math - the entry at step 0, the per-step mixer, the
+ // pass-scaled LoRA rows, the coda's rem deltas - runs in the graph, and this patch stops at the
+-// weights. A graph request above one pass says so instead of running the slots as distinct layers.
++// weights. Running the slots as ordinary blocks is not a substitute: it is a deeper trunk with the
++// adapter left out, and the numbers would be neither the file's model nor the stock one.
++//
++// THE RESERVE, one mechanism (operator decision 4, Dory's shape as 0118 set it up):
++//
++//   R        = LLAMA_QWEN4EXP_LOOP_PASSES if set, else loop.max_passes;       1..loop.max_passes
++//   slots    = n_phys + (R - 1) * (core_end - core_start), fixed at load;     hparams.n_layer_all
++//   T        = the pass count of a context: 1..R, set with llama_set_loop_passes, above R refused
++//              with the reason and never clamped. loop.count is the file's own T and reaches the
++//              caller as loop_passes_default(); it is not what this build runs.
++//   graph    = this build runs the trunk once per token, so a graph is built with the file's blocks
++//              and no slots (the pass count in effect is 1); a context set above 1 gets no graph and
++//              says why, because the looped graph is the package that follows this one.
++//
++// R is reserved at the artifact's maximum so a served context can raise T without a reload: the slots
++// are cache rows, and a row costs state memory, which is what LLAMA_QWEN4EXP_LOOP_PASSES is for. An
++// R below the file's loop.count is a contradiction (the reserve could not run the model it describes)
++// and a refusal, not a clamp.
+ 
+ static const std::vector<std::string> LOOP_SUBPATHS_LINEAR_ATTN = {
+     "linear_attn.in_proj_qkv", "linear_attn.in_proj_z", "linear_attn.in_proj_b",
+@@ -63,8 +80,9 @@ void llama_model_qwen4exp_loop::load_arch_hparams(llama_model_loader & ml) {
+     llama_model_qwen4exp::load_arch_hparams(ml);
+ 
+     uint32_t start, end, count, max_passes, g_rank, coda_lora, hc_count;
+-    float    alpha, cd_omega;
+-    std::string cd_ref;
++    float    alpha     = 0.0f;   // the optional keys keep their read value out of the refusal
++    float    cd_omega  = 0.0f;
++    std::string cd_ref;          // empty = the key is absent
+ 
+     // the loop schema is not optional: a qwen4exp_loop file without it is a broken conversion
+     ml.get_key(LLM_KV_LOOP_START,            start);
+@@ -89,9 +107,9 @@ void llama_model_qwen4exp_loop::load_arch_hparams(llama_model_loader & ml) {
+     lora_alpha   = alpha;
+     gate_rank    = g_rank;
+ 
+-    if (hparams.n_layer_nextn == 0) {
+-        fail("the looped model needs its MTP block behind the coda");
+-    }
++    // an MTP block is optional: the shipped Flash-Next GGUF is 48 blocks with no nextn_predict_layers
++    // and its MTP head arrives as a separate file. n_layer_nextn 0 maps no rows and the slot space
++    // ends with the coda; anything above 0 stays behind the slots, as a file with one does.
+     if (start == 0 || start >= end || end > (uint32_t) n_phys) {
+         fail(format("core [%u, %u) is empty or runs past the %d blocks of the file", start, end, n_phys));
+     }
+@@ -111,24 +129,37 @@ void llama_model_qwen4exp_loop::load_arch_hparams(llama_model_loader & ml) {
+         fail(format("loop.hc_count %u disagrees with the arch's hyper-connection count %u",
+                     hc_count, hparams.dsv4_hc_mult));
+     }
+-    // v1 guard rails: the reference adapter is the cd_ref=first, cd_omega=0 variant. Anything else
+-    // would run numbers the graph does not implement, which is worse than refusing to load.
+-    if (cd_omega != 0.0f) {
+-        fail(format("cd_omega %g is not supported, the reference adapter trains 0.0", (double) cd_omega));
++    // The LoopCD knobs are the artifact's setting, not this build's choice: the v3 sidecar trains
++    // cd_ref "prev", so refusing anything but "first" would refuse the shipped file. The loader checks
++    // the domain and hands the value to the model (hparams, where the graph and the CD arm read it);
++    // the math and its inertness tests are the LoopCD patches', and SPEC 9 needs the arm with omega on.
++    if (cd_omega < 0.0f || cd_omega > 1.0f) {
++        fail(format("loop.cd_omega %g is outside 0..1", (double) cd_omega));
+     }
+-    if (!cd_ref.empty() && cd_ref != "first") {
+-        fail(format("cd_ref '%s' is not supported, only 'first'", cd_ref.c_str()));
++    int cd_ref_mode;
++    if (cd_ref.empty() || cd_ref == "first") {
++        cd_ref_mode = llama_hparams::LLM_LOOP_CD_REF_FIRST;   // an absent key is the reference adapter's value
++    } else if (cd_ref == "prev") {
++        cd_ref_mode = llama_hparams::LLM_LOOP_CD_REF_PREV;
++    } else if (cd_ref == "absent") {
++        cd_ref_mode = llama_hparams::LLM_LOOP_CD_REF_ABSENT;
++    } else {
++        fail(format("loop.cd_ref '%s' is not one of first, prev, absent", cd_ref.c_str()));
+     }
++    hparams.loop_cd_omega = cd_omega;
++    hparams.loop_cd_ref   = cd_ref_mode;
+ 
+-    // the pass count is a per-context setting, but the slot space is fixed at load: reserve for the
+-    // file's loop.count, or for more with LLAMA_QWEN4EXP_LOOP_PASSES, never past loop.max_passes
+-    n_passes     = count;
+-    n_passes_max = max_passes;
++    n_passes       = max_passes;   // the reserve: at the artifact's maximum unless the env says less
++    n_passes_max   = max_passes;   // the ceiling of the env, of the context and of the gates
++    n_passes_file  = count;        // the file's own pass count, for the looped graph
+     if (const char * env = getenv("LLAMA_QWEN4EXP_LOOP_PASSES")) {
+         const int want = atoi(env);
+         if (want < 1 || (uint32_t) want > max_passes) {
+             fail(format("LLAMA_QWEN4EXP_LOOP_PASSES=%d is outside 1..%u", want, max_passes));
+         }
++        if ((uint32_t) want < count) {
++            fail(format("a reserve of %d passes cannot run loop.count %u of this file", want, count));
++        }
+         n_passes = (uint32_t) want;
+     }
+ 
+@@ -139,8 +170,10 @@ void llama_model_qwen4exp_loop::load_arch_hparams(llama_model_loader & ml) {
+         fail(format("%d cache slots for %u passes exceed the maximum of %d layers", n_slot, n_passes, LLAMA_MAX_LAYERS));
+     }
+ 
+-    LLAMA_LOG_INFO("%s: %d blocks, core [%u, %u), %u passes reserved of at most %u, %d cache slots\n",
+-            __func__, n_phys, start, end, n_passes, n_passes_max, n_slot);
++    LLAMA_LOG_INFO("%s: %d blocks + %d MTP, core [%u, %u), %u passes reserved (the file runs %u of at "
++                   "most %u), %d cache slots\n",
++            __func__, n_phys, (int) hparams.n_layer_nextn, start, end, n_passes, n_passes_file,
++            n_passes_max, n_slot);
+ 
+     // the per-layer rows are filled at the end of load_arch_tensors, where the file's own numbering
+     // is still in use for the trunk and the MTP block
+@@ -508,10 +541,29 @@ void llama_model_qwen4exp_loop::post_arch_tensors(llama_model_loader & ml) {
+ 
+ std::unique_ptr<llm_graph_context> llama_model_qwen4exp_loop::build_arch_graph(const llm_graph_params & params) const {
+     const uint32_t passes = params.cparams.loop_passes ? params.cparams.loop_passes : 1;
++
+     if (passes > 1) {
+-        throw std::runtime_error(format(
+-            "%s: qwen4exp_loop runs the trunk as one pass per token in this build; the looped graph "
+-            "is not implemented, so %u passes cannot run", __func__, passes));
++        // unreachable from the API: llama_set_loop_passes refuses a count above
++        // loop_passes_supported() before a graph is ever asked for, and cparams.loop_passes is not a
++        // llama_context_params field. It stays as the seam the looped graph package fills in, and an
++        // assertion rather than a silent trunk of aliased slots if that gate is ever broken.
++        GGML_ABORT("%s: qwen4exp_loop runs the trunk as one pass per token in this build; the looped "
++                   "graph is not implemented, so %u passes cannot run (reserve is %u of at most %u)",
++                   __func__, passes, n_passes, n_passes_max);
++    }
++
++    if (params.gtype == LLM_GRAPH_TYPE_DECODER_MTP) {
++        // the MTP head lives behind the slot space, at layers[n_layer()] of the model's numbering, and
++        // graph_mtp reads it by that index. The trunk-only override below would point it at a slot.
++        return llama_model_qwen4exp::build_arch_graph(params);
+     }
+-    return llama_model_qwen4exp::build_arch_graph(params);
++
++    // one pass is the file's trunk and nothing else: the graph gets the layer list of the unlooped
++    // model, which is what makes it the stock qwen4exp graph to the bit. llm_graph_params carries a
++    // copy of the hparams, so the reserved slot space - which the memory and the per-layer rows use
++    // - stays in the model and the trunk walk never sees it.
++    llm_graph_params p = params;
++    p.hparams.n_layer_all = (uint32_t) n_phys + model->hparams.n_layer_nextn;
++
++    return llama_model_qwen4exp::build_arch_graph(p);
+ }
+\ No newline at end of file
+diff --git a/tests/test-qwen4exp-loop.cpp b/tests/test-qwen4exp-loop.cpp
+index 424908af..15bd3024 100644
+--- a/tests/test-qwen4exp-loop.cpp
++++ b/tests/test-qwen4exp-loop.cpp
+@@ -1,13 +1,16 @@
+ // Tests for the looped Flash-Next port (qwen4exp_loop): the T=1 stock path, the per-pass
+ // cache slots and the v3 loader contract. CPU only, synthetic fixture, no download.
+ //
+-// Fixture: tools/qwen4-loop-fixture.py writes a dense qwen4exp model with one MTP block and the
+-// qwen4exp_loop variant of the same weights. See that file for the schema.
++// Fixture: tools/qwen4-loop-fixture.py writes a dense qwen4exp model and the qwen4exp_loop variant
++// of the same weights, with and without an MTP block. See that file for the schema.
+ //
+-// R1  T=1 is stock qwen4exp, to the bit.
+-// R4  the cache-slot space per pass count, the slot -> physical layer map, shared weight bytes
+-//     and per-slot state.
+-// R6  the loader's key and shape contract, and its refusals.
++// R1  T=1 is stock qwen4exp, to the bit - also when the slot space is reserved for more.
++// R2  a file with no MTP block loads, and is stock at T=1 as well (the shipped Flash-Next GGUF is
++//     48 blocks with no nextn_predict_layers; its MTP head is a separate artifact).
++// R4  the cache-slot space, the slot -> physical layer map, shared weight bytes, and the reserve:
++//     slots for loop.max_passes unless LLAMA_QWEN4EXP_LOOP_PASSES says less, loop.count reaches the
++//     caller as the file's default, and a context refuses a count it cannot run with a reason.
++// R6  the loader's key and shape contract, the LoopCD knobs, and its refusals.
+ 
+ #include "llama.h"
+ #include "ggml.h"
+@@ -27,6 +30,23 @@ static int n_failed = 0;
+ #define CHECK(cond, ...) do { if (!(cond)) { printf("FAIL %s:%d: ", __FILE__, __LINE__); \
+     printf(__VA_ARGS__); printf("\n"); ++n_failed; } } while (0)
+ 
++// the reason a refusal gave, so a test can tell "beyond the reserve" from "no graph for that count"
++// instead of accepting any false return. LLAMA_TEST_LOG=1 shows the errors as they arrive.
++static std::string g_log;
++
++static void test_log(ggml_log_level level, const char * text, void *) {
++    if (level == GGML_LOG_LEVEL_ERROR) {
++        g_log += text;
++        if (getenv("LLAMA_TEST_LOG")) {
++            fprintf(stderr, "%s", text);
++        }
++    }
++}
++
++static bool refused(const char * why) {
++    return g_log.find(why) != std::string::npos;
++}
++
+ static std::string model_path(const char * name) {
+     static const std::string dir = (std::filesystem::temp_directory_path() / "qwen4exp-loop-fixture").string();
+     std::filesystem::create_directories(dir);
+@@ -36,24 +56,28 @@ static std::string model_path(const char * name) {
+ // write the fixture pair (and the mutated variants the refusal tests need)
+ static bool make_fixtures() {
+     const std::string py = QWEN4_LOOP_FIXTURE;
+-    struct Var { const char * tag; const char * mutate; };
++    struct Var { const char * tag; const char * mutate; const char * extra; };
+     const Var vars[] = {
+-        { "loop",      "none"          },
+-        { "nokeys",    "skip-loop-keys" },
+-        { "notensor",  "skip-loop-tensors" },
+-        { "badcount",  "bad-count"     },
+-        { "badstart",  "bad-start"     },
+-        { "badcoda",   "bad-coda"      },
+-        { "badrank",   "bad-rank"      },
+-        { "badalpha",  "bad-alpha"     },
+-        { "badhc",     "bad-hc-count"  },
+-        { "overlap",   "overlap-mtp"   },
+-        { "dflash",    "dflash"        },
++        { "loop",      "none",            ""           },
++        { "nomtp",     "none",            "--no-mtp"   },
++        { "cdprev",    "cd-prev",         ""           },
++        { "nokeys",    "skip-loop-keys",  ""           },
++        { "notensor",  "skip-loop-tensors", ""         },
++        { "badcount",  "bad-count",       ""           },
++        { "badstart",  "bad-start",       ""           },
++        { "badcoda",   "bad-coda",        ""           },
++        { "badrank",   "bad-rank",        ""           },
++        { "badalpha",  "bad-alpha",       ""           },
++        { "badhc",     "bad-hc-count",    ""           },
++        { "badcd",     "bad-cd",          ""           },
++        { "badcdref",  "bad-cd-ref",      ""           },
++        { "overlap",   "overlap-mtp",     ""           },
++        { "dflash",    "dflash",          ""           },
+     };
+     for (const auto & v : vars) {
+         const std::string out = model_path(v.tag);
+         const std::string cmd = "python3 '" + py + "' --out '" + out + ".gguf' --mutate " + v.mutate +
+-                                " > /dev/null";
++                                (v.extra[0] ? std::string(" ") + v.extra : std::string()) + " > /dev/null";
+         if (std::system(cmd.c_str()) != 0) {
+             printf("SKIP: the fixture generator did not run (%s)\n", cmd.c_str());
+             return false;
+@@ -62,20 +86,22 @@ static bool make_fixtures() {
+     return true;
+ }
+ 
+-// n_passes, like the Dory loop count, is a per-context setting. The fixture's own default is 2;
+-// LLAMA_QWEN4EXP_LOOP_PASSES loads the slot space for another count so the tests can walk 1..8.
++// the slot space is reserved at load; LLAMA_QWEN4EXP_LOOP_PASSES is how a test asks for another
++// reserve than the artifact's maximum
+ struct loaded {
+     llama_model * model = nullptr;
+ 
+-    loaded(const std::string & path, int n_passes = -1) {
+-        if (n_passes > 0) {
+-            std::string v = std::to_string(n_passes);
++    loaded(const std::string & path, int reserve = -1, bool with_mtp = false) {
++        if (reserve > 0) {
++            const std::string v = std::to_string(reserve);
+             setenv("LLAMA_QWEN4EXP_LOOP_PASSES", v.c_str(), 1);
+         } else {
+             unsetenv("LLAMA_QWEN4EXP_LOOP_PASSES");
+         }
+         llama_model_params mp = llama_model_default_params();
+         mp.n_gpu_layers = 0;
++        mp.load_mtp     = with_mtp;   // the MTP head is not loaded unless the caller asks
++        g_log.clear();
+         model = llama_model_load_from_file(path.c_str(), mp);
+     }
+ 
+@@ -126,47 +152,49 @@ static std::vector<llama_token> tokenize(llama_model * model, const std::string
+     return out;
+ }
+ 
+-// the fixture's blocks: 3 prelude + 3 core + 2 coda + 1 MTP, hc = 4 streams
++// the fixture's blocks: 3 prelude + 3 core + 2 coda (+ 1 MTP unless --no-mtp), hc = 4 streams
+ static const int n_phys   = 8;   // blocks in the loop file, without the MTP block
+ static const int core_start = 3;
+ static const int core_end   = 6;
+ static const int n_core     = 3;
+-static const int max_passes = 8;
+-static const int file_count = 2;   // the fixture's loop.count: what a default load reserves
++static const int max_passes = 8;   // the artifact's ceiling and, by default, the reserve
++static const int file_count = 2;   // the fixture's loop.count: the pass count it was trained at
+ 
+-static void test_r1_stock_identity() {
+-    printf("R1: T=1 is the stock qwen4exp path\n");
++// the slot map of a reserve of R passes: the file's blocks, then R-1 copies of the core
++static int slot_phys(int il) {
++    return il < n_phys ? il : core_start + (il - n_phys) % n_core;
++}
+ 
+-    loaded base(model_path("loop") + ".base.gguf");
+-    loaded loop(model_path("loop") + ".gguf", 1);
++// T=1 of a looped file is the unlooped model: same weights, same blocks, same numbers. Checked both
++// with the reserve at the file's own pass count and - the point of the reserve mechanism - at the
++// artifact's maximum, where the extra slots exist and must not enter the graph.
++static void check_stock_identity(const char * tag) {
++    loaded base(std::string(model_path(tag)) + ".base.gguf");
++    loaded loop(model_path(tag) + ".gguf");
+     if (!base || !loop) {
+-        CHECK(false, "R1: loading the base (%d) or the T=1 loop model (%d) failed", (bool) base, (bool) loop);
++        CHECK(false, "%s: loading the base (%d) or the loop model (%d) failed", tag, (bool) base, (bool) loop);
+         return;
+     }
+ 
+-    CHECK(llama_model_n_layer(base.model) == llama_model_n_layer(loop.model),
+-          "R1: layer count differs: base %d, loop %d",
+-          (int) llama_model_n_layer(base.model), (int) llama_model_n_layer(loop.model));
+     CHECK(llama_model_n_layer_nextn(base.model) == llama_model_n_layer_nextn(loop.model),
+-          "R1: MTP layer count differs");
+-    CHECK(llama_model_loop_layer_phys(loop.model, 0) == 0, "R1: at T=1 slot 0 must be physical layer 0");
++          "%s: the MTP block count differs", tag);
++    CHECK(llama_model_loop_layer_phys(loop.model, 0) == 0, "%s: slot 0 must be physical layer 0", tag);
+ 
+     ctxed cb(base.model);
+     ctxed cl(loop.model);
+     if (!cb || !cl) {
+-        CHECK(false, "R1: context creation failed");
++        CHECK(false, "%s: context creation failed (base %d, loop %d)", tag, (bool) cb, (bool) cl);
+         return;
+     }
+-
+-    CHECK(llama_get_loop_passes(cl.ctx) == 1, "R1: a model loaded for one pass must report one pass, got %d",
+-          (int) llama_get_loop_passes(cl.ctx));
++    CHECK(llama_get_loop_passes(cl.ctx) == 1, "%s: a fresh context runs one pass, got %d",
++          tag, (int) llama_get_loop_passes(cl.ctx));
+ 
+     const std::vector<std::string> prompts = { "aaaa", "aaaa bbbb cccc dddd", "bbbb cccc dddd eeee ffff" };
+     for (const auto & p : prompts) {
+         const auto tokens = tokenize(base.model, p);
+         const auto a = logits(cb.ctx, base.model, tokens);
+         const auto b = logits(cl.ctx, loop.model, tokens);
+-        CHECK(a.size() == b.size() && !a.empty(), "R1: no logits for '%s'", p.c_str());
++        CHECK(a.size() == b.size() && !a.empty(), "%s: no logits for '%s'", tag, p.c_str());
+         if (a.size() != b.size() || a.empty()) {
+             continue;
+         }
+@@ -174,78 +202,158 @@ static void test_r1_stock_identity() {
+         for (size_t i = 0; i < a.size(); ++i) {
+             if (a[i] != b[i]) { ++n_diff; }
+         }
+-        CHECK(n_diff == 0, "R1: '%s' differs in %d of %zu logits", p.c_str(), n_diff, a.size());
++        CHECK(n_diff == 0, "%s: '%s' differs in %d of %zu logits", tag, p.c_str(), n_diff, a.size());
+         const auto id = std::max_element(a.begin(), a.end()) - a.begin();
+         const auto jd = std::max_element(b.begin(), b.end()) - b.begin();
+-        CHECK(id == jd, "R1: '%s' picks a different token", p.c_str());
++        CHECK(id == jd, "%s: '%s' picks a different token", tag, p.c_str());
+     }
+ }
+ 
++static void test_r1_stock_identity() {
++    printf("R1: T=1 is the stock qwen4exp path\n");
++    check_stock_identity("loop");
++}
++
++static void test_r2_no_mtp() {
++    printf("R2: a file with no MTP block\n");
++
++    loaded loop(model_path("nomtp") + ".gguf");
++    if (!loop) {
++        CHECK(false, "R2: the no-MTP file must load: %s", g_log.c_str());
++        return;
++    }
++    CHECK(llama_model_n_layer_nextn(loop.model) == 0, "R2: no nextn_predict_layers means no MTP layer, got %d",
++          (int) llama_model_n_layer_nextn(loop.model));
++    CHECK(llama_model_n_layer(loop.model) == n_phys + (max_passes - 1) * n_core,
++          "R2: the slot space of a no-MTP file is %d, got %d", n_phys + (max_passes - 1) * n_core,
++          (int) llama_model_n_layer(loop.model));
++    // the layer list ends with the last slot: no row behind it belongs to a head this file does not have
++    for (int il = 0; il < (int) llama_model_n_layer(loop.model); ++il) {
++        CHECK(llama_model_loop_layer_phys(loop.model, il) < n_phys,
++              "R2: slot %d maps to physical block %d, outside the %d blocks of the file",
++              il, llama_model_loop_layer_phys(loop.model, il), n_phys);
++    }
++    check_stock_identity("nomtp");
++}
++
+ static void test_r4_slots() {
+     printf("R4: cache slots, weight sharing and the reserve\n");
+ 
+-    for (int T = 1; T <= max_passes; ++T) {
+-        loaded loop(model_path("loop") + ".gguf", T);
++    // the default reserve is the artifact's maximum, so a served context can raise T without a reload
++    loaded dflt(model_path("loop") + ".gguf");
++    if (!dflt) {
++        CHECK(false, "R4: the default load failed: %s", g_log.c_str());
++        return;
++    }
++    CHECK(llama_model_loop_passes_max(dflt.model) == max_passes, "R4: the artifact's ceiling is %d, got %d",
++          max_passes, (int) llama_model_loop_passes_max(dflt.model));
++    CHECK(llama_model_loop_passes_reserved(dflt.model) == max_passes,
++          "R4: the default reserve is the ceiling, got %d", (int) llama_model_loop_passes_reserved(dflt.model));
++    CHECK(llama_model_loop_passes_default(dflt.model) == file_count,
++          "R4: the file's loop.count %d must reach the caller, got %d",
++          file_count, (int) llama_model_loop_passes_default(dflt.model));
++    CHECK(llama_model_n_layer(dflt.model) == n_phys + (max_passes - 1) * n_core,
++          "R4: the default slot space is %d, got %d", n_phys + (max_passes - 1) * n_core,
++          (int) llama_model_n_layer(dflt.model));
++
++    // a reserve below the file's own pass count could not run the model it describes: a refusal, and
++    // from loop.count up the slot space is the map of the reserve, whatever it is
++    {
++        loaded tight(model_path("loop") + ".gguf", file_count - 1);
++        CHECK(!tight, "R4: reserving %d passes for a file that runs %u must be refused",
++              file_count - 1, file_count);
++        CHECK(refused("cannot run loop.count"), "R4: the reserve refusal must name loop.count, said: %s",
++              g_log.c_str());
++    }
++    for (int R = file_count; R <= max_passes; ++R) {
++        loaded loop(model_path("loop") + ".gguf", R);
+         if (!loop) {
+-            CHECK(false, "R4: loading with %d passes failed", T);
++            CHECK(false, "R4: reserving %d passes failed: %s", R, g_log.c_str());
+             return;
+         }
++        CHECK(llama_model_loop_passes_reserved(loop.model) == (uint32_t) R,
++              "R4: R=%d: the reserve is %d", R, (int) llama_model_loop_passes_reserved(loop.model));
++        CHECK(llama_model_loop_passes_default(loop.model) == (uint32_t) file_count,
++              "R4: R=%d: the file's loop.count must not move with the reserve", R);
+         const int32_t n_layer = llama_model_n_layer(loop.model);
+-        CHECK(n_layer == n_phys + (T - 1) * n_core, "R4: T=%d: n_layer %d != %d",
+-              T, (int) n_layer, n_phys + (T - 1) * n_core);
+-        CHECK(llama_model_n_layer_nextn(loop.model) == 1, "R4: T=%d: the MTP block must stay", T);
++        CHECK(n_layer == n_phys + (R - 1) * n_core, "R4: R=%d: n_layer %d != %d",
++              R, (int) n_layer, n_phys + (R - 1) * n_core);
++        CHECK(llama_model_n_layer_nextn(loop.model) == 1, "R4: R=%d: the MTP block must stay", R);
+ 
+         for (int il = 0; il < n_layer; ++il) {
+             const int ip = llama_model_loop_layer_phys(loop.model, il);
+-            const int want = il < n_phys ? il : core_start + (il - n_phys) % n_core;
+-            CHECK(ip == want, "R4: T=%d: layer_phys(%d) = %d, expected %d", T, il, ip, want);
+-            // weights alias, state does not: the slot keeps its own index for the cache
+-            CHECK(il < n_phys || il != ip, "R4: T=%d: slot %d maps to itself, its state would alias", T, il);
++            CHECK(ip == slot_phys(il), "R4: R=%d: layer_phys(%d) = %d, expected %d", R, il, ip, slot_phys(il));
++            // weights alias, state does not: a slot keeps its own index for the cache
++            CHECK(il < n_phys || il != ip, "R4: R=%d: slot %d maps to itself, its state would alias", R, il);
+             CHECK(llama_model_loop_shares_weights(loop.model, il) == (il >= n_phys),
+-                  "R4: T=%d: layer %d weight sharing %d", T, il, (int) (il >= n_phys));
++                  "R4: R=%d: layer %d weight sharing %d", R, il, (int) (il >= n_phys));
+         }
+     }
+ 
+-    loaded loop(model_path("loop") + ".gguf");
+-    if (!loop) {
+-        CHECK(false, "R4: loading the default model failed");
+-        return;
+-    }
+-    CHECK(llama_model_loop_passes_max(loop.model) == max_passes, "R4: the declared reserve is %d, expected %d",
+-          (int) llama_model_loop_passes_max(loop.model), max_passes);
+-    CHECK(llama_model_n_layer(loop.model) == n_phys + n_core, "R4: the file's count=2 must give %d slots, got %d",
+-          n_phys + n_core, (int) llama_model_n_layer(loop.model));
+-
+-    // the slot space is fixed at load, so a context can only run as many passes as there are slots:
+-    // the default file reserves loop.count, LLAMA_QWEN4EXP_LOOP_PASSES reserves up to loop.max_passes
+-    ctxed c(loop.model);
++    // the ceiling of llama_set_loop_passes is the reserve, not the request: above it the count has no
++    // cache rows, so the setter refuses with the reason and leaves the context as it was
++    ctxed c(dflt.model);
+     if (!c) {
+         CHECK(false, "R4: context creation failed");
+         return;
+     }
+-    CHECK(!llama_set_loop_passes(c.ctx, max_passes),
+-          "R4: passes beyond the reserved slots must be refused");
+-    CHECK(llama_set_loop_passes(c.ctx, file_count), "R4: the reserved pass count must work");
+-    CHECK(llama_get_loop_passes(c.ctx) == file_count, "R4: the reserved pass count did not stick");
+-
+-    loaded wide(model_path("loop") + ".gguf", max_passes);
+-    if (!wide) {
+-        CHECK(false, "R4: reserving %d passes failed", max_passes);
+-        return;
++    g_log.clear();
++    CHECK(!llama_set_loop_passes(c.ctx, 0), "R4: zero passes must be refused");
++    CHECK(!llama_set_loop_passes(c.ctx, max_passes + 1), "R4: a count above the reserve must be refused");
++    CHECK(refused("outside the 1..8 this model reserved"), "R4: the refusal must name the reserve, said: %s",
++          g_log.c_str());
++    CHECK(!llama_set_loop_passes(c.ctx, 1u << 20), "R4: an absurd count must be refused");
++    CHECK(llama_set_loop_passes(c.ctx, 1), "R4: one pass must be accepted");
++    CHECK(llama_get_loop_passes(c.ctx) == 1, "R4: one pass did not stick");
++    CHECK(llama_get_loop_passes(c.ctx) == 1, "R4: refused counts must not alter the pass count");
++
++    // the looped graph is the next package: the slots are reserved, the graph still runs the trunk
++    // once per token, so a count the build cannot run is refused with that reason rather than clamped
++    // to 1 behind the caller's back. loop_passes_supported() is what the graph package widens.
++    for (int T = file_count; T <= max_passes; ++T) {
++        g_log.clear();
++        CHECK(!llama_set_loop_passes(c.ctx, (uint32_t) T), "R4: T=%d must be refused while the graph runs one pass", T);
++        CHECK(refused("cannot run yet"), "R4: T=%d: the refusal must say the graph is missing, said: %s",
++              T, g_log.c_str());
++        CHECK(llama_get_loop_passes(c.ctx) == 1, "R4: T=%d: a refused change must not alter the pass count", T);
+     }
+-    CHECK(llama_model_n_layer(wide.model) == n_phys + (max_passes - 1) * n_core,
+-          "R4: reserving %d passes gives %d layers, expected %d", max_passes,
+-          (int) llama_model_n_layer(wide.model), n_phys + (max_passes - 1) * n_core);
+-    ctxed cw(wide.model);
+-    if (!cw) {
+-        CHECK(false, "R4: context for the wide reserve failed");
+-        return;
++    // the MTP block sits behind the slot space and an MTP graph reads it there; the trunk graph of a
++    // single pass hides the slots, which must not move the head's row out of reach. The head itself
++    // only exists when the caller asks for it (llama_model_params.load_mtp), as for any qwen4exp.
++    {
++        llama_context_params cp = llama_context_default_params();
++        cp.n_ctx     = 256;
++        cp.n_batch   = 64;
++        cp.n_ubatch  = 64;
++        cp.n_seq_max = 1;
++        cp.ctx_type  = LLAMA_CONTEXT_TYPE_MTP;
++        g_log.clear();
++        loaded mtp_model(model_path("loop") + ".gguf", -1, /* with_mtp = */ true);
++        if (!mtp_model) {
++            CHECK(false, "R4: loading the looped file with its MTP head failed: %s", g_log.c_str());
++        }
++        llama_context * cm = mtp_model ? llama_init_from_model(mtp_model.model, cp) : nullptr;
++        CHECK(cm != nullptr, "R4: an MTP context on a looped file with its head loaded must be created: %s",
++              g_log.c_str());
++        if (cm) {
++            // creating it is the check: an MTP graph is built at context creation and reads the head
++            // at layers[n_layer()] of the slot numbering. Running one wants the drafter's batch with
++            // hidden states (llm_graph_input_embd_h), which is the spec-decode path, not this patch.
++            llama_free(cm);
++        }
++    }
++
++    // an unlooped model has no pass count at all
++    {
++        loaded base(std::string(model_path("loop")) + ".base.gguf");
++        ctxed cbs(base.model);
++        if (!base || !cbs) {
++            CHECK(false, "R4: the base model or its context failed");
++        } else {
++            CHECK(llama_get_loop_passes(cbs.ctx) == 0, "R4: an unlooped context reports 0 passes");
++            CHECK(!llama_set_loop_passes(cbs.ctx, 1), "R4: setting passes on an unlooped model must be refused");
++        }
+     }
+-    CHECK(llama_set_loop_passes(cw.ctx, max_passes), "R4: raising the pass count to the reserve must work");
+-    CHECK(llama_get_loop_passes(cw.ctx) == max_passes, "R4: the pass count did not stick");
+-    CHECK(!llama_set_loop_passes(cw.ctx, max_passes + 1), "R4: a pass count above the reserve must be refused");
+-    CHECK(!llama_set_loop_passes(cw.ctx, 0), "R4: zero passes must be refused");
+-    CHECK(llama_get_loop_passes(cw.ctx) == max_passes, "R4: a refused change must not alter the pass count");
+ }
+ 
+ static void test_r6_loader() {
+@@ -253,11 +361,37 @@ static void test_r6_loader() {
+ 
+     {
+         loaded loop(model_path("loop") + ".gguf");
+-        CHECK((bool) loop, "R6: the loop model must load");
++        CHECK((bool) loop, "R6: the loop model must load: %s", g_log.c_str());
++        // an artifact of the reference adapter: cd_omega 0, cd_ref absent from the file or "first"
++        CHECK(llama_model_loop_cd_omega(loop.model) == 0.0f, "R6: cd_omega must reach the model, got %g",
++              (double) llama_model_loop_cd_omega(loop.model));
++        CHECK(llama_model_loop_cd_ref(loop.model) == 0, "R6: cd_ref 'first' must be 0, got %d",
++              (int) llama_model_loop_cd_ref(loop.model));
++    }
++    {
++        // the v3 artifact's own setting: cd_ref "prev" with a nonzero omega loads, and the values are
++        // where the graph and the CD arm can read them. The math and its inertness are the LoopCD patches'.
++        loaded m(model_path("cdprev") + ".gguf");
++        CHECK((bool) m, "R6: cd_ref=prev with cd_omega=0.15 must load, refused: %s", g_log.c_str());
++        if (m) {
++            CHECK(llama_model_loop_cd_ref(m.model) == 1, "R6: cd_ref 'prev' must reach the model as 1, got %d",
++                  (int) llama_model_loop_cd_ref(m.model));
++            CHECK(llama_model_loop_cd_omega(m.model) == 0.15f, "R6: cd_omega must reach the model, got %g",
++                  (double) llama_model_loop_cd_omega(m.model));
++        }
++    }
++    {
++        loaded base(model_path("loop") + ".base.gguf");
++        if (base) {
++            CHECK(llama_model_loop_passes_max(base.model) == 0, "R6: an unlooped model has no pass ceiling");
++            CHECK(llama_model_loop_cd_ref(base.model) == 0 && llama_model_loop_cd_omega(base.model) == 0.0f,
++                  "R6: an unlooped model has no LoopCD knobs");
++        }
+     }
+     {
+         loaded m(model_path("nokeys") + ".gguf");
+         CHECK(!m, "R6: loop metadata must be required");
++        CHECK(refused("key not found"), "R6: the refusal must say a key is missing, said: %s", g_log.c_str());
+     }
+     {
+         loaded m(model_path("notensor") + ".gguf");
+@@ -267,21 +401,33 @@ static void test_r6_loader() {
+         loaded m(model_path(tag) + ".gguf");
+         CHECK(!m, "R6: inconsistent metadata (%s) must be refused", tag);
+     }
++    {
++        loaded m(model_path("badcd") + ".gguf");
++        CHECK(!m, "R6: cd_omega outside 0..1 must be refused");
++        CHECK(refused("loop.cd_omega"), "R6: the omega refusal must name the key, said: %s", g_log.c_str());
++    }
++    {
++        loaded m(model_path("badcdref") + ".gguf");
++        CHECK(!m, "R6: a cd_ref outside first/prev/absent must be refused");
++        CHECK(refused("loop.cd_ref"), "R6: the cd_ref refusal must name the key, said: %s", g_log.c_str());
++    }
+     {
+         // the v3 file's dflash_bridges tensors are dropped: an unknown loop tensor is skipped
+         loaded m(model_path("dflash") + ".gguf");
+-        CHECK((bool) m, "R6: unknown loop.dflash tensors must be skipped, not refused");
++        CHECK((bool) m, "R6: unknown loop.dflash tensors must be skipped, not refused: %s", g_log.c_str());
+     }
+ }
+ 
+ int main(void) {
+     ggml_time_init();
++    llama_log_set(test_log, nullptr);
+ 
+     if (!make_fixtures()) {
+         return 0;
+     }
+ 
+     test_r1_stock_identity();
++    test_r2_no_mtp();
+     test_r4_slots();
+     test_r6_loader();
+ 
+diff --git a/tools/qwen4-loop-fixture.py b/tools/qwen4-loop-fixture.py
+index 72b7348b..51ed7794 100644
+--- a/tools/qwen4-loop-fixture.py
++++ b/tools/qwen4-loop-fixture.py
+@@ -211,18 +211,20 @@ def write_loop(out: Path, args, dense) -> dict:
+     CFG = dense.CFG
+     H, hc = CFG["hidden_size"], CFG["hc_count"]
+     P = hc * H
++    mtp = args.mtp
+     base = out.with_suffix(".base.gguf")
+-    hf = dense.hf_tensors(args.seed, False, True)
++    hf = dense.hf_tensors(args.seed, False, mtp)
+     tensors = dense.convert_like(hf)
+-    dense.write_gguf(base, tensors, False, True)
++    dense.write_gguf(base, tensors, False, mtp)
+ 
+     core_start, core_end = args.core_start, args.core_start + args.n_core
+     coda_start = core_end
+     n_phys = core_end + args.n_coda          # blocks in the file, without the MTP block
+ 
+     w = gguf.GGUFWriter(out, "qwen4exp_loop")
+-    # block_count counts the MTP block as the dense fixture does; n_layer() is the trunk alone
+-    write_gguf_meta(w, dense, args, "qwen4exp_loop", n_phys + 1)
++    # block_count counts the MTP block as the dense fixture does; n_layer() is the trunk alone. With
++    # --no-mtp the file is n_phys blocks and nothing else, as the shipped Flash-Next GGUF is.
++    write_gguf_meta(w, dense, args, "qwen4exp_loop", n_phys + (1 if mtp else 0), mtp=mtp)
+ 
+     # the trunk the base file holds and the physical blocks of the loop file are the same blocks;
+     # the MTP block moves out of the way when the coda needs room behind the core
+@@ -274,6 +276,17 @@ def write_loop(out: Path, args, dense) -> dict:
+                 v = args.hc_count + 1
+             if args.mutate == "overlap-mtp" and k == "loop.coda_lora_layers":
+                 v = args.n_coda + 1
++            if args.mutate == "cd-prev":
++                if k == "loop.cd_ref":
++                    v = "prev"
++                if k == "loop.cd_omega":
++                    v = 0.15
++            if args.mutate == "bad-cd" and k == "loop.cd_omega":
++                v = 1.5
++            if args.mutate == "bad-cd-ref" and k == "loop.cd_ref":
++                v = "previous"
++            if args.mutate == "count-above-reserve" and k == "loop.count":
++                v = args.max_passes + 1
+             w.add_key_value("qwen4exp_loop." + k, v, vt)
+ 
+     if args.mutate != "skip-loop-tensors":
+@@ -357,10 +370,13 @@ def main() -> int:
+     ap.add_argument("--hc-count", type=int, default=4, help="loop.hc_count, must equal the arch's hc count")
+     ap.add_argument("--cd-omega", type=float, default=0.0)
+     ap.add_argument("--cd-ref", default="first")
++    ap.add_argument("--mtp", action=argparse.BooleanOptionalAction, default=True,
++                    help="write the MTP block behind the coda (default); --no-mtp is the shipped "
++                         "Flash-Next GGUF: n_phys blocks, no nextn_predict_layers key")
+     ap.add_argument("--mutate", default="none",
+                     choices=["none", "skip-loop-keys", "skip-loop-tensors", "bad-count", "bad-start",
+                              "bad-coda", "bad-rank", "bad-alpha", "bad-hc-count", "bad-gates",
+-                             "bad-entry", "overlap-mtp", "dflash"])
++                             "bad-entry", "overlap-mtp", "dflash", "cd-prev", "bad-cd", "bad-cd-ref"])
+     args = ap.parse_args()
+     if args.n_base + args.n_core != 6:
+         sys.exit("the dense fixture's trunk is 6 blocks: keep n_base + n_core == 6")
+
+Co-Authored-By: meseeks (private DeepSeek-V4.1-Flash quant) <noreply@example.invalid>

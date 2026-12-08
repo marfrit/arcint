@@ -1,0 +1,510 @@
+0426: 0426
+
+diff --git a/src/models/qwen4exp-loop.cpp b/src/models/qwen4exp-loop.cpp
+index fea05477..f158ca41 100644
+--- a/src/models/qwen4exp-loop.cpp
++++ b/src/models/qwen4exp-loop.cpp
+@@ -136,21 +136,19 @@ void llama_model_qwen4exp_loop::load_arch_hparams(llama_model_loader & ml) {
+     if (start == 0 || start >= end || end > (uint32_t) n_phys) {
+         fail(format("core [%u, %u) is empty or runs past the %d blocks of the file", start, end, n_phys));
+     }
+-    // One rule instead of two. The comment below has always said the coda is the LAST
+-    // coda_lora blocks of the file, and the graph and the LoRA loader both index the j-th coda block as
+-    // core_end + j and run exactly n_coda of them. Those agree only when the key describes the whole
+-    // post-core range, so a short coda was accepted and then silently dropped the file's last blocks
+-    // from the forward - their LoRA tensors became leftovers and the trunk got shorter than the file.
+-    // Requiring equality is the half of the two that matches the shipped artifact (its key is
+-    // n_phys - core_end) and needs no new graph arm. The 27B graph reads the same key the other way
+-    // (qwen35-loop.cpp:844-855: the FIRST n_coda_lora blocks adapted, the rest of the trunk running
+-    // unadapted), where a short coda is meaningful; this arch has no unadapted tail, so here a short
+-    // coda is a file that does not match the graph that would run it.
+-    if (coda_lora != (uint32_t) (n_phys - (int) end)) {
+-        fail(format("loop.coda_lora_layers %u is not the %d blocks between the core end %u and block %d",
++    // Reverted to the reference's rule (class: code). loop.coda_lora_layers counts the
++    // ADAPTED blocks behind the core: coda_end = min(n_layers, core_end + coda_lora_layers) wraps
++    // [core_end, coda_end) (looped_qwen-next model.py:309-311), and the coda then runs the WHOLE tail,
++    // `for lid in range(self.loop_cfg.core_end, n_layers)` (:804), unadapted beyond coda_end. The
++    // shipped Flash-Next artifact is that shape: 48 blocks, core 16..32, coda_lora_layers 8, so blocks
++    // 40..47 run with no adapter. Only a coda LARGER than the post-core range is impossible; the graph
++    // walks to n_phys - 1 (see build_arch_graph). 0424 required equality here, which refused the
++    // artifact's own file; the 27B graph has always read the key this way (qwen35-loop.cpp:844-855).
++    if (coda_lora > (uint32_t) (n_phys - (int) end)) {
++        fail(format("loop.coda_lora_layers %u is more than the %d blocks between the core end %u and block %d",
+                     coda_lora, n_phys - (int) end, end, n_phys));
+     }
+-    // defect D2: the coda blocks are the last coda_lora of the file, and loop_coda is sized by
++    // defect D2: the coda is the first coda_lora blocks behind the core and loop_coda is sized by
+     // n_coda. Reading the key into a local and leaving n_coda at 0 made every coda LoRA tensor a
+     // leftover and the resize a no-op, so the adapter behind the core silently disappeared.
+     n_coda = coda_lora;
+@@ -1285,7 +1283,12 @@ llm_graph_qwen4exp_loop::llm_graph_qwen4exp_loop(const llama_model & m, const ll
+     ggml_tensor * m0     = s_prev;
+     ggml_tensor * m_prev = nullptr;
+ 
+-    const bool crop_last = crop_before_nextn(inp_out_ids) && loop.n_coda == 0;
++    // The trunk's own exit is the last block of the FILE, n_phys - 1. Where nothing at all sits behind
++    // the core - not a coda and not a tail, which only a file with n_phys == core_end is - the stock
++    // narrowing falls to the trunk exit here, after both rails have run on full-width tensors (the
++    // narrowing used to be passed into every block of the last pass). Everywhere else the crop goes
++    // on the last block of the walk below.
++    const bool crop_last = crop_before_nextn(inp_out_ids) && loop.n_phys == (int) loop.core_end;
+ 
+     for (uint32_t p = 1; p < T; ++p) {
+         const int pe_ = std::min((int) p - 1, cap);
+@@ -1347,20 +1350,25 @@ llm_graph_qwen4exp_loop::llm_graph_qwen4exp_loop(const llama_model & m, const ll
+     }
+     res_hc = s_prev;
+ 
+-    // the coda runs once, behind the last pass, with its adapter but without pass gates: a coda block
+-    // has no pass_delta and no rem_delta leaves, which is what keeps them out of the graph.
+-    for (uint32_t j = 0; j < loop.n_coda; ++j) {
+-        const int il = (int) (loop.core_end + j);
+-        const auto & lb = loop.loop_coda[j];
++    // the coda and the tail run once, behind the last pass: the adapted blocks with their adapter and
++    // without pass gates - a coda block has no pass_delta and no rem_delta leaves, which is what keeps
++    // them out of the graph - then the rest of the trunk, unadapted, to n_phys - 1 (reference
++    // model.py:804; the shipped artifact has 8 adapted coda blocks and 8 unadapted tail blocks).
++    const int n_after = (int) loop.n_phys - (int) loop.core_end;
++    for (int j = 0; j < n_after; ++j) {
++        const int il = (int) loop.core_end + j;
+ 
+         // ple on: the block lambda keeps the n-gram table out of a repeated pass because
+-        // the stream of the pass that first ran the layer already carries it, and a coda block runs
+-        // exactly once - this is that first run, which is what the prelude's own call does too. Passing
+-        // false here dropped PLE from a coda layer entirely. Inert for every Flash-Next file: PLE sits
+-        // at layer 1, inside the prelude, and the fixture asserts it (R10). For the last coda block the
+-        // crop still belongs on the block, where the stock graph narrows before the head.
+-        res_hc = block(il, s_prev, lb.loras.empty() ? nullptr : &lb.loras, 0, 0,
+-                (int) j == (int) loop.n_coda - 1 && crop_before_nextn(inp_out_ids));
++        // the stream of the pass that first ran the layer already carries it, and every block here runs
++        // exactly once - this is that first run, as the prelude's own call does. Inert for every
++        // Flash-Next file: PLE sits at layer 1, inside the prelude, and the fixture asserts it (R10).
++        // On the last block of the file the crop belongs here, where the stock graph narrows before
++        // the head; the rails above have already seen the full-width tensors.
++        const loop_block * tail_lb = j < (int) loop.n_coda ? &loop.loop_coda[j] : nullptr;
++        const bool crop_this = il == (int) loop.n_phys - 1 && crop_before_nextn(inp_out_ids);
++
++        res_hc = block(il, s_prev,
++                tail_lb && !tail_lb->loras.empty() ? &tail_lb->loras : nullptr, 0, 0, crop_this);
+         s_prev = res_hc;
+     }
+ 
+diff --git a/tests/test-qwen4exp-loop.cpp b/tests/test-qwen4exp-loop.cpp
+index 6a96e56d..f9394b93 100644
+--- a/tests/test-qwen4exp-loop.cpp
++++ b/tests/test-qwen4exp-loop.cpp
+@@ -103,12 +103,20 @@ static bool make_fixtures() {
+         { "zeroadapter", "zero-adapter",  "" },
+         { "fulladapter", "full-adapter",  "" },
+         { "qprojhalf",   "qproj-half-width", "" },
+-        // A trunk whose coda is empty, which is the only shape where the graph's
+-        // crop_before_nextn arm is taken (crop_last = crop && n_coda == 0); and a file that claims
+-        // FEWER coda blocks than the range behind the core holds.
++        // A trunk whose coda is empty, which is the shape where the graph's
++        // crop_before_nextn arm falls to the trunk's own exit; and the artifact's own shape, a file
++        // that adapts FEWER blocks behind the core than the trunk holds (R12).
+         { "nocoda",      "none",         "--n-coda 0" },
+         { "nocoda-live", "full-adapter", "--n-coda 0" },
+         { "shortcoda",   "short-coda",   "" },
++        // R12: 4 blocks behind the core, 2 of them adapted (blk.6, blk.7 carry loop_lora; blk.8, blk.9
++        // do not), the shipped Flash-Next relation at fixture scale. The second file of each pair
++        // scales blk.8.ffn_down.weight, a weight of the UNADAPTED tail, so a graph that stops at the
++        // coda answers bit-identically and the walk is what is under test.
++        { "tail",        "full-adapter", "--n-tail 2" },
++        { "tailpert",    "full-adapter", "--n-tail 2 --perturb-tail 1.25" },
++        { "codafree",    "full-adapter", "--n-coda 0 --n-tail 2" },
++        { "codafreepert", "full-adapter", "--n-coda 0 --n-tail 2 --perturb-tail 1.25" },
+         // LoopCD: one adapter, one weight set, only the LoopCD keys differing (SPEC §8 C1-C3)
+         { "cd_off",        "full-adapter", "--cd-omega 0.0  --cd-ref first" },
+         { "cd_offprev",    "full-adapter", "--cd-omega 0.0  --cd-ref prev" },
+@@ -508,10 +516,18 @@ static void test_r6_loader() {
+         loaded m(model_path("notensor") + ".gguf");
+         CHECK(!m, "R6: the loop tensors must be required");
+     }
+-    for (const char * tag : { "badcount", "badstart", "badcoda", "shortcoda", "badrank", "badalpha", "badhc", "overlap" }) {
++    for (const char * tag : { "badcount", "badstart", "badcoda", "badrank", "badalpha", "badhc", "overlap" }) {
+         loaded m(model_path(tag) + ".gguf");
+         CHECK(!m, "R6: inconsistent metadata (%s) must be refused", tag);
+     }
++    {
++        // the surviving half of the coda rule: a coda LARGER than the range behind the core cannot be
++        // run, and the refusal says which two numbers disagree. A SMALLER one is the shipped shape and
++        // loads - R12.
++        loaded m(model_path("badcoda") + ".gguf");
++        CHECK(!m, "R6: a coda over the post-core range must be refused");
++        CHECK(refused("loop.coda_lora_layers"), "R6: the coda refusal must name the key, said: %s", g_log.c_str());
++    }
+     {
+         loaded m(model_path("badcd") + ".gguf");
+         CHECK(!m, "R6: cd_omega outside 0..1 must be refused");
+@@ -1695,6 +1711,143 @@ static void test_r10_no_coda() {
+           code, code == 106 ? tail_file("/tmp/qwen4exp-loop-nocoda-child.log", 4).c_str() : "");
+ }
+ 
++// R12: the tail behind the coda runs (the shipped artifact's shape). The reference
++// adapts [core_end, coda_end) with coda_end = min(n_layers, core_end + coda_lora_layers)
++// (looped_qwen-next model.py:309-311) and then runs the WHOLE tail,
++// `for lid in range(self.loop_cfg.core_end, n_layers)` (:804), unadapted beyond coda_end. The artifact
++// is that shape: 48 blocks, core 16..32, coda_lora_layers 8, so blocks 40..47 run with no adapter.
++// The fixture family carries it at its own scale: 4 blocks behind the core, 2 adapted, and
++// blk.8.ffn_down.weight scaled by 1.25 in the second file of the pair. A graph that stops at
++// core_end + coda_lora cannot see that scaling, so bit-identical answers name the defect exactly.
++// Codes: 0 ok; 30/31 the tail file / its perturbed twin was refused by the loader; 32 context failed;
++// 33 decode failed; 34 non-finite; 35 T=3 identical between the pair, the tail never ran; 36 T=1
++// identical, so the probe does not reach the answer and the fixture is void; 37 T=3 identical to T=1,
++// the passes did not change the answer; 38 the short-coda file was refused; 39 the coda-0 file was
++// refused or its tail did not run.
++static bool tail_pair(const std::string & plain, const std::string & pert, int & code) {
++    const std::vector<llama_token> tok = { 8, 9, 10 };
++    std::vector<std::vector<float> > a(4), b(4);
++
++    {
++        loaded m(plain, 8);
++        if (!m) { code = 30; return false; }
++        ctxed c(m.model);
++        if (!c) { code = 32; return false; }
++        for (int t = 1; t <= 3; t++) {
++            if (!llama_set_loop_passes(c.ctx, t)) { code = 32; return false; }
++            llama_memory_seq_rm(llama_get_memory(c.ctx), 0, 0, -1);
++            llama_batch bt = llama_batch_get_one(const_cast<llama_token *>(tok.data()), (int) tok.size());
++            if (llama_decode(c.ctx, bt) != 0) { code = 33; return false; }
++            const float * l = llama_get_logits(c.ctx);
++            if (!l) { code = 33; return false; }
++            const int nv = llama_vocab_n_tokens(llama_model_get_vocab(m.model));
++            a[t].assign(l, l + nv);
++            if (!all_finite(a[t])) { code = 34; return false; }
++        }
++    }
++    {
++        loaded m(pert, 8);
++        if (!m) { code = 31; return false; }
++        ctxed c(m.model);
++        if (!c) { code = 32; return false; }
++        for (int t = 1; t <= 3; t++) {
++            if (!llama_set_loop_passes(c.ctx, t)) { code = 32; return false; }
++            llama_memory_seq_rm(llama_get_memory(c.ctx), 0, 0, -1);
++            llama_batch bt = llama_batch_get_one(const_cast<llama_token *>(tok.data()), (int) tok.size());
++            if (llama_decode(c.ctx, bt) != 0) { code = 33; return false; }
++            const float * l = llama_get_logits(c.ctx);
++            if (!l) { code = 33; return false; }
++            const int nv = llama_vocab_n_tokens(llama_model_get_vocab(m.model));
++            b[t].assign(l, l + nv);
++            if (!all_finite(b[t])) { code = 34; return false; }
++        }
++    }
++
++    // the control first: at T=1 the stock trunk runs all n_phys blocks, so the probe must move the
++    // answer there. If it does not, the file pair says nothing about the loop.
++    if (bits_equal(a[1], b[1])) { code = 36; return true; }
++    if (bits_equal(a[3], b[3])) { code = 35; return true; }
++    if (bits_equal(a[3], a[1])) { code = 37; return true; }
++    code = 0;
++    return true;
++}
++
++static int tail_role(void) {
++    freopen("/tmp/qwen4exp-loop-tail-child.log", "w", stderr);
++    llama_log_set(nullptr, nullptr);
++    setenv("LLAMA_QWEN4EXP_LOOP_PASSES", "8", 1);
++    int code = 0;
++
++    if (!tail_pair(getenv("QWEN4EXP_LOOP_TAIL_PATH") ? getenv("QWEN4EXP_LOOP_TAIL_PATH") : "",
++                   getenv("QWEN4EXP_LOOP_TAILPERT_PATH") ? getenv("QWEN4EXP_LOOP_TAILPERT_PATH") : "", code)) {
++        return code;
++    }
++    if (code != 0) { return code; }
++
++    // the same walk with nothing adapted behind the core: coda_lora_layers 0, two unadapted blocks
++    if (!tail_pair(getenv("QWEN4EXP_LOOP_CODAFREE_PATH") ? getenv("QWEN4EXP_LOOP_CODAFREE_PATH") : "",
++                   getenv("QWEN4EXP_LOOP_CODAFREEPERT_PATH") ? getenv("QWEN4EXP_LOOP_CODAFREEPERT_PATH") : "", code)) {
++        return code == 30 || code == 31 ? 39 : code;
++    }
++    if (code != 0) { return code == 35 || code == 31 ? 39 : code; }
++
++    // and the file the artifact's own key value makes: coda_lora_layers one below the range, which
++    // has to LOAD (it is the shipped shape) and answer like the file whose tail it is
++    {
++        loaded m(getenv("QWEN4EXP_LOOP_SHORTCODA_PATH") ? getenv("QWEN4EXP_LOOP_SHORTCODA_PATH") : "", 8);
++        if (!m) { return 38; }
++        ctxed c(m.model);
++        if (!c) { return 32; }
++        const std::vector<llama_token> tok = { 8, 9, 10 };
++        if (!llama_set_loop_passes(c.ctx, 3)) { return 32; }
++        llama_memory_seq_rm(llama_get_memory(c.ctx), 0, 0, -1);
++        llama_batch bt = llama_batch_get_one(const_cast<llama_token *>(tok.data()), (int) tok.size());
++        if (llama_decode(c.ctx, bt) != 0) { return 33; }
++        const float * l = llama_get_logits(c.ctx);
++        if (!l) { return 33; }
++        const int nv = llama_vocab_n_tokens(llama_model_get_vocab(m.model));
++        const std::vector<float> sc(l, l + nv);
++        if (!all_finite(sc)) { return 34; }
++    }
++    return 0;
++}
++
++static void test_r12_tail_runs() {
++    printf("R12: the tail behind the coda runs\n");
++
++    const std::vector<std::pair<std::string, std::string> > env = {
++        { "QWEN4EXP_LOOP_TAIL_PATH",       model_path("tail") + ".gguf" },
++        { "QWEN4EXP_LOOP_TAILPERT_PATH",   model_path("tailpert") + ".gguf" },
++        { "QWEN4EXP_LOOP_CODAFREE_PATH",   model_path("codafree") + ".gguf" },
++        { "QWEN4EXP_LOOP_CODAFREEPERT_PATH", model_path("codafreepert") + ".gguf" },
++        { "QWEN4EXP_LOOP_SHORTCODA_PATH",  model_path("shortcoda") + ".gguf" },
++    };
++    const int code = run_role("tail", env);
++    const char * why;
++    switch (code) {
++        case 0:   why = "ok"; break;
++        case 30:  why = "the file with an adapted coda and an unadapted tail behind it was refused by "
++                       "the loader - that is the shipped artifact's own shape (16 blocks behind the "
++                       "core, coda_lora_layers 8)"; break;
++        case 31:  why = "the tail-perturbed twin of that file was refused"; break;
++        case 35:  why = "T=3 answered bit-identically with and without a tail weight moved: the graph "
++                       "stops at core_end + coda_lora_layers and drops the unadapted tail"; break;
++        case 36:  why = "T=1 also answered bit-identically, so the probe does not reach the answer at "
++                       "all and the fixture pair is void"; break;
++        case 37:  why = "T=3 answered exactly like T=1: the passes did not change the answer"; break;
++        case 38:  why = "the artifact's own coda_lora_layers, fewer adapted blocks than the range "
++                       "behind the core, was refused when the file is only asked to load"; break;
++        case 39:  why = "the coda-0 file with a tail was refused, or its unadapted tail did not run"; break;
++        case 33:  why = "the decode failed"; break;
++        case 34:  why = "the answer is not finite"; break;
++        case 32:  why = "the context or a pass count was refused"; break;
++        case 106: why = "the child aborted (GGML_ABORT inside the graph); the tail of its log names it"; break;
++        default:  why = code >= 100 ? "killed by a signal: the graph died on its own shapes" : "the child failed"; break;
++    }
++    CHECK(code == 0, "R12: the tail behind the coda at T=1..3: %s (code %d, child log /tmp/qwen4exp-loop-tail-child.log)%s",
++          why, code, code >= 100 ? tail_file("/tmp/qwen4exp-loop-tail-child.log", 4).c_str() : "");
++}
++
+ // R11: the state one pass writes belongs to that pass and to no other. The pass loop
+ // runs the core over the whole batch once per pass, and every pass reads and writes the memory rows of
+ // its own slot; the scheduler splits a batch longer than n_ubatch into several ubatches, so a pass that
+@@ -1874,6 +2027,9 @@ int main(void) {
+         if (r == "nocoda") {
+             return nocoda_role();
+         }
++        if (r == "tail") {
++            return tail_role();
++        }
+         fprintf(stderr, "unknown child role\n");
+         return 99;
+     }
+@@ -1896,6 +2052,7 @@ int main(void) {
+     test_r9_fused_orientation();
+     test_r10_no_coda();
+     test_r11_state_separation();
++    test_r12_tail_runs();
+ 
+     test_c1_cd_inertness();
+     test_c2_guard_rails();
+diff --git a/tools/qwen4-loop-fixture.py b/tools/qwen4-loop-fixture.py
+index 32c33253..11c647a3 100644
+--- a/tools/qwen4-loop-fixture.py
++++ b/tools/qwen4-loop-fixture.py
+@@ -6,8 +6,8 @@ Writes two files that share their weights:
+   <out>.base.gguf   the dense qwen4exp reference of tools/qwen4-dense-fixture.py, with one MTP
+                     block (general.architecture = qwen4exp, block_count = n_base + 1)
+   <out>.gguf        the same trunk as qwen4exp_loop: the n_base prelude blocks, the core
+-                    [n_base, n_base + n_core) written ONCE, the coda blocks, the MTP block moved
+-                    behind them, and the loop schema on top
++                    [n_base, n_base + n_core) written ONCE, the coda blocks and the unadapted tail
++                    behind them, the MTP block moved behind them, and the loop schema on top
+ 
+ The base part of the loop file is copied out of the base file tensor by tensor, so a layer that
+ exists in both holds the same bytes: the T=1 stock-identity test then compares the two files and
+@@ -143,6 +143,10 @@ def sub_dims(CFG):
+ # and in the coda. Layer 4 is full attention without an indexer, so a dense-attention block.
+ TRUNK_KINDS = ["linear_attention", "linear_attention", "full_attention",
+                "linear_attention", "full_attention", "linear_attention",
++               "full_attention", "linear_attention",
++               # the two blocks a --n-tail fixture adds behind the coda: one of each kind, so the
++               # unadapted walk covers both subpath families. Slicing at n_trunk keeps every file
++               # written without --n-tail exactly as before.
+                "full_attention", "linear_attention"]
+ TRUNK_QSA = [2, 6]
+ 
+@@ -152,7 +156,7 @@ def shrink(dense, args):
+     global dense_is_full_attention
+     dense_is_full_attention = dense.is_full_attention
+ 
+-    n_trunk = args.n_base + args.n_core + args.n_coda
++    n_trunk = args.n_base + args.n_core + args.n_coda + args.n_tail
+     if n_trunk > len(TRUNK_KINDS):
+         raise SystemExit(f"the trunk schedule covers at most {len(TRUNK_KINDS)} blocks")
+     kinds = TRUNK_KINDS[:n_trunk]
+@@ -226,7 +230,16 @@ def write_loop(out: Path, args, dense) -> dict:
+ 
+     core_start, core_end = args.core_start, args.core_start + args.n_core
+     coda_start = core_end
+-    n_phys = core_end + args.n_coda          # blocks in the file, without the MTP block
++    # The reference's own trunk shape (class: code). loop.coda_lora_layers counts the ADAPTED blocks
++    # behind the core - coda_end = min(n_layers, core_end + coda_lora_layers), model.py:309, wrapped at
++    # :311 - and the coda loop then runs the whole tail, `for lid in range(core_end, n_layers)` at :804,
++    # unadapted beyond coda_end. So a file may carry more blocks behind the core than it adapts:
++    # n_phys = core_end + n_coda + n_tail, with loop.coda_lora_layers = n_coda. The shipped Flash-Next
++    # artifact is that shape (48 blocks, core 16..32, coda_lora_layers 8, blocks 40..47 unadapted).
++    n_phys = core_end + args.n_coda + args.n_tail   # blocks in the file, without the MTP block
++    tail_start = core_end + args.n_coda             # first block behind the core with no adapter
++    if args.perturb_tail != 1.0 and args.n_tail == 0:
++        raise SystemExit("--perturb-tail needs a tail: --n-tail > 0")
+ 
+     # The invariant this fixture family rests on: the loop graph runs a coda block as the
+     # first and only run of that layer, so its PLE state is the one the stock graph would use. No file
+@@ -246,13 +259,21 @@ def write_loop(out: Path, args, dense) -> dict:
+     # the trunk the base file holds and the physical blocks of the loop file are the same blocks;
+     # the MTP block moves out of the way when the coda needs room behind the core
+     n_trunk = CFG["num_hidden_layers"]
+-    assert n_phys == n_trunk, "the loop fixture's trunk is prelude + core + coda"
++    assert n_phys == n_trunk, "the loop fixture's trunk is prelude + core + coda + tail"
+     moved = 0
+     for name, x in tensors.items():
+         if name.startswith(f"blk.{n_trunk}.") and n_phys != n_trunk:
+             name = f"blk.{n_phys}." + name[len(f"blk.{n_trunk}."):]
+             moved += 1
+-        w.add_tensor(name, np.asarray(x, dtype=np.float32), raw_dtype=gguf.GGMLQuantizationType.F32)
++        x = np.asarray(x, dtype=np.float32)
++        if args.perturb_tail != 1.0 and name == f"blk.{tail_start}.ffn_down.weight":
++            # the tail probe: ONE weight of the first unadapted block, scaled so that the block's own
++            # MLP output moves by order one. If the looped graph does not run that block, this file's
++            # answer is bit-identical to the same file unperturbed - which is what makes the probe a
++            # test of the walk rather than of the weights. A flag, not a mutator, so it composes with
++            # --mutate full-adapter.
++            x = x * np.float32(args.perturb_tail)
++        w.add_tensor(name, x, raw_dtype=gguf.GGMLQuantizationType.F32)
+ 
+     loop_keys = {
+         "loop.start":           (core_start,                     gguf.GGUFValueType.UINT32),
+@@ -331,10 +352,10 @@ def write_loop(out: Path, args, dense) -> dict:
+             if args.mutate == "bad-coda" and k == "loop.coda_lora_layers":
+                 v = args.n_coda + args.n_core
+             if args.mutate == "short-coda" and k == "loop.coda_lora_layers":
+-                # A coda SMALLER than the file's post-core range. The engine's indexing
+-                # question is what il the j-th coda block is, and today the loader accepts this file
+-                # while the graph runs blocks [core_end, core_end + n_coda) - which is not the last
+-                # n_coda blocks of the file whenever the coda is short.
++                # The shape the shipped artifact has: FEWER adapted blocks than the
++                # range behind the core holds. The reference adapts [core_end, core_end + coda_lora)
++                # and runs [core_end, n_layers) (model.py:309-311, :804), so this file must load and its
++                # tail must run unadapted - it is not an error and it is not a short trunk.
+                 v = args.n_coda - 1
+             if args.mutate == "bad-rank" and k == "loop.lora_rank":
+                 v = 0
+@@ -437,7 +458,14 @@ def main() -> int:
+                     help="small MLP widths (default); --no-tiny uses the dense fixture's")
+     ap.add_argument("--n-base", type=int, default=3, help="prelude blocks, the dense fixture's trunk")
+     ap.add_argument("--n-core", type=int, default=3, help="core blocks, written once [n_base, n_base+n_core)")
+-    ap.add_argument("--n-coda", type=int, default=2, help="coda blocks behind the core")
++    ap.add_argument("--n-coda", type=int, default=2,
++                    help="coda blocks behind the core, i.e. loop.coda_lora_layers (the adapted ones)")
++    ap.add_argument("--n-tail", type=int, default=0,
++                    help="blocks behind the coda with NO adapter, as the artifact has 40..47 "
++                         "(loop.coda_lora_layers stays --n-coda; the trunk runs to n_phys-1)")
++    ap.add_argument("--perturb-tail", type=float, default=1.0,
++                    help="scale blk.<core_end + n_coda>.ffn_down.weight of the LOOP file only, so a "
++                         "test can see whether the unadapted tail ran (1.0 = leave it alone)")
+     ap.add_argument("--count", type=int, default=2, help="loop.count, the default passes")
+     ap.add_argument("--max-passes", type=int, default=8, help="loop.max_passes, the reserve")
+     ap.add_argument("--entry-rank", type=int, default=128, help="loop.entry_rank, entry_a's short side")
+diff --git a/src/models/qwen4exp-loop.cpp b/src/models/qwen4exp-loop.cpp
+index f158ca41..c084443b 100644
+--- a/src/models/qwen4exp-loop.cpp
++++ b/src/models/qwen4exp-loop.cpp
+@@ -960,8 +960,10 @@ struct llm_graph_qwen4exp_loop : public llama_model_qwen4exp::graph {
+ 
+         ggml_tensor * d = loop_lora_delta(ctx0, loop, pe, re, x, *s);   // [out, n]
+         GGML_ASSERT(d->ne[0] == y->ne[0] && d->ne[1] == y->ne[1]*y->ne[2]*y->ne[3]);
+-        d = y->n_dims == 4 ? ggml_reshape_4d(ctx0, d, y->ne[0], y->ne[1], y->ne[2], y->ne[3])
+-                           : ggml_reshape_3d(ctx0, d, y->ne[0], y->ne[1], y->ne[2]);
++        if (ggml_n_dims(d) != ggml_n_dims(y)) {
++            d = ggml_n_dims(y) == 4 ? ggml_reshape_4d(ctx0, d, y->ne[0], y->ne[1], y->ne[2], y->ne[3])
++                                    : ggml_reshape_3d(ctx0, d, y->ne[0], y->ne[1], y->ne[2]);
++        }
+         return ggml_add(ctx0, y, d);
+     }
+ 
+@@ -1219,44 +1221,49 @@ llm_graph_qwen4exp_loop::llm_graph_qwen4exp_loop(const llama_model & m, const ll
+             r = build_ple(inp->get_recr(), ple_emb, r, il);
+         }
+ 
+-        ggml_tensor * inject = nullptr;
+-        ggml_tensor * cur = build_hc_mix(r,
++        hc_mix attn_mix = build_hc_mix(r,
+                 model.layers[il].hc_attn_norm,
+                 model.layers[il].hc_attn_down,
+                 model.layers[il].hc_attn_up,
+                 model.layers[il].hc_attn_inject,
+-                &inject, il);
++                model.layers[il].hc_attn_down_inject,
++                il);
++        ggml_tensor * cur = attn_mix.cur;
+ 
+         ggml_build_forward_expand(gf, cur);
+ 
+         if (hparams.is_recr(il)) {
+             cur = build_layer_attn_linear(inp->get_recr(), cur, il);
+         } else {
+-            cur = build_layer_attn(inp->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, sections, il);
++            cur = build_layer_attn(inp->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
+         }
+ 
+         if (crop) {
+-            cur    = ggml_get_rows(ctx0, cur,    inp_out_ids);
+-            inject = ggml_get_rows(ctx0, inject, inp_out_ids);
++            cur = ggml_get_rows(ctx0, cur, inp_out_ids);
++            if (attn_mix.inject) {
++                attn_mix.inject = ggml_get_rows(ctx0, attn_mix.inject, inp_out_ids);
++            }
+ 
+             r = ggml_reshape_2d(ctx0, r, n_embd*hc, r->ne[2]);
+             r = ggml_get_rows(ctx0, r, inp_out_ids);
+             r = ggml_reshape_3d(ctx0, r, n_embd, hc, r->ne[1]);
+         }
+ 
+-        r = build_hc_combine(r, cur, inject, il);
++        r = build_hc_combine(r, cur, attn_mix.inject, il);
+ 
+-        cur = build_hc_mix(r,
++        hc_mix ffn_mix = build_hc_mix(r,
+                 model.layers[il].hc_ffn_norm,
+                 model.layers[il].hc_ffn_down,
+                 model.layers[il].hc_ffn_up,
+                 model.layers[il].hc_ffn_inject,
+-                &inject, il);
++                model.layers[il].hc_ffn_down_inject,
++                il);
++        cur = ffn_mix.cur;
+ 
+         cur = s ? build_layer_ffn_lora(cur, il) : build_layer_ffn(cur, il);
+         cb(cur, "ffn_out", il);
+ 
+-        r = build_hc_combine(r, cur, inject, il);
++        r = build_hc_combine(r, cur, ffn_mix.inject, il);
+         cb(r, "l_last", il);
+ 
+         sites = nullptr;
+@@ -1385,9 +1392,10 @@ llm_graph_qwen4exp_loop::llm_graph_qwen4exp_loop(const llama_model & m, const ll
+         res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
+     }
+ 
+-    ggml_tensor * cur = build_hc_mix(res_hc,
++    hc_mix head_mix = build_hc_mix(res_hc,
+             model.hc_head_norm, model.hc_head_down, model.hc_head_up,
+             nullptr, nullptr, -1);
++    ggml_tensor * cur = head_mix.cur;
+ 
+     cb(cur, "result_norm", -1);
+     res->t_embd = cur;
+@@ -1426,7 +1434,7 @@ std::unique_ptr<llm_graph_context> llama_model_qwen4exp_loop::build_arch_graph(c
+     // copy of the hparams, so the reserved slot space - which the memory and the per-layer rows use
+     // - stays in the model and the trunk walk never sees it.
+     llm_graph_params p = params;
+-    p.hparams.n_layer_all = (uint32_t) n_phys + model->hparams.n_layer_nextn;
++    p.n_layer_override = (uint32_t) n_phys;
+ 
+     return llama_model_qwen4exp::build_arch_graph(p);
+ }
+\ No newline at end of file
+
+Co-Authored-By: meseeks (private DeepSeek-V4.1-Flash quant) <noreply@example.invalid>

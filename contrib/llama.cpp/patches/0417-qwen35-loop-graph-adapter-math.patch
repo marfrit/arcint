@@ -1,0 +1,268 @@
+0417: 0417
+
+diff --git a/src/models/qwen35-loop.cpp b/src/models/qwen35-loop.cpp
+index 26d58654..a8c31f3c 100644
+--- a/src/models/qwen35-loop.cpp
++++ b/src/models/qwen35-loop.cpp
+@@ -16,6 +16,7 @@
+ // here rather than a skip, because in this schema it can only mean a converted file of another model.
+ 
+ #include "models.h"
++#include "qwen35-loop.h"
+ 
+ int llama_model_qwen35_loop::layer_phys(int il) const {
+     return il < n_phys ? il : (int) core_start + (il - n_phys) % (int) (core_end - core_start);
+@@ -532,3 +533,156 @@ std::unique_ptr<llm_graph_context> llama_model_qwen35_loop::build_arch_graph(con
+     // here reads the loop.cd_* keys; the seam is this function's looped branch, which is absent.
+     return llama_model_qwen35::build_arch_graph(p);
+ }
++
++// ---------------------------------------------------------------------------
++// The adapter's math (SPEC-looped-27b.md §3.4). Declared in qwen35-loop.h.
++// Ported from ref/loopedqwen/looped_qwen38.py at the lines §3.4 names; evidence
++// class: code. The op order below is the reference's order, node for node, so the
++// fp32 oracle in tests/test-qwen35-loop.cpp (SPEC §11 R8) compares the same
++// arithmetic and not a rearrangement of it.
++//
++// Single stream (hc = 1): every activation is [n_embd, n_tokens], so Flash-Next's
++// stream flattening (qwen4exp-loop.cpp build_entry, :1046-1070) does not transfer;
++// what transfers is the shape of the formulas and the gate column indexing.
++// ---------------------------------------------------------------------------
++
++ggml_tensor * qwen35_loop_scalar(ggml_context * ctx, float v) {
++    ggml_tensor * t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
++    return ggml_fill(ctx, t, v);
++}
++
++static void qwen35_loop_check_table(const ggml_tensor * t, int axis, const char * name) {
++    if (!t) {
++        GGML_ABORT("qwen35_loop: gate table %s is absent", name);
++    }
++    if ((int) t->ne[0] != axis || t->ne[1] < 1 || t->type != GGML_TYPE_F32) {
++        GGML_ABORT("qwen35_loop: gate table %s is [%lld, %lld] %s, expected [%d, n] F32",
++                   name, (long long) t->ne[0], (long long) t->ne[1], ggml_type_name(t->type), axis);
++    }
++}
++
++ggml_tensor * qwen35_loop_gate_row(ggml_context * ctx, ggml_tensor * t, int axis, int col,
++                                   const char * name) {
++    qwen35_loop_check_table(t, axis, name);
++    if (col < 0 || (int64_t) col >= t->ne[1]) {
++        GGML_ABORT("qwen35_loop: gate table %s has %lld columns, pass/rem index %d is outside it "
++                   "(the reserve is loop.max_passes)", name, (long long) t->ne[1], col);
++    }
++    // GGUF order: the axis is ne[0], so a column is a contiguous row of the table
++    return ggml_view_2d(ctx, t, axis, 1, t->nb[1], (size_t) col * (size_t) t->nb[1]);
++}
++
++ggml_tensor * qwen35_loop_gate_sum(ggml_context * ctx, ggml_tensor * base,
++                                   ggml_tensor * t_pass, int col_pass,
++                                   ggml_tensor * t_rem, int col_rem,
++                                   int axis, const char * name) {
++    ggml_tensor * out;
++    if (base) {
++        if ((int) base->ne[0] != axis) {
++            GGML_ABORT("qwen35_loop: gate base vector %s is [%lld], expected [%d]", name,
++                       (long long) base->ne[0], axis);
++        }
++        out = ggml_reshape_2d(ctx, base, axis, 1);
++    } else {
++        // no base vector: the gate starts from the constant 1 on the whole axis, which is
++        // what the reference's `g = 1 + kappa_p[pe] + kappa_r[re]` is (§3.4)
++        out = ggml_fill(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, axis, 1), 1.0f);
++    }
++    // A site without the pass/rem tables (the coda, SPEC §8.1) keeps only its base.
++    if (t_pass) {
++        out = ggml_add(ctx, out, qwen35_loop_gate_row(ctx, t_pass, axis, col_pass, name));
++    }
++    if (t_rem) {
++        out = ggml_add(ctx, out, qwen35_loop_gate_row(ctx, t_rem, axis, col_rem, name));
++    }
++    return out;
++}
++
++// rms(x) over the feature axis, per token: [n_embd, nt] -> [1, nt], with the eps
++// INSIDE the sqrt as the reference's _rms has it (:61-71).
++static ggml_tensor * qwen35_loop_rms(ggml_context * ctx, ggml_tensor * x) {
++    return ggml_sqrt(ctx, ggml_add(ctx, ggml_mean(ctx, ggml_mul(ctx, x, x)),
++                                   qwen35_loop_scalar(ctx, QWEN35_LOOP_RMS_EPS)));
++}
++
++ggml_tensor * qwen35_loop_rms_match(ggml_context * ctx, ggml_tensor * x, ggml_tensor * ref) {
++    return ggml_mul(ctx, x, ggml_div(ctx, qwen35_loop_rms(ctx, ref), qwen35_loop_rms(ctx, x)));
++}
++
++// RMSNorm times a 1.0-centred weight vector, the form every adapter norm in this
++// artifact has (§8.1, models.h: "1.0-centred in the file", so no +1 here - the
++// converter owes the file that convention).
++static ggml_tensor * qwen35_loop_norm_w(ggml_context * ctx, ggml_tensor * x, ggml_tensor * w,
++                                        int H) {
++    return ggml_mul(ctx, ggml_rms_norm(ctx, x, QWEN35_LOOP_ADAPTER_EPS),
++                    ggml_reshape_2d(ctx, w, H, 1));
++}
++
++ggml_tensor * qwen35_loop_entry(ggml_context * ctx, ggml_tensor * af, ggml_tensor * sf,
++                                int pe, int re, int H,
++                                ggml_tensor * norm_s, ggml_tensor * norm_a,
++                                ggml_tensor * g_state_base,
++                                ggml_tensor * g_state_pass, ggml_tensor * g_state_rem,
++                                ggml_tensor * g_mix_base,
++                                ggml_tensor * g_mix_pass, ggml_tensor * g_mix_rem,
++                                ggml_tensor * entry_a, ggml_tensor * entry_b) {
++    // :478-507 - out = af + tanh(gs) * (s_hat - af) + gm * delta
++    ggml_tensor * na = qwen35_loop_norm_w(ctx, af, norm_a, H);
++    ggml_tensor * ns = qwen35_loop_norm_w(ctx, sf, norm_s, H);
++    ggml_tensor * s_hat = qwen35_loop_rms_match(ctx, ns, af);
++
++    // concat[ns ; na] on the feature axis, entry_a [2H, r] then entry_b [r, H]
++    ggml_tensor * cat = ggml_concat(ctx, ns, na, /* dim = */ 0);
++    ggml_tensor * delta = ggml_mul_mat(ctx, entry_b, ggml_mul_mat(ctx, entry_a, cat));
++
++    ggml_tensor * gs = qwen35_loop_gate_sum(ctx, g_state_base, g_state_pass, pe, g_state_rem, re,
++                                           H, "loop_entry_g_state");
++    ggml_tensor * gm = qwen35_loop_gate_sum(ctx, g_mix_base, g_mix_pass, pe, g_mix_rem, re,
++                                           H, "loop_entry_g_mix");
++    // gs is bounded by tanh, gm is NOT (SPEC §3.4)
++    ggml_tensor * out = ggml_add(ctx, af, ggml_mul(ctx, ggml_sub(ctx, s_hat, af), ggml_tanh(ctx, gs)));
++    return ggml_add(ctx, out, ggml_mul(ctx, delta, gm));
++}
++
++ggml_tensor * qwen35_loop_mixer(ggml_context * ctx, ggml_tensor * x, ggml_tensor * m_prev,
++                                int pe, int re, int H,
++                                ggml_tensor * mix_norm,
++                                ggml_tensor * gamma_base, ggml_tensor * dk_base,
++                                ggml_tensor * gamma_pass, ggml_tensor * gamma_rem,
++                                ggml_tensor * dkappa_pass, ggml_tensor * dkappa_rem,
++                                ggml_tensor * mix_a, ggml_tensor * mix_b) {
++    // :545-570, single-stream form - out = x + dk * x + g * delta, u = norm(m_prev)
++    ggml_tensor * u = qwen35_loop_norm_w(ctx, m_prev, mix_norm, H);
++    ggml_tensor * d = ggml_mul_mat(ctx, mix_b, ggml_mul_mat(ctx, mix_a, u));
++    ggml_tensor * g = qwen35_loop_gate_sum(ctx, gamma_base, gamma_pass, pe, gamma_rem, re,
++                                          H, "loop_mix_gamma");
++    // dk = delta_k + dkappa_p[pe] + dkappa_r[re], unbounded like g (:545-570, §3.4);
++    // loop_block::delta_k is the mixer's kappa vector.
++    ggml_tensor * dk = qwen35_loop_gate_sum(ctx, dk_base, dkappa_pass, pe, dkappa_rem, re,
++                                           H, "loop_mix_delta_k");
++    ggml_tensor * out = ggml_add(ctx, x, ggml_mul(ctx, x, dk));
++    return ggml_add(ctx, out, ggml_mul(ctx, d, g));
++}
++
++ggml_tensor * qwen35_loop_lora_delta(ggml_context * ctx, ggml_tensor * x,
++                                     ggml_tensor * a, ggml_tensor * b,
++                                     ggml_tensor * pass_t, ggml_tensor * rem_t,
++                                     int pe, int re, int rank, float scale,
++                                     const char * name) {
++    // §3.4: y = base(x) + scale * B(gate * (A x)), gate on the RANK axis. a is
++    // [in, rank] and b is [rank, out] in GGUF order, so no transpose appears.
++    if ((int) a->ne[1] != rank || (int) b->ne[0] != rank) {
++        GGML_ABORT("qwen35_loop: LoRA site %s is a [%lld, %lld] b [%lld, %lld], expected rank %d",
++                   name, (long long) a->ne[0], (long long) a->ne[1],
++                   (long long) b->ne[0], (long long) b->ne[1], rank);
++    }
++    if ((int) a->ne[0] != (int) x->ne[0]) {
++        GGML_ABORT("qwen35_loop: LoRA site %s takes %lld features, the activation has %lld",
++                   name, (long long) a->ne[0], (long long) x->ne[0]);
++    }
++    ggml_tensor * h = ggml_mul_mat(ctx, a, x);                                        // [r, nt]
++    ggml_tensor * gate = qwen35_loop_gate_sum(ctx, nullptr, pass_t, pe, rem_t, re, rank, name);
++    h = ggml_mul(ctx, h, gate);
++    ggml_tensor * d = ggml_mul_mat(ctx, b, h);                                        // [out, nt]
++    return ggml_scale(ctx, d, scale);
++}
+diff --git a/src/models/qwen35-loop.h b/src/models/qwen35-loop.h
+new file mode 100644
+index 00000000..312def5e
+--- /dev/null
++++ b/src/models/qwen35-loop.h
+@@ -0,0 +1,89 @@
++#ifndef QWEN35_LOOP_H
++#define QWEN35_LOOP_H
++// arcint llama.cpp model: qwen35_loop (27B looped trunk) — adapter math. tq id 42,
++// commit 5, 2026-12-05. Ported from the MIT reference adapter code
++// ref/loopedqwen/looped_qwen38.py at the lines SPEC-looped-27b.md §3.4 names
++// (:478-507 entry, :545-570 mixer, :345-430 core LoRA) and SPEC §3.4; evidence
++// class: code (the reference file, read here) + paper (the SPEC that cites it).
++//
++// Single stream: every tensor here is [n_embd, n_tokens] (hc = 1), so none of
++// Flash-Next's stream flattening transfers. The gate tables are 2-D in GGUF order
++// ([axis, gate_slots], axis = n_embd for the entry/mixer vectors and lora_rank for
++// a site), so a gate column is a row of the table, and a column index is a pass
++// index — not a fold into the base weight (SPEC §10 R8).
++//
++// Exported for the oracle in tests/test-qwen35-loop.cpp (SPEC §11 R8), the way
++// 0412 exported src/loop-cd.h. Nothing else calls these but the loop graph.
++#include "ggml.h"
++
++#define QWEN35_LOOP_ADAPTER_EPS 1e-5f  // entry/mixer RMSNorms, SPEC §3.4 port choice
++#define QWEN35_LOOP_RMS_EPS     1e-6f  // the eps inside rms() / rms_match, SPEC §3.4
++
++// row `col` of a [axis, n_cols] F32 gate table as [axis, 1]. GGUF order: `axis` is
++// ne[0], so a row is a contiguous slice and `col` indexes ne[1]. Names the tensor
++// in the abort.
++ggml_tensor * qwen35_loop_gate_row(struct ggml_context * ctx, ggml_tensor * t,
++                                   int axis, int col, const char * name);
++
++// base + row(t_pass, col_pass) + row(t_rem, col_rem). `base` may be null (a site
++// with no base vector, SPEC §8.1: only the entry's g_state/g_mix and a block's
++// gamma have one). Returns [axis, 1].
++ggml_tensor * qwen35_loop_gate_sum(struct ggml_context * ctx,
++                                   ggml_tensor * base,
++                                   ggml_tensor * t_pass, int col_pass,
++                                   ggml_tensor * t_rem,  int col_rem,
++                                   int axis, const char * name);
++
++// x * rms(ref) / rms(x) per token — SPEC §3.4's _rms_match (:61-71). NOTE this is
++// the DIVIDING form; Flash-Next's entry used mul_ref_rms (no division,
++// qwen4exp-loop.cpp:1058-1062), so the two archs differ here on purpose.
++ggml_tensor * qwen35_loop_rms_match(struct ggml_context * ctx,
++                                    ggml_tensor * x, ggml_tensor * ref);
++
++// workspace_entry.forward (:478-507, SPEC §3.4):
++//   af = anchor_hidden, sf = the previous pass's exit state (m_prev), both [H, nt]
++//   na = RMSNorm(af)*norm_a, ns = RMSNorm(sf)*norm_s     (1.0-centred weights)
++//   s_hat = rms_match(ns, af)
++//   delta = entry_b(entry_a(concat[ns ; na]))            ([2H,128] then [128,H])
++//   out = af + tanh(gs)*(s_hat - af) + gm*delta
++// gs and gm are the gate sums of g_state_* and g_mix_* at (pe, re); gs is bounded
++// by tanh, gm is NOT bounded (SPEC §3.4, R5).
++ggml_tensor * qwen35_loop_entry(struct ggml_context * ctx,
++                                ggml_tensor * af, ggml_tensor * sf,
++                                int pe, int re, int H,
++                                ggml_tensor * norm_s, ggml_tensor * norm_a,
++                                ggml_tensor * g_state_base,
++                                ggml_tensor * g_state_pass, ggml_tensor * g_state_rem,
++                                ggml_tensor * g_mix_base,
++                                ggml_tensor * g_mix_pass, ggml_tensor * g_mix_rem,
++                                ggml_tensor * entry_a, ggml_tensor * entry_b);
++
++// core_step mixer (:545-570, SPEC §3.4), the first form because this artifact is
++// single-stream: x + dk*x + g*delta with u = RMSNorm(m_prev)*mix_norm and
++// delta = mix_b(mix_a(u)). dk (dkappa) is unbounded like g (gamma).
++ggml_tensor * qwen35_loop_mixer(struct ggml_context * ctx,
++                                ggml_tensor * x, ggml_tensor * m_prev,
++                                int pe, int re, int H,
++                                ggml_tensor * mix_norm,
++                                ggml_tensor * gamma_base, ggml_tensor * dk_base,
++                                ggml_tensor * gamma_pass, ggml_tensor * gamma_rem,
++                                ggml_tensor * dkappa_pass, ggml_tensor * dkappa_rem,
++                                ggml_tensor * mix_a, ggml_tensor * mix_b);
++
++// One LoRA site's delta (SPEC §3.4, §10 R8):
++//   y = base(x) + scale * B(gate * (A x)), gate = 1 + pass_row + rem_row on the
++//   RANK axis. a is [in, rank], b is [rank, out] in GGUF order, so no transpose
++//   appears here; scale = lora_alpha / lora_rank (2.0 for v3).
++// Returns the delta only — the caller adds it to the base projection's result, and
++// must not fold it into the (quantised) base weight.
++ggml_tensor * qwen35_loop_lora_delta(struct ggml_context * ctx,
++                                     ggml_tensor * x,
++                                     ggml_tensor * a, ggml_tensor * b,
++                                     ggml_tensor * pass_t, ggml_tensor * rem_t,
++                                     int pe, int re, int rank, float scale,
++                                     const char * name);
++
++// A scalar F32 constant, for the epsilons the reference adds inside rms().
++ggml_tensor * qwen35_loop_scalar(struct ggml_context * ctx, float v);
++
++#endif // QWEN35_LOOP_H
+
+Co-Authored-By: meseeks (private DeepSeek-V4.1-Flash quant) <noreply@example.invalid>

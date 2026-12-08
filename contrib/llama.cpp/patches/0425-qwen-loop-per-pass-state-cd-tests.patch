@@ -1,0 +1,383 @@
+0425: 0425
+
+diff --git a/tests/test-qwen35-loop-graph.cpp b/tests/test-qwen35-loop-graph.cpp
+index edb79913..c0a10ada 100644
+--- a/tests/test-qwen35-loop-graph.cpp
++++ b/tests/test-qwen35-loop-graph.cpp
+@@ -582,6 +582,160 @@ static void test_per_pass_state(void) {
+     }
+ }
+ 
++// R3b (the twin of test-qwen4exp-loop's R11): the numerical half of "the state belongs
++// to the pass". (a) and (a2) above look at the state bytes; this asks the question the review asked -
++// feeding a batch that the scheduler splits into several ubatches has to give the same answer as
++// feeding the same tokens one at a time, at every pass count. In the reference the recurrent state
++// advances token by token and a pass reads only its own slot rows, so the two ways differ by the last
++// bits of a float sum and by nothing else; a pass that wrote into the next pass's rows, or an ubatch
++// split that crossed the slot rows, moves the answer.
++static void test_split_batch_state_equivalence(void) {
++    printf("qwen35-loop graph: a split batch answers like the same batch token by token (R3b)\n");
++
++    loaded live(model_path("loop") + ".gguf");
++    if (!live) {
++        CHECK(false, "R3b: the live file did not load");
++        return;
++    }
++    const std::vector<llama_token> tok = tokenize(live.model, prompt());
++    CHECK(tok.size() >= 8, "R3b: the prompt is %zu tokens, the test needs a batch the scheduler splits",
++          tok.size());
++    if (tok.size() < 8) {
++        return;
++    }
++    llama_context_params cp = llama_context_default_params();
++    cp.n_ctx           = 64;
++    cp.n_batch         = 64;   // the whole prompt goes in one decode
++    cp.n_ubatch        = 4;    // and the scheduler cuts it into >= 2 ubatches
++    cp.n_seq_max       = 1;
++    cp.n_threads       = 1;
++    cp.n_threads_batch = 1;
++
++    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(live.model));
++    const auto answer = [&](llama_context * c) {
++        const float * l = llama_get_logits(c);
++        return l ? std::vector<float>(l, l + n_vocab) : std::vector<float>{};
++    };
++
++    std::vector<std::vector<float>> whole_by_t, incr_by_t;
++    for (int t = 1; t <= 3; t++) {
++        llama_context * c1 = llama_init_from_model(live.model, cp);
++        llama_context * c2 = llama_init_from_model(live.model, cp);
++        llama_context * c3 = llama_init_from_model(live.model, cp);
++        if (!c1 || !c2 || !c3 || !llama_set_loop_passes(c1, (uint32_t) t)
++            || !llama_set_loop_passes(c2, (uint32_t) t) || !llama_set_loop_passes(c3, (uint32_t) t)) {
++            CHECK(false, "R3b: T=%d: a context with a split batch failed", t);
++            if (c1) { llama_free(c1); }
++            if (c2) { llama_free(c2); }
++            if (c3) { llama_free(c3); }
++            return;
++        }
++        std::vector<float> whole;
++        {
++            llama_batch b = llama_batch_get_one(const_cast<llama_token *>(tok.data()),
++                                                (int32_t) tok.size());
++            if (llama_decode(c1, b) == 0) {
++                whole = answer(c1);
++            }
++        }
++        std::vector<float> incr;
++        bool ok = true;
++        for (size_t i = 0; ok && i < tok.size(); i++) {
++            llama_batch b = llama_batch_get_one(const_cast<llama_token *>(tok.data() + i), 1);
++            ok = llama_decode(c2, b) == 0;
++            if (ok) {
++                incr = answer(c2);
++            }
++        }
++        llama_free(c1);
++        llama_free(c2);
++
++        // the item's own shape: a prefill of the first 32 tokens (8 ubatches), the remaining ones
++        // decoded one at a time. A pass that addresses its state by the token's place inside the
++        // ubatch instead of inside the sequence is invisible to the two arms above and visible here.
++        std::vector<float> hyb;
++        {
++            const size_t pre = 32 < tok.size() ? 32 : 8;
++            bool okh = llama_decode(c3, llama_batch_get_one(const_cast<llama_token *>(tok.data()),
++                                                            (int32_t) pre)) == 0;
++            for (size_t i = pre; okh && i < tok.size(); i++) {
++                okh = llama_decode(c3, llama_batch_get_one(const_cast<llama_token *>(tok.data() + i),
++                                                           1)) == 0;
++                if (okh) {
++                    hyb = answer(c3);
++                }
++            }
++        }
++        llama_free(c3);
++        CHECK(!whole.empty() && !incr.empty(),
++              "R3b: T=%d: %s did not answer (a split batch with a looped trunk is refused)", t,
++              whole.empty() ? "the whole-batch prefill" : "the incremental decode");
++        if (whole.empty() || incr.empty()) {
++            return;
++        }
++        CHECK(!hyb.empty(), "R3b: T=%d: the chunk-then-incremental arm did not answer", t);
++        if (hyb.empty()) {
++            return;
++        }
++        float worst_h = 0.0f;
++        double num_h = 0.0, den_h = 0.0;
++        for (size_t i = 0; i < whole.size(); i++) {
++            worst_h = std::max(worst_h, std::fabs(whole[i] - hyb[i]));
++            const double d = (double) whole[i] - (double) hyb[i];
++            num_h += d*d; den_h += (double) hyb[i] * (double) hyb[i];
++        }
++        const double nmse_h = den_h > 0.0 ? num_h/den_h : (num_h > 0.0 ? 1e300 : 0.0);
++        const int bh = (int) std::distance(hyb.begin(), std::max_element(hyb.begin(), hyb.end()));
++        const int wh = (int) std::distance(whole.begin(), std::max_element(whole.begin(), whole.end()));
++        printf("R3b: note - T=%d: whole-batch vs 32-token-prefill-then-decode differ by at most %g "
++               "(nmse %g), argmax %d vs %d\n", t, worst_h, nmse_h, wh, bh);
++        CHECK(wh == bh, "R3b: T=%d: a prefill split at 32 tokens disagrees with the whole prefill on the "
++              "next token", t);
++        CHECK(worst_h <= 1e-6f && nmse_h <= 1e-8,
++              "R3b: T=%d: prefill-all differs from prefill + incremental decode by %g (nmse %g) - a pass "
++              "writes state at the token offset of its ubatch instead of the sequence's", t, worst_h,
++              nmse_h);
++
++        whole_by_t.push_back(whole);
++        incr_by_t.push_back(incr);
++
++        float worst = 0.0f;
++        double num = 0.0, den = 0.0;
++        for (size_t i = 0; i < whole.size(); i++) {
++            worst = std::max(worst, std::fabs(whole[i] - incr[i]));
++            const double d = (double) whole[i] - (double) incr[i];
++            num += d*d; den += (double) incr[i] * (double) incr[i];
++        }
++        const double nmse = den > 0.0 ? num/den : (num > 0.0 ? 1e300 : 0.0);
++        const int a = (int) std::distance(whole.begin(), std::max_element(whole.begin(), whole.end()));
++        const int b = (int) std::distance(incr.begin(), std::max_element(incr.begin(), incr.end()));
++        printf("R3b: note - T=%d: %zu tokens, whole-batch vs one-at-a-time differ by at most %g "
++               "(nmse %g), argmax %d vs %d\n", t, tok.size(), worst, nmse, a, b);
++        CHECK(a == b, "R3b: T=%d: the two ways of feeding the same batch disagree on the next token", t);
++        // tighter than cases-rs.cpp's 1e-4 (tests/llama-context/cases-rs.cpp:98) because this file's
++        // clean measurement is: whole-batch against one-at-a-time moved by at most 4.7e-10 (nmse
++        // 7.6e-16) over T=1..3. 1e-6 abs and 1e-8 nmse leave four orders for a different machine's
++        // summation order and still sit where a chunked-state defect would land. Measured and said
++        // plainly: this arm does NOT see the slot collapse (il = n_phys + k in qwen35-loop.cpp:812
++        // moves it by 1.5e-8 at most, so it stays green even under that mutation); on this arch the
++        // per-pass row claim belongs to R3 (a2) above, which does go red under it.
++        CHECK(worst <= 1e-6f && nmse <= 1e-8,
++              "R3b: T=%d: the same batch answered whole differs from the same batch answered token by "
++              "token by %g - a pass reads state another pass wrote, or the ubatch split crosses the slot "
++              "rows", t, worst);
++    }
++
++    // the pass counts have to differ with a split batch too, or the comparison above was an unlooped
++    // forward at every T
++    for (int t = 2; t <= 3; t++) {
++        CHECK(!bits_equal(whole_by_t[t - 1], whole_by_t[t - 2]),
++              "R3b: with a split batch T=%d answers exactly like T=%d - the pass loop did not run",
++              t, t - 1);
++        CHECK(!bits_equal(incr_by_t[t - 1], incr_by_t[t - 2]),
++              "R3b: token by token, T=%d answers exactly like T=%d - the pass loop did not run", t, t - 1);
++    }
++}
++
+ static bool refused_any(const char * why) {
+     return g_log.find(why) != std::string::npos;
+ }
+@@ -1019,6 +1173,7 @@ int main(void) {
+     test_zero_adapter_at_every_pass();
+     test_live_adapter_moves();
+     test_per_pass_state();
++    test_split_batch_state_equivalence();
+     test_ceiling_and_api();
+     test_mtp_head();
+ 
+diff --git a/tests/test-qwen4exp-loop.cpp b/tests/test-qwen4exp-loop.cpp
+index 233cf825..6a96e56d 100644
+--- a/tests/test-qwen4exp-loop.cpp
++++ b/tests/test-qwen4exp-loop.cpp
+@@ -1088,6 +1088,18 @@ static void test_c1_cd_inertness() {
+     CHECK(!bits_equal(l_fst3, l_prv3) && n_diff(l_fst3, l_prv3) > 1,
+           "C1: T=3: the reference step makes no difference (%zu) - both arms read the same pass exit, so "
+           "one of them is not reading pass 0 or pass 1", n_diff(l_fst3, l_prv3));
++
++    // T=2 cannot be the test, because there the two names are the same tensor. At T=3 the
++    // two live arms are checked against the inert one as well, which is the assertion that the block
++    // reads a reference that CHANGES the answer rather than building a term it throws away; and the
++    // reference has to move with the pass, or 'first' at T=4 is 'first' at T=3.
++    const std::vector<float> l_off3  = run_pass(coff.ctx, off.model, tok, 3);
++    const std::vector<float> l_fst4  = run_pass(cfirst.ctx, first.model, tok, 4);
++    CHECK(!bits_equal(l_fst3, l_off3) && !bits_equal(l_prv3, l_off3),
++          "C1: T=3: with omega 0.15 the answer equals the inert one - the block runs and is discarded");
++    CHECK(!bits_equal(l_fst4, l_fst3),
++          "C1: T=4 answers exactly like T=3 for 'first' (%zu of %zu) - the extra pass does not reach the "
++          "block", n_diff(l_fst4, l_fst3), l_fst3.size());
+ }
+ 
+ // C2: the rails are numbers on the context, both off, and off is the graph without them. What "off"
+@@ -1683,6 +1695,174 @@ static void test_r10_no_coda() {
+           code, code == 106 ? tail_file("/tmp/qwen4exp-loop-nocoda-child.log", 4).c_str() : "");
+ }
+ 
++// R11: the state one pass writes belongs to that pass and to no other. The pass loop
++// runs the core over the whole batch once per pass, and every pass reads and writes the memory rows of
++// its own slot; the scheduler splits a batch longer than n_ubatch into several ubatches, so a pass that
++// wrote into the next pass's rows, or a split that let pass 2 see pass 1's writes, shows up as the
++// answer to a 12-token prefill not being the answer to the same 12 tokens fed one at a time. The
++// comparison is arithmetic, not bitwise, and the bound is the one this tree's own recurrent-state cases
++// use for the same question - tests/llama-context/cases-rs.cpp feeds a replay batch wider than
++// n_ubatch and requires nmse <= 1e-4 against a context that chunked the same tokens differently
++// ("random dummy models can still drift up to ~1.7e-5, so the bound is 1e-4", :98). nmse there is
++// sum((a-b)^2)/sum(a^2) over the compared logits (tests/llama-context/test-util.cpp:26-59), recomputed
++// here because this binary does not link that harness.
++static void test_r11_state_separation() {
++    printf("R11: one pass's state is not another pass's, across a split batch\n");
++
++    loaded full(model_path("fulladapter") + ".gguf", max_passes);
++    if (!full) {
++        CHECK(false, "R11: loading the model failed");
++        return;
++    }
++    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(full.model));
++    // synthetic ids, so the batch length is the test's own: the fixture's vocab is small and a text of
++    // the right length is not guaranteed by the tokenizer
++    std::vector<llama_token> tok;
++    for (int i = 0; i < 12 && 10 + i < n_vocab; i++) {
++        tok.push_back((llama_token) (10 + i));
++    }
++    CHECK((int) tok.size() == 12, "R11: the fixture's vocab is too small for a split batch (%d tokens)",
++          (int) tok.size());
++
++    llama_context_params cp = llama_context_default_params();
++    cp.n_ctx           = 256;
++    cp.n_batch         = 24;   // the whole batch goes in one decode
++    cp.n_ubatch        = 4;    // and the scheduler cuts it into 3 ubatches
++    cp.n_seq_max       = 1;
++    cp.n_threads       = 1;
++    cp.n_threads_batch = 1;
++
++    const auto answer = [&](llama_context * c) {
++        const float * l = llama_get_logits(c);
++        return l ? std::vector<float>(l, l + n_vocab) : std::vector<float>{};
++    };
++
++    for (int t = 2; t <= 4; t++) {
++        llama_context * c1 = llama_init_from_model(full.model, cp);
++        llama_context * c2 = llama_init_from_model(full.model, cp);
++        llama_context * c3 = llama_init_from_model(full.model, cp);
++        if (!c1 || !c2 || !c3 || !llama_set_loop_passes(c1, t) || !llama_set_loop_passes(c2, t)
++            || !llama_set_loop_passes(c3, t)) {
++            CHECK(false, "R11: T=%d: a context with a split batch failed", t);
++            if (c1) { llama_free(c1); }
++            if (c2) { llama_free(c2); }
++            if (c3) { llama_free(c3); }
++            return;
++        }
++        // one prefill of the whole batch
++        std::vector<float> whole;
++        {
++            llama_batch b = llama_batch_get_one(const_cast<llama_token *>(tok.data()), (int) tok.size());
++            if (llama_decode(c1, b) == 0) {
++                whole = answer(c1);
++            }
++        }
++        // the same batch, token by token, on its own context
++        std::vector<float> incr;
++        bool ok = true;
++        for (size_t i = 0; ok && i < tok.size(); i++) {
++            llama_batch b = llama_batch_get_one(const_cast<llama_token *>(tok.data() + i), 1);
++            ok = llama_decode(c2, b) == 0;
++            if (ok) {
++                incr = answer(c2);
++            }
++        }
++        llama_free(c1);
++        llama_free(c2);
++
++        CHECK(!whole.empty() && !incr.empty(), "R11: T=%d: %s did not answer", t,
++              whole.empty() ? "the whole-batch prefill" : "the incremental decode");
++        if (whole.empty() || incr.empty()) {
++            return;
++        }
++        // the literal shape of the item: a prefill of part of the batch, the rest decoded one token at
++        // a time, on a third context. This is the arm that moves when a pass's state is written at the
++        // wrong token offset, because the chunk boundary then falls inside the rows a pass owns.
++        std::vector<float> hyb;
++        {
++            bool okh = llama_decode(c3, llama_batch_get_one(const_cast<llama_token *>(tok.data()), 8))
++                       == 0;
++            for (size_t i = 8; okh && i < tok.size(); i++) {
++                okh = llama_decode(c3, llama_batch_get_one(const_cast<llama_token *>(tok.data() + i),
++                                                           1)) == 0;
++                if (okh) {
++                    hyb = answer(c3);
++                }
++            }
++        }
++        llama_free(c3);
++        CHECK(!hyb.empty(), "R11: T=%d: the chunk-then-incremental arm did not answer", t);
++        if (hyb.empty()) {
++            return;
++        }
++        float worst_h = 0.0f;
++        double num_h = 0.0, den_h = 0.0;
++        for (size_t i = 0; i < whole.size(); i++) {
++            worst_h = std::max(worst_h, std::fabs(whole[i] - hyb[i]));
++            const double d = (double) whole[i] - (double) hyb[i];
++            num_h += d*d; den_h += (double) hyb[i] * (double) hyb[i];
++        }
++        const double nmse_h = den_h > 0.0 ? num_h/den_h : (num_h > 0.0 ? 1e300 : 0.0);
++        const int ah = (int) std::distance(whole.begin(), std::max_element(whole.begin(), whole.end()));
++        const int bh = (int) std::distance(hyb.begin(), std::max_element(hyb.begin(), hyb.end()));
++        printf("R11: note - T=%d: whole-batch vs 8-token-prefill-then-decode differ by at most %g "
++               "(nmse %g), argmax %d vs %d\n", t, worst_h, nmse_h, ah, bh);
++        CHECK(ah == bh, "R11: T=%d: a prefill split at 8 tokens disagrees with the whole prefill on the "
++              "next token", t);
++        CHECK(worst_h <= 0.01f && nmse_h <= 1e-4,
++              "R11: T=%d: prefill-all differs from prefill + incremental decode by %g (nmse %g) - a pass "
++              "writes state at the token offset of its ubatch instead of the sequence's", t, worst_h,
++              nmse_h);
++        float worst = 0.0f;
++        float scale = 0.0f;
++        double num = 0.0, den = 0.0;
++        for (size_t i = 0; i < whole.size(); i++) {
++            worst = std::max(worst, std::fabs(whole[i] - incr[i]));
++            scale = std::max(scale, std::fabs(whole[i]));
++            const double d = (double) whole[i] - (double) incr[i];
++            num += d*d; den += (double) incr[i] * (double) incr[i];
++        }
++        const double nmse = den > 0.0 ? num/den : (num > 0.0 ? 1e300 : 0.0);
++        const int a = (int) std::distance(whole.begin(), std::max_element(whole.begin(), whole.end()));
++        const int b = (int) std::distance(incr.begin(), std::max_element(incr.begin(), incr.end()));
++        printf("R11: note - T=%d: whole-batch vs token-by-token differs by at most %g (nmse %g) on "
++               "logits of at most %g, argmax %d vs %d\n", t, worst, nmse, scale, a, b);
++        CHECK(a == b, "R11: T=%d: the two ways of feeding the same batch disagree on the next token",
++              t);
++        // the threshold is placed between two measurements, not guessed: the clean graph moves by at
++        // most 2.8e-4 over T=2..4 on logits of ~1.5, and mutation M1 (every pass reads slot 0's rows,
++        // the defect this item is about) moves the same comparison by 0.26 at T=3 and 0.38 at T=4.
++        // 0.01 sits between them with a factor 36 above the clean arm and 26 below the broken one.
++        CHECK(worst <= 0.01f && nmse <= 1e-4,
++              "R11: T=%d: the same batch answered whole differs from the same batch answered token by "
++              "token by %g (nmse %g) - a pass reads state that another pass wrote, or the ubatch split "
++              "crosses the slot rows", t, worst, nmse);
++    }
++
++    // and the pass counts still differ from each other with a split batch, which is what says the
++    // comparison above ran a looped forward and not a fall-through to the stock graph
++    std::vector<std::vector<float>> by_t;
++    for (int t = 2; t <= 4; t++) {
++        llama_context * c = llama_init_from_model(full.model, cp);
++        if (!c || !llama_set_loop_passes(c, t)) {
++            CHECK(false, "R11: T=%d context failed", t);
++            if (c) { llama_free(c); }
++            return;
++        }
++        llama_batch b = llama_batch_get_one(const_cast<llama_token *>(tok.data()), (int) tok.size());
++        const int rc = llama_decode(c, b);
++        by_t.push_back(rc == 0 ? answer(c) : std::vector<float>{});
++        llama_free(c);
++        CHECK(all_finite(by_t.back()), "R11: T=%d with a split batch is not finite", t);
++    }
++    CHECK(!bits_equal(by_t[1], by_t[0]),
++          "R11: with a split batch T=3 answers exactly like T=2 - the pass loop is not running over the "
++          "whole batch");
++    CHECK(!bits_equal(by_t[2], by_t[1]),
++          "R11: with a split batch T=4 answers exactly like T=3 - the pass loop is not running over the "
++          "whole batch");
++}
++
+ int main(void) {
+     // the roles a child process runs, before anything of the engine is initialised here: a child must
+     // reach the engine as the only thread of a fresh process (see run_role)
+@@ -1715,6 +1895,7 @@ int main(void) {
+     test_r8_mtp_head();
+     test_r9_fused_orientation();
+     test_r10_no_coda();
++    test_r11_state_separation();
+ 
+     test_c1_cd_inertness();
+     test_c2_guard_rails();
+
+Co-Authored-By: meseeks (private DeepSeek-V4.1-Flash quant) <noreply@example.invalid>
