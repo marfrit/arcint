@@ -185,10 +185,12 @@ if(ARCINT_LLAMA)
   # (docs/milestone-1.2.0.md §3). MTMD_VIDEO needs the subprocess tool and is off.
   set(LLAMA_BUILD_MTMD ON CACHE BOOL "" FORCE)
   set(MTMD_VIDEO OFF CACHE BOOL "" FORCE)
-  # not llama.cpp's common library: it compiles another cpp-httplib (0.58)
-  # than arcint's (0.18) into the same binary, and the server then fails to
-  # bind (measured-here); the MTP drafter is rebuilt in llama_spec.cpp
-  set(LLAMA_BUILD_COMMON OFF CACHE BOOL "" FORCE)
+  # llama.cpp's common library is built for one unit executable (loop-passes-arg,
+  # below: the tools' --loop-passes parser is executed, not text-scanned) and is
+  # never linked into arcint or any tool: it compiles another cpp-httplib (0.58)
+  # than arcint's (0.18) into the same binary, and the server then fails to bind
+  # (measured-here); the MTP drafter is rebuilt in llama_spec.cpp
+  set(LLAMA_BUILD_COMMON ON CACHE BOOL "" FORCE)
   set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
   add_subdirectory("${ARCINT_LLAMA_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/llama.cpp" EXCLUDE_FROM_ALL)
   find_package(OpenCL REQUIRED)
@@ -548,6 +550,18 @@ if(ARCINT_TESTS)
   endif()
   target_compile_options(arcint-test PRIVATE -Wall -Wextra -Wpedantic)
 
+  if(ARCINT_LLAMA)
+    # the tools' --loop-passes door, parsed: the pinned tree's own common argument
+    # parser answers an absent flag with 0 (the tools' no-call path), a given count
+    # with that count, and a negative as a refusal. Device-free. This one executable
+    # links llama-common; nothing arcint ships does.
+    add_executable(arcint-loop-passes-arg tests/test_loop_passes_arg.cpp)
+    target_link_libraries(arcint-loop-passes-arg PRIVATE llama-common)
+    target_compile_options(arcint-loop-passes-arg PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME loop-passes-arg COMMAND arcint-loop-passes-arg)
+    set_tests_properties(loop-passes-arg PROPERTIES LABELS unit)
+  endif()
+
   # --max-skips 0: a skip is a failure here unless the case is named with
   # --allow-skip <case> (tests/harness.h's SKIP_UNLESS). Local, filtered runs
   # (`./build/arcint-test some_filter`) are unaffected; this only binds ctest's
@@ -797,6 +811,15 @@ if(ARCINT_TESTS)
                      "${Python3_EXECUTABLE}"
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_fuse_qk_norm_rope.py")
     set_tests_properties(fuse-qk-norm-rope PROPERTIES LABELS unit)
+    # the tools' --loop-passes door, source side: both context-loading tools call
+    # llama_set_loop_passes once behind their non-zero guard and exit when it answers
+    # false; llama-bench's own parser takes the flag and its column is the count the
+    # context runs, not a fake 0 for an absent flag. The parser half is loop-passes-arg.
+    add_test(NAME loop-passes-tools
+             COMMAND "${CMAKE_COMMAND}" -E env "LLAMA_SRC=${ARCINT_LLAMA_DIR}" "PYTHONDONTWRITEBYTECODE=1"
+                     "${Python3_EXECUTABLE}"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_loop_passes_tools.py")
+    set_tests_properties(loop-passes-tools PROPERTIES LABELS unit)
     # patch 0075's device-free terms cell: the CPU-miss prefetch switch (default
     # off), a block-ahead hint in every row function, the volatile page touch and
     # its level-2 guard in both compute paths. The residency and parity arms are
