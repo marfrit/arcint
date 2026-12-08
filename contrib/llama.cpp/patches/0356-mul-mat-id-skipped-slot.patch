@@ -1,0 +1,155 @@
+0356: a skipped expert id (-1) leaves its MUL_MAT_ID dst row zero on every OpenCL route
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 369c36031..da1987ce4 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -51912,6 +51912,34 @@ static void ggml_cl_mul_mat_id_float(ggml_backend_t backend, const ggml_tensor *
+ }
+ 
+ #ifdef GGML_OPENCL_SOA_Q
++// A routed expert product writes only the pairs its route holds: a skipped slot (id -1) has an
++// unwritten dst row. Zero those rows on the device first, as the generic switch does with the
++// same kernel. Pairs with a real id are written afterwards by the product and never touched here.
++static void ggml_cl_moe_zero_dst(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * ids, ggml_tensor * dst) {
++    ggml_tensor_extra_cl * extrai = (ggml_tensor_extra_cl *) ids->extra;
++    ggml_tensor_extra_cl * extrad = (ggml_tensor_extra_cl *) dst->extra;
++    const cl_ulong offseti = extrai->offset + ids->view_offs;
++    const cl_ulong offsetd = extrad->offset + dst->view_offs;
++    const cl_ulong nbi1 = ids->nb[1];
++    const cl_ulong nb1  = dst->nb[1];
++    const cl_ulong nb2  = dst->nb[2];
++    const int ne0 = (int) dst->ne[0];
++    const int n_used = (int) ids->ne[0];
++    const int n_tok = (int) ids->ne[1];
++    cl_kernel zero = backend_ctx->kernel_moe_zero_dst;
++    CL_CHECK(clSetKernelArg(zero, 0, sizeof(cl_mem),   &extrai->data_device));
++    CL_CHECK(clSetKernelArg(zero, 1, sizeof(cl_ulong), &offseti));
++    CL_CHECK(clSetKernelArg(zero, 2, sizeof(cl_ulong), &nbi1));
++    CL_CHECK(clSetKernelArg(zero, 3, sizeof(cl_mem),   &extrad->data_device));
++    CL_CHECK(clSetKernelArg(zero, 4, sizeof(cl_ulong), &offsetd));
++    CL_CHECK(clSetKernelArg(zero, 5, sizeof(cl_ulong), &nb1));
++    CL_CHECK(clSetKernelArg(zero, 6, sizeof(cl_ulong), &nb2));
++    CL_CHECK(clSetKernelArg(zero, 7, sizeof(int),      &ne0));
++    size_t zero_local[3]  = {1, 1, 64};
++    size_t zero_global[3] = {(size_t) n_used, (size_t) n_tok, 64};
++    backend_ctx->enqueue_ndrange_kernel(zero, 3, zero_global, zero_local, dst);
++}
++
+ // 0254: the grouped expert matvec's route, for its two dispatch sites (the IQ4_NL matvec branch and the Q8_0
+ // decode arm). A route of 8-pair tiles, as kernel_moe_route_tiles writes it for the GEMM: the three buffers
+ // allocated to this route's sizes (a first grouped launch of a process that never ran a prompt tile would
+@@ -52100,6 +52128,8 @@ static void ggml_cl_mul_mat_id_id2d(ggml_backend_opencl_context * backend_ctx, c
+         backend_ctx->kq_id2d_nb2 = nb2;
+     }
+ 
++    // the routed tiles write only pairs the route holds: zero the skipped slots' rows first
++    ggml_cl_moe_zero_dst(backend_ctx, ids, dst);
+     // the GEMM. Every buffer the launch touches, to the furthest byte a kernel can read or write: the planes' surface
+     // (every expert's rows), the packed codes with their padding rows, the scales to the pitch's end, the offsets,
+     // the route and dst.
+@@ -52477,6 +52507,8 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
+         if (idg_v == KQ_IDG_OK) {
+             ggml_cl_kq_quantize_src1(backend_ctx, src1, n_vals, dst);
+             const int idg_max_tiles = ggml_cl_kq_route_grouped(backend_ctx, ids, n_used, n_tok, n_expert, dst);
++            // the route holds no skipped pair: zero those dst rows first
++            ggml_cl_moe_zero_dst(backend_ctx, ids, dst);
+             cl_kernel idg_k = backend_ctx->kernel_mul_mv_idg_iq4_nl_q8_1;
+             cl_uint g = 0;
+             ggml_cl_kq_weight_args(idg_k, src0, g);
+@@ -52655,10 +52687,17 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
+         const size_t wg8 = (size_t)backend_ctx->kq40_sg8_wg * 8;
+         size_t global_work_size[] = { (size_t)max_tiles * wg8, (size_t)CEIL_DIV(ne01, (int)wg8 * backend_ctx->kq_id_sg8_nr), 1 };
+         size_t local_work_size[]  = { wg8, 1, 1 };
++        // the route holds no skipped pair: zero those dst rows first
++        ggml_cl_moe_zero_dst(backend_ctx, ids, dst);
+         backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
+         return true;
+     }
+ 
++    // the routed kernels write only pairs the route holds: zero the skipped slots' rows first
++    // (an expert cache's tensors were filled whole above)
++    if (!cache_src) {
++        ggml_cl_moe_zero_dst(backend_ctx, ids, dst);
++    }
+     if (i8) {
+         // q8_1-style int8 activations per COLUMN of src1, after the route: the
+         // column is the fp16 kernel's (i % ne11) + t * ne11 (kq_i8_col), so a
+@@ -52827,6 +52866,8 @@ static bool ggml_cl_mul_mat_id_q8_0(ggml_backend_opencl_context * backend_ctx, c
+         // the activation's quantize ran above, before any kernel argument: the grouped launch's
+         // arguments, the route, the bounds and the grid follow the per-pair launch's form
+         const int idg_max_tiles = ggml_cl_kq_route_grouped(backend_ctx, ids, n_used, n_tok, idg_n_expert, dst);
++        // the route holds no skipped pair: zero those dst rows first
++        ggml_cl_moe_zero_dst(backend_ctx, ids, dst);
+         cl_kernel idg_k = backend_ctx->kernel_mul_mv_idg_q8_0_q8_1;
+         cl_uint g = 0;
+         CL_CHECK(clSetKernelArg(idg_k, g++, sizeof(cl_mem),   &e0->q));
+@@ -53093,6 +53134,8 @@ static bool ggml_cl_mul_mat_id_q8_0_prompt(ggml_backend_opencl_context * backend
+         local_work_size[0]  = (size_t) sg;
+         local_work_size[1]  = (size_t) w_xsg;
+     }
++    // the routed tiles write only pairs the route holds: zero the skipped slots' rows first
++    ggml_cl_moe_zero_dst(backend_ctx, ids, dst);
+     backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
+     return true;
+ }
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl b/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
+index 792787d99..d297c4dfc 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
+@@ -1898,7 +1898,14 @@ kernel void kernel_mul_mv_id_q8_0_q8_1(global const uchar * q, ulong offq, globa
+     if (t >= n_tok) return;
+     const int e = ((global const int *)(ids + offi + (ulong)t * nbi1))[i];
+     const int first_row = FIRST_ROW;
+-    if (first_row >= ne01 || e < 0) return;   // a skipped pair's rows stay zero
++    if (first_row >= ne01) return;
++    if (e < 0) {   // a skipped slot: write its dst row zero, no expert is read
++        global float * zo = (global float *)(dst + offd + t * nb2 + i * nb1);
++        if (get_sub_group_local_id() == 0)
++            for (int r = 0; r < N_DST; ++r)
++                if (first_row + r < ne01) zo[first_row + r] = 0.0f;
++        return;
++    }
+     const int n32 = ne00 / 32;
+     const int col = (i % ne11) + t * ne11;
+     mv_q8_0(q + offq, dp, ((ulong)e * ne01 + first_row) * n32, n32, first_row, ne01,
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl b/ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl
+index dcc15723d..24998263e 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl
+@@ -343,7 +343,13 @@ kernel void kernel_mul_mv_q6_K_q8_1(
+     const int k = get_group_id(2);                                                          \
+     const int i = k % n_used, t = k / n_used;                                               \
+     const int e = ((global const int *)((global const char *)ids + offi + t * nbi1))[i];    \
+-    if (e < 0) return;   /* defensive: an expert cache never routes -1 to these types */     \
++    if (e < 0) {   /* a skipped slot: its dst row is zero, no expert is read */              \
++        global float * zo = (global float *)(dst + offd + t * nb2 + i * nb1);               \
++        if (get_sub_group_local_id() == 0)                                                  \
++            for (int r = 0; r < N_DST; ++r)                                                 \
++                if (first_row + r < ne01) zo[first_row + r] = 0.0f;                         \
++        return;                                                                             \
++    }                                                                                       \
+     const int col = (i % ne11) + t * ne11;                                                  \
+     const ulong blk0 = ((ulong)e * ne01 + first_row) * nb;                                  \
+     global const char * cxq = xq + (ulong)col * ne00;                                       \
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index b6b4b02fe..767d76b4b 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -18043,6 +18043,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 4, 4, false, 2040, 33, 512));
+     }
+ 
++    // a skipped slot (-1 expert id) reads no expert and leaves its dst row zero: a decode step and a
++    // short verify, gate/up (a broadcast b) and down (a column a pair), at the served MoE's shapes;
++    // every one of these row counts runs the per-pair matvec
++    for (ggml_type type_a : {GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0}) {
++        for (int n : {1, 9}) {
++            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 4, 4, true,   512, n, 2048, 0, false, true));
++            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 4, 4, false, 2048, n,  512, 0, false, true));
++        }
++    }
++
+     // patch 0167: Q8_0's prompt MUL_MAT_ID on the int8 DPAS tile (a prompt batch, 16 tokens and up): Inkling 2 Mini's
+     // coda layers, 128 experts, top-8, gate/up K 2304 -> 2304 rows with a broadcast b, down K 1152 -> 2304 rows with a
+     // column a pair (ne11 = 8), at 16 tokens (the arm's floor), 512 and 2048 (the prefill chunks)
