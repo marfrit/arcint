@@ -1233,6 +1233,19 @@ if(ARCINT_TESTS)
       add_test(NAME conv-store COMMAND arcint-conv-store)
       set_tests_properties(conv-store PROPERTIES LABELS unit)
     endif()
+    # patch 0367's device-free cell: the fused top-k arm's gate for grouped expert cases - the predicate
+    # scan over the grouped graphs, the gate's text, and the unfused chain's selection arithmetic replayed
+    if(EXISTS "${ARCINT_LLAMA_DIR}/tests/test-opencl-topk-moe-groups.cpp")
+      add_executable(arcint-opencl-topk-moe-groups "${ARCINT_LLAMA_DIR}/tests/test-opencl-topk-moe-groups.cpp")
+      target_link_libraries(arcint-opencl-topk-moe-groups PRIVATE arcint_core)
+      target_include_directories(arcint-opencl-topk-moe-groups PRIVATE "${ARCINT_LLAMA_DIR}/ggml/include")
+      target_compile_definitions(arcint-opencl-topk-moe-groups PRIVATE
+          TOPK_MOE_GROUPS_TEST_SRC_PATH="${ARCINT_LLAMA_DIR}/tests/test-backend-ops.cpp"
+          TOPK_MOE_GROUPS_OPENCL_SRC_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp")
+      target_compile_options(arcint-opencl-topk-moe-groups PRIVATE -Wall -Wextra -Wpedantic)
+      add_test(NAME opencl-topk-moe-groups COMMAND arcint-opencl-topk-moe-groups)
+      set_tests_properties(opencl-topk-moe-groups PROPERTIES LABELS unit)
+    endif()
     # 1.8.5 (red until the default lands): --llama-swa-window becomes three-state and an Inkling 2
     # Mini unit runs the window-sized SWA cache by default - the parsed state, the per-model default,
     # the Dory last_loop refusal, and the source cell for the load line's sites
