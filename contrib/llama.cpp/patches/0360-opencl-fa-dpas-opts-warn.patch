@@ -1,0 +1,70 @@
+0360: the FA DPAS programs log GGML_OPENCL_FA_DPAS_OPTS when it carries text
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 0aa068e44..0c9f0b496 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -3485,6 +3485,17 @@ static std::string ggml_cl_q3k_opts(const char * what) {
+     return std::string(" ") + e;
+ }
+ 
++// GGML_OPENCL_FA_DPAS_OPTS, defines added to every FA DPAS program (the dpas2
++// carry path's red defines ride in it): one line a process, like the Q3_K one.
++static std::string ggml_cl_fa_dpas_opts(const char * what) {
++    const char * e = getenv("GGML_OPENCL_FA_DPAS_OPTS");
++    if (e == nullptr || e[0] == '\0') {
++        return std::string();
++    }
++    GGML_LOG_WARN("ggml_opencl: FA DPAS kernels (%s) built with GGML_OPENCL_FA_DPAS_OPTS=%s\n", what, e);
++    return std::string(" ") + e;
++}
++
+ // ARC-LAB 0116: the Q3_K kernels share three programs with other types (the IQ matvec, the few-column
+ // K-quant product, the tile GEMM). A program that does not build is built again without its Q3_K text
+ // (-DGGML_OPENCL_NO_Q3K): when that builds, only Q3_K loses the program, and the key names the program and
+@@ -7992,7 +8003,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                 cl_program p = build_program_from_source_optional(backend_ctx, kernel_src.c_str(),
+                     compile_opts + " -cl-intel-256-GRF-per-thread -DDK=" + std::to_string(dk) + " -DFA_SG=" + std::to_string(sg) +
+                     " -DNSG=" + std::to_string(nsg) + " -DBK=32" + qg_opt + vblk_opt +
+-                    (getenv("GGML_OPENCL_FA_DPAS_OPTS") ? std::string(" ") + getenv("GGML_OPENCL_FA_DPAS_OPTS") : std::string()));
++                    ggml_cl_fa_dpas_opts("dpas v1"));
+                 if (p != nullptr) {
+                     CL_CHECK((backend_ctx->kernel_fa_dpas_dk[di] = clCreateKernel(p, "flash_attn_f32_f16_dpas", &err), err));
+                     if (qg) {
+@@ -8032,7 +8043,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                     cl_program pc = build_program_from_source_optional(backend_ctx, kernel_src.c_str(),
+                         compile_opts + " -cl-intel-256-GRF-per-thread -DDK=" + std::to_string(dk) + " -DFA_SG=16" +
+                         " -DNSG=" + std::to_string(nsg) + " -DBK=32 -DFA_CARRY" +
+-                        (getenv("GGML_OPENCL_FA_DPAS_OPTS") ? std::string(" ") + getenv("GGML_OPENCL_FA_DPAS_OPTS") : std::string()));
++                        ggml_cl_fa_dpas_opts("dpas v1 carry"));
+                     if (pc != nullptr) {
+                         cl_kernel kc = clCreateKernel(pc, "flash_attn_f32_f16_dpas", &err);
+                         size_t   wg = 0;
+@@ -8066,7 +8077,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                         compile_opts + " -cl-intel-256-GRF-per-thread -DDK=" + std::to_string(dk) + " -DFA_SG=" + std::to_string(sg) +
+                         " -DNSG=" + std::to_string(nsg) + " -DBK=32" + qg_opt + " -DKT=" + std::to_string(kvt[i][0]) +
+                         " -DVT=" + std::to_string(kvt[i][1]) +
+-                        (getenv("GGML_OPENCL_FA_DPAS_OPTS") ? std::string(" ") + getenv("GGML_OPENCL_FA_DPAS_OPTS") : std::string()));
++                        ggml_cl_fa_dpas_opts("dpas v1 quantized K/V"));
+                     if (pq == nullptr) continue;
+                     cl_kernel kq = clCreateKernel(pq, "flash_attn_f32_f16_dpas", &err);
+                     size_t   wg = 0;
+@@ -8115,7 +8126,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                             cl_program p2 = build_program_from_source_optional(backend_ctx, k2src.c_str(),
+                                 compile_opts + " -cl-intel-256-GRF-per-thread -DDK=" + std::to_string(dk) + " -DNSG=" + std::to_string(nsg2) +
+                                 (carry ? " -DFA_CARRY" : "") +
+-                                (getenv("GGML_OPENCL_FA_DPAS_OPTS") ? std::string(" ") + getenv("GGML_OPENCL_FA_DPAS_OPTS") : std::string()));
++                                ggml_cl_fa_dpas_opts("dpas2"));
+                             if (p2 == nullptr) { ok = false; break; }
+                             cl_kernel k2 = clCreateKernel(p2, "flash_attn_f32_f16_dpas2", &err);
+                             size_t wg = 0;
+@@ -11833,8 +11844,7 @@ static void ggml_opencl_ensure_fa_dpas_512(ggml_backend_opencl_context * backend
+         return;
+     }
+     const std::string & co = backend_ctx->kernel_compile_opts;
+-    const char * xo_env = getenv("GGML_OPENCL_FA_DPAS_OPTS");
+-    const std::string xo = xo_env ? std::string(" ") + xo_env : std::string();
++    const std::string xo = ggml_cl_fa_dpas_opts("dpas2 DK=512");
+     cl_int err;
+     if (backend_ctx->fa_dpas2_nsg > 0 && backend_ctx->fa_dpas2_bq > 0 && backend_ctx->kernel_fa_kv_to_f16 != nullptr) {
+ #ifdef GGML_OPENCL_EMBED_KERNELS
