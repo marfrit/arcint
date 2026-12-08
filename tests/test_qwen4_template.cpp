@@ -50,8 +50,8 @@ std::string render(const ChatRequest& req) {
     minja::chat_template_inputs in;
     in.messages              = chat_messages_json(req, object_arguments, d.names_tool_results());
     in.add_generation_prompt = true;
-    const nlohmann::json tools = chat_tools_json(req);
-    if (!tools.is_null()) in.tools = nlohmann::ordered_json(tools);
+    const nlohmann::ordered_json tools = chat_tools_json(req);
+    if (!tools.is_null()) in.tools = tools;
     if (!ctx.empty()) in.extra_context = nlohmann::ordered_json(ctx);
     minja::chat_template_options opts;
     opts.apply_polyfills = false;
@@ -156,6 +156,37 @@ TEST(qwen4_template_tool_calls_and_results_reordered) {
                  "@S@tool\n12 C\n@E@\n"
                  "@S@tool\n9 C\n@E@\n"
                  "@S@assistant\n@T@"));
+}
+
+// A tool spec's key order as the client sent it: `name` before `description`
+// inside `function`, and the schema's own `type`, `required`, `properties`
+// order. The render dumps the tool spec as the request carried it, which is
+// what transformers' render of the same request writes (its `tojson` keeps
+// dict order). Mutation: parse the body with nlohmann::json, or spell the tool
+// block in code, and the keys come out sorted (`description` before `name`,
+// `properties` before `type`), unlike the Python render.
+TEST(qwen4_template_tool_keys_keep_client_order) {
+    // The body as a client writes it: the tool object's keys in its own order.
+    const nlohmann::ordered_json body = nlohmann::ordered_json::parse(R"({
+        "model": "qwen4-35b-a3b",
+        "messages": [{"role": "user", "content": "Weather in Berlin?"}],
+        "tools": [{"type": "function", "function": {
+            "name": "get_weather",
+            "description": "Current weather for a city",
+            "parameters": {"type": "object", "required": ["city"],
+                           "properties": {"city": {"type": "string"}}}}}]
+    })");
+    ChatRequest req;
+    CHECK(!parse_chat_request(body, req).has_value());
+    CHECK_EQ(render(req),
+             expand("@S@system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to "
+                    "assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML "
+                    "tags:\n<tools>\n"
+                    R"({"type": "function", "function": {"name": "get_weather", "description": "Current weather for a city", "parameters": {"type": "object", "required": ["city"], "properties": {"city": {"type": "string"}}}}})"
+                    "\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-"
+                    "name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>@E@\n"
+                    "@S@user\nWeather in Berlin?@E@\n"
+                    "@S@assistant\n@T@"));
 }
 
 // The template's caps probe renders through the same filter: with it the

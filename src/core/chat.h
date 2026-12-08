@@ -16,6 +16,12 @@ struct ToolSpec {
     std::string    name;
     std::string    description;
     nlohmann::json parameters;  // JSON Schema object, as declared by the client
+    // The tool object as the request carried it, key order included: a template
+    // that dumps the spec (Qwen4's `tool | tojson`) writes what the client
+    // sent, as transformers' render of the same request does. Null when the
+    // spec was built from the fields above in code (the Responses route,
+    // tests); the tools block then falls back to them.
+    nlohmann::ordered_json tool_json;
 };
 
 // One media part of a message, as the OpenAI `image_url` part carries it: a
@@ -151,7 +157,12 @@ const char* request_field_refusal_reason(const char* field);
 // field outside the table.
 bool request_field_refused(const char* field);
 
-std::optional<std::string> parse_chat_request(const nlohmann::json& body, ChatRequest& out);
+// `body` is the request document with the keys in the order the client sent
+// them (nlohmann::ordered_json): the tool objects reach the template in that
+// order. A caller holding a nlohmann::json (a body already parsed into the
+// sorted type) converts at the call and loses only the order.
+std::optional<std::string> parse_chat_request(const nlohmann::ordered_json& body,
+                                             ChatRequest& out);
 std::optional<std::string> parse_completion_request(const nlohmann::json& body,
                                                     CompletionRequest& out);
 std::optional<std::string> parse_speech_request(const nlohmann::json& body,

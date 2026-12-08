@@ -73,12 +73,36 @@ inline nlohmann::json chat_messages_json(const ChatRequest& req, bool object_arg
     return out;
 }
 
-inline nlohmann::json chat_tools_json(const ChatRequest& req) {
-    if (req.tools.empty()) return nlohmann::json();
-    nlohmann::json out = nlohmann::json::array();
+// The tools block as the template reads it. A tool spec parsed from a request
+// carries the tool object as the client sent it, key order included (a
+// template that dumps the spec, Qwen4's `tool | tojson`, writes it as sent;
+// transformers' render of the same request writes the same order). A spec
+// built in code has no order to keep: the block then spells the fields in the
+// sorted order nlohmann::json gives them, byte-identical to the block before
+// this distinction existed. minja's ordered map and its `tojson` (sort_keys
+// false by default) keep the order through the dump.
+inline nlohmann::ordered_json chat_tools_json(const ChatRequest& req) {
+    if (req.tools.empty()) return nlohmann::ordered_json();
+    nlohmann::ordered_json out = nlohmann::ordered_json::array();
     for (const ToolSpec& t : req.tools) {
-        out.push_back({{"type", "function"},
-                       {"function", {{"name", t.name}, {"description", t.description}, {"parameters", t.parameters}}}});
+        if (!t.tool_json.is_object()) {
+            out.push_back(nlohmann::ordered_json(nlohmann::json{
+                {"type", "function"},
+                {"function", {{"name", t.name},
+                               {"description", t.description},
+                               {"parameters", t.parameters}}}}));
+            continue;
+        }
+        if (t.tool_json.contains("type")) {
+            out.push_back(t.tool_json);
+            continue;
+        }
+        // A request may leave `type` out (a template needs it, so arcint writes
+        // it): the object's own keys keep their order behind it.
+        nlohmann::ordered_json tool = {{"type", "function"}};
+        for (auto it = t.tool_json.begin(); it != t.tool_json.end(); ++it)
+            tool[it.key()] = it.value();
+        out.push_back(std::move(tool));
     }
     return out;
 }

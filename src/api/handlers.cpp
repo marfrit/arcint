@@ -897,7 +897,8 @@ std::optional<HttpResult> finish_prepare(const Context& ctx, int lane, const std
 
 }  // namespace
 
-std::optional<HttpResult> prepare_chat(const Context& ctx, const json& body, PreparedChat& out) {
+std::optional<HttpResult> prepare_chat(const Context& ctx, const nlohmann::ordered_json& body,
+                                       PreparedChat& out) {
     ChatRequest req;
     if (auto err = parse_chat_request(body, req)) {
         return HttpResult{400, invalid_request(*err)};
