@@ -123,13 +123,10 @@ std::string decode_suffix_for(const GenerationStats& stats) {
                                      stats.stalled_steps == 1 ? "" : "s",
                                      stats.stall_total_seconds);
     }
-    // the looped 27B (contrib/llama.cpp 0305-0310): the pass count this request's loop ran at, on
-    // the decode line where the answer's own cost is named. Printed only when it is set, so a
-    // request to any other model keeps the line it always had.
-    if (stats.loop_passes > 0) decode_suffix += log::format(" | loop passes %d", stats.loop_passes);
     // the looped 27B (contrib/llama.cpp 0305-0314): the pass count this request's loop ran at, on
     // the decode line where the answer's own cost is named. Printed only when it is set, so a
-    // request to any other model keeps the line it always had.
+    // request to any other model keeps the line it always had, and once per request however many
+    // arms answered it (the count is set before the arms dispatch, backend_llama.cpp).
     if (stats.loop_passes > 0) decode_suffix += log::format(" | loop passes %d", stats.loop_passes);
     // loop-guard: the ladder's counters, printed only when one moved, so a
     // request without the switch keeps exactly the line it always had.

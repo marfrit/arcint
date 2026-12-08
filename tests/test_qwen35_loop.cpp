@@ -234,6 +234,20 @@ TEST(the_backend_sets_and_reads_back_the_pass_count) {
     // the count the request ran at, on the line the answer's cost is named on
     CHECK(hnows.find("if(stats.loop_passes>0)decode_suffix+=log::format") != std::string::npos);
     CHECK(hsrc.find(" | loop passes %d") != std::string::npos);
+    // once per request: the suffix is built from one assignment, and the served count carries no
+    // duplicate print (a reworded block would otherwise silently print the count twice)
+    const size_t suffix = hnows.find("if(stats.loop_passes>0)decode_suffix+=log::format");
+    CHECK(hnows.find("if(stats.loop_passes>0)decode_suffix+=log::format", suffix + 1) == std::string::npos);
+    // and it is set before the arms that answer the request: generate_spec/generate_mm return from
+    // their own function, so a line naming the loop's pass count must not depend on the arm
+    const size_t set = nows.find("if(loop_.passes>0)stats.loop_passes=loop_.passes;");
+    const size_t spec = nows.find("if(spec_)returngenerate_spec(");
+    const size_t mm = nows.find("if(!in.images.empty())returngenerate_mm(");
+    CHECK(set != std::string::npos);
+    CHECK(spec != std::string::npos);
+    CHECK(mm != std::string::npos);
+    CHECK(set < spec);
+    CHECK(set < mm);
 }
 
 }  // namespace

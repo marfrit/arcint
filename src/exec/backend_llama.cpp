@@ -2193,6 +2193,16 @@ public:
                 }
             }
         } trace_flush_{ctx_, &mu_};
+        // The per-request identity of the work is set BEFORE the arms below hand the request to
+        // another path: a drafter arm (generate_spec) returns from its own function, and a line
+        // naming the loop's pass count must not depend on which arm answered (a served MTP arm
+        // used to lose the count: the arm returned before this was set).
+#ifdef ARCINT_LLAMA_LOOP_PASSES
+        // the looped 27B: the count this request runs at, the same way dory names its loop count in
+        // the response's stats line. The context holds it for the life of the process, so a request
+        // cannot ask for another one, and with the switch off it is the engine's default.
+        if (loop_.passes > 0) stats.loop_passes = loop_.passes;
+#endif
         if (!in.images.empty()) return generate_mm(in, slot, on_piece, stats);
         if (spec_) return generate_spec(in, slot, on_piece, stats);
         const int seq = std::min(std::max(slot, 0), lanes_ - 1);
@@ -2201,12 +2211,6 @@ public:
         stats.prompt_tokens = static_cast<int>(prompt.size());
         // the count this request is served at, named in the response even where it ends before a decode
         if (dory_turn_) stats.dory_loops = dory_run_loops(in.dory_loops, status_.dory.loops);
-#ifdef ARCINT_LLAMA_LOOP_PASSES
-        // the looped 27B: the count this request runs at, the same way dory names its loop count in
-        // the response's stats line. The context holds it for the life of the process, so a request
-        // cannot ask for another one, and with the switch off it is the engine's default.
-        if (loop_.passes > 0) stats.loop_passes = loop_.passes;
-#endif
         if (prompt.empty()) return FinishReason::Stop;
         if (static_cast<int>(prompt.size()) >= cap) {
             log::warn("slot", "lane %d: prompt of %zu tokens does not fit n_ctx %d", seq, prompt.size(), cap);
