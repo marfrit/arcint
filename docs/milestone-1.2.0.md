@@ -109,7 +109,7 @@ the pinned tree already carries it. Checked against the source at the pin
 | D6 | Card | **the A770 where it fits next to the coder, otherwise the B60 on demand** (the mandate) |
 | D7 | Units | each capability its own **on-demand unit**, the image units' discipline: `Conflicts=`, contract doc, `/health`, `/props` |
 | D8 | Gate tolerances | **set by the operator 2026-10-19** (operator-set, replacing the §6 draft): C3 corpus WER ≤ 0.08 on the FLEURS `de` set and card ≤ CPU + 0.005; C4 corpus round-trip WER ≤ 0.10 with no single sentence above 0.5 on the enlarged ~300-word set; C5 the Seed-TTS-eval WavLM-large SV cosine, calibrated against same-speaker vs cross-speaker recordings; B3 RTF ≥ 1.0 (batch reading); time-to-first-audio recorded, not gated; naturalness listened, no automatic gate. Full text and sources in §6/D8 |
-| D9 | Repository | the rules stand: no host names or credentials in anything committed; do not push, tag, release or open package PRs from this session |
+| D9 | Repository | the rules stand: no host names or credentials in anything committed; do not push, tag, release or open package PRs from a development session |
 
 ## 2. The model set
 

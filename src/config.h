@@ -390,6 +390,12 @@ struct Config {
     // default; a no-op when the request declared no tools.
     bool tool_grammar = false;
 
+    // --tool-call-cut item|text (DESIGN-190): at a turn's end, a call block cut
+    // after its function name is the last call, incomplete (item, the default),
+    // or the markup stays answer text (text, the behaviour before the switch).
+    // /props reports it. A stub until the implementation: no flag parses it.
+    std::string tool_call_cut = "item";
+
     // loop-guard: off|detect|nudge|slap|door|ladder|ladder-nodoor (--loop-guard),
     // and the ladder's
     // thresholds. Off by default: no detector, no forced token, no new finish

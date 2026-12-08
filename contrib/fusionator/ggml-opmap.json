@@ -335,6 +335,9 @@
   "DYN_CONV": {
    "class": "opaque"
   },
+  "CONV_STATE_STORE": {
+   "class": "opaque"
+  },
   "ABS": {
    "class": "pointwise",
    "order_free": true,

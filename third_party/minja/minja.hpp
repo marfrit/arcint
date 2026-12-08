@@ -400,7 +400,11 @@ public:
       throw std::runtime_error("Undefined value or reference");
     if (array_) {
       for (const auto& item : *array_) {
-        if (item.to_bool() && item == value) return true;
+        // Membership is equality, as Jinja2's `in` and llama.cpp's own jinja
+        // engine (test_is_in) do it: a member that is falsy (`none`, false, 0,
+        // an empty string) is still a member. `(none, 'text')` is how Qwen4's
+        // template asks whether a field is absent.
+        if (item == value) return true;
       }
       return false;
     } else if (object_) {

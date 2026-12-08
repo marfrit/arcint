@@ -264,6 +264,251 @@ bool read_value(Cursor& c, json& out, int depth, const std::string* type_hint) {
     return true;
 }
 
+// ---- --tool-call-cut: the block that runs to the end of the turn -----------
+// (DESIGN-190, core/toolcall.h ParseEnd). Every builder below turns the raw
+// tail of such a block into one call, its arguments the bytes the model had
+// generated: the JSON form keeps them as they are, the XML and Gemma forms
+// synthesize a JSON prefix in generation order. A builder returns false when
+// the block has no complete function name yet: that block is content, as with
+// ParseEnd::text.
+
+std::string_view rtrim_ws(std::string_view s) {
+    while (!s.empty()) {
+        const char c = s.back();
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') s.remove_suffix(1);
+        else break;
+    }
+    return s;
+}
+
+// The text without a codepoint the cut split (a lead byte whose continuation
+// bytes ran off the end of the turn).
+std::string_view rtrim_partial_codepoint(std::string_view s) {
+    size_t back = 0;
+    while (back < s.size() && back < 4) {
+        const unsigned char b = static_cast<unsigned char>(s[s.size() - 1 - back]);
+        if ((b & 0xC0) == 0x80) {   // continuation byte: still inside the codepoint
+            ++back;
+            continue;
+        }
+        size_t need = 1;
+        if ((b & 0xE0) == 0xC0) need = 2;
+        else if ((b & 0xF0) == 0xE0) need = 3;
+        else if ((b & 0xF8) == 0xF0) need = 4;
+        if (need > back + 1) s.remove_suffix(back + 1);
+        break;
+    }
+    return s;
+}
+
+// Bytes at the end of `s` that are the start of `marker` (a codepoint the cut
+// split is dropped too). The closed parsers find their block by the exact
+// closer; the cut tail can hold any non-empty prefix of it and still mean a
+// block that ended at the turn. No proper prefix of a closer is also a prefix
+// of its opener (checked for every pair here: both spellings of the Qwen
+// closer and the Gemma opener), so those bytes belong to no other construct.
+size_t partial_marker_len(std::string_view s, std::string_view marker) {
+    s = rtrim_partial_codepoint(s);
+    for (size_t len = marker.size() - 1; len >= 1; --len) {
+        if (len <= s.size() && s.compare(s.size() - len, len, marker, 0, len) == 0) return len;
+    }
+    return 0;
+}
+
+// A string value the cut took mid-way: JSON-escaped, without the closing
+// quote. Quotes and backslashes escape, control bytes keep JSON's names, the
+// rest of the text (UTF-8 included) goes out as it was written.
+void append_partial_json_string(std::string& out, std::string_view raw) {
+    out += '"';
+    for (const char ch : raw) {
+        if (ch == '"' || ch == '\\') { out += '\\'; out += ch; }
+        else if (static_cast<unsigned char>(ch) < 0x20) {
+            switch (ch) {
+                case '\n': out += "\\n"; break;
+                case '\r': out += "\\r"; break;
+                case '\t': out += "\\t"; break;
+                default: break;   // any other control byte has no JSON prefix
+            }
+        } else out += ch;
+    }
+}
+
+// i at a `"`; on true it sits right after the closing quote.
+bool read_json_string(std::string_view s, size_t& i, std::string& val) {
+    if (i >= s.size() || s[i] != '"') return false;
+    size_t p = i + 1;
+    std::string acc;
+    while (p < s.size()) {
+        if (s[p] == '\\') { if (p + 1 >= s.size()) return false; acc.push_back(s[p]); acc.push_back(s[p + 1]); p += 2; continue; }
+        if (s[p] == '"') { val = acc; i = p + 1; return true; }
+        acc.push_back(s[p++]);
+    }
+    return false;   // the string itself is still being generated
+}
+
+// i at a `"key"` plus its `:`; on true i sits after the colon. A cut before
+// either is no complete key.
+bool read_closed_key(std::string_view s, size_t& i, std::string& key) {
+    size_t p = i;
+    std::string raw;
+    if (!read_json_string(s, p, raw)) return false;
+    while (p < s.size() && (s[p] == ' ' || s[p] == '\t' || s[p] == '\r' || s[p] == '\n')) ++p;
+    if (p >= s.size() || s[p] != ':') return false;
+    try {
+        key = json::parse("\"" + raw + "\"").get<std::string>();
+    } catch (const json::exception&) {
+        key = raw;   // an unterminated escape: the bytes as written
+    }
+    i = p + 1;
+    return true;
+}
+
+// i at a JSON value; on true it sits right after the value, on false the
+// value ran to the end of the text. Braces and brackets inside strings do
+// not count (the inkling parser's scan is the same one).
+bool json_value_closed(std::string_view s, size_t& i) {
+    if (i >= s.size()) return false;
+    int depth = 0;
+    bool in_str = false, escaped = false;
+    for (; i < s.size(); ++i) {
+        const char c = s[i];
+        if (in_str) {
+            if (escaped) escaped = false;
+            else if (c == '\\') escaped = true;
+            else if (c == '"') in_str = false;
+            continue;
+        }
+        if (c == '"') in_str = true;
+        else if (c == '{' || c == '[') ++depth;
+        else if (c == '}' || c == ']') {
+            if (--depth == 0) { ++i; return true; }
+            if (depth < 0) return false;
+        }
+    }
+    return false;
+}
+
+// The Qwen JSON form: {"name": NAME[, "arguments": VALUE]}. The name is
+// complete when its string is closed and was the first member; the arguments
+// are the value's raw bytes to the cut, trailing whitespace trimmed, and ""
+// when the value was not started or not this key's.
+bool cut_qwen_json(std::string_view b, ToolCall& out) {
+    auto skip_ws = [&b](size_t& i) {
+        while (i < b.size() && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n')) ++i;
+    };
+    size_t i = 1;   // past the '{'
+    skip_ws(i);
+    std::string key;
+    if (!read_closed_key(b, i, key) || key != "name") return false;
+    skip_ws(i);
+    std::string raw;
+    if (!read_json_string(b, i, raw)) return false;   // the name is still being generated
+    try {
+        out.name = json::parse("\"" + raw + "\"").get<std::string>();
+    } catch (const json::exception&) {
+        out.name = raw;
+    }
+    skip_ws(i);
+    out.arguments.clear();
+    if (i < b.size() && b[i] == ',') {
+        ++i;
+        skip_ws(i);
+        std::string akey;
+        if (read_closed_key(b, i, akey) && akey == "arguments") {
+            skip_ws(i);   // read_closed_key left i past the ':'
+            const size_t val = i;
+            if (!json_value_closed(b, i)) out.arguments = std::string(rtrim_ws(b.substr(val)));
+            else {
+                out.arguments = std::string(rtrim_ws(b.substr(val, i - val)));
+                // the value's own closing brace doubles as the object's
+                // when it is the last member; the bytes after it are the
+                // block's cut markup either way and never a brace
+                if (i < b.size() && b[i] == '}') ++i;
+            }
+        }
+    }
+    // a codepoint the split took, left in the raw prefix, is not UTF-8 any
+    // more: it never reaches a wire field
+    out.arguments = std::string(rtrim_partial_codepoint(out.arguments));
+    return true;
+}
+
+// The Qwen XML form. Return states: no call, a cut call, and - only at a
+// natural stop whose block generated </function> - the complete call, whose
+// arguments are exactly the ones the closed block would have had. (The
+// wrapper's own closer is never there: the loop's close lookup failed.)
+// The outcome of cut_qwen_xml (and of the Qwen block cut in general).
+enum CutCall { kNoCall = 0, kCutCall, kWholeCall };
+
+int cut_qwen_xml(std::string_view body, const ToolSchemas* schemas, ParseEnd end, ToolCall& out) {
+    const size_t fn = body.find(kFnOpen);
+    if (fn == std::string_view::npos) return kNoCall;   // no complete name: content
+    const size_t name_end = body.find('>', fn + kFnOpen.size());
+    if (name_end == std::string_view::npos) return kNoCall;   // the name is still being generated
+    out.name = std::string(text::trim(body.substr(fn + kFnOpen.size(), name_end - fn - kFnOpen.size())));
+    if (out.name.empty()) return kNoCall;
+
+    // A natural stop whose block generated </function>: the call is complete,
+    // its arguments exactly the ones the closed block would have had (only the
+    // wrapper's closer is missing, which no model draws at a stop token).
+    if (end == ParseEnd::cut_call_stop && body.find(kFnClose) != std::string_view::npos) {
+        ToolCall whole;
+        whole.id = out.id;
+        if (parse_xml_body(body, schemas, whole) && !whole.name.empty()) {
+            out.name      = std::move(whole.name);
+            out.arguments = std::move(whole.arguments);
+            return kWholeCall;
+        }
+    }
+
+    const ParamTypes* types = nullptr;
+    if (schemas != nullptr) {
+        auto it = schemas->find(out.name);
+        if (it != schemas->end()) types = &it->second;
+    }
+    std::string_view params = body.substr(name_end + 1);
+    const size_t fc = params.find(kFnClose);
+    if (fc != std::string_view::npos) params = params.substr(0, fc);   // the brace goes on below
+    std::string a = "{";
+    bool first = true;
+    size_t cur = 0;
+    while (cur < params.size()) {
+        const size_t p = params.find(kParamOpen, cur);
+        if (p == std::string_view::npos) break;                       // no further parameter
+        const size_t key_end = params.find('>', p + kParamOpen.size());
+        if (key_end == std::string_view::npos) break;                 // the key is being generated
+        const std::string key(std::string(text::trim(params.substr(p + kParamOpen.size(), key_end - p - kParamOpen.size()))));
+        if (key.empty()) break;
+        const size_t v = key_end + 1;
+        const size_t vend = params.find(kParamEnd, v);
+        std::string type;
+        if (types != nullptr) {
+            auto it = types->find(key);
+            if (it != types->end()) type = it->second;   // a declared name without a type is a string
+        }
+        if (vend == std::string_view::npos) {
+            // the value runs to the cut: a string or undeclared parameter is
+            // its JSON prefix without the closing quote, every other type's
+            // value is omitted
+            if (!type.empty() && type != "string") break;
+            if (!first) a += ",";
+            a += json(key).dump() + ":";
+            append_partial_json_string(a, rtrim_partial_codepoint(strip_one_newline(params.substr(v))));
+            out.arguments = std::move(a);
+            return kCutCall;
+        }
+        json value = coerce(strip_one_newline(params.substr(v, vend - v)), type);
+        if (value.is_discarded()) break;
+        if (!first) a += ",";
+        a += json(key).dump() + ":" + value.dump();
+        first = false;
+        cur = vend + kParamEnd.size();
+    }
+    if (fc != std::string_view::npos) a += "}";   // the brace only at the function closer
+    out.arguments = std::move(a);
+    return kCutCall;
+}
+
 // The text between the markers: call:NAME{...}
 bool parse_gemma_body(std::string_view body, const ToolSchemas* schemas, ToolCall& out) {
     Cursor c{text::trim(body), 0};
@@ -286,7 +531,85 @@ bool parse_gemma_body(std::string_view body, const ToolSchemas* schemas, ToolCal
     return true;
 }
 
-ToolCallParse parse_gemma_tool_calls(std::string_view text, const ToolSchemas* schemas) {
+// The Gemma form's cut members, in generation order: a complete pair is
+// dumped as the coerced JSON, a cut delimited string of a string or undeclared
+// parameter is its prefix without the closing quote, and a cut bare value,
+// string, object or array (or a cut string of another type) is omitted. The
+// closing brace only when the object closed.
+bool cut_gemma_body(std::string_view body, const ToolSchemas* schemas, ToolCall& out) {
+    // Qwen's tag spelling also sits in Gemma 4's vocabulary and its byte `<`
+    // starts both Gemma markers: when that is where the turn ended there is no
+    // telling which block was being closed, and the call counts as not started.
+    const size_t p = partial_marker_len(body, kClose);
+    if (p == 1 && body.back() == '<') return false;
+    body = body.substr(0, body.size() - p);
+    Cursor c{text::trim(body), 0};
+    if (!c.eat("call:")) return false;
+    const size_t brace = c.s.find('{', c.i);
+    if (brace == std::string_view::npos || brace == c.i) return false;   // no complete name
+    out.name = std::string(text::trim(c.s.substr(c.i, brace - c.i)));
+    if (out.name.empty()) return false;
+    const ParamTypes* types = nullptr;
+    if (schemas != nullptr) {
+        auto it = schemas->find(out.name);
+        if (it != schemas->end()) types = &it->second;
+    }
+    c.i = brace + 1;
+    std::string a = "{";
+    bool first = true;
+    for (;;) {
+        c.skip_ws();
+        if (c.done()) break;
+        std::string key;
+        if (!read_key(c, key) || key.empty()) break;        // a cut key ends the members
+        c.skip_ws();                                        // read_key left i past the ':'
+        c.skip_ws();
+        if (c.done()) break;                                // the value was not started
+        std::string type;
+        if (types != nullptr) {
+            auto it = types->find(key);
+            if (it != types->end()) type = it->second;      // declared without a type: a string
+        }
+        json v;
+        size_t cut_str = std::string_view::npos;            // end of a cut delimited string's bytes
+        if (c.eat(markers::kGemmaStrDelim)) {
+            const size_t end = c.s.find(markers::kGemmaStrDelim, c.i);
+            if (end == std::string_view::npos) {
+                if (!type.empty() && type != "string") break;   // only strings keep their prefix
+                cut_str = c.i;
+            } else {
+                v = coerce(c.s.substr(c.i, end - c.i), type);
+                if (v.is_discarded()) break;
+                c.i = end + markers::kGemmaStrDelim.size();
+            }
+        } else if (!read_value(c, v, 0, type.empty() ? nullptr : &type) || c.done()) {
+            // a cut nested value, or a bare value the turn ended on without a
+            // delimiter: both are omitted
+            break;
+        }
+        // a cut delimited string ran to the turn's end: it goes in as the
+        // prefix it is, no delimiter after it
+        if (cut_str != std::string_view::npos) {
+            if (!first) a += ",";
+            a += json(key).dump() + ":";
+            append_partial_json_string(a, rtrim_partial_codepoint(c.s.substr(cut_str)));
+            break;
+        }
+        // a closed pair counts only once its delimiter is there
+        c.skip_ws();
+        const bool obj_end = !c.done() && c.s[c.i] == '}';
+        if (!obj_end && !c.eat(",")) break;
+        if (!first) a += ",";
+        first = false;
+        a += json(key).dump() + ":" + v.dump();
+        if (obj_end) { a += "}"; break; }
+        if (c.done()) break;                                // nothing follows the comma
+    }
+    out.arguments = std::move(a);
+    return true;
+}
+
+ToolCallParse parse_gemma_tool_calls(std::string_view text, const ToolSchemas* schemas, ParseEnd end) {
     ToolCallParse result;
     const std::string_view open_m  = markers::kGemmaToolOpen;
     const std::string_view close_m = markers::kGemmaToolClose;
@@ -302,6 +625,15 @@ ToolCallParse parse_gemma_tool_calls(std::string_view text, const ToolSchemas* s
         const size_t close      = text.find(close_m, body_start);
         if (close == std::string_view::npos) {
             result.truncated = true;
+            ToolCall call;
+            call.id = log::format("call_%zu", result.calls.size());
+            if (end != ParseEnd::text && cut_gemma_body(text.substr(body_start), schemas, call)) {
+                call.incomplete = true;
+                result.calls.push_back(std::move(call));
+                break;   // the cut block's markup is consumed
+            }
+            // Unterminated block: hand the raw remainder back rather than
+            // swallowing what the model produced.
             result.content.append(text.substr(open));
             break;
         }
@@ -341,7 +673,7 @@ std::string one_line_json_error(std::string_view what) {
     return out;
 }
 
-ToolCallParse parse_inkling_tool_calls(std::string_view text) {
+ToolCallParse parse_inkling_tool_calls(std::string_view text, ParseEnd end) {
     ToolCallParse result;
     size_t cursor = 0;
     while (cursor <= text.size()) {
@@ -367,7 +699,18 @@ ToolCallParse parse_inkling_tool_calls(std::string_view text) {
         const size_t json_start = tj + markers::kInkContentToolJson.size();
         size_t       json_end   = json_start;
         if (json_start >= text.size() || text[json_start] != '{') {
-            result.truncated     = true;
+            result.truncated = true;
+            // The marker closed but no object byte arrived: the header's name
+            // is complete, nothing of the object was generated.
+            if (end != ParseEnd::text) {
+                ToolCall call;
+                call.id         = log::format("call_%zu", result.calls.size());
+                call.name       = name;
+                call.incomplete = true;
+                result.content.append(text.substr(cursor, h - cursor));
+                result.calls.push_back(std::move(call));
+                break;
+            }
             result.reject_reason = "no '{' after the call marker";
             result.reject_offset = json_start - h;
             result.content.append(text.substr(cursor));
@@ -391,7 +734,55 @@ ToolCallParse parse_inkling_tool_calls(std::string_view text) {
             }
         }
         if (depth != 0 || in_str) {
-            result.truncated     = true;
+            result.truncated = true;
+            // The object itself reached the cut (unbalanced braces or an open
+            // string): the call marker and the header's name are complete,
+            // nothing was generated, and the block's markup is consumed.
+            if (end != ParseEnd::text) {
+                ToolCall call;
+                call.id         = log::format("call_%zu", result.calls.size());
+                call.name       = name;
+                // The "args" key inside the cut object is part of the
+                // generated call: its value is the raw prefix, byte for byte,
+                // trailing whitespace dropped. A cut before the key, a cut
+                // key, or a cut inside an earlier member's value leaves it
+                // empty.
+                size_t q = json_start + 1;
+                auto skip = [&]() {
+                    while (q < json_end && (text[q] == ' ' || text[q] == '\n' ||
+                                           text[q] == '\t' || text[q] == '\r'))
+                        ++q;
+                };
+                for (int step = 0; step < 2; ++step) {
+                    skip();
+                    if (q >= json_end || text[q] != '"') break;
+                    std::string k, val;
+                    if (!read_json_string(text, q, k)) break;   // a cut key
+                    skip();
+                    if (q >= json_end || text[q] != ':') break;
+                    ++q;
+                    skip();
+                    if (k == "args") {
+                        call.arguments = std::string(rtrim_partial_codepoint(
+                            rtrim_ws(text.substr(q, json_end - q))));
+                        break;
+                    }
+                    if (q >= json_end) break;
+                    if (text[q] == '"') {
+                        if (!read_json_string(text, q, val)) break;   // cut inside this value
+                    } else {
+                        const size_t stop = text.find_first_of(",}", q);
+                        if (stop == std::string_view::npos || stop >= json_end) break;
+                        q = stop;
+                    }
+                    if (q < json_end && text[q] == ',') { ++q; continue; }
+                    break;
+                }
+                call.incomplete = true;
+                result.content.append(text.substr(cursor, h - cursor));
+                result.calls.push_back(std::move(call));
+                break;
+            }
             result.reject_reason = in_str ? "the object never closes: a string is still open at the end of the text"
                                           : "the object never closes: unbalanced braces";
             result.reject_offset = json_end - h;
@@ -420,10 +811,33 @@ ToolCallParse parse_inkling_tool_calls(std::string_view text) {
         const bool named = parsed.is_object() && parsed.contains("name") &&
                            parsed["name"].is_string() && parsed["name"].get<std::string>() == name &&
                            parsed.contains("args") && parsed["args"].is_object();
-        const size_t end = text.substr(json_end, markers::kInkEndMessage.size()) ==
-                                   markers::kInkEndMessage
-                               ? json_end + markers::kInkEndMessage.size()
-                               : std::string_view::npos;
+        const size_t close_at = text.substr(json_end, markers::kInkEndMessage.size()) ==
+                                        markers::kInkEndMessage
+                                    ? json_end + markers::kInkEndMessage.size()
+                                    : std::string_view::npos;
+        // The object closed and the pair is valid but the block's closer
+        // never arrived: in item mode the whole generated arguments are
+        // reported and the turn is truncated. A mismatch keeps today's
+        // reject: the cut rule covers cut objects, not malformed closed ones.
+        // Bytes after the object only count as the closer's start when they
+        // are exactly a non-empty prefix of it; one, two of them are the start
+        // of any marker and mean the same reject as other trailing text.
+        const std::string_view rest = text.substr(json_end);
+        const bool closer_start = !rest.empty() && rest.size() < markers::kInkEndMessage.size() &&
+                                  rest.size() >= 3 &&
+                                  markers::kInkEndMessage.substr(0, rest.size()) == rest;
+        if (end != ParseEnd::text && named && close_at == std::string_view::npos &&
+            (rest.empty() || closer_start)) {
+            result.truncated = true;
+            ToolCall call;
+            call.id        = log::format("call_%zu", result.calls.size());
+            call.name      = name;
+            call.arguments = parsed["args"].dump();
+            call.incomplete = true;
+            result.content.append(text.substr(cursor, h - cursor));
+            result.calls.push_back(std::move(call));
+            break;
+        }
         if (!named) {
             result.truncated     = true;
             // no model text in the line: the header's name is whatever the
@@ -434,7 +848,7 @@ ToolCallParse parse_inkling_tool_calls(std::string_view text) {
             result.content.append(text.substr(cursor));
             break;
         }
-        if (end == std::string_view::npos) {
+        if (close_at == std::string_view::npos) {
             result.truncated     = true;
             result.reject_reason = "no " + std::string(markers::kInkEndMessage) + " right after the object's '}'";
             result.reject_offset = json_end - h;
@@ -447,7 +861,7 @@ ToolCallParse parse_inkling_tool_calls(std::string_view text) {
         call.arguments = parsed["args"].dump();
         result.content.append(text.substr(cursor, h - cursor));
         result.calls.push_back(std::move(call));
-        cursor = end;
+        cursor = close_at;
     }
     return result;
 }
@@ -479,7 +893,7 @@ const ToolCallTags& tool_call_tags() {
 }
 
 
-ToolCallParse parse_qwen_tool_calls(std::string_view text, const ToolSchemas* schemas) {
+ToolCallParse parse_qwen_tool_calls(std::string_view text, const ToolSchemas* schemas, ParseEnd end) {
     ToolCallParse result;
 
     size_t cursor = 0;
@@ -496,8 +910,38 @@ ToolCallParse parse_qwen_tool_calls(std::string_view text, const ToolSchemas* sc
         const size_t close      = text.find(kClose, body_start);
         if (close == std::string_view::npos) {
             // Unterminated block: hand the raw remainder back rather than
-            // swallowing what the model produced.
+            // swallowing what the model produced. In item mode the cut block
+            // is the model's work: the name plus the arguments generated up
+            // to the cut, and the block's markup is consumed.
             result.truncated = true;
+            if (end != ParseEnd::text) {
+                ToolCall call;
+                call.id = log::format("call_%zu", result.calls.size());
+                // the exact closer bounds a closed block; here any prefix of it
+                // at the end of the turn is the block's own cut markup, so the
+                // generated work ends before it
+                const std::string_view tail = text.substr(body_start);
+                std::string_view body = tail.substr(0, tail.size() - partial_marker_len(tail, kClose));
+                while (!body.empty() && (body.front() == ' ' || body.front() == '\t' ||
+                                         body.front() == '\r' || body.front() == '\n'))
+                    body.remove_prefix(1);   // the tail's own bytes, spaces included, are the model's
+                bool minted = false, whole_call = false;
+                if (!body.empty() && body.front() == '{') {
+                    minted      = cut_qwen_json(body, call);
+                    call.incomplete = true;
+                } else {
+                    const int rc = cut_qwen_xml(body, schemas, end, call);
+                    minted        = rc != kNoCall && !call.name.empty();
+                    whole_call    = rc == kWholeCall;
+                    call.incomplete = !whole_call;
+                }
+                if (minted) {
+                    // a whole call at a natural stop: no block is left open
+                    if (whole_call) result.truncated = false;
+                    result.calls.push_back(std::move(call));
+                    break;
+                }
+            }
             result.content.append(text.substr(open));
             break;
         }
@@ -526,14 +970,15 @@ ToolCallParse parse_qwen_tool_calls(std::string_view text, const ToolSchemas* sc
     return result;
 }
 
-ToolCallParse parse_tool_calls(std::string_view text, ChatDialect dialect, const ToolSchemas* schemas) {
+ToolCallParse parse_tool_calls(std::string_view text, ChatDialect dialect, const ToolSchemas* schemas, ParseEnd end) {
     if (dialect.neutral()) {   // "runs" parses no calls
         ToolCallParse plain;
         plain.content = std::string(text);
         return plain;
     }
-    if (dialect.inkling()) return parse_inkling_tool_calls(text);
-    return dialect.gemma4() ? parse_gemma_tool_calls(text, schemas) : parse_qwen_tool_calls(text, schemas);
+    if (dialect.inkling()) return parse_inkling_tool_calls(text, end);
+    return dialect.gemma4() ? parse_gemma_tool_calls(text, schemas, end)
+                            : parse_qwen_tool_calls(text, schemas, end);
 }
 
 namespace {

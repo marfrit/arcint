@@ -18,6 +18,146 @@ plugin patch series, its patch level part of the package version (`+p1` …
 was retired in 0.8.0. Citations "DESIGN §x" in the entries before 0.8.0
 point into `DESIGN.md` at the tag `openvino-history` (`docs/history.md`).
 
+## 1.9.1 — 2026-12-08
+
+Inkling 2 is served again: patch 0365 puts one bias on the indexed attention op, and with it 1.9.0's refusal at load
+is lifted. Qwen4-35B-A3B's reasoning lands in `reasoning_content`; a tool call that the turn ends inside is reported
+as cut (`--tool-call-cut`, default `item`); the tools block keeps the key order the client sent. Fifteen patches
+(0351, 0355-0368) close the op-suite cases 1.9.0 left open for this release and add their device-free cells. The
+series is 250 patches (235 in 1.9.0). The units are the operator's.
+
+**Runtime dependency:** as in 1.9.0: llama.cpp `74e7f44` (ggml-org/llama.cpp, 2026-12-03) with
+`contrib/llama.cpp/patches` applied in byte order (`apply-series.sh`), compiled into arcint; the host needs the
+OpenCL ICD loader and Intel's compute runtime. 0362 adds `GGML_OP_CONV_STATE_STORE` between `DYN_CONV` and `SLEEP`
+(`GGML_OP_COUNT` 108), so every op after it is numbered one higher than in 1.9.0: tools and libraries built against
+1.9.0's headers must be rebuilt from this tree, and the Fusionator's op map carries the new op as opaque.
+
+**Read first — what changes with no switch set:**
+- **Inkling 2 is served again.** 1.9.0 refused the `inkling2` and `inkling2_loop` architectures at load: on the
+  74e7f44 base the attention took the dense bias path with `GGML_OPENCL_FA_PORT` on and off alike. The cause
+  (`code`): the port's settle drop installs the table at the op's indexed-bias slots, and every biased op was handed
+  the compact bins-major table through the plain form, which the OpenCL gate read as the paged ring slots, so the
+  port op was refused, the indexed-bias op declined and every attention layer built the fully dense per-head mask;
+  the fallback cleared only the plain form, so a backend that read the indexed slots added the bias a second time.
+  0365 gives the op one bias: the flag form for a layer whose backend declares the port's sources, the plain
+  bins-major form (the layout the pin's plain form defines) for the others; the dense fallback and the non-FA bias
+  fold accept both layouts and the fallback leaves neither form on the op. The refusal is removed; the older check
+  that refused only with the FA port switch set is not restored. The card rows are below; the model's known items
+  are under "Known items".
+- **Qwen4-35B-A3B's reasoning lands in `reasoning_content`.** Its own template ends the generation prompt on the
+  bare think opener, and the start-state rule asked for the opener followed by a line break (the Qwen3.x layout), so
+  the 1.9.0 package answered with the whole block and the closer in `content`, on plain and tool-call turns alike. A
+  prompt that ends on the opener now starts inside the block, with or without the line break (`code`); an opener that
+  carries its own newline (Gemma 4's) is unchanged, and an Inkling 2 Mini turn still starts undecided (its template
+  writes no generation prompt; pinned in `tests/test_inkling.cpp`).
+- **A tool call that the turn ends inside is reported as cut** (`--tool-call-cut item|text`, default `item`; `/props`
+  carries the value). In `item` mode a block whose function name was completed becomes the turn's last call, flagged
+  incomplete, its arguments the bytes generated up to the cut (the XML and Gemma 4 forms as a JSON prefix in
+  generation order, complete parameters coerced against the schema). The chat routes serve `finish_reason`
+  `tool_calls` only on a natural stop whose last call is complete; the Responses route marks the cut call's item and
+  the response `incomplete` with a reason (`tool_call_unterminated`, `max_output_tokens`, `loop_guard_abort`,
+  `cancelled`) and leaves earlier calls completed; a stream ends its turn through the same parse, also on cancel.
+  `text` parses as 1.9.0 did: the markup stays in the answer. `code`, with parser, route and stream-golden cells for
+  Qwen's JSON and XML forms, Gemma 4's call form and Inkling's header form; no card row.
+- **The tools block keeps the key order the client sent** (`code`): the chat body is parsed in order and a parsed
+  tool keeps its object, as transformers' render (`tojson` with `sort_keys=false`) and llama.cpp's server do; a spec
+  built in code renders sorted as before. 1.9.0's known follow-up on the rendered bytes is closed.
+- **minja's `in` on a sequence tests membership by equality** (`code`): a member that exists but is falsy (`none`,
+  `false`, `0`, an empty string) was skipped, so Qwen4's `item.get('type') in (none, 'text')` sent a text-only
+  reasoning item down the other branch. Upstream minja has the same code (021c229), so there is no fix to take;
+  `third_party/minja/PATCHES.md` names the change.
+- **The DSA indexer cache gets its own arguments** (0357, `code`): the call's trailing two arguments landed in the
+  wrong slots, so the indexer cache asked for KV streaming on an F16 K/V cache and lost its indexer flag.
+
+**Card evidence** (`measured-here`, a release candidate: the tree without 0368 and the Inkling start-state tests,
+which change no served path (`code`); the op suites on the tree with 0368. Power uncapped, the default limit: 275 W
+on the Arc Pro B70, 200 W on the Arc Pro B60):
+- **Inkling 2 Mini** (IQ4_NL, the production unit's flags and switches, the FA port on), against the 1.8.x
+  production build in the same window:
+  - Arc Pro B70: 0 DOWNGRADE lines at load; compute buffers 1,852 MiB (1.9.0's graph: 51,219 MiB). KL against the
+    CPU base 0.005266 against 0.008307 nats with the same top-1 token 97.36 % against 96.68 % of the time at 2k;
+    0.009484 against 0.015284 nats, 97.54 % against 96.69 % at 32k. The capital, gold, hexagon and red-planet answers
+    right; the needle right at 100,000 of 120,000 tokens. Prefill at 4k 2,060 / 2,048 against 2,055 / 2,135 t/s
+    (-2.0 %, spread 3.9 %), at 32k 1,820 against 1,860 (-2.1 %, spread 2.0 %); decode at 4k 63.9 against 69.5 t/s
+    (-8.1 %, Known items). With the FA port off: the capital and the KL right, speed level.
+  - Arc Pro B60: 0 DOWNGRADE lines at load; device memory 21,656 of 24,480 MiB; the answers right; KL 0.005266 at 2k
+    and 0.009484 at 32k, the B70's values.
+  - The CSV acceptance task: at 16,000 tokens with the model card's sampling (temperature 1.0, top_k 50, top_p 1.0,
+    how the unit serves the model), 5 of 5 runs 10 of 10 on both builds (B70; little reasoning repetition on
+    either). At temperature 0 and 16,000 tokens the production build 10 of 10 and 1.9.1 0 of 10, on both cards: a
+    greedy flip (Known items). At the acceptance harness's 4,000-token cap 0 of 10 on both builds (Known items).
+- **Qwen3.8-27B agent** (the production unit's flags), Arc Pro B70, against the 1.9.0 package: the answers, the CSV
+  task 10 of 10, KL and speed show no regression.
+- **Qwen4-35B-A3B**, Arc Pro B70: the reasoning split into `reasoning_content` on a plain turn, a streamed turn, a
+  tool-call turn, with thinking off, and over a two-turn history.
+- **Op suites** (`test-backend-ops`, the B70): 6,903 of 6,903 cases right in ADD, SCALE, SILU, UNARY_SCALE_FUSION,
+  ARGSORT, TOPK_MOE, MUL_MAT_FUSION, MUL_MAT_ID and FLASH_ATTN_EXT; the FA port's dense-fallback cell OK on the
+  card. The cases 1.9.0 left open are closed: ADD with an f16 and an f32 source (0364), MUL_MAT_ID and MUL_MAT_FUSION
+  with skipped ids (0356, 0366, 0368), the f16 SCALE kernels' tail (0363; `supports_op` still takes SCALE in f32
+  only, 0405), TOPK_MOE with expert groups (0367).
+
+**The patches** (`code`; the device-free cells run in the recipe's unit tests, each seen failing on its red):
+- 0351: loader-shape red cases for the Qwen4 dense/MoE rule (tests only); `tests/python/test_qwen4_conv_metadata.py`
+  runs the converter's own rule block against a recording writer (6 tests; 4 fail with the predicate inverted).
+- 0355: the FA port's model-path cell in the patched tree's `test-llama-archs` (`--fa-port-cell`): the reserved
+  Inkling 2 graph at 1, 2, 9 and 16 rows, the port path forced through the product's own red switch;
+  `tests/python/test_fa_port_model_path.py` asserts the port's sources per row.
+- 0356: a skipped expert id leaves its MUL_MAT_ID dst row zero on every OpenCL route (the per-pair matvecs write the
+  row zero; every route-driven launch zeroes the skipped rows first).
+- 0357: the DSA indexer cache call (Read first).
+- 0358: a flash-attention variant that failed to compile stops with its name, where it died as an uncaught
+  `std::out_of_range`; a failed native quantized build takes the documented f32 fallback.
+- 0359: the MUL_MAT_ID type switch stops by name for a quantized type without an arm (Adreno compiled out, where six
+  cases fell through into other types' bodies); `GGML_TEST_KQ_ID_REFUSE=<type>` is its red.
+- 0360: `GGML_OPENCL_FA_DPAS_OPTS` carrying text prints one WARN a process with its value.
+- 0361: a CPU unit test of the decode flash-attention gate (81 checks; three red twins built with the gate's own red
+  macros); it clamps `fa_dec27_split_blocks`, which returned blocks-1 for p < 1.
+- 0362: the conv state store as one op, opt-in (`GGML_OPENCL_CONV_STORE`: unset off, `1` one op a layer, `site` one
+  op a site). A verify or decode step writes each conv site's rollback windows with a CONCAT, a slot order and a
+  SET_ROWS chain (5 launches a site, 960 a served graph); the op writes them directly. A CPU reference and an Intel
+  OpenCL kernel are twins; a layout the shared rule cannot prove, or a device without the capability, keeps the chain
+  after one DOWNGRADE line a key. Its cell: 99 checks, 69 fail on the tree without the op. No card row in this
+  release.
+- 0363: the dense f16 SCALE kernels exit the rounded work-group tail (they wrote 480 bytes past dst at
+  `[10,10,10,10]` and 192 at `[100,10,10,10]`).
+- 0364: the f16 ADD kernels add in f32 and round once, as the CPU does (109 of 330 elements one f16 ulp off before,
+  nmse 1.03e-07 against the 1e-7 bound).
+- 0365: one bias on the indexed attention op (Read first).
+- 0366, 0368: an expert id below zero is skipped on every arm: the fused MoE bias + GLU epilogue writes the row zero
+  and reads neither matmul row nor a bias row, the dst-zero kernel covers any negative id, and ten branches that
+  tested `== -1` read below zero. Every producer emits -1 or a positive id today, so 0368 changes no served path.
+- 0367: the suite does not claim the fused top-k arm for grouped expert cases (it cannot hold their 10/11-node
+  window; `validate_graph` failed 10 cases on every backend). The grouped cases run the unfused chain, as on every
+  backend but CUDA/HIP upstream.
+
+**Known items:**
+- **Inkling 2 Mini, greedy:** the CSV task at temperature 0 and 16,000 tokens reads 0 of 10 on 1.9.1 (both cards)
+  and 10 of 10 on the 1.8.x production build: 1.9.1's one greedy trajectory reasons past the cap. With the model
+  card's sampling, how the unit serves it, 5 of 5 runs read 10 of 10, both builds alike (`measured-here`, above).
+- **Inkling 2 Mini, decode at 4k -8.1 %** on the Arc Pro B70 (63.9 against 69.5 t/s, greedy, against the 1.8.x
+  production build), with the DSpark acceptance lower in that cell (the capital prompt 0.37 against 0.49). A separate
+  profiled request (`measured-here`, B70, unitrace device time: a 1,024-token decode at the model card's sampling)
+  shows a verify step costing 4.8 % more kernel time (35.68 against 34.05 ms): an f32 copy kernel takes a slower path
+  on the new llama.cpp base (+1.22 ms a step), and a Hadamard rotation (FWHT) the 1.8.x build does not run adds 0.40
+  ms a step. Kernel time a token is level there (20.45 against 20.52 ms) because that request needed fewer verify
+  steps (0.573 against 0.603 a token). The -8.1 % is not located yet; the work is in 1.9.2.
+- **Inkling 2 Mini and a 4,000-token budget:** at effort none Inkling reasons past the acceptance harness's 4,000-token
+  cap, 0 of 10 on 1.9.1 and the production build alike (pre-existing, a budget limit); the task needs 16,000 tokens
+  for this model.
+- **Two decode DOWNGRADE keys on Inkling 2 Mini**, pre-existing: `MUL_MAT f32 k=16 cols=16+ generic` (48 a verify
+  step) and `SSM_CONV_ADD chain not-adjacent` (16 a verify step); the production build has them at the same rate.
+  Accepted since the Inkling bring-up. Their price (`measured-here`, unitrace device time, B70): MUL_MAT f32 k=16 on
+  the generic path 0.69 % of Inkling's decode device time, the conv chain 0.10-0.28 %.
+  Pre-existing since 1.8.x, accepted, measured at no more than 1 % of decode; a fix is planned for 1.9.2.
+- **The census tool's FDINFO row** is empty: fdinfo shows no device memory for any process on the test host's
+  driver. That is a defect of the measuring tool, not of arcint.
+- **1.9.0's accepted losses stay open:** no change in 1.9.1 aims at the agent's prefill (-2.5 % at 4k, -1.9 % at 32k
+  against 1.8.4) or Flash-Next's prefill at 32k (-20.6 %, the MTP head's prompt-time work). The agent measures level
+  against 1.9.0. Flash-Next on the release build against its production build (`measured-here`, Arc Pro B70
+  uncapped, the same window): the same answers, the CSV task 10 of 10 (production 8 of 10, card sampling, three runs,
+  the lowest score), the expert misses on the CPU on all 48 layers; decode at 4k 41.6 against 35.6 t/s (+16.9 %),
+  prefill at 32k 656 / 666 against 806 / 816 t/s (-18.5 %, the accepted loss).
+
 ## 1.9.0 — 2026-12-07
 
 The llama.cpp pin moves from `3e4dfa8` (2026-10-15) to upstream `74e7f44` (2026-12-03), with the series ported

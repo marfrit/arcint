@@ -1,6 +1,9 @@
+#include "api/handlers.h"
 #include "core/chat.h"
 #include "core/dialect.h"
 #include "core/markers.h"
+#include "core/toolcall.h"
+#include "exec/backend.h"
 #include "exec/chat_json.h"
 #include "harness.h"
 
@@ -9,6 +12,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 // minja declares `using json = nlohmann::ordered_json` at global scope, which
 // clashes with `using nlohmann::json`; this file keeps to ordered_json, as
@@ -50,8 +54,8 @@ std::string render(const ChatRequest& req) {
     minja::chat_template_inputs in;
     in.messages              = chat_messages_json(req, object_arguments, d.names_tool_results());
     in.add_generation_prompt = true;
-    const nlohmann::json tools = chat_tools_json(req);
-    if (!tools.is_null()) in.tools = nlohmann::ordered_json(tools);
+    const nlohmann::ordered_json tools = chat_tools_json(req);
+    if (!tools.is_null()) in.tools = tools;
     if (!ctx.empty()) in.extra_context = nlohmann::ordered_json(ctx);
     minja::chat_template_options opts;
     opts.apply_polyfills = false;
@@ -158,6 +162,37 @@ TEST(qwen4_template_tool_calls_and_results_reordered) {
                  "@S@assistant\n@T@"));
 }
 
+// A tool spec's key order as the client sent it: `name` before `description`
+// inside `function`, and the schema's own `type`, `required`, `properties`
+// order. The render dumps the tool spec as the request carried it, which is
+// what transformers' render of the same request writes (its `tojson` keeps
+// dict order). Mutation: parse the body with nlohmann::json, or spell the tool
+// block in code, and the keys come out sorted (`description` before `name`,
+// `properties` before `type`), unlike the Python render.
+TEST(qwen4_template_tool_keys_keep_client_order) {
+    // The body as a client writes it: the tool object's keys in its own order.
+    const nlohmann::ordered_json body = nlohmann::ordered_json::parse(R"({
+        "model": "qwen4-35b-a3b",
+        "messages": [{"role": "user", "content": "Weather in Berlin?"}],
+        "tools": [{"type": "function", "function": {
+            "name": "get_weather",
+            "description": "Current weather for a city",
+            "parameters": {"type": "object", "required": ["city"],
+                           "properties": {"city": {"type": "string"}}}}}]
+    })");
+    ChatRequest req;
+    CHECK(!parse_chat_request(body, req).has_value());
+    CHECK_EQ(render(req),
+             expand("@S@system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to "
+                    "assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML "
+                    "tags:\n<tools>\n"
+                    R"({"type": "function", "function": {"name": "get_weather", "description": "Current weather for a city", "parameters": {"type": "object", "required": ["city"], "properties": {"city": {"type": "string"}}}}})"
+                    "\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-"
+                    "name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>@E@\n"
+                    "@S@user\nWeather in Berlin?@E@\n"
+                    "@S@assistant\n@T@"));
+}
+
 // The template's caps probe renders through the same filter: with it the
 // template is seen to take tool calls with object arguments (the case above
 // depends on it: string arguments make the template raise).
@@ -219,4 +254,351 @@ TEST(minja_sort_filter_pinned_divergences) {
     CHECK_EQ(render_inline("{{ ['\u00e9', '\u00c9'] | sort | join }}"), std::string("\u00c9\u00e9"));
     // Where they agree: lowercase non-ASCII after ASCII. Jinja2: E,f,Z,\u00e9.
     CHECK_EQ(render_inline("{{ ['\u00e9', 'E', 'f', 'Z'] | sort | join(',') }}"), std::string("E,f,Z,\u00e9"));
+}
+
+// ---- the answer's split on the real template ---------------------------------
+//
+// The generation prompt ends in the opener with no line break after it (the
+// cases above), so the model writes only the closer. Measured on the 1.9.0
+// package: `content` carried the whole block and the closer ("... Answer:
+// Paris.@/T@Paris" in this file's spelling), no
+// `reasoning_content`; a tool-call turn parsed its call and still put the
+// reasoning and the closer into `content`. The start-state rule asked for the
+// opener plus a line break, the Qwen3.x layout. Every case below renders the
+// prompt through the vendored template and runs prepare_chat with the
+// non-streamed and the streamed route on the same scripted pieces.
+
+namespace {
+
+// The think and call tags as single tokens (the ids are this stub's; the
+// with_ids=false arm spells every tag as text, so the split's text rule decides).
+constexpr int kOpenId      = 248068;
+constexpr int kCloseId     = 248069;
+constexpr int kCallOpenId  = 248058;
+constexpr int kCallCloseId = 248059;
+constexpr int kEogId       = 248046;
+
+using Script = std::vector<std::pair<std::string, int>>;
+
+class Qwen4Backend final : public Backend {
+public:
+    Qwen4Backend(Script script, bool with_ids) : script_(std::move(script)), with_ids_(with_ids) {
+        status_.id          = "qwen4-35b-a3b";
+        status_.served_id   = "qwen4-35b-a3b";
+        status_.n_ctx_train = kStubNCtxTrain;
+        status_.loaded      = true;
+        status_.stub        = true;
+        status_.n_ctx       = 8192;
+        status_.dialect     = dialect_from_template(qwen4_template(), ChatDialect(ChatDialect::Qwen));
+    }
+    const ModelStatus& status() const override { return status_; }
+    Tokenizer&         tokenizer() override { return tok_; }
+    std::string        render_chat(const ChatRequest& req) const override {
+        rendered_ = render(req);
+        return rendered_;
+    }
+    ThinkBlockIds think_block_ids(ChatDialect) const override {
+        ThinkBlockIds ids;
+        if (with_ids_) {
+            ids.open_close_ids = {{kOpenId, kCloseId}};
+            ids.open_ids       = {kOpenId};
+            ids.close_ids      = {kCloseId};
+        } else {
+            ids.open_close_ids = {{-1, -1}};
+        }
+        ids.open_tags  = {std::string(markers::kThinkOpen)};
+        ids.close_tags = {std::string(markers::kThinkClose)};
+        ids.eog        = {kEogId};
+        return ids;
+    }
+    FinishReason generate(const GenerationInput&, int, const TokenCallback& on_piece, GenerationStats& stats) override {
+        for (const auto& [piece, id] : script_) {
+            ++stats.completion_tokens;
+            if (on_piece(piece, id) != Control::Continue) return FinishReason::Stop;
+        }
+        return FinishReason::Stop;
+    }
+    const std::string& rendered() const { return rendered_; }
+
+private:
+    struct Tok final : public Tokenizer {
+        std::vector<int> encode(std::string_view) override { return {}; }
+        std::string      decode(const std::vector<int>&) override { return {}; }
+        std::string      decode_one(int) override { return {}; }
+        int              eos_id() const override { return kEogId; }
+    } tok_;
+    Script              script_;
+    bool                with_ids_;
+    ModelStatus         status_;
+    mutable std::string rendered_;
+};
+
+nlohmann::json weather_tools() {
+    return nlohmann::json::array(
+        {{{"type", "function"},
+          {"function",
+           {{"name", "get_weather"},
+            {"description", "Current weather for a city"},
+            {"parameters",
+             {{"type", "object"},
+              {"properties", {{"city", {{"type", "string"}}}}},
+              {"required", nlohmann::json::array({"city"})}}}}}}});
+}
+
+nlohmann::json q4_body(bool thinking, bool tools) {
+    nlohmann::json b = {{"messages", nlohmann::json::array({{{"role", "user"}, {"content", "What is the capital of France?"}}})},
+                        {"chat_template_kwargs", {{"enable_thinking", thinking}}}};
+    if (tools) b["tools"] = weather_tools();
+    return b;
+}
+
+struct Q4Out {
+    std::string    reasoning, content;
+    bool           content_null = false;
+    nlohmann::json calls        = nlohmann::json::array();
+    bool           think_open   = false;
+};
+
+Q4Out q4_run(const Script& script, bool with_ids, bool thinking, bool tools, bool stream) {
+    Config        cfg;
+    Qwen4Backend  backend(script, with_ids);
+    api::SlotPool slots{1};
+    api::Context  ctx;
+    cfg.stub    = true;
+    ctx.cfg     = &cfg;
+    ctx.backend = &backend;
+    ctx.slots   = &slots;
+    api::PreparedChat prep;
+    Q4Out             o;
+    const auto        err = api::prepare_chat(ctx, q4_body(thinking, tools), prep);
+    CHECK(!err.has_value());
+    if (err.has_value()) return o;
+    CHECK(backend.rendered().rfind("THROW: ", 0) != 0);
+    o.think_open = prep.think_open;
+    if (!stream) {
+        const api::HttpResult r = api::run_chat(ctx, prep, 0);
+        CHECK_EQ(r.status, 200);
+        if (r.status != 200) return o;
+        const nlohmann::json& msg = r.body["choices"][0]["message"];
+        if (msg.contains("reasoning_content") && msg["reasoning_content"].is_string())
+            o.reasoning = msg["reasoning_content"].get<std::string>();
+        if (msg["content"].is_string()) o.content = msg["content"].get<std::string>();
+        o.content_null = msg["content"].is_null();
+        if (msg.contains("tool_calls")) o.calls = msg["tool_calls"];
+        return o;
+    }
+    api::stream_chat(ctx, prep, 0, [&](std::string_view frame) {
+        if (frame.rfind("data: ", 0) != 0) return true;
+        std::string payload(frame.substr(6));
+        while (!payload.empty() && payload.back() == '\n') payload.pop_back();
+        if (payload == "[DONE]") return true;
+        const nlohmann::json j = nlohmann::json::parse(payload);
+        if (!j.contains("choices")) return true;
+        for (const nlohmann::json& c : j["choices"]) {
+            if (!c.contains("delta")) continue;
+            const nlohmann::json& d = c["delta"];
+            if (d.contains("reasoning_content")) o.reasoning += d["reasoning_content"].get<std::string>();
+            if (d.contains("content") && d["content"].is_string()) o.content += d["content"].get<std::string>();
+            if (d.contains("tool_calls"))
+                for (const nlohmann::json& tc : d["tool_calls"]) o.calls.push_back(tc);
+        }
+        return true;
+    });
+    return o;
+}
+
+std::string close_tag() { return std::string(markers::kThinkClose); }
+
+// The measured reply: the block's text, the closer, the answer.
+Script paris_script(bool with_ids) {
+    const std::string c = close_tag();
+    Script s = {{"The user asks: capital of France.", 1000}, {" Answer: Paris.", 1001}};
+    if (with_ids) s.emplace_back(c, kCloseId);
+    else {
+        s.emplace_back(c.substr(0, 4), 30);   // a closer spelled across two pieces
+        s.emplace_back(c.substr(4), 31);
+    }
+    s.emplace_back("Paris", 1002);
+    return s;
+}
+
+Script tool_script(bool with_ids) {
+    const ToolCallTags& t = tool_call_tags();
+    Script s = {{"I'll use the tool.", 1000}, {close_tag(), with_ids ? kCloseId : 32}};
+    s.emplace_back(std::string(t.open), with_ids ? kCallOpenId : 40);
+    s.emplace_back("\n" + std::string(t.fn_open) + "get_weather>\n" + std::string(t.param_open) + "city>\nHamburg\n" +
+                       std::string(t.param_end) + "\n" + std::string(t.fn_close) + "\n",
+                   300);
+    s.emplace_back(std::string(t.close), with_ids ? kCallCloseId : 41);
+    return s;
+}
+
+}  // namespace
+
+TEST(qwen4_template_prompt_start_state) {
+    ChatRequest req;
+    req.model = "qwen4-35b-a3b";
+    req.messages.push_back({"user", "What is the capital of France?", {}, {}, {}, {}, {}});
+    const ChatDialect q = dialect_from_template(qwen4_template(), ChatDialect(ChatDialect::Qwen));
+    CHECK(q.kind == ChatDialect::Qwen);
+    // thinking on (the template's default): the prompt ends in the bare opener
+    const std::string on = render(req);
+    CHECK(api::prompt_ends_inside_think_block(on, q));
+    CHECK(!api::prompt_ends_after_think_block(on, q));
+    // thinking off: an empty block, closed by the template
+    req.enable_thinking     = false;
+    req.has_enable_thinking = true;
+    const std::string off   = render(req);
+    CHECK(!api::prompt_ends_inside_think_block(off, q));
+    CHECK(api::prompt_ends_after_think_block(off, q));
+    // the Qwen3.x layout (opener, line break) is unchanged, and the Gemma table
+    // still ignores the Qwen opener
+    CHECK(api::prompt_ends_inside_think_block(std::string("x") + std::string(markers::kThinkOpen) + "\n", q));
+    CHECK(!api::prompt_ends_inside_think_block(std::string("x") + std::string(markers::kThinkOpen),
+                                               ChatDialect(ChatDialect::Gemma4)));
+}
+
+TEST(qwen4_template_plain_reply_splits_reasoning_from_content) {
+    for (const bool with_ids : {true, false}) {
+        for (const bool stream : {false, true}) {
+            const Q4Out o = q4_run(paris_script(with_ids), with_ids, /*thinking=*/true, /*tools=*/false, stream);
+            CHECK(o.think_open);
+            CHECK_EQ(o.reasoning, std::string("The user asks: capital of France. Answer: Paris."));
+            CHECK_EQ(o.content, std::string("Paris"));
+        }
+    }
+}
+
+TEST(qwen4_template_tool_call_turn_keeps_reasoning_out_of_content) {
+    for (const bool with_ids : {true, false}) {
+        for (const bool stream : {false, true}) {
+            const Q4Out o = q4_run(tool_script(with_ids), with_ids, /*thinking=*/true, /*tools=*/true, stream);
+            CHECK(o.think_open);
+            CHECK_EQ(o.reasoning, std::string("I'll use the tool."));
+            CHECK_EQ(o.content, std::string());
+            if (!stream) CHECK(o.content_null);
+            CHECK_EQ(o.calls.size(), 1u);
+            if (o.calls.size() != 1u) continue;
+            CHECK_EQ(o.calls[0]["function"]["name"].get<std::string>(), std::string("get_weather"));
+            if (!stream) {
+                CHECK_EQ(nlohmann::json::parse(o.calls[0]["function"]["arguments"].get<std::string>())["city"]
+                             .get<std::string>(),
+                         std::string("Hamburg"));
+            }
+        }
+    }
+}
+
+TEST(qwen4_template_thinking_off_reply_is_content) {
+    // the template closed the block: the answer is content, nothing is reasoning
+    for (const bool stream : {false, true}) {
+        const Q4Out o = q4_run({{"Paris", 1002}}, true, /*thinking=*/false, /*tools=*/false, stream);
+        CHECK(!o.think_open);
+        CHECK_EQ(o.reasoning, std::string());
+        CHECK_EQ(o.content, std::string("Paris"));
+    }
+}
+
+// ---- preserve_thinking: what goes back into the prompt -----------------------
+//
+// The template replays an earlier turn's reasoning_content with
+// preserve_thinking=true (its default) and drops it for turns before the last
+// user message with false, keeping an empty block. Expected texts: Python
+// Jinja2 3.1.6, set up as at the top of this file, on the same messages.
+
+namespace {
+ChatRequest preserve_plain(bool preserve) {
+    ChatRequest req;
+    req.model = "qwen4-35b-a3b";
+    req.messages.push_back({"user", "What is the capital of France?", {}, {}, {}, {}, {}});
+    ChatMessage a;
+    a.role      = "assistant";
+    a.content   = "Paris.";
+    a.reasoning = "The user asks for France's capital.";
+    req.messages.push_back(a);
+    req.messages.push_back({"user", "And of Germany?", {}, {}, {}, {}, {}});
+    req.preserve_thinking     = preserve;
+    req.has_preserve_thinking = true;
+    return req;
+}
+
+ChatRequest preserve_tools(bool preserve, bool loop_open) {
+    ChatRequest req;
+    req.model = "qwen4-35b-a3b";
+    req.messages.push_back({"user", "Weather in Hamburg?", {}, {}, {}, {}, {}});
+    ChatMessage call;
+    call.role       = "assistant";
+    call.reasoning  = "I'll use the tool.";
+    call.tool_calls = {{"call_0", "get_weather", R"({"city":"Hamburg"})"}};
+    req.messages.push_back(call);
+    req.messages.push_back({"tool", "4 C", {}, "", "call_0", {}, {}});
+    if (!loop_open) {
+        ChatMessage a;
+        a.role      = "assistant";
+        a.content   = "It is 4 C.";
+        a.reasoning = "The tool answered.";
+        req.messages.push_back(a);
+        req.messages.push_back({"user", "And tomorrow?", {}, {}, {}, {}, {}});
+    }
+    req.tools.push_back({"get_weather", "Current weather for a city",
+                         nlohmann::json::parse(R"({"type":"object","properties":{"city":{"type":"string"}},)"
+                                               R"("required":["city"]})")});
+    req.preserve_thinking     = preserve;
+    req.has_preserve_thinking = true;
+    return req;
+}
+
+std::string tools_system() {
+    return "@S@system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to "
+           "assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML "
+           "tags:\n<tools>\n"
+           R"({"function": {"description": "Current weather for a city", "name": "get_weather", "parameters": )"
+           R"({"properties": {"city": {"type": "string"}}, "required": ["city"], "type": "object"}}, "type": "function"})"
+           "\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-"
+           "name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>@E@\n";
+}
+
+std::string hamburg_call() {
+    return "<tool_call>\n<function=get_weather>\n<parameter=city>\nHamburg\n</parameter>\n</function>\n</tool_call>";
+}
+}  // namespace
+
+TEST(qwen4_template_preserve_thinking_plain_history) {
+    CHECK_EQ(render(preserve_plain(true)),
+             expand("@S@system\nReasoning effort is set to high.@E@\n"
+                    "@S@user\nWhat is the capital of France?@E@\n"
+                    "@S@assistant\n@T@The user asks for France's capital.@/T@Paris.@E@\n"
+                    "@S@user\nAnd of Germany?@E@\n"
+                    "@S@assistant\n@T@"));
+    CHECK_EQ(render(preserve_plain(false)),
+             expand("@S@system\nReasoning effort is set to high.@E@\n"
+                    "@S@user\nWhat is the capital of France?@E@\n"
+                    "@S@assistant\n@T@@/T@Paris.@E@\n"
+                    "@S@user\nAnd of Germany?@E@\n"
+                    "@S@assistant\n@T@"));
+}
+
+TEST(qwen4_template_preserve_thinking_tool_history) {
+    CHECK_EQ(render(preserve_tools(true, false)),
+             expand(tools_system() + "@S@user\nWeather in Hamburg?@E@\n"
+                    "@S@assistant\n@T@I'll use the tool.@/T@" + hamburg_call() + "@E@\n"
+                    "@S@tool\n4 C\n@E@\n"
+                    "@S@assistant\n@T@The tool answered.@/T@It is 4 C.@E@\n"
+                    "@S@user\nAnd tomorrow?@E@\n"
+                    "@S@assistant\n@T@"));
+    CHECK_EQ(render(preserve_tools(false, false)),
+             expand(tools_system() + "@S@user\nWeather in Hamburg?@E@\n"
+                    "@S@assistant\n@T@@/T@" + hamburg_call() + "@E@\n"
+                    "@S@tool\n4 C\n@E@\n"
+                    "@S@assistant\n@T@@/T@It is 4 C.@E@\n"
+                    "@S@user\nAnd tomorrow?@E@\n"
+                    "@S@assistant\n@T@"));
+    // the loop in progress: the call turn follows the last user message, so its
+    // reasoning stays with either setting
+    const std::string loop = expand(tools_system() + "@S@user\nWeather in Hamburg?@E@\n"
+                                    "@S@assistant\n@T@I'll use the tool.@/T@" + hamburg_call() + "@E@\n"
+                                    "@S@tool\n4 C\n@E@\n"
+                                    "@S@assistant\n@T@");
+    CHECK_EQ(render(preserve_tools(true, true)), loop);
+    CHECK_EQ(render(preserve_tools(false, true)), loop);
 }

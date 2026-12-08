@@ -38,6 +38,11 @@ struct ToolCall {
     std::string id;
     std::string name;
     std::string arguments;  // compact JSON object, as OpenAI defines the field
+    // --tool-call-cut item (DESIGN-190): the call's block ran to the end of the
+    // turn's text after its function name was complete. Only the last call of a
+    // parse can be incomplete; its `arguments` are the generated prefix and are
+    // valid JSON only when they were generated in full.
+    bool        incomplete = false;
 };
 
 // tool name -> (parameter name -> JSON type from the declared schema).
@@ -74,10 +79,23 @@ struct ToolCallParse {
 // "<opener> block rejected: <reason> (at byte N of the block)".
 std::string tool_call_reject_message(const ToolCallParse& parsed, ChatDialect dialect);
 
+// How a parse treats a block that runs to the end of the text (DESIGN-190).
+//   text           the block is returned as content (`truncated`), as always.
+//   cut_call       the turn ended on its budget, the loop guard or a cancel: a
+//                  block whose function name is complete is the last call,
+//                  `incomplete`, its arguments the generated prefix; without a
+//                  complete name the block is content, as with `text`.
+//   cut_call_stop  the turn ended on a natural stop: as cut_call, except that an
+//                  XML-form block whose function closer was generated is a
+//                  complete call with today's arguments (only the wrapper's
+//                  closer is missing).
+enum class ParseEnd { text, cut_call, cut_call_stop };
+
 // `schemas` is optional. When present, the XML form's string parameter values
 // are coerced to the declared JSON types; without it every value stays a
 // string, which is the true reading of the wire format.
-ToolCallParse parse_qwen_tool_calls(std::string_view text, const ToolSchemas* schemas = nullptr);
+ToolCallParse parse_qwen_tool_calls(std::string_view text, const ToolSchemas* schemas = nullptr,
+                                    ParseEnd end = ParseEnd::text);
 
 // Gemma 4's form (ChatDialect::Gemma4): its own tool-call marker pair around
 // the word call, a colon, the function name and a brace-delimited list of
@@ -87,8 +105,9 @@ ToolCallParse parse_qwen_tool_calls(std::string_view text, const ToolSchemas* sc
 // the string delimiter is read too). Where `schemas` declares a parameter a
 // string, a bare value is kept as the string it was written as.
 // Dispatches on the dialect: Gemma4 takes the form above, every other dialect
-// the Qwen forms, so a caller passes the loaded model's dialect and nothing else.
-ToolCallParse parse_tool_calls(std::string_view text, ChatDialect dialect, const ToolSchemas* schemas = nullptr);
+// the Qwen forms, Inkling its own; `end` as in parse_qwen_tool_calls.
+ToolCallParse parse_tool_calls(std::string_view text, ChatDialect dialect, const ToolSchemas* schemas = nullptr,
+                               ParseEnd end = ParseEnd::text);
 
 // Tool call ids unique across turns. A template may look a tool result's
 // function name up by its tool_call_id over the whole history (Inkling 2 Mini's

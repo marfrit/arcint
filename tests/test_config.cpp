@@ -1434,3 +1434,28 @@ TEST(config_kv_resident_is_refused_for_serving_without_the_opt_in) {
     CHECK(run({"--gguf", "/m/q.gguf"}, cfg4).ok);   // no budget: nothing changes
     CHECK_EQ(cfg4.llama_kv_resident_mib, 0);
 }
+
+// T11 (DESIGN-190): --tool-call-cut item|text, default item; any other value,
+// or none, is refused at startup with one message; the help names the flag
+TEST(config_tool_call_cut_takes_item_or_text) {
+    Config d;
+    CHECK(run({"--stub"}, d).ok);
+    CHECK_EQ(d.tool_call_cut, std::string("item"));
+    Config t;
+    CHECK(run({"--stub", "--tool-call-cut", "text"}, t).ok);
+    CHECK_EQ(t.tool_call_cut, std::string("text"));
+    Config i;
+    CHECK(run({"--stub", "--tool-call-cut", "item"}, i).ok);
+    CHECK_EQ(i.tool_call_cut, std::string("item"));
+    for (const char* bad : {"bogus", "Item", ""}) {
+        Config b;
+        const ArgParse r = run({"--stub", "--tool-call-cut", bad}, b);
+        CHECK(!r.ok);
+        CHECK_EQ(r.error, std::string("--tool-call-cut takes item (the default) or text"));
+    }
+    Config m;
+    const ArgParse r = run({"--stub", "--tool-call-cut"}, m);
+    CHECK(!r.ok);
+    CHECK_EQ(r.error, std::string("--tool-call-cut takes item (the default) or text"));
+    CHECK(usage_text().find("--tool-call-cut") != std::string::npos);
+}

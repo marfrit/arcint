@@ -491,8 +491,14 @@ const char* request_field_refusal_reason(const char* field) {
     return nullptr;
 }
 
-std::optional<std::string> parse_chat_request(const json& body, ChatRequest& out) {
-    if (!body.is_object()) return "request body must be a JSON object";
+std::optional<std::string> parse_chat_request(const nlohmann::ordered_json& wire, ChatRequest& out) {
+    if (!wire.is_object()) return "request body must be a JSON object";
+    // The field readers below read values, not key order, and take
+    // nlohmann::json. This one sorted view of the arrived body serves them;
+    // reading each of them from `wire` would copy the whole body per call. The
+    // order is kept where it reaches a template: the tool objects are read from
+    // `wire` itself (below).
+    const json body = wire;
 
     ChatRequest req;
     if (auto e = read_result_changing_fields(body)) return e;
@@ -557,10 +563,14 @@ std::optional<std::string> parse_chat_request(const json& body, ChatRequest& out
         ++index;
     }
 
-    if (body.contains("tools") && !body["tools"].is_null()) {
-        if (!body["tools"].is_array()) return "tools must be an array";
+    // The tool objects are read from the arrived document, not the sorted view:
+    // their key order is what the template renders (§3.7's own source of
+    // truth), and a client that wrote `name` before `description` (or its
+    // schema's keys in its own order) must see that order in the prompt.
+    if (wire.contains("tools") && !wire["tools"].is_null()) {
+        if (!wire["tools"].is_array()) return "tools must be an array";
         size_t ti = 0;
-        for (const json& t : body["tools"]) {
+        for (const nlohmann::ordered_json& t : wire["tools"]) {
             if (!t.is_object()) return log::format("tools[%zu] must be an object", ti);
             if (t.contains("type") && t["type"].is_string() &&
                 t["type"].get<std::string>() != "function") {
@@ -569,7 +579,7 @@ std::optional<std::string> parse_chat_request(const json& body, ChatRequest& out
             if (!t.contains("function") || !t["function"].is_object()) {
                 return log::format("tools[%zu].function is required", ti);
             }
-            const json& fn = t["function"];
+            const nlohmann::ordered_json& fn = t["function"];
             if (!fn.contains("name") || !fn["name"].is_string()) {
                 return log::format("tools[%zu].function.name is required", ti);
             }
@@ -579,7 +589,11 @@ std::optional<std::string> parse_chat_request(const json& body, ChatRequest& out
             if (fn.contains("description") && fn["description"].is_string()) {
                 spec.description = fn["description"].get<std::string>();
             }
-            spec.parameters = fn.contains("parameters") ? fn["parameters"] : json::object();
+            // The grammar and the schema readers take the sorted field view (a
+            // nlohmann::json), unchanged from before; the object above is what
+            // the template dumps, in the client's key order.
+            spec.parameters = fn.contains("parameters") ? json(fn["parameters"]) : json::object();
+            spec.tool_json = t;
             req.tools.push_back(std::move(spec));
             ++ti;
         }

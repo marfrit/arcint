@@ -167,6 +167,17 @@ TEST(props_reports_the_slot_loan_state) {
     CHECK_EQ(lgc::api::props(ctx).at("slot_loan").at("state").get<std::string>(), std::string("out"));
 }
 
+// T11 (DESIGN-190): /props names the --tool-call-cut the server runs
+TEST(props_reports_the_tool_call_cut) {
+    FakeBackend backend;
+    Config      cfg;
+    SlotPool    slots(1);
+    Context     ctx{&cfg, &backend, &slots};
+    CHECK_EQ(lgc::api::props(ctx).value("tool_call_cut", std::string("absent")), std::string("item"));
+    cfg.tool_call_cut = "text";
+    CHECK_EQ(lgc::api::props(ctx).value("tool_call_cut", std::string("absent")), std::string("text"));
+}
+
 TEST(props_reports_the_served_file_and_what_the_backend_knows) {
     Config cfg;
     cfg.llama_mtp = 3;

@@ -24,7 +24,7 @@ DEFAULT = "tail (0288)"
 ON_WORDS = "`1`, `on`, `true`, `yes`: item C alone, exactly as card-proven"
 READER = "ggml_cl_conv_add_wanted(ggml_inkling_switch_env(GGML_INKLING_SWITCH_FUSE_CONV_ADD))"
 UNSET = re.compile(r'static const char \* const ggml_inkling_switch_unset\[GGML_INKLING_SWITCH_COUNT\] = \{([^}]*)\};')
-UNSET_WANT = ["on", "f32", "on", "on", "tail", "off"]
+UNSET_WANT = ["on", "f32", "on", "on", "tail", "off", "off"]
 
 
 class ConvAddDefaultText(unittest.TestCase):

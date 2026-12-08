@@ -1,0 +1,123 @@
+0355: the FA port's model-path cell: the slot carries the table the model passes, as the reserved graph sees it
+
+diff --git a/tests/test-llama-archs.cpp b/tests/test-llama-archs.cpp
+index 389abf17d..bbae71153 100644
+--- a/tests/test-llama-archs.cpp
++++ b/tests/test-llama-archs.cpp
+@@ -202,6 +202,8 @@ static void usage(char ** argv) {
+     LOG("                           nodes at 1, 4 and 16 rows and the model's own lines; -b puts the layers on that device\n");
+     LOG("  --conv-store-cell        The conv state store's small source in the direct layout against the full CONCAT:\n");
+     LOG("                           the bytes of every window the store reads, n_rs_seq 0 and 3, 1..8 and 1024 tokens\n");
++    LOG("  --fa-port-cell           The FA port's sources on the model path: the reserved graph's nodes at 1, 2, 9\n");
++    LOG("                           and 16 rows, on the CPU; the runner sets GGML_OPENCL_FA_PORT (and the RED guard text)\n");
+     LOG("  -h, --help               Show this help message\n\n");
+     LOG("Examples:\n");
+     LOG("  %s\n", argv[0]);
+@@ -1693,6 +1695,80 @@ static int test_dyn_conv_cell(const size_t seed, const float stdev, const char *
+     return 0;
+ }
+ 
++// The FA port's sources on the model path. The port's switch and the layer guard are read by the
++// model's reader sites (src/models/inkling2.cpp) into function-local statics, so ONE process reads
++// ONE text: the runner sets GGML_OPENCL_FA_PORT and, for the guard-0 form, GGML_OPENCL_FA_PORT_RED=5.
++// This mode has no parse of its own, no getenv and no setenv; it prints what the reserved graph
++// holds. The model is the file's tiny inkling2_loop one, with no device (every layer is the CPU's,
++// whose registry declares no "ggml_backend_flash_attn_port_sources", so the guarded form attaches
++// nothing), a context with flash attention enabled and n_ubatch 64. The port's graph is a prompt
++// batch's only: rows > 8 attach the sources, 1 and 2 rows keep today's graph whatever the switches
++// say. The guard-0 form attaches the sources on a CPU layer too; the CPU's supports_op answers yes
++// for the src 6/7 indexed bias and does not read the port's sources, so fa_port_settle keeps them.
++// The guarded form has no source at all and the op takes today's table.
++// The device-free asserts are on the slot assignment: the RED form has port_src == flash_nodes at
++// rows 9 and 16 (every attention node attached) and port_src 0 at rows 1 and 2, and the tree before
++// the slot assignment aborts the rows-9 reserve; the guarded form has port_src 0 at every row.
++// The dense fallback is not a device-free assertion - it needs a layer backend whose supports_op
++// declines the port op. Card arm:
++//   GGML_OPENCL_FA_PORT=1 GGML_OPENCL_FA_PORT_RED=5 build/bin/test-llama-archs -s 1 -b <opencl device> --fa-port-cell
++// expects dense_fallback >= 1 at rows 9 and 16; on the CPU the sources stay, so it is 0.
++// One line a row count: the FLASH_ATTN nodes carrying the port's per-query sinks (src[18]), the
++// dense fallback nodes (kq_mask_rel_pos), all FLASH_ATTN nodes, and the node count. The context is
++// kept alive to the end of the mode, as the switch cell's is.
++static int test_fa_port_cell(const size_t seed, const float stdev) {
++    gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_INKLING2_LOOP, true);
++
++    llama_model_params model_params = llama_model_default_params();
++    model_params.progress_callback = silent_model_load_progress;
++    ggml_backend_dev_t devs[1] = { nullptr };   // no device: every layer stays the CPU's
++    model_params.devices = devs;
++
++    tensor_data_params tensor_params = { seed, stdev };
++    llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tensor_params, model_params));
++    if (!model) {
++        LOG_ERR("%s: failed to create the inkling2_loop model\n", __func__);
++        return 1;
++    }
++
++    std::vector<llama_context_ptr> ctxs;
++    for (const uint32_t rows : { 1u, 2u, 9u, 16u }) {
++        llama_context_params ctx_params = llama_context_default_params();
++        ctx_params.n_ctx           = 0;
++        ctx_params.n_threads       = 4;
++        ctx_params.n_threads_batch = 4;
++        ctx_params.n_ubatch        = 64;
++        ctx_params.n_ubatch_reserve = 1;   // the construction reserves stay one row
++        ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
++        llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
++        if (!lctx) {
++            LOG_ERR("%s: failed to create the context of %u rows\n", __func__, rows);
++            return 1;
++        }
++
++        ggml_cgraph * gf = llama_graph_reserve(lctx.get(), rows, 1, rows);
++        if (!gf) {
++            LOG_ERR("%s: failed to reserve the graph of %u rows\n", __func__, rows);
++            return 1;
++        }
++        int port_src = 0, dense_fallback = 0, flash_nodes = 0;
++        const int n_nodes = ggml_graph_n_nodes(gf);
++        for (int i = 0; i < n_nodes; i++) {
++            const ggml_tensor * node = ggml_graph_node(gf, i);
++            if (node->op == GGML_OP_FLASH_ATTN_EXT) {
++                flash_nodes++;
++                port_src += node->src[18] != nullptr ? 1 : 0;   // the port's per-query sinks
++            }
++            dense_fallback += strcmp(node->name, "kq_mask_rel_pos") == 0 ? 1 : 0;
++        }
++        printf("fa-port-cell rows=%u port_src=%d dense_fallback=%d flash_nodes=%d nodes=%d\n",
++               rows, port_src, dense_fallback, flash_nodes, n_nodes);
++        fflush(stdout);
++        ctxs.push_back(std::move(lctx));   // its graph must stay allocated
++    }
++    return 0;
++}
++
+ // 0295: the conv state store's small source (the direct layout, C4). The store (llama-graph.cpp,
+ // build_conv_state_store) copies, from the conv's input x [n_cols + T, C, S], the last n_cols columns (n_rs_seq 0) or
+ // K = n_rs_seq + 1 windows of n_cols columns, the last one ending at x's last column (the rollback slots). In the
+@@ -2676,6 +2752,7 @@ int main(int argc, char ** argv) {
+     bool switch_cell = false;
+     bool dyn_conv_cell = false;
+     bool conv_store_cell = false;
++    bool fa_port_cell = false;
+     bool     rs_rollback   = false;
+     uint32_t rs_cell_rs    = 0;
+     uint32_t rs_cell_batch = 0;
+@@ -2775,6 +2852,8 @@ int main(int argc, char ** argv) {
+             dyn_conv_cell = true;
+         } else if (strcmp(argv[i], "--conv-store-cell") == 0) {
+             conv_store_cell = true;
++        } else if (strcmp(argv[i], "--fa-port-cell") == 0) {
++            fa_port_cell = true;
+         } else {
+             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
+             usage(argv);
+@@ -2818,6 +2897,9 @@ int main(int argc, char ** argv) {
+         if (conv_store_cell) {
+             return test_conv_store_cell(seed);
+         }
++        if (fa_port_cell) {
++            return test_fa_port_cell(seed, stdev);
++        }
+         if (kv_shift) {
+             return test_kv_shift(arch_filter, seed, stdev, verbosity);
+         }

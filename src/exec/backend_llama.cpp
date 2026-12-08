@@ -699,8 +699,6 @@ public:
         const DoryOptions dory_opt{ cfg.llama_dory_loops, cfg.llama_dory_kv, cfg.llama_dory_max_loops };
         {
             const std::string arch_pre = gguf_architecture(cfg.gguf_path);
-            if (const std::string no = inkling2_refusal(arch_pre); !no.empty())
-                throw std::runtime_error(no);
             if (const std::string no = dory_option_refusal(arch_pre, cfg.llama_mtp > 0 || !cfg.llama_mtp_gguf.empty(),
                                                            cfg.llama_dflash_on(), cfg.llama_layer_split > 0, dory_opt,
                                                            cfg.tts || !cfg.mmproj_path.empty());

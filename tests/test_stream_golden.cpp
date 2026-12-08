@@ -142,6 +142,14 @@ std::vector<Case> cases() {
     v.push_back({"length_in_call", prompt_off(),
                  {{"Let me.\n", 7}, {s(t.open), kCallOpenId}, {"\n" + s(t.fn_open) + "run_q", 300}},
                  FinishReason::Length, true});
+    // a length cut inside a call's arguments (DESIGN-190): under
+    // --tool-call-cut item the call is the last one, incomplete, its arguments
+    // the prefix; under text the markup is content, the base's frames
+    v.push_back({"length_in_call_args", prompt_off(),
+                 {{"Let me.\n", 7},
+                  {s(t.open), kCallOpenId},
+                  {"\n" + s(t.fn_open) + "run_query>\n" + s(t.param_open) + "sql>\nSELECT 1 WHER", 300}},
+                 FinishReason::Length, true});
     // a length cut inside the reasoning, a code point split across pieces
     v.push_back({"length_in_reasoning", prompt_on(), {{"weigh ", 5}, {"it \xc3", 6}, {"\xa9t", 7}},
                  FinishReason::Length, false});
@@ -168,16 +176,17 @@ struct Fixture {
     GoldenBackend backend;
     api::SlotPool slots{1};
     api::Context  ctx;
-    explicit Fixture(const Case& c) : backend(c) {
+    explicit Fixture(const Case& c, const char* cut = "item") : backend(c) {
         cfg.stub    = true;
+        cfg.tool_call_cut = cut;
         ctx.cfg     = &cfg;
         ctx.backend = &backend;
         ctx.slots   = &slots;
     }
 };
 
-std::string chat_frames(const Case& c) {
-    Fixture fx(c);
+std::string chat_frames(const Case& c, const char* cut = "item") {
+    Fixture fx(c, cut);
     json    b = {{"messages", json::array({{{"role", "user"}, {"content", "hi"}}})}, {"stream", true}};
     if (c.tools) b["tools"] = chat_tools();
     if (c.stop_end) b["stop"] = json::array({"END"});
@@ -191,8 +200,8 @@ std::string chat_frames(const Case& c) {
     return normalise(frames);
 }
 
-std::string response_frames(const Case& c) {
-    Fixture fx(c);
+std::string response_frames(const Case& c, const char* cut = "item") {
+    Fixture fx(c, cut);
     json    b = {{"model", "stub"}, {"input", "hi"}, {"stream", true}, {"max_output_tokens", 64}};
     if (c.tools)
         b["tools"] = json::array({{{"type", "function"},
@@ -245,6 +254,24 @@ TEST(stream_golden_frames_are_pinned) {
         }
     }
     ::unsetenv("ARCINT_RAW_TRACE");
+}
+
+// --tool-call-cut text (DESIGN-190) restores the base's frames byte for byte:
+// every case's frames equal the pinned ones, except a turn that ends inside a
+// named call block, whose text frames are pinned apart (text_<route>_<case>,
+// taken from the base before the switch existed)
+TEST(stream_golden_frames_text_mode_are_todays) {
+    ::unsetenv("ARCINT_RAW_TRACE");
+    for (const Case& c : cases()) {
+        const std::string pre = c.name == "length_in_call_args" ? "text_" : "";
+        const std::string chat = chat_frames(c, "text");
+        CHECK_EQ(chat_frames(c, "text"), chat);
+        check_golden(pre + "chat_" + c.name, chat);
+        if (c.stop_end) continue;
+        const std::string resp = response_frames(c, "text");
+        CHECK_EQ(response_frames(c, "text"), resp);
+        check_golden(pre + "responses_" + c.name, resp);
+    }
 }
 
 namespace {

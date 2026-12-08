@@ -36,9 +36,14 @@ void send_json(httplib::Response& res, int status, const json& body) {
     res.set_content(api::dump_json(body), "application/json");
 }
 
-bool read_json(const httplib::Request& req, httplib::Response& res, json& out) {
+// Parses the body into the caller's document type: the chat route keeps the
+// keys in the order the client sent them (nlohmann::ordered_json, the tool
+// specs' order reaches the template), the other routes read the sorted
+// nlohmann::json their fields are.
+template <typename Document>
+bool read_json(const httplib::Request& req, httplib::Response& res, Document& out) {
     try {
-        out = json::parse(req.body);
+        out = Document::parse(req.body);
     } catch (const json::exception& e) {
         send_json(res, 400,
                   api::invalid_request(log::format("request body is not valid JSON: %s",
@@ -451,7 +456,7 @@ void HttpServer::Impl::route() {
     });
 
     svr->Post("/v1/chat/completions", [this](const httplib::Request& req, httplib::Response& res) {
-        json body;
+        nlohmann::ordered_json body;
         if (!read_json(req, res, body)) return;
 
         auto prep = std::make_shared<api::PreparedChat>();

@@ -747,6 +747,7 @@ public:
     bool            input_error    = false;   // generate() throws an InputError, the route's 400
     bool            throw_after    = false;
     size_t          throw_at       = 0;
+    size_t          cancel_at      = SIZE_MAX;   // a cancel by id before this piece (deterministic)
     GenerationStats counters{};
 
     const ModelStatus& status() const override { return st_; }
@@ -767,6 +768,10 @@ public:
         }
         for (size_t i = 0; i < pieces.size(); ++i) {
             if (throw_after && i == throw_at) throw std::runtime_error("backend exploded");
+            if (i == cancel_at) {
+                stats.abort_cause = AbortCause::Cancelled;
+                return FinishReason::Abort;
+            }
             if (in.cancel && in.cancel->load(std::memory_order_relaxed)) {
                 stats.abort_cause = AbortCause::Cancelled;
                 return FinishReason::Abort;
@@ -4126,4 +4131,514 @@ TEST(responses_force_nonempty_content_unit_default_promotes_end_to_end) {
     CHECK_EQ(res.status, 200);
     if (res.status != 200) return;
     CHECK_EQ(item_text(res.body["output"], "message"), std::string("deep thought"));
+}
+
+// ------------------------------------------------ --tool-call-cut (DESIGN-190)
+//
+// A call whose block runs to the end of the turn's text after its function name
+// is the turn's last call, incomplete (Responses: a function_call item with
+// status incomplete, the last item; chat: the last tool_calls entry, and
+// finish_reason names the stop, never "tool_calls"). Every earlier item is
+// completed. --tool-call-cut text keeps the base's answers. The turn: prose, a
+// complete read_file call, and a write_file call cut inside its arguments.
+// Red cases (ARCINT_TOOLCUT_RED): 1 the cut branch skipped, 5 the stream's calls
+// take the turn's status, 6 every non-streamed item takes it, 7 the chat routes'
+// finish rule of the base, 8 the cut call not numbered, 9 the cancelled stream
+// without the end-of-turn parse, 10 the text mode applying the status rule.
+namespace {
+
+std::string cut_tc(std::string_view s) { return std::string(s); }
+
+const char* const kCutArgs = "{\"path\": \"b.py\", \"content\": \"x = 1";
+
+std::vector<std::pair<std::string, int>> cut_turn_pieces() {
+    const ToolCallTags& t = tool_call_tags();
+    return {{"Sure.\n", 1},
+            {cut_tc(t.open), 2},
+            {"\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"a\"}}\n", 3},
+            {cut_tc(t.close), 4},
+            {"\n", 5},
+            {cut_tc(t.open), 6},
+            {std::string("\n{\"name\": \"write_file\", \"arguments\": ") + "{\"path\": \"b.py\", \"content\": \"x = 1", 7}};
+}
+
+// the cut call's markup as the text mode returns it
+std::string cut_markup() {
+    return cut_tc(tool_call_tags().open) + "\n{\"name\": \"write_file\", \"arguments\": " + kCutArgs;
+}
+
+json cut_tools_response() {
+    json out = json::array();
+    for (const char* name : {"read_file", "write_file"})
+        out.push_back({{"type", "function"}, {"name", name}, {"parameters", {{"type", "object"}, {"properties", json::object()}}}});
+    return out;
+}
+
+json cut_tools_chat() {
+    json out = json::array();
+    for (const char* name : {"read_file", "write_file"})
+        out.push_back({{"type", "function"},
+                       {"function", {{"name", name}, {"parameters", {{"type", "object"}, {"properties", json::object()}}}}}});
+    return out;
+}
+
+json cut_response_body(bool stream) {
+    return {{"model", "stub"}, {"input", "write it"}, {"tools", cut_tools_response()}, {"stream", stream},
+            {"max_output_tokens", 256}};
+}
+
+json cut_chat_body(bool stream) {
+    return {{"model", "stub"},
+            {"messages", json::array({{{"role", "user"}, {"content", "write it"}}})},
+            {"tools", cut_tools_chat()},
+            {"stream", stream},
+            {"max_tokens", 256}};
+}
+
+// One output item as these cases compare it. Read with value(): a missing key
+// is an empty string, never a throw out of the case.
+struct CutItem {
+    std::string type, status, call_id, name, arguments, text;
+};
+
+std::string str_at(const json& j, const char* key) {
+    return j.is_object() && j.contains(key) && j[key].is_string() ? j[key].get<std::string>() : std::string();
+}
+
+std::vector<CutItem> cut_items(const json& output) {
+    std::vector<CutItem> out;
+    if (!output.is_array()) return out;
+    for (const json& item : output) {
+        CutItem c;
+        c.type      = str_at(item, "type");
+        c.status    = str_at(item, "status");
+        c.call_id   = str_at(item, "call_id");
+        c.name      = str_at(item, "name");
+        c.arguments = str_at(item, "arguments");
+        if (item.contains("content") && item["content"].is_array() && !item["content"].empty())
+            c.text = str_at(item["content"][0], "text");
+        out.push_back(std::move(c));
+    }
+    return out;
+}
+
+void check_cut_items(const std::vector<CutItem>& got, const std::vector<CutItem>& want) {
+    CHECK_EQ(got.size(), want.size());
+    for (size_t i = 0; i < got.size() && i < want.size(); ++i) {
+        CHECK_EQ(got[i].type, want[i].type);
+        CHECK_EQ(got[i].status, want[i].status);
+        CHECK_EQ(got[i].call_id, want[i].call_id);
+        CHECK_EQ(got[i].name, want[i].name);
+        CHECK_EQ(got[i].arguments, want[i].arguments);
+        CHECK_EQ(got[i].text, want[i].text);
+    }
+}
+
+// the items of the cut turn under item, with the turn's terminal status on the last
+std::vector<CutItem> cut_turn_items() {
+    return {{"message", "completed", "", "", "", "Sure.\n\n"},
+            {"function_call", "completed", "call_0", "read_file", "{\"path\":\"a\"}", ""},
+            {"function_call", "incomplete", "call_1", "write_file", kCutArgs, ""}};
+}
+
+// the terminal event of a streamed Responses turn (completed or incomplete)
+const json* cut_terminal(const Sse& s) {
+    for (size_t i = s.events.size(); i-- > 0;)
+        if (s.events[i].first == "response.completed" || s.events[i].first == "response.incomplete")
+            return &s.events[i].second;
+    return nullptr;
+}
+
+std::string cut_reason(const json& resource) {
+    return resource.contains("incomplete_details") && resource["incomplete_details"].is_object()
+               ? str_at(resource["incomplete_details"], "reason")
+               : std::string();
+}
+
+struct CutResponse {
+    int  status = 0;
+    json body;   // the non-streamed body, or the streamed terminal resource
+    Sse  sse;
+};
+
+CutResponse cut_run_response(ReplayFixture& fx, bool stream) {
+    CutResponse out;
+    ResponseRequest r;
+    parse_ok(cut_response_body(stream), r);
+    PreparedResponse p;
+    if (api::prepare_response(fx.ctx, std::move(r), p).has_value()) return out;
+    if (!stream) {
+        const api::HttpResult res = api::run_response(fx.ctx, p, 0);
+        out.status = res.status;
+        out.body   = res.body;
+        return out;
+    }
+    std::vector<std::string> raw;
+    api::stream_response(fx.ctx, p, 0, [&](std::string_view frame) {
+        raw.emplace_back(frame);
+        return true;
+    });
+    out.sse = parse_sse(raw);
+    if (const json* t = cut_terminal(out.sse)) {
+        out.status = 200;
+        out.body   = (*t)["response"];
+    }
+    return out;
+}
+
+// A chat turn as these cases read it: the answer text, the tool_calls entries
+// and the finish_reason, streamed or not
+struct CutChat {
+    int         status = 0;
+    bool        content_null = false;
+    std::string content;
+    json        calls = json::array();
+    std::string finish;
+};
+
+CutChat cut_run_chat(ReplayFixture& fx, bool stream) {
+    CutChat         out;
+    PreparedChat    prep;
+    if (api::prepare_chat(fx.ctx, cut_chat_body(stream), prep).has_value()) return out;
+    if (!stream) {
+        const api::HttpResult r = api::run_chat(fx.ctx, prep, 0);
+        out.status = r.status;
+        if (r.status != 200) return out;
+        const json& choice  = r.body["choices"][0];
+        const json& message = choice["message"];
+        out.content_null    = message.contains("content") && message["content"].is_null();
+        out.content         = str_at(message, "content");
+        if (message.contains("tool_calls") && message["tool_calls"].is_array()) out.calls = message["tool_calls"];
+        out.finish = str_at(choice, "finish_reason");
+        return out;
+    }
+    api::stream_chat(fx.ctx, prep, 0, [&](std::string_view frame) {
+        constexpr std::string_view kData = "data: ";
+        if (frame.substr(0, kData.size()) != kData) return true;
+        std::string payload(frame.substr(kData.size()));
+        while (!payload.empty() && payload.back() == '\n') payload.pop_back();
+        if (payload == "[DONE]") return true;
+        const json c = json::parse(payload, nullptr, false);
+        if (!c.is_object() || !c.contains("choices") || !c["choices"].is_array() || c["choices"].empty()) return true;
+        const json& choice = c["choices"][0];
+        if (choice.contains("delta") && choice["delta"].is_object()) {
+            const json& d = choice["delta"];
+            out.content += str_at(d, "content");
+            if (d.contains("tool_calls") && d["tool_calls"].is_array())
+                for (const json& tc : d["tool_calls"]) out.calls.push_back(tc);
+        }
+        if (choice.contains("finish_reason") && choice["finish_reason"].is_string())
+            out.finish = choice["finish_reason"].get<std::string>();
+        return true;
+    });
+    out.status = 200;
+    return out;
+}
+
+std::string call_field(const json& call, const char* key) {
+    if (!call.is_object() || !call.contains("function") || !call["function"].is_object()) return {};
+    return str_at(call["function"], key);
+}
+
+}  // namespace
+
+// T2: the streamed Responses turn: the cut call's events after the complete
+// call's, the cut call incomplete and last, every earlier item completed, no
+// markup in any output_text delta, response.incomplete
+TEST(toolcut_responses_stream_cut_call_is_the_last_item_incomplete) {
+    StreamFixture fx(false, false, /*tools=*/true);
+    fx.backend.pieces = cut_turn_pieces();
+    fx.backend.reason = FinishReason::Length;
+    const Sse s = parse_sse(fx.run());
+    check_framing(s);
+    CHECK(s.done);
+    for (const auto& [name, body] : s.events)
+        if (name == "response.output_text.delta") CHECK(str_at(body, "delta").find('<') == std::string::npos);
+    int added = -1;
+    for (size_t i = 0; i < s.events.size(); ++i)
+        if (s.events[i].first == "response.output_item.added" && str_at(s.events[i].second["item"], "name") == "write_file")
+            added = static_cast<int>(i);
+    CHECK(added >= 0);
+    if (added < 0) return;
+    const size_t a = static_cast<size_t>(added);
+    const json&  item = s.events[a].second["item"];
+    CHECK_EQ(str_at(item, "status"), std::string("in_progress"));
+    CHECK_EQ(str_at(item, "arguments"), std::string(""));
+    CHECK_EQ(str_at(item, "call_id"), std::string("call_1"));
+    CHECK_EQ(s.events.size(), a + 5);
+    if (s.events.size() != a + 5) return;
+    CHECK_EQ(s.events[a + 1].first, std::string("response.function_call_arguments.delta"));
+    CHECK_EQ(str_at(s.events[a + 1].second, "delta"), std::string(kCutArgs));
+    CHECK_EQ(s.events[a + 2].first, std::string("response.function_call_arguments.done"));
+    CHECK_EQ(str_at(s.events[a + 2].second, "arguments"), std::string(kCutArgs));
+    CHECK_EQ(s.events[a + 3].first, std::string("response.output_item.done"));
+    CHECK_EQ(str_at(s.events[a + 3].second["item"], "status"), std::string("incomplete"));
+    CHECK_EQ(s.events[a + 4].first, std::string("response.incomplete"));
+    const json& term = s.events[a + 4].second["response"];
+    CHECK_EQ(str_at(term, "status"), std::string("incomplete"));
+    CHECK_EQ(cut_reason(term), std::string("max_output_tokens"));
+    check_cut_items(cut_items(term["output"]), cut_turn_items());
+}
+
+// T3: the non-streamed Responses turn: the same items and statuses as the stream's terminal resource
+TEST(toolcut_responses_non_stream_items_equal_the_stream) {
+    ReplayFixture fx(/*with_store=*/false);
+    fx.backend.pieces = cut_turn_pieces();
+    fx.backend.reason = FinishReason::Length;
+    const CutResponse plain = cut_run_response(fx, false);
+    CHECK_EQ(plain.status, 200);
+    CHECK_EQ(str_at(plain.body, "status"), std::string("incomplete"));
+    CHECK_EQ(cut_reason(plain.body), std::string("max_output_tokens"));
+    check_cut_items(cut_items(plain.body["output"]), cut_turn_items());
+    const CutResponse streamed = cut_run_response(fx, true);
+    CHECK_EQ(streamed.status, 200);
+    check_cut_items(cut_items(streamed.body["output"]), cut_items(plain.body["output"]));
+}
+
+// T4: the streamed chat turn: the cut call is the last tool_calls entry, no
+// content delta carries markup, finish "length"; a length turn whose only
+// calls are complete says "length" too (the base masked it as "tool_calls")
+TEST(toolcut_chat_stream_cut_call_is_the_last_entry_finish_length) {
+    ReplayFixture fx(/*with_store=*/false);
+    fx.backend.pieces = cut_turn_pieces();
+    fx.backend.reason = FinishReason::Length;
+    const CutChat c = cut_run_chat(fx, true);
+    CHECK_EQ(c.status, 200);
+    CHECK_EQ(c.content, std::string("Sure.\n\n"));
+    CHECK_EQ(c.finish, std::string("length"));
+    CHECK_EQ(c.calls.size(), size_t{2});
+    if (c.calls.size() == 2) {
+        CHECK(c.calls[1].value("index", -1) == 1);
+        CHECK_EQ(str_at(c.calls[1], "id"), std::string("call_1"));
+        CHECK_EQ(call_field(c.calls[1], "name"), std::string("write_file"));
+        CHECK_EQ(call_field(c.calls[1], "arguments"), std::string(kCutArgs));
+        CHECK_EQ(call_field(c.calls[0], "arguments"), std::string("{\"path\":\"a\"}"));
+    }
+    // the masking case: the cut is before a complete name, one complete call
+    auto masked = cut_turn_pieces();
+    masked.back().first = "\n{\"name\": \"wri";
+    fx.backend.pieces = masked;
+    const CutChat m = cut_run_chat(fx, true);
+    CHECK_EQ(m.finish, std::string("length"));
+    CHECK_EQ(m.calls.size(), size_t{1});
+    CHECK_EQ(m.content, "Sure.\n\n" + cut_tc(tool_call_tags().open) + "\n{\"name\": \"wri");
+}
+
+// T5: the non-streamed chat turn: the same as T4; content null when the rest is blank
+TEST(toolcut_chat_non_stream_cut_call_is_the_last_entry_finish_length) {
+    ReplayFixture fx(/*with_store=*/false);
+    fx.backend.pieces = cut_turn_pieces();
+    fx.backend.reason = FinishReason::Length;
+    const CutChat c = cut_run_chat(fx, false);
+    CHECK_EQ(c.status, 200);
+    CHECK_EQ(c.content, std::string("Sure.\n\n"));
+    CHECK_EQ(c.finish, std::string("length"));
+    CHECK_EQ(c.calls.size(), size_t{2});
+    if (c.calls.size() == 2) {
+        CHECK_EQ(str_at(c.calls[1], "id"), std::string("call_1"));
+        CHECK_EQ(call_field(c.calls[1], "name"), std::string("write_file"));
+        CHECK_EQ(call_field(c.calls[1], "arguments"), std::string(kCutArgs));
+    }
+    auto bare = cut_turn_pieces();
+    bare.erase(bare.begin());   // no prose: the rest is the newline between the blocks
+    fx.backend.pieces = bare;
+    const CutChat b = cut_run_chat(fx, false);
+    CHECK(b.content_null);
+    CHECK_EQ(b.calls.size(), size_t{2});
+    CHECK_EQ(b.finish, std::string("length"));
+    auto masked = cut_turn_pieces();
+    masked.back().first = "\n{\"name\": \"wri";
+    fx.backend.pieces = masked;
+    const CutChat m = cut_run_chat(fx, false);
+    CHECK_EQ(m.finish, std::string("length"));
+    CHECK_EQ(m.calls.size(), size_t{1});
+}
+
+// T6: the ids: after call_0 and call_1 in the history, the complete call is
+// call_2 and the cut call call_3, on every route, the same for the same request
+namespace {
+std::vector<std::string> cut_ids_response_stream(ReplayFixture& fx, const json& body) {
+    ResponseRequest r;
+    parse_ok(body, r);
+    PreparedResponse p;
+    std::vector<std::string> ids;
+    if (api::prepare_response(fx.ctx, std::move(r), p).has_value()) return ids;
+    std::vector<std::string> raw;
+    api::stream_response(fx.ctx, p, 0, [&](std::string_view frame) {
+        raw.emplace_back(frame);
+        return true;
+    });
+    const Sse s = parse_sse(raw);
+    for (const auto& [name, ev] : s.events)
+        if (name == "response.output_item.added" && str_at(ev["item"], "type") == "function_call")
+            ids.push_back(str_at(ev["item"], "call_id"));
+    std::vector<std::string> done;
+    if (const json* t = cut_terminal(s))
+        for (const CutItem& c : cut_items((*t)["response"]["output"]))
+            if (c.type == "function_call") done.push_back(c.call_id);
+    CHECK(done == ids);
+    return ids;
+}
+}  // namespace
+
+TEST(toolcut_ids_follow_the_history_on_every_route) {
+    const std::string cut_block = cut_tc(tool_call_tags().open) + "\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"b";
+    const std::vector<std::string> want = {"call_2", "call_3"};
+    using Route = std::vector<std::string> (*)(ReplayFixture&, const json&);
+    const std::vector<std::pair<Route, json (*)(bool, bool)>> routes = {
+        {chat_ids_run, chat_body}, {chat_ids_stream, chat_body}, {response_ids_run, response_body},
+        {cut_ids_response_stream, response_body}};
+    for (size_t i = 0; i < routes.size(); ++i) {
+        ReplayFixture fx(/*with_store=*/false);
+        fx.backend.pieces = {{read_call_block(), 1}, {"\n" + cut_block, 2}};
+        fx.backend.reason = FinishReason::Length;
+        const bool stream = i == 1 || i == 3;
+        const std::vector<std::string> got = routes[i].first(fx, routes[i].second(true, stream));
+        CHECK(got == want);
+        CHECK(routes[i].first(fx, routes[i].second(true, stream)) == got);
+    }
+}
+
+// T7: a loop-guard abort, a stop inside the block and a cancel by id: the cut
+// call is the last item, incomplete, the response incomplete with the stop's
+// reason; the cancelled stream gives the non-streamed items
+TEST(toolcut_loop_stop_and_cancel_end_states) {
+    const std::vector<std::pair<FinishReason, std::string>> ends = {{FinishReason::Loop, "loop_guard_abort"},
+                                                                    {FinishReason::Stop, "tool_call_unterminated"}};
+    for (const auto& [reason, why] : ends) {
+        StreamFixture fx(false, false, /*tools=*/true);
+        fx.backend.pieces = cut_turn_pieces();
+        fx.backend.reason = reason;
+        const Sse s = parse_sse(fx.run());
+        check_framing(s);
+        CHECK(!s.events.empty());
+        if (s.events.empty()) continue;
+        CHECK_EQ(s.events.back().first, std::string("response.incomplete"));
+        const json& term = s.events.back().second["response"];
+        CHECK_EQ(cut_reason(term), why);
+        check_cut_items(cut_items(term["output"]), cut_turn_items());
+        ReplayFixture rf(/*with_store=*/false);
+        rf.backend.pieces = cut_turn_pieces();
+        rf.backend.reason = reason;
+        const CutResponse plain = cut_run_response(rf, false);
+        CHECK_EQ(plain.status, 200);
+        CHECK_EQ(str_at(plain.body, "status"), std::string("incomplete"));
+        CHECK_EQ(cut_reason(plain.body), why);
+        check_cut_items(cut_items(plain.body["output"]), cut_turn_items());
+    }
+    // a cancel by id after the cut call's last piece
+    auto pieces = cut_turn_pieces();
+    pieces.push_back({"\"", 8});
+    ReplayFixture rf(/*with_store=*/false);
+    rf.backend.pieces    = pieces;
+    rf.backend.cancel_at = pieces.size() - 1;
+    const CutResponse streamed = cut_run_response(rf, true);
+    CHECK_EQ(streamed.status, 200);
+    CHECK_EQ(cut_reason(streamed.body), std::string("cancelled"));
+    bool named = false;
+    for (const auto& [name, body] : streamed.sse.events) named = named || name == "arcint:response.cancelled";
+    CHECK(named);
+    const CutResponse plain = cut_run_response(rf, false);
+    CHECK_EQ(plain.status, 200);
+    CHECK_EQ(cut_reason(plain.body), std::string("cancelled"));
+    check_cut_items(cut_items(plain.body["output"]), cut_turn_items());
+    check_cut_items(cut_items(streamed.body["output"]), cut_items(plain.body["output"]));
+}
+
+// T8: --tool-call-cut text keeps the base's answers on the four routes: the cut
+// markup is answer text, every item takes the turn's status, chat says
+// "tool_calls" when a complete call parsed
+TEST(toolcut_text_mode_keeps_todays_answers) {
+    ReplayFixture fx(/*with_store=*/false);
+    fx.cfg.tool_call_cut = "text";
+    fx.backend.pieces    = cut_turn_pieces();
+    fx.backend.reason    = FinishReason::Length;
+    const std::vector<CutItem> today = {{"message", "incomplete", "", "", "", "Sure.\n\n" + cut_markup()},
+                                        {"function_call", "incomplete", "call_0", "read_file", "{\"path\":\"a\"}", ""}};
+    for (bool stream : {false, true}) {
+        const CutResponse r = cut_run_response(fx, stream);
+        CHECK_EQ(r.status, 200);
+        CHECK_EQ(str_at(r.body, "status"), std::string("incomplete"));
+        CHECK_EQ(cut_reason(r.body), std::string("max_output_tokens"));
+        check_cut_items(cut_items(r.body["output"]), today);
+        const CutChat c = cut_run_chat(fx, stream);
+        CHECK_EQ(c.status, 200);
+        CHECK_EQ(c.content, "Sure.\n\n" + cut_markup());
+        CHECK_EQ(c.calls.size(), size_t{1});
+        CHECK_EQ(c.finish, std::string("tool_calls"));
+    }
+}
+
+// T10: token mode: the tool_call span ends truncated as before, one token
+// event per token, the cut call item present, the text shadow without the block
+TEST(toolcut_token_mode_spans_tokens_and_the_cut_item) {
+    StreamFixture fx(false, false, /*tools=*/true);
+    fx.req.token_mode = true;
+    fx.prep.req       = fx.req;
+    fx.backend.pieces = {{"Sure", 1}, {"\n", 2}, {"<tool", 3}, {"_call", 4}, {">", 5},
+                         {"\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"a", 6}};
+    fx.backend.reason = FinishReason::Length;
+    const Sse s = parse_sse(fx.run());
+    check_framing(s);
+    const auto toks = all_events(s, "arcint:token");
+    CHECK_EQ(toks.size(), size_t{6});
+    for (size_t i = 0; i < toks.size(); ++i) CHECK((*toks[i]).value("token_index", -1) == static_cast<int>(i));
+    const auto spans = all_events(s, "arcint:span");
+    CHECK_EQ(spans.size(), size_t{2});
+    if (spans.size() == 2) {
+        CHECK_EQ(str_at(*spans[0], "phase"), std::string("start"));
+        CHECK((*spans[0]).value("token_index", -1) == 4);
+        CHECK_EQ(str_at(*spans[1], "phase"), std::string("end"));
+        CHECK((*spans[1]).value("token_index", -1) == 5);
+        CHECK((*spans[1])["detail"].value("truncated", false));
+    }
+    std::string shadow;
+    for (const auto& [name, body] : s.events)
+        if (name == "response.output_text.delta") shadow += str_at(body, "delta");
+    CHECK_EQ(shadow, std::string("Sure\n"));
+    const json* term = cut_terminal(s);
+    CHECK(term != nullptr);
+    if (term == nullptr) return;
+    CHECK_EQ(str_at((*term)["response"], "status"), std::string("incomplete"));
+    check_cut_items(cut_items((*term)["response"]["output"]),
+                    {{"message", "completed", "", "", "", "Sure\n"},
+                     {"function_call", "incomplete", "call_0", "read_file", "{\"path\": \"a", ""}});
+}
+
+// T12: a continuation of a turn with a cut call, and an input function_call
+// whose arguments are not JSON: both served (the arguments replayed as the
+// string they are), never a 400 (a tripwire of the base's acceptance)
+TEST(toolcut_continuation_takes_a_cut_call_and_non_json_arguments) {
+    ReplayFixture fx;
+    fx.backend.pieces = cut_turn_pieces();
+    fx.backend.reason = FinishReason::Length;
+    json first = cut_response_body(false);
+    const std::string id = fx.prepare_run(first);
+    CHECK(!id.empty());
+    if (id.empty()) return;
+    fx.backend.pieces = {{"done", 1}};
+    fx.backend.reason = FinishReason::Stop;
+    const json next = {{"model", "stub"},
+                       {"previous_response_id", id},
+                       {"tools", cut_tools_response()},
+                       {"input", json::array({{{"type", "function_call_output"}, {"call_id", "call_0"}, {"output", "a"}}})},
+                       {"max_output_tokens", 256}};
+    CHECK(!fx.prepare_run(next).empty());
+    const json direct = {
+        {"model", "stub"},
+        {"tools", cut_tools_response()},
+        {"input", json::array({{{"type", "message"}, {"role", "user"}, {"content", "write it"}},
+                               {{"type", "function_call"}, {"call_id", "call_7"}, {"name", "write_file"}, {"arguments", kCutArgs}},
+                               {{"type", "function_call_output"}, {"call_id", "call_7"}, {"output", "x"}}})},
+        {"max_output_tokens", 256}};
+    ResponseRequest r;
+    parse_ok(direct, r);
+    PreparedResponse p;
+    CHECK(!api::prepare_response(fx.ctx, std::move(r), p).has_value());
+    std::string replayed;
+    for (const ChatMessage& m : p.chat.req.messages)
+        for (const ToolCall& c : m.tool_calls)
+            if (c.id == "call_7") replayed = c.arguments;
+    CHECK_EQ(replayed, std::string(kCutArgs));
+    CHECK_EQ(api::run_response(fx.ctx, p, 0).status, 200);
 }

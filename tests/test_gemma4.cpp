@@ -356,6 +356,91 @@ TEST(gemma4_declared_string_parameter_keeps_a_bare_value_as_text) {
     CHECK_EQ(args_of(with.calls[0])["n"].get<int>(), 5);
 }
 
+// T1e (DESIGN-190): Gemma 4's form cut at the turn's end. The name is complete
+// once the brace after call:NAME is generated; complete pairs are coerced, in
+// generation order; a cut delimited string of a string or undeclared parameter
+// is its JSON prefix without the closing quote; a cut bare value, nested object
+// or array (and a cut string of another type) is omitted; the closing brace
+// only when the object closed. Red cases (ARCINT_TOOLCUT_RED): 1 the cut branch
+// skipped, 2 a call minted from an incomplete name, 3 the brace always appended.
+TEST(gemma4_toolcut_cut_call_is_the_last_call_incomplete) {
+    ToolSchemas schemas;
+    schemas["f"] = {{"s", "string"}, {"n", "integer"}};
+    struct Row {
+        std::string body;
+        std::string args;
+        bool        whole;
+    };
+    const std::vector<Row> rows = {
+        {"call:f{s:" + q() + "hel", "{\"s\":\"hel", false},
+        {"call:f{s:" + q() + "a" + q() + ",n:12", "{\"s\":\"a\"", false},
+        {"call:f{s:" + q() + "a" + q() + ",o:{k:1", "{\"s\":\"a\"", false},
+        {"call:f{s:" + q() + "a" + q() + ",n:12}", "{\"s\":\"a\",\"n\":12}", true},
+        {"call:f{n:" + q() + "1", "{", false},
+        {"call:f{", "{", false},
+    };
+    for (const Row& row : rows) {
+        const std::string raw = "go " + c_open() + row.body;
+        const ToolCallParse r = parse_tool_calls(raw, G, &schemas, ParseEnd::cut_call);
+        CHECK(r.truncated);
+        CHECK_EQ(r.content, std::string("go "));
+        CHECK_EQ(r.calls.size(), 1u);
+        if (r.calls.size() != 1u) continue;
+        CHECK_EQ(r.calls[0].name, std::string("f"));
+        CHECK(r.calls[0].incomplete);
+        CHECK_EQ(r.calls[0].arguments, row.args);
+        CHECK_EQ(json::accept(r.calls[0].arguments), row.whole);
+    }
+    // the twin of gemma4_unterminated_call_is_returned_as_content: a bare value at the cut is omitted
+    const ToolCallParse twin = parse_tool_calls("go " + c_open() + "call:f{a:1", G, nullptr, ParseEnd::cut_call);
+    CHECK_EQ(twin.content, std::string("go "));
+    CHECK_EQ(twin.calls.size(), 1u);
+    if (twin.calls.size() == 1u) CHECK_EQ(twin.calls[0].arguments, std::string("{"));
+    // no complete name: the text is today's
+    for (const std::string& body : {std::string(""), std::string("cal"), std::string("call:"), std::string("call:f")}) {
+        const std::string raw = "go " + c_open() + body;
+        const ToolCallParse r = parse_tool_calls(raw, G, &schemas, ParseEnd::cut_call);
+        CHECK(r.truncated);
+        CHECK(r.calls.empty());
+        CHECK_EQ(r.content, raw);
+    }
+    // a complete call before the cut keeps its sorted arguments and is call_0
+    const ToolCallParse two =
+        parse_tool_calls(call("g", "b:1,a:2") + c_open() + "call:f{s:" + q() + "x", G, &schemas, ParseEnd::cut_call);
+    CHECK_EQ(two.calls.size(), 2u);
+    if (two.calls.size() == 2u) {
+        CHECK_EQ(two.calls[0].id, std::string("call_0"));
+        CHECK_EQ(two.calls[0].arguments, std::string("{\"a\":2,\"b\":1}"));
+        CHECK(!two.calls[0].incomplete);
+        CHECK_EQ(two.calls[1].id, std::string("call_1"));
+        CHECK_EQ(two.calls[1].arguments, std::string("{\"s\":\"x"));
+        CHECK(two.calls[1].incomplete);
+    }
+}
+
+// T1g (DESIGN-190): without a cut, every mode parses as today (a tripwire)
+TEST(gemma4_toolcut_parse_without_a_cut_is_the_same_in_every_mode) {
+    ToolSchemas schemas;
+    schemas["f"] = {{"zip", "string"}, {"n", "integer"}};
+    const std::vector<std::string> texts = {"plain answer", call("f", "zip:12345,n:5"),
+                                            "a " + call("a", "x:1") + " b " + call("b", "y:" + q() + "z" + q()),
+                                            c_open() + "nonsense" + c_close()};
+    for (const std::string& text : texts) {
+        const ToolCallParse base = parse_tool_calls(text, G, &schemas, ParseEnd::text);
+        for (ParseEnd end : {ParseEnd::cut_call, ParseEnd::cut_call_stop}) {
+            const ToolCallParse r = parse_tool_calls(text, G, &schemas, end);
+            CHECK_EQ(r.content, base.content);
+            CHECK_EQ(r.truncated, base.truncated);
+            CHECK_EQ(r.calls.size(), base.calls.size());
+            for (size_t i = 0; i < r.calls.size() && i < base.calls.size(); ++i) {
+                CHECK_EQ(r.calls[i].name, base.calls[i].name);
+                CHECK_EQ(r.calls[i].arguments, base.calls[i].arguments);
+                CHECK_EQ(r.calls[i].incomplete, base.calls[i].incomplete);
+            }
+        }
+    }
+}
+
 TEST(gemma4_unterminated_call_is_returned_as_content) {
     const std::string raw = "go " + c_open() + "call:f{a:1";
     const auto r = parse_tool_calls(raw, G);

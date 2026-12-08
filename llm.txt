@@ -17,7 +17,7 @@
 > Cydonia 24B (llama architecture) for writing. One engine: libllama
 > (llama.cpp at pinned commit 74e7f44) with ggml's OpenCL backend and
 > arcint's Intel kernel series (contrib/llama.cpp/patches: 0001-0096
-> folded into 12 files, then 0097-0405, 235 patches; FOLDED.md resolves old numbers).
+> folded into 12 files, then 0097-0405, 250 patches; FOLDED.md resolves old numbers).
 > arcint owns the HTTP surface, chat templates, tool calls, the sampler,
 > named lanes, MTP speculative decoding, context checkpoints and the expert
 > cache's policy. The OpenVINO engine of 0.1-0.7.12 was retired in 0.8.0;
@@ -28,6 +28,17 @@
 - Flash-Next's production quant is ISTA-DASLab's GSQ-RCO IQ3_S since
   2026-10-20 (operator): 33.3 t/s decode on six answers, KL 0.127 against
   Q8_0 (IQ3_XXS 38.0 t/s, 0.217, the rollback).
+- Version 1.9.1 (2026-12-08): Inkling 2 served again (0365, one bias on the indexed attention op; 1.9.0's refusal
+  lifted): KL 0.0053 / 0.0095 nats at 2k / 32k against 0.0083 / 0.0153 for the 1.8.x build, B70 and B60. FIX
+  Qwen4-35B-A3B's reasoning_content split (bare think opener). NEW --tool-call-cut item|text (default item). FIX the
+  tools block keeps the client's key order; minja `in`. FIX (OpenCL) 0356-0360, 0363-0368: skipped expert ids,
+  f16 SCALE tail, f16 ADD rounding, grouped top-k arm; op suites 6,903 of 6,903 (B70). NEW (opt-in)
+  GGML_OPENCL_CONV_STORE (0362; the op renumbers the ops after DYN_CONV). 250 patches. Known: Inkling's CSV task
+  0/10 at temperature 0 (10/10 at the card's sampling, both builds), Inkling decode at 4k -8.1 % greedy on the B70
+  with DSpark acceptance lower in that cell (capital 0.37 vs 0.49; a separate profiled request: verify step +4.8 %
+  kernel time from an f32 copy on a slower path of the new base and an FWHT rotation, kernel time a token level at
+  fewer verify steps; the -8.1 % not located yet, work in 1.9.2), two pre-existing Inkling decode keys (0.69 % and
+  0.10-0.28 % of decode device time); 1.9.0's accepted losses still open.
 - Version 1.9.0 (2026-12-07): CHANGE llama.cpp pin 3e4dfa8 -> 74e7f44 (2026-12-03), the series ported and
   re-exported (235 patches; 0135, 0216, 0240 dropped as upstream, GGML_OPENCL_ARGMAX=0 gone with 0240). NEW
   Qwen4-35B-A3B's own chat template renders (minja sort filter). 9-15 column products on the few-column kernels:
@@ -61,8 +72,8 @@
   Inkling's sliding-window layers read stale K/V after a resume). New defaults: the spill guard (--llama-allow-spill),
   admission tiers, the request-field split (15 refused, 19 ignored with a warning), default-on OpenCL paths. New:
   --llama-swa-window; Inkling's prefill switches (I8_WIDE and CPY_TRANSPOSE opt-in; FA_PORT incl. q8_0 and DEPTH_MIX:
-  pp4096 816.6 -> 1,171.4 t/s at q8_0 KV on the B60 with FA_PORT + DEPTH_MIX). Defaults on development (in effect once
-  1.9.1 serves Inkling 2 again; 1.9.0 refuses it), with nothing set: Inkling 2 Mini runs FA_PORT, FA_PORT_SPLIT and DEPTH_MIX on, LOOP_CONTROL at f32 and the
+  pp4096 816.6 -> 1,171.4 t/s at q8_0 KV on the B60 with FA_PORT + DEPTH_MIX). Defaults on development (in effect from
+  1.9.1; 1.9.0 refused Inkling 2), with nothing set: Inkling 2 Mini runs FA_PORT, FA_PORT_SPLIT and DEPTH_MIX on, LOOP_CONTROL at f32 and the
   --llama-swa-window cache (--no-llama-swa-window keeps the full cache); every model on the OpenCL backend reads
   FUSE_CONV_ADD as `tail`; `0` or `off` turns a switch off; ggml tensors +64 bytes (0193).
 - Version 1.8.0 (2026-11-22): NEW Thinking Machines' Inkling 2 Mini (inkling2_loop, 26.4B total / 3.4B active, a
@@ -504,6 +515,9 @@ exists). Moving the pin: contrib/llama.cpp/README.md "Moving the pin".
   is open, the tokens that end the turn are not offered.
 - --tool-grammar (off; request field tool_grammar): a tool call is
   constrained to the declared schemas by a GBNF.
+- --tool-call-cut item|text (item; /props tool_call_cut): a call block the
+  turn ends inside, cut after its function name, is the turn's last call,
+  flagged incomplete (item), or stays answer text as in 1.9.0 (text).
 - --loop-guard off|detect|nudge|slap|door|ladder|ladder-nodoor (off; request
   field loop_guard), --loop-guard-door-grace N (20),
   --loop-guard-window N (200), --loop-guard-threshold T (0.8),

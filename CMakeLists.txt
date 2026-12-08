@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(arcint VERSION 1.9.0 LANGUAGES CXX)
+project(arcint VERSION 1.9.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -131,6 +131,20 @@ if(NOT ARCINT_OUTIDS_RED STREQUAL "0")
 endif()
 set_property(SOURCE src/api/responses.cpp src/api/responses_state.cpp src/api/responses_stream.cpp
              APPEND PROPERTY COMPILE_DEFINITIONS ARCINT_OUTIDS_RED=${ARCINT_OUTIDS_RED})
+
+# The --tool-call-cut red cases (DESIGN-190; tests/test_toolcall.cpp, test_gemma4.cpp, test_inkling.cpp,
+# test_responses.cpp, test_stream_golden.cpp): 1 the cut branch skipped, 2 a call minted from an incomplete name,
+# 3 the closing brace always appended, 4 the brace not appended at the function closer, 5 the stream's calls take
+# the turn's status, 6 every non-streamed item takes the turn's status, 7 the chat routes' finish rule of the base,
+# 8 the cut call not numbered, 9 the cancelled stream without the end-of-turn parse, 10 the text mode applying the
+# status and finish rule, 11 the natural-stop rule skipped. A test build only; five sources take it.
+set(ARCINT_TOOLCUT_RED "0" CACHE STRING "--tool-call-cut red-case mutant (0: none; a test build only)")
+if(NOT ARCINT_TOOLCUT_RED STREQUAL "0")
+  message(WARNING "ARCINT_TOOLCUT_RED=${ARCINT_TOOLCUT_RED}: a --tool-call-cut red-case build, not for serving")
+endif()
+set_property(SOURCE src/core/toolcall.cpp src/api/generate.cpp src/api/handlers.cpp src/api/responses.cpp
+                    src/api/responses_stream.cpp
+             APPEND PROPERTY COMPILE_DEFINITIONS ARCINT_TOOLCUT_RED=${ARCINT_TOOLCUT_RED})
 
 # TLS (--tls-cert/--tls-key) needs httplib's OpenSSL server. Off by default: the
 # default build neither finds nor links OpenSSL, so the package's Depends stay
@@ -372,6 +386,7 @@ if(ARCINT_TESTS)
     tests/test_stop.cpp
     tests/test_chat.cpp
     tests/test_minja_empty.cpp
+    tests/test_minja_in.cpp
     tests/test_minja_scope.cpp
     tests/test_chat_render.cpp
     tests/test_text.cpp
@@ -632,6 +647,17 @@ if(ARCINT_TESTS)
                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_mtp_width_replay.py")
   set_tests_properties(mtp-width-replay PROPERTIES LABELS unit)
 
+  # --tool-call-cut on the served stub (DESIGN-190 section 4.2): the stub's reply
+  # ends in a call, so a small budget cuts it on the real HTTP path; every cap
+  # over the call, the four routes, the item and text arms. Standard library
+  # only, device-free. ARCINT_TOOLCUT_BASE (a base binary) adds the text arm's
+  # byte comparison, which is skipped without it.
+  add_test(NAME toolcut-served
+           COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
+                   python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_toolcut_served.py"
+                   "$<TARGET_FILE:arcint>")
+  set_tests_properties(toolcut-served PROPERTIES TIMEOUT 300 LABELS unit)
+
   # The MTP head-fit tools (campaign mtp-head-fit, E1): the capture format, the task
   # split, the round-start simulation, the replay's HTTP flow; with numpy, also eval
   # (its red case), the linear fit and the GGUF decoders. Device-free.
@@ -646,6 +672,15 @@ if(ARCINT_TESTS)
            COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_coder_mtp_gguf.py")
   set_tests_properties(coder-mtp-gguf PROPERTIES LABELS unit)
+
+  # The qwen4exp converter's dense/MoE metadata rule (mlp_only_layers booleans,
+  # decoder_sparse_step, the dense-checkpoint mtp_dense), device-free and
+  # stdlib-only: the rule block is cut out of the patched converter source and
+  # executed against a recording writer stub, so no model and no torch are needed.
+  add_test(NAME qwen4-conv-metadata
+           COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_qwen4_conv_metadata.py")
+  set_tests_properties(qwen4-conv-metadata PROPERTIES LABELS unit)
 
   # tools/llama_scoreboard.py: what makes a row of the community GPU tables comparable.
   add_test(NAME llama-scoreboard
@@ -1097,6 +1132,120 @@ if(ARCINT_TESTS)
                      "PYTHONDONTWRITEBYTECODE=1" "${Python3_EXECUTABLE}"
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_inkling_switch_sites_run.py")
     set_tests_properties(inkling-switch-sites-run PROPERTIES LABELS unit TIMEOUT 900)
+    # patch 0355's model-path cell: the FA port's slot carries the table the model passes - the reserved
+    # Inkling 2 graph at 1, 2, 9 and 16 rows with the port path forced by the product's own red switch;
+    # the null slot table was an assert on the card, and the dense fallback arm stays the card's
+    add_test(NAME fa-port-model-path
+             COMMAND "${CMAKE_COMMAND}" -E env "ARCINT_LLAMA_ARCHS=$<TARGET_FILE:arcint-llama-archs>"
+                     "PYTHONDONTWRITEBYTECODE=1" "${Python3_EXECUTABLE}"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_fa_port_model_path.py")
+    set_tests_properties(fa-port-model-path PROPERTIES LABELS unit TIMEOUT 900)
+    # patch 0361's device-free cell: the decode flash-attention gate's pure functions (fa_dec27_gate.h) at
+    # the B70 and B60 tile/split cells and an 8-CU-0-wave device. The red twins compile the gate's rule
+    # before 0361 with its FA_DEC27_*_RED macros and must fail; the row-block and no-min-kv reds are
+    # FA_DEC27_GATE_RED_ROW_BLOCK / _RED_NO_MIN_KV and FA_DEC27_SPLIT_RED_NO_WAVE, run the same way.
+    if(EXISTS "${ARCINT_LLAMA_DIR}/tests/test-fa-dec27-gate.cpp")
+      add_executable(arcint-fa-dec27-gate "${ARCINT_LLAMA_DIR}/tests/test-fa-dec27-gate.cpp")
+      target_include_directories(arcint-fa-dec27-gate PRIVATE
+          "${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl" "${ARCINT_LLAMA_DIR}/ggml/include")
+      target_compile_options(arcint-fa-dec27-gate PRIVATE -Wall -Wextra -Wpedantic)
+      add_test(NAME fa-dec27-gate COMMAND arcint-fa-dec27-gate)
+      set_tests_properties(fa-dec27-gate PROPERTIES LABELS unit)
+      add_executable(arcint-fa-dec27-gate-red-extra "${ARCINT_LLAMA_DIR}/tests/test-fa-dec27-gate.cpp")
+      target_include_directories(arcint-fa-dec27-gate-red-extra PRIVATE
+          "${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl" "${ARCINT_LLAMA_DIR}/ggml/include")
+      target_compile_definitions(arcint-fa-dec27-gate-red-extra PRIVATE FA_DEC27_GATE_RED_EXTRA)
+      target_compile_options(arcint-fa-dec27-gate-red-extra PRIVATE -Wall -Wextra -Wpedantic)
+      add_test(NAME fa-dec27-gate-red-extra COMMAND arcint-fa-dec27-gate-red-extra)
+      set_tests_properties(fa-dec27-gate-red-extra PROPERTIES LABELS unit WILL_FAIL TRUE)
+      add_executable(arcint-fa-dec27-gate-red-stride "${ARCINT_LLAMA_DIR}/tests/test-fa-dec27-gate.cpp")
+      target_include_directories(arcint-fa-dec27-gate-red-stride PRIVATE
+          "${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl" "${ARCINT_LLAMA_DIR}/ggml/include")
+      target_compile_definitions(arcint-fa-dec27-gate-red-stride PRIVATE FA_DEC27_GATE_RED_STRIDE)
+      target_compile_options(arcint-fa-dec27-gate-red-stride PRIVATE -Wall -Wextra -Wpedantic)
+      add_test(NAME fa-dec27-gate-red-stride COMMAND arcint-fa-dec27-gate-red-stride)
+      set_tests_properties(fa-dec27-gate-red-stride PROPERTIES LABELS unit WILL_FAIL TRUE)
+      add_executable(arcint-fa-dec27-gate-red-row "${ARCINT_LLAMA_DIR}/tests/test-fa-dec27-gate.cpp")
+      target_include_directories(arcint-fa-dec27-gate-red-row PRIVATE
+          "${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl" "${ARCINT_LLAMA_DIR}/ggml/include")
+      target_compile_definitions(arcint-fa-dec27-gate-red-row PRIVATE FA_DEC27_GATE_RED_ROW_BLOCK)
+      target_compile_options(arcint-fa-dec27-gate-red-row PRIVATE -Wall -Wextra -Wpedantic)
+      add_test(NAME fa-dec27-gate-red-row COMMAND arcint-fa-dec27-gate-red-row)
+      set_tests_properties(fa-dec27-gate-red-row PROPERTIES LABELS unit WILL_FAIL TRUE)
+    endif()
+    # patch 0363's device-free cell: the dense SCALE launch's rounded tail - the kernels' element-count
+    # bound replayed from their own text against a bounded dst with a sentinel, and the dispatch's grid
+    if(EXISTS "${ARCINT_LLAMA_DIR}/tests/test-opencl-scale-tail.cpp")
+      add_executable(arcint-opencl-scale-tail "${ARCINT_LLAMA_DIR}/tests/test-opencl-scale-tail.cpp")
+      target_link_libraries(arcint-opencl-scale-tail PRIVATE arcint_core)
+      target_include_directories(arcint-opencl-scale-tail PRIVATE
+          "${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl" "${ARCINT_LLAMA_DIR}/ggml/include")
+      target_compile_definitions(arcint-opencl-scale-tail PRIVATE
+          GGML_OPENCL_SRC_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp"
+          GGML_OPENCL_SCALE_CL_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/kernels/scale.cl")
+      target_compile_options(arcint-opencl-scale-tail PRIVATE -Wall -Wextra -Wpedantic)
+      add_test(NAME opencl-scale-tail COMMAND arcint-opencl-scale-tail)
+      set_tests_properties(opencl-scale-tail PROPERTIES LABELS unit)
+    endif()
+    # patch 0364's device-free cell: the f16 ADD kernel's rounding rule replayed against the CPU's
+    # f32-add-then-round at the suite's mixed-type shapes, and the kernel's text
+    if(EXISTS "${ARCINT_LLAMA_DIR}/tests/test-opencl-add-f16.cpp")
+      add_executable(arcint-opencl-add-f16 "${ARCINT_LLAMA_DIR}/tests/test-opencl-add-f16.cpp")
+      target_link_libraries(arcint-opencl-add-f16 PRIVATE arcint_core)
+      target_include_directories(arcint-opencl-add-f16 PRIVATE
+          "${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl" "${ARCINT_LLAMA_DIR}/ggml/include")
+      target_compile_definitions(arcint-opencl-add-f16 PRIVATE
+          GGML_OPENCL_ADD_CL_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/kernels/add.cl")
+      target_compile_options(arcint-opencl-add-f16 PRIVATE -Wall -Wextra -Wpedantic)
+      add_test(NAME opencl-add-f16 COMMAND arcint-opencl-add-f16)
+      set_tests_properties(opencl-add-f16 PROPERTIES LABELS unit)
+    endif()
+    # patch 0366's device-free cell: the MoE skip rule replayed from the kernels' own text and arithmetic -
+    # the fused bias + GLU epilogue, the dst-zero kernel, the per-pair band - with its mutations
+    if(EXISTS "${ARCINT_LLAMA_DIR}/tests/test-opencl-moe-skip.cpp")
+      add_executable(arcint-opencl-moe-skip "${ARCINT_LLAMA_DIR}/tests/test-opencl-moe-skip.cpp")
+      target_include_directories(arcint-opencl-moe-skip PRIVATE "${ARCINT_LLAMA_DIR}/ggml/include")
+      target_compile_definitions(arcint-opencl-moe-skip PRIVATE
+          MOE_SKIP_OPENCL_SRC_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp"
+          MOE_SKIP_KERNELS_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/kernels")
+      target_compile_options(arcint-opencl-moe-skip PRIVATE -Wall -Wextra -Wpedantic)
+      add_test(NAME opencl-moe-skip COMMAND arcint-opencl-moe-skip)
+      set_tests_properties(opencl-moe-skip PROPERTIES LABELS unit)
+    endif()
+    # patch 0362's device-free cell: the conv state store op's rule and its red arms, the switch's words, the
+    # model's, the backend's and the kernel's text, and the chain's bytes the op must equal
+    if(EXISTS "${ARCINT_LLAMA_DIR}/tests/test-conv-store.cpp")
+      add_executable(arcint-conv-store "${ARCINT_LLAMA_DIR}/tests/test-conv-store.cpp")
+      target_link_libraries(arcint-conv-store PRIVATE arcint_core)
+      target_include_directories(arcint-conv-store PRIVATE
+          "${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl" "${ARCINT_LLAMA_DIR}/ggml/include")
+      target_compile_definitions(arcint-conv-store PRIVATE
+          GGML_CONV_STORE_INKLING_PATH="${ARCINT_LLAMA_DIR}/src/models/inkling2.cpp"
+          GGML_CONV_STORE_OPENCL_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp"
+          GGML_CONV_STORE_CL_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/kernels/conv_store.cl"
+          GGML_CONV_STORE_GRAPH_PATH="${ARCINT_LLAMA_DIR}/src/llama-graph.cpp"
+          GGML_CONV_STORE_SSM_CL_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/kernels/ssm_conv.cl"
+          GGML_CONV_STORE_DYN_CL_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/kernels/dyn_conv.cl"
+          GGML_CONV_STORE_DIRECT_CL_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/kernels/conv_direct.cl"
+          GGML_CONV_STORE_SET_ROWS_CL_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/kernels/set_rows.cl"
+          GGML_CONV_STORE_CPY_CL_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/kernels/cpy.cl")
+      target_compile_options(arcint-conv-store PRIVATE -Wall -Wextra -Wpedantic)
+      add_test(NAME conv-store COMMAND arcint-conv-store)
+      set_tests_properties(conv-store PROPERTIES LABELS unit)
+    endif()
+    # patch 0367's device-free cell: the fused top-k arm's gate for grouped expert cases - the predicate
+    # scan over the grouped graphs, the gate's text, and the unfused chain's selection arithmetic replayed
+    if(EXISTS "${ARCINT_LLAMA_DIR}/tests/test-opencl-topk-moe-groups.cpp")
+      add_executable(arcint-opencl-topk-moe-groups "${ARCINT_LLAMA_DIR}/tests/test-opencl-topk-moe-groups.cpp")
+      target_link_libraries(arcint-opencl-topk-moe-groups PRIVATE arcint_core)
+      target_include_directories(arcint-opencl-topk-moe-groups PRIVATE "${ARCINT_LLAMA_DIR}/ggml/include")
+      target_compile_definitions(arcint-opencl-topk-moe-groups PRIVATE
+          TOPK_MOE_GROUPS_TEST_SRC_PATH="${ARCINT_LLAMA_DIR}/tests/test-backend-ops.cpp"
+          TOPK_MOE_GROUPS_OPENCL_SRC_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp")
+      target_compile_options(arcint-opencl-topk-moe-groups PRIVATE -Wall -Wextra -Wpedantic)
+      add_test(NAME opencl-topk-moe-groups COMMAND arcint-opencl-topk-moe-groups)
+      set_tests_properties(opencl-topk-moe-groups PROPERTIES LABELS unit)
+    endif()
     # 1.8.5 (red until the default lands): --llama-swa-window becomes three-state and an Inkling 2
     # Mini unit runs the window-sized SWA cache by default - the parsed state, the per-model default,
     # the Dory last_loop refusal, and the source cell for the load line's sites

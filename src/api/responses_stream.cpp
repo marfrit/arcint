@@ -209,9 +209,12 @@ private:
 
     // ---- function_call items, emitted at the turn's end: arcint parses only
     // the finished call, so the argument stream has one delta (the whole JSON).
-    bool emit_calls(const std::vector<ToolCall>& calls, const char* status) {
+    // With per_call, the status argument is the terminal one and goes to the
+    // last item only: every earlier call is completed (--tool-call-cut item).
+    bool emit_calls(const std::vector<ToolCall>& calls, const char* last_status, bool per_call = false) {
         for (size_t i = 0; i < calls.size(); ++i) {
             const ToolCall& c = calls[i];
+            const char*     st = per_call && i + 1 < calls.size() ? "completed" : last_status;
             const std::string call_id = c.id.empty() ? log::format("call_%zu", i) : c.id;
             json item = {{"type", "function_call"},
                          {"id", next_id("fc")},
@@ -238,7 +241,7 @@ private:
                            {"arguments", c.arguments}}))
                 return false;
             item["arguments"] = c.arguments;
-            item["status"]    = status;
+            item["status"]    = st;
             output_[index]    = item;
             if (!send(json{{"type", "response.output_item.done"},
                            {"output_index", index},
@@ -409,7 +412,7 @@ private:
     }
 
     bool terminal(const GenerationStats& stats, FinishReason reason) {
-        const bool completed = reason == FinishReason::Stop;
+        const bool completed = reason == FinishReason::Stop && !cut_last_;
         const char* item_status_now = completed ? "completed" : "incomplete";
         const char* reasoning_status = item_status_now;
         // The open item closes and is the last item (spec §Items).
@@ -469,6 +472,7 @@ private:
             incomplete = json{{"reason", reason == FinishReason::Length ? "max_output_tokens"
                                         : reason == FinishReason::Loop ? "loop_guard_abort"
                                         : reason == FinishReason::Abort ? "cancelled"
+                                        : reason == FinishReason::Stop ? "tool_call_unterminated"
                                                                       : "incomplete"}};
         }
         const char* type  = completed ? "response.completed" : "response.incomplete";
@@ -517,6 +521,10 @@ private:
 
     int  sequence_ = 0;
     bool gone_     = false;
+    // --tool-call-cut item: the turn ended inside a named call block, so the
+    // last item is incomplete and the response is incomplete whatever the
+    // finish said (a stop inside a call is an unterminated call).
+    bool cut_last_ = false;
     const Context* ctx_ = nullptr;
     int            slot_ = -1;
 
@@ -722,7 +730,8 @@ bool Stream::run(const Context& ctx, int slot) {
         r.content        = content;
         raw_trace_write(r);
     };
-    if (gone_ || reason == FinishReason::Abort) trace(false, content_, nullptr, content_);   // unsplit tail, unparsed
+    if (gone_ || (reason == FinishReason::Abort && stats.abort_cause != AbortCause::Cancelled))
+        trace(false, content_, nullptr, content_);   // unsplit tail, unparsed
     if (gone_) return false;
 
     if (reason == FinishReason::Abort) {
@@ -731,12 +740,13 @@ bool Stream::run(const Context& ctx, int slot) {
         // stopping; delivery is best-effort.
         if (stats.abort_cause == AbortCause::ClientGone) return false;
         if (stats.abort_cause == AbortCause::Cancelled) {
-            if (!close_spans()) return false;
-            return terminal(stats, reason);
+            // A cancel by id reaches the end-of-turn parse below, as the
+            // non-stream path parses: the two paths answer the same items.
+        } else {
+            return failed("failed", "the server is stopping; the request was cancelled at its last "
+                                    "token or batch boundary", "server_stopping",
+                          /*error_event=*/false);
         }
-        return failed("failed", "the server is stopping; the request was cancelled at its last "
-                                "token or batch boundary", "server_stopping",
-                     /*error_event=*/false);
     }
 
     // The split's last bytes and the parse first (both pure), so the trace's
@@ -760,10 +770,21 @@ bool Stream::run(const Context& ctx, int slot) {
     const std::string& final_text  = promoted ? forced_reasoning_ : content_;
     ToolCallParse parsed;
     if (parse_calls) {
-        parsed = parse_tool_calls(content_, prep_.dialect, &prep_.schemas);
+        const ParseEnd end = !prep_.tool_call_cut_item
+                                 ? ParseEnd::text
+                                 : reason == FinishReason::Stop ? ParseEnd::cut_call_stop
+                                                                : ParseEnd::cut_call;
+        parsed = parse_tool_calls(content_, prep_.dialect, &prep_.schemas, end);
         // ids unique across turns (core/toolcall.h): after the history's call_N
         number_calls(parsed.calls, next_call_index(prep_.req));
-        if (parsed.truncated) {
+        if (!parsed.calls.empty() && parsed.calls.back().incomplete) {
+            const ToolCall& cut = parsed.calls.back();
+            log::warn("tools", "%s block cut at the turn's end (finish %s): an incomplete call to %s, "
+                               "%zu argument bytes%s",
+                      std::string(tool_call_open(prep_.dialect)).c_str(), finish_reason_name(reason),
+                      cut.name.c_str(), cut.arguments.size(),
+                      rid_suffix(prep_.request_id).c_str());
+        } else if (parsed.truncated) {
             log::warn("tools", "%s; returned as raw content%s",
                       tool_call_reject_message(parsed, prep_.dialect).c_str(),
                       rid_suffix(prep_.request_id).c_str());
@@ -792,11 +813,16 @@ bool Stream::run(const Context& ctx, int slot) {
     if (!tail.empty() && !emit_content(tail)) return false;
 
     // The answer item closes before the call items are added (the campaign's
-    // event order: content end, then the parsed call).
+    // event order: content end, then the parsed call). Under --tool-call-cut
+    // item the terminal status is the last output item's only: a call after
+    // the message leaves the message completed, and a cut call is incomplete
+    // whatever the finish said. Text mode keeps the base's one status.
+    const bool        item_mode = prep_.tool_call_cut_item;
+    cut_last_ = item_mode && !calls.empty() && calls.back().incomplete;
     const char* item_status_now =
-        reason == FinishReason::Stop ? "completed" : "incomplete";
-    if (!close_message(item_status_now)) return false;
-    if (!emit_calls(calls, item_status_now)) return false;
+        reason == FinishReason::Stop && !cut_last_ ? "completed" : "incomplete";
+    if (!close_message(item_mode && !calls.empty() ? "completed" : item_status_now)) return false;
+    if (!emit_calls(calls, item_status_now, item_mode)) return false;
     if (!close_spans()) return false;
 
     return terminal(stats, reason);
