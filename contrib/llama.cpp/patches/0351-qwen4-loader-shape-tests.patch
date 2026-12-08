@@ -1,0 +1,208 @@
+0351: loader-shape red cases for the Qwen4 dense/MoE rule (dense trio vs expert trio, both shapes refused)
+
+diff --git a/tests/test-qwen4-a3b-rule.cpp b/tests/test-qwen4-a3b-rule.cpp
+index fadb66048..f445a9148 100644
+--- a/tests/test-qwen4-a3b-rule.cpp
++++ b/tests/test-qwen4-a3b-rule.cpp
+@@ -66,6 +66,7 @@ struct fixture {
+     uint32_t         step;            // 0: the moe_every_n_layers key is absent
+     std::vector<int> mlp_only;        // trunk layer ids listed in mlp_only_layers; empty: key absent
+     bool             mtp_mlp_only;    // the mtp_dense entry the converter appends for the MTP block
++    std::vector<uint32_t> n_ff_arr;   // empty: the scalar 128; non-empty: an array, one entry per block
+ 
+     uint32_t n_layer_all() const { return n_layer_trunk + n_layer_nextn; }
+ };
+@@ -93,12 +94,21 @@ static gguf_context_ptr make_gguf(const fixture & f) {
+ 
+     str(LLM_KV_GENERAL_ARCHITECTURE, llama_arch_name(ARCH));
+     str(LLM_KV_GENERAL_NAME,         "qwen4exp-rule-fixture");
++    // the loader needs a tokenizer to build the embedding table; the synthetic
++    // file carries none, so it takes the dummy-token path (vocab size from the
++    // metadata, no token bytes)
++    str(LLM_KV_TOKENIZER_MODEL,      "no_vocab");
+     u32(LLM_KV_VOCAB_SIZE,           128);
+     u32(LLM_KV_CONTEXT_LENGTH,       128);
+     u32(LLM_KV_EMBEDDING_LENGTH,     64);
+     u32(LLM_KV_BLOCK_COUNT,          n_all);
+     u32(LLM_KV_NEXTN_PREDICT_LAYERS, f.n_layer_nextn);
+-    u32(LLM_KV_FEED_FORWARD_LENGTH,  128);
++    if (f.n_ff_arr.empty()) {
++        u32(LLM_KV_FEED_FORWARD_LENGTH, 128);
++    } else {
++        gguf_set_arr_data(ctx.get(), key(LLM_KV_FEED_FORWARD_LENGTH).c_str(),
++                          GGUF_TYPE_UINT32, f.n_ff_arr.data(), f.n_ff_arr.size());
++    }
+     u32(LLM_KV_ATTENTION_HEAD_COUNT, 2);
+     u32(LLM_KV_ATTENTION_HEAD_COUNT_KV, 1);
+     f32(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, 1e-5f);
+@@ -267,6 +277,152 @@ static void run_case(const char * label, const fixture & f, const std::vector<ui
+     fflush(stdout);
+ }
+ 
++
++// ---------------------------------------------------------------------------
++// 0351 (patch 0351, device-free): the loader's per-layer tensor shapes. The
++// same synthetic GGUF plus load_tensors: a layer the rule calls dense must get
++// the dense trio (ffn_gate/up/down, [n_embd, n_ff] x2 and [n_ff, n_embd]), a
++// MoE layer the expert trio plus the router (ffn_gate_inp, [n_embd, n_expert]);
++// a dense layer carrying no feed_forward_length is refused by the loader's
++// throw in the is_dense_mlp branch (src/models/qwen4exp.cpp). Device-free: the
++// same no-alloc, no-file loader path as the hparams cases above.
++//
++// Red: GGML_QWEN4_RULE_RED=1 ignores the rule, so the mlp_only layer reads as
++// MoE and the dense-trio checks fail - the same env as the hparams case; the
++// failure is the red passing.
++// ---------------------------------------------------------------------------
++static void run_loader_case(const char * label, const fixture & f) {
++    gguf_context_ptr meta = make_gguf(f);
++
++    const int before = g_failed;
++    std::vector<std::string> splits;
++    bool refused = false;
++    std::string err;
++
++    try {
++        llama_model_loader ml(meta.get(), /*set_tensor_data*/ nullptr, /*ud*/ nullptr,
++                              /*fname*/ std::string(), splits, /*file*/ nullptr,
++                              LLAMA_LOAD_MODE_NONE, /*check_tensors*/ false, /*no_alloc*/ true,
++                              /*load_mtp*/ true, /*kv_overrides*/ nullptr, /*buft_overrides*/ nullptr);
++
++        std::unique_ptr<llama_model> model(llama_model_create(ml, llama_model_default_params()));
++        if (!model) {
++            throw std::runtime_error("llama_model_create returned null");
++        }
++        model->load_hparams(ml);
++        model->load_vocab(ml);
++        if (!model->load_tensors(ml)) {
++            throw std::runtime_error("load_tensors returned false");
++        }
++
++        const llama_hparams & hp = model->hparams;
++        const uint32_t n_embd = hp.n_embd;
++
++        // layer 3, the mlp_only one: a dense trio, no router, no experts
++        const llama_layer & dense = model->layers[3];
++        check(dense.ffn_gate != nullptr, "layer 3 has a dense ffn_gate");
++        check(dense.ffn_up   != nullptr, "layer 3 has a dense ffn_up");
++        check(dense.ffn_down != nullptr, "layer 3 has a dense ffn_down");
++        if (dense.ffn_gate && dense.ffn_up && dense.ffn_down) {
++            const uint32_t ff = hp.n_ff(3);
++            check(dense.ffn_gate->ne[0] == (int64_t) n_embd && dense.ffn_gate->ne[1] == (int64_t) ff,
++                  "layer 3 dense ffn_gate is [n_embd, n_ff]");
++            check(dense.ffn_up->ne[0] == (int64_t) n_embd && dense.ffn_up->ne[1] == (int64_t) ff,
++                  "layer 3 dense ffn_up is [n_embd, n_ff]");
++            check(dense.ffn_down->ne[0] == (int64_t) ff && dense.ffn_down->ne[1] == (int64_t) n_embd,
++                  "layer 3 dense ffn_down is [n_ff, n_embd]");
++        }
++        check(dense.ffn_gate_inp == nullptr,      "layer 3 has no MoE router");
++        check(dense.ffn_gate_up_exps == nullptr,  "layer 3 has no fused expert gate/up");
++        check(dense.ffn_down_exps == nullptr,     "layer 3 has no expert down");
++
++        // layer 1, the MoE one: expert trio plus router
++        const llama_layer & moe = model->layers[1];
++        const uint32_t n_expert = hp.n_expert;
++        const uint32_t nf_exp_raw = hp.n_ff_exp(1);
++        const uint32_t nf_exp = nf_exp_raw ? nf_exp_raw : hp.n_ff(0) / hp.n_expert_used(1);
++        check(moe.ffn_gate_inp != nullptr, "layer 1 has an expert router (ffn_gate_inp)");
++        if (moe.ffn_gate_inp) {
++            check(moe.ffn_gate_inp->ne[0] == (int64_t) n_embd &&
++                  moe.ffn_gate_inp->ne[1] == (int64_t) n_expert,
++                  "layer 1 router is [n_embd, n_expert]");
++        }
++        if (moe.ffn_gate_up_exps != nullptr) {
++            check(moe.ffn_gate_up_exps->ne[0] == (int64_t) n_embd &&
++                  moe.ffn_gate_up_exps->ne[1] == (int64_t) (nf_exp * 2) &&
++                  moe.ffn_gate_up_exps->ne[2] == (int64_t) n_expert,
++                  "layer 1 fused gate/up experts is [n_embd, 2*n_ff_exp, n_expert]");
++        } else {
++            check(moe.ffn_gate_exps != nullptr && moe.ffn_up_exps != nullptr,
++                  "layer 1 has the expert gate and up (fused or separate)");
++            if (moe.ffn_gate_exps && moe.ffn_up_exps) {
++                check(moe.ffn_gate_exps->ne[0] == (int64_t) n_embd &&
++                      moe.ffn_gate_exps->ne[1] == (int64_t) nf_exp &&
++                      moe.ffn_gate_exps->ne[2] == (int64_t) n_expert,
++                      "layer 1 expert gate is [n_embd, n_ff_exp, n_expert]");
++                check(moe.ffn_up_exps->ne[0] == (int64_t) n_embd &&
++                      moe.ffn_up_exps->ne[1] == (int64_t) nf_exp &&
++                      moe.ffn_up_exps->ne[2] == (int64_t) n_expert,
++                      "layer 1 expert up is [n_embd, n_ff_exp, n_expert]");
++            }
++        }
++        check(moe.ffn_down_exps != nullptr, "layer 1 has an expert down");
++        if (moe.ffn_down_exps) {
++            check(moe.ffn_down_exps->ne[0] == (int64_t) nf_exp &&
++                  moe.ffn_down_exps->ne[1] == (int64_t) n_embd &&
++                  moe.ffn_down_exps->ne[2] == (int64_t) n_expert,
++                  "layer 1 expert down is [n_ff_exp, n_embd, n_expert]");
++        }
++        check(moe.ffn_gate == nullptr && moe.ffn_up == nullptr && moe.ffn_down == nullptr,
++              "layer 1 has no dense trio");
++    } catch (const std::exception & e) {
++        err = e.what();
++        refused = true;
++    }
++
++    if (refused) {
++        g_failed++;
++        g_checks++;
++        printf("%s -> load_tensors FAILED: %s\n", label, err.c_str());
++    } else {
++        printf("%s -> dense trio at layer 3, MoE layer 1: %s\n", label,
++               g_failed == before ? "ok" : "FAILED");
++    }
++    fflush(stdout);
++}
++
++static void run_loader_refused(const char * label, const fixture & f) {
++    std::vector<std::string> splits;
++    std::string err;
++    bool refused = false;
++
++    try {
++        gguf_context_ptr meta = make_gguf(f);
++        llama_model_loader ml(meta.get(), nullptr, nullptr, std::string(), splits, nullptr,
++                              LLAMA_LOAD_MODE_NONE, false, true, true, nullptr, nullptr);
++        std::unique_ptr<llama_model> model(llama_model_create(ml, llama_model_default_params()));
++        if (!model) {
++            throw std::runtime_error("llama_model_create returned null");
++        }
++        model->load_hparams(ml);
++        model->load_vocab(ml);
++        (void) model->load_tensors(ml);
++    } catch (const std::exception & e) {
++        err = e.what();
++        refused = true;
++    }
++
++    if (!refused) {
++        check(false, "a dense layer with no feed_forward_length is refused");
++        printf("%s -> the loader did NOT refuse the file (no throw)\n", label);
++    } else {
++        check(std::string(err).find("feed_forward_length") != std::string::npos,
++              "the refusal names the dense layer's missing feed_forward_length");
++        printf("%s -> refused: %s\n", label, err.c_str());
++    }
++    fflush(stdout);
++}
++
+ int main(int argc, char ** argv) {
+     (void) argc;
+     (void) argv;
+@@ -297,6 +453,17 @@ int main(int argc, char ** argv) {
+              fixture{ 4, 1, /*experts*/ 0, 0, /*mlp_only*/ {}, /*mtp mlp_only*/ true },
+              /*dense*/ {0, 1, 2, 3, 4}, /*MoE*/ {}, /*mlp_only flags*/ {4});
+ 
++    // (d) loader shapes, the same file as (a): layer 3 dense (the mlp_only one)
++    //     must get the dense trio, layer 1 (MoE) the expert trio plus router
++    run_loader_case("d loader-a",
++                    fixture{ /*trunk*/ 4, /*mtp*/ 0, /*experts*/ 8, /*step*/ 2, /*mlp_only*/ {3}, /*mtp mlp_only*/ false });
++
++    // (e) the refused file: layer 3 is mlp_only (dense) but the array carries no
++    //     feed_forward_length for it - the loader must throw
++    run_loader_refused("e loader-refused",
++                       fixture{ /*trunk*/ 4, /*mtp*/ 0, /*experts*/ 8, /*step*/ 2, /*mlp_only*/ {3}, /*mtp mlp_only*/ false,
++                                /*n_ff_arr*/ {128, 128, 128, 0} });
++
+     llama_backend_free();
+ 
+     printf("qwen4-a3b-rule: %d checks, %d failed\n", g_checks, g_failed);
