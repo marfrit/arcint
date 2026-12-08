@@ -1,0 +1,466 @@
+0430: the indexed bias table's layout is declared beside the table, not read from its shape
+
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 2ba1f4e07..ba7c87595 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -2702,6 +2702,24 @@ extern "C" {
+             struct ggml_tensor * table,
+             struct ggml_tensor * indices);
+ 
++    // The layout of the table an indexed bias hands: the heads on dim 0 and the bins on dim
++    // 1 (head-major), or the bins on dim 0 and the heads on dim 1 (bins-major); rows is dim 2
++    // in both. A kernel reads its own layout, so the graph builder declares the layout of the
++    // table it hands and never reads it from the shape: a model whose bin count equals its
++    // head count has one shape for both.
++    enum ggml_flash_attn_bias_layout {
++        GGML_FA_BIAS_HEAD_MAJOR = 0,
++        GGML_FA_BIAS_BINS_MAJOR = 1,
++    };
++
++    // 1 when the dense fold of an indexed bias must permute the table to head-major before
++    // it gathers over the bins. The declared `layout` decides, not the shape; the assert
++    // checks the declaration against the axis the layout puts the heads on.
++    GGML_API bool ggml_flash_attn_ext_bias_table_permute(
++            const struct ggml_tensor * table,
++            int64_t                    n_head,
++            int                        layout);
++
+     // 0193: the port arm's positions. Attaching them is a statement about the mask: a key is
+     // visible iff its cell holds the query's sequence, its position is <= the query's
+     // (causal) and, with a window, less than `window` behind it (the standard sliding
+@@ -2728,8 +2746,8 @@ extern "C" {
+             struct ggml_tensor * sinks_q);
+ 
+     // 0193: the port arm's sources off again, and the indexed bias as the given table (the
+-    // form of ggml_flash_attn_ext_add_indexed_bias: [n_head, n_bins, rows] with whatever the
+-    // graph folds into it): what a graph builder does when the backend it built the port's op
++    // form of ggml_flash_attn_ext_add_indexed_bias, in the layout the table has): what a
++    // graph builder does when the backend it built the port's op
+     // for refuses that op, so that no op with the port's sources is left for another backend.
+     GGML_API void ggml_flash_attn_ext_drop_port_sources(
+             struct ggml_tensor * a,
+diff --git a/ggml/src/ggml-opencl/fa_port_gate.h b/ggml/src/ggml-opencl/fa_port_gate.h
+index 806bd38be..475553ced 100644
+--- a/ggml/src/ggml-opencl/fa_port_gate.h
++++ b/ggml/src/ggml-opencl/fa_port_gate.h
+@@ -244,9 +244,10 @@ static inline int fa_port_layer_attaches(ggml_backend_dev_t dev, int guard) {
+ // them only if `backend` is the layer's own backend (backend_is_layers: the scheduler has a
+ // backend for the layer's device - otherwise the op would run somewhere else) and that
+ // backend's supports_op accepts exactly this op. Else they come off and the op is today's,
+-// with `table_today` ([n_head, n_bins, rows], the form ggml_flash_attn_ext_add_indexed_bias
+-// takes). Returns 1 when the op keeps the port's sources. The one place this is decided:
+-// the model's build_attn_mha calls it, and the unit test calls it with a mock backend.
++// with `table_today` (the head-major [n_head, n_bins, rows] layout, which the indexed bias
++// takes beside the bins-major one). Returns 1 when the op keeps the port's sources. The one
++// place this is decided: the model's build_attn_mha calls it, and the unit test calls it with
++// a mock backend.
+ static inline int fa_port_settle(struct ggml_tensor * op, ggml_backend_t backend, int backend_is_layers,
+                                  struct ggml_tensor * table_today, struct ggml_tensor * indices) {
+     if (backend != NULL && backend_is_layers && ggml_backend_supports_op(backend, op)) {
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 8eb5d23e4..c43419e89 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -6798,9 +6798,9 @@ void ggml_flash_attn_ext_add_indexed_bias(
+     GGML_ASSERT(mask->ne[1] == q->ne[1]);
+     GGML_ASSERT(mask->ne[2] == 1 && mask->ne[3] == q->ne[3]);
+     GGML_ASSERT(table->type == GGML_TYPE_F32 && ggml_is_contiguous(table) && table->ne[3] == 1);
+-    // 0193: two layouts are accepted. Upstream PR 32740's [n_head, n_bins, rows] and the
+-    // port's [n_bins, n_head, rows] (a row's bins contiguous, what ggml_mul_mat emits);
+-    // rows is dim 2 in both, and the bin count is whichever axis is not the head one.
++    // 0193: two layouts are accepted. The upstream form's [n_head, n_bins, rows] and the
++    // [n_bins, n_head, rows] a mat-mult emits (a row's bins contiguous); rows is dim 2 in
++    // both, and the bin count is whichever axis is not the head one.
+     {
+         const int64_t nh = q->ne[2], rows = q->ne[1]*q->ne[3];
+         const bool upstream  = table->ne[0] == nh && table->ne[1] > 0 && table->ne[2] == rows;
+@@ -6811,6 +6811,19 @@ void ggml_flash_attn_ext_add_indexed_bias(
+     GGML_ASSERT(indices->ne[0] == mask->ne[0] && indices->ne[1] == table->ne[2]);
+ }
+ 
++bool ggml_flash_attn_ext_bias_table_permute(
++        const struct ggml_tensor * table,
++        int64_t                    n_head,
++        int                        layout) {
++    GGML_ASSERT(table != NULL);
++
++    // the declared layout fixes which axis holds the heads; the ambiguous shape (bins ==
++    // heads) satisfies both, so the declaration is the only thing that decides
++    GGML_ASSERT(layout == GGML_FA_BIAS_BINS_MAJOR ? table->ne[1] == n_head : table->ne[0] == n_head);
++
++    return layout == GGML_FA_BIAS_BINS_MAJOR;
++}
++
+ void ggml_flash_attn_ext_set_pages(
+         struct ggml_tensor * a,
+         struct ggml_tensor * pages,
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index b83b2f6b5..84478c962 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -3435,7 +3435,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
+                float   kq_scale,
+                  int   il,
+          ggml_tensor * k_scale,
+-         ggml_tensor * v_scale) const {
++         ggml_tensor * v_scale,
++                 int   bias_layout) const {
+     const bool v_trans = v->nb[1] > v->nb[2];
+ 
+     // split the batch into streams if needed
+@@ -3453,10 +3454,11 @@ ggml_tensor * llm_graph_context::build_attn_mha(
+     // the dense fallback for a backend that declines the indexed bias: gather the table
+     // by the indices, then add it to the mask before the F16 rounding, as the model has
+     auto dense_bias_mask = [&]() {
+-        // two table layouts reach the op: the plain [n_head, n_bins, rows] and the port's
+-        // [n_bins, n_head, rows]. The gather runs over the bins either way.
++        // the table's layout is the declaration the builder was handed (bias_layout) and never
++        // its shape: the gather runs over the bins, so a bins-major table is permuted to
++        // head-major first - a table whose bins equal the heads reads as either layout
+         ggml_tensor * table = bias;
+-        if (bias->ne[0] != q->ne[2]) {
++        if (ggml_flash_attn_ext_bias_table_permute(bias, q->ne[2], bias_layout)) {
+             table = ggml_cont(ctx0, ggml_permute(ctx0, bias, 1, 0, 2, 3));
+         }
+         ggml_tensor * dense = ggml_get_rows(ctx0, table, bias_idxs);
+@@ -3505,10 +3507,12 @@ ggml_tensor * llm_graph_context::build_attn_mha(
+         }
+         res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
+ 
+-        // the indexed bias has two forms: the flag form (src 12/13) that the port's table and
+-        // a backend declaring the port's sources read, and the plain form (src 6/7) that
+-        // CUDA, Vulkan and the CPU read. src 6/7 are the paged ring slots, so an op that
+-        // carries the port's table leaves them empty.
++        // the indexed bias has two forms: the flag form, src 12/13 (add_indexed_bias), that
++        // the port's kernels and the plain indexed-bias kernels read, and the plain form,
++        // src 6/7 (set_bias, which takes the heads on dim 1). The form is what a backend
++        // reads, not the table's layout: src 12/13 holds the bins-major table when the port
++        // serves the op and the head-major one otherwise. src 6/7 are the paged arm's ring
++        // slots, so an op that carries the port's table leaves them empty.
+         const bool bias_flag_form = fa_port_next.sinks_q != nullptr ||
+             fa_port_layer_attaches(model.dev_layer(il), 1) != 0;
+         if (bias_flag_form) {
+@@ -3556,6 +3560,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
+                 GGML_ASSERT(fa_port_next.table_today != nullptr);
+                 if (!fa_port_settle(cur, backend, backend_is_layers ? 1 : 0, fa_port_next.table_today, bias_idxs)) {
+                     bias = fa_port_next.table_today;
++                    bias_layout = fa_port_next.table_today_layout;   // the layout the slot declares
+                     static std::atomic<int> said{0};
+                     if (said.load() < 6) {      // a line for the first few, the counter stops there
+                         said.fetch_add(1);
+@@ -3601,9 +3606,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
+         if (bias) {
+             ggml_tensor * bias_dense = bias;
+             if (bias_idxs) {
+-                // convert the indexed bias to dense; the plain [n_head, n_bins, rows] needs no
+-                // permute, the port's [n_bins, n_head, rows] does
+-                ggml_tensor * bias_table = bias->ne[0] != q->ne[2] ?
++                // convert the indexed bias to dense by the declared layout, never the shape: a
++                // bins-major table is permuted to head-major, the gather runs over the bins
++                ggml_tensor * bias_table = ggml_flash_attn_ext_bias_table_permute(bias, q->ne[2], bias_layout) ?
+                     ggml_cont(ctx0, ggml_permute(ctx0, bias, 1, 0, 2, 3)) : bias;
+                 bias_dense = ggml_get_rows(ctx0, bias_table, bias_idxs);
+                 bias_dense = ggml_reshape_4d(ctx0, bias_dense, q->ne[2], bias_idxs->ne[0], q->ne[1], n_stream);
+@@ -4207,7 +4212,8 @@ static ggml_tensor * build_attn_iswa_impl(
+             float     kq_scale,
+             int       il,
+         ggml_tensor * bias = nullptr,
+-        ggml_tensor * bias_idxs = nullptr) {
++        ggml_tensor * bias_idxs = nullptr,
++                int   bias_layout = GGML_FA_BIAS_HEAD_MAJOR) {
+     ggml_context * ctx0 = gctx.ctx0;
+     ggml_cgraph  * gf   = gctx.gf;
+ 
+@@ -4274,7 +4280,7 @@ static ggml_tensor * build_attn_iswa_impl(
+     ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
+ 
+     ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_mask, kv_rows, bias, bias_idxs, sinks, v_mla, 0, kq_scale, il,
+-            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
++            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il), bias_layout);
+     gctx.cb(cur, "kqv_out", il);
+ 
+     if (v_rot) {
+@@ -4310,7 +4316,8 @@ ggml_tensor * llm_graph_context::build_attn(
+             int       il,
+         ggml_tensor * kq_mask,
+         ggml_tensor * bias_table,
+-        ggml_tensor * bias_indices) const {
++        ggml_tensor * bias_indices,
++                int   bias_layout) const {
+     const bool is_swa = hparams.is_swa(il);
+ 
+     if (!kq_mask) {
+@@ -4324,7 +4331,7 @@ ggml_tensor * llm_graph_context::build_attn(
+     ggml_tensor * bias_idxs = bias_table ? bias_indices : nullptr;
+ 
+     return build_attn_iswa_impl(*this, inp, wo, wo_b, q_cur, k_cur, v_cur, kq_mask, kv_rows, sinks, v_mla, kq_scale, il,
+-            bias, bias_idxs);
++            bias, bias_idxs, bias_layout);
+ }
+ 
+ ggml_tensor * llm_graph_context::build_attn(
+@@ -5107,6 +5114,7 @@ ggml_tensor * llm_graph_context::build_attn(
+         ggml_tensor * sinks,
+         ggml_tensor * bias_table,
+         ggml_tensor * bias_indices,
++                int   bias_layout,
+             float     kq_scale,
+             int       il) const {
+     const bool is_swa = hparams.is_swa(il);
+@@ -5125,7 +5133,7 @@ ggml_tensor * llm_graph_context::build_attn(
+                     : (is_swa ? inp->self_rel_pos_swa : inp->self_rel_pos);
+ 
+     return build_attn_iswa_impl(*this, inp_attn, wo, wo_b, q_cur, k_cur, v_cur, attn_mask.raw, nullptr,
+-            sinks, nullptr, kq_scale, il, rel_bias, rel_idxs);
++            sinks, nullptr, kq_scale, il, rel_bias, rel_idxs, bias_layout);
+ }
+ 
+ void llm_graph_context::build_dense_out(
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 1217c4e26..eddd048e5 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1277,9 +1277,12 @@ struct llm_graph_context {
+         ggml_tensor * cflag   = nullptr;   // I8  [n_kv/16]
+         ggml_tensor * rflag   = nullptr;   // I8  [n_tokens/8]
+         int32_t       window  = 0;
+-        // today's table for the same layer ([n_bins, n_head, n_tokens], the sink folded in):
+-        // what the op gets back when the layer's backend refuses it with the port's sources
+-        ggml_tensor * table_today = nullptr;
++        // today's table for the same layer (the sink folded in): what the op gets back when the
++        // layer's backend refuses it with the port's sources, in the layout table_today_layout
++        // declares (GGML_FA_BIAS_*) - the dense fold and the plain indexed-bias kernels take
++        // the head-major form there
++        ggml_tensor * table_today       = nullptr;
++        int           table_today_layout = GGML_FA_BIAS_HEAD_MAJOR;
+     };
+     mutable fa_port_sources fa_port_next;
+ 
+@@ -1487,6 +1490,7 @@ struct llm_graph_context {
+             ggml_tensor * kq_mask,
+             ggml_tensor * kv_rows, // [n_kv, n_stream], k and v are shared by the streams
+             ggml_tensor * bias,    // [n_bins, n_head_q, n_tokens] or [n_kv, n_tokens, n_head_kv, n_stream]
++                                   // with bias_idxs: the indexed bias's table, in bias_layout
+             ggml_tensor * bias_idxs,
+             ggml_tensor * sinks,   // [n_head_q]
+             ggml_tensor * v_mla,   // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
+@@ -1494,7 +1498,8 @@ struct llm_graph_context {
+                   float   kq_scale,
+                     int   il,
+             ggml_tensor * k_scale = nullptr,
+-            ggml_tensor * v_scale = nullptr) const;
++            ggml_tensor * v_scale = nullptr,
++                    int   bias_layout = GGML_FA_BIAS_HEAD_MAJOR) const;   // GGML_FA_BIAS_* of bias
+ 
+     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
+ 
+@@ -1593,8 +1598,9 @@ struct llm_graph_context {
+                   float   kq_scale,
+                     int   il,
+             ggml_tensor * kq_mask = nullptr,
+-            ggml_tensor * bias_table = nullptr,
+-            ggml_tensor * bias_indices = nullptr) const;
++            ggml_tensor * bias_table = nullptr,   // F32, the indexed bias's table in bias_layout
++            ggml_tensor * bias_indices = nullptr,
++                    int   bias_layout = GGML_FA_BIAS_HEAD_MAJOR) const;
+ 
+     llm_graph_input_attn_k_iswa * build_attn_inp_k_iswa() const;
+ 
+@@ -1715,8 +1721,9 @@ struct llm_graph_context {
+             ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens]
+             ggml_tensor * bias, // [n_bins, n_head_q, n_tokens] or [n_kv, n_tokens, n_head_kv, n_stream]
+             ggml_tensor * sinks, // [n_head_q]
+-            ggml_tensor * bias_table,   // F32 [n_head_q, n_bins, n_tokens]
++            ggml_tensor * bias_table,   // F32, the indexed bias's table in bias_layout
+             ggml_tensor * bias_indices, // I32 [n_kv, n_tokens]
++                    int   bias_layout,  // GGML_FA_BIAS_* of bias_table, declared by the model
+                   float   kq_scale,
+                     int   il) const;
+ 
+diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
+index d4f9f0159..9ab08f430 100644
+--- a/src/models/inkling2.cpp
++++ b/src/models/inkling2.cpp
+@@ -806,17 +806,20 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+         ggml_tensor * table_today = ggml_sub(ctx0, table, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
+ 
+         // today's table, the sink folded in: what the op gets when the port is off, and what a
+-        // refused port op falls back to.
+-        // Two table layouts reach the op: the plain [n_head, n_bins, rows] of the indexed bias
+-        // (src 6/7: CUDA, Vulkan, the CPU, the dense fold) and the port's [n_bins, n_head, rows]
+-        // at src 12/13 when the port serves it. A backend that declares the port's sources reads
+-        // the flag form, and its plain calls take the plain layout there.
++        // refused port op falls back to. ggml_mul_mat emits it bins-major ([n_bins, n_head,
++        // rows]); the head-major form ([n_head, n_bins, rows]) is the one the flag form's plain
++        // indexed-bias kernels read, so a layer whose backend declares the port's sources gets
++        // it for the calls the port does not serve. The layout travels beside the table as a
++        // declaration (bias_layout), never as the shape: with n_bins == n_head the two layouts
++        // have one shape.
+         const bool flagged_bias = cparams.flash_attn && fa_port_layer_attaches(model.dev_layer(il), 1) != 0;
+         ggml_tensor * table_today_hm = cparams.flash_attn && (port_on || flagged_bias) ?
+                 ggml_cont(ctx0, ggml_permute(ctx0, table_today, 1, 0, 2, 3)) : nullptr;
+         if (!port_on) {
+             table = (cparams.flash_attn && flagged_bias) ? table_today_hm : table_today;
+         }
++        const int table_layout = (cparams.flash_attn && !port_on && flagged_bias) ?
++                GGML_FA_BIAS_HEAD_MAJOR : GGML_FA_BIAS_BINS_MAJOR;
+ 
+         // one zero tensor per head count for the whole graph
+         ggml_tensor *& zero = zero_sinks[n_head];
+@@ -837,10 +840,11 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+             fa_port_next.cflag   = is_swa ? inp->self_cflag_swa : inp->self_cflag;
+             fa_port_next.rflag   = is_swa ? inp->self_rflag_swa : inp->self_rflag;
+             fa_port_next.window  = is_swa ? (int32_t) hparams.n_swa : 0;
+-            // the port's kernels read the bins on ne0 ([n_bins, n_head, rows]), while the
+-            // flag form a refused op hands back takes the plain [n_head, n_bins, rows]: the
+-            // slot carries the plain layout, so a dropped op runs the ordinary indexed bias
+-            fa_port_next.table_today = table_today_hm;
++            // the port's kernels read the bins on ne0 ([n_bins, n_head, rows]); the op a drop
++            // hands back is read by the plain indexed-bias kernels, so the slot carries the
++            // head-major form and declares it
++            fa_port_next.table_today        = table_today_hm;
++            fa_port_next.table_today_layout = GGML_FA_BIAS_HEAD_MAJOR;
+         }
+ 
+         // flash attention takes the compact table and the indices, the dense gather stays
+@@ -849,7 +853,8 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+         // and the distance indices and builds no dense kq_b of its own.
+         cur = build_attn(inp,
+                 nullptr, nullptr,
+-                Qcur, Kcur, Vcur, table, sinks, table, rel_pos, 1.0f/sqrtf(n_embd_head), il);
++                Qcur, Kcur, Vcur, table, sinks, table, rel_pos, table_layout,
++                1.0f/sqrtf(n_embd_head), il);
+         GGML_ASSERT(fa_port_next.sinks_q == nullptr && "the port's sources were not attached");
+ 
+         cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, inputs[0])));
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 5d2d81d61..0de044df5 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -22454,17 +22454,21 @@ static bool test_fa_port_refused() {
+     return n_fail == 0;
+ }
+ 
+-// The layout of the table the dense fallback gathers: the plain [n_head, n_bins, rows] is
+-// gathered as it is, the port's [n_bins, n_head, rows] is permuted to head-major first.
+-// Both layouts are what a refused port op can hand back: the slot carries the plain one, and
+-// the port's own table reaches the fallback through the model's build_attn_mha path. This
+-// check runs the fallback's gather chain on both and asks the reshape's element count.
++// The layout of the table the dense fallback gathers is a declaration carried beside the
++// table (bias_layout, ggml_flash_attn_ext_bias_table_permute), never its shape: the head-major
++// [n_head, n_bins, rows] is gathered as it is, the bins-major [n_bins, n_head, rows] is
++// permuted to head-major first. Both layouts reach the fallback: ggml_mul_mat emits the
++// bins-major table (the plain path's src 6/7 and the port's src 12/13), and the flag form's
++// plain kernels and the table a settle drop hands back are head-major. This check runs the
++// fallback's gather chain on both and asks the reshape's element count, then computes the
++// chain on the CPU for a table whose bins equal its heads: a shape test reads that table as
++// head-major and gathers the heads' axis, one bin's bias off, with the counts unchanged.
+ // GGML_TEST_FA_PORT_DENSE_RED=1 permutes every table, the form before the layout check: the
+ // head-major table then gathers rows of the wrong count and fails its reshape.
+-// The second row is the refused-port path's clear: the settle drop puts the table at the flag
++// The second part is the refused-port path's clear: the settle drop puts the table at the flag
+ // form (src 12/13), and the dense mask holds the same bias, so the fallback must leave
+ // neither form on the op. A backend that still read it would add the bias a second time.
+-static bool test_fa_port_dense_table() {
++static bool test_fa_port_dense_table(ggml_backend_t backend) {
+     const bool red = getenv("GGML_TEST_FA_PORT_DENSE_RED") != nullptr;
+     const int64_t hd = 128, n_head = 8, tok = 16, n_bins = n_head + 1;
+     ggml_init_params params = { ggml_tensor_overhead()*32 + ggml_graph_overhead(), NULL, true };
+@@ -22476,7 +22480,8 @@ static bool test_fa_port_dense_table() {
+         // the indices are [n_bins, n_tokens]: one bin per head per query
+         ggml_tensor * idxs  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_bins, tok);
+         ggml_tensor * qp    = ggml_permute(ctx, q, 0, 2, 1, 3);
+-        const bool need_perm = red || table->ne[0] != qp->ne[2];
++        const bool need_perm = red || ggml_flash_attn_ext_bias_table_permute(table, qp->ne[2],
++                hm ? GGML_FA_BIAS_HEAD_MAJOR : GGML_FA_BIAS_BINS_MAJOR);
+         ggml_tensor * tp    = need_perm ? ggml_cont(ctx, ggml_permute(ctx, table, 1, 0, 2, 3)) : table;
+         const bool rows_ok  = tp->ne[1] == idxs->ne[0] && tp->ne[2] == idxs->ne[1];
+         bool count_ok = false;
+@@ -22501,6 +22506,77 @@ static bool test_fa_port_dense_table() {
+         printf("  gather rows %ld x %ld vs indices %ld x %ld, reshape %s\n",
+                (long) tp->ne[1], (long) tp->ne[2], (long) idxs->ne[0], (long) idxs->ne[1], count_ok ? "OK" : "FAIL");
+     }
++    // the ambiguous case: 4 heads and 4 bins, so both layouts have one shape. The decision
++    // must follow the declaration, and the chain the fallback builds from it is computed on the
++    // CPU: every (head, key, query) cell is compared with the bias of the bin its index names,
++    // which is what tells a gather over the heads' axis apart from a gather over the bins.
++    {
++        const int64_t nh = 4, bins = 4, cols = 16;
++        for (int hm = 0; hm < 2; ++hm) {
++            ggml_init_params p = { ggml_tensor_overhead()*8 + ggml_graph_overhead(), NULL, true };
++            ggml_context * c = ggml_init(p);
++            ggml_tensor * table = ggml_new_tensor_3d(c, GGML_TYPE_F32, hm ? nh : bins, hm ? bins : nh, cols);
++            ggml_tensor * idxs  = ggml_new_tensor_2d(c, GGML_TYPE_I32, bins, cols);   // [n_kv, rows]
++            const int  layout = hm ? GGML_FA_BIAS_HEAD_MAJOR : GGML_FA_BIAS_BINS_MAJOR;
++            const bool declared_perm = ggml_flash_attn_ext_bias_table_permute(table, nh, layout);
++            const bool decision_ok = declared_perm == !hm;   // the shape says head-major for both
++            const bool need_perm = red || declared_perm;
++            ggml_tensor * tp = need_perm ? ggml_cont(c, ggml_permute(c, table, 1, 0, 2, 3)) : table;
++            ggml_tensor * dense = ggml_get_rows(c, tp, idxs);   // [n_head, n_kv, rows]
++            ggml_cgraph * gf = ggml_new_graph(c);
++            ggml_build_forward_expand(gf, dense);
++            ggml_backend_buffer_t buf = backend != nullptr ? ggml_backend_alloc_ctx_tensors(c, backend) : nullptr;
++            const bool shapes_ok = buf != nullptr && dense->ne[0] == nh && dense->ne[1] == bins && dense->ne[2] == cols;
++            // the cells: a bias is (head, bin, query) = 100*query + 10*head + bin + 1, written at
++            // the offset the table's own layout puts it; an index names a bin a (key, query)
++            std::vector<float>   tab((size_t) nh*bins*cols);
++            std::vector<int32_t> ix ((size_t) bins*cols);
++            for (int64_t r = 0; r < cols; ++r) {
++                for (int64_t h = 0; h < nh; ++h) {
++                    for (int64_t b = 0; b < bins; ++b) {
++                        const size_t off = hm ? (size_t) (r*bins + b)*nh + h : (size_t) (r*nh + h)*bins + b;
++                        tab[off] = (float) (100*r + 10*h + b + 1);
++                    }
++                }
++                for (int64_t k = 0; k < bins; ++k) {
++                    ix[(size_t) (r*bins + k)] = (int32_t) ((k + 3*r) % bins);
++                }
++            }
++            bool computed = false;
++            std::vector<float> out((size_t) ggml_nelements(dense));
++            if (shapes_ok) {
++                ggml_backend_tensor_set(table, tab.data(), 0, tab.size()*sizeof(float));
++                ggml_backend_tensor_set(idxs,  ix.data(),   0, ix.size()*sizeof(int32_t));
++                computed = ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS;
++                if (computed) {
++                    ggml_backend_tensor_get(dense, out.data(), 0, out.size()*sizeof(float));
++                }
++            }
++            int64_t n_bad = 0;
++            if (computed) {
++                for (int64_t r = 0; r < cols; ++r) {
++                    for (int64_t k = 0; k < bins; ++k) {
++                        for (int64_t h = 0; h < nh; ++h) {
++                            const size_t got_i = (size_t) ((r*dense->ne[1] + k)*dense->ne[0] + h);
++                            const int    bin   = ix[(size_t) (r*bins + k)];
++                            n_bad += out[got_i] != (float) (100*r + 10*h + bin + 1);
++                        }
++                    }
++                }
++            }
++            const bool ok   = shapes_ok && computed && n_bad == 0;
++            const bool want = !(red && hm);   // the red form permutes the head-major table too
++            n_fail += !decision_ok || ok != want;
++            printf("  ambiguous table %s [%ld, %ld, %ld]: the declaration %s, CPU gather %s%s\n",
++                   hm ? "head-major" : "bins-major", (long) table->ne[0], (long) table->ne[1], (long) table->ne[2],
++                   declared_perm ? "permutes" : "gathers as it is",
++                   ok ? "matches every bin's bias" : "FAIL", decision_ok ? "" : " (the decision read the shape)");
++            if (buf != nullptr) {
++                ggml_backend_buffer_free(buf);
++            }
++            ggml_free(c);
++        }
++    }
+     // the refused port's clear: no bias form may stay on the op the fallback builds
+     {
+         ggml_tensor * q    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hd, tok, n_head);   // [D, rows, heads]
+@@ -23141,7 +23217,7 @@ static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mo
+         return test_fa_port_settle();
+     }
+     if (getenv("GGML_TEST_FA_PORT_DENSE") != nullptr) {
+-        return test_fa_port_dense_table();
++        return test_fa_port_dense_table(backend);
+     }
+     std::vector<std::unique_ptr<test_case>> test_cases = make_test_cases(mode, params_filter, test_file_path);
+ 

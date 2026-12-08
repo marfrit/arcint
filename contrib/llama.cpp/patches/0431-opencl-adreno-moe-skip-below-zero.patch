@@ -1,0 +1,124 @@
+0431: the Adreno expert matvecs' skip-id branches read below zero, as every other arm does
+
+diff --git a/ggml/src/ggml-opencl/kernels/gemv_moe_mxfp4_f32_ns.cl b/ggml/src/ggml-opencl/kernels/gemv_moe_mxfp4_f32_ns.cl
+index 3f21c3523..d2797a850 100644
+--- a/ggml/src/ggml-opencl/kernels/gemv_moe_mxfp4_f32_ns.cl
++++ b/ggml/src/ggml-opencl/kernels/gemv_moe_mxfp4_f32_ns.cl
+@@ -89,7 +89,7 @@ __kernel void kernel_gemv_moe_mxfp4_f32_ns(
+     uint i11 = i20 % ne11;
+ 
+     uint expert_id = src2[i20];
+-    if ((int)expert_id == -1) { // skipped slot, the dst row is zeroed by kernel_moe_zero_dst
++    if ((int)expert_id < 0) { // skipped slot, any id below zero, the dst row is zeroed by kernel_moe_zero_dst
+         return;
+     }
+     uint expert_offset = expert_id * ne00 * ne01 / 32;
+@@ -191,7 +191,7 @@ __kernel void kernel_gemv_moe_mxfp4_f32_ns_wimg(
+     uint i11 = i20 % ne11;
+ 
+     uint expert_id = src2[i20];
+-    if ((int)expert_id == -1) { // skipped slot, the dst row is zeroed by kernel_moe_zero_dst
++    if ((int)expert_id < 0) { // skipped slot, any id below zero, the dst row is zeroed by kernel_moe_zero_dst
+         return;
+     }
+     uint expert_offset = expert_id * ne00 * ne01 / 32;
+diff --git a/ggml/src/ggml-opencl/kernels/gemv_moe_q4_0_f32_ns.cl b/ggml/src/ggml-opencl/kernels/gemv_moe_q4_0_f32_ns.cl
+index 47ffed112..71726f22d 100644
+--- a/ggml/src/ggml-opencl/kernels/gemv_moe_q4_0_f32_ns.cl
++++ b/ggml/src/ggml-opencl/kernels/gemv_moe_q4_0_f32_ns.cl
+@@ -47,7 +47,7 @@ __kernel void kernel_gemv_moe_q4_0_f32_ns(
+     uint i11 = (i20 / ne20) * ne11 + (i20 % ne20) % ne11;
+ 
+     uint expert_id = src2[(i20 / ne20) * ids_stride + i20 % ne20];
+-    if ((int)expert_id == -1) { // skipped slot, the dst row is zeroed by kernel_moe_zero_dst
++    if ((int)expert_id < 0) { // skipped slot, any id below zero, the dst row is zeroed by kernel_moe_zero_dst
+         return;
+     }
+     uint expert_offset = expert_id * ne00 * ne01 / 32;
+diff --git a/ggml/src/ggml-opencl/kernels/gemv_moe_q4_1_f32_ns.cl b/ggml/src/ggml-opencl/kernels/gemv_moe_q4_1_f32_ns.cl
+index 4041887f0..2b902e440 100644
+--- a/ggml/src/ggml-opencl/kernels/gemv_moe_q4_1_f32_ns.cl
++++ b/ggml/src/ggml-opencl/kernels/gemv_moe_q4_1_f32_ns.cl
+@@ -48,7 +48,7 @@ __kernel void kernel_gemv_moe_q4_1_f32_ns(
+     uint i11 = (i20 / ne20) * ne11 + (i20 % ne20) % ne11;
+ 
+     uint expert_id = src2[(i20 / ne20) * ids_stride + i20 % ne20];
+-    if ((int)expert_id == -1) { // skipped slot, the dst row is zeroed by kernel_moe_zero_dst
++    if ((int)expert_id < 0) { // skipped slot, any id below zero, the dst row is zeroed by kernel_moe_zero_dst
+         return;
+     }
+     uint expert_offset = expert_id * ne00 * ne01 / 32;
+diff --git a/ggml/src/ggml-opencl/kernels/gemv_moe_q4_k_f32_ns.cl b/ggml/src/ggml-opencl/kernels/gemv_moe_q4_k_f32_ns.cl
+index 13787568e..03896a484 100644
+--- a/ggml/src/ggml-opencl/kernels/gemv_moe_q4_k_f32_ns.cl
++++ b/ggml/src/ggml-opencl/kernels/gemv_moe_q4_k_f32_ns.cl
+@@ -64,7 +64,7 @@ __kernel void kernel_gemv_moe_q4_k_f32_ns(
+     uint i11 = (i20 / ne20) * ne11 + (i20 % ne20) % ne11;
+ 
+     uint expert_id = src2[(i20 / ne20) * ids_stride + i20 % ne20];
+-    if ((int)expert_id == -1) { // skipped slot, the dst row is zeroed by kernel_moe_zero_dst
++    if ((int)expert_id < 0) { // skipped slot, any id below zero, the dst row is zeroed by kernel_moe_zero_dst
+         return;
+     }
+ 
+@@ -189,7 +189,7 @@ __kernel void kernel_gemv_moe_q4_k_f32_ns_wimg(
+     uint i11 = (i20 / ne20) * ne11 + (i20 % ne20) % ne11;
+ 
+     uint expert_id = src2[(i20 / ne20) * ids_stride + i20 % ne20];
+-    if ((int)expert_id == -1) { // skipped slot, the dst row is zeroed by kernel_moe_zero_dst
++    if ((int)expert_id < 0) { // skipped slot, any id below zero, the dst row is zeroed by kernel_moe_zero_dst
+         return;
+     }
+ 
+diff --git a/ggml/src/ggml-opencl/kernels/gemv_moe_q5_0_f32_ns.cl b/ggml/src/ggml-opencl/kernels/gemv_moe_q5_0_f32_ns.cl
+index f98e7bc39..1d4f54594 100644
+--- a/ggml/src/ggml-opencl/kernels/gemv_moe_q5_0_f32_ns.cl
++++ b/ggml/src/ggml-opencl/kernels/gemv_moe_q5_0_f32_ns.cl
+@@ -48,7 +48,7 @@ __kernel void kernel_gemv_moe_q5_0_f32_ns(
+     uint i11 = (i20 / ne20) * ne11 + (i20 % ne20) % ne11;
+ 
+     uint expert_id = src2[(i20 / ne20) * ids_stride + i20 % ne20];
+-    if ((int)expert_id == -1) { // skipped slot, the dst row is zeroed by kernel_moe_zero_dst
++    if ((int)expert_id < 0) { // skipped slot, any id below zero, the dst row is zeroed by kernel_moe_zero_dst
+         return;
+     }
+     uint expert_offset = expert_id * ne00 * ne01 / 32;
+diff --git a/ggml/src/ggml-opencl/kernels/gemv_moe_q5_1_f32_ns.cl b/ggml/src/ggml-opencl/kernels/gemv_moe_q5_1_f32_ns.cl
+index d5ec3c34d..be7ac6ed3 100644
+--- a/ggml/src/ggml-opencl/kernels/gemv_moe_q5_1_f32_ns.cl
++++ b/ggml/src/ggml-opencl/kernels/gemv_moe_q5_1_f32_ns.cl
+@@ -49,7 +49,7 @@ __kernel void kernel_gemv_moe_q5_1_f32_ns(
+     uint i11 = (i20 / ne20) * ne11 + (i20 % ne20) % ne11;
+ 
+     uint expert_id = src2[(i20 / ne20) * ids_stride + i20 % ne20];
+-    if ((int)expert_id == -1) { // skipped slot, the dst row is zeroed by kernel_moe_zero_dst
++    if ((int)expert_id < 0) { // skipped slot, any id below zero, the dst row is zeroed by kernel_moe_zero_dst
+         return;
+     }
+     uint expert_offset = expert_id * ne00 * ne01 / 32;
+diff --git a/ggml/src/ggml-opencl/kernels/gemv_moe_q5_k_f32_ns.cl b/ggml/src/ggml-opencl/kernels/gemv_moe_q5_k_f32_ns.cl
+index cb41cd1d0..e29de89f6 100644
+--- a/ggml/src/ggml-opencl/kernels/gemv_moe_q5_k_f32_ns.cl
++++ b/ggml/src/ggml-opencl/kernels/gemv_moe_q5_k_f32_ns.cl
+@@ -65,7 +65,7 @@ __kernel void kernel_gemv_moe_q5_k_f32_ns(
+     uint i11 = (i20 / ne20) * ne11 + (i20 % ne20) % ne11;
+ 
+     uint expert_id = src2[(i20 / ne20) * ids_stride + i20 % ne20];
+-    if ((int)expert_id == -1) { // skipped slot, the dst row is zeroed by kernel_moe_zero_dst
++    if ((int)expert_id < 0) { // skipped slot, any id below zero, the dst row is zeroed by kernel_moe_zero_dst
+         return;
+     }
+ 
+diff --git a/ggml/src/ggml-opencl/kernels/gemv_moe_q6_k_f32_ns.cl b/ggml/src/ggml-opencl/kernels/gemv_moe_q6_k_f32_ns.cl
+index 66cd9a6cc..f48625a96 100644
+--- a/ggml/src/ggml-opencl/kernels/gemv_moe_q6_k_f32_ns.cl
++++ b/ggml/src/ggml-opencl/kernels/gemv_moe_q6_k_f32_ns.cl
+@@ -48,7 +48,7 @@ __kernel void kernel_gemv_moe_q6_k_f32_ns(
+     uint i11 = (i20 / ne20) * ne11 + (i20 % ne20) % ne11;
+ 
+     uint expert_id = src2[(i20 / ne20) * ids_stride + i20 % ne20];
+-    if ((int)expert_id == -1) { // skipped slot, the dst row is zeroed by kernel_moe_zero_dst
++    if ((int)expert_id < 0) { // skipped slot, any id below zero, the dst row is zeroed by kernel_moe_zero_dst
+         return;
+     }
+ 
