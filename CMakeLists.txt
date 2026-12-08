@@ -386,6 +386,7 @@ if(ARCINT_TESTS)
     tests/test_stop.cpp
     tests/test_chat.cpp
     tests/test_minja_empty.cpp
+    tests/test_minja_in.cpp
     tests/test_minja_scope.cpp
     tests/test_chat_render.cpp
     tests/test_text.cpp

@@ -93,6 +93,21 @@ holds no defining context and has no cycle, but resolves names differently
 from Jinja and from minja; not followed here, since the templates must render
 as before. Worth a PR against google/minja.
 
+## `in`/`contains` on a sequence (2026-12-07)
+
+`minja.hpp`, `Value::contains(const Value &)`: the array branch skipped every
+item whose `to_bool()` was false, so `none in (none, 'text')` was false for a
+member that exists but is falsy (`none`, `false`, `0`, an empty string). Jinja2
+and llama.cpp's own jinja engine (`common/jinja/value.cpp`, `test_is_in`) test
+membership by equality only. Qwen4-35B-A3B's template asks
+`item.get('type') in (none, 'text')` on every reasoning item; an item with no
+`type` (a missing field reads as `none`) took the else branch.
+
+Upstream: google/minja as of `main` (021c229) has the same line, unchanged
+since the initial commit (ca30ee6); no upstream fix or issue was found. The
+sibling falsy skip in `operator==`'s array compare is left as it is: this entry
+changes membership only. Tests: `tests/test_minja_in.cpp`.
+
 ## `tojson` key sorter (2026-11-27)
 
 `minja.hpp`, the global `tojson` (this file's 2026-11-22 entry): the
