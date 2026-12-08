@@ -1303,6 +1303,28 @@ if(ARCINT_TESTS)
       add_test(NAME opencl-topk-moe-groups COMMAND arcint-opencl-topk-moe-groups)
       set_tests_properties(opencl-topk-moe-groups PROPERTIES LABELS unit)
     endif()
+    # patch 0429's device-free cells: the copy kernels' divisor magic and carried walk replayed against
+    # exact division over the real shapes, the dispatch's route predicate, and an offline ocloc compile
+    # of the copy kernels for bmg that must show no math.inv in the loop
+    if(EXISTS "${ARCINT_LLAMA_DIR}/tests/test-opencl-cpy-route.cpp")
+      add_executable(arcint-opencl-cpy-route "${ARCINT_LLAMA_DIR}/tests/test-opencl-cpy-route.cpp")
+      target_link_libraries(arcint-opencl-cpy-route PRIVATE arcint_core)
+      target_include_directories(arcint-opencl-cpy-route PRIVATE
+          "${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl" "${ARCINT_LLAMA_DIR}/ggml/include")
+      target_compile_definitions(arcint-opencl-cpy-route PRIVATE
+          CPY_ROUTE_OPENCL_SRC_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp"
+          CPY_ROUTE_CL_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/kernels/cpy.cl")
+      target_compile_options(arcint-opencl-cpy-route PRIVATE -Wall -Wextra -Wpedantic)
+      add_test(NAME opencl-cpy-route COMMAND arcint-opencl-cpy-route)
+      set_tests_properties(opencl-cpy-route PROPERTIES LABELS unit)
+    endif()
+    if(EXISTS "${ARCINT_LLAMA_DIR}/tests/test-opencl-cpy-ocloc.sh")
+      add_test(NAME opencl-cpy-ocloc COMMAND
+          "${ARCINT_LLAMA_DIR}/tests/test-opencl-cpy-ocloc.sh"
+          "${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/kernels/cpy.cl"
+          "${CMAKE_CURRENT_BINARY_DIR}/cpy-ocloc")
+      set_tests_properties(opencl-cpy-ocloc PROPERTIES LABELS unit SKIP_RETURN_CODE 77)
+    endif()
     # 1.8.5 (red until the default lands): --llama-swa-window becomes three-state and an Inkling 2
     # Mini unit runs the window-sized SWA cache by default - the parsed state, the per-model default,
     # the Dory last_loop refusal, and the source cell for the load line's sites
