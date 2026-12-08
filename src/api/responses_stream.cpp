@@ -834,10 +834,15 @@ bool Stream::run(const Context& ctx, int slot) {
     const std::string& final_text  = promoted ? forced_reasoning_ : content_;
     ToolCallParse parsed;
     if (parse_calls) {
+        // The Harmony dialect's closer is an end-of-generation token, so a stop at the call
+        // boundary is a whole call (eog_call_stop); every other finish keeps the cut rule. The
+        // same choice sits in handlers.cpp's answer path and generate.cpp's non-stream path.
         const ParseEnd end = !prep_.tool_call_cut_item
                                  ? ParseEnd::text
-                                 : reason == FinishReason::Stop ? ParseEnd::cut_call_stop
-                                                                : ParseEnd::cut_call;
+                                 : reason == FinishReason::Stop
+                                       ? (prep_.dialect.harmony() ? ParseEnd::eog_call_stop
+                                                                 : ParseEnd::cut_call_stop)
+                                       : ParseEnd::cut_call;
         parsed = parse_tool_calls(content_, prep_.dialect, &prep_.schemas, end);
         // ids unique across turns (core/toolcall.h): after the history's call_N
         number_calls(parsed.calls, next_call_index(prep_.req));

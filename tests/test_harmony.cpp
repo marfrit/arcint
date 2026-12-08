@@ -9,6 +9,8 @@
 #include "exec/backend.h"
 #include "harness.h"
 
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -963,4 +965,34 @@ TEST(runs_neutral_unit_answer_is_unchanged) {
     CHECK(!msg.contains("tool_calls"));
     CHECK_EQ(msg["content"].get<std::string>(), turn_text(artifact_call_turn()));
     CHECK(!msg.contains("reasoning_content"));
+}
+
+TEST(harmony_every_answer_path_reads_the_eog_ended_call_as_whole) {
+    // A fourth answer path would silently regress the served reading: the three that exist
+    // (streamed sync handler, non-stream generate, streamed Responses) each pick the parse end
+    // for a Harmony stop. Checked on the sources, as the other tripwires in this tree, because
+    // the call site needs a served turn to reach.
+    struct Site {
+        const char* file;
+        const char* pick;
+    };
+    static const Site kSites[] = {
+        {"src/api/handlers.cpp",        "(prep.dialect.harmony()?ParseEnd::eog_call_stop"},
+        {"src/api/generate.cpp",        "(prep.dialect.harmony()?ParseEnd::eog_call_stop"},
+        {"src/api/responses_stream.cpp", "(prep_.dialect.harmony()?ParseEnd::eog_call_stop"},
+    };
+    for (const Site& site : kSites) {
+        std::ifstream in(std::string(ARCINT_SOURCE_DIR) + "/" + site.file);
+        CHECK(in.good());
+        std::stringstream ss;
+        ss << in.rdbuf();
+        std::string nows;
+        for (char c : ss.str())
+            if (c != ' ' && c != '\t' && c != '\n' && c != '\r') nows += c;
+        CHECK(nows.find(site.pick) != std::string::npos);
+        // and the plain rule stays behind it: each site still ends on cut_call for every
+        // other finish (the Harmony pick is the only branch that reaches eog_call_stop)
+        CHECK(nows.find(":ParseEnd::cut_call_stop)") != std::string::npos);
+        CHECK(nows.find(":ParseEnd::cut_call;") != std::string::npos);
+    }
 }
