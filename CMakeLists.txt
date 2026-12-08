@@ -1147,6 +1147,20 @@ if(ARCINT_TESTS)
       add_test(NAME fa-dec27-gate-red-row COMMAND arcint-fa-dec27-gate-red-row)
       set_tests_properties(fa-dec27-gate-red-row PROPERTIES LABELS unit WILL_FAIL TRUE)
     endif()
+    # patch 0363's device-free cell: the dense SCALE launch's rounded tail - the kernels' element-count
+    # bound replayed from their own text against a bounded dst with a sentinel, and the dispatch's grid
+    if(EXISTS "${ARCINT_LLAMA_DIR}/tests/test-opencl-scale-tail.cpp")
+      add_executable(arcint-opencl-scale-tail "${ARCINT_LLAMA_DIR}/tests/test-opencl-scale-tail.cpp")
+      target_link_libraries(arcint-opencl-scale-tail PRIVATE arcint_core)
+      target_include_directories(arcint-opencl-scale-tail PRIVATE
+          "${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl" "${ARCINT_LLAMA_DIR}/ggml/include")
+      target_compile_definitions(arcint-opencl-scale-tail PRIVATE
+          GGML_OPENCL_SRC_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp"
+          GGML_OPENCL_SCALE_CL_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/kernels/scale.cl")
+      target_compile_options(arcint-opencl-scale-tail PRIVATE -Wall -Wextra -Wpedantic)
+      add_test(NAME opencl-scale-tail COMMAND arcint-opencl-scale-tail)
+      set_tests_properties(opencl-scale-tail PROPERTIES LABELS unit)
+    endif()
     # 1.8.5 (red until the default lands): --llama-swa-window becomes three-state and an Inkling 2
     # Mini unit runs the window-sized SWA cache by default - the parsed state, the per-model default,
     # the Dory last_loop refusal, and the source cell for the load line's sites
