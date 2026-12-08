@@ -1161,6 +1161,19 @@ if(ARCINT_TESTS)
       add_test(NAME opencl-scale-tail COMMAND arcint-opencl-scale-tail)
       set_tests_properties(opencl-scale-tail PROPERTIES LABELS unit)
     endif()
+    # patch 0364's device-free cell: the f16 ADD kernel's rounding rule replayed against the CPU's
+    # f32-add-then-round at the suite's mixed-type shapes, and the kernel's text
+    if(EXISTS "${ARCINT_LLAMA_DIR}/tests/test-opencl-add-f16.cpp")
+      add_executable(arcint-opencl-add-f16 "${ARCINT_LLAMA_DIR}/tests/test-opencl-add-f16.cpp")
+      target_link_libraries(arcint-opencl-add-f16 PRIVATE arcint_core)
+      target_include_directories(arcint-opencl-add-f16 PRIVATE
+          "${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl" "${ARCINT_LLAMA_DIR}/ggml/include")
+      target_compile_definitions(arcint-opencl-add-f16 PRIVATE
+          GGML_OPENCL_ADD_CL_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/kernels/add.cl")
+      target_compile_options(arcint-opencl-add-f16 PRIVATE -Wall -Wextra -Wpedantic)
+      add_test(NAME opencl-add-f16 COMMAND arcint-opencl-add-f16)
+      set_tests_properties(opencl-add-f16 PROPERTIES LABELS unit)
+    endif()
     # 1.8.5 (red until the default lands): --llama-swa-window becomes three-state and an Inkling 2
     # Mini unit runs the window-sized SWA cache by default - the parsed state, the per-model default,
     # the Dory last_loop refusal, and the source cell for the load line's sites
