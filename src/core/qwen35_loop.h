@@ -46,16 +46,26 @@ std::string qwen35_loop_refusal(int asked, const LoopServed& served, bool drafte
 int qwen35_loop_implicit_passes();
 
 // The refusal for starting a looped file with GDN rollback by replay asked for. The replay list in
-// the engine's recurrent memory names qwen35, qwen35moe and qwen4exp and is matched on the arch, so
-// a qwen35_loop file is not in it: with `LLAMA_GDN_REPLAY` set it keeps the snapshot rollback planes
-// and rolls back by the other mechanism, and its only note is that replay is off, not why. `gdn_replay` is the variable's
+// the engine's recurrent memory is matched on the arch; it holds qwen35, qwen35moe, qwen4exp and both
+// qwen looped arches, whose passes are cache slots of the trunk block and restore as the base row of
+// the slot they hold.
+// A looped arch still outside that list keeps the snapshot rollback planes and rolls back by the other
+// mechanism, and its only note is that replay is off, not why. `gdn_replay` is the variable's
 // value as the environment holds it; on means what the engine means by it, `atoi(value) != 0`, so a
 // value the engine reads as off is not refused here either. Empty text: nothing to refuse, because
-// the arch is not the looped one or nothing was asked for.
+// the arch is not a looped one, is on the list, or nothing was asked for.
 //
-// This is the loud version of the revert, not its fix. Admitting the arch to the list is a decision
-// about the looped trunk's cache geometry - the rows a pass writes must be the rows replay restores
-// - and it belongs to the engine, not to this tree.
+// This is the loud version of the revert, not its fix. Admitting an arch to the list is a decision
+// about the looped trunk's cache geometry - the rows a pass writes must be the rows replay restores -
+// and it belongs to the engine, not to this tree.
 std::string qwen35_loop_replay_refusal(std::string_view arch, const std::string& gdn_replay);
+
+// True if the engine's replay gate names `arch`. Mirror of the engine's list; the loop test reads the
+// engine's text and fails if the two drift.
+bool gdn_replay_lists(std::string_view arch);
+
+// True if `arch` is one of the looped loaders (its arch string ends in the loop suffix), so a file of
+// that arch reserves its loop passes as cache slots.
+bool arch_is_looped(std::string_view arch);
 
 }  // namespace lgc

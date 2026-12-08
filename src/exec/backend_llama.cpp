@@ -921,12 +921,13 @@ public:
         if (admitted.model == AdmittedModel::Dory1_0_4B)
             throw std::runtime_error("a dory model: this build's llama.cpp lacks contrib/llama.cpp patch 0108");
 #endif
-        // GDN rollback by replay is a list of arches, and a looped file is not on it: with
-        // LLAMA_GDN_REPLAY set the load keeps the snapshot planes instead and says nothing, so the
-        // served loop rolls back by another mechanism than a qwen35 lane does. Refused, not reverted
-        // quietly; admitting the arch is an engine change. Placed before the pass count so a
-        // refusal names the replay, not the loop.
-        if (a == "qwen35_loop") {
+        // GDN rollback by replay is a list of arches. The qwen looped arches are on it: a pass is a
+        // cache slot of its trunk block and its state is that slot's base row, which is the row the
+        // replay gather reads. A looped arch that is not on the list would keep the snapshot planes and
+        // say nothing, so the served loop would roll back by another mechanism than a qwen35 lane does.
+        // Refused, not reverted quietly. Placed before the pass count so a refusal names the replay,
+        // not the loop.
+        if (arch_is_looped(a)) {
             const char* gdn_replay = std::getenv("LLAMA_GDN_REPLAY");
             if (const std::string no = qwen35_loop_replay_refusal(a, gdn_replay ? gdn_replay : ""); !no.empty())
                 throw std::runtime_error(no);

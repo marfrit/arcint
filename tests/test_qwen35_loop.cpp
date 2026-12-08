@@ -100,20 +100,70 @@ TEST(an_artifact_that_declares_nothing_is_refused) {
 }
 
 // GDN rollback by replay (LLAMA_GDN_REPLAY=1) is the second way a looped file can lose the loop
-// without anyone noticing. The replay list in the engine's recurrent memory names qwen35, qwen35moe
-// and qwen4exp; a file whose arch string is qwen35_loop is not in it, so with the variable set the
-// engine keeps the snapshot rollback planes of the earlier patch - the lane rolls back by a
+// without anyone noticing. The replay list in the engine's recurrent memory held qwen35, qwen35moe
+// and qwen4exp; a file whose arch string is qwen35_loop was not in it, so with the variable set the
+// engine kept the snapshot rollback planes of the earlier patch - the lane rolls back by a
 // different mechanism than every other qwen35 lane, which changes what a rewind costs and how an
 // evicted row comes back. That is a revert, not a failure, and the engine's only note is that
 // replay is "off (snapshot planes)", which does not name the arch as the reason: nothing here tells
-// the operator the loop is why. The server refuses it out loud instead. Admitting the arch to the
-// list is an engine change (a numbered llama patch), not something this tree may do on its own: the
-// question and a ready patch are on record.
+// the operator the loop is why. The server refuses it out loud instead. The qwen looped arches are on
+// the list now, and the admission rests on the looped trunk's geometry: a pass is a slot of its trunk
+// block and a slot is a layer index - the extra indices it costs are reserved at the load,
+// (passes - 1) * (loop.end - loop.start) of them, 16 a pass for the shipped file - and the recurrent
+// memory reserves its state per layer index, so the state a pass leaves is that index's base row, and
+// the replay forward takes its state through the memory's own row indices rather than a fixed one. A
+// looped arch still off the list is refused, and the list this tree mirrors is read back from the
+// series below, so the two cannot drift apart unnoticed.
+TEST(the_admitted_loop_arches_serve_with_replay) {
+    CHECK(lgc::qwen35_loop_replay_refusal("qwen35_loop", "1").empty());
+    CHECK(lgc::qwen35_loop_replay_refusal("qwen4exp_loop", "1").empty());
+    CHECK(lgc::gdn_replay_lists("qwen35_loop") && lgc::gdn_replay_lists("qwen4exp_loop"));
+    CHECK(lgc::arch_is_looped("qwen35_loop") && lgc::arch_is_looped("qwen4exp_loop"));
+    for (const char* a : {"qwen35", "qwen35moe", "qwen4exp"}) CHECK(lgc::gdn_replay_lists(a));
+}
+
+// The engine's gate is text in the applied series: the block the GDN patch adds to the recurrent
+// memory's constructor, rewritten by the patch that joins the looped arches. The hunk's post-image is
+// what the built engine holds, so a mirror wider than the list (a start refused that the engine serves
+// by replay) or narrower (a silent revert served quietly) fails here, without a card.
+TEST(the_replay_mirror_is_the_engines_list) {
+    std::ifstream in(std::string(ARCINT_SOURCE_DIR) + "/contrib/llama.cpp/patches/0319-qwen-loop-gdn-replay.patch");
+    CHECK(in.good());
+    std::stringstream ss;
+    ss << in.rdbuf();
+    std::string post;
+    bool in_hunk = false;
+    for (std::string line; std::getline(ss, line);) {
+        if (line.rfind("@@", 0) == 0) { in_hunk = true; continue; }
+        if (!in_hunk || line.empty() || (line[0] != ' ' && line[0] != '+')) continue;  // '-' lines are gone
+        for (size_t i = 1; i < line.size(); ++i)
+            if (line[i] != ' ' && line[i] != '\t') post += line[i];
+    }
+    const std::string gate = "constboolqwen35=model.arch==LLM_ARCH_QWEN35||model.arch==LLM_ARCH_QWEN35MOE||"
+                             "model.arch==LLM_ARCH_QWEN4EXP||model.arch==LLM_ARCH_QWEN35_LOOP||"
+                             "model.arch==LLM_ARCH_QWEN4EXP_LOOP;";
+    CHECK(post.find(gate) != std::string::npos);   // the engine's list: five arches, in its own order
+    int named = 0;
+    for (const char* a : {"qwen35", "qwen35moe", "qwen4exp", "qwen35_loop", "qwen4exp_loop",
+                          "inkling2_loop", "qwen3next", "kimi_k3", "llama4"}) {
+        std::string up;
+        for (char c : std::string(a)) up += (char) (c >= 'a' && c <= 'z' ? c - 'a' + 'A' : c);
+        const bool in_engine = post.find("LLM_ARCH_" + up) != std::string::npos;
+        CHECK(in_engine == lgc::gdn_replay_lists(a));
+        named += in_engine;
+    }
+    CHECK(named == 5);                             // and nothing else on it
+}
+
 TEST(replay_on_a_loop_file_that_is_not_admitted_is_refused) {
-    const std::string r = lgc::qwen35_loop_replay_refusal("qwen35_loop", "1");
+    // the engine's third looped loader is not on the list: the same silent revert, so the same loud
+    // answer, and the answer names the arch it came from
+    const std::string r = lgc::qwen35_loop_replay_refusal("inkling2_loop", "1");
     CHECK(!r.empty());
+    CHECK(lgc::arch_is_looped("inkling2_loop"));
+    CHECK(!lgc::gdn_replay_lists("inkling2_loop"));
     CHECK(r.find("LLAMA_GDN_REPLAY") != std::string::npos);   // names the variable to act on
-    CHECK(r.find("qwen35_loop") != std::string::npos);        // names the arch that lost its replay
+    CHECK(r.find("inkling2_loop") != std::string::npos);      // names the arch that lost its replay
     CHECK(r.find("snapshot") != std::string::npos);           // names what it silently falls back to
     CHECK(r.find("unset") != std::string::npos);              // and says what the operator can do
     // it must not read as though replay were running
@@ -125,15 +175,23 @@ TEST(the_replay_refusal_uses_the_engines_own_idea_of_on) {
     // The engine's test for the variable is atoi(env) != 0. Refusing a wider set than that would
     // reject a start the server runs correctly; a narrower one would keep the silent revert.
     for (const char* v : {"", "0", "00", " 0", "on", "yes", "abc", "false", "no"})
-        CHECK(lgc::qwen35_loop_replay_refusal("qwen35_loop", v).empty());
+        CHECK(lgc::qwen35_loop_replay_refusal("inkling2_loop", v).empty());
     for (const char* v : {"1", "2", "-1", "1x", " 7"})
-        CHECK(!lgc::qwen35_loop_replay_refusal("qwen35_loop", v).empty());
+        CHECK(!lgc::qwen35_loop_replay_refusal("inkling2_loop", v).empty());
+    // the admitted arches: no value of the variable is refused, on or off
+    for (const char* v : {"", "0", "1", "-1", " 7"}) {
+        CHECK(lgc::qwen35_loop_replay_refusal("qwen35_loop", v).empty());
+        CHECK(lgc::qwen35_loop_replay_refusal("qwen4exp_loop", v).empty());
+    }
 }
 
 TEST(the_replay_refusal_leaves_an_unlooped_file_alone) {
-    // qwen35 and its siblings ARE in the replay list; a looped file is the only one that is not
-    for (const char* a : {"qwen35", "qwen35moe", "qwen4exp", "qwen3", "", "gpt2"})
+    // qwen35 and its siblings ARE in the replay list, and a name that is no looped arch was never this
+    // refusal's business: the base arches answer as they did before the looped ones joined
+    for (const char* a : {"qwen35", "qwen35moe", "qwen4exp", "qwen3", "", "gpt2"}) {
         CHECK(lgc::qwen35_loop_replay_refusal(a, "1").empty());
+        CHECK(!lgc::arch_is_looped(a));
+    }
 }
 
 TEST(the_backend_refuses_the_silent_revert_before_it_serves) {

@@ -1,5 +1,6 @@
 #include "core/qwen35_loop.h"
 
+#include <array>
 #include <cstdlib>
 #include <string>
 
@@ -72,15 +73,40 @@ bool replay_env_means_on(const std::string& v) {
 }
 }  // namespace
 
+// The arches the engine's replay gate names (src/llama-memory-recurrent.cpp, the LLAMA_GDN_REPLAY
+// block). The list lives in the engine and is matched on the arch; a looped file whose arch is not in
+// it keeps the snapshot planes, so this mirror decides what the server may stay quiet about. The cell
+// in the loop test reads the engine's own text and fails if the two drift.
+static const std::array<std::string_view, 5> GDN_REPLAY_ARCHES = {
+    "qwen35", "qwen35moe", "qwen4exp", "qwen35_loop", "qwen4exp_loop",
+};
+
+bool gdn_replay_lists(std::string_view arch) {
+    for (const std::string_view a : GDN_REPLAY_ARCHES)
+        if (a == arch) return true;
+    return false;
+}
+
+bool arch_is_looped(std::string_view arch) {
+    // The looped loaders of the series are qwen35_loop, qwen4exp_loop and the inkling2 loop; every
+    // one of them carries the suffix the arch string ends with (llm_arch_from_string matches it the
+    // same way), and no unlooped arch name does.
+    return arch.size() > 5 && arch.compare(arch.size() - 5, 5, "_loop") == 0;
+}
+
 std::string qwen35_loop_replay_refusal(std::string_view arch, const std::string& gdn_replay) {
-    if (arch != "qwen35_loop" || !replay_env_means_on(gdn_replay)) return std::string();
-    return std::string("LLAMA_GDN_REPLAY=") + gdn_replay + " on a looped file (arch qwen35_loop): rollback by "
-           "replay is a list of arches in the engine's recurrent memory, and it holds qwen35, qwen35moe and "
-           "qwen4exp - not this one. The load goes on with the snapshot rollback planes of the earlier patch, "
+    if (!arch_is_looped(arch) || gdn_replay_lists(arch) || !replay_env_means_on(gdn_replay))
+        return std::string();
+    const std::string a(arch);
+    return std::string("LLAMA_GDN_REPLAY=") + gdn_replay + " on a looped file (arch " + a +
+           "): rollback by "
+           "replay is a list of arches in the engine's recurrent memory, and it holds qwen35, qwen35moe, "
+           "qwen4exp, qwen35_loop and qwen4exp_loop - not this one. The load goes on with the snapshot "
+           "rollback planes of the earlier patch, "
            "and its only note is that replay is 'off (snapshot planes)', without saying that the arch was the "
            "reason: the lane then evicts and restores a sequence's state by another mechanism than a qwen35 "
            "lane does, which is what the variable was set to avoid. Either unset LLAMA_GDN_REPLAY (or set it "
-           "to 0) to serve the looped file as it stands, or admit qwen35_loop to that list - an engine change, "
+           "to 0) to serve the looped file as it stands, or admit " + a + " to that list - an engine change, "
            "and one that needs the looped trunk's cache rows checked against what replay restores.";
 }
 
