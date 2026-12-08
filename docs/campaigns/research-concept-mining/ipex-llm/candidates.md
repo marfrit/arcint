@@ -3,7 +3,7 @@
 Merged from the pass-1 records at 2-3 (131 records) and from `binary.md` (the llama.cpp path read
 as a binary), ranked against the three served units. IPEX-LLM's numbers are `paper` for us; what
 was read in the wheel is `code`; what the commits state is `paper`; nothing here is
-`measured-here`. Scores 1-10 are this session's judgement; the pass-1 score is in parentheses.
+`measured-here`. Scores 1-10 are the pass-2 judgement; the pass-1 score is in parentheses.
 
 Reference rows (the task's premise, `paper`): IPEX-LLM llama.cpp `llama-cpp-ipex-llm-2.3.0b20250724`,
 Llama 2 7B Q4_0, `llama-bench` like-for-like. Arc Pro B60 (Ubuntu): pp512 **2861.84** / tg128
