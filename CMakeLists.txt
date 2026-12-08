@@ -1106,6 +1106,14 @@ if(ARCINT_TESTS)
                      "PYTHONDONTWRITEBYTECODE=1" "${Python3_EXECUTABLE}"
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_inkling_switch_sites_run.py")
     set_tests_properties(inkling-switch-sites-run PROPERTIES LABELS unit TIMEOUT 900)
+    # patch 0355's model-path cell: the FA port's slot carries the table the model passes - the reserved
+    # Inkling 2 graph at 1, 2, 9 and 16 rows with the port path forced by the product's own red switch;
+    # the null slot table was an assert on the card, and the dense fallback arm stays the card's
+    add_test(NAME fa-port-model-path
+             COMMAND "${CMAKE_COMMAND}" -E env "ARCINT_LLAMA_ARCHS=$<TARGET_FILE:arcint-llama-archs>"
+                     "PYTHONDONTWRITEBYTECODE=1" "${Python3_EXECUTABLE}"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_fa_port_model_path.py")
+    set_tests_properties(fa-port-model-path PROPERTIES LABELS unit TIMEOUT 900)
     # 1.8.5 (red until the default lands): --llama-swa-window becomes three-state and an Inkling 2
     # Mini unit runs the window-sized SWA cache by default - the parsed state, the per-model default,
     # the Dory last_loop refusal, and the source cell for the load line's sites
