@@ -222,156 +222,6 @@ index 000000000..37246121d
 +}
 +
 +#endif // GGML_OPENCL_CPY_ROUTE_H
-diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index a28659d9a..991c230e0 100644
---- a/ggml/src/ggml-opencl/ggml-opencl.cpp
-+++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -16,6 +16,8 @@
- #include "ggml-opencl-fa-paged.h"
- #include "ggml-opencl-fa-bias-route.h"   // 0212: the indexed-bias decode route, a pure function (CPU-testable)
- #include "ggml-opencl-cpy-t01.h"
-+#include "ggml-opencl-cpy-coords.h"   // the copy kernels' division-free coordinates, pure (CPU-testable)
-+#include "ggml-opencl-cpy-route.h"    // the copy dispatch's kernel choice, pure (CPU-testable)
- #include "ggml-opencl-q8-2d.h"   // 0220: the dense Q8_0 2D GEMM's gate and launch shape, pure
- #include "ggml-opencl-gdn-shape.h"   // 0228: the Intel GDN kernel's shape check, pure (CPU-testable)
- #include "ggml-opencl-soa-route.h"   // 0230: the split conversion's write route, pure (CPU-testable)
-@@ -26935,6 +26937,16 @@ static void ggml_cl_copy_to_contiguous(ggml_backend_t backend, const ggml_tensor
-     CL_CHECK(clSetKernelArg(kernel, 18, sizeof(cl_ulong), &nb2));
-     CL_CHECK(clSetKernelArg(kernel, 19, sizeof(cl_ulong), &nb3));
- 
-+    const ggml_cl_cpy_div cd0 = ggml_cl_cpy_div_for((uint32_t) ne0);
-+    const ggml_cl_cpy_div cd1 = ggml_cl_cpy_div_for((uint32_t) ne1);
-+    const ggml_cl_cpy_div cd2 = ggml_cl_cpy_div_for((uint32_t) ne2);
-+    CL_CHECK(clSetKernelArg(kernel, 20, sizeof(cl_ulong), &cd0.mul));
-+    CL_CHECK(clSetKernelArg(kernel, 21, sizeof(cl_uint),  &cd0.sh));
-+    CL_CHECK(clSetKernelArg(kernel, 22, sizeof(cl_ulong), &cd1.mul));
-+    CL_CHECK(clSetKernelArg(kernel, 23, sizeof(cl_uint),  &cd1.sh));
-+    CL_CHECK(clSetKernelArg(kernel, 24, sizeof(cl_ulong), &cd2.mul));
-+    CL_CHECK(clSetKernelArg(kernel, 25, sizeof(cl_uint),  &cd2.sh));
-+
-     const int nth = MIN(64, ne00);
- 
-     size_t global_work_size[] = {(size_t)ne01*nth, (size_t)ne02, (size_t)ne03};
-@@ -56419,10 +56431,34 @@ static void ggml_cl_cpy(ggml_backend_t backend, const ggml_tensor * src0, const
-         const char * e = getenv("GGML_OPENCL_CPY_FLAT");
-         return !(e && e[0] == '0');
-     }();
--    if (cpy_flat_on && backend_ctx->kernel_cpy_f32_f32_flat != nullptr &&
--        src0t == GGML_TYPE_F32 && src1t == GGML_TYPE_F32 &&
--        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) &&
--        ggml_nelements(src0) == ggml_nelements(src1)) {
-+    static const char * ct_env = getenv("GGML_OPENCL_CPY_TRANSPOSE");
-+    const bool ct_on = ct_env != nullptr && atoi(ct_env) != 0;
-+    const cl_kernel kt = backend_ctx->kernel_cpy_f32_f32_t01;
-+
-+    // the kernel choice as one pure predicate: the unit test feeds it a graph node's real shapes
-+    // and strides, so a wrong dispatch change goes red there (ggml-opencl-cpy-route.h)
-+    struct ggml_cl_cpy_route_args rt;
-+    const int64_t rt_ne0[4] = { ne00, ne01, ne02, ne03 };
-+    const size_t  rt_nb0[4] = { (size_t) nb00, (size_t) nb01, (size_t) nb02, (size_t) nb03 };
-+    const int64_t rt_ne1[4] = { ne10, ne11, ne12, ne13 };
-+    const size_t  rt_nb1[4] = { (size_t) nb10, (size_t) nb11, (size_t) nb12, (size_t) nb13 };
-+    rt.ts0    = (int) src0t;
-+    rt.ts1    = (int) src1t;
-+    rt.ne0    = rt_ne0;
-+    rt.nb0    = rt_nb0;
-+    rt.nelem0 = (uint64_t) ggml_nelements(src0);
-+    rt.ne1    = rt_ne1;
-+    rt.nb1    = rt_nb1;
-+    rt.nelem1 = (uint64_t) ggml_nelements(src1);
-+    rt.flat_on = cpy_flat_on ? 1 : 0;
-+    rt.t01_on  = ct_on ? 1 : 0;
-+    rt.has_flat = backend_ctx->kernel_cpy_f32_f32_flat != nullptr;
-+    rt.has_rows = backend_ctx->kernel_cpy_f32_f32_rows != nullptr;
-+    rt.has_pack = backend_ctx->kernel_cpy_f32_f32_pack != nullptr;
-+    rt.has_t01  = kt != nullptr;
-+    const ggml_cl_cpy_route_kind route = ggml_cl_cpy_route(&rt);
-+
-+    if (route == GGML_CL_CPY_ROUTE_FLAT) {
-         cl_kernel k = backend_ctx->kernel_cpy_f32_f32_flat;
-         const cl_ulong nelem = (cl_ulong) ggml_nelements(src0);
-         const cl_ulong n4    = nelem / 4;
-@@ -56448,11 +56484,7 @@ static void ggml_cl_cpy(ggml_backend_t backend, const ggml_tensor * src0, const
-     // the recurrent-state snapshot planes mem_size rows apart): the row-mapped kernel gives each
-     // row one workgroup of at most 64 items, so a few long rows run on a few compute units.
-     // Spread each row over the device instead. Short rows stay on the row-mapped kernels.
--    if (cpy_flat_on && backend_ctx->kernel_cpy_f32_f32_rows != nullptr &&
--        src0t == GGML_TYPE_F32 && src1t == GGML_TYPE_F32 &&
--        ggml_are_same_shape(src0, src1) &&
--        nb00 == sizeof(float) && nb10 == sizeof(float) &&
--        ne00 >= 256) {
-+    if (route == GGML_CL_CPY_ROUTE_ROWS) {
-         cl_kernel k = backend_ctx->kernel_cpy_f32_f32_rows;
- 
-         CL_CHECK(clSetKernelArg(k,  0, sizeof(cl_mem),   &extra0->data_device));
-@@ -56486,9 +56518,6 @@ static void ggml_cl_cpy(ggml_backend_t backend, const ggml_tensor * src0, const
-     // source's fastest dimension, writes coalesced over the destination's. Unset, the pack kernel
-     // takes it exactly as before. The strides are checked for the form the kernel indexes.
-     {
--        static const char * ct_env = getenv("GGML_OPENCL_CPY_TRANSPOSE");
--        const bool ct_on = ct_env != nullptr && atoi(ct_env) != 0;
--        const cl_kernel kt = backend_ctx->kernel_cpy_f32_f32_t01;
-         // the kernel indexes one token's slab as a stamp: src + gz*s_nb2 + dim0*s_nb0 + dim1*s_nb1,
-         // so the token stride must be the slab's float count (ne00*ne01, whatever the source's
-         // internal strides) and the dim-3 stride must step by the dim-2 count. The earlier form
-@@ -56512,7 +56541,7 @@ static void ggml_cl_cpy(ggml_backend_t backend, const ggml_tensor * src0, const
-                     nb03 == nb02 * (cl_ulong) ne02,
-                     ne00, ne01, ne02, ne03, nb00, nb01, nb02, nb03, nb10, nb11, nb12, nb13);
-         }
--        if (ct_on && kt != nullptr && ct_src) {
-+        if (route == GGML_CL_CPY_ROUTE_T01) {
-             static bool ct_logged = false;
-             if (!ct_logged) {
-                 ct_logged = true;
-@@ -56564,9 +56593,9 @@ static void ggml_cl_cpy(ggml_backend_t backend, const ggml_tensor * src0, const
-                     kernel = backend_ctx->kernel_cpy_f32_f16;
-                     break;
-                 case GGML_TYPE_F32:
--                    kernel = (ne00 < 32 && backend_ctx->kernel_cpy_f32_f32_pack)
--                                       ? backend_ctx->kernel_cpy_f32_f32_pack
--                                       : backend_ctx->kernel_cpy_f32_f32;
-+                    kernel = (route == GGML_CL_CPY_ROUTE_PACK)
-+                                   ? backend_ctx->kernel_cpy_f32_f32_pack
-+                                   : backend_ctx->kernel_cpy_f32_f32;
-                     break;
-                 default:
-                     GGML_ASSERT(false && "not implemented");
-@@ -56622,6 +56651,18 @@ static void ggml_cl_cpy(ggml_backend_t backend, const ggml_tensor * src0, const
-     CL_CHECK(clSetKernelArg(kernel, 18, sizeof(cl_ulong), &nb12));
-     CL_CHECK(clSetKernelArg(kernel, 19, sizeof(cl_ulong), &nb13));
- 
-+    // the destination's divisors as the magic pairs the kernel's coordinate split uses: a
-+    // divider would be a reciprocal and a correction sequence on these cards
-+    const ggml_cl_cpy_div cd0 = ggml_cl_cpy_div_for((uint32_t) ne10);
-+    const ggml_cl_cpy_div cd1 = ggml_cl_cpy_div_for((uint32_t) ne11);
-+    const ggml_cl_cpy_div cd2 = ggml_cl_cpy_div_for((uint32_t) ne12);
-+    CL_CHECK(clSetKernelArg(kernel, 20, sizeof(cl_ulong), &cd0.mul));
-+    CL_CHECK(clSetKernelArg(kernel, 21, sizeof(cl_uint),  &cd0.sh));
-+    CL_CHECK(clSetKernelArg(kernel, 22, sizeof(cl_ulong), &cd1.mul));
-+    CL_CHECK(clSetKernelArg(kernel, 23, sizeof(cl_uint),  &cd1.sh));
-+    CL_CHECK(clSetKernelArg(kernel, 24, sizeof(cl_ulong), &cd2.mul));
-+    CL_CHECK(clSetKernelArg(kernel, 25, sizeof(cl_uint),  &cd2.sh));
-+
-     if (kernel == backend_ctx->kernel_cpy_f32_f32_pack) {
-         const int maxwg = (int)backend_ctx->get_kernel_workgroup_size(kernel);
-         const int base  = MIN(64, maxwg);
-@@ -56723,6 +56764,16 @@ static void ggml_cl_set(ggml_backend_t backend, const ggml_tensor * src0, const
-     CL_CHECK(clSetKernelArg(kernel, 18, sizeof(cl_ulong), &pnb2));
-     CL_CHECK(clSetKernelArg(kernel, 19, sizeof(cl_ulong), &pnb3));
- 
-+    const ggml_cl_cpy_div cd0 = ggml_cl_cpy_div_for((uint32_t) ne10);
-+    const ggml_cl_cpy_div cd1 = ggml_cl_cpy_div_for((uint32_t) ne11);
-+    const ggml_cl_cpy_div cd2 = ggml_cl_cpy_div_for((uint32_t) ne12);
-+    CL_CHECK(clSetKernelArg(kernel, 20, sizeof(cl_ulong), &cd0.mul));
-+    CL_CHECK(clSetKernelArg(kernel, 21, sizeof(cl_uint),  &cd0.sh));
-+    CL_CHECK(clSetKernelArg(kernel, 22, sizeof(cl_ulong), &cd1.mul));
-+    CL_CHECK(clSetKernelArg(kernel, 23, sizeof(cl_uint),  &cd1.sh));
-+    CL_CHECK(clSetKernelArg(kernel, 24, sizeof(cl_ulong), &cd2.mul));
-+    CL_CHECK(clSetKernelArg(kernel, 25, sizeof(cl_uint),  &cd2.sh));
-+
-     int max_local_size = backend_ctx->get_kernel_workgroup_size(kernel);
- 
-     const int nth = MIN(max_local_size, ne00);
 diff --git a/ggml/src/ggml-opencl/kernels/cpy.cl b/ggml/src/ggml-opencl/kernels/cpy.cl
 index abb4c1372..1a2f9632d 100644
 --- a/ggml/src/ggml-opencl/kernels/cpy.cl
@@ -1172,3 +1022,165 @@ index 000000000..4e5569b7c
 +    std::printf("test-opencl-cpy-route: %d ok, %d failed\n", g_ok, g_bad);
 +    return g_bad ? 1 : 0;
 +}
+diff --git a/tests/test-conv-store.cpp b/tests/test-conv-store.cpp
+index e77ae4721..263edc556 100644
+--- a/tests/test-conv-store.cpp
++++ b/tests/test-conv-store.cpp
+@@ -459,7 +459,7 @@ static void test_text(const char * inkling_path, const char * opencl_path, const
+     check_bytes("C4", "dyn_conv.cl", ok_dyn, dyn, 4484, 0x8365148eb37718a7ull);
+     check_bytes("C5", "conv_direct.cl", ok_direct, direct, 7149, 0xbcf151a9c57d1da9ull);
+     check_bytes("C6", "set_rows.cl", ok_rows, set_rows, 23516, 0xb12a6c07745faf9eull);
+-    check_bytes("C7", "cpy.cl", ok_cpy, cpy, 16357, 0x080eb737c578ceadull);
++    check_bytes("C7", "cpy.cl", ok_cpy, cpy, 19729, 0x5810a5df71a60928ull);
+ }
+ 
+ // ---------------------------------------------------------------- T6-P: controls
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -16,6 +16,8 @@
+ #include "ggml-opencl-fa-paged.h"
+ #include "ggml-opencl-fa-bias-route.h"   // 0212: the indexed-bias decode route, a pure function (CPU-testable)
+ #include "ggml-opencl-cpy-t01.h"
++#include "ggml-opencl-cpy-coords.h"   // the copy kernels' division-free coordinates, pure (CPU-testable)
++#include "ggml-opencl-cpy-route.h"    // the copy dispatch's kernel choice, pure (CPU-testable)
+ #include "ggml-opencl-q8-2d.h"   // 0220: the dense Q8_0 2D GEMM's gate and launch shape, pure
+ #include "ggml-opencl-gdn-shape.h"   // 0228: the Intel GDN kernel's shape check, pure (CPU-testable)
+ #include "ggml-opencl-soa-route.h"   // 0230: the split conversion's write route, pure (CPU-testable)
+@@ -26936,6 +26938,16 @@
+     CL_CHECK(clSetKernelArg(kernel, 18, sizeof(cl_ulong), &nb2));
+     CL_CHECK(clSetKernelArg(kernel, 19, sizeof(cl_ulong), &nb3));
+ 
++    const ggml_cl_cpy_div cd0 = ggml_cl_cpy_div_for((uint32_t) ne0);
++    const ggml_cl_cpy_div cd1 = ggml_cl_cpy_div_for((uint32_t) ne1);
++    const ggml_cl_cpy_div cd2 = ggml_cl_cpy_div_for((uint32_t) ne2);
++    CL_CHECK(clSetKernelArg(kernel, 20, sizeof(cl_ulong), &cd0.mul));
++    CL_CHECK(clSetKernelArg(kernel, 21, sizeof(cl_uint),  &cd0.sh));
++    CL_CHECK(clSetKernelArg(kernel, 22, sizeof(cl_ulong), &cd1.mul));
++    CL_CHECK(clSetKernelArg(kernel, 23, sizeof(cl_uint),  &cd1.sh));
++    CL_CHECK(clSetKernelArg(kernel, 24, sizeof(cl_ulong), &cd2.mul));
++    CL_CHECK(clSetKernelArg(kernel, 25, sizeof(cl_uint),  &cd2.sh));
++
+     const int nth = MIN(64, ne00);
+ 
+     size_t global_work_size[] = {(size_t)ne01*nth, (size_t)ne02, (size_t)ne03};
+@@ -56420,10 +56432,34 @@
+         const char * e = getenv("GGML_OPENCL_CPY_FLAT");
+         return !(e && e[0] == '0');
+     }();
+-    if (cpy_flat_on && backend_ctx->kernel_cpy_f32_f32_flat != nullptr &&
+-        src0t == GGML_TYPE_F32 && src1t == GGML_TYPE_F32 &&
+-        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) &&
+-        ggml_nelements(src0) == ggml_nelements(src1)) {
++    static const char * ct_env = getenv("GGML_OPENCL_CPY_TRANSPOSE");
++    const bool ct_on = ct_env != nullptr && atoi(ct_env) != 0;
++    const cl_kernel kt = backend_ctx->kernel_cpy_f32_f32_t01;
++
++    // the kernel choice as one pure predicate: the unit test feeds it a graph node's real shapes
++    // and strides, so a wrong dispatch change goes red there (ggml-opencl-cpy-route.h)
++    struct ggml_cl_cpy_route_args rt;
++    const int64_t rt_ne0[4] = { ne00, ne01, ne02, ne03 };
++    const size_t  rt_nb0[4] = { (size_t) nb00, (size_t) nb01, (size_t) nb02, (size_t) nb03 };
++    const int64_t rt_ne1[4] = { ne10, ne11, ne12, ne13 };
++    const size_t  rt_nb1[4] = { (size_t) nb10, (size_t) nb11, (size_t) nb12, (size_t) nb13 };
++    rt.ts0    = (int) src0t;
++    rt.ts1    = (int) src1t;
++    rt.ne0    = rt_ne0;
++    rt.nb0    = rt_nb0;
++    rt.nelem0 = (uint64_t) ggml_nelements(src0);
++    rt.ne1    = rt_ne1;
++    rt.nb1    = rt_nb1;
++    rt.nelem1 = (uint64_t) ggml_nelements(src1);
++    rt.flat_on = cpy_flat_on ? 1 : 0;
++    rt.t01_on  = ct_on ? 1 : 0;
++    rt.has_flat = backend_ctx->kernel_cpy_f32_f32_flat != nullptr;
++    rt.has_rows = backend_ctx->kernel_cpy_f32_f32_rows != nullptr;
++    rt.has_pack = backend_ctx->kernel_cpy_f32_f32_pack != nullptr;
++    rt.has_t01  = kt != nullptr;
++    const ggml_cl_cpy_route_kind route = ggml_cl_cpy_route(&rt);
++
++    if (route == GGML_CL_CPY_ROUTE_FLAT) {
+         cl_kernel k = backend_ctx->kernel_cpy_f32_f32_flat;
+         const cl_ulong nelem = (cl_ulong) ggml_nelements(src0);
+         const cl_ulong n4    = nelem / 4;
+@@ -56449,11 +56485,7 @@
+     // the recurrent-state snapshot planes mem_size rows apart): the row-mapped kernel gives each
+     // row one workgroup of at most 64 items, so a few long rows run on a few compute units.
+     // Spread each row over the device instead. Short rows stay on the row-mapped kernels.
+-    if (cpy_flat_on && backend_ctx->kernel_cpy_f32_f32_rows != nullptr &&
+-        src0t == GGML_TYPE_F32 && src1t == GGML_TYPE_F32 &&
+-        ggml_are_same_shape(src0, src1) &&
+-        nb00 == sizeof(float) && nb10 == sizeof(float) &&
+-        ne00 >= 256) {
++    if (route == GGML_CL_CPY_ROUTE_ROWS) {
+         cl_kernel k = backend_ctx->kernel_cpy_f32_f32_rows;
+ 
+         CL_CHECK(clSetKernelArg(k,  0, sizeof(cl_mem),   &extra0->data_device));
+@@ -56487,9 +56519,6 @@
+     // source's fastest dimension, writes coalesced over the destination's. Unset, the pack kernel
+     // takes it exactly as before. The strides are checked for the form the kernel indexes.
+     {
+-        static const char * ct_env = getenv("GGML_OPENCL_CPY_TRANSPOSE");
+-        const bool ct_on = ct_env != nullptr && atoi(ct_env) != 0;
+-        const cl_kernel kt = backend_ctx->kernel_cpy_f32_f32_t01;
+         // the kernel indexes one token's slab as a stamp: src + gz*s_nb2 + dim0*s_nb0 + dim1*s_nb1,
+         // so the token stride must be the slab's float count (ne00*ne01, whatever the source's
+         // internal strides) and the dim-3 stride must step by the dim-2 count. The earlier form
+@@ -56513,7 +56542,7 @@
+                     nb03 == nb02 * (cl_ulong) ne02,
+                     ne00, ne01, ne02, ne03, nb00, nb01, nb02, nb03, nb10, nb11, nb12, nb13);
+         }
+-        if (ct_on && kt != nullptr && ct_src) {
++        if (route == GGML_CL_CPY_ROUTE_T01) {
+             static bool ct_logged = false;
+             if (!ct_logged) {
+                 ct_logged = true;
+@@ -56565,9 +56594,9 @@
+                     kernel = backend_ctx->kernel_cpy_f32_f16;
+                     break;
+                 case GGML_TYPE_F32:
+-                    kernel = (ne00 < 32 && backend_ctx->kernel_cpy_f32_f32_pack)
+-                                       ? backend_ctx->kernel_cpy_f32_f32_pack
+-                                       : backend_ctx->kernel_cpy_f32_f32;
++                    kernel = (route == GGML_CL_CPY_ROUTE_PACK)
++                                   ? backend_ctx->kernel_cpy_f32_f32_pack
++                                   : backend_ctx->kernel_cpy_f32_f32;
+                     break;
+                 default:
+                     GGML_ASSERT(false && "not implemented");
+@@ -56623,6 +56652,18 @@
+     CL_CHECK(clSetKernelArg(kernel, 18, sizeof(cl_ulong), &nb12));
+     CL_CHECK(clSetKernelArg(kernel, 19, sizeof(cl_ulong), &nb13));
+ 
++    // the destination's divisors as the magic pairs the kernel's coordinate split uses: a
++    // divider would be a reciprocal and a correction sequence on these cards
++    const ggml_cl_cpy_div cd0 = ggml_cl_cpy_div_for((uint32_t) ne10);
++    const ggml_cl_cpy_div cd1 = ggml_cl_cpy_div_for((uint32_t) ne11);
++    const ggml_cl_cpy_div cd2 = ggml_cl_cpy_div_for((uint32_t) ne12);
++    CL_CHECK(clSetKernelArg(kernel, 20, sizeof(cl_ulong), &cd0.mul));
++    CL_CHECK(clSetKernelArg(kernel, 21, sizeof(cl_uint),  &cd0.sh));
++    CL_CHECK(clSetKernelArg(kernel, 22, sizeof(cl_ulong), &cd1.mul));
++    CL_CHECK(clSetKernelArg(kernel, 23, sizeof(cl_uint),  &cd1.sh));
++    CL_CHECK(clSetKernelArg(kernel, 24, sizeof(cl_ulong), &cd2.mul));
++    CL_CHECK(clSetKernelArg(kernel, 25, sizeof(cl_uint),  &cd2.sh));
++
+     if (kernel == backend_ctx->kernel_cpy_f32_f32_pack) {
+         const int maxwg = (int)backend_ctx->get_kernel_workgroup_size(kernel);
+         const int base  = MIN(64, maxwg);
+@@ -56724,6 +56765,16 @@
+     CL_CHECK(clSetKernelArg(kernel, 18, sizeof(cl_ulong), &pnb2));
+     CL_CHECK(clSetKernelArg(kernel, 19, sizeof(cl_ulong), &pnb3));
+ 
++    const ggml_cl_cpy_div cd0 = ggml_cl_cpy_div_for((uint32_t) ne10);
++    const ggml_cl_cpy_div cd1 = ggml_cl_cpy_div_for((uint32_t) ne11);
++    const ggml_cl_cpy_div cd2 = ggml_cl_cpy_div_for((uint32_t) ne12);
++    CL_CHECK(clSetKernelArg(kernel, 20, sizeof(cl_ulong), &cd0.mul));
++    CL_CHECK(clSetKernelArg(kernel, 21, sizeof(cl_uint),  &cd0.sh));
++    CL_CHECK(clSetKernelArg(kernel, 22, sizeof(cl_ulong), &cd1.mul));
++    CL_CHECK(clSetKernelArg(kernel, 23, sizeof(cl_uint),  &cd1.sh));
++    CL_CHECK(clSetKernelArg(kernel, 24, sizeof(cl_ulong), &cd2.mul));
++    CL_CHECK(clSetKernelArg(kernel, 25, sizeof(cl_uint),  &cd2.sh));
++
+     int max_local_size = backend_ctx->get_kernel_workgroup_size(kernel);
+ 
+     const int nth = MIN(max_local_size, ne00);
