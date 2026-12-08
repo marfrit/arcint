@@ -1174,6 +1174,18 @@ if(ARCINT_TESTS)
       add_test(NAME opencl-add-f16 COMMAND arcint-opencl-add-f16)
       set_tests_properties(opencl-add-f16 PROPERTIES LABELS unit)
     endif()
+    # patch 0366's device-free cell: the MoE skip rule replayed from the kernels' own text and arithmetic -
+    # the fused bias + GLU epilogue, the dst-zero kernel, the per-pair band - with its mutations
+    if(EXISTS "${ARCINT_LLAMA_DIR}/tests/test-opencl-moe-skip.cpp")
+      add_executable(arcint-opencl-moe-skip "${ARCINT_LLAMA_DIR}/tests/test-opencl-moe-skip.cpp")
+      target_include_directories(arcint-opencl-moe-skip PRIVATE "${ARCINT_LLAMA_DIR}/ggml/include")
+      target_compile_definitions(arcint-opencl-moe-skip PRIVATE
+          MOE_SKIP_OPENCL_SRC_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp"
+          MOE_SKIP_KERNELS_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/kernels")
+      target_compile_options(arcint-opencl-moe-skip PRIVATE -Wall -Wextra -Wpedantic)
+      add_test(NAME opencl-moe-skip COMMAND arcint-opencl-moe-skip)
+      set_tests_properties(opencl-moe-skip PROPERTIES LABELS unit)
+    endif()
     # 1.8.5 (red until the default lands): --llama-swa-window becomes three-state and an Inkling 2
     # Mini unit runs the window-sized SWA cache by default - the parsed state, the per-model default,
     # the Dory last_loop refusal, and the source cell for the load line's sites
