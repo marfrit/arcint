@@ -217,13 +217,13 @@ struct Config {
     // that names none (or the unit's default effort's). 0: off, every request runs the unit's
     // count. Needs the last_loop recurrent KV (--llama-dory-kv, or the file's own).
     int         llama_dory_max_loops = 0;
-    // --llama-qwen35-loop-passes N (the looped 27B, arch 'qwen35_loop'; the loop series 0305-0314): run the
+    // --llama-qwen35-loop-passes N (the looped 27B, arch 'qwen35_loop'; the loop series 0414-0422): run the
     // trunk's core blocks N times per token, the pass count of the whole context (1 to 4 served; the
     // engine's own maximum and reserved count are read at the load, exec/backend_llama.cpp). 0: the file's
-    // own loop.count, which a context reads as T = 1 until something sets it (0299: a fresh context reports
+    // own loop.count, which a context reads as T = 1 until something sets it (0408: a fresh context reports
     // one pass). The count also sets the loader's RESERVE (LLAMA_QWEN35_LOOP_PASSES), so it decides how much
     // state the model carries, not only what it runs: without the flag the shipped file reserves the rows of
-    // its 8 passes. A change re-prefills the slot (0310, 0312). The shape is --llama-dory-loops (0108).
+    // its 8 passes. A change re-prefills the slot (0419). The shape is --llama-dory-loops (0108).
     int         llama_qwen35_loop_passes = 0;
     // --llama-mtp-card N: the card (index into llama_devices) that runs the
     // --llama-mtp-gguf model under the split; it reads only the last

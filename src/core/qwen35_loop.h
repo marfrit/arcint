@@ -4,7 +4,7 @@
 
 namespace lgc {
 
-// The looped 27B ('qwen35_loop', contrib/llama.cpp patches 0305-0314): a qwen35 file whose trunk
+// The looped 27B ('qwen35_loop', contrib/llama.cpp patches 0414-0422): a qwen35 file whose trunk
 // carries a looped core. The blocks in `loop.start .. loop.end` run `T` times over one set of
 // weights, so a file with 64 physical blocks, a 16-block core and T = 4 executes 64 + 3 * 16
 // blocks' worth of work; the cache rows for the extra passes are reserved at the LOAD, per

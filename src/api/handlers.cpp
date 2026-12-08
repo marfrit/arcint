@@ -123,7 +123,7 @@ std::string decode_suffix_for(const GenerationStats& stats) {
                                      stats.stalled_steps == 1 ? "" : "s",
                                      stats.stall_total_seconds);
     }
-    // the looped 27B (contrib/llama.cpp 0305-0314): the pass count this request's loop ran at, on
+    // the looped 27B (contrib/llama.cpp 0414-0422): the pass count this request's loop ran at, on
     // the decode line where the answer's own cost is named. Printed only when it is set, so a
     // request to any other model keeps the line it always had, and once per request however many
     // arms answered it (the count is set before the arms dispatch, backend_llama.cpp).
@@ -615,7 +615,7 @@ json props(const Context& ctx) {
                               return m;
                           }()}};
          }()},
-        // The looped 27B (arch qwen35_loop, contrib/llama.cpp 0305-0314): the pass count the context
+        // The looped 27B (arch qwen35_loop, contrib/llama.cpp 0414-0422): the pass count the context
         // runs, what the file allows (loop.max_passes), what its cache rows cover and what it was
         // trained at. null for every other model. The count belongs to the context and lives as long
         // as the process: a request cannot ask for another one, and the switch is opt-in, so a

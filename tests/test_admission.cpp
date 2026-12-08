@@ -127,7 +127,7 @@ TEST(admission_a_near_miss_keeps_the_family_and_is_runs_not_refused) {
     CHECK(a("inkling2", inkling2_mini()).tier == AdmissionTier::Runs);   // the loop-less arch
 }
 
-// The looped edition of the 27B dense agent (`qwen35_loop`, the loop series 0305-0314): the same
+// The looped edition of the 27B dense agent (`qwen35_loop`, the loop series 0414-0422): the same
 // family, the same widths, the same chat dialect, and the same tier as the plain file when the
 // geometry matches (operator 06.12.2026: admit it under the same tier). Before this, the arch string
 // was not in the table at all, so a looped file took AdmittedModel::None and the NEUTRAL dialect:
@@ -136,7 +136,7 @@ TEST(admission_a_near_miss_keeps_the_family_and_is_runs_not_refused) {
 // The layer count of a looped file is its CACHE-SLOT space, not the blocks the weights have: the
 // shipped 27B is 64 physical blocks (24 prelude + 16 core + 24 coda, core_start 24 core_end 40) and
 // reserves 8 passes of 16 core rows, so llama_model_n_layer answers 64 + 7 x 16 = 176 (`code`:
-// 0306's n_slot = n_phys + (reserved - 1) * n_core and n_layer_all = n_slot + n_nextn, against
+// 0415's n_slot = n_phys + (reserved - 1) * n_core and n_layer_all = n_slot + n_nextn, against
 // SPEC-looped-27b.md's layer map). The identity of a model cannot depend on a memory knob - a
 // reserve lowered to save VRAM would move a served file out of its tier and its dialect - so the
 // backend hands admission the PHYSICAL count, the same choice dory and inkling2_loop already make
@@ -202,7 +202,7 @@ TEST(admission_a_looped_file_of_another_size_keeps_no_promise) {
 }
 
 TEST(admission_the_looped_editions_of_other_families_are_not_touched_here) {
-    // the looped Flash-Next file is the sibling package's arch (its loader is 0300-0304, its
+    // the looped Flash-Next file is the sibling package's arch (its loader is 0409-0413, its
     // admission is not this item): it stays without an identity until that package says otherwise
     CHECK(a("qwen4exp_loop", qwen4exp_flash()).model == AdmittedModel::None);
     CHECK(a("qwen4exp_loop", qwen4exp_flash()).tier == AdmissionTier::Runs);

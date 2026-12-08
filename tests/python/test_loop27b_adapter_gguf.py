@@ -265,7 +265,7 @@ class TestMetadata(Temp):
         self.assertEqual(L.Gguf(self.out).value("qwen35_loop.loop.t_max"), 4)
 
     def test_cd_keys_from_the_sidecar_or_the_command_line(self):
-        """Neither artifact states a LoopCD knob, so the converter writes none (0314's documented
+        """Neither artifact states a LoopCD knob, so the converter writes none (0422's documented
         default is the reference's own value) unless the operator states one."""
         self.convert()
         g = L.Gguf(self.out)

@@ -9,8 +9,8 @@ Output: a qwen35_loop GGUF — either a standalone fragment carrying only the lo
         moved to qwen35_loop and the trunk's qwen35.* hparams mirrored under the
         new prefix.
 
-The contract is the landed loader: contrib/llama.cpp/patches/0306-qwen35-loop-loader.patch
-(`src/models/qwen35-loop.cpp::load_arch_tensors`) plus the LoopCD keys of 0314.
+The contract is the landed loader: contrib/llama.cpp/patches/0415-qwen35-loop-loader.patch
+(`src/models/qwen35-loop.cpp::load_arch_tensors`) plus the LoopCD keys of 0422.
 Names come from that patch's LLM_TENSOR_NAMES, shapes from its tensor table,
 metadata keys from its LLM_KV list; SPEC-looped-27b.md §8.1 is the mapping and
 §1.1/§3.1 are the census and the file-format traps.
@@ -535,7 +535,7 @@ OPTIONAL_KEYS = [
 ]
 # keys of other architectures the loader refuses; a sidecar that states them is a
 # sidecar for a different schema, so saying so beats writing a file that will not load
-NOT_KEYS = {"gate_rank": "retired for qwen35_loop (0306 refuses it)",
+NOT_KEYS = {"gate_rank": "retired for qwen35_loop (0415 refuses it)",
             "hc_count": "Flash-Next's hyper-connection count, not this arch",
             "residual_mix_rank": "Flash-Next's"}
 
@@ -579,8 +579,8 @@ def plan_metadata(sidecar, overrides):
         out[suffix] = (kind, val, whence)
     for suffix, (kind, val) in overrides.items():
         out[suffix] = (kind, val, "command line")
-    # gate_slots is not a sidecar knob: 0306 requires max_passes - 1 and refuses anything else
-    out["gate_slots"] = ("u32", out["max_passes"][1] - 1, "loop.max_passes - 1 (0306)")
+    # gate_slots is not a sidecar knob: 0415 requires max_passes - 1 and refuses anything else
+    out["gate_slots"] = ("u32", out["max_passes"][1] - 1, "loop.max_passes - 1 (0415)")
     if not (0 < out["start"][1] < out["end"][1]):
         raise SpecError("core_start %r / core_end %r is not a window"
                         % (out["start"][1], out["end"][1]))
@@ -588,7 +588,7 @@ def plan_metadata(sidecar, overrides):
         raise SpecError("coda_lora_layers %r is not a count" % out["coda_lora_layers"][1])
     if out.get("varying", ("bool", False))[1]:
         raise SpecError("loop.varying true: the 27B adapter varies per PASS, not per block; "
-                        "0306 refuses this file")
+                        "0415 refuses this file")
     return {
         "meta": out,
         "core_start": out["start"][1], "core_end": out["end"][1],

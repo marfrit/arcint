@@ -328,7 +328,7 @@ TEST(props_reports_the_dory_loops_and_kv_mode) {
     }
 }
 
-// The looped 27B (contrib/llama.cpp 0305-0314): what a served loop must say out loud - the
+// The looped 27B (contrib/llama.cpp 0414-0422): what a served loop must say out loud - the
 // count the context runs, the file's ceiling, the reserve's rows - and null for every other model.
 TEST(props_reports_the_looped_27b_and_what_its_reserve_costs) {
     {

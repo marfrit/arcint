@@ -245,14 +245,14 @@ if(ARCINT_LLAMA)
   else()
     message(STATUS "ARCINT_LLAMA_DIR lacks contrib/llama.cpp patch 0118: --llama-dory-max-loops is refused at start")
   endif()
-  # contrib/llama.cpp 0305-0310: the pass count of the looped 27B (llama_set_loop_passes and
+  # contrib/llama.cpp 0414-0419: the pass count of the looped 27B (llama_set_loop_passes and
   # llama_model_loop_passes_max in llama.h), the same shape as 0118; without it
   # --llama-qwen35-loop-passes is refused at start rather than serving one pass silently
   if(ARCINT_LLAMA_H MATCHES "llama_set_loop_passes")
     target_compile_definitions(arcint_core PUBLIC ARCINT_LLAMA_LOOP_PASSES=1)
-    message(STATUS "contrib/llama.cpp 0305 present: --llama-qwen35-loop-passes is built")
+    message(STATUS "contrib/llama.cpp 0414 present: --llama-qwen35-loop-passes is built")
   else()
-    message(STATUS "ARCINT_LLAMA_DIR lacks contrib/llama.cpp patch 0305: --llama-qwen35-loop-passes is refused at start")
+    message(STATUS "ARCINT_LLAMA_DIR lacks contrib/llama.cpp patch 0414: --llama-qwen35-loop-passes is refused at start")
   endif()
   # contrib/llama.cpp 0111: the weights the device declined at load, placed in host memory,
   # counted (llama_placement_downgrades in llama-ext.h); /props downgrades carries them
@@ -708,7 +708,7 @@ if(ARCINT_TESTS)
 
   # tools/loop27b_adapter_gguf.py (the 27B loop adapter): the 27B loop
   # adapter's ckpt_final.safetensors + ckpt_final.json -> the qwen35_loop GGUF the landed
-  # 0306 loader + 0314 LoopCD read, and with --base-gguf the served file. The fixtures are
+  # 0415 loader + 0422 LoopCD read, and with --base-gguf the served file. The fixtures are
   # synthetic (the 27B naming of SPEC-looped-27b.md 8.1, 649 loop tensors of the real 682),
   # so no artifact is read and no device is used; device-free.
   add_test(NAME loop27b-adapter-gguf

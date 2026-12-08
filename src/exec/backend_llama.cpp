@@ -731,7 +731,7 @@ public:
                 kv_overrides_.push_back(llama_model_kv_override{});   // the terminator: an empty key
                 mp.kv_overrides = kv_overrides_.data();
             }
-            // The looped 27B (contrib/llama.cpp 0305-0314) takes the opposite shape from dory here,
+            // The looped 27B (contrib/llama.cpp 0414-0422) takes the opposite shape from dory here,
             // on purpose: --llama-qwen35-loop-passes is the count the CONTEXT runs, and the rows it
             // runs on are reserved at the load by the engine's own LLAMA_QWEN35_LOOP_PASSES, which
             // arcint does NOT overwrite from a flag. Setting it would make a served count silently
@@ -933,7 +933,7 @@ public:
                 throw std::runtime_error(no);
         }
         // The looped 27B: what the file allows, what the load reserved and what the context runs,
-        // read back from the engine (contrib/llama.cpp 0306) rather than believed from the flag, so
+        // read back from the engine (contrib/llama.cpp 0415) rather than believed from the flag, so
         // that a looped file cannot be served as an unlooped one by accident.
 #ifdef ARCINT_LLAMA_LOOP_PASSES
         if (a == "qwen35_loop") {
@@ -965,7 +965,7 @@ public:
         }
 #else
         if (a == "qwen35_loop" && cfg.llama_qwen35_loop_passes > 0)
-            throw std::runtime_error("--llama-qwen35-loop-passes: this build's llama.cpp lacks contrib/llama.cpp patch 0305");
+            throw std::runtime_error("--llama-qwen35-loop-passes: this build's llama.cpp lacks contrib/llama.cpp patch 0414");
 #endif
         // The "runs" tier parses no tool calls, so --tool-grammar would constrain a syntax no
         // caller reads: refused at start.
@@ -3855,7 +3855,7 @@ private:
     bool                                  comb_leader_   = false;
     std::vector<bool>                     comb_decoding_;   // per lane: in its decode loop
     std::vector<bool>                     comb_stalled_;    // per lane: missed a round's deadline
-    // the looped 27B: the frame that sets the pass count once per context (patch 0306). The count
+    // the looped 27B: the frame that sets the pass count once per context (patch 0415). The count
     // belongs to the context, not to a lane and not to a request: dory keeps a per-lane value so a
     // request can raise or lower it between decodes and a change clears that lane's memory. There is
     // no per-request knob for the loop, and the geometry cannot answer whether a lane's cached GDN

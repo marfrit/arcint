@@ -471,7 +471,7 @@ std::string usage_text() {
         "                            the reserve the loader installs, so N decides how much recurrent\n"
         "                            state the model carries, not only what it runs. What the file can\n"
         "                            serve is read back at the load. Opt-in, off by default\n"
-        "                            (contrib/llama.cpp 0305-0314)\n"
+        "                            (contrib/llama.cpp 0414-0422)\n"
         "  --llama-expert-profile F  the expert ranking that fills the cache (Strata's\n"
         "                            STRP profile; default round robin)\n"
         "  --llama-expert-cache-save F\n"
@@ -634,7 +634,7 @@ ArgParse parse_args(int argc, char** argv, Config& cfg) {
             if (!value(v) || !parse_int(v, cfg.llama_dory_max_loops) || cfg.llama_dory_max_loops < 0 || cfg.llama_dory_max_loops > 4)
                 return fail("--llama-dory-max-loops needs a loop count from 1 to 4 (0: off)");
         } else if (arg == "--llama-qwen35-loop-passes") {
-            // the looped 27B (arch 'qwen35_loop', the loop series 0305-0314): the pass count of the context,
+            // the looped 27B (arch 'qwen35_loop', the loop series 0414-0422): the pass count of the context,
             // 1 to 4 served. What the loaded file can actually do - its loop.max_passes and the reserve the
             // loader installs - is read back at the load (exec/backend_llama.cpp), where refusing is the
             // engine's job; here only what cannot be meant is refused. Above 4 the band is unmeasured

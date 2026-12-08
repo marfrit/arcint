@@ -5,7 +5,7 @@
 #include <sstream>
 #include <string>
 
-// The looped 27B served in production (contrib/llama.cpp 0305-0314). The defect these cases exist
+// The looped 27B served in production (contrib/llama.cpp 0414-0422). The defect these cases exist
 // for: the merged series can run T passes, but nothing outside its own tests asked it to, so a
 // looped file served by arcint ran one pass - the unlooped model - and no line anywhere said so.
 // The device-free half of the wiring lives here (core/qwen35_loop.h); the calls themselves are in
@@ -127,7 +127,7 @@ TEST(the_admitted_loop_arches_serve_with_replay) {
 // what the built engine holds, so a mirror wider than the list (a start refused that the engine serves
 // by replay) or narrower (a silent revert served quietly) fails here, without a card.
 TEST(the_replay_mirror_is_the_engines_list) {
-    std::ifstream in(std::string(ARCINT_SOURCE_DIR) + "/contrib/llama.cpp/patches/0319-qwen-loop-gdn-replay.patch");
+    std::ifstream in(std::string(ARCINT_SOURCE_DIR) + "/contrib/llama.cpp/patches/0427-qwen-loop-gdn-replay.patch");
     CHECK(in.good());
     std::stringstream ss;
     ss << in.rdbuf();

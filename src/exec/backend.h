@@ -210,7 +210,7 @@ struct ModelStatus {
     bool       dory_present = false;
     DoryServed dory;
 
-    // The looped 27B (arch qwen35_loop, contrib/llama.cpp 0305-0314): the pass count the context
+    // The looped 27B (arch qwen35_loop, contrib/llama.cpp 0414-0422): the pass count the context
     // runs, the file's ceiling (loop.max_passes), the passes its cache rows cover and the count it
     // was trained at (loop.count), and the row space that reserve costs the sequence: the looped
     // trunk's blocks plus (reserved - 1) * (loop.end - loop.start) slot rows, which is what
@@ -386,7 +386,7 @@ struct GenerationStats {
     // the change from its slot's count made the backend prefill the prompt again
     int    dory_loops        = 0;
     bool   dory_reprefill    = false;
-    // the looped 27B (contrib/llama.cpp 0305-0310): the pass count the request ran at; 0 with the
+    // the looped 27B (contrib/llama.cpp 0414-0419): the pass count the request ran at; 0 with the
     // switch off or no looped file (ModelStatus::loop_passes says what the context runs either way)
     int    loop_passes       = 0;
     int    prompt_tokens     = 0;

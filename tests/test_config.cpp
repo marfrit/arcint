@@ -1462,7 +1462,7 @@ TEST(config_tool_call_cut_takes_item_or_text) {
     CHECK(usage_text().find("--tool-call-cut") != std::string::npos);
 }
 
-// --llama-qwen35-loop-passes N (the looped 27B, arch 'qwen35_loop'; the loop series 0305-0314): the
+// --llama-qwen35-loop-passes N (the looped 27B, arch 'qwen35_loop'; the loop series 0414-0422): the
 // served pass count T. The shape is dory's switch pair (0108's --llama-dory-loops, 0118's
 // --llama-dory-max-loops): 0 keeps the file's own, a number asks the context for it, and a value the
 // unit's build or the file cannot serve is a refusal here or at the load, never a quiet fallback.

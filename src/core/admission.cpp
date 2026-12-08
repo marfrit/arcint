@@ -59,12 +59,12 @@ bool is_qwen35_agent(std::string_view arch, const ModelGeometry& g) {
            g.head_dim == 256 && g.n_vocab == 248320;   // Qwen3.8-27B, the dense agent
 }
 
-// The looped edition of that same agent (`qwen35_loop`: Qwen3.8-27B-Loop, the loop series 0305-0314) —
+// The looped edition of that same agent (`qwen35_loop`: Qwen3.8-27B-Loop, the loop series 0414-0422) —
 // the same weights read by the same trunk, the same widths, the same dialect, admitted under the same
 // tier (operator 06.12.2026). The count it is matched on is the PHYSICAL block count, 64 as for the
 // plain file: what the loop adds is a cache-slot space — the shipped file is 64 blocks with a 16-block
 // core (prelude 0..23, core 24..39, coda 40..63) and a reserve of 8 passes, so its row space is
-// 64 + 7 x 16 = 176 and the engine's plain count answers that (`code`: 0306's n_slot = n_phys +
+// 64 + 7 x 16 = 176 and the engine's plain count answers that (`code`: 0415's n_slot = n_phys +
 // (reserved - 1) * n_core, then n_layer_all = n_slot + n_nextn) — and the reserve is a memory knob the
 // operator may lower. An identity that moved with it would move the dialect and the tier with it, so
 // the count here has to be the one the weights have: the backend passes llama_model_n_layer_physical,
@@ -107,7 +107,7 @@ Admission admit_model(std::string_view arch, const ModelGeometry& g, bool tts) {
     if (arch == "qwen35")
         return {AdmittedModel::Qwen35, is_qwen35_agent(arch, g) ? AdmissionTier::Optimized : AdmissionTier::Runs};
     // The looped edition of the measured agent is the same model family, so the same identity (and so the
-    // same chat dialect) and the same tier. At T = 1 it is the plain file's trunk bit for bit (0305, 0306);
+    // same chat dialect) and the same tier. At T = 1 it is the plain file's trunk bit for bit (0414, 0415);
     // what a pass count above 1 is worth is the loop branch's acceptance measurement, not this table.
     if (arch == "qwen35_loop")
         return {AdmittedModel::Qwen35, is_qwen35_loop_agent(arch, g) ? AdmissionTier::Optimized : AdmissionTier::Runs};
