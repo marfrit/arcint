@@ -22,9 +22,9 @@ PKGREL=1
 # and carries operator-local notes; the published tree is the same code without
 # them, so the package is built from what anyone can check.
 SRC_URL="https://github.com/marfrit/arcint/archive/refs/tags/${UPSTREAM_TAG}.tar.gz"
-# sha256 of the release tag's tarball, taken after the tag was pushed (recorded in the follow-up commit, as
-# for every tag). Until then this is v1.9.0's (fbb813ac...); pass ARCINT_TARBALL_SHA256 for an rc build.
-ARCINT_TARBALL_SHA256=${ARCINT_TARBALL_SHA256:-fbb813acb6040980d69a1f5fd3c823bd847f7616ebd11b2b4d9f8067fb404576}
+# sha256 of https://github.com/marfrit/arcint/archive/refs/tags/v1.9.1.tar.gz,
+# taken after the tag was pushed (recorded in the follow-up commit, as for every tag).
+ARCINT_TARBALL_SHA256=${ARCINT_TARBALL_SHA256:-2c16861097716f68883a7beecd4a7108396767e714bbbc31721ad078325cf351}
 # The libllama engine (--engine llama) builds against llama.cpp at this pin
 # with contrib/llama.cpp/patches applied (contrib/llama.cpp/README.md): the
 # GitHub tarball of the commit, checked by sha256.
