@@ -647,6 +647,15 @@ if(ARCINT_TESTS)
                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_coder_mtp_gguf.py")
   set_tests_properties(coder-mtp-gguf PROPERTIES LABELS unit)
 
+  # The qwen4exp converter's dense/MoE metadata rule (mlp_only_layers booleans,
+  # decoder_sparse_step, the dense-checkpoint mtp_dense), device-free and
+  # stdlib-only: the rule block is cut out of the patched converter source and
+  # executed against a recording writer stub, so no model and no torch are needed.
+  add_test(NAME qwen4-conv-metadata
+           COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_qwen4_conv_metadata.py")
+  set_tests_properties(qwen4-conv-metadata PROPERTIES LABELS unit)
+
   # tools/llama_scoreboard.py: what makes a row of the community GPU tables comparable.
   add_test(NAME llama-scoreboard
            COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
