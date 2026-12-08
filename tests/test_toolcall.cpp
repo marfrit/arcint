@@ -1,5 +1,6 @@
 #include "core/toolcall.h"
 #include "core/chat.h"
+#include "core/markers.h"
 #include "harness.h"
 
 #include <nlohmann/json.hpp>
@@ -273,4 +274,254 @@ TEST(toolcall_ids_take_the_highest_anywhere) {
     req.messages.push_back(tool_result("call_12"));
     CHECK_EQ(next_call_index(req), 13u);
     CHECK_EQ(next_call_index(req), 13u);   // deterministic: a pure function of the request
+}
+
+// --tool-call-cut item (DESIGN-190 section 3.1): parse_tool_calls with
+// ParseEnd::cut_call turns a block that runs to the end of the text and whose
+// function name is complete into the last call, incomplete, its arguments the
+// generated prefix (the raw bytes for the JSON form, a synthesized prefix in
+// generation order for the XML form); without a complete name the block stays
+// content, as with ParseEnd::text. Red cases (ARCINT_TOOLCUT_RED): 1 the cut
+// branch skipped, 2 a call minted from an incomplete name, 3 the closing brace
+// always appended, 4 the brace not appended at the function closer, 11 the
+// natural-stop rule skipped.
+namespace {
+std::string tc_open() { return std::string(tool_call_tags().open); }
+std::string tc_close() { return std::string(tool_call_tags().close); }
+ToolCallParse cut_parse(const std::string& text, const ToolSchemas* schemas = nullptr) {
+    return parse_tool_calls(text, ChatDialect::Qwen, schemas, ParseEnd::cut_call);
+}
+std::string xml_param(const std::string& key, const std::string& value) {
+    const ToolCallTags& t = tool_call_tags();
+    return std::string(t.param_open) + key + ">\n" + value + "\n" + std::string(t.param_end) + "\n";
+}
+void check_same_parse(const ToolCallParse& a, const ToolCallParse& b) {
+    CHECK_EQ(a.content, b.content);
+    CHECK_EQ(a.truncated, b.truncated);
+    CHECK_EQ(a.reject_reason, b.reject_reason);
+    CHECK_EQ(a.calls.size(), b.calls.size());
+    for (size_t i = 0; i < a.calls.size() && i < b.calls.size(); ++i) {
+        CHECK_EQ(a.calls[i].id, b.calls[i].id);
+        CHECK_EQ(a.calls[i].name, b.calls[i].name);
+        CHECK_EQ(a.calls[i].arguments, b.calls[i].arguments);
+        CHECK_EQ(a.calls[i].incomplete, b.calls[i].incomplete);
+    }
+}
+}  // namespace
+
+// T1a: the JSON form cut inside its arguments, after a complete call
+TEST(toolcut_qwen_json_cut_in_the_arguments_is_the_last_call_incomplete) {
+    const std::string done = tc_open() + "\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"a\"}}\n" + tc_close();
+    const std::string text = "pre " + done + "mid " + tc_open() +
+                             "\n{\"name\": \"write_file\", \"arguments\": {\"path\": \"b.py\", \"content\": \"x = ";
+    const ToolCallParse r = cut_parse(text);
+    CHECK(r.truncated);
+    CHECK_EQ(r.content, std::string("pre mid "));
+    CHECK_EQ(r.calls.size(), 2u);
+    if (r.calls.size() == 2u) {
+        CHECK_EQ(r.calls[0].id, std::string("call_0"));
+        CHECK_EQ(r.calls[0].name, std::string("read_file"));
+        CHECK_EQ(r.calls[0].arguments, std::string("{\"path\":\"a\"}"));
+        CHECK(!r.calls[0].incomplete);
+        CHECK_EQ(r.calls[1].id, std::string("call_1"));
+        CHECK_EQ(r.calls[1].name, std::string("write_file"));
+        CHECK(r.calls[1].incomplete);
+        // the raw bytes of the value from its first byte to the cut, trailing whitespace trimmed
+        CHECK_EQ(r.calls[1].arguments, std::string("{\"path\": \"b.py\", \"content\": \"x ="));
+        CHECK(!json::accept(r.calls[1].arguments));
+    }
+    // the twin of toolcall_unterminated_block_is_returned_verbatim: the name is
+    // closed and no byte of the arguments was generated
+    const ToolCallParse n = cut_parse("text before " + tc_open() + "\n{\"name\": \"f\"");
+    CHECK(n.truncated);
+    CHECK_EQ(n.content, std::string("text before "));
+    CHECK_EQ(n.calls.size(), 1u);
+    if (n.calls.size() == 1u) {
+        CHECK_EQ(n.calls[0].name, std::string("f"));
+        CHECK_EQ(n.calls[0].arguments, std::string(""));
+        CHECK(n.calls[0].incomplete);
+    }
+    // the key of the arguments written, its value not yet
+    const ToolCallParse k = cut_parse(tc_open() + "{\"name\": \"f\", \"argu");
+    CHECK_EQ(k.calls.size(), 1u);
+    if (k.calls.size() == 1u) CHECK_EQ(k.calls[0].arguments, std::string(""));
+    // the arguments generated in full, the block's closer not: whole JSON, still incomplete
+    const ToolCallParse w = cut_parse(tc_open() + "\n{\"name\": \"f\", \"arguments\": {\"a\": 1}}\n" + tc_close().substr(0, 5));
+    CHECK_EQ(w.content, std::string(""));
+    CHECK_EQ(w.calls.size(), 1u);
+    if (w.calls.size() == 1u) {
+        CHECK(w.calls[0].incomplete);
+        CHECK_EQ(w.calls[0].arguments, std::string("{\"a\": 1}"));
+        CHECK(json::accept(w.calls[0].arguments));
+    }
+}
+
+// T1b: no complete function name, no call: the text is today's
+TEST(toolcut_qwen_without_a_complete_name_stays_text) {
+    const ToolCallTags& t = tool_call_tags();
+    const std::vector<std::string> tails = {"",
+                                            "\n",
+                                            "\n{\"na",
+                                            "\n{\"name\": \"read_fi",
+                                            "\n{\"arguments\": {}, \"name\": \"f\"",
+                                            "\n" + std::string(t.fn_open),
+                                            "\n" + std::string(t.fn_open) + "run_q"};
+    for (const std::string& tail : tails) {
+        const std::string text = "Let me.\n" + tc_open() + tail;
+        for (ParseEnd end : {ParseEnd::cut_call, ParseEnd::cut_call_stop}) {
+            const ToolCallParse r = parse_tool_calls(text, ChatDialect::Qwen, nullptr, end);
+            CHECK(r.truncated);
+            CHECK(r.calls.empty());
+            CHECK_EQ(r.content, text);
+        }
+    }
+}
+
+// T1c: the XML form cut inside its parameters: the complete ones coerced, in
+// generation order, the cut one a JSON string prefix without its closing quote
+// (string or undeclared types) or omitted (other types), no closing brace
+TEST(toolcut_qwen_xml_cut_parameters_in_generation_order) {
+    const ToolCallTags& t = tool_call_tags();
+    ToolSchemas schemas;
+    schemas["write_file"] = {{"path", "string"}, {"content", "string"}, {"mode", "integer"}};
+    const std::string head = tc_open() + "\n" + std::string(t.fn_open) + "write_file>\n";
+    const std::string po(t.param_open);
+    struct Row {
+        std::string tail;
+        std::string args;
+    };
+    const std::vector<Row> rows = {
+        {xml_param("path", "a.py") + po + "content>\nx = ", "{\"path\":\"a.py\",\"content\":\"x = "},
+        {xml_param("path", "a.py") + po + "mode>\n4", "{\"path\":\"a.py\""},
+        {xml_param("mode", "4") + xml_param("path", "a.py") + po + "content>\nab", "{\"mode\":4,\"path\":\"a.py\",\"content\":\"ab"},
+        {xml_param("path", "a.py") + po + "content>\ncaf\xc3", "{\"path\":\"a.py\",\"content\":\"caf"},
+        {po + "content>\nx = \"a\"\\\nb", "{\"content\":\"x = \\\"a\\\"\\\\\\nb"},
+        {xml_param("path", "a.py") + po + "cont", "{\"path\":\"a.py\""},
+        {xml_param("path", "a.py") + po + "content>\n", "{\"path\":\"a.py\",\"content\":\""},
+        {"", "{"},
+    };
+    for (const Row& row : rows) {
+        const ToolCallParse r = cut_parse("ok\n" + head + row.tail, &schemas);
+        CHECK(r.truncated);
+        CHECK_EQ(r.content, std::string("ok\n"));
+        CHECK_EQ(r.calls.size(), 1u);
+        if (r.calls.size() != 1u) continue;
+        CHECK_EQ(r.calls[0].name, std::string("write_file"));
+        CHECK(r.calls[0].incomplete);
+        CHECK_EQ(r.calls[0].arguments, row.args);
+        CHECK(!json::accept(r.calls[0].arguments));
+    }
+    // without schemas every parameter is a string
+    const ToolCallParse u = cut_parse(head + xml_param("path", "a.py") + po + "mode>\n4");
+    CHECK_EQ(u.calls.size(), 1u);
+    if (u.calls.size() == 1u) CHECK_EQ(u.calls[0].arguments, std::string("{\"path\":\"a.py\",\"mode\":\"4"));
+}
+
+// T1d: the function closer generated, the wrapper's closer not. Cut by the
+// budget: an incomplete call whose arguments are closed and equal the complete
+// call's as an object. At a natural stop: the complete call, today's bytes.
+TEST(toolcut_qwen_xml_function_closer_closes_the_arguments) {
+    const ToolCallTags& t = tool_call_tags();
+    ToolSchemas schemas;
+    schemas["write_file"] = {{"path", "string"}, {"mode", "integer"}};
+    const std::string text = "ok\n" + tc_open() + "\n" + std::string(t.fn_open) + "write_file>\n" +
+                             xml_param("path", "a.py") + xml_param("mode", "4") + std::string(t.fn_close) + "\n";
+    const ToolCallParse whole = parse_tool_calls(text + tc_close(), ChatDialect::Qwen, &schemas);
+    CHECK_EQ(whole.calls.size(), 1u);
+    if (whole.calls.size() != 1u) return;
+    CHECK_EQ(whole.calls[0].arguments, std::string("{\"mode\":4,\"path\":\"a.py\"}"));
+    const ToolCallParse c = cut_parse(text, &schemas);
+    CHECK(c.truncated);
+    CHECK_EQ(c.content, std::string("ok\n"));
+    CHECK_EQ(c.calls.size(), 1u);
+    if (c.calls.size() == 1u) {
+        CHECK(c.calls[0].incomplete);
+        CHECK_EQ(c.calls[0].arguments, std::string("{\"path\":\"a.py\",\"mode\":4}"));
+        CHECK(json::accept(c.calls[0].arguments));
+        if (json::accept(c.calls[0].arguments))
+            CHECK(json::parse(c.calls[0].arguments) == json::parse(whole.calls[0].arguments));
+    }
+    const ToolCallParse s = parse_tool_calls(text, ChatDialect::Qwen, &schemas, ParseEnd::cut_call_stop);
+    CHECK(!s.truncated);   // a whole call: no block is left unterminated
+    CHECK_EQ(s.content, std::string("ok\n"));
+    CHECK_EQ(s.calls.size(), 1u);
+    if (s.calls.size() == 1u) {
+        CHECK(!s.calls[0].incomplete);
+        CHECK_EQ(s.calls[0].arguments, whole.calls[0].arguments);
+    }
+}
+
+// T1h: the closer of the cut block is markup, not data. Any non-empty prefix
+// of the wrapper's closer at the end of the turn drops from the generated
+// bytes the same way the exact closer bounds a closed block's body.
+TEST(toolcut_qwen_any_prefix_of_the_closer_is_cut_markup) {
+    const std::string json_head = tc_open() + "\n{\"name\": \"f\", \"arguments\": {\"path\": \"a";
+    const std::string want = "{\"path\": \"a";
+    for (size_t n = 1; n < tc_close().size(); ++n) {
+        const ToolCallParse r = cut_parse(json_head + tc_close().substr(0, n));
+        CHECK(r.truncated);
+        CHECK_EQ(r.content, std::string(""));
+        CHECK_EQ(r.calls.size(), 1u);
+        if (r.calls.size() != 1u) continue;
+        CHECK_EQ(r.calls[0].arguments, want);
+        CHECK(r.calls[0].incomplete);
+    }
+    // the XML form too: a complete parameter, then the cut markup
+    const ToolCallTags& t = tool_call_tags();
+    const std::string xml_head =
+        tc_open() + "\n" + std::string(t.fn_open) + "f>\n" + xml_param("path", "a.py");
+    for (size_t n = 1; n < tc_close().size(); ++n) {
+        const ToolCallParse r = cut_parse(xml_head + tc_close().substr(0, n));
+        CHECK_EQ(r.calls.size(), 1u);
+        if (r.calls.size() != 1u) continue;
+        CHECK_EQ(r.calls[0].arguments, std::string("{\"path\":\"a.py\""));
+    }
+    // a real '<' that starts no tag is the model's byte and stays
+    const ToolCallParse lt = cut_parse(json_head + " < ");
+    CHECK_EQ(lt.calls.size(), 1u);
+    if (lt.calls.size() == 1u) CHECK_EQ(lt.calls[0].arguments, std::string("{\"path\": \"a <"));
+}
+
+// T1i: Gemma 4's vocabulary holds both Qwen tag spellings and '<' starts both
+// of its own markers: a turn that ends on '<' is ambiguous about which block
+// was closing, so the block stays content there, as it does today.
+TEST(toolcut_gemma_a_bare_angle_bracket_stays_content) {
+    const std::string text = "sure\n" + std::string(markers::kGemmaToolOpen) + "call:f{\"path\": \"a\"<";
+    for (ParseEnd end : {ParseEnd::cut_call, ParseEnd::cut_call_stop}) {
+        const ToolCallParse r = parse_tool_calls(text, ChatDialect::Gemma4, nullptr, end);
+        CHECK(r.truncated);
+        CHECK(r.calls.empty());
+        CHECK_EQ(r.content, text);
+    }
+    // bytes that can only be the start of Qwen's closer are cut markup even in
+    // the Gemma form: the name and the value stop before them
+    const ToolCallParse c = parse_tool_calls(std::string(markers::kGemmaToolOpen) + "call:f{\"path\": \"a<to",
+                                             ChatDialect::Gemma4, nullptr, ParseEnd::cut_call);
+    CHECK_EQ(c.calls.size(), 1u);
+    if (c.calls.size() == 1u) {
+        CHECK(c.calls[0].incomplete);
+        CHECK_EQ(c.calls[0].name, std::string("f"));
+    }
+}
+
+// T1g: a text without a cut parses the same in every mode (a tripwire)
+TEST(toolcut_qwen_parse_without_a_cut_is_the_same_in_every_mode) {
+    const ToolCallTags& t = tool_call_tags();
+    ToolSchemas schemas;
+    schemas["write_file"] = {{"path", "string"}, {"mode", "integer"}};
+    const std::string json_call = tc_open() + "\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"a\"}}\n" + tc_close();
+    const std::string xml_call = tc_open() + "\n" + std::string(t.fn_open) + "write_file>\n" + xml_param("path", "a.py") +
+                                 xml_param("mode", "4") + std::string(t.fn_close) + "\n" + tc_close();
+    const std::vector<std::string> texts = {
+        "no tags here, just <angle> brackets",
+        "sure\n" + json_call,
+        "a" + json_call + "b" + xml_call + "c",
+        tc_open() + "\nnot json, not xml\n" + tc_close() + " after",
+        tc_open() + "{\"name\":\"one\"}" + tc_close(),
+    };
+    for (const std::string& text : texts) {
+        const ToolCallParse base = parse_tool_calls(text, ChatDialect::Qwen, &schemas, ParseEnd::text);
+        for (ParseEnd end : {ParseEnd::cut_call, ParseEnd::cut_call_stop})
+            check_same_parse(parse_tool_calls(text, ChatDialect::Qwen, &schemas, end), base);
+    }
 }

@@ -80,6 +80,10 @@ struct ChatGeneration {
     bool                        reasoning_closed = false;  // the think block's closer was seen
     std::string                 content;
     std::vector<ToolCall>       calls;
+    // --tool-call-cut item: the turn ended inside a call whose function name
+    // was complete, so the last entry of `calls` is that cut call and carries
+    // `incomplete`. False on every other turn and under `text`.
+    bool                        any_incomplete = false;
     // Tokens that produced reasoning text (review R7). Exact where the split is
     // by tag ids (a token id is one accepted output token); 0 where the split is
     // textual, because a piece may carry an opener, reasoning and a closer at
@@ -93,9 +97,12 @@ struct ChatGeneration {
 
 // The split the non-streaming chat path has always used: token ids when the
 // artifact spells a tag as one special token, the text split otherwise, then
-// the Qwen tool-call parse when the request declared tools.
+// the Qwen tool-call parse when the request declared tools. `reason` is the
+// turn's finish: under --tool-call-cut item it decides whether the turn's last
+// block is a cut call, and a natural stop may still complete an XML call whose
+// function closer was generated.
 void finish_chat_generation(const PreparedChat& prep,
                             const std::vector<std::pair<std::string, int>>& pieces,
-                            const std::string& raw, ChatGeneration& out);
+                            const std::string& raw, ChatGeneration& out, FinishReason reason);
 
 }  // namespace lgc::api

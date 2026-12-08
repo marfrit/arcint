@@ -1319,40 +1319,55 @@ void add_output_ids(json& ext, const ResponseRequest& req, const OutputIds& out,
 
 json response_resource(const ResponseRequest& req, const PreparedChat& prep,
                        const ChatGeneration& gen, const OutputIds* out_ids, bool out_ids_stored) {
-    const bool completed = gen.reason == FinishReason::Stop;
+    // --tool-call-cut item: a cut call at the turn's end makes the turn
+    // incomplete although the model stopped (spec: an incomplete item needs an
+    // incomplete response). Text mode keeps the base's statuses.
+    const bool cut_last = prep.tool_call_cut_item && gen.any_incomplete;
+    const bool completed = gen.reason == FinishReason::Stop && !cut_last;
 
     json output = json::array();
+    auto push_item = [&](json item) {
+        // Item mode: the terminal status goes to the last output item only,
+        // every earlier item is completed (spec §Items). Text mode: every item
+        // takes the turn's status, as the base does.
+        if (prep.tool_call_cut_item) {
+            for (json& prev : output) prev["status"] = "completed";
+            item["status"] = completed ? "completed" : "incomplete";
+        }
+        output.push_back(std::move(item));
+    };
     if (!gen.reasoning.empty()) {
-        output.push_back(json{{"type", "reasoning"},
-                              {"id", next_id("rs")},
-                              {"status", gen.reasoning_closed ? "completed" : item_status(gen.reason)},
-                              {"summary", json::array()},
-                              {"content",
-                               json::array({{{"type", "reasoning_text"},
-                                             {"text", gen.reasoning}}})}});
+        json item{{"type", "reasoning"},
+                  {"id", next_id("rs")},
+                  {"status", gen.reasoning_closed ? "completed" : item_status(gen.reason)},
+                  {"summary", json::array()},
+                  {"content",
+                   json::array({{{"type", "reasoning_text"},
+                                 {"text", gen.reasoning}}})}};
+        push_item(std::move(item));
     }
     // A message item for a real answer. A turn that produced only tool calls
     // or only reasoning has no message: the markup around the call is not an
     // answer (the chat route reports content null on that turn, not "").
     const bool has_answer = !text::trim(gen.content).empty();
     if (has_answer || (gen.calls.empty() && gen.reasoning.empty())) {
-        output.push_back(json{{"type", "message"},
-                              {"id", next_id("msg")},
-                              {"role", "assistant"},
-                              {"status", item_status(gen.reason)},
-                              {"content",
-                               json::array({{{"type", "output_text"},
-                                             {"annotations", json::array()},
-                                             {"text", gen.content}}})}});
+        push_item(json{{"type", "message"},
+                       {"id", next_id("msg")},
+                       {"role", "assistant"},
+                       {"status", item_status(gen.reason)},
+                       {"content",
+                        json::array({{{"type", "output_text"},
+                                      {"annotations", json::array()},
+                                      {"text", gen.content}}})}});
     }
     for (size_t i = 0; i < gen.calls.size(); ++i) {
         const ToolCall& c = gen.calls[i];
-        output.push_back(json{{"type", "function_call"},
-                              {"id", next_id("fc")},
-                              {"call_id", c.id.empty() ? log::format("call_%zu", i) : c.id},
-                              {"name", c.name},
-                              {"arguments", c.arguments},
-                              {"status", item_status(gen.reason)}});
+        push_item(json{{"type", "function_call"},
+                       {"id", next_id("fc")},
+                       {"call_id", c.id.empty() ? log::format("call_%zu", i) : c.id},
+                       {"name", c.name},
+                       {"arguments", c.arguments},
+                       {"status", item_status(gen.reason)}});
     }
 
     ResponseParts parts;
@@ -1360,11 +1375,13 @@ json response_resource(const ResponseRequest& req, const PreparedChat& prep,
     parts.status    = completed ? "completed" : "incomplete";
     if (!completed) {
         // Length is the token budget, Loop the guard, an Abort is a cancel
-        // (StopSignal never reaches the resource builder: it answers 503).
+        // (StopSignal never reaches the resource builder: it answers 503), and
+        // a Stop with a cut call: the block never closed (--tool-call-cut item).
         parts.incomplete_details =
             json{{"reason", gen.reason == FinishReason::Length ? "max_output_tokens"
                             : gen.reason == FinishReason::Loop ? "loop_guard_abort"
                             : gen.reason == FinishReason::Abort ? "cancelled"
+                            : cut_last ? "tool_call_unterminated"
                                                               : "max_output_tokens"}};
     }
     json ext = json{{"v", 1}};
@@ -1469,7 +1486,7 @@ HttpResult run_response(const Context& ctx, PreparedResponse& prep, int slot) {
     gen.stats  = stats;
     gen.reason = reason;
     gen.keep_parse_input = raw_trace_on();
-    finish_chat_generation(prep.chat, pieces, raw, gen);
+    finish_chat_generation(prep.chat, pieces, raw, gen, reason);
     if (raw_trace_on()) {
         RawTraceRecord r = raw_trace_record(prep.chat, "responses", false, finish_reason_name(reason), raw);
         r.reasoning      = gen.reasoning;

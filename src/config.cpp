@@ -299,6 +299,13 @@ std::string usage_text() {
         "                            unreachable. A no-op when the request declared no\n"
         "                            tools; a request may set the same thing as\n"
         "                            tool_grammar\n"
+        "  --tool-call-cut MODE      item|text (default item): what a turn does with\n"
+        "                            a tool-call block the end of generation cuts\n"
+        "                            after its function name. item: the call is the\n"
+        "                            turn's last tool call, flagged incomplete,\n"
+        "                            its arguments the bytes generated to the\n"
+        "                            cut; text: the block stays in the answer\n"
+        "                            text, the pre-switch behaviour\n"
         "  --loop-guard MODE         off|detect|nudge|slap|door|ladder|ladder-nodoor:\n"
         "                            a reasoning loop detector inside the think block.\n"
         "                            detect counts only; door masks the multi-newline\n"
@@ -852,6 +859,10 @@ ArgParse parse_args(int argc, char** argv, Config& cfg) {
             cfg.think_budget = n;
         } else if (arg == "--tool-grammar") {
             cfg.tool_grammar = true;
+        } else if (arg == "--tool-call-cut") {
+            if (!value(v) || (std::string(v) != "item" && std::string(v) != "text"))
+                return fail("--tool-call-cut takes item (the default) or text");
+            cfg.tool_call_cut = std::string(v);
         } else if (arg == "--loop-guard") {
             if (!value(v)) return fail("--loop-guard needs off|detect|nudge|slap|door|ladder|ladder-nodoor");
             if (!loop_guard_parse(v)) return fail("--loop-guard needs off|detect|nudge|slap|door|ladder|ladder-nodoor");

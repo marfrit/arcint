@@ -360,6 +360,86 @@ TEST(inkling_tool_call_malformed_is_kept_and_truncated) {
     }
 }
 
+// T1f (DESIGN-190): Inkling's form cut at the turn's end. The name is the
+// header's, complete once the call marker is generated; the arguments are the
+// raw bytes of the "args" value from its first byte to the cut, trailing
+// whitespace trimmed ("" before "args":). A cut is the text ending at the call
+// marker, inside the object, or after the closed object on a proper prefix of
+// the block closer. A closed block's rejects stay today's. Red case
+// (ARCINT_TOOLCUT_RED): 1 the cut branch skipped.
+TEST(inkling_toolcut_cut_call_takes_the_header_name) {
+    const std::string mm(markers::kInkMessageModel), tj(markers::kInkContentToolJson), em(markers::kInkEndMessage);
+    auto cut = [](const std::string& t) { return parse_tool_calls(t, ChatDialect::Inkling, nullptr, ParseEnd::cut_call); };
+    struct Row {
+        std::string tail;
+        std::string args;
+        bool        whole;
+    };
+    const std::vector<Row> rows = {
+        {"", "", false},
+        {R"({"name":"read_fi)", "", false},
+        {R"({"name":"read_file","args":{"path":"a)", R"({"path":"a)", false},
+        {R"({"name":"read_file","args":{"path":"a"}})", R"({"path":"a"})", true},
+        {std::string(R"({"name":"read_file","args":{"path":"a"}})") + em.substr(0, 4), R"({"path":"a"})", true},
+    };
+    for (const Row& row : rows) {
+        const ToolCallParse p = cut("Sure. " + mm + "read_file" + tj + row.tail);
+        CHECK(p.truncated);
+        CHECK_EQ(p.content, std::string("Sure. "));
+        CHECK_EQ(p.calls.size(), 1u);
+        if (p.calls.size() != 1u) continue;
+        CHECK_EQ(p.calls[0].name, std::string("read_file"));
+        CHECK_EQ(p.calls[0].id, std::string("call_0"));
+        CHECK(p.calls[0].incomplete);
+        CHECK_EQ(p.calls[0].arguments, row.args);
+        CHECK_EQ(nlohmann::json::accept(p.calls[0].arguments), row.whole);
+    }
+    // a cut inside the header (no call marker yet): text
+    for (const std::string& t : {"Sure. " + mm + "read_fi", "Sure. " + mm + "read_file" + tj.substr(0, 5)}) {
+        const ToolCallParse p = cut(t);
+        CHECK(p.calls.empty());
+        CHECK_EQ(p.content, t);
+    }
+    // a closed block's rejects: today's text and reason
+    for (const std::string& t : {mm + "other" + tj + R"({"name":"search","args":{"q":1}})" + em,
+                                 mm + "search" + tj + R"({"name":"search","args":{"q":}})" + em,
+                                 mm + "search" + tj + R"({"name":"search","args":{"q":1}})" + "xx"}) {
+        const ToolCallParse today = parse_tool_calls(t, ChatDialect::Inkling);
+        const ToolCallParse p     = cut(t);
+        CHECK(p.truncated);
+        CHECK(p.calls.empty());
+        CHECK_EQ(p.content, t);
+        CHECK_EQ(p.reject_reason, today.reject_reason);
+        CHECK(!p.reject_reason.empty());
+    }
+}
+
+// T1g (DESIGN-190): without a cut, every mode parses as today (a tripwire)
+TEST(inkling_toolcut_parse_without_a_cut_is_the_same_in_every_mode) {
+    const std::string mm(markers::kInkMessageModel), tj(markers::kInkContentToolJson), em(markers::kInkEndMessage);
+    const std::vector<std::string> texts = {
+        "a plain answer",
+        "Sure. " + mm + "search" + tj + R"({"name":"search","args":{"query":"a}b{c"}})" + em,
+        mm + "a" + tj + R"({"name":"a","args":{}})" + em + mm + "b" + tj + R"({"name":"b","args":{"id":7}})" + em,
+        mm + "other" + tj + R"({"name":"search","args":{"q":1}})" + em,
+    };
+    for (const std::string& text : texts) {
+        const ToolCallParse base = parse_tool_calls(text, ChatDialect::Inkling, nullptr, ParseEnd::text);
+        for (ParseEnd end : {ParseEnd::cut_call, ParseEnd::cut_call_stop}) {
+            const ToolCallParse r = parse_tool_calls(text, ChatDialect::Inkling, nullptr, end);
+            CHECK_EQ(r.content, base.content);
+            CHECK_EQ(r.truncated, base.truncated);
+            CHECK_EQ(r.reject_reason, base.reject_reason);
+            CHECK_EQ(r.calls.size(), base.calls.size());
+            for (size_t i = 0; i < r.calls.size() && i < base.calls.size(); ++i) {
+                CHECK_EQ(r.calls[i].name, base.calls[i].name);
+                CHECK_EQ(r.calls[i].arguments, base.calls[i].arguments);
+                CHECK_EQ(r.calls[i].incomplete, base.calls[i].incomplete);
+            }
+        }
+    }
+}
+
 // reasoning_effort as a number in [0, 0.99] and as each of the seven names
 // Mutation: map minimal -> low as the Qwen branch does and the line reads 0.2,
 // not 0.1; reject numbers at parse and the request is a 400.

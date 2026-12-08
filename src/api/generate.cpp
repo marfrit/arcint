@@ -220,7 +220,8 @@ int reasoning_token_count(const PreparedChat& prep,
 
 void finish_chat_generation(const PreparedChat& prep,
                             const std::vector<std::pair<std::string, int>>& pieces,
-                            const std::string& raw, ChatGeneration& out) {
+                            const std::string& raw, ChatGeneration& out, FinishReason reason) {
+    out.reason = reason;
     // When the artifact's tags are single special tokens the split is decided
     // by those ids; the same (piece, id) sequence the streaming path feeds to
     // its streamer goes here too, so the two cannot disagree. Without any id,
@@ -251,12 +252,27 @@ void finish_chat_generation(const PreparedChat& prep,
     }
     if (prep.parse_tool_calls) {
         if (out.keep_parse_input) out.parse_input = out.content;
-        ToolCallParse parsed = parse_tool_calls(out.content, prep.dialect, &prep.schemas);
+        // --tool-call-cut item: the turn's end is a parse position. A natural
+        // stop may complete an XML call whose function closer arrived; every
+        // other end cuts the last named block into an incomplete call.
+        const ParseEnd end = !prep.tool_call_cut_item
+                                 ? ParseEnd::text
+                                 : reason == FinishReason::Stop ? ParseEnd::cut_call_stop
+                                                                : ParseEnd::cut_call;
+        ToolCallParse parsed = parse_tool_calls(out.content, prep.dialect, &prep.schemas, end);
         // ids unique across turns (core/toolcall.h): after the history's call_N
         number_calls(parsed.calls, next_call_index(prep.req));
-        if (parsed.truncated) {
-            log::warn("tools", "%s; returned as raw content",
-                      tool_call_reject_message(parsed, prep.dialect).c_str());
+        out.any_incomplete = !parsed.calls.empty() && parsed.calls.back().incomplete;
+        if (out.any_incomplete) {
+            const ToolCall& cut = parsed.calls.back();
+            log::warn("tools", "%s block cut at the turn's end (finish %s): an incomplete call to %s, "
+                               "%zu argument bytes%s",
+                      std::string(tool_call_open(prep.dialect)).c_str(), finish_reason_name(reason),
+                      cut.name.c_str(), cut.arguments.size(), rid_suffix(prep.request_id).c_str());
+        } else if (parsed.truncated) {
+            log::warn("tools", "%s; returned as raw content%s",
+                      tool_call_reject_message(parsed, prep.dialect).c_str(),
+                      rid_suffix(prep.request_id).c_str());
         }
         out.content = std::move(parsed.content);
         out.calls   = std::move(parsed.calls);

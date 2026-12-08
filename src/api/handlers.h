@@ -244,6 +244,10 @@ struct PreparedChat {
     GenerationInput input;
     ToolSchemas     schemas;
     bool            parse_tool_calls = false;
+    // --tool-call-cut item (true, the default) or text (false), from Config at
+    // prepare_from_chat; the routes read it at the turn's end. A stub until the
+    // implementation: nothing sets or reads it.
+    bool            tool_call_cut_item = true;
     bool            think_open       = false;  // the prompt ended inside a think block
     bool            think_closed     = false;  // ... or right after one the template closed
     ChatDialect     dialect;                     // the loaded model's think tags and tool-call form (ModelStatus)

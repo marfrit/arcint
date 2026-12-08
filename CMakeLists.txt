@@ -132,6 +132,20 @@ endif()
 set_property(SOURCE src/api/responses.cpp src/api/responses_state.cpp src/api/responses_stream.cpp
              APPEND PROPERTY COMPILE_DEFINITIONS ARCINT_OUTIDS_RED=${ARCINT_OUTIDS_RED})
 
+# The --tool-call-cut red cases (DESIGN-190; tests/test_toolcall.cpp, test_gemma4.cpp, test_inkling.cpp,
+# test_responses.cpp, test_stream_golden.cpp): 1 the cut branch skipped, 2 a call minted from an incomplete name,
+# 3 the closing brace always appended, 4 the brace not appended at the function closer, 5 the stream's calls take
+# the turn's status, 6 every non-streamed item takes the turn's status, 7 the chat routes' finish rule of the base,
+# 8 the cut call not numbered, 9 the cancelled stream without the end-of-turn parse, 10 the text mode applying the
+# status and finish rule, 11 the natural-stop rule skipped. A test build only; five sources take it.
+set(ARCINT_TOOLCUT_RED "0" CACHE STRING "--tool-call-cut red-case mutant (0: none; a test build only)")
+if(NOT ARCINT_TOOLCUT_RED STREQUAL "0")
+  message(WARNING "ARCINT_TOOLCUT_RED=${ARCINT_TOOLCUT_RED}: a --tool-call-cut red-case build, not for serving")
+endif()
+set_property(SOURCE src/core/toolcall.cpp src/api/generate.cpp src/api/handlers.cpp src/api/responses.cpp
+                    src/api/responses_stream.cpp
+             APPEND PROPERTY COMPILE_DEFINITIONS ARCINT_TOOLCUT_RED=${ARCINT_TOOLCUT_RED})
+
 # TLS (--tls-cert/--tls-key) needs httplib's OpenSSL server. Off by default: the
 # default build neither finds nor links OpenSSL, so the package's Depends stay
 # unchanged (no libssl). ON is an extra arm, not the recipe: it exists so a
@@ -631,6 +645,17 @@ if(ARCINT_TESTS)
            COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_mtp_width_replay.py")
   set_tests_properties(mtp-width-replay PROPERTIES LABELS unit)
+
+  # --tool-call-cut on the served stub (DESIGN-190 section 4.2): the stub's reply
+  # ends in a call, so a small budget cuts it on the real HTTP path; every cap
+  # over the call, the four routes, the item and text arms. Standard library
+  # only, device-free. ARCINT_TOOLCUT_BASE (a base binary) adds the text arm's
+  # byte comparison, which is skipped without it.
+  add_test(NAME toolcut-served
+           COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
+                   python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_toolcut_served.py"
+                   "$<TARGET_FILE:arcint>")
+  set_tests_properties(toolcut-served PROPERTIES TIMEOUT 300 LABELS unit)
 
   # The MTP head-fit tools (campaign mtp-head-fit, E1): the capture format, the task
   # split, the round-start simulation, the replay's HTTP flow; with numpy, also eval

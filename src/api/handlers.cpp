@@ -711,6 +711,9 @@ json props(const Context& ctx) {
                }
                return arr;
            }()}}},
+        // DESIGN-190: the turn-end tool-call cut the server runs with; the
+        // routes apply it per request at the end of a generation.
+        {"tool_call_cut", cfg.tool_call_cut},
         {"build",
          {{"version", ARCINT_VERSION},
           {"git", ARCINT_GIT_SHA},
@@ -1023,6 +1026,10 @@ std::optional<HttpResult> prepare_from_chat(const Context& ctx, ChatRequest req,
     prep.parse_tool_calls = !prep.req.tools.empty() && prep.req.tool_choice != "none" &&
                            !st.dialect.neutral();
     if (prep.parse_tool_calls) prep.schemas = tool_schemas(prep.req.tools);
+    // --tool-call-cut: item (the default) mints the cut call at the turn's
+    // end, text keeps the pre-switch behaviour of leaving the markup in the
+    // answer. The routes read this at the end of a generation.
+    prep.tool_call_cut_item = ctx.cfg->tool_call_cut != "text";
 
     for (const ToolSpec& t : prep.req.tools) prep.input.tool_names.push_back(t.name);
     // clean-turns step 2: the schemas reach the backend only when the calls
@@ -1340,7 +1347,7 @@ HttpResult run_chat(const Context& ctx, const PreparedChat& prep, int slot) {
     // the Responses resource on the same bytes.
     ChatGeneration gen;
     gen.keep_parse_input = raw_trace_on();
-    finish_chat_generation(prep, pieces, raw, gen);
+    finish_chat_generation(prep, pieces, raw, gen, reason);
     if (raw_trace_on()) {
         // ARCINT_RAW_TRACE: what the model wrote next to what the split and the
         // parse made of it (the pieces above, concatenated, are `raw`)
@@ -1372,7 +1379,15 @@ HttpResult run_chat(const Context& ctx, const PreparedChat& prep, int slot) {
         message["tool_calls"] = tool_calls_json(calls, /*with_index=*/false);
     }
 
-    const char* finish = calls.empty() ? finish_reason_name(reason) : "tool_calls";
+    // --tool-call-cut item: a turn that ends inside a call, or on any finish
+    // but a natural stop, names the finish: a cut call never reads as a served
+    // "tool_calls", and a length turn with complete calls only is no longer
+    // masked. Text mode keeps the base's rule byte for byte.
+    const char* finish = !prep.tool_call_cut_item
+                             ? (calls.empty() ? finish_reason_name(reason) : "tool_calls")
+                             : (calls.empty() || reason != FinishReason::Stop || gen.any_incomplete)
+                                   ? finish_reason_name(reason)
+                                   : "tool_calls";
 
     json body = {{"id", prep.id},
                  {"object", "chat.completion"},
@@ -1654,10 +1669,20 @@ void stream_chat(const Context& ctx, const PreparedChat& prep, int slot,
     const std::string& final_text  = promoted ? forced_reasoning : content;
     ToolCallParse parsed;
     if (parse_calls) {
-        parsed = parse_tool_calls(content, prep.dialect, &prep.schemas);
+        const ParseEnd end = !prep.tool_call_cut_item
+                                 ? ParseEnd::text
+                                 : reason == FinishReason::Stop ? ParseEnd::cut_call_stop
+                                                                : ParseEnd::cut_call;
+        parsed = parse_tool_calls(content, prep.dialect, &prep.schemas, end);
         // ids unique across turns (core/toolcall.h): after the history's call_N
         number_calls(parsed.calls, next_call_index(prep.req));
-        if (parsed.truncated) {
+        if (!parsed.calls.empty() && parsed.calls.back().incomplete) {
+            const ToolCall& cut = parsed.calls.back();
+            log::warn("tools", "%s block cut at the turn's end (finish %s): an incomplete call to %s, "
+                               "%zu argument bytes%s",
+                      std::string(tool_call_open(prep.dialect)).c_str(), finish_reason_name(reason),
+                      cut.name.c_str(), cut.arguments.size(), rid_suffix(prep.request_id).c_str());
+        } else if (parsed.truncated) {
             log::warn("tools", "%s; returned as raw content%s",
                       tool_call_reject_message(parsed, prep.dialect).c_str(),
                       rid_suffix(prep.request_id).c_str());
@@ -1704,7 +1729,14 @@ void stream_chat(const Context& ctx, const PreparedChat& prep, int slot,
         }
     }
 
-    const char* finish = calls.empty() ? finish_reason_name(reason) : "tool_calls";
+    // --tool-call-cut item: a cut call or a non-stop finish names the finish;
+    // text mode keeps the base's rule.
+    const bool cut_last = !calls.empty() && calls.back().incomplete;
+    const char* finish = !prep.tool_call_cut_item
+                             ? (calls.empty() ? finish_reason_name(reason) : "tool_calls")
+                             : (calls.empty() || reason != FinishReason::Stop || cut_last)
+                                   ? finish_reason_name(reason)
+                                   : "tool_calls";
     // Review B6: the non-streaming message carries reasoning_closed, and the
     // production clients stream; the final chunk carries it too, on the same
     // condition (reasoning was non-empty). A stream client can then tell a
