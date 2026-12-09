@@ -1,0 +1,530 @@
+0370: the OpenCL row-mapped copy kernels (cpy.cl: the seven typed kernels and the f32 pack kernel) compute a row's destination coordinates once per work-item in 32 bits and step within the row, instead of #32251's four 64-bit div/mod per element; the destination strides stay honoured (same-dim-0 copies step two pointers, dim-0 reshapes walk mixed-radix digits with one carry per dim); ggml_cl_cpy asserts the reshape path's 32-bit element count; test-opencl-cpy-strides compiles cpy.cl as C++ and replays every destination layout #32251 handles
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index a28659d..5fc5e93 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -56601,6 +56601,10 @@ static void ggml_cl_cpy(ggml_backend_t backend, const ggml_tensor * src0, const
+             GGML_ASSERT(false && "not implemented");
+     }
+ 
++    // 0370: the row kernels walk a copy that reshapes dim 0 (ne00 != ne10) with 32-bit element
++    // indices; a same-dim-0 copy needs none (its rows are the int-sized grid's)
++    GGML_ASSERT(ne00 == ne10 || ggml_nelements(src0) <= (int64_t) UINT32_MAX);
++
+     CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &extra0->data_device));
+     CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_ulong), &offset0));
+     CL_CHECK(clSetKernelArg(kernel,  2, sizeof(cl_mem),   &extra1->data_device));
+diff --git a/ggml/src/ggml-opencl/kernels/cpy.cl b/ggml/src/ggml-opencl/kernels/cpy.cl
+index abb4c13..6d4310d 100644
+--- a/ggml/src/ggml-opencl/kernels/cpy.cl
++++ b/ggml/src/ggml-opencl/kernels/cpy.cl
+@@ -4,6 +4,71 @@
+ // cpy
+ //------------------------------------------------------------------------------
+ 
++// 0370: a source row's destination coordinates, once per row in 32 bits. Upstream #32251 made the
++// row kernels respect the destination's strides by unflattening every element's linear index over
++// the destination's dims with four 64-bit div/mod inside the element loop; Xe has no integer
++// divider, so each element ran the emulated 64-bit division (the loop grew from ~36 to ~890
++// instructions, kernel_cpy_f32_f32 4.8 -> 21.4 us a launch on the B70). Here the divisions run
++// once per work-item, before the loop, and the loop only steps:
++//   - ne00 == ne0 (a copy that keeps dim 0: the stack writes, KV-cache views, conts of views):
++//     the source row is one destination row, so (i1, i2, i3) are the row's and i0 = i00 - the
++//     loop advances a source and a destination pointer by STEP*nb00 and STEP*nb0;
++//   - otherwise (a copy that reshapes dim 0): this work-item's first element is unflattened once,
++//     the step (STEP elements) once as mixed-radix digits, and each element adds the digits with
++//     one carry per dim and the matching byte deltas - the coordinates of the per-element
++//     division, without it.
++// The destination's strides (nb0..nb3) are honoured on both paths, as #32251 does. Indices are
++// 32-bit: the reshape path needs the element count below 2^32, which ggml_cl_cpy asserts.
++// TS / TD: the source and destination element types; CVT: the conversion, applied as the
++// assignment did before (CPY_AS_IS = the implicit conversion of `out[0] = src[0]`).
++#define CPY_AS_IS(x) (x)
++#define CPY_ROW(TS, TD, CVT, ROW, LANE, STEP)                                                         \
++    {                                                                                                \
++        const uint row_ = (uint) (ROW);                                                              \
++        const uint ne0u = (uint) ne0, ne1u = (uint) ne1, ne2u = (uint) ne2;                          \
++        const uint lane_ = (uint) (LANE), step_ = (uint) (STEP);                                     \
++        global const char * s_ = (global const char *) src0 + i03*nb03 + i02*nb02 + i01*nb01         \
++                               + (ulong) lane_*nb00;                                                 \
++        const ulong s_step_ = (ulong) step_*nb00;                                                    \
++        if (ne00 == ne0) {                                                                           \
++            const uint t_ = row_ / ne1u;                                                             \
++            global char * d_ = (global char *) dst + (ulong) (row_ - t_*ne1u)*nb1                    \
++                             + (ulong) (t_ % ne2u)*nb2 + (ulong) (t_ / ne2u)*nb3 + (ulong) lane_*nb0; \
++            const ulong d_step_ = (ulong) step_*nb0;                                                 \
++            for (uint i00 = lane_; i00 < (uint) ne00; i00 += step_, s_ += s_step_, d_ += d_step_) {  \
++                *(global TD *) d_ = CVT(*(global const TS *) s_);                                    \
++            }                                                                                        \
++        } else {                                                                                     \
++            uint n_ = row_*(uint) ne00 + lane_;                                                      \
++            uint j0 = n_ % ne0u; n_ /= ne0u;                                                         \
++            uint j1 = n_ % ne1u; n_ /= ne1u;                                                         \
++            uint j2 = n_ % ne2u;                                                                     \
++            const uint j3 = n_ / ne2u;                                                               \
++            uint q_ = step_;                                                                         \
++            const uint s0 = q_ % ne0u; q_ /= ne0u;                                                   \
++            const uint s1 = q_ % ne1u; q_ /= ne1u;                                                   \
++            const uint s2 = q_ % ne2u;                                                               \
++            const uint s3 = q_ / ne2u;                                                               \
++            global char * d_ = (global char *) dst + (ulong) j0*nb0 + (ulong) j1*nb1                 \
++                             + (ulong) j2*nb2 + (ulong) j3*nb3;                                      \
++            /* the byte step of the digits, and what a carry out of dim k adds (modulo 2^64) */      \
++            const ulong d_step_ = (ulong) s0*nb0 + (ulong) s1*nb1 + (ulong) s2*nb2 + (ulong) s3*nb3; \
++            const ulong c0_ = nb1 - (ulong) ne0u*nb0;                                                \
++            const ulong c1_ = nb2 - (ulong) ne1u*nb1;                                                \
++            const ulong c2_ = nb3 - (ulong) ne2u*nb2;                                                \
++            for (uint i00 = lane_; i00 < (uint) ne00; i00 += step_, s_ += s_step_) {                 \
++                *(global TD *) d_ = CVT(*(global const TS *) s_);                                    \
++                d_ += d_step_;                                                                       \
++                j0 += s0;                                                                            \
++                if (j0 >= ne0u) { j0 -= ne0u; j1 += 1u; d_ += c0_; }                                 \
++                j1 += s1;                                                                            \
++                if (j1 >= ne1u) { j1 -= ne1u; j2 += 1u; d_ += c1_; }                                 \
++                j2 += s2;                                                                            \
++                if (j2 >= ne2u) { j2 -= ne2u;           d_ += c2_; }                                 \
++            }                                                                                        \
++        }                                                                                            \
++    }
++
+ kernel void kernel_cpy_f16_f16(
+         global half * src0,
+         ulong offset0,
+@@ -33,17 +98,7 @@ kernel void kernel_cpy_f16_f16(
+     int i02 = get_group_id(1);
+     int i01 = get_group_id(0);
+ 
+-    for (int i00 = get_local_id(0); i00 < ne00; i00 += get_local_size(0)) {
+-        const ulong n  = (((ulong)i03 * ne02 + i02) * ne01 + i01) * ne00 + i00;
+-        const ulong i0 = n % ne0;
+-        const ulong i1 = n / ne0 % ne1;
+-        const ulong i2 = n / ne0 / ne1 % ne2;
+-        const ulong i3 = n / ne0 / ne1 / ne2;
+-
+-        global const half * src = (global half *)((global char *) src0 + i03*nb03 + i02*nb02 + i01*nb01 + i00*nb00);
+-        global half * out = (global half *)((global char *) dst + i0*nb0 + i1*nb1 + i2*nb2 + i3*nb3);
+-        out[0] = src[0];
+-    }
++    CPY_ROW(half, half, CPY_AS_IS, (i03*ne02 + i02)*ne01 + i01, get_local_id(0), get_local_size(0));
+ }
+ 
+ kernel void kernel_cpy_f16_f32(
+@@ -76,17 +131,7 @@ kernel void kernel_cpy_f16_f32(
+     int i02 = get_group_id(1);
+     int i01 = get_group_id(0);
+ 
+-    for (int i00 = get_local_id(0); i00 < ne00; i00 += get_local_size(0)) {
+-        const ulong n  = (((ulong)i03 * ne02 + i02) * ne01 + i01) * ne00 + i00;
+-        const ulong i0 = n % ne0;
+-        const ulong i1 = n / ne0 % ne1;
+-        const ulong i2 = n / ne0 / ne1 % ne2;
+-        const ulong i3 = n / ne0 / ne1 / ne2;
+-
+-        global const half * src = (global half *)((global char *) src0 + i03*nb03 + i02*nb02 + i01*nb01 + i00*nb00);
+-        global float * out = (global float *)((global char *) dst + i0*nb0 + i1*nb1 + i2*nb2 + i3*nb3);
+-        out[0] = src[0];
+-    }
++    CPY_ROW(half, float, CPY_AS_IS, (i03*ne02 + i02)*ne01 + i01, get_local_id(0), get_local_size(0));
+ }
+ 
+ kernel void kernel_cpy_f32_f16(
+@@ -118,17 +163,7 @@ kernel void kernel_cpy_f32_f16(
+     int i02 = get_group_id(1);
+     int i01 = get_group_id(0);
+ 
+-    for (int i00 = get_local_id(0); i00 < ne00; i00 += get_local_size(0)) {
+-        const ulong n  = (((ulong)i03 * ne02 + i02) * ne01 + i01) * ne00 + i00;
+-        const ulong i0 = n % ne0;
+-        const ulong i1 = n / ne0 % ne1;
+-        const ulong i2 = n / ne0 / ne1 % ne2;
+-        const ulong i3 = n / ne0 / ne1 / ne2;
+-
+-        global const float * src = (global float *)((global char *) src0 + i03*nb03 + i02*nb02 + i01*nb01 + i00*nb00);
+-        global half * out = (global half *)((global char *) dst + i0*nb0 + i1*nb1 + i2*nb2 + i3*nb3);
+-        out[0] = src[0];
+-    }
++    CPY_ROW(float, half, CPY_AS_IS, (i03*ne02 + i02)*ne01 + i01, get_local_id(0), get_local_size(0));
+ }
+ 
+ kernel void kernel_cpy_f32_f32(
+@@ -160,17 +195,7 @@ kernel void kernel_cpy_f32_f32(
+     int i02 = get_group_id(1);
+     int i01 = get_group_id(0);
+ 
+-    for (int i00 = get_local_id(0); i00 < ne00; i00 += get_local_size(0)) {
+-        const ulong n  = (((ulong)i03 * ne02 + i02) * ne01 + i01) * ne00 + i00;
+-        const ulong i0 = n % ne0;
+-        const ulong i1 = n / ne0 % ne1;
+-        const ulong i2 = n / ne0 / ne1 % ne2;
+-        const ulong i3 = n / ne0 / ne1 / ne2;
+-
+-        global const float * src = (global float *)((global char *) src0 + i03*nb03 + i02*nb02 + i01*nb01 + i00*nb00);
+-        global float * out = (global float *)((global char *) dst + i0*nb0 + i1*nb1 + i2*nb2 + i3*nb3);
+-        out[0] = src[0];
+-    }
++    CPY_ROW(float, float, CPY_AS_IS, (i03*ne02 + i02)*ne01 + i01, get_local_id(0), get_local_size(0));
+ }
+ 
+ #ifndef GGML_CL_NO_CPY_PACK
+@@ -216,17 +241,7 @@ kernel void kernel_cpy_f32_f32_pack(
+     int i02 = t % ne02;
+     int i03 = t / ne02;
+ 
+-    for (int i00 = lane; i00 < ne00; i00 += tpr) {
+-        const ulong n  = (ulong)row * ne00 + i00;
+-        const ulong i0 = n % ne0;
+-        const ulong i1 = n / ne0 % ne1;
+-        const ulong i2 = n / ne0 / ne1 % ne2;
+-        const ulong i3 = n / ne0 / ne1 / ne2;
+-
+-        global const float * src = (global float *)((global char *) src0 + i03*nb03 + i02*nb02 + i01*nb01 + i00*nb00);
+-        global float * out = (global float *)((global char *) dst + i0*nb0 + i1*nb1 + i2*nb2 + i3*nb3);
+-        out[0] = src[0];
+-    }
++    CPY_ROW(float, float, CPY_AS_IS, row, lane, tpr);
+ }
+ #endif // GGML_CL_NO_CPY_PACK
+ 
+@@ -344,17 +359,7 @@ kernel void kernel_cpy_i32_i32(
+     int i02 = get_group_id(1);
+     int i01 = get_group_id(0);
+ 
+-    for (int i00 = get_local_id(0); i00 < ne00; i00 += get_local_size(0)) {
+-        const ulong n  = (((ulong)i03 * ne02 + i02) * ne01 + i01) * ne00 + i00;
+-        const ulong i0 = n % ne0;
+-        const ulong i1 = n / ne0 % ne1;
+-        const ulong i2 = n / ne0 / ne1 % ne2;
+-        const ulong i3 = n / ne0 / ne1 / ne2;
+-
+-        global const int * src = (global int *)((global char *) src0 + i03*nb03 + i02*nb02 + i01*nb01 + i00*nb00);
+-        global int * out = (global int *)((global char *) dst + i0*nb0 + i1*nb1 + i2*nb2 + i3*nb3);
+-        out[0] = src[0];
+-    }
++    CPY_ROW(int, int, CPY_AS_IS, (i03*ne02 + i02)*ne01 + i01, get_local_id(0), get_local_size(0));
+ }
+ 
+ // Contiguous f32 copy, one work item per float4 over the whole tensor. The kernels above map
+@@ -447,21 +452,11 @@ kernel void kernel_cpy_i32_f32(
+     src0 = (global int *) ((global char *) src0 + offset0);
+     dst  = (global float *) ((global char *) dst  + offsetd);
+ 
+-    const ulong i01 = get_group_id(0);
+-    const ulong i02 = get_group_id(1);
+-    const ulong i03 = get_group_id(2);
++    const int i01 = get_group_id(0);
++    const int i02 = get_group_id(1);
++    const int i03 = get_group_id(2);
+ 
+-    for (ulong i00 = get_local_id(0); i00 < ne00; i00 += get_local_size(0)) {
+-        const ulong n  = ((i03 * ne02 + i02) * ne01 + i01) * ne00 + i00;
+-        const ulong i0 = n % ne0;
+-        const ulong i1 = n / ne0 % ne1;
+-        const ulong i2 = n / ne0 / ne1 % ne2;
+-        const ulong i3 = n / ne0 / ne1 / ne2;
+-
+-        global const int * src = (global const int *) ((global char *) src0 + i00*nb00 + i01*nb01 + i02*nb02 + i03*nb03);
+-        global float * out = (global float *) ((global char *) dst + i0*nb0 + i1*nb1 + i2*nb2 + i3*nb3);
+-        out[0] = convert_float(src[0]);
+-    }
++    CPY_ROW(int, float, convert_float, (i03*ne02 + i02)*ne01 + i01, get_local_id(0), get_local_size(0));
+ }
+ 
+ 
+@@ -490,19 +485,9 @@ kernel void kernel_cpy_f32_i32(
+     src0 = (global float *) ((global char *) src0 + offset0);
+     dst  = (global int *) ((global char *) dst  + offsetd);
+ 
+-    const ulong i01 = get_group_id(0);
+-    const ulong i02 = get_group_id(1);
+-    const ulong i03 = get_group_id(2);
++    const int i01 = get_group_id(0);
++    const int i02 = get_group_id(1);
++    const int i03 = get_group_id(2);
+ 
+-    for (ulong i00 = get_local_id(0); i00 < ne00; i00 += get_local_size(0)) {
+-        const ulong n  = ((i03 * ne02 + i02) * ne01 + i01) * ne00 + i00;
+-        const ulong i0 = n % ne0;
+-        const ulong i1 = n / ne0 % ne1;
+-        const ulong i2 = n / ne0 / ne1 % ne2;
+-        const ulong i3 = n / ne0 / ne1 / ne2;
+-
+-        global const float * src = (global const float *) ((global char *) src0 + i00*nb00 + i01*nb01 + i02*nb02 + i03*nb03);
+-        global int * out = (global int *) ((global char *) dst + i0*nb0 + i1*nb1 + i2*nb2 + i3*nb3);
+-        out[0] = convert_int_rtz(src[0]);
+-    }
++    CPY_ROW(float, int, convert_int_rtz, (i03*ne02 + i02)*ne01 + i01, get_local_id(0), get_local_size(0));
+ }
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 69d48b7..155339c 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -251,6 +251,17 @@ if (GGML_OPENCL AND NOT GGML_BACKEND_DL)
+     add_test(NAME test-opencl-workgroups-adreno COMMAND $<TARGET_FILE:test-opencl-workgroups-adreno>)
+ endif()
+ 
++# 0370: the OpenCL copy kernels' destination addressing - cpy.cl compiled as C++ and replayed over
++# the dispatch's grid for contiguous, strided, stack-write, permuted and reshaping destinations
++# (device-free; the kernel source is the test's input)
++if (GGML_OPENCL AND NOT GGML_BACKEND_DL)
++    add_executable(test-opencl-cpy-strides test-opencl-cpy-strides.cpp)
++    target_compile_definitions(test-opencl-cpy-strides PRIVATE
++        GGML_OPENCL_CPY_CL_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/kernels/cpy.cl")
++    add_test(NAME test-opencl-cpy-strides COMMAND $<TARGET_FILE:test-opencl-cpy-strides>)
++    set_tests_properties(test-opencl-cpy-strides PROPERTIES LABELS unit)
++endif()
++
+ # the dense SCALE launch's rounded tail: the element-count bound of the
+ # kernels and the dispatch that hands it over (device-free replay with a
+ # bounded dst and a sentinel)
+diff --git a/tests/test-opencl-cpy-strides.cpp b/tests/test-opencl-cpy-strides.cpp
+new file mode 100644
+index 0000000..9c4d510
+--- /dev/null
++++ b/tests/test-opencl-cpy-strides.cpp
+@@ -0,0 +1,245 @@
++// Device-free replay of the OpenCL copy kernels' index math (0370).
++//
++// Upstream #32251 made the row-mapped copy kernels (kernels/cpy.cl) honour the destination's
++// strides by unflattening each element's linear index over the destination's dims; 0370 keeps
++// that addressing and moves the divisions out of the element loop. This test compiles cpy.cl
++// itself as C++ - the same expressions, host-compiled, through a few shims for the OpenCL C
++// built-ins - and runs each kernel over the grid its dispatch launches (ggml_cl_cpy: one
++// work-group a source row, MIN(64, ne00) work-items; the pack kernel's rows-per-work-group grid),
++// serially, one work-item after another. Every destination byte is then checked against the
++// reference formula (ggml's copy: the n-th source element in source order lands on the n-th
++// destination element in destination order, at sum(i_k * nb_k)), element by element, and every
++// byte the reference does not address must still hold the sentinel.
++//
++// Layouts: contiguous; a strided destination view (padded rows); the stack write, a [n,1,4]
++// view into [n,n_slot,4] at a slot; permuted destinations (nb0 above the element size); copies
++// that reshape dim 0 (ne00 != ne0, both directions, non-dividing); a transposed source; and
++// short rows for the pack kernel. Local sizes: the dispatch's, 256 and an odd 3, so the
++// reshape path's mixed-radix step runs with steps above, below and across ne0.
++//
++// No GPU, no OpenCL runtime. GGML_OPENCL_CPY_CL_PATH names the kernel source.
++
++#include <algorithm>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <string>
++#include <vector>
++
++// ---- the OpenCL C shims (after every system header) ----
++namespace cl_shim {
++struct item { size_t group[3], local[3], lsize[3]; };
++static item W;
++}
++typedef unsigned int  uint;
++typedef unsigned long ulong;
++typedef _Float16      half;
++struct float4 { float x, y, z, w; };
++static inline size_t get_group_id(int d)   { return cl_shim::W.group[d]; }
++static inline size_t get_local_id(int d)   { return cl_shim::W.local[d]; }
++static inline size_t get_local_size(int d) { return cl_shim::W.lsize[d]; }
++static inline size_t get_global_id(int d)  { return cl_shim::W.group[d] * cl_shim::W.lsize[d] + cl_shim::W.local[d]; }
++static inline int    min(int a, int b)     { return a < b ? a : b; }
++static inline float  convert_float(int v)  { return (float) v; }
++static inline int    convert_int_rtz(float v) { return (int) v; }   // C++'s cast truncates: rtz
++static inline float4 vload4(size_t i, const float * p) { return { p[4*i], p[4*i+1], p[4*i+2], p[4*i+3] }; }
++static inline void   vstore4(float4 v, size_t i, float * p) { p[4*i] = v.x; p[4*i+1] = v.y; p[4*i+2] = v.z; p[4*i+3] = v.w; }
++static inline void   barrier(int) {}
++#define CLK_LOCAL_MEM_FENCE 0
++#define kernel static
++#define global
++#define local static
++#define reqd_work_group_size(a, b, c) unused
++
++#pragma GCC diagnostic push
++#pragma GCC diagnostic ignored "-Wunknown-pragmas"
++#pragma GCC diagnostic ignored "-Wsign-compare"
++#pragma GCC diagnostic ignored "-Wunused-variable"
++#pragma GCC diagnostic ignored "-Wunused-function"
++#pragma GCC diagnostic ignored "-Wnarrowing"
++#ifndef GGML_OPENCL_CPY_CL_PATH
++#define GGML_OPENCL_CPY_CL_PATH "../ggml/src/ggml-opencl/kernels/cpy.cl"
++#endif
++#include GGML_OPENCL_CPY_CL_PATH
++#pragma GCC diagnostic pop
++
++#undef kernel
++#undef global
++#undef local
++
++static int g_ok = 0, g_bad = 0;
++#define CHECK(cond, ...) do { if (cond) { ++g_ok; } else { std::printf("FAIL: "); std::printf(__VA_ARGS__); std::printf("\n"); ++g_bad; } } while (0)
++
++enum ty { F32, F16, I32 };
++static size_t tsize(ty t) { return t == F16 ? 2 : 4; }
++static const char * tname(ty t) { return t == F32 ? "f32" : t == F16 ? "f16" : "i32"; }
++
++// a value from an integer, stored as the type; f16 keeps integers exact below 2048
++static void put(ty t, unsigned char * p, int64_t v) {
++    if (t == F32) { float f = (float) v; std::memcpy(p, &f, 4); }
++    else if (t == I32) { int32_t i = (int32_t) v; std::memcpy(p, &i, 4); }
++    else { half h = (half) (float) (v % 2048); std::memcpy(p, &h, 2); }
++}
++// what the kernel's conversion makes of a source value in the destination type, as bytes
++static void convert(ty ts, ty td, const unsigned char * s, unsigned char * d) {
++    float f = 0; int32_t i = 0; bool is_int = false;
++    if (ts == F32) std::memcpy(&f, s, 4);
++    else if (ts == F16) { half h; std::memcpy(&h, s, 2); f = (float) h; }
++    else { std::memcpy(&i, s, 4); is_int = true; }
++    if (td == F32) { float o = is_int ? (float) i : f; std::memcpy(d, &o, 4); }
++    else if (td == F16) { half o = (half) (is_int ? (float) i : f); std::memcpy(d, &o, 2); }
++    else { int32_t o = is_int ? i : (int32_t) f; std::memcpy(d, &o, 4); }
++}
++
++struct layout {
++    int64_t ne[4];
++    uint64_t nb[4];     // bytes
++    uint64_t offs;      // view offset into the buffer
++    uint64_t bytes;     // the buffer's size
++};
++
++// a contiguous layout, optionally padded per dim (extra elements after each dim's extent)
++static layout contig(ty t, int64_t a, int64_t b, int64_t c, int64_t d, int pad1 = 0, int pad2 = 0, int pad3 = 0, uint64_t offs = 0) {
++    layout L{};
++    L.ne[0] = a; L.ne[1] = b; L.ne[2] = c; L.ne[3] = d;
++    L.nb[0] = tsize(t);
++    L.nb[1] = L.nb[0] * (a + pad1);
++    L.nb[2] = L.nb[1] * (b + pad2);
++    L.nb[3] = L.nb[2] * (c + pad3);
++    L.offs  = offs;
++    L.bytes = offs + L.nb[3] * d + 64;
++    return L;
++}
++// a permuted view of a contiguous [p0,p1,p2,p3] tensor: dim k of the view is dim perm[k] of the base
++static layout permuted(ty t, const int64_t base_ne[4], const int perm[4]) {
++    uint64_t bnb[4]; bnb[0] = tsize(t);
++    for (int k = 1; k < 4; ++k) bnb[k] = bnb[k-1] * base_ne[k-1];
++    layout L{};
++    for (int k = 0; k < 4; ++k) { L.ne[k] = base_ne[perm[k]]; L.nb[k] = bnb[perm[k]]; }
++    L.offs = 0; L.bytes = bnb[3] * base_ne[3] + 64;
++    return L;
++}
++
++static int64_t nelem(const layout & L) { return L.ne[0] * L.ne[1] * L.ne[2] * L.ne[3]; }
++static uint64_t off_of(const layout & L, int64_t n) {   // the n-th element in the layout's order
++    const int64_t i0 = n % L.ne[0], i1 = n / L.ne[0] % L.ne[1], i2 = n / L.ne[0] / L.ne[1] % L.ne[2], i3 = n / L.ne[0] / L.ne[1] / L.ne[2];
++    return L.offs + i0 * L.nb[0] + i1 * L.nb[1] + i2 * L.nb[2] + i3 * L.nb[3];
++}
++
++typedef void (*row_kernel)(void *, ulong, void *, ulong, int, int, int, int, ulong, ulong, ulong, ulong,
++                           int, int, int, int, ulong, ulong, ulong, ulong);
++
++static row_kernel pick(ty ts, ty td) {
++    if (ts == F32 && td == F32) return (row_kernel) kernel_cpy_f32_f32;
++    if (ts == F32 && td == F16) return (row_kernel) kernel_cpy_f32_f16;
++    if (ts == F16 && td == F16) return (row_kernel) kernel_cpy_f16_f16;
++    if (ts == F16 && td == F32) return (row_kernel) kernel_cpy_f16_f32;
++    if (ts == I32 && td == I32) return (row_kernel) kernel_cpy_i32_i32;
++    if (ts == I32 && td == F32) return (row_kernel) kernel_cpy_i32_f32;
++    if (ts == F32 && td == I32) return (row_kernel) kernel_cpy_f32_i32;
++    return nullptr;
++}
++
++// run one copy and check every destination byte; pack = the pack kernel's grid, else the row grid
++// with local size nth (0 = the dispatch's MIN(64, ne00))
++static void run_case(const char * name, ty ts, ty td, const layout & S, const layout & D, bool pack, int nth) {
++    if (nelem(S) != nelem(D)) { CHECK(false, "%s: element counts differ", name); return; }
++    std::vector<unsigned char> src(S.bytes, 0x5A), dst(D.bytes, 0xA5), want(D.bytes, 0xA5);
++    std::vector<unsigned char> addressed(D.bytes, 0);
++    const int64_t N = nelem(S);
++    for (int64_t n = 0; n < N; ++n) put(ts, &src[off_of(S, n)], n + 1);
++    for (int64_t n = 0; n < N; ++n) {
++        const uint64_t so = off_of(S, n), dof = off_of(D, n);
++        convert(ts, td, &src[so], &want[dof]);
++        for (size_t b = 0; b < tsize(td); ++b) addressed[dof + b] = 1;
++    }
++    const int ne00 = (int) S.ne[0], ne01 = (int) S.ne[1], ne02 = (int) S.ne[2], ne03 = (int) S.ne[3];
++    const int ne0 = (int) D.ne[0], ne1 = (int) D.ne[1], ne2 = (int) D.ne[2], ne3 = (int) D.ne[3];
++    if (pack) {
++        // ggml_cl_cpy's pack grid: base = MIN(64, maxwg), tpr = MIN(ne00, base), rpw = base/tpr
++        const int base = 64, tpr = std::min(ne00, base), rpw = std::max(1, base / tpr), lsz = tpr * rpw;
++        const int nrows = ne01 * ne02 * ne03, nwg = (nrows + rpw - 1) / rpw;
++        for (int g = 0; g < nwg; ++g) for (int l = 0; l < lsz; ++l) {
++            cl_shim::W = { { (size_t) g, 0, 0 }, { (size_t) l, 0, 0 }, { (size_t) lsz, 1, 1 } };
++            kernel_cpy_f32_f32_pack((float *) src.data(), S.offs, (float *) dst.data(), D.offs,
++                ne00, ne01, ne02, ne03, S.nb[0], S.nb[1], S.nb[2], S.nb[3], ne0, ne1, ne2, ne3, D.nb[0], D.nb[1], D.nb[2], D.nb[3]);
++        }
++    } else {
++        row_kernel k = pick(ts, td);
++        const int lsz = nth > 0 ? std::min(nth, ne00) : std::min(64, ne00);
++        for (int g2 = 0; g2 < ne03; ++g2) for (int g1 = 0; g1 < ne02; ++g1) for (int g0 = 0; g0 < ne01; ++g0)
++            for (int l = 0; l < lsz; ++l) {
++                cl_shim::W = { { (size_t) g0, (size_t) g1, (size_t) g2 }, { (size_t) l, 0, 0 }, { (size_t) lsz, 1, 1 } };
++                k(src.data(), S.offs, dst.data(), D.offs, ne00, ne01, ne02, ne03, S.nb[0], S.nb[1], S.nb[2], S.nb[3],
++                  ne0, ne1, ne2, ne3, D.nb[0], D.nb[1], D.nb[2], D.nb[3]);
++            }
++    }
++    int64_t wrong = 0, stray = 0; int64_t first = -1;
++    for (uint64_t b = 0; b < D.bytes; ++b) {
++        if (dst[b] == want[b]) continue;
++        if (addressed[b]) ++wrong; else ++stray;
++        if (first < 0) first = (int64_t) b;
++    }
++    CHECK(wrong == 0 && stray == 0, "%s (%s->%s, %s, lsz %d): %lld wrong byte(s) at addressed elements, %lld stray byte(s) written, first at %lld",
++          name, tname(ts), tname(td), pack ? "pack" : "row", pack ? 64 : nth, (long long) wrong, (long long) stray, (long long) first);
++}
++
++int main() {
++    const ty pairs[][2] = { {F32,F32}, {F32,F16}, {F16,F16}, {F16,F32}, {I32,I32}, {I32,F32}, {F32,I32} };
++    const int nths[] = { 0, 256, 3 };
++    for (auto & p : pairs) {
++        const ty ts = p[0], td = p[1];
++        struct cs { std::string name; layout S, D; };
++        std::vector<cs> cases;
++        // contiguous, the same shape
++        cases.push_back({ "contiguous [7,5,3,2]", contig(ts, 7, 5, 3, 2), contig(td, 7, 5, 3, 2) });
++        // a strided destination view: padded rows and planes, a view offset
++        cases.push_back({ "strided dst [9,4,3,2] pads 3/2/1", contig(ts, 9, 4, 3, 2), contig(td, 9, 4, 3, 2, 3, 2, 1, 5 * tsize(td)) });
++        // the stack write: [n,1,4] into [n,n_slot,4] at slot 2 of 5 (n = 2048, the residual width)
++        {
++            layout D = contig(td, 2048, 1, 4, 1);
++            D.nb[1] = 2048 * tsize(td); D.nb[2] = D.nb[1] * 5; D.nb[3] = D.nb[2] * 4;
++            D.offs = 2 * D.nb[1]; D.bytes = D.nb[3] + 64;
++            cases.push_back({ "stack write [2048,1,4] into [2048,5,4] slot 2", contig(ts, 2048, 1, 4, 1), D });
++        }
++        // permuted destinations: dim 0 strided (nb0 above the element size)
++        {
++            const int64_t b[4] = { 6, 5, 4, 3 };
++            const int pa[4] = { 1, 0, 2, 3 }, pb[4] = { 2, 0, 3, 1 }, pc[4] = { 3, 2, 1, 0 };
++            layout A = permuted(td, b, pa), B = permuted(td, b, pb), C = permuted(td, b, pc);
++            cases.push_back({ "permuted dst (1,0,2,3)", contig(ts, A.ne[0], A.ne[1], A.ne[2], A.ne[3]), A });
++            cases.push_back({ "permuted dst (2,0,3,1)", contig(ts, B.ne[0], B.ne[1], B.ne[2], B.ne[3]), B });
++            cases.push_back({ "permuted dst (3,2,1,0)", contig(ts, C.ne[0], C.ne[1], C.ne[2], C.ne[3]), C });
++        }
++        // a transposed source into a contiguous destination
++        {
++            const int64_t b[4] = { 7, 9, 2, 1 };
++            const int pt[4] = { 1, 0, 2, 3 };
++            layout S = permuted(ts, b, pt);
++            cases.push_back({ "transposed src", S, contig(td, S.ne[0], S.ne[1], S.ne[2], S.ne[3]) });
++        }
++        // reshaping dim 0: ne00 != ne0, contiguous and strided destinations
++        cases.push_back({ "reshape [12,5,2,1] -> [6,10,2,1]",   contig(ts, 12, 5, 2, 1), contig(td, 6, 10, 2, 1) });
++        cases.push_back({ "reshape [6,10,2,1] -> [12,5,2,1]",   contig(ts, 6, 10, 2, 1), contig(td, 12, 5, 2, 1) });
++        cases.push_back({ "reshape [7,6,5,1] -> [5,7,3,2] padded", contig(ts, 7, 6, 5, 1), contig(td, 5, 7, 3, 2, 2, 1, 1, 3 * tsize(td)) });
++        cases.push_back({ "reshape [300,4,1,1] -> [1,1200,1,1]", contig(ts, 300, 4, 1, 1), contig(td, 1, 1200, 1, 1) });
++        cases.push_back({ "reshape [3,100,1,1] -> [100,3,1,1] padded", contig(ts, 3, 100, 1, 1), contig(td, 100, 3, 1, 1, 7) });
++        cases.push_back({ "reshape [1000,2,1,1] -> [5,4,10,10] padded", contig(ts, 1000, 2, 1, 1), contig(td, 5, 4, 10, 10, 1, 1, 1) });
++        {
++            const int64_t b[4] = { 4, 5, 6, 1 };
++            const int pp[4] = { 2, 1, 0, 3 };
++            layout D = permuted(td, b, pp);   // [6,5,4,1], dim 0 strided
++            cases.push_back({ "reshape [10,12,1,1] -> permuted [6,5,4,1]", contig(ts, 10, 12, 1, 1), D });
++        }
++        // ne0 = 1 destinations and short rows (the pack kernel's)
++        cases.push_back({ "ne0=1 dst [1,24,3,1]", contig(ts, 1, 24, 3, 1), contig(td, 1, 24, 3, 1, 2) });
++        cases.push_back({ "short rows [5,13,3,2] strided", contig(ts, 5, 13, 3, 2), contig(td, 5, 13, 3, 2, 4, 1, 2) });
++
++        for (const cs & c : cases) {
++            for (int nth : nths) run_case(c.name.c_str(), ts, td, c.S, c.D, false, nth);
++            if (ts == F32 && td == F32) run_case(c.name.c_str(), ts, td, c.S, c.D, true, 0);
++        }
++    }
++    std::printf("test-opencl-cpy-strides: %d ok, %d failed\n", g_ok, g_bad);
++    return g_bad == 0 ? 0 : 1;
++}
