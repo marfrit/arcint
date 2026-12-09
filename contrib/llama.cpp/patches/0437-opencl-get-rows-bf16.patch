@@ -1,0 +1,468 @@
+0437: GET_ROWS for a bf16 table
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl-get-rows-route.h b/ggml/src/ggml-opencl/ggml-opencl-get-rows-route.h
+new file mode 100644
+index 000000000..ce8b6ca73
+--- /dev/null
++++ b/ggml/src/ggml-opencl/ggml-opencl-get-rows-route.h
+@@ -0,0 +1,72 @@
++// ggml-opencl-get-rows-route.h - the GET_ROWS type answer as one pure function (no cl_ call, no
++// backend state), so a CPU test can feed it a graph node's real types and strides.
++//
++// ggml_get_rows builds an F32 destination over an I32 id tensor (an I32 table keeps I32), so the
++// answer is the table's type plus, for the low-bit layouts, the shape and this build's kernels:
++//   i32:        an I32 table needs an I32 destination as well;
++//   f32, f16:   always;
++//   bf16:       the f16 kernel reads it - this backend converts a bf16 tensor once on upload and
++//               holds it as f16 in the device buffer (ggml_type_size(BF16) is the f16 width) - so an
++//               F32 destination and dim 0 one element wide is all the kernel needs;
++//   q8_0:       the get_rows kernels, which load at the first buffer allocation;
++//   q3_k, q2_k: those kernels, a table in planes, no view, a contiguous table, F32 destination;
++//   q4_0:       not in a SOA_Q build, which flattens the blocks;
++// anything else stays on the CPU (supports_op logs its downgrade line).
++// The caller fills the facts only it can know: contiguity, the planar layout and the kernels the
++// program built.
++#ifndef GGML_OPENCL_GET_ROWS_ROUTE_H
++#define GGML_OPENCL_GET_ROWS_ROUTE_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++#include "ggml.h"
++
++enum ggml_cl_get_rows_kind {
++    GGML_CL_GET_ROWS_NO = 0,
++    GGML_CL_GET_ROWS_YES,
++};
++
++struct ggml_cl_get_rows_args {
++    enum ggml_type t_src0, t_ids, t_dst;       // the table, the ids, the node's own type
++    const int64_t * ne0;                       // the table's four dimensions
++    const size_t  * nb0;                       // the table's four byte strides
++    size_t type_size0;                         // ggml_type_size(t_src0): one element of dim 0
++    int contig0;                               // ggml_is_contiguous(table)
++    int no_view0;                              // table->view_src == NULL
++    size_t view_offs0;                         // table->view_offs
++    int planar0;                               // ggml_cl_lb_planar(table): a low-bit table in planes
++    int soa_q;                                 // GGML_OPENCL_SOA_Q is compiled in
++    int has_q8_0, has_q3_k, has_q2_k;          // the get_rows kernels the program built
++};
++
++static inline enum ggml_cl_get_rows_kind ggml_cl_get_rows_route(const struct ggml_cl_get_rows_args * a) {
++    switch (a->t_src0) {
++        case GGML_TYPE_I32:
++            return a->t_dst == GGML_TYPE_I32 ? GGML_CL_GET_ROWS_YES : GGML_CL_GET_ROWS_NO;
++        case GGML_TYPE_F32:
++        case GGML_TYPE_F16:
++            return GGML_CL_GET_ROWS_YES;
++        case GGML_TYPE_BF16:
++            // the device holds a bf16 tensor as f16 (the upload converts it), so the f16 kernel reads
++            // it: an F32 destination, I32 ids and dim 0 one element wide are all it takes
++            return (a->t_ids == GGML_TYPE_I32 && a->t_dst == GGML_TYPE_F32 &&
++                    (a->ne0[0] == 1 || a->nb0[0] == a->type_size0))
++                       ? GGML_CL_GET_ROWS_YES
++                       : GGML_CL_GET_ROWS_NO;
++        case GGML_TYPE_Q8_0:
++            return a->has_q8_0 ? GGML_CL_GET_ROWS_YES : GGML_CL_GET_ROWS_NO;
++        case GGML_TYPE_Q3_K:
++        case GGML_TYPE_Q2_K:
++            return ((a->t_src0 == GGML_TYPE_Q3_K ? a->has_q3_k : a->has_q2_k) && a->planar0 && a->no_view0 &&
++                    a->view_offs0 == 0 && a->contig0 && a->t_ids == GGML_TYPE_I32 && a->t_dst == GGML_TYPE_F32)
++                       ? GGML_CL_GET_ROWS_YES
++                       : GGML_CL_GET_ROWS_NO;
++        case GGML_TYPE_Q4_0:
++            return a->soa_q ? GGML_CL_GET_ROWS_NO : GGML_CL_GET_ROWS_YES;
++        default:
++            return GGML_CL_GET_ROWS_NO;
++    }
++}
++
++#endif // GGML_OPENCL_GET_ROWS_ROUTE_H
+\ No newline at end of file
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 0a62b2cca..87290915d 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -28,6 +28,7 @@
+ #include "ggml-opencl-card-query.h"   // the kernel's device-wide VRAM figure, pure and injectable (CPU-testable)
+ #include "ggml-opencl-mem-report.h"   // the device's memory report from the card's own figure, pure (CPU-testable)
+ #include "ggml-opencl-mul-mat-id.h"   // the MUL_MAT_ID arm choice, pure (CPU-testable)
++#include "ggml-opencl-get-rows-route.h"   // the GET_ROWS type answer, pure (CPU-testable)
+ #include <cstdarg>
+ #include <cstdio>
+ #include "ggml-backend-impl.h"
+@@ -18668,45 +18669,46 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+     switch (op->op) {
+         case GGML_OP_NONE:
+             return true;
+-        case GGML_OP_GET_ROWS:
+-            switch (op->src[0]->type) {
+-                case GGML_TYPE_I32:
+-                    return op->type == GGML_TYPE_I32;
+-                case GGML_TYPE_F32:
+-                case GGML_TYPE_F16:
+-                    return true;
+-                case GGML_TYPE_Q8_0:
+-                    // both layouts (patch 0036): a quantized KV / QSA indexer cache in
+-                    // plain blocks, a weight flattened by set_tensor. The kernels load at the
+-                    // first buffer allocation: build them first, or a support query that comes
+-                    // before any allocation (test-backend-ops) answers no
+-                    load_cl_kernels(backend_ctx);
+-                    return backend_ctx->kernel_get_rows_q8_0 != nullptr;
+-                case GGML_TYPE_Q3_K:
+-                case GGML_TYPE_Q2_K: {
+-                    // 0116 / 0117: a Q3_K or Q2_K tensor in planes (an even block count a slice), not a view of one
+-                    load_cl_kernels(backend_ctx);
+-                    const bool built = (op->src[0]->type == GGML_TYPE_Q3_K ? backend_ctx->kernel_get_rows_q3_K
+-                                                                           : backend_ctx->kernel_get_rows_q2_K) != nullptr;
+-                    const bool ok = built && ggml_cl_lb_planar(op->src[0]) && op->src[0]->view_src == nullptr &&
+-                                    op->src[0]->view_offs == 0 && ggml_is_contiguous(op->src[0]) &&
+-                                    op->src[1]->type == GGML_TYPE_I32 && op->type == GGML_TYPE_F32;
+-                    if (!ok) {
+-                        ggml_cl_downgrade("op=GET_ROWS type=%s k=%d path=cpu reason=%s", ggml_type_name(op->src[0]->type),
+-                                          (int) op->src[0]->ne[0], built ? "shape" : "kernels-missing");
+-                    }
+-                    return ok;
+-                }
+-                case GGML_TYPE_Q4_0:
++        case GGML_OP_GET_ROWS: {
++            // the type answer is one pure function (ggml-opencl-get-rows-route.h), which a device-free
++            // test can pin; the kernels it waits on belong to this device, so loading them stays here
++            struct ggml_cl_get_rows_args a;
++            a.t_src0     = op->src[0]->type;
++            a.t_ids      = op->src[1]->type;
++            a.t_dst      = op->type;
++            a.ne0        = op->src[0]->ne;
++            a.nb0        = op->src[0]->nb;
++            a.type_size0 = ggml_type_size(op->src[0]->type);
++            a.contig0    = ggml_is_contiguous(op->src[0]) ? 1 : 0;
++            a.no_view0   = op->src[0]->view_src == nullptr ? 1 : 0;
++            a.view_offs0 = op->src[0]->view_offs;
++            a.planar0    = ggml_cl_lb_planar(op->src[0]) ? 1 : 0;
+ #ifdef GGML_OPENCL_SOA_Q
+-                    // We do not support flattened Q4_0 (and possibly other Q's)
+-                    return false;
+-#else // GGML_OPENCL_SOA_Q
+-                    return true;
+-#endif // GGML_OPENCL_SOA_Q
+-                default:
+-                    return false;
++            a.soa_q = 1;
++#else
++            a.soa_q = 0;
++#endif
++            if (op->src[0]->type == GGML_TYPE_Q8_0 || op->src[0]->type == GGML_TYPE_Q3_K ||
++                op->src[0]->type == GGML_TYPE_Q2_K) {
++                // the get_rows kernels load at the first buffer allocation: build them first, or a
++                // support query that comes before any allocation (test-backend-ops) answers no
++                load_cl_kernels(backend_ctx);
+             }
++            a.has_q8_0 = backend_ctx->kernel_get_rows_q8_0 != nullptr ? 1 : 0;
++            a.has_q3_k = backend_ctx->kernel_get_rows_q3_K != nullptr ? 1 : 0;
++            a.has_q2_k = backend_ctx->kernel_get_rows_q2_K != nullptr ? 1 : 0;
++
++            if (ggml_cl_get_rows_route(&a) == GGML_CL_GET_ROWS_YES) {
++                return true;
++            }
++            if (op->src[0]->type == GGML_TYPE_Q3_K || op->src[0]->type == GGML_TYPE_Q2_K) {
++                // 0116 / 0117: a Q3_K or Q2_K tensor in planes (an even block count a slice), not a view of one
++                const bool built = (op->src[0]->type == GGML_TYPE_Q3_K ? a.has_q3_k : a.has_q2_k) != 0;
++                ggml_cl_downgrade("op=GET_ROWS type=%s k=%d path=cpu reason=%s", ggml_type_name(op->src[0]->type),
++                                  (int) op->src[0]->ne[0], built ? "shape" : "kernels-missing");
++            }
++            return false;
++        }
+         case GGML_OP_SET_ROWS:
+             {
+                 // TODO: add support
+@@ -27179,6 +27181,7 @@ static void ggml_cl_get_rows(ggml_backend_t backend, const ggml_tensor * src0, c
+             kernel = backend_ctx->kernel_get_rows_i32;
+             break;
+         case GGML_TYPE_F16:
++        case GGML_TYPE_BF16:   // the device holds a bf16 tensor as f16 (the upload converts it)
+             kernel = backend_ctx->kernel_get_rows_f16;
+             break;
+         case GGML_TYPE_Q4_0:
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 6dd770e3e..e037b584f 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -331,6 +331,20 @@ if (GGML_OPENCL AND NOT GGML_BACKEND_DL)
+     set_tests_properties(test-opencl-cpy-ocloc PROPERTIES SKIP_RETURN_CODE 77)
+ endif()
+ 
++# the GET_ROWS type answer (ggml-opencl-get-rows-route.h) fed the op suite's embedding nodes:
++# the bf16 table the dspark drafter stores as markov_w1, the types that answer yes today, and the
++# refusals beside them, plus a text audit of supports_op's case and the dispatch's bf16 arm. Device-free.
++if (GGML_OPENCL AND NOT GGML_BACKEND_DL)
++    add_executable(test-opencl-get-rows-route test-opencl-get-rows-route.cpp)
++    target_include_directories(test-opencl-get-rows-route PRIVATE
++        ${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl)
++    target_link_libraries(test-opencl-get-rows-route PRIVATE ggml-base)
++    target_compile_definitions(test-opencl-get-rows-route PRIVATE
++        GET_ROWS_ROUTE_OPENCL_SRC_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp")
++    add_test(NAME test-opencl-get-rows-route COMMAND $<TARGET_FILE:test-opencl-get-rows-route>)
++    set_tests_properties(test-opencl-get-rows-route PROPERTIES LABELS unit)
++endif()
++
+ # the MUL_MAT_ID arm choice (ggml-opencl-mul-mat-id.h) fed GPT-OSS 20B's q5_0 routed experts,
+ # plus a text audit of the decode kernel, the kernel list and the int8 tile. Device-free.
+ if (GGML_OPENCL AND NOT GGML_BACKEND_DL)
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 7edf4396b..63b0bd9f8 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -16104,6 +16104,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         test_cases.emplace_back(new test_get_rows(GGML_TYPE_F16, n, 8, 5, 3, 2, false, false));
+         test_cases.emplace_back(new test_get_rows(GGML_TYPE_F16, n, 8, 5, 3, 2, false, true, 4));
+     }
++    // the dspark drafter's markov step draws rows of a bf16 table (the device holds it as f16):
++    // 5 rows of a 256-column, 8-row table in a 3 x 2 batch, plain and through a view
++    test_cases.emplace_back(new test_get_rows(GGML_TYPE_BF16, 256, 8, 5, 3, 2, false, false));
++    test_cases.emplace_back(new test_get_rows(GGML_TYPE_BF16, 256, 8, 5, 3, 2, false, true));
++    test_cases.emplace_back(new test_get_rows(GGML_TYPE_BF16, 256, 8, 2, 1, 1, false, true, 3));
+     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+         test_cases.emplace_back(new test_get_rows_cache(type, 256, 16, 4));
+         test_cases.emplace_back(new test_get_rows_cache(type, 512, 64, 7));
+diff --git a/tests/test-opencl-get-rows-route.cpp b/tests/test-opencl-get-rows-route.cpp
+new file mode 100644
+index 000000000..097b48059
+--- /dev/null
++++ b/tests/test-opencl-get-rows-route.cpp
+@@ -0,0 +1,235 @@
++// Device-free tests for the GET_ROWS type answer (ggml-opencl-get-rows-route.h).
++//
++// ggml_get_rows builds an F32 destination over an I32 id tensor, and supports_op decides from the
++// table's type whether this backend takes the node or the CPU does. The dspark drafter's gguf stores
++// markov_w1 as bf16, and the scheduler logged DOWNGRADE op=GET_ROWS type=bf16 buft=CPU
++// reason=device-declines: the bf16 answer was the switch's default.
++//
++// T-N feeds the route function real ggml nodes - the shapes the op suite runs (a 256-column table of 8
++// rows, 5 rows drawn in a 3 x 2 batch, and the same table as a row-offset view) - and pins the answers
++// the types carry today, the new bf16 answer, and the refusals beside it (a bf16 table with an F16 or
++// I32 destination, dim 0 not one element wide).
++// T-A reads the dispatcher: supports_op's GET_ROWS case asks this function, and the bf16 table takes
++// the f16 kernel (the device holds a bf16 tensor as f16, the upload converts it) instead of the
++// dispatch's "not implemented" assert.
++//
++// No GPU, no OpenCL runtime.
++#include "ggml-opencl-get-rows-route.h"
++
++#include <cstdio>
++#include <cstring>
++#include <fstream>
++#include <sstream>
++#include <string>
++
++static int g_ok  = 0;
++static int g_bad = 0;
++
++#define CHECK(cond, ...) do { if (cond) { ++g_ok; } else { std::printf("FAIL: "); std::printf(__VA_ARGS__); std::printf("\n"); ++g_bad; } } while (0)
++
++//------------------------------------------------------------------------------
++// the node-real route queries
++//------------------------------------------------------------------------------
++
++// the facts only the dispatcher can know: this build defines GGML_OPENCL_SOA_Q, the planar layout
++// and the kernels are the backend's, and the answers below name them explicitly
++struct route_facts {
++    int soa_q   = 1;   // GGML_OPENCL_SOA_Q is compiled in
++    int has_q8_0 = 0;
++    int has_q3_k = 0;
++    int has_q2_k = 0;
++    int planar0  = 0;  // ggml_cl_lb_planar(table)
++};
++
++static struct ggml_cl_get_rows_args args_of(const ggml_tensor * node, const route_facts & f) {
++    struct ggml_cl_get_rows_args a;
++    std::memset(&a, 0, sizeof a);
++    const ggml_tensor * table = node->src[0];
++    a.t_src0     = table->type;
++    a.t_ids      = node->src[1]->type;
++    a.t_dst      = node->type;
++    a.ne0        = table->ne;
++    a.nb0        = table->nb;
++    a.type_size0 = ggml_type_size(table->type);
++    a.contig0    = ggml_is_contiguous(table) ? 1 : 0;
++    a.no_view0   = table->view_src == nullptr ? 1 : 0;
++    a.view_offs0 = table->view_offs;
++    a.planar0    = f.planar0;
++    a.soa_q      = f.soa_q;
++    a.has_q8_0   = f.has_q8_0;
++    a.has_q3_k   = f.has_q3_k;
++    a.has_q2_k   = f.has_q2_k;
++    return a;
++}
++
++static enum ggml_cl_get_rows_kind route_of(const ggml_tensor * node, const route_facts & f = route_facts()) {
++    const struct ggml_cl_get_rows_args a = args_of(node, f);
++    return ggml_cl_get_rows_route(&a);
++}
++
++// the op suite's embedding case: a 256-column table of 8 rows, 5 drawn rows, a 3 x 2 batch
++static ggml_tensor * rows_node(ggml_context * ctx, enum ggml_type type) {
++    ggml_tensor * table = ggml_new_tensor_4d(ctx, type, 256, 8, 3, 2);
++    ggml_tensor * ids   = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, 5, 3, 2);
++    return ggml_get_rows(ctx, table, ids);
++}
++
++// the same table as a row-offset view (three extra rows above), the op suite's vs0 shape
++static ggml_tensor * rows_node_view(ggml_context * ctx, enum ggml_type type) {
++    ggml_tensor * padded = ggml_new_tensor_4d(ctx, type, 256, 8 + 3, 3, 2);
++    ggml_tensor * table  = ggml_view_4d(ctx, padded, 256, 8, 3, 2,
++                                        padded->nb[1], padded->nb[2], padded->nb[3],
++                                        3 * padded->nb[1]);
++    ggml_tensor * ids    = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, 5, 3, 2);
++    return ggml_get_rows(ctx, table, ids);
++}
++
++static void t_node_real(void) {
++    ggml_init_params params = { 8u * 1024u * 1024u, nullptr, /*no_alloc*/ true };
++    ggml_context * ctx = ggml_init(params);
++    if (ctx == nullptr) {
++        std::printf("FAIL: ggml_init\n");
++        ++g_bad;
++        return;
++    }
++
++    // the types that answer yes today keep their answer
++    CHECK(route_of(rows_node(ctx, GGML_TYPE_F32)) == GGML_CL_GET_ROWS_YES, "F32 table must be taken");
++    CHECK(route_of(rows_node(ctx, GGML_TYPE_F16)) == GGML_CL_GET_ROWS_YES, "F16 table must be taken");
++    CHECK(route_of(rows_node(ctx, GGML_TYPE_F16)) == route_of(rows_node_view(ctx, GGML_TYPE_F16)),
++          "F16 keeps its answer for a row-offset view");
++
++    // an I32 table needs an I32 destination (ggml_get_rows keeps I32 only there)
++    {
++        ggml_tensor * node = rows_node(ctx, GGML_TYPE_I32);
++        CHECK(route_of(node) == GGML_CL_GET_ROWS_YES, "I32 table into an I32 destination must be taken");
++        struct ggml_cl_get_rows_args a = args_of(node, route_facts());
++        a.t_dst = GGML_TYPE_F32;
++        CHECK(ggml_cl_get_rows_route(&a) == GGML_CL_GET_ROWS_NO, "I32 table into an F32 destination must stay refused");
++    }
++
++    // q8_0 waits for its kernels
++    {
++        route_facts f;
++        CHECK(route_of(rows_node(ctx, GGML_TYPE_Q8_0), f) == GGML_CL_GET_ROWS_NO, "q8_0 before its kernels are built must be refused");
++        f.has_q8_0 = 1;
++        CHECK(route_of(rows_node(ctx, GGML_TYPE_Q8_0), f) == GGML_CL_GET_ROWS_YES, "q8_0 with its kernels built must be taken");
++    }
++
++    // q3_k / q2_k: planes, no view, contiguous, the kernels
++    for (enum ggml_type type : { GGML_TYPE_Q3_K, GGML_TYPE_Q2_K }) {
++        route_facts f;
++        f.planar0 = 1;
++        if (type == GGML_TYPE_Q3_K) {
++            f.has_q3_k = 1;
++        } else {
++            f.has_q2_k = 1;
++        }
++        const char * name = ggml_type_name(type);
++        CHECK(route_of(rows_node(ctx, type), f) == GGML_CL_GET_ROWS_YES, "%s in planes, contiguous, built: must be taken", name);
++        CHECK(route_of(rows_node_view(ctx, type), f) == GGML_CL_GET_ROWS_NO, "%s through a view must stay refused", name);
++        route_facts g = f;
++        g.planar0 = 0;
++        CHECK(route_of(rows_node(ctx, type), g) == GGML_CL_GET_ROWS_NO, "%s off the planes must stay refused", name);
++        route_facts h = f;
++        h.has_q3_k = 0;
++        h.has_q2_k = 0;
++        CHECK(route_of(rows_node(ctx, type), h) == GGML_CL_GET_ROWS_NO, "%s without its kernels must stay refused", name);
++    }
++
++    // q4_0 lives behind the SOA_Q build rule, and an unlisted type stays on the CPU
++    {
++        CHECK(route_of(rows_node(ctx, GGML_TYPE_Q4_0)) == GGML_CL_GET_ROWS_NO, "q4_0 in a SOA_Q build must stay on the CPU");
++        route_facts f;
++        f.soa_q = 0;
++        CHECK(route_of(rows_node(ctx, GGML_TYPE_Q4_0), f) == GGML_CL_GET_ROWS_YES, "q4_0 outside a SOA_Q build must be taken");
++        CHECK(route_of(rows_node(ctx, GGML_TYPE_Q5_0)) == GGML_CL_GET_ROWS_NO, "q5_0 has no get_rows kernel: must stay refused");
++    }
++
++    // the bf16 table the dspark drafter stores as markov_w1
++    CHECK(route_of(rows_node(ctx, GGML_TYPE_BF16)) == GGML_CL_GET_ROWS_YES, "BF16 table into an F32 destination must be taken");
++    CHECK(route_of(rows_node_view(ctx, GGML_TYPE_BF16)) == GGML_CL_GET_ROWS_YES, "BF16 row-offset view must be taken too");
++    {
++        ggml_tensor * node = rows_node(ctx, GGML_TYPE_BF16);
++        CHECK(ggml_is_contiguous(node->src[1]) && node->type == GGML_TYPE_F32 && node->src[1]->type == GGML_TYPE_I32,
++              "ggml_get_rows builds the bf16 case's ids I32 and its destination F32");
++
++        // the refusals beside it: a destination the f16 kernel does not write, dim 0 off an element
++        struct ggml_cl_get_rows_args a = args_of(node, route_facts());
++        a.t_dst = GGML_TYPE_F16;
++        CHECK(ggml_cl_get_rows_route(&a) == GGML_CL_GET_ROWS_NO, "BF16 table into an F16 destination must stay refused");
++        a.t_dst = GGML_TYPE_I32;
++        CHECK(ggml_cl_get_rows_route(&a) == GGML_CL_GET_ROWS_NO, "BF16 table into an I32 destination must stay refused");
++        a = args_of(node, route_facts());
++        size_t nb[4];   // a table whose dim 0 is not one element wide (a transposed table)
++        std::memcpy(nb, a.nb0, sizeof nb);
++        nb[0] = 4;
++        a.nb0 = nb;
++        CHECK(ggml_cl_get_rows_route(&a) == GGML_CL_GET_ROWS_NO, "BF16 table with nb0 != 2 must stay refused");
++    }
++
++    ggml_free(ctx);
++}
++
++//------------------------------------------------------------------------------
++// T-A: the dispatcher's wiring
++//------------------------------------------------------------------------------
++
++static std::string read_text(const char * path) {
++    std::ifstream f(path, std::ios::binary);
++    if (!f) {
++        std::printf("FAIL: cannot read %s\n", path);
++        ++g_bad;
++        return std::string();
++    }
++    std::ostringstream ss;
++    ss << f.rdbuf();
++    return ss.str();
++}
++
++static void t_audit(void) {
++    const std::string src = read_text(GET_ROWS_ROUTE_OPENCL_SRC_PATH);
++    if (src.empty()) {
++        return;
++    }
++
++    // supports_op's GET_ROWS case asks the route function
++    const size_t gr = src.find("case GGML_OP_GET_ROWS:");
++    CHECK(gr != std::string::npos, "supports_op has a GET_ROWS case");
++    if (gr == std::string::npos) {
++        return;
++    }
++    const size_t set_rows = src.find("case GGML_OP_SET_ROWS:", gr);
++    CHECK(set_rows != std::string::npos, "the SET_ROWS case follows it");
++    const std::string case_text = src.substr(gr, set_rows == std::string::npos ? 4096 : set_rows - gr);
++    CHECK(case_text.find("ggml_cl_get_rows_route") != std::string::npos,
++          "supports_op's GET_ROWS case asks ggml_cl_get_rows_route");
++
++    // the bf16 table takes the f16 kernel, in the dispatch's own switch
++    const size_t dispatch = src.find("static void ggml_cl_get_rows(");
++    CHECK(dispatch != std::string::npos, "the dispatch ggml_cl_get_rows exists");
++    if (dispatch == std::string::npos) {
++        return;
++    }
++    const size_t end = src.find("\nstatic ", dispatch + 32);
++    const std::string fn = src.substr(dispatch, end == std::string::npos ? 8192 : end - dispatch);
++    const size_t bf16 = fn.find("case GGML_TYPE_BF16:");
++    CHECK(bf16 != std::string::npos, "the dispatch's kernel switch names BF16");
++    if (bf16 != std::string::npos) {
++        const std::string arm = fn.substr(bf16, 220);
++        CHECK(arm.find("kernel_get_rows_f16") != std::string::npos,
++              "the BF16 arm takes kernel_get_rows_f16 (the device holds a bf16 tensor as f16)");
++    }
++}
++
++int main(void) {
++    t_node_real();
++    t_audit();
++
++    if (g_bad == 0) {
++        std::printf("OK: %d checks\n", g_ok);
++        return 0;
++    }
++    std::printf("FAILED: %d of %d checks\n", g_bad, g_ok + g_bad);
++    return 1;
++}
+\ No newline at end of file
