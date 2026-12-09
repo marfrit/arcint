@@ -1212,6 +1212,17 @@ if(ARCINT_TESTS)
       add_test(NAME opencl-moe-skip COMMAND arcint-opencl-moe-skip)
       set_tests_properties(opencl-moe-skip PROPERTIES LABELS unit)
     endif()
+    # patch 0370's device-free cell: the row-mapped copy kernels' destination addressing - cpy.cl compiled as
+    # C++ and replayed over the dispatch's grid for contiguous, strided, stack-write, permuted and reshaping
+    # destinations, every destination byte against ggml's copy formula and a sentinel
+    if(EXISTS "${ARCINT_LLAMA_DIR}/tests/test-opencl-cpy-strides.cpp")
+      add_executable(arcint-opencl-cpy-strides "${ARCINT_LLAMA_DIR}/tests/test-opencl-cpy-strides.cpp")
+      target_compile_definitions(arcint-opencl-cpy-strides PRIVATE
+          GGML_OPENCL_CPY_CL_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/kernels/cpy.cl")
+      target_compile_options(arcint-opencl-cpy-strides PRIVATE -Wall -Wextra -Wpedantic)
+      add_test(NAME opencl-cpy-strides COMMAND arcint-opencl-cpy-strides)
+      set_tests_properties(opencl-cpy-strides PROPERTIES LABELS unit)
+    endif()
     # patch 0362's device-free cell: the conv state store op's rule and its red arms, the switch's words, the
     # model's, the backend's and the kernel's text, and the chain's bytes the op must equal
     if(EXISTS "${ARCINT_LLAMA_DIR}/tests/test-conv-store.cpp")

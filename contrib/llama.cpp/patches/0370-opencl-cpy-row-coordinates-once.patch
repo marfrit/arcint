@@ -1,4 +1,4 @@
-0370: the OpenCL row-mapped copy kernels (cpy.cl: the seven typed kernels and the f32 pack kernel) compute a row's destination coordinates once per work-item in 32 bits and step within the row, instead of #32251's four 64-bit div/mod per element; the destination strides stay honoured (same-dim-0 copies step two pointers, dim-0 reshapes walk mixed-radix digits with one carry per dim); ggml_cl_cpy asserts the reshape path's 32-bit element count; test-opencl-cpy-strides compiles cpy.cl as C++ and replays every destination layout #32251 handles
+0370: the OpenCL row-mapped copy kernels (cpy.cl: the seven typed kernels and the f32 pack kernel) compute a row's destination coordinates once per work-item in 32 bits and step within the row, instead of #32251's four 64-bit div/mod per element; the destination strides stay honoured (same-dim-0 copies step two pointers, dim-0 reshapes walk mixed-radix digits with one carry per dim); ggml_cl_cpy asserts the reshape path's 32-bit element count; test-opencl-cpy-strides compiles cpy.cl as C++ and replays every destination layout #32251 handles; test-conv-store's cpy.cl byte pin (C7) moves to 0370's bytes
 
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
 index a28659d..5fc5e93 100644
@@ -277,12 +277,27 @@ index 69d48b7..155339c 100644
  # the dense SCALE launch's rounded tail: the element-count bound of the
  # kernels and the dispatch that hands it over (device-free replay with a
  # bounded dst and a sentinel)
+diff --git a/tests/test-conv-store.cpp b/tests/test-conv-store.cpp
+index e77ae47..121883d 100644
+--- a/tests/test-conv-store.cpp
++++ b/tests/test-conv-store.cpp
+@@ -459,7 +459,9 @@ static void test_text(const char * inkling_path, const char * opencl_path, const
+     check_bytes("C4", "dyn_conv.cl", ok_dyn, dyn, 4484, 0x8365148eb37718a7ull);
+     check_bytes("C5", "conv_direct.cl", ok_direct, direct, 7149, 0xbcf151a9c57d1da9ull);
+     check_bytes("C6", "set_rows.cl", ok_rows, set_rows, 23516, 0xb12a6c07745faf9eull);
+-    check_bytes("C7", "cpy.cl", ok_cpy, cpy, 16357, 0x080eb737c578ceadull);
++    // 0370 rewrote the row-mapped copy kernels' addressing (the divisions out of the row loop): the pin is
++    // 0370's bytes, the store op still touches none of them
++    check_bytes("C7", "cpy.cl", ok_cpy, cpy, 18711, 0x67cfacde47bfb912ull);
+ }
+ 
+ // ---------------------------------------------------------------- T6-P: controls
 diff --git a/tests/test-opencl-cpy-strides.cpp b/tests/test-opencl-cpy-strides.cpp
 new file mode 100644
-index 0000000..9c4d510
+index 0000000..7425127
 --- /dev/null
 +++ b/tests/test-opencl-cpy-strides.cpp
-@@ -0,0 +1,245 @@
+@@ -0,0 +1,246 @@
 +// Device-free replay of the OpenCL copy kernels' index math (0370).
 +//
 +// Upstream #32251 made the row-mapped copy kernels (kernels/cpy.cl) honour the destination's
@@ -342,6 +357,7 @@ index 0000000..9c4d510
 +#pragma GCC diagnostic ignored "-Wunused-variable"
 +#pragma GCC diagnostic ignored "-Wunused-function"
 +#pragma GCC diagnostic ignored "-Wnarrowing"
++#pragma GCC diagnostic ignored "-Wunused-parameter"
 +#ifndef GGML_OPENCL_CPY_CL_PATH
 +#define GGML_OPENCL_CPY_CL_PATH "../ggml/src/ggml-opencl/kernels/cpy.cl"
 +#endif

@@ -15219,7 +15219,9 @@ through shims for the built-ins and replays every kernel over the dispatch's gri
 and 3) for contiguous, strided, stack-write ([2048,1,4] into [2048,5,4] at a slot), permuted, transposed-source,
 dim-0-reshaping and short-row layouts, checking every destination byte against ggml's copy formula and a sentinel:
 352 of 352 on 1.9.1's kernels and on 0370's; 154 failures on the 1.8.x kernels, which wrote `dst_data[i00]`; six
-mutations of 0370's stepping each fail it. Card rows owed: the CPY family of `test-backend-ops`, and the verify
+mutations of 0370's stepping each fail it. `test-conv-store`'s byte pin on `cpy.cl` (C7, 0362's tripwire that
+the store op leaves the card-proven copy kernels alone) moves to 0370's bytes (18,711, FNV-1a 67cfacde47bfb912).
+Card rows owed: the CPY family of `test-backend-ops`, and the verify
 step of Inkling, the 27B agent and Qwen4-35B-A3B against 1.9.1.
 
 ## 0400-opencl-f16-mv-9-15-columns.patch
