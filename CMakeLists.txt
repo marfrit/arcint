@@ -893,6 +893,8 @@ if(ARCINT_TESTS)
     target_include_directories(arcint-llama-archs BEFORE PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/llama-archs-shim"
         "${ARCINT_LLAMA_DIR}/include" "${ARCINT_LLAMA_DIR}/ggml/include" "${ARCINT_LLAMA_DIR}/src")
+    # patch 0442's conv-add cell includes ggml-opencl-conv-add.h, which reads ggml-impl.h
+    target_include_directories(arcint-llama-archs PRIVATE "${ARCINT_LLAMA_DIR}/ggml/src")
     add_test(NAME inkling-rs-rollback COMMAND arcint-llama-archs -s 1 --rs-rollback)
     set_tests_properties(inkling-rs-rollback PROPERTIES LABELS unit TIMEOUT 600
         ENVIRONMENT "GGML_NO_BACKTRACE=1")
@@ -1425,6 +1427,31 @@ if(ARCINT_TESTS)
                      "PYTHONDONTWRITEBYTECODE=1" "${Python3_EXECUTABLE}"
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_dyn_conv_cell.py")
     set_tests_properties(dyn-conv-cell PROPERTIES LABELS unit TIMEOUT 900)
+    # patch 0442: the OpenCL conv + add fusion's rule reads through the nodes between the conv's RESHAPE and its ADD
+    # (Inkling 2's dynamic-tap sites, refused `not-adjacent` before): patch 0260's device-free cells with 0442's T-L
+    # (the sites as convolve() builds them, and the controls that stay refused), T-M (the lifted order replayed on
+    # the CPU, byte for byte, with a control order that must differ) and T-S6/7 (the dispatch's text); the same
+    # source with the rule before 0442 (GGML_CL_CONV_ADD_RED=30), which must fail; and the rule on the tiny
+    # inkling2_loop model's own reserved graph
+    if(EXISTS "${ARCINT_LLAMA_DIR}/tests/test-opencl-conv-add.cpp")
+      foreach(cell IN ITEMS "" "-red30")
+        add_executable(arcint-opencl-conv-add${cell} "${ARCINT_LLAMA_DIR}/tests/test-opencl-conv-add.cpp")
+        target_link_libraries(arcint-opencl-conv-add${cell} PRIVATE arcint_core)
+        target_include_directories(arcint-opencl-conv-add${cell} PRIVATE
+            "${ARCINT_LLAMA_DIR}/ggml/src" "${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl" "${ARCINT_LLAMA_DIR}/ggml/include")
+        target_compile_definitions(arcint-opencl-conv-add${cell} PRIVATE
+            GGML_OPENCL_SRC_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp")
+        add_test(NAME opencl-conv-add${cell} COMMAND arcint-opencl-conv-add${cell})
+      endforeach()
+      target_compile_definitions(arcint-opencl-conv-add-red30 PRIVATE GGML_CL_CONV_ADD_RED=30)
+      set_tests_properties(opencl-conv-add PROPERTIES LABELS unit)
+      set_tests_properties(opencl-conv-add-red30 PROPERTIES LABELS unit WILL_FAIL TRUE)
+      add_test(NAME conv-add-lift-cell
+               COMMAND "${CMAKE_COMMAND}" -E env "ARCINT_LLAMA_ARCHS=$<TARGET_FILE:arcint-llama-archs>"
+                       "PYTHONDONTWRITEBYTECODE=1" "${Python3_EXECUTABLE}"
+                       "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_conv_add_lift_cell.py")
+      set_tests_properties(conv-add-lift-cell PROPERTIES LABELS unit TIMEOUT 600)
+    endif()
     # patch 0295 (red until the direct layout is implemented, 0296): every conv site as one op in the direct layout -
     # its rule on the served graph's shapes and strides, the switch's mode word, the model's, the backend's and the
     # kernels' text and the card-proven sources' bytes; the site cell for the mode word; and the conv state store's
