@@ -192,49 +192,60 @@ TEST(openclcard_ggml_value_is_the_pick_in_asked_order) {
              std::string("1:1"));
 }
 
-// The load-time warning for "more than one GPU visible, no card chosen". The
-// decision is pure and the device lists are faked here. RED before the function
-// existed: it returned an empty string for every input, so the warning cases
-// failed. One-line mutation after the fix: change `gpu_count < 2` to
-// `gpu_count < 3` -- the two-card warning case fails again.
-TEST(openclcard_multi_gpu_warning_when_the_operator_chose_none) {
-    const std::string w = unselected_multi_gpu_warning(new_host(), /*device_given=*/false,
-                                                      /*ze_affinity_set=*/false);
-    CHECK(!w.empty());
-    CHECK(has(w, "Intel(R) Arc(TM) Pro B60 Graphics"));
-    CHECK(has(w, "Intel(R) Arc(TM) Pro B70 Graphics"));
-    CHECK(has(w, "0:0"));
-    CHECK(has(w, "0:1"));
-    CHECK(has(w, "GPU.0"));
-    CHECK(has(w, "--device"));
-    CHECK(has(w, "ZE_AFFINITY_MASK"));
+// The start refusal for "more than one GPU visible, no card chosen". The
+// decision is pure and the device lists are faked here. RED against the stub
+// (the function returned an empty string for every input): the refusal cases
+// failed. One-line mutation after the fix: change `gpus.size() < 2` to
+// `gpus.size() < 3` -- the two-card refusal case fails again.
+TEST(openclcard_multi_gpu_refusal_when_the_operator_chose_none) {
+    const std::string r = unselected_multi_gpu_refusal(new_host(), /*device_given=*/false,
+                                                       /*ze_affinity_set=*/false);
+    CHECK(!r.empty());
+    // the count, and that no card was chosen
+    CHECK(has(r, "2 GPU devices are visible"));
+    CHECK(has(r, "no card was chosen"));
+    // every visible card named, with its address and its total memory
+    CHECK(has(r, "Intel(R) Arc(TM) Pro B60 Graphics"));
+    CHECK(has(r, "Intel(R) Arc(TM) Pro B70 Graphics"));
+    CHECK(has(r, "0:0"));
+    CHECK(has(r, "0:1"));
+    CHECK(has(r, "24.0 GiB"));
+    // which one GPU.0 is, and its size
+    CHECK(has(r, "GPU.0 is 0:0"));
+    CHECK(has(r, "GPU.1 is 0:1"));
+    // both escapes: --device by index or by name substring, and ZE_AFFINITY_MASK
+    CHECK(has(r, "--device"));
+    CHECK(has(r, "GPU.N"));
+    CHECK(has(r, "device-name substring"));
+    CHECK(has(r, "ZE_AFFINITY_MASK"));
     // GGML_OPENCL_DEVICES is not advertised: the loader overwrites it
-    CHECK(!has(w, "GGML_OPENCL_DEVICES"));
+    CHECK(!has(r, "GGML_OPENCL_DEVICES"));
 }
 
-TEST(openclcard_multi_gpu_warning_is_detected_on_one_platform) {
+TEST(openclcard_multi_gpu_refusal_is_detected_on_one_platform) {
     // Two Intel cards on one OpenCL platform (0:0 and 0:1) are still two GPUs;
     // counting the devices, not the platforms, is what makes this detected.
-    const std::string w = unselected_multi_gpu_warning(new_host(), false, false);
-    CHECK(!w.empty());
+    const std::string r = unselected_multi_gpu_refusal(new_host(), false, false);
+    CHECK(!r.empty());
 }
 
-TEST(openclcard_multi_gpu_warning_counts_a_two_platform_host) {
-    const std::string w = unselected_multi_gpu_warning(old_host(), false, false);
-    CHECK(!w.empty());
+TEST(openclcard_multi_gpu_refusal_counts_a_two_platform_host) {
+    const std::string r = unselected_multi_gpu_refusal(old_host(), false, false);
+    CHECK(!r.empty());
+    CHECK(has(r, "2 GPU devices are visible"));
 }
 
-TEST(openclcard_no_warning_on_a_single_gpu_host) {
+TEST(openclcard_no_refusal_on_a_single_gpu_host) {
     const std::vector<ClDeviceDesc> one = {gpu(0, 0, "Intel(R) Arc(TM) Pro B60 Graphics")};
-    CHECK(unselected_multi_gpu_warning(one, false, false).empty());
+    CHECK(unselected_multi_gpu_refusal(one, false, false).empty());
     // and a CPU device does not count as a card
     const std::vector<ClDeviceDesc> cpu_only = {cpu(0, 0, "Intel(R) Core(TM) CPU")};
-    CHECK(unselected_multi_gpu_warning(cpu_only, false, false).empty());
+    CHECK(unselected_multi_gpu_refusal(cpu_only, false, false).empty());
 }
 
-TEST(openclcard_no_warning_when_a_card_or_the_visibility_was_chosen) {
-    CHECK(unselected_multi_gpu_warning(new_host(), true, false).empty());   // --device given
-    CHECK(unselected_multi_gpu_warning(new_host(), false, true).empty());   // ZE_AFFINITY_MASK set
+TEST(openclcard_no_refusal_when_a_card_or_the_visibility_was_chosen) {
+    CHECK(unselected_multi_gpu_refusal(new_host(), true, false).empty());   // --device given
+    CHECK(unselected_multi_gpu_refusal(new_host(), false, true).empty());   // ZE_AFFINITY_MASK set
     // GGML_OPENCL_DEVICES is not a choice this decision reads: the loader
     // always replaces it with its own pick.
 }

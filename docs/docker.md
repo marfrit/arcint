@@ -66,9 +66,9 @@ start, so keep `GGML_OPENCL_KERNEL_CACHE_DIR` on a persistent volume.
 
 **One card per model.** arcint loads a model on one card: the one `--device` names (`GPU.N`, or a name word
 such as `B70`), or GPU.0. It does not read `GGML_OPENCL_DEVICE` or `GGML_OPENCL_DEVICES`; with more than one GPU
-visible and no `--device` (and no `ZE_AFFINITY_MASK`) it logs "N GPU devices are visible (...); none chosen with
---device: loading on GPU.0 (...)". To give the container one card, pass that card's render node instead of all of
-`/dev/dri`, or set `ZE_AFFINITY_MASK`. llama.cpp's own tools in the image (`llama-bench`, `llama-server`) split a
+visible and no `--device` (and no `ZE_AFFINITY_MASK`) the start is refused, naming every visible card ("N GPU
+devices are visible and no card was chosen; refusing to start..."). To give the container one card, pass that card's
+render node instead of all of `/dev/dri`, or set `ZE_AFFINITY_MASK`. llama.cpp's own tools in the image (`llama-bench`, `llama-server`) split a
 model's layers over every visible card instead (a user measured Inkling 2 Mini's decode 5x slower on two B70s than on
 one); pin them with `GGML_OPENCL_DEVICE=0`.
 

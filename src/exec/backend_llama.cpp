@@ -514,20 +514,22 @@ public:
         // (exec/opencl_card_select.h), and GGML_OPENCL_DEVICES names exactly
         // those devices for ggml's OpenCL backend (0023), one card or two
         const std::vector<ClDeviceDesc> visible = opencl_enumerate();
-        const ClPick picked = pick_cards(visible, wanted);
-        if (!picked.error.empty()) throw std::runtime_error(picked.error);
-        // The promised load-time warning: more than one GPU visible and no card
-        // chosen (no --device, no ZE_AFFINITY_MASK). GGML_OPENCL_DEVICES is not
-        // read: the loader below overwrites it with this build's own pick, so
-        // without --device the model loads on GPU.0 rather than over every card.
+        // The start refusal: more than one GPU visible and no card chosen (no
+        // --device, no ZE_AFFINITY_MASK). Without a choice the model loads on
+        // GPU.0 alone and spills off the card into system memory the operator
+        // cannot see; the start is refused here, before any pick or load.
+        // GGML_OPENCL_DEVICES is not read: the loader below overwrites it with
+        // this build's own pick.
         const auto env_set = [](const char* name) {
             const char* v = getenv(name);
             return v != nullptr && v[0] != 0;
         };
-        if (const std::string w = unselected_multi_gpu_warning(
+        if (const std::string r = unselected_multi_gpu_refusal(
                 visible, cfg.device_given, env_set("ZE_AFFINITY_MASK"));
-            !w.empty())
-            log::warn("load", "%s", w.c_str());
+            !r.empty())
+            throw std::runtime_error(r);
+        const ClPick picked = pick_cards(visible, wanted);
+        if (!picked.error.empty()) throw std::runtime_error(picked.error);
         const std::vector<ClDeviceDesc>& cards = picked.cards;
         const bool split = cards.size() > 1;
         if (split && cfg.llama_layer_split <= 0)
