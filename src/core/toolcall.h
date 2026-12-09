@@ -40,7 +40,7 @@ struct ToolCall {
     std::string id;
     std::string name;
     std::string arguments;  // compact JSON object, as OpenAI defines the field
-    // --tool-call-cut item (DESIGN-190): the call's block ran to the end of the
+    // --tool-call-cut item (DESIGN.md §3.7): the call's block ran to the end of the
     // turn's text after its function name was complete. Only the last call of a
     // parse can be incomplete; its `arguments` are the generated prefix and are
     // valid JSON only when they were generated in full.
@@ -82,7 +82,7 @@ struct ToolCallParse {
 // "<opener> block rejected: <reason> (at byte N of the block)".
 std::string tool_call_reject_message(const ToolCallParse& parsed, ChatDialect dialect);
 
-// How a parse treats a block that runs to the end of the text (DESIGN-190).
+// How a parse treats a block that runs to the end of the text (DESIGN.md §3.7).
 //   text           the block is returned as content (`truncated`), as always.
 //   cut_call       the turn ended on its budget, the loop guard or a cancel: a
 //                  block whose function name is complete is the last call,

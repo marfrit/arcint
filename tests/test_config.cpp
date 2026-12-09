@@ -1437,7 +1437,7 @@ TEST(config_kv_resident_is_refused_for_serving_without_the_opt_in) {
     CHECK_EQ(cfg4.llama_kv_resident_mib, 0);
 }
 
-// T11 (DESIGN-190): --tool-call-cut item|text, default item; any other value,
+// T11 (DESIGN.md §3.7): --tool-call-cut item|text, default item; any other value,
 // or none, is refused at startup with one message; the help names the flag
 TEST(config_tool_call_cut_takes_item_or_text) {
     Config d;

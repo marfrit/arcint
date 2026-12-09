@@ -169,7 +169,7 @@ TEST(props_reports_the_slot_loan_state) {
     CHECK_EQ(lgc::api::props(ctx).at("slot_loan").at("state").get<std::string>(), std::string("out"));
 }
 
-// T11 (DESIGN-190): /props names the --tool-call-cut the server runs
+// T11 (DESIGN.md §3.7): /props names the --tool-call-cut the server runs
 TEST(props_reports_the_tool_call_cut) {
     FakeBackend backend;
     Config      cfg;

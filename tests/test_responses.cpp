@@ -4133,7 +4133,7 @@ TEST(responses_force_nonempty_content_unit_default_promotes_end_to_end) {
     CHECK_EQ(item_text(res.body["output"], "message"), std::string("deep thought"));
 }
 
-// ------------------------------------------------ --tool-call-cut (DESIGN-190)
+// ------------------------------------------------ --tool-call-cut (DESIGN.md §3.7)
 //
 // A call whose block runs to the end of the turn's text after its function name
 // is the turn's last call, incomplete (Responses: a function_call item with

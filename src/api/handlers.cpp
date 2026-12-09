@@ -736,7 +736,7 @@ json props(const Context& ctx) {
                }
                return arr;
            }()}}},
-        // DESIGN-190: the turn-end tool-call cut the server runs with; the
+        // DESIGN.md §3.7: the turn-end tool-call cut the server runs with; the
         // routes apply it per request at the end of a generation.
         {"tool_call_cut", cfg.tool_call_cut},
         {"build",

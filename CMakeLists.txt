@@ -133,7 +133,7 @@ endif()
 set_property(SOURCE src/api/responses.cpp src/api/responses_state.cpp src/api/responses_stream.cpp
              APPEND PROPERTY COMPILE_DEFINITIONS ARCINT_OUTIDS_RED=${ARCINT_OUTIDS_RED})
 
-# The --tool-call-cut red cases (DESIGN-190; tests/test_toolcall.cpp, test_gemma4.cpp, test_inkling.cpp,
+# The --tool-call-cut red cases (DESIGN.md §3.7; tests/test_toolcall.cpp, test_gemma4.cpp, test_inkling.cpp,
 # test_responses.cpp, test_stream_golden.cpp): 1 the cut branch skipped, 2 a call minted from an incomplete name,
 # 3 the closing brace always appended, 4 the brace not appended at the function closer, 5 the stream's calls take
 # the turn's status, 6 every non-streamed item takes the turn's status, 7 the chat routes' finish rule of the base,
@@ -674,7 +674,7 @@ if(ARCINT_TESTS)
                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_mtp_width_replay.py")
   set_tests_properties(mtp-width-replay PROPERTIES LABELS unit)
 
-  # --tool-call-cut on the served stub (DESIGN-190 section 4.2): the stub's reply
+  # --tool-call-cut on the served stub (DESIGN.md §3.7): the stub's reply
   # ends in a call, so a small budget cuts it on the real HTTP path; every cap
   # over the call, the four routes, the item and text arms. Standard library
   # only, device-free. ARCINT_TOOLCUT_BASE (a base binary) adds the text arm's

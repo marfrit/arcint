@@ -277,7 +277,7 @@ TEST(toolcall_ids_take_the_highest_anywhere) {
     CHECK_EQ(next_call_index(req), 13u);   // deterministic: a pure function of the request
 }
 
-// --tool-call-cut item (DESIGN-190 section 3.1): parse_tool_calls with
+// --tool-call-cut item (DESIGN.md §3.7): parse_tool_calls with
 // ParseEnd::cut_call turns a block that runs to the end of the text and whose
 // function name is complete into the last call, incomplete, its arguments the
 // generated prefix (the raw bytes for the JSON form, a synthesized prefix in

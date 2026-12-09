@@ -266,7 +266,7 @@ bool read_value(Cursor& c, json& out, int depth, const std::string* type_hint) {
 }
 
 // ---- --tool-call-cut: the block that runs to the end of the turn -----------
-// (DESIGN-190, core/toolcall.h ParseEnd). Every builder below turns the raw
+// (DESIGN.md §3.7, core/toolcall.h ParseEnd). Every builder below turns the raw
 // tail of such a block into one call, its arguments the bytes the model had
 // generated: the JSON form keeps them as they are, the XML and Gemma forms
 // synthesize a JSON prefix in generation order. A builder returns false when

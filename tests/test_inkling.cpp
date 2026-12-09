@@ -365,7 +365,7 @@ TEST(inkling_tool_call_malformed_is_kept_and_truncated) {
     }
 }
 
-// T1f (DESIGN-190): Inkling's form cut at the turn's end. The name is the
+// T1f (DESIGN.md §3.7): Inkling's form cut at the turn's end. The name is the
 // header's, complete once the call marker is generated; the arguments are the
 // raw bytes of the "args" value from its first byte to the cut, trailing
 // whitespace trimmed ("" before "args":). A cut is the text ending at the call
@@ -419,7 +419,7 @@ TEST(inkling_toolcut_cut_call_takes_the_header_name) {
     }
 }
 
-// T1g (DESIGN-190): without a cut, every mode parses as today (a tripwire)
+// T1g (DESIGN.md §3.7): without a cut, every mode parses as today (a tripwire)
 TEST(inkling_toolcut_parse_without_a_cut_is_the_same_in_every_mode) {
     const std::string mm(markers::kInkMessageModel), tj(markers::kInkContentToolJson), em(markers::kInkEndMessage);
     const std::vector<std::string> texts = {

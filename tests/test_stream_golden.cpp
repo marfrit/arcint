@@ -159,7 +159,7 @@ std::vector<Case> cases() {
     v.push_back({"length_in_call", prompt_off(),
                  {{"Let me.\n", 7}, {s(t.open), kCallOpenId}, {"\n" + s(t.fn_open) + "run_q", 300}},
                  FinishReason::Length, true});
-    // a length cut inside a call's arguments (DESIGN-190): under
+    // a length cut inside a call's arguments (DESIGN.md §3.7): under
     // --tool-call-cut item the call is the last one, incomplete, its arguments
     // the prefix; under text the markup is content, the base's frames
     v.push_back({"length_in_call_args", prompt_off(),
@@ -370,7 +370,7 @@ TEST(stream_golden_frames_are_pinned) {
     ::unsetenv("ARCINT_RAW_TRACE");
 }
 
-// --tool-call-cut text (DESIGN-190) restores the base's frames byte for byte:
+// --tool-call-cut text (DESIGN.md §3.7) restores the base's frames byte for byte:
 // every case's frames equal the pinned ones, except a turn that ends inside a
 // named call block, whose text frames are pinned apart (text_<route>_<case>,
 // taken from the base before the switch existed). The Harmony turns of that
