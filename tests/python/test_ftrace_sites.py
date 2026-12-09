@@ -466,6 +466,7 @@ class Sites(unittest.TestCase):
         ("i + 4", "moe_bias_glu"),
         ("i + 2 * (int)node->ne[1]", "moe_bias_combine"),
         ("i + 2 * (int)node->ne[1] - 1", "moe_combine"),
+        ("i + 1", "mm_bias"),
         ("i + 2", "rms_norm_mul_add"),
         ("i + 2", "rms_norm_mul_rope"),
         ("i + 1", "rms_norm_mul"),
