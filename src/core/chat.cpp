@@ -1,6 +1,7 @@
 #include "core/chat.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
@@ -978,6 +979,77 @@ std::vector<std::string> template_reasoning_effort_levels(std::string_view templ
     return out;
 }
 
+namespace {
+bool effort_ident_char(char c) { return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_'; }
+
+// The words a client means "no reasoning" by (the in-engine Jinja survey's alias table).
+bool reasoning_effort_off_word(std::string_view w) {
+    return w == "none" || w == "off" || w == "false" || w == "0" || w == "disabled";
+}
+
+// The ladder a level outside a closed set is placed on; -1 for a word not on it.
+int reasoning_effort_rank(std::string_view w) {
+    if (w == "minimal") return 0;
+    if (w == "low") return 1;
+    if (w == "medium") return 2;
+    if (w == "high") return 3;
+    if (w == "xhigh") return 4;
+    if (w == "max" || w == "ultra") return 5;
+    return -1;
+}
+}  // namespace
+
+std::vector<std::string> template_reasoning_effort_set(std::string_view src) {
+    std::vector<std::string> out;
+    if (is_inkling_template(src)) return out;
+    static constexpr std::string_view kGuard = "reasoning_effort not in (";
+    for (size_t at = src.find(kGuard); at != std::string_view::npos; at = src.find(kGuard, at + 1)) {
+        // resolved_reasoning_effort (Qwen3.8's) is the template's own value after its own mapping
+        if (at > 0 && effort_ident_char(src[at - 1])) continue;
+        const size_t open  = at + kGuard.size();
+        const size_t close = src.find(')', open);
+        if (close == std::string_view::npos) break;
+        const std::string_view list = src.substr(open, close - open);
+        for (size_t i = 0; i < list.size(); ++i) {
+            const char q = list[i];
+            if (q != '\'' && q != '"') continue;
+            const size_t end = list.find(q, i + 1);
+            if (end == std::string_view::npos) break;
+            out.emplace_back(list.substr(i + 1, end - i - 1));
+            i = end;
+        }
+        if (!out.empty()) return out;
+    }
+    return out;
+}
+
+std::string map_reasoning_effort_to_set(std::string_view level, const std::vector<std::string>& set) {
+    const auto has = [&](std::string_view l) { return std::find(set.begin(), set.end(), l) != set.end(); };
+    if (has(level)) return std::string(level);
+    if (reasoning_effort_off_word(level)) return has("off") ? std::string("off") : std::string();
+    const int r = reasoning_effort_rank(level);
+    if (r < 0) return {};
+    std::string best;
+    int         best_d = 0, best_r = -1;
+    for (const std::string& m : set) {
+        const int mr = reasoning_effort_rank(m);
+        if (mr < 0) continue;
+        const int d = mr > r ? mr - r : r - mr;
+        if (best_r < 0 || d < best_d || (d == best_d && mr > best_r)) {
+            best   = m;
+            best_d = d;
+            best_r = mr;
+        }
+    }
+    return best;
+}
+
+std::string reasoning_effort_set_text(const std::vector<std::string>& set) {
+    std::string out;
+    for (const std::string& l : set) out += (out.empty() ? "" : ", ") + l;
+    return out;
+}
+
 std::optional<std::string> check_strict_reasoning_effort(const ChatRequest& req,
                                                          const std::vector<std::string>& levels) {
     const auto has = [&](std::string_view l) {
@@ -1067,6 +1139,24 @@ nlohmann::json template_context(const ChatRequest& req, std::string& error,
             log::debug("req", "reasoning_effort %s reaches the template context as %s",
                        eff.level.c_str(), level.c_str());
             extra["reasoning_effort"] = level;
+        }
+    }
+    // A template that guards reasoning_effort with a closed set (Qwen4's: xhigh, high,
+    // low, off) raises on any other name, and on a level beside enable_thinking=false.
+    // enable_thinking=false wins: no level. Otherwise the level (the kwarg's or the typed
+    // one, effective_reasoning_effort) goes to the set's nearest one, and a level that maps
+    // to off goes with enable_thinking=false; a word with no level in the set passes none
+    // (prepare_chat has answered it with a 400 naming the set). A non-string kwarg passes
+    // unchanged, as before.
+    if (const std::vector<std::string> set = template_reasoning_effort_set(template_src); !set.empty()) {
+        const EffectiveEffort eff = effective_reasoning_effort(req);
+        if (req.has_enable_thinking && !req.enable_thinking) {
+            extra.erase("reasoning_effort");
+        } else if (eff.present && eff.is_string) {
+            const std::string level = map_reasoning_effort_to_set(eff.level, set);
+            extra.erase("reasoning_effort");
+            if (!level.empty()) extra["reasoning_effort"] = level;
+            if (level == "off") extra["enable_thinking"] = false;
         }
     }
     // Inkling's template ignores enable_thinking and reads only reasoning_effort,

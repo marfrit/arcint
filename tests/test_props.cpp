@@ -107,6 +107,8 @@ TEST(llama_backend_publishes_supports_preserve_thinking) {
     // the levels the template takes, from the same scan the render maps with
     CHECK(src.find("\"reasoning_effort_levels\", template_reasoning_effort_levels(template_src_)") !=
           std::string::npos);
+    // the closed set the route maps a level into, or refuses with (Qwen4's guard)
+    CHECK(src.find("\"reasoning_effort_set\", template_reasoning_effort_set(template_src_)") != std::string::npos);
 }
 
 // The wire from render_chat to the shared construction: only a scan can see it

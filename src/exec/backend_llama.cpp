@@ -2144,6 +2144,9 @@ public:
                     // quotes), from the scan the render maps a client's level with;
                     // empty for a template that does not read the variable.
                     {"reasoning_effort_levels", template_reasoning_effort_levels(template_src_)},
+                    // The closed set the template guards the variable with (Qwen4's: it raises on
+                    // any other name): the route maps a level into it, or answers a 400 naming it.
+                    {"reasoning_effort_set", template_reasoning_effort_set(template_src_)},
                     // A template with its own effort map that raises on an unknown name
                     // (Inkling's): the request's level is checked against the list above
                     // and refused with a 400 naming it, before the render.

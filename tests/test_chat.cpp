@@ -459,6 +459,23 @@ TEST(reasoning_effort_levels_of_a_template) {
           V{"medium"});
 }
 
+// A closed set is read only from a guard on the client's variable itself. The
+// Qwen3.8 stand-in guards the value it resolved (after its own high -> xhigh step),
+// so it keeps the pass-through rules above; a template without a guard has none.
+TEST(reasoning_effort_set_only_from_a_guard_on_the_variable) {
+    using V = std::vector<std::string>;
+    CHECK(template_reasoning_effort_set(kXhighTemplate) == V{});
+    CHECK(template_reasoning_effort_set(kPlainTemplate) == V{});
+    CHECK(template_reasoning_effort_set("{{ messages }}") == V{});
+    CHECK(template_reasoning_effort_set("{%- if reasoning_effort not in ('low', \"high\") %}{% endif %}") ==
+          (V{"low", "high"}));
+    // the ladder and the off words against a set without off, and without a near level
+    CHECK_EQ(map_reasoning_effort_to_set("medium", {"low", "xhigh"}), std::string("low"));
+    CHECK_EQ(map_reasoning_effort_to_set("none", {"low", "high"}), std::string());
+    CHECK_EQ(map_reasoning_effort_to_set("turbo", {"low", "high", "off"}), std::string());
+    CHECK_EQ(map_reasoning_effort_to_set("max", {"low", "high"}), std::string("high"));
+}
+
 TEST(reasoning_effort_none_passes_no_level) {
     json body                = minimal_chat();
     body["reasoning_effort"] = "none";

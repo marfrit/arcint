@@ -1035,6 +1035,38 @@ std::optional<HttpResult> prepare_from_chat(const Context& ctx, ChatRequest req,
                                                            : "reasoning_effort")};
         prep.input.dory_loops = loops;
     }
+    // A template that guards reasoning_effort with a closed set (Qwen4's: xhigh, high, low, off)
+    // raises on any other name. The render (template_context) takes a level outside the set to the
+    // nearest one there, and this says so once a request; a word with no level in the set, or a
+    // non-string kwarg, is a 400 naming the set instead of the template's exception. enable_thinking
+    // =false wins: the template gets no level then, so none is checked. A level that maps to off is
+    // thinking off for the whole request (the sampler row too), as the typed none/off are.
+    {
+        const std::vector<std::string> set =
+            ctx.backend->template_caps().value("reasoning_effort_set", std::vector<std::string>{});
+        const EffectiveEffort eff = effective_reasoning_effort(prep.req);
+        if (!set.empty() && eff.present && !(prep.req.has_enable_thinking && !prep.req.enable_thinking)) {
+            const bool        kwarg = prep.req.chat_template_kwargs.is_object() &&
+                                      prep.req.chat_template_kwargs.contains("reasoning_effort");
+            const char*       param = kwarg ? "chat_template_kwargs.reasoning_effort" : "reasoning_effort";
+            const std::string sent  = eff.is_string ? "'" + eff.level + "'"
+                                                    : prep.req.chat_template_kwargs.at("reasoning_effort").dump();
+            const std::string level = eff.is_string ? map_reasoning_effort_to_set(eff.level, set) : std::string();
+            const std::string names = reasoning_effort_set_text(set);
+            if (level.empty())
+                return HttpResult{400, invalid_request(std::string(param) + " " + sent +
+                                                           " is not in this template's set (" + names +
+                                                           ") and has no nearest level there",
+                                                       param)};
+            if (level != eff.level)
+                log::warn("req", "reasoning_effort %s is not in this template's set (%s): using '%s'%s",
+                          sent.c_str(), names.c_str(), level.c_str(), rid_suffix(prep.request_id).c_str());
+            if (level == "off") {
+                prep.req.enable_thinking     = false;
+                prep.req.has_enable_thinking = true;
+            }
+        }
+    }
     // A request that still says nothing is the kind of turn the model's template
     // makes of it (ChatDialect::thinks_by_default): for Gemma 4 a non-thinking
     // one. Resolved here, before the render, so the template, the non-thinking
