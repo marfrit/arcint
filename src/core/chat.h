@@ -88,6 +88,9 @@ struct ChatRequest {
     // sent none). template_context hands it to a template that reads the
     // `reasoning_effort` variable, rewritten only where the template cannot take it.
     std::string reasoning_effort;
+    // The client sent the top-level reasoning_effort as a number (it sits in
+    // chat_template_kwargs.reasoning_effort): a refusal names the field it sent.
+    bool reasoning_effort_typed_number = false;
     // The raw chat_template_kwargs object, passed through to the template (the
     // llama-server dialect: the keys are template-specific and a client may
     // send ones a given template ignores). `enable_thinking` and
@@ -316,18 +319,28 @@ std::vector<std::string> template_reasoning_effort_levels(std::string_view templ
 
 // The closed set a chat template guards its reasoning_effort variable with: the
 // quoted names of `reasoning_effort not in (...)`, in the template's order, when the
-// guard is written on the client's variable itself (Qwen4's: xhigh, high, low, off;
-// it raises on any other name). Empty for a template without such a guard, for one
+// guard is written on the client's variable itself and its branch raises (Qwen4's:
+// xhigh, high, low, off; a guard that only sets a default closes nothing). Empty for a template without such a guard, for one
 // that guards a value it resolved first (Qwen3.8's resolved_reasoning_effort, after
 // its own high -> xhigh step) and for Inkling's (its own map, check_strict_...).
 std::vector<std::string> template_reasoning_effort_set(std::string_view template_src);
 
-// The member of a closed `set` a client's reasoning_effort goes to: the level itself
-// when the set has it; else none|off|false|0|disabled -> off; else the nearest member
+// The member of a closed `set` a client's reasoning_effort goes to (case folded): the
+// level itself when the set has it; else none|off|false|0|disabled -> off; else the nearest member
 // on the ladder minimal < low < medium < high < xhigh < max|ultra, a tie going up
 // (for Qwen4's set: minimal -> low, medium -> high, max|ultra -> xhigh). Empty when the
 // word is on neither list or the set has no level for it: the caller answers 400.
 std::string map_reasoning_effort_to_set(std::string_view level, const std::vector<std::string>& set);
+
+// none|off|false|0|disabled, in any case: the words a client means "no reasoning" by.
+bool reasoning_effort_off_alias(std::string_view level);
+
+// An off word against a set without off: neither mapped nor refused, it reaches the
+// template as it did before the closed-set mapping (the typed none/off as no level).
+bool reasoning_effort_passes_unchanged(std::string_view level, const std::vector<std::string>& set);
+
+// The client's own chat_template_kwargs.enable_thinking is true (not one arcint derived).
+bool client_enable_thinking_true(const ChatRequest& req);
 
 // "xhigh, high, low, off": the set as a refusal or a log line names it.
 std::string reasoning_effort_set_text(const std::vector<std::string>& set);

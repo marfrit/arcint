@@ -467,13 +467,32 @@ TEST(reasoning_effort_set_only_from_a_guard_on_the_variable) {
     CHECK(template_reasoning_effort_set(kXhighTemplate) == V{});
     CHECK(template_reasoning_effort_set(kPlainTemplate) == V{});
     CHECK(template_reasoning_effort_set("{{ messages }}") == V{});
-    CHECK(template_reasoning_effort_set("{%- if reasoning_effort not in ('low', \"high\") %}{% endif %}") ==
+    CHECK(template_reasoning_effort_set(
+              "{%- if reasoning_effort not in ('low', \"high\") %}{{ raise_exception('x') }}{% endif %}") ==
           (V{"low", "high"}));
+    // a guard whose branch only sets a default is no closed set: the level passes as before
+    constexpr const char* kDefaultGuard =
+        "{%- if reasoning_effort not in ('low', 'high') %}{%- set reasoning_effort = 'high' %}{%- endif %}"
+        "effort={{ reasoning_effort }}";
+    CHECK(template_reasoning_effort_set(kDefaultGuard) == V{});
+    json body                = minimal_chat();
+    body["reasoning_effort"] = "medium";
+    CHECK_EQ(effort_context(body, kDefaultGuard).value("reasoning_effort", json()), json("medium"));
+    body["reasoning_effort"] = "turbo";
+    CHECK(!effort_context(body, kDefaultGuard).contains("reasoning_effort"));
+    // a raise in a nested branch, or after the guard's else, is not the guard's own
+    CHECK(template_reasoning_effort_set("{% if reasoning_effort not in ('low') %}{% if x %}{% endif %}"
+                                        "{% else %}{{ raise_exception('x') }}{% endif %}") == V{});
+    CHECK(template_reasoning_effort_set("{% if reasoning_effort not in ('low') %}{% if x %}{% endif %}"
+                                        "{{ raise_exception('x') }}{% endif %}") == V{"low"});
     // the ladder and the off words against a set without off, and without a near level
     CHECK_EQ(map_reasoning_effort_to_set("medium", {"low", "xhigh"}), std::string("low"));
     CHECK_EQ(map_reasoning_effort_to_set("none", {"low", "high"}), std::string());
     CHECK_EQ(map_reasoning_effort_to_set("turbo", {"low", "high", "off"}), std::string());
     CHECK_EQ(map_reasoning_effort_to_set("max", {"low", "high"}), std::string("high"));
+    CHECK_EQ(map_reasoning_effort_to_set("Medium", {"low", "high"}), std::string("high"));
+    CHECK(reasoning_effort_passes_unchanged("None", {"low", "high"}));
+    CHECK(!reasoning_effort_passes_unchanged("none", {"low", "off"}));
 }
 
 TEST(reasoning_effort_none_passes_no_level) {

@@ -42,8 +42,7 @@ std::string qwen4_template() {
 // The llama backend's render_chat (exec/backend_llama.cpp): the dialect from the
 // template, object arguments when the template's caps or the dialect ask for them,
 // the template context, minja with polyfills off.
-std::string render(const ChatRequest& req) {
-    const std::string    src = qwen4_template();
+std::string render(const ChatRequest& req, const std::string& src = qwen4_template()) {
     CHECK(!src.empty());
     std::string          err;
     const nlohmann::json ctx = template_context(req, err, src);
@@ -283,7 +282,8 @@ using Script = std::vector<std::pair<std::string, int>>;
 
 class Qwen4Backend final : public Backend {
 public:
-    Qwen4Backend(Script script, bool with_ids) : script_(std::move(script)), with_ids_(with_ids) {
+    Qwen4Backend(Script script, bool with_ids, std::string src = qwen4_template())
+        : script_(std::move(script)), with_ids_(with_ids), src_(std::move(src)) {
         status_.id          = "qwen4-35b-a3b";
         status_.served_id   = "qwen4-35b-a3b";
         status_.n_ctx_train = kStubNCtxTrain;
@@ -296,11 +296,11 @@ public:
     Tokenizer&         tokenizer() override { return tok_; }
     // the llama backend's two effort keys, from the same scans (exec/backend_llama.cpp template_caps)
     nlohmann::json template_caps() const override {
-        return nlohmann::json{{"reasoning_effort_levels", template_reasoning_effort_levels(qwen4_template())},
-                              {"reasoning_effort_set", template_reasoning_effort_set(qwen4_template())}};
+        return nlohmann::json{{"reasoning_effort_levels", template_reasoning_effort_levels(src_)},
+                              {"reasoning_effort_set", template_reasoning_effort_set(src_)}};
     }
     std::string        render_chat(const ChatRequest& req) const override {
-        rendered_ = render(req);
+        rendered_ = render(req, src_);
         return rendered_;
     }
     ThinkBlockIds think_block_ids(ChatDialect) const override {
@@ -335,6 +335,7 @@ private:
     } tok_;
     Script              script_;
     bool                with_ids_;
+    std::string         src_;
     ModelStatus         status_;
     mutable std::string rendered_;
 };
@@ -618,10 +619,10 @@ TEST(qwen4_template_preserve_thinking_tool_history) {
 // with no nearest level is a 400 naming the set; enable_thinking=false wins.
 
 namespace {
-std::string render_body(const nlohmann::json& body) {
+std::string render_body(const nlohmann::json& body, const std::string& src = qwen4_template()) {
     ChatRequest req;
     CHECK(!parse_chat_request(body, req).has_value());
-    return render(req);
+    return render(req, src);
 }
 
 nlohmann::json effort_body(const nlohmann::json& effort, bool as_kwarg) {
@@ -638,9 +639,9 @@ struct Prepared {
     std::string message, rendered;
 };
 
-Prepared q4_prepare(const nlohmann::json& body) {
+Prepared q4_prepare(const nlohmann::json& body, const std::string& src = qwen4_template()) {
     Config        cfg;
-    Qwen4Backend  backend(paris_script(true), true);
+    Qwen4Backend  backend(paris_script(true), true, src);
     api::SlotPool slots{1};
     api::Context  ctx;
     cfg.stub    = true;
@@ -728,4 +729,70 @@ TEST(qwen4_template_reasoning_effort_route_maps_or_refuses_with_the_set) {
     const Prepared num = q4_prepare(effort_body(0.5, true));
     CHECK_EQ(num.status, 400);
     CHECK(num.message.find("xhigh, high, low, off") != std::string::npos);
+    CHECK(num.message.rfind("chat_template_kwargs.reasoning_effort ", 0) == 0);
+    // a typed number: the refusal names the field the client sent
+    const Prepared typed = q4_prepare(effort_body(0.5, false));
+    CHECK_EQ(typed.status, 400);
+    CHECK(typed.message.rfind("reasoning_effort ", 0) == 0);
+}
+
+// The effort words in any case: Medium -> high, HIGH -> high, None/OFF -> off;
+// an unknown word in capitals is still the 400.
+TEST(qwen4_template_reasoning_effort_folds_case) {
+    const std::pair<const char*, const char*> cases[] = {
+        {"Medium", "high"}, {"HIGH", "high"}, {"Minimal", "low"}, {"XHigh", "xhigh"}, {"None", "off"}, {"OFF", "off"}};
+    for (const bool kwarg : {false, true}) {
+        for (const auto& [sent, got] : cases) {
+            const Prepared p = q4_prepare(effort_body(sent, kwarg));
+            CHECK_EQ(p.status, 200);
+            CHECK(p.rendered.rfind("THROW: ", 0) != 0);
+            CHECK(p.rendered.find(effort_line(got)) != std::string::npos);
+        }
+        CHECK_EQ(q4_prepare(effort_body("TURBO", kwarg)).status, 400);
+    }
+}
+
+// The client's own enable_thinking=true wins over an off word, as on Qwen3.8:
+// thinking stays on at the template's default level, no 400, no throw.
+TEST(qwen4_template_enable_thinking_true_wins_over_an_off_word) {
+    for (const bool kwarg : {false, true}) {
+        for (const char* w : {"none", "off", "false", "disabled", "Off"}) {
+            nlohmann::json b = effort_body(w, kwarg);
+            b["chat_template_kwargs"]["enable_thinking"] = true;
+            const Prepared p = q4_prepare(b);
+            CHECK_EQ(p.status, 200);
+            CHECK(p.rendered.rfind("THROW: ", 0) != 0);
+            CHECK(p.rendered.find(effort_line("high")) != std::string::npos);
+            const std::string r = render_body(b);
+            CHECK(r.find(effort_line("high")) != std::string::npos);
+        }
+    }
+}
+
+// A set without off (the same template, its guard without 'off'): the off words
+// are neither mapped nor refused. The typed none/off are thinking off (no level,
+// the template's own off); false/disabled pass no level, as before the mapping.
+// The other levels still map.
+TEST(qwen4_template_set_without_off_passes_off_words_unchanged) {
+    std::string src = qwen4_template();
+    const std::string from = "('xhigh', 'high', 'low', 'off')";
+    const size_t      at   = src.find(from);
+    CHECK(at != std::string::npos);
+    if (at == std::string::npos) return;
+    src.replace(at, from.size(), "('xhigh', 'high', 'low')");
+    CHECK((template_reasoning_effort_set(src) == std::vector<std::string>{"xhigh", "high", "low"}));
+    for (const char* w : {"none", "off"}) {
+        const Prepared p = q4_prepare(effort_body(w, false), src);
+        CHECK_EQ(p.status, 200);
+        CHECK(p.rendered.find(effort_line("off")) != std::string::npos);
+    }
+    for (const char* w : {"false", "disabled"}) {
+        const Prepared p = q4_prepare(effort_body(w, false), src);
+        CHECK_EQ(p.status, 200);
+        CHECK(p.rendered.rfind("THROW: ", 0) != 0);
+        CHECK(p.rendered.find(effort_line("high")) != std::string::npos);
+    }
+    const Prepared m = q4_prepare(effort_body("medium", false), src);
+    CHECK_EQ(m.status, 200);
+    CHECK(m.rendered.find(effort_line("high")) != std::string::npos);
 }

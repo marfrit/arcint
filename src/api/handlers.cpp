@@ -1038,16 +1038,20 @@ std::optional<HttpResult> prepare_from_chat(const Context& ctx, ChatRequest req,
     // A template that guards reasoning_effort with a closed set (Qwen4's: xhigh, high, low, off)
     // raises on any other name. The render (template_context) takes a level outside the set to the
     // nearest one there, and this says so once a request; a word with no level in the set, or a
-    // non-string kwarg, is a 400 naming the set instead of the template's exception. enable_thinking
-    // =false wins: the template gets no level then, so none is checked. A level that maps to off is
-    // thinking off for the whole request (the sampler row too), as the typed none/off are.
+    // non-string kwarg, is a 400 naming the set (and the field the client sent) instead of the
+    // template's exception. The client's own enable_thinking wins either way: false gives the
+    // template no level, so none is checked; true keeps thinking on against an off word. Otherwise a
+    // level that maps to off is thinking off for the whole request (the sampler row too), as the
+    // typed none/off are. An off word against a set without off passes as before.
     {
         const std::vector<std::string> set =
             ctx.backend->template_caps().value("reasoning_effort_set", std::vector<std::string>{});
         const EffectiveEffort eff = effective_reasoning_effort(prep.req);
-        if (!set.empty() && eff.present && !(prep.req.has_enable_thinking && !prep.req.enable_thinking)) {
+        if (!set.empty() && eff.present && !(prep.req.has_enable_thinking && !prep.req.enable_thinking) &&
+            !(eff.is_string && reasoning_effort_passes_unchanged(eff.level, set))) {
             const bool        kwarg = prep.req.chat_template_kwargs.is_object() &&
-                                      prep.req.chat_template_kwargs.contains("reasoning_effort");
+                                      prep.req.chat_template_kwargs.contains("reasoning_effort") &&
+                                      !prep.req.reasoning_effort_typed_number;
             const char*       param = kwarg ? "chat_template_kwargs.reasoning_effort" : "reasoning_effort";
             const std::string sent  = eff.is_string ? "'" + eff.level + "'"
                                                     : prep.req.chat_template_kwargs.at("reasoning_effort").dump();
@@ -1058,10 +1062,14 @@ std::optional<HttpResult> prepare_from_chat(const Context& ctx, ChatRequest req,
                                                            " is not in this template's set (" + names +
                                                            ") and has no nearest level there",
                                                        param)};
-            if (level != eff.level)
+            const bool kept_on = level == "off" && client_enable_thinking_true(prep.req);
+            if (kept_on)
+                log::warn("req", "reasoning_effort %s is off for this template, and enable_thinking=true wins: "
+                          "no level%s", sent.c_str(), rid_suffix(prep.request_id).c_str());
+            else if (level != eff.level)
                 log::warn("req", "reasoning_effort %s is not in this template's set (%s): using '%s'%s",
                           sent.c_str(), names.c_str(), level.c_str(), rid_suffix(prep.request_id).c_str());
-            if (level == "off") {
+            if (level == "off" && !kept_on) {
                 prep.req.enable_thinking     = false;
                 prep.req.has_enable_thinking = true;
             }

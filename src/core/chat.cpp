@@ -655,6 +655,7 @@ std::optional<std::string> parse_chat_request(const nlohmann::ordered_json& wire
             req.has_enable_thinking = true;
             req.enable_thinking     = num > 0.0;
             req.chat_template_kwargs["reasoning_effort"] = num;
+            req.reasoning_effort_typed_number             = true;
         } else {
             if (!e.is_string()) return "reasoning_effort must be a string or a number in [0, 0.99]";
             const std::string level = e.get<std::string>();
@@ -695,6 +696,7 @@ std::optional<std::string> parse_chat_request(const nlohmann::ordered_json& wire
             if (!it.value().is_null()) passthrough[it.key()] = it.value();
         // a typed numeric reasoning_effort (above) already sits in the kwargs object: the client's
         // own object replaces it only where it names reasoning_effort itself (1.8.0 review S1)
+        if (passthrough.contains("reasoning_effort")) req.reasoning_effort_typed_number = false;
         if (req.chat_template_kwargs.is_object() && req.chat_template_kwargs.contains("reasoning_effort") &&
             !passthrough.contains("reasoning_effort"))
             passthrough["reasoning_effort"] = req.chat_template_kwargs["reasoning_effort"];
@@ -982,9 +984,45 @@ std::vector<std::string> template_reasoning_effort_levels(std::string_view templ
 namespace {
 bool effort_ident_char(char c) { return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_'; }
 
-// The words a client means "no reasoning" by (the in-engine Jinja survey's alias table).
-bool reasoning_effort_off_word(std::string_view w) {
-    return w == "none" || w == "off" || w == "false" || w == "0" || w == "disabled";
+std::string effort_lower(std::string_view w) {
+    std::string out(w);
+    for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return out;
+}
+
+// Whether the branch an `if` tag opens (the tag ends after `from`) raises: a
+// raise_exception before that branch's own endif, else or elif. A guard whose branch
+// only sets a default does not close the set.
+bool guard_branch_raises(std::string_view src, size_t from) {
+    size_t i = src.find("%}", from);
+    if (i == std::string_view::npos) return false;
+    i += 2;
+    int depth = 0;
+    for (;;) {
+        const size_t t = src.find("{%", i);
+        const std::string_view text = src.substr(i, t == std::string_view::npos ? std::string_view::npos : t - i);
+        if (text.find("raise_exception") != std::string_view::npos) return true;
+        if (t == std::string_view::npos) return false;
+        size_t k = t + 2;
+        while (k < src.size() && (src[k] == '-' || src[k] == '+' || std::isspace(static_cast<unsigned char>(src[k]))))
+            ++k;
+        size_t e = k;
+        while (e < src.size() && std::isalpha(static_cast<unsigned char>(src[e]))) ++e;
+        const std::string_view kw  = src.substr(k, e - k);
+        const size_t           end = src.find("%}", e);
+        if (end == std::string_view::npos) return false;
+        if (kw == "if") {
+            ++depth;
+        } else if (kw == "endif") {
+            if (depth == 0) return false;
+            --depth;
+        } else if ((kw == "else" || kw == "elif") && depth == 0) {
+            return false;
+        } else if (src.substr(e, end - e).find("raise_exception") != std::string_view::npos) {
+            return true;   // {% set x = raise_exception(...) %}
+        }
+        i = end + 2;
+    }
 }
 
 // The ladder a level outside a closed set is placed on; -1 for a word not on it.
@@ -1009,6 +1047,7 @@ std::vector<std::string> template_reasoning_effort_set(std::string_view src) {
         const size_t open  = at + kGuard.size();
         const size_t close = src.find(')', open);
         if (close == std::string_view::npos) break;
+        if (!guard_branch_raises(src, close)) continue;   // a default, not a refusal
         const std::string_view list = src.substr(open, close - open);
         for (size_t i = 0; i < list.size(); ++i) {
             const char q = list[i];
@@ -1023,11 +1062,22 @@ std::vector<std::string> template_reasoning_effort_set(std::string_view src) {
     return out;
 }
 
+bool reasoning_effort_off_alias(std::string_view level) {
+    const std::string w = effort_lower(level);
+    return w == "none" || w == "off" || w == "false" || w == "0" || w == "disabled";
+}
+
+bool reasoning_effort_passes_unchanged(std::string_view level, const std::vector<std::string>& set) {
+    return reasoning_effort_off_alias(level) && std::find(set.begin(), set.end(), "off") == set.end();
+}
+
 std::string map_reasoning_effort_to_set(std::string_view level, const std::vector<std::string>& set) {
     const auto has = [&](std::string_view l) { return std::find(set.begin(), set.end(), l) != set.end(); };
     if (has(level)) return std::string(level);
-    if (reasoning_effort_off_word(level)) return has("off") ? std::string("off") : std::string();
-    const int r = reasoning_effort_rank(level);
+    const std::string folded = effort_lower(level);
+    if (has(folded)) return folded;
+    if (reasoning_effort_off_alias(folded)) return has("off") ? std::string("off") : std::string();
+    const int r = reasoning_effort_rank(folded);
     if (r < 0) return {};
     std::string best;
     int         best_d = 0, best_r = -1;
@@ -1101,6 +1151,12 @@ EffectiveEffort effective_reasoning_effort(const ChatRequest& req) {
     return e;
 }
 
+bool client_enable_thinking_true(const ChatRequest& req) {
+    if (!req.chat_template_kwargs.is_object()) return false;
+    const auto it = req.chat_template_kwargs.find("enable_thinking");
+    return it != req.chat_template_kwargs.end() && it->is_boolean() && it->get<bool>();
+}
+
 nlohmann::json template_context(const ChatRequest& req, std::string& error,
                                 std::string_view template_src) {
     error.clear();
@@ -1145,18 +1201,26 @@ nlohmann::json template_context(const ChatRequest& req, std::string& error,
     // low, off) raises on any other name, and on a level beside enable_thinking=false.
     // enable_thinking=false wins: no level. Otherwise the level (the kwarg's or the typed
     // one, effective_reasoning_effort) goes to the set's nearest one, and a level that maps
-    // to off goes with enable_thinking=false; a word with no level in the set passes none
-    // (prepare_chat has answered it with a 400 naming the set). A non-string kwarg passes
-    // unchanged, as before.
+    // to off goes with enable_thinking=false, unless the client's own enable_thinking=true
+    // says otherwise (then no level: the template's default, as on Qwen3.8). An off word
+    // against a set without off passes as before this mapping existed; a word with no
+    // level in the set passes none (prepare_chat has answered it with a 400 naming the
+    // set). A non-string kwarg passes unchanged, as before.
     if (const std::vector<std::string> set = template_reasoning_effort_set(template_src); !set.empty()) {
         const EffectiveEffort eff = effective_reasoning_effort(req);
         if (req.has_enable_thinking && !req.enable_thinking) {
             extra.erase("reasoning_effort");
-        } else if (eff.present && eff.is_string) {
+        } else if (eff.present && eff.is_string && !reasoning_effort_passes_unchanged(eff.level, set)) {
             const std::string level = map_reasoning_effort_to_set(eff.level, set);
             extra.erase("reasoning_effort");
-            if (!level.empty()) extra["reasoning_effort"] = level;
-            if (level == "off") extra["enable_thinking"] = false;
+            if (level == "off") {
+                if (!client_enable_thinking_true(req)) {
+                    extra["reasoning_effort"] = level;
+                    extra["enable_thinking"]  = false;
+                }
+            } else if (!level.empty()) {
+                extra["reasoning_effort"] = level;
+            }
         }
     }
     // Inkling's template ignores enable_thinking and reads only reasoning_effort,
