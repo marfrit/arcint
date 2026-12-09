@@ -467,7 +467,6 @@ class Sites(unittest.TestCase):
         ("i + 2 * (int)node->ne[1]", "moe_bias_combine"),
         ("i + 2 * (int)node->ne[1] - 1", "moe_combine"),
         ("i + 1", "mm_bias"),
-        ("i + GGML_CL_MOE_ROUTE_OPS - 1", "moe_route_gptoss"),
         ("i + 2", "rms_norm_mul_add"),
         ("i + 2", "rms_norm_mul_rope"),
         ("i + 1", "rms_norm_mul"),
@@ -479,6 +478,7 @@ class Sites(unittest.TestCase):
         ("i + 1", "ssm_conv_silu"),
         ("i + 1", "rms_norm_scale"),
         ("i + 2", "mul_mat_glu"),
+        ("i + GGML_CL_MOE_ROUTE_OPS - 1", "moe_route_gptoss"),
     ]
 
     def test_declared_fusions(self):
