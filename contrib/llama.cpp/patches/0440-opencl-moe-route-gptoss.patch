@@ -1,0 +1,1168 @@
+0440: the GPT-OSS routing tops as one kernel
+
+diff --git a/ggml/src/ggml-opencl/CMakeLists.txt b/ggml/src/ggml-opencl/CMakeLists.txt
+index 64ff8beb8..4ecce1b99 100644
+--- a/ggml/src/ggml-opencl/CMakeLists.txt
++++ b/ggml/src/ggml-opencl/CMakeLists.txt
+@@ -382,6 +382,7 @@ set(GGML_OPENCL_KERNELS
+     moe_reorder_b
+     moe_combine
+     moe_sort_by_expert
++    moe_route
+     mul_mm_f32_f32_l4_lm
+     fwht_f32
+     mul_mm_f16_f32_l4_lm
+diff --git a/ggml/src/ggml-opencl/ggml-opencl-fusions.h b/ggml/src/ggml-opencl/ggml-opencl-fusions.h
+index e661f49c4..723c51889 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl-fusions.h
++++ b/ggml/src/ggml-opencl/ggml-opencl-fusions.h
+@@ -8,11 +8,14 @@
+ // 23 (0292).
+ // 0292: the conv tail (0283) is two more fusions of the node loop, and GGML_OPENCL_FUSE_CONV_ADD is a mode (0 off,
+ // 1 item C alone, 2 item C and the tail; unset 2 since 0288): 21 entries, the mode and the tail's kernels as facts.
++// The GPT-OSS routing tops (bias add, argsort, gather, softmax over k) are the catalogue's last entry: the loop
++// runs that arm before the MoE epilogue arms, but a table appended to keeps every earlier entry's id, so a reader of
++// an older trace still names the same fusion.
+ #include "ggml-ftrace.h"
+ 
+ #include <cstdlib>
+ 
+-#define GGML_CL_FUSION_COUNT 22
++#define GGML_CL_FUSION_COUNT 23
+ 
+ struct ggml_cl_fusion_desc {
+     const char * name;
+@@ -26,6 +29,7 @@ struct ggml_cl_fusion_facts {
+     bool         family_ok;               // gpu_family INTEL or ADRENO
+     bool         fuse_ngpt, fuse_cpy_run, fuse_moe_bias_glu, fuse_moe_bias_combine, fuse_moe_combine;
+     bool         fuse_rms_add, fuse_qk_norm_rope, fuse_mm_glu, fuse_mm_bias;
++    bool         fuse_moe_route_gptoss;    // the GPT-OSS routing tops' switch
+     int          fuse_0049, fuse_0050;
+     int          fuse_conv_add;           // GGML_OPENCL_FUSE_CONV_ADD's mode: 0 off, 1 item C alone, 2 item C and the tail
+     const char * env_scale_act;           // getenv("GGML_OPENCL_FUSE_SCALE_ACT"), NULL unset
+@@ -34,6 +38,7 @@ struct ggml_cl_fusion_facts {
+     bool         k_rms_norm_mul_rope, k_sigmoid_mul, k_ssm_conv_add;   // k_ssm_conv_add: both conv-add kernels
+     bool         k_ssm_conv_tail;         // both conv-tail kernels (0283)
+     bool         k_mm_bias;               // the flat q5_0, flat q8_0 and slice-sum kernels all exist
++    bool         k_moe_route;             // the routing tops' kernel
+ };
+ 
+ struct ggml_cl_fusion_verdict {
+@@ -41,7 +46,8 @@ struct ggml_cl_fusion_verdict {
+     const char * reason;   // NULL for ON and for -1
+ };
+ 
+-// the node loop's 22 fusions in loop order, one entry a line: the name its groups carry, its chains, its switch
++// the node loop's 23 fusions in loop order, one entry a line: the name its groups carry, its chains, its switch.
++// The routing tops' arm runs before the MoE epilogue arms and its entry sits last.
+ static const ggml_cl_fusion_desc ggml_cl_fusion_descs[GGML_CL_FUSION_COUNT] = {
+     { "ngpt", "[[\"RMS_NORM\",\"SCALE\",\"SUB\",\"MUL\",\"ADD\",\"RMS_NORM\",\"SCALE\"]]", "GGML_OPENCL_FUSE_NGPT (default on; 0 turns it off)" },
+     { "scale_act", "[[\"SCALE\",\"SILU\"],[\"SCALE\",\"SIGMOID\",\"SCALE\"],[\"SCALE\",\"SIGMOID\"]]", "GGML_OPENCL_FUSE_SCALE_ACT (default on; 0 turns it off)" },
+@@ -65,6 +71,7 @@ static const ggml_cl_fusion_desc ggml_cl_fusion_descs[GGML_CL_FUSION_COUNT] = {
+     { "ssm_conv_silu", "[[\"SSM_CONV\",\"SILU\"]]", "GGML_OPENCL_FUSE_0049 bit 2 (default 7: on)" },
+     { "rms_norm_scale", "[[\"RMS_NORM\",\"SCALE\"]]", "GGML_OPENCL_FUSE_0049 bit 1 (default 7: on)" },
+     { "mul_mat_glu", "[[\"MUL_MAT\",\"MUL_MAT\",\"REGLU\"],[\"MUL_MAT\",\"MUL_MAT\",\"GEGLU\"],[\"MUL_MAT\",\"MUL_MAT\",\"SWIGLU\"],[\"MUL_MAT\",\"MUL_MAT\",\"GEGLU_ERF\"],[\"MUL_MAT\",\"MUL_MAT\",\"GEGLU_QUICK\"],[\"MUL_MAT\",\"MUL_MAT\",\"SWIGLU_CLAMP\"],[\"MUL_MAT\",\"MUL_MAT\",\"SITU\"]]", "GGML_OPENCL_FUSE_MM_GLU (default on; 0 turns it off; Adreno builds only)" },
++    { "moe_route_gptoss", "[[\"ADD\",\"RESHAPE\",\"ARGSORT\",\"VIEW\",\"GET_ROWS\",\"RESHAPE\",\"SOFT_MAX\",\"RESHAPE\"]]", "GGML_OPENCL_FUSE_MOE_ROUTE_GPTOSS (default on; 0 turns it off)" },
+ };
+ 
+ static inline const ggml_cl_fusion_desc * ggml_cl_fusion_table(void) {
+@@ -173,6 +180,10 @@ static inline ggml_cl_fusion_verdict ggml_cl_fusion_state(int id, const ggml_cl_
+             off  = f->fuse_mm_glu ? nullptr : "switched off by GGML_OPENCL_FUSE_MM_GLU";
+             down = f->adreno_build ? nullptr : "path=fallback reason=not-built what=mul_mat_glu";
+             break;
++        case 22:  // moe_route_gptoss: the GPT-OSS routing tops, a kernel of its own program
++            off  = f->fuse_moe_route_gptoss ? nullptr : "switched off by GGML_OPENCL_FUSE_MOE_ROUTE_GPTOSS";
++            down = f->k_moe_route ? nullptr : "path=fallback reason=not-built what=moe_route_gptoss";
++            break;
+         default:  // 5 norm_mul_add, 6 group_norm_mul_add, 13 rms_norm_mul: only GGML_OPENCL_DISABLE_FUSION
+             break;
+     }
+diff --git a/ggml/src/ggml-opencl/ggml-opencl-moe-route.h b/ggml/src/ggml-opencl/ggml-opencl-moe-route.h
+new file mode 100644
+index 000000000..8c3ff88ca
+--- /dev/null
++++ b/ggml/src/ggml-opencl/ggml-opencl-moe-route.h
+@@ -0,0 +1,103 @@
++// ggml-opencl-moe-route.h - the GPT-OSS routing tops' shape answer as one pure function (no cl_ call, no
++// backend state), so a CPU test can feed it a graph node's real facts.
++//
++// The pattern {ADD(the router bias over its logits), RESHAPE(the biased logits a one-element row),
++// ARGSORT(DESC), VIEW(k), GET_ROWS(the k biased logits), RESHAPE(k x tokens), SOFT_MAX(over the k),
++// RESHAPE(1, k, tokens)} collapses into one kernel: per token it adds the bias over n_expert, takes the top
++// k with ggml's own order, gathers those k biased logits, and softmaxes over them in fp32, writing the ids
++// (i32) and the weights (f32). Sorted first and softmaxed over the k: the sibling SOFT_MAX over all
++// experts, then ARGSORT, then the renormalization (ggml_opencl_can_fuse_topk_moe and its sigmoid form) is
++// a different form and never matches this one. The sort and the gather read the same biased tensor: a
++// router whose gather reads the unbiased logits is another shape and is refused by the wiring.
++//
++// The rest is the answer's fixed part: f32 router tensors (probs, bias, the add, the gathered weights) and
++// i32 ids; scale 1 and bias 0 on the softmax, which is what lets the kernel reuse the unfused softmax's
++// own expression; a DESC sort (an ASC sort would give other ids); the ids view at offset 0; dim-0 strides
++// of one element; a contiguous probs table, a contiguous bias and a contiguous weights output; the weights
++// as [1, k, tokens] and the ids as [k, tokens]; and the caps the launch and the arithmetic hold: n_expert
++// at most 256 (the bitonic lanes, a power of two up to 256), k at most 32 and a multiple of 4 (the unfused
++// softmax's 4-wide blocks), tokens at most 65535 (the NDRange's second dimension).
++// The caller fills the facts only it can know from the graph nodes: the ops in order, the strides, the
++// shapes and the softmax's own parameters.
++#ifndef GGML_OPENCL_MOE_ROUTE_H
++#define GGML_OPENCL_MOE_ROUTE_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++#include "ggml.h"
++
++enum ggml_cl_moe_route_kind {
++    GGML_CL_MOE_ROUTE_NO = 0,
++    GGML_CL_MOE_ROUTE_YES,
++};
++
++// the span's nodes in graph order: the ADD is the lead the node loop reaches, then the six that follow
++#define GGML_CL_MOE_ROUTE_OPS 8
++
++// the caps the launch and the arithmetic hold: the bitonic lanes (a power of two up to this), the softmax's
++// 4-wide blocks, and the NDRange's second dimension
++#define GGML_CL_MOE_ROUTE_MAX_EXPERT 256
++#define GGML_CL_MOE_ROUTE_MAX_TOKENS 65535
++
++struct ggml_cl_moe_route_args {
++    enum ggml_op ops[GGML_CL_MOE_ROUTE_OPS];    // in graph order, ops[0] the ADD, ops[1] its reshape
++    float        sm_scale, sm_bias;             // the SOFT_MAX node's op_params[0], [1]
++    int          sm_has_src1, sm_has_src2;      // a mask or a max-bias operand
++    enum ggml_type t_probs, t_bias, t_add, t_ids, t_sm, t_w;
++    int64_t      n_expert;                      // the ADD's ne[0]
++    int64_t      n_tokens;                      // the ADD's ne[1]
++    int64_t      k;                             // the ids VIEW's ne[0]
++    int64_t      w_ne0, w_ne1, w_ne2;           // the weights: 1, k, n_tokens
++    int64_t      ids_ne1;                       // the ids: ..., n_tokens
++    int          sort_desc;                     // ARGSORT's op_params[0] == GGML_SORT_ORDER_DESC
++    size_t       ids_view_offs;                 // the ids VIEW's view_offs
++    int          nb0_elem_probs, nb0_elem_bias, nb0_elem_ids, nb0_elem_w;   // dim 0 is one element
++    int          contig_probs, contig_bias, contig_w;
++};
++
++static inline enum ggml_cl_moe_route_kind ggml_cl_moe_route(const struct ggml_cl_moe_route_args * a) {
++    static const enum ggml_op want[GGML_CL_MOE_ROUTE_OPS] = {
++        GGML_OP_ADD, GGML_OP_RESHAPE, GGML_OP_ARGSORT, GGML_OP_VIEW, GGML_OP_GET_ROWS, GGML_OP_RESHAPE,
++        GGML_OP_SOFT_MAX, GGML_OP_RESHAPE,
++    };
++    for (int i = 0; i < GGML_CL_MOE_ROUTE_OPS; ++i) {
++        if (a->ops[i] != want[i]) {
++            return GGML_CL_MOE_ROUTE_NO;
++        }
++    }
++    // sorted first (DESC) and softmaxed over the k: the sibling form softmaxes over all experts first
++    if (!a->sort_desc || a->ids_view_offs != 0) {
++        return GGML_CL_MOE_ROUTE_NO;
++    }
++    if (a->sm_has_src1 || a->sm_has_src2 || a->sm_scale != 1.0f || a->sm_bias != 0.0f) {
++        return GGML_CL_MOE_ROUTE_NO;
++    }
++    if (a->t_probs != GGML_TYPE_F32 || a->t_bias != GGML_TYPE_F32 || a->t_add != GGML_TYPE_F32 ||
++        a->t_sm != GGML_TYPE_F32 || a->t_w != GGML_TYPE_F32 || a->t_ids != GGML_TYPE_I32) {
++        return GGML_CL_MOE_ROUTE_NO;
++    }
++    if (!a->nb0_elem_probs || !a->nb0_elem_bias || !a->nb0_elem_ids || !a->nb0_elem_w) {
++        return GGML_CL_MOE_ROUTE_NO;
++    }
++    if (!a->contig_probs || !a->contig_bias || !a->contig_w) {
++        return GGML_CL_MOE_ROUTE_NO;
++    }
++    if (a->n_expert <= 0 || a->n_expert > GGML_CL_MOE_ROUTE_MAX_EXPERT) {
++        return GGML_CL_MOE_ROUTE_NO;
++    }
++    if (a->n_tokens <= 0 || a->n_tokens > GGML_CL_MOE_ROUTE_MAX_TOKENS) {
++        return GGML_CL_MOE_ROUTE_NO;
++    }
++    // the softmax over the k runs the unfused kernel's 4-wide blocks: a k off that width takes the other
++    // softmax kernel, whose lane plan this kernel does not copy
++    if (a->k < 4 || a->k > 32 || a->k % 4 != 0) {
++        return GGML_CL_MOE_ROUTE_NO;
++    }
++    if (a->w_ne0 != 1 || a->w_ne1 != a->k || a->w_ne2 != a->n_tokens || a->ids_ne1 != a->n_tokens) {
++        return GGML_CL_MOE_ROUTE_NO;
++    }
++    return GGML_CL_MOE_ROUTE_YES;
++}
++
++#endif // GGML_OPENCL_MOE_ROUTE_H
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 43f0c695c..54cd759ff 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -31,6 +31,7 @@
+ #include "ggml-opencl-get-rows-route.h"   // the GET_ROWS type answer, pure (CPU-testable)
+ #include "ggml-opencl-moe-bias-glu.h"   // the MoE bias+GLU fusion's shape answer, pure (CPU-testable)
+ #include "ggml-opencl-mm-bias.h"   // the dense MUL_MAT + ADD bias epilogue's shape answer, pure (CPU-testable)
++#include "ggml-opencl-moe-route.h"   // the GPT-OSS routing tops' shape answer, pure (CPU-testable)
+ #include <cstdarg>
+ #include <cstdio>
+ #include "ggml-backend-impl.h"
+@@ -1181,6 +1182,9 @@ struct ggml_backend_opencl_context {
+     // whether to fold the MoE down-projection bias add into the combine
+     cl_uint fuse_moe_bias_combine;
+ 
++    // whether to fold the GPT-OSS routing tops (bias add, argsort, gather, softmax over k) into one kernel
++    cl_uint fuse_moe_route_gptoss;
++
+     bool adreno_has_large_buffer;
+     bool adreno_use_large_buffer;
+     bool adreno_use_bin_kernels;
+@@ -1772,6 +1776,9 @@ struct ggml_backend_opencl_context {
+     cl_kernel kernel_topk_moe_sigmoid[5] = {};
+     cl_kernel kernel_topk_moe_legacy = nullptr;      // GGML_OPENCL_TOPK_MOE_LEGACY=1: the old work-group-per-token kernel
+     bool topk_moe_legacy = false;
++    // the GPT-OSS routing tops: bias add over n_expert, the top k with ARGSORT's order, the k logits
++    // gathered and softmaxed over, the ids and the weights written (moe_route.cl)
++    cl_kernel kernel_moe_route_gptoss = nullptr;
+     // SCALE -> SILU / SCALE -> SIGMOID -> SCALE fused, Intel
+     cl_kernel kernel_scale_act = nullptr;
+     // Intel: x f16 GEMM on the XMX units (mul_mm_kq_f16.cl), per type, plain
+@@ -3907,6 +3914,23 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+         GGML_LOG_CONT(".");
+     }
+ 
++    // moe_route (the GPT-OSS routing tops in one kernel: bias add, argsort, gather, softmax over k). Its own
++    // program and the general compile options: the softmax phase must be compiled as the unfused softmax
++    // program is, so exp and the division are the same code.
++    {
++#ifdef GGML_OPENCL_EMBED_KERNELS
++        const std::string kernel_src {
++            #include "moe_route.cl.h"
++        };
++#else
++        const std::string kernel_src = read_file("moe_route.cl");
++#endif
++        cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
++        CL_CHECK((backend_ctx->kernel_moe_route_gptoss = clCreateKernel(prog, "kernel_moe_route_gptoss", &err), err));
++        CL_CHECK(clReleaseProgram(prog));
++        GGML_LOG_CONT(".");
++    }
++
+     // tri
+     {
+ #ifdef GGML_OPENCL_EMBED_KERNELS
+@@ -13846,6 +13870,9 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
+     static const char * fuse_moe_combine_env = getenv("GGML_OPENCL_FUSE_MOE_COMBINE");
+     backend_ctx->fuse_moe_combine = fuse_moe_combine_env == NULL ? 1 : (atoi(fuse_moe_combine_env) != 0);
+ 
++    static const char * fuse_moe_route_gptoss_env = getenv("GGML_OPENCL_FUSE_MOE_ROUTE_GPTOSS");
++    backend_ctx->fuse_moe_route_gptoss = fuse_moe_route_gptoss_env == NULL ? 1 : (atoi(fuse_moe_route_gptoss_env) != 0);
++
+     static const char * fuse_cpy_run_env = getenv("GGML_OPENCL_FUSE_CPY_RUN");
+     backend_ctx->fuse_cpy_run = fuse_cpy_run_env == NULL ? 1 : (atoi(fuse_cpy_run_env) != 0);
+ 
+@@ -16466,6 +16493,166 @@ static void ggml_cl_topk_moe_sigmoid_fused(ggml_backend_t backend, ggml_cgraph *
+     backend_ctx->enqueue_ndrange_kernel(kk, 1, gws, lws, n[wnode]);
+ }
+ 
++// The GPT-OSS routing tops: ADD (the selection bias over the router logits), ARGSORT (DESC), VIEW (the
++// k ids), GET_ROWS (the k logits), RESHAPE (k x tokens), SOFT_MAX (over the k), RESHAPE (1, k, tokens).
++// Seven nodes from the ADD; the router's MUL_MAT and the reshape of the unbiased probs stay what they are
++// (the reshape is a no-launch node the loop skips before it reaches the ADD, and the kernel reads the
++// router's tensor straight). The span ends on the first k nodes of the argsort and on the softmax's own
++// k x tokens tensor, which is where the combine reads the weights.
++//
++// The sibling form is disjoint, by its first node: ggml_opencl_can_fuse_topk_moe and its sigmoid twin
++// take SOFT_MAX over ALL experts first, then ARGSORT, then the renormalization (SUM_ROWS, CLAMP or
++// SCALE, DIV) -- a SOFT_MAX or SIGMOID window. This one sorts first and softmaxes over the k (the
++// GPT-OSS OAI gating), so its window starts at an ADD and the two never match the same nodes.
++static bool ggml_opencl_can_fuse_moe_route_gptoss(const ggml_backend_opencl_context * backend_ctx,
++                                                  const ggml_cgraph * cgraph, int i) {
++    static const char * env = getenv("GGML_OPENCL_FUSE_MOE_ROUTE_GPTOSS");
++    if (backend_ctx->kernel_moe_route_gptoss == nullptr || (env != nullptr && atoi(env) == 0) ||
++        i + GGML_CL_MOE_ROUTE_OPS > cgraph->n_nodes) {
++        return false;
++    }
++    static const enum ggml_op ops[GGML_CL_MOE_ROUTE_OPS] = { GGML_OP_ADD, GGML_OP_RESHAPE, GGML_OP_ARGSORT,
++                                                             GGML_OP_VIEW, GGML_OP_GET_ROWS, GGML_OP_RESHAPE,
++                                                             GGML_OP_SOFT_MAX, GGML_OP_RESHAPE };
++    // the two outputs the graph keeps reading: the ids view and the weights' closing reshape
++    const int outs[2] = { i + 3, i + 7 };
++    if (!ggml_can_fuse_subgraph(cgraph, i, GGML_CL_MOE_ROUTE_OPS, ops, outs, 2)) {
++        return false;
++    }
++
++    ggml_tensor ** n = cgraph->nodes + i;
++    const ggml_tensor * add   = n[0];
++    const ggml_tensor * table = n[1];
++    const ggml_tensor * sort  = n[2];
++    const ggml_tensor * view  = n[3];
++    const ggml_tensor * rows  = n[4];
++    const ggml_tensor * krows = n[5];
++    const ggml_tensor * soft  = n[6];
++    const ggml_tensor * merge = n[7];
++
++    // Wiring: the bias add over the router's logits, the biased tensor reshaped to a one-element row, the
++    // sort and the gather both over the biased tensor (that is what build_moe_ffn hands: for the gating
++    // form without a separate selection bias, probs is the biased logits and both read it), the softmax
++    // over the gathered rows, and the closing reshape of its output.
++    const ggml_tensor * logits = add->src[0];
++    const ggml_tensor * bias   = add->src[1];
++    if (logits == nullptr || bias == nullptr) {
++        return false;
++    }
++    if (table->src[0] != add || table->ne[0] != 1 || table->ne[1] != add->ne[0] || table->ne[2] != add->ne[1]) {
++        return false;
++    }
++    if (sort->src[0] != add || view->src[0] != sort || rows->src[0] != table || rows->src[1] != view ||
++        krows->src[0] != rows || soft->src[0] != krows || merge->src[0] != soft) {
++        return false;
++    }
++    if (soft->src[1] != nullptr || soft->src[2] != nullptr) {
++        return false;
++    }
++    if (bias->ne[0] != logits->ne[0] || bias->ne[1] != 1) {
++        return false;
++    }
++    const int64_t n_expert = logits->ne[0], n_tokens = logits->ne[1], k = view->ne[0];
++    int ne00_pad = 1;
++    while (ne00_pad < n_expert) {
++        ne00_pad *= 2;
++    }
++    if ((size_t) ne00_pad > backend_ctx->get_kernel_workgroup_size(backend_ctx->kernel_moe_route_gptoss)) {
++        return false;
++    }
++
++    // The rest is the shape rule: types, strides, the softmax's parameters, the sort order, the caps.
++    struct ggml_cl_moe_route_args a;
++    std::memset(&a, 0, sizeof a);
++    for (int j = 0; j < GGML_CL_MOE_ROUTE_OPS; ++j) {
++        a.ops[j] = ops[j];
++    }
++    memcpy(&a.sm_scale, (const float *) soft->op_params + 0, sizeof(float));
++    memcpy(&a.sm_bias,  (const float *) soft->op_params + 1, sizeof(float));
++    a.sm_has_src1      = soft->src[1] != nullptr ? 1 : 0;
++    a.sm_has_src2      = soft->src[2] != nullptr ? 1 : 0;
++    a.t_probs          = logits->type;
++    a.t_bias           = bias->type;
++    a.t_add            = add->type;
++    a.t_ids            = view->type;
++    a.t_sm             = soft->type;
++    a.t_w              = merge->type;
++    a.n_expert         = n_expert;
++    a.n_tokens         = n_tokens;
++    a.k                = k;
++    a.w_ne0            = merge->ne[0];
++    a.w_ne1            = merge->ne[1];
++    a.w_ne2            = merge->ne[2];
++    a.ids_ne1          = view->ne[1];
++    a.sort_desc        = ggml_get_op_params_i32(sort, 0) == GGML_SORT_ORDER_DESC ? 1 : 0;
++    a.ids_view_offs    = view->view_offs;
++    a.nb0_elem_probs   = logits->nb[0] == sizeof(float) ? 1 : 0;
++    a.nb0_elem_bias    = bias->nb[0] == sizeof(float) ? 1 : 0;
++    a.nb0_elem_ids     = view->nb[0] == sizeof(int32_t) ? 1 : 0;
++    a.nb0_elem_w       = soft->nb[0] == sizeof(float) ? 1 : 0;
++    a.contig_probs     = ggml_is_contiguous(logits) ? 1 : 0;
++    a.contig_bias      = ggml_is_contiguous(bias) ? 1 : 0;
++    a.contig_w         = ggml_is_contiguous(soft) ? 1 : 0;
++
++    return ggml_cl_moe_route(&a) == GGML_CL_MOE_ROUTE_YES;
++}
++
++// bias add + the argsort's top k + the gather + the softmax over the k, one launch. See
++// ggml_opencl_can_fuse_moe_route_gptoss.
++static void ggml_cl_moe_route_gptoss_fused(ggml_backend_t backend, ggml_cgraph * cgraph, int i) {
++    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *) backend->context;
++    ggml_tensor ** n = cgraph->nodes + i;
++    const ggml_tensor * probs = n[0]->src[0];
++    const ggml_tensor * bias  = n[0]->src[1];
++    const ggml_tensor * ids   = n[3];   // the k-id view over the argsort: writes there are the argsort's
++    const ggml_tensor * soft  = n[6];   // nb[1] == k*4: the closing reshape is a view of it at nb[1] == 4
++    const ggml_tensor * merge = n[7];
++
++    ggml_tensor_extra_cl * ep = (ggml_tensor_extra_cl *) probs->extra;
++    ggml_tensor_extra_cl * eb = (ggml_tensor_extra_cl *) bias->extra;
++    ggml_tensor_extra_cl * ei = (ggml_tensor_extra_cl *) ids->extra;
++    ggml_tensor_extra_cl * ew = (ggml_tensor_extra_cl *) soft->extra;
++    GGML_ASSERT(ep != nullptr && eb != nullptr && ei != nullptr && ew != nullptr);
++
++    const cl_ulong offp = ep->offset + probs->view_offs, offb = eb->offset + bias->view_offs,
++                   offi = ei->offset + ids->view_offs,  offw = ew->offset + soft->view_offs;
++    const cl_ulong nbp1 = probs->nb[1], nbi1 = ids->nb[1], nbw1 = soft->nb[1];
++    const int n_expert = (int) probs->ne[0], k = (int) ids->ne[0], n_tokens = (int) probs->ne[1];
++    float scale;
++    memcpy(&scale, (const float *) soft->op_params + 0, sizeof(float));
++
++    int ne00_pad = 1;
++    while (ne00_pad < n_expert) {
++        ne00_pad *= 2;
++    }
++
++    cl_kernel kk = backend_ctx->kernel_moe_route_gptoss;
++    int a = 0;
++    CL_CHECK(clSetKernelArg(kk, a++, sizeof(cl_mem),   &ep->data_device));
++    CL_CHECK(clSetKernelArg(kk, a++, sizeof(cl_ulong), &offp));
++    CL_CHECK(clSetKernelArg(kk, a++, sizeof(cl_ulong), &nbp1));
++    CL_CHECK(clSetKernelArg(kk, a++, sizeof(cl_mem),   &eb->data_device));
++    CL_CHECK(clSetKernelArg(kk, a++, sizeof(cl_ulong), &offb));
++    CL_CHECK(clSetKernelArg(kk, a++, sizeof(cl_mem),   &ei->data_device));
++    CL_CHECK(clSetKernelArg(kk, a++, sizeof(cl_ulong), &offi));
++    CL_CHECK(clSetKernelArg(kk, a++, sizeof(cl_ulong), &nbi1));
++    CL_CHECK(clSetKernelArg(kk, a++, sizeof(cl_mem),   &ew->data_device));
++    CL_CHECK(clSetKernelArg(kk, a++, sizeof(cl_ulong), &offw));
++    CL_CHECK(clSetKernelArg(kk, a++, sizeof(cl_ulong), &nbw1));
++    CL_CHECK(clSetKernelArg(kk, a++, sizeof(int),      &n_expert));
++    CL_CHECK(clSetKernelArg(kk, a++, sizeof(int),      &k));
++    CL_CHECK(clSetKernelArg(kk, a++, sizeof(int),      &n_tokens));
++    CL_CHECK(clSetKernelArg(kk, a++, sizeof(int),      &ne00_pad));
++    const int order = GGML_SORT_ORDER_DESC;
++    CL_CHECK(clSetKernelArg(kk, a++, sizeof(int),      &order));
++    CL_CHECK(clSetKernelArg(kk, a++, sizeof(float),    &scale));
++    CL_CHECK(clSetKernelArg(kk, a++, ne00_pad*sizeof(float), nullptr));
++    CL_CHECK(clSetKernelArg(kk, a++, ne00_pad*sizeof(int),   nullptr));
++    size_t gws[] = { (size_t) ne00_pad, (size_t) n_tokens, 1 };
++    size_t lws[] = { (size_t) ne00_pad, 1, 1 };
++    backend_ctx->enqueue_ndrange_kernel(kk, 2, gws, lws, merge);
++}
++
+ // SCALE (s, bias b) -> SILU, or SCALE -> SIGMOID [-> SCALE (s2, no bias)], on
+ // contiguous f32 of one shape: the count of nodes fused (0: none)
+ // Fold a dense line matvec's bias add into the matvec's store: MUL_MAT + ADD(mm, bias) as one
+@@ -17095,6 +17282,7 @@ static ggml_cl_fusion_facts ggml_cl_fusion_facts_of(const ggml_backend_opencl_co
+     f.fuse_moe_bias_glu     = backend_ctx->fuse_moe_bias_glu != 0;
+     f.fuse_moe_bias_combine = backend_ctx->fuse_moe_bias_combine != 0;
+     f.fuse_moe_combine      = backend_ctx->fuse_moe_combine != 0;
++    f.fuse_moe_route_gptoss = backend_ctx->fuse_moe_route_gptoss != 0;
+     f.fuse_rms_add          = backend_ctx->fuse_rms_add;
+     f.fuse_qk_norm_rope     = backend_ctx->fuse_qk_norm_rope;
+     f.fuse_conv_add         = backend_ctx->fuse_conv_add;
+@@ -17109,6 +17297,7 @@ static ggml_cl_fusion_facts ggml_cl_fusion_facts_of(const ggml_backend_opencl_co
+     f.k_cpy_run             = backend_ctx->kernel_cpy_f32_f32_run != nullptr;
+     f.k_topk_moe            = backend_ctx->kernel_topk_moe[4] != nullptr;
+     f.k_topk_moe_sigmoid    = backend_ctx->kernel_topk_moe_sigmoid[4] != nullptr;
++    f.k_moe_route           = backend_ctx->kernel_moe_route_gptoss != nullptr;
+     f.k_rms_norm_mul_rope   = backend_ctx->kernel_rms_norm_mul_rope_multi != nullptr;
+     f.k_sigmoid_mul         = backend_ctx->kernel_sigmoid_mul_f32 != nullptr;
+     f.k_ssm_conv_add        = backend_ctx->kernel_ssm_conv_add_f32_f32 != nullptr &&
+@@ -17537,6 +17726,18 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+             i += 2;
+             continue;
+         }
++        // The GPT-OSS routing tops in one kernel: the bias add over the router logits, the argsort's top k,
++        // the gather of those k logits and the softmax over them, with the ids and the weights written.
++        // Its window starts at the bias ADD, which no other MoE arm's first node is, and it runs before the
++        // combine arms so the routing leaves the per-node dispatches. Opt out GGML_OPENCL_FUSE_MOE_ROUTE_GPTOSS=0.
++        if (backend_ctx->fuse_moe_route_gptoss && !backend_ctx->disable_fusion &&
++            ggml_opencl_can_fuse_moe_route_gptoss(backend_ctx, cgraph, i)) {
++            ggml_cl_moe_route_gptoss_fused(backend, cgraph, i);
++            ggml_cl_ftrace_fused(backend_ctx, i, i + GGML_CL_MOE_ROUTE_OPS - 1, "moe_route_gptoss");
++            i += GGML_CL_MOE_ROUTE_OPS - 1;
++            continue;
++        }
++
+         // Fuse the MoE combine: router-weight mul + cross-expert add chain ->
+         // one weighted-sum-across-experts kernel.
+         // Fold the gpt-oss MoE bias epilogue: add_id(gate_bias) + add_id(up_bias) +
+diff --git a/ggml/src/ggml-opencl/kernels/moe_route.cl b/ggml/src/ggml-opencl/kernels/moe_route.cl
+new file mode 100644
+index 000000000..967882bc6
+--- /dev/null
++++ b/ggml/src/ggml-opencl/kernels/moe_route.cl
+@@ -0,0 +1,146 @@
++// The GPT-OSS routing tops in one kernel: per token, bias add over n_expert, the top k with ggml's own
++// order, the k logits gathered, and softmax over them in fp32, writing the ids (i32) and the weights (f32).
++// One node of the graph replaces ADD, RESHAPE, ARGSORT, VIEW, GET_ROWS, RESHAPE, SOFT_MAX, RESHAPE, and the
++// gather reads what the graph's GET_ROWS reads: the biased logits, the ADD's output.
++//
++// The order is argsort.cl's, copied: a bitonic network over the padded lanes, initial indices 0..pad-1,
++// strict comparisons and no swap on equal values, so a tie falls exactly as the unfused ARGSORT leaves it
++// (DESC here; an ASC sort is refused before the launch). The padding lanes carry indices >= n_expert and
++// are pushed to the end by the network's own "index >= ne00" conditions, so the first k entries are the
++// ids the graph would have taken. A tie test in the device-free cell pins that rule.
++//
++// The softmax is the unfused one's arithmetic, copied from softmax_4_f32.cl: the k logits are read as
++// 4-wide blocks, one block a lane (lane i00 = get_local_id(0), strided by the local size, which is larger
++// than the block count here), the max is the componentwise fmax then the same fmax tree, exp is
++// exp((x*scale + 0.0f) - max) with scale 1 and no mask, the sums are per lane's s0+s1+s2+s3 and one
++// sub-group reduce of them, and the division is the stored exp divided by that sum. The predicates refuse
++// a softmax with a mask, a max-bias operand, a scale other than 1 or a bias other than 0, and a k off the
++// 4-wide width, so this kernel runs exactly the expression the unfused kernel runs and no lane assignment
++// disagrees with it. No f16 path: every operand is f32.
++
++#ifdef cl_intel_subgroups
++#pragma OPENCL EXTENSION cl_intel_subgroups : enable
++#else
++#pragma OPENCL EXTENSION cl_khr_subgroups : enable
++#endif
++
++#ifdef cl_intel_required_subgroup_size
++#pragma OPENCL EXTENSION cl_intel_required_subgroup_size : enable
++#define INTEL_GPU 1
++#define REQD_SUBGROUP_SIZE_16 __attribute__((intel_reqd_sub_group_size(16)))
++#define REQD_SUBGROUP_SIZE_32 __attribute__((intel_reqd_sub_group_size(32)))
++#elif defined(cl_qcom_reqd_sub_group_size)
++#pragma OPENCL EXTENSION cl_qcom_reqd_sub_group_size : enable
++#define ADRENO_GPU 1
++#define REQD_SUBGROUP_SIZE_64  __attribute__((qcom_reqd_sub_group_size("half")))
++#define REQD_SUBGROUP_SIZE_128 __attribute__((qcom_reqd_sub_group_size("full")))
++#endif
++
++#define SWAP(x, y, T) { T tmp = (x); (x) = (y); (y) = tmp; }
++
++enum ggml_sort_order {
++    GGML_SORT_ORDER_ASC,
++    GGML_SORT_ORDER_DESC,
++};
++
++kernel void kernel_moe_route_gptoss(
++        global char * probs,       ulong offset_p, ulong nb1_p,
++        global char * bias,        ulong offset_b,
++        global char * ids,         ulong offset_i, ulong nb1_i,
++        global char * w,           ulong offset_w, ulong nb1_w,
++        const int     n_expert,
++        const int     k,
++        const int     n_tokens,
++        const int     ne00_pad,
++        const int     order,
++        const float   scale,
++        local float * s_val,
++        local int   * s_idx
++) {
++    const int col = get_local_id(0);   // the expert lane
++    const int row = get_group_id(1);   // the token
++
++    if (col >= ne00_pad || row >= n_tokens) {
++        return;   // the launch is exact; the rounding tail has no work
++    }
++
++    global const float * pp = (global const float *)(probs + offset_p + row*nb1_p);
++    global const float * pb = (global const float *)(bias + offset_b);
++
++    // the selection logits: kernel_add's f32 sum, singles this time
++    s_val[col] = col < n_expert ? pp[col] + pb[col] : 0.0f;
++    s_idx[col] = col;
++
++    barrier(CLK_LOCAL_MEM_FENCE);
++
++    // argsort.cl's network, the values from s_val
++    for (int kb = 2; kb <= ne00_pad; kb *= 2) {
++        for (int j = kb / 2; j > 0; j /= 2) {
++            const int ixj = col ^ j;
++            if (ixj > col) {
++                if ((col & kb) == 0) {
++                    if (s_idx[col] >= n_expert ||
++                        (s_idx[ixj] < n_expert && (order == GGML_SORT_ORDER_ASC ?
++                            s_val[s_idx[col]] > s_val[s_idx[ixj]] :
++                            s_val[s_idx[col]] < s_val[s_idx[ixj]]))
++                    ) {
++                        SWAP(s_idx[col], s_idx[ixj], int);
++                    }
++                } else {
++                    if (s_idx[ixj] >= n_expert ||
++                        (s_idx[col] < n_expert && (order == GGML_SORT_ORDER_ASC ?
++                            s_val[s_idx[col]] < s_val[s_idx[ixj]] :
++                            s_val[s_idx[col]] > s_val[s_idx[ixj]]))
++                    ) {
++                        SWAP(s_idx[col], s_idx[ixj], int);
++                    }
++                }
++            }
++            barrier(CLK_LOCAL_MEM_FENCE);
++        }
++    }
++
++    global int * pi = (global int *)(ids + offset_i + row*nb1_i);
++    if (col < k) {
++        pi[col] = s_idx[col];
++    }
++
++    // the softmax over the k gathered logits, softmax_4_f32.cl's arithmetic. The gather reads the biased
++    // logits (the ADD's output), which is what the graph's GET_ROWS reads: s_val holds probs + bias.
++    const int blocks = k / 4;
++    float4 lv = (float4)(0.0f);
++    if (col < blocks) {
++        lv = (float4)(s_val[s_idx[4*col + 0]], s_val[s_idx[4*col + 1]],
++                      s_val[s_idx[4*col + 2]], s_val[s_idx[4*col + 3]]);
++    }
++
++    // parallel max: one block a lane (the block count is under the local size), no mask, no max bias
++    float4 lmax4 = -INFINITY;
++    if (col < blocks) {
++        lmax4 = fmax(lmax4, lv*scale + 0.0f);
++    }
++    float lmax = fmax(fmax(lmax4.s0, lmax4.s1), fmax(lmax4.s2, lmax4.s3));
++    const float max = sub_group_reduce_max(lmax);
++
++    // parallel sum: exp is kept, stored as the destination and divided by the sum below
++    global float * pw = (global float *)(w + offset_w + row*nb1_w);
++    float4 lsum4 = 0.0f;
++    float4 e4 = (float4)(0.0f);
++    if (col < blocks) {
++        e4 = exp((lv*scale + 0.0f) - max);
++        lsum4 += e4;
++        pw[4*col + 0] = e4.s0;
++        pw[4*col + 1] = e4.s1;
++        pw[4*col + 2] = e4.s2;
++        pw[4*col + 3] = e4.s3;
++    }
++    float lsum = lsum4.s0 + lsum4.s1 + lsum4.s2 + lsum4.s3;
++    float sum = sub_group_reduce_add(lsum);
++
++    if (col < blocks) {
++        pw[4*col + 0] /= sum;
++        pw[4*col + 1] /= sum;
++        pw[4*col + 2] /= sum;
++        pw[4*col + 3] /= sum;
++    }
++}
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 6443a4b13..473e19a27 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -371,6 +371,21 @@ if (GGML_OPENCL AND NOT GGML_BACKEND_DL)
+     set_tests_properties(test-opencl-mm-bias-route PROPERTIES LABELS unit)
+ endif()
+ 
++# the GPT-OSS routing tops' shape answer (ggml-opencl-moe-route.h) fed the node-real chain of a decode and
++# a prefill token count, its refusals beside them, the argsort's tie rule, the kernel's copied arithmetic and
++# a text audit of the predicate and the arm. Device-free.
++if (GGML_OPENCL AND NOT GGML_BACKEND_DL)
++    add_executable(test-opencl-moe-route test-opencl-moe-route.cpp)
++    target_include_directories(test-opencl-moe-route PRIVATE
++        ${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl)
++    target_link_libraries(test-opencl-moe-route PRIVATE ggml-base)
++    target_compile_definitions(test-opencl-moe-route PRIVATE
++        MOE_ROUTE_OPENCL_SRC_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp"
++        MOE_ROUTE_KERNEL_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/kernels/moe_route.cl")
++    add_test(NAME test-opencl-moe-route COMMAND $<TARGET_FILE:test-opencl-moe-route>)
++    set_tests_properties(test-opencl-moe-route PROPERTIES LABELS unit)
++endif()
++
+ # the MUL_MAT_ID arm choice (ggml-opencl-mul-mat-id.h) fed GPT-OSS 20B's q5_0 routed experts,
+ # plus a text audit of the decode kernel, the kernel list and the int8 tile. Device-free.
+ if (GGML_OPENCL AND NOT GGML_BACKEND_DL)
+diff --git a/tests/test-opencl-fusions.cpp b/tests/test-opencl-fusions.cpp
+index f2aae9a36..9036b0b90 100644
+--- a/tests/test-opencl-fusions.cpp
++++ b/tests/test-opencl-fusions.cpp
+@@ -28,6 +28,8 @@
+ // The dense mm-bias arm adds the 22nd entry: mm_bias after moe_combine, the MUL_MAT -> ADD of a per-row bias
+ // folded into the matvec's store, switch GGML_OPENCL_FUSE_MM_BIAS (default on). S36 is the switch off, S37 a
+ // missing kernel of the trio.
++// The routing tops (bias add over the router logits, the biased tensor's reshape, argsort, gather, softmax
++// over k) are the table's 23rd entry, last; S38/S39 its two states.
+ #include "ggml-opencl-fusions.h"
+ 
+ #include <cstdio>
+@@ -48,8 +50,9 @@ static bool same(const char * a, const char * b) {
+ }
+ 
+ // ---------------------------------------------------------------------------------------------
+-// the expected catalogue: the node loop's 22 fusions in loop order, one entry a line. 0286 wrote 19 of
+-// them into ggml-opencl-fusions.h, 0292 the conv tail's two and the conv entries' switch texts.
++// the expected catalogue: the node loop's 23 fusions in loop order, one entry a line. 0286 wrote 19 of
++// them into ggml-opencl-fusions.h, 0292 the conv tail's two and the conv entries' switch texts, the dense
++// mm-bias arm mm_bias after moe_combine, and the routing tops' arm the last entry.
+ 
+ struct expect {
+     const char * name;
+@@ -80,6 +83,7 @@ static const expect k_expect[GGML_CL_FUSION_COUNT] = {
+     { "ssm_conv_silu", "[[\"SSM_CONV\",\"SILU\"]]", "GGML_OPENCL_FUSE_0049 bit 2 (default 7: on)" },
+     { "rms_norm_scale", "[[\"RMS_NORM\",\"SCALE\"]]", "GGML_OPENCL_FUSE_0049 bit 1 (default 7: on)" },
+     { "mul_mat_glu", "[[\"MUL_MAT\",\"MUL_MAT\",\"REGLU\"],[\"MUL_MAT\",\"MUL_MAT\",\"GEGLU\"],[\"MUL_MAT\",\"MUL_MAT\",\"SWIGLU\"],[\"MUL_MAT\",\"MUL_MAT\",\"GEGLU_ERF\"],[\"MUL_MAT\",\"MUL_MAT\",\"GEGLU_QUICK\"],[\"MUL_MAT\",\"MUL_MAT\",\"SWIGLU_CLAMP\"],[\"MUL_MAT\",\"MUL_MAT\",\"SITU\"]]", "GGML_OPENCL_FUSE_MM_GLU (default on; 0 turns it off; Adreno builds only)" },
++    { "moe_route_gptoss", "[[\"ADD\",\"RESHAPE\",\"ARGSORT\",\"VIEW\",\"GET_ROWS\",\"RESHAPE\",\"SOFT_MAX\",\"RESHAPE\"]]", "GGML_OPENCL_FUSE_MOE_ROUTE_GPTOSS (default on; 0 turns it off)" },
+ };
+ 
+ // the id a name has in this table: the checks name a fusion, never a number
+@@ -118,6 +122,7 @@ static ggml_cl_fusion_facts f0(void) {
+     f.fuse_moe_bias_glu    = true;
+     f.fuse_moe_bias_combine = true;
+     f.fuse_moe_combine     = true;
++    f.fuse_moe_route_gptoss = true;
+     f.fuse_rms_add         = true;
+     f.fuse_mm_bias         = true;
+     f.fuse_qk_norm_rope    = false;   // opt-in
+@@ -137,6 +142,7 @@ static ggml_cl_fusion_facts f0(void) {
+     f.k_ssm_conv_add       = true;
+     f.k_ssm_conv_tail      = true;
+     f.k_mm_bias            = true;
++    f.k_moe_route          = true;
+ 
+     return f;
+ }
+@@ -692,6 +698,28 @@ static void test_state(void) {
+ 
+         expect_state("S37", f, e, 1, 1);
+     }
++
++    // S38: the routing tops' switch off
++    {
++        ggml_cl_fusion_facts f = f0();
++
++        f.fuse_moe_route_gptoss = false;
++
++        static const named e[] = { OFF("moe_route_gptoss", "switched off by GGML_OPENCL_FUSE_MOE_ROUTE_GPTOSS") };
++
++        expect_state("S38", f, e, 1, 1);
++    }
++
++    // S39: its kernel not built
++    {
++        ggml_cl_fusion_facts f = f0();
++
++        f.k_moe_route = false;
++
++        static const named e[] = { DOWN("moe_route_gptoss", "path=fallback reason=not-built what=moe_route_gptoss") };
++
++        expect_state("S39", f, e, 1, 1);
++    }
+ }
+ 
+ // group range: an id outside the table is none of the states (the backend never asks one)
+diff --git a/tests/test-opencl-moe-route.cpp b/tests/test-opencl-moe-route.cpp
+new file mode 100644
+index 000000000..9a40582f7
+--- /dev/null
++++ b/tests/test-opencl-moe-route.cpp
+@@ -0,0 +1,450 @@
++// Device-free tests for the GPT-OSS routing tops' shape answer (ggml-opencl-moe-route.h).
++//
++// The pattern {ADD (the selection bias over the router logits), ARGSORT (DESC), VIEW (the k ids),
++// GET_ROWS (the k logits), RESHAPE (k x tokens), SOFT_MAX (over the k), RESHAPE (1, k, tokens)} is one
++// decode layer's routing chain of GPT-OSS 20B: 4.9 us the argsort, 1.7 us the gather, 1.5 us the softmax,
++// 0.83 us the bias add, and two more dispatches for the reshapes that launch nothing. The fusion runs the
++// seven nodes as one kernel that writes the ids and the weights.
++//
++// T-N builds the node-real chain as build_moe_ffn builds it (K 2880, 32 experts, top-4) for one decode
++// token and for a 20-token prefill, expands it and pins the graph's order (the router's MUL_MAT, the
++// (the ADD, the biased tensor's reshape and its six followers), the fused answer at both token
++// counts, and the refusals beside it (an ASC sort, a k above the caps or off the 4-wide blocks, an f16
++// probs tensor, an ids view with a row offset, an extra node in the span, a softmax with a scale other
++// than 1 or a bias other than 0, a token count above the NDRange's second dimension).
++// T-I is the tie rule: the kernel copies argsort.cl's bitonic network, whose comparisons are strict, so
++// equal values never swap; the cell computes the ids with a copy of that network and pins a two-way tie
++// at the top and a four-way tie at the cut, and the kernel's own comparison text.
++// T-A reads the dispatcher: the predicate asks the pure rule, the graph loop runs the arm before the MoE
++// epilogue arms and reports the fusion under its name, and the sibling routing form is untouched.
++//
++// No GPU, no OpenCL runtime.
++#include "ggml-opencl-moe-route.h"
++
++#include <cstdio>
++#include <cstring>
++#include <fstream>
++#include <sstream>
++#include <string>
++#include <utility>
++#include <vector>
++
++static int g_ok  = 0;
++static int g_bad = 0;
++
++#define CHECK(cond, ...) do { if (cond) { ++g_ok; } else { std::printf("FAIL: "); std::printf(__VA_ARGS__); std::printf("\n"); ++g_bad; } } while (0)
++
++//------------------------------------------------------------------------------
++// the node-real chain
++//------------------------------------------------------------------------------
++
++// GPT-OSS 20B's router: hidden 2880, 32 experts, top-4
++struct route_shape {
++    int64_t n_embd   = 2880;
++    int64_t n_expert = 32;
++    int64_t k        = 4;
++};
++
++struct route_chain {
++    ggml_tensor * probs  = nullptr;   // the router's MUL_MAT: [n_expert, n_tokens]
++    ggml_tensor * bias   = nullptr;   // exp_probs_b: [n_expert, 1]
++    ggml_tensor * add    = nullptr;   // the biased selection logits: [n_expert, n_tokens]
++    ggml_tensor * sort   = nullptr;   // ARGSORT over the biased logits: [n_expert, n_tokens] i32
++    ggml_tensor * view   = nullptr;   // the k ids: [k, n_tokens]
++    ggml_tensor * rows   = nullptr;   // the gathered k logits: [1, k, n_tokens]
++    ggml_tensor * krows  = nullptr;   // the k rows: [k, n_tokens]
++    ggml_tensor * soft   = nullptr;   // the softmax over the k: [k, n_tokens]
++    ggml_tensor * merge  = nullptr;   // the closing reshape: [1, k, n_tokens]
++};
++
++// the chain in build_moe_ffn's own order of calls for the gating form without a separate selection bias
++// (GPT-OSS): the router, the bias add (the router's own bias), argsort_top_k on the biased logits, the
++// reshape of the BIASED tensor to a one-element row (the graph's gather reads that one), the gather, the
++// reshape to the k rows, the softmax over them and the reshape back. Measured on a decode layer: the
++// gather's table is a reshape of the ADD's output, not of the router's matmul.
++static route_chain chain_of(ggml_context * ctx, int64_t n_tokens, const route_shape & s = route_shape()) {
++    route_chain c;
++    ggml_tensor * cur  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, s.n_embd, n_tokens);
++    ggml_tensor * gate = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, s.n_embd, s.n_expert);
++    c.probs = ggml_mul_mat(ctx, gate, cur);
++    c.bias  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, s.n_expert, 1);
++    c.add   = ggml_add(ctx, c.probs, c.bias);
++    c.view  = ggml_argsort_top_k(ctx, c.add, (int) s.k);
++    c.sort  = c.view->src[0];
++    ggml_tensor * table = ggml_reshape_3d(ctx, c.add, 1, s.n_expert, n_tokens);
++    c.rows  = ggml_get_rows(ctx, table, c.view);
++    c.krows = ggml_reshape_2d(ctx, c.rows, s.k, n_tokens);
++    c.soft  = ggml_soft_max(ctx, c.krows);
++    c.merge = ggml_reshape_3d(ctx, c.soft, 1, s.k, n_tokens);
++    return c;
++}
++
++// the facts the dispatcher reads off the chain
++static struct ggml_cl_moe_route_args args_of(const route_chain & c) {
++    struct ggml_cl_moe_route_args a;
++    std::memset(&a, 0, sizeof a);
++    static const enum ggml_op ops[GGML_CL_MOE_ROUTE_OPS] = {
++        GGML_OP_ADD, GGML_OP_RESHAPE, GGML_OP_ARGSORT, GGML_OP_VIEW, GGML_OP_GET_ROWS, GGML_OP_RESHAPE,
++        GGML_OP_SOFT_MAX, GGML_OP_RESHAPE,
++    };
++    std::memcpy(a.ops, ops, sizeof a.ops);
++    std::memcpy(&a.sm_scale, (const float *) c.soft->op_params + 0, sizeof(float));
++    std::memcpy(&a.sm_bias,  (const float *) c.soft->op_params + 1, sizeof(float));
++    a.sm_has_src1    = c.soft->src[1] != nullptr ? 1 : 0;
++    a.sm_has_src2    = c.soft->src[2] != nullptr ? 1 : 0;
++    a.t_probs        = c.probs->type;
++    a.t_bias         = c.bias->type;
++    a.t_add          = c.add->type;
++    a.t_ids          = c.view->type;
++    a.t_sm           = c.soft->type;
++    a.t_w            = c.merge->type;
++    a.n_expert       = c.add->ne[0];
++    a.n_tokens       = c.add->ne[1];
++    a.k              = c.view->ne[0];
++    a.w_ne0          = c.merge->ne[0];
++    a.w_ne1          = c.merge->ne[1];
++    a.w_ne2          = c.merge->ne[2];
++    a.ids_ne1        = c.view->ne[1];
++    a.sort_desc      = ((const int32_t *) c.sort->op_params)[0] == GGML_SORT_ORDER_DESC ? 1 : 0;
++    a.ids_view_offs  = c.view->view_offs;
++    a.nb0_elem_probs = c.probs->nb[0] == sizeof(float) ? 1 : 0;
++    a.nb0_elem_bias  = c.bias->nb[0] == sizeof(float) ? 1 : 0;
++    a.nb0_elem_ids   = c.view->nb[0] == sizeof(int32_t) ? 1 : 0;
++    a.nb0_elem_w     = c.soft->nb[0] == sizeof(float) ? 1 : 0;
++    a.contig_probs   = ggml_is_contiguous(c.probs) ? 1 : 0;
++    a.contig_bias    = ggml_is_contiguous(c.bias) ? 1 : 0;
++    a.contig_w       = ggml_is_contiguous(c.soft) ? 1 : 0;
++    return a;
++}
++
++static enum ggml_cl_moe_route_kind route_of(const route_chain & c) {
++    const struct ggml_cl_moe_route_args a = args_of(c);
++    return ggml_cl_moe_route(&a);
++}
++
++// the span's lead in the graph's node list: the ADD over the router's logits; the biased tensor's reshape
++// follows the ADD, because the graph's gather reads that one
++static int lead_index(const ggml_cgraph * gf, const ggml_tensor * add) {
++    for (int i = 0; i < ggml_graph_n_nodes(const_cast<ggml_cgraph *>(gf)); i++) {
++        if (ggml_graph_node(const_cast<ggml_cgraph *>(gf), i) == add) {
++            return i;
++        }
++    }
++    return -1;
++}
++
++static void t_node_real(void) {
++    ggml_init_params params = { 16u * 1024u * 1024u, nullptr, /*no_alloc*/ true };
++    ggml_context * ctx = ggml_init(params);
++    if (ctx == nullptr) {
++        std::printf("FAIL: ggml_init\n");
++        ++g_bad;
++        return;
++    }
++
++    // the chain's own shapes: the router logits, the biased copy, the k ids, the gathered k logits and the
++    // weights the combine reads
++    {
++        const route_chain c = chain_of(ctx, 1);
++        CHECK(c.probs->ne[0] == 32 && c.probs->ne[1] == 1, "a decode router tensor is [32, 1]");
++        CHECK(c.bias->ne[0] == 32 && c.bias->ne[1] == 1 && c.bias->ne[2] == 1, "the selection bias is [32, 1]");
++        CHECK(c.add->ne[0] == 32 && c.add->ne[1] == 1, "the biased logits are [32, 1]");
++        CHECK(c.sort->op == GGML_OP_ARGSORT && c.sort->type == GGML_TYPE_I32, "the sort is an i32 argsort");
++        CHECK(c.view->op == GGML_OP_VIEW && c.view->ne[0] == 4 && c.view->view_offs == 0, "the ids view is [4, 1] at offset 0");
++        CHECK(c.rows->ne[0] == 1 && c.rows->ne[1] == 4 && c.rows->ne[2] == 1, "the gathered logits are [1, 4, 1]");
++        CHECK(c.krows->ne[0] == 4 && c.krows->ne[1] == 1, "the softmax's input rows are [4, 1]");
++        CHECK(c.merge->ne[0] == 1 && c.merge->ne[1] == 4 && c.merge->ne[2] == 1, "the weights are [1, 4, 1]");
++        CHECK(args_of(c).sm_scale == 1.0f && args_of(c).sm_bias == 0.0f, "the softmax's scale is 1 and its bias 0");
++    }
++
++    // the graph's order, as a decode layer of GPT-OSS builds it: the router, the ADD lead, the biased
++    // tensor's reshape, the sort, the ids view, the gather, the k rows, the softmax, the closing reshape
++    {
++        const route_chain c = chain_of(ctx, 1);
++        ggml_cgraph * gf = ggml_new_graph(ctx);
++        ggml_build_forward_expand(gf, c.merge);
++        CHECK(ggml_graph_n_nodes(gf) == 9, "the chain is nine nodes (MUL_MAT, ADD, RESHAPE, ARGSORT, VIEW, GET_ROWS, RESHAPE, SOFT_MAX, RESHAPE)");
++        const int lead = lead_index(gf, c.add);
++        CHECK(lead == 1, "the ADD is the graph's second node, right after the router matmul");
++        if (lead >= 0) {
++            const ggml_tensor * table = ggml_graph_node(gf, lead + 1);
++            CHECK(table != nullptr && table->op == GGML_OP_RESHAPE && table->src[0] == c.add,
++                  "the biased tensor's reshape sits right after the ADD");
++            CHECK(ggml_graph_node(gf, lead + 0) == c.add,     "the lead is the ADD");
++            CHECK(ggml_graph_node(gf, lead + 1) == table,     "then the biased tensor's RESHAPE");
++            CHECK(ggml_graph_node(gf, lead + 2) == c.sort,    "then ARGSORT");
++            CHECK(ggml_graph_node(gf, lead + 3) == c.view,    "then VIEW");
++            CHECK(ggml_graph_node(gf, lead + 4) == c.rows,    "then GET_ROWS");
++            CHECK(ggml_graph_node(gf, lead + 5) == c.krows,   "then RESHAPE");
++            CHECK(ggml_graph_node(gf, lead + 6) == c.soft,    "then SOFT_MAX");
++            CHECK(ggml_graph_node(gf, lead + 7) == c.merge,   "then RESHAPE");
++            CHECK(lead + GGML_CL_MOE_ROUTE_OPS - 1 < ggml_graph_n_nodes(gf), "the span fits the graph");
++        }
++    }
++
++    // decode and prefill: fused at both token counts
++    {
++        const route_chain dec = chain_of(ctx, 1);
++        CHECK(route_of(dec) == GGML_CL_MOE_ROUTE_YES, "a one-token decode chain must be fused");
++        const route_chain pre = chain_of(ctx, 20);
++        CHECK(pre.add->ne[1] == 20 && pre.view->ne[1] == 20, "a 20-token chain carries 20 tokens");
++        CHECK(route_of(pre) == GGML_CL_MOE_ROUTE_YES, "a 20-token chain must be fused");
++    }
++
++    // the refusals beside it, each on the decode chain (values only the graph can supply)
++    {
++        const route_chain c = chain_of(ctx, 1);
++        const struct ggml_cl_moe_route_args good = args_of(c);
++        CHECK(ggml_cl_moe_route(&good) == GGML_CL_MOE_ROUTE_YES, "the decode chain as built is fused");
++
++        struct ggml_cl_moe_route_args a = good;
++        a.sort_desc = 0;
++        CHECK(ggml_cl_moe_route(&a) == GGML_CL_MOE_ROUTE_NO, "an ASC sort must stay refused");
++
++        a = good;
++        a.ids_view_offs = 4;
++        CHECK(ggml_cl_moe_route(&a) == GGML_CL_MOE_ROUTE_NO, "an ids view with a row offset must stay refused");
++
++        a = good;
++        a.t_probs = GGML_TYPE_F16;
++        CHECK(ggml_cl_moe_route(&a) == GGML_CL_MOE_ROUTE_NO, "an f16 probs tensor must stay refused");
++        a = good;
++        a.t_ids = GGML_TYPE_I64;
++        CHECK(ggml_cl_moe_route(&a) == GGML_CL_MOE_ROUTE_NO, "i64 ids must stay refused");
++        a = good;
++        a.t_w = GGML_TYPE_F16;
++        CHECK(ggml_cl_moe_route(&a) == GGML_CL_MOE_ROUTE_NO, "f16 weights must stay refused");
++
++        a = good;
++        a.sm_scale = 0.5f;
++        CHECK(ggml_cl_moe_route(&a) == GGML_CL_MOE_ROUTE_NO, "a softmax scale other than 1 must stay refused");
++        a = good;
++        a.sm_bias = 1.0f;
++        CHECK(ggml_cl_moe_route(&a) == GGML_CL_MOE_ROUTE_NO, "a softmax bias other than 0 must stay refused");
++        a = good;
++        a.sm_has_src1 = 1;
++        CHECK(ggml_cl_moe_route(&a) == GGML_CL_MOE_ROUTE_NO, "a softmax with a mask must stay refused");
++
++        a = good;
++        a.ops[2] = GGML_OP_ADD;
++        CHECK(ggml_cl_moe_route(&a) == GGML_CL_MOE_ROUTE_NO, "an extra ADD between the ops must stay refused");
++        a = good;
++        a.ops[4] = GGML_OP_SOFT_MAX;
++        CHECK(ggml_cl_moe_route(&a) == GGML_CL_MOE_ROUTE_NO, "an extra SOFT_MAX in the span must stay refused");
++
++        a = good;
++        a.w_ne1 = 8;
++        CHECK(ggml_cl_moe_route(&a) == GGML_CL_MOE_ROUTE_NO, "a weights tensor off the k columns must stay refused");
++
++        a = good;
++        a.k = 40;
++        CHECK(ggml_cl_moe_route(&a) == GGML_CL_MOE_ROUTE_NO, "a k above the cap must stay refused");
++        a = good;
++        a.k = 6;
++        CHECK(ggml_cl_moe_route(&a) == GGML_CL_MOE_ROUTE_NO, "a k off the 4-wide blocks must stay refused");
++        a = good;
++        a.k = 2;
++        CHECK(ggml_cl_moe_route(&a) == GGML_CL_MOE_ROUTE_NO, "a k below the blocks must stay refused");
++        a = good;
++        a.n_expert = 257;
++        a.n_tokens = 1;
++        CHECK(ggml_cl_moe_route(&a) == GGML_CL_MOE_ROUTE_NO, "an expert count above the bitonic cap must stay refused");
++
++        a = good;
++        a.n_tokens = GGML_CL_MOE_ROUTE_MAX_TOKENS + 1;
++        CHECK(ggml_cl_moe_route(&a) == GGML_CL_MOE_ROUTE_NO, "a token count above the NDRange's dimension must stay refused");
++        a = good;
++        a.n_tokens = GGML_CL_MOE_ROUTE_MAX_TOKENS;
++        CHECK(ggml_cl_moe_route(&a) == GGML_CL_MOE_ROUTE_NO, "an inconsistent weights token count must stay refused");
++
++        a = good;
++        a.nb0_elem_probs = 0;
++        CHECK(ggml_cl_moe_route(&a) == GGML_CL_MOE_ROUTE_NO, "a transposed probs table must stay refused");
++        a = good;
++        a.contig_probs = 0;
++        CHECK(ggml_cl_moe_route(&a) == GGML_CL_MOE_ROUTE_NO, "a non-contiguous probs table must stay refused");
++        a = good;
++        a.contig_bias = 0;
++        CHECK(ggml_cl_moe_route(&a) == GGML_CL_MOE_ROUTE_NO, "a non-contiguous bias must stay refused");
++        a = good;
++        a.contig_w = 0;
++        CHECK(ggml_cl_moe_route(&a) == GGML_CL_MOE_ROUTE_NO, "a non-contiguous weights output must stay refused");
++    }
++
++    ggml_free(ctx);
++}
++
++//------------------------------------------------------------------------------
++// T-I: the tie rule
++//------------------------------------------------------------------------------
++
++// argsort.cl's bitonic network over the padded lanes, DESC: strict comparisons, so two equal values never
++// swap; the padded lanes carry indices >= n and the network's own conditions push them to the end. The
++// kernel copies this network, so these ids are the ids both the fused and the unfused arm give.
++static std::vector<int> bitonic_ids_desc(const std::vector<float> & x) {
++    const int ne00 = (int) x.size();
++    int pad = 1;
++    while (pad < ne00) {
++        pad *= 2;
++    }
++    std::vector<int> idx((size_t) pad);
++    for (int i = 0; i < pad; i++) {
++        idx[(size_t) i] = i;
++    }
++    for (int kb = 2; kb <= pad; kb *= 2) {
++        for (int j = kb / 2; j > 0; j /= 2) {
++            for (int col = 0; col < pad; col++) {
++                const int ixj = col ^ j;
++                if (ixj > col) {
++                    const bool swap = (col & kb) == 0
++                        ? (idx[(size_t) col] >= ne00 ||
++                           (idx[(size_t) ixj] < ne00 && x[(size_t) idx[(size_t) col]] < x[(size_t) idx[(size_t) ixj]]))
++                        : (idx[(size_t) ixj] >= ne00 ||
++                           (idx[(size_t) col] < ne00 && x[(size_t) idx[(size_t) col]] > x[(size_t) idx[(size_t) ixj]]));
++                    if (swap) {
++                        std::swap(idx[(size_t) col], idx[(size_t) ixj]);
++                    }
++                }
++            }
++        }
++    }
++    return idx;
++}
++
++static void t_tie(void) {
++    // distinct values: the ids are the descending ranks
++    {
++        std::vector<float> x((size_t) 32);
++        for (int i = 0; i < 32; i++) {
++            x[(size_t) i] = (float) i;
++        }
++        const std::vector<int> ids = bitonic_ids_desc(x);
++        CHECK(ids[0] == 31 && ids[1] == 30 && ids[2] == 29 && ids[3] == 28, "distinct values: the ids are the descending ranks");
++    }
++
++    // two equal values at the top: both go in, in ascending index order, and the next ones follow
++    {
++        std::vector<float> x((size_t) 32, 0.0f);
++        x[3] = 5.0f;
++        x[7] = 5.0f;
++        x[1] = 4.0f;
++        x[11] = 3.0f;
++        const std::vector<int> ids = bitonic_ids_desc(x);
++        CHECK(ids[0] == 3 && ids[1] == 7 && ids[2] == 1 && ids[3] == 11,
++              "a two-way tie at the top: the ids are 3, 7, 1, 11 (equal values never swap)");
++        CHECK(ids[4] == 4 && ids[5] == 5 && ids[6] == 6 && ids[7] == 2,
++              "the zeros after the tie keep the network's order");
++    }
++
++    // four equal values at the cut: all four ids, ascending
++    {
++        std::vector<float> x((size_t) 32, 0.0f);
++        x[0] = 6.0f;
++        x[2] = 6.0f;
++        x[15] = 6.0f;
++        x[30] = 6.0f;
++        const std::vector<int> ids = bitonic_ids_desc(x);
++        CHECK(ids[0] == 0 && ids[1] == 2 && ids[2] == 15 && ids[3] == 30,
++              "a four-way tie at the cut: the ids are 0, 2, 15, 30");
++    }
++}
++
++// the kernel's own text: the copied comparisons and the copied softmax arithmetic
++static std::string read_text(const char * path) {
++    std::ifstream f(path, std::ios::binary);
++    if (!f) {
++        std::printf("FAIL: cannot read %s\n", path);
++        ++g_bad;
++        return std::string();
++    }
++    std::ostringstream ss;
++    ss << f.rdbuf();
++    return ss.str();
++}
++
++static void t_kernel_text(void) {
++    const std::string src = read_text(MOE_ROUTE_KERNEL_PATH);
++    if (src.empty()) {
++        return;
++    }
++    CHECK(src.find("kernel void kernel_moe_route_gptoss(") != std::string::npos,
++          "the kernel kernel_moe_route_gptoss exists");
++    CHECK(src.find("(col & kb) == 0") != std::string::npos, "the bitonic network's ascending halves are copied");
++    CHECK(src.find("s_val[s_idx[col]] < s_val[s_idx[ixj]]") != std::string::npos,
++          "DESC's ascending-half comparison is copied (s_val[a] < s_val[b])");
++    CHECK(src.find("s_val[s_idx[col]] > s_val[s_idx[ixj]]") != std::string::npos,
++          "DESC's descending-half comparison is copied (s_val[a] > s_val[b])");
++    CHECK(src.find("s_idx[col] >= n_expert") != std::string::npos,
++          "the padding rule (an index >= the expert count) is copied");
++    CHECK(src.find("exp((lv*scale + 0.0f) - max)") != std::string::npos,
++          "the softmax's exp is the unfused kernel's expression");
++    CHECK(src.find("sub_group_reduce_max(lmax)") != std::string::npos &&
++          src.find("sub_group_reduce_add(lsum)") != std::string::npos,
++          "the softmax's max and sum are the unfused kernel's reductions");
++}
++
++//------------------------------------------------------------------------------
++// T-A: the dispatcher's wiring
++//------------------------------------------------------------------------------
++
++static void t_audit(void) {
++    const std::string src = read_text(MOE_ROUTE_OPENCL_SRC_PATH);
++    if (src.empty()) {
++        return;
++    }
++
++    // the predicate asks the pure rule
++    const size_t sig = src.find("static bool ggml_opencl_can_fuse_moe_route_gptoss(");
++    CHECK(sig != std::string::npos, "the predicate ggml_opencl_can_fuse_moe_route_gptoss exists");
++    if (sig == std::string::npos) {
++        return;
++    }
++    const size_t body_end = src.find("\nstatic ", sig + 64);
++    const std::string body = src.substr(sig, body_end == std::string::npos ? 8192 : body_end - sig);
++    CHECK(body.find("ggml_cl_moe_route(&a)") != std::string::npos,
++          "the predicate asks ggml_cl_moe_route for the shape part");
++    CHECK(body.find("ggml_can_fuse_subgraph(cgraph, i, GGML_CL_MOE_ROUTE_OPS, ops, outs, 2)") != std::string::npos,
++          "the predicate asks ggml_can_fuse_subgraph over the eight ops with the ids and the weights as outputs");
++    CHECK(body.find("table->src[0] != add") != std::string::npos,
++          "the predicate pins the gather's table as the reshape of the biased tensor");
++    CHECK(body.find("rows->src[0] != table") != std::string::npos,
++          "the predicate pins the gather's table operand");
++    CHECK(body.find("rows->src[1] != view") != std::string::npos,
++          "the predicate pins the gather's ids as the view");
++
++    // the arm: one launch under its name, the seven nodes skipped, and run before the MoE epilogue arms
++    const size_t arm = src.find("ggml_opencl_can_fuse_moe_route_gptoss(backend_ctx, cgraph, i)");
++    CHECK(arm != std::string::npos, "the graph loop asks the predicate");
++    const size_t glu_arm = src.find("ggml_opencl_can_fuse_moe_bias_glu(cgraph, i)");
++    CHECK(glu_arm != std::string::npos, "the MoE epilogue arm is still in the loop");
++    CHECK(arm != std::string::npos && glu_arm != std::string::npos && arm < glu_arm,
++          "the routing arm runs before the MoE epilogue arms");
++    CHECK(src.find("ggml_cl_ftrace_fused(backend_ctx, i, i + GGML_CL_MOE_ROUTE_OPS - 1, \"moe_route_gptoss\")") != std::string::npos,
++          "the graph loop reports the fusion as moe_route_gptoss over the seven nodes");
++    CHECK(src.find("GGML_OPENCL_FUSE_MOE_ROUTE_GPTOSS") != std::string::npos,
++          "the environment switch keeps its name");
++    CHECK(src.find("static void ggml_cl_moe_route_gptoss_fused(") != std::string::npos,
++          "the host entry ggml_cl_moe_route_gptoss_fused exists");
++    CHECK(src.find("\"kernel_moe_route_gptoss\"") != std::string::npos,
++          "the host creates the kernel under its name");
++
++    // the sibling routing form stays what it is
++    CHECK(src.find("static bool ggml_opencl_can_fuse_topk_moe(") != std::string::npos,
++          "the softmax-first routing form's predicate is untouched");
++    CHECK(src.find("static void ggml_cl_topk_moe_fused(") != std::string::npos,
++          "the softmax-first routing form's host entry is untouched");
++}
++
++int main(void) {
++    t_node_real();
++    t_tie();
++    t_kernel_text();
++    t_audit();
++
++    if (g_bad == 0) {
++        std::printf("OK: %d checks\n", g_ok);
++        return 0;
++    }
++    std::printf("FAILED: %d of %d checks\n", g_bad, g_ok + g_bad);
++    return 1;
++}
