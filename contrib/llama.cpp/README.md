@@ -15197,33 +15197,6 @@ producer emits -1 or a positive id today, so nothing served changes; an id other
 a routed pair or an expert plane at a negative index. `test-opencl-moe-skip` gains the spelling audit and a replay of
 a negative id that is not -1 through each branch.
 
-## 0370-opencl-cpy-row-coordinates-once.patch
-
-Upstream #32251 (1ae047c92, "opencl: respect destination tensor strides for cpy", in with the 74e7f44 pin) made the
-row-mapped copy kernels unflatten every element's linear index over the destination's dims with four 64-bit div/mod
-inside the element loop. Xe has no integer divider: each element ran the emulated 64-bit division. Offline ISA for
-bmg-g21 and bmg-g31 (`code`, `tools/ocloc_cpy_loops.py`): the row loop of `kernel_cpy_f32_f32` and its six typed
-siblings grew from 36-38 instructions (the 1.8.x form) to 888-903 with 6 `math.inv` inside it, the f32 pack kernel's
-from 36 to 888. On the B70 (`measured-here`, unitrace) `kernel_cpy_f32_f32` {256,1,1}, Inkling's residual-stack
-writes, 73.6 launches a verify step, took 21.4 us a launch on 1.9.1 against 4.8 us on 1.8.x (+1.22 ms a verify step).
-No upstream follow-up to #32251 (checked 2026-12-08). **The change** (`code`): a macro `CPY_ROW` in `cpy.cl` gives
-the seven typed kernels and the pack kernel one body. The divisions run once per work-item, in 32 bits, before the
-loop. A copy that keeps dim 0 (`ne00 == ne0`) maps a source row onto one destination row and steps a source and a
-destination pointer by `STEP*nb00` / `STEP*nb0`. A copy that reshapes dim 0 unflattens the work-item's first element
-and the step once, then adds the step's mixed-radix digits with one carry per dim and the matching byte deltas. The
-destination's strides stay honoured on both paths, as #32251 intends. `ggml_cl_cpy` asserts the reshape path's
-element count below 2^32. ISA after (`code`, both targets): no `math.inv` in any loop; the same-dim-0 loop 10-13
-instructions, the reshape loop 46-49; the kernels 670-676 instructions (921 for pack) against 1,030-1,048 (1,236)
-before and 308-310 (1,209) in 1.8.x; the difference to 1.8.x runs once per work-item (both paths' setup). `test-opencl-cpy-strides` (device-free) compiles `cpy.cl` itself as C++
-through shims for the built-ins and replays every kernel over the dispatch's grid (local sizes the dispatch's, 256
-and 3) for contiguous, strided, stack-write ([2048,1,4] into [2048,5,4] at a slot), permuted, transposed-source,
-dim-0-reshaping and short-row layouts, checking every destination byte against ggml's copy formula and a sentinel:
-352 of 352 on 1.9.1's kernels and on 0370's; 154 failures on the 1.8.x kernels, which wrote `dst_data[i00]`; six
-mutations of 0370's stepping each fail it. `test-conv-store`'s byte pin on `cpy.cl` (C7, 0362's tripwire that
-the store op leaves the card-proven copy kernels alone) moves to 0370's bytes (18,711, FNV-1a 67cfacde47bfb912).
-Card rows owed: the CPY family of `test-backend-ops`, and the verify
-step of Inkling, the 27B agent and Qwen4-35B-A3B against 1.9.1.
-
 ## 0400-opencl-f16-mv-9-15-columns.patch
 
 A MUL_MAT of 9 to 15 columns with f16 or bf16 weights (bf16 is stored as f16 on the device) fell to the tiled
