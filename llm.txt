@@ -17,7 +17,7 @@
 > Cydonia 24B (llama architecture) for writing. One engine: libllama
 > (llama.cpp at pinned commit 74e7f44) with ggml's OpenCL backend and
 > arcint's Intel kernel series (contrib/llama.cpp/patches: 0001-0096
-> folded into 12 files, then 0097-0405, 250 patches; FOLDED.md resolves old numbers).
+> folded into 12 files, then 0097-0440, 285 patches; FOLDED.md resolves old numbers).
 > arcint owns the HTTP surface, chat templates, tool calls, the sampler,
 > named lanes, MTP speculative decoding, context checkpoints and the expert
 > cache's policy. The OpenVINO engine of 0.1-0.7.12 was retired in 0.8.0;
@@ -28,6 +28,16 @@
 - Flash-Next's production quant is ISTA-DASLab's GSQ-RCO IQ3_S since
   2026-10-20 (operator): 33.3 t/s decode on six answers, KL 0.127 against
   Q8_0 (IQ3_XXS 38.0 t/s, 0.217, the rollback).
+- Version 1.9.2 (2026-12-10): NEW GPT-OSS's Harmony dialect (reasoning split, tool-call parse, replay with the
+  template's thinking field). NEW the looped Qwen models load (0406-0427; --llama-qwen35-loop-passes, opt-in,
+  default one pass; --loop-passes on llama-perplexity / llama-bench, 0428). NEW reasoning_effort outside a template's
+  closed set maps to the nearest level with a WARN (medium -> high; 400 naming the set; /props
+  chat_template_caps.reasoning_effort_set). CHANGE a multi-card host refuses a start without --device;
+  --llama-allow-spill is a GiB budget (a bare flag fails at parse). FIX (OpenCL) 0429 copy kernels carry the
+  destination coordinates (no per-element 64-bit divide), 0432 Inkling's residual-stack writes take the rows copy
+  kernel; the 1.9.1 Inkling decode -8.1 % was one greedy cell (at the card's sampling -2.9 %, acceptance level); the
+  KV rotation stays (KL 0.0053 vs 0.0083 off at 2k). NEW (OpenCL) Q5_0 experts on MUL_MAT_ID (0436, GPT-OSS 20B),
+  GET_ROWS bf16 (0437), fusions 0438-0440 (GPT-OSS bias / routing chains). 285 patches.
 - Version 1.9.1 (2026-12-08): Inkling 2 served again (0365, one bias on the indexed attention op; 1.9.0's refusal
   lifted): KL 0.0053 / 0.0095 nats at 2k / 32k against 0.0083 / 0.0153 for the 1.8.x build, B70 and B60. FIX
   Qwen4-35B-A3B's reasoning_content split (bare think opener). NEW --tool-call-cut item|text (default item). FIX the
