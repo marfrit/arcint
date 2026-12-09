@@ -14,7 +14,7 @@ applies; the package is `contrib/packaging/arcint-imggen`.
   `git archive` export of it in `<build-dir>/sdcpp-src`, so the caller's tree
   is never patched and a dirty tree cannot pass for `f0aac52`. A tree without
   git (the release tarball) is patched in place.
-- `<llama-tree>`: llama.cpp at the pin `3e4dfa8` with the series applied; the
+- `<llama-tree>`: llama.cpp at the pin `74e7f44` with the series applied; the
   recipe refuses a tree without arcint's kernels, without 0057 or 0058, or
   with a `GGML_MAX_NAME` other than the pin's 64.
 - `--server` builds `sd-server` too. `SD_VULKAN=OFF` leaves the Vulkan
