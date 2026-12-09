@@ -1,3 +1,32 @@
+arcint (1.9.2-1) trixie; urgency=medium
+
+  * NEW: GPT-OSS's Harmony chat format: the analysis channel goes to
+    reasoning_content, call blocks are parsed as tool calls (a turn
+    that stops on the call marker is a complete call), a replayed call
+    turn carries its reasoning in the template's thinking field.
+  * NEW: the looped Qwen models load (0406-0427); a looped 27B is the
+    27B agent; --llama-qwen35-loop-passes sets the served pass count
+    (opt-in, default one pass); --loop-passes on llama-perplexity and
+    llama-bench (0428).
+  * NEW: a reasoning_effort outside a template's closed set maps to the
+    nearest level with one WARN (medium -> high); a word with no level
+    is a 400 naming the set; /props reasoning_effort_set.
+  * CHANGE: a host with more than one card refuses a start without
+    --device (or ZE_AFFINITY_MASK); --llama-allow-spill takes a budget
+    in GiB (a bare flag fails at parse).
+  * FIX (OpenCL): the copy kernels carry the destination coordinates
+    instead of four 64-bit divides an element (0429); Inkling's
+    residual-stack writes take the rows copy kernel (0432); the indexed
+    bias table declares its layout (0430); Adreno skip ids below zero
+    (0431).
+  * NEW (OpenCL): Q5_0 experts on MUL_MAT_ID (0436), GET_ROWS bf16
+    (0437), the MoE bias+GLU decode fusion, the dense matvec bias
+    epilogue and the GPT-OSS routing tops (0438-0440); a failed CL call
+    names its op (0433); free memory from the card's used figure (0434).
+  * Tests: 0435 and the cells of each patch (285 patches).
+
+ -- Markus Fritsche <mfritsche@reauktion.de>  Thu, 10 Dec 2026 09:00:00 +0100
+
 arcint (1.9.1-1) trixie; urgency=medium
 
   * CHANGE: Inkling 2 is served again: 0365 puts one bias on the indexed
