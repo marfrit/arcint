@@ -1,8 +1,12 @@
+#include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <unistd.h>
+
 #include "core/spill_guard.h"
 #include "harness.h"
-
-#include <string>
 
 using namespace lgc;
 
@@ -88,14 +92,94 @@ TEST(spill_guard_a_refusal_on_the_opencl_fallback_says_so) {
     CHECK(r.text.find("OpenCL's global memory size") == std::string::npos);
 }
 
-TEST(spill_guard_the_allow_spill_flag_warns_but_starts) {
+TEST(spill_guard_a_covered_spill_budget_allows_the_start) {
+    // 30 GiB MemAvailable, an 8 GiB budget, the 2 GiB floor: 30 - 8 = 22 GiB, above the floor.
     SpillFacts f = facts(30372 * MiB, 0, 131072);
-    f.allow_spill = true;
+    f.spill_budget   = spill_budget_bytes(8);
+    f.host_available = 30ull * 1024ull * MiB;
     const SpillDecision d = spill_guard(f);
     CHECK(!d.fits);
     CHECK(!d.refuse);
-    CHECK(d.text.find("--llama-allow-spill") != std::string::npos);
+    CHECK(d.spill_allowed);
+    CHECK(d.text.find("--llama-allow-spill 8 GiB") != std::string::npos);
     CHECK(d.text.find("does NOT fit") != std::string::npos);
+    CHECK(d.text.find("MemAvailable 30.0 GiB") != std::string::npos);
+}
+
+TEST(spill_guard_spill_host_allows_needs_the_floor_left_free) {
+    CHECK(spill_host_allows(spill_budget_bytes(8), 30ull * 1024ull * MiB, kSpillHostFloorBytes));
+    CHECK(!spill_host_allows(spill_budget_bytes(8), 9ull * 1024ull * MiB, kSpillHostFloorBytes));
+    // exactly the floor left is still a pass (>=, not >)
+    CHECK(spill_host_allows(spill_budget_bytes(8), 10ull * 1024ull * MiB, kSpillHostFloorBytes));
+    // 0 budget is off, not a spill of nothing that always passes; 0 available is unknown
+    CHECK(!spill_host_allows(spill_budget_bytes(0), 30ull * 1024ull * MiB, kSpillHostFloorBytes));
+    CHECK(!spill_host_allows(spill_budget_bytes(8), 0, kSpillHostFloorBytes));
+    CHECK(!spill_host_allows(spill_budget_bytes(8), 4ull * 1024ull * MiB, kSpillHostFloorBytes));
+    CHECK_EQ(kSpillHostFloorBytes, static_cast<size_t>(2) << 30);
+}
+
+TEST(spill_guard_a_budget_the_host_cannot_cover_is_refused_naming_the_numbers) {
+    // 9 GiB MemAvailable, 8 GiB budget, 2 GiB floor: a full-budget spill leaves 1 GiB.
+    SpillFacts f = facts(30372 * MiB, 0, 131072);
+    f.spill_budget   = spill_budget_bytes(8);
+    f.host_available = 9ull * 1024ull * MiB;
+    const SpillDecision d = spill_guard(f);
+    CHECK(!d.fits);
+    CHECK(d.refuse);
+    CHECK(!d.spill_allowed);
+    CHECK(d.text.find("start refused") != std::string::npos);
+    CHECK(d.text.find("MemAvailable 9.0 GiB") != std::string::npos);
+    CHECK(d.text.find("budget 8 GiB") != std::string::npos);
+    CHECK(d.text.find("floor 2 GiB") != std::string::npos);
+    CHECK(d.text.find("leave 1.0 GiB") != std::string::npos);
+}
+
+TEST(spill_guard_an_allow_spill_start_with_an_unknown_host_figure_refuses) {
+    // host_available stays 0: the host figure could not be read. A budget must never turn
+    // that into a blind allow.
+    SpillFacts f = facts(30372 * MiB, 0, 131072);
+    f.spill_budget = spill_budget_bytes(8);
+    const SpillDecision d = spill_guard(f);
+    CHECK(!d.fits);
+    CHECK(d.refuse);
+    CHECK(!d.spill_allowed);
+    CHECK(d.text.find("start refused") != std::string::npos);
+    CHECK(d.text.find("MemAvailable is unknown") != std::string::npos);
+    CHECK(d.text.find("--llama-allow-spill 8 GiB") != std::string::npos);
+    CHECK(d.text.find("floor 2 GiB") != std::string::npos);
+}
+
+TEST(spill_guard_without_a_budget_refuses_and_shows_the_gib_syntax) {
+    const SpillDecision d = spill_guard(facts(30372 * MiB, 0, 131072));
+    CHECK(d.refuse);
+    CHECK(!d.spill_allowed);
+    CHECK(d.text.find("--llama-allow-spill <GiB>") != std::string::npos);
+}
+
+// The reader takes a path, so a cell feeds a fixture; production passes /proc/meminfo.
+namespace {
+struct MeminfoFixture {
+    std::string path;
+    explicit MeminfoFixture(const std::string& content) {
+        static int n = 0;
+        path = (std::filesystem::temp_directory_path() /
+                ("arcint-meminfo-test-" + std::to_string(::getpid()) + "-" + std::to_string(n++)))
+                   .string();
+        std::ofstream(path, std::ios::binary) << content;
+    }
+    ~MeminfoFixture() { std::error_code ec; std::filesystem::remove(path, ec); }
+};
+}  // namespace
+
+TEST(spill_guard_the_host_reader_reads_memavailable_in_bytes) {
+    MeminfoFixture ok("MemTotal:       65863112 kB\nMemFree: 1000 kB\nMemAvailable:   31457280 kB\nBuffers: 1 kB\n");
+    CHECK_EQ(host_mem_available_bytes(ok.path.c_str()), static_cast<size_t>(31457280) * 1024ull);
+    // unreadable, no field, and a non-numeric field are all unknown (0), never an allow
+    CHECK_EQ(host_mem_available_bytes("/nonexistent-dir/arcint-no-meminfo"), static_cast<size_t>(0));
+    MeminfoFixture nofield("MemTotal: 1 kB\n");
+    CHECK_EQ(host_mem_available_bytes(nofield.path.c_str()), static_cast<size_t>(0));
+    MeminfoFixture junk("MemAvailable: lots kB\n");
+    CHECK_EQ(host_mem_available_bytes(junk.path.c_str()), static_cast<size_t>(0));
 }
 
 TEST(spill_guard_inkling_262144_with_the_swa_window_fits) {

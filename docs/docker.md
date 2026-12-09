@@ -73,7 +73,7 @@ model's layers over every visible card instead (a user measured Inkling 2 Mini's
 one); pin them with `GGML_OPENCL_DEVICE=0`.
 
 **The memory guard (1.8.1).** arcint refuses a start whose device memory would not fit the card, naming every part
-and the `--n-ctx` that would fit; `--llama-allow-spill` starts anyway with a warning. It takes the card's size from
+and the `--n-ctx` that would fit; `--llama-allow-spill <GiB>` allows such a start only when the host's MemAvailable minus that budget keeps a 2 GiB floor. It takes the card's size from
 the xe driver through the process's own render node, so `--device /dev/dri` is enough. Without that figure (an i915
 host) it falls back to OpenCL's global memory size and says so; on a 24 GB B60 that is 23,256 MiB, less than a full
 unit uses. Not yet run inside the image.

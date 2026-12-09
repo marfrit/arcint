@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <optional>
@@ -148,11 +149,13 @@ struct Config {
     // only for the flag itself; the load line resolves this state through swa_window_effective, so
     // the unset case follows the model's default.
     int llama_swa_window_state = -1;
-    // --llama-allow-spill: opt out of the spill guard. A start whose
-    // device demand plus the request-growth margin does not fit the card's driver
-    // figure runs anyway, with a WARN that names every part; without it such a start
-    // is refused at load. Off by default: no silent fallback.
-    bool llama_allow_spill = false;
+    // --llama-allow-spill GiB: a start whose device demand plus the
+    // request-growth margin does not fit the card's driver figure is allowed only when the
+    // host can cover this spill budget (core/spill_guard.h, spill_host_allows: MemAvailable
+    // minus the budget must leave the floor), with a WARN that names every part; the budget
+    // is the largest spill the operator accepts. 0: off, such a start is refused at load
+    // (the default: no silent fallback).
+    size_t llama_allow_spill_gib = 0;
     // --llama-checkpoints N / --llama-checkpoint-step T: per lane, up to N
     // snapshots of the state llama.cpp cannot roll back (a recurrent or
     // hybrid model's recurrent layers, or a window-sized SWA cache), taken

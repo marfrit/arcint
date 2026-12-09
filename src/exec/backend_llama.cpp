@@ -1736,6 +1736,11 @@ public:
             bool worst_allowed = false;
             int worst_rank = 0;   // 0 fits, 1 allowed-spill, 2 refused
             size_t worst_card = 0;
+            // the budget the operator accepts (0: off), and the host figure that must cover it:
+            // a spill is xe's shmem, outside this process's RSS and cgroup, so only the host's
+            // MemAvailable bounds it (0 when /proc/meminfo cannot be read: the guard refuses).
+            const size_t spill_budget = spill_budget_bytes(cfg.llama_allow_spill_gib);
+            const size_t host_available = host_mem_available_bytes("/proc/meminfo");
             std::vector<size_t> card_totals(cards.size(), 0);
             std::vector<llama_card_memory_data> card_cms(cards.size());
             std::vector<SpillDecision> card_decs;
@@ -1775,7 +1780,8 @@ public:
                 f.process_vram0    = cm.process_vram0;
                 f.other_clients    = other;
                 f.n_ctx            = n_ctx_;
-                f.allow_spill      = cfg.llama_allow_spill;
+                f.spill_budget     = spill_budget;
+                f.host_available   = host_available;
                 const SpillDecision dec = spill_guard(f);
                 card_totals[i] = total;
                 card_cms[i]    = cm;
@@ -1860,7 +1866,10 @@ public:
                       status_.mem_cache_device / mib, status_.mem_draft_device / mib, status_.mem_unlisted / mib,
                       status_.mem_host / mib, status_.mem_host_banks / mib);
             if (worst_allowed)
-                log::warn("load", "the spill guard's verdict is allowed-spill: --llama-allow-spill keeps the pre-guard behaviour");
+                log::warn("load", "the spill guard's verdict is allowed-spill: --llama-allow-spill %zu GiB, the host can "
+                          "cover the budget (MemAvailable %.1f GiB)",
+                          cfg.llama_allow_spill_gib,
+                          static_cast<double>(host_available) / (1024.0 * 1024.0 * 1024.0));
         }
         // The "runs" tier's start warning (operator 2026-11-23): no promise, and the operator
         // should read the downgrades, the CPU-side placements and the graph splits at start.

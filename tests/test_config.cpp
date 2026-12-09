@@ -1548,3 +1548,29 @@ TEST(config_loop_passes_messages_and_docs_row_state_the_reserve) {
     CHECK(row.find("opt-in") != std::string::npos);
     CHECK(row.find("re-prefill") != std::string::npos);
 }
+
+// --llama-allow-spill is a budget in GiB, not a bare flag: a start that
+// does not fit the card is allowed only when the host can cover the budget. The
+// bare flag (1.9.1's blind go-ahead) and a non-numeric value are refused at
+// parse with the syntax; 0 is off, the default.
+TEST(config_allow_spill_takes_a_gib_budget) {
+    Config cfg;
+    const ArgParse bare = run({"--stub", "--llama-allow-spill"}, cfg);
+    CHECK(!bare.ok);
+    CHECK(bare.error.find("GiB") != std::string::npos);
+    CHECK(bare.error.find("--llama-allow-spill 8") != std::string::npos);
+    for (const char* bad : {"eighty", "8.5", "", "-1", "8GiB"}) {
+        Config b;
+        const ArgParse r = run({"--stub", "--llama-allow-spill", bad}, b);
+        CHECK(!r.ok);
+        CHECK(r.error.find("GiB") != std::string::npos);
+    }
+    Config on;
+    CHECK(run({"--stub", "--llama-allow-spill", "8"}, on).ok);
+    CHECK_EQ(on.llama_allow_spill_gib, static_cast<size_t>(8));
+    Config zero;
+    CHECK(run({"--stub", "--llama-allow-spill", "0"}, zero).ok);
+    CHECK_EQ(zero.llama_allow_spill_gib, static_cast<size_t>(0));
+    CHECK_EQ(Config().llama_allow_spill_gib, static_cast<size_t>(0));   // the default is off
+    CHECK(usage_text().find("--llama-allow-spill GiB") != std::string::npos);
+}

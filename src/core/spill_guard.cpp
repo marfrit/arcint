@@ -3,16 +3,20 @@
 #include "util/log.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace lgc {
 namespace {
 constexpr size_t kMiB = 1024ull * 1024ull;
 
 double mib(size_t bytes) { return static_cast<double>(bytes) / static_cast<double>(kMiB); }
+
+double gib_f(size_t bytes) { return static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0); }
 
 std::string fmt(const char* f, ...) {
     char buf[2048];
@@ -55,6 +59,37 @@ int fit_n_ctx(const SpillFacts& f, size_t fixed) {
 }
 }  // namespace
 
+bool spill_host_allows(size_t budget_bytes, size_t host_available_bytes, size_t floor_bytes) {
+    // 0 budget is "off", not a spill of nothing that always passes; 0 available is an
+    // unknown host figure. Both refuse (the guard still asks only when the budget is set).
+    if (budget_bytes == 0 || host_available_bytes == 0) return false;
+    if (budget_bytes > host_available_bytes) return false;   // avoids an underflow in the subtraction
+    return host_available_bytes - budget_bytes >= floor_bytes;
+}
+
+size_t host_mem_available_bytes(const char* meminfo_path) {
+    if (meminfo_path == nullptr) return 0;
+    std::FILE* f = std::fopen(meminfo_path, "r");
+    if (f == nullptr) return 0;
+    size_t out = 0;
+    char   line[512];
+    const char* key = "MemAvailable:";
+    const size_t key_len = std::strlen(key);
+    while (std::fgets(line, sizeof(line), f) != nullptr) {
+        if (std::strncmp(line, key, key_len) != 0) continue;
+        char* end = nullptr;
+        errno     = 0;
+        const unsigned long long kb = std::strtoull(line + key_len, &end, 10);   // the field is in kB
+        if (end == line + key_len || errno == ERANGE) break;
+        constexpr size_t kKiB = 1024ull;
+        if (kb > static_cast<unsigned long long>(SIZE_MAX / kKiB)) break;   // no real host reaches it
+        out = static_cast<size_t>(kb) * kKiB;
+        break;
+    }
+    std::fclose(f);
+    return out;
+}
+
 SpillDecision spill_guard(const SpillFacts& f) {
     SpillDecision d;
     const size_t known = f.weights + f.context + f.compute + f.cache_device + f.draft_device;
@@ -67,7 +102,13 @@ SpillDecision spill_guard(const SpillFacts& f) {
                          f.other_clients + f.margin;
     d.accounted        = fixed + f.context;
     d.fits             = d.accounted <= f.card_total;
-    d.refuse           = !d.fits && !f.allow_spill;
+    // A start that does not fit is granted only when the HOST can cover the acceptance: a
+    // spill is shmem outside this process's cgroup, so MemAvailable minus the budget must
+    // keep the floor. A budget without a readable host figure is not granted.
+    const bool budget_set = f.spill_budget > 0;
+    d.spill_allowed = !d.fits && budget_set &&
+                      spill_host_allows(f.spill_budget, f.host_available, kSpillHostFloorBytes);
+    d.refuse           = !d.fits && !d.spill_allowed;
     d.fit_n_ctx        = fit_n_ctx(f, fixed);
     // the context is outside `fixed`: a cache suggestion must leave room for it too
     const size_t free_cache = f.cache_device > 0 ? fit_cache(f, fixed - f.cache_device + f.context) : 0;
@@ -137,10 +178,25 @@ SpillDecision spill_guard(const SpillFacts& f) {
             pct.c_str(), mib(f.host_by_design), suggestions.c_str());
     if (d.fits) {
         d.text = head + "; start fits";
-    } else if (f.allow_spill) {
-        d.text = head + "; start does NOT fit, allowed by --llama-allow-spill (it may spill to GTT)";
+    } else if (d.spill_allowed) {
+        d.text = head + fmt("; start does NOT fit, allowed by --llama-allow-spill %zu GiB: the host can cover the budget "
+                            "(MemAvailable %.1f GiB - budget %zu GiB leaves at least the %zu GiB floor) (it may spill to GTT)",
+                            f.spill_budget >> 30, gib_f(f.host_available), f.spill_budget >> 30,
+                            kSpillHostFloorBytes >> 30);
+    } else if (budget_set && f.host_available == 0) {
+        d.text = head + fmt("; start refused: --llama-allow-spill %zu GiB, but the host's MemAvailable is unknown "
+                            "(no readable /proc/meminfo MemAvailable; floor %zu GiB cannot be checked), so no spill "
+                            "is granted",
+                            f.spill_budget >> 30, kSpillHostFloorBytes >> 30);
+    } else if (budget_set) {
+        const size_t left = f.host_available > f.spill_budget ? f.host_available - f.spill_budget : 0;
+        d.text = head + fmt("; start refused: --llama-allow-spill %zu GiB is more than the host can cover "
+                            "(MemAvailable %.1f GiB, budget %zu GiB, floor %zu GiB: a full-budget spill would leave "
+                            "%.1f GiB, below the floor)",
+                            f.spill_budget >> 30, gib_f(f.host_available), f.spill_budget >> 30,
+                            kSpillHostFloorBytes >> 30, gib_f(left));
     } else {
-        d.text = head + "; start refused (pass --llama-allow-spill to run it anyway)";
+        d.text = head + "; start refused (pass --llama-allow-spill <GiB> to run it anyway)";
         // Without the xe driver's figure the budget is OpenCL's global memory size, which can be
         // below the card (the B60: 23,256 against 24,480 MiB) and refuse a start that fits the card.
         if (!f.card_from_driver)

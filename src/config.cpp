@@ -505,10 +505,13 @@ std::string usage_text() {
         "  --llama-kv K[:V]          the attention cache types, f16, q8_0 or q8_0:q4_0\n"
         "                            (default f16): q8_0 takes the cache to 53 %,\n"
         "                            q8_0:q4_0 to 41 %\n"
-        "  --llama-allow-spill       run a start whose device demand plus the\n"
-        "                            request-growth margin does not fit the card, with a\n"
-        "                            warning that names every part; without it the start is\n"
-        "                            refused at load (default off: no silent fallback)\n"
+        "  --llama-allow-spill GiB  the largest spill the start may take: a start whose\n"
+        "                            device demand plus the request-growth margin does not fit the\n"
+        "                            card is run anyway ONLY when the host can cover GiB, i.e.\n"
+        "                            MemAvailable minus GiB leaves a 2 GiB floor (xe's BO backups\n"
+        "                            are shmem outside the cgroup, so the host figure is the bound),\n"
+        "                            with a warning that names every part; 0 (the default) refuses\n"
+        "                            such a start at load, no silent fallback\n"
         "  --llama-swa-window        size the sliding-window KV layers to the model's\n"
         "                            window + a ubatch, not the whole context. Default: on\n"
         "                            for Inkling 2 Mini, off for every other model (prefix\n"
@@ -762,7 +765,13 @@ ArgParse parse_args(int argc, char** argv, Config& cfg) {
             cfg.llama_swa_window       = false;
             cfg.llama_swa_window_state = 0;
         } else if (arg == "--llama-allow-spill") {
-            cfg.llama_allow_spill = true;
+            // a budget, not a bare flag: a start that does not fit is allowed only when
+            // the host can cover it (core/spill_guard.h, spill_host_allows)
+            int gib = 0;
+            if (!value(v) || !parse_int(v, gib) || gib < 0)
+                return fail("--llama-allow-spill needs a budget in GiB, e.g. --llama-allow-spill 8 (0 = off: "
+                            "refuse as without the flag)");
+            cfg.llama_allow_spill_gib = static_cast<size_t>(gib);
         } else if (arg == "--gguf") {
             if (!value(v)) return fail("--gguf needs a path");
             cfg.gguf_path = std::string(v);
