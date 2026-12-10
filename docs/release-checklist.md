@@ -18,6 +18,13 @@ The branch `flattened` holds the pin with the series applied, so the code can be
 
 Scan the new commit's diff for the private-names pattern before the push.
 
+## Answers against the last release
+
+Same card, same window, the last release's binary as the other arm (DESIGN.md §5). For each served model:
+
+- [ ] KL along the decode path as served: at most 0.03 nats and 1 point of argmax agreement worse than the last release's own repeat (this decides)
+- [ ] answer tasks: 10 runs an arm, interleaved, the best code block scored; FAIL only when significantly worse (one-sided Fisher's exact test, p < 0.05)
+
 ## Speed against the last release
 
 The served cells' floors are a report; the speed gate is a same-window A/B (DESIGN.md §5). For each service on its card, with the units' flags:

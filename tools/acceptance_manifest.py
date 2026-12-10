@@ -240,6 +240,15 @@ def render_checklist(cells):
     lines.append("")
     lines.append("Scan the new commit's diff for the private-names pattern before the push.")
     lines.append("")
+    lines.append("## Answers against the last release")
+    lines.append("")
+    lines.append("Same card, same window, the last release's binary as the other arm (DESIGN.md §5). For each served model:")
+    lines.append("")
+    lines.append("- [ ] KL along the decode path as served: at most 0.03 nats and 1 point of argmax agreement worse "
+                 "than the last release's own repeat (this decides)")
+    lines.append("- [ ] answer tasks: 10 runs an arm, interleaved, the best code block scored; "
+                 "FAIL only when significantly worse (one-sided Fisher's exact test, p < 0.05)")
+    lines.append("")
     lines.append("## Speed against the last release")
     lines.append("")
     lines.append("The served cells' floors are a report; the speed gate is a same-window "

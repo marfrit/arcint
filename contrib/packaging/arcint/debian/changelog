@@ -23,7 +23,9 @@ arcint (1.9.2-1) trixie; urgency=medium
     (0437), the MoE bias+GLU decode fusion, the dense matvec bias
     epilogue and the GPT-OSS routing tops (0438-0440); a failed CL call
     names its op (0433); free memory from the card's used figure (0434).
-  * Tests: 0435 and the cells of each patch (285 patches).
+  * FIX (OpenCL): Inkling's F32 K=16 product gets its own kernel (0441)
+    and its conv + add sites fuse (0442): both DOWNGRADE lines gone.
+  * Tests: 0435 and the cells of each patch (287 patches).
 
  -- Markus Fritsche <mfritsche@reauktion.de>  Thu, 10 Dec 2026 09:00:00 +0100
 

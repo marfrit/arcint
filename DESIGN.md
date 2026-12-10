@@ -928,6 +928,18 @@ reported, not a veto.
   (`llama-perplexity -lm mmap --no-repack`, `-ub 4` where the expert cache
   is on; the batch must exercise the changed path), baseline arm and
   candidate on the same card and window.
+- **Answers against the last release** (`decision`, operator, 2026-12-10): the
+  release gate, the candidate against the last release's binary on the same
+  card in the same window. (1) The KL along the decode path as served
+  decides, by the answer-level bar: at most 0.03 nats and at most 1 point of
+  argmax agreement worse than the last release's own repeat. (2) Each answer
+  task runs 10 times an arm, interleaved, at the served sampling; an answer's
+  best code block is scored; the candidate fails only when its perfect runs
+  are significantly fewer (one-sided Fisher's exact test, p < 0.05: 2 of 10
+  against 7 of 10 fails, 3 against 7 does not). It replaces a fixed score on
+  sampled runs: at Qwen4-35B-A3B's 5 perfect runs in 10 (`measured-here`),
+  "three runs, all perfect" fails the last release itself seven times in
+  eight.
 - **Speed against the last release** (`decision`, operator, 2026-10-16):
   the release candidate and the last release's binary served alternately in
   one window (old/new/old/new, the units' flags); the candidate may not be
