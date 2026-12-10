@@ -106,6 +106,46 @@ TEST(spill_guard_a_covered_spill_budget_allows_the_start) {
     CHECK(d.text.find("MemAvailable 30.0 GiB") != std::string::npos);
 }
 
+TEST(spill_guard_an_overshoot_above_the_budget_is_refused) {
+    // The flag is the largest spill the start may take, so it must bound what the card cannot
+    // hold: 60,000 MiB of demand on the 24,480 MiB card is accounted 60,422, i.e. a spill of
+    // 35,942 MiB = 35.1 GiB. The host can fund an 8 GiB budget (30 - 8 leaves 22, above the
+    // 2 GiB floor), and that is not the question the budget asks: 35.1 GiB is over it.
+    SpillFacts f = facts(60000 * MiB, 0, 131072);
+    f.spill_budget   = spill_budget_bytes(8);
+    f.host_available = 30ull * 1024ull * MiB;
+    const SpillDecision d = spill_guard(f);
+    CHECK(!d.fits);
+    CHECK(d.refuse);
+    CHECK(!d.spill_allowed);
+    CHECK_EQ(d.overshoot, (static_cast<size_t>(60000) + 422 - 24480) * MiB);
+    CHECK(d.text.find("start refused") != std::string::npos);
+    CHECK(d.text.find("35.1 GiB") != std::string::npos);
+    CHECK(d.text.find("--llama-allow-spill 8 GiB") != std::string::npos);
+    // the value to pass is named, rounded up to the flag's whole GiB
+    CHECK(d.text.find("this start needs --llama-allow-spill 36,") != std::string::npos);
+    f.spill_budget   = spill_budget_bytes(36);
+    f.host_available = 60ull * 1024ull * MiB;
+    CHECK(spill_guard(f).spill_allowed);
+}
+
+TEST(spill_guard_the_budget_is_the_overshoot_ceiling_exactly) {
+    // 30,372 MiB of demand is accounted 30,794 on the 24,480 MiB card: the spill is 6,314 MiB.
+    // A budget of exactly that covers it; 1 MiB less does not, with the same host figure.
+    const size_t overshoot = (static_cast<size_t>(30372) + 422 - 24480) * MiB;
+    SpillFacts f = facts(30372 * MiB, 0, 131072);
+    f.host_available = 30ull * 1024ull * MiB;
+    f.spill_budget   = overshoot;
+    const SpillDecision exact = spill_guard(f);
+    CHECK_EQ(exact.overshoot, overshoot);
+    CHECK(exact.spill_allowed);
+    CHECK(!exact.refuse);
+    f.spill_budget = overshoot - MiB;
+    const SpillDecision short_by_one = spill_guard(f);
+    CHECK(short_by_one.refuse);
+    CHECK(!short_by_one.spill_allowed);
+}
+
 TEST(spill_guard_spill_host_allows_needs_the_floor_left_free) {
     CHECK(spill_host_allows(spill_budget_bytes(8), 30ull * 1024ull * MiB, kSpillHostFloorBytes));
     CHECK(!spill_host_allows(spill_budget_bytes(8), 9ull * 1024ull * MiB, kSpillHostFloorBytes));

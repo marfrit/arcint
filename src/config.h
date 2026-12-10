@@ -150,11 +150,12 @@ struct Config {
     // the unset case follows the model's default.
     int llama_swa_window_state = -1;
     // --llama-allow-spill GiB: a start whose device demand plus the
-    // request-growth margin does not fit the card's driver figure is allowed only when the
-    // host can cover this spill budget (core/spill_guard.h, spill_host_allows: MemAvailable
-    // minus the budget must leave the floor), with a WARN that names every part; the budget
-    // is the largest spill the operator accepts. 0: off, such a start is refused at load
-    // (the default: no silent fallback).
+    // request-growth margin does not fit the card's driver figure is allowed only when both
+    // hold: what it misses the card by is at most this budget, and the host can cover the
+    // budget (core/spill_guard.h, spill_host_allows: MemAvailable minus the budget must leave
+    // the floor), with a WARN that names every part; the budget is the largest spill the
+    // operator accepts. 0: off, such a start is refused at load (the default: no silent
+    // fallback).
     size_t llama_allow_spill_gib = 0;
     // --llama-checkpoints N / --llama-checkpoint-step T: per lane, up to N
     // snapshots of the state llama.cpp cannot roll back (a recurrent or

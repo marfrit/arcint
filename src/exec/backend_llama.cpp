@@ -1866,9 +1866,10 @@ public:
                       status_.mem_cache_device / mib, status_.mem_draft_device / mib, status_.mem_unlisted / mib,
                       status_.mem_host / mib, status_.mem_host_banks / mib);
             if (worst_allowed)
-                log::warn("load", "the spill guard's verdict is allowed-spill: --llama-allow-spill %zu GiB, the host can "
-                          "cover the budget (MemAvailable %.1f GiB)",
+                log::warn("load", "the spill guard's verdict is allowed-spill: --llama-allow-spill %zu GiB covers the "
+                          "%.1f GiB this start spills and the host can cover the budget (MemAvailable %.1f GiB)",
                           cfg.llama_allow_spill_gib,
+                          static_cast<double>(card_decs[worst_card].overshoot) / (1024.0 * 1024.0 * 1024.0),
                           static_cast<double>(host_available) / (1024.0 * 1024.0 * 1024.0));
         }
         // The "runs" tier's start warning (operator 2026-11-23): no promise, and the operator

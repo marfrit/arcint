@@ -44,6 +44,11 @@ inline constexpr size_t spill_budget_bytes(size_t gib) { return gib << 30; }
 // a start rule's number is not a knob.
 inline constexpr size_t kSpillHostFloorBytes = 2ull << 30;
 
+// The budget bounds the overshoot before the host question is asked: a start whose
+// `accounted - card_total` is above the budget is refused whatever MemAvailable says, since
+// the flag is the largest spill the operator accepts. The host question is then asked about
+// the whole budget, the worst case a spill of this start can reach.
+//
 // Whether a spill of `budget_bytes` leaves the host's `floor_bytes` free:
 // host_available - budget >= floor. `host_available_bytes` is 0 when the figure is unknown
 // (an unreadable /proc/meminfo), and unknown never allows a spill: a blind allow is the
@@ -82,7 +87,7 @@ struct SpillFacts {
     size_t other_clients  = 0;   // used - process vram0; 0 when not known
     size_t margin         = kSpillGrowthMarginBytes;
     int    n_ctx          = 0;   // the context being started
-    size_t spill_budget   = 0;   // --llama-allow-spill <GiB> in bytes; 0 = off (refuse as without it)
+    size_t spill_budget   = 0;   // --llama-allow-spill <GiB> in bytes; 0 = off (refuse as without it); the ceiling for `overshoot`
     size_t host_available = 0;   // the host's MemAvailable in bytes; 0 = unknown (never allows)
 };
 
@@ -94,7 +99,8 @@ struct SpillDecision {
     size_t      fit_cache = 0;    // the free on-card bytes the cache could take, 0 if none
     size_t      fit_cache_flag_mib = 0;  // the --llama-expert-cache flag value whose projection fits
     size_t      unlisted  = 0;    // process device bytes fdinfo holds above the known demand
-    bool        spill_allowed = false;  // !fits and a spill budget the host can cover
+    size_t      overshoot = 0;    // accounted - card_total: the spill this start needs; 0 when it fits
+    bool        spill_allowed = false;  // !fits, the overshoot inside the budget, and the host can cover it
     std::string text;             // the start line or the refusal, naming every part
 };
 

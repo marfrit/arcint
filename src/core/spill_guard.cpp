@@ -102,11 +102,16 @@ SpillDecision spill_guard(const SpillFacts& f) {
                          f.other_clients + f.margin;
     d.accounted        = fixed + f.context;
     d.fits             = d.accounted <= f.card_total;
-    // A start that does not fit is granted only when the HOST can cover the acceptance: a
-    // spill is shmem outside this process's cgroup, so MemAvailable minus the budget must
-    // keep the floor. A budget without a readable host figure is not granted.
-    const bool budget_set = f.spill_budget > 0;
-    d.spill_allowed = !d.fits && budget_set &&
+    // the spill this start needs on the host: everything the card cannot take
+    d.overshoot        = d.fits ? 0 : d.accounted - f.card_total;
+    // A start that does not fit is granted only when BOTH hold: the spill it needs (the
+    // overshoot) is inside the budget the operator named, and the HOST can cover the budget --
+    // a spill is shmem outside this process's cgroup, so MemAvailable minus the budget must
+    // keep the floor. A budget without a readable host figure is not granted. Checking only the
+    // host side allowed a 35 GiB spill under a 1 GiB budget whenever MemAvailable was roomy.
+    const bool budget_set    = f.spill_budget > 0;
+    const bool within_budget = budget_set && d.overshoot <= f.spill_budget;
+    d.spill_allowed          = !d.fits && within_budget &&
                       spill_host_allows(f.spill_budget, f.host_available, kSpillHostFloorBytes);
     d.refuse           = !d.fits && !d.spill_allowed;
     d.fit_n_ctx        = fit_n_ctx(f, fixed);
@@ -179,15 +184,23 @@ SpillDecision spill_guard(const SpillFacts& f) {
     if (d.fits) {
         d.text = head + "; start fits";
     } else if (d.spill_allowed) {
-        d.text = head + fmt("; start does NOT fit, allowed by --llama-allow-spill %zu GiB: the host can cover the budget "
+        d.text = head + fmt("; start does NOT fit, allowed by --llama-allow-spill %zu GiB: the spill it needs %.1f GiB "
+                            "is inside the budget, and the host can cover the budget "
                             "(MemAvailable %.1f GiB - budget %zu GiB leaves at least the %zu GiB floor) (it may spill to GTT)",
-                            f.spill_budget >> 30, gib_f(f.host_available), f.spill_budget >> 30,
+                            f.spill_budget >> 30, gib_f(d.overshoot), gib_f(f.host_available), f.spill_budget >> 30,
                             kSpillHostFloorBytes >> 30);
     } else if (budget_set && f.host_available == 0) {
         d.text = head + fmt("; start refused: --llama-allow-spill %zu GiB, but the host's MemAvailable is unknown "
                             "(no readable /proc/meminfo MemAvailable; floor %zu GiB cannot be checked), so no spill "
                             "is granted",
                             f.spill_budget >> 30, kSpillHostFloorBytes >> 30);
+    } else if (budget_set && d.overshoot > f.spill_budget) {
+        // the flag takes whole GiB, so the value that covers this start is the overshoot rounded up
+        const size_t need = (d.overshoot + (1ull << 30) - 1) >> 30;
+        d.text = head + fmt("; start refused: --llama-allow-spill %zu GiB is below the %.1f GiB this start spills "
+                            "(%.0f MiB accounted on the card's %.0f MiB); this start needs --llama-allow-spill %zu, "
+                            "or less demand on the card",
+                            f.spill_budget >> 30, gib_f(d.overshoot), mib(d.accounted), mib(f.card_total), need);
     } else if (budget_set) {
         const size_t left = f.host_available > f.spill_budget ? f.host_available - f.spill_budget : 0;
         d.text = head + fmt("; start refused: --llama-allow-spill %zu GiB is more than the host can cover "

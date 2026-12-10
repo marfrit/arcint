@@ -627,8 +627,9 @@ service's production flags, Flash-Next's expert cache included
   process's other device bytes, other clients on the card) plus a 422 MiB growth margin, against the xe driver's
   figure for the card (B60 24,480 MiB, B70 32,656 MiB). A start that does not fit is refused with every part named
   and the `--n-ctx` (or `--llama-expert-cache`) that would fit; `--llama-allow-spill <GiB>` allows such a
-  start only when the host can cover that spill budget (MemAvailable minus the budget keeps a 2 GiB floor for the
-  host; a spill is xe's shmem, outside the process's RSS and cgroup), with a warning that names the figures. `/props` carries the accounting (`device_memory`). Without the xe figure (an i915 host, a
+  start only when the spill it needs (what it misses the card by) is inside the budget and the host can cover
+  that budget (MemAvailable minus the budget keeps a 2 GiB floor for the host; a spill is xe's shmem, outside
+  the process's RSS and cgroup), with a warning that names the figures. `/props` carries the accounting (`device_memory`). Without the xe figure (an i915 host, a
   build without `drm/xe_drm.h`) the guard falls back to OpenCL's global memory size, which on the B60 (23,256 MiB) is
   below what a full 24 GB unit uses, and the refusal says that the fallback's figure was used.
 - **`--llama-swa-window`** (default on for Inkling 2 Mini, off for every other model; `--no-llama-swa-window`
