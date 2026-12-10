@@ -358,10 +358,53 @@ index 0722d347..81472f1e 100644
      if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
          quantize &= name.find("_conv.weight")         == std::string::npos;
 diff --git a/src/models/models.h b/src/models/models.h
-index 644b7fdb..ad07fba4 100644
+index 644b7fdb..c530dbe3 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
-@@ -3728,3 +3728,76 @@ struct llama_model_domyn_edge : public llama_model_base {
+@@ -3221,6 +3221,42 @@ struct llama_model_qwen4exp : public llama_model_base {
+ 
+     class llm_graph_input_kpool;
+ 
++    // The LoRA sites of a trunk block, at the checkpoint's own leaf names (SPEC 1.3) - the ONE place
++    // these strings are written. The loader reads a file's sites under them and the graph asks a
++    // block for its adapter under them, so the two sides cannot drift apart again; a name the graph
++    // asks for that no block of its kind carries is a bug and says so, it does not skip the adapter.
++    // Nothing here carries a prefix: the checkpoint's block already holds these leaves.
++    struct site_names {
++        // the linear-attention (GDN) block's projections
++        static constexpr const char * lin_qkv = "linear_attn.in_proj_qkv";
++        static constexpr const char * lin_z   = "linear_attn.in_proj_z";
++        static constexpr const char * lin_b   = "linear_attn.in_proj_b";
++        static constexpr const char * lin_a   = "linear_attn.in_proj_a";
++        static constexpr const char * lin_out = "linear_attn.out_proj";
++        // the full-attention block's projections
++        static constexpr const char * attn_q = "self_attn.q_proj";
++        static constexpr const char * attn_k = "self_attn.k_proj";
++        static constexpr const char * attn_v = "self_attn.v_proj";
++        static constexpr const char * attn_o = "self_attn.o_proj";
++        // the dense MLP's, and the MoE MLP's: the router LoRA is mlp.gate (the reference's
++        // LoRARouterWrapper.lora_proj) and the shared expert carries its own three. No
++        // shared_expert_gate and no per-expert LoRA - the checkpoint has none, so neither has the
++        // adapter.
++        static constexpr const char * mlp_gate = "mlp.gate_proj";
++        static constexpr const char * mlp_up   = "mlp.up_proj";
++        static constexpr const char * mlp_down = "mlp.down_proj";
++        static constexpr const char * moe_gate = "mlp.gate";
++        static constexpr const char * moe_gate_proj = "mlp.shared_expert.gate_proj";
++        static constexpr const char * moe_up_proj   = "mlp.shared_expert.up_proj";
++        static constexpr const char * moe_down_proj = "mlp.shared_expert.down_proj";
++
++        // what a block of each kind carries, in the order the loader reads it
++        static constexpr const char * linear_attn[5] = { lin_qkv, lin_z, lin_b, lin_a, lin_out };
++        static constexpr const char * self_attn[4]   = { attn_q, attn_k, attn_v, attn_o };
++        static constexpr const char * mlp_dense[3]   = { mlp_gate, mlp_up, mlp_down };
++        static constexpr const char * mlp_moe[4]     = { moe_gate, moe_gate_proj, moe_up_proj, moe_down_proj };
++    };
++
+     void load_arch_hparams(llama_model_loader & ml) override;
+     void load_arch_tensors(llama_model_loader & ml) override;
+     uint32_t graph_nodes_per_tensor() const override { return 32; }
+@@ -3728,3 +3764,76 @@ struct llama_model_domyn_edge : public llama_model_base {
  
      std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
  };
@@ -440,10 +483,10 @@ index 644b7fdb..ad07fba4 100644
 +};
 diff --git a/src/models/qwen4exp-loop.cpp b/src/models/qwen4exp-loop.cpp
 new file mode 100644
-index 00000000..eadb4fe2
+index 00000000..1612280c
 --- /dev/null
 +++ b/src/models/qwen4exp-loop.cpp
-@@ -0,0 +1,517 @@
+@@ -0,0 +1,500 @@
 +#include "models.h"
 +
 +#include <cstdio>
@@ -463,26 +506,12 @@ index 00000000..eadb4fe2
 +// pass-scaled LoRA rows, the coda's rem deltas - runs in the graph, and this patch stops at the
 +// weights. A graph request above one pass says so instead of running the slots as distinct layers.
 +
-+static const std::vector<std::string> LOOP_SUBPATHS_LINEAR_ATTN = {
-+    "linear_attn.in_proj_qkv", "linear_attn.in_proj_z", "linear_attn.in_proj_b",
-+    "linear_attn.in_proj_a", "linear_attn.out_proj",
-+};
-+
-+static const std::vector<std::string> LOOP_SUBPATHS_SELF_ATTN = {
-+    "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
-+};
-+
-+static const std::vector<std::string> LOOP_SUBPATHS_MLP_DENSE = {
-+    "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj",
-+};
-+
-+static const std::vector<std::string> LOOP_SUBPATHS_MLP_MOE = {
-+    // the router LoRA is mlp.gate (the reference's LoRARouterWrapper.lora_proj), and the shared
-+    // expert carries its own three. No shared_expert_gate and no per-expert LoRA: the adapter
-+    // header has mlp.gate.* and mlp.shared_expert.*_proj.* at 24 sites each, 16 core and 8 coda.
-+    "mlp.gate",
-+    "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj", "mlp.shared_expert.down_proj",
-+};
++// The sites of a block come from llama_model_qwen4exp::site_names and nowhere else, so the loader
++// reads a file under exactly the names the graph asks a block for.
++template <size_t N>
++static void append_sites(std::vector<std::string> & out, const char * const (&names)[N]) {
++    out.insert(out.end(), names, names + N);
++}
 +
 +int llama_model_qwen4exp_loop::layer_phys(int il) const {
 +    return il < n_phys ? il : (int) core_start + (il - n_phys) % (int) (core_end - core_start);
@@ -719,14 +748,11 @@ index 00000000..eadb4fe2
 +        const bool dense = hparams.is_dense_mlp(il) != 0;
 +
 +        std::vector<std::string> subs;
-+        const auto & attn = full ? LOOP_SUBPATHS_SELF_ATTN : LOOP_SUBPATHS_LINEAR_ATTN;
-+        const auto & mlp  = dense ? LOOP_SUBPATHS_MLP_DENSE   : LOOP_SUBPATHS_MLP_MOE;
-+        for (const auto & sp : attn) {
-+            subs.push_back(sp);
-+        }
-+        for (const auto & sp : mlp) {
-+            subs.push_back(sp);
-+        }
++        // what a block of this kind carries: its attention family and its MLP family
++        if (full)  append_sites(subs, site_names::self_attn);
++        else       append_sites(subs, site_names::linear_attn);
++        if (dense) append_sites(subs, site_names::mlp_dense);
++        else       append_sites(subs, site_names::mlp_moe);
 +
 +        for (const auto & sp : subs) {
 +            loop_lora l;
@@ -963,7 +989,7 @@ index 00000000..eadb4fe2
 +}
 \ No newline at end of file
 diff --git a/tests/test-llama-archs.cpp b/tests/test-llama-archs.cpp
-index 40e340e5..0a84064b 100644
+index deadae20..077b7df8 100644
 --- a/tests/test-llama-archs.cpp
 +++ b/tests/test-llama-archs.cpp
 @@ -1368,6 +1368,9 @@ static bool arch_supported(const llm_arch arch) {

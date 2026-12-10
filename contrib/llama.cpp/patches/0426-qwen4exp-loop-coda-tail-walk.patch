@@ -1,10 +1,10 @@
 0426: 0426
 
 diff --git a/src/models/qwen4exp-loop.cpp b/src/models/qwen4exp-loop.cpp
-index fea05477..f158ca41 100644
+index c5f66dbf..f19d381f 100644
 --- a/src/models/qwen4exp-loop.cpp
 +++ b/src/models/qwen4exp-loop.cpp
-@@ -136,21 +136,19 @@ void llama_model_qwen4exp_loop::load_arch_hparams(llama_model_loader & ml) {
+@@ -122,21 +122,19 @@ void llama_model_qwen4exp_loop::load_arch_hparams(llama_model_loader & ml) {
      if (start == 0 || start >= end || end > (uint32_t) n_phys) {
          fail(format("core [%u, %u) is empty or runs past the %d blocks of the file", start, end, n_phys));
      }
@@ -37,7 +37,80 @@ index fea05477..f158ca41 100644
      // n_coda. Reading the key into a local and leaving n_coda at 0 made every coda LoRA tensor a
      // leftover and the resize a no-op, so the adapter behind the core silently disappeared.
      n_coda = coda_lora;
-@@ -1285,7 +1283,12 @@ llm_graph_qwen4exp_loop::llm_graph_qwen4exp_loop(const llama_model & m, const ll
+@@ -979,8 +977,10 @@ struct llm_graph_qwen4exp_loop : public llama_model_qwen4exp::graph {
+ 
+         ggml_tensor * d = loop_lora_delta(ctx0, loop, pe, re, x, *s);   // [out, n]
+         GGML_ASSERT(d->ne[0] == y->ne[0] && d->ne[1] == y->ne[1]*y->ne[2]*y->ne[3]);
+-        d = y->n_dims == 4 ? ggml_reshape_4d(ctx0, d, y->ne[0], y->ne[1], y->ne[2], y->ne[3])
+-                           : ggml_reshape_3d(ctx0, d, y->ne[0], y->ne[1], y->ne[2]);
++        if (ggml_n_dims(d) != ggml_n_dims(y)) {
++            d = ggml_n_dims(y) == 4 ? ggml_reshape_4d(ctx0, d, y->ne[0], y->ne[1], y->ne[2], y->ne[3])
++                                    : ggml_reshape_3d(ctx0, d, y->ne[0], y->ne[1], y->ne[2]);
++        }
+         return ggml_add(ctx0, y, d);
+     }
+ 
+@@ -1238,44 +1238,49 @@ llm_graph_qwen4exp_loop::llm_graph_qwen4exp_loop(const llama_model & m, const ll
+             r = build_ple(inp->get_recr(), ple_emb, r, il);
+         }
+ 
+-        ggml_tensor * inject = nullptr;
+-        ggml_tensor * cur = build_hc_mix(r,
++        hc_mix attn_mix = build_hc_mix(r,
+                 model.layers[il].hc_attn_norm,
+                 model.layers[il].hc_attn_down,
+                 model.layers[il].hc_attn_up,
+                 model.layers[il].hc_attn_inject,
+-                &inject, il);
++                model.layers[il].hc_attn_down_inject,
++                il);
++        ggml_tensor * cur = attn_mix.cur;
+ 
+         ggml_build_forward_expand(gf, cur);
+ 
+         if (hparams.is_recr(il)) {
+             cur = build_layer_attn_linear(inp->get_recr(), cur, il);
+         } else {
+-            cur = build_layer_attn(inp->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, sections, il);
++            cur = build_layer_attn(inp->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
+         }
+ 
+         if (crop) {
+-            cur    = ggml_get_rows(ctx0, cur,    inp_out_ids);
+-            inject = ggml_get_rows(ctx0, inject, inp_out_ids);
++            cur = ggml_get_rows(ctx0, cur, inp_out_ids);
++            if (attn_mix.inject) {
++                attn_mix.inject = ggml_get_rows(ctx0, attn_mix.inject, inp_out_ids);
++            }
+ 
+             r = ggml_reshape_2d(ctx0, r, n_embd*hc, r->ne[2]);
+             r = ggml_get_rows(ctx0, r, inp_out_ids);
+             r = ggml_reshape_3d(ctx0, r, n_embd, hc, r->ne[1]);
+         }
+ 
+-        r = build_hc_combine(r, cur, inject, il);
++        r = build_hc_combine(r, cur, attn_mix.inject, il);
+ 
+-        cur = build_hc_mix(r,
++        hc_mix ffn_mix = build_hc_mix(r,
+                 model.layers[il].hc_ffn_norm,
+                 model.layers[il].hc_ffn_down,
+                 model.layers[il].hc_ffn_up,
+                 model.layers[il].hc_ffn_inject,
+-                &inject, il);
++                model.layers[il].hc_ffn_down_inject,
++                il);
++        cur = ffn_mix.cur;
+ 
+         cur = s ? build_layer_ffn_lora(cur, il) : build_layer_ffn(cur, il);
+         cb(cur, "ffn_out", il);
+ 
+-        r = build_hc_combine(r, cur, inject, il);
++        r = build_hc_combine(r, cur, ffn_mix.inject, il);
+         cb(r, "l_last", il);
+ 
+         sites = nullptr;
+@@ -1302,7 +1307,12 @@ llm_graph_qwen4exp_loop::llm_graph_qwen4exp_loop(const llama_model & m, const ll
      ggml_tensor * m0     = s_prev;
      ggml_tensor * m_prev = nullptr;
  
@@ -51,7 +124,7 @@ index fea05477..f158ca41 100644
  
      for (uint32_t p = 1; p < T; ++p) {
          const int pe_ = std::min((int) p - 1, cap);
-@@ -1347,20 +1350,25 @@ llm_graph_qwen4exp_loop::llm_graph_qwen4exp_loop(const llama_model & m, const ll
+@@ -1364,20 +1374,25 @@ llm_graph_qwen4exp_loop::llm_graph_qwen4exp_loop(const llama_model & m, const ll
      }
      res_hc = s_prev;
  
@@ -89,14 +162,36 @@ index fea05477..f158ca41 100644
          s_prev = res_hc;
      }
  
+@@ -1394,9 +1409,10 @@ llm_graph_qwen4exp_loop::llm_graph_qwen4exp_loop(const llama_model & m, const ll
+         res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
+     }
+ 
+-    ggml_tensor * cur = build_hc_mix(res_hc,
++    hc_mix head_mix = build_hc_mix(res_hc,
+             model.hc_head_norm, model.hc_head_down, model.hc_head_up,
+             nullptr, nullptr, -1);
++    ggml_tensor * cur = head_mix.cur;
+ 
+     cb(cur, "result_norm", -1);
+     res->t_embd = cur;
+@@ -1435,7 +1451,7 @@ std::unique_ptr<llm_graph_context> llama_model_qwen4exp_loop::build_arch_graph(c
+     // copy of the hparams, so the reserved slot space - which the memory and the per-layer rows use
+     // - stays in the model and the trunk walk never sees it.
+     llm_graph_params p = params;
+-    p.hparams.n_layer_all = (uint32_t) n_phys + model->hparams.n_layer_nextn;
++    p.n_layer_override = (uint32_t) n_phys;
+ 
+     return llama_model_qwen4exp::build_arch_graph(p);
+ }
+\ No newline at end of file
 diff --git a/tests/test-qwen4exp-loop.cpp b/tests/test-qwen4exp-loop.cpp
-index 6a96e56d..f9394b93 100644
+index 06f7e1d4..1543f2cf 100644
 --- a/tests/test-qwen4exp-loop.cpp
 +++ b/tests/test-qwen4exp-loop.cpp
-@@ -103,12 +103,20 @@ static bool make_fixtures() {
-         { "zeroadapter", "zero-adapter",  "" },
-         { "fulladapter", "full-adapter",  "" },
-         { "qprojhalf",   "qproj-half-width", "" },
+@@ -108,12 +108,20 @@ static bool make_fixtures() {
+         // carry does not.
+         { "gdnloraoff",   "linear-attn-lora-dead", "" },
+         { "saloraoff",    "self-attn-lora-dead",   "" },
 -        // A trunk whose coda is empty, which is the only shape where the graph's
 -        // crop_before_nextn arm is taken (crop_last = crop && n_coda == 0); and a file that claims
 -        // FEWER coda blocks than the range behind the core holds.
@@ -117,7 +212,7 @@ index 6a96e56d..f9394b93 100644
          // LoopCD: one adapter, one weight set, only the LoopCD keys differing (SPEC §8 C1-C3)
          { "cd_off",        "full-adapter", "--cd-omega 0.0  --cd-ref first" },
          { "cd_offprev",    "full-adapter", "--cd-omega 0.0  --cd-ref prev" },
-@@ -508,10 +516,18 @@ static void test_r6_loader() {
+@@ -513,10 +521,18 @@ static void test_r6_loader() {
          loaded m(model_path("notensor") + ".gguf");
          CHECK(!m, "R6: the loop tensors must be required");
      }
@@ -137,7 +232,7 @@ index 6a96e56d..f9394b93 100644
      {
          loaded m(model_path("badcd") + ".gguf");
          CHECK(!m, "R6: cd_omega outside 0..1 must be refused");
-@@ -1695,6 +1711,143 @@ static void test_r10_no_coda() {
+@@ -1760,6 +1776,143 @@ static void test_r10_no_coda() {
            code, code == 106 ? tail_file("/tmp/qwen4exp-loop-nocoda-child.log", 4).c_str() : "");
  }
  
@@ -281,7 +376,7 @@ index 6a96e56d..f9394b93 100644
  // R11: the state one pass writes belongs to that pass and to no other. The pass loop
  // runs the core over the whole batch once per pass, and every pass reads and writes the memory rows of
  // its own slot; the scheduler splits a batch longer than n_ubatch into several ubatches, so a pass that
-@@ -1874,6 +2027,9 @@ int main(void) {
+@@ -1939,6 +2092,9 @@ int main(void) {
          if (r == "nocoda") {
              return nocoda_role();
          }
@@ -291,16 +386,16 @@ index 6a96e56d..f9394b93 100644
          fprintf(stderr, "unknown child role\n");
          return 99;
      }
-@@ -1896,6 +2052,7 @@ int main(void) {
+@@ -1961,6 +2117,7 @@ int main(void) {
      test_r9_fused_orientation();
      test_r10_no_coda();
      test_r11_state_separation();
 +    test_r12_tail_runs();
+     test_r14_adapter_sites_reach_the_forward();
  
      test_c1_cd_inertness();
-     test_c2_guard_rails();
 diff --git a/tools/qwen4-loop-fixture.py b/tools/qwen4-loop-fixture.py
-index 32c33253..11c647a3 100644
+index 9e4f1d67..93c88371 100644
 --- a/tools/qwen4-loop-fixture.py
 +++ b/tools/qwen4-loop-fixture.py
 @@ -6,8 +6,8 @@ Writes two files that share their weights:
@@ -376,7 +471,7 @@ index 32c33253..11c647a3 100644
  
      loop_keys = {
          "loop.start":           (core_start,                     gguf.GGUFValueType.UINT32),
-@@ -331,10 +352,10 @@ def write_loop(out: Path, args, dense) -> dict:
+@@ -340,10 +361,10 @@ def write_loop(out: Path, args, dense) -> dict:
              if args.mutate == "bad-coda" and k == "loop.coda_lora_layers":
                  v = args.n_coda + args.n_core
              if args.mutate == "short-coda" and k == "loop.coda_lora_layers":
@@ -391,7 +486,7 @@ index 32c33253..11c647a3 100644
                  v = args.n_coda - 1
              if args.mutate == "bad-rank" and k == "loop.lora_rank":
                  v = 0
-@@ -437,7 +458,14 @@ def main() -> int:
+@@ -446,7 +467,14 @@ def main() -> int:
                      help="small MLP widths (default); --no-tiny uses the dense fixture's")
      ap.add_argument("--n-base", type=int, default=3, help="prelude blocks, the dense fixture's trunk")
      ap.add_argument("--n-core", type=int, default=3, help="core blocks, written once [n_base, n_base+n_core)")
@@ -407,104 +502,5 @@ index 32c33253..11c647a3 100644
      ap.add_argument("--count", type=int, default=2, help="loop.count, the default passes")
      ap.add_argument("--max-passes", type=int, default=8, help="loop.max_passes, the reserve")
      ap.add_argument("--entry-rank", type=int, default=128, help="loop.entry_rank, entry_a's short side")
-diff --git a/src/models/qwen4exp-loop.cpp b/src/models/qwen4exp-loop.cpp
-index f158ca41..c084443b 100644
---- a/src/models/qwen4exp-loop.cpp
-+++ b/src/models/qwen4exp-loop.cpp
-@@ -960,8 +960,10 @@ struct llm_graph_qwen4exp_loop : public llama_model_qwen4exp::graph {
- 
-         ggml_tensor * d = loop_lora_delta(ctx0, loop, pe, re, x, *s);   // [out, n]
-         GGML_ASSERT(d->ne[0] == y->ne[0] && d->ne[1] == y->ne[1]*y->ne[2]*y->ne[3]);
--        d = y->n_dims == 4 ? ggml_reshape_4d(ctx0, d, y->ne[0], y->ne[1], y->ne[2], y->ne[3])
--                           : ggml_reshape_3d(ctx0, d, y->ne[0], y->ne[1], y->ne[2]);
-+        if (ggml_n_dims(d) != ggml_n_dims(y)) {
-+            d = ggml_n_dims(y) == 4 ? ggml_reshape_4d(ctx0, d, y->ne[0], y->ne[1], y->ne[2], y->ne[3])
-+                                    : ggml_reshape_3d(ctx0, d, y->ne[0], y->ne[1], y->ne[2]);
-+        }
-         return ggml_add(ctx0, y, d);
-     }
- 
-@@ -1219,44 +1221,49 @@ llm_graph_qwen4exp_loop::llm_graph_qwen4exp_loop(const llama_model & m, const ll
-             r = build_ple(inp->get_recr(), ple_emb, r, il);
-         }
- 
--        ggml_tensor * inject = nullptr;
--        ggml_tensor * cur = build_hc_mix(r,
-+        hc_mix attn_mix = build_hc_mix(r,
-                 model.layers[il].hc_attn_norm,
-                 model.layers[il].hc_attn_down,
-                 model.layers[il].hc_attn_up,
-                 model.layers[il].hc_attn_inject,
--                &inject, il);
-+                model.layers[il].hc_attn_down_inject,
-+                il);
-+        ggml_tensor * cur = attn_mix.cur;
- 
-         ggml_build_forward_expand(gf, cur);
- 
-         if (hparams.is_recr(il)) {
-             cur = build_layer_attn_linear(inp->get_recr(), cur, il);
-         } else {
--            cur = build_layer_attn(inp->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, sections, il);
-+            cur = build_layer_attn(inp->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
-         }
- 
-         if (crop) {
--            cur    = ggml_get_rows(ctx0, cur,    inp_out_ids);
--            inject = ggml_get_rows(ctx0, inject, inp_out_ids);
-+            cur = ggml_get_rows(ctx0, cur, inp_out_ids);
-+            if (attn_mix.inject) {
-+                attn_mix.inject = ggml_get_rows(ctx0, attn_mix.inject, inp_out_ids);
-+            }
- 
-             r = ggml_reshape_2d(ctx0, r, n_embd*hc, r->ne[2]);
-             r = ggml_get_rows(ctx0, r, inp_out_ids);
-             r = ggml_reshape_3d(ctx0, r, n_embd, hc, r->ne[1]);
-         }
- 
--        r = build_hc_combine(r, cur, inject, il);
-+        r = build_hc_combine(r, cur, attn_mix.inject, il);
- 
--        cur = build_hc_mix(r,
-+        hc_mix ffn_mix = build_hc_mix(r,
-                 model.layers[il].hc_ffn_norm,
-                 model.layers[il].hc_ffn_down,
-                 model.layers[il].hc_ffn_up,
-                 model.layers[il].hc_ffn_inject,
--                &inject, il);
-+                model.layers[il].hc_ffn_down_inject,
-+                il);
-+        cur = ffn_mix.cur;
- 
-         cur = s ? build_layer_ffn_lora(cur, il) : build_layer_ffn(cur, il);
-         cb(cur, "ffn_out", il);
- 
--        r = build_hc_combine(r, cur, inject, il);
-+        r = build_hc_combine(r, cur, ffn_mix.inject, il);
-         cb(r, "l_last", il);
- 
-         sites = nullptr;
-@@ -1385,9 +1392,10 @@ llm_graph_qwen4exp_loop::llm_graph_qwen4exp_loop(const llama_model & m, const ll
-         res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
-     }
- 
--    ggml_tensor * cur = build_hc_mix(res_hc,
-+    hc_mix head_mix = build_hc_mix(res_hc,
-             model.hc_head_norm, model.hc_head_down, model.hc_head_up,
-             nullptr, nullptr, -1);
-+    ggml_tensor * cur = head_mix.cur;
- 
-     cb(cur, "result_norm", -1);
-     res->t_embd = cur;
-@@ -1426,7 +1434,7 @@ std::unique_ptr<llm_graph_context> llama_model_qwen4exp_loop::build_arch_graph(c
-     // copy of the hparams, so the reserved slot space - which the memory and the per-layer rows use
-     // - stays in the model and the trunk walk never sees it.
-     llm_graph_params p = params;
--    p.hparams.n_layer_all = (uint32_t) n_phys + model->hparams.n_layer_nextn;
-+    p.n_layer_override = (uint32_t) n_phys;
- 
-     return llama_model_qwen4exp::build_arch_graph(p);
- }
-\ No newline at end of file
 
 Co-Authored-By: meseeks (private DeepSeek-V4.1-Flash quant) <noreply@example.invalid>

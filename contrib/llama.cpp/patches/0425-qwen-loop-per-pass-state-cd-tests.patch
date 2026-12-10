@@ -1,7 +1,7 @@
 0425: 0425
 
 diff --git a/tests/test-qwen35-loop-graph.cpp b/tests/test-qwen35-loop-graph.cpp
-index edb79913..c0a10ada 100644
+index 21204d93..ad65cee4 100644
 --- a/tests/test-qwen35-loop-graph.cpp
 +++ b/tests/test-qwen35-loop-graph.cpp
 @@ -582,6 +582,160 @@ static void test_per_pass_state(void) {
@@ -174,10 +174,10 @@ index edb79913..c0a10ada 100644
      test_mtp_head();
  
 diff --git a/tests/test-qwen4exp-loop.cpp b/tests/test-qwen4exp-loop.cpp
-index 233cf825..6a96e56d 100644
+index de08eb4f..06f7e1d4 100644
 --- a/tests/test-qwen4exp-loop.cpp
 +++ b/tests/test-qwen4exp-loop.cpp
-@@ -1088,6 +1088,18 @@ static void test_c1_cd_inertness() {
+@@ -1093,6 +1093,18 @@ static void test_c1_cd_inertness() {
      CHECK(!bits_equal(l_fst3, l_prv3) && n_diff(l_fst3, l_prv3) > 1,
            "C1: T=3: the reference step makes no difference (%zu) - both arms read the same pass exit, so "
            "one of them is not reading pass 0 or pass 1", n_diff(l_fst3, l_prv3));
@@ -196,7 +196,7 @@ index 233cf825..6a96e56d 100644
  }
  
  // C2: the rails are numbers on the context, both off, and off is the graph without them. What "off"
-@@ -1683,6 +1695,174 @@ static void test_r10_no_coda() {
+@@ -1748,6 +1760,174 @@ static void test_r10_no_coda() {
            code, code == 106 ? tail_file("/tmp/qwen4exp-loop-nocoda-child.log", 4).c_str() : "");
  }
  
@@ -371,13 +371,13 @@ index 233cf825..6a96e56d 100644
  int main(void) {
      // the roles a child process runs, before anything of the engine is initialised here: a child must
      // reach the engine as the only thread of a fresh process (see run_role)
-@@ -1715,6 +1895,7 @@ int main(void) {
+@@ -1780,6 +1960,7 @@ int main(void) {
      test_r8_mtp_head();
      test_r9_fused_orientation();
      test_r10_no_coda();
 +    test_r11_state_separation();
+     test_r14_adapter_sites_reach_the_forward();
  
      test_c1_cd_inertness();
-     test_c2_guard_rails();
 
 Co-Authored-By: meseeks (private DeepSeek-V4.1-Flash quant) <noreply@example.invalid>

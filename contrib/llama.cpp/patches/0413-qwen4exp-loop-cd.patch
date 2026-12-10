@@ -30,7 +30,7 @@ index a48f388a..a4b36c6d 100644
      LLM_KV_HYPER_CONNECTION_SINKHORN_ITERATIONS,
      LLM_KV_HYPER_CONNECTION_EPSILON,
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index 50562125..be96d8a6 100644
+index 50562125..ab53c7aa 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
 @@ -1057,6 +1057,17 @@ struct llm_graph_params {
@@ -93,7 +93,7 @@ index 98502203..37003368 100644
  enum llama_loop_cd_rms_mode {
      LLAMA_LOOP_CD_RMS_GLOBAL     = 0,   // one rms per token over all hc streams - the reference's own call
 diff --git a/src/models/qwen4exp-loop.cpp b/src/models/qwen4exp-loop.cpp
-index e6fccbee..6bfaedb5 100644
+index 5d72b11c..077fee78 100644
 --- a/src/models/qwen4exp-loop.cpp
 +++ b/src/models/qwen4exp-loop.cpp
 @@ -7,6 +7,7 @@
@@ -104,7 +104,7 @@ index e6fccbee..6bfaedb5 100644
  #include <string>
  #include <vector>
  #include <set>
-@@ -90,6 +91,8 @@ void llama_model_qwen4exp_loop::load_arch_hparams(llama_model_loader & ml) {
+@@ -76,6 +77,8 @@ void llama_model_qwen4exp_loop::load_arch_hparams(llama_model_loader & ml) {
      float    alpha     = 0.0f;   // the optional keys keep their read value out of the refusal
      float    cd_omega  = 0.0f;
      std::string cd_ref;          // empty = the key is absent
@@ -113,7 +113,7 @@ index e6fccbee..6bfaedb5 100644
  
      // the loop schema is not optional: a qwen4exp_loop file without it is a broken conversion
      ml.get_key(LLM_KV_LOOP_START,            start);
-@@ -105,6 +108,10 @@ void llama_model_qwen4exp_loop::load_arch_hparams(llama_model_loader & ml) {
+@@ -91,6 +94,10 @@ void llama_model_qwen4exp_loop::load_arch_hparams(llama_model_loader & ml) {
      ml.get_key(LLM_KV_LOOP_HC_COUNT,         hc_count);
      ml.get_key(LLM_KV_LOOP_CD_OMEGA,         cd_omega, false);
      ml.get_key(LLM_KV_LOOP_CD_REF,           cd_ref, false);
@@ -124,7 +124,7 @@ index e6fccbee..6bfaedb5 100644
  
      const auto fail = [&](const std::string & msg) {
          throw std::runtime_error(format("qwen4exp_loop: %s", msg.c_str()));
-@@ -172,8 +179,22 @@ void llama_model_qwen4exp_loop::load_arch_hparams(llama_model_loader & ml) {
+@@ -158,8 +165,22 @@ void llama_model_qwen4exp_loop::load_arch_hparams(llama_model_loader & ml) {
      } else {
          fail(format("loop.cd_ref '%s' is not one of first, prev, absent", cd_ref.c_str()));
      }
@@ -149,7 +149,7 @@ index e6fccbee..6bfaedb5 100644
      hparams.loop_entry_rank = entry_rank;
      hparams.loop_mixer_rank = mixer_rank;
      hparams.loop_lora_rank  = lora_rank;
-@@ -589,24 +610,217 @@ void llama_model_qwen4exp_loop::post_arch_tensors(llama_model_loader & ml) {
+@@ -572,24 +593,217 @@ void llama_model_qwen4exp_loop::post_arch_tensors(llama_model_loader & ml) {
  }
  
  //
@@ -374,7 +374,7 @@ index e6fccbee..6bfaedb5 100644
  }
  
  //
-@@ -920,6 +1134,17 @@ llm_graph_qwen4exp_loop::llm_graph_qwen4exp_loop(const llama_model & m, const ll
+@@ -937,6 +1151,17 @@ llm_graph_qwen4exp_loop::llm_graph_qwen4exp_loop(const llama_model & m, const ll
      const uint32_t T  = params.cparams.loop_passes;
      const uint32_t nc = loop.core_end - loop.core_start;
  
@@ -392,7 +392,7 @@ index e6fccbee..6bfaedb5 100644
      GGML_ASSERT(T > 1 && "one pass is the stock graph, see llama_model_qwen4exp_loop::build_arch_graph");
      GGML_ASSERT(T <= loop.n_passes && "the context asks for more passes than the slot space reserves");
      GGML_ASSERT((int64_t) hparams.n_embd_out() == n_embd * hc && "the HC stream is not hc-wide");
-@@ -1042,6 +1267,13 @@ llm_graph_qwen4exp_loop::llm_graph_qwen4exp_loop(const llama_model & m, const ll
+@@ -1059,6 +1284,13 @@ llm_graph_qwen4exp_loop::llm_graph_qwen4exp_loop(const llama_model & m, const ll
          s_prev = block(k, s_prev, nullptr, 0, 0, false);
      }
  
@@ -406,7 +406,7 @@ index e6fccbee..6bfaedb5 100644
      const bool crop_last = crop_before_nextn(inp_out_ids) && loop.n_coda == 0;
  
      for (uint32_t p = 1; p < T; ++p) {
-@@ -1058,9 +1290,33 @@ llm_graph_qwen4exp_loop::llm_graph_qwen4exp_loop(const llama_model & m, const ll
+@@ -1075,9 +1307,33 @@ llm_graph_qwen4exp_loop::llm_graph_qwen4exp_loop(const llama_model & m, const ll
              x = block(il, x, &lb.loras, pe_, re_, p == T - 1 && crop_last, /*ple=*/false);
          }
  

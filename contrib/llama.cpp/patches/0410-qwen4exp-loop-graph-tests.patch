@@ -1,7 +1,7 @@
 0410: red tests for the looped graph, and a fixture that can express them
 
 diff --git a/tests/test-qwen4exp-loop.cpp b/tests/test-qwen4exp-loop.cpp
-index a9b49d22..485a9290 100644
+index ad279e75..3b96df45 100644
 --- a/tests/test-qwen4exp-loop.cpp
 +++ b/tests/test-qwen4exp-loop.cpp
 @@ -11,6 +11,13 @@
@@ -18,7 +18,7 @@ index a9b49d22..485a9290 100644
  
  #include "llama.h"
  #include "ggml.h"
-@@ -80,6 +87,11 @@ static bool make_fixtures() {
+@@ -80,6 +87,16 @@ static bool make_fixtures() {
          { "badentryrank", "bad-entry-rank", ""         },
          { "badmixerrank", "bad-mixer-rank", ""         },
          { "splitranks",  "none",          "--entry-rank 128 --mixer-rank 64" },
@@ -27,10 +27,46 @@ index a9b49d22..485a9290 100644
 +        { "zeroadapter", "zero-adapter",  "" },
 +        { "fulladapter", "full-adapter",  "" },
 +        { "qprojhalf",   "qproj-half-width", "" },
++        // R14: the plain file with one attention family's LoRA B zeroed. A family the graph
++        // applies answers differently; a family it looks up under a name the file does not
++        // carry does not.
++        { "gdnloraoff",   "linear-attn-lora-dead", "" },
++        { "saloraoff",    "self-attn-lora-dead",   "" },
      };
      for (const auto & v : vars) {
          const std::string out = model_path(v.tag);
-@@ -483,6 +495,261 @@ static void test_r6_loader() {
+@@ -314,16 +331,23 @@ static void test_r4_slots() {
+     CHECK(llama_get_loop_passes(c.ctx) == 1, "R4: one pass did not stick");
+     CHECK(llama_get_loop_passes(c.ctx) == 1, "R4: refused counts must not alter the pass count");
+ 
+-    // the looped graph is the next package: the slots are reserved, the graph still runs the trunk
+-    // once per token, so a count the build cannot run is refused with that reason rather than clamped
+-    // to 1 behind the caller's back. loop_passes_supported() is what the graph package widens.
++    // the slots are reserved by the loader and the graph now runs the trunk that many times, so every
++    // count inside the reserved space is accepted and sticks; above it the setter still refuses with
++    // the reason rather than clamping to 1 behind the caller's back, and a refused change leaves the
++    // count where it was.
+     for (int T = file_count; T <= max_passes; ++T) {
+         g_log.clear();
+-        CHECK(!llama_set_loop_passes(c.ctx, (uint32_t) T), "R4: T=%d must be refused while the graph runs one pass", T);
+-        CHECK(refused("cannot run yet"), "R4: T=%d: the refusal must say the graph is missing, said: %s",
+-              T, g_log.c_str());
+-        CHECK(llama_get_loop_passes(c.ctx) == 1, "R4: T=%d: a refused change must not alter the pass count", T);
++        CHECK(llama_set_loop_passes(c.ctx, (uint32_t) T), "R4: T=%d must be accepted: the graph runs the trunk", T);
++        CHECK(llama_get_loop_passes(c.ctx) == (uint32_t) T, "R4: T=%d: the count did not stick", T);
+     }
++    g_log.clear();
++    CHECK(!llama_set_loop_passes(c.ctx, (uint32_t) (max_passes + 1)),
++          "R4: a count above the reserved space must still be refused");
++    CHECK(refused("outside the 1..8 this model reserved"), "R4: the refusal must name the reserve, said: %s",
++          g_log.c_str());
++    CHECK(llama_get_loop_passes(c.ctx) == (uint32_t) max_passes,
++          "R4: a refused change must not alter the pass count");
++    CHECK(llama_set_loop_passes(c.ctx, 1), "R4: returning to one pass must be accepted");
+     // the MTP block sits behind the slot space and an MTP graph reads it there; the trunk graph of a
+     // single pass hides the slots, which must not move the head's row out of reach. The head itself
+     // only exists when the caller asks for it (llama_model_params.load_mtp), as for any qwen4exp.
+@@ -483,6 +507,321 @@ static void test_r6_loader() {
      }
  }
  
@@ -289,10 +325,70 @@ index a9b49d22..485a9290 100644
 +          "R9: T=2 refused on the file whose q_proj adapter covers the fused attn_q");
 +}
 +
++static void test_r14_adapter_sites_reach_the_forward() {
++    printf("R14: every projection family the file carries reaches the forward\n");
++
++    // Three files, one difference each: the plain adapter, the same file with the linear_attn
++    // family's LoRA B zeroed, and the same file with the self_attn family's zeroed. A zeroed B is no
++    // LoRA, so the family's delta is exactly zero while every other site keeps its values: a family
++    // whose sites the graph finds answers differently from the plain file, a family whose sites the
++    // graph asks for under a name the file never wrote is skipped and answers bit-identically. The
++    // second family is the control - it is the one whose names the graph and the loader already
++    // agree on, so it proves the probe can see an applied family at all.
++    loaded plain(model_path("loop") + ".gguf", max_passes);
++    loaded gdn(model_path("gdnloraoff") + ".gguf", max_passes);
++    loaded sa(model_path("saloraoff") + ".gguf", max_passes);
++    if (!plain || !gdn || !sa) {
++        CHECK(false, "R14: loading failed (plain %d, linear_attn %d, self_attn %d)",
++              (bool) plain, (bool) gdn, (bool) sa);
++        return;
++    }
++    ctxed cp(plain.model), cg(gdn.model), cs(sa.model);
++    if (!cp || !cg || !cs) {
++        CHECK(false, "R14: context creation failed");
++        return;
++    }
++
++    const std::vector<llama_token> tok = tokenize(plain.model, "the quick brown fox jumps over the lazy dog");
++
++    for (int t = 1; t <= 3; t++) {
++        ctxed * ctxs[] = { &cp, &cg, &cs };
++        for (ctxed * c : ctxs) {
++            CHECK(llama_set_loop_passes(c->ctx, t), "R14: T=%d is refused", t);
++            llama_memory_seq_rm(llama_get_memory(c->ctx), 0, 0, -1);
++        }
++        const std::vector<float> lp = logits(cp.ctx, plain.model, tok);
++        const std::vector<float> lg = logits(cg.ctx, gdn.model, tok);
++        const std::vector<float> ls = logits(cs.ctx, sa.model, tok);
++        CHECK(!lp.empty() && lp.size() == lg.size() && lp.size() == ls.size(), "R14: T=%d: the decodes do not agree"
++              " on a logit count (%zu, %zu, %zu)", t, lp.size(), lg.size(), ls.size());
++        if (lp.empty() || lp.size() != lg.size() || lp.size() != ls.size()) {
++            continue;
++        }
++        const size_t n_gdn = n_diff(lp, lg);
++        const size_t n_sa  = n_diff(lp, ls);
++        if (t == 1) {
++            // pass 0 carries no adapter at all (SPEC 1.1), so all three files must agree exactly
++            CHECK(n_gdn == 0 && n_sa == 0, "R14: T=1 is pass 0 and runs no LoRA, yet the files differ"
++                  " (%zu logits without the linear_attn family, %zu without the self_attn family)", n_gdn, n_sa);
++            continue;
++        }
++        CHECK(n_sa > 0, "R14: T=%d: zeroing the self_attn LoRAs leaves the answer in %zu logits unchanged -"
++              " the probe cannot see an applied family, so it cannot judge the other one", t, n_sa);
++        // The sites under test: linear_attn.in_proj_qkv, .in_proj_z, .in_proj_b, .in_proj_a and
++        // .out_proj sit in the file, in the looped core, and the graph asks for them. A graph that
++        // asks under another name skips all five and answers bit-identically to the file whose five
++        // adapters are zero - which is exactly what the name mismatch does.
++        CHECK(n_gdn > 0, "R14: T=%d: zeroing the linear_attn LoRAs leaves the answer in %zu logits unchanged -"
++              " the graph looks the five GDN sites up under names the loader never wrote, so it applies"
++              " none of them", t, n_gdn);
++    }
++}
++
  int main(void) {
      ggml_time_init();
      llama_log_set(test_log, nullptr);
-@@ -493,8 +760,13 @@ int main(void) {
+@@ -493,8 +832,14 @@ int main(void) {
  
      test_r1_stock_identity();
      test_r2_no_mtp();
@@ -303,11 +399,12 @@ index a9b49d22..485a9290 100644
 +    test_r7_positions();
 +    test_r8_mtp_head();
 +    test_r9_fused_orientation();
++    test_r14_adapter_sites_reach_the_forward();
  
      if (n_failed > 0) {
          printf("FAILED: %d checks\n", n_failed);
 diff --git a/tools/qwen4-loop-fixture.py b/tools/qwen4-loop-fixture.py
-index 23155c4d..cab7d586 100644
+index 96db35d9..139f0ee9 100644
 --- a/tools/qwen4-loop-fixture.py
 +++ b/tools/qwen4-loop-fixture.py
 @@ -121,7 +121,10 @@ def sub_dims(CFG):
@@ -322,16 +419,26 @@ index 23155c4d..cab7d586 100644
          "self_attn.k_proj":        (nkv * hd, H),
          "self_attn.v_proj":        (nkv * hd, H),
          "self_attn.o_proj":        (H, nh * hd),
-@@ -271,7 +274,28 @@ def write_loop(out: Path, args, dense) -> dict:
+@@ -271,7 +274,38 @@ def write_loop(out: Path, args, dense) -> dict:
  
      def T(name, shape):
          nonlocal n_t
 -        w.add_tensor(name, pseudo(name, shape), raw_dtype=gguf.GGMLQuantizationType.F32)
 +        a = pseudo(name, shape)
 +        leaf = name.rsplit(".", 1)[-1]
-+        gate = leaf in ("g_state_base", "g_mix_base", "gamma", "delta_kappa", "gamma_pass",
++        gate = leaf in ("g_state_base", "g_mix_base", "g_state_pass", "g_state_rem",
++                        "g_mix_pass", "g_mix_rem", "gamma", "delta_kappa", "gamma_pass",
 +                        "gamma_rem", "dkappa_pass", "dkappa_rem", "pass_delta", "rem_delta")
-+        if args.mutate == "zero-adapter" and (gate or leaf == "lora_b"):
++        if args.mutate in ("linear-attn-lora-dead", "self-attn-lora-dead"):
++            # The plain file with one attention family's lora_b zeroed, nothing else touched: a zero B
++            # is no LoRA, so that family's delta is exactly zero and every other site keeps its
++            # values. A graph that applies the family answers differently from the plain file; a
++            # graph that looks the family's sites up under a name the file does not carry skips them
++            # and answers bit-identically, which is the failure these two files exist to expose.
++            dead = "linear_attn" if args.mutate == "linear-attn-lora-dead" else "self_attn"
++            if leaf == "lora_b" and f".{dead}." in name:
++                a = np.zeros_like(a)
++        elif args.mutate == "zero-adapter" and (gate or leaf == "lora_b"):
 +            # the identity probe: every gate vector exactly zero and every LoRA B exactly zero, which
 +            # is the reference's own short-circuit condition (a zero B is no LoRA; tanh(0)*term and
 +            # 0*delta vanish). lora_a, mix_a/b and entry_a/b stay non-zero on purpose, so the loader
@@ -343,22 +450,43 @@ index 23155c4d..cab7d586 100644
 +            # the LoRA all do real work and a dead site cannot hide behind a zero gate elsewhere
 +            a = (0.4 * a / max(float(np.abs(a).max()), 1e-6)).astype(np.float32)
 +        elif args.mutate == "qproj-half-width" and name.endswith(".self_attn.q_proj.lora_b"):
-+            # an adapter over half the fused projection. [q | gate] is interleaved per head
-+            # (qwen4exp.cpp:260, :1024), so this is ambiguous between the q half and a truncated
-+            # whole, and the graph has to refuse it rather than pick a layout. The artifact is full
-+            # width, so this file exists only to test that refusal.
-+            a = np.ascontiguousarray(a[:, : a.shape[1] // 2])
++            # torch [out, rank], so the projection's own width is axis 0: cut it in half and leave
++            # the rank intact. That makes this an orientation question and not a rank question - a
++            # LoRA whose output width is neither the engine tensor's width nor something the file
++            # says where to apply - and it is the width the artifact header carries.
++            a = np.ascontiguousarray(a[: a.shape[0] // 2, :])
 +        w.add_tensor(name, a, raw_dtype=gguf.GGMLQuantizationType.F32)
          n_t += 1
  
      if args.mutate != "skip-loop-keys":
-@@ -401,7 +425,8 @@ def main() -> int:
+@@ -313,12 +347,14 @@ def write_loop(out: Path, args, dense) -> dict:
+         G = args.max_passes - 1 - (1 if args.mutate == "bad-gates" else 0)  # the gate rows
+         R, er, mr = args.lora_rank, args.entry_rank, args.mixer_rank
+ 
+-        # GGUF orientation: a torch weight [out, in] is stored reversed, as [in, out], and that is
+-        # what the loop leaves get here too - the same thing convert_hf_to_gguf will write for the
+-        # real artifact. The loader checks these as unordered pairs, because this patch runs no
+-        # loop math and does not get to pin an orientation the graph package has not chosen yet.
++        # GGUF orientation, spelled out because it is easy to get backwards twice: T takes the TORCH
++        # shape [out, in] and gguf-py writes a tensor's dims reversed, so the file ends up with
++        # ne = [in, out] - what ggml_mul_mat wants as its first operand, the engine's convention,
++        # and what convert_hf_to_gguf2.py produces for the real artifact (it hands the torch tensor
++        # straight to add_tensor). The loader checks these as unordered pairs: it runs no loop math
++        # and cannot pin an orientation the graph package has not chosen yet.
+         def T_gguf(name, torch_shape):
+-            T(name, tuple(reversed(torch_shape)) if len(torch_shape) == 2 else torch_shape)
++            T(name, torch_shape)
+ 
+         # the workspace entry, one instance for every core pass (SPEC 1.1)
+         E = "loop.workspace_entry."
+@@ -401,7 +437,9 @@ def main() -> int:
                      choices=["none", "skip-loop-keys", "skip-loop-tensors", "bad-count", "bad-start",
                               "bad-coda", "bad-rank", "bad-alpha", "bad-hc-count", "bad-gates",
                               "bad-entry", "overlap-mtp", "dflash", "cd-prev", "bad-cd", "bad-cd-ref",
 -                             "legacy-ranks", "no-ranks", "bad-entry-rank", "bad-mixer-rank"])
 +                             "legacy-ranks", "no-ranks", "bad-entry-rank", "bad-mixer-rank",
-+                             "zero-adapter", "full-adapter", "qproj-half-width"])
++                             "zero-adapter", "full-adapter", "qproj-half-width",
++                             "linear-attn-lora-dead", "self-attn-lora-dead"])
      args = ap.parse_args()
      if args.n_base + args.n_core != 6:
          sys.exit("the dense fixture's trunk is 6 blocks: keep n_base + n_core == 6")

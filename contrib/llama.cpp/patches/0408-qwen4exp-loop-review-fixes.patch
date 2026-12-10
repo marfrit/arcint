@@ -133,10 +133,10 @@ index 8111a1f4..50b50126 100644
      virtual uint32_t loops_default() const { return 0; }
  
 diff --git a/src/models/models.h b/src/models/models.h
-index ad07fba4..df260293 100644
+index c530dbe3..f4eadfe1 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
-@@ -3731,8 +3731,9 @@ struct llama_model_domyn_edge : public llama_model_base {
+@@ -3767,8 +3767,9 @@ struct llama_model_domyn_edge : public llama_model_base {
  
  // qwen4exp_loop: the looped Flash-Next port. The trunk blocks of qwen4exp, the core [start, end)
  // run once per pass with the v3 adapter's workspace entry, per-step mixers and per-projection LoRAs,
@@ -148,7 +148,7 @@ index ad07fba4..df260293 100644
  struct llama_model_qwen4exp_loop : public llama_model_qwen4exp {
      llama_model_qwen4exp_loop(const struct llama_model_params & params) : llama_model_qwen4exp(params) {}
  
-@@ -3745,9 +3746,13 @@ struct llama_model_qwen4exp_loop : public llama_model_qwen4exp {
+@@ -3781,9 +3782,13 @@ struct llama_model_qwen4exp_loop : public llama_model_qwen4exp {
  
      uint32_t loop_passes_max() const override      { return n_passes_max; }
      uint32_t loop_passes_reserved() const override { return n_passes; }
@@ -164,7 +164,7 @@ index ad07fba4..df260293 100644
      struct loop_lora {
          std::string    subpath;                 // e.g. "linear_attn.in_proj_qkv"
          ggml_tensor *  a    = nullptr;          // [lora_rank, in]
-@@ -3792,8 +3797,9 @@ struct llama_model_qwen4exp_loop : public llama_model_qwen4exp {
+@@ -3828,8 +3833,9 @@ struct llama_model_qwen4exp_loop : public llama_model_qwen4exp {
      uint32_t core_start  = 0;
      uint32_t core_end    = 0;
      uint32_t n_coda      = 0;   // coda steps, the blocks behind the core
@@ -177,7 +177,7 @@ index ad07fba4..df260293 100644
      uint32_t gate_rank   = 0;   // the entry and mixer low rank (128 as shipped)
      float    lora_alpha  = 0.0f;
 diff --git a/src/models/qwen4exp-loop.cpp b/src/models/qwen4exp-loop.cpp
-index eadb4fe2..7e6c0cae 100644
+index 1612280c..41e3c045 100644
 --- a/src/models/qwen4exp-loop.cpp
 +++ b/src/models/qwen4exp-loop.cpp
 @@ -15,7 +15,24 @@
@@ -204,9 +204,9 @@ index eadb4fe2..7e6c0cae 100644
 +// R below the file's loop.count is a contradiction (the reserve could not run the model it describes)
 +// and a refusal, not a clamp.
  
- static const std::vector<std::string> LOOP_SUBPATHS_LINEAR_ATTN = {
-     "linear_attn.in_proj_qkv", "linear_attn.in_proj_z", "linear_attn.in_proj_b",
-@@ -63,8 +80,9 @@ void llama_model_qwen4exp_loop::load_arch_hparams(llama_model_loader & ml) {
+ // The sites of a block come from llama_model_qwen4exp::site_names and nowhere else, so the loader
+ // reads a file under exactly the names the graph asks a block for.
+@@ -49,8 +66,9 @@ void llama_model_qwen4exp_loop::load_arch_hparams(llama_model_loader & ml) {
      llama_model_qwen4exp::load_arch_hparams(ml);
  
      uint32_t start, end, count, max_passes, g_rank, coda_lora, hc_count;
@@ -218,7 +218,7 @@ index eadb4fe2..7e6c0cae 100644
  
      // the loop schema is not optional: a qwen4exp_loop file without it is a broken conversion
      ml.get_key(LLM_KV_LOOP_START,            start);
-@@ -89,9 +107,9 @@ void llama_model_qwen4exp_loop::load_arch_hparams(llama_model_loader & ml) {
+@@ -75,9 +93,9 @@ void llama_model_qwen4exp_loop::load_arch_hparams(llama_model_loader & ml) {
      lora_alpha   = alpha;
      gate_rank    = g_rank;
  
@@ -231,7 +231,7 @@ index eadb4fe2..7e6c0cae 100644
      if (start == 0 || start >= end || end > (uint32_t) n_phys) {
          fail(format("core [%u, %u) is empty or runs past the %d blocks of the file", start, end, n_phys));
      }
-@@ -111,24 +129,37 @@ void llama_model_qwen4exp_loop::load_arch_hparams(llama_model_loader & ml) {
+@@ -97,24 +115,37 @@ void llama_model_qwen4exp_loop::load_arch_hparams(llama_model_loader & ml) {
          fail(format("loop.hc_count %u disagrees with the arch's hyper-connection count %u",
                      hc_count, hparams.dsv4_hc_mult));
      }
@@ -279,7 +279,7 @@ index eadb4fe2..7e6c0cae 100644
          n_passes = (uint32_t) want;
      }
  
-@@ -139,8 +170,10 @@ void llama_model_qwen4exp_loop::load_arch_hparams(llama_model_loader & ml) {
+@@ -125,8 +156,10 @@ void llama_model_qwen4exp_loop::load_arch_hparams(llama_model_loader & ml) {
          fail(format("%d cache slots for %u passes exceed the maximum of %d layers", n_slot, n_passes, LLAMA_MAX_LAYERS));
      }
  
@@ -292,7 +292,7 @@ index eadb4fe2..7e6c0cae 100644
  
      // the per-layer rows are filled at the end of load_arch_tensors, where the file's own numbering
      // is still in use for the trunk and the MTP block
-@@ -508,10 +541,29 @@ void llama_model_qwen4exp_loop::post_arch_tensors(llama_model_loader & ml) {
+@@ -491,10 +524,29 @@ void llama_model_qwen4exp_loop::post_arch_tensors(llama_model_loader & ml) {
  
  std::unique_ptr<llm_graph_context> llama_model_qwen4exp_loop::build_arch_graph(const llm_graph_params & params) const {
      const uint32_t passes = params.cparams.loop_passes ? params.cparams.loop_passes : 1;
@@ -328,7 +328,7 @@ index eadb4fe2..7e6c0cae 100644
  }
 \ No newline at end of file
 diff --git a/tests/test-qwen4exp-loop.cpp b/tests/test-qwen4exp-loop.cpp
-index 424908af..15bd3024 100644
+index 424908af..2551a6f9 100644
 --- a/tests/test-qwen4exp-loop.cpp
 +++ b/tests/test-qwen4exp-loop.cpp
 @@ -1,13 +1,16 @@
@@ -797,7 +797,7 @@ index 424908af..15bd3024 100644
      test_r6_loader();
  
 diff --git a/tools/qwen4-loop-fixture.py b/tools/qwen4-loop-fixture.py
-index 72b7348b..51ed7794 100644
+index 7cfd0944..54b73fba 100644
 --- a/tools/qwen4-loop-fixture.py
 +++ b/tools/qwen4-loop-fixture.py
 @@ -211,18 +211,20 @@ def write_loop(out: Path, args, dense) -> dict:

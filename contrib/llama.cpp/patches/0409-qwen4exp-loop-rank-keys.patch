@@ -84,10 +84,10 @@ index 9d54298b..b351c527 100644
      // domain, the graph owns the math): the cross-pass dependency's weight and which step it reads
      float    loop_cd_omega             = 0.0f;  // 0..1, 0 = the cross-pass term carries nothing
 diff --git a/src/models/models.h b/src/models/models.h
-index df260293..a791c077 100644
+index f4eadfe1..0a685db0 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
-@@ -3764,8 +3764,8 @@ struct llama_model_qwen4exp_loop : public llama_model_qwen4exp {
+@@ -3800,8 +3800,8 @@ struct llama_model_qwen4exp_loop : public llama_model_qwen4exp {
      // one cross-pass mixer, the nine tensors of the checkpoint (SPEC 1.2), indexed by physical layer
      struct loop_block {
          ggml_tensor * mix_norm = nullptr;       // [H], 1.0-centred in the file
@@ -98,7 +98,7 @@ index df260293..a791c077 100644
          ggml_tensor * gamma    = nullptr;       // [H]
          ggml_tensor * delta_k  = nullptr;       // [H]
          ggml_tensor * gamma_p  = nullptr;       // [max_passes - 1, H]
-@@ -3777,8 +3777,8 @@ struct llama_model_qwen4exp_loop : public llama_model_qwen4exp {
+@@ -3813,8 +3813,8 @@ struct llama_model_qwen4exp_loop : public llama_model_qwen4exp {
  
      // the workspace entry, one instance for every core pass, outside the block index space (SPEC 1.1)
      struct {
@@ -109,7 +109,7 @@ index df260293..a791c077 100644
          ggml_tensor * g_state_base = nullptr;   // [H]
          ggml_tensor * g_state_pass = nullptr;   // [max_passes - 1, H]
          ggml_tensor * g_state_rem  = nullptr;   // [max_passes - 1, H]
-@@ -3800,8 +3800,11 @@ struct llama_model_qwen4exp_loop : public llama_model_qwen4exp {
+@@ -3836,8 +3836,11 @@ struct llama_model_qwen4exp_loop : public llama_model_qwen4exp {
      uint32_t n_passes       = 0;   // passes the slot space was reserved for
      uint32_t n_passes_max   = 0;   // passes the artifact allows
      uint32_t n_passes_file  = 0;   // the file's loop.count, the pass count it was trained at
@@ -124,10 +124,10 @@ index df260293..a791c077 100644
  
      int layer_phys(int il) const;
 diff --git a/src/models/qwen4exp-loop.cpp b/src/models/qwen4exp-loop.cpp
-index 7e6c0cae..6210a1bb 100644
+index 41e3c045..770772c2 100644
 --- a/src/models/qwen4exp-loop.cpp
 +++ b/src/models/qwen4exp-loop.cpp
-@@ -79,7 +79,8 @@ int llama_model_qwen4exp_loop::layer_physical(int il) const {
+@@ -65,7 +65,8 @@ int llama_model_qwen4exp_loop::layer_physical(int il) const {
  void llama_model_qwen4exp_loop::load_arch_hparams(llama_model_loader & ml) {
      llama_model_qwen4exp::load_arch_hparams(ml);
  
@@ -137,7 +137,7 @@ index 7e6c0cae..6210a1bb 100644
      float    alpha     = 0.0f;   // the optional keys keep their read value out of the refusal
      float    cd_omega  = 0.0f;
      std::string cd_ref;          // empty = the key is absent
-@@ -89,7 +90,9 @@ void llama_model_qwen4exp_loop::load_arch_hparams(llama_model_loader & ml) {
+@@ -75,7 +76,9 @@ void llama_model_qwen4exp_loop::load_arch_hparams(llama_model_loader & ml) {
      ml.get_key(LLM_KV_LOOP_END,              end);
      ml.get_key(LLM_KV_LOOP_COUNT,            count);
      ml.get_key(LLM_KV_LOOP_MAX_PASSES,       max_passes);
@@ -148,7 +148,7 @@ index 7e6c0cae..6210a1bb 100644
      ml.get_key(LLM_KV_LOOP_LORA_RANK,        lora_rank);
      ml.get_key(LLM_KV_LOOP_LORA_ALPHA,       alpha, false);
      ml.get_key(LLM_KV_LOOP_CODA_LORA_LAYERS, coda_lora);
-@@ -106,6 +109,13 @@ void llama_model_qwen4exp_loop::load_arch_hparams(llama_model_loader & ml) {
+@@ -92,6 +95,13 @@ void llama_model_qwen4exp_loop::load_arch_hparams(llama_model_loader & ml) {
      core_end     = end;
      lora_alpha   = alpha;
      gate_rank    = g_rank;
@@ -162,7 +162,7 @@ index 7e6c0cae..6210a1bb 100644
  
      // an MTP block is optional: the shipped Flash-Next GGUF is 48 blocks with no nextn_predict_layers
      // and its MTP head arrives as a separate file. n_layer_nextn 0 maps no rows and the slot space
-@@ -119,8 +129,14 @@ void llama_model_qwen4exp_loop::load_arch_hparams(llama_model_loader & ml) {
+@@ -105,8 +115,14 @@ void llama_model_qwen4exp_loop::load_arch_hparams(llama_model_loader & ml) {
      if (max_passes < 1 || count < 1 || count > max_passes) {
          fail(format("loop.count %u is outside 1..loop.max_passes %u", count, max_passes));
      }
@@ -179,7 +179,7 @@ index 7e6c0cae..6210a1bb 100644
      }
      if (alpha <= 0.0f) {
          fail(format("loop.lora_alpha must be positive, got %g", (double) alpha));
-@@ -148,6 +164,9 @@ void llama_model_qwen4exp_loop::load_arch_hparams(llama_model_loader & ml) {
+@@ -134,6 +150,9 @@ void llama_model_qwen4exp_loop::load_arch_hparams(llama_model_loader & ml) {
      }
      hparams.loop_cd_omega = cd_omega;
      hparams.loop_cd_ref   = cd_ref_mode;
@@ -189,7 +189,7 @@ index 7e6c0cae..6210a1bb 100644
  
      n_passes       = max_passes;   // the reserve: at the artifact's maximum unless the env says less
      n_passes_max   = max_passes;   // the ceiling of the env, of the context and of the gates
-@@ -170,6 +189,10 @@ void llama_model_qwen4exp_loop::load_arch_hparams(llama_model_loader & ml) {
+@@ -156,6 +175,10 @@ void llama_model_qwen4exp_loop::load_arch_hparams(llama_model_loader & ml) {
          fail(format("%d cache slots for %u passes exceed the maximum of %d layers", n_slot, n_passes, LLAMA_MAX_LAYERS));
      }
  
@@ -200,7 +200,7 @@ index 7e6c0cae..6210a1bb 100644
      LLAMA_LOG_INFO("%s: %d blocks + %d MTP, core [%u, %u), %u passes reserved (the file runs %u of at "
                     "most %u), %d cache slots\n",
              __func__, n_phys, (int) hparams.n_layer_nextn, start, end, n_passes, n_passes_file,
-@@ -213,8 +236,9 @@ void llama_model_qwen4exp_loop::load_arch_tensors(llama_model_loader & ml) {
+@@ -199,8 +222,9 @@ void llama_model_qwen4exp_loop::load_arch_tensors(llama_model_loader & ml) {
      // complete file carries. Everything else, the loader takes from the file.
      const int64_t P      = hparams.n_embd * (int64_t) hparams.dsv4_hc_mult;
      const int64_t GR     = (int64_t) (n_passes_max - 1);
@@ -212,7 +212,7 @@ index 7e6c0cae..6210a1bb 100644
      const int     flags  = 0;   // the loop schema is required: a missing adapter tensor is a broken file
  
      // every tensor the loop loader claimed, so the leftovers can be skipped by name below
-@@ -361,8 +385,8 @@ void llama_model_qwen4exp_loop::load_arch_tensors(llama_model_loader & ml) {
+@@ -344,8 +368,8 @@ void llama_model_qwen4exp_loop::load_arch_tensors(llama_model_loader & ml) {
      // one cross-pass mixer, the nine tensors of SPEC 1.2
      const auto load_mixer = [&](int il, loop_block & lb) {
          lb.mix_norm = loop_vec(LLM_TENSOR_LOOP_MIXER, "norm.weight", il);
@@ -223,7 +223,7 @@ index 7e6c0cae..6210a1bb 100644
          lb.gamma    = loop_vec(LLM_TENSOR_LOOP_MIXER, "gamma", il);
          lb.delta_k  = loop_vec(LLM_TENSOR_LOOP_MIXER, "delta_kappa", il);
          lb.gamma_p  = loop_gate(LLM_TENSOR_LOOP_MIXER, "gamma_pass", il, P);
-@@ -391,8 +415,8 @@ void llama_model_qwen4exp_loop::load_arch_tensors(llama_model_loader & ml) {
+@@ -374,8 +398,8 @@ void llama_model_qwen4exp_loop::load_arch_tensors(llama_model_loader & ml) {
      }
  
      // the workspace entry: one instance for every core pass, outside the block index space (SPEC 1.1)
@@ -235,7 +235,7 @@ index 7e6c0cae..6210a1bb 100644
      ws.g_state_pass = loop_gate(LLM_TENSOR_LOOP_WS, "g_state_pass", -1, P);
      ws.g_state_rem  = loop_gate(LLM_TENSOR_LOOP_WS, "g_state_rem",  -1, P);
 diff --git a/tests/test-qwen4exp-loop.cpp b/tests/test-qwen4exp-loop.cpp
-index 15bd3024..a9b49d22 100644
+index 2551a6f9..ad279e75 100644
 --- a/tests/test-qwen4exp-loop.cpp
 +++ b/tests/test-qwen4exp-loop.cpp
 @@ -73,6 +73,13 @@ static bool make_fixtures() {
@@ -318,7 +318,7 @@ index 15bd3024..a9b49d22 100644
          loaded base(model_path("loop") + ".base.gguf");
          if (base) {
 diff --git a/tools/qwen4-loop-fixture.py b/tools/qwen4-loop-fixture.py
-index 51ed7794..23155c4d 100644
+index 54b73fba..96db35d9 100644
 --- a/tools/qwen4-loop-fixture.py
 +++ b/tools/qwen4-loop-fixture.py
 @@ -25,13 +25,17 @@ the loop campaign's decision record):

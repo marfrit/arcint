@@ -1,7 +1,7 @@
 0418: 0418
 
 diff --git a/src/models/models.h b/src/models/models.h
-index 127e5cd4..81ac9cf9 100644
+index c531efb0..8bd5abb3 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
 @@ -3059,7 +3059,36 @@ struct llama_model_qwen35 : public llama_model_base {

@@ -1,10 +1,10 @@
 0423: 0423
 
 diff --git a/src/models/qwen4exp-loop.cpp b/src/models/qwen4exp-loop.cpp
-index 94de837f..be1d338c 100644
+index 8cb6a912..4fb9cf18 100644
 --- a/src/models/qwen4exp-loop.cpp
 +++ b/src/models/qwen4exp-loop.cpp
-@@ -1356,21 +1356,27 @@ llm_graph_qwen4exp_loop::llm_graph_qwen4exp_loop(const llama_model & m, const ll
+@@ -1373,21 +1373,27 @@ llm_graph_qwen4exp_loop::llm_graph_qwen4exp_loop(const llama_model & m, const ll
  std::unique_ptr<llm_graph_context> llama_model_qwen4exp_loop::build_arch_graph(const llm_graph_params & params) const {
      const uint32_t passes = params.cparams.loop_passes ? params.cparams.loop_passes : 1;
  
@@ -41,7 +41,7 @@ index 94de837f..be1d338c 100644
      // model, which is what makes it the stock qwen4exp graph to the bit. llm_graph_params carries a
      // copy of the hparams, so the reserved slot space - which the memory and the per-layer rows use
 diff --git a/tests/test-qwen4exp-loop.cpp b/tests/test-qwen4exp-loop.cpp
-index be62651c..d5ddf7b3 100644
+index b802e8e7..0939a8a6 100644
 --- a/tests/test-qwen4exp-loop.cpp
 +++ b/tests/test-qwen4exp-loop.cpp
 @@ -28,8 +28,11 @@
@@ -56,7 +56,7 @@ index be62651c..d5ddf7b3 100644
  #include <cmath>
  #include <cstdio>
  #include <cstdlib>
-@@ -702,11 +705,161 @@ static void test_r7_positions() {
+@@ -707,11 +710,161 @@ static void test_r7_positions() {
      }
  }
  
@@ -222,7 +222,7 @@ index be62651c..d5ddf7b3 100644
  static void test_r8_mtp_head() {
      printf("R8: the loop builds and runs with an MTP head loaded\n");
  
-@@ -738,6 +891,40 @@ static void test_r8_mtp_head() {
+@@ -743,6 +896,40 @@ static void test_r8_mtp_head() {
      const std::vector<float> t3 = logits(fl.ctx, full.model, tok);
      CHECK(all_finite(t3), "R8: T=3 with an MTP head is not finite");
      CHECK(!bits_equal(t1, t3), "R8: T=3 with an MTP head equals T=1 - the loop stops before the head");
