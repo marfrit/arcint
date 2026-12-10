@@ -15516,10 +15516,11 @@ other bins and computed in two parts, a short call and an 8-row one. On the CPU 
 change (1.5 to 1.6 NMSE); on a device it runs them, and checks by count which calls had a pass. That says what the cases see;
 the kernel itself runs on the card only.
 
-On the card (`measured-here`, Arc Pro B70 at 230 W; the series to 0440 with and without this patch, interleaved in one
-window): `test-backend-ops` 102 cases OK and none failing, the 23 port cases among them; red under
-`GGML_OPENCL_FA_PORT_RED=30` (23 of 23), `=31` (11), `=32` (4), `=36` (4) and `=38` (5); the 14 class cases as they must
-be, and under `=33`, `=34`, `=35` and `=37`. Inkling 2 Mini IQ4_NL, with the patch against without: KL at 2k the same
-(0.005266), three answers at temperature 0 byte-identical, the prompt rate +0.33 % at 4k (run-to-run spread 0.46 %) and
-+0.47 % at 28k (0.29 %), a decode step 0.33 % less time (0.20 %): level. Not run on a card: a class larger than 16 MiB,
-which reads its bins a row at a time, and a third bins tensor taking a buffer over.
+On the card (`measured-here`, Arc Pro B70 at 230 W; arms with and without the patch, interleaved in one window).
+Kernels, on the series to 0440: `test-backend-ops` 102 cases OK and none failing, the 23 port cases among them; red
+under `GGML_OPENCL_FA_PORT_RED=30` (23 of 23), `=31` (11), `=32` (4), `=36` (4) and `=38` (5); the 14 class cases as
+they must be, and under `=33`, `=34`, `=35` and `=37`. The whole series against 1.9.2, the port and class cases green
+again, on Inkling 2 Mini IQ4_NL: KL at 2k the same (0.005266), three answers at temperature 0 byte-identical, no
+DOWNGRADE line in either arm, the tables this patch hands over computed by 0441's kernel; the prompt rate +0.31 % at
+4k (run-to-run spread 0.45 %) and +0.49 % at 28k (0.28 %), a decode step 0.49 % less time (0.11 %). Not run on a card:
+a class larger than 16 MiB, which reads its bins a row at a time, and a third bins tensor taking a buffer over.
