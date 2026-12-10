@@ -1430,11 +1430,12 @@ if(ARCINT_TESTS)
     # patch 0442: the OpenCL conv + add fusion's rule reads through the nodes between the conv's RESHAPE and its ADD
     # (Inkling 2's dynamic-tap sites, refused `not-adjacent` before): patch 0260's device-free cells with 0442's T-L
     # (the sites as convolve() builds them, and the controls that stay refused), T-M (the lifted order replayed on
-    # the CPU, byte for byte, with a control order that must differ) and T-S6/7 (the dispatch's text); the same
-    # source with the rule before 0442 (GGML_CL_CONV_ADD_RED=30), which must fail; and the rule on the tiny
-    # inkling2_loop model's own reserved graph
+    # the CPU, byte for byte, with a control order that must differ), T-A (the same on the memory the graph
+    # allocator hands out, and the two graphs the lift rule must refuse) and T-S6/7 (the dispatch's text); the same
+    # source with the rule before 0442 (GGML_CL_CONV_ADD_RED=30) and with a lift rule that accepts everything (31),
+    # which must both fail; and the rule on the tiny inkling2_loop model's own reserved graph
     if(EXISTS "${ARCINT_LLAMA_DIR}/tests/test-opencl-conv-add.cpp")
-      foreach(cell IN ITEMS "" "-red30")
+      foreach(cell IN ITEMS "" "-red30" "-red31")
         add_executable(arcint-opencl-conv-add${cell} "${ARCINT_LLAMA_DIR}/tests/test-opencl-conv-add.cpp")
         target_link_libraries(arcint-opencl-conv-add${cell} PRIVATE arcint_core)
         target_include_directories(arcint-opencl-conv-add${cell} PRIVATE
@@ -1444,8 +1445,9 @@ if(ARCINT_TESTS)
         add_test(NAME opencl-conv-add${cell} COMMAND arcint-opencl-conv-add${cell})
       endforeach()
       target_compile_definitions(arcint-opencl-conv-add-red30 PRIVATE GGML_CL_CONV_ADD_RED=30)
+      target_compile_definitions(arcint-opencl-conv-add-red31 PRIVATE GGML_CL_CONV_ADD_RED=31)
       set_tests_properties(opencl-conv-add PROPERTIES LABELS unit)
-      set_tests_properties(opencl-conv-add-red30 PROPERTIES LABELS unit WILL_FAIL TRUE)
+      set_tests_properties(opencl-conv-add-red30 opencl-conv-add-red31 PROPERTIES LABELS unit WILL_FAIL TRUE)
       add_test(NAME conv-add-lift-cell
                COMMAND "${CMAKE_COMMAND}" -E env "ARCINT_LLAMA_ARCHS=$<TARGET_FILE:arcint-llama-archs>"
                        "PYTHONDONTWRITEBYTECODE=1" "${Python3_EXECUTABLE}"

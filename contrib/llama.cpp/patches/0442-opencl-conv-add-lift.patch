@@ -1,7 +1,7 @@
 0442: the conv + add fusion reads through the nodes between the conv's RESHAPE and its ADD (Inkling 2's dynamic-tap sites) and runs them ahead of the fused launch
 
 diff --git a/ggml/src/ggml-opencl/ggml-opencl-conv-add.h b/ggml/src/ggml-opencl/ggml-opencl-conv-add.h
-index 3a1ff61..56d797b 100644
+index 3a1ff61..c4835c8 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl-conv-add.h
 +++ b/ggml/src/ggml-opencl/ggml-opencl-conv-add.h
 @@ -79,9 +79,47 @@ static inline const char * ggml_cl_conv_add_shape_refuse(const ggml_tensor * con
@@ -71,37 +71,81 @@ index 3a1ff61..56d797b 100644
      if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_ADD ||                          // step 3
          (cgraph->nodes[j]->src[0] != link && cgraph->nodes[j]->src[1] != link)) {
          if (i_view >= 0) {
+@@ -122,6 +169,43 @@ static inline ggml_cl_conv_add_plan ggml_cl_conv_add_match(const ggml_cgraph * c
+     return { GGML_CL_CONV_ADD_FUSE, i_view, j, residual, nullptr };                             // step 7
+ }
+ 
++// 0442: why the nodes between the RESHAPE and the ADD may not run ahead of the conv, or null. Pure: the backend hands
++// in the two things it alone knows, its buffers' overlap and, with the MoE combine switched on, whether that fusion
++// takes a MUL (null when it is off).
++//   "alias"  a lifted node's launch writes over the conv's history or weight, which the fused launch reads after it.
++//            The graph allocator may do that: those nodes follow the conv, so at their place in the graph a source the
++//            conv was the last to read is free memory. No other memory is at stake: the conv (and its RESHAPE, which
++//            launches nothing) is all a lifted node is moved ahead of.
++//   "lift"   a MUL the MoE combine would take keeps that fusion in the node loop.
++// GGML_CL_CONV_ADD_RED 31, a test-only hook, accepts everything.
++typedef bool (*ggml_cl_conv_add_overlap_fn)(const ggml_tensor * x, const ggml_tensor * y);
++typedef bool (*ggml_cl_conv_add_takes_fn)(const ggml_cgraph * cgraph, int i_mul);
++static inline const char * ggml_cl_conv_add_lift_refuse(const ggml_cgraph * cgraph, int i_conv,
++                                                        const ggml_cl_conv_add_plan & plan,
++                                                        ggml_cl_conv_add_overlap_fn overlap,
++                                                        ggml_cl_conv_add_takes_fn combine_takes) {
++#if !(defined(GGML_CL_CONV_ADD_RED) && GGML_CL_CONV_ADD_RED == 31)
++    const ggml_tensor * conv = cgraph->nodes[i_conv];
++    for (int k = plan.i_view + 1; plan.i_view >= 0 && k < plan.i_add; ++k) {
++        const ggml_tensor * h = cgraph->nodes[k];
++        // a node without a launch of its own writes nothing
++        if (ggml_is_empty(h) || (h->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
++            (h->op != GGML_OP_CONT && h->op != GGML_OP_MUL)) {
++            continue;
++        }
++        if (overlap(h, conv->src[0]) || overlap(h, conv->src[1])) {
++            return "alias";
++        }
++        if (h->op == GGML_OP_MUL && combine_takes != nullptr && combine_takes(cgraph, k)) {
++            return "lift";
++        }
++    }
++#else
++    (void) cgraph; (void) i_conv; (void) plan; (void) overlap; (void) combine_takes;
++#endif
++    return nullptr;
++}
++
+ // 0282 (stub) / 0283: the tail behind a fused {SSM_CONV, [RESHAPE], ADD}: the SCALE of the ADD's result (the
+ // four-node form) and the ADD of a same-shape stream to the SCALE's result (the five-node form), pure (CPU-testable).
+ enum { GGML_CL_CONV_TAIL_NONE = 0, GGML_CL_CONV_TAIL_SCALE = 1, GGML_CL_CONV_TAIL_SCALE_ADD = 2 };
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 54cd759..6b6a313 100644
+index 54cd759..f70b6bf 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -15684,6 +15684,25 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
+@@ -15078,6 +15078,12 @@ static bool ggml_opencl_can_fuse_moe_combine(const struct ggml_cgraph * cgraph,
+     return true;
+ }
+ 
++// 0442: the match alone, for the conv + add fusion's rule (ggml-opencl-conv-add.h)
++static bool ggml_opencl_moe_combine_takes(const struct ggml_cgraph * cgraph, int i_mul) {
++    const ggml_tensor * final_add = nullptr;
++    return ggml_opencl_can_fuse_moe_combine(cgraph, i_mul, &final_add);
++}
++
+ // Detect the gpt-oss MoE bias+activation epilogue:
+ // {MUL_MAT_ID(gate), ADD_ID(gate_bias), MUL_MAT_ID(up), ADD_ID(up_bias), GLU(swiglu_oai)}.
+ // The two matmuls still run as their own dispatches (the prefill GEMM is the vendor's, the
+@@ -15684,6 +15690,12 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
                  }
              }
          }
-+        // 0442: the nodes between the RESHAPE and the ADD run ahead of the conv (ggml_cl_conv_add_lift). A node
-+        // that writes over the conv's history or weight would change what the fused launch reads after it; a
-+        // MUL the MoE combine would take keeps its own fusion in the node loop.
-+        for (int k = plan.i_view + 1; why == nullptr && plan.i_view >= 0 && k < plan.i_add; ++k) {
-+            const ggml_tensor * h = cgraph->nodes[k];
-+            if (ggml_is_empty(h) || h->op == GGML_OP_NONE || h->op == GGML_OP_VIEW || h->op == GGML_OP_RESHAPE ||
-+                h->op == GGML_OP_TRANSPOSE || h->op == GGML_OP_PERMUTE || (h->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
-+                continue;
-+            }
-+            const ggml_tensor * conv = cgraph->nodes[node_idx];
-+            if (ggml_cl_tensors_overlap(h, conv->src[0]) || ggml_cl_tensors_overlap(h, conv->src[1])) {
-+                why = "alias";
-+            } else if (h->op == GGML_OP_MUL && backend_ctx->fuse_moe_combine) {
-+                const ggml_tensor * combine_out = nullptr;
-+                if (ggml_opencl_can_fuse_moe_combine(cgraph, k, &combine_out)) {
-+                    why = "lift";
-+                }
-+            }
++        // 0442: the nodes between the RESHAPE and the ADD run ahead of the conv (ggml_cl_conv_add_lift): the rule
++        // refuses a node that writes over the conv's sources and a MUL the MoE combine would take
++        if (why == nullptr) {
++            why = ggml_cl_conv_add_lift_refuse(cgraph, node_idx, plan, ggml_cl_tensors_overlap,
++                                               backend_ctx->fuse_moe_combine ? ggml_opencl_moe_combine_takes : nullptr);
 +        }
          if (why != nullptr) {
              ggml_cl_downgrade("op=SSM_CONV_ADD path=chain reason=%s", why);
              return false;
-@@ -17421,6 +17440,60 @@ static void ggml_cl_ftrace_fused (ggml_backend_opencl_context * ctx, int lead, i
+@@ -17421,6 +17433,60 @@ static void ggml_cl_ftrace_fused (ggml_backend_opencl_context * ctx, int lead, i
      }
  }
  
@@ -162,7 +206,7 @@ index 54cd759..6b6a313 100644
  // The stamps of one kept event, into the record. A null event is the code the loader reports for it.
  static bool ggml_cl_ftrace_stamp (ggml_cl_ftrace_launch_rec * rec) {
      cl_ulong a = 0, b = 0;
-@@ -17890,10 +17963,13 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+@@ -17890,10 +17956,13 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
              const ggml_cl_conv_tail_plan tail = backend_ctx->fuse_conv_add == 2
                  ? ggml_cl_conv_tail_resolve(backend_ctx, cgraph, i, plan)
                  : ggml_cl_conv_tail_plan{ GGML_CL_CONV_TAIL_NONE, -1, -1, nullptr, nullptr, nullptr };
@@ -176,7 +220,7 @@ index 54cd759..6b6a313 100644
                  i = tail.i_add2;   // the reshape, the add, the scale and the second add are done
                  continue;
              }
-@@ -17901,12 +17977,14 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+@@ -17901,12 +17970,14 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
                  ggml_cl_ssm_conv_tail(backend, node, plan.residual, cgraph->nodes[tail.i_scale], nullptr,
                                        cgraph->nodes[tail.i_scale]);
                  ggml_cl_ftrace_fused(backend_ctx, i, tail.i_scale, "ssm_conv_add_scale");
@@ -215,10 +259,10 @@ index c411151..39cdb88 100644
      ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl)
  target_compile_definitions(test-opencl-conv-add PRIVATE
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 7cf05b6..8c691c9 100644
+index 7cf05b6..eb17c9f 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -6790,6 +6790,92 @@ struct test_conv_store_twin : public test_case {
+@@ -6790,6 +6790,133 @@ struct test_conv_store_twin : public test_case {
      }
  };
  
@@ -248,7 +292,8 @@ index 7cf05b6..8c691c9 100644
 +        return "SSM_CONV_ADD_DYN_TWIN";
 +    }
 +
-+    bool run_whole_graph() override { return true; }
++    bool   run_whole_graph() override { return true; }
++    size_t max_tensors() override { return 256; }
 +
 +    std::string vars() override {
 +        char buf[160];
@@ -308,10 +353,50 @@ index 7cf05b6..8c691c9 100644
 +    }
 +};
 +
++// 0442, perf mode: a verify step's 16 dynamic-tap sites in a chain (the K and V offsets in turn, each site's cur the
++// result of the one before), without the twin's refused half. The time of one row is the 16 sites' graph, host
++// enqueue included. GGML_OPENCL_FUSE_CONV_ADD=0 is the unfused arm: nothing else in this graph reads that switch.
++struct test_conv_add_dyn_site : public test_conv_add_dyn_twin {
++    static const int n_sites = 16;
++
++    using test_conv_add_dyn_twin::test_conv_add_dyn_twin;
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "SSM_CONV_ADD_DYN_SITE";
++    }
++
++    std::string vars() override {
++        return test_conv_add_dyn_twin::vars() + ",sites=" + std::to_string(n_sites);
++    }
++
++    size_t max_tensors() override { return 1024; }
++
++    // perf mode repeats a graph's last node to fill its time: not here, the row is the sites' graph once
++    size_t op_size(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return (size_t) 64 << 30;
++    }
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * history = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_conv - 1, ch_state, S);
++        ggml_tensor * cur     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, T * S);
++        ggml_tensor * w       = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_conv, C);
++        ggml_tensor * dynamic = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_conv * heads, T * S);
++        for (int k = 0; k < n_sites; ++k) {
++            ggml_tensor * past = ggml_view_3d(ctx, history, n_conv - 1, ch_state - (k % 2) * C, S, history->nb[1],
++                                              history->nb[2], (size_t) ((k % 2) * C) * history->nb[1]);
++            cur = site(ctx, past, cur, w, dynamic, false);
++        }
++        ggml_set_name(cur, "out");
++        return cur;
++    }
++};
++
  // GGML_OP_SSM_SCAN
  // xbc_graph: x, B and C are views of one tensor with rows [xbc_off | x | B | C | pad], as in the Mamba-2 graph.
  // off: s, dt, A and ids start off elements into their tensors.
-@@ -17337,6 +17423,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -17337,6 +17464,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_conv_add_twin(4, 1024, 64, 2, true));
      test_cases.emplace_back(new test_conv_add_twin(4, 2304, 64, 4, true));
  
@@ -328,11 +413,23 @@ index 7cf05b6..8c691c9 100644
      // 0282: the conv tail twin: the four-node form at the trace's shapes, the five-node form at the served
      // operand order and the swapped one, controls (the scalar body in both forms) and two streams (C refuses
      // `n-seqs`, both halves stay the chain)
+@@ -20709,6 +20846,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+     std::vector<std::unique_ptr<test_case>> test_cases;
+ 
++    // 0442: Inkling 2 Mini's dynamic-tap sites at decode, a verify step of four rows and the prompt chunk
++    for (int64_t T : {1, 4, 1024}) {
++        test_cases.emplace_back(new test_conv_add_dyn_site(1024, T, 1, 8, 4, 6656, 0));
++    }
++
+     test_cases.emplace_back(new test_timestep_embedding());
+     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {32769, 1, 1, 1}, 4096, 10000));
+     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {65, 1, 1, 1}, 1, 10000));
 diff --git a/tests/test-llama-archs.cpp b/tests/test-llama-archs.cpp
-index 60a8855..fccf310 100644
+index 60a8855..cb1946e 100644
 --- a/tests/test-llama-archs.cpp
 +++ b/tests/test-llama-archs.cpp
-@@ -4,6 +4,7 @@
+@@ -4,11 +4,13 @@
  #include "ggml.h"
  #include "ggml-cpu.h"   // 0295: ggml_graph_compute_with_ctx (the conv store cell)
  #include "../ggml/src/ggml-opencl/ggml-opencl-cpy-route.h"   // lead 1b: the copy dispatch's rows predicate
@@ -340,7 +437,13 @@ index 60a8855..fccf310 100644
  #include "gguf.h"
  #include "ggml-cpp.h"
  #include "llama.h"
-@@ -204,6 +205,8 @@ static void usage(char ** argv) {
+ #include "llama-cpp.h"
+ #include "../src/llama-ext.h"
++#include "../src/llama-model.h"   // 0442: the model's attention kinds (the conv-add cell)
+ #include "../src/llama-graph.h"   // 0274/0295: llm_graph_view_in_source, llm_graph_conv_store_src
+ #include "../src/llama-memory-hybrid.h"        // 0362: every plane of the recurrent state (the conv store's bytes cell)
+ #include "../src/llama-memory-hybrid-iswa.h"
+@@ -204,6 +206,8 @@ static void usage(char ** argv) {
      LOG("                           graph's nodes and the model's own lines at 1, 2, 9 and 16 rows, on the CPU\n");
      LOG("  --dyn-conv-cell          GGML_OPENCL_DYN_CONV as the model's reader site reads it: the reserved graph's\n");
      LOG("                           nodes at 1, 4 and 16 rows and the model's own lines; -b puts the layers on that device\n");
@@ -349,7 +452,7 @@ index 60a8855..fccf310 100644
      LOG("  --conv-store-cell        The conv state store's small source in the direct layout against the full CONCAT:\n");
      LOG("                           the bytes of every window the store reads, n_rs_seq 0 and 3, 1..8 and 1024 tokens\n");
      LOG("  --conv-store-group-cell  GGML_OPENCL_CONV_STORE as the model's reader site reads it: the reserved graph's\n");
-@@ -1620,6 +1623,102 @@ static int test_switch_cell(const size_t seed, const float stdev) {
+@@ -1620,6 +1624,142 @@ static int test_switch_cell(const size_t seed, const float stdev) {
      return 0;
  }
  
@@ -375,6 +478,22 @@ index 60a8855..fccf310 100644
 +        return 1;
 +    }
 +
++    // what the counts below must be, from the loaded model (its loop's layer slots included): four convolutions a layer,
++    // two of them (K and V) with dynamic taps on a full-attention layer
++    const int n_layer = llama_model_n_layer(model.get());
++    int n_full = 0;
++    for (int il = 0; il < n_layer; il++) {
++        n_full += !model->hparams.is_swa(il);
++    }
++    printf("conv-add-cell model layers=%d full=%d\n", n_layer, n_full);
++
++    // whether the graph allocator gave two tensors of one graph shared memory
++    const auto overlap = [](const ggml_tensor * x, const ggml_tensor * y) {
++        const char * xd = (const char *) x->data;
++        const char * yd = (const char *) y->data;
++        return xd != nullptr && yd != nullptr && xd < yd + ggml_nbytes(y) && yd < xd + ggml_nbytes(x);
++    };
++
 +    std::vector<llama_context_ptr> ctxs;
 +    for (const uint32_t rows : { 1u, 4u, 16u }) {
 +        llama_context_params ctx_params = llama_context_default_params();
@@ -394,6 +513,13 @@ index 60a8855..fccf310 100644
 +            LOG_ERR("%s: failed to reserve the graph of %u rows\n", __func__, rows);
 +            return 1;
 +        }
++        // the real graph allocator's addresses for the whole graph, buffer reuse included
++        ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_cpu_buffer_type());
++        if (!ggml_gallocr_alloc_graph(galloc, gf)) {
++            LOG_ERR("%s: failed to allocate the graph of %u rows\n", __func__, rows);
++            return 1;
++        }
++        int alloc_launches = 0, alloc_src = 0, alloc_add = 0, alloc_refuse = 0;
 +        int ssm_conv = 0, fuse = 0, adjacent = 0, lifted = 0, refuse = 0, none = 0, bad_lift = 0;
 +        std::map<std::string, int> reasons;
 +        std::map<std::string, int> lifts;
@@ -434,7 +560,24 @@ index 60a8855..fccf310 100644
 +                bad_lift++;
 +            }
 +            lifts[sig]++;
++            const ggml_tensor * add = ggml_graph_node(gf, plan.i_add);
++            for (int k = first; k < plan.i_add; k++) {
++                const ggml_tensor * h = ggml_graph_node(gf, k);
++                if (h->op != GGML_OP_CONT && h->op != GGML_OP_MUL) {
++                    continue;
++                }
++                alloc_launches += h->data != nullptr;
++                alloc_src += overlap(h, conv->src[0]) || overlap(h, conv->src[1]);
++            }
++            // the fused launch reads the conv's sources and the residual and writes the ADD's result: over the
++            // residual only in place. A lifted result nothing reads any more may lie there (the ADD runs last).
++            alloc_add += overlap(add, conv->src[0]) || overlap(add, conv->src[1]) ||
++                         (overlap(add, plan.residual) && add->data != plan.residual->data);
++            alloc_refuse += ggml_cl_conv_add_lift_refuse(gf, i, plan, overlap, nullptr) != nullptr;
 +        }
++        printf("conv-add-cell rows=%u alloc launches=%d over_src=%d add_over=%d refuse=%d\n", rows, alloc_launches,
++               alloc_src, alloc_add, alloc_refuse);
++        ggml_gallocr_free(galloc);
 +        printf("conv-add-cell rows=%u ssm_conv=%d fuse=%d adjacent=%d lifted=%d refuse=%d none=%d bad_lift=%d\n",
 +               rows, ssm_conv, fuse, adjacent, lifted, refuse, none, bad_lift);
 +        for (const auto & r : reasons) {
@@ -452,7 +595,7 @@ index 60a8855..fccf310 100644
  // 0293: the dynamic-tap convolution's cell. GGML_OPENCL_DYN_CONV is read by the model's reader site
  // (src/models/inkling2.cpp, convolve()) into a function-local static, so ONE process reads ONE text. The model is the
  // file's tiny inkling2_loop one at its own geometry: the K and V convolutions of its full-attention layer are
-@@ -3084,6 +3183,7 @@ int main(int argc, char ** argv) {
+@@ -3084,6 +3224,7 @@ int main(int argc, char ** argv) {
      bool kv_shift = false;
      bool switch_cell = false;
      bool dyn_conv_cell = false;
@@ -460,7 +603,7 @@ index 60a8855..fccf310 100644
      bool conv_store_cell = false;
      bool     conv_store_group_cell = false;
      bool     conv_store_bytes_cell = false;
-@@ -3186,6 +3286,8 @@ int main(int argc, char ** argv) {
+@@ -3186,6 +3327,8 @@ int main(int argc, char ** argv) {
              switch_cell = true;
          } else if (strcmp(argv[i], "--dyn-conv-cell") == 0) {
              dyn_conv_cell = true;
@@ -469,7 +612,7 @@ index 60a8855..fccf310 100644
          } else if (strcmp(argv[i], "--conv-store-cell") == 0) {
              conv_store_cell = true;
          } else if (strcmp(argv[i], "--conv-store-group-cell") == 0) {
-@@ -3225,6 +3327,9 @@ int main(int argc, char ** argv) {
+@@ -3225,6 +3368,9 @@ int main(int argc, char ** argv) {
              }, nullptr);
              return test_switch_cell(seed, stdev);
          }
@@ -480,10 +623,10 @@ index 60a8855..fccf310 100644
              static int dc_verbosity;
              dc_verbosity = verbosity;
 diff --git a/tests/test-opencl-conv-add.cpp b/tests/test-opencl-conv-add.cpp
-index a3f3d70..dd1d4a9 100644
+index a3f3d70..2c48ae6 100644
 --- a/tests/test-opencl-conv-add.cpp
 +++ b/tests/test-opencl-conv-add.cpp
-@@ -73,7 +73,26 @@
+@@ -73,7 +73,35 @@
  // A source check proves the dispatch names the rule; it does not prove the launch. The mutation the
  // implementer runs: deleting the conv-add branch from ggml_opencl_can_fuse fails T-S's second and third
  // check, 2 FAIL lines.
@@ -503,6 +646,15 @@ index a3f3d70..dd1d4a9 100644
 +// dispatch's order (the lifted nodes moved ahead of the conv, every computed tensor poisoned in between) give
 +// the same bytes; a control order that moves the ADD ahead of the conv must not (the check can fail). The
 +// mutation: GGML_CL_CONV_ADD_RED=30 (the rule before 0442) fails the T-L FUSE rows and the dyn row of T-G.
++//
++// T-A: the same site with the memory the real graph allocator gives it (ggml_gallocr, which hands a dead tensor's
++// memory to a later one), the history and the weight in a buffer of their own as in the model. T-M's tensors never
++// share memory, so it cannot see a lifted node that writes where the conv still reads. On Inkling's chain no lifted
++// launch may reach the conv's two sources or, but for the node it is or in place, the residual, the ADD's result lies
++// over nothing still read, and the lifted order gives the graph order's bytes at those addresses. Two graphs the rule must refuse: a chain whose
++// conv and first window are x's only readers, where the allocator gives the MUL x's own memory (`alias`; the lifted
++// order's bytes really differ there), and a chain whose lifted MUL the MoE combine takes (`lift`). The mutation:
++// GGML_CL_CONV_ADD_RED=31 (the lift rule accepts everything) fails both.
  #include "ggml-opencl-conv-add.h"
 +#include "ggml-alloc.h"
 +#include "ggml-backend.h"
@@ -510,7 +662,7 @@ index a3f3d70..dd1d4a9 100644
  
  #include <algorithm>
  #include <cmath>
-@@ -332,6 +351,8 @@ struct chain {
+@@ -332,6 +360,8 @@ struct chain {
      ggml_tensor  * reshaped = nullptr;
      ggml_tensor  * residual = nullptr;
      int            i_conv   = -1;
@@ -519,7 +671,7 @@ index a3f3d70..dd1d4a9 100644
  };
  
  static ggml_context * new_ctx() {
-@@ -389,12 +410,95 @@ static void build_dyn(chain & c, int64_t C, int64_t T, int64_t S, int64_t n_conv
+@@ -389,12 +419,95 @@ static void build_dyn(chain & c, int64_t C, int64_t T, int64_t S, int64_t n_conv
          window = ggml_reshape_3d(c.ctx, window, C / n_heads, n_heads, T);
          ggml_tensor * term = ggml_reshape_2d(c.ctx, ggml_mul(c.ctx, window, tap), C, T * S);
          out = ggml_add(c.ctx, out, term);
@@ -616,7 +768,7 @@ index a3f3d70..dd1d4a9 100644
  }
  
  // the bias graph of test_ssm_conv_bias_silu: conv, then add(conv, b) with b [C], no reshape in between
-@@ -560,9 +664,10 @@ static void test_match() {
+@@ -560,9 +673,10 @@ static void test_match() {
      {
          chain c;
          build_dyn(c, 1024, 1024, 1, 4, 8);
@@ -628,7 +780,7 @@ index a3f3d70..dd1d4a9 100644
          ggml_free(c.ctx);
      }
      {
-@@ -660,6 +765,193 @@ static void test_match() {
+@@ -660,6 +774,426 @@ static void test_match() {
      }
  }
  
@@ -661,7 +813,7 @@ index a3f3d70..dd1d4a9 100644
 +                lifted_ok = h->op == k_lifted[k - c.i_conv - 2] && !ggml_cl_conv_add_reads(h, c.conv) &&
 +                            !ggml_cl_conv_add_reads(h, c.reshaped);
 +            }
-+            char what[256];
++            char what[400];
 +            std::snprintf(what, sizeof what, "T-%s: the eight lifted nodes are the first term's (VIEW TRANSPOSE CONT "
 +                          "RESHAPE RESHAPE VIEW MUL RESHAPE), none reads the conv or its RESHAPE, the last is the residual", label);
 +            CHECK(lifted_ok, what);
@@ -819,10 +971,243 @@ index a3f3d70..dd1d4a9 100644
 +    ggml_backend_free(cpu);
 +}
 +
++// 0442 T-A: the graph allocator's own addresses
++static bool data_overlap(const ggml_tensor * x, const ggml_tensor * y) {
++    const char * xd = (const char *) x->data;
++    const char * yd = (const char *) y->data;
++    return xd != nullptr && yd != nullptr && xd < yd + ggml_nbytes(y) && yd < xd + ggml_nbytes(x);
++}
++
++static bool has_launch(const ggml_tensor * t) {
++    return t->op == GGML_OP_CONT || t->op == GGML_OP_MUL;
++}
++
++// the MoE combine's answer, as the test sets it, and the nodes it was asked about
++static bool g_combine_takes = false;
++static std::vector<const ggml_tensor *> g_combine_asked;
++static bool combine_takes(const ggml_cgraph * cgraph, int i_mul) {
++    g_combine_asked.push_back(cgraph->nodes[i_mul]);
++    return g_combine_takes;
++}
++
++// the graph's nodes in the dispatch's order: the lifted ones (i_view, i_add) ahead of the conv
++static std::vector<ggml_tensor *> lifted_order(const ggml_cgraph * gf, int i_conv, const ggml_cl_conv_add_plan & p) {
++    std::vector<ggml_tensor *> order(gf->nodes, gf->nodes + i_conv);
++    order.insert(order.end(), gf->nodes + p.i_view + 1, gf->nodes + p.i_add);
++    order.insert(order.end(), gf->nodes + i_conv, gf->nodes + p.i_view + 1);
++    order.insert(order.end(), gf->nodes + p.i_add, gf->nodes + gf->n_nodes);
++    return order;
++}
++
++struct alloc_run {
++    ggml_backend_t        cpu  = nullptr;
++    ggml_backend_buffer_t own  = nullptr;   // the history and the weight
++    ggml_gallocr_t        ga   = nullptr;
++    std::vector<ggml_tensor *> leaves;
++
++    // c.gf gets the allocator's addresses; the tensors in `kept` a buffer of their own first
++    bool alloc(chain & c, std::vector<ggml_tensor *> kept) {
++        cpu = ggml_backend_cpu_init();
++        size_t size = 0;
++        for (ggml_tensor * t : kept) {
++            size += GGML_PAD(ggml_nbytes(t), 64) + 64;
++        }
++        own = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
++        ggml_tallocr ta = ggml_tallocr_new(own);
++        for (ggml_tensor * t : kept) {
++            ggml_tallocr_alloc(&ta, t);
++        }
++        for (int k = 0; k < c.gf->n_leafs; ++k) {
++            leaves.push_back(c.gf->leafs[k]);
++            if (c.gf->leafs[k]->data == nullptr) {
++                ggml_set_input(c.gf->leafs[k]);
++            }
++        }
++        ggml_set_output(c.out);
++        ga = ggml_gallocr_new(ggml_backend_cpu_buffer_type());
++        return ggml_gallocr_alloc_graph(ga, c.gf);
++    }
++
++    // every computed tensor poisoned, then the leaves filled (they may share memory with a computed one), then the run
++    std::vector<uint8_t> run(chain & c, const std::vector<ggml_tensor *> & order) {
++        for (ggml_tensor * t : order) {
++            if (!view_op(t)) {
++                std::vector<uint8_t> poison(ggml_nbytes(t), 0xFF);
++                ggml_backend_tensor_set(t, poison.data(), 0, poison.size());
++            }
++        }
++        for (size_t k = 0; k < leaves.size(); ++k) {
++            fill_lcg(leaves[k], 21u + (uint32_t) k);
++        }
++        ggml_cgraph * g = ggml_new_graph(c.ctx);
++        for (ggml_tensor * t : order) {
++            ggml_graph_add_node(g, t);
++        }
++        ggml_backend_graph_compute(cpu, g);
++        return bytes_of(c.out);
++    }
++
++    ~alloc_run() {
++        if (ga)  { ggml_gallocr_free(ga); }
++        if (own) { ggml_backend_buffer_free(own); }
++        if (cpu) { ggml_backend_free(cpu); }
++    }
++};
++
++static ggml_context * replay_ctx() {
++    ggml_init_params ip = {
++        /* .mem_size   = */ ggml_tensor_overhead() * 256 + ggml_graph_overhead() * 6,
++        /* .mem_buffer = */ nullptr,
++        /* .no_alloc   = */ true,
++    };
++    return ggml_init(ip);
++}
++
++static void test_alloc() {
++    for (int64_t offset : { 0, 1024 }) {
++        for (int64_t T : { 1, 4, 16, 1024 }) {
++            chain c;
++            c.ctx = replay_ctx();
++            build_ink_site_in(c, 1024, T, 1, 4, 8, 6656, offset);
++            c.gf = ggml_new_graph(c.ctx);
++            ggml_build_forward_expand(c.gf, c.out);
++            c.i_conv = find_node(c.gf, c.conv);
++            char label[96], what[320];
++            std::snprintf(label, sizeof label, "T-A ink site offset=%d T=%d", (int) offset, (int) T);
++            const ggml_cl_conv_add_plan p = c.i_conv >= 0 ? ggml_cl_conv_add_match(c.gf, c.i_conv)
++                                                          : ggml_cl_conv_add_plan{ -1, -1, -1, nullptr, nullptr };
++            {
++                alloc_run a;
++                if (p.verdict != GGML_CL_CONV_ADD_FUSE || p.i_add <= p.i_view + 1 || !a.alloc(c, { c.past->view_src, c.w })) {
++                    std::snprintf(what, sizeof what, "%s: the plan lifts nodes and the allocator takes the graph (verdict %d)",
++                                  label, p.verdict);
++                    CHECK(false, what);
++                    ggml_free(c.ctx);
++                    continue;
++                }
++                // what the fused launch reads (the conv's sources, the residual) and writes (the ADD's result) against
++                // what the lifted launches write before it. A lifted result nothing reads behind the ADD may lie
++                // under the ADD's: the CONT, dead once the MUL has read it, does here.
++                int launches = 0, over_src = 0, over_res = 0, under_add = 0;
++                for (int k = p.i_view + 1; k < p.i_add; ++k) {
++                    const ggml_tensor * h = c.gf->nodes[k];
++                    if (!has_launch(h)) {
++                        continue;
++                    }
++                    launches++;
++                    over_src += data_overlap(h, c.conv->src[0]) || data_overlap(h, c.conv->src[1]);
++                    if (data_overlap(h, c.add) && h->data != c.residual->data) {
++                        for (int m = p.i_add + 1; m < c.gf->n_nodes; ++m) {
++                            for (const ggml_tensor * s : c.gf->nodes[m]->src) {
++                                under_add += s != nullptr && (s == h || s->view_src == h);
++                            }
++                        }
++                    }
++                    over_res += data_overlap(h, c.residual) && h->data != c.residual->data;
++                }
++                const bool add_ok = !data_overlap(c.add, c.conv->src[0]) && !data_overlap(c.add, c.conv->src[1]) &&
++                                    (!data_overlap(c.add, c.residual) || c.add->data == c.residual->data);
++                std::snprintf(what, sizeof what, "%s: of the %d lifted launches (2) none reaches the conv's sources (%d), the "
++                              "residual only in place (%d), the ADD's result none still read (%d); the ADD's result reaches "
++                              "nothing the fused launch reads but the residual in place (%d)", label, launches, over_src, over_res,
++                              under_add, add_ok ? 1 : 0);
++                CHECK(launches == 2 && over_src == 0 && over_res == 0 && under_add == 0 && add_ok, what);
++                const char * why = ggml_cl_conv_add_lift_refuse(c.gf, c.i_conv, p, data_overlap, nullptr);
++                std::snprintf(what, sizeof what, "%s: the lift rule accepts the allocator's addresses (%s)", label,
++                              why != nullptr ? why : "null");
++                CHECK(why == nullptr, what);
++                const std::vector<uint8_t> ref = a.run(c, std::vector<ggml_tensor *>(c.gf->nodes, c.gf->nodes + c.gf->n_nodes));
++                const std::vector<uint8_t> got = a.run(c, lifted_order(c.gf, c.i_conv, p));
++                std::snprintf(what, sizeof what, "%s: the lifted order gives the graph order's bytes at the allocator's "
++                              "addresses", label);
++                CHECK(ref == got, what);
++            }
++            ggml_free(c.ctx);
++        }
++    }
++
++    // `alias`: the conv and the first window are x's only readers, and the window is read once more behind the MUL, so
++    // the MUL cannot take the window's memory and the allocator gives it x's
++    {
++        const int64_t C = 1024, T = 4, n_conv = 4, n_heads = 8;
++        chain c;
++        c.ctx = replay_ctx();
++        ggml_tensor * history = ggml_new_tensor_3d(c.ctx, GGML_TYPE_F32, n_conv - 1, C, 1);
++        ggml_tensor * tap     = ggml_new_tensor_3d(c.ctx, GGML_TYPE_F32, 1, n_heads, T);
++        c.cur  = ggml_new_tensor_2d(c.ctx, GGML_TYPE_F32, C, T);
++        c.w    = ggml_new_tensor_2d(c.ctx, GGML_TYPE_F32, n_conv, C);
++        c.x    = ggml_concat(c.ctx, history, ggml_transpose(c.ctx, c.cur), 0);
++        c.conv = ggml_ssm_conv(c.ctx, c.x, c.w);
++        c.reshaped = ggml_reshape_2d(c.ctx, c.conv, C, T);
++        ggml_tensor * window = ggml_view_3d(c.ctx, c.x, T, C, 1, c.x->nb[1], c.x->nb[2], (size_t) (n_conv - 1) * c.x->nb[0]);
++        window = ggml_cont(c.ctx, ggml_transpose(c.ctx, window));
++        ggml_tensor * mul = ggml_mul(c.ctx, ggml_reshape_3d(c.ctx, window, C / n_heads, n_heads, T), tap);
++        c.residual = ggml_reshape_2d(c.ctx, mul, C, T);
++        c.add = ggml_add(c.ctx, c.reshaped, c.residual);
++        c.out = ggml_add(c.ctx, c.add, ggml_reshape_2d(c.ctx, window, C, T));
++        c.gf  = ggml_new_graph(c.ctx);
++        ggml_build_forward_expand(c.gf, c.out);
++        c.i_conv = find_node(c.gf, c.conv);
++        const ggml_cl_conv_add_plan p = ggml_cl_conv_add_match(c.gf, c.i_conv);
++        {
++            alloc_run a;
++            const bool ready = a.alloc(c, { history, c.w });
++            CHECK(ready && p.verdict == GGML_CL_CONV_ADD_FUSE && p.residual == c.residual && data_overlap(mul, c.x),
++                  "T-A alias: the plan fuses and the allocator gives the lifted MUL the memory of the conv's source");
++            if (ready && p.verdict == GGML_CL_CONV_ADD_FUSE) {
++                const char * why = ggml_cl_conv_add_lift_refuse(c.gf, c.i_conv, p, data_overlap, nullptr);
++                CHECK(why != nullptr && std::strcmp(why, "alias") == 0, "T-A alias: the lift rule refuses it, `alias`");
++                const std::vector<uint8_t> ref = a.run(c, std::vector<ggml_tensor *>(c.gf->nodes, c.gf->nodes + c.gf->n_nodes));
++                CHECK(ref != a.run(c, lifted_order(c.gf, c.i_conv, p)),
++                      "T-A alias: the lifted order's bytes differ from the graph order's there (the refusal is needed)");
++            }
++        }
++        ggml_free(c.ctx);
++    }
++
++    // `lift`: between the RESHAPE and the ADD a MUL and two VIEWs of it, the ADD reading the second: the combine's own
++    // node sequence for two experts and one token
++    {
++        const int64_t C = 1024, n_conv = 4;
++        chain c;
++        c.ctx = new_ctx();
++        build_leaves(c, C, 1, 1, n_conv);
++        c.conv     = ggml_ssm_conv(c.ctx, c.x, c.w);
++        c.reshaped = ggml_reshape_2d(c.ctx, c.conv, C, 1);
++        ggml_tensor * mul = ggml_mul(c.ctx, ggml_new_tensor_3d(c.ctx, GGML_TYPE_F32, C, 2, 1),
++                                     ggml_new_tensor_3d(c.ctx, GGML_TYPE_F32, 1, 2, 1));
++        ggml_tensor * v0  = ggml_view_2d(c.ctx, mul, C, 1, mul->nb[2], 0);
++        ggml_tensor * v1  = ggml_view_2d(c.ctx, mul, C, 1, mul->nb[2], mul->nb[1]);
++        c.gf = ggml_new_graph(c.ctx);
++        ggml_build_forward_expand(c.gf, c.reshaped);
++        ggml_build_forward_expand(c.gf, v0);
++        ggml_build_forward_expand(c.gf, v1);
++        c.add = ggml_add(c.ctx, c.reshaped, v1);
++        ggml_build_forward_expand(c.gf, ggml_scale(c.ctx, c.add, 0.5f));
++        c.i_conv = find_node(c.gf, c.conv);
++        const ggml_cl_conv_add_plan p = ggml_cl_conv_add_match(c.gf, c.i_conv);
++        CHECK(p.verdict == GGML_CL_CONV_ADD_FUSE && p.i_add == c.i_conv + 5 && p.residual == v1,
++              "T-A lift: the plan lifts the MUL and its two VIEWs");
++        if (p.verdict == GGML_CL_CONV_ADD_FUSE) {
++            g_combine_takes = true;
++            g_combine_asked.clear();
++            const char * why = ggml_cl_conv_add_lift_refuse(c.gf, c.i_conv, p, data_overlap, combine_takes);
++            CHECK(why != nullptr && std::strcmp(why, "lift") == 0, "T-A lift: a MUL the MoE combine takes is refused, `lift`");
++            CHECK(g_combine_asked.size() == 1 && g_combine_asked[0] == mul, "T-A lift: the combine is asked about the MUL only");
++            g_combine_takes = false;
++            CHECK(ggml_cl_conv_add_lift_refuse(c.gf, c.i_conv, p, data_overlap, combine_takes) == nullptr,
++                  "T-A lift: a MUL the MoE combine does not take is lifted");
++            CHECK(ggml_cl_conv_add_lift_refuse(c.gf, c.i_conv, p, data_overlap, nullptr) == nullptr,
++                  "T-A lift: with the MoE combine off the MUL is lifted");
++        }
++        ggml_free(c.ctx);
++    }
++}
++
  // the switch on raw texts: "1" is item C, null (unset) the tail (0288), and "", "0", "2", "on" and "11" are off
  static void test_switch() {
      struct sw {
-@@ -724,11 +1016,26 @@ static void test_source(const char * path) {
+@@ -724,11 +1258,28 @@ static void test_source(const char * path) {
                        "rule): %d occurrences, expected one", n);
          CHECK(n == 1, what);
      }
@@ -835,9 +1220,10 @@ index a3f3d70..dd1d4a9 100644
 +        const size_t sf = sc == std::string::npos ? sc : src.find("ggml_cl_ssm_conv_tail(", sc);
 +        CHECK(sl != std::string::npos && sf != std::string::npos && sl < sf,
 +              "T-S6: the conv-add pass runs ggml_cl_conv_add_lift before its first fused launch");
-+        CHECK(span && seg.find("ggml_cl_tensors_overlap(h, conv->src[0]) || ggml_cl_tensors_overlap(h, conv->src[1])") !=
-+                          std::string::npos,
-+              "T-S7: the can_fuse branch checks each lifted node against the conv's history and weight");
++        CHECK(span && seg.find("ggml_cl_conv_add_lift_refuse(cgraph, node_idx, plan, ggml_cl_tensors_overlap,") !=
++                          std::string::npos &&
++              seg.find("backend_ctx->fuse_moe_combine ? ggml_opencl_moe_combine_takes : nullptr)") != std::string::npos,
++              "T-S7: the can_fuse branch hands the lift rule its buffers' overlap and the MoE combine's match");
 +    }
  }
  
@@ -846,6 +1232,7 @@ index a3f3d70..dd1d4a9 100644
      test_match();
 +    test_lift();
 +    test_replay();
++    test_alloc();
      test_switch();
  #ifdef GGML_OPENCL_SRC_PATH
      test_source(GGML_OPENCL_SRC_PATH);
