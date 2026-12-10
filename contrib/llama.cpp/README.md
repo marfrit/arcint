@@ -15134,10 +15134,11 @@ tree without the op. No card row yet.
 
 The launch rounds its global size up to a whole local size, so work-items past the element count still executed the
 store: an f16 SCALE wrote 480 bytes past dst at `[10,10,10,10]` and 192 at `[100,10,10,10]` (`code`; the sentinel
-mismatch 0405 declined). Both dense f16 kernels take the element count and return at it, as the f32 kernels did; the
-row-contiguous kernels are unchanged (their grid steps over rows). `supports_op` still takes SCALE in f32 only
-(0405). `test-opencl-scale-tail` replays the kernels' text against a bounded dst with a sentinel (33 checks; it
-reports the 480 and 192 bytes with the exit removed).
+mismatch that had f16 SCALE declined until 1.9.2). Both dense f16 kernels take the element count and return at it, as
+the f32 kernels did; the row-contiguous kernels are unchanged (their grid steps over rows). `supports_op` takes SCALE
+in f32 and f16: the patch that declined f16 (0405) is dropped, its number stays unused. `test-opencl-scale-tail`
+replays the kernels' text against a bounded dst with a sentinel (33 checks; it reports the 480 and 192 bytes with the
+exit removed). `measured-here`, Arc Pro B70: `test-backend-ops` SCALE in f16, 4 of 4 cases right.
 
 ## 0364-opencl-add-f16-round-once.patch
 
@@ -15250,14 +15251,6 @@ kernels five (0072's count); the host sets argument 4 for both. The f16 kernels 
 with four arguments the rounded uniform launch would write past `dst`: there is no correct dense f16 kernel.
 **The change**: `supports_op` takes SILU in f32 only, as before the pin move; f16 SILU falls back to another backend.
 The f32 kernels (dense and the base's non-contiguous one) are unchanged. Card rows owed: SILU, UNARY_SCALE_FUSION.
-
-## 0405-opencl-scale-f32-only.patch
-
-f16 SCALE wrote past its output (`test-backend-ops`: sentinel mismatch on `SCALE(type=f16, ne=[10,10,10,10])` and
-`ne=[100,10,10,10]`). **Cause** (`code`): the base's dense `kernel_scale_f16` / `kernel_scale_f16_4` lack 0072's
-tail exit, and the launch rounds the global size up to a whole work-group (10,000 elements = 2,500 half4 -> 2,560
-work-items). **The change**: `supports_op` takes SCALE in f32 only; f32 is unchanged. Card rows owed: SCALE f16
-(now not supported) and f32.
 
 ## 0406- to 0427-: the looped Qwen models (`qwen4exp_loop`, `qwen35_loop`)
 
