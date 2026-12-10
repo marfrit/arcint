@@ -353,7 +353,7 @@
     "card_class": "deployed-package",
     "runner": null,
     "flags": "greedy, thinking off, 4,000-token cap, the served model name; the operator's wrapper runs the harness's request script against the deployed package's own port and its Lua scorer over the answer (docs/design-pruefstand-cell.md)",
-    "gates": "at least 9/10 on the coder through the deployed package (10/10 the target, §5)",
+    "gates": "nothing: one greedy score on the coder through the deployed package, reported; the gate is the answer task against the last release, 10 runs an arm (§5)",
     "reports": null,
     "external": {
       "manifest_key": "pruefstand"
@@ -372,7 +372,8 @@
         "prompt_tokens": 282,
         "design": "§5",
         "measured": "2026-10-15",
-        "binary": "the 0.7.12 pre-tag build (ff87cb2) with the coder unit's flags"
+        "binary": "the 0.7.12 pre-tag build (ff87cb2) with the coder unit's flags",
+        "gate": "report"
       }
     ]
   },
@@ -385,7 +386,7 @@
     "card_class": "deployed-package",
     "runner": null,
     "flags": "greedy, thinking off, 4,000-token cap, the served model name; the operator's wrapper runs the harness's request script against the deployed package's own port and its Lua scorer over the answer (docs/design-pruefstand-cell.md)",
-    "gates": "at least 9/10 on the agent through the deployed package (10/10 the target, §5)",
+    "gates": "nothing: one greedy score on the agent through the deployed package, reported; the gate is the answer task against the last release, 10 runs an arm (§5)",
     "reports": null,
     "external": {
       "manifest_key": "pruefstand_agent"
@@ -404,7 +405,8 @@
         "prompt_tokens": 282,
         "design": "§5",
         "measured": "2026-10-15",
-        "binary": "the 0.7.12 pre-tag build (ff87cb2) with the agent unit's flags"
+        "binary": "the 0.7.12 pre-tag build (ff87cb2) with the agent unit's flags",
+        "gate": "report"
       }
     ]
   }

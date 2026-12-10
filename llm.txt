@@ -227,8 +227,11 @@
 - Gates are per phase: a change that improves prefill or decode and does not
   regress the other beyond the run-to-run spread is adopted if it passes the
   answer-level bar.
-- Release gates (operator, 2026-10-15): acceptance task >= 9/10 through the
-  deployed package (10/10 the target); speed: the candidate against the last
+- Release gates: answers against the last release, same card and window
+  (operator, 2026-12-10; replaces the acceptance task's fixed score): the KL
+  along the served decode path decides (0.03 nats, 1 point of argmax), and an
+  answer task run 10 times an arm fails only when significantly worse
+  (one-sided Fisher, p < 0.05); speed: the candidate against the last
   release's binary, alternated in one window, not slower beyond its spread
   (operator, 2026-10-16; the absolute floors are a report); the
   equivalence and concurrency suites on --engine llama.
