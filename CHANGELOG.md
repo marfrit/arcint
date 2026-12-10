@@ -140,10 +140,11 @@ OpenCL ICD loader and Intel's compute runtime.
 in the same windows; speeds are two runs an arm, interleaved, unless stated):
 - **The release gate** changed during this release's check (`DESIGN.md` §5). Under the old rule, the CSV task perfect in
   each of three runs, the release candidate failed on Qwen4-35B-A3B (0, 10 and 0 of 10 cases; 1.9.1 in the same window
-  5, 5 and 10, which fails it too) and on Qwen3.8-Flash-Next (0, 10, 8; 1.9.1 10, 10, 0). The operator replaced it
-  the same day: the KL against the last release along the served decode path decides, and an answer task run 10 times
-  an arm fails only when significantly worse, an answer's best code block scored. The release candidate passes that: the
-  KL rows below, and perfect CSV runs on Qwen4-35B-A3B 5 of 10 against 5 of 10, on Qwen3.8-Flash-Next 8 against 7.
+  5, 5 and 10, which fails it too) and on Qwen3.8-Flash-Next (0, 10, 8; 1.9.1 10, 10 and 0, the 0 an answer whose second
+  code block scores 10). The operator replaced it the same day: the KL against the last release along the served decode
+  path decides, and an answer task run 10 times an arm fails only when significantly worse, an answer's best code block
+  scored. The release candidate passes that: the KL rows below, and perfect CSV runs on Qwen4-35B-A3B 5 of 10 against 5
+  of 10, on Qwen3.8-Flash-Next 8 against 7.
 - **Qwen4-35B-A3B** at its 524,288-token context: the decode path's logits (4-token graphs, 4 contexts of 2,048
   tokens) match 1.9.1's, KL 0.000000 and the same top token 100 % in every run. Four short facts right, the needle at
   100k of a 120k prompt found, no DOWNGRADE line. Prefill 1,530 against 1,524 t/s at 4k and 1,260 against 1,256 at 32k,
