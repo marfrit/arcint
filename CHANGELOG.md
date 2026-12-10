@@ -71,7 +71,9 @@ OpenCL ICD loader and Intel's compute runtime.
   item is completed. The stream holds back a call block's header until its recipient is known. A replayed call turn
   carries its reasoning in the `thinking` field the template reads, and loses its `content`, as upstream's parser
   does. GPT-OSS is admitted at the `runs` tier (no size row); a `runs` unit whose dialect is Harmony builds its
-  renderer material. The fourteen non-Harmony golden stream rows are byte-identical.
+  renderer material. The fourteen non-Harmony golden stream rows are byte-identical. Served on the Arc Pro B70
+  (`measured-here`, a development build of the dialect on 1.9.1's series): a weather call comes back as `tool_calls`
+  with its arguments and no marker in the text, whole and streamed, and the turn with the tool's result is answered.
 - **The looped Qwen models load** (0406-0427, `code`). The `qwen4exp_loop` and `qwen35_loop` architectures (the
   trunk run T times with a runtime adapter at every projection, per-pass state and the MTP tap) are carried onto
   the 74e7f44 pin. A looped 27B file is admitted as the 27B agent (its 64 physical blocks; the slot space is
