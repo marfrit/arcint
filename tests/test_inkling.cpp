@@ -172,6 +172,8 @@ nlohmann::ordered_json message_of(const char* role, const char* content) {
 // as the template's JSON (chat_json.h), the template's context (template_context),
 // and minja with polyfills off. `name_tool_results` is chat_messages_json's third
 // argument: the dialect's (render) or false, the render before 1.8.3 (render_unnamed).
+// Its fourth is the thinking key, Harmony's alone (ChatDialect::replays_reasoning_as_thinking):
+// false for Inkling, so no turn here moves a reasoning string anywhere.
 std::string render_with(const ChatRequest& req, bool name_tool_results) {
     std::string      err;
     nlohmann::json   ctx = template_context(req, err, kInklingTemplate);
@@ -179,7 +181,8 @@ std::string render_with(const ChatRequest& req, bool name_tool_results) {
     minja::chat_template tmpl(kInklingTemplate, "", "");
     minja::chat_template_inputs in;
     const ChatDialect d(ChatDialect::Inkling);
-    in.messages              = chat_messages_json(req, d.replays_arguments_as_object(), name_tool_results);
+    in.messages              = chat_messages_json(req, d.replays_arguments_as_object(), name_tool_results,
+                                                 d.replays_reasoning_as_thinking());
     in.add_generation_prompt = true;
     const nlohmann::json tools = chat_tools_json(req);
     if (!tools.is_null()) in.tools = nlohmann::ordered_json(tools);
@@ -362,7 +365,7 @@ TEST(inkling_tool_call_malformed_is_kept_and_truncated) {
     }
 }
 
-// T1f (DESIGN-190): Inkling's form cut at the turn's end. The name is the
+// T1f (DESIGN.md §3.7): Inkling's form cut at the turn's end. The name is the
 // header's, complete once the call marker is generated; the arguments are the
 // raw bytes of the "args" value from its first byte to the cut, trailing
 // whitespace trimmed ("" before "args":). A cut is the text ending at the call
@@ -416,7 +419,7 @@ TEST(inkling_toolcut_cut_call_takes_the_header_name) {
     }
 }
 
-// T1g (DESIGN-190): without a cut, every mode parses as today (a tripwire)
+// T1g (DESIGN.md §3.7): without a cut, every mode parses as today (a tripwire)
 TEST(inkling_toolcut_parse_without_a_cut_is_the_same_in_every_mode) {
     const std::string mm(markers::kInkMessageModel), tj(markers::kInkContentToolJson), em(markers::kInkEndMessage);
     const std::vector<std::string> texts = {
@@ -655,10 +658,10 @@ TEST(inkling_render_repeated_tool_ids_do_not_merge_names) {
     const std::string bash_hdr = "<|message_tool|>bash<|content_text|>ok";
 
     // the template's input: each result carries its own call's name, other dialects none
-    const nlohmann::json msgs = chat_messages_json(req, true, true);
+    const nlohmann::json msgs = chat_messages_json(req, true, true, false);
     CHECK_EQ(msgs[2].value("name", std::string()), std::string("read"));
     CHECK_EQ(msgs[4].value("name", std::string()), std::string("bash"));
-    CHECK(!chat_messages_json(req, true, false)[2].contains("name"));
+    CHECK(!chat_messages_json(req, true, false, false)[2].contains("name"));
     CHECK(!ChatDialect(ChatDialect::Qwen).names_tool_results());
     CHECK(!ChatDialect(ChatDialect::Gemma4).names_tool_results());
 
@@ -701,7 +704,7 @@ TEST(inkling_render_duplicate_ids_in_one_turn_pair_by_position) {
     req.messages.push_back(assistant);
     req.messages.push_back({"tool", "text", {}, "", "call_0", {}, {}});
     req.messages.push_back({"tool", "done", {}, "", "call_0", {}, {}});
-    const nlohmann::json msgs = chat_messages_json(req, true, true);
+    const nlohmann::json msgs = chat_messages_json(req, true, true, false);
     CHECK_EQ(msgs[2].value("name", std::string()), std::string("read"));
     CHECK_EQ(msgs[3].value("name", std::string()), std::string("bash"));
     const std::string got = render(req);
@@ -710,7 +713,7 @@ TEST(inkling_render_duplicate_ids_in_one_turn_pair_by_position) {
     CHECK(got.find("readbash") == std::string::npos);
     // a third result past the turn's two calls takes the first call's name
     req.messages.push_back({"tool", "again", {}, "", "call_0", {}, {}});
-    CHECK_EQ(chat_messages_json(req, true, true)[4].value("name", std::string()), std::string("read"));
+    CHECK_EQ(chat_messages_json(req, true, true, false)[4].value("name", std::string()), std::string("read"));
     // red, on every run: unnamed, the template gives both results both names
     CHECK(render_unnamed(req).find("<|message_tool|>readbash<|content_text|>text") != std::string::npos);
 }

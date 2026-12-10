@@ -255,10 +255,15 @@ void finish_chat_generation(const PreparedChat& prep,
         // --tool-call-cut item: the turn's end is a parse position. A natural
         // stop may complete an XML call whose function closer arrived; every
         // other end cuts the last named block into an incomplete call.
+        // The Harmony dialect's closer is an end-of-generation token, so a stop at the call
+        // boundary is a whole call (eog_call_stop); every other finish keeps the cut rule. The
+        // same choice sits in handlers.cpp's answer path and responses_stream.cpp.
         const ParseEnd end = !prep.tool_call_cut_item
                                  ? ParseEnd::text
-                                 : reason == FinishReason::Stop ? ParseEnd::cut_call_stop
-                                                                : ParseEnd::cut_call;
+                                 : reason == FinishReason::Stop
+                                       ? (prep.dialect.harmony() ? ParseEnd::eog_call_stop
+                                                                 : ParseEnd::cut_call_stop)
+                                       : ParseEnd::cut_call;
         ToolCallParse parsed = parse_tool_calls(out.content, prep.dialect, &prep.schemas, end);
         // ids unique across turns (core/toolcall.h): after the history's call_N
         number_calls(parsed.calls, next_call_index(prep.req));

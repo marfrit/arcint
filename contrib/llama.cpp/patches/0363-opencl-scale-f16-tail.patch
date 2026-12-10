@@ -27,7 +27,7 @@ index af20a0606..396f27595 100644
 +        float               bias,
 +        int n
  ) {
-+    // 0072: exit the rounded uniform launch's tail
++    // 0363: exit the rounded uniform launch's tail
 +    if ((int) get_global_id(0) >= n) {
 +        return;
 +    }
@@ -42,7 +42,7 @@ index af20a0606..396f27595 100644
 +        float                bias,
 +        int n
  ) {
-+    // 0072: exit the rounded uniform launch's tail
++    // 0363: exit the rounded uniform launch's tail
 +    if ((int) get_global_id(0) >= n) {
 +        return;
 +    }

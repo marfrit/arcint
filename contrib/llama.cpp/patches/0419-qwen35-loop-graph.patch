@@ -1,0 +1,660 @@
+0419: 0419
+
+diff --git a/src/models/models.h b/src/models/models.h
+index 81ac9cf9..62bf4669 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -3409,10 +3409,10 @@ struct llama_model_qwen35_loop : public llama_model_qwen35 {
+     uint32_t loop_passes_max() const override      { return n_passes_max; }
+     uint32_t loop_passes_reserved() const override { return n_passes; }
+     uint32_t loop_passes_default() const override  { return n_passes_file; }
+-    // 1, not n_passes: this patch reserves the slots and loads the adapter, its sibling owns the
+-    // looped graph. llama_set_loop_passes reads the ceiling through this, so T above 1 is refused
+-    // with "cannot run yet" at set time instead of silently running the stock graph at T=1.
+-    uint32_t loop_passes_supported() const override { return 1; }
++    // The reserve is the ceiling: the slot rows, the gate columns and the adapter tensors were
++    // loaded for n_passes, and the looped graph above walks them, so llama_set_loop_passes accepts
++    // T up to it and refuses above it naming it.
++    uint32_t loop_passes_supported() const override { return n_passes; }
+ 
+     // one LoRA site at the spec's leaf names: a is [d_in, lora_rank], b is [lora_rank, d_out], the
+     // two gates exist only where the checkpoint has per-pass deltas (the core, never the coda).
+diff --git a/src/models/qwen35-loop.cpp b/src/models/qwen35-loop.cpp
+index a8c31f3c..34c34dda 100644
+--- a/src/models/qwen35-loop.cpp
++++ b/src/models/qwen35-loop.cpp
+@@ -477,13 +477,18 @@ void llama_model_qwen35_loop::load_arch_tensors(llama_model_loader & ml) {
+         set_row(n_slot + k, mtp[k]);
+     }
+ 
+-    // the MTP block's tensors move with it; the slots alias their block in post_arch_tensors()
+-    std::vector<llama_layer> mtp_layer;
+-    for (int k = 0; k < n_nextn; ++k) {
+-        mtp_layer.push_back(std::move(layers[n_phys + k]));
+-    }
+-    for (int k = 0; k < n_nextn; ++k) {
+-        layers[n_slot + k] = std::move(mtp_layer[k]);
++    // the MTP block's tensors move with it; the slots alias their block in post_arch_tensors().
++    // Only when the row space actually grows: at one reserved pass source and destination are the
++    // same row and a self-move would leave the llama_layer's own vectors empty, which is what made
++    // graph_mtp abort on "MTP block missing nextn.eh_proj" (SPEC 6, R7).
++    if (n_slot > n_phys) {
++        std::vector<llama_layer> mtp_layer;
++        for (int k = 0; k < n_nextn; ++k) {
++            mtp_layer.push_back(std::move(layers[n_phys + k]));
++        }
++        for (int k = 0; k < n_nextn; ++k) {
++            layers[n_slot + k] = std::move(mtp_layer[k]);
++        }
+     }
+ 
+     hparams.n_layer_all = (uint32_t) (n_slot + n_nextn);
+@@ -503,6 +508,322 @@ void llama_model_qwen35_loop::post_arch_tensors(llama_model_loader & ml) {
+     }
+ }
+ 
++// ---------------------------------------------------------------------------
++// The looped trunk (SPEC 3.3, 3.4, 3.5; R3, R5, R7, R8).
++//
++// The pass structure is the reference driver's, line for line
++// (ref/loopedqwen/looped_qwen38.py:1413-1467 forward, :1226-1268 _run_core_pass,
++// :596-625 LoopStep.__call__); the arithmetic of the three modules is 0417's
++// exported functions, so this graph adds no formula of its own. Evidence class:
++// code (the reference file, read here) + paper (SPEC 3.3/3.4).
++//
++//   prelude [0, core_start)          once, unadapted                     -> anchor
++//   pass 0  [core_start, core_end)   the file's own rows, LoRA OFF      -> m_prev
++//   pass p  1..T-1                   entry(anchor, m_prev) once, then for
++//                                    every core block: mixer, then the block
++//                                    in slot row n_phys+(p-1)*n_core+k,
++//                                    LoRA ON with (pe, re) = (p-1, T-1-p)
++//   coda    [core_end, core_end+n_coda_lora)  once, LoRA ON iff T > 1,
++//                                    and these sites carry no pass gates
++//   tail    [core_end+n_coda_lora, n_phys)    once, unadapted
++//   head    the stock final norm, cls and LM head, node for node
++//
++// anchor never moves and m_prev is the previous pass's exit, so every pass after
++// the first reads the same anchor and its own predecessor (:1431, :1441-1443).
++// Pass 0 has no mixer and no entry, which is what makes T = 1 the unlooped model;
++// that case never reaches this class at all - build_arch_graph keeps handing it to
++// llama_model_qwen35::graph so the node sequence, not only the result, stays stock.
++//
++// Positions come from the batch and do not advance between passes (SPEC 3.5): the
++// graph builds one inp_pos, one mask set and one hybrid input, and every pass is
++// walked with them, so an extra pass differs from pass 0 only in weights, in the
++// adapter and in the cache rows it addresses. Masks are per block kind as today:
++// is_recr(il) picks the recurrent input, the other blocks the KV input, exactly as
++// the stock walk does.
++//
++// The drafter's tap is the value the LAST core pass hands to the coda, carried
++// through the coda and the final norm by the stock tail: res->t_h_nextn, which is
++// what llama_context copies into the nextn block's "mtp_h_input". At T = 1 that is
++// the stock tap; at T > 1 pass 0's exit is buried under the later passes and cannot
++// reach the head (R7). 0422 inserts LoopCD between the last pass and the coda,
++// at the seam below, and the tap follows it without a change here.
++struct llm_graph_qwen35_loop : public llama_model_qwen35::graph {
++    using loop_block = llama_model_qwen35_loop::loop_block;
++    using loop_lora  = llama_model_qwen35_loop::loop_lora;
++
++    const llama_model_qwen35_loop & lp;
++
++    // the block the projection seam is building right now: its sites, and the gate
++    // column indices of the pass it belongs to. sites == nullptr means no adapter,
++    // which is pass 0, the prelude and the unadapted tail.
++    // mutable because the seam (mm, proj_site) is const: it has to be, to override the base's
++    // const virtuals, and the walk sets these before each block.
++    mutable const std::vector<loop_lora> * sites = nullptr;
++    mutable int pe = 0;
++    mutable int re = 0;
++
++    // the last column any gate table can be indexed with; SPEC 3.4's cap
++    int gate_cap = 0;
++
++    llm_graph_qwen35_loop(const llama_model & m, const llm_graph_params & params)
++        : graph(params, graph::no_build{}), lp(static_cast<const llama_model_qwen35_loop &>(m)) {
++        run(params);
++    }
++
++    static const loop_lora * find_site(const std::vector<loop_lora> & s, const char * name) {
++        for (const loop_lora & l : s) {
++            if (l.site == name && l.a && l.b) {
++                return &l;
++            }
++        }
++        return nullptr;
++    }
++
++    int col(int i) const {
++        return i < 0 ? 0 : (i > gate_cap ? gate_cap : i);
++    }
++
++    ggml_tensor * lora_delta(const loop_lora & s, ggml_tensor * x) const {
++        return qwen35_loop_lora_delta(ctx0, x, s.a, s.b, s.pass, s.rem, col(pe), col(re),
++                                      (int) lp.lora_rank,
++                                      lp.lora_rank > 0 ? lp.lora_alpha / (float) lp.lora_rank : 1.0f,
++                                      s.site.c_str());
++    }
++
++    // y = W x + scale * B(gate * (A x)) at a live site; the base's node sequence otherwise
++    // (SPEC 10 R8: the gate multiplies the low-rank branch, never the quantised base weight).
++    ggml_tensor * mm(int il, const char * site, ggml_tensor * x,
++                    ggml_tensor * w) const override {
++        ggml_tensor * y = graph::mm(il, site, x, w);
++        const loop_lora * s = sites ? find_site(*sites, site) : nullptr;
++        return s ? ggml_add(ctx0, y, lora_delta(*s, x)) : y;
++    }
++
++    // the fused half too: the trunk keeps qkv|z and beta|alpha in one weight and the caller's
++    // tensor is a view of it, so the delta is brought to the shape of that view and added there.
++    // A site the block does not carry leaves the tensor as it came out.
++    ggml_tensor * proj_site(int il, const char * site, ggml_tensor * x,
++                            ggml_tensor * y) const override {
++        const loop_lora * s = sites ? find_site(*sites, site) : nullptr;
++        if (!s) return y;
++
++        ggml_tensor * d = lora_delta(*s, x);   // [out, n]
++        GGML_ASSERT(d->ne[0] == y->ne[0] && d->ne[1] == y->ne[1]*y->ne[2]*y->ne[3]);
++        if (d->n_dims != y->n_dims) {
++            d = y->n_dims == 4 ? ggml_reshape_4d(ctx0, d, y->ne[0], y->ne[1], y->ne[2], y->ne[3])
++                               : ggml_reshape_3d(ctx0, d, y->ne[0], y->ne[1], y->ne[2]);
++        }
++        return ggml_add(ctx0, y, d);
++    }
++
++    // the FFN of an adapted block: up and down are sites, gate_proj is not (SPEC 8.1 -
++    // in this schema "gate" names the gated-delta-net output), so the seam runs around
++    // build_ffn rather than through it. With no live adapter these are the nodes
++    // build_ffn(cur, ..., LLM_FFN_SILU, LLM_FFN_PAR, ...) emits.
++    ggml_tensor * build_layer_ffn_lora(ggml_tensor * x, int il) const {
++        const llama_layer & layer = model.layers[il];
++
++        GGML_ASSERT(layer.ffn_gate_inp == nullptr);  // this arch has no MoE FFN
++
++        ggml_tensor * tmp = mm(il, "up", x, layer.ffn_up);
++        cb(tmp, "ffn_up", il);
++
++        ggml_tensor * gate = build_lora_mm(layer.ffn_gate, x);
++        cb(gate, "ffn_gate", il);
++
++        ggml_tensor * cur;
++        const float limit = il >= 0 ? hparams.swiglu_clamp_shexp[il] : 0.0f;
++        if (limit > 1e-6f) {
++            tmp = ggml_clamp(ctx0, tmp, -limit, limit);
++            cb(tmp, "ffn_up_clamped", il);
++            ggml_tensor * act = ggml_silu(ctx0, gate);
++            cb(act, "ffn_silu", il);
++            act = ggml_clamp(ctx0, act, -INFINITY, limit);
++            cb(act, "ffn_silu_clamped", il);
++            cur = ggml_mul(ctx0, act, tmp);
++            cb(cur, "ffn_swiglu_limited", il);
++        } else {
++            cur = ggml_swiglu_split(ctx0, gate, tmp);
++            cb(cur, "ffn_swiglu", il);
++        }
++
++        cur = mm(il, "down", cur, layer.ffn_down);
++        cb(cur, "ffn_down", il);
++
++        return cur;
++    }
++
++    // one trunk block, the stock node sequence (qwen35.cpp:156-216) with the seam inside it
++    ggml_tensor * build_block(const loop_block * lb, int il, ggml_tensor * inpL,
++                              llm_graph_input_mem_hybrid * inp, ggml_tensor * inp_pos,
++                              ggml_tensor * inp_out_ids, const int * sections, bool last) {
++        res->t_layer_inp[il] = inpL;
++
++        sites = lb ? &lb->loras : nullptr;
++
++        ggml_tensor * inpSA = inpL;
++
++        ggml_tensor * cur = build_norm(inpL, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
++        cb(cur, "attn_norm", il);
++
++        ggml_build_forward_expand(gf, cur);
++
++        if (hparams.is_recr(il)) {
++            cur = build_layer_attn_linear(inp->get_recr(), cur, il);
++        } else {
++            cur = build_layer_attn(inp->get_attn(), cur, inp_pos, (int *) sections, il);
++        }
++
++        // the stock narrowing before the last residual: it is also what carries out_ids into the
++        // forward graph, so a graph that dropped it leaves that input with no buffer
++        if (last && crop_before_nextn(inp_out_ids)) {
++            cur   = ggml_get_rows(ctx0, cur,   inp_out_ids);
++            inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
++        }
++
++        cur = ggml_add(ctx0, cur, inpSA);
++        cb(cur, "attn_residual", il);
++
++        ggml_tensor * ffn_residual = cur;
++
++        ggml_tensor * attn_post_norm = build_norm(cur, model.layers[il].attn_post_norm, nullptr, LLM_NORM_RMS, il);
++        cb(attn_post_norm, "attn_post_norm", il);
++
++        cur = sites ? build_layer_ffn_lora(attn_post_norm, il) : build_layer_ffn(attn_post_norm, il);
++        cb(cur, "ffn_out", il);
++
++        cur = ggml_add(ctx0, cur, ffn_residual);
++        cb(cur, "post_ffn", il);
++
++        cur = build_cvec(cur, il);
++        cb(cur, "l_out", il);
++
++        return cur;
++    }
++
++    void run(const llm_graph_params & params) {
++        const int H        = (int) hparams.n_embd;
++        const int T        = (int) (params.cparams.loop_passes ? params.cparams.loop_passes : 1);
++        const int core_start = (int) lp.core_start;
++        const int core_end   = (int) lp.core_end;
++        const int n_core     = core_end - core_start;
++        const int n_phys     = lp.n_phys;
++
++        // the gate tables of this artifact are [axis, loop.gate_slots]; the driver's cap is
++        // shape[0] - 1 of the extra-pass tables (:494, :559), i.e. gate_slots - 1
++        gate_cap = (int) lp.gate_slots - 1;
++        if (gate_cap < 0) {
++            gate_cap = 0;
++        }
++
++        std::fill(res->t_layer_inp.begin(), res->t_layer_inp.end(), nullptr);
++
++        auto * inp = build_inp_mem_hybrid();
++
++        ggml_tensor * inp_pos     = build_inp_pos();
++        ggml_tensor * inp_out_ids = build_inp_out_ids();
++
++        int sections[4];
++        std::copy(std::begin(hparams.rope_sections), std::begin(hparams.rope_sections) + 4, sections);
++
++        ggml_tensor * inpL = build_inp_embd(model.tok_embd);
++        cb(inpL, "model.input_embed", -1);
++
++        sites = nullptr;
++        pe = re = 0;
++
++        // prelude, once, unadapted: the blocks below core_start are not looped and have no sites
++        for (int il = 0; il < core_start; ++il) {
++            inpL = build_block(nullptr, il, inpL, inp, inp_pos, inp_out_ids, sections, false);   // prelude
++        }
++        ggml_tensor * anchor = inpL;
++
++        // pass 0: the file's trunk rows, LoRA off (SPEC 3.3; the reference sets the core adapters
++        // inactive for p = 0, looped_qwen38.py:1432-1433)
++        ggml_tensor * m_prev = inpL;
++        for (int k = 0; k < n_core; ++k) {
++            inpL = build_block(nullptr, core_start + k, inpL, inp, inp_pos, inp_out_ids, sections, false);
++        }
++        m_prev = inpL;
++
++        for (int p = 1; p < T; ++p) {
++            pe = p - 1;
++            re = T - 1 - p;
++
++            // the workspace entry, once per extra pass, on the anchor and the previous exit
++            GGML_ASSERT(lp.ws.entry_a && lp.ws.entry_b);
++            inpL = qwen35_loop_entry(ctx0, anchor, m_prev, col(pe), col(re), H,
++                                     lp.ws.norm_s, lp.ws.norm_a,
++                                     lp.ws.g_state_base, lp.ws.g_state_pass, lp.ws.g_state_rem,
++                                     lp.ws.g_mix_base,  lp.ws.g_mix_pass,  lp.ws.g_mix_rem,
++                                     lp.ws.entry_a, lp.ws.entry_b);
++            cb(inpL, "loop_entry", p);
++
++            for (int k = 0; k < n_core; ++k) {
++                const loop_block & lb = lp.loop_core[k];
++                const int il = n_phys + (p - 1) * n_core + k;   // the slot row of (pass p, block k)
++
++                inpL = qwen35_loop_mixer(ctx0, inpL, m_prev, col(pe), col(re), H,
++                                         lb.mix_norm, lb.gamma, lb.delta_k,
++                                         lb.gamma_p, lb.gamma_r, lb.dkappa_p, lb.dkappa_r,
++                                         lb.mix_a, lb.mix_b);
++                cb(inpL, "loop_mixer", il);
++
++                inpL = build_block(&lb, il, inpL, inp, inp_pos, inp_out_ids, sections, false);
++            }
++            m_prev = inpL;
++        }
++
++        // LoopCD insertion point (SPEC 3/4): between the last core pass's exit and the coda.
++        // 0422 owns that arithmetic; this patch leaves the seam and no CD code.
++
++        // coda: the first loop.coda_lora_layers blocks past core_end, adapter on because T > 1
++        // (looped_qwen38.py:1452), their sites without pass gates
++        pe = re = 0;
++        for (int j = 0; j < (int) lp.n_coda_lora; ++j) {
++            inpL = build_block(&lp.loop_coda[j], core_end + j, inpL, inp, inp_pos, inp_out_ids, sections,
++                               core_end + (int) lp.n_coda_lora == n_phys && j == (int) lp.n_coda_lora - 1);
++        }
++        // and the rest of the trunk, unadapted
++        sites = nullptr;
++        for (int il = core_end + (int) lp.n_coda_lora; il < n_phys; ++il) {
++            inpL = build_block(nullptr, il, inpL, inp, inp_pos, inp_out_ids, sections,
++                               il == n_phys - 1);
++        }
++
++        ggml_tensor * cur = inpL;
++
++        cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
++
++        cb(cur, "h_nextn", -1);
++        res->t_h_nextn = cur;
++
++        if (crop_after_nextn(inp_out_ids)) {
++            cur = ggml_get_rows(ctx0, cur, inp_out_ids);
++        }
++
++        cb(cur, "result_norm", -1);
++        res->t_embd = cur;
++
++        if (model.cls_out) {
++            ggml_tensor * embd = build_lora_mm(model.cls_out, cur);
++            if (model.cls_out_b) {
++                embd = ggml_add(ctx0, embd, model.cls_out_b);
++            }
++            cb(embd, "result_embd_proj", -1);
++            res->t_embd = embd;
++            ggml_build_forward_expand(gf, embd);
++        }
++
++        cur = build_lora_mm(model.output, cur);
++
++        cb(cur, "result_output", -1);
++        res->t_logits = cur;
++
++        ggml_build_forward_expand(gf, cur);
++    }
++};
++
+ std::unique_ptr<llm_graph_context> llama_model_qwen35_loop::build_arch_graph(const llm_graph_params & params) const {
+     const uint32_t passes = params.cparams.loop_passes ? params.cparams.loop_passes : 1;
+ 
+@@ -513,12 +834,10 @@ std::unique_ptr<llm_graph_context> llama_model_qwen35_loop::build_arch_graph(con
+     }
+ 
+     if (passes > 1) {
+-        // Unreachable through the public API: loop_passes_supported() is 1, so
+-        // llama_set_loop_passes refuses above it. Reaching this means a caller set the count some
+-        // other way, and building the stock graph at T > 1 would be a silently wrong answer.
+-        throw std::runtime_error(format(
+-            "qwen35_loop: %u passes cannot run yet: this build reserves %d cache slots but has no "
+-            "looped graph (the looped-trunk package owns it)", passes, n_slot - n_phys));
++        // The looped trunk. It runs on the model's own row space, slots included: the cache rows a
++        // pass writes are addressed by their slot index, so the hparams must carry n_slot rows and
++        // the graph does not get the reduced copy the T = 1 path below builds.
++        return std::make_unique<llm_graph_qwen35_loop>(*model, params);
+     }
+ 
+     // One pass is the file's trunk and nothing else: the graph gets the layer list of the unlooped
+diff --git a/tests/test-qwen35-loop-graph.cpp b/tests/test-qwen35-loop-graph.cpp
+index d3a0d27a..316b1260 100644
+--- a/tests/test-qwen35-loop-graph.cpp
++++ b/tests/test-qwen35-loop-graph.cpp
+@@ -42,6 +42,7 @@
+ #include <cstring>
+ #include <algorithm>
+ #include <filesystem>
++#include <fstream>
+ #include <string>
+ #include <vector>
+ #include <sys/wait.h>
+@@ -150,13 +151,25 @@ static std::vector<float> logits(llama_context * ctx, llama_model * model,
+ static int mtp_child(const std::string & path, const std::vector<llama_token> & tok,
+                      const char * passes) {
+     fflush(nullptr);   // the child inherits the buffer; without this the banner prints again on abort
++    static const char * childlog = "/tmp/qwen35-loop-mtp-child.log";
+     const pid_t pid = fork();
+     if (pid == 0) {
++        // the child's abort text is the diagnosis: stderr to a file, and the log callback back to
++        // its default, because llama_log_set also routes ggml's output - into the parent's g_log
++        // string, which the child's exit cannot carry back
++        freopen(childlog, "w", stderr);
++        llama_log_set(nullptr, nullptr);
+         // the loader default is the only way a child gets a pass count: the context it builds would
+         // be free to call llama_set_loop_passes, and the graph is built before that could happen
+         setenv("LLAMA_QWEN35_LOOP_PASSES", passes, 1);
+         llama_model_params p = llama_model_default_params();
+         p.n_gpu_layers = 0;
++        // The drafter's weights exist only if the caller asked for them at load:
++        // llama_model_base::nextn_flags (src/llama-model.cpp:4075) ORs TENSOR_SKIP into every nextn
++        // tensor while ml.load_mtp is false, and common sets that flag only for an MTP drafter
++        // (common/common.cpp:1705). Without it the model has no MTP block and graph_mtp asserts on
++        // the missing eh_proj - the same abort a real dflash/MTP setup would give with the flag off.
++        p.load_mtp = true;
+         llama_model * m = llama_model_load_from_file(path.c_str(), p);
+         if (!m) {
+             _exit(3);
+@@ -183,11 +196,26 @@ static int mtp_child(const std::string & path, const std::vector<llama_token> &
+     int status = 0;
+     waitpid(pid, &status, 0);
+     if (WIFSIGNALED(status)) {
+-        return 100 + WTERMSIG(status);   // 134 = SIGABRT, what GGML_ABORT ends with
++        return 100 + WTERMSIG(status);   // 106 = SIGABRT, what GGML_ABORT ends with
+     }
+     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+ }
+ 
++// the last n lines of a file, for a child's abort text
++static std::string tail_file(const char * path, int n) {
++    std::ifstream f(path);
++    std::vector<std::string> lines;
++    std::string line;
++    while (std::getline(f, line)) {
++        lines.push_back(line);
++    }
++    std::string out;
++    for (size_t i = lines.size() > (size_t) n ? lines.size() - n : 0; i < lines.size(); i++) {
++        out += "\n    " + lines[i];
++    }
++    return out;
++}
++
+ static std::vector<llama_token> tokenize(llama_model * model, const std::string & text) {
+     const llama_vocab * vocab = llama_model_get_vocab(model);
+     std::vector<llama_token> out(256);
+@@ -359,12 +387,19 @@ static void test_per_pass_state(void) {
+     }
+     const std::vector<llama_token> tok = tokenize(base.model, prompt());
+ 
+-    // (a) the state a run writes grows with the number of extra passes
+-    std::vector<size_t> d;
+-    const size_t n = llama_state_get_size(cl.ctx);
+-    CHECK(n > 0, "the looped model reports a state size of %zu", n);
+-    std::vector<uint8_t> a(n), b(n);
+-    for (int t = 2; t <= 5; t++) {
++    // (a) the rows the extra passes own are written. The cell array is allocated for the whole
++    // reserve at load, so a deeper run does not make the state *larger* - it makes it *fuller*: the
++    // non-zero state grows strictly with every pass and the bytes a pass adds are not a copy of the
++    // rows before it. A graph that ignored the slot map would rewrite row set 0 and leave this count
++    // flat.
++    const auto nonzero = [](const std::vector<uint8_t> & b) {
++        size_t n = 0;
++        for (uint8_t x : b) { if (x) { ++n; } }
++        return n;
++    };
++    std::vector<uint8_t> prev_state;
++    size_t prev_nz = 0;
++    for (int t = 1; t <= 5; t++) {
+         if (!llama_set_loop_passes(cl.ctx, (uint32_t) t)) {
+             CHECK(false, "T=%d is refused", t);
+             return;
+@@ -375,22 +410,87 @@ static void test_per_pass_state(void) {
+             CHECK(false, "decode at T=%d failed", t);
+             return;
+         }
++        const size_t n = llama_state_get_size(cl.ctx);
++        CHECK(n > 0, "T=%d reports a state size of %zu (%s)", t, n, g_log.c_str());
++        std::vector<uint8_t> b(n);
+         const size_t got = llama_state_get_data(cl.ctx, b.data(), b.size());
+-        CHECK(got == n, "T=%d wrote %zu state bytes of %zu", t, got, n);
+-        if (t == 2) {
+-            a = b;   // the T=2 state, the reference for the growth below
+-            d.push_back(0);
++        CHECK(got == n, "T=%d wrote %zu state bytes of %zu (%s)", t, got, n, g_log.c_str());
++        if (got != n) {
++            return;
++        }
++        const size_t nz = nonzero(b);
++        if (t == 1) {
++            prev_state = std::move(b);
++            prev_nz = nz;
++            CHECK(nz > 0, "the unlooped run left no state at all");
+             continue;
+         }
+-        // bytes that a longer run leaves different from the T=2 run: each extra pass has its own rows,
+-        // so the count of them cannot shrink when the run gets deeper
+-        size_t diff = 0;
+-        for (size_t i = 0; i < n; i++) {
+-            diff += (a[i] == b[i]) ? 0 : 1;
++        CHECK(nz > prev_nz, "T=%d holds %zu non-zero state bytes, T=%d holds %zu: the extra pass "
++              "wrote no rows of its own (the slot rows are not in it)", t, nz, t - 1, prev_nz);
++        size_t first = 0;
++        while (first < prev_state.size() && first < b.size() && b[first] == prev_state[first]) { ++first; }
++        CHECK(first < b.size(), "T=%d is byte-identical to T=%d over the whole state", t, t - 1);
++        prev_state = std::move(b);
++        prev_nz = nz;
++    }
++
++    // (a2) the rows belong to the passes and are not one row rewritten. On the zero-adapter file every
++    // pass computes the same hidden state, so the difference between the state after T runs and after
++    // T-1 runs is exactly the row set the extra pass owns: two consecutive pass counts must therefore
++    // differ on disjoint byte ranges. A graph that ran its extra passes over the file's own rows (no
++    // slot map) would move the same bytes every time, and the overlap below would be the whole change.
++    {
++        loaded z(model_path("zero") + ".gguf");
++        ctxed cz(z ? z.model : nullptr);
++        if (!z || !cz) {
++            CHECK(false, "the zero-adapter file or context did not come up, the row-set claim is untested");
++        } else {
++        const auto dump = [&](int t) {
++            if (!llama_set_loop_passes(cz.ctx, (uint32_t) t)) {
++                return std::vector<uint8_t>{};
++            }
++            llama_memory_seq_rm(llama_get_memory(cz.ctx), 0, 0, -1);
++            if (llama_decode(cz.ctx, llama_batch_get_one(const_cast<llama_token *>(tok.data()),
++                                                         (int32_t) tok.size())) != 0) {
++                return std::vector<uint8_t>{};
++            }
++            const size_t n = llama_state_get_size(cz.ctx);
++            std::vector<uint8_t> b(n);
++            return llama_state_get_data(cz.ctx, b.data(), n) == n ? b : std::vector<uint8_t>{};
++        };
++        const auto changed = [](const std::vector<uint8_t> & x, const std::vector<uint8_t> & y) {
++            std::vector<size_t> at;
++            if (x.size() != y.size()) {
++                return at;
++            }
++            for (size_t i = 0; i < x.size(); i++) {
++                if (x[i] != y[i]) { at.push_back(i); }
++            }
++            return at;
++        };
++        const auto overlap = [](const std::vector<size_t> & a, const std::vector<size_t> & b) {
++            size_t n = 0, i = 0, j = 0;
++            while (i < a.size() && j < b.size()) {
++                if (a[i] == b[j]) { ++n; ++i; ++j; }
++                else if (a[i] < b[j]) { ++i; }
++                else { ++j; }
++            }
++            return n;
++        };
++        const std::vector<uint8_t> s1 = dump(1), s2 = dump(2), s3 = dump(3), s4 = dump(4);
++        CHECK(!s1.empty() && !s2.empty() && !s3.empty() && !s4.empty(),
++              "the zero-adapter file did not run at T=1..4");
++        if (!s1.empty() && !s2.empty() && !s3.empty() && !s4.empty()) {
++            const std::vector<size_t> d12 = changed(s1, s2), d23 = changed(s2, s3), d34 = changed(s3, s4);
++            CHECK(!d12.empty() && !d23.empty() && !d34.empty(),
++                  "T=1->2 moved %zu bytes, 2->3 %zu, 3->4 %zu: an extra pass writes nothing", d12.size(),
++                  d23.size(), d34.size());
++            CHECK(overlap(d12, d23) == 0, "the state of pass 1 and of pass 2 share %zu bytes: the passes "
++                  "do not own separate slot rows", overlap(d12, d23));
++            CHECK(overlap(d23, d34) == 0, "the state of pass 2 and of pass 3 share %zu bytes",
++                  overlap(d23, d34));
++        }
+         }
+-        d.push_back(diff);
+-        CHECK(diff > d[t - 3], "T=%d leaves %zu state bytes different from T=2, T=%d left %zu: the "
+-              "extra passes are not writing their own rows", t, diff, t - 1, d[t - 3]);
+     }
+ 
+     // (b) pass 0 is the file's trunk: the logits of a T=1 run on the live file are the unlooped
+@@ -508,8 +608,10 @@ static void test_mtp_head(void) {
+ 
+     for (const char * t : { "1", "3" }) {
+         const int st = mtp_child(model_path("loop") + ".gguf", tok, t);
++        std::string why = tail_file("/tmp/qwen35-loop-mtp-child.log", 14);
+         CHECK(st == 0, "the drafter graph of the looped model at T=%s did not run (child status %d; "
+-              "134 = it aborted, 4 = an MTP context was refused, 5 = it produced no logits)", t, st);
++              "106 = it aborted, 4 = an MTP context was refused, 5 = it produced no logits) %s",
++              t, st, why.c_str());
+     }
+ }
+ 
+diff --git a/tests/test-qwen35-loop.cpp b/tests/test-qwen35-loop.cpp
+index 07ca772c..0a354f8b 100644
+--- a/tests/test-qwen35-loop.cpp
++++ b/tests/test-qwen35-loop.cpp
+@@ -415,15 +415,15 @@ static void test_pass_api(void) {
+     CHECK(!llama_set_loop_passes(c.ctx, 0), "0 passes were accepted");
+     CHECK(refused("outside the"), "the refusal of 0 passes gave no reason");
+ 
+-    // inside the reserve but not runnable by this build: the slots exist, the graph does not, and the
+-    // caller is told which of the two is missing
+-    g_log.clear();
+-    CHECK(!llama_set_loop_passes(c.ctx, 2), "2 passes were accepted although this patch builds no "
+-          "looped graph");
+-    CHECK(refused("cannot run yet"), "the refusal of 2 passes did not say the graph is missing (%s)",
+-          g_log.c_str());
+-    CHECK(llama_get_loop_passes(c.ctx) == 1, "a refused set changed the count to %u",
+-          llama_get_loop_passes(c.ctx));
++    // inside the reserve: the looped graph exists, so every count up to the reserve is accepted and
++    // the context runs at it. Package 0419 built the graph; before it these sets were refused with
++    // the reason "cannot run yet".
++    for (uint32_t t = 2; t <= llama_model_loop_passes_reserved(loop.model); t++) {
++        g_log.clear();
++        CHECK(llama_set_loop_passes(c.ctx, t), "%u passes were refused (%s)", t, g_log.c_str());
++        CHECK(llama_get_loop_passes(c.ctx) == t, "after set(%u) the context runs at %u",
++              t, llama_get_loop_passes(c.ctx));
++    }
+ 
+     // the count belongs to the context: a second one on the same model is unaffected by the first
+     ctxed d(loop.model);
+diff --git a/tools/qwen35-loop-fixture.py b/tools/qwen35-loop-fixture.py
+index 5040ad59..282436a6 100644
+--- a/tools/qwen35-loop-fixture.py
++++ b/tools/qwen35-loop-fixture.py
+@@ -363,11 +363,25 @@ def main() -> int:
+             ne = rank_of(name, ne)
+             arr = pseudo(name, ne)
+             if args.mutate == "zero-adapter":
+-                # identity probe: every gate table zero (tanh(0)*term vanishes) and every LoRA B zero
+-                # (BA x = 0).  mix_a/mix_b, entry_a/entry_b and the norms stay non-zero, so the shapes
+-                # are still read and the arithmetic still runs.
++                # R5's "zero adapter" is the adapter as the reference initialises it, tensor for
++                # tensor (looped_qwen38.py:345-430, :463-464, :544-555):
++                #   - every gate table zero and every gate's base vector zero, so the entry's
++                #     tanh(gs) * (s_hat - af) and the mixer's g * delta and dk * x all vanish; a
++                #     non-zero base would leave the term standing, which is not the identity;
++                #   - every LoRA B zero, which is the reference's init and the only thing that makes
++                #     the branch vanish, because the LoRA gate is 1-centred (SPEC 3.4: gate =
++                #     1 + pass_delta[pi] + rem_delta[ri]) and a zero table leaves it at 1. The sites
++                #     are named blk.N.lora_<site>_b, so the leaf, not a suffix of the whole name.
++                # entry_a, mix_a, mix_b, the norms and the LoRA A stay non-zero: the shapes are still
++                # read and every adapter matmul still runs, it only contributes nothing.
+                 leaf = name.rsplit("_", 1)[-1]
+-                if leaf in ("pass", "rem") or name.endswith("lora_b"):
++                # "gamma" and "kappa" are the mixer's own base vectors (blk.N.loop_mix_gamma,
++                # blk.N.loop_mix_delta_kappa): the gate is base + pass[pe] + rem[re], so a non-zero
++                # base is a live gate and the mixer moves the stream.
++                inert = (leaf in ("pass", "rem", "base", "gamma", "kappa")
++                         or (leaf == "b" and "lora_" in name)
++                         or name == "loop_entry_b")
++                if inert:
+                     arr = np.zeros(tuple(reversed(ne)), dtype=np.float32)
+             w.add_tensor(name, arr, raw_dtype=gguf.GGMLQuantizationType.F32)
+             written += 1
+
+Co-Authored-By: meseeks (private DeepSeek-V4.1-Flash quant) <noreply@example.invalid>

@@ -123,6 +123,11 @@ std::string decode_suffix_for(const GenerationStats& stats) {
                                      stats.stalled_steps == 1 ? "" : "s",
                                      stats.stall_total_seconds);
     }
+    // the looped 27B (contrib/llama.cpp 0414-0422): the pass count this request's loop ran at, on
+    // the decode line where the answer's own cost is named. Printed only when it is set, so a
+    // request to any other model keeps the line it always had, and once per request however many
+    // arms answered it (the count is set before the arms dispatch, backend_llama.cpp).
+    if (stats.loop_passes > 0) decode_suffix += log::format(" | loop passes %d", stats.loop_passes);
     // loop-guard: the ladder's counters, printed only when one moved, so a
     // request without the switch keeps exactly the line it always had.
     if (loop_guard_moved(stats)) {
@@ -610,6 +615,23 @@ json props(const Context& ctx) {
                               return m;
                           }()}};
          }()},
+        // The looped 27B (arch qwen35_loop, contrib/llama.cpp 0414-0422): the pass count the context
+        // runs, what the file allows (loop.max_passes), what its cache rows cover and what it was
+        // trained at. null for every other model. The count belongs to the context and lives as long
+        // as the process: a request cannot ask for another one, and the switch is opt-in, so a
+        // `passes` of 1 with `switch` 0 is a looped file served unlooped.
+        {"qwen35_loop", [&]() {
+             if (!st.loop_present) return json(nullptr);
+             return json{{"passes", st.loop_passes},
+                         {"max_passes", st.loop_passes_max},
+                         {"reserved_passes", st.loop_passes_reserved},
+                         {"file_passes", st.loop_passes_file},
+                         // the recurrent rows the reserve costs each sequence: blocks + (reserved - 1)
+                         // * (loop.end - loop.start), so T = 4 on a file that allows 8 pays 8 passes
+                         // of memory until LLAMA_QWEN35_LOOP_PASSES says otherwise
+                         {"state_rows", st.loop_state_rows},
+                         {"switch", cfg.llama_qwen35_loop_passes}};
+         }()},
         // The unit's --chat-template-kwarg defaults, next to the sampler's: the
         // typed enable_thinking and every generic key, as the value a request
         // that does not carry the key gets. An empty object when none was given.
@@ -714,7 +736,7 @@ json props(const Context& ctx) {
                }
                return arr;
            }()}}},
-        // DESIGN-190: the turn-end tool-call cut the server runs with; the
+        // DESIGN.md §3.7: the turn-end tool-call cut the server runs with; the
         // routes apply it per request at the end of a generation.
         {"tool_call_cut", cfg.tool_call_cut},
         {"build",
@@ -1012,6 +1034,46 @@ std::optional<HttpResult> prepare_from_chat(const Context& ctx, ChatRequest req,
                                                            ? "chat_template_kwargs.reasoning_effort"
                                                            : "reasoning_effort")};
         prep.input.dory_loops = loops;
+    }
+    // A template that guards reasoning_effort with a closed set (Qwen4's: xhigh, high, low, off)
+    // raises on any other name. The render (template_context) takes a level outside the set to the
+    // nearest one there, and this says so once a request; a word with no level in the set, or a
+    // non-string kwarg, is a 400 naming the set (and the field the client sent) instead of the
+    // template's exception. The client's own enable_thinking wins either way: false gives the
+    // template no level, so none is checked; true keeps thinking on against an off word. Otherwise a
+    // level that maps to off is thinking off for the whole request (the sampler row too), as the
+    // typed none/off are. An off word against a set without off passes as before.
+    {
+        const std::vector<std::string> set =
+            ctx.backend->template_caps().value("reasoning_effort_set", std::vector<std::string>{});
+        const EffectiveEffort eff = effective_reasoning_effort(prep.req);
+        if (!set.empty() && eff.present && !(prep.req.has_enable_thinking && !prep.req.enable_thinking) &&
+            !(eff.is_string && reasoning_effort_passes_unchanged(eff.level, set))) {
+            const bool        kwarg = prep.req.chat_template_kwargs.is_object() &&
+                                      prep.req.chat_template_kwargs.contains("reasoning_effort") &&
+                                      !prep.req.reasoning_effort_typed_number;
+            const char*       param = kwarg ? "chat_template_kwargs.reasoning_effort" : "reasoning_effort";
+            const std::string sent  = eff.is_string ? "'" + eff.level + "'"
+                                                    : prep.req.chat_template_kwargs.at("reasoning_effort").dump();
+            const std::string level = eff.is_string ? map_reasoning_effort_to_set(eff.level, set) : std::string();
+            const std::string names = reasoning_effort_set_text(set);
+            if (level.empty())
+                return HttpResult{400, invalid_request(std::string(param) + " " + sent +
+                                                           " is not in this template's set (" + names +
+                                                           ") and has no nearest level there",
+                                                       param)};
+            const bool kept_on = level == "off" && client_enable_thinking_true(prep.req);
+            if (kept_on)
+                log::warn("req", "reasoning_effort %s is off for this template, and enable_thinking=true wins: "
+                          "no level%s", sent.c_str(), rid_suffix(prep.request_id).c_str());
+            else if (level != eff.level)
+                log::warn("req", "reasoning_effort %s is not in this template's set (%s): using '%s'%s",
+                          sent.c_str(), names.c_str(), level.c_str(), rid_suffix(prep.request_id).c_str());
+            if (level == "off" && !kept_on) {
+                prep.req.enable_thinking     = false;
+                prep.req.has_enable_thinking = true;
+            }
+        }
     }
     // A request that still says nothing is the kind of turn the model's template
     // makes of it (ChatDialect::thinks_by_default): for Gemma 4 a non-thinking
@@ -1590,17 +1652,24 @@ void stream_chat(const Context& ctx, const PreparedChat& prep, int slot,
             // to the first marker streams as usual; from the marker on the text
             // is buffered and comes back as a tool_calls delta at the end. The
             // partial-suffix hold-back is what stops "<tool" going out on its
-            // own when the marker straddles two pieces.
+            // own when the marker straddles two pieces. Where a dialect frames a
+            // call in block markers, the hold starts at that frame, not at the
+            // marker inside it: the split writes a call block's header to this
+            // stream whole, and a header is framing, never an answer.
             // Scan only the unexamined tail plus enough overlap for a marker
             // that straddles the boundary. Rescanning from zero on every token
             // is quadratic, and this path runs at 262k context.
             const size_t scan_from =
                 streamed >= kToolOpen.size() ? streamed - kToolOpen.size() + 1 : 0;
-            const size_t marker = accumulated.find(kToolOpen, scan_from);
+            const size_t marker   = tool_call_hold_point(accumulated, scan_from, prep.dialect,
+                                                         kToolOpen);
+            const size_t hold     = tool_call_partial_hold(accumulated, prep.dialect, kToolOpen);
             const size_t safe_end =
-                marker != std::string::npos
+                marker != std::string_view::npos
                     ? marker
-                    : accumulated.size() - text::partial_stop_suffix(accumulated, kToolOpen);
+                    : (hold == std::string_view::npos
+                           ? accumulated.size()
+                           : accumulated.size() - hold);
             if (safe_end > streamed) {
                 const std::string_view pending =
                     std::string_view(accumulated).substr(streamed, safe_end - streamed);
@@ -1673,10 +1742,16 @@ void stream_chat(const Context& ctx, const PreparedChat& prep, int slot,
     const std::string& final_text  = promoted ? forced_reasoning : content;
     ToolCallParse parsed;
     if (parse_calls) {
+        // The Harmony dialect's call closer is an end-of-generation token (`<|call|>` is in the
+        // artifact's EOG list), so a turn that stopped at the call boundary is a whole call, not a
+        // cut: that is eog_call_stop. Every other finish, and every other dialect, keeps the rule
+        // above (a turn cut on budget, cancel or guard reads as a cut call).
         const ParseEnd end = !prep.tool_call_cut_item
                                  ? ParseEnd::text
-                                 : reason == FinishReason::Stop ? ParseEnd::cut_call_stop
-                                                                : ParseEnd::cut_call;
+                                 : reason == FinishReason::Stop
+                                       ? (prep.dialect.harmony() ? ParseEnd::eog_call_stop
+                                                                 : ParseEnd::cut_call_stop)
+                                       : ParseEnd::cut_call;
         parsed = parse_tool_calls(content, prep.dialect, &prep.schemas, end);
         // ids unique across turns (core/toolcall.h): after the history's call_N
         number_calls(parsed.calls, next_call_index(prep.req));

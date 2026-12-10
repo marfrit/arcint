@@ -1025,11 +1025,15 @@ TEST(a_size_check_leaves_a_peak_margin) {
     // the freed bytes are what the loan can use; the margins are in their arithmetic
     CHECK(has_between("llama-loan-book.h", "inline bool size_fits", "// Round 8, review item 2",
                       {"need <= lend - kLendMargin"}));
-    // no device free figure in the loan's path: OpenCL's is a constant
+    // the report is the card's own used figure where one reads, and the capacity less the 1 GiB
+    // margin otherwise; the loan's path still does not consume it (the next check)
     CHECK(scan_between("ggml/src/ggml-opencl/ggml-opencl.cpp",
                        "static void ggml_backend_opencl_device_get_memory",
                        "static enum ggml_backend_dev_type",
-                      {"opencl_extra_margin", "*total - opencl_extra_margin"}));
+                      {"ggml_card::card_used", "ggml_cl_mem_report_read", "report.free_bytes"}));
+    CHECK(scan_between("ggml/src/ggml-opencl/ggml-opencl-mem-report.h",
+                       "static inline size_t ggml_cl_mem_margin", "static inline struct ggml_cl_mem_report ggml_cl_mem_report_resident",
+                      {"1) << 30", "GGML_CL_MEM_SOURCE_CAPACITY"}));
     CHECK(!has_between("llama-context.cpp", "auto put_back = [&]()", "if (!slot_loan_reserve(cap))",
                        {"ggml_backend_dev_memory", "headroom_fits"}));   // R33's red case: the fake free
     CHECK(has_between("llama-context.cpp", "if (!llama_loan_book::size_fits(need, lend))", "bool llama_context::slot_loan_end",
@@ -1249,7 +1253,8 @@ TEST(the_card_margin_knob_moves_the_margin_but_not_removes_it) {
     // 32-bit unsigned; the ceiling is a size_t), it lands at the ceiling.
     CHECK_EQ(llama_loan_book::resolve_card_margin("999999999"), llama_loan_book::kCardMarginMax);
     CHECK_EQ(llama_loan_book::kCardMarginMax, (size_t) 16 << 30);
-    CHECK(has_between("llama-loan-book.h", "inline size_t resolve_card_margin", "struct FdinfoClient",
+    CHECK(has_between("llama-loan-book.h", "inline size_t resolve_card_margin",
+                      "The card's own state (ggml-opencl-card-query.h)",
                       {"kCardMargin", "mib <= 0", "kCardMarginMax"}));
     CHECK(has_between("llama-context.cpp", "bool sized = true;", "the lend: tables relayed",
                       {"LLAMA_SLOT_LOAN_CARD_MARGIN_MIB", "resolve_card_margin"}));
@@ -2604,7 +2609,7 @@ TEST(used_zero_with_a_total_is_no_card_figure) {
     CHECK(llama_loan_book::query_is_a_figure(1, 24 * GiB));
     CHECK(llama_loan_book::query_is_a_figure(20 * GiB, 24 * GiB));
     // the query path turns it into a failed query, so the fallback is taken
-    CHECK(has_between("llama-loan-book.h", "inline CardQuery xe_query_card", "return q;",
+    CHECK(scan_between("ggml/src/ggml-opencl/ggml-opencl-card-query.h", "inline CardQuery xe_query_card", "return q;",
                       {"query_is_a_figure(q.used, q.total)", "q.ok = false", "not a figure"}));
     CHECK(has_between("llama-context.cpp", "bool llama_context::slot_loan_begin", "bool llama_context::slot_loan_end",
                       {"the kernel's memory-regions query failed", "the card rule falls back to"}));
@@ -2623,11 +2628,11 @@ TEST(the_query_reason_is_a_copy_safe_string) {
     // the old pointer-plus-buffer shape is gone (each token checked on its own --
     // has_between requires ALL of its words, so one list would pass on a revert
     // that brought back the buffer alone)
-    CHECK(has_between("llama-loan-book.h", "struct CardQuery", "inline std::string card_why_errno",
+    CHECK(scan_between("ggml/src/ggml-opencl/ggml-opencl-card-query.h", "struct CardQuery", "inline std::string card_why_errno",
                       {"std::string why;"}));
-    CHECK(!has_between("llama-loan-book.h", "struct CardQuery", "inline std::string card_why_errno",
+    CHECK(!scan_between("ggml/src/ggml-opencl/ggml-opencl-card-query.h", "struct CardQuery", "inline std::string card_why_errno",
                        {"const char * why"}));
-    CHECK(!has_between("llama-loan-book.h", "struct CardQuery", "inline std::string card_why_errno",
+    CHECK(!scan_between("ggml/src/ggml-opencl/ggml-opencl-card-query.h", "struct CardQuery", "inline std::string card_why_errno",
                        {"why_buf"}));
 }
 

@@ -15258,3 +15258,196 @@ f16 SCALE wrote past its output (`test-backend-ops`: sentinel mismatch on `SCALE
 tail exit, and the launch rounds the global size up to a whole work-group (10,000 elements = 2,500 half4 -> 2,560
 work-items). **The change**: `supports_op` takes SCALE in f32 only; f32 is unchanged. Card rows owed: SCALE f16
 (now not supported) and f32.
+
+## 0406- to 0427-: the looped Qwen models (`qwen4exp_loop`, `qwen35_loop`)
+
+Two architectures that run their core blocks T times a forward (T = passes): `qwen4exp_loop` on the Flash-Next graph
+(0406-0413, 0423, 0424, 0426) and `qwen35_loop` on the dense 27B graph (0414-0422). Each pass keeps its KV and
+recurrent state in cache slots of its own that share the block's weights; a file's adapter (workspace entry,
+cross-pass mixer, runtime LoRA) is read at run time and never folded into the base weights. Evidence: `code`, with
+CPU tests on small generated files; no looped model was run on a card. The group builds as a whole: later patches
+carry hunks that fit the earlier ones to this pin, so a prefix of it does not build.
+
+- 0406-qwen4exp-loop-red-tests: the pass API (`llama_set_loop_passes` and its readers) as stubs, the fixture
+  generator `tools/qwen4-loop-fixture.py` and the failing tests.
+- 0407-qwen4exp-loop-arch-loader: the architecture, its `loop.*` keys and adapter tensors, the cache slots, and the
+  pass count per context (part of the graph reuse key; a changed count clears the memory).
+- 0408-qwen4exp-loop-review-fixes: LoopCD keys load, the MTP block is optional, and the slots are reserved for
+  `loop.max_passes` (`LLAMA_QWEN4EXP_LOOP_PASSES` lowers it); a count above the reserve is refused with the reason.
+- 0409-qwen4exp-loop-rank-keys: adapter ranks from `loop.entry_rank`, `loop.mixer_rank` and `loop.lora_rank`;
+  `loop.gate_rank` is the fallback of the first two.
+- 0410-qwen4exp-loop-graph-tests: failing graph tests (a zero adapter equals the unlooped model to the bit, a live
+  one moves each pass, positions, the MTP block, a half-width projection refused).
+- 0411-qwen4exp-loop-graph: the looped graph: prelude, T passes of the core with the mixer and the LoRA from the
+  second on, the coda once, the MTP tap after the last pass. The stock graph's projections go through one hook that
+  is the identity without an adapter. Known defect (`code`): the graph asks for the five gated-delta sites as
+  `self_attn.linear_attn.*`, the loader names them `linear_attn.*`, so their LoRA is left out without a log line.
+- 0412-qwen4exp-loop-cd-tests: failing tests for LoopCD and `llama_set_loop_guards` (outlier mask and damper; 0 = off).
+- 0413-qwen4exp-loop-cd: LoopCD-Hidden between the last pass and the coda, the last pass extrapolated away from an
+  earlier one with its RMS matched; omega 0 builds no node.
+- 0414-qwen35-loop-red-tests: the fixture `tools/qwen35-loop-fixture.py` and failing tests for the 27B.
+- 0415-qwen35-loop-loader: `qwen35_loop`'s keys, tensors and slots; Flash-Next's keys are refused by name.
+- 0416-qwen35-loop-graph-tests: failing graph tests for it.
+- 0417-qwen35-loop-graph-adapter-math: the gate, RMS match, entry, mixer and LoRA terms as functions.
+- 0418-qwen35-projection-seam: the projection hook in `qwen35.cpp`, the identity without an adapter.
+- 0419-qwen35-loop-graph: the looped 27B graph; one pass stays the stock graph.
+- 0420-qwen35-loop-mtp-drafter: its MTP context takes the plain KV memory (a downcast to the hybrid one faulted).
+- 0421-qwen35-loop-cd-tests: failing LoopCD tests, and `llama_set_loop_cd_thinking`.
+- 0422-qwen35-loop-cd-graph: LoopCD for the 27B, only at three passes or more, omega not 0 and thinking on.
+- 0423-qwen4exp-loop-mtp-routing: an MTP graph goes to the MTP head whatever the pass count (above one pass the
+  drafter got the trunk's graph).
+- 0424-qwen4exp-loop-nocoda-coda-index-ple: a file without a coda gets its exit tensor from the passes, and the output
+  rows are selected once, after LoopCD; per-layer embeddings stay on in the coda. Its rule that the coda is all
+  adapted is reverted by 0426.
+- 0425-qwen-loop-per-pass-state-cd-tests: tests only, a split batch against token by token at every pass count.
+- 0426-qwen4exp-loop-coda-tail-walk: `loop.coda_lora_layers` counts the adapted coda blocks; the blocks behind them
+  run to the last one without the adapter.
+- 0427-qwen-loop-gdn-replay: both architectures join the list of models that may use `LLAMA_GDN_REPLAY`.
+
+## 0428-loop-passes-tool-door.patch
+
+The pass count of a looped model could be set only through the API. **The change** (`code`): `--loop-passes N` in
+llama-perplexity (the common argument parser) and llama-bench (its own). 0 makes no call and keeps the file's count; a
+count the context refuses ends the run with an error. llama-bench's rows carry `loop_passes`, the count the context
+reports, and the markdown table shows it when the flag is given.
+
+## 0429-opencl-cpy-coordinate-carry.patch
+
+The generic copy kernels split each element's flat index into coordinates with four 64-bit divisions, which Xe
+emulates (`math.inv`). **The change** (`code`): the split runs once a work-item, as multiplications by constants the
+host computes (`ggml-opencl-cpy-coords.h`), and the next elements follow by stride deltas. The choice between the copy
+kernels is now one pure function (`ggml-opencl-cpy-route.h`), the rules unchanged. `tests/test-opencl-cpy-route`
+compares the constants and the carry with exact division and checks the choice and the kernel text;
+`tests/test-opencl-cpy-ocloc.sh` compiles the kernels offline. From that offline compile for Xe2, no card
+(`measured-here`): seven type-pair kernels from 1,030-1,048 instructions with nine `math.inv` to 692-705 with none, the
+pack kernel from 1,236 with 13 to 907 with four. No time on a card is claimed.
+
+## 0430-fa-bias-table-layout-declared.patch
+
+Flash attention's indexed bias table can be stored with the heads or the bins first, and the kernels told the two
+apart by the shape (its first dimension against the head count). With as many bins as heads the shape does not say
+which. **The change** (`code`): the caller declares the layout (`GGML_FA_BIAS_HEAD_MAJOR` or `GGML_FA_BIAS_BINS_MAJOR`
+in `ggml.h`) and one function, `ggml_flash_attn_ext_bias_table_permute()`, decides from it for graph and kernels.
+`test-backend-ops`' dense-table check gains the ambiguous shape, 4 heads and 4 bins, which fails on the old test. No
+model served today has that shape, so no answer changes.
+
+## 0431-opencl-adreno-moe-skip-below-zero.patch
+
+The rest of 0368: ten skip branches in eight Adreno expert matvec kernels (`gemv_moe_*_ns`) still compared the expert
+id with -1 only. **The change** (`code`): they skip every id below 0, as all other expert kernels do. Adreno builds
+only; nothing changes on Intel.
+
+## 0432-inkling-residual-copy-rows.patch
+
+Inkling's three writes into the residual stack copied a 2-D tensor into a 3-D slice. **Cause** (`code`): the copy
+dispatch sends a copy to the fast rows kernel only when both shapes are equal, so these took the generic per-element
+kernel. **The change** (`code`): the source is reshaped to `[n_embd, 1, n_tokens]` first (`inkling2.cpp`, two, and
+`inkling2-loop.cpp`, one); the values are the same. `test-llama-archs --res-copy-cell` reserves the model's graphs at
+1, 2, 9 and 16 rows on the CPU and requires every one of these copies to choose the rows kernel (0429's function).
+
+## 0433-opencl-cl-error-breadcrumb.patch
+
+A failed OpenCL call printed the call and the error code, not what ran (`clWaitForEvents ... error -14` while a model
+loads says nothing about the operation or the memory). **The change** (`code`): `CL_CHECK`'s line also names the last
+operation started, the bytes of its result and of its first two inputs, and the backend's and the device's memory in
+MiB; what is unknown is printed as such. It is recorded at each kernel launch and at both tensor transfers. The line is
+built in `ggml-opencl-cl-error.h`, tested without a device by `tests/test-opencl-cl-error`.
+
+## 0434-opencl-mem-report-from-used.patch
+
+The device's free memory was reported as its capacity less 1 GiB whatever was in use, so `--fit` could plan an offload
+that does not fit (`code`). **The change** (`code`): the used bytes come from the kernel's xe driver, asked through this
+process's own render device for that PCI address; failing that from the amdgpu counter in sysfs; failing that the old
+figure stays. A used count of 0 counts as no answer. One log line a device says which source it took. The prefill slot
+loan's accounting (`llama-loan-book.h`) now shares this code (`ggml-opencl-card-query.h`).
+`tests/test-opencl-mem-report` runs without a device and has a red build.
+
+## 0435-opencl-cpy-rows-case.patch
+
+Test only (`code`): `test-backend-ops` gains the copy 0432 makes, an f32 `[2560, 1, 9, 1]` into a strided
+`[2560, 2, 9, 1]` store, so that the rows kernel is compared with the CPU in this form.
+
+## 0436-opencl-q5-0-moe-arms.patch
+
+Mixture-of-experts weights in Q5_0 (GPT-OSS 20B: 32 experts, four a token) ran on the CPU. **Cause** (`code`): the
+Q5_0 kernels of MUL_MAT_ID were built for Adreno only, so `supports_op` declined the operation on Intel. **The
+change** (`code`): below 16 tokens a matvec, `kernel_mul_mv_id_q5_0_f32_8x_flat`; from 16 tokens the int8 tile of the
+Q8_0 experts, `kernel_mul_mm_id_q5_0_i8`, where a Q5_0 code less 16 is exact in int8 (`GGML_OPENCL_Q8_MM_ID` switches
+both types; not used with the expert cache). The choice of kernel is a pure function (`ggml-opencl-mul-mat-id.h`)
+tested by `tests/test-opencl-mul-mat-id-q5_0`; `test-backend-ops` carries Q5_0 at 1, 9, 16 and 512 tokens.
+
+## 0437-opencl-get-rows-bf16.patch
+
+A table in bf16 (a DSpark drafter's `markov_w1`) was read on the CPU: `supports_op` declined GET_ROWS on bf16 and
+logged `DOWNGRADE op=GET_ROWS type=bf16 ... reason=device-declines`. **The change** (`code`): the device holds a bf16
+tensor as f16, so the f16 kernel takes it. The rule is a pure function (`ggml-opencl-get-rows-route.h`) tested by
+`tests/test-opencl-get-rows-route`; `test-backend-ops` gains three cases.
+
+## 0438-opencl-moe-bias-glu-decode.patch
+
+GPT-OSS's expert block (two expert matmuls, a bias on each, the GLU) already had a fusion of the biases and the GLU,
+but not at one token. **Cause** (`code`): one-token graphs were left to a fused mxfp4 decode kernel that this series
+does not have, so every decode step ran the biases and the GLU as separate nodes. **The change** (`code`): the fusion
+takes any token count; only mxfp4 experts at one token stay out (`ggml-opencl-moe-bias-glu.h`, tested by
+`tests/test-opencl-moe-bias-glu-route`). Arc Pro B70, 275 W (`measured-here`): GPT-OSS 20B Q5_0 decode 105.17 ->
+106.53 t/s.
+
+## 0439-opencl-mm-bias-epilogue.patch
+
+A dense matmul of one token followed by the add of a bias took two launches. **The change** (`code`): the add goes
+into the matvec's store, in the flat Q5_0 and Q8_0 matvecs and in the sum of a matmul split by K; where no such kernel
+takes it, the add runs on its own as before. `GGML_OPENCL_FUSE_MM_BIAS=0` switches it off. The fusion catalogue has 22
+entries with it. `tests/test-opencl-mm-bias-route` holds the rule (`ggml-opencl-mm-bias.h`), `test-opencl-fusions` the
+entry. Arc Pro B70, 275 W (`measured-here`): GPT-OSS 20B Q5_0 decode 106.07 -> 108.82 t/s, off against on at
+temperature 0, the output byte-identical.
+
+## 0440-opencl-moe-route-gptoss.patch
+
+GPT-OSS picks its experts with eight nodes: the router's bias add, a reshape, the argsort, the view of the top k, the
+gather of their logits, a reshape, the softmax over the k, a reshape. **The change** (`code`): one kernel,
+`kernel_moe_route_gptoss` (`kernels/moe_route.cl`), with the argsort's own order (equal values fall the same way) and
+the softmax's own arithmetic. It takes up to 256 experts and a k from 4 to 32 that is a multiple of 4
+(`ggml-opencl-moe-route.h`); the models that softmax over all experts first keep their own fusion.
+`GGML_OPENCL_FUSE_MOE_ROUTE_GPTOSS=0` switches it off; it is the catalogue's 23rd entry. `tests/test-opencl-moe-route`
+holds the rule, the tie order and the kernel text. Arc Pro B70, 275 W (`measured-here`): GPT-OSS 20B Q5_0 decode
+106.19 -> 108.08 t/s, off against on at temperature 0, the output byte-identical.
+
+## 0441-opencl-f32-k16.patch
+
+Inkling 2's relative-position table printed `DOWNGRADE op=MUL_MAT type=f32 k=16 cols=16+ path=generic
+reason=no-fast-path` on every decode step. **Cause** (`code`): `models/inkling2.cpp` projects r on the bias table,
+`ggml_mul_mat(ggml_pad(attn_rel_bias, 0, 1, 0, 0), Rcur)`: an F32 x F32 product of K = 16 (the relative length) over
+1,025 rows (the 1,024-bin extent and the pad bin), 24 columns a token (96 at a 4-row verify step, 24,576 at a
+1,024-token prompt batch; `ggml_cl_mul_mat` flattens the 3-D Rcur). src0 is an activation (the pad), so it has no f16
+copy; the F32 arms want K <= 8 (tiny K), K a multiple of 64 (skinny) or at most 8 rows, so the product fell to the
+tiled GEMM `kernel_mul_mm_f32_f32_l4_lm`, whose 64 x 64 tiles stage one 16-deep K block through local memory, 48
+launches a verify step on the 24-layer model with its 3-pass loop. **The change** (`code`):
+`kernel_mul_mm_f32_f32_k16`, a program of its own (`kernels/mul_mm_f32_f32_k16.cl`), built on Intel only and only where
+a 16-wide subgroup can be required; where it does not build, the tiled GEMM and its key stay. A lane a row with the
+row's 16 values in registers, 8 columns a work-item, a column's 16 values one row of a subgroup block read (a full
+group's 8 columns one read). Each output is `s = mad(a_k, b_k, s)` for k = 0..15 from 0, the tiled GEMM's operation
+and order at K = 16, so by the code the bits are the tiled GEMM's. The rule (`ggml-opencl-f32-k16.h`: F32, K = 16 exactly, at least 256 rows, 2-D contiguous
+operands, 16-byte offsets) is called where the tiled GEMM is launched for an F32 src0, after every other arm, so it
+takes only products that were on that GEMM. Intel only; `GGML_OPENCL_F32_K16=0` keeps the tiled GEMM. A device-free
+test (`tests/test-opencl-f32-k16.cpp`) holds the rule, the launch, an exact emulation of the kernel and its bit
+equality with a transcription of the tiled GEMM (red hooks `GGML_CL_F32_K16_RED` 1-3); `test-backend-ops` carries 14
+eval and 5 perf cases (`-p f32k16`, card only).
+
+Card (`measured-here`, Arc Pro B70 uncapped, the default limit of 275 W): its op cases right, 14 of 14. About 70,000
+DOWNGRADE lines a run before, none with it. The kernel 3.38 against the tiled GEMM's 6.05 microseconds a launch at 24
+columns. KL against the CPU base at 2k 0.005266 nats with and without. A verify step of the served Inkling 2 Mini 35.98
+ms with it, 36.14 without, level; the output bytes at temperature 0 are equal.
+
+## 0442-opencl-conv-add-lift.patch
+
+Every dynamic-tap convolution of Inkling 2 (K and V of the full-attention layers, 16 sites a verify step) printed
+`DOWNGRADE op=SSM_CONV_ADD path=chain reason=not-adjacent`. **Cause** (`code`): 0261's fusion takes only an ADD right
+behind the convolution's RESHAPE, and these sites build the ADD's other term in between: eight nodes (VIEW, TRANSPOSE,
+CONT, RESHAPE, RESHAPE, VIEW, MUL, RESHAPE). **The change** (`code`): the rule reads through up to 12 views, CONT and
+MUL that do not read the convolution; the dispatch runs them first, each as its own launch, then the fused launch. The
+graph is unchanged. A node that would write over the convolution's history or weight, or a MUL that the expert combine
+would take, keeps the separate launches. `tests/test-opencl-conv-add` covers the rule and the allocator's addresses at
+1, 4, 16 and 1,024 rows (two red builds fail); `test-backend-ops` carries `SSM_CONV_ADD_DYN_TWIN` and the perf row
+`SSM_CONV_ADD_DYN_SITE` (16 sites). Arc Pro B70, 275 W (`measured-here`): about 17,500 DOWNGRADE lines a run before,
+none with it; the fused launch 4 % less time over the perf row's 16 sites; KL identical; a verify step of the served
+Inkling 2 Mini 36.12 ms with it, 36.16 without, level.

@@ -1,0 +1,20 @@
+0435: the op suite carries the Inkling residual-stack copy strided form
+
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 0de044df5..e4e6fc953 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -16767,6 +16767,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         }
+     }
+ 
++    // the Inkling residual-stack write: a block's state into one row of a [n_embd, n_slot + 1, n_tokens]
++    // store, a strided destination whose dim 0 is a whole n_embd and whose rows repeat the store's row
++    // stride. The copy dispatch's rows kernel takes exactly this form; the generic per-element kernel
++    // took it before, four 64-bit div/mod an element on Xe.
++    test_cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_F32, {2560, 1, 9, 1}, {-1,-1,-1,-1},
++                                        {0, 0, 0, 0}, {0, 0, 0, 0}, false, {2560, 2, 9, 1}));
++
+     for (ggml_type type_src : {GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_F32}) {
+         for (ggml_type type_dst : all_types) {
+             test_cases.emplace_back(new test_cpy(type_src, type_dst, {256, 4, 4, 4}));

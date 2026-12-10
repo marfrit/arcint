@@ -16,7 +16,7 @@ time, and a vendored ggml would not.
   the commit and built from a pristine `git archive` export, so a dirty tree
   cannot pass. The pin is named here; a tarball tree without git is patched in
   place.
-- `<llama-tree>`: llama.cpp at arcint's pin `3e4dfa8` **with the series
+- `<llama-tree>`: llama.cpp at arcint's pin `74e7f44` **with the series
   applied** (`contrib/llama.cpp/patches/*`). The recipe refuses one without
   arcint's kernels, one without 0058's q8_0 XMX GEMM (an older cut of the
   series), and a git tree that does not descend from the pin; a tarball tree

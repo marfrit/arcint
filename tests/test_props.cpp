@@ -107,6 +107,8 @@ TEST(llama_backend_publishes_supports_preserve_thinking) {
     // the levels the template takes, from the same scan the render maps with
     CHECK(src.find("\"reasoning_effort_levels\", template_reasoning_effort_levels(template_src_)") !=
           std::string::npos);
+    // the closed set the route maps a level into, or refuses with (Qwen4's guard)
+    CHECK(src.find("\"reasoning_effort_set\", template_reasoning_effort_set(template_src_)") != std::string::npos);
 }
 
 // The wire from render_chat to the shared construction: only a scan can see it
@@ -167,7 +169,7 @@ TEST(props_reports_the_slot_loan_state) {
     CHECK_EQ(lgc::api::props(ctx).at("slot_loan").at("state").get<std::string>(), std::string("out"));
 }
 
-// T11 (DESIGN-190): /props names the --tool-call-cut the server runs
+// T11 (DESIGN.md §3.7): /props names the --tool-call-cut the server runs
 TEST(props_reports_the_tool_call_cut) {
     FakeBackend backend;
     Config      cfg;
@@ -325,6 +327,44 @@ TEST(props_reports_the_dory_loops_and_kv_mode) {
         SlotPool    slots(1);
         Context     ctx{&cfg, &backend, &slots};
         CHECK(lgc::api::props(ctx).at("dory").is_null());
+    }
+}
+
+// The looped 27B (contrib/llama.cpp 0414-0422): what a served loop must say out loud - the
+// count the context runs, the file's ceiling, the reserve's rows - and null for every other model.
+TEST(props_reports_the_looped_27b_and_what_its_reserve_costs) {
+    {
+        Config cfg;
+        cfg.llama_qwen35_loop_passes = 3;
+        FakeBackend backend;
+        backend.st.loaded               = true;
+        backend.st.arch                 = "qwen35_loop";
+        backend.st.n_layer              = 64;   // the weights' blocks, not the slot space
+        backend.st.loop_present         = true;
+        backend.st.loop_passes          = 3;
+        backend.st.loop_passes_max      = 8;
+        backend.st.loop_passes_reserved = 8;
+        backend.st.loop_passes_file     = 4;
+        backend.st.loop_state_rows      = 176;  // 64 + (8 - 1) x 16
+        SlotPool slots(1);
+        Context  ctx{&cfg, &backend, &slots};
+        const nlohmann::json j = lgc::api::props(ctx);
+        const auto&            l = j.at("qwen35_loop");
+        CHECK_EQ(l.at("passes").get<int>(), 3);
+        CHECK_EQ(l.at("max_passes").get<int>(), 8);
+        CHECK_EQ(l.at("reserved_passes").get<int>(), 8);
+        CHECK_EQ(l.at("file_passes").get<int>(), 4);
+        CHECK_EQ(l.at("switch").get<int>(), 3);
+        // the reserve is why T = 4 pays 8 passes of memory, and the row count is where that shows
+        CHECK_EQ(l.at("state_rows").get<int>(), 176);
+        CHECK_EQ(j.at("model").at("n_layer").get<int>(), 64);
+    }
+    {
+        Config      cfg;
+        FakeBackend backend;   // any other model
+        SlotPool    slots(1);
+        Context     ctx{&cfg, &backend, &slots};
+        CHECK(lgc::api::props(ctx).at("qwen35_loop").is_null());
     }
 }
 

@@ -12,7 +12,7 @@ set -euo pipefail
 
 WHISPER_REPO="ggml-org/whisper.cpp"
 WHISPER_COMMIT="d1be6fde11ac6e0407606b4e42fe72d34add8037"   # v1.9.5
-LLAMA_COMMIT="3e4dfa8"
+LLAMA_COMMIT="74e7f44f6"   # arcint's pin; a tree at/after it passes, an older one refuses
 
 if [ $# -lt 3 ]; then
   echo "usage: $0 <whisper-src> <llama-tree> <build-dir>" >&2

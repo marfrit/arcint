@@ -1,0 +1,377 @@
+0424: 0424
+
+diff --git a/src/models/qwen4exp-loop.cpp b/src/models/qwen4exp-loop.cpp
+index be1d338c..fea05477 100644
+--- a/src/models/qwen4exp-loop.cpp
++++ b/src/models/qwen4exp-loop.cpp
+@@ -136,8 +136,19 @@ void llama_model_qwen4exp_loop::load_arch_hparams(llama_model_loader & ml) {
+     if (start == 0 || start >= end || end > (uint32_t) n_phys) {
+         fail(format("core [%u, %u) is empty or runs past the %d blocks of the file", start, end, n_phys));
+     }
+-    if (coda_lora > (uint32_t) (n_phys - (int) end)) {
+-        fail(format("%u coda LoRA layers do not fit between the core end %u and block %d", coda_lora, end, n_phys));
++    // One rule instead of two. The comment below has always said the coda is the LAST
++    // coda_lora blocks of the file, and the graph and the LoRA loader both index the j-th coda block as
++    // core_end + j and run exactly n_coda of them. Those agree only when the key describes the whole
++    // post-core range, so a short coda was accepted and then silently dropped the file's last blocks
++    // from the forward - their LoRA tensors became leftovers and the trunk got shorter than the file.
++    // Requiring equality is the half of the two that matches the shipped artifact (its key is
++    // n_phys - core_end) and needs no new graph arm. The 27B graph reads the same key the other way
++    // (qwen35-loop.cpp:844-855: the FIRST n_coda_lora blocks adapted, the rest of the trunk running
++    // unadapted), where a short coda is meaningful; this arch has no unadapted tail, so here a short
++    // coda is a file that does not match the graph that would run it.
++    if (coda_lora != (uint32_t) (n_phys - (int) end)) {
++        fail(format("loop.coda_lora_layers %u is not the %d blocks between the core end %u and block %d",
++                    coda_lora, n_phys - (int) end, end, n_phys));
+     }
+     // defect D2: the coda blocks are the last coda_lora of the file, and loop_coda is sized by
+     // n_coda. Reading the key into a local and leaving n_coda at 0 made every coda LoRA tensor a
+@@ -1287,7 +1298,14 @@ llm_graph_qwen4exp_loop::llm_graph_qwen4exp_loop(const llama_model & m, const ll
+             const int            il = loop.n_phys + ((int) p - 1) * (int) nc + (int) k;
+ 
+             x = build_mixer(lb, x, s_prev, pe_, re_, n_embd, hc);
+-            x = block(il, x, &lb.loras, pe_, re_, p == T - 1 && crop_last, /*ple=*/false);
++            // no crop inside the pass loop: the crop narrows the tensor to the
++            // output-token rows, and s_prev, m0 and m_prev are full-width, so cropping the last block of
++            // the last pass handed loop_cd_hidden and loop_riccati_damp a cropped step against
++            // uncropped references and left the trunk's exit at one row for every later use. The
++            // narrowing happens once, after the rails, below. ple stays off here for the reason the
++            // block lambda states: a slot of the pass loop re-runs a layer whose stream already carries
++            // the n-gram table from the pass that first ran it.
++            x = block(il, x, &lb.loras, pe_, re_, /*crop=*/false, /*ple=*/false);
+         }
+ 
+         // the orbit rail, on the pass's own core exit and inside the loop: h_prev is the exit before it
+@@ -1317,14 +1335,32 @@ llm_graph_qwen4exp_loop::llm_graph_qwen4exp_loop(const llama_model & m, const ll
+         s_prev = loop_cd_hidden(ctx0, s_prev, rf, cd_omega, cd_rms_mode, cd_rms_match, cd_thresh);
+     }
+ 
++    // With no coda behind the core, the trunk's own exit is the last block before the head, so the
++    // stock narrowing belongs here and to nowhere else (it used to be passed into every
++    // block of the last pass, and the exit tensor was never assigned from the passes at all, which made
++    // a no-coda trunk answer with the prelude's output at every pass count). Both rails above have run
++    // on full-width tensors by then, which is what their references are.
++    if (crop_last) {
++        ggml_tensor * f = ggml_reshape_2d(ctx0, s_prev, n_embd*hc, s_prev->ne[2]);
++        f = ggml_get_rows(ctx0, f, inp_out_ids);
++        s_prev = ggml_reshape_3d(ctx0, f, n_embd, hc, f->ne[1]);
++    }
++    res_hc = s_prev;
++
+     // the coda runs once, behind the last pass, with its adapter but without pass gates: a coda block
+     // has no pass_delta and no rem_delta leaves, which is what keeps them out of the graph.
+     for (uint32_t j = 0; j < loop.n_coda; ++j) {
+         const int il = (int) (loop.core_end + j);
+         const auto & lb = loop.loop_coda[j];
+ 
++        // ple on: the block lambda keeps the n-gram table out of a repeated pass because
++        // the stream of the pass that first ran the layer already carries it, and a coda block runs
++        // exactly once - this is that first run, which is what the prelude's own call does too. Passing
++        // false here dropped PLE from a coda layer entirely. Inert for every Flash-Next file: PLE sits
++        // at layer 1, inside the prelude, and the fixture asserts it (R10). For the last coda block the
++        // crop still belongs on the block, where the stock graph narrows before the head.
+         res_hc = block(il, s_prev, lb.loras.empty() ? nullptr : &lb.loras, 0, 0,
+-                (int) j == (int) loop.n_coda - 1 && crop_before_nextn(inp_out_ids), /*ple=*/false);
++                (int) j == (int) loop.n_coda - 1 && crop_before_nextn(inp_out_ids));
+         s_prev = res_hc;
+     }
+ 
+diff --git a/tests/test-qwen4exp-loop.cpp b/tests/test-qwen4exp-loop.cpp
+index d5ddf7b3..233cf825 100644
+--- a/tests/test-qwen4exp-loop.cpp
++++ b/tests/test-qwen4exp-loop.cpp
+@@ -103,6 +103,12 @@ static bool make_fixtures() {
+         { "zeroadapter", "zero-adapter",  "" },
+         { "fulladapter", "full-adapter",  "" },
+         { "qprojhalf",   "qproj-half-width", "" },
++        // A trunk whose coda is empty, which is the only shape where the graph's
++        // crop_before_nextn arm is taken (crop_last = crop && n_coda == 0); and a file that claims
++        // FEWER coda blocks than the range behind the core holds.
++        { "nocoda",      "none",         "--n-coda 0" },
++        { "nocoda-live", "full-adapter", "--n-coda 0" },
++        { "shortcoda",   "short-coda",   "" },
+         // LoopCD: one adapter, one weight set, only the LoopCD keys differing (SPEC §8 C1-C3)
+         { "cd_off",        "full-adapter", "--cd-omega 0.0  --cd-ref first" },
+         { "cd_offprev",    "full-adapter", "--cd-omega 0.0  --cd-ref prev" },
+@@ -502,7 +508,7 @@ static void test_r6_loader() {
+         loaded m(model_path("notensor") + ".gguf");
+         CHECK(!m, "R6: the loop tensors must be required");
+     }
+-    for (const char * tag : { "badcount", "badstart", "badcoda", "badrank", "badalpha", "badhc", "overlap" }) {
++    for (const char * tag : { "badcount", "badstart", "badcoda", "shortcoda", "badrank", "badalpha", "badhc", "overlap" }) {
+         loaded m(model_path(tag) + ".gguf");
+         CHECK(!m, "R6: inconsistent metadata (%s) must be refused", tag);
+     }
+@@ -719,14 +725,42 @@ static void test_r7_positions() {
+ //     trunk graph and never the head
+ //  22 the drafter produced no logits
+ 
+-static int mtp_child(const std::string & path, const std::vector<llama_token> & tok, int passes) {
+-    fflush(nullptr);   // the child inherits the buffer; without this the banner prints again on abort
++// A child of this test does not run in a fork of the parent. The parent has loaded models by the time it
++// reaches R8, which starts the ggml thread pool; a fork inherits the locks those threads hold, and the
++// child of such a fork waits on them forever - the drafter child of 0423 stalled in a futex wait 0.07 s
++// into its life and never came back, which is visible here and not in a single-threaded run. So the
++// child is the test binary, started again with QWEN4EXP_LOOP_CHILD naming its role: a process that
++// reaches the engine with no other thread and no inherited lock.
++static std::string self_exe() {
++    char buf[4096];
++    const ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
++    return n > 0 ? std::string(buf, (size_t) n) : std::string();
++}
++
++static int run_role(const std::string & role, const std::vector<std::pair<std::string, std::string> > & env) {
++    std::string cmd = "QWEN4EXP_LOOP_CHILD='" + role + "'";
++    for (size_t i = 0; i < env.size(); i++) {
++        cmd += " " + env[i].first + "='" + env[i].second + "'";
++    }
++    cmd += " '" + self_exe() + "' > /dev/null 2>&1";
++    const int st = std::system(cmd.c_str());
++    if (st == -1) {
++        return -1;
++    }
++    if (WIFSIGNALED(st)) {
++        return 100 + WTERMSIG(st);   // 106 = SIGABRT, what GGML_ABORT ends with
++    }
++    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
++}
++
++static int mtp_role(void) {
++    const std::string path    = getenv("QWEN4EXP_LOOP_MTP_PATH") ? getenv("QWEN4EXP_LOOP_MTP_PATH") : "";
++    const int         passes  = getenv("QWEN4EXP_LOOP_MTP_PASSES") ? atoi(getenv("QWEN4EXP_LOOP_MTP_PASSES")) : 0;
+     const std::string childlog = "/tmp/qwen4exp-loop-mtp-child-" + std::to_string(passes) + ".log";
+     const std::string reserve = std::to_string(max_passes);  // the reserve and not the pass count: a
+                                                               // reserve under loop.count refuses the
+                                                               // file (R4); the count is set on the ctx
+-    const pid_t pid = fork();
+-    if (pid == 0) {
++    {
+         freopen(childlog.c_str(), "w", stderr);
+         llama_log_set(nullptr, nullptr);
+         setenv("LLAMA_QWEN4EXP_LOOP_PASSES", reserve.c_str(), 1);
+@@ -737,8 +771,11 @@ static int mtp_child(const std::string & path, const std::vector<llama_token> &
+         p.load_mtp = true;
+         llama_model * m = llama_model_load_from_file(path.c_str(), p);
+         if (!m) {
+-            _exit(3);
++            return 3;
+         }
++        // the tokens are the trunk's own: the vocab of a loop file is its base's vocab, so this is the
++        // batch the parent held, read from the model the role actually runs
++        const std::vector<llama_token> tok = tokenize(m, "the quick brown fox jumps over the lazy dog");
+         llama_context_params cp = llama_context_default_params();
+         cp.n_ctx           = 256;
+         cp.n_batch         = 64;
+@@ -750,16 +787,16 @@ static int mtp_child(const std::string & path, const std::vector<llama_token> &
+         // the trunk at the asked pass count, with the drafter's tap published
+         llama_context * c_trunk = llama_init_from_model(m, cp);
+         if (!c_trunk || !llama_set_loop_passes(c_trunk, (uint32_t) passes)) {
+-            _exit(6);
++            return 6;
+         }
+         llama_set_embeddings_nextn(c_trunk, true, false);
+         if (llama_decode(c_trunk, llama_batch_get_one(const_cast<llama_token *>(tok.data()),
+                                                       (int32_t) tok.size())) != 0) {
+-            _exit(7);
++            return 7;
+         }
+         const float * h = llama_get_embeddings_nextn(c_trunk);
+         if (!h) {
+-            _exit(8);   // the trunk published no nextn state: the tap is not there
++            return 8;   // the trunk published no nextn state: the tap is not there
+         }
+         // qwen4exp taps the hc-wide stream, so one row is n_embd_out() = hc * n_embd wide
+         const int64_t n_state = llama_model_n_embd_out(m);   // hc-wide: qwen4exp taps the stream before
+@@ -779,7 +816,7 @@ static int mtp_child(const std::string & path, const std::vector<llama_token> &
+             std::vector<float> out;
+             llama_context * c = llama_init_from_model(m, cp);
+             if (!c || !llama_set_loop_passes(c, (uint32_t) passes)) {
+-                _exit(4);
++                _exit(4);   // inside the draft lambda: the exit code is the role's, not a value
+             }
+             llama_batch_ext * b = llama_batch_ext_init(c);
+             bool ok = b != nullptr;
+@@ -814,30 +851,30 @@ static int mtp_child(const std::string & path, const std::vector<llama_token> &
+ 
+         const std::vector<float> d_live = draft(state);
+         if (d_live.empty()) {
+-            _exit(22);
++            return 22;
+         }
+         // the same batch with a state of zeros: an MTP graph mixes that state into the head's input
+         // (eh_proj on [e_norm | h_norm]), so its answer has to move
+         const std::vector<float> d_zero(state.size(), 0.0f);
+         const std::vector<float> d_alt = draft(d_zero);
+         if (d_alt.empty() || bits_equal(d_live, d_alt)) {
+-            _exit(20);
++            return 20;
+         }
+         // and the answer is the head's, not the trunk's: with the same tokens and the same pass count
+         // a trunk graph would repeat what the trunk already said
+         if (bits_equal(d_live, trunk_logits)) {
+-            _exit(21);
++            return 21;
+         }
++
+         llama_free(c_trunk);
+         llama_model_free(m);
+-        _exit(0);
+-    }
+-    int status = 0;
+-    waitpid(pid, &status, 0);
+-    if (WIFSIGNALED(status)) {
+-        return 100 + WTERMSIG(status);   // 106 = SIGABRT, what GGML_ABORT ends with
++        return 0;
+     }
+-    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
++}
++
++static int mtp_child(const std::string & path, int passes) {
++    return run_role("mtp", {{"QWEN4EXP_LOOP_MTP_PATH", path},
++                            {"QWEN4EXP_LOOP_MTP_PASSES", std::to_string(passes)}});
+ }
+ 
+ // the last n lines of a file, for a child's abort text
+@@ -897,7 +934,7 @@ static void test_r8_mtp_head() {
+     // the loop did not reach. Checked on the published state, not on a claim in the builder.
+     std::vector<float> tap1, tap3;
+     for (const int t : { 1, 3 }) {
+-        const int st = mtp_child(model_path("fulladapter") + ".gguf", tok, t);
++        const int st = mtp_child(model_path("fulladapter") + ".gguf", t);
+         CHECK(st == 0, "R8: the drafter at T=%d did not run (child status %d; 106 = it aborted, 111 = it "
+               "crashed, 4 = an MTP context was refused, 20 = it ignored the state it was fed, 21 = it "
+               "answered as the trunk, 22 = no logits) %s", t, st,
+@@ -1587,7 +1624,80 @@ static void test_c3_riccati_damp() {
+     ggml_free(ctx);
+ }
+ 
++// R10: the trunk with NO coda. n_coda == 0 is the one shape where the graph crops the
++// output-token rows at the end of the trunk instead of handing them to a coda, so it is the only
++// shape in which two defects live. The pass loop updates s_prev and never the exit tensor, so with no
++// coda the answer is the prelude's output at every pass count; and the crop is passed to every block
++// of the last pass rather than to the last block, which leaves loop_cd_hidden and the riccati rails
++// mixing a cropped tensor with their uncropped references. Both are invisible while a coda exists.
++//
++// Run as its own process (see the note above mtp_role), because the repeated crop is a shape change
++// inside the graph and the engine's own check kills the process. Codes: 0 = as specified; 30/31 =
++// load/context failed; 32 = T refused; 33 = decode failed; 34 = T=3 answered exactly like T=1; 35 = T=4
++// answered exactly like T=3; 36 = non-finite.
++static int nocoda_role(void) {
++    const std::string path = getenv("QWEN4EXP_LOOP_NOCODA_PATH") ? getenv("QWEN4EXP_LOOP_NOCODA_PATH") : "";
++    freopen("/tmp/qwen4exp-loop-nocoda-child.log", "w", stderr);
++    llama_log_set(nullptr, nullptr);
++    setenv("LLAMA_QWEN4EXP_LOOP_PASSES", "8", 1);
++    loaded m(path, 8);
++    if (!m) { return 30; }
++    ctxed c(m.model);
++    if (!c) { return 31; }
++    const std::vector<llama_token> tok = { 8, 9, 10 };
++    std::vector<std::vector<float> > out(5);
++    for (int t = 1; t <= 4; t++) {
++        if (!llama_set_loop_passes(c.ctx, t)) { return 32; }
++        llama_memory_seq_rm(llama_get_memory(c.ctx), 0, 0, -1);
++        llama_batch b = llama_batch_get_one(const_cast<llama_token *>(tok.data()), (int) tok.size());
++        if (llama_decode(c.ctx, b) != 0) { return 33; }
++        const float * l = llama_get_logits(c.ctx);
++        if (!l) { return 33; }
++        const int nv = llama_vocab_n_tokens(llama_model_get_vocab(m.model));
++        out[t].assign(l, l + nv);
++        if (!all_finite(out[t])) { return 36; }
++    }
++    if (bits_equal(out[1], out[3])) { return 34; }
++    if (bits_equal(out[3], out[4])) { return 35; }
++    return 0;
++}
++
++static void test_r10_no_coda() {
++    printf("R10: a trunk with no coda\n");
++
++    const int code = run_role("nocoda", {{"QWEN4EXP_LOOP_NOCODA_PATH", model_path("nocoda-live") + ".gguf"}});
++    const char * why;
++    switch (code) {
++        case 0:   why = "ok"; break;
++        case 34:  why = "T=3 answered exactly like T=1: with no coda the exit tensor keeps the prelude output"; break;
++        case 35:  why = "T=4 answered exactly like T=3: the pass index does not reach the exit tensor"; break;
++        case 33:  why = "the decode failed: the crop is applied to every block of the last pass, so the trunk feeds a cropped tensor back into itself"; break;
++        case 36:  why = "the answer is not finite"; break;
++        case 32:  why = "a pass count the file allows was refused"; break;
++        case 31:  why = "context creation failed"; break;
++        case 30:  why = "the n_coda == 0 file was refused by the loader"; break;
++        case 106: why = "the child aborted (GGML_ABORT inside the graph); the tail of its log names it"; break;
++        default:  why = code >= 100 ? "killed by a signal: the graph died on its own shapes" : "the child failed"; break;
++    }
++    CHECK(code == 0, "R10: the no-coda trunk at T=1..4: %s (code %d, child log /tmp/qwen4exp-loop-nocoda-child.log)%s", why,
++          code, code == 106 ? tail_file("/tmp/qwen4exp-loop-nocoda-child.log", 4).c_str() : "");
++}
++
+ int main(void) {
++    // the roles a child process runs, before anything of the engine is initialised here: a child must
++    // reach the engine as the only thread of a fresh process (see run_role)
++    if (const char * role = getenv("QWEN4EXP_LOOP_CHILD")) {
++        const std::string r(role);
++        if (r == "mtp") {
++            return mtp_role();
++        }
++        if (r == "nocoda") {
++            return nocoda_role();
++        }
++        fprintf(stderr, "unknown child role\n");
++        return 99;
++    }
++
+     ggml_time_init();
+     llama_log_set(test_log, nullptr);
+ 
+@@ -1604,6 +1714,7 @@ int main(void) {
+     test_r7_positions();
+     test_r8_mtp_head();
+     test_r9_fused_orientation();
++    test_r10_no_coda();
+ 
+     test_c1_cd_inertness();
+     test_c2_guard_rails();
+diff --git a/tools/qwen4-loop-fixture.py b/tools/qwen4-loop-fixture.py
+index 85e1578a..32c33253 100644
+--- a/tools/qwen4-loop-fixture.py
++++ b/tools/qwen4-loop-fixture.py
+@@ -228,6 +228,16 @@ def write_loop(out: Path, args, dense) -> dict:
+     coda_start = core_end
+     n_phys = core_end + args.n_coda          # blocks in the file, without the MTP block
+ 
++    # The invariant this fixture family rests on: the loop graph runs a coda block as the
++    # first and only run of that layer, so its PLE state is the one the stock graph would use. No file
++    # written here has a PLE layer behind the core (the dense fixture's trunk carries none at all, and
++    # the shipped Flash-Next artifact keeps its single PLE layer at layer 1, inside the prelude), which
++    # is why the ple arm of the coda cannot be made red with a fixture: it is inert by presence. If a
++    # future trunk ever moves PLE behind the core, this assert is the place that has to say so and the
++    # T=1/T>1 comparison becomes a real test.
++    _ple = [il for il in dense.CFG.get("ple_layer_ids", []) if coda_start <= il < n_phys]
++    assert not _ple, f"the fixture would put PLE in the coda range: {(_ple)}"
++
+     w = gguf.GGUFWriter(out, "qwen4exp_loop")
+     # block_count counts the MTP block as the dense fixture does; n_layer() is the trunk alone. With
+     # --no-mtp the file is n_phys blocks and nothing else, as the shipped Flash-Next GGUF is.
+@@ -320,6 +330,12 @@ def write_loop(out: Path, args, dense) -> dict:
+                 v = v + args.n_base if k == "loop.start" else v
+             if args.mutate == "bad-coda" and k == "loop.coda_lora_layers":
+                 v = args.n_coda + args.n_core
++            if args.mutate == "short-coda" and k == "loop.coda_lora_layers":
++                # A coda SMALLER than the file's post-core range. The engine's indexing
++                # question is what il the j-th coda block is, and today the loader accepts this file
++                # while the graph runs blocks [core_end, core_end + n_coda) - which is not the last
++                # n_coda blocks of the file whenever the coda is short.
++                v = args.n_coda - 1
+             if args.mutate == "bad-rank" and k == "loop.lora_rank":
+                 v = 0
+             if args.mutate == "bad-entry-rank" and k == "loop.entry_rank":
+@@ -450,7 +466,7 @@ def main() -> int:
+                          "Flash-Next GGUF: n_phys blocks, no nextn_predict_layers key")
+     ap.add_argument("--mutate", default="none",
+                     choices=["none", "skip-loop-keys", "skip-loop-tensors", "bad-count", "bad-start",
+-                             "bad-coda", "bad-rank", "bad-alpha", "bad-hc-count", "bad-gates",
++                             "bad-coda", "short-coda", "bad-rank", "bad-alpha", "bad-hc-count", "bad-gates",
+                              "bad-entry", "overlap-mtp", "dflash", "cd-prev", "bad-cd", "bad-cd-ref",
+                              "legacy-ranks", "no-ranks", "bad-entry-rank", "bad-mixer-rank",
+                              "zero-adapter", "full-adapter", "qproj-half-width"])
+
+Co-Authored-By: meseeks (private DeepSeek-V4.1-Flash quant) <noreply@example.invalid>

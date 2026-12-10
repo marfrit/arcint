@@ -4,6 +4,7 @@
 #include "core/markers.h"
 #include "util/text.h"
 
+#include <cctype>
 #include <iterator>
 #include <vector>
 
@@ -18,7 +19,8 @@ constexpr ThinkTags kTags[] = {{markers::kThinkOpen, markers::kThinkClose},
                                {markers::kThinkOpenAngle, markers::kThinkCloseAngle},
                                {markers::kThinkOpenSquare, markers::kThinkCloseSquare},
                                {markers::kGemmaThoughtOpen, markers::kGemmaThoughtClose},
-                               {markers::kInkThinkOpen, markers::kInkEndMessage}};
+                               {markers::kInkThinkOpen, markers::kInkEndMessage},
+                               {markers::kHarmonyAnalysisOpen, markers::kHarmonyEnd}};
 
 // The slice of kTags a dialect honours: the Qwen pair alone, the Qwen pair and
 // the Mistral pairs, or Gemma 4's channel alone (a Gemma model's answer that
@@ -32,6 +34,9 @@ TagRange tag_range(ChatDialect d) {
         case ChatDialect::Extended: return {0, 3};
         case ChatDialect::Gemma4: return {3, 1};
         case ChatDialect::Inkling: return {4, 1};
+        // Harmony's own slice: only its analysis pair. An answer that merely carries Qwen
+        // text stays content, as for Gemma 4 and Inkling.
+        case ChatDialect::Harmony: return {5, 1};
         // Neutral: the Qwen pair's ids decide a block where the vocabulary holds them as one
         // token each; the text rule is absent (a "runs" model's tags are not guessed at).
         case ChatDialect::Neutral: return {0, 0};
@@ -135,12 +140,14 @@ const std::vector<std::pair<std::string, std::string>>& think_tag_pairs(ChatDial
     static const std::vector<std::pair<std::string, std::string>> qwen  = build_pairs(ChatDialect::Qwen);
     static const std::vector<std::pair<std::string, std::string>> gemma = build_pairs(ChatDialect::Gemma4);
     static const std::vector<std::pair<std::string, std::string>> inkling = build_pairs(ChatDialect::Inkling);
+    static const std::vector<std::pair<std::string, std::string>> harmony = build_pairs(ChatDialect::Harmony);
     // Neutral keeps the Qwen pair for the id table, while its text range is empty.
     static const std::vector<std::pair<std::string, std::string>> neutral = build_pairs(ChatDialect::Qwen);
     switch (dialect.kind) {
         case ChatDialect::Extended: return all;
         case ChatDialect::Gemma4: return gemma;
         case ChatDialect::Inkling: return inkling;
+        case ChatDialect::Harmony: return harmony;
         case ChatDialect::Neutral: return neutral;
         default: return qwen;
     }
@@ -154,7 +161,7 @@ ReasoningSplit split_reasoning(std::string_view raw, ThinkStart start, ChatDiale
         out.content = std::string(raw);
         return out;
     }
-    if (dialect.inkling()) {
+    if (dialect.inkling() || dialect.harmony()) {
         // The framed-block form: one streamer pass over the whole text, so the
         // streaming and non-streaming paths cannot disagree. A reply that never
         // opened a thinking block has content only, and no block is closed.
@@ -242,6 +249,9 @@ ReasoningStreamer::ReasoningStreamer(ThinkStart start, ChatDialect dialect,
     // vocabulary spells it as one token; -1 keeps the text fallback.
     if (in_reasoning_ && !ids_.empty() && ids_.front().second >= 0) close_id_ = ids_.front().second;
     if (dialect_.inkling() && !ids_.empty() && ids_.front().second >= 0) close_id_ = ids_.front().second;
+    // Harmony shares one closer across all its channel blocks, so the stream uses it for every
+    // block it opens, not only a template-opened one (there is none: the model opens analysis).
+    if (dialect_.harmony() && !ids_.empty() && ids_.front().second >= 0) close_id_ = ids_.front().second;
 }
 
 // The answer's lead after the block closed: layout and a repeated closer are
@@ -268,6 +278,7 @@ TokenField ReasoningStreamer::field_for(int token_id) const {
 
 ReasoningStreamer::Step ReasoningStreamer::push(std::string_view piece, int token_id) {
     if (dialect_.inkling()) return ink_push(piece, token_id);
+    if (dialect_.harmony()) return hm_push(piece, token_id);
     Step step;
     if (undecided_) {
         // The model opened the block itself, as one special token: that id
@@ -575,8 +586,199 @@ ReasoningStreamer::Step ReasoningStreamer::ink_flush() {
     return step;
 }
 
+// A Harmony header may still be arriving: the buffer is (part of) a framing marker or
+// (part of) a channel name, and nothing in it rules a header out. The name may carry a
+// recipient and a reply type before the content marker, so the rest of a begun header is
+// checked against the characters a header is made of.
+bool hm_may_open(const std::string& buf) {
+    std::string_view b(buf);
+    for (const std::string_view m : {markers::kHarmonyStart, markers::kHarmonyChannel,
+                                     markers::kHarmonyMessage, markers::kHarmonyConstrain})
+        if (ink_prefix(b, m) || ink_starts(b, m)) return true;   // framing begun or on its way
+    std::string_view rest;
+    bool             named = false;
+    for (const std::string_view n
+         : {markers::kHarmonyChannelAnalysis, markers::kHarmonyChannelFinal,
+            markers::kHarmonyChannelCommentary}) {
+        if (ink_prefix(b, n)) return true;   // the name itself is still arriving
+        if (ink_starts(b, n)) { rest = b.substr(n.size()), named = true; break; }
+    }
+    if (!named) return false;
+    if (rest.size() > 128) return false;   // a recipient longer than any real function name
+    for (const char c : rest)
+        if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '.' || c == '-'
+              || c == ':' || c == '=' || c == ' ' || c == '\t' || c == '<' || c == '>'))
+            return false;   // ordinary text follows the name: it was not a header
+    return true;
+}
+
+ReasoningStreamer::Step ReasoningStreamer::hm_push(std::string_view piece, int token_id) {
+    Step step;
+    // A block with a known closer id: only that special token ends it, so a
+    // closer spelled from ordinary tokens stays inside it, as everywhere else.
+    // A reasoning or content block drops the closer (it is framing); a call
+    // block keeps it, whole, for the tool-call parser.
+    if (close_id_ >= 0 && token_id == close_id_) {
+        // A closer outside a block is framing between blocks (the template's own, or the
+        // one that ends a turn with no block): it is neither reasoning nor answer.
+        if (hm_stage_ == HmStage::Header) { hm_buf_.clear(); return step; }
+        if (hm_stage_ == HmStage::Plain) { hm_buf_.clear(); closed_ = true; return step; }
+        if (hm_stage_ == HmStage::BodyReasoning) {
+            hm_buf_.clear();
+            in_reasoning_ = false;
+            closed_       = true;
+            hm_stage_     = HmStage::Header;
+            return step;
+        }
+        if (hm_stage_ == HmStage::BodyContent) {
+            hm_buf_.clear();
+            hm_stage_ = HmStage::Header;
+            return step;
+        }
+        if (hm_stage_ == HmStage::BodyCall) {
+            hm_buf_.clear();
+            step.content = std::string(markers::kHarmonyEnd);   // the parser needs the closer
+            hm_stage_    = HmStage::Header;
+            return step;
+        }
+    }
+    hm_buf_.append(piece);
+    for (;;) {
+        switch (hm_stage_) {
+            case HmStage::Header: {
+                // [layout][start][role][ to=..<channel>]<channel><name>[ to=..]
+                // [<constrain><type>]<message> — the content marker ends the header.
+                ink_drop_lead(hm_buf_);   // the line breaks between blocks are layout
+                if (hm_buf_.empty()) return step;
+                const size_t ms = hm_buf_.find(markers::kHarmonyMessage);
+                if (ms == std::string::npos) {
+                    // No content marker yet. Hold only while a header may still be arriving
+                    // (a marker begun or incomplete, or a channel name not yet spelled out);
+                    // anything else is an answer with no framing at all, which stays content.
+                    if (hm_may_open(hm_buf_)) return step;
+                    hm_stage_ = HmStage::Plain;
+                    continue;
+                }
+                const size_t ch      = hm_buf_.rfind(markers::kHarmonyChannel, ms);
+                const size_t hdr_end = ms + markers::kHarmonyMessage.size();
+                const size_t name_at
+                    = (ch != std::string::npos && ch + markers::kHarmonyChannel.size() <= ms)
+                          ? ch + markers::kHarmonyChannel.size()
+                          : 0;
+                const std::string      header(hm_buf_, 0, hdr_end);
+                const std::string_view seg = std::string_view(header).substr(name_at, ms - name_at);
+                hm_buf_.erase(0, hdr_end);
+                undecided_ = false;
+                // A recipient on the channel: ` to=functions.` makes it a call — in either
+                // order upstream accepts (the recipient before or after the channel marker) —
+                // and any other ` to=` is a recipient block, never a reasoning block.
+                const bool is_call = header.find(markers::kHarmonyFunctions) != std::string::npos;
+                const bool has_to  = header.find("to=") != std::string::npos;
+                const bool analysis
+                    = seg.size() >= markers::kHarmonyChannelAnalysis.size()
+                      && seg.substr(0, markers::kHarmonyChannelAnalysis.size())
+                             == markers::kHarmonyChannelAnalysis;
+                if (is_call) {
+                    // A call rides the channel: the header goes out with the block and the
+                    // body keeps its closer, so the tool-call parser sees the block as the model wrote it.
+                    step.content += header;
+                    hm_stage_     = HmStage::BodyCall;
+                    continue;
+                }
+                if (!has_to && analysis) {
+                    in_reasoning_ = true;
+                    hm_stage_     = HmStage::BodyReasoning;
+                    continue;
+                }
+                // the `final` channel, a recipient-less commentary preamble, or anything
+                // else with or without a recipient: content, framing stripped.
+                in_reasoning_ = false;
+                hm_stage_     = HmStage::BodyContent;
+                continue;
+            }
+            case HmStage::BodyReasoning: {
+                if (close_id_ >= 0) {   // the closer is a special token; text is not scanned
+                    step.reasoning += hm_buf_;
+                    hm_buf_.clear();
+                    return step;
+                }
+                const size_t at = hm_buf_.find(markers::kHarmonyEnd);
+                if (at != std::string::npos) {
+                    step.reasoning += hm_buf_.substr(0, at);
+                    hm_buf_.erase(0, at + markers::kHarmonyEnd.size());
+                    in_reasoning_ = false;
+                    closed_       = true;
+                    hm_stage_     = HmStage::Header;
+                    continue;
+                }
+                const size_t safe = hm_buf_.size() - text::partial_stop_suffix(hm_buf_, markers::kHarmonyEnd);
+                step.reasoning   += hm_buf_.substr(0, safe);
+                hm_buf_.erase(0, safe);
+                return step;
+            }
+            case HmStage::BodyContent: {
+                if (close_id_ >= 0) {
+                    step.content += hm_buf_;
+                    hm_buf_.clear();
+                    return step;
+                }
+                const size_t at = hm_buf_.find(markers::kHarmonyEnd);
+                if (at != std::string::npos) {
+                    step.content += hm_buf_.substr(0, at);
+                    hm_buf_.erase(0, at + markers::kHarmonyEnd.size());
+                    hm_stage_ = HmStage::Header;
+                    continue;
+                }
+                const size_t safe = hm_buf_.size() - text::partial_stop_suffix(hm_buf_, markers::kHarmonyEnd);
+                step.content   += hm_buf_.substr(0, safe);
+                hm_buf_.erase(0, safe);
+                return step;
+            }
+            case HmStage::BodyCall: {
+                if (close_id_ >= 0) {   // the closer is taken at the top; text is not scanned
+                    step.content += hm_buf_;
+                    hm_buf_.clear();
+                    return step;
+                }
+                const size_t at = hm_buf_.find(markers::kHarmonyEnd);
+                if (at != std::string::npos) {
+                    step.content += hm_buf_.substr(0, at + markers::kHarmonyEnd.size());   // keep the closer
+                    hm_buf_.erase(0, at + markers::kHarmonyEnd.size());
+                    hm_stage_ = HmStage::Header;
+                    continue;
+                }
+                const size_t safe = hm_buf_.size() - text::partial_stop_suffix(hm_buf_, markers::kHarmonyEnd);
+                step.content   += hm_buf_.substr(0, safe);
+                hm_buf_.erase(0, safe);
+                return step;
+            }
+            case HmStage::Plain: {
+                step.content += hm_buf_;
+                hm_buf_.clear();
+                return step;
+            }
+        }
+    }
+}
+
+ReasoningStreamer::Step ReasoningStreamer::hm_flush() {
+    Step step;
+    switch (hm_stage_) {
+        case HmStage::BodyReasoning: step.reasoning = hm_buf_; break;   // never closed: it stays reasoning
+        case HmStage::Header:
+            // A turn cut mid-header: a call that lost its content marker stays whole
+            // for the parser; framing that never became a block is dropped.
+            if (hm_buf_.find(markers::kHarmonyFunctions) != std::string::npos) step.content = hm_buf_;
+            break;
+        default: step.content = hm_buf_; break;   // BodyContent / BodyCall / Plain
+    }
+    hm_buf_.clear();
+    return step;
+}
+
 ReasoningStreamer::Step ReasoningStreamer::flush() {
     if (dialect_.inkling()) return ink_flush();
+    if (dialect_.harmony()) return hm_flush();
     Step step;
     if (buffer_.empty()) return step;
     if (in_reasoning_) step.reasoning = buffer_;   // never closed: it stays reasoning

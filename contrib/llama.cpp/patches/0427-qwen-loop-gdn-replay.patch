@@ -1,0 +1,75 @@
+0427: the looped qwen arches join the GDN replay list
+
+Rollback by replay (LLAMA_GDN_REPLAY=1) is decided in the recurrent memory's
+constructor, before its tensors exist, and the decision names three arches:
+qwen35, qwen35moe, qwen4exp. A file whose arch is qwen35_loop or qwen4exp_loop
+fails that test and silently keeps the snapshot planes, so the looped lane
+evicts and restores a sequence's state by another mechanism than the base lane
+it was measured against -- and the only note the engine makes is that replay is
+"off (snapshot planes)", without naming the arch as the reason.
+
+Evidence class `code`, from the shipped series, for why admission changes which
+files reach replay and not what replay restores:
+
+- A loop pass is not a separate cache. The loader makes a pass a slot and a slot a
+  layer index: n_slot = n_phys + (n_passes - 1) * n_core, every slot carrying the row of
+  the trunk layer it repeats (set_row(il, get_row(layer_phys(il)))), and hparams carrying
+  n_slot rows because "the cache rows a pass writes are addressed by their slot index"
+  (src/models/qwen35-loop.cpp; the same n_slot formula is in src/models/qwen4exp-loop.cpp
+  and in tools/qwen35-loop-fixture.py). The state of a pass is therefore the state of a
+  layer index, which is exactly the unit replay reserves and restores.
+- The replay arm of the recurrent memory allocates state per layer index (n_rows =
+  mem_size * (1 + n_rs_seq), and under replay n_rows_s = mem_size * 2: one base row plus
+  the record banks), and the forward reads it through the memory's own row addressing --
+  rpl_row(i) = cells[i + head].src0, bank (size + cell) * n_embd_s() -- not a fixed row
+  number. So the loop's extra slots bring extra per-index rows under the same rule, and
+  what a rollback restores is still a contiguous segment of used rows.
+- The looped model adds no state graph of its own: its builder delegates every recurrent
+  layer to the base arch's builder, so an admitted looped file runs the base replay forward
+  per layer, including the layer whose row a pass writes. The optional plane-0 state rows
+  (LLAMA_GDN_STATE_ROWS) are off in the replay arm by the base builders' own check.
+- The file's geometry comes from its loop keys, so a file with no trunk answers exactly as
+  qwen35 does.
+
+The other gates of the decision are untouched: one sequence, one memory cell per sequence
+(recurrent_rs_size = max(1, n_seq_max), which the loop's slots do not widen), offload on,
+F32 state, ssm_d_state 128, both record banks inside one row, and every recurrent layer on
+the OpenCL backend. A looped file that fails any of them still keeps the snapshot planes.
+
+What this patch cannot show without a card: a rollback between two passes of one forward.
+The record controls are answered per ubatch row (s_rpl_ctrl, one entry per sequence) and
+rpl is only ever true on an OpenCL backend, so no device-free run can enter replay. The
+device-free tests here pin the gate (both arches answer on, a foreign arch and an unlisted
+looped arch stay off), the row reserve of a looped fixture (base row plus record banks per
+layer index), and that the looped graph delegates its recurrent layers to the replay forward.
+
+---
+
+
+diff --git a/src/llama-memory-recurrent.cpp b/src/llama-memory-recurrent.cpp
+index 1533b5e0..8bfbbf8f 100644
+--- a/src/llama-memory-recurrent.cpp
++++ b/src/llama-memory-recurrent.cpp
+@@ -78,15 +78,17 @@ llama_memory_recurrent::llama_memory_recurrent(
+ 
+     // GDN rollback by replay (LLAMA_GDN_REPLAY=1, default off; 0 keeps the
+     // snapshot planes of patch 0050). Applies to a single sequence of a qwen35
+-    // model whose recurrent layers all run on the OpenCL backend; anything else
+-    // silently keeps the snapshot path. Decided before the tensors are created:
++    // model - base or looped - whose recurrent layers all run on the OpenCL
++    // backend; anything else silently keeps the snapshot path. Decided before
++    // the tensors are created:
+     // in replay mode S gets only planes 0 (base) and 1 (record banks), so the
+     // snapshot planes 2..n_rs_seq are not allocated. The conv state r keeps
+     // all its planes in both.
+     {
+         const char * env = getenv("LLAMA_GDN_REPLAY");
+         const bool qwen35 = model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE ||
+-                            model.arch == LLM_ARCH_QWEN4EXP;
++                            model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_QWEN35_LOOP ||
++                            model.arch == LLM_ARCH_QWEN4EXP_LOOP;
+         bool on = env != nullptr && atoi(env) != 0 && n_rs_seq > 0 && n_seq_max == 1 && mem_size == 1 &&
+                   offload && qwen35 && type_s == GGML_TYPE_F32;
+         const uint32_t S = hparams.ssm_d_state;
+
+Co-Authored-By: meseeks (private DeepSeek-V4.1-Flash quant) <noreply@example.invalid>

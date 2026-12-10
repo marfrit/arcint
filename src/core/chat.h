@@ -88,6 +88,9 @@ struct ChatRequest {
     // sent none). template_context hands it to a template that reads the
     // `reasoning_effort` variable, rewritten only where the template cannot take it.
     std::string reasoning_effort;
+    // The client sent the top-level reasoning_effort as a number (it sits in
+    // chat_template_kwargs.reasoning_effort): a refusal names the field it sent.
+    bool reasoning_effort_typed_number = false;
     // The raw chat_template_kwargs object, passed through to the template (the
     // llama-server dialect: the keys are template-specific and a client may
     // send ones a given template ignores). `enable_thinking` and
@@ -213,6 +216,11 @@ bool reserved_template_context_key(std::string_view key);
 // function from its template text, so a unit whose admission table does not
 // know the model yet still speaks its chat form.
 bool is_inkling_template(std::string_view template_src);
+// GPT-OSS's Harmony framing: the templates that write the turn header marker,
+// the channel marker and an analysis or final channel name. Same shape and same
+// purpose as the Inkling probe: the template text decides the dialect for a unit
+// the admission table does not name, and the served template wins over the table.
+bool is_harmony_template(std::string_view template_src);
 ChatDialect dialect_from_template(std::string_view template_src, ChatDialect fallback);
 
 // The `extra_context` a request produces: the typed switches
@@ -229,6 +237,9 @@ ChatDialect dialect_from_template(std::string_view template_src, ChatDialect fal
 // chat_template_kwargs sets the key itself; a null kwarg reads as absent and
 // does not suppress the level. Without a source (the parse-time reserved-key
 // check) no level is mapped. none/off and unknown levels pass no level.
+// A template with a closed set (template_reasoning_effort_set, Qwen4's) gets the
+// set's nearest level instead, for the kwarg too (map_reasoning_effort_to_set), no
+// level beside enable_thinking=false, and off with enable_thinking=false.
 // Enforced by test_chat.cpp's and test_chat_render.cpp's reasoning_effort_* cases.
 nlohmann::json template_context(const ChatRequest& req, std::string& error,
                                 std::string_view template_src = {});
@@ -305,6 +316,34 @@ bool promote_reasoning_to_content(const nlohmann::json& chat_template_kwargs,
 // reasoning_effort variable: the ones it quotes as a token, and only when it
 // reads the variable at all (empty otherwise). /props publishes them.
 std::vector<std::string> template_reasoning_effort_levels(std::string_view template_src);
+
+// The closed set a chat template guards its reasoning_effort variable with: the
+// quoted names of `reasoning_effort not in (...)`, in the template's order, when the
+// guard is written on the client's variable itself and its branch raises (Qwen4's:
+// xhigh, high, low, off; a guard that only sets a default closes nothing). Empty for a template without such a guard, for one
+// that guards a value it resolved first (Qwen3.8's resolved_reasoning_effort, after
+// its own high -> xhigh step) and for Inkling's (its own map, check_strict_...).
+std::vector<std::string> template_reasoning_effort_set(std::string_view template_src);
+
+// The member of a closed `set` a client's reasoning_effort goes to (case folded): the
+// level itself when the set has it; else none|off|false|0|disabled -> off; else the nearest member
+// on the ladder minimal < low < medium < high < xhigh < max|ultra, a tie going up
+// (for Qwen4's set: minimal -> low, medium -> high, max|ultra -> xhigh). Empty when the
+// word is on neither list or the set has no level for it: the caller answers 400.
+std::string map_reasoning_effort_to_set(std::string_view level, const std::vector<std::string>& set);
+
+// none|off|false|0|disabled, in any case: the words a client means "no reasoning" by.
+bool reasoning_effort_off_alias(std::string_view level);
+
+// An off word against a set without off: neither mapped nor refused, it reaches the
+// template as it did before the closed-set mapping (the typed none/off as no level).
+bool reasoning_effort_passes_unchanged(std::string_view level, const std::vector<std::string>& set);
+
+// The client's own chat_template_kwargs.enable_thinking is true (not one arcint derived).
+bool client_enable_thinking_true(const ChatRequest& req);
+
+// "xhigh, high, low, off": the set as a refusal or a log line names it.
+std::string reasoning_effort_set_text(const std::vector<std::string>& set);
 
 // For a template with its own effort map (Inkling's raises on a name it does not
 // know, and ignores enable_thinking): the request's reasoning_effort, typed or as

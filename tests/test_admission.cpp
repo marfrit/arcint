@@ -3,6 +3,8 @@
 #include "core/toolcall.h"
 #include "harness.h"
 
+#include <fstream>
+#include <sstream>
 #include <string>
 
 using namespace lgc;
@@ -69,6 +71,14 @@ TEST(admission_the_measured_only_promises_are_runs) {
     CHECK(std::string(admission_tier_name(AdmissionTier::Runs)) == "runs");
 }
 
+TEST(admission_gpt_oss_keeps_identity_at_runs) {
+    // D3: the architecture alone names it (no measured size row), and the tier is not
+    // upgraded: token mode and --tool-grammar stay off.
+    const Admission d = a("gpt-oss", ModelGeometry{});
+    CHECK(d.model == AdmittedModel::GptOss);
+    CHECK(d.tier == AdmissionTier::Runs);
+}
+
 TEST(admission_every_unmeasured_qwen_size_is_runs_but_keeps_its_identity) {
     ModelGeometry g = qwen35_agent();
     g.n_layer = 32;
@@ -117,6 +127,87 @@ TEST(admission_a_near_miss_keeps_the_family_and_is_runs_not_refused) {
     CHECK(a("inkling2", inkling2_mini()).tier == AdmissionTier::Runs);   // the loop-less arch
 }
 
+// The looped edition of the 27B dense agent (`qwen35_loop`, the loop series 0414-0422): the same
+// family, the same widths, the same chat dialect, and the same tier as the plain file when the
+// geometry matches (operator 06.12.2026: admit it under the same tier). Before this, the arch string
+// was not in the table at all, so a looped file took AdmittedModel::None and the NEUTRAL dialect:
+// the model family's tool calls parsed as plain text on a served looped file.
+//
+// The layer count of a looped file is its CACHE-SLOT space, not the blocks the weights have: the
+// shipped 27B is 64 physical blocks (24 prelude + 16 core + 24 coda, core_start 24 core_end 40) and
+// reserves 8 passes of 16 core rows, so llama_model_n_layer answers 64 + 7 x 16 = 176 (`code`:
+// 0415's n_slot = n_phys + (reserved - 1) * n_core and n_layer_all = n_slot + n_nextn, against
+// SPEC-looped-27b.md's layer map). The identity of a model cannot depend on a memory knob - a
+// reserve lowered to save VRAM would move a served file out of its tier and its dialect - so the
+// backend hands admission the PHYSICAL count, the same choice dory and inkling2_loop already make
+// (contrib/llama.cpp 0108), and 64 here means blocks, not rows.
+TEST(admission_the_looped_27b_is_the_27b_agent) {
+    const ModelGeometry looped = qwen35_agent();   // 64 physical blocks, the shipped file
+    CHECK(a("qwen35_loop", looped).model == AdmittedModel::Qwen35);
+    CHECK(a("qwen35_loop", looped).tier == AdmissionTier::Optimized);
+    // and the same promise the plain file has: same identity, same dialect
+    CHECK(a("qwen35", looped).tier == a("qwen35_loop", looped).tier);
+    CHECK(dialect_of(a("qwen35_loop", looped).model) == ChatDialect::Qwen);
+    CHECK(!dialect_of(a("qwen35_loop", looped).model).neutral());
+}
+
+TEST(admission_a_looped_file_is_not_matched_on_its_slot_space) {
+    // the executed counts of the shipped file's reserve (SPEC: max_passes 8, core 16). A geometry
+    // built on the slot space is not this artifact's block count, and admitting it would make the
+    // tier depend on LLAMA_QWEN35_LOOP_PASSES: 176 rows at the default reserve, 112 at 4 passes.
+    for (int rows : {176, 112, 80, 352}) {
+        ModelGeometry g = qwen35_agent();
+        g.n_layer       = rows;
+        CHECK(a("qwen35_loop", g).model == AdmittedModel::Qwen35);   // the family is still named
+        CHECK(a("qwen35_loop", g).tier == AdmissionTier::Runs);      // but this is not its blocks
+    }
+}
+
+// The accessor is the fix: a call site that reads the plain count silently serves the shipped file
+// as an unknown size, so the branch has to name the looped arch next to dory and inkling2_loop.
+TEST(the_backend_admits_a_looped_file_on_physical_blocks) {
+    std::ifstream in(std::string(ARCINT_SOURCE_DIR) + "/src/exec/backend_llama.cpp");
+    CHECK(in.good());
+    std::stringstream ss;
+    ss << in.rdbuf();
+    std::string nows;
+    for (char c : ss.str())
+        if (c != ' ' && c != '\t' && c != '\n' && c != '\r') nows += c;
+    CHECK(nows.find("(a==\"dory\"||a==\"inkling2_loop\"||a==\"qwen35_loop\")?llama_model_n_layer_physical(model_)") !=
+          std::string::npos);
+}
+
+TEST(admission_a_looped_file_of_another_size_keeps_no_promise) {
+    for (int field = 0; field < 5; ++field) {
+        ModelGeometry g = qwen35_agent();
+        switch (field) {
+            case 0: g.n_embd = 2560; break;      // a looped Flash-Next-sized file
+            case 1: g.n_head = 16; break;
+            case 2: g.n_head_kv = 2; break;
+            case 3: g.head_dim = 128; break;
+            default: g.n_vocab = 152064; break;
+        }
+        const Admission d = a("qwen35_loop", g);
+        CHECK(d.model == AdmittedModel::Qwen35);   // the family is named by the arch
+        CHECK(d.tier == AdmissionTier::Runs);       // but it is not the measured size
+    }
+    // blocks the weights do not have are not the measured size, whichever count they came from
+    ModelGeometry wide = qwen35_agent();
+    wide.n_layer = 92;
+    CHECK(a("qwen35_loop", wide).tier == AdmissionTier::Runs);
+    // a looped file with no rows named is not a geometry match either
+    ModelGeometry blank = qwen35_agent();
+    blank.n_layer = 0;
+    CHECK(a("qwen35_loop", blank).tier == AdmissionTier::Runs);
+}
+
+TEST(admission_the_looped_editions_of_other_families_are_not_touched_here) {
+    // the looped Flash-Next file is the sibling package's arch (its loader is 0409-0413, its
+    // admission is not this item): it stays without an identity until that package says otherwise
+    CHECK(a("qwen4exp_loop", qwen4exp_flash()).model == AdmittedModel::None);
+    CHECK(a("qwen4exp_loop", qwen4exp_flash()).tier == AdmissionTier::Runs);
+}
+
 TEST(admission_any_unknown_architecture_is_runs) {
     const ModelGeometry none{};
     for (const char* arch : {"mamba", "qwen3", "gemma3", "granitehybrid", "granitemoe", "whisper"}) {
@@ -139,6 +230,8 @@ TEST(admission_dialects_and_the_runs_neutral_default) {
     CHECK(dialect_of(AdmittedModel::Qwen2Vl) == ChatDialect::Qwen);
     CHECK(dialect_of(AdmittedModel::Llama2_7B) == ChatDialect::Qwen);
     CHECK(dialect_of(AdmittedModel::Qwen3Tts) == ChatDialect::Qwen);
+    CHECK(dialect_of(AdmittedModel::GptOss) == ChatDialect::Harmony);   // its template agrees; the table also names it
+    CHECK(dialect_of(AdmittedModel::GptOss).harmony());
     CHECK(dialect_of(AdmittedModel::None) == ChatDialect::Neutral);
     CHECK(dialect_of(AdmittedModel::None).neutral());
 }
@@ -153,9 +246,22 @@ TEST(runs_the_neutral_dialect_becomes_qwen_only_from_the_template) {
 }
 
 TEST(runs_builds_no_renderer_material_and_no_token_mode) {
-    CHECK(!runs_builds_renderer(AdmissionTier::Runs));
-    CHECK(runs_builds_renderer(AdmissionTier::Verified));    // red: a "runs" build would advertise Qwen parser rows
-    CHECK(runs_builds_renderer(AdmissionTier::Optimized));
+    // The tier's answer, for a dialect the template does not name: no material, no token mode.
+    CHECK(!runs_builds_renderer(AdmissionTier::Runs, ChatDialect(ChatDialect::Neutral)));
+    CHECK(runs_builds_renderer(AdmissionTier::Verified, ChatDialect(ChatDialect::Neutral)));    // red: a "runs" build would advertise Qwen parser rows
+    CHECK(runs_builds_renderer(AdmissionTier::Optimized, ChatDialect(ChatDialect::Neutral)));
+    // The exception is the DIALECT's, not the model name's: a runs unit that speaks Harmony
+    // builds the material of the framing its template carries. One line, core/admission.cpp.
+    CHECK(runs_builds_renderer(AdmissionTier::Runs, ChatDialect(ChatDialect::Harmony)));        // red before the exception
+    // Every other dialect keeps the tier's answer (a Qwen runs unit builds nothing today, and
+    // Extended/Gemma4/Inkling are refused their parser rows by the branch after this one).
+    CHECK(!runs_builds_renderer(AdmissionTier::Runs, ChatDialect(ChatDialect::Qwen)));
+    CHECK(!runs_builds_renderer(AdmissionTier::Runs, ChatDialect(ChatDialect::Extended)));
+    CHECK(!runs_builds_renderer(AdmissionTier::Runs, ChatDialect(ChatDialect::Gemma4)));
+    CHECK(!runs_builds_renderer(AdmissionTier::Runs, ChatDialect(ChatDialect::Inkling)));
+    // Above the tier the dialect does not decide anything: every dialect builds.
+    CHECK(runs_builds_renderer(AdmissionTier::Verified, ChatDialect(ChatDialect::Harmony)));
+    CHECK(runs_builds_renderer(AdmissionTier::Optimized, ChatDialect(ChatDialect::Neutral)));
 }
 
 TEST(runs_parses_no_tool_calls_and_refuses_the_grammar) {
@@ -176,13 +282,19 @@ TEST(runs_a_chat_route_without_a_template_names_completions) {
 }
 
 TEST(runs_the_start_warning_counts_the_downgrades_and_splits) {
-    const std::string w = runs_start_warning(AdmissionTier::Runs, 3, 17, 4, 2);
+    const std::string w = runs_start_warning(AdmissionTier::Runs, 3, 17, 4, 2, ChatDialect(ChatDialect::Neutral));
     CHECK(w.find("3 downgrade key") != std::string::npos);
     CHECK(w.find("17 placement") != std::string::npos);
     CHECK(w.find("4 prompt / 2 token") != std::string::npos);
     CHECK(w.find("token mode off") != std::string::npos);
     CHECK(w.find("--tool-grammar refused") != std::string::npos);
-    CHECK(runs_start_warning(AdmissionTier::Verified, 0, 0, 0, 0).empty());   // red: a promise tier warns nothing
+    // The served line's bytes are the contract: the neutral unit's warning is what it was
+    // before the dialect entered the decision, unchanged.
+    CHECK(w == "admission: tier runs (no promise): 3 downgrade key(s), 17 placement(s) on the CPU-side path, "
+               "graph splits 4 prompt / 2 token; renderer material and token mode off; the known dialect is kept "
+               "for a table-named model and the neutral one otherwise, which parses no tool calls unless the "
+               "template carries the Qwen form; --tool-grammar refused; a chat route without a template answers 400");
+    CHECK(runs_start_warning(AdmissionTier::Verified, 0, 0, 0, 0, ChatDialect(ChatDialect::Neutral)).empty());   // red: a promise tier warns nothing
 }
 
 TEST(checkpoints_the_flag_is_refused_where_nothing_can_be_snapshotted) {

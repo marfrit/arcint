@@ -16,6 +16,7 @@
 #include "core/spill_guard.h"
 #include "core/dory.h"
 #include "core/prefix_reuse.h"
+#include "core/qwen35_loop.h"
 #include "core/swa_window.h"
 #include "exec/kv_prefix.h"
 #include "core/markers.h"
@@ -513,20 +514,22 @@ public:
         // (exec/opencl_card_select.h), and GGML_OPENCL_DEVICES names exactly
         // those devices for ggml's OpenCL backend (0023), one card or two
         const std::vector<ClDeviceDesc> visible = opencl_enumerate();
-        const ClPick picked = pick_cards(visible, wanted);
-        if (!picked.error.empty()) throw std::runtime_error(picked.error);
-        // The promised load-time warning: more than one GPU visible and no card
-        // chosen (no --device, no ZE_AFFINITY_MASK). GGML_OPENCL_DEVICES is not
-        // read: the loader below overwrites it with this build's own pick, so
-        // without --device the model loads on GPU.0 rather than over every card.
+        // The start refusal: more than one GPU visible and no card chosen (no
+        // --device, no ZE_AFFINITY_MASK). Without a choice the model loads on
+        // GPU.0 alone and spills off the card into system memory the operator
+        // cannot see; the start is refused here, before any pick or load.
+        // GGML_OPENCL_DEVICES is not read: the loader below overwrites it with
+        // this build's own pick.
         const auto env_set = [](const char* name) {
             const char* v = getenv(name);
             return v != nullptr && v[0] != 0;
         };
-        if (const std::string w = unselected_multi_gpu_warning(
+        if (const std::string r = unselected_multi_gpu_refusal(
                 visible, cfg.device_given, env_set("ZE_AFFINITY_MASK"));
-            !w.empty())
-            log::warn("load", "%s", w.c_str());
+            !r.empty())
+            throw std::runtime_error(r);
+        const ClPick picked = pick_cards(visible, wanted);
+        if (!picked.error.empty()) throw std::runtime_error(picked.error);
         const std::vector<ClDeviceDesc>& cards = picked.cards;
         const bool split = cards.size() > 1;
         if (split && cfg.llama_layer_split <= 0)
@@ -730,6 +733,12 @@ public:
                 kv_overrides_.push_back(llama_model_kv_override{});   // the terminator: an empty key
                 mp.kv_overrides = kv_overrides_.data();
             }
+            // The looped 27B (contrib/llama.cpp 0414-0422) takes the opposite shape from dory here,
+            // on purpose: --llama-qwen35-loop-passes is the count the CONTEXT runs, and the rows it
+            // runs on are reserved at the load by the engine's own LLAMA_QWEN35_LOOP_PASSES, which
+            // arcint does NOT overwrite from a flag. Setting it would make a served count silently
+            // shrink the reserve, and every later count above it would have no rows to run on. What
+            // the load installed is read back below and refused against there (core/qwen35_loop.h).
         }
         const auto t_load     = clock_type::now();
         std::string model_buffer_lines;
@@ -830,11 +839,13 @@ public:
         // function that is unit-tested with no model. The geometry's key length
         // is the architecture's own metadata key (absent: 0).
         ModelGeometry geometry;
-        // a looped model's llama_model_n_layer is the executed count (112 at 2 loops, 192 at 4):
-        // admission matches the physical blocks, the file's block_count (contrib/llama.cpp 0108)
+        // a looped model's llama_model_n_layer is the executed count (112 at 2 loops, 192 at 4), and for
+        // the looped 27B it is the cache-slot space the reserve sizes (176 at 8 passes of a 16-block
+        // core): admission matches the physical blocks, the file's block_count (contrib/llama.cpp 0108)
 #ifdef ARCINT_LLAMA_DORY
-        geometry.n_layer   = (a == "dory" || a == "inkling2_loop") ? llama_model_n_layer_physical(model_)
-                                                                 : llama_model_n_layer(model_);
+        geometry.n_layer = (a == "dory" || a == "inkling2_loop" || a == "qwen35_loop")
+                               ? llama_model_n_layer_physical(model_)
+                               : llama_model_n_layer(model_);
 #else
         geometry.n_layer   = llama_model_n_layer(model_);
 #endif
@@ -912,6 +923,52 @@ public:
         if (admitted.model == AdmittedModel::Dory1_0_4B)
             throw std::runtime_error("a dory model: this build's llama.cpp lacks contrib/llama.cpp patch 0108");
 #endif
+        // GDN rollback by replay is a list of arches. The qwen looped arches are on it: a pass is a
+        // cache slot of its trunk block and its state is that slot's base row, which is the row the
+        // replay gather reads. A looped arch that is not on the list would keep the snapshot planes and
+        // say nothing, so the served loop would roll back by another mechanism than a qwen35 lane does.
+        // Refused, not reverted quietly. Placed before the pass count so a refusal names the replay,
+        // not the loop.
+        if (arch_is_looped(a)) {
+            const char* gdn_replay = std::getenv("LLAMA_GDN_REPLAY");
+            if (const std::string no = qwen35_loop_replay_refusal(a, gdn_replay ? gdn_replay : ""); !no.empty())
+                throw std::runtime_error(no);
+        }
+        // The looped 27B: what the file allows, what the load reserved and what the context runs,
+        // read back from the engine (contrib/llama.cpp 0415) rather than believed from the flag, so
+        // that a looped file cannot be served as an unlooped one by accident.
+#ifdef ARCINT_LLAMA_LOOP_PASSES
+        if (a == "qwen35_loop") {
+            loop_.present  = true;
+            loop_.max      = static_cast<int>(llama_model_loop_passes_max(model_));
+            loop_.reserved = static_cast<int>(llama_model_loop_passes_reserved(model_));
+            loop_.file     = static_cast<int>(llama_model_loop_passes_default(model_));
+            // the rows a pass costs are the core's blocks, and the file states the core (the engine
+            // sizes its slot space the same way: n_slot = n_phys + (reserved - 1) * (end - start))
+            auto loop_meta = [&](const std::string& key) {
+                char buf[64] = {};
+                return llama_model_meta_val_str(model_, key.c_str(), buf, sizeof(buf)) >= 0 ? std::atoi(buf) : 0;
+            };
+            loop_.core = loop_meta(a + ".loop.end") - loop_meta(a + ".loop.start");
+            loop_passes_ask_ = cfg.llama_qwen35_loop_passes;
+            if (const std::string no = qwen35_loop_refusal(loop_passes_ask_, loop_, spec_ != nullptr); !no.empty())
+                throw std::runtime_error(no);
+            status_.loop_present         = loop_.present;
+            // the slot space the reserve pays for: llama_model_n_layer carries it for this arch, and
+            // it is the number an operator needs to know the switch's cost (64 + 7 x 16 = 176 rows
+            // per sequence for the shipped file at its default reserve of 8)
+            status_.loop_state_rows = static_cast<int>(llama_model_n_layer(model_));
+            status_.loop_passes_max      = loop_.max;
+            status_.loop_passes_reserved = loop_.reserved;
+            status_.loop_passes_file     = loop_.file;
+            log::info("load", "qwen35_loop: the file allows %d passes (it was trained at %d), the load reserved rows for %d, the context runs %d%s",
+                      loop_.max, loop_.file, loop_.reserved, loop_passes_ask_ > 0 ? loop_passes_ask_ : qwen35_loop_implicit_passes(),
+                      loop_passes_ask_ > 0 ? "" : " (no --llama-qwen35-loop-passes: one pass is the unlooped model)");
+        }
+#else
+        if (a == "qwen35_loop" && cfg.llama_qwen35_loop_passes > 0)
+            throw std::runtime_error("--llama-qwen35-loop-passes: this build's llama.cpp lacks contrib/llama.cpp patch 0414");
+#endif
         // The "runs" tier parses no tool calls, so --tool-grammar would constrain a syntax no
         // caller reads: refused at start.
         if (!runs_may_use_tool_grammar(tier_) && cfg.tool_grammar)
@@ -950,6 +1007,11 @@ public:
         think_ids_ext_   = build_think_ids(ChatDialect::Extended);
         think_ids_gemma_ = build_think_ids(ChatDialect::Gemma4);
         think_ids_inkling_ = build_think_ids(ChatDialect::Inkling);
+        // Harmony's own pair: the analysis opener is three tokens in this vocabulary, so it
+        // stays -1 and the header is read as text, while the closer is one special token and
+        // decides every channel block by its id (the closer is not EOG here: the turn survives
+        // its analysis block).
+        think_ids_harmony_ = build_think_ids(ChatDialect::Harmony);
         think_ids_neutral_ = build_think_ids(ChatDialect::Neutral);
         // One line, at load: what the id rule found, and where the text
         // fallback is in force. A served artifact whose tags the vocabulary
@@ -1247,6 +1309,32 @@ public:
             dory_ctx_loops_  = status_.dory.loops;
             slot_loops_.assign(static_cast<size_t>(lanes_), status_.dory.loops);
         }
+#ifdef ARCINT_LLAMA_LOOP_PASSES
+        // The pass count once per context, before a lane exists: the dory frame sets its count per
+        // lane between decodes, a request can move it, and a change clears that lane's memory. There
+        // is no per-request lever here (nothing in the request says how many passes it wants) and the
+        // geometry cannot say whether a lane's cached GDN states were written at another count, so
+        // the count is the process's, set before the first decode. Read back, and a context that does
+        // not run it is a refusal: the rule of a dory loop count that did not take effect.
+        if (loop_passes_ask_ > 0 && loop_.present) {
+            if (!llama_set_loop_passes(ctx_, static_cast<uint32_t>(loop_passes_ask_))) {
+                if (const std::string no = qwen35_loop_refusal(loop_passes_ask_, loop_, spec_ != nullptr); !no.empty())
+                    throw std::runtime_error(no);
+                throw std::runtime_error("llama_set_loop_passes(" + std::to_string(loop_passes_ask_) +
+                                         ") was refused for a count the file allows and the load reserved");
+            }
+            loop_.passes = static_cast<int>(llama_get_loop_passes(ctx_));
+            if (loop_.passes != loop_passes_ask_)
+                throw std::runtime_error("the context runs " + std::to_string(loop_.passes) + " passes, --llama-qwen35-loop-passes asked for " +
+                                         std::to_string(loop_passes_ask_) + ": the count did not take effect");
+            status_.loop_passes = loop_.passes;
+            log::info("load", "qwen35_loop: the context runs %d passes of the %d the file allows (a count that changes clears the cache and re-prefills)",
+                      loop_.passes, loop_.max);
+        } else if (loop_.present) {
+            loop_.passes      = static_cast<int>(llama_get_loop_passes(ctx_));
+            status_.loop_passes = loop_.passes;
+        }
+#endif
         comb_decoding_.assign(static_cast<size_t>(lanes_), false);
         comb_stalled_.assign(static_cast<size_t>(lanes_), false);
         // context checkpoints only where llama.cpp makes them: a memory that
@@ -1311,7 +1399,9 @@ public:
             // naming the cause; /v1/completions (token ids and text) serves. The template object
             // is still built from empty text so /props' capability read does not crash; no chat
             // request can reach it (handlers.cpp's has_chat_template gate).
-            if (!cfg.tts && !llama2_7b_ && !runs_builds_renderer(tier_)) {
+            // The tier's question alone, not the dialect's: with NO template there is nothing
+            // that could carry call framing, so the 400 path stands for every runs dialect.
+            if (!cfg.tts && !llama2_7b_ && tier_ == AdmissionTier::Runs) {
                 status_.has_chat_template = false;
                 template_source_ = "none";
                 log::warn("load", "%s carries no chat template: chat routes answer 400 ('%s'), /v1/completions "
@@ -1360,12 +1450,21 @@ public:
         // served body's dump admit valid UTF-8 only; a vocabulary or template
         // whose text is not will never build the material. One pass over the
         // vocabulary's text at load; Qwen vocabularies pass it.
-        if (!runs_builds_renderer(tier_)) {
-            // The "runs" tier builds no renderer material: its parser rows advertise the Qwen
-            // call form, which an unknown model's output would not match. Token mode is off.
+        if (template_source_ == "none") {
+            // Carried from the branch above: the unit serves no chat template at all, so no
+            // dialect's framing is there to build from. Chat routes answer 400.
             material_failed_.store(true, std::memory_order_relaxed);
-            log::warn("load", "renderer material will not be built: the 'runs' tier parses no tool calls; "
-                              "token mode is off on this unit");
+            log::warn("load", "renderer material will not be built: the unit carries no chat "
+                              "template; token mode is off on this unit");
+        } else if (!runs_builds_renderer(tier_, dialect_)) {
+            // The "runs" tier builds no renderer material for a dialect whose call form the
+            // parser cannot know from the template: its parser rows advertise the Qwen call
+            // form, which an unknown model's output would not match. Token mode is off. A unit
+            // that speaks Harmony is the exception -- the same decision, in one line, in
+            // core/admission.cpp, and the start warning reads it from there.
+            material_failed_.store(true, std::memory_order_relaxed);
+            log::warn("load", "renderer material will not be built: the 'runs' tier parses no tool calls "
+                              "with this dialect; token mode is off on this unit");
         } else if (dialect_.gemma4() || dialect_.inkling()) {
             // The gateway's renderer material carries the Qwen parser rows only
             // ("qwen3-coder/1"); advertising them for this model would be wrong.
@@ -1400,8 +1499,16 @@ public:
         status_.loaded      = true;
         status_.n_ctx       = n_ctx_;
         status_.n_ctx_train = llama_model_n_ctx_train(model_);
-        // a looped model reports the weights' blocks here and the executed layers under /props "dory"
+        // a looped model reports the weights' blocks here and the executed layers under /props "dory";
+        // the looped 27B's executed count is its slot space, so the same choice, and /props "qwen35_loop"
+        // carries the reserve's rows
+#ifdef ARCINT_LLAMA_DORY
+        status_.n_layer =
+            status_.dory_present ? status_.dory.physical_layers
+                                 : (status_.loop_present ? llama_model_n_layer_physical(model_) : llama_model_n_layer(model_));
+#else
         status_.n_layer     = status_.dory_present ? status_.dory.physical_layers : llama_model_n_layer(model_);
+#endif
         status_.weights_bytes = llama_model_size(model_);
         status_.kv_precision  = llama_kv_dtype(cfg);
         status_.kv_stream.resident_mib = cfg.llama_kv_resident_mib;
@@ -1629,6 +1736,11 @@ public:
             bool worst_allowed = false;
             int worst_rank = 0;   // 0 fits, 1 allowed-spill, 2 refused
             size_t worst_card = 0;
+            // the budget the operator accepts (0: off), and the host figure that must cover it:
+            // a spill is xe's shmem, outside this process's RSS and cgroup, so only the host's
+            // MemAvailable bounds it (0 when /proc/meminfo cannot be read: the guard refuses).
+            const size_t spill_budget = spill_budget_bytes(cfg.llama_allow_spill_gib);
+            const size_t host_available = host_mem_available_bytes("/proc/meminfo");
             std::vector<size_t> card_totals(cards.size(), 0);
             std::vector<llama_card_memory_data> card_cms(cards.size());
             std::vector<SpillDecision> card_decs;
@@ -1668,7 +1780,8 @@ public:
                 f.process_vram0    = cm.process_vram0;
                 f.other_clients    = other;
                 f.n_ctx            = n_ctx_;
-                f.allow_spill      = cfg.llama_allow_spill;
+                f.spill_budget     = spill_budget;
+                f.host_available   = host_available;
                 const SpillDecision dec = spill_guard(f);
                 card_totals[i] = total;
                 card_cms[i]    = cm;
@@ -1753,7 +1866,10 @@ public:
                       status_.mem_cache_device / mib, status_.mem_draft_device / mib, status_.mem_unlisted / mib,
                       status_.mem_host / mib, status_.mem_host_banks / mib);
             if (worst_allowed)
-                log::warn("load", "the spill guard's verdict is allowed-spill: --llama-allow-spill keeps the pre-guard behaviour");
+                log::warn("load", "the spill guard's verdict is allowed-spill: --llama-allow-spill %zu GiB, the host can "
+                          "cover the budget (MemAvailable %.1f GiB)",
+                          cfg.llama_allow_spill_gib,
+                          static_cast<double>(host_available) / (1024.0 * 1024.0 * 1024.0));
         }
         // The "runs" tier's start warning (operator 2026-11-23): no promise, and the operator
         // should read the downgrades, the CPU-side placements and the graph splits at start.
@@ -1766,7 +1882,8 @@ public:
             for (const auto& d : dg) occ += d.second;
             llama_graph_stats gs{};
             llama_context_graph_stats(ctx_, &gs);
-            log::warn("load", "%s", runs_start_warning(tier_, keys, occ, gs.n_splits_pp, gs.n_splits_tg).c_str());
+            log::warn("load", "%s",
+                      runs_start_warning(tier_, keys, occ, gs.n_splits_pp, gs.n_splits_tg, dialect_).c_str());
         } else {
             log::info("load", "admission: %s", admission_tier_name(tier_));
         }
@@ -1867,7 +1984,11 @@ public:
                                                    {"param_open", std::string(tags.param_open)},
                                                    {"param_end", std::string(tags.param_end)}}}};
             parts.parser = {{"reasoning", think_ids ? "ids/1" : "tags/1"},
-                            {"tag_set", status_.dialect.extended() ? "extended" : "qwen"},
+                            // The tag family this model's parser keys on. Harmony's framing is not
+                            // Qwen's, so the set names it rather than claiming qwen's call rows.
+                            {"tag_set", status_.dialect.harmony()  ? "harmony"
+                                         : status_.dialect.extended() ? "extended"
+                                                                     : "qwen"},
                             {"tool_calls", "qwen3-coder/1"}};
             std::string why;
             json material = assemble_renderer_material(parts, &why);
@@ -1973,6 +2094,7 @@ public:
             case ChatDialect::Extended: return think_ids_ext_;
             case ChatDialect::Gemma4: return think_ids_gemma_;
             case ChatDialect::Inkling: return think_ids_inkling_;
+            case ChatDialect::Harmony: return think_ids_harmony_;
             case ChatDialect::Neutral: return think_ids_neutral_;
             default: return think_ids_qwen_;
         }
@@ -2033,6 +2155,9 @@ public:
                     // quotes), from the scan the render maps a client's level with;
                     // empty for a template that does not read the variable.
                     {"reasoning_effort_levels", template_reasoning_effort_levels(template_src_)},
+                    // The closed set the template guards the variable with (Qwen4's: it raises on
+                    // any other name): the route maps a level into it, or answers a 400 naming it.
+                    {"reasoning_effort_set", template_reasoning_effort_set(template_src_)},
                     // A template with its own effort map that raises on an unknown name
                     // (Inkling's): the request's level is checked against the list above
                     // and refused with a 400 naming it, before the render.
@@ -2048,7 +2173,8 @@ public:
 
     std::string render_chat(const ChatRequest& req) const override {
         minja::chat_template_inputs inputs;
-        inputs.messages = chat_messages_json(req, object_arguments(), dialect_.names_tool_results());
+        inputs.messages = chat_messages_json(req, object_arguments(), dialect_.names_tool_results(),
+                                            dialect_.replays_reasoning_as_thinking());
         inputs.tools    = chat_tools_json(req);
         inputs.add_generation_prompt = true;
         // The one construction of the template context (core/chat.cpp): the
@@ -2081,6 +2207,16 @@ public:
                 }
             }
         } trace_flush_{ctx_, &mu_};
+        // The per-request identity of the work is set BEFORE the arms below hand the request to
+        // another path: a drafter arm (generate_spec) returns from its own function, and a line
+        // naming the loop's pass count must not depend on which arm answered (a served MTP arm
+        // used to lose the count: the arm returned before this was set).
+#ifdef ARCINT_LLAMA_LOOP_PASSES
+        // the looped 27B: the count this request runs at, the same way dory names its loop count in
+        // the response's stats line. The context holds it for the life of the process, so a request
+        // cannot ask for another one, and with the switch off it is the engine's default.
+        if (loop_.passes > 0) stats.loop_passes = loop_.passes;
+#endif
         if (!in.images.empty()) return generate_mm(in, slot, on_piece, stats);
         if (spec_) return generate_spec(in, slot, on_piece, stats);
         const int seq = std::min(std::max(slot, 0), lanes_ - 1);
@@ -3568,6 +3704,18 @@ private:
             }
         }
 #endif
+#ifdef ARCINT_LLAMA_LOOP_PASSES
+        // the context's count, set once at the load, and nothing here changes it: the only thing that
+        // loses it is a memory clear, which the loop series makes a no-op for this arch. A context
+        // that no longer runs the served count would be an unlogged serving difference at the answer.
+        if (loop_passes_ask_ > 0) {
+            const uint32_t here = llama_get_loop_passes(ctx_);
+            if (static_cast<int>(here) != loop_passes_ask_) {
+                log::error("llama", "the context runs %u passes, not the served %d", here, loop_passes_ask_);
+                return false;
+            }
+        }
+#endif
         llama_batch_ext* b = llama_batch_ext_init(ctx_);
         for (size_t i = 0; i < n; ++i) {
             const int32_t idx = llama_batch_ext_add_token(b, seq, toks[i]);
@@ -3686,6 +3834,7 @@ private:
     ThinkBlockIds                         think_ids_ext_;    // the full tag family
     ThinkBlockIds                         think_ids_gemma_;  // Gemma 4's channel
     ThinkBlockIds                         think_ids_inkling_;  // Inkling's message framing
+    ThinkBlockIds                         think_ids_harmony_;  // GPT-OSS's channel framing
     ThinkBlockIds                         think_ids_neutral_;  // the "runs" tier: id-only tags
     ChatDialect                           dialect_;          // the admitted model's tags and call form
     AdmissionTier                         tier_ = AdmissionTier::Runs;   // the admission decision's tier
@@ -3720,6 +3869,15 @@ private:
     bool                                  comb_leader_   = false;
     std::vector<bool>                     comb_decoding_;   // per lane: in its decode loop
     std::vector<bool>                     comb_stalled_;    // per lane: missed a round's deadline
+    // the looped 27B: the frame that sets the pass count once per context (patch 0415). The count
+    // belongs to the context, not to a lane and not to a request: dory keeps a per-lane value so a
+    // request can raise or lower it between decodes and a change clears that lane's memory. There is
+    // no per-request knob for the loop, and the geometry cannot answer whether a lane's cached GDN
+    // states already hold the recurrent span, so the count is fixed for the process and every lane's
+    // cells are written at it. want is the flag's number (0: off, the context keeps the engine's
+    // default), got is what llama_get_loop_passes answered after the set.
+    int                                   loop_passes_ask_ = 0;  // --llama-qwen35-loop-passes (0: off)
+    LoopServed                            loop_;                 // what the load installed and the context runs
     uint64_t                              n_combined_    = 0;   // steps shared with another lane's
     uint64_t                              n_uneven_      = 0;   // of them, verifies of different lengths
     std::chrono::microseconds             comb_wait_{ 20000 };

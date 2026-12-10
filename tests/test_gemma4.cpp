@@ -356,7 +356,7 @@ TEST(gemma4_declared_string_parameter_keeps_a_bare_value_as_text) {
     CHECK_EQ(args_of(with.calls[0])["n"].get<int>(), 5);
 }
 
-// T1e (DESIGN-190): Gemma 4's form cut at the turn's end. The name is complete
+// T1e (DESIGN.md §3.7): Gemma 4's form cut at the turn's end. The name is complete
 // once the brace after call:NAME is generated; complete pairs are coerced, in
 // generation order; a cut delimited string of a string or undeclared parameter
 // is its JSON prefix without the closing quote; a cut bare value, nested object
@@ -418,7 +418,7 @@ TEST(gemma4_toolcut_cut_call_is_the_last_call_incomplete) {
     }
 }
 
-// T1g (DESIGN-190): without a cut, every mode parses as today (a tripwire)
+// T1g (DESIGN.md §3.7): without a cut, every mode parses as today (a tripwire)
 TEST(gemma4_toolcut_parse_without_a_cut_is_the_same_in_every_mode) {
     ToolSchemas schemas;
     schemas["f"] = {{"zip", "string"}, {"n", "integer"}};

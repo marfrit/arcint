@@ -12,6 +12,7 @@
 #include "api/metrics.h"
 #include "api/request_id.h"
 #include "api/responses_state.h"
+#include "core/markers.h"
 #include "core/reasoning.h"
 #include "core/toolcall.h"
 #include "util/log.h"
@@ -346,7 +347,11 @@ private:
     }
 
     bool update_spans(std::string_view piece, int token_id, int index, bool was_reasoning,
-                      bool is_reasoning) {
+                      bool is_reasoning, std::string_view content) {
+        // The frame is followed token by token: `piece` and the retained tail
+        // `tool_scan_` carry every byte a span decision reads, so the held-back
+        // content of the turn is not needed here.
+        (void)content;
         // thinking: the template's opener is a start at index 0; a model's own
         // opener starts at its token; the closer's token ends it.
         if (prep_.think_open && index == 0 && !thinking_started_) {
@@ -375,18 +380,51 @@ private:
             if (tool_scan_.size() > keep) tool_scan_.erase(0, tool_scan_.size() - keep);
             return tool_scan_.find(marker) != std::string::npos;
         };
+        // Harmony's frame, followed token by token. A block opener or a channel
+        // marker alone is not a call: the final and the analysis channels frame
+        // the same way. What decides is the recipient, in either of the two
+        // orders the model writes it - the channel named "functions", or a
+        // " to=functions." after any channel. A content marker or a closer ends
+        // the block with no recipient, so the frame is dropped and the block
+        // stays what it was: an answer or a thought.
+        const bool hm = !tool_channel_ids_.empty();
+        if (hm && !tool_span_open_) {
+            if (in_ids(tool_message_ids_) || in_ids(tool_close_ids_)) hm_frame_ = HmFrame::None;
+            else if (in_ids(tool_channel_ids_)) hm_frame_ = HmFrame::Channel;
+            else if (in_ids(tool_start_ids_))   hm_frame_ = HmFrame::Lead;
+        }
+        // a recipient named in the text that follows the frame
+        bool hm_recipient = false;
+        if (hm && !tool_span_open_ && hm_frame_ != HmFrame::None) {
+            size_t w = 0;
+            while (w < piece.size() && (piece[w] == ' ' || piece[w] == '\n' ||
+                                        piece[w] == '\t')) ++w;
+            const std::string_view rest = piece.substr(std::min(w, piece.size()));
+            hm_recipient =
+                piece.find(markers::kHarmonyFunctions) != std::string_view::npos ||
+                (hm_frame_ == HmFrame::Channel &&
+                 rest.rfind("functions", 0) == 0);
+        }
         if (!tool_span_open_) {
-            if (in_ids(tool_open_ids_) || scan(tool_open_text_)) {
+            const bool by_text = scan(tool_open_text_);
+            // For a dialect whose call is one opener token, that token is the
+            // span's begin, as it always was. For Harmony the opener begins
+            // every block, so only a named recipient opens a call.
+            const bool begin = hm ? hm_recipient
+                                  : (in_ids(tool_open_ids_) || by_text);
+            if (begin) {
                 if (!send_span("tool_call", "start", index,
                                json{{"call_index", tool_call_index_}}))
                     return false;
                 tool_span_open_ = true;
+                hm_frame_       = HmFrame::None;
                 tool_scan_.clear();
             }
         } else if (in_ids(tool_close_ids_) || scan(tool_close_text_)) {
             if (!send_span("tool_call", "end", index, json{{"call_index", tool_call_index_}}))
                 return false;
             tool_span_open_ = false;
+            hm_frame_       = HmFrame::None;
             ++tool_call_index_;
             tool_scan_.clear();
         }
@@ -573,6 +611,17 @@ private:
     std::vector<int> tool_close_ids_;
     std::string tool_open_text_;
     std::string tool_close_text_;
+    // Harmony's frame, read from the vocabulary. Its call has no opener token of
+    // its own: the block's channel names the recipient, and the same channel
+    // marker frames the blocks that are not calls. So the span opens only when
+    // the frame says a recipient - in either order the model writes one. Every
+    // field here stays empty/false for the other dialects, which keep the rule
+    // they had.
+    std::vector<int> tool_channel_ids_;   // id of the channel marker
+    std::vector<int> tool_message_ids_;   // id of the content marker
+    std::vector<int> tool_start_ids_;     // id of the block opener
+    enum class HmFrame : uint8_t { None, Lead, Channel };
+    HmFrame hm_frame_ = HmFrame::None;    // how far the open frame has come
 };
 
 bool Stream::run(const Context& ctx, int slot) {
@@ -595,13 +644,22 @@ bool Stream::run(const Context& ctx, int slot) {
     // W6b: token mode's spans read the same ids the streamer and the parser
     // use; the off path leaves every field false/empty.
     token_mode_ = req_.token_mode;
-    if (token_mode_ && prep_.parse_tool_calls) {
+    if (prep_.parse_tool_calls) {
         const std::string_view open  = tool_call_open(prep_.dialect);
         const std::string_view close = tool_call_close(prep_.dialect);
-        tool_open_text_ = std::string(open);
+        tool_open_text_  = std::string(open);
         tool_close_text_ = std::string(close);
-        tool_open_ids_ = ctx.backend->tokenizer().special_ids(open);
-        tool_close_ids_ = ctx.backend->tokenizer().special_ids(close);
+        if (token_mode_) {
+            tool_open_ids_  = ctx.backend->tokenizer().special_ids(open);
+            tool_close_ids_ = ctx.backend->tokenizer().special_ids(close);
+            // Read from the vocabulary, never assumed: an empty fill leaves the
+            // text rule alone, which is the rule every dialect had before.
+            if (prep_.dialect.harmony()) {
+                tool_channel_ids_ = ctx.backend->tokenizer().special_ids(markers::kHarmonyChannel);
+                tool_message_ids_ = ctx.backend->tokenizer().special_ids(markers::kHarmonyMessage);
+                tool_start_ids_   = tool_open_ids_;
+            }
+        }
     }
     const bool by_ids = std::any_of(prep_.think_ids.open_close_ids.begin(),
                                     prep_.think_ids.open_close_ids.end(),
@@ -643,7 +701,7 @@ bool Stream::run(const Context& ctx, int slot) {
                                if (token_id >= 0) {
                                    const int index = token_index_;
                                    if (!update_spans(piece, token_id, index, was_reasoning,
-                                                     is_reasoning))
+                                                     is_reasoning, step.content))
                                        return false;
                                    if (!send_token(index, token_id, is_reasoning, step)) return false;
                                    last_token_index_ = index;
@@ -674,16 +732,22 @@ bool Stream::run(const Context& ctx, int slot) {
                            if (!prep_.parse_tool_calls) return emit_content(step.content);
 
                            // Tool-call syntax must not leak into output_text.
-                           // Same scan and hold-back as stream_chat, so a marker
-                           // straddling two pieces never goes out.
+                           // Same hold-back as stream_chat, so a marker
+                           // straddling two pieces never goes out, and a call
+                           // block's own framing never goes out either.
                            const size_t scan_from =
                                streamed_ >= kToolOpen.size() ? streamed_ - kToolOpen.size() + 1 : 0;
-                           const size_t marker = content_.find(kToolOpen, scan_from);
+                           const size_t marker =
+                               tool_call_hold_point(content_, scan_from, prep_.dialect,
+                                                    tool_open_text_);
+                           const size_t hold =
+                               tool_call_partial_hold(content_, prep_.dialect, tool_open_text_);
                            const size_t safe_end =
                                marker != std::string::npos
                                    ? marker
-                                   : content_.size() -
-                                         text::partial_stop_suffix(content_, kToolOpen);
+                                   : (hold == std::string::npos
+                                          ? content_.size()
+                                          : content_.size() - hold);
                            if (safe_end > streamed_) {
                                const std::string_view pending =
                                    std::string_view(content_).substr(streamed_, safe_end - streamed_);
@@ -770,10 +834,15 @@ bool Stream::run(const Context& ctx, int slot) {
     const std::string& final_text  = promoted ? forced_reasoning_ : content_;
     ToolCallParse parsed;
     if (parse_calls) {
+        // The Harmony dialect's closer is an end-of-generation token, so a stop at the call
+        // boundary is a whole call (eog_call_stop); every other finish keeps the cut rule. The
+        // same choice sits in handlers.cpp's answer path and generate.cpp's non-stream path.
         const ParseEnd end = !prep_.tool_call_cut_item
                                  ? ParseEnd::text
-                                 : reason == FinishReason::Stop ? ParseEnd::cut_call_stop
-                                                                : ParseEnd::cut_call;
+                                 : reason == FinishReason::Stop
+                                       ? (prep_.dialect.harmony() ? ParseEnd::eog_call_stop
+                                                                 : ParseEnd::cut_call_stop)
+                                       : ParseEnd::cut_call;
         parsed = parse_tool_calls(content_, prep_.dialect, &prep_.schemas, end);
         // ids unique across turns (core/toolcall.h): after the history's call_N
         number_calls(parsed.calls, next_call_index(prep_.req));

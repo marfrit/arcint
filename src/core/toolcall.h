@@ -23,6 +23,8 @@
 //   </function>
 //   </tool_call>
 //
+//   to=functions.NAME[ <|constrain|>json]<|message|>{"a": 1}<|end|>   (Harmony)
+//
 // Callers must not invoke the parser at all when the request declared no
 // tools: a parser that eats tags on tool-less requests makes the content
 // silently vanish, which the fleet's proxy learned the expensive way.
@@ -38,7 +40,7 @@ struct ToolCall {
     std::string id;
     std::string name;
     std::string arguments;  // compact JSON object, as OpenAI defines the field
-    // --tool-call-cut item (DESIGN-190): the call's block ran to the end of the
+    // --tool-call-cut item (DESIGN.md §3.7): the call's block ran to the end of the
     // turn's text after its function name was complete. Only the last call of a
     // parse can be incomplete; its `arguments` are the generated prefix and are
     // valid JSON only when they were generated in full.
@@ -62,13 +64,14 @@ struct ToolCallParse {
     bool truncated = false;
 
     // Why a block was returned as raw content, for the log line
-    // (tool_call_reject_message). Set by the Inkling parser, whose `truncated`
-    // covers five different rejects of a block that may well be terminated:
-    // no `{` after the call marker, an object that never closes (unbalanced
-    // braces or an unclosed string), a JSON parse error (its message), a name /
-    // args mismatch, no block closer right after the object. `reject_offset`
-    // is the byte of the failure counted from the block's header. Empty / npos
-    // for the other dialects, whose only reject is a missing closer.
+    // (tool_call_reject_message). Set by the Inkling and Harmony parsers, whose
+    // `truncated` covers several different rejects of a block that may well be
+    // terminated: no `{` after the call marker, an object that never closes
+    // (unbalanced braces or an unclosed string), a JSON parse error (its
+    // message), a name / args mismatch or a name no schema declares, no block
+    // closer right after the object. `reject_offset` is the byte of the failure
+    // counted from the block's header. Empty / npos for the other dialects,
+    // whose only reject is a missing closer.
     std::string reject_reason;
     size_t      reject_offset = std::string::npos;
 };
@@ -79,7 +82,7 @@ struct ToolCallParse {
 // "<opener> block rejected: <reason> (at byte N of the block)".
 std::string tool_call_reject_message(const ToolCallParse& parsed, ChatDialect dialect);
 
-// How a parse treats a block that runs to the end of the text (DESIGN-190).
+// How a parse treats a block that runs to the end of the text (DESIGN.md §3.7).
 //   text           the block is returned as content (`truncated`), as always.
 //   cut_call       the turn ended on its budget, the loop guard or a cancel: a
 //                  block whose function name is complete is the last call,
@@ -89,7 +92,13 @@ std::string tool_call_reject_message(const ToolCallParse& parsed, ChatDialect di
 //                  XML-form block whose function closer was generated is a
 //                  complete call with today's arguments (only the wrapper's
 //                  closer is missing).
-enum class ParseEnd { text, cut_call, cut_call_stop };
+//   eog_call_stop  the dialect's own call closer is an end-of-generation token
+//                  (Harmony's `<|call|>`): a turn that stopped with the arguments
+//                  object whole and no closer bytes left is a complete call, not
+//                  a cut. A partial closer at the end of the text is still a cut
+//                  (the turn stopped inside the marker), and every other finish
+//                  reads as cut_call_stop.
+enum class ParseEnd { text, cut_call, cut_call_stop, eog_call_stop };
 
 // `schemas` is optional. When present, the XML form's string parameter values
 // are coerced to the declared JSON types; without it every value stays a
@@ -127,8 +136,29 @@ void number_calls(std::vector<ToolCall>& calls, size_t base);
 
 // The marker that starts / ends a call in this dialect: the streaming callers
 // hold the text back from the opener on, and need it spelled once, from here.
+// Harmony's call has no opener token of its own: both of its orders carry the
+// recipient, so the anchor is `to=functions.` (the channel on its own is a
+// visible message, not a call) and the closer is the block's `<|end|>`.
 std::string_view tool_call_open(ChatDialect dialect);
 std::string_view tool_call_close(ChatDialect dialect);
+
+// Where that marker stops a stream. `tool_call_open` says which text first
+// identifies a call; this says which byte of the streamed text a client must
+// not see, because a dialect that frames its calls with block markers writes
+// the call's header into the content stream and the header belongs to the
+// frame, not to the answer. npos when the text holds no call begin.
+// scan_from is the caller's resume point (the overlap of a marker straddling
+// two pieces is already in the text before it). `opener` is the marker the
+// caller searches for: the request's own, so a route that was handed one keeps
+// holding back exactly what it held back before this existed.
+std::size_t tool_call_hold_point(std::string_view text, std::size_t scan_from, ChatDialect dialect,
+                                 std::string_view opener);
+// How many trailing bytes of a stream tail to keep back: enough for a marker
+// that is only partly there, plus - for Harmony - the block's own framing, so a
+// header that is not yet decided and a closer spelled in text stay unseen. A
+// stream that never writes a call header holds nothing extra.
+std::size_t tool_call_partial_hold(std::string_view text, ChatDialect dialect,
+                                   std::string_view opener);
 
 // The coder's call tags, written once here so the parser and the grammar
 // (clean-turns step 2) cannot drift. The open/close are single special tokens

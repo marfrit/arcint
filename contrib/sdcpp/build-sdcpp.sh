@@ -17,7 +17,7 @@
 #   ARCINT_BUILD (environment) is the build string sd-server's /props reports;
 #   SD_VULKAN=OFF leaves the Vulkan backend out (the package: OpenCL only).
 #   <sdcpp-src>   stable-diffusion.cpp source tree, checked out at f0aac52
-#   <llama-tree>  llama.cpp tree at the pin 3e4dfa8 with contrib/llama.cpp/patches applied
+#   <llama-tree>  llama.cpp tree at the pin 74e7f44 with contrib/llama.cpp/patches applied
 #   <build-dir>   out-of-tree build directory
 #
 # --server also builds sd-server; it needs the examples/server/frontend submodule
@@ -25,8 +25,8 @@
 set -euo pipefail
 
 SD_COMMIT=f0aac524d3f29140e60ba78f3cfb16d6acea87db
-LLAMA_PIN=3e4dfa8f39f904e681737d9f512a6e6338d848aa
-LLAMA_COMMIT=3e4dfa8
+LLAMA_PIN=74e7f44650e264c311e777cd894e24f9847dc050
+LLAMA_COMMIT=74e7f44
 
 usage() { echo "usage: $0 <sdcpp-src> <llama-tree> <build-dir> [--server]" >&2; exit 2; }
 [ $# -ge 3 ] || usage

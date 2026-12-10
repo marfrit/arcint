@@ -1,0 +1,1186 @@
+0429: the copy kernels split the destination ordinal once a work item and carry it, instead of four 64-bit div/mod a element
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl-cpy-coords.h b/ggml/src/ggml-opencl/ggml-opencl-cpy-coords.h
+new file mode 100644
+index 000000000..46af9a4bd
+--- /dev/null
++++ b/ggml/src/ggml-opencl/ggml-opencl-cpy-coords.h
+@@ -0,0 +1,130 @@
++// ggml-opencl-cpy-coords.h - the generic copy kernels' destination coordinates, division-free,
++// as host arithmetic so a CPU test can replay it against exact division without a device.
++//
++// A generic cpy kernel writes element `n` of the source's flat order to the rank-4 coordinates
++// the destination's dimensions give it: i0 = n % ne0, i1 = (n/ne0) % ne1, i2 = (n/ne0/ne1) % ne2,
++// i3 = n/ne0/ne1/ne2. Xe has no 64-bit integer divider: each of those divides compiles to a
++// reciprocal plus a correction sequence, so the per-element form put four of them in the loop.
++// The kernels now split the ordinal once per work item and carry the coordinates across the
++// elements they walk (kernels/cpy.cl: cpy_dst_seed / cpy_dst_advance, mirrored here).
++//
++// The split is spelled without a divider: the host turns each destination divisor into a
++// (mul, sh) pair, and the kernel's quotient is `mul_hi(n, mul) >> sh`, or `n >> sh` when mul is
++// 0, which is what a power of two uses (d == 1 included). For a divisor that is not a power of
++// two, sh is floor(log2 d) and mul is ceil(2^(64+sh) / d): mul*d - 2^(64+sh) is below d, hence
++// below 2^(sh+1), and `mul_hi(n, mul) >> sh` then equals floor(n/d) for every dividend below
++// 2^63. A copy is far below that: its ordinals are bounded by a device buffer's element count.
++//
++// The carry keeps `off = i0*nb0 + i1*nb1 + i2*nb2 + i3*nb3` for the current element and steps it
++// with the ordinal: +step at dim 0, and on a wrap the column deltas `nb1 - ne0*nb0` (dim 0 back
++// to 0, dim 1 up by one) and its two counterparts. Any step and any destination strides hold.
++#ifndef GGML_OPENCL_CPY_COORDS_H
++#define GGML_OPENCL_CPY_COORDS_H
++
++#include <stdint.h>
++
++struct ggml_cl_cpy_div {
++    uint64_t mul;   // the magic multiplier; 0 selects the shift
++    uint32_t sh;    // the shift, floor(log2 d) or log2 d of a power of two
++};
++
++struct ggml_cl_cpy_coords {
++    uint32_t i0, i1, i2, i3;
++    uint64_t off;   // i0*nb0 + i1*nb1 + i2*nb2 + i3*nb3
++};
++
++// the high 64 bits of n*m from 32-bit limbs, what the kernel's mul_hi(ulong, ulong) returns
++static inline uint64_t ggml_cl_cpy_mulhi(uint64_t n, uint64_t m) {
++    const uint64_t a = n >> 32, b = n & 0xFFFFFFFFull;
++    const uint64_t c = m >> 32, d = m & 0xFFFFFFFFull;
++    const uint64_t ad = a * d, bc = b * c;
++    const uint64_t lo = (ad & 0xFFFFFFFFull) + (bc & 0xFFFFFFFFull);   // < 2^33
++    const uint64_t thi = (ad >> 32) + (bc >> 32) + (lo >> 32);         // floor((a*d + b*c) / 2^32)
++    const uint64_t t32 = (lo & 0xFFFFFFFFull) << 32;                   // the mid word's 2^32 term
++    const uint64_t p0  = b * d;
++    return a * c + thi + ((t32 + p0) < t32 ? 1 : 0);
++}
++
++// the quotient the kernel spells: mulhi(n, mul) >> sh, a shift when mul is 0
++static inline uint64_t ggml_cl_cpy_div_apply(uint64_t n, struct ggml_cl_cpy_div dv) {
++    return dv.mul ? (ggml_cl_cpy_mulhi(n, dv.mul) >> dv.sh) : (n >> dv.sh);
++}
++
++// a divisor (>= 1) as (mul, sh): a power of two is a shift, anything else is the magic multiply
++static inline struct ggml_cl_cpy_div ggml_cl_cpy_div_for(uint32_t d) {
++    struct ggml_cl_cpy_div dv;
++    dv.mul = 0;
++    dv.sh  = 0;
++    uint64_t p = 1;                                     // 2^sh
++    while ((p << 1) <= (uint64_t) d) {
++        p <<= 1;
++        ++dv.sh;
++    }
++    if ((d & (d - 1)) == 0) {
++        return dv;                                      // power of two, d == 1 included
++    }
++    // mul = ceil(2^(64+sh) / d), from 2^64 = q*d + r split into two 64-bit steps
++    const uint64_t q0  = UINT64_MAX / d;               // floor((2^64 - 1)/d)
++    const uint64_t r0  = UINT64_MAX % d;               // (2^64 - 1) mod d
++    const uint64_t rr  = (r0 + 1) % d;                 // 2^64 mod d
++    const uint64_t q   = q0 + (r0 + 1 == (uint64_t) d ? 1 : 0);   // floor(2^64/d)
++    const uint64_t hp  = p * rr;                       // 2^sh * (2^64 mod d), below 2^61 for int dims
++    dv.mul = p * q + hp / d + ((hp % d) != 0 ? 1 : 0);
++    return dv;
++}
++
++// the coordinates of a flat ordinal and its destination byte offset
++static inline struct ggml_cl_cpy_coords ggml_cl_cpy_coords_seed(uint64_t n,
++        const int * ne, const struct ggml_cl_cpy_div * dv, const uint64_t * nb) {
++    const uint64_t q1 = ggml_cl_cpy_div_apply(n, dv[0]);
++    const uint64_t q2 = ggml_cl_cpy_div_apply(q1, dv[1]);
++    const uint64_t q3 = ggml_cl_cpy_div_apply(q2, dv[2]);
++    struct ggml_cl_cpy_coords c;
++    c.i0 = (uint32_t) (n - q1 * (uint64_t) ne[0]);
++    c.i1 = (uint32_t) (q1 - q2 * (uint64_t) ne[1]);
++    c.i2 = (uint32_t) (q2 - q3 * (uint64_t) ne[2]);
++    c.i3 = (uint32_t) q3;
++    c.off = (uint64_t) c.i0 * nb[0] + (uint64_t) c.i1 * nb[1] +
++            (uint64_t) c.i2 * nb[2] + (uint64_t) c.i3 * nb[3];
++    return c;
++}
++
++// the kernel's carry: the next element this work item walks, `step` ordinals later
++static inline void ggml_cl_cpy_coords_advance(struct ggml_cl_cpy_coords * c, uint32_t step,
++        const int * ne, const uint64_t * nb) {
++    c->i0 += step;
++    c->off += (uint64_t) step * nb[0];
++    while (c->i0 >= (uint32_t) ne[0]) {
++        c->i0  -= (uint32_t) ne[0];
++        c->off += nb[1] - (uint64_t) ne[0] * nb[0];
++        c->i1  += 1;
++    }
++    while (c->i1 >= (uint32_t) ne[1]) {
++        c->i1  -= (uint32_t) ne[1];
++        c->off += nb[2] - (uint64_t) ne[1] * nb[1];
++        c->i2  += 1;
++    }
++    while (c->i2 >= (uint32_t) ne[2]) {
++        c->i2  -= (uint32_t) ne[2];
++        c->off += nb[3] - (uint64_t) ne[2] * nb[2];
++        c->i3  += 1;
++    }
++}
++
++// the shipped form, for the test: exact division, the same offset expression
++static inline struct ggml_cl_cpy_coords ggml_cl_cpy_coords_exact(uint64_t n,
++        const int * ne, const uint64_t * nb) {
++    struct ggml_cl_cpy_coords c;
++    const uint64_t q1 = n / (uint64_t) ne[0];
++    const uint64_t q2 = q1 / (uint64_t) ne[1];
++    const uint64_t q3 = q2 / (uint64_t) ne[2];
++    c.i0 = (uint32_t) (n - q1 * (uint64_t) ne[0]);
++    c.i1 = (uint32_t) (q1 - q2 * (uint64_t) ne[1]);
++    c.i2 = (uint32_t) (q2 - q3 * (uint64_t) ne[2]);
++    c.i3 = (uint32_t) q3;
++    c.off = (uint64_t) c.i0 * nb[0] + (uint64_t) c.i1 * nb[1] +
++            (uint64_t) c.i2 * nb[2] + (uint64_t) c.i3 * nb[3];
++    return c;
++}
++
++#endif // GGML_OPENCL_CPY_COORDS_H
+diff --git a/ggml/src/ggml-opencl/ggml-opencl-cpy-route.h b/ggml/src/ggml-opencl/ggml-opencl-cpy-route.h
+new file mode 100644
+index 000000000..37246121d
+--- /dev/null
++++ b/ggml/src/ggml-opencl/ggml-opencl-cpy-route.h
+@@ -0,0 +1,80 @@
++// ggml-opencl-cpy-route.h - the copy dispatch's kernel choice as one pure function (no cl_ call,
++// no backend state), so a CPU test can feed it a graph node's real shapes and strides.
++//
++// ggml_cl_cpy tries four optional kernels before the type-paired generic ones, in this order:
++//   flat:  a contiguous f32 -> f32 copy of equal element counts over the whole device;
++//   rows:  the same shape with rows contiguous on both sides, the source's and the
++//          destination's dim-0 stride a float and the rows at least 256 long;
++//   t01:   a (0,1)-swapped f32 copy whose strides ggml_cl_cpy_t01_eligible accepts;
++//   pack:  f32 -> f32 with a row shorter than 32 elements, one workgroup spreading a row.
++// Anything else runs the generic per-row kernel: a strided destination view, a source and a
++// destination whose dimensions differ, a short row, or a type pair the switch below names.
++// GGML_OPENCL_CPY_FLAT=0 drops flat and rows; GGML_OPENCL_CPY_TRANSPOSE=1 enables t01.
++#ifndef GGML_OPENCL_CPY_ROUTE_H
++#define GGML_OPENCL_CPY_ROUTE_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++#include "ggml-opencl-cpy-t01.h"
++
++enum ggml_cl_cpy_route_kind {
++    GGML_CL_CPY_ROUTE_FLAT,
++    GGML_CL_CPY_ROUTE_ROWS,
++    GGML_CL_CPY_ROUTE_T01,
++    GGML_CL_CPY_ROUTE_PACK,
++    GGML_CL_CPY_ROUTE_GENERIC,
++};
++
++struct ggml_cl_cpy_route_args {
++    int ts0, ts1;              // the source's and the destination's tensor type
++    const int64_t * ne0;       // the source's four dimensions
++    const size_t  * nb0;       // the source's four byte strides
++    uint64_t nelem0;           // the source's element count
++    const int64_t * ne1;       // the destination's four dimensions
++    const size_t  * nb1;       // the destination's four byte strides
++    uint64_t nelem1;           // the destination's element count
++    int flat_on;               // GGML_OPENCL_CPY_FLAT is not "0"
++    int t01_on;                // GGML_OPENCL_CPY_TRANSPOSE is not 0
++    int has_flat, has_rows, has_pack, has_t01;   // the optional kernels the program built
++};
++
++// ggml_is_contiguous for an f32 tensor: nb[0] == 4 (unless ne[0] == 1) and each following stride
++// the previous stride times that dimension's count, an unused dimension (ne == 1) exempt
++static inline int ggml_cl_cpy_contig_f32(const int64_t * ne, const size_t * nb) {
++    size_t next_nb = sizeof(float);
++    if (ne[0] != 1 && nb[0] != next_nb) {
++        return 0;
++    }
++    next_nb *= (size_t) ne[0];
++    for (int i = 1; i < 4; ++i) {
++        if (ne[i] != 1 && nb[i] != next_nb) {
++            return 0;
++        }
++        next_nb *= (size_t) ne[i];
++    }
++    return 1;
++}
++
++static inline enum ggml_cl_cpy_route_kind ggml_cl_cpy_route(const struct ggml_cl_cpy_route_args * a) {
++    if (a->flat_on && a->has_flat && a->ts0 == 0 && a->ts1 == 0 &&
++        ggml_cl_cpy_contig_f32(a->ne0, a->nb0) && ggml_cl_cpy_contig_f32(a->ne1, a->nb1) &&
++        a->nelem0 == a->nelem1) {
++        return GGML_CL_CPY_ROUTE_FLAT;
++    }
++    if (a->flat_on && a->has_rows && a->ts0 == 0 && a->ts1 == 0 &&
++        a->ne0[0] == a->ne1[0] && a->ne0[1] == a->ne1[1] && a->ne0[2] == a->ne1[2] && a->ne0[3] == a->ne1[3] &&
++        a->nb0[0] == sizeof(float) && a->nb1[0] == sizeof(float) && a->ne0[0] >= 256) {
++        return GGML_CL_CPY_ROUTE_ROWS;
++    }
++    if (a->t01_on && a->has_t01 &&
++        ggml_cl_cpy_t01_eligible(a->ts0, a->ts1, a->ne0, a->nb0, a->ne1, a->nb1)) {
++        return GGML_CL_CPY_ROUTE_T01;
++    }
++    if (a->ts0 == 0 && a->ts1 == 0 && a->ne0[0] < 32 && a->has_pack) {
++        return GGML_CL_CPY_ROUTE_PACK;
++    }
++    return GGML_CL_CPY_ROUTE_GENERIC;
++}
++
++#endif // GGML_OPENCL_CPY_ROUTE_H
+diff --git a/ggml/src/ggml-opencl/kernels/cpy.cl b/ggml/src/ggml-opencl/kernels/cpy.cl
+index abb4c1372..1a2f9632d 100644
+--- a/ggml/src/ggml-opencl/kernels/cpy.cl
++++ b/ggml/src/ggml-opencl/kernels/cpy.cl
+@@ -4,6 +4,57 @@
+ // cpy
+ //------------------------------------------------------------------------------
+ 
++//------------------------------------------------------------------------------
++// dst coordinates
++//------------------------------------------------------------------------------
++// A generic copy kernel writes element `n` of the source's flat order to the destination's
++// rank-4 coordinates, n % ne0 etc. Xe has no 64-bit integer divider, so each of those divides
++// compiles to a reciprocal and a correction sequence; splitting the ordinal once per element
++// put four of them in the loop body. The host spells every destination divisor as a magic
++// multiply (mul_hi(n, mul) >> sh, a shift when mul is 0, which a power of two uses) and the
++// coordinates are carried across the elements a work item walks. cpy_dst_seed is the split,
++// cpy_dst_advance the carry; ggml-opencl-cpy-coords.h mirrors both for the host's test.
++static inline ulong cpy_div_magic(ulong n, ulong mul, uint sh) {
++    return mul ? (mul_hi(n, mul) >> sh) : (n >> sh);
++}
++
++static inline void cpy_dst_seed(ulong n, int ne0, int ne1, int ne2,
++        ulong m0, uint s0, ulong m1, uint s1, ulong m2, uint s2,
++        ulong nb0, ulong nb1, ulong nb2, ulong nb3,
++        uint * i0, uint * i1, uint * i2, uint * i3, ulong * off) {
++    const ulong q1 = cpy_div_magic(n, m0, s0);
++    const ulong q2 = cpy_div_magic(q1, m1, s1);
++    const ulong q3 = cpy_div_magic(q2, m2, s2);
++    *i0 = (uint) (n - q1 * (ulong) ne0);
++    *i1 = (uint) (q1 - q2 * (ulong) ne1);
++    *i2 = (uint) (q2 - q3 * (ulong) ne2);
++    *i3 = (uint) q3;
++    *off = (ulong) *i0 * nb0 + (ulong) *i1 * nb1 + (ulong) *i2 * nb2 + (ulong) *i3 * nb3;
++}
++
++static inline void cpy_dst_advance(uint step, int ne0, int ne1, int ne2,
++        ulong nb0, ulong nb1, ulong nb2, ulong nb3,
++        uint * i0, uint * i1, uint * i2, uint * i3, ulong * off) {
++    // the next element this item walks is `step` ordinals further along
++    *i0 += step;
++    *off += (ulong) step * nb0;
++    while (*i0 >= (uint) ne0) {
++        *i0 -= (uint) ne0;
++        *off += nb1 - (ulong) ne0 * nb0;      // the dim-0 column back to 0, dim 1 up by one
++        *i1 += 1;
++    }
++    while (*i1 >= (uint) ne1) {
++        *i1 -= (uint) ne1;
++        *off += nb2 - (ulong) ne1 * nb1;
++        *i2 += 1;
++    }
++    while (*i2 >= (uint) ne2) {
++        *i2 -= (uint) ne2;
++        *off += nb3 - (ulong) ne2 * nb2;
++        *i3 += 1;
++    }
++}
++
+ kernel void kernel_cpy_f16_f16(
+         global half * src0,
+         ulong offset0,
+@@ -24,7 +75,8 @@ kernel void kernel_cpy_f16_f16(
+         ulong nb0,
+         ulong nb1,
+         ulong nb2,
+-        ulong nb3
++        ulong nb3,
++        ulong m0, uint s0, ulong m1, uint s1, ulong m2, uint s2
+ ) {
+     src0 = (global half*)((global char*)src0 + offset0);
+     dst = (global half*)((global char*)dst + offsetd);
+@@ -33,16 +85,18 @@ kernel void kernel_cpy_f16_f16(
+     int i02 = get_group_id(1);
+     int i01 = get_group_id(0);
+ 
+-    for (int i00 = get_local_id(0); i00 < ne00; i00 += get_local_size(0)) {
+-        const ulong n  = (((ulong)i03 * ne02 + i02) * ne01 + i01) * ne00 + i00;
+-        const ulong i0 = n % ne0;
+-        const ulong i1 = n / ne0 % ne1;
+-        const ulong i2 = n / ne0 / ne1 % ne2;
+-        const ulong i3 = n / ne0 / ne1 / ne2;
++    const int step = get_local_size(0);
++
++    ulong n = (((ulong) i03 * ne02 + i02) * ne01 + i01) * ne00 + get_local_id(0);
++    uint i0, i1, i2, i3;
++    ulong off;
++    cpy_dst_seed(n, ne0, ne1, ne2, m0, s0, m1, s1, m2, s2, nb0, nb1, nb2, nb3, &i0, &i1, &i2, &i3, &off);
+ 
++    for (int i00 = get_local_id(0); i00 < ne00; i00 += step) {
+         global const half * src = (global half *)((global char *) src0 + i03*nb03 + i02*nb02 + i01*nb01 + i00*nb00);
+-        global half * out = (global half *)((global char *) dst + i0*nb0 + i1*nb1 + i2*nb2 + i3*nb3);
++        global half * out = (global half *)((global char *) dst + off);
+         out[0] = src[0];
++        cpy_dst_advance(step, ne0, ne1, ne2, nb0, nb1, nb2, nb3, &i0, &i1, &i2, &i3, &off);
+     }
+ }
+ 
+@@ -66,7 +120,8 @@ kernel void kernel_cpy_f16_f32(
+         ulong nb0,
+         ulong nb1,
+         ulong nb2,
+-        ulong nb3
++        ulong nb3,
++        ulong m0, uint s0, ulong m1, uint s1, ulong m2, uint s2
+ ) {
+ 
+     src0 = (global half*)((global char*)src0 + offset0);
+@@ -76,16 +131,18 @@ kernel void kernel_cpy_f16_f32(
+     int i02 = get_group_id(1);
+     int i01 = get_group_id(0);
+ 
+-    for (int i00 = get_local_id(0); i00 < ne00; i00 += get_local_size(0)) {
+-        const ulong n  = (((ulong)i03 * ne02 + i02) * ne01 + i01) * ne00 + i00;
+-        const ulong i0 = n % ne0;
+-        const ulong i1 = n / ne0 % ne1;
+-        const ulong i2 = n / ne0 / ne1 % ne2;
+-        const ulong i3 = n / ne0 / ne1 / ne2;
++    const int step = get_local_size(0);
+ 
++    ulong n = (((ulong) i03 * ne02 + i02) * ne01 + i01) * ne00 + get_local_id(0);
++    uint i0, i1, i2, i3;
++    ulong off;
++    cpy_dst_seed(n, ne0, ne1, ne2, m0, s0, m1, s1, m2, s2, nb0, nb1, nb2, nb3, &i0, &i1, &i2, &i3, &off);
++
++    for (int i00 = get_local_id(0); i00 < ne00; i00 += step) {
+         global const half * src = (global half *)((global char *) src0 + i03*nb03 + i02*nb02 + i01*nb01 + i00*nb00);
+-        global float * out = (global float *)((global char *) dst + i0*nb0 + i1*nb1 + i2*nb2 + i3*nb3);
++        global float * out = (global float *)((global char *) dst + off);
+         out[0] = src[0];
++        cpy_dst_advance(step, ne0, ne1, ne2, nb0, nb1, nb2, nb3, &i0, &i1, &i2, &i3, &off);
+     }
+ }
+ 
+@@ -109,7 +166,8 @@ kernel void kernel_cpy_f32_f16(
+         ulong nb0,
+         ulong nb1,
+         ulong nb2,
+-        ulong nb3
++        ulong nb3,
++        ulong m0, uint s0, ulong m1, uint s1, ulong m2, uint s2
+ ) {
+     src0 = (global float*)((global char*)src0 + offset0);
+     dst = (global half*)((global char*)dst + offsetd);
+@@ -118,16 +176,18 @@ kernel void kernel_cpy_f32_f16(
+     int i02 = get_group_id(1);
+     int i01 = get_group_id(0);
+ 
+-    for (int i00 = get_local_id(0); i00 < ne00; i00 += get_local_size(0)) {
+-        const ulong n  = (((ulong)i03 * ne02 + i02) * ne01 + i01) * ne00 + i00;
+-        const ulong i0 = n % ne0;
+-        const ulong i1 = n / ne0 % ne1;
+-        const ulong i2 = n / ne0 / ne1 % ne2;
+-        const ulong i3 = n / ne0 / ne1 / ne2;
++    const int step = get_local_size(0);
+ 
++    ulong n = (((ulong) i03 * ne02 + i02) * ne01 + i01) * ne00 + get_local_id(0);
++    uint i0, i1, i2, i3;
++    ulong off;
++    cpy_dst_seed(n, ne0, ne1, ne2, m0, s0, m1, s1, m2, s2, nb0, nb1, nb2, nb3, &i0, &i1, &i2, &i3, &off);
++
++    for (int i00 = get_local_id(0); i00 < ne00; i00 += step) {
+         global const float * src = (global float *)((global char *) src0 + i03*nb03 + i02*nb02 + i01*nb01 + i00*nb00);
+-        global half * out = (global half *)((global char *) dst + i0*nb0 + i1*nb1 + i2*nb2 + i3*nb3);
++        global half * out = (global half *)((global char *) dst + off);
+         out[0] = src[0];
++        cpy_dst_advance(step, ne0, ne1, ne2, nb0, nb1, nb2, nb3, &i0, &i1, &i2, &i3, &off);
+     }
+ }
+ 
+@@ -151,7 +211,8 @@ kernel void kernel_cpy_f32_f32(
+         ulong nb0,
+         ulong nb1,
+         ulong nb2,
+-        ulong nb3
++        ulong nb3,
++        ulong m0, uint s0, ulong m1, uint s1, ulong m2, uint s2
+ ) {
+     src0 = (global float*)((global char*)src0 + offset0);
+     dst = (global float*)((global char*)dst + offsetd);
+@@ -160,16 +221,18 @@ kernel void kernel_cpy_f32_f32(
+     int i02 = get_group_id(1);
+     int i01 = get_group_id(0);
+ 
+-    for (int i00 = get_local_id(0); i00 < ne00; i00 += get_local_size(0)) {
+-        const ulong n  = (((ulong)i03 * ne02 + i02) * ne01 + i01) * ne00 + i00;
+-        const ulong i0 = n % ne0;
+-        const ulong i1 = n / ne0 % ne1;
+-        const ulong i2 = n / ne0 / ne1 % ne2;
+-        const ulong i3 = n / ne0 / ne1 / ne2;
++    const int step = get_local_size(0);
+ 
++    ulong n = (((ulong) i03 * ne02 + i02) * ne01 + i01) * ne00 + get_local_id(0);
++    uint i0, i1, i2, i3;
++    ulong off;
++    cpy_dst_seed(n, ne0, ne1, ne2, m0, s0, m1, s1, m2, s2, nb0, nb1, nb2, nb3, &i0, &i1, &i2, &i3, &off);
++
++    for (int i00 = get_local_id(0); i00 < ne00; i00 += step) {
+         global const float * src = (global float *)((global char *) src0 + i03*nb03 + i02*nb02 + i01*nb01 + i00*nb00);
+-        global float * out = (global float *)((global char *) dst + i0*nb0 + i1*nb1 + i2*nb2 + i3*nb3);
++        global float * out = (global float *)((global char *) dst + off);
+         out[0] = src[0];
++        cpy_dst_advance(step, ne0, ne1, ne2, nb0, nb1, nb2, nb3, &i0, &i1, &i2, &i3, &off);
+     }
+ }
+ 
+@@ -194,7 +257,8 @@ kernel void kernel_cpy_f32_f32_pack(
+         ulong nb0,
+         ulong nb1,
+         ulong nb2,
+-        ulong nb3
++        ulong nb3,
++        ulong m0, uint s0, ulong m1, uint s1, ulong m2, uint s2
+ ) {
+     src0 = (global float*)((global char*)src0 + offset0);
+     dst = (global float*)((global char*)dst + offsetd);
+@@ -216,16 +280,16 @@ kernel void kernel_cpy_f32_f32_pack(
+     int i02 = t % ne02;
+     int i03 = t / ne02;
+ 
+-    for (int i00 = lane; i00 < ne00; i00 += tpr) {
+-        const ulong n  = (ulong)row * ne00 + i00;
+-        const ulong i0 = n % ne0;
+-        const ulong i1 = n / ne0 % ne1;
+-        const ulong i2 = n / ne0 / ne1 % ne2;
+-        const ulong i3 = n / ne0 / ne1 / ne2;
++    ulong n = (ulong) row * ne00 + lane;
++    uint i0, i1, i2, i3;
++    ulong off;
++    cpy_dst_seed(n, ne0, ne1, ne2, m0, s0, m1, s1, m2, s2, nb0, nb1, nb2, nb3, &i0, &i1, &i2, &i3, &off);
+ 
++    for (int i00 = lane; i00 < ne00; i00 += tpr) {
+         global const float * src = (global float *)((global char *) src0 + i03*nb03 + i02*nb02 + i01*nb01 + i00*nb00);
+-        global float * out = (global float *)((global char *) dst + i0*nb0 + i1*nb1 + i2*nb2 + i3*nb3);
++        global float * out = (global float *)((global char *) dst + off);
+         out[0] = src[0];
++        cpy_dst_advance(tpr, ne0, ne1, ne2, nb0, nb1, nb2, nb3, &i0, &i1, &i2, &i3, &off);
+     }
+ }
+ #endif // GGML_CL_NO_CPY_PACK
+@@ -335,7 +399,8 @@ kernel void kernel_cpy_i32_i32(
+         ulong nb0,
+         ulong nb1,
+         ulong nb2,
+-        ulong nb3
++        ulong nb3,
++        ulong m0, uint s0, ulong m1, uint s1, ulong m2, uint s2
+ ) {
+     src0 = (global int*)((global char*)src0 + offset0);
+     dst = (global int*)((global char*)dst + offsetd);
+@@ -344,16 +409,18 @@ kernel void kernel_cpy_i32_i32(
+     int i02 = get_group_id(1);
+     int i01 = get_group_id(0);
+ 
+-    for (int i00 = get_local_id(0); i00 < ne00; i00 += get_local_size(0)) {
+-        const ulong n  = (((ulong)i03 * ne02 + i02) * ne01 + i01) * ne00 + i00;
+-        const ulong i0 = n % ne0;
+-        const ulong i1 = n / ne0 % ne1;
+-        const ulong i2 = n / ne0 / ne1 % ne2;
+-        const ulong i3 = n / ne0 / ne1 / ne2;
++    const int step = get_local_size(0);
+ 
++    ulong n = (((ulong) i03 * ne02 + i02) * ne01 + i01) * ne00 + get_local_id(0);
++    uint i0, i1, i2, i3;
++    ulong off;
++    cpy_dst_seed(n, ne0, ne1, ne2, m0, s0, m1, s1, m2, s2, nb0, nb1, nb2, nb3, &i0, &i1, &i2, &i3, &off);
++
++    for (int i00 = get_local_id(0); i00 < ne00; i00 += step) {
+         global const int * src = (global int *)((global char *) src0 + i03*nb03 + i02*nb02 + i01*nb01 + i00*nb00);
+-        global int * out = (global int *)((global char *) dst + i0*nb0 + i1*nb1 + i2*nb2 + i3*nb3);
++        global int * out = (global int *)((global char *) dst + off);
+         out[0] = src[0];
++        cpy_dst_advance(step, ne0, ne1, ne2, nb0, nb1, nb2, nb3, &i0, &i1, &i2, &i3, &off);
+     }
+ }
+ 
+@@ -442,7 +509,8 @@ kernel void kernel_cpy_i32_f32(
+         ulong nb0,
+         ulong nb1,
+         ulong nb2,
+-        ulong nb3
++        ulong nb3,
++        ulong m0, uint s0, ulong m1, uint s1, ulong m2, uint s2
+ ) {
+     src0 = (global int *) ((global char *) src0 + offset0);
+     dst  = (global float *) ((global char *) dst  + offsetd);
+@@ -451,16 +519,18 @@ kernel void kernel_cpy_i32_f32(
+     const ulong i02 = get_group_id(1);
+     const ulong i03 = get_group_id(2);
+ 
+-    for (ulong i00 = get_local_id(0); i00 < ne00; i00 += get_local_size(0)) {
+-        const ulong n  = ((i03 * ne02 + i02) * ne01 + i01) * ne00 + i00;
+-        const ulong i0 = n % ne0;
+-        const ulong i1 = n / ne0 % ne1;
+-        const ulong i2 = n / ne0 / ne1 % ne2;
+-        const ulong i3 = n / ne0 / ne1 / ne2;
++    const int step = get_local_size(0);
+ 
++    ulong n = ((i03 * ne02 + i02) * ne01 + i01) * ne00 + get_local_id(0);
++    uint i0, i1, i2, i3;
++    ulong off;
++    cpy_dst_seed(n, ne0, ne1, ne2, m0, s0, m1, s1, m2, s2, nb0, nb1, nb2, nb3, &i0, &i1, &i2, &i3, &off);
++
++    for (int i00 = get_local_id(0); i00 < ne00; i00 += step) {
+         global const int * src = (global const int *) ((global char *) src0 + i00*nb00 + i01*nb01 + i02*nb02 + i03*nb03);
+-        global float * out = (global float *) ((global char *) dst + i0*nb0 + i1*nb1 + i2*nb2 + i3*nb3);
++        global float * out = (global float *)((global char *) dst + off);
+         out[0] = convert_float(src[0]);
++        cpy_dst_advance(step, ne0, ne1, ne2, nb0, nb1, nb2, nb3, &i0, &i1, &i2, &i3, &off);
+     }
+ }
+ 
+@@ -485,7 +555,8 @@ kernel void kernel_cpy_f32_i32(
+         ulong nb0,
+         ulong nb1,
+         ulong nb2,
+-        ulong nb3
++        ulong nb3,
++        ulong m0, uint s0, ulong m1, uint s1, ulong m2, uint s2
+ ) {
+     src0 = (global float *) ((global char *) src0 + offset0);
+     dst  = (global int *) ((global char *) dst  + offsetd);
+@@ -494,15 +565,17 @@ kernel void kernel_cpy_f32_i32(
+     const ulong i02 = get_group_id(1);
+     const ulong i03 = get_group_id(2);
+ 
+-    for (ulong i00 = get_local_id(0); i00 < ne00; i00 += get_local_size(0)) {
+-        const ulong n  = ((i03 * ne02 + i02) * ne01 + i01) * ne00 + i00;
+-        const ulong i0 = n % ne0;
+-        const ulong i1 = n / ne0 % ne1;
+-        const ulong i2 = n / ne0 / ne1 % ne2;
+-        const ulong i3 = n / ne0 / ne1 / ne2;
++    const int step = get_local_size(0);
++
++    ulong n = ((i03 * ne02 + i02) * ne01 + i01) * ne00 + get_local_id(0);
++    uint i0, i1, i2, i3;
++    ulong off;
++    cpy_dst_seed(n, ne0, ne1, ne2, m0, s0, m1, s1, m2, s2, nb0, nb1, nb2, nb3, &i0, &i1, &i2, &i3, &off);
+ 
++    for (int i00 = get_local_id(0); i00 < ne00; i00 += step) {
+         global const float * src = (global const float *) ((global char *) src0 + i00*nb00 + i01*nb01 + i02*nb02 + i03*nb03);
+-        global int * out = (global int *) ((global char *) dst + i0*nb0 + i1*nb1 + i2*nb2 + i3*nb3);
++        global int * out = (global int *)((global char *) dst + off);
+         out[0] = convert_int_rtz(src[0]);
++        cpy_dst_advance(step, ne0, ne1, ne2, nb0, nb1, nb2, nb3, &i0, &i1, &i2, &i3, &off);
+     }
+ }
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 69d48b75a..d2ddc7271 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -279,6 +279,27 @@ if (GGML_OPENCL AND NOT GGML_BACKEND_DL)
+     add_test(NAME test-opencl-image-limit COMMAND $<TARGET_FILE:test-opencl-image-limit> ${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp)
+ endif()
+ 
++# the generic copy kernels' destination coordinates (ggml-opencl-cpy-coords.h: the divisor
++# magic and the carried walk) and the copy dispatch's kernel choice (ggml-opencl-cpy-route.h),
++# plus a text audit of the kernels and the dispatch. Device-free.
++if (GGML_OPENCL AND NOT GGML_BACKEND_DL)
++    add_executable(test-opencl-cpy-route test-opencl-cpy-route.cpp)
++    target_include_directories(test-opencl-cpy-route PRIVATE
++        ${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl)
++    target_compile_definitions(test-opencl-cpy-route PRIVATE
++        CPY_ROUTE_OPENCL_SRC_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp"
++        CPY_ROUTE_CL_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/kernels/cpy.cl")
++    add_test(NAME test-opencl-cpy-route COMMAND $<TARGET_FILE:test-opencl-cpy-route>)
++    set_tests_properties(test-opencl-cpy-route PROPERTIES LABELS unit)
++    # compiled offline for bmg: the copy loop carries no math.inv (ocl, no GPU; a host
++    # without a usable ocloc skips)
++    add_test(NAME test-opencl-cpy-ocloc COMMAND
++        ${CMAKE_CURRENT_SOURCE_DIR}/test-opencl-cpy-ocloc.sh
++        ${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/kernels/cpy.cl
++        ${CMAKE_CURRENT_BINARY_DIR}/cpy-ocloc)
++    set_tests_properties(test-opencl-cpy-ocloc PROPERTIES SKIP_RETURN_CODE 77)
++endif()
++
+ # the MoE skip rule (an id of -1 reads no expert and the slot's dst row is zero):
+ # host-thread replays of kernel_moe_zero_dst's grid, the per-pair matvec's band branch
+ # and the fused epilogue's arithmetic, plus a text audit of every id-to-expert site and
+diff --git a/tests/test-opencl-cpy-ocloc.sh b/tests/test-opencl-cpy-ocloc.sh
+new file mode 100755
+index 000000000..4854e2a7e
+--- /dev/null
++++ b/tests/test-opencl-cpy-ocloc.sh
+@@ -0,0 +1,67 @@
++#!/bin/bash
++# Offline compile gate for the copy kernels: the per-element copy loop carries no math.inv.
++# The shipped text split the flat element ordinal with four 64-bit divides and modulos per
++# element (i0 = n % ne0, ...); Xe has no 64-bit integer divider, so each compiles to a
++# reciprocal (math.inv) plus a correction sequence, and the loop grew to ~936 instructions per
++# element. The kernels now split the ordinal once per work item with shifted magic multiplies
++# the host computes and carry the coordinates along the row.
++#
++# ocloc compiles the kernel file for the card family without a GPU. Measured with
++# ocloc 26.27.1 for bmg, the backend's build options:
++#   shipped text : kernel_cpy_f16_f16/f16_f32/f32_f16/f32_f32/i32_i32/i32_f32/f32_i32
++#                  1030-1048 instructions, 9 math.inv each; kernel_cpy_f32_f32_pack 1236, 13
++#   this text    : 692-705 instructions, 0 math.inv each; pack 907, 4 math.inv from its
++#                  row/lane setup (lsz/tpr, lid/tpr, row % ne01), once per work item
++# The seven type-pair kernels must carry 0; the pack kernel at most 4, its documented prologue.
++# Usage: test-opencl-cpy-ocloc.sh <cpy.cl> <work dir>
++# A host without a usable ocloc skips the case (exit 77).
++set -uo pipefail
++
++CL=${1:?usage: test-opencl-cpy-ocloc.sh <cpy.cl> <work dir>}
++WORK=${2:?usage: test-opencl-cpy-ocloc.sh <cpy.cl> <work dir>}
++OCLOC=${OCLOC:-/usr/bin/ocloc}
++DEV=${OCLOC_DEVICE:-bmg}
++OPTIONS="-cl-std=CL3.0 -cl-mad-enable -cl-unsafe-math-optimizations -cl-finite-math-only -cl-fast-relaxed-math"
++
++if ! [ -x "$OCLOC" ]; then
++    echo "SKIP: no $OCLOC (this check needs the offline compiler only, no GPU)"
++    exit 77
++fi
++rm -rf "$WORK"
++mkdir -p "$WORK/igc"
++
++IGC_ShaderDumpEnable=1 IGC_DumpToCustomDir="$WORK/igc" \
++    "$OCLOC" compile -device "$DEV" -file "$CL" -output "$WORK/k" -options "$OPTIONS" > "$WORK/compile.log" 2>&1
++rc=$?
++if [ $rc -ne 0 ]; then
++    echo "FAIL: $OCLOC compile for $DEV rejected the copy kernels (rc=$rc)"
++    grep -E " error" "$WORK/compile.log" | head -5
++    exit 1
++fi
++
++n=0; bad=0
++printf '%-26s %8s %6s\n' kernel instructions math.inv
++for a in "$WORK"/igc/*_entry_*.asm; do
++    [ -e "$a" ] || continue
++    kn=$(grep -m1 -oE '^//\.kernel [A-Za-z0-9_]+' "$a" | cut -d' ' -f2)
++    inst=$(grep -m1 -oE '^//\.instCount [0-9]+' "$a" | cut -d' ' -f2)
++    inv=$(grep -v '^ *//' "$a" | grep -cwE 'math\.inv')
++    case "$kn" in
++        kernel_cpy_f32_f32_pack) limit=4 ;;   # its row/lane setup, once per work item
++        kernel_cpy_f16_f16|kernel_cpy_f16_f32|kernel_cpy_f32_f16|kernel_cpy_f32_f32|\
++        kernel_cpy_i32_i32|kernel_cpy_i32_f32|kernel_cpy_f32_i32) limit=0 ;;
++        *) continue ;;                        # the flat, rows, t01 and run kernels never had the split
++    esac
++    n=$((n+1))
++    flag=""
++    [ "$inv" -gt "$limit" ] && { flag="  <-- FAIL (limit $limit)"; bad=$((bad+1)); }
++    printf '%-26s %8s %6s%s\n' "$kn" "${inst:-?}" "$inv" "$flag"
++done
++
++# a kernel the regex did not find would be a silent pass
++if [ $n -ne 8 ]; then
++    echo "FAIL: $n of the 8 copy kernels in the dump, the check would not cover them"
++    exit 1
++fi
++echo "ocloc ${DEV}: $((n-bad))/$n copy kernels within their math.inv limit"
++[ $bad -eq 0 ]
+diff --git a/tests/test-opencl-cpy-route.cpp b/tests/test-opencl-cpy-route.cpp
+new file mode 100644
+index 000000000..4e5569b7c
+--- /dev/null
++++ b/tests/test-opencl-cpy-route.cpp
+@@ -0,0 +1,342 @@
++// Device-free tests for the generic copy kernels' destination coordinates and for the copy
++// dispatch's kernel choice.
++//
++// The shipped kernel text split the flat element ordinal with four 64-bit divides and modulos
++// PER ELEMENT (i0 = n % ne0, ...) so that a strided destination got its stride right. Xe has
++// no 64-bit integer divider: each of the four compiles to a reciprocal and a correction
++// sequence, and the copy loop grew from ~36 to ~936 instructions per element - Inkling's
++// residual-stack writes (a strided [n_embd,1,4] destination view) ran 4.4x the production
++// build's time. The kernels now split the ordinal once per work item, in 32-bit shifted
++// magic multiplies the host computes (ggml-opencl-cpy-coords.h), and carry the coordinates
++// across the elements a work item walks. The results are the same bytes at the same places.
++//
++// T-C replays that arithmetic against exact division: the magic quotient for every divisor a
++// tensor dimension gives, the mulhi limb form against a 128-bit reference, and the carried
++// walk against the shipped formula for the shapes the model uses, every lane and step,
++// including destinations whose dim 0 is 1 (a wrap per step) and steps wider than a row.
++// T-R feeds the dispatch's own route predicate the real shapes: Inkling's residual stack must
++// stay on the generic kernel today (the flat path wants a contiguous destination, the rows
++// rule wants one shape) - the documented gap, which a later rows-form change would flip.
++// T-T reads the two sources: no kernel keeps the four-line split, and the dispatch sets the
++// magic pairs and asks the route predicate.
++//
++// No GPU, no OpenCL runtime.
++#include "ggml-opencl-cpy-coords.h"
++#include "ggml-opencl-cpy-route.h"
++
++#include <cstdio>
++#include <cstring>
++#include <fstream>
++#include <random>
++#include <sstream>
++#include <string>
++#include <vector>
++
++static int g_ok = 0;
++static int g_bad = 0;
++
++#define CHECK(cond, ...) do { if (cond) { ++g_ok; } else { std::printf("FAIL: "); std::printf(__VA_ARGS__); std::printf("\n"); ++g_bad; } } while (0)
++
++//------------------------------------------------------------------------------
++// T-C: the coordinate arithmetic
++//------------------------------------------------------------------------------
++
++static void t_divisors(void) {
++    // the magic quotient against exact division, for the divisors a dimension can be
++    std::vector<uint32_t> ds;
++    for (uint32_t d = 1; d <= 4096; ++d) {
++        ds.push_back(d);
++    }
++    for (uint32_t d : { 65521u, 100000u, 1000000u, 16777213u, 536870912u, 1073741824u, 2147483647u, 2147483646u }) {
++        ds.push_back(d);
++    }
++    std::mt19937_64 rng(109109);
++    for (uint32_t d : ds) {
++        const ggml_cl_cpy_div dv = ggml_cl_cpy_div_for(d);
++        std::vector<uint64_t> ns = { 0, 1, 2, (uint64_t) d - 1, (uint64_t) d, (uint64_t) d + 1,
++            2 * (uint64_t) d - 1, 2 * (uint64_t) d, 2 * (uint64_t) d + 1,
++            (uint64_t) 1 << 20, (uint64_t) 1 << 32, ((uint64_t) 1 << 32) + (uint64_t) d,
++            (((uint64_t) 1) << 63) - 1, (((uint64_t) 1) << 63) - 2 };
++        for (int i = 0; i < 120; ++i) {
++            ns.push_back(rng() >> (rng() % 64));
++        }
++        for (uint64_t n : ns) {
++            CHECK(ggml_cl_cpy_div_apply(n, dv) == n / (uint64_t) d,
++                  "divisor %u dividend %llu: %llu, exact %llu", d, (unsigned long long) n,
++                  (unsigned long long) ggml_cl_cpy_div_apply(n, dv), (unsigned long long) (n / d));
++            if (g_bad > 8) {
++                return;   // one family of failures is enough to read
++            }
++        }
++    }
++}
++
++static void t_mulhi(void) {
++    // the limb form of mul_hi(ulong, ulong) against a 128-bit product
++    std::mt19937_64 rng(4711);
++    for (int i = 0; i < 200000; ++i) {
++        uint64_t n = rng(), m = rng();
++        if (i % 5 == 0) { n >>= rng() % 64; }
++        if (i % 7 == 0) { m >>= rng() % 64; }
++        const uint64_t hi = (uint64_t) (__extension__ (((unsigned __int128) n * m) >> 64));
++        CHECK(ggml_cl_cpy_mulhi(n, m) == hi, "mulhi %llu * %llu: %llu, exact %llu",
++              (unsigned long long) n, (unsigned long long) m,
++              (unsigned long long) ggml_cl_cpy_mulhi(n, m), (unsigned long long) hi);
++        if (g_bad > 8) {
++            return;
++        }
++    }
++}
++
++struct t_shape {
++    const char * name;
++    int      ne[3];      // the destination's dims 0..2
++    uint64_t nb[4];      // the destination's strides
++    int      rows;       // ne1*ne2*ne3 of the source's row grid
++};
++
++static void t_walk(void) {
++    // the carried walk against the shipped per-element formula, over the shapes the model
++    // writes and the awkward ones: dim 0 of 1, a destination dim 0 below a local size, steps
++    // wider than the row, strides that are not multiples of a float
++    const int n_embd[] = { 768, 1024, 4096 };
++    std::vector<t_shape> shapes;
++    for (int e : n_embd) {
++        // Inkling's residual stack: a [n_embd, 4] source into a strided [n_embd, 1, 4] view
++        shapes.push_back({ "inkling-residual", { e, 1, 4 },
++            { 4, 4 * (uint64_t) e, 4 * (uint64_t) e * 16, 4 * (uint64_t) e * 64 }, 4 });
++    }
++    shapes.push_back({ "strided-rows", { 128, 4, 8 }, { 4, 512, 2048, 16384 }, 32 });
++    shapes.push_back({ "dim0-below-lsz", { 8, 3, 5 }, { 4, 32, 96, 96 }, 15 });
++    shapes.push_back({ "dim0-one", { 1, 7, 3 }, { 7, 7, 7, 7 }, 21 });
++    shapes.push_back({ "odd-strides", { 5, 9, 2 }, { 16, 5 * 16 + 4, 9 * (5 * 16 + 4) + 8, 96 }, 18 });
++    shapes.push_back({ "broadcast-dim1", { 64, 4, 1 }, { 4, 0, 4 * 64, 4 * 64 }, 4 });
++
++    for (const t_shape & s : shapes) {
++        const ggml_cl_cpy_div dv[3] = { ggml_cl_cpy_div_for((uint32_t) s.ne[0]),
++                                        ggml_cl_cpy_div_for((uint32_t) s.ne[1]),
++                                        ggml_cl_cpy_div_for((uint32_t) s.ne[2]) };
++        const uint64_t nrows = (uint64_t) s.ne[1] * s.ne[2] * s.rows;
++        const uint64_t nbits = nrows * (uint64_t) s.ne[0];
++        for (int step : { 1, 2, 7, 8, 32, 64, 128, 256 }) {
++            for (int lane : { 0, 19, 63, 94 }) {
++                // a work item starts at any row's base plus its lane and walks `step` on
++                for (uint64_t base = 0; base < nbits; base += (uint64_t) (s.ne[0] * (s.ne[1] + 3))) {
++                    const uint64_t n0 = base + (uint64_t) lane;
++                    if (n0 >= nbits) {
++                        break;
++                    }
++                    ggml_cl_cpy_coords c = ggml_cl_cpy_coords_seed(n0, s.ne, dv, s.nb);
++                    for (uint64_t n = n0; n < nbits; n += (uint64_t) step) {
++                        const ggml_cl_cpy_coords e = ggml_cl_cpy_coords_exact(n, s.ne, s.nb);
++                        CHECK(c.off == e.off && c.i0 == e.i0 && c.i1 == e.i1 && c.i2 == e.i2 && c.i3 == e.i3,
++                              "%s ne=[%d,%d,%d] step %d lane %d ordinal %llu: off %llu (i %u %u %u %u), exact %llu (i %u %u %u %u)",
++                              s.name, s.ne[0], s.ne[1], s.ne[2], step, lane, (unsigned long long) n,
++                              (unsigned long long) c.off, c.i0, c.i1, c.i2, c.i3,
++                              (unsigned long long) e.off, e.i0, e.i1, e.i2, e.i3);
++                        if (g_bad > 8) {
++                            return;
++                        }
++                        ggml_cl_cpy_coords_advance(&c, (uint32_t) step, s.ne, s.nb);
++                    }
++                }
++            }
++        }
++    }
++}
++
++//------------------------------------------------------------------------------
++// T-R: the dispatch's route predicate
++//------------------------------------------------------------------------------
++
++struct t_tensor {
++    int64_t ne[4];
++    size_t  nb[4];
++};
++
++// one route case: the four ne/nb arrays the predicate reads stay alive in the case
++struct t_route_case {
++    int64_t ne0[4], ne1[4];
++    size_t  nb0[4], nb1[4];
++    struct ggml_cl_cpy_route_args a;
++    t_route_case(int ts0, int ts1, const t_tensor & s, const t_tensor & d,
++            int flat_on = 1, int t01_on = 0) {
++        for (int i = 0; i < 4; ++i) {
++            ne0[i] = s.ne[i];
++            ne1[i] = d.ne[i];
++            nb0[i] = s.nb[i];
++            nb1[i] = d.nb[i];
++        }
++        a.ts0 = ts0;
++        a.ts1 = ts1;
++        a.ne0 = ne0;
++        a.nb0 = nb0;
++        a.nelem0 = (uint64_t) s.ne[0] * s.ne[1] * s.ne[2] * s.ne[3];
++        a.ne1 = ne1;
++        a.nb1 = nb1;
++        a.nelem1 = (uint64_t) d.ne[0] * d.ne[1] * d.ne[2] * d.ne[3];
++        a.flat_on = flat_on;
++        a.t01_on  = t01_on;
++        a.has_flat = 1;
++        a.has_rows = 1;
++        a.has_pack = 1;
++        a.has_t01  = 1;
++    }
++    enum ggml_cl_cpy_route_kind route() const {
++        return ggml_cl_cpy_route(&a);
++    }
++};
++
++static const char * t_route_name(enum ggml_cl_cpy_route_kind r) {
++    switch (r) {
++        case GGML_CL_CPY_ROUTE_FLAT:    return "flat";
++        case GGML_CL_CPY_ROUTE_ROWS:    return "rows";
++        case GGML_CL_CPY_ROUTE_T01:     return "t01";
++        case GGML_CL_CPY_ROUTE_PACK:    return "pack";
++        case GGML_CL_CPY_ROUTE_GENERIC: return "generic";
++    }
++    return "?";
++}
++
++static void t_route(void) {
++    // the flat path: contiguous both sides, equal element counts
++    {
++        const t_tensor s = { { 4096, 4, 1, 1 }, { 4, 16384, 65536, 65536 } };
++        const t_tensor d = { { 4096, 4, 1, 1 }, { 4, 16384, 65536, 65536 } };
++        const t_route_case c(0, 0, s, d);
++        CHECK(c.route() == GGML_CL_CPY_ROUTE_FLAT, "contiguous copy takes %s, expected flat", t_route_name(c.route()));
++        const t_route_case off(0, 0, s, d, 0);
++        CHECK(off.route() == GGML_CL_CPY_ROUTE_GENERIC,
++              "GGML_OPENCL_CPY_FLAT=0 takes %s, expected generic", t_route_name(off.route()));
++    }
++    // ggml_is_contiguous exempts an unused dimension: a destination whose dims 1..3 are 1 keeps
++    // padded strides there and still counts contiguous, so the copy takes the flat kernel
++    {
++        const t_tensor s = { { 4096, 1, 1, 1 }, { 4, 16384, 16384, 16384 } };
++        const t_tensor d = { { 4096, 1, 1, 1 }, { 4, 65536, 65536, 65536 } };
++        const t_route_case c(0, 0, s, d);
++        CHECK(c.route() == GGML_CL_CPY_ROUTE_FLAT, "padded single-row copy takes %s, expected flat",
++              t_route_name(c.route()));
++    }
++    // the rows path: one shape, rows contiguous on both sides, rows over 256 long
++    {
++        const t_tensor s = { { 4096, 8, 2, 1 }, { 4, 16384, 131072, 262144 } };
++        const t_tensor d = { { 4096, 8, 2, 1 }, { 4, 16384, 200000, 400000 } };
++        const t_route_case c(0, 0, s, d);
++        CHECK(c.route() == GGML_CL_CPY_ROUTE_ROWS, "strided-row copy takes %s, expected rows", t_route_name(c.route()));
++    }
++    // the transpose path: an eligible (0,1) swap, only with its knob on
++    {
++        const t_tensor s = { { 128, 512, 1, 1 }, { 2048, 4, 262144, 262144 } };
++        const t_tensor d = { { 128, 512, 1, 1 }, { 4, 512, 262144, 262144 } };
++        const t_route_case off(0, 0, s, d, 1, 0);
++        const t_route_case on(0, 0, s, d, 1, 1);
++        CHECK(on.route() == GGML_CL_CPY_ROUTE_T01,
++              "(0,1)-swap copy with the transpose knob on takes %s, expected t01", t_route_name(on.route()));
++        CHECK(off.route() == GGML_CL_CPY_ROUTE_GENERIC,
++              "(0,1)-swap copy with the transpose knob off takes %s, expected generic", t_route_name(off.route()));
++    }
++    // the pack path: f32 -> f32 with a row shorter than 32 elements, a strided destination
++    {
++        const t_tensor s = { { 16, 4, 1, 1 }, { 4, 64, 256, 256 } };
++        const t_tensor d = { { 16, 4, 1, 1 }, { 4, 256, 1024, 1024 } };
++        const t_route_case c(0, 0, s, d);
++        CHECK(c.route() == GGML_CL_CPY_ROUTE_PACK, "short-row copy takes %s, expected pack", t_route_name(c.route()));
++    }
++    // the generic path: the two shapes differ, so the flat and the rows rules refuse it and
++    // the destination is a strided view. Inkling's residual stack: the source is [n_embd, 4]
++    // and the destination a [n_embd, 1, 4] view of a larger buffer. Documented gap: today this
++    // runs the generic kernel; a rows-form change would take it.
++    for (int e : { 768, 1024, 4096 }) {
++        const t_tensor s = { { e, 4, 1, 1 }, { 4, 4 * (size_t) e, 16 * (size_t) e, 16 * (size_t) e } };
++        const t_tensor d = { { e, 1, 4, 1 }, { 4, 16 * (size_t) e, 16 * (size_t) e, 64 * (size_t) e } };
++        const t_route_case c(0, 0, s, d);
++        CHECK(c.route() == GGML_CL_CPY_ROUTE_GENERIC, "residual stack n_embd %d takes %s, expected generic",
++              e, t_route_name(c.route()));
++    }
++    // a type pair the optional kernels do not cover runs the generic one
++    {
++        const t_tensor s = { { 4096, 4, 1, 1 }, { 4, 16384, 65536, 65536 } };
++        const t_tensor d = { { 4096, 1, 4, 1 }, { 4, 16384, 16384, 65536 } };
++        const t_route_case c(0, 1 /* f16 */, s, d);
++        CHECK(c.route() == GGML_CL_CPY_ROUTE_GENERIC, "f32 -> f16 padded copy takes %s, expected generic",
++              t_route_name(c.route()));
++    }
++    // the kernels a device did not build are not routes
++    {
++        const t_tensor s = { { 4096, 4, 1, 1 }, { 4, 16384, 65536, 65536 } };
++        const t_tensor d = { { 4096, 4, 1, 1 }, { 4, 16384, 65536, 65536 } };
++        t_route_case c(0, 0, s, d);
++        c.a.has_flat = 0;
++        CHECK(c.route() == GGML_CL_CPY_ROUTE_ROWS,
++              "a build without the flat kernel keeps the row-mapped path: %s, expected rows", t_route_name(c.route()));
++    }
++}
++
++//------------------------------------------------------------------------------
++// T-T: the sources' text
++//------------------------------------------------------------------------------
++
++static std::string t_slurp(const char * path) {
++    std::ifstream f(path, std::ios::binary);
++    std::stringstream ss;
++    ss << f.rdbuf();
++    return ss.str();
++}
++
++// a kernel's text, from 'kernel void <name>(' to the line holding its closing brace alone
++static std::string t_kernel(const std::string & text, const char * name) {
++    const std::string head = std::string("kernel void ") + name + "(";
++    const size_t p = text.find(head);
++    if (p == std::string::npos) {
++        return std::string();
++    }
++    const size_t end = text.find("\n}\n", p);
++    return text.substr(p, end == std::string::npos ? std::string::npos : end - p);
++}
++
++static void t_text(void) {
++    const std::string cl = t_slurp(CPY_ROUTE_CL_PATH);
++    CHECK(!cl.empty(), "cannot read the copy kernels' source");
++    const char * names[] = {
++        "kernel_cpy_f16_f16", "kernel_cpy_f16_f32", "kernel_cpy_f32_f16", "kernel_cpy_f32_f32",
++        "kernel_cpy_i32_i32", "kernel_cpy_f32_f32_pack", "kernel_cpy_i32_f32", "kernel_cpy_f32_i32",
++    };
++    for (const char * nm : names) {
++        const std::string k = t_kernel(cl, nm);
++        CHECK(!k.empty(), "%s: not in the copy kernels' source", nm);
++        if (k.empty()) {
++            continue;
++        }
++        CHECK(k.find("n % ne0") == std::string::npos && k.find("n / ne0") == std::string::npos,
++              "%s: keeps the per-element ordinal split", nm);
++        CHECK(k.find("cpy_dst_seed(") != std::string::npos, "%s: does not split the ordinal with cpy_dst_seed", nm);
++        CHECK(k.find("cpy_dst_advance(") != std::string::npos, "%s: does not carry the coordinates with cpy_dst_advance", nm);
++        CHECK(k.find("ulong m0, uint s0, ulong m1, uint s1, ulong m2, uint s2") != std::string::npos,
++              "%s: takes no magic pairs for the destination's divisors", nm);
++    }
++    const std::string disp = t_slurp(CPY_ROUTE_OPENCL_SRC_PATH);
++    CHECK(disp.find("ggml_cl_cpy_route(&rt)") != std::string::npos,
++          "the copy dispatch does not ask the route predicate");
++    CHECK(disp.find("route == GGML_CL_CPY_ROUTE_FLAT") != std::string::npos &&
++          disp.find("route == GGML_CL_CPY_ROUTE_ROWS") != std::string::npos &&
++          disp.find("route == GGML_CL_CPY_ROUTE_T01") != std::string::npos &&
++          disp.find("route == GGML_CL_CPY_ROUTE_PACK") != std::string::npos,
++          "the copy dispatch does not switch on the route predicate");
++    int magic_sites = 0;
++    for (size_t p = disp.find("ggml_cl_cpy_div_for("); p != std::string::npos;
++         p = disp.find("ggml_cl_cpy_div_for(", p + 1)) {
++        ++magic_sites;
++    }
++    CHECK(magic_sites >= 3, "the dispatch computes the magic pairs at %d sites, expected 3", magic_sites);
++}
++
++int main() {
++    t_divisors();
++    t_mulhi();
++    t_walk();
++    t_route();
++    t_text();
++    std::printf("test-opencl-cpy-route: %d ok, %d failed\n", g_ok, g_bad);
++    return g_bad ? 1 : 0;
++}
+diff --git a/tests/test-conv-store.cpp b/tests/test-conv-store.cpp
+index e77ae4721..263edc556 100644
+--- a/tests/test-conv-store.cpp
++++ b/tests/test-conv-store.cpp
+@@ -459,7 +459,7 @@ static void test_text(const char * inkling_path, const char * opencl_path, const
+     check_bytes("C4", "dyn_conv.cl", ok_dyn, dyn, 4484, 0x8365148eb37718a7ull);
+     check_bytes("C5", "conv_direct.cl", ok_direct, direct, 7149, 0xbcf151a9c57d1da9ull);
+     check_bytes("C6", "set_rows.cl", ok_rows, set_rows, 23516, 0xb12a6c07745faf9eull);
+-    check_bytes("C7", "cpy.cl", ok_cpy, cpy, 16357, 0x080eb737c578ceadull);
++    check_bytes("C7", "cpy.cl", ok_cpy, cpy, 19729, 0x5810a5df71a60928ull);
+ }
+ 
+ // ---------------------------------------------------------------- T6-P: controls
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -16,6 +16,8 @@
+ #include "ggml-opencl-fa-paged.h"
+ #include "ggml-opencl-fa-bias-route.h"   // 0212: the indexed-bias decode route, a pure function (CPU-testable)
+ #include "ggml-opencl-cpy-t01.h"
++#include "ggml-opencl-cpy-coords.h"   // the copy kernels' division-free coordinates, pure (CPU-testable)
++#include "ggml-opencl-cpy-route.h"    // the copy dispatch's kernel choice, pure (CPU-testable)
+ #include "ggml-opencl-q8-2d.h"   // 0220: the dense Q8_0 2D GEMM's gate and launch shape, pure
+ #include "ggml-opencl-gdn-shape.h"   // 0228: the Intel GDN kernel's shape check, pure (CPU-testable)
+ #include "ggml-opencl-soa-route.h"   // 0230: the split conversion's write route, pure (CPU-testable)
+@@ -26936,6 +26938,16 @@
+     CL_CHECK(clSetKernelArg(kernel, 18, sizeof(cl_ulong), &nb2));
+     CL_CHECK(clSetKernelArg(kernel, 19, sizeof(cl_ulong), &nb3));
+ 
++    const ggml_cl_cpy_div cd0 = ggml_cl_cpy_div_for((uint32_t) ne0);
++    const ggml_cl_cpy_div cd1 = ggml_cl_cpy_div_for((uint32_t) ne1);
++    const ggml_cl_cpy_div cd2 = ggml_cl_cpy_div_for((uint32_t) ne2);
++    CL_CHECK(clSetKernelArg(kernel, 20, sizeof(cl_ulong), &cd0.mul));
++    CL_CHECK(clSetKernelArg(kernel, 21, sizeof(cl_uint),  &cd0.sh));
++    CL_CHECK(clSetKernelArg(kernel, 22, sizeof(cl_ulong), &cd1.mul));
++    CL_CHECK(clSetKernelArg(kernel, 23, sizeof(cl_uint),  &cd1.sh));
++    CL_CHECK(clSetKernelArg(kernel, 24, sizeof(cl_ulong), &cd2.mul));
++    CL_CHECK(clSetKernelArg(kernel, 25, sizeof(cl_uint),  &cd2.sh));
++
+     const int nth = MIN(64, ne00);
+ 
+     size_t global_work_size[] = {(size_t)ne01*nth, (size_t)ne02, (size_t)ne03};
+@@ -56420,10 +56432,34 @@
+         const char * e = getenv("GGML_OPENCL_CPY_FLAT");
+         return !(e && e[0] == '0');
+     }();
+-    if (cpy_flat_on && backend_ctx->kernel_cpy_f32_f32_flat != nullptr &&
+-        src0t == GGML_TYPE_F32 && src1t == GGML_TYPE_F32 &&
+-        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) &&
+-        ggml_nelements(src0) == ggml_nelements(src1)) {
++    static const char * ct_env = getenv("GGML_OPENCL_CPY_TRANSPOSE");
++    const bool ct_on = ct_env != nullptr && atoi(ct_env) != 0;
++    const cl_kernel kt = backend_ctx->kernel_cpy_f32_f32_t01;
++
++    // the kernel choice as one pure predicate: the unit test feeds it a graph node's real shapes
++    // and strides, so a wrong dispatch change goes red there (ggml-opencl-cpy-route.h)
++    struct ggml_cl_cpy_route_args rt;
++    const int64_t rt_ne0[4] = { ne00, ne01, ne02, ne03 };
++    const size_t  rt_nb0[4] = { (size_t) nb00, (size_t) nb01, (size_t) nb02, (size_t) nb03 };
++    const int64_t rt_ne1[4] = { ne10, ne11, ne12, ne13 };
++    const size_t  rt_nb1[4] = { (size_t) nb10, (size_t) nb11, (size_t) nb12, (size_t) nb13 };
++    rt.ts0    = (int) src0t;
++    rt.ts1    = (int) src1t;
++    rt.ne0    = rt_ne0;
++    rt.nb0    = rt_nb0;
++    rt.nelem0 = (uint64_t) ggml_nelements(src0);
++    rt.ne1    = rt_ne1;
++    rt.nb1    = rt_nb1;
++    rt.nelem1 = (uint64_t) ggml_nelements(src1);
++    rt.flat_on = cpy_flat_on ? 1 : 0;
++    rt.t01_on  = ct_on ? 1 : 0;
++    rt.has_flat = backend_ctx->kernel_cpy_f32_f32_flat != nullptr;
++    rt.has_rows = backend_ctx->kernel_cpy_f32_f32_rows != nullptr;
++    rt.has_pack = backend_ctx->kernel_cpy_f32_f32_pack != nullptr;
++    rt.has_t01  = kt != nullptr;
++    const ggml_cl_cpy_route_kind route = ggml_cl_cpy_route(&rt);
++
++    if (route == GGML_CL_CPY_ROUTE_FLAT) {
+         cl_kernel k = backend_ctx->kernel_cpy_f32_f32_flat;
+         const cl_ulong nelem = (cl_ulong) ggml_nelements(src0);
+         const cl_ulong n4    = nelem / 4;
+@@ -56449,11 +56485,7 @@
+     // the recurrent-state snapshot planes mem_size rows apart): the row-mapped kernel gives each
+     // row one workgroup of at most 64 items, so a few long rows run on a few compute units.
+     // Spread each row over the device instead. Short rows stay on the row-mapped kernels.
+-    if (cpy_flat_on && backend_ctx->kernel_cpy_f32_f32_rows != nullptr &&
+-        src0t == GGML_TYPE_F32 && src1t == GGML_TYPE_F32 &&
+-        ggml_are_same_shape(src0, src1) &&
+-        nb00 == sizeof(float) && nb10 == sizeof(float) &&
+-        ne00 >= 256) {
++    if (route == GGML_CL_CPY_ROUTE_ROWS) {
+         cl_kernel k = backend_ctx->kernel_cpy_f32_f32_rows;
+ 
+         CL_CHECK(clSetKernelArg(k,  0, sizeof(cl_mem),   &extra0->data_device));
+@@ -56487,9 +56519,6 @@
+     // source's fastest dimension, writes coalesced over the destination's. Unset, the pack kernel
+     // takes it exactly as before. The strides are checked for the form the kernel indexes.
+     {
+-        static const char * ct_env = getenv("GGML_OPENCL_CPY_TRANSPOSE");
+-        const bool ct_on = ct_env != nullptr && atoi(ct_env) != 0;
+-        const cl_kernel kt = backend_ctx->kernel_cpy_f32_f32_t01;
+         // the kernel indexes one token's slab as a stamp: src + gz*s_nb2 + dim0*s_nb0 + dim1*s_nb1,
+         // so the token stride must be the slab's float count (ne00*ne01, whatever the source's
+         // internal strides) and the dim-3 stride must step by the dim-2 count. The earlier form
+@@ -56513,7 +56542,7 @@
+                     nb03 == nb02 * (cl_ulong) ne02,
+                     ne00, ne01, ne02, ne03, nb00, nb01, nb02, nb03, nb10, nb11, nb12, nb13);
+         }
+-        if (ct_on && kt != nullptr && ct_src) {
++        if (route == GGML_CL_CPY_ROUTE_T01) {
+             static bool ct_logged = false;
+             if (!ct_logged) {
+                 ct_logged = true;
+@@ -56565,9 +56594,9 @@
+                     kernel = backend_ctx->kernel_cpy_f32_f16;
+                     break;
+                 case GGML_TYPE_F32:
+-                    kernel = (ne00 < 32 && backend_ctx->kernel_cpy_f32_f32_pack)
+-                                       ? backend_ctx->kernel_cpy_f32_f32_pack
+-                                       : backend_ctx->kernel_cpy_f32_f32;
++                    kernel = (route == GGML_CL_CPY_ROUTE_PACK)
++                                   ? backend_ctx->kernel_cpy_f32_f32_pack
++                                   : backend_ctx->kernel_cpy_f32_f32;
+                     break;
+                 default:
+                     GGML_ASSERT(false && "not implemented");
+@@ -56623,6 +56652,18 @@
+     CL_CHECK(clSetKernelArg(kernel, 18, sizeof(cl_ulong), &nb12));
+     CL_CHECK(clSetKernelArg(kernel, 19, sizeof(cl_ulong), &nb13));
+ 
++    // the destination's divisors as the magic pairs the kernel's coordinate split uses: a
++    // divider would be a reciprocal and a correction sequence on these cards
++    const ggml_cl_cpy_div cd0 = ggml_cl_cpy_div_for((uint32_t) ne10);
++    const ggml_cl_cpy_div cd1 = ggml_cl_cpy_div_for((uint32_t) ne11);
++    const ggml_cl_cpy_div cd2 = ggml_cl_cpy_div_for((uint32_t) ne12);
++    CL_CHECK(clSetKernelArg(kernel, 20, sizeof(cl_ulong), &cd0.mul));
++    CL_CHECK(clSetKernelArg(kernel, 21, sizeof(cl_uint),  &cd0.sh));
++    CL_CHECK(clSetKernelArg(kernel, 22, sizeof(cl_ulong), &cd1.mul));
++    CL_CHECK(clSetKernelArg(kernel, 23, sizeof(cl_uint),  &cd1.sh));
++    CL_CHECK(clSetKernelArg(kernel, 24, sizeof(cl_ulong), &cd2.mul));
++    CL_CHECK(clSetKernelArg(kernel, 25, sizeof(cl_uint),  &cd2.sh));
++
+     if (kernel == backend_ctx->kernel_cpy_f32_f32_pack) {
+         const int maxwg = (int)backend_ctx->get_kernel_workgroup_size(kernel);
+         const int base  = MIN(64, maxwg);
+@@ -56724,6 +56765,16 @@
+     CL_CHECK(clSetKernelArg(kernel, 18, sizeof(cl_ulong), &pnb2));
+     CL_CHECK(clSetKernelArg(kernel, 19, sizeof(cl_ulong), &pnb3));
+ 
++    const ggml_cl_cpy_div cd0 = ggml_cl_cpy_div_for((uint32_t) ne10);
++    const ggml_cl_cpy_div cd1 = ggml_cl_cpy_div_for((uint32_t) ne11);
++    const ggml_cl_cpy_div cd2 = ggml_cl_cpy_div_for((uint32_t) ne12);
++    CL_CHECK(clSetKernelArg(kernel, 20, sizeof(cl_ulong), &cd0.mul));
++    CL_CHECK(clSetKernelArg(kernel, 21, sizeof(cl_uint),  &cd0.sh));
++    CL_CHECK(clSetKernelArg(kernel, 22, sizeof(cl_ulong), &cd1.mul));
++    CL_CHECK(clSetKernelArg(kernel, 23, sizeof(cl_uint),  &cd1.sh));
++    CL_CHECK(clSetKernelArg(kernel, 24, sizeof(cl_ulong), &cd2.mul));
++    CL_CHECK(clSetKernelArg(kernel, 25, sizeof(cl_uint),  &cd2.sh));
++
+     int max_local_size = backend_ctx->get_kernel_workgroup_size(kernel);
+ 
+     const int nth = MIN(max_local_size, ne00);

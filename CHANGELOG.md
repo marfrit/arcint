@@ -18,6 +18,181 @@ plugin patch series, its patch level part of the package version (`+p1` …
 was retired in 0.8.0. Citations "DESIGN §x" in the entries before 0.8.0
 point into `DESIGN.md` at the tag `openvino-history` (`docs/history.md`).
 
+## 1.9.2 — 2026-12-10
+
+GPT-OSS speaks its own chat format: the Harmony dialect is recognised from the served template, its reasoning lands in
+`reasoning_content` and its tool calls are parsed and replayed. The looped Qwen models of the loop work load and serve
+(patches 0406-0427; a looped 27B is admitted as the agent and answers unlooped unless a unit opts in with
+`--llama-qwen35-loop-passes`). A `reasoning_effort` that a template's closed set does not name goes to the nearest level
+it does name. The copy kernels split a destination coordinate once and carry it (0429), and Inkling's residual-stack
+writes take the rows copy kernel (0432); the 1.9.1 Inkling decode gap is explained. Q5_0 experts run on the card's
+MUL_MAT_ID arms (0436), a bf16 table on GET_ROWS (0437), and three fusions take GPT-OSS's bias and routing chains
+(0438-0440). Inkling's two slow decode paths are fixed (0441, 0442). A host with more than one card refuses a start that
+names none, and `--llama-allow-spill` is a budget in GiB. The series is 287 patches (250 in 1.9.1). The units are the
+operator's.
+
+**Runtime dependency:** as in 1.9.1: llama.cpp `74e7f44` (ggml-org/llama.cpp, 2026-12-03) with
+`contrib/llama.cpp/patches` applied in byte order (`apply-series.sh`), compiled into arcint; the host needs the
+OpenCL ICD loader and Intel's compute runtime.
+
+**Read first — what changes with no switch set:**
+- **A host with more than one card refuses a start that names none** (`code`). 1.9.1 logged a warning and loaded
+  on GPU.0 alone; on a two-card host a model that did not fit then spilled off the card into system memory that no
+  process figure showed. The start now stops with a message that lists every visible card (its platform:device
+  address, name and total memory), says which one is GPU.0, and names both ways out: `--device GPU.N` (or a
+  device-name substring) or `ZE_AFFINITY_MASK`. A single-card host, and a start that names a card, behave as before.
+  A unit file on a multi-card host that relied on the GPU.0 default must name its card before upgrading.
+- **`--llama-allow-spill` takes a budget in GiB** (`code`). It was a bare switch that turned the quota refusal into
+  an unbounded go-ahead. A start that does not fit the card now goes ahead only when the host's MemAvailable minus
+  the budget leaves at least 2 GiB; without a readable MemAvailable the start is refused. The budget is checked
+  against the host's memory only: 1.9.2 does not compare it with the amount that does not fit, so a larger spill than
+  the budget still starts (Known items). The refusal names available, budget and floor. `0` is off (the refusal, as
+  before). A bare `--llama-allow-spill`, or a value that is not a number, now fails at parse with the syntax: a unit
+  that carried the bare flag must give it a number.
+- **`reasoning_effort` outside a template's closed set maps to the nearest level** (`code`; served smoke
+  `measured-here`, Arc Pro B70, Qwen4-35B-A3B). A template that raises on any `reasoning_effort` outside a tuple it
+  names (Qwen4-35B-A3B: `xhigh`, `high`, `low`, `off`) answered a client's `medium` with the template's exception as
+  a 400. The set is read from the template's own raising guard; a level outside it renders at the nearest one with
+  one WARN line a request (`medium` -> `high`, `minimal` -> `low`, `max` / `ultra` -> `xhigh`; `none`, `off`,
+  `false`, `0`, `disabled` -> `off`; ties go up; any letter case). A word with no level answers 400 naming the set.
+  The client's own `chat_template_kwargs.enable_thinking` wins in both directions. `/props` publishes the set as
+  `chat_template_caps.reasoning_effort_set`. A guard that only sets a default, Qwen3.8's guard on a resolved value
+  and Inkling's map are not closed sets and are unchanged. On the card: the set on `/props`, `medium`, `minimal`,
+  `HIGH`, `none`, `enable_thinking` true against `none`, the kwarg form and the Responses route's
+  `reasoning.effort` answered right with the expected WARN lines; `turbo` a 400 naming the set.
+- **GPT-OSS's Harmony format** (`code`). GPT-OSS's GGUF carries a Harmony template that arcint did not know: the
+  model landed at the neutral dialect, its analysis channel and framing came back as content and no tool call was
+  parsed. The template probe now recognises Harmony and the served template wins over the admission table. The
+  analysis channel goes to `reasoning_content`, the final channel to `content`, streamed and whole through the same
+  machine. A call block (`to=functions.NAME`, either order of recipient and channel, an optional bare reply-type
+  word, closed by the block closer or the call marker) becomes a tool call; a name outside the declared tools is a
+  reject, never a synthesized call. A turn that stops on the call marker (an end-of-generation token of that
+  vocabulary) is a complete call on all three answer paths, so `finish_reason` is `tool_calls` and the Responses
+  item is completed. The stream holds back a call block's header until its recipient is known. A replayed call turn
+  carries its reasoning in the `thinking` field the template reads, and loses its `content`, as upstream's parser
+  does. GPT-OSS is admitted at the `runs` tier (no size row); a `runs` unit whose dialect is Harmony builds its
+  renderer material. The fourteen non-Harmony golden stream rows are byte-identical. Served on the Arc Pro B70
+  (`measured-here`, a development build of the dialect on 1.9.1's series): a weather call comes back as `tool_calls`
+  with its arguments and no marker in the text, whole and streamed, and the turn with the tool's result is answered.
+- **The looped Qwen models load** (0406-0427, `code`). The `qwen4exp_loop` and `qwen35_loop` architectures (the
+  trunk run T times with a runtime adapter at every projection, per-pass state and the MTP tap) are carried onto
+  the 74e7f44 pin. A looped 27B file is admitted as the 27B agent (its 64 physical blocks; the slot space is
+  reported on `/props` as `state_rows`) and refuses GDN replay out loud. `--llama-qwen35-loop-passes N` sets the
+  served pass count (0, the default, is one pass: a looped file served without the switch answers unlooped; 1 to 4
+  served, the trained count is 4); the memory reserve stays the load-time `LLAMA_QWEN35_LOOP_PASSES`, and a changed
+  count clears the context so the next request re-prefills. The request's decode line names the pass count on
+  every arm. `llama-perplexity` and `llama-bench` take `--loop-passes N` (0428). The converter tools turn the loop
+  adapters into GGUFs. No card row of a looped trunk in this release.
+
+**The copy kernels and the 1.9.1 Inkling decode gap** (Inkling 2 Mini, Arc Pro B70 uncapped, 275 W):
+- **The gap was one greedy cell** (`measured-here`, 10 requests an arm over 5 prompts at the model card's sampling,
+  1,024 tokens each, the same window). 1.9.1 against the 1.8.x production build: 50.63 against 52.14 t/s (-2.9 %),
+  DSpark acceptance 0.303 against 0.290, verify steps a token 0.525 against 0.536, a verify step 37.61 against
+  35.78 ms. The -8.1 % of 1.9.1's Known items was the one greedy 4k cell; at the card's sampling the acceptance is
+  level and the difference is the verify step's kernel time.
+- **The copy kernels split the destination ordinal once and carry it** (0429, `code`): the generic copy kernels did
+  four 64-bit divides and modulos an element (upstream #32251's form; Xe emulates each), 1,030 to 1,048 instructions
+  a kernel. They now seed the coordinates once a work item from a host-computed magic multiply and carry them by the
+  stride deltas: the same bytes at the same places for any step and any strides; offline ISA for the B70's family
+  692-705 instructions and no emulated divide in the seven type-pair kernels; device-free cells replay the carry
+  against exact division. 0432 gives Inkling's three residual-stack writes the destination's three-dimensional form,
+  so the copy dispatch sends them to the rows kernel; 0435 adds that strided copy to the op suite. An earlier fix of
+  the same cost, measured on the card against 1.9.1 in the same window, took the f32 copy from 1.576 to 0.306 ms a
+  verify step and Inkling's kernel time a token from 20.50 to 19.63 ms (-4.2 %); 0429 replaced it before release.
+  The release candidate against 1.9.1 is under "Card evidence" below.
+- **The attention rotation stays** (`measured-here`, the same build with the rotation forced off by
+  `LLAMA_ATTN_ROT_DISABLE=1` against on). The four `kernel_fwht` launches a verify step are upstream's Hadamard
+  rotation of the quantized KV cache, which the 1.8.x build does not run. KL against the CPU base with it on
+  against off: 0.0053 against 0.0083 nats at 2k (same top-1 97.36 % against 96.68 %), 0.0095 against 0.0153 at 32k
+  (97.54 % against 96.69 %); off reproduces the 1.8.x build's numbers exactly. Decode at the card's sampling +0.6 %
+  with it on (the better acceptance pays its 0.42 ms a verify step). It is the better KL, so it stays.
+
+**The patches** (`code`; the device-free cells run in the recipe's unit tests):
+- 0430: the indexed bias table declares its layout beside the table (head-major or bins-major) and both consumers
+  ask one decision, so a model whose bins equal its heads cannot mis-gather.
+- 0431: the ten Adreno-only expert matvecs skip ids below zero, as every other arm does since 1.9.1.
+- 0433: a failed OpenCL call names the op of the last dispatch or transfer, its bytes in flight, the backend's
+  resident count and the device's total.
+- 0434: the device's free memory comes from the card's own used figure (the driver's region query on a render fd
+  the process holds, then a sysfs counter, then the 1 GiB capacity fallback), shared with the loan book.
+- 0436: Q5_0 experts on the MUL_MAT_ID card arms (the flat matvec for a few tokens and the int8 tile for many), the
+  arm decision as one pure function with its cells; for GPT-OSS 20B's Q5_0 file (GitHub Discussion #12).
+  Served on the B70 in the release candidate: the answers right ("Card evidence").
+- 0437: GET_ROWS for a bf16 table (the device holds bf16 as f16 after upload, so the f16 kernel reads it).
+- 0438: the MoE bias + GLU epilogue fuses on a one-token decode graph too (mxfp4 experts at one token excepted).
+  Decode 105.17 -> 106.53 t/s (`measured-here`, B70, GPT-OSS 20B whole-file Q5_0, 25 of 25 layers on the card,
+  temperature 0).
+- 0439: the dense matvec's bias add folds into the store (`GGML_OPENCL_FUSE_MM_BIAS`, default on). Decode 106.07 ->
+  108.82 t/s, temperature-0 output byte-identical (`measured-here`, B70, GPT-OSS 20B Q5_0, off and on in one window).
+- 0440: GPT-OSS's routing tops (bias add, argsort, gather, softmax over k) as one kernel, the fusion catalogue's
+  last entry. Decode 106.19 -> 108.08 t/s, 384 fused members, temperature-0 output byte-identical
+  (`measured-here`, B70, GPT-OSS 20B Q5_0, off and on in one window). Across the three, GPT-OSS 20B's decode
+  went from 105.2 to 108.1 t/s.
+- 0441: Inkling's F32 table product (K = 16) gets its own Intel-only kernel with subgroup block reads, off the tiled
+  GEMM. `measured-here`, B70: 3.38 against 6.05 us a launch at 24 columns, the KL at 2k and the temperature-0 output
+  bytes unchanged.
+- 0442: the conv + add fusion takes Inkling's sites whose filter comes from the graph; the nodes between the pair run
+  first. `measured-here`, B70: the fused launch 4 % less time in the op suite's perf row, the KL at 2k unchanged.
+- 0355 (its cell note), 0363 and 0405 (labels): wording only.
+- The sdcpp and whisper recipes name the 74e7f44 pin (they named 3e4dfa8); neither binary was rebuilt.
+
+**Card evidence of the release candidate** (`measured-here`, Arc Pro B70 at its default 275 W, against the 1.9.1 package
+in the same windows; speeds are two runs an arm, interleaved, unless stated):
+- **The release gate** changed during this release's check (`DESIGN.md` §5). Under the old rule, the CSV task perfect in
+  each of three runs, the release candidate failed on Qwen4-35B-A3B (0, 10 and 0 of 10 cases; 1.9.1 in the same window
+  5, 5 and 10, which fails it too) and on Qwen3.8-Flash-Next (0, 10, 8; 1.9.1 10, 10 and 0, the 0 an answer whose second
+  code block scores 10). The operator replaced it the same day: the KL against the last release along the served decode
+  path decides, and an answer task run 10 times an arm fails only when significantly worse, an answer's best code block
+  scored. The release candidate passes that: the KL rows below, and perfect CSV runs on Qwen4-35B-A3B 5 of 10 against 5
+  of 10, on Qwen3.8-Flash-Next 8 against 7.
+- **Qwen4-35B-A3B** at its 524,288-token context: the decode path's logits (4-token graphs, 4 contexts of 2,048
+  tokens) match 1.9.1's, KL 0.000000 and the same top token 100 % in every run. Four short facts right, the needle at
+  100k of a 120k prompt found, no DOWNGRADE line. Prefill 1,530 against 1,524 t/s at 4k and 1,260 against 1,256 at 32k,
+  greedy decode at 4k 76.1 against 75.1. The load is tight: 335 MiB of the card's 32,656 free at the lowest point
+  (1.9.1: 346).
+- **Qwen3.8-Flash-Next**: the decode path through the expert cache as served (3 contexts of 2,048 tokens) matches
+  1.9.1's, KL 0.000000 and the same top token 100 %. Four short facts right, the needle at 64k of an 80k prompt found,
+  no new DOWNGRADE line (one prompt-only line, `MUL_MAT f32 k=2560 cols=16+ generic`, as in 1.9.1). Prefill at 32k 668.5
+  against 657.0 t/s, inside the spread. Greedy decode at 4k read 43.2 against 39.1 t/s; no change explains it and the KL
+  runs' time a pass is level, so it is not claimed as a gain.
+- **Inkling 2 Mini**, 10 requests an arm of 512 tokens at the model card's sampling: 53.64 against 49.55 t/s; a verify
+  step 35.94 against 37.48 ms (-4.1 %), the rest is the draft acceptance (0.310 against 0.287), which varies from run
+  to run at this sampling. Capitals right in every load; KL against the CPU base at 2k 0.005266 nats on both; both
+  DOWNGRADE lines gone (Known items).
+- **GPT-OSS 20B (Q5_0)**, the release candidate alone: three capitals right, 94.68 t/s served (3 requests of 512 tokens;
+  another setup than the temperature-0 rows of 0438-0440).
+- Not in these windows: the dense 27B and the looped models.
+
+**Known items:**
+- **A multi-card unit without `--device`** stops at start (Read first): name the card.
+- **A bare `--llama-allow-spill`** stops at parse (Read first): give it a budget in GiB.
+- **`--llama-allow-spill`'s budget does not limit the spill** (`code`): a start that misses the card by 20 GiB goes
+  ahead with a budget of 1 when the host has the memory. Enforcing it is planned for 1.9.3.
+- **No card row of a looped trunk** from arcint yet; the loop switch is opt-in.
+- **A looped Flash-Next (`qwen4exp_loop`) runs without its gated-delta adapters** (`code`): the loader names the five
+  sites `linear_attn.*`, the graph asks for `self_attn.linear_attn.*`, and a site that isn't found is left out
+  without a log line. Do not serve such a file above one pass with 1.9.2; the fix is planned for 1.9.3.
+- **GPT-OSS at the `runs` tier**: no size row, token mode and `--tool-grammar` stay off. Served on the B70, its
+  Q5_0 file logs eight DOWNGRADE keys (`measured-here`, the release candidate): the dense `MUL_MAT q5_0` at
+  k=2880 and k=4096 (the attention projections and the output run the generic kernel, the matvec or a matvec a
+  column), one `MUL_MAT_ID q5_0 k=2880` shape on the generic kernel, and `FLASH_ATTN head=64 kv=f16` at 9+ queries
+  with no XMX kernel. The answers are right; the fixes are planned for 1.9.3.
+- **Inkling 2 Mini, greedy and the 4,000-token budget:** as in 1.9.1 (Known items there); not run again.
+- **The two Inkling decode lines of 1.9.1's Known items are gone**: `MUL_MAT f32 k=16 cols=16+ generic` (0441) was
+  counted about 70,000 times a run of the release check on 1.9.1 and `SSM_CONV_ADD chain not-adjacent` (0442) about
+  23,000 times, neither on the release candidate. Each alone leaves a verify step level (35.98 against 36.14 ms and
+  36.12 against 36.16 ms).
+- **Qwen4-35B-A3B's prompt path does not repeat itself to the bit on the B70** (`measured-here`, 1.9.1 and the release
+  candidate alike): two runs of one prompt text differ by a mean KL of about 0.003 nats, with the same top token for
+  98.7 % of the positions (the release gate's argmax allowance on the decode path is 1 point). The text's likelihood
+  shows no loss, and the decode path repeats exactly. Cause not known.
+- **Correction to 1.9.1's Known items, the census tool's empty FDINFO row:** the cause was the tool's own parser, not
+  the test host's driver. A pattern read one line of the kernel's output as the unit of the line before it, so no
+  process ever matched the card. The tool's earlier VRAM samples and its fdinfo check for a free card (both read 0)
+  carry no information; no figure in these notes rests on them. The parser is fixed.
+- **1.9.0's accepted losses stay open**: the agent's prefill (not measured again) and Flash-Next's prefill at 32k
+  (level with 1.9.1, so the loss against 1.8.4 stands).
+
 ## 1.9.1 — 2026-12-08
 
 Inkling 2 is served again: patch 0365 puts one bias on the indexed attention op, and with it 1.9.0's refusal at load

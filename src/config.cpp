@@ -160,11 +160,13 @@ std::string usage_text() {
         "                            HTTP surface for the device-free suites\n"
         "  --stub-delay-ms N         stub only: artificial latency per token\n"
         "  --device DEV              the N-th GPU over every OpenCL platform in\n"
-        "                            enumeration order (GPU.N, GPU = GPU.0, default\n"
-        "                            GPU.0; non-GPU devices skipped), or a\n"
+        "                            enumeration order (GPU.N, GPU = GPU.0;\n"
+        "                            non-GPU devices skipped), or a\n"
         "                            device-name substring that exactly one GPU\n"
         "                            must match (B70); two cards: GPU.0,GPU.1 for\n"
-        "                            --llama-layer-split\n"
+        "                            --llama-layer-split. A host with more than one\n"
+        "                            GPU refuses a start without one; GPU.0 is the\n"
+        "                            default only on a single-GPU host\n"
         "\n"
         "server\n"
         "  --host ADDR               bind address (default: 127.0.0.1)\n"
@@ -462,6 +464,16 @@ std::string usage_text() {
         "                            KV (--llama-dory-kv, or the file's own) and N >=\n"
         "                            --llama-dory-loops; a change of count re-prefills the\n"
         "                            slot. Default 0, off (contrib/llama.cpp 0118)\n"
+        "  --llama-qwen35-loop-passes N\n"
+        "                            a looped 27B (architecture 'qwen35_loop'): run the\n"
+        "                            trunk's core blocks N times per token, 1 to 4 (the artifact's own\n"
+        "                            count is 4 of 8; 0, the default, keeps the file's count, which a\n"
+        "                            context reads as 1 pass until it is set). N is the count of the\n"
+        "                            whole context: a change re-prefills every slot, and it also sets\n"
+        "                            the reserve the loader installs, so N decides how much recurrent\n"
+        "                            state the model carries, not only what it runs. What the file can\n"
+        "                            serve is read back at the load. Opt-in, off by default\n"
+        "                            (contrib/llama.cpp 0414-0422)\n"
         "  --llama-expert-profile F  the expert ranking that fills the cache (Strata's\n"
         "                            STRP profile; default round robin)\n"
         "  --llama-expert-cache-save F\n"
@@ -493,10 +505,13 @@ std::string usage_text() {
         "  --llama-kv K[:V]          the attention cache types, f16, q8_0 or q8_0:q4_0\n"
         "                            (default f16): q8_0 takes the cache to 53 %,\n"
         "                            q8_0:q4_0 to 41 %\n"
-        "  --llama-allow-spill       run a start whose device demand plus the\n"
-        "                            request-growth margin does not fit the card, with a\n"
-        "                            warning that names every part; without it the start is\n"
-        "                            refused at load (default off: no silent fallback)\n"
+        "  --llama-allow-spill GiB  the largest spill the start may take: a start whose\n"
+        "                            device demand plus the request-growth margin does not fit the\n"
+        "                            card is run anyway ONLY when the host can cover GiB, i.e.\n"
+        "                            MemAvailable minus GiB leaves a 2 GiB floor (xe's BO backups\n"
+        "                            are shmem outside the cgroup, so the host figure is the bound),\n"
+        "                            with a warning that names every part; 0 (the default) refuses\n"
+        "                            such a start at load, no silent fallback\n"
         "  --llama-swa-window        size the sliding-window KV layers to the model's\n"
         "                            window + a ubatch, not the whole context. Default: on\n"
         "                            for Inkling 2 Mini, off for every other model (prefix\n"
@@ -623,6 +638,23 @@ ArgParse parse_args(int argc, char** argv, Config& cfg) {
         } else if (arg == "--llama-dory-max-loops") {
             if (!value(v) || !parse_int(v, cfg.llama_dory_max_loops) || cfg.llama_dory_max_loops < 0 || cfg.llama_dory_max_loops > 4)
                 return fail("--llama-dory-max-loops needs a loop count from 1 to 4 (0: off)");
+        } else if (arg == "--llama-qwen35-loop-passes") {
+            // the looped 27B (arch 'qwen35_loop', the loop series 0414-0422): the pass count of the context,
+            // 1 to 4 served. What the loaded file can actually do - its loop.max_passes and the reserve the
+            // loader installs - is read back at the load (exec/backend_llama.cpp), where refusing is the
+            // engine's job; here only what cannot be meant is refused. Above 4 the band is unmeasured
+            // (ckpt_final runs 4 of its 8), so it is an experiment and says so.
+            if (!value(v) || !parse_int(v, cfg.llama_qwen35_loop_passes) || cfg.llama_qwen35_loop_passes < 1)
+                return fail("--llama-qwen35-loop-passes needs a pass count >= 1 (an absent or 0 "
+                            "value means the switch is off: one pass, an unlooped trunk; the count the "
+                            "artifact was trained at is its own, reported on /props, not a value here)");
+            if (cfg.llama_qwen35_loop_passes > 4 &&
+                !(std::getenv("ARCINT_EXPERIMENT") && std::atoi(std::getenv("ARCINT_EXPERIMENT")) != 0))
+                return fail("--llama-qwen35-loop-passes " + std::to_string(cfg.llama_qwen35_loop_passes) +
+                            ": above 4 is an experimental opt-in (the artifact runs 4 of its 8 passes and the "
+                            "band above is unmeasured); set ARCINT_EXPERIMENT=1 to serve it. What a context "
+                            "asks and what the load pays are different switches: this flag moves the first, "
+                            "the rows of recurrent state come from LLAMA_QWEN35_LOOP_PASSES at the load");
         } else if (arg == "--llama-mtp-card") {
             if (!value(v) || !parse_int(v, cfg.llama_mtp_card) || cfg.llama_mtp_card < 0)
                 return fail("--llama-mtp-card needs a card index (0: the first --device card)");
@@ -733,7 +765,13 @@ ArgParse parse_args(int argc, char** argv, Config& cfg) {
             cfg.llama_swa_window       = false;
             cfg.llama_swa_window_state = 0;
         } else if (arg == "--llama-allow-spill") {
-            cfg.llama_allow_spill = true;
+            // a budget, not a bare flag: a start that does not fit is allowed only when
+            // the host can cover it (core/spill_guard.h, spill_host_allows)
+            int gib = 0;
+            if (!value(v) || !parse_int(v, gib) || gib < 0)
+                return fail("--llama-allow-spill needs a budget in GiB, e.g. --llama-allow-spill 8 (0 = off: "
+                            "refuse as without the flag)");
+            cfg.llama_allow_spill_gib = static_cast<size_t>(gib);
         } else if (arg == "--gguf") {
             if (!value(v)) return fail("--gguf needs a path");
             cfg.gguf_path = std::string(v);
@@ -1109,11 +1147,13 @@ ArgParse parse_args(int argc, char** argv, Config& cfg) {
             cfg.llama_dflash_kv_k != "f16" || cfg.llama_dflash_kv_v != "f16" || cfg.llama_dflash_shortlist > 0 ||
             !cfg.llama_dflash_shortlist_probe.empty() || cfg.llama_kv_k != "f16" || cfg.llama_kv_v != "f16" || cfg.llama_swa_window_state != -1 || cfg.llama_checkpoints != 32 || cfg.llama_checkpoint_step != 8192 ||
             cfg.llama_expert_cache_on() || !cfg.llama_expert_profile.empty() || cfg.llama_layer_split > 0 || cfg.llama_mtp_card >= 0 ||
-            cfg.llama_dory_loops > 0 || !cfg.llama_dory_kv.empty() || cfg.llama_dory_max_loops > 0 || cfg.llama_reserve_cells > 0 || cfg.tts || !cfg.tts_profiles.empty() || cfg.tts_lang != "de" ||
+            cfg.llama_dory_loops > 0 || !cfg.llama_dory_kv.empty() || cfg.llama_dory_max_loops > 0 ||
+            cfg.llama_qwen35_loop_passes > 0 || cfg.llama_reserve_cells > 0 || cfg.tts || !cfg.tts_profiles.empty() || cfg.tts_lang != "de" ||
             cfg.tts_gen_device != "gpu" || !cfg.mmproj_path.empty())
             return fail("--llama-cpu-moe, --llama-threads, --llama-mtp, --llama-mtp-vocab/-gguf/-min-p, --llama-dflash/-gguf/-min-p/-ubatch/-kv/-shortlist/-shortlist-probe, "
                         "--llama-kv, --llama-swa-window, --llama-checkpoints/-step, "
-                        "--llama-expert-cache/-profile, --llama-layer-split, --llama-mtp-card, --llama-dory-loops/-kv/-max-loops, --llama-reserve-cells, --mmproj and --tts "
+                        "--llama-expert-cache/-profile, --llama-layer-split, --llama-mtp-card, --llama-dory-loops/-kv/-max-loops, "
+                        "--llama-qwen35-loop-passes, --llama-reserve-cells, --mmproj and --tts "
                         "(-profiles/-lang/-gen-device) are options of "
                         "the libllama engine (--gguf), not of --stub");
         return {};

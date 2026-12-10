@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <optional>
@@ -148,11 +149,13 @@ struct Config {
     // only for the flag itself; the load line resolves this state through swa_window_effective, so
     // the unset case follows the model's default.
     int llama_swa_window_state = -1;
-    // --llama-allow-spill: opt out of the spill guard. A start whose
-    // device demand plus the request-growth margin does not fit the card's driver
-    // figure runs anyway, with a WARN that names every part; without it such a start
-    // is refused at load. Off by default: no silent fallback.
-    bool llama_allow_spill = false;
+    // --llama-allow-spill GiB: a start whose device demand plus the
+    // request-growth margin does not fit the card's driver figure is allowed only when the
+    // host can cover this spill budget (core/spill_guard.h, spill_host_allows: MemAvailable
+    // minus the budget must leave the floor), with a WARN that names every part; the budget
+    // is the largest spill the operator accepts. 0: off, such a start is refused at load
+    // (the default: no silent fallback).
+    size_t llama_allow_spill_gib = 0;
     // --llama-checkpoints N / --llama-checkpoint-step T: per lane, up to N
     // snapshots of the state llama.cpp cannot roll back (a recurrent or
     // hybrid model's recurrent layers, or a window-sized SWA cache), taken
@@ -217,6 +220,14 @@ struct Config {
     // that names none (or the unit's default effort's). 0: off, every request runs the unit's
     // count. Needs the last_loop recurrent KV (--llama-dory-kv, or the file's own).
     int         llama_dory_max_loops = 0;
+    // --llama-qwen35-loop-passes N (the looped 27B, arch 'qwen35_loop'; the loop series 0414-0422): run the
+    // trunk's core blocks N times per token, the pass count of the whole context (1 to 4 served; the
+    // engine's own maximum and reserved count are read at the load, exec/backend_llama.cpp). 0: the file's
+    // own loop.count, which a context reads as T = 1 until something sets it (0408: a fresh context reports
+    // one pass). The count also sets the loader's RESERVE (LLAMA_QWEN35_LOOP_PASSES), so it decides how much
+    // state the model carries, not only what it runs: without the flag the shipped file reserves the rows of
+    // its 8 passes. A change re-prefills the slot (0419). The shape is --llama-dory-loops (0108).
+    int         llama_qwen35_loop_passes = 0;
     // --llama-mtp-card N: the card (index into llama_devices) that runs the
     // --llama-mtp-gguf model under the split; it reads only the last
     // layer's rows, through host memory. -1: unset, the first card.
@@ -276,7 +287,7 @@ struct Config {
     // --device: the N-th GPU in OpenCL enumeration (GPU.N) or a device-name
     // substring; two cards, GPU.0,GPU.1, for --llama-layer-split.
     std::string device = "GPU.0";
-    // whether --device was given: the load-time multi-GPU warning fires only
+    // whether --device was given: the multi-GPU start refusal fires only
     // when the operator chose no card (the default pick is not a choice).
     bool device_given = false;
 
@@ -390,10 +401,10 @@ struct Config {
     // default; a no-op when the request declared no tools.
     bool tool_grammar = false;
 
-    // --tool-call-cut item|text (DESIGN-190): at a turn's end, a call block cut
+    // --tool-call-cut item|text (DESIGN.md §3.7): at a turn's end, a call block cut
     // after its function name is the last call, incomplete (item, the default),
     // or the markup stays answer text (text, the behaviour before the switch).
-    // /props reports it. A stub until the implementation: no flag parses it.
+    // /props reports it; prepare_from_chat carries it as tool_call_cut_item.
     std::string tool_call_cut = "item";
 
     // loop-guard: off|detect|nudge|slap|door|ladder|ladder-nodoor (--loop-guard),

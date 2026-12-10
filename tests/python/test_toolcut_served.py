@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""--tool-call-cut on the served stub (DESIGN-190 section 4.2, rows R1 and R2).
+"""--tool-call-cut on the served stub (DESIGN.md §3.7, rows R1 and R2).
 
 usage: test_toolcut_served.py <arcint binary>
 

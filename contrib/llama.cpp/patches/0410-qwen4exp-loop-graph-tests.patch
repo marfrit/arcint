@@ -1,0 +1,366 @@
+0410: red tests for the looped graph, and a fixture that can express them
+
+diff --git a/tests/test-qwen4exp-loop.cpp b/tests/test-qwen4exp-loop.cpp
+index a9b49d22..485a9290 100644
+--- a/tests/test-qwen4exp-loop.cpp
++++ b/tests/test-qwen4exp-loop.cpp
+@@ -11,6 +11,13 @@
+ //     slots for loop.max_passes unless LLAMA_QWEN4EXP_LOOP_PASSES says less, loop.count reaches the
+ //     caller as the file's default, and a context refuses a count it cannot run with a reason.
+ // R6  the loader's key and shape contract, the LoopCD knobs, and its refusals.
++// R3  a file whose adapter is arithmetically zero is the unlooped model at every pass count, to the
++//     bit - which is what pins the entry, the mixers, the LoRA and the coda to the state.
++// R5  a live adapter moves the forward at T=2 and moves it again at every further pass; T=1 stays
++//     the unlooped model, because pass 0 runs the file's blocks unchanged.
++// R7  positions follow tokens, not passes.
++// R8  the loop builds and runs with the MTP block loaded (R2 is the n_layer_nextn == 0 half).
++// R9  a q_proj adapter over half the fused attn_q is refused; the fused width is what loads.
+ 
+ #include "llama.h"
+ #include "ggml.h"
+@@ -80,6 +87,11 @@ static bool make_fixtures() {
+         { "badentryrank", "bad-entry-rank", ""         },
+         { "badmixerrank", "bad-mixer-rank", ""         },
+         { "splitranks",  "none",          "--entry-rank 128 --mixer-rank 64" },
++        // the graph's own fixtures: an adapter that is arithmetically absent, an adapter at full
++        // amplitude, and a q_proj adapter over half the fused projection
++        { "zeroadapter", "zero-adapter",  "" },
++        { "fulladapter", "full-adapter",  "" },
++        { "qprojhalf",   "qproj-half-width", "" },
+     };
+     for (const auto & v : vars) {
+         const std::string out = model_path(v.tag);
+@@ -483,6 +495,261 @@ static void test_r6_loader() {
+     }
+ }
+ 
++// ---- R3, R5, R7, R8, R9: the looped graph ---------------------------------------------------
++
++// +0.0 and -0.0 are the same number; every other bit has to match. The zero-adapter check demands
++// bit-identity, and that is what a correct graph delivers: each gate factor is an exact zero, so
++// each injected term is +-0.0f, and x + -0.0f == x holds except for the sign of a zero.
++static bool bits_equal(const std::vector<float> & a, const std::vector<float> & b) {
++    if (a.size() != b.size()) {
++        return false;
++    }
++    for (size_t i = 0; i < a.size(); i++) {
++        if (!(a[i] == b[i])) {
++            return false;
++        }
++    }
++    return true;
++}
++
++static size_t n_diff(const std::vector<float> & a, const std::vector<float> & b) {
++    size_t d = a.size() != b.size() ? 1 : 0;
++    const size_t n = std::min(a.size(), b.size());
++    for (size_t i = 0; i < n; i++) {
++        d += (a[i] == b[i]) ? 0 : 1;
++    }
++    return d;
++}
++
++static size_t first_diff(const std::vector<float> & a, const std::vector<float> & b) {
++    const size_t n = std::min(a.size(), b.size());
++    for (size_t i = 0; i < n; i++) {
++        if (!(a[i] == b[i])) {
++            return i;
++        }
++    }
++    return a.size() != b.size() ? n : (size_t) -1;
++}
++
++static bool all_finite(const std::vector<float> & a) {
++    if (a.empty()) {
++        return false;
++    }
++    for (const float x : a) {
++        if (!std::isfinite(x)) {
++            return false;
++        }
++    }
++    return true;
++}
++
++// R3: a zero adapter is no adapter. This is the one file whose gate vectors and whose LoRA B
++// matrices are all zero, which is the reference's own short-circuit (loop_math.py multiplies every
++// injection by a gate, and a LoRA with B == 0 does not exist). So at any pass count the forward has
++// to be the unlooped model's, to the bit. That is the check that the entry and the mixers read the
++// *state* and are wired in the right places: a graph that anchors the workspace on an empty tensor,
++// a mixer that runs with m_prev == x instead of the previous pass's exit, a LoRA folded into a
++// quantised weight, a coda that skips its adapter - all of them move a logit here. Per pass, not per
++// token: the comparison is over the whole vocabulary of the last position.
++static void test_r3_zero_adapter() {
++    printf("R3: a zero adapter leaves the forward alone at every pass count\n");
++
++    loaded base(model_path("loop") + ".base.gguf");
++    loaded zero(model_path("zeroadapter") + ".gguf", max_passes);
++    if (!base || !zero) {
++        CHECK(false, "R3: loading the base (%d) or the zero-adapter model (%d) failed", (bool) base, (bool) zero);
++        return;
++    }
++    ctxed cb(base.model), zl(zero.model);
++    if (!cb || !zl) {
++        CHECK(false, "R3: context creation failed");
++        return;
++    }
++
++    const std::vector<llama_token> tok = tokenize(base.model, "the quick brown fox jumps over the lazy dog");
++    const std::vector<float> ref = logits(cb.ctx, base.model, tok);
++    CHECK(all_finite(ref), "R3: the unlooped reference forward is not finite");
++    CHECK(llama_get_loop_passes(zl.ctx) == 1, "R3: a fresh loop context runs %d passes, not 1",
++          llama_get_loop_passes(zl.ctx));
++
++    for (int t = 1; t <= max_passes; t++) {
++        CHECK(llama_set_loop_passes(zl.ctx, t), "R3: T=%d is refused although the file reserves %d", t, max_passes);
++        llama_memory_seq_rm(llama_get_memory(zl.ctx), 0, 0, -1);
++        const std::vector<float> l = logits(zl.ctx, zero.model, tok);
++        CHECK(all_finite(l), "R3: T=%d of the zero-adapter file is not finite", t);
++        const size_t d = first_diff(ref, l);
++        CHECK(d == (size_t) -1,
++              "R3: T=%d of the zero-adapter file differs from the unlooped model: %zu logits, first at %zu (%g vs %g)",
++              t, n_diff(ref, l), d, d == (size_t) -1 ? 0.0 : (double) ref[d], d == (size_t) -1 ? 0.0 : (double) l[d]);
++    }
++}
++
++// R5: the adapter is live, and the pass index reaches it. Equality of T=1, T=2 and T=3 says nothing
++// about depth - it is exactly what a graph that recomputes the same pass-0 numbers produces. pass 0
++// is still identity (SPEC §2: the file's state is the pass-0 core exit, so the first pass runs the
++// blocks unchanged), hence T=1 equals the unlooped model and T=2 does not.
++static void test_r5_adapter_is_live() {
++    printf("R5: a live adapter changes the forward, and changes it again with every pass\n");
++
++    loaded base(model_path("loop") + ".base.gguf");
++    loaded full(model_path("fulladapter") + ".gguf", max_passes);
++    if (!base || !full) {
++        CHECK(false, "R5: loading the base (%d) or the full-adapter model (%d) failed", (bool) base, (bool) full);
++        return;
++    }
++    ctxed cb(base.model), fl(full.model);
++    if (!cb || !fl) {
++        CHECK(false, "R5: context creation failed");
++        return;
++    }
++
++    const std::vector<llama_token> tok = tokenize(base.model, "the quick brown fox jumps over the lazy dog");
++    const std::vector<float> ref = logits(cb.ctx, base.model, tok);
++    CHECK(all_finite(ref), "R5: the unlooped reference forward is not finite");
++
++    std::vector<float> prev;
++    for (int t = 1; t <= 4; t++) {
++        CHECK(llama_set_loop_passes(fl.ctx, t), "R5: T=%d is refused", t);
++        llama_memory_seq_rm(llama_get_memory(fl.ctx), 0, 0, -1);
++        const std::vector<float> l = logits(fl.ctx, full.model, tok);
++        CHECK(all_finite(l), "R5: T=%d is not finite", t);
++        if (t == 1) {
++            CHECK(bits_equal(ref, l), "R5: T=1 of the live-adapter file differs from the unlooped model (%zu logits)",
++                  n_diff(ref, l));
++        } else {
++            CHECK(!bits_equal(ref, l),
++                  "R5: T=%d equals the unlooped model - the extra passes do nothing, which is the 0.5.1 failure", t);
++            CHECK(!bits_equal(prev, l), "R5: T=%d equals T=%d - the pass index does not reach the gates", t, t - 1);
++            CHECK(n_diff(prev, l) > 1, "R5: T=%d differs from T=%d in %zu logits only - the injection barely reaches"
++                                       " the block", t, t - 1, n_diff(prev, l));
++        }
++        prev = l;
++    }
++}
++
++// R7: positions belong to the token, not to the pass. The 0.5.1 measurement is 1673 tokens per
++// position across 6 passes; a graph that advanced the sequence per pass would put the last pass at
++// 6x the position, and the RoPE cache, the causal mask and the slot count would follow.
++static void test_r7_positions() {
++    printf("R7: positions follow tokens, not passes\n");
++
++    loaded full(model_path("fulladapter") + ".gguf", max_passes);
++    if (!full) {
++        CHECK(false, "R7: loading the model failed");
++        return;
++    }
++    ctxed cl(full.model);
++    if (!cl) {
++        CHECK(false, "R7: context creation failed");
++        return;
++    }
++    const llama_memory_t mem = llama_get_memory(cl.ctx);
++
++    const std::vector<llama_token> tok = tokenize(full.model, "the quick brown fox jumps over the lazy dog");
++    // the attention cache of a hybrid memory is not reachable on its own - seq_pos_min takes the max
++    // over the recurrent part too, which counts tokens, not positions - so what is checked is that
++    // the position the sequence ends on is the token's own, and that it is the same position at
++    // every pass count. A graph that advanced the sequence per pass would move both.
++    llama_pos ref_pos = -1;
++    for (const int t : { 1, 2, 5, 8 }) {
++        CHECK(llama_set_loop_passes(cl.ctx, t), "R7: T=%d is refused", t);
++        llama_memory_seq_rm(mem, 0, 0, -1);
++        if (llama_decode(cl.ctx, llama_batch_get_one(const_cast<llama_token *>(tok.data()), (int32_t) tok.size())) != 0) {
++            CHECK(false, "R7: decode at T=%d failed", t);
++            continue;
++        }
++        const llama_pos p = llama_memory_seq_pos_max(mem, 0);
++        CHECK(p == (llama_pos) tok.size() - 1,
++              "R7: T=%d ends the 10-token prompt at position %d, expected %d", t, (int) p, (int) tok.size() - 1);
++        if (t == 1) {
++            ref_pos = p;
++        } else {
++            CHECK(p == ref_pos, "R7: T=%d ends at position %d, the unlooped run ends at %d", t, (int) p, (int) ref_pos);
++        }
++        // and one more token continues at the next position - not at the next pass
++        llama_token next = tok[0];
++        if (llama_decode(cl.ctx, llama_batch_get_one(&next, 1)) != 0) {
++            CHECK(false, "R7: continuation decode at T=%d failed", t);
++            continue;
++        }
++        CHECK(llama_memory_seq_pos_max(mem, 0) == p + 1, "R7: T=%d continued at position %d, expected %d", t,
++              (int) llama_memory_seq_pos_max(mem, 0), (int) p + 1);
++    }
++}
++
++// R8: the MTP head beside the loop. R2 covers n_layer_nextn == 0; this is the other half of the
++// contract - the block is there, the caller loads it, and the looped graph still builds and runs at
++// every pass count, with T=1 still the unlooped forward. Where the head is fed from cannot be
++// reached from llama_decode (the nextn graph is not driveable through the public API), so the graph
++// states it where it is built: the tap is taken after the last core pass.
++static void test_r8_mtp_head() {
++    printf("R8: the loop builds and runs with an MTP head loaded\n");
++
++    loaded base(model_path("loop") + ".base.gguf");
++    loaded full(model_path("fulladapter") + ".gguf", max_passes, true);
++    if (!base || !full) {
++        CHECK(false, "R8: loading the base (%d) or the MTP model (%d) failed", (bool) base, (bool) full);
++        return;
++    }
++    CHECK(llama_model_n_layer_nextn(full.model) == 1, "R8: the MTP block was loaded but n_layer_nextn is %d",
++          llama_model_n_layer_nextn(full.model));
++
++    ctxed cb(base.model), fl(full.model);
++    if (!cb || !fl) {
++        CHECK(false, "R8: context creation failed");
++        return;
++    }
++    const std::vector<llama_token> tok = tokenize(base.model, "the quick brown fox jumps over the lazy dog");
++    const std::vector<float> ref = logits(cb.ctx, base.model, tok);
++
++    CHECK(llama_set_loop_passes(fl.ctx, 1), "R8: T=1 refused with an MTP head loaded");
++    llama_memory_seq_rm(llama_get_memory(fl.ctx), 0, 0, -1);
++    const std::vector<float> t1 = logits(fl.ctx, full.model, tok);
++    CHECK(bits_equal(ref, t1), "R8: T=1 with the MTP head loaded differs from the unlooped model (%zu logits)",
++          n_diff(ref, t1));
++
++    CHECK(llama_set_loop_passes(fl.ctx, 3), "R8: T=3 refused with an MTP head loaded");
++    llama_memory_seq_rm(llama_get_memory(fl.ctx), 0, 0, -1);
++    const std::vector<float> t3 = logits(fl.ctx, full.model, tok);
++    CHECK(all_finite(t3), "R8: T=3 with an MTP head is not finite");
++    CHECK(!bits_equal(t1, t3), "R8: T=3 with an MTP head equals T=1 - the loop stops before the head");
++}
++
++// R9: the fused projection. The engine's attn_q is one [q | gate] tensor, interleaved per head
++// (qwen4exp.cpp: create_tensor_qkv with n_embd_head_k*n_head*2, then build_check_qkv_shuffle with
++// {nk*hd, nk*hd, 0, 0}). An adapter named self_attn.q_proj therefore either covers the whole fused
++// tensor - which is what the artifact measures - or half of it, and the half is ambiguous: q half or
++// a truncated fused one. The fixture writes the half to pin that the graph refuses it instead of
++// guessing a layout, and the full width is what every other test loads.
++static void test_r9_fused_orientation() {
++    printf("R9: a q_proj adapter over half the fused projection is refused\n");
++
++    loaded half(model_path("qprojhalf") + ".gguf");
++    if (!half) {
++        // refusing at load time is also a correct answer; the shape is knowable there
++        printf("R9: the half-width file was refused by the loader (accepted answer)\n");
++    } else {
++        // otherwise the graph has to refuse it, and the context is where the graph is built
++        ctxed ch(half.model);
++        CHECK(!ch, "R9: a q_proj adapter of half the fused attn_q was accepted - the graph cannot tell a"
++                   " q-half adapter from a truncated fused one, so it has to refuse");
++        CHECK(!g_log.empty(), "R9: the refusal of the half-width adapter carried no reason (%s)", g_log.c_str());
++    }
++
++    loaded full(model_path("loop") + ".gguf", max_passes);
++    if (!full) {
++        CHECK(false, "R9: loading the fused-width file failed");
++        return;
++    }
++    ctxed cl(full.model);
++    if (!cl) {
++        CHECK(false, "R9: context creation failed");
++        return;
++    }
++    CHECK(llama_set_loop_passes(cl.ctx, 2),
++          "R9: T=2 refused on the file whose q_proj adapter covers the fused attn_q");
++}
++
+ int main(void) {
+     ggml_time_init();
+     llama_log_set(test_log, nullptr);
+@@ -493,8 +760,13 @@ int main(void) {
+ 
+     test_r1_stock_identity();
+     test_r2_no_mtp();
++    test_r3_zero_adapter();
+     test_r4_slots();
++    test_r5_adapter_is_live();
+     test_r6_loader();
++    test_r7_positions();
++    test_r8_mtp_head();
++    test_r9_fused_orientation();
+ 
+     if (n_failed > 0) {
+         printf("FAILED: %d checks\n", n_failed);
+diff --git a/tools/qwen4-loop-fixture.py b/tools/qwen4-loop-fixture.py
+index 23155c4d..cab7d586 100644
+--- a/tools/qwen4-loop-fixture.py
++++ b/tools/qwen4-loop-fixture.py
+@@ -121,7 +121,10 @@ def sub_dims(CFG):
+         "linear_attn.in_proj_b":   (vh, H),
+         "linear_attn.in_proj_a":   (vh, H),
+         "linear_attn.out_proj":    (H, vh * vhd),
+-        "self_attn.q_proj":        (nh * hd, H),
++        # the fused [q | gate] projection, which is what the engine's attn_q is (qwen4exp.cpp:
++        # create_tensor_qkv with n_embd_head_k*n_head*2) and what the artifact's adapter names
++        # (fn_ckpt_final_header.json: self_attn.q_proj.lora_b [12288, 16], "gated Q + gate").
++        "self_attn.q_proj":        (2 * nh * hd, H),
+         "self_attn.k_proj":        (nkv * hd, H),
+         "self_attn.v_proj":        (nkv * hd, H),
+         "self_attn.o_proj":        (H, nh * hd),
+@@ -271,7 +274,28 @@ def write_loop(out: Path, args, dense) -> dict:
+ 
+     def T(name, shape):
+         nonlocal n_t
+-        w.add_tensor(name, pseudo(name, shape), raw_dtype=gguf.GGMLQuantizationType.F32)
++        a = pseudo(name, shape)
++        leaf = name.rsplit(".", 1)[-1]
++        gate = leaf in ("g_state_base", "g_mix_base", "gamma", "delta_kappa", "gamma_pass",
++                        "gamma_rem", "dkappa_pass", "dkappa_rem", "pass_delta", "rem_delta")
++        if args.mutate == "zero-adapter" and (gate or leaf == "lora_b"):
++            # the identity probe: every gate vector exactly zero and every LoRA B exactly zero, which
++            # is the reference's own short-circuit condition (a zero B is no LoRA; tanh(0)*term and
++            # 0*delta vanish). lora_a, mix_a/b and entry_a/b stay non-zero on purpose, so the loader
++            # still reads the shapes and the graph still runs the multiplications: the proof is
++            # arithmetic, not a path that was skipped.
++            a = np.zeros_like(a)
++        elif args.mutate == "full-adapter" and (gate or "norm" in leaf):
++            # the opposite: gates and norms at full amplitude, so the entry, both mixer families and
++            # the LoRA all do real work and a dead site cannot hide behind a zero gate elsewhere
++            a = (0.4 * a / max(float(np.abs(a).max()), 1e-6)).astype(np.float32)
++        elif args.mutate == "qproj-half-width" and name.endswith(".self_attn.q_proj.lora_b"):
++            # an adapter over half the fused projection. [q | gate] is interleaved per head
++            # (qwen4exp.cpp:260, :1024), so this is ambiguous between the q half and a truncated
++            # whole, and the graph has to refuse it rather than pick a layout. The artifact is full
++            # width, so this file exists only to test that refusal.
++            a = np.ascontiguousarray(a[:, : a.shape[1] // 2])
++        w.add_tensor(name, a, raw_dtype=gguf.GGMLQuantizationType.F32)
+         n_t += 1
+ 
+     if args.mutate != "skip-loop-keys":
+@@ -401,7 +425,8 @@ def main() -> int:
+                     choices=["none", "skip-loop-keys", "skip-loop-tensors", "bad-count", "bad-start",
+                              "bad-coda", "bad-rank", "bad-alpha", "bad-hc-count", "bad-gates",
+                              "bad-entry", "overlap-mtp", "dflash", "cd-prev", "bad-cd", "bad-cd-ref",
+-                             "legacy-ranks", "no-ranks", "bad-entry-rank", "bad-mixer-rank"])
++                             "legacy-ranks", "no-ranks", "bad-entry-rank", "bad-mixer-rank",
++                             "zero-adapter", "full-adapter", "qproj-half-width"])
+     args = ap.parse_args()
+     if args.n_base + args.n_core != 6:
+         sys.exit("the dense fixture's trunk is 6 blocks: keep n_base + n_core == 6")
+
+Co-Authored-By: meseeks (private DeepSeek-V4.1-Flash quant) <noreply@example.invalid>

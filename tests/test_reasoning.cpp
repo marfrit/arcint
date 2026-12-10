@@ -243,3 +243,30 @@ TEST(reasoning_neutral_does_not_scan_text_and_the_two_paths_agree) {
     CHECK(toks.reasoning.empty());
     CHECK_EQ(text.content, toks.content);   // streaming and non-streaming are one output
 }
+
+TEST(reasoning_harmony_framing_is_no_block_for_the_other_dialects) {
+    // The Harmony pair is the Harmony dialect's alone: an answer written in that framing
+    // stays content under every other dialect, as it does under Gemma 4's and Inkling's own.
+    const std::string raw = std::string(markers::kHarmonyChannel)
+                            + std::string(markers::kHarmonyChannelAnalysis)
+                            + std::string(markers::kHarmonyMessage) + "note"
+                            + std::string(markers::kHarmonyEnd);
+    for (const ChatDialect d : {ChatDialect(ChatDialect::Qwen), ChatDialect(ChatDialect::Extended),
+                                ChatDialect(ChatDialect::Gemma4), ChatDialect(ChatDialect::Inkling),
+                                ChatDialect(ChatDialect::Neutral)}) {
+        const ReasoningSplit s = split_reasoning(raw, ThinkStart{}, d);
+        CHECK(!s.closed);
+        CHECK(s.reasoning.empty());
+        CHECK_EQ(s.content, raw);
+    }
+}
+
+TEST(reasoning_harmony_leaves_another_dialects_block_as_content) {
+    // The other direction: a Harmony model's answer that merely carries the Qwen pair is the
+    // answer, not a reasoning block (Harmony's own tag range holds one pair).
+    const std::string raw = qwen_open() + "\nhidden\n" + qwen_close() + "\nanswer";
+    const ReasoningSplit s = split_reasoning(raw, ThinkStart{}, ChatDialect(ChatDialect::Harmony));
+    CHECK(!s.closed);
+    CHECK(s.reasoning.empty());
+    CHECK_EQ(s.content, raw);
+}

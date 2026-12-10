@@ -1,0 +1,184 @@
+0432: the residual-stack writes carry the stack third dimension, so the rows copy kernel takes them
+
+diff --git a/src/models/inkling2-loop.cpp b/src/models/inkling2-loop.cpp
+index 1cfad035a..eb098db54 100644
+--- a/src/models/inkling2-loop.cpp
++++ b/src/models/inkling2-loop.cpp
+@@ -110,7 +110,7 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
+             ggml_build_forward_expand(gf, ggml_sum_rows(ctx0, bank_stack));
+             for (int64_t j = 0; j < n_slot; ++j) {
+                 ggml_build_forward_expand(gf, ggml_cpy(ctx0,
+-                    ggml_reshape_2d(ctx0, bank[j], n_embd, n_tokens),
++                    ggml_reshape_3d(ctx0, bank[j], n_embd, 1, n_tokens),
+                     ggml_view_3d(ctx0, bank_stack, n_embd, 1, n_tokens,
+                         bank_stack->nb[1], bank_stack->nb[2], (n_slot - 1 - j)*bank_stack->nb[1])));
+             }
+diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
+index 9ab08f430..340913f12 100644
+--- a/src/models/inkling2.cpp
++++ b/src/models/inkling2.cpp
+@@ -208,7 +208,7 @@ void llama_model_inkling2::graph::write_res_block(ggml_tensor * block, int j) {
+     GGML_ASSERT(j < n_slot);
+ 
+     ggml_build_forward_expand(gf, ggml_cpy(ctx0,
+-        ggml_reshape_2d(ctx0, block, n_embd, n_tokens),
++        ggml_reshape_3d(ctx0, block, n_embd, 1, n_tokens),
+         ggml_view_3d(ctx0, stack, n_embd, 1, n_tokens, stack->nb[1], stack->nb[2], (n_slot - 1 - j)*stack->nb[1])));
+ }
+ 
+@@ -290,7 +290,7 @@ ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *>
+ 
+     // cur goes to the last row, the blocks are already in their rows from the block starts
+     ggml_build_forward_expand(gf, ggml_cpy(ctx0,
+-        ggml_reshape_2d(ctx0, cur, n_embd, n_tokens),
++        ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens),
+         ggml_view_3d(ctx0, stack, n_embd, 1, n_tokens, stack->nb[1], stack->nb[2], n_slot*stack->nb[1])));
+ 
+     ggml_tensor * states = ggml_view_3d(ctx0, stack, n_embd, n_block + 1, n_tokens,
+diff --git a/tests/test-llama-archs.cpp b/tests/test-llama-archs.cpp
+index 40e340e58..ca10ea2ba 100644
+--- a/tests/test-llama-archs.cpp
++++ b/tests/test-llama-archs.cpp
+@@ -3,6 +3,7 @@
+ #include "ggml-backend.h"
+ #include "ggml.h"
+ #include "ggml-cpu.h"   // 0295: ggml_graph_compute_with_ctx (the conv store cell)
++#include "../ggml/src/ggml-opencl/ggml-opencl-cpy-route.h"   // lead 1b: the copy dispatch's rows predicate
+ #include "gguf.h"
+ #include "ggml-cpp.h"
+ #include "llama.h"
+@@ -213,6 +214,8 @@ static void usage(char ** argv) {
+     LOG("                           cell (one process a switch text); -b puts the layers on that device\n");
+     LOG("  --fa-port-cell           The FA port's sources on the model path: the reserved graph's nodes at 1, 2, 9\n");
+     LOG("                           and 16 rows, on the CPU; the runner sets GGML_OPENCL_FA_PORT (and the RED guard text)\n");
++    LOG("  --res-copy-cell         The residual-stack writes take the copy dispatch's rows form: the copies\n");
++    LOG("                           that write a stack row, how many carry equal shapes on both sides, on the CPU\n");
+     LOG("  -h, --help               Show this help message\n\n");
+     LOG("Examples:\n");
+     LOG("  %s\n", argv[0]);
+@@ -1778,6 +1781,98 @@ static int test_fa_port_cell(const size_t seed, const float stdev) {
+     return 0;
+ }
+ 
++// lead 1b: the residual-stack writes. The model copies a block's state [n_embd, n_tokens] into one row of
++// the stack's [n_embd, n_slot + 1, n_tokens] store - a strided view whose rows are n_embd floats at the
++// stack's row stride, so the copy dispatch's rows kernel is the one that fits it: the dispatch asks the
++// pure route function in ggml-opencl-cpy-route.h, GGML_CL_CPY_ROUTE_ROWS wants the two sides' four
++// dimensions equal, dim 0 contiguous on both, and dim 0 at least 256 long. A source left
++// two-dimensional against the three-dimensional destination fails the shape term, so the copy takes the
++// generic per-element kernel: on Xe four 64-bit div/mod an element, the decode's largest per-launch
++// cost. One line a row count: how many copies write a stack row, how many the route function sends to
++// the rows kernel (it is the dispatch's own predicate, not a copy of it), and the nodes. CPU only.
++static int test_res_copy_cell(const size_t seed, const float stdev) {
++    // the rows kernel wants dim 0 at least 256 long; the tiny fixture's default is 128, so the model is
++    // asked for 256 (the switch cell's geometry): the assertion is the product's condition, not the fixture's
++    gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_INKLING2_LOOP, true, 256, GGML_LOOP_CONTROL_RANK);
++
++    llama_model_params model_params = llama_model_default_params();
++    model_params.progress_callback = silent_model_load_progress;
++    ggml_backend_dev_t devs[1] = { nullptr };   // no device: every layer stays the CPU's
++    model_params.devices = devs;
++
++    tensor_data_params tensor_params = { seed, stdev };
++    llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tensor_params, model_params));
++    if (!model) {
++        LOG_ERR("%s: failed to create the inkling2_loop model\n", __func__);
++        return 1;
++    }
++
++    int failed = 0;
++    std::vector<llama_context_ptr> ctxs;
++    for (const uint32_t rows : { 1u, 2u, 9u, 16u }) {
++        llama_context_params ctx_params = llama_context_default_params();
++        ctx_params.n_ctx           = 0;
++        ctx_params.n_threads       = 4;
++        ctx_params.n_threads_batch = 4;
++        ctx_params.n_ubatch        = 64;
++        ctx_params.n_ubatch_reserve = 1;
++        ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
++        llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
++        if (!lctx) {
++            LOG_ERR("%s: failed to create the context of %u rows\n", __func__, rows);
++            return 1;
++        }
++
++        ggml_cgraph * gf = llama_graph_reserve(lctx.get(), rows, 1, rows);
++        if (!gf) {
++            LOG_ERR("%s: failed to reserve the graph of %u rows\n", __func__, rows);
++            return 1;
++        }
++        int res_copies = 0, rows_ok = 0;
++        const int n_nodes = ggml_graph_n_nodes(gf);
++        for (int i = 0; i < n_nodes; i++) {
++            const ggml_tensor * node = ggml_graph_node(gf, i);
++            if (node->op != GGML_OP_CPY) {
++                continue;
++            }
++            const ggml_tensor * s0 = node->src[0];
++            const ggml_tensor * s1 = node->src[1];
++            // the destination is one row of a stack: dim 1 is a single row, dim 0 is contiguous, and
++            // the row stride repeats over the stack's rows above it (so the view is not contiguous)
++            if (s1->ne[1] != 1 || s1->ne[2] < 2 || s1->nb[1] != (size_t) s1->ne[0] * sizeof(float) ||
++                s1->nb[2] == s1->nb[1] || s0->type != GGML_TYPE_F32 || s1->type != GGML_TYPE_F32 ||
++                ggml_nelements(s0) != ggml_nelements(s1)) {
++                continue;
++            }
++            res_copies++;
++            // the dispatch's own kernel choice, fed the node's real shapes and strides
++            struct ggml_cl_cpy_route_args rt;
++            memset(&rt, 0, sizeof(rt));
++            rt.ts0 = (int) s0->type;
++            rt.ts1 = (int) s1->type;
++            rt.ne0 = s0->ne; rt.nb0 = s0->nb;
++            rt.nelem0 = (uint64_t) ggml_nelements(s0);
++            rt.ne1 = s1->ne; rt.nb1 = s1->nb;
++            rt.nelem1 = (uint64_t) ggml_nelements(s1);
++            rt.flat_on = 1; rt.t01_on = 1;
++            rt.has_flat = 1; rt.has_rows = 1; rt.has_pack = 1; rt.has_t01 = 1;
++            if (ggml_cl_cpy_route(&rt) == GGML_CL_CPY_ROUTE_ROWS) {
++                rows_ok++;
++            }
++        }
++        printf("res-copy-cell rows=%u res_copies=%d rows_ok=%d nodes=%d\n",
++               rows, res_copies, rows_ok, n_nodes);
++        fflush(stdout);
++        // one row is the first token: the chain's stack writes only start above the first, so that row
++        // count asserts the absence of copies, a wider batch asserts that each one is a rows copy
++        if ((rows > 1 && res_copies == 0) || rows_ok != res_copies) {
++            failed = 1;
++        }
++        ctxs.push_back(std::move(lctx));   // its graph must stay allocated
++    }
++    return failed;
++}
++
+ // 0295: the conv state store's small source (the direct layout, C4). The store (llama-graph.cpp,
+ // build_conv_state_store) copies, from the conv's input x [n_cols + T, C, S], the last n_cols columns (n_rs_seq 0) or
+ // K = n_rs_seq + 1 windows of n_cols columns, the last one ending at x's last column (the rollback slots). In the
+@@ -2987,6 +3082,7 @@ int main(int argc, char ** argv) {
+     bool     conv_store_group_cell = false;
+     bool     conv_store_bytes_cell = false;
+     bool fa_port_cell = false;
++    bool res_copy_cell = false;
+     bool     rs_rollback   = false;
+     uint32_t rs_cell_rs    = 0;
+     uint32_t rs_cell_batch = 0;
+@@ -3092,6 +3188,8 @@ int main(int argc, char ** argv) {
+             conv_store_bytes_cell = true;
+         } else if (strcmp(argv[i], "--fa-port-cell") == 0) {
+             fa_port_cell = true;
++        } else if (strcmp(argv[i], "--res-copy-cell") == 0) {
++            res_copy_cell = true;
+         } else {
+             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
+             usage(argv);
+@@ -3150,6 +3248,9 @@ int main(int argc, char ** argv) {
+         if (fa_port_cell) {
+             return test_fa_port_cell(seed, stdev);
+         }
++        if (res_copy_cell) {
++            return test_res_copy_cell(seed, stdev);
++        }
+         if (kv_shift) {
+             return test_kv_shift(arch_filter, seed, stdev, verbosity);
+         }

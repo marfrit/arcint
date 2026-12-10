@@ -149,6 +149,20 @@ private:
     enum class InkStage : unsigned char { Lead, NeedKind, Thinking, AfterEnd, Answer, Tail };
     InkStage ink_stage_ = InkStage::Lead;
 
+    // GPT-OSS Harmony writes an assistant turn as framed channel blocks:
+    // [header]<channel><name>[ to=<recipient>][ <constrain><type>]<message>body<end>,
+    // one block per reasoning/text/tool-call part. This path strips the framing as it
+    // streams, the channel policy: the analysis channel (no recipient) ->
+    // reasoning_content, the `final` channel and a recipient-less commentary preamble ->
+    // content, and a block carrying ` to=functions.` -> left whole in the content for the
+    // tool-call parser. The closer is one special token, so a closer spelled from
+    // ordinary tokens stays inside the block, as in every other dialect.
+    Step hm_push(std::string_view piece, int token_id);
+    Step hm_flush();
+    std::string hm_buf_;
+    enum class HmStage : unsigned char { Header, BodyReasoning, BodyContent, BodyCall, Plain };
+    HmStage hm_stage_ = HmStage::Header;
+
 };
 
 // The non-streaming split driven by the same (piece, id) sequence the streamer

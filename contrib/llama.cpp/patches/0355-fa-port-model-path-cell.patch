@@ -13,7 +13,7 @@ index 389abf17d..bbae71153 100644
      LOG("  -h, --help               Show this help message\n\n");
      LOG("Examples:\n");
      LOG("  %s\n", argv[0]);
-@@ -1693,6 +1695,80 @@ static int test_dyn_conv_cell(const size_t seed, const float stdev, const char *
+@@ -1693,6 +1695,83 @@ static int test_dyn_conv_cell(const size_t seed, const float stdev, const char *
      return 0;
  }
  
@@ -32,9 +32,12 @@ index 389abf17d..bbae71153 100644
 +// rows 9 and 16 (every attention node attached) and port_src 0 at rows 1 and 2, and the tree before
 +// the slot assignment aborts the rows-9 reserve; the guarded form has port_src 0 at every row.
 +// The dense fallback is not a device-free assertion - it needs a layer backend whose supports_op
-+// declines the port op. Card arm:
-+//   GGML_OPENCL_FA_PORT=1 GGML_OPENCL_FA_PORT_RED=5 build/bin/test-llama-archs -s 1 -b <opencl device> --fa-port-cell
-+// expects dense_fallback >= 1 at rows 9 and 16; on the CPU the sources stay, so it is 0.
++// declines the port op. This cell keeps every layer on the CPU (model_params.devices =
++// {nullptr}), so -b adds nothing and no device can produce a fallback node here: the CPU's
++// supports_op keeps the port's sources. That decision (fa_port_settle) is pinned device-free in
++// test-backend-ops' mock-registry cases. The RED form:
++//   GGML_OPENCL_FA_PORT=1 GGML_OPENCL_FA_PORT_RED=5 build/bin/test-llama-archs -s 1 --fa-port-cell
++// prints port_src 4 at rows 9 and 16, 0 at rows 1 and 2, and dense_fallback 0 everywhere.
 +// One line a row count: the FLASH_ATTN nodes carrying the port's per-query sinks (src[18]), the
 +// dense fallback nodes (kq_mask_rel_pos), all FLASH_ATTN nodes, and the node count. The context is
 +// kept alive to the end of the mode, as the switch cell's is.

@@ -1,5 +1,6 @@
 #include "core/toolcall.h"
 #include "core/chat.h"
+#include "core/dialect.h"
 #include "core/markers.h"
 #include "harness.h"
 
@@ -276,7 +277,7 @@ TEST(toolcall_ids_take_the_highest_anywhere) {
     CHECK_EQ(next_call_index(req), 13u);   // deterministic: a pure function of the request
 }
 
-// --tool-call-cut item (DESIGN-190 section 3.1): parse_tool_calls with
+// --tool-call-cut item (DESIGN.md §3.7): parse_tool_calls with
 // ParseEnd::cut_call turns a block that runs to the end of the text and whose
 // function name is complete into the last call, incomplete, its arguments the
 // generated prefix (the raw bytes for the JSON form, a synthesized prefix in
@@ -524,4 +525,157 @@ TEST(toolcut_qwen_parse_without_a_cut_is_the_same_in_every_mode) {
         for (ParseEnd end : {ParseEnd::cut_call, ParseEnd::cut_call_stop})
             check_same_parse(parse_tool_calls(text, ChatDialect::Qwen, &schemas, end), base);
     }
+}
+
+// --- The dialect dispatch (Harmony) ------------------------------------------
+//
+// Each dialect reads its own form and nothing else: the dispatch reaches the
+// Harmony parser for Harmony and stays on the old forms for every other
+// dialect, so a Qwen model cannot pick up Harmony framing and a Harmony model
+// cannot be answered by Qwen's tags. The fixture is assembled from the marker
+// table, as every test fixture is.
+namespace {
+
+std::string harmony_call_turn() {
+    using namespace lgc::markers;
+    return std::string(kHarmonyStart) + "assistant" + std::string(kHarmonyChannel) + "commentary" +
+           " " + std::string(kHarmonyFunctions) + "get_weather" + " " + std::string(kHarmonyConstrain) +
+           "json" + std::string(kHarmonyMessage) + "{\"city\":\"Berlin\"}" + std::string(kHarmonyEnd);
+}
+
+}  // namespace
+
+TEST(toolcall_harmony_framing_is_no_call_under_the_other_dialects) {
+    const std::string turn = harmony_call_turn();
+    const lgc::ToolSchemas schemas = {{"get_weather", {{"city", "string"}}}};
+    for (const ChatDialect::Kind kind : {ChatDialect::Qwen, ChatDialect::Extended, ChatDialect::Gemma4,
+                                         ChatDialect::Inkling, ChatDialect::Neutral}) {
+        const ToolCallParse p = parse_tool_calls(turn, ChatDialect(kind), &schemas);
+        CHECK_EQ(p.calls.size(), 0u);
+        CHECK(!p.truncated);
+        CHECK_EQ(p.content, turn);   // the model's text, byte for byte
+    }
+    // ...and the same bytes are one call under Harmony.
+    const ToolCallParse h = parse_tool_calls(turn, ChatDialect::Harmony, &schemas);
+    CHECK_EQ(h.calls.size(), 1u);
+    CHECK_EQ(h.calls[0].name, std::string("get_weather"));
+    CHECK(!h.truncated);
+}
+
+TEST(toolcall_qwen_form_is_no_call_under_harmony) {
+    const std::string qwen = "sure\n<tool_call>{\"name\": \"f\", \"arguments\": {\"a\": 1}}</tool_call>";
+    const ToolCallParse p = parse_tool_calls(qwen, ChatDialect::Harmony);
+    CHECK_EQ(p.calls.size(), 0u);
+    CHECK_EQ(p.content, qwen);
+    const ToolCallParse q = parse_tool_calls(qwen, ChatDialect::Qwen);
+    CHECK_EQ(q.calls.size(), 1u);
+}
+
+TEST(toolcall_harmony_anchor_and_closer) {
+    using namespace lgc::markers;
+    CHECK_EQ(std::string(tool_call_open(ChatDialect::Harmony)), std::string(kHarmonyFunctions));
+    CHECK_EQ(std::string(tool_call_close(ChatDialect::Harmony)), std::string(kHarmonyEnd));
+    // The other dialects keep their own pair: nothing here moved for them.
+    CHECK_EQ(std::string(tool_call_open(ChatDialect::Qwen)), std::string(tool_call_tags().open));
+    CHECK_EQ(std::string(tool_call_close(ChatDialect::Extended)), std::string(tool_call_tags().close));
+    CHECK_EQ(std::string(tool_call_open(ChatDialect::Gemma4)), std::string(lgc::markers::kGemmaToolOpen));
+    CHECK_EQ(std::string(tool_call_close(ChatDialect::Neutral)), std::string());
+}
+
+// --- --tool-call-cut in the Harmony form (DESIGN-190, the 1.9.1 rule) --------
+//
+// A Harmony call block that runs to the end of the turn is cut markup around the
+// arguments object exactly like the other dialects' blocks: `ParseEnd::text`
+// keeps today's reject with the turn's bytes verbatim, item mode emits the call
+// incomplete, its `arguments` the object bytes the model generated. Nothing here
+// copies the pre-1.9.1 scan: the object bounds come from the same balanced walk.
+namespace {
+
+std::string hturn(const std::string& name, const std::string& body) {
+    using namespace lgc::markers;
+    return std::string(kHarmonyStart) + "assistant" + std::string(kHarmonyChannel) + "commentary " +
+           std::string(kHarmonyFunctions) + name + " " + std::string(kHarmonyMessage) + body;
+}
+
+ToolCallParse hcut(const std::string& text, const ToolSchemas* schemas = nullptr) {
+    return parse_tool_calls(text, ChatDialect::Harmony, schemas, ParseEnd::cut_call);
+}
+
+}  // namespace
+
+TEST(toolcut_harmony_cut_mid_object_keeps_the_earlier_calls) {
+    using namespace lgc::markers;
+    const ToolSchemas schemas = {{"get_weather", {{"city", "string"}}}, {"lookup", {{"q", "string"}}}};
+    const std::string done = hturn("get_weather", "{\"city\":\"Berlin\"}") + std::string(kHarmonyEnd);
+    const std::string text = "We need.\n" + done + hturn("lookup", "{\"q\":\"Ber");
+    const ToolCallParse text_mode = parse_tool_calls(text, ChatDialect::Harmony, &schemas);
+    CHECK(text_mode.truncated);
+    CHECK_EQ(text_mode.calls.size(), 1u);
+    CHECK(text_mode.reject_reason.find("never closes") != std::string::npos);
+    CHECK(text_mode.content.find("{\"q\":\"Ber") != std::string::npos);   // the verbatim tail
+    const ToolCallParse r = hcut(text, &schemas);
+    CHECK(r.truncated);
+    CHECK(r.reject_reason.empty());
+    CHECK_EQ(r.content, std::string("We need.\n"));
+    CHECK_EQ(r.calls.size(), 2u);
+    if (r.calls.size() == 2u) {
+        CHECK(!r.calls[0].incomplete);
+        CHECK_EQ(r.calls[0].name, std::string("get_weather"));
+        CHECK_EQ(r.calls[0].arguments, std::string("{\"city\":\"Berlin\"}"));
+        CHECK(r.calls[1].incomplete);
+        CHECK_EQ(r.calls[1].name, std::string("lookup"));
+        CHECK_EQ(r.calls[1].arguments, std::string("{\"q\":\"Ber"));
+        CHECK(!json::accept(r.calls[1].arguments));
+    }
+    // an open string at the cut is the same call: the raw prefix, no quoting added
+    const ToolCallParse s = hcut("x " + hturn("lookup", "{\"q\":\"Ber"));
+    CHECK_EQ(s.calls.size(), 1u);
+    if (s.calls.size() == 1u) {
+        CHECK_EQ(s.calls[0].arguments, std::string("{\"q\":\"Ber"));
+        CHECK(s.calls[0].incomplete);
+    }
+}
+
+TEST(toolcut_harmony_turn_cut_after_a_whole_object_is_still_the_call) {
+    const ToolSchemas schemas = {{"get_weather", {{"city", "string"}}}};
+    const std::string text = "We need.\n" + hturn("get_weather", "{\"city\":\"Berlin\"}");
+    // text mode: a whole call, the inherited rule - losing a finished call is worse
+    const ToolCallParse t = parse_tool_calls(text, ChatDialect::Harmony, &schemas);
+    CHECK(!t.truncated);
+    CHECK_EQ(t.calls.size(), 1u);
+    if (t.calls.size() == 1u) CHECK(!t.calls[0].incomplete);
+    // item mode: the block never reached its closer, so the call is incomplete
+    const ToolCallParse r = hcut(text, &schemas);
+    CHECK(r.truncated);
+    CHECK_EQ(r.content, std::string("We need.\n"));
+    CHECK_EQ(r.calls.size(), 1u);
+    if (r.calls.size() == 1u) {
+        CHECK(r.calls[0].incomplete);
+        CHECK_EQ(r.calls[0].arguments, std::string("{\"city\":\"Berlin\"}"));
+        CHECK(json::accept(r.calls[0].arguments));
+    }
+}
+
+TEST(toolcut_harmony_a_closer_prefix_at_the_end_is_cut_markup) {
+    using namespace lgc::markers;
+    const ToolSchemas schemas = {{"get_weather", {{"city", "string"}}}};
+    const std::string head = "We need.\n" + hturn("get_weather", "{\"city\":\"Berlin\"}");
+    for (const std::string_view close : {markers::kHarmonyEnd, markers::kHarmonyCall})
+        for (size_t n = 1; n < close.size(); ++n) {
+            const std::string text = head + std::string(close.substr(0, n));
+            // text mode keeps today's reject: unknown trailing bytes after the object
+            const ToolCallParse t = parse_tool_calls(text, ChatDialect::Harmony, &schemas);
+            CHECK(t.truncated);
+            CHECK_EQ(t.calls.size(), 0u);
+            CHECK(t.reject_reason.find("after the arguments object") != std::string::npos);
+            // item mode: the object is whole, the bytes are the block's own cut markup
+            const ToolCallParse r = hcut(text, &schemas);
+            CHECK(r.truncated);
+            CHECK_EQ(r.content, std::string("We need.\n"));
+            CHECK_EQ(r.calls.size(), 1u);
+            if (r.calls.size() == 1u) {
+                CHECK(r.calls[0].incomplete);
+                CHECK_EQ(r.calls[0].arguments, std::string("{\"city\":\"Berlin\"}"));
+            }
+        }
 }

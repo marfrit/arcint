@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(arcint VERSION 1.9.1 LANGUAGES CXX)
+project(arcint VERSION 1.9.2 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -83,6 +83,7 @@ add_library(arcint_core STATIC
   src/core/admission.cpp
   src/core/spill_guard.cpp
   src/core/dory.cpp
+  src/core/qwen35_loop.cpp
   src/core/reasoning.cpp
   src/core/renderer_material.cpp
   src/core/sampler.cpp
@@ -132,7 +133,7 @@ endif()
 set_property(SOURCE src/api/responses.cpp src/api/responses_state.cpp src/api/responses_stream.cpp
              APPEND PROPERTY COMPILE_DEFINITIONS ARCINT_OUTIDS_RED=${ARCINT_OUTIDS_RED})
 
-# The --tool-call-cut red cases (DESIGN-190; tests/test_toolcall.cpp, test_gemma4.cpp, test_inkling.cpp,
+# The --tool-call-cut red cases (DESIGN.md §3.7; tests/test_toolcall.cpp, test_gemma4.cpp, test_inkling.cpp,
 # test_responses.cpp, test_stream_golden.cpp): 1 the cut branch skipped, 2 a call minted from an incomplete name,
 # 3 the closing brace always appended, 4 the brace not appended at the function closer, 5 the stream's calls take
 # the turn's status, 6 every non-streamed item takes the turn's status, 7 the chat routes' finish rule of the base,
@@ -184,10 +185,12 @@ if(ARCINT_LLAMA)
   # (docs/milestone-1.2.0.md §3). MTMD_VIDEO needs the subprocess tool and is off.
   set(LLAMA_BUILD_MTMD ON CACHE BOOL "" FORCE)
   set(MTMD_VIDEO OFF CACHE BOOL "" FORCE)
-  # not llama.cpp's common library: it compiles another cpp-httplib (0.58)
-  # than arcint's (0.18) into the same binary, and the server then fails to
-  # bind (measured-here); the MTP drafter is rebuilt in llama_spec.cpp
-  set(LLAMA_BUILD_COMMON OFF CACHE BOOL "" FORCE)
+  # llama.cpp's common library is built for one unit executable (loop-passes-arg,
+  # below: the tools' --loop-passes parser is executed, not text-scanned) and is
+  # never linked into arcint or any tool: it compiles another cpp-httplib (0.58)
+  # than arcint's (0.18) into the same binary, and the server then fails to bind
+  # (measured-here); the MTP drafter is rebuilt in llama_spec.cpp
+  set(LLAMA_BUILD_COMMON ON CACHE BOOL "" FORCE)
   set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
   add_subdirectory("${ARCINT_LLAMA_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/llama.cpp" EXCLUDE_FROM_ALL)
   find_package(OpenCL REQUIRED)
@@ -243,6 +246,15 @@ if(ARCINT_LLAMA)
     message(STATUS "contrib/llama.cpp 0118 present: --llama-dory-max-loops is built")
   else()
     message(STATUS "ARCINT_LLAMA_DIR lacks contrib/llama.cpp patch 0118: --llama-dory-max-loops is refused at start")
+  endif()
+  # contrib/llama.cpp 0414-0419: the pass count of the looped 27B (llama_set_loop_passes and
+  # llama_model_loop_passes_max in llama.h), the same shape as 0118; without it
+  # --llama-qwen35-loop-passes is refused at start rather than serving one pass silently
+  if(ARCINT_LLAMA_H MATCHES "llama_set_loop_passes")
+    target_compile_definitions(arcint_core PUBLIC ARCINT_LLAMA_LOOP_PASSES=1)
+    message(STATUS "contrib/llama.cpp 0414 present: --llama-qwen35-loop-passes is built")
+  else()
+    message(STATUS "ARCINT_LLAMA_DIR lacks contrib/llama.cpp patch 0414: --llama-qwen35-loop-passes is refused at start")
   endif()
   # contrib/llama.cpp 0111: the weights the device declined at load, placed in host memory,
   # counted (llama_placement_downgrades in llama-ext.h); /props downgrades carries them
@@ -420,9 +432,11 @@ if(ARCINT_TESTS)
     tests/test_admission.cpp
     tests/test_spill_guard.cpp
     tests/test_dory.cpp
+    tests/test_qwen35_loop.cpp
     tests/test_dory_request.cpp
     tests/test_gemma4.cpp
     tests/test_inkling.cpp
+    tests/test_harmony.cpp
     tests/test_qwen4_template.cpp
     tests/test_markers.cpp
     tests/test_stream_utf8.cpp
@@ -536,6 +550,18 @@ if(ARCINT_TESTS)
   endif()
   target_compile_options(arcint-test PRIVATE -Wall -Wextra -Wpedantic)
 
+  if(ARCINT_LLAMA)
+    # the tools' --loop-passes door, parsed: the pinned tree's own common argument
+    # parser answers an absent flag with 0 (the tools' no-call path), a given count
+    # with that count, and a negative as a refusal. Device-free. This one executable
+    # links llama-common; nothing arcint ships does.
+    add_executable(arcint-loop-passes-arg tests/test_loop_passes_arg.cpp)
+    target_link_libraries(arcint-loop-passes-arg PRIVATE llama-common)
+    target_compile_options(arcint-loop-passes-arg PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME loop-passes-arg COMMAND arcint-loop-passes-arg)
+    set_tests_properties(loop-passes-arg PROPERTIES LABELS unit)
+  endif()
+
   # --max-skips 0: a skip is a failure here unless the case is named with
   # --allow-skip <case> (tests/harness.h's SKIP_UNLESS). Local, filtered runs
   # (`./build/arcint-test some_filter`) are unaffected; this only binds ctest's
@@ -546,7 +572,8 @@ if(ARCINT_TESTS)
     add_test(NAME unit COMMAND arcint-test --max-skips 0)
   else()
     add_test(NAME unit COMMAND arcint-test --max-skips 0
-             --allow-skip swa_window_the_build_finds_0209_in_its_llama_tree)
+             --allow-skip swa_window_the_build_finds_0209_in_its_llama_tree
+             --allow-skip outids_sampled_split_continues_with_the_sampled_ids)
   endif()
   set_tests_properties(unit PROPERTIES LABELS unit)
 
@@ -647,7 +674,7 @@ if(ARCINT_TESTS)
                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_mtp_width_replay.py")
   set_tests_properties(mtp-width-replay PROPERTIES LABELS unit)
 
-  # --tool-call-cut on the served stub (DESIGN-190 section 4.2): the stub's reply
+  # --tool-call-cut on the served stub (DESIGN.md §3.7): the stub's reply
   # ends in a call, so a small budget cuts it on the real HTTP path; every cap
   # over the call, the four routes, the item and text arms. Standard library
   # only, device-free. ARCINT_TOOLCUT_BASE (a base binary) adds the text arm's
@@ -681,6 +708,27 @@ if(ARCINT_TESTS)
            COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_qwen4_conv_metadata.py")
   set_tests_properties(qwen4-conv-metadata PROPERTIES LABELS unit)
+
+  # tools/loop_adapter_gguf.py: the v3 loop adapter's tensor names -> the
+  # qwen4exp_loop GGUF's, the loop geometry as typed metadata, the counts re-read
+  # from the written file. Synthetic tensors built to the shipped adapter's tensor
+  # table, so no artifact is read and no device is used; device-free.
+  # Set LOOP_ADAPTER_REF_HEADER to a ckpt_final.safetensors header dump and the first case
+  # also compares the fabricated table against it cell for cell (it skips without it).
+  add_test(NAME loop-adapter-gguf
+           COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_loop_adapter_gguf.py")
+  set_tests_properties(loop-adapter-gguf PROPERTIES LABELS unit)
+
+  # tools/loop27b_adapter_gguf.py (the 27B loop adapter): the 27B loop
+  # adapter's ckpt_final.safetensors + ckpt_final.json -> the qwen35_loop GGUF the landed
+  # 0415 loader + 0422 LoopCD read, and with --base-gguf the served file. The fixtures are
+  # synthetic (the 27B naming of SPEC-looped-27b.md 8.1, 649 loop tensors of the real 682),
+  # so no artifact is read and no device is used; device-free.
+  add_test(NAME loop27b-adapter-gguf
+           COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_loop27b_adapter_gguf.py")
+  set_tests_properties(loop27b-adapter-gguf PROPERTIES LABELS unit)
 
   # tools/llama_scoreboard.py: what makes a row of the community GPU tables comparable.
   add_test(NAME llama-scoreboard
@@ -763,6 +811,15 @@ if(ARCINT_TESTS)
                      "${Python3_EXECUTABLE}"
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_fuse_qk_norm_rope.py")
     set_tests_properties(fuse-qk-norm-rope PROPERTIES LABELS unit)
+    # the tools' --loop-passes door, source side: both context-loading tools call
+    # llama_set_loop_passes once behind their non-zero guard and exit when it answers
+    # false; llama-bench's own parser takes the flag and its column is the count the
+    # context runs, not a fake 0 for an absent flag. The parser half is loop-passes-arg.
+    add_test(NAME loop-passes-tools
+             COMMAND "${CMAKE_COMMAND}" -E env "LLAMA_SRC=${ARCINT_LLAMA_DIR}" "PYTHONDONTWRITEBYTECODE=1"
+                     "${Python3_EXECUTABLE}"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_loop_passes_tools.py")
+    set_tests_properties(loop-passes-tools PROPERTIES LABELS unit)
     # patch 0075's device-free terms cell: the CPU-miss prefetch switch (default
     # off), a block-ahead hint in every row function, the volatile page touch and
     # its level-2 guard in both compute paths. The residency and parity arms are
@@ -836,6 +893,8 @@ if(ARCINT_TESTS)
     target_include_directories(arcint-llama-archs BEFORE PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/llama-archs-shim"
         "${ARCINT_LLAMA_DIR}/include" "${ARCINT_LLAMA_DIR}/ggml/include" "${ARCINT_LLAMA_DIR}/src")
+    # patch 0442's conv-add cell includes ggml-opencl-conv-add.h, which reads ggml-impl.h
+    target_include_directories(arcint-llama-archs PRIVATE "${ARCINT_LLAMA_DIR}/ggml/src")
     add_test(NAME inkling-rs-rollback COMMAND arcint-llama-archs -s 1 --rs-rollback)
     set_tests_properties(inkling-rs-rollback PROPERTIES LABELS unit TIMEOUT 600
         ENVIRONMENT "GGML_NO_BACKTRACE=1")
@@ -1246,6 +1305,47 @@ if(ARCINT_TESTS)
       add_test(NAME opencl-topk-moe-groups COMMAND arcint-opencl-topk-moe-groups)
       set_tests_properties(opencl-topk-moe-groups PROPERTIES LABELS unit)
     endif()
+    # patch 0429's device-free cells: the copy kernels' divisor magic and carried walk replayed against
+    # exact division over the real shapes, the dispatch's route predicate, and an offline ocloc compile
+    # of the copy kernels for bmg that must show no math.inv in the loop
+    if(EXISTS "${ARCINT_LLAMA_DIR}/tests/test-opencl-cpy-route.cpp")
+      add_executable(arcint-opencl-cpy-route "${ARCINT_LLAMA_DIR}/tests/test-opencl-cpy-route.cpp")
+      target_link_libraries(arcint-opencl-cpy-route PRIVATE arcint_core)
+      target_include_directories(arcint-opencl-cpy-route PRIVATE
+          "${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl" "${ARCINT_LLAMA_DIR}/ggml/include")
+      target_compile_definitions(arcint-opencl-cpy-route PRIVATE
+          CPY_ROUTE_OPENCL_SRC_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp"
+          CPY_ROUTE_CL_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/kernels/cpy.cl")
+      target_compile_options(arcint-opencl-cpy-route PRIVATE -Wall -Wextra -Wpedantic)
+      add_test(NAME opencl-cpy-route COMMAND arcint-opencl-cpy-route)
+      set_tests_properties(opencl-cpy-route PROPERTIES LABELS unit)
+    endif()
+    if(EXISTS "${ARCINT_LLAMA_DIR}/tests/test-opencl-cpy-ocloc.sh")
+      add_test(NAME opencl-cpy-ocloc COMMAND
+          "${ARCINT_LLAMA_DIR}/tests/test-opencl-cpy-ocloc.sh"
+          "${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/kernels/cpy.cl"
+          "${CMAKE_CURRENT_BINARY_DIR}/cpy-ocloc")
+      set_tests_properties(opencl-cpy-ocloc PROPERTIES LABELS unit SKIP_RETURN_CODE 77)
+    endif()
+    # patch 0441's device-free cell: the F32 product of K = 16 on its own kernel - the rule on Inkling 2's
+    # relative-position table and its edges, the launch, the kernel's outputs, its bits against the tiled
+    # GEMM's, and the dispatch's and kernels' text; the red row leaves a launch's last 1-7 columns uncovered
+    if(EXISTS "${ARCINT_LLAMA_DIR}/tests/test-opencl-f32-k16.cpp")
+      foreach(red "" "-red-row")
+        add_executable(arcint-opencl-f32-k16${red} "${ARCINT_LLAMA_DIR}/tests/test-opencl-f32-k16.cpp")
+        target_include_directories(arcint-opencl-f32-k16${red} PRIVATE
+            "${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl")
+        target_compile_definitions(arcint-opencl-f32-k16${red} PRIVATE
+            GGML_OPENCL_SRC_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp"
+            GGML_OPENCL_MM_F32_CL_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_l4_lm.cl"
+            GGML_OPENCL_F32_K16_CL_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_k16.cl")
+        target_compile_options(arcint-opencl-f32-k16${red} PRIVATE -Wall -Wextra -Wpedantic)
+        add_test(NAME opencl-f32-k16${red} COMMAND arcint-opencl-f32-k16${red})
+        set_tests_properties(opencl-f32-k16${red} PROPERTIES LABELS unit)
+      endforeach()
+      target_compile_definitions(arcint-opencl-f32-k16-red-row PRIVATE GGML_CL_F32_K16_RED=2)
+      set_tests_properties(opencl-f32-k16-red-row PROPERTIES WILL_FAIL TRUE)
+    endif()
     # 1.8.5 (red until the default lands): --llama-swa-window becomes three-state and an Inkling 2
     # Mini unit runs the window-sized SWA cache by default - the parsed state, the per-model default,
     # the Dory last_loop refusal, and the source cell for the load line's sites
@@ -1327,6 +1427,33 @@ if(ARCINT_TESTS)
                      "PYTHONDONTWRITEBYTECODE=1" "${Python3_EXECUTABLE}"
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_dyn_conv_cell.py")
     set_tests_properties(dyn-conv-cell PROPERTIES LABELS unit TIMEOUT 900)
+    # patch 0442: the OpenCL conv + add fusion's rule reads through the nodes between the conv's RESHAPE and its ADD
+    # (Inkling 2's dynamic-tap sites, refused `not-adjacent` before): patch 0260's device-free cells with 0442's T-L
+    # (the sites as convolve() builds them, and the controls that stay refused), T-M (the lifted order replayed on
+    # the CPU, byte for byte, with a control order that must differ), T-A (the same on the memory the graph
+    # allocator hands out, and the two graphs the lift rule must refuse) and T-S6/7 (the dispatch's text); the same
+    # source with the rule before 0442 (GGML_CL_CONV_ADD_RED=30) and with a lift rule that accepts everything (31),
+    # which must both fail; and the rule on the tiny inkling2_loop model's own reserved graph
+    if(EXISTS "${ARCINT_LLAMA_DIR}/tests/test-opencl-conv-add.cpp")
+      foreach(cell IN ITEMS "" "-red30" "-red31")
+        add_executable(arcint-opencl-conv-add${cell} "${ARCINT_LLAMA_DIR}/tests/test-opencl-conv-add.cpp")
+        target_link_libraries(arcint-opencl-conv-add${cell} PRIVATE arcint_core)
+        target_include_directories(arcint-opencl-conv-add${cell} PRIVATE
+            "${ARCINT_LLAMA_DIR}/ggml/src" "${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl" "${ARCINT_LLAMA_DIR}/ggml/include")
+        target_compile_definitions(arcint-opencl-conv-add${cell} PRIVATE
+            GGML_OPENCL_SRC_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp")
+        add_test(NAME opencl-conv-add${cell} COMMAND arcint-opencl-conv-add${cell})
+      endforeach()
+      target_compile_definitions(arcint-opencl-conv-add-red30 PRIVATE GGML_CL_CONV_ADD_RED=30)
+      target_compile_definitions(arcint-opencl-conv-add-red31 PRIVATE GGML_CL_CONV_ADD_RED=31)
+      set_tests_properties(opencl-conv-add PROPERTIES LABELS unit)
+      set_tests_properties(opencl-conv-add-red30 opencl-conv-add-red31 PROPERTIES LABELS unit WILL_FAIL TRUE)
+      add_test(NAME conv-add-lift-cell
+               COMMAND "${CMAKE_COMMAND}" -E env "ARCINT_LLAMA_ARCHS=$<TARGET_FILE:arcint-llama-archs>"
+                       "PYTHONDONTWRITEBYTECODE=1" "${Python3_EXECUTABLE}"
+                       "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_conv_add_lift_cell.py")
+      set_tests_properties(conv-add-lift-cell PROPERTIES LABELS unit TIMEOUT 600)
+    endif()
     # patch 0295 (red until the direct layout is implemented, 0296): every conv site as one op in the direct layout -
     # its rule on the served graph's shapes and strides, the switch's mode word, the model's, the backend's and the
     # kernels' text and the card-proven sources' bytes; the site cell for the mode word; and the conv state store's

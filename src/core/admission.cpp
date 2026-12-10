@@ -1,6 +1,6 @@
 #include "core/admission.h"
 
-#include <cstdio>
+#include <string>
 
 namespace lgc {
 namespace {
@@ -59,6 +59,23 @@ bool is_qwen35_agent(std::string_view arch, const ModelGeometry& g) {
            g.head_dim == 256 && g.n_vocab == 248320;   // Qwen3.8-27B, the dense agent
 }
 
+// The looped edition of that same agent (`qwen35_loop`: Qwen3.8-27B-Loop, the loop series 0414-0422) —
+// the same weights read by the same trunk, the same widths, the same dialect, admitted under the same
+// tier (operator 06.12.2026). The count it is matched on is the PHYSICAL block count, 64 as for the
+// plain file: what the loop adds is a cache-slot space — the shipped file is 64 blocks with a 16-block
+// core (prelude 0..23, core 24..39, coda 40..63) and a reserve of 8 passes, so its row space is
+// 64 + 7 x 16 = 176 and the engine's plain count answers that (`code`: 0415's n_slot = n_phys +
+// (reserved - 1) * n_core, then n_layer_all = n_slot + n_nextn) — and the reserve is a memory knob the
+// operator may lower. An identity that moved with it would move the dialect and the tier with it, so
+// the count here has to be the one the weights have: the backend passes llama_model_n_layer_physical,
+// as it does for dory and inkling2_loop. What makes the file the measured artifact is the arch name —
+// which only a GGUF with a valid loop schema gets, the loader refusing one without it — plus the widths
+// and the vocabulary of is_qwen35_agent.
+bool is_qwen35_loop_agent(std::string_view arch, const ModelGeometry& g) {
+    return arch == "qwen35_loop" && g.n_layer == 64 && g.n_embd == 5120 && g.n_head == 24 &&
+           g.n_head_kv == 4 && g.head_dim == 256 && g.n_vocab == 248320;
+}
+
 bool is_qwen35moe_coder(std::string_view arch, const ModelGeometry& g) {
     return arch == "qwen35moe" && g.n_layer == 40 && g.n_embd == 2048 && g.n_head == 16 && g.n_head_kv == 2 &&
            g.head_dim == 256 && g.n_vocab == 248320;   // Qwen3.6-27B-A3B, the coder. llama_model_n_layer is
@@ -89,6 +106,11 @@ Admission admit_model(std::string_view arch, const ModelGeometry& g, bool tts) {
     if (tts && arch == "qwen3tts") return {AdmittedModel::Qwen3Tts, AdmissionTier::Verified};
     if (arch == "qwen35")
         return {AdmittedModel::Qwen35, is_qwen35_agent(arch, g) ? AdmissionTier::Optimized : AdmissionTier::Runs};
+    // The looped edition of the measured agent is the same model family, so the same identity (and so the
+    // same chat dialect) and the same tier. At T = 1 it is the plain file's trunk bit for bit (0414, 0415);
+    // what a pass count above 1 is worth is the loop branch's acceptance measurement, not this table.
+    if (arch == "qwen35_loop")
+        return {AdmittedModel::Qwen35, is_qwen35_loop_agent(arch, g) ? AdmissionTier::Optimized : AdmissionTier::Runs};
     if (arch == "qwen35moe")
         return {AdmittedModel::Qwen35Moe, is_qwen35moe_coder(arch, g) ? AdmissionTier::Verified : AdmissionTier::Runs};
     if (arch == "qwen4exp")
@@ -101,6 +123,9 @@ Admission admit_model(std::string_view arch, const ModelGeometry& g, bool tts) {
     if (is_granite_8b(arch, g)) return {AdmittedModel::Granite8B, AdmissionTier::Runs};
     if (is_dory_4b(arch, g)) return {AdmittedModel::Dory1_0_4B, AdmissionTier::Verified};
     if (is_inkling2_mini(arch, g)) return {AdmittedModel::Inkling2Mini, AdmissionTier::Optimized};
+    // GPT-OSS: the architecture alone names it. No measured size, so no geometry row and the
+    // "runs" tier: the Harmony dialect is set, token mode and --tool-grammar stay off.
+    if (arch == "gpt-oss") return {AdmittedModel::GptOss, AdmissionTier::Runs};
     // Anything libllama loads that the memory guard passed: no identity, neutral dialect.
     return {AdmittedModel::None, AdmissionTier::Runs};
 }
@@ -129,28 +154,42 @@ ChatDialect dialect_of(AdmittedModel m) {
         case AdmittedModel::Dory1_0_4B: return ChatDialect::Qwen;
         // Inkling 2 Mini: its own message-block framing and JSON calls (core/dialect.h)
         case AdmittedModel::Inkling2Mini: return ChatDialect::Inkling;
+        // GPT-OSS: Harmony's framing; the template probe agrees and wins where it disagrees
+        case AdmittedModel::GptOss: return ChatDialect::Harmony;
         case AdmittedModel::None: return ChatDialect::Neutral;
         default: return ChatDialect::Qwen;
     }
 }
 
-bool runs_builds_renderer(AdmissionTier t) { return t != AdmissionTier::Runs; }
+// The "runs" tier's material answer, in ONE line because it is ONE decision: the tier builds
+// no material because a unit it cannot name parses no tool calls, and that reason is the
+// DIALECT's, not the tier's -- the routes key the call parse on the dialect (api/handlers.cpp),
+// so a runs unit whose served template frames calls in a form the parser reads is parsed on
+// every tier already and its material describes bytes the unit really writes. Keyed on the
+// dialect, never on a model name: an override is a flip here and nowhere else. It raises no
+// tier and opens nothing else: --tool-grammar stays refused (runs_may_use_tool_grammar) and a
+// unit with no template at all stays on the 400 path (exec/backend_llama.cpp).
+bool runs_builds_renderer(AdmissionTier t, ChatDialect d) { return t != AdmissionTier::Runs || d.harmony(); }
 
 bool runs_may_use_tool_grammar(AdmissionTier t) { return t != AdmissionTier::Runs; }
 
 std::string runs_no_chat_template_refusal() { return "no chat template: use /v1/completions"; }
 
 std::string runs_start_warning(AdmissionTier t, int downgrade_keys, uint64_t downgrade_occurrences,
-                              int splits_pp, int splits_tg) {
+                              int splits_pp, int splits_tg, ChatDialect d) {
     if (t != AdmissionTier::Runs) return {};
-    char buf[512];
-    std::snprintf(buf, sizeof(buf),
-                  "admission: tier runs (no promise): %d downgrade key(s), %llu placement(s) on the CPU-side path, "
-                  "graph splits %d prompt / %d token; renderer material and token mode off; the known dialect is kept "
-                  "for a table-named model and the neutral one otherwise, which parses no tool calls unless the "
-                  "template carries the Qwen form; --tool-grammar refused; a chat route without a template answers 400",
-                  downgrade_keys, static_cast<unsigned long long>(downgrade_occurrences), splits_pp, splits_tg);
-    return std::string(buf);
+    // The line reads the decision above rather than repeating it, so it cannot claim a thing
+    // the load did not do. A unit that builds keeps today's text byte for byte.
+    const std::string material =
+        runs_builds_renderer(t, d)
+            ? "renderer material is built for the dialect's call framing, so token mode is ready"
+            : "renderer material and token mode off; the known dialect is kept "
+              "for a table-named model and the neutral one otherwise, which parses no tool calls unless the "
+              "template carries the Qwen form";
+    return "admission: tier runs (no promise): " + std::to_string(downgrade_keys) + " downgrade key(s), " +
+           std::to_string(downgrade_occurrences) + " placement(s) on the CPU-side path, graph splits " +
+           std::to_string(splits_pp) + " prompt / " + std::to_string(splits_tg) + " token; " + material +
+           "; --tool-grammar refused; a chat route without a template answers 400";
 }
 
 }  // namespace lgc

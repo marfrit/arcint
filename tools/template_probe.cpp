@@ -94,6 +94,9 @@ int main(int argc, char** argv) {
     // tool results named from their calls where the backend does it (an Inkling template:
     // ChatDialect::names_tool_results, exec/chat_json.h)
     const bool name_results = dialect_from_template(src, ChatDialect::Qwen).names_tool_results();
+    // reasoning under `thinking`, a call turn without content, where the backend does it
+    // (a Harmony template: ChatDialect::replays_reasoning_as_thinking, exec/chat_json.h)
+    const bool thinking_field = dialect_from_template(src, ChatDialect::Qwen).replays_reasoning_as_thinking();
 
     std::unique_ptr<minja::chat_template> tmpl;
     try {
@@ -124,7 +127,7 @@ int main(int argc, char** argv) {
                 try {
                     minja::chat_template_inputs inputs;
                     inputs.messages = chat_messages_json(req, tmpl->original_caps().requires_object_arguments || force_object,
-                                                         name_results);
+                                                         name_results, thinking_field);
                     inputs.tools    = chat_tools_json(req);
                     inputs.add_generation_prompt = true;
                     std::string ctx_error;
