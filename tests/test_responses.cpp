@@ -5,13 +5,16 @@
 #include "api/responses_stream.h"
 
 #include "core/chat.h"
+#include "core/markers.h"
 #include "core/renderer_material.h"
+#include "core/toolcall.h"
 #include "util/canonical_json.h"
 
 #include <atomic>
 #include <chrono>
 #include <ctime>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <string>
 #include <thread>
@@ -2748,6 +2751,163 @@ TEST(renderer_material_hash_is_stable_and_excludes_the_model_names) {
                     {"eog_ids", json::array({0})}};
     const json changed = assemble_renderer_material(parts);
     CHECK(a["hash"].get<std::string>() != changed["hash"].get<std::string>());
+}
+
+// ------------------------------- a Harmony turn's frame in the material
+//
+// A gateway renderer cannot split a Harmony turn by ids alone: the channel name
+// and a call's recipient are header text, so the material has to carry the
+// block frame as ids and say which call form the body is. The lookup below
+// answers the markers; the strings the backend asks it for are core/markers.h's
+// Harmony markers, the constants the token stream hands to the vocabulary for
+// its own channel and message ids (src/api/responses_stream.cpp), so a marker
+// the stream suppresses cannot go unnamed here.
+namespace {
+
+struct MarkerTable {
+    std::map<std::string, std::vector<int>> ids;
+    std::vector<std::string>                asked;   // every tag the lookup saw, in order
+
+    MarkerIds lookup() {
+        return [this](std::string_view tag) {
+            asked.emplace_back(tag);
+            const auto it = ids.find(std::string(tag));
+            return it == ids.end() ? std::vector<int>() : it->second;
+        };
+    }
+};
+
+// A vocabulary that spells every Harmony marker as a control token, the way a
+// Harmony artifact does (the channel and message ids are what the stream reads).
+MarkerTable harmony_vocabulary() {
+    MarkerTable t;
+    t.ids[std::string(markers::kHarmonyStart)]     = {11};
+    t.ids[std::string(markers::kHarmonyChannel)]   = {12};
+    t.ids[std::string(markers::kHarmonyMessage)]   = {13};
+    t.ids[std::string(markers::kHarmonyConstrain)] = {14};
+    t.ids[std::string(markers::kHarmonyEnd)]       = {15};
+    return t;
+}
+
+}  // namespace
+
+TEST(renderer_material_harmony_carries_frame_and_its_call_form) {
+    MarkerTable       vocab = harmony_vocabulary();
+    const CallMaterial calls =
+        build_call_material(ChatDialect(ChatDialect::Harmony), tool_call_tags(), vocab.lookup());
+
+    CHECK_EQ(calls.tool_calls, std::string("harmony/1"));
+    CHECK(calls.special_tokens.contains("frame"));
+    if (!calls.special_tokens.contains("frame")) return;
+    const json& frame = calls.special_tokens["frame"];
+
+    // Every key the material contract requires, and the recipient prefix a call's
+    // header is read through (" to=functions.NAME").
+    for (const char* key : {"open_ids", "channel_ids", "message_ids", "constrain_ids", "end_ids"})
+        CHECK(frame.contains(key));
+    CHECK_EQ(frame.value("functions_text", std::string()), std::string(" to=functions."));
+
+    // Each list is the answer the vocabulary gave for that marker - no id the
+    // lookup did not return, no list shortened.
+    CHECK_EQ(frame.value("open_ids", std::vector<int>()), std::vector<int>({11}));
+    CHECK_EQ(frame.value("channel_ids", std::vector<int>()), std::vector<int>({12}));
+    CHECK_EQ(frame.value("message_ids", std::vector<int>()), std::vector<int>({13}));
+    CHECK_EQ(frame.value("constrain_ids", std::vector<int>()), std::vector<int>({14}));
+    CHECK_EQ(frame.value("end_ids", std::vector<int>()), std::vector<int>({15}));
+
+    // The lookups are the stream's, in the contract's order: the header marker,
+    // the channel, the content opener, the optional reply-type marker, the closer.
+    CHECK_EQ(vocab.asked,
+             std::vector<std::string>({std::string(markers::kHarmonyStart),
+                                       std::string(markers::kHarmonyChannel),
+                                       std::string(markers::kHarmonyMessage),
+                                       std::string(markers::kHarmonyConstrain),
+                                       std::string(markers::kHarmonyEnd)}));
+
+    // The tag row stays, with the frame's block ids and no text the renderer
+    // would have to read: the name comes from the recipient, not from the tags.
+    CHECK(calls.special_tokens.contains("tool_call"));
+    if (!calls.special_tokens.contains("tool_call")) return;
+    const json& row = calls.special_tokens["tool_call"];
+    CHECK_EQ(row.value("open_ids", std::vector<int>()), frame.value("open_ids", std::vector<int>()));
+    CHECK_EQ(row.value("close_ids", std::vector<int>()), frame.value("end_ids", std::vector<int>()));
+    for (const char* key : {"open_text", "close_text", "fn_open", "fn_close", "param_open", "param_end"})
+        CHECK_EQ(row.value(key, std::string("unset")), std::string());
+}
+
+TEST(renderer_material_frame_ids_are_the_ones_the_vocabulary_answers) {
+    // A vocabulary that carries two channel markers (an artifact that spells its
+    // analysis and final openers as separate tokens) and no reply-type marker:
+    // every id reaches the frame, and the empty set stays legal for the one
+    // marker the contract lets be empty.
+    MarkerTable vocab;
+    vocab.ids[std::string(markers::kHarmonyStart)]   = {101};
+    vocab.ids[std::string(markers::kHarmonyChannel)] = {102, 202};
+    vocab.ids[std::string(markers::kHarmonyMessage)] = {103};
+    vocab.ids[std::string(markers::kHarmonyEnd)]     = {104};
+
+    const CallMaterial calls =
+        build_call_material(ChatDialect(ChatDialect::Harmony), tool_call_tags(), vocab.lookup());
+    CHECK(calls.special_tokens.contains("frame"));
+    if (!calls.special_tokens.contains("frame")) return;
+    const json& frame = calls.special_tokens["frame"];
+    CHECK_EQ(frame.value("channel_ids", std::vector<int>()), std::vector<int>({102, 202}));
+    CHECK(frame.value("constrain_ids", std::vector<int>()).empty());
+    CHECK_EQ(frame.value("open_ids", std::vector<int>()), std::vector<int>({101}));
+    CHECK_EQ(frame.value("message_ids", std::vector<int>()), std::vector<int>({103}));
+    CHECK_EQ(frame.value("end_ids", std::vector<int>()), std::vector<int>({104}));
+
+    // And the material the backend assembles from these rows is one a renderer
+    // can key on: ids are ints >= 0 and at least one set is filled.
+    RendererMaterialParts parts;
+    parts.model          = {{"served_id", "one"}, {"canonical_id", "one.gguf"},
+                            {"quant", "none"}, {"arch", "gptoss"}};
+    parts.decode         = {{"pieces_b64", json::array()}, {"eos", 0}, {"eog_ids", json::array({0})}};
+    parts.encode         = {{"tokens", json::array()}, {"merges", json::array()},
+                            {"token_types", json::array()}, {"model", "bpe"}, {"pre", ""},
+                            {"add_bos", false}, {"special_text", json::object()}};
+    parts.chat_template  = {{"text", "tmpl"}, {"source", "gguf"}};
+    parts.special_tokens = calls.special_tokens;
+    parts.parser         = {{"reasoning", "tags/1"}, {"tool_calls", calls.tool_calls}};
+    const json material = assemble_renderer_material(parts);
+    CHECK(!material.is_null());
+    if (material.is_null()) return;
+    CHECK_EQ(material["parser"].value("tool_calls", std::string()), std::string("harmony/1"));
+    CHECK(material["special_tokens"].contains("frame"));
+}
+
+TEST(renderer_material_other_dialects_keep_the_qwen_call_form) {
+    // The tag rows and "qwen3-coder/1" for every dialect whose calls the tags
+    // name: no frame, and none of Harmony's markers is even asked for.
+    for (const ChatDialect dialect : {ChatDialect(ChatDialect::Qwen), ChatDialect(ChatDialect::Extended)}) {
+        MarkerTable vocab = harmony_vocabulary();
+        const CallMaterial calls = build_call_material(dialect, tool_call_tags(), vocab.lookup());
+        CHECK_EQ(calls.tool_calls, std::string("qwen3-coder/1"));
+        CHECK(!calls.special_tokens.contains("frame"));
+        CHECK(calls.special_tokens.contains("tool_call"));
+        if (!calls.special_tokens.contains("tool_call")) continue;
+        const json& row = calls.special_tokens["tool_call"];
+        CHECK_EQ(row.value("open_text", std::string()), std::string(tool_call_tags().open));
+        CHECK_EQ(row.value("close_text", std::string()), std::string(tool_call_tags().close));
+        CHECK_EQ(row.value("fn_open", std::string()), std::string(tool_call_tags().fn_open));
+        CHECK_EQ(row.value("param_open", std::string()), std::string(tool_call_tags().param_open));
+        // The ids are the tag's, from the same lookup: a vocabulary that answers
+        // them gives them back unchanged.
+        CHECK(row.value("open_ids", std::vector<int>()).empty());
+        for (const std::string& asked : vocab.asked)
+            CHECK(asked == std::string(tool_call_tags().open) || asked == std::string(tool_call_tags().close));
+    }
+}
+
+TEST(renderer_material_harmony_without_marker_tokens_has_no_frame) {
+    // "present only for a dialect whose tokens frame blocks": a template
+    // identified as Harmony whose vocabulary answers none of the markers spells
+    // them as text, so there is no frame to build and the rows stay the old ones.
+    MarkerTable vocab;   // asks and answers nothing
+    const CallMaterial calls =
+        build_call_material(ChatDialect(ChatDialect::Harmony), tool_call_tags(), vocab.lookup());
+    CHECK(!calls.special_tokens.contains("frame"));
+    CHECK_EQ(calls.tool_calls, std::string("qwen3-coder/1"));
 }
 
 // ------------------------------------- feyntalk W6b (token and span events)

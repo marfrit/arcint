@@ -3,8 +3,12 @@
 #include <functional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <nlohmann/json.hpp>
+
+#include "core/dialect.h"
+#include "core/toolcall.h"
 
 // feyntalk W6a (docs/campaigns/feyntalk.md, D4): the renderer material the
 // gateway consumes. The backend reads its artifact once at load and fills the
@@ -21,6 +25,27 @@ struct RendererMaterialParts {
     nlohmann::json special_tokens;  // think ids, tool-call ids and texts
     nlohmann::json parser;          // parser hints
 };
+
+// The vocabulary lookup a material's marker ids come from: the backend's
+// Tokenizer::special_ids, never an id table written down twice. The token
+// stream reads its own channel and message ids through the same function and
+// the same marker constants (core/markers.h), so what the renderer is told to
+// suppress and what the stream suppresses cannot drift apart.
+using MarkerIds = std::function<std::vector<int>(std::string_view)>;
+
+// What a material says about tool calls: the `special_tokens` rows (`tool_call`
+// here, plus `frame` for a dialect whose tokens frame blocks) and the
+// `parser.tool_calls` value that shape names. A dialect without a block frame
+// keeps the tag rows and "qwen3-coder/1"; Harmony's calls are named by the
+// header's recipient, not by a tag group, so its rows carry the frame and the
+// "harmony/1" form.
+struct CallMaterial {
+    nlohmann::json special_tokens;   // tool_call, and frame when the tokens frame blocks
+    std::string    tool_calls;       // the parser.tool_calls value this shape names
+};
+
+CallMaterial build_call_material(ChatDialect dialect, const ToolCallTags& tags,
+                                 const MarkerIds& ids_of);
 
 // {schema, hash, model, decode, encode, chat_template, special_tokens, parser}
 // Never throws (W6a review, finding 2): the canonical hash admits valid UTF-8

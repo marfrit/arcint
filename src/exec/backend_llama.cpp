@@ -1969,28 +1969,23 @@ public:
                                                    return p.first >= 0 || p.second >= 0;
                                                });
             const ToolCallTags& tags = tool_call_tags();
-            auto ids_of = [&](std::string_view tag) {
-                json ids = json::array();
-                for (int id : tokenizer_->special_ids(tag)) ids.push_back(id);
-                return ids;
-            };
-            parts.special_tokens = {{"think", think},
-                                    {"think_extended", think_extended},
-                                    {"tool_call", {{"open_ids", ids_of(tags.open)},
-                                                   {"close_ids", ids_of(tags.close)},
-                                                   {"open_text", std::string(tags.open)},
-                                                   {"close_text", std::string(tags.close)},
-                                                   {"fn_open", std::string(tags.fn_open)},
-                                                   {"fn_close", std::string(tags.fn_close)},
-                                                   {"param_open", std::string(tags.param_open)},
-                                                   {"param_end", std::string(tags.param_end)}}}};
+            // The call rows: the ids are the vocabulary's, read through the same
+            // `special_ids` the token stream reads its own channel and message
+            // ids with, so the material names no marker the stream does not.
+            const CallMaterial calls = build_call_material(
+                status_.dialect, tags,
+                [&](std::string_view tag) { return tokenizer_->special_ids(tag); });
+            parts.special_tokens = {{"think", think}, {"think_extended", think_extended}};
+            parts.special_tokens.update(calls.special_tokens);
             parts.parser = {{"reasoning", think_ids ? "ids/1" : "tags/1"},
                             // The tag family this model's parser keys on. Harmony's framing is not
                             // Qwen's, so the set names it rather than claiming qwen's call rows.
                             {"tag_set", status_.dialect.harmony()  ? "harmony"
                                          : status_.dialect.extended() ? "extended"
                                                                      : "qwen"},
-                            {"tool_calls", "qwen3-coder/1"}};
+                            // The call form the body is, not a guess: the tag rows name
+                            // "qwen3-coder/1", Harmony's framed blocks name "harmony/1".
+                            {"tool_calls", calls.tool_calls}};
             std::string why;
             json material = assemble_renderer_material(parts, &why);
             if (material.is_null()) {
