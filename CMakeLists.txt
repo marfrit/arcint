@@ -1335,7 +1335,8 @@ if(ARCINT_TESTS)
             "${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl")
         target_compile_definitions(arcint-opencl-f32-k16${red} PRIVATE
             GGML_OPENCL_SRC_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp"
-            GGML_OPENCL_MM_F32_CL_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_l4_lm.cl")
+            GGML_OPENCL_MM_F32_CL_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_l4_lm.cl"
+            GGML_OPENCL_F32_K16_CL_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_k16.cl")
         target_compile_options(arcint-opencl-f32-k16${red} PRIVATE -Wall -Wextra -Wpedantic)
         add_test(NAME opencl-f32-k16${red} COMMAND arcint-opencl-f32-k16${red})
         set_tests_properties(opencl-f32-k16${red} PROPERTIES LABELS unit)

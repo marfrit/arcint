@@ -1,8 +1,20 @@
-0441: an F32 product of K = 16 runs on kernel_mul_mm_f32_f32_k16 (a lane a row, the row in registers, 8 columns a work-item) where ggml's tiled GEMM ran it (DOWNGRADE type=f32 k=16 cols=16+ path=generic: Inkling 2's relative-position table, 1,025 x 16 times 24 heads a token, 48 launches a verify step); same mad order as the tiled GEMM at K = 16; the rule in ggml-opencl-f32-k16.h with its device-free test (red hooks GGML_CL_F32_K16_RED 1-3), 12 eval + 3 perf test-backend-ops cases (-p f32k16, card only), GGML_OPENCL_F32_K16=0 keeps the tiled GEMM
+0441: an F32 product of K = 16 runs on kernel_mul_mm_f32_f32_k16 (its own Intel-only program: a lane a row, the row in registers, 8 columns a work-item, a column a subgroup block read) where ggml's tiled GEMM ran it (DOWNGRADE type=f32 k=16 cols=16+ path=generic: Inkling 2's relative-position table, 1,025 x 16 times 24 heads a token, 48 launches a verify step); same mad order as the tiled GEMM at K = 16; the rule in ggml-opencl-f32-k16.h with its device-free test (red hooks GGML_CL_F32_K16_RED 1-3), 14 eval + 5 perf test-backend-ops cases (-p f32k16, card only), GGML_OPENCL_F32_K16=0 keeps the tiled GEMM
 
+diff --git a/ggml/src/ggml-opencl/CMakeLists.txt b/ggml/src/ggml-opencl/CMakeLists.txt
+index 4ecce1b..15b0eb1 100644
+--- a/ggml/src/ggml-opencl/CMakeLists.txt
++++ b/ggml/src/ggml-opencl/CMakeLists.txt
+@@ -384,6 +384,7 @@ set(GGML_OPENCL_KERNELS
+     moe_sort_by_expert
+     moe_route
+     mul_mm_f32_f32_l4_lm
++    mul_mm_f32_f32_k16
+     fwht_f32
+     mul_mm_f16_f32_l4_lm
+     mul_mm_q1_0_f32_l4_lm
 diff --git a/ggml/src/ggml-opencl/ggml-opencl-f32-k16.h b/ggml/src/ggml-opencl/ggml-opencl-f32-k16.h
 new file mode 100644
-index 0000000..657448a
+index 0000000..4b1f56a
 --- /dev/null
 +++ b/ggml/src/ggml-opencl/ggml-opencl-f32-k16.h
 @@ -0,0 +1,81 @@
@@ -17,16 +29,16 @@ index 0000000..657448a
 +// memory for its one 16-deep K block (`DOWNGRADE op=MUL_MAT type=f32 k=16 cols=16+ path=generic reason=no-fast-path`,
 +// 48 launches a verify step on the 24-layer model with its 3-pass loop over 12 layers).
 +//
-+// From 0441 kernel_mul_mm_f32_f32_k16 (kernels/mul_mm_f32_f32_l4_lm.cl) takes it: a lane a row, the row's 16 values
-+// held in registers, GGML_CL_F32_K16_COLS columns a work-item, a column's 16 values read at one address by every lane
-+// of a work-group. The rule: F32 x F32 -> F32, K = 16 exactly, at least GGML_CL_F32_K16_MIN_ROWS rows (64-lane
++// From 0441 kernel_mul_mm_f32_f32_k16 (kernels/mul_mm_f32_f32_k16.cl, Intel only, its own program: where it does not
++// build the tiled GEMM stays) takes it: a lane a row, 16 lanes a subgroup, the row's 16 values held in registers,
++// GGML_CL_F32_K16_COLS columns a work-item, a column's 16 values one row of a subgroup block read. The rule: F32 x F32 -> F32, K = 16 exactly, at least GGML_CL_F32_K16_MIN_ROWS rows (64-lane
 +// work-groups of rows), src0 2-D and contiguous (a matrix shared by the columns), src1 and dst 2-D and contiguous,
 +// dst [rows, columns], src0 and src1 at 16-byte offsets (float4 reads). The dispatch calls it where ggml's tiled
 +// GEMM is launched for an F32 src0, after every other arm: each product it takes was on that GEMM, and no arm loses one.
 +//
 +// Rounding: an output is s = mad(a_k, b_k, s) for k = 0..15 from s = 0, which is the tiled GEMM's operation and order
-+// at K = 16 (one BK block: sums = mad(cache_a, cache_b, sums) for i = 0..15). Both kernels are in one program, built
-+// with the same options. So by the kernels' code the bits are the tiled GEMM's; that is checked on a transcription of
++// at K = 16 (one BK block: sums = mad(cache_a, cache_b, sums) for i = 0..15). Both programs are built with the same
++// options. So by the kernels' code the bits are the tiled GEMM's; that is checked on a transcription of
 +// both (tests/test-opencl-f32-k16.cpp), not on a card. Weights and sums stay F32: no conversion.
 +//
 +// GGML_CL_F32_K16_RED is a test-only mutation hook, undefined in every product build:
@@ -88,7 +100,7 @@ index 0000000..657448a
 +#endif
 +}
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 54cd759..4713558 100644
+index 54cd759..3dedbde 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
 @@ -25,6 +25,7 @@
@@ -107,19 +119,47 @@ index 54cd759..4713558 100644
      // ARC-LAB 0095: fast Walsh-Hadamard transforms for MUL_MAT with GGML_HINT_SRC0_IS_HADAMARD
      cl_kernel kernel_fwht_f32_64 = nullptr, kernel_fwht_f32_128 = nullptr;
      cl_kernel kernel_fwht_f32_256 = nullptr;
-@@ -6579,6 +6581,11 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -6579,7 +6581,6 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
          CL_CHECK((backend_ctx->kernel_gemv_f32_f32_splitk = clCreateKernel(backend_ctx->program_mul_mm_f32_f32_l4_lm, "kernel_gemv_f32_f32_splitk", &err), err));
          CL_CHECK((backend_ctx->kernel_gemv_f32_f32_splitk_batch = clCreateKernel(backend_ctx->program_mul_mm_f32_f32_l4_lm, "kernel_gemv_f32_f32_splitk_batch", &err), err));
          CL_CHECK((backend_ctx->kernel_sum_slices_f32 = clCreateKernel(backend_ctx->program_mul_mm_f32_f32_l4_lm, "kernel_sum_slices_f32", &err), err));
-+        // 0441: the K = 16 kernel; a kernel that does not build leaves the tiled GEMM in place
-+        cl_kernel k16 = clCreateKernel(backend_ctx->program_mul_mm_f32_f32_l4_lm, "kernel_mul_mm_f32_f32_k16", &err);
-+        if (err == CL_SUCCESS) {
-+            backend_ctx->kernel_mul_mm_f32_f32_k16 = k16;
-+        }
- 
+-
          cl_kernel mcr = clCreateKernel(backend_ctx->program_mul_mm_f32_f32_l4_lm, "kernel_gemv_f32_f32_mcr", &err);
          if (err == CL_SUCCESS) {
-@@ -48151,6 +48158,55 @@ static bool ggml_cl_mul_mat_fwht(ggml_backend_t backend, const ggml_tensor * src
+             if (backend_ctx->get_kernel_workgroup_size(mcr) >= 64) {
+@@ -6592,6 +6593,31 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+         GGML_LOG_CONT(".");
+     }
+ 
++    // mul_mm_f32_f32_k16 (0441): Intel only, and only where its 16-wide subgroup can be required; a program of its own,
++    // so one that does not build (or has no kernel of 64 lanes) leaves K = 16 on the tiled GEMM
++    if (backend_ctx->gpu_family == INTEL && backend_ctx->has_intel_reqd_sg) {
++#ifdef GGML_OPENCL_EMBED_KERNELS
++        const std::string kernel_src {
++            #include "mul_mm_f32_f32_k16.cl.h"
++        };
++#else
++        const std::string kernel_src = read_file("mul_mm_f32_f32_k16.cl");
++#endif
++        cl_program prog = build_program_from_source_optional(backend_ctx, kernel_src.c_str(), compile_opts);
++        if (prog != nullptr) {
++            cl_kernel k16 = clCreateKernel(prog, "kernel_mul_mm_f32_f32_k16", &err);
++            if (err == CL_SUCCESS) {
++                if (backend_ctx->get_kernel_workgroup_size(k16) >= GGML_CL_F32_K16_WG) {
++                    backend_ctx->kernel_mul_mm_f32_f32_k16 = k16;
++                } else {
++                    CL_CHECK(clReleaseKernel(k16));
++                }
++            }
++            CL_CHECK(clReleaseProgram(prog));
++        }
++        GGML_LOG_CONT(".");
++    }
++
+     // fwht_f32 (ARC-LAB 0095): Intel only, and only where the 16-wide subgroup
+     // the kernels index by can be required (cl_intel_required_subgroup_size);
+     // optional: without it every hinted product keeps the dense path
+@@ -48151,6 +48177,55 @@ static bool ggml_cl_mul_mat_fwht(ggml_backend_t backend, const ggml_tensor * src
      return true;
  }
  
@@ -175,7 +215,7 @@ index 54cd759..4713558 100644
  // ARC-LAB 0100: an Intel product on ggml's generic tiled GEMM
  static void ggml_cl_downgrade_gemm(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * src0, const ggml_tensor * src1) {
      if (backend_ctx->gpu_family != INTEL) {
-@@ -49307,6 +49363,10 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+@@ -49307,6 +49382,10 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                      backend_ctx->enqueue_ndrange_kernel(kmc, 3, gws, lws, dst);
                      return;
                  }
@@ -186,19 +226,22 @@ index 54cd759..4713558 100644
                  ggml_cl_downgrade_gemm(backend_ctx, src0, src1);
                  kernel = backend_ctx->kernel_mul_mm_f32_f32_l4_lm;
                  nth0 = 128; // calculated as (BM*BN)/(TM*TN)
-diff --git a/ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_l4_lm.cl b/ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_l4_lm.cl
-index e15561f..31c20c6 100644
---- a/ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_l4_lm.cl
-+++ b/ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_l4_lm.cl
-@@ -385,3 +385,40 @@ kernel void kernel_gemv_f32_f32_mcr(
-         }
-     }
- }
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_k16.cl b/ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_k16.cl
+new file mode 100644
+index 0000000..3e0899f
+--- /dev/null
++++ b/ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_k16.cl
+@@ -0,0 +1,52 @@
++// 0441: an F32 product of K = 16 (ggml-opencl-f32-k16.h; Inkling 2's relative-position table). A program of its own,
++// Intel only: a device whose compiler refuses it keeps the tiled GEMM (kernels/mul_mm_f32_f32_l4_lm.cl).
++//
++// A lane a row, 16 lanes a subgroup: row r's 16 values in registers, then 8 columns a work-item. A column's 16 values
++// are one row of a subgroup block read (lane k holds b[c][k], 8 full columns a read), and B(k) gives every lane value
++// k. An output is s = mad(a_k, b_k, s) for k = 0..15 from s = 0: kernel_mul_mm_f32_f32_l4_lm's operation and order at
++// K = 16. src0 [16, ne01] and src1 [16, ne11] contiguous at 16-byte offsets; dst column c at c * stride_d.
++#pragma OPENCL EXTENSION cl_intel_subgroups : enable
 +
-+// 0441: an F32 product of K = 16 (ggml-opencl-f32-k16.h; Inkling 2's relative-position table). A lane a row: row r's
-+// 16 values in registers, then 8 columns a work-item, a column's 16 values read at one address by every lane. An
-+// output is s = mad(a_k, b_k, s) for k = 0..15 from s = 0: kernel_mul_mm_f32_f32_l4_lm's operation and order at K = 16,
-+// so the same bits. src0 [16, ne01] and src1 [16, ne11] contiguous at 16-byte offsets; dst column c at c * stride_d.
++__attribute__((intel_reqd_sub_group_size(16)))
 +kernel void kernel_mul_mm_f32_f32_k16(
 +    global const char * src0,
 +    ulong offset0,
@@ -211,31 +254,41 @@ index e15561f..31c20c6 100644
 +    int stride_d
 +) {
 +    const int r = get_global_id(0);
-+    if (r >= ne01) {
-+        return;
-+    }
-+    global const float4 * a = (global const float4 *)(src0 + offset0) + (ulong) r * 4;
++    // a lane past the last row reads that row and stores nothing: every lane of a subgroup takes the block reads
++    global const float4 * a = (global const float4 *)(src0 + offset0) + (ulong) min(r, ne01 - 1) * 4;
 +    const float4 a0 = a[0], a1 = a[1], a2 = a[2], a3 = a[3];
-+    global const float4 * b = (global const float4 *)(src1 + offset1);
-+    global float * d = (global float *)(dst + offsetd);
-+    const int c0 = get_global_id(1) * 8;
-+    const int c1 = min(c0 + 8, ne11);
-+    for (int c = c0; c < c1; ++c) {
-+        global const float4 * bc = b + (ulong) c * 4;
-+        const float4 b0 = bc[0], b1 = bc[1], b2 = bc[2], b3 = bc[3];
++    const int c0 = get_group_id(1) * 8;   // a work-group is one column group: the same for every lane of a subgroup
++    const int n  = min(8, ne11 - c0);
++    global const uint * b = (global const uint *)(src1 + offset1) + (ulong) c0 * 16;
++    global float * d = (global float *)(dst + offsetd) + (ulong) c0 * stride_d + r;
++    float bv[8];
++    if (n == 8) {
++        vstore8(as_float8(intel_sub_group_block_read8(b)), 0, bv);
++    } else {
++        for (int i = 0; i < n; ++i) {
++            bv[i] = as_float(intel_sub_group_block_read(b + i * 16));
++        }
++    }
++    for (int i = 0; i < n; ++i) {
++        const float bc = bv[i];
++#define B(k) sub_group_broadcast(bc, k)
 +        float s = 0.0f;
-+        s = mad(a0.s0, b0.s0, s); s = mad(a0.s1, b0.s1, s); s = mad(a0.s2, b0.s2, s); s = mad(a0.s3, b0.s3, s);
-+        s = mad(a1.s0, b1.s0, s); s = mad(a1.s1, b1.s1, s); s = mad(a1.s2, b1.s2, s); s = mad(a1.s3, b1.s3, s);
-+        s = mad(a2.s0, b2.s0, s); s = mad(a2.s1, b2.s1, s); s = mad(a2.s2, b2.s2, s); s = mad(a2.s3, b2.s3, s);
-+        s = mad(a3.s0, b3.s0, s); s = mad(a3.s1, b3.s1, s); s = mad(a3.s2, b3.s2, s); s = mad(a3.s3, b3.s3, s);
-+        d[(ulong) c * stride_d + r] = s;
++        s = mad(a0.s0, B( 0), s); s = mad(a0.s1, B( 1), s); s = mad(a0.s2, B( 2), s); s = mad(a0.s3, B( 3), s);
++        s = mad(a1.s0, B( 4), s); s = mad(a1.s1, B( 5), s); s = mad(a1.s2, B( 6), s); s = mad(a1.s3, B( 7), s);
++        s = mad(a2.s0, B( 8), s); s = mad(a2.s1, B( 9), s); s = mad(a2.s2, B(10), s); s = mad(a2.s3, B(11), s);
++        s = mad(a3.s0, B(12), s); s = mad(a3.s1, B(13), s); s = mad(a3.s2, B(14), s); s = mad(a3.s3, B(15), s);
++#undef B
++        if (r < ne01) {
++            *d = s;
++        }
++        d += stride_d;
 +    }
 +}
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index c411151..1327f86 100644
+index c411151..d60fae8 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -770,6 +770,15 @@ target_compile_definitions(test-opencl-f32-nc PRIVATE
+@@ -770,6 +770,16 @@ target_compile_definitions(test-opencl-f32-nc PRIVATE
      GGML_OPENCL_SRC_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp"
      GGML_OPENCL_MM_F32_CL_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_l4_lm.cl")
  
@@ -246,13 +299,14 @@ index c411151..1327f86 100644
 +target_include_directories(test-opencl-f32-k16 PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl)
 +target_compile_definitions(test-opencl-f32-k16 PRIVATE
 +    GGML_OPENCL_SRC_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp"
-+    GGML_OPENCL_MM_F32_CL_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_l4_lm.cl")
++    GGML_OPENCL_MM_F32_CL_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_l4_lm.cl"
++    GGML_OPENCL_F32_K16_CL_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_k16.cl")
 +
  # 0293: the dynamic-tap convolution as one op - its rule on the served graph's shapes and strides, its switch through
  # patch 0274's helper, and the model's, the backend's and the kernel's text, device-free (red until 0294)
  llama_build_and_test(test-dyn-conv.cpp LINK ggml)
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 7cf05b6..b5df575 100644
+index 7cf05b6..6e790ea 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
 @@ -8784,6 +8784,18 @@ struct test_mul_mat_f32nc : public test_mul_mat {
@@ -274,17 +328,20 @@ index 7cf05b6..b5df575 100644
  // 0265 (T-K id2d): the 2D-block int8 expert GEMM's op cases, on the served unit's four expert projections.
  // CARD ONLY: the id2d program, the pack kernel and kernel_moe_route_tiles live in the OpenCL backend; on the
  // CPU backend these cases compare the CPU with itself and are green before and after the arm. The coordinator
-@@ -18587,6 +18599,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -18587,6 +18599,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          }
      }
  
 +    // 0441: F32 products of K = 16 (test_mul_mat_f32k16): Inkling 2 Mini's relative-position table at 1-5, 8 and
-+    // 1,024 tokens, and the rule's edges (256 rows taken, 255 not; 17 columns, a remainder of one; K = 32 not taken).
++    // 1,024 tokens, one and two of the kernel's 8-column groups over its 1,025 rows, and the rule's edges (256 rows
++    // taken, 255 not; 17 columns, a remainder of one; K = 32 not taken).
 +    // CARD ONLY; select them with -p f32k16.
 +    {
 +        for (int64_t t : {1, 2, 3, 4, 5, 8, 1024}) {
 +            test_cases.emplace_back(new test_mul_mat_f32k16("inkling_rel_table", 1025, 24, 16, t));
 +        }
++        test_cases.emplace_back(new test_mul_mat_f32k16("cols8", 1025, 8, 16, 1));
++        test_cases.emplace_back(new test_mul_mat_f32k16("cols16", 1025, 16, 16, 1));
 +        test_cases.emplace_back(new test_mul_mat_f32k16("rows256", 256, 17, 16, 1));
 +        test_cases.emplace_back(new test_mul_mat_f32k16("rows255", 255, 17, 16, 1));
 +        test_cases.emplace_back(new test_mul_mat_f32k16("cols17", 1025, 17, 16, 1));
@@ -295,38 +352,42 @@ index 7cf05b6..b5df575 100644
      // 0168's Q8_0 prompt arm refuses rows that are not a multiple of 16 and more
      // than 512 experts; these two take its fallback, so that text is run too.
      test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8, 4, true, 520, 512, 256));
-@@ -20763,6 +20789,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -20763,6 +20792,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
          }
      }
  
 +    // 0441: Inkling 2 Mini's relative-position table (K = 16, 1,025 rows, 24 heads a token) at a decode step, a verify
-+    // step of three drafts and a prompt batch, before / after timing with GGML_OPENCL_F32_K16=0 / unset (-p f32k16)
++    // step of three drafts and a prompt batch, and one and two of the kernel's 8-column groups over the same rows,
++    // before / after timing with GGML_OPENCL_F32_K16=0 / unset (-p f32k16)
 +    for (int64_t t : {1, 4, 1024}) {
 +        test_cases.emplace_back(new test_mul_mat_f32k16("inkling_rel_table", 1025, 24, 16, t));
 +    }
++    test_cases.emplace_back(new test_mul_mat_f32k16("cols8", 1025, 8, 16, 1));
++    test_cases.emplace_back(new test_mul_mat_f32k16("cols16", 1025, 16, 16, 1));
 +
      // DSV4_HC_PRE: n_tokens 1 is decode, 128 and 512 are prompt batches
      for (int64_t n_tokens : {1, 128, 512}) {
          test_cases.emplace_back(new test_dsv4_hc_pre(4096, 4, n_tokens));       // DeepSeek-V4-Flash
 diff --git a/tests/test-opencl-f32-k16.cpp b/tests/test-opencl-f32-k16.cpp
 new file mode 100644
-index 0000000..baa5283
+index 0000000..6a67ff0
 --- /dev/null
 +++ b/tests/test-opencl-f32-k16.cpp
-@@ -0,0 +1,265 @@
+@@ -0,0 +1,283 @@
 +// 0441: device-free tests for the F32 product of K = 16 on kernel_mul_mm_f32_f32_k16 (ggml-opencl-f32-k16.h).
 +// No GPU, no OpenCL runtime: the CPU never runs the OpenCL dispatch, so
 +//   T-R  tests the rule the dispatch calls (does the K = 16 kernel take the product) on Inkling 2's relative-position
 +//        table at the token counts a step has, and on the rule's edges, against an independent statement of it;
 +//   T-E  runs the launch the rule plans (rows and column groups) through a C++ transcription of the kernel's indexing
-+//        (kernels/mul_mm_f32_f32_l4_lm.cl: kernel_mul_mm_f32_f32_k16, a lane a row, 8 columns a work-item) on integer
-+//        data whose sums are exact in float, against the exact product: every output written, every value right;
++//        (kernels/mul_mm_f32_f32_k16.cl: kernel_mul_mm_f32_f32_k16, a lane a row, 8 columns a work-item, a column's 16
++//        values a subgroup block read) on integer data whose sums are exact in float, against the exact product: every output written, every value right;
 +//   T-B  the rounding claim at the transcriptions: on random floats the K = 16 kernel's outputs are bit-identical to
 +//        a transcription of ggml's tiled GEMM (kernel_mul_mm_f32_f32_l4_lm: 64 x 64 tiles, 128 lanes of 4 x 8
 +//        outputs, local-memory staging, one BK = 16 block), mad taken as a fused multiply-add in both;
 +//   T-S  reads the dispatch's and the kernel's text: the rule and the launch are called once, the arm sits where the
-+//        tiled GEMM is launched for an F32 src0 and before its DOWNGRADE call, the kernel is created without aborting
-+//        when it fails, and both kernels keep the k order the rounding claim rests on.
++//        tiled GEMM is launched for an F32 src0 and before its DOWNGRADE call, the kernel is a program of its own (Intel
++//        with a required subgroup size only, a failed build leaves the tiled GEMM), and both kernels keep the k
++//        order the rounding claim rests on.
 +// That the kernel computes these values on a card is the card rows' (test-backend-ops MUL_MAT ...,f32k16=...);
 +// nothing here proves a launch or a bit on a device.
 +//
@@ -401,7 +462,9 @@ index 0000000..baa5283
 +
 +// ---- the kernels' transcriptions (mad as a fused multiply-add) ----
 +// kernel_mul_mm_f32_f32_k16: work-item (r, g) for r < rows_global, g < col_groups; r >= ne01 returns; columns
-+// c = 8g .. min(8g + 8, ne11) - 1; s = mad(a[r][k], b[c][k], s) for k = 0..15 from 0; dst[c * stride_d + r] = s.
++// c = 8g .. min(8g + 8, ne11) - 1, column c the block of 16 values at 16c (a full group's 128 values one block read of
++// 8, a remainder's a block read a column: the same addresses, no value past column ne11 - 1 read);
++// s = mad(a[r][k], b[c][k], s) for k = 0..15 from 0; dst[c * stride_d + r] = s.
 +static void emu_k16(const std::vector<float> & a, const std::vector<float> & b, std::vector<float> & d,
 +                    int64_t M, int64_t N, size_t rows, size_t groups) {
 +    for (size_t g = 0; g < groups; ++g) {
@@ -530,9 +593,10 @@ index 0000000..baa5283
 +static void t_source() {
 +    const std::string src = slurp(GGML_OPENCL_SRC_PATH);
 +    const std::string cl  = slurp(GGML_OPENCL_MM_F32_CL_PATH);
-+    CHECK(!src.empty() && !cl.empty(), "T-S the sources are readable");
++    const std::string clk = slurp(GGML_OPENCL_F32_K16_CL_PATH);
++    CHECK(!src.empty() && !cl.empty() && !clk.empty(), "T-S the sources are readable");
 +    const std::string arm = body(src, "static bool ggml_cl_mul_mat_f32_k16(");
-+    const std::string kn  = body(cl, "kernel void kernel_mul_mm_f32_f32_k16(");
++    const std::string kn  = body(clk, "kernel void kernel_mul_mm_f32_f32_k16(");
 +    const std::string kt  = body(cl, "kernel void kernel_mul_mm_f32_f32_l4_lm(");
 +    CHECK(!arm.empty() && !kn.empty() && !kt.empty(), "T-S the arm, the K = 16 kernel and the tiled kernel are found");
 +    CHECK(count(src, "#include \"ggml-opencl-f32-k16.h\"") == 1, "T-S1 the dispatch includes the rule once");
@@ -547,9 +611,16 @@ index 0000000..baa5283
 +                             "                kernel = backend_ctx->kernel_mul_mm_f32_f32_l4_lm;";
 +    CHECK(count(src, "ggml_cl_mul_mat_f32_k16(backend, src0, src1, dst)") == 1 && count(src, call) == 1,
 +          "T-S4 the arm is called once, ahead of the tiled GEMM's DOWNGRADE call and launch for an F32 src0");
-+    CHECK(count(src, "clCreateKernel(backend_ctx->program_mul_mm_f32_f32_l4_lm, \"kernel_mul_mm_f32_f32_k16\", &err);") == 1 &&
-+          count(src, "CL_CHECK((backend_ctx->kernel_mul_mm_f32_f32_k16") == 0,
-+          "T-S5 the kernel is created in the tiled kernel's program, without aborting when it is missing");
++    // its own program: the block from its guard to its file's embed, build and kernel, the tiled GEMM's program without it
++    const size_t at = src.find("#include \"mul_mm_f32_f32_k16.cl.h\"");
++    const size_t a5 = at == std::string::npos ? at : src.rfind("if (backend_ctx->gpu_family == INTEL && backend_ctx->has_intel_reqd_sg) {", at);
++    const size_t b5 = at == std::string::npos ? at : src.find("\n    }\n", at);
++    const std::string blk = a5 == std::string::npos || b5 == std::string::npos || at - a5 > 400 ? std::string() : src.substr(a5, b5 - a5);
++    CHECK(count(blk, "build_program_from_source_optional(backend_ctx, kernel_src.c_str(), compile_opts)") == 1 &&
++          count(blk, "clCreateKernel(prog, \"kernel_mul_mm_f32_f32_k16\", &err)") == 1 && count(blk, "CL_CHECK((") == 0 &&
++          count(src, "\"kernel_mul_mm_f32_f32_k16\"") == 1 && count(cl, "kernel_mul_mm_f32_f32_k16") == 0,
++          "T-S5 the kernel is a program of its own: Intel with a required subgroup size only, a failed build or kernel "
++          "leaves the tiled GEMM, the tiled GEMM's program does not carry it");
 +    CHECK(count(arm, "getenv(\"GGML_OPENCL_F32_K16\")") == 1 && count(arm, "backend_ctx->gpu_family != INTEL") == 1,
 +          "T-S6 the arm has its switch and is Intel's only");
 +    // the K = 16 kernel's 16 mads in k order from 0, and the tiled kernel's one-block K loop and mad
@@ -557,15 +628,22 @@ index 0000000..baa5283
 +    for (int q = 0; q < 4; ++q)
 +        for (int e = 0; e < 4; ++e) {
 +            char buf[64];
-+            std::snprintf(buf, sizeof(buf), "s = mad(a%d.s%d, b%d.s%d, s);", q, e, q, e);
++            std::snprintf(buf, sizeof(buf), "s = mad(a%d.s%d, B(%d), s);", q, e, 4 * q + e);
 +            mads += buf;
 +        }
 +    std::string kn_flat;
 +    for (char ch : kn) if (ch != ' ' && ch != '\n') kn_flat += ch;
 +    std::string mads_flat;
 +    for (char ch : mads) if (ch != ' ') mads_flat += ch;
-+    CHECK(count(kn_flat, "floats=0.0f;" + mads_flat) == 1 && count(kn, "mad(") == 16,
-+          "T-S7 the K = 16 kernel sums mad(a_k, b_k, s) for k = 0..15 from zero, nothing else");
++    CHECK(count(kn_flat, "floats=0.0f;" + mads_flat) == 1 && count(kn, "mad(") == 16 &&
++          count(kn, "#define B(k) sub_group_broadcast(bc, k)") == 1,
++          "T-S7 the K = 16 kernel sums mad(a_k, b_k, s) for k = 0..15 from zero, nothing else; b_k is lane k's value of the column's block read");
++    // a column's 16 values are 16 lanes' worth of one block read: the subgroup is required 16 wide, a group of 8 full
++    // columns is one read of 8 rows, a remainder's columns are read one by one, and only a row below ne01 is stored
++    CHECK(count(clk, "__attribute__((intel_reqd_sub_group_size(16)))\nkernel void kernel_mul_mm_f32_f32_k16(") == 1 &&
++          count(kn, "if (n == 8) {") == 1 && count(kn, "intel_sub_group_block_read8(b)") == 1 &&
++          count(kn, "bv[i] = as_float(intel_sub_group_block_read(b + i * 16));") == 1 && count(kn, "if (r < ne01) {") == 1,
++          "T-S9 the column reads: 16 lanes, 8 full columns a read, a remainder a column a read, no store past the rows");
 +    CHECK(count(cl, "#define BK 16") == 1 && count(kt, "sums[sums_idx] = mad(cache_a[cr], cache_b[cc], sums[sums_idx]);") == 1 &&
 +          count(kt, "sums[i] = 0.0f;") == 1,
 +          "T-S8 the tiled GEMM still sums mad(a, b, s) over one 16-deep block from zero (the bits T-B compares with)");

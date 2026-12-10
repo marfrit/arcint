@@ -15269,14 +15269,15 @@ reason=no-fast-path` on every decode step. **Cause** (`code`): `models/inkling2.
 copy; the F32 arms want K <= 8 (tiny K), K a multiple of 64 (skinny) or at most 8 rows, so the product fell to the
 tiled GEMM `kernel_mul_mm_f32_f32_l4_lm`, whose 64 x 64 tiles stage one 16-deep K block through local memory, 48
 launches a verify step on the 24-layer model with its 3-pass loop. **The change** (`code`):
-`kernel_mul_mm_f32_f32_k16`, in the tiled GEMM's program: a lane a row with the row's 16 values in registers, 8
-columns a work-item, a column's 16 values read at one address by the work-group. Each output is
-`s = mad(a_k, b_k, s)` for k = 0..15 from 0, the tiled GEMM's operation and order at K = 16, so by the code the bits
-are the tiled GEMM's. The rule (`ggml-opencl-f32-k16.h`: F32, K = 16 exactly, at least 256 rows, 2-D contiguous
+`kernel_mul_mm_f32_f32_k16`, a program of its own (`kernels/mul_mm_f32_f32_k16.cl`), built on Intel only and only where
+a 16-wide subgroup can be required; where it does not build, the tiled GEMM and its key stay. A lane a row with the
+row's 16 values in registers, 8 columns a work-item, a column's 16 values one row of a subgroup block read (a full
+group's 8 columns one read). Each output is `s = mad(a_k, b_k, s)` for k = 0..15 from 0, the tiled GEMM's operation
+and order at K = 16, so by the code the bits are the tiled GEMM's. The rule (`ggml-opencl-f32-k16.h`: F32, K = 16 exactly, at least 256 rows, 2-D contiguous
 operands, 16-byte offsets) is called where the tiled GEMM is launched for an F32 src0, after every other arm, so it
 takes only products that were on that GEMM. Intel only; `GGML_OPENCL_F32_K16=0` keeps the tiled GEMM. A device-free
 test (`tests/test-opencl-f32-k16.cpp`) holds the rule, the launch, an exact emulation of the kernel and its bit
-equality with a transcription of the tiled GEMM (red hooks `GGML_CL_F32_K16_RED` 1-3); `test-backend-ops` carries 12
-eval and 3 perf cases (`-p f32k16`, card only). Card rows owed: the f32k16 cases and the F32 x F32 MUL_MAT family
-against the CPU, the key absent with the patch and present with the switch off, the served Inkling 2 decode against
-the release without it.
+equality with a transcription of the tiled GEMM (red hooks `GGML_CL_F32_K16_RED` 1-3); `test-backend-ops` carries 14
+eval and 5 perf cases (`-p f32k16`, card only). Card rows owed: the f32k16 cases and the F32 x F32 MUL_MAT family
+against the CPU, the key absent with the patch and present with the switch off, the kernel's time against the tiled
+GEMM's (no speed is measured yet), the served Inkling 2 decode against the release without it.
