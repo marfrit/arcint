@@ -1325,6 +1325,24 @@ if(ARCINT_TESTS)
           "${CMAKE_CURRENT_BINARY_DIR}/cpy-ocloc")
       set_tests_properties(opencl-cpy-ocloc PROPERTIES LABELS unit SKIP_RETURN_CODE 77)
     endif()
+    # patch 0441's device-free cell: the F32 product of K = 16 on its own kernel - the rule on Inkling 2's
+    # relative-position table and its edges, the launch, the kernel's outputs, its bits against the tiled
+    # GEMM's, and the dispatch's and kernels' text; the red row leaves a launch's last 1-7 columns uncovered
+    if(EXISTS "${ARCINT_LLAMA_DIR}/tests/test-opencl-f32-k16.cpp")
+      foreach(red "" "-red-row")
+        add_executable(arcint-opencl-f32-k16${red} "${ARCINT_LLAMA_DIR}/tests/test-opencl-f32-k16.cpp")
+        target_include_directories(arcint-opencl-f32-k16${red} PRIVATE
+            "${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl")
+        target_compile_definitions(arcint-opencl-f32-k16${red} PRIVATE
+            GGML_OPENCL_SRC_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp"
+            GGML_OPENCL_MM_F32_CL_PATH="${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_l4_lm.cl")
+        target_compile_options(arcint-opencl-f32-k16${red} PRIVATE -Wall -Wextra -Wpedantic)
+        add_test(NAME opencl-f32-k16${red} COMMAND arcint-opencl-f32-k16${red})
+        set_tests_properties(opencl-f32-k16${red} PROPERTIES LABELS unit)
+      endforeach()
+      target_compile_definitions(arcint-opencl-f32-k16-red-row PRIVATE GGML_CL_F32_K16_RED=2)
+      set_tests_properties(opencl-f32-k16-red-row PROPERTIES WILL_FAIL TRUE)
+    endif()
     # 1.8.5 (red until the default lands): --llama-swa-window becomes three-state and an Inkling 2
     # Mini unit runs the window-sized SWA cache by default - the parsed state, the per-model default,
     # the Dory last_loop refusal, and the source cell for the load line's sites
