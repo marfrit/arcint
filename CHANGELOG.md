@@ -87,8 +87,8 @@ OpenCL ICD loader and Intel's compute runtime.
   35.78 ms. The -8.1 % of 1.9.1's Known items was the one greedy 4k cell; at the card's sampling the acceptance is
   level and the difference is the verify step's kernel time.
 - **The copy kernels split the destination ordinal once and carry it** (0429, `code`): the generic copy kernels did
-  four 64-bit divides and modulos an element (upstream #32251's form; Xe emulates each), about 936 instructions a
-  kernel. They now seed the coordinates once a work item from a host-computed magic multiply and carry them by the
+  four 64-bit divides and modulos an element (upstream #32251's form; Xe emulates each), 1,030 to 1,048 instructions
+  a kernel. They now seed the coordinates once a work item from a host-computed magic multiply and carry them by the
   stride deltas: the same bytes at the same places for any step and any strides; offline ISA for the B70's family
   692-705 instructions and no emulated divide in the seven type-pair kernels; device-free cells replay the carry
   against exact division. 0432 gives Inkling's three residual-stack writes the destination's three-dimensional form,
@@ -159,6 +159,9 @@ in the same windows; speeds are two runs an arm, interleaved, unless stated):
 - **A multi-card unit without `--device`** stops at start (Read first): name the card.
 - **A bare `--llama-allow-spill`** stops at parse (Read first): give it a budget in GiB.
 - **No card row of a looped trunk** from arcint yet; the loop switch is opt-in.
+- **A looped Flash-Next (`qwen4exp_loop`) runs without its gated-delta adapters** (`code`): the loader names the five
+  sites `linear_attn.*`, the graph asks for `self_attn.linear_attn.*`, and a site that isn't found is left out
+  without a log line. Do not serve such a file above one pass with 1.9.2; the fix is planned for 1.9.3.
 - **GPT-OSS at the `runs` tier**: no size row, token mode and `--tool-grammar` stay off. Served on the B70, its
   Q5_0 file logs eight DOWNGRADE keys (`measured-here`, the release candidate): the dense `MUL_MAT q5_0` at
   k=2880 and k=4096 (the attention projections and the output run the generic kernel, the matvec or a matvec a
