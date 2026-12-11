@@ -1,0 +1,74 @@
+0471: measure the merged matvec's plan peak
+
+diff --git a/tests/test-opencl-qkv-fuse-dst.cpp b/tests/test-opencl-qkv-fuse-dst.cpp
+index 80a96318d..948ae5e6d 100644
+--- a/tests/test-opencl-qkv-fuse-dst.cpp
++++ b/tests/test-opencl-qkv-fuse-dst.cpp
+@@ -208,16 +208,59 @@ int main(void) {
+                (size_t) RQKV * sizeof(float));
+         n_fail++;
+     }
+-    // the plan's peak: the op's single cell against the chain's three cells of the same rows
+-    const size_t merged_cell = (size_t) RQKV * sizeof(float);
+-    const size_t chain_cells = (size_t) (RQ + RK + RK) * sizeof(float);
+-    printf("plan peak delta per block: %zd bytes (one cell instead of three of the same rows)\n",
+-           (ssize_t) merged_cell - (ssize_t) chain_cells);
+-    if (merged_cell > chain_cells + 8u*1024u) {
+-        printf("FAIL: the merged cell exceeds the chain by more than 8 KiB\n");
++    ggml_free(gctx);
++
++    // the plan's peak, measured: the chain's three destinations against the merged op's one, both
++    // through the scheduler's allocator at one token. Today the three reuse one cell because the
++    // scheduler serializes them; the merged op needs one cell of the three bands' rows.
++    size_t plan_bytes[2] = { 0, 0 };
++    for (int arm = 0; arm < 2; ++arm) {
++        ggml_init_params wp = { 16u*1024u*1024u, NULL, true };
++        ggml_context * ctx_w = ggml_init(wp);
++        ggml_tensor * pwq = ggml_new_tensor_2d(ctx_w, GGML_TYPE_Q5_0, K, RQ);
++        ggml_tensor * pwk = ggml_new_tensor_2d(ctx_w, GGML_TYPE_Q5_0, K, RK);
++        ggml_tensor * pwv = ggml_new_tensor_2d(ctx_w, GGML_TYPE_Q5_0, K, RK);
++        ggml_backend_alloc_ctx_tensors(ctx_w, cpu);
++
++        ggml_init_params cp = { 16u*1024u*1024u, NULL, true };
++        ggml_context * ctx = ggml_init(cp);
++        ggml_tensor * pact = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, K);
++        ggml_set_input(pact);
++
++        ggml_tensor * outs[3];
++        if (arm == 0) {
++            outs[0] = ggml_mul_mat(ctx, pwq, pact);
++            outs[1] = ggml_mul_mat(ctx, pwk, pact);
++            outs[2] = ggml_mul_mat(ctx, pwv, pact);
++        } else {
++            ggml_tensor * m = ggml_qkv_fuse(ctx, pwq, pwk, pwv, pact);
++            outs[0] = ggml_view_2d(ctx, m, RQ, 1, m->nb[1], 0);
++            outs[1] = ggml_view_2d(ctx, m, RK, 1, m->nb[1], (size_t) RQ * sizeof(float));
++            outs[2] = ggml_view_2d(ctx, m, RK, 1, m->nb[1], (size_t) (RQ + RK) * sizeof(float));
++        }
++        struct ggml_cgraph * g = ggml_new_graph(ctx);
++        for (int i = 0; i < 3; ++i) {
++            ggml_build_forward_expand(g, outs[i]);
++        }
++        ggml_backend_t bs[1] = { cpu };
++        ggml_backend_sched_t sc = ggml_backend_sched_new(bs, NULL, 1, (size_t) ggml_graph_size(g), false, false);
++        ggml_backend_sched_reserve(sc, g);
++        if (!ggml_backend_sched_alloc_graph(sc, g)) {
++            printf("FAIL: plan arm %d: galloc refused\n", arm);
++            n_fail++;
++        }
++        plan_bytes[arm] = ggml_backend_sched_get_buffer_size(sc, cpu);
++        ggml_backend_sched_free(sc);
++        ggml_free(ctx);
++        ggml_free(ctx_w);
++    }
++    const long long plan_delta = (long long) plan_bytes[1] - (long long) plan_bytes[0];
++    printf("plan peak per block: chain %zu bytes, merged %zu bytes, delta %+lld bytes\n",
++           plan_bytes[0], plan_bytes[1], plan_delta);
++    if (plan_delta >= 8*1024) {
++        printf("FAIL: the merged plan's peak exceeds the chain's by %lld bytes (limit 8 KiB)\n", plan_delta);
+         n_fail++;
+     }
+-    ggml_free(gctx);
+ 
+     ggml_backend_free(cpu);
+     printf("%s\n", n_fail == 0 ? "PASS" : "FAIL");

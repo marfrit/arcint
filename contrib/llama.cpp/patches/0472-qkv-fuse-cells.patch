@@ -1,0 +1,132 @@
+0472: the merged bands against the three matvecs
+
+diff --git a/tests/test-opencl-qkv-fuse-dst.cpp b/tests/test-opencl-qkv-fuse-dst.cpp
+index 605cda3..203273a 100644
+--- a/tests/test-opencl-qkv-fuse-dst.cpp
++++ b/tests/test-opencl-qkv-fuse-dst.cpp
+@@ -20,6 +20,7 @@
+ #include <cstdio>
+ #include <cstdint>
+ #include <cstring>
++#include <cmath>
+ #include <fstream>
+ #include <sstream>
+ #include <string>
+@@ -88,7 +89,7 @@ int main(void) {
+         ggml_tensor * bq = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, RQ);
+         ggml_tensor * bk = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, RK);
+         ggml_tensor * bv = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, RK);
+-        ggml_backend_alloc_ctx_tensors(ctx_w, cpu);
++        ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(ctx_w, cpu);
+ 
+         ggml_init_params cp = { 16u*1024u*1024u, NULL, true };
+         ggml_context * ctx = ggml_init(cp);
+@@ -148,6 +149,7 @@ int main(void) {
+ 
+         ggml_backend_sched_free(sched);
+         ggml_free(ctx);
++        ggml_backend_buffer_free(wbuf);
+         ggml_free(ctx_w);
+     }
+ 
+@@ -222,7 +224,7 @@ int main(void) {
+         ggml_tensor * pwq = ggml_new_tensor_2d(ctx_w, GGML_TYPE_Q5_0, K, RQ);
+         ggml_tensor * pwk = ggml_new_tensor_2d(ctx_w, GGML_TYPE_Q5_0, K, RK);
+         ggml_tensor * pwv = ggml_new_tensor_2d(ctx_w, GGML_TYPE_Q5_0, K, RK);
+-        ggml_backend_alloc_ctx_tensors(ctx_w, cpu);
++        ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(ctx_w, cpu);
+ 
+         ggml_init_params cp = { 16u*1024u*1024u, NULL, true };
+         ggml_context * ctx = ggml_init(cp);
+@@ -254,6 +256,7 @@ int main(void) {
+         plan_bytes[arm] = ggml_backend_sched_get_buffer_size(sc, cpu);
+         ggml_backend_sched_free(sc);
+         ggml_free(ctx);
++        ggml_backend_buffer_free(wbuf);
+         ggml_free(ctx_w);
+     }
+     const long long plan_delta = (long long) plan_bytes[1] - (long long) plan_bytes[0];
+@@ -264,6 +267,83 @@ int main(void) {
+         n_fail++;
+     }
+ 
++    // the op runs where no device declares it: the CPU arm is the reference, so the merged bands
++    // must equal the three matvecs it replaces, one token and several tokens. Each arm's three
++    // results are copied into tensors of their own, so the graph's outputs are stores, not views.
++    for (int ntok = 1; ntok <= 3; ntok += 2) {
++        const int64_t KR = 64, rq = 8, rk = 4, rv = 4;
++        ggml_init_params wp = { 4u*1024u*1024u, NULL, true };
++        ggml_context * ctx_w = ggml_init(wp);
++        ggml_tensor * fwq = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, KR, rq);
++        ggml_tensor * fwk = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, KR, rk);
++        ggml_tensor * fwv = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, KR, rv);
++        ggml_backend_buffer_t fbuf = ggml_backend_alloc_ctx_tensors(ctx_w, cpu);
++        for (int64_t i = 0; i < ggml_nelements(fwq); ++i) { ((float *) fwq->data)[i] = (float) ((i % 13) - 6) * 0.125f; }
++        for (int64_t i = 0; i < ggml_nelements(fwk); ++i) { ((float *) fwk->data)[i] = (float) ((i % 7) - 3) * 0.25f; }
++        for (int64_t i = 0; i < ggml_nelements(fwv); ++i) { ((float *) fwv->data)[i] = (float) ((i % 5) - 2) * 0.5f; }
++
++        std::vector<float> want[3], got[3];
++        for (int arm = 0; arm < 2; ++arm) {
++            ggml_init_params cp = { 8u*1024u*1024u, NULL, true };
++            ggml_context * ctx = ggml_init(cp);
++            ggml_tensor * fact = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, KR, ntok);
++            ggml_set_input(fact);
++            ggml_tensor * bsrc[3];
++            if (arm == 0) {
++                bsrc[0] = ggml_mul_mat(ctx, fwq, fact);
++                bsrc[1] = ggml_mul_mat(ctx, fwk, fact);
++                bsrc[2] = ggml_mul_mat(ctx, fwv, fact);
++            } else {
++                ggml_tensor * m = ggml_qkv_fuse(ctx, fwq, fwk, fwv, fact);
++                bsrc[0] = ggml_view_2d(ctx, m, rq, ntok, m->nb[1], 0);
++                bsrc[1] = ggml_view_2d(ctx, m, rk, ntok, m->nb[1], (size_t) rq * sizeof(float));
++                bsrc[2] = ggml_view_2d(ctx, m, rv, ntok, m->nb[1], (size_t) (rq + rk) * sizeof(float));
++            }
++            ggml_tensor * out[3];
++            struct ggml_cgraph * g = ggml_new_graph(ctx);
++            for (int i = 0; i < 3; ++i) {
++                out[i] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, bsrc[i]->ne[0], ntok);
++                ggml_build_forward_expand(g, ggml_cpy(ctx, bsrc[i], out[i]));
++            }
++            ggml_backend_t bs[1] = { cpu };
++            ggml_backend_sched_t sc = ggml_backend_sched_new(bs, NULL, 1, (size_t) ggml_graph_size(g), false, false);
++            ggml_backend_sched_reserve(sc, g);
++            if (!ggml_backend_sched_alloc_graph(sc, g)) {
++                printf("FAIL: execution arm %d at %d tokens: galloc refused\n", arm, ntok);
++                n_fail++;
++            }
++            for (int64_t i = 0; i < ggml_nelements(fact); ++i) { ((float *) fact->data)[i] = (float) ((i % 11) - 5) * 0.125f; }
++            if (ggml_backend_sched_graph_compute(sc, g) != GGML_STATUS_SUCCESS) {
++                printf("FAIL: execution arm %d at %d tokens: compute failed\n", arm, ntok);
++                n_fail++;
++            }
++            for (int i = 0; i < 3; ++i) {
++                const size_t n = (size_t) ggml_nelements(out[i]);
++                std::vector<float> & b = arm == 0 ? want[i] : got[i];
++                b.assign((const float *) out[i]->data, (const float *) out[i]->data + n);
++            }
++            ggml_backend_sched_free(sc);
++            ggml_free(ctx);
++        }
++        for (int i = 0; i < 3; ++i) {
++            if (want[i].size() != got[i].size()) {
++                printf("FAIL: at %d tokens band %d: %zu values against %zu\n", ntok, i, got[i].size(), want[i].size());
++                n_fail++;
++                continue;
++            }
++            for (size_t k = 0; k < want[i].size(); ++k) {
++                if (fabsf(want[i][k] - got[i][k]) > 1e-4f) {
++                    printf("FAIL: at %d tokens band %d value %zu: merged %f, matvec %f\n",
++                           ntok, i, k, got[i][k], want[i][k]);
++                    n_fail++;
++                    break;
++                }
++            }
++        }
++        ggml_backend_buffer_free(fbuf);
++        ggml_free(ctx_w);
++    }
++
+     ggml_backend_free(cpu);
+     printf("%s\n", n_fail == 0 ? "PASS" : "FAIL");
+     return n_fail == 0 ? 0 : 1;

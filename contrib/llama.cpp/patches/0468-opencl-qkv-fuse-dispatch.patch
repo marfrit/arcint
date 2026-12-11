@@ -1,0 +1,479 @@
+0468: declare and run the merged q/k/v matvec
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index e3ee74d..2278b31 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -11,6 +11,7 @@
+ #include "fa_port_gate.h"   // 0198: the port arm's eligibility, a pure function (CPU-testable)
+ #include "fa_dec27_gate.h"  // 0227: the decode FA arm's gate and key-split rule, pure (CPU-testable)
+ #include "ggml-opencl-planes.h"   // 0022 / 0116: the planar layout, device-free
++#include "qkv_fuse_gate.h"   // the merged q/k/v matvec's eligibility: one column, q5_0 weights
+ #include "ggml-backend.h"
+ #include "ggml-impl.h"
+ #include "ggml-opencl-fa-paged.h"
+@@ -964,6 +965,10 @@ static bool ggml_cl_depth_mix_on();
+ // 0362: the conv state store's arm (C5), defined below; supports_op, the registry and the device's start reach it.
+ // The capability is the registry's: declared once the program built on an Intel device (1); a failed build or another
+ // vendor (-1) keeps it undeclared for the process
++// the three q/k/v matvecs' arm: declared once this device's merged-band q5_0 kernel exists (the program
++// built at the kernels' load), so a build that failed or a vendor without it keeps the model's three nodes
++static std::atomic<int> g_cl_qkv_fuse_state{0};
++static int              g_cl_qkv_fuse_declares = 1;
+ static std::atomic<int> g_cl_conv_store_state{0};
+ static int              g_cl_conv_store_declares = 1;
+ static int ggml_cl_conv_store_mode();
+@@ -1171,6 +1176,8 @@ struct ggml_backend_opencl_context {
+ 
+     // whether to fold the dense matvec's bias add into its store
+     cl_uint fuse_mm_bias;
++    // whether the three q/k/v matvecs of a layer are one op into one destination
++    cl_uint fuse_qkv_mul;
+     // the bias the fused matvec's store adds, pending for one dispatch: the mm_bias arm sets it,
+     // a bias-carrying kernel store consumes it (used), anything else leaves the ADD its own pass
+     cl_mem   mm_bias_buf  = nullptr;
+@@ -1612,6 +1619,7 @@ struct ggml_backend_opencl_context {
+     cl_kernel kernel_mul_mv_q4_1_f32_flat;
+     cl_kernel kernel_mul_mv_q5_0_f32;
+     cl_kernel kernel_mul_mv_q5_0_f32_flat;
++    cl_kernel kernel_mul_mv_q5_0_f32_flat_qkv;   // the q/k/v bands into one destination
+     cl_kernel kernel_mul_mv_q5_1_f32;
+     cl_kernel kernel_mul_mv_q5_1_f32_flat;
+     cl_kernel kernel_convert_block_q2_K, kernel_restore_block_q2_K;
+@@ -6093,6 +6101,8 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+             build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
+ 
+         CL_CHECK((backend_ctx->kernel_mul_mv_q5_0_f32_flat = clCreateKernel(prog, "kernel_mul_mv_q5_0_f32_flat", &err), err));
++        CL_CHECK((backend_ctx->kernel_mul_mv_q5_0_f32_flat_qkv = clCreateKernel(prog, "kernel_mul_mv_q5_0_f32_flat_qkv", &err), err));
++        g_cl_qkv_fuse_state.store(1);
+         CL_CHECK(clReleaseProgram(prog));
+         GGML_LOG_CONT(".");
+     }
+@@ -14021,6 +14031,11 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
+     } else {
+         backend_ctx->fuse_mm_bias = 1;   // unset is on, like the other bias epilogues
+     }
++    if (const char * env = getenv("GGML_OPENCL_FUSE_QKV_MUL")) {
++        backend_ctx->fuse_qkv_mul = atoi(env) != 0;
++    } else {
++        backend_ctx->fuse_qkv_mul = 1;   // unset is on
++    }
+     if (const char * env = getenv("GGML_OPENCL_FUSE_RMS_ADD")) {
+         backend_ctx->fuse_rms_add = atoi(env) != 0;
+     }
+@@ -19243,6 +19258,58 @@ static bool ggml_cl_port_split_kernels(ggml_backend_opencl_context * backend_ctx
+     return true;
+ }
+ 
++// the three q/k/v matvecs into one destination: one launch whose work-groups pick their band by
++// r0, so the three bands store into one tensor. Band rows are multiples of a group's 4 rows
++// (supports_op's rule), so no group spans two bands.
++static void ggml_cl_qkv_fuse(ggml_backend_opencl_context * backend_ctx, struct ggml_tensor * dst) {
++    const struct ggml_tensor * w[3] = { dst->src[0], dst->src[1], dst->src[2] };
++    const struct ggml_tensor * cur  = dst->src[3];
++
++    ggml_tensor_extra_cl * extra1 = (ggml_tensor_extra_cl *) cur->extra;
++    ggml_tensor_extra_cl * extrad = (ggml_tensor_extra_cl *) dst->extra;
++
++    cl_kernel kernel = backend_ctx->kernel_mul_mv_q5_0_f32_flat_qkv;
++    GGML_ASSERT(kernel != nullptr);
++
++    const int ne00 = (int) cur->ne[0];
++    const int ne10 = (int) (cur->nb[1]/sizeof(float));
++    const int ne0  = (int) dst->ne[0];
++    const int ne1  = (int) dst->ne[1];
++
++    cl_ulong offset1 = extra1->offset + cur->view_offs;
++    cl_ulong offsetd = extrad->offset + dst->view_offs;
++
++    int ne01[3];
++    for (int i = 0; i < 3; ++i) {
++        ggml_tensor_extra_cl_q5_0 * e = (ggml_tensor_extra_cl_q5_0 *) w[i]->extra;
++        ne01[i] = (int) w[i]->ne[1];
++        CL_CHECK(clSetKernelArg(kernel, 3*i + 0, sizeof(cl_mem), &e->qs));
++        CL_CHECK(clSetKernelArg(kernel, 3*i + 1, sizeof(cl_mem), &e->qh));
++        CL_CHECK(clSetKernelArg(kernel, 3*i + 2, sizeof(cl_mem), &e->d));
++    }
++    // no bias in the merged arm: the destination stands in for the kernel's bias argument
++    CL_CHECK(clSetKernelArg(kernel,  9, sizeof(cl_mem),   &extra1->data_device));
++    CL_CHECK(clSetKernelArg(kernel, 10, sizeof(cl_ulong), &offset1));
++    CL_CHECK(clSetKernelArg(kernel, 11, sizeof(cl_mem),   &extrad->data_device));
++    CL_CHECK(clSetKernelArg(kernel, 12, sizeof(cl_ulong), &offsetd));
++    CL_CHECK(clSetKernelArg(kernel, 13, sizeof(int),      &ne00));
++    CL_CHECK(clSetKernelArg(kernel, 14, sizeof(int),      &ne01[0]));
++    CL_CHECK(clSetKernelArg(kernel, 15, sizeof(int),      &ne01[1]));
++    CL_CHECK(clSetKernelArg(kernel, 16, sizeof(int),      &ne01[2]));
++    CL_CHECK(clSetKernelArg(kernel, 17, sizeof(int),      &ne10));
++    CL_CHECK(clSetKernelArg(kernel, 18, sizeof(int),      &ne0));
++    CL_CHECK(clSetKernelArg(kernel, 19, sizeof(int),      &ne1));
++
++    const size_t nth0 = backend_ctx->gpu_family == INTEL ? 16 : 64;
++    const size_t nrow = (size_t) (ne01[0] + ne01[1] + ne01[2]);
++    // a work-group covers 4 rows; bands 0 and 1 end on a group boundary (supports_op), the last
++    // band may end inside one, which its own ne01 guard covers
++    size_t global_work_size[] = { (nrow + 3)/4*nth0, (size_t) ne1, 1 };
++    size_t local_work_size[]  = { nth0, 1, 1 };
++
++    backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
++}
++
+ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
+     ggml_backend_opencl_device_context * dev_ctx     = (ggml_backend_opencl_device_context *)dev->context;
+     ggml_backend_opencl_context *        backend_ctx = dev_ctx->backend_ctx;
+@@ -19741,6 +19808,41 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+             return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
+         case GGML_OP_GROUP_NORM:
+             return ggml_is_contiguous(op->src[0]);
++        case GGML_OP_QKV_FUSE: {
++            // the three q/k/v matvecs as one launch into one destination: one flat q5_0 matvec per
++            // band, each band its own planes, its own row count and its place in the merged dst
++#ifdef GGML_OPENCL_SOA_Q
++            // a layer whose three weights are not q5_0 is no candidate at all: the generic arms are
++            // its own route, nothing was lost, so the answer is a plain no without a DOWNGRADE line
++            // (a q4_k or q8_0 model would otherwise print one per layer per graph build).
++            if (!ggml_qkv_fuse_type_served(op->src[0]->type) || !ggml_qkv_fuse_type_served(op->src[1]->type) ||
++                !ggml_qkv_fuse_type_served(op->src[2]->type)) {
++                return false;
++            }
++            const char * why = ggml_qkv_fuse_refuse(op->src[0], op->src[1], op->src[2], op->src[3]);
++            if (backend_ctx->disable_fusion || !backend_ctx->fuse_qkv_mul) {
++                why = "switch-off";
++            } else if (backend_ctx->kernel_mul_mv_q5_0_f32_flat_qkv == nullptr) {
++                why = "kernels-missing";
++            } else if (backend_ctx->gpu_family != INTEL && backend_ctx->gpu_family != ADRENO) {
++                why = "gpu-family";
++            } else if (why == NULL && !ggml_qkv_fuse_cols_served(op->src[3]->ne[1])) {
++                why = "cols";   // one column is the launch's case; the graph does not build it above
++            } else if (why == NULL && (op->src[0]->ne[1] % 4 != 0 || op->src[1]->ne[1] % 4 != 0)) {
++                why = "band-rows";   // a work-group covers 4 rows and must stay inside its band
++            } else if (why == NULL && (op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op) ||
++                                       op->ne[0] != op->src[0]->ne[1] + op->src[1]->ne[1] + op->src[2]->ne[1])) {
++                why = "dst";
++            }
++            if (why == NULL) {
++                return true;
++            }
++            ggml_cl_downgrade("op=QKV_FUSE path=three-products reason=%s", why);
++#else
++            ggml_cl_downgrade("op=QKV_FUSE path=three-products reason=soa-off");
++#endif
++            return false;
++        }
+         case GGML_OP_MUL_MAT:
+             if (ggml_prec_get_src(op, 1) == GGML_PREC_BF16 || ggml_prec_get_src(op, 1) == GGML_PREC_F32) {
+                 return false;
+@@ -27279,6 +27381,12 @@ static void * ggml_backend_opencl_reg_get_proc_address(ggml_backend_reg_t reg, c
+         // nothing is declared, so the model keeps each site's store and never emits a node this backend refuses
+         return g_cl_conv_store_state.load() == 1 ? (void *) &g_cl_conv_store_declares : nullptr;
+     }
++    if (strcmp(name, GGML_QKV_FUSE_CAPABILITY_PROC) == 0) {
++        // this backend serves GGML_OP_QKV_FUSE once the flat q5_0 matvec's merged-band kernel was
++        // built (the device's start); before that, after a failed build and on another vendor
++        // nothing is declared, so the model keeps the three nodes
++        return g_cl_qkv_fuse_state.load() == 1 ? (void *) &g_cl_qkv_fuse_declares : nullptr;
++    }
+     if (strcmp(name, FA_PORT_CAPABILITY_PROC) == 0) {
+         // 0198: this backend reads the port arm's sources (fa_port_gate.h); the pointer is a
+         // declaration, not something to call
+@@ -60044,6 +60152,12 @@ bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor * tensor
+             }
+             func = ggml_cl_depth_mix;
+             break;
++        case GGML_OP_QKV_FUSE:
++            if (!any_on_device) {
++                return false;
++            }
++            ggml_cl_qkv_fuse((ggml_backend_opencl_context *) backend->context, tensor);
++            return true;
+         case GGML_OP_LOOP_CONTROL:
+             if (!any_on_device) {
+                 return false;
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_q5_0_f32_flat.cl b/ggml/src/ggml-opencl/kernels/mul_mv_q5_0_f32_flat.cl
+index 7ae61ae..8e361c4 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_q5_0_f32_flat.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_q5_0_f32_flat.cl
+@@ -94,6 +94,9 @@ inline float block_q5_0_dot_y_flat(
+ #define N_SIMDWIDTH 64
+ #endif
+ 
++// one row band of a q5_0 matvec into dst, the destination rows at row_off past the output's
++// first row: the merged q/k/v matvec hands a band's own planes, its own ne01 and its place in
++// one destination (row_off), so all three bands share this body and one launch.
+ inline void mul_vec_q_n_f32_flat(
+         global void * src0_qs,
+         global void * src0_qh,
+@@ -102,6 +105,7 @@ inline void mul_vec_q_n_f32_flat(
+         global const float * bias,
+         int has_bias,
+         global float * dst,
++        int row_off,
+         int ne00,
+         int ne01,
+         int ne02,
+@@ -110,16 +114,13 @@ inline void mul_vec_q_n_f32_flat(
+         int ne0,
+         int ne1,
+         int r2,
+-        int r3
++        int r3,
++        int r1,
++        int im,
++        int first_row
+ ) {
+     const ulong nb = ne00/QK5_0;
+ 
+-    int r0 = get_group_id(0);
+-    int r1 = get_group_id(1);
+-    int im = get_group_id(2);
+-
+-    int first_row = (r0 * N_SIMDGROUP + get_sub_group_id()) * N_DST;
+-
+     int i12 = im%ne12;
+     int i13 = im/ne12;
+ 
+@@ -201,16 +202,16 @@ inline void mul_vec_q_n_f32_flat(
+ 
+     if (get_sub_group_local_id() == 0) {
+         if (first_row + 0 < ne01) {
+-            dst[r1*ne0 + im*ne0*ne1 + first_row + 0] = has_bias ? tot.s0 + bias[r1*ne0 + im*ne0*ne1 + first_row + 0] : tot.s0;
++            dst[r1*ne0 + im*ne0*ne1 + row_off + first_row + 0] = has_bias ? tot.s0 + bias[r1*ne0 + im*ne0*ne1 + row_off + first_row + 0] : tot.s0;
+         }
+         if (first_row + 1 < ne01) {
+-            dst[r1*ne0 + im*ne0*ne1 + first_row + 1] = has_bias ? tot.s1 + bias[r1*ne0 + im*ne0*ne1 + first_row + 1] : tot.s1;
++            dst[r1*ne0 + im*ne0*ne1 + row_off + first_row + 1] = has_bias ? tot.s1 + bias[r1*ne0 + im*ne0*ne1 + row_off + first_row + 1] : tot.s1;
+         }
+         if (first_row + 2 < ne01) {
+-            dst[r1*ne0 + im*ne0*ne1 + first_row + 2] = has_bias ? tot.s2 + bias[r1*ne0 + im*ne0*ne1 + first_row + 2] : tot.s2;
++            dst[r1*ne0 + im*ne0*ne1 + row_off + first_row + 2] = has_bias ? tot.s2 + bias[r1*ne0 + im*ne0*ne1 + row_off + first_row + 2] : tot.s2;
+         }
+         if (first_row + 3 < ne01) {
+-            dst[r1*ne0 + im*ne0*ne1 + first_row + 3] = has_bias ? tot.s3 + bias[r1*ne0 + im*ne0*ne1 + first_row + 3] : tot.s3;
++            dst[r1*ne0 + im*ne0*ne1 + row_off + first_row + 3] = has_bias ? tot.s3 + bias[r1*ne0 + im*ne0*ne1 + row_off + first_row + 3] : tot.s3;
+         }
+     }
+ }
+@@ -245,5 +246,66 @@ kernel void kernel_mul_mv_q5_0_f32_flat(
+     bias = (global const float*)((global char*)bias + offsetb);
+     dst = (global float*)((global char*)dst + offsetd);
+ 
+-    mul_vec_q_n_f32_flat(src0_qs, src0_qh, src0_d, src1, bias, has_bias, dst, ne00, ne01, ne02, ne10, ne12, ne0, ne1, r2, r3);
++    const int r0 = get_group_id(0);
++    const int r1 = get_group_id(1);
++    const int im = get_group_id(2);
++    const int first_row = (r0 * N_SIMDGROUP + get_sub_group_id()) * N_DST;
++
++    mul_vec_q_n_f32_flat(src0_qs, src0_qh, src0_d, src1, bias, has_bias, dst, 0,
++                         ne00, ne01, ne02, ne10, ne12, ne0, ne1, r2, r3, r1, im, first_row);
++}
++
++// the q/k/v bands of one layer into ONE destination (ne0 = RQ+RK+RV, the merged row stride), one
++// launch of the three bands' work-groups: group r0 picks its band by two comparisons, then works
++// the band's own planes and its own ne01 guard, its rows starting row_off past dst's first row.
++// The three band row counts must be multiples of a group (N_SIMDGROUP*N_DST), so no group spans
++// two bands.
++#ifdef INTEL_GPU
++REQD_SUBGROUP_SIZE_16
++#elif defined (ADRENO_GPU)
++REQD_SUBGROUP_SIZE_64
++#endif
++kernel void kernel_mul_mv_q5_0_f32_flat_qkv(
++        global void * src0_qs0,
++        global void * src0_qh0,
++        global void * src0_d0,
++        global void * src0_qs1,
++        global void * src0_qh1,
++        global void * src0_d1,
++        global void * src0_qs2,
++        global void * src0_qh2,
++        global void * src0_d2,
++        global float * src1,
++        ulong offset1,
++        global float * dst,
++        ulong offsetd,
++        int ne00,
++        int ne01_0,
++        int ne01_1,
++        int ne01_2,
++        int ne10,
++        int ne0,
++        int ne1
++) {
++    src1 = (global float*)((global char*)src1 + offset1);
++    dst  = (global float*)((global char*)dst + offsetd);
++
++    const int r0 = get_group_id(0);
++    const int r1 = get_group_id(1);
++
++    const int g0 = ne01_0 / N_DST;
++    const int g1 = g0 + ne01_1 / N_DST;
++    const int gband = r0 < g0 ? 0 : (r0 < g1 ? 1 : 2);
++    const int gstart = gband == 0 ? 0 : (gband == 1 ? g0 : g1);
++
++    global void * src0_qs = gband == 0 ? src0_qs0 : (gband == 1 ? src0_qs1 : src0_qs2);
++    global void * src0_qh = gband == 0 ? src0_qh0 : (gband == 1 ? src0_qh1 : src0_qh2);
++    global void * src0_d  = gband == 0 ? src0_d0  : (gband == 1 ? src0_d1  : src0_d2);
++    const int ne01 = gband == 0 ? ne01_0 : (gband == 1 ? ne01_1 : ne01_2);
++    const int row_off = gstart * N_DST;
++
++    const int first_row = (r0 - gstart) * N_SIMDGROUP * N_DST + get_sub_group_id() * N_DST;
++
++    mul_vec_q_n_f32_flat(src0_qs, src0_qh, src0_d, src1, dst, 0, dst, row_off,
++                         ne00, ne01, 1, ne10, 1, ne0, ne1, 1, 1, r1, 0, first_row);
+ }
+diff --git a/ggml/src/ggml-opencl/qkv_fuse_gate.h b/ggml/src/ggml-opencl/qkv_fuse_gate.h
+new file mode 100644
+index 0000000..eade316
+--- /dev/null
++++ b/ggml/src/ggml-opencl/qkv_fuse_gate.h
+@@ -0,0 +1,63 @@
++// qkv_fuse_gate.h - the merged q/k/v matvec's eligibility at the graph site, as one pure
++// function (no OpenCL call, no backend state), so a CPU test can feed it mock registries.
++//
++// The op writes one destination tensor, three row bands: the layer's q, k and v projections
++// in that order. A backend that does not declare the capability has no such store and would
++// run neither the merged launch nor anything else with it, so absent means today's three
++// nodes: a backend without the name (another GPU backend, a remote one, an older build of
++// this one), a layer on the CPU, a layer with no device. So a CPU-only run with the knob set
++// builds the graph it builds without it.
++//
++// The op serves one column: the merged launch writes one band of q, k and v for one token, a
++// decode step. At more than one token the three projections are prefill work, and there the op is
++// the slower form - one binary, switch off against on: a decode step gains 6.1 % with it, pp512
++// loses 38 %. The 2-to-16 column band's gain was measured against a dense tile floor that was worse
++// than the chain (the tile's own default, see the dense q5_0 column rule), so it is no argument for
++// prefill. One column is the rule here; the graph builds today's three nodes above it.
++#include <stdint.h>
++#include <stdlib.h>
++
++#include "ggml.h"
++
++#define GGML_QKV_FUSE_CAPABILITY_PROC "ggml_backend_opencl_qkv_fuse"
++
++// the columns the op serves: one, a decode step (a graph's n_tokens)
++#define GGML_QKV_FUSE_MAX_COLS 1
++
++static inline int ggml_qkv_fuse_cols_served(int64_t n_cols) {
++    return n_cols == GGML_QKV_FUSE_MAX_COLS;
++}
++
++// the weights the capability's kernel serves: three q5_0 bands in one flat matvec. A layer of
++// another type was never a candidate - the dispatcher says so without a DOWNGRADE line, since no
++// fusion was lost there.
++static inline int ggml_qkv_fuse_type_served(enum ggml_type t) {
++    return t == GGML_TYPE_Q5_0;
++}
++
++// The knob, read once: GGML_OPENCL_FUSE_QKV_MUL=0 builds today's three nodes even where the
++// capability is there; unset (or anything that atoi reads as nonzero) leaves the capability alone.
++static inline int ggml_qkv_fuse_knob_on(void) {
++    static int on = -1;
++    if (on < 0) {
++        const char * v = getenv("GGML_OPENCL_FUSE_QKV_MUL");
++        on = (v == NULL || *v == '\0') ? 1 : (atoi(v) != 0);
++    }
++    return on;
++}
++
++static inline int ggml_qkv_fuse_layer_attaches(ggml_backend_dev_t dev) {
++    if (dev == NULL) return 0;
++    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
++    return reg != NULL && ggml_backend_reg_get_proc_address(reg, GGML_QKV_FUSE_CAPABILITY_PROC) != NULL;
++}
++
++// What the graph builder does after it has built the op: it emits it only if `backend` is the
++// layer's own backend (backend_is_layers: the scheduler has a backend for the layer's device -
++// otherwise the op would run somewhere else) and that backend's supports_op accepts exactly
++// this op. Returns 1 when the caller keeps the op, 0 when it builds today's three nodes. The
++// one place this is decided: the model's build_qkv calls it, and the unit test calls it with
++// mock registries and a graph of its own.
++static inline int ggml_qkv_fuse_settle(struct ggml_tensor * op, ggml_backend_t backend, int backend_is_layers) {
++    return backend != NULL && backend_is_layers && ggml_backend_supports_op(backend, op);
++}
+\ No newline at end of file
+diff --git a/tests/test-opencl-qkv-fuse-dst.cpp b/tests/test-opencl-qkv-fuse-dst.cpp
+index 01d9844..aec79b7 100644
+--- a/tests/test-opencl-qkv-fuse-dst.cpp
++++ b/tests/test-opencl-qkv-fuse-dst.cpp
+@@ -15,10 +15,14 @@
+ #include "ggml-alloc.h"
+ #include "ggml-backend.h"
+ #include "ggml-cpu.h"
++#include "ggml-opencl/qkv_fuse_gate.h"   // the graph site's gate: one column, q5_0 weights
+ 
+ #include <cstdio>
+ #include <cstdint>
+ #include <cstring>
++#include <fstream>
++#include <sstream>
++#include <string>
+ #include <vector>
+ 
+ static const int K    = 2880;
+@@ -158,6 +162,67 @@ int main(void) {
+     n_fail++;
+ #endif
+ 
++    // ---- the merge's own case: one column, and q5_0 weights (qkv_fuse_gate.h, the graph's gate) ----
++    // One column is a decode step, the shape the merged launch writes. Above it the three
++    // projections are prefill work and the op is the slower form (pp512 38 % down with it).
++    {
++        if (!ggml_qkv_fuse_cols_served(1)) {
++            printf("FAIL: one column must be served by the merged op\n");
++            n_fail++;
++        }
++        for (const int64_t n_cols : { 0, 2, 3, 4, 8, 16, 32, 64, 512 }) {
++            if (ggml_qkv_fuse_cols_served(n_cols)) {
++                printf("FAIL: %d columns must keep today's three nodes\n", (int) n_cols);
++                n_fail++;
++            }
++        }
++    }
++    // The kernel serves three q5_0 bands. A layer of another type is no candidate: the dispatcher
++    // answers no for it without a DOWNGRADE line.
++    {
++        if (!ggml_qkv_fuse_type_served(GGML_TYPE_Q5_0)) {
++            printf("FAIL: a q5_0 weight must be served\n");
++            n_fail++;
++        }
++        for (const enum ggml_type t : { GGML_TYPE_Q4_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K,
++                                        GGML_TYPE_MXFP4, GGML_TYPE_F16, GGML_TYPE_F32 }) {
++            if (ggml_qkv_fuse_type_served(t)) {
++                printf("FAIL: %s is not the kernel's weight type\n", ggml_type_name(t));
++                n_fail++;
++            }
++        }
++    }
++    // the dispatcher asks both: the column cap inside the reason chain, and the type test before
++    // any DOWNGRADE line (a non-q5_0 model must not report a lost fusion)
++    {
++        std::ifstream f(GGML_OPENCL_SRC_PATH, std::ios::binary);
++        std::ostringstream ss;
++        ss << f.rdbuf();
++        const std::string src = ss.str();
++        const size_t at = src.find("case GGML_OP_QKV_FUSE: {");
++        const size_t end = src.find("case GGML_OP_MUL_MAT:", at == std::string::npos ? 0 : at);
++        const std::string body = at == std::string::npos ? std::string()
++                                  : src.substr(at, end == std::string::npos ? 4096 : end - at);
++        const size_t cols_at = body.find("ggml_qkv_fuse_cols_served");
++        const size_t type_at = body.find("ggml_qkv_fuse_type_served");
++        const size_t down_at = body.find("ggml_cl_downgrade(\"op=QKV_FUSE");
++        if (body.empty()) {
++            printf("FAIL: the dispatcher's QKV_FUSE case was not found\n");
++            n_fail++;
++        } else {
++            if (cols_at == std::string::npos) { printf("FAIL: the dispatcher does not ask the column cap\n"); n_fail++; }
++            if (type_at == std::string::npos) { printf("FAIL: the dispatcher does not ask the weight type\n"); n_fail++; }
++            if (type_at != std::string::npos && down_at != std::string::npos && type_at > down_at) {
++                printf("FAIL: the weight type test must come before the DOWNGRADE line\n");
++                n_fail++;
++            }
++            if (body.find("op->src[0]->type != GGML_TYPE_Q5_0") != std::string::npos) {
++                printf("FAIL: the type test is still the DOWNGRADE reason it was\n");
++                n_fail++;
++            }
++        }
++    }
++
+     ggml_backend_free(cpu);
+     printf("%s\n", n_fail == 0 ? "PASS" : "FAIL");
+     return n_fail == 0 ? 0 : 1;

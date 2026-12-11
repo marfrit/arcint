@@ -1,0 +1,53 @@
+0480: the merged q/k/v bands are built with their stride
+
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index c25f29419..bc5f52513 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -2301,18 +2301,31 @@ llm_graph_qkv llm_graph_context::build_qkv(
+             }
+             if (ggml_qkv_fuse_settle(merged, backend, backend_is_layers ? 1 : 0)) {
+                 fused_qkv = true;
+-                // one band per weight's row count; at one token a view is the contiguous chunk a
+-                // view_1d would name, at more tokens the merged row stride keeps the bands apart
++                // one band per weight's row count; the bands' row stride is the merged tensor's, so
++                // at more than one token a band is contiguous neither as a 2-D tensor nor by rows
+                 const int64_t rows_q = layer.wq->ne[1];
+                 const int64_t rows_k = layer.wk->ne[1];
+-                Qcur = ggml_view_2d(ctx0, merged, rows_q, n_tokens, merged->nb[1], 0);
+-                Kcur = ggml_view_2d(ctx0, merged, rows_k, n_tokens, merged->nb[1], rows_q*sizeof(float));
+-                Vcur = ggml_view_2d(ctx0, merged, layer.wv->ne[1], n_tokens, merged->nb[1],
+-                                    (rows_q + rows_k)*sizeof(float));
++                const size_t  offset_k = ggml_row_size(merged->type, rows_q);
++                const size_t  offset_v = ggml_row_size(merged->type, rows_q + rows_k);
+                 if (reshape) {
++                    // the reshape of the three nodes checked the element count, a view does not
++                    GGML_ASSERT(rows_q == n_embd_head_q*n_head_q && rows_k == n_embd_head_k*n_head_k &&
++                            layer.wv->ne[1] == n_embd_head_v*n_head_v);
++                    // 3-D views with explicit strides: the tail's reshape refuses a band whose row
++                    // stride is the merged tensor's, so the shape is given here instead
++                    Qcur = ggml_view_3d(ctx0, merged, n_embd_head_q, n_head_q, n_tokens,
++                            ggml_row_size(merged->type, n_embd_head_q), merged->nb[1], 0);
++                    Kcur = ggml_view_3d(ctx0, merged, n_embd_head_k, n_head_k, n_tokens,
++                            ggml_row_size(merged->type, n_embd_head_k), merged->nb[1], offset_k);
++                    Vcur = ggml_view_3d(ctx0, merged, n_embd_head_v, n_head_v, n_tokens,
++                            ggml_row_size(merged->type, n_embd_head_v), merged->nb[1], offset_v);
+                     cb(Qcur, "Qcur", il);
+                     cb(Kcur, "Kcur", il);
+                     cb(Vcur, "Vcur", il);
++                } else {
++                    Qcur = ggml_cont(ctx0, ggml_view_2d(ctx0, merged, rows_q, n_tokens, merged->nb[1], 0));
++                    Kcur = ggml_cont(ctx0, ggml_view_2d(ctx0, merged, rows_k, n_tokens, merged->nb[1], offset_k));
++                    Vcur = ggml_cont(ctx0, ggml_view_2d(ctx0, merged, layer.wv->ne[1], n_tokens, merged->nb[1], offset_v));
+                 }
+             } else {
+                 static std::atomic<int> said{0};
+@@ -2367,7 +2380,7 @@ llm_graph_qkv llm_graph_context::build_qkv(
+                 cb(Vcur, "Vcur_clamped", il);
+             }
+         }
+-        if (reshape) {
++        if (reshape && !fused_qkv) {
+             Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head_q, n_head_q, n_tokens);
+             Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head_k, n_head_k, n_tokens);
+             Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head_v, n_head_v, n_tokens);

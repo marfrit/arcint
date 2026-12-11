@@ -1,0 +1,42 @@
+0477: the merged q/k/v matvec carries the layer's biases
+
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index b816933..7a59af9 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -2257,9 +2257,9 @@ llm_graph_qkv llm_graph_context::build_qkv(
+         // fail-safe keeps today's three nodes: no device, a layer whose backend does not declare
+         // the capability (the CPU included: its registry answers no such name, so a CPU-only run
+         // builds the graph it builds with the knob off), the backend's supports_op refusal, a
+-        // bias or a clamp or a fused wqkv, and everything build_lora_mm adds to a node but the
+-        // matvec itself (a LoRA delta, a weight or input scale, a Hadamard fold, the precision
+-        // policy, the NVFP4 accumulation default).
++        // bias the rule refuses, a clamp or a fused wqkv, and everything build_lora_mm adds to a
++        // node but the matvec itself (a LoRA delta, a weight or input scale, a Hadamard fold, the
++        // precision policy, the NVFP4 accumulation default).
+         bool fused_qkv = false;
+         // what build_lora_mm would add to a node of the three, and what the precision policy would
+         // set on it: an adapter or an override on any of the three weights keeps the chain
+@@ -2277,18 +2277,18 @@ llm_graph_qkv llm_graph_context::build_qkv(
+             }
+             return true;
+         };
+-        if (layer.wq_b == nullptr && layer.wk_b == nullptr && layer.wv_b == nullptr &&
+-            hparams.f_clamp_kqv <= 0.0f && !hdmd &&
++        // the layer's biases ride in the op when it has them, a bias the rule refuses keeps the chain
++        if (hparams.f_clamp_kqv <= 0.0f && !hdmd &&
+             qkv_plain(layer.wq) && qkv_plain(layer.wk) && qkv_plain(layer.wv) &&
+             ggml_is_contiguous(cur) &&
+             // one column: the op's merged launch is a decode step's shape, and above it the three
+             // projections are prefill work where the op is the slower form
+             ggml_qkv_fuse_cols_served(n_tokens) &&
+-            ggml_qkv_fuse_refuse(layer.wq, layer.wk, layer.wv, nullptr, nullptr, nullptr, cur) == nullptr &&
++            ggml_qkv_fuse_refuse(layer.wq, layer.wk, layer.wv, layer.wq_b, layer.wk_b, layer.wv_b, cur) == nullptr &&
+             ggml_qkv_fuse_knob_on() &&
+             ggml_qkv_fuse_layer_attaches(model.dev_layer(il))) {
+             ggml_tensor * merged = ggml_qkv_fuse(ctx0, layer.wq, layer.wk, layer.wv,
+-                                                 nullptr, nullptr, nullptr, cur);
++                                                 layer.wq_b, layer.wk_b, layer.wv_b, cur);
+             // the layer's own backend, the scheduler's (the settle template of fa_port_gate.h):
+             // asked only if it is the layer's, so the op never reaches another backend
+             ggml_backend_t backend = backend_cpu;

@@ -15517,3 +15517,59 @@ again, on Inkling 2 Mini IQ4_NL: KL at 2k the same (0.005266), three answers at 
 DOWNGRADE line in either arm, the tables this patch hands over computed by 0441's kernel; the prompt rate +0.31 % at
 4k (run-to-run spread 0.45 %) and +0.49 % at 28k (0.28 %), a decode step 0.49 % less time (0.11 %). Not run on a card:
 a class larger than 16 MiB, which reads its bins a row at a time, and a third bins tensor taking a buffer over.
+
+## 0466- to 0480-: one product for a layer's q, k and v (Q5_0)
+
+A decode step computes three products from the same activation, one a projection. **The change**: `GGML_OP_QKV_FUSE`
+computes the three in one launch into one tensor, whose three row bands are q, k and v, each with its bias. The model
+(`llm_graph_context::build_qkv`) emits it only where the layer's own backend declares it.
+
+- When: one token a graph (a decode step without drafts), three Q5_0 weights on an Intel device, the first two row
+  counts multiples of 4, no adapter, clamp or precision override on the three. Any other layer keeps its three
+  products. A layer that was never a candidate by its weights' type or by the token count says nothing; a candidate
+  that the backend refuses prints a `DOWNGRADE` line.
+- Why one token: the launch reads a weight once a token. At one token it saves two launches; at a 512-token prompt it
+  passed over the tile the dense products take (`measured-here`, GPT-OSS 20B Q5_0, Arc Pro B70, the form without the
+  bound: 1,569 against 2,543 t/s). With the bound, same model and card, three runs a side in turns: decode
+  119.04-119.32 against 113.25-113.53 t/s (+5.1 %), the prompt rate unchanged.
+- `GGML_OPENCL_FUSE_QKV_MUL=0` turns it off.
+
+Tests (`code`, CPU): `test-opencl-qkv-fuse-dst` (the rule, the bands, the biases, the CPU reference) and
+`test-llama-archs --qkv-arm-cell` (the model's graph). The OpenCL kernel itself has no test of its own: it runs on the
+card only.
+
+## 0481-opencl-moe-route-bytes-test.patch
+
+`test-opencl-moe-route-bytes` runs 0440's routing chain on a device with the fusion on and off and compares the ids and
+the weights byte by byte. It skips without a device. `measured-here`, Arc Pro B70: equal.
+
+## 0482-opencl-dense-q5-0-multi-column.patch
+
+The column count from which a dense Q5_0 product takes the 64x64 tile instead of a matvec a column is a switch now,
+`GGML_OPENCL_Q5_0_TILE_MIN`. The default stays 32: below it the tile is the slower form (`measured-here`, GPT-OSS 20B
+Q5_0, Arc Pro B70, a 512-token prompt in batches of 4: 85.8 t/s on the tile against 147.0). A row length that is no
+multiple of 32, and a device without the tile's kernel, take the matvec.
+
+## 0483-opencl-mul-mat-id-flat-group-name.patch
+
+`MUL_MAT_ID` printed a `DOWNGRADE` line for every type whose per-type kernels are its fast route. **The change**: Q4_0,
+Q5_0 and MXFP4 print one `TAKEN ... path=flat` line. Q8_0, which has arms of its own, still prints the `DOWNGRADE` line
+when they decline a launch. No kernel changes.
+
+## 0484-opencl-fa-dpas-head-64.patch
+
+The XMX prompt form of flash attention is built for heads of 64 as well, with an f16 cache (GPT-OSS). A build that fails
+keeps the previous form and prints a `DOWNGRADE` line; `GGML_OPENCL_FA_DPAS_64=0` turns it off. `measured-here`, Arc
+Pro B70: `test-backend-ops` FLASH_ATTN_EXT 3,715 of 3,715; GPT-OSS 20B Q5_0, pp512 1,424.8 against 1,369.4 t/s (one run
+each).
+
+## 0485-opencl-mm-bias-yields-router.patch
+
+The fold of a bias into its product (0439) took the router's ADD, so at one token the routing fusion (0440) never ran.
+**The change**: 0439 leaves an ADD that 0440 can take.
+
+## 0486-opencl-dense-q5-0-prefetch.patch and 0487-opencl-dense-q5-0-ndst2.patch
+
+The dense Q5_0 matvec loads the next blocks while it computes (0486), and at decode shapes a work-group takes two rows
+instead of four, so that one launch fills the card (0487). The source's order of sums is unchanged. `measured-here`,
+GPT-OSS 20B Q5_0, Arc Pro B70, two builds in turns, three runs each: 118.9-119.2 against 117.1-117.5 t/s (+1.4 %).

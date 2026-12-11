@@ -1,0 +1,76 @@
+0470: the merged matvec's gate refusals and its multi-token bands
+
+diff --git a/tests/test-opencl-qkv-fuse-dst.cpp b/tests/test-opencl-qkv-fuse-dst.cpp
+index aec79b7..327b9df 100644
+--- a/tests/test-opencl-qkv-fuse-dst.cpp
++++ b/tests/test-opencl-qkv-fuse-dst.cpp
+@@ -162,6 +162,69 @@ int main(void) {
+     n_fail++;
+ #endif
+ 
++    // the gate's two refusals, and the capability test with no device: each one alone must leave
++    // the caller on today's three nodes, so a CPU-only run builds what it builds with the knob off
++    ggml_init_params gp = { 4u*1024u*1024u, NULL, true };
++    ggml_context * gctx = ggml_init(gp);
++    ggml_tensor * gact = ggml_new_tensor_1d(gctx, GGML_TYPE_F32, K);
++    ggml_tensor * gwq = ggml_new_tensor_2d(gctx, GGML_TYPE_Q5_0, K, RQ);
++    ggml_tensor * gwk = ggml_new_tensor_2d(gctx, GGML_TYPE_Q5_0, K, RK);
++    ggml_tensor * gwv = ggml_new_tensor_2d(gctx, GGML_TYPE_Q5_0, K, RK);
++    ggml_tensor * op = ggml_qkv_fuse(gctx, gwq, gwk, gwv, gact);
++    if (ggml_qkv_fuse_layer_attaches(NULL) != 0) {
++        printf("FAIL: a NULL device claims the capability\n");
++        n_fail++;
++    }
++    if (ggml_qkv_fuse_settle(op, NULL, 1) != 0 || ggml_qkv_fuse_settle(op, cpu, 0) != 0) {
++        printf("FAIL: the settle gate keeps the op without the layer's backend\n");
++        n_fail++;
++    }
++    if (ggml_qkv_fuse_settle(op, cpu, 1) == 0) {
++        printf("FAIL: the settle gate drops the op on a backend whose supports_op accepts it\n");
++        n_fail++;
++    }
++    // more than one token: the merged row stride keeps the bands apart across the rows
++    ggml_tensor * gact2 = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, K, 8);
++    ggml_tensor * op2 = ggml_qkv_fuse(gctx, gwq, gwk, gwv, gact2);
++    const size_t base[3] = { 0, (size_t) RQ * sizeof(float), (size_t) (RQ + RK) * sizeof(float) };
++    const size_t rows[3] = { (size_t) RQ, (size_t) RK, (size_t) RK };
++    int band_overlaps = 0;
++    for (int r = 0; r < 8; ++r) {
++        for (int i = 0; i < 3; ++i) {
++            const band a = { "band", (size_t) r * op2->nb[1] + base[i], rows[i] * sizeof(float) };
++            for (int j = i + 1; j < 3; ++j) {
++                const band b = { "band", (size_t) r * op2->nb[1] + base[j], rows[j] * sizeof(float) };
++                if (overlap(a, b)) {
++                    printf("FAIL: at 8 tokens row %d: bands %d and %d overlap (%zu+%zu, %zu+%zu)\n",
++                           r, i, j, a.off, a.size, b.off, b.size);
++                    band_overlaps++;
++                }
++            }
++        }
++    }
++    if (band_overlaps) {
++        n_fail++;
++    }
++    if (op2->nb[1] != (size_t) RQKV * sizeof(float)) {
++        printf("FAIL: the merged row stride is %zu, expected %zu\n", (size_t) op2->nb[1],
++               (size_t) RQKV * sizeof(float));
++        n_fail++;
++    }
++    // the plan's peak: the op's single cell against the chain's three cells of the same rows
++    const size_t merged_cell = (size_t) RQKV * sizeof(float);
++    const size_t chain_cells = (size_t) (RQ + RK + RK) * sizeof(float);
++    printf("plan peak delta per block: %zd bytes (one cell instead of three of the same rows)\n",
++           (ssize_t) merged_cell - (ssize_t) chain_cells);
++    if (merged_cell > chain_cells + 8u*1024u) {
++        printf("FAIL: the merged cell exceeds the chain by more than 8 KiB\n");
++        n_fail++;
++    }
++    ggml_free(gctx);
++
++    ggml_backend_free(cpu);
++    printf("%s\n", n_fail == 0 ? "PASS" : "FAIL");
++    return n_fail == 0 ? 0 : 1;
++
+     // ---- the merge's own case: one column, and q5_0 weights (qkv_fuse_gate.h, the graph's gate) ----
+     // One column is a decode step, the shape the merged launch writes. Above it the three
+     // projections are prefill work and the op is the slower form (pp512 38 % down with it).
