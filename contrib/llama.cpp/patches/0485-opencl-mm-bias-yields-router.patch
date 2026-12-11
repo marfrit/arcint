@@ -1,0 +1,562 @@
+0485: the dense bias arm yields the router's ADD to the routing tops
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl-fusions.h b/ggml/src/ggml-opencl/ggml-opencl-fusions.h
+index 723c51889..808cd124a 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl-fusions.h
++++ b/ggml/src/ggml-opencl/ggml-opencl-fusions.h
+@@ -10,7 +10,8 @@
+ // 1 item C alone, 2 item C and the tail; unset 2 since 0288): 21 entries, the mode and the tail's kernels as facts.
+ // The GPT-OSS routing tops (bias add, argsort, gather, softmax over k) are the catalogue's last entry: the loop
+ // runs that arm before the MoE epilogue arms, but a table appended to keeps every earlier entry's id, so a reader of
+-// an older trace still names the same fusion.
++// an older trace still names the same fusion. The dense matvec's bias arm (mm_bias) opens its window one node
++// earlier on the same ADD, so it yields the ADD the routing span leads: the span's seven skipped nodes stay.
+ #include "ggml-ftrace.h"
+ 
+ #include <cstdlib>
+diff --git a/ggml/src/ggml-opencl/ggml-opencl-mm-bias.h b/ggml/src/ggml-opencl/ggml-opencl-mm-bias.h
+index 77ea0dbcc..7773f1064 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl-mm-bias.h
++++ b/ggml/src/ggml-opencl/ggml-opencl-mm-bias.h
+@@ -8,22 +8,34 @@
+ // reads off the two nodes: f32 result and f32 bias, a weight type whose matvec kernel takes the
+ // bias today (Q5_0 flat, Q8_0 flat, Q8_0 split-K + F32 split-K GEMV, both summed by
+ // kernel_sum_slices_f32), a matvec (ne[1] == 1), contiguous operands with no view offsets (the
+-// store addresses the row by its number in the output), the matmul consumed only by this ADD, the
+-// destination not aliased by the bias, the bias's buffer offset f32-aligned, and no SRC0_IS_HADAMARD
+-// hint (the fused dispatch would take the FWHT arm for the hint, not a kernel that folds the bias).
++// store addresses the row by its number in the output), the matmul consumed only by this ADD, no
++// bytes shared between the destination and the bias or the matvec's own operands, the bias's buffer
++// offset f32-aligned, and no SRC0_IS_HADAMARD hint (the fused dispatch would take the FWHT arm for the
++// hint, not a kernel that folds the bias).
+ //
+ // This arm is disjoint from the MoE arms: a MUL_MAT_ID's epilogue is ADD_ID, not ADD, and the
+ // moe_bias_glu, moe_bias_combine and moe_combine patterns start at MUL_MAT_ID, ADD_ID or MUL
+ // nodes, never at a MUL_MAT. mul_mat_glu starts at a MUL_MAT but its second node is a MUL_MAT,
+-// not an ADD, so no graph position matches both.
++// not an ADD. Only one graph position matches two arms, and it is named below.
++//
++// One graph position does match the routing tops: the GPT-OSS router is a dense matvec and its bias
++// add is the ADD that span leads. Both arms see that ADD, and the window of this one opens one node
++// earlier (the MUL_MAT), so graph order alone would give the ADD to this arm and the span's seven
++// skipped nodes would never run at one token. The lead is the span's: the rule refuses an ADD the
++// span leads, and the caller answers that fact by asking the span's own predicate. With the span
++// off or its facts broken the ADD comes back here and is folded like any dense bias add.
++//
++// The store writes the destination, so the destination must share no bytes with what the launch
++// reads: the bias (checked first) and the matvec's own weight and activation.
+ //
+ // The answer's fixed part: only the weight types whose matvec kernel folds a bias today (the
+ // flat Q5_0 and Q8_0 matvecs and the F32 split-K GEMV, the latter through its slice sum); an f32
+ // result with an f32 bias of the result's own shape (a per-row add, not a broadcast); a one-column
+ // product; contiguous operands at zero view offsets (the store addresses each row by its number);
+-// a matmul this ADD alone consumes, a destination the bias does not share, and an f32-aligned bias
+-// offset. A hadamard-hinted matmul is refused: the fused dispatch would take the FWHT arm, which
+-// knows nothing of the pending bias, and a second bias-carrying launch is what the fallback does.
++// a matmul this ADD alone consumes, a destination the bias and the matvec's own weight and activation
++// do not share, and an f32-aligned bias offset. A hadamard-hinted matmul is refused: the fused
++// dispatch would take the FWHT arm, which knows nothing of the pending bias, and a second
++// bias-carrying launch is what the fallback does.
+ #ifndef GGML_OPENCL_MM_BIAS_H
+ #define GGML_OPENCL_MM_BIAS_H
+ 
+@@ -50,12 +62,18 @@ struct ggml_cl_mm_bias_args {
+     int single_consumer;          // the matmul feeds no other node
+     int hinted_hadamard;          // the matmul carries GGML_HINT_SRC0_IS_HADAMARD
+     int aliased_add;              // the bias shares the destination's buffer
++    int aliased_input;            // the destination shares bytes with the matvec's weight or activation
++    int add_leads_route;          // the ADD is the lead of the routing tops' span (that arm owns it)
+     int bias_aligned;             // the bias buffer offset is a multiple of sizeof(float)
+     int n_dst;                    // the rows the kernel's store handles per step (flat matvec: 4)
+ };
+ 
+ static inline enum ggml_cl_mm_bias_route ggml_cl_mm_bias_route(const struct ggml_cl_mm_bias_args * a) {
+-    if (a->hinted_hadamard || !a->single_consumer || a->aliased_add || a->view_offs) {
++    // the routing span skips seven nodes off the same ADD: it wins over one folded bias add
++    if (a->add_leads_route) {
++        return GGML_CL_MM_BIAS_NO;
++    }
++    if (a->hinted_hadamard || !a->single_consumer || a->aliased_add || a->aliased_input || a->view_offs) {
+         return GGML_CL_MM_BIAS_NO;
+     }
+     if (a->t_mm != GGML_TYPE_F32 || a->t_bias != GGML_TYPE_F32) {
+diff --git a/ggml/src/ggml-opencl/ggml-opencl-moe-route.h b/ggml/src/ggml-opencl/ggml-opencl-moe-route.h
+index 8c3ff88ca..29d9cea2a 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl-moe-route.h
++++ b/ggml/src/ggml-opencl/ggml-opencl-moe-route.h
+@@ -17,7 +17,11 @@
+ // as [1, k, tokens] and the ids as [k, tokens]; and the caps the launch and the arithmetic hold: n_expert
+ // at most 256 (the bitonic lanes, a power of two up to 256), k at most 32 and a multiple of 4 (the unfused
+ // softmax's 4-wide blocks), tokens at most 65535 (the NDRange's second dimension).
+-// The caller fills the facts only it can know from the graph nodes: the ops in order, the strides, the
++//
++// The lead ADD is also a dense matvec's bias add, so the shape answer alone would leave two arms on it and
++// the earlier window (the MUL_MAT of ggml-opencl-mm-bias.h) would take it. The dense arm refuses an ADD
++// this span leads, so the ownership is one rule: the span keeps its lead while its own answer is yes.
++// The caller fills the facts only it can know from the graph nodes: the ops in order, the strides, the
+ // shapes and the softmax's own parameters.
+ #ifndef GGML_OPENCL_MOE_ROUTE_H
+ #define GGML_OPENCL_MOE_ROUTE_H
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 54cd759ff..500537923 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -16663,11 +16663,28 @@ static void ggml_cl_moe_route_gptoss_fused(ggml_backend_t backend, ggml_cgraph *
+ // values either way, and a folded add is one f32 add of the same two operands at the same store.
+ // The shape answer is the pure rule ggml_cl_mm_bias_route. It is disjoint from the MoE arms: a
+ // MUL_MAT_ID's epilogue is an ADD_ID, not an ADD, and no MoE or GLU pattern is a MUL_MAT followed by
+-// an ADD. The hadamard-hinted matmuls stay out: their dispatch takes the FWHT arm, which knows
+-// nothing of a pending bias. Opt out GGML_OPENCL_FUSE_MM_BIAS=0.
++// an ADD. Its one neighbour is the routing tops' span: that span leads on an ADD which is this arm's
++// pair too, and its window opens one node later, so this arm asks the span's own predicate for the
++// ADD it would swallow and yields it when the span takes it. The hadamard-hinted matmuls stay out:
++// their dispatch takes the FWHT arm, which knows nothing of a pending bias. Opt out
++// GGML_OPENCL_FUSE_MM_BIAS=0.
+ static void ggml_cl_add(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+ 
+-static bool ggml_opencl_can_fuse_mm_bias(const struct ggml_cgraph * cgraph, int node_idx) {
++// The two tensors' byte ranges share a device buffer: a store to dst would overwrite bytes the launch reads.
++static bool ggml_cl_mm_bias_overlap(const ggml_tensor * dst, const ggml_tensor * src) {
++    if (dst == nullptr || src == nullptr || dst->extra == nullptr || src->extra == nullptr) {
++        return false;
++    }
++    const ggml_tensor_extra_cl * e_dst = (const ggml_tensor_extra_cl *) dst->extra;
++    const ggml_tensor_extra_cl * e_src = (const ggml_tensor_extra_cl *) src->extra;
++    const cl_ulong off_dst = e_dst->offset + dst->view_offs;
++    const cl_ulong off_src = e_src->offset + src->view_offs;
++    return e_dst->data_device == e_src->data_device &&
++           off_src < off_dst + ggml_nbytes(dst) && off_dst < off_src + ggml_nbytes(src);
++}
++
++static bool ggml_opencl_can_fuse_mm_bias(const struct ggml_backend_opencl_context * backend_ctx,
++                                         const struct ggml_cgraph * cgraph, int node_idx) {
+     if (node_idx + 1 >= cgraph->n_nodes) {
+         return false;
+     }
+@@ -16687,9 +16704,7 @@ static bool ggml_opencl_can_fuse_mm_bias(const struct ggml_cgraph * cgraph, int
+         return false;
+     }
+ 
+-    const ggml_tensor_extra_cl * e_add  = (const ggml_tensor_extra_cl *)add->extra;
+     const ggml_tensor_extra_cl * e_bias = (const ggml_tensor_extra_cl *)bias->extra;
+-    const cl_ulong off_add  = e_add->offset  + add->view_offs;
+     const cl_ulong off_bias = e_bias->offset + bias->view_offs;
+ 
+     struct ggml_cl_mm_bias_args a;
+@@ -16708,8 +16723,10 @@ static bool ggml_opencl_can_fuse_mm_bias(const struct ggml_cgraph * cgraph, int
+     a.view_offs   = (mm->view_offs || bias->view_offs || add->view_offs) ? 1 : 0;
+     a.single_consumer = 1;   // ggml_can_fuse_subgraph kept the matmul's uses inside the pair
+     a.hinted_hadamard = ggml_get_op_params_i32(mm, 1) == GGML_HINT_SRC0_IS_HADAMARD ? 1 : 0;
+-    a.aliased_add  = e_add->data_device == e_bias->data_device &&
+-                     off_bias < off_add + ggml_nbytes(add) && off_add < off_bias + ggml_nbytes(bias) ? 1 : 0;
++    a.aliased_add  = ggml_cl_mm_bias_overlap(add, bias) ? 1 : 0;
++    a.aliased_input = (ggml_cl_mm_bias_overlap(add, mm->src[0]) || ggml_cl_mm_bias_overlap(add, mm->src[1])) ? 1 : 0;
++    // the ADD one node on, with the span that leads there: its arm skips seven nodes off the same ADD
++    a.add_leads_route = ggml_opencl_can_fuse_moe_route_gptoss(backend_ctx, cgraph, node_idx + 1) ? 1 : 0;
+     a.bias_aligned = (off_bias % sizeof(float)) == 0 ? 1 : 0;
+     a.n_dst        = a.t_weight == GGML_TYPE_F32 ? 1 : 4;   // the flat matvec's store takes 4 rows, the slice sum 1
+ 
+@@ -17779,9 +17796,10 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+ 
+         // Fold the dense line matvec's bias add into its store: MUL_MAT + ADD(mm, bias) -> the one
+         // matvec dispatch, the ADD skipped. 240 such ADDs are 115.15 us of a gpt-oss decode step.
++        // The router's ADD is the routing span's lead: the predicate asks that arm and yields.
+         // Opt out GGML_OPENCL_FUSE_MM_BIAS=0.
+         if (backend_ctx->fuse_mm_bias && !backend_ctx->disable_fusion &&
+-            node->op == GGML_OP_MUL_MAT && ggml_opencl_can_fuse_mm_bias(cgraph, i)) {
++            node->op == GGML_OP_MUL_MAT && ggml_opencl_can_fuse_mm_bias(backend_ctx, cgraph, i)) {
+             ggml_cl_mm_bias_fused(backend, node, cgraph->nodes[i + 1]);
+             ggml_cl_ftrace_fused(backend_ctx, i, i + 1, "mm_bias");
+             i += 1;
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 473e19a27..37c580f7f 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -391,5 +391,19 @@ if (GGML_OPENCL AND NOT GGML_BACKEND_DL)
+     set_tests_properties(test-opencl-fa-dpas-ocloc PROPERTIES SKIP_RETURN_CODE 77 LABELS unit)
+ endif()
+ 
++# the two arms that meet on the router's bias add (ggml-opencl-mm-bias.h and ggml-opencl-moe-route.h):
++# which one owns the ADD at one token, the alias rule of the fused store, and a text audit of the
++# dispatcher. Device-free.
++if (GGML_OPENCL AND NOT GGML_BACKEND_DL)
++    add_executable(test-opencl-moe-arm-order test-opencl-moe-arm-order.cpp)
++    target_include_directories(test-opencl-moe-arm-order PRIVATE
++        ${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl)
++    target_link_libraries(test-opencl-moe-arm-order PRIVATE ggml-base)
++    target_compile_definitions(test-opencl-moe-arm-order PRIVATE
++        MOE_ARM_ORDER_OPENCL_SRC_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp")
++    add_test(NAME test-opencl-moe-arm-order COMMAND $<TARGET_FILE:test-opencl-moe-arm-order>)
++    set_tests_properties(test-opencl-moe-arm-order PROPERTIES LABELS unit)
++endif()
++
+ # the moe_bias_glu shape answer (ggml-opencl-moe-bias-glu.h) fed GPT-OSS 20B's node-real chains at a
+ # decode and a prefill token count, its refusals beside them, and a text audit of the predicate. Device-free.
+
+diff --git a/tests/test-opencl-mm-bias-route.cpp b/tests/test-opencl-mm-bias-route.cpp
+index 33915ae8f..84ba8fbd0 100644
+--- a/tests/test-opencl-mm-bias-route.cpp
++++ b/tests/test-opencl-mm-bias-route.cpp
+@@ -115,7 +115,8 @@ static void t_node_real(void) {
+               "the result and the bias of a f32 matvec are f32");
+     }
+ 
+-    // the GPT-OSS 20B decode shapes, each on the kernel that runs it
++    // the answers the shape rule gives; the router's pair is also the routing span's lead, which the
++    // dispatcher settles there (test-opencl-moe-arm-order)
+     {
+         const chain q = chain_of(ctx, GGML_TYPE_Q5_0, 4096, 2880);     // q_proj, the flat Q5_0 matvec
+         CHECK(route_of(q) == GGML_CL_MM_BIAS_YES, "the 4096-row Q5_0 line must be fused");
+@@ -124,7 +125,7 @@ static void t_node_real(void) {
+         const chain o = chain_of(ctx, GGML_TYPE_Q5_0, 2880, 4096);     // o_proj
+         CHECK(route_of(o) == GGML_CL_MM_BIAS_YES, "the 2880-row K-4096 Q5_0 line must be fused");
+         const chain r = chain_of(ctx, GGML_TYPE_F32, 32, 2880);        // the router, split-K GEMV + slice sum
+-        CHECK(route_of(r) == GGML_CL_MM_BIAS_YES, "the 32-row F32 router must be fused");
++        CHECK(route_of(r) == GGML_CL_MM_BIAS_YES, "the 32-row F32 router line's shape answer is fused");
+         const chain l = chain_of(ctx, GGML_TYPE_Q8_0, 4096, 2880);     // a Q8_0 line (flat or split-K + sum)
+         CHECK(route_of(l) == GGML_CL_MM_BIAS_YES, "the Q8_0 line must be fused");
+     }
+@@ -242,7 +243,7 @@ static void t_audit(void) {
+           "the environment switch keeps its name");
+     CHECK(src.find("static void ggml_cl_mm_bias_fused(") != std::string::npos,
+           "the host entry ggml_cl_mm_bias_fused exists");
+-    CHECK(src.find("ggml_opencl_can_fuse_mm_bias(cgraph, i)") != std::string::npos,
++    CHECK(src.find("ggml_opencl_can_fuse_mm_bias(backend_ctx, cgraph, i)") != std::string::npos,
+           "the graph loop still asks the predicate");
+ }
+ 
+diff --git a/tests/test-opencl-moe-arm-order.cpp b/tests/test-opencl-moe-arm-order.cpp
+new file mode 100644
+index 000000000..fd217b443
+--- /dev/null
++++ b/tests/test-opencl-moe-arm-order.cpp
+@@ -0,0 +1,328 @@
++// Device-free tests for the one node window two arms meet on: the router's bias add.
++//
++// The GPT-OSS router is a dense matvec and its bias add leads the routing tops' span. The routing arm
++// (ggml-opencl-moe-route.h) opens its window on that ADD; the dense matvec's bias arm
++// (ggml-opencl-mm-bias.h) opens its window one node earlier, on the MUL_MAT that ADD consumes. Both
++// answers are yes at one token, so graph order alone hands the ADD to the dense arm and the span's
++// seven skipped nodes never run. The span keeps its lead: the dense rule refuses an ADD the span leads,
++// and the caller answers that fact by asking the span's own predicate.
++//
++// T-N builds the router as build_moe_ffn does (2880 wide, 32 experts, top 4) and pins the conflict: the
++// span's answer and the dense arm's answer are both yes with the fact unset, one token only (a prefill
++// column count is not a matvec), and the dense answer turns no when the span leads.
++// T-O pins the ownership to the span's answer: a span the shape rule refuses (a k off the 4-wide blocks,
++// an ASC sort) gives the ADD back to the dense arm, and the yield is the lead's and not the line's (a
++// 4096-row Q5_0 line is fused with the fact unset and refused with it set).
++// T-A pins the alias rule: the store writes the destination, so the destination must share no bytes with
++// the bias (as before) and with the matvec's own weight and activation.
++// T-W reads the dispatcher: the dense predicate takes the backend context, asks the span's predicate for
++// the ADD it would swallow, and the alias helper is asked for both matmul operands.
++//
++// No GPU, no OpenCL runtime.
++#include "ggml-opencl-mm-bias.h"
++#include "ggml-opencl-moe-route.h"
++
++#include <cstdio>
++#include <cstring>
++#include <fstream>
++#include <sstream>
++#include <string>
++
++static int g_ok  = 0;
++static int g_bad = 0;
++
++#define CHECK(cond, ...) do { if (cond) { ++g_ok; } else { std::printf("FAIL: "); std::printf(__VA_ARGS__); std::printf("\n"); ++g_bad; } } while (0)
++
++//------------------------------------------------------------------------------
++// the router's chain, as build_moe_ffn builds it
++//------------------------------------------------------------------------------
++
++struct router_chain {
++    ggml_tensor * x     = nullptr;   // the router's input: [n_embd, n_tokens]
++    ggml_tensor * w     = nullptr;   // the router's weight: [n_embd, n_expert]
++    ggml_tensor * probs = nullptr;   // the MUL_MAT: [n_expert, n_tokens]
++    ggml_tensor * bias  = nullptr;   // the bias over the logits: [n_expert, 1]
++    ggml_tensor * add   = nullptr;   // the biased logits, the span's lead
++    ggml_tensor * sort  = nullptr;   // ARGSORT over the biased logits
++    ggml_tensor * view  = nullptr;   // the k ids
++    ggml_tensor * rows  = nullptr;   // the gathered k logits
++    ggml_tensor * krows  = nullptr;  // the k rows
++    ggml_tensor * soft  = nullptr;   // the softmax over the k
++    ggml_tensor * merge = nullptr;   // the closing reshape
++};
++
++// GPT-OSS 20B's router: hidden 2880, 32 experts, top-4
++static router_chain router_of(ggml_context * ctx, int64_t n_tokens) {
++    router_chain c;
++    c.x     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2880, n_tokens);
++    c.w     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2880, 32);
++    c.probs = ggml_mul_mat(ctx, c.w, c.x);
++    c.bias  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 32, 1);
++    c.add   = ggml_add(ctx, c.probs, c.bias);
++    c.view  = ggml_argsort_top_k(ctx, c.add, 4);
++    c.sort  = c.view->src[0];
++    c.rows  = ggml_get_rows(ctx, ggml_reshape_3d(ctx, c.add, 1, 32, n_tokens), c.view);
++    c.krows = ggml_reshape_2d(ctx, c.rows, 4, n_tokens);
++    c.soft  = ggml_soft_max(ctx, c.krows);
++    c.merge = ggml_reshape_3d(ctx, c.soft, 1, 4, n_tokens);
++    return c;
++}
++
++// the facts the routing arm's predicate reads off the chain
++static struct ggml_cl_moe_route_args route_args_of(const router_chain & c) {
++    struct ggml_cl_moe_route_args a;
++    std::memset(&a, 0, sizeof a);
++    static const enum ggml_op ops[GGML_CL_MOE_ROUTE_OPS] = {
++        GGML_OP_ADD, GGML_OP_RESHAPE, GGML_OP_ARGSORT, GGML_OP_VIEW, GGML_OP_GET_ROWS, GGML_OP_RESHAPE,
++        GGML_OP_SOFT_MAX, GGML_OP_RESHAPE,
++    };
++    std::memcpy(a.ops, ops, sizeof a.ops);
++    std::memcpy(&a.sm_scale, (const float *) c.soft->op_params + 0, sizeof(float));
++    std::memcpy(&a.sm_bias,  (const float *) c.soft->op_params + 1, sizeof(float));
++    a.sm_has_src1    = c.soft->src[1] != nullptr ? 1 : 0;
++    a.sm_has_src2    = c.soft->src[2] != nullptr ? 1 : 0;
++    a.t_probs        = c.probs->type;
++    a.t_bias         = c.bias->type;
++    a.t_add          = c.add->type;
++    a.t_ids          = c.view->type;
++    a.t_sm           = c.soft->type;
++    a.t_w            = c.merge->type;
++    a.n_expert       = c.add->ne[0];
++    a.n_tokens       = c.add->ne[1];
++    a.k              = c.view->ne[0];
++    a.w_ne0          = c.merge->ne[0];
++    a.w_ne1          = c.merge->ne[1];
++    a.w_ne2          = c.merge->ne[2];
++    a.ids_ne1        = c.view->ne[1];
++    a.sort_desc      = ((const int32_t *) c.sort->op_params)[0] == GGML_SORT_ORDER_DESC ? 1 : 0;
++    a.ids_view_offs  = c.view->view_offs;
++    a.nb0_elem_probs = c.probs->nb[0] == sizeof(float) ? 1 : 0;
++    a.nb0_elem_bias  = c.bias->nb[0] == sizeof(float) ? 1 : 0;
++    a.nb0_elem_ids   = c.view->nb[0] == sizeof(int32_t) ? 1 : 0;
++    a.nb0_elem_w     = c.soft->nb[0] == sizeof(float) ? 1 : 0;
++    a.contig_probs   = ggml_is_contiguous(c.probs) ? 1 : 0;
++    a.contig_bias    = ggml_is_contiguous(c.bias) ? 1 : 0;
++    a.contig_w       = ggml_is_contiguous(c.soft) ? 1 : 0;
++    return a;
++}
++
++// the facts the dense arm's predicate reads off the same graph position, with the pair it would swallow
++static struct ggml_cl_mm_bias_args dense_args_of(const router_chain & c) {
++    struct ggml_cl_mm_bias_args a;
++    std::memset(&a, 0, sizeof a);
++    a.t_mm     = c.probs->type;
++    a.t_bias   = c.bias->type;
++    a.t_weight = c.w->type;
++    a.n_rows   = c.probs->ne[0];
++    a.n_cols   = c.probs->ne[1];
++    a.bias_rows = c.bias->ne[0];
++    a.bias_cols = c.bias->ne[1];
++    a.bias_same_shape = ggml_are_same_shape(c.bias, c.probs) ? 1 : 0;
++    a.contig_bias = ggml_is_contiguous(c.bias) ? 1 : 0;
++    a.contig_mm   = ggml_is_contiguous(c.probs) ? 1 : 0;
++    a.contig_add  = ggml_is_contiguous(c.add) ? 1 : 0;
++    a.view_offs   = (c.probs->view_offs || c.bias->view_offs || c.add->view_offs) ? 1 : 0;
++    a.single_consumer = 1;   // the pair's own subgraph check kept the matvec's uses inside it
++    int32_t hint_p1;
++    std::memcpy(&hint_p1, c.probs->op_params + 4, sizeof hint_p1);
++    a.hinted_hadamard = hint_p1 == GGML_HINT_SRC0_IS_HADAMARD ? 1 : 0;
++    a.aliased_add   = 0;
++    a.aliased_input = 0;
++    a.add_leads_route = 0;   // the fact the caller answers with the span's own predicate
++    a.bias_aligned  = 1;
++    a.n_dst         = c.w->type == GGML_TYPE_F32 ? 1 : 4;
++    return a;
++}
++
++static void t_node_real(void) {
++    ggml_init_params params = { 16u * 1024u * 1024u, nullptr, /*no_alloc*/ true };
++    ggml_context * ctx = ggml_init(params);
++    if (ctx == nullptr) {
++        std::printf("FAIL: ggml_init\n");
++        ++g_bad;
++        return;
++    }
++
++    const router_chain r = router_of(ctx, 1);
++    CHECK(r.probs->ne[0] == 32 && r.probs->ne[1] == 1, "the router's matvec result is [32, 1]");
++    CHECK(r.add->op == GGML_OP_ADD && r.add->src[0] == r.probs && r.add->src[1] == r.bias,
++          "the span's lead is the ADD of the matvec and the bias");
++
++    // both arms answer yes on the same ADD: the conflict graph order used to settle
++    {
++        const struct ggml_cl_moe_route_args ra = route_args_of(r);
++        CHECK(ggml_cl_moe_route(&ra) == GGML_CL_MOE_ROUTE_YES, "the routing span must claim its lead");
++
++        struct ggml_cl_mm_bias_args da = dense_args_of(r);
++        CHECK(ggml_cl_mm_bias_route(&da) == GGML_CL_MM_BIAS_YES,
++              "the dense arm's shape answer alone fuses the router's pair (the conflict)");
++
++        da.add_leads_route = 1;
++        CHECK(ggml_cl_mm_bias_route(&da) == GGML_CL_MM_BIAS_NO,
++              "the dense arm must yield the ADD the routing span leads");
++    }
++
++    // one token only: a prefill column count is not a matvec, so the span owns the ADD there anyway
++    {
++        const router_chain p = router_of(ctx, 8);
++        const struct ggml_cl_moe_route_args ra = route_args_of(p);
++        CHECK(ggml_cl_moe_route(&ra) == GGML_CL_MOE_ROUTE_YES, "the span claims a prefill lead too");
++        struct ggml_cl_mm_bias_args da = dense_args_of(p);
++        CHECK(ggml_cl_mm_bias_route(&da) == GGML_CL_MM_BIAS_NO,
++              "an eight-column router is no matvec: the dense arm stays out without the fact");
++        da.add_leads_route = 1;
++        CHECK(ggml_cl_mm_bias_route(&da) == GGML_CL_MM_BIAS_NO, "and yields the lead as well");
++    }
++
++    ggml_free(ctx);
++}
++
++//------------------------------------------------------------------------------
++// T-O: the ownership is the span's own answer
++//------------------------------------------------------------------------------
++
++static void t_ownership(void) {
++    ggml_init_params params = { 16u * 1024u * 1024u, nullptr, /*no_alloc*/ true };
++    ggml_context * ctx = ggml_init(params);
++    if (ctx == nullptr) {
++        std::printf("FAIL: ggml_init\n");
++        ++g_bad;
++        return;
++    }
++
++    const router_chain r = router_of(ctx, 1);
++
++    // a span the shape rule refuses leaves the ADD to the dense arm: the bias add is folded instead
++    {
++        struct ggml_cl_mm_bias_args da = dense_args_of(r);
++
++        struct ggml_cl_moe_route_args bad_k = route_args_of(r);
++        CHECK(bad_k.k == 4, "the chain sorts for the top four");
++        bad_k.k = 6;   // off the unfused softmax's 4-wide blocks
++        CHECK(ggml_cl_moe_route(&bad_k) == GGML_CL_MOE_ROUTE_NO, "a k off the 4-wide blocks must refuse the span");
++        CHECK(ggml_cl_mm_bias_route(&da) == GGML_CL_MM_BIAS_YES,
++              "a refused span gives its ADD back: the dense arm folds it");
++
++        struct ggml_cl_moe_route_args asc = route_args_of(r);
++        asc.sort_desc = 0;
++        CHECK(ggml_cl_moe_route(&asc) == GGML_CL_MOE_ROUTE_NO, "an ASC sort must refuse the span");
++    }
++
++    // the yield belongs to the lead, not to the line: a plain dense matvec is fused as before
++    {
++        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2880, 1);
++        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q5_0, 2880, 4096);
++        ggml_tensor * m = ggml_mul_mat(ctx, w, x);
++        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4096, 1);
++        ggml_tensor * o = ggml_add(ctx, m, b);
++
++        struct ggml_cl_mm_bias_args a;
++        std::memset(&a, 0, sizeof a);
++        a.t_mm = m->type; a.t_bias = b->type; a.t_weight = w->type;
++        a.n_rows = m->ne[0]; a.n_cols = m->ne[1];
++        a.bias_rows = b->ne[0]; a.bias_cols = b->ne[1];
++        a.bias_same_shape = ggml_are_same_shape(b, m) ? 1 : 0;
++        a.contig_bias = 1; a.contig_mm = 1; a.contig_add = ggml_is_contiguous(o) ? 1 : 0;
++        a.single_consumer = 1; a.bias_aligned = 1; a.n_dst = 4;
++
++        CHECK(ggml_cl_mm_bias_route(&a) == GGML_CL_MM_BIAS_YES, "a dense line's bias add stays fused");
++        a.add_leads_route = 1;
++        CHECK(ggml_cl_mm_bias_route(&a) == GGML_CL_MM_BIAS_NO, "the lead's fact refuses whichever line it rides");
++    }
++
++    ggml_free(ctx);
++}
++
++//------------------------------------------------------------------------------
++// T-A: the alias rule
++//------------------------------------------------------------------------------
++
++static void t_alias(void) {
++    ggml_init_params params = { 16u * 1024u * 1024u, nullptr, /*no_alloc*/ true };
++    ggml_context * ctx = ggml_init(params);
++    if (ctx == nullptr) {
++        std::printf("FAIL: ggml_init\n");
++        ++g_bad;
++        return;
++    }
++
++    const struct ggml_cl_mm_bias_args good = dense_args_of(router_of(ctx, 1));
++    CHECK(ggml_cl_mm_bias_route(&good) == GGML_CL_MM_BIAS_YES, "the pair as built is fused");
++
++    struct ggml_cl_mm_bias_args a = good;
++    a.aliased_input = 1;   // the destination shares bytes with the weight or the activation
++    CHECK(ggml_cl_mm_bias_route(&a) == GGML_CL_MM_BIAS_NO,
++          "a destination over the matvec's own operand must stay refused");
++
++    a = good;
++    a.aliased_add = 1;
++    CHECK(ggml_cl_mm_bias_route(&a) == GGML_CL_MM_BIAS_NO, "a destination over the bias must stay refused");
++
++    a = good;
++    a.aliased_add = 1;
++    a.aliased_input = 1;
++    CHECK(ggml_cl_mm_bias_route(&a) == GGML_CL_MM_BIAS_NO, "both alias facts together refuse as well");
++
++    ggml_free(ctx);
++}
++
++//------------------------------------------------------------------------------
++// T-W: the dispatcher's wiring
++//------------------------------------------------------------------------------
++
++static std::string read_text(const char * path) {
++    std::ifstream f(path, std::ios::binary);
++    if (!f) {
++        std::printf("FAIL: cannot read %s\n", path);
++        ++g_bad;
++        return std::string();
++    }
++    std::ostringstream ss;
++    ss << f.rdbuf();
++    return ss.str();
++}
++
++static void t_audit(void) {
++    const std::string src = read_text(MOE_ARM_ORDER_OPENCL_SRC_PATH);
++    if (src.empty()) {
++        return;
++    }
++
++    // the dense predicate holds the context and asks the span for the ADD it would swallow
++    CHECK(src.find("static bool ggml_opencl_can_fuse_mm_bias(const struct ggml_backend_opencl_context * backend_ctx,") !=
++              std::string::npos,
++          "the dense predicate takes the backend context");
++    CHECK(src.find("ggml_opencl_can_fuse_moe_route_gptoss(backend_ctx, cgraph, node_idx + 1)") != std::string::npos,
++          "the dense predicate asks the span's predicate for the following ADD");
++    CHECK(src.find("a.add_leads_route = ") != std::string::npos, "and fills the span-lead fact");
++    CHECK(src.find("ggml_opencl_can_fuse_mm_bias(backend_ctx, cgraph, i)") != std::string::npos,
++          "the graph loop hands the context on");
++
++    // the alias rule covers the bias and both operands of the matvec
++    CHECK(src.find("ggml_cl_mm_bias_overlap(add, bias)") != std::string::npos,
++          "the alias helper is asked for the bias");
++    CHECK(src.find("ggml_cl_mm_bias_overlap(add, mm->src[0])") != std::string::npos,
++          "and for the matvec's weight");
++    CHECK(src.find("ggml_cl_mm_bias_overlap(add, mm->src[1])") != std::string::npos,
++          "and for the matvec's activation");
++
++    // the span's own window is untouched
++    CHECK(src.find("ggml_opencl_can_fuse_moe_route_gptoss(backend_ctx, cgraph, i)") != std::string::npos,
++          "the span's arm still runs on the ADD itself");
++    CHECK(src.find("ggml_cl_ftrace_fused(backend_ctx, i, i + 1, \"mm_bias\")") != std::string::npos,
++          "the dense arm keeps its name in the trace");
++}
++
++int main(void) {
++    t_node_real();
++    t_ownership();
++    t_alias();
++    t_audit();
++
++    if (g_bad == 0) {
++        std::printf("OK: %d checks\n", g_ok);
++        return 0;
++    }
++    std::printf("FAILED: %d of %d checks\n", g_bad, g_ok + g_bad);
++    return 1;
++}
+\ No newline at end of file

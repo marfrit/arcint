@@ -1,0 +1,214 @@
+0478: the merged bands against a bias-carrying chain
+
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index fc184f56f..6550b415a 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -1836,7 +1836,8 @@ extern "C" {
+     // the pure type/shape/stride rule the model, the OpenCL dispatch and the CPU op share: NULL
+     // when covered, else a fixed reason for the DOWNGRADE line. Covered: cur f32 [K, T] at T >= 1,
+     // contiguous, rows of the weights contiguous; the three weights 2-D with ne[0] == K; a present
+-    // bias f32 [w_i->ne[1], 1] contiguous (absent it checks nothing).
++    // bias f32 [w_i->ne[1], 1] read as one flat row (nb[0] the element size, nb[1] its length);
++    // absent, it checks nothing.
+     GGML_API const char * ggml_qkv_fuse_refuse(const struct ggml_tensor * wq, const struct ggml_tensor * wk,
+                                                const struct ggml_tensor * wv,
+                                                const struct ggml_tensor * bq, const struct ggml_tensor * bk,
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_q5_0_f32_flat.cl b/ggml/src/ggml-opencl/kernels/mul_mv_q5_0_f32_flat.cl
+index 495905918..90466a562 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_q5_0_f32_flat.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_q5_0_f32_flat.cl
+@@ -316,7 +316,7 @@ kernel void kernel_mul_mv_q5_0_f32_flat_qkv(
+     global const float * bias = gband == 0 ? bias0 : (gband == 1 ? bias1 : bias2);
+     const ulong bias_off = gband == 0 ? bias_off0 : (gband == 1 ? bias_off1 : bias_off2);
+     const int has_bias = gband == 0 ? has_bias0 : (gband == 1 ? has_bias1 : has_bias2);
+-    bias = (global const float *)((global char *) bias + bias_off);
++    bias = (global const float *)((global const char *) bias + bias_off);
+ 
+     const int first_row = (r0 - gstart) * N_SIMDGROUP * N_DST + get_sub_group_id() * N_DST;
+ 
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 67dc3d89a..edcc2dbeb 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -4823,7 +4823,8 @@ const char * ggml_qkv_fuse_refuse(const struct ggml_tensor * wq, const struct gg
+         if (b[i]->ne[0] != w[i]->ne[1] || b[i]->ne[1] != 1 || b[i]->ne[2] != 1 || b[i]->ne[3] != 1) {
+             return bname[i];
+         }
+-        if (b[i]->nb[0] != sizeof(float) || !ggml_is_contiguous(b[i])) {
++        // read as one flat row: nb[0] is the element size and nb[1] the row's byte length
++        if (b[i]->nb[0] != sizeof(float) || b[i]->nb[1] != b[i]->ne[0]*sizeof(float) || !ggml_is_contiguous(b[i])) {
+             return bstride[i];
+         }
+     }
+diff --git a/tests/test-opencl-qkv-fuse-dst.cpp b/tests/test-opencl-qkv-fuse-dst.cpp
+index 6e6badc85..306ef42e8 100644
+--- a/tests/test-opencl-qkv-fuse-dst.cpp
++++ b/tests/test-opencl-qkv-fuse-dst.cpp
+@@ -46,6 +46,59 @@ static bool overlap(const band & a, const band & b) {
+     return a.off < b.off + b.size && b.off < a.off + a.size;
+ }
+ 
++// one arm of the bias-carrying chain at small f32 shapes, its three bands copied out: arm 0 is the
++// chain (three mul_mats, each followed by its ADD), arm 1 the merged op carrying the three biases
++static int run_bias_arm(ggml_backend_t cpu, int arm, int64_t ntok,
++                        int64_t rq, int64_t rk, int64_t rv,
++                        ggml_tensor * fwq, ggml_tensor * fwk, ggml_tensor * fwv,
++                        ggml_tensor * fbq, ggml_tensor * fbk, ggml_tensor * fbv,
++                        const std::vector<float> & act, std::vector<float> got[3]) {
++    const int64_t kr = act.size() / (size_t) ntok;
++    int n_fail = 0;
++
++    ggml_init_params cp = { 8u*1024u*1024u, NULL, true };
++    ggml_context * ctx = ggml_init(cp);
++    ggml_tensor * fact = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kr, ntok);
++    ggml_set_input(fact);
++
++    ggml_tensor * bsrc[3];
++    if (arm == 0) {
++        bsrc[0] = ggml_add(ctx, ggml_mul_mat(ctx, fwq, fact), fbq);
++        bsrc[1] = ggml_add(ctx, ggml_mul_mat(ctx, fwk, fact), fbk);
++        bsrc[2] = ggml_add(ctx, ggml_mul_mat(ctx, fwv, fact), fbv);
++    } else {
++        ggml_tensor * m = ggml_qkv_fuse(ctx, fwq, fwk, fwv, fbq, fbk, fbv, fact);
++        bsrc[0] = ggml_view_2d(ctx, m, rq, ntok, m->nb[1], 0);
++        bsrc[1] = ggml_view_2d(ctx, m, rk, ntok, m->nb[1], (size_t) rq * sizeof(float));
++        bsrc[2] = ggml_view_2d(ctx, m, rv, ntok, m->nb[1], (size_t) (rq + rk) * sizeof(float));
++    }
++    ggml_tensor * out[3];
++    struct ggml_cgraph * g = ggml_new_graph(ctx);
++    for (int i = 0; i < 3; ++i) {
++        out[i] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, bsrc[i]->ne[0], ntok);
++        ggml_build_forward_expand(g, ggml_cpy(ctx, bsrc[i], out[i]));
++    }
++    ggml_backend_t bs[1] = { cpu };
++    ggml_backend_sched_t sc = ggml_backend_sched_new(bs, NULL, 1, (size_t) ggml_graph_size(g), false, false);
++    ggml_backend_sched_reserve(sc, g);
++    if (!ggml_backend_sched_alloc_graph(sc, g)) {
++        printf("FAIL: bias arm %d at %lld tokens: galloc refused\n", arm, (long long) ntok);
++        n_fail++;
++    }
++    memcpy(fact->data, act.data(), act.size() * sizeof(float));
++    if (ggml_backend_sched_graph_compute(sc, g) != GGML_STATUS_SUCCESS) {
++        printf("FAIL: bias arm %d at %lld tokens: compute failed\n", arm, (long long) ntok);
++        n_fail++;
++    }
++    for (int i = 0; i < 3; ++i) {
++        const float * d = (const float *) out[i]->data;
++        got[i].assign(d, d + ggml_nelements(out[i]));
++    }
++    ggml_backend_sched_free(sc);
++    ggml_free(ctx);
++    return n_fail;
++}
++
+ int main(void) {
+     // the merged destination's bands: the layout rule the graph builds and the dispatch writes
+     const band bands[3] = {
+@@ -212,6 +265,106 @@ int main(void) {
+     }
+     ggml_free(gctx);
+ 
++    // the bias rules at the trace's shapes: absent biases check nothing; a present one is f32
++    // [band rows, 1] contiguous with nb[0] 4, and the op takes it as src[4..6]
++    {
++        ggml_init_params rp = { 4u*1024u*1024u, NULL, true };
++        ggml_context * rctx = ggml_init(rp);
++        ggml_tensor * rwq = ggml_new_tensor_2d(rctx, GGML_TYPE_Q5_0, K, RQ);
++        ggml_tensor * rwk = ggml_new_tensor_2d(rctx, GGML_TYPE_Q5_0, K, RK);
++        ggml_tensor * rwv = ggml_new_tensor_2d(rctx, GGML_TYPE_Q5_0, K, RK);
++        ggml_tensor * ract = ggml_new_tensor_1d(rctx, GGML_TYPE_F32, K);
++        ggml_tensor * bq = ggml_new_tensor_1d(rctx, GGML_TYPE_F32, RQ);
++        ggml_tensor * bk = ggml_new_tensor_1d(rctx, GGML_TYPE_F32, RK);
++        ggml_tensor * bv = ggml_new_tensor_1d(rctx, GGML_TYPE_F32, RK);
++        if (ggml_qkv_fuse_refuse(rwq, rwk, rwv, bq, bk, bv, ract) != NULL) {
++            printf("FAIL: the trace's biases are refused: %s\n", ggml_qkv_fuse_refuse(rwq, rwk, rwv, bq, bk, bv, ract));
++            n_fail++;
++        }
++        if (ggml_qkv_fuse_refuse(rwq, rwk, rwv, NULL, NULL, NULL, ract) != NULL) {
++            printf("FAIL: absent biases are refused\n");
++            n_fail++;
++        }
++        ggml_tensor * opb = ggml_qkv_fuse(rctx, rwq, rwk, rwv, bq, bk, bv, ract);
++        if (opb->src[4] != bq || opb->src[5] != bk || opb->src[6] != bv || opb->ne[0] != RQKV) {
++            printf("FAIL: the op does not carry the three biases (ne0 %lld)\n", (long long) opb->ne[0]);
++            n_fail++;
++        }
++
++        // a bias the rule refuses: not f32, not the band's row count, not contiguous
++        ggml_tensor * hq = ggml_new_tensor_1d(rctx, GGML_TYPE_F16, RQ);
++        ggml_tensor * sq = ggml_new_tensor_1d(rctx, GGML_TYPE_F32, RK);
++        // a bias whose row is not its own row's byte length: a view into a wider row
++        ggml_tensor * wide = ggml_new_tensor_2d(rctx, GGML_TYPE_F32, 2*RQ, 1);
++        ggml_tensor * strided = ggml_view_2d(rctx, wide, RQ, 1, 8, 0);
++        struct { const char * what; ggml_tensor * bq; } bad[3] = {
++            { "f16",        hq },
++            { "rows",       sq },
++            { "non-contig", strided },
++        };
++        for (int r = 0; r < 3; ++r) {
++            const char * why = ggml_qkv_fuse_refuse(rwq, rwk, rwv, bad[r].bq, bk, bv, ract);
++            if (why == NULL) {
++                printf("FAIL: a %s bias passes the rule\n", bad[r].what);
++                n_fail++;
++            } else {
++                printf("bias refusal %s: %s\n", bad[r].what, why);
++            }
++        }
++        ggml_free(rctx);
++    }
++
++    // the bias-carrying chain against the merged op, one and three tokens: the fold is one f32 add
++    // on the final accumulator, so the two arms must agree bit for bit
++    {
++        const int64_t KR = 64, rq = 8, rk = 4, rv = 4;
++        ggml_init_params wp = { 4u*1024u*1024u, NULL, true };
++        ggml_context * ctx_w = ggml_init(wp);
++        ggml_tensor * fwq = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, KR, rq);
++        ggml_tensor * fwk = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, KR, rk);
++        ggml_tensor * fwv = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, KR, rv);
++        ggml_tensor * fbq = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, rq);
++        ggml_tensor * fbk = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, rk);
++        ggml_tensor * fbv = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, rv);
++        ggml_backend_buffer_t fbuf = ggml_backend_alloc_ctx_tensors(ctx_w, cpu);
++        for (int64_t i = 0; i < ggml_nelements(fwq); ++i) { ((float *) fwq->data)[i] = (float) ((i % 13) - 6) * 0.125f; }
++        for (int64_t i = 0; i < ggml_nelements(fwk); ++i) { ((float *) fwk->data)[i] = (float) ((i % 7) - 3) * 0.25f; }
++        for (int64_t i = 0; i < ggml_nelements(fwv); ++i) { ((float *) fwv->data)[i] = (float) ((i % 5) - 2) * 0.5f; }
++        for (int64_t i = 0; i < ggml_nelements(fbq); ++i) { ((float *) fbq->data)[i] = (float) ((i % 3) - 1) * 0.0625f; }
++        for (int64_t i = 0; i < ggml_nelements(fbk); ++i) { ((float *) fbk->data)[i] = (float) ((i % 5) - 2) * 0.03125f; }
++        for (int64_t i = 0; i < ggml_nelements(fbv); ++i) { ((float *) fbv->data)[i] = (float) ((i % 7) - 3) * 0.015625f; }
++
++        for (int64_t ntok = 1; ntok <= 3; ntok += 2) {
++            std::vector<float> act((size_t) (KR * ntok));
++            for (size_t i = 0; i < act.size(); ++i) {
++                act[i] = (float) ((i % 11) - 5) * 0.125f;
++            }
++            std::vector<float> chain[3], merged[3];
++            n_fail += run_bias_arm(cpu, 0, ntok, rq, rk, rv, fwq, fwk, fwv, fbq, fbk, fbv, act, chain);
++            n_fail += run_bias_arm(cpu, 1, ntok, rq, rk, rv, fwq, fwk, fwv, fbq, fbk, fbv, act, merged);
++            for (int i = 0; i < 3; ++i) {
++                if (chain[i].size() != merged[i].size()) {
++                    printf("FAIL: bias at %lld tokens band %d: %zu values against %zu\n",
++                           (long long) ntok, i, merged[i].size(), chain[i].size());
++                    n_fail++;
++                    continue;
++                }
++                for (size_t k = 0; k < chain[i].size(); ++k) {
++                    if (memcmp(&chain[i][k], &merged[i][k], sizeof(float)) != 0) {
++                        printf("FAIL: bias at %lld tokens band %d value %zu: merged %a, chain %a\n",
++                               (long long) ntok, i, k, (double) merged[i][k], (double) chain[i][k]);
++                        n_fail++;
++                        break;
++                    }
++                }
++            }
++            printf("bias chain at %lld tokens: the merged bands match the chain's, bit for bit\n",
++                   (long long) ntok);
++        }
++        ggml_backend_buffer_free(fbuf);
++        ggml_free(ctx_w);
++    }
++
+     // the plan's peak, measured: the chain's three destinations against the merged op's one, both
+     // through the scheduler's allocator at one token. Today the three reuse one cell because the
+     // scheduler serializes them; the merged op needs one cell of the three bands' rows.

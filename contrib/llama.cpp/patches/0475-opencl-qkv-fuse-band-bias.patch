@@ -1,0 +1,134 @@
+0475: fold the band biases into the merged q/k/v store
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 015410a..7ea58e3 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -19286,7 +19286,24 @@ static void ggml_cl_qkv_fuse(ggml_backend_opencl_context * backend_ctx, struct g
+         CL_CHECK(clSetKernelArg(kernel, 3*i + 1, sizeof(cl_mem), &e->qh));
+         CL_CHECK(clSetKernelArg(kernel, 3*i + 2, sizeof(cl_mem), &e->d));
+     }
+-    // no bias in the merged arm: the destination stands in for the kernel's bias argument
++    // the three bands' biases: a present one is [rows_i, 1] f32 (the refuse rule checked it), so
++    // its own buffer and offset; absent, the input's buffer stands in with the flag off
++    cl_mem   bias_b[3];
++    cl_ulong bias_o[3];
++    cl_int   bias_h[3];
++    for (int i = 0; i < 3; ++i) {
++        const struct ggml_tensor * b = dst->src[4 + i];
++        if (b != NULL) {
++            ggml_tensor_extra_cl * extrab = (ggml_tensor_extra_cl *) b->extra;
++            bias_b[i] = extrab->data_device;
++            bias_o[i] = extrab->offset + b->view_offs;
++            bias_h[i] = 1;
++        } else {
++            bias_b[i] = extra1->data_device;
++            bias_o[i] = 0;
++            bias_h[i] = 0;
++        }
++    }
+     CL_CHECK(clSetKernelArg(kernel,  9, sizeof(cl_mem),   &extra1->data_device));
+     CL_CHECK(clSetKernelArg(kernel, 10, sizeof(cl_ulong), &offset1));
+     CL_CHECK(clSetKernelArg(kernel, 11, sizeof(cl_mem),   &extrad->data_device));
+@@ -19298,6 +19315,11 @@ static void ggml_cl_qkv_fuse(ggml_backend_opencl_context * backend_ctx, struct g
+     CL_CHECK(clSetKernelArg(kernel, 17, sizeof(int),      &ne10));
+     CL_CHECK(clSetKernelArg(kernel, 18, sizeof(int),      &ne0));
+     CL_CHECK(clSetKernelArg(kernel, 19, sizeof(int),      &ne1));
++    for (int i = 0; i < 3; ++i) {
++        CL_CHECK(clSetKernelArg(kernel, 20 + 3*i + 0, sizeof(cl_mem),   &bias_b[i]));
++        CL_CHECK(clSetKernelArg(kernel, 20 + 3*i + 1, sizeof(cl_ulong), &bias_o[i]));
++        CL_CHECK(clSetKernelArg(kernel, 20 + 3*i + 2, sizeof(cl_int),   &bias_h[i]));
++    }
+ 
+     const size_t nth0 = backend_ctx->gpu_family == INTEL ? 16 : 64;
+     const size_t nrow = (size_t) (ne01[0] + ne01[1] + ne01[2]);
+@@ -19809,7 +19831,8 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+             return ggml_is_contiguous(op->src[0]);
+         case GGML_OP_QKV_FUSE: {
+             // the three q/k/v matvecs as one launch into one destination: one flat q5_0 matvec per
+-            // band, each band its own planes, its own row count and its place in the merged dst
++            // band, each band its own planes, its own row count, its own bias and its place in the
++            // merged dst
+ #ifdef GGML_OPENCL_SOA_Q
+             // a layer whose three weights are not q5_0 is no candidate at all: the generic arms are
+             // its own route, nothing was lost, so the answer is a plain no without a DOWNGRADE line
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_q5_0_f32_flat.cl b/ggml/src/ggml-opencl/kernels/mul_mv_q5_0_f32_flat.cl
+index 8e361c4..4959059 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_q5_0_f32_flat.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_q5_0_f32_flat.cl
+@@ -104,6 +104,7 @@ inline void mul_vec_q_n_f32_flat(
+         global float * src1,
+         global const float * bias,
+         int has_bias,
++        int bias_off,
+         global float * dst,
+         int row_off,
+         int ne00,
+@@ -202,16 +203,16 @@ inline void mul_vec_q_n_f32_flat(
+ 
+     if (get_sub_group_local_id() == 0) {
+         if (first_row + 0 < ne01) {
+-            dst[r1*ne0 + im*ne0*ne1 + row_off + first_row + 0] = has_bias ? tot.s0 + bias[r1*ne0 + im*ne0*ne1 + row_off + first_row + 0] : tot.s0;
++            dst[r1*ne0 + im*ne0*ne1 + row_off + first_row + 0] = has_bias ? tot.s0 + bias[bias_off + first_row + 0] : tot.s0;
+         }
+         if (first_row + 1 < ne01) {
+-            dst[r1*ne0 + im*ne0*ne1 + row_off + first_row + 1] = has_bias ? tot.s1 + bias[r1*ne0 + im*ne0*ne1 + row_off + first_row + 1] : tot.s1;
++            dst[r1*ne0 + im*ne0*ne1 + row_off + first_row + 1] = has_bias ? tot.s1 + bias[bias_off + first_row + 1] : tot.s1;
+         }
+         if (first_row + 2 < ne01) {
+-            dst[r1*ne0 + im*ne0*ne1 + row_off + first_row + 2] = has_bias ? tot.s2 + bias[r1*ne0 + im*ne0*ne1 + row_off + first_row + 2] : tot.s2;
++            dst[r1*ne0 + im*ne0*ne1 + row_off + first_row + 2] = has_bias ? tot.s2 + bias[bias_off + first_row + 2] : tot.s2;
+         }
+         if (first_row + 3 < ne01) {
+-            dst[r1*ne0 + im*ne0*ne1 + row_off + first_row + 3] = has_bias ? tot.s3 + bias[r1*ne0 + im*ne0*ne1 + row_off + first_row + 3] : tot.s3;
++            dst[r1*ne0 + im*ne0*ne1 + row_off + first_row + 3] = has_bias ? tot.s3 + bias[bias_off + first_row + 3] : tot.s3;
+         }
+     }
+ }
+@@ -250,8 +251,10 @@ kernel void kernel_mul_mv_q5_0_f32_flat(
+     const int r1 = get_group_id(1);
+     const int im = get_group_id(2);
+     const int first_row = (r0 * N_SIMDGROUP + get_sub_group_id()) * N_DST;
++    // the bias element of a row: the same index the store uses, without row_off, which is 0 here
++    const int bias_off = r1*ne0 + im*ne0*ne1;
+ 
+-    mul_vec_q_n_f32_flat(src0_qs, src0_qh, src0_d, src1, bias, has_bias, dst, 0,
++    mul_vec_q_n_f32_flat(src0_qs, src0_qh, src0_d, src1, bias, has_bias, bias_off, dst, 0,
+                          ne00, ne01, ne02, ne10, ne12, ne0, ne1, r2, r3, r1, im, first_row);
+ }
+ 
+@@ -280,7 +283,16 @@ kernel void kernel_mul_mv_q5_0_f32_flat_qkv(
+         int ne01_2,
+         int ne10,
+         int ne0,
+-        int ne1
++        int ne1,
++        global const float * bias0,
++        ulong bias_off0,
++        int has_bias0,
++        global const float * bias1,
++        ulong bias_off1,
++        int has_bias1,
++        global const float * bias2,
++        ulong bias_off2,
++        int has_bias2
+ ) {
+     src1 = (global float*)((global char*)src1 + offset1);
+     dst  = (global float*)((global char*)dst + offsetd);
+@@ -299,8 +311,15 @@ kernel void kernel_mul_mv_q5_0_f32_flat_qkv(
+     const int ne01 = gband == 0 ? ne01_0 : (gband == 1 ? ne01_1 : ne01_2);
+     const int row_off = gstart * N_DST;
+ 
++    // the band's own bias buffer: one row per band row, the same for every token, so the
++    // shared body indexes it from its own row 0 (bias_off 0)
++    global const float * bias = gband == 0 ? bias0 : (gband == 1 ? bias1 : bias2);
++    const ulong bias_off = gband == 0 ? bias_off0 : (gband == 1 ? bias_off1 : bias_off2);
++    const int has_bias = gband == 0 ? has_bias0 : (gband == 1 ? has_bias1 : has_bias2);
++    bias = (global const float *)((global char *) bias + bias_off);
++
+     const int first_row = (r0 - gstart) * N_SIMDGROUP * N_DST + get_sub_group_id() * N_DST;
+ 
+-    mul_vec_q_n_f32_flat(src0_qs, src0_qh, src0_d, src1, dst, 0, dst, row_off,
++    mul_vec_q_n_f32_flat(src0_qs, src0_qh, src0_d, src1, bias, has_bias, 0, dst, row_off,
+                          ne00, ne01, 1, ne10, 1, ne0, ne1, 1, 1, r1, 0, first_row);
+ }

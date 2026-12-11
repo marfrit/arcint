@@ -497,10 +497,10 @@ index 81472f1e..68a44562 100644
      if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
          quantize &= name.find("_conv.weight")         == std::string::npos;
 diff --git a/src/models/models.h b/src/models/models.h
-index bde2c06d..127e5cd4 100644
+index fd0c9ac3..c531efb0 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
-@@ -3358,6 +3358,93 @@ struct llama_model_qwen4exp : public llama_model_base {
+@@ -3394,6 +3394,93 @@ struct llama_model_qwen4exp : public llama_model_base {
      std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
  };
  
@@ -596,7 +596,7 @@ index bde2c06d..127e5cd4 100644
      void load_arch_hparams(llama_model_loader & ml) override;
 diff --git a/src/models/qwen35-loop.cpp b/src/models/qwen35-loop.cpp
 new file mode 100644
-index 00000000..26d58654
+index 00000000..9f683b4f
 --- /dev/null
 +++ b/src/models/qwen35-loop.cpp
 @@ -0,0 +1,534 @@
@@ -1149,7 +1149,7 @@ index d0488baa..3ba58c3e 100644
          return std::make_unique<graph_mtp>(params);
      }
 diff --git a/tests/test-llama-archs.cpp b/tests/test-llama-archs.cpp
-index 0a84064b..64acf6de 100644
+index 077b7df8..0cb40116 100644
 --- a/tests/test-llama-archs.cpp
 +++ b/tests/test-llama-archs.cpp
 @@ -1368,8 +1368,8 @@ static bool arch_supported(const llm_arch arch) {
@@ -1164,7 +1164,7 @@ index 0a84064b..64acf6de 100644
      if (arch == LLM_ARCH_LLAMA_EMBED || arch == LLM_ARCH_GEMMA_EMBEDDING || arch == LLM_ARCH_GEMMA_EMBEDDING2 || arch == LLM_ARCH_T5ENCODER) {
          return false; // FIXME Embedding (?) models produce inconsistent results.
 diff --git a/tests/test-qwen35-loop.cpp b/tests/test-qwen35-loop.cpp
-index 819f3612..07ca772c 100644
+index b154bafc..bc4cb629 100644
 --- a/tests/test-qwen35-loop.cpp
 +++ b/tests/test-qwen35-loop.cpp
 @@ -100,6 +100,7 @@ static bool make_fixtures() {

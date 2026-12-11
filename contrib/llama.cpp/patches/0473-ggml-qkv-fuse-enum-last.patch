@@ -1,0 +1,39 @@
+0473: the qkv-fuse op is appended last, every earlier id unchanged
+
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 0a9469aec..eeda2de67 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -453,12 +453,12 @@ extern "C" {
+         GGML_OP_LOOP_CONTROL,   // 0221: appended, so every earlier op keeps its id
+         GGML_OP_DYN_CONV,       // 0293: appended after LOOP_CONTROL, so every earlier op keeps its id
+         GGML_OP_CONV_STATE_STORE, // 0362: appended after DYN_CONV, so every earlier op keeps its id
+-        GGML_OP_QKV_FUSE,       // appended after CONV_STATE_STORE, so every earlier op keeps its id
+-
+         GGML_OP_SLEEP,
+ 
+         GGML_OP_SIGMOID_BACK,
+ 
++        GGML_OP_QKV_FUSE,       // appended last, before COUNT, so every earlier op keeps its id
++
+         GGML_OP_COUNT,
+     };
+ 
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 2e923cd7a..ccffabc83 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -1122,11 +1122,12 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "LOOP_CONTROL",
+     "DYN_CONV",
+     "CONV_STATE_STORE",
+-    "QKV_FUSE",
+ 
+     "SLEEP",
+ 
+     "SIGMOID_BACK",
++
++    "QKV_FUSE",
+ };
+ 
+ static_assert(GGML_OP_COUNT == 109, "GGML_OP_COUNT != 109");

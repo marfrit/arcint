@@ -1,0 +1,519 @@
+0482: ggml-opencl: serve dense q5_0 multi-column products on the tile
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl-dense-q5-0-columns.h b/ggml/src/ggml-opencl/ggml-opencl-dense-q5-0-columns.h
+new file mode 100644
+index 0000000..dd983e2
+--- /dev/null
++++ b/ggml/src/ggml-opencl/ggml-opencl-dense-q5-0-columns.h
+@@ -0,0 +1,83 @@
++// ggml-opencl-dense-q5-0-columns.h - the dense Q5_0 MUL_MAT's column answer as one pure
++// function (no cl_ call, no backend state), so a CPU test can feed it a graph node's real facts.
++//
++// A dense Q5_0 product [K, M] x [K, cols] has two device arms on the Intel (SoA) path, and they
++// differ in how often the weight is read:
++//   - the flat matvec (mul_mv_q5_0_f32_flat.cl) walks one column per r1: it reads each weight
++//     block once per column, so its weight traffic is cols x the weight's bytes.
++//   - the tiled GEMM (mul_mm_q5_0_f32_l4_lm.cl) computes a 64 x 64 tile: it reads each weight
++//     block once per 64-column tile, whatever the column count, and both its store guards
++//     (dr + cr < ne01, dc + cc < ne11) mask a short tile, so a column count below 64 is correct
++//     there, only partially used.
++// One column is the matvec's own case (a decode step). From two columns the tile reads the
++// weight once where the matvec reads it per column; the matvec keeps a multi-column product
++// where the tile is not built (it then pays a weight pass a column) or where the card's floor
++// rules it out.
++//
++// The K guard is the tile's own: it steps K in blocks of 32 (BK in the kernel), a Q5_0 block.
++// The contiguity guard is the dispatch's: both arms address rows by their number.
++//
++// The floor is a fact of the build (tile_min_cols), not of the shape, and it is measured: the
++// default is 32. A floor of 2 hands the tile every column from two up, and measured at 4 columns
++// with the batch-4 product the per-column matvec is the faster arm there - 147.0 t/s at the
++// floor of 32, 85.8 t/s at the floor of 2 (one run each, the fusion off). So 16 to 31 columns
++// keep the per-column matvec and 32 is the tile's first column count. The caller reads the floor
++// once and passes it in, so the answer stays pure.
++#ifndef GGML_OPENCL_DENSE_Q5_0_COLUMNS_H
++#define GGML_OPENCL_DENSE_Q5_0_COLUMNS_H
++
++#include <stdint.h>
++
++#include "ggml.h"
++
++// the column floor the tiled GEMM asks for when the caller has no floor of its own
++#define GGML_CL_DENSE_Q5_0_TILE_MIN_DEFAULT 32
++
++enum ggml_cl_dense_q5_0_columns_route {
++    GGML_CL_DENSE_Q5_0_COLS_NONE = 0,   // not this product
++    GGML_CL_DENSE_Q5_0_COLS_ONE,        // one column: the flat matvec, one weight pass
++    GGML_CL_DENSE_Q5_0_COLS_TILE,       // the 64-column tile: one weight pass per tile
++    GGML_CL_DENSE_Q5_0_COLS_PER_COL,    // no tile: the flat matvec, a weight pass a column
++};
++
++struct ggml_cl_dense_q5_0_columns_args {
++    enum ggml_type t_weight;   // the MUL_MAT's weight type (src0)
++    int64_t n_k;               // ne00: the depth the two arms step in 32-value blocks
++    int64_t n_rows;            // ne01: the output rows
++    int64_t n_cols;            // ne11: the columns of src1 (one is a decode step)
++    int contig_w;              // the weight is contiguous
++    int contig_a;              // the activation is contiguous
++    int flat_built;            // kernel_mul_mv_q5_0_f32_flat is on this device
++    int tile_built;            // kernel_mul_mm_q5_0_f32_l4_lm is on this device
++    int tile_min_cols;         // the tile's column floor on this build
++};
++
++// the floor a caller's raw value means: below 2 there is no floor, so the default applies
++static inline int ggml_cl_dense_q5_0_tile_min_cols(int raw) {
++    return raw >= 2 ? raw : GGML_CL_DENSE_Q5_0_TILE_MIN_DEFAULT;
++}
++
++static inline enum ggml_cl_dense_q5_0_columns_route ggml_cl_dense_q5_0_columns_route(
++        const struct ggml_cl_dense_q5_0_columns_args * a) {
++    if (a->t_weight != GGML_TYPE_Q5_0) {
++        return GGML_CL_DENSE_Q5_0_COLS_NONE;
++    }
++    if (a->n_k <= 0 || a->n_k % 32 != 0) {
++        return GGML_CL_DENSE_Q5_0_COLS_NONE;
++    }
++    if (a->n_rows < 1 || a->n_cols < 1) {
++        return GGML_CL_DENSE_Q5_0_COLS_NONE;
++    }
++    if (!a->contig_w || !a->contig_a) {
++        return GGML_CL_DENSE_Q5_0_COLS_NONE;
++    }
++    if (a->n_cols == 1) {
++        return a->flat_built ? GGML_CL_DENSE_Q5_0_COLS_ONE : GGML_CL_DENSE_Q5_0_COLS_NONE;
++    }
++    if (a->tile_built && a->n_cols >= ggml_cl_dense_q5_0_tile_min_cols(a->tile_min_cols)) {
++        return GGML_CL_DENSE_Q5_0_COLS_TILE;
++    }
++    return a->flat_built ? GGML_CL_DENSE_Q5_0_COLS_PER_COL : GGML_CL_DENSE_Q5_0_COLS_NONE;
++}
++
++#endif // GGML_OPENCL_DENSE_Q5_0_COLUMNS_H
+\ No newline at end of file
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index c611941..f90d6b4 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -33,6 +33,7 @@
+ #include "ggml-opencl-get-rows-route.h"   // the GET_ROWS type answer, pure (CPU-testable)
+ #include "ggml-opencl-moe-bias-glu.h"   // the MoE bias+GLU fusion's shape answer, pure (CPU-testable)
+ #include "ggml-opencl-mm-bias.h"   // the dense MUL_MAT + ADD bias epilogue's shape answer, pure (CPU-testable)
++#include "ggml-opencl-dense-q5-0-columns.h"   // the dense Q5_0 MUL_MAT's column answer, pure (CPU-testable)
+ #include "ggml-opencl-moe-route.h"   // the GPT-OSS routing tops' shape answer, pure (CPU-testable)
+ #include <cstdarg>
+ #include <cstdio>
+@@ -48646,6 +48647,18 @@ static void ggml_cl_downgrade_gemm(const ggml_backend_opencl_context * backend_c
+ // ARC-LAB 0115: 2 to 15 columns on it too, a weight pass a column where the few-column kernels read each
+ // weight once: `cols=2-4|5-15 path=matvec-per-col reason=no-few-col`. The columns a weight sees: a 3-D
+ // weight's batches are not its columns.
++// The tiled GEMM's column floor for a dense Q5_0 product. The tile reads each weight block once
++// per 64-column tile, the flat matvec once per column; one column stays the matvec's own case.
++// The floor is 32, measured: at 4 columns with the fusion off the per-column matvec is the faster
++// arm (147.0 t/s against 85.8 t/s). GGML_OPENCL_Q5_0_TILE_MIN sets the floor.
++static int ggml_cl_dense_q5_0_tile_min_cols() {
++    static const int raw = [] {
++        const char * env = getenv("GGML_OPENCL_Q5_0_TILE_MIN");
++        return env != nullptr ? atoi(env) : 0;
++    }();
++    return ggml_cl_dense_q5_0_tile_min_cols(raw);
++}
++
+ static void ggml_cl_downgrade_mv(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * src0, const ggml_tensor * src1) {
+     if (backend_ctx->gpu_family != INTEL) {
+         return;
+@@ -50106,10 +50119,15 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+                 return;
+             }
+             case GGML_TYPE_Q5_0: {
+-                if (ne11 < 32) {
+-                    break;
+-                }
+-                if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1)) {
++                const struct ggml_cl_dense_q5_0_columns_args cols = {
++                    src0t, ne00, ne01, ne11,
++                    ggml_is_contiguous(src0) ? 1 : 0,
++                    ggml_is_contiguous(src1) ? 1 : 0,
++                    backend_ctx->kernel_mul_mv_q5_0_f32_flat != nullptr ? 1 : 0,
++                    backend_ctx->kernel_mul_mm_q5_0_f32_l4_lm != nullptr ? 1 : 0,
++                    ggml_cl_dense_q5_0_tile_min_cols(),
++                };
++                if (ggml_cl_dense_q5_0_columns_route(&cols) != GGML_CL_DENSE_Q5_0_COLS_TILE) {
+                     break;
+                 }
+ 
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index ba24439..caba28d 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -426,6 +426,21 @@ if (GGML_OPENCL AND NOT GGML_BACKEND_DL)
+     set_tests_properties(test-opencl-mul-mat-id-q5_0 PROPERTIES LABELS unit)
+ endif()
+ 
++# the dense Q5_0 MUL_MAT column answer (ggml-opencl-dense-q5-0-columns.h) fed GPT-OSS 20B's
++# k=2880 / k=4096 line shapes: which arm serves a multi-column product, and a text audit that the
++# tiled GEMM's Q5_0 case asks the rule while the flat matvec keeps its own case. Device-free.
++if (GGML_OPENCL AND NOT GGML_BACKEND_DL)
++    add_executable(test-opencl-dense-q5-0-columns test-opencl-dense-q5-0-columns.cpp)
++    target_include_directories(test-opencl-dense-q5-0-columns PRIVATE
++        ${PROJECT_SOURCE_DIR}/ggml/src
++        ${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl)
++    target_link_libraries(test-opencl-dense-q5-0-columns PRIVATE ggml-base)
++    target_compile_definitions(test-opencl-dense-q5-0-columns PRIVATE
++        DENSE_Q5_0_COLUMNS_OPENCL_SRC_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp")
++    add_test(NAME test-opencl-dense-q5-0-columns COMMAND $<TARGET_FILE:test-opencl-dense-q5-0-columns>)
++    set_tests_properties(test-opencl-dense-q5-0-columns PROPERTIES LABELS unit)
++endif()
++
+ # the MoE skip rule (an id of -1 reads no expert and the slot's dst row is zero):
+ # host-thread replays of kernel_moe_zero_dst's grid, the per-pair matvec's band branch
+ # and the fused epilogue's arithmetic, plus a text audit of every id-to-expert site and
+diff --git a/tests/test-opencl-dense-q5-0-columns.cpp b/tests/test-opencl-dense-q5-0-columns.cpp
+new file mode 100644
+index 0000000..cec0482
+--- /dev/null
++++ b/tests/test-opencl-dense-q5-0-columns.cpp
+@@ -0,0 +1,343 @@
++// Device-free tests for the dense Q5_0 MUL_MAT's column answer
++// (ggml-opencl-dense-q5-0-columns.h).
++//
++// A dense Q5_0 product at K = 2880 (attn_q) and K = 4096 (attn_output) is the one line of a
++// GPT-OSS 20B decode-verify graph where the multi-column product had no device arm of its own:
++// below 32 columns the tiled GEMM broke out and the flat matvec ran the product a column at a
++// time (a weight pass a column), from 32 columns the tile ran it. The tile reads each weight once
++// per 64-column tile whatever the column count and masks a short tile, so from two columns it is
++// the arm that reads the weight once.
++//
++// T-N builds the node-real shapes (a Q5_0 weight [K, N] and an f32 activation [K, cols]) and feeds
++// them the floor the dispatcher carries today, so the cells state today's routing: one column the
++// flat matvec, the per-column matvec below the floor of 32 columns, and the tile from 32 up at
++// both depths. The refusals ride beside
++// them (a build without the tile keeps the per-column matvec, a build without either arm refuses,
++// a weight that is not Q5_0, a depth that is not a whole number of 32-value blocks, a
++// non-contiguous operand, an empty product), and the floor's own values are pinned (a raw value
++// below 2 means the default, and the default is 32). T-A reads the
++// dispatcher: the Q5_0 GEMM case asks the pure rule for the tile, the floor keeps its switch, and
++// the flat matvec keeps its own case.
++//
++// No GPU, no OpenCL runtime.
++#include "ggml-opencl-dense-q5-0-columns.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <sstream>
++#include <string>
++
++static int g_ok  = 0;
++static int g_bad = 0;
++
++#define CHECK(cond, ...) do { if (cond) { ++g_ok; } else { std::printf("FAIL: "); std::printf(__VA_ARGS__); std::printf("\n"); ++g_bad; } } while (0)
++
++//------------------------------------------------------------------------------
++// the node-real product
++//------------------------------------------------------------------------------
++
++struct product {
++    ggml_tensor * w  = nullptr;   // MUL_MAT src[0]: weight [K, N]
++    ggml_tensor * x  = nullptr;   // MUL_MAT src[1]: activation [K, cols]
++    ggml_tensor * mm = nullptr;   // MUL_MAT result [N, cols]
++};
++
++static product product_of(ggml_context * ctx, enum ggml_type wtype, int64_t N, int64_t K, int64_t cols) {
++    product p;
++    p.w  = ggml_new_tensor_2d(ctx, wtype, K, N);
++    p.x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, cols);
++    p.mm = ggml_mul_mat(ctx, p.w, p.x);
++    return p;
++}
++
++// the facts the dispatcher reads off the product; the build facts are the two kernels and the floor
++static struct ggml_cl_dense_q5_0_columns_args args_of(const product & p, int flat_built = 1,
++                                                      int tile_built = 1, int tile_min_cols = 0) {
++    struct ggml_cl_dense_q5_0_columns_args a;
++    std::memset(&a, 0, sizeof a);
++    a.t_weight      = p.w->type;
++    a.n_k           = p.w->ne[0];
++    a.n_rows        = p.mm->ne[0];
++    a.n_cols        = p.mm->ne[1];
++    a.contig_w      = ggml_is_contiguous(p.w) ? 1 : 0;
++    a.contig_a      = ggml_is_contiguous(p.x) ? 1 : 0;
++    a.flat_built    = flat_built;
++    a.tile_built    = tile_built;
++    a.tile_min_cols = tile_min_cols;
++    return a;
++}
++
++static enum ggml_cl_dense_q5_0_columns_route route_of(const product & p, int flat_built = 1,
++                                                      int tile_built = 1, int tile_min_cols = 0) {
++    const struct ggml_cl_dense_q5_0_columns_args a = args_of(p, flat_built, tile_built, tile_min_cols);
++    return ggml_cl_dense_q5_0_columns_route(&a);
++}
++
++//------------------------------------------------------------------------------
++// the dispatcher's own facts
++//------------------------------------------------------------------------------
++
++static std::string read_text(const char * path) {
++    std::ifstream f(path, std::ios::binary);
++    if (!f) {
++        std::printf("FAIL: cannot read %s\n", path);
++        ++g_bad;
++        return std::string();
++    }
++    std::ostringstream ss;
++    ss << f.rdbuf();
++    return ss.str();
++}
++
++// the body of the first `case <name>: {` after `from`, up to the next case label
++static std::string case_body(const std::string & src, size_t from, const char * name) {
++    const std::string label = std::string("case ") + name + ": {";
++    const size_t at = src.find(label, from);
++    if (at == std::string::npos) {
++        return std::string();
++    }
++    const size_t next = src.find("case GGML_TYPE_", at + label.size());
++    return src.substr(at, next == std::string::npos ? 8192 : next - at);
++}
++
++// the tiled GEMM's Q5_0 case: the column floor it refuses below, and whether it asks the rule
++// instead of carrying a literal (then the header's default floor is the build's floor)
++struct dispatch_facts {
++    std::string src;
++    int  floor     = -1;
++    int  asks_rule = 0;
++    bool known     = false;
++};
++
++static struct dispatch_facts read_dispatch_facts(void) {
++    struct dispatch_facts d;
++    d.src = read_text(DENSE_Q5_0_COLUMNS_OPENCL_SRC_PATH);
++    if (d.src.empty()) {
++        return d;
++    }
++    const size_t gemm_at = d.src.find("// GEMM using local memory");
++    if (gemm_at == std::string::npos) {
++        return d;
++    }
++    const std::string body = case_body(d.src, gemm_at, "GGML_TYPE_Q5_0");
++    if (body.empty()) {
++        return d;
++    }
++    d.known = true;
++    if (body.find("ggml_cl_dense_q5_0_columns_route") != std::string::npos) {
++        d.asks_rule = 1;
++        d.floor     = 0;   // the rule's own floor, the header's default
++        return d;
++    }
++    const size_t at = body.find("ne11 < ");
++    if (at != std::string::npos) {
++        d.floor = std::atoi(body.c_str() + at + 7);
++    }
++    return d;
++}
++
++static void t_node_real(const struct dispatch_facts & d) {
++    ggml_init_params params = { 16u * 1024u * 1024u, nullptr, /*no_alloc*/ true };
++    ggml_context * ctx = ggml_init(params);
++    if (ctx == nullptr) {
++        std::printf("FAIL: ggml_init\n");
++        ++g_bad;
++        return;
++    }
++
++    // the shape the graph carries: a Q5_0 weight [K, N], an f32 activation [K, cols]
++    {
++        const product q = product_of(ctx, GGML_TYPE_Q5_0, 4096, 2880, 1);
++        CHECK(q.w->ne[0] == 2880 && q.w->ne[1] == 4096, "attn_q's weight is [2880, 4096]");
++        CHECK(q.mm->ne[0] == 4096 && q.mm->ne[1] == 1, "a decode matvec result is [4096, 1]");
++    }
++
++    // the measured depths, one column: the flat matvec, one weight pass
++    {
++        const product q = product_of(ctx, GGML_TYPE_Q5_0, 4096, 2880, 1);
++        CHECK(route_of(q, 1, 1, d.floor) == GGML_CL_DENSE_Q5_0_COLS_ONE, "K 2880, one column: the flat matvec");
++        const product o = product_of(ctx, GGML_TYPE_Q5_0, 2880, 4096, 1);
++        CHECK(route_of(o, 1, 1, d.floor) == GGML_CL_DENSE_Q5_0_COLS_ONE, "K 4096, one column: the flat matvec");
++    }
++
++    // below the floor: 2 to 31 columns keep the per-column matvec, the measured arm there
++    {
++        const int64_t few[] = { 2, 3, 4, 5, 8, 15, 16, 17, 24, 31 };
++        for (int64_t cols : few) {
++            const product q = product_of(ctx, GGML_TYPE_Q5_0, 4096, 2880, cols);
++            const product o = product_of(ctx, GGML_TYPE_Q5_0, 2880, 4096, cols);
++            CHECK(route_of(q, 1, 1, d.floor) == GGML_CL_DENSE_Q5_0_COLS_PER_COL,
++                  "K 2880, %d columns: below the floor of 32 the flat matvec runs it", (int) cols);
++            CHECK(route_of(o, 1, 1, d.floor) == GGML_CL_DENSE_Q5_0_COLS_PER_COL,
++                  "K 4096, %d columns: below the floor of 32 the flat matvec runs it", (int) cols);
++        }
++    }
++
++    // the tile's own band, from its floor up and the prefill above it
++    {
++        const int64_t tile[] = { 32, 33, 64, 128, 256, 512 };
++        for (int64_t cols : tile) {
++            const product q = product_of(ctx, GGML_TYPE_Q5_0, 4096, 2880, cols);
++            CHECK(route_of(q, 1, 1, d.floor) == GGML_CL_DENSE_Q5_0_COLS_TILE, "%d columns: the tile keeps the product", (int) cols);
++        }
++    }
++
++    // the refusals beside them, each on the 4096-row fact set; the base product sits at the
++    // default floor's first tiled column count, and 8 columns at that floor is the measured
++    // counter-case (the per-column matvec is the faster arm there)
++    {
++        const product eight = product_of(ctx, GGML_TYPE_Q5_0, 4096, 2880, 8);
++        const struct ggml_cl_dense_q5_0_columns_args at_eight = args_of(eight);
++        CHECK(ggml_cl_dense_q5_0_columns_route(&at_eight) == GGML_CL_DENSE_Q5_0_COLS_PER_COL,
++              "8 columns as built stays the per-column matvec");
++
++        const product q = product_of(ctx, GGML_TYPE_Q5_0, 4096, 2880, 32);
++        const struct ggml_cl_dense_q5_0_columns_args good = args_of(q);
++        CHECK(ggml_cl_dense_q5_0_columns_route(&good) == GGML_CL_DENSE_Q5_0_COLS_TILE, "the product as built takes the tile");
++
++        struct ggml_cl_dense_q5_0_columns_args a = good;
++        a.tile_built = 0;
++        CHECK(ggml_cl_dense_q5_0_columns_route(&a) == GGML_CL_DENSE_Q5_0_COLS_PER_COL,
++              "a build without the tile keeps the per-column matvec");
++        a.flat_built = 0;
++        CHECK(ggml_cl_dense_q5_0_columns_route(&a) == GGML_CL_DENSE_Q5_0_COLS_NONE,
++              "a build without either arm must refuse");
++
++        a = good;
++        a.tile_built = 0;
++        a.n_cols = 1;
++        CHECK(ggml_cl_dense_q5_0_columns_route(&a) == GGML_CL_DENSE_Q5_0_COLS_ONE,
++              "one column is the flat matvec, tile or no tile");
++
++        a = good;
++        a.flat_built = 0;
++        a.n_cols = 1;
++        CHECK(ggml_cl_dense_q5_0_columns_route(&a) == GGML_CL_DENSE_Q5_0_COLS_NONE,
++              "one column without the flat matvec must refuse");
++
++        a = good;
++        a.t_weight = GGML_TYPE_Q5_1;
++        CHECK(ggml_cl_dense_q5_0_columns_route(&a) == GGML_CL_DENSE_Q5_0_COLS_NONE,
++              "a Q5_1 weight is another arm's product");
++        a.t_weight = GGML_TYPE_Q4_0;
++        CHECK(ggml_cl_dense_q5_0_columns_route(&a) == GGML_CL_DENSE_Q5_0_COLS_NONE,
++              "a Q4_0 weight is another arm's product");
++
++        a = good;
++        a.n_k = 2890;
++        CHECK(ggml_cl_dense_q5_0_columns_route(&a) == GGML_CL_DENSE_Q5_0_COLS_NONE,
++              "a depth that is not whole 32-value blocks is no Q5_0 product");
++
++        a = good;
++        a.contig_w = 0;
++        CHECK(ggml_cl_dense_q5_0_columns_route(&a) == GGML_CL_DENSE_Q5_0_COLS_NONE,
++              "a non-contiguous weight must stay refused");
++        a = good;
++        a.contig_a = 0;
++        CHECK(ggml_cl_dense_q5_0_columns_route(&a) == GGML_CL_DENSE_Q5_0_COLS_NONE,
++              "a non-contiguous activation must stay refused");
++
++        a = good;
++        a.n_cols = 0;
++        CHECK(ggml_cl_dense_q5_0_columns_route(&a) == GGML_CL_DENSE_Q5_0_COLS_NONE,
++              "a product with no columns must stay refused");
++        a = good;
++        a.n_rows = 0;
++        CHECK(ggml_cl_dense_q5_0_columns_route(&a) == GGML_CL_DENSE_Q5_0_COLS_NONE,
++              "a product with no rows must stay refused");
++    }
++
++    // the floor: a raw value below 2 means the default, and the default is 32
++    {
++        CHECK(ggml_cl_dense_q5_0_tile_min_cols(0) == 32, "no floor set means 32 columns");
++        CHECK(ggml_cl_dense_q5_0_tile_min_cols(1) == 32, "a raw value of 1 means the default floor of 32");
++        CHECK(ggml_cl_dense_q5_0_tile_min_cols(2) == 2, "a floor of 2 stays 2");
++        CHECK(ggml_cl_dense_q5_0_tile_min_cols(16) == 16, "a floor of 16 stays 16");
++        CHECK(ggml_cl_dense_q5_0_tile_min_cols(32) == 32, "a floor of 32 stays 32");
++
++        const product band = product_of(ctx, GGML_TYPE_Q5_0, 4096, 2880, 16);
++        CHECK(route_of(band, 1, 1, 32) == GGML_CL_DENSE_Q5_0_COLS_PER_COL,
++              "the default floor of 32 hands 16 columns to the per-column matvec");
++        CHECK(route_of(band, 1, 1, 16) == GGML_CL_DENSE_Q5_0_COLS_TILE,
++              "a floor of 16 hands 16 columns to the tile");
++        const product above = product_of(ctx, GGML_TYPE_Q5_0, 4096, 2880, 32);
++        CHECK(route_of(above, 1, 1, 32) == GGML_CL_DENSE_Q5_0_COLS_TILE,
++              "32 columns take the tile at any floor");
++    }
++
++    ggml_free(ctx);
++}
++
++//------------------------------------------------------------------------------
++// T-A: the dispatcher's wiring
++//------------------------------------------------------------------------------
++
++static void t_audit(const struct dispatch_facts & d) {
++    if (!d.known) {
++        std::printf("FAIL: the tiled GEMM's Q5_0 case was not found\n");
++        ++g_bad;
++        return;
++    }
++    const std::string & src = d.src;
++
++    // the header is the dispatcher's own include
++    CHECK(src.find("#include \"ggml-opencl-dense-q5-0-columns.h\"") != std::string::npos,
++          "the dispatcher includes the column rule");
++
++    // the floor: one place, one switch, the default from the header
++    const size_t floor_at = src.find("static int ggml_cl_dense_q5_0_tile_min_cols()");
++    CHECK(floor_at != std::string::npos, "the host entry ggml_cl_dense_q5_0_tile_min_cols exists");
++    if (floor_at != std::string::npos) {
++        const std::string body = src.substr(floor_at, 400);
++        CHECK(body.find("GGML_OPENCL_Q5_0_TILE_MIN") != std::string::npos,
++              "the floor keeps its environment switch");
++        CHECK(body.find("ggml_cl_dense_q5_0_tile_min_cols(") != std::string::npos,
++              "the host entry asks the header for the default");
++    }
++
++    // the tiled GEMM's Q5_0 case asks the pure rule; it no longer carries a column literal
++    const size_t gemm_at = src.find("// GEMM using local memory");
++    CHECK(gemm_at != std::string::npos, "the tiled GEMM section exists");
++    if (gemm_at != std::string::npos) {
++        const std::string body = case_body(src, gemm_at, "GGML_TYPE_Q5_0");
++        CHECK(!body.empty(), "the tiled GEMM has a Q5_0 case");
++        CHECK(body.find("ggml_cl_dense_q5_0_columns_route") != std::string::npos,
++              "the Q5_0 GEMM case asks the column rule");
++        CHECK(body.find("GGML_CL_DENSE_Q5_0_COLS_TILE") != std::string::npos,
++              "the Q5_0 GEMM case runs only for the tile's answer");
++        CHECK(body.find("ne11 < 32") == std::string::npos,
++              "the Q5_0 GEMM case carries no 32-column literal");
++        CHECK(body.find("kernel_mul_mm_q5_0_f32_l4_lm") != std::string::npos,
++              "the Q5_0 GEMM case keeps the tiled kernel");
++    }
++
++    // the flat matvec keeps its own case, one column
++    const size_t mv_at = src.find("// use custom matrix x vector kernel");
++    CHECK(mv_at != std::string::npos, "the matvec switch exists");
++    if (mv_at != std::string::npos) {
++        const std::string body = case_body(src, mv_at, "GGML_TYPE_Q5_0");
++        CHECK(!body.empty(), "the flat matvec has a Q5_0 case");
++        CHECK(body.find("kernel_mul_mv_q5_0_f32_flat") != std::string::npos,
++              "the flat matvec's Q5_0 case keeps its kernel");
++    }
++}
++
++int main(void) {
++    const struct dispatch_facts d = read_dispatch_facts();
++    if (d.known) {
++        std::printf("the dispatcher's floor: %d columns%s\n",
++                    d.floor >= 2 ? d.floor : GGML_CL_DENSE_Q5_0_TILE_MIN_DEFAULT,
++                    d.asks_rule ? " (the case asks the rule)" : " (the case carries a literal)");
++    }
++    t_node_real(d);
++    t_audit(d);
++
++    if (g_bad == 0) {
++        std::printf("OK: %d checks\n", g_ok);
++        return 0;
++    }
++    std::printf("FAILED: %d of %d checks\n", g_bad, g_ok + g_bad);
++    return 1;
++}
+\ No newline at end of file

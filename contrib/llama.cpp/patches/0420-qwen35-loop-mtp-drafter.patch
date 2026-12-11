@@ -23,10 +23,10 @@ index 1a4853db..f317501c 100644
                  const bool mtp_on_hybrid_nemotron =
                      params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && arch == LLM_ARCH_NEMOTRON_H_MOE;
 diff --git a/src/models/qwen4exp-loop.cpp b/src/models/qwen4exp-loop.cpp
-index 6bfaedb5..94de837f 100644
+index 077fee78..8cb6a912 100644
 --- a/src/models/qwen4exp-loop.cpp
 +++ b/src/models/qwen4exp-loop.cpp
-@@ -933,7 +933,7 @@ struct llm_graph_qwen4exp_loop : public llama_model_qwen4exp::graph {
+@@ -950,7 +950,7 @@ struct llm_graph_qwen4exp_loop : public llama_model_qwen4exp::graph {
      const llama_model_qwen4exp_loop & loop;
  
      llm_graph_qwen4exp_loop(const llama_model & m, const llm_graph_params & params, int)
@@ -36,7 +36,7 @@ index 6bfaedb5..94de837f 100644
      ggml_tensor * mm(int il, const char * site, ggml_tensor * x, ggml_tensor * w) const override {
          ggml_tensor * y = graph::mm(il, site, x, w);
 diff --git a/tests/test-qwen35-loop-graph.cpp b/tests/test-qwen35-loop-graph.cpp
-index 316b1260..034cef90 100644
+index e13a22b2..3c9b43ca 100644
 --- a/tests/test-qwen35-loop-graph.cpp
 +++ b/tests/test-qwen35-loop-graph.cpp
 @@ -35,6 +35,7 @@

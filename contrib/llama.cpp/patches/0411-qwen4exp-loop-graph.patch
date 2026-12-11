@@ -1,17 +1,17 @@
 0411: the looped graph runs the trunk T times
 
 diff --git a/src/models/models.h b/src/models/models.h
-index a791c077..bde2c06d 100644
+index 0a685db0..fd0c9ac3 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
-@@ -3233,6 +3233,30 @@ struct llama_model_qwen4exp : public llama_model_base {
+@@ -3269,6 +3269,30 @@ struct llama_model_qwen4exp : public llama_model_base {
          graph(const llm_graph_params & params, no_build) :
              llm_build_delta_net_base(params) {}
  
 +        // Every projection of the trunk goes through this one seam. For the stock graph it is
 +        // build_lora_mm, so T=1 emits the same nodes in the same order; the looped graph overrides
-+        // it to add the runtime LoRA of the adapter site named by `site` (the checkpoint's own
-+        // sub-path, "self_attn.q_proj" and friends), and passes nullptr where the file has no site.
++        // it to add the runtime LoRA of the adapter site named by `site` (one of site_names, the
++        // checkpoint's own sub-path), and passes nullptr where the file has no site.
 +        // Nothing else about the projection changes: same base weight, same fold scale, same node.
 +        virtual ggml_tensor * mm(int il, const char * site, ggml_tensor * x,
 +                                 ggml_tensor * w) const {
@@ -35,7 +35,7 @@ index a791c077..bde2c06d 100644
          // HC replaces every layer norm: residual is [n_embd, hc, n_tokens]
          struct hc_mix {
              ggml_tensor * cur;     // the mixed [n_embd, T] stream
-@@ -3747,8 +3771,9 @@ struct llama_model_qwen4exp_loop : public llama_model_qwen4exp {
+@@ -3783,8 +3807,9 @@ struct llama_model_qwen4exp_loop : public llama_model_qwen4exp {
      uint32_t loop_passes_max() const override      { return n_passes_max; }
      uint32_t loop_passes_reserved() const override { return n_passes; }
      uint32_t loop_passes_default() const override  { return n_passes_file; }
@@ -48,7 +48,7 @@ index a791c077..bde2c06d 100644
      // one LoRA site of a block, at the checkpoint's own leaf names (SPEC 1.3). The leaves carry the
      // rank on one side; the other side is the site's own width in the CHECKPOINT, which is not the
 diff --git a/src/models/qwen4exp-loop.cpp b/src/models/qwen4exp-loop.cpp
-index 6210a1bb..99f50028 100644
+index 770772c2..07b5199c 100644
 --- a/src/models/qwen4exp-loop.cpp
 +++ b/src/models/qwen4exp-loop.cpp
 @@ -1,5 +1,10 @@
@@ -62,7 +62,7 @@ index 6210a1bb..99f50028 100644
  #include <cstdio>
  #include <string>
  #include <vector>
-@@ -126,6 +131,10 @@ void llama_model_qwen4exp_loop::load_arch_hparams(llama_model_loader & ml) {
+@@ -112,6 +117,10 @@ void llama_model_qwen4exp_loop::load_arch_hparams(llama_model_loader & ml) {
      if (coda_lora > (uint32_t) (n_phys - (int) end)) {
          fail(format("%u coda LoRA layers do not fit between the core end %u and block %d", coda_lora, end, n_phys));
      }
@@ -73,7 +73,7 @@ index 6210a1bb..99f50028 100644
      if (max_passes < 1 || count < 1 || count > max_passes) {
          fail(format("loop.count %u is outside 1..loop.max_passes %u", count, max_passes));
      }
-@@ -313,7 +322,8 @@ void llama_model_qwen4exp_loop::load_arch_tensors(llama_model_loader & ml) {
+@@ -299,7 +308,8 @@ void llama_model_qwen4exp_loop::load_arch_tensors(llama_model_loader & ml) {
          asked.insert(key);
          const auto ne         = file_shape(key, 2);
          want_pair(key, ne, a, b);
@@ -83,7 +83,7 @@ index 6210a1bb..99f50028 100644
      };
  
      // one pass or remainder gate: max_passes - 1 rows of the width it gates
-@@ -378,6 +388,20 @@ void llama_model_qwen4exp_loop::load_arch_tensors(llama_model_loader & ml) {
+@@ -361,6 +371,20 @@ void llama_model_qwen4exp_loop::load_arch_tensors(llama_model_loader & ml) {
                  want_pair(kr, nr, GR, rank);
                  l.rem  = create_tensor(tn(LLM_TENSOR_LOOP_LORA, sr_.c_str(), il), { nr[0], nr[1], nr[2], nr[3] }, flags);
              }
@@ -104,7 +104,7 @@ index 6210a1bb..99f50028 100644
              lb.loras.push_back(std::move(l));
          }
      };
-@@ -563,17 +587,504 @@ void llama_model_qwen4exp_loop::post_arch_tensors(llama_model_loader & ml) {
+@@ -546,17 +570,538 @@ void llama_model_qwen4exp_loop::post_arch_tensors(llama_model_loader & ml) {
      }
  }
  
@@ -163,12 +163,44 @@ index 6210a1bb..99f50028 100644
 +               __func__, what, (long) w->ne[0], (long) w->ne[1], (long) in, (long) x->ne[1]);
 +}
 +
++// What a block of this kind can carry at all: its attention family and its MLP family, read off the
++// trunk with the same two switches the loader reads a block's sites with. A site this says no to is
++// not an adapter the file happens to lack - it is a name no block of that kind has.
++static bool carries_site(const llama_hparams & hparams, int il, const char * name) {
++    const auto has = [name](const auto & names) {
++        for (const char * sp : names) {
++            if (strcmp(sp, name) == 0) {
++                return true;
++            }
++        }
++        return false;
++    };
++
++    const bool full  = !hparams.is_recr(il);
++    const bool dense = hparams.is_dense_mlp(il) != 0;
++
++    return (full  ? has(llama_model_qwen4exp::site_names::self_attn)
++                  : has(llama_model_qwen4exp::site_names::linear_attn)) ||
++           (dense ? has(llama_model_qwen4exp::site_names::mlp_dense)
++                  : has(llama_model_qwen4exp::site_names::mlp_moe));
++}
++
++// The site a block's projection asks for. Two outcomes are legitimate: the file carries the site and
++// the delta is added, or the file carries fewer sites than its block type can and the projection runs
++// as the stock graph runs it. The third is not: a name no block of this kind carries means the graph
++// and the loader disagree about what a site is called, and skipping the projection quietly is how
++// five GDN adapters went missing, so this one names the site and stops.
 +static const llama_model_qwen4exp_loop::loop_lora * loop_site(
-+        const std::vector<llama_model_qwen4exp_loop::loop_lora> & sites, const char * name) {
++        const std::vector<llama_model_qwen4exp_loop::loop_lora> & sites,
++        const llama_hparams & hparams, int il, const char * name) {
 +    for (const auto & s : sites) {
 +        if (s.subpath == name) {
 +            return &s;
 +        }
++    }
++    if (!carries_site(hparams, il, name)) {
++        GGML_ABORT("%s: block %d is asked for adapter site '%s', which no block of its kind carries: "
++                   "the graph and the loader disagree about the site's name", __func__, il, name);
 +    }
 +    return nullptr;
 +}
@@ -207,6 +239,8 @@ index 6210a1bb..99f50028 100644
 +  private:
 +    using loop_lora  = llama_model_qwen4exp_loop::loop_lora;
 +    using loop_block = llama_model_qwen4exp_loop::loop_block;
++    // the checkpoint's own site names: the same declaration the loader reads a file with
++    using site_names = llama_model_qwen4exp::site_names;
 +
 +    // the adapter block whose sites are live while its projections build, and the gate rows its
 +    // per-pass terms read. nullptr between adapter-carrying blocks, which is also what keeps the
@@ -223,7 +257,7 @@ index 6210a1bb..99f50028 100644
 +    ggml_tensor * mm(int il, const char * site, ggml_tensor * x, ggml_tensor * w) const override {
 +        ggml_tensor * y = graph::mm(il, site, x, w);
 +
-+        const loop_lora * s = sites ? loop_site(*sites, site) : nullptr;
++        const loop_lora * s = sites ? loop_site(*sites, loop.hparams, il, site) : nullptr;
 +        return s ? ggml_add(ctx0, y, loop_lora_delta(ctx0, loop, pe, re, x, *s)) : y;
 +    }
 +
@@ -231,7 +265,7 @@ index 6210a1bb..99f50028 100644
 +    // for those sites are separate. The delta lands on the rows the caller's view selects, so the
 +    // fused layout costs no node and the two sites still carry their own terms.
 +    ggml_tensor * mm_add(int il, const char * site, ggml_tensor * x, ggml_tensor * y) const override {
-+        const loop_lora * s = sites ? loop_site(*sites, site) : nullptr;
++        const loop_lora * s = sites ? loop_site(*sites, loop.hparams, il, site) : nullptr;
 +        if (!s) return y;
 +
 +        ggml_tensor * d = loop_lora_delta(ctx0, loop, pe, re, x, *s);   // [out, n]
@@ -284,13 +318,13 @@ index 6210a1bb..99f50028 100644
 +                    model.layers[il].ffn_down != nullptr && "dense MLP tensors missing");
 +
 +            return ffn_par(cur, il,
-+                model.layers[il].ffn_up,   "mlp.up_proj",
-+                model.layers[il].ffn_gate, "mlp.gate_proj",
-+                model.layers[il].ffn_down, "mlp.down_proj");
++                model.layers[il].ffn_up,   site_names::mlp_up,
++                model.layers[il].ffn_gate, site_names::mlp_gate,
++                model.layers[il].ffn_down, site_names::mlp_down);
 +        }
 +
 +        ggml_tensor * probs_in = nullptr;
-+        if (const loop_lora * r = loop_site(*sites, "mlp.gate")) {
++        if (const loop_lora * r = loop_site(*sites, loop.hparams, il, site_names::moe_gate)) {
 +            probs_in = build_lora_mm(model.layers[il].ffn_gate_inp, cur);   // [n_expert, n_tokens]
 +            if (hparams.expert_router_f32) {
 +                ggml_prec_set_acc(probs_in, GGML_PREC_F32);
@@ -314,9 +348,9 @@ index 6210a1bb..99f50028 100644
 +
 +        if (model.layers[il].ffn_up_shexp != nullptr) {
 +            ggml_tensor * ffn_shexp = ffn_par(cur, il,
-+                model.layers[il].ffn_up_shexp,   "mlp.shared_expert.up_proj",
-+                model.layers[il].ffn_gate_shexp, "mlp.shared_expert.gate_proj",
-+                model.layers[il].ffn_down_shexp, "mlp.shared_expert.down_proj");
++                model.layers[il].ffn_up_shexp,   site_names::moe_up_proj,
++                model.layers[il].ffn_gate_shexp, site_names::moe_gate_proj,
++                model.layers[il].ffn_down_shexp, site_names::moe_down_proj);
 +            cb(ffn_shexp, "ffn_shexp", il);
 +
 +            // the shared-expert gate is not adapted in the artifact: one sigmoid, as the stock graph
@@ -617,7 +651,7 @@ index 6210a1bb..99f50028 100644
  
      if (params.gtype == LLM_GRAPH_TYPE_DECODER_MTP) {
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index c065aefb..21d4db51 100644
+index c065aefb..1fffa477 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -769,14 +769,18 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_qkvz(
@@ -625,19 +659,19 @@ index c065aefb..21d4db51 100644
          cb(z, "z", il);
  
 +        // one weight, two sites: the adapter's qkv and z LoRAs are added to their own row ranges
-+        qkv_mixed = mm_add(il, "self_attn.linear_attn.in_proj_qkv", input, qkv_mixed);
-+        z         = mm_add(il, "self_attn.linear_attn.in_proj_z",   input, z);
++        qkv_mixed = mm_add(il, site_names::lin_qkv, input, qkv_mixed);
++        z         = mm_add(il, site_names::lin_z,   input, z);
 +
          return { qkv_mixed, z };
      }
  
 -    ggml_tensor * qkv_mixed = build_lora_mm(model.layers[il].wqkv, input);
-+    ggml_tensor * qkv_mixed = mm(il, "self_attn.linear_attn.in_proj_qkv", input, model.layers[il].wqkv);
++    ggml_tensor * qkv_mixed = mm(il, site_names::lin_qkv, input, model.layers[il].wqkv);
      qkv_mixed = ggml_reshape_3d(ctx0, qkv_mixed, qkv_mixed->ne[0], n_seq_tokens, n_seqs);
      cb(qkv_mixed, "linear_attn_qkv_mixed", il);
  
 -    ggml_tensor * z = build_lora_mm(model.layers[il].wqkv_gate, input);
-+    ggml_tensor * z = mm(il, "self_attn.linear_attn.in_proj_z", input, model.layers[il].wqkv_gate);
++    ggml_tensor * z = mm(il, site_names::lin_z, input, model.layers[il].wqkv_gate);
      cb(z, "z", il);
  
      return { qkv_mixed, z };
@@ -646,7 +680,7 @@ index c065aefb..21d4db51 100644
  
      // Qwen3Next uses a single Q projection that outputs query + gate
 -    ggml_tensor * Qcur_full = build_lora_mm(model.layers[il].wq, cur); // [ (n_embd_head * 2) * n_head, n_tokens ]
-+    ggml_tensor * Qcur_full = mm(il, "self_attn.q_proj", cur, model.layers[il].wq); // [ (n_embd_head * 2) * n_head, n_tokens ]
++    ggml_tensor * Qcur_full = mm(il, site_names::attn_q, cur, model.layers[il].wq); // [ (n_embd_head * 2) * n_head, n_tokens ]
      cb(Qcur_full, "Qcur_full", il);
  
      ggml_tensor * Qcur = ggml_view_3d(ctx0, Qcur_full, n_embd_head, n_head, n_tokens,
@@ -655,11 +689,11 @@ index c065aefb..21d4db51 100644
      cb(Qcur, "Qcur_normed", il);
  
 -    ggml_tensor * Kcur = build_lora_mm(model.layers[il].wk, cur);
-+    ggml_tensor * Kcur = mm(il, "self_attn.k_proj", cur, model.layers[il].wk);
++    ggml_tensor * Kcur = mm(il, site_names::attn_k, cur, model.layers[il].wk);
      cb(Kcur, "Kcur", il);
  
 -    ggml_tensor * Vcur = build_lora_mm(model.layers[il].wv, cur);
-+    ggml_tensor * Vcur = mm(il, "self_attn.v_proj", cur, model.layers[il].wv);
++    ggml_tensor * Vcur = mm(il, site_names::attn_v, cur, model.layers[il].wv);
      cb(Vcur, "Vcur", il);
  
      Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
@@ -668,7 +702,7 @@ index c065aefb..21d4db51 100644
      cb(cur, "attn_gated", il);
  
 -    cur = build_lora_mm(model.layers[il].wo, cur);
-+    cur = mm(il, "self_attn.o_proj", cur, model.layers[il].wo);
++    cur = mm(il, site_names::attn_o, cur, model.layers[il].wo);
      cb(cur, "attn_output", il);
  
      return cur;
@@ -678,15 +712,15 @@ index c065aefb..21d4db51 100644
                  ba->nb[1], ba->nb[1] * n_seq_tokens, ggml_row_size(ba->type, num_v_heads));
 +
 +        // one weight, two sites: the adapter's beta and alpha LoRAs are added to their own rows
-+        beta  = mm_add(il, "self_attn.linear_attn.in_proj_b", cur, beta);
-+        alpha = mm_add(il, "self_attn.linear_attn.in_proj_a", cur, alpha);
++        beta  = mm_add(il, site_names::lin_b, cur, beta);
++        alpha = mm_add(il, site_names::lin_a, cur, alpha);
      } else {
 -        beta = build_lora_mm(model.layers[il].ssm_beta, cur);
-+        beta = mm(il, "self_attn.linear_attn.in_proj_b", cur, model.layers[il].ssm_beta);
++        beta = mm(il, site_names::lin_b, cur, model.layers[il].ssm_beta);
          beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
  
 -        alpha = build_lora_mm(model.layers[il].ssm_alpha, cur);
-+        alpha = mm(il, "self_attn.linear_attn.in_proj_a", cur, model.layers[il].ssm_alpha);
++        alpha = mm(il, site_names::lin_a, cur, model.layers[il].ssm_alpha);
          alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);
      }
      cb(beta, "beta", il);
@@ -704,96 +738,12 @@ index c065aefb..21d4db51 100644
      cb(final_output, "final_output", il);
  
 -    cur = build_lora_mm(model.layers[il].ssm_out, final_output);
-+    cur = mm(il, "self_attn.linear_attn.out_proj", final_output, model.layers[il].ssm_out);
++    cur = mm(il, site_names::lin_out, final_output, model.layers[il].ssm_out);
      cb(cur, "linear_attn_out", il);
  
      return cur;
-diff --git a/tests/test-qwen4exp-loop.cpp b/tests/test-qwen4exp-loop.cpp
-index 485a9290..d50259d3 100644
---- a/tests/test-qwen4exp-loop.cpp
-+++ b/tests/test-qwen4exp-loop.cpp
-@@ -326,16 +326,23 @@ static void test_r4_slots() {
-     CHECK(llama_get_loop_passes(c.ctx) == 1, "R4: one pass did not stick");
-     CHECK(llama_get_loop_passes(c.ctx) == 1, "R4: refused counts must not alter the pass count");
- 
--    // the looped graph is the next package: the slots are reserved, the graph still runs the trunk
--    // once per token, so a count the build cannot run is refused with that reason rather than clamped
--    // to 1 behind the caller's back. loop_passes_supported() is what the graph package widens.
-+    // the slots are reserved by the loader and the graph now runs the trunk that many times, so every
-+    // count inside the reserved space is accepted and sticks; above it the setter still refuses with
-+    // the reason rather than clamping to 1 behind the caller's back, and a refused change leaves the
-+    // count where it was.
-     for (int T = file_count; T <= max_passes; ++T) {
-         g_log.clear();
--        CHECK(!llama_set_loop_passes(c.ctx, (uint32_t) T), "R4: T=%d must be refused while the graph runs one pass", T);
--        CHECK(refused("cannot run yet"), "R4: T=%d: the refusal must say the graph is missing, said: %s",
--              T, g_log.c_str());
--        CHECK(llama_get_loop_passes(c.ctx) == 1, "R4: T=%d: a refused change must not alter the pass count", T);
-+        CHECK(llama_set_loop_passes(c.ctx, (uint32_t) T), "R4: T=%d must be accepted: the graph runs the trunk", T);
-+        CHECK(llama_get_loop_passes(c.ctx) == (uint32_t) T, "R4: T=%d: the count did not stick", T);
-     }
-+    g_log.clear();
-+    CHECK(!llama_set_loop_passes(c.ctx, (uint32_t) (max_passes + 1)),
-+          "R4: a count above the reserved space must still be refused");
-+    CHECK(refused("outside the 1..8 this model reserved"), "R4: the refusal must name the reserve, said: %s",
-+          g_log.c_str());
-+    CHECK(llama_get_loop_passes(c.ctx) == (uint32_t) max_passes,
-+          "R4: a refused change must not alter the pass count");
-+    CHECK(llama_set_loop_passes(c.ctx, 1), "R4: returning to one pass must be accepted");
-     // the MTP block sits behind the slot space and an MTP graph reads it there; the trunk graph of a
-     // single pass hides the slots, which must not move the head's row out of reach. The head itself
-     // only exists when the caller asks for it (llama_model_params.load_mtp), as for any qwen4exp.
-diff --git a/tools/qwen4-loop-fixture.py b/tools/qwen4-loop-fixture.py
-index cab7d586..5c25b69d 100644
---- a/tools/qwen4-loop-fixture.py
-+++ b/tools/qwen4-loop-fixture.py
-@@ -276,7 +276,8 @@ def write_loop(out: Path, args, dense) -> dict:
-         nonlocal n_t
-         a = pseudo(name, shape)
-         leaf = name.rsplit(".", 1)[-1]
--        gate = leaf in ("g_state_base", "g_mix_base", "gamma", "delta_kappa", "gamma_pass",
-+        gate = leaf in ("g_state_base", "g_mix_base", "g_state_pass", "g_state_rem",
-+                        "g_mix_pass", "g_mix_rem", "gamma", "delta_kappa", "gamma_pass",
-                         "gamma_rem", "dkappa_pass", "dkappa_rem", "pass_delta", "rem_delta")
-         if args.mutate == "zero-adapter" and (gate or leaf == "lora_b"):
-             # the identity probe: every gate vector exactly zero and every LoRA B exactly zero, which
-@@ -290,11 +291,11 @@ def write_loop(out: Path, args, dense) -> dict:
-             # the LoRA all do real work and a dead site cannot hide behind a zero gate elsewhere
-             a = (0.4 * a / max(float(np.abs(a).max()), 1e-6)).astype(np.float32)
-         elif args.mutate == "qproj-half-width" and name.endswith(".self_attn.q_proj.lora_b"):
--            # an adapter over half the fused projection. [q | gate] is interleaved per head
--            # (qwen4exp.cpp:260, :1024), so this is ambiguous between the q half and a truncated
--            # whole, and the graph has to refuse it rather than pick a layout. The artifact is full
--            # width, so this file exists only to test that refusal.
--            a = np.ascontiguousarray(a[:, : a.shape[1] // 2])
-+            # torch [out, rank], so the projection's own width is axis 0: cut it in half and leave
-+            # the rank intact. That makes this an orientation question and not a rank question - a
-+            # LoRA whose output width is neither the engine tensor's width nor something the file
-+            # says where to apply - and it is the width the artifact header carries.
-+            a = np.ascontiguousarray(a[: a.shape[0] // 2, :])
-         w.add_tensor(name, a, raw_dtype=gguf.GGMLQuantizationType.F32)
-         n_t += 1
- 
-@@ -337,12 +338,14 @@ def write_loop(out: Path, args, dense) -> dict:
-         G = args.max_passes - 1 - (1 if args.mutate == "bad-gates" else 0)  # the gate rows
-         R, er, mr = args.lora_rank, args.entry_rank, args.mixer_rank
- 
--        # GGUF orientation: a torch weight [out, in] is stored reversed, as [in, out], and that is
--        # what the loop leaves get here too - the same thing convert_hf_to_gguf will write for the
--        # real artifact. The loader checks these as unordered pairs, because this patch runs no
--        # loop math and does not get to pin an orientation the graph package has not chosen yet.
-+        # GGUF orientation, spelled out because it is easy to get backwards twice: T takes the TORCH
-+        # shape [out, in] and gguf-py writes a tensor's dims reversed, so the file ends up with
-+        # ne = [in, out] - what ggml_mul_mat wants as its first operand, the engine's convention,
-+        # and what convert_hf_to_gguf2.py produces for the real artifact (it hands the torch tensor
-+        # straight to add_tensor). The loader checks these as unordered pairs: it runs no loop math
-+        # and cannot pin an orientation the graph package has not chosen yet.
-         def T_gguf(name, torch_shape):
--            T(name, tuple(reversed(torch_shape)) if len(torch_shape) == 2 else torch_shape)
-+            T(name, torch_shape)
- 
-         # the workspace entry, one instance for every core pass (SPEC 1.1)
-         E = "loop.workspace_entry."
+
+
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
 index b83b2f6b..3116c7be 100644
 --- a/src/llama-graph.cpp

@@ -18,6 +18,69 @@ plugin patch series, its patch level part of the package version (`+p1` …
 was retired in 0.8.0. Citations "DESIGN §x" in the entries before 0.8.0
 point into `DESIGN.md` at the tag `openvino-history` (`docs/history.md`).
 
+## 1.9.3 — 2026-12-11
+
+GPT-OSS 20B (Q5_0) answers 6 % faster and reads its prompt 11 to 27 % faster, a looped Flash-Next applies all of its
+adapters, Inkling's attention reads one form of indexed bias, and `--llama-allow-spill` limits the spill. The series is
+309 patches (287 in 1.9.2). The units are the operator's.
+
+**Runtime dependency:** as in 1.9.2: llama.cpp `74e7f44` (ggml-org/llama.cpp, 2026-12-03) with
+`contrib/llama.cpp/patches` applied in byte order (`apply-series.sh`), compiled into arcint; the host needs the
+OpenCL ICD loader and Intel's compute runtime.
+
+**Read first — what changes with no switch set:**
+- **`--llama-allow-spill` limits the spill** (`code`). 1.9.2 compared the budget with the host's free memory only, so a
+  start 35 GiB over the card ran under a budget of 1. A start now goes ahead only when the amount it misses the card by
+  is within the budget and the host can cover the budget. **A unit whose budget is smaller than its spill started on
+  1.9.2 and is refused now**; the refusal names the value that covers the start.
+- **GPT-OSS's prompt runs on the XMX attention kernel** (0484, `measured-here`; heads of 64 with an f16 cache). It is
+  faster and its logits differ from 1.9.2's on the prompt: KL 0.022, the same top token 94.6 % (8 contexts of 2,048
+  tokens). Against the decode path's logits the difference is inside the answer-level bar, and the answers show no loss
+  (Card evidence). `GGML_OPENCL_FA_DPAS_64=0` restores 1.9.2's prompt path.
+
+**Fixed:**
+- **A looped Flash-Next (`qwen4exp_loop`) runs all of its adapters** (`code`). The graph asked for the five
+  linear-attention sites under another name than the loader gives them, and they were left out without a log line. A
+  site the graph asks for that its block cannot carry now stops the graph build. Models without loops are unchanged.
+- **f16 `SCALE` runs on the card again** (`measured-here`, Arc Pro B70: 4 of 4 op cases). 0405 had declined it because
+  of an out-of-bounds write that 0363 already fixes; 0405 is gone from the series.
+
+**Changed:**
+- **One form of indexed attention bias** (0443): the series' own form is folded into upstream's
+  `ggml_flash_attn_ext_set_bias`. Only Inkling 2 sets one.
+- **GPT-OSS on Q5_0** (0466-0487, `contrib/llama.cpp/README.md` has each patch): a decode step computes a layer's q, k
+  and v in one launch; the XMX attention kernel takes heads of 64; the routing fusion runs at one token; the dense
+  matvec loads ahead and takes two rows a work-group.
+
+**Card evidence of the release candidate** (`measured-here`, Arc Pro B70 at 230 W and -35 mV, against 1.9.2 in the same
+windows; speeds are two runs an arm, interleaved):
+- **Qwen4-35B-A3B, Qwen3.8-Flash-Next and Inkling 2 Mini compute what 1.9.2 computes**: the decode path's logits
+  (4-token graphs, 3 or 4 contexts of 2,048 tokens) match 1.9.2's, KL 0.000000 and the same top token 100 %; on
+  Qwen4-35B-A3B also at 1, 2 and 3 tokens. Eight short answers of eight right on each model; the needle found on
+  Qwen4-35B-A3B (120k prompt) and Flash-Next (80k); no new DOWNGRADE line. Decode 73.8 against 73.6, 40.4 against 40.4
+  and 63.6 against 63.6 t/s, prefill level at 4k and 32k (Inkling: 16k). A second window read Flash-Next's decode at
+  39.6 against 41.0 t/s (-3.4 %, spread 4.3 %).
+- **The CSV task on Qwen4-35B-A3B**: the first comparison failed, 1 perfect run of 10 against 7 of 10. Its five runs a
+  load shared one prompt state, so they were no independent runs. Repeated with 40 runs an arm, an unrelated request
+  before each run and the rule written before the test: 20 against 17. The operator took the repeat. Flash-Next: 8 of 10
+  against 6.
+- **GPT-OSS 20B (Q5_0)**: decode 98.7 against 92.8 t/s (+6.3 %), the same logits on the decode path (KL 0.000000). Eight
+  short answers of eight right, the needle at 22k of a 27k prompt found. Two of 1.9.2's eight DOWNGRADE lines are gone.
+  With the XMX kernel for heads of 64 the prompt runs at 2,142 against 1,933 t/s at 4k and 1,623 against 1,283 at 16k.
+  Against the decode path's logits the prompt path reads KL 0.0264 and the same top token 94.1 %, 1.9.2's 0.0228 and
+  94.5 % (8 contexts of 2,048 tokens). The CSV task reads 18 perfect runs of 32 against 16.
+- Not in these windows: the dense 27B and the looped models.
+
+**Known items:**
+- **A unit whose `--llama-allow-spill` is smaller than its spill** stops at start (Read first): give it the value the
+  refusal names.
+- **GPT-OSS's dense Q5_0 products** of 5 and more columns (`MUL_MAT q5_0` at k=2880 and k=4096: the attention
+  projections and the output) have no XMX kernel yet: from 32 columns they run on upstream's tiled kernel (the line's
+  `generic`), below on a matvec a column. Six DOWNGRADE lines, of eight in 1.9.2; one of the two that are gone named a
+  fast route (0483: it prints a `TAKEN` line now), the other is the XMX attention kernel.
+- **No card row of a looped trunk** from arcint yet; the loop switch is opt-in.
+- **1.9.0's accepted losses stay open**: the agent's prefill and Flash-Next's prefill at 32k.
+
 ## 1.9.2 — 2026-12-10
 
 GPT-OSS speaks its own chat format: the Harmony dialect is recognised from the served template, its reasoning lands in

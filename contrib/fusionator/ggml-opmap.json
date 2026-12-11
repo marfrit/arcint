@@ -2,7 +2,7 @@
  "schema": "fusionator-opmap",
  "version": "1.0",
  "producer": "ggml (arcint's llama.cpp series)",
- "note": "ggml op map for the Fusionator analyzer, reviewed 2026-11-30. Every name ggml_op_desc can print in the applied series is a key (tests/python/test_fusionator_opmap.py checks it against the applied tree's ggml.c); classes follow the Fusionator DESIGN 4.1. A pointwise op is order_free when it is a pure per-element function, GELU and its variants included. Opaque on purpose: the GLU ops (the one-input form reads two halves of a row), ROPE and ROPE_APPLY (pairs of elements), and the series' own ops. The Inkling 2 Mini op set was checked against card traces (every op named, classes right). The Flash-Next op set was read from the model's graph builder (code) and was checked only against a structure-only fixture that is Inkling's, so it proves nothing for Flash-Next: the check that counts is the first Flash-Next card trace.",
+ "note": "ggml op map for the Fusionator analyzer, reviewed 2026-11-30. Every name ggml_op_desc can print in the applied series is a key (tests/python/test_fusionator_opmap.py checks it against the applied tree's ggml.c); classes follow the Fusionator DESIGN 4.1. A pointwise op is order_free when it is a pure per-element function, GELU and its variants included. Opaque on purpose: the GLU ops (the one-input form reads two halves of a row), ROPE and ROPE_APPLY (pairs of elements), and the series' own ops. QKV_FUSE is the exception among the series' ops: it is three matvecs into one destination's row bands, the same work as the MUL_MAT nodes it replaces, so it takes their class. The Inkling 2 Mini op set was checked against card traces (every op named, classes right). The Flash-Next op set was read from the model's graph builder (code) and was checked only against a structure-only fixture that is Inkling's, so it proves nothing for Flash-Next: the check that counts is the first Flash-Next card trace.",
  "ops": {
   "NONE": {
    "class": "opaque"
@@ -480,6 +480,9 @@
   },
   "SIGMOID_BACK": {
    "class": "opaque"
+  },
+  "QKV_FUSE": {
+   "class": "contraction"
   }
  }
 }

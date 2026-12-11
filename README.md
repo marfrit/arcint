@@ -627,8 +627,9 @@ service's production flags, Flash-Next's expert cache included
   process's other device bytes, other clients on the card) plus a 422 MiB growth margin, against the xe driver's
   figure for the card (B60 24,480 MiB, B70 32,656 MiB). A start that does not fit is refused with every part named
   and the `--n-ctx` (or `--llama-expert-cache`) that would fit; `--llama-allow-spill <GiB>` allows such a
-  start only when the host can cover that spill budget (MemAvailable minus the budget keeps a 2 GiB floor for the
-  host; a spill is xe's shmem, outside the process's RSS and cgroup), with a warning that names the figures. `/props` carries the accounting (`device_memory`). Without the xe figure (an i915 host, a
+  start only when the spill it needs (what it misses the card by) is inside the budget and the host can cover
+  that budget (MemAvailable minus the budget keeps a 2 GiB floor for the host; a spill is xe's shmem, outside
+  the process's RSS and cgroup), with a warning that names the figures. `/props` carries the accounting (`device_memory`). Without the xe figure (an i915 host, a
   build without `drm/xe_drm.h`) the guard falls back to OpenCL's global memory size, which on the B60 (23,256 MiB) is
   below what a full 24 GB unit uses, and the refusal says that the fallback's figure was used.
 - **`--llama-swa-window`** (default on for Inkling 2 Mini, off for every other model; `--no-llama-swa-window`
@@ -789,7 +790,7 @@ service's production flags, Flash-Next's expert cache included
   not evict the referenced stored response — it is a lookup, so it refreshes
   that entry's LRU rank like any other read.
 
-## Known limits (1.9.2)
+## Known limits (1.9.3)
 
 - **Inkling 2 is served again in 1.9.1** (1.9.0 refused it at load; patch 0365 gives the indexed attention op one
   bias: KL against the CPU base 0.0053 nats at 2k where the 1.8.x production build reads 0.0083, on the Arc Pro B70
@@ -799,15 +800,15 @@ service's production flags, Flash-Next's expert cache included
   4,000-token budget (give the acceptance task 16,000). 1.9.1's decode loss of 8.1 % was one greedy cell: at the card's
   sampling 1.9.1 was 2.9 % behind the 1.8.x build, and a verify step takes 4.1 % less time in 1.9.2. 1.9.1's two
   decode DOWNGRADE lines (`MUL_MAT f32 k=16`, `SSM_CONV_ADD chain not-adjacent`) are gone in 1.9.2.
-- **Qwen4-35B-A3B's prompt path does not repeat itself to the bit on the B70** (`measured-here`, 1.9.1 and 1.9.2 alike):
+- **Qwen4-35B-A3B's prompt path does not repeat itself to the bit on the B70** (`measured-here`, 1.9.1 to 1.9.3 alike):
   a mean KL of about 0.003 nats between two runs of one text, with no loss of the text's likelihood.
-- **GPT-OSS 20B (Q5_0)** answers right and logs eight DOWNGRADE lines (some products on generic kernels, long-query
-  attention without its XMX kernel); the CHANGELOG's 1.9.2 section lists them. The fixes are planned for 1.9.3.
+- **GPT-OSS 20B (Q5_0)** answers right and logs six DOWNGRADE lines (the dense products of a prompt have no XMX
+  kernel yet); the CHANGELOG's 1.9.3 section names them.
 - Inkling 2 DSpark (the report in GitHub #11; not measured here): "Inkling 2 DSpark: the unsloth
   dspark-Inkling-2-Mini-Q8_0 drafter keeps its markov/joint weights in NVFP4; on OpenCL that lookup runs on the CPU
   and the drafter is slower than none. Convert the drafter with tools/inkling2_dspark_to_gguf.py (F32 markov
   weights) instead. (GitHub #11)"
-- **Accepted in 1.9.0, still open in 1.9.2** (`measured-here`, the 1.9.0 release census in the CHANGELOG): the
+- **Accepted in 1.9.0, still open in 1.9.3** (`measured-here`, the 1.9.0 release census in the CHANGELOG): the
   Qwen3.8-27B agent's prefill -2.5 % at 4k and -1.9 % at 32k against 1.8.4, for +18.1 % decode at 4k; Qwen3.8-Flash-Next's
   prefill at 32k -20.6 % against the 1.8.4 line, located in the MTP head's prompt-time work (with MTP off the release
   prefills 32k at the earlier level).
@@ -843,8 +844,7 @@ service's production flags, Flash-Next's expert cache included
   gate is the answers, the needle and the acceptance task. f32 weights at 16 and more columns still take the
   generic path: on Flash-Next the prompt-only DOWNGRADE key `f32 k=2560 cols=16+` (the MTP head's router), about
   1.1 % of a 4k prefill and 1.4 % of a 32k one (`measured-here`, extrapolated linearly from 17 columns).
-- The OpenCL backend takes SCALE in f32 only (0405); the f16 kernels' tail is fixed since 1.9.1 (0363), the
-  f32-only rule stays. 1.9.0's other open op-suite cases are closed in 1.9.1 (0356, 0364, 0366-0368).
+- 1.9.0's open op-suite cases are closed in 1.9.1 (0356, 0364, 0366-0368) and 1.9.3 (f16 SCALE).
 - `GGML_OPENCL_FA_PORT_PROBE`, `GGML_OPENCL_FA_PORT_RED`, `GGML_OPENCL_CPY_TRANSPOSE_RED` and
   `GGML_OPENCL_DEPTH_MIX_OPTS` are debug arms (the probe and the reds give wrong answers by design); none acts
   unless its feature's switch is on. Never set them on a serving unit.

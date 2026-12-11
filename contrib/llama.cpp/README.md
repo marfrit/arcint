@@ -15134,10 +15134,11 @@ tree without the op. No card row yet.
 
 The launch rounds its global size up to a whole local size, so work-items past the element count still executed the
 store: an f16 SCALE wrote 480 bytes past dst at `[10,10,10,10]` and 192 at `[100,10,10,10]` (`code`; the sentinel
-mismatch 0405 declined). Both dense f16 kernels take the element count and return at it, as the f32 kernels did; the
-row-contiguous kernels are unchanged (their grid steps over rows). `supports_op` still takes SCALE in f32 only
-(0405). `test-opencl-scale-tail` replays the kernels' text against a bounded dst with a sentinel (33 checks; it
-reports the 480 and 192 bytes with the exit removed).
+mismatch that had f16 SCALE declined until 1.9.2). Both dense f16 kernels take the element count and return at it, as
+the f32 kernels did; the row-contiguous kernels are unchanged (their grid steps over rows). `supports_op` takes SCALE
+in f32 and f16: the patch that declined f16 (0405) is dropped, its number stays unused. `test-opencl-scale-tail`
+replays the kernels' text against a bounded dst with a sentinel (33 checks; it reports the 480 and 192 bytes with the
+exit removed). `measured-here`, Arc Pro B70: `test-backend-ops` SCALE in f16, 4 of 4 cases right.
 
 ## 0364-opencl-add-f16-round-once.patch
 
@@ -15250,14 +15251,6 @@ kernels five (0072's count); the host sets argument 4 for both. The f16 kernels 
 with four arguments the rounded uniform launch would write past `dst`: there is no correct dense f16 kernel.
 **The change**: `supports_op` takes SILU in f32 only, as before the pin move; f16 SILU falls back to another backend.
 The f32 kernels (dense and the base's non-contiguous one) are unchanged. Card rows owed: SILU, UNARY_SCALE_FUSION.
-
-## 0405-opencl-scale-f32-only.patch
-
-f16 SCALE wrote past its output (`test-backend-ops`: sentinel mismatch on `SCALE(type=f16, ne=[10,10,10,10])` and
-`ne=[100,10,10,10]`). **Cause** (`code`): the base's dense `kernel_scale_f16` / `kernel_scale_f16_4` lack 0072's
-tail exit, and the launch rounds the global size up to a whole work-group (10,000 elements = 2,500 half4 -> 2,560
-work-items). **The change**: `supports_op` takes SCALE in f32 only; f32 is unchanged. Card rows owed: SCALE f16
-(now not supported) and f32.
 
 ## 0406- to 0427-: the looped Qwen models (`qwen4exp_loop`, `qwen35_loop`)
 
@@ -15451,3 +15444,134 @@ would take, keeps the separate launches. `tests/test-opencl-conv-add` covers the
 `SSM_CONV_ADD_DYN_SITE` (16 sites). Arc Pro B70, 275 W (`measured-here`): about 17,500 DOWNGRADE lines a run before,
 none with it; the fused launch 4 % less time over the perf row's 16 sites; KL identical; a verify step of the served
 Inkling 2 Mini 36.12 ms with it, 36.16 without, level.
+
+## 0443-fa-bias-set-bias-contract.patch
+
+`FLASH_ATTN_EXT`'s indexed bias had two forms in the series: upstream's (`ggml_flash_attn_ext_set_bias`, the table at
+`src[6]` and the bins at `src[7]`) and the series' own (`src[12]` / `src[13]`, an op-param flag, two table layouts told
+apart by a declaration carried beside the table, the sum rounded to f16 again on the CPU). **The change** (`code`): one
+form is left, upstream's.
+
+- Layout: the table is `[n_bins, n_head, rows]`, what `ggml_mul_mat` emits. Inkling 2 hands its table as it is; the
+  port's kernel and the plain indexed-bias kernels (GQA, split, prompt) read that layout. The dense fallback puts it
+  head-major before its `get_rows` gather, the only copy left.
+- Rounding: the mask is f16, the bias is added in f32 and not rounded again, on the CPU and in the plain kernels (the
+  port's kernel did so already).
+- Bins: a key's bin is the op's, `src[7]`. The port's kernel took it from the positions as the clamped distance, which
+  equals the op's bins for Inkling 2 but is not what the op says; it reads them now. A group of 16 keys whose bins fall
+  by one is one block read of the table, a group that is all pad bin no table read, any other group a read a key, all
+  decided on the bins read. `GGML_OPENCL_FA_PORT_RED=30` is the form before.
+- The class pass: asking each group in every row, head and layer cost the B70 4.3 % of the prompt rate at 4k and 9.3 %
+  at 28k (`measured-here`, before the pass, both arms at a 275 W cap). The bins are the same for all heads and for every layer that shares the
+  tensor, so a small kernel (`kernel_flash_attn_port_class`) asks them once and writes one int a (8-row tile, 16-key
+  group): all pad, a run and its first bin, or neither. The port's kernel reads that int, and a group that is neither it
+  asks itself, a row at a time, as it does for every group when there is no class.
+  - What a class belongs to: the bins tensor, its buffer and offset, its shape and the call's rows, keys and bins. Every
+    class is dropped at the start and at the end of a graph_compute, so the second half of a graph computed in two parts
+    asks again. Bins that are no plain input, whose bytes the graph writes between their first and their last reader, or
+    that no attention of the graph reads, are asked again at each launch.
+  - Order: the pass is enqueued on the backend's one compute queue, which is in order, before the launch that reads it.
+    No event is needed.
+  - Size: one int a tile and group, for the whole cache. At a batch of up to 1,024 rows 1 MiB at 32,768 cells and 8 MiB
+    at 262,144; a longer batch doubles it. At most 16 MiB a buffer (2,048 rows at 262,144 cells) and two buffers a
+    device; the context's memory breakdown counts the two at the larger cache's size, 2 MiB at 1,024 rows x 32,768
+    cells and 32 MiB at the most. A call that needs a larger buffer, or a device that refuses one, reads its bins a row
+    at a time as before, with a `DOWNGRADE ... port=class-declined` line. Only Inkling 2's graph has the port's sources.
+  - Short calls: under 12,288 row-groups (rows x heads x groups; 98,304 where the class is not kept) the pass costs more
+    than it saves and is left out. That count is an estimate, 20 us a pass against 0.2 ns a row-group; the second is
+    measured. A decode or verify step (up to 8 rows) does not run the port, so it has no pass.
+- The paged sources: the KV stream's ring sat at `src[6]` / `src[7]`, which `build_attn_mha` wrote first (`set_bias`
+  with no bias). It sits at `src[12]` / `src[13]` now, the builder calls `set_bias` only with a bias, and `set_bias`
+  and `set_pages` each refuse the other's op. The price: a paged op with a ring looked biased to every backend, and
+  the ones that refuse a bias (`ggml_flash_attn_ext_has_bias`) refused it by that. No backend refuses a paged op
+  through the bias slots any more. Its page list is at `src[5]`, where upstream's K/V row list is, and a backend that
+  serves row lists (Metal, CUDA) would take it for one. The KV stream, its only builder, runs on OpenCL and the CPU.
+
+`ggml_flash_attn_ext_add_indexed_bias` / `_has_indexed_bias` stay as upstream's deprecated forwarders. Inkling 2 is the
+only model that sets an indexed bias.
+
+Evidence (`code`, CPU): `test-flash-attn-indexed-bias` pins the slots, the layout, the rounding order and the port's
+gate; `test-llama-archs --fa-port-cell` checks the model's graph; both fail on the tree before the patch.
+`test-backend-ops` carries 20 cases at Inkling 2's prompt shapes whose bins are valid and not the distance: no order at
+all (`scramble=1`, the port and its twin), an offset run that takes both group reads where the positions would not put
+them (`scramble=2`), a near miss, one lane of sixteen off a run or off the pad bin (`scramble=3`), and a tile whose rows
+are runs with different offsets (`scramble=4`). Seven more (`scramble=2`, 36 rows) have keys past the last whole 16-key
+group or 32-key block (2,063, 2,064, 2,079 and, on q8_0:q4_0, 12,303 keys) and a last tile of 4 rows.
+`GGML_TEST_FA_PORT_BINS=1` (CPU) computes each case with the bins a wrong kernel would take: deriving them from the
+positions (`RED=30`) moves the answer by 0.09 to 1.6 NMSE, doing so in the group reads alone (`RED=31`) by 1.4 on the
+offset runs and by nothing on `scramble=1`, asking a group by its two ends (`RED=32`) by 0.08 to 0.09 on the near
+misses, asking a tile by its first row (`RED=36`) by 0.8 on `scramble=4`, taking a group that is not 16 whole keys as
+all pad (`RED=38`) by 0.003 to 0.005 on the five cases that have one; the bounds are 5e-4 (f16) and 1e-5 (q8_0:q4_0).
+`=red` gives the same shapes the distance for bins, and none of the first four moves them.
+`GGML_TEST_FA_PORT_CLASS=1` runs 14 cases of which bins a class is of: shared by several calls, two tensors of one
+shape, two at one address at different times, bytes the graph writes between two calls, the graph computed again with
+other bins and computed in two parts, a short call and an 8-row one. On the CPU it says what a class kept too long would
+change (1.5 to 1.6 NMSE); on a device it runs them, and checks by count which calls had a pass. That says what the cases see;
+the kernel itself runs on the card only.
+
+On the card (`measured-here`, Arc Pro B70 at 230 W; arms with and without the patch, interleaved in one window).
+Kernels, on the series to 0440: `test-backend-ops` 102 cases OK and none failing, the 23 port cases among them; red
+under `GGML_OPENCL_FA_PORT_RED=30` (23 of 23), `=31` (11), `=32` (4), `=36` (4) and `=38` (5); the 14 class cases as
+they must be, and under `=33`, `=34`, `=35` and `=37`. The whole series against 1.9.2, the port and class cases green
+again, on Inkling 2 Mini IQ4_NL: KL at 2k the same (0.005266), three answers at temperature 0 byte-identical, no
+DOWNGRADE line in either arm, the tables this patch hands over computed by 0441's kernel; the prompt rate +0.31 % at
+4k (run-to-run spread 0.45 %) and +0.49 % at 28k (0.28 %), a decode step 0.49 % less time (0.11 %). Not run on a card:
+a class larger than 16 MiB, which reads its bins a row at a time, and a third bins tensor taking a buffer over.
+
+## 0466- to 0480-: one product for a layer's q, k and v (Q5_0)
+
+A decode step computes three products from the same activation, one a projection. **The change**: `GGML_OP_QKV_FUSE`
+computes the three in one launch into one tensor, whose three row bands are q, k and v, each with its bias. The model
+(`llm_graph_context::build_qkv`) emits it only where the layer's own backend declares it.
+
+- When: one token a graph (a decode step without drafts), three Q5_0 weights on an Intel device, the first two row
+  counts multiples of 4, no adapter, clamp or precision override on the three. Any other layer keeps its three
+  products. A layer that was never a candidate by its weights' type or by the token count says nothing; a candidate
+  that the backend refuses prints a `DOWNGRADE` line.
+- Why one token: the launch reads a weight once a token. At one token it saves two launches; at a 512-token prompt it
+  passed over the tile the dense products take (`measured-here`, GPT-OSS 20B Q5_0, Arc Pro B70, the form without the
+  bound: 1,569 against 2,543 t/s). With the bound, same model and card, `llama-bench` tg128, three runs a side in turns: decode
+  119.04-119.32 against 113.25-113.53 t/s (+5.1 %), the prompt rate unchanged.
+- `GGML_OPENCL_FUSE_QKV_MUL=0` turns it off.
+
+Tests (`code`, CPU): `test-opencl-qkv-fuse-dst` (the rule, the bands, the biases, the CPU reference) and
+`test-llama-archs --qkv-arm-cell` (the model's graph). The OpenCL kernel itself has no test of its own: it runs on the
+card only.
+
+## 0481-opencl-moe-route-bytes-test.patch
+
+`test-opencl-moe-route-bytes` runs 0440's routing chain on a device with the fusion on and off and compares the ids and
+the weights byte by byte. It skips without a device. `measured-here`, Arc Pro B70: equal.
+
+## 0482-opencl-dense-q5-0-multi-column.patch
+
+The column count from which a dense Q5_0 product takes the 64x64 tile instead of a matvec a column is a switch now,
+`GGML_OPENCL_Q5_0_TILE_MIN`. The default stays 32: below it the tile is the slower form (`measured-here`, GPT-OSS 20B
+Q5_0, Arc Pro B70, a 512-token prompt in batches of 4: 85.8 t/s on the tile against 147.0). A row length that is no
+multiple of 32, and a device without the tile's kernel, take the matvec.
+
+## 0483-opencl-mul-mat-id-flat-group-name.patch
+
+`MUL_MAT_ID` printed a `DOWNGRADE` line for every type whose per-type kernels are its fast route. **The change**: Q4_0,
+Q5_0 and MXFP4 print one `TAKEN ... path=flat` line. Q8_0, which has arms of its own, still prints the `DOWNGRADE` line
+when they decline a launch. No kernel changes.
+
+## 0484-opencl-fa-dpas-head-64.patch
+
+The XMX prompt form of flash attention is built for heads of 64 as well, with an f16 cache (GPT-OSS). A build that fails
+keeps the previous form and prints a `DOWNGRADE` line; `GGML_OPENCL_FA_DPAS_64=0` turns it off. `measured-here`, Arc
+Pro B70: `test-backend-ops` FLASH_ATTN_EXT 3,715 of 3,715. GPT-OSS 20B Q5_0, the whole series against 1.9.2, served:
+the prompt 2,142 against 1,933 t/s at 4k and 1,623 against 1,283 at 16k. It is the only patch that changes GPT-OSS's
+prompt logits (with the switch off they are 1.9.2's): against the decode path's logits KL 0.0264 and the same top token
+94.1 % with it, 0.0228 and 94.5 % without.
+
+## 0485-opencl-mm-bias-yields-router.patch
+
+The fold of a bias into its product (0439) took the router's ADD, so at one token the routing fusion (0440) never ran.
+**The change**: 0439 leaves an ADD that 0440 can take.
+
+## 0486-opencl-dense-q5-0-prefetch.patch and 0487-opencl-dense-q5-0-ndst2.patch
+
+The dense Q5_0 matvec loads the next blocks while it computes (0486), and at decode shapes a work-group takes two rows
+instead of four, so that one launch fills the card (0487). The source's order of sums is unchanged. `measured-here`,
+GPT-OSS 20B Q5_0, Arc Pro B70, two builds in turns, three runs each: 118.9-119.2 against 117.1-117.5 t/s (+1.4 %).

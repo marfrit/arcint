@@ -1,7 +1,7 @@
 0412: red tests for LoopCD-Hidden and its numerical rails
 
 diff --git a/include/llama.h b/include/llama.h
-index 6d880b4b..73baa854 100644
+index 6d880b4b..10c06cfa 100644
 --- a/include/llama.h
 +++ b/include/llama.h
 @@ -1246,6 +1246,19 @@ extern "C" {
@@ -86,7 +86,7 @@ index 0f3fcec7..fff8a658 100644
      return ctx->get_loop_passes();
  }
 diff --git a/src/llama-context.h b/src/llama-context.h
-index a3a5779c..34f202a3 100644
+index a3a5779c..9a3b864b 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
 @@ -174,6 +174,9 @@ struct llama_context {
@@ -100,7 +100,7 @@ index a3a5779c..34f202a3 100644
  
      void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
 diff --git a/src/llama-cparams.h b/src/llama-cparams.h
-index fe2ad3f4..f030d3fb 100644
+index fe2ad3f4..16c68699 100644
 --- a/src/llama-cparams.h
 +++ b/src/llama-cparams.h
 @@ -26,6 +26,10 @@ struct llama_cparams {
@@ -180,7 +180,7 @@ index 00000000..98502203
 +
 +#endif // LLAMA_LOOP_CD_H
 diff --git a/src/models/qwen4exp-loop.cpp b/src/models/qwen4exp-loop.cpp
-index 99f50028..e6fccbee 100644
+index 07b5199c..5d72b11c 100644
 --- a/src/models/qwen4exp-loop.cpp
 +++ b/src/models/qwen4exp-loop.cpp
 @@ -1,5 +1,6 @@
@@ -190,7 +190,7 @@ index 99f50028..e6fccbee 100644
  #include "llama-impl.h"
  #include "llama-graph.h"
  #include "llama-memory-hybrid-idx.h"
-@@ -587,6 +588,27 @@ void llama_model_qwen4exp_loop::post_arch_tensors(llama_model_loader & ml) {
+@@ -570,6 +571,27 @@ void llama_model_qwen4exp_loop::post_arch_tensors(llama_model_loader & ml) {
      }
  }
  
@@ -219,7 +219,7 @@ index 99f50028..e6fccbee 100644
  // The looped trunk (SPEC 2.1 to 2.4, DECISIONS "runtime LoRA", "mixer_source core_exit").
  //
 diff --git a/tests/test-qwen4exp-loop.cpp b/tests/test-qwen4exp-loop.cpp
-index d50259d3..be62651c 100644
+index 3b96df45..b802e8e7 100644
 --- a/tests/test-qwen4exp-loop.cpp
 +++ b/tests/test-qwen4exp-loop.cpp
 @@ -18,9 +18,17 @@
@@ -240,10 +240,10 @@ index d50259d3..be62651c 100644
  
  #include <cmath>
  #include <cstdio>
-@@ -92,6 +100,16 @@ static bool make_fixtures() {
-         { "zeroadapter", "zero-adapter",  "" },
-         { "fulladapter", "full-adapter",  "" },
-         { "qprojhalf",   "qproj-half-width", "" },
+@@ -97,6 +105,16 @@ static bool make_fixtures() {
+         // carry does not.
+         { "gdnloraoff",   "linear-attn-lora-dead", "" },
+         { "saloraoff",    "self-attn-lora-dead",   "" },
 +        // LoopCD: one adapter, one weight set, only the LoopCD keys differing (SPEC §8 C1-C3)
 +        { "cd_off",        "full-adapter", "--cd-omega 0.0  --cd-ref first" },
 +        { "cd_offprev",    "full-adapter", "--cd-omega 0.0  --cd-ref prev" },
@@ -257,7 +257,7 @@ index d50259d3..be62651c 100644
      };
      for (const auto & v : vars) {
          const std::string out = model_path(v.tag);
-@@ -757,6 +775,631 @@ static void test_r9_fused_orientation() {
+@@ -762,6 +780,631 @@ static void test_r9_fused_orientation() {
            "R9: T=2 refused on the file whose q_proj adapter covers the fused attn_q");
  }
  
@@ -886,12 +886,12 @@ index d50259d3..be62651c 100644
 +    ggml_free(ctx);
 +}
 +
- int main(void) {
-     ggml_time_init();
-     llama_log_set(test_log, nullptr);
-@@ -775,6 +1418,12 @@ int main(void) {
-     test_r8_mtp_head();
+ static void test_r14_adapter_sites_reach_the_forward() {
+     printf("R14: every projection family the file carries reaches the forward\n");
+ 
+@@ -841,6 +1484,12 @@ int main(void) {
      test_r9_fused_orientation();
+     test_r14_adapter_sites_reach_the_forward();
  
 +    test_c1_cd_inertness();
 +    test_c2_guard_rails();
@@ -903,7 +903,7 @@ index d50259d3..be62651c 100644
          printf("FAILED: %d checks\n", n_failed);
          return 1;
 diff --git a/tools/qwen4-loop-fixture.py b/tools/qwen4-loop-fixture.py
-index 5c25b69d..85e1578a 100644
+index 139f0ee9..9a610526 100644
 --- a/tools/qwen4-loop-fixture.py
 +++ b/tools/qwen4-loop-fixture.py
 @@ -257,6 +257,12 @@ def write_loop(out: Path, args, dense) -> dict:
@@ -933,7 +933,7 @@ index 5c25b69d..85e1578a 100644
  
      n_t = 0
  
-@@ -421,6 +434,17 @@ def main() -> int:
+@@ -430,6 +443,17 @@ def main() -> int:
      ap.add_argument("--hc-count", type=int, default=4, help="loop.hc_count, must equal the arch's hc count")
      ap.add_argument("--cd-omega", type=float, default=0.0)
      ap.add_argument("--cd-ref", default="first")

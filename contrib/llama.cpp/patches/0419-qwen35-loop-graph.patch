@@ -1,10 +1,10 @@
 0419: 0419
 
 diff --git a/src/models/models.h b/src/models/models.h
-index 81ac9cf9..62bf4669 100644
+index 8bd5abb3..733c540e 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
-@@ -3409,10 +3409,10 @@ struct llama_model_qwen35_loop : public llama_model_qwen35 {
+@@ -3445,10 +3445,10 @@ struct llama_model_qwen35_loop : public llama_model_qwen35 {
      uint32_t loop_passes_max() const override      { return n_passes_max; }
      uint32_t loop_passes_reserved() const override { return n_passes; }
      uint32_t loop_passes_default() const override  { return n_passes_file; }
@@ -20,7 +20,7 @@ index 81ac9cf9..62bf4669 100644
      // one LoRA site at the spec's leaf names: a is [d_in, lora_rank], b is [lora_rank, d_out], the
      // two gates exist only where the checkpoint has per-pass deltas (the core, never the coda).
 diff --git a/src/models/qwen35-loop.cpp b/src/models/qwen35-loop.cpp
-index a8c31f3c..34c34dda 100644
+index a4b1519d..992ffba6 100644
 --- a/src/models/qwen35-loop.cpp
 +++ b/src/models/qwen35-loop.cpp
 @@ -477,13 +477,18 @@ void llama_model_qwen35_loop::load_arch_tensors(llama_model_loader & ml) {
@@ -390,7 +390,7 @@ index a8c31f3c..34c34dda 100644
  
      // One pass is the file's trunk and nothing else: the graph gets the layer list of the unlooped
 diff --git a/tests/test-qwen35-loop-graph.cpp b/tests/test-qwen35-loop-graph.cpp
-index d3a0d27a..316b1260 100644
+index 7e83b1f5..e13a22b2 100644
 --- a/tests/test-qwen35-loop-graph.cpp
 +++ b/tests/test-qwen35-loop-graph.cpp
 @@ -42,6 +42,7 @@
@@ -594,7 +594,7 @@ index d3a0d27a..316b1260 100644
  }
  
 diff --git a/tests/test-qwen35-loop.cpp b/tests/test-qwen35-loop.cpp
-index 07ca772c..0a354f8b 100644
+index bc4cb629..05128f82 100644
 --- a/tests/test-qwen35-loop.cpp
 +++ b/tests/test-qwen35-loop.cpp
 @@ -415,15 +415,15 @@ static void test_pass_api(void) {

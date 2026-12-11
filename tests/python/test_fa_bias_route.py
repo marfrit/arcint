@@ -53,7 +53,7 @@ class FaBiasRoute(unittest.TestCase):
         self.cl = (self.root / KERNEL).read_text()
 
     def _dispatch_block(self):
-        block = _between(self.cpp, "const bool fa_bias = ggml_flash_attn_ext_has_indexed_bias(dst);",
+        block = _between(self.cpp, "const bool fa_bias = ggml_flash_attn_ext_has_bias(dst);",
                          "use_fd_mq = false;")
         self.assertIsNotNone(block, "the dispatcher's indexed-bias block (0143) is absent")
         return block

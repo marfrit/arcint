@@ -676,7 +676,7 @@ index 000000000..e13d21f4f
 +        std::snprintf(what, sizeof what,
 +                      "T4-P P1: GGML_OP_DYN_CONV %d, GGML_OP_COUNT %d: expected no new op (DYN_CONV still the last of the "
 +                      "series' ops, upstream's SLEEP and SIGMOID_BACK after it)", (int) GGML_OP_DYN_CONV, (int) GGML_OP_COUNT);
-+        // 74e7f44: upstream's GGML_OP_SLEEP and GGML_OP_SIGMOID_BACK stay the enum's last two ops
++        // 74e7f44: upstream's GGML_OP_SLEEP and GGML_OP_SIGMOID_BACK keep their ids; 0467 appends QKV_FUSE after them
 +        CHECK(GGML_OP_SLEEP == GGML_OP_DYN_CONV + 1 && GGML_OP_COUNT == GGML_OP_SLEEP + 2 && GGML_OP_COUNT == 107, what);
 +    }
 +    ggml_context * ctx = new_ctx();

@@ -1,3 +1,16 @@
+arcint (1.9.3-1) trixie; urgency=medium
+
+  * CHANGE: --llama-allow-spill limits the spill: a start that misses the
+    card by more than the budget is refused (1.9.2 compared the budget
+    with the host's free memory only).
+  * FIX: a looped Flash-Next runs all of its adapters; five sites were
+    left out without a message.
+  * FIX (OpenCL): f16 SCALE runs on the card again (0405 dropped).
+  * NEW (OpenCL): GPT-OSS's Q5_0 file on card kernels (0466-0487).
+  * CHANGE: one form of indexed attention bias, upstream's (0443).
+
+ -- Markus Fritsche <mfritsche@reauktion.de>  Fri, 11 Dec 2026 09:00:00 +0100
+
 arcint (1.9.2-1) trixie; urgency=medium
 
   * NEW: GPT-OSS's Harmony chat format: the analysis channel goes to

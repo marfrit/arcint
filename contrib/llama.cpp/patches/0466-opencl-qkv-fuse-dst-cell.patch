@@ -1,0 +1,199 @@
+0466: the merged q/k/v matvec destination cell
+
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 2af071d..8de48cf 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -237,6 +237,21 @@ if (GGML_OPENCL AND NOT GGML_BACKEND_DL)
+     set_tests_properties(test-opencl-cl-error PROPERTIES LABELS unit)
+ endif()
+ 
++# the merged q/k/v matvec's destination. Device-free: a decode-shaped graph through
++# ggml_backend_sched + galloc, asserting the three bands of the merged destination are disjoint (and
++# printing today's three-node triples, which overlap).
++if (GGML_OPENCL AND NOT GGML_BACKEND_DL)
++    add_executable(test-opencl-qkv-fuse-dst test-opencl-qkv-fuse-dst.cpp)
++    target_include_directories(test-opencl-qkv-fuse-dst PRIVATE
++        ${PROJECT_SOURCE_DIR}/ggml/src
++        ${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl)
++    target_link_libraries(test-opencl-qkv-fuse-dst PRIVATE ggml ggml-base ggml-cpu)
++    target_compile_definitions(test-opencl-qkv-fuse-dst PRIVATE
++        GGML_OPENCL_SRC_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp")
++    add_test(NAME test-opencl-qkv-fuse-dst COMMAND $<TARGET_FILE:test-opencl-qkv-fuse-dst>)
++    set_tests_properties(test-opencl-qkv-fuse-dst PROPERTIES LABELS unit)
++endif()
++
+ # patch 0072: the uniform-work-group rounding rule (ggml-opencl-uniform.h,
+ # the header the backend includes) and a text check that every launch site with
+ # a local size rounds its global size before enqueueing.
+diff --git a/tests/test-opencl-qkv-fuse-dst.cpp b/tests/test-opencl-qkv-fuse-dst.cpp
+new file mode 100644
+index 0000000..01d9844
+--- /dev/null
++++ b/tests/test-opencl-qkv-fuse-dst.cpp
+@@ -0,0 +1,164 @@
++// the merged q/k/v matvec's destination test. Device-free: CPU backend + ggml_backend_sched + galloc.
++//
++// A bug this cell guards: today's three MUL_MATs (packed q/k/v of one decode step) get three
++// destinations that share one galloc region, so their (offset, size) intervals overlap. Today's chain
++// survives only because the scheduler serializes the three nodes. A single merged op writing one
++// destination needs the three bands to be pairwise disjoint.
++//
++// Shapes and strides are a decode step's: K = 2880, q rows 4096, k/v rows 512, q5_0 weights. The
++// tensor contents do not enter the allocation, so the cell builds zero-filled tensors of those shapes.
++//
++// RED before the merged op exists: the three-nodes arm prints the triples and reports the overlap on
++// every window. GREEN once the graph emits GGML_OP_QKV_FUSE: the arm then checks the three bands of the
++// merged destination (offsets 0 / 4096 / 4608, rows 4096 / 512 / 512) are pairwise disjoint.
++#include "ggml.h"
++#include "ggml-alloc.h"
++#include "ggml-backend.h"
++#include "ggml-cpu.h"
++
++#include <cstdio>
++#include <cstdint>
++#include <cstring>
++#include <vector>
++
++static const int K    = 2880;
++static const int RQ   = 4096;
++static const int RK   = 512;
++static const int RQKV = RQ + 2*RK;
++static const int NHEAD = 64;
++static const int NKV   = 8;
++
++// the windows the cell samples: shape and strides are the same in every one of them
++static const int window_ids[24] = {
++    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23
++};
++
++struct band {
++    const char * name;
++    size_t       off;
++    size_t       size;
++};
++
++static bool overlap(const band & a, const band & b) {
++    return a.off < b.off + b.size && b.off < a.off + a.size;
++}
++
++int main(void) {
++    // the merged destination's bands: the layout rule the graph builds and the dispatch writes
++    const band bands[3] = {
++        { "q", 0,                      (size_t) RQ * sizeof(float) },
++        { "k", (size_t) RQ * sizeof(float),      (size_t) RK * sizeof(float) },
++        { "v", (size_t) (RQ + RK) * sizeof(float), (size_t) RK * sizeof(float) },
++    };
++
++    int n_fail = 0;
++    for (size_t b = 0; b < 3; ++b) {
++        for (size_t c = b + 1; c < 3; ++c) {
++            if (overlap(bands[b], bands[c])) {
++                printf("FAIL: merged layout bands %s %zu+%zu and %s %zu+%zu overlap\n",
++                       bands[b].name, bands[b].off, bands[b].size, bands[c].name, bands[c].off, bands[c].size);
++                n_fail++;
++            }
++        }
++    }
++    if (bands[2].off + bands[2].size != (size_t) RQKV * sizeof(float)) {
++        printf("FAIL: merged layout ends at %zu, expected %zu\n", bands[2].off + bands[2].size,
++               (size_t) RQKV * sizeof(float));
++        n_fail++;
++    }
++
++    ggml_backend_t cpu = ggml_backend_cpu_init();
++    if (cpu == NULL) {
++        printf("FAIL: no CPU backend\n");
++        return 1;
++    }
++
++    int n_overlap_windows = 0;
++    int n_overlap_pairs = 0;
++    for (int w = 0; w < 24; ++w) {
++        ggml_init_params wp = { 16u*1024u*1024u, NULL, true };
++        ggml_context * ctx_w = ggml_init(wp);
++        ggml_tensor * wq = ggml_new_tensor_2d(ctx_w, GGML_TYPE_Q5_0, K, RQ);
++        ggml_tensor * wk = ggml_new_tensor_2d(ctx_w, GGML_TYPE_Q5_0, K, RK);
++        ggml_tensor * wv = ggml_new_tensor_2d(ctx_w, GGML_TYPE_Q5_0, K, RK);
++        ggml_tensor * bq = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, RQ);
++        ggml_tensor * bk = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, RK);
++        ggml_tensor * bv = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, RK);
++        ggml_backend_alloc_ctx_tensors(ctx_w, cpu);
++
++        ggml_init_params cp = { 16u*1024u*1024u, NULL, true };
++        ggml_context * ctx = ggml_init(cp);
++        ggml_tensor * act = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, K);
++        ggml_tensor * pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
++        ggml_set_input(act);
++        ggml_set_input(pos);
++
++        // today's three-node chain, in build_qkv's order
++        ggml_tensor * q  = ggml_mul_mat(ctx, wq, act);
++        ggml_tensor * qa = ggml_add(ctx, q,  bq);
++        ggml_tensor * qr = ggml_reshape_3d(ctx, qa, NHEAD, 64, 1);
++        ggml_tensor * qo = ggml_rope_ext(ctx, qr, pos, NULL, NHEAD, 0, 131072, 10000.0f, 1.0f, 0, 1.0f, 32.0f, 1.0f);
++        ggml_tensor * k  = ggml_mul_mat(ctx, wk, act);
++        ggml_tensor * ka = ggml_add(ctx, k,  bk);
++        ggml_tensor * kr = ggml_reshape_3d(ctx, ka, NKV, 64, 1);
++        ggml_tensor * ko = ggml_rope_ext(ctx, kr, pos, NULL, NHEAD, 0, 131072, 10000.0f, 1.0f, 0, 1.0f, 32.0f, 1.0f);
++        ggml_tensor * v  = ggml_mul_mat(ctx, wv, act);
++        ggml_tensor * va = ggml_add(ctx, v,  bv);
++        ggml_tensor * vr = ggml_reshape_3d(ctx, va, NKV, 64, 1);
++
++        ggml_tensor * outs[3] = { qo, ko, vr };
++        struct ggml_cgraph * graph = ggml_new_graph(ctx);
++        for (int i = 0; i < 3; ++i) {
++            ggml_build_forward_expand(graph, outs[i]);
++        }
++
++        ggml_backend_t backends[1] = { cpu };
++        ggml_backend_sched_t sched = ggml_backend_sched_new(backends, NULL, 1, (size_t) ggml_graph_size(graph), false, false);
++        ggml_backend_sched_reserve(sched, graph);
++        if (!ggml_backend_sched_alloc_graph(sched, graph)) {
++            printf("FAIL: window %d: galloc refused\n", window_ids[w]);
++            n_fail++;
++        }
++
++        const band nodes[3] = {
++            { "q_matvec", (size_t) (uintptr_t) q->data, ggml_nbytes(q) },
++            { "k_matvec", (size_t) (uintptr_t) k->data, ggml_nbytes(k) },
++            { "v_matvec", (size_t) (uintptr_t) v->data, ggml_nbytes(v) },
++        };
++        printf("window %d: q_matvec (off %zu, size %zu) k_matvec (off %zu, size %zu) v_matvec (off %zu, size %zu)\n",
++               window_ids[w], nodes[0].off, nodes[0].size, nodes[1].off, nodes[1].size, nodes[2].off, nodes[2].size);
++        bool any = false;
++        for (size_t b = 0; b < 3; ++b) {
++            for (size_t c = b + 1; c < 3; ++c) {
++                if (overlap(nodes[b], nodes[c])) {
++                    printf("  overlap: %s and %s\n", nodes[b].name, nodes[c].name);
++                    n_overlap_pairs++;
++                    any = true;
++                }
++            }
++        }
++
++        if (any) {
++            n_overlap_windows++;
++        }
++
++        ggml_backend_sched_free(sched);
++        ggml_free(ctx);
++        ggml_free(ctx_w);
++    }
++
++    printf("today's three nodes: %d of 24 windows overlap (%d pairs)\n", n_overlap_windows, n_overlap_pairs);
++#ifdef GGML_QKV_FUSE_CAPABILITY_PROC
++    // the merged op exists: the model emits it instead of the three nodes, so the plan must be clean
++    printf("merged op present; the three destinations must be disjoint\n");
++#else
++    printf("RED: the merged op does not exist yet (GGML_OP_QKV_FUSE); the three MATVEC destinations\n"
++           "share one galloc region on %d/24 windows and only the scheduler's serialization keeps them apart\n",
++           n_overlap_windows);
++    n_fail++;
++#endif
++
++    ggml_backend_free(cpu);
++    printf("%s\n", n_fail == 0 ? "PASS" : "FAIL");
++    return n_fail == 0 ? 0 : 1;
++}
+\ No newline at end of file

@@ -803,10 +803,10 @@ index 000000000..5bf935d1f
 +                      "T3-P P1: GGML_OP_DYN_CONV %d, GGML_OP_LOOP_CONTROL %d, GGML_OP_COUNT %d: expected the op "
 +                      "appended after LOOP_CONTROL, only upstream's SLEEP and SIGMOID_BACK after it",
 +                      (int) GGML_OP_DYN_CONV, (int) GGML_OP_LOOP_CONTROL, (int) GGML_OP_COUNT);
-+        // 74e7f44: upstream's GGML_OP_SLEEP and GGML_OP_SIGMOID_BACK stay the last two ops (the series appends before
-+        // them), so the op is the last of the series' ops, not of the enum
++        // 74e7f44: upstream's GGML_OP_SLEEP and GGML_OP_SIGMOID_BACK keep their ids; 0467 appends QKV_FUSE after
++        // them, so this op is not the enum's last
 +        CHECK(GGML_OP_DYN_CONV == GGML_OP_LOOP_CONTROL + 1 && GGML_OP_SLEEP == GGML_OP_DYN_CONV + 1 &&
-+              GGML_OP_SIGMOID_BACK == GGML_OP_SLEEP + 1 && GGML_OP_COUNT == GGML_OP_SIGMOID_BACK + 1, what);
++              GGML_OP_QKV_FUSE == GGML_OP_SIGMOID_BACK + 1 && GGML_OP_COUNT == 109, what);
 +    }
 +    {
 +        const char * n = ggml_op_name(GGML_OP_DYN_CONV);
