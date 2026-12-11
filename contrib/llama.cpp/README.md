@@ -15530,7 +15530,7 @@ computes the three in one launch into one tensor, whose three row bands are q, k
   that the backend refuses prints a `DOWNGRADE` line.
 - Why one token: the launch reads a weight once a token. At one token it saves two launches; at a 512-token prompt it
   passed over the tile the dense products take (`measured-here`, GPT-OSS 20B Q5_0, Arc Pro B70, the form without the
-  bound: 1,569 against 2,543 t/s). With the bound, same model and card, three runs a side in turns: decode
+  bound: 1,569 against 2,543 t/s). With the bound, same model and card, `llama-bench` tg128, three runs a side in turns: decode
   119.04-119.32 against 113.25-113.53 t/s (+5.1 %), the prompt rate unchanged.
 - `GGML_OPENCL_FUSE_QKV_MUL=0` turns it off.
 
@@ -15560,8 +15560,10 @@ when they decline a launch. No kernel changes.
 
 The XMX prompt form of flash attention is built for heads of 64 as well, with an f16 cache (GPT-OSS). A build that fails
 keeps the previous form and prints a `DOWNGRADE` line; `GGML_OPENCL_FA_DPAS_64=0` turns it off. `measured-here`, Arc
-Pro B70: `test-backend-ops` FLASH_ATTN_EXT 3,715 of 3,715; GPT-OSS 20B Q5_0, pp512 1,424.8 against 1,369.4 t/s (one run
-each).
+Pro B70: `test-backend-ops` FLASH_ATTN_EXT 3,715 of 3,715. GPT-OSS 20B Q5_0, the whole series against 1.9.2, served:
+the prompt 2,142 against 1,933 t/s at 4k and 1,623 against 1,283 at 16k. It is the only patch that changes GPT-OSS's
+prompt logits (with the switch off they are 1.9.2's): against the decode path's logits KL 0.0264 and the same top token
+94.1 % with it, 0.0228 and 94.5 % without.
 
 ## 0485-opencl-mm-bias-yields-router.patch
 

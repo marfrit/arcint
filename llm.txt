@@ -28,6 +28,9 @@
 - Flash-Next's production quant is ISTA-DASLab's GSQ-RCO IQ3_S since
   2026-10-20 (operator): 33.3 t/s decode on six answers, KL 0.127 against
   Q8_0 (IQ3_XXS 38.0 t/s, 0.217, the rollback).
+- Version 1.9.3 (2026-12-11): CHANGE --llama-allow-spill limits the spill (a unit whose budget is smaller than its
+  spill is refused at start). FIX a looped Flash-Next (qwen4exp_loop) runs all of its adapters; f16 SCALE on the card
+  again (0405 dropped). FASTER GPT-OSS 20B Q5_0: decode +6.3 % on the B70 (0466-0487), its prompt +11 to +27 %.
 - Version 1.9.2 (2026-12-10): NEW GPT-OSS's Harmony dialect (reasoning split, tool-call parse, replay with the
   template's thinking field). NEW the looped Qwen models load (0406-0427; --llama-qwen35-loop-passes, opt-in,
   default one pass; --loop-passes on llama-perplexity / llama-bench, 0428). NEW reasoning_effort outside a template's
