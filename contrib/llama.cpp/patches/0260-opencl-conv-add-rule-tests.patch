@@ -73,12 +73,12 @@ index 000000000..ab042f73a
 +// the FA lines' port flag 0) by a tree older than GGML_OP_DEPTH_MIX. The production units run
 +// GGML_OPENCL_DEPTH_MIX=1, GGML_OPENCL_LOOP_CONTROL=f32, GGML_OPENCL_FA_PORT=1,
 +// GGML_OPENCL_FA_PORT_SPLIT=1, GGML_OPENCL_Q8_2D=2, KV q8_0:q4_0, ubatch 1024; no export at that full flag
-+// set and ub 1024 exists, it is owed by the coordinator. The conv tail's nodes and shapes do not depend on
++// set and ub 1024 exists, one is still owed. The conv tail's nodes and shapes do not depend on
 +// those switches: convolve reads none of them, and its four call sites pass a MUL_MAT's or the MoE's
 +// output either way. The knob-on exports of another branch hold the same four SSM_CONV shapes, taps 4,
 +// one stream.
 +//
-+// An export line carries no edges: which ADD follows which conv is the coordinator's pairing by shape,
++// An export line carries no edges: which ADD follows which conv is this table's pairing by shape,
 +// and every check below names that pairing in its label. An ADD's and a conv's result is a fresh
 +// contiguous tensor, so its nb is computed from its ne (nb0 = 4, nb[i] = nb[i-1] * ne[i-1]); the export
 +// does not carry the result's nb. Every check calls ggml_cl_conv_add_shape_refuse and never computes
@@ -88,7 +88,7 @@ index 000000000..ab042f73a
 +//
 +// T-G: the match rule on product-built graphs. No export shows node order, the RESHAPE or more than one
 +// stream, so these graphs are derived from src/models/inkling2.cpp:303-335 and not from an export; the
-+// export at the units' flags is owed by the coordinator. The calls are the product's: cur [C, T*S], the
++// export at the units' flags is still owed. The calls are the product's: cur [C, T*S], the
 +// past view [n_conv-1, C, S], w [n_conv, C], the concat of past and the transposed 3-D reshape of cur,
 +// the ssm_conv, its 2-D reshape, the add of cur and the reshape, and the scale 1/sqrt(n_conv + 1) behind
 +// it. The mutation the implementer runs: dropping the n-seqs step fails exactly the six S = 2 graphs,
@@ -312,7 +312,7 @@ index 000000000..ab042f73a
 +}
 +
 +// the eleven shape calls of T-R: which conv line, which ADD line, the ADD's source that stands as the
-+// residual (the coordinator's pairing by shape), and the refusal expected (null = accepted)
++// residual (this table's pairing by shape), and the refusal expected (null = accepted)
 +struct conv_add_row {
 +    int conv_line;
 +    int add_line;

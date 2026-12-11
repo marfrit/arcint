@@ -340,8 +340,8 @@ index 000000000..a6e042202
 +// (tests/python/test_ftrace_writer_run.py) hold the expected trace and read the file.
 +//
 +// Red by design at 0276: ggml-ftrace.cpp is a stub, so 72 of the 133 checks fail and every --sequence
-+// return is 0. The implementation (0277-0279) turns them green; changing a check here is a question to the
-+// coordinator, not a fix.
++// return is 0. The implementation (0277-0279) turns them green; changing a check here is a question, not
++// a fix.
 +//
 +// The summary line is "ggml ftrace rules: 133 checks, 72 failed" at the stub.
 +// No getenv and no setenv in this file: the env belongs to the caller of --sequence. No device.
