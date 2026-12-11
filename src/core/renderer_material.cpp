@@ -55,6 +55,13 @@ CallMaterial build_call_material(ChatDialect dialect, const ToolCallTags& tags,
         nlohmann::json message   = ids(markers::kHarmonyMessage);
         nlohmann::json constrain = ids(markers::kHarmonyConstrain);
         nlohmann::json end       = ids(markers::kHarmonyEnd);
+        // The artifact's call block ends on the call marker rather than on the
+        // block closer: its vocabulary carries the marker as a control token of
+        // its own and the block closer never appears between the arguments and
+        // it. A renderer reads the frame's end ids to know where a block stops,
+        // and the engine's token stream announces that token as the block's
+        // last one, so it belongs in the same set.
+        for (int id : ids_of(markers::kHarmonyCall)) end.push_back(id);
         // A frame is worth saying only where the vocabulary spells the markers
         // as tokens. A template identified as Harmony whose vocabulary answers
         // none of them spells the framing as text: there is no block to frame,

@@ -374,11 +374,16 @@ private:
         auto in_ids = [&](const std::vector<int>& ids) {
             return token_id >= 0 && std::find(ids.begin(), ids.end(), token_id) != ids.end();
         };
-        auto scan = [&](const std::string& marker) {
+        // One append per piece, one or two markers read on the tail: a dialect
+        // whose closer has a second spelling (Harmony's call marker next to the
+        // block closer) keeps the tail at the longer marker's reach.
+        auto scan = [&](const std::string& marker, const std::string* second = nullptr) {
             tool_scan_ += std::string(piece);
-            const size_t keep = marker.size() + 8;
+            size_t keep = marker.size() + 8;
+            if (second != nullptr) keep = std::max(keep, second->size() + 8);
             if (tool_scan_.size() > keep) tool_scan_.erase(0, tool_scan_.size() - keep);
-            return tool_scan_.find(marker) != std::string::npos;
+            if (tool_scan_.find(marker) != std::string::npos) return true;
+            return second != nullptr && tool_scan_.find(*second) != std::string::npos;
         };
         // Harmony's frame, followed token by token. A block opener or a channel
         // marker alone is not a call: the final and the analysis channels frame
@@ -388,39 +393,73 @@ private:
         // the block with no recipient, so the frame is dropped and the block
         // stays what it was: an answer or a thought.
         const bool hm = !tool_channel_ids_.empty();
+        int hm_begin_at = index;   // where the span opens when the header names a recipient
         if (hm && !tool_span_open_) {
-            if (in_ids(tool_message_ids_) || in_ids(tool_close_ids_)) hm_frame_ = HmFrame::None;
-            else if (in_ids(tool_channel_ids_)) hm_frame_ = HmFrame::Channel;
-            else if (in_ids(tool_start_ids_))   hm_frame_ = HmFrame::Lead;
+            if (in_ids(tool_message_ids_) || in_ids(tool_close_ids_)) {
+                hm_frame_ = HmFrame::None;
+                hm_header_.clear();
+                hm_header_at_.clear();
+            } else if (in_ids(tool_channel_ids_) || in_ids(tool_start_ids_)) {
+                hm_frame_ = in_ids(tool_channel_ids_) ? HmFrame::Channel : HmFrame::Lead;
+                hm_header_.clear();
+                hm_header_at_.clear();
+            } else if (hm_frame_ != HmFrame::None && !piece.empty()) {
+                // The header is text, and it arrives cut wherever the model cut
+                // it: the recipient prefix is read on what the frame has
+                // accumulated since its marker, never on one piece. Each piece
+                // remembers the index it came in at, so the span can open at
+                // the piece the prefix begins in.
+                if (hm_header_.size() + piece.size() <= kHmHeaderMax) {
+                    hm_header_at_.emplace_back(hm_header_.size(), index);
+                    hm_header_ += std::string(piece);
+                } else {   // no block header is this long: not a call frame
+                    hm_frame_ = HmFrame::None;
+                    hm_header_.clear();
+                    hm_header_at_.clear();
+                }
+            }
         }
-        // a recipient named in the text that follows the frame
+        // a recipient named in the text the frame has collected so far
         bool hm_recipient = false;
         if (hm && !tool_span_open_ && hm_frame_ != HmFrame::None) {
-            size_t w = 0;
-            while (w < piece.size() && (piece[w] == ' ' || piece[w] == '\n' ||
-                                        piece[w] == '\t')) ++w;
-            const std::string_view rest = piece.substr(std::min(w, piece.size()));
-            hm_recipient =
-                piece.find(markers::kHarmonyFunctions) != std::string_view::npos ||
-                (hm_frame_ == HmFrame::Channel &&
-                 rest.rfind("functions", 0) == 0);
+            const std::string_view header(hm_header_);
+            size_t at = header.find(hm_functions_text_);
+            if (at == std::string_view::npos) at = header.find(markers::kHarmonyFunctions);
+            if (at == std::string_view::npos && hm_frame_ == HmFrame::Channel) {
+                // the channel itself named "functions": the recipient is the
+                // channel word, at the head of what the frame collected
+                size_t w = 0;
+                while (w < header.size() &&
+                       (header[w] == ' ' || header[w] == '\n' || header[w] == '\t')) ++w;
+                if (header.substr(w).rfind("functions", 0) == 0) at = w;
+            }
+            if (at != std::string_view::npos) {
+                hm_recipient = true;
+                for (const auto& [off, idx] : hm_header_at_)
+                    if (off <= at) hm_begin_at = idx;
+            }
         }
         if (!tool_span_open_) {
             const bool by_text = scan(tool_open_text_);
             // For a dialect whose call is one opener token, that token is the
             // span's begin, as it always was. For Harmony the opener begins
-            // every block, so only a named recipient opens a call.
+            // every block, so only a named recipient opens a call - and it
+            // opens at the piece the recipient prefix begins in, so the span
+            // text carries the whole header.
             const bool begin = hm ? hm_recipient
                                   : (in_ids(tool_open_ids_) || by_text);
             if (begin) {
-                if (!send_span("tool_call", "start", index,
+                if (!send_span("tool_call", "start", hm ? hm_begin_at : index,
                                json{{"call_index", tool_call_index_}}))
                     return false;
                 tool_span_open_ = true;
                 hm_frame_       = HmFrame::None;
+                hm_header_.clear();
+                hm_header_at_.clear();
                 tool_scan_.clear();
             }
-        } else if (in_ids(tool_close_ids_) || scan(tool_close_text_)) {
+        } else if (in_ids(tool_close_ids_) ||
+                   scan(tool_close_text_, hm_call_text_.empty() ? nullptr : &hm_call_text_)) {
             if (!send_span("tool_call", "end", index, json{{"call_index", tool_call_index_}}))
                 return false;
             tool_span_open_ = false;
@@ -620,6 +659,14 @@ private:
     std::vector<int> tool_channel_ids_;   // id of the channel marker
     std::vector<int> tool_message_ids_;   // id of the content marker
     std::vector<int> tool_start_ids_;     // id of the block opener
+    std::vector<int> tool_call_ids_;      // id of the marker a call block ends on
+    std::string      hm_call_text_;       // the same marker, for a vocabulary that spells it
+    std::string      hm_functions_text_;  // the recipient prefix a call's header carries
+    // The open frame's header text, and where each piece of it came in: the
+    // byte offset in the text and the token index of the piece.
+    static constexpr size_t kHmHeaderMax = 1024;
+    std::string                        hm_header_;
+    std::vector<std::pair<size_t, int>> hm_header_at_;
     enum class HmFrame : uint8_t { None, Lead, Channel };
     HmFrame hm_frame_ = HmFrame::None;    // how far the open frame has come
 };
@@ -658,6 +705,17 @@ bool Stream::run(const Context& ctx, int slot) {
                 tool_channel_ids_ = ctx.backend->tokenizer().special_ids(markers::kHarmonyChannel);
                 tool_message_ids_ = ctx.backend->tokenizer().special_ids(markers::kHarmonyMessage);
                 tool_start_ids_   = tool_open_ids_;
+                // The artifact's call block ends on the call marker, not on the
+                // block closer: the vocabulary carries it as a control token of
+                // its own and the block closer never appears between the
+                // arguments and it. It closes a call span exactly as the block
+                // closer does, and it is the token the material's frame names
+                // as an end id (core/renderer_material.cpp).
+                tool_call_ids_ = ctx.backend->tokenizer().special_ids(markers::kHarmonyCall);
+                tool_close_ids_.insert(tool_close_ids_.end(),
+                                       tool_call_ids_.begin(), tool_call_ids_.end());
+                hm_call_text_      = std::string(markers::kHarmonyCall);
+                hm_functions_text_ = " " + std::string(markers::kHarmonyFunctions);
             }
         }
     }
@@ -892,6 +950,29 @@ bool Stream::run(const Context& ctx, int slot) {
         reason == FinishReason::Stop && !cut_last_ ? "completed" : "incomplete";
     if (!close_message(item_mode && !calls.empty() ? "completed" : item_status_now)) return false;
     if (!emit_calls(calls, item_status_now, item_mode)) return false;
+    // A Harmony call block's closer is an end-of-generation token: the backend
+    // stops on it and never hands the stream a piece for it, so the block's last
+    // token is missing from the token stream. A stop inside a call block is the
+    // whole call (the parse above reads it as eog_call_stop), so the stream says
+    // the same: the closer's own token event, and the span ends on it. Without
+    // the vocabulary's id for the marker there is no token to announce, and the
+    // span ends truncated as before. The parse decides: a block the turn's own
+    // parser did not read as a whole call gets no closer the backend never
+    // produced, and its span stays what it was.
+    const bool whole_call = !calls.empty() && !calls.back().incomplete;
+    if (token_mode_ && tool_span_open_ && !tool_call_ids_.empty() &&
+        reason == FinishReason::Stop && whole_call) {
+        const int index = token_index_;
+        if (!send_token(index, tool_call_ids_.front(), false, ReasoningStreamer::Step{}))
+            return false;
+        last_token_index_ = index;
+        ++token_index_;
+        if (!send_span("tool_call", "end", index, json{{"call_index", tool_call_index_}}))
+            return false;
+        tool_span_open_ = false;
+        hm_frame_       = HmFrame::None;
+        ++tool_call_index_;
+    }
     if (!close_spans()) return false;
 
     return terminal(stats, reason);
