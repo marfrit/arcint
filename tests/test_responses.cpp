@@ -4719,6 +4719,30 @@ TEST(toolcut_responses_non_stream_items_equal_the_stream) {
     check_cut_items(cut_items(streamed.body["output"]), cut_items(plain.body["output"]));
 }
 
+// T3b: the XML form of the same cut, and the prose the model wrote after a
+// function name it had completed instead of parameters. That prose is the
+// turn's text (the message item's content, before the call's item) and the cut
+// call's arguments hold none of it.
+TEST(toolcut_responses_xml_cut_prose_is_the_message_content) {
+    const ToolCallTags& t = tool_call_tags();
+    ReplayFixture       fx(/*with_store=*/false);
+    fx.backend.pieces = {{"Sure.\n", 1},
+                         {std::string(t.open), 2},
+                         {std::string("\n") + std::string(t.fn_open) + "write_file>\n", 3},
+                         {"I will write it now.\n", 4}};
+    fx.backend.reason = FinishReason::Length;
+    const CutResponse plain = cut_run_response(fx, false);
+    CHECK_EQ(plain.status, 200);
+    CHECK_EQ(str_at(plain.body, "status"), std::string("incomplete"));
+    CHECK_EQ(cut_reason(plain.body), std::string("max_output_tokens"));
+    check_cut_items(cut_items(plain.body["output"]),
+                    {{"message", "completed", "", "", "", "Sure.\nI will write it now."},
+                     {"function_call", "incomplete", "call_0", "write_file", "{", ""}});
+    const CutResponse streamed = cut_run_response(fx, true);
+    CHECK_EQ(streamed.status, 200);
+    check_cut_items(cut_items(streamed.body["output"]), cut_items(plain.body["output"]));
+}
+
 // T4: the streamed chat turn: the cut call is the last tool_calls entry, no
 // content delta carries markup, finish "length"; a length turn whose only
 // calls are complete says "length" too (the base masked it as "tool_calls")

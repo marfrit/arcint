@@ -418,6 +418,51 @@ TEST(toolcut_qwen_xml_cut_parameters_in_generation_order) {
     if (u.calls.size() == 1u) CHECK_EQ(u.calls[0].arguments, std::string("{\"path\":\"a.py\",\"mode\":\"4"));
 }
 
+// T1e: what the model wrote after a function name it had already completed is
+// the turn's prose, not the call's arguments. The call keeps its name and its
+// incomplete mark; its arguments hold the bytes of the parameters only (the
+// prefix of an object that no parameter ever filled is "{").
+TEST(toolcut_qwen_prose_after_the_opener_is_content_not_arguments) {
+    const ToolCallTags& t   = tool_call_tags();
+    const std::string   head = "Let me.\n" + tc_open() + "\n" + std::string(t.fn_open) + "read_file>\n";
+    // nothing but prose was generated: it is the answer, and the call carries
+    // none of it
+    const ToolCallParse r = cut_parse(head + "I will read the file now.\n");
+    CHECK(r.truncated);
+    CHECK_EQ(r.content, std::string("Let me.\nI will read the file now."));
+    CHECK_EQ(r.calls.size(), 1u);
+    if (r.calls.size() == 1u) {
+        CHECK_EQ(r.calls[0].name, std::string("read_file"));
+        CHECK(r.calls[0].incomplete);
+        CHECK_EQ(r.calls[0].arguments, std::string("{"));
+        CHECK(r.calls[0].arguments.find("read the file") == std::string::npos);
+    }
+    // the same at a natural stop whose function block never closed
+    const ToolCallParse s = parse_tool_calls(head + "I will read the file now.\n", ChatDialect::Qwen, nullptr,
+                                             ParseEnd::cut_call_stop);
+    CHECK_EQ(s.content, std::string("Let me.\nI will read the file now."));
+    CHECK_EQ(s.calls.size(), 1u);
+    if (s.calls.size() == 1u) CHECK(s.calls[0].incomplete);
+    // prose before and after a complete parameter: both runs are content, the
+    // parameter alone is the arguments
+    const ToolCallParse p = cut_parse(head + "Reading it.\n" + xml_param("path", "a.py") + " then the cut");
+    CHECK_EQ(p.content, std::string("Let me.\nReading it. then the cut"));
+    CHECK_EQ(p.calls.size(), 1u);
+    if (p.calls.size() == 1u) {
+        CHECK_EQ(p.calls[0].arguments, std::string("{\"path\":\"a.py\""));
+        CHECK(p.calls[0].arguments.find("Reading it") == std::string::npos);
+    }
+    // a part of a parameter or of the function closer is markup being
+    // generated, not prose: it goes nowhere, and the block reads as it does
+    // with nothing generated at all (T1c's last row)
+    for (const char* partial : {"<paramet", "</funct", "<par"}) {
+        const ToolCallParse m = cut_parse(head + partial);
+        CHECK_EQ(m.content, std::string("Let me.\n"));
+        CHECK_EQ(m.calls.size(), 1u);
+        if (m.calls.size() == 1u) CHECK_EQ(m.calls[0].arguments, std::string("{"));
+    }
+}
+
 // T1d: the function closer generated, the wrapper's closer not. Cut by the
 // budget: an incomplete call whose arguments are closed and equal the complete
 // call's as an object. At a natural stop: the complete call, today's bytes.
