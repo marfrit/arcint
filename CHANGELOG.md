@@ -18,6 +18,35 @@ plugin patch series, its patch level part of the package version (`+p1` …
 was retired in 0.8.0. Citations "DESIGN §x" in the entries before 0.8.0
 point into `DESIGN.md` at the tag `openvino-history` (`docs/history.md`).
 
+## 1.9.3 — unreleased
+
+GPT-OSS's Q5_0 file takes card kernels where 1.9.2 logged fallbacks, a looped Flash-Next applies all of its adapters,
+Inkling's attention reads one form of indexed bias, and `--llama-allow-spill` limits the spill.
+
+**Runtime dependency:** as in 1.9.2: llama.cpp `74e7f44` (ggml-org/llama.cpp, 2026-12-03) with
+`contrib/llama.cpp/patches` applied in byte order (`apply-series.sh`), compiled into arcint; the host needs the
+OpenCL ICD loader and Intel's compute runtime.
+
+**Read first — what changes with no switch set:**
+- **`--llama-allow-spill` limits the spill** (`code`). 1.9.2 compared the budget with the host's free memory only, so a
+  start 35 GiB over the card ran under a budget of 1. A start now goes ahead only when the amount it misses the card by
+  is within the budget and the host can cover the budget. **A unit whose budget is smaller than its spill started on
+  1.9.2 and is refused now**; the refusal names the value that covers the start.
+
+**Fixed:**
+- **A looped Flash-Next (`qwen4exp_loop`) runs all of its adapters** (`code`). The graph asked for the five
+  linear-attention sites under another name than the loader gives them, and they were left out without a log line. A
+  site the graph asks for that its block cannot carry now stops the graph build. Models without loops are unchanged.
+- **f16 `SCALE` runs on the card again** (`measured-here`, Arc Pro B70: 4 of 4 op cases). 0405 had declined it because
+  of an out-of-bounds write that 0363 already fixes; 0405 is gone from the series.
+
+**Changed:**
+- **One form of indexed attention bias** (0443): the series' own form is folded into upstream's
+  `ggml_flash_attn_ext_set_bias`. Only Inkling 2 sets one.
+- **GPT-OSS on Q5_0** (0466-0487, `contrib/llama.cpp/README.md` has each patch): a decode step computes a layer's q, k
+  and v in one launch; the XMX attention kernel takes heads of 64; the routing fusion runs at one token; the dense
+  matvec loads ahead and takes two rows a work-group.
+
 ## 1.9.2 — 2026-12-10
 
 GPT-OSS speaks its own chat format: the Harmony dialect is recognised from the served template, its reasoning lands in
