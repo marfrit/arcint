@@ -15565,6 +15565,15 @@ the prompt 2,142 against 1,933 t/s at 4k and 1,623 against 1,283 at 16k. It is t
 prompt logits (with the switch off they are 1.9.2's): against the decode path's logits KL 0.0264 and the same top token
 94.1 % with it, 0.0228 and 94.5 % without.
 
+Since 1.9.4 the head-64 form takes Q and P as two f16 halves an operand (`-DFA_X2`), so Q is not rounded to 11 bits
+before the product. `GGML_OPENCL_FA_DPAS_64`: unset or `x2` two halves, `1` or `f16` one half (1.9.3's form), `0` or
+`off` the previous kernel. `measured-here`, the device-free cell `test-opencl-fa-dpas-x2` (20,056 checks; on the
+2,048-key causal row the relative error against a double is 8.8e-7 with two halves, 1.2e-3 with one), and Arc Pro B70,
+GPT-OSS 20B Q5_0, `llama-perplexity` over 8 contexts of 2,048 tokens against the decode path's logits: KL 0.0249 and
+the same top token 94.2 % with two halves, 0.0264 and 94.1 % with one, 0.0228 and 94.5 % off; per context two halves
+minus off +0.0021 ± 0.0014, one half minus off +0.0036 ± 0.0027 (standard error). The prompt: 2,328 t/s with two
+halves, 2,353 with one, 2,190 off, one run each.
+
 ## 0485-opencl-mm-bias-yields-router.patch
 
 The fold of a bias into its product (0439) took the router's ADD, so at one token the routing fusion (0440) never ran.

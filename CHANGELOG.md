@@ -27,6 +27,11 @@ point into `DESIGN.md` at the tag `openvino-history` (`docs/history.md`).
   after the call's name were swallowed into the call's `arguments`. The entry now carries `status` `incomplete` with
   `incomplete_details.reason` `tool_call_unterminated`, the words the Responses route's item uses, and that prose is
   the message's text, where a turn without a block puts it. A complete call's entry is unchanged.
+- **GPT-OSS's prompt attention takes Q and P as two f16 halves** (`measured-here`). 1.9.3's head-64 XMX form rounded
+  them to one f16 half; the two halves keep the product's precision for 1 % of the prompt speed. Against the decode
+  path's logits on the Arc Pro B70 (8 contexts of 2,048 tokens): KL 0.0249 against 1.9.3's 0.0264 and 0.0228 with the
+  form off; the prompt 2,328 against 2,353 t/s. `GGML_OPENCL_FA_DPAS_64=f16` (or `1`) restores 1.9.3's form, `0` the
+  previous kernel.
 
 ## 1.9.3 — 2026-12-11
 
