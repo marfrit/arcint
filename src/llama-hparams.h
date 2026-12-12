@@ -206,6 +206,9 @@ struct llama_hparams {
 
     // for hybrid state space models
     std::array<uint32_t, LLAMA_MAX_LAYERS> is_recr_impl;
+    // qwen4exp: per-layer MLP kind, from mlp_only_layers and moe_every_n_layers
+    std::array<uint32_t, LLAMA_MAX_LAYERS> is_mlp_only_impl = {};   // 1 = mlp_only_layers lists il
+    std::array<uint32_t, LLAMA_MAX_LAYERS> is_dense_mlp_impl = {};  // 1 = a dense SwiGLU MLP, 0 = MoE
 
     // for State Space Models
     uint32_t ssm_d_conv  = 0;
@@ -264,6 +267,7 @@ struct llama_hparams {
     float    f_log_scale_alpha = 0.0f;
     float    f_qk_clip         = 0.0f;
     float    f_relative_clip   = 0.0f;
+
 
     bool ssm_dt_b_c_rms = false;
 
@@ -371,13 +375,46 @@ struct llama_hparams {
     // DeepSeek-V4
     uint32_t dsv4_o_group_count        = 0;
     uint32_t dsv4_o_lora_rank          = 0;
+    // the low ranks of a looped arch's adapter, each from its own key. loop.gate_rank means the rank
+    // of the loop's gate projections (patch 0137) and is only the fallback of the entry and mixer
+    // width for files written before the ranks were split; it is never the LoRA rank
+    uint32_t loop_entry_rank         = 0;
+    uint32_t loop_mixer_rank         = 0;
+    uint32_t loop_lora_rank          = 0;
+    // the LoopCD knobs of a looped arch, as the artifact carries them (the loader validates the
+    // domain, the graph owns the math): the cross-pass dependency's weight and which step it reads
+    float    loop_cd_omega             = 0.0f;  // 0..1, 0 = the cross-pass term carries nothing
+    int      loop_cd_ref               = 0;     // enum llama_loop_cd_ref: first, prev, absent
+    // LoopCD's two mode rails, loop.loop_cd_rms_mode and loop.loop_cd_rms_match. 0 is "global", 1 is
+    // "per_stream" (enum llama_loop_cd_rms_mode in src/loop-cd.h). A file that carries neither key runs
+    // global with the rms match on, which is the reference's own call: it leaves the stream at
+    // [..., hc*hidden] and takes rms_match after the mix (loop_math.py:526-536).
+    int      loop_cd_rms_mode          = 0;
+    bool     loop_cd_rms_match         = true;
+    // LoopCD's thinking gate, loop.cd_thinking. The reference reads it off the generation config and
+    // skips the whole block when it is off (looped_qwen38.py:1502-1518), so it is not a weight of the
+    // adapter but a property of the run: the vendor's models are trained with it on, and a file that
+    // carries no key runs it on. llama_set_loop_cd_thinking overrides it per context.
+    bool     loop_cd_thinking          = true;
+    // The two reserved rails (SPEC §4, D-5): read at load so a sidecar that carries them is understood,
+    // default 0 = off, and NOT wired into any graph in v1. loop_cd_rms_mode stays Flash-Next's: the
+    // qwen35_loop stream is single (hc = 1), so it has no per-stream split to select.
+    float    loop_cd_outlier_thresh    = 0.0f;  // loop.cd_outlier_thresh
+    float    loop_riccati_rho_guard    = 0.0f;  // loop.riccati_rho_guard
+
+    enum llama_loop_cd_ref {
+        LLM_LOOP_CD_REF_FIRST  = 0,  // every pass reads the first step's output
+        LLM_LOOP_CD_REF_PREV   = 1,  // a pass reads the previous step's output
+        LLM_LOOP_CD_REF_ABSENT = 2,  // the artifact trains no cross-pass dependency
+    };
+
     uint32_t dsv4_hc_mult              = 0;
     bool     dsv4_hc_single_pass       = false; // DeepSeek-V4.1 DSpark draft: lagged pre-mix, no hc_head
     uint32_t dsv4_hc_sinkhorn_iters    = 0;
     uint32_t dsv4_hash_layer_count     = 0;
     float    dsv4_compress_rope_base   = 0.0f;
     float    dsv4_hc_eps               = 0.0f;
-    std::array<uint32_t, LLAMA_MAX_LAYERS> dsv4_compress_ratios;
+    std::array<uint32_t, LLAMA_MAX_LAYERS> dsv4_compress_ratios = {};
 
     // deepseek41
     std::array<int32_t, LLAMA_MAX_LAYERS> dsv41_kv_src;   // layer whose compressed KV this layer reads, -1 = none
@@ -493,6 +530,7 @@ struct llama_hparams {
 
     // whether or not the given layer is recurrent (for hybrid models)
     bool is_recr(uint32_t il) const;
+    bool is_dense_mlp(uint32_t il) const;
 
     uint32_t n_head(uint32_t il = 0) const;
 

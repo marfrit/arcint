@@ -1,5 +1,7 @@
 #include "models.h"
 
+#include "llama-dspark-ids.h"
+#include "llama-dspark-probe.h"
 #include "llama-impl.h"
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
@@ -347,9 +349,54 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
 
     ggml_tensor * state = nullptr; // [R, n_blocks]
 
+    // 0218: the chain may stop before the block ends (llama_set_dspark_chain): rows i >= n_chain keep the
+    //       base logits, unbiased (and uncapped), as columns of the same shape; they are not drafts
+    const int64_t n_chain = g.cparams.dspark_chain > 0
+        ? std::min<int64_t>(block_drafts, i_draft_beg + (int64_t) g.cparams.dspark_chain) : block_drafts;
+
+    // 0241: the shortlist (llama_set_dspark_shortlist): each row's K best base logits by ggml_top_k_ordered (ties at
+    //       the cut to the higher id, the candidates in ascending id order), their base values, fold rows and biases
+    //       gathered once; a step computes the correction for the K only, softcaps them, takes the ARGMAX over them
+    //       (the last maximum of an ascending list: the highest id among equal maxima, whatever order the top-k
+    //       found them in) and maps it to its id. The graph outputs the drafted ids, [steps, n_blocks], not logits.
+    //       The vLLM-XPU Inkling port: inkling_xpu/dspark.py, _block (INKLING2_DSPARK_SHORTLIST)
+    const int64_t n_short   = (int64_t) g.cparams.dspark_shortlist;
+    const bool    use_short = n_short > 0 && is_rnn && !has_conf && !model.d2t &&
+                              n_short <= n_vocab && w2->ne[1] == n_vocab && n_chain > i_draft_beg;
+    ggml_tensor * idx = nullptr, * base_k = nullptr, * bias_w = nullptr, * ids_all = nullptr;
+    // 0236: the full chain's ids (llama_set_dspark_ids): each drafted row's ARGMAX over its own logits (base +
+    //       bias, softcapped) instead of the block's logits — the same pick dspark_pick takes on the host, the
+    //       highest id among equal maxima; the graph outputs [steps, n_blocks] ids and the host copies no logits.
+    //       The gate is the shortlist's config list (a confidence head, a d2t scatter, an LoRA fold, no rnn head,
+    //       a bias width past the vocabulary: those need the logits, and the old path runs; the shortlist's ids
+    //       win when both are asked). The vLLM-XPU Inkling port's greedy _block, with no shortlist
+    const bool    use_ids  = !use_short && g.cparams.dspark_ids && is_rnn && !has_conf && !model.d2t &&
+                             w2->ne[1] == n_vocab && n_chain > i_draft_beg;
+    // 0243: the probe (llama_set_dspark_probe): every step's full-chain pick on the same state, [steps, n_blocks]
+    const bool    probe    = use_short && g.cparams.dspark_probe;
+    ggml_tensor * full_all = nullptr;
+    // a view that is already contiguous needs no copy (n_blocks = 1: every step's view is)
+    const auto contig = [&](ggml_tensor * t) { return ggml_is_contiguous(t) ? t : ggml_cont(ctx0, t); };
+    if (use_short) {
+        GGML_ASSERT(ggml_is_contiguous(base));
+        idx    = ggml_top_k_ordered(ctx0, base, (int) n_short);                                                   // I32 [K, n_tok]
+        base_k = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, base, 1, n_vocab, n_tok), idx);                       // [1, K, n_tok]
+        base_k = ggml_reshape_2d(ctx0, base_k, n_short, n_tok);
+        // 0246: the fold rows and the bias values are no longer gathered once for every row of every block: an
+        //       all-steps [R, K, n_tok] gather makes every step slice a strided [R, K, n_blocks] view and copy it
+        //       (ggml_cont, for n_blocks > 1). Gathered per step instead (the loop below), a step's fold arrives
+        //       from a GET_ROWS whose output is contiguous and no step's float tensor needs a copy. Same weight
+        //       rows, same ids, same arithmetic; only the graph layout changes (the 2-D source takes 1-D ids:
+        //       GET_ROWS pairs a 2-D id tensor's rows with the source's third dimension - the step's flatten
+        //       below is 1-D).
+        if (model.dspark_markov_w2_b) {
+            bias_w = ggml_reshape_2d(ctx0, model.dspark_markov_w2_b, 1, n_vocab);                                // [1, n_vocab]
+        }
+    }
+
     // TODO: without rnn_state the in-graph chain is greedy (argmax); sampling params affect only the final
     //       token pick, not the Markov conditioning path
-    for (int64_t i = i_draft_beg; i < block_drafts; ++i) {
+    for (int64_t i = i_draft_beg; i < n_chain; ++i) {
         ggml_tensor * w1_prev = ggml_get_rows(ctx0, w1, prev); // [R, n_blocks]
         ggml_tensor * markov  = w1_prev;
 
@@ -378,6 +425,51 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
             markov = ggml_tanh(ctx0, chunk(2));
         }
 
+        if (use_short) {
+            // 0241: the step over the K candidates of row i of every block
+            const int64_t rank   = markov->ne[0];
+            const size_t  bs_idx = (size_t) block_drafts * idx->nb[1];
+            ggml_tensor * idx_i  = contig(ggml_view_2d(ctx0, idx, n_short, n_blocks, bs_idx, i*idx->nb[1]));                 // [K, n_blocks]
+            // 0246: this step's ids flattened once (the one int copy contig() already made above: ggml_reshape_1d
+            //       asserts a contiguous source, and so does the tok gather's ggml_reshape_3d of idx_i below) and
+            //       the step's fold rows gathered from it: the GET_ROWS output is contiguous - no ggml_cont of a
+            //       [R, K, n_blocks] float fold anywhere (the bias rows below the same way)
+            ggml_tensor * idx_flat_i = ggml_reshape_1d(ctx0, idx_i, n_short * n_blocks);                                     // [K*n_blocks]
+            ggml_tensor * fold_i = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, w2, idx_flat_i), rank, n_short, n_blocks);      // [R, K, n_blocks]
+            ggml_tensor * corr   = ggml_mul_mat(ctx0, fold_i, ggml_reshape_3d(ctx0, contig(markov), rank, 1, n_blocks));
+            corr = ggml_reshape_2d(ctx0, corr, n_short, n_blocks);                                                        // [K, n_blocks]
+            if (bias_w) {
+                corr = ggml_add(ctx0, corr, ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, bias_w, idx_flat_i),
+                                                            n_short, n_blocks));                                           // [K, n_blocks]
+            }
+            ggml_tensor * col_k = ggml_add(ctx0, contig(ggml_view_2d(ctx0, base_k, n_short, n_blocks,
+                                                                     (size_t) block_drafts * base_k->nb[1], i*base_k->nb[1])), corr);
+            if (softcap > 0.0f) {
+                col_k = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, col_k, 1.0f/softcap)), softcap);
+            }
+            ggml_tensor * am  = ggml_argmax(ctx0, col_k);                                                                 // [n_blocks]
+            ggml_tensor * tok = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, idx_i, 1, n_short, n_blocks),
+                                              ggml_reshape_2d(ctx0, am, 1, n_blocks));                                    // [1, 1, n_blocks]
+            tok     = ggml_reshape_2d(ctx0, tok, 1, n_blocks);
+            ids_all = ids_all ? ggml_concat(ctx0, ids_all, tok, 0) : tok;                                                 // [steps, n_blocks]
+            if (probe) {
+                // 0243: the step the full chain takes on this state: the full path's GEMV (+ b), + base, softcap,
+                //       ARGMAX over the vocabulary (llama-dspark-probe.h); the chain itself goes on with the shortlist's
+                ggml_tensor * bias_f = g.build_lora_mm(w2, markov);                                                       // [n_vocab, n_blocks]
+                if (model.dspark_markov_w2_b) {
+                    bias_f = ggml_add(ctx0, bias_f, model.dspark_markov_w2_b);
+                }
+                ggml_tensor * base_i = ggml_view_2d(ctx0, base, n_vocab, n_blocks, base_stride, i*base->nb[1]);
+                ggml_tensor * f = dspark_probe_full_pick(ctx0, base_i, bias_f, softcap, ggml_reshape_1d(ctx0, tok, n_blocks));
+                f        = ggml_reshape_2d(ctx0, f, 1, n_blocks);
+                full_all = full_all ? ggml_concat(ctx0, full_all, f, 0) : f;                                              // [steps, n_blocks]
+            }
+            if (i + 1 < n_chain) {
+                prev = ggml_reshape_1d(ctx0, tok, n_blocks);
+            }
+            continue;
+        }
+
         ggml_tensor * bias = g.build_lora_mm(w2, markov); // [n_vocab_draft, n_blocks]
         if (model.dspark_markov_w2_b) {
             bias = ggml_add(ctx0, bias, model.dspark_markov_w2_b);
@@ -394,14 +486,24 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
 
         // position i of every block: strided view [n_vocab, n_blocks]
         ggml_tensor * base_i = ggml_view_2d(ctx0, base, n_vocab, n_blocks, base_stride, i*base->nb[1]);
-        ggml_tensor * col    = ggml_add(ctx0, base_i, bias);
-        if (softcap > 0.0f) {
-            col = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, col, 1.0f/softcap)), softcap);
+        // the ids path's step pick [n_blocks] I32, or the logits path's column [n_vocab, n_blocks]
+        ggml_tensor * am = nullptr;
+        ggml_tensor * col = nullptr;
+        if (use_ids) {
+            // 0236: the step's ARGMAX, the same node the chain conditions on; no logits column is built
+            am = dspark_ids_step(ctx0, base_i, bias, softcap);
+            ggml_tensor * step = ggml_reshape_2d(ctx0, am, 1, n_blocks);
+            ids_all = ids_all ? ggml_concat(ctx0, ids_all, step, 0) : step;                                     // [steps, n_blocks]
+        } else {
+            col = ggml_add(ctx0, base_i, bias);
+            if (softcap > 0.0f) {
+                col = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, col, 1.0f/softcap)), softcap);
+            }
+
+            cat = cat ? ggml_concat(ctx0, cat, col, 1) : col;
         }
 
-        cat = cat ? ggml_concat(ctx0, cat, col, 1) : col;
-
-        if (has_conf) {
+        if (has_conf) {   // never in the ids path: its gate excludes a confidence head
             // confidence head input: predicts per-position acceptance
             ggml_tensor * conf_inp   = res->t_embd; // [n_embd, n_tok]
             // conf(i) = sigmoid(conf_proj . [conf_inp(i); markov_w1[prev(i)]] + b)  -- [1, n_blocks]
@@ -420,8 +522,51 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
         if (rnn_state) {
             ggml_tensor * packed = draw(col, i, prev);
             cat_draw = cat_draw ? ggml_concat(ctx0, cat_draw, packed, 1) : packed;
-        } else if (i + 1 < block_drafts) {
-            prev = ggml_argmax(ctx0, col);
+        } else if (i + 1 < n_chain) {
+            prev = use_ids ? am : ggml_argmax(ctx0, col);
+        }
+    }
+
+    if (use_ids) {
+        // 0236: the drafted ids are the graph's output, [steps, n_blocks]; no logits (the block's rows ask for none,
+        // the host reads ids) — the rows past the chain are not drafts and the ids path ends here
+        res->t_dspark_ids = ggml_cont(ctx0, ids_all);
+        ggml_set_name(res->t_dspark_ids, "dspark_ids");
+        ggml_set_output(res->t_dspark_ids);
+        ggml_build_forward_expand(g.gf, res->t_dspark_ids);
+        res->t_logits = nullptr;
+        return;
+    }
+
+    if (use_short) {
+        // 0241: the drafted ids are the graph's output; no logits (the block's rows ask for none)
+        res->t_dspark_ids = ggml_cont(ctx0, ids_all);
+        ggml_set_name(res->t_dspark_ids, "dspark_ids");
+        ggml_set_output(res->t_dspark_ids);
+        ggml_build_forward_expand(g.gf, res->t_dspark_ids);
+        if (probe) {
+            // 0243: the full chain's picks and every row's K candidates (the host reads the membership off them)
+            res->t_dspark_probe_full = ggml_cont(ctx0, full_all);
+            ggml_set_name(res->t_dspark_probe_full, "dspark_probe_full");
+            ggml_set_output(res->t_dspark_probe_full);
+            ggml_build_forward_expand(g.gf, res->t_dspark_probe_full);
+            res->t_dspark_probe_idx = idx;                                                                            // [K, n_tok]
+            ggml_set_name(idx, "dspark_probe_idx");
+            ggml_set_output(idx);
+            ggml_build_forward_expand(g.gf, idx);
+            res->dspark_probe_row0 = (int32_t) i_draft_beg;
+        }
+        res->t_logits = nullptr;
+        return;
+    }
+
+    // 0218: the rows past the chain, the base logits as they are (the confidence head, if any, reads 0 there)
+    for (int64_t i = n_chain; i < block_drafts; ++i) {
+        ggml_tensor * col = ggml_cont(ctx0, ggml_view_2d(ctx0, base, n_vocab, n_blocks, base_stride, i*base->nb[1]));
+        cat = cat ? ggml_concat(ctx0, cat, col, 1) : col;
+        if (has_conf) {
+            ggml_tensor * zero = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_blocks), 0.0f);
+            cat_conf = cat_conf ? ggml_concat(ctx0, cat_conf, zero, 1) : zero;
         }
     }
 

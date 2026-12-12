@@ -7,6 +7,7 @@
 #include "gguf-model-data.h"
 #include "gguf.h"
 #include "ggml-backend.h"
+#include "ggml-ftrace.h"
 #include "download.h"
 
 #include <array>
@@ -129,6 +130,24 @@ int main(int argc, char ** argv) {
     common_params params;
     params.out_file = "tests.txt";
 
+    // 0276: --fusionator-trace FILE sets the trace knob (GGML_OPENCL_FUSIONATOR_TRACE) for this run: the
+    // structure-only trace of the reserved graphs; the knob alone does the same
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--fusionator-trace") != 0) {
+            continue;
+        }
+        if (i + 1 >= argc) {
+            fprintf(stderr, "--fusionator-trace needs a file\n");
+            return 1;
+        }
+        setenv("GGML_OPENCL_FUSIONATOR_TRACE", argv[i + 1], 1);
+        for (int j = i; j + 2 < argc; j++) {
+            argv[j] = argv[j + 2];
+        }
+        argc -= 2;
+        i--;
+    }
+
     common_init();
 
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_EXPORT_GRAPH_OPS)) {
@@ -205,6 +224,7 @@ int main(int argc, char ** argv) {
         return 1;
     }
     extract_graph_ops(gf_pp, "pp", tests);
+    ggml_ftrace_structure_graph(gf_pp, GGML_FTRACE_PHASE_PREFILL);
 
     auto * gf_tg = llama_graph_reserve(ctx, n_seqs, n_seqs, n_seqs);
     if (!gf_tg) {
@@ -212,6 +232,7 @@ int main(int argc, char ** argv) {
         return 1;
     }
     extract_graph_ops(gf_tg, "tg", tests);
+    ggml_ftrace_structure_graph(gf_tg, GGML_FTRACE_PHASE_DECODE);
 
     LOG_INF("%d unique ops total\n", (int) tests.size());
 
@@ -225,6 +246,8 @@ int main(int argc, char ** argv) {
     for (const auto& test : tests) {
         test.serialize(f);
     }
+
+    ggml_ftrace_close();
 
     return 0;
 }

@@ -17,8 +17,30 @@
 #include <unordered_set>
 #include <vector>
 
+bool llama_model_saver_supports_arch(llm_arch arch) {
+    switch (arch) {
+        case LLM_ARCH_DORY: // physical weights and executed layers differ in count; a saved file would carry the unrolled one
+        case LLM_ARCH_GEMMA3N:
+        case LLM_ARCH_BITNET:
+        case LLM_ARCH_T5:
+        case LLM_ARCH_APERTUS:
+        case LLM_ARCH_STEP35:
+        case LLM_ARCH_CLEF: // the head tensors are not saved
+        case LLM_ARCH_INKLING2_LOOP: // the loop tensors are not saved and the cache slots are expanded at load
+        case LLM_ARCH_QWEN4EXP_LOOP: // the adapter tensors are not saved and the slot space is a load-time choice
+        case LLM_ARCH_QWEN35_LOOP:   // same reason, and the flat adapter names are not a LoRA either
+        case LLM_ARCH_VLLM_DECISION2:
+            return false;
+        default:
+            return true;
+    }
+}
+
 llama_model_saver::llama_model_saver(const struct llama_model * model) :
         gguf_ctx(gguf_init_empty()), model(model), llm_kv(model->arch) {
+    // 0108: physical weights and executed layers differ in count;
+    // a saved file would carry the unrolled one
+    GGML_ASSERT(model->arch != LLM_ARCH_DORY);
     GGML_ASSERT(llama_arch_supports_save(model->arch));
 }
 
@@ -226,6 +248,11 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_EXPERT_GROUP_SCALE,                hparams.expert_group_scale);
     add_kv(LLM_KV_EXPERTS_PER_GROUP,                 hparams.n_group_experts);
     add_kv(LLM_KV_MOE_EVERY_N_LAYERS,                hparams.moe_every_n_layers);
+    if (model->arch == LLM_ARCH_QWEN4EXP) {
+        // only qwen4exp consumes this vector; every other arch would write a vector of zeros
+        add_kv(LLM_KV_MLP_ONLY_LAYERS, std::vector<int32_t>(
+                hparams.is_mlp_only_impl.begin(), hparams.is_mlp_only_impl.begin() + hparams.n_layer_all), false);
+    }
     add_kv(LLM_KV_NEXTN_PREDICT_LAYERS,              hparams.n_layer_nextn);
     add_kv(LLM_KV_NUM_DEEPSTACK_LAYERS,              hparams.n_deepstack_layers);
     add_kv(LLM_KV_DEEPSTACK_MAPPING,                 hparams.deepstack_mapping_arr);

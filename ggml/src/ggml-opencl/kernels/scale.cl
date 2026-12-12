@@ -6,8 +6,14 @@ kernel void kernel_scale_f32(
         global       float * dst,
         ulong                offsetd,
         float                scale,
-        float                bias
+        float                bias,
+        int n
 ) {
+    // 0072: exit the rounded uniform launch's tail
+    if ((int) get_global_id(0) >= n) {
+        return;
+    }
+
     src0 = (global const float *)((global const char *)src0 + offset0);
     dst  = (global       float *)((global       char *)dst  + offsetd);
     const size_t i = get_global_id(0);
@@ -20,8 +26,14 @@ kernel void kernel_scale_f32_4(
         global       float4 * dst,
         ulong                 offsetd,
         float                 scale,
-        float                 bias
+        float                 bias,
+        int n
 ) {
+    // 0072: exit the rounded uniform launch's tail
+    if ((int) get_global_id(0) >= n) {
+        return;
+    }
+
     src0 = (global const float4 *)((global const char *)src0 + offset0);
     dst  = (global       float4 *)((global       char *)dst  + offsetd);
     const size_t i = get_global_id(0);
@@ -34,8 +46,13 @@ kernel void kernel_scale_f16(
         global       half * dst,
         ulong               offsetd,
         float               scale,
-        float               bias
+        float               bias,
+        int n
 ) {
+    // 0363: exit the rounded uniform launch's tail
+    if ((int) get_global_id(0) >= n) {
+        return;
+    }
     src0 = (global const half *)((global const char *)src0 + offset0);
     dst  = (global       half *)((global       char *)dst  + offsetd);
     const size_t i = get_global_id(0);
@@ -48,8 +65,13 @@ kernel void kernel_scale_f16_4(
         global       half4 * dst,
         ulong                offsetd,
         float                scale,
-        float                bias
+        float                bias,
+        int n
 ) {
+    // 0363: exit the rounded uniform launch's tail
+    if ((int) get_global_id(0) >= n) {
+        return;
+    }
     src0 = (global const half4 *)((global const char *)src0 + offset0);
     dst  = (global       half4 *)((global       char *)dst  + offsetd);
     const size_t i = get_global_id(0);

@@ -216,6 +216,11 @@ uint32_t llama_hparams::n_embd_r() const {
         return n_sconv_channels * (n_shortconv_l_cache - 1);
     }
 
+    if (n_sconv_channels != 0) {
+        // for Inkling2 models, checked before LFM2 as they set n_shortconv_l_cache too
+        return n_sconv_channels * (n_shortconv_l_cache - 1);
+    }
+
     if (n_shortconv_l_cache != 0) {
         // for LFM2 models
         return n_embd * (n_shortconv_l_cache - 1);
@@ -270,6 +275,14 @@ uint32_t llama_hparams::n_embd_s() const {
 
     // corresponds to Mamba's ssm_states size
     return ssm_d_state * ssm_d_inner;
+}
+
+bool llama_hparams::is_dense_mlp(uint32_t il) const {
+    if (il < n_layer_all) {
+        return is_dense_mlp_impl[il];
+    }
+
+    GGML_ABORT("%s: il (%u) out of bounds (n_layer_all: %u)\n", __func__, il, n_layer_all);
 }
 
 bool llama_hparams::is_recr(uint32_t il) const {

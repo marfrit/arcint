@@ -328,10 +328,13 @@ class _QwenMtpMixin:
         self.block_count = self.hparams["num_hidden_layers"]
         if not self.no_mtp:
             n_mtp = self.hparams.get("mtp_num_hidden_layers", 0)
-            # Qwen-3-Next doesn't include `mtp_num_hidden_layers` in config.
+            # Qwen-3-Next doesn't include `mtp_num_hidden_layers` in config, so the
+            # count comes from the `mtp.layers.N` tensors indexed before this point.
+            # A checkpoint without an MTP block has n_mtp 0 and converts as trunk-only.
             if n_mtp == 0:
-                assert self.opt_num_mtp_layers != 0
                 n_mtp = self.opt_num_mtp_layers
+            if n_mtp == 0:
+                logger.info("gguf: no MTP layers in the checkpoint, converting the trunk only")
             self.block_count += n_mtp
         self.tensor_map = gguf.get_tensor_name_map(self.model_arch, self.block_count)
 

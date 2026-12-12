@@ -1,5 +1,7 @@
 #include "models.h"
 
+#include "llama-dspark-ids.h"
+#include "llama-dspark-probe.h"
 #include "llama-impl.h"
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
@@ -113,7 +115,14 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
     }
 
     // drafts with per-layer context K/V (ctx_mix) have no shared fc
-    const int fc_flags = ml->get_tensor_meta("blk.0.ctx_mix.weight") ? TENSOR_NOT_REQUIRED : 0;
+    const bool has_ctx_mix = ml->get_tensor_meta("blk.0.ctx_mix.weight") != nullptr;
+    const int  fc_flags    = has_ctx_mix ? TENSOR_NOT_REQUIRED : 0;
+    if (has_ctx_mix && (hparams.dsv4_hc_mult > 0 || !hparams.dspark_f_rnn)) {
+        throw std::runtime_error("DFlash draft with per-layer ctx_mix: only the Inkling2 DSpark layout (has_markov_context) is supported");
+    }
+    if (hparams.dspark_f_rnn && !has_ctx_mix) {
+        throw std::runtime_error("DSpark draft with has_markov_context needs the per-layer ctx_mix tensors");
+    }
 
     fc              = create_tensor(tn(LLM_TENSOR_FC,              "weight"), { n_embd_inp, n_embd }, fc_flags);
     output_norm_enc = create_tensor(tn(LLM_TENSOR_ENC_OUTPUT_NORM, "weight"), { n_embd }, fc_flags); // encoder hidden_norm (after fc)
@@ -209,6 +218,7 @@ template <>
 llama_model_dflash::graph<true>::graph(const llm_graph_params & params) : llm_graph_context(params) {
     ggml_tensor * cur = build_inp_embd_enc();
 
+    GGML_ASSERT(model.fc && "this DFlash draft has no shared encoder, it mixes the target features per layer");
     cur = build_lora_mm(model.fc, cur);
     cb(cur, "fc_out", -1);
 
@@ -352,6 +362,7 @@ ggml_tensor * llama_model_dflash::graph_base::build_inject() {
         build_inject_ctx_mix();
         return nullptr;
     }
+    GGML_ASSERT(model.fc && "this DFlash draft has no shared encoder, it mixes the target features per layer");
 
     ggml_tensor * inp_g = build_inject_inp(*this, model);
     cb(inp_g, "inp_g_embeddings", -1);

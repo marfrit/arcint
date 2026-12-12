@@ -402,7 +402,7 @@ static OutputVector translate_gdn_snapshots(const Output<Node> & q,
 }
 
 OutputVector translate_gated_delta_net(const NodeContext & context) {
-    FRONT_END_OP_CONVERSION_CHECK(context.get_output_op_params()[1] == 0,
+    FRONT_END_OP_CONVERSION_CHECK(context.get_output_op_params()[GGML_GDN_PARAM_N_PEND] == 0,
                                   "GATED_DELTA_NET replay requires a complete recurrent cache group");
     auto v_shape = context.get_input_shape(2).to_shape();  // [B, T, H_v, S_v]
     auto q_shape = context.get_input_shape(0).to_shape();  // [B, T, H_k, S_k]

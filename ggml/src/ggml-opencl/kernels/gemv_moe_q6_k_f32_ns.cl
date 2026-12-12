@@ -48,7 +48,7 @@ __kernel void kernel_gemv_moe_q6_k_f32_ns(
     uint i11 = (i20 / ne20) * ne11 + (i20 % ne20) % ne11;
 
     uint expert_id = src2[(i20 / ne20) * ids_stride + i20 % ne20];
-    if ((int)expert_id == -1) { // skipped slot, the dst row is zeroed by kernel_moe_zero_dst
+    if ((int)expert_id < 0) { // skipped slot, any id below zero, the dst row is zeroed by kernel_moe_zero_dst
         return;
     }
 

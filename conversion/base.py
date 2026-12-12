@@ -2234,6 +2234,10 @@ class TextModel(ModelBase):
         # NOTE: if you get an error here, you need to update the convert_hf_to_gguf_update.py script
         #       or pull the latest version of the model from Huggingface
         #       don't edit the hashes manually!
+        if chkhsh == "7d572d1dd72e0a834ce8be06261538ae348bc122aa9683accc44c5c6596abcd5":
+            # a minimal byte-level BPE with no merges: the dense qwen4exp fixture's tokenizer,
+            # which encodes every byte as one token, so the GPT-2 pre-tokenizer applies
+            res = "gpt-2"
         if chkhsh == "b6e8e1518dc4305be2fe39c313ed643381c4da5db34a98f6a04c093f8afbe99b":
             # ref: https://huggingface.co/THUDM/glm-4-9b-chat
             res = "chatglm-bpe"

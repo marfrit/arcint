@@ -113,6 +113,10 @@ struct llama_memory_i {
 
     virtual ~llama_memory_i() = default;
 
+    // 0129p: a request's end, for a memory that keeps a log across requests (the KV
+    // stream); a memory without one does nothing
+    virtual void request_end() {}
+
     // split the input batch into a set of ubatches and verify that they can fit into the cache
     // return a context object containing the ubatches and memory state required to process them
     // check the llama_memory_context_i::get_status() for the result

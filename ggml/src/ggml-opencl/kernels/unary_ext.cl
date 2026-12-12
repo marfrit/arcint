@@ -15,7 +15,8 @@
 #define UNARY_EXT(NAME, SEXPR, VEXPR)                                           \
 kernel void kernel_##NAME##_f32(                                               \
         global const float * src0, ulong offset0,                             \
-        global       float * dst,  ulong offsetd) {                           \
+        global       float * dst,  ulong offsetd, int n) {                    \
+    if ((int) get_global_id(0) >= n) { return; } /* 0072: rounded tail */ \
     src0 = (global float*)((global char*)src0 + offset0);                     \
     dst  = (global float*)((global char*)dst  + offsetd);                     \
     float x = src0[get_global_id(0)];                                         \
@@ -23,7 +24,8 @@ kernel void kernel_##NAME##_f32(                                               \
 }                                                                             \
 kernel void kernel_##NAME##_f32_4(                                            \
         global const float4 * src0, ulong offset0,                           \
-        global       float4 * dst,  ulong offsetd) {                         \
+        global       float4 * dst,  ulong offsetd, int n) {                   \
+    if ((int) get_global_id(0) >= n) { return; } /* 0072: rounded tail */ \
     src0 = (global float4*)((global char*)src0 + offset0);                   \
     dst  = (global float4*)((global char*)dst  + offsetd);                   \
     float4 x = src0[get_global_id(0)];                                       \
@@ -31,7 +33,8 @@ kernel void kernel_##NAME##_f32_4(                                            \
 }                                                                             \
 kernel void kernel_##NAME##_f16(                                             \
         global const half * src0, ulong offset0,                            \
-        global       half * dst,  ulong offsetd) {                          \
+        global       half * dst,  ulong offsetd, int n) {                     \
+    if ((int) get_global_id(0) >= n) { return; } /* 0072: rounded tail */ \
     src0 = (global half*)((global char*)src0 + offset0);                    \
     dst  = (global half*)((global char*)dst  + offsetd);                    \
     float x = src0[get_global_id(0)];                                       \
@@ -39,7 +42,8 @@ kernel void kernel_##NAME##_f16(                                             \
 }                                                                            \
 kernel void kernel_##NAME##_f16_4(                                          \
         global const half4 * src0, ulong offset0,                          \
-        global       half4 * dst,  ulong offsetd) {                        \
+        global       half4 * dst,  ulong offsetd, int n) {                    \
+    if ((int) get_global_id(0) >= n) { return; } /* 0072: rounded tail */ \
     src0 = (global half4*)((global char*)src0 + offset0);                  \
     dst  = (global half4*)((global char*)dst  + offsetd);                  \
     float4 x = convert_float4(src0[get_global_id(0)]);                     \
@@ -84,6 +88,11 @@ UNARY_EXT(floor,        floor(x),                                          floor
 UNARY_EXT(ceil,         ceil(x),                                           ceil(x))
 UNARY_EXT(round,        round(x),                                          round(x))
 UNARY_EXT(trunc,        trunc(x),                                          trunc(x))
+
+// 0146: GGML_OP_LOG (natural log) is the UNARY_EXT(log, ...) instance above;
+// upstream generates kernel_log_f32, kernel_log_f32_4, kernel_log_f16, ...
+// from that macro, so no separate literal belongs here (a second literal copy
+// of the same name makes the program fail to build: redefinition).
 
 // xielu has more args, cannot fit in UNARY_EXT
 inline float xielu(float x, float alpha_n, float alpha_p, float beta, float eps) {

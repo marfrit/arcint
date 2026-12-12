@@ -876,6 +876,10 @@ class GGUFWriter:
     def add_recurrent_layers(self, value: Sequence[bool]) -> None:
         self.add_array(Keys.Attention.RECURRENT_LAYERS.format(arch=self.arch), value)
 
+    # true means the layer's MLP is dense (mlp_only_layers), false means it follows decoder_sparse_step
+    def add_mlp_only_layers(self, value: Sequence[bool]) -> None:
+        self.add_array(Keys.LLM.MLP_ONLY_LAYERS.format(arch=self.arch), value)
+
     def add_rope_pattern(self, value: Sequence[bool]) -> None:
         self.add_array(Keys.Attention.ROPE_PATTERN.format(arch=self.arch), value)
 

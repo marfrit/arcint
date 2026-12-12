@@ -1686,6 +1686,28 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_SWA_FULL"));
     add_opt(common_arg(
+        {"--kv-resident"}, "MIB",
+        "0131i: KV streaming, the resident pool's device MiB (0 = the whole cache resident; needs flash attention, "
+        "one sequence, q8_0 K / q4_0 V, head size 256). For the tools (perplexity's KL) what arcint's --llama-kv-resident is for the server.",
+        [](common_params & params, int value) {
+            if (value < 0 || value >= 4096) {
+                throw std::invalid_argument("--kv-resident takes 0..4095 MiB (the context parameter is 32-bit bytes)");
+            }
+            params.kv_resident_mib = (uint32_t) value;
+        }
+    ).set_env("LLAMA_ARG_KV_RESIDENT"));
+    add_opt(common_arg(
+        {"--loop-passes"}, "N",
+        "looped models: the pass count the next graphs run (0 = no call, the context keeps the file's "
+        "default; 1..llama_model_loop_passes_max). Refused when the context cannot run the count.",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument(string_format("error: invalid loop-passes = %d\n", value));
+            }
+            params.loop_passes = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_PERPLEXITY, LLAMA_EXAMPLE_BENCH}));
+    add_opt(common_arg(
         {"-ctxcp", "--ctx-checkpoints", "--swa-checkpoints"}, "N",
         string_format("max number of context checkpoints to create per slot (default: %d)"
             "[(more info)](https://github.com/ggml-org/llama.cpp/pull/15293)", params.n_ctx_checkpoints),

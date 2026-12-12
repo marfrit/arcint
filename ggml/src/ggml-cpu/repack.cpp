@@ -4855,12 +4855,14 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
                     const int32_t i02 =
                         *(const int32_t *) ((const char *) ids->data + iid1 * ids->nb[1] + id * ids->nb[0]);
 
-                    GGML_ASSERT(i02 == -1 || (i02 >= 0 && i02 < n_as));
-
-                    if (i02 == -1) {
-                        memset((char *) dst->data + id*nb1 + iid1*nb2, 0, ne0*sizeof(float));
+                    // a negative id: another device's row (an expert cache's
+                    // hit on the card); zero here, for the sum
+                    if (i02 < 0) {
+                        memset((char *) dst->data + id * dst->nb[1] + iid1 * dst->nb[2], 0, dst->ne[0] * sizeof(float));
                         continue;
                     }
+
+                    GGML_ASSERT(i02 >= 0 && i02 < n_as);
 
                     MMID_MATRIX_ROW(i02, matrix_row_counts[i02]) = { id, iid1 };
                     matrix_row_counts[i02] += 1;

@@ -95,12 +95,25 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
     for (uint32_t pass = 0; pass < m.n_passes; ++pass) {
         // the bank of the previous pass: its blocks after the first core block, and its output
         std::vector<ggml_tensor *> bank;
-        ggml_tensor * bank_out = nullptr;
+        ggml_tensor * bank_out   = nullptr;
+        ggml_tensor * bank_stack = nullptr;
         if (pass > 0) {
             bank.assign(blocks.begin() + prelude_blocks.size() + 1, blocks.end());
             bank_out = cur;
             cur = prelude;
             blocks = prelude_blocks;
+
+            // the bank keeps its own stack, otherwise the current pass overwrites its rows
+            const int64_t n_embd = m.hparams.n_embd;
+            const int64_t n_slot = (int64_t) bank.size();
+            bank_stack = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, n_slot + 1, n_tokens);
+            ggml_build_forward_expand(gf, ggml_sum_rows(ctx0, bank_stack));
+            for (int64_t j = 0; j < n_slot; ++j) {
+                ggml_build_forward_expand(gf, ggml_cpy(ctx0,
+                    ggml_reshape_3d(ctx0, bank[j], n_embd, 1, n_tokens),
+                    ggml_view_3d(ctx0, bank_stack, n_embd, 1, n_tokens,
+                        bank_stack->nb[1], bank_stack->nb[2], (n_slot - 1 - j)*bank_stack->nb[1])));
+            }
         }
         for (int ip = start; ip < end; ++ip) {
             const int il = pass == 0 ? ip : m.n_phys + (pass - 1)*(end - start) + (ip - start);
@@ -110,7 +123,7 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
                 continue;
             }
             const auto & loop = m.loop_layers[ip - start];
-            cur = build_layer(il, ip, cur, blocks, mix(bank, bank_out, loop.msg_query), &loop);
+            cur = build_layer(il, ip, cur, blocks, mix(bank, bank_out, loop.msg_query, bank_stack), &loop);
         }
     }
 

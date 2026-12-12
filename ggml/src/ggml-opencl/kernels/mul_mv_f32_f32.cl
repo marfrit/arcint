@@ -117,6 +117,41 @@ kernel void kernel_mul_mat_f32_f32(
     }
 }
 
+// a batched F32 product of a tiny K over a wide N: out[r] of column c = sum_k a[k][r] * b[k][c],
+// with a's rows the wide N (an activation, not a weight) and a column a token as the batch.
+// One work-item a row, the K loop (1-8) in registers; the strides are the tensors' own, so a
+// transposed view is read in place and no copy is spent on the row axis (the depth mix).
+kernel void kernel_mul_mat_f32_f32_smallk(
+        global char * src0,
+        ulong offset0,
+        global char * src1,
+        ulong offset1,
+        global char * dst,
+        ulong offsetd,
+        int ne00,
+        int ne01,
+        int n_cols,       // ne1 * ne2 of the batch: (token, column) back to back
+        int nc1,          // the columns a token: the extent the column index is bound by
+        int ka, int ra,   // a's K step and row step, floats (nb[0], nb[1] / 4)
+        int kb, int rb,   // b's K step and column step
+        int kd, int rd,   // dst's row step and column step
+        int ba,           // a's batch (token) step; 0 where a is a single shared weight
+        int bb, int bd) { // b's and dst's batch (token) step, floats
+    const int c = get_global_id(1), r = get_global_id(0);
+    if (r >= ne01 || c >= n_cols || nc1 < 1) return;
+    // the flattened column c is (token, column): one axis, so each tensor's own slab step —
+    // stepping b or dst by c alone left a token's step multiplied by nc1, past the buffer
+    const int c1 = c % nc1, c2 = c / nc1;
+    global const float * a = (global const float *)(src0 + offset0);
+    global const float * b = (global const float *)(src1 + offset1);
+    float s = 0.f;
+    const ulong ab = (ulong) c2 * ba;   // the depth mix's stack: a token a slab, a slab a stack stride
+    const ulong o1 = (ulong) c1 * rb + (ulong) c2 * bb;
+    for (int k = 0; k < ne00; ++k) s += a[(ulong) k * ka + (ulong) r * ra + ab] * b[(ulong) k * kb + o1];
+    global float * d = (global float *)(dst + offsetd);
+    d[(ulong) c1 * rd + (ulong) c2 * bd + (ulong) r * kd] = s;
+}
+
 // Each group computes two rows and four columns, with 32 lanes per row.
 kernel void kernel_mul_mv_f32_f32_r2(
         global const char * src0,

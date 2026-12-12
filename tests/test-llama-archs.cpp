@@ -2,11 +2,21 @@
 #include "log.h"
 #include "ggml-backend.h"
 #include "ggml.h"
+#include "ggml-cpu.h"   // 0295: ggml_graph_compute_with_ctx (the conv store cell)
+#include "../ggml/src/ggml-opencl/ggml-opencl-cpy-route.h"   // lead 1b: the copy dispatch's rows predicate
+#include "../ggml/src/ggml-opencl/ggml-opencl-conv-add.h"    // 0442: the conv + add fusion's rule (the conv-add cell)
 #include "gguf.h"
 #include "ggml-cpp.h"
 #include "llama.h"
 #include "llama-cpp.h"
 #include "../src/llama-ext.h"
+#include "../src/llama-model.h"   // 0442: the model's attention kinds (the conv-add cell)
+#include "../src/llama-graph.h"   // 0274/0295: llm_graph_view_in_source, llm_graph_conv_store_src
+#include "../src/llama-memory-hybrid.h"        // 0362: every plane of the recurrent state (the conv store's bytes cell)
+#include "../src/llama-memory-hybrid-iswa.h"
+#include "../src/llama-memory-recurrent.h"
+#include "../ggml/src/ggml-backend-impl.h"   // the CPU device's registry, given the merged q/k/v capability
+#include "../ggml/src/ggml-opencl/qkv_fuse_gate.h" // the arm's gate, the knob and the capability name
 
 #include <algorithm>
 #include <cinttypes>
@@ -15,6 +25,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdint>
+#include <map>
 #include <filesystem>
 #include <memory>
 #include <random>
@@ -189,7 +200,31 @@ static void usage(char ** argv) {
     LOG("  -v <N>                   Set log verbosity level\n");
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
+    LOG("  --rs-rollback            Check the recurrent-state rollback on the CPU: n_rs_seq 1..8, batches of 1..16 tokens,\n");
+    LOG("                           every rollback depth, one and two sequences; -b puts the layers on that device\n");
+    LOG("  --rs-cell <n_rs> <n>     The same for one n_rs_seq and one batch size\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
+    LOG("  --switch-cell            The four Inkling switches as the product's reader sites read them: the reserved\n");
+    LOG("                           graph's nodes and the model's own lines at 1, 2, 9 and 16 rows, on the CPU\n");
+    LOG("  --dyn-conv-cell          GGML_OPENCL_DYN_CONV as the model's reader site reads it: the reserved graph's\n");
+    LOG("                           nodes at 1, 4 and 16 rows and the model's own lines; -b puts the layers on that device\n");
+    LOG("  --conv-add-cell          The OpenCL conv + add fusion's rule on the reserved graph's SSM_CONV nodes at 1, 4 and\n");
+    LOG("                           16 rows: each plan's verdict, the lifted nodes and the refusals, on the CPU\n");
+    LOG("  --conv-store-cell        The conv state store's small source in the direct layout against the full CONCAT:\n");
+    LOG("                           the bytes of every window the store reads, n_rs_seq 0 and 3, 1..8 and 1024 tokens\n");
+    LOG("  --conv-store-group-cell  GGML_OPENCL_CONV_STORE as the model's reader site reads it: the reserved graph's\n");
+    LOG("                           store nodes at 1..6 and 64 rows (n_rs_seq 3) and the model's own lines; -b puts the\n");
+    LOG("                           layers on that device\n");
+    LOG("  --conv-store-bytes-cell  Every byte of every plane of the recurrent state after a prefix and one batch,\n");
+    LOG("                           n_rs_seq 0, 3 and 7, 1 .. n_rs_seq + 2 tokens, one and two sequences, as a hash a\n");
+    LOG("                           cell (one process a switch text); -b puts the layers on that device\n");
+    LOG("  --fa-port-cell           The FA port's sources on the model path: the reserved graph's nodes at 1, 2, 9\n");
+    LOG("                           and 16 rows, on the CPU; the runner sets GGML_OPENCL_FA_PORT (and the RED guard text)\n");
+    LOG("  --res-copy-cell         The residual-stack writes take the copy dispatch's rows form: the copies\n");
+    LOG("                           that write a stack row, how many carry equal shapes on both sides, on the CPU\n");
+    LOG("  --qkv-arm-cell          The merged q/k/v matvec's arm on the gpt-oss model path: the CPU device's\n");
+    LOG("                           registry answers the capability name (the card's state), the graph is built at\n");
+    LOG("                           1, 2 and 20 rows and the arm's logits are compared to the chain's\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -260,7 +295,8 @@ struct kv_writer {
     }
 };
 
-static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_layer_min = 0) {
+static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_embd_override = 0,
+                                     const uint32_t gate_rank_override = 0, const uint32_t n_layer_min = 0) {
     gguf_context_ptr ret(gguf_init_empty());
     kv_writer ms(arch, ret.get());
     const uint32_t n_ctx = 256;
@@ -349,6 +385,13 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_head  = 4;
         n_ff    = 24;
         n_layer = 3;
+    }
+
+    // 0274: the switch cell needs an n_embd both fused arms accept (ggml_depth_mix_refuse and
+    // ggml_loop_control_refuse want a whole 256-wide lane set). Only that cell passes the argument:
+    // every other mode's model is built with today's geometry, byte for byte.
+    if (n_embd_override != 0 && (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP)) {
+        n_embd = n_embd_override;
     }
 
     uint32_t n_head_kv = n_head;
@@ -756,6 +799,40 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_HRM_L_CYCLES,         uint32_t(2));
     }
 
+    if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
+        const bool loop = arch == LLM_ARCH_INKLING2_LOOP;
+        ms.add_kv(LLM_KV_ATTENTION_RELATIVE_LENGTH,   uint32_t(4));
+        ms.add_kv(LLM_KV_ATTENTION_RELATIVE_EXTENT,   uint32_t(16));
+        ms.add_kv(LLM_KV_ATTENTION_QK_CLIP,           0.25f);
+        ms.add_kv(LLM_KV_ATTENTION_RELATIVE_CLIP,     0.1f);
+        ms.add_kv(LLM_KV_ATTENTION_LOG_SCALE_FLOOR,   uint32_t(4));
+        ms.add_kv(LLM_KV_ATTENTION_LOG_SCALE_ALPHA,   0.1f);
+        ms.add_kv(LLM_KV_ATTN_RES_BLOCK_SIZE,         uint32_t(loop ? 1 : 2));
+        if (loop) {
+            // prelude 0, core 1, coda 2; the loader adds slot 3 for the second pass over the core
+            ms.add_kv(LLM_KV_LOOP_START,     uint32_t(1));
+            ms.add_kv(LLM_KV_LOOP_END,       uint32_t(2));
+            ms.add_kv(LLM_KV_LOOP_COUNT,     uint32_t(2));
+            ms.add_kv(LLM_KV_LOOP_GATE_RANK, uint32_t(gate_rank_override != 0 ? gate_rank_override : 8));
+            ms.add_kv(LLM_KV_LOOP_VARYING,   false);
+        }
+        ms.add_kv(LLM_KV_SHORTCONV_L_CACHE,           uint32_t(4));
+        ms.add_kv(LLM_KV_VOCAB_SIZE,                  n_vocab + 2);
+        ms.add_kv(LLM_KV_VOCAB_SIZE_UNPADDED,         n_vocab);
+        ms.add_kv(LLM_KV_ACTIVATION_SITU_BETA,        0.2f);
+        ms.add_kv(LLM_KV_ACTIVATION_SITU_LINEAR_BETA, 0.3f);
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_SCALE,        8.0f);
+        ms.add_kv(LLM_KV_FINAL_LOGIT_SOFTCAPPING,     30.0f);
+        ms.add_kv(LLM_KV_EXPERT_COUNT,                uint32_t(4));
+        ms.add_kv(LLM_KV_EXPERT_USED_COUNT,           uint32_t(2));
+
+        std::vector<uint32_t> values(n_layer);
+        for (uint32_t i = 0; i < n_layer; ++i) {
+            values[i] = i % 2 == 0;
+        }
+        ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, values);
+    }
+
     if (arch == LLM_ARCH_MAPLE) {
         ms.add_kv(LLM_KV_SWIGLU_CLAMP_EXP, 7.0f);
     }
@@ -805,7 +882,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
             ms.add_kv(LLM_KV_LOOP_START,     uint32_t(1));
             ms.add_kv(LLM_KV_LOOP_END,       uint32_t(2));
             ms.add_kv(LLM_KV_LOOP_COUNT,     uint32_t(2));
-            ms.add_kv(LLM_KV_LOOP_GATE_RANK, uint32_t(8));
+            ms.add_kv(LLM_KV_LOOP_GATE_RANK, uint32_t(gate_rank_override != 0 ? gate_rank_override : 8));
             ms.add_kv(LLM_KV_LOOP_VARYING,   false);
         }
         ms.add_kv(LLM_KV_SHORTCONV_L_CACHE,           uint32_t(4));
@@ -932,13 +1009,14 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_SWIGLU_CLAMP_EXP,   clamp_exp);
         ms.add_kv(LLM_KV_SWIGLU_CLAMP_SHEXP, clamp_shexp);
     }
+    const bool inkling = arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP;
     ms.add_kv(LLM_KV_WKV_HEAD_SIZE,               n_embd/n_head);
-    ms.add_kv(LLM_KV_SHORTCONV_L_CACHE,           uint32_t(3));
+    ms.add_kv(LLM_KV_SHORTCONV_L_CACHE,           uint32_t(inkling ? 4 : 3));
     ms.add_kv(LLM_KV_RESIDUAL_SCALE,              3.5565588200778455f);
     // the inkling2_loop core boundaries must be multiples of the block size
-    ms.add_kv(LLM_KV_ATTN_RES_BLOCK_SIZE,         uint32_t(arch == LLM_ARCH_INKLING2_LOOP ? 1 : 12));
-    ms.add_kv(LLM_KV_ACTIVATION_SITU_BETA,        4.0f);
-    ms.add_kv(LLM_KV_ACTIVATION_SITU_LINEAR_BETA, 25.0f);
+    ms.add_kv(LLM_KV_ATTN_RES_BLOCK_SIZE,         uint32_t(arch == LLM_ARCH_INKLING2_LOOP ? 1 : arch == LLM_ARCH_INKLING2 ? 2 : 12));
+    ms.add_kv(LLM_KV_ACTIVATION_SITU_BETA,        inkling ? 0.2f : 4.0f);
+    ms.add_kv(LLM_KV_ACTIVATION_SITU_LINEAR_BETA, inkling ? 0.3f : 25.0f);
     ms.add_kv(LLM_KV_KDA_GATE_LOWER_BOUND,        -5.0f);
 
     for (uint32_t il = 0; il < n_layer; il++) {
@@ -1296,8 +1374,14 @@ static bool arch_supported(const llm_arch arch) {
     if (arch == LLM_ARCH_WAVTOKENIZER_DEC) {
         return false; // FIXME CUDA backend crashes.
     }
+    if (arch == LLM_ARCH_DORY) {
+        return false; // the generic fixture carries no recurrence metadata (input/recurrent/output counts, pattern, RoPE profile)
+    }
     if (arch == LLM_ARCH_GRANITE_SWITCH) {
         return false; // FIXME adapter fixture
+    }
+    if (arch == LLM_ARCH_QWEN4EXP_LOOP || arch == LLM_ARCH_QWEN35_LOOP) {
+        return false; // the generic fixture writes no loop metadata and no adapter tensors, and the model saver refuses the arch — tests/test-qwen4exp-loop.cpp and tests/test-qwen35-loop.cpp carry the coverage
     }
     if (arch == LLM_ARCH_LLAMA_EMBED || arch == LLM_ARCH_GEMMA_EMBEDDING || arch == LLM_ARCH_GEMMA_EMBEDDING2 || arch == LLM_ARCH_T5ENCODER) {
         return false; // FIXME Embedding (?) models produce inconsistent results.
@@ -1407,6 +1491,1294 @@ static std::string get_device_label(ggml_backend_dev_t dev) {
     }
 
     return std::string(desc) + " (" + name + ")";
+}
+
+// 0274: the switch cell. Inkling 2 Mini's four environment switches are read by the model's own
+// reader sites (src/models/inkling2.cpp) and by the graph inputs (src/llama-graph.cpp) into
+// function-local statics, so ONE process reads ONE text: a caller that walks texts runs one
+// process a text. This mode carries no parse of its own, no getenv and no setenv - it prints what
+// the reserved graph holds and what the model's own lines say, so the value asserted is the value
+// the product computes. The model is the file's tiny inkling2_loop one, with no device (every
+// layer is the CPU's, so the loop arm's and the port's layer guards refuse), a context with flash
+// attention enabled and n_ubatch 64. One line a row count, then the WARN lines of the whole run.
+struct switch_cell_log {
+    std::string              pending;   // a line the callback has not finished
+    std::vector<std::string> rows;      // the lines since the last clear: one row count
+    std::vector<std::string> all;       // every line of the run, model and context creation included
+
+    void add(const char * text) {
+        pending += text;
+        size_t pos;
+        while ((pos = pending.find('\n')) != std::string::npos) {
+            const std::string line = pending.substr(0, pos);
+            pending.erase(0, pos + 1);
+            rows.push_back(line);
+            all.push_back(line);
+        }
+    }
+
+    void flush() {
+        if (!pending.empty()) {
+            rows.push_back(pending);
+            all.push_back(pending);
+            pending.clear();
+        }
+    }
+
+    void clear() {
+        flush();
+        rows.clear();
+    }
+};
+
+static switch_cell_log g_switch_cell_log;
+
+static bool switch_cell_says(const std::vector<std::string> & lines, const char * prefix) {
+    for (const std::string & line : lines) {
+        if (line.rfind(prefix, 0) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int test_switch_cell(const size_t seed, const float stdev) {
+    // n_embd 256 and the op's own gate rank: both fused arms want a whole 256-wide lane set
+    // (ggml_depth_mix_refuse and ggml_loop_control_refuse, the "d-lanes" row), and the loop arm's
+    // down product wants GGML_LOOP_CONTROL_RANK rows (its "rank" row). Today's tiny model is
+    // refused on both before the switch's text is ever consulted, so the node counts could not
+    // move. Only this cell passes the two arguments; every other mode's model keeps its geometry.
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_INKLING2_LOOP, true, 256, GGML_LOOP_CONTROL_RANK);
+
+    llama_model_params model_params = llama_model_default_params();
+    model_params.progress_callback = silent_model_load_progress;
+    ggml_backend_dev_t devs[1] = { nullptr };   // no device: every layer stays the CPU's
+    model_params.devices = devs;
+
+    tensor_data_params tensor_params = { seed, stdev };
+    llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tensor_params, model_params));
+    if (!model) {
+        LOG_ERR("%s: failed to create the inkling2_loop model\n", __func__);
+        return 1;
+    }
+
+    // ONE context a row count, kept alive to the end: the model's two refusal lines are printed at
+    // most once per graph a key (inkling2.cpp:390-396 and :600-608 keep the last graph pointer), and
+    // every reserve of one context reuses that context's graph result, so a context prints a line
+    // once and the next context's first reserve prints it again. The row's window is cleared before
+    // the context is created, so the construction reserves of that context belong to its row.
+    std::vector<llama_context_ptr> ctxs;
+    for (const uint32_t rows : { 1u, 2u, 9u, 16u }) {
+        g_switch_cell_log.clear();
+
+        llama_context_params ctx_params = llama_context_default_params();
+        ctx_params.n_ctx           = 0;
+        ctx_params.n_threads       = 4;
+        ctx_params.n_threads_batch = 4;
+        ctx_params.n_ubatch        = 64;
+        ctx_params.n_ubatch_reserve = 1;   // the construction reserves stay one row: the port's line
+                                           // belongs to the row count, not to a 64-row probe
+        ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+        if (!lctx) {
+            LOG_ERR("%s: failed to create the context of %u rows\n", __func__, rows);
+            return 1;
+        }
+
+        ggml_cgraph * gf = llama_graph_reserve(lctx.get(), rows, 1, rows);
+        if (!gf) {
+            LOG_ERR("%s: failed to reserve the graph of %u rows\n", __func__, rows);
+            return 1;
+        }
+        int depth_mix = 0, folded = 0, loop_control = 0;
+        const int n_nodes = ggml_graph_n_nodes(gf);
+        for (int i = 0; i < n_nodes; i++) {
+            const ggml_tensor * node = ggml_graph_node(gf, i);
+            if (node->op == GGML_OP_DEPTH_MIX) {
+                depth_mix++;
+                folded += node->src[3] != nullptr ? 1 : 0;   // the folded norm weight
+            }
+            if (node->op == GGML_OP_LOOP_CONTROL) {
+                loop_control++;
+            }
+        }
+        g_switch_cell_log.flush();
+        const int lc_refused = switch_cell_says(g_switch_cell_log.rows,
+                "DOWNGRADE src=llama op=LOOP_CONTROL path=chain reason=layer-backend device=CPU") ? 1 : 0;
+        const int port_refused = switch_cell_says(g_switch_cell_log.rows,
+                "DOWNGRADE src=llama op=FLASH_ATTN port=off reason=layer-backend device=CPU") ? 1 : 0;
+        printf("switch-cell rows=%u depth_mix=%d folded=%d loop_control=%d lc_refused=%d port_refused=%d\n",
+               rows, depth_mix, folded, loop_control, lc_refused, port_refused);
+        fflush(stdout);
+        ctxs.push_back(std::move(lctx));   // its graph must stay allocated: a freed address can be
+                                           // handed to the next context and silence its line
+    }
+
+    g_switch_cell_log.flush();
+    std::vector<std::string> warns;
+    for (const std::string & line : g_switch_cell_log.all) {
+        if (line.find(" is not a value ") != std::string::npos) {
+            warns.push_back(line);
+        }
+    }
+    printf("switch-cell warn=%zu\n", warns.size());
+    for (const std::string & line : warns) {
+        printf("switch-cell line: %s\n", line.c_str());
+    }
+    fflush(stdout);
+    return 0;
+}
+
+// 0442: the OpenCL conv + add fusion's rule (ggml-opencl-conv-add.h) on the product's own graph. The model is the
+// file's tiny inkling2_loop one; the CPU reserves its graph as convolve() builds it (no device: the dynamic-tap
+// sites keep their chain, GGML_OPENCL_DYN_CONV unset), and the rule is the backend's, pure, called on each SSM_CONV
+// node of that graph. One line a row count: the SSM_CONV nodes, the plans that fuse, of them the ones whose ADD is
+// right behind the conv's RESHAPE (the rule before 0442 took only those) and the ones with nodes lifted, and the
+// refusals; then a line a refusal reason and a line a distinct sequence of lifted ops, with the check that the last
+// lifted node is the ADD's residual and that none of them reads the conv or its RESHAPE.
+static int test_conv_add_cell(const size_t seed, const float stdev) {
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_INKLING2_LOOP, true);
+
+    llama_model_params model_params = llama_model_default_params();
+    model_params.progress_callback = silent_model_load_progress;
+    ggml_backend_dev_t devs[2] = { nullptr, nullptr };   // none: every layer stays the CPU's
+    model_params.devices = devs;
+
+    tensor_data_params tensor_params = { seed, stdev };
+    llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tensor_params, model_params));
+    if (!model) {
+        LOG_ERR("%s: failed to create the inkling2_loop model\n", __func__);
+        return 1;
+    }
+
+    // what the counts below must be, from the loaded model (its loop's layer slots included): four convolutions a layer,
+    // two of them (K and V) with dynamic taps on a full-attention layer
+    const int n_layer = llama_model_n_layer(model.get());
+    int n_full = 0;
+    for (int il = 0; il < n_layer; il++) {
+        n_full += !model->hparams.is_swa(il);
+    }
+    printf("conv-add-cell model layers=%d full=%d\n", n_layer, n_full);
+
+    // whether the graph allocator gave two tensors of one graph shared memory
+    const auto overlap = [](const ggml_tensor * x, const ggml_tensor * y) {
+        const char * xd = (const char *) x->data;
+        const char * yd = (const char *) y->data;
+        return xd != nullptr && yd != nullptr && xd < yd + ggml_nbytes(y) && yd < xd + ggml_nbytes(x);
+    };
+
+    std::vector<llama_context_ptr> ctxs;
+    for (const uint32_t rows : { 1u, 4u, 16u }) {
+        llama_context_params ctx_params = llama_context_default_params();
+        ctx_params.n_ctx            = 0;
+        ctx_params.n_threads        = 4;
+        ctx_params.n_threads_batch  = 4;
+        ctx_params.n_ubatch         = 64;
+        ctx_params.n_ubatch_reserve = 1;
+        ctx_params.flash_attn_type  = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+        if (!lctx) {
+            LOG_ERR("%s: failed to create the context of %u rows\n", __func__, rows);
+            return 1;
+        }
+        ggml_cgraph * gf = llama_graph_reserve(lctx.get(), rows, 1, rows);
+        if (!gf) {
+            LOG_ERR("%s: failed to reserve the graph of %u rows\n", __func__, rows);
+            return 1;
+        }
+        // the real graph allocator's addresses for the whole graph, buffer reuse included
+        ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_cpu_buffer_type());
+        if (!ggml_gallocr_alloc_graph(galloc, gf)) {
+            LOG_ERR("%s: failed to allocate the graph of %u rows\n", __func__, rows);
+            return 1;
+        }
+        int alloc_launches = 0, alloc_src = 0, alloc_add = 0, alloc_refuse = 0;
+        int ssm_conv = 0, fuse = 0, adjacent = 0, lifted = 0, refuse = 0, none = 0, bad_lift = 0;
+        std::map<std::string, int> reasons;
+        std::map<std::string, int> lifts;
+        const int n_nodes = ggml_graph_n_nodes(gf);
+        for (int i = 0; i < n_nodes; i++) {
+            if (ggml_graph_node(gf, i)->op != GGML_OP_SSM_CONV) {
+                continue;
+            }
+            ssm_conv++;
+            const ggml_cl_conv_add_plan plan = ggml_cl_conv_add_match(gf, i);
+            if (plan.verdict == GGML_CL_CONV_ADD_REFUSE) {
+                refuse++;
+                reasons[plan.reason != nullptr ? plan.reason : "null"]++;
+                continue;
+            }
+            if (plan.verdict != GGML_CL_CONV_ADD_FUSE) {
+                none++;
+                continue;
+            }
+            fuse++;
+            const int first = (plan.i_view >= 0 ? plan.i_view : i) + 1;
+            if (plan.i_add == first) {
+                adjacent++;
+                continue;
+            }
+            lifted++;
+            const ggml_tensor * conv = ggml_graph_node(gf, i);
+            const ggml_tensor * view = ggml_graph_node(gf, plan.i_view);
+            std::string sig;
+            for (int k = first; k < plan.i_add; k++) {
+                const ggml_tensor * h = ggml_graph_node(gf, k);
+                sig += std::string(sig.empty() ? "" : " ") + ggml_op_name(h->op);
+                if (ggml_cl_conv_add_reads(h, conv) || ggml_cl_conv_add_reads(h, view)) {
+                    bad_lift++;
+                }
+            }
+            if (ggml_graph_node(gf, plan.i_add - 1) != plan.residual) {
+                bad_lift++;
+            }
+            lifts[sig]++;
+            const ggml_tensor * add = ggml_graph_node(gf, plan.i_add);
+            for (int k = first; k < plan.i_add; k++) {
+                const ggml_tensor * h = ggml_graph_node(gf, k);
+                if (h->op != GGML_OP_CONT && h->op != GGML_OP_MUL) {
+                    continue;
+                }
+                alloc_launches += h->data != nullptr;
+                alloc_src += overlap(h, conv->src[0]) || overlap(h, conv->src[1]);
+            }
+            // the fused launch reads the conv's sources and the residual and writes the ADD's result: over the
+            // residual only in place. A lifted result nothing reads any more may lie there (the ADD runs last).
+            alloc_add += overlap(add, conv->src[0]) || overlap(add, conv->src[1]) ||
+                         (overlap(add, plan.residual) && add->data != plan.residual->data);
+            alloc_refuse += ggml_cl_conv_add_lift_refuse(gf, i, plan, overlap, nullptr) != nullptr;
+        }
+        printf("conv-add-cell rows=%u alloc launches=%d over_src=%d add_over=%d refuse=%d\n", rows, alloc_launches,
+               alloc_src, alloc_add, alloc_refuse);
+        ggml_gallocr_free(galloc);
+        printf("conv-add-cell rows=%u ssm_conv=%d fuse=%d adjacent=%d lifted=%d refuse=%d none=%d bad_lift=%d\n",
+               rows, ssm_conv, fuse, adjacent, lifted, refuse, none, bad_lift);
+        for (const auto & r : reasons) {
+            printf("conv-add-cell rows=%u refuse=%s n=%d\n", rows, r.first.c_str(), r.second);
+        }
+        for (const auto & l : lifts) {
+            printf("conv-add-cell rows=%u lift=%s n=%d\n", rows, l.first.c_str(), l.second);
+        }
+        fflush(stdout);
+        ctxs.push_back(std::move(lctx));
+    }
+    return 0;
+}
+
+// 0293: the dynamic-tap convolution's cell. GGML_OPENCL_DYN_CONV is read by the model's reader site
+// (src/models/inkling2.cpp, convolve()) into a function-local static, so ONE process reads ONE text. The model is the
+// file's tiny inkling2_loop one at its own geometry: the K and V convolutions of its full-attention layer are
+// dynamic-tap sites. Without -b no layer has a device: every layer is the CPU's, whose registry declares no
+// GGML_DYN_CONV_CAPABILITY_PROC, so the model keeps the chain and its line says why. With -b <device> the layers are
+// that device's (the card's row: the OpenCL backend declares the capability and the graph carries the op). One line
+// a row count - the DYN_CONV, SSM_CONV, CONT and MUL nodes, the node count, an FNV-1a 64 signature of the node
+// sequence's op names - then every line of the run that names the op or the switch. This mode has no parse of its
+// own, no getenv and no setenv; the context is the switch cell's.
+static int test_dyn_conv_cell(const size_t seed, const float stdev, const char * target_backend) {
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_INKLING2_LOOP, true);
+
+    llama_model_params model_params = llama_model_default_params();
+    model_params.progress_callback = silent_model_load_progress;
+    ggml_backend_dev_t devs[2] = { nullptr, nullptr };   // none: every layer stays the CPU's
+    if (target_backend != nullptr) {
+        devs[0] = ggml_backend_dev_by_name(target_backend);
+        if (devs[0] == nullptr) {
+            LOG_ERR("%s: no device named %s\n", __func__, target_backend);
+            return 1;
+        }
+    }
+    model_params.devices = devs;
+
+    tensor_data_params tensor_params = { seed, stdev };
+    llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tensor_params, model_params));
+    if (!model) {
+        LOG_ERR("%s: failed to create the inkling2_loop model\n", __func__);
+        return 1;
+    }
+
+    std::vector<llama_context_ptr> ctxs;
+    for (const uint32_t rows : { 1u, 4u, 16u }) {
+        g_switch_cell_log.clear();
+
+        llama_context_params ctx_params = llama_context_default_params();
+        ctx_params.n_ctx           = 0;
+        ctx_params.n_threads       = 4;
+        ctx_params.n_threads_batch = 4;
+        ctx_params.n_ubatch        = 64;
+        ctx_params.n_ubatch_reserve = 1;
+        ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+        if (!lctx) {
+            LOG_ERR("%s: failed to create the context of %u rows\n", __func__, rows);
+            return 1;
+        }
+
+        ggml_cgraph * gf = llama_graph_reserve(lctx.get(), rows, 1, rows);
+        if (!gf) {
+            LOG_ERR("%s: failed to reserve the graph of %u rows\n", __func__, rows);
+            return 1;
+        }
+        int dyn_conv = 0, ssm_conv = 0, cont = 0, mul = 0;
+        uint64_t sig = 14695981039346656037ull;
+        const int n_nodes = ggml_graph_n_nodes(gf);
+        for (int i = 0; i < n_nodes; i++) {
+            const ggml_tensor * node = ggml_graph_node(gf, i);
+            dyn_conv += node->op == GGML_OP_DYN_CONV ? 1 : 0;
+            ssm_conv += node->op == GGML_OP_SSM_CONV ? 1 : 0;
+            cont     += node->op == GGML_OP_CONT     ? 1 : 0;
+            mul      += node->op == GGML_OP_MUL      ? 1 : 0;
+            for (const char * p = ggml_op_desc(node); *p != '\0'; ++p) {
+                sig ^= (unsigned char) *p;
+                sig *= 1099511628211ull;
+            }
+            sig ^= (unsigned char) ';';
+            sig *= 1099511628211ull;
+        }
+        printf("dyn-conv-cell rows=%u dyn_conv=%d ssm_conv=%d cont=%d mul=%d nodes=%d sig=%016llx\n",
+               rows, dyn_conv, ssm_conv, cont, mul, n_nodes, (unsigned long long) sig);
+        fflush(stdout);
+        ctxs.push_back(std::move(lctx));
+    }
+
+    g_switch_cell_log.flush();
+    std::vector<std::string> lines;
+    for (const std::string & line : g_switch_cell_log.all) {
+        if (line.find("op=DYN_CONV") != std::string::npos || line.find("GGML_OPENCL_DYN_CONV=") != std::string::npos) {
+            lines.push_back(line);
+        }
+    }
+    printf("dyn-conv-cell lines=%zu\n", lines.size());
+    for (const std::string & line : lines) {
+        printf("dyn-conv-cell line: %s\n", line.c_str());
+    }
+    fflush(stdout);
+    return 0;
+}
+
+// The FA port's sources on the model path. The port's switch and the layer guard are read by the
+// model's reader sites (src/models/inkling2.cpp) into function-local statics, so ONE process reads
+// ONE text: the runner sets GGML_OPENCL_FA_PORT and, for the guard-0 form, GGML_OPENCL_FA_PORT_RED=5.
+// This mode has no parse of its own, no getenv and no setenv; it prints what the reserved graph
+// holds. The model is the file's tiny inkling2_loop one, with no device (every layer is the CPU's,
+// whose registry declares no "ggml_backend_flash_attn_port_sources", so the guarded form attaches
+// nothing), a context with flash attention enabled and n_ubatch 64. The port's graph is a prompt
+// batch's only: rows > 8 attach the sources, 1 and 2 rows keep today's graph whatever the switches
+// say. The guard-0 form attaches the sources on a CPU layer too; the CPU's supports_op answers yes
+// for the src 6/7 indexed bias and does not read the port's sources, so fa_port_settle keeps them.
+// The guarded form has no source at all and the op takes today's table.
+// The device-free asserts are on the slot assignment: the RED form has port_src == flash_nodes at
+// rows 9 and 16 (every attention node attached) and port_src 0 at rows 1 and 2, and the tree before
+// the slot assignment aborts the rows-9 reserve; the guarded form has port_src 0 at every row.
+// The dense fallback is not a device-free assertion - it needs a layer backend whose supports_op
+// declines the port op. This cell keeps every layer on the CPU (model_params.devices =
+// {nullptr}), so -b adds nothing and no device can produce a fallback node here: the CPU's
+// supports_op keeps the port's sources. That decision (fa_port_settle) is pinned device-free in
+// test-backend-ops' mock-registry cases. The RED form:
+//   GGML_OPENCL_FA_PORT=1 GGML_OPENCL_FA_PORT_RED=5 build/bin/test-llama-archs -s 1 --fa-port-cell
+// prints port_src 4 at rows 9 and 16, 0 at rows 1 and 2, and dense_fallback 0 everywhere.
+// One line a row count: the FLASH_ATTN nodes carrying the port's per-query sinks (src[18]), the
+// dense fallback nodes (kq_mask_rel_pos), all FLASH_ATTN nodes, the FLASH_ATTN nodes whose indexed
+// bias is upstream's (bias_slots), and the node count. The context is kept alive to the end of the
+// mode, as the switch cell's is.
+// bias_slots is asserted, in both forms and at every row count: every flash attention node of the
+// model carries its bias as ggml_flash_attn_ext_set_bias puts it - the table F32 at src[6] with the
+// bins on dim 0 and the heads on dim 1 ([n_bins, n_head, rows]), the bins I32 at src[7], one per
+// (key, row) - and no other source holds a table. A port op that kept its table elsewhere (the form
+// before, at src 12/13 with an op-param flag), or a head-major table, fails it.
+static int test_fa_port_cell(const size_t seed, const float stdev) {
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_INKLING2_LOOP, true);
+
+    llama_model_params model_params = llama_model_default_params();
+    model_params.progress_callback = silent_model_load_progress;
+    ggml_backend_dev_t devs[1] = { nullptr };   // no device: every layer stays the CPU's
+    model_params.devices = devs;
+
+    tensor_data_params tensor_params = { seed, stdev };
+    llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tensor_params, model_params));
+    if (!model) {
+        LOG_ERR("%s: failed to create the inkling2_loop model\n", __func__);
+        return 1;
+    }
+
+    std::vector<llama_context_ptr> ctxs;
+    for (const uint32_t rows : { 1u, 2u, 9u, 16u }) {
+        llama_context_params ctx_params = llama_context_default_params();
+        ctx_params.n_ctx           = 0;
+        ctx_params.n_threads       = 4;
+        ctx_params.n_threads_batch = 4;
+        ctx_params.n_ubatch        = 64;
+        ctx_params.n_ubatch_reserve = 1;   // the construction reserves stay one row
+        ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+        if (!lctx) {
+            LOG_ERR("%s: failed to create the context of %u rows\n", __func__, rows);
+            return 1;
+        }
+
+        ggml_cgraph * gf = llama_graph_reserve(lctx.get(), rows, 1, rows);
+        if (!gf) {
+            LOG_ERR("%s: failed to reserve the graph of %u rows\n", __func__, rows);
+            return 1;
+        }
+        int port_src = 0, dense_fallback = 0, flash_nodes = 0, bias_slots = 0;
+        const int n_nodes = ggml_graph_n_nodes(gf);
+        for (int i = 0; i < n_nodes; i++) {
+            const ggml_tensor * node = ggml_graph_node(gf, i);
+            if (node->op == GGML_OP_FLASH_ATTN_EXT) {
+                flash_nodes++;
+                port_src += node->src[18] != nullptr ? 1 : 0;   // the port's per-query sinks
+                const ggml_tensor * q  = node->src[0];
+                const ggml_tensor * m  = node->src[3];
+                const ggml_tensor * bt = node->src[6];
+                const ggml_tensor * bi = node->src[7];
+                bool other_table = false;   // an F32 3-D source past the sinks other than the table
+                for (int s = 8; s < GGML_MAX_SRC; ++s) {
+                    const ggml_tensor * x = node->src[s];
+                    other_table = other_table || (x != nullptr && x->type == GGML_TYPE_F32 && x->ne[2] > 1 && s != 18);
+                }
+                bias_slots += bt != nullptr && bi != nullptr && m != nullptr &&
+                    bt->type == GGML_TYPE_F32 && bi->type == GGML_TYPE_I32 &&
+                    bt->ne[1] == q->ne[2] && bt->ne[2] == q->ne[1]*q->ne[3] &&
+                    bi->ne[0] == m->ne[0] && bi->ne[1] == bt->ne[2] && !other_table ? 1 : 0;
+            }
+            dense_fallback += strcmp(node->name, "kq_mask_rel_pos") == 0 ? 1 : 0;
+        }
+        printf("fa-port-cell rows=%u port_src=%d dense_fallback=%d flash_nodes=%d bias_slots=%d nodes=%d\n",
+               rows, port_src, dense_fallback, flash_nodes, bias_slots, n_nodes);
+        fflush(stdout);
+        if (flash_nodes == 0 || bias_slots != flash_nodes) {
+            LOG_ERR("%s: %d of %d flash attention nodes carry the indexed bias as set_bias puts it\n",
+                    __func__, bias_slots, flash_nodes);
+            return 1;
+        }
+        ctxs.push_back(std::move(lctx));   // its graph must stay allocated
+    }
+    return 0;
+}
+
+// lead 1b: the residual-stack writes. The model copies a block's state [n_embd, n_tokens] into one row of
+// the stack's [n_embd, n_slot + 1, n_tokens] store - a strided view whose rows are n_embd floats at the
+// stack's row stride, so the copy dispatch's rows kernel is the one that fits it: the dispatch asks the
+// pure route function in ggml-opencl-cpy-route.h, GGML_CL_CPY_ROUTE_ROWS wants the two sides' four
+// dimensions equal, dim 0 contiguous on both, and dim 0 at least 256 long. A source left
+// two-dimensional against the three-dimensional destination fails the shape term, so the copy takes the
+// generic per-element kernel: on Xe four 64-bit div/mod an element, the decode's largest per-launch
+// cost. One line a row count: how many copies write a stack row, how many the route function sends to
+// the rows kernel (it is the dispatch's own predicate, not a copy of it), and the nodes. CPU only.
+static int test_res_copy_cell(const size_t seed, const float stdev) {
+    // the rows kernel wants dim 0 at least 256 long; the tiny fixture's default is 128, so the model is
+    // asked for 256 (the switch cell's geometry): the assertion is the product's condition, not the fixture's
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_INKLING2_LOOP, true, 256, GGML_LOOP_CONTROL_RANK);
+
+    llama_model_params model_params = llama_model_default_params();
+    model_params.progress_callback = silent_model_load_progress;
+    ggml_backend_dev_t devs[1] = { nullptr };   // no device: every layer stays the CPU's
+    model_params.devices = devs;
+
+    tensor_data_params tensor_params = { seed, stdev };
+    llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tensor_params, model_params));
+    if (!model) {
+        LOG_ERR("%s: failed to create the inkling2_loop model\n", __func__);
+        return 1;
+    }
+
+    int failed = 0;
+    std::vector<llama_context_ptr> ctxs;
+    for (const uint32_t rows : { 1u, 2u, 9u, 16u }) {
+        llama_context_params ctx_params = llama_context_default_params();
+        ctx_params.n_ctx           = 0;
+        ctx_params.n_threads       = 4;
+        ctx_params.n_threads_batch = 4;
+        ctx_params.n_ubatch        = 64;
+        ctx_params.n_ubatch_reserve = 1;
+        ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+        if (!lctx) {
+            LOG_ERR("%s: failed to create the context of %u rows\n", __func__, rows);
+            return 1;
+        }
+
+        ggml_cgraph * gf = llama_graph_reserve(lctx.get(), rows, 1, rows);
+        if (!gf) {
+            LOG_ERR("%s: failed to reserve the graph of %u rows\n", __func__, rows);
+            return 1;
+        }
+        int res_copies = 0, rows_ok = 0;
+        const int n_nodes = ggml_graph_n_nodes(gf);
+        for (int i = 0; i < n_nodes; i++) {
+            const ggml_tensor * node = ggml_graph_node(gf, i);
+            if (node->op != GGML_OP_CPY) {
+                continue;
+            }
+            const ggml_tensor * s0 = node->src[0];
+            const ggml_tensor * s1 = node->src[1];
+            // the destination is one row of a stack: dim 1 is a single row, dim 0 is contiguous, and
+            // the row stride repeats over the stack's rows above it (so the view is not contiguous)
+            if (s1->ne[1] != 1 || s1->ne[2] < 2 || s1->nb[1] != (size_t) s1->ne[0] * sizeof(float) ||
+                s1->nb[2] == s1->nb[1] || s0->type != GGML_TYPE_F32 || s1->type != GGML_TYPE_F32 ||
+                ggml_nelements(s0) != ggml_nelements(s1)) {
+                continue;
+            }
+            res_copies++;
+            // the dispatch's own kernel choice, fed the node's real shapes and strides
+            struct ggml_cl_cpy_route_args rt;
+            memset(&rt, 0, sizeof(rt));
+            rt.ts0 = (int) s0->type;
+            rt.ts1 = (int) s1->type;
+            rt.ne0 = s0->ne; rt.nb0 = s0->nb;
+            rt.nelem0 = (uint64_t) ggml_nelements(s0);
+            rt.ne1 = s1->ne; rt.nb1 = s1->nb;
+            rt.nelem1 = (uint64_t) ggml_nelements(s1);
+            rt.flat_on = 1; rt.t01_on = 1;
+            rt.has_flat = 1; rt.has_rows = 1; rt.has_pack = 1; rt.has_t01 = 1;
+            if (ggml_cl_cpy_route(&rt) == GGML_CL_CPY_ROUTE_ROWS) {
+                rows_ok++;
+            }
+        }
+        printf("res-copy-cell rows=%u res_copies=%d rows_ok=%d nodes=%d\n",
+               rows, res_copies, rows_ok, n_nodes);
+        fflush(stdout);
+        // one row is the first token: the chain's stack writes only start above the first, so that row
+        // count asserts the absence of copies, a wider batch asserts that each one is a rows copy
+        if ((rows > 1 && res_copies == 0) || rows_ok != res_copies) {
+            failed = 1;
+        }
+        ctxs.push_back(std::move(lctx));   // its graph must stay allocated
+    }
+    return failed;
+}
+
+// the merged q/k/v band views, on the product's own graph. On the card the fused arm cuts
+// the merged [n_embd, n_tokens] destination into 2-D bands and the graph's tail reshapes them to
+// 3-D; a band's row stride is the merged tensor's, not the band's, so ggml refuses the reshape
+// (ggml_reshape_3d's contiguity assert). The arm's gate asks the layer backend's registry for its
+// capability (ggml-opencl/qkv_fuse_gate.h), which no device of this host declares, so this cell
+// answers that one name for the CPU device's registry and leaves every other answer to the CPU's
+// own: the graph is the CPU's, the arm is the card's. The fixture sets attention.clamp_kqv 1.0 for
+// every arch, which refuses the arm by itself; the product's gpt-oss file carries no such key (its
+// clamp is 0), so the cell clears it. One line a row count: the merged op's nodes and the shape and
+// stride of every band view of it. Then the arm's logits against the chain's, flash attention off
+// and on - the ROPE and the attention kernels of the CPU read the views' strides. The arm is a
+// decode step's shape (one column), so rows 2 and 20 must build no fused node at all, and the
+// numbers are taken one token a call.
+static int g_qkv_arm_declares = 1;
+
+static void * qkv_arm_reg_proc(ggml_backend_reg_t reg, const char * name) {
+    if (strcmp(name, GGML_QKV_FUSE_CAPABILITY_PROC) == 0) {
+        return (void *) &g_qkv_arm_declares;
+    }
+    (void) reg;
+    return nullptr;   // the CPU's registry answers no other name
+}
+
+// the card's declaration, device-free: the CPU device answers the merged matvec's capability name
+struct qkv_arm_reg_scope {
+    struct ggml_backend_reg     reg = {};
+    struct ggml_backend_device * dev = nullptr;
+    ggml_backend_reg_t           saved = nullptr;
+
+    qkv_arm_reg_scope() {
+        dev = (struct ggml_backend_device *) ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        GGML_ASSERT(dev != nullptr);
+        saved = dev->reg;
+        reg = *saved;                        // the CPU's own registry, one answer replaced
+        reg.iface.get_proc_address = qkv_arm_reg_proc;
+        dev->reg = &reg;
+    }
+
+    ~qkv_arm_reg_scope() {
+        dev->reg = saved;
+    }
+};
+
+static int test_qkv_arm_cell(const size_t seed, const float stdev) {
+    if (!ggml_qkv_fuse_knob_on()) {
+        printf("FAIL: qkv-arm-cell: the knob is off (GGML_OPENCL_FUSE_QKV_MUL)\n");
+        return 1;
+    }
+
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_OPENAI_MOE, true);
+    {
+        kv_writer ms(LLM_ARCH_OPENAI_MOE, gguf_ctx.get());
+        ms.add_kv(LLM_KV_ATTENTION_CLAMP_KQV, 0.0f);
+    }
+
+    llama_model_params model_params = llama_model_default_params();
+    model_params.progress_callback = silent_model_load_progress;
+    ggml_backend_dev_t devs[1] = { nullptr };   // no device: every layer stays the CPU's
+    model_params.devices = devs;
+
+    tensor_data_params tensor_params = { seed, stdev, false };
+    llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tensor_params, model_params));
+    if (!model) {
+        LOG_ERR("%s: failed to create the gpt-oss model\n", __func__);
+        return 1;
+    }
+
+    int failed = 0;
+
+    // the graph itself: one reservation a row count, the arm on
+    {
+        qkv_arm_reg_scope scope;
+        std::vector<llama_context_ptr> ctxs;
+        for (const uint32_t rows : { 1u, 2u, 20u }) {
+            llama_context_params ctx_params = llama_context_default_params();
+            ctx_params.n_ctx            = 0;
+            ctx_params.n_threads        = 4;
+            ctx_params.n_threads_batch  = 4;
+            ctx_params.n_ubatch         = 64;
+            ctx_params.n_ubatch_reserve = 1;
+            llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+            if (!lctx) {
+                LOG_ERR("%s: failed to create the context of %u rows\n", __func__, rows);
+                return 1;
+            }
+            ggml_cgraph * gf = llama_graph_reserve(lctx.get(), rows, 1, rows);
+            if (!gf) {
+                LOG_ERR("%s: failed to reserve the graph of %u rows\n", __func__, rows);
+                return 1;
+            }
+            int fused_qkv = 0, bands = 0;
+            const int n_nodes = ggml_graph_n_nodes(gf);
+            for (int i = 0; i < n_nodes; i++) {
+                const ggml_tensor * node = ggml_graph_node(gf, i);
+                if (node->op == GGML_OP_QKV_FUSE) {
+                    fused_qkv++;
+                    continue;
+                }
+                if (node->op != GGML_OP_VIEW || node->src[0] == nullptr || node->src[0]->op != GGML_OP_QKV_FUSE) {
+                    continue;
+                }
+                bands++;
+                printf("qkv-arm-cell rows=%u band ne=[%" PRId64 ",%" PRId64 ",%" PRId64 "] nb=[%zu,%zu,%zu] cont=%d\n",
+                       rows, node->ne[0], node->ne[1], node->ne[2],
+                       node->nb[0], node->nb[1], node->nb[2], ggml_is_contiguous(node) ? 1 : 0);
+            }
+            printf("qkv-arm-cell rows=%u qkv_fuse=%d bands=%d nodes=%d\n", rows, fused_qkv, bands, n_nodes);
+            fflush(stdout);
+            // one column is the arm's shape: above it the graph keeps the three matvecs
+            if (rows == 1 && (fused_qkv == 0 || bands != 3*fused_qkv)) {
+                printf("FAIL: qkv-arm-cell rows=1: the merged arm did not build its three bands\n");
+                failed = 1;
+            }
+            if (rows != 1 && (fused_qkv != 0 || bands != 0)) {
+                printf("FAIL: qkv-arm-cell rows=%u: the merged arm is a decode step's shape, %d nodes at %u rows\n",
+                       rows, fused_qkv, rows);
+                failed = 1;
+            }
+            ctxs.push_back(std::move(lctx));   // its graph must stay allocated
+        }
+    }
+
+    // the numbers: the arm's graph against the chain's, flash attention off and on
+    std::vector<llama_token> tokens;
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    for (uint32_t i = 0; i < 20; i++) {
+        tokens.push_back((llama_token) (1 + i % (n_vocab - 1)));
+    }
+    auto logits_of = [&](const bool arm, const bool fa, const char * what) {
+        std::unique_ptr<qkv_arm_reg_scope> scope;
+        if (arm) {
+            scope = std::make_unique<qkv_arm_reg_scope>();
+        }
+        llama_context_params ctx_params = llama_context_default_params();
+        ctx_params.n_ctx            = 0;
+        ctx_params.n_threads        = 4;
+        ctx_params.n_threads_batch  = 4;
+        ctx_params.n_ubatch         = 64;
+        ctx_params.n_ubatch_reserve = 1;
+        ctx_params.flash_attn_type  = fa ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
+        llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+        if (!lctx) {
+            throw std::runtime_error(std::string("failed to create the ") + what + " context");
+        }
+        // one token a call: a single token is the arm's shape, a longer batch is the chain's
+        std::vector<float> ret;
+        ret.reserve(tokens.size()*n_vocab);
+        GGML_ASSERT(tokens.size() <= llama_n_ctx(lctx.get()));
+        for (uint32_t pos = 0; pos < tokens.size(); pos++) {
+            common_batch batch(lctx.get());
+            batch.add(tokens[pos], pos, 0, true);
+            if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                throw std::runtime_error(std::string("failed to decode a token of the ") + what + " run");
+            }
+            const float * logits_ith = llama_get_logits_ith(lctx.get(), 0);
+            for (uint32_t j = 0; j < n_vocab; j++) {
+                ret.push_back(logits_ith[j]);
+            }
+        }
+        return ret;
+    };
+    for (const bool fa : { false, true }) {
+        const std::vector<float> chain = logits_of(false, fa, "chain");
+        const std::vector<float> arm   = logits_of(true,  fa, "arm");
+        const double err = chain.size() == arm.size() ? nmse(chain, arm) : -1.0;
+        printf("qkv-arm-cell fa=%d tokens=%zu chain=%zu arm=%zu nmse=%.3e\n",
+               fa ? 1 : 0, tokens.size(), chain.size(), arm.size(), err);
+        fflush(stdout);
+        if (chain.size() != arm.size() || !(err <= 1e-9)) {
+            printf("FAIL: qkv-arm-cell fa=%d: the arm's logits differ from the chain's\n", fa ? 1 : 0);
+            failed = 1;
+        }
+    }
+
+    return failed;
+}
+
+// 0295: the conv state store's small source (the direct layout, C4). The store (llama-graph.cpp,
+// build_conv_state_store) copies, from the conv's input x [n_cols + T, C, S], the last n_cols columns (n_rs_seq 0) or
+// K = n_rs_seq + 1 windows of n_cols columns, the last one ending at x's last column (the rollback slots). In the
+// direct layout the op does not read x, and the store is handed llm_graph_conv_store_src(): the history and only the
+// last m tokens of cur, m = min(T, n_rs_seq + n_cols). This cell builds x as convolve() builds it and the small source
+// with the product's function, computes both on the CPU and compares every byte of every window the store reads from
+// each, and the source's width. The windows are build_conv_state_store's arithmetic, restated here: a RULE test (the
+// store itself needs a recurrent memory context; test-conv-direct's T4-S C3 pins that function's bytes, so a change
+// to its arithmetic is seen there). The card runs the store itself: --rs-rollback -b <device>, the switch at direct.
+// One line a cell (n_rs_seq 0 and 3, 1..8 and 1024 tokens, one and two sequences), then the count. Red at 0295: the
+// source is a stub that returns null.
+static int test_conv_store_cell(const size_t seed) {
+    const int64_t n_cols = 3, C = 64, C_all = 80, offset = 8;
+    std::mt19937 rng((uint32_t) seed);
+    std::uniform_real_distribution<float> u(-1.0f, 1.0f);
+    int n_cells = 0, n_bad = 0;
+    for (const uint32_t n_rs : { 0u, 3u }) {
+        const int64_t K = (int64_t) n_rs + 1;
+        for (const int64_t T : { 1, 2, 3, 4, 5, 6, 7, 8, 1024 }) {
+            for (const int64_t S : { 1, 2 }) {
+                ggml_init_params params = { 64*1024*1024, nullptr, false };
+                ggml_context_ptr ctx(ggml_init(params));
+                // the history a channel view of a wider state row, as convolve() takes it
+                ggml_tensor * rows = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, n_cols, C_all, S);
+                ggml_tensor * cur  = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, C, T*S);
+                for (ggml_tensor * t : { rows, cur }) {
+                    float * d = (float *) t->data;
+                    for (int64_t i = 0; i < ggml_nelements(t); ++i) {
+                        d[i] = u(rng);
+                    }
+                }
+                ggml_tensor * past = ggml_view_3d(ctx.get(), rows, n_cols, C, S, rows->nb[1], rows->nb[2],
+                                                  offset*rows->nb[1]);
+                // x as convolve() builds it (src/models/inkling2.cpp), the small source as the product builds it
+                ggml_tensor * x  = ggml_concat(ctx.get(), past,
+                                               ggml_transpose(ctx.get(), ggml_reshape_3d(ctx.get(), cur, C, T, S)), 0);
+                ggml_tensor * xs = llm_graph_conv_store_src(ctx.get(), past, cur, T, S, n_rs);
+                const int64_t m_want = std::min<int64_t>(T, (int64_t) n_rs + n_cols);
+                n_cells++;
+                if (xs == nullptr) {
+                    printf("conv-store-cell n_rs_seq=%u T=%lld S=%lld m=%lld: FAIL (no source)\n", n_rs, (long long) T,
+                           (long long) S, (long long) m_want);
+                    n_bad++;
+                    continue;
+                }
+                ggml_cgraph * gf = ggml_new_graph(ctx.get());
+                ggml_build_forward_expand(gf, x);
+                ggml_build_forward_expand(gf, xs);
+                ggml_graph_compute_with_ctx(ctx.get(), gf, 2);
+                // the first column of each window the store reads from a source of n + n_cols columns, slot order
+                auto windows = [&](const ggml_tensor * src) {
+                    std::vector<int64_t> first;
+                    const int64_t n = src->ne[0] - n_cols;
+                    if (n_rs == 0) {
+                        first.push_back(n);
+                        return first;
+                    }
+                    const int64_t Kw = std::min(n, K);
+                    for (int64_t w = 0; w < Kw; ++w) {
+                        first.push_back(n - (Kw - 1) + w);
+                    }
+                    return first;
+                };
+                const std::vector<int64_t> fx = windows(x);
+                const std::vector<int64_t> fs = windows(xs);
+                int64_t differ = 0;
+                if (fx.size() == fs.size()) {
+                    for (size_t w = 0; w < fx.size(); ++w) {
+                        for (int64_t s = 0; s < S; ++s) {
+                            for (int64_t c = 0; c < C; ++c) {
+                                for (int64_t j = 0; j < n_cols; ++j) {
+                                    const char * a = (const char *) x->data + (fx[w] + j)*x->nb[0] + c*x->nb[1] + s*x->nb[2];
+                                    const char * b = (const char *) xs->data + (fs[w] + j)*xs->nb[0] + c*xs->nb[1] + s*xs->nb[2];
+                                    differ += std::memcmp(a, b, sizeof(float)) != 0 ? 1 : 0;
+                                }
+                            }
+                        }
+                    }
+                }
+                const bool ok = xs->ne[0] == n_cols + m_want && xs->ne[1] == C && xs->ne[2] == S &&
+                                fx.size() == fs.size() && differ == 0;
+                printf("conv-store-cell n_rs_seq=%u T=%lld S=%lld m=%lld cols=%lld windows=%zu/%zu differ=%lld: %s\n",
+                       n_rs, (long long) T, (long long) S, (long long) m_want, (long long) xs->ne[0], fs.size(),
+                       fx.size(), (long long) differ, ok ? "ok" : "FAIL");
+                n_bad += ok ? 0 : 1;
+            }
+        }
+    }
+    printf("conv-store-cell: %d cells, %d failed\n", n_cells, n_bad);
+    fflush(stdout);
+    return n_bad == 0 ? 0 : 1;
+}
+// 0362: the conv state store's lines: every line of the run that names the op or a switch the model reads around it
+static void conv_store_cell_lines(const char * tag) {
+    g_switch_cell_log.flush();
+    std::vector<std::string> lines;
+    for (const std::string & line : g_switch_cell_log.all) {
+        if (line.find("op=CONV_STORE") != std::string::npos || line.find("op=CONV_STATE_STORE") != std::string::npos ||
+            line.find("GGML_OPENCL_CONV_STORE=") != std::string::npos || line.find("op=DYN_CONV") != std::string::npos ||
+            line.find("GGML_OPENCL_DYN_CONV=") != std::string::npos) {
+            lines.push_back(line);
+        }
+    }
+    printf("%s lines=%zu\n", tag, lines.size());
+    for (const std::string & line : lines) {
+        printf("%s line: %s\n", tag, line.c_str());
+    }
+    fflush(stdout);
+}
+
+static llama_model_ptr conv_store_cell_model(llm_arch arch, const size_t seed, const float stdev, const char * target_backend) {
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true);
+    llama_model_params model_params = llama_model_default_params();
+    model_params.progress_callback = silent_model_load_progress;
+    ggml_backend_dev_t devs[2] = { nullptr, nullptr };   // none: every layer stays the CPU's
+    if (target_backend != nullptr) {
+        devs[0] = ggml_backend_dev_by_name(target_backend);
+        if (devs[0] == nullptr) {
+            LOG_ERR("%s: no device named %s\n", __func__, target_backend);
+            return nullptr;
+        }
+    }
+    model_params.devices = devs;
+    tensor_data_params tensor_params = { seed, stdev };
+    return llama_model_ptr(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tensor_params, model_params));
+}
+
+// 0362: the conv state store's grouping cell (C5). GGML_OPENCL_CONV_STORE (and GGML_OPENCL_DYN_CONV, which the caller
+// may set too) is read by the model's reader sites (src/models/inkling2.cpp) into function-local statics, so ONE
+// process reads ONE text. The model is the file's tiny inkling2_loop one (a layer built twice in a graph: the loop's
+// core); the context has n_rs_seq 3 (K 4, the served dspark 3), so the op is the layer's store below 6 rows. Without -b
+// no layer has a device: the CPU's registry declares no GGML_CONV_STORE_CAPABILITY_PROC, so the model keeps each
+// site's store and its line says why; with -b <device> the layers are that device's (the card's row); a build with
+// GGML_CONV_STORE_RED 20 drops the guard so the CPU runs the op. One line a row count (1 .. 6 and 64): the
+// CONV_STATE_STORE nodes, the SET_ROWS nodes into a recurrent state (cache_r_l*), the ARANGE, CONCAT and CPY nodes,
+// the node count and an FNV-1a 64 signature of the node sequence's op names; then every line of the run that names the
+// op or a switch it reads. This mode has no parse of its own, no getenv and no setenv.
+static int test_conv_store_group_cell(const size_t seed, const float stdev, const char * target_backend) {
+    llama_model_ptr model = conv_store_cell_model(LLM_ARCH_INKLING2_LOOP, seed, stdev, target_backend);
+    if (!model) {
+        LOG_ERR("%s: failed to create the inkling2_loop model\n", __func__);
+        return 1;
+    }
+
+    std::vector<llama_context_ptr> ctxs;
+    for (const uint32_t rows : { 1u, 2u, 3u, 4u, 5u, 6u, 64u }) {
+        g_switch_cell_log.clear();
+
+        llama_context_params ctx_params = llama_context_default_params();
+        ctx_params.n_ctx           = 0;
+        ctx_params.n_threads       = 4;
+        ctx_params.n_threads_batch = 4;
+        ctx_params.n_ubatch        = 64;
+        ctx_params.n_ubatch_reserve = 1;
+        ctx_params.n_rs_seq        = 3;
+        ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+        if (!lctx) {
+            LOG_ERR("%s: failed to create the context of %u rows\n", __func__, rows);
+            return 1;
+        }
+
+        ggml_cgraph * gf = llama_graph_reserve(lctx.get(), rows, 1, rows);
+        if (!gf) {
+            LOG_ERR("%s: failed to reserve the graph of %u rows\n", __func__, rows);
+            return 1;
+        }
+        int store = 0, set_rows_r = 0, arange = 0, concat = 0, cpy = 0;
+        uint64_t sig = 14695981039346656037ull;
+        const int n_nodes = ggml_graph_n_nodes(gf);
+        for (int i = 0; i < n_nodes; i++) {
+            const ggml_tensor * node = ggml_graph_node(gf, i);
+            store  += node->op == GGML_OP_CONV_STATE_STORE ? 1 : 0;
+            arange += node->op == GGML_OP_ARANGE ? 1 : 0;
+            concat += node->op == GGML_OP_CONCAT ? 1 : 0;
+            cpy    += node->op == GGML_OP_CPY ? 1 : 0;
+            if (node->op == GGML_OP_SET_ROWS && node->view_src != nullptr &&
+                std::strncmp(node->view_src->name, "cache_r_l", 9) == 0) {
+                set_rows_r++;
+            }
+            for (const char * p = ggml_op_desc(node); *p != '\0'; ++p) {
+                sig ^= (unsigned char) *p;
+                sig *= 1099511628211ull;
+            }
+            sig ^= (unsigned char) ';';
+            sig *= 1099511628211ull;
+        }
+        printf("conv-store-group-cell rows=%u store=%d set_rows_r=%d arange=%d concat=%d cpy=%d nodes=%d sig=%016llx\n",
+               rows, store, set_rows_r, arange, concat, cpy, n_nodes, (unsigned long long) sig);
+        fflush(stdout);
+        ctxs.push_back(std::move(lctx));
+    }
+
+    conv_store_cell_lines("conv-store-group-cell");
+    return 0;
+}
+
+// every layer's recurrent conv state of a context (llama_memory_recurrent's r_l: all planes of all cells)
+static std::vector<ggml_tensor *> conv_store_cell_states(llama_context * lctx) {
+    llama_memory_t mem = llama_get_memory(lctx);
+    llama_memory_recurrent * recr = nullptr;
+    if (auto * h = dynamic_cast<llama_memory_hybrid_iswa *>(mem)) {
+        recr = h->get_mem_recr();
+    } else if (auto * h2 = dynamic_cast<llama_memory_hybrid *>(mem)) {
+        recr = h2->get_mem_recr();
+    } else {
+        recr = dynamic_cast<llama_memory_recurrent *>(mem);
+    }
+    std::vector<ggml_tensor *> ret;
+    if (recr != nullptr) {
+        for (ggml_tensor * t : recr->r_l) {
+            if (t != nullptr) {
+                ret.push_back(t);
+            }
+        }
+    }
+    return ret;
+}
+
+// 0362: the conv state store's bytes cell (C5): the op against build_conv_state_store from the same inputs, on the
+// model's real path. ONE process reads ONE text of GGML_OPENCL_CONV_STORE (and GGML_OPENCL_DYN_CONV); the caller
+// compares each cell's hash under a text with the cell's hash under the unset text (the store as today). A cell: both
+// Inkling archs, n_rs_seq 0, 3 and 7, T 1 .. n_rs_seq + 2 (every row count below the boundary n_rs_seq + 3), one and two
+// sequences, a prefix of 1 or of 12 tokens a sequence. A fresh context; every word of every layer's recurrent state
+// (every plane of every cell) set to a sentinel of its plane, 0x7f7f0000 + plane (a finite float, one per plane);
+// the prefix decoded, then one batch of T tokens a sequence; then the FNV-1a 64 of every byte of every layer's state,
+// in layer order, and the CONV_STATE_STORE nodes of the graph of that batch. After a 1-token prefix the planes from 1
+// on hold their sentinel until the batch, so a plane the store must leave unwritten is checked unwritten; after a
+// 12-token prefix (the store as a prompt chunk writes it) every plane holds that prefix's windows. One line a cell,
+// then every line of the run that names the op or a switch it reads. No parse of its own, no getenv, no setenv.
+static int test_conv_store_bytes_cell(const size_t seed, const float stdev, const char * target_backend) {
+    const uint32_t n_vocab = 128;
+    int n_cells = 0;
+    for (const llm_arch arch : { LLM_ARCH_INKLING2, LLM_ARCH_INKLING2_LOOP }) {
+        llama_model_ptr model = conv_store_cell_model(arch, seed, stdev, target_backend);
+        if (!model) {
+            LOG_ERR("%s: failed to create the %s model\n", __func__, llm_arch_name(arch));
+            return 1;
+        }
+        const std::vector<llama_token> toks[2] = { get_tokens(64, n_vocab, seed), get_tokens(64, n_vocab, seed + 1) };
+        for (const uint32_t n_rs : { 0u, 3u, 7u }) {
+            for (uint32_t T = 1; T <= n_rs + 2; ++T) {
+                for (const uint32_t S : { 1u, 2u }) {
+                    for (const uint32_t P : { 1u, 12u }) {
+                        llama_context_params ctx_params = llama_context_default_params();
+                        ctx_params.n_ctx           = 0;
+                        ctx_params.n_threads       = 4;
+                        ctx_params.n_threads_batch = 4;
+                        ctx_params.n_ubatch        = 64;
+                        ctx_params.n_seq_max       = S;
+                        ctx_params.n_rs_seq        = n_rs;
+                        llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+                        if (!lctx) {
+                            LOG_ERR("%s: failed to create a context\n", __func__);
+                            return 1;
+                        }
+                        const std::vector<ggml_tensor *> states = conv_store_cell_states(lctx.get());
+                        if (states.empty()) {
+                            LOG_ERR("%s: the context has no recurrent state\n", __func__);
+                            return 1;
+                        }
+                        for (ggml_tensor * t : states) {
+                            const int64_t planes = n_rs + 1;
+                            const int64_t cells  = t->ne[1]/planes;
+                            std::vector<uint32_t> words((size_t) ggml_nelements(t));
+                            for (int64_t r = 0; r < t->ne[1]; ++r) {
+                                for (int64_t e = 0; e < t->ne[0]; ++e) {
+                                    words[(size_t) (r*t->ne[0] + e)] = 0x7f7f0000u + (uint32_t) (r/cells);
+                                }
+                            }
+                            ggml_backend_tensor_set(t, words.data(), 0, words.size()*sizeof(uint32_t));
+                        }
+                        // the tokens [beg, beg + n) of each sequence's stream as one batch, the last one's logits out
+                        auto decode = [&](uint32_t beg, uint32_t n) {
+                            common_batch batch(lctx.get());
+                            for (uint32_t s = 0; s < S; ++s) {
+                                for (uint32_t pos = beg; pos < beg + n; ++pos) {
+                                    batch.add(toks[s][pos], pos, s, pos + 1 == beg + n);
+                                }
+                            }
+                            return llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
+                        };
+                        if (!decode(0, P) || !decode(P, T)) {
+                            LOG_ERR("%s: failed to decode\n", __func__);
+                            return 1;
+                        }
+                        uint64_t h = 14695981039346656037ull;
+                        for (ggml_tensor * t : states) {
+                            std::vector<unsigned char> bytes(ggml_nbytes(t));
+                            ggml_backend_tensor_get(t, bytes.data(), 0, bytes.size());
+                            for (unsigned char c : bytes) {
+                                h ^= c;
+                                h *= 1099511628211ull;
+                            }
+                        }
+                        ggml_cgraph * gf = llama_graph_reserve(lctx.get(), T*S, S, T*S);
+                        int ops = 0;
+                        if (gf != nullptr) {
+                            for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
+                                ops += ggml_graph_node(gf, i)->op == GGML_OP_CONV_STATE_STORE ? 1 : 0;
+                            }
+                        }
+                        printf("conv-store-bytes arch=%s n_rs_seq=%u prefix=%u T=%u S=%u ops=%d hash=%016llx\n",
+                               llm_arch_name(arch), n_rs, P, T, S, gf != nullptr ? ops : -1, (unsigned long long) h);
+                        fflush(stdout);
+                        n_cells++;
+                    }
+                }
+            }
+        }
+    }
+    printf("conv-store-bytes cells=%d\n", n_cells);
+    conv_store_cell_lines("conv-store-bytes");
+    return 0;
+}
+
+static const double RS_ROLLBACK_NMSE_MAX = 1e-6;
+
+// the bound that guards the widened conv windows of build_conv_state_store (llama-graph.cpp):
+// Kw overlapping windows of n_cols columns, the last one ending at the source's last column, are inside;
+// one window more reaches one element past the source and must be refused
+static bool test_view_bound() {
+    bool ok = true;
+    const int64_t n_cols = 3, channels = 5, n_seqs = 1;
+    for (int64_t n = 1; n <= 16; n++) {
+        for (int64_t Kw = 1; Kw <= std::min<int64_t>(n, 9); Kw++) {
+            ggml_init_params params = { 16*1024*1024, nullptr, false };
+            ggml_context_ptr ctx(ggml_init(params));
+            ggml_tensor * x = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, n + n_cols, channels, n_seqs);
+            ggml_tensor * w = ggml_view_4d(ctx.get(), x, n_cols, 1, channels, n_seqs,
+                    ggml_element_size(x), x->nb[1], x->nb[2], ggml_row_size(x->type, n - (Kw - 1)));
+            w->ne[1] = Kw;
+            const bool in  = llm_graph_view_in_source(w);
+            w->ne[1] = Kw + 1;
+            const bool out = !llm_graph_view_in_source(w);
+            if (!in || !out) {
+                LOG("%s: n=%d Kw=%d: %s\n", __func__, (int) n, (int) Kw, !in ? "FAIL (a valid view refused)" : "FAIL (a view one window too wide accepted)");
+                ok = false;
+            }
+        }
+    }
+    // an offset near SIZE_MAX must not wrap into bounds
+    {
+        ggml_init_params params = { 1024*1024, nullptr, false };
+        ggml_context_ptr ctx(ggml_init(params));
+        ggml_tensor * x = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 8);
+        ggml_tensor * w = ggml_view_1d(ctx.get(), x, 4, 0);
+        w->view_offs = SIZE_MAX - 8;
+        if (llm_graph_view_in_source(w)) {
+            LOG("%s: FAIL (a wrapping offset accepted)\n", __func__);
+            ok = false;
+        }
+    }
+    LOG("%s: %s\n", __func__, ok ? "passed" : "FAILED");
+    return ok;
+}
+
+// recurrent-state rollback (n_rs_seq), on the CPU. A cell: after a prefix, a batch of n_batch tokens per
+// sequence; the last n_drop of sequence 0 are wrong and are removed with llama_memory_seq_rm(), then every
+// sequence gets its next right token. The logits of each must be the ones of a context without snapshot
+// planes that never saw a wrong token. This is what a speculative verify step does to the target.
+// A rollback of d tokens reads snapshot slot d, so the sweep over n_drop reads every slot back.
+// With two sequences the second one is not rolled back and must keep its state.
+struct rs_rollback_fixture {
+    llama_model * model;
+    uint32_t      n_vocab;
+    std::vector<llama_token> tokens[2]; // one stream per sequence
+
+    static constexpr uint32_t n_prefix = 24;
+
+    // reference logits of the token at position pos of a stream, after its right tokens [0, pos)
+    std::map<std::pair<int, uint32_t>, std::vector<float>> refs;
+
+    llama_context_ptr make_ctx(uint32_t n_rs, uint32_t n_seq) const {
+        llama_context_params ctx_params = llama_context_default_params();
+        ctx_params.n_ctx           = 0;
+        ctx_params.n_threads       = 4;
+        ctx_params.n_threads_batch = 4;
+        ctx_params.n_ubatch        = 64;
+        ctx_params.n_seq_max       = n_seq;
+        ctx_params.n_rs_seq        = n_rs;
+        llama_context_ptr lctx(llama_init_from_model(model, ctx_params));
+        if (!lctx) {
+            throw std::runtime_error("failed to create llama context");
+        }
+        return lctx;
+    }
+
+    // one batch: for each sequence the tokens [beg[s], end[s]) of stream[s], the last n_wrong of sequence 0 replaced
+    // returns the logits of the first row of each sequence
+    std::vector<std::vector<float>> decode(llama_context * lctx, const int * stream, uint32_t n_seq,
+            const uint32_t * beg, const uint32_t * end, uint32_t n_wrong) const {
+        common_batch batch(lctx);
+        std::vector<int32_t> first;
+        for (uint32_t s = 0; s < n_seq; s++) {
+            first.push_back(batch.size());
+            for (uint32_t pos = beg[s]; pos < end[s]; pos++) {
+                const llama_token tok   = tokens[stream[s]][pos];
+                const bool        wrong = s == 0 && pos >= end[s] - n_wrong;
+                batch.add(wrong ? (tok + 1) % n_vocab : tok, pos, s, true);
+            }
+        }
+        if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            throw std::runtime_error("failed to decode batch");
+        }
+        std::vector<std::vector<float>> ret;
+        for (uint32_t s = 0; s < n_seq; s++) {
+            const float * logits = llama_get_logits_ith(lctx, first[s]);
+            ret.emplace_back(logits, logits + n_vocab);
+        }
+        return ret;
+    }
+
+    const std::vector<float> & ref(int stream, uint32_t pos) {
+        const auto key = std::make_pair(stream, pos);
+        auto it = refs.find(key);
+        if (it != refs.end()) {
+            return it->second;
+        }
+        // the prefix as one batch, then one token at a time, in a context without snapshot planes
+        llama_context_ptr lctx = make_ctx(0, 1);
+        const uint32_t b0 = 0, e0 = n_prefix;
+        decode(lctx.get(), &stream, 1, &b0, &e0, 0);
+        for (uint32_t p = n_prefix; p <= pos; p++) {
+            const uint32_t b = p, e = p + 1;
+            auto logits = decode(lctx.get(), &stream, 1, &b, &e, 0);
+            refs[std::make_pair(stream, p)] = std::move(logits[0]);
+        }
+        return refs.at(key);
+    }
+
+    // returns 0 = ok, 1 = wrong logits, 2 = the removal was refused; err = the worst NMSE of the cell
+    int cell(uint32_t n_rs_seq, uint32_t n_batch, uint32_t n_drop, uint32_t n_seq, double & err) {
+        GGML_ASSERT(n_drop <= n_rs_seq && n_drop < n_batch && n_seq >= 1 && n_seq <= 2);
+        GGML_ASSERT(n_prefix + n_batch + 1 <= tokens[0].size());
+
+        const int      stream[2] = { 0, 1 };
+        const uint32_t n_all     = n_prefix + n_batch;
+        const uint32_t n_keep    = n_all - n_drop; // the tokens of sequence 0 that stay
+
+        llama_context_ptr lctx = make_ctx(n_rs_seq, n_seq);
+        if (llama_n_rs_seq(lctx.get()) != n_rs_seq) {
+            throw std::runtime_error("the context did not take n_rs_seq");
+        }
+        {
+            const uint32_t beg[2] = { 0, 0 }, end[2] = { n_prefix, n_prefix };
+            decode(lctx.get(), stream, n_seq, beg, end, 0);
+        }
+        {
+            const uint32_t beg[2] = { n_prefix, n_prefix }, end[2] = { n_all, n_all };
+            decode(lctx.get(), stream, n_seq, beg, end, n_drop);
+        }
+        if (n_drop > 0 && !llama_memory_seq_rm(llama_get_memory(lctx.get()), 0, n_keep, -1)) {
+            return 2;
+        }
+        const uint32_t beg[2] = { n_keep, n_all }, end[2] = { n_keep + 1, n_all + 1 };
+        const auto got = decode(lctx.get(), stream, n_seq, beg, end, 0);
+
+        // the bound: the kept tokens are decoded one at a time in the reference and as one batch here, so the
+        // two differ by float summation order only (1e-8 class on these models); a state that kept a wrong
+        // token's conv input, or a snapshot read from the wrong slot, is off by 1e-4 and more
+        err = 0.0;
+        for (uint32_t s = 0; s < n_seq; s++) {
+            err = std::max(err, nmse(ref(stream[s], beg[s]), got[s]));
+        }
+        return err > RS_ROLLBACK_NMSE_MAX ? 1 : 0;
+    }
+};
+
+// cell_rs / cell_batch > 0: only the cells of that n_rs_seq and batch size (a failing cell can abort the
+// process, so a caller can walk the cells one process each)
+static int test_rs_rollback(const std::string & arch_filter, const size_t seed, const float stdev, const uint32_t cell_rs, const uint32_t cell_batch,
+        const char * target_backend) {
+    const uint32_t n_vocab = 128;
+
+    bool all_ok = cell_rs > 0 || test_view_bound();
+    size_t n_cells = 0, n_rollback = 0, n_failed = 0, n_refused = 0;
+    double worst = 0.0;
+    std::string worst_cell = "none";
+    // slots_read[d]: cells that rolled back d tokens, i.e. read snapshot slot d
+    std::vector<size_t> slots_read(9, 0);
+
+    for (const llm_arch & arch : llm_arch_all()) {
+        if (arch != LLM_ARCH_INKLING2 && arch != LLM_ARCH_INKLING2_LOOP) {
+            continue; // the archs whose conv state store is checked here
+        }
+        if (!arch_matches(arch_filter, arch)) {
+            continue;
+        }
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true);
+        // 0295: -b puts the layers on that device (the card's run of the conv state store); the CPU otherwise
+        ggml_backend_dev_t dev = target_backend != nullptr ? ggml_backend_dev_by_name(target_backend)
+                                                           : ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        auto model_and_ctx = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, { dev });
+        model_and_ctx.second.reset();
+
+        rs_rollback_fixture fx;
+        fx.model     = model_and_ctx.first.get();
+        fx.n_vocab   = n_vocab;
+        fx.tokens[0] = get_tokens(64, n_vocab, seed);
+        fx.tokens[1] = get_tokens(64, n_vocab, seed + 1);
+
+        for (uint32_t n_seq = 1; n_seq <= 2; n_seq++) {
+            for (uint32_t n_rs = 1; n_rs <= 8; n_rs++) {
+                if (cell_rs > 0 && cell_rs != n_rs) {
+                    continue;
+                }
+                for (uint32_t n_batch = 1; n_batch <= 16; n_batch++) {
+                    if (cell_batch > 0 && cell_batch != n_batch) {
+                        continue;
+                    }
+                    // every rollback the batch allows: 0 (nothing removed) up to the plane count
+                    for (uint32_t n_drop = 0; n_drop <= std::min(n_rs, n_batch - 1); n_drop++) {
+                        double err = 0.0;
+                        const int rc = fx.cell(n_rs, n_batch, n_drop, n_seq, err);
+                        // 74e7f44 (upstream's llama_memory_recurrent::seq_rm and its rs_max): a ubatch keeps its
+                        // snapshots only when it is verify-sized (n_batch <= n_rs_seq + 1, the speculative verify
+                        // step); a rollback after a longer ubatch is refused by design, and the cell must see that
+                        const bool by_rule = n_drop > 0 && n_batch > n_rs + 1;
+                        const bool cell_ok = by_rule ? rc == 2 : rc == 0;
+                        n_refused += by_rule && rc == 2;
+                        n_cells++;
+                        n_rollback += n_drop > 0;
+                        slots_read[n_drop]++;
+                        const std::string name = std::string(llm_arch_name(arch)) + " seqs=" + std::to_string(n_seq) + " n_rs_seq=" + std::to_string(n_rs) +
+                                " batch=" + std::to_string(n_batch) + " drop=" + std::to_string(n_drop);
+                        if (err >= worst) {
+                            worst      = err;
+                            worst_cell = name;
+                        }
+                        if (!cell_ok) {
+                            n_failed++;
+                            if (n_failed <= 16 || cell_rs > 0) {
+                                LOG("%s: %s: %s (nmse %.2e)\n", __func__, name.c_str(),
+                                        by_rule ? "FAIL (a rollback past a verify-sized ubatch was not refused)"
+                                                : rc == 1 ? "FAIL (logits)" : "FAIL (seq_rm refused)", err);
+                            }
+                        }
+                        all_ok = all_ok && cell_ok;
+                    }
+                }
+            }
+        }
+    }
+    std::string slots;
+    for (size_t d = 1; d < slots_read.size(); d++) {
+        slots += (d > 1 ? " " : "") + std::to_string(slots_read[d]);
+    }
+    LOG("%s: %zu cell(s), %zu with a rollback (%zu of them refused by the verify-sized rule), %zu failed; cells per rollback depth 1..8: %s\n",
+            __func__, n_cells, n_rollback, n_refused, n_failed, slots.c_str());
+    LOG("%s: %s; worst nmse %.2e (%s), bound %.0e\n", __func__, all_ok && n_cells > 0 ? "all passed" : "FAILED",
+            worst, worst_cell.c_str(), RS_ROLLBACK_NMSE_MAX);
+    common_log_flush(common_log_main());
+    return all_ok && n_cells > 0 ? 0 : 1;
 }
 
 static int test_backends(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity, const char * target_backend) {
@@ -1529,6 +2901,9 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
         }
         if (arch == LLM_ARCH_EAGLE3 || arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_GEMMA4_ASSISTANT) {
             continue;
+        }
+        if (arch == LLM_ARCH_DORY) {
+            continue; // needs the recurrence fixture; upstream's own Dory test is not carried (README, 0108)
         }
 
         const bool encode = arch == LLM_ARCH_T5 || arch == LLM_ARCH_DREAM || arch == LLM_ARCH_LLADA || arch == LLM_ARCH_LLADA_MOE || arch == LLM_ARCH_RND1;
@@ -1902,7 +3277,7 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
             // at least 4 layers, so that "every 4th layer" patterns (NoPE, full attention) are covered
             // exaone4 is SWA only with 64 layers, smallthinker always ropes with 4
             const uint32_t n_layer_min = arch == LLM_ARCH_EXAONE4 ? 64 : arch == LLM_ARCH_SMALLTHINKER ? 8 : 4;
-            gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe, n_layer_min);
+            gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe, 0, 0, n_layer_min);
             // different bases, so that a shift using the wrong one is caught
             gguf_set_val_f32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_ROPE_FREQ_BASE).c_str(),     20000.0f);
             gguf_set_val_f32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_ROPE_FREQ_BASE_SWA).c_str(), 10000.0f);
@@ -2053,6 +3428,18 @@ int main(int argc, char ** argv) {
     std::string out;
     const char * target_backend = nullptr;
     bool kv_shift = false;
+    bool switch_cell = false;
+    bool dyn_conv_cell = false;
+    bool conv_add_cell = false;
+    bool conv_store_cell = false;
+    bool     conv_store_group_cell = false;
+    bool     conv_store_bytes_cell = false;
+    bool fa_port_cell = false;
+    bool res_copy_cell = false;
+    bool qkv_arm_cell  = false;
+    bool     rs_rollback   = false;
+    uint32_t rs_cell_rs    = 0;
+    uint32_t rs_cell_batch = 0;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -2107,6 +3494,17 @@ int main(int argc, char ** argv) {
                 usage(argv);
                 return 1;
             }
+        } else if (strcmp(argv[i], "--rs-rollback") == 0) {
+            rs_rollback = true;
+        } else if (strcmp(argv[i], "--rs-cell") == 0) {
+            if (i + 2 < argc) {
+                rs_rollback   = true;
+                rs_cell_rs    = (uint32_t) std::stoul(argv[++i]);
+                rs_cell_batch = (uint32_t) std::stoul(argv[++i]);
+            } else {
+                usage(argv);
+                return 1;
+            }
         } else if (strcmp(argv[i], "-b") == 0 || strcmp(argv[i], "--backend") == 0) {
             if (i + 1 < argc) {
                 const char * backend_name = argv[++i];
@@ -2132,6 +3530,24 @@ int main(int argc, char ** argv) {
             }
         } else if (strcmp(argv[i], "--kv-shift") == 0) {
             kv_shift = true;
+        } else if (strcmp(argv[i], "--switch-cell") == 0) {
+            switch_cell = true;
+        } else if (strcmp(argv[i], "--dyn-conv-cell") == 0) {
+            dyn_conv_cell = true;
+        } else if (strcmp(argv[i], "--conv-add-cell") == 0) {
+            conv_add_cell = true;
+        } else if (strcmp(argv[i], "--conv-store-cell") == 0) {
+            conv_store_cell = true;
+        } else if (strcmp(argv[i], "--conv-store-group-cell") == 0) {
+            conv_store_group_cell = true;
+        } else if (strcmp(argv[i], "--conv-store-bytes-cell") == 0) {
+            conv_store_bytes_cell = true;
+        } else if (strcmp(argv[i], "--fa-port-cell") == 0) {
+            fa_port_cell = true;
+        } else if (strcmp(argv[i], "--res-copy-cell") == 0) {
+            res_copy_cell = true;
+        } else if (strcmp(argv[i], "--qkv-arm-cell") == 0) {
+            qkv_arm_cell = true;
         } else {
             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
             usage(argv);
@@ -2150,8 +3566,67 @@ int main(int argc, char ** argv) {
         if (!out.empty()) {
             return save_models(arch_filter, seed, stdev, verbosity, out);
         }
+        if (switch_cell) {
+            static int sc_verbosity;
+            sc_verbosity = verbosity;
+            llama_log_set([](ggml_log_level level, const char * text, void *) {
+                g_switch_cell_log.add(text);
+                if (common_log_get_verbosity(level) <= sc_verbosity) {
+                    fputs(text, stderr);
+                }
+            }, nullptr);
+            return test_switch_cell(seed, stdev);
+        }
+        if (conv_add_cell) {
+            return test_conv_add_cell(seed, stdev);
+        }
+        if (dyn_conv_cell) {
+            static int dc_verbosity;
+            dc_verbosity = verbosity;
+            llama_log_set([](ggml_log_level level, const char * text, void *) {
+                g_switch_cell_log.add(text);
+                if (common_log_get_verbosity(level) <= dc_verbosity) {
+                    fputs(text, stderr);
+                }
+            }, nullptr);
+            return test_dyn_conv_cell(seed, stdev, target_backend);
+        }
+        if (conv_store_cell) {
+            return test_conv_store_cell(seed);
+        }
+        if (conv_store_group_cell || conv_store_bytes_cell) {
+            static int cs_verbosity;
+            cs_verbosity = verbosity;
+            llama_log_set([](ggml_log_level level, const char * text, void *) {
+                g_switch_cell_log.add(text);
+                if (common_log_get_verbosity(level) <= cs_verbosity) {
+                    fputs(text, stderr);
+                }
+            }, nullptr);
+            return conv_store_group_cell ? test_conv_store_group_cell(seed, stdev, target_backend)
+                                         : test_conv_store_bytes_cell(seed, stdev, target_backend);
+        }
+        if (fa_port_cell) {
+            return test_fa_port_cell(seed, stdev);
+        }
+        if (res_copy_cell) {
+            return test_res_copy_cell(seed, stdev);
+        }
+        if (qkv_arm_cell) {
+            return test_qkv_arm_cell(seed, stdev);
+        }
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
+        }
+        if (rs_rollback) {
+            static int rs_verbosity;
+            rs_verbosity = verbosity;
+            llama_log_set([](ggml_log_level level, const char * text, void *) {
+                if (common_log_get_verbosity(level) <= rs_verbosity) {
+                    fputs(text, stderr);
+                }
+            }, nullptr);
+            return test_rs_rollback(arch_filter, seed, stdev, rs_cell_rs, rs_cell_batch, target_backend);
         }
         return test_backends(arch_filter, seed, stdev, verbosity, target_backend);
     } catch (const std::exception & err) {

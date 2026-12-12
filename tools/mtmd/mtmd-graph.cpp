@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <vector>
@@ -1134,7 +1135,16 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const 
                 const auto  gen_process = params ? params->gen_process : MTMD_SUBCTX_GEN_PROCESS_GEN_CODE;
                 const int   top_k = params ? params->top_k : 50;
                 const float top_p = params ? params->top_p : 1.0f;
-                builder = std::make_unique<mtmd_graph_qwen3tts_gen>(ctx, img, gen_process, top_k, top_p);
+                // GEN_WAV computes the caller's valid frames, not the padded
+                // wav_tfm_swa window: the decoder's per-call cost scales with the
+                // flushed frames instead of a fixed 72 (measured-here, C4 PASS).
+                // MTMD_TTS_WAV_PAD=1 is the red case, forcing the padded window back
+                const bool  pad   = std::getenv("MTMD_TTS_WAV_PAD") != nullptr &&
+                                    atoi(std::getenv("MTMD_TTS_WAV_PAD")) != 0;
+                const bool  valid = params && gen_process == MTMD_SUBCTX_GEN_PROCESS_GEN_WAV && !pad;
+                const int64_t n_codes_gen = ctx->model.gen_code_head_w->ne[2] + 1;
+                const int   gen_n_frames = valid && params->codes ? (int) (params->codes->size() / n_codes_gen) : -1;
+                builder = std::make_unique<mtmd_graph_qwen3tts_gen>(ctx, img, gen_process, top_k, top_p, gen_n_frames);
             } break;
         case PROJECTOR_TYPE_SOPRANO:
             {

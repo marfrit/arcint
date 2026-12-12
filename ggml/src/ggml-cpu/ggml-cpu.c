@@ -1798,12 +1798,14 @@ static void ggml_compute_forward_mul_mat_id(
             for (int id = 0; id < n_ids; ++id) {
                 const int32_t i02 = *(const int32_t *) ((const char *) ids->data + iid1*ids->nb[1] + id*ids->nb[0]);
 
-                assert(i02 == -1 || (i02 >= 0 && i02 < n_as));
-
-                if (i02 == -1) {
-                    memset((char *) dst->data + id*nb1 + iid1*nb2, 0, ne0*sizeof(float));
+                // a negative id: this row is another device's (an expert
+                // cache's hit on the card); it is zero here, for the sum
+                if (i02 < 0) {
+                    memset((char *) dst->data + id*dst->nb[1] + iid1*dst->nb[2], 0, dst->ne[0]*sizeof(float));
                     continue;
                 }
+
+                assert(i02 >= 0 && i02 < n_as);
 
                 MMID_MATRIX_ROW(i02, matrix_row_counts[i02]) = (struct mmid_row_mapping) {id, iid1};
                 matrix_row_counts[i02] += 1;
@@ -2072,6 +2074,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_soft_max_ext_back(params, tensor);
             } break;
+        case GGML_OP_ROPE_APPLY:
+            {
+                ggml_compute_forward_rope_apply(params, tensor);
+            } break;
         case GGML_OP_ROPE:
             {
                 ggml_compute_forward_rope(params, tensor);
@@ -2083,6 +2089,30 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
         case GGML_OP_CLAMP:
             {
                 ggml_compute_forward_clamp(params, tensor);
+            } break;
+        case GGML_OP_NORM_CLIP:
+            {
+                ggml_compute_forward_norm_clip(params, tensor);
+            } break;
+        case GGML_OP_DEPTH_MIX:
+            {
+                ggml_compute_forward_depth_mix(params, tensor);
+            } break;
+        case GGML_OP_LOOP_CONTROL:
+            {
+                ggml_compute_forward_loop_control(params, tensor);
+            } break;
+        case GGML_OP_QKV_FUSE:
+            {
+                ggml_compute_forward_qkv_fuse(params, tensor);
+            } break;
+        case GGML_OP_DYN_CONV:
+            {
+                ggml_compute_forward_dyn_conv(params, tensor);
+            } break;
+        case GGML_OP_CONV_STATE_STORE:
+            {
+                ggml_compute_forward_conv_state_store(params, tensor);
             } break;
         case GGML_OP_CONV_TRANSPOSE_1D:
             {
@@ -2242,6 +2272,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
         case GGML_OP_GATED_DELTA_NET:
             {
                 ggml_compute_forward_gated_delta_net(params, tensor);
+            } break;
+        case GGML_OP_GATED_DELTA_NET_REPLAY:
+            {
+                ggml_compute_forward_gated_delta_net_replay(params, tensor);
             } break;
         case GGML_OP_LIGHTNING_INDEXER:
             {
@@ -2442,6 +2476,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_COUNT_EQUAL:
         case GGML_OP_SOLVE_TRI:
         case GGML_OP_GATED_DELTA_NET:
+        case GGML_OP_GATED_DELTA_NET_REPLAY:
         case GGML_OP_DSV4_HC_COMB:
         case GGML_OP_DSV4_HC_PRE:
         case GGML_OP_DSV4_HC_POST:
@@ -2500,6 +2535,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
                 case GGML_GLU_OP_GEGLU_ERF:
                 case GGML_GLU_OP_GEGLU_QUICK:
                 case GGML_GLU_OP_SWIGLU_CLAMP:
+                case GGML_GLU_OP_SITU:
                     {
                         n_tasks = n_threads;
                     } break;
@@ -2543,6 +2579,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_SOFT_MAX_BACK:
         case GGML_OP_ROPE:
         case GGML_OP_ROPE_BACK:
+        case GGML_OP_ROPE_APPLY:
         case GGML_OP_ADD_REL_POS:
             {
                 n_tasks = n_threads;
@@ -2550,6 +2587,30 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_CLAMP:
             {
                 n_tasks = 1; //TODO
+            } break;
+        case GGML_OP_NORM_CLIP:
+            {
+                n_tasks = n_threads;
+            } break;
+        case GGML_OP_DEPTH_MIX:
+            {
+                n_tasks = MIN(n_threads, (int) node->ne[1]);
+            } break;
+        case GGML_OP_LOOP_CONTROL:
+            {
+                n_tasks = MIN(n_threads, (int) node->ne[1]);
+            } break;
+        case GGML_OP_QKV_FUSE:
+            {
+                n_tasks = MIN(n_threads, (int) node->ne[0]);
+            } break;
+        case GGML_OP_DYN_CONV:
+            {
+                n_tasks = n_threads;
+            } break;
+        case GGML_OP_CONV_STATE_STORE:
+            {
+                n_tasks = n_threads;
             } break;
         case GGML_OP_SOFT_MAX:
             {
@@ -3156,6 +3217,27 @@ struct ggml_cplan ggml_graph_plan(
                         size_t decode   = sizeof(float)*(neq2*n_chunks*(2+DV) + n_tasks*(DK + 2*DV));
 
                         cur += MAX(prefill, decode);
+
+                        // paged K/V are gathered into contiguous copies at the end of the work buffer
+                        const struct ggml_tensor * pages = node->src[GGML_FA_SRC_PAGES];
+                        if (pages) {
+                            const struct ggml_tensor * k = node->src[1];
+                            const struct ggml_tensor * v = node->src[2];
+                            const int64_t n_kv = pages->ne[0]*ggml_get_op_params_i32(node, GGML_FA_PARAM_PAGE_SIZE);
+                            cur += n_kv*(ggml_row_size(k->type, k->ne[0])*k->ne[2] + ggml_row_size(v->type, v->ne[0])*v->ne[2]);
+                            cur += 2*CACHE_LINE_SIZE;
+                        }
+                        // a mask narrower than the attended K/V is widened into visible
+                        // columns first. The paged path runs whenever the mask is
+                        // offset, with or without a page table (0119 review E): the
+                        // reservation must not hang on `pages`
+                        const int64_t col0 = ggml_flash_attn_ext_mask_col0(node);
+                        if (col0 > 0) {
+                            const struct ggml_tensor * mask = node->src[3];
+                            const int64_t n_kv = pages ? pages->ne[0]*ggml_get_op_params_i32(node, GGML_FA_PARAM_PAGE_SIZE)
+                                                        : node->src[1]->ne[1];
+                            cur += (size_t)n_kv*mask->ne[1]*mask->ne[2]*mask->ne[3]*sizeof(ggml_fp16_t);
+                        }
                     } break;
                 case GGML_OP_FLASH_ATTN_BACK:
                     {
@@ -3184,6 +3266,12 @@ struct ggml_cplan ggml_graph_plan(
                         const int64_t K    = ggml_get_op_params_i32(node, 0);
                         const bool    keep = node->src[6] && ggml_get_op_params_i32(node, 2) != 0;
                         const int64_t per_thread = S_v + (K > 1 || keep ? S_v * S_v : 0);
+                        cur = per_thread * sizeof(float) * n_tasks;
+                    } break;
+                case GGML_OP_GATED_DELTA_NET_REPLAY:
+                    {
+                        const int64_t S_v = node->src[2]->ne[0];
+                        const int64_t per_thread = S_v * S_v + S_v + CACHE_LINE_SIZE_F32;
                         cur = per_thread * sizeof(float) * n_tasks;
                     } break;
                 case GGML_OP_COUNT:

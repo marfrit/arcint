@@ -32,7 +32,7 @@ kernel void kernel_mul_mv_id_f32_f32(
     const int tid = get_local_id(0);
     const int expert = *(global const int *) (ids + offset2 + slot*nb20 + token*nb21);
     dst += offsetd + slot*nb1 + token*nb2;
-    if (expert == -1) {
+    if (expert < 0) {
         if (tid == 0) {
             for (int r = 0; r < 4 && row + r < nrows; ++r) {
                 ((global float *) dst)[row + r] = 0.0f;

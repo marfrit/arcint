@@ -678,6 +678,7 @@ struct llama_layer {
     struct ggml_tensor * ffn_post_conv    = nullptr;
     struct ggml_tensor * ffn_res_query    = nullptr;
 
+
     struct llama_layer_posnet posnet;
 
     struct llama_layer_convnext convnext;
@@ -978,6 +979,11 @@ struct llama_model {
 
     std::vector<llama_layer> layers;
 
+    // the per-expert GPU caches (llama_model_params.expert_cache_bytes[_dev]),
+    // one per GPU that runs MoE layers with experts in host memory, in the
+    // order of `devices`
+    std::vector<std::unique_ptr<struct llama_expert_cache>> expert_caches;
+
     //Dense linear projections for SentenceTransformers models like embeddinggemma
     // For Sentence Transformers models structure see
     // https://sbert.net/docs/sentence_transformer/usage/custom_models.html#structure-of-sentence-transformer-models
@@ -1028,6 +1034,27 @@ struct llama_model {
     llama_split_mode split_mode() const;
     bool no_alloc() const;
 
+    // Weight placement uses physical blocks; graph and KV indices use execution layers.
+    virtual uint32_t n_layer_physical() const { return hparams.n_layer_all; }
+    virtual int layer_physical(int il) const { return il; }
+    // ARC-LAB 0118: the loop counts a context may run (Dory: 1..max, the file's count by default); 0 elsewhere
+    virtual uint32_t loops_max() const { return 0; }
+
+    // ARC-LAB qwen4exp_loop: the pass counts of a looped model, Dory's shape (0118) in three words.
+    // loop_passes_max is the ceiling the artifact declares; loop_passes_reserved is the count the
+    // cache slots were built for, fixed at load, and a context may be set to any count up to it -
+    // never past it, and never clamped to it; loop_passes_default is the count the file was trained
+    // at (its loop.count), which is what a looped graph starts from. 0 for an unlooped model.
+    virtual uint32_t loop_passes_max() const      { return 0; }
+    virtual uint32_t loop_passes_reserved() const { return 0; }
+    virtual uint32_t loop_passes_default() const  { return 0; }
+    // how many passes this build's graph runs. Reserved slots and a graph that walks them are two
+    // different things: a looped model whose graph is not written yet supports one pass and says so,
+    // so llama_set_loop_passes can refuse with the reason instead of taking a count it cannot run.
+    virtual uint32_t loop_passes_supported() const { return 0; }
+    virtual uint32_t loops_min() const { return 0; }
+    virtual uint32_t loops_default() const { return 0; }
+
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
     // total number of parameters in the model
@@ -1077,10 +1104,10 @@ struct llama_model {
     // model must define these
     virtual void load_arch_hparams(llama_model_loader & ml) = 0;
     virtual void load_arch_tensors(llama_model_loader & ml) = 0;
+    // optional, runs after the generic per-tensor scale pass
+    virtual void post_arch_tensors(llama_model_loader &) {}
     virtual std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const = 0;
 
-    // optional, runs after the scale pass
-    virtual void post_arch_tensors(llama_model_loader &) {}
 
 protected:
     llama_model_params params;
@@ -1138,6 +1165,18 @@ struct llama_model_base : public llama_model {
 
     // helper: make the prism.hadamard rotation and sign tensors for the folded weights
     void load_tensors_hadamard();
+
+    // ARC-LAB 0113: after every weight is loaded, an architecture may derive tensors of its own
+    // (the file's bytes are still readable through ml); it owns them through own_buffer
+    virtual void load_tensors_post(llama_model_loader & ml) { (void) ml; }
+
+    // takes ownership of a context and the buffer its tensors live in (freed with the model,
+    // counted in memory_breakdown like the weights)
+    void own_buffer(struct ggml_context * ctx, ggml_backend_buffer_t buf);
+
+    // the buffer type for an F32 vector layer il (< 0: the output) multiplies its rows by, probed as
+    // the loader probes weights; *first, if given, gets what the layer's list asked for
+    ggml_backend_buffer_type_t select_buft_f32_mul(int il, int64_t ne0, ggml_backend_buffer_type_t * first) const;
 
     // helper: read the SWA pattern as one flag per layer, or as a period expanded by set_swa_pattern
     void load_swa_pattern(llama_model_loader & ml, uint32_t n_pattern, bool dense_first = false);

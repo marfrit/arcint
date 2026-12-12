@@ -30,7 +30,7 @@ kernel void kernel_geglu(
     global float * src1_row = (global float *) ((global char *) src1 + get_group_id(0)*nb11) + ne10_off;
     global float * dst_row  = (global float *) ((global char *) dst  + get_group_id(0)*nb1);
 
-    for (int i0 = get_local_id(0); i0 < ne0; i0 += get_local_size(0)) {
+    for (int i0 = get_group_id(1)*get_local_size(0) + get_local_id(0); i0 < ne0; i0 += get_local_size(0)*get_num_groups(1)) {
         const float x0 = src0_row[i0];
         const float x1 = src1_row[i0];
 
@@ -62,7 +62,7 @@ kernel void kernel_geglu_f16(
     global half * src1_row = (global half *) ((global char *) src1 + get_group_id(0)*nb11) + ne10_off;
     global half * dst_row  = (global half *) ((global char *) dst  + get_group_id(0)*nb1);
 
-    for (int i0 = get_local_id(0); i0 < ne0; i0 += get_local_size(0)) {
+    for (int i0 = get_group_id(1)*get_local_size(0) + get_local_id(0); i0 < ne0; i0 += get_local_size(0)*get_num_groups(1)) {
         const half x0 = src0_row[i0];
         const half x1 = src1_row[i0];
 
@@ -97,7 +97,7 @@ kernel void kernel_reglu(
     global float * src1_row = (global float *) ((global char *) src1 + get_group_id(0)*nb11) + ne10_off;
     global float * dst_row  = (global float *) ((global char *) dst  + get_group_id(0)*nb1);
 
-    for (int i0 = get_local_id(0); i0 < ne0; i0 += get_local_size(0)) {
+    for (int i0 = get_group_id(1)*get_local_size(0) + get_local_id(0); i0 < ne0; i0 += get_local_size(0)*get_num_groups(1)) {
         const float x0 = src0_row[i0];
         const float x1 = src1_row[i0];
 
@@ -127,7 +127,7 @@ kernel void kernel_reglu_f16(
     global half * src1_row = (global half *) ((global char *) src1 + get_group_id(0)*nb11) + ne10_off;
     global half * dst_row  = (global half *) ((global char *) dst  + get_group_id(0)*nb1);
 
-    for (int i0 = get_local_id(0); i0 < ne0; i0 += get_local_size(0)) {
+    for (int i0 = get_group_id(1)*get_local_size(0) + get_local_id(0); i0 < ne0; i0 += get_local_size(0)*get_num_groups(1)) {
         const half x0 = src0_row[i0];
         const half x1 = src1_row[i0];
 
@@ -160,7 +160,7 @@ kernel void kernel_swiglu(
     global float * src1_row = (global float *) ((global char *) src1 + get_group_id(0)*nb11) + ne10_off;
     global float * dst_row  = (global float *) ((global char *) dst  + get_group_id(0)*nb1);
 
-    for (int i0 = get_local_id(0); i0 < ne0; i0 += get_local_size(0)) {
+    for (int i0 = get_group_id(1)*get_local_size(0) + get_local_id(0); i0 < ne0; i0 += get_local_size(0)*get_num_groups(1)) {
         const float x0 = src0_row[i0];
         const float x1 = src1_row[i0];
 
@@ -192,7 +192,7 @@ kernel void kernel_swiglu_f16(
     global half * src1_row = (global half *) ((global char *) src1 + get_group_id(0)*nb11) + ne10_off;
     global half * dst_row  = (global half *) ((global char *) dst  + get_group_id(0)*nb1);
 
-    for (int i0 = get_local_id(0); i0 < ne0; i0 += get_local_size(0)) {
+    for (int i0 = get_group_id(1)*get_local_size(0) + get_local_id(0); i0 < ne0; i0 += get_local_size(0)*get_num_groups(1)) {
         const half x0 = src0_row[i0];
         const half x1 = src1_row[i0];
 
@@ -229,7 +229,7 @@ kernel void kernel_swiglu_oai(
     global float * src1_row = (global float *) ((global char *) src1 + get_group_id(0)*nb11) + ne10_off;
     global float * dst_row  = (global float *) ((global char *) dst  + get_group_id(0)*nb1);
 
-    for (int i0 = get_local_id(0); i0 < ne0; i0 += get_local_size(0)) {
+    for (int i0 = get_group_id(1)*get_local_size(0) + get_local_id(0); i0 < ne0; i0 += get_local_size(0)*get_num_groups(1)) {
         float x0 = src0_row[i0];
         float x1 = src1_row[i0];
 
@@ -307,7 +307,7 @@ kernel void kernel_swiglu_clamp(
     global float * src1_row = (global float *) ((global char *) src1 + get_group_id(0)*nb11) + ne10_off;
     global float * dst_row  = (global float *) ((global char *) dst  + get_group_id(0)*nb1);
 
-    for (int i0 = get_local_id(0); i0 < ne0; i0 += get_local_size(0)) {
+    for (int i0 = get_group_id(1)*get_local_size(0) + get_local_id(0); i0 < ne0; i0 += get_local_size(0)*get_num_groups(1)) {
         const float gate = min(src0_row[i0], limit);
         const float up = clamp(src1_row[i0], -limit, limit);
 
@@ -338,11 +338,55 @@ kernel void kernel_swiglu_clamp_f16(
     global half * src1_row = (global half *) ((global char *) src1 + get_group_id(0)*nb11) + ne10_off;
     global half * dst_row  = (global half *) ((global char *) dst  + get_group_id(0)*nb1);
 
-    for (int i0 = get_local_id(0); i0 < ne0; i0 += get_local_size(0)) {
+    for (int i0 = get_group_id(1)*get_local_size(0) + get_local_id(0); i0 < ne0; i0 += get_local_size(0)*get_num_groups(1)) {
         const float gate = min((float) src0_row[i0], limit);
         const float up = clamp((float) src1_row[i0], -limit, limit);
 
         dst_row[i0] = (half) (gate / (1.0f + exp(-gate)) * up);
+    }
+}
+
+//------------------------------------------------------------------------------
+// situ
+//------------------------------------------------------------------------------
+// situ(gate, up) = beta*tanh(gate/beta)*sigmoid(gate) * (lb > 0 ? lb*tanh(up/lb) : up)
+// the gate half and the up half may both be views of a merged gate_up tensor
+kernel void kernel_situ_f32(
+    global char * src0,
+    ulong         offset0,
+    global char * src1,
+    ulong         offset1,
+    global char * dst,
+    ulong         offsetd,
+    ulong         nb01,
+    ulong         nb11,
+    int           ne0,
+    ulong         nb1,
+    int           ne00_off,
+    int           ne10_off,
+    float         beta,
+    float         linear_beta
+) {
+    src0 = (global char*)((global char*)src0 + offset0);
+    src1 = (global char*)((global char*)src1 + offset1);
+    dst  = (global char*)((global char*)dst  + offsetd);
+
+    global float * src0_row = (global float *) ((global char *) src0 + get_group_id(0)*nb01) + ne00_off;
+    global float * src1_row = (global float *) ((global char *) src1 + get_group_id(0)*nb11) + ne10_off;
+    global float * dst_row  = (global float *) ((global char *) dst  + get_group_id(0)*nb1);
+
+    for (int i0 = get_group_id(1)*get_local_size(0) + get_local_id(0); i0 < ne0; i0 += get_local_size(0)*get_num_groups(1)) {
+        const float gate = src0_row[i0];
+        const float up   = src1_row[i0];
+
+        float act = beta * tanh(gate * (1.0f / beta));
+        act *= 1.0f / (1.0f + exp(-gate));
+
+        float up_t = up;
+        if (linear_beta > 0.0f) {
+            up_t = linear_beta * tanh(up * (1.0f / linear_beta));
+        }
+        dst_row[i0] = act * up_t;
     }
 }
 
@@ -371,7 +415,7 @@ kernel void kernel_geglu_erf(
     global float * src1_row = (global float *) ((global char *) src1 + get_group_id(0)*nb11) + ne10_off;
     global float * dst_row  = (global float *) ((global char *) dst  + get_group_id(0)*nb1);
 
-    for (int i0 = get_local_id(0); i0 < ne0; i0 += get_local_size(0)) {
+    for (int i0 = get_group_id(1)*get_local_size(0) + get_local_id(0); i0 < ne0; i0 += get_local_size(0)*get_num_groups(1)) {
         const float x0 = src0_row[i0];
         const float x1 = src1_row[i0];
 
@@ -403,7 +447,7 @@ kernel void kernel_geglu_erf_f16(
     global half * src1_row = (global half *) ((global char *) src1 + get_group_id(0)*nb11) + ne10_off;
     global half * dst_row  = (global half *) ((global char *) dst  + get_group_id(0)*nb1);
 
-    for (int i0 = get_local_id(0); i0 < ne0; i0 += get_local_size(0)) {
+    for (int i0 = get_group_id(1)*get_local_size(0) + get_local_id(0); i0 < ne0; i0 += get_local_size(0)*get_num_groups(1)) {
         const half x0 = src0_row[i0];
         const half x1 = src1_row[i0];
 
@@ -438,7 +482,7 @@ kernel void kernel_geglu_quick(
     global float * src1_row = (global float *) ((global char *) src1 + get_group_id(0)*nb11) + ne10_off;
     global float * dst_row  = (global float *) ((global char *) dst  + get_group_id(0)*nb1);
 
-    for (int i0 = get_local_id(0); i0 < ne0; i0 += get_local_size(0)) {
+    for (int i0 = get_group_id(1)*get_local_size(0) + get_local_id(0); i0 < ne0; i0 += get_local_size(0)*get_num_groups(1)) {
         const float x0 = src0_row[i0];
         const float x1 = src1_row[i0];
 
@@ -470,7 +514,7 @@ kernel void kernel_geglu_quick_f16(
     global half * src1_row = (global half *) ((global char *) src1 + get_group_id(0)*nb11) + ne10_off;
     global half * dst_row  = (global half *) ((global char *) dst  + get_group_id(0)*nb1);
 
-    for (int i0 = get_local_id(0); i0 < ne0; i0 += get_local_size(0)) {
+    for (int i0 = get_group_id(1)*get_local_size(0) + get_local_id(0); i0 < ne0; i0 += get_local_size(0)*get_num_groups(1)) {
         const half x0 = src0_row[i0];
         const half x1 = src1_row[i0];
 

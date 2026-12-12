@@ -599,7 +599,7 @@ static bool htp_kparams_solve_gated_delta_net(
         return false;
     }
     if (replay) {
-        const int64_t n_pend = ggml_get_op_params_i32(op, 1);
+        const int64_t n_pend = ggml_get_op_params_i32(op, GGML_GDN_PARAM_N_PEND);
 
         if (K != 1 || n_pend < 0 || pend_k->type != GGML_TYPE_F32 || pend_v->type != GGML_TYPE_F32 ||
             pend_gb->type != GGML_TYPE_F32 || n_rep->type != GGML_TYPE_I32 ||

@@ -2083,10 +2083,13 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                         }
                     }
 
-                    std::vector<int32_t> codes(n_frames_w * n_codes, 0);
+                    const bool    pad = std::getenv("MTMD_TTS_WAV_PAD") != nullptr &&
+                                        atoi(std::getenv("MTMD_TTS_WAV_PAD")) != 0;
+                    const int64_t use_frames = pad ? n_frames_w : n_frames;
+                    std::vector<int32_t> codes(use_frames * n_codes, 0);
                     for (int64_t f = 0; f < n_frames; f++) {
                         for (int64_t g = 0; g < n_codes; g++) {
-                            codes[g * n_frames_w + f] = (*params->codes)[f * n_codes + g];
+                            codes[g * use_frames + f] = (*params->codes)[f * n_codes + g];
                         }
                     }
                     set_input_i32("inp_codes", codes);
@@ -2951,7 +2954,9 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         if (model.proj_type != PROJECTOR_TYPE_DRAMA3_GEN && model.proj_type != PROJECTOR_TYPE_FISH_S2_GEN && model.proj_type != PROJECTOR_TYPE_YUE2_GEN &&
                 model.proj_type != PROJECTOR_TYPE_MINIMAX_MUSIC3_GEN) {
             const int64_t n_codes    = params->codes ? model.gen_code_head_w->ne[2] + 1 : 0;
-            const int64_t n_frames_w = hparams.wav_tfm_swa;
+            const bool    pad = std::getenv("MTMD_TTS_WAV_PAD") != nullptr &&
+                                atoi(std::getenv("MTMD_TTS_WAV_PAD")) != 0;
+            const int64_t n_frames_w = (params->codes && !pad) ? (int64_t) params->codes->size() / n_codes : hparams.wav_tfm_swa;
             const int64_t n_frames   = params->codes ? (int64_t) params->codes->size() / n_codes : n_frames_w;
             if (n_frames < n_frames_w) {
                 const size_t hop = out_audio.size() / n_frames_w;

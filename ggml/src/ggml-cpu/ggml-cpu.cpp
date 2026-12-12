@@ -473,6 +473,13 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
             // src1 is converted to vec_dot_type from F32 or BF16 only
             return src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16 ||
                    src1->type == ggml_get_type_traits_cpu(src0->type)->vec_dot_type;
+        case GGML_OP_ROPE_APPLY:
+            return src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 &&
+                   op->type == GGML_TYPE_F32 && ggml_is_contiguous(op);
+        case GGML_OP_QKV_FUSE:
+            return ggml_qkv_fuse_refuse(op->src[0], op->src[1], op->src[2],
+                                       op->src[4], op->src[5], op->src[6], op->src[3]) == NULL &&
+                   op->type == GGML_TYPE_F32 && ggml_is_contiguous(op);
         case GGML_OP_SOFT_MAX_BACK: {
             if (op->src[0]->type != GGML_TYPE_F32 || op->src[1]->type != GGML_TYPE_F32) {
                 return false;

@@ -371,6 +371,7 @@ struct cmd_params {
     int                              reps;
     ggml_sched_priority              prio;
     int                              delay;
+    int                              loop_passes;
     bool                             verbose;
     bool                             progress;
     bool                             no_warmup;
@@ -417,6 +418,7 @@ static const cmd_params cmd_params_defaults = {
     /* reps                 */ 5,
     /* prio                 */ GGML_SCHED_PRIO_NORMAL,
     /* delay                */ 0,
+    /* loop_passes          */ 0,
     /* verbose              */ false,
     /* progress             */ false,
     /* no_warmup            */ false,
@@ -434,6 +436,7 @@ static void print_usage(int /* argc */, char ** argv) {
     printf("  -r, --repetitions <n>                       number of times to repeat each test (default: %d)\n", cmd_params_defaults.reps);
     printf("  --prio <-1|0|1|2|3>                         process/thread priority (default: %d)\n", cmd_params_defaults.prio);
     printf("  --delay <0...N> (seconds)                   delay between each test (default: %d)\n", cmd_params_defaults.delay);
+    printf("  --loop-passes <n>                           looped models: passes per graph, 0 = no call, the file's default (default: %d)\n", cmd_params_defaults.loop_passes);
     printf("  -o, --output <csv|json|jsonl|md|sql>        output format printed to stdout (default: %s)\n", output_format_str(cmd_params_defaults.output_format));
     printf("  -oe, --output-err <csv|json|jsonl|md|sql>   output format printed to stderr (default: %s)\n", output_format_str(cmd_params_defaults.output_format_stderr));
     printf("  --list-devices                              list available devices and exit\n");
@@ -507,6 +510,7 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
     params.numa                 = cmd_params_defaults.numa;
     params.prio                 = cmd_params_defaults.prio;
     params.delay                = cmd_params_defaults.delay;
+    params.loop_passes          = cmd_params_defaults.loop_passes;
     params.progress             = cmd_params_defaults.progress;
     params.no_warmup            = cmd_params_defaults.no_warmup;
     params.offline              = cmd_params_defaults.offline;
@@ -1009,6 +1013,16 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                     break;
                 }
                 params.delay = std::stoi(argv[i]);
+            } else if (arg == "--loop-passes") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                params.loop_passes = std::stoi(argv[i]);
+                if (params.loop_passes < 0) {
+                    invalid_param = true;
+                    break;
+                }
             } else if (arg == "-o" || arg == "--output") {
                 if (++i >= argc) {
                     invalid_param = true;
@@ -1184,6 +1198,7 @@ struct cmd_params_instance {
     int                n_prompt;
     int                n_gen;
     int                n_depth;
+    int                loop_passes;
     int                n_batch;
     int                n_ubatch;
     ggml_type          type_k;
@@ -1332,6 +1347,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .n_prompt              = */ n_prompt,
                 /* .n_gen                 = */ 0,
                 /* .n_depth               = */ nd,
+                /* .loop_passes           = */ params.loop_passes,
                 /* .n_batch               = */ nb,
                 /* .n_ubatch              = */ nub,
                 /* .type_k                = */ tk,
@@ -1370,6 +1386,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .n_prompt              = */ 0,
                 /* .n_gen                 = */ n_gen,
                 /* .n_depth               = */ nd,
+                /* .loop_passes           = */ params.loop_passes,
                 /* .n_batch               = */ nb,
                 /* .n_ubatch              = */ nub,
                 /* .type_k                = */ tk,
@@ -1408,6 +1425,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .n_prompt              = */ n_pg.first,
                 /* .n_gen                 = */ n_pg.second,
                 /* .n_depth               = */ nd,
+                /* .loop_passes           = */ params.loop_passes,
                 /* .n_batch               = */ nb,
                 /* .n_ubatch              = */ nub,
                 /* .type_k                = */ tk,
@@ -1479,6 +1497,7 @@ struct test {
     int                      n_prompt;
     int                      n_gen;
     int                      n_depth;
+    int                      loop_passes;
     std::string              test_time;
     std::vector<uint64_t>    samples_ns;
 
@@ -1520,12 +1539,11 @@ struct test {
         n_prompt       = inst.n_prompt;
         n_gen          = inst.n_gen;
         n_depth        = inst.n_depth;
+        loop_passes    = (int) llama_get_loop_passes(ctx);   // what the context runs, not a fake 0 for an absent flag
         // RFC 3339 date-time format
         time_t t       = time(NULL);
         std::strftime(buf, sizeof(buf), "%FT%TZ", gmtime(&t));
         test_time = buf;
-
-        (void) ctx;
     }
 
     uint64_t avg_ns() const { return ::avg(samples_ns); }
@@ -1576,7 +1594,7 @@ struct test {
             "tensor_buft_overrides",            "load_mode",     "lazy_mode",
             "embeddings",
             "no_op_offload",  "no_host",        "repack",        "fit_target",    "fit_min_ctx",
-            "n_prompt",       "n_gen",          "n_depth",
+            "n_prompt",       "n_gen",          "n_depth",        "loop_passes",
             "test_time",      "avg_ns",         "stddev_ns",     "avg_ts",         "stddev_ts"
         };
         return fields;
@@ -1587,7 +1605,7 @@ struct test {
     static field_type get_field_type(const std::string & field) {
         if (field == "build_number" || field == "n_batch" || field == "n_ubatch" || field == "n_threads" ||
             field == "poll" || field == "model_size" || field == "model_n_params" || field == "n_gpu_layers" ||
-            field == "main_gpu" || field == "n_prompt" || field == "n_gen" || field == "n_depth" || field == "avg_ns" ||
+            field == "main_gpu" || field == "n_prompt" || field == "n_gen" || field == "n_depth" || field == "loop_passes" || field == "avg_ns" ||
             field == "stddev_ns" || field == "no_op_offload" || field == "n_cpu_moe" ||
             field == "fit_target" || field == "fit_min_ctx" || field == "flash_attn") {
             return INT;
@@ -1679,6 +1697,7 @@ struct test {
                                             std::to_string(n_prompt),
                                             std::to_string(n_gen),
                                             std::to_string(n_depth),
+                                            std::to_string(loop_passes),
                                             test_time,
                                             std::to_string(avg_ns()),
                                             std::to_string(stdev_ns()),
@@ -2011,6 +2030,9 @@ struct markdown_printer : public printer {
         }
         if (params.fit_params_min_ctx.size() > 1 || params.fit_params_min_ctx != cmd_params_defaults.fit_params_min_ctx) {
             fields.emplace_back("fit_min_ctx");
+        }
+        if (params.loop_passes != cmd_params_defaults.loop_passes) {
+            fields.emplace_back("loop_passes");
         }
         fields.emplace_back("test");
         fields.emplace_back("t/s");
@@ -2363,6 +2385,19 @@ int llama_bench(int argc, char ** argv) {
             fprintf(stderr, "%s: error: failed to create context with model '%s'\n", __func__, inst.model.c_str());
             llama_model_free(lmodel);
             return 1;
+        }
+
+        // the loop's pass count: 0 keeps the file's default and makes no call at all, so a model
+        // that is not looped walks exactly today's path. A count the context refuses exits the run:
+        // a row that named a loop it did not run is worse than no row.
+        if (inst.loop_passes != 0) {
+            if (!llama_set_loop_passes(ctx, (uint32_t) inst.loop_passes)) {
+                fprintf(stderr, "%s: error: --loop-passes %d was refused by the context\n",
+                        __func__, inst.loop_passes);
+                llama_free(ctx);
+                llama_model_free(lmodel);
+                return 1;
+            }
         }
 
         test t(inst, lmodel, ctx);

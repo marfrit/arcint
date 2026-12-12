@@ -383,6 +383,39 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
         quantize &= name.find("indexer.proj")     == std::string::npos;
     }
 
+    // the looped qwen4exp adapter stays in its own type: folding it into the trunk is the graph's job
+    if (arch == LLM_ARCH_QWEN4EXP_LOOP) {
+        quantize &= name.find("loop_lora.")           == std::string::npos;
+        quantize &= name.find("loop_mixer.")           == std::string::npos;
+        quantize &= name.find("loop.workspace_entry.") == std::string::npos;
+    }
+
+    // the 27B adapter is the same case with flat names (SPEC 8.1): the per-pass deltas are applied in
+    // the graph, and quantizing them into the trunk would fold a pass-specific tensor into a shared one
+    if (arch == LLM_ARCH_QWEN35_LOOP) {
+        quantize &= name.find("lora_qkv_")    == std::string::npos;
+        quantize &= name.find("lora_ra_")     == std::string::npos;
+        quantize &= name.find("lora_rb_")     == std::string::npos;
+        quantize &= name.find("lora_gate_")   == std::string::npos;
+        quantize &= name.find("lora_up_")     == std::string::npos;
+        quantize &= name.find("lora_down_")   == std::string::npos;
+        quantize &= name.find("lora_q_")      == std::string::npos;
+        quantize &= name.find("lora_k_")      == std::string::npos;
+        quantize &= name.find("lora_v_")      == std::string::npos;
+        quantize &= name.find("lora_o_")      == std::string::npos;
+        quantize &= name.find("loop_mix_")    == std::string::npos;
+        quantize &= name.find("loop_entry_")  == std::string::npos;
+    }
+
+    // inkling2: short conv kernels, clip scales, residual mix queries, the relative bias projection and the loop tensors
+    if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
+        quantize &= name.find("_conv.weight")         == std::string::npos;
+        quantize &= name.find("_clip.weight")         == std::string::npos;
+        quantize &= name.find("_res_query.weight")    == std::string::npos;
+        quantize &= name.find("attn_rel_bias.weight") == std::string::npos;
+        quantize &= name.find(".loop_")               == std::string::npos;
+    }
+
     // glm5-next
     if (arch == LLM_ARCH_GLM5_NEXT) {
         quantize &= name.find("hc_")                     == std::string::npos;
@@ -3208,6 +3241,15 @@ static void init_quantize_state_counters(quantize_state_impl & qs, std::vector<t
     }
 
     qs.n_ffn_down = qs.n_ffn_gate = qs.n_ffn_up = (int)qs.model.hparams.n_layer_all;
+    if (qs.model.arch == LLM_ARCH_DORY) {
+        // The mixed recipe counts physical FFNs, not recurrent cache slots.
+        qs.n_ffn_down = qs.n_ffn_gate = qs.n_ffn_up = 0;
+        for (const auto & tm : metadata) {
+            if (tm.category == TENSOR_CATEGORY_FFN_DOWN) { ++qs.n_ffn_down; }
+            if (tm.category == TENSOR_CATEGORY_FFN_GATE) { ++qs.n_ffn_gate; }
+            if (tm.category == TENSOR_CATEGORY_FFN_UP)   { ++qs.n_ffn_up; }
+        }
+    }
 }
 
 // main quantization driver

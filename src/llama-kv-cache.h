@@ -3,6 +3,7 @@
 #include "llama-batch.h"
 #include "llama-graph.h"
 #include "llama-kv-cells.h"
+#include "llama-kv-stream.h"
 #include "llama-memory.h"
 
 #include <unordered_map>
@@ -41,6 +42,11 @@ public:
 
         std::vector<llama_seq_id> strm; // [ns]
         std::vector<idx_vec_t>    idxs; // [ns]
+
+        // the sequence's cell window (set_seq_windows): the attention views start at kv_off and
+        // span at most kv_win cells; kv_win == 0: the whole stream
+        uint32_t kv_off = 0;
+        uint32_t kv_win = 0;
 
         uint32_t head() const {
             GGML_ASSERT(idxs.size() == 1);
@@ -115,6 +121,8 @@ public:
         const  layer_share_cb & share,
         // a model can hold more than one cache, so the tensor names have to stay unique
                  const char *   name_tag = "",
+        // KV streaming (0119-0122): device bytes for the resident KV pages, 0 = the whole cache
+                     uint32_t   stream_resident_bytes = 0,
         // lightning indexer keys are rotated with the indexer RoPE parameters
                        bool   is_indexer = false);
 
@@ -136,6 +144,8 @@ public:
     bool get_can_shift() const override;
 
     void clear(bool data) override;
+    // 0129p: the stream's log at a served request's end (arcint calls it after the completion)
+    void request_end();
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
@@ -188,6 +198,19 @@ public:
     // undo a state_read() of seq_id (-1 for the whole cache) that another memory module failed to complete
     void state_clear(llama_seq_id seq_id);
 
+    // a sequence's share of a ubatch that mixes windowed sequences (llama-graph.h)
+    using win_part = llama_kv_win_part;
+
+    // the parts of a ubatch whose sequences each have a window (empty: no windows, a
+    // ubatch of one sequence, or tokens not grouped by sequence)
+    std::vector<win_part> get_win_parts(const slot_info & sinfo, const llama_ubatch & ubatch) const;
+
+    // cell windows in a unified cache: sequence i gets the cells [sum of n_cells[0..i), + n_cells[i]),
+    // finds its slots there and attends over its own window only, so one sequence's attention does
+    // not span another's cells. call on an empty cache; false when it cannot apply (several streams,
+    // a shared source cache, sizes over the cache or not multiples of the padding)
+    bool set_seq_windows(const uint32_t * n_cells, int32_t n_seq);
+
     //
     // graph_build API
     //
@@ -205,6 +228,26 @@ public:
 
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
+
+    // KV streaming (0119-0122, docs/campaigns/kv-streaming-design.md, I3)
+    bool kv_stream_on() const { return stream != nullptr; }
+    int32_t kv_layer_index(int32_t il) const { return map_layer_ids.at(il); }
+    // the layers this cache holds: a hybrid model's recurrent layers are in its other memory
+    bool    kv_has_layer(int32_t il) const { return map_layer_ids.count(il) > 0; }
+    llama_kv_stream * get_kv_stream() const { return stream.get(); }
+    // the page table as a host I32 graph input: [n_kv/page_size, n_layer]
+    ggml_tensor * build_input_kv_pages(ggml_context * ctx, uint32_t n_kv) const;
+    // a layer's ring slot as the attention reads it: [head, n_ring*256, kv heads, 1]
+    ggml_tensor * build_ring_k(ggml_context * ctx, int32_t il) const;
+    ggml_tensor * build_ring_v(ggml_context * ctx, int32_t il) const;
+
+    // the stream's host store of a layer and its plan (no graph allocation: they live
+    // in the stream's own context and buffer, filled by prepare)
+    ggml_tensor * kv_stream_host_k(int32_t il) const;
+    ggml_tensor * kv_stream_host_v(int32_t il) const;
+    ggml_tensor * kv_stream_plan() const;
+    // place the ubatch's pages and copy the streamed ones into the slots, before the graph
+    void prepare_stream(const std::vector<uint32_t> & cells, uint32_t n_kv);
     ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
 
     ggml_tensor * get_k_scale(int32_t il) const;
@@ -247,8 +290,17 @@ public:
 
     void set_input_k_shift(ggml_tensor * dst) const;
 
-    void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
-    void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+    void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn, uint32_t kv_off = 0) const;
+    void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t kv_off = 0) const;
+    void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent, uint32_t kv_off = 0) const;
+
+    // 0194: the port arm's positions and group classes: the kv rows' and the query rows'
+    // positions (an empty cell is -1); a 16-key group is 1 when its cells are consecutive
+    // positions of the first row's sequence with no empty cell, 2 when every cell is empty,
+    // else 0; a 8-row group is 1 when its rows are consecutive positions of that sequence.
+    // The mask still decides every cell outside a class-1 group under a class-1 row group.
+    void set_input_port_pos(ggml_tensor * dst_k, ggml_tensor * dst_q, ggml_tensor * dst_c, ggml_tensor * dst_r,
+                            const llama_ubatch * ubatch, uint32_t kv_off = 0) const;
 
     // pools of kpool consecutive tokens of a sequence, in the order of their positions, for a pooled indexer (hy_v4_flash)
     // the pools are rebuilt from the cells for every ubatch, so no sequence edit can leave them stale
@@ -320,6 +372,12 @@ private:
 
     void init_rotation(const char * name_tag);
 
+    // ARC-LAB: device copies of attn_rot_hadamard (LLAMA_SYNC_TRIM bit 2): graphs read these instead of an input that
+    // is uploaded (one sync + one blocking copy each) on every decode
+    ggml_context_ptr                          attn_rot_dev_ctx;
+    ggml_backend_buffer_ptr                   attn_rot_dev_buf;
+    std::unordered_map<int64_t, ggml_tensor *> attn_rot_dev;
+
     // env: LLAMA_KV_CACHE_DEBUG
     int debug = 0;
 
@@ -343,10 +401,28 @@ private:
     // maps from a sequence id to a stream id
     std::vector<uint32_t> seq_to_stream;
 
+    // set_seq_windows: per sequence id, the window's first cell, its size and its search head
+    std::vector<uint32_t> win_base;
+    std::vector<uint32_t> win_size;
+    std::vector<uint32_t> win_head;
+
+    // the window holding cell idx, -1 if none
+    int32_t win_of(uint32_t idx) const;
+
     // pending stream copies that will be applied during the next update
     stream_copy_info sc_info;
 
     std::vector<kv_layer> layers;
+
+    // KV streaming (I3): non-null keeps the resident K/V pages in this pool, the rest in a
+    // host store, and the attention reads them through a page table (0119/0122)
+    std::unique_ptr<llama_kv_stream> stream;
+    // the stream's sizing: resident pages, the ring pages a ubatch can stream, and the
+    // buffer type the slots and the host store take (the pool tensors')
+    uint32_t               stream_n_slots = 0;
+    uint32_t               stream_n_ring  = 0;
+    uint32_t               stream_n_rows  = 0;
+    ggml_backend_buffer_type_t stream_buft = nullptr;
 
     // model layer id -> KV cache layer id
     std::unordered_map<int32_t, int32_t> map_layer_ids;
@@ -429,6 +505,32 @@ public:
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
 
+    // the first cell of the current ubatch's window (set_seq_windows), 0 without windows
+    uint32_t get_kv_off() const;
+
+    // a ubatch of several windowed sequences: each sequence's rows and window (empty otherwise)
+    const std::vector<llama_kv_cache::win_part> & get_win_parts() const { return win_parts; }
+
+    // views of one part's window
+    ggml_tensor * get_k_part(ggml_context * ctx, int32_t il, const llama_kv_cache::win_part & p) const;
+    ggml_tensor * get_v_part(ggml_context * ctx, int32_t il, const llama_kv_cache::win_part & p) const;
+
+    // KV streaming (I3): the page table input and the ring views the attention reads
+    bool         kv_stream_on() const;
+    int32_t      kv_layer_index(int32_t il) const;
+    bool         kv_has_layer(int32_t il) const;
+    uint64_t     kv_stream_layout() const;
+    ggml_tensor * build_input_kv_pages(ggml_context * ctx) const;
+    ggml_tensor * build_ring_k(ggml_context * ctx, int32_t il) const;
+    ggml_tensor * build_ring_v(ggml_context * ctx, int32_t il) const;
+
+    // the stream's host store of a layer and its plan (no graph allocation: they live
+    // in the stream's own context and buffer, filled by prepare)
+    ggml_tensor * kv_stream_host_k(int32_t il) const;
+    ggml_tensor * kv_stream_host_v(int32_t il) const;
+    ggml_tensor * kv_stream_plan() const;
+    void         set_input_kv_pages(ggml_tensor * dst) const;
+
     ggml_type type_k() const;
     ggml_type type_v() const;
 
@@ -467,6 +569,10 @@ public:
             const llama_ubatch * ubatch, uint32_t kpool) const;
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
 
+    // 0194: the port arm's positions and linearity flags (see llama_kv_cache::set_input_port_pos)
+    void set_input_port_pos(ggml_tensor * dst_k, ggml_tensor * dst_q, ggml_tensor * dst_c, ggml_tensor * dst_r,
+                            const llama_ubatch * ubatch) const;
+
     // see llama_kv_cache::get_prev_tokens()
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
 
@@ -503,6 +609,13 @@ private:
     // as the cache gets filled, the benefit from this heuristic disappears
     int32_t n_kv;
 
+    // set_seq_windows: the parts of a ubatch of several windowed sequences
+    std::vector<llama_kv_cache::win_part> win_parts;
+
     // see llama_kv_cache::get_n_kv_rows
     uint32_t n_kv_rows = 0;
 };
+
+// the full-cache context's cell count while a llama_context reserves its compute
+// buffers (llama_context_params::n_kv_reserve), 0 outside a reservation
+extern thread_local uint32_t llama_kv_reserve_cap;

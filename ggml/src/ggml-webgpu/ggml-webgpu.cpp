@@ -1631,7 +1631,7 @@ static webgpu_encoded_op ggml_webgpu_gated_delta_net(webgpu_context & ctx,
         dst_fuse ? (uint32_t) (dst_fuse->nb[2] / ggml_type_size(dst_fuse->type)) : 0,
         dst_fuse ? (uint32_t) (ggml_webgpu_tensor_misalignment(ctx, dst_fuse) / ggml_type_size(dst_fuse->type)) : 0,
 
-        pend_k ? (uint32_t) ggml_get_op_params_i32(dst, 1) : 0,  // n_pend
+        pend_k ? (uint32_t) ggml_get_op_params_i32(dst, GGML_GDN_PARAM_N_PEND) : 0,  // n_pend
         pend_k ? (uint32_t) ggml_get_op_params_i32(dst, 2) : 0,  // keep
 
         pend_k ? (uint32_t) (pend_k->nb[1] / ggml_type_size(pend_k->type)) : 0,
@@ -1678,7 +1678,7 @@ static webgpu_encoded_op ggml_webgpu_gated_delta_net(webgpu_context & ctx,
         (uint32_t) src0->ne[1],
         dst_fuse ? (uint32_t) (ggml_webgpu_tensor_misalignment(ctx, dst_fuse) / ggml_type_size(dst_fuse->type)) :
                    s_v * h * n_tokens * n_seqs,
-        (uint32_t) ggml_get_op_params_i32(dst, 1),  // n_pend
+        (uint32_t) ggml_get_op_params_i32(dst, GGML_GDN_PARAM_N_PEND),  // n_pend
 
         (uint32_t) (pend_k->nb[1] / ggml_type_size(pend_k->type)),
         (uint32_t) (pend_k->nb[2] / ggml_type_size(pend_k->type)),

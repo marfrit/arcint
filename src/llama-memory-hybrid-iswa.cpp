@@ -142,6 +142,12 @@ bool llama_memory_hybrid_iswa::get_can_shift() const {
     return mem_attn->get_can_shift();
 }
 
+// 0129w: llama_memory_i's request_end is a no-op, and a hybrid model's memory is this
+// wrapper: a served completion's request_end must reach the attention cache's KV stream.
+void llama_memory_hybrid_iswa::request_end() {
+    if (mem_attn) mem_attn->request_end();
+}
+
 void llama_memory_hybrid_iswa::clear(bool data) {
     mem_attn->clear(data);
     mem_recr->clear(data);

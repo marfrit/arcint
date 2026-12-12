@@ -30,7 +30,8 @@ llama_memory_hybrid::llama_memory_hybrid(
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn,
-    const layer_filter_cb & filter_recr) :
+    const layer_filter_cb & filter_recr,
+                 uint32_t   attn_stream_resident_bytes) :
     hparams(model.hparams),
     mem_attn(new llama_kv_cache(
         model,
@@ -50,7 +51,9 @@ llama_memory_hybrid::llama_memory_hybrid(
             [&](int32_t il) { return !hparams.is_recr(il); }
             : filter_attn,
         nullptr,
-        nullptr
+        nullptr,
+        "",
+        attn_stream_resident_bytes
     )),
     mem_recr(new llama_memory_recurrent(
         model,
@@ -136,6 +139,12 @@ llama_memory_context_ptr llama_memory_hybrid::init_update(llama_context * lctx, 
 bool llama_memory_hybrid::get_can_shift() const {
     // Shifting is trivially supported for recurrent
     return mem_attn->get_can_shift();
+}
+
+// 0129w: llama_memory_i's request_end is a no-op, and a hybrid model's memory is this
+// wrapper: a served completion's request_end must reach the attention cache's KV stream.
+void llama_memory_hybrid::request_end() {
+    if (mem_attn) mem_attn->request_end();
 }
 
 void llama_memory_hybrid::clear(bool data) {

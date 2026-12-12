@@ -2170,7 +2170,7 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
         /*.nb2  =*/ nb2,
         /*.nb3  =*/ nb3,
         /*.nb_out =*/ nb_out,
-        /*.n_pend =*/ pk  ? ggml_get_op_params_i32(op, 1) : 0,
+        /*.n_pend =*/ pk  ? ggml_get_op_params_i32(op, GGML_GDN_PARAM_N_PEND) : 0,
         /*.keep   =*/ pk  ? ggml_get_op_params_i32(op, 2) : 0,
         /*.nb61   =*/ pk  ? pk->nb[1]  : 0,
         /*.nb62   =*/ pk  ? pk->nb[2]  : 0,

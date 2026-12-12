@@ -48,9 +48,25 @@
 
 #define GGML_MAX_DIMS           4
 #define GGML_MAX_PARAMS         2048
-#define GGML_MAX_SRC            10
+// 0126: 12, so the paged FLASH_ATTN_EXT sources fit. The KV stream puts
+// GGML_FA_SRC_HOST_K/V and GGML_FA_SRC_PLAN at 9/10/11 (ggml-impl.h); at 10 the
+// set_host call wrote past src[] into the tensor's following fields, and every
+// FA node then read garbage as its plan (measured on the B60, window 266: the
+// first FLASH_ATTN_EXT case asserted host_k && host_v && ring_k && ring_v). A
+// source index beyond the array is undefined behaviour; the static_assert in
+// ggml-impl.h keeps the two constants in step.
+// 0140: 14, so the paged sources fit beside the indexed bias, which is upstream's at
+// 6/7 (ggml_flash_attn_ext_set_bias): the KV stream's ring moved to 12/13 for it.
+// 0193: 20, so the port arm's positions and linearity flags at 14-17 and its
+// per-query-token sinks at 18 fit (19 is spare, keeping ggml_tensor's size a
+// multiple of GGML_MEM_ALIGN): the port kernel takes qpos/kpos, a flag a key and
+// a row group, and the sink a query token as the initial (m, l).
+#define GGML_MAX_SRC            20
 #define GGML_MAX_N_THREADS      512
-#define GGML_MAX_OP_PARAMS      64
+// 0193: 80, so the port arm's window fits at op_params i32 16 beside the paged
+// params (5-14) and the indexed-bias flag (15); the tensor's size stays a
+// multiple of GGML_MEM_ALIGN.
+#define GGML_MAX_OP_PARAMS      80
 
 #ifndef GGML_MAX_NAME
 #   define GGML_MAX_NAME        64
@@ -373,6 +389,8 @@ extern "C" {
         GGML_OP_ROPE,
         GGML_OP_ROPE_BACK,
         GGML_OP_CLAMP,
+        GGML_OP_NORM_CLIP,
+        GGML_OP_DEPTH_MIX,
         GGML_OP_CONV_TRANSPOSE_1D,
         GGML_OP_IM2COL,
         GGML_OP_IM2COL_BACK,
@@ -430,10 +448,17 @@ extern "C" {
         GGML_OP_OPT_STEP_SGD,
 
         GGML_OP_GLU,
+        GGML_OP_ROPE_APPLY,
 
+        GGML_OP_GATED_DELTA_NET_REPLAY,
+        GGML_OP_LOOP_CONTROL,   // 0221: appended, so every earlier op keeps its id
+        GGML_OP_DYN_CONV,       // 0293: appended after LOOP_CONTROL, so every earlier op keeps its id
+        GGML_OP_CONV_STATE_STORE, // 0362: appended after DYN_CONV, so every earlier op keeps its id
         GGML_OP_SLEEP,
 
         GGML_OP_SIGMOID_BACK,
+
+        GGML_OP_QKV_FUSE,       // appended last, before COUNT, so every earlier op keeps its id
 
         GGML_OP_COUNT,
     };
@@ -473,6 +498,7 @@ extern "C" {
         GGML_GLU_OP_GEGLU_ERF,
         GGML_GLU_OP_GEGLU_QUICK,
         GGML_GLU_OP_SWIGLU_CLAMP,
+        GGML_GLU_OP_SITU,
 
         GGML_GLU_OP_COUNT,
     };
@@ -1214,6 +1240,20 @@ extern "C" {
             struct ggml_tensor  * b,
             float                 limit);
 
+    // situ(gate, up) = beta*tanh(gate/beta)*sigmoid(gate) * (linear_beta > 0 ? linear_beta*tanh(up/linear_beta) : up)
+    GGML_API struct ggml_tensor * ggml_situ(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            float                 beta,
+            float                 linear_beta);
+
+    GGML_API struct ggml_tensor * ggml_situ_split(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            float                 beta,
+            float                 linear_beta);
+
     // normalize along rows
     GGML_API struct ggml_tensor * ggml_norm(
             struct ggml_context * ctx,
@@ -1616,6 +1656,345 @@ extern "C" {
             float                 min,
             float                 max);
 
+    // per row: scale the row by b (if given), then scale it down to an L2 norm of at most threshold
+    // out = clamp(threshold/norm, 0, 1) * (a*b), norm = sqrt(sum((a*b)^2)) + eps
+    GGML_API struct ggml_tensor * ggml_norm_clip(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            float                 threshold,
+            float                 eps);
+
+    // depth attention over the stacked block residuals: one token a program, fp32 throughout.
+    // blocks [n_embd, k, n_tokens] (rows of a block store, the token slabs at their own stride),
+    // cur [n_embd, n_tokens] (the last state), queries [n_embd, nq] rows scaled by n_embd^-0.5,
+    // norm_w [n_embd] (nq == 1) or [n_embd, nq] (fused output RMSNorm weights), or NULL.
+    //   v_s = the k block rows and cur;  inv_s = 1/sqrt(mean(v_s^2) + eps_states)
+    //   scores[q][s] = scale * inv_s * (queries[q] . v_s);  p = softmax_s(scores)
+    //   out[q] = sum_s p[q][s] * inv_s * v_s - the normalized states are mixed, as the unfused chain
+    //   does;  (norm_w: out[q] *= rsqrt(mean(out[q]^2) + eps_out) * norm_w)
+    // dst [n_embd, n_tokens, nq], contiguous, so a query column's token block is itself contiguous.
+    GGML_API struct ggml_tensor * ggml_depth_mix(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * blocks,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * queries,
+            struct ggml_tensor  * norm_w,
+            float                 eps_states,
+            float                 eps_out,
+            float                 scale);
+
+    // the pure shape/type/stride rule the model, the OpenCL dispatch and the CPU op share.
+    // NULL when the four shapes are covered; otherwise a fixed reason for the DOWNGRADE line.
+    // Reaching it is what the arm claims: n_embd a multiple of 256 (the kernel's lane width),
+    // k 1..6 block rows (7 states with cur), nq 1..4 columns, n_tokens > 1 (the arm is a prefill one).
+    GGML_API const char * ggml_depth_mix_refuse(const struct ggml_tensor * blocks,
+                                                const struct ggml_tensor * cur,
+                                                const struct ggml_tensor * queries,
+                                                const struct ggml_tensor * norm_w);
+    GGML_API bool ggml_depth_mix_eligible(const struct ggml_tensor * blocks,
+                                          const struct ggml_tensor * cur,
+                                          const struct ggml_tensor * queries,
+                                          const struct ggml_tensor * norm_w);
+
+    // the arm's switch: NULL (unset) is on, the production unit's value; "0" and "off" turn it
+    // off, any other value is on.
+    GGML_API bool ggml_depth_mix_switch(const char * env_value);
+    // the folded output norm's switch: on with the arm, off at the value "nofold" (the
+    // norms stay nodes; a card bisect of the fold against the mix itself)
+    GGML_API bool ggml_depth_mix_fold_switch(const char * env_value);
+
+    // 0274: one text rule for Inkling 2 Mini's four switches. Every reader site hands its switch's
+    // per-switch function the canonical text of ggml_inkling_switch_env, so the four cannot
+    // disagree on what a text means and an unknown text is exactly the unset case (the same NULL).
+    // 0282: GGML_OPENCL_FUSE_CONV_ADD (the conv + add fusion and its tail) reads the same rule.
+    // 0293: GGML_OPENCL_DYN_CONV (the dynamic-tap convolution as one op) reads the same rule.
+    // 0295: GGML_OPENCL_DYN_CONV gains its own mode word, direct (every conv site in the direct layout).
+    // 0362: GGML_OPENCL_CONV_STORE (the conv state store as one op) reads the same rule; its mode word is site.
+    enum ggml_inkling_switch {
+        GGML_INKLING_SWITCH_DEPTH_MIX = 0,
+        GGML_INKLING_SWITCH_LOOP_CONTROL,
+        GGML_INKLING_SWITCH_FA_PORT,
+        GGML_INKLING_SWITCH_FA_PORT_SPLIT,
+        GGML_INKLING_SWITCH_FUSE_CONV_ADD,
+        GGML_INKLING_SWITCH_DYN_CONV,
+        GGML_INKLING_SWITCH_CONV_STORE,
+        GGML_INKLING_SWITCH_COUNT
+    };
+    // the variable's name, e.g. "GGML_OPENCL_DEPTH_MIX"
+    GGML_API const char * ggml_inkling_switch_name(enum ggml_inkling_switch sw);
+    // PURE: the canonical text of a switch's text. NULL for unset and for a text that is not a value
+    // (then *unknown is true); "1" for an on word, "0" for an off word; a mode word of this switch is
+    // returned in its lower-case spelling ("BF16" gives "bf16"). unknown may be NULL.
+    GGML_API const char * ggml_inkling_switch_value(enum ggml_inkling_switch sw, const char * env_value, bool * unknown);
+    // the process's value: getenv of the name through ggml_inkling_switch_value, and the WARN once a switch
+    GGML_API const char * ggml_inkling_switch_env(enum ggml_inkling_switch sw);
+
+    // what a launch reads and writes, from the node alone (no device): the strides the
+    // kernel is handed and the furthest byte each argument reaches past its tensor's own
+    // offset. The OpenCL dispatch binds exactly these, and a host replay of the kernel
+    // takes the same struct, so the two cannot disagree.
+    struct ggml_depth_mix_plan {
+        int      ne0, k, nq, nt, has_nw;
+        uint64_t nb1, nb2;      // blocks: a state's row step, a token's slab step
+        uint64_t nbc1;          // cur: a token's row step
+        uint64_t nbq1;          // queries: a column's step (0 for one column)
+        uint64_t nbn1;          // norm_w: a column's step (0 for one column)
+        uint64_t nbd1, nbd2;    // dst: a token's row step, a column's block step
+        uint64_t reach_blocks, reach_cur, reach_queries, reach_norm_w, reach_dst;   // bytes
+        uint64_t local_floats;  // the work-group's local memory, in floats
+    };
+    GGML_API void ggml_depth_mix_plan_make(const struct ggml_tensor * dst, struct ggml_depth_mix_plan * plan);
+
+    // column `col` of a depth-mix result as [n_embd, n_tokens]: a contiguous view, no copy.
+    // The op's dst is [n_embd, n_tokens, nq] - NOT the unfused chain's [n_embd, nq, n_tokens],
+    // whose column is strided (row step nb[2], offset col*nb[1]) and copied. Reading the
+    // op's dst with the chain's strides steps a whole column block a token and leaves the
+    // tensor after nq rows: the card's page fault (README 0204-0207, card result 2).
+    GGML_API struct ggml_tensor * ggml_depth_mix_column(struct ggml_context * ctx, struct ggml_tensor * mixed, int64_t col);
+
+    // the furthest byte a view reaches in its source (view_offs included) against the
+    // source's size: true when every element lies inside. ggml_view_*d checks only the
+    // view's contiguous size, so a strided view can pass it and still leave its source.
+    GGML_API bool ggml_view_within_src(const struct ggml_tensor * view);
+
+    // 0221: Inkling 2 Mini's loop controller as one op (the loop model's message merge,
+    // src/models/inkling2.cpp control()). The unfused chain it replaces, a row (token) at a time:
+    //   h      = concat(rms_norm(cur, eps), rms_norm(msg, eps))      [2*n_embd]
+    //   g      = down . h                                           [rank]   down   [2*n_embd, rank]
+    //   gain   = tanh(gain_w . g), forget = tanh(forget_w . g)      [n_embd] gain_w, forget_w [rank, n_embd]
+    //   out    = (cur - forget*cur) + gain*msg                      [n_embd]
+    // cur, msg [n_embd, n_tokens] (rows contiguous, any row step); dst [n_embd, n_tokens], contiguous.
+    // The CPU op is that chain in f32 (the normed h, then the products); a backend may reorder it
+    // (OpenCL: g = s_c*(down_a . cur) + s_m*(down_b . msg), the norms as scales after the product).
+    GGML_API struct ggml_tensor * ggml_loop_control(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * msg,
+            struct ggml_tensor  * down,
+            struct ggml_tensor  * gain,
+            struct ggml_tensor  * forget,
+            float                 eps);
+
+    // the pure type/shape/stride rule the model, the OpenCL dispatch and the CPU op share: NULL
+    // when covered, else a fixed reason for the DOWNGRADE line. Covered: F32 everywhere, n_embd a
+    // multiple of 256 (16 K-split parts of a half, each a multiple of 16), rank 64, cur and msg
+    // [n_embd, T] with contiguous rows at any row step (a mix column's view), the three weights
+    // contiguous. Any T >= 1 (the model emits the op from the switch's least T, 0226:
+    // ggml_loop_control_min_rows; the op itself takes any).
+    GGML_API const char * ggml_loop_control_refuse(const struct ggml_tensor * cur,
+                                                   const struct ggml_tensor * msg,
+                                                   const struct ggml_tensor * down,
+                                                   const struct ggml_tensor * gain,
+                                                   const struct ggml_tensor * forget);
+
+    // the knob GGML_OPENCL_LOOP_CONTROL: NULL (unset) is f32, mode 1, the production unit's value;
+    // "0" and "off" are 0 (off); "bf16" is 2 (the bf16-DPAS variant); "1" and "f32" are 1 (f32 math,
+    // the default arm); any other value is -1 (not a value; the reader sites hand this function
+    // ggml_inkling_switch_env's text, which never is one). "all-layers" is 1 and
+    // also lifts the model's layer-backend guard (ggml_loop_control_all_layers): the op is then
+    // emitted on every layer whatever its backend, and the CPU serves it with the reference - the
+    // device-free knob-on check and the guard's red.
+    GGML_API int  ggml_loop_control_mode(const char * env_value);
+    GGML_API bool ggml_loop_control_all_layers(const char * env_value);
+
+    // 0226: the switch's row range and its geometry at T <= 8 (decode, and a draft's verify
+    // rows). The values of ggml_loop_control_mode above keep their mode; three more are mode 1:
+    //   "1", "f32", "all-layers"   the op from T = 1; T <= 8 as the small pair (below)
+    //   "f32-t2"                    the op from T = 2: one-row decode keeps the chain
+    //   "f32-prompt"                0221's range: the op for T > 8 only
+    //   "f32-onewg"                 the op from T = 1, T <= 8 on 0221's kernel (one work-group):
+    //                               the geometry's comparison arm
+    //   "bf16"                      unchanged: T > 8 only, its own kernel at any T it is handed
+    // min_rows: the least T the model emits the op for (0 when the mode is off or not a value).
+    // small_on: whether a T <= GGML_LOOP_CONTROL_SMALL_ROWS node takes the small pair.
+    GGML_API int  ggml_loop_control_min_rows(const char * env_value);
+    GGML_API bool ggml_loop_control_small_on(const char * env_value);
+
+    // the capability a backend declares through its registry's get_proc_address (any non-null
+    // pointer) when it serves GGML_OP_LOOP_CONTROL; the model emits the op only on such a layer
+    #define GGML_LOOP_CONTROL_CAPABILITY_PROC "ggml_backend_loop_control"
+
+    // the three q/k/v matvecs of a layer as one op (the else branch of build_qkv). The chain it
+    // replaces, a token at a time: q = wq . cur, k = wk . cur, v = wv . cur. wq [K, RQ],
+    // wk [K, RK], wv [K, RV] contiguous, cur [K, T] f32 contiguous; dst [RQ+RK+RV, T] f32
+    // contiguous, its three bands at rows 0, RQ, RQ+RK. One destination tensor replaces the
+    // chain's three, so the graph does not round the merged cell up to three allocations.
+    // bq/bk/bv are optional (NULL: a model without the bias); a present one is [RQ, 1] / [RK, 1] /
+    // [RV, 1] f32 contiguous, and the op folds it into the store: the band row's final accumulator
+    // plus the bias element row-times, one f32 add, the same two values and the same order as the
+    // ADD node it replaces (add.cl: dst = src0 + src1), so the result is bit-exact against it.
+    GGML_API struct ggml_tensor * ggml_qkv_fuse(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * wq,
+            struct ggml_tensor  * wk,
+            struct ggml_tensor  * wv,
+            struct ggml_tensor  * bq,
+            struct ggml_tensor  * bk,
+            struct ggml_tensor  * bv,
+            struct ggml_tensor  * cur);
+
+    // the pure type/shape/stride rule the model, the OpenCL dispatch and the CPU op share: NULL
+    // when covered, else a fixed reason for the DOWNGRADE line. Covered: cur f32 [K, T] at T >= 1,
+    // contiguous, rows of the weights contiguous; the three weights 2-D with ne[0] == K; a present
+    // bias f32 [w_i->ne[1], 1] read as one flat row (nb[0] the element size, nb[1] its length);
+    // absent, it checks nothing.
+    GGML_API const char * ggml_qkv_fuse_refuse(const struct ggml_tensor * wq, const struct ggml_tensor * wk,
+                                               const struct ggml_tensor * wv,
+                                               const struct ggml_tensor * bq, const struct ggml_tensor * bk,
+                                               const struct ggml_tensor * bv, const struct ggml_tensor * cur);
+
+    // the capability a backend declares through its registry's get_proc_address (any non-null
+    // pointer) when it serves GGML_OP_QKV_FUSE; the model emits the op only on such a layer
+    #define GGML_QKV_FUSE_CAPABILITY_PROC "ggml_backend_opencl_qkv_fuse"
+
+    // 0293 (stubs) / 0294: Inkling 2 Mini's dynamic-tap convolution as one op (src/models/inkling2.cpp convolve(),
+    // the K and V sites of the full-attention layers). The chain it replaces, a channel c and a token t at a time,
+    // with n_conv taps, H heads of C/H channels and x [n_conv-1+T, C, S] the conv's input with the history in front
+    // (so x[t+n_conv-1, c] is the token's own input, the chain's residual):
+    //   o = conv(x, w)[c, t]                                                  (ggml_ssm_conv)
+    //   o = o + x[t+n_conv-1-l, c] * dyn[l + n_conv*(c/(C/H)), t]              l = 0 .. n_conv-1, in this order
+    //   y = (x[t+n_conv-1, c] + o) * scale + 0                                 (the ADD of cur, the SCALE)
+    // each product and each sum rounded to f32 as the chain's own node rounds it. x [n_conv-1+T, C, S] f32,
+    // w [n_conv, C] f32, dyn [n_conv*H, T*S] f32; dst [C, T*S] f32, contiguous. op_params: f32 scale (word 0),
+    // f32 bias +0 (word 1), i32 H (word 2). The constructor checks only what makes the tensor; the model asks
+    // ggml_dyn_conv_refuse first.
+    GGML_API struct ggml_tensor * ggml_dyn_conv(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * w,
+            struct ggml_tensor  * dyn,
+            float                 scale);
+
+    // the pure type/shape/stride rule the model and the OpenCL backend share: NULL when covered, else a fixed
+    // reason for the DOWNGRADE line ("missing", "type", "shape", "layout"). Any n_conv: the OpenCL kernel's
+    // n_conv 4 is its supports_op's own refusal ("n-conv"), not this rule's.
+    GGML_API const char * ggml_dyn_conv_refuse(const struct ggml_tensor * x,
+                                               const struct ggml_tensor * w,
+                                               const struct ggml_tensor * dyn);
+
+    // the switch GGML_OPENCL_DYN_CONV on the canonical text of ggml_inkling_switch_env: NULL (unset, and any text
+    // that is no value, after the helper's one WARN) is off; "1" is on; "0" is off
+    GGML_API bool ggml_dyn_conv_switch(const char * env_value);
+
+    // the capability a backend declares through its registry's get_proc_address (any non-null pointer) when it
+    // serves GGML_OP_DYN_CONV; the model emits the op only on a layer whose backend declares it
+    #define GGML_DYN_CONV_CAPABILITY_PROC "ggml_backend_dyn_conv"
+
+    // 0295 (stubs) / 0296: the CONCAT lever (C4). Every short convolution of Inkling 2 Mini (convolve(): the K and V
+    // sites, the attention-post and the FFN-post sites) as one GGML_OP_DYN_CONV in the direct layout: the op reads cur
+    // and the history's view where they lie, not the CONCAT x = [history | transpose(cur)], with
+    //   x[t+i, c] = past[t+i, c, s]                  while t+i < n_conv-1
+    //             = cur[c, s*T + t+i-(n_conv-1)]      otherwise                  (the bits the CONCAT copies)
+    // and computes the chain's value in the chain's order: the conv's sum; with taps the n_conv lag terms of
+    // ggml_dyn_conv; the add of the token's own input cur[c, s*T + t]; the scale (* scale + 0); with a stream, the
+    // layer's add of the stream (build_layer()'s ADD after an attention-post or FFN-post site). cur [C, T*S] f32, rows
+    // contiguous; past [n_conv-1, C, S] f32, rows contiguous; w [n_conv, C] f32; dyn NULL or [n_conv*H, T*S] f32;
+    // stream NULL or [C, T*S] f32; dst [C, T*S] f32, contiguous. src: cur, w, dyn, past, stream (0 .. 4, NULL where
+    // there is none). op_params: f32 scale (word 0), f32 bias +0 (word 1), i32 H, 0 without taps (word 2), i32 layout
+    // GGML_DYN_CONV_LAYOUT_DIRECT (word 3; ggml_dyn_conv's x layout leaves it GGML_DYN_CONV_LAYOUT_X).
+    #define GGML_DYN_CONV_LAYOUT_X      0
+    #define GGML_DYN_CONV_LAYOUT_DIRECT 1
+    GGML_API struct ggml_tensor * ggml_dyn_conv_direct(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * past,
+            struct ggml_tensor  * w,
+            struct ggml_tensor  * dyn,
+            struct ggml_tensor  * stream,
+            float                 scale);
+
+    // the direct layout's pure rule, shared by the model and the OpenCL backend: NULL when covered, else "missing",
+    // "type", "shape", "layout", or "stream" when only the stream is refused (the model then asks without it and adds
+    // the stream with the chain's ADD). Any n_conv from 2: the OpenCL kernels' 4 is their supports_op's "n-conv".
+    GGML_API const char * ggml_dyn_conv_direct_refuse(const struct ggml_tensor * cur,
+                                                      const struct ggml_tensor * past,
+                                                      const struct ggml_tensor * w,
+                                                      const struct ggml_tensor * dyn,
+                                                      const struct ggml_tensor * stream);
+
+    // GGML_OPENCL_DYN_CONV's mode on the canonical text of ggml_inkling_switch_env: 0 off (NULL, "0"), 1 the
+    // dynamic-tap sites in the x layout (item C3, "1"), 2 every site in the direct layout ("direct").
+    // ggml_dyn_conv_switch(text) is ggml_dyn_conv_mode(text) != 0.
+    GGML_API int ggml_dyn_conv_mode(const char * env_value);
+
+    // 0362: Inkling 2 Mini's conv state store as one op (C5). At a ubatch of T < n_rs_seq +
+    // n_cols tokens a sequence (a verify or decode step) every conv site writes its rollback windows with its own
+    // CONCAT, slot-order chain and SET_ROWS (llama-graph.cpp, build_conv_state_store). This op writes the windows of
+    // one or more sites' channels from the history and the sites' inputs where they lie, in 32-bit words:
+    //   for k < kw, j < n_cols, c < C, s < S, with x = T - k + j:
+    //     slots[j, k, c, s] = x < n_cols ? past[x, c, s] : srcs[i][c - c_i, s*T + x - n_cols]
+    // source i holds the channels c_i .. c_i + C_i - 1 (c_0 = 0, c_(i+1) = c_i + C_i, C their sum); planes k >= kw
+    // are left as they are. slots [n_cols, K, C, S] f32, a view of the state (nb0 4, nb2 n_cols*4; nb1 a plane's
+    // step, nb3 a cell's); past [n_cols, C, S] f32 (nb0 4, nb1 n_cols*4); srcs: n_src (1..4) tensors [C_i, T*S] f32
+    // (nb0 4). The result is a view of slots: the op writes in place, as SET_ROWS does. src: slots, past, srcs[0 ..
+    // n_src-1] (0, 1, 2 .. 5); op_params: i32 n_src (word 0), kw (word 1), T (word 2). The constructor checks only
+    // what makes the tensor; the model asks ggml_conv_state_store_refuse first.
+    GGML_API struct ggml_tensor * ggml_conv_state_store(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * slots,
+            struct ggml_tensor  * past,
+            struct ggml_tensor ** srcs,
+            int                   n_src,
+            int                   kw);
+
+    // the pure type/shape/stride rule the model and the OpenCL backend share: NULL when covered, else a fixed reason
+    // for the DOWNGRADE line ("missing", "type", "shape", "layout"); first hit wins, the terms in ggml.c
+    GGML_API const char * ggml_conv_state_store_refuse(const struct ggml_tensor * slots,
+                                                       const struct ggml_tensor * past,
+                                                       struct ggml_tensor * const * srcs,
+                                                       int                          n_src,
+                                                       int                          kw);
+
+    // GGML_OPENCL_CONV_STORE's mode on the canonical text of ggml_inkling_switch_env: 0 off (NULL, "0"), 1 one op a
+    // layer ("1"), 2 one op a site ("site")
+    GGML_API int ggml_conv_store_mode(const char * env_value);
+
+    // the capability a backend declares through its registry's get_proc_address (any non-null pointer) when it
+    // serves GGML_OP_CONV_STATE_STORE; the model emits the op only on a layer whose backend declares it
+    #define GGML_CONV_STORE_CAPABILITY_PROC "ggml_backend_conv_store"
+
+    // the fused kernel's fixed geometry (loop_control.cl): 32 sub-groups of 16 lanes a
+    // work-group, rank 64, at most 64 rows a work-group, phase A row tiles of 16 (a tail of 8)
+    #define GGML_LOOP_CONTROL_NSG      32
+    #define GGML_LOOP_CONTROL_SG       16
+    #define GGML_LOOP_CONTROL_RANK     64
+    #define GGML_LOOP_CONTROL_ROWS_MAX 64
+
+    // 0226: the small pair (loop_control_small.cl), T <= 8, the reference's decode case. Two
+    // launches a control: the gate (one work-group of GATE_W lanes a (row, half, output): its
+    // half's down product and the half's sum of squares, the partial s_h*(Wd_h[r] . x_h) to a
+    // scratch [T][2][64]) and the out (a lane a column: both partials summed to g, the gain and
+    // forget products, tanh and the combine, T rows in one pass over the weights).
+    #define GGML_LOOP_CONTROL_SMALL_ROWS 8
+    #define GGML_LOOP_CONTROL_GATE_W     64
+    #define GGML_LOOP_CONTROL_OUT_W      64
+
+    // what a launch reads and writes, from the node and the device's core count alone (no
+    // device): the geometry, the strides the kernel is handed and the furthest byte each argument
+    // reaches past its tensor's own offset. The OpenCL dispatch binds exactly these, and the host
+    // replay of loop_control.cl (arcint tests/test_loop_control.cpp) takes the same struct.
+    struct ggml_loop_control_plan {
+        int      ne0, nt, rank;
+        int      rows_wg;       // rows a work-group owns: ceil(nt / cores) rounded up to 8, at most 64
+        int      n_wg;          // work-groups: ceil(nt / rows_wg)
+        int      rsplit;        // phase B: the row ranges a 16-column group is split into (load balance)
+        int      lsz;           // the work-group size: NSG * SG
+        uint64_t nbc1, nbm1, nbd1;              // cur, msg, dst row steps, bytes
+        uint64_t nbw1, nbg1, nbf1;              // down, gain, forget row steps, bytes
+        uint64_t reach_cur, reach_msg, reach_down, reach_gain, reach_forget, reach_dst;   // bytes
+        uint64_t local_floats;  // g store (rows_wg*64) + K-split partials (NSG*16*16) + row sums (NSG*16)
+        // 0226, the small pair's launch (set for any nt; used where nt <= SMALL_ROWS):
+        int      small;         // nt <= GGML_LOOP_CONTROL_SMALL_ROWS
+        int      out_tr;        // the out kernel's row template: 1, 2, 4 or 8 rows a pass, >= nt
+        uint64_t gate_gws[3];   // { GATE_W, 2*rank, nt }, local { GATE_W, 1, 1 }
+        uint64_t out_gws;       // ne0, local OUT_W
+        uint64_t gp_floats;     // the scratch: nt * 2 * rank partials
+        uint64_t gate_local_floats;   // the gate's reduction: 2 * (GATE_W / SG)
+    };
+    GGML_API void ggml_loop_control_plan_make(const struct ggml_tensor * dst, int n_cores,
+                                              struct ggml_loop_control_plan * plan);
+
     // in-place, returns view(a)
     GGML_API struct ggml_tensor * ggml_clamp_inplace(
             struct ggml_context * ctx,
@@ -1673,6 +2052,17 @@ extern "C" {
             struct ggml_tensor  * b,
             float                 scale,
             float                 max_bias);
+
+    // Apply precomputed rotary matrices, with shapes in ne[] order:
+    // a: F32 [head_dim, heads, tokens, batch], pe: F32 [2, 2, head_dim/2, tokens].
+    // pe stores [[cos, -sin], [sin, cos]] for each pair and token, shared across heads/batches.
+    // Returns contiguous F32 [head_dim, tokens, heads*batch]. Input strides are preserved.
+    // Interleaved pairs are (2*i, 2*i+1); otherwise pairs are (i, i+head_dim/2).
+    GGML_API struct ggml_tensor * ggml_rope_apply(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * pe,
+            bool                  interleaved);
 
     // rotary position embedding
     // if (mode & 1) - skip n_past elements (NOT SUPPORTED)
@@ -2257,6 +2647,15 @@ extern "C" {
             struct ggml_tensor  * a,
             int                   k);
 
+    // 0241: the same k largest, determined: among equal values at the cut the higher index gets in (the rule of
+    // ggml_argmax: the last maximum), and the k indices are returned in ascending order (op_params[0] = 1). CPU and
+    // OpenCL agree on rows without NaN and without both -0 and +0 at the cut (the OpenCL key orders -0 below +0 and
+    // a NaN on top; the CPU comparator treats -0 == +0 and is no strict order with a NaN)
+    GGML_API struct ggml_tensor * ggml_top_k_ordered(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            int                   k);
+
     GGML_API struct ggml_tensor * ggml_arange(
             struct ggml_context * ctx,
             float                 start,
@@ -2337,6 +2736,92 @@ extern "C" {
             struct ggml_tensor * bias,
             struct ggml_tensor * bias_idxs),
             "use ggml_flash_attn_ext_set_bias instead");
+
+    // 0193: the port arm's positions. Attaching them is a statement about the mask: a key is
+    // visible iff its cell holds the query's sequence, its position is <= the query's
+    // (causal) and, with a window, less than `window` behind it (the standard sliding
+    // window). A graph with any other mask must not attach them.
+    // kpos [n_kv] I32, qpos [n_q] I32, cflag a 16-key group,
+    // rflag a 8-query-row group (I8, 1 = the group's rows are consecutive positions of one
+    // sequence with no empty cell), window from ggml_flash_attn_ext_set_window. Without them
+    // the port declines the call; the indexed-bias kernels ignore them.
+    GGML_API void ggml_flash_attn_ext_add_positions(
+            struct ggml_tensor * a,
+            struct ggml_tensor * kpos,
+            struct ggml_tensor * qpos,
+            struct ggml_tensor * cflag,
+            struct ggml_tensor * rflag);
+    GGML_API void ggml_flash_attn_ext_set_window(
+            struct ggml_tensor * a,
+            int32_t              window);
+
+    // 0193: the port arm's per-query-token sink logits, F32 [n_head, n_query*n_streams]
+    // (src[4]'s per-head sinks stay the contract of the other kernels). The port uses
+    // them as the initial (m, l); the indexed-bias kernels ignore them.
+    GGML_API void ggml_flash_attn_ext_add_query_sinks(
+            struct ggml_tensor * a,
+            struct ggml_tensor * sinks_q);
+
+    // 0193: the port arm's sources off again, and the indexed bias as the given table
+    // (ggml_flash_attn_ext_set_bias(a, table, indices)): what a
+    // graph builder does when the backend it built the port's op
+    // for refuses that op, so that no op with the port's sources is left for another backend.
+    GGML_API void ggml_flash_attn_ext_drop_port_sources(
+            struct ggml_tensor * a,
+            struct ggml_tensor * table,
+            struct ggml_tensor * indices);
+
+    // Paged K/V: k and v hold a pool of pages of page_size rows ([n_embd, n_pool_rows, n_head_kv, 1]), and the attended
+    // sequence is pages->ne[0]*page_size rows long (the mask's ne[0]). pages (I32 [n_pages, n_tables]) holds page tables,
+    // of which row `table` is used (e.g. one table per layer in one input). In it, entry i >= 0 is the pool page that
+    // holds logical page i, and entry i < 0 means logical page i is page -1 - entry of ring_k/ring_v (same row layout as
+    // k/v). ring_k and ring_v may be NULL if no entry is negative.
+    GGML_API void ggml_flash_attn_ext_set_pages(
+            struct ggml_tensor * a,
+            struct ggml_tensor * pages,
+            int32_t              table,
+            int32_t              page_size,
+            struct ggml_tensor * ring_k,
+            struct ggml_tensor * ring_v);
+
+    // Paged K/V with the streamed pages in a host store: host_k/host_v are the attention layer's pages
+    // as USM host memory ([n_embd, page_size, n_pages], host memory on a CPU backend), and plan is I32
+    // [n_pages]: the ring row of each streamed logical page, or -1 for a resident one. A backend moves
+    // the plan's pages into ring_k/ring_v per attention call (OpenCL: on its in-order queue before the
+    // kernels), so no two layers share a ring slot's content while their attention reads it.
+    GGML_API void ggml_flash_attn_ext_set_host(
+            struct ggml_tensor * a,
+            struct ggml_tensor * host_k,
+            struct ggml_tensor * host_v,
+            struct ggml_tensor * plan);
+
+    // A run of consecutive logical pages that are also consecutive in the pool (pool != 0) or in the ring
+    struct ggml_fa_page_run {
+        int32_t page; // first logical page
+        int32_t pos;  // its page in the pool or the ring
+        int32_t n;    // pages
+        int32_t pool;
+    };
+
+    struct ggml_fa_page_runs {
+        int32_t                   n;
+        struct ggml_fa_page_run * runs;
+    };
+
+    // Paged K/V: the page table as runs, in host memory that the caller keeps current until the graph is computed.
+    // Lets a backend split the attention into contiguous parts (and keeps the graph from being captured).
+    GGML_API void ggml_flash_attn_ext_set_page_runs(
+            struct ggml_tensor             * a,
+            const struct ggml_fa_page_runs * runs);
+
+    // K/V written by another queue (e.g. a copy engine): the op waits until *ready >= tag[0] before it reads them (only
+    // the ring when pages are set) and stores *consumed = tag[0] once it no longer needs them. ready and consumed must be
+    // visible to the host and the backend (e.g. pinned host memory). tag: I32 [1].
+    GGML_API void ggml_flash_attn_ext_set_sync(
+            struct ggml_tensor * a,
+            struct ggml_tensor * tag,
+            const uint32_t     * ready,
+            uint32_t           * consumed);
 
     // TODO: needs to be adapted to ggml_flash_attn_ext
     GGML_API struct ggml_tensor * ggml_flash_attn_back(
@@ -2499,6 +2984,13 @@ extern "C" {
     // the output packs the attention scores followed by K state snapshots, most-recent first (slot 0 = final state,
     // slot s = state s tokens back). when n_tokens < K only slots 0..n_tokens-1 are written. when n_tokens > K only
     // slot 0 is guaranteed; backends may leave slots 1..K-1 unwritten.
+    //
+    // One op-family contract, so that a feature's tensor can never be mistaken for another's:
+    //   op_params[1] is the state mode, one of the GGML_GDN_MODE_* values below; a consumer
+    //   selects its state path from that word, never from whether src[6] is set.
+    //   the rows form's row index is src[6] (I32), the replay's records are src[6] and its
+    //   control src[7]; src[8]/src[9] carry the raw gating projections a backend may fold
+    //   (patch 0051: alpha in src[8], b in src[9], kept alive to the node) and nothing else.
     GGML_DEPRECATED(GGML_API struct ggml_tensor * ggml_gated_delta_net(
             struct ggml_context * ctx,
             struct ggml_tensor  * q,
@@ -2509,6 +3001,44 @@ extern "C" {
             struct ggml_tensor  * state,
             int64_t               K),
         "use ggml_gated_delta_net_ext instead");
+
+    // op_params[1] of the GDN family
+#define GGML_GDN_MODE_GATHERED 0   // ggml_gated_delta_net: a 4D gathered state
+#define GGML_GDN_MODE_ROWS     1   // ggml_gated_delta_net_rows: the 2D cache, read at rows[seq]
+#define GGML_GDN_MODE_REPLAY   2   // ggml_gated_delta_net_replay: base state plus records
+    // op_params slot of the pending-token count of ggml_gated_delta_net_ext (upstream's replay):
+    // op_params[1] is the mode word above, so n_pend may not share it ([0] K, [2] keep)
+#define GGML_GDN_PARAM_N_PEND  3
+
+    // rows form: the recurrent state is read straight from the cache, no gather
+    // scratch. `states` is the 2D cache view (rows of D = S_v*S_v*H_v floats) and
+    // each sequence's live state is read at row `rows[seq]` (I32, n_seqs entries).
+    // Output layout is identical to ggml_gated_delta_net with K = n_snap_slots.
+    GGML_API struct ggml_tensor * ggml_gated_delta_net_rows(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * g,
+            struct ggml_tensor  * beta,
+            struct ggml_tensor  * states,
+            struct ggml_tensor  * rows,
+            int64_t               K);
+
+    // Gated delta net rollback by replay: one base state plus the per-token
+    // update records of the last K-1 tokens, re-applied to the base by the
+    // next pass. See the comment in ggml.c for the layout.
+    GGML_API struct ggml_tensor * ggml_gated_delta_net_replay(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * g,
+            struct ggml_tensor  * beta,
+            struct ggml_tensor  * state,
+            struct ggml_tensor  * rec,
+            struct ggml_tensor  * ctrl,
+            int                   K);
 
     // DSA lightning indexer
     //

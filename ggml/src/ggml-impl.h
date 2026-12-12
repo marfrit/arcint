@@ -215,6 +215,88 @@ static void ggml_set_op_params_f32(struct ggml_tensor * tensor, uint32_t i, floa
     ((float *)(tensor->op_params))[i] = value;
 }
 
+// GGML_OP_FLASH_ATTN_EXT with paged K/V and cross-queue sync (ggml_flash_attn_ext_set_pages, ggml_flash_attn_ext_set_sync)
+//   op_params: 0 scale, 1 max_bias, 2 logit_softcap, 3 prec, 4 n_kv_max, 5 page size, 6-7 ready, 8-9 consumed,
+//              10 page table row, 11-12 page runs (host), 13-14 per-row log-sum-exp output (backend-internal)
+#define GGML_FA_PARAM_PAGE_SIZE 5
+#define GGML_FA_PARAM_READY     6
+#define GGML_FA_PARAM_CONSUMED  8
+#define GGML_FA_PARAM_PAGES_ROW 10
+#define GGML_FA_PARAM_RUNS      11
+// The indexed bias is upstream's (ggml_flash_attn_ext_set_bias): src[6] the table, F32
+// [n_bins, n_head, n_query*n_streams], src[7] the bins, I32 [n_kv, n_query*n_streams]; read
+// through ggml_flash_attn_ext_has_bias / ggml_flash_attn_ext_bias_is_indexed above. The paged
+// sources below keep clear of those two slots, so a slot has one meaning on every op.
+#define GGML_FA_SRC_PAGES       5
+#define GGML_FA_SRC_TAG         8
+#define GGML_FA_SRC_HOST_K      9   // the host store of this attention layer: [n_embd, page_size, n_pages]
+#define GGML_FA_SRC_HOST_V      10
+#define GGML_FA_SRC_PLAN        11  // I32 [n_pages]: the ring row of each streamed page, -1 for a resident one
+#define GGML_FA_SRC_RING_K      12
+#define GGML_FA_SRC_RING_V      13
+
+#define GGML_FA_PARAM_WINDOW     16  // i32: the port arm's window (0 = global)
+#define GGML_FA_SRC_KPOS         14  // I32 [n_kv]: the position of each kv row
+#define GGML_FA_SRC_QPOS         15  // I32 [n_q]: the position of each query row
+#define GGML_FA_SRC_CFLAG        16  // I8 [ceil(n_kv/16)]: 1 = the group's keys are consecutive, one sequence, no empty cell
+#define GGML_FA_SRC_RFLAG        17  // I8 [ceil(n_q/8)]: 1 = the group's rows are consecutive
+#define GGML_FA_SRC_SINK_Q       18  // F32 [n_head, n_query*n_streams]: the port arm's per-query sink logits
+// the sources live in ggml_tensor::src[GGML_MAX_SRC]; an index past it is UB (window 266)
+#define GGML_FA_SRC_IS_BIAS(i) ((i) == 6 || (i) == 7)
+#ifdef __cplusplus
+static_assert(GGML_FA_SRC_RING_V < GGML_MAX_SRC, "GGML_MAX_SRC must hold every paged FA source");
+static_assert(!GGML_FA_SRC_IS_BIAS(GGML_FA_SRC_PAGES) && !GGML_FA_SRC_IS_BIAS(GGML_FA_SRC_RING_K) &&
+              !GGML_FA_SRC_IS_BIAS(GGML_FA_SRC_RING_V) && !GGML_FA_SRC_IS_BIAS(GGML_FA_SRC_TAG) &&
+              GGML_FA_SRC_HOST_K > 7 && GGML_FA_SRC_RING_V < GGML_FA_SRC_KPOS,
+              "a paged FA source must not share a slot with the indexed bias or the port arm");
+static_assert(GGML_FA_SRC_SINK_Q < GGML_MAX_SRC, "GGML_MAX_SRC must hold the port arm's position, flag and sink sources");
+static_assert(GGML_FA_PARAM_WINDOW < GGML_MAX_OP_PARAMS/sizeof(int32_t), "op_params must hold the port arm's window");
+#else
+_Static_assert(GGML_FA_SRC_RING_V < GGML_MAX_SRC, "GGML_MAX_SRC must hold every paged FA source");
+_Static_assert(!GGML_FA_SRC_IS_BIAS(GGML_FA_SRC_PAGES) && !GGML_FA_SRC_IS_BIAS(GGML_FA_SRC_RING_K) &&
+               !GGML_FA_SRC_IS_BIAS(GGML_FA_SRC_RING_V) && !GGML_FA_SRC_IS_BIAS(GGML_FA_SRC_TAG) &&
+               GGML_FA_SRC_HOST_K > 7 && GGML_FA_SRC_RING_V < GGML_FA_SRC_KPOS,
+               "a paged FA source must not share a slot with the indexed bias or the port arm");
+_Static_assert(GGML_FA_SRC_SINK_Q < GGML_MAX_SRC, "GGML_MAX_SRC must hold the port arm's position, flag and sink sources");
+_Static_assert(GGML_FA_PARAM_WINDOW < GGML_MAX_OP_PARAMS/sizeof(int32_t), "op_params must hold the port arm's window");
+#endif
+
+static inline const uint32_t * ggml_flash_attn_ext_get_ready(const struct ggml_tensor * t) {
+    const uint32_t * p;
+    memcpy(&p, t->op_params + GGML_FA_PARAM_READY, sizeof(p));
+    return p;
+}
+
+static inline uint32_t * ggml_flash_attn_ext_get_consumed(const struct ggml_tensor * t) {
+    uint32_t * p;
+    memcpy(&p, t->op_params + GGML_FA_PARAM_CONSUMED, sizeof(p));
+    return p;
+}
+
+static inline const struct ggml_fa_page_runs * ggml_flash_attn_ext_get_page_runs(const struct ggml_tensor * t) {
+    const struct ggml_fa_page_runs * p;
+    memcpy(&p, t->op_params + GGML_FA_PARAM_RUNS, sizeof(p));
+    return p;
+}
+
+// the attended K/V length of a GGML_OP_FLASH_ATTN_EXT: the logical rows when paged
+static inline int64_t ggml_flash_attn_ext_n_kv(const struct ggml_tensor * t) {
+    const struct ggml_tensor * pages = t->src[GGML_FA_SRC_PAGES];
+    return pages ? pages->ne[0]*t->op_params[GGML_FA_PARAM_PAGE_SIZE] : t->src[1]->ne[1];
+}
+
+// a mask narrower than the K/V covers its last mask->ne[0] columns; the columns before this one are visible (0)
+static inline int64_t ggml_flash_attn_ext_mask_col0(const struct ggml_tensor * t) {
+    const struct ggml_tensor * mask = t->src[3];
+    return mask ? ggml_flash_attn_ext_n_kv(t) - mask->ne[0] : 0;
+}
+
+// the page table of a paged GGML_OP_FLASH_ATTN_EXT, in pages->data
+static inline const int32_t * ggml_flash_attn_ext_get_pages(const struct ggml_tensor * t) {
+    const struct ggml_tensor * pages = t->src[GGML_FA_SRC_PAGES];
+    return (const int32_t *) ((const char *) pages->data + t->op_params[GGML_FA_PARAM_PAGES_ROW]*pages->nb[1]);
+}
+
 struct ggml_map_custom1_op_params {
     ggml_custom1_op_t  fun;
     int                n_tasks;

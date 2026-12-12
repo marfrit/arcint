@@ -11,7 +11,9 @@ kernel void kernel_moe_zero_dst(
     const size_t i1 = get_group_id(0);
     const size_t i2 = get_group_id(1);
     const int expert = *((global const int *)(ids + offset_ids + i1*sizeof(int) + i2*nb_ids1));
-    if (expert != -1) {
+    // an id below zero: a skipped slot, or a pair handed to the CPU. No expert is read and the
+    // slot's dst row is zero (the CPU backend zeroes the same rows)
+    if (expert >= 0) {
         return;
     }
 

@@ -3223,7 +3223,7 @@ static int gated_delta_net_f32_hmx_chunked(
     const float    scale      = kparams->scale;
     const uint32_t chunk_size = kparams->chunk_size;
     const uint32_t n_chunks   = kparams->n_chunks;
-    const uint32_t n_pend     = replay ? (uint32_t) octx->op_params[1] : 0;
+    const uint32_t n_pend     = replay ? (uint32_t) octx->op_params[3] : 0;  // GGML_GDN_PARAM_N_PEND
     const bool     keep       = replay && octx->op_params[2] != 0;
 
     struct htp_gdn_hmx_vtcm_layout L;
@@ -3473,7 +3473,7 @@ int op_gated_delta_net(struct htp_ops_context * octx) {
     gctx.ids_type   = ids ? ids->type : 0;
     gctx.ids_data   = replay ? NULL : aux_buf;
     gctx.n_rep_data = replay ? (const int32_t *) aux_buf : NULL;
-    gctx.n_pend     = replay ? (uint32_t) octx->op_params[1] : 0;
+    gctx.n_pend     = replay ? (uint32_t) octx->op_params[3] : 0;  // GGML_GDN_PARAM_N_PEND
     gctx.replay     = replay;
     gctx.keep       = replay && octx->op_params[2] != 0;
 

@@ -469,7 +469,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
         rep.sg1    = src_pgb->nb[1] / sizeof(float);
         rep.sg2    = src_pgb->nb[2] / sizeof(float);
         rep.sg3    = src_pgb->nb[3] / sizeof(float);
-        rep.n_pend = ggml_get_op_params_i32(dst, 1);
+        rep.n_pend = ggml_get_op_params_i32(dst, GGML_GDN_PARAM_N_PEND);
         rep.keep   = ggml_get_op_params_i32(dst, 2) != 0;
         if (cache != nullptr) {
             for (int i = 0; i < 4; ++i) {

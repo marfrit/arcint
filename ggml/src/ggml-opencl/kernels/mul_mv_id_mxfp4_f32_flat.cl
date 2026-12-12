@@ -65,6 +65,14 @@ static inline float e8m0_to_fp32(uchar x) {
 #define SRC0Q_IMG
 #endif
 
+// the lane split below (ix = lane / 2 over N_SIMDWIDTH / 2 blocks) is written for a sub-group of
+// N_SIMDWIDTH lanes: pinned as kernel_mul_mv_mxfp4_f32_flat and kernel_mul_mv_id_mxfp4_f32 pin it
+// (unpinned, the Intel compiler may pick SIMD32 and every row sums blocks twice)
+#ifdef INTEL_GPU
+REQD_SUBGROUP_SIZE_16
+#elif defined (ADRENO_GPU)
+REQD_SUBGROUP_SIZE_64
+#endif
 kernel void kernel_mul_mv_id_mxfp4_f32_flat(
 #ifdef SRC0Q_IMG
     __read_only image1d_buffer_t src0_q,
@@ -101,7 +109,7 @@ kernel void kernel_mul_mv_id_mxfp4_f32_flat(
     const int idx  = get_group_id(2) % ne20;
 
     uint i02 = ((global uint *) (src2 + offset2 + iid1 * nb21))[idx];
-    if ((int)i02 == -1) { // skipped slot, the dst row is zeroed by kernel_moe_zero_dst
+    if ((int)i02 < 0) { // skipped slot, the dst row is zeroed by kernel_moe_zero_dst
         return;
     }
 

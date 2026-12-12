@@ -40,7 +40,9 @@ public:
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn = nullptr,
-    const layer_filter_cb & filter_recr = nullptr);
+    const layer_filter_cb & filter_recr = nullptr,
+    // KV streaming (0119-0122): device bytes of the attention cache's resident pages, 0 = off
+                 uint32_t   attn_stream_resident_bytes = 0);
 
     ~llama_memory_hybrid() = default;
 
@@ -60,6 +62,7 @@ public:
     bool get_can_shift() const override;
 
     void clear(bool data) override;
+    void request_end() override;   // 0129w: the attention cache carries the KV stream
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;

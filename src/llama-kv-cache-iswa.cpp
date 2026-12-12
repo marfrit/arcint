@@ -105,6 +105,13 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
             hparams.n_swa, hparams.swa_type, mem_other_swa, filter_swa, reuse, share);
 }
 
+// 0129w: the SWA wrapper's request_end forwards to both caches (0129p's line sits in the
+// attention cache's stream).
+void llama_kv_cache_iswa::request_end() {
+    if (kv_base) kv_base->request_end();
+    if (kv_swa)  kv_swa->request_end();
+}
+
 void llama_kv_cache_iswa::clear(bool data) {
     kv_base->clear(data);
     kv_swa ->clear(data);

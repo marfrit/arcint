@@ -29,6 +29,19 @@ struct llama_weight_scales;
 struct llama_memory_context_i;
 
 class llama_kv_cache_context;
+
+// a sequence's share of a ubatch that mixes windowed sequences (llama_kv_cache::set_seq_windows):
+// its rows of the ubatch and its window's cells, so its attention runs over that window only
+struct llama_kv_win_part {
+    uint32_t kv_off = 0;
+    uint32_t n_kv   = 0;
+    uint32_t row0   = 0;
+    uint32_t n_rows = 0;
+
+    bool operator==(const llama_kv_win_part & o) const {
+        return kv_off == o.kv_off && n_kv == o.n_kv && row0 == o.row0 && n_rows == o.n_rows;
+    }
+};
 class llama_kv_cache_dsa_context;
 class llama_kv_cache_dsa_iswa_context;
 class llama_kv_cache_msa_context;
@@ -349,6 +362,13 @@ public:
 
     void set_input_rep(const llama_memory_recurrent_context * mctx, const llama_ubatch * ubatch);
 
+    // GDN rollback by replay (llama_memory_recurrent::rpl), null when off:
+    ggml_tensor * s_rpl_rows  = nullptr; // I32 [n_rs]: plane-0 S row each state is read from (no rollback plane)
+    ggml_tensor * s_rpl_main  = nullptr; // view [n_seqs]
+    ggml_tensor * s_rpl_extra = nullptr; // view [n_rs - n_seqs]
+    ggml_tensor * s_rpl_ctrl  = nullptr; // I32 [2, n_seqs]: {records to re-apply, their bank}
+    ggml_tensor * s_rpl_wrow  = nullptr; // I64 [n_seqs]: bank the new records go to
+
     const llama_memory_recurrent_context * mctx;
 
     // used in view offsets, need to match for valid graph reuse
@@ -430,9 +450,24 @@ public:
 
     llm_attn_mask self_attn_mask;
 
+    // a ubatch of several windowed sequences (llama_kv_cache::set_seq_windows): each
+    // part's rows and window, and its slice of the mask, made once for all layers
+    std::vector<llama_kv_win_part> win_parts;
+    std::vector<ggml_tensor *>     self_kq_mask_parts;
+
     // note: assumes v_rot^2 == I
     std::vector<ggml_tensor *> self_k_rot;
     std::vector<ggml_tensor *> self_v_rot;
+
+    // KV streaming (I3, 0119/0122): the page table [n_kv/256, n_layer] as a host input,
+    // each attention layer's ring slot views, and the layout the graph was built around
+    ggml_tensor * self_kv_pages = nullptr;
+    std::vector<ggml_tensor *> self_kv_ring_k;
+    std::vector<ggml_tensor *> self_kv_ring_v;
+    std::vector<ggml_tensor *> self_kv_host_k;   // the stream's host store, per attention layer
+    std::vector<ggml_tensor *> self_kv_host_v;
+    ggml_tensor * self_kv_plan = nullptr;        // I32 [n_pages]: ring row per streamed page, -1 resident
+    uint64_t kv_layout = 0;
 
     // note: these have to be copies because in order to be able to reuse a graph, its inputs
     //       need to carry these parameters with them. otherwise, they can point to freed
@@ -467,6 +502,10 @@ public:
     ggml_tensor * get_k_idxs() const { return self_k_idxs; }
 
     ggml_tensor * self_k_idxs = nullptr; // I64 [n_batch]
+
+    // KV streaming (I3, 0119/0122): a hybrid model's attention is this input, so the page
+    // table is written from here as well; the ring and host views live in the attn_kv input
+    ggml_tensor * self_kv_pages = nullptr;
 
     llm_attn_mask self_attn_mask;
 
@@ -585,6 +624,9 @@ public:
     ggml_tensor * self_v_idxs_swa = nullptr; // I64 [n_batch] or [n_batch*n_embd_v_gqa]
 
     llm_attn_mask self_attn_mask;
+
+    // the sliding-window mask of a whole block is the one of its first query (dspark draft blocks):
+    // set self_attn_mask_swa.block_uniform, it already carries the flag to set_input_attn_mask()
     llm_attn_mask self_attn_mask_swa;
 
     std::vector<ggml_tensor *> self_k_rot;
@@ -649,6 +691,10 @@ public:
     ggml_tensor * get_k_idxs() const { return self_k_idxs; }
 
     ggml_tensor * self_k_idxs = nullptr; // I64 [n_batch]
+
+    // KV streaming (I3, 0119/0122): a hybrid model's attention is this input, so the page
+    // table is written from here as well; the ring and host views live in the attn_kv input
+    ggml_tensor * self_kv_pages = nullptr;
 
     llm_attn_mask self_attn_mask;
 
@@ -808,7 +854,10 @@ public:
 // hybrid iswa memory with a per-head attention bias that depends on the distance from the query to the cell (Inkling)
 // the KQ masks are always dense (rows == nullptr) and are filled from the same cells as the distances, so that the bias
 // gathered by distance lines up with the mask
-class llm_graph_input_mem_hybrid_iswa_rel : public llm_graph_input_i {
+// hybrid iswa memory with a per-head attention bias that depends on the distance from the query to the cell (Inkling)
+// the KQ masks are dense and are filled from the same cells as the distances, so that the bias gathered by distance
+// lines up with the mask
+class llm_graph_input_mem_hybrid_iswa_rel : public llm_graph_input_mem_hybrid_iswa {
 public:
     llm_graph_input_mem_hybrid_iswa_rel(
             const llama_cparams & cparams,
@@ -817,34 +866,32 @@ public:
             const llama_memory_hybrid_iswa_context *     mctx,
             uint32_t extent,
             uint32_t extent_swa) :
-        inp_attn(std::move(inp_attn)),
-        inp_rs(std::move(inp_rs)),
+        llm_graph_input_mem_hybrid_iswa(cparams, std::move(inp_attn), std::move(inp_rs), mctx),
         extent(extent),
-        extent_swa(extent_swa),
-        cparams(cparams),
-        mctx(mctx) { }
+        extent_swa(extent_swa) { }
     virtual ~llm_graph_input_mem_hybrid_iswa_rel() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
 
     bool can_reuse(const llm_graph_params & params) override;
 
-    std::unique_ptr<llm_graph_input_attn_kv_iswa> inp_attn;
-    std::unique_ptr<llm_graph_input_rs>          inp_rs;
-
-    llm_graph_input_attn_kv_iswa * get_attn() const { return inp_attn.get(); }
-    llm_graph_input_rs           * get_recr() const { return inp_rs.get(); }
-
     // distance from the token to the cell, extent for the empty, future and more distant cells
     ggml_tensor * self_rel_pos     = nullptr; // I32 [n_kv,     n_batch]
     ggml_tensor * self_rel_pos_swa = nullptr; // I32 [n_kv_swa, n_batch]
 
+    // 0194: the port arm's positions (ggml_flash_attn_ext_add_positions): the kv rows' and the
+    // query rows' positions, and one linearity flag a 16-key group and a 8-row group.
+    ggml_tensor * self_pos_k      = nullptr; // I32 [n_kv]
+    ggml_tensor * self_pos_q      = nullptr; // I32 [n_batch]
+    ggml_tensor * self_cflag      = nullptr; // I8  [n_kv/16]
+    ggml_tensor * self_rflag      = nullptr; // I8  [n_batch/8]
+    ggml_tensor * self_pos_k_swa  = nullptr;
+    ggml_tensor * self_pos_q_swa  = nullptr;
+    ggml_tensor * self_cflag_swa  = nullptr;
+    ggml_tensor * self_rflag_swa  = nullptr;
+
     const uint32_t extent;
     const uint32_t extent_swa;
-
-    const llama_cparams cparams;
-
-    const llama_memory_hybrid_iswa_context * mctx;
 };
 
 class llm_graph_input_sampling : public llm_graph_input_i {
@@ -921,6 +968,11 @@ struct llm_graph_params {
 
     llm_graph_result * res;
 
+    // A model that reports an expanded cache-slot layer space (the looped arches: a pass is a slot
+    // and a slot is a layer index) still walks its PHYSICAL blocks in one pass. This names the
+    // count that pass walks; 0 means the model's own, so nothing else changes.
+    uint32_t n_layer_override = 0;
+
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
@@ -985,6 +1037,59 @@ struct llm_graph_params {
             return false;
         }
 
+        // 0218: another DSpark chain length is another graph
+        if (cparams.dspark_chain != other.cparams.dspark_chain) {
+            return false;
+        }
+
+        // 0241: so is another shortlist
+        if (cparams.dspark_shortlist != other.cparams.dspark_shortlist) {
+            return false;
+        }
+
+        // 0243: and the probe
+        if (cparams.dspark_probe != other.cparams.dspark_probe) {
+            return false;
+        }
+
+        // 0236: and the full chain's ids out
+        if (cparams.dspark_ids != other.cparams.dspark_ids) {
+            return false;
+        }
+
+        // ARC-LAB qwen4exp_loop: another pass count is another topology, same reason as the Dory loops
+        if (cparams.loop_passes != other.cparams.loop_passes) {
+            return false;
+        }
+
+        // LoopCD: so is another numerical rail. Both are context knobs that llama_set_loop_guards moves
+        // between decodes, and each one changes which nodes the looped graph builds - the threshold
+        // decides whether the outlier mask is in the CD block at all, the bound decides whether the
+        // damper runs inside the pass loop. A graph built with a rail off must not be handed to a
+        // context that switched it on; the pass count above is the same argument, and unlike these the
+        // rails do not need the memory cleared, which is exactly why they need the check.
+        if (cparams.loop_cd_outlier_thresh != other.cparams.loop_cd_outlier_thresh ||
+            cparams.loop_riccati_rho_guard != other.cparams.loop_riccati_rho_guard) {
+            return false;
+        }
+
+        // and so is the thinking gate. It is a global knob, not a token mask, and it decides
+        // whether the block between the last core pass and the coda is built at all - the same argument
+        // as loop_passes above, and the same 0413 trap: without this a context that switched thinking
+        // off keeps being served the graph that was built with it on.
+        if (cparams.loop_cd_thinking != other.cparams.loop_cd_thinking) {
+            return false;
+        }
+
+        // ARC-LAB 0118: another loop count is another topology. LLAMA_DORY_RED_REUSE (test only) drops the check,
+        // the deliberately wrong build of the experiment
+        if (cparams.dory_loops != other.cparams.dory_loops) {
+            static const bool red = getenv("LLAMA_DORY_RED_REUSE") != nullptr;
+            if (!red) {
+                return false;
+            }
+        }
+
         return
             cparams.embeddings              == other.cparams.embeddings              &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
@@ -1020,6 +1125,11 @@ public:
     ggml_tensor * get_embd_pooled() const { return t_embd_pooled; }
     ggml_tensor * get_embd_span()   const { return t_embd_span; }
     ggml_tensor * get_h_nextn()     const { return t_h_nextn; }
+
+    // the routed ids of a traced MTP block's MoE layers (il, tensor); empty
+    // unless LLAMA_EXPERT_ROUTE_TRACE is set and this is an MTP context
+    const std::vector<std::pair<int, ggml_tensor *>> & get_route_ids() const { return t_route_ids; }
+    void set_route_ids(int il, ggml_tensor * t) { t_route_ids.emplace_back(il, t); }
 
     ggml_tensor * get_layer_inp(int il) const { return t_layer_inp[il]; }
 
@@ -1064,8 +1174,14 @@ public:
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
 
     std::vector<ggml_tensor *> t_layer_inp;
+    std::vector<std::pair<int, ggml_tensor *>> t_route_ids;
 
     std::vector<ggml_tensor *> t_sampled;
+    ggml_tensor *              t_sampled_ids = nullptr; // I32 [n_rows]: the same sampled ids in one tensor (one read-back), or null
+    ggml_tensor *              t_dspark_ids  = nullptr; // 0241: I32 [steps, blocks], the DSpark shortlist chain's drafted ids, or null
+    ggml_tensor *              t_dspark_probe_full = nullptr; // 0243: I32 [steps, blocks], the full chain's pick of each step, or null
+    ggml_tensor *              t_dspark_probe_idx  = nullptr; // 0243: I32 [K, n_tokens], every row's shortlist candidates, or null
+    int32_t                    dspark_probe_row0   = 0;       // 0243: the block row of step 0
     std::vector<ggml_tensor *> t_sampled_probs;
     std::vector<ggml_tensor *> t_sampled_logits;
     std::vector<ggml_tensor *> t_candidates;
@@ -1120,9 +1236,26 @@ struct llm_graph_amax_src1 {
     ggml_tensor * scale_s; // scale to undo on the matmul result, or nullptr
 };
 
-struct llm_graph_context {
-    const llama_model & model;
+// patch 0081's build gate for the GDN rows fold: LLAMA_GDN_STATE_ROWS=1 (off by
+// default), one sequence, and the fused GDN op the batch takes. A multi-sequence
+// ubatch declines (its s_copy rows may alias the extra relocation), as does a
+// batch the autoregressive path would serve.
+bool llama_gdn_state_rows_enabled(const llama_cparams & cparams, int64_t n_seqs, int64_t n_seq_tokens);
 
+// 0295 (stub) / 0296: the conv state store's source in the direct layout (C4), where no CONCAT of the whole of cur
+// exists: the history past [n_cols, C, S] and the last m tokens of each sequence of cur [C, n_seq_tokens*n_seqs],
+// m = min(n_seq_tokens, n_rs_seq + n_cols), concatenated as convolve() concatenates the whole of cur. Every window
+// build_conv_state_store reads lies within the last n_rs_seq + n_cols columns, so it reads the same bytes from this
+// source as from the full CONCAT. 0295's stub returns null.
+ggml_tensor * llm_graph_conv_store_src(ggml_context * ctx, ggml_tensor * past, ggml_tensor * cur,
+                                       int64_t n_seq_tokens, int64_t n_seqs, uint32_t n_rs_seq);
+
+// true when a view's offset plus the bytes its strides reach fit in its source. For a view whose
+// shape was widened after ggml's own check (overlapping conv windows, build_conv_state_store).
+bool llm_graph_view_in_source(const ggml_tensor * view);
+
+struct llm_graph_context {
+    const llama_model   & model;
     const llama_hparams & hparams;
     const llama_cparams & cparams;
     const llama_ubatch  & ubatch;
@@ -1162,6 +1295,22 @@ struct llm_graph_context {
     ggml_backend_sched_t sched;
 
     ggml_backend_t backend_cpu; // TODO: needed by build_attn_mha, figure out a way to remove?
+
+    // 0194: the port arm's sources for the next build_attn_mha call that attaches an indexed
+    // bias. They must be on the op before the layer's backend is asked whether it supports
+    // it: a backend decides on the sources it sees. Consumed (reset) by that call.
+    struct fa_port_sources {
+        ggml_tensor * sinks_q = nullptr;   // F32 [n_head, n_tokens]
+        ggml_tensor * kpos    = nullptr;   // I32 [n_kv]
+        ggml_tensor * qpos    = nullptr;   // I32 [n_tokens]
+        ggml_tensor * cflag   = nullptr;   // I8  [n_kv/16]
+        ggml_tensor * rflag   = nullptr;   // I8  [n_tokens/8]
+        int32_t       window  = 0;
+        // today's table for the same layer (the sink folded in): what the op gets back when the
+        // layer's backend refuses it with the port's sources
+        ggml_tensor * table_today       = nullptr;
+    };
+    mutable fa_port_sources fa_port_next;
 
     const llama_adapter_cvec     * cvec;
     const llama_adapter_loras    * loras;
@@ -1367,6 +1516,7 @@ struct llm_graph_context {
             ggml_tensor * kq_mask,
             ggml_tensor * kv_rows, // [n_kv, n_stream], k and v are shared by the streams
             ggml_tensor * bias,    // [n_bins, n_head_q, n_tokens] or [n_kv, n_tokens, n_head_kv, n_stream]
+                                   // with bias_idxs: the indexed bias's table
             ggml_tensor * bias_idxs,
             ggml_tensor * sinks,   // [n_head_q]
             ggml_tensor * v_mla,   // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
@@ -1389,7 +1539,9 @@ struct llm_graph_context {
             ggml_tensor * sinks, // [n_head_q]
             ggml_tensor * v_mla, // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
                   float   kq_scale,
-                    int   il) const;
+                    int   il,
+            ggml_tensor * bias_table = nullptr,
+            ggml_tensor * bias_indices = nullptr) const;
 
     llm_graph_input_attn_kv * build_attn_inp_kv() const;
 
@@ -1469,7 +1621,10 @@ struct llm_graph_context {
             ggml_tensor * sinks, // [n_head_q]
             ggml_tensor * v_mla, // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
                   float   kq_scale,
-                    int   il) const;
+                    int   il,
+            ggml_tensor * kq_mask = nullptr,
+            ggml_tensor * bias_table = nullptr,   // F32, the indexed bias's table
+            ggml_tensor * bias_indices = nullptr) const;
 
     llm_graph_input_attn_k_iswa * build_attn_inp_k_iswa() const;
 
@@ -1540,14 +1695,15 @@ struct llm_graph_context {
             const llm_graph_get_rows_fn & get_state_rows = nullptr,
                    bool   gathered = false) const; // gathered: always read a copy, never the cache
 
-    // store the conv history of the ubatch cells, the last n_cols columns of conv_x {n_cols + n_seq_tokens, channels, n_seqs},
-    // at byte offset offs of each row of s, and with n_rs_seq > 0 once per rollback slot of this ubatch
-    void build_conv_state_store(
+    // patch 0081: the gated delta-net's state read straight from the recurrent
+    // cache, no gather of the live rows (LLAMA_GDN_STATE_ROWS=1, off by default).
+    // Returns the 2D cache view for ggml_gated_delta_net_rows; the row index is
+    // inp->s_copy_main. Single sequence only (see llama_gdn_state_rows_enabled).
+    ggml_tensor * build_rs_cache_view(
             llm_graph_input_rs * inp,
             ggml_tensor * s,
-            ggml_tensor * conv_x,
-                int64_t   n_cols,
-                 size_t   offs) const;
+                int32_t   state_size,
+                int32_t   n_seqs) const;
 
     ggml_tensor * build_rwkv_token_shift_load(
         llm_graph_input_rs * inp,
@@ -1558,6 +1714,14 @@ struct llm_graph_context {
              ggml_tensor * token_shift,
       const llama_ubatch & ubatch,
                      int   il) const;
+
+    // store the last n_cols of conv_x in the recurrent cell of inp at channel offset offs
+    void build_conv_state_store(
+            llm_graph_input_rs * inp,
+            ggml_tensor * s,
+            ggml_tensor * conv_x,
+                int64_t   n_cols,
+                 size_t   offs) const;
     //
     // hybrid
     //
@@ -1581,6 +1745,8 @@ struct llm_graph_context {
             ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens]
             ggml_tensor * bias, // [n_bins, n_head_q, n_tokens] or [n_kv, n_tokens, n_head_kv, n_stream]
             ggml_tensor * sinks, // [n_head_q]
+            ggml_tensor * bias_table,   // F32, the indexed bias's table
+            ggml_tensor * bias_indices, // I32 [n_kv, n_tokens]
                   float   kq_scale,
                     int   il) const;
 

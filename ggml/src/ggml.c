@@ -1057,6 +1057,8 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "ROPE",
     "ROPE_BACK",
     "CLAMP",
+    "NORM_CLIP",
+    "DEPTH_MIX",
     "CONV_TRANSPOSE_1D",
     "IM2COL",
     "IM2COL_BACK",
@@ -1114,13 +1116,21 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "OPT_STEP_SGD",
 
     "GLU",
+    "ROPE_APPLY",
+
+    "GATED_DELTA_NET_REPLAY",
+    "LOOP_CONTROL",
+    "DYN_CONV",
+    "CONV_STATE_STORE",
 
     "SLEEP",
 
     "SIGMOID_BACK",
+
+    "QKV_FUSE",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 109, "GGML_OP_COUNT != 109");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1174,6 +1184,8 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "rope(x)",
     "rope_back(x)",
     "clamp(x)",
+    "norm_clip(x)",
+    "depth_mix(x)",
     "conv_transpose_1d(x)",
     "im2col(x)",
     "im2col_back(x)",
@@ -1231,13 +1243,21 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sgd(x)",
 
     "glu(x)",
+    "rope_apply(x,pe)",
+
+    "gated_delta_net_replay(q, k, v, g, beta, s, rec, ctrl)",
+    "loop_control(cur, msg, down, gain, forget)",
+    "dyn_conv(x, w, dyn)",
+    "conv_state_store(slots, past, srcs)",
 
     "sleep(x)",
 
     "sigmoid_back(x)",
+
+    "qkv_fuse(wq, wk, wv, bq, bk, bv, cur)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 109, "GGML_OP_COUNT != 109");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -1276,9 +1296,10 @@ static const char * GGML_GLU_OP_NAME[GGML_GLU_OP_COUNT] = {
     "GEGLU_ERF",
     "GEGLU_QUICK",
     "SWIGLU_CLAMP",
+    "SITU",
 };
 
-static_assert(GGML_GLU_OP_COUNT == 7, "GGML_GLU_OP_COUNT != 7");
+static_assert(GGML_GLU_OP_COUNT == 8, "GGML_GLU_OP_COUNT != 8");
 
 static_assert(sizeof(struct ggml_object)%GGML_MEM_ALIGN == 0, "ggml_object size must be a multiple of GGML_MEM_ALIGN");
 static_assert(sizeof(struct ggml_tensor)%GGML_MEM_ALIGN == 0, "ggml_tensor size must be a multiple of GGML_MEM_ALIGN");
@@ -3161,6 +3182,31 @@ struct ggml_tensor * ggml_swiglu_clamp(
     return result;
 }
 
+struct ggml_tensor * ggml_situ(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        float                 beta,
+        float                 linear_beta) {
+    struct ggml_tensor * result = ggml_glu_impl(ctx, a, NULL, GGML_GLU_OP_SITU, false);
+    ggml_set_op_params_f32(result, 2, beta);
+    ggml_set_op_params_f32(result, 3, linear_beta);
+
+    return result;
+}
+
+struct ggml_tensor * ggml_situ_split(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * b,
+        float                 beta,
+        float                 linear_beta) {
+    struct ggml_tensor * result = ggml_glu_impl(ctx, a, b, GGML_GLU_OP_SITU, false);
+    ggml_set_op_params_f32(result, 2, beta);
+    ggml_set_op_params_f32(result, 3, linear_beta);
+
+    return result;
+}
+
 // ggml_norm
 
 static struct ggml_tensor * ggml_norm_impl(
@@ -4189,6 +4235,1026 @@ struct ggml_tensor * ggml_clamp(
     return ggml_clamp_impl(ctx, a, min, max, false);
 }
 
+struct ggml_tensor * ggml_norm_clip(
+    struct ggml_context * ctx,
+    struct ggml_tensor  * a,
+    struct ggml_tensor  * b,
+    float                 threshold,
+    float                 eps) {
+    GGML_ASSERT(ggml_is_contiguous_rows(a));
+    GGML_ASSERT(a->type == GGML_TYPE_F32);
+
+    if (b) {
+        GGML_ASSERT(b->type == GGML_TYPE_F32);
+        GGML_ASSERT(ggml_is_contiguous_rows(b));
+        GGML_ASSERT(b->ne[0] == a->ne[0]);
+        GGML_ASSERT(b->ne[1] == a->ne[1]);
+        GGML_ASSERT(b->ne[2] == 1 && b->ne[3] == 1);
+    }
+
+    struct ggml_tensor * result = ggml_dup_tensor(ctx, a);
+
+    ggml_set_op_params_f32(result, 0, threshold);
+    ggml_set_op_params_f32(result, 1, eps);
+
+    result->op     = GGML_OP_NORM_CLIP;
+    result->src[0] = a;
+    result->src[1] = b;
+
+    return result;
+}
+
+// the pure shape/type/stride rule: one place, so the model's emission, the OpenCL dispatch and the
+// CPU op cannot disagree about what the arm covers. NULL means covered.
+const char * ggml_depth_mix_refuse(const struct ggml_tensor * blocks, const struct ggml_tensor * cur,
+                                   const struct ggml_tensor * queries, const struct ggml_tensor * norm_w) {
+    if (blocks == NULL || cur == NULL || queries == NULL) {
+        return "missing";
+    }
+    if (blocks->type != GGML_TYPE_F32 || cur->type != GGML_TYPE_F32 || queries->type != GGML_TYPE_F32 ||
+        (norm_w != NULL && norm_w->type != GGML_TYPE_F32)) {
+        return "not-f32";
+    }
+    const int64_t n_embd = blocks->ne[0];
+    if (n_embd % 256 != 0 || n_embd > 256*9) {
+        return "d-lanes";   // the kernel holds n_embd/256 floats a lane (9 at most), lane width 256
+    }
+    if (blocks->ne[1] < 1 || blocks->ne[1] > 6) {
+        return "k";
+    }
+    if (blocks->ne[2] < 2) {
+        return "decode";   // the arm is a prefill one; T = 1 keeps today's chain
+    }
+    if (blocks->ne[3] != 1) {
+        return "blocks-shape";
+    }
+    if (blocks->nb[0] != sizeof(float) || blocks->nb[1] != n_embd*sizeof(float)) {
+        return "blocks-stride";   // the block rows back to back, so a state is a row step
+    }
+    if (blocks->nb[2] < blocks->ne[1]*blocks->nb[1]) {
+        return "blocks-slab";   // a token's slab must not overlap the next token's states
+    }
+    if (cur->ne[0] != n_embd || cur->ne[1] != blocks->ne[2] || cur->ne[2] != 1 || cur->ne[3] != 1) {
+        return "cur-shape";
+    }
+    if (cur->nb[0] != sizeof(float) || cur->nb[1] != n_embd*sizeof(float)) {
+        return "cur-stride";
+    }
+    if (queries->ne[0] != n_embd || queries->ne[1] < 1 || queries->ne[1] > 4 || queries->ne[2] != 1 || queries->ne[3] != 1) {
+        return "q-shape";
+    }
+    if (queries->nb[0] != sizeof(float) || (queries->ne[1] > 1 && queries->nb[1] < n_embd*sizeof(float))) {
+        return "q-stride";   // one column is a 1-D weight, its row step is never read
+    }
+    if (norm_w != NULL) {
+        if (norm_w->ne[0] != n_embd || norm_w->ne[2] != 1 || norm_w->ne[3] != 1 ||
+            (norm_w->ne[1] != 1 && norm_w->ne[1] != queries->ne[1])) {
+            return "nw-shape";
+        }
+        if (norm_w->nb[0] != sizeof(float) || (norm_w->ne[1] > 1 && norm_w->nb[1] < n_embd*sizeof(float))) {
+            return "nw-stride";
+        }
+    }
+    return NULL;
+}
+
+// 0275: one text rule for Inkling 2 Mini's four switches (ggml.h, enum ggml_inkling_switch). A text
+// is a bool word, a mode word of that switch, or no value: letter case never matters (ASCII), nothing
+// is trimmed, and the empty text is no value. No value is handed on as NULL, exactly the unset case.
+// INKLING_SWPARSE_RED is a test hook only (no product build defines it): the cells' red arms.
+const char * ggml_inkling_switch_name(enum ggml_inkling_switch sw) {
+    static const char * const names[GGML_INKLING_SWITCH_COUNT] = {
+        "GGML_OPENCL_DEPTH_MIX", "GGML_OPENCL_LOOP_CONTROL", "GGML_OPENCL_FA_PORT", "GGML_OPENCL_FA_PORT_SPLIT",
+        "GGML_OPENCL_FUSE_CONV_ADD", "GGML_OPENCL_DYN_CONV", "GGML_OPENCL_CONV_STORE",
+    };
+    return names[sw];
+}
+
+// the bool words every switch reads, in pairs: an on word hands on "1", an off word "0"
+static const char * const ggml_inkling_switch_on_words[4]  = { "1", "on",  "true",  "yes" };
+static const char * const ggml_inkling_switch_off_words[4] = { "0", "off", "false", "no"  };
+
+// the mode words, each one switch's own, in the lower-case spelling that is handed on
+static const struct {
+    enum ggml_inkling_switch sw;
+    const char *             word;
+} ggml_inkling_switch_modes[] = {
+#if !(defined(INKLING_SWPARSE_RED) && INKLING_SWPARSE_RED == 4)
+    { GGML_INKLING_SWITCH_DEPTH_MIX,    "nofold"     },
+#endif
+#if !(defined(INKLING_SWPARSE_RED) && INKLING_SWPARSE_RED == 51)
+    { GGML_INKLING_SWITCH_LOOP_CONTROL, "f32"        },
+#endif
+#if !(defined(INKLING_SWPARSE_RED) && INKLING_SWPARSE_RED == 52)
+    { GGML_INKLING_SWITCH_LOOP_CONTROL, "bf16"       },
+#endif
+#if !(defined(INKLING_SWPARSE_RED) && INKLING_SWPARSE_RED == 53)
+    { GGML_INKLING_SWITCH_LOOP_CONTROL, "f32-t2"     },
+#endif
+#if !(defined(INKLING_SWPARSE_RED) && INKLING_SWPARSE_RED == 54)
+    { GGML_INKLING_SWITCH_LOOP_CONTROL, "f32-prompt" },
+#endif
+#if !(defined(INKLING_SWPARSE_RED) && INKLING_SWPARSE_RED == 55)
+    { GGML_INKLING_SWITCH_LOOP_CONTROL, "f32-onewg"  },
+#endif
+#if !(defined(INKLING_SWPARSE_RED) && INKLING_SWPARSE_RED == 56)
+    { GGML_INKLING_SWITCH_LOOP_CONTROL, "all-layers" },
+#endif
+#if !(defined(INKLING_SWPARSE_RED) && INKLING_SWPARSE_RED == 57)
+    { GGML_INKLING_SWITCH_FUSE_CONV_ADD, "tail"       },
+#endif
+#if !(defined(INKLING_SWPARSE_RED) && INKLING_SWPARSE_RED == 58)
+    { GGML_INKLING_SWITCH_DYN_CONV,      "direct"     },
+#endif
+#if !(defined(INKLING_SWPARSE_RED) && INKLING_SWPARSE_RED == 59)
+    { GGML_INKLING_SWITCH_CONV_STORE,    "site"       },
+#endif
+};
+
+// the WARN's two texts a switch: every value it reads, and what the unset value is
+static const char * const ggml_inkling_switch_values[GGML_INKLING_SWITCH_COUNT] = {
+    "1, on, true, yes, 0, off, false, no, nofold",
+    "1, on, true, yes, 0, off, false, no, f32, f32-t2, f32-prompt, f32-onewg, bf16, all-layers",
+    "1, on, true, yes, 0, off, false, no",
+    "1, on, true, yes, 0, off, false, no",
+    "1, on, true, yes, 0, off, false, no, tail",
+    "1, on, true, yes, 0, off, false, no, direct",
+    "1, on, true, yes, 0, off, false, no, site",
+};
+static const char * const ggml_inkling_switch_unset[GGML_INKLING_SWITCH_COUNT] = { "on", "f32", "on", "on", "tail", "off", "off" };
+
+// text equals word (a lower-case word); with fold, an ASCII upper-case letter of text counts as its lower case
+static bool ggml_inkling_switch_word_eq(const char * text, const char * word, bool fold) {
+    for (size_t i = 0; ; i++) {
+        char c = text[i];
+        if (fold && c >= 'A' && c <= 'Z') {
+            c = (char) (c - 'A' + 'a');
+        }
+        if (c != word[i]) {
+            return false;
+        }
+        if (c == '\0') {
+            return true;
+        }
+    }
+}
+
+const char * ggml_inkling_switch_value(enum ggml_inkling_switch sw, const char * env_value, bool * unknown) {
+    if (unknown != NULL) {
+        *unknown = false;
+    }
+    if (env_value == NULL) {
+        return NULL;   // unset: the per-switch function's default
+    }
+#if defined(INKLING_SWPARSE_RED) && INKLING_SWPARSE_RED == 1
+    const bool fold_bool = false;   // the bool words in their own case only
+#else
+    const bool fold_bool = true;
+#endif
+#if defined(INKLING_SWPARSE_RED) && INKLING_SWPARSE_RED == 11
+    const bool fold_mode = false;   // the mode words in their own case only
+#else
+    const bool fold_mode = true;
+#endif
+#if defined(INKLING_SWPARSE_RED) && INKLING_SWPARSE_RED == 2
+    const int n_words = 2;          // 1.8.4's words only: 1 and on, 0 and off
+#else
+    const int n_words = 4;
+#endif
+    for (int i = 0; i < n_words; i++) {
+        if (ggml_inkling_switch_word_eq(env_value, ggml_inkling_switch_on_words[i], fold_bool)) {
+            return "1";
+        }
+        if (ggml_inkling_switch_word_eq(env_value, ggml_inkling_switch_off_words[i], fold_bool)) {
+            return "0";
+        }
+    }
+    for (size_t i = 0; i < sizeof(ggml_inkling_switch_modes)/sizeof(ggml_inkling_switch_modes[0]); i++) {
+#if defined(INKLING_SWPARSE_RED) && INKLING_SWPARSE_RED == 6
+        (void) sw;
+        const bool own = true;      // a mode word accepted for every switch
+#else
+        const bool own = ggml_inkling_switch_modes[i].sw == sw;
+#endif
+        if (own && ggml_inkling_switch_word_eq(env_value, ggml_inkling_switch_modes[i].word, fold_mode)) {
+            return ggml_inkling_switch_modes[i].word;
+        }
+    }
+    if (unknown != NULL) {
+        *unknown = true;
+    }
+#if defined(INKLING_SWPARSE_RED) && INKLING_SWPARSE_RED == 3
+    return "0";                     // no value read as off
+#else
+    return NULL;                    // no value: exactly the unset case
+#endif
+}
+
+const char * ggml_inkling_switch_env(enum ggml_inkling_switch sw) {
+#ifdef _MSC_VER
+    static volatile LONG warned[GGML_INKLING_SWITCH_COUNT];
+#else
+    static int warned[GGML_INKLING_SWITCH_COUNT];
+#endif
+    const char * text = getenv(ggml_inkling_switch_name(sw));
+    bool unknown = false;
+    const char * value = ggml_inkling_switch_value(sw, text, &unknown);
+#if defined(INKLING_SWPARSE_RED) && INKLING_SWPARSE_RED == 8
+    unknown = text != NULL;         // the line for a known text too
+#endif
+    if (unknown) {
+#if defined(INKLING_SWPARSE_RED) && INKLING_SWPARSE_RED == 7
+        (void) warned;
+        const bool first = true;    // the line on every call
+#elif defined(_MSC_VER)
+        const bool first = InterlockedExchange(&warned[sw], 1) == 0;
+#else
+        const bool first = __atomic_exchange_n(&warned[sw], 1, __ATOMIC_RELAXED) == 0;
+#endif
+        if (first) {
+            GGML_LOG_WARN("ggml: %s=%s is not a value of this switch (%s): the unset value is used (%s)\n",
+                          ggml_inkling_switch_name(sw), text, ggml_inkling_switch_values[sw],
+                          ggml_inkling_switch_unset[sw]);
+        }
+    }
+    return value;
+}
+
+bool ggml_depth_mix_switch(const char * env_value) {
+#if defined(INKLING_DFLT_RED) && INKLING_DFLT_RED == 5
+    (void) env_value;
+    return true;
+#else
+    if (env_value == NULL) {
+#if defined(INKLING_DFLT_RED) && INKLING_DFLT_RED == 1
+        return false;
+#else
+        return true;    // unset is the production unit's value
+#endif
+    }
+    if (strcmp(env_value, "0") == 0 || strcmp(env_value, "off") == 0) {
+        return false;
+    }
+    return true;
+#endif
+}
+
+bool ggml_depth_mix_fold_switch(const char * env_value) {
+    return ggml_depth_mix_switch(env_value) && (env_value == NULL || strcmp(env_value, "nofold") != 0);
+}
+
+void ggml_depth_mix_plan_make(const struct ggml_tensor * dst, struct ggml_depth_mix_plan * plan) {
+    const struct ggml_tensor * blocks  = dst->src[0];
+    const struct ggml_tensor * cur     = dst->src[1];
+    const struct ggml_tensor * queries = dst->src[2];
+    const struct ggml_tensor * norm_w  = dst->src[3];
+
+    plan->ne0    = (int) blocks->ne[0];
+    plan->k      = (int) blocks->ne[1];     // the block rows; cur is the k+1'th state
+    plan->nq     = (int) queries->ne[1];
+    plan->nt     = (int) blocks->ne[2];
+    plan->has_nw = norm_w != NULL;
+
+    plan->nb1  = blocks->nb[1];
+    plan->nb2  = blocks->nb[2];
+    plan->nbc1 = cur->nb[1];
+    // one column is a 1-D weight seen through a reshape: its column step is never read
+    plan->nbq1 = queries->ne[1] > 1 ? queries->nb[1] : 0;
+    plan->nbn1 = norm_w != NULL && norm_w->ne[1] > 1 ? norm_w->nb[1] : 0;
+    plan->nbd1 = dst->nb[1];
+    plan->nbd2 = dst->nb[2];
+
+    const uint64_t row = (uint64_t) plan->ne0*sizeof(float);
+    plan->reach_blocks  = (uint64_t) (plan->k  - 1)*plan->nb1  + (uint64_t) (plan->nt - 1)*plan->nb2 + row;
+    plan->reach_cur     = (uint64_t) (plan->nt - 1)*plan->nbc1 + row;
+    plan->reach_queries = (uint64_t) (plan->nq - 1)*plan->nbq1 + row;
+    plan->reach_norm_w  = plan->has_nw ? (uint64_t) (plan->nq - 1)*plan->nbn1 + row : 0;
+    plan->reach_dst     = (uint64_t) (plan->nq - 1)*plan->nbd2 + (uint64_t) (plan->nt - 1)*plan->nbd1 + row;
+
+    // one float a lane for each reduced quantity: the first reduction's (k+1)*(1+nq), and the
+    // folded norm's nq past them (no slot shared between the two reductions)
+    plan->local_floats = (uint64_t) ((plan->k + 1)*(1 + plan->nq) + plan->nq)*256;
+}
+
+bool ggml_view_within_src(const struct ggml_tensor * view) {
+    const struct ggml_tensor * src = view->view_src;
+    if (src == NULL) {
+        return true;
+    }
+    if (ggml_nelements(view) == 0) {
+        return true;
+    }
+    size_t reach = view->view_offs + ggml_type_size(view->type);
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        reach += (size_t) (view->ne[i] - 1)*view->nb[i];
+    }
+    return reach <= ggml_nbytes(src);
+}
+
+struct ggml_tensor * ggml_depth_mix_column(struct ggml_context * ctx, struct ggml_tensor * mixed, int64_t col) {
+    GGML_ASSERT(mixed->op == GGML_OP_DEPTH_MIX);
+    GGML_ASSERT(col >= 0 && col < mixed->ne[2]);
+    struct ggml_tensor * view = ggml_view_2d(ctx, mixed, mixed->ne[0], mixed->ne[1], mixed->nb[1], (size_t) col*mixed->nb[2]);
+    GGML_ASSERT(ggml_view_within_src(view));
+    return view;
+}
+
+bool ggml_depth_mix_eligible(const struct ggml_tensor * blocks, const struct ggml_tensor * cur,
+                             const struct ggml_tensor * queries, const struct ggml_tensor * norm_w) {
+    return ggml_depth_mix_refuse(blocks, cur, queries, norm_w) == NULL;
+}
+
+struct ggml_tensor * ggml_depth_mix(
+    struct ggml_context * ctx,
+    struct ggml_tensor  * blocks,
+    struct ggml_tensor  * cur,
+    struct ggml_tensor  * queries,
+    struct ggml_tensor  * norm_w,
+    float                 eps_states,
+    float                 eps_out,
+    float                 scale) {
+    GGML_ASSERT(ggml_depth_mix_eligible(blocks, cur, queries, norm_w));
+
+    // [n_embd, n_tokens, nq]: a query column's whole token block is contiguous, so the graph
+    // views it without a copy
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, blocks->ne[0], blocks->ne[2], queries->ne[1]);
+
+    ggml_set_op_params_f32(result, 0, eps_states);
+    ggml_set_op_params_f32(result, 1, eps_out);
+    ggml_set_op_params_f32(result, 2, scale);
+
+    result->op     = GGML_OP_DEPTH_MIX;
+    result->src[0] = blocks;
+    result->src[1] = cur;
+    result->src[2] = queries;
+    result->src[3] = norm_w;
+
+    return result;
+}
+
+// 0221: the loop controller's rule, switch, plan and constructor (ggml.h)
+const char * ggml_loop_control_refuse(const struct ggml_tensor * cur, const struct ggml_tensor * msg,
+                                      const struct ggml_tensor * down, const struct ggml_tensor * gain,
+                                      const struct ggml_tensor * forget) {
+    if (cur == NULL || msg == NULL || down == NULL || gain == NULL || forget == NULL) {
+        return "missing";
+    }
+    if (cur->type != GGML_TYPE_F32 || msg->type != GGML_TYPE_F32 || down->type != GGML_TYPE_F32 ||
+        gain->type != GGML_TYPE_F32 || forget->type != GGML_TYPE_F32) {
+        return "not-f32";
+    }
+    const int64_t n_embd = cur->ne[0];
+    const int64_t rank   = GGML_LOOP_CONTROL_RANK;
+    if (n_embd <= 0 || n_embd % 256 != 0) {
+        return "d-lanes";   // 16 K-split parts of a half, each a whole number of 16-wide chunks
+    }
+    if (cur->ne[1] < 1 || cur->ne[2] != 1 || cur->ne[3] != 1) {
+        return "cur-shape";
+    }
+    if (cur->nb[0] != sizeof(float) || cur->nb[1] < (size_t) n_embd*sizeof(float) || cur->nb[1] % sizeof(float) != 0) {
+        return "cur-stride";   // rows contiguous, any row step at or past a row
+    }
+    if (msg->ne[0] != n_embd || msg->ne[1] != cur->ne[1] || msg->ne[2] != 1 || msg->ne[3] != 1) {
+        return "msg-shape";
+    }
+    if (msg->nb[0] != sizeof(float) || msg->nb[1] < (size_t) n_embd*sizeof(float) || msg->nb[1] % sizeof(float) != 0) {
+        return "msg-stride";
+    }
+    if (down->ne[0] != 2*n_embd || down->ne[2] != 1 || down->ne[3] != 1) {
+        return "down-shape";
+    }
+    if (down->ne[1] != rank || gain->ne[0] != rank || forget->ne[0] != rank) {
+        return "rank";   // the kernel's lanes x 4 output columns of the down product
+    }
+    if (!ggml_is_contiguous(down)) {
+        return "down-stride";
+    }
+    if (gain->ne[1] != n_embd || gain->ne[2] != 1 || gain->ne[3] != 1 || !ggml_is_contiguous(gain)) {
+        return "gain-shape";
+    }
+    if (forget->ne[1] != n_embd || forget->ne[2] != 1 || forget->ne[3] != 1 || !ggml_is_contiguous(forget)) {
+        return "forget-shape";
+    }
+    return NULL;
+}
+
+int ggml_loop_control_mode(const char * env_value) {
+    if (env_value == NULL) {
+#if defined(INKLING_DFLT_RED) && INKLING_DFLT_RED == 2
+        return 0;
+#else
+        return 1;       // unset is f32, the production unit's value
+#endif
+    }
+    if (strcmp(env_value, "0") == 0 || strcmp(env_value, "off") == 0) {
+#if defined(INKLING_DFLT_RED) && INKLING_DFLT_RED == 6
+        return 1;
+#else
+        return 0;
+#endif
+    }
+    if (strcmp(env_value, "bf16") == 0) {
+        return 2;
+    }
+    if (strcmp(env_value, "1") == 0 || strcmp(env_value, "f32") == 0 || strcmp(env_value, "all-layers") == 0) {
+        return 1;
+    }
+    // 0226: the f32 arm at another row range, or on the other geometry at T <= 8 (ggml.h)
+    if (strcmp(env_value, "f32-t2") == 0 || strcmp(env_value, "f32-prompt") == 0 || strcmp(env_value, "f32-onewg") == 0) {
+        return 1;
+    }
+    return -1;   // not a value: a raw text only; the reader sites hand ggml_inkling_switch_env's text, never this
+}
+
+// 0226: the least T the model emits the op for. 0221 emitted it for T > 8 only; the reference
+// fuses exactly the other range (<= 8 rows, its check_rows), which is every decode step.
+int ggml_loop_control_min_rows(const char * env_value) {
+    const int mode = ggml_loop_control_mode(env_value);
+    if (mode <= 0) {
+        return 0;
+    }
+    if (mode == 2 || (env_value != NULL && strcmp(env_value, "f32-prompt") == 0)) {
+        return GGML_LOOP_CONTROL_SMALL_ROWS + 1;
+    }
+    if (env_value != NULL && strcmp(env_value, "f32-t2") == 0) {
+        return 2;
+    }
+    return 1;
+}
+
+bool ggml_loop_control_small_on(const char * env_value) {
+    return ggml_loop_control_mode(env_value) == 1 && (env_value == NULL || strcmp(env_value, "f32-onewg") != 0);
+}
+
+bool ggml_loop_control_all_layers(const char * env_value) {
+    return env_value != NULL && strcmp(env_value, "all-layers") == 0;
+}
+
+void ggml_loop_control_plan_make(const struct ggml_tensor * dst, int n_cores, struct ggml_loop_control_plan * plan) {
+    const struct ggml_tensor * cur    = dst->src[0];
+    const struct ggml_tensor * msg    = dst->src[1];
+    const struct ggml_tensor * down   = dst->src[2];
+    const struct ggml_tensor * gain   = dst->src[3];
+    const struct ggml_tensor * forget = dst->src[4];
+
+    plan->ne0  = (int) cur->ne[0];
+    plan->nt   = (int) cur->ne[1];
+    plan->rank = (int) down->ne[1];
+    plan->lsz  = GGML_LOOP_CONTROL_NSG*GGML_LOOP_CONTROL_SG;
+
+    // one work-group a core and one wave where the rows allow it (fill the waves): a work-group
+    // owns ceil(nt / cores) rows rounded up to 8, at most ROWS_MAX (its g store in local memory)
+    const int cores = n_cores > 0 ? n_cores : 1;
+    int rows = (plan->nt + cores - 1)/cores;
+    rows = (rows + 7)/8*8;
+    if (rows > GGML_LOOP_CONTROL_ROWS_MAX) {
+        rows = GGML_LOOP_CONTROL_ROWS_MAX;
+    }
+    plan->rows_wg = rows;
+    plan->n_wg    = (plan->nt + rows - 1)/rows;
+
+    // phase B hands (16-column group, row range) items round robin to the sub-groups: split the
+    // rows so that the item count is a multiple of NSG where a split of at most 4 reaches it
+    const int ngr = plan->ne0/16;
+    int rs = 1;
+    while (rs < 4 && (ngr*rs) % GGML_LOOP_CONTROL_NSG != 0) {
+        rs++;
+    }
+    if ((ngr*rs) % GGML_LOOP_CONTROL_NSG != 0) {
+        rs = ngr >= GGML_LOOP_CONTROL_NSG ? 1 : 2;
+    }
+    plan->rsplit = rs;
+
+    plan->nbc1 = cur->nb[1];
+    plan->nbm1 = msg->nb[1];
+    plan->nbd1 = dst->nb[1];
+    plan->nbw1 = down->nb[1];
+    plan->nbg1 = gain->nb[1];
+    plan->nbf1 = forget->nb[1];
+
+    const uint64_t row = (uint64_t) plan->ne0*sizeof(float);
+    plan->reach_cur    = (uint64_t) (plan->nt - 1)*plan->nbc1 + row;
+    plan->reach_msg    = (uint64_t) (plan->nt - 1)*plan->nbm1 + row;
+    plan->reach_dst    = (uint64_t) (plan->nt - 1)*plan->nbd1 + row;
+    plan->reach_down   = (uint64_t) (plan->rank - 1)*plan->nbw1 + 2*row;
+    plan->reach_gain   = (uint64_t) (plan->ne0 - 1)*plan->nbg1 + (uint64_t) plan->rank*sizeof(float);
+    plan->reach_forget = (uint64_t) (plan->ne0 - 1)*plan->nbf1 + (uint64_t) plan->rank*sizeof(float);
+
+    plan->local_floats = (uint64_t) rows*GGML_LOOP_CONTROL_RANK +
+                         (uint64_t) GGML_LOOP_CONTROL_NSG*GGML_LOOP_CONTROL_SG*16 +
+                         (uint64_t) GGML_LOOP_CONTROL_NSG*16;
+
+    // 0226: the small pair's launch. The strides and reaches above are the tensors' own and
+    // hold for it as they are; the scratch is the backend's, [nt][2][rank] floats.
+    plan->small  = plan->nt <= GGML_LOOP_CONTROL_SMALL_ROWS;
+    plan->out_tr = plan->nt <= 1 ? 1 : plan->nt <= 2 ? 2 : plan->nt <= 4 ? 4 : 8;
+    plan->gate_gws[0] = GGML_LOOP_CONTROL_GATE_W;
+    plan->gate_gws[1] = (uint64_t) 2*GGML_LOOP_CONTROL_RANK;
+    plan->gate_gws[2] = (uint64_t) plan->nt;
+    plan->out_gws     = (uint64_t) plan->ne0;
+    plan->gp_floats   = (uint64_t) plan->nt*2*GGML_LOOP_CONTROL_RANK;
+    plan->gate_local_floats = 2*(GGML_LOOP_CONTROL_GATE_W/GGML_LOOP_CONTROL_SG);
+}
+
+struct ggml_tensor * ggml_loop_control(
+    struct ggml_context * ctx,
+    struct ggml_tensor  * cur,
+    struct ggml_tensor  * msg,
+    struct ggml_tensor  * down,
+    struct ggml_tensor  * gain,
+    struct ggml_tensor  * forget,
+    float                 eps) {
+    GGML_ASSERT(ggml_loop_control_refuse(cur, msg, down, gain, forget) == NULL);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, cur->ne[0], cur->ne[1]);
+
+    ggml_set_op_params_f32(result, 0, eps);
+
+    result->op     = GGML_OP_LOOP_CONTROL;
+    result->src[0] = cur;
+    result->src[1] = msg;
+    result->src[2] = down;
+    result->src[3] = gain;
+    result->src[4] = forget;
+
+    return result;
+}
+
+// the three q/k/v matvecs of a layer as one op (ggml.h). The rule the model, the OpenCL backend
+// and the CPU op share, then the constructor.
+const char * ggml_qkv_fuse_refuse(const struct ggml_tensor * wq, const struct ggml_tensor * wk,
+                                  const struct ggml_tensor * wv,
+                                  const struct ggml_tensor * bq, const struct ggml_tensor * bk,
+                                  const struct ggml_tensor * bv, const struct ggml_tensor * cur) {
+    if (wq == NULL || wk == NULL || wv == NULL || cur == NULL) {
+        return "missing";
+    }
+    if (cur->type != GGML_TYPE_F32) {
+        return "not-f32";
+    }
+    if (cur->ne[1] < 1 || cur->ne[2] != 1 || cur->ne[3] != 1) {
+        return "cur-shape";
+    }
+    if (!ggml_is_contiguous(cur)) {
+        return "cur-stride";
+    }
+    const int64_t K = cur->ne[0];
+    const struct ggml_tensor * w[3] = { wq, wk, wv };
+    static const char * const wname[3] = { "wq", "wk", "wv" };
+    for (int i = 0; i < 3; ++i) {
+        if (w[i]->ne[0] != K || w[i]->ne[1] < 1 || w[i]->ne[2] != 1 || w[i]->ne[3] != 1) {
+            return wname[i];
+        }
+        if (!ggml_is_contiguous(w[i])) {
+            return i == 0 ? "wq-stride" : (i == 1 ? "wk-stride" : "wv-stride");
+        }
+    }
+    // a present bias is one f32 row per band row, added at the store
+    const struct ggml_tensor * b[3] = { bq, bk, bv };
+    static const char * const bname[3] = { "bq", "bk", "bv" };
+    static const char * const btype[3] = { "bq-type", "bk-type", "bv-type" };
+    static const char * const bstride[3] = { "bq-stride", "bk-stride", "bv-stride" };
+    for (int i = 0; i < 3; ++i) {
+        if (b[i] == NULL) {
+            continue;
+        }
+        if (b[i]->type != GGML_TYPE_F32) {
+            return btype[i];
+        }
+        if (b[i]->ne[0] != w[i]->ne[1] || b[i]->ne[1] != 1 || b[i]->ne[2] != 1 || b[i]->ne[3] != 1) {
+            return bname[i];
+        }
+        // read as one flat row: nb[0] is the element size and nb[1] the row's byte length
+        if (b[i]->nb[0] != sizeof(float) || b[i]->nb[1] != b[i]->ne[0]*sizeof(float) || !ggml_is_contiguous(b[i])) {
+            return bstride[i];
+        }
+    }
+    return NULL;
+}
+
+struct ggml_tensor * ggml_qkv_fuse(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * wq,
+        struct ggml_tensor  * wk,
+        struct ggml_tensor  * wv,
+        struct ggml_tensor  * bq,
+        struct ggml_tensor  * bk,
+        struct ggml_tensor  * bv,
+        struct ggml_tensor  * cur) {
+    GGML_ASSERT(ggml_qkv_fuse_refuse(wq, wk, wv, bq, bk, bv, cur) == NULL);
+
+    const int64_t n_rows = wq->ne[1] + wk->ne[1] + wv->ne[1];
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_rows, cur->ne[1]);
+
+    result->op     = GGML_OP_QKV_FUSE;
+    result->src[0] = wq;
+    result->src[1] = wk;
+    result->src[2] = wv;
+    result->src[3] = cur;
+    result->src[4] = bq;
+    result->src[5] = bk;
+    result->src[6] = bv;
+
+    return result;
+}
+
+// 0293: the dynamic-tap convolution as one op (ggml.h); the constructor is the op's definition. 0294: the rule the
+// model and the OpenCL backend share, and the switch's reading, below it.
+struct ggml_tensor * ggml_dyn_conv(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * w,
+        struct ggml_tensor  * dyn,
+        float                 scale) {
+    GGML_ASSERT(x != NULL && w != NULL && dyn != NULL);
+    const int64_t n_conv = w->ne[0];
+    GGML_ASSERT(n_conv >= 1 && x->ne[0] >= n_conv);
+    GGML_ASSERT(dyn->ne[0] >= n_conv && dyn->ne[0] % n_conv == 0);
+
+    const int64_t C = x->ne[1];
+    const int64_t T = x->ne[0] - (n_conv - 1);
+    const int64_t S = x->ne[2];
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, T*S);
+
+    ggml_set_op_params_f32(result, 0, scale);
+    ggml_set_op_params_f32(result, 1, 0.0f);
+    ggml_set_op_params_i32(result, 2, (int32_t) (dyn->ne[0]/n_conv));
+
+    result->op     = GGML_OP_DYN_CONV;
+    result->src[0] = x;
+    result->src[1] = w;
+    result->src[2] = dyn;
+
+    return result;
+}
+
+// 0294: first hit wins; n_conv is the weight's first dimension. Any n_conv and any number of sequences: the
+// OpenCL kernel's n_conv 4 is its supports_op's own refusal. GGML_DYN_CONV_RED 1-9 drop one term each and 10-11
+// misread the switch: test-only mutation hooks, defined by no product build.
+const char * ggml_dyn_conv_refuse(const struct ggml_tensor * x, const struct ggml_tensor * w,
+                                  const struct ggml_tensor * dyn) {
+    if (x == NULL || w == NULL || dyn == NULL) {
+        return "missing";
+    }
+#if !(defined(GGML_DYN_CONV_RED) && GGML_DYN_CONV_RED == 1)
+    if (x->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || dyn->type != GGML_TYPE_F32) {
+        return "type";
+    }
+#endif
+    const int64_t n_conv = w->ne[0];
+#if !(defined(GGML_DYN_CONV_RED) && GGML_DYN_CONV_RED == 2)
+    if (x->ne[3] != 1 || w->ne[2] != 1 || w->ne[3] != 1 || dyn->ne[2] != 1 || dyn->ne[3] != 1) {
+        return "shape";   // dims
+    }
+#endif
+#if !(defined(GGML_DYN_CONV_RED) && GGML_DYN_CONV_RED == 3)
+    if (w->ne[1] != x->ne[1]) {
+        return "shape";   // channels
+    }
+#endif
+#if !(defined(GGML_DYN_CONV_RED) && GGML_DYN_CONV_RED == 4)
+    if (n_conv < 1 || dyn->ne[0] < n_conv || dyn->ne[0] % n_conv != 0) {
+        return "shape";   // taps
+    }
+#endif
+#if !(defined(GGML_DYN_CONV_RED) && GGML_DYN_CONV_RED == 5)
+    if (x->ne[1] % (dyn->ne[0]/n_conv) != 0) {
+        return "shape";   // heads
+    }
+#endif
+#if !(defined(GGML_DYN_CONV_RED) && GGML_DYN_CONV_RED == 6)
+    if (x->ne[0] < n_conv || dyn->ne[1] != (x->ne[0] - (n_conv - 1))*x->ne[2]) {
+        return "shape";   // tokens: at least one a sequence, and the taps' columns T*S
+    }
+#endif
+#if !(defined(GGML_DYN_CONV_RED) && GGML_DYN_CONV_RED == 7)
+    if (!ggml_is_contiguous(x)) {
+        return "layout";
+    }
+#endif
+#if !(defined(GGML_DYN_CONV_RED) && GGML_DYN_CONV_RED == 8)
+    if (!ggml_is_contiguous(w)) {
+        return "layout";
+    }
+#endif
+#if !(defined(GGML_DYN_CONV_RED) && GGML_DYN_CONV_RED == 9)
+    if (dyn->nb[0] != sizeof(float)) {
+        return "layout";  // the taps' rows contiguous, at any row step
+    }
+#endif
+    return NULL;
+}
+
+// 0294: the canonical text of patch 0274's helper: NULL (unset, or a text that is no value) is off, "1" (any on
+// word) is on, "0" (any off word) is off. 0296: the mode word "direct" is on too (ggml_dyn_conv_mode reads it as 2),
+// so item C3's readers serve the dynamic-tap sites the direct layout refuses.
+bool ggml_dyn_conv_switch(const char * env_value) {
+#if defined(GGML_DYN_CONV_RED) && GGML_DYN_CONV_RED == 10
+    if (env_value == NULL) {
+        return true;    // the red case: unset read as on
+    }
+#endif
+    if (env_value == NULL) {
+        return false;
+    }
+#if defined(GGML_DYN_CONV_RED) && GGML_DYN_CONV_RED == 11
+    return false;       // the red case: "1" read as off
+#else
+    return strcmp(env_value, "1") == 0 || strcmp(env_value, "direct") == 0;
+#endif
+}
+
+// 0295: the direct layout (ggml.h, ggml_dyn_conv_direct); the constructor is its definition. 0296: the rule the model
+// and the OpenCL backend share, and the switch's mode, below it.
+struct ggml_tensor * ggml_dyn_conv_direct(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * cur,
+        struct ggml_tensor  * past,
+        struct ggml_tensor  * w,
+        struct ggml_tensor  * dyn,
+        struct ggml_tensor  * stream,
+        float                 scale) {
+    GGML_ASSERT(cur != NULL && past != NULL && w != NULL);
+    const int64_t n_conv = w->ne[0];
+    GGML_ASSERT(n_conv >= 2 && past->ne[0] == n_conv - 1);
+    GGML_ASSERT(past->ne[2] >= 1 && cur->ne[1] % past->ne[2] == 0);
+    GGML_ASSERT(dyn == NULL || (dyn->ne[0] >= n_conv && dyn->ne[0] % n_conv == 0));
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, cur->ne[0], cur->ne[1]);
+
+    ggml_set_op_params_f32(result, 0, scale);
+    ggml_set_op_params_f32(result, 1, 0.0f);
+    ggml_set_op_params_i32(result, 2, dyn != NULL ? (int32_t) (dyn->ne[0]/n_conv) : 0);
+    ggml_set_op_params_i32(result, 3, GGML_DYN_CONV_LAYOUT_DIRECT);
+
+    result->op     = GGML_OP_DYN_CONV;
+    result->src[0] = cur;
+    result->src[1] = w;
+    result->src[2] = dyn;
+    result->src[3] = past;
+    result->src[4] = stream;
+
+    return result;
+}
+
+// 0296: first hit wins; n_conv is the weight's first dimension. Any n_conv from 2 and any number of sequences: the
+// OpenCL kernels' n_conv 4 is their supports_op's own refusal. "stream" refuses only the stream: the model then asks
+// again without it and adds the stream with the chain's ADD. GGML_CONV_DIRECT_RED 1-16 drop one term each: test-only
+// mutation hooks, defined by no product build.
+const char * ggml_dyn_conv_direct_refuse(const struct ggml_tensor * cur, const struct ggml_tensor * past,
+                                         const struct ggml_tensor * w, const struct ggml_tensor * dyn,
+                                         const struct ggml_tensor * stream) {
+    if (cur == NULL || past == NULL || w == NULL) {
+        return "missing";
+    }
+#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 1)
+    if (cur->type != GGML_TYPE_F32 || past->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 ||
+        (dyn != NULL && dyn->type != GGML_TYPE_F32)) {
+        return "type";
+    }
+#endif
+    const int64_t n_conv = w->ne[0];
+#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 2)
+    if (cur->ne[2] != 1 || cur->ne[3] != 1 || past->ne[3] != 1 || w->ne[2] != 1 || w->ne[3] != 1 ||
+        (dyn != NULL && (dyn->ne[2] != 1 || dyn->ne[3] != 1))) {
+        return "shape";   // dims
+    }
+#endif
+#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 3)
+    if (w->ne[1] != cur->ne[0] || past->ne[1] != cur->ne[0]) {
+        return "shape";   // channels
+    }
+#endif
+#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 4)
+    if (n_conv < 2 || past->ne[0] != n_conv - 1) {
+        return "shape";   // history
+    }
+#endif
+#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 5)
+    if (past->ne[2] < 1 || cur->ne[1] % past->ne[2] != 0) {
+        return "shape";   // tokens: T*S over S sequences
+    }
+#endif
+    if (dyn != NULL) {
+#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 6)
+        if (dyn->ne[0] < n_conv || dyn->ne[0] % n_conv != 0) {
+            return "shape";   // taps
+        }
+#endif
+#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 7)
+        if (dyn->ne[0] < n_conv || cur->ne[0] % (dyn->ne[0]/n_conv) != 0) {
+            return "shape";   // heads
+        }
+#endif
+#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 8)
+        if (dyn->ne[1] != cur->ne[1]) {
+            return "shape";   // tap tokens
+        }
+#endif
+    }
+#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 9)
+    if (cur->nb[0] != sizeof(float)) {
+        return "layout";  // cur's rows contiguous, at any row step
+    }
+#endif
+#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 10)
+    if (past->nb[0] != sizeof(float)) {
+        return "layout";  // the history's rows contiguous
+    }
+#endif
+#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 11)
+    if (!ggml_is_contiguous(w)) {
+        return "layout";
+    }
+#endif
+#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 12)
+    if (dyn != NULL && dyn->nb[0] != sizeof(float)) {
+        return "layout";  // the taps' rows contiguous, at any row step
+    }
+#endif
+    if (stream != NULL) {
+#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 13)
+        if (dyn != NULL) {
+            return "stream";   // taps and a stream: no such site, no such kernel
+        }
+#endif
+#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 14)
+        if (stream->type != GGML_TYPE_F32) {
+            return "stream";
+        }
+#endif
+#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 15)
+        if (stream->ne[0] != cur->ne[0] || stream->ne[1] != cur->ne[1] || stream->ne[2] != 1 || stream->ne[3] != 1) {
+            return "stream";
+        }
+#endif
+#if !(defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 16)
+        if (stream->nb[0] != sizeof(float)) {
+            return "stream";   // the stream's rows contiguous, at any row step
+        }
+#endif
+    }
+    return NULL;
+}
+
+// 0296: the mode on the canonical text of patch 0274's helper: 0 when ggml_dyn_conv_switch reads it off, 2 for the
+// mode word "direct", else 1 (item C3's x layout). GGML_CONV_DIRECT_RED 18 (direct read as 1) and 19 (unset read as
+// 2) are test-only mutation hooks.
+int ggml_dyn_conv_mode(const char * env_value) {
+#if defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 19
+    if (env_value == NULL) {
+        return 2;       // the red case: unset read as direct
+    }
+#endif
+    if (!ggml_dyn_conv_switch(env_value)) {
+        return 0;
+    }
+#if defined(GGML_CONV_DIRECT_RED) && GGML_CONV_DIRECT_RED == 18
+    return 1;           // the red case: direct read as 1
+#else
+    return env_value != NULL && strcmp(env_value, "direct") == 0 ? 2 : 1;
+#endif
+}
+
+// 0362: the conv state store as one op (ggml.h). The constructor is the op's definition; the rule the model and
+// the OpenCL backend share, and the switch's mode, follow it.
+struct ggml_tensor * ggml_conv_state_store(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * slots,
+        struct ggml_tensor  * past,
+        struct ggml_tensor ** srcs,
+        int                   n_src,
+        int                   kw) {
+    GGML_ASSERT(slots != NULL && past != NULL && srcs != NULL);
+    GGML_ASSERT(n_src >= 1 && n_src <= 4);
+    GGML_ASSERT(past->ne[2] >= 1 && srcs[0] != NULL && srcs[0]->ne[1] % past->ne[2] == 0);
+
+    struct ggml_tensor * result = ggml_view_tensor(ctx, slots);
+
+    ggml_set_op_params_i32(result, 0, n_src);
+    ggml_set_op_params_i32(result, 1, kw);
+    ggml_set_op_params_i32(result, 2, (int32_t) (srcs[0]->ne[1]/past->ne[2]));
+
+    result->op     = GGML_OP_CONV_STATE_STORE;
+    result->src[0] = slots;
+    result->src[1] = past;
+    for (int i = 0; i < n_src; ++i) {
+        GGML_ASSERT(srcs[i] != NULL);
+        result->src[2 + i] = srcs[i];
+    }
+
+    return result;
+}
+
+// 0362: first hit wins. n_cols is the history's first dimension, S its third, T the inputs' tokens a sequence; any
+// n_cols, any S, 1 .. 4 sources. GGML_CONV_STORE_RED 5-14 drop one term each and 15-16 misread the switch: test-only
+// mutation hooks, defined by no product build (1-4 are left free; 20-25 are the model's and the CPU's).
+const char * ggml_conv_state_store_refuse(const struct ggml_tensor * slots, const struct ggml_tensor * past,
+                                          struct ggml_tensor * const * srcs, int n_src, int kw) {
+    if (slots == NULL || past == NULL || srcs == NULL) {
+        return "missing";
+    }
+    for (int i = 0; i < n_src; ++i) {
+        if (srcs[i] == NULL) {
+            return "missing";
+        }
+    }
+#if !(defined(GGML_CONV_STORE_RED) && GGML_CONV_STORE_RED == 5)
+    if (slots->type != GGML_TYPE_F32 || past->type != GGML_TYPE_F32) {
+        return "type";
+    }
+    for (int i = 0; i < n_src; ++i) {
+        if (srcs[i]->type != GGML_TYPE_F32) {
+            return "type";
+        }
+    }
+#endif
+#if !(defined(GGML_CONV_STORE_RED) && GGML_CONV_STORE_RED == 6)
+    if (n_src < 1 || n_src > 4) {
+        return "shape";     // the sources
+    }
+#endif
+    if (n_src < 1) {
+        return "shape";     // nothing to read a token count from (reached only with term 6 dropped)
+    }
+    const int64_t n_cols = past->ne[0];
+    const int64_t S      = past->ne[2];
+#if !(defined(GGML_CONV_STORE_RED) && GGML_CONV_STORE_RED == 7)
+    if (n_cols < 1 || slots->ne[0] != n_cols) {
+        return "shape";     // the columns
+    }
+#endif
+#if !(defined(GGML_CONV_STORE_RED) && GGML_CONV_STORE_RED == 8)
+    int64_t C = 0;
+    for (int i = 0; i < n_src; ++i) {
+        C += srcs[i]->ne[0];
+    }
+    if (C != past->ne[1] || slots->ne[2] != past->ne[1]) {
+        return "shape";     // the channels
+    }
+#endif
+#if !(defined(GGML_CONV_STORE_RED) && GGML_CONV_STORE_RED == 9)
+    if (slots->ne[3] != S || past->ne[3] != 1) {
+        return "shape";     // the sequences
+    }
+#endif
+#if !(defined(GGML_CONV_STORE_RED) && GGML_CONV_STORE_RED == 10)
+    for (int i = 0; i < n_src; ++i) {
+        if (srcs[i]->ne[1] != srcs[0]->ne[1] || srcs[i]->ne[2] != 1 || srcs[i]->ne[3] != 1) {
+            return "shape";     // the tokens
+        }
+    }
+    if (S < 1 || srcs[0]->ne[1] < S || srcs[0]->ne[1] % S != 0) {
+        return "shape";     // the tokens
+    }
+#endif
+    const int64_t T = S >= 1 ? srcs[0]->ne[1]/S : 0;
+#if !(defined(GGML_CONV_STORE_RED) && GGML_CONV_STORE_RED == 11)
+    if (kw < 1 || kw > T || kw > slots->ne[1]) {
+        return "shape";     // the windows
+    }
+#endif
+#if !(defined(GGML_CONV_STORE_RED) && GGML_CONV_STORE_RED == 12)
+    if (past->nb[0] != sizeof(float) || past->nb[1] != (size_t) n_cols*sizeof(float)) {
+        return "layout";
+    }
+#endif
+#if !(defined(GGML_CONV_STORE_RED) && GGML_CONV_STORE_RED == 13)
+    for (int i = 0; i < n_src; ++i) {
+        if (srcs[i]->nb[0] != sizeof(float)) {
+            return "layout";
+        }
+    }
+#endif
+#if !(defined(GGML_CONV_STORE_RED) && GGML_CONV_STORE_RED == 14)
+    if (slots->nb[0] != sizeof(float) || slots->nb[2] != (size_t) slots->ne[0]*sizeof(float)) {
+        return "layout";
+    }
+#endif
+    return NULL;
+}
+
+// 0362: the mode on the canonical text of patch 0274's helper: 0 off (NULL, "0"), 1 one op a layer ("1"), 2 one op a
+// site ("site"). GGML_CONV_STORE_RED 15 (unset read as 1) and 16 (site read as 1) are test-only mutation hooks.
+int ggml_conv_store_mode(const char * env_value) {
+    if (env_value == NULL) {
+#if defined(GGML_CONV_STORE_RED) && GGML_CONV_STORE_RED == 15
+        return 1;       // the red case: unset read as 1
+#else
+        return 0;
+#endif
+    }
+    if (strcmp(env_value, "site") == 0) {
+#if defined(GGML_CONV_STORE_RED) && GGML_CONV_STORE_RED == 16
+        return 1;       // the red case: site read as 1
+#else
+        return 2;
+#endif
+    }
+    return strcmp(env_value, "1") == 0 ? 1 : 0;
+}
+
 struct ggml_tensor * ggml_clamp_inplace(
     struct ggml_context * ctx,
     struct ggml_tensor  * a,
@@ -4316,6 +5382,26 @@ struct ggml_tensor * ggml_soft_max_ext_back_inplace(
         float                 scale,
         float                 max_bias) {
     return ggml_soft_max_ext_back_impl(ctx, a, b, scale, max_bias, true);
+}
+
+// ggml_rope_apply
+
+struct ggml_tensor * ggml_rope_apply(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * pe,
+        bool                  interleaved) {
+    GGML_ASSERT(a->type == GGML_TYPE_F32 && pe->type == GGML_TYPE_F32);
+    GGML_ASSERT(a->ne[0] % 2 == 0);
+    GGML_ASSERT(pe->ne[0] == 2 && pe->ne[1] == 2);
+    GGML_ASSERT(pe->ne[2] == a->ne[0]/2 && pe->ne[3] == a->ne[2]);
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, a->type, a->ne[0], a->ne[2], a->ne[1]*a->ne[3]);
+    ggml_set_op_params_i32(result, 0, interleaved ? 1 : 0);
+    result->op     = GGML_OP_ROPE_APPLY;
+    result->src[0] = a;
+    result->src[1] = pe;
+    return result;
 }
 
 // ggml_rope
@@ -5496,6 +6582,15 @@ struct ggml_tensor * ggml_top_k(
     return result;
 }
 
+struct ggml_tensor * ggml_top_k_ordered(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        int                   k) {
+    struct ggml_tensor * result = ggml_top_k(ctx, a, k);
+    ggml_set_op_params_i32(result, 0, 1);   // 0241: ties at the cut to the higher index, ascending output
+    return result;
+}
+
 // ggml_arange
 
 struct ggml_tensor * ggml_arange(
@@ -5643,11 +6738,6 @@ void ggml_flash_attn_ext_add_sinks(
     ggml_flash_attn_ext_set_sinks(a, sinks);
 }
 
-// deprecated
-bool ggml_flash_attn_ext_has_indexed_bias(const struct ggml_tensor * a) {
-    return ggml_flash_attn_ext_bias_is_indexed(a);
-}
-
 static bool ggml_flash_attn_ext_set_bias_validate(const struct ggml_tensor * a) {
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
 
@@ -5711,9 +6801,61 @@ void ggml_flash_attn_ext_set_bias(
         struct ggml_tensor * bias,
         struct ggml_tensor * bias_idxs) {
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    // the paged K/V kernels read no bias: a paged op (ggml_flash_attn_ext_set_pages) takes none
+    GGML_ASSERT(bias == NULL || ggml_get_op_params_i32(a, GGML_FA_PARAM_PAGE_SIZE) == 0);
     a->src[6] = bias;
     a->src[7] = bias_idxs;
     GGML_ASSERT(ggml_flash_attn_ext_set_bias_validate(a));
+}
+
+// deprecated
+bool ggml_flash_attn_ext_has_indexed_bias(const struct ggml_tensor * a) {
+    return ggml_flash_attn_ext_bias_is_indexed(a);
+}
+
+void ggml_flash_attn_ext_add_positions(
+        struct ggml_tensor * a,
+        struct ggml_tensor * kpos,
+        struct ggml_tensor * qpos,
+        struct ggml_tensor * cflag,
+        struct ggml_tensor * rflag) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT((kpos == NULL) == (qpos == NULL) && (cflag == NULL) == (rflag == NULL));
+    GGML_ASSERT(kpos == NULL || (cflag != NULL && rflag != NULL));
+
+    a->src[GGML_FA_SRC_KPOS]  = kpos;
+    a->src[GGML_FA_SRC_QPOS]  = qpos;
+    a->src[GGML_FA_SRC_CFLAG] = cflag;
+    a->src[GGML_FA_SRC_RFLAG] = rflag;
+}
+
+void ggml_flash_attn_ext_set_window(
+        struct ggml_tensor * a,
+        int32_t              window) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    ggml_set_op_params_i32(a, GGML_FA_PARAM_WINDOW, window);
+}
+
+void ggml_flash_attn_ext_add_query_sinks(
+        struct ggml_tensor * a,
+        struct ggml_tensor * sinks_q) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    a->src[GGML_FA_SRC_SINK_Q] = sinks_q;
+}
+
+void ggml_flash_attn_ext_drop_port_sources(
+        struct ggml_tensor * a,
+        struct ggml_tensor * table,
+        struct ggml_tensor * indices) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(table != NULL && indices != NULL);
+    a->src[GGML_FA_SRC_KPOS]   = NULL;
+    a->src[GGML_FA_SRC_QPOS]   = NULL;
+    a->src[GGML_FA_SRC_CFLAG]  = NULL;
+    a->src[GGML_FA_SRC_RFLAG]  = NULL;
+    a->src[GGML_FA_SRC_SINK_Q] = NULL;
+    ggml_set_op_params_i32(a, GGML_FA_PARAM_WINDOW, 0);
+    ggml_flash_attn_ext_set_bias(a, table, indices);
 }
 
 // deprecated
@@ -5724,6 +6866,86 @@ void ggml_flash_attn_ext_add_indexed_bias(
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
     GGML_ASSERT((bias == NULL) == (bias_idxs == NULL));
     ggml_flash_attn_ext_set_bias(a, bias, bias_idxs);
+}
+
+void ggml_flash_attn_ext_set_pages(
+        struct ggml_tensor * a,
+        struct ggml_tensor * pages,
+        int32_t              table,
+        int32_t              page_size,
+        struct ggml_tensor * ring_k,
+        struct ggml_tensor * ring_v) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(pages->type == GGML_TYPE_I32 && ggml_is_contiguous(pages) && pages->ne[2] == 1 && pages->ne[3] == 1);
+    GGML_ASSERT(table >= 0 && table < pages->ne[1]);
+    GGML_ASSERT(page_size > 0);
+    GGML_ASSERT((ring_k == NULL) == (ring_v == NULL));
+    // the paged K/V kernels read no bias: an op that carries one (ggml_flash_attn_ext_set_bias)
+    // is refused here rather than served without it
+    GGML_ASSERT(!ggml_flash_attn_ext_has_bias(a));
+
+    const struct ggml_tensor * k    = a->src[1];
+    const struct ggml_tensor * v    = a->src[2];
+    const struct ggml_tensor * mask = a->src[3];
+
+    GGML_ASSERT(k->ne[3] == 1 && v->ne[3] == 1);
+    GGML_ASSERT(k->ne[1] % page_size == 0 && v->ne[1] == k->ne[1]);
+    if (mask) {
+        GGML_ASSERT(mask->ne[0] <= pages->ne[0]*page_size);   // a narrow mask: the columns before it are visible
+    }
+    if (ring_k) {
+        GGML_ASSERT(ring_k->type == k->type && ring_k->ne[0] == k->ne[0] && ring_k->ne[2] == k->ne[2]);
+        GGML_ASSERT(ring_v->type == v->type && ring_v->ne[0] == v->ne[0] && ring_v->ne[2] == v->ne[2]);
+        GGML_ASSERT(ring_k->ne[1] % page_size == 0 && ring_v->ne[1] == ring_k->ne[1]);
+    }
+
+    ggml_set_op_params_i32(a, GGML_FA_PARAM_PAGE_SIZE, page_size);
+    ggml_set_op_params_i32(a, GGML_FA_PARAM_PAGES_ROW, table);
+
+    a->src[GGML_FA_SRC_PAGES]  = pages;
+    a->src[GGML_FA_SRC_RING_K] = ring_k;
+    a->src[GGML_FA_SRC_RING_V] = ring_v;
+}
+
+void ggml_flash_attn_ext_set_host(
+        struct ggml_tensor * a,
+        struct ggml_tensor * host_k,
+        struct ggml_tensor * host_v,
+        struct ggml_tensor * plan) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT && a->src[GGML_FA_SRC_PAGES] && a->src[GGML_FA_SRC_RING_K]);
+    GGML_ASSERT(host_k && host_v && plan);
+    GGML_ASSERT(plan->type == GGML_TYPE_I32 && ggml_is_contiguous(plan) && plan->ne[0] >= a->src[GGML_FA_SRC_PAGES]->ne[0]);
+    // a host page is the ring's row layout: all KV heads of a cell contiguous
+    GGML_ASSERT(host_k->type == a->src[1]->type && host_k->ne[1] == (int64_t) ggml_get_op_params_i32(a, GGML_FA_PARAM_PAGE_SIZE) &&
+                host_k->ne[2] >= a->src[GGML_FA_SRC_PAGES]->ne[0] && host_k->nb[0] == ggml_type_size(host_k->type));
+    GGML_ASSERT(host_v->type == a->src[2]->type && host_v->ne[1] == (int64_t) ggml_get_op_params_i32(a, GGML_FA_PARAM_PAGE_SIZE) &&
+                host_v->ne[2] >= a->src[GGML_FA_SRC_PAGES]->ne[0] && host_v->nb[0] == ggml_type_size(host_v->type));
+
+    a->src[GGML_FA_SRC_HOST_K] = host_k;
+    a->src[GGML_FA_SRC_HOST_V] = host_v;
+    a->src[GGML_FA_SRC_PLAN]   = plan;
+}
+
+void ggml_flash_attn_ext_set_page_runs(
+        struct ggml_tensor             * a,
+        const struct ggml_fa_page_runs * runs) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT && a->src[GGML_FA_SRC_PAGES]);
+    memcpy(a->op_params + GGML_FA_PARAM_RUNS, &runs, sizeof(runs));
+}
+
+void ggml_flash_attn_ext_set_sync(
+        struct ggml_tensor * a,
+        struct ggml_tensor * tag,
+        const uint32_t     * ready,
+        uint32_t           * consumed) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(tag->type == GGML_TYPE_I32 && ggml_nelements(tag) == 1);
+    GGML_ASSERT(ready && consumed);
+
+    memcpy(a->op_params + GGML_FA_PARAM_READY,    &ready,    sizeof(ready));
+    memcpy(a->op_params + GGML_FA_PARAM_CONSUMED, &consumed, sizeof(consumed));
+
+    a->src[GGML_FA_SRC_TAG] = tag;
 }
 
 // ggml_flash_attn_back
@@ -6580,6 +7802,7 @@ static struct ggml_tensor * ggml_gated_delta_net_impl(
     struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
 
     ggml_set_op_params_i32(result, 0, (int32_t) K);
+    ggml_set_op_params_i32(result, 1, GGML_GDN_MODE_GATHERED);
 
     result->op     = GGML_OP_GATED_DELTA_NET;
     result->src[0] = q;
@@ -6604,7 +7827,7 @@ static struct ggml_tensor * ggml_gated_delta_net_impl(
         GGML_ASSERT(pend_gb->ne[0] == g->ne[0] && pend_gb->ne[1] == H        && pend_gb->ne[2] == 2*n_pend && pend_gb->ne[3] == n_seqs);
         GGML_ASSERT(ggml_is_contiguous(n_rep) && ggml_nelements(n_rep) == n_seqs);
 
-        ggml_set_op_params_i32(result, 1, (int32_t) n_pend);
+        ggml_set_op_params_i32(result, GGML_GDN_PARAM_N_PEND, (int32_t) n_pend);
         ggml_set_op_params_i32(result, 2, keep ? 1 : 0);
 
         result->src[6] = pend_k;
@@ -6612,6 +7835,151 @@ static struct ggml_tensor * ggml_gated_delta_net_impl(
         result->src[8] = pend_gb;
         result->src[9] = n_rep;
     }
+
+    return result;
+}
+
+struct ggml_tensor * ggml_gated_delta_net_rows(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * g,
+        struct ggml_tensor  * beta,
+        struct ggml_tensor  * states,
+        struct ggml_tensor  * rows,
+        int64_t               K) {
+    GGML_ASSERT(ggml_is_contiguous_rows(q));
+    GGML_ASSERT(ggml_is_contiguous_rows(k));
+    GGML_ASSERT(ggml_is_contiguous_rows(v));
+    GGML_ASSERT(ggml_is_contiguous(g));
+    GGML_ASSERT(ggml_is_contiguous(beta));
+    GGML_ASSERT(ggml_is_contiguous(states));
+    GGML_ASSERT(ggml_is_contiguous(rows));
+
+    GGML_ASSERT(q->type == GGML_TYPE_F32);
+    GGML_ASSERT(k->type == GGML_TYPE_F32);
+    GGML_ASSERT(v->type == GGML_TYPE_F32);
+    GGML_ASSERT(g->type == GGML_TYPE_F32);
+    GGML_ASSERT(beta->type == GGML_TYPE_F32);
+    GGML_ASSERT(states->type == GGML_TYPE_F32);
+    GGML_ASSERT(rows->type == GGML_TYPE_I32);
+
+    const int64_t S_v      = v->ne[0];
+    const int64_t H        = v->ne[1];
+    const int64_t n_tokens = v->ne[2];
+    const int64_t n_seqs   = v->ne[3];
+
+    GGML_ASSERT(g->ne[0] == 1 || g->ne[0] == S_v);
+    GGML_ASSERT(beta->ne[0] == 1);
+
+    // states is a 2D cache view (D, n_rows); each row is one sequence's full state
+    GGML_ASSERT(states->ne[0] == S_v * S_v * H);
+    GGML_ASSERT(rows->ne[0] == n_seqs);
+    GGML_ASSERT(ggml_nelements(rows) == n_seqs);
+
+    GGML_ASSERT(K >= 1);
+    const int64_t state_rows = K * S_v * n_seqs;
+    const int64_t ne[4] = { S_v * H, n_tokens * n_seqs + state_rows, 1, 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+
+    ggml_set_op_params_i32(result, 0, (int32_t) K);
+    ggml_set_op_params_i32(result, 1, GGML_GDN_MODE_ROWS);
+
+    result->op     = GGML_OP_GATED_DELTA_NET;
+    result->src[0] = q;
+    result->src[1] = k;
+    result->src[2] = v;
+    result->src[3] = g;
+    result->src[4] = beta;
+    result->src[5] = states;
+    result->src[6] = rows;
+
+    return result;
+}
+
+// ggml_gated_delta_net_replay
+//
+// Rollback by replay: the recurrent state is kept as a base state plus the
+// small update records of the tokens after it, and a rollback re-applies the
+// records instead of reading a per-token snapshot plane.
+//
+// q, k : [S_v, H_k, n_tokens, n_seqs]
+// v    : [S_v, H, n_tokens, n_seqs]
+// g    : [1, H, n_tokens, n_seqs] scalar gate, already exp'd by the caller
+// beta : [1, H, n_tokens, n_seqs]
+// state: [S_v, S_v, H, n_seqs]              stored base state
+// rec  : F32 [R*(K-1), 2, n_seqs]           update records, two banks per seq
+//        (a pass reads one bank, the caller stores the new records in the other)
+// ctrl : I32 [2, n_seqs] = {n_rec, bank}: records 0..n_rec-1 of `bank` are
+//        first re-applied to `state`
+// R    = H*(2*S_v + 1); one record is [delta S_v*H | k S_v*H | g H].
+//
+// output, packed 1D:
+//   [ attn S_v*H*n_tokens*n_seqs | base S_v*S_v*H*n_seqs |
+//     records (K-1)*H*(2*S_v+1)*n_seqs ]
+// with m = min(n_tokens - 1, K - 1) for n_tokens > 0: base = the state after
+// token n_tokens-1-m (the oldest state a rollback of up to m tokens needs),
+// record j = token n_tokens-m+j for j < m; records m..K-2 are left unwritten.
+// Rolling back r <= m tokens = re-applying m - r records to base next call.
+// n_tokens == 0 replays the stored records only: the base region holds the
+// replayed state, no attention output and no records are written.
+struct ggml_tensor * ggml_gated_delta_net_replay(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * g,
+        struct ggml_tensor  * beta,
+        struct ggml_tensor  * state,
+        struct ggml_tensor  * rec,
+        struct ggml_tensor  * ctrl,
+        int                   K) {
+    GGML_ASSERT(ggml_is_contiguous_rows(q));
+    GGML_ASSERT(ggml_is_contiguous_rows(k));
+    GGML_ASSERT(ggml_is_contiguous_rows(v));
+    GGML_ASSERT(ggml_is_contiguous(g));
+    GGML_ASSERT(ggml_is_contiguous(beta));
+    GGML_ASSERT(ggml_is_contiguous(state));
+    GGML_ASSERT(ggml_is_contiguous(ctrl));
+
+    GGML_ASSERT(q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32);
+    GGML_ASSERT(g->type == GGML_TYPE_F32 && beta->type == GGML_TYPE_F32 && state->type == GGML_TYPE_F32);
+    GGML_ASSERT(rec->type == GGML_TYPE_F32);
+    GGML_ASSERT(ctrl->type == GGML_TYPE_I32);
+
+    const int64_t S_v      = v->ne[0];
+    const int64_t H        = v->ne[1];
+    const int64_t n_tokens = v->ne[2];
+    const int64_t n_seqs   = v->ne[3];
+
+    GGML_ASSERT(K >= 2);
+    GGML_ASSERT(q->ne[0] == S_v && k->ne[0] == S_v && q->ne[1] == k->ne[1] && H % q->ne[1] == 0);
+    GGML_ASSERT(g->ne[0] == 1 && g->ne[1] == H && g->ne[2] == n_tokens && g->ne[3] == n_seqs);
+    GGML_ASSERT(beta->ne[0] == 1 && beta->ne[1] == H && beta->ne[2] == n_tokens && beta->ne[3] == n_seqs);
+    GGML_ASSERT(state->ne[0] == S_v && state->ne[1] == S_v && state->ne[2] == H && state->ne[3] == n_seqs);
+
+    const int64_t R = H * (2 * S_v + 1);
+    GGML_ASSERT(rec->ne[0] == R * (K - 1) && rec->ne[1] == 2 && rec->ne[2] == n_seqs);
+    GGML_ASSERT(rec->nb[0] == sizeof(float) && rec->nb[1] == (size_t) rec->ne[0] * sizeof(float));
+    GGML_ASSERT(ggml_nelements(ctrl) == 2 * n_seqs);
+
+    const int64_t ne[4] = { S_v * H * n_tokens * n_seqs + S_v * S_v * H * n_seqs + (K - 1) * R * n_seqs, 1, 1, 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+
+    ggml_set_op_params_i32(result, 0, (int32_t) K);
+    ggml_set_op_params_i32(result, 1, GGML_GDN_MODE_REPLAY);
+
+    result->op     = GGML_OP_GATED_DELTA_NET_REPLAY;
+    result->src[0] = q;
+    result->src[1] = k;
+    result->src[2] = v;
+    result->src[3] = g;
+    result->src[4] = beta;
+    result->src[5] = state;
+    result->src[6] = rec;
+    result->src[7] = ctrl;
+
 
     return result;
 }
