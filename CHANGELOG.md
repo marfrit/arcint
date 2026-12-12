@@ -18,6 +18,16 @@ plugin patch series, its patch level part of the package version (`+p1` …
 was retired in 0.8.0. Citations "DESIGN §x" in the entries before 0.8.0
 point into `DESIGN.md` at the tag `openvino-history` (`docs/history.md`).
 
+## 1.9.4 — unreleased
+
+**Read first — what changes with no switch set:**
+- **A cut tool call is marked as one on the chat route** (`code`). A turn that the token budget, the loop guard or a
+  cancel ends inside a tool-call block still serves that call, with no switch set (`--tool-call-cut item`, its default).
+  1.9.3 served it as an ordinary call, `finish_reason` the only signal a client had, and the words the model wrote
+  after the call's name were swallowed into the call's `arguments`. The entry now carries `status` `incomplete` with
+  `incomplete_details.reason` `tool_call_unterminated`, the words the Responses route's item uses, and that prose is
+  the message's text, where a turn without a block puts it. A complete call's entry is unchanged.
+
 ## 1.9.3 — 2026-12-11
 
 GPT-OSS 20B (Q5_0) answers 6 % faster and reads its prompt 11 to 27 % faster, a looped Flash-Next applies all of its
