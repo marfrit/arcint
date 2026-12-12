@@ -15561,8 +15561,8 @@ when they decline a launch. No kernel changes.
 The XMX prompt form of flash attention is built for heads of 64 as well, with an f16 cache (GPT-OSS). A build that fails
 keeps the previous form and prints a `DOWNGRADE` line; `GGML_OPENCL_FA_DPAS_64=0` turns it off. `measured-here`, Arc
 Pro B70: `test-backend-ops` FLASH_ATTN_EXT 3,715 of 3,715. GPT-OSS 20B Q5_0, the whole series against 1.9.2, served:
-the prompt 2,142 against 1,933 t/s at 4k and 1,623 against 1,283 at 16k. It is the only patch that changes GPT-OSS's
-prompt logits (with the switch off they are 1.9.2's): against the decode path's logits KL 0.0264 and the same top token
+the prompt 2,142 against 1,933 t/s at 4k and 1,623 against 1,283 at 16k. In 1.9.3 (one f16 half) it is the only patch
+that changes GPT-OSS's prompt logits (with the switch off they are 1.9.2's): against the decode path's logits KL 0.0264 and the same top token
 94.1 % with it, 0.0228 and 94.5 % without.
 
 Since 1.9.4 the head-64 form takes Q and P as two f16 halves an operand (`-DFA_X2`), so Q is not rounded to 11 bits

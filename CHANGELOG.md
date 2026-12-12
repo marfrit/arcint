@@ -29,9 +29,21 @@ point into `DESIGN.md` at the tag `openvino-history` (`docs/history.md`).
   the message's text, where a turn without a block puts it. A complete call's entry is unchanged.
 - **GPT-OSS's prompt attention takes Q and P as two f16 halves** (`measured-here`). 1.9.3's head-64 XMX form rounded
   them to one f16 half; the two halves keep the product's precision for 1 % of the prompt speed. Against the decode
-  path's logits on the Arc Pro B70 (8 contexts of 2,048 tokens): KL 0.0249 against 1.9.3's 0.0264 and 0.0228 with the
-  form off; the prompt 2,328 against 2,353 t/s. `GGML_OPENCL_FA_DPAS_64=f16` (or `1`) restores 1.9.3's form, `0` the
+  path's logits on the Arc Pro B70 (8 contexts of 2,048 tokens): KL 0.0249, 1.9.3's form 0.0264 and 0.0228 with the
+  form off, no worse than 1.9.3's form within the per-context spread; the prompt 2,328 against 2,353 t/s, one run each.
+  `GGML_OPENCL_FA_DPAS_64=f16` (or `1`) restores 1.9.3's form, `0` the
   previous kernel.
+
+**Fixed:**
+- **A Harmony tool call's stream span brackets the whole call block** (`code`). In token mode on the Responses route
+  (GPT-OSS), the recipient prefix ` to=functions.` arrives split across token pieces; 1.9.3 read it one piece at a time,
+  opened the `tool_call` span late or not at all, and, because the block's closer is the end-of-generation token the
+  backend stops on, closed a complete call as `truncated`. The span now opens at the piece the prefix begins in and ends
+  on the closer; a block the generation limit cuts still ends `truncated`.
+- **The renderer material names Harmony's block frame** (`code`). For a Harmony template the material carries
+  `special_tokens.frame` (the open, channel, message, constrain and end ids and the recipient prefix) and names
+  `parser.tool_calls` `harmony/1`, so a client renderer splits a turn by the same ids the engine streams. Other
+  dialects' material is unchanged byte for byte.
 
 ## 1.9.3 — 2026-12-11
 
