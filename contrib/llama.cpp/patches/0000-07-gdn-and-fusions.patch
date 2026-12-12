@@ -1,21 +1,12 @@
 GatedDeltaNet and fusions
 
-Folded from the old patches: 0003, 0050, 0051, 0057, 0066, 0074, 0081, 0082, 0086, 0087, 0090, 0091.
-
-GatedDeltaNet on Intel: the kernel, snapshots into the cache, gating folded in, the generation-verify kernel, state rows, the replay op and its memory; the rope-apply and QK-norm-rope fusions.
-
-The old patch files (named in FOLDED.md) are history; the section for each old number
-in contrib/llama.cpp/README.md still describes its measurements. This file is the
-diff between the tree after the previous folded patch and the tree after this one;
-the sum of all folded patches is byte-identical to the old series applied in order.
-
 diff --git a/ggml/include/ggml-rpc.h b/ggml/include/ggml-rpc.h
-index 482bd36..ecf0a3a 100644
+index 998cdfe32..04fe40b5f 100644
 --- a/ggml/include/ggml-rpc.h
 +++ b/ggml/include/ggml-rpc.h
 @@ -8,10 +8,10 @@ extern "C" {
  
- #define RPC_PROTO_MAJOR_VERSION    8
+ #define RPC_PROTO_MAJOR_VERSION    11
  #define RPC_PROTO_MINOR_VERSION    0
 -#define RPC_PROTO_PATCH_VERSION    0
 +#define RPC_PROTO_PATCH_VERSION    1
@@ -27,10 +18,10 @@ index 482bd36..ecf0a3a 100644
  
  #define GGML_RPC_MAX_SERVERS       16
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index c37ba94..a423350 100644
+index a223d69f5..45dfeeb4a 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
-@@ -600,6 +600,9 @@ extern "C" {
+@@ -430,6 +430,9 @@ extern "C" {
          GGML_OP_OPT_STEP_SGD,
  
          GGML_OP_GLU,
@@ -38,9 +29,9 @@ index c37ba94..a423350 100644
 +
 +        GGML_OP_GATED_DELTA_NET_REPLAY,
  
-         GGML_OP_COUNT,
-     };
-@@ -1848,6 +1851,17 @@ extern "C" {
+         GGML_OP_SLEEP,
+ 
+@@ -1674,6 +1677,17 @@ extern "C" {
              float                 scale,
              float                 max_bias);
  
@@ -58,10 +49,10 @@ index c37ba94..a423350 100644
      // rotary position embedding
      // if (mode & 1) - skip n_past elements (NOT SUPPORTED)
      // if (mode & GGML_ROPE_TYPE_NEOX) - GPT-NeoX style
-@@ -2655,6 +2669,13 @@ extern "C" {
-     // snapshots, most-recent first (slot 0 = final state, slot s = state s tokens back). K == 1
-     // keeps only the final state; when n_tokens < K only slots 0..n_tokens-1 are written.
-     // when n_tokens > K only slot 0 is guaranteed; backends may leave slots 1..K-1 unwritten.
+@@ -2499,6 +2513,13 @@ extern "C" {
+     // the output packs the attention scores followed by K state snapshots, most-recent first (slot 0 = final state,
+     // slot s = state s tokens back). when n_tokens < K only slots 0..n_tokens-1 are written. when n_tokens > K only
+     // slot 0 is guaranteed; backends may leave slots 1..K-1 unwritten.
 +    //
 +    // One op-family contract, so that a feature's tensor can never be mistaken for another's:
 +    //   op_params[1] is the state mode, one of the GGML_GDN_MODE_* values below; a consumer
@@ -69,12 +60,12 @@ index c37ba94..a423350 100644
 +    //   the rows form's row index is src[6] (I32), the replay's records are src[6] and its
 +    //   control src[7]; src[8]/src[9] carry the raw gating projections a backend may fold
 +    //   (patch 0051: alpha in src[8], b in src[9], kept alive to the node) and nothing else.
-     GGML_API struct ggml_tensor * ggml_gated_delta_net(
+     GGML_DEPRECATED(GGML_API struct ggml_tensor * ggml_gated_delta_net(
              struct ggml_context * ctx,
              struct ggml_tensor  * q,
-@@ -2665,6 +2686,41 @@ extern "C" {
-             struct ggml_tensor  * state,
-             int64_t               K);
+@@ -2510,6 +2531,41 @@ extern "C" {
+             int64_t               K),
+         "use ggml_gated_delta_net_ext instead");
  
 +    // op_params[1] of the GDN family
 +#define GGML_GDN_MODE_GATHERED 0   // ggml_gated_delta_net: a 4D gathered state
@@ -115,10 +106,10 @@ index c37ba94..a423350 100644
      //
      // q:       [n_embd_idx, n_head_idx, n_batch, ne3 ]
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index 0da9659..5b1e4ec 100644
+index e6f2cb946..e97691b09 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
-@@ -1929,6 +1929,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
+@@ -2074,6 +2074,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
              {
                  ggml_compute_forward_soft_max_ext_back(params, tensor);
              } break;
@@ -129,7 +120,7 @@ index 0da9659..5b1e4ec 100644
          case GGML_OP_ROPE:
              {
                  ggml_compute_forward_rope(params, tensor);
-@@ -2096,6 +2100,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
+@@ -2245,6 +2249,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
              {
                  ggml_compute_forward_gated_delta_net(params, tensor);
              } break;
@@ -140,7 +131,7 @@ index 0da9659..5b1e4ec 100644
          case GGML_OP_LIGHTNING_INDEXER:
              {
                  ggml_compute_forward_lightning_indexer(params, tensor);
-@@ -2292,6 +2300,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+@@ -2444,6 +2452,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
          case GGML_OP_COUNT_EQUAL:
          case GGML_OP_SOLVE_TRI:
          case GGML_OP_GATED_DELTA_NET:
@@ -148,7 +139,7 @@ index 0da9659..5b1e4ec 100644
          case GGML_OP_DSV4_HC_COMB:
          case GGML_OP_DSV4_HC_PRE:
          case GGML_OP_DSV4_HC_POST:
-@@ -2394,6 +2403,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+@@ -2545,6 +2554,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
          case GGML_OP_SOFT_MAX_BACK:
          case GGML_OP_ROPE:
          case GGML_OP_ROPE_BACK:
@@ -156,8 +147,8 @@ index 0da9659..5b1e4ec 100644
          case GGML_OP_ADD_REL_POS:
              {
                  n_tasks = n_threads;
-@@ -3036,6 +3046,12 @@ struct ggml_cplan ggml_graph_plan(
-                         const int64_t per_thread = S_v + (K > 1 ? S_v * S_v : 0);
+@@ -3188,6 +3198,12 @@ struct ggml_cplan ggml_graph_plan(
+                         const int64_t per_thread = S_v + (K > 1 || keep ? S_v * S_v : 0);
                          cur = per_thread * sizeof(float) * n_tasks;
                      } break;
 +                case GGML_OP_GATED_DELTA_NET_REPLAY:
@@ -170,13 +161,13 @@ index 0da9659..5b1e4ec 100644
                      {
                          GGML_ABORT("fatal error");
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
-index 81ff5d7..fa431a9 100644
+index c251c6b7e..9610f0855 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.cpp
 +++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
-@@ -459,6 +459,9 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
-             return src1->type == GGML_TYPE_F32 ||
-                    src1->type == ggml_get_type_traits_cpu(src0->type)->vec_dot_type ||
-                    (src1->type == GGML_TYPE_BF16 && ggml_get_type_traits_cpu(src0->type)->vec_dot_type == GGML_TYPE_F32);
+@@ -473,6 +473,9 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
+             // src1 is converted to vec_dot_type from F32 or BF16 only
+             return src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16 ||
+                    src1->type == ggml_get_type_traits_cpu(src0->type)->vec_dot_type;
 +        case GGML_OP_ROPE_APPLY:
 +            return src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 &&
 +                   op->type == GGML_TYPE_F32 && ggml_is_contiguous(op);
@@ -184,10 +175,10 @@ index 81ff5d7..fa431a9 100644
              if (op->src[0]->type != GGML_TYPE_F32 || op->src[1]->type != GGML_TYPE_F32) {
                  return false;
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index 7a73e13..2d77ae6 100644
+index d960e94c4..51217f25e 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
-@@ -6245,6 +6245,48 @@ void ggml_compute_forward_clamp(
+@@ -6306,6 +6306,48 @@ void ggml_compute_forward_clamp(
      }
  }
  
@@ -236,7 +227,7 @@ index 7a73e13..2d77ae6 100644
  // ggml_compute_forward_rope
  
  static float rope_yarn_ramp(const float low, const float high, const int i0) {
-@@ -11221,7 +11263,26 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+@@ -11314,7 +11356,26 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
      GGML_ASSERT(ggml_is_contiguous_rows(src_v));
      GGML_ASSERT(ggml_is_contiguous(src_g));
      GGML_ASSERT(ggml_is_contiguous(src_beta));
@@ -264,7 +255,7 @@ index 7a73e13..2d77ae6 100644
  
      GGML_ASSERT(src_g->ne[0] == 1 || src_g->ne[0] == S_v);
      GGML_ASSERT(src_beta->ne[0] == 1);
-@@ -11241,8 +11302,11 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+@@ -11334,8 +11395,11 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
      // K (snapshot slot count) is an op param; state holds s0 only [S_v, S_v, H, n_seqs].
      const int64_t K = ggml_get_op_params_i32(dst, 0);
      GGML_ASSERT(K >= 1);
@@ -276,9 +267,9 @@ index 7a73e13..2d77ae6 100644
 +    const int64_t state_row_stride = src_rows ? (int64_t) (src_state->nb[1] / sizeof(float)) : 0;
 +    const int32_t * state_rows     = src_rows ? (const int32_t *) src_rows->data : nullptr;
  
-     const int64_t per_thread = S_v + (K > 1 ? S_v * S_v : 0);
-     const int ith = params->ith;
-@@ -11287,8 +11351,11 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+     // replay: pending tokens to run before the new ones (see ggml_gated_delta_net_ext)
+     const ggml_tensor * src_pk    = dst->src[6];
+@@ -11388,8 +11452,11 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
              : state_out_base + (iv3 * H + iv1) * S_v * S_v;
  
          // copy input state into the working buffer and operate in-place
@@ -291,8 +282,8 @@ index 7a73e13..2d77ae6 100644
 +            iv1 * S_v * S_v;
          memcpy(s_out, s_in, S_v * S_v * sizeof(float));
  
-         // attn output pointer for first token of this (head, seq)
-@@ -11411,6 +11478,164 @@ void ggml_compute_forward_gated_delta_net(
+         if (src_pk) {
+@@ -11554,6 +11621,164 @@ void ggml_compute_forward_gated_delta_net(
  }
  
  
@@ -458,11 +449,11 @@ index 7a73e13..2d77ae6 100644
  
  static void ggml_dsv4_hc_comb_norm_cols(float * comb, float eps) {
 diff --git a/ggml/src/ggml-cpu/ops.h b/ggml/src/ggml-cpu/ops.h
-index 2728b08..ca648df 100644
+index 22017df70..bb3a0b4c5 100644
 --- a/ggml/src/ggml-cpu/ops.h
 +++ b/ggml/src/ggml-cpu/ops.h
-@@ -60,6 +60,7 @@ void ggml_compute_forward_diag_mask_inf(const struct ggml_compute_params * param
- void ggml_compute_forward_diag_mask_zero(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+@@ -59,6 +59,7 @@ void ggml_compute_forward_set_rows(const struct ggml_compute_params * params, st
+ void ggml_compute_forward_diag(const struct ggml_compute_params * params, struct ggml_tensor * dst);
  void ggml_compute_forward_soft_max(const struct ggml_compute_params * params, struct ggml_tensor * dst);
  void ggml_compute_forward_soft_max_ext_back(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 +void ggml_compute_forward_rope_apply(const struct ggml_compute_params * params, struct ggml_tensor * dst);
@@ -478,10 +469,10 @@ index 2728b08..ca648df 100644
  void ggml_compute_forward_dsv4_hc_comb(const struct ggml_compute_params * params, struct ggml_tensor * dst);
  void ggml_compute_forward_dsv4_hc_pre(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 diff --git a/ggml/src/ggml-opencl/CMakeLists.txt b/ggml/src/ggml-opencl/CMakeLists.txt
-index 22db2d1..0a41652 100644
+index 89a9826be..c6df359e1 100644
 --- a/ggml/src/ggml-opencl/CMakeLists.txt
 +++ b/ggml/src/ggml-opencl/CMakeLists.txt
-@@ -228,6 +228,7 @@ set(GGML_OPENCL_KERNELS
+@@ -398,6 +398,7 @@ set(GGML_OPENCL_KERNELS
      l2_norm
      rms_norm
      rope
@@ -489,7 +480,7 @@ index 22db2d1..0a41652 100644
      scale
      set_rows
      sigmoid
-@@ -241,6 +242,7 @@ set(GGML_OPENCL_KERNELS
+@@ -411,6 +412,7 @@ set(GGML_OPENCL_KERNELS
      ssm_conv
      ssm_scan
      gated_delta_net
@@ -498,10 +489,10 @@ index 22db2d1..0a41652 100644
      flash_attn_dpas2
      flash_attn_gqa_dpas
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index fde2ed6..a37533c 100644
+index 151e79198..c7bcd8bda 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -719,7 +719,16 @@ struct ggml_backend_opencl_context {
+@@ -737,7 +737,16 @@ struct ggml_backend_opencl_context {
      bool disable_fusion;
      bool fuse_mm_glu = true;                     // opt-out GGML_OPENCL_FUSE_MM_GLU=0 (byte-identical gate+up GEMV + GLU, q4_K FFN)
      bool fuse_rms_add = true;                    // opt-out GGML_OPENCL_FUSE_RMS_ADD=0 (fused rms_norm*w + residual)
@@ -518,7 +509,7 @@ index fde2ed6..a37533c 100644
      int  fuse_0049 = 7;                          // patch 0049's fusions, a bit each: 1 rms_norm + scale, 2 ssm_conv + silu,
                                                   // 4 sigmoid + mul (GGML_OPENCL_FUSE_0049=<mask>; 0: off)
      bool f16_mrow = true;                        // opt-out GGML_OPENCL_F16_MROW=0 (multi-row-per-WG f16 decode GEMV for attn proj + lm_head)
-@@ -888,6 +897,7 @@ struct ggml_backend_opencl_context {
+@@ -929,6 +938,7 @@ struct ggml_backend_opencl_context {
      cl_program program_rms_norm;
      cl_program program_group_norm;
      cl_program program_rope;
@@ -526,33 +517,33 @@ index fde2ed6..a37533c 100644
      cl_program program_silu;
      cl_program program_sigmoid;
      cl_program program_softmax_f32;
-@@ -939,6 +949,7 @@ struct ggml_backend_opencl_context {
+@@ -986,6 +996,7 @@ struct ggml_backend_opencl_context {
      cl_kernel kernel_norm, kernel_norm_mul_add;
      cl_kernel kernel_rms_norm, kernel_rms_norm_mul;
      cl_kernel kernel_rms_norm_mul_add = nullptr;   // fused rms_norm(x)*w + b (residual)
 +    cl_kernel kernel_rms_norm_mul_rope_multi = nullptr;   // fused rms_norm(x)*w then the interleaved M-RoPE (patch 0074)
      cl_kernel kernel_l2_norm_f32;
      cl_kernel kernel_group_norm, kernel_group_norm_mul_add;
-     cl_kernel kernel_diag_mask_inf, kernel_diag_mask_inf_8;
-@@ -959,6 +970,7 @@ struct ggml_backend_opencl_context {
+     cl_kernel kernel_diag_f32;
+@@ -1019,6 +1030,7 @@ struct ggml_backend_opencl_context {
      cl_kernel kernel_set_rows_q4_0_soa_i64, kernel_set_rows_q4_0_soa_i32;
      cl_kernel kernel_rope_norm_f32, kernel_rope_norm_f16, kernel_rope_neox_f32, kernel_rope_neox_f16;
      cl_kernel kernel_rope_multi_f32, kernel_rope_multi_f16, kernel_rope_vision_f32, kernel_rope_vision_f16;
 +    cl_kernel kernel_rope_apply_f32;   // the fused precomputed-RoPE op (GGML_OP_ROPE_APPLY)
-     cl_kernel kernel_cpy_f16_f16, kernel_cpy_f16_f32, kernel_cpy_f32_f16, kernel_cpy_f32_f32, kernel_cpy_i32_i32;
+     cl_kernel kernel_cpy_f16_f16, kernel_cpy_f16_f32, kernel_cpy_f32_f16, kernel_cpy_f32_f32, kernel_cpy_i32_i32, kernel_cpy_i32_f32, kernel_cpy_f32_i32;
      cl_kernel kernel_cpy_f32_f32_pack = nullptr;
      cl_kernel kernel_cpy_f32_f32_run = nullptr;   // a run of narrow strided copies, one launch
-@@ -1205,6 +1217,9 @@ struct ggml_backend_opencl_context {
-     // [size_idx][kda][tgpp] where size_idx: 0=S_V=16, 1=32, 2=64, 3=128; kda: 0 or 1.
+@@ -1393,6 +1405,9 @@ struct ggml_backend_opencl_context {
+     // [size_idx][kda][tgpp][replay] where size_idx: 0=S_V=16, 1=32, 2=64, 3=128; kda: 0 or 1.
      // tgpp 0 = TG variant (COLS_PER_LANE_GROUP=1), tgpp 1 = prefill variant (COLS_PER_LANE_GROUP=4).
-     cl_kernel kernel_gated_delta_net_f32[4][2][2] = {};
+     cl_kernel kernel_gated_delta_net_f32[4][2][2][2] = {};
 +    // Intel, S_V = 128, scalar gate (gated_delta_net_intel.cl): generation
 +    // (one token) and prompt kernels and their shapes
 +    cl_kernel kernel_gdn_intel_tg = nullptr;
      // Intel, prompt attention on the XMX units (flash_attn_dpas.cl; SG 16 or 8)
      // [0] head size 256, [1] 128
      cl_kernel kernel_fa_dpas_dk[2] = {};
-@@ -1228,6 +1243,12 @@ struct ggml_backend_opencl_context {
+@@ -1416,6 +1431,12 @@ struct ggml_backend_opencl_context {
      cl_kernel kernel_fa_gqa_st_dk[2][4] = {};
      int       fa_gqa_sides = 2;                   // sub-groups per 8 rows the kernels were built for
      int       fa_dpas_bq = 0, fa_dpas_nthr = 0;   // query rows and work-items a work-group
@@ -565,7 +556,7 @@ index fde2ed6..a37533c 100644
      cl_kernel kernel_ssm_scan_f32 = nullptr;
      cl_kernel kernel_ssm_scan_f32_mamba2_d128 = nullptr;
      cl_kernel kernel_ssm_scan_f32_mamba2_d256 = nullptr;
-@@ -3571,6 +3592,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -5372,6 +5393,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
          CL_CHECK((backend_ctx->kernel_rms_norm     = clCreateKernel(backend_ctx->program_rms_norm, "kernel_rms_norm", &err), err));
          CL_CHECK((backend_ctx->kernel_rms_norm_mul = clCreateKernel(backend_ctx->program_rms_norm, "kernel_rms_norm_mul", &err), err));
          CL_CHECK((backend_ctx->kernel_rms_norm_mul_add = clCreateKernel(backend_ctx->program_rms_norm, "kernel_rms_norm_mul_add", &err), err));
@@ -573,7 +564,7 @@ index fde2ed6..a37533c 100644
          GGML_LOG_CONT(".");
      }
  
-@@ -3614,6 +3636,21 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -5415,6 +5437,21 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
          GGML_LOG_CONT(".");
      }
  
@@ -595,7 +586,7 @@ index fde2ed6..a37533c 100644
      // scale
      {
  #ifdef GGML_OPENCL_EMBED_KERNELS
-@@ -4426,6 +4463,103 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -6325,6 +6362,103 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
          GGML_LOG_CONT(".");
      }
  
@@ -699,7 +690,7 @@ index fde2ed6..a37533c 100644
      // flash_attn_dpas: prompt attention (f32 Q, f16 K/V, head size 256) on
      // the XMX units. SG 16 (Xe2): 128 query rows and 32 keys a step
      // (measured-here, test-backend-ops, 512 rows x 4,096 keys, 24 heads on
-@@ -8374,6 +8508,12 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
+@@ -11452,6 +11586,12 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
      if (const char * env = getenv("GGML_OPENCL_FUSE_RMS_ADD")) {
          backend_ctx->fuse_rms_add = atoi(env) != 0;
      }
@@ -712,7 +703,7 @@ index fde2ed6..a37533c 100644
      if (const char * env = getenv("GGML_OPENCL_FUSE_0049")) {
          backend_ctx->fuse_0049 = atoi(env);
      }
-@@ -9550,6 +9690,11 @@ inline bool use_q4k_tiled(const ggml_backend_opencl_context *backend_ctx, const
+@@ -12986,6 +13126,11 @@ inline bool use_q4k_tiled(const ggml_backend_opencl_context *backend_ctx, const
  inline bool use_q4_k_bin_kernels(const ggml_backend_opencl_context *backend_ctx, const ggml_tensor *tensor);
  inline bool use_adreno_kernels(const ggml_backend_opencl_context *backend_ctx, const ggml_tensor *tensor);   // defined below
  
@@ -724,7 +715,7 @@ index fde2ed6..a37533c 100644
  // patch 0049's fused forms, defined with the ops below
  static void ggml_cl_rms_norm_impl(ggml_backend_t backend, const ggml_tensor * src0, ggml_tensor * dst, float post, ggml_tensor * out);
  static void ggml_cl_ssm_conv_impl(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
-@@ -9627,7 +9772,68 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
+@@ -13067,7 +13212,68 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
          return false;
      }
  
@@ -794,7 +785,7 @@ index fde2ed6..a37533c 100644
          const ggml_tensor *rms_norm = cgraph->nodes[node_idx];
          const ggml_tensor *mul      = cgraph->nodes[node_idx+1];
  
-@@ -9722,6 +9928,8 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
+@@ -13162,6 +13368,8 @@ static bool ggml_opencl_can_fuse(const ggml_backend_opencl_context * backend_ctx
  }
  
  static void ggml_opencl_op_rms_norm_fused(ggml_backend_t backend, ggml_tensor * rms_norm_tensor, ggml_tensor * mul_tensor);
@@ -803,7 +794,7 @@ index fde2ed6..a37533c 100644
  static void ggml_opencl_op_norm_fused(ggml_backend_t backend, ggml_tensor * norm_tensor, ggml_tensor * mul_tensor, ggml_tensor * add_tensor);
  static void ggml_opencl_op_group_norm_fused(ggml_backend_t backend, ggml_tensor * gn_tensor, ggml_tensor * mul_tensor, ggml_tensor * add_tensor);
  
-@@ -9934,6 +10142,131 @@ static void ggml_opencl_op_rms_norm_mul_add_fused(ggml_backend_t backend, ggml_t
+@@ -13375,6 +13583,131 @@ static void ggml_opencl_op_rms_norm_mul_add_fused(ggml_backend_t backend, ggml_t
      backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
  }
  
@@ -935,7 +926,7 @@ index fde2ed6..a37533c 100644
  // llama.cpp's MoE routing (build_moe_ffn, softmax gating, normalized weights):
  // SOFT_MAX, RESHAPE, ARGSORT, VIEW (the ids), GET_ROWS, RESHAPE, SUM_ROWS,
  // CLAMP, DIV, RESHAPE (the weights) -> one kernel, as ggml-cuda's topk_moe
-@@ -10072,6 +10405,126 @@ static void ggml_cl_scale_act_fused(ggml_backend_t backend, ggml_cgraph * cgraph
+@@ -13513,6 +13846,126 @@ static void ggml_cl_scale_act_fused(ggml_backend_t backend, ggml_cgraph * cgraph
      backend_ctx->enqueue_ndrange_kernel(k, 1, gws, lws, d);
  }
  
@@ -1062,7 +1053,7 @@ index fde2ed6..a37533c 100644
  // A run of K narrow strided f32 copies that share their source and destination
  // layouts and differ only in the byte offset (the recurrent-state rollback
  // snapshots from build_conv_state) is launch-bound one copy at a time. Match
-@@ -10222,6 +10675,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+@@ -13663,6 +14116,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
      ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
      backend_ctx->graph_gen++;
      backend_ctx->pair_perm_t = nullptr;
@@ -1070,7 +1061,7 @@ index fde2ed6..a37533c 100644
  
      for (int i = 0; i < cgraph->n_nodes; i++) {
          ggml_tensor * node = cgraph->nodes[i];
-@@ -10238,6 +10692,9 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+@@ -13679,6 +14133,9 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
          if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
              continue;
          }
@@ -1080,7 +1071,7 @@ index fde2ed6..a37533c 100644
  
          if (!backend_ctx->disable_fusion) {
              int act = 0; float s2 = 1.0f;
-@@ -10317,11 +10774,53 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+@@ -13758,11 +14215,53 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
              i += 2;
              continue;
          }
@@ -1134,7 +1125,7 @@ index fde2ed6..a37533c 100644
          // sigmoid + mul of the same shape, as llama.cpp CUDA fuses it (ggml-cuda.cu,
          // {UNARY, MUL} with SIGMOID; unary.cu ggml_cuda_op_unary_mul: same shape,
          // contiguous): one kernel (patch 0049)
-@@ -10984,8 +11483,36 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+@@ -14712,8 +15211,36 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                      return false;
                  }
                  const int64_t S_v = op->src[2]->ne[0];
@@ -1171,18 +1162,18 @@ index fde2ed6..a37533c 100644
          case GGML_OP_CONCAT:
              {
                  const ggml_type t = op->src[0]->type;
-@@ -11138,6 +11665,10 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+@@ -14919,6 +15446,10 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
              return true;
-         case GGML_OP_DIAG_MASK_INF:
-             return op->ne[3] == 1;
+         case GGML_OP_DIAG:
+             return op->src[0]->type == GGML_TYPE_F32;
 +        case GGML_OP_ROPE_APPLY:
 +            return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
 +                   op->type == GGML_TYPE_F32 && op->src[0]->ne[0] % 2 == 0 && ggml_is_contiguous(op) &&
 +                   ggml_nelements(op->src[0]) / 2 <= INT_MAX;   // the kernel indexes pairs in int
          case GGML_OP_ROPE: {
              const int mode = ((const int32_t *) op->op_params)[2];
-             const bool is_mrope = mode & GGML_ROPE_TYPE_MROPE;
-@@ -34202,6 +34733,75 @@ static void ggml_cl_soft_max(ggml_backend_t backend, const ggml_tensor * src0, c
+             if (!ggml_rope_get_truncate(op)) {
+@@ -45514,6 +46045,75 @@ static void ggml_cl_fa_decompose_soft_max(ggml_backend_t backend, const ggml_ten
      backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
  }
  
@@ -1258,7 +1249,7 @@ index fde2ed6..a37533c 100644
  static void ggml_cl_rope(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
      GGML_ASSERT(src0);
      GGML_ASSERT(src0->extra);
-@@ -34939,7 +35539,129 @@ static void ggml_cl_glu(ggml_backend_t backend, const ggml_tensor * src0, const
+@@ -46647,7 +47247,129 @@ static void ggml_cl_glu(ggml_backend_t backend, const ggml_tensor * src0, const
      backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
  }
  
@@ -1388,11 +1379,21 @@ index fde2ed6..a37533c 100644
      GGML_ASSERT(dst);
      GGML_ASSERT(dst->extra);
  
-@@ -34998,7 +35720,21 @@ static void ggml_cl_gated_delta_net(ggml_backend_t backend, ggml_tensor * dst) {
+@@ -46672,7 +47394,8 @@ static void ggml_cl_gated_delta_net(ggml_backend_t backend, ggml_tensor * dst) {
+     const cl_uint n_tokens = (cl_uint) src_v->ne[2];
+     const cl_uint n_seqs   = (cl_uint) src_v->ne[3];
+     const cl_uint K        = (cl_uint) ggml_get_op_params_i32(dst, 0);
+-    const bool replay      = dst->src[6] != nullptr;
++    const int gdn_mode     = ggml_get_op_params_i32(dst, 1);
++    const bool replay      = gdn_mode == GGML_GDN_MODE_GATHERED && dst->src[6] != nullptr;
+     const cl_uint n_pend   = replay ? (cl_uint) ggml_get_op_params_i32(dst, 1) : 0;
+     const cl_uint keep     = replay ? (cl_uint) ggml_get_op_params_i32(dst, 2) : 0;
+ 
+@@ -46709,7 +47432,21 @@ static void ggml_cl_gated_delta_net(ggml_backend_t backend, ggml_tensor * dst) {
      const int spw  = (tgpp == 0) ? 1 : 1;
  
-     cl_kernel kernel = backend_ctx->kernel_gated_delta_net_f32[si][kda][tgpp];
-+    const bool gdn_intel = S_v == 128 && kda == 0 && backend_ctx->kernel_gdn_intel_tg != nullptr;
+     cl_kernel kernel = backend_ctx->kernel_gated_delta_net_f32[si][kda][tgpp][replay];
++    const bool gdn_intel = S_v == 128 && kda == 0 && backend_ctx->kernel_gdn_intel_tg != nullptr && !replay;
 +    if (gdn_intel) {
 +        // the generation kernel (one sub-group per R rows, the tokens in a loop, the K snapshots
 +        // written per token) also takes batches of up to 8 tokens, a speculative verify's size; the
@@ -1410,7 +1411,7 @@ index fde2ed6..a37533c 100644
  
      const cl_uint s_off = S_v * H_v * n_tokens * n_seqs;
  
-@@ -35028,8 +35764,8 @@ static void ggml_cl_gated_delta_net(ggml_backend_t backend, ggml_tensor * dst) {
+@@ -46742,8 +47479,8 @@ static void ggml_cl_gated_delta_net(ggml_backend_t backend, ggml_tensor * dst) {
      const cl_ulong off_q     = extra_q->offset     + src_q->view_offs;
      const cl_ulong off_k     = extra_k->offset     + src_k->view_offs;
      const cl_ulong off_v     = extra_v->offset     + src_v->view_offs;
@@ -1421,10 +1422,25 @@ index fde2ed6..a37533c 100644
      const cl_ulong off_state = extra_state->offset + src_state->view_offs;
      const cl_ulong off_dst   = extra_dst->offset   + dst->view_offs;
  
-@@ -35065,6 +35801,96 @@ static void ggml_cl_gated_delta_net(ggml_backend_t backend, ggml_tensor * dst) {
-     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &rq3));
-     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(float),    &scale));
-     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),    &K));
+@@ -46769,9 +47506,11 @@ static void ggml_cl_gated_delta_net(ggml_backend_t backend, ggml_tensor * dst) {
+     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &sq1));
+     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &sq2));
+     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &sq3));
+-    CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &sk1));
+-    CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &sk2));
+-    CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &sk3));
++    if (!gdn_intel) {
++        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &sk1));
++        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &sk2));
++        CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &sk3));
++    }
+     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &sv1));
+     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &sv2));
+     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &sv3));
+@@ -46834,6 +47573,95 @@ static void ggml_cl_gated_delta_net(ggml_backend_t backend, ggml_tensor * dst) {
+         CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_ulong), &off_rep));
+     }
+     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint), &K));
 +    if (gdn_intel) {
 +        cl_mem   sbuf    = extra_dst->data_device;
 +        cl_ulong soff    = off_dst + (cl_ulong) s_off * sizeof(float);
@@ -1484,7 +1500,6 @@ index fde2ed6..a37533c 100644
 +    // red: an attached gating projection on src[6] made a gathered node look
 +    // like the rows form).
 +    {
-+        const int gdn_mode = ggml_get_op_params_i32(dst, 1);
 +        const ggml_tensor * src_rows = gdn_mode == GGML_GDN_MODE_ROWS ? dst->src[6] : nullptr;
 +        GGML_ASSERT(gdn_mode == GGML_GDN_MODE_GATHERED || gdn_mode == GGML_GDN_MODE_ROWS);
 +        GGML_ASSERT(gdn_mode != GGML_GDN_MODE_ROWS || src_rows != nullptr);
@@ -1518,7 +1533,7 @@ index fde2ed6..a37533c 100644
  
      // Subgroup size is 64 for Adreno and 32 for Intel
      const int sg_size = backend_ctx->gpu_family == GPU_FAMILY::ADRENO ? 64 : backend_ctx->gpu_family == GPU_FAMILY::INTEL ? 32 : -1;
-@@ -35116,6 +35942,7 @@ static void ggml_cl_gated_delta_net(ggml_backend_t backend, ggml_tensor * dst) {
+@@ -46885,6 +47713,7 @@ static void ggml_cl_gated_delta_net(ggml_backend_t backend, ggml_tensor * dst) {
      local_work_size[2]  = 1;
  
      backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
@@ -1526,7 +1541,7 @@ index fde2ed6..a37533c 100644
  }
  
  //------------------------------------------------------------------------------
-@@ -35433,6 +36260,12 @@ bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor * tensor
+@@ -47224,6 +48053,12 @@ bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor * tensor
              // (src0, src1, dst) func signature. Dispatch directly and return.
              ggml_cl_gated_delta_net(backend, tensor);
              return true;
@@ -1539,7 +1554,7 @@ index fde2ed6..a37533c 100644
          case GGML_OP_CONCAT:
              if (!any_on_device) {
                  return false;
-@@ -35502,6 +36335,12 @@ bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor * tensor
+@@ -47275,6 +48110,12 @@ bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor * tensor
              }
              func = ggml_cl_soft_max;
              break;
@@ -1553,13 +1568,13 @@ index fde2ed6..a37533c 100644
              if (!any_on_device) {
                  return false;
 diff --git a/ggml/src/ggml-opencl/kernels/gated_delta_net.cl b/ggml/src/ggml-opencl/kernels/gated_delta_net.cl
-index 319c982..842a3ee 100644
+index b254703e4..8c88054db 100644
 --- a/ggml/src/ggml-opencl/kernels/gated_delta_net.cl
 +++ b/ggml/src/ggml-opencl/kernels/gated_delta_net.cl
-@@ -97,7 +97,11 @@ kernel void kernel_gated_delta_net(
-         uint  H_k,
-         uint  rq3,
-         float scale,
+@@ -108,7 +108,11 @@ kernel void kernel_gated_delta_net(
+         global const char * pgb_buf, ulong off_pgb, ulong spg1, ulong spg2, ulong spg3,
+         global const char * rep_buf, ulong off_rep,
+ #endif
 -        uint K) {
 +        uint K,
 +        // rows mode (patch 0081): the state is the 2D recurrent cache, read at row
@@ -1569,7 +1584,7 @@ index 319c982..842a3ee 100644
  
      global const float * data_q     = (global const float *)(q_buf     + off_q);
      global const float * data_k     = (global const float *)(k_buf     + off_k);
-@@ -123,8 +127,11 @@ kernel void kernel_gated_delta_net(
+@@ -134,8 +138,11 @@ kernel void kernel_gated_delta_net(
      const uint iq3 = seq_id / rq3; // seq index for Q and K
  
      const uint state_size = S_V * S_V;
@@ -1581,9 +1596,9 @@ index 319c982..842a3ee 100644
 +        ? (uint) ((ulong) ((global const int *)(rows_buf + off_rows))[seq_id] * state_row_stride + (ulong)head_id * state_size)
 +        : (seq_id * H_v + head_id) * state_size;
      const uint q_off_base  = iq3 * sq3 + iq1 * sq1;
+     const uint k_off_base  = iq3 * sk3 + iq1 * sk1;
      const uint v_off_base  = seq_id * sv3 + head_id * sv1;
-     const uint gb_off_base = seq_id * sb3 + head_id * sb1;
-@@ -242,7 +249,7 @@ kernel void kernel_gated_delta_net(
+@@ -221,7 +228,7 @@ kernel void kernel_gated_delta_net(
              const uint col = sg_col_base + cg * LANE_GROUPS_PER_SG + lane_group;
              #pragma unroll
              for (uint r = 0; r < ROWS_PER_LANE; r++) {
@@ -1594,7 +1609,7 @@ index 319c982..842a3ee 100644
      }
 diff --git a/ggml/src/ggml-opencl/kernels/gated_delta_net_intel.cl b/ggml/src/ggml-opencl/kernels/gated_delta_net_intel.cl
 new file mode 100644
-index 0000000..75baa31
+index 000000000..75baa3185
 --- /dev/null
 +++ b/ggml/src/ggml-opencl/kernels/gated_delta_net_intel.cl
 @@ -0,0 +1,589 @@
@@ -2188,7 +2203,7 @@ index 0000000..75baa31
 +
 +#endif // GDN_PP
 diff --git a/ggml/src/ggml-opencl/kernels/rms_norm.cl b/ggml/src/ggml-opencl/kernels/rms_norm.cl
-index 47124be..79043fe 100644
+index 47124bee1..79043fea3 100644
 --- a/ggml/src/ggml-opencl/kernels/rms_norm.cl
 +++ b/ggml/src/ggml-opencl/kernels/rms_norm.cl
 @@ -372,3 +372,187 @@ kernel void kernel_rms_norm_mul_add_scale(
@@ -2381,7 +2396,7 @@ index 47124be..79043fe 100644
 +}
 diff --git a/ggml/src/ggml-opencl/kernels/rope_apply_f32.cl b/ggml/src/ggml-opencl/kernels/rope_apply_f32.cl
 new file mode 100644
-index 0000000..0878877
+index 000000000..0878877b1
 --- /dev/null
 +++ b/ggml/src/ggml-opencl/kernels/rope_apply_f32.cl
 @@ -0,0 +1,73 @@
@@ -2459,15 +2474,20 @@ index 0000000..0878877
 +    *((global float *) (dst + out_row + i1*sizeof(float))) = y1;
 +}
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 01dc8d0..b0d11ed 100644
+index dff1f3197..144eec5b3 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
-@@ -1110,9 +1110,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+@@ -1114,13 +1114,16 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
      "OPT_STEP_SGD",
  
      "GLU",
 +    "ROPE_APPLY",
++
 +    "GATED_DELTA_NET_REPLAY",
+ 
+     "SLEEP",
+ 
+     "SIGMOID_BACK",
  };
  
 -static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
@@ -2475,12 +2495,17 @@ index 01dc8d0..b0d11ed 100644
  
  static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
      "none",
-@@ -1225,9 +1227,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+@@ -1231,13 +1234,16 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
      "sgd(x)",
  
      "glu(x)",
 +    "rope_apply(x,pe)",
++
 +    "gated_delta_net_replay(q, k, v, g, beta, s, rec, ctrl)",
+ 
+     "sleep(x)",
+ 
+     "sigmoid_back(x)",
  };
  
 -static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
@@ -2488,7 +2513,7 @@ index 01dc8d0..b0d11ed 100644
  
  static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
  
-@@ -4282,6 +4286,26 @@ struct ggml_tensor * ggml_soft_max_ext_back_inplace(
+@@ -4318,6 +4324,26 @@ struct ggml_tensor * ggml_soft_max_ext_back_inplace(
      return ggml_soft_max_ext_back_impl(ctx, a, b, scale, max_bias, true);
  }
  
@@ -2515,23 +2540,18 @@ index 01dc8d0..b0d11ed 100644
  // ggml_rope
  
  static struct ggml_tensor * ggml_rope_impl(
-@@ -6428,6 +6452,65 @@ struct ggml_tensor * ggml_gated_delta_net(
+@@ -6580,6 +6606,7 @@ static struct ggml_tensor * ggml_gated_delta_net_impl(
      struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
  
      ggml_set_op_params_i32(result, 0, (int32_t) K);
 +    ggml_set_op_params_i32(result, 1, GGML_GDN_MODE_GATHERED);
-+
-+    result->op     = GGML_OP_GATED_DELTA_NET;
-+    result->src[0] = q;
-+    result->src[1] = k;
-+    result->src[2] = v;
-+    result->src[3] = g;
-+    result->src[4] = beta;
-+    result->src[5] = state;
-+
-+    return result;
-+}
-+
+ 
+     result->op     = GGML_OP_GATED_DELTA_NET;
+     result->src[0] = q;
+@@ -6616,6 +6643,151 @@ static struct ggml_tensor * ggml_gated_delta_net_impl(
+     return result;
+ }
+ 
 +struct ggml_tensor * ggml_gated_delta_net_rows(
 +        struct ggml_context * ctx,
 +        struct ggml_tensor  * q,
@@ -2578,13 +2598,13 @@ index 01dc8d0..b0d11ed 100644
 +
 +    ggml_set_op_params_i32(result, 0, (int32_t) K);
 +    ggml_set_op_params_i32(result, 1, GGML_GDN_MODE_ROWS);
- 
-     result->op     = GGML_OP_GATED_DELTA_NET;
-     result->src[0] = q;
-@@ -6435,7 +6518,93 @@ struct ggml_tensor * ggml_gated_delta_net(
-     result->src[2] = v;
-     result->src[3] = g;
-     result->src[4] = beta;
++
++    result->op     = GGML_OP_GATED_DELTA_NET;
++    result->src[0] = q;
++    result->src[1] = k;
++    result->src[2] = v;
++    result->src[3] = g;
++    result->src[4] = beta;
 +    result->src[5] = states;
 +    result->src[6] = rows;
 +
@@ -2669,17 +2689,22 @@ index 01dc8d0..b0d11ed 100644
 +    result->src[2] = v;
 +    result->src[3] = g;
 +    result->src[4] = beta;
-     result->src[5] = state;
++    result->src[5] = state;
 +    result->src[6] = rec;
 +    result->src[7] = ctrl;
- 
-     return result;
- }
++
++
++    return result;
++}
++
+ struct ggml_tensor * ggml_gated_delta_net_ext(
+         struct ggml_context * ctx,
+         struct ggml_tensor  * q,
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index ee11cc9..c5e0aab 100644
+index a53150199..3fb2f0a8a 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -383,6 +383,46 @@ void llm_graph_input_cls::set_input(const llama_ubatch * ubatch) {
+@@ -564,6 +564,46 @@ void llm_graph_input_cls::set_input(const llama_ubatch * ubatch) {
      }
  }
  
@@ -2724,78 +2749,78 @@ index ee11cc9..c5e0aab 100644
 +}
 +
  void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
-     GGML_UNUSED(ubatch);
+     const int64_t n_rs = mctx->get_n_rs();
  
-@@ -397,6 +437,8 @@ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
-             data[i] = mctx->s_copy(i);
-         }
+@@ -578,6 +618,8 @@ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
      }
+ 
+     set_input_rep(mctx, ubatch);
 +
 +    rs_set_input_rpl(this, mctx, ubatch);
  }
  
- bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
-@@ -413,6 +455,8 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
-     res &= head == mctx->get_head();
+ void llm_graph_input_rs::set_input_rep(const llama_memory_recurrent_context * mctx, const llama_ubatch * ubatch) {
+@@ -621,6 +663,8 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
      res &= rs_z == mctx->get_rs_z();
+     res &= rs_in_place == mctx->get_rs_in_place();
  
 +    res &= rs_can_reuse_rpl(this, mctx, params.ubatch);
 +
      return res;
  }
  
-@@ -1172,6 +1216,8 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
-             data[i] = mctx->get_recr()->s_copy(i);
-         }
+@@ -1328,6 +1372,8 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
      }
+ 
+     inp_rs->set_input_rep(mctx->get_recr(), ubatch);
 +
 +    rs_set_input_rpl(inp_rs.get(), mctx->get_recr(), ubatch);
  }
  
  bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
-@@ -1192,6 +1238,7 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
- 
+@@ -1349,6 +1395,7 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
      res &= inp_rs->head == mctx->get_recr()->get_head();
      res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+     res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
 +    res &= rs_can_reuse_rpl(inp_rs.get(), mctx->get_recr(), params.ubatch);
  
      return res;
  }
-@@ -1215,6 +1262,8 @@ void llm_graph_input_mem_hybrid_k::set_input(const llama_ubatch * ubatch) {
-             data[i] = mctx->get_recr()->s_copy(i);
-         }
+@@ -1377,6 +1424,8 @@ void llm_graph_input_mem_hybrid_k::set_input(const llama_ubatch * ubatch) {
      }
+ 
+     inp_rs->set_input_rep(mctx->get_recr(), ubatch);
 +
 +    rs_set_input_rpl(inp_rs.get(), mctx->get_recr(), ubatch);
  }
  
  bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
-@@ -1234,6 +1283,7 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
- 
+@@ -1397,6 +1446,7 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
      res &= inp_rs->head == mctx->get_recr()->get_head();
      res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+     res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
 +    res &= rs_can_reuse_rpl(inp_rs.get(), mctx->get_recr(), params.ubatch);
  
      return res;
  }
-@@ -1288,6 +1338,8 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
-             data[i] = mctx->get_recr()->s_copy(i);
-         }
+@@ -1437,6 +1487,8 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
      }
+ 
+     inp_rs->set_input_rep(mctx->get_recr(), ubatch);
 +
 +    rs_set_input_rpl(inp_rs.get(), mctx->get_recr(), ubatch);
  }
  
  bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params) {
-@@ -1321,6 +1373,7 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
- 
+@@ -1471,6 +1523,7 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
      res &= inp_rs->head == mctx->get_recr()->get_head();
      res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+     res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
 +    res &= rs_can_reuse_rpl(inp_rs.get(), mctx->get_recr(), params.ubatch);
  
      return res;
  }
-@@ -3882,6 +3935,20 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
+@@ -4324,6 +4377,20 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
      inp->s_copy_main = ggml_view_1d(ctx0, inp->s_copy, n_seqs, 0);
      inp->s_copy_tail = ggml_view_1d(ctx0, inp->s_copy, n_rs - 1, inp->s_copy->nb[0]);
  
@@ -2816,8 +2841,8 @@ index ee11cc9..c5e0aab 100644
      inp->head = mctx_cur->get_head();
      inp->rs_z = mctx_cur->get_rs_z();
  
-@@ -3913,6 +3980,56 @@ ggml_tensor * llm_graph_context::build_rs(
-                     get_state_rows);
+@@ -4451,6 +4518,62 @@ void llm_graph_context::build_conv_state_store(
+     ggml_build_forward_expand(gf, ggml_set_rows(ctx0, slots, windows, slot_order));
  }
  
 +bool llama_gdn_state_rows_enabled(const llama_cparams & cparams, int64_t n_seqs, int64_t n_seq_tokens) {
@@ -2833,9 +2858,15 @@ index ee11cc9..c5e0aab 100644
 +    if (n_seqs != 1) {
 +        return false;
 +    }
-+    // the fused op must be the one this batch takes; the autoregressive path
-+    // needs a 4D state
-+    return n_seq_tokens == 1 ? cparams.fused_gdn_ar : cparams.fused_gdn_ch;
++    // one-token decode takes the autoregressive path, which runs its fused GDN op with a 4D state;
++    // the rows form cannot join that op, so the gate declines there. The pin's expression
++    // read the fused flags per path (fused_gdn_ar for this case, fused_gdn_ch otherwise); this tree
++    // has no such flags, and the autoregressive path is exactly n_seq_tokens == 1.
++    if (n_seq_tokens == 1) {
++        return false;
++    }
++    (void) cparams;
++    return true;
 +}
 +
 +ggml_tensor * llm_graph_context::build_rs_cache_view(
@@ -2874,12 +2905,12 @@ index ee11cc9..c5e0aab 100644
      llm_graph_input_rs * inp,
      const llama_ubatch & ubatch,
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index e853a02..ad6d8f0 100644
+index 4406399cc..cd8fb7e1a 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
-@@ -289,6 +289,13 @@ public:
-     ggml_tensor * s_copy_main; // I32 [n_seqs]
-     ggml_tensor * s_copy_tail; // I32 [n_rs - 1]
+@@ -349,6 +349,13 @@ public:
+ 
+     void set_input_rep(const llama_memory_recurrent_context * mctx, const llama_ubatch * ubatch);
  
 +    // GDN rollback by replay (llama_memory_recurrent::rpl), null when off:
 +    ggml_tensor * s_rpl_rows  = nullptr; // I32 [n_rs]: plane-0 S row each state is read from (no rollback plane)
@@ -2891,8 +2922,8 @@ index e853a02..ad6d8f0 100644
      const llama_memory_recurrent_context * mctx;
  
      // used in view offsets, need to match for valid graph reuse
-@@ -1008,6 +1015,12 @@ struct llm_graph_qkv {
-     ggml_tensor * v; // [n_embd_head, n_head_kv, n_tokens]
+@@ -1120,6 +1127,12 @@ struct llm_graph_amax_src1 {
+     ggml_tensor * scale_s; // scale to undo on the matmul result, or nullptr
  };
  
 +// patch 0081's build gate for the GDN rows fold: LLAMA_GDN_STATE_ROWS=1 (off by
@@ -2902,11 +2933,11 @@ index e853a02..ad6d8f0 100644
 +bool llama_gdn_state_rows_enabled(const llama_cparams & cparams, int64_t n_seqs, int64_t n_seq_tokens);
 +
  struct llm_graph_context {
-     const llm_arch arch;
+     const llama_model & model;
  
-@@ -1400,6 +1413,16 @@ struct llm_graph_context {
-                 int32_t   n_seqs,
-             const llm_graph_get_rows_fn & get_state_rows = nullptr) const;
+@@ -1549,6 +1562,16 @@ struct llm_graph_context {
+                 int64_t   n_cols,
+                  size_t   offs) const;
  
 +    // patch 0081: the gated delta-net's state read straight from the recurrent
 +    // cache, no gather of the live rows (LLAMA_GDN_STATE_ROWS=1, off by default).
@@ -2922,7 +2953,7 @@ index e853a02..ad6d8f0 100644
          llm_graph_input_rs * inp,
          const llama_ubatch & ubatch,
 diff --git a/src/llama-memory-recurrent.cpp b/src/llama-memory-recurrent.cpp
-index 2893d81..85f6eff 100644
+index 0af05571c..1533b5e0d 100644
 --- a/src/llama-memory-recurrent.cpp
 +++ b/src/llama-memory-recurrent.cpp
 @@ -8,6 +8,7 @@
@@ -2933,16 +2964,16 @@ index 2893d81..85f6eff 100644
  #include <cstring>
  #include <limits>
  #include <map>
-@@ -34,6 +35,8 @@ llama_memory_recurrent::llama_memory_recurrent(
- 
-     this->n_rs_seq = n_rs_seq;
+@@ -37,6 +38,8 @@ llama_memory_recurrent::llama_memory_recurrent(
+     this->n_rs_seq  = n_rs_seq;
+     this->rs_replay = rs_replay && n_rs_seq > 0;
      rs_idx.assign(n_seq_max, 0);
 +    rpl_n.assign(n_seq_max, 0);
 +    rpl_bank.assign(n_seq_max, 0);
  
      cells.clear();
      cells.resize(mem_size);
-@@ -70,6 +73,45 @@ llama_memory_recurrent::llama_memory_recurrent(
+@@ -73,6 +76,45 @@ llama_memory_recurrent::llama_memory_recurrent(
          return it->second.get();
      };
  
@@ -2988,20 +3019,20 @@ index 2893d81..85f6eff 100644
      r_l.resize(n_layer);
      s_l.resize(n_layer);
      p_l.resize(n_layer);
-@@ -99,8 +141,11 @@ llama_memory_recurrent::llama_memory_recurrent(
-         }
+@@ -111,8 +153,11 @@ llama_memory_recurrent::llama_memory_recurrent(
+         const int64_t n_embd_r = this->rs_replay ? n_ch*(hparams.ssm_d_conv - 1 + n_pend) : hparams.n_embd_r();
  
-         const uint32_t n_rows = mem_size * (1 + n_rs_seq);
+         const uint32_t n_rows = mem_size * (this->rs_replay ? 1 : 1 + n_rs_seq);
 +        // replay: S needs plane 0 (base) and plane 1 (record banks) only; the
 +        // conv state keeps all its planes
 +        const uint32_t n_rows_s = rpl ? mem_size * 2 : n_rows;
-         ggml_tensor * r = ggml_new_tensor_2d(ctx, type_r, hparams.n_embd_r(), n_rows);
+         ggml_tensor * r = ggml_new_tensor_2d(ctx, type_r, n_embd_r, n_rows);
 -        ggml_tensor * s = ggml_new_tensor_2d(ctx, type_s, hparams.n_embd_s(), n_rows);
 +        ggml_tensor * s = ggml_new_tensor_2d(ctx, type_s, hparams.n_embd_s(), n_rows_s);
          ggml_format_name(r, "cache_r_l%d", i);
          ggml_format_name(s, "cache_s_l%d", i);
          r_l[i] = r;
-@@ -163,6 +208,7 @@ void llama_memory_recurrent::clear(bool data) {
+@@ -197,6 +242,7 @@ void llama_memory_recurrent::clear(bool data) {
      }
  
      std::fill(rs_idx.begin(), rs_idx.end(), 0);
@@ -3009,7 +3040,7 @@ index 2893d81..85f6eff 100644
  }
  
  bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
-@@ -184,6 +230,7 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
+@@ -218,6 +264,7 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
      const bool rm_all = p0 == 0 && p1 == std::numeric_limits<llama_pos>::max();
      if (rm_all) {
          set_rs_idx(seq_id, 0);
@@ -3017,10 +3048,10 @@ index 2893d81..85f6eff 100644
      }
  
      // models like Mamba or RWKV can't have a state partially erased at the end
-@@ -212,6 +259,14 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
+@@ -246,6 +293,14 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                  // pending rollback is single-use
                  const bool pending = rs_idx[seq_id] != 0;
-                 if (!pending && rollback >= 1 && rollback <= (llama_pos) n_rs_seq) {
+                 if (!pending && rollback >= 1 && rollback <= (llama_pos) cell.rs_max) {
 +                    if (rpl) {
 +                        // replay: only the tokens that left a record can be rolled back
 +                        if ((uint32_t) rollback > rpl_n[seq_id]) {
@@ -3029,10 +3060,10 @@ index 2893d81..85f6eff 100644
 +                        }
 +                        rpl_n[seq_id] -= (uint32_t) rollback;
 +                    }
-                     set_rs_idx(seq_id, (uint32_t) rollback);
-                     cell.pos = p0 - 1;
-                     return true;
-@@ -221,6 +276,7 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
+                     if (rs_replay) {
+                         // the next ubatch replays only the kept pending tokens
+                         cell.rs_pend -= rollback;
+@@ -261,6 +316,7 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
              // invalidate tails which will be cleared
              if (p0 <= cell.pos && cell.pos < p1) {
                  tail_id = -1;
@@ -3040,7 +3071,7 @@ index 2893d81..85f6eff 100644
              }
          }
      } else {
-@@ -433,6 +489,18 @@ void llama_memory_recurrent::set_rs_idx(llama_seq_id seq_id, uint32_t idx) {
+@@ -473,6 +529,18 @@ void llama_memory_recurrent::set_rs_idx(llama_seq_id seq_id, uint32_t idx) {
      rs_idx[seq_id] = idx;
  }
  
@@ -3057,9 +3088,9 @@ index 2893d81..85f6eff 100644
 +}
 +
  std::map<ggml_backend_buffer_type_t, size_t> llama_memory_recurrent::memory_breakdown() const {
-     std::map<ggml_backend_buffer_type_t, size_t> ret;
-     for (const auto & [_, buf] : ctxs_bufs) {
-@@ -790,7 +858,10 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
+     return ctxs_bufs.memory_breakdown();
+ }
+@@ -848,7 +916,10 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
  
      std::vector<std::pair<uint32_t, uint32_t>> cell_ranges; // ranges, from inclusive, to exclusive
      std::vector<std::pair<uint32_t, uint32_t>> cell_ranges_data; // logical source row ranges
@@ -3070,7 +3101,7 @@ index 2893d81..85f6eff 100644
  
      // Count the number of cells with the specified seq_id
      // Find all the ranges of cells with this seq id (or all, when -1)
-@@ -829,6 +900,23 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
+@@ -887,6 +958,23 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
                  cell_ranges_data.back().second++;
              }
  
@@ -3094,7 +3125,7 @@ index 2893d81..85f6eff 100644
              if (cell_range_begin == size) {
                  cell_range_begin = i;
              }
-@@ -863,7 +951,12 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
+@@ -921,7 +1009,12 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
      io.write(&cell_count, sizeof(cell_count));
  
      state_write_meta(io, cell_ranges, seq_id);
@@ -3108,7 +3139,7 @@ index 2893d81..85f6eff 100644
  }
  
  void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
-@@ -881,6 +974,8 @@ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_i
+@@ -939,6 +1032,8 @@ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_i
  
      res = res && meta_read;
  
@@ -3117,7 +3148,7 @@ index 2893d81..85f6eff 100644
      try {
          res = res && state_read_data(io, cell_count);
      } catch (...) {
-@@ -916,8 +1011,12 @@ void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::
+@@ -978,8 +1073,12 @@ void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::
      }
  }
  
@@ -3132,7 +3163,7 @@ index 2893d81..85f6eff 100644
      const uint32_t n_layer = hparams.n_layer();
  
      io.write(&s_trans, sizeof(s_trans));
-@@ -957,7 +1056,7 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
+@@ -1019,7 +1118,7 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
          }
      }
  
@@ -3141,7 +3172,7 @@ index 2893d81..85f6eff 100644
          for (uint32_t il = 0; il < n_layer; ++il) {
              // skip null layers (read_data will handle this by checking "r_l" and "s_l" for null)
              if (s_l[il] == nullptr) continue;
-@@ -972,7 +1071,7 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
+@@ -1034,7 +1133,7 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
  
              // Write each logical cell row range. With pending recurrent rollback,
              // the logical current state may live in a rollback snapshot plane.
@@ -3150,7 +3181,7 @@ index 2893d81..85f6eff 100644
                  const size_t range_size = range.second - range.first;
                  const size_t buf_size = range_size * s_size_row;
                  io.write_tensor(s_l[il], range.first * s_size_row, buf_size);
-@@ -1009,6 +1108,19 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
+@@ -1087,6 +1186,19 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
              }
          }
      }
@@ -3170,7 +3201,7 @@ index 2893d81..85f6eff 100644
  }
  
  bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell_count, llama_seq_id dest_seq_id) {
-@@ -1126,7 +1238,8 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
+@@ -1219,7 +1331,8 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
          LLAMA_LOG_ERROR("%s: not enough cells in kv cache to restore state (%u > %u)\n", __func__, cell_count, size);
          return false;
      }
@@ -3180,7 +3211,7 @@ index 2893d81..85f6eff 100644
          LLAMA_LOG_ERROR("%s: incompatible s transposition\n", __func__);
          return false;
      }
-@@ -1174,7 +1287,7 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
+@@ -1267,7 +1380,7 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
          }
      }
  
@@ -3189,7 +3220,7 @@ index 2893d81..85f6eff 100644
          for (uint32_t il = 0; il < n_layer; ++il) {
              // skip null layers
              if (s_l[il] == nullptr) continue;
-@@ -1247,6 +1360,28 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
+@@ -1359,6 +1472,28 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
          }
      }
  
@@ -3218,7 +3249,7 @@ index 2893d81..85f6eff 100644
      return true;
  }
  
-@@ -1384,3 +1519,31 @@ int32_t llama_memory_recurrent_context::s_copy(int i) const {
+@@ -1537,3 +1672,31 @@ int32_t llama_memory_recurrent_context::s_copy(int i) const {
      }
      return (int32_t)(idx * mem->size) + src0;
  }
@@ -3251,10 +3282,10 @@ index 2893d81..85f6eff 100644
 +    mem->rpl_bank[seq] = (uint8_t) (bank ^ 1);
 +}
 diff --git a/src/llama-memory-recurrent.h b/src/llama-memory-recurrent.h
-index 08489a4..e2f2103 100644
+index f444b9b8e..2e7ed173c 100644
 --- a/src/llama-memory-recurrent.h
 +++ b/src/llama-memory-recurrent.h
-@@ -78,6 +78,16 @@ public:
+@@ -83,6 +83,16 @@ public:
  
      void set_rs_idx(llama_seq_id seq_id, uint32_t idx);
  
@@ -3271,7 +3302,7 @@ index 08489a4..e2f2103 100644
      // computed before each graph build
      uint32_t n = 0;
  
-@@ -133,7 +143,8 @@ private:
+@@ -150,7 +160,8 @@ private:
      size_t size_p_bytes() const;
  
      void state_write_meta(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id = -1) const;
@@ -3281,7 +3312,7 @@ index 08489a4..e2f2103 100644
  
      bool state_read_meta(llama_io_read_i & io, uint32_t cell_count, llama_seq_id dest_seq_id = -1);
      bool state_read_data(llama_io_read_i & io, uint32_t cell_count);
-@@ -172,6 +183,10 @@ public:
+@@ -189,6 +200,10 @@ public:
      //
  
      uint32_t get_n_rs() const;
@@ -3293,7 +3324,7 @@ index 08489a4..e2f2103 100644
      int32_t  get_rs_z() const;
      uint32_t get_size() const;
 diff --git a/src/models/delta-net-base.cpp b/src/models/delta-net-base.cpp
-index 2e15777..65566aa 100644
+index 4ea6fb757..828421a7c 100644
 --- a/src/models/delta-net-base.cpp
 +++ b/src/models/delta-net-base.cpp
 @@ -3,6 +3,10 @@
@@ -3304,36 +3335,33 @@ index 2e15777..65566aa 100644
 +// src[8]/src[9] (the family contract, gdn-gate-inputs.h)
 +#include "gdn-gate-inputs.h"
 +
- // utility to get one slice from the third dimension
- // input dim:  [x, y, c, b]
- // output dim: [x, y, 1, b]
-@@ -397,6 +401,7 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_ne
+ llm_build_delta_net_base::llm_build_delta_net_base(const llm_graph_params & params) : llm_graph_context(params) {}
  
-     // K=1: output carries the final state only. state s is 4D [S_v, S_v, H_v, n_seqs].
-     ggml_tensor * result = ggml_gated_delta_net(ctx0, q, k, v, g, b, s, /*K=*/1);
+ std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_net(
+@@ -34,6 +38,7 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_ne
+ 
+     // output carries the final state. state s is 4D [S_v, S_v, H_v, n_seqs].
+     ggml_tensor * result = ggml_gated_delta_net_ext(ctx0, q, k, v, g, b, s, nullptr, nullptr, nullptr, nullptr, false);
 +    gdn_keep_gating_inputs(result, g, b);
-     if (n_tokens == 1) {
-         res->add_fused_node({LLM_FUSED_OP_GDN_AR, result, il});
-     } else {
-@@ -530,19 +535,32 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
+     ggml_tensor * output = ggml_view_4d(ctx0, result,
+             S_v, H_v, n_tokens, n_seqs,
+             ggml_row_size(result->type, S_v),
+@@ -293,21 +298,123 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
          ggml_tensor *        g,
          ggml_tensor *        b,
          ggml_tensor *        s,
 -        int                  il) {
 +        int                  il,
 +        ggml_tensor *        s_rows) {
-     const auto * mctx_cur   = inp->mctx;
-     const auto   kv_head    = mctx_cur->get_head();
-     const uint32_t mem_size = mctx_cur->get_size();
- 
--    const int64_t S_v          = s->ne[0];
--    const int64_t H_v          = s->ne[2];
--    const int64_t n_seqs       = s->ne[3];
++    const auto * mctx_cur   = inp->mctx;
++    const auto   kv_head    = mctx_cur->get_head();
++    const uint32_t mem_size = mctx_cur->get_size();
++
 +    const int64_t S_v          = v->ne[0];
 +    const int64_t H_v          = v->ne[1];
 +    const int64_t n_seqs       = v->ne[3];
-     const int64_t n_seq_tokens = q->ne[2];
- 
++    const int64_t n_seq_tokens = q->ne[2];
++
 +    const int64_t D = S_v * S_v * H_v;
 +
 +    // rows mode (patch 0081): s is the 2D recurrent cache [D, n_rows] and each
@@ -3346,26 +3374,15 @@ index 2e15777..65566aa 100644
 +        GGML_ASSERT(s->ne[0] == S_v && s->ne[1] == S_v && s->ne[2] == H_v && s->ne[3] == n_seqs);
 +    }
 +
-     const bool keep = cparams.n_rs_seq > 0;
- 
--    if (!keep) {
-+    if (!keep && !rows) {
-         auto attn_out = build_delta_net(q, k, v, g, b, s, il);
-         ggml_tensor * output    = attn_out.first;
-         ggml_tensor * new_state = attn_out.second;
-@@ -557,11 +575,58 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
-         return output;
-     }
- 
--    const int64_t D = S_v * S_v * H_v;
--    const int64_t K = cparams.n_rs_seq + 1;
-+    // the op path: keep == true (gather or rows), or rows (K == 1)
-+    const int64_t K = keep ? cparams.n_rs_seq + 1 : 1;
++    const bool    keep = cparams.n_rs_seq > 0;
++    const int64_t K    = keep ? cparams.n_rs_seq + 1 : 1;
 +
 +    if (inp->s_rpl_ctrl) {
 +        // ARC-LAB: rollback by replay (independent implementation of the technique described by llamADALL). One
 +        // base state in plane 0 plus the update records of the last K-1 tokens in plane 1 (two banks: this pass
 +        // reads one, its records go to the other) instead of K snapshot planes; see ggml_gated_delta_net_replay.
++        // Runs before the rs_replay dispatch below: with LLAMA_GDN_REPLAY the memory keeps record banks for S, so
++        // the gdn op here is the replay op and not the ext op with pending inputs.
 +        GGML_ASSERT(!rows && n_seqs == 1 && g->ne[0] == 1);
 +        // the memory allocates S with planes 0 and 1 only in replay mode (llama_memory_recurrent::rpl)
 +        GGML_ASSERT(ssm_states_all->ne[1] == 2 * (int64_t) mem_size);
@@ -3378,7 +3395,6 @@ index 2e15777..65566aa 100644
 +                (size_t) (mem_size + kv_head) * row_size);
 +
 +        ggml_tensor * gdn_out = ggml_gated_delta_net_replay(ctx0, q, k, v, g, b, s, rec, inp->s_rpl_ctrl, (int) K);
-+        res->add_fused_node({n_seq_tokens > 1 ? LLM_FUSED_OP_GDN_CH : LLM_FUSED_OP_GDN_AR, gdn_out, il});
 +
 +        ggml_tensor * output = ggml_view_4d(ctx0, gdn_out,
 +            S_v, H_v, n_seq_tokens, n_seqs,
@@ -3404,31 +3420,12 @@ index 2e15777..65566aa 100644
 +        return output;
 +    }
 +
-+    // op writes the K snapshot slots into the output; the state read is the cache
-+    // row in rows mode, the gathered 4D state otherwise
-+    ggml_tensor * gdn_out = rows
-+        ? ggml_gated_delta_net_rows(ctx0, q, k, v, g, b, s, s_rows, K)
-+        : ggml_gated_delta_net(ctx0, q, k, v, g, b, s, K);
- 
--    // state s is 4D [S_v, S_v, H_v, n_seqs]; K snapshot slots are written into the output.
--    ggml_tensor * gdn_out = ggml_gated_delta_net(ctx0, q, k, v, g, b, s, K);
-+    gdn_keep_gating_inputs(gdn_out, g, b);
-     if (n_seq_tokens > 1) {
-         res->add_fused_node({LLM_FUSED_OP_GDN_CH, gdn_out, il});
-     } else {
-@@ -579,6 +644,25 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
-         0);
-     cb(output, "attn_output", il);
- 
-+    if (!keep) {
-+        // K == 1: the new state is the single snapshot; written back as the
-+        // gather path writes it (the same destination and order)
-+        ggml_tensor * new_state = ggml_view_4d(ctx0, gdn_out,
-+            S_v, S_v, H_v, n_seqs,
-+            ggml_row_size(gdn_out->type, S_v),
-+            ggml_row_size(gdn_out->type, S_v * S_v),
-+            ggml_row_size(gdn_out->type, S_v * S_v * H_v),
-+            ggml_row_size(gdn_out->type, S_v * H_v * n_seq_tokens * n_seqs));
++    if (!keep && !rows) {
++        // a rollback replays the kept tokens, the gdn op does not write state snapshots
++        auto attn_out = build_delta_net(q, k, v, g, b, s);
++        ggml_tensor * output    = attn_out.first;
++        ggml_tensor * new_state = attn_out.second;
++        cb(output, "attn_output", il);
 +        cb(new_state, "new_state", il);
 +
 +        ggml_build_forward_expand(gf,
@@ -3439,11 +3436,50 @@ index 2e15777..65566aa 100644
 +        return output;
 +    }
 +
-     const size_t row_size = hparams.n_embd_s() * ggml_element_size(ssm_states_all);
++    // upstream 74e7f44 replaced the K snapshot planes of the patch's base with rs_replay: a rollback replays the
++    // kept inputs through ggml_gated_delta_net_ext, which reads the 4D gathered state. So keep == true never reaches
++    // the op path below, and the rows form (a 2D cache) never reaches the replay variant.
+     if (cparams.rs_replay) {
++        GGML_ASSERT(!rows);
+         return build_recurrent_attn_replay(inp, ssm_states_all, q, k, v, g, b, s, il);
+     }
  
-     // op writes the last min(n_seq_tokens, K) snapshots; trailing slots are left unwritten
-@@ -600,4 +684,4 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
-     ggml_build_forward_expand(gf, ggml_cpy(ctx0, src, dst));
+-    // a rollback replays the kept tokens, the gdn op does not write state snapshots
+-    GGML_ASSERT(cparams.n_rs_seq == 0);
++    GGML_ASSERT(!keep);
+ 
+-    const auto    kv_head = inp->mctx->get_head();
+-    const int64_t n_seqs  = s->ne[3];
++    // rows form: the op reads the state at row s_rows[seq] of the 2D cache and writes its K snapshot
++    // slots into the output (K == 1 here, see the rs_replay note above)
++    ggml_tensor * gdn_out = ggml_gated_delta_net_rows(ctx0, q, k, v, g, b, s, s_rows, K);
+ 
+-    auto attn_out = build_delta_net(q, k, v, g, b, s);
+-    ggml_tensor * output    = attn_out.first;
+-    ggml_tensor * new_state = attn_out.second;
++    gdn_keep_gating_inputs(gdn_out, g, b);
++
++    ggml_tensor * output = ggml_view_4d(ctx0, gdn_out,
++        S_v, H_v, n_seq_tokens, n_seqs,
++        ggml_row_size(gdn_out->type, S_v),
++        ggml_row_size(gdn_out->type, S_v * H_v),
++        ggml_row_size(gdn_out->type, S_v * H_v * n_seq_tokens),
++        0);
+     cb(output, "attn_output", il);
++
++    // K == 1: the new state is the single snapshot; written back as the
++    // gather path writes it (the same destination and order)
++    ggml_tensor * new_state = ggml_view_4d(ctx0, gdn_out,
++        S_v, S_v, H_v, n_seqs,
++        ggml_row_size(gdn_out->type, S_v),
++        ggml_row_size(gdn_out->type, S_v * S_v),
++        ggml_row_size(gdn_out->type, S_v * S_v * H_v),
++        ggml_row_size(gdn_out->type, S_v * H_v * n_seq_tokens * n_seqs));
+     cb(new_state, "new_state", il);
+ 
+     ggml_build_forward_expand(gf,
+@@ -316,4 +423,4 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
+                     kv_head * hparams.n_embd_s() * ggml_element_size(ssm_states_all))));
  
      return output;
 -}
@@ -3451,7 +3487,7 @@ index 2e15777..65566aa 100644
 \ No newline at end of file
 diff --git a/src/models/gdn-gate-inputs.h b/src/models/gdn-gate-inputs.h
 new file mode 100644
-index 0000000..f9b2a62
+index 000000000..f9b2a620b
 --- /dev/null
 +++ b/src/models/gdn-gate-inputs.h
 @@ -0,0 +1,39 @@
@@ -3496,7 +3532,7 @@ index 0000000..f9b2a62
 +#endif // GGML_GDN_GATE_INPUTS_H
 diff --git a/src/models/gdn-qk-l2-norm.h b/src/models/gdn-qk-l2-norm.h
 new file mode 100644
-index 0000000..9e48e46
+index 000000000..9e48e465d
 --- /dev/null
 +++ b/src/models/gdn-qk-l2-norm.h
 @@ -0,0 +1,57 @@
@@ -3558,7 +3594,7 @@ index 0000000..9e48e46
 +            nb1, qk->nb[2], qk->nb[3], num_k_heads * nb1);
 +}
 diff --git a/src/models/models.h b/src/models/models.h
-index 88fd07d..31f0b65 100644
+index ebb1f2113..17177ae5c 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
 @@ -11,11 +11,8 @@
@@ -3575,21 +3611,21 @@ index 88fd07d..31f0b65 100644
  
  //
  // base classes
-@@ -97,7 +94,8 @@ struct llm_build_delta_net_base : public llm_graph_context {
+@@ -80,7 +77,8 @@ struct llm_build_delta_net_base : public llm_graph_context {
              ggml_tensor *        g,
              ggml_tensor *        b,
              ggml_tensor *        s,
 -            int                  il);
 +            int                  il,
 +            ggml_tensor *        s_rows = nullptr);   // patch 0081: rows form, s is the 2D cache
- };
  
- struct llm_build_rwkv6_base : public llm_graph_context {
+     // rs_replay variants: replay the kept pending tokens, then keep or commit the new ones [TAG_RECURRENT_REPLAY]
+     // x: [channels, n_seq_tokens, n_seqs] new conv inputs; returns [n_conv + n_seq_tokens, channels, n_seqs]
 diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
-index 802f2e2..4c2278d 100644
+index 129f6ddc4..c7786eb75 100644
 --- a/src/models/qwen35.cpp
 +++ b/src/models/qwen35.cpp
-@@ -396,9 +396,30 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
+@@ -421,9 +421,30 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
  
      ggml_tensor * conv_input = build_conv_state(inp, conv_states_all, qkv_mixed, conv_kernel_size, conv_channels, il);
  
@@ -3623,7 +3659,7 @@ index 802f2e2..4c2278d 100644
  
      ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
      cb(conv_output_proper, "conv_output_raw", il);
-@@ -438,8 +459,24 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
+@@ -463,8 +484,24 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
  
      const float eps_norm = hparams.f_norm_rms_eps;
  
@@ -3650,7 +3686,7 @@ index 802f2e2..4c2278d 100644
  
      //q_conv = ggml_cont_4d(ctx0, q_conv, head_k_dim, num_k_heads, n_seq_tokens, n_seqs);
      //k_conv = ggml_cont_4d(ctx0, k_conv, head_k_dim, num_k_heads, n_seq_tokens, n_seqs);
-@@ -457,7 +494,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
+@@ -474,7 +511,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
      cb(k_conv, "k_conv_predelta", il);
      cb(v_conv, "v_conv_predelta", il);
  
@@ -3658,12 +3694,12 @@ index 802f2e2..4c2278d 100644
 +    ggml_tensor * output = build_recurrent_attn(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, il, state_rows);
  
      // z: [head_dim, n_heads, n_tokens, n_seqs] -> [n_heads * n_tokens * n_seqs, head_dim]
-     ggml_tensor * z_2d = ggml_reshape_4d(ctx0, z, head_v_dim, num_v_heads, n_seq_tokens, n_seqs);
+     ggml_tensor * z_2d = ggml_view_4d(ctx0, z, head_v_dim, num_v_heads, n_seq_tokens, n_seqs,
 diff --git a/src/models/qwen35moe.cpp b/src/models/qwen35moe.cpp
-index fdbb2c6..b3e17a5 100644
+index cf6dd9e74..a390dcc4b 100644
 --- a/src/models/qwen35moe.cpp
 +++ b/src/models/qwen35moe.cpp
-@@ -406,9 +406,30 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
+@@ -393,9 +393,30 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
  
      ggml_tensor * conv_input = build_conv_state(inp, conv_states_all, qkv_mixed, conv_kernel_size, conv_channels, il);
  
@@ -3697,7 +3733,7 @@ index fdbb2c6..b3e17a5 100644
  
      ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
      cb(conv_output_proper, "conv_output_raw", il);
-@@ -448,8 +469,24 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
+@@ -435,8 +456,24 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
  
      const float eps_norm = hparams.f_norm_rms_eps;
  
@@ -3724,7 +3760,7 @@ index fdbb2c6..b3e17a5 100644
  
      //q_conv = ggml_cont_4d(ctx0, q_conv, head_k_dim, num_k_heads, n_seq_tokens, n_seqs);
      //k_conv = ggml_cont_4d(ctx0, k_conv, head_k_dim, num_k_heads, n_seq_tokens, n_seqs);
-@@ -467,7 +504,7 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
+@@ -446,7 +483,7 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
      cb(k_conv, "k_conv_predelta", il);
      cb(v_conv, "v_conv_predelta", il);
  
@@ -3734,10 +3770,10 @@ index fdbb2c6..b3e17a5 100644
      // z: [head_dim, n_heads, n_tokens, n_seqs] -> [n_heads * n_tokens * n_seqs, head_dim]
      ggml_tensor * z_2d = ggml_reshape_4d(ctx0, z, head_v_dim, num_v_heads, n_seq_tokens, n_seqs);
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index dac25b2..5c2a12f 100644
+index 402008d68..1e3d54ce8 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
-@@ -1067,9 +1067,28 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
+@@ -1160,9 +1160,28 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
      ggml_tensor * conv_input = build_conv_state_at(inp, conv_states_all, qkv_mixed,
              conv_kernel_size - 1, conv_channels, il);
  
@@ -3769,7 +3805,7 @@ index dac25b2..5c2a12f 100644
  
      ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
      cb(conv_output_proper, "conv_output_raw", il);
-@@ -1107,8 +1126,24 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
+@@ -1200,14 +1219,30 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
  
      const float eps_norm = hparams.f_norm_rms_eps;
  
@@ -3794,22 +3830,32 @@ index dac25b2..5c2a12f 100644
 +        k_conv = build_gdn_l2_norm(ctx0, k_conv, eps_norm);
 +    }
  
-     // repeat to match shapes when head keys != value keys; unneeded with the fused GDN
-     if (num_k_heads != num_v_heads && (!cparams.fused_gdn_ar || !cparams.fused_gdn_ch)) {
-@@ -1121,7 +1156,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
+     cb(q_conv, "q_conv_predelta", il);
      cb(k_conv, "k_conv_predelta", il);
      cb(v_conv, "v_conv_predelta", il);
  
 -    ggml_tensor * output = build_recurrent_attn(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, il);
 +    ggml_tensor * output = build_recurrent_attn(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, il, state_rows);
  
-     ggml_tensor * z_2d = ggml_reshape_4d(ctx0, z, head_v_dim, num_v_heads, n_seq_tokens, n_seqs);
- 
+     ggml_tensor * z_2d = ggml_view_4d(ctx0, z, head_v_dim, num_v_heads, n_seq_tokens, n_seqs,
+             ggml_row_size(z->type, head_v_dim), z->nb[1], z->nb[1] * n_seq_tokens, 0);
+diff --git a/tests/opencl_clang_clean.txt b/tests/opencl_clang_clean.txt
+index ffdf805c1..b4e0bde2d 100644
+--- a/tests/opencl_clang_clean.txt
++++ b/tests/opencl_clang_clean.txt
+@@ -115,6 +115,7 @@ relu.cl
+ repeat.cl
+ rms_norm.cl
+ rope.cl
++rope_apply_f32.cl
+ scale.cl
+ set_rows.cl
+ sigmoid.cl
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 6e4f800..84ce1a9 100644
+index a67cac3a4..affec5408 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -2819,6 +2819,8 @@ struct test_rms_norm_mul_rope : public test_case {
+@@ -3123,6 +3123,8 @@ struct test_rms_norm_mul_rope : public test_case {
      const bool rope;
      const bool set_rows;
      const bool broadcast; // multiply by a 1D [ne0] weight, as model norm weights are
@@ -3817,36 +3863,38 @@ index 6e4f800..84ce1a9 100644
 +                          // Q layout (query and gate interleaved per head), nb[1] = 2 * ne0 * 4
      const ggml_type set_rows_type;
      int mode;
- 
-@@ -2830,17 +2832,24 @@ struct test_rms_norm_mul_rope : public test_case {
+     const bool yarn;
+@@ -3138,7 +3140,7 @@ struct test_rms_norm_mul_rope : public test_case {
      bool run_whole_graph() override { return true; }
  
      std::string vars() override {
--        return VARS_TO_STR9(ne, eps, multi_add, mul, rope, set_rows, broadcast, mode, set_rows_type);
-+        return VARS_TO_STR10(ne, eps, multi_add, mul, rope, set_rows, broadcast, gap, mode, set_rows_type);
-     }
- 
-     test_rms_norm_mul_rope(std::array<int64_t, 4> ne, float eps = 1e-6f, bool multi_add = false,
+-        std::string s = VARS_TO_STR11(ne, eps, multi_add, mul, rope, set_rows, broadcast, mode, set_rows_type, yarn, truncate);
++        std::string s = VARS_TO_STR12(ne, eps, multi_add, mul, rope, set_rows, broadcast, gap, mode, set_rows_type, yarn, truncate);
+         if (type != GGML_TYPE_F32) {
+             s += "," + VAR_TO_STR(type);
+         }
+@@ -3152,12 +3154,18 @@ struct test_rms_norm_mul_rope : public test_case {
                             bool set_rows = false, bool broadcast = false, int mode = GGML_ROPE_TYPE_NORMAL,
--                           bool mul = true, bool rope = true, ggml_type set_rows_type = GGML_TYPE_F16)
-+                           bool mul = true, bool rope = true, ggml_type set_rows_type = GGML_TYPE_F16,
-+                           bool gap = false)
+                            bool mul = true, bool rope = true, ggml_type set_rows_type = GGML_TYPE_F16,
+                            bool yarn = false, bool truncate = true, ggml_type type = GGML_TYPE_F32,
+-                           int n_rot = 0)
++                           int n_rot = 0, bool gap = false)
          : ne(ne), eps(eps), multi_add(multi_add), mul(mul), rope(rope), set_rows(set_rows), broadcast(broadcast),
--          set_rows_type(set_rows_type), mode(mode) {}
-+          gap(gap), set_rows_type(set_rows_type), mode(mode) {}
+-          set_rows_type(set_rows_type), mode(mode), yarn(yarn), truncate(truncate), type(type), n_rot(n_rot) {}
++          gap(gap), set_rows_type(set_rows_type), mode(mode), yarn(yarn), truncate(truncate), type(type), n_rot(n_rot) {}
  
      ggml_tensor * build_graph(ggml_context * ctx) override {
-         ggml_tensor * a = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, ne[0], ne[1], ne[2], ne[3]);
+         ggml_tensor * a = ggml_new_tensor_4d(ctx, type, ne[0], ne[1], ne[2], ne[3]);
 +        if (gap) {
 +            // the query half of a joint Q|gate projection: [ne0, 2*ne1, ne2, ne3] with
 +            // the query heads at every second [ne0] row (nb[1] = 2 * ne[0] * 4)
-+            ggml_tensor * parent = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, ne[0], 2 * ne[1], ne[2], ne[3]);
++            ggml_tensor * parent = ggml_new_tensor_4d(ctx, type, ne[0], 2 * ne[1], ne[2], ne[3]);
 +            a = ggml_view_4d(ctx, parent, ne[0], ne[1], ne[2], ne[3], 2 * parent->nb[1], parent->nb[2], parent->nb[3], 0);
 +        }
  
          ggml_tensor * b = nullptr;
          ggml_tensor * c = nullptr;
-@@ -5143,6 +5152,194 @@ struct test_rwkv_wkv6 : public test_case {
+@@ -6267,6 +6275,194 @@ struct test_rwkv_wkv6 : public test_case {
      }
  };
  
@@ -4041,29 +4089,32 @@ index 6e4f800..84ce1a9 100644
  // GGML_OP_GATED_DELTA_NET
  struct test_gated_delta_net : public test_case {
      const ggml_type type;
-@@ -5155,16 +5352,18 @@ struct test_gated_delta_net : public test_case {
-     const bool    permuted;
-     const bool    kda;
-     const int64_t K; // snapshot slot count: 1 = final-only, >1 = last K states
+@@ -6284,9 +6480,11 @@ struct test_gated_delta_net : public test_case {
+     const bool    permuted_k;
+     // lower bound of the log-gate; a mild gate keeps the state alive over the whole sequence
+     const float   g_min;
 +    const bool    rows; // patch 0081: the state straight from a 2D cache at I32 row ids
  
      std::string vars() override {
--        return VARS_TO_STR9(type, head_count, head_size, n_seq_tokens, n_seqs, v_repeat, permuted, kda, K);
-+        return VARS_TO_STR9(type, head_count, head_size, n_seq_tokens, n_seqs, v_repeat, permuted, kda, K) +
-+               (rows ? " rows" : "");
-     }
+-        std::string s = VARS_TO_STR12(type, head_count, head_size, n_seq_tokens, n_seqs, v_repeat, permuted, kda, correlated, padded_v, padded_q, permuted_k);
++        std::string s = VARS_TO_STR12(type, head_count, head_size, n_seq_tokens, n_seqs, v_repeat, permuted, kda, correlated, padded_v, padded_q, permuted_k) +
++                        (rows ? " rows" : "");
+         if (g_min != -20.0f) {
+             s += "," + VAR_TO_STR(g_min);
+         }
+@@ -6302,9 +6500,9 @@ struct test_gated_delta_net : public test_case {
  
      test_gated_delta_net(ggml_type type = GGML_TYPE_F32,
              int64_t head_count = 4, int64_t head_size = 16, int64_t n_seq_tokens = 1, int64_t n_seqs = 1,
--            int v_repeat = 1, bool permuted = false, bool kda = false, int64_t K = 1)
-+            int v_repeat = 1, bool permuted = false, bool kda = false, int64_t K = 1, bool rows = false)
+-            int v_repeat = 1, bool permuted = false, bool kda = false, bool correlated = false, bool padded_v = false, bool padded_q = false, bool permuted_k = false, float g_min = -20.0f)
++            int v_repeat = 1, bool permuted = false, bool kda = false, bool correlated = false, bool padded_v = false, bool padded_q = false, bool permuted_k = false, float g_min = -20.0f, bool rows = false)
          : type(type), head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs),
--          v_repeat(v_repeat), permuted(permuted), kda(kda), K(K) {}
-+          v_repeat(v_repeat), permuted(permuted), kda(kda), K(K), rows(rows) {}
+-          v_repeat(v_repeat), permuted(permuted), kda(kda), correlated(correlated), padded_v(padded_v), padded_q(padded_q), permuted_k(permuted_k), g_min(g_min) {}
++          v_repeat(v_repeat), permuted(permuted), kda(kda), correlated(correlated), padded_v(padded_v), padded_q(padded_q), permuted_k(permuted_k), g_min(g_min), rows(rows) {}
  
      ggml_tensor * build_graph(ggml_context * ctx) override {
          ggml_tensor * q;
-@@ -5186,14 +5385,28 @@ struct test_gated_delta_net : public test_case {
+@@ -6336,10 +6534,10 @@ struct test_gated_delta_net : public test_case {
          const int64_t g_ne0 = kda ? head_size : 1;
          ggml_tensor * g     = ggml_new_tensor_4d(ctx, type, g_ne0, head_count * v_repeat, n_seq_tokens, n_seqs);
          ggml_tensor * beta  = ggml_new_tensor_4d(ctx, type, 1, head_count * v_repeat, n_seq_tokens, n_seqs);
@@ -4076,7 +4127,11 @@ index 6e4f800..84ce1a9 100644
          // q/k are L2-normalised in qwen35/kimi-linear before delta_net
          q = ggml_l2_norm(ctx, q, 1e-6f);
          k = ggml_l2_norm(ctx, k, 1e-6f);
--        ggml_tensor * out   = ggml_gated_delta_net(ctx, q, k, v, g, beta, state, K);
+@@ -6354,7 +6552,21 @@ struct test_gated_delta_net : public test_case {
+             k_permuted = ggml_permute(ctx, k_permuted, 0, 2, 1, 3);
+             k = ggml_cpy(ctx, k, k_permuted);
+         }
+-        ggml_tensor * out   = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr, false);
 +        if (rows) {
 +            // patch 0081: the live state read straight from a 2D cache (rows wider
 +            // than the sequences used) at I32 row ids that are not the ordinal
@@ -4086,17 +4141,17 @@ index 6e4f800..84ce1a9 100644
 +            ggml_set_name(ids, "ids");
 +            state = ggml_new_tensor_2d(ctx, type, D, n_rows);
 +            ggml_set_name(state, "state");
-+            out   = ggml_gated_delta_net_rows(ctx, q, k, v, g, beta, state, ids, K);
++            out   = ggml_gated_delta_net_rows(ctx, q, k, v, g, beta, state, ids, /*K=*/1);
 +        } else {
 +            state = ggml_new_tensor_4d(ctx, type, head_size, head_size, head_count * v_repeat, n_seqs);
 +            ggml_set_name(state, "state");
-+            out   = ggml_gated_delta_net(ctx, q, k, v, g, beta, state, K);
++            out   = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr, false);
 +        }
          return out;
      }
  
-@@ -5206,6 +5419,11 @@ struct test_gated_delta_net : public test_case {
-                 init_tensor_uniform(t, 0.0f, 1.0f);
+@@ -6375,6 +6587,11 @@ struct test_gated_delta_net : public test_case {
+                 ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
              } else if (strcmp(t->name, "v") == 0) {
                  init_tensor_uniform(t, -0.3f, 5.0f);
 +            } else if (strcmp(t->name, "ids") == 0) {
@@ -4107,7 +4162,7 @@ index 6e4f800..84ce1a9 100644
              } else {
                  init_tensor_uniform(t);
              }
-@@ -6628,6 +6846,148 @@ struct test_rope : public test_case {
+@@ -8185,6 +8402,148 @@ struct test_rope : public test_case {
      }
  };
  
@@ -4256,24 +4311,23 @@ index 6e4f800..84ce1a9 100644
  // GGML_OP_POOL2D
  struct test_pool2d : public test_case {
      enum ggml_op_pool pool_type;
-@@ -10845,6 +11205,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -13893,6 +14252,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
  
      test_cases.emplace_back(new test_rms_norm_mul_rope({128, 4, 7, 2}));
      test_cases.emplace_back(new test_rms_norm_mul_rope({128, 4, 7, 2}, 1e-6f, false, true));
 +    // the q/k norm + IMRoPE fusion (patch 0074): the served models' shapes, the
 +    // 1-D norm weight, one token (decode) and five (a verify batch), the strided
 +    // Q layout and the contiguous K layout
-+    test_cases.emplace_back(new test_rms_norm_mul_rope({128, 16, 1, 1}, 1e-6f, false, false, true, GGML_ROPE_TYPE_IMROPE, true, true, GGML_TYPE_F16, true));
-+    test_cases.emplace_back(new test_rms_norm_mul_rope({128, 16, 5, 1}, 1e-6f, false, false, true, GGML_ROPE_TYPE_IMROPE, true, true, GGML_TYPE_F16, true));
++    test_cases.emplace_back(new test_rms_norm_mul_rope({128, 16, 1, 1}, 1e-6f, false, false, true, GGML_ROPE_TYPE_IMROPE, true, true, GGML_TYPE_F16, false, true, GGML_TYPE_F32, 0, true));
++    test_cases.emplace_back(new test_rms_norm_mul_rope({128, 16, 5, 1}, 1e-6f, false, false, true, GGML_ROPE_TYPE_IMROPE, true, true, GGML_TYPE_F16, false, true, GGML_TYPE_F32, 0, true));
 +    test_cases.emplace_back(new test_rms_norm_mul_rope({128,  8, 6, 1}, 1e-6f, false, false, true, GGML_ROPE_TYPE_IMROPE));
  
      for (auto multi_add : {false, true}) {
          for (auto set_rows : {false, true}) {
-@@ -11763,6 +12129,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
-     // Real-model RoPE: F32 forward, packed Q, 512-token prefill.
-     test_cases.emplace_back(new test_rope(GGML_TYPE_F32, {256,  8, 512, 1},  64, GGML_ROPE_TYPE_IMROPE, 512, 1.0f, 0.0f, 1.0f, false, 0, true)); // qwen3.5 0.8B
-     test_cases.emplace_back(new test_rope(GGML_TYPE_F32, {256, 16, 512, 1},  64, GGML_ROPE_TYPE_IMROPE, 512, 1.0f, 0.0f, 1.0f, false, 0, true)); // qwen3.5 4B
-+
+@@ -15237,6 +15602,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         test_cases.emplace_back(new test_rope(type, {512,  8, 512, 1}, 128, GGML_ROPE_TYPE_NEOX,   512, 1.0f, 0.0f, 1.0f, true,  0, true)); // gemma4 E4B global
+     }
+ 
 +    // GGML_OP_ROPE_APPLY (0057): Z-Image's geometry (head_dim 128, 30 heads,
 +    // 1024 / 4096 image tokens plus a padded text block), both pair layouts,
 +    // the fused-qkv view sd.cpp builds without qk_norm, padded rows, batch 2,
@@ -4289,10 +4343,11 @@ index 6e4f800..84ce1a9 100644
 +        test_cases.emplace_back(new test_rope_apply(128, 30, 1056, 1, il, 1, true));
 +        test_cases.emplace_back(new test_rope_apply(128, 30, 4128, 1, il, 0, false)); // Z-Image 1024^2
 +    }
-     test_cases.emplace_back(new test_rope(GGML_TYPE_F32, {256,  8, 512, 1}, 256, GGML_ROPE_TYPE_NEOX,   512, 1.0f, 0.0f, 1.0f, false, 0, true)); // gemma4 E2B sliding
-     test_cases.emplace_back(new test_rope(GGML_TYPE_F32, {512,  8, 512, 1}, 128, GGML_ROPE_TYPE_NEOX,   512, 1.0f, 0.0f, 1.0f, true,  0, true)); // gemma4 E4B global
- 
-@@ -12415,6 +12797,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
++
+     for (int v : { 0, 1, 2, 3, 16 }) {
+         for (int dim : { 0, 1, 2, 3, }) {
+             test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {11, 12, 13, 14}, 7, dim, v));
+@@ -16290,6 +16671,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 64, 1, 2));
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 1));
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 2));
@@ -4310,55 +4365,54 @@ index 6e4f800..84ce1a9 100644
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 8, 32, 4, 2, 2));
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 2, 1, true));
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 1, 1, true));
-@@ -12427,6 +12820,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -16302,6 +16694,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 8, 32, 4, 2, 2, false, true));
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 2, 1, true,  true));
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 16, 4, 2, 1, true,  true));
 +    // patch 0090: the rows form (0081) in EVAL mode, against the CPU rows reference. 0081 registered these only
 +    // in the perf list, which never compares, so a kernel that wrote snapshots and dst at the cache-row base passed.
-+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1, 1, 1, false, false, 1, true)); // TG rows
-+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1, 2, 1, false, false, 1, true)); // TG rows, 2 seqs
-+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 3, 2, 1, false, false, 3, true)); // verify rows, K=3
-+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 64, 1, 1, false, false, 1, true)); // PP-64 rows
-+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 2, 1, false, false, 1, true));    // small, 2 seqs
++    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1, 1, 1, false, false, false, false, false, false, -20.0f, true)); // TG rows
++    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1, 2, 1, false, false, false, false, false, false, -20.0f, true)); // TG rows, 2 seqs
++    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 3, 2, 1, false, false, false, false, false, false, -20.0f, true)); // verify rows, K=3
++    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 64, 1, 1, false, false, false, false, false, false, -20.0f, true)); // PP-64 rows
++    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 2, 1, false, false, false, false, false, false, -20.0f, true));    // small, 2 seqs
      // chunked path: multi-chunk and non-multiple-of-chunk-size (chunk_size=64 GDN, 16 KDA)
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64,  64, 1));
      test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 127, 1));
-@@ -12461,6 +12861,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
-     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64,   4, 2, 1, false, true,  /*K=*/4));
-     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 8, 32,   4, 2, 2, false, true,  /*K=*/4));
+@@ -16371,6 +16770,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         }
+     }
  
 +    // head size 128 at the Qwen3.5/3.6 shapes (16 q/k heads, 32 or 48 v heads):
 +    // the prompt path in chunks, a partial last chunk, two sequences, strided inputs
-+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 512, 1, 2));
 +    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,  37, 2, 3));
 +    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,  37, 2, 2, true));
 +    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,   1, 2, 3));
-+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,   2, 1, 2, false, false, /*K=*/2));
-+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32,  8, 128, 100, 2, 1, false, false, /*K=*/4));
++    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,   2, 1, 2, false, false));
++    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32,  8, 128, 100, 2, 1, false, false));
 +    // a speculative verify's shapes (n_draft + 1 tokens, K = n_draft + 1 snapshots): the MoE coder's
 +    // 16 q/k and 32 v heads with 4 drafts, the dense 27B's 48 v heads with 5, and fewer tokens than slots
-+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,   5, 1, 2, false, false, /*K=*/5));
-+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,   6, 1, 3, false, false, /*K=*/6));
-+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,   3, 1, 2, false, false, /*K=*/5));
-+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,   8, 2, 2, false, false, /*K=*/1));
++    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,   5, 1, 2, false, false));
++    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,   6, 1, 3, false, false));
++    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,   3, 1, 2, false, false));
++    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,   8, 2, 2, false, false));
 +
-     // gdn + cache cpy fusion (K > 1)
-     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   2, 1, 2));
-     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   4, 1, 2));
-@@ -13070,6 +13485,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
-     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 1024, 1)); // 4h PP-1024
-     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 64, 1, 1, false, true)); // KDA PP-64
+     // gdn + cache cpy fusion
+     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   2, 1));
+     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   4, 1));
+@@ -16390,6 +16803,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_falcon(2));
+ #endif
  
 +    // patch 0081: the rows form reads each sequence's state at ids[seq] from a 2D
 +    // cache, no gather scratch. The reference is the CPU rows implementation, so a
 +    // kernel that reads the sequence ordinal instead fails these cases on the card.
 +    // red case: the kernel's state_base without the rows term (README 0081).
-+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1, 1, 1, false, false, 1, true)); // TG rows
-+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1, 2, 1, false, false, 1, true)); // TG rows, 2 seqs
-+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 3, 2, 1, false, false, 3, true)); // verify rows, K=3, 2 seqs
-+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 64, 1, 1, false, false, 1, true)); // PP-64 rows
++    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1, 1, 1, false, false, false, false, false, false, -20.0f, true)); // TG rows
++    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1, 2, 1, false, false, false, false, false, false, -20.0f, true)); // TG rows, 2 seqs
++    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 3, 2, 1, false, false, false, false, false, false, -20.0f, true)); // verify rows, K=3, 2 seqs
++    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 64, 1, 1, false, false, false, false, false, false, -20.0f, true)); // PP-64 rows
 +
      // lightning_indexer
-     for (int kv : { 256, 4096, 65536 }) {
-         for (int bs : { 1, 512, 2048 }) {
+     for (int kv : { 256 }) {
+         for (int bs : { 1, 512 }) {

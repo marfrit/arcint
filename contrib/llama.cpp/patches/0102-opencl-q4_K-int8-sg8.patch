@@ -1,18 +1,10 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Markus Fritsche <mfritsche@reauktion.de>
-Date: Fri, 6 Nov 2026 15:15:09 +0000
-Subject: [PATCH] 0102-opencl-q4_K-int8-sg8
-
----
- ggml/src/ggml-opencl/ggml-opencl.cpp          |  94 ++++++++++-----
- .../ggml-opencl/kernels/mul_mm_q40_i8_sg8.cl  | 108 +++++++++++++++++-
- 2 files changed, 170 insertions(+), 32 deletions(-)
+0102: 0102-opencl-q4_K-int8-sg8
 
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 5405f30..d09d96e 100644
+index 321abf579..58af90717 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -1203,6 +1203,7 @@ struct ggml_backend_opencl_context {
+@@ -1382,6 +1382,7 @@ struct ggml_backend_opencl_context {
      cl_kernel kernel_mul_mm_kq2d_q40_i8   = nullptr;   // and on int8 DPAS
      cl_kernel kernel_mul_mm_q40_i8_sg8    = nullptr;   // Alchemist: Q4_0 on int8 DPAS, packed activations
      cl_kernel kernel_mul_mm_q8_i8_sg8     = nullptr;   // and Q8_0
@@ -20,7 +12,7 @@ index 5405f30..d09d96e 100644
      cl_kernel kernel_quant_i8_sg8         = nullptr;
      int       kq40_sg8_tm = 32, kq40_sg8_wg = 8;
      cl_kernel kernel_mul_mm_f16w_f16      = nullptr;   // F16 / BF16 weights on the XMX tiles
-@@ -2677,6 +2678,10 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -4384,6 +4385,10 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
                          cl_int e3 = CL_SUCCESS;
                          cl_kernel k8 = clCreateKernel(q40_prog, "kernel_mul_mm_q8_0_i8_sg8", &e3);
                          if (e3 == CL_SUCCESS) backend_ctx->kernel_mul_mm_q8_i8_sg8 = k8;
@@ -31,7 +23,7 @@ index 5405f30..d09d96e 100644
                          backend_ctx->kq40_sg8_tm = tm8; backend_ctx->kq40_sg8_wg = wg8;
                      } else {
                          if (err == CL_SUCCESS) CL_CHECK(clReleaseKernel(kg));
-@@ -29131,6 +29136,29 @@ static bool ggml_cl_mul_mm_kq_few(ggml_backend_opencl_context * backend_ctx, con
+@@ -38479,6 +38484,29 @@ static bool ggml_cl_mul_mm_kq_few(ggml_backend_opencl_context * backend_ctx, con
      return true;
  }
  
@@ -61,7 +53,7 @@ index 5405f30..d09d96e 100644
  // Intel: a K-quant weight times more than 4 f32 columns -- the columns as
  // f16, the weights dequantized to f16 per work-group tile, fp16 DPAS on the
  // XMX units (mul_mm_kq_f16.cl).
-@@ -29141,6 +29169,40 @@ static bool ggml_cl_mul_mm_kq_f16(ggml_backend_opencl_context * backend_ctx, con
+@@ -38489,6 +38517,40 @@ static bool ggml_cl_mul_mm_kq_f16(ggml_backend_opencl_context * backend_ctx, con
      if (ti < 0 || ncols <= 4 || !ggml_cl_kq_mul_mat_shape(src0, src1, dst)) {
          return false;
      }
@@ -102,7 +94,7 @@ index 5405f30..d09d96e 100644
      // Xe2: the 2D-block GEMM where its surfaces are wide enough (a 2D block
      // read wants at least 64 bytes a row: Q5_K's high bits are 32 bytes a
      // block, Q6_K's scales 16)
-@@ -29308,21 +29370,7 @@ static bool ggml_cl_mul_mat_q4_0_xmx(ggml_backend_opencl_context * backend_ctx,
+@@ -38656,21 +38718,7 @@ static bool ggml_cl_mul_mat_q4_0_xmx(ggml_backend_opencl_context * backend_ctx,
                  const int tp = CEIL_DIV(ncols, tmi) * tmi;
                  ggml_tensor_extra_cl * extra1 = (ggml_tensor_extra_cl *)src1->extra;
                  const cl_ulong offset1 = extra1->offset + src1->view_offs;
@@ -125,7 +117,7 @@ index 5405f30..d09d96e 100644
                  cl_kernel ki = backend_ctx->kernel_mul_mm_q40_i8_sg8;
                  cl_uint a = 0;
                  CL_CHECK(clSetKernelArg(ki, a++, sizeof(cl_mem),   &e->q));
-@@ -29714,21 +29762,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+@@ -39067,21 +39115,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
              const int tp = CEIL_DIV(ncols, tmi) * tmi;
              ggml_tensor_extra_cl * extra1 = (ggml_tensor_extra_cl *)src1->extra;
              const cl_ulong offset1 = extra1->offset + src1->view_offs;
@@ -149,7 +141,7 @@ index 5405f30..d09d96e 100644
              cl_uint a = 0;
              CL_CHECK(clSetKernelArg(ki, a++, sizeof(cl_mem),   &e0->q));
 diff --git a/ggml/src/ggml-opencl/kernels/mul_mm_q40_i8_sg8.cl b/ggml/src/ggml-opencl/kernels/mul_mm_q40_i8_sg8.cl
-index dcbc9fa..ff90b50 100644
+index dcbc9fab7..ff90b50dc 100644
 --- a/ggml/src/ggml-opencl/kernels/mul_mm_q40_i8_sg8.cl
 +++ b/ggml/src/ggml-opencl/kernels/mul_mm_q40_i8_sg8.cl
 @@ -33,8 +33,8 @@
@@ -278,6 +270,3 @@ index dcbc9fa..ff90b50 100644
 +        }
 +    }
 +}
--- 
-2.47.3
-

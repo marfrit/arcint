@@ -1,19 +1,10 @@
 Attention at depth
 
-Folded from the old patches: 0007, 0008, 0015, 0016, 0017, 0018, 0019, 0020, 0028, 0037, 0038, 0039, 0040, 0041, 0045, 0048, 0088, 0089.
-
-Flash attention on Intel: decode split, DPAS prompt attention (dpas, dpas2, sg8 variants, split-KV), quantized KV, the GQA decode kernels with searched tiles, the int8 QK path.
-
-The old patch files (named in FOLDED.md) are history; the section for each old number
-in contrib/llama.cpp/README.md still describes its measurements. This file is the
-diff between the tree after the previous folded patch and the tree after this one;
-the sum of all folded patches is byte-identical to the old series applied in order.
-
 diff --git a/ggml/src/ggml-opencl/CMakeLists.txt b/ggml/src/ggml-opencl/CMakeLists.txt
-index f12eea9..ee0812f 100644
+index 83152bffd..ea959361a 100644
 --- a/ggml/src/ggml-opencl/CMakeLists.txt
 +++ b/ggml/src/ggml-opencl/CMakeLists.txt
-@@ -62,6 +62,23 @@ function(ggml_opencl_add_kernel KNAME)
+@@ -134,6 +134,23 @@ function(ggml_opencl_add_kernel KNAME)
      endif ()
  endfunction()
  
@@ -37,7 +28,7 @@ index f12eea9..ee0812f 100644
  set(GGML_OPENCL_KERNELS
      add
      add_id
-@@ -222,6 +239,9 @@ set(GGML_OPENCL_KERNELS
+@@ -392,6 +409,9 @@ set(GGML_OPENCL_KERNELS
      ssm_conv
      ssm_scan
      gated_delta_net
@@ -48,10 +39,10 @@ index f12eea9..ee0812f 100644
      sum_rows
      cumsum
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index c9d38c0..25b13e6 100644
+index ff7f99314..57476781b 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -46,6 +46,7 @@ typedef const void * (*get_adreno_bin_kernel_func_t)(
+@@ -47,6 +47,7 @@ typedef const void * (*get_adreno_bin_kernel_func_t)(
  #include <string>
  #include <cmath>
  #include <map>
@@ -59,7 +50,7 @@ index c9d38c0..25b13e6 100644
  #include <memory>
  #include <charconv>
  #include <mutex>
-@@ -506,6 +507,8 @@ struct ggml_opencl_fa_kernels {
+@@ -512,6 +513,8 @@ struct ggml_opencl_fa_kernels {
      std::map<std::pair<int, int>, cl_kernel> f32_f16_split_k_img;    // DK=512 prefill split, K via image1d_buffer_t
      std::map<std::pair<int, int>, cl_kernel> f32_f16_q1;
      std::map<std::pair<int, int>, cl_kernel> f32_f16_q1_split;       // flash-decoding K-split
@@ -68,7 +59,7 @@ index c9d38c0..25b13e6 100644
      // vec decode
      std::map<std::pair<int, int>, cl_kernel> f32_f16_q1_vec;
      bool f32_f16_vec_512_attempted = false;
-@@ -766,6 +769,7 @@ struct ggml_backend_opencl_context {
+@@ -783,6 +786,7 @@ struct ggml_backend_opencl_context {
      ggml_cl_buffer prealloc_moe_combine_w;
      ggml_cl_buffer prealloc_kq_xq;   // q8_1 activation of the K-quant matvec: int8 codes
      ggml_cl_buffer prealloc_f32_splitk;   // K slices of the skinny F32 GEMM (ggml_cl_mul_mat_f32_skinny)
@@ -76,10 +67,10 @@ index c9d38c0..25b13e6 100644
      ggml_cl_buffer prealloc_kq_xd;   // per-32 scale (float)
      ggml_cl_buffer prealloc_kq_xs;   // per-32 sum (float)
      // what the activation buffers hold, and the graph count that dates it
-@@ -1177,6 +1181,29 @@ struct ggml_backend_opencl_context {
-     // [size_idx][kda][tgpp] where size_idx: 0=S_V=16, 1=32, 2=64, 3=128; kda: 0 or 1.
+@@ -1357,6 +1361,29 @@ struct ggml_backend_opencl_context {
+     // [size_idx][kda][tgpp][replay] where size_idx: 0=S_V=16, 1=32, 2=64, 3=128; kda: 0 or 1.
      // tgpp 0 = TG variant (COLS_PER_LANE_GROUP=1), tgpp 1 = prefill variant (COLS_PER_LANE_GROUP=4).
-     cl_kernel kernel_gated_delta_net_f32[4][2][2] = {};
+     cl_kernel kernel_gated_delta_net_f32[4][2][2][2] = {};
 +    // Intel, prompt attention on the XMX units (flash_attn_dpas.cl; SG 16 or 8)
 +    // [0] head size 256, [1] 128
 +    cl_kernel kernel_fa_dpas_dk[2] = {};
@@ -106,7 +97,7 @@ index c9d38c0..25b13e6 100644
      cl_kernel kernel_ssm_scan_f32 = nullptr;
      cl_kernel kernel_ssm_scan_f32_mamba2_d128 = nullptr;
      cl_kernel kernel_ssm_scan_f32_mamba2_d256 = nullptr;
-@@ -4266,6 +4293,348 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -6157,6 +6184,348 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
          GGML_LOG_CONT(".");
      }
  
@@ -455,7 +446,7 @@ index c9d38c0..25b13e6 100644
      // moe_combine (fused router-weight mul + cross-expert sum)
      {
      #ifdef GGML_OPENCL_EMBED_KERNELS
-@@ -6121,6 +6490,9 @@ static std::string ggml_opencl_fa_compile_opts(ggml_backend_opencl_context * bac
+@@ -9176,6 +9545,9 @@ static std::string ggml_opencl_fa_compile_opts(ggml_backend_opencl_context * bac
  
      if (backend_ctx->gpu_family == INTEL) {
          opts += " -D FA_SG=32";
@@ -465,7 +456,7 @@ index c9d38c0..25b13e6 100644
      }
  
      const bool is_split = variant == FA_VARIANT_F32_F16_SPLIT ||
-@@ -6626,6 +6998,22 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
+@@ -9693,6 +10065,22 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
                  backend_ctx->fa.f32_f16_q1_split[{dk, dv}] = k_split;
                  ggml_opencl_log_fa_kernel_spill(backend_ctx, k_split, "flash_attn_f32_f16_q1_split", dk, dv);
              }
@@ -488,7 +479,7 @@ index c9d38c0..25b13e6 100644
              // q1_vec decode kernel (DV-split + subgroup reduce)
              cl_kernel k_q1_vec = clCreateKernel(prog, "flash_attn_f32_f16_q1_vec", &err);
              if (err == CL_SUCCESS) {
-@@ -20356,6 +20744,36 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -26757,6 +27145,36 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
      const int n_head_kv = k->ne[2];
      const int n_batch = q->ne[3];
  
@@ -525,7 +516,7 @@ index c9d38c0..25b13e6 100644
  #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
      if (ggml_cl_adreno_xmem_attn_can_use(backend_ctx, q, k, dst)) {
          ggml_cl_adreno_xmem_attn_run(backend, q, k, dst);
-@@ -20380,6 +20798,15 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -26781,6 +27199,15 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
      const bool is_mixed = q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16;
      const bool is_q8_0 = q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0;
      const bool is_q4_0 = q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_Q4_0 && v->type == GGML_TYPE_Q4_0;
@@ -541,7 +532,7 @@ index c9d38c0..25b13e6 100644
  
  #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
      if (use_fa_bin_kernels_prefill(backend_ctx, q, k, v)) {
-@@ -20529,6 +20956,7 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -26945,6 +27372,7 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
      max_bias      = params[1];
      logit_softcap = params[2];
  
@@ -549,7 +540,7 @@ index c9d38c0..25b13e6 100644
      bool use_q1_vec = false;
      bool use_q1_vec_mq = false;
      bool use_local_tile = false;
-@@ -20641,6 +21069,360 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -27057,6 +27485,360 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
      ggml_cl_flash_attn_reconstruct_aos(backend_ctx, v, temp_v_aos,
                                         v_data_device, offset_v, v_nb1, v_nb2, v_nb3);
  
@@ -910,7 +901,7 @@ index c9d38c0..25b13e6 100644
      // currently FA kernels support KV cache with f16, f32, q4_0 and q8_0.
      // there two cases that these kernels cannot cover,
      //   1. KV cache types are q4_0 or q8_0, but the FA kernels fail to compile
-@@ -20650,7 +21432,7 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -27066,7 +27848,7 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
      // For q4_0 or q8_0 cases that fail kernel compilation, dequant happens in GPU;
      // for types that do not have FA kernels, dequant happens on host.
      if (!use_native_q8_0_q1 && !use_native_q8_0 &&
@@ -919,7 +910,7 @@ index c9d38c0..25b13e6 100644
          // for q4_0, q8_0 FA kernels that fail to compile
          bool k_done = false;
          bool v_done = false;
-@@ -20881,6 +21663,51 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -27297,6 +28079,51 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
              fd_mq_wg   = 64;
          }
      }
@@ -971,7 +962,7 @@ index c9d38c0..25b13e6 100644
      if (fd_k_split == NULL &&
          n_q >= 1 && n_q <= fd_max_n_q && n_kv >= FD_MIN_N_KV && !is_causal &&
          d_head_q <= FD_MAX_DK &&
-@@ -21016,8 +21843,21 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -27432,8 +28259,21 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
          int fd_max_splits   = use_fd_mq ? FD_MQ_MAX_SPLITS   : FD_MAX_SPLITS;
          if (fd_env_kv_per_split > 0) { fd_kv_per_split = fd_env_kv_per_split; }
          if (fd_env_max_splits   > 0) { fd_max_splits   = fd_env_max_splits; }
@@ -994,7 +985,7 @@ index c9d38c0..25b13e6 100644
          if (n_splits > fd_max_splits) { n_splits = fd_max_splits; }
          if (use_fd_mq_decode) {
              const size_t wg_per_split = (size_t) n_head_kv * n_batch;
-@@ -21043,6 +21883,11 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -27459,6 +28299,11 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
                  pool.allocate(backend_ctx->context, partial_size_bytes);
              }
              partial_buffer = pool.buffer;
@@ -1006,7 +997,7 @@ index c9d38c0..25b13e6 100644
          } else {
              temp_partial.data = clCreateBuffer(backend_ctx->context, CL_MEM_READ_WRITE,
                                                 partial_size_bytes, NULL, &err);
-@@ -21127,13 +21972,20 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -27543,13 +28388,20 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
  
          // MQ split kernel uses MQ_NSG_SPLIT subgroups and one WG per (kv_head, batch, split)
          // matches Q1_WG_SIZE * NSG (MQ_GQA=4 -> 256; MQ_GQA=8 -> 192)
@@ -1030,7 +1021,7 @@ index c9d38c0..25b13e6 100644
          cl_kernel k_merge = backend_ctx->fa.f32_merge.at(dk_dv);
 diff --git a/ggml/src/ggml-opencl/kernels/fa_gqa_i8_ops.inc b/ggml/src/ggml-opencl/kernels/fa_gqa_i8_ops.inc
 new file mode 100644
-index 0000000..fbfb6ce
+index 000000000..fbfb6cedf
 --- /dev/null
 +++ b/ggml/src/ggml-opencl/kernels/fa_gqa_i8_ops.inc
 @@ -0,0 +1,87 @@
@@ -1123,7 +1114,7 @@ index 0000000..fbfb6ce
 +#endif
 diff --git a/ggml/src/ggml-opencl/kernels/flash_attn_dpas.cl b/ggml/src/ggml-opencl/kernels/flash_attn_dpas.cl
 new file mode 100644
-index 0000000..9a29458
+index 000000000..9a29458ea
 --- /dev/null
 +++ b/ggml/src/ggml-opencl/kernels/flash_attn_dpas.cl
 @@ -0,0 +1,699 @@
@@ -1828,7 +1819,7 @@ index 0000000..9a29458
 +#endif  // SG == 8
 diff --git a/ggml/src/ggml-opencl/kernels/flash_attn_dpas2.cl b/ggml/src/ggml-opencl/kernels/flash_attn_dpas2.cl
 new file mode 100644
-index 0000000..0eb4baf
+index 000000000..0eb4bafed
 --- /dev/null
 +++ b/ggml/src/ggml-opencl/kernels/flash_attn_dpas2.cl
 @@ -0,0 +1,434 @@
@@ -2267,7 +2258,7 @@ index 0000000..0eb4baf
 +}
 +#endif
 diff --git a/ggml/src/ggml-opencl/kernels/flash_attn_f32_f16.cl b/ggml/src/ggml-opencl/kernels/flash_attn_f32_f16.cl
-index d1cc148..c50f421 100644
+index d1cc14801..c50f42146 100644
 --- a/ggml/src/ggml-opencl/kernels/flash_attn_f32_f16.cl
 +++ b/ggml/src/ggml-opencl/kernels/flash_attn_f32_f16.cl
 @@ -2771,5 +2771,266 @@ __kernel void flash_attn_f32_merge(
@@ -2539,7 +2530,7 @@ index d1cc148..c50f421 100644
  #endif  // !FA_PREFILL_ONLY (decode kernels)
 diff --git a/ggml/src/ggml-opencl/kernels/flash_attn_gqa_dpas.cl b/ggml/src/ggml-opencl/kernels/flash_attn_gqa_dpas.cl
 new file mode 100644
-index 0000000..6c2961a
+index 000000000..6c2961a67
 --- /dev/null
 +++ b/ggml/src/ggml-opencl/kernels/flash_attn_gqa_dpas.cl
 @@ -0,0 +1,442 @@
@@ -2986,7 +2977,7 @@ index 0000000..6c2961a
 +    }
 +}
 diff --git a/ggml/src/ggml-opencl/kernels/mul_mm_kq_f16.cl b/ggml/src/ggml-opencl/kernels/mul_mm_kq_f16.cl
-index 0274822..57189f1 100644
+index 02748223d..57189f1dd 100644
 --- a/ggml/src/ggml-opencl/kernels/mul_mm_kq_f16.cl
 +++ b/ggml/src/ggml-opencl/kernels/mul_mm_kq_f16.cl
 @@ -119,6 +119,35 @@ constant char kvalues_iq4nl[16] = {
@@ -3457,10 +3448,10 @@ index 0274822..57189f1 100644
  
  __attribute__((intel_reqd_sub_group_size(SG)))
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 4e540c4..f902b42 100644
+index 3250c100c..61e58d66d 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -8678,6 +8678,62 @@ struct test_flash_attn_ext_large_logits : public test_flash_attn_ext {
+@@ -11007,6 +11007,62 @@ struct test_flash_attn_ext_bias_indexed : public test_case {
      }
  };
  
@@ -3523,7 +3514,7 @@ index 4e540c4..f902b42 100644
  // GGML_OP_CROSS_ENTROPY_LOSS
  struct test_cross_entropy_loss : public test_case {
      const ggml_type type;
-@@ -11948,6 +12004,57 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15538,6 +15594,57 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          }
      }
  
@@ -3581,7 +3572,7 @@ index 4e540c4..f902b42 100644
      // asymmetric head_dim (hsk != hsv) with one or both sides not 64-aligned
      test_cases.emplace_back(new test_flash_attn_ext(72, 64, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
      test_cases.emplace_back(new test_flash_attn_ext(64, 72, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
-@@ -12087,6 +12194,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15832,6 +15939,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
  
      // FLASH_ATTN_EXT: large logits
      test_cases.emplace_back(new test_flash_attn_ext_large_logits( 64,  64, 16, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
@@ -3601,10 +3592,10 @@ index 4e540c4..f902b42 100644
      test_cases.emplace_back(new test_flash_attn_ext_large_logits(128, 128,  8, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
      test_cases.emplace_back(new test_flash_attn_ext_large_logits(256, 256,  4, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
      test_cases.emplace_back(new test_flash_attn_ext_large_logits(256, 256,  4, {4, 1}, 1024, 75, true, false, 0, 10.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
-@@ -12290,6 +12410,56 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
- static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
-     std::vector<std::unique_ptr<test_case>> test_cases;
- 
+@@ -16253,6 +16373,56 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+     // Qwen3.8-Flash-Next pooled indexer prefill.
+     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_F32));
+     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_Q4_0));
 +    // prompt attention at depth, Mistral Small 24B's geometry (head size 128,
 +    // 32 query heads on 8)
 +    for (int64_t kv : {4096, 16384}) {

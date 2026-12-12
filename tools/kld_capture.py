@@ -66,6 +66,39 @@ WHAT THIS TOOL DOES NOT KNOW
 Every path is an argument. The reference binary, the model and the corpus live
 on the measurement host and none of their locations belong in a public
 repository; the tool hashes whatever it is handed and records the hashes.
+
+--------------------------------------------------------------------------
+THE BASE ARM'S FIXED ENVIRONMENT
+--------------------------------------------------------------------------
+
+The one launch this tool makes is the CPU base of a KL comparison, and three
+switches of the llama.cpp series change what a base computes:
+GGML_OPENCL_DEPTH_MIX, GGML_OPENCL_LOOP_CONTROL and GGML_OPENCL_FA_PORT. The
+child therefore always runs with all three at the exact text 0, whatever the
+caller's shell holds:
+
+  * unset, or set to exactly 0: the child gets 0;
+  * set to any other text (1, on, an empty string, " 0"): REFUSED, exit 3.
+    Nothing is overridden: a caller who set a switch meant something by it,
+    and a base made without it would carry the caller's label and not the
+    caller's switch.
+
+The block is printed once a run and recorded in the manifest as `base_env`.
+
+THE BASE IS ALSO PROVEN CPU-ONLY, not assumed. Before a real launch the tool
+runs the reference binary's own `--list-devices` once, under the child's
+environment, and refuses (exit 3) a binary that lists any non-CPU device, and
+a listing it cannot read: a nonzero exit, a binary that does not start, no
+answer within 60 seconds, an output that is not exactly the header and
+`(none)`. The command carries `-ngl 0 --no-op-offload`, and the manifest
+records the listing that was judged as `base_devices`. `--dry-run` launches
+nothing, so it skips the probe and says so: a dry run checks the environment
+and does not prove the binary.
+
+What this tool cannot know is the environment and the binary an EXISTING
+capture was made with. A capture file made before this block existed is not
+changed and not re-judged; its manifest has neither `base_env` nor
+`base_devices`, and that absence is all it says.
 """
 import argparse
 import hashlib
@@ -108,6 +141,58 @@ LIKELY_BYTES_PER_TOKEN = 4.0
 
 class CaptureRefusal(RuntimeError):
     """A capture that would be taken but could not serve the gate."""
+
+
+# THE BASE ARM'S FIXED ENVIRONMENT. Three switches of the llama.cpp series
+# change what a base computes, so the child a capture launches runs with all
+# three at the exact text 0; a caller's other text is refused, never
+# overridden.
+BASE_ENV_BLOCK = (("GGML_OPENCL_DEPTH_MIX", "0"),
+                  ("GGML_OPENCL_LOOP_CONTROL", "0"),
+                  ("GGML_OPENCL_FA_PORT", "0"))
+BASE_ENV_REFUSAL_EXIT = 3
+
+# The probe's own deadline, read AT CALL TIME so a shorter one can be put in
+# its place without rebinding a default argument.
+BASE_PROBE_TIMEOUT_SECONDS = 60
+
+# What the pin's `--list-devices` prints: the header, then either the
+# `(none)` line (two leading blanks) or one such line per non-CPU device.
+BASE_DEVICES_HEADER = "Available devices:"
+BASE_DEVICES_NONE = "  (none)"
+
+
+class BaseEnvRefusal(RuntimeError):
+    """A base-arm launch refused before it could be proven CPU-only."""
+
+
+def base_env(inherited):
+    """The child's environment: the caller's mapping with the block forced.
+
+    A switch set to any text but the exact `0` is refused, not overridden: a
+    caller who set it meant something by it, and a base made without it would
+    carry the caller's label and not the caller's switch. The caller's mapping
+    is copied and never modified.
+    """
+    offenders = [(name, inherited[name]) for name, _ in BASE_ENV_BLOCK
+                 if name in inherited and inherited[name] != "0"]
+    if offenders:
+        named = ", ".join(f"{name}={value!r}" for name, value in offenders)
+        block = " ".join(f"{name}={value}" for name, value in BASE_ENV_BLOCK)
+        raise BaseEnvRefusal(
+            f"base arm: {named} in the environment. The CPU base runs only "
+            f"with {block} (each unset or the exact text 0): a base made with "
+            f"one of these switches on is not a base. Unset it or set it to 0.")
+    env = dict(inherited)
+    for name, value in BASE_ENV_BLOCK:
+        env[name] = value
+    return env
+
+
+def base_env_line():
+    """The block, as the one stdout line a run prints for it."""
+    return ("[kld-capture] base env (fixed, base arm only): "
+            + " ".join(f"{name}={value}" for name, value in BASE_ENV_BLOCK))
 
 
 def rows_past_boundary(n_ctx, boundary=QSA_BOUNDARY_TOKENS):
@@ -275,6 +360,55 @@ def git_head(path):
     return out.stdout.strip() or None if out.returncode == 0 else None
 
 
+def probe_base_devices(reference_bin, env):
+    """The reference binary's own `--list-devices`, judged, or a refusal.
+
+    ONE call a run, under the environment the capture child will get: the
+    proof is the binary's own listing, not an assumption about it. Only the
+    exactly-CPU listing (the header and `  (none)`) passes; a listed non-CPU
+    device refuses, and a listing that cannot be read -- a nonzero exit, a
+    binary that does not start, no answer in time, an rc-0 output that is not
+    that pair -- refuses too, because it proves nothing. The function prints
+    nothing; stdout stays the caller's.
+    """
+    try:
+        proc = subprocess.run([reference_bin, "--list-devices"],
+                              capture_output=True, text=True, env=env,
+                              timeout=BASE_PROBE_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        raise BaseEnvRefusal(
+            f"base arm: {reference_bin} --list-devices failed (rc timeout); "
+            f"a CPU-only base cannot be proven")
+    except OSError:
+        raise BaseEnvRefusal(
+            f"base arm: {reference_bin} --list-devices failed (rc not run); "
+            f"a CPU-only base cannot be proven")
+    if proc.returncode != 0:
+        raise BaseEnvRefusal(
+            f"base arm: {reference_bin} --list-devices failed "
+            f"(rc {proc.returncode}); a CPU-only base cannot be proven")
+    lines = proc.stdout.splitlines()
+    devices = []
+    if BASE_DEVICES_HEADER in lines:
+        after = lines[lines.index(BASE_DEVICES_HEADER) + 1:]
+        for line in after:
+            if not line.startswith("  "):
+                continue
+            text = line[2:]
+            if line == BASE_DEVICES_NONE or text == "":
+                continue
+            devices.append(text)
+    if devices:
+        raise BaseEnvRefusal(
+            f"base arm: {reference_bin} lists a non-CPU device, so the base "
+            f"would not be CPU-only: {devices[0]}")
+    if lines != [BASE_DEVICES_HEADER, BASE_DEVICES_NONE]:
+        raise BaseEnvRefusal(
+            f"base arm: {reference_bin} --list-devices failed (rc 0); "
+            f"a CPU-only base cannot be proven")
+    return lines
+
+
 def build_command(args):
     """The `llama-perplexity` invocation, as a list. Separate from running it
     so the tests can read the command without a model on disk."""
@@ -286,11 +420,14 @@ def build_command(args):
         "-b", str(args.batch),
         "--chunks", str(args.chunks),
         "-t", str(args.threads),
+        "-ngl", "0",
+        "--no-op-offload",
         "--kl-divergence-base", args.out,
     ]
 
 
-def manifest(args, sides, started, elapsed, returncode, stderr_tail):
+def manifest(args, sides, started, elapsed, returncode, stderr_tail,
+             base_devices=None):
     """Everything needed to attribute this capture later, hashes included.
 
     The capture file itself is hashed too. It is the artifact; a manifest that
@@ -330,6 +467,8 @@ def manifest(args, sides, started, elapsed, returncode, stderr_tail):
             "bytes": os.path.getsize(args.out) if os.path.exists(args.out) else 0,
             "sha256": sha256_file(args.out) if os.path.exists(args.out) else None,
         },
+        "base_env": dict(BASE_ENV_BLOCK),
+        "base_devices": base_devices,
         "stderr_tail": stderr_tail,
     }
 
@@ -356,7 +495,8 @@ def main(argv=None):
                         "default and the manifest records null rather than "
                         "a figure nobody waited for")
     p.add_argument("--dry-run", action="store_true",
-                   help="run every check and print the command, run nothing")
+                   help="run every check except the device probe, print the "
+                        "command, run nothing")
     args = p.parse_args(argv)
 
     below, at_or_above = check_capture_serves_both_sides(
@@ -367,24 +507,31 @@ def main(argv=None):
             f"for a capture to contain anything.")
     check_corpus_long_enough(args.corpus, args.n_ctx)
 
+    env = base_env(os.environ)
+    devices = None if args.dry_run else probe_base_devices(
+        args.reference_bin, env)
+
     cmd = build_command(args)
     first, last, count = recorded_rows(args.n_ctx)
     print(f"[kld-capture] window {args.n_ctx}; a capture records rows "
           f"{first}..{last} ({count} of them, the second half only): "
           f"{below} below the QSA boundary {QSA_BOUNDARY_TOKENS}, "
           f"{at_or_above} at or above it")
+    if args.dry_run:
+        print("[kld-capture] base arm: device probe skipped (--dry-run)")
+    print(base_env_line())
     print("[kld-capture] " + " ".join(cmd))
     if args.dry_run:
         return 0
 
     started = time.time()
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
     elapsed = time.time() - started
     tail = "\n".join((proc.stderr or proc.stdout).splitlines()[-12:])
     print(tail)
 
     man = manifest(args, (below, at_or_above), started, elapsed,
-                   proc.returncode, tail)
+                   proc.returncode, tail, base_devices=devices)
     with open(args.out + ".manifest.json", "w") as fh:
         json.dump(man, fh, indent=2, sort_keys=True)
         fh.write("\n")
@@ -400,3 +547,6 @@ if __name__ == "__main__":
     except CaptureRefusal as exc:
         print(f"REFUSED: {exc}", file=sys.stderr)
         sys.exit(2)
+    except BaseEnvRefusal as exc:
+        print(f"REFUSED: {exc}", file=sys.stderr)
+        sys.exit(BASE_ENV_REFUSAL_EXIT)

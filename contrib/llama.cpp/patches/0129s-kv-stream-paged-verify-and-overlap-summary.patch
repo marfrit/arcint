@@ -1,7 +1,10 @@
+0129s: s kv stream paged verify and overlap summary
+
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 163e4c98c..35081b0dc 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -1320,6 +1320,11 @@
+@@ -1500,6 +1500,11 @@ struct ggml_backend_opencl_context {
          cl_ulong slot_off[2] = { 0, 0 };
          int issued_n = 0, fell_back = 0;
          bool fell_back_logged = false, summary_logged = false;
@@ -13,7 +16,7 @@ diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-op
      } fa_paged;
      int             kq_mm_sg = 16;
      ggml_cl_kq_tile kq_mm_plain, kq_mm_id;
-@@ -11691,6 +11696,20 @@
+@@ -15132,6 +15137,20 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
          }
          o.issued.assign(o.chain.size(), 0);
          o.cur = 0;
@@ -34,7 +37,7 @@ diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-op
      }
      backend_ctx->pair_perm_t = nullptr;
      if (backend_ctx->f16_copy_n != backend_ctx->f16_copy_n_logged) {
-@@ -23806,13 +23825,6 @@
+@@ -30220,13 +30239,6 @@ static void ggml_cl_fa_paged_overlap_after(ggml_backend_opencl_context * ctx, in
      if (o.consumed[parity]) { CL_CHECK(clReleaseEvent(o.consumed[parity])); o.consumed[parity] = nullptr; }
      CL_CHECK(clEnqueueMarkerWithWaitList(ctx->queue, 0, nullptr, &o.consumed[parity]));
      if (ni + 1 < (int) o.chain.size()) ggml_cl_fa_paged_overlap_issue(ctx, ni + 1, false);
@@ -48,7 +51,7 @@ diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-op
  }
  
  // 0123zzzzz3: the streamed pages of this attention layer, from the host store (USM host memory)
-@@ -23820,6 +23832,122 @@
+@@ -30234,6 +30246,122 @@ static void ggml_cl_fa_paged_overlap_after(ggml_backend_opencl_context * ctx, in
  // read them. Layer i's copies therefore run while layer i's own attention runs, and the slot layer
  // i+2 reuses is only overwritten after layer i's kernels were enqueued, so no two layers share a
  // slot's content at the time of their attention. The host store is read once per attention call.
@@ -171,7 +174,7 @@ diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-op
  static void ggml_cl_fa_kv_stream_pages(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * dst,
          cl_mem rk_aos_buf, cl_ulong rk_aos_off, cl_ulong rk_aos_nb1,
          cl_mem rv_aos_buf, cl_ulong rv_aos_off, cl_ulong rv_aos_nb1, int * overlap_parity, bool * overlap_copied) {
-@@ -24024,6 +24152,13 @@
+@@ -30438,6 +30566,13 @@ static void ggml_cl_fa_kv_stream_pages(ggml_backend_opencl_context * backend_ctx
                                            hv + (size_t) p*vb, nw, nw ? wl : NULL, NULL));
          }
      }

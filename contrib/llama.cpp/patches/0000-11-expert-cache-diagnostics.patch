@@ -1,17 +1,8 @@
 Expert-cache diagnostics
 
-Folded from the old patches: 0069, 0070, 0077.
-
-The expert routing trace, the learned-profile save and the alias-page tripwire.
-
-The old patch files (named in FOLDED.md) are history; the section for each old number
-in contrib/llama.cpp/README.md still describes its measurements. This file is the
-diff between the tree after the previous folded patch and the tree after this one;
-the sum of all folded patches is byte-identical to the old series applied in order.
-
 diff --git a/ggml/src/ggml-opencl/ggml-opencl-alias.h b/ggml/src/ggml-opencl/ggml-opencl-alias.h
 new file mode 100644
-index 0000000..cafd107
+index 000000000..cafd107b8
 --- /dev/null
 +++ b/ggml/src/ggml-opencl/ggml-opencl-alias.h
 @@ -0,0 +1,47 @@
@@ -63,7 +54,7 @@ index 0000000..cafd107
 +
 +#endif  // GGML_OPENCL_ALIAS_H
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 3ab9373..3bb7e34 100644
+index 559e7dad3..cda583ae8 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
 @@ -15,6 +15,7 @@
@@ -74,7 +65,7 @@ index 3ab9373..3bb7e34 100644
  // 0071: the int8 DPAS expert GEMM's dispatch rule, the same text the kernel gets
  #include "kernels/kq_i8_ops.inc"
  // 0072: the uniform-work-group rounding rule, shared with the device-free test
-@@ -85,6 +86,37 @@ typedef const void * (*get_adreno_bin_kernel_func_t)(
+@@ -93,6 +94,37 @@ typedef const void * (*get_adreno_bin_kernel_func_t)(
          }                                                           \
      } while (0)
  
@@ -112,7 +103,7 @@ index 3ab9373..3bb7e34 100644
  //------------------------------------------------------------------------------
  // OpenCL
  //------------------------------------------------------------------------------
-@@ -10415,6 +10447,47 @@ static void ggml_cl_topk_moe_fused(ggml_backend_t backend, ggml_cgraph * cgraph,
+@@ -13855,6 +13887,47 @@ static void ggml_cl_topk_moe_fused(ggml_backend_t backend, ggml_cgraph * cgraph,
      const cl_ulong offl = el->offset + logits->view_offs, offi = ei->offset + ids->view_offs, offw = ew->offset + w->view_offs;
      const cl_ulong nbl1 = logits->nb[1], nbi1 = ids->nb[1], nbw1 = w->nb[1];
      const int n_expert = (int) logits->ne[0], k = (int) ids->ne[0], n_tok = (int) logits->ne[1];
@@ -160,7 +151,7 @@ index 3ab9373..3bb7e34 100644
      float cmin = 0.0f, cmax = 0.0f;
      memcpy(&cmin, (const float *) n[7]->op_params + 0, sizeof(float));
      memcpy(&cmax, (const float *) n[7]->op_params + 1, sizeof(float));
-@@ -28625,6 +28698,12 @@ static bool ggml_cl_bank_stream(ggml_backend_opencl_context * ctx, const ggml_te
+@@ -37973,6 +38046,12 @@ static bool ggml_cl_bank_stream(ggml_backend_opencl_context * ctx, const ggml_te
          if (bs.q == nullptr) CL_CHECK((bs.q = clCreateCommandQueue(ctx->context, ctx->device, 0, &err), err));
          if (bs.ring.empty()) bs.ring.resize(K);   // kept across a relearn (it only grows)
          for (auto & b : bs.ring) b.allocate(ctx->context, bs.max_bytes);
@@ -174,7 +165,7 @@ index 3ab9373..3bb7e34 100644
          if (bs.used.empty())   bs.used.assign(K, nullptr);
          bs.holds.assign(K, -1);
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index d17a91b..b82ca4a 100644
+index 81e7c7848..12a0cfa73 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -36,9 +36,11 @@ set(LLAMA_CORE_SOURCES
@@ -190,7 +181,7 @@ index d17a91b..b82ca4a 100644
      llama-vocab.cpp
      unicode-data.cpp
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index e342424..f61c06a 100644
+index 4aa601387..d56cf2ba4 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -1,5 +1,6 @@
@@ -200,7 +191,7 @@ index e342424..f61c06a 100644
  
  #include "ggml.h"
  #include "llama-arch.h"
-@@ -1745,6 +1746,14 @@ const char * llama_context_slot_loan_state(llama_context * ctx) {
+@@ -1820,6 +1821,14 @@ const char * llama_context_slot_loan_state(llama_context * ctx) {
      return ctx->slot_loan_state();
  }
  
@@ -215,7 +206,7 @@ index e342424..f61c06a 100644
  // ARC-LAB: LLAMA_SYNC_TRIM bit mask (default 2 since patch 0094; 0 = upstream behaviour): 1 = skip a
  // context synchronize when the context queued nothing since its last one,
  // 2 = KV-cache rotation matrices kept on the device (llama-kv-cache.cpp),
-@@ -1773,6 +1782,12 @@ void llama_context::synchronize() {
+@@ -1848,6 +1857,12 @@ void llama_context::synchronize() {
  
      ggml_backend_sched_synchronize(sched.get());
  
@@ -228,7 +219,7 @@ index e342424..f61c06a 100644
      // FIXME: if multiple single tokens are evaluated without a synchronization,
      // the stats will be added to the prompt evaluation stats
      // this should only happen when using batch size 1 to evaluate a batch
-@@ -2750,6 +2765,12 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
+@@ -3091,6 +3106,12 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
  }
  
  int llama_context::decode(const llama_batch_ext & batch_inp) {
@@ -241,7 +232,7 @@ index e342424..f61c06a 100644
      if (!memory) {
          LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
          return encode(batch_inp);
-@@ -2982,8 +3003,84 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -3382,8 +3403,84 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
  
          const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
          if (res) {
@@ -327,7 +318,7 @@ index e342424..f61c06a 100644
              }
          }
          const int64_t dt_p0 = dt ? ggml_time_us() : 0;
-@@ -5745,6 +5842,15 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
+@@ -6260,6 +6357,15 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
      return ctx->memory_breakdown();
  }
  
@@ -344,10 +335,10 @@ index e342424..f61c06a 100644
      return ctx->get_cparams().ctx_other;
  }
 diff --git a/src/llama-context.h b/src/llama-context.h
-index 72dd4e3..9fa3787 100644
+index 263ec967e..8b55a0b43 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
-@@ -446,6 +446,20 @@ private:
+@@ -492,6 +492,20 @@ private:
  
      copy_experts_info copy_experts;
  
@@ -370,7 +361,7 @@ index 72dd4e3..9fa3787 100644
      int32_t n_reallocs_same = 0;
 diff --git a/src/llama-expert-cache-alias.h b/src/llama-expert-cache-alias.h
 new file mode 100644
-index 0000000..be667dc
+index 000000000..be667dc1b
 --- /dev/null
 +++ b/src/llama-expert-cache-alias.h
 @@ -0,0 +1,71 @@
@@ -446,7 +437,7 @@ index 0000000..be667dc
 +
 +#endif  // LLAMA_EXPERT_CACHE_ALIAS_H
 diff --git a/src/llama-expert-cache.cpp b/src/llama-expert-cache.cpp
-index 4fba5f4..2092d49 100644
+index 4fba5f43c..2092d495d 100644
 --- a/src/llama-expert-cache.cpp
 +++ b/src/llama-expert-cache.cpp
 @@ -1,10 +1,12 @@
@@ -1027,7 +1018,7 @@ index 4fba5f4..2092d49 100644
  
  llama_expert_cache_stats llama_expert_cache::stats() const {
 diff --git a/src/llama-expert-cache.h b/src/llama-expert-cache.h
-index e4cf02d..37d9de2 100644
+index e4cf02d19..37d9de2de 100644
 --- a/src/llama-expert-cache.h
 +++ b/src/llama-expert-cache.h
 @@ -34,10 +34,12 @@
@@ -1120,7 +1111,7 @@ index e4cf02d..37d9de2 100644
  // The layer whose down projection (as loaded) is `down_exps`, or null.
 diff --git a/src/llama-expert-profile.cpp b/src/llama-expert-profile.cpp
 new file mode 100644
-index 0000000..6a8d662
+index 000000000..6a8d66238
 --- /dev/null
 +++ b/src/llama-expert-profile.cpp
 @@ -0,0 +1,368 @@
@@ -1494,7 +1485,7 @@ index 0000000..6a8d662
 +}
 diff --git a/src/llama-expert-profile.h b/src/llama-expert-profile.h
 new file mode 100644
-index 0000000..cd413f4
+index 000000000..cd413f4c3
 --- /dev/null
 +++ b/src/llama-expert-profile.h
 @@ -0,0 +1,93 @@
@@ -1593,7 +1584,7 @@ index 0000000..cd413f4
 +                                       const std::vector<llama_expert_profile_swap> & pending, int phase);
 diff --git a/src/llama-expert-route-trace.cpp b/src/llama-expert-route-trace.cpp
 new file mode 100644
-index 0000000..2f6a1b1
+index 000000000..2f6a1b1ae
 --- /dev/null
 +++ b/src/llama-expert-route-trace.cpp
 @@ -0,0 +1,331 @@
@@ -1930,7 +1921,7 @@ index 0000000..2f6a1b1
 +}
 diff --git a/src/llama-expert-route-trace.h b/src/llama-expert-route-trace.h
 new file mode 100644
-index 0000000..b8e2256
+index 000000000..b8e22563a
 --- /dev/null
 +++ b/src/llama-expert-route-trace.h
 @@ -0,0 +1,163 @@
@@ -2098,10 +2089,10 @@ index 0000000..b8e2256
 +// process-wide in round 8: a layer split has a cache a card).
 +bool llama_expert_route_trace_rotate_now(const llama_expert_route_trace & t);
 diff --git a/src/llama-ext.h b/src/llama-ext.h
-index 94a36ba..ab8be70 100644
+index fc7e32d96..1402193c5 100644
 --- a/src/llama-ext.h
 +++ b/src/llama-ext.h
-@@ -98,6 +98,10 @@ LLAMA_API std::vector<ggml_backend_buffer_t> llama_memory_get_buffers(const llam
+@@ -125,6 +125,10 @@ LLAMA_API std::vector<ggml_backend_buffer_t> llama_memory_get_buffers(const llam
  // Useful for testing purposes.
  LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
  
@@ -2109,11 +2100,11 @@ index 94a36ba..ab8be70 100644
 +// request's end (campaign expert-foresight). A no-op when the trace is off.
 +LLAMA_API void llama_expert_route_trace_flush(struct llama_context * ctx);
 +
- // Set whether the context outputs nextn embeddings or not
- // If masked == true,  output the embeddings only for the tokens with batch.logits != 0
- // If masked == false, output the embeddings for all tokens in the batch regardless of batch.logits
+ // skip copying the unmasked nextn rows to the host for the next decodes (the graph is unchanged): a
+ // caller that knows it will not read them (a draft context's prompt catch-up) saves the transfer
+ LLAMA_API void llama_set_embeddings_nextn_skip(struct llama_context * ctx, bool skip);
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index c46092c..89b1cab 100644
+index 62a2fc8f2..f7955044f 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -1,4 +1,5 @@
@@ -2122,7 +2113,7 @@ index c46092c..89b1cab 100644
  #include "llama-expert-cache.h"
  
  #include "llama-impl.h"
-@@ -1455,6 +1456,7 @@ void llm_graph_result::reset() {
+@@ -1698,6 +1699,7 @@ void llm_graph_result::reset() {
  
      t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
      std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
@@ -2130,9 +2121,9 @@ index c46092c..89b1cab 100644
  
      t_sampled.clear();
      t_sampled_ids = nullptr;
-@@ -2352,6 +2354,44 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
-     //call early so that topk-moe can be used
-     ggml_build_forward_expand(gf, weights);
+@@ -2666,6 +2668,44 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+     const llama_moe_cache_lookup cache = (moe_cache == nullptr || (down_exps && llama_expert_cache_lookup(down_exps) != nullptr)) ? llama_moe_cache_lookup{} :
+         moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn }, selected_experts);
  
 +    // the trace's MTP block: its routed ids as an output, read back by
 +    // llama-context.cpp after the graph. Only an MTP context, only when the
@@ -2176,11 +2167,11 @@ index c46092c..89b1cab 100644
  
      if (weight_before_ffn) {
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index 6e89a39..808aecb 100644
+index 47f9914b3..deacf0bf1 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
-@@ -948,6 +948,11 @@ public:
-     ggml_tensor * get_embd_pooled() const { return t_embd_pooled; }
+@@ -1046,6 +1046,11 @@ public:
+     ggml_tensor * get_embd_span()   const { return t_embd_span; }
      ggml_tensor * get_h_nextn()     const { return t_h_nextn; }
  
 +    // the routed ids of a traced MTP block's MoE layers (il, tensor); empty
@@ -2191,7 +2182,7 @@ index 6e89a39..808aecb 100644
      ggml_tensor * get_layer_inp(int il) const { return t_layer_inp[il]; }
  
      ggml_cgraph  * get_gf()  const { return gf; }
-@@ -988,6 +993,7 @@ public:
+@@ -1089,6 +1094,7 @@ public:
      ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
  
      std::vector<ggml_tensor *> t_layer_inp;
@@ -2200,10 +2191,10 @@ index 6e89a39..808aecb 100644
      std::vector<ggml_tensor *> t_sampled;
      ggml_tensor *              t_sampled_ids = nullptr; // I32 [n_rows]: the same sampled ids in one tensor (one read-back), or null
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 6d32e41..30a8e01 100644
+index c9eac0f21..c283cf4fe 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -205,6 +205,19 @@ if (GGML_OPENCL AND NOT GGML_BACKEND_DL)
+@@ -208,6 +208,19 @@ if (GGML_OPENCL AND NOT GGML_BACKEND_DL)
      add_test(NAME test-opencl-kq-i8 COMMAND $<TARGET_FILE:test-opencl-kq-i8>)
  endif()
  
@@ -2225,7 +2216,7 @@ index 6d32e41..30a8e01 100644
  # a local size rounds its global size before enqueueing.
 diff --git a/tests/test-expert-cache-alias.cpp b/tests/test-expert-cache-alias.cpp
 new file mode 100644
-index 0000000..2b0e344
+index 000000000..2b0e344d6
 --- /dev/null
 +++ b/tests/test-expert-cache-alias.cpp
 @@ -0,0 +1,120 @@
@@ -2351,7 +2342,7 @@ index 0000000..2b0e344
 +}
 diff --git a/tests/test-opencl-alias.cpp b/tests/test-opencl-alias.cpp
 new file mode 100644
-index 0000000..f57d9d4
+index 000000000..f57d9d484
 --- /dev/null
 +++ b/tests/test-opencl-alias.cpp
 @@ -0,0 +1,122 @@

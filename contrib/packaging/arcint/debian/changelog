@@ -1,3 +1,204 @@
+arcint (1.9.3-1) trixie; urgency=medium
+
+  * CHANGE: --llama-allow-spill limits the spill: a start that misses the
+    card by more than the budget is refused (1.9.2 compared the budget
+    with the host's free memory only).
+  * FIX: a looped Flash-Next runs all of its adapters; five sites were
+    left out without a message.
+  * FIX (OpenCL): f16 SCALE runs on the card again (0405 dropped).
+  * NEW (OpenCL): GPT-OSS's Q5_0 file on card kernels (0466-0487).
+  * CHANGE: one form of indexed attention bias, upstream's (0443).
+
+ -- Markus Fritsche <mfritsche@reauktion.de>  Fri, 11 Dec 2026 09:00:00 +0100
+
+arcint (1.9.2-1) trixie; urgency=medium
+
+  * NEW: GPT-OSS's Harmony chat format: the analysis channel goes to
+    reasoning_content, call blocks are parsed as tool calls (a turn
+    that stops on the call marker is a complete call), a replayed call
+    turn carries its reasoning in the template's thinking field.
+  * NEW: the looped Qwen models load (0406-0427); a looped 27B is the
+    27B agent; --llama-qwen35-loop-passes sets the served pass count
+    (opt-in, default one pass); --loop-passes on llama-perplexity and
+    llama-bench (0428).
+  * NEW: a reasoning_effort outside a template's closed set maps to the
+    nearest level with one WARN (medium -> high); a word with no level
+    is a 400 naming the set; /props reasoning_effort_set.
+  * CHANGE: a host with more than one card refuses a start without
+    --device (or ZE_AFFINITY_MASK); --llama-allow-spill takes a budget
+    in GiB (a bare flag fails at parse).
+  * FIX (OpenCL): the copy kernels carry the destination coordinates
+    instead of four 64-bit divides an element (0429); Inkling's
+    residual-stack writes take the rows copy kernel (0432); the indexed
+    bias table declares its layout (0430); Adreno skip ids below zero
+    (0431).
+  * NEW (OpenCL): Q5_0 experts on MUL_MAT_ID (0436), GET_ROWS bf16
+    (0437), the MoE bias+GLU decode fusion, the dense matvec bias
+    epilogue and the GPT-OSS routing tops (0438-0440); a failed CL call
+    names its op (0433); free memory from the card's used figure (0434).
+  * FIX (OpenCL): Inkling's F32 K=16 product gets its own kernel (0441)
+    and its conv + add sites fuse (0442): both DOWNGRADE lines gone.
+  * Tests: 0435 and the cells of each patch (287 patches).
+
+ -- Markus Fritsche <mfritsche@reauktion.de>  Thu, 10 Dec 2026 09:00:00 +0100
+
+arcint (1.9.1-1) trixie; urgency=medium
+
+  * CHANGE: Inkling 2 is served again: 0365 puts one bias on the indexed
+    attention op, and 1.9.0's refusal of inkling2 / inkling2_loop at load
+    is lifted. Known: Inkling's CSV task flips at temperature 0 (10/10
+    with the model card's sampling on both builds); decode at 4k -8.1 %
+    on the B70 (greedy; DSpark acceptance lower in that cell; not located
+    yet, work in 1.9.2; a separate profiled request shows a verify step's
+    f32 copy and an FWHT rotation costing more kernel time).
+  * FIX: Qwen4-35B-A3B's reasoning lands in reasoning_content (a prompt
+    that ends on the bare think opener starts inside the block).
+  * NEW: --tool-call-cut item|text (default item): a tool call the turn
+    ends inside is the turn's last call, flagged incomplete; the
+    Responses route marks the response incomplete with a reason.
+  * FIX: the tools block keeps the key order the client sent; minja's
+    `in` on a sequence tests membership by equality.
+  * FIX (OpenCL): skipped expert ids below zero leave their rows zero on
+    every arm (0356, 0366, 0368); the f16 SCALE kernels' tail (0363); the
+    f16 ADD kernels round once (0364); the fused top-k arm is not claimed
+    for grouped experts (0367); a failed FA variant stops by name (0358);
+    the MUL_MAT_ID type switch stops for a type without an arm (0359);
+    the DSA indexer cache's arguments (0357).
+  * NEW (opt-in): GGML_OPENCL_CONV_STORE, the conv state store as one op
+    (0362); GGML_OP_CONV_STATE_STORE renumbers the ops after DYN_CONV:
+    tools built against the 1.9.0 headers must be rebuilt.
+  * Tests: 0351, 0355, 0361 and their cells (250 patches).
+
+ -- Markus Fritsche <mfritsche@reauktion.de>  Tue, 08 Dec 2026 09:00:00 +0100
+
+arcint (1.9.0-1) trixie; urgency=medium
+
+  * CHANGE: llama.cpp pin 3e4dfa8 -> 74e7f44 (2026-12-03), the patch
+    series ported and re-exported onto it (235 patches); 0135, 0216 and
+    0240 dropped as upstream carries them (GGML_OPENCL_ARGMAX=0 left with
+    0240). Tools built against the 1.8.4 headers must be rebuilt.
+  * NEW: Qwen4-35B-A3B's own chat template renders (minja gains Jinja's
+    sort filter; sort and float are reserved template-context keys).
+  * CHANGE (no switch): 9-15 column products with f16 / bf16 weights
+    (0400) and with f32 weights of 257 to 1,024 rows (0401) run on the
+    few-column kernels instead of the generic GEMM; their DOWNGRADE keys
+    are gone.
+  * FIX (port): IQ3_XXS, IQ1_M and IQ4_XS stay in GGUF blocks on the
+    card (0000-02); one FA kernel object per NULL-argument pattern
+    (0296a); the ordered top-k sets its own kernel arguments (0241);
+    Inkling 2 Mini's depth mix reads upstream's orientation (0206).
+  * CHANGE: Inkling 2 is not supported in 1.9.0: arcint refuses the
+    inkling2 architecture at load ("start refused: Inkling 2 is not
+    supported in 1.9.0 (new llama.cpp base); use arcint 1.8.4"). Keep
+    Inkling 2 on 1.8.4 until 1.9.1.
+  * FIX (port): the FA port slot keeps the dense table layout (0353);
+    rs_rep_n is not created under the GDN record replay (0354); ARGSORT
+    in descending order takes the stock kernel again (0403); SILU and
+    SCALE on f16 are declined by the OpenCL backend (0404, 0405).
+  * CHANGE: a refused prefix cut prints one WARN line
+    ("prefix reuse refused: ...").
+  * Also the development entries since 1.8.4 (CHANGELOG.md): the Inkling
+    2 Mini code defaults, the conv tail default, the grouped expert
+    verify, the 2D-block int8 expert GEMM, the dynamic-tap convolutions
+    as one op and the Fusionator trace (all opt-in), Responses
+    continuations from stored ids, the slot loan's begin refusal.
+
+ -- Markus Fritsche <mfritsche@reauktion.de>  Mon, 07 Dec 2026 09:00:00 +0100
+
+arcint (1.8.4-1) trixie; urgency=medium
+
+  * NEW (opt-in): Inkling 2 Mini's DSpark drafter behind
+    --llama-dflash-gguf (a drafter converted by
+    tools/inkling2_dspark_to_gguf.py; patches 0214-0218, 0240-0243b, 0245,
+    0246): --llama-dflash N (1-7), --llama-dflash-kv,
+    --llama-dflash-shortlist K (absent: 512 for a DSpark drafter, 0 the
+    full chain), --llama-dflash-shortlist-probe FILE. Lossless by
+    verification. Several lanes need --lane-ctx (a lane can otherwise
+    draft nothing in a step).
+  * NEW (opt-in, default off): GGML_OPENCL_FA_DEC27=1, a decode
+    flash-attention kernel reading a q8_0 K / q4_0 V cache in place for
+    the dense 27B hybrid's 4 to 8-row verify, from 8,192 keys on (0227).
+  * CHANGE (no switch): OpenCL takes F32 ARGMAX nodes
+    (GGML_OPENCL_ARGMAX=0 leaves them to the CPU); /props carries
+    dflash.kind.
+  * FIX (no switch): a partial write into a q8_0 / q4_0 tensor on OpenCL
+    is refused instead of converting from short data (0230); a range or a
+    repeated whole write into an already split tensor goes into its
+    planes instead of being dropped (0231).
+  * CHANGE: test-backend-ops exits 1 when it tested nothing (a -b naming
+    no device, no case run) and 77 with only the CPU; three OpenCL device
+    tests exit 77 without a device (0229, 0250).
+  * CHANGE: under GGML_OPENCL_KQ_MM_ID_I8 a refused GEMM-size batch prints
+    a named DOWNGRADE line a key, counted in /props (0233).
+  * FIX: a GGML_OPENCL_GDN_INTEL override with a misaligned second local
+    chunk falls back to the defaults (0228); the FA port gate refuses an
+    unaligned bias-table view (0232).
+
+ -- Markus Fritsche <mfritsche@reauktion.de>  Sun, 29 Nov 2026 12:00:00 +0100
+
+arcint (1.8.3-1) trixie; urgency=medium
+
+  * FIX: context checkpoints at q8_0 / q4_0 K/V for a sliding-window cache
+    on OpenCL (Inkling 2 Mini, Dory with --llama-swa-window): patch 0209
+    writes the restored cells, so the 1.8.1 refusal is lifted where the
+    llama.cpp tree carries it (every release build).
+  * NEW: --tool-grammar for Inkling 2 Mini (after mainline's lazy grammar,
+    stricter: no raw control byte in a JSON string, args an object); the
+    Inkling parser's log line names the reject reason.
+  * NEW: a nameless tool result is given its call's name for Inkling's
+    template; /props checkpoints names the refusal only where it applies.
+  * FIX: the relative-bias flash attention falls back instead of aborting
+    when the GQA decode variant cannot be built (0212).
+  * NEW (opt-in, defaults unchanged): Xe2 switches for Inkling 2 Mini,
+    patches 0220-0226 (dense Q8_0 2D-block GEMM, the fused loop controller,
+    the 64-pair int8 expert tile, the FA port's key split, the FA port at
+    q8_0:q4_0); GGML_OPENCL_LOOP_CONTROL=f32 fuses from one row, decode
+    steps included.
+  * FIX: on speculative units (MTP, DFlash2) with --loop-guard the think
+    tracker saw every accepted draft token twice once the loop guard's
+    door was open (its budget advanced at twice the rate); the verify walk
+    now makes one observation per emitted token.
+  * FIX: the chat-template engine leaked memory on every render of a
+    template that defines a macro (every production template): a
+    reference cycle in the macro scope and in tojson's key sorter.
+
+ -- Markus Fritsche <mfritsche@reauktion.de>  Fri, 27 Nov 2026 16:00:00 +0100
+
+arcint (1.8.2-1) trixie; urgency=medium
+
+  * FIX: Inkling 2 Mini's tokenizer takes a whole-word vocabulary entry
+    whole (ignore_merges for the inkling2 pre, patch 0210): 337 words were
+    split, so a served conversation re-read its prompt and such prompts
+    were tokenized differently from training.
+  * FIX: tool call ids are unique across the turns of a conversation (they
+    restarted at call_0 every response; Inkling's template then rewrote
+    earlier text and the prompt was re-read).
+
+ -- Markus Fritsche <mfritsche@reauktion.de>  Wed, 25 Nov 2026 15:40:00 +0100
+
+arcint (1.8.1-1) trixie; urgency=medium
+
+  * FIX: a checkpoint resume with a q8_0 or q4_0 K/V cache on the OpenCL
+    backend restored the cells' positions but not their bytes (a view
+    write into a q8_0 / q4_0 tensor returned without writing); on Inkling
+    2 Mini the sliding-window layers attended stale keys and values after
+    a resume. The write now lands (0209).
+  * NEW DEFAULTS: the spill guard refuses a start that does not fit the
+    card (--llama-allow-spill restores 1.8.0's start); admission by tier
+    (no architecture refused at load; Gemma 4 E4B, Granite 8B and Mistral
+    Small 24B become "runs"); request fields 1.8.0 ignored: 15 answer 400
+    where a silent loss would change the answer, 19 are ignored with one
+    warning per field; default-on OpenCL paths (0156-0159, 0167-0180).
+  * NEW: --llama-swa-window (the window-sized SWA cache with checkpoint
+    resume, 0153); Inkling 2 Mini's opt-in prefill switches
+    (GGML_OPENCL_KQ_MM_ID_I8_WIDE, GGML_OPENCL_CPY_TRANSPOSE,
+    GGML_OPENCL_FA_PORT with q8_0 K/V, GGML_OPENCL_DEPTH_MIX); the dense
+    Qwen4 27B plumbing (0161-0165).
+  * Every ggml tensor is 64 bytes larger (0193): rebuild tools built
+    against this tree's headers, RPC servers and clients together.
+
+ -- Markus Fritsche <mfritsche@reauktion.de>  Wed, 25 Nov 2026 11:55:00 +0100
+
 arcint (1.8.0-1) trixie; urgency=medium
 
   * NEW: Thinking Machines' Inkling 2 Mini (inkling2_loop) on libllama: the

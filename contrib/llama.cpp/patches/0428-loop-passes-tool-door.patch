@@ -1,0 +1,251 @@
+From 0000000000000000000000000000000000000001 Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Tue, 8 Dec 2026 20:20:00 +0100
+Subject: [PATCH] 0428: the tools' door onto the loop's pass count
+
+The engine owns the pass count of a looped context (llama_set_loop_passes,
+llama_get_loop_passes), but the two tools that load a context and measure it --
+llama-perplexity and llama-bench -- had no way to set it. A tool run of a looped
+artifact therefore always measured one pass (or the file's own default through
+the graph), and a result table could not say which pass count its row ran.
+
+The door is a flag, not a context parameter: 0 means "make no call at all", so a
+model that is not looped walks exactly the path it walked before this patch. A
+non-zero count is applied right after the context exists and before the first
+decode, and the public setter's answer is checked: it returns false when the
+count is outside the model's reserved and supported range (it logs the reason),
+and both tools then exit non-zero instead of measuring a count they did not get.
+
+llama-bench's row carries the count the context actually runs
+(llama_get_loop_passes at the row's creation), not the parameter: an absent flag
+must print the context's count, never a fake 0 next to a loop that ran. The value
+is in every machine format through test::get_fields, and a markdown table gains a
+loop column when the flag moved the count away from its default.
+
+llama-bench parses its own argv (it does not use llama.cpp's common parser), so
+the count is taken there as well; the common parser carries the option for the
+examples that load a context (perplexity, bench) with the domains the other
+integer options use: N >= 0, a negative refused.
+
+Evidence class `code`: llama_set_loop_passes' refusal is src/llama-context.cpp's
+own domain check (reserved range, then the supported graph count); a non-zero
+count is applied before any decode in both tools.
+
+---
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -1697,6 +1697,17 @@
+         }
+     ).set_env("LLAMA_ARG_KV_RESIDENT"));
+     add_opt(common_arg(
++        {"--loop-passes"}, "N",
++        "looped models: the pass count the next graphs run (0 = no call, the context keeps the file's "
++        "default; 1..llama_model_loop_passes_max). Refused when the context cannot run the count.",
++        [](common_params & params, int value) {
++            if (value < 0) {
++                throw std::invalid_argument(string_format("error: invalid loop-passes = %d\n", value));
++            }
++            params.loop_passes = value;
++        }
++    ).set_examples({LLAMA_EXAMPLE_PERPLEXITY, LLAMA_EXAMPLE_BENCH}));
++    add_opt(common_arg(
+         {"-ctxcp", "--ctx-checkpoints", "--swa-checkpoints"}, "N",
+         string_format("max number of context checkpoints to create per slot (default: %d)"
+             "[(more info)](https://github.com/ggml-org/llama.cpp/pull/15293)", params.n_ctx_checkpoints),
+diff --git a/common/common.h b/common/common.h
+--- a/common/common.h
++++ b/common/common.h
+@@ -477,6 +477,7 @@
+ struct common_params {
+     int32_t n_predict             =    -1; // max. number of new tokens to predict, -1 == no limit
+     int32_t n_ctx                 =     0; // context size, 0 == context the model was trained with
++    int32_t loop_passes           =     0; // looped models: passes the next graphs run, 0 == no call, keep the file's default
+     int32_t n_batch               =  2048; // logical batch size for prompt processing (must be >=32 to use BLAS)
+     int32_t n_ubatch              =   512; // physical batch size for prompt processing (must be >=32 to use BLAS)
+     int32_t n_keep                =     0; // number of tokens to keep from initial prompt
+diff --git a/tools/llama-bench/llama-bench.cpp b/tools/llama-bench/llama-bench.cpp
+--- a/tools/llama-bench/llama-bench.cpp
++++ b/tools/llama-bench/llama-bench.cpp
+@@ -371,6 +371,7 @@
+     int                              reps;
+     ggml_sched_priority              prio;
+     int                              delay;
++    int                              loop_passes;
+     bool                             verbose;
+     bool                             progress;
+     bool                             no_warmup;
+@@ -417,6 +418,7 @@
+     /* reps                 */ 5,
+     /* prio                 */ GGML_SCHED_PRIO_NORMAL,
+     /* delay                */ 0,
++    /* loop_passes          */ 0,
+     /* verbose              */ false,
+     /* progress             */ false,
+     /* no_warmup            */ false,
+@@ -434,6 +436,7 @@
+     printf("  -r, --repetitions <n>                       number of times to repeat each test (default: %d)\n", cmd_params_defaults.reps);
+     printf("  --prio <-1|0|1|2|3>                         process/thread priority (default: %d)\n", cmd_params_defaults.prio);
+     printf("  --delay <0...N> (seconds)                   delay between each test (default: %d)\n", cmd_params_defaults.delay);
++    printf("  --loop-passes <n>                           looped models: passes per graph, 0 = no call, the file's default (default: %d)\n", cmd_params_defaults.loop_passes);
+     printf("  -o, --output <csv|json|jsonl|md|sql>        output format printed to stdout (default: %s)\n", output_format_str(cmd_params_defaults.output_format));
+     printf("  -oe, --output-err <csv|json|jsonl|md|sql>   output format printed to stderr (default: %s)\n", output_format_str(cmd_params_defaults.output_format_stderr));
+     printf("  --list-devices                              list available devices and exit\n");
+@@ -507,6 +510,7 @@
+     params.numa                 = cmd_params_defaults.numa;
+     params.prio                 = cmd_params_defaults.prio;
+     params.delay                = cmd_params_defaults.delay;
++    params.loop_passes          = cmd_params_defaults.loop_passes;
+     params.progress             = cmd_params_defaults.progress;
+     params.no_warmup            = cmd_params_defaults.no_warmup;
+     params.offline              = cmd_params_defaults.offline;
+@@ -1009,6 +1013,16 @@
+                     break;
+                 }
+                 params.delay = std::stoi(argv[i]);
++            } else if (arg == "--loop-passes") {
++                if (++i >= argc) {
++                    invalid_param = true;
++                    break;
++                }
++                params.loop_passes = std::stoi(argv[i]);
++                if (params.loop_passes < 0) {
++                    invalid_param = true;
++                    break;
++                }
+             } else if (arg == "-o" || arg == "--output") {
+                 if (++i >= argc) {
+                     invalid_param = true;
+@@ -1184,6 +1198,7 @@
+     int                n_prompt;
+     int                n_gen;
+     int                n_depth;
++    int                loop_passes;
+     int                n_batch;
+     int                n_ubatch;
+     ggml_type          type_k;
+@@ -1332,6 +1347,7 @@
+                 /* .n_prompt              = */ n_prompt,
+                 /* .n_gen                 = */ 0,
+                 /* .n_depth               = */ nd,
++                /* .loop_passes           = */ params.loop_passes,
+                 /* .n_batch               = */ nb,
+                 /* .n_ubatch              = */ nub,
+                 /* .type_k                = */ tk,
+@@ -1370,6 +1386,7 @@
+                 /* .n_prompt              = */ 0,
+                 /* .n_gen                 = */ n_gen,
+                 /* .n_depth               = */ nd,
++                /* .loop_passes           = */ params.loop_passes,
+                 /* .n_batch               = */ nb,
+                 /* .n_ubatch              = */ nub,
+                 /* .type_k                = */ tk,
+@@ -1408,6 +1425,7 @@
+                 /* .n_prompt              = */ n_pg.first,
+                 /* .n_gen                 = */ n_pg.second,
+                 /* .n_depth               = */ nd,
++                /* .loop_passes           = */ params.loop_passes,
+                 /* .n_batch               = */ nb,
+                 /* .n_ubatch              = */ nub,
+                 /* .type_k                = */ tk,
+@@ -1479,6 +1497,7 @@
+     int                      n_prompt;
+     int                      n_gen;
+     int                      n_depth;
++    int                      loop_passes;
+     std::string              test_time;
+     std::vector<uint64_t>    samples_ns;
+ 
+@@ -1520,12 +1539,11 @@
+         n_prompt       = inst.n_prompt;
+         n_gen          = inst.n_gen;
+         n_depth        = inst.n_depth;
++        loop_passes    = (int) llama_get_loop_passes(ctx);   // what the context runs, not a fake 0 for an absent flag
+         // RFC 3339 date-time format
+         time_t t       = time(NULL);
+         std::strftime(buf, sizeof(buf), "%FT%TZ", gmtime(&t));
+         test_time = buf;
+-
+-        (void) ctx;
+     }
+ 
+     uint64_t avg_ns() const { return ::avg(samples_ns); }
+@@ -1576,7 +1594,7 @@
+             "tensor_buft_overrides",            "load_mode",     "lazy_mode",
+             "embeddings",
+             "no_op_offload",  "no_host",        "repack",        "fit_target",    "fit_min_ctx",
+-            "n_prompt",       "n_gen",          "n_depth",
++            "n_prompt",       "n_gen",          "n_depth",        "loop_passes",
+             "test_time",      "avg_ns",         "stddev_ns",     "avg_ts",         "stddev_ts"
+         };
+         return fields;
+@@ -1587,7 +1605,7 @@
+     static field_type get_field_type(const std::string & field) {
+         if (field == "build_number" || field == "n_batch" || field == "n_ubatch" || field == "n_threads" ||
+             field == "poll" || field == "model_size" || field == "model_n_params" || field == "n_gpu_layers" ||
+-            field == "main_gpu" || field == "n_prompt" || field == "n_gen" || field == "n_depth" || field == "avg_ns" ||
++            field == "main_gpu" || field == "n_prompt" || field == "n_gen" || field == "n_depth" || field == "loop_passes" || field == "avg_ns" ||
+             field == "stddev_ns" || field == "no_op_offload" || field == "n_cpu_moe" ||
+             field == "fit_target" || field == "fit_min_ctx" || field == "flash_attn") {
+             return INT;
+@@ -1679,6 +1697,7 @@
+                                             std::to_string(n_prompt),
+                                             std::to_string(n_gen),
+                                             std::to_string(n_depth),
++                                            std::to_string(loop_passes),
+                                             test_time,
+                                             std::to_string(avg_ns()),
+                                             std::to_string(stdev_ns()),
+@@ -2012,6 +2031,9 @@
+         if (params.fit_params_min_ctx.size() > 1 || params.fit_params_min_ctx != cmd_params_defaults.fit_params_min_ctx) {
+             fields.emplace_back("fit_min_ctx");
+         }
++        if (params.loop_passes != cmd_params_defaults.loop_passes) {
++            fields.emplace_back("loop_passes");
++        }
+         fields.emplace_back("test");
+         fields.emplace_back("t/s");
+ 
+@@ -2365,6 +2387,19 @@
+             return 1;
+         }
+ 
++        // the loop's pass count: 0 keeps the file's default and makes no call at all, so a model
++        // that is not looped walks exactly today's path. A count the context refuses exits the run:
++        // a row that named a loop it did not run is worse than no row.
++        if (inst.loop_passes != 0) {
++            if (!llama_set_loop_passes(ctx, (uint32_t) inst.loop_passes)) {
++                fprintf(stderr, "%s: error: --loop-passes %d was refused by the context\n",
++                        __func__, inst.loop_passes);
++                llama_free(ctx);
++                llama_model_free(lmodel);
++                return 1;
++            }
++        }
++
+         test t(inst, lmodel, ctx);
+         if (resize) {
+             t.n_batch  = n_tokens_max;
+diff --git a/tools/perplexity/perplexity.cpp b/tools/perplexity/perplexity.cpp
+--- a/tools/perplexity/perplexity.cpp
++++ b/tools/perplexity/perplexity.cpp
+@@ -2081,6 +2081,18 @@
+         return 1;
+     }
+ 
++    // the loop's pass count (--loop-passes): 0 keeps the file's default and makes no call at all,
++    // so a model that is not looped walks exactly the path it walked before this flag existed. A
++    // count the context refuses is not measured as something else: the API answers false with the
++    // reason, and the tool exits instead of writing a row that names a loop it did not run.
++    if (params.loop_passes != 0) {
++        if (!llama_set_loop_passes(ctx, (uint32_t) params.loop_passes)) {
++            LOG_ERR("%s: --loop-passes %d was refused by the context; nothing was measured\n",
++                    __func__, params.loop_passes);
++            return 1;
++        }
++    }
++
+     // test hook (not shipped): LLAMA_PPL_SEQ_WINDOWS=1 gives every sequence a cell window of n_ctx (0026)
+     if (getenv("LLAMA_PPL_SEQ_WINDOWS") != nullptr && params.n_parallel > 1) {
+         std::vector<uint32_t> w(params.n_parallel, (uint32_t) n_ctx);

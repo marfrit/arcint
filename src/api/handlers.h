@@ -244,6 +244,9 @@ struct PreparedChat {
     GenerationInput input;
     ToolSchemas     schemas;
     bool            parse_tool_calls = false;
+    // --tool-call-cut item (true, the default) or text (false), set from Config at
+    // prepare_from_chat; the routes and the streams read it at the turn's end.
+    bool            tool_call_cut_item = true;
     bool            think_open       = false;  // the prompt ended inside a think block
     bool            think_closed     = false;  // ... or right after one the template closed
     ChatDialect     dialect;                     // the loaded model's think tags and tool-call form (ModelStatus)
@@ -288,7 +291,10 @@ struct PreparedSpeech {
 
 // Everything that can be rejected happens here, before a single response byte
 // is committed — including the context-overflow 400 (§3.8).
-std::optional<HttpResult> prepare_chat(const Context& ctx, const nlohmann::json& body,
+// The chat body keeps the keys in the order the client sent them
+// (nlohmann::ordered_json), which is what the tool objects need to render as
+// sent; the other routes read the sorted nlohmann::json.
+std::optional<HttpResult> prepare_chat(const Context& ctx, const nlohmann::ordered_json& body,
                                        PreparedChat& out);
 // The half of prepare_chat that runs after the body is parsed: lane resolution,
 // the template default, render_chat, the sampler and the think state. The

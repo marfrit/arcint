@@ -1,14 +1,10 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: arcint <dev@arcint.invalid>
-Date: Sat, 14 Nov 2026 00:00:00 +0000
-Subject: [PATCH] 0123zzzzz3-kv-stream-per-layer-pages
+0123zzzzz3: 0123zzzzz3-kv-stream-per-layer-pages
 
----
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index c2074ec..6319c6e 100644
+index 45c136d8a..9e884e10f 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
-@@ -2544,6 +2544,17 @@ extern "C" {
+@@ -2365,6 +2365,17 @@ extern "C" {
              struct ggml_tensor * ring_k,
              struct ggml_tensor * ring_v);
  
@@ -27,10 +23,10 @@ index c2074ec..6319c6e 100644
      struct ggml_fa_page_run {
          int32_t page; // first logical page
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index 8fe0e22..1aef1e8 100644
+index 9049a6ac1..eb45b22f7 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
-@@ -9731,7 +9731,7 @@ static void ggml_compute_forward_flash_attn_ext_paged(
+@@ -9803,7 +9803,7 @@ static void ggml_compute_forward_flash_attn_ext_paged(
      }
  
      ggml_tensor d = *dst;
@@ -39,7 +35,7 @@ index 8fe0e22..1aef1e8 100644
          d.src[i] = nullptr;
      }
  
-@@ -9751,6 +9751,40 @@ static void ggml_compute_forward_flash_attn_ext_paged(
+@@ -9823,6 +9823,40 @@ static void ggml_compute_forward_flash_attn_ext_paged(
          const int64_t n_kv = pages->ne[0]*page_size;
          const int32_t * table = ggml_flash_attn_ext_get_pages(dst);
  
@@ -81,10 +77,10 @@ index 8fe0e22..1aef1e8 100644
          const size_t row_k = ggml_row_size(k->type, k->ne[0]);
          const size_t row_v = ggml_row_size(v->type, v->ne[0]);
 diff --git a/ggml/src/ggml-impl.h b/ggml/src/ggml-impl.h
-index 8f9775c..34bc169 100644
+index 29a4419ea..7c3c2fac1 100644
 --- a/ggml/src/ggml-impl.h
 +++ b/ggml/src/ggml-impl.h
-@@ -194,6 +194,9 @@ static void ggml_set_op_params_f32(struct ggml_tensor * tensor, uint32_t i, floa
+@@ -227,6 +227,9 @@ static void ggml_set_op_params_f32(struct ggml_tensor * tensor, uint32_t i, floa
  #define GGML_FA_SRC_RING_K      6
  #define GGML_FA_SRC_RING_V      7
  #define GGML_FA_SRC_TAG         8
@@ -95,10 +91,10 @@ index 8f9775c..34bc169 100644
  static inline const uint32_t * ggml_flash_attn_ext_get_ready(const struct ggml_tensor * t) {
      const uint32_t * p;
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index f0e8c6b..92ec575 100644
+index 89c7975ab..09f235437 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -12831,6 +12831,10 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+@@ -16642,6 +16642,10 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
              if (op->src[GGML_FA_SRC_TAG]) {
                  return false;
              }
@@ -109,7 +105,7 @@ index f0e8c6b..92ec575 100644
              if (op->src[GGML_FA_SRC_PAGES]) {
                  const ggml_tensor * q = op->src[0];
                  const ggml_tensor * k = op->src[1];
-@@ -23531,6 +23535,56 @@ static ggml_cl_fa_table ggml_cl_fa_table_row(ggml_backend_opencl_context * backe
+@@ -29945,6 +29949,56 @@ static ggml_cl_fa_table ggml_cl_fa_table_row(ggml_backend_opencl_context * backe
      return t;
  }
  
@@ -166,7 +162,7 @@ index f0e8c6b..92ec575 100644
  static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst) {
      const ggml_tensor * v = dst->src[2];
      const ggml_tensor * mask = dst->src[3];
-@@ -23550,6 +23604,9 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -29964,6 +30018,9 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
  
      ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
  
@@ -177,10 +173,10 @@ index f0e8c6b..92ec575 100644
      // paged K/V (0119): the attended length is the page table's pages * page_size,
      // not the pool's rows; 0122's GQA kernel resolves every row through the table
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 0c6b3cd..63ee87d 100644
+index 85c6afb24..10c0d0d9b 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
-@@ -5665,6 +5665,25 @@ void ggml_flash_attn_ext_set_pages(
+@@ -5788,6 +5788,25 @@ void ggml_flash_attn_ext_set_pages(
      a->src[GGML_FA_SRC_RING_V] = ring_v;
  }
  
@@ -207,10 +203,10 @@ index 0c6b3cd..63ee87d 100644
          struct ggml_tensor             * a,
          const struct ggml_fa_page_runs * runs) {
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 4cf648d..3be9906 100644
+index 892c16bdb..cb803a2a5 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -3305,12 +3305,17 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
+@@ -3676,12 +3676,17 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
          inp->kv_layout     = mctx_cur->kv_stream_layout();
          inp->self_kv_ring_k.assign(hparams.n_layer_all, nullptr);
          inp->self_kv_ring_v.assign(hparams.n_layer_all, nullptr);
@@ -228,7 +224,7 @@ index 4cf648d..3be9906 100644
          }
      }
  
-@@ -3430,9 +3435,14 @@ ggml_tensor * llm_graph_context::build_attn(
+@@ -3823,9 +3828,14 @@ ggml_tensor * llm_graph_context::build_attn(
          GGML_ASSERT(fa.op == LLM_FUSED_OP_FLASH_ATTN && fa.il == il);
          ggml_flash_attn_ext_set_pages(fa.tensor, inp->self_kv_pages, mctx_cur->kv_layer_index(il),
                  llama_kv_stream::page_size, inp->self_kv_ring_k[(size_t) il], inp->self_kv_ring_v[(size_t) il]);
@@ -242,12 +238,12 @@ index 4cf648d..3be9906 100644
 +        ggml_build_forward_expand(gf, inp->self_kv_plan);
      }
  
-     if (inp->self_v_rot) {
+     if (inp->self_v_rot[il]) {
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index b9abd0d..57d5933 100644
+index 1b950f138..9fee4d4a9 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
-@@ -393,6 +393,9 @@ public:
+@@ -464,6 +464,9 @@ public:
      ggml_tensor * self_kv_pages = nullptr;
      std::vector<ggml_tensor *> self_kv_ring_k;
      std::vector<ggml_tensor *> self_kv_ring_v;
@@ -258,7 +254,7 @@ index b9abd0d..57d5933 100644
  
      // note: these have to be copies because in order to be able to reuse a graph, its inputs
 diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
-index 4e77b3f..1a35c36 100644
+index 40036b84e..c2f7ecf91 100644
 --- a/src/llama-kv-cache.cpp
 +++ b/src/llama-kv-cache.cpp
 @@ -1,7 +1,5 @@
@@ -288,7 +284,7 @@ index 4e77b3f..1a35c36 100644
          stream_n_rows = stream_n_slots*llama_kv_stream::page_size;
          stream_n_ring = std::max<uint32_t>(1, n_pages > stream_n_slots ? n_pages - stream_n_slots : 1);
          this->stream_n_slots = stream_n_slots;
-@@ -3314,6 +3306,18 @@ ggml_tensor * llama_kv_cache_context::build_ring_v(ggml_context * ctx, int32_t i
+@@ -3628,6 +3620,18 @@ ggml_tensor * llama_kv_cache_context::build_ring_v(ggml_context * ctx, int32_t i
      return kv->build_ring_v(ctx, il);
  }
  
@@ -308,10 +304,10 @@ index 4e77b3f..1a35c36 100644
      kv->get_kv_stream()->set_input_pages(dst);
  }
 diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
-index e454a37..891cf74 100644
+index 6aa0b4bf6..37809bff8 100644
 --- a/src/llama-kv-cache.h
 +++ b/src/llama-kv-cache.h
-@@ -227,6 +227,12 @@ public:
+@@ -238,6 +238,12 @@ public:
      // a layer's ring slot as the attention reads it: [head, n_ring*256, kv heads, 1]
      ggml_tensor * build_ring_k(ggml_context * ctx, int32_t il) const;
      ggml_tensor * build_ring_v(ggml_context * ctx, int32_t il) const;
@@ -324,7 +320,7 @@ index e454a37..891cf74 100644
      // place the ubatch's pages and copy the streamed ones into the slots, before the graph
      void prepare_stream(const std::vector<uint32_t> & cells, uint32_t n_kv);
      ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
-@@ -477,6 +483,12 @@ public:
+@@ -506,6 +512,12 @@ public:
      ggml_tensor * build_input_kv_pages(ggml_context * ctx) const;
      ggml_tensor * build_ring_k(ggml_context * ctx, int32_t il) const;
      ggml_tensor * build_ring_v(ggml_context * ctx, int32_t il) const;
@@ -338,7 +334,7 @@ index e454a37..891cf74 100644
  
      ggml_type type_k() const;
 diff --git a/src/llama-kv-stream.cpp b/src/llama-kv-stream.cpp
-index c5deeb6..7eb2add 100644
+index c5deeb69e..7eb2add0a 100644
 --- a/src/llama-kv-stream.cpp
 +++ b/src/llama-kv-stream.cpp
 @@ -25,15 +25,36 @@ llama_kv_stream::llama_kv_stream(const std::vector<layer> & layers, uint32_t n_s
@@ -515,7 +511,7 @@ index c5deeb6..7eb2add 100644
          c += n;
      }
 diff --git a/src/llama-kv-stream.h b/src/llama-kv-stream.h
-index 5345c09..ce824d0 100644
+index 5345c09ef..ce824d050 100644
 --- a/src/llama-kv-stream.h
 +++ b/src/llama-kv-stream.h
 @@ -5,9 +5,11 @@

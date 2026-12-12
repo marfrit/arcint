@@ -1,0 +1,739 @@
+0274: diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index fa1c3494e..6aadc3e7e 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -1700,6 +1700,25 @@ extern "C" {
+     // norms stay nodes; a card bisect of the fold against the mix itself)
+     GGML_API bool ggml_depth_mix_fold_switch(const char * env_value);
+ 
++    // 0274: one text rule for Inkling 2 Mini's four switches. Every reader site hands its switch's
++    // per-switch function the canonical text of ggml_inkling_switch_env, so the four cannot
++    // disagree on what a text means and an unknown text is exactly the unset case (the same NULL).
++    enum ggml_inkling_switch {
++        GGML_INKLING_SWITCH_DEPTH_MIX = 0,
++        GGML_INKLING_SWITCH_LOOP_CONTROL,
++        GGML_INKLING_SWITCH_FA_PORT,
++        GGML_INKLING_SWITCH_FA_PORT_SPLIT,
++        GGML_INKLING_SWITCH_COUNT
++    };
++    // the variable's name, e.g. "GGML_OPENCL_DEPTH_MIX"
++    GGML_API const char * ggml_inkling_switch_name(enum ggml_inkling_switch sw);
++    // PURE: the canonical text of a switch's text. NULL for unset and for a text that is not a value
++    // (then *unknown is true); "1" for an on word, "0" for an off word; a mode word of this switch is
++    // returned in its lower-case spelling ("BF16" gives "bf16"). unknown may be NULL.
++    GGML_API const char * ggml_inkling_switch_value(enum ggml_inkling_switch sw, const char * env_value, bool * unknown);
++    // the process's value: getenv of the name through ggml_inkling_switch_value, and the WARN once a switch
++    GGML_API const char * ggml_inkling_switch_env(enum ggml_inkling_switch sw);
++
+     // what a launch reads and writes, from the node alone (no device): the strides the
+     // kernel is handed and the furthest byte each argument reaches past its tensor's own
+     // offset. The OpenCL dispatch binds exactly these, and a host replay of the kernel
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index efe92836b..480b24cb7 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -4310,6 +4310,22 @@ const char * ggml_depth_mix_refuse(const struct ggml_tensor * blocks, const stru
+     return NULL;
+ }
+ 
++// 0274 (stub: the text is handed on as it is, nothing is unknown, no line)
++const char * ggml_inkling_switch_name(enum ggml_inkling_switch sw) {
++    static const char * const names[GGML_INKLING_SWITCH_COUNT] = {
++        "GGML_OPENCL_DEPTH_MIX", "GGML_OPENCL_LOOP_CONTROL", "GGML_OPENCL_FA_PORT", "GGML_OPENCL_FA_PORT_SPLIT",
++    };
++    return names[sw];
++}
++const char * ggml_inkling_switch_value(enum ggml_inkling_switch sw, const char * env_value, bool * unknown) {
++    (void) sw;
++    if (unknown != NULL) { *unknown = false; }
++    return env_value;
++}
++const char * ggml_inkling_switch_env(enum ggml_inkling_switch sw) {
++    return ggml_inkling_switch_value(sw, getenv(ggml_inkling_switch_name(sw)), NULL);
++}
++
+ bool ggml_depth_mix_switch(const char * env_value) {
+ #if defined(INKLING_DFLT_RED) && INKLING_DFLT_RED == 5
+     (void) env_value;
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 2c5ca3814..bfb18e76d 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -559,6 +559,10 @@ target_compile_definitions(test-opencl-conv-add PRIVATE
+ # unit's value, not off - in the pure parse functions of ggml.c and of fa_port_gate.h, device-free
+ llama_build_and_test(test-inkling-defaults.cpp LINK ggml)
+ 
++# patch 0274: one text rule for the four Inkling switches - the canonical text, the unknown flag and
++# the switch's own functions on it, device-free (red until the parse helper is implemented)
++llama_build_and_test(test-inkling-switch-parse.cpp LINK ggml)
++
+ llama_build(test-export-graph-ops.cpp)
+ if (TARGET gguf-model-data)
+     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 9e79fd1f1..dc8cf10bf 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -9100,7 +9100,7 @@ struct test_loop_control : public test_case {
+     // chain's sums only: the norms as scales after the down product, one K-split order); the
+     // bf16 build (GGML_OPENCL_LOOP_CONTROL=bf16) rounds the activations to bf16 and gets its own
+     double max_nmse_err() override {
+-        const char * e = getenv("GGML_OPENCL_LOOP_CONTROL");
++        const char * e = ggml_inkling_switch_env(GGML_INKLING_SWITCH_LOOP_CONTROL);
+         return ggml_loop_control_mode(e) == 2 ? 1e-4 : 1e-6;
+     }
+ 
+@@ -12435,7 +12435,7 @@ struct test_flash_attn_ext : public test_case {
+         auto env = [](const char * n) { const char * e = getenv(n); return e ? atoi(e) : 0; };
+         const int force = env("GGML_OPENCL_FA_PORT_SPLIT_FORCE"), cap = env("GGML_OPENCL_FA_PORT_SPLIT_MAX");
+         const int minblk = env("GGML_OPENCL_FA_PORT_SPLIT_MINBLK");
+-        const bool on = fa_port_split_switch(getenv("GGML_OPENCL_FA_PORT_SPLIT"), force) != 0;
++        const bool on = fa_port_split_switch(ggml_inkling_switch_env(GGML_INKLING_SWITCH_FA_PORT_SPLIT), force) != 0;
+         const int p = (int) now[2], wave = (int) now[3], nwg = (int) now[4];
+         const int want = on ? fa_port_splits(nwg, wave, kv, window, cap, force, minblk) : 1;
+         const bool qtw1 = getenv("GGML_OPENCL_FA_PORT_QTW") == nullptr;
+@@ -14621,7 +14621,7 @@ struct test_generic_op : public test_case {
+             return 1e-10;
+         case GGML_OP_LOOP_CONTROL:
+             // 0221: a replayed LOOP_CONTROL line takes test_loop_control's bound
+-            return ggml_loop_control_mode(getenv("GGML_OPENCL_LOOP_CONTROL")) == 2 ? 1e-4 : 1e-6;
++            return ggml_loop_control_mode(ggml_inkling_switch_env(GGML_INKLING_SWITCH_LOOP_CONTROL)) == 2 ? 1e-4 : 1e-6;
+         default:
+             return 1e-7;
+         }
+diff --git a/tests/test-inkling-defaults.cpp b/tests/test-inkling-defaults.cpp
+index a7d9e4b68..e7954127e 100644
+--- a/tests/test-inkling-defaults.cpp
++++ b/tests/test-inkling-defaults.cpp
+@@ -9,25 +9,24 @@
+ //   GGML_OPENCL_LOOP_CONTROL   ggml_loop_control_mode / _min_rows / _small_on / _all_layers (ggml.c)
+ //   GGML_OPENCL_FA_PORT        fa_port_switch                                          (fa_port_gate.h)
+ //   GGML_OPENCL_FA_PORT_SPLIT  fa_port_split_switch(text, force)                       (fa_port_gate.h)
+-// 106 checks: 16 texts x 4 loop-control functions, 9 x 2 depth-mix functions, 10 FA_PORT texts,
+-// 12 FA_PORT_SPLIT (text, force) pairs, and 2 checks for the SITE's step from the parse function's
+-// -1 to 0 (see the section "the site's step").
++// 104 checks: 16 texts x 4 loop-control functions, 9 x 2 depth-mix functions, 10 FA_PORT texts,
++// 12 FA_PORT_SPLIT (text, force) pairs. What an unknown text reads is not this cell's: 0274 gives
++// the four switches one text rule, and test-inkling-switch-parse.cpp holds those rows (the
++// canonical text, the unknown flag, and the switch's functions on it).
+ //
+-// PATH or RULE. The six ggml functions are what the product reads today: the model
+-// (src/models/inkling2.cpp) and the OpenCL backend (ggml/src/ggml-opencl/ggml-opencl.cpp) call
+-// them with getenv's text, so their rows are a PATH test - the value asserted here is the value
+-// those sites compute. The graph inputs (src/llama-graph.cpp) read none of the six: they read
+-// GGML_OPENCL_FA_PORT themselves, today as an inline parse. fa_port_switch and
+-// fa_port_split_switch have no caller yet, so their rows are a RULE test at this commit; they
+-// become a path test when the three FA_PORT readers (model, graph inputs, backend) and the key
+-// split's reader become calls of them, which the source cell
+-// tests/python/test_inkling_defaults_sites.py demands.
++// PATH or RULE. The six ggml functions are what the product reads: the model
++// (src/models/inkling2.cpp), the graph inputs (src/llama-graph.cpp) and the OpenCL backend
++// (ggml/src/ggml-opencl/ggml-opencl.cpp) each call one of them - the port's three readers and the
++// key split's one since 0268 - so every row here is a PATH test: the value asserted is the value
++// those sites compute on the text they are handed. What the texts themselves may be is 0274's
++// rule, and its rows are test-inkling-switch-parse.cpp's; the sites' shape is the source cell
++// tests/python/test_inkling_defaults_sites.py's.
+ //
+ // Red by design at this commit, exactly the unset rows: the tree still carries the 1.8.4 bodies of
+ // the six ggml functions and the 1.8.4 parse as the stub of the two fa_port functions. 8 checks
+ // fail - loop-control unset (mode, min_rows, small_on; all_layers is false before and after),
+ // depth-mix unset (switch, fold), FA_PORT unset, and FA_PORT_SPLIT unset with force 0 and force -1.
+-// The summary is "inkling defaults: 106 checks, 8 failed".
++// The summary is "inkling defaults: 104 checks, 8 failed".
+ //
+ // The functions take the text: no getenv and no setenv in this file. No device.
+ #include "ggml.h"
+@@ -170,47 +169,11 @@ static void check_fa_port_split() {
+     }
+ }
+ 
+-// -----------------------------------------------------------------------------------------
+-// the site's step: GGML_OPENCL_LOOP_CONTROL=<unknown text> -> the arm is off.
+-//
+-// Both sites read the parse function and turn its -1 into 0 before the arm is consulted:
+-// src/models/inkling2.cpp inkling2_loop_control_mode() and ggml/src/ggml-opencl/ggml-opencl.cpp
+-// ggml_cl_loop_control_mode(). The rows above test the PARSE function (unknown text -> -1); the
+-// rows here test the SITE's step (unknown text -> the arm off), the rule the sites must hold. The
+-// sites read getenv() inside a function-local static, so a cell cannot drive them without the
+-// process environment. The step is one expression, and the brief fixes it as a pure helper the
+-// implementer extracts:
+-//
+-//     int ggml_loop_control_arm(int mode);   // < 0 -> 0, else mode
+-//
+-// (that name, in ggml.c next to the other loop-control functions and declared in ggml.h, is the
+-// implementer's refactor - exactly as fa_port_switch is theirs for the port). Either form is
+-// allowed: the source cell tests/python/test_inkling_defaults_sites.py accepts the site's own step
+-// (mode read, WARN of the exact text, return 0) or a return of that helper, and in the helper form
+-// it demands the clamp in ggml.c and the declaration in ggml.h. This cell asserts the composition -
+-// the parse function's -1 for an unknown text becomes 0 (the arm OFF) at the site - through a copy of
+-// the sites' expression, which stands in for that helper so the cell builds at this commit; a site
+-// that drops the clamp is caught by the source cell, not here.
+-// -----------------------------------------------------------------------------------------
+-static int loop_control_site_step(int mode) { return mode < 0 ? 0 : mode; }
+-
+-static void check_loop_control_site_step(void) {
+-    // an unknown text: mode -1 from the parse function, and the arm OFF (0) at the site
+-    CHECK(loop_control_site_step(ggml_loop_control_mode("BF16")) == 0,
+-          "GGML_OPENCL_LOOP_CONTROL BF16 (unknown): the arm is off at the site, got %d",
+-          loop_control_site_step(ggml_loop_control_mode("BF16")));
+-    // a known text: the mode is passed through, so the arm stays on
+-    CHECK(loop_control_site_step(ggml_loop_control_mode("f32-t2")) == 1,
+-          "GGML_OPENCL_LOOP_CONTROL f32-t2: the site keeps mode 1, got %d",
+-          loop_control_site_step(ggml_loop_control_mode("f32-t2")));
+-}
+-
+ int main() {
+     check_loop_control();
+     check_depth_mix();
+     check_fa_port();
+     check_fa_port_split();
+-    check_loop_control_site_step();
+     std::printf("inkling defaults: %d checks, %d failed\n", g_checks, g_failed);
+     return g_failed != 0 ? 1 : 0;
+ }
+diff --git a/tests/test-inkling-switch-parse.cpp b/tests/test-inkling-switch-parse.cpp
+new file mode 100644
+index 000000000..4e3a8ad28
+--- /dev/null
++++ b/tests/test-inkling-switch-parse.cpp
+@@ -0,0 +1,295 @@
++// 0274 (test, red first): one text rule for Inkling 2 Mini's four switches. Today the four read
++// three different rules - DEPTH_MIX is on for any text but "0"/"off", LOOP_CONTROL warns and turns
++// the arm off for a text it does not know, and the port's two switches read atoi, so
++// GGML_OPENCL_FA_PORT=on turns the port OFF while GGML_OPENCL_DEPTH_MIX=on turns the mix on. The
++// decision: every switch reads the same words, a mode word of its own keeps its 1.8.4 meaning,
++// letter case never matters, and any other text is one WARN a switch a process and then EXACTLY
++// the unset behaviour.
++//
++// The rows are that rule, ONE CHECK a (switch, text, quantity):
++//   (a) the canonical text of ggml_inkling_switch_value - NULL for unset and for a text that is not
++//       a value, "1" for an on word, "0" for an off word, the switch's own mode word in lower case;
++//   (b) the unknown flag - true exactly for the texts that are no value of THIS switch;
++//   (c) the switch's own functions applied to that canonical text: ggml_depth_mix_switch /
++//       ggml_depth_mix_fold_switch, ggml_loop_control_mode / _min_rows / _small_on / _all_layers,
++//       fa_port_switch, fa_port_split_switch(value, 0).
++// 523 checks: 32 texts x (2 + 2) DEPTH_MIX, x (2 + 4) LOOP_CONTROL, x (2 + 1) FA_PORT,
++// x (2 + 1) FA_PORT_SPLIT, 7 (text, force) rows of the key split's FORCE knob, and 4 names.
++//
++// PATH or RULE. At this commit this is a RULE test: ggml_inkling_switch_value is the stub that
++// hands the text on as it is, and every reader site still calls getenv itself, so no product path
++// reaches these rows yet. It becomes a PATH test of the product's parse when the sites hand their
++// per-switch function ggml_inkling_switch_env(<switch>) - which the source cell
++// tests/python/test_inkling_defaults_sites.py demands, and which the site cell
++// tests/python/test_inkling_switch_sites_run.py measures through the model's own reader sites.
++// The (c) rows are a path test of the six per-switch functions already: they are what the model
++// and the backend call, on the texts the helper can hand them.
++//
++// Red by design at this commit: 273 of the 523 checks fail - (a) 109, (b) 59, (c) 104, force 1.
++// The summary is "inkling switch parse: 523 checks, 273 failed".
++//
++// The functions take the text: no getenv and no setenv in this file. No device.
++#include "ggml.h"
++#include "../ggml/src/ggml-opencl/fa_port_gate.h"   // the port's and the key split's switch, pure (no OpenCL)
++
++#include <cstdio>
++#include <cstring>
++
++static int g_checks = 0;
++static int g_failed = 0;
++
++#define CHECK(cond, ...) do { ++g_checks; if (!(cond)) { ++g_failed; std::printf("FAIL: swparse "); std::printf(__VA_ARGS__); std::printf("\n"); } } while (0)
++
++// how a text is named in a FAIL line
++static const char * shown(const char * v) {
++    return v == nullptr ? "(unset)" : (v[0] == '\0' ? "(empty)" : v);
++}
++
++// -----------------------------------------------------------------------------------------
++// the 32 texts every switch reads: 23 that are the same for all four (unset, the on words, the
++// off words, and eight that are no value of any switch), and 9 mode words. A mode word belongs
++// to ONE switch; for the other three it is no value at all. Letter case never matters.
++// -----------------------------------------------------------------------------------------
++enum tx_class { TX_UNSET, TX_ON, TX_OFF, TX_UNKNOWN, TX_MODE };
++
++struct tx_row {
++    const char * text;
++    tx_class     cls;
++    const char * mode;   // a mode word's lower-case spelling, else nullptr
++};
++
++static const tx_row TEXTS[] = {
++    { nullptr,      TX_UNSET,   nullptr },
++    // the on words
++    { "1",          TX_ON,      nullptr },
++    { "on",         TX_ON,      nullptr },
++    { "true",       TX_ON,      nullptr },
++    { "yes",        TX_ON,      nullptr },
++    { "ON",         TX_ON,      nullptr },
++    { "True",       TX_ON,      nullptr },
++    { "YES",        TX_ON,      nullptr },
++    // the off words
++    { "0",          TX_OFF,     nullptr },
++    { "off",        TX_OFF,     nullptr },
++    { "false",      TX_OFF,     nullptr },
++    { "no",         TX_OFF,     nullptr },
++    { "OFF",        TX_OFF,     nullptr },
++    { "False",      TX_OFF,     nullptr },
++    { "NO",         TX_OFF,     nullptr },
++    // no value of any switch: the empty text, a word that is almost one, a number that is neither
++    // 0 nor 1, and the two texts a trim would accept (there is no trimming)
++    { "",           TX_UNKNOWN, nullptr },
++    { "bogus",      TX_UNKNOWN, nullptr },
++    { "2",          TX_UNKNOWN, nullptr },
++    { "-1",         TX_UNKNOWN, nullptr },
++    { " 1",         TX_UNKNOWN, nullptr },
++    { "1 ",         TX_UNKNOWN, nullptr },
++    { "onn",        TX_UNKNOWN, nullptr },
++    { "x",          TX_UNKNOWN, nullptr },
++    // the mode words, two of them in another letter case
++    { "nofold",     TX_MODE,    "nofold"     },
++    { "f32",        TX_MODE,    "f32"        },
++    { "bf16",       TX_MODE,    "bf16"       },
++    { "f32-t2",     TX_MODE,    "f32-t2"     },
++    { "f32-prompt", TX_MODE,    "f32-prompt" },
++    { "f32-onewg",  TX_MODE,    "f32-onewg"  },
++    { "all-layers", TX_MODE,    "all-layers" },
++    { "NOFOLD",     TX_MODE,    "nofold"     },
++    { "BF16",       TX_MODE,    "bf16"       },
++};
++
++static const int N_TEXTS = (int) (sizeof(TEXTS)/sizeof(TEXTS[0]));
++
++// is this mode word one of THIS switch's own?
++static bool owns(ggml_inkling_switch sw, const char * mode) {
++    switch (sw) {
++        case GGML_INKLING_SWITCH_DEPTH_MIX:
++            return strcmp(mode, "nofold") == 0;
++        case GGML_INKLING_SWITCH_LOOP_CONTROL:
++            return strcmp(mode, "f32") == 0 || strcmp(mode, "bf16") == 0 || strcmp(mode, "f32-t2") == 0 ||
++                   strcmp(mode, "f32-prompt") == 0 || strcmp(mode, "f32-onewg") == 0 || strcmp(mode, "all-layers") == 0;
++        default:
++            return false;   // the port and the key split have no mode word
++    }
++}
++
++// the canonical text the rule asks for, and whether the text is no value of this switch
++static const char * want_value(ggml_inkling_switch sw, const tx_row & r, bool & unknown) {
++    unknown = false;
++    switch (r.cls) {
++        case TX_UNSET:   return nullptr;
++        case TX_ON:      return "1";
++        case TX_OFF:     return "0";
++        case TX_UNKNOWN: unknown = true; return nullptr;
++        case TX_MODE:    break;
++    }
++    if (owns(sw, r.mode)) {
++        return r.mode;
++    }
++    unknown = true;
++    return nullptr;
++}
++
++static bool same_text(const char * a, const char * b) {
++    if (a == nullptr || b == nullptr) {
++        return a == b;
++    }
++    return strcmp(a, b) == 0;
++}
++
++// -----------------------------------------------------------------------------------------
++// what each switch's own functions must read on a canonical text. NULL (unset, and every text
++// that is no value) is the switch's default - the production unit's value.
++// -----------------------------------------------------------------------------------------
++struct dm_want { bool on; bool fold; };
++static dm_want dm_expected(const char * c) {
++    if (c == nullptr || strcmp(c, "1") == 0) { return { true, true }; }
++    if (strcmp(c, "0") == 0)                 { return { false, false }; }
++    return { true, false };   // nofold: the arm on, the output norm a node of its own
++}
++
++struct lc_want { int mode; int rows; bool small; bool all; };
++static lc_want lc_expected(const char * c) {
++    if (c == nullptr || strcmp(c, "1") == 0 || strcmp(c, "f32") == 0) { return { 1, 1, true,  false }; }
++    if (strcmp(c, "0") == 0)                                          { return { 0, 0, false, false }; }
++    if (strcmp(c, "bf16") == 0)                                       { return { 2, 9, false, false }; }
++    if (strcmp(c, "f32-t2") == 0)                                     { return { 1, 2, true,  false }; }
++    if (strcmp(c, "f32-prompt") == 0)                                 { return { 1, 9, true,  false }; }
++    if (strcmp(c, "f32-onewg") == 0)                                  { return { 1, 1, false, false }; }
++    return { 1, 1, true, true };   // all-layers: the model's layer guard lifted
++}
++
++static int port_expected(const char * c) {
++    return c != nullptr && strcmp(c, "0") == 0 ? 0 : 1;
++}
++
++// -----------------------------------------------------------------------------------------
++// the rows
++// -----------------------------------------------------------------------------------------
++static void check_depth_mix() {
++    for (int i = 0; i < N_TEXTS; i++) {
++        const tx_row & r = TEXTS[i];
++        bool unknown = false;
++        const char * want = want_value(GGML_INKLING_SWITCH_DEPTH_MIX, r, unknown);
++        bool got_unknown = false;
++        const char * got = ggml_inkling_switch_value(GGML_INKLING_SWITCH_DEPTH_MIX, r.text, &got_unknown);
++        CHECK(same_text(got, want), "GGML_OPENCL_DEPTH_MIX %s value: want %s, got %s",
++              shown(r.text), shown(want), shown(got));
++        CHECK(got_unknown == unknown, "GGML_OPENCL_DEPTH_MIX %s unknown: want %d, got %d",
++              shown(r.text), (int) unknown, (int) got_unknown);
++        const dm_want w = dm_expected(want);
++        const int on = (int) ggml_depth_mix_switch(got);
++        CHECK(on == (int) w.on, "GGML_OPENCL_DEPTH_MIX %s ggml_depth_mix_switch: want %d, got %d",
++              shown(r.text), (int) w.on, on);
++        const int fold = (int) ggml_depth_mix_fold_switch(got);
++        CHECK(fold == (int) w.fold, "GGML_OPENCL_DEPTH_MIX %s ggml_depth_mix_fold_switch: want %d, got %d",
++              shown(r.text), (int) w.fold, fold);
++    }
++}
++
++static void check_loop_control() {
++    for (int i = 0; i < N_TEXTS; i++) {
++        const tx_row & r = TEXTS[i];
++        bool unknown = false;
++        const char * want = want_value(GGML_INKLING_SWITCH_LOOP_CONTROL, r, unknown);
++        bool got_unknown = false;
++        const char * got = ggml_inkling_switch_value(GGML_INKLING_SWITCH_LOOP_CONTROL, r.text, &got_unknown);
++        CHECK(same_text(got, want), "GGML_OPENCL_LOOP_CONTROL %s value: want %s, got %s",
++              shown(r.text), shown(want), shown(got));
++        CHECK(got_unknown == unknown, "GGML_OPENCL_LOOP_CONTROL %s unknown: want %d, got %d",
++              shown(r.text), (int) unknown, (int) got_unknown);
++        const lc_want w = lc_expected(want);
++        const int mode = ggml_loop_control_mode(got);
++        CHECK(mode == w.mode, "GGML_OPENCL_LOOP_CONTROL %s ggml_loop_control_mode: want %d, got %d",
++              shown(r.text), w.mode, mode);
++        const int rows = ggml_loop_control_min_rows(got);
++        CHECK(rows == w.rows, "GGML_OPENCL_LOOP_CONTROL %s ggml_loop_control_min_rows: want %d, got %d",
++              shown(r.text), w.rows, rows);
++        const int small = (int) ggml_loop_control_small_on(got);
++        CHECK(small == (int) w.small, "GGML_OPENCL_LOOP_CONTROL %s ggml_loop_control_small_on: want %d, got %d",
++              shown(r.text), (int) w.small, small);
++        const int all = (int) ggml_loop_control_all_layers(got);
++        CHECK(all == (int) w.all, "GGML_OPENCL_LOOP_CONTROL %s ggml_loop_control_all_layers: want %d, got %d",
++              shown(r.text), (int) w.all, all);
++    }
++}
++
++static void check_fa_port() {
++    for (int i = 0; i < N_TEXTS; i++) {
++        const tx_row & r = TEXTS[i];
++        bool unknown = false;
++        const char * want = want_value(GGML_INKLING_SWITCH_FA_PORT, r, unknown);
++        bool got_unknown = false;
++        const char * got = ggml_inkling_switch_value(GGML_INKLING_SWITCH_FA_PORT, r.text, &got_unknown);
++        CHECK(same_text(got, want), "GGML_OPENCL_FA_PORT %s value: want %s, got %s",
++              shown(r.text), shown(want), shown(got));
++        CHECK(got_unknown == unknown, "GGML_OPENCL_FA_PORT %s unknown: want %d, got %d",
++              shown(r.text), (int) unknown, (int) got_unknown);
++        const int w = port_expected(want);
++        const int on = fa_port_switch(got);
++        CHECK(on == w, "GGML_OPENCL_FA_PORT %s fa_port_switch: want %d, got %d", shown(r.text), w, on);
++    }
++}
++
++static void check_fa_port_split() {
++    for (int i = 0; i < N_TEXTS; i++) {
++        const tx_row & r = TEXTS[i];
++        bool unknown = false;
++        const char * want = want_value(GGML_INKLING_SWITCH_FA_PORT_SPLIT, r, unknown);
++        bool got_unknown = false;
++        const char * got = ggml_inkling_switch_value(GGML_INKLING_SWITCH_FA_PORT_SPLIT, r.text, &got_unknown);
++        CHECK(same_text(got, want), "GGML_OPENCL_FA_PORT_SPLIT %s value: want %s, got %s",
++              shown(r.text), shown(want), shown(got));
++        CHECK(got_unknown == unknown, "GGML_OPENCL_FA_PORT_SPLIT %s unknown: want %d, got %d",
++              shown(r.text), (int) unknown, (int) got_unknown);
++        const int w = port_expected(want);
++        const int on = fa_port_split_switch(got, 0);
++        CHECK(on == w, "GGML_OPENCL_FA_PORT_SPLIT %s fa_port_split_switch: want %d, got %d", shown(r.text), w, on);
++    }
++}
++
++// the tests' FORCE knob is not one of the four switches: greater than 0 it turns the split on
++// whatever the switch's text, and it keeps its own parse.
++struct force_row { const char * text; int force; int want; };
++static const force_row FORCE[] = {
++    { nullptr,  3, 1 },
++    { "0",      1, 1 },
++    { "off",    4, 1 },
++    { "0",     -1, 0 },
++    { "no",     2, 1 },
++    { "bogus",  0, 1 },   // no value: the unset behaviour, which is on
++    { "false",  0, 0 },
++};
++
++static void check_force() {
++    for (const force_row & r : FORCE) {
++        const int on = fa_port_split_switch(ggml_inkling_switch_value(GGML_INKLING_SWITCH_FA_PORT_SPLIT, r.text, nullptr), r.force);
++        CHECK(on == r.want, "GGML_OPENCL_FA_PORT_SPLIT %s force %d fa_port_split_switch: want %d, got %d",
++              shown(r.text), r.force, r.want, on);
++    }
++}
++
++static void check_names() {
++    const struct { ggml_inkling_switch sw; const char * name; } NAMES[] = {
++        { GGML_INKLING_SWITCH_DEPTH_MIX,     "GGML_OPENCL_DEPTH_MIX"     },
++        { GGML_INKLING_SWITCH_LOOP_CONTROL,  "GGML_OPENCL_LOOP_CONTROL"  },
++        { GGML_INKLING_SWITCH_FA_PORT,       "GGML_OPENCL_FA_PORT"       },
++        { GGML_INKLING_SWITCH_FA_PORT_SPLIT, "GGML_OPENCL_FA_PORT_SPLIT" },
++    };
++    for (const auto & n : NAMES) {
++        const char * got = ggml_inkling_switch_name(n.sw);
++        CHECK(got != nullptr && strcmp(got, n.name) == 0, "ggml_inkling_switch_name(%d): want %s, got %s",
++              (int) n.sw, n.name, shown(got));
++    }
++}
++
++int main() {
++    check_depth_mix();
++    check_loop_control();
++    check_fa_port();
++    check_fa_port_split();
++    check_force();
++    check_names();
++    std::printf("inkling switch parse: %d checks, %d failed\n", g_checks, g_failed);
++    return g_failed != 0 ? 1 : 0;
++}
+\ No newline at end of file
+diff --git a/tests/test-llama-archs.cpp b/tests/test-llama-archs.cpp
+index e84a10d..774506c 100644
+--- a/tests/test-llama-archs.cpp
++++ b/tests/test-llama-archs.cpp
+@@ -190,6 +190,8 @@ static void usage(char ** argv) {
+     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
+     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
+     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
++    LOG("  --switch-cell            The four Inkling switches as the product's reader sites read them: the reserved\n");
++    LOG("                           graph's nodes and the model's own lines at 1, 2, 9 and 16 rows, on the CPU\n");
+     LOG("  -h, --help               Show this help message\n\n");
+     LOG("Examples:\n");
+     LOG("  %s\n", argv[0]);
+@@ -260,7 +262,8 @@ struct kv_writer {
+     }
+ };
+ 
+-static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_layer_min = 0) {
++static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_embd_override = 0,
++                                     const uint32_t gate_rank_override = 0, const uint32_t n_layer_min = 0) {
+     gguf_context_ptr ret(gguf_init_empty());
+     kv_writer ms(arch, ret.get());
+     const uint32_t n_ctx = 256;
+@@ -351,6 +354,13 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const
+         n_layer = 3;
+     }
+ 
++    // 0274: the switch cell needs an n_embd both fused arms accept (ggml_depth_mix_refuse and
++    // ggml_loop_control_refuse want a whole 256-wide lane set). Only that cell passes the argument:
++    // every other mode's model is built with today's geometry, byte for byte.
++    if (n_embd_override != 0 && (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP)) {
++        n_embd = n_embd_override;
++    }
++
+     uint32_t n_head_kv = n_head;
+     if (arch == LLM_ARCH_QWEN3) {
+         n_head_kv = 1; // MQA coverage
+@@ -770,7 +780,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const
+             ms.add_kv(LLM_KV_LOOP_START,     uint32_t(1));
+             ms.add_kv(LLM_KV_LOOP_END,       uint32_t(2));
+             ms.add_kv(LLM_KV_LOOP_COUNT,     uint32_t(2));
+-            ms.add_kv(LLM_KV_LOOP_GATE_RANK, uint32_t(8));
++            ms.add_kv(LLM_KV_LOOP_GATE_RANK, uint32_t(gate_rank_override != 0 ? gate_rank_override : 8));
+             ms.add_kv(LLM_KV_LOOP_VARYING,   false);
+         }
+         ms.add_kv(LLM_KV_SHORTCONV_L_CACHE,           uint32_t(4));
+@@ -839,7 +849,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const
+             ms.add_kv(LLM_KV_LOOP_START,     uint32_t(1));
+             ms.add_kv(LLM_KV_LOOP_END,       uint32_t(2));
+             ms.add_kv(LLM_KV_LOOP_COUNT,     uint32_t(2));
+-            ms.add_kv(LLM_KV_LOOP_GATE_RANK, uint32_t(8));
++            ms.add_kv(LLM_KV_LOOP_GATE_RANK, uint32_t(gate_rank_override != 0 ? gate_rank_override : 8));
+             ms.add_kv(LLM_KV_LOOP_VARYING,   false);
+         }
+         ms.add_kv(LLM_KV_SHORTCONV_L_CACHE,           uint32_t(4));
+@@ -1447,6 +1457,142 @@ static std::string get_device_label(ggml_backend_dev_t dev) {
+     return std::string(desc) + " (" + name + ")";
+ }
+ 
++// 0274: the switch cell. Inkling 2 Mini's four environment switches are read by the model's own
++// reader sites (src/models/inkling2.cpp) and by the graph inputs (src/llama-graph.cpp) into
++// function-local statics, so ONE process reads ONE text: a caller that walks texts runs one
++// process a text. This mode carries no parse of its own, no getenv and no setenv - it prints what
++// the reserved graph holds and what the model's own lines say, so the value asserted is the value
++// the product computes. The model is the file's tiny inkling2_loop one, with no device (every
++// layer is the CPU's, so the loop arm's and the port's layer guards refuse), a context with flash
++// attention enabled and n_ubatch 64. One line a row count, then the WARN lines of the whole run.
++struct switch_cell_log {
++    std::string              pending;   // a line the callback has not finished
++    std::vector<std::string> rows;      // the lines since the last clear: one row count
++    std::vector<std::string> all;       // every line of the run, model and context creation included
++
++    void add(const char * text) {
++        pending += text;
++        size_t pos;
++        while ((pos = pending.find('\n')) != std::string::npos) {
++            const std::string line = pending.substr(0, pos);
++            pending.erase(0, pos + 1);
++            rows.push_back(line);
++            all.push_back(line);
++        }
++    }
++
++    void flush() {
++        if (!pending.empty()) {
++            rows.push_back(pending);
++            all.push_back(pending);
++            pending.clear();
++        }
++    }
++
++    void clear() {
++        flush();
++        rows.clear();
++    }
++};
++
++static switch_cell_log g_switch_cell_log;
++
++static bool switch_cell_says(const std::vector<std::string> & lines, const char * prefix) {
++    for (const std::string & line : lines) {
++        if (line.rfind(prefix, 0) == 0) {
++            return true;
++        }
++    }
++    return false;
++}
++
++static int test_switch_cell(const size_t seed, const float stdev) {
++    // n_embd 256 and the op's own gate rank: both fused arms want a whole 256-wide lane set
++    // (ggml_depth_mix_refuse and ggml_loop_control_refuse, the "d-lanes" row), and the loop arm's
++    // down product wants GGML_LOOP_CONTROL_RANK rows (its "rank" row). Today's tiny model is
++    // refused on both before the switch's text is ever consulted, so the node counts could not
++    // move. Only this cell passes the two arguments; every other mode's model keeps its geometry.
++    gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_INKLING2_LOOP, true, 256, GGML_LOOP_CONTROL_RANK);
++
++    llama_model_params model_params = llama_model_default_params();
++    model_params.progress_callback = silent_model_load_progress;
++    ggml_backend_dev_t devs[1] = { nullptr };   // no device: every layer stays the CPU's
++    model_params.devices = devs;
++
++    tensor_data_params tensor_params = { seed, stdev };
++    llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tensor_params, model_params));
++    if (!model) {
++        LOG_ERR("%s: failed to create the inkling2_loop model\n", __func__);
++        return 1;
++    }
++
++    // ONE context a row count, kept alive to the end: the model's two refusal lines are printed at
++    // most once per graph a key (inkling2.cpp:390-396 and :600-608 keep the last graph pointer), and
++    // every reserve of one context reuses that context's graph result, so a context prints a line
++    // once and the next context's first reserve prints it again. The row's window is cleared before
++    // the context is created, so the construction reserves of that context belong to its row.
++    std::vector<llama_context_ptr> ctxs;
++    for (const uint32_t rows : { 1u, 2u, 9u, 16u }) {
++        g_switch_cell_log.clear();
++
++        llama_context_params ctx_params = llama_context_default_params();
++        ctx_params.n_ctx           = 0;
++        ctx_params.n_threads       = 4;
++        ctx_params.n_threads_batch = 4;
++        ctx_params.n_ubatch        = 64;
++        ctx_params.n_ubatch_reserve = 1;   // the construction reserves stay one row: the port's line
++                                           // belongs to the row count, not to a 64-row probe
++        ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
++        llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
++        if (!lctx) {
++            LOG_ERR("%s: failed to create the context of %u rows\n", __func__, rows);
++            return 1;
++        }
++
++        ggml_cgraph * gf = llama_graph_reserve(lctx.get(), rows, 1, rows);
++        if (!gf) {
++            LOG_ERR("%s: failed to reserve the graph of %u rows\n", __func__, rows);
++            return 1;
++        }
++        int depth_mix = 0, folded = 0, loop_control = 0;
++        const int n_nodes = ggml_graph_n_nodes(gf);
++        for (int i = 0; i < n_nodes; i++) {
++            const ggml_tensor * node = ggml_graph_node(gf, i);
++            if (node->op == GGML_OP_DEPTH_MIX) {
++                depth_mix++;
++                folded += node->src[3] != nullptr ? 1 : 0;   // the folded norm weight
++            }
++            if (node->op == GGML_OP_LOOP_CONTROL) {
++                loop_control++;
++            }
++        }
++        g_switch_cell_log.flush();
++        const int lc_refused = switch_cell_says(g_switch_cell_log.rows,
++                "DOWNGRADE src=llama op=LOOP_CONTROL path=chain reason=layer-backend device=CPU") ? 1 : 0;
++        const int port_refused = switch_cell_says(g_switch_cell_log.rows,
++                "DOWNGRADE src=llama op=FLASH_ATTN port=off reason=layer-backend device=CPU") ? 1 : 0;
++        printf("switch-cell rows=%u depth_mix=%d folded=%d loop_control=%d lc_refused=%d port_refused=%d\n",
++               rows, depth_mix, folded, loop_control, lc_refused, port_refused);
++        fflush(stdout);
++        ctxs.push_back(std::move(lctx));   // its graph must stay allocated: a freed address can be
++                                           // handed to the next context and silence its line
++    }
++
++    g_switch_cell_log.flush();
++    std::vector<std::string> warns;
++    for (const std::string & line : g_switch_cell_log.all) {
++        if (line.find(" is not a value ") != std::string::npos) {
++            warns.push_back(line);
++        }
++    }
++    printf("switch-cell warn=%zu\n", warns.size());
++    for (const std::string & line : warns) {
++        printf("switch-cell line: %s\n", line.c_str());
++    }
++    fflush(stdout);
++    return 0;
++}
++
+ static int test_backends(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity, const char * target_backend) {
+     struct user_data_t {
+         struct {
+@@ -1943,7 +2089,7 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
+             // at least 4 layers, so that "every 4th layer" patterns (NoPE, full attention) are covered
+             // exaone4 is SWA only with 64 layers, smallthinker always ropes with 4
+             const uint32_t n_layer_min = arch == LLM_ARCH_EXAONE4 ? 64 : arch == LLM_ARCH_SMALLTHINKER ? 8 : 4;
+-            gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe, n_layer_min);
++            gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe, 0, 0, n_layer_min);
+             // different bases, so that a shift using the wrong one is caught
+             gguf_set_val_f32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_ROPE_FREQ_BASE).c_str(),     20000.0f);
+             gguf_set_val_f32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_ROPE_FREQ_BASE_SWA).c_str(), 10000.0f);
+@@ -2094,6 +2240,7 @@ int main(int argc, char ** argv) {
+     std::string out;
+     const char * target_backend = nullptr;
+     bool kv_shift = false;
++    bool switch_cell = false;
+ 
+     int verbosity = LOG_LEVEL_ERROR;
+ 
+@@ -2173,6 +2320,8 @@ int main(int argc, char ** argv) {
+             }
+         } else if (strcmp(argv[i], "--kv-shift") == 0) {
+             kv_shift = true;
++        } else if (strcmp(argv[i], "--switch-cell") == 0) {
++            switch_cell = true;
+         } else {
+             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
+             usage(argv);
+@@ -2191,6 +2340,17 @@ int main(int argc, char ** argv) {
+         if (!out.empty()) {
+             return save_models(arch_filter, seed, stdev, verbosity, out);
+         }
++        if (switch_cell) {
++            static int sc_verbosity;
++            sc_verbosity = verbosity;
++            llama_log_set([](ggml_log_level level, const char * text, void *) {
++                g_switch_cell_log.add(text);
++                if (common_log_get_verbosity(level) <= sc_verbosity) {
++                    fputs(text, stderr);
++                }
++            }, nullptr);
++            return test_switch_cell(seed, stdev);
++        }
+         if (kv_shift) {
+             return test_kv_shift(arch_filter, seed, stdev, verbosity);
+         }

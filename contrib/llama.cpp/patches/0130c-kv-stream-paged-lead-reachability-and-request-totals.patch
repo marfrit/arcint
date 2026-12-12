@@ -1,7 +1,10 @@
+0130c: c kv stream paged lead reachability and request totals
+
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index c7da7dae2..65a342a94 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -1337,6 +1337,7 @@
+@@ -1517,6 +1517,7 @@ struct ggml_backend_opencl_context {
          std::vector<int32_t> pre_pages;
          int pre_chain_n = 0;
          int pre_issued = 0, pre_reused = 0, pre_recopied = 0;
@@ -9,7 +12,7 @@ diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-op
      } fa_paged;
      int             kq_mm_sg = 16;
      ggml_cl_kq_tile kq_mm_plain, kq_mm_id;
-@@ -11755,23 +11756,25 @@
+@@ -15196,23 +15197,25 @@ static void ggml_cl_ngpt_fused(ggml_backend_t backend, ggml_tensor * const * n)
  // printed at the request's end by llama_kv_stream::request_end through this weak-called
  // function (no opencl backend in the build: the symbol is null there).
  struct ggml_cl_fa_paged_totals {
@@ -39,7 +42,7 @@ diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-op
  
  static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
      ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
-@@ -11786,9 +11789,16 @@
+@@ -15227,9 +15230,16 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
          }
          o.issued.assign(o.chain.size(), 0);
          o.cur = 0;
@@ -59,7 +62,7 @@ diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-op
          g_fa_paged_totals.issued    += o.issued_n;
          g_fa_paged_totals.fell_back += o.fell_back;
          g_fa_paged_totals.reused    += o.pre_reused;
-@@ -11799,6 +11809,7 @@
+@@ -15240,6 +15250,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
          o.issued_n = o.fell_back = 0;
          o.v_nodes = o.v_bytes = o.v_mismatch = 0;
          o.last_n = (int) o.chain.size();
@@ -67,7 +70,7 @@ diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-op
      }
      backend_ctx->pair_perm_t = nullptr;
      if (backend_ctx->f16_copy_n != backend_ctx->f16_copy_n_logged) {
-@@ -23847,15 +23858,30 @@
+@@ -30261,15 +30272,30 @@ static int ggml_cl_fa_paged_overlap_slot(ggml_backend_opencl_context * ctx, cons
  // bytes come from the USM host store, immutable for streamed pages: prepare() writes the
  // store only when a page is saved and zeroed, and this ubatch's new K/V go to resident
  // pages (llama-kv-cache.cpp:1730,1765 write the cache cells, which are never streamed).
@@ -101,7 +104,7 @@ diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-op
      std::vector<int32_t> rows, pages;
      for (int64_t i = 0; i < plan->ne[0]; ++i) if (pl[i] >= 0) { rows.push_back(pl[i]); pages.push_back((int32_t) i); }
      // the wait: the slot's last reader. It was set by the FA two layers back; the graph's
-@@ -23864,7 +23890,13 @@
+@@ -30278,7 +30304,13 @@ static void ggml_cl_fa_paged_prefetch_head(ggml_backend_opencl_context * ctx) {
      cl_uint  nw = o.consumed[p] != nullptr ? 1 : 0;
      cl_event wl[1] = { o.consumed[p] };
      const int runs = ggml_cl_fa_paged_enqueue_pages(ctx, dst, o.q, nw, nw ? wl : NULL);
@@ -116,7 +119,7 @@ diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-op
      CL_CHECK(clEnqueueMarkerWithWaitList(o.q, 0, nullptr, &o.pre_ready));
      CL_CHECK(clFlush(o.q));
      o.pre_parity = p;
-@@ -25975,6 +26007,16 @@
+@@ -32404,6 +32436,16 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
          size_t merge_lws[3] = { merge_wg, 1, 1 };
          size_t merge_gws[3] = { merge_wg, (size_t)(n_head * n_batch), (size_t) n_q };
          backend_ctx->enqueue_ndrange_kernel(k_merge, 3, merge_gws, merge_lws, dst);

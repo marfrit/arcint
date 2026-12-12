@@ -33,6 +33,12 @@ public:
     // true: an engine fault (logic_error) that must not be read as the client's
     // 400; false: a minja runtime_error, the template's own failure.
     bool logic_error = false;
+    // true: generate() throws the request's own InputError (a tool grammar the
+    // tools cannot be built from), the route's 400, not a 500.
+    bool input_error = false;
+    // true: render_chat answers the stub's own template, so the case can reach
+    // generate() (this fixture's render otherwise always throws).
+    bool render_ok = false;
     ThrowingTemplateBackend() {
         st.id          = "stub";
         st.served_id   = "stub";
@@ -43,12 +49,14 @@ public:
     }
     const ModelStatus& status() const override { return st; }
     Tokenizer&         tokenizer() override { return tok_; }
-    std::string        render_chat(const ChatRequest&) const override {
+    std::string        render_chat(const ChatRequest& req) const override {
+        if (render_ok) return render_chatml_stub(req);
         if (logic_error) throw std::logic_error("an engine bug inside the render");
         throw std::runtime_error("the template rejected the request");
     }
     FinishReason generate(const GenerationInput&, int, const TokenCallback&,
                           GenerationStats&) override {
+        if (input_error) throw InputError("tool_grammar: the request's tools are not valid");
         return FinishReason::Stop;
     }
 
@@ -451,6 +459,42 @@ TEST(reasoning_effort_levels_of_a_template) {
           V{"medium"});
 }
 
+// A closed set is read only from a guard on the client's variable itself. The
+// Qwen3.8 stand-in guards the value it resolved (after its own high -> xhigh step),
+// so it keeps the pass-through rules above; a template without a guard has none.
+TEST(reasoning_effort_set_only_from_a_guard_on_the_variable) {
+    using V = std::vector<std::string>;
+    CHECK(template_reasoning_effort_set(kXhighTemplate) == V{});
+    CHECK(template_reasoning_effort_set(kPlainTemplate) == V{});
+    CHECK(template_reasoning_effort_set("{{ messages }}") == V{});
+    CHECK(template_reasoning_effort_set(
+              "{%- if reasoning_effort not in ('low', \"high\") %}{{ raise_exception('x') }}{% endif %}") ==
+          (V{"low", "high"}));
+    // a guard whose branch only sets a default is no closed set: the level passes as before
+    constexpr const char* kDefaultGuard =
+        "{%- if reasoning_effort not in ('low', 'high') %}{%- set reasoning_effort = 'high' %}{%- endif %}"
+        "effort={{ reasoning_effort }}";
+    CHECK(template_reasoning_effort_set(kDefaultGuard) == V{});
+    json body                = minimal_chat();
+    body["reasoning_effort"] = "medium";
+    CHECK_EQ(effort_context(body, kDefaultGuard).value("reasoning_effort", json()), json("medium"));
+    body["reasoning_effort"] = "turbo";
+    CHECK(!effort_context(body, kDefaultGuard).contains("reasoning_effort"));
+    // a raise in a nested branch, or after the guard's else, is not the guard's own
+    CHECK(template_reasoning_effort_set("{% if reasoning_effort not in ('low') %}{% if x %}{% endif %}"
+                                        "{% else %}{{ raise_exception('x') }}{% endif %}") == V{});
+    CHECK(template_reasoning_effort_set("{% if reasoning_effort not in ('low') %}{% if x %}{% endif %}"
+                                        "{{ raise_exception('x') }}{% endif %}") == V{"low"});
+    // the ladder and the off words against a set without off, and without a near level
+    CHECK_EQ(map_reasoning_effort_to_set("medium", {"low", "xhigh"}), std::string("low"));
+    CHECK_EQ(map_reasoning_effort_to_set("none", {"low", "high"}), std::string());
+    CHECK_EQ(map_reasoning_effort_to_set("turbo", {"low", "high", "off"}), std::string());
+    CHECK_EQ(map_reasoning_effort_to_set("max", {"low", "high"}), std::string("high"));
+    CHECK_EQ(map_reasoning_effort_to_set("Medium", {"low", "high"}), std::string("high"));
+    CHECK(reasoning_effort_passes_unchanged("None", {"low", "high"}));
+    CHECK(!reasoning_effort_passes_unchanged("none", {"low", "off"}));
+}
+
 TEST(reasoning_effort_none_passes_no_level) {
     json body                = minimal_chat();
     body["reasoning_effort"] = "none";
@@ -519,11 +563,11 @@ TEST(chat_refuses_reserved_template_context_kwargs) {
 // reserved too. The table is read from that function.
 static constexpr const char* kMinjaBuiltins[] = {
     "==",       "count",  "default",   "dictsort", "e",        "equalto",
-    "escape",   "in",     "indent",    "int",      "items",    "join",
-    "joiner",   "last",   "length",    "list",     "lower",    "map",
-    "namespace", "raise_exception", "range", "reject", "rejectattr", "safe",
-    "select",   "selectattr", "string", "tojson",  "trim",     "unique",
-    "upper",
+    "escape",   "float",  "in",        "indent",   "int",      "items",
+    "join",     "joiner", "last",      "length",   "list",     "lower",
+    "map",      "namespace", "raise_exception", "range", "reject", "rejectattr",
+    "safe",     "select", "selectattr", "sort",    "string",   "tojson",
+    "trim",     "unique", "upper",
 };
 
 TEST(template_context_refuses_builtin_keys) {
@@ -566,6 +610,30 @@ TEST(chat_template_render_error_is_a_400) {
     }
     CHECK(err.has_value());
     if (err.has_value()) CHECK_EQ(err->status, 400);
+}
+
+// An InputError from generate() is the request's own content (the tool grammar
+// the tools cannot be built from): guarded() answers it 400 with the chat
+// envelope -- invalid_request_error, param messages -- not a 500.
+TEST(chat_input_error_is_a_400) {
+    Config                 cfg;
+    ThrowingTemplateBackend backend;
+    backend.input_error = true;
+    backend.render_ok   = true;   // prepared here, so generate() is what throws
+    api::SlotPool          slots(1);
+    api::Context           ctx{&cfg, &backend, &slots};
+
+    // the element as an explicit json object: the braced literal alone builds an array of pairs
+    json body = json{{"messages", json::array({json{{"role", "user"}, {"content", "hi"}}})}};
+    api::PreparedChat prep;
+    const auto        perr = api::prepare_chat(ctx, body, prep);   // the stub render cannot fail: no error here
+    CHECK(!perr.has_value());
+    const api::HttpResult r = api::run_chat(ctx, prep, 0);
+    CHECK_EQ(r.status, 400);
+    const json e = r.body;   // HttpResult::body is already a json: plumbing only
+    CHECK_EQ(e["error"]["type"].get<std::string>(), std::string("invalid_request_error"));
+    CHECK_EQ(e["error"]["param"].get<std::string>(), std::string("messages"));
+    CHECK(e["error"]["message"].get<std::string>().find("tool_grammar") != std::string::npos);
 }
 
 TEST(chat_template_render_engine_fault_is_not_a_400) {
@@ -825,7 +893,7 @@ TEST(stub_render_keeps_reasoning_only_after_the_last_user_message) {
     CHECK_EQ(prompt.find("EARLY-REASONING"), std::string::npos);   // before the last user
     CHECK(prompt.find("LATE-REASONING") != std::string::npos);      // after the last user
     // The late block is the template's own shape: opener, reasoning, closer.
-    const auto& pairs = think_tag_pairs(false);
+    const auto& pairs = think_tag_pairs(ChatDialect::Qwen);
     CHECK(!pairs.empty());
     if (pairs.empty()) return;
     const std::string block = pairs[0].first + "\n" + "LATE-REASONING" + "\n" + pairs[0].second;
@@ -993,4 +1061,10 @@ TEST(chat_template_kwarg_parse_default_force_nonempty_content_values) {
         CHECK(err.has_value());
         if (err) CHECK(err->find("true or false") != std::string::npos);
     }
+}
+
+TEST(chat_template_text_of_a_null_embedded_template_is_empty) {
+    // a runs model without a chat template: no std::string is built from a null pointer
+    CHECK_EQ(chat_template_text(nullptr), std::string());
+    CHECK_EQ(chat_template_text("{% for message in messages %}"), std::string("{% for message in messages %}"));
 }

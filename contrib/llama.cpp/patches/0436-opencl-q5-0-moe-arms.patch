@@ -1,0 +1,1175 @@
+0436: Q5_0 experts on the MUL_MAT_ID card arms
+
+diff --git a/ggml/src/ggml-opencl/CMakeLists.txt b/ggml/src/ggml-opencl/CMakeLists.txt
+index e2090d8c1..64ff8beb8 100644
+--- a/ggml/src/ggml-opencl/CMakeLists.txt
++++ b/ggml/src/ggml-opencl/CMakeLists.txt
+@@ -325,6 +325,7 @@ set(GGML_OPENCL_KERNELS
+     mul_mv_mxfp4_f32
+     mul_mv_mxfp4_f32_flat
+     mul_mv_id_q4_0_f32_8x_flat
++    mul_mv_id_q5_0_f32_8x_flat
+     mul_mv_id_f32_f32
+     mul_mm_id_f32_f32
+     mul_mv_id_q8_0_f32
+diff --git a/ggml/src/ggml-opencl/ggml-opencl-mul-mat-id.h b/ggml/src/ggml-opencl/ggml-opencl-mul-mat-id.h
+new file mode 100644
+index 000000000..c9944eb2f
+--- /dev/null
++++ b/ggml/src/ggml-opencl/ggml-opencl-mul-mat-id.h
+@@ -0,0 +1,105 @@
++// ggml-opencl-mul-mat-id.h - the MUL_MAT_ID dispatch decision as one pure function (no cl_ call,
++// no device state), so a CPU test can feed it a graph node's real shapes and strides.
++//
++// supports_op for MUL_MAT_ID picks the arm that ggml_cl_mul_mat_id then runs:
++//   float:  f32/f16/bf16 expert weights, a f32 activation, i32 ids, a f32 destination, all
++//           row-contiguous, the counts inside the kernels' int arithmetic;
++//   flat:   the per-type flat kernels, a contiguous weight and a contiguous f32 activation
++//           (the matvec for a few tokens, the int8 tile for many): q4_0, q5_0, q8_0, mxfp4;
++//   kq:     the SoA k-quant arm, when its kernels are built and the k unit divides ne0;
++//   adreno: the Adreno MoE kernels for q4_1/q5_0/q5_1/q4_k/q5_k/q6_k, Adreno builds only.
++// Anything else stays on the CPU. Q4_1, Q5_1 and the q*_k group have no general support: they are
++// Adreno only, and a build without the Adreno kernels never takes them.
++// The caller fills the facts it alone can know (contiguity, the kq type index, the device's arm),
++// so this stays a pure decision over the node.
++#ifndef GGML_OPENCL_MUL_MAT_ID_H
++#define GGML_OPENCL_MUL_MAT_ID_H
++
++#include <limits.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#include "ggml.h"
++
++enum ggml_cl_mm_id_route {
++    GGML_CL_MM_ID_ROUTE_NONE = 0,
++    GGML_CL_MM_ID_ROUTE_FLOAT,
++    GGML_CL_MM_ID_ROUTE_FLAT,
++    GGML_CL_MM_ID_ROUTE_KQ,
++    GGML_CL_MM_ID_ROUTE_ADRENO,
++};
++
++struct ggml_cl_mm_id_args {
++    enum ggml_type ts0, ts1, ts2, tsdst;       // weights, activation, ids, destination
++    const int64_t * ne0;                       // weights, four dimensions
++    const size_t  * nb0;
++    const int64_t * ne1;                       // activation
++    const size_t  * nb1;
++    const int64_t * ne2;                       // ids
++    const int64_t * ne_d;                      // destination
++    const size_t  * nb_d;
++    size_t type_size0;                         // ggml_type_size(ts0)
++    int64_t nblk0;                             // ne0[0] * ne0[1] / ggml_blck_size(ts0)
++    int contig0, contig1;                      // ggml_is_contiguous(weights), (activation)
++    size_t view_offs0;                         // weights' view_offs
++    int kq_index;                              // ggml_cl_kq_type_index(ts0), -1 when not a kq type
++    int kq_k_unit;
++    int kq_q8_1;                               // kq_q8_1_enabled(backend_ctx)
++    int kq_built;                              // ggml_cl_kq_kernels_built(backend_ctx, kq_index, false, true)
++    int adreno_build;                          // GGML_OPENCL_USE_ADRENO_KERNELS is compiled in
++    int soa_q_build;                           // GGML_OPENCL_SOA_Q is compiled in
++    int adreno_moe;                            // use_adreno_moe_kernels(backend_ctx, weights)
++    int prec_bf16_or_f32;                      // ggml_prec_get_src(op, 1) is GGML_PREC_BF16 or GGML_PREC_F32
++    int kq_downgrade;                          // out: why the kq arm said no, 0 none, 1 shape, 2 kernels
++};
++
++static inline int ggml_cl_mm_id_type_in(enum ggml_type ts, const enum ggml_type * types, int n) {
++    for (int i = 0; i < n; ++i) {
++        if (ts == types[i]) {
++            return 1;
++        }
++    }
++    return 0;
++}
++
++// not const: the kq arm reports why it said no, for supports_op's downgrade line
++static inline enum ggml_cl_mm_id_route ggml_cl_mm_id_route(struct ggml_cl_mm_id_args * a) {
++    if (a->ts0 == GGML_TYPE_F32 || a->ts0 == GGML_TYPE_F16 || a->ts0 == GGML_TYPE_BF16) {
++        const int ok = a->ts1 == GGML_TYPE_F32 && a->ts2 == GGML_TYPE_I32 && a->tsdst == GGML_TYPE_F32 &&
++                       a->nb0[0] == a->type_size0 && a->nb1[0] == sizeof(float) && a->nb_d[0] == sizeof(float) &&
++                       a->ne0[0] <= INT_MAX - 256 && a->ne_d[0] <= INT_MAX - 64 && a->ne1[1] <= INT_MAX &&
++                       a->ne_d[1] <= INT_MAX && a->ne_d[2] <= INT_MAX - 64;
++        return ok ? GGML_CL_MM_ID_ROUTE_FLOAT : GGML_CL_MM_ID_ROUTE_NONE;
++    }
++    if (a->adreno_build && a->prec_bf16_or_f32 && a->adreno_moe) {
++        return GGML_CL_MM_ID_ROUTE_NONE;
++    }
++    const enum ggml_type flat_types[] = { GGML_TYPE_Q4_0, GGML_TYPE_Q5_0, GGML_TYPE_Q8_0, GGML_TYPE_MXFP4 };
++    if (ggml_cl_mm_id_type_in(a->ts0, flat_types, 4)) {
++        if (a->ts1 == GGML_TYPE_F32) {
++            return (a->contig0 && a->contig1) ? GGML_CL_MM_ID_ROUTE_FLAT : GGML_CL_MM_ID_ROUTE_NONE;
++        }
++    }
++    if (a->soa_q_build) {
++        if (a->kq_index >= 6 && a->kq_index != 8 && a->nblk0 % 2 != 0) {
++            return GGML_CL_MM_ID_ROUTE_NONE;
++        }
++        if (a->kq_index >= 0 && a->kq_q8_1) {
++            const int id_ok = a->ts1 == GGML_TYPE_F32 && a->ne0[0] % a->kq_k_unit == 0 && a->view_offs0 == 0 &&
++                              a->contig0 && a->contig1 && a->kq_built;
++            a->kq_downgrade = id_ok ? 0 : (a->kq_built ? 1 : 2);
++            return id_ok ? GGML_CL_MM_ID_ROUTE_KQ : GGML_CL_MM_ID_ROUTE_NONE;
++        }
++    }
++    const enum ggml_type adreno_only_types[] = { GGML_TYPE_Q4_1, GGML_TYPE_Q5_1,
++                                                 GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K };
++    if (ggml_cl_mm_id_type_in(a->ts0, adreno_only_types, 5)) {
++        if (a->adreno_build && a->ts1 == GGML_TYPE_F32 && a->adreno_moe && a->contig0 && a->contig1) {
++            return GGML_CL_MM_ID_ROUTE_ADRENO;
++        }
++        return GGML_CL_MM_ID_ROUTE_NONE;
++    }
++    return GGML_CL_MM_ID_ROUTE_NONE;
++}
++
++#endif // GGML_OPENCL_MUL_MAT_ID_H
+\ No newline at end of file
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 853a8f023..0a62b2cca 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -27,6 +27,7 @@
+ #include "ggml-opencl-f32-nc.h"   // 0401: the F32 skinny path's GEMV route over 1-15 columns, pure (CPU-testable)
+ #include "ggml-opencl-card-query.h"   // the kernel's device-wide VRAM figure, pure and injectable (CPU-testable)
+ #include "ggml-opencl-mem-report.h"   // the device's memory report from the card's own figure, pure (CPU-testable)
++#include "ggml-opencl-mul-mat-id.h"   // the MUL_MAT_ID arm choice, pure (CPU-testable)
+ #include <cstdarg>
+ #include <cstdio>
+ #include "ggml-backend-impl.h"
+@@ -1387,6 +1388,7 @@ struct ggml_backend_opencl_context {
+     cl_program program_tsembd;
+     cl_program program_gemv_moe_mxfp4_f32, program_gemm_moe_mxfp4_f32;
+     cl_program program_mul_mv_id_q4_0_f32_8x_flat;
++    cl_program program_mul_mv_id_q5_0_f32_8x_flat;
+     cl_program program_mul_mv_id_q8_0_f32, program_mul_mv_id_q8_0_f32_flat;
+     cl_program program_mul_mv_id_mxfp4_f32;
+     cl_program program_mul_mv_id_mxfp4_f32_flat;
+@@ -1818,6 +1820,7 @@ struct ggml_backend_opencl_context {
+     cl_kernel kernel_mul_mm_id_iq3_s_i8  = nullptr;
+     cl_kernel kernel_mul_mm_id_iq4_nl_i8 = nullptr;
+     cl_kernel kernel_mul_mm_id_q8_0_i8   = nullptr;   // the Q8_0 prompt arm on the same tile (32 s8 codes a block)
++    cl_kernel kernel_mul_mm_id_q5_0_i8   = nullptr;   // the Q5_0 prompt arm on that tile (16+4 bytes a block, unpacked in kernel)
+     cl_kernel kernel_kq_mm_id_quant_i8   = nullptr;   // q8_1-style int8 activation per (column, 32)
+     // 0190: the wide int8 tile (512-column band a work-group, 16 sub-groups of
+     // 16 lanes, two columns a lane) in its own program (mul_mm_kq_i8_wide.cl),
+@@ -2174,6 +2177,7 @@ struct ggml_backend_opencl_context {
+     cl_kernel kernel_mul_mv_id_f32_f32;
+     cl_kernel kernel_mul_mm_id_f32_f32;
+     cl_kernel kernel_mul_mv_id_q4_0_f32_8x_flat;
++    cl_kernel kernel_mul_mv_id_q5_0_f32_8x_flat;
+     cl_kernel kernel_mul_mv_id_q8_0_f32, kernel_mul_mv_id_q8_0_f32_flat;
+     cl_kernel kernel_mul_mv_id_mxfp4_f32;
+     cl_kernel kernel_mul_mv_id_mxfp4_f32_flat;
+@@ -5941,6 +5945,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                         CL_CHECK((backend_ctx->kernel_mul_mm_id_iq3_s_i8 = clCreateKernel(i8_prog, "kernel_mul_mm_id_iq3_s_i8", &err), err));
+                         CL_CHECK((backend_ctx->kernel_mul_mm_id_iq4_nl_i8 = clCreateKernel(i8_prog, "kernel_mul_mm_id_iq4_nl_i8", &err), err));
+                         CL_CHECK((backend_ctx->kernel_mul_mm_id_q8_0_i8 = clCreateKernel(i8_prog, "kernel_mul_mm_id_q8_0_i8", &err), err));
++                        CL_CHECK((backend_ctx->kernel_mul_mm_id_q5_0_i8 = clCreateKernel(i8_prog, "kernel_mul_mm_id_q5_0_i8", &err), err));
+                         CL_CHECK(clReleaseProgram(i8_prog));
+                         GGML_LOG_INFO("ggml_opencl: int8 DPAS expert GEMM (MUL_MAT_ID) built\n");
+                         // 0190: the wide tile (512-column band a work-group), its
+@@ -8595,6 +8600,22 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+         GGML_LOG_CONT(".");
+     }
+ 
++    // mul_mv_id_q5_0_f32_8x_flat
++    {
++#ifdef GGML_OPENCL_EMBED_KERNELS
++        const std::string kernel_src {
++            #include "mul_mv_id_q5_0_f32_8x_flat.cl.h"
++        };
++#else
++        const std::string kernel_src = read_file("mul_mv_id_q5_0_f32_8x_flat.cl");
++#endif
++        backend_ctx->program_mul_mv_id_q5_0_f32_8x_flat =
++            build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
++
++        CL_CHECK((backend_ctx->kernel_mul_mv_id_q5_0_f32_8x_flat = clCreateKernel(backend_ctx->program_mul_mv_id_q5_0_f32_8x_flat, "kernel_mul_mv_id_q5_0_f32_8x_flat", &err), err));
++        GGML_LOG_CONT(".");
++    }
++
+     // mul_mv_id_q8_0_f32
+     {
+ #ifdef GGML_OPENCL_EMBED_KERNELS
+@@ -19296,61 +19317,43 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+                 return op->src[1]->type == GGML_TYPE_F32;
+             }
+             return false;
+-        case GGML_OP_MUL_MAT_ID:
+-            if (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_BF16) {
+-                return op->src[1]->type == GGML_TYPE_F32 && op->src[2]->type == GGML_TYPE_I32 && op->type == GGML_TYPE_F32 &&
+-                       op->src[0]->nb[0] == ggml_type_size(op->src[0]->type) && op->src[1]->nb[0] == sizeof(float) &&
+-                       op->nb[0] == sizeof(float) && op->src[0]->ne[0] <= INT_MAX - 256 && op->ne[0] <= INT_MAX - 64 &&
+-                       op->src[1]->ne[1] <= INT_MAX && op->ne[1] <= INT_MAX && op->ne[2] <= INT_MAX - 64;
+-            }
++        case GGML_OP_MUL_MAT_ID: {
++            // the arm choice, pure and CPU-testable (ggml-opencl-mul-mat-id.h); the facts the
++            // node cannot carry - contiguity, the kq type index, the device's kernels - enter here
++            struct ggml_cl_mm_id_args a = {};
++            a.ts0   = op->src[0]->type;
++            a.ts1   = op->src[1]->type;
++            a.ts2   = op->src[2]->type;
++            a.tsdst = op->type;
++            a.ne0 = op->src[0]->ne;  a.nb0   = op->src[0]->nb;
++            a.ne1 = op->src[1]->ne;  a.nb1   = op->src[1]->nb;
++            a.ne2 = op->src[2]->ne;
++            a.ne_d = op->ne;         a.nb_d  = op->nb;
++            a.type_size0 = ggml_type_size(op->src[0]->type);
++            a.nblk0      = op->src[0]->ne[0] * op->src[0]->ne[1] / ggml_blck_size(op->src[0]->type);
++            a.contig0    = ggml_is_contiguous(op->src[0]);
++            a.contig1    = ggml_is_contiguous(op->src[1]);
++            a.view_offs0 = op->src[0]->view_offs;
+ #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+-            if ((ggml_prec_get_src(op, 1) == GGML_PREC_BF16 || ggml_prec_get_src(op, 1) == GGML_PREC_F32) &&
+-                use_adreno_moe_kernels(backend_ctx, op->src[0])) {
+-                return false;
+-            }
++            a.adreno_build      = 1;
++            a.adreno_moe        = use_adreno_moe_kernels(backend_ctx, op->src[0]);
++            a.prec_bf16_or_f32  = ggml_prec_get_src(op, 1) == GGML_PREC_BF16 || ggml_prec_get_src(op, 1) == GGML_PREC_F32;
+ #endif
+-            if (op->src[0]->type == GGML_TYPE_Q4_0 ||
+-                op->src[0]->type == GGML_TYPE_Q8_0 ||
+-                op->src[0]->type == GGML_TYPE_MXFP4) {
+-                if (op->src[1]->type == GGML_TYPE_F32) {
+-                    return ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]);
+-                }
+-            }
+ #ifdef GGML_OPENCL_SOA_Q
+-            if (ggml_cl_kq_type_index(op->src[0]->type) >= 6 && ggml_cl_kq_type_index(op->src[0]->type) != 8 &&
+-                (op->src[0]->ne[0] * op->src[0]->ne[1] / ggml_blck_size(op->src[0]->type)) % 2 != 0) {
+-                return false;
+-            }
+-            if (ggml_cl_kq_type_index(op->src[0]->type) >= 0 && kq_q8_1_enabled(backend_ctx)) {
+-                const bool id_ok = op->src[1]->type == GGML_TYPE_F32 && op->src[0]->ne[0] % ggml_cl_kq_k_unit(op->src[0]->type) == 0 &&
+-                       op->src[0]->view_offs == 0 && ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) &&
+-                       ggml_cl_kq_kernels_built(backend_ctx, ggml_cl_kq_type_index(op->src[0]->type), false, true);
++            a.soa_q_build = 1;
++            a.kq_index    = ggml_cl_kq_type_index(op->src[0]->type);
++            a.kq_k_unit   = a.kq_index >= 0 ? ggml_cl_kq_k_unit(op->src[0]->type) : 0;
++            a.kq_q8_1     = kq_q8_1_enabled(backend_ctx);
++            a.kq_built    = a.kq_index >= 0 && a.kq_q8_1 ? ggml_cl_kq_kernels_built(backend_ctx, a.kq_index, false, true) : 0;
++#endif
++            const enum ggml_cl_mm_id_route route = ggml_cl_mm_id_route(&a);
++            if (a.kq_downgrade != 0) {
+                 // a probe's count, not an execution's: the scheduler asks per weight at load and per split
+-                if (!id_ok) {
+-                    ggml_cl_downgrade("op=MUL_MAT_ID type=%s k=%d path=cpu reason=%s", ggml_type_name(op->src[0]->type), (int) op->src[0]->ne[0],
+-                                      ggml_cl_kq_kernels_built(backend_ctx, ggml_cl_kq_type_index(op->src[0]->type), false, true) ? "shape" : "kernels-missing");
+-                }
+-                return id_ok;
+-            }
+-#endif
+-            // q4_0, q8_0 and mxfp4 have general MUL_MAT_ID support,
+-            // the quantizations here currently do not - they are only supported by Adreno with certain shapes
+-            if (op->src[0]->type == GGML_TYPE_Q4_1 ||
+-                op->src[0]->type == GGML_TYPE_Q5_0 ||
+-                op->src[0]->type == GGML_TYPE_Q5_1 ||
+-                op->src[0]->type == GGML_TYPE_Q4_K ||
+-                op->src[0]->type == GGML_TYPE_Q5_K ||
+-                op->src[0]->type == GGML_TYPE_Q6_K) {
+-#ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+-                if (op->src[1]->type == GGML_TYPE_F32) {
+-                    return use_adreno_moe_kernels(backend_ctx, op->src[0])
+-                        && ggml_is_contiguous(op->src[0])
+-                        && ggml_is_contiguous(op->src[1]);
+-                }
+-#endif
+-                return false;
++                ggml_cl_downgrade("op=MUL_MAT_ID type=%s k=%d path=cpu reason=%s", ggml_type_name(op->src[0]->type), (int) op->src[0]->ne[0],
++                                  a.kq_downgrade == 2 ? "kernels-missing" : "shape");
+             }
+-            return false;
++            return route != GGML_CL_MM_ID_ROUTE_NONE;
++        }
+         case GGML_OP_RESHAPE:
+         case GGML_OP_VIEW:
+         case GGML_OP_PERMUTE:
+@@ -53495,6 +53498,149 @@ static bool ggml_cl_mul_mat_id_q8_0_prompt(ggml_backend_opencl_context * backend
+     backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
+     return true;
+ }
++
++// Q5_0's prompt batch (>= 16 tokens) on that same int8 DPAS tile. A q5_0 block is exact in
++// int8 (q - 16 lies in [-16, 15]), so the tile reads the flat q5_0 planes (qs 16 bytes, qh one
++// word, d one half a block), unpacks the 32 codes in kernel and keeps the block scale, exactly
++// as it reads a Q8_0 block's codes and scale. The route, the activation quantizer, their caches
++// and the grid are ggml_cl_mul_mat_id_q8_0_prompt's; the wide tile and the 2D-block expert GEMM
++// are not wired for this type, so this arm keeps the 32-pair tile there.
++static bool ggml_cl_mul_mat_id_q5_0_prompt(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * src0,
++                                           const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
++    if (src0->type != GGML_TYPE_Q5_0 || src1->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 || dst->type != GGML_TYPE_F32) {
++        return false;
++    }
++    // the same switch as the Q8_0 prompt arm: it governs the int8 DPAS expert tile, not a format
++    static const char * env = getenv("GGML_OPENCL_Q8_MM_ID");
++    static const bool   on  = kq_i8_q80_wanted(env) != 0;
++    if (!on || backend_ctx->kq_mm_sg != 16 || backend_ctx->kernel_mul_mm_id_q5_0_i8 == nullptr ||
++        backend_ctx->kernel_kq_mm_id_quant_i8 == nullptr || backend_ctx->kernel_moe_route_tiles == nullptr) {
++        return false;
++    }
++    const int ne00 = (int)src0->ne[0];
++    const int ne01 = (int)src0->ne[1];
++    const int ne11 = (int)src1->ne[1];
++    const int ne12 = (int)src1->ne[2];
++    const int n_used = (int)ids->ne[0];
++    const int n_tok  = (int)ids->ne[1];
++    // a decode batch stays on the flat matvec arm
++    if (n_tok < 16 || ne12 != n_tok || src0->ne[3] != 1 || src1->ne[3] != 1) {
++        return false;
++    }
++    if (ne00 % 32 != 0 || ne01 % 16 != 0 || src0->ne[2] > 512 || src0->ne[2] < n_used || !ggml_is_contiguous(src0) ||
++        !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst) || dst->nb[0] != sizeof(float)) {
++        return false;
++    }
++    // the planes hold one block a slot over the whole tensor; a view's block offsets are not what this kernel computes
++    if (src0->view_src != nullptr) {
++        return false;
++    }
++    // an expert cache's slots and bank carry -1 ids this arm does not place
++    const char * nm = src0->name;
++    const size_t ln = strlen(nm);
++    if ((ln > 6 && strcmp(nm + ln - 6, ".slots") == 0) || (ln > 5 && strcmp(nm + ln - 5, ".bank") == 0)) {
++        return false;
++    }
++    ggml_tensor_extra_cl_q5_0 * e0 = (ggml_tensor_extra_cl_q5_0 *) src0->extra;
++    ggml_tensor_extra_cl * extra1 = (ggml_tensor_extra_cl *) src1->extra;
++    ggml_tensor_extra_cl * extra2 = (ggml_tensor_extra_cl *) ids->extra;
++    ggml_tensor_extra_cl * extrad = (ggml_tensor_extra_cl *) dst->extra;
++    if (e0 == nullptr || e0->qs == nullptr || e0->qh == nullptr || e0->d == nullptr) {
++        return false;
++    }
++    const cl_ulong offseti = extra2->offset + ids->view_offs;
++    const cl_ulong offsetd = extrad->offset + dst->view_offs;
++    const cl_ulong nbi1 = ids->nb[1];
++    const cl_ulong nb1 = dst->nb[1];
++    const cl_ulong nb2 = dst->nb[2];
++
++    const int n32 = ne00 / 32;
++    const int n_cols = ne11 * ne12;
++    const int n_vals = n_cols * ne00;
++    const cl_ulong offset1 = extra1->offset + src1->view_offs;
++    const int n_pairs = n_used * n_tok;
++    const int tile = 32;
++    const int sg = backend_ctx->kq_mm_sg;
++    const int i8_xsg = 8;
++    const int max_tiles = CEIL_DIV(n_pairs, tile) + std::min((int) src0->ne[2], n_pairs);
++
++    // the route: 32 pairs a tile, cached per ids and counts as the Q8_0 arm caches it (the route depends
++    // on the ids and the counts alone, so an entry of either arm is valid here)
++    backend_ctx->prealloc_kq_pairs.allocate(backend_ctx->context, (size_t) n_pairs * sizeof(cl_int));
++    backend_ctx->prealloc_kq_tiles.allocate(backend_ctx->context, (size_t) max_tiles * sizeof(cl_int4));
++    backend_ctx->prealloc_kq_ntiles.allocate(backend_ctx->context, sizeof(cl_int));
++    cl_mem pairs = backend_ctx->prealloc_kq_pairs.buffer, tiles = backend_ctx->prealloc_kq_tiles.buffer,
++           ntiles = backend_ctx->prealloc_kq_ntiles.buffer;
++    static const char * rc_env = getenv("GGML_OPENCL_KQ_ROUTE_CACHE");
++    static const bool   rc_on  = rc_env == nullptr || atoi(rc_env) != 0;
++    auto & rc = backend_ctx->kq_route;
++    const bool routed = rc_on && rc.ids == ids && rc.gen == backend_ctx->graph_gen && rc.mem == extra2->data_device &&
++                        rc.off == offseti && rc.tile == tile && rc.pairs == pairs && rc.tiles == tiles && rc.ntiles == ntiles &&
++                        rc.n_expert == (int)src0->ne[2] && rc.n_used == n_used && rc.n_tok == n_tok && rc.i8;
++    if (!routed) {
++        cl_kernel kr = backend_ctx->kernel_moe_route_tiles;
++        const int nexp = (int) src0->ne[2];
++        CL_CHECK(clSetKernelArg(kr, 0, sizeof(cl_mem),   &extra2->data_device));
++        CL_CHECK(clSetKernelArg(kr, 1, sizeof(cl_ulong), &offseti));
++        CL_CHECK(clSetKernelArg(kr, 2, sizeof(cl_ulong), &nbi1));
++        CL_CHECK(clSetKernelArg(kr, 3, sizeof(int),      &n_used));
++        CL_CHECK(clSetKernelArg(kr, 4, sizeof(int),      &n_tok));
++        CL_CHECK(clSetKernelArg(kr, 5, sizeof(int),      &nexp));
++        CL_CHECK(clSetKernelArg(kr, 6, sizeof(int),      &tile));
++        CL_CHECK(clSetKernelArg(kr, 7, sizeof(cl_mem),   &pairs));
++        CL_CHECK(clSetKernelArg(kr, 8, sizeof(cl_mem),   &tiles));
++        CL_CHECK(clSetKernelArg(kr, 9, sizeof(cl_mem),   &ntiles));
++        size_t r_local[1] = { 256 }, r_global[1] = { 256 };
++        backend_ctx->enqueue_ndrange_kernel(kr, 1, r_global, r_local, dst);
++        rc.ids = ids; rc.gen = backend_ctx->graph_gen; rc.mem = extra2->data_device; rc.off = offseti;
++        rc.tile = tile; rc.pairs = pairs; rc.tiles = tiles; rc.ntiles = ntiles;
++        rc.n_expert = nexp; rc.n_used = n_used; rc.n_tok = n_tok; rc.i8 = true;
++        rc.stamp++;
++    }
++
++    if (!ggml_cl_kq_cached(backend_ctx->kq_id8, backend_ctx, src1, extra1->data_device, offset1, n_vals)) {
++        backend_ctx->prealloc_kq_id8_q.allocate(backend_ctx->context, (size_t) n_vals);
++        backend_ctx->prealloc_kq_id8_d.allocate(backend_ctx->context, (size_t) n_cols * n32 * sizeof(float));
++        cl_kernel qk = backend_ctx->kernel_kq_mm_id_quant_i8;
++        CL_CHECK(clSetKernelArg(qk, 0, sizeof(cl_mem),   &extra1->data_device));
++        CL_CHECK(clSetKernelArg(qk, 1, sizeof(cl_ulong), &offset1));
++        CL_CHECK(clSetKernelArg(qk, 2, sizeof(int),      &n_cols));
++        CL_CHECK(clSetKernelArg(qk, 3, sizeof(int),      &ne00));
++        CL_CHECK(clSetKernelArg(qk, 4, sizeof(cl_mem),   &backend_ctx->prealloc_kq_id8_q.buffer));
++        CL_CHECK(clSetKernelArg(qk, 5, sizeof(cl_mem),   &backend_ctx->prealloc_kq_id8_d.buffer));
++        size_t q_local[1]  = { 64 };
++        size_t q_global[1] = { CEIL_DIV((size_t) n_cols * n32, 64) * 64 };
++        backend_ctx->enqueue_ndrange_kernel(qk, 1, q_global, q_local, dst);
++        backend_ctx->kq_id8 = { src1, extra1->data_device, offset1, n_vals, backend_ctx->graph_gen };
++    }
++
++    cl_kernel kernel = backend_ctx->kernel_mul_mm_id_q5_0_i8;
++    cl_uint a = 0;
++    const cl_ulong offq = 0;   // the planes' extra starts at the tensor's base
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &e0->qs));
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &offq));
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &e0->qh));
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &e0->d));
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &backend_ctx->prealloc_kq_id8_q.buffer));
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &backend_ctx->prealloc_kq_id8_d.buffer));
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &pairs));
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &tiles));
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &ntiles));
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &n_used));
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &ne11));
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &extrad->data_device));
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &offsetd));
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &nb1));
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &nb2));
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &ne00));
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &ne01));
++    size_t global_work_size[] = { (size_t) max_tiles * sg, (size_t) CEIL_DIV(ne01, i8_xsg * sg) * i8_xsg, 1 };
++    size_t local_work_size[]  = { (size_t) sg, (size_t) i8_xsg, 1 };
++    // the routed tiles write only the pairs the route holds: zero the skipped slots' rows first
++    ggml_cl_moe_zero_dst(backend_ctx, ids, dst);
++    backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
++    return true;
++}
+ #endif // GGML_OPENCL_SOA_Q
+ 
+ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+@@ -54219,6 +54365,12 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
+             break;
+         }
+         case GGML_TYPE_Q5_0: {
++#ifdef GGML_OPENCL_SOA_Q
++            // a prompt batch on the int8 DPAS tile; a decode batch stays on the flat matvec below
++            if (ggml_cl_mul_mat_id_q5_0_prompt(backend_ctx, src0, src1, src2, dst)) {
++                return;
++            }
++#endif
+ #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+             if (use_adreno_moe_kernels(backend_ctx, src0)) {
+                 cl_int status;
+@@ -54508,9 +54660,48 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
+                 }
+                 return;
+             }
+-#else
+-            GGML_ABORT("ggml_opencl: MUL_MAT_ID has no arm for Q5_0");
+ #endif //GGML_OPENCL_USE_ADRENO_KERNELS
++            kernel = backend_ctx->kernel_mul_mv_id_q5_0_f32_8x_flat;
++
++            if (backend_ctx->gpu_family == INTEL) {
++                sgs  = 16;
++                nsg  = 1;
++                ndst = 8;
++            } else if (backend_ctx->gpu_family == ADRENO) {
++                sgs  = 64;
++                nsg  = 1;
++                ndst = 8;
++            } else {
++                GGML_ASSERT(false && "TODO: Unknown GPU");
++            }
++
++            CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &extra0_q5_0->qs));
++            CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_mem),   &extra0_q5_0->qh));
++            CL_CHECK(clSetKernelArg(kernel,  2, sizeof(cl_mem),   &extra0_q5_0->d));
++            CL_CHECK(clSetKernelArg(kernel,  3, sizeof(cl_mem),   &extra1->data_device));
++            CL_CHECK(clSetKernelArg(kernel,  4, sizeof(cl_ulong), &offset1));
++            CL_CHECK(clSetKernelArg(kernel,  5, sizeof(cl_mem),   &extra2->data_device));
++            CL_CHECK(clSetKernelArg(kernel,  6, sizeof(cl_ulong), &offset2));
++            CL_CHECK(clSetKernelArg(kernel,  7, sizeof(cl_mem),   &extrad->data_device));
++            CL_CHECK(clSetKernelArg(kernel,  8, sizeof(cl_ulong), &offsetd));
++            CL_CHECK(clSetKernelArg(kernel,  9, sizeof(int),      &ne00));
++            CL_CHECK(clSetKernelArg(kernel, 10, sizeof(int),      &ne01));
++            CL_CHECK(clSetKernelArg(kernel, 11, sizeof(int),      &ne02));
++            CL_CHECK(clSetKernelArg(kernel, 12, sizeof(cl_ulong), &nb00));
++            CL_CHECK(clSetKernelArg(kernel, 13, sizeof(cl_ulong), &nb02));
++            CL_CHECK(clSetKernelArg(kernel, 14, sizeof(int),      &ne10));
++            CL_CHECK(clSetKernelArg(kernel, 15, sizeof(int),      &ne11));
++            CL_CHECK(clSetKernelArg(kernel, 16, sizeof(int),      &ne12));
++            CL_CHECK(clSetKernelArg(kernel, 17, sizeof(cl_ulong), &nb11));
++            CL_CHECK(clSetKernelArg(kernel, 18, sizeof(cl_ulong), &nb12));
++            CL_CHECK(clSetKernelArg(kernel, 19, sizeof(int),      &ne20));
++            CL_CHECK(clSetKernelArg(kernel, 20, sizeof(int),      &ne21));
++            CL_CHECK(clSetKernelArg(kernel, 21, sizeof(cl_ulong), &nb21));
++            CL_CHECK(clSetKernelArg(kernel, 22, sizeof(int),      &ne0));
++            CL_CHECK(clSetKernelArg(kernel, 23, sizeof(int),      &ne1));
++            CL_CHECK(clSetKernelArg(kernel, 24, sizeof(int),      &r2));
++            CL_CHECK(clSetKernelArg(kernel, 25, sizeof(int),      &r3));
++
+             break;
+         }
+         case GGML_TYPE_Q5_1: {
+diff --git a/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc b/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc
+index 0ba0fe683..7982a8012 100644
+--- a/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc
++++ b/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc
+@@ -128,6 +128,13 @@ static inline int kq_i8_iq3s_sb(int kb) { return kb / 256; }          // IQ3_S s
+ static inline int kq_i8_iq3s_p(int kb)  { return (kb / 32) & 7; }     // its 32-sub-block, LB_P's p
+ static inline int kq_i8_iq4nl_blk(int kb) { return kb / 32; }         // IQ4_NL's 32-block index, LB_BI's j32
+ 
++// Q5_0's fifth bit: one nibble of qh holds the bit-4 of four q5_0 codes, and the
++// packed qs byte holds code j in its low and code j + 16 in its high nibble, so
++// the nibble's four bits spread to bit 4 of four bytes.
++static inline uint kq_i8_q5_spread(uint h) {
++    return ((h & 1u) << 4) | ((h & 2u) << 11) | ((h & 4u) << 18) | ((h & 8u) << 25);
++}
++
+ // the activation column of a route pair p, the fp16 tile kernel's form:
+ // (i % ne11) + t * ne11 with i = p % n_used (the slot) and t = p / n_used (the
+ // token). With a broadcast b (ne11 = 1, the served gate/up) a token's n_used
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mm_kq_i8.cl b/ggml/src/ggml-opencl/kernels/mul_mm_kq_i8.cl
+index 0b18c45d0..45feba185 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mm_kq_i8.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mm_kq_i8.cl
+@@ -237,4 +237,47 @@ kernel void kernel_mul_mm_id_q8_0_i8(global const uchar * q, ulong offq, global
+         I8_DPAS(ws, bq)
+     I8_STORE
+ }
++
++// Q5_0's prompt MUL_MAT_ID on the same route tiles and DPAS body. A q5_0 block is exact in int8:
++// value = d*(q - 16) with q = low nibble | qh bit 4, so the b operand is the block's 32 codes
++// minus 16 and ws is the block's scale. The planes are the flat q5_0 ones: qs 16 bytes a block
++// (block byte j = q_j low, q_(j+16) high), qh one word a block (bit k = q_k's fifth bit), d one
++// half a block.
++__attribute__((intel_reqd_sub_group_size(16)))
++kernel void kernel_mul_mm_id_q5_0_i8(global const uchar * qs, ulong offq, global const uchar * qh,
++                                     global const half * dp,
++                                     global const char * xq, global const float * xd,
++                                     global const int * pairs, global const int4 * tiles, global const int * n_tiles,
++                                     int n_used, int ne11, global char * dst, ulong offd, ulong nb1, ulong nb2,
++                                     int ne00, int ne01) {
++    I8_COLS
++    const int n32 = ne00 / 32;
++    const ulong rr = active ? (ulong)r : 0;
++    const ulong wrow0 = (ulong)te.x * ne01;
++    I8_STAGE
++        float ws = 0.f;
++        uint c[8];
++        _Pragma("unroll")
++        for (int j = 0; j < 8; ++j) c[j] = 0u;
++        if (active) {
++            const ulong blk = (wrow0 + rr) * n32 + (ulong)kq_i8_iq4nl_blk(kb);
++            const uint4 qa = vload4(0, (global const uint *)(qs + offq + blk * 16));
++            const uint hw = *(global const uint *)(qh + offq + blk * 4);
++            const uint qw[4] = { qa.s0, qa.s1, qa.s2, qa.s3 };
++            _Pragma("unroll")
++            for (int j = 0; j < 4; ++j) {
++                // the four qh bits of each half become the fifth bit of four bytes
++                const uint lo = (qw[j] & 0x0F0F0F0Fu) | kq_i8_q5_spread((hw >> (4 * j)) & 0xFu);
++                const uint hi = ((qw[j] >> 4) & 0x0F0F0F0Fu) | kq_i8_q5_spread((hw >> (16 + 4 * j)) & 0xFu);
++                // q + 0x70 stays inside a byte and the top-bit flip is the -0x80, so q - 16 lands signed
++                c[j]     = (lo + 0x70707070u) ^ 0x80808080u;
++                c[j + 4] = (hi + 0x70707070u) ^ 0x80808080u;
++            }
++            ws = (float)dp[blk];
++        }
++        const int8 bq = (int8)(as_int(c[0]), as_int(c[1]), as_int(c[2]), as_int(c[3]),
++                               as_int(c[4]), as_int(c[5]), as_int(c[6]), as_int(c[7]));
++        I8_DPAS(ws, bq)
++    I8_STORE
++}
+ #endif  // SG == 16
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_id_q5_0_f32_8x_flat.cl b/ggml/src/ggml-opencl/kernels/mul_mv_id_q5_0_f32_8x_flat.cl
+new file mode 100644
+index 000000000..45f7feb0d
+--- /dev/null
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_id_q5_0_f32_8x_flat.cl
+@@ -0,0 +1,307 @@
++#pragma OPENCL EXTENSION cl_khr_fp16 : enable
++
++#ifdef cl_intel_subgroups
++#pragma OPENCL EXTENSION cl_intel_subgroups : enable
++#else
++#pragma OPENCL EXTENSION cl_khr_subgroups : enable
++#endif
++
++#ifdef cl_intel_required_subgroup_size
++#pragma OPENCL EXTENSION cl_intel_required_subgroup_size : enable
++#define INTEL_GPU 1
++#define REQD_SUBGROUP_SIZE_16 __attribute__((intel_reqd_sub_group_size(16)))
++#define REQD_SUBGROUP_SIZE_32 __attribute__((intel_reqd_sub_group_size(32)))
++#elif defined(cl_qcom_reqd_sub_group_size)
++#pragma OPENCL EXTENSION cl_qcom_reqd_sub_group_size : enable
++#define ADRENO_GPU 1
++#define REQD_SUBGROUP_SIZE_64  __attribute__((qcom_reqd_sub_group_size("half")))
++#define REQD_SUBGROUP_SIZE_128 __attribute__((qcom_reqd_sub_group_size("full")))
++#endif
++
++#define QK5_0                   32
++
++typedef char int8_t;
++typedef uchar uint8_t;
++typedef short int16_t;
++typedef ushort uint16_t;
++typedef int int32_t;
++typedef uint uint32_t;
++
++// q5_0 in the planar layout: qs (16 bytes a block), qh (one uint a block), d (one half a block).
++// q is the low nibble of qs plus bit k of qh as its fifth bit, and the value is d*(q - 16).
++inline float block_q5_0_dot_y_flat(
++        global const uchar * x,
++        global const uint  * qh_ptr,
++        global const half  * dh,
++        float sumy,
++        float16 yl,
++        int il,
++        global const float * yb
++) {
++    float d = *dh;
++    global const ushort * qs = ((global const ushort *)(x + il));
++
++    float4 acc = (float4)(0.0f, 0.0f, 0.0f, 0.0f);
++
++    acc.s0 += yl.s0 * (qs[0] & 0x000F);
++    acc.s0 += yl.s1 * (qs[0] & 0x0F00);
++    acc.s0 += yl.s8 * (qs[0] & 0x00F0);
++    acc.s3 += yl.s9 * (qs[0] & 0xF000);
++
++    acc.s0 += yl.s2 * (qs[1] & 0x000F);
++    acc.s1 += yl.s3 * (qs[1] & 0x0F00);
++    acc.s2 += yl.sa * (qs[1] & 0x00F0);
++    acc.s3 += yl.sb * (qs[1] & 0xF000);
++
++    acc.s0 += yl.s4 * (qs[2] & 0x000F);
++    acc.s1 += yl.s5 * (qs[2] & 0x0F00);
++    acc.s2 += yl.sc * (qs[2] & 0x00F0);
++    acc.s3 += yl.sd * (qs[2] & 0xF000);
++
++    acc.s0 += yl.s6 * (qs[3] & 0x000F);
++    acc.s1 += yl.s7 * (qs[3] & 0x0F00);
++    acc.s2 += yl.se * (qs[3] & 0x00F0);
++    acc.s3 += yl.sf * (qs[3] & 0xF000);
++
++    uint qh_val = *qh_ptr;
++    uchar qh_lo = (uchar)((qh_val >> il) & 0xFF);
++    uchar qh_hi = (uchar)((qh_val >> (il + 16)) & 0xFF);
++
++    float qh_sum = 0.0f;
++    qh_sum += yb[0]  * (float)((qh_lo >> 0) & 1);
++    qh_sum += yb[1]  * (float)((qh_lo >> 1) & 1);
++    qh_sum += yb[2]  * (float)((qh_lo >> 2) & 1);
++    qh_sum += yb[3]  * (float)((qh_lo >> 3) & 1);
++    qh_sum += yb[4]  * (float)((qh_lo >> 4) & 1);
++    qh_sum += yb[5]  * (float)((qh_lo >> 5) & 1);
++    qh_sum += yb[6]  * (float)((qh_lo >> 6) & 1);
++    qh_sum += yb[7]  * (float)((qh_lo >> 7) & 1);
++    qh_sum += yb[16] * (float)((qh_hi >> 0) & 1);
++    qh_sum += yb[17] * (float)((qh_hi >> 1) & 1);
++    qh_sum += yb[18] * (float)((qh_hi >> 2) & 1);
++    qh_sum += yb[19] * (float)((qh_hi >> 3) & 1);
++    qh_sum += yb[20] * (float)((qh_hi >> 4) & 1);
++    qh_sum += yb[21] * (float)((qh_hi >> 5) & 1);
++    qh_sum += yb[22] * (float)((qh_hi >> 6) & 1);
++    qh_sum += yb[23] * (float)((qh_hi >> 7) & 1);
++
++    return d * (acc.s0 + acc.s1 + acc.s2 + acc.s3 + 16.0f * qh_sum - 16.0f * sumy);
++}
++
++//
++// This variant outputs 8 values.
++//
++#undef N_DST
++#undef N_SIMDGROUP
++#undef N_SIMDWIDTH
++
++#ifdef INTEL_GPU
++#define N_DST 8 // each subgroup works on 8 rows
++#define N_SIMDGROUP 1 // number of subgroups in a thread group
++#define N_SIMDWIDTH 16 // subgroup size
++#elif defined (ADRENO_GPU)
++#define N_DST 8
++#define N_SIMDGROUP 1
++#define N_SIMDWIDTH 64
++#endif
++
++inline void mul_vec_q_n_f32_8x_flat(
++        global uchar * src0_qs,
++        global uint  * src0_qh,
++        global half  * src0_d,
++        global float * src1,
++        global float * dst,
++        int ne00,
++        int ne01,
++        int ne02,
++        int ne10,
++        int ne12,
++        int ne0,
++        int ne1,
++        int r2,
++        int r3
++) {
++    const ulong nb = ne00/QK5_0;
++
++    int r0 = get_group_id(0);
++    int r1 = get_group_id(1);
++    int im = 0;
++
++    int first_row = (r0 * N_SIMDGROUP + get_sub_group_id()) * N_DST;
++
++    int i12 = im%ne12;
++    int i13 = im/ne12;
++
++    // one scale, one qh word and 16 qs bytes a block
++    ulong offset0 = first_row * nb + (i12/r2)*(nb*ne01) + (i13/r3)*(nb*ne01*ne02);
++    ulong offset0_qs = offset0 * (QK5_0/2);
++
++    global uchar * x  = src0_qs + offset0_qs;
++    global uint  * qh = src0_qh + offset0;
++    global half  * d  = src0_d  + offset0;
++    global float * y  = src1    + r1*ne10 + im*ne00*ne1;
++
++    float16 yl;
++    float8 sumf = 0.f;
++
++    int ix = get_sub_group_local_id()/2;
++    int il = 8*(get_sub_group_local_id()%2);
++
++    global float * yb = y + ix*QK5_0 + il;
++
++    for (int ib = ix; ib < nb; ib += N_SIMDWIDTH/2) {
++        float sumy = 0.f;
++
++        sumy += yb[0];
++        sumy += yb[1];
++        sumy += yb[2];
++        sumy += yb[3];
++        sumy += yb[4];
++        sumy += yb[5];
++        sumy += yb[6];
++        sumy += yb[7];
++
++        sumy += yb[16];
++        sumy += yb[17];
++        sumy += yb[18];
++        sumy += yb[19];
++        sumy += yb[20];
++        sumy += yb[21];
++        sumy += yb[22];
++        sumy += yb[23];
++
++        yl.s0 = yb[0];
++        yl.s1 = yb[1]/256.f;
++
++        yl.s2 = yb[2];
++        yl.s3 = yb[3]/256.f;
++
++        yl.s4 = yb[4];
++        yl.s5 = yb[5]/256.f;
++
++        yl.s6 = yb[6];
++        yl.s7 = yb[7]/256.f;
++
++        yl.s8 = yb[16]/16.f;
++        yl.s9 = yb[17]/4096.f;
++
++        yl.sa = yb[18]/16.f;
++        yl.sb = yb[19]/4096.f;
++
++        yl.sc = yb[20]/16.f;
++        yl.sd = yb[21]/4096.f;
++
++        yl.se = yb[22]/16.f;
++        yl.sf = yb[23]/4096.f;
++
++        sumf.s0 += block_q5_0_dot_y_flat(x + ib*(QK5_0/2) + 0*nb*(QK5_0/2), qh + ib + 0*nb, d + ib + 0*nb, sumy, yl, il, yb);
++        sumf.s1 += block_q5_0_dot_y_flat(x + ib*(QK5_0/2) + 1*nb*(QK5_0/2), qh + ib + 1*nb, d + ib + 1*nb, sumy, yl, il, yb);
++        sumf.s2 += block_q5_0_dot_y_flat(x + ib*(QK5_0/2) + 2*nb*(QK5_0/2), qh + ib + 2*nb, d + ib + 2*nb, sumy, yl, il, yb);
++        sumf.s3 += block_q5_0_dot_y_flat(x + ib*(QK5_0/2) + 3*nb*(QK5_0/2), qh + ib + 3*nb, d + ib + 3*nb, sumy, yl, il, yb);
++
++        sumf.s4 += block_q5_0_dot_y_flat(x + ib*(QK5_0/2) + 4*nb*(QK5_0/2), qh + ib + 4*nb, d + ib + 4*nb, sumy, yl, il, yb);
++        sumf.s5 += block_q5_0_dot_y_flat(x + ib*(QK5_0/2) + 5*nb*(QK5_0/2), qh + ib + 5*nb, d + ib + 5*nb, sumy, yl, il, yb);
++        sumf.s6 += block_q5_0_dot_y_flat(x + ib*(QK5_0/2) + 6*nb*(QK5_0/2), qh + ib + 6*nb, d + ib + 6*nb, sumy, yl, il, yb);
++        sumf.s7 += block_q5_0_dot_y_flat(x + ib*(QK5_0/2) + 7*nb*(QK5_0/2), qh + ib + 7*nb, d + ib + 7*nb, sumy, yl, il, yb);
++
++        yb += QK5_0 * (N_SIMDWIDTH/2);
++    }
++
++    float8 tot = (float8)(
++        sub_group_reduce_add(sumf.s0), sub_group_reduce_add(sumf.s1),
++        sub_group_reduce_add(sumf.s2), sub_group_reduce_add(sumf.s3),
++        sub_group_reduce_add(sumf.s4), sub_group_reduce_add(sumf.s5),
++        sub_group_reduce_add(sumf.s6), sub_group_reduce_add(sumf.s7)
++    );
++
++    if (get_sub_group_local_id() == 0) {
++        if (first_row + 0 < ne01) {
++            dst[r1*ne0 + im*ne0*ne1 + first_row + 0] = tot.s0;
++        }
++        if (first_row + 1 < ne01) {
++            dst[r1*ne0 + im*ne0*ne1 + first_row + 1] = tot.s1;
++        }
++        if (first_row + 2 < ne01) {
++            dst[r1*ne0 + im*ne0*ne1 + first_row + 2] = tot.s2;
++        }
++        if (first_row + 3 < ne01) {
++            dst[r1*ne0 + im*ne0*ne1 + first_row + 3] = tot.s3;
++        }
++
++        if (first_row + 4 < ne01) {
++            dst[r1*ne0 + im*ne0*ne1 + first_row + 4] = tot.s4;
++        }
++        if (first_row + 5 < ne01) {
++            dst[r1*ne0 + im*ne0*ne1 + first_row + 5] = tot.s5;
++        }
++        if (first_row + 6 < ne01) {
++            dst[r1*ne0 + im*ne0*ne1 + first_row + 6] = tot.s6;
++        }
++        if (first_row + 7 < ne01) {
++            dst[r1*ne0 + im*ne0*ne1 + first_row + 7] = tot.s7;
++        }
++    }
++}
++
++#ifdef INTEL_GPU
++REQD_SUBGROUP_SIZE_16
++#elif defined (ADRENO_GPU)
++REQD_SUBGROUP_SIZE_64
++#endif
++kernel void kernel_mul_mv_id_q5_0_f32_8x_flat(
++        global uchar *  src0_qs,
++        global uint  *  src0_qh,
++        global half  *  src0_d,
++        global float *  src1,
++        ulong           offset1,
++        global char  *  src2,
++        ulong           offset2,
++        global float *  dst,
++        ulong           offsetd,
++        int             ne00,
++        int             ne01,
++        int             ne02,
++        ulong           nb00,
++        ulong           nb02,
++        int             ne10,
++        int             ne11,
++        int             ne12,
++        ulong           nb11,
++        ulong           nb12,
++        int             ne20,
++        int             ne21,
++        ulong           nb21,
++        int             ne0,
++        int             ne1,
++        int             r2,
++        int             r3
++) {
++    src1 = (global float *)((global char *)src1 + offset1);
++    src2 = (global char  *)((global char *)src2 + offset2);
++    dst  = (global float *)((global char *)dst  + offsetd);
++
++    const int iid1 = get_group_id(2)/ne20;
++    const int idx  = get_group_id(2)%ne20;
++
++    const int i02 = ((global int *)(src2 + iid1*nb21))[idx];
++    if (i02 < 0) { // skipped slot, the dst row is zeroed by kernel_moe_zero_dst
++        return;
++    }
++
++    const int i11 = idx%ne11;
++    const int i12 = iid1;
++
++    const int i1 = idx;
++    const int i2 = i12;
++
++    // the expert's slice of each plane, in blocks
++    const ulong ioff = i02*nb02/nb00;
++
++    global uchar * src0_qs_cur = src0_qs + ioff*(QK5_0/2);
++    global uint  * src0_qh_cur = src0_qh + ioff;
++    global half  * src0_d_cur  = src0_d  + ioff;
++    global float * src1_cur    = (global float *)((global char *) src1  + i11*nb11 + i12*nb12);
++    global float * dst_cur     = dst + i1*ne0 + i2*ne1*ne0;
++
++    mul_vec_q_n_f32_8x_flat(src0_qs_cur, src0_qh_cur, src0_d_cur, src1_cur, dst_cur, ne00, ne01, ne02, ne10, ne12, ne0, ne1, r2, r3);
++}
+\ No newline at end of file
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 4f2e02208..6dd770e3e 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -331,6 +331,21 @@ if (GGML_OPENCL AND NOT GGML_BACKEND_DL)
+     set_tests_properties(test-opencl-cpy-ocloc PROPERTIES SKIP_RETURN_CODE 77)
+ endif()
+ 
++# the MUL_MAT_ID arm choice (ggml-opencl-mul-mat-id.h) fed GPT-OSS 20B's q5_0 routed experts,
++# plus a text audit of the decode kernel, the kernel list and the int8 tile. Device-free.
++if (GGML_OPENCL AND NOT GGML_BACKEND_DL)
++    add_executable(test-opencl-mul-mat-id-q5_0 test-opencl-mul-mat-id-q5_0.cpp)
++    target_include_directories(test-opencl-mul-mat-id-q5_0 PRIVATE
++        ${PROJECT_SOURCE_DIR}/ggml/src
++        ${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl)
++    target_link_libraries(test-opencl-mul-mat-id-q5_0 PRIVATE ggml-base)
++    target_compile_definitions(test-opencl-mul-mat-id-q5_0 PRIVATE
++        MM_ID_OPENCL_SRC_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp"
++        MM_ID_KERNELS_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/kernels")
++    add_test(NAME test-opencl-mul-mat-id-q5_0 COMMAND $<TARGET_FILE:test-opencl-mul-mat-id-q5_0>)
++    set_tests_properties(test-opencl-mul-mat-id-q5_0 PROPERTIES LABELS unit)
++endif()
++
+ # the MoE skip rule (an id of -1 reads no expert and the slot's dst row is zero):
+ # host-thread replays of kernel_moe_zero_dst's grid, the per-pair matvec's band branch
+ # and the fused epilogue's arithmetic, plus a text audit of every id-to-expert site and
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index e4e6fc953..7edf4396b 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -18206,7 +18206,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     // a skipped slot (-1 expert id) reads no expert and leaves its dst row zero: a decode step and a
+     // short verify, gate/up (a broadcast b) and down (a column a pair), at the served MoE's shapes;
+     // every one of these row counts runs the per-pair matvec
+-    for (ggml_type type_a : {GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0}) {
++    for (ggml_type type_a : {GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL, GGML_TYPE_Q4_K, GGML_TYPE_Q5_0, GGML_TYPE_Q8_0}) {
+         for (int n : {1, 9}) {
+             test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 4, 4, true,   512, n, 2048, 0, false, true));
+             test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 4, 4, false, 2048, n,  512, 0, false, true));
+@@ -18221,6 +18221,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 128, 8, false, 2304, n, 1152));
+     }
+ 
++    // patch 0436: Q5_0's MUL_MAT_ID on the same two arms: GPT-OSS 20B's expert tensors, 32 experts, top-4,
++    // K 2880 and 2880 rows. The decode batch (1 and 9 tokens) goes to the flat matvec, the prompt batch
++    // (16 and 512) to the int8 tile, each with a broadcast b and with a column a pair (ne11 = 4)
++    for (int n : {1, 9, 16, 512}) {
++        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_0, GGML_TYPE_F32, 32, 4, true,  2880, n, 2880));
++        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_0, GGML_TYPE_F32, 32, 4, false, 2880, n, 2880));
++    }
++
+     // patch 0170/0171: the F32 shapes Inkling 2 Mini's prompt graph put on the generic matvec.
+     // The bias table (16 x 1025, a 2-D weight) and the controller pairs (64 x 2304) over 512 and
+     // 2048 columns, and the depth mix's batched product (a 2-D 2304-row weight with K 1-6 over a
+diff --git a/tests/test-opencl-moe-skip.cpp b/tests/test-opencl-moe-skip.cpp
+index 2501278e9..eb41b52d9 100644
+--- a/tests/test-opencl-moe-skip.cpp
++++ b/tests/test-opencl-moe-skip.cpp
+@@ -294,8 +294,9 @@ static void check_text_audit(const std::string & dir, const std::string & src) {
+     CHECK(count(read_file((dir + "/mul_mm_kq_f16.cl").c_str()), "if (r < 0) continue;") == 2, "route: the K-quant GEMM's route branches moved");
+ 
+     // the dispatcher: the zero kernel is defined once and launched at the id2d, the
+-    // grouped matvec (both arms), the sg-8 tile, the routed GEMM and the Q8_0 prompt arm
+-    CHECK(count(src, "ggml_cl_moe_zero_dst(") == 7, "zero kernel: expected one definition and six launches");
++    // grouped matvec (both arms), the sg-8 tile, the routed GEMM, the Q8_0 prompt arm and the
++    // Q5_0 prompt arm (it writes the routed tiles' rows only, like that one)
++    CHECK(count(src, "ggml_cl_moe_zero_dst(") == 8, "zero kernel: expected one definition and seven launches");
+     CHECK(has(src, "if (!cache_src) {"), "zero kernel: the routed GEMM launch has no cache guard");
+     CHECK(has(src, "kernel_moe_zero_dst") && has(src, "clSetKernelArg(kernel_zero"), "zero kernel: the generic switch does not launch it");
+ 
+diff --git a/tests/test-opencl-mul-mat-id-q5_0.cpp b/tests/test-opencl-mul-mat-id-q5_0.cpp
+new file mode 100644
+index 000000000..fda9c4617
+--- /dev/null
++++ b/tests/test-opencl-mul-mat-id-q5_0.cpp
+@@ -0,0 +1,213 @@
++// The MUL_MAT_ID arm choice (ggml-opencl-mul-mat-id.h), fed GPT-OSS 20B's ffn_down_exps node.
++//
++// GPT-OSS 20B's routed experts are Q5_0 (32 experts, 4 used, [2880, 2880, 32] per weight). A
++// decode asks for one token, a prefill for 256. Today Q5_0 sits in the Adreno-only group, so on
++// an Intel or AMD device supports_op says no, the tensor stays on the CPU and the graph splits
++// around it. The card arm this test targets is the q5_0 flat matvec for a few tokens and the
++// int8 tile for many; both read the same three SoA planes (qs, qh, d).
++//
++// T-R feeds the route predicate those shapes: Q5_0 must reach the flat arm (red today), the
++// quantizations that already have general support keep it, and the Adreno MoE arm keeps winning
++// where it is built.
++// T-K, T-C and T-P read the sources: the decode kernel exists and carries qh, the kernel list
++// and the dispatch know it, and the int8 tile has its q5_0 variant.
++//
++// No GPU, no OpenCL runtime.
++#include "ggml-opencl-mul-mat-id.h"
++
++#include <cstdio>
++#include <cstring>
++#include <fstream>
++#include <sstream>
++#include <string>
++#include <vector>
++
++static int g_ok  = 0;
++static int g_bad = 0;
++
++#define CHECK(cond, ...) do { if (cond) { ++g_ok; } else { std::printf("FAIL: "); std::printf(__VA_ARGS__); std::printf("\n"); ++g_bad; } } while (0)
++
++#ifndef MM_ID_OPENCL_SRC_PATH
++#error "MM_ID_OPENCL_SRC_PATH is not defined"
++#endif
++#ifndef MM_ID_KERNELS_PATH
++#error "MM_ID_KERNELS_PATH is not defined"
++#endif
++
++static std::string read_text(const std::string & path) {
++    std::ifstream f(path, std::ios::binary);
++    std::ostringstream ss;
++    ss << f.rdbuf();
++    return ss.str();
++}
++
++static bool has(const std::string & hay, const char * needle) {
++    return hay.find(needle) != std::string::npos;
++}
++
++// ggml_is_contiguous_m_n over all four dimensions, for a tensor whose strides were laid out in
++// the usual order (ggml.c: next_nb starts at the type size and grows by each dimension's count)
++static int contig(const int64_t * ne, const size_t * nb, size_t ts, int64_t blck) {
++    size_t next_nb = ts;
++    if (ne[0] != blck && nb[0] != next_nb) {
++        return 0;
++    }
++    next_nb *= (size_t) (ne[0] / blck);
++    for (int i = 1; i < 4; ++i) {
++        if (ne[i] != 1 && nb[i] != next_nb) {
++            return 0;
++        }
++        next_nb *= (size_t) ne[i];
++    }
++    return 1;
++}
++
++// one MUL_MAT_ID node: the routed expert weight, the activation, the ids, the destination
++struct mm_id_node {
++    int64_t ne0[4], ne1[4], ne2[4], ned[4];
++    size_t  nb0[4], nb1[4], nb2[4], nbd[4];
++    struct ggml_cl_mm_id_args a;
++
++    // ne00 columns in, ne01 rows out, ne02 experts, n_used ids per token, n_tok tokens
++    mm_id_node(enum ggml_type t0, int64_t ne00, int64_t ne01, int64_t ne02, int64_t n_used, int64_t n_tok) {
++        const size_t  ts0  = ggml_type_size(t0);
++        const int64_t blck = ggml_blck_size(t0);
++        ne0[0] = ne00; ne0[1] = ne01; ne0[2] = ne02; ne0[3] = 1;
++        nb0[0] = ts0;
++        nb0[1] = nb0[0] * (size_t) (ne00 / blck);
++        nb0[2] = nb0[1] * (size_t) ne01;
++        nb0[3] = nb0[2] * (size_t) ne02;
++
++        ne1[0] = ne00; ne1[1] = n_tok; ne1[2] = 1; ne1[3] = 1;
++        nb1[0] = sizeof(float);
++        nb1[1] = nb1[0] * (size_t) ne00;
++        nb1[2] = nb1[1] * (size_t) n_tok;
++        nb1[3] = nb1[2];
++
++        ne2[0] = n_used; ne2[1] = n_tok; ne2[2] = 1; ne2[3] = 1;
++        nb2[0] = sizeof(int32_t);
++        nb2[1] = nb2[0] * (size_t) n_used;
++        nb2[2] = nb2[1] * (size_t) n_tok;
++        nb2[3] = nb2[2];
++
++        ned[0] = ne01; ned[1] = n_used; ned[2] = n_tok; ned[3] = 1;
++        nbd[0] = sizeof(float);
++        nbd[1] = nbd[0] * (size_t) ne01;
++        nbd[2] = nbd[1] * (size_t) n_used;
++        nbd[3] = nbd[2] * (size_t) n_tok;
++
++        std::memset(&a, 0, sizeof(a));
++        a.ts0    = t0;
++        a.ts1    = GGML_TYPE_F32;
++        a.ts2    = GGML_TYPE_I32;
++        a.tsdst  = GGML_TYPE_F32;
++        a.ne0    = ne0; a.nb0  = nb0;
++        a.ne1    = ne1; a.nb1  = nb1;
++        a.ne2    = ne2;
++        a.ne_d   = ned; a.nb_d = nbd;
++        a.type_size0 = ts0;
++        a.nblk0      = ne00 * ne01 / blck;
++        a.contig0    = contig(ne0, nb0, ts0, blck);
++        a.contig1    = contig(ne1, nb1, sizeof(float), 1);
++        a.kq_index   = -1;
++    }
++};
++
++static const char * route_name(enum ggml_cl_mm_id_route r) {
++    switch (r) {
++        case GGML_CL_MM_ID_ROUTE_NONE:   return "none";
++        case GGML_CL_MM_ID_ROUTE_FLOAT:  return "float";
++        case GGML_CL_MM_ID_ROUTE_FLAT:   return "flat";
++        case GGML_CL_MM_ID_ROUTE_KQ:     return "kq";
++        case GGML_CL_MM_ID_ROUTE_ADRENO: return "adreno";
++    }
++    return "?";
++}
++
++//------------------------------------------------------------------------------
++// T-R: the route for the model's node
++//------------------------------------------------------------------------------
++static void test_route(void) {
++    const int64_t experts = 32, used = 4;
++
++    {
++        mm_id_node n(GGML_TYPE_Q5_0, 2880, 2880, experts, used, 1);
++        const enum ggml_cl_mm_id_route r = ggml_cl_mm_id_route(&n.a);
++        CHECK(r == GGML_CL_MM_ID_ROUTE_FLAT, "T-R decode: q5_0 experts, 1 token: route %s, want flat", route_name(r));
++    }
++    {
++        mm_id_node n(GGML_TYPE_Q5_0, 2880, 2880, experts, used, 256);
++        const enum ggml_cl_mm_id_route r = ggml_cl_mm_id_route(&n.a);
++        CHECK(r == GGML_CL_MM_ID_ROUTE_FLAT, "T-R prefill: q5_0 experts, 256 tokens: route %s, want flat", route_name(r));
++    }
++    {
++        // the Adreno MoE kernels keep Q5_0 where they are built
++        mm_id_node n(GGML_TYPE_Q5_0, 2880, 2880, experts, used, 256);
++        n.a.adreno_build = 1;
++        n.a.adreno_moe   = 1;
++        n.a.prec_bf16_or_f32 = 1;
++        const enum ggml_cl_mm_id_route r = ggml_cl_mm_id_route(&n.a);
++        CHECK(r == GGML_CL_MM_ID_ROUTE_NONE, "T-R adreno: q5_0 on the Adreno MoE arm: route %s, want none", route_name(r));
++    }
++    {
++        // a strided activation is not the flat kernels' input
++        mm_id_node n(GGML_TYPE_Q5_0, 2880, 2880, experts, used, 256);
++        n.nb1[1] += sizeof(float);
++        n.a.contig1 = contig(n.ne1, n.nb1, sizeof(float), 1);
++        const enum ggml_cl_mm_id_route r = ggml_cl_mm_id_route(&n.a);
++        CHECK(r == GGML_CL_MM_ID_ROUTE_NONE, "T-R strided: q5_0 with a strided activation: route %s, want none", route_name(r));
++    }
++    {
++        // the quantizations that already have general support keep it
++        const enum ggml_type types[] = { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_MXFP4 };
++        for (enum ggml_type t : types) {
++            mm_id_node n(t, 2880, 2880, experts, used, 256);
++            const enum ggml_cl_mm_id_route r = ggml_cl_mm_id_route(&n.a);
++            CHECK(r == GGML_CL_MM_ID_ROUTE_FLAT, "T-R regression: %s experts: route %s, want flat", ggml_type_name(t), route_name(r));
++        }
++    }
++    {
++        // no general support for the k-quants off Adreno
++        mm_id_node n(GGML_TYPE_Q6_K, 2880, 2880, experts, used, 1);
++        const enum ggml_cl_mm_id_route r = ggml_cl_mm_id_route(&n.a);
++        CHECK(r == GGML_CL_MM_ID_ROUTE_NONE, "T-R q6_k: route %s, want none", route_name(r));
++    }
++    {
++        // an f32 weight is the float arm, unchanged
++        mm_id_node n(GGML_TYPE_F32, 2880, 2880, experts, used, 1);
++        const enum ggml_cl_mm_id_route r = ggml_cl_mm_id_route(&n.a);
++        CHECK(r == GGML_CL_MM_ID_ROUTE_FLOAT, "T-R f32: route %s, want float", route_name(r));
++    }
++}
++
++//------------------------------------------------------------------------------
++// T-K / T-C / T-P: the sources
++//------------------------------------------------------------------------------
++static void test_sources(void) {
++    const std::string src     = read_text(MM_ID_OPENCL_SRC_PATH);
++    const std::string cmake   = read_text(std::string(MM_ID_KERNELS_PATH) + "/../CMakeLists.txt");
++    const std::string mv      = read_text(std::string(MM_ID_KERNELS_PATH) + "/mul_mv_id_q5_0_f32_8x_flat.cl");
++    const std::string tile    = read_text(std::string(MM_ID_KERNELS_PATH) + "/mul_mm_kq_i8.cl");
++
++    CHECK(!src.empty(), "T-C: %s is empty", MM_ID_OPENCL_SRC_PATH);
++    CHECK(has(src, "ggml_cl_mm_id_route(&a)"), "T-C: supports_op MUL_MAT_ID does not call the route predicate");
++    CHECK(has(cmake, "mul_mv_id_q5_0_f32_8x_flat"), "T-C: the kernel list does not carry mul_mv_id_q5_0_f32_8x_flat");
++    CHECK(has(src, "kernel_mul_mv_id_q5_0_f32_8x_flat"), "T-C: the dispatch has no kernel_mul_mv_id_q5_0_f32_8x_flat");
++    CHECK(has(src, "kernel_mul_mm_id_q5_0_i8"), "T-P: the tile program has no kernel_mul_mm_id_q5_0_i8");
++    CHECK(has(src, "ggml_cl_mul_mat_id_q5_0_prompt"), "T-P: no host entry routes q5_0 to the int8 tile");
++
++    CHECK(!mv.empty(), "T-K: mul_mv_id_q5_0_f32_8x_flat.cl is missing");
++    CHECK(has(mv, "kernel void kernel_mul_mv_id_q5_0_f32_8x_flat("), "T-K: the decode kernel is not named kernel_mul_mv_id_q5_0_f32_8x_flat");
++    CHECK(has(mv, "qh") && has(mv, "- 16"), "T-K: the decode kernel does not unpack qh and the -16 bias");
++
++    CHECK(has(tile, "kernel_mul_mm_id_q5_0_i8"), "T-P: the int8 tile has no q5_0 variant");
++    CHECK(has(tile, "kernel_mul_mm_id_q8_0_i8"), "T-P: the int8 tile lost its q8_0 variant");
++}
++
++int main(void) {
++    test_route();
++    test_sources();
++
++    std::printf("%d checks, %d failed\n", g_ok + g_bad, g_bad);
++    return g_bad == 0 ? 0 : 1;
++}
+\ No newline at end of file

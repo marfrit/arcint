@@ -1,7 +1,10 @@
+0130a: a fa decode depth op cases
+
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 999df90c3..20ddb499c 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -13129,6 +13129,22 @@
+@@ -16712,6 +16712,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
              }
          }
      }

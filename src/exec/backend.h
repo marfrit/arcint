@@ -121,6 +121,18 @@ inline std::vector<std::pair<std::string, uint64_t>> collect_downgrades(std::ini
     return parse_downgrades(all);
 }
 
+// One card's spill-guard figures for /props on a split: the worst card's verdict is also the
+// top-level device_memory verdict, and `cards` lists every card's own numbers.
+struct CardMemoryStatus {
+    size_t total = 0, weights = 0, context = 0, compute = 0, cache = 0, draft = 0;
+    size_t other = 0, unlisted = 0;
+    bool   driver = false, fits = true;
+    int    fit_n_ctx = 0;
+    size_t fit_cache = 0;        // free on-card bytes for the cache
+    size_t fit_cache_flag_mib = 0;   // the --llama-expert-cache flag value that fits
+    std::string verdict;
+};
+
 struct ModelStatus {
     // Two names. `id` is the served file's own name (the GGUF's file name; the
     // stub's "stub") and never moves. `served_id` is what the outside world is
@@ -147,6 +159,31 @@ struct ModelStatus {
     // milestone-1.2.0.md A2). The stub is false, so tests/roundtrip.sh's
     // text-only refusal exercises that branch.
     bool        mmproj_loaded = false;
+    // The spill guard's accounting: libllama's own record of what it placed, after the context
+    // was created: on the card(s) by kind, the host's buffers, and the card's memory (0 when unknown)
+    size_t      mem_device_weights = 0, mem_device_context = 0, mem_device_compute = 0, mem_host = 0, mem_card = 0;
+    // The spill guard: the card figure the guard used (xe's region total when
+    // the driver answered, OpenCL's global size otherwise), the device-wide used and this
+    // process's residency, the other clients' share, the deliberate host bank, and the
+    // verdict. `mem_spill_fits` false with `mem_spill_refused` false is an
+    // --llama-allow-spill start; both false and refused true is a start that did not happen.
+    bool        mem_card_from_driver = false;
+    bool        mem_used_known = false;
+    size_t      mem_driver_used = 0, mem_process_vram0 = 0, mem_other_clients = 0;
+    size_t      mem_host_banks = 0;   // pinned expert banks, by design; disjoint from the breakdown's host buffers
+    // Device demand outside llama_get_memory_breakdown, from its own accounting:
+    // the expert cache's slots/Q8_0 banks/gather mirror/loan tail, the MTP/DFlash draft model,
+    // context and head rows, and this process's fdinfo bytes above the known demand (a
+    // projector, lazily grown scratch, the KV stream: anything the allocation grep misses).
+    size_t      mem_cache_device = 0, mem_draft_device = 0, mem_unlisted = 0;
+    size_t      mem_growth_margin = 0;
+    bool        mem_spill_fits = true, mem_spill_refused = false;
+    int         mem_worst_card = 0;   // the card the verdict fields describe (the worst on a split)
+    int         mem_fit_n_ctx = 0;
+    size_t      mem_fit_cache = 0;        // free on-card bytes for the cache
+    size_t      mem_fit_cache_flag_mib = 0;   // the --llama-expert-cache flag value that fits
+    std::string mem_spill_verdict;   // "fits", "allowed-spill" or "refused"
+    std::vector<CardMemoryStatus> mem_cards;   // one per card, its own figures and verdict
     // The projector's own capabilities, from libmtmd's
     // `mtmd_get_cap_from_file` (EXPERIMENTAL at the pin): whether its clip
     // half takes images (`inp_vision`) and/or audio (`inp_audio`). /props
@@ -163,14 +200,25 @@ struct ModelStatus {
     // reference or bytes, which is why /props carries the count and
     // GET /v1/audio/voices the names.
     std::vector<std::string> voices;
-    bool        dflash_enabled = false;   // --llama-dflash-gguf: the DFlash2 drafter loaded
+    bool        dflash_enabled = false;   // --llama-dflash-gguf: the DFlash2 or DSpark drafter loaded
     int         dflash_drafts  = 0;       // its drafts a verify: --llama-dflash capped by its block
+    std::string dflash_kind;              // "dflash2" or "dspark" (Inkling 2's Markov drafter); empty when none
     uint64_t    weights_bytes = 0;
     // A Dory model (core/dory.h): the loop count and recurrent KV mode that serve, each with
     // where it came from, and the physical and executed layer counts. present is false for
     // every other model and the stub, which /props prints as null.
     bool       dory_present = false;
     DoryServed dory;
+
+    // The looped 27B (arch qwen35_loop, contrib/llama.cpp 0414-0422): the pass count the context
+    // runs, the file's ceiling (loop.max_passes), the passes its cache rows cover and the count it
+    // was trained at (loop.count), and the row space that reserve costs the sequence: the looped
+    // trunk's blocks plus (reserved - 1) * (loop.end - loop.start) slot rows, which is what
+    // llama_model_n_layer answers for this arch (n_layer_physical answers the blocks). present is
+    // false for every other model and for the stub, which /props prints as null.
+    bool loop_present          = false;
+    int    loop_passes = 0, loop_passes_max = 0, loop_passes_reserved = 0, loop_passes_file = 0;
+    int    loop_state_rows     = 0;
 
     // The KV precision actually served, as --llama-kv set it ("f16", "q8_0",
     // "q8_0:q4_0"; config.h's llama_kv_dtype): /props reads this instead of
@@ -194,6 +242,14 @@ struct ModelStatus {
     // Qwens keep the Qwen tag alone, so an answer of theirs that merely
     // starts with such text stays content.
     ChatDialect dialect;
+    // The tiers: the tier the load's admission decision returned, and whether the GGUF
+    // or --chat-template-file carried a template. A "runs" start without one serves
+    // /v1/completions and answers chat routes with a 400; there is no ChatML guess.
+    std::string admission_tier;   // "optimized for", "verified", "runs"; empty on the stub
+    // 1.8.1: the context checkpoints of this start, "on", "off" (none asked, or nothing to snapshot)
+    // or "off: <reason>" (a q8_0 / q4_0 sliding-window cache on OpenCL); empty on the stub
+    std::string checkpoints;
+    bool        has_chat_template = true;   // the stub and test fixtures render; the llama load sets it
 
     SamplerDefaults sampler_defaults;
 };
@@ -256,6 +312,11 @@ struct GenerationInput {
     std::vector<ImagePart> images;
 
     std::string   prompt;
+    // The request's `cache_prompt` (llama.cpp server's switch, default true):
+    // false means this request's prompt is evaluated in full — no prefix
+    // reuse and no checkpoint resume. KV kept after the full prefill is still
+    // available to a later request that allows reuse.
+    bool cache_prompt = true;
     // When non-empty, THESE are the prompt and `prompt` is not tokenised
     // (CompletionRequest::prompt_ids; the KLD gate's replay of the reference
     // capture's token windows).
@@ -325,6 +386,9 @@ struct GenerationStats {
     // the change from its slot's count made the backend prefill the prompt again
     int    dory_loops        = 0;
     bool   dory_reprefill    = false;
+    // the looped 27B (contrib/llama.cpp 0414-0419): the pass count the request ran at; 0 with the
+    // switch off or no looped file (ModelStatus::loop_passes says what the context runs either way)
+    int    loop_passes       = 0;
     int    prompt_tokens     = 0;
     int    completion_tokens = 0;
     int    cache_hit_tokens  = 0;
@@ -415,6 +479,13 @@ struct GenerationStats {
     // normal value; anything else is printed on the decode line, where the
     // operator looks for the request's own numbers.
     int grammar_desyncs = 0;
+
+    // Inkling's call grammar triggered after a thinking block the think-block
+    // tracker did not cover (0 or 1): the grammar is dormant only in the
+    // first thinking block of a turn (core/toolgrammar.h, the known limit), so
+    // such a trigger may have started inside reasoning. Printed on the decode
+    // line when non-zero.
+    int grammar_late_think = 0;
 
     // An aborted request never finished its prefill: the tokens actually
     // prefilled (the `have` growth) in prompt_tokens_prefilled, so the slot

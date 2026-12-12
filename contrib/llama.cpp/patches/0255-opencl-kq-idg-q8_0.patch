@@ -1,0 +1,131 @@
+0255: the grouped expert matvec's Q8_0 arm -- kernel_mul_mv_idg_q8_0_q8_1 beside the IQ4_NL one, its clCreateKernel in the second program, and the Q8_0 decode site's gate, bounds and launch.
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 53a3416bd..2b862ca87 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -4853,6 +4853,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                                 GGML_LOG_WARN("ggml_opencl: the grouped expert matvec is not built; the per-pair matvec stays\n");
+                             } else {
+                                 CL_CHECK((backend_ctx->kernel_mul_mv_idg_iq4_nl_q8_1 = clCreateKernel(idg_prog, "kernel_mul_mv_idg_iq4_nl_q8_1", &err), err));
++                                CL_CHECK((backend_ctx->kernel_mul_mv_idg_q8_0_q8_1 = clCreateKernel(idg_prog, "kernel_mul_mv_idg_q8_0_q8_1", &err), err));   // 0255
+                                 CL_CHECK(clReleaseProgram(idg_prog));
+                             }
+                         }
+@@ -50637,6 +50638,23 @@ static bool ggml_cl_mul_mat_id_q8_0(ggml_backend_opencl_context * backend_ctx, c
+     if ((ln > 6 && strcmp(nm + ln - 6, ".slots") == 0) || (ln > 5 && strcmp(nm + ln - 5, ".bank") == 0)) {
+         return false;
+     }
++    // 0255: the grouped expert matvec's gate for a Q8_0 expert layer, after the expert-cache refusal
++    // (a cache's tensors returned above) and before the activation's quantize. cache_src is 0 here and
++    // the type check is the arm's own kernel (this function is Q8_0 only). OK: the grouped launch
++    // below, after the declarations this function already makes; every other verdict except the two
++    // designed ones prints its DOWNGRADE once a key and falls through to today's per-pair launch.
++    static const int idg_asked = kq_idg_wanted(getenv("GGML_OPENCL_KQ_ID_GROUP"));
++    static const int idg_min   = kq_idg_min_rows(getenv("GGML_OPENCL_KQ_ID_GROUP_MIN"));
++    const int idg_n_expert = (int) src0->ne[2];
++    const int idg_built = backend_ctx->kernel_mul_mv_idg_q8_0_q8_1 != nullptr &&
++                          backend_ctx->kernel_moe_route_tiles != nullptr;
++    const int idg_v = kq_idg_refusal(idg_asked, idg_min, idg_built ? 1 : 0, backend_ctx->kq_mm_sg, 0, 1,
++                                     (long) ne00, (long) ne01, idg_n_expert, n_used, ne11, n_tok);
++    if (idg_v != KQ_IDG_OK && idg_v != KQ_IDG_NOT_ASKED && idg_v != KQ_IDG_ROWS &&
++        (idg_v != KQ_IDG_SHAPE || (ne01 > 0 && n_used >= 1))) {
++        ggml_cl_downgrade("op=MUL_MAT_ID type=%s path=matvec reason=%s what=idg", ggml_type_name(src0->type),
++                          kq_idg_reason(idg_v));
++    }
+     const int n_vals = ne00 * ne11 * ne12;
+     ggml_cl_kq_quantize_src1(backend_ctx, src1, n_vals, dst);
+     ggml_tensor_extra_cl_q8_0 * e0 = (ggml_tensor_extra_cl_q8_0 *) soa0->extra;
+@@ -50649,6 +50667,47 @@ static bool ggml_cl_mul_mat_id_q8_0(ggml_backend_opencl_context * backend_ctx, c
+     const cl_ulong nb1 = dst->nb[1];
+     const cl_ulong nb2 = dst->nb[2];
+     const cl_ulong res = (cl_ulong) n_vals;
++    if (idg_v == KQ_IDG_OK) {
++        // the activation's quantize ran above, before any kernel argument: the grouped launch's
++        // arguments, the route, the bounds and the grid follow the per-pair launch's form
++        const int idg_max_tiles = ggml_cl_kq_route_grouped(backend_ctx, ids, n_used, n_tok, idg_n_expert, dst);
++        cl_kernel idg_k = backend_ctx->kernel_mul_mv_idg_q8_0_q8_1;
++        cl_uint g = 0;
++        CL_CHECK(clSetKernelArg(idg_k, g++, sizeof(cl_mem),   &e0->q));
++        CL_CHECK(clSetKernelArg(idg_k, g++, sizeof(cl_ulong), &offq));
++        CL_CHECK(clSetKernelArg(idg_k, g++, sizeof(cl_mem),   &e0->d));
++        CL_CHECK(clSetKernelArg(idg_k, g++, sizeof(cl_mem),   &backend_ctx->prealloc_kq_xq.buffer));
++        CL_CHECK(clSetKernelArg(idg_k, g++, sizeof(cl_mem),   &backend_ctx->prealloc_kq_xd.buffer));
++        CL_CHECK(clSetKernelArg(idg_k, g++, sizeof(int),      &n_used));
++        CL_CHECK(clSetKernelArg(idg_k, g++, sizeof(int),      &ne11));
++        CL_CHECK(clSetKernelArg(idg_k, g++, sizeof(cl_mem),   &extrad->data_device));
++        CL_CHECK(clSetKernelArg(idg_k, g++, sizeof(cl_ulong), &offsetd));
++        CL_CHECK(clSetKernelArg(idg_k, g++, sizeof(cl_ulong), &nb1));
++        CL_CHECK(clSetKernelArg(idg_k, g++, sizeof(cl_ulong), &nb2));
++        CL_CHECK(clSetKernelArg(idg_k, g++, sizeof(int),      &ne00));
++        CL_CHECK(clSetKernelArg(idg_k, g++, sizeof(int),      &ne01));
++        CL_CHECK(clSetKernelArg(idg_k, g++, sizeof(cl_ulong), &res));
++        CL_CHECK(clSetKernelArg(idg_k, g++, sizeof(cl_mem),   &backend_ctx->prealloc_kq_pairs.buffer));
++        CL_CHECK(clSetKernelArg(idg_k, g++, sizeof(cl_mem),   &backend_ctx->prealloc_kq_tiles.buffer));
++        CL_CHECK(clSetKernelArg(idg_k, g++, sizeof(cl_mem),   &backend_ctx->prealloc_kq_ntiles.buffer));
++        ggml_cl_bounds("op=MUL_MAT_ID idg", "xq", backend_ctx->prealloc_kq_xq.buffer, (size_t) 2 * n_vals);
++        ggml_cl_bounds("op=MUL_MAT_ID idg", "xd", backend_ctx->prealloc_kq_xd.buffer, (size_t) 2 * (n_vals / 32) * sizeof(float));
++        ggml_cl_bounds("op=MUL_MAT_ID idg", "pairs",  backend_ctx->prealloc_kq_pairs.buffer, (size_t) (n_used * n_tok) * sizeof(cl_int));
++        ggml_cl_bounds("op=MUL_MAT_ID idg", "tiles",  backend_ctx->prealloc_kq_tiles.buffer, (size_t) idg_max_tiles * sizeof(cl_int4));
++        ggml_cl_bounds("op=MUL_MAT_ID idg", "ntiles", backend_ctx->prealloc_kq_ntiles.buffer, sizeof(cl_int));
++        ggml_cl_bounds("op=MUL_MAT_ID idg", "dst",    extrad->data_device,
++                       (size_t) offsetd + (size_t) (n_tok - 1) * nb2 + (size_t) (n_used - 1) * nb1 + (size_t) ne01 * sizeof(float));
++        const int idg_rows_per_wg = backend_ctx->kq_q8_1_ndst * 4;
++        size_t idg_global[] = { (size_t)CEIL_DIV(ne01, idg_rows_per_wg) * 16, 4, (size_t) idg_max_tiles };
++        size_t idg_local[]  = { 16, 4, 1 };
++        backend_ctx->enqueue_ndrange_kernel(idg_k, 3, idg_global, idg_local, dst);
++        static std::once_flag idg_taken;
++        std::call_once(idg_taken, [&] {
++            GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT_ID type=%s path=idg rows=2..8 min=%d\n",
++                          ggml_type_name(src0->type), idg_min);
++        });
++        return true;
++    }
+     cl_uint a = 0;
+     cl_kernel kernel = backend_ctx->kernel_mul_mv_id_q8_0_q8_1;
+     CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &e0->q));
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl b/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
+index 8b3d7321a..e33ac42ca 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
+@@ -2735,4 +2735,40 @@ kernel void kernel_mul_mv_idg_iq4_nl_q8_1(global const uchar * q, ulong offq, gl
+     }
+ }
+ 
++// ---- 0255: the grouped expert matvec's Q8_0 kernel (the Inkling layers 20-23) ----
++// The same slice and the same pair loop as the IQ4_NL one, with the Q8_0 per-pair body
++// (mv_q8_0, unchanged, NCOLS = 1) and no local table: the Q8_0 planes are read as they lie.
++#ifdef MV_Q8_0
++
++__attribute__((intel_reqd_sub_group_size(16)))
++kernel void kernel_mul_mv_idg_q8_0_q8_1(global const uchar * q, ulong offq, global const half * dp,
++                                        global const char * xq, global const float * xd,
++                                        int n_used, int ne11,
++                                        global char * dst, ulong offd, ulong nb1, ulong nb2,
++                                        int ne00, int ne01, ulong res,
++                                        global const int * pairs, global const int4 * tiles,
++                                        global const int * ntiles) {
++    const int g = (int)get_group_id(2);
++    if (g >= ntiles[0]) return;
++    const int first_row = FIRST_ROW;
++    if (first_row >= ne01) return;
++    const int4 te = tiles[g];
++    const int n32 = ne00 / 32;
++    for (int c = 0; c < te.z; ++c) {
++#if defined(KQ_IDG_RED) && KQ_IDG_RED == 3
++        if (te.z >= 2 && c == te.z - 1) continue;
+ #endif
++        const int k = pairs[te.y + c];
++        const int i = kq_idg_slot(k, n_used);
++        const int t = kq_idg_tok(k, n_used);
++        const int col = kq_idg_col(i, t, ne11);
++        const int e = te.x;
++        mv_q8_0(q + offq, dp, ((ulong)e * ne01 + first_row) * n32, n32, first_row, ne01,
++                xq + (ulong)col * ne00, xd + (ulong)col * n32, res,
++                (global float *)(dst + offd + t * nb2 + i * nb1), nb1 / sizeof(float));
++    }
++}
++
++#endif   // MV_Q8_0
++
++#endif   // KQ_IDG

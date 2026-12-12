@@ -1,8 +1,10 @@
+0130k: k fa gqa no private memory
+
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 944df54..7b11cc2 100644
+index 1bce4dad6..fcf2b428e 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -5629,6 +5629,50 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -7528,6 +7528,50 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
                                    "V loaded into registers at the tile's top and stored after P V, local %llu B a work-group at head 256 q8_0 K/q4_0 V\n",
                                    fdp_broken ? " BROKEN (the red op cases)" : "", n_pre, (unsigned long long) pre_lm);
                  }
@@ -54,7 +56,7 @@ index 944df54..7b11cc2 100644
                  // key rows staged once a work-group), only when the int8 switch
                  // is on and only for the q8_0 K pairs (KT 1). It is a second
 diff --git a/ggml/src/ggml-opencl/kernels/flash_attn_gqa_dpas.cl b/ggml/src/ggml-opencl/kernels/flash_attn_gqa_dpas.cl
-index e2f9788..387d91f 100644
+index e2f9788c9..cfdad40e5 100644
 --- a/ggml/src/ggml-opencl/kernels/flash_attn_gqa_dpas.cl
 +++ b/ggml/src/ggml-opencl/kernels/flash_attn_gqa_dpas.cl
 @@ -88,6 +88,19 @@

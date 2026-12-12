@@ -112,14 +112,14 @@ The pin's ggml OpenCL takes `CONV_2D`, `IM2COL`, `GROUP_NORM`, `UPSCALE` and
 `ggml_conv_3d_direct`, so a backend with neither computes the Wan VAE's 3D
 layers on the CPU. **0059** adds `GGML_OP_CONV_3D` as an implicit GEMM on the
 conv2d tiling, with the depth folded into `CRS` — no im2col expansion in
-global memory. Campaign: `docs/campaigns/imggen-wan-vae-conv3d.md`.
+global memory. Campaign: `docs/campaigns/imggen-wan-vae-conv3d.md` (on the `qfndev` branch).
 `IM2COL_3D` stays out: the VAE decodes in 2.66 s at 512² with the direct op
 (`measured-here`, §9).
 **0060** adds `GGML_OP_LEAKY_RELU` (f32/f16, contiguous or strided), which
 the ESRGAN upscaler needs; without it the mixed CPU/OpenCL upscaler graph
 segfaults (`measured-here`; the likelier mechanism an in-place op moved to
 the CPU over an OpenCL buffer's view, `code`, not measured). Campaign:
-`docs/campaigns/imggen-leaky-relu-esrgan.md`.
+`docs/campaigns/imggen-leaky-relu-esrgan.md` (on the `qfndev` branch).
 
 ## 5. Editing
 
@@ -292,7 +292,7 @@ the all-OpenCL one and still 17.25 dB from the CPU reference. `sd-cli
 --init-img` does not reproduce the server's edit (it returned the
 reference-only image unchanged), so there is no per-step arm for it.
 Released with this gate open (`decision`, operator, 2026-10-18); the
-campaign is `docs/campaigns/imggen-served-edit-divergence.md`. **Unchanged paths**: Z-Image
+campaign is `docs/campaigns/imggen-served-edit-divergence.md` (on the `qfndev` branch). **Unchanged paths**: Z-Image
 Turbo 512², seed 42, through the release build's sd-server is pixel-identical
 to the 1.1.0 service image; the 1.1.1 language binary (the pre-tag
 package) answers "Paris" on the B60 and on the A770, so 0059's and 0060's

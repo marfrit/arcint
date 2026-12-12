@@ -1,8 +1,10 @@
 0131b: the paged FA timeline enqueues no marker with GGML_OPENCL_FA_PAGED_TIMELINE unset (0130p enqueued them on every FA and copy whatever the switch said).
 
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 87bf20686..a9ab866a2 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -24146,6 +24146,11 @@
+@@ -30514,6 +30514,11 @@ static void ggml_cl_fa_paged_tl_host(ggml_backend_opencl_context * ctx, int role
  // a marker carries the waits the command after it has, so its END is that command's start
  static void ggml_cl_fa_paged_tl_mark(ggml_backend_opencl_context * ctx, cl_command_queue q, int role,
          int node, int slot, cl_uint nw, cl_event * wl) {

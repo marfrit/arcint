@@ -1,19 +1,10 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Markus Fritsche <mfritsche@reauktion.de>
-Date: Sat, 7 Nov 2026 12:00:00 +0000
-Subject: [PATCH] 0111-llama-placement-downgrades
-
----
- src/llama-ext.h              |   9 ++++
- src/llama-model-loader.cpp   |  28 ++++++++++
- src/llama-placement-report.h | 125 +++++++++++++++++++++++++++++++++++++++++++
- 3 files changed, 162 insertions(+)
+0111: 0111-llama-placement-downgrades
 
 diff --git a/src/llama-ext.h b/src/llama-ext.h
-index c64761e1c..812c4f8f0 100644
+index 0bebe62b7..2e2e3541f 100644
 --- a/src/llama-ext.h
 +++ b/src/llama-ext.h
-@@ -20,6 +20,15 @@ LLAMA_API struct ggml_cgraph * llama_graph_reserve(
+@@ -45,6 +45,15 @@ LLAMA_API struct ggml_cgraph * llama_graph_reserve(
  // Physical weight blocks, excluding MTP, for offload fitting. Repeated executions do not add weights.
  LLAMA_API int32_t llama_model_n_layer_physical(const struct llama_model * model);
  
@@ -30,7 +21,7 @@ index c64761e1c..812c4f8f0 100644
  LLAMA_API ggml_type llama_ftype_get_default_type(llama_ftype ftype);
  
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
-index 2bb2f0b23..98009afdf 100644
+index 1818189af..d381c8540 100644
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
 @@ -1,4 +1,6 @@
@@ -48,14 +39,14 @@ index 2bb2f0b23..98009afdf 100644
  #include <cstring>
  #include <future>
  #include <regex>
-@@ -1268,11 +1271,14 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1421,11 +1424,14 @@ struct ggml_tensor * llama_model_loader::create_tensor(
              }
          }
  
 +        // ARC-LAB 0111: set when the probe chose the buffer type (not an override)
 +        bool probed = false;
          if (!buft) {
-             buft = select_weight_buft(hparams, t_meta, op, buft_list);
+             buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list);
              if (!buft) {
                  throw std::runtime_error(format("failed to find a compatible buffer type for tensor %s", tn.str().c_str()));
              }
@@ -63,7 +54,7 @@ index 2bb2f0b23..98009afdf 100644
          }
  
          // avoid using a host buffer when using mmap
-@@ -1285,6 +1291,20 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1438,6 +1444,20 @@ struct ggml_tensor * llama_model_loader::create_tensor(
              buft = ggml_backend_dev_buffer_type(cpu_dev);
          }
  
@@ -84,7 +75,7 @@ index 2bb2f0b23..98009afdf 100644
          if (buft != buft_list->front().second) {
              if (n_tensors_moved == 0) {
                  first_tensor_moved_name = t_meta->name;
-@@ -1398,6 +1418,14 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1555,6 +1575,14 @@ struct ggml_tensor * llama_model_loader::create_tensor(
      return tensor;
  }
  
@@ -97,8 +88,8 @@ index 2bb2f0b23..98009afdf 100644
 +}
 +
  void llama_model_loader::done_getting_tensors(bool partial) const {
-     if (n_created > n_tensors) {
-         throw std::runtime_error(format("%s: too many tensors created; expected %d, got %d", __func__, n_tensors, n_created));
+     std::unordered_set<std::string> created;
+     for (const auto & it : ctx_map) {
 diff --git a/src/llama-placement-report.h b/src/llama-placement-report.h
 new file mode 100644
 index 000000000..502fbc8f6

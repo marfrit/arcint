@@ -6,6 +6,8 @@
 #include <cstdlib>
 #include <cstdio>
 #include <vector>
+#include <fstream>
+#include <string>
 
 using namespace lgc;
 
@@ -488,6 +490,91 @@ TEST(config_llama_cpu_moe_and_threads) {
         const char* argv[] = {"arcint", "--stub", "--llama-mtp", "2"};
         CHECK(!parse_args(4, const_cast<char**>(argv), cfg).ok);
     }
+}
+
+// --llama-dflash-kv: the drafter context's K/V type (f16 as trained, q8_0, q8_0:q4_0: the pairs the attention kernels
+// take, as --llama-kv); anything else, or the flag without a drafter, is refused
+// --llama-dflash-shortlist: 0 (off) and 1-1024 explicit, 1025 refused; absent, the field stays 0 and the DSpark driver's
+// 512 default applies at the load (the drafter's kind is known there); a drafter is required, and --stub refuses it
+TEST(config_llama_dflash_shortlist) {
+    {
+        Config cfg;
+        CHECK(run({"--gguf", "/m/q.gguf", "--llama-dflash-gguf", "/m/d.gguf"}, cfg).ok);
+        CHECK_EQ(cfg.llama_dflash_shortlist, 0);   // absent: the field's value; the DSpark drafter's 512 default is the load's
+        CHECK(!cfg.llama_dflash_shortlist_given);
+    }
+    {
+        Config cfg;
+        CHECK(run({"--gguf", "/m/q.gguf", "--llama-dflash-gguf", "/m/d.gguf", "--llama-dflash-shortlist", "0"}, cfg).ok);
+        CHECK_EQ(cfg.llama_dflash_shortlist, 0);   // explicit 0: off, the full chain
+        CHECK(cfg.llama_dflash_shortlist_given);
+    }
+    {
+        Config cfg;
+        CHECK(run({"--gguf", "/m/q.gguf", "--llama-dflash-gguf", "/m/d.gguf", "--llama-dflash-shortlist", "256"}, cfg).ok);
+        CHECK_EQ(cfg.llama_dflash_shortlist, 256);
+        CHECK(cfg.llama_dflash_shortlist_given);
+    }
+    {
+        Config cfg;
+        CHECK(run({"--gguf", "/m/q.gguf", "--llama-dflash-gguf", "/m/d.gguf", "--llama-dflash-shortlist", "512"}, cfg).ok);
+        CHECK_EQ(cfg.llama_dflash_shortlist, 512);
+        CHECK(cfg.llama_dflash_shortlist_given);
+    }
+    for (const char* bad : {"1025", "-1", "x", ""})
+        CHECK(rejected({"--gguf", "/m/q.gguf", "--llama-dflash-gguf", "/m/d.gguf", "--llama-dflash-shortlist", bad}));
+    CHECK(rejected({"--gguf", "/m/q.gguf", "--llama-dflash-shortlist", "256"}));   // no drafter
+    CHECK(rejected({"--stub", "--llama-dflash-shortlist", "256"}));
+}
+
+// --llama-dflash-shortlist-probe FILE (0243): off by default; a file with the drafter, with or without the shortlist
+// (the run without it gives the per-position rates); refused without a drafter, empty, or with --stub
+TEST(config_llama_dflash_shortlist_probe) {
+    {
+        Config cfg;
+        CHECK(run({"--gguf", "/m/q.gguf", "--llama-dflash-gguf", "/m/d.gguf"}, cfg).ok);
+        CHECK(cfg.llama_dflash_shortlist_probe.empty());   // off
+    }
+    {
+        Config cfg;
+        CHECK(run({"--gguf", "/m/q.gguf", "--llama-dflash-gguf", "/m/d.gguf", "--llama-dflash-shortlist", "256",
+                   "--llama-dflash-shortlist-probe", "/tmp/p.jsonl"}, cfg).ok);
+        CHECK_EQ(cfg.llama_dflash_shortlist_probe, std::string("/tmp/p.jsonl"));
+    }
+    {
+        Config cfg;
+        CHECK(run({"--gguf", "/m/q.gguf", "--llama-dflash-gguf", "/m/d.gguf", "--llama-dflash-shortlist-probe", "/tmp/o.jsonl"},
+                  cfg).ok);   // without the shortlist: the drafts and kept counts
+        CHECK_EQ(cfg.llama_dflash_shortlist_probe, std::string("/tmp/o.jsonl"));
+    }
+    CHECK(rejected({"--gguf", "/m/q.gguf", "--llama-dflash-gguf", "/m/d.gguf", "--llama-dflash-shortlist-probe", ""}));
+    CHECK(rejected({"--gguf", "/m/q.gguf", "--llama-dflash-shortlist-probe", "/tmp/p.jsonl"}));   // no drafter
+    CHECK(rejected({"--stub", "--llama-dflash-shortlist-probe", "/tmp/p.jsonl"}));
+}
+
+TEST(config_llama_dflash_kv) {
+    {
+        Config cfg;
+        CHECK(run({"--gguf", "/m/q.gguf", "--llama-dflash-gguf", "/m/d.gguf"}, cfg).ok);
+        CHECK_EQ(cfg.llama_dflash_kv_k, std::string("f16"));   // the drafter as trained
+        CHECK_EQ(cfg.llama_dflash_kv_v, std::string("f16"));
+    }
+    {
+        Config cfg;
+        CHECK(run({"--gguf", "/m/q.gguf", "--llama-dflash-gguf", "/m/d.gguf", "--llama-dflash-kv", "q8_0"}, cfg).ok);
+        CHECK_EQ(cfg.llama_dflash_kv_k, std::string("q8_0"));
+        CHECK_EQ(cfg.llama_dflash_kv_v, std::string("q8_0"));
+    }
+    {
+        Config cfg;
+        CHECK(run({"--gguf", "/m/q.gguf", "--llama-dflash-gguf", "/m/d.gguf", "--llama-dflash-kv", "q8_0:q4_0"}, cfg).ok);
+        CHECK_EQ(cfg.llama_dflash_kv_k, std::string("q8_0"));
+        CHECK_EQ(cfg.llama_dflash_kv_v, std::string("q4_0"));
+    }
+    for (const char* bad : {"q4_0", "bf16", "f16:q4_0", "q4_0:q8_0", "q8_0:f16", ""})
+        CHECK(rejected({"--gguf", "/m/q.gguf", "--llama-dflash-gguf", "/m/d.gguf", "--llama-dflash-kv", bad}));
+    CHECK(rejected({"--gguf", "/m/q.gguf", "--llama-dflash-kv", "q8_0"}));   // no drafter
+    CHECK(rejected({"--stub", "--llama-dflash-kv", "q8_0"}));
 }
 
 // --llama-dflash-gguf / --llama-dflash / --llama-dflash-min-p: the DFlash2
@@ -1348,4 +1435,142 @@ TEST(config_kv_resident_is_refused_for_serving_without_the_opt_in) {
     Config cfg4;
     CHECK(run({"--gguf", "/m/q.gguf"}, cfg4).ok);   // no budget: nothing changes
     CHECK_EQ(cfg4.llama_kv_resident_mib, 0);
+}
+
+// T11 (DESIGN.md §3.7): --tool-call-cut item|text, default item; any other value,
+// or none, is refused at startup with one message; the help names the flag
+TEST(config_tool_call_cut_takes_item_or_text) {
+    Config d;
+    CHECK(run({"--stub"}, d).ok);
+    CHECK_EQ(d.tool_call_cut, std::string("item"));
+    Config t;
+    CHECK(run({"--stub", "--tool-call-cut", "text"}, t).ok);
+    CHECK_EQ(t.tool_call_cut, std::string("text"));
+    Config i;
+    CHECK(run({"--stub", "--tool-call-cut", "item"}, i).ok);
+    CHECK_EQ(i.tool_call_cut, std::string("item"));
+    for (const char* bad : {"bogus", "Item", ""}) {
+        Config b;
+        const ArgParse r = run({"--stub", "--tool-call-cut", bad}, b);
+        CHECK(!r.ok);
+        CHECK_EQ(r.error, std::string("--tool-call-cut takes item (the default) or text"));
+    }
+    Config m;
+    const ArgParse r = run({"--stub", "--tool-call-cut"}, m);
+    CHECK(!r.ok);
+    CHECK_EQ(r.error, std::string("--tool-call-cut takes item (the default) or text"));
+    CHECK(usage_text().find("--tool-call-cut") != std::string::npos);
+}
+
+// --llama-qwen35-loop-passes N (the looped 27B, arch 'qwen35_loop'; the loop series 0414-0422): the
+// served pass count T. The shape is dory's switch pair (0108's --llama-dory-loops, 0118's
+// --llama-dory-max-loops): 0 keeps the file's own, a number asks the context for it, and a value the
+// unit's build or the file cannot serve is a refusal here or at the load, never a quiet fallback.
+// What is new for a loop count is the memory half: the count also lowers the reserve the loader
+// installs (exec/backend_llama.cpp), so the flag is the one place that says how many passes the
+// served model may ever run.
+TEST(config_llama_qwen35_loop_passes) {
+    {
+        Config cfg;
+        CHECK(run({"--gguf", "/m/l.gguf"}, cfg).ok);
+        CHECK_EQ(cfg.llama_qwen35_loop_passes, 0);   // off: the file's own count
+    }
+    for (const char* n : {"1", "2", "3", "4"}) {
+        Config cfg;
+        const ArgParse r = run({"--gguf", "/m/l.gguf", "--llama-qwen35-loop-passes", n}, cfg);
+        CHECK(r.ok);
+        CHECK_EQ(cfg.llama_qwen35_loop_passes, std::atoi(n));
+    }
+    CHECK(rejected({"--gguf", "/m/l.gguf", "--llama-qwen35-loop-passes", "0"}));   // 0 means the flag's off
+    // not a number, no value, a negative
+    CHECK(rejected({"--gguf", "/m/l.gguf", "--llama-qwen35-loop-passes", "x"}));
+    CHECK(rejected({"--gguf", "/m/l.gguf", "--llama-qwen35-loop-passes", "-1"}));
+    CHECK(rejected({"--gguf", "/m/l.gguf", "--llama-qwen35-loop-passes"}));
+    // an option of the libllama engine, not of the stub
+    CHECK(rejected({"--stub", "--llama-qwen35-loop-passes", "3"}));
+    // above the served cap (4) is an experiment: the shipped artifact runs 4 at most
+    // (`code`: ckpt_final's loop.count = 4 of max_passes = 8), and the band above it is unmeasured.
+    unsetenv("ARCINT_EXPERIMENT");
+    {
+        Config cfg;
+        const ArgParse r = run({"--gguf", "/m/l.gguf", "--llama-qwen35-loop-passes", "6"}, cfg);
+        CHECK(!r.ok);
+        CHECK(r.error.find("--llama-qwen35-loop-passes") != std::string::npos);
+        CHECK(r.error.find("ARCINT_EXPERIMENT=1") != std::string::npos);
+        setenv("ARCINT_EXPERIMENT", "1", 1);
+        Config cfg2;
+        CHECK(run({"--gguf", "/m/l.gguf", "--llama-qwen35-loop-passes", "6"}, cfg2).ok);
+        CHECK_EQ(cfg2.llama_qwen35_loop_passes, 6);   // the engine still refuses what the file cannot do
+        unsetenv("ARCINT_EXPERIMENT");
+    }
+    // and the flag is documented in --help
+    CHECK(usage_text().find("--llama-qwen35-loop-passes") != std::string::npos);
+}
+
+/* Two sentences that were here were wrong, and a geometry was the fixture's.
+ * The reserve is a property of the load, fixed by LLAMA_QWEN35_LOOP_PASSES;
+ * `--llama-qwen35-loop-passes` moves a context within it and never buys rows.
+ * The shipped file: 64 physical blocks, core 24..40 (`code`: the port spec's
+ * layout, qwen35-loop.cpp's "a 16-block core ... the native 64 blocks"),
+ * loop.max_passes 8 -> (8 - 1) x 16 = 112 rows reserved per sequence and
+ * llama_model_n_layer answers 176. The row said "36 physical blocks, 4 of
+ * them core", which is the wide fixture. And the served default is ONE pass:
+ * a looped file served without the switch answers unlooped. */
+TEST(config_loop_passes_messages_and_docs_row_state_the_reserve) {
+    unsetenv("ARCINT_EXPERIMENT");
+    Config cfg;
+    const ArgParse r = run({"--gguf", "/m/l.gguf", "--llama-qwen35-loop-passes", "6"}, cfg);
+    CHECK(!r.ok);
+    CHECK(r.error.find("LLAMA_QWEN35_LOOP_PASSES") != std::string::npos);
+    CHECK(r.error.find("the count sets how many passes the model reserves") ==
+          std::string::npos);   // the sentence that was here, gone
+
+    Config c0;
+    const ArgParse r0 = run({"--gguf", "/m/l.gguf", "--llama-qwen35-loop-passes", "0"}, c0);
+    CHECK(!r0.ok);
+    CHECK(r0.error.find("the file's own count") == std::string::npos);
+    CHECK(r0.error.find("one pass") != std::string::npos);
+
+    std::ifstream doc(std::string(ARCINT_SOURCE_DIR) + "/docs/switches.md");
+    std::string text((std::istreambuf_iterator<char>(doc)), std::istreambuf_iterator<char>());
+    CHECK(!text.empty());
+    size_t at = text.find("`LLAMA_QWEN35_LOOP_PASSES`");   // the file's row (one line)
+    CHECK(at != std::string::npos);
+    std::string row = text.substr(at, text.find('\n', at) - at);
+    CHECK(row.find("64 physical blocks") != std::string::npos);
+    CHECK(row.find("112") != std::string::npos);
+    CHECK(row.find("176") != std::string::npos);
+    CHECK(row.find("36 physical blocks, 4 of them core") == std::string::npos);  // not the fixture
+    CHECK(row.find("sets it before the load") == std::string::npos);  // the flag buys no rows
+    CHECK(row.find("not a load-time knob") != std::string::npos);
+    CHECK(row.find("(passes - 1)") != std::string::npos);
+    CHECK(row.find("T = 1") != std::string::npos);
+    CHECK(row.find("opt-in") != std::string::npos);
+    CHECK(row.find("re-prefill") != std::string::npos);
+}
+
+// --llama-allow-spill is a budget in GiB, not a bare flag: a start that
+// does not fit the card is allowed only when the host can cover the budget. The
+// bare flag (1.9.1's blind go-ahead) and a non-numeric value are refused at
+// parse with the syntax; 0 is off, the default.
+TEST(config_allow_spill_takes_a_gib_budget) {
+    Config cfg;
+    const ArgParse bare = run({"--stub", "--llama-allow-spill"}, cfg);
+    CHECK(!bare.ok);
+    CHECK(bare.error.find("GiB") != std::string::npos);
+    CHECK(bare.error.find("--llama-allow-spill 8") != std::string::npos);
+    for (const char* bad : {"eighty", "8.5", "", "-1", "8GiB"}) {
+        Config b;
+        const ArgParse r = run({"--stub", "--llama-allow-spill", bad}, b);
+        CHECK(!r.ok);
+        CHECK(r.error.find("GiB") != std::string::npos);
+    }
+    Config on;
+    CHECK(run({"--stub", "--llama-allow-spill", "8"}, on).ok);
+    CHECK_EQ(on.llama_allow_spill_gib, static_cast<size_t>(8));
+    Config zero;
+    CHECK(run({"--stub", "--llama-allow-spill", "0"}, zero).ok);
+    CHECK_EQ(zero.llama_allow_spill_gib, static_cast<size_t>(0));
+    CHECK_EQ(Config().llama_allow_spill_gib, static_cast<size_t>(0));   // the default is off
+    CHECK(usage_text().find("--llama-allow-spill GiB") != std::string::npos);
 }

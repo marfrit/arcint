@@ -81,7 +81,9 @@ class GdnStateRows(unittest.TestCase):
 
     def test_gate_needs_the_fused_op(self):
         b = _body(self.t[SCRATCH], "bool llama_gdn_state_rows_enabled(")
-        self.assertIn("n_seq_tokens == 1 ? cparams.fused_gdn_ar : cparams.fused_gdn_ch", b,
+        # the old pin read the fused flags per path; this tree has no such flags and the
+        # autoregressive path is exactly one token, so the gate must decline there instead
+        self.assertIn("if (n_seq_tokens == 1) {", b,
                       "the autoregressive path needs a 4D state, so the gate must take it out")
 
     def test_cache_view_has_no_main_gather(self):

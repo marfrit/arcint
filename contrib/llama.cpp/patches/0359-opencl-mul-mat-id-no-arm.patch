@@ -1,0 +1,87 @@
+0359: the MUL_MAT_ID type switch stops for a quantized type without an arm, and a red hook that forces the refusal
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index bab0caf3e..0aa068e44 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -52226,6 +52226,14 @@ static void ggml_cl_mul_mat_id_id2d(ggml_backend_opencl_context * backend_ctx, c
+ // (mul_mm_kq_f16.cl).
+ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * src0,
+                                   const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
++    // GGML_TEST_KQ_ID_REFUSE=<type name>: the red case, a test hook. The route
++    // declines that weight type as a drifted gate would, so the type switch
++    // then has to stop by name instead of running another arm's body. Unset,
++    // nothing is refused.
++    static const char * refuse_env = getenv("GGML_TEST_KQ_ID_REFUSE");
++    if (refuse_env != nullptr && strcmp(refuse_env, ggml_type_name(src0->type)) == 0) {
++        return false;
++    }
+     const int ti = ggml_cl_kq_type_index(src0->type);
+     if (ti < 0 || src1->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32) {
+         return false;
+@@ -53903,7 +53911,10 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
+                 }
+                 return;
+             }
++#else
++            GGML_ABORT("ggml_opencl: MUL_MAT_ID has no arm for Q4_1");
+ #endif //GGML_OPENCL_USE_ADRENO_KERNELS
++            break;
+         }
+         case GGML_TYPE_Q5_0: {
+ #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+@@ -54195,7 +54206,10 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
+                 }
+                 return;
+             }
++#else
++            GGML_ABORT("ggml_opencl: MUL_MAT_ID has no arm for Q5_0");
+ #endif //GGML_OPENCL_USE_ADRENO_KERNELS
++            break;
+         }
+         case GGML_TYPE_Q5_1: {
+ #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+@@ -54413,7 +54427,10 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
+                 }
+                 return;
+             }
++#else
++            GGML_ABORT("ggml_opencl: MUL_MAT_ID has no arm for Q5_1");
+ #endif //GGML_OPENCL_USE_ADRENO_KERNELS
++            break;
+         }
+         case GGML_TYPE_Q8_0: {
+ #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+@@ -54975,7 +54992,10 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
+                 }
+                 return;
+             }
++#else
++            GGML_ABORT("ggml_opencl: MUL_MAT_ID has no arm for Q4_K");
+ #endif //GGML_OPENCL_USE_ADRENO_KERNELS
++            break;
+         }
+         case GGML_TYPE_Q5_K: {
+ #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+@@ -55271,7 +55291,10 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
+                 }
+                 return;
+             }
++#else
++            GGML_ABORT("ggml_opencl: MUL_MAT_ID has no arm for Q5_K");
+ #endif //GGML_OPENCL_USE_ADRENO_KERNELS
++            break;
+         }
+         case GGML_TYPE_Q6_K: {
+ #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+@@ -55568,7 +55591,10 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
+                 }
+                 return;
+             }
++#else
++            GGML_ABORT("ggml_opencl: MUL_MAT_ID has no arm for Q6_K");
+ #endif //GGML_OPENCL_USE_ADRENO_KERNELS
++            break;
+         }
+         case GGML_TYPE_MXFP4: {
+ #ifdef GGML_OPENCL_USE_ADRENO_KERNELS

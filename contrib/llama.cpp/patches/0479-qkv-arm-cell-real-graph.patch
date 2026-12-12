@@ -1,0 +1,236 @@
+0479: the merged q/k/v arm's band views on the gpt-oss graph
+
+diff --git a/tests/test-llama-archs.cpp b/tests/test-llama-archs.cpp
+index 0e6ceae..923d6aa 100644
+--- a/tests/test-llama-archs.cpp
++++ b/tests/test-llama-archs.cpp
+@@ -15,6 +15,8 @@
+ #include "../src/llama-memory-hybrid.h"        // 0362: every plane of the recurrent state (the conv store's bytes cell)
+ #include "../src/llama-memory-hybrid-iswa.h"
+ #include "../src/llama-memory-recurrent.h"
++#include "../ggml/src/ggml-backend-impl.h"   // the CPU device's registry, given the merged q/k/v capability
++#include "../ggml/src/ggml-opencl/qkv_fuse_gate.h" // the arm's gate, the knob and the capability name
+ 
+ #include <algorithm>
+ #include <cinttypes>
+@@ -220,6 +222,9 @@ static void usage(char ** argv) {
+     LOG("                           and 16 rows, on the CPU; the runner sets GGML_OPENCL_FA_PORT (and the RED guard text)\n");
+     LOG("  --res-copy-cell         The residual-stack writes take the copy dispatch's rows form: the copies\n");
+     LOG("                           that write a stack row, how many carry equal shapes on both sides, on the CPU\n");
++    LOG("  --qkv-arm-cell          The merged q/k/v matvec's arm on the gpt-oss model path: the CPU device's\n");
++    LOG("                           registry answers the capability name (the card's state), the graph is built at\n");
++    LOG("                           1, 2 and 20 rows and the arm's logits are compared to the chain's\n");
+     LOG("  -h, --help               Show this help message\n\n");
+     LOG("Examples:\n");
+     LOG("  %s\n", argv[0]);
+@@ -2043,6 +2048,183 @@ static int test_res_copy_cell(const size_t seed, const float stdev) {
+     return failed;
+ }
+ 
++// the merged q/k/v band views, on the product's own graph. On the card the fused arm cuts
++// the merged [n_embd, n_tokens] destination into 2-D bands and the graph's tail reshapes them to
++// 3-D; a band's row stride is the merged tensor's, not the band's, so ggml refuses the reshape
++// (ggml_reshape_3d's contiguity assert). The arm's gate asks the layer backend's registry for its
++// capability (ggml-opencl/qkv_fuse_gate.h), which no device of this host declares, so this cell
++// answers that one name for the CPU device's registry and leaves every other answer to the CPU's
++// own: the graph is the CPU's, the arm is the card's. The fixture sets attention.clamp_kqv 1.0 for
++// every arch, which refuses the arm by itself; the product's gpt-oss file carries no such key (its
++// clamp is 0), so the cell clears it. One line a row count: the merged op's nodes and the shape and
++// stride of every band view of it. Then the arm's logits against the chain's, flash attention off
++// and on - the ROPE and the attention kernels of the CPU read the views' strides. The arm is a
++// decode step's shape (one column), so rows 2 and 20 must build no fused node at all, and the
++// numbers are taken one token a call.
++static int g_qkv_arm_declares = 1;
++
++static void * qkv_arm_reg_proc(ggml_backend_reg_t reg, const char * name) {
++    if (strcmp(name, GGML_QKV_FUSE_CAPABILITY_PROC) == 0) {
++        return (void *) &g_qkv_arm_declares;
++    }
++    (void) reg;
++    return nullptr;   // the CPU's registry answers no other name
++}
++
++// the card's declaration, device-free: the CPU device answers the merged matvec's capability name
++struct qkv_arm_reg_scope {
++    struct ggml_backend_reg     reg = {};
++    struct ggml_backend_device * dev = nullptr;
++    ggml_backend_reg_t           saved = nullptr;
++
++    qkv_arm_reg_scope() {
++        dev = (struct ggml_backend_device *) ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
++        GGML_ASSERT(dev != nullptr);
++        saved = dev->reg;
++        reg = *saved;                        // the CPU's own registry, one answer replaced
++        reg.iface.get_proc_address = qkv_arm_reg_proc;
++        dev->reg = &reg;
++    }
++
++    ~qkv_arm_reg_scope() {
++        dev->reg = saved;
++    }
++};
++
++static int test_qkv_arm_cell(const size_t seed, const float stdev) {
++    if (!ggml_qkv_fuse_knob_on()) {
++        printf("FAIL: qkv-arm-cell: the knob is off (GGML_OPENCL_FUSE_QKV_MUL)\n");
++        return 1;
++    }
++
++    gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_OPENAI_MOE, true);
++    {
++        kv_writer ms(LLM_ARCH_OPENAI_MOE, gguf_ctx.get());
++        ms.add_kv(LLM_KV_ATTENTION_CLAMP_KQV, 0.0f);
++    }
++
++    llama_model_params model_params = llama_model_default_params();
++    model_params.progress_callback = silent_model_load_progress;
++    ggml_backend_dev_t devs[1] = { nullptr };   // no device: every layer stays the CPU's
++    model_params.devices = devs;
++
++    tensor_data_params tensor_params = { seed, stdev, false };
++    llama_model_ptr model(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tensor_params, model_params));
++    if (!model) {
++        LOG_ERR("%s: failed to create the gpt-oss model\n", __func__);
++        return 1;
++    }
++
++    int failed = 0;
++
++    // the graph itself: one reservation a row count, the arm on
++    {
++        qkv_arm_reg_scope scope;
++        std::vector<llama_context_ptr> ctxs;
++        for (const uint32_t rows : { 1u, 2u, 20u }) {
++            llama_context_params ctx_params = llama_context_default_params();
++            ctx_params.n_ctx            = 0;
++            ctx_params.n_threads        = 4;
++            ctx_params.n_threads_batch  = 4;
++            ctx_params.n_ubatch         = 64;
++            ctx_params.n_ubatch_reserve = 1;
++            llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
++            if (!lctx) {
++                LOG_ERR("%s: failed to create the context of %u rows\n", __func__, rows);
++                return 1;
++            }
++            ggml_cgraph * gf = llama_graph_reserve(lctx.get(), rows, 1, rows);
++            if (!gf) {
++                LOG_ERR("%s: failed to reserve the graph of %u rows\n", __func__, rows);
++                return 1;
++            }
++            int fused_qkv = 0, bands = 0;
++            const int n_nodes = ggml_graph_n_nodes(gf);
++            for (int i = 0; i < n_nodes; i++) {
++                const ggml_tensor * node = ggml_graph_node(gf, i);
++                if (node->op == GGML_OP_QKV_FUSE) {
++                    fused_qkv++;
++                    continue;
++                }
++                if (node->op != GGML_OP_VIEW || node->src[0] == nullptr || node->src[0]->op != GGML_OP_QKV_FUSE) {
++                    continue;
++                }
++                bands++;
++                printf("qkv-arm-cell rows=%u band ne=[%" PRId64 ",%" PRId64 ",%" PRId64 "] nb=[%zu,%zu,%zu] cont=%d\n",
++                       rows, node->ne[0], node->ne[1], node->ne[2],
++                       node->nb[0], node->nb[1], node->nb[2], ggml_is_contiguous(node) ? 1 : 0);
++            }
++            printf("qkv-arm-cell rows=%u qkv_fuse=%d bands=%d nodes=%d\n", rows, fused_qkv, bands, n_nodes);
++            fflush(stdout);
++            // one column is the arm's shape: above it the graph keeps the three matvecs
++            if (rows == 1 && (fused_qkv == 0 || bands != 3*fused_qkv)) {
++                printf("FAIL: qkv-arm-cell rows=1: the merged arm did not build its three bands\n");
++                failed = 1;
++            }
++            if (rows != 1 && (fused_qkv != 0 || bands != 0)) {
++                printf("FAIL: qkv-arm-cell rows=%u: the merged arm is a decode step's shape, %d nodes at %u rows\n",
++                       rows, fused_qkv, rows);
++                failed = 1;
++            }
++            ctxs.push_back(std::move(lctx));   // its graph must stay allocated
++        }
++    }
++
++    // the numbers: the arm's graph against the chain's, flash attention off and on
++    std::vector<llama_token> tokens;
++    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
++    for (uint32_t i = 0; i < 20; i++) {
++        tokens.push_back((llama_token) (1 + i % (n_vocab - 1)));
++    }
++    auto logits_of = [&](const bool arm, const bool fa, const char * what) {
++        std::unique_ptr<qkv_arm_reg_scope> scope;
++        if (arm) {
++            scope = std::make_unique<qkv_arm_reg_scope>();
++        }
++        llama_context_params ctx_params = llama_context_default_params();
++        ctx_params.n_ctx            = 0;
++        ctx_params.n_threads        = 4;
++        ctx_params.n_threads_batch  = 4;
++        ctx_params.n_ubatch         = 64;
++        ctx_params.n_ubatch_reserve = 1;
++        ctx_params.flash_attn_type  = fa ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
++        llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
++        if (!lctx) {
++            throw std::runtime_error(std::string("failed to create the ") + what + " context");
++        }
++        // one token a call: a single token is the arm's shape, a longer batch is the chain's
++        std::vector<float> ret;
++        ret.reserve(tokens.size()*n_vocab);
++        GGML_ASSERT(tokens.size() <= llama_n_ctx(lctx.get()));
++        for (uint32_t pos = 0; pos < tokens.size(); pos++) {
++            common_batch batch(lctx.get());
++            batch.add(tokens[pos], pos, 0, true);
++            if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
++                throw std::runtime_error(std::string("failed to decode a token of the ") + what + " run");
++            }
++            const float * logits_ith = llama_get_logits_ith(lctx.get(), 0);
++            for (uint32_t j = 0; j < n_vocab; j++) {
++                ret.push_back(logits_ith[j]);
++            }
++        }
++        return ret;
++    };
++    for (const bool fa : { false, true }) {
++        const std::vector<float> chain = logits_of(false, fa, "chain");
++        const std::vector<float> arm   = logits_of(true,  fa, "arm");
++        const double err = chain.size() == arm.size() ? nmse(chain, arm) : -1.0;
++        printf("qkv-arm-cell fa=%d tokens=%zu chain=%zu arm=%zu nmse=%.3e\n",
++               fa ? 1 : 0, tokens.size(), chain.size(), arm.size(), err);
++        fflush(stdout);
++        if (chain.size() != arm.size() || !(err <= 1e-9)) {
++            printf("FAIL: qkv-arm-cell fa=%d: the arm's logits differ from the chain's\n", fa ? 1 : 0);
++            failed = 1;
++        }
++    }
++
++    return failed;
++}
++
+ // 0295: the conv state store's small source (the direct layout, C4). The store (llama-graph.cpp,
+ // build_conv_state_store) copies, from the conv's input x [n_cols + T, C, S], the last n_cols columns (n_rs_seq 0) or
+ // K = n_rs_seq + 1 windows of n_cols columns, the last one ending at x's last column (the rollback slots). In the
+@@ -3254,6 +3436,7 @@ int main(int argc, char ** argv) {
+     bool     conv_store_bytes_cell = false;
+     bool fa_port_cell = false;
+     bool res_copy_cell = false;
++    bool qkv_arm_cell  = false;
+     bool     rs_rollback   = false;
+     uint32_t rs_cell_rs    = 0;
+     uint32_t rs_cell_batch = 0;
+@@ -3363,6 +3546,8 @@ int main(int argc, char ** argv) {
+             fa_port_cell = true;
+         } else if (strcmp(argv[i], "--res-copy-cell") == 0) {
+             res_copy_cell = true;
++        } else if (strcmp(argv[i], "--qkv-arm-cell") == 0) {
++            qkv_arm_cell = true;
+         } else {
+             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
+             usage(argv);
+@@ -3427,6 +3612,9 @@ int main(int argc, char ** argv) {
+         if (res_copy_cell) {
+             return test_res_copy_cell(seed, stdev);
+         }
++        if (qkv_arm_cell) {
++            return test_qkv_arm_cell(seed, stdev);
++        }
+         if (kv_shift) {
+             return test_kv_shift(arch_filter, seed, stdev, verbosity);
+         }

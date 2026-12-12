@@ -3,7 +3,7 @@
 Merged from the pass-1 records at 2-3 (131 records) and from `binary.md` (the llama.cpp path read
 as a binary), ranked against the three served units. IPEX-LLM's numbers are `paper` for us; what
 was read in the wheel is `code`; what the commits state is `paper`; nothing here is
-`measured-here`. Scores 1-10 are the author's judgement; the pass-1 score is in parentheses.
+`measured-here`. Scores 1-10 are the pass-2 judgement; the pass-1 score is in parentheses.
 
 Reference rows (the task's premise, `paper`): IPEX-LLM llama.cpp `llama-cpp-ipex-llm-2.3.0b20250724`,
 Llama 2 7B Q4_0, `llama-bench` like-for-like. Arc Pro B60 (Ubuntu): pp512 **2861.84** / tg128
@@ -48,7 +48,7 @@ table.
 - **Cost**: medium — either improve the existing XMX tile's occupancy/tiling, or add a
   "materialize f16 operand + big GEMM" arm. A vendor library cannot be called from OpenCL; the
   alternative is to compare against `clBLAS`-class kernels only if one exists on the host (none is
-  assumed), so the faithful port is a tiling experiment on our own kernel.
+  assumed), so the comparable port is a tiling experiment on our own kernel.
 - **Experiment**: on the B60 and A770, IPEX `llama-bench` on Llama 2 Q4_0 with
   `GGML_SYCL_DISABLE_DNN=0` (default) and `=1`; the delta is the vendor-GEMM share. Then arcint's
   own arm: a 512-token prefill profile of the q4_0 GEMM's achieved GFLOPs against the card's XMX

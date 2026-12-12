@@ -1,5 +1,7 @@
+0130l: l fa gqa no private file level directives
+
 diff --git a/ggml/src/ggml-opencl/kernels/flash_attn_gqa_dpas.cl b/ggml/src/ggml-opencl/kernels/flash_attn_gqa_dpas.cl
-index 387d91f..7fb1fcd 100644
+index cfdad40e5..7fb1fcd29 100644
 --- a/ggml/src/ggml-opencl/kernels/flash_attn_gqa_dpas.cl
 +++ b/ggml/src/ggml-opencl/kernels/flash_attn_gqa_dpas.cl
 @@ -88,13 +88,12 @@

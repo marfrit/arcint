@@ -1,6 +1,10 @@
+0130p: 0130p-fa-paged-timeline
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index fcf2b428e..b93c60b3b 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -1367,6 +1367,14 @@
+@@ -1547,6 +1547,14 @@ struct ggml_backend_opencl_context {
          cl_program delay_prog = nullptr;
          cl_kernel  delay_kernel = nullptr;
          cl_mem     delay_buf = nullptr;
@@ -15,7 +19,7 @@
      } fa_paged;
      int             kq_mm_sg = 16;
      ggml_cl_kq_tile kq_mm_plain, kq_mm_id;
-@@ -11887,7 +11895,9 @@
+@@ -15328,7 +15336,9 @@ static void ggml_cl_ngpt_fused(ggml_backend_t backend, ggml_tensor * const * n)
  // 0130d: VERIFY=3's collect is defined below; the request's end flushes the last graph's
  // pairs before the summary prints, and the global names the one context that recorded them
  static void ggml_cl_fa_paged_verify3_collect(ggml_backend_opencl_context * ctx);
@@ -25,16 +29,7 @@
  
  // 0129w: the request's own overlap/verify totals, accumulated at each graph's start and
  // printed at the request's end by llama_kv_stream::request_end through this weak-called
-@@ -11895,14 +11905,14 @@
- struct ggml_cl_fa_paged_totals {
-     int issued = 0, fell_back = 0, reused = 0, recopied = 0, pre_issued = 0;
-     long long v_nodes = 0, v_bytes = 0, v_mismatch = 0;
--    long long v_post_changes = 0;   // 0130d: VERIFY=3, a copy landed while the FA read the slot
--};
-+    long long v_post_changes = 0;   // 0130d: VERIFY=3, a copy landed while the FA read the slot};
- static ggml_cl_fa_paged_totals g_fa_paged_totals;
- extern "C" void ggml_backend_opencl_fa_paged_summary(void) {
-     if (g_fa_paged_verify3_ctx) {
+@@ -15344,6 +15354,7 @@ extern "C" void ggml_backend_opencl_fa_paged_summary(void) {
          ggml_cl_fa_paged_verify3_collect(g_fa_paged_verify3_ctx);
          g_fa_paged_verify3_ctx->fa_paged.v_self3_done = 0;   // 0130g: one injected byte a request
      }
@@ -42,7 +37,7 @@
      if (!g_fa_paged_totals.issued && !g_fa_paged_totals.v_nodes && !g_fa_paged_totals.reused &&
          !g_fa_paged_totals.pre_issued && !g_fa_paged_totals.fell_back &&
          !g_fa_paged_totals.v_post_changes) return;
-@@ -23908,6 +23918,22 @@
+@@ -30322,6 +30333,22 @@ static bool ggml_cl_fa_paged_noconsume() {
      static const bool   on = e != nullptr && atoi(e) != 0;
      return on;
  }
@@ -65,7 +60,7 @@
  
  // 0130h: GGML_OPENCL_FA_PAGED_DELAY=<n>, development only -- the forced race VERIFY=3 cannot
  // otherwise be seen. Window 294's NOCONSUME arm printed "post-FA changes 0" at both depths
-@@ -24015,10 +24041,131 @@
+@@ -30429,10 +30456,131 @@ static int ggml_cl_fa_paged_enqueue_pages(ggml_backend_opencl_context * ctx, con
      return runs;
  }
  
@@ -197,7 +192,7 @@
          for (int i = 0; i < 2; ++i) {
              if (o.ready[i])    { CL_CHECK(clReleaseEvent(o.ready[i]));    o.ready[i] = nullptr; }
              if (o.consumed[i]) { CL_CHECK(clReleaseEvent(o.consumed[i])); o.consumed[i] = nullptr; }
-@@ -24029,9 +24176,21 @@
+@@ -30443,9 +30591,21 @@ static void ggml_cl_fa_paged_overlap_graph(ggml_backend_opencl_context * ctx) {
      }
      if (o.q == nullptr) {
          cl_int err;
@@ -220,7 +215,7 @@
  }
  
  // 0129q: the parity is the RING SLOT this node's FA reads (its K ring's buffer and view
-@@ -24093,6 +24252,7 @@
+@@ -30507,6 +30667,7 @@ static void ggml_cl_fa_paged_prefetch_head(ggml_backend_opencl_context * ctx) {
      if (o.pre_ready) { CL_CHECK(clReleaseEvent(o.pre_ready)); o.pre_ready = nullptr; }
      cl_uint  nw = o.consumed[p] != nullptr ? 1 : 0;
      cl_event wl[1] = { o.consumed[p] };
@@ -228,7 +223,7 @@
      const int runs = ggml_cl_fa_paged_enqueue_pages(ctx, dst, o.q, nw, nw ? wl : NULL);
      if (runs < 0) {
          if (warn) { o.pre_head_dead_warned = true; GGML_LOG_WARN("ggml_opencl: paged FA next-graph lead: the host store or the ring is not what the copies read (enqueue_pages -1); nothing prefetched\n"); }
-@@ -24103,6 +24263,7 @@
+@@ -30517,6 +30678,7 @@ static void ggml_cl_fa_paged_prefetch_head(ggml_backend_opencl_context * ctx) {
      }
      CL_CHECK(clEnqueueMarkerWithWaitList(o.q, 0, nullptr, &o.pre_ready));
      CL_CHECK(clFlush(o.q));
@@ -236,7 +231,7 @@
      o.pre_parity = p;
      o.pre_rows   = rows;
      o.pre_pages  = pages;
-@@ -24151,6 +24312,7 @@
+@@ -30565,6 +30727,7 @@ static bool ggml_cl_fa_paged_overlap_issue(ggml_backend_opencl_context * ctx, in
          CL_CHECK(clFlush(ctx->queue));
          wl[nw++] = mark;
      }
@@ -244,7 +239,7 @@
      const int runs = ggml_cl_fa_paged_enqueue_pages(ctx, o.chain[ni], o.q, nw, nw ? wl : NULL);
      if (mark) CL_CHECK(clReleaseEvent(mark));
      if (runs < 0) {
-@@ -24178,6 +24340,7 @@
+@@ -30592,6 +30755,7 @@ static bool ggml_cl_fa_paged_overlap_issue(ggml_backend_opencl_context * ctx, in
      if (o.consumed[parity]) { CL_CHECK(clReleaseEvent(o.consumed[parity])); o.consumed[parity] = nullptr; }
      CL_CHECK(clEnqueueMarkerWithWaitList(o.q, 0, nullptr, &o.ready[parity]));
      CL_CHECK(clFlush(o.q));
@@ -252,7 +247,7 @@
      o.issued[ni] = 1;
      return true;
  }
-@@ -24240,6 +24403,7 @@
+@@ -30654,6 +30818,7 @@ static void ggml_cl_fa_paged_overlap_after(ggml_backend_opencl_context * ctx, in
      if (parity < 0) return;   // that node's copies fell back to the compute queue
      if (o.consumed[parity]) { CL_CHECK(clReleaseEvent(o.consumed[parity])); o.consumed[parity] = nullptr; }
      CL_CHECK(clEnqueueMarkerWithWaitList(ctx->queue, 0, nullptr, &o.consumed[parity]));
@@ -260,7 +255,7 @@
      if (ni + 1 < (int) o.chain.size()) ggml_cl_fa_paged_overlap_issue(ctx, ni + 1, false);
      // 0129u: last paged FA of this graph: the other slot's last reader was two layers back,
      // so its consumed event is armed; copy the next graph's node 0 pages there now
-@@ -24263,7 +24427,10 @@
+@@ -30677,7 +30842,10 @@ static void ggml_cl_fa_paged_overlap_after(ggml_backend_opencl_context * ctx, in
  // exactly one mismatching chunk -- proof it can fail without a race. =1 stays the real check.
  static int ggml_cl_fa_paged_verify_mode() {
      static int v = -1;
@@ -272,7 +267,7 @@
      return v;
  }
  static bool ggml_cl_fa_paged_verify_on() { return ggml_cl_fa_paged_verify_mode() != 0; }
-@@ -24613,6 +24780,7 @@
+@@ -31027,6 +31195,7 @@ static void ggml_cl_fa_kv_stream_pages(ggml_backend_opencl_context * backend_ctx
      // layer j's pages were issued one layer ahead (at the end of j-1's dispatch), the FA
      // waits its ready event and this function copies nothing; unset copies as before.
      if (ggml_cl_fa_paged_overlap_on()) ggml_cl_fa_paged_overlap_graph(backend_ctx);
@@ -280,7 +275,7 @@
      const bool ov = ggml_cl_fa_paged_overlap_on() &&
                      backend_ctx->fa_paged.cur < (int) backend_ctx->fa_paged.chain.size() &&
                      backend_ctx->fa_paged.chain[backend_ctx->fa_paged.cur] == dst;
-@@ -26358,7 +26526,9 @@
+@@ -32787,7 +32956,9 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
              fd_gws[1] = (size_t)(n_head_kv * n_batch);
              fd_gws[2] = (size_t) n_splits;
          }
@@ -290,7 +285,7 @@
          if (kv_tmp_table != NULL) {
              // a temporary upload buffer: a queued kernel keeps it alive until it runs
              clReleaseMemObject(kv_tmp_table);
-@@ -26384,6 +26554,8 @@
+@@ -32813,6 +32984,8 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
          size_t merge_lws[3] = { merge_wg, 1, 1 };
          size_t merge_gws[3] = { merge_wg, (size_t)(n_head * n_batch), (size_t) n_q };
          backend_ctx->enqueue_ndrange_kernel(k_merge, 3, merge_gws, merge_lws, dst);

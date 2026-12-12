@@ -1,0 +1,18 @@
+0217: Inkling 2 Mini's recurrent rollback reads its conv windows through a widened view, so a speculative verify can be cut back to the accepted end.
+
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 5997246e2..4e400fbe0 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1032,6 +1032,11 @@ struct llm_graph_params {
+             return false;
+         }
+ 
++        // 0218: another DSpark chain length is another graph
++        if (cparams.dspark_chain != other.cparams.dspark_chain) {
++            return false;
++        }
++
+         // ARC-LAB 0118: another loop count is another topology. LLAMA_DORY_RED_REUSE (test only) drops the check,
+         // the deliberately wrong build of the experiment
+         if (cparams.dory_loops != other.cparams.dory_loops) {

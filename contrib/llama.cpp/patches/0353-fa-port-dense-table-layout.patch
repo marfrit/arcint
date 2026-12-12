@@ -1,0 +1,115 @@
+0353: the FA port's fallback table keeps the dense layout (the flip made the dense gather rows wrong)
+
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 8e62b01a6..1217c4e26 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1277,7 +1277,7 @@ struct llm_graph_context {
+         ggml_tensor * cflag   = nullptr;   // I8  [n_kv/16]
+         ggml_tensor * rflag   = nullptr;   // I8  [n_tokens/8]
+         int32_t       window  = 0;
+-        // today's table for the same layer ([n_head, n_bins, n_tokens], the sink folded in):
++        // today's table for the same layer ([n_bins, n_head, n_tokens], the sink folded in):
+         // what the op gets back when the layer's backend refuses it with the port's sources
+         ggml_tensor * table_today = nullptr;
+     };
+diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
+index d7494a1f3..e50fd9225 100644
+--- a/src/models/inkling2.cpp
++++ b/src/models/inkling2.cpp
+@@ -764,10 +764,11 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+             fa_port_next.cflag   = is_swa ? inp->self_cflag_swa : inp->self_cflag;
+             fa_port_next.rflag   = is_swa ? inp->self_rflag_swa : inp->self_rflag;
+             fa_port_next.window  = is_swa ? (int32_t) hparams.n_swa : 0;
+-            // this tree reads the op's bias bins-fastest (it is the ggml_mul_mat form, and
+-            // build_attn_mha permutes it for the dense fallback), while the plain indexed bias
+-            // of a refused op is head-fastest (fa_port_settle, fa_port_gate.h): a permute here
+-            fa_port_next.table_today = ggml_cont(ctx0, ggml_permute(ctx0, table_today, 1, 0, 2, 3));
++            // table_today is the table this model passes as the indexed bias, [n_bins, n_head,
++            // rows]: the port's kernels read the bins on ne0, and build_attn_mha's dense
++            // fallback reads the same layout (dense_bias_mask permutes it to gather by head).
++            // The slot therefore carries table_today itself, no permute.
++            fa_port_next.table_today = table_today;
+         }
+ 
+         // flash attention takes the compact table and the indices, the dense gather stays
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 682a9ac21..88d3f7656 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -12803,7 +12803,7 @@ struct test_flash_attn_ext : public test_case {
+     // 0199: the port arm. port 1: the port's case - positions, group classes and per-query
+     // sinks, the table [n_bins, n_head, rows] with the bias only. port 2: its twin for the
+     // indexed-bias kernels of today - the SAME q/k/v, positions, mask and bins, the table
+-    // [n_head, n_bins, rows] with the sink folded into every bin (bias - sink) and a zero
++    // [n_bins, n_head, rows] with the sink folded into every bin (bias - sink) and a zero
+     // sink, which is the same attention (exp(s-t)/(1+sum exp(s-t)) = exp(s)/(exp(t)+sum exp(s))),
+     // as the model's graph has it with the knob off. Both are filled from one deterministic
+     // function of the logical index, whatever the layout. wrap: the kv positions are a
+@@ -22176,7 +22176,7 @@ static bool test_fa_port_refused() {
+         ggml_context * ctx = ggml_init(params);
+         ggml_tensor * op = tc.build_graph(ctx);
+         ggml_tensor * q = op->src[0];
+-        // today's table for this op, as the model's graph has it: [n_head, n_bins, rows]
++        // today's table for this op, as the model's graph has it: [n_bins, n_head, rows]
+         ggml_tensor * today = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, q->ne[2], 1025, q->ne[1]*q->ne[3]);
+         const char * why = "";
+         const int accept = fa_port_gate_op(op, 4096, 256, 1, &why);
+@@ -22210,6 +22210,47 @@ static bool test_fa_port_refused() {
+ // loses them. A dropped op has no port source, window 0 and today's table.
+ // GGML_TEST_FA_PORT_SETTLE_RED=1 skips the step (the builder before it): the refused and the
+ // unmatched rows still carry the sources, and the test fails.
++// The layout both of the table's readers agree on: the port kernel takes n_bins from the
++// table's ne0 and build_attn_mha's dense fallback permutes the table to gather by head, so a
++// table stored head-major would gather rows of the wrong count and fail its reshape. This
++// check builds the fallback's chain on the table layouts and asserts the one the model passes
++// ([n_bins, n_head, rows]) goes through. GGML_TEST_FA_PORT_DENSE_RED=1 passes the head-major
++// table instead: the row count check fails.
++static bool test_fa_port_dense_table() {
++    const bool red = getenv("GGML_TEST_FA_PORT_DENSE_RED") != nullptr;
++    const int64_t hd = 128, n_head = 8, tok = 16, n_bins = n_head + 1;
++    ggml_init_params params = { ggml_tensor_overhead()*16 + ggml_graph_overhead(), NULL, true };
++    ggml_context * ctx = ggml_init(params);
++    ggml_tensor * q     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hd, n_head, tok);
++    ggml_tensor * table = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, red ? n_head : n_bins, red ? n_bins : n_head, tok);
++    // the indices are [n_bins, n_tokens]: one bin per head per query
++    ggml_tensor * idxs  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, red ? n_head : n_bins, tok);
++    ggml_tensor * qp    = ggml_permute(ctx, q, 0, 2, 1, 3);
++    ggml_tensor * tp    = ggml_cont(ctx, ggml_permute(ctx, table, 1, 0, 2, 3));
++    const bool rows_ok  = tp->ne[1] == idxs->ne[0] && tp->ne[2] == idxs->ne[1];
++    bool count_ok = false;
++    if (rows_ok) {
++        ggml_tensor * dense = ggml_get_rows(ctx, tp, idxs);
++        // the reshape's element count is the check the fallback asserts on; ask it before
++        // building the node, so a wrong layout fails this row instead of aborting the run
++        const bool elems_ok = ggml_nelements(dense) == qp->ne[2] * idxs->ne[0] * qp->ne[1] * 1;
++        if (!elems_ok || dense->ne[0] != tp->ne[0] || dense->ne[1] != idxs->ne[0]) {
++            count_ok = false;
++        } else {
++            ggml_tensor * resh = ggml_reshape_4d(ctx, dense, qp->ne[2], idxs->ne[0], qp->ne[1], 1);
++            count_ok = resh->ne[0] == n_head && resh->ne[1] == n_bins && resh->ne[2] == tok && resh->ne[3] == 1;
++        }
++    }
++    const bool ok = rows_ok && count_ok;
++    printf("  table %s [%ld, %ld, %ld]\n", red ? "head-major" : "bins-major",
++           (long) table->ne[0], (long) table->ne[1], (long) table->ne[2]);
++    printf("  gather rows %ld x %ld vs indices %ld x %ld, reshape %s\n",
++           (long) tp->ne[1], (long) tp->ne[2], (long) idxs->ne[0], (long) idxs->ne[1], count_ok ? "OK" : "FAIL");
++    printf("  dense fallback table layout%s: %s\n", red ? " (head-major, the flip before the fix)" : "", ok ? "OK" : "FAIL");
++    ggml_free(ctx);
++    return ok;
++}
++
+ static bool test_fa_port_settle() {
+     const bool red = getenv("GGML_TEST_FA_PORT_SETTLE_RED") != nullptr;
+     struct mock {
+@@ -22812,6 +22853,9 @@ static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mo
+     if (getenv("GGML_TEST_FA_PORT_SETTLE") != nullptr) {
+         return test_fa_port_settle();
+     }
++    if (getenv("GGML_TEST_FA_PORT_DENSE") != nullptr) {
++        return test_fa_port_dense_table();
++    }
+     std::vector<std::unique_ptr<test_case>> test_cases = make_test_cases(mode, params_filter, test_file_path);
+ 
+     if (mode == MODE_TEST) {

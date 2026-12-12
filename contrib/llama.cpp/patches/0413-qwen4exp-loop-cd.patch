@@ -1,0 +1,444 @@
+0413: LoopCD-Hidden between the last pass and the coda
+
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index ad734acd..1a5c2eca 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -400,6 +400,11 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
+     { LLM_KV_LOOP_HC_COUNT,                          "%s.loop.hc_count"                         },
+     { LLM_KV_LOOP_CD_OMEGA,                          "%s.loop.cd_omega"                         },
+     { LLM_KV_LOOP_CD_REF,                            "%s.loop.cd_ref"                           },
++    // the doubled name is the converter's, not a typo: tools/loop_adapter_gguf.py MODE_KEYS writes
++    // loop.loop_cd_rms_mode and loop.loop_cd_rms_match under that flag. A file written before it carries
++    // neither, and the engine defaults are what such a file runs.
++    { LLM_KV_LOOP_CD_RMS_MODE,                       "%s.loop.loop_cd_rms_mode"                 },
++    { LLM_KV_LOOP_CD_RMS_MATCH,                      "%s.loop.loop_cd_rms_match"                },
+     { LLM_KV_HYPER_CONNECTION_COUNT,                 "%s.hyper_connection.count"                 },
+     { LLM_KV_HYPER_CONNECTION_SINKHORN_ITERATIONS,   "%s.hyper_connection.sinkhorn_iterations"   },
+     { LLM_KV_HYPER_CONNECTION_EPSILON,               "%s.hyper_connection.epsilon"               },
+diff --git a/src/llama-arch.h b/src/llama-arch.h
+index a48f388a..a4b36c6d 100644
+--- a/src/llama-arch.h
++++ b/src/llama-arch.h
+@@ -404,6 +404,8 @@ enum llm_kv {
+     LLM_KV_LOOP_HC_COUNT,
+     LLM_KV_LOOP_CD_OMEGA,
+     LLM_KV_LOOP_CD_REF,
++    LLM_KV_LOOP_CD_RMS_MODE,
++    LLM_KV_LOOP_CD_RMS_MATCH,
+     LLM_KV_HYPER_CONNECTION_COUNT,
+     LLM_KV_HYPER_CONNECTION_SINKHORN_ITERATIONS,
+     LLM_KV_HYPER_CONNECTION_EPSILON,
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 50562125..ab53c7aa 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1057,6 +1057,17 @@ struct llm_graph_params {
+             return false;
+         }
+ 
++        // LoopCD: so is another numerical rail. Both are context knobs that llama_set_loop_guards moves
++        // between decodes, and each one changes which nodes the looped graph builds - the threshold
++        // decides whether the outlier mask is in the CD block at all, the bound decides whether the
++        // damper runs inside the pass loop. A graph built with a rail off must not be handed to a
++        // context that switched it on; the pass count above is the same argument, and unlike these the
++        // rails do not need the memory cleared, which is exactly why they need the check.
++        if (cparams.loop_cd_outlier_thresh != other.cparams.loop_cd_outlier_thresh ||
++            cparams.loop_riccati_rho_guard != other.cparams.loop_riccati_rho_guard) {
++            return false;
++        }
++
+         // ARC-LAB 0118: another loop count is another topology. LLAMA_DORY_RED_REUSE (test only) drops the check,
+         // the deliberately wrong build of the experiment
+         if (cparams.dory_loops != other.cparams.dory_loops) {
+diff --git a/src/llama-hparams.h b/src/llama-hparams.h
+index b351c527..66bf6c29 100644
+--- a/src/llama-hparams.h
++++ b/src/llama-hparams.h
+@@ -385,6 +385,12 @@ struct llama_hparams {
+     // domain, the graph owns the math): the cross-pass dependency's weight and which step it reads
+     float    loop_cd_omega             = 0.0f;  // 0..1, 0 = the cross-pass term carries nothing
+     int      loop_cd_ref               = 0;     // enum llama_loop_cd_ref: first, prev, absent
++    // LoopCD's two mode rails, loop.loop_cd_rms_mode and loop.loop_cd_rms_match. 0 is "global", 1 is
++    // "per_stream" (enum llama_loop_cd_rms_mode in src/loop-cd.h). A file that carries neither key runs
++    // global with the rms match on, which is the reference's own call: it leaves the stream at
++    // [..., hc*hidden] and takes rms_match after the mix (loop_math.py:526-536).
++    int      loop_cd_rms_mode          = 0;
++    bool     loop_cd_rms_match         = true;
+ 
+     enum llama_loop_cd_ref {
+         LLM_LOOP_CD_REF_FIRST  = 0,  // every pass reads the first step's output
+diff --git a/src/loop-cd.h b/src/loop-cd.h
+index 98502203..37003368 100644
+--- a/src/loop-cd.h
++++ b/src/loop-cd.h
+@@ -1,7 +1,7 @@
+ // LoopCD-Hidden and its numerical rails, spelled as graph builders.
+ //
+-// The reference is apply_loop_cd_hidden
+-// (ref/loopedqwen-next/src/looped_qwen_next/loop_math.py:508-536), called between the last core pass
++// The reference is loopedqwen-next's apply_loop_cd_hidden
++// (loop_math.py:508-536), called between the last core pass
+ // and the coda by the vLLM model (modeling_looped_qwen3_5.py:1186-1193) through its guarded variant
+ // outlier_guarded_loopcd_hidden (loop_guards.py:257-333); inside the pass loop the same model calls
+ // the orbit damper riccati_damp_step (loop_guards.py:376-433). These two builders are the engine's
+@@ -23,6 +23,9 @@
+ #define LOOP_RICCATI_RHO_MAX 0.618034f
+ // the reference's zero-velocity threshold, riccati_damp_step (loop_guards.py:427-428)
+ #define LOOP_RICCATI_NORM_EPS 1e-12f
++// the pass the orbit rail starts on: min_pass_idx of riccati_damp_step (loop_guards.py:402), which the
++// model also passes explicitly, so a damper that ran earlier would bound a step the reference lets free
++#define LOOP_RICCATI_MIN_PASS 3
+ 
+ enum llama_loop_cd_rms_mode {
+     LLAMA_LOOP_CD_RMS_GLOBAL     = 0,   // one rms per token over all hc streams - the reference's own call
+diff --git a/src/models/qwen4exp-loop.cpp b/src/models/qwen4exp-loop.cpp
+index 5d72b11c..077fee78 100644
+--- a/src/models/qwen4exp-loop.cpp
++++ b/src/models/qwen4exp-loop.cpp
+@@ -7,6 +7,7 @@
+ 
+ 
+ #include <cstdio>
++#include <cmath>
+ #include <string>
+ #include <vector>
+ #include <set>
+@@ -76,6 +77,8 @@ void llama_model_qwen4exp_loop::load_arch_hparams(llama_model_loader & ml) {
+     float    alpha     = 0.0f;   // the optional keys keep their read value out of the refusal
+     float    cd_omega  = 0.0f;
+     std::string cd_ref;          // empty = the key is absent
++    std::string cd_rms_mode;     // empty = the key is absent -> "global"
++    bool     cd_rms_match = true;  // the writer's default, and the reference's own call
+ 
+     // the loop schema is not optional: a qwen4exp_loop file without it is a broken conversion
+     ml.get_key(LLM_KV_LOOP_START,            start);
+@@ -91,6 +94,10 @@ void llama_model_qwen4exp_loop::load_arch_hparams(llama_model_loader & ml) {
+     ml.get_key(LLM_KV_LOOP_HC_COUNT,         hc_count);
+     ml.get_key(LLM_KV_LOOP_CD_OMEGA,         cd_omega, false);
+     ml.get_key(LLM_KV_LOOP_CD_REF,           cd_ref, false);
++    // the two mode rails are the converter's --with-mode-keys output. A file written without it carries
++    // neither, which is not a defect: the defaults below are what the reference's own call runs.
++    ml.get_key(LLM_KV_LOOP_CD_RMS_MODE,      cd_rms_mode, false);
++    ml.get_key(LLM_KV_LOOP_CD_RMS_MATCH,     cd_rms_match, false);
+ 
+     const auto fail = [&](const std::string & msg) {
+         throw std::runtime_error(format("qwen4exp_loop: %s", msg.c_str()));
+@@ -158,8 +165,22 @@ void llama_model_qwen4exp_loop::load_arch_hparams(llama_model_loader & ml) {
+     } else {
+         fail(format("loop.cd_ref '%s' is not one of first, prev, absent", cd_ref.c_str()));
+     }
+-    hparams.loop_cd_omega = cd_omega;
+-    hparams.loop_cd_ref   = cd_ref_mode;
++    // LoopCD's extent and its renormalisation. The reference's config refuses any other mode string
++    // (loop_math.py:87-88) and defaults to "global" (loop_math.py:139), so an unknown one is a broken
++    // conversion here too rather than a reason to guess: the two arms are different arithmetic and a
++    // silent fallback would move the answer without anything saying so.
++    int cd_rms_mode_v = LLAMA_LOOP_CD_RMS_GLOBAL;
++    if (cd_rms_mode.empty() || cd_rms_mode == "global") {
++        cd_rms_mode_v = LLAMA_LOOP_CD_RMS_GLOBAL;
++    } else if (cd_rms_mode == "per_stream") {
++        cd_rms_mode_v = LLAMA_LOOP_CD_RMS_PER_STREAM;
++    } else {
++        fail(format("loop.loop_cd_rms_mode '%s' is not one of global, per_stream", cd_rms_mode.c_str()));
++    }
++    hparams.loop_cd_omega     = cd_omega;
++    hparams.loop_cd_ref       = cd_ref_mode;
++    hparams.loop_cd_rms_mode  = cd_rms_mode_v;
++    hparams.loop_cd_rms_match = cd_rms_match;
+     hparams.loop_entry_rank = entry_rank;
+     hparams.loop_mixer_rank = mixer_rank;
+     hparams.loop_lora_rank  = lora_rank;
+@@ -572,24 +593,217 @@ void llama_model_qwen4exp_loop::post_arch_tensors(llama_model_loader & ml) {
+ }
+ 
+ //
+-// LoopCD-Hidden and its rails (SPEC 3, 8 C1-C3). These bodies are the 0412 stubs: each returns the
+-// stream it was handed, which is an inert LoopCD, so the tests of what the block does fail against
+-// them and the tests of its inertness do not. 0413 replaces both with the reference's arithmetic.
++// LoopCD-Hidden and its rails (SPEC 3, 8 C1-C3).
++//
++// The reference is apply_loop_cd_hidden in loopedqwen-next's loop_math.py:508-536 (with rms_match at
++// :36-40 and RMS_EPS 1e-6 at :23) and, for the two numerical rails, the loopedqwen vLLM plugin's
++// loop_guards.py: detect_outlier_mask_fp32 at :52-60, outlier_guarded_loopcd_hidden at :291-317 and
++// riccati_damp_step at :397-433, called as in modeling_looped_qwen3_5.py:1093-1193. Evidence class:
++// code, read at the lines named.
+ //
++// Prior art inside the engine: ggml has no rms-match and no mask count. ggml_norm_clip does bound a
++// row's L2 norm, but its bound is a float fixed at build time, and the damper's bound is rho times the
++// PREVIOUS step's norm, which is a tensor - so both builders are composed from the primitives, in f32.
++// The reference does its guard arithmetic in float64; the engine has no f64 graph type, which is what
++// the tolerances in the tests of 0412 measure rather than hide.
++//
++
++// a group's statistics run over the group's whole width, one row per token (or per token and stream):
++// the stream is [n_embd, hc, n_tokens], contiguous, and ggml reduces the FIRST axis, so the block is
++// read as [n_cols, 1, n_tokens] views. A view never copies: the global extent is the block itself.
++static ggml_tensor * cd_group_view(ggml_context * ctx, ggml_tensor * t, int64_t n_embd, int64_t hc,
++                                   int64_t ntok, int64_t stream, bool per_stream) {
++    const int64_t cols  = per_stream ? n_embd : n_embd*hc;
++    const size_t  esize = ggml_element_size(t);
++
++    if (per_stream) {
++        GGML_ASSERT(t->ne[1] == hc && (t->ne[0] == n_embd || cols == t->ne[0]*t->ne[1]));
++        // one stream of the block: ne1 1 so nb1 is irrelevant, and the token stride nb2 is the WHOLE
++        // block's width, not the stream's - the streams of a token are adjacent, the tokens are hc*
++        // n_embd apart
++        return ggml_view_3d(ctx, t, n_embd, 1, ntok,
++                esize*n_embd, esize*n_embd*hc, (size_t) stream*esize*n_embd);
++    }
++    (void) stream;
++    return ggml_view_3d(ctx, t, cols, 1, ntok, esize*cols, esize*cols, 0);
++}
++
++static ggml_tensor * cd_f32(ggml_context * ctx, ggml_tensor * t) {
++    return t->type == GGML_TYPE_F32 ? t : ggml_cast(ctx, t, GGML_TYPE_F32);
++}
++
++// a constant of the reduction's shape [1,1,ntok], the idiom the loop's gates already use (line 689)
++static ggml_tensor * cd_const(ggml_context * ctx, ggml_tensor * like, float v) {
++    return ggml_fill(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, 1, like->ne[2]), v);
++}
++
++// sqrt(mean(x^2) + eps) over the group, per row: loop_math.py:37-38 with the mean written as a sum,
++// which is what ggml's row reduction is. n_cols is exact in float for these widths.
++static ggml_tensor * cd_rms(ggml_context * ctx, ggml_tensor * x, int64_t n_cols) {
++    ggml_tensor * ms = ggml_scale(ctx, ggml_sum_rows(ctx, ggml_mul(ctx, x, x)), 1.0f / (float) n_cols);
++    return ggml_sqrt(ctx, ggml_add(ctx, ms, cd_const(ctx, x, LOOP_CD_RMS_EPS)));
++}
++
++// one group of the block, both sides [n_cols, 1, ntok] and f32, out the same shape.
++static ggml_tensor * cd_group(ggml_context * ctx, ggml_tensor * mf, ggml_tensor * rf,
++                              float omega, bool rms_match, float outlier_thresh, int64_t n_cols) {
++    // ext = mf + omega * (mf - rf) (loop_math.py:527), with the delta zeroed where the rail flags
++    ggml_tensor * d    = ggml_sub(ctx, mf, rf);
++    ggml_tensor * over = nullptr;
++
++    // detect_outlier_mask_fp32 (loop_guards.py:52-60): flag = |mf| > thresh*rms(mf), and a threshold of
++    // 0 or one that is not finite flags nothing, which is the plain arithmetic of line 527. ggml_step
++    // is strictly greater, so 1 - step(|mf| - lim) is exactly the reference's <=.
++    ggml_tensor * keep = nullptr;
++    if (outlier_thresh > 0.0f && std::isfinite(outlier_thresh)) {
++        ggml_tensor * lim = ggml_scale(ctx, cd_rms(ctx, mf, n_cols), outlier_thresh);
++        // ggml_step is strictly greater, so this is the reference's <= inverted: over 1 where |mf| > lim
++        over = ggml_step(ctx, ggml_sub(ctx, ggml_abs(ctx, mf), lim));
++        keep = ggml_add(ctx, ggml_scale(ctx, over, -1.0f), cd_const(ctx, over, 1.0f));
++        d    = ggml_mul(ctx, d, keep);
++    }
++
++    ggml_tensor * ext = ggml_add(ctx, mf, ggml_scale(ctx, d, omega));
++
++    if (!rms_match) {
++        // the mode that takes no rms at all: loop_math.py:534's `if rms_match_streams` not taken
++        return ext;
++    }
++
++    if (!keep) {
++        // rms_match(ext, mf) = ext * (sqrt(mean(mf^2)+eps) / sqrt(mean(ext^2)+eps)), loop_math.py:36-40
++        return ggml_mul(ctx, ext, ggml_div(ctx, cd_rms(ctx, mf, n_cols), cd_rms(ctx, ext, n_cols)));
++    }
++
++    // outlier_guarded_loopcd_hidden (loop_guards.py:291-317): both sums run over the KEPT channels and
++    // divide by their count, so a flagged channel leaves the scale of the others alone. cs = max(cnt, 1)
++    // is ggml_clamp; the reference's `where(cnt > 0, ..., src)` needs no node, because cnt 0 makes both
++    // sums 0, the scale 1 and ext equal to mf, which is what that branch returns.
++    ggml_tensor * cs  = ggml_clamp(ctx, ggml_sum_rows(ctx, keep), 1.0f, (float) n_cols);
++    ggml_tensor * ek  = ggml_mul(ctx, ext, keep);
++    ggml_tensor * mk  = ggml_mul(ctx, mf, keep);
++    ggml_tensor * src = ggml_sqrt(ctx, ggml_add(ctx, ggml_div(ctx, ggml_sum_rows(ctx, ggml_mul(ctx, ek, ek)), cs),
++                                                cd_const(ctx, ek, LOOP_CD_RMS_EPS)));
++    ggml_tensor * ref = ggml_sqrt(ctx, ggml_add(ctx, ggml_div(ctx, ggml_sum_rows(ctx, ggml_mul(ctx, mk, mk)), cs),
++                                                cd_const(ctx, mk, LOOP_CD_RMS_EPS)));
++    ext = ggml_mul(ctx, ext, ggml_div(ctx, ref, src));
++
++    // where(keep, ext, mf), written as ext*keep + mf*over so that both branches are EXACT in f32: a
++    // kept channel gets ext*1 + mf*0 = ext with its bits, a flagged one gets 0 + mf*1 = mf with its
++    // bits (loop_guards.py:317). The algebraic form mf + keep*(ext - mf) is not, because
++    // mf + (ext - mf) is not ext in floating point, and that would make a mask that flags nothing a
++    // different answer than no mask at all - which is what 0412's C2 measures.
++    return ggml_add(ctx, ggml_mul(ctx, ext, keep), ggml_mul(ctx, mf, over));
++}
+ 
+ struct ggml_tensor * loop_cd_hidden(struct ggml_context * ctx, struct ggml_tensor * mf,
+                                     struct ggml_tensor * rf, float omega, int rms_mode,
+                                     bool rms_match, float outlier_thresh) {
+-    (void) ctx; (void) rf; (void) omega; (void) rms_mode; (void) rms_match; (void) outlier_thresh;
+-    return mf;
++    GGML_ASSERT(mf != nullptr && "LoopCD with no stream to condition");
++
++    // loop_math.py:519-520 returns final_stream, the tensor itself, before orig_dtype is even read.
++    // This is the shipped artifact's path: the sidecar's cd_omega is 0.0, so not one node is built and
++    // the graph stays what 0411 builds. 0412's C1 is this line, bit for bit.
++    if (omega == 0.0f) {
++        return mf;
++    }
++
++    GGML_ASSERT(rf != nullptr && "LoopCD with a live omega and no reference step");
++    GGML_ASSERT(rms_mode == LLAMA_LOOP_CD_RMS_GLOBAL || rms_mode == LLAMA_LOOP_CD_RMS_PER_STREAM);
++    GGML_ASSERT(mf->ne[0] == rf->ne[0] && mf->ne[1] == rf->ne[1] && mf->ne[2] == rf->ne[2] &&
++            "a LoopCD reference step of another shape than the stream");
++
++    const int64_t n_embd = mf->ne[0];
++    const int64_t hc     = mf->ne[1] ? mf->ne[1] : 1;
++    const int64_t ntok   = mf->ne[2] ? mf->ne[2] : 1;
++
++    ggml_tensor * a = cd_f32(ctx, mf);   // the last core exit, in f32 (loop_math.py:522 mf_flat)
++    ggml_tensor * b = cd_f32(ctx, rf);   // the reference step, in f32 (loop_math.py:523 rf_flat)
++
++    // global: one group per token, the whole hc*hidden vector (loop_math.py:521-534, no reshape).
++    // per_stream: hc groups per token, the block read [..., hc, hidden] (:537-541), joined back in
++    // stream order by concat on dim 1, which is the flatten(-2) of :541 in this layout.
++    const bool      per_stream = rms_mode == LLAMA_LOOP_CD_RMS_PER_STREAM;
++    const int64_t   n_group    = per_stream ? hc : 1;
++    const int64_t   cols       = per_stream ? n_embd : n_embd*hc;
++
++    ggml_tensor * res = nullptr;
++    for (int64_t i = 0; i < n_group; ++i) {
++        ggml_tensor * g = cd_group(ctx,
++                cd_group_view(ctx, a, n_embd, hc, ntok, i, per_stream),
++                cd_group_view(ctx, b, n_embd, hc, ntok, i, per_stream),
++                omega, rms_match, outlier_thresh, cols);
++        res = res == nullptr ? g : ggml_concat(ctx, res, g, 1);
++    }
++
++    // the global extent reduced the block as one row per token, so its result is [hc*n_embd, 1, n];
++    // the block's own shape is what the coda and the head mixer read, and the per_stream concat
++    // already has it. flatten(-2) of loop_math.py:541 is the same statement in the other order.
++    if (res->ne[0] != mf->ne[0] || res->ne[1] != mf->ne[1] || res->ne[2] != mf->ne[2]) {
++        GGML_ASSERT(res->ne[0] == mf->ne[0]*mf->ne[1] && "a LoopCD result that is not the block");
++        res = ggml_reshape_3d(ctx, res, mf->ne[0], mf->ne[1], mf->ne[2]);
++    }
++
++    // the cast back to the stream's own dtype happens after the match, as it does at :536 and :541
++    if (res->type != mf->type) {
++        res = ggml_cast(ctx, res, mf->type);
++    }
++    return res;
+ }
+ 
+ struct ggml_tensor * loop_riccati_damp(struct ggml_context * ctx, struct ggml_tensor * h_prev,
+                                        struct ggml_tensor * h_cand,
+                                        const struct ggml_tensor * prev_delta, float rho_guard,
+                                        int pass_idx, int min_pass_idx) {
+-    (void) ctx; (void) h_prev; (void) prev_delta; (void) rho_guard; (void) pass_idx; (void) min_pass_idx;
+-    return h_cand;
++    // the three early returns of the reference, in order: the invalid domain, the pass gate of
++    // loop_guards.py:402 and the missing previous step, which the model also gates on
++    // (modeling_looped_qwen3_5.py: `rho > 0 and p >= 3 and prev_delta is not None`). rho outside
++    // (0, 0.618034) is not a rail to apply but a caller error; refusing it here is the second half of
++    // the check the context layer does when the knob is set.
++    if (!(rho_guard > 0.0f) || rho_guard >= LOOP_RICCATI_RHO_MAX || prev_delta == nullptr ||
++            pass_idx < min_pass_idx) {
++        return h_cand;
++    }
++
++    GGML_ASSERT(h_prev != nullptr && h_cand != nullptr);
++    GGML_ASSERT(h_prev->ne[0] == h_cand->ne[0] && h_prev->ne[1] == h_cand->ne[1] &&
++                h_prev->ne[2] == h_cand->ne[2] && "riccati damping of two different-shaped states");
++
++    const int64_t n_embd = h_prev->ne[0];
++    const int64_t hc     = h_prev->ne[1] ? h_prev->ne[1] : 1;
++    const int64_t ntok   = h_prev->ne[2] ? h_prev->ne[2] : 1;
++    const int64_t cols   = n_embd*hc;
++
++    // the norms are of a token's WHOLE state, not of a mean: vector_norm(dim=-1) of loop_guards.py:423
++    ggml_tensor * x  = cd_group_view(ctx, cd_f32(ctx, h_prev), n_embd, hc, ntok, 0, false);
++    ggml_tensor * pd = cd_group_view(ctx, cd_f32(ctx, (ggml_tensor *) prev_delta), n_embd, hc, ntok, 0, false);
++    ggml_tensor * dl = ggml_sub(ctx, cd_group_view(ctx, cd_f32(ctx, h_cand), n_embd, hc, ntok, 0, false), x);
++
++    ggml_tensor * n_prev = ggml_sqrt(ctx, ggml_add(ctx, ggml_sum_rows(ctx, ggml_mul(ctx, pd, pd)),
++                                                   cd_const(ctx, pd, 0.0f)));
++    ggml_tensor * n_step = ggml_sqrt(ctx, ggml_add(ctx, ggml_sum_rows(ctx, ggml_mul(ctx, dl, dl)),
++                                                   cd_const(ctx, dl, 0.0f)));
++    ggml_tensor * bound  = ggml_scale(ctx, n_prev, rho_guard);                    // max_step, :425
++
++    // damp = where(n_prev > 1e-12, bound / max(n_step, 1e-12), 0), loop_guards.py:428-432. A zero
++    // previous step therefore forces the step to zero, which is h_prev: the guard is not bypassed.
++    ggml_tensor * damp = ggml_div(ctx, bound, ggml_clamp(ctx, n_step, LOOP_RICCATI_NORM_EPS, 1e30f));
++    damp = ggml_mul(ctx, damp, ggml_step(ctx, ggml_sub(ctx, n_prev, cd_const(ctx, n_prev,
++                     LOOP_RICCATI_NORM_EPS))));
++
++    // scale = where(n_step > bound, damp, 1), the same line's last two statements, as 1 + g*(damp - 1)
++    // with g the strict test. Only the magnitude moves, never the direction, because damp is >= 0.
++    ggml_tensor * long_step = ggml_step(ctx, ggml_sub(ctx, n_step, bound));
++    ggml_tensor * scale     = ggml_add(ctx, cd_const(ctx, long_step, 1.0f),
++                                       ggml_mul(ctx, long_step, ggml_sub(ctx, damp, cd_const(ctx, damp, 1.0f))));
++
++    // h_next = h_prev + step * scale (:433), back into the block's own shape and dtype
++    ggml_tensor * out = ggml_add(ctx, x, ggml_mul(ctx, dl, scale));
++    out = ggml_reshape_3d(ctx, out, n_embd, hc, ntok);
++    if (out->type != h_prev->type) {
++        out = ggml_cast(ctx, out, h_prev->type);
++    }
++    return out;
+ }
+ 
+ //
+@@ -937,6 +1151,17 @@ llm_graph_qwen4exp_loop::llm_graph_qwen4exp_loop(const llama_model & m, const ll
+     const uint32_t T  = params.cparams.loop_passes;
+     const uint32_t nc = loop.core_end - loop.core_start;
+ 
++    // LoopCD's four knobs are the artifact's (SPEC 3): what the cross-pass term weighs, which core exit
++    // it reads as its reference, over what extent the rms match runs, and whether it runs at all. The
++    // two numerical rails are the context's, not the file's, and 0 on either means the rail is not
++    // built. The shipped sidecar sets cd_omega 0.0, so on the artifact none of this moves a bit.
++    const float cd_omega    = hparams.loop_cd_omega;
++    const int   cd_ref_mode = hparams.loop_cd_ref;
++    const int   cd_rms_mode = hparams.loop_cd_rms_mode;
++    const bool  cd_rms_match = hparams.loop_cd_rms_match;
++    const float cd_thresh   = params.cparams.loop_cd_outlier_thresh;
++    const float rho_guard   = params.cparams.loop_riccati_rho_guard;
++
+     GGML_ASSERT(T > 1 && "one pass is the stock graph, see llama_model_qwen4exp_loop::build_arch_graph");
+     GGML_ASSERT(T <= loop.n_passes && "the context asks for more passes than the slot space reserves");
+     GGML_ASSERT((int64_t) hparams.n_embd_out() == n_embd * hc && "the HC stream is not hc-wide");
+@@ -1059,6 +1284,13 @@ llm_graph_qwen4exp_loop::llm_graph_qwen4exp_loop(const llama_model & m, const ll
+         s_prev = block(k, s_prev, nullptr, 0, 0, false);
+     }
+ 
++    // The core exit of pass 0 is LoopCD's "first" reference, and until the pass loop runs it is also
++    // its "prev" one: at T = 2 the trunk's exit is both the first and the penultimate step, so the two
++    // arms read the same tensor and cannot differ - which is what 0412's C1 asserts. m_prev trails
++    // s_prev by one pass and holds the exit of pass p-2 inside the loop, the penultimate step after it.
++    ggml_tensor * m0     = s_prev;
++    ggml_tensor * m_prev = nullptr;
++
+     const bool crop_last = crop_before_nextn(inp_out_ids) && loop.n_coda == 0;
+ 
+     for (uint32_t p = 1; p < T; ++p) {
+@@ -1075,9 +1307,33 @@ llm_graph_qwen4exp_loop::llm_graph_qwen4exp_loop(const llama_model & m, const ll
+             x = block(il, x, &lb.loras, pe_, re_, p == T - 1 && crop_last, /*ple=*/false);
+         }
+ 
++        // the orbit rail, on the pass's own core exit and inside the loop: h_prev is the exit before it
++        // (s_prev is not overwritten yet), prev_delta is the step between the two exits before that,
++        // and the reference runs neither on pass 0 nor before pass 3 (loop_guards.py:402, and the
++        // model's `rho > 0 and p >= 3 and prev_delta is not None`).
++        if (rho_guard > 0.0f && (int) p >= LOOP_RICCATI_MIN_PASS && m_prev != nullptr) {
++            ggml_tensor * prev_delta = ggml_sub(ctx0, s_prev, m_prev);
++            x = loop_riccati_damp(ctx0, s_prev, x, prev_delta, rho_guard, (int) p,
++                    LOOP_RICCATI_MIN_PASS);
++        }
++
++        m_prev = s_prev;
+         s_prev = x;
+     }
+ 
++    // LoopCD-Hidden sits between the last core exit and the coda (SPEC 3, the reference's tap right
++    // before Coda L32, modeling_looped_qwen3_5.py:1186-1193). "absent" is the arm that runs no block at
++    // all, which is the yardstick C1 measures omega 0 against. T > 1 never reaches here at all - one
++    // pass is the stock graph and the reference returns before its CD for a single pass (:1093) - so the
++    // guard states that rather than working around it.
++    if (T > 1 && cd_ref_mode != llama_hparams::LLM_LOOP_CD_REF_ABSENT) {
++        ggml_tensor * rf = cd_ref_mode == llama_hparams::LLM_LOOP_CD_REF_FIRST ? m0 : m_prev;
++
++        GGML_ASSERT(rf != nullptr && "LoopCD 'prev' with no penultimate core exit");
++
++        s_prev = loop_cd_hidden(ctx0, s_prev, rf, cd_omega, cd_rms_mode, cd_rms_match, cd_thresh);
++    }
++
+     // the coda runs once, behind the last pass, with its adapter but without pass gates: a coda block
+     // has no pass_delta and no rem_delta leaves, which is what keeps them out of the graph.
+     for (uint32_t j = 0; j < loop.n_coda; ++j) {
+
+Co-Authored-By: meseeks (private DeepSeek-V4.1-Flash quant) <noreply@example.invalid>

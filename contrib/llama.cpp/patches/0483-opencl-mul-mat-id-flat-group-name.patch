@@ -1,0 +1,269 @@
+0483: name the flat group's own kernels in the MUL_MAT_ID dispatch
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl-mul-mat-id.h b/ggml/src/ggml-opencl/ggml-opencl-mul-mat-id.h
+index c9944eb..217d45a 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl-mul-mat-id.h
++++ b/ggml/src/ggml-opencl/ggml-opencl-mul-mat-id.h
+@@ -5,7 +5,12 @@
+ //   float:  f32/f16/bf16 expert weights, a f32 activation, i32 ids, a f32 destination, all
+ //           row-contiguous, the counts inside the kernels' int arithmetic;
+ //   flat:   the per-type flat kernels, a contiguous weight and a contiguous f32 activation
+-//           (the matvec for a few tokens, the int8 tile for many): q4_0, q5_0, q8_0, mxfp4;
++//           (the matvec for a few tokens, the int8 tile for many): q4_0, q5_0, q8_0, mxfp4.
++//           Three of the four have no arm above (the kq arm's type index covers the K-quants,
++//           the IQ types, Q3_K and Q2_0; the q8_1 arms cover Q8_0 only), so for q4_0, q5_0 and
++//           mxfp4 the per-type kernels ARE the fast route. Q8_0 has two of its own: the SoA
++//           q8_1 matvec below 16 tokens and the int8 prompt tile above, which is why a q8_0
++//           launch that reaches the flat kernels is a decline of that route, not a take;
+ //   kq:     the SoA k-quant arm, when its kernels are built and the k unit divides ne0;
+ //   adreno: the Adreno MoE kernels for q4_1/q5_0/q5_1/q4_k/q5_k/q6_k, Adreno builds only.
+ // Anything else stays on the CPU. Q4_1, Q5_1 and the q*_k group have no general support: they are
+@@ -29,6 +34,14 @@ enum ggml_cl_mm_id_route {
+     GGML_CL_MM_ID_ROUTE_ADRENO,
+ };
+ 
++// what a launch that no SoA arm took reports (the dispatch asks once a launch, prints once a
++// process a weight type for a take)
++enum ggml_cl_mm_id_report {
++    GGML_CL_MM_ID_REPORT_NONE = 0,       // no Intel device: nothing runs past the SoA arms
++    GGML_CL_MM_ID_REPORT_FLAT,           // the type owns no arm above: the flat kernels are its route
++    GGML_CL_MM_ID_REPORT_DOWNGRADE,      // the type's own arm was wanted and did not take it
++};
++
+ struct ggml_cl_mm_id_args {
+     enum ggml_type ts0, ts1, ts2, tsdst;       // weights, activation, ids, destination
+     const int64_t * ne0;                       // weights, four dimensions
+@@ -62,6 +75,38 @@ static inline int ggml_cl_mm_id_type_in(enum ggml_type ts, const enum ggml_type
+     return 0;
+ }
+ 
++// the flat group: the types the general section has a per-type kernel for, the slot a type holds
++// in the group, -1 for every other type
++static inline int ggml_cl_mm_id_flat_index(enum ggml_type ts0) {
++    const enum ggml_type flat_types[] = { GGML_TYPE_Q4_0, GGML_TYPE_Q5_0, GGML_TYPE_Q8_0, GGML_TYPE_MXFP4 };
++    for (int i = 0; i < 4; ++i) {
++        if (ts0 == flat_types[i]) {
++            return i;
++        }
++    }
++    return -1;
++}
++
++// whether the flat kernels are the type's own fast route, i.e. the type has no arm above them.
++// Q8_0 is in the flat group and is not here: its MUL_MAT_ID route is the SoA q8_1 matvec (below
++// 16 tokens) and the int8 prompt tile (above), so a q8_0 launch that reaches the flat kernels
++// came past two arms that said no.
++static inline int ggml_cl_mm_id_flat_owns_route(enum ggml_type ts0) {
++    if (ts0 == GGML_TYPE_Q8_0) {
++        return 0;
++    }
++    return ggml_cl_mm_id_flat_index(ts0) >= 0;
++}
++
++// the line a MUL_MAT_ID launch gets when none of the SoA arms took it: its type's own fast
++// kernels (a take) or a real downgrade. The device arm decides whether anything prints.
++static inline enum ggml_cl_mm_id_report ggml_cl_mm_id_report(enum ggml_type ts0, int intel) {
++    if (!intel) {
++        return GGML_CL_MM_ID_REPORT_NONE;
++    }
++    return ggml_cl_mm_id_flat_owns_route(ts0) ? GGML_CL_MM_ID_REPORT_FLAT : GGML_CL_MM_ID_REPORT_DOWNGRADE;
++}
++
+ // not const: the kq arm reports why it said no, for supports_op's downgrade line
+ static inline enum ggml_cl_mm_id_route ggml_cl_mm_id_route(struct ggml_cl_mm_id_args * a) {
+     if (a->ts0 == GGML_TYPE_F32 || a->ts0 == GGML_TYPE_F16 || a->ts0 == GGML_TYPE_BF16) {
+@@ -74,8 +119,7 @@ static inline enum ggml_cl_mm_id_route ggml_cl_mm_id_route(struct ggml_cl_mm_id_
+     if (a->adreno_build && a->prec_bf16_or_f32 && a->adreno_moe) {
+         return GGML_CL_MM_ID_ROUTE_NONE;
+     }
+-    const enum ggml_type flat_types[] = { GGML_TYPE_Q4_0, GGML_TYPE_Q5_0, GGML_TYPE_Q8_0, GGML_TYPE_MXFP4 };
+-    if (ggml_cl_mm_id_type_in(a->ts0, flat_types, 4)) {
++    if (ggml_cl_mm_id_flat_index(a->ts0) >= 0) {
+         if (a->ts1 == GGML_TYPE_F32) {
+             return (a->contig0 && a->contig1) ? GGML_CL_MM_ID_ROUTE_FLAT : GGML_CL_MM_ID_ROUTE_NONE;
+         }
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index ef22e84..b9c5662 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -54616,7 +54616,20 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
+         return;
+     }
+ #endif
+-    if (backend_ctx->gpu_family == INTEL) {
++    // The SoA arms above take the types that have them. What reaches this point on Intel is the
++    // per-type kernels below (the matvec for a few tokens, the int8 tile for many): for q4_0, q5_0
++    // and mxfp4 no arm above exists, so this is their route and the launch is a take; for q8_0,
++    // whose route is the SoA q8_1 matvec and the int8 prompt tile, and for every type without a
++    // kernel of its own here, an arm was wanted and declined: a downgrade.
++    const enum ggml_cl_mm_id_report rep = ggml_cl_mm_id_report(src0->type, backend_ctx->gpu_family == INTEL);
++    if (rep == GGML_CL_MM_ID_REPORT_FLAT) {
++        // the proof of reach: one TAKEN line a process a weight type
++        const int fi = ggml_cl_mm_id_flat_index(src0->type);
++        static std::once_flag taken[4];
++        std::call_once(taken[fi], [&] {
++            GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT_ID type=%s path=flat k=%d\n", ggml_type_name(src0->type), (int) src0->ne[0]);
++        });
++    } else if (rep == GGML_CL_MM_ID_REPORT_DOWNGRADE) {
+         ggml_cl_downgrade("op=MUL_MAT_ID type=%s k=%d path=generic reason=no-fast-path", ggml_type_name(src0->type), (int) src0->ne[0]);
+     }
+     const int dst_rows = ne20*ne21; // ne20 = n_used_experts, ne21 = n_rows
+diff --git a/tests/test-opencl-mul-mat-id-q5_0.cpp b/tests/test-opencl-mul-mat-id-q5_0.cpp
+index fda9c46..baf2d28 100644
+--- a/tests/test-opencl-mul-mat-id-q5_0.cpp
++++ b/tests/test-opencl-mul-mat-id-q5_0.cpp
+@@ -1,14 +1,20 @@
+ // The MUL_MAT_ID arm choice (ggml-opencl-mul-mat-id.h), fed GPT-OSS 20B's ffn_down_exps node.
+ //
+ // GPT-OSS 20B's routed experts are Q5_0 (32 experts, 4 used, [2880, 2880, 32] per weight). A
+-// decode asks for one token, a prefill for 256. Today Q5_0 sits in the Adreno-only group, so on
+-// an Intel or AMD device supports_op says no, the tensor stays on the CPU and the graph splits
+-// around it. The card arm this test targets is the q5_0 flat matvec for a few tokens and the
+-// int8 tile for many; both read the same three SoA planes (qs, qh, d).
++// decode asks for one token, a prefill for 256. Q5_0 reaches the flat arm: the decode batch runs
++// the flat matvec on the SoA planes (qs, qh, d), the prompt batch the int8 tile.
+ //
+-// T-R feeds the route predicate those shapes: Q5_0 must reach the flat arm (red today), the
+-// quantizations that already have general support keep it, and the Adreno MoE arm keeps winning
+-// where it is built.
++// The activation is [2880, 1, n_tok]: llama-graph reshapes cur to [n_embd, 1, n_tokens] before the
++// experts' MUL_MAT_ID, and ggml_mul_mat_id puts the ids' token axis on the activation's ne[2].
++// A node laid out with the tokens on ne[1] is not this model's node and does not exercise the
++// prompt tile's `ne12 == n_tok` gate.
++//
++// T-R feeds the route predicate those shapes, T-S the real strides. T-L reads what a launch that
++// no SoA arm took reports, one line a weight type, and its expectations are the code's own routes:
++// q4_0, q5_0 and mxfp4 have no arm above the flat kernels, so a launch there is a take; q8_0 has
++// two (the SoA q8_1 matvec below 16 tokens, the int8 prompt tile above), so a q8_0 launch that
++// reaches the flat kernels is a downgrade. T-L also holds the code's side of that: the three arms
++// stand above the flat section and the kq arm's type index holds none of the three types.
+ // T-K, T-C and T-P read the sources: the decode kernel exists and carries qh, the kernel list
+ // and the dispatch know it, and the int8 tile has its q5_0 variant.
+ //
+@@ -78,11 +84,11 @@ struct mm_id_node {
+         nb0[2] = nb0[1] * (size_t) ne01;
+         nb0[3] = nb0[2] * (size_t) ne02;
+ 
+-        ne1[0] = ne00; ne1[1] = n_tok; ne1[2] = 1; ne1[3] = 1;
++        ne1[0] = ne00; ne1[1] = 1; ne1[2] = n_tok; ne1[3] = 1;
+         nb1[0] = sizeof(float);
+         nb1[1] = nb1[0] * (size_t) ne00;
+-        nb1[2] = nb1[1] * (size_t) n_tok;
+-        nb1[3] = nb1[2];
++        nb1[2] = nb1[1] * (size_t) ne1[1];
++        nb1[3] = nb1[2] * (size_t) ne1[2];
+ 
+         ne2[0] = n_used; ne2[1] = n_tok; ne2[2] = 1; ne2[3] = 1;
+         nb2[0] = sizeof(int32_t);
+@@ -152,11 +158,21 @@ static void test_route(void) {
+     {
+         // a strided activation is not the flat kernels' input
+         mm_id_node n(GGML_TYPE_Q5_0, 2880, 2880, experts, used, 256);
+-        n.nb1[1] += sizeof(float);
++        n.nb1[2] += sizeof(float);
+         n.a.contig1 = contig(n.ne1, n.nb1, sizeof(float), 1);
+         const enum ggml_cl_mm_id_route r = ggml_cl_mm_id_route(&n.a);
+         CHECK(r == GGML_CL_MM_ID_ROUTE_NONE, "T-R strided: q5_0 with a strided activation: route %s, want none", route_name(r));
+     }
++    {
++        // the real strides: the tokens sit on the activation's ne[2], so the prompt tile's
++        // `ne12 == n_tok` gate reads the model's token axis and the route stays flat
++        mm_id_node n(GGML_TYPE_Q5_0, 2880, 2880, experts, used, 256);
++        CHECK(n.ne1[1] == 1 && n.ne1[2] == 256, "T-S: the node's activation is [%lld, %lld, %lld], not [2880, 1, 256]",
++              (long long) n.ne1[0], (long long) n.ne1[1], (long long) n.ne1[2]);
++        CHECK(n.nb1[1] == n.nb1[2], "T-S: a one-row activation's dims 1 and 2 do not share a stride");
++        const enum ggml_cl_mm_id_route r = ggml_cl_mm_id_route(&n.a);
++        CHECK(r == GGML_CL_MM_ID_ROUTE_FLAT, "T-S: q5_0 on the model's strides: route %s, want flat", route_name(r));
++    }
+     {
+         // the quantizations that already have general support keep it
+         const enum ggml_type types[] = { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_MXFP4 };
+@@ -180,6 +196,80 @@ static void test_route(void) {
+     }
+ }
+ 
++//------------------------------------------------------------------------------
++// T-L: what a launch no SoA arm took reports
++//------------------------------------------------------------------------------
++static void test_flat_report(void) {
++    // the flat group's slots, and the type's own route beside them: the three without an arm
++    // above take their per-type kernels, q8_0 has two arms above and they are its route
++    const enum ggml_type flat[] = { GGML_TYPE_Q4_0, GGML_TYPE_Q5_0, GGML_TYPE_Q8_0, GGML_TYPE_MXFP4 };
++    const enum ggml_cl_mm_id_report want[] = {
++        GGML_CL_MM_ID_REPORT_FLAT,          // q4_0: no kq index, no q8_1 arm
++        GGML_CL_MM_ID_REPORT_FLAT,          // q5_0: the same
++        GGML_CL_MM_ID_REPORT_DOWNGRADE,     // q8_0: the SoA q8_1 matvec or the int8 prompt tile was wanted
++        GGML_CL_MM_ID_REPORT_FLAT,          // mxfp4: no kq index, no q8_1 arm
++    };
++    for (int i = 0; i < 4; ++i) {
++        CHECK(ggml_cl_mm_id_flat_index(flat[i]) == i, "T-L: %s is not the flat group's slot %d", ggml_type_name(flat[i]), i);
++        CHECK(ggml_cl_mm_id_report(flat[i], 1) == want[i],
++              "T-L: %s on an Intel device reports %d, want %d", ggml_type_name(flat[i]),
++              (int) ggml_cl_mm_id_report(flat[i], 1), (int) want[i]);
++        CHECK(ggml_cl_mm_id_flat_owns_route(flat[i]) == (want[i] == GGML_CL_MM_ID_REPORT_FLAT),
++              "T-L: %s's own-route answer does not match its report", ggml_type_name(flat[i]));
++    }
++
++    // the evidence in the dispatch itself: the arms a flat-group type reaches stand above the
++    // flat section, and the kq arm's type index is what leaves q4_0, q5_0 and mxfp4 without one
++    {
++        const std::string src = read_text(MM_ID_OPENCL_SRC_PATH);
++        const size_t p_report = src.find("ggml_cl_mm_id_report(src0->type");
++        const char * arms[] = { "ggml_cl_mul_mat_id_kq(backend_ctx", "ggml_cl_mul_mat_id_q8_0(backend_ctx",
++                                "ggml_cl_mul_mat_id_q8_0_prompt(backend_ctx" };
++        CHECK(p_report != std::string::npos, "T-L: the dispatch does not ask the predicate what to report");
++        for (const char * a : arms) {
++            const size_t at = src.find(a);
++            CHECK(at != std::string::npos, "T-L: the dispatch does not call %s", a);
++            CHECK(at != std::string::npos && p_report != std::string::npos && at < p_report,
++                  "T-L: %s does not stand above the flat section (arm %zu, report %zu)", a, at, p_report);
++        }
++        const size_t kq_types = src.find("static int ggml_cl_kq_type_index(ggml_type t) {");
++        CHECK(kq_types != std::string::npos, "T-L: the kq arm's type index is not in the dispatch");
++        const std::string kq_body = src.substr(kq_types, 2048);
++        for (const char * own : { "GGML_TYPE_Q4_0", "GGML_TYPE_Q5_0", "GGML_TYPE_MXFP4" }) {
++            CHECK(kq_body.find(own) == std::string::npos,
++                  "T-L: %s has an index in the kq arm, so the flat kernels are not its route", own);
++        }
++    }
++    {
++        // q5_0 experts of a decode step and of a 256-token prefill are the same line
++        mm_id_node n(GGML_TYPE_Q5_0, 2880, 2880, 32, 4, 1);
++        CHECK(ggml_cl_mm_id_report(n.a.ts0, 1) == GGML_CL_MM_ID_REPORT_FLAT,
++              "T-L decode: q5_0 reports %d, want the flat group (1)", (int) ggml_cl_mm_id_report(n.a.ts0, 1));
++    }
++    {
++        // the Adreno-only group off Adreno has a shape gate, not the flat kernels' one
++        const enum ggml_type other[] = { GGML_TYPE_Q4_1, GGML_TYPE_Q5_1, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K };
++        for (enum ggml_type t : other) {
++            CHECK(ggml_cl_mm_id_flat_index(t) == -1, "T-L: %s reads as a flat group type", ggml_type_name(t));
++            CHECK(ggml_cl_mm_id_report(t, 1) == GGML_CL_MM_ID_REPORT_DOWNGRADE,
++                  "T-L: %s reports %d, want a downgrade (2)", ggml_type_name(t), (int) ggml_cl_mm_id_report(t, 1));
++        }
++    }
++    {
++        // off Intel the SoA arms are the last word: the dispatch prints nothing
++        CHECK(ggml_cl_mm_id_report(GGML_TYPE_Q5_0, 0) == GGML_CL_MM_ID_REPORT_NONE, "T-L: q5_0 reports a line off Intel");
++    }
++
++    // the wiring: the report decides the line, and the take's line comes first
++    const std::string src = read_text(MM_ID_OPENCL_SRC_PATH);
++    CHECK(has(src, "ggml_cl_mm_id_report(src0->type"), "T-L: the dispatch does not ask the predicate what to report");
++    const size_t p_taken = src.find("TAKEN src=opencl op=MUL_MAT_ID type=%s path=flat k=%d");
++    const size_t p_gen   = src.find("op=MUL_MAT_ID type=%s k=%d path=generic reason=no-fast-path");
++    CHECK(p_taken != std::string::npos, "T-L: the dispatch has no TAKEN line for the flat group");
++    CHECK(p_gen != std::string::npos && p_taken != std::string::npos && p_taken < p_gen,
++          "T-L: the take's line does not stand before the generic line (taken %zu, generic %zu)", p_taken, p_gen);
++}
++
+ //------------------------------------------------------------------------------
+ // T-K / T-C / T-P: the sources
+ //------------------------------------------------------------------------------
+@@ -206,6 +296,7 @@ static void test_sources(void) {
+ 
+ int main(void) {
+     test_route();
++    test_flat_report();
+     test_sources();
+ 
+     std::printf("%d checks, %d failed\n", g_ok + g_bad, g_bad);

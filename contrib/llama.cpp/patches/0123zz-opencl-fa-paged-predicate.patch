@@ -1,12 +1,8 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: arcint <dev@arcint.invalid>
-Date: Sat, 14 Nov 2026 00:00:00 +0000
-Subject: [PATCH] 0123zz-opencl-fa-paged-predicate
+0123zz: 0123zz-opencl-fa-paged-predicate
 
----
 diff --git a/ggml/src/ggml-opencl/ggml-opencl-fa-paged.h b/ggml/src/ggml-opencl/ggml-opencl-fa-paged.h
 new file mode 100644
-index 0000000..8a64801
+index 000000000..8a648017d
 --- /dev/null
 +++ b/ggml/src/ggml-opencl/ggml-opencl-fa-paged.h
 @@ -0,0 +1,59 @@
@@ -70,7 +66,7 @@ index 0000000..8a64801
 +           s.mask_ok && s.ring_ok && kernels_ok;
 +}
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 2b69429..55209b5 100644
+index c714b9f1f..3f6f24f89 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
 @@ -11,6 +11,7 @@
@@ -81,7 +77,7 @@ index 2b69429..55209b5 100644
  #include <cstdarg>
  #include <cstdio>
  #include "ggml-backend-impl.h"
-@@ -12836,36 +12837,38 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+@@ -16647,36 +16648,38 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                  const ggml_tensor * v = op->src[2];
                  const ggml_tensor * pages = op->src[GGML_FA_SRC_PAGES];
                  const int32_t table_row = ggml_get_op_params_i32(op, GGML_FA_PARAM_PAGES_ROW);
@@ -145,11 +141,11 @@ index 2b69429..55209b5 100644
 +                }
 +                return ok;
              }
- #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
-             if (use_fa_bin_kernels_prefill(backend_ctx, op->src[0], op->src[1], op->src[2])) {
-@@ -23480,6 +23483,36 @@ static void ggml_cl_flash_attn_prefill_bin(ggml_backend_t backend, const ggml_te
+             // K/V row lists and bias are not supported
+             if (op->src[5] != nullptr || ggml_flash_attn_ext_has_bias(op)) {
+@@ -29894,6 +29897,36 @@ static bool ggml_cl_flash_attn_decompose_dispatch(
+     return true;
  }
- #endif // GGML_OPENCL_USE_ADRENO_KERNELS
  
 +// A paged FLASH_ATTN_EXT reads one table row: `pages` may be a device tensor (test-backend-ops
 +// allocates its tensors on the backend) or a host graph input (llama's page table is a host
@@ -184,7 +180,7 @@ index 2b69429..55209b5 100644
  static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst) {
      const ggml_tensor * v = dst->src[2];
      const ggml_tensor * mask = dst->src[3];
-@@ -24110,22 +24143,17 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -30539,22 +30572,17 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
                  cr.allocate(backend_ctx->context, (size_t) n_batch * n_head * fa_nvh * n_g * (d_head_v / fa_nvh / 16 + 2) * 128 * sizeof(float));
              }
              cl_mem carry = n_kv > blk ? cr.buffer : kf.buffer;   // unread unless there are blocks to carry
@@ -212,7 +208,7 @@ index 2b69429..55209b5 100644
              }
              // rows [kv0, kv0 + nb) of a K/V view to [dim][key][head][batch] f16
              auto dequant = [&](const ggml_tensor * t, cl_mem src, cl_ulong off, cl_ulong nb1, cl_ulong nb2, cl_ulong nb3,
-@@ -24153,24 +24181,26 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -30582,24 +30610,26 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
                      const cl_ulong roff = er ? er->offset + rt->view_offs : 0;
                      const cl_ulong rnb1 = rt ? rt->nb[1] : 0, rnb2 = rt ? rt->nb[2] : 0, rnb3 = rt ? rt->nb[3] : 0;
                      CL_CHECK(clSetKernelArg(kq, 10, sizeof(cl_mem),   &conv_table));
@@ -250,7 +246,7 @@ index 2b69429..55209b5 100644
                  }
                  size_t lws[3] = { (size_t) d / 8, 4, 1 };
                  size_t gws[3] = { (size_t) d / 8, (size_t) CEIL_DIV(nb, 4) * 4, (size_t) ne2 * (size_t) t->ne[3] };
-@@ -24850,22 +24880,15 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -31279,22 +31309,15 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
              const ggml_tensor * rv = dst->src[GGML_FA_SRC_RING_V];
              ggml_tensor_extra_cl * extra_rk = rk ? (ggml_tensor_extra_cl *)rk->extra : NULL;
              ggml_tensor_extra_cl * extra_rv = rv ? (ggml_tensor_extra_cl *)rv->extra : NULL;
@@ -280,7 +276,7 @@ index 2b69429..55209b5 100644
              }
              GGML_UNUSED(extra_pages);
              cl_mem   rk_buffer = extra_rk ? extra_rk->data_device : NULL;
-@@ -24876,7 +24899,29 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -31305,7 +31328,29 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
              const cl_ulong rv_nb1 = rv ? rv->nb[1] : 0, rv_nb2 = rv ? rv->nb[2] : 0, rv_nb3 = rv ? rv->nb[3] : 0;
              const int page_size_arg = kv_page_size;
              CL_CHECK(clSetKernelArg(k_split, argi++, sizeof(cl_mem),   &table_buffer));
@@ -311,7 +307,7 @@ index 2b69429..55209b5 100644
              CL_CHECK(clSetKernelArg(k_split, argi++, sizeof(cl_ulong), &offset_rk));
              CL_CHECK(clSetKernelArg(k_split, argi++, sizeof(cl_ulong), &rk_nb1));
 diff --git a/ggml/src/ggml-opencl/kernels/flash_attn_dpas.cl b/ggml/src/ggml-opencl/kernels/flash_attn_dpas.cl
-index 44929d3..43212a6 100644
+index 44929d33f..43212a644 100644
 --- a/ggml/src/ggml-opencl/kernels/flash_attn_dpas.cl
 +++ b/ggml/src/ggml-opencl/kernels/flash_attn_dpas.cl
 @@ -128,12 +128,13 @@ kernel void flash_attn_kv_to_f16(global const char * src, ulong off, ulong nb1,
@@ -330,7 +326,7 @@ index 44929d3..43212a6 100644
          const int e = table[lkey / ps];
          const int row = (e >= 0 ? e : -1 - e) * ps + (lkey % ps);
 diff --git a/ggml/src/ggml-opencl/kernels/flash_attn_gqa_dpas.cl b/ggml/src/ggml-opencl/kernels/flash_attn_gqa_dpas.cl
-index 9f53f8d..d035dd7 100644
+index 9f53f8d98..d035dd799 100644
 --- a/ggml/src/ggml-opencl/kernels/flash_attn_gqa_dpas.cl
 +++ b/ggml/src/ggml-opencl/kernels/flash_attn_gqa_dpas.cl
 @@ -156,10 +156,13 @@ static inline half16 load16(const int t, const global char * row, const int c16)

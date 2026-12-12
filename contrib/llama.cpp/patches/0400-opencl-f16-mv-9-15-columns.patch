@@ -1,0 +1,521 @@
+0400: the few-column F16 / BF16 matvec takes 9-15 columns as two launches of kernel_mul_mv_f16_f32_nc / _ksplit (columns 0-7, then 8 on) instead of the tiled GEMM (DOWNGRADE cols=5-15 path=generic); the rule in ggml-opencl-f16-nc.h with its device-free test (red hooks GGML_CL_F16_NC_RED 1-3), 108 eval + 30 perf test-backend-ops cases (-p f16nc, card only)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl-f16-nc.h b/ggml/src/ggml-opencl/ggml-opencl-f16-nc.h
+new file mode 100644
+index 000000000..e6de2b27d
+--- /dev/null
++++ b/ggml/src/ggml-opencl/ggml-opencl-f16-nc.h
+@@ -0,0 +1,75 @@
++// ggml-opencl-f16-nc.h - 0400: the few-column F16 / BF16 matvec's route and launches, pure (CPU-testable).
++//
++// kernel_mul_mv_f16_f32_nc and kernel_mul_mv_f16_f32_ksplit (kernels/mul_mv_iq_q8_1.cl) hold 8 columns in
++// registers (acc[4][8] and acc[8], ksplit's partial sums in local part[16][8]): a launch takes 1 to 8 columns.
++// Before 0400 a product of 9 to 15 columns had no F16 kernel and took ggml's tiled GEMM
++// (kernel_mul_mm_f16_f32_l4_lm, the `cols=5-15 path=generic reason=no-fast-path` downgrade); BF16 weights are held
++// as f16 on the device, so they took it too. Now such a product runs the same kernel twice: columns 0-7, then
++// columns 8 to the end, each launch's src1 and dst offset by its first column. From 16 columns the XMX tile
++// (kernel_mul_mm_f16w_f16) is the path, as before; this rule never takes 16 or more.
++//
++// Rounding: in either kernel a column has its own accumulator, and the walk over K and the reductions over lanes,
++// sub-groups and (ksplit) the local partials do not depend on the launch's column count. A column of a 9-15 column
++// product is therefore bit-identical to the same column in an 8-column launch; against the tiled GEMM it took
++// before, its sum order changes (the same order the 2-8 column products already have).
++//
++// GGML_CL_F16_NC_RED is a test-only mutation hook, undefined in every product build:
++//   1: the rule before 0400 (at most 8 columns, 9-15 left to the tiled GEMM);
++//   2: one launch for up to 15 columns (the kernels compute 8 of them);
++//   3: the second launch's src1 offset left at column 0.
++#pragma once
++
++#include <cstdint>
++
++enum { GGML_CL_F16_NC_NONE = 0, GGML_CL_F16_NC_NC = 1, GGML_CL_F16_NC_KSPLIT = 2 };
++
++#define GGML_CL_F16_NC_LAUNCH_COLS 8    // the columns one launch of either kernel holds
++#define GGML_CL_F16_NC_MAX_COLS    15   // 16 and more are the XMX tile's
++
++struct ggml_cl_f16_nc_plan_t {
++    int kernel;       // GGML_CL_F16_NC_NONE, _NC or _KSPLIT
++    int n_launch;     // 0 for NONE, else 1 or 2
++    int c0[2];        // each launch's first src1 column
++    int nc[2];        // each launch's column count, 1 to 8
++};
++
++// The column and row terms of the dispatch's rule. has_nc / has_ksplit: the two kernels were built; ne00 = K,
++// ne01 = output rows, ne11 = src1 columns. The type, 2-D, contiguity and stride terms stay at the call site.
++// ksplit: few rows and a long K take a work-group a row (a router, a hyper-connection inject); at one column only
++// up to 64 rows, above that the one-row kernel is the faster one.
++static inline ggml_cl_f16_nc_plan_t ggml_cl_f16_nc_plan(bool has_nc, bool has_ksplit, int64_t ne00, int64_t ne01,
++                                                        int64_t ne11) {
++    ggml_cl_f16_nc_plan_t p = { GGML_CL_F16_NC_NONE, 0, { 0, 0 }, { 0, 0 } };
++    const bool ksplit = has_ksplit && ne00 >= 1024 && (ne01 <= 64 || (ne01 <= 1024 && ne11 >= 2));
++#if defined(GGML_CL_F16_NC_RED) && GGML_CL_F16_NC_RED == 1
++    const int64_t max_cols = GGML_CL_F16_NC_LAUNCH_COLS;   // the red case: the rule before 0400
++#else
++    const int64_t max_cols = GGML_CL_F16_NC_MAX_COLS;
++#endif
++    if (!has_nc || ne11 < (ksplit ? 1 : 2) || ne11 > max_cols || ne00 % 8 != 0) {
++        return p;
++    }
++    p.kernel = ksplit ? GGML_CL_F16_NC_KSPLIT : GGML_CL_F16_NC_NC;
++#if defined(GGML_CL_F16_NC_RED) && GGML_CL_F16_NC_RED == 2
++    p.n_launch = 1;   // the red case: every column in one launch
++    p.nc[0]    = (int) ne11;
++#else
++    for (int64_t c = 0; c < ne11; c += GGML_CL_F16_NC_LAUNCH_COLS) {
++        p.c0[p.n_launch] = (int) c;
++        p.nc[p.n_launch] = (int) (ne11 - c < GGML_CL_F16_NC_LAUNCH_COLS ? ne11 - c : GGML_CL_F16_NC_LAUNCH_COLS);
++        ++p.n_launch;
++    }
++#endif
++    return p;
++}
++
++// Launch i's byte offsets into src1 and dst: its first column times the column strides.
++static inline void ggml_cl_f16_nc_offsets(const ggml_cl_f16_nc_plan_t & p, int i, uint64_t offb, uint64_t nb11,
++                                          uint64_t offd, uint64_t nb1, uint64_t * offb_i, uint64_t * offd_i) {
++#if defined(GGML_CL_F16_NC_RED) && GGML_CL_F16_NC_RED == 3
++    *offb_i = offb;   // the red case: every launch reads src1 from column 0
++#else
++    *offb_i = offb + (uint64_t) p.c0[i] * nb11;
++#endif
++    *offd_i = offd + (uint64_t) p.c0[i] * nb1;
++}
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 6cdcf8ed5..8fe82133d 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -21,6 +21,7 @@
+ #include "ggml-opencl-soa-route.h"   // 0230: the split conversion's write route, pure (CPU-testable)
+ #include "ggml-opencl-conv-add.h"   // 0262: the conv + residual add fusion's match and refusal, pure (CPU-testable)
+ #include "ggml-opencl-fusions.h"   // 0286: the trace's fusion catalogue and each fusion's state in a run, pure (CPU-testable)
++#include "ggml-opencl-f16-nc.h"   // 0400: the few-column F16 / BF16 matvec's route and launches, pure (CPU-testable)
+ #include <cstdarg>
+ #include <cstdio>
+ #include "ggml-backend-impl.h"
+@@ -1685,8 +1686,8 @@ struct ggml_backend_opencl_context {
+     // one build per column count, 1 to 4
+     cl_kernel kernel_mul_mv_kq_q8_1[8][14] = {};   // [columns - 1][type]: the K-quants 1-4, the IQ types and Q3_K 1-4 (0115's arm: up to 8)
+     cl_kernel kernel_mul_mv_id_kq_q8_1[14] = {};   // null for Q3_K and Q2_K: their MUL_MAT_ID stays on the CPU (0116, 0117)
+-    // Intel: F16 (and BF16, stored as F16) weights times 2-8 columns, each
+-    // weight row read once (mul_mv_iq_q8_1.cl, kernel_mul_mv_f16_f32_nc)
++    // Intel: F16 (and BF16, stored as F16) weights times 2-8 columns a launch, each
++    // weight row read once (mul_mv_iq_q8_1.cl, kernel_mul_mv_f16_f32_nc); 9-15 in two (0400)
+     cl_kernel kernel_mul_mv_f16_f32_nc = nullptr;
+     cl_kernel kernel_mul_mv_f16_f32_ksplit = nullptr;   // few rows, long K
+     // an expert cache's verify: the order its pairs' work-groups take (GGML_OPENCL_PAIR_ORDER)
+@@ -47762,19 +47763,23 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+         }
+     }
+ 
+-    // Intel: F16 / BF16 weights times 2-8 columns (a verify window, an MTP
+-    // step): one read of each weight row for all columns. The tiled GEMM
+-    // below computes a 64-column tile for them: 2.8 ms for 4096 x 14336 at
+-    // 2, 4 or 8 columns against 0.29 ms for one (measured-here, B60)
++    // Intel: F16 / BF16 weights times 2-15 columns (a verify window, an MTP
++    // step, a 9-15 token prompt piece): one read of each weight row for all
++    // columns of a launch. The tiled GEMM below computes a 64-column tile for
++    // them: 2.8 ms for 4096 x 14336 at 2, 4 or 8 columns against 0.29 ms for
++    // one (measured-here, B60)
+     // few rows and a long K (a hyper-connection inject, a router: 512 x 2,560)
+     // take a work-group a row; the nc kernel's four rows a sub-group left the
+     // router's 4-column verify at ~58 us (B60, profiled)
+     // (at one column only up to 64 rows: the one-row kernel is the faster one
+     // above that, 17.8 -> 17.1 t/s Flash-Next decode when the router took this)
+-    const bool f16_ksplit = backend_ctx->kernel_mul_mv_f16_f32_ksplit != nullptr && src0->ne[0] >= 1024 &&
+-                            (src0->ne[1] <= 64 || (src0->ne[1] <= 1024 && src1->ne[1] >= 2));
+-    if (backend_ctx->kernel_mul_mv_f16_f32_nc != nullptr && src0t == GGML_TYPE_F16 && src1t == GGML_TYPE_F32 &&
+-        dst->type == GGML_TYPE_F32 && src1->ne[1] >= (f16_ksplit ? 1 : 2) && src1->ne[1] <= 8 && src0->ne[0] % 8 == 0 &&
++    // 0400: a launch holds 8 columns; 9-15 run as two launches, columns 0-7 and
++    // 8 on, each column summed as in an 8-column launch (ggml-opencl-f16-nc.h)
++    const ggml_cl_f16_nc_plan_t f16_nc = ggml_cl_f16_nc_plan(backend_ctx->kernel_mul_mv_f16_f32_nc != nullptr,
++                                                             backend_ctx->kernel_mul_mv_f16_f32_ksplit != nullptr,
++                                                             src0->ne[0], src0->ne[1], src1->ne[1]);
++    if (f16_nc.kernel != GGML_CL_F16_NC_NONE && src0t == GGML_TYPE_F16 && src1t == GGML_TYPE_F32 &&
++        dst->type == GGML_TYPE_F32 &&
+         src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+         ggml_is_contiguous(src0) && src1->nb[0] == sizeof(float) && src1->nb[1] % (8 * sizeof(float)) == 0 &&
+         dst->nb[0] == sizeof(float)) {
+@@ -47783,22 +47788,29 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+         ggml_tensor_extra_cl * ed = (ggml_tensor_extra_cl *) dst->extra;
+         const cl_ulong offa = e0->offset + src0->view_offs, offb = e1->offset + src1->view_offs, offd = ed->offset + dst->view_offs;
+         const cl_ulong nb11 = src1->nb[1], nb1 = dst->nb[1];
+-        const int ne00_ = (int) src0->ne[0], ne01_ = (int) src0->ne[1], nc = (int) src1->ne[1];
++        const int ne00_ = (int) src0->ne[0], ne01_ = (int) src0->ne[1];
++        const bool f16_ksplit = f16_nc.kernel == GGML_CL_F16_NC_KSPLIT;
+         cl_kernel k = f16_ksplit ? backend_ctx->kernel_mul_mv_f16_f32_ksplit : backend_ctx->kernel_mul_mv_f16_f32_nc;
+-        CL_CHECK(clSetKernelArg(k,  0, sizeof(cl_mem),   &e0->data_device));
+-        CL_CHECK(clSetKernelArg(k,  1, sizeof(cl_ulong), &offa));
+-        CL_CHECK(clSetKernelArg(k,  2, sizeof(cl_mem),   &e1->data_device));
+-        CL_CHECK(clSetKernelArg(k,  3, sizeof(cl_ulong), &offb));
+-        CL_CHECK(clSetKernelArg(k,  4, sizeof(cl_ulong), &nb11));
+-        CL_CHECK(clSetKernelArg(k,  5, sizeof(cl_mem),   &ed->data_device));
+-        CL_CHECK(clSetKernelArg(k,  6, sizeof(cl_ulong), &offd));
+-        CL_CHECK(clSetKernelArg(k,  7, sizeof(cl_ulong), &nb1));
+-        CL_CHECK(clSetKernelArg(k,  8, sizeof(int),      &ne00_));
+-        CL_CHECK(clSetKernelArg(k,  9, sizeof(int),      &ne01_));
+-        CL_CHECK(clSetKernelArg(k, 10, sizeof(int),      &nc));
+-        size_t lws[1] = { f16_ksplit ? (size_t) 256 : (size_t) 64 };   // ksplit: a row a work-group; nc: four sub-groups of 16, four rows each
+-        size_t gws[1] = { f16_ksplit ? (size_t) ne01_ * 256 : (size_t) CEIL_DIV(ne01_, 16) * 64 };
+-        backend_ctx->enqueue_ndrange_kernel(k, 1, gws, lws, dst);
++        for (int i = 0; i < f16_nc.n_launch; ++i) {
++            uint64_t offb_i, offd_i;
++            ggml_cl_f16_nc_offsets(f16_nc, i, offb, nb11, offd, nb1, &offb_i, &offd_i);
++            const cl_ulong offb_cl = offb_i, offd_cl = offd_i;
++            const int nc = f16_nc.nc[i];
++            CL_CHECK(clSetKernelArg(k,  0, sizeof(cl_mem),   &e0->data_device));
++            CL_CHECK(clSetKernelArg(k,  1, sizeof(cl_ulong), &offa));
++            CL_CHECK(clSetKernelArg(k,  2, sizeof(cl_mem),   &e1->data_device));
++            CL_CHECK(clSetKernelArg(k,  3, sizeof(cl_ulong), &offb_cl));
++            CL_CHECK(clSetKernelArg(k,  4, sizeof(cl_ulong), &nb11));
++            CL_CHECK(clSetKernelArg(k,  5, sizeof(cl_mem),   &ed->data_device));
++            CL_CHECK(clSetKernelArg(k,  6, sizeof(cl_ulong), &offd_cl));
++            CL_CHECK(clSetKernelArg(k,  7, sizeof(cl_ulong), &nb1));
++            CL_CHECK(clSetKernelArg(k,  8, sizeof(int),      &ne00_));
++            CL_CHECK(clSetKernelArg(k,  9, sizeof(int),      &ne01_));
++            CL_CHECK(clSetKernelArg(k, 10, sizeof(int),      &nc));
++            size_t lws[1] = { f16_ksplit ? (size_t) 256 : (size_t) 64 };   // ksplit: a row a work-group; nc: four sub-groups of 16, four rows each
++            size_t gws[1] = { f16_ksplit ? (size_t) ne01_ * 256 : (size_t) CEIL_DIV(ne01_, 16) * 64 };
++            backend_ctx->enqueue_ndrange_kernel(k, 1, gws, lws, dst);
++        }
+         return;
+     }
+ 
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 4838e4605..b4c69d1fb 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -582,6 +582,14 @@ llama_build_and_test(test-ggml-ftrace.cpp LINK ggml)
+ llama_build_and_test(test-opencl-fusions.cpp LINK ggml)
+ target_include_directories(test-opencl-fusions PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl)
+ 
++# 0400: the few-column F16 / BF16 matvec over 9-15 columns - its rule on the served shapes, the planned launches
++# through the kernels' indexing, and the dispatch's and the kernels' text, device-free
++llama_build_and_test(test-opencl-f16-nc.cpp LINK ggml)
++target_include_directories(test-opencl-f16-nc PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl)
++target_compile_definitions(test-opencl-f16-nc PRIVATE
++    GGML_OPENCL_SRC_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp"
++    GGML_OPENCL_MV_CL_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl")
++
+ # 0293: the dynamic-tap convolution as one op - its rule on the served graph's shapes and strides, its switch through
+ # patch 0274's helper, and the model's, the backend's and the kernel's text, device-free (red until 0294)
+ llama_build_and_test(test-dyn-conv.cpp LINK ggml)
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index d4fd304e2..e4bd8b4b0 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -8552,6 +8552,17 @@ struct test_mul_mat_id_verify : public test_mul_mat_id {
+     void reinit_perf_iter(ggml_context * ctx) override { GGML_UNUSED(ctx); }
+ };
+ 
++// 0400: F16 / BF16 weights times 9 to 15 columns, with 8 and 16 as the edges, on the served products' shapes.
++// CARD ONLY (on the CPU backend they compare the CPU with itself). Before 0400 the 9-15 column rows took ggml's tiled
++// GEMM on OpenCL (`DOWNGRADE op=MUL_MAT type=bf16|f16 ... cols=5-15 path=generic`); from 0400 the few-column kernels
++// (kernel_mul_mv_f16_f32_nc / _ksplit) in two launches, columns 0-7 and 8 on. The tag names the product.
++struct test_mul_mat_f16nc : public test_mul_mat {
++    const char * tag;
++    test_mul_mat_f16nc(const char * tag, ggml_type type_a, int64_t m, int64_t n, int64_t k)
++        : test_mul_mat(type_a, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}), tag(tag) {}
++    std::string vars() override { return test_mul_mat::vars() + ",f16nc=" + tag; }
++};
++
+ // 0265 (T-K id2d): the 2D-block int8 expert GEMM's op cases, on the served unit's four expert projections.
+ // CARD ONLY: the id2d program, the pack kernel and kernel_moe_route_tiles live in the OpenCL backend; on the
+ // CPU backend these cases compare the CPU with itself and are green before and after the arm. The coordinator
+@@ -18264,6 +18275,25 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         }
+     }
+ 
++    // 0400: F16 / BF16 weights times 8 to 16 columns, the 9-15 gap and its edges (test_mul_mat_f16nc): 6 shapes
++    // x 2 types x 9 column counts = 108 cases. CARD ONLY; select them with -p f16nc.
++    {
++        struct f16nc_shape { const char * tag; int64_t m, k; };
++        // Qwen4-35B-A3B's BF16 weights (the GGUF header): the QSA indexer's k_proj and q_proj (11 layers and the
++        // MTP layer), ple_key and ple_value; the Inkling drafter's injection K/V; one square
++        const f16nc_shape f16nc_S[] = {
++            { "idx_k", 128, 2048 }, { "idx_q", 512, 2048 }, { "ple_key", 8192, 2048 }, { "ple_value", 2048, 2048 },
++            { "inject_kv", 1024, 2304 }, { "square", 4096, 4096 },
++        };
++        for (const f16nc_shape & s : f16nc_S) {
++            for (ggml_type t : { GGML_TYPE_BF16, GGML_TYPE_F16 }) {
++                for (int64_t n = 8; n <= 16; ++n) {
++                    test_cases.emplace_back(new test_mul_mat_f16nc(s.tag, t, s.m, n, s.k));
++                }
++            }
++        }
++    }
++
+     // 0168's Q8_0 prompt arm refuses rows that are not a multiple of 16 and more
+     // than 512 experts; these two take its fallback, so that text is run too.
+     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8, 4, true, 520, 512, 256));
+@@ -20412,6 +20442,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 2048, 512, k, {1, 1}, {1, 1}));
+     }
+ 
++    // 0400: the BF16 products of 8, 9, 12, 15 and 16 columns on the served shapes, before / after timing (-p f16nc)
++    {
++        struct f16nc_shape { const char * tag; int64_t m, k; };
++        // Qwen4-35B-A3B's BF16 weights (the GGUF header): the QSA indexer's k_proj and q_proj (11 layers and the
++        // MTP layer), ple_key and ple_value; the Inkling drafter's injection K/V; one square
++        const f16nc_shape f16nc_S[] = {
++            { "idx_k", 128, 2048 }, { "idx_q", 512, 2048 }, { "ple_key", 8192, 2048 }, { "ple_value", 2048, 2048 },
++            { "inject_kv", 1024, 2304 }, { "square", 4096, 4096 },
++        };
++        for (const f16nc_shape & s : f16nc_S) {
++            for (int64_t n : { 8, 9, 12, 15, 16 }) {
++                test_cases.emplace_back(new test_mul_mat_f16nc(s.tag, GGML_TYPE_BF16, s.m, n, s.k));
++            }
++        }
++    }
++
+     // DSV4_HC_PRE: n_tokens 1 is decode, 128 and 512 are prompt batches
+     for (int64_t n_tokens : {1, 128, 512}) {
+         test_cases.emplace_back(new test_dsv4_hc_pre(4096, 4, n_tokens));       // DeepSeek-V4-Flash
+diff --git a/tests/test-opencl-f16-nc.cpp b/tests/test-opencl-f16-nc.cpp
+new file mode 100644
+index 000000000..98df0c58c
+--- /dev/null
++++ b/tests/test-opencl-f16-nc.cpp
+@@ -0,0 +1,242 @@
++// 0400: device-free tests for the few-column F16 / BF16 matvec's route over 9 to 15 columns
++// (ggml-opencl-f16-nc.h). No GPU, no OpenCL runtime: the CPU never runs the OpenCL dispatch, so
++//   T-R  tests the rule the dispatch calls (which kernel, how many launches, which columns each) on the
++//        served products' shapes;
++//   T-E  runs the launches the rule plans through a C++ transcription of the two kernels' indexing
++//        (kernels/mul_mv_iq_q8_1.cl: kernel_mul_mv_f16_f32_nc and kernel_mul_mv_f16_f32_ksplit, their 8-column
++//        registers and ksplit's local part[16][8] included) with the rule's own offsets, on integer data whose
++//        sums are exact in float, against the exact product: every column written, every value right;
++//   T-S  reads the dispatch's and the kernels' text: the rule is called once, the launch loop takes the rule's
++//        offsets, the old 8-column gate is gone, and the kernels still hold 8 columns.
++// That the kernels compute these values on a card is the card rows' (test-backend-ops MUL_MAT ...,f16nc=...);
++// nothing here proves a launch or a bit on a device.
++//
++// Shapes: Qwen4-35B-A3B's BF16 weights (the GGUF header: indexer k_proj 2048 -> 128 and q_proj 2048 -> 512 in the
++// QSA layers and the MTP layer, ple_key 2048 -> 8192, ple_value 2048 -> 2048), the Inkling drafter's injection K/V
++// 2304 -> 1024 (BF16, the first report of the downgrade) and one square 4096 x 4096.
++// Red cases (GGML_CL_F16_NC_RED, compiled into this test only): 1 the rule before 0400 -> the 9-15 rows of T-R and
++// T-E fail; 2 one launch for all columns -> the same; 3 the second launch's src1 offset at column 0 -> the 9-15
++// rows of T-E fail, T-R stays green.
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <cmath>
++#include <string>
++#include <vector>
++#include <fstream>
++#include <sstream>
++#include <cstdint>
++
++#include "ggml-opencl-f16-nc.h"
++
++static int g_bad = 0, g_ok = 0;
++#define CHECK(cond, ...) do { if (cond) { ++g_ok; } else { std::printf("FAIL: "); std::printf(__VA_ARGS__); std::printf("\n"); ++g_bad; } } while (0)
++
++struct shape { const char * name; int64_t k, m; };
++static const shape SHAPES[] = {
++    { "qwen4.indexer.k_proj", 2048,  128 },
++    { "qwen4.indexer.q_proj", 2048,  512 },
++    { "qwen4.ple_key",        2048, 8192 },
++    { "qwen4.ple_value",      2048, 2048 },
++    { "inkling.inject_kv",    2304, 1024 },
++    { "square",               4096, 4096 },
++};
++
++// the dispatch's ksplit term, written out from the rule's comment (an independent statement of it)
++static int want_kernel(int64_t k, int64_t m, int64_t n) {
++    const bool ks = k >= 1024 && (m <= 64 || (m <= 1024 && n >= 2));
++    if (n < (ks ? 1 : 2) || n > 15 || k % 8 != 0) return GGML_CL_F16_NC_NONE;
++    return ks ? GGML_CL_F16_NC_KSPLIT : GGML_CL_F16_NC_NC;
++}
++
++// ---- T-R: the route over 1..17 columns ----
++static void t_route() {
++    for (const shape & s : SHAPES) {
++        for (int64_t n = 1; n <= 17; ++n) {
++            const ggml_cl_f16_nc_plan_t p = ggml_cl_f16_nc_plan(true, true, s.k, s.m, n);
++            const int wk = want_kernel(s.k, s.m, n);
++            int wl = 0, wc0[2] = { 0, 0 }, wnc[2] = { 0, 0 };
++            if (wk != GGML_CL_F16_NC_NONE) {
++                wl = n <= 8 ? 1 : 2;
++                wnc[0] = n <= 8 ? (int) n : 8;
++                if (wl == 2) { wc0[1] = 8; wnc[1] = (int) n - 8; }
++            }
++            const bool same = p.kernel == wk && p.n_launch == wl && p.c0[0] == wc0[0] && p.nc[0] == wnc[0] &&
++                              (wl < 2 || (p.c0[1] == wc0[1] && p.nc[1] == wnc[1]));
++            CHECK(same, "T-R %s n=%lld: got kernel %d launches %d {%d+%d, %d+%d}, want kernel %d launches %d {%d+%d, %d+%d}",
++                  s.name, (long long) n, p.kernel, p.n_launch, p.c0[0], p.nc[0], p.c0[1], p.nc[1],
++                  wk, wl, wc0[0], wnc[0], wc0[1], wnc[1]);
++            for (int i = 0; i < p.n_launch; ++i) {
++                CHECK(p.nc[i] >= 1 && p.nc[i] <= GGML_CL_F16_NC_LAUNCH_COLS, "T-R %s n=%lld: launch %d has %d columns (a launch holds 1-8)",
++                      s.name, (long long) n, i, p.nc[i]);
++            }
++        }
++    }
++    // the kernels not built: nothing taken
++    CHECK(ggml_cl_f16_nc_plan(false, true, 2048, 512, 12).kernel == GGML_CL_F16_NC_NONE, "T-R no nc kernel: taken");
++    // K not a multiple of 8: nothing taken
++    CHECK(ggml_cl_f16_nc_plan(true, true, 2052, 512, 12).kernel == GGML_CL_F16_NC_NONE, "T-R K %% 8 != 0: taken");
++    // without the ksplit kernel the nc kernel takes the few-row shapes from 2 columns
++    CHECK(ggml_cl_f16_nc_plan(true, false, 2048, 128, 12).kernel == GGML_CL_F16_NC_NC, "T-R no ksplit kernel: not nc");
++}
++
++// ---- T-E: the planned launches through the kernels' indexing ----
++// byte-addressed buffers as the kernels see them; weights are f16 on the device, here small integers (exact in
++// half and in float), so a sum is exact and any lost, doubled or misplaced term shows
++struct bufs {
++    std::vector<float> w;     // [m][k]
++    std::vector<float> x;     // src1: [n][k] at a row stride of ld1 floats
++    std::vector<float> d;     // dst:  [n][m] at a row stride of ldd floats
++    int64_t k, m, n, ld1, ldd;
++};
++
++// kernel_mul_mv_f16_f32_nc: 4 rows a sub-group of 16 lanes, lanes over K in 8-value steps, 8 columns in registers
++static void emu_nc(bufs & b, uint64_t offb, uint64_t offd, int ncols) {
++    const int ne00 = (int) b.k, ne01 = (int) b.m;
++    for (int first_row = 0; first_row < ne01; first_row += 4) {
++        float acc_l[16][4][8];
++        std::memset(acc_l, 0, sizeof(acc_l));
++        for (int lane = 0; lane < 16; ++lane) {
++            for (int k = lane * 8; k < ne00; k += 16 * 8) {
++                float x[8][8];
++                for (int c = 0; c < 8; ++c)
++                    for (int j = 0; j < 8; ++j)
++                        x[c][j] = c < ncols ? b.x[offb / 4 + (uint64_t) c * b.ld1 + k + j] : 0.f;
++                for (int r = 0; r < 4; ++r) {
++                    if (first_row + r >= ne01) break;
++                    const float * w = &b.w[(uint64_t)(first_row + r) * ne00 + k];
++                    for (int c = 0; c < 8; ++c) {
++                        float lo = 0.f, hi = 0.f;
++                        for (int j = 0; j < 4; ++j) { lo += w[j] * x[c][j]; hi += w[4 + j] * x[c][4 + j]; }
++                        acc_l[lane][r][c] += lo + hi;
++                    }
++                }
++            }
++        }
++        for (int r = 0; r < 4; ++r)
++            for (int c = 0; c < 8; ++c) {
++                float t = 0.f;
++                for (int lane = 0; lane < 16; ++lane) t += acc_l[lane][r][c];
++                if (c < ncols && first_row + r < ne01) b.d[offd / 4 + (uint64_t) c * b.ldd + first_row + r] = t;
++            }
++    }
++}
++
++// kernel_mul_mv_f16_f32_ksplit: a 256-wide work-group a row, 8 columns in registers, partials in local part[16][8]
++// (read as the kernel reads it: part[i][lid] for lid < ncols, a flat 128-float array; past it is a fault here)
++static bool emu_ksplit(bufs & b, uint64_t offb, uint64_t offd, int ncols) {
++    const int ne00 = (int) b.k, ne01 = (int) b.m;
++    bool in_bounds = true;
++    for (int row = 0; row < ne01; ++row) {
++        float part[16 * 8];
++        float acc_l[256][8];
++        std::memset(acc_l, 0, sizeof(acc_l));
++        for (int lid = 0; lid < 256; ++lid) {
++            const float * w0 = &b.w[(uint64_t) row * ne00];
++            for (int k = lid * 8; k < ne00; k += 256 * 8) {
++                for (int c = 0; c < 8; ++c) {
++                    if (c < ncols) {
++                        float lo = 0.f, hi = 0.f;
++                        const float * x = &b.x[offb / 4 + (uint64_t) c * b.ld1 + k];
++                        for (int j = 0; j < 4; ++j) { lo += w0[k + j] * x[j]; hi += w0[k + 4 + j] * x[4 + j]; }
++                        acc_l[lid][c] += lo + hi;
++                    }
++                }
++            }
++        }
++        for (int sg = 0; sg < 16; ++sg)
++            for (int c = 0; c < 8; ++c) {
++                float t = 0.f;
++                for (int l = 0; l < 16; ++l) t += acc_l[sg * 16 + l][c];
++                part[sg * 8 + c] = t;
++            }
++        for (int lid = 0; lid < ncols; ++lid) {
++            float t = 0.f;
++            for (int i = 0; i < 16; ++i) {
++                const int idx = i * 8 + lid;
++                if (idx >= 16 * 8) { in_bounds = false; t = NAN; break; }
++                t += part[idx];
++            }
++            b.d[offd / 4 + (uint64_t) lid * b.ldd + row] = t;
++        }
++    }
++    return in_bounds;
++}
++
++static void t_emulate() {
++    uint32_t seed = 20261206u;
++    auto rnd = [&](int lo, int hi) { seed = seed * 1664525u + 1013904223u; return lo + (int) ((seed >> 8) % (uint32_t)(hi - lo + 1)); };
++    for (const shape & s : SHAPES) {
++        // the big shapes at the ends of the range, the others at every column count
++        std::vector<int64_t> ns;
++        if (s.m * s.k > 8 * 1024 * 1024) ns = { 9, 15 }; else ns = { 9, 10, 11, 12, 13, 14, 15 };
++        for (int64_t n : ns) {
++            bufs b;
++            b.k = s.k; b.m = s.m; b.n = n; b.ld1 = s.k + 8; b.ldd = s.m + 4;   // padded strides: a column offset must use them
++            b.w.resize((size_t)(s.m * s.k));
++            b.x.resize((size_t)(n * b.ld1 + 64));
++            b.d.assign((size_t)(n * b.ldd + 64), NAN);
++            for (float & v : b.w) v = (float) rnd(-2, 2);
++            for (float & v : b.x) v = (float) rnd(-3, 3);
++            const uint64_t offb = 64 * 4, offd = 32 * 4;   // the views' own offsets, in bytes (inside the padding)
++            const ggml_cl_f16_nc_plan_t p = ggml_cl_f16_nc_plan(true, true, s.k, s.m, n);
++            CHECK(p.kernel != GGML_CL_F16_NC_NONE, "T-E %s n=%lld: no few-column launch (the tiled GEMM's)", s.name, (long long) n);
++            if (p.kernel == GGML_CL_F16_NC_NONE) continue;
++            bool in_bounds = true;
++            for (int i = 0; i < p.n_launch; ++i) {
++                uint64_t ob, od;
++                ggml_cl_f16_nc_offsets(p, i, offb, (uint64_t) b.ld1 * 4, offd, (uint64_t) b.ldd * 4, &ob, &od);
++                if (p.kernel == GGML_CL_F16_NC_KSPLIT) in_bounds &= emu_ksplit(b, ob, od, p.nc[i]);
++                else emu_nc(b, ob, od, p.nc[i]);
++            }
++            CHECK(in_bounds, "T-E %s n=%lld: ksplit read its local partials past part[16][8]", s.name, (long long) n);
++            int64_t wrong = 0, unwritten = 0, first_c = -1;
++            for (int64_t c = 0; c < n; ++c)
++                for (int64_t r = 0; r < s.m; ++r) {
++                    double ref = 0.0;
++                    for (int64_t kk = 0; kk < s.k; ++kk) ref += (double) b.w[(size_t)(r * s.k + kk)] * b.x[(size_t)(offb / 4 + c * b.ld1 + kk)];
++                    const float got = b.d[(size_t)(offd / 4 + c * b.ldd + r)];
++                    if (std::isnan(got)) { ++unwritten; if (first_c < 0) first_c = c; }
++                    else if ((double) got != ref) { ++wrong; if (first_c < 0) first_c = c; }
++                }
++            CHECK(wrong == 0 && unwritten == 0, "T-E %s n=%lld (%s, %d launches): %lld wrong, %lld unwritten, first bad column %lld",
++                  s.name, (long long) n, p.kernel == GGML_CL_F16_NC_KSPLIT ? "ksplit" : "nc", p.n_launch,
++                  (long long) wrong, (long long) unwritten, (long long) first_c);
++        }
++    }
++}
++
++// ---- T-S: the dispatch's and the kernels' text ----
++static std::string slurp(const char * path) {
++    std::ifstream f(path, std::ios::binary);
++    std::stringstream ss; ss << f.rdbuf();
++    return ss.str();
++}
++static int count(const std::string & s, const std::string & what) {
++    int c = 0;
++    for (size_t pos = s.find(what); pos != std::string::npos; pos = s.find(what, pos + what.size())) ++c;
++    return c;
++}
++
++static void t_source() {
++    const std::string src = slurp(GGML_OPENCL_SRC_PATH);
++    const std::string cl  = slurp(GGML_OPENCL_MV_CL_PATH);
++    CHECK(!src.empty() && !cl.empty(), "T-S the sources are readable");
++    CHECK(count(src, "#include \"ggml-opencl-f16-nc.h\"") == 1, "T-S1 the dispatch includes the rule once");
++    CHECK(count(src, "ggml_cl_f16_nc_plan(") == 1, "T-S2 the dispatch calls the rule once (found %d)", count(src, "ggml_cl_f16_nc_plan("));
++    CHECK(count(src, "ggml_cl_f16_nc_offsets(") == 1, "T-S3 the launch loop takes the rule's offsets once (found %d)", count(src, "ggml_cl_f16_nc_offsets("));
++    CHECK(count(src, "src1->ne[1] <= 8 && src0->ne[0] % 8 == 0") == 0, "T-S4 the 8-column gate is gone from the dispatch");
++    CHECK(count(src, "const bool f16_ksplit = backend_ctx->kernel_mul_mv_f16_f32_ksplit != nullptr && src0->ne[0] >= 1024") == 0,
++          "T-S5 the ksplit term lives in the rule only");
++    // the 8-column limit the rule's GGML_CL_F16_NC_LAUNCH_COLS names
++    CHECK(count(cl, "float acc[4][8];") == 1 && count(cl, "local float part[16][8];") == 1 && count(cl, "float acc[8];") >= 1,
++          "T-S6 the nc and ksplit kernels hold 8 columns (acc[4][8], acc[8], part[16][8])");
++}
++
++int main() {
++    t_route();
++    t_emulate();
++    t_source();
++    std::printf("test-opencl-f16-nc: %d ok, %d failed\n", g_ok, g_bad);
++    return g_bad == 0 ? 0 : 1;
++}

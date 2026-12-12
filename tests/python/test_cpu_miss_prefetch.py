@@ -73,7 +73,7 @@ class CpuMissPrefetch(unittest.TestCase):
 
     def test_touch_split_addressing(self):
         # an IQ4_NL bank is the split form: the touch must address its scales and
-        # quants arrays by block index, not the tensor's nb[2] stride (window 42's
+        # quants arrays by block index, not the tensor's nb[2] stride (a card window's
         # fault spike: bptr + b*nb[2] ran past the split's region)
         self.assertIn("L.split_d[k] != nullptr", self.cpp)
         self.assertRegex(self.cpp, r"b \* nblk \* sizeof\(ggml_fp16_t\)")

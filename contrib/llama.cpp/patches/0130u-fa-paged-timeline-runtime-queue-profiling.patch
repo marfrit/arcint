@@ -1,9 +1,10 @@
 0130u: compute-queue profiling at runtime for the paged FA timeline (GGML_OPENCL_FA_PAGED_TIMELINE=1),
-so a timeline build need not define GGML_OPENCL_PROFILING and its per-2048-kernel host drains.
 
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index b93c60b3b..92b4c487e 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -9460,6 +9460,18 @@
+@@ -12536,6 +12536,18 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
  #ifdef GGML_OPENCL_PROFILING
      command_queue_props |= CL_QUEUE_PROFILING_ENABLE;
  #endif

@@ -1,0 +1,142 @@
+0233: the int8 expert GEMM's refusal is named and logged: a forced GGML_OPENCL_KQ_MM_ID_I8 the gate turns away prints one DOWNGRADE line a key instead of disappearing into the fp16 tile (the pure rule in kq_i8_ops.inc, the unit rows in test-opencl-kq-i8).
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 844cee3d9..fe34cd3ba 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -49968,6 +49968,19 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
+     static const char * id2_env = getenv("GGML_OPENCL_KQ_MM_ID2");
+     const bool id2_default = backend_ctx->kq_mm_sg != 8;
+     const bool id2 = gemm && (id2_env == nullptr ? id2_default : atoi(id2_env) != 0) && backend_ctx->kernel_mul_mm_id2_kq_f16[ti] != nullptr;
++    // 0233: a switch the gate turns away says why, once a key (0222's rule: a refusal under the knob is never
++    // silent). A short batch (a decode step, a verify) is the matvec's designed route and an auto switch under its
++    // crossover is the arm's own: neither is a refusal, neither prints nor counts. path= names what runs instead.
++    const int  i8_wanted    = kq_i8_mode(i8_env, 16, 1);
++    const bool i8_short     = n_tok < (cache_src ? std::max(mm_id_min_tok, mm_id_cache_min_tok) : mm_id_min_tok);
++    const bool i8_gemm_able = backend_ctx->kernel_mul_mm_id_kq_f16[ti] != nullptr && n_expert <= 512;
++    const int  i8_why = kq_i8_arm_refusal(i8_wanted, i8_short ? 1 : 0, i8_gemm_able ? 1 : 0, backend_ctx->kq_mm_sg,
++                                          i8_kernels ? 1 : 0, (ti == 10 || ti == 5) ? 1 : 0, i8_fmt_on ? 1 : 0,
++                                          i8_kernel_fmt ? 1 : 0, ti == 10, (long) ne00, (long) ne01);
++    if (!i8 && kq_i8_arm_logged(i8_why)) {
++        ggml_cl_downgrade("op=MUL_MAT_ID type=%s path=%s reason=%s", ggml_type_name(src0->type),
++                          kq_i8_arm_path(gemm ? 1 : 0, ids8 ? 1 : 0, id2 ? 1 : 0), kq_i8_arm_reason(i8_why));
++    }
+     cl_kernel i8_kernel = ti == 10 ? backend_ctx->kernel_mul_mm_id_iq3_s_i8 : backend_ctx->kernel_mul_mm_id_iq4_nl_i8;
+     // 0190: the wide tile (512-column band a work-group) of the same program's
+     // format, when GGML_OPENCL_KQ_MM_ID_I8_WIDE asks for it. Unset is off, so the
+diff --git a/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc b/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc
+index 8a29c34c2..ea6addc00 100644
+--- a/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc
++++ b/ggml/src/ggml-opencl/kernels/kq_i8_ops.inc
+@@ -167,6 +167,56 @@ static inline int kq_i8_mode(const char *env, int sg, int kernels) {
+     return 0;
+ }
+ 
++// 0233: the int8 arm's refusal, named. A switch the gate turns away (GGML_OPENCL_KQ_MM_ID_I8=1/2) logs one
++// DOWNGRADE line a key (0222's rule), instead of disappearing into the fp16 path. Two verdicts are the designed
++// route and print nothing: an auto switch under its crossover (the verdict is ok there), and a short batch (a
++// decode step, a verify: n_tok under the GEMM's minimum), which is the matvec's whatever the switch says.
++enum { KQ_I8_ARM_OK = 0, KQ_I8_ARM_NOT_ASKED, KQ_I8_ARM_NO_GEMM, KQ_I8_ARM_SG8, KQ_I8_ARM_NO_KERNELS,
++       KQ_I8_ARM_FMT_LIST, KQ_I8_ARM_FMT_KERNEL, KQ_I8_ARM_SHAPE_NE00, KQ_I8_ARM_SHAPE_NE01,
++       KQ_I8_ARM_SHORT_BATCH, KQ_I8_ARM_TYPE };
++static inline const char * kq_i8_arm_reason(int r) {
++    return r == KQ_I8_ARM_NOT_ASKED ? "not-asked" : r == KQ_I8_ARM_NO_GEMM ? "no-gemm" : r == KQ_I8_ARM_SG8 ? "sg8" :
++           r == KQ_I8_ARM_NO_KERNELS ? "no-kernels" : r == KQ_I8_ARM_FMT_LIST ? "fmt-list" :
++           r == KQ_I8_ARM_FMT_KERNEL ? "fmt-kernel" : r == KQ_I8_ARM_SHAPE_NE00 ? "shape-ne00" :
++           r == KQ_I8_ARM_SHAPE_NE01 ? "shape-ne01" : r == KQ_I8_ARM_SHORT_BATCH ? "short-batch" :
++           r == KQ_I8_ARM_TYPE ? "type" : "ok";
++}
++// mode_wanted: the switch as asked, kq_i8_mode(env, 16, 1). short_batch: n_tok under the GEMM's minimum.
++// gemm_able: the type has an fp16 tile kernel and there are at most 512 experts. type_i8: the type is one the arm
++// has a format for (IQ3_S, IQ4_NL). The rest is the arm's conjunction, in its order.
++static inline int kq_i8_arm_refusal(int mode_wanted, int short_batch, int gemm_able, int sg, int kernels, int type_i8,
++                                    int fmt_allowed, int fmt_kernel, int is_iq3s, long ne00, long ne01) {
++    if (mode_wanted == 0) return KQ_I8_ARM_NOT_ASKED;
++#ifndef KQ_I8_ARM_RED_SHORT_IS_NO_GEMM
++    if (short_batch) return KQ_I8_ARM_SHORT_BATCH;
++#else
++    if (short_batch) return KQ_I8_ARM_NO_GEMM;
++#endif
++    if (!gemm_able) return KQ_I8_ARM_NO_GEMM;
++    if (sg != 16) return KQ_I8_ARM_SG8;
++    if (!kernels) return KQ_I8_ARM_NO_KERNELS;
++#ifndef KQ_I8_ARM_RED_NO_TYPE
++    if (!type_i8) return KQ_I8_ARM_TYPE;
++#endif
++    if (!fmt_allowed) return KQ_I8_ARM_FMT_LIST;
++    if (!fmt_kernel) return KQ_I8_ARM_FMT_KERNEL;
++    if (ne00 <= 0 || ne01 <= 0) return KQ_I8_ARM_SHAPE_NE00;
++#ifndef KQ_I8_ARM_RED_NO_SHAPE
++    if (is_iq3s ? ne00 % 256 != 0 : ne00 % 32 != 0) return KQ_I8_ARM_SHAPE_NE00;
++    if (ne01 % 16 != 0) return KQ_I8_ARM_SHAPE_NE01;
++#endif
++    return KQ_I8_ARM_OK;
++}
++// whether a verdict prints a DOWNGRADE line and counts: a refusal does; ok, not-asked and the short batch do not
++static inline int kq_i8_arm_logged(int r) {
++    return r != KQ_I8_ARM_OK && r != KQ_I8_ARM_NOT_ASKED && r != KQ_I8_ARM_SHORT_BATCH;
++}
++// the line's path=: what runs in the arm's place (gemm: the batch takes a GEMM; ids8: sub-group 8's int8 arm;
++// id2: the tokens-as-a kernel)
++static inline const char * kq_i8_arm_path(int gemm, int ids8, int id2) {
++    return !gemm ? "matvec" : ids8 ? "i8-sg8" : id2 ? "id2" : "tile";
++}
++
+ // ---- the per-format list ----
+ // GGML_OPENCL_KQ_MM_ID_I8_FMT: a comma or whitespace separated list of iq3_s
+ // and iq4_nl (case-insensitive), the formats the int8 arm may take. Unset,
+diff --git a/tests/test-opencl-kq-i8.cpp b/tests/test-opencl-kq-i8.cpp
+index 02c5ea0ae..839b13a4c 100644
+--- a/tests/test-opencl-kq-i8.cpp
++++ b/tests/test-opencl-kq-i8.cpp
+@@ -201,6 +201,42 @@ static void check_dispatch(void) {
+     CHECK(kq_i8_auto_use(160, 128) == 0, "160 rows (an 8k chunk): fp16");
+ }
+ 
++// ---- 0233: the int8 arm's refusal, named ----
++// the reasons a forced switch the gate turns away prints, in the conjunction's
++// order (the DOWNGRADE line's reason=). No GPU: the rule is the backend's and
++// this test's decision text.
++// A short batch is the matvec's route: no line. path= names what runs instead.
++static void check_arm_refusal() {
++    // (mode, short_batch, gemm_able, sg, kernels, type_i8, fmt_allowed, fmt_kernel, is_iq3s, ne00, ne01)
++    CHECK(kq_i8_arm_refusal(0, 0, 1, 16, 1, 1, 1, 1, 0, 256, 16) == KQ_I8_ARM_NOT_ASKED, "arm: unset -> not-asked");
++    CHECK(kq_i8_arm_refusal(1, 1, 1, 16, 1, 1, 1, 1, 0, 256, 16) == KQ_I8_ARM_SHORT_BATCH, "arm: forced, a decode step -> short-batch");
++    CHECK(kq_i8_arm_refusal(2, 1, 1, 16, 1, 1, 1, 1, 0, 256, 16) == KQ_I8_ARM_SHORT_BATCH, "arm: auto, a verify -> short-batch");
++    CHECK(kq_i8_arm_refusal(1, 1, 0, 8, 0, 0, 0, 0, 0, 256, 16) == KQ_I8_ARM_SHORT_BATCH, "arm: a short batch comes before every refusal");
++    CHECK(kq_i8_arm_logged(kq_i8_arm_refusal(1, 1, 1, 16, 1, 1, 1, 1, 0, 256, 16)) == 0, "arm: the short batch prints no line");
++    CHECK(kq_i8_arm_refusal(1, 0, 0, 16, 1, 1, 1, 1, 0, 256, 16) == KQ_I8_ARM_NO_GEMM, "arm: no tile kernel or more than 512 experts -> no-gemm");
++    CHECK(kq_i8_arm_logged(kq_i8_arm_refusal(1, 0, 0, 16, 1, 1, 1, 1, 0, 256, 16)) == 1, "arm: a real no-gemm refusal is logged");
++    CHECK(kq_i8_arm_refusal(1, 0, 1, 8, 0, 1, 1, 1, 0, 256, 16) == KQ_I8_ARM_SG8, "arm: SG 8 -> sg8");
++    CHECK(kq_i8_arm_refusal(1, 0, 1, 16, 0, 1, 1, 1, 0, 256, 16) == KQ_I8_ARM_NO_KERNELS, "arm: kernels missing -> no-kernels");
++    CHECK(kq_i8_arm_refusal(1, 0, 1, 16, 1, 0, 0, 0, 0, 256, 16) == KQ_I8_ARM_TYPE, "arm: Q4_K (no int8 format) -> type, not fmt-list");
++    CHECK(std::strcmp(kq_i8_arm_reason(kq_i8_arm_refusal(1, 0, 1, 16, 1, 0, 0, 0, 0, 256, 16)), "type") == 0, "arm: Q4_K's reason text is type");
++    CHECK(kq_i8_arm_refusal(1, 0, 1, 16, 1, 1, 0, 1, 0, 256, 16) == KQ_I8_ARM_FMT_LIST, "arm: format left out -> fmt-list");
++    CHECK(kq_i8_arm_refusal(1, 0, 1, 16, 1, 1, 1, 0, 0, 256, 16) == KQ_I8_ARM_FMT_KERNEL, "arm: format kernel missing -> fmt-kernel");
++    CHECK(kq_i8_arm_refusal(1, 0, 1, 16, 1, 1, 1, 1, 1, 520, 16) == KQ_I8_ARM_SHAPE_NE00, "arm: IQ3_S K not a 256 multiple -> shape-ne00");
++    CHECK(kq_i8_arm_refusal(1, 0, 1, 16, 1, 1, 1, 1, 0, 520, 16) == KQ_I8_ARM_SHAPE_NE00, "arm: IQ4_NL K not a 32 multiple -> shape-ne00");
++    CHECK(kq_i8_arm_refusal(1, 0, 1, 16, 1, 1, 1, 1, 0, 256, 520) == KQ_I8_ARM_SHAPE_NE01, "arm: 520 rows -> shape-ne01");
++    CHECK(kq_i8_arm_refusal(1, 0, 1, 16, 1, 1, 1, 1, 0, 256, 16) == KQ_I8_ARM_OK, "arm: the served shape -> ok");
++    CHECK(kq_i8_arm_logged(KQ_I8_ARM_OK) == 0 && kq_i8_arm_logged(KQ_I8_ARM_NOT_ASKED) == 0, "arm: ok and not-asked print no line");
++    CHECK(kq_i8_arm_logged(KQ_I8_ARM_TYPE) == 1 && kq_i8_arm_logged(KQ_I8_ARM_SHAPE_NE01) == 1, "arm: type and shape refusals are logged");
++    CHECK(std::strcmp(kq_i8_arm_path(0, 0, 0), "matvec") == 0, "arm: path, no GEMM -> matvec");
++    CHECK(std::strcmp(kq_i8_arm_path(0, 1, 1), "matvec") == 0, "arm: path, no GEMM wins over ids8 / id2 -> matvec");
++    CHECK(std::strcmp(kq_i8_arm_path(1, 1, 0), "i8-sg8") == 0, "arm: path, sub-group 8's int8 arm -> i8-sg8");
++    CHECK(std::strcmp(kq_i8_arm_path(1, 0, 1), "id2") == 0, "arm: path, the tokens-as-a kernel -> id2");
++    CHECK(std::strcmp(kq_i8_arm_path(1, 0, 0), "tile") == 0, "arm: path, the fp16 tile -> tile");
++    CHECK(std::strcmp(kq_i8_arm_reason(KQ_I8_ARM_SHORT_BATCH), "short-batch") == 0, "arm: reason text short-batch");
++    CHECK(std::strcmp(kq_i8_arm_reason(KQ_I8_ARM_SHAPE_NE01), "shape-ne01") == 0, "arm: reason text shape-ne01");
++    CHECK(std::strcmp(kq_i8_arm_reason(KQ_I8_ARM_OK), "ok") == 0, "arm: reason text ok");
++}
++
+ // ---- the per-format list ----
+ // GGML_OPENCL_KQ_MM_ID_I8_FMT: a comma list of iq3_s and iq4_nl; unset is
+ // both. A format not named takes the fp16 tile, so iq3_s-only makes IQ4_NL
+@@ -741,6 +777,7 @@ int main() {
+     check_indices();
+     check_quant();
+     check_dispatch();
++    check_arm_refusal();
+     check_formats();
+     check_program();
+     check_wide();

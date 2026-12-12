@@ -6,6 +6,15 @@
 
 #include <vector>
 
+#ifdef ARCINT_LLAMA
+#include "exec/llama_spec.h"
+
+#include <fstream>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#endif
+
 using namespace lgc;
 
 namespace {
@@ -29,6 +38,19 @@ SamplerParams greedy() {
     return p;
 }
 
+#ifdef ARCINT_LLAMA
+// the guard's verdict on a combined verify's parts: "" when it takes them, its
+// exception's text when it refuses them
+std::string refusal_of(const std::vector<SpecPart>& parts) {
+    try {
+        spec_require_all_logits(parts.data(), parts.size());
+    } catch (const std::logic_error& e) {
+        return e.what();
+    }
+    return "";
+}
+#endif
+
 struct Run {
     VerifyWalk       w;
     std::vector<int> out;
@@ -40,7 +62,7 @@ Run walk(std::vector<float> rows, const std::vector<int>& draft, int budget, int
     Run     r;
     r.w = walk_verify(rows.data(), rows.size() / kVocab, kVocab, draft, sampler, budget,
                       [&](int t) { return t == stop_tok; },
-                      [&](int t) {
+                      [&](int t, std::string&) {
                           r.out.push_back(t);
                           return static_cast<int>(r.out.size()) - 1 == cancel_at ? Control::Cancel : Control::Continue;
                       });
@@ -48,6 +70,52 @@ Run walk(std::vector<float> rows, const std::vector<int>& draft, int budget, int
 }
 
 }  // namespace
+
+#ifdef ARCINT_LLAMA
+// The combined verify (step_combined) reads part k's rows at the earlier parts'
+// n summed: a part that asks for no logits rows shifts every later part's. The
+// guard refuses such a part, naming the first one, before the target decode.
+TEST(combined_verify_refuses_a_part_without_logits) {
+    const int toks[6] = { 1, 2, 3, 4, 5, 6 };
+    CHECK_EQ(refusal_of({ SpecPart{ 0, toks, 2, 10, true }, SpecPart{ 1, toks + 2, 3, 20, false } }),
+             std::string("step_combined: part 1 (lane 1) asks for no logits; the rows of every later part would be "
+                         "read from the wrong lane"));
+    CHECK_EQ(refusal_of({ SpecPart{ 2, toks, 1, 7, false }, SpecPart{ 0, toks + 1, 4, 30, true } }),
+             std::string("step_combined: part 0 (lane 2) asks for no logits; the rows of every later part would be "
+                         "read from the wrong lane"));
+    CHECK_EQ(refusal_of({ SpecPart{ 3, toks, 6, 0, false } }),
+             std::string("step_combined: part 0 (lane 3) asks for no logits; the rows of every later part would be "
+                         "read from the wrong lane"));
+}
+
+// the control: parts that all ask for their rows (the backend's verifies) and an empty step pass
+TEST(combined_verify_takes_parts_that_all_ask_for_logits) {
+    const int toks[6] = { 1, 2, 3, 4, 5, 6 };
+    CHECK_EQ(refusal_of({}), std::string(""));
+    CHECK_EQ(refusal_of({ SpecPart{ 0, toks, 6, 0, true } }), std::string(""));
+    CHECK_EQ(refusal_of({ SpecPart{ 0, toks, 1, 5, true }, SpecPart{ 1, toks + 1, 5, 9, true } }), std::string(""));
+}
+
+// the combiner calls the guard after it built the parts and before its target
+// decode (source scan; step_combined needs a card)
+TEST(combined_verify_checks_its_parts_before_the_decode) {
+    std::ifstream in(std::string(ARCINT_SOURCE_DIR) + "/src/exec/backend_llama.cpp");
+    CHECK(in.good());
+    std::stringstream ss;
+    ss << in.rdbuf();
+    const std::string src   = ss.str();
+    const size_t      fn    = src.find("int step_combined(StepReq& r) {");
+    const size_t      built = src.find("parts.push_back(SpecPart{ q->seq, q->batch->data(), q->batch->size(), q->pos, true });", fn);
+    const size_t      guard = src.find("spec_require_all_logits(parts.data(), parts.size());", fn);
+    const size_t      dec   = src.find("rc = spec_->decode_multi(parts.data(), parts.size());", fn);
+    CHECK(fn != std::string::npos);
+    CHECK(built != std::string::npos);
+    CHECK(guard != std::string::npos);
+    CHECK(dec != std::string::npos);
+    CHECK(built < guard);
+    CHECK(guard < dec);
+}
+#endif
 
 TEST(verify_walk_full_acceptance_emits_every_row) {
     const Run r = walk(rows_with_argmax({5, 6, 7}), {5, 6}, 100);

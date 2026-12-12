@@ -1,21 +1,10 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Markus Fritsche <mfritsche@reauktion.de>
-Date: Sun, 8 Nov 2026 12:00:00 +0000
-Subject: [PATCH] 0115-opencl-few-column-int8-q4_0-q8_0-iq4
-
----
- ggml/src/ggml-opencl/CMakeLists.txt            |   1 +
- ggml/src/ggml-opencl/ggml-opencl.cpp           | 422 ++++++++++++++++++++++++-
- ggml/src/ggml-opencl/kernels/mul_mm_few_i8.cl  | 364 +++++++++++++++++++++
- ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl |  53 ++++
- tests/test-backend-ops.cpp                     |  42 +++
- 5 files changed, 873 insertions(+), 9 deletions(-)
+0115: 0115-opencl-few-column-int8-q4_0-q8_0-iq4
 
 diff --git a/ggml/src/ggml-opencl/CMakeLists.txt b/ggml/src/ggml-opencl/CMakeLists.txt
-index 685210db6..4f1ecc351 100644
+index ad9ce576a..3d53d1818 100644
 --- a/ggml/src/ggml-opencl/CMakeLists.txt
 +++ b/ggml/src/ggml-opencl/CMakeLists.txt
-@@ -143,6 +143,7 @@ set(GGML_OPENCL_KERNELS
+@@ -296,6 +296,7 @@ set(GGML_OPENCL_KERNELS
      mul_mm_kq_f16
      mul_mm_kq_i8
      mul_mm_kq_few
@@ -24,10 +13,18 @@ index 685210db6..4f1ecc351 100644
      mul_mm_q40_i8_sg8
      mul_mm_id_i8_sg8
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 962bb088d..5d25e78e6 100644
+index 3e36d3393..50bfbce1b 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -889,7 +889,7 @@ struct ggml_backend_opencl_context {
+@@ -736,6 +736,7 @@ static std::mutex g_cl_downgrade_mu;
+ static std::map<std::string, uint64_t> g_cl_downgrades;
+ 
+ static void ggml_cl_downgrade(const char * fmt, ...) GGML_ATTRIBUTE_FORMAT(1, 2);
++static void ggml_cl_downgrade_few_gemm(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * src0, int ncols);
+ static void ggml_cl_downgrade(const char * fmt, ...) {
+     char buf[256];
+     va_list args;
+@@ -913,7 +914,7 @@ struct ggml_backend_opencl_context {
      // codes, scales per 256, sums per 32, each pair's output offset
      ggml_cl_buffer prealloc_kq_ids8_q, prealloc_kq_ids8_d, prealloc_kq_ids8_s, prealloc_kq_ids8_o;
      // what the activation buffers hold, and the graph count that dates it
@@ -36,7 +33,7 @@ index 962bb088d..5d25e78e6 100644
      // kq_ids8 also holds to one route and the output's strides (the offsets it packed)
      uint64_t       kq_ids8_route = 0;
      cl_ulong       kq_ids8_nb1 = 0, kq_ids8_nb2 = 0;
-@@ -903,6 +903,9 @@ struct ggml_backend_opencl_context {
+@@ -927,6 +928,9 @@ struct ggml_backend_opencl_context {
      ggml_cl_buffer prealloc_kq_fa;     // the few-column product's tiled f16 activation (mul_mm_kq_few.cl)
      ggml_cl_buffer prealloc_kq_fs;     // its sums per 16 values
      ggml_cl_buffer prealloc_kq_fc;     // and scales per 32
@@ -46,7 +43,7 @@ index 962bb088d..5d25e78e6 100644
      ggml_cl_buffer prealloc_kq_pairs;  // MUL_MAT_ID GEMM: (token, slot) pairs sorted by expert
      ggml_cl_buffer prealloc_kq_tiles;  // its tiles (expert, first pair, count)
      ggml_cl_buffer prealloc_kq_ntiles; // and their number
-@@ -1165,7 +1168,7 @@ struct ggml_backend_opencl_context {
+@@ -1346,7 +1350,7 @@ struct ggml_backend_opencl_context {
      // IQ3_XXS, IQ4_XS, IQ4_NL, and the low-bit types IQ2_XXS, IQ2_S, IQ1_M,
      // Q2_0, IQ3_S, IQ2_XS (mul_mv_iq_q8_1.cl); [columns - 1][type], one build
      // per column count, 1 to 4
@@ -55,7 +52,7 @@ index 962bb088d..5d25e78e6 100644
      cl_kernel kernel_mul_mv_id_kq_q8_1[12] = {};
      // Intel: F16 (and BF16, stored as F16) weights times 2-8 columns, each
      // weight row read once (mul_mv_iq_q8_1.cl, kernel_mul_mv_f16_f32_nc)
-@@ -1215,7 +1218,11 @@ struct ggml_backend_opencl_context {
+@@ -1394,7 +1398,11 @@ struct ggml_backend_opencl_context {
      int       kq2d_tm_t[3] = { 64, 64, 64 }, kq2d_wg_t[3] = { 16, 16, 16 };   // per type (GGML_OPENCL_KQ_2D_T<i>)
      cl_kernel kernel_mul_mm_kq_f16[12]    = {};
      // ARC-LAB 0096: dense Q4_0 on the integer-dot matvec and the XMX GEMM
@@ -68,7 +65,7 @@ index 962bb088d..5d25e78e6 100644
      cl_kernel kernel_mul_mm_q40_f16       = nullptr;
      cl_kernel kernel_mul_mm_kq2d_q40      = nullptr;   // Xe2: Q4_0 on 2D block loads, fp16
      cl_kernel kernel_mul_mm_kq2d_q40_i8   = nullptr;   // and on int8 DPAS
-@@ -1293,6 +1300,20 @@ struct ggml_backend_opencl_context {
+@@ -1472,6 +1480,20 @@ struct ggml_backend_opencl_context {
      cl_kernel kernel_mul_mm_few_kq[2][3] = {};
      cl_kernel kernel_mul_mm_few_prep[2]  = {};
      int       kq_few_sg = 16, kq_few_nk = 4, kq_few_min = 2;
@@ -89,7 +86,7 @@ index 962bb088d..5d25e78e6 100644
      cl_kernel kernel_mul_mv_q5_K_f32;
      cl_kernel kernel_mul_mv_q5_K_f32_flat;
      cl_kernel kernel_mul_mv_q6_K_f32;
-@@ -2589,9 +2610,16 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -4298,9 +4320,16 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
                  // GGML_OPENCL_IQ_OPTS: defines added to these builds (measurement)
                  const char * iq_opts_env = getenv("GGML_OPENCL_IQ_OPTS");
                  const std::string iq_extra_opts = iq_opts_env != nullptr ? std::string(" ") + iq_opts_env : std::string();
@@ -107,7 +104,7 @@ index 962bb088d..5d25e78e6 100644
                          iq_extra_opts;   // the IQ4 codebook in local memory on every card (0035; -DIQ4_KV_SELECT: the A770's selects before)
                      cl_program prog = build_program_from_source_optional(backend_ctx, iq_src.c_str(), opts);
                      if (prog == nullptr) {
-@@ -2599,6 +2627,9 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -4308,6 +4337,9 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
                          continue;
                      }
                      CL_CHECK((backend_ctx->kernel_mul_mv_q40_q8_1[nc - 1] = clCreateKernel(prog, "kernel_mul_mv_q4_0_q8_1", &err), err));
@@ -117,7 +114,7 @@ index 962bb088d..5d25e78e6 100644
                      for (int i = 0; i < 9; ++i) {
                          CL_CHECK((backend_ctx->kernel_mul_mv_kq_q8_1[nc - 1][3 + i] = clCreateKernel(prog, iq_n[i], &err), err));
                          if (nc == 1) {
-@@ -2678,6 +2709,89 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -4385,6 +4417,89 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
                  }
              }
  
@@ -207,7 +204,7 @@ index 962bb088d..5d25e78e6 100644
              // Alchemist: Q4_0 on int8 DPAS with packed activations (mul_mm_q40_i8_sg8.cl).
              // Its own program: a failure leaves 0096's tile. GGML_OPENCL_Q40_SG8_SHAPE =
              // "TMM,WG" overrides the shape.
-@@ -11389,6 +11503,8 @@ static void ggml_cl_ngpt_fused(ggml_backend_t backend, ggml_tensor * const * n)
+@@ -14829,6 +14944,8 @@ static void ggml_cl_ngpt_fused(ggml_backend_t backend, ggml_tensor * const * n)
      backend_ctx->enqueue_ndrange_kernel(k, 1, gws, lws, y);
  }
  
@@ -216,7 +213,7 @@ index 962bb088d..5d25e78e6 100644
  static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
      ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
      backend_ctx->graph_gen++;
-@@ -11400,6 +11516,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+@@ -14840,6 +14957,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
                        backend_ctx->device_name.c_str(), (long long) backend_ctx->f16_copy_n, backend_ctx->f16_copy_bytes / (1024.0 * 1024.0));
      }
      ggml_cl_gdn_gate_prepass(backend_ctx, cgraph);
@@ -224,7 +221,7 @@ index 962bb088d..5d25e78e6 100644
      backend_ctx->ngpt_fused = backend_ctx->ngpt_refused = backend_ctx->ngpt_inplace = 0;
  
      for (int i = 0; i < cgraph->n_nodes; i++) {
-@@ -29402,7 +29519,7 @@ static bool ggml_cl_kq_cached(const ggml_cl_kq_act & c, const ggml_backend_openc
+@@ -38751,7 +38869,7 @@ static bool ggml_cl_kq_cached(const ggml_cl_kq_act & c, const ggml_backend_openc
  // product (the slots are keyed by the tensor, its buffer, offset and size in this graph)
  static void ggml_cl_kq_forget(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * tmp) {
      for (ggml_cl_kq_act * a : { &backend_ctx->kq_q8, &backend_ctx->kq_f16, &backend_ctx->kq_few, &backend_ctx->kq_i8,
@@ -233,7 +230,7 @@ index 962bb088d..5d25e78e6 100644
          if (a->src1 == tmp) {
              *a = {};
          }
-@@ -29721,7 +29838,7 @@ static bool ggml_cl_mul_mv_kq_q8_1(ggml_backend_opencl_context * backend_ctx, co
+@@ -39070,13 +39188,14 @@ static bool ggml_cl_mul_mv_kq_q8_1(ggml_backend_opencl_context * backend_ctx, co
      static const bool   mv_on  = mv_env == nullptr || atoi(mv_env) != 0;
      const int ti = ggml_cl_kq_type_index(src0->type);
      const int ncols = (int)(src1->ne[1] * src1->ne[2] * src1->ne[3]);
@@ -242,7 +239,14 @@ index 962bb088d..5d25e78e6 100644
          return false;
      }
      cl_kernel kernel = backend_ctx->kernel_mul_mv_kq_q8_1[ncols - 1][ti];
-@@ -29786,7 +29903,8 @@ static bool ggml_cl_mul_mm_kq_few(ggml_backend_opencl_context * backend_ctx, con
+     if (kernel == nullptr) {
+         return false;
+     }
++    ggml_cl_downgrade_few_gemm(backend_ctx, src0, ncols);   // 0115
+     const int ne00 = (int)src0->ne[0];
+     const int ne01 = (int)src0->ne[1];
+     ggml_tensor_extra_cl * extrad = (ggml_tensor_extra_cl *)dst->extra;
+@@ -39135,7 +39254,8 @@ static bool ggml_cl_mul_mm_kq_few(ggml_backend_opencl_context * backend_ctx, con
          backend_ctx->prealloc_kq_fa.allocate(backend_ctx->context, (size_t)tok * ne00 * sizeof(cl_half));
          backend_ctx->prealloc_kq_fs.allocate(backend_ctx->context, (size_t)(ne00 / 16) * tok * sizeof(float));
          backend_ctx->prealloc_kq_fc.allocate(backend_ctx->context, (size_t)(ne00 / 32) * tok * sizeof(float));
@@ -252,7 +256,7 @@ index 962bb088d..5d25e78e6 100644
          CL_CHECK(clSetKernelArg(kp, 0, sizeof(cl_mem),   &extra1->data_device));
          CL_CHECK(clSetKernelArg(kp, 1, sizeof(cl_ulong), &offset1));
          CL_CHECK(clSetKernelArg(kp, 2, sizeof(cl_ulong), &nbx));
-@@ -29819,6 +29937,269 @@ static bool ggml_cl_mul_mm_kq_few(ggml_backend_opencl_context * backend_ctx, con
+@@ -39168,6 +39288,269 @@ static bool ggml_cl_mul_mm_kq_few(ggml_backend_opencl_context * backend_ctx, con
      return true;
  }
  
@@ -522,7 +526,7 @@ index 962bb088d..5d25e78e6 100644
  // ARC-LAB 0099/0102: Alchemist: the activations as int8 once a graph, packed for block reads
  static void ggml_cl_quant_i8_sg8(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * src1, ggml_tensor_extra_cl * extra1,
                                   cl_ulong offset1, int k, int ncols, int tp, const ggml_tensor * dst) {
-@@ -29943,6 +30324,7 @@ static bool ggml_cl_mul_mm_kq_f16(ggml_backend_opencl_context * backend_ctx, con
+@@ -39292,6 +39675,7 @@ static bool ggml_cl_mul_mm_kq_f16(ggml_backend_opencl_context * backend_ctx, con
          const int ne00 = (int)src0->ne[0], ne01 = (int)src0->ne[1], nbk = ne00 / 256;
          const int narrow = ti == 0 ? 128 : ti == 1 ? 32 : 16;   // the narrowest plane's bytes a block
          if (nbk * narrow >= 64 && ne00 * 2 >= 64 && ncols < (1 << 24) && ne01 < (1 << 24) && ne00 < (1 << 23)) {
@@ -530,15 +534,7 @@ index 962bb088d..5d25e78e6 100644
              cl_kernel k2 = backend_ctx->kernel_mul_mm_kq2d[ti];
              ggml_tensor_extra_cl * extrad = (ggml_tensor_extra_cl *)dst->extra;
              const cl_ulong offsetd = extrad->offset + dst->view_offs;
-@@ -30012,6 +30394,7 @@ static bool ggml_cl_mul_mm_kq_f16(ggml_backend_opencl_context * backend_ctx, con
-     if (kernel == nullptr) {
-         return false;
-     }
-+    ggml_cl_downgrade_few_gemm(backend_ctx, src0, ncols);   // 0115
-     const int ne00 = (int)src0->ne[0];
-     const int ne01 = (int)src0->ne[1];
-     ggml_tensor_extra_cl * extrad = (ggml_tensor_extra_cl *)dst->extra;
-@@ -30068,7 +30451,7 @@ static bool ggml_cl_mul_mat_q4_0_xmx(ggml_backend_opencl_context * backend_ctx,
+@@ -39417,7 +39801,7 @@ static bool ggml_cl_mul_mat_q4_0_xmx(ggml_backend_opencl_context * backend_ctx,
      const cl_ulong offsetd = extrad->offset + dst->view_offs;
      const cl_ulong nb1     = dst->nb[1];
      const cl_ulong off0    = 0;
@@ -547,7 +543,7 @@ index 962bb088d..5d25e78e6 100644
          cl_kernel k = backend_ctx->kernel_mul_mv_q40_q8_1[ncols - 1];
          if (k == nullptr) {
              return false;
-@@ -30391,13 +30774,22 @@ static void ggml_cl_downgrade_gemm(const ggml_backend_opencl_context * backend_c
+@@ -39740,13 +40124,22 @@ static void ggml_cl_downgrade_gemm(const ggml_backend_opencl_context * backend_c
  }
  
  // ... and on the per-column matvec with enough columns for a GEMM: below 32 the generic switch
@@ -571,7 +567,7 @@ index 962bb088d..5d25e78e6 100644
      }
  }
  
-@@ -30484,7 +30876,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+@@ -39838,7 +40231,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
              ggml_tensor s1 = *src1, d = *dst;
              s1.ne[1] = fc; s1.ne[2] = s1.ne[3] = 1; s1.nb[2] = s1.nb[3] = fc * s1.nb[1];
              d.ne[1]  = fc; d.ne[2]  = d.ne[3]  = 1; d.nb[2]  = d.nb[3]  = fc * d.nb[1];
@@ -581,7 +577,7 @@ index 962bb088d..5d25e78e6 100644
              ggml_cl_kq_forget(backend_ctx, &s1);
              return;
          }
-@@ -30494,6 +30888,14 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+@@ -39848,6 +40243,14 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
          return;
      }
  
@@ -596,7 +592,7 @@ index 962bb088d..5d25e78e6 100644
      // Intel: F16 / BF16 weights times 16 or more columns (a prompt) on the XMX
      // tiles of the K-quant GEMM; GGML_OPENCL_F16_XMX=0 keeps the tiled GEMM
      {
-@@ -31799,6 +32201,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+@@ -41785,6 +42188,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                  GGML_ASSERT(ne01 == ne0);
  
                  if (backend_ctx->gpu_family == INTEL) {
@@ -604,7 +600,7 @@ index 962bb088d..5d25e78e6 100644
                      nth0 = 16;
                      nth1 = 1;
  
-@@ -32157,6 +32560,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+@@ -42208,6 +42612,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
  
  #ifdef GGML_OPENCL_SOA_Q
              if (backend_ctx->gpu_family == INTEL) {
@@ -1047,10 +1043,10 @@ index f8509979b..b51ec80cb 100644
  MV_KERNEL(kernel_mul_mv_iq2_s_q8_1, 7)
  MV_KERNEL(kernel_mul_mv_iq1_m_q8_1, 8)
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 5b0489119..3d3f46625 100644
+index a136d4d56..5c56d6b49 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -11565,6 +11565,35 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -14784,6 +14784,35 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 256, 4, 1024, { 1, 1 }, { 2, 1 }));
      }
  
@@ -1083,10 +1079,10 @@ index 5b0489119..3d3f46625 100644
 +        }
 +    }
 +
-     // Multi-column MMVQ coverage for the Q4_K weight-reuse path and a Q5_K control.
-     for (ggml_type type_a : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K }) {
+     // Multi-column MMVQ coverage for the Q4_K and IQ4 weight-reuse paths and a Q5_K control.
+     for (ggml_type type_a : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS }) {
          for (int n = 1; n <= 8; ++n) {
-@@ -13458,6 +13487,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+@@ -17543,6 +17572,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
          }
      }
  

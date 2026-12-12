@@ -24,6 +24,9 @@
 //      rule (init's resolution and llama_model_default_params' default) is
 //      tests/test_loan_book.cpp's an_explicit_zero_flag_stays_off and
 //      the_default_params_ask_for_the_environment
+//   R7 a begin that threw read as a failed refill: `begin_threw()` answering
+//      false, or `failure_text()` naming the refill for it
+//      -> a_throwing_begin_is_named_begin_not_refill
 
 #include "exec/slot_loan.h"
 
@@ -31,6 +34,11 @@
 
 #include <sys/wait.h>
 #include <unistd.h>
+
+#include <fstream>
+#include <sstream>
+#include <stdexcept>
+#include <string>
 
 using lgc::slot_loan::Rule;
 using lgc::slot_loan::Scope;
@@ -254,4 +262,88 @@ TEST(a_zero_flag_stays_off) {
     CHECK_EQ(lgc::slot_loan::lend_param(0), static_cast<size_t>(0));
     CHECK(lgc::slot_loan::lend_param(0) != static_cast<size_t>(-1));   // R6's red case
     CHECK_EQ(lgc::slot_loan::lend_param(4608), static_cast<size_t>(4608) << 20);
+}
+
+namespace {
+
+const char* const kBeginThrew =
+    "the slot loan's begin threw before it reported; the loan's state is unknown, so the request is refused "
+    "(a lent slot must never be read as an expert)";
+const char* const kRefillFailed =
+    "the slot loan's refill did not get the slots back exactly; the decode would read wrong rows";
+
+std::string text_of(const char* s) { return s != nullptr ? std::string(s) : std::string("(null)"); }
+
+}  // namespace
+
+// A begin hook that throws is not a refill that failed: the scope says which
+// (begin_threw), and its failure text names begin. The request is still
+// refused: the scope is not ok, before and after end().
+TEST(a_throwing_begin_is_named_begin_not_refill) {
+    Scope s(enabled_rule(), 8192,
+            [](uint32_t) -> bool { throw std::runtime_error("the loan's reserve failed"); },
+            []() { return true; });
+    CHECK(!s.begin(9000));
+    CHECK(s.begin_threw());   // R7's red case
+    CHECK(!s.ok());
+    CHECK_EQ(text_of(lgc::slot_loan::failure_text(s)), std::string(kBeginThrew));
+    CHECK(!s.end());
+    CHECK_EQ(text_of(lgc::slot_loan::failure_text(s)), std::string(kBeginThrew));
+}
+
+// the control: a refill that differed keeps its own text, and its begin did not throw
+TEST(a_failed_refill_keeps_the_refill_text) {
+    Hooks h;
+    h.end_ok = false;
+    Scope s = h.make(enabled_rule(), 8192);
+    CHECK(s.begin(9000));
+    CHECK(!s.begin_threw());
+    CHECK(!s.end());
+    CHECK_EQ(text_of(lgc::slot_loan::failure_text(s)), std::string(kRefillFailed));
+}
+
+// the control: no failure text while the scope is ok -- a loan returned
+// exactly, a loan not wanted, a loan the context refused
+TEST(a_scope_that_is_ok_has_no_failure_text) {
+    Hooks h;
+    Scope returned = h.make(enabled_rule(), 8192);
+    CHECK(returned.begin(9000));
+    CHECK(returned.end());
+    CHECK(!returned.begin_threw());
+    CHECK(lgc::slot_loan::failure_text(returned) == nullptr);
+    Scope not_wanted = h.make(enabled_rule(), 8192);
+    CHECK(!not_wanted.begin(1000));
+    CHECK(!not_wanted.begin_threw());
+    CHECK(lgc::slot_loan::failure_text(not_wanted) == nullptr);
+    Hooks refusing;
+    refusing.begin_ok = false;
+    Scope refused = refusing.make(enabled_rule(), 8192);
+    CHECK(!refused.begin(9000));
+    CHECK(!refused.begin_threw());
+    CHECK(lgc::slot_loan::failure_text(refused) == nullptr);
+}
+
+// The backend (prefill_with_loan_locked, src/exec/backend_llama.cpp, a card
+// path) refuses a thrown begin before the prefill and a failed scope after
+// end(), both with failure_text; the refill's text lives in slot_loan.h only
+TEST(the_backend_refuses_a_thrown_begin_before_the_prefill) {
+    std::ifstream in(std::string(ARCINT_SOURCE_DIR) + "/src/exec/backend_llama.cpp");
+    CHECK(in.good());
+    std::stringstream ss;
+    ss << in.rdbuf();
+    const std::string src   = ss.str();
+    const size_t      fn    = src.find("bool prefill_with_loan_locked(");
+    const size_t      begin = src.find("if (loan.begin_threw()) throw std::runtime_error(slot_loan::failure_text(loan));", fn);
+    const size_t      pre   = src.find("if (!prefill(prompt, from, to, have)) return false;", fn);
+    const size_t      end   = src.find("loan.end();", fn);
+    const size_t      after = src.find("if (const char* why = slot_loan::failure_text(loan)) throw std::runtime_error(why);", fn);
+    CHECK(fn != std::string::npos);
+    CHECK(begin != std::string::npos);
+    CHECK(pre != std::string::npos);
+    CHECK(end != std::string::npos);
+    CHECK(after != std::string::npos);
+    CHECK(begin < pre);
+    CHECK(pre < end);
+    CHECK(end < after);
+    CHECK(src.find("the slot loan's refill did not get the slots back exactly") == std::string::npos);
 }

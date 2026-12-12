@@ -1,0 +1,155 @@
+0420: 0420
+
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 1a4853db..f317501c 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -3542,10 +3542,16 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+         default:
+             {
+                 // Dense MTP heads use a plain attention KV cache instead of the hybrid wrapper.
++                // The looped trunk is Qwen35's MTP head unchanged: one dense attention block, no
++                // recurrent state. It has to join the plain-KV branch below, because graph_mtp
++                // casts its memory context to llama_kv_cache_context (llama-graph.cpp,
++                // build_attn_inp_kv) and an unchecked downcast of a llama_memory_hybrid_context
++                // faults there. Without this the looped model loads, runs the trunk and dies in
++                // the drafter.
+                 const bool mtp_on_hybrid_qwen =
+                     params.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
+                     (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE ||
+-                     arch == LLM_ARCH_BAILINGMOE3);
++                     arch == LLM_ARCH_QWEN35_LOOP || arch == LLM_ARCH_BAILINGMOE3);
+ 
+                 const bool mtp_on_hybrid_nemotron =
+                     params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && arch == LLM_ARCH_NEMOTRON_H_MOE;
+diff --git a/src/models/qwen4exp-loop.cpp b/src/models/qwen4exp-loop.cpp
+index 077fee78..8cb6a912 100644
+--- a/src/models/qwen4exp-loop.cpp
++++ b/src/models/qwen4exp-loop.cpp
+@@ -950,7 +950,7 @@ struct llm_graph_qwen4exp_loop : public llama_model_qwen4exp::graph {
+     const llama_model_qwen4exp_loop & loop;
+ 
+     llm_graph_qwen4exp_loop(const llama_model & m, const llm_graph_params & params, int)
+-        : graph(m, params, graph::no_build{}), loop(static_cast<const llama_model_qwen4exp_loop &>(m)) {}
++        : graph(params, graph::no_build{}), loop(static_cast<const llama_model_qwen4exp_loop &>(m)) {}
+ 
+     ggml_tensor * mm(int il, const char * site, ggml_tensor * x, ggml_tensor * w) const override {
+         ggml_tensor * y = graph::mm(il, site, x, w);
+diff --git a/tests/test-qwen35-loop-graph.cpp b/tests/test-qwen35-loop-graph.cpp
+index e13a22b2..3c9b43ca 100644
+--- a/tests/test-qwen35-loop-graph.cpp
++++ b/tests/test-qwen35-loop-graph.cpp
+@@ -35,6 +35,7 @@
+ #include "llama.h"
+ #include "ggml.h"
+ #include "../src/models/qwen35-loop.h"   // the adapter math, exported for this oracle (SPEC §11 R8)
++#include "../src/llama-ext.h"            // llama_set_embeddings_nextn / llama_get_embeddings_nextn
+ 
+ #include <cmath>
+ #include <cstdio>
+@@ -144,10 +145,13 @@ static std::vector<float> logits(llama_context * ctx, llama_model * model,
+     return std::vector<float>(l, l + n);
+ }
+ 
+-// the drafter's forward, on a context of the MTP type. The stock trunk graph of the loop model leaves
+-// no t_norm for that graph to read, so today this aborts: it runs in a forked child, which reports the
+-// exit status instead of ending the test binary (red now, and green when the looped graph records the
+-// hidden state the head needs).
++// The drafter's forward, on a context of the MTP type, driven the way common/speculative.cpp drives
++// a real one: the trunk publishes its nextn hidden state (llama_set_embeddings_nextn), each draft
++// row carries that state through llama_batch_ext_set_embd_state, and the MTP graph reads it as
++// h_nextn. For the looped model the state is the LAST core pass's exit (the tap this patch
++// records), so the child runs the trunk at the pass count it is asked for first. It runs in a forked
++// child because an abort in the drafter would end the test binary: the child reports its exit status
++// (0 = the drafter ran, and the state it read came from the loop).
+ static int mtp_child(const std::string & path, const std::vector<llama_token> & tok,
+                      const char * passes) {
+     fflush(nullptr);   // the child inherits the buffer; without this the banner prints again on abort
+@@ -181,15 +185,54 @@ static int mtp_child(const std::string & path, const std::vector<llama_token> &
+         cp.n_seq_max = 1;
+         cp.n_threads = 1;
+         cp.n_threads_batch = 1;
++
++        // the trunk at the asked pass count, with the drafter's tap published (DEFAULT = the trunk)
++        llama_context * c_trunk = llama_init_from_model(m, cp);
++        if (!c_trunk) {
++            _exit(6);
++        }
++        llama_set_embeddings_nextn(c_trunk, true, false);
++        if (llama_decode(c_trunk, llama_batch_get_one(const_cast<llama_token *>(tok.data()),
++                                                      (int32_t) tok.size())) != 0) {
++            llama_free(c_trunk);
++            llama_model_free(m);
++            _exit(7);
++        }
++        const float * h = llama_get_embeddings_nextn(c_trunk);
++        if (!h) {
++            llama_free(c_trunk);
++            llama_model_free(m);
++            _exit(8);   // the trunk published no nextn state: the tap is not there
++        }
++        const int64_t n_embd = llama_model_n_embd_out(m);
++        std::vector<float> state(h, h + (size_t) tok.size() * n_embd);
++
++        // the drafter: its own context, the state rows from the trunk, one forward, logits out
+         cp.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+         llama_context * c = llama_init_from_model(m, cp);
+         if (!c) {
++            llama_free(c_trunk);
++            llama_model_free(m);
+             _exit(4);
+         }
+-        const int rc = llama_decode(c, llama_batch_get_one(const_cast<llama_token *>(tok.data()),
+-                                                           (int32_t) tok.size()));
+-        const bool ok = rc == 0 && llama_get_logits(c) != nullptr;
++        llama_batch_ext * b = llama_batch_ext_init(c);
++        bool ok = b != nullptr;
++        for (size_t i = 0; ok && i < tok.size(); i++) {
++            const int32_t idx = llama_batch_ext_add_token(b, 0, tok[i]);
++            const llama_pos pos[4] = { (llama_pos) i, (llama_pos) i, (llama_pos) i, 0 };
++            ok = idx >= 0
++                 && llama_batch_ext_set_pos(b, idx, pos)
++                 && llama_batch_ext_set_output_logits(b, idx, true)
++                 && llama_batch_ext_set_embd_state(b, idx, { state.data() + i * n_embd, 1, (size_t) n_embd });
++        }
++        if (ok) {
++            ok = llama_process(c, LLAMA_PROCESS_TYPE_DECODE, b) == 0 && llama_get_logits(c) != nullptr;
++        }
++        if (b) {
++            llama_batch_ext_free(b);
++        }
+         llama_free(c);
++        llama_free(c_trunk);
+         llama_model_free(m);
+         _exit(ok ? 0 : 5);
+     }
+@@ -606,6 +649,27 @@ static void test_mtp_head(void) {
+         prev = l;
+     }
+ 
++    // The other half of R7, at the module and not only at the graph: the tap is the LAST core pass's
++    // exit. Pass 0 is the stock core on the same prompt, so its exit cannot depend on T; the last
++    // pass's exit can. Same bits at T=1 and T=3 would mean the head reads pass 0.
++    llama_set_embeddings_nextn(cl.ctx, true, false);
++    std::vector<float> tap1, tap3;
++    for (const int t : { 1, 3 }) {
++        g_log.clear();
++        CHECK(!run_pass(cl.ctx, live.model, tok, t).empty(), "the trunk did not run at T=%d with the tap on", t);
++        const float * h = llama_get_embeddings_nextn(cl.ctx);
++        CHECK(h != nullptr, "the looped trunk published no nextn state at T=%d", t);
++        if (!h) {
++            continue;
++        }
++        const size_t n = tok.size() * (size_t) llama_model_n_embd_out(live.model);
++        (t == 1 ? tap1 : tap3).assign(h, h + n);
++    }
++    CHECK(!tap1.empty() && tap1.size() == tap3.size(), "the nextn state is missing at one pass count");
++    CHECK(!bits_equal(tap1, tap3), "the drafter's tap is identical at T=1 and T=3: the head reads pass "
++          "0's exit and not the last core pass's");
++    llama_set_embeddings_nextn(cl.ctx, false, false);
++
+     for (const char * t : { "1", "3" }) {
+         const int st = mtp_child(model_path("loop") + ".gguf", tok, t);
+         std::string why = tail_file("/tmp/qwen35-loop-mtp-child.log", 14);
+
+Co-Authored-By: meseeks (private DeepSeek-V4.1-Flash quant) <noreply@example.invalid>

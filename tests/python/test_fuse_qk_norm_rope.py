@@ -92,7 +92,7 @@ class FuseQkNormRopeTerms(unittest.TestCase):
         self.assertIn("rope_yarn_fused", body, "the YaRN cos/sin path, as rope.cl's")
 
     def test_positions_offset_is_bytes(self):
-        # window 43: src1 is an int pointer and `src1 + offset1` stepped the tensor
+        # a card window: src1 is an int pointer and `src1 + offset1` stepped the tensor
         # offset in ELEMENTS (x4 bytes), so the kernel read zeros for every position
         # stream. Every operand's offset is bytes, as kernel_rope_multi_f32 casts it.
         self.assertRegex(self.cl, r"src1 = \(global int \*\)\(\(global char \*\) src1 \+ offset1\);")
@@ -154,8 +154,14 @@ class FuseQkNormRopeCardCases(unittest.TestCase):
         # the cases live in the patched llama tree, not in arcint
         llama = _llama_root()
         ops = (llama / "tests" / "test-backend-ops.cpp").read_text()
-        self.assertIn("GGML_ROPE_TYPE_IMROPE, true, true, GGML_TYPE_F16, true", ops,
-                      "the strided Q + 1-D weight IMROPE cases")
+        # the constructor is (ne, eps, multi_add, set_rows, broadcast, mode, mul, rope, set_rows_type, yarn,
+        # truncate, type, n_rot, gap): the cases are broadcast (the 1-D weight) = true with gap = true, IMROPE
+        self.assertEqual(ops.count("test_rms_norm_mul_rope({128, 16, 1, 1}, 1e-6f, false, false, true, GGML_ROPE_TYPE_IMROPE, "
+                                   "true, true, GGML_TYPE_F16, false, true, GGML_TYPE_F32, 0, true)"), 1,
+                         "the strided Q + 1-D weight IMROPE case at one token")
+        self.assertEqual(ops.count("test_rms_norm_mul_rope({128, 16, 5, 1}, 1e-6f, false, false, true, GGML_ROPE_TYPE_IMROPE, "
+                                   "true, true, GGML_TYPE_F16, false, true, GGML_TYPE_F32, 0, true)"), 1,
+                         "the strided Q + 1-D weight IMROPE case at five tokens")
         self.assertIn("bool gap = false)", ops, "the case's strided-input option")
 
 

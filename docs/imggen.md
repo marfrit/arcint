@@ -60,7 +60,7 @@ Corrections to the record below (the release review, `measured-here` unless
   1024² (2.2x). `FP_CONTRACT OFF` does not give the fork's rounding: the
   program is built with `-cl-mad-enable -cl-fast-relaxed-math` (`code`).
 - **The 512² "fresh-process variant"** was arms run at sd.cpp's default 20
-  steps against an 8-step reference (`docs/campaigns/imggen-attention-path.md`,
+  steps against an 8-step reference (`docs/campaigns/imggen-attention-path.md` (on the `qfndev` branch),
   closed).
 - **`--conv-direct auto`** never picks the direct conv on OpenCL, also when
   timed like Vulkan (the probe's small shapes favour im2col); the unit pins
@@ -393,7 +393,7 @@ MSE 1.434, PSNR 45.78 dB, SSIM 0.999814), the **f16** arm PASSes (step
 SSIM 0.999855). The deliberate **red case** (cos/sin swapped) FAILs the q8_0
 gate curve: cos worst **0.890391**, PSNR 9.70 dB, SSIM 0.072. `measured-here`;
 the timing is **CONFIRMED** in the campaign
-`docs/campaigns/imggen-rope-apply-opencl.md`, which now also carries the
+`docs/campaigns/imggen-rope-apply-opencl.md` (on the `qfndev` branch), which now also carries the
 defect and the red case.
 
 **Where the remaining device time is** (`measured-here`, profiling build,
@@ -436,10 +436,10 @@ said.
 
 **Next implementation by measured share** (fixed 0057): with the RoPE gone the
 shares are (1) the q8_0 generic GEMM at **80.9 % of the q8_0 run** -- the
-campaign `docs/campaigns/imggen-q8_0-xmx-gemm.md` (the durable service form);
+campaign `docs/campaigns/imggen-q8_0-xmx-gemm.md` (on the `qfndev` branch) (the durable service form);
 (2) the VAE decode conv at **35.4 % of the f16 run** (1,095 im2col + 1,988
 mul_mat a run) off im2col + mul-mat -- the campaign
-`docs/campaigns/imggen-vae-conv.md`, the biggest single non-GEMM share; (3) the
+`docs/campaigns/imggen-vae-conv.md` (on the `qfndev` branch), the biggest single non-GEMM share; (3) the
 f16 XMX GEMM (36.9 % of the f16 run, 58.9 % of the DiT-only per-step mix) from
 31 % toward 70 % of the peak. The elementwise dispatch flatten (the recon's
 second lever) is untouched. The bar `§Performance target` holds.
@@ -454,7 +454,7 @@ the red case. At **1024²** the q8_0 step is **2.13 s against the generic
 0.999902 / PSNR 43.03 dB; generic 0.999898 / PSNR 42.75, same window). At
 512² the step is 0.47 s against 3.02 (the record first read the log's 2.11
 it/s as 2.92 s; corrected above). The red (last 16 of K left out) FAILs: cos worst 0.829442, PSNR
-7.21 dB. The campaign `docs/campaigns/imggen-q8_0-xmx-gemm.md` closed
+7.21 dB. The campaign `docs/campaigns/imggen-q8_0-xmx-gemm.md` (on the `qfndev` branch) closed
 2026-10-18; the durable image form is now **q8_0 XMX at f16 step speed**.
 
 **1024² A2 with the fixed 0057** (`measured-here`, 2026-10-17): q8_0, 1024²/8,
@@ -477,7 +477,7 @@ the finals against each other 69.4 dB). The auto probe never picks it:
 `sd_probe_conv_direct` tests `sd_backend_supports_conv_implicit_gemm`, which is
 CUDA/HIP/Vulkan-only (`code`, `ggml_extend_backend.cpp:572`), so OpenCL gets
 "off (no implicit GEMM path)" -- the wrong test, since the direct kernel is
-faster and equivalent here. Campaign: `docs/campaigns/imggen-vae-conv.md`.
+faster and equivalent here. Campaign: `docs/campaigns/imggen-vae-conv.md` (on the `qfndev` branch).
 
 **A DiT trajectory not reproduced across processes** (`measured-here`,
 2026-10-17, **open defect**). In one window the same sd.cpp flags (auto flash,
@@ -518,7 +518,7 @@ in `arm.json`/the command log, and a comparison reads both command lines
 before it reads the numbers.
 
 What still holds: the 512² fresh-process variant
-(`docs/campaigns/imggen-attention-path.md`) was not reproduced in eight
+(`docs/campaigns/imggen-attention-path.md` (on the `qfndev` branch)) was not reproduced in eight
 fresh-cache/global-cache arms; the sd-cli/sd-server equivalence also holds at
 512² (served vs `bu-auto-g512`: cos 0.999997, PSNR 53.85; vs `refcpu512`:
 cos 0.999975, PSNR 44.77). **The 1024² CPU reference with the same prompt was
@@ -570,7 +570,7 @@ first run of this leg stalled after step 1 and was killed by its 2 h timeout
 unexplained and may be a profiling artifact. Deterministic within a process,
 varying across processes: **the image gate is only comparable when the
 trajectory is controlled** -- the controlled version is the padding-free gate
-above. Campaign: `docs/campaigns/imggen-attention-path.md`.
+above. Campaign: `docs/campaigns/imggen-attention-path.md` (on the `qfndev` branch).
 
 ## Phases
 
@@ -586,4 +586,4 @@ GroupNorm, CONV_3D only with Qwen-Image), 3 the service (package, unit,
 - The engine: stable-diffusion.cpp `f0aac52` (reference source, not vendored).
 - The kernels: `contrib/llama.cpp/patches` (0001-0058 without 0031, 0055), the
   sd.cpp integration patch `contrib/sdcpp/upstream-rope-apply.patch`, and
-  `docs/campaigns/dense-prefill-attention.md` for the attention family.
+  `docs/campaigns/dense-prefill-attention.md` (on the `qfndev` branch) for the attention family.

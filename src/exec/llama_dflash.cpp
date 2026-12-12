@@ -44,6 +44,7 @@
 #include <vector>
 
 #include "exec/dflash_walk.h"
+#include "exec/ftrace_phase.h"
 #include "exec/spec_state.h"
 #include "util/log.h"
 
@@ -79,8 +80,8 @@ public:
         top_k_ = llama_model_dflash_selector_top_k(model);
         char meta[32] = {};
         if (top_k_ <= 0 || llama_model_meta_val_str(model, "lilicorr.candidate_topk", meta, sizeof(meta)) >= 0) {
-            err = "the drafter has no DFlash2 selector (a DFlash1, LiliCorr or DSpark drafter); "
-                  "--llama-dflash-gguf drives DFlash2";
+            err = "the drafter has no DFlash2 selector (a DFlash1, LiliCorr or DSpark drafter without a Markov "
+                  "context); --llama-dflash-gguf drives DFlash2 and Inkling 2's DSpark";
             return;
         }
         const int32_t* ids = llama_model_target_layer_ids(model);
@@ -219,6 +220,9 @@ public:
     bool ok() const { return bd_ != nullptr; }
     int  n_draft() const { return n_draft_; }
 
+    llama_context* draft_context() const override { return ctx_dft_; }
+    size_t draft_head_device_bytes() const override { return 0; }   // shares the target's head
+
     int decode(const int* toks, size_t n, size_t pos, int seq, bool all_logits) override {
         const SpecPart p{ seq, toks, n, pos, all_logits };
         return decode_multi(&p, 1);
@@ -285,6 +289,7 @@ public:
         bool any = false;
         for (int32_t b : beg) any |= b >= 0;
         if (!any) return;
+        const FtracePhase ftp(GGML_FTRACE_PHASE_OTHER);
         const int rc = llama_process(ctx_dft_, LLAMA_PROCESS_TYPE_DECODE, bd_);
         const float* lattice = rc == 0 ? llama_get_embeddings_nextn(ctx_dft_) : nullptr;
         if (lattice == nullptr) log::warn("dflash", "the drafter's decode failed (%d): no drafts this step", rc);
@@ -446,6 +451,7 @@ private:
                 const llama_pos pos[4] = { q, q, q, 0 };
                 llama_batch_ext_set_pos(bd_, idx, pos);
             }
+            const FtracePhase ftp(GGML_FTRACE_PHASE_OTHER);
             const int rc = llama_process(ctx_dft_, LLAMA_PROCESS_TYPE_DECODE, bd_);
             if (rc != 0) {
                 log::error("dflash", "lane %d: injecting %zu rows at %d into the drafter failed (%d)", p.seq, n_chunk,

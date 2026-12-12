@@ -5,6 +5,7 @@
 // llama.cpp keeps the weights, the tokenizer, the attention KV and the
 // recurrent (gated delta-net) state, one sequence per lane.
 #include "exec/backend.h"
+#include "exec/ftrace_phase.h"
 #include "exec/tokenize-once.h"
 #include "core/renderer_material.h"
 #include "exec/mtp_capture.h"   // the MTP head-fit capture (off by default, ARCINT_MTP_CAPTURE)
@@ -12,7 +13,12 @@
 #include "exec/mtp_head_file.h"   // a head file without output.weight needs --llama-mtp-vocab
 #include "exec/slot_loan.h"
 #include "core/admission.h"
+#include "core/spill_guard.h"
 #include "core/dory.h"
+#include "core/prefix_reuse.h"
+#include "core/qwen35_loop.h"
+#include "core/swa_window.h"
+#include "exec/kv_prefix.h"
 #include "core/markers.h"
 
 #ifdef ARCINT_LLAMA
@@ -63,6 +69,7 @@ extern "C" int stbi_info_from_memory(unsigned char const* buffer, int len, int* 
 #include "exec/llama_layer_split.h"
 #include "exec/opencl_card_select.h"
 #include "exec/llama_spec.h"
+#include "exec/dspark_ring.h"   // dspark_shortlist_resolve
 #include "exec/llama_toolgrammar.h"
 #include "exec/spec_depth.h"   // --llama-mtp-depth-max
 #include "exec/verify_walk.h"
@@ -254,6 +261,17 @@ size_t marker_count(std::string_view s) {
 ggml_type kv_type(const std::string& t) {
     return t == "q8_0" ? GGML_TYPE_Q8_0 : t == "q4_0" ? GGML_TYPE_Q4_0 : GGML_TYPE_F16;   // q4_0: V only
 }
+
+// contrib/llama.cpp 0209 (the OpenCL q8_0 / q4_0 write through a view) in the llama
+// tree this binary was built against, found at configure; core/swa_window.h keeps
+// the q8_0 / q4_0 sliding-window checkpoints off without it.
+// ARCINT_ASSUME_KV_VIEW_WRITES is a red-case build's (a tree without 0209 that
+// restores anyway, to show what the refusal prevents), never a served one
+#if defined(ARCINT_LLAMA_KV_VIEW_WRITES) || defined(ARCINT_ASSUME_KV_VIEW_WRITES)
+constexpr bool kKvViewWrites = true;
+#else
+constexpr bool kKvViewWrites = false;
+#endif
 
 using clock_type = std::chrono::steady_clock;
 
@@ -495,7 +513,22 @@ public:
         // one OpenCL platform may hold several cards: the pick is by device
         // (exec/opencl_card_select.h), and GGML_OPENCL_DEVICES names exactly
         // those devices for ggml's OpenCL backend (0023), one card or two
-        const ClPick picked = pick_cards(opencl_enumerate(), wanted);
+        const std::vector<ClDeviceDesc> visible = opencl_enumerate();
+        // The start refusal: more than one GPU visible and no card chosen (no
+        // --device, no ZE_AFFINITY_MASK). Without a choice the model loads on
+        // GPU.0 alone and spills off the card into system memory the operator
+        // cannot see; the start is refused here, before any pick or load.
+        // GGML_OPENCL_DEVICES is not read: the loader below overwrites it with
+        // this build's own pick.
+        const auto env_set = [](const char* name) {
+            const char* v = getenv(name);
+            return v != nullptr && v[0] != 0;
+        };
+        if (const std::string r = unselected_multi_gpu_refusal(
+                visible, cfg.device_given, env_set("ZE_AFFINITY_MASK"));
+            !r.empty())
+            throw std::runtime_error(r);
+        const ClPick picked = pick_cards(visible, wanted);
         if (!picked.error.empty()) throw std::runtime_error(picked.error);
         const std::vector<ClDeviceDesc>& cards = picked.cards;
         const bool split = cards.size() > 1;
@@ -700,6 +733,12 @@ public:
                 kv_overrides_.push_back(llama_model_kv_override{});   // the terminator: an empty key
                 mp.kv_overrides = kv_overrides_.data();
             }
+            // The looped 27B (contrib/llama.cpp 0414-0422) takes the opposite shape from dory here,
+            // on purpose: --llama-qwen35-loop-passes is the count the CONTEXT runs, and the rows it
+            // runs on are reserved at the load by the engine's own LLAMA_QWEN35_LOOP_PASSES, which
+            // arcint does NOT overwrite from a flag. Setting it would make a served count silently
+            // shrink the reserve, and every later count above it would have no rows to run on. What
+            // the load installed is read back below and refused against there (core/qwen35_loop.h).
         }
         const auto t_load     = clock_type::now();
         std::string model_buffer_lines;
@@ -715,6 +754,20 @@ public:
         }
         if (model_ == nullptr)
             throw std::runtime_error(log::format("llama.cpp could not load %s", cfg.gguf_path.c_str()));
+        // --llama-swa-window, three-state: a flag decides; with neither flag the model's own default does
+        // (core/swa_window.h: on for Inkling 2 Mini, off for every other architecture)
+        char swa_arch[64] = {};
+        llama_model_meta_val_str(model_, "general.architecture", swa_arch, sizeof(swa_arch));
+        swa_window_ = swa_window_effective(cfg.llama_swa_window_state, swa_arch);
+        n_swa_      = llama_model_n_swa(model_);
+        if (swa_window_ && n_swa_ > 0) {
+            if (cfg.llama_swa_window_state < 0)
+                log::info("load", "--llama-swa-window: the sliding-window layers keep %d cells + a ubatch (the Inkling default; --no-llama-swa-window turns it off)", n_swa_);
+            else
+                log::info("load", "--llama-swa-window: the sliding-window layers keep %d cells + a ubatch (set by --llama-swa-window)", n_swa_);
+        } else if (swa_window_ && cfg.llama_swa_window_state > 0) {
+            log::warn("load", "--llama-swa-window: this model has no sliding-window layers, the flag changes nothing");
+        }
 #ifdef ARCINT_LLAMA_EXPERT_CACHE
         if (ec_on) {
             llama_expert_cache_info ec{};
@@ -731,6 +784,7 @@ public:
                 log::info("load", "expert cache: %lld slots, %.2f GiB on the card %s, the other experts of its layers %.2f GiB in host memory",
                           static_cast<long long>(ei.slots), static_cast<double>(ei.bytes) / (1u << 30), dn ? dn : "?",
                           static_cast<double>(ei.bank_bytes) / (1u << 30));
+                status_.mem_host_banks += ei.bank_bytes;
             }
             if (split) {
                 // a card given a budget that built no cache (no MoE layer of
@@ -746,6 +800,7 @@ public:
             log::info("load", "expert cache: %lld slots, %.2f GiB on the card, the other experts %.2f GiB in host memory",
                       static_cast<long long>(ec.slots), static_cast<double>(ec.bytes) / (1u << 30),
                       static_cast<double>(ec.bank_bytes) / (1u << 30));
+            status_.mem_host_banks = ec.bank_bytes;
 #endif
         }
 
@@ -784,11 +839,13 @@ public:
         // function that is unit-tested with no model. The geometry's key length
         // is the architecture's own metadata key (absent: 0).
         ModelGeometry geometry;
-        // a looped model's llama_model_n_layer is the executed count (112 at 2 loops, 192 at 4):
-        // admission matches the physical blocks, the file's block_count (contrib/llama.cpp 0108)
+        // a looped model's llama_model_n_layer is the executed count (112 at 2 loops, 192 at 4), and for
+        // the looped 27B it is the cache-slot space the reserve sizes (176 at 8 passes of a 16-block
+        // core): admission matches the physical blocks, the file's block_count (contrib/llama.cpp 0108)
 #ifdef ARCINT_LLAMA_DORY
-        geometry.n_layer   = (a == "dory" || a == "inkling2_loop") ? llama_model_n_layer_physical(model_)
-                                                                 : llama_model_n_layer(model_);
+        geometry.n_layer = (a == "dory" || a == "inkling2_loop" || a == "qwen35_loop")
+                               ? llama_model_n_layer_physical(model_)
+                               : llama_model_n_layer(model_);
 #else
         geometry.n_layer   = llama_model_n_layer(model_);
 #endif
@@ -804,18 +861,22 @@ public:
         // --tts admits the audio-generation backbone's own architecture (Qwen3-TTS;
         // docs/milestone-1.2.0.md D4): its gen half needs --mmproj, checked after
         // this, and its text path is not served (the asset is not a language model).
-        const AdmittedModel admitted = admit_model(a, geometry, cfg.tts);
-        if (admitted == AdmittedModel::None)
-            throw std::runtime_error(admission_refusal(cfg.gguf_path, arch));
+        const Admission admitted = admit_model(a, geometry, cfg.tts);
+        tier_           = admitted.tier;
+        admitted_model_ = admitted.model;
+        if (const std::string no = tts_backbone_refusal(a, cfg.tts); !no.empty())
+            throw std::runtime_error(no);
+        // the hard refusal is gone (operator 2026-11-23): anything libllama loads that the
+        // spill guard passes is "runs". The tier's own refusals below are the only ones.
         // 'llama' at a second geometry: Llama 2 7B, the model of the community
         // llama-bench GPU tables (operator, 2026-11-04), so that arcint can stand in
         // one of their rows (tools/llama_scoreboard.py). A base model: no chat
         // template, so it takes the ChatML fallback below and is meant for the
         // token-id /v1/completions route.
-        llama2_7b_ = admitted == AdmittedModel::Llama2_7B;
-        dialect_   = dialect_of(admitted);
+        llama2_7b_ = admitted.model == AdmittedModel::Llama2_7B;
+        dialect_   = dialect_of(admitted.model);
 #ifdef ARCINT_LLAMA_DORY
-        if (admitted == AdmittedModel::Dory1_0_4B) {
+        if (admitted.model == AdmittedModel::Dory1_0_4B) {
             // the effective loop count and KV mode: the flag, else the file's value read back from
             // the loaded model's metadata (an override is not shown there), else libllama's default
             auto meta_str = [&](const std::string& key) {
@@ -846,15 +907,79 @@ public:
                 throw std::runtime_error(no);
             status_.dory_present = true;
             status_.dory         = ds;
+            // --llama-swa-window with last_loop: the mode overwrites each loop
+            // pass's KV, so a prompt's prefill depends on where the chunk
+            // boundaries fall (upstream's own test compares such a model only
+            // against the same batch; the probe measures 0.0268 nats mean KL on
+            // the same prompt in another ubatch split). A checkpoint resume puts
+            // the continuation on other boundaries, so the window cache cannot be
+            // held to the probe's equivalence there: refused, per_loop serves.
+            if (swa_window_dory_refused(cfg.llama_swa_window_state, ds.kv_mode == "last_loop"))
+                throw std::runtime_error("--llama-swa-window with a last_loop Dory KV: that mode's prefill is chunk-boundary "
+                                         "dependent by design, so a checkpoint resume cannot be held to the same logits; "
+                                         "serve --llama-dory-kv per_loop or start without --llama-swa-window");
         }
 #else
-        if (admitted == AdmittedModel::Dory1_0_4B)
+        if (admitted.model == AdmittedModel::Dory1_0_4B)
             throw std::runtime_error("a dory model: this build's llama.cpp lacks contrib/llama.cpp patch 0108");
 #endif
+        // GDN rollback by replay is a list of arches. The qwen looped arches are on it: a pass is a
+        // cache slot of its trunk block and its state is that slot's base row, which is the row the
+        // replay gather reads. A looped arch that is not on the list would keep the snapshot planes and
+        // say nothing, so the served loop would roll back by another mechanism than a qwen35 lane does.
+        // Refused, not reverted quietly. Placed before the pass count so a refusal names the replay,
+        // not the loop.
+        if (arch_is_looped(a)) {
+            const char* gdn_replay = std::getenv("LLAMA_GDN_REPLAY");
+            if (const std::string no = qwen35_loop_replay_refusal(a, gdn_replay ? gdn_replay : ""); !no.empty())
+                throw std::runtime_error(no);
+        }
+        // The looped 27B: what the file allows, what the load reserved and what the context runs,
+        // read back from the engine (contrib/llama.cpp 0415) rather than believed from the flag, so
+        // that a looped file cannot be served as an unlooped one by accident.
+#ifdef ARCINT_LLAMA_LOOP_PASSES
+        if (a == "qwen35_loop") {
+            loop_.present  = true;
+            loop_.max      = static_cast<int>(llama_model_loop_passes_max(model_));
+            loop_.reserved = static_cast<int>(llama_model_loop_passes_reserved(model_));
+            loop_.file     = static_cast<int>(llama_model_loop_passes_default(model_));
+            // the rows a pass costs are the core's blocks, and the file states the core (the engine
+            // sizes its slot space the same way: n_slot = n_phys + (reserved - 1) * (end - start))
+            auto loop_meta = [&](const std::string& key) {
+                char buf[64] = {};
+                return llama_model_meta_val_str(model_, key.c_str(), buf, sizeof(buf)) >= 0 ? std::atoi(buf) : 0;
+            };
+            loop_.core = loop_meta(a + ".loop.end") - loop_meta(a + ".loop.start");
+            loop_passes_ask_ = cfg.llama_qwen35_loop_passes;
+            if (const std::string no = qwen35_loop_refusal(loop_passes_ask_, loop_, spec_ != nullptr); !no.empty())
+                throw std::runtime_error(no);
+            status_.loop_present         = loop_.present;
+            // the slot space the reserve pays for: llama_model_n_layer carries it for this arch, and
+            // it is the number an operator needs to know the switch's cost (64 + 7 x 16 = 176 rows
+            // per sequence for the shipped file at its default reserve of 8)
+            status_.loop_state_rows = static_cast<int>(llama_model_n_layer(model_));
+            status_.loop_passes_max      = loop_.max;
+            status_.loop_passes_reserved = loop_.reserved;
+            status_.loop_passes_file     = loop_.file;
+            log::info("load", "qwen35_loop: the file allows %d passes (it was trained at %d), the load reserved rows for %d, the context runs %d%s",
+                      loop_.max, loop_.file, loop_.reserved, loop_passes_ask_ > 0 ? loop_passes_ask_ : qwen35_loop_implicit_passes(),
+                      loop_passes_ask_ > 0 ? "" : " (no --llama-qwen35-loop-passes: one pass is the unlooped model)");
+        }
+#else
+        if (a == "qwen35_loop" && cfg.llama_qwen35_loop_passes > 0)
+            throw std::runtime_error("--llama-qwen35-loop-passes: this build's llama.cpp lacks contrib/llama.cpp patch 0414");
+#endif
+        // The "runs" tier parses no tool calls, so --tool-grammar would constrain a syntax no
+        // caller reads: refused at start.
+        if (!runs_may_use_tool_grammar(tier_) && cfg.tool_grammar)
+            throw std::runtime_error("--tool-grammar: the 'runs' tier parses no tool calls (the template's call form "
+                                     "is not known); start without --tool-grammar");
         // Gemma 4 speaks its own reasoning channel and tool-call form. --tool-grammar
-        // constrains the Qwen call form, so on this model it would constrain the
-        // output to a syntax the model does not use: refused at start.
-        if ((dialect_.gemma4() || dialect_.inkling()) && cfg.tool_grammar)
+        // constrains the Qwen call form (and Inkling's, below), so on this model it
+        // would constrain the output to a syntax the model does not use: refused at
+        // start. Inkling 2 Mini has its own call grammar (core/toolgrammar.h
+        // generate_inkling_tool_grammar, after mainline's common/parsers/inkling.cpp).
+        if (dialect_.gemma4() && cfg.tool_grammar)
             throw std::runtime_error("--tool-grammar constrains the Qwen tool-call form; this model calls tools in its "
                                      "own form (parsed into tool_calls without it): start without --tool-grammar");
         tokenizer_ = std::make_unique<LlamaTokenizer>(vocab_);
@@ -882,6 +1007,12 @@ public:
         think_ids_ext_   = build_think_ids(ChatDialect::Extended);
         think_ids_gemma_ = build_think_ids(ChatDialect::Gemma4);
         think_ids_inkling_ = build_think_ids(ChatDialect::Inkling);
+        // Harmony's own pair: the analysis opener is three tokens in this vocabulary, so it
+        // stays -1 and the header is read as text, while the closer is one special token and
+        // decides every channel block by its id (the closer is not EOG here: the turn survives
+        // its analysis block).
+        think_ids_harmony_ = build_think_ids(ChatDialect::Harmony);
+        think_ids_neutral_ = build_think_ids(ChatDialect::Neutral);
         // One line, at load: what the id rule found, and where the text
         // fallback is in force. A served artifact whose tags the vocabulary
         // spells as text is then recognisable in the log, not only by its
@@ -925,6 +1056,11 @@ public:
             pool   = static_cast<int64_t>(n_ctx_) * lanes_;
         }
         n_batch_    = cfg.prefill_chunk > 0 ? cfg.prefill_chunk : 2048;
+#ifndef ARCINT_LLAMA_SWA_WINDOW
+        if (swa_window_)
+            throw std::runtime_error("--llama-swa-window: this build's llama.cpp lacks contrib/llama.cpp patch 0153 "
+                                     "(llama_memory_attn_seq_pos_min)");
+#endif
         llama_context_params cp = llama_context_default_params();
         cp.n_ctx           = static_cast<uint32_t>(pool);
         cp.n_seq_max       = static_cast<uint32_t>(lanes_);
@@ -942,6 +1078,11 @@ public:
         cp.kv_resident_size = cfg.llama_kv_resident_mib > 0 ? (uint32_t) cfg.llama_kv_resident_mib * 1024u * 1024u : 0;
         cp.type_k          = kv_type(cfg.llama_kv_k);
         cp.type_v          = kv_type(cfg.llama_kv_v);
+        // --llama-swa-window: the library default (true) gives the SWA layers the
+        // whole context, so a prefix trim is exact; false - the flag, or the model's
+        // default - sizes them to n_swa + n_ubatch, and the saves below carry that window
+        // in a checkpoint
+        cp.swa_full        = !swa_window_;
         // CPU threads: the CPU-side experts' decode is memory-bound, and the
         // physical cores beat the SMT threads (measured-here, Flash-Next on a
         // 8-core/16-thread host: 11.4 t/s at 8 threads, 9.0 at 16)
@@ -1121,8 +1262,31 @@ public:
                 throw std::runtime_error(log::format("llama.cpp could not load %s", cfg.llama_dflash_gguf.c_str()));
             std::string err;
             int         n_dft = cfg.llama_dflash;   // the drafter's block may allow fewer
-            spec_ = make_llama_dflash(dflash_model_, ctx_, n_dft, lanes_, cfg.llama_dflash_ubatch, threads,
-                                      cfg.llama_dflash_min_p, cp.kv_unified, err);
+            // an Inkling 2 DSpark drafter (dflash.has_markov_context) has its own
+            // driver (llama_dspark.cpp); every other dflash GGUF is DFlash2's
+            dspark_ = llama_model_is_dspark_markov(dflash_model_);
+            if (!dspark_ && (cfg.llama_dflash_kv_k != "f16" || cfg.llama_dflash_kv_v != "f16"))
+                throw std::runtime_error(log::format("--llama-dflash-kv %s:%s: the DFlash2 drafter's context takes f16 only "
+                                                     "(the flag is the DSpark drafter's)", cfg.llama_dflash_kv_k.c_str(),
+                                                     cfg.llama_dflash_kv_v.c_str()));
+            if (!dspark_ && !cfg.llama_dflash_shortlist_probe.empty())
+                throw std::runtime_error("--llama-dflash-shortlist-probe: the DFlash2 drafter has no Markov chain "
+                                         "(the flag is the DSpark drafter's)");
+            // --llama-dflash-shortlist's value (dspark_shortlist_resolve): the flag's when given; absent, 512 for a
+            // DSpark drafter and 0 (off) for a DFlash2 one — the drafter's kind is known only here. 512 on the card's
+            // measurement against DSpark off: +27.9 % at 32k and +15.8 % at 77k (the K512 card leg, the B60 at 165 W, width 3), 52.68 against
+            // K = 256's 51.26 t/s at depth 0 (the K sweep). K = 256 met 0241's gate (+16.9 / +21.4 / +13.6 % at
+            // d0 / 32k / 77k). The reference's coding profile serves 256; arcint defaults to 512 on that measurement
+            const int shortlist = dspark_shortlist_resolve(cfg.llama_dflash_shortlist_given, cfg.llama_dflash_shortlist, dspark_);
+            if (!dspark_ && cfg.llama_dflash_shortlist_given && cfg.llama_dflash_shortlist > 0)
+                throw std::runtime_error(log::format("--llama-dflash-shortlist %d: the DFlash2 drafter has no Markov chain "
+                                                     "(the flag is the DSpark drafter's)", cfg.llama_dflash_shortlist));
+            spec_   = dspark_ ? make_llama_dspark(dflash_model_, ctx_, n_dft, lanes_, cfg.llama_dflash_ubatch, threads,
+                                                  cfg.llama_dflash_min_p, cp.kv_unified, cfg.llama_dflash_kv_k,
+                                                  cfg.llama_dflash_kv_v, shortlist, cfg.llama_dflash_shortlist_given,
+                                                  cfg.llama_dflash_shortlist_probe, err)
+                              : make_llama_dflash(dflash_model_, ctx_, n_dft, lanes_, cfg.llama_dflash_ubatch, threads,
+                                                  cfg.llama_dflash_min_p, cp.kv_unified, err);
             if (!spec_)
                 throw std::runtime_error(log::format("--llama-dflash-gguf %s: %s", cfg.llama_dflash_gguf.c_str(), err.c_str()));
             n_draft_ = n_dft;
@@ -1134,6 +1298,7 @@ public:
         status_.mtp_enabled    = n_draft_ > 0 && !dflash_;
         status_.dflash_enabled = dflash_;
         status_.dflash_drafts  = dflash_ ? n_draft_ : 0;
+        status_.dflash_kind    = !dflash_ ? "" : dspark_ ? "dspark" : "dflash2";
         slot_tokens_.resize(static_cast<size_t>(lanes_));
         // --llama-dory-max-loops: the count each lane's cells were written at, and the one the context
         // is set to. Every request is served at one count (generate), a decode sets it under mu_
@@ -1144,20 +1309,77 @@ public:
             dory_ctx_loops_  = status_.dory.loops;
             slot_loops_.assign(static_cast<size_t>(lanes_), status_.dory.loops);
         }
+#ifdef ARCINT_LLAMA_LOOP_PASSES
+        // The pass count once per context, before a lane exists: the dory frame sets its count per
+        // lane between decodes, a request can move it, and a change clears that lane's memory. There
+        // is no per-request lever here (nothing in the request says how many passes it wants) and the
+        // geometry cannot say whether a lane's cached GDN states were written at another count, so
+        // the count is the process's, set before the first decode. Read back, and a context that does
+        // not run it is a refusal: the rule of a dory loop count that did not take effect.
+        if (loop_passes_ask_ > 0 && loop_.present) {
+            if (!llama_set_loop_passes(ctx_, static_cast<uint32_t>(loop_passes_ask_))) {
+                if (const std::string no = qwen35_loop_refusal(loop_passes_ask_, loop_, spec_ != nullptr); !no.empty())
+                    throw std::runtime_error(no);
+                throw std::runtime_error("llama_set_loop_passes(" + std::to_string(loop_passes_ask_) +
+                                         ") was refused for a count the file allows and the load reserved");
+            }
+            loop_.passes = static_cast<int>(llama_get_loop_passes(ctx_));
+            if (loop_.passes != loop_passes_ask_)
+                throw std::runtime_error("the context runs " + std::to_string(loop_.passes) + " passes, --llama-qwen35-loop-passes asked for " +
+                                         std::to_string(loop_passes_ask_) + ": the count did not take effect");
+            status_.loop_passes = loop_.passes;
+            log::info("load", "qwen35_loop: the context runs %d passes of the %d the file allows (a count that changes clears the cache and re-prefills)",
+                      loop_.passes, loop_.max);
+        } else if (loop_.present) {
+            loop_.passes      = static_cast<int>(llama_get_loop_passes(ctx_));
+            status_.loop_passes = loop_.passes;
+        }
+#endif
         comb_decoding_.assign(static_cast<size_t>(lanes_), false);
         comb_stalled_.assign(static_cast<size_t>(lanes_), false);
         // context checkpoints only where llama.cpp makes them: a memory that
         // cannot remove a partial sequence (recurrent, or the recurrent part
-        // of a hybrid). An attention-only cache trims, and its PARTIAL_ONLY
-        // state would be the whole KV
+        // of a hybrid, or the SWA window when it is window-sized). An
+        // attention-only full-size cache trims, and its PARTIAL_ONLY state
+        // would be the whole KV
         ckpt_max_  = cfg.llama_checkpoints;
         ckpt_step_ = static_cast<size_t>(std::max(cfg.llama_checkpoint_step, 1));
-        const bool can_snapshot = llama_model_is_hybrid(model_) || llama_model_is_recurrent(model_);
+        const bool can_snapshot = llama_model_is_hybrid(model_) || llama_model_is_recurrent(model_) ||
+                                  (swa_window_ && n_swa_ > 0);
         if (const std::string no = checkpoints_refusal(cfg.llama_checkpoints_asked, can_snapshot, a); !no.empty())
             throw std::runtime_error(no);
         ckpt_on_   = ckpt_max_ > 0 && can_snapshot;
+        // a q8_0 / q4_0 K/V restore of sliding-window cells writes no bytes on OpenCL
+        // without contrib/llama.cpp 0209 (core/swa_window.h); a binary built against a
+        // llama.cpp tree without it keeps 1.8.1's refusal: no checkpoints, and the
+        // prompt is re-read where it would have resumed. The llama engine runs on the
+        // OpenCL device it picked (devs_, the build's one GPU backend)
+        {
+            const auto q4q8 = [](ggml_type t) { return t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_0; };
+            ckpt_stale_ = swa_ckpt_restore_refused(n_swa_, !devs_.empty() && devs_[0] != nullptr,
+                                                   q4q8(cp.type_k), q4q8(cp.type_v), kKvViewWrites);
+            if (ckpt_stale_ && ckpt_on_) {
+                ckpt_on_ = false;
+                log::warn("load", "context checkpoints: off for this start. A sliding-window cache at %s K / %s V "
+                                  "cannot be restored on OpenCL by this build: its llama.cpp lacks contrib/llama.cpp "
+                                  "patch 0209 (the cells' bytes would not be written back); a follow-up that changes "
+                                  "earlier text re-reads the whole prompt. f16 K/V keeps checkpoints",
+                          ggml_type_name(cp.type_k), ggml_type_name(cp.type_v));
+            }
+#if defined(ARCINT_ASSUME_KV_VIEW_WRITES) && !defined(ARCINT_LLAMA_KV_VIEW_WRITES)
+            if (ckpt_on_ && n_swa_ > 0 && (q4q8(cp.type_k) || q4q8(cp.type_v)))
+                log::warn("load", "RED-CASE BUILD (ARCINT_ASSUME_KV_VIEW_WRITES): q8_0 / q4_0 sliding-window "
+                                  "checkpoints are restored although this llama.cpp lacks patch 0209; a restore "
+                                  "brings back positions and not bytes. Not for serving");
+#endif
+        }
         if (ckpt_max_ > 0 && !can_snapshot)
             log::info("load", "context checkpoints: none, a '%s' model has no recurrent memory; its attention cache trims", a.c_str());
+        // the baseline the save's guard compares against: the partial state of an
+        // empty lane. It holds the recurrent headers and no SWA cell, so a
+        // checkpoint whose size does not exceed it carries no sliding-window state
+        if (ckpt_on_ && swa_window_ && n_swa_ > 0)
+            ckpt_empty_bytes_ = llama_state_seq_get_size_ext(ctx_, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         n_ubatch_  = static_cast<int>(cp.n_ubatch);
         ckpts_.resize(static_cast<size_t>(lanes_));
 
@@ -1173,27 +1395,44 @@ public:
             log::info("load", "chat template: %zu bytes from --chat-template-file (the embedded one is not used)",
                       cfg.chat_template_text.size());
         } else if (tmpl == nullptr) {
-            // --tts: the audio-generation backbone (Qwen3-TTS) ships no chat
-            // template; its prompt is built by libmtmd's gen pipeline (text +
-            // codec language), not from these messages. Fall back to ChatML so
-            // a stray chat request renders rather than crashes — the speech
-            // routes are the unit's own contract.
-            // Llama 2 7B (the GPU tables' base model) ships none either; its route is
-            // the token-id /v1/completions.
-            if (!cfg.tts && !llama2_7b_)
-                throw std::runtime_error(log::format("%s carries no chat template", cfg.gguf_path.c_str()));
-            log::warn("load", "%s carries no chat template: using the ChatML fallback for a stray chat request",
-                      cfg.gguf_path.c_str());
-            // static: tmpl points into it and is copied after this block ends
-            static const std::string chatml_fallback =
-                "{% for message in messages %}" + std::string(markers::kTurnStart) +
-                "{{ message['role'] }}\n{{ message['content'] }}" + std::string(markers::kTurnEnd) +
-                "\n{% endfor %}{% if add_generation_prompt %}" + std::string(markers::kTurnStart) +
-                "assistant\n{% endif %}";
-            tmpl = chatml_fallback.c_str();
-            template_source_ = "chatml-fallback";
+            // A "runs" model without a template: no ChatML guess. The chat routes answer a 400
+            // naming the cause; /v1/completions (token ids and text) serves. The template object
+            // is still built from empty text so /props' capability read does not crash; no chat
+            // request can reach it (handlers.cpp's has_chat_template gate).
+            // The tier's question alone, not the dialect's: with NO template there is nothing
+            // that could carry call framing, so the 400 path stands for every runs dialect.
+            if (!cfg.tts && !llama2_7b_ && tier_ == AdmissionTier::Runs) {
+                status_.has_chat_template = false;
+                template_source_ = "none";
+                log::warn("load", "%s carries no chat template: chat routes answer 400 ('%s'), /v1/completions "
+                          "serves; no ChatML guess", cfg.gguf_path.c_str(),
+                          runs_no_chat_template_refusal().c_str());
+            } else {
+                // --tts: the audio-generation backbone (Qwen3-TTS) ships no chat
+                // template; its prompt is built by libmtmd's gen pipeline (text +
+                // codec language), not from these messages. Fall back to ChatML so
+                // a stray chat request renders rather than crashes — the speech
+                // routes are the unit's own contract.
+                // Llama 2 7B (the GPU tables' base model) ships none either; its route is
+                // the token-id /v1/completions.
+                if (!cfg.tts && !llama2_7b_)
+                    throw std::runtime_error(log::format("%s carries no chat template", cfg.gguf_path.c_str()));
+                log::warn("load", "%s carries no chat template: using the ChatML fallback for a stray chat request",
+                          cfg.gguf_path.c_str());
+                // static: tmpl points into it and is copied after this block ends
+                static const std::string chatml_fallback =
+                    "{% for message in messages %}" + std::string(markers::kTurnStart) +
+                    "{{ message['role'] }}\n{{ message['content'] }}" + std::string(markers::kTurnEnd) +
+                    "\n{% endfor %}{% if add_generation_prompt %}" + std::string(markers::kTurnStart) +
+                    "assistant\n{% endif %}";
+                tmpl = chatml_fallback.c_str();
+                template_source_ = "chatml-fallback";
+            }
         }
-        template_src_ = tmpl;
+        // a "runs" model with no template has no text to carry: the empty source builds the
+        // template object (so /props' capability read is safe), and no chat request reaches it
+        template_src_ = chat_template_text(tmpl);
+        status_.has_chat_template = template_source_ != "none";
         // A model without a BOS (or EOS) token reports LLAMA_TOKEN_NULL (-1), and
         // llama_vocab_get_text(-1) throws a range error (Inkling 2 Mini has no BOS):
         // the template then sees an empty string, as for a token without text.
@@ -1211,7 +1450,22 @@ public:
         // served body's dump admit valid UTF-8 only; a vocabulary or template
         // whose text is not will never build the material. One pass over the
         // vocabulary's text at load; Qwen vocabularies pass it.
-        if (dialect_.gemma4() || dialect_.inkling()) {
+        if (template_source_ == "none") {
+            // Carried from the branch above: the unit serves no chat template at all, so no
+            // dialect's framing is there to build from. Chat routes answer 400.
+            material_failed_.store(true, std::memory_order_relaxed);
+            log::warn("load", "renderer material will not be built: the unit carries no chat "
+                              "template; token mode is off on this unit");
+        } else if (!runs_builds_renderer(tier_, dialect_)) {
+            // The "runs" tier builds no renderer material for a dialect whose call form the
+            // parser cannot know from the template: its parser rows advertise the Qwen call
+            // form, which an unknown model's output would not match. Token mode is off. A unit
+            // that speaks Harmony is the exception -- the same decision, in one line, in
+            // core/admission.cpp, and the start warning reads it from there.
+            material_failed_.store(true, std::memory_order_relaxed);
+            log::warn("load", "renderer material will not be built: the 'runs' tier parses no tool calls "
+                              "with this dialect; token mode is off on this unit");
+        } else if (dialect_.gemma4() || dialect_.inkling()) {
             // The gateway's renderer material carries the Qwen parser rows only
             // ("qwen3-coder/1"); advertising them for this model would be wrong.
             material_failed_.store(true, std::memory_order_relaxed);
@@ -1231,8 +1485,10 @@ public:
         }
         if (ckpt_on_) {
             user_start_ = tokenizer_->encode(user_start_text());
-            log::info("load", "context checkpoints: up to %d a lane, %zu tokens apart, user messages %s", ckpt_max_,
-                      ckpt_step_, user_start_.empty() ? "not found in the template" : "found");
+            log::info("load", "context checkpoints: up to %d a lane, %zu tokens apart, user messages %s%s%s", ckpt_max_,
+                      ckpt_step_, user_start_.empty() ? "not found in the template" : "found",
+                      swa_window_ && n_swa_ > 0 ? ", carrying the sliding window (empty state " : "",
+                      swa_window_ && n_swa_ > 0 ? log::format("%zu bytes)", ckpt_empty_bytes_).c_str() : "");
         }
 
         char desc[128] = {};
@@ -1243,8 +1499,16 @@ public:
         status_.loaded      = true;
         status_.n_ctx       = n_ctx_;
         status_.n_ctx_train = llama_model_n_ctx_train(model_);
-        // a looped model reports the weights' blocks here and the executed layers under /props "dory"
+        // a looped model reports the weights' blocks here and the executed layers under /props "dory";
+        // the looped 27B's executed count is its slot space, so the same choice, and /props "qwen35_loop"
+        // carries the reserve's rows
+#ifdef ARCINT_LLAMA_DORY
+        status_.n_layer =
+            status_.dory_present ? status_.dory.physical_layers
+                                 : (status_.loop_present ? llama_model_n_layer_physical(model_) : llama_model_n_layer(model_));
+#else
         status_.n_layer     = status_.dory_present ? status_.dory.physical_layers : llama_model_n_layer(model_);
+#endif
         status_.weights_bytes = llama_model_size(model_);
         status_.kv_precision  = llama_kv_dtype(cfg);
         status_.kv_stream.resident_mib = cfg.llama_kv_resident_mib;
@@ -1261,6 +1525,8 @@ public:
             status_.quant       = b == std::string::npos ? std::string() : d_s.substr(b + 1);
         }
         status_.dialect = dialect_;
+        status_.admission_tier = admission_tier_name(tier_);
+        status_.checkpoints    = checkpoints_status(ckpt_max_, can_snapshot, ckpt_stale_);
         SamplerDefaults d;
         d.temperature        = 0.7f;
         d.top_p              = 0.8f;
@@ -1387,6 +1653,241 @@ public:
                 log::warn("load", "tts: no enabled voice in %s: /v1/audio/speech refuses every voice until one "
                                   "is enrolled (tools/tts_enrol.py)", cfg.tts_profiles.c_str());
         }
+        // The spill guard: what libllama placed on the card(s) and on the host, by
+        // kind, from its own accounting; the card's total from the driver's xe region figure (OpenCL's
+        // global size only as a logged fallback); and the start decision. This runs after every load-time
+        // device allocation: the target context, a second MTP/DFlash model and its context, the draft head's
+        // rows, the expert cache's slots/Q8_0 banks/gather mirror/loan tail, and the projector. Host-resident
+        // bytes by design (a pinned expert bank, host buffers) are their own line and never a refusal
+        // reason: only the device demand plus the request-growth margin and the other clients' share is
+        // bounded. The allocations come out of the driver's region total, which is why that figure is the
+        // budget. A part that is not known before the first request (the OpenCL scratch preallocations, the
+        // bank-stream ring, the loan's request-time reserve) is in the margin, measured on a card; anything
+        // the process holds on the card above the known demand is the fdinfo residual term below.
+        {
+            std::vector<size_t> card_weights(cards.size(), 0), card_context(cards.size(), 0),
+                                card_compute(cards.size(), 0), card_cache(cards.size(), 0),
+                                card_draft(cards.size(), 0);
+            std::vector<int> card_ec(cards.size(), -1);   // the cache index on each card
+            auto card_of = [&](ggml_backend_dev_t dev) {
+                for (size_t i = 0; i < cards.size(); ++i)
+                    if (devs_[i] == dev) return i;
+                return size_t{0};   // a buffer the pick cannot name: card 0's worst case
+            };
+            for (const auto& [buft, d] : llama_get_memory_breakdown(ctx_)) {
+                if (buft == nullptr) continue;
+                if (ggml_backend_buft_is_host(buft)) { status_.mem_host += d.total(); continue; }
+                const size_t ci = card_of(ggml_backend_buft_get_device(buft));
+                card_weights[ci] += d.model;
+                card_context[ci] += d.context;
+                card_compute[ci] += d.compute;
+                status_.mem_device_weights += d.model;
+                status_.mem_device_context += d.context;
+                status_.mem_device_compute += d.compute;
+            }
+            // the drafter is a second context and, when --llama-mtp-gguf/-dflash names a file, a
+            // second model; the MTP head rows are its own buffer. An MTP context built on the target
+            // model (no head file) reports the target's weights again, so only its context and compute
+            // terms are new here; the model's weights stay the target's line above.
+            const bool draft_shares_model = !cfg.llama_mtp_gguf.empty() ? false : (cfg.llama_mtp > 0 && !cfg.llama_dflash_on());
+            size_t head_ci = cards.empty() ? 0 : cards.size() - 1;
+            const llama_context* dctx = spec_ ? spec_->draft_context() : nullptr;
+            if (dctx != nullptr) {
+                for (const auto& [buft, d] : llama_get_memory_breakdown(dctx)) {
+                    if (buft == nullptr) continue;
+                    if (ggml_backend_buft_is_host(buft)) {
+                        // a draft context on the target model would repeat the target's host buffers
+                        if (!draft_shares_model) status_.mem_host += d.total();
+                        continue;
+                    }
+                    const size_t ci = card_of(ggml_backend_buft_get_device(buft));
+                    head_ci         = ci;
+                    // an MTP context built on the target model reports the target's weights again:
+                    // only its own context and compute are new; a separate head model adds its weights
+                    const size_t n = d.context + d.compute + (draft_shares_model ? 0 : d.model);
+                    card_draft[ci] += n;
+                    status_.mem_draft_device += n;
+                }
+                if (spec_) {
+                    const size_t hb = spec_->draft_head_device_bytes();
+                    card_draft[head_ci] += hb;
+                    status_.mem_draft_device += hb;
+                }
+            }
+            // the expert cache's own on-card figure: its slots, the Q8_0 banks, the gather mirror and the
+            // loan's tail buffer. It is allocated by llama-expert-cache.cpp outside the breakdown.
+#ifdef ARCINT_LLAMA_EXPERT_CACHE
+            {
+                const int n_ec = llama_model_expert_cache_count(model_);
+                for (int k = 0; k < n_ec; ++k) {
+                    llama_expert_cache_info ei{};
+                    if (!llama_model_expert_cache_info_dev(model_, k, &ei)) continue;
+                    size_t ci = 0;
+                    const char* dn = llama_model_expert_cache_device(model_, k);
+                    if (dn != nullptr)
+                        for (size_t i = 0; i < cards.size(); ++i)
+                            if (ggml_backend_dev_name(devs_[i]) == std::string(dn)) ci = i;
+                    card_cache[ci] += ei.bytes;
+                    card_ec[ci] = k;
+                    status_.mem_cache_device += ei.bytes;
+                }
+            }
+#endif
+            bool worst_allowed = false;
+            int worst_rank = 0;   // 0 fits, 1 allowed-spill, 2 refused
+            size_t worst_card = 0;
+            // the budget the operator accepts (0: off), and the host figure that must cover it:
+            // a spill is xe's shmem, outside this process's RSS and cgroup, so only the host's
+            // MemAvailable bounds it (0 when /proc/meminfo cannot be read: the guard refuses).
+            const size_t spill_budget = spill_budget_bytes(cfg.llama_allow_spill_gib);
+            const size_t host_available = host_mem_available_bytes("/proc/meminfo");
+            std::vector<size_t> card_totals(cards.size(), 0);
+            std::vector<llama_card_memory_data> card_cms(cards.size());
+            std::vector<SpillDecision> card_decs;
+            std::vector<CardMemoryStatus> card_cards;
+            for (size_t i = 0; i < cards.size(); ++i) {
+                llama_card_memory_data cm{};
+                const bool driver = llama_device_card_memory(devs_[i], &cm) && cm.driver;
+                const size_t total = driver ? cm.total : static_cast<size_t>(cards[i].mem_bytes);
+                if (!driver)
+                    log::warn("load", "spill guard: the driver's card figure is not available on %s (%s); using OpenCL's "
+                              "%.0f MiB, which is not the figure allocations come out of",
+                              cards[i].name.c_str(), cm.why[0] ? cm.why : "no reason", total / (1024.0 * 1024.0));
+                const size_t other = (cm.used_known && cm.process_vram0 > 0 && cm.used > cm.process_vram0)
+                                         ? cm.used - cm.process_vram0 : 0;
+                if (driver && !cm.used_known)
+                    log::warn("load", "spill guard: the driver's used is not a figure on %s (%s); the other clients' share "
+                              "stays 0 and the total still bounds the start", cards[i].name.c_str(), cm.why);
+                SpillFacts f;
+                f.weights          = card_weights[i];
+                f.context          = card_context[i];
+                f.compute          = card_compute[i];
+                f.cache_device     = card_cache[i];
+                f.cache_flag_mib   = i < cfg.llama_expert_cache_mib_dev.size()
+                                         ? static_cast<size_t>(cfg.llama_expert_cache_mib_dev[i])
+                                         : static_cast<size_t>(cfg.llama_expert_cache_mib);
+                if (card_ec[i] >= 0)
+                    f.cache_project = [this, k = card_ec[i]](size_t flag_mib) {
+                        return llama_model_expert_cache_projected_bytes(model_, k, cache_flag_bytes(flag_mib));
+                    };
+                f.draft_device     = card_draft[i];
+                // informational only: the breakdown's host buffers and the cache's pinned banks are
+                // disjoint (the cache's bbank/b_lendbank are allocated by llama-expert-cache.cpp, not
+                // registered in the model's breakdown), and neither is a refusal term.
+                f.host_by_design   = status_.mem_host + status_.mem_host_banks;
+                f.card_total       = total;
+                f.card_from_driver = driver;
+                f.process_vram0    = cm.process_vram0;
+                f.other_clients    = other;
+                f.n_ctx            = n_ctx_;
+                f.spill_budget     = spill_budget;
+                f.host_available   = host_available;
+                const SpillDecision dec = spill_guard(f);
+                card_totals[i] = total;
+                card_cms[i]    = cm;
+                card_decs.push_back(dec);
+                CardMemoryStatus cs;
+                cs.total = total;
+                cs.weights = card_weights[i];
+                cs.context = card_context[i];
+                cs.compute = card_compute[i];
+                cs.cache = card_cache[i];
+                cs.draft = card_draft[i];
+                cs.other = other;
+                cs.unlisted = dec.unlisted;
+                cs.driver = driver;
+                cs.fits = dec.fits;
+                cs.fit_n_ctx = dec.fit_n_ctx;
+                cs.fit_cache = dec.fit_cache;
+                cs.fit_cache_flag_mib = dec.fit_cache_flag_mib;
+                cs.verdict = dec.fits ? "fits" : (dec.refuse ? "refused" : "allowed-spill");
+                card_cards.push_back(cs);
+                const int rank = dec.refuse ? 2 : (dec.fits ? 0 : 1);
+                if (rank > worst_rank) { worst_rank = rank; worst_card = i; }
+                if (i == 0) {
+                    status_.mem_card             = total;
+                    status_.mem_card_from_driver = driver;
+                    status_.mem_used_known       = cm.used_known;
+                    status_.mem_driver_used      = cm.used;
+                    status_.mem_process_vram0    = cm.process_vram0;
+                    status_.mem_other_clients    = other;
+                    status_.mem_unlisted         = dec.unlisted;
+                    status_.mem_growth_margin    = f.margin;
+                    status_.mem_spill_fits       = dec.fits;
+                    status_.mem_spill_refused    = dec.refuse;
+                    status_.mem_fit_n_ctx        = dec.fit_n_ctx;
+                    status_.mem_fit_cache        = dec.fit_cache;
+                    status_.mem_fit_cache_flag_mib = dec.fit_cache_flag_mib;
+                    status_.mem_spill_verdict    = dec.fits ? "fits" : (dec.refuse ? "refused" : "allowed-spill");
+                }
+                if (!dec.fits) {
+                    if (dec.refuse) {
+                        log::error("load", "%s", dec.text.c_str());
+                        throw std::runtime_error(dec.text);
+                    }
+                    worst_allowed = true;
+                    log::warn("load", "%s", dec.text.c_str());
+                } else {
+                    log::info("load", "%s", dec.text.c_str());
+                }
+            }
+            // /props reports the worst card's figures and verdict, not card 0's on a split
+            status_.mem_worst_card = static_cast<int>(worst_card);
+            const llama_card_memory_data& wcm = card_cms[worst_card];
+            const SpillDecision&           wdec = card_decs[worst_card];
+            const CardMemoryStatus&        wcs = card_cards[worst_card];
+            status_.mem_card             = wcs.total;
+            status_.mem_card_from_driver = wcs.driver;
+            status_.mem_device_weights   = wcs.weights;
+            status_.mem_device_context   = wcs.context;
+            status_.mem_device_compute   = wcs.compute;
+            status_.mem_cache_device     = wcs.cache;
+            status_.mem_draft_device     = wcs.draft;
+            status_.mem_other_clients    = wcs.other;
+            status_.mem_used_known       = wcm.used_known;
+            status_.mem_driver_used      = wcm.used;
+            status_.mem_process_vram0    = wcm.process_vram0;
+            status_.mem_spill_fits       = wdec.fits;
+            status_.mem_spill_refused    = wdec.refuse;
+            status_.mem_fit_n_ctx        = wdec.fit_n_ctx;
+            status_.mem_fit_cache        = wdec.fit_cache;
+            status_.mem_fit_cache_flag_mib = wdec.fit_cache_flag_mib;
+            status_.mem_unlisted         = wcs.unlisted;
+            status_.mem_growth_margin    = kSpillGrowthMarginBytes;
+            status_.mem_cards            = std::move(card_cards);
+            if (worst_rank == 2) status_.mem_spill_verdict = "refused";
+            else if (worst_rank == 1) status_.mem_spill_verdict = "allowed-spill";
+            else status_.mem_spill_verdict = "fits";
+            const double mib = 1024.0 * 1024.0;
+            const size_t dev = status_.mem_device_weights + status_.mem_device_context + status_.mem_device_compute;
+            log::info("load", "device memory (libllama's accounting): weights %.0f MiB, context %.0f MiB, compute %.0f MiB = %.0f MiB of the card's %.0f MiB (%.1f %%); expert cache %.0f MiB on the card; draft/head %.0f MiB; process device outside the breakdown %.0f MiB; host buffers %.0f MiB; pinned expert banks %.0f MiB by design (disjoint from the host buffers: the cache's banks are allocated outside the breakdown; neither is a refusal term)",
+                      status_.mem_device_weights / mib, status_.mem_device_context / mib, status_.mem_device_compute / mib,
+                      dev / mib, status_.mem_card / mib, status_.mem_card ? 100.0 * dev / status_.mem_card : 0.0,
+                      status_.mem_cache_device / mib, status_.mem_draft_device / mib, status_.mem_unlisted / mib,
+                      status_.mem_host / mib, status_.mem_host_banks / mib);
+            if (worst_allowed)
+                log::warn("load", "the spill guard's verdict is allowed-spill: --llama-allow-spill %zu GiB covers the "
+                          "%.1f GiB this start spills and the host can cover the budget (MemAvailable %.1f GiB)",
+                          cfg.llama_allow_spill_gib,
+                          static_cast<double>(card_decs[worst_card].overshoot) / (1024.0 * 1024.0 * 1024.0),
+                          static_cast<double>(host_available) / (1024.0 * 1024.0 * 1024.0));
+        }
+        // The "runs" tier's start warning (operator 2026-11-23): no promise, and the operator
+        // should read the downgrades, the CPU-side placements and the graph splits at start.
+        // The downgrade keys are the process's; their occurrence count is the CPU-side path's
+        // placements. Graph splits are the reserve's own counts (patch 0160).
+        if (tier_ == AdmissionTier::Runs) {
+            const auto dg = downgrades();
+            int keys = static_cast<int>(dg.size());
+            uint64_t occ = 0;
+            for (const auto& d : dg) occ += d.second;
+            llama_graph_stats gs{};
+            llama_context_graph_stats(ctx_, &gs);
+            log::warn("load", "%s",
+                      runs_start_warning(tier_, keys, occ, gs.n_splits_pp, gs.n_splits_tg, dialect_).c_str());
+        } else {
+            log::info("load", "admission: %s", admission_tier_name(tier_));
+        }
         // feyntalk W6a review finding 3: the material is NOT built here. The
         // load keeps the artifact path; the first GET or the first token-mode
         // request builds it once (thread-safe) and caches the serialized body.
@@ -1402,7 +1903,7 @@ public:
                   desc, arch, static_cast<double>(llama_model_size(model_)) / (1u << 30), card_names.c_str(),
                   split ? "devices" : "device", cl_ids.c_str(),
                   seconds_since(t_load), lane_desc.c_str(),
-                  n_draft_ > 0 ? log::format("; %s drafts up to %d", dflash_ ? "DFlash2" : "MTP", n_draft_).c_str() : "");
+                  n_draft_ > 0 ? log::format("; %s drafts up to %d", dspark_ ? "DSpark" : dflash_ ? "DFlash2" : "MTP", n_draft_).c_str() : "");
         if (named_) {
             // one line per lane, and the pool they share
             for (int i = 0; i < lanes_; ++i)
@@ -1468,24 +1969,23 @@ public:
                                                    return p.first >= 0 || p.second >= 0;
                                                });
             const ToolCallTags& tags = tool_call_tags();
-            auto ids_of = [&](std::string_view tag) {
-                json ids = json::array();
-                for (int id : tokenizer_->special_ids(tag)) ids.push_back(id);
-                return ids;
-            };
-            parts.special_tokens = {{"think", think},
-                                    {"think_extended", think_extended},
-                                    {"tool_call", {{"open_ids", ids_of(tags.open)},
-                                                   {"close_ids", ids_of(tags.close)},
-                                                   {"open_text", std::string(tags.open)},
-                                                   {"close_text", std::string(tags.close)},
-                                                   {"fn_open", std::string(tags.fn_open)},
-                                                   {"fn_close", std::string(tags.fn_close)},
-                                                   {"param_open", std::string(tags.param_open)},
-                                                   {"param_end", std::string(tags.param_end)}}}};
+            // The call rows: the ids are the vocabulary's, read through the same
+            // `special_ids` the token stream reads its own channel and message
+            // ids with, so the material names no marker the stream does not.
+            const CallMaterial calls = build_call_material(
+                status_.dialect, tags,
+                [&](std::string_view tag) { return tokenizer_->special_ids(tag); });
+            parts.special_tokens = {{"think", think}, {"think_extended", think_extended}};
+            parts.special_tokens.update(calls.special_tokens);
             parts.parser = {{"reasoning", think_ids ? "ids/1" : "tags/1"},
-                            {"tag_set", status_.dialect.extended() ? "extended" : "qwen"},
-                            {"tool_calls", "qwen3-coder/1"}};
+                            // The tag family this model's parser keys on. Harmony's framing is not
+                            // Qwen's, so the set names it rather than claiming qwen's call rows.
+                            {"tag_set", status_.dialect.harmony()  ? "harmony"
+                                         : status_.dialect.extended() ? "extended"
+                                                                     : "qwen"},
+                            // The call form the body is, not a guess: the tag rows name
+                            // "qwen3-coder/1", Harmony's framed blocks name "harmony/1".
+                            {"tool_calls", calls.tool_calls}};
             std::string why;
             json material = assemble_renderer_material(parts, &why);
             if (material.is_null()) {
@@ -1590,6 +2090,8 @@ public:
             case ChatDialect::Extended: return think_ids_ext_;
             case ChatDialect::Gemma4: return think_ids_gemma_;
             case ChatDialect::Inkling: return think_ids_inkling_;
+            case ChatDialect::Harmony: return think_ids_harmony_;
+            case ChatDialect::Neutral: return think_ids_neutral_;
             default: return think_ids_qwen_;
         }
     }
@@ -1649,6 +2151,9 @@ public:
                     // quotes), from the scan the render maps a client's level with;
                     // empty for a template that does not read the variable.
                     {"reasoning_effort_levels", template_reasoning_effort_levels(template_src_)},
+                    // The closed set the template guards the variable with (Qwen4's: it raises on
+                    // any other name): the route maps a level into it, or answers a 400 naming it.
+                    {"reasoning_effort_set", template_reasoning_effort_set(template_src_)},
                     // A template with its own effort map that raises on an unknown name
                     // (Inkling's): the request's level is checked against the list above
                     // and refused with a 400 naming it, before the render.
@@ -1664,7 +2169,8 @@ public:
 
     std::string render_chat(const ChatRequest& req) const override {
         minja::chat_template_inputs inputs;
-        inputs.messages = chat_messages_json(req, object_arguments());
+        inputs.messages = chat_messages_json(req, object_arguments(), dialect_.names_tool_results(),
+                                            dialect_.replays_reasoning_as_thinking());
         inputs.tools    = chat_tools_json(req);
         inputs.add_generation_prompt = true;
         // The one construction of the template context (core/chat.cpp): the
@@ -1697,6 +2203,16 @@ public:
                 }
             }
         } trace_flush_{ctx_, &mu_};
+        // The per-request identity of the work is set BEFORE the arms below hand the request to
+        // another path: a drafter arm (generate_spec) returns from its own function, and a line
+        // naming the loop's pass count must not depend on which arm answered (a served MTP arm
+        // used to lose the count: the arm returned before this was set).
+#ifdef ARCINT_LLAMA_LOOP_PASSES
+        // the looped 27B: the count this request runs at, the same way dory names its loop count in
+        // the response's stats line. The context holds it for the life of the process, so a request
+        // cannot ask for another one, and with the switch off it is the engine's default.
+        if (loop_.passes > 0) stats.loop_passes = loop_.passes;
+#endif
         if (!in.images.empty()) return generate_mm(in, slot, on_piece, stats);
         if (spec_) return generate_spec(in, slot, on_piece, stats);
         const int seq = std::min(std::max(slot, 0), lanes_ - 1);
@@ -1721,7 +2237,7 @@ public:
         prepare_think_ctx(in.sampler, cap, stats.prompt_tokens, sampler);
         prepare_think_mask(in, sampler);
         prepare_loop_guard(in, sampler);
-        const auto tool_grammar = prepare_tool_grammar(in, sampler);
+        const auto tool_grammar = prepare_tool_grammar(in, prompt, sampler);
 
         std::vector<int>&  have = slot_tokens_[static_cast<size_t>(seq)];
         std::vector<float> logits(n_vocab_);
@@ -1739,24 +2255,40 @@ public:
                 throw std::runtime_error(log::format("the slot loan's state is %s; refusing this request (a lent slot must never be read as an expert)",
                                                      llama_context_slot_loan_state(ctx_) ? llama_context_slot_loan_state(ctx_) : "unusable"));
 #endif
-            // The longest prefix this lane still holds is reused; one token is
-            // always run, for its logits. A recurrent state cannot step back:
-            // where llama.cpp refuses the partial removal the lane resumes from
-            // its newest checkpoint inside the prefix, else it starts over.
             // --llama-dory-max-loops: a slot whose cells were written at another count is dropped before the
             // match, so the whole prompt is prefilled at this request's count
             dory_prepare_locked(seq, in, have, stats);
-            size_t common = 0;
-            while (common < have.size() && common < prompt.size() && have[common] == prompt[common]) ++common;
+            // The longest prefix this lane still holds is reused, unless the
+            // request said cache_prompt false; one token is always run, for its
+            // logits. A recurrent state cannot step back: where llama.cpp
+            // refuses the partial removal the lane resumes from its newest
+            // checkpoint inside the prefix, else it starts over. A request with
+            // cache_prompt false never resumes from a checkpoint.
+            size_t common = kv_prefix_common(have, prompt, prompt.size(), in.cache_prompt);
             if (common == prompt.size()) --common;
             llama_memory_t mem = llama_get_memory(ctx_);
-            if (common < have.size() && !llama_memory_seq_rm(mem, seq, static_cast<llama_pos>(common), -1)) {
-                const Checkpoint* c = restore_ckpt_locked(seq, common);
-                if (c != nullptr && llama_memory_seq_rm(mem, seq, static_cast<llama_pos>(c->n_tokens), -1)) {
-                    common = c->n_tokens;
-                } else {
-                    llama_memory_seq_rm(mem, seq, -1, -1);
-                    common = 0;
+            if (common < have.size()) {
+                // --llama-swa-window: a window-sized SWA cache's trim is exact
+                // only when its retained history reaches the next query's
+                // window; otherwise llama.cpp's seq_rm would succeed and leave
+                // the window short, so the lane resumes from a checkpoint there
+                // (core/swa_window.h)
+                const bool swa_ok = !(swa_window_ && n_swa_ > 0) ||
+                                    swa_window_trim_complete(n_swa_, llama_memory_attn_seq_pos_min(mem, seq), common);
+                if (!swa_ok || !llama_memory_seq_rm(mem, seq, static_cast<llama_pos>(common), -1)) {
+                    const size_t       prefix = common;
+                    PrefixCheckpoint   ck     = PrefixCheckpoint::none;
+                    const Checkpoint*  c      = in.cache_prompt ? restore_ckpt_locked(seq, common) : nullptr;
+                    if (c != nullptr && llama_memory_seq_rm(mem, seq, static_cast<llama_pos>(c->n_tokens), -1)) {
+                        common = c->n_tokens;
+                        ck     = PrefixCheckpoint::restored;
+                    } else {
+                        if (c != nullptr) ck = PrefixCheckpoint::cut_refused;
+                        llama_memory_seq_rm(mem, seq, -1, -1);
+                        common = 0;
+                    }
+                    log::warn("slot", "%s", prefix_reuse_refused_line(seq, have.size(), prefix, swa_ok, false, ck,
+                                                                      common, prompt.size(), common).c_str());
                 }
             }
             drop_ckpts_after_locked(seq, common);
@@ -1781,6 +2313,7 @@ public:
                 stats.prefill_seconds = seconds_since(t_prefill);
                 return FinishReason::Abort;
             }
+            const FtracePhase ftp(GGML_FTRACE_PHASE_DECODE);
             if (!decode_locked(seq, &prompt.back(), 1, n_pre, true))
                 throw std::runtime_error("llama_decode failed during prefill");
             have.push_back(prompt.back());
@@ -1813,11 +2346,8 @@ public:
                 break;
             }
             if (is_stop_token(next)) break;
-            if (in.sampler.max_tokens >= 0 && stats.completion_tokens >= in.sampler.max_tokens) {
-                reason = FinishReason::Length;
-                break;
-            }
-            if (static_cast<int>(have.size()) + 1 >= cap) {
+            // max_tokens and the lane's context (exec/spec_depth.h)
+            if (!plain_may_emit(cap, have.size(), in.sampler.max_tokens, stats.completion_tokens)) {
                 reason = FinishReason::Length;
                 break;
             }
@@ -1834,6 +2364,7 @@ public:
             const auto t_fwd = clock_type::now();
             {
                 std::lock_guard<std::mutex> lk(mu_);
+                const FtracePhase ftp(GGML_FTRACE_PHASE_DECODE);
                 if (!decode_locked(seq, &next, 1, have.size(), true))
                     throw std::runtime_error("llama_decode failed during decode");
                 have.push_back(next);
@@ -1927,11 +2458,12 @@ public:
             seed = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
         }
         Sampler sampler(in.sampler, seed);
-        sampler.set_prompt(prompt_ids_raw(in, *tokenizer_));
+        const std::vector<int> prompt_text_ids = prompt_ids_raw(in, *tokenizer_);
+        sampler.set_prompt(prompt_text_ids);
         prepare_think_ctx(in.sampler, cap, stats.prompt_tokens, sampler);
         prepare_think_mask(in, sampler);
         prepare_loop_guard(in, sampler);
-        const auto tool_grammar = prepare_tool_grammar(in, sampler);
+        const auto tool_grammar = prepare_tool_grammar(in, prompt_text_ids, sampler);
 
         std::vector<int>&  have   = slot_tokens_[static_cast<size_t>(seq)];
         std::vector<float> logits(n_vocab_);
@@ -2007,6 +2539,7 @@ public:
             const auto t_fwd = clock_type::now();
             {
                 std::lock_guard<std::mutex> lk(mu_);
+                const FtracePhase ftp(GGML_FTRACE_PHASE_DECODE);
                 if (!decode_locked(seq, &next, 1, have.size(), true))
                     throw std::runtime_error("llama_decode failed during decode");
                 copy_logits_locked(logits);
@@ -2094,7 +2627,16 @@ public:
         }
 
         std::unique_ptr<mtmd_helper::gen_audio>& pipe = tts_gen_[static_cast<size_t>(seq)];
-        if (!pipe) pipe = std::make_unique<mtmd_helper::gen_audio>(ctx_, mctx_);
+        if (!pipe) {
+            // as tools/server/server-context.cpp (slot.tts.ctx.init, then the validity check)
+            pipe = std::make_unique<mtmd_helper::gen_audio>();
+            pipe->init(ctx_, mctx_);
+            if (!pipe->valid()) {
+                pipe.reset();
+                error = "the context cannot run the audio generation of this model";
+                return false;
+            }
+        }
 
         Sampler sampler(in.sampler, sseed);
         mtmd_helper_gen_audio_inp inp{};
@@ -2327,7 +2869,7 @@ private:
         prepare_think_ctx(in.sampler, cap, stats.prompt_tokens, sampler);
         prepare_think_mask(in, sampler);
         prepare_loop_guard(in, sampler);
-        const auto tool_grammar = prepare_tool_grammar(in, sampler);
+        const auto tool_grammar = prepare_tool_grammar(in, prompt, sampler);
         std::vector<int>&  have = slot_tokens_[static_cast<size_t>(seq)];
         std::vector<float> rows;   // the verified rows' logits
 
@@ -2343,8 +2885,7 @@ private:
                 throw std::runtime_error(log::format("the slot loan's state is %s; refusing this request (a lent slot must never be read as an expert)",
                                                      llama_context_slot_loan_state(ctx_) ? llama_context_slot_loan_state(ctx_) : "unusable"));
 #endif
-            size_t common = 0;
-            while (common < have.size() && common < n_pre && have[common] == prompt[common]) ++common;
+            size_t common = kv_prefix_common(have, prompt, n_pre, in.cache_prompt);
             // ARCINT_MTP_CAPTURE (exec/mtp_capture.h): every prompt token must decode, or its rows
             // are missing from the capture; the lane starts empty (the same cut a diverging prompt takes)
             if (mtp_capture_on()) common = 0;
@@ -2354,13 +2895,27 @@ private:
                 // (llama.cpp leaves the memory untouched when it refuses);
                 // without one, or if the drafter's cut is refused, the lane
                 // clears. The drafter keeps what stands below the cut.
+                // --llama-swa-window: the same window rule as generate()'s;
+                // the target's trim rides spec_->seq_rm below
+                const bool swa_ok = !(swa_window_ && n_swa_ > 0) ||
+                                    swa_window_trim_complete(n_swa_, llama_memory_attn_seq_pos_min(llama_get_memory(ctx_), seq), common);
                 const Checkpoint* c = nullptr;
-                if (!llama_memory_seq_rm(llama_get_memory(ctx_), seq, static_cast<llama_pos>(common), -1)) {
-                    c      = restore_ckpt_locked(seq, common);
+                const size_t      prefix = common;
+                bool              target_refused = false;
+                if (!swa_ok || !llama_memory_seq_rm(llama_get_memory(ctx_), seq, static_cast<llama_pos>(common), -1)) {
+                    target_refused = true;
+                    c      = in.cache_prompt ? restore_ckpt_locked(seq, common) : nullptr;
                     common = c != nullptr ? c->n_tokens : 0;
                 }
-                if (!spec_->seq_rm(seq, common)) common = 0;
+                const bool spec_refused = !spec_->seq_rm(seq, common);
+                if (spec_refused) common = 0;
                 else if (c != nullptr) spec_->set_carried_state(seq, common, c->dft_state);
+                if (target_refused || spec_refused) {
+                    const PrefixCheckpoint ck = spec_refused || c == nullptr ? PrefixCheckpoint::none
+                                                                               : PrefixCheckpoint::restored;
+                    log::warn("slot", "%s", prefix_reuse_refused_line(seq, have.size(), prefix, swa_ok, spec_refused && !target_refused,
+                                                                      ck, common, n_pre + 1, common).c_str());
+                }
             }
             drop_ckpts_after_locked(seq, common);
             have.resize(common);
@@ -2377,6 +2932,11 @@ private:
             }
         }
         stats.prefill_seconds = seconds_since(t_prefill);
+        // the drafter's failed checkpoint restores, cumulative (the decode line shows them when non-zero)
+        {
+            std::lock_guard<std::mutex> lk(mu_);   // the counters change under mu_ (set_carried_state)
+            stats.dflash_lane_failures = spec_->state_failures();
+        }
 
         // ------------------------------------------------------------- decode
         const auto   t_decode = clock_type::now();
@@ -2410,16 +2970,17 @@ private:
                 reason            = FinishReason::Abort;
                 break;
             }
-            if (static_cast<int>(have.size()) + 1 >= cap) {
+            // the round's head (exec/spec_depth.h): Length at the lane's
+            // context, else the tokens that may still be emitted, the plain
+            // loop's max_tokens and context checks; the verify of 1 + n_max
+            // then ends below the lane's cap, so a lane's cells never reach
+            // into the other lanes' share of the pool
+            const SpecRoundHead head = spec_round_head(cap, have.size(), in.sampler.max_tokens, stats.completion_tokens);
+            if (head.length) {
                 reason = FinishReason::Length;
                 break;
             }
-            // tokens that may still be emitted: the plain loop's max_tokens
-            // and context checks (it emits a token while have + 1 < cap); the
-            // verify of 1 + n_max then ends below the lane's cap, so a lane's
-            // cells never reach into the other lanes' share of the pool
-            int budget = cap - static_cast<int>(have.size()) - 2;
-            if (in.sampler.max_tokens >= 0) budget = std::min(budget, in.sampler.max_tokens - stats.completion_tokens);
+            const int budget = head.budget;
             // the round's own bookkeeping: its start, the depth it starts at, and
             // the start-to-start time the trace records (the doc's open question)
             const size_t pos0 = have.size();
@@ -2463,8 +3024,9 @@ private:
 #endif
             double     emit_s = 0.0;
             // llava: the verify walk samples each row with the sampler state as
-            // of that token -- sample(), then emit (which feeds observe_think),
-            // then walk_verify's own observe(token) before the next row. So a
+            // of that token -- sample(), then emit (which decodes and hands on
+            // the piece), then walk_verify's own observe(token, piece), the
+            // token's one observation, before the next row. So a
             // closer inside the verified span switches the following draws to
             // the answer row exactly as it would in the plain loop; observe()
             // counts the closer as the answer history's edge (not into it) and
@@ -2493,13 +3055,12 @@ private:
             const VerifyWalk w = walk_verify(
                 rows.data(), batch.size(), n_vocab_, draft, sampler, budget,
                 [&](int tok) { return is_stop(in.sampler, tok); },
-                [&](int tok) {
-                    const auto    t_emit = clock_type::now();
-                    const std::string piece = tokenizer_->decode_one(tok);
+                [&](int tok, std::string& piece) {
+                    const auto t_emit = clock_type::now();
+                    piece             = tokenizer_->decode_one(tok);
                     const Control ctl = on_piece(piece, tok);
                     emit_s += seconds_since(t_emit);
-                    sampler.observe_think(tok, piece);
-                    return ctl;
+                    return ctl;   // the walk observes (tok, piece) once
                 });
             stats.decode_emit_seconds += emit_s;
             stats.decode_sample_seconds += seconds_since(t_walk) - emit_s;
@@ -2510,9 +3071,7 @@ private:
             if (log::enabled(log::Level::Debug))
                 log::debug("spec", "lane %d: verify at %zu: accepted %d/%zu, emitted %d", seq, have.size(), w.accepted,
                            draft.size(), w.emitted);
-            have.push_back(id_last);
-            have.insert(have.end(), draft.begin(), draft.begin() + w.accepted);
-            id_last = w.last;
+            spec_round_commit(have, id_last, draft, w);   // exec/verify_walk.h
             const auto t_r = clock_type::now();
             {
                 std::lock_guard<std::mutex> lk(mu_);
@@ -2664,6 +3223,7 @@ private:
             if (stop_requested(in) || (in.peer_alive && !in.peer_alive())) return false;
             size_t e = at;
             if (step(at, list.empty(), newest(), e)) save_ckpt_locked(seq, at);
+            const FtracePhase ftp(GGML_FTRACE_PHASE_PREFILL);
             if (!decode(prompt.data() + at, e - at, at))
                 throw std::runtime_error("llama_decode failed during prefill");
             have.insert(have.end(), prompt.begin() + static_cast<long>(at), prompt.begin() + static_cast<long>(e));
@@ -2674,13 +3234,14 @@ private:
 
     // A checkpoint of what `seq` holds after n_tokens tokens: only the part of
     // the memory llama.cpp cannot roll back (LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY:
-    // a hybrid model's recurrent state), in host memory, with the drafter's
-    // carried row. At most --llama-checkpoints; when full, llama.cpp's
-    // eviction: first the ones within the step of an earlier one that an
-    // earlier request made, then the oldest. One already at n_tokens is kept
-    // (the lane's tokens below it are unchanged, so is its state). Caller
-    // holds mu_.
+    // a hybrid model's recurrent state, and the SWA window when --llama-swa-window
+    // sizes the cache to it), in host memory, with the drafter's carried row.
+    // At most --llama-checkpoints; when full, llama.cpp's eviction: first the
+    // ones within the step of an earlier one that an earlier request made, then
+    // the oldest. One already at n_tokens is kept (the lane's tokens below it
+    // are unchanged, so is its state). Caller holds mu_.
     void save_ckpt_locked(int seq, size_t n_tokens) {
+        if (ckpt_stale_) return;   // never restorable without 0209 (core/swa_window.h)
         auto& list = ckpts_[static_cast<size_t>(seq)];
         while (!list.empty() && list.back().n_tokens > n_tokens) list.pop_back();
         if (!list.empty() && list.back().n_tokens == n_tokens) {
@@ -2695,6 +3256,20 @@ private:
         c.state.resize(size);
         if (llama_state_seq_get_data_ext(ctx_, c.state.data(), size, seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != size) {
             log::warn("slot", "lane %d: checkpoint at %zu tokens failed", seq, n_tokens);
+            return;
+        }
+        // --llama-swa-window: a lane's partial state must hold cells (its SWA
+        // window and, on a hybrid, the recurrent cell); the empty-lane baseline
+        // is headers only, so a state that does not exceed it carries nothing a
+        // restore could resume from. A hybrid's recurrent cell alone would pass
+        // this; that the SWA part is really in the blob is what
+        // tools/swa_ckpt_probe.cpp and the load's size line verify
+        if (swa_window_ && n_swa_ > 0 && ckpt_empty_bytes_ > 0 && n_tokens > 0 && size <= ckpt_empty_bytes_) {
+            if (!ckpt_no_swa_warned_) {
+                ckpt_no_swa_warned_ = true;
+                log::warn("slot", "lane %d: checkpoint at %zu tokens (%zu bytes) does not exceed the empty state's %zu bytes: it carries no cache state; dropping such checkpoints",
+                          seq, n_tokens, size, ckpt_empty_bytes_);
+            }
             return;
         }
         if (spec_) c.dft_state = spec_->carried_state(seq, n_tokens);
@@ -2717,16 +3292,23 @@ private:
     // when there is none or loading failed (the state is then undefined and
     // the caller clears the sequence). Caller holds mu_.
     const Checkpoint* restore_ckpt_locked(int seq, size_t limit) {
+        if (ckpt_stale_) {   // core/swa_window.h: without 0209, refused before any cell is touched
+            log::info("slot", "lane %d: nothing restored (a q8_0 / q4_0 sliding-window cache cannot be restored on "
+                              "OpenCL by this build, whose llama.cpp lacks patch 0209): full re-prefill", seq);
+            return nullptr;
+        }
         const auto& list = ckpts_[static_cast<size_t>(seq)];
         for (auto it = list.rbegin(); it != list.rend(); ++it) {
             if (it->n_tokens > limit) continue;
+            const auto t_restore = clock_type::now();
             if (llama_state_seq_set_data_ext(ctx_, it->state.data(), it->state.size(), seq,
                                              LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != it->state.size()) {
                 log::warn("slot", "lane %d: loading the checkpoint at %zu tokens failed", seq, it->n_tokens);
                 return nullptr;
             }
-            log::info("slot", "lane %d resumes from its checkpoint at %zu tokens (%.1f MiB)", seq, it->n_tokens,
-                      static_cast<double>(it->state.size()) / (1u << 20));
+            log::info("slot", "lane %d resumes from its checkpoint at %zu tokens (%.1f MiB, restored in %.1f ms)", seq,
+                      it->n_tokens, static_cast<double>(it->state.size()) / (1u << 20),
+                      seconds_since(t_restore) * 1000.0);
             return &*it;
         }
         return nullptr;
@@ -2763,6 +3345,9 @@ private:
             const std::vector<int> c = tokenizer_->special_ids(close);
             const int oid = o.size() == 1 ? o.front() : -1;
             const int cid = c.size() == 1 ? c.front() : -1;
+            // The neutral dialect splits by ids alone: a pair the vocabulary spells as text is
+            // not guessed at, so it is left out (the text fallback is absent there).
+            if (dialect.neutral() && (oid < 0 || cid < 0)) continue;
             ids.open_close_ids.emplace_back(oid, cid);
             if (oid >= 0) ids.open_ids.push_back(oid);
             if (cid >= 0) ids.close_ids.push_back(cid);
@@ -2819,14 +3404,35 @@ private:
     // masks, observe() accepts -- in the verify walk only the tokens it keeps,
     // so a rejected draft never reaches the grammar). Off (the default), or no
     // tools whose calls are parsed: nothing, today's path exactly.
-    std::unique_ptr<LlamaToolGrammar> prepare_tool_grammar(const GenerationInput& in, Sampler& sampler) const {
+    std::unique_ptr<LlamaToolGrammar> prepare_tool_grammar(const GenerationInput& in, const std::vector<int>& prompt,
+                                                           Sampler& sampler) const {
         if (!in.sampler.tool_grammar || in.tools.empty()) return nullptr;
-        // the grammar is the Qwen call form (core/toolgrammar.cpp): on a Gemma 4 model
-        // a request that asks for it is refused, not run against the wrong syntax
-        if (dialect_.gemma4() || dialect_.inkling())
+        // the "runs" tier has no promise for the call form: refused by tier for a request too,
+        // including a Qwen-dialect runs model whose template carries the form
+        if (!runs_may_use_tool_grammar(tier_))
+            throw InputError("tool_grammar: the 'runs' tier refuses the tool-call grammar; the call form is not promised");
+        // the grammar is the Qwen call form (core/toolgrammar.cpp) or Inkling's: on a
+        // Gemma 4 model a request that asks for it is refused, not run against the
+        // wrong syntax
+        if (dialect_.neutral())
+            throw InputError("tool_grammar: the neutral dialect parses no tool calls");
+        if (dialect_.gemma4())
             throw InputError("tool_grammar constrains the Qwen tool-call form; this model calls tools in its own form");
+        // Inkling: the grammar stays dormant while the model thinks (operator,
+        // 2026-11-26: the trigger fires outside the thinking block only), which
+        // rests on the think-block tracker seeing the block's opener, the header
+        // and <|content_thinking|>. A prompt that already ends with the header (an
+        // Inkling 1 template's generation prompt; Inkling 2 Mini's template has
+        // none) would hide the header from the tracker, so the thinking text would
+        // reach the trigger: refused, not run half-constrained. Read from the
+        // prompt's token ids (a request given as ids has no text), layout after
+        // the header ignored; called before the prefill, so a refusal costs none.
+        if (dialect_.inkling() &&
+            prompt_ends_with_inkling_header(prompt, [&](int id) { return tokenizer_->decode_one(id); }))
+            throw InputError("tool_grammar: the prompt ends with the assistant header (an Inkling 1 template's "
+                             "generation prompt); the Inkling call grammar needs the model to write the header");
         const auto t0 = clock_type::now();
-        auto       g  = std::make_unique<LlamaToolGrammar>(vocab_, in.tools, in.parallel_tool_calls);
+        auto       g  = std::make_unique<LlamaToolGrammar>(vocab_, in.tools, in.parallel_tool_calls, dialect_);
         log::verbose("grammar", "tool-call grammar: %zu tools, %zu bytes of GBNF, triggered by %s, built in %.1f ms",
                      in.tools.size(), g->gbnf().size(), g->trigger_is_token() ? "a token" : "a pattern",
                      seconds_since(t0) * 1e3);
@@ -2845,6 +3451,13 @@ private:
         sampler.set_constraint(nullptr);
         if (g == nullptr) return;
         stats.grammar_desyncs = g->desync();
+        if (g->late_trigger()) {
+            stats.grammar_late_think = 1;
+            // one line, no model text: the audit of the known limit
+            // (core/toolgrammar.h): the dormancy covers the first thinking block only
+            log::warn("grammar", "lane %d: the tool-call grammar triggered after a later thinking block opened in "
+                      "this turn (dormant only inside the first)", seq);
+        }
         log::info("grammar", "lane %d: tool-call grammar: %d draws masked%s", seq, g->rejections(),
                   g->broken() ? "; it gave up on a token outside it (error line above)" : "");
     }
@@ -2873,6 +3486,15 @@ private:
         if (c.ctx_closes || c.ctx_no_closer)
             log::info("context-guard", "lane %d: closed %d, no closer %d, forced at token %d", seq,
                       c.ctx_closes, c.ctx_no_closer, c.ctx_forced_index);
+        // -vv, one line a request, on every request (no detection needed): a
+        // decode path that feeds the think tracker once per emitted token
+        // shows observe calls == emitted, the plain loop and the verify walk
+        // alike.
+        if (log::enabled(log::Level::Debug)) {
+            const Sampler::ThinkFeedCounts f = sampler.think_feed_counts();
+            log::debug("think-tracker", "lane %d: observe calls %d, emitted %d (thinking %d)", seq,
+                       f.tracker_calls, f.emitted, f.thinking);
+        }
     }
 
     // One llama_decode of n tokens of `seq` at positions [pos, pos + n), with
@@ -2959,7 +3581,10 @@ private:
                 for (StepReq* q : reqs)
                     if (q->n_max > 0) dparts.push_back(DraftPart{ q->seq, q->id_last, q->pos, q->n_max, q->draft, q->probs });
                     else q->draft->clear();
-                if (!dparts.empty()) spec_->draft_multi(dparts.data(), dparts.size());
+                {
+                    const FtracePhase ftp(dflash_ ? GGML_FTRACE_PHASE_OTHER : GGML_FTRACE_PHASE_MTP);
+                    if (!dparts.empty()) spec_->draft_multi(dparts.data(), dparts.size());
+                }
                 t_p = seconds_since(t0);
                 const auto            t1 = clock_type::now();
                 std::vector<SpecPart> parts;
@@ -2969,6 +3594,8 @@ private:
                     q->batch->insert(q->batch->end(), q->draft->begin(), q->draft->end());
                     parts.push_back(SpecPart{ q->seq, q->batch->data(), q->batch->size(), q->pos, true });
                 }
+                // the rows below are read at the earlier parts' n summed: every part asks for all of its rows
+                spec_require_all_logits(parts.data(), parts.size());
                 // the rows of `idx` parts of `reqs`, decoded from batch offset 0
                 auto copy_rows = [&](const std::vector<StepReq*>& qs) {
                     size_t off = 0;
@@ -2984,6 +3611,7 @@ private:
                     }
                     return 0;
                 };
+                const FtracePhase ftp(dspark_ ? GGML_FTRACE_PHASE_DSPARK_VERIFY : GGML_FTRACE_PHASE_DECODE);
                 rc = spec_->decode_multi(parts.data(), parts.size());
                 if (rc == 0) rc = copy_rows(reqs);
                 for (StepReq* q : reqs) q->rc = rc;
@@ -2995,6 +3623,7 @@ private:
                     // the sequence ("inconsistent sequence positions", measured with an
                     // injected failure), that lane errors and generate_spec clears it
                     for (size_t k = 0; k < reqs.size(); ++k) {
+                        const FtracePhase ftp_k(dspark_ ? GGML_FTRACE_PHASE_DSPARK_VERIFY : GGML_FTRACE_PHASE_DECODE);
                         reqs[k]->rc = spec_->decode_multi(&parts[k], 1);
                         if (reqs[k]->rc == 0) reqs[k]->rc = copy_rows({ reqs[k] });
                     }
@@ -3071,18 +3700,33 @@ private:
             }
         }
 #endif
-        llama_batch b = llama_batch_init(static_cast<int32_t>(n), 0, 1);
-        for (size_t i = 0; i < n; ++i) {
-            b.token[i]     = toks[i];
-            b.pos[i]       = static_cast<llama_pos>(pos + i);
-            b.n_seq_id[i]  = 1;
-            b.seq_id[i][0] = seq;
-            b.logits[i]    = want_last && i + 1 == n;
+#ifdef ARCINT_LLAMA_LOOP_PASSES
+        // the context's count, set once at the load, and nothing here changes it: the only thing that
+        // loses it is a memory clear, which the loop series makes a no-op for this arch. A context
+        // that no longer runs the served count would be an unlogged serving difference at the answer.
+        if (loop_passes_ask_ > 0) {
+            const uint32_t here = llama_get_loop_passes(ctx_);
+            if (static_cast<int>(here) != loop_passes_ask_) {
+                log::error("llama", "the context runs %u passes, not the served %d", here, loop_passes_ask_);
+                return false;
+            }
         }
-        b.n_tokens  = static_cast<int32_t>(n);
-        const int r = llama_decode(ctx_, b);
-        llama_batch_free(b);
-        if (r != 0) log::error("llama", "llama_decode returned %d", r);
+#endif
+        llama_batch_ext* b = llama_batch_ext_init(ctx_);
+        for (size_t i = 0; i < n; ++i) {
+            const int32_t idx = llama_batch_ext_add_token(b, seq, toks[i]);
+            if (idx < 0) {
+                log::error("llama", "llama_batch_ext_add_token returned %d", idx);
+                llama_batch_ext_free(b);
+                return false;
+            }
+            const llama_pos p = static_cast<llama_pos>(pos + i);
+            llama_batch_ext_set_pos(b, idx, &p);
+            llama_batch_ext_set_output_logits(b, idx, want_last && i + 1 == n);
+        }
+        const int r = llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, b);
+        llama_batch_ext_free(b);
+        if (r != 0) log::error("llama", "llama_process returned %d", r);
         return r == 0;
     }
 
@@ -3114,13 +3758,22 @@ private:
 #ifdef ARCINT_LLAMA_SLOT_LOAN
         const size_t left = to > from ? to - from : 0;
         slot_loan::Scope loan(loan_rule_, loan_chunk_,
+#if defined(ARCINT_SLOT_LOAN_RED) && ARCINT_SLOT_LOAN_RED == 1
+                              [this](uint32_t chunk) -> bool {
+                                  // the red case (a card row): the loan goes out, then begin throws before it reports
+                                  (void) llama_context_slot_loan_begin(ctx_, chunk);
+                                  throw std::runtime_error("the red case: the slot loan's begin threw");
+                              },
+#else
                               [this](uint32_t chunk) { return llama_context_slot_loan_begin(ctx_, chunk); },
+#endif
                               [this]() { return llama_context_slot_loan_end(ctx_); });
         loan.begin(left);
+        // a begin that threw left the loan's state unknown: no prefill on it
+        if (loan.begin_threw()) throw std::runtime_error(slot_loan::failure_text(loan));
         if (!prefill(prompt, from, to, have)) return false;
         loan.end();   // before the caller's last-token decode: the refill's wait precedes it
-        if (!loan.ok())
-            throw std::runtime_error("the slot loan's refill did not get the slots back exactly; the decode would read wrong rows");
+        if (const char* why = slot_loan::failure_text(loan)) throw std::runtime_error(why);
         return true;
 #else
         return prefill(prompt, from, to, have);
@@ -3140,7 +3793,8 @@ private:
     llama_model*                          model_ = nullptr;
     llama_model*                          mtp_model_ = nullptr;   // --llama-mtp-gguf
     llama_model*                          dflash_model_ = nullptr;   // --llama-dflash-gguf
-    bool                                  dflash_    = false;     // the drafter is DFlash2's
+    bool                                  dflash_    = false;     // the drafter is a dflash GGUF's (DFlash2 or DSpark)
+    bool                                  dspark_    = false;     // ... and that drafter is Inkling 2's DSpark
     llama_context*                        ctx_   = nullptr;
 #ifdef ARCINT_MTMD
     mtmd_context*                         mctx_  = nullptr;   // --mmproj (libmtmd)
@@ -3176,7 +3830,11 @@ private:
     ThinkBlockIds                         think_ids_ext_;    // the full tag family
     ThinkBlockIds                         think_ids_gemma_;  // Gemma 4's channel
     ThinkBlockIds                         think_ids_inkling_;  // Inkling's message framing
+    ThinkBlockIds                         think_ids_harmony_;  // GPT-OSS's channel framing
+    ThinkBlockIds                         think_ids_neutral_;  // the "runs" tier: id-only tags
     ChatDialect                           dialect_;          // the admitted model's tags and call form
+    AdmissionTier                         tier_ = AdmissionTier::Runs;   // the admission decision's tier
+    AdmittedModel                         admitted_model_ = AdmittedModel::None;
     bool llama2_7b_ = false;           // the GPU tables' model: no chat template
     std::unique_ptr<minja::chat_template> template_;
     std::string                           template_src_;
@@ -3207,6 +3865,15 @@ private:
     bool                                  comb_leader_   = false;
     std::vector<bool>                     comb_decoding_;   // per lane: in its decode loop
     std::vector<bool>                     comb_stalled_;    // per lane: missed a round's deadline
+    // the looped 27B: the frame that sets the pass count once per context (patch 0415). The count
+    // belongs to the context, not to a lane and not to a request: dory keeps a per-lane value so a
+    // request can raise or lower it between decodes and a change clears that lane's memory. There is
+    // no per-request knob for the loop, and the geometry cannot answer whether a lane's cached GDN
+    // states already hold the recurrent span, so the count is fixed for the process and every lane's
+    // cells are written at it. want is the flag's number (0: off, the context keeps the engine's
+    // default), got is what llama_get_loop_passes answered after the set.
+    int                                   loop_passes_ask_ = 0;  // --llama-qwen35-loop-passes (0: off)
+    LoopServed                            loop_;                 // what the load installed and the context runs
     uint64_t                              n_combined_    = 0;   // steps shared with another lane's
     uint64_t                              n_uneven_      = 0;   // of them, verifies of different lengths
     std::chrono::microseconds             comb_wait_{ 20000 };
@@ -3223,7 +3890,12 @@ private:
     // --llama-checkpoints: per lane, the recurrent state at token counts the
     // lane's tokens still match, oldest first
     std::vector<std::vector<Checkpoint>>  ckpts_;
-    bool                                  ckpt_on_   = false;   // a hybrid or recurrent model, N > 0
+    bool                                  ckpt_on_   = false;   // a hybrid or recurrent model, or a window-sized SWA cache, N > 0
+    bool                                  ckpt_stale_ = false;   // q8_0/q4_0 SWA cells on OpenCL without 0209: no checkpoints (swa_window.h)
+    bool                                  swa_window_ = false;   // --llama-swa-window: the SWA cache holds n_swa + ubatch
+    int                                   n_swa_      = 0;       // llama_model_n_swa of the loaded model
+    size_t                                ckpt_empty_bytes_ = 0;   // a checkpoint's partial state of an empty lane: no SWA cells
+    bool                                  ckpt_no_swa_warned_ = false;   // one warning, not one a checkpoint
     bool                                  kv_stream_paged_ = false;   // the start probe: the card takes paged FA
     int                                   ckpt_max_  = 32;
     size_t                                ckpt_step_ = 8192;

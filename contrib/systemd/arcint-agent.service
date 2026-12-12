@@ -34,7 +34,7 @@
 # Since 1.4.3: 262,144 tokens (the model's trained length) with the gated
 # delta-net's rollback by replay (LLAMA_GDN_REPLAY=1, patches 0086/0087/0091),
 # which keeps one base state and small records instead of whole state copies:
-# 576 MiB less VRAM. Window 61: the needle at 40 % of a 254,970-token prompt
+# 576 MiB less VRAM. A card window: the needle at 40 % of a 254,970-token prompt
 # right, VRAM peak 24,199 MiB of 24,480, nothing evicted, acceptance task 10/10,
 # a verify's cost unchanged. Back: drop the Environment line, --n-ctx 245760.
 #

@@ -129,7 +129,7 @@ arm through `tools/imggen_gate.py` with its `arm.json`.
 | # | criterion | state |
 |---|---|---|
 | B1 | A profile per op and step on the card, the first step separate | **met**: `tools/imggen_profile.py` on a `GGML_OPENCL_PROFILING` build, an 8-step and a 1-step run at 1024²; the difference is 2,131 ms of device time a step against a 2.14 s wall step (the step is device-bound) |
-| B2 | Every kernel above 10 % of a step's time set against its measured ceiling or open as a campaign | **met by the second branch**: one kernel is above 10 %, 0058's `kernel_mul_mm_q8_0_f16` at **69 %** of a 1024² step (1,470 ms, ≈ 33.5 TFLOP/s, 34 % of the B60's XMX f16 peak against the operator's 70 % bar); its tile search is open in `docs/campaigns/imggen-q8_0-xmx-gemm.md`. Next: the DPAS attention 8.3 %, everything else under 4 %. Per image, the VAE decode (6.3 s at 1024² with the direct conv) |
+| B2 | Every kernel above 10 % of a step's time set against its measured ceiling or open as a campaign | **met by the second branch**: one kernel is above 10 %, 0058's `kernel_mul_mm_q8_0_f16` at **69 %** of a 1024² step (1,470 ms, ≈ 33.5 TFLOP/s, 34 % of the B60's XMX f16 peak against the operator's 70 % bar); its tile search is open in `docs/campaigns/imggen-q8_0-xmx-gemm.md` (on the `qfndev` branch). Next: the DPAS attention 8.3 %, everything else under 4 %. Per image, the VAE decode (6.3 s at 1024² with the direct conv) |
 | B3 | A comparison with a reference on Arc: sd.cpp on Vulkan, same card, file, seed, steps | **met**: sd.cpp's own Vulkan backend on the B60, the same files, prompt, seed and steps through the gate tool: 1024² **7.64 s** a step against arcint's 2.14 (3.6x), the VAE 10.48 against 6.33 s; 512² 1.78 against 0.476 s (3.7x); both gate PASS (Vulkan 1024² cos worst 0.999905, 41.39 dB) |
 
 ### C. It is right
@@ -169,7 +169,7 @@ refuses arms without an `arm.json` or with a different prompt, size, steps,
 seed, sampler, scheduler or model file, and prints each arm's binary, other
 flags and `GGML_*` environment. Two "defects" of the development record were
 arms that differed in exactly those (no `-p`; 20 steps against 8,
-`docs/campaigns/imggen-attention-path.md`). The content check of a fixed
+`docs/campaigns/imggen-attention-path.md` (on the `qfndev` branch)). The content check of a fixed
 prompt set is not built.
 
 ## 4. Phases
@@ -228,4 +228,4 @@ prompt set is not built.
 - arcint's kernels: `contrib/llama.cpp/patches` (0008, 0017, 0037, 0038 for
   the attention; 0001, 0009, 0013, 0022 for the GEMMs) and
   `contrib/llama.cpp/README.md`.
-- The agent's prompt attention: `docs/campaigns/dense-prefill-attention.md`.
+- The agent's prompt attention: `docs/campaigns/dense-prefill-attention.md` (on the `qfndev` branch).

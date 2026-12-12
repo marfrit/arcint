@@ -1,0 +1,36 @@
+0476: the merged q/k/v reference adds a band's bias after the dot
+
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index a2571a49c..a2653a57b 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -6766,12 +6766,14 @@ void ggml_compute_forward_loop_control(
+ 
+ // the merged q/k/v matvec's reference: the chain's three mul_mats, a row of the merged output at
+ // a time. A weight row is dequantized (or copied) into f32 once, then dotted with each token's
+-// activation row by ggml_vec_dot_f32.
++// activation row by ggml_vec_dot_f32. A band's bias, when present, is one f32 add on the final
++// dot, the same two values and order as the ADD node the chain carries.
+ static void ggml_compute_forward_qkv_fuse_f32(
+         const ggml_compute_params * params,
+         ggml_tensor * dst) {
+ 
+     const ggml_tensor * w[3] = { dst->src[0], dst->src[1], dst->src[2] };
++    const ggml_tensor * bt[3] = { dst->src[4], dst->src[5], dst->src[6] };
+     const ggml_tensor * cur  = dst->src[3];
+ 
+     const int ith = params->ith;
+@@ -6794,11 +6796,12 @@ static void ggml_compute_forward_qkv_fuse_f32(
+             }
+             // the merged destination's rows are dim 0: band b's row r is element row0 + r of it
+             char * orow = (char *) dst->data + (row0 + r)*sizeof(float);
++            const float brow = bt[b] != NULL ? ((const float *) bt[b]->data)[r] : 0.0f;
+             for (int64_t t = 0; t < T; ++t) {
+                 const float * c = (const float *) ((const char *) cur->data + t*cur->nb[1]);
+                 float sum = 0.0f;
+                 ggml_vec_dot_f32((int) K, &sum, 0, wrow.data(), 0, c, 0, 1);
+-                *(float *) (orow + t*dst->nb[1]) = sum;
++                *(float *) (orow + t*dst->nb[1]) = bt[b] != NULL ? sum + brow : sum;
+             }
+         }
+ 

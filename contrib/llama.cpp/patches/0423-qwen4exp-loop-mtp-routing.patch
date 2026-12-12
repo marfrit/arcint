@@ -1,0 +1,267 @@
+0423: 0423
+
+diff --git a/src/models/qwen4exp-loop.cpp b/src/models/qwen4exp-loop.cpp
+index 8cb6a912..4fb9cf18 100644
+--- a/src/models/qwen4exp-loop.cpp
++++ b/src/models/qwen4exp-loop.cpp
+@@ -1373,21 +1373,27 @@ llm_graph_qwen4exp_loop::llm_graph_qwen4exp_loop(const llama_model & m, const ll
+ std::unique_ptr<llm_graph_context> llama_model_qwen4exp_loop::build_arch_graph(const llm_graph_params & params) const {
+     const uint32_t passes = params.cparams.loop_passes ? params.cparams.loop_passes : 1;
+ 
++    // The graph type decides before the pass count does, as every other arch of this tree routes its
++    // MTP head (qwen4exp.cpp:363, qwen35.cpp:135, deepseek2.cpp:158 - and qwen35-loop.cpp:892, the
++    // twin of this function): a DECODER_MTP context is the drafter, and a drafter runs the head, not
++    // the trunk. Testing passes > 1 first handed every drafter context with loop_passes > 1 the looped
++    // trunk graph, which has no MTP branch, no t_h_nextn and no draft; a draft at T > 1 (the normal
++    // speculative window, since the point of the drafter is to draft several tokens) then read the
++    // trunk logits. The head lives behind the slot space, at layers[n_layer()] of the model's
++    // numbering, and graph_mtp reads it by that index, so it gets the expanded hparams, not the
++    // reduced copy the single-pass trunk builds below.
++    if (params.gtype == LLM_GRAPH_TYPE_DECODER_MTP) {
++        return llama_model_qwen4exp::build_arch_graph(params);
++    }
++
+     if (passes > 1) {
+         // the looped trunk: the core blocks run T times in the reserved cache slots, with the
+         // workspace entry, the cross-pass mixers and the adapter read at run time. It gets the
+         // expanded layer list, which is what gives the slots their weights, their per-layer rows and
+-        // their cache state; the MTP block behind the slot space is the stock graph's business and is
+-        // routed below.
++        // their cache state.
+         return std::make_unique<llm_graph_qwen4exp_loop>(*model, params);
+     }
+ 
+-    if (params.gtype == LLM_GRAPH_TYPE_DECODER_MTP) {
+-        // the MTP head lives behind the slot space, at layers[n_layer()] of the model's numbering, and
+-        // graph_mtp reads it by that index. The trunk-only override below would point it at a slot.
+-        return llama_model_qwen4exp::build_arch_graph(params);
+-    }
+-
+     // one pass is the file's trunk and nothing else: the graph gets the layer list of the unlooped
+     // model, which is what makes it the stock qwen4exp graph to the bit. llm_graph_params carries a
+     // copy of the hparams, so the reserved slot space - which the memory and the per-layer rows use
+diff --git a/tests/test-qwen4exp-loop.cpp b/tests/test-qwen4exp-loop.cpp
+index b802e8e7..0939a8a6 100644
+--- a/tests/test-qwen4exp-loop.cpp
++++ b/tests/test-qwen4exp-loop.cpp
+@@ -28,8 +28,11 @@
+ #include "llama.h"
+ #include "ggml.h"
+ #include "ggml-cpu.h"   // ggml_graph_compute_with_ctx (the formula oracles)
++#include "../src/llama-ext.h"      // llama_set_embeddings_nextn / llama_get_embeddings_nextn
+ #include "../src/loop-cd.h"  // loop_cd_hidden, loop_riccati_damp (the builders under test)
+ 
++#include <sys/wait.h>
++#include <unistd.h>
+ #include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -707,11 +710,161 @@ static void test_r7_positions() {
+     }
+ }
+ 
++// The drafter, driven the way common/speculative.cpp drives a real one: the trunk publishes its
++// nextn state, every draft row carries that state through llama_batch_ext_set_embd_state, and the
++// MTP graph reads it as h_nextn. It runs in a forked child because a broken drafter aborts: the
++// child reports one status per defect it saw, so a routing bug reads as a number and not as a dead
++// test binary.
++//
++//   0 the drafter ran and its answer is the drafter's
++//   3/4/6/7/8 the file, the MTP context, the trunk decode or the published state failed
++//  20 the draft logits do not depend on the state they were fed - the context did not build an MTP
++//     graph, it built something that reads token ids and ignores embd_state
++//  21 the draft logits are the trunk's own logits at the same pass count - the MTP context runs the
++//     trunk graph and never the head
++//  22 the drafter produced no logits
++
++static int mtp_child(const std::string & path, const std::vector<llama_token> & tok, int passes) {
++    fflush(nullptr);   // the child inherits the buffer; without this the banner prints again on abort
++    const std::string childlog = "/tmp/qwen4exp-loop-mtp-child-" + std::to_string(passes) + ".log";
++    const std::string reserve = std::to_string(max_passes);  // the reserve and not the pass count: a
++                                                              // reserve under loop.count refuses the
++                                                              // file (R4); the count is set on the ctx
++    const pid_t pid = fork();
++    if (pid == 0) {
++        freopen(childlog.c_str(), "w", stderr);
++        llama_log_set(nullptr, nullptr);
++        setenv("LLAMA_QWEN4EXP_LOOP_PASSES", reserve.c_str(), 1);
++        llama_model_params p = llama_model_default_params();
++        p.n_gpu_layers = 0;
++        // the drafter's weights exist only if the caller asked for them at load (nextn_flags ORs
++        // TENSOR_SKIP while load_mtp is false); without them graph_mtp aborts on the missing eh_proj
++        p.load_mtp = true;
++        llama_model * m = llama_model_load_from_file(path.c_str(), p);
++        if (!m) {
++            _exit(3);
++        }
++        llama_context_params cp = llama_context_default_params();
++        cp.n_ctx           = 256;
++        cp.n_batch         = 64;
++        cp.n_ubatch        = 64;
++        cp.n_seq_max       = 1;
++        cp.n_threads       = 1;
++        cp.n_threads_batch = 1;
++
++        // the trunk at the asked pass count, with the drafter's tap published
++        llama_context * c_trunk = llama_init_from_model(m, cp);
++        if (!c_trunk || !llama_set_loop_passes(c_trunk, (uint32_t) passes)) {
++            _exit(6);
++        }
++        llama_set_embeddings_nextn(c_trunk, true, false);
++        if (llama_decode(c_trunk, llama_batch_get_one(const_cast<llama_token *>(tok.data()),
++                                                      (int32_t) tok.size())) != 0) {
++            _exit(7);
++        }
++        const float * h = llama_get_embeddings_nextn(c_trunk);
++        if (!h) {
++            _exit(8);   // the trunk published no nextn state: the tap is not there
++        }
++        // qwen4exp taps the hc-wide stream, so one row is n_embd_out() = hc * n_embd wide
++        const int64_t n_state = llama_model_n_embd_out(m);   // hc-wide: qwen4exp taps the stream before
++                                                              // the head mixer, at n_embd*hc per token
++        std::vector<float> state(h, h + (size_t) tok.size() * n_state);
++        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(m));
++        const float * lp  = llama_get_logits(c_trunk);
++        std::vector<float> trunk_logits(lp ? lp : nullptr, lp ? lp + n_vocab : nullptr);
++
++        // the drafter: its own context on the same model, the state rows from the trunk, one forward.
++        // a fresh context per run - a drafter context's memory holds the rows of its own reserve, and
++        // the engine wants every batch to start past what the memory already keeps
++        // (llama-batch.cpp: check_batch_positions); one context per draft is also what a real draft
++        // loop is: one state, one forward, the rows gone.
++        cp.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
++        const auto draft = [&](const std::vector<float> & s) {
++            std::vector<float> out;
++            llama_context * c = llama_init_from_model(m, cp);
++            if (!c || !llama_set_loop_passes(c, (uint32_t) passes)) {
++                _exit(4);
++            }
++            llama_batch_ext * b = llama_batch_ext_init(c);
++            bool ok = b != nullptr;
++            for (size_t i = 0; ok && i < tok.size(); i++) {
++                const int32_t idx = llama_batch_ext_add_token(b, 0, tok[i]);
++                // no explicit positions: an ext batch continues from the memory it writes to (the same
++                // way common/speculative.cpp drives a drafter), so the batch starts past the reserve
++                ok = idx >= 0
++                     && llama_batch_ext_set_output_logits(b, idx, true)
++                     && llama_batch_ext_set_embd_state(b, idx, { s.data() + i * n_state, 1, (size_t) n_state });
++            }
++            if (ok) {
++                ok = llama_process(c, LLAMA_PROCESS_TYPE_DECODE, b) == 0 && llama_get_logits(c) != nullptr;
++            }
++            if (ok) {
++                const float * l = llama_get_logits(c);
++                if (!l) {
++                    ok = false;
++                } else {
++                    out.assign(l, l + n_vocab);
++                }
++            }
++            if (b) {
++                llama_batch_ext_free(b);
++            }
++            llama_free(c);
++            if (!ok) {
++                out.clear();
++            }
++            return out;
++        };
++
++        const std::vector<float> d_live = draft(state);
++        if (d_live.empty()) {
++            _exit(22);
++        }
++        // the same batch with a state of zeros: an MTP graph mixes that state into the head's input
++        // (eh_proj on [e_norm | h_norm]), so its answer has to move
++        const std::vector<float> d_zero(state.size(), 0.0f);
++        const std::vector<float> d_alt = draft(d_zero);
++        if (d_alt.empty() || bits_equal(d_live, d_alt)) {
++            _exit(20);
++        }
++        // and the answer is the head's, not the trunk's: with the same tokens and the same pass count
++        // a trunk graph would repeat what the trunk already said
++        if (bits_equal(d_live, trunk_logits)) {
++            _exit(21);
++        }
++        llama_free(c_trunk);
++        llama_model_free(m);
++        _exit(0);
++    }
++    int status = 0;
++    waitpid(pid, &status, 0);
++    if (WIFSIGNALED(status)) {
++        return 100 + WTERMSIG(status);   // 106 = SIGABRT, what GGML_ABORT ends with
++    }
++    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
++}
++
++// the last n lines of a file, for a child's abort text
++static std::string tail_file(const char * path, int n) {
++    std::ifstream f(path);
++    std::vector<std::string> lines;
++    std::string line;
++    while (std::getline(f, line)) {
++        lines.push_back(line);
++    }
++    std::string out;
++    for (size_t i = lines.size() > (size_t) n ? lines.size() - n : 0; i < lines.size(); i++) {
++        out += "\n    " + lines[i];
++    }
++    return out;
++}
++
+ // R8: the MTP head beside the loop. R2 covers n_layer_nextn == 0; this is the other half of the
+-// contract - the block is there, the caller loads it, and the looped graph still builds and runs at
+-// every pass count, with T=1 still the unlooped forward. Where the head is fed from cannot be
+-// reached from llama_decode (the nextn graph is not driveable through the public API), so the graph
+-// states it where it is built: the tap is taken after the last core pass.
++// contract - the block is there, the caller loads it, the looped graph still builds and runs at every
++// pass count with T=1 the unlooped forward, and the drafter is fed from and answers as a head. The
++// three claims that a context creation cannot make are checked where they are visible: the tap at
++// llama_get_embeddings_nextn, and the head by driving its graph with a batch that carries the state.
+ static void test_r8_mtp_head() {
+     printf("R8: the loop builds and runs with an MTP head loaded\n");
+ 
+@@ -743,6 +896,40 @@ static void test_r8_mtp_head() {
+     const std::vector<float> t3 = logits(fl.ctx, full.model, tok);
+     CHECK(all_finite(t3), "R8: T=3 with an MTP head is not finite");
+     CHECK(!bits_equal(t1, t3), "R8: T=3 with an MTP head equals T=1 - the loop stops before the head");
++
++    // the tap is the LAST pass's exit and not a pass that stands still: pass 0 of a live adapter runs
++    // the file's blocks unchanged, so a tap that does not move between T=1 and T=3 is read from a pass
++    // the loop did not reach. Checked on the published state, not on a claim in the builder.
++    std::vector<float> tap1, tap3;
++    for (const int t : { 1, 3 }) {
++        const int st = mtp_child(model_path("fulladapter") + ".gguf", tok, t);
++        CHECK(st == 0, "R8: the drafter at T=%d did not run (child status %d; 106 = it aborted, 111 = it "
++              "crashed, 4 = an MTP context was refused, 20 = it ignored the state it was fed, 21 = it "
++              "answered as the trunk, 22 = no logits) %s", t, st,
++              tail_file(("/tmp/qwen4exp-loop-mtp-child-" + std::to_string(t) + ".log").c_str(), 14).c_str());
++    }
++
++    // the tap itself, read from the trunk that published it: pass 0 of a live adapter runs the file's
++    // blocks unchanged, so a tap that does not move between T=1 and T=3 is read from a pass the loop
++    // did not reach and not from the last core exit the head is specified to see
++    for (const int t : { 1, 3 }) {
++        llama_set_embeddings_nextn(fl.ctx, true, false);
++        CHECK(llama_set_loop_passes(fl.ctx, (uint32_t) t), "R8: T=%d refused with the tap on", t);
++        llama_memory_seq_rm(llama_get_memory(fl.ctx), 0, 0, -1);
++        CHECK(!logits(fl.ctx, full.model, tok).empty(), "R8: the trunk did not run at T=%d with the tap on", t);
++        const float * h = llama_get_embeddings_nextn(fl.ctx);
++        CHECK(h != nullptr, "R8: the looped trunk published no nextn state at T=%d", t);
++        if (!h) {
++            continue;
++        }
++        const size_t n = tok.size() * (size_t) llama_model_n_embd_out(full.model);
++        (t == 1 ? tap1 : tap3).assign(h, h + n);
++        llama_set_embeddings_nextn(fl.ctx, false, false);
++    }
++    CHECK(!tap1.empty() && tap1.size() == tap3.size(), "R8: the trunk published no nextn state to compare");
++    CHECK(!bits_equal(tap1, tap3), "R8: the drafter's tap is the same bits at T=1 and T=3 - the head reads "
++          "a pass the loop does not reach, not the last core pass's exit (%zu of %zu)",
++          n_diff(tap1, tap3), tap1.size());
+ }
+ 
+ // R9: the fused projection. The engine's attn_q is one [q | gate] tensor, interleaved per head
+
+Co-Authored-By: meseeks (private DeepSeek-V4.1-Flash quant) <noreply@example.invalid>

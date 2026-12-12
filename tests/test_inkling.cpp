@@ -1,8 +1,10 @@
+#include "api/handlers.h"
 #include "core/chat.h"
 #include "core/dialect.h"
 #include "core/markers.h"
 #include "core/reasoning.h"
 #include "core/toolcall.h"
+#include "exec/backend.h"
 #include "exec/chat_json.h"
 #include "harness.h"
 
@@ -168,14 +170,19 @@ nlohmann::ordered_json message_of(const char* role, const char* content) {
 
 // The same three steps the llama backend takes: a request's messages and tools
 // as the template's JSON (chat_json.h), the template's context (template_context),
-// and minja with polyfills off.
-std::string render(const ChatRequest& req) {
+// and minja with polyfills off. `name_tool_results` is chat_messages_json's third
+// argument: the dialect's (render) or false, the render before 1.8.3 (render_unnamed).
+// Its fourth is the thinking key, Harmony's alone (ChatDialect::replays_reasoning_as_thinking):
+// false for Inkling, so no turn here moves a reasoning string anywhere.
+std::string render_with(const ChatRequest& req, bool name_tool_results) {
     std::string      err;
     nlohmann::json   ctx = template_context(req, err, kInklingTemplate);
     CHECK(err.empty());
     minja::chat_template tmpl(kInklingTemplate, "", "");
     minja::chat_template_inputs in;
-    in.messages              = chat_messages_json(req, ChatDialect(ChatDialect::Inkling).replays_arguments_as_object());
+    const ChatDialect d(ChatDialect::Inkling);
+    in.messages              = chat_messages_json(req, d.replays_arguments_as_object(), name_tool_results,
+                                                 d.replays_reasoning_as_thinking());
     in.add_generation_prompt = true;
     const nlohmann::json tools = chat_tools_json(req);
     if (!tools.is_null()) in.tools = nlohmann::ordered_json(tools);
@@ -184,6 +191,12 @@ std::string render(const ChatRequest& req) {
     opts.apply_polyfills = false;
     return tmpl.apply(in, opts);
 }
+
+std::string render(const ChatRequest& req) {
+    return render_with(req, ChatDialect(ChatDialect::Inkling).names_tool_results());
+}
+
+std::string render_unnamed(const ChatRequest& req) { return render_with(req, false); }
 
 ChatRequest conversation(const char* effort, bool numeric = false) {
     ChatRequest req;
@@ -352,6 +365,86 @@ TEST(inkling_tool_call_malformed_is_kept_and_truncated) {
     }
 }
 
+// T1f (DESIGN.md §3.7): Inkling's form cut at the turn's end. The name is the
+// header's, complete once the call marker is generated; the arguments are the
+// raw bytes of the "args" value from its first byte to the cut, trailing
+// whitespace trimmed ("" before "args":). A cut is the text ending at the call
+// marker, inside the object, or after the closed object on a proper prefix of
+// the block closer. A closed block's rejects stay today's. Red case
+// (ARCINT_TOOLCUT_RED): 1 the cut branch skipped.
+TEST(inkling_toolcut_cut_call_takes_the_header_name) {
+    const std::string mm(markers::kInkMessageModel), tj(markers::kInkContentToolJson), em(markers::kInkEndMessage);
+    auto cut = [](const std::string& t) { return parse_tool_calls(t, ChatDialect::Inkling, nullptr, ParseEnd::cut_call); };
+    struct Row {
+        std::string tail;
+        std::string args;
+        bool        whole;
+    };
+    const std::vector<Row> rows = {
+        {"", "", false},
+        {R"({"name":"read_fi)", "", false},
+        {R"({"name":"read_file","args":{"path":"a)", R"({"path":"a)", false},
+        {R"({"name":"read_file","args":{"path":"a"}})", R"({"path":"a"})", true},
+        {std::string(R"({"name":"read_file","args":{"path":"a"}})") + em.substr(0, 4), R"({"path":"a"})", true},
+    };
+    for (const Row& row : rows) {
+        const ToolCallParse p = cut("Sure. " + mm + "read_file" + tj + row.tail);
+        CHECK(p.truncated);
+        CHECK_EQ(p.content, std::string("Sure. "));
+        CHECK_EQ(p.calls.size(), 1u);
+        if (p.calls.size() != 1u) continue;
+        CHECK_EQ(p.calls[0].name, std::string("read_file"));
+        CHECK_EQ(p.calls[0].id, std::string("call_0"));
+        CHECK(p.calls[0].incomplete);
+        CHECK_EQ(p.calls[0].arguments, row.args);
+        CHECK_EQ(nlohmann::json::accept(p.calls[0].arguments), row.whole);
+    }
+    // a cut inside the header (no call marker yet): text
+    for (const std::string& t : {"Sure. " + mm + "read_fi", "Sure. " + mm + "read_file" + tj.substr(0, 5)}) {
+        const ToolCallParse p = cut(t);
+        CHECK(p.calls.empty());
+        CHECK_EQ(p.content, t);
+    }
+    // a closed block's rejects: today's text and reason
+    for (const std::string& t : {mm + "other" + tj + R"({"name":"search","args":{"q":1}})" + em,
+                                 mm + "search" + tj + R"({"name":"search","args":{"q":}})" + em,
+                                 mm + "search" + tj + R"({"name":"search","args":{"q":1}})" + "xx"}) {
+        const ToolCallParse today = parse_tool_calls(t, ChatDialect::Inkling);
+        const ToolCallParse p     = cut(t);
+        CHECK(p.truncated);
+        CHECK(p.calls.empty());
+        CHECK_EQ(p.content, t);
+        CHECK_EQ(p.reject_reason, today.reject_reason);
+        CHECK(!p.reject_reason.empty());
+    }
+}
+
+// T1g (DESIGN.md §3.7): without a cut, every mode parses as today (a tripwire)
+TEST(inkling_toolcut_parse_without_a_cut_is_the_same_in_every_mode) {
+    const std::string mm(markers::kInkMessageModel), tj(markers::kInkContentToolJson), em(markers::kInkEndMessage);
+    const std::vector<std::string> texts = {
+        "a plain answer",
+        "Sure. " + mm + "search" + tj + R"({"name":"search","args":{"query":"a}b{c"}})" + em,
+        mm + "a" + tj + R"({"name":"a","args":{}})" + em + mm + "b" + tj + R"({"name":"b","args":{"id":7}})" + em,
+        mm + "other" + tj + R"({"name":"search","args":{"q":1}})" + em,
+    };
+    for (const std::string& text : texts) {
+        const ToolCallParse base = parse_tool_calls(text, ChatDialect::Inkling, nullptr, ParseEnd::text);
+        for (ParseEnd end : {ParseEnd::cut_call, ParseEnd::cut_call_stop}) {
+            const ToolCallParse r = parse_tool_calls(text, ChatDialect::Inkling, nullptr, end);
+            CHECK_EQ(r.content, base.content);
+            CHECK_EQ(r.truncated, base.truncated);
+            CHECK_EQ(r.reject_reason, base.reject_reason);
+            CHECK_EQ(r.calls.size(), base.calls.size());
+            for (size_t i = 0; i < r.calls.size() && i < base.calls.size(); ++i) {
+                CHECK_EQ(r.calls[i].name, base.calls[i].name);
+                CHECK_EQ(r.calls[i].arguments, base.calls[i].arguments);
+                CHECK_EQ(r.calls[i].incomplete, base.calls[i].incomplete);
+            }
+        }
+    }
+}
+
 // reasoning_effort as a number in [0, 0.99] and as each of the seven names
 // Mutation: map minimal -> low as the Qwen branch does and the line reads 0.2,
 // not 0.1; reject numbers at parse and the request is a 400.
@@ -487,4 +580,341 @@ TEST(inkling_numeric_effort_survives_other_kwargs) {
     ChatRequest p2;
     CHECK(!parse_chat_request(body2, p2).has_value());
     CHECK(p2.chat_template_kwargs["reasoning_effort"] == "low");
+}
+
+// Tool call ids unique across turns (1.8.2), at the render. The template finds a
+// tool result's name by tool_call_id over ALL messages and appends every match
+// to the tool header, so two turns that both minted call_0 render the first
+// result as "readbash": the earlier prompt text changes between turns and the
+// lane's prefix misses. Each turn here is answered as the routes do: the model
+// output parsed, then numbered after the history (core/toolcall.h).
+// Mutation: next_call_index returning 0 (1.8.1's numbering) fails the id checks;
+// before 1.8.3 named the results from our side (the test below), both headers
+// also read <|message_tool|>readbash.
+TEST(inkling_render_two_turn_tool_ids_do_not_merge_names) {
+    auto model_call = [](const char* name) {
+        return std::string(markers::kInkMessageModel) + name + std::string(markers::kInkContentToolJson) +
+               "{\"name\":\"" + name + "\",\"args\":{}}" + std::string(markers::kInkEndMessage);
+    };
+    ChatRequest req;
+    req.model = "inkling2-mini";
+    req.messages.push_back({"user", "Read it, then run it.", {}, {}, {}, {}, {}});
+    req.tools.push_back({"read", "Read a file", nlohmann::json::parse(R"({"type":"object","properties":{}})")});
+    req.tools.push_back({"bash", "Run a command", nlohmann::json::parse(R"({"type":"object","properties":{}})")});
+    for (const char* name : {"read", "bash"}) {
+        ToolCallParse p = parse_tool_calls(model_call(name), ChatDialect::Inkling);
+        CHECK_EQ(p.calls.size(), 1u);
+        if (p.calls.size() != 1) return;
+        number_calls(p.calls, next_call_index(req));
+        ChatMessage assistant;
+        assistant.role       = "assistant";
+        assistant.tool_calls = p.calls;
+        req.messages.push_back(assistant);
+        req.messages.push_back({"tool", "ok", {}, "", p.calls[0].id, {}, {}});
+    }
+    CHECK_EQ(req.messages[1].tool_calls[0].id, std::string("call_0"));
+    CHECK_EQ(req.messages[3].tool_calls[0].id, std::string("call_1"));
+    const std::string got = render(req);
+    const std::string read_hdr = std::string("<|message_tool|>read<|content_text|>ok");
+    const std::string bash_hdr = std::string("<|message_tool|>bash<|content_text|>ok");
+    CHECK(got.find(read_hdr) != std::string::npos);
+    CHECK(got.find(bash_hdr) != std::string::npos);
+    CHECK(got.find("<|message_tool|>readbash") == std::string::npos);
+    // the turn-one render up to and including the first result is what turn two
+    // renders too: the first result's header did not change under the new call
+    ChatRequest after_one = req;
+    after_one.messages.resize(3);
+    const std::string one = render(after_one);
+    CHECK(!one.empty() && got.compare(0, one.size(), one) == 0);
+    // with unique ids the named render is byte-identical to 1.8.2's (no names): a
+    // conversation begun on 1.8.2 keeps its cache across the update. The red is the
+    // repeated-id history below, where the same two renders differ.
+    CHECK_EQ(got, render_unnamed(req));
+    CHECK_EQ(one, render_unnamed(after_one));
+}
+
+// The same two turns with every call id `call_0`, as a proxy that rewrites ids per
+// turn sends them (1.8.3). The template appends the name of EVERY call whose id
+// matches a nameless result, over all messages, so the ids alone render the first
+// result as "readbash" and turn two rewrites turn one's text. arcint names each
+// result from the call it answers (the nearest earlier assistant turn with its id,
+// ChatDialect::names_tool_results); the template takes a `name` and looks nothing up.
+// Red, on every run: the same history without the names (the render before 1.8.3,
+// chat_messages_json's third argument false) must merge, or this history tests nothing.
+TEST(inkling_render_repeated_tool_ids_do_not_merge_names) {
+    ChatRequest req;
+    req.model = "inkling2-mini";
+    req.messages.push_back({"user", "Read it, then run it.", {}, {}, {}, {}, {}});
+    req.tools.push_back({"read", "Read a file", nlohmann::json::parse(R"({"type":"object","properties":{}})")});
+    req.tools.push_back({"bash", "Run a command", nlohmann::json::parse(R"({"type":"object","properties":{}})")});
+    for (const char* name : {"read", "bash"}) {
+        ChatMessage assistant;
+        assistant.role       = "assistant";
+        assistant.tool_calls = {{"call_0", name, "{}"}};
+        req.messages.push_back(assistant);
+        req.messages.push_back({"tool", "ok", {}, "", "call_0", {}, {}});
+    }
+    const std::string read_hdr = "<|message_tool|>read<|content_text|>ok";
+    const std::string bash_hdr = "<|message_tool|>bash<|content_text|>ok";
+
+    // the template's input: each result carries its own call's name, other dialects none
+    const nlohmann::json msgs = chat_messages_json(req, true, true, false);
+    CHECK_EQ(msgs[2].value("name", std::string()), std::string("read"));
+    CHECK_EQ(msgs[4].value("name", std::string()), std::string("bash"));
+    CHECK(!chat_messages_json(req, true, false, false)[2].contains("name"));
+    CHECK(!ChatDialect(ChatDialect::Qwen).names_tool_results());
+    CHECK(!ChatDialect(ChatDialect::Gemma4).names_tool_results());
+
+    const std::string got = render(req);
+    CHECK(got.find(read_hdr) != std::string::npos);
+    CHECK(got.find(bash_hdr) != std::string::npos);
+    CHECK(got.find("<|message_tool|>readbash") == std::string::npos);
+    ChatRequest after_one = req;
+    after_one.messages.resize(3);
+    const std::string one = render(after_one);
+    CHECK(one.find(read_hdr) != std::string::npos);
+    CHECK(!one.empty() && got.compare(0, one.size(), one) == 0);
+
+    // a client's own name is kept, not replaced by the call's
+    ChatRequest named = req;
+    named.messages[2].name = "reader";
+    CHECK(render(named).find("<|message_tool|>reader<|content_text|>ok") != std::string::npos);
+
+    // red: without the names the template merges both calls into both headers
+    const std::string red     = render_unnamed(req);
+    const std::string red_one = render_unnamed(after_one);
+    CHECK(red.find("<|message_tool|>readbash<|content_text|>ok") != std::string::npos);
+    CHECK(red.compare(0, red_one.size(), red_one) != 0);
+    CHECK(red != got);
+}
+
+// Two calls in ONE assistant turn with the same id (a proxy that numbers each turn's
+// calls from call_0 and then rewrites a collision, or one that does not), answered by
+// two results: the k-th result after the turn is the k-th call's (chat_json.h).
+// A rule that gives every result the first call's name fails the second name check.
+TEST(inkling_render_duplicate_ids_in_one_turn_pair_by_position) {
+    ChatRequest req;
+    req.model = "inkling2-mini";
+    req.messages.push_back({"user", "Read it and run it.", {}, {}, {}, {}, {}});
+    req.tools.push_back({"read", "Read a file", nlohmann::json::parse(R"({"type":"object","properties":{}})")});
+    req.tools.push_back({"bash", "Run a command", nlohmann::json::parse(R"({"type":"object","properties":{}})")});
+    ChatMessage assistant;
+    assistant.role       = "assistant";
+    assistant.tool_calls = {{"call_0", "read", "{}"}, {"call_0", "bash", "{}"}};
+    req.messages.push_back(assistant);
+    req.messages.push_back({"tool", "text", {}, "", "call_0", {}, {}});
+    req.messages.push_back({"tool", "done", {}, "", "call_0", {}, {}});
+    const nlohmann::json msgs = chat_messages_json(req, true, true, false);
+    CHECK_EQ(msgs[2].value("name", std::string()), std::string("read"));
+    CHECK_EQ(msgs[3].value("name", std::string()), std::string("bash"));
+    const std::string got = render(req);
+    CHECK(got.find("<|message_tool|>read<|content_text|>text") != std::string::npos);
+    CHECK(got.find("<|message_tool|>bash<|content_text|>done") != std::string::npos);
+    CHECK(got.find("readbash") == std::string::npos);
+    // a third result past the turn's two calls takes the first call's name
+    req.messages.push_back({"tool", "again", {}, "", "call_0", {}, {}});
+    CHECK_EQ(chat_messages_json(req, true, true, false)[4].value("name", std::string()), std::string("read"));
+    // red, on every run: unnamed, the template gives both results both names
+    CHECK(render_unnamed(req).find("<|message_tool|>readbash<|content_text|>text") != std::string::npos);
+}
+
+// The start state of an Inkling 2 Mini turn. The template writes no generation
+// prompt: every rendered prompt ends on the last message's <|end_message|>,
+// and the model writes its own header and block kind (a thinking block, a text
+// block, a call block). So the turn starts undecided under every effort, and
+// the bare-opener rule (a prompt ending on the opener with no line break is
+// inside the block, the Qwen4-35B-A3B layout) does not reach it: the Inkling
+// opener is the header plus <|content_thinking|>, which this template never
+// writes after the last message. A raw prompt that does end on that opener
+// (the completions route, a client's own prefill) is inside the block, as for
+// every other dialect. Mutation: make prompt_ends_inside_think_block true for
+// the Inkling dialect and the three rendered cases fail; give the template a
+// generation prompt that writes the opener and the same three fail.
+TEST(inkling_generation_prompt_start_state) {
+    const ChatDialect d(ChatDialect::Inkling);
+    const std::string end(markers::kInkEndMessage);
+    ChatRequest on = conversation(nullptr);
+    on.has_enable_thinking = true;
+    on.enable_thinking     = true;
+    ChatRequest off = conversation(nullptr);
+    off.has_enable_thinking = true;
+    off.enable_thinking     = false;
+    const std::pair<const char*, ChatRequest> cases[] = {
+        {"thinking on, no effort", on},
+        {"enable_thinking=false (none)", off},
+        {"the template default (0.9)", conversation(nullptr)},
+        {"effort low", conversation("low")},
+    };
+    for (const auto& [name, req] : cases) {
+        (void) name;
+        const std::string p = render(req);
+        CHECK(p.ends_with(end));
+        CHECK(!p.ends_with(std::string(markers::kInkThinkOpen)));
+        CHECK(!api::prompt_ends_inside_think_block(p, d));
+        CHECK(!api::prompt_ends_after_think_block(p, d));
+    }
+    CHECK(render(off).find("Thinking effort level: 0<|end_message|>") != std::string::npos);
+    const std::string raw = render(off) + std::string(markers::kInkThinkOpen);
+    CHECK(api::prompt_ends_inside_think_block(raw, d));
+    CHECK(api::prompt_ends_inside_think_block(raw + "\n", d));
+}
+
+namespace {
+
+// Inkling 2 Mini's framing as single tokens (the ids are this stub's); the
+// opener is two of them, so the think pair's opener is text and its closer is
+// <|end_message|>'s id, as the backend builds it (build_think_ids).
+constexpr int kInkHeaderId = 200001;
+constexpr int kInkThinkId  = 200002;
+constexpr int kInkTextId   = 200003;
+constexpr int kInkEndId    = 200004;
+constexpr int kInkEogId    = 200005;
+
+using InkScript = std::vector<std::pair<std::string, int>>;
+
+class InklingBackend final : public Backend {
+public:
+    explicit InklingBackend(InkScript script) : script_(std::move(script)) {
+        status_.id          = "inkling2-mini";
+        status_.served_id   = "inkling2-mini";
+        status_.n_ctx_train = kStubNCtxTrain;
+        status_.loaded      = true;
+        status_.stub        = true;
+        status_.n_ctx       = 8192;
+        status_.dialect     = dialect_from_template(kInklingTemplate, ChatDialect(ChatDialect::Qwen));
+    }
+    const ModelStatus& status() const override { return status_; }
+    Tokenizer&         tokenizer() override { return tok_; }
+    std::string        render_chat(const ChatRequest& req) const override {
+        rendered_ = render(req);
+        return rendered_;
+    }
+    ThinkBlockIds think_block_ids(ChatDialect) const override {
+        ThinkBlockIds ids;
+        ids.open_close_ids = {{-1, kInkEndId}};
+        ids.close_ids      = {kInkEndId};
+        ids.open_tags      = {std::string(markers::kInkThinkOpen)};
+        ids.close_tags     = {std::string(markers::kInkEndMessage)};
+        ids.eog            = {kInkEogId};
+        return ids;
+    }
+    FinishReason generate(const GenerationInput& in, int, const TokenCallback& on_piece,
+                          GenerationStats& stats) override {
+        think_open_ = in.think_open;
+        for (const auto& [piece, id] : script_) {
+            ++stats.completion_tokens;
+            if (on_piece(piece, id) != Control::Continue) return FinishReason::Stop;
+        }
+        return FinishReason::Stop;
+    }
+    const std::string& rendered() const { return rendered_; }
+    bool               think_open() const { return think_open_; }
+
+private:
+    struct Tok final : public Tokenizer {
+        std::vector<int> encode(std::string_view) override { return {}; }
+        std::string      decode(const std::vector<int>&) override { return {}; }
+        std::string      decode_one(int) override { return {}; }
+        int              eos_id() const override { return kInkEogId; }
+    } tok_;
+    InkScript           script_;
+    ModelStatus         status_;
+    mutable std::string rendered_;
+    bool                think_open_ = true;
+};
+
+struct InkOut {
+    std::string reasoning, content;
+    bool        think_open = true, backend_think_open = true;
+};
+
+InkOut ink_run(const InkScript& script, bool thinking, bool stream) {
+    Config         cfg;
+    InklingBackend backend(script);
+    api::SlotPool  slots{1};
+    api::Context   ctx;
+    cfg.stub    = true;
+    ctx.cfg     = &cfg;
+    ctx.backend = &backend;
+    ctx.slots   = &slots;
+    nlohmann::json body = {
+        {"messages", nlohmann::json::array({{{"role", "user"}, {"content", "What is the capital of France?"}}})},
+        {"chat_template_kwargs", {{"enable_thinking", thinking}}}};
+    api::PreparedChat prep;
+    InkOut            o;
+    const auto        err = api::prepare_chat(ctx, body, prep);
+    CHECK(!err.has_value());
+    if (err.has_value()) return o;
+    CHECK(backend.rendered().ends_with(std::string(markers::kInkEndMessage)));
+    o.think_open = prep.think_open;
+    if (!stream) {
+        const api::HttpResult r = api::run_chat(ctx, prep, 0);
+        CHECK_EQ(r.status, 200);
+        if (r.status != 200) return o;
+        const nlohmann::json& msg = r.body["choices"][0]["message"];
+        if (msg.contains("reasoning_content") && msg["reasoning_content"].is_string())
+            o.reasoning = msg["reasoning_content"].get<std::string>();
+        if (msg["content"].is_string()) o.content = msg["content"].get<std::string>();
+    } else {
+        api::stream_chat(ctx, prep, 0, [&](std::string_view frame) {
+            if (frame.rfind("data: ", 0) != 0) return true;
+            std::string payload(frame.substr(6));
+            while (!payload.empty() && payload.back() == '\n') payload.pop_back();
+            if (payload == "[DONE]") return true;
+            const nlohmann::json j = nlohmann::json::parse(payload);
+            if (!j.contains("choices")) return true;
+            for (const nlohmann::json& c : j["choices"]) {
+                if (!c.contains("delta")) continue;
+                const nlohmann::json& dl = c["delta"];
+                if (dl.contains("reasoning_content")) o.reasoning += dl["reasoning_content"].get<std::string>();
+                if (dl.contains("content") && dl["content"].is_string()) o.content += dl["content"].get<std::string>();
+            }
+            return true;
+        });
+    }
+    o.backend_think_open = backend.think_open();
+    return o;
+}
+
+// A thinking-off turn: the model writes a text block only.
+InkScript ink_text_script() {
+    return {{std::string(markers::kInkMessageModel), kInkHeaderId},
+            {std::string(markers::kInkContentText), kInkTextId},
+            {"Paris.", 1000},
+            {std::string(markers::kInkEndMessage), kInkEndId}};
+}
+
+// A thinking turn: a thinking block, then the text block.
+InkScript ink_think_script() {
+    return {{std::string(markers::kInkMessageModel), kInkHeaderId},
+            {std::string(markers::kInkContentThink), kInkThinkId},
+            {"The capital of France.", 1001},
+            {std::string(markers::kInkEndMessage), kInkEndId},
+            {std::string(markers::kInkMessageModel), kInkHeaderId},
+            {std::string(markers::kInkContentText), kInkTextId},
+            {"Paris.", 1000},
+            {std::string(markers::kInkEndMessage), kInkEndId}};
+}
+
+}  // namespace
+
+// The reply through prepare_chat on the Inkling template, non-streamed and
+// streamed: the start state the backend gets is undecided with thinking on and
+// off, a thinking-off reply (a text block) lands in content with no reasoning,
+// and a thinking reply splits at the block's end. Mutation: as above (the
+// Inkling prompt read as inside the block) and think_open turns true on every
+// row here.
+TEST(inkling_reply_split_thinking_on_and_off) {
+    for (const bool stream : {false, true}) {
+        const InkOut off = ink_run(ink_text_script(), false, stream);
+        CHECK(!off.think_open);
+        CHECK(!off.backend_think_open);
+        CHECK_EQ(off.content, std::string("Paris."));
+        CHECK(off.reasoning.empty());
+        const InkOut on = ink_run(ink_think_script(), true, stream);
+        CHECK(!on.think_open);
+        CHECK(!on.backend_think_open);
+        CHECK_EQ(on.reasoning, std::string("The capital of France."));
+        CHECK_EQ(on.content, std::string("Paris."));
+    }
 }

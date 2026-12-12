@@ -1,4 +1,5 @@
 #include "exec/opencl_card_select.h"
+#include "util/log.h"
 
 #include <algorithm>
 #include <cctype>
@@ -120,6 +121,38 @@ std::string ggml_opencl_devices_value(const std::vector<ClDeviceDesc>& cards) {
     for (const ClDeviceDesc& c : cards)
         s += (s.empty() ? "" : ",") + std::to_string(c.platform) + ":" + std::to_string(c.device);
     return s;
+}
+
+std::string unselected_multi_gpu_refusal(const std::vector<ClDeviceDesc>& all, bool device_given,
+                                         bool ze_affinity_set) {
+    if (device_given || ze_affinity_set) return {};
+    // Count GPUs, not platforms: two cards on one platform are two cards.
+    std::vector<const ClDeviceDesc*> gpus;
+    for (const ClDeviceDesc& d : all)
+        if (d.gpu) gpus.push_back(&d);
+    if (gpus.size() < 2) return {};
+    // Name every visible card. The OpenCL enumeration carries no PCI address,
+    // so the platform:device address, the name and the total memory stand in
+    // for it; GPU.N is the ordinal --device counts.
+    std::string list;
+    for (size_t k = 0; k < gpus.size(); ++k) {
+        const ClDeviceDesc* d = gpus[k];
+        list += (list.empty() ? "" : "; ") +
+                log::format("GPU.%zu is %s, %.1f GiB", k, pd(*d).c_str(),
+                            static_cast<double>(d->mem_bytes) / (1024.0 * 1024.0 * 1024.0));
+    }
+    // The loader always sets GGML_OPENCL_DEVICES to its own pick (GPU.0 alone
+    // without --device), so without a choice the model loads on GPU.0 and the
+    // spill goes into system memory the operator cannot see. The start is
+    // refused, before any pick or load, over a choice the operator must make.
+    return log::format(
+        "%zu GPU devices are visible and no card was chosen; refusing to start. "
+        "The OpenCL enumeration carries no PCI addresses, so each card is named by its "
+        "platform:device address, name and total memory: %s. GPU.0 is the first of these; "
+        "without a choice the model loads on GPU.0 alone. Choose a card: pass --device GPU.N "
+        "or a device-name substring that exactly one card matches, or set ZE_AFFINITY_MASK "
+        "to one card.",
+        gpus.size(), list.c_str());
 }
 
 }  // namespace lgc

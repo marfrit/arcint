@@ -1,11 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: arcint <dev@arcint.invalid>
-Date: Sat, 14 Nov 2026 00:00:00 +0000
-Subject: [PATCH] 0120-llama-kv-stream-map
+0120: 0120-llama-kv-stream-map
 
----
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index b82ca4a..d27ee2a 100644
+index 12a0cfa73..43910ca8b 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -22,6 +22,7 @@ set(LLAMA_CORE_SOURCES
@@ -18,7 +14,7 @@ index b82ca4a..d27ee2a 100644
      llama-kv-cache-dsa-iswa.cpp
 diff --git a/src/llama-kv-stream.cpp b/src/llama-kv-stream.cpp
 new file mode 100644
-index 0000000..c5deeb6
+index 000000000..c5deeb69e
 --- /dev/null
 +++ b/src/llama-kv-stream.cpp
 @@ -0,0 +1,287 @@
@@ -311,7 +307,7 @@ index 0000000..c5deeb6
 +}
 diff --git a/src/llama-kv-stream.h b/src/llama-kv-stream.h
 new file mode 100644
-index 0000000..5345c09
+index 000000000..5345c09ef
 --- /dev/null
 +++ b/src/llama-kv-stream.h
 @@ -0,0 +1,136 @@

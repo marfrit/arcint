@@ -1,0 +1,173 @@
+0469: emit the merged q/k/v matvec on a capable layer
+
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 4bf3d40..adcb9eb 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1,4 +1,5 @@
+ #include "../ggml/src/ggml-opencl/fa_port_gate.h"   // 0194: fa_port_settle, pure
++#include "../ggml/src/ggml-opencl/qkv_fuse_gate.h" // the merged matvec's gate: the knob, the settle, one column
+ #include "llama-graph.h"
+ #include "llama-expert-route-trace.h"
+ #include "llama-expert-cache.h"
+@@ -2250,47 +2251,129 @@ llm_graph_qkv llm_graph_context::build_qkv(
+         }
+     } else {
+         // separate Q/K/V path
+-        Qcur = build_lora_mm(layer.wq, cur);
+-        if (reshape) {
+-            cb(Qcur, "Qcur", il);
++        //
++        // the merged arm: one op writing ONE destination tensor, its three row bands the layer's
++        // q, k and v projections, so the three matvecs are one allocation and one launch. Every
++        // fail-safe keeps today's three nodes: no device, a layer whose backend does not declare
++        // the capability (the CPU included: its registry answers no such name, so a CPU-only run
++        // builds the graph it builds with the knob off), the backend's supports_op refusal, a
++        // bias or a clamp or a fused wqkv, and everything build_lora_mm adds to a node but the
++        // matvec itself (a LoRA delta, a weight or input scale, a Hadamard fold, the precision
++        // policy, the NVFP4 accumulation default).
++        bool fused_qkv = false;
++        // what build_lora_mm would add to a node of the three, and what the precision policy would
++        // set on it: an adapter or an override on any of the three weights keeps the chain
++        auto qkv_plain = [&](const ggml_tensor * w) {
++            if (w == nullptr) {
++                return false;
++            }
++            // the kernel's weights are q5_0: a layer of another type is no candidate and says nothing
++            // (the CPU reference takes any type; its registry declares the op only in a test)
++            if (!ggml_qkv_fuse_type_served(w->type) &&
++                ggml_backend_dev_type(model.dev_layer(il)) != GGML_BACKEND_DEVICE_TYPE_CPU) {
++                return false;
++            }
++            if (prec_policy.prec_acc.count(w) || prec_policy.prec_src1.count(w)) {
++                return false;
++            }
++            for (const auto & lora : *loras) {
++                if (lora.first->get_weight(const_cast<ggml_tensor *>(w)) != nullptr) {
++                    return false;
++                }
++            }
++            return true;
++        };
++        if (layer.wq_b == nullptr && layer.wk_b == nullptr && layer.wv_b == nullptr &&
++            hparams.f_clamp_kqv <= 0.0f && !hdmd &&
++            qkv_plain(layer.wq) && qkv_plain(layer.wk) && qkv_plain(layer.wv) &&
++            ggml_is_contiguous(cur) &&
++            // one column: the op's merged launch is a decode step's shape, and above it the three
++            // projections are prefill work where the op is the slower form
++            ggml_qkv_fuse_cols_served(n_tokens) &&
++            ggml_qkv_fuse_refuse(layer.wq, layer.wk, layer.wv, cur) == nullptr &&
++            ggml_qkv_fuse_knob_on() &&
++            ggml_qkv_fuse_layer_attaches(model.dev_layer(il))) {
++            ggml_tensor * merged = ggml_qkv_fuse(ctx0, layer.wq, layer.wk, layer.wv, cur);
++            // the layer's own backend, the scheduler's (the settle template of fa_port_gate.h):
++            // asked only if it is the layer's, so the op never reaches another backend
++            ggml_backend_t backend = backend_cpu;
++            bool backend_is_layers = false;
++            const ggml_backend_dev_t dev = model.dev_layer(il);
++            for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
++                ggml_backend_t b = ggml_backend_sched_get_backend(sched, i);
++                if (ggml_backend_get_device(b) == dev) {
++                    backend = b;
++                    backend_is_layers = true;
++                    break;
++                }
++            }
++            if (ggml_qkv_fuse_settle(merged, backend, backend_is_layers ? 1 : 0)) {
++                fused_qkv = true;
++                // one band per weight's row count; at one token a view is the contiguous chunk a
++                // view_1d would name, at more tokens the merged row stride keeps the bands apart
++                const int64_t rows_q = layer.wq->ne[1];
++                const int64_t rows_k = layer.wk->ne[1];
++                Qcur = ggml_view_2d(ctx0, merged, rows_q, n_tokens, merged->nb[1], 0);
++                Kcur = ggml_view_2d(ctx0, merged, rows_k, n_tokens, merged->nb[1], rows_q*sizeof(float));
++                Vcur = ggml_view_2d(ctx0, merged, layer.wv->ne[1], n_tokens, merged->nb[1],
++                                    (rows_q + rows_k)*sizeof(float));
++                if (reshape) {
++                    cb(Qcur, "Qcur", il);
++                    cb(Kcur, "Kcur", il);
++                    cb(Vcur, "Vcur", il);
++                }
++            } else {
++                static std::atomic<int> said{0};
++                if (said.load() < 6) {   // a line for the first few, the counter stops there
++                    said.fetch_add(1);
++                    LLAMA_LOG_WARN("DOWNGRADE src=llama op=QKV_FUSE reason=%s layer=%d\n",
++                                   backend_is_layers ? "op-refused" : "no-layer-backend", il);
++                }
++            }
+         }
+-        if (layer.wq_b) {
+-            Qcur = ggml_add(ctx0, Qcur, layer.wq_b);
++        if (!fused_qkv) {
++            Qcur = build_lora_mm(layer.wq, cur);
+             if (reshape) {
+                 cb(Qcur, "Qcur", il);
+             }
+-        }
+-        if (reshape && hparams.f_clamp_kqv > 0.0f) {
+-            Qcur = ggml_clamp(ctx0, Qcur, -hparams.f_clamp_kqv, hparams.f_clamp_kqv);
+-            cb(Qcur, "Qcur_clamped", il);
+-        }
+-        Kcur = build_lora_mm(layer.wk, cur);
+-        if (reshape) {
+-            cb(Kcur, "Kcur", il);
+-        }
+-        if (layer.wk_b) {
+-            Kcur = ggml_add(ctx0, Kcur, layer.wk_b);
++            if (layer.wq_b) {
++                Qcur = ggml_add(ctx0, Qcur, layer.wq_b);
++                if (reshape) {
++                    cb(Qcur, "Qcur", il);
++                }
++            }
++            if (reshape && hparams.f_clamp_kqv > 0.0f) {
++                Qcur = ggml_clamp(ctx0, Qcur, -hparams.f_clamp_kqv, hparams.f_clamp_kqv);
++                cb(Qcur, "Qcur_clamped", il);
++            }
++            Kcur = build_lora_mm(layer.wk, cur);
+             if (reshape) {
+                 cb(Kcur, "Kcur", il);
+             }
+-        }
+-        if (reshape && hparams.f_clamp_kqv > 0.0f) {
+-            Kcur = ggml_clamp(ctx0, Kcur, -hparams.f_clamp_kqv, hparams.f_clamp_kqv);
+-            cb(Kcur, "Kcur_clamped", il);
+-        }
+-        Vcur = build_lora_mm(layer.wv, cur);
+-        if (reshape) {
+-            cb(Vcur, "Vcur", il);
+-        }
+-        if (layer.wv_b) {
+-            Vcur = ggml_add(ctx0, Vcur, layer.wv_b);
++            if (layer.wk_b) {
++                Kcur = ggml_add(ctx0, Kcur, layer.wk_b);
++                if (reshape) {
++                    cb(Kcur, "Kcur", il);
++                }
++            }
++            if (reshape && hparams.f_clamp_kqv > 0.0f) {
++                Kcur = ggml_clamp(ctx0, Kcur, -hparams.f_clamp_kqv, hparams.f_clamp_kqv);
++                cb(Kcur, "Kcur_clamped", il);
++            }
++            Vcur = build_lora_mm(layer.wv, cur);
+             if (reshape) {
+                 cb(Vcur, "Vcur", il);
+             }
+-        }
+-        if (reshape && hparams.f_clamp_kqv > 0.0f) {
+-            Vcur = ggml_clamp(ctx0, Vcur, -hparams.f_clamp_kqv, hparams.f_clamp_kqv);
+-            cb(Vcur, "Vcur_clamped", il);
++            if (layer.wv_b) {
++                Vcur = ggml_add(ctx0, Vcur, layer.wv_b);
++                if (reshape) {
++                    cb(Vcur, "Vcur", il);
++                }
++            }
++            if (reshape && hparams.f_clamp_kqv > 0.0f) {
++                Vcur = ggml_clamp(ctx0, Vcur, -hparams.f_clamp_kqv, hparams.f_clamp_kqv);
++                cb(Vcur, "Vcur_clamped", il);
++            }
+         }
+         if (reshape) {
+             Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head_q, n_head_q, n_tokens);

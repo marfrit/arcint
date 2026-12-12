@@ -2,15 +2,15 @@
 
 The `--engine llama` executor (`src/exec/backend_llama.cpp`,
 `docs/llama-engine.md`) builds llama.cpp as a subproject from
-`ARCINT_LLAMA_DIR`. The pin is ggml-org/llama.cpp commit `3e4dfa8`
-(2026-10-15; until then `bed0a85` of 2026-10-02, see "Moving the pin"); the
+`ARCINT_LLAMA_DIR`. The pin is ggml-org/llama.cpp commit `74e7f44`
+(2026-12-03; until then `3e4dfa8` of 2026-10-15, see "Moving the pin"); the
 tree is that commit with the patches below applied one by one in byte order (the
 order `LC_ALL=C` sorts the names: `0129-` before `0129a-`, `0130b-` before
 `0130b1-`). `apply-series.sh` does that whatever the shell's locale; a plain
 `patches/*.patch` glob under en_US.UTF-8 puts `0129-` after `0129k-` and stops
 at `0129b` (GitHub issue #6):
 
-    git -C <llama.cpp> checkout 3e4dfa8
+    git -C <llama.cpp> checkout 74e7f44
     <arcint>/contrib/llama.cpp/apply-series.sh <llama.cpp>
 
 A patch that does not apply cleanly to the pin is a bug in this directory, not
@@ -871,7 +871,7 @@ Measured and left out (`measured-here`, B60):
 - beyond this patch's kernels: 2026-11-12, the B60 (`measured-here`): the 2D,
   tile and ID2 kernels at their shipped tiles rebuilt at 128 GRF: faster in
   none of the 19 timed op-suite cases at 512 tokens; the 128 arms' outputs
-  checked only in part (`docs/campaigns/research-inferzero.md`).
+  checked only in part (`docs/campaigns/research-inferzero.md`, on the `qfndev` branch).
 
 ## 0014-opencl-intel-searched-tiles.patch
 
@@ -1032,7 +1032,7 @@ Measured (`measured-here`, llama-bench `-fa 1 -r 2`; t/s):
 
 Decode and MTP-verify attention on Xe2 (the B60) in one pass over K and V
 per KV head (`docs/campaigns/gqa-small-t-decode.md`), after NInfer's small-T
-kernel (`src/ops/attention/causal_softmax/small_t_bf16.cuh`, `code`).
+kernel (`src/ops/softmax_attention/kernels/causal/bf16/` (NInfer `64d10fbf`; there is no `small_t_bf16.cuh` at that commit), `code`).
 
 0007/0015's split kernel gives every (query head, row, split) its own
 sub-group. Every verify row re-reads the whole KV, so 6 rows cost 5.4x one
@@ -4583,8 +4583,7 @@ that field's default): the default path pays
 no second program compile a unit start and does not read the int8 sources; a
 build failure there costs the int8 arm only; the dispatch falls back when the
 kernels are null. Switches: `GGML_OPENCL_KQ_MM_ID_I8`
-unset = `0`, fp16 (this patch keeps int8 opt-in; a later commit flips the
-default to auto after recording the B60's KL/task/speed), `0` = fp16,
+unset = `0`, fp16 (int8 stays opt-in: the flip to auto that this patch promised was never made), `0` = fp16,
 `1` = int8 wherever the format is handled and the device is sub-group 16
 with its kernels present, `auto` = int8 while the group's
 mean routed pairs per expert are at or under
@@ -4677,7 +4676,7 @@ OpenCL part`). Also (`code`): `opencl_part` counts nesting; the parser accepts
 `\n`/`\r`, compares case-insensitively, and a no-token value is both; the
 duplicate `const` on `qq` in the shared `mul_mm_kq_f16.cl` text is dropped.
 
-Card round 8 (`measured-here`, a B60, windows 27 and 28, `cecdea0`'s build; no
+Card round 8 (`measured-here`, a B60, `cecdea0`'s build; no
 kernel change): clang-18 on the assembled program at SG16 and SG8, 0 errors,
 the test with `CLANG` all OK; Intel's offline compiler for the B60 (`-device
 bmg`, the backend's options, `-DSG=16`) 0 errors. `test-backend-ops`
@@ -4691,7 +4690,7 @@ patch), fp16 12/12 and int8 12/12, no multi-tile defect inside the NMSE bar
 the reference: KL 0, argmax 1.000): red PPL 429,684, KL +11.49; IQ3_S gate/up
 only +0.0059 / +0.0039 nats, argmax -2.95 / -2.47 points; IQ4_NL down only
 +0.0117, -4.18 points; both +0.0098, -4.27 points. The KL bar (0.03) passes
-every arm, the argmax bar (1 point) fails every arm; window 24's -1.07 points
+every arm, the argmax bar (1 point) fails every arm; a card window's -1.07 points
 came from twins at 0.9692, a noisy floor that day. Served Flash-Next
 (`measured-here`, fp16 vs int8 IQ3_S only, two rounds reversed): 8k with the
 loan 463.8/478.7 vs 475.6/469.7 t/s, 19k 513.0/483.6 vs 511.2/512.1, 8k
@@ -4947,7 +4946,7 @@ failures, exit 1 (a stub clang standing in for that compiler failure here;
 Claude runs the half with clang-18). Refresh: compile `kernels/*.cl` with the
 command above and keep the names that report no error in both texts.
 
-Card window 33 (`measured-here`: Claude, 2026-10-31, `2ba3656`'s build (that round's backend text is byte-identical to this commit's; only the test half changed since),
+Card window (`measured-here`: Claude, 2026-10-31, `2ba3656`'s build (that round's backend text is byte-identical to this commit's; only the test half changed since),
 compute-runtime 26.27.39122.11, the same binaries under both drivers):
 - `clang-18 -target spir64 -x cl -cl-std=CL3.0 -Xclang -finclude-default-header
   -fsyntax-only` on every kernel file the patch touches, the pre-0072 text
@@ -4982,7 +4981,7 @@ container, and its LEO prefill loss (-5.3 % at 41k) is unexplained, owed a
 profile under both drivers.
 
 Trajectory: at stage 2a's first window the eval stopped at the first ragged
-launch under LEO (the set_tensor converts, -54) before any op; window 33 above
+launch under LEO (the set_tensor converts, -54) before any op; a card window above
 is the full eval, and the earlier 75xx-case run that produced
 A770 7522/7525 and B60 7451/7525 is superseded by the 12,881-case suite.
 
@@ -5125,7 +5124,7 @@ with tests off, so they do not run there.
 **Dropped from the series in 1.4.1** (operator, 2026-11-01): it cost
 Flash-Next 2.2 % of its decode. The 1.4.0 release gate measured 32.97 against
 1.3.0's 33.70 t/s, pooled over nine runs of each build in three passes on the
-B60 (window 48). The bisect in window 50 (`measured-here`, ab.py flashnext, four
+B60. The bisect in a card window (`measured-here`, ab.py flashnext, four
 rounds each against the 1.4.0 package) named this patch:
 
 | 1.4.0 minus | decode, variant against 1.4.0 (t/s) | |
@@ -5138,7 +5137,7 @@ The mechanism is not measured. The likely path is the CPU-island copies, which
 0078 sends through the same scheduler function as the graph inputs: Flash-Next
 is the only unit with CPU islands (`--llama-cpu-moe 48`), and the coder's and
 the agent's numbers did not move. The coder's checkpoint-restore gain (time to
-first token 2.07 / 2.07 s against 2.17 / 2.37 s, window 47) goes with the patch.
+first token 2.07 / 2.07 s against 2.17 / 2.37 s) goes with the patch.
 A narrowed 0078 (graph inputs only, CPU-island copies on the old path) is owed
 and must clear Flash-Next's decode before it returns. The record below is the
 1.4.0 patch as it was.
@@ -5186,7 +5185,7 @@ return moved after the wrap (`FAIL: a copy larger than the ring does not finish
 the ring`).
 
 
-**Window 47 (`measured-here`, Claude, 2026-11-01, the A770, the coder with its unit's flags, the 1.3.0 package
+**Card window (`measured-here`, Claude, 2026-11-01, the A770, the coder with its unit's flags, the 1.3.0 package
 against this branch's binary f3ec32b, two rounds alternated):** a 40,365-token prompt sent twice with different
 final questions; the second request hits 97.5 % of the prefix (39,337 tokens) and so takes the checkpoint
 restore. Time to the first streamed byte: request 1 (cold) package 48.04 / 48.22 s, branch 47.92 / 47.96 s;
@@ -5385,10 +5384,10 @@ asserts it and the fused kernel's `ic % sect_dims` would divide by zero on the
 GPU without a word (`code`).
 
 Switch: `GGML_OPENCL_FUSE_QK_NORM_ROPE=1`, **off by default** (`code`). It
-**failed on the cards (window 42, `measured-here`)**: with the switch on,
+**failed on the cards (`measured-here`)**: with the switch on,
 `test-backend-ops -o RMS_NORM_MUL_ROPE` was 45 of 227 failing on the A770 and a
 device fault on the B60, because the kernel stepped the positions' offset in
-elements instead of bytes (round 4, `code`). **Fixed and re-run (window 45,
+elements instead of bytes (round 4, `code`). **Fixed and re-run (a card window,
 `measured-here`):** fused-on 227/227 on both cards; served, off vs on, coder
 55.10/55.75 vs 53.92/55.08 t/s, agent 41.97/42.47 vs 42.05/42.40, Flash-Next
 inconclusive; no decode gain, so it stays **off**.
@@ -5417,7 +5416,7 @@ not promised to agree either way. The gate is the answer-level bar
 (`CLAUDE.md`) with an md5/argmax tripwire per fusion; `test-backend-ops`' NMSE
 cannot see the rounding-order mutation, which is why the tripwire exists.
 
-**Window 42, `measured-here` (the first card run).** Switch off 227/227 on both
+**Card window, `measured-here` (the first card run).** Switch off 227/227 on both
 cards; on, the A770 fails 45 of 227 and the B60 exits 134 after 6 failures
 (`clWaitForEvents` error -14, `CL_EXEC_STATUS_ERROR_FOR_EVENTS_IN_WAIT_LIST`).
 Every failure is `mode=40` (IMROPE) with `[ROPE] ERR 1.1-2.4`; the A770's values
@@ -5428,7 +5427,7 @@ right everywhere, the default path equal to the package binary: coder (A770)
 (B60) 39.37/39.35 vs 42.40/42.32 (-7 %), acceptance 39.0 -> 34.9 %; Flash-Next
 33.35/34.58 vs 33.95/33.93, expert hits 81.2 -> 83.5/82.9 %.
 
-**Window 43, `measured-here`: the defect, found and fixed (`code`).** The
+**Card window, `measured-here`: the defect, found and fixed (`code`).** The
 diagnostic print of round 3 read **pos=0/0/0/0 for all four position streams of
 every dispatch, 67 of 67** (`~/w42/diag74-a770.log`: `theta=0, cos=1, sin=0`,
 e.g. `n_dims=8192 ... sect=8190 secs=2730/2730/2730/0 pos=0/0/0/0`), while the
@@ -5510,7 +5509,7 @@ default-off switch, one hint in every row function, the volatile touch and the
 on, the guard removed) were each seen failing, and the C cells' two (stride,
 distance) likewise. Both cells are **source-text assertions**, not numerics.
 
-**Window 42, `measured-here` (the card run; the record).** Flash-Next,
+**Card window, `measured-here` (the card run; the record).** Flash-Next,
 `GGML_OPENCL_CPU_MISS_MAX=64`: level 0 34.12/34.40 t/s with **0 and 10 major
 faults** over the leg, level 1 34.28 t/s (in the run's spread), level 2
 30.12 and 33.73 with one leg at **+479,730 major faults**. The premise holds
@@ -5599,10 +5598,10 @@ Card arms (owed; Claude runs them in a card window, **not yet measured**):
    arm; if the accept counters differ, the switch stays off and the finding is
    recorded, not absorbed.
 
-Window 58 (`measured-here`, 2 rounds an arm, the bundle `LLAMA_MTP_KV_ONLY=1 LLAMA_SYNC_TRIM=2` against off):
+A card window (`measured-here`, 2 rounds an arm, the bundle `LLAMA_MTP_KV_ONLY=1 LLAMA_SYNC_TRIM=2` against off):
 the coder (A770) PASS, texts md5 identical, decode +1.8 / +2.0 / +1.8 %, prefill-41k 729.75 -> 777.80 (+6.6 %);
 the agent (B60) PASS, md5 identical, prefill equal (55k 715.85 -> 714.95, 138k 503.25 -> 502.70); Flash-Next (B60)
-PASS, prefill equal, decode 32.40 -> 32.90 inside a 4 % run spread. Window 57 (one run each) put the coder's
+PASS, prefill equal, decode 32.40 -> 32.90 inside a 4 % run spread. A card window (one run each) put the coder's
 prefill gain on 0080 and its decode gain on 0083 bit 2.
 
 
@@ -5892,10 +5891,10 @@ Bar: decode (the target phase with MTP on) improves; prefill stays inside the
 run's spread. The fork's own numbers (2 syncs + 2 blocking copies a graph,
 ~0.2 ms a small read) are its stack's; the B60 price is this window's to say.
 
-Window 58 (`measured-here`, 2 rounds an arm, the bundle `LLAMA_MTP_KV_ONLY=1 LLAMA_SYNC_TRIM=2` against off):
+A card window (`measured-here`, 2 rounds an arm, the bundle `LLAMA_MTP_KV_ONLY=1 LLAMA_SYNC_TRIM=2` against off):
 the coder (A770) PASS, texts md5 identical, decode +1.8 / +2.0 / +1.8 %, prefill-41k 729.75 -> 777.80 (+6.6 %);
 the agent (B60) PASS, md5 identical, prefill equal (55k 715.85 -> 714.95, 138k 503.25 -> 502.70); Flash-Next (B60)
-PASS, prefill equal, decode 32.40 -> 32.90 inside a 4 % run spread. Window 57 (one run each) put the coder's
+PASS, prefill equal, decode 32.40 -> 32.90 inside a 4 % run spread. A card window (one run each) put the coder's
 prefill gain on 0080 and its decode gain on 0083 bit 2.
 
 
@@ -6123,7 +6122,7 @@ run with replay off and on, a rollback of 4 after 22 tokens then 4 new tokens,
 gives the same logits (`after 22` and the 64-logit sum equal, `measured-here`).
 Device-free cell: `tests/python/test_gdn_replay_model_branches.py` (text, red
 on the fault with the qwen35moe branch dropped, green with it). Card arms
-unchanged; the coder's served replay arm is recorded under 0127 (window 270).
+unchanged; the coder's served replay arm is recorded under 0127.
 
 ## 0088-opencl-gqa-int8-qk.patch
 
@@ -6322,7 +6321,7 @@ card number yet; the defaults stay off until the operator's A/B. The gate's
 per-layer bar is the audit's: the 6-row call below 0016's 4.83 ms at 131k and
 the 1-row call below 0015's 1.91 ms, answers right, KL inside 0.03 nats.
 
-Served price (windows 58 and 60, the agent on the B60, a 115,395-token prompt, one run an arm, the same answer
+Served price (the agent on the B60, a 115,395-token prompt, one run an arm, the same answer
 in every arm, `measured-here`): decode off 21.03 t/s, `GGML_OPENCL_FA_GQA_I8=1` alone 15.83 (-25 %),
 `GGML_OPENCL_FA_GQA_MIN_ROWS=1` (0089) alone 19.05 (-9 %), both 13.27 (-37 %). Not a verdict on the fork's
 technique: its build is SYCL s8 x s4 over q4_0 keys, ours OpenCL s8 x s8 over q8_0 keys with Q quantized a call
@@ -6385,15 +6384,15 @@ the 2D recurrent cache, but both Intel kernels (`kernel_gated_delta_net_pp` and 
 base for the WRITES: the verify snapshots (`snap_buf + slot * snap_stride + state_base`) and the final state in
 `dst` (`data_dst + s_off + state_base`). Those buffers have the per-sequence layout the CPU reference writes
 (`ggml-cpu/ops.cpp`: `s_out = state_out_base + (seq * H + head) * S_v * S_v`, `code`), so on the card the state
-landed at the wrong offset. Measured (window 57, the A770 coder, one run, `measured-here`): with the switch on an
+landed at the wrong offset. Measured (the A770 coder, one run, `measured-here`): with the switch on an
 answer gate failed, the output md5 differed and decode fell from 51 to 21 t/s. The fix splits the base:
 `state_base_rd` (the cache row, rows form only) for the read, `state_base` (per sequence) for every write. The generic kernel (`gated_delta_net.cl`) had the same defect in its K == 1 final write only (its snapshots already used `state_out_base`); it now writes to `state_out_base` too. Why the card cases missed it: 0081 registered its rows cases only in `make_test_cases_perf`, which times and never compares; 0090 adds them (plus a small 2-sequence case) to the eval list.
-Device-free cell: `tests/python/test_gdn_rows_write_layout.py` (text). Card arms (window 58, `measured-here`, with 0092 and 0093): test-backend-ops GATED_DELTA_NET eval 60 of 60
+Device-free cell: `tests/python/test_gdn_rows_write_layout.py` (text). Card arms (`measured-here`, with 0092 and 0093): test-backend-ops GATED_DELTA_NET eval 60 of 60
 on the A770 and on the B60 (rows 5 of 5); the pre-0090 kernels fail 7 cases on the A770 (rows 0 of 5) and on
 the B60 the first rows case faults the compute engine (CAT error: the writes leave the buffer), the fault that
-preceded window 56's Flash-Next abort (`the CPU misses' publish never arrived`). Served: the coder with the
+preceded a card window's Flash-Next abort (`the CPU misses' publish never arrived`). Served: the coder with the
 switch on, texts md5 identical to off, decode 51.5 -> 51.2 t/s (one run: no gain); Flash-Next with the exact
-bundle completes, answers right, prefill-20k 536.9 and decode 32.8 t/s (window 56 off arm 534.2 / 33.1).
+bundle completes, answers right, prefill-20k 536.9 and decode 32.8 t/s (a card window off arm 534.2 / 33.1).
 
 
 ## 0091-replay-hybrid-input.patch
@@ -6404,16 +6403,16 @@ plus gated delta-net). The replay controls (`s_rpl_rows`, `s_rpl_ctrl`, `s_rpl_w
 (`llm_graph_input_mem_hybrid`, `_k`, `_iswa`) carry their own copy of the recurrent part and copied only `s_copy`,
 so on a hybrid model the controls stayed unset and no records were ever counted. The first draft rollback was then
 refused (`seq_rm: cannot roll back 4 tokens, only 0 kept`, then `llama.cpp refused the draft rollback` and HTTP 500;
-window 56, the agent on the B60, `measured-here`). One helper (`rs_set_input_rpl`, and `rs_can_reuse_rpl` for graph
+a card window, the agent on the B60, `measured-here`). One helper (`rs_set_input_rpl`, and `rs_can_reuse_rpl` for graph
 reuse) now serves the recurrent input and all three hybrid inputs. The op-level replay cases (test-backend-ops
 `GATED_DELTA_NET_REPLAY` chains) could not see this: they build the op, not a model's graph input. Device-free cell:
-`tests/python/test_gdn_replay_hybrid_input.py` (text). Served (window 58, the agent on the B60, one run, `measured-here`): capital and the 138k needle right, texts
+`tests/python/test_gdn_replay_hybrid_input.py` (text). Served (the agent on the B60, one run, `measured-here`): capital and the 138k needle right, texts
 md5 identical to off, no refused rollback; prefill 715.4 -> 690.5 t/s at 55k (-3.5 %) and 501.1 -> 494.1 at
 138k (-1.4 %). The agent A/B carries no decode metric, so there is no case for a default yet.
-Window 59 (the agent on the B60 at a 115,395-token prompt, one run an arm, `measured-here`): resident VRAM
+A card window (the agent on the B60 at a 115,395-token prompt, one run an arm, `measured-here`): resident VRAM
 22,814 against 23,390 MiB after load and 23,725 against 24,301 after the request (-576 MiB), decode 20.96 against
 21.03 t/s, prefill 214.9 against 211.5 s; the answer opens the same, its bytes differ (KL not measured).
-Window 61 (the agent on the B60, `measured-here`): the acceptance task greedy without thinking 10/10 with
+A card window (the agent on the B60, `measured-here`): the acceptance task greedy without thinking 10/10 with
 replay and 10/10 without (a different program); at `--n-ctx 262144` (the model's trained length) with replay the
 unit loads at 23,256 MiB resident (245,760 without replay: 23,390), a needle at 40 % of a 254,970-token prompt is
 right (731.5 s, 348.6 t/s), the peak is 24,199 of 24,480 MiB and GTT stays flat (64 MiB). A verify costs the same
@@ -6426,7 +6425,7 @@ the answers' draft acceptance only. KL by perplexity cannot see replay (it never
 test-backend-ops only. 0086's `test_gdn_replay_chain` builds a whole chain of launches in one graph and ran out
 of the case context's 128-tensor pool (`ggml_new_object: not enough space in the context's memory pool (needed
 130080, available 129712)`, `GGML_ASSERT(obj_new)`), which aborted the eval run at the first chain case. So no
-chain case and none of the cases after it (0090's rows cases among them) had ever completed on a card (window 58,
+chain case and none of the cases after it (0090's rows cases among them) had ever completed on a card (a card window,
 the A770, `measured-here`). `test_case` gets a `max_tensors()` hook (default 128, the upstream budget) used by
 its four context sites; the chain case returns 4096.
 
@@ -6435,7 +6434,7 @@ its four context sites; the chain case returns 4096.
 
 test-backend-ops only. 0081's rows case wrote its row ids through `(int32_t *) t->data`, which is host memory only
 on the CPU backend; on a GPU backend it is a device-buffer address, so the first rows case on a card killed the
-test (SIGSEGV, exit 139; the B60 logged a copy-engine CAT error as the context died; window 58, `measured-here`).
+test (SIGSEGV, exit 139; the B60 logged a copy-engine CAT error as the context died; a card window, `measured-here`).
 The ids now go through `ggml_backend_tensor_set`.
 
 
@@ -6443,7 +6442,7 @@ The ids now go through `ggml_backend_tensor_set`.
 
 Turns on by default the two switches that measured a gain with nothing degrading: 0080's MTP KV-only pass
 (`LLAMA_MTP_KV_ONLY`, now on unless `=0`) and 0083's bit 2, the KV-cache rotation matrices kept on the device
-(`LLAMA_SYNC_TRIM` now 2 unless set; `0` restores upstream). Window 58 (`measured-here`, 2 rounds an arm against
+(`LLAMA_SYNC_TRIM` now 2 unless set; `0` restores upstream). A card window (`measured-here`, 2 rounds an arm against
 off): the coder (A770) decode +1.8 / +2.0 / +1.8 %, prefill-41k +6.6 %, texts md5 identical; the agent and
 Flash-Next equal (Flash-Next's qwen4exp graph has no KV-only pass). Every other switch of the series stays off:
 0081 rows, 0082, 0083 bits 1 and 4 and 0084 gave nothing; 0088/0089 cost decode; replay (0086/0087/0091) is a
@@ -6477,16 +6476,16 @@ Qwen3.8-27B (B60, q8_0:q4_0 KV, 262,144 tokens, replay, MTP 5) a verify step 59.
 35.0 -> 33.1 ms (-5.5 %), prefill 775.9 -> 781.1 at 41k, every answer right, draft acceptance lower on all 3 prompts
 (37.9 -> 36.2, 39.2 -> 33.7, 30.0 -> 28.8 %) so decode t/s stayed mixed (+1.1, -4.5, +3.2 %) with the texts differing;
 Flash-Next (B60, one round) prefill 534.5 -> 538.5, decode 33.1 -> 31.8 t/s at acceptance 69.3 -> 62.7 %, inconclusive; three
-rounds of the release A/B (window 75) gave 32.63 -> 32.67 t/s, acceptance 66-70 % in both arms, PASS.
+rounds of the release A/B gave 32.63 -> 32.67 t/s, acceptance 66-70 % in both arms, PASS.
 
-Against draft acceptance and at the answer (`measured-here`, window 76, the main-merge RC 31e021e4 with `GGML_OPENCL_FWHT=0` against
+Against draft acceptance and at the answer (`measured-here`, the main-merge RC 31e021e4 with `GGML_OPENCL_FWHT=0` against
 on, the deployed unit flags, 12 greedy answers of up to 300 tokens per run, two rounds an arm). The coder (A770) 72.26 and 71.83 t/s off, 74.47
 and 75.33 on (+4.0 %), acceptance 72.0 and 72.6 % off, 72.1 and 72.6 % on, a verify step 27.4 -> 26.3 ms. The agent (B60) 46.23 and 46.38 off,
 47.59 and 47.51 on (+2.7 %), acceptance 47.0 and 47.2 % off, 46.9 and 46.5 % on, a verify step 59.1 -> 57.2 ms. KL of the agent against
-window 61's CPU reference (16 x 512, q8_0:q4_0 KV): 0.004946 -> 0.004095 nats at `-ub 512`, 0.006860 -> 0.006872 at `-ub 1`, top-1 96.96 ->
+a card window's CPU reference (16 x 512, q8_0:q4_0 KV): 0.004946 -> 0.004095 nats at `-ub 512`, 0.006860 -> 0.006872 at `-ub 1`, top-1 96.96 ->
 96.94 % and 96.74 -> 96.89 %. Inside the answer-level bar on all of them.
 
-The release A/B against 1.5.0 (window 75) went red on the coder's `decode-b`: 53.75 -> 51.50 t/s, the only metric of the leg below the old arm,
+The release A/B against 1.5.0 went red on the coder's `decode-b`: 53.75 -> 51.50 t/s, the only metric of the leg below the old arm,
 with decode-a +2.3 %, decode-c +2.6 %, prefill-41k +0.8 %. That answer's text moved with the rounding and its draft acceptance fell 39.2 -> 33.7 %
 while its verify step went 34.7 -> 32.5 ms. Three answers each carried one md5 per arm, so `ab.py` gated every run instead of a majority answer.
 The wider set above shows no acceptance cost on the coder, so this is one answer's text, not the kernel's speed. The operator accepted the
@@ -6501,7 +6500,7 @@ nibbles 16..31) with the value n - 8, so the path is IQ4_NL's: up to 4 columns `
 integer-dot matvec), from 16 columns `kernel_mul_mm_q4_0_f16` (the fp16 XMX GEMM, n - 8 taken in integers); 5 to 15 columns
 stay on upstream's path, unmeasured. A KV cache's Q4_0 is AoS and declines. `GGML_OPENCL_Q40_XMX=0` keeps the float kernels.
 
-Measured (`measured-here`, window 73/74, both cards, A770 GT pinned at 2000 MHz; arcint at qfndev cb8151bd, served through
+Measured (`measured-here`, both cards, A770 GT pinned at 2000 MHz; arcint at qfndev cb8151bd, served through
 `tools/llama_scoreboard.py`, n_ctx 4096, f16 KV, 5 repetitions):
 
 | Chip | pp512 before -> after | tg128 before -> after |
@@ -6846,7 +6845,7 @@ Deployed units, the coder measured in the 1.6.2 gate (`measured-here`, A770, the
 
 Tests (`test-backend-ops -o MUL_MAT`): the four types at 2, 3, 5, 6, 8, 12 and 16 columns, M x K 256 x 2560 (10 chunks over 4 sub-groups: uneven), 1001 x 2560, 256 x 4096, 77 x 4096, 512 x 14336, 1001 x 14336; Q4_0, Q8_0 and IQ4_NL also at K 2080 (one tail block) and 96 (no full chunk), M 129; a src1 broadcast over dimension 2 at 2, 4 and 8 columns (flattened to 4, 8, 16); 222 cases, plus the older few-row cases that now reach the kernel (48 x 2560, Q4_0's 40 x 32 ... 17408 x 512). Perf: the four types and Q4_K at 6, 7, 9, 12, 15 and 16 columns at 4096 x 14336 (the shape's loop has 1-5 and 8), and the coder's shared-expert shapes 512 x 2048 and 2048 x 512 in Q8_0 at 1 and 5. Compiled on the recipe host with the OpenCL backend and embedded kernels (no device there); the kernel builds, the red case, the curve and the served check are the card's.
 
-**After the first card window** (`measured-here`, window 167/168, 6222b3f9). Ops: 626/626 on both cards with 8 few-column log lines; `-DFEWQ_RED` fails 412 (B60) and 328 (A770) with the built-with line; `GGML_OPENCL_FEWQ=0` green with 40 `no-few-col` keys; the K-quants 315/315. Perf, 4096 x 14336, us off -> on:
+**After the first card window** (`measured-here`, 6222b3f9). Ops: 626/626 on both cards with 8 few-column log lines; `-DFEWQ_RED` fails 412 (B60) and 328 (A770) with the built-with line; `GGML_OPENCL_FEWQ=0` green with 40 `no-few-col` keys; the K-quants 315/315. Perf, 4096 x 14336, us off -> on:
 
 | card | type | 2 | 3 | 4 | 5 | 8 | 9 | 16 |
 |---|---|---|---|---|---|---|---|---|
@@ -6869,7 +6868,7 @@ The changes on that record:
 - **Flash-Next** (`code`, the GGUF headers): the served IQ3_S file's 2-D dense weights are IQ4_XS (attention, shared gate / up, the embedding), IQ4_NL (shared down, K 640), Q4_K-Q6_K, one Q8_0 (a shared down, K 640), BF16 (the hyper-connection products, the router), F16 / F32; the MTP head adds Q8_0 attention, shared expert, `eh_proj` and hyper-connection products (K 320 to 10,240). None of IQ3_XXS, IQ2_*, Q2_K, Q3_K, Q4_1, Q5_0 / Q5_1, Q1_0 or MXFP4 is a dense weight there, so the keys the review expected have no tensor to come from, and `tests/acceptance/expected-downgrades.json` stays as it was. The rollback file (IQ3_XXS) has dense IQ3_S (attention, shared gate / up, `ssm_out`) and Q2_0 (shared down), which would report `path=gemm reason=no-few-col` at 5-15 columns.
 - `GGML_OPENCL_FEWQ_LOG=2` logs each shape and the path it took once (`few-column int8 product: q8_0 k=2048 m=512 x 5 columns: declined by choice (window, size, K)`), to see what a served model routes where.
 
-**The tuned build on the cards** (`measured-here`, windows 169/170, 20179f79): ops 638/638 on both cards with the size rule on and off, the red case failing (built), `GGML_OPENCL_FEWQ=0` 42 keys, the K-quants 318, the stride cases passing; no width slower than before on either card. The coder (A770, deployed flags) against 807d9a11's code: 86.72 / 86.13 / 86.95 -> 84.96 / 85.33 / 85.33 t/s, 24.73 / 24.22 / 24.74 -> 24.82 / 24.84 / 24.88 ms a verify, the task 10/10 in both, no keys; -1.6 % decode, and its greedy texts moved, so a product still took the kernel. `GGML_OPENCL_FEWQ_LOG=2` printed nothing in arcint's log.
+**The tuned build on the cards** (`measured-here`, 20179f79): ops 638/638 on both cards with the size rule on and off, the red case failing (built), `GGML_OPENCL_FEWQ=0` 42 keys, the K-quants 318, the stride cases passing; no width slower than before on either card. The coder (A770, deployed flags) against 807d9a11's code: 86.72 / 86.13 / 86.95 -> 84.96 / 85.33 / 85.33 t/s, 24.73 / 24.22 / 24.74 -> 24.82 / 24.84 / 24.88 ms a verify, the task 10/10 in both, no keys; -1.6 % decode, and its greedy texts moved, so a product still took the kernel. `GGML_OPENCL_FEWQ_LOG=2` printed nothing in arcint's log.
 
 - **Why the coder still took it** (`code`): the size rule counted the products sharing a prep by the activation's buffer and offset. The graph allocator gives each layer's normed activation the same offset, so the 40 layers' gate / up counted as about 80 products sharing one prep, 80 x 1 MiB, above the 6 MiB bar: gate and up took the kernel at 3-5 columns (2 is outside the A770's window), down stayed off on the K rule. The count is now keyed by the activation tensor (`ggml_cl_fewq_key`); a flattened 3-D src1, a stack copy, maps back to the graph's tensor. With it the coder's three Q8_0 products (`code`, the GGUF headers: `ffn_gate_shexp` and `ffn_up_shexp` 512 x 2048, `ffn_down_shexp` 2048 x 512, 40 each; no Q4_0, IQ4_XS or IQ4_NL among its 2-D weights, its experts are 3-D and never reach this path; the MTP head's 2-D weights are Q4_K, Q6_K and F32) all keep the old path at every verify width (2-5 columns under the cost policy), so its greedy texts should be the base's.
 - **The A770's windows** already leave Q8_0 at 2 columns and Q4_0 / IQ4 up to 4 on the old paths, where they are as fast.
@@ -6909,7 +6908,7 @@ A Q3_K weight the loader puts on the CPU after a decline also reports 0111's `sr
 
 **Tests** (`test-backend-ops`): `MUL_MAT` Q3_K at 1, 2, 3, 4, 5, 6, 8, 9, 12, 16, 17 and 512 columns on M x K 256 x 2560 and 1001 x 2560 (10 super-blocks: the K split uneven), 77 x 4096, 129 x 512 (rows ragged), 8 x 1024 (below a sub-group), 512 x 14336, and 129 x 256 (an odd block count: declined); a src1 broadcast over dimension 2 (flattened) and a permuted `[K, 1, n]` src1; the AREX-2 roles (17408 x 5120, 5120 x 17408, 10240 x 5120, 6144 x 5120, 5120 x 6144, 12288 x 5120, 1024 x 5120, the head 248320 x 5120) at 1, 2, 6, 8, 16 and 512 columns. `GET_ROWS` Q3_K at 5120 x 4096 (64 rows), 512 x 5, a 512 x 6 x 3 x 2 batch, a viewed src1, and 256 x 5 (odd: declined). Perf: Q3_K at 6, 7, 9, 12, 15 and 16 columns at 4096 x 14336 (1-5, 8 and 512 come from the shape's loop), and Q3_K and Q4_K at the AREX-2 roles' shapes at 1, 2, 6, 8, 16 and 512.
 
-The index math was checked without a device (`tools/q3k_layout_emul.py`, `measured-here`, an emulation of the kernels' arithmetic in Python): the planes round-trip; the tile GEMM's and `GET_ROWS`' decode equals `dequantize_row_q3_K` on every weight of 24 random blocks; the matvec's lane map and the few-column product's codes against swapped activations give the reference dot product to rounding (relative 1e-14, 3e-13); `--red` (the `-DQ3K_RED` mutation) breaks all three. **The first card run, and the fixes** (window 186, the b6d0e532 build, `measured-here`). The kernels built on both cards. `-o MUL_MAT -p type_a=q3_K` gave 86 OK and 12 not supported, then died with SIGSEGV (rc 139) on both cards, in the case after `m=256, n=8, k=1024, nr=[2,1]`: the permuted `[K, 1, n]` case (`m=256, n=1, k=2048, nr=[4,1], per=[0,2,1,3]`). The kernel log showed a write fault in libc; the full `-o MUL_MAT` on the B60 hit the same case, once with a copy-engine page fault and engine reset. The cause (`measured-here`, the b6d0e532 conversion copied verbatim into a host program under AddressSanitizer, the case's own tensors): test-backend-ops sets every tensor of a case, views too, and the permuted view `[2048, 256]` of the `[2048, 1, 256]` weight was converted with its own ne0 ne1 and nb[2], 256 "slices" of the whole matrix: 57,671,680 bytes touched for a 225,280-byte write, `heap-buffer-overflow` in memcpy. 0022's code had the defect for every planar type; no earlier case wrote a planar view. The copy-engine fault is `inferred` to be the same corruption (not reproduced apart).
+The index math was checked without a device (`tools/q3k_layout_emul.py`, `measured-here`, an emulation of the kernels' arithmetic in Python): the planes round-trip; the tile GEMM's and `GET_ROWS`' decode equals `dequantize_row_q3_K` on every weight of 24 random blocks; the matvec's lane map and the few-column product's codes against swapped activations give the reference dot product to rounding (relative 1e-14, 3e-13); `--red` (the `-DQ3K_RED` mutation) breaks all three. **The first card run, and the fixes** (the b6d0e532 build, `measured-here`). The kernels built on both cards. `-o MUL_MAT -p type_a=q3_K` gave 86 OK and 12 not supported, then died with SIGSEGV (rc 139) on both cards, in the case after `m=256, n=8, k=1024, nr=[2,1]`: the permuted `[K, 1, n]` case (`m=256, n=1, k=2048, nr=[4,1], per=[0,2,1,3]`). The kernel log showed a write fault in libc; the full `-o MUL_MAT` on the B60 hit the same case, once with a copy-engine page fault and engine reset. The cause (`measured-here`, the b6d0e532 conversion copied verbatim into a host program under AddressSanitizer, the case's own tensors): test-backend-ops sets every tensor of a case, views too, and the permuted view `[2048, 256]` of the `[2048, 1, 256]` weight was converted with its own ne0 ne1 and nb[2], 256 "slices" of the whole matrix: 57,671,680 bytes touched for a 225,280-byte write, `heap-buffer-overflow` in memcpy. 0022's code had the defect for every planar type; no earlier case wrote a planar view. The copy-engine fault is `inferred` to be the same corruption (not reproduced apart).
 
 - The layout moved to a device-free header, `ggml/src/ggml-opencl/ggml-opencl-planes.h` (`ggml_cl_lb_fields`, `ggml_cl_lb_base`, `ggml_cl_lb_planar`, `ggml_cl_lb_convert`, `ggml_cl_lb_io`). A tensor's bytes are its base's (a view's at its offset), and `set_tensor` / `get_tensor` (device and USM) go through `ggml_cl_lb_io`: the base's slices the range touches are converted whole, and a slice covered in part is read, patched and written back, so any range is exact. arcint's `tests/test_planes.cpp` runs the header against a bounds-checked host buffer: the permuted view, a partial range, a reshape of a 3-D base and an offset view of its rows; its red cases (the base taken as the tensor itself; the read of a partly covered slice skipped) fail it (`measured-here`, the recipe host).
 - The view rule in `supports_op`: a Q3_K view must be a whole slice of a planar parent (the same ne0 ne1, offset 0). A `[K, N, E]` parent reshaped to `[K, N E]` had the elements and passed the old count check. New case `test_mul_mat_reshape3d` (declined).
@@ -6921,15 +6920,15 @@ The index math was checked without a device (`tools/q3k_layout_emul.py`, `measur
 
 **The second review** (on aa0720c3). (1) The view rule covers every planar type: 0022's IQ2_XXS, IQ2_XS, IQ2_S, Q2_0 and IQ3_S accepted a contiguous offset-0 view of fewer rows, or a `[K, N, E]` reshape to `[K, N E]`, while their kernels take a slice's block count from the view (`mul_mv_iq_q8_1.cl` `mv_lb`, `nblk = ne01 nbr`) against planes laid per slice of the base; now they are declined with `op=MUL_MAT type=<t> k= path=cpu reason=view`, and `GGML_OPENCL_LB_VIEW_RED=1` accepts them again (the red case). `test_mul_mat_reshape3d` runs for all six planar types, as a reshape and as the first 32 of 64 rows. (2) A range of whole slices converts straight between the caller's bytes and the planes (on USM in place, else through one uninitialized staging buffer and one transfer: the cost before 0116); only a partial range reads, patches and writes back. (3) `tests/test_planes.cpp`: a partial range across slice boundaries, IQ2_XS through the same code, the expected planes built from `ggml-common.h`'s block structs rather than the field table, the direct path calling no transfer; red cases R2 (the partial read skipped: 3 cases fail), R3 (the base taken as the tensor: fails, then aborts) and R4 (Q3_K's d and hmask fields swapped: the struct case fails), `measured-here` on the recipe host.
 
-**The review's lows** (on ca3111ac / a05b036e). A view that is one whole slice of a planar base at a slice-aligned offset (a 2-D slice of a 3-D weight: the base's ne0 ne1, offset a multiple of the slice) is accepted again (`ggml_cl_lb_whole_slice`), since the kernels take their planes at the view's offset and its block count from it, which is that slice's; `test_mul_mat_reshape3d` has the case (slice 2 of 3). The Q3_K 2D branch has the K-quant branch's `ne00 < 2^23` guard. `tests/test_planes.cpp` compares the direct path's planes against the block struct's layout and checks the slice rule. Kernel text unchanged: the card numbers of a05b036e (window 190) apply.
+**The review's lows** (on ca3111ac / a05b036e). A view that is one whole slice of a planar base at a slice-aligned offset (a 2-D slice of a 3-D weight: the base's ne0 ne1, offset a multiple of the slice) is accepted again (`ggml_cl_lb_whole_slice`), since the kernels take their planes at the view's offset and its block count from it, which is that slice's; `test_mul_mat_reshape3d` has the case (slice 2 of 3). The Q3_K 2D branch has the K-quant branch's `ne00 < 2^23` guard. `tests/test_planes.cpp` compares the direct path's planes against the block struct's layout and checks the slice rule. Kernel text unchanged: the card numbers of a05b036e apply.
 
-Card record (`measured-here`, the operator's windows): window 189 on aa0720c3 green on both cards, Q3_K `MUL_MAT` 178 OK / 0 FAIL, the full `MUL_MAT` 2,725 OK / 0 FAIL to completion, `GET_ROWS` green; `-DQ3K_RED` 179 FAIL; `-DQ3K_BREAK_BUILD` drops Q3_K alone, keyed per program; `GGML_OPENCL_KQ_FEW=0` and `GGML_OPENCL_KQ_MV_NCOLS=8` green, their reds red; `MUL_MAT_ID` only the B60's 76 MXFP4 failures of the tree without 0116; no engine reset. Window 190 on a05b036e: the dry runs clean (the 2D case without a fallback key, the crash case declined `reason=view`).
+Card record (`measured-here`, the operator's windows): a card window on aa0720c3 green on both cards, Q3_K `MUL_MAT` 178 OK / 0 FAIL, the full `MUL_MAT` 2,725 OK / 0 FAIL to completion, `GET_ROWS` green; `-DQ3K_RED` 179 FAIL; `-DQ3K_BREAK_BUILD` drops Q3_K alone, keyed per program; `GGML_OPENCL_KQ_FEW=0` and `GGML_OPENCL_KQ_MV_NCOLS=8` green, their reds red; `MUL_MAT_ID` only the B60's 76 MXFP4 failures of the tree without 0116; no engine reset. A card window on a05b036e: the dry runs clean (the 2D case without a fallback key, the crash case declined `reason=view`).
 
-**The first card numbers** (window 186, b6d0e532, `measured-here`, the operator's runs). Correctness: the kernels build on both cards, `-DQ3K_RED` fails 86 cases, `GET_ROWS` green; `MUL_MAT` crashed (above). The B60's 76 MXFP4 `MUL_MAT_ID` failures occur on the tree without 0116 too. B60, us a product, Q3_K / Q4_K, 4096 x 14336: 78 / 78 at 1 column, 78-79 / 85-87 at 2-8, 97-99 / 136-140 at 9-16; at 6 columns ffn_down 129 / 158, ffn_gate / up 112 / 122. Prompts on the tile GEMM about 2x Q4_K: 4096 x 14336 at 512 columns 1,816 / 826, ffn_down 2,442 / 1,191. Arms: `GGML_OPENCL_KQ_MV_NCOLS=8` 145-475 us at 2-8 columns (far worse: the few-column kernel stays the default), `-DQ3K_ONE_TERM` about equal (75 us at 1 column; the two-term default stays).
+**The first card numbers** (b6d0e532, `measured-here`, the operator's runs). Correctness: the kernels build on both cards, `-DQ3K_RED` fails 86 cases, `GET_ROWS` green; `MUL_MAT` crashed (above). The B60's 76 MXFP4 `MUL_MAT_ID` failures occur on the tree without 0116 too. B60, us a product, Q3_K / Q4_K, 4096 x 14336: 78 / 78 at 1 column, 78-79 / 85-87 at 2-8, 97-99 / 136-140 at 9-16; at 6 columns ffn_down 129 / 158, ffn_gate / up 112 / 122. Prompts on the tile GEMM about 2x Q4_K: 4096 x 14336 at 512 columns 1,816 / 826, ffn_down 2,442 / 1,191. Arms: `GGML_OPENCL_KQ_MV_NCOLS=8` 145-475 us at 2-8 columns (far worse: the few-column kernel stays the default), `-DQ3K_ONE_TERM` about equal (75 us at 1 column; the two-term default stays).
 
 **The prompt path on Xe2** (after those numbers). `kernel_mul_mm_kq2d_q3_K` (`mul_mm_kq_2d.cl`) is Q6_K's 2D-block GEMM on Q3_K's planes: a lane a weight row, its hmask and qs bytes by transposed 32-bit block reads (surfaces of ne01 rows of nb x 32 and nb x 64 bytes), d and the 12 scale bytes per lane; a sub-block's two bits and hmask bit as halves `1024 + u`, `(p - 1028) sc` in halves (`hscale3`), the activations the a operand in the P4 order; Q4_K's tile (64 tokens, 16 sub-groups). It takes Q3_K from 5 columns where the few-column kernel does not, when the hmask and qs planes start 64-byte aligned (a slice's block count a multiple of 32: every AREX-2 role) and the weight is in device memory; otherwise the tile GEMM, keyed `op=MUL_MAT type=q3_K k= cols=16+|5-15 path=tile reason=2d-shape`. In the 2D program, built with the Q3_K-only fallback (`what=kq_2d:kernel_mul_mm_kq2d_q3_K`), its work-group fit its own. Not int8: Q3_K's scales are per 16 weights and the int8 DPAS sums 32 (Q4_K's int8 kernels have one scale per 32); Xe-HPG (the A770, no 2D block reads) keeps the tile, as Q5_K and Q6_K do there. The target is Q4_K's 512-column numbers (826 us at 4096 x 14336 on the B60); the curve is owed. `tools/q3k_layout_emul.py` checks its operand packing (every weight back at its k).
 
-On the recipe host (no device), tree `d3444fc8`: the package recipe applies the series, builds and passes arcint's unit tests (`RECIPE d3444fc: 100% tests passed, 0 tests failed out of 36 EXIT 0`), and `test-backend-ops` with the new cases compiles against the pin plus the series. The OpenCL C kernels are compiled only by a device's driver: their builds, the op suites and the red case ran on both cards in window 189 (above); the 1.6.2 gate's candidate, RC 9c0c730e, gives 186 of 186 on both cards and the red build 0 of 186 (the B60 in the gate window, the A770 the evening before; `measured-here`). The 2D GEMM's curve against Q4_K is not measured and no Q3_K model was run through the server.
+On the recipe host (no device), tree `d3444fc8`: the package recipe applies the series, builds and passes arcint's unit tests (`RECIPE d3444fc: 100% tests passed, 0 tests failed out of 36 EXIT 0`), and `test-backend-ops` with the new cases compiles against the pin plus the series. The OpenCL C kernels are compiled only by a device's driver: their builds, the op suites and the red case ran on both cards in a card window (above); the 1.6.2 gate's candidate, RC 9c0c730e, gives 186 of 186 on both cards and the red build 0 of 186 (the B60 in the gate window, the A770 the evening before; `measured-here`). The 2D GEMM's curve against Q4_K is not measured and no Q3_K model was run through the server.
 
 ## 0117-opencl-q2_K.patch
 
@@ -6988,7 +6987,7 @@ Over the floor, across six count transitions of 724-765 rows each on six convers
 
 Paged K/V for `GGML_OP_FLASH_ATTN_EXT`, its CPU reference, and the backend
 refusal that keeps an unported backend from reading a pool as if it were the
-whole layer (design: `docs/campaigns/kv-streaming-design.md`, increment I1;
+whole layer (design: `docs/campaigns/kv-streaming-design.md` (on the `qfndev` branch), increment I1;
 reference: the fork's `1f6e1fccc`, `ggml/include/ggml.h:2528-2560`). Evidence
 class `code` for the mechanism (the fork's checkout at `b540a4b9b`), `code`
 for arcint; the cell below is the only number and it is not a rate.
@@ -7067,7 +7066,7 @@ for arcint; the cell below is the only number and it is not a rate.
 ## 0120-llama-kv-stream-map.patch
 
 The adaptive KV stream's page map, host store, eviction/write-back and page
-table (design: `docs/campaigns/kv-streaming-design.md`, increment I2; reference:
+table (design: `docs/campaigns/kv-streaming-design.md` (on the `qfndev` branch), increment I2; reference:
 the fork's `src/llama-kv-stream.{h,cpp}` at `b540a4b9b`). Evidence class `code`
 for the mechanism; the I1 paged op (`0119`) is what reads the pages. Not wired
 into the KV cache yet -- that is I3's prerequisite, named below.
@@ -7145,7 +7144,7 @@ into the KV cache yet -- that is I3's prerequisite, named below.
 
 The B60's GQA decode kernel learns 0119's page table and ring, and the backend
 accepts a paged `FLASH_ATTN_EXT` exactly for the shapes it now handles (design:
-`docs/campaigns/kv-streaming-design.md`, increment I3; reference: the fork's
+`docs/campaigns/kv-streaming-design.md` (on the `qfndev` branch), increment I3; reference: the fork's
 `1f6e1fccc`/`2a5beae21` page addressing at `b540a4b9b`, `code`).
 
 - **Kernel** (`ggml/src/ggml-opencl/kernels/flash_attn_gqa_dpas.cl`): one
@@ -7211,7 +7210,7 @@ Paged `FLASH_ATTN_EXT` cases in `test-backend-ops`, so the card window runs
 ## 0121-llama-kv-stream-cache.patch
 
 The KV stream reaches `llama_kv_cache` and the graph, off by default (design:
-`docs/campaigns/kv-streaming-design.md`, increment I3's prerequisite; reference:
+`docs/campaigns/kv-streaming-design.md` (on the `qfndev` branch), increment I3's prerequisite; reference:
 the fork's `143b62090`/`c68455740` cache and graph wiring at `b540a4b9b`,
 `code`). Not wired to the copy queue or the phase budgets (I5), and the graph
 reuse check is conservative (below).
@@ -7297,10 +7296,10 @@ is 0037's block (`GGML_OPENCL_FA_DPAS_F16KV_BLOCK`), not the fork's
 ## 0123zz-opencl-fa-paged-predicate.patch
 
 The paged `FLASH_ATTN_EXT` predicate as tested logic, and the kernel fix that
-window 226 exposed: every paged case reported "not supported [OpenCL]" on the
+a card window exposed: every paged case reported "not supported [OpenCL]" on the
 B60, 0 of 10 run, because the GQA program failed its optional build and the
 kernel stayed null. Evidence `code` (the source order) + `measured-here`
-(window 226: unpaged agent shapes supported and passing on the same tree).
+(a card window: unpaged agent shapes supported and passing on the same tree).
 
 - **The kernel** (`flash_attn_gqa_dpas.cl`): 0122 put `fa_gqa_page_row` between
   `__attribute__((intel_reqd_sub_group_size(16)))` and `kernel void
@@ -7323,7 +7322,7 @@ kernel stayed null. Evidence `code` (the source order) + `measured-here`
   `GGML_OPENCL_FA_PAGED_DUMP=1` logs what a paged launch is handed: `n_kv`,
   page size, the table row and its byte offset, the pool's and the ring's row
   counts and nb1/nb2 for K and V, and the table row's entries read back.
-- **Window 232's bindings are right and the failure is inside one type path.**
+- **Card window's bindings are right and the failure is inside one type path.**
   The dump shows, for a failing q8_0:q4_0 ring case and the passing f16 ring case
   at the same shape, the same table, the same pool/ring row counts and the
   strides the tensors have (q8_0 K 1088/272, q4_0 V 576/144; f16 2048/512); the
@@ -7340,18 +7339,18 @@ kernel stayed null. Evidence `code` (the source order) + `measured-here`
     conversion's block boundary; a NaN that moves with the block names the
     conversion, one that stays at the same output index is the row read.
   **The fix is owed after those three lines**; this patch carries no kernel
-  change for window 232.
+  change for a card window.
 - **Tests**: arcint's `tests/test_fa_paged_predicate.cpp` (`fa-paged-predicate`,
   ctest LABELS unit) drives `ggml_cl_fa_paged_ok` over the agent's decode shape
   (true) and flips every clause (each must refuse), plus prompts and 1-row
   decode; `tests/python/test_fa_gqa_i8.py` asserts the attribute is immediately
   followed by the kernel (nothing between).
-- **Window 228's two bugs, fixed:** the KV clause compared enum *literals*
+- **Card window's two bugs, fixed:** the KV clause compared enum *literals*
   (`Q4_0` is 2 in ggml.h, not 4), so the agent's q8_0:q4_0 pair was declined
   while f16 passed; the header now names `GGML_TYPE_*`. And the table row: the
   backend passed a device tensor's base and ignored the used row, so the kernel
   read row 0 -- `INT32_MAX` in the paged case -- and a pool row of 2^31 rows went
-  out of bounds (the CL_EXEC_STATUS_ERROR and the assertion in window 228). The
+  out of bounds (the CL_EXEC_STATUS_ERROR and the assertion in a card window). The
   used row is now passed with its byte offset (`ulong table_off`, a device
   tensor's row), or a host row is uploaded; the conversion kernel takes the same
   offset. The debug line reports both: `kv` and the kernel-clause flags.
@@ -7367,7 +7366,7 @@ kernel stayed null. Evidence `code` (the source order) + `measured-here`
 
 ## 0123zzz-tests-fa-paged-pair-isolation.patch
 
-Window 232's pair isolation, three paged cases next to 0123's (design: increment
+A card window's pair isolation, three paged cases next to 0123's (design: increment
 I3; no kernel change). The bindings were cleared by the dump: a failing
 q8_0:q4_0 ring case and the passing f16 ring case at the same shape get the same
 table, pool/ring row counts and the strides those tensors have. So the failure
@@ -7413,7 +7412,7 @@ from the pool or the ring into f16 blocks, then the f16 kernel); paged f16 now
 takes it too. One condition, `kv_pages == nullptr`, on the in-place branch
 (`code`).
 
-Measured on the B60 (`measured-here`, 2026-11-14, window 250): all 18 paged
+Measured on the B60 (`measured-here`, 2026-11-14): all 18 paged
 cases pass on the series through this patch (pin + 8658e830); the tree without
 it (03fcccd9) fails exactly the f16 ring prefill (17 of 18). The full
 `FLASH_ATTN_EXT` suite on the fixed tree: 3,115 of 3,115.
@@ -7426,7 +7425,7 @@ delta-net and attention layers) `has_kv` is true for the recurrent layers too,
 while the attention cache holds only `il < n_layer() && !is_recr(il)`; the
 cache's `map_layer_ids.at()` then threw at context creation
 (`llama_init_from_model: failed to initialize the context: unordered_map::at`,
-`measured-here`, B60, windows 252 and 253: the agent's command line with
+`measured-here`, B60, card windows: the agent's command line with
 UD-Q5_K_M and `--llama-kv-resident 3584`, with and without MTP). The ring
 views are now built only for the layers the cache holds
 (`llama_kv_cache::kv_has_layer`); the page table is set on those layers' FA
@@ -7435,7 +7434,7 @@ the stream ran only in op tests and unit cases, none of them on a hybrid model.
 
 ## 0123zzzzz2-kv-stream-partial-writes-refusal.patch
 
-The first served run of the KV stream beyond its pool (window 255, the dense 27B
+The first served run of the KV stream beyond its pool (the dense 27B
 as UD-Q5_K_M at 262,144 with `--llama-kv-resident 3584`, B60) served to 131,072
 tokens and then ended in a page fault: xe reset the compute and copy engines
 (`measured-here`, no wedge). Two defects, both in the stream's page moves
@@ -7451,7 +7450,7 @@ tokens and then ended in a page fault: xe reset the compute and copy engines
   never split; every other write keeps the old paths. The cache itself never
   met this: `SET_ROWS` writes it. (A first form asserted on a partial write
   into a split tensor; `test-backend-ops` initializes such tensors in parts
-  and stopped on it, window 266, so the old paths stay for them.)
+  and stopped on it, so the old paths stay for them.)
 - **The page moves are not per layer.** The stream has two ring slots, a layer
   using `slots[ikv % 2]`, and `prepare()` fills them for every layer before the
   graph runs, so each layer but the last two would read another layer's pages.
@@ -7462,7 +7461,7 @@ tokens and then ended in a page fault: xe reset the compute and copy engines
   serving wrong attention; `LLAMA_KV_STREAM_UNSAFE=1` lets the stream run for
   its development.
 
-Measured on the B60 (`measured-here`, 2026-11-14, window 257, UD-Q5_K_M at
+Measured on the B60 (`measured-here`, 2026-11-14, UD-Q5_K_M at
 262,144 with a 3,584 MiB budget): the start is refused ("the resident budget
 holds 551 of 1024 pages; streaming the rest needs the per-layer copy (I5)").
 With `LLAMA_KV_STREAM_UNSAFE=1` the server answers the capital and then ends
@@ -7519,7 +7518,7 @@ kv-stream-layers cell from 0123zzzzz3.
 KV stream puts three sources at 9/10/11 (`GGML_FA_SRC_HOST_K/HOST_V/PLAN`,
 ggml-impl.h), so `ggml_flash_attn_ext_set_host` wrote past the array into the
 tensor's following fields and every FA node read garbage as its plan. Measured
-on the B60, window 266 (`measured-here`): the first `FLASH_ATTENTION_EXT` op case
+on the B60, a card window (`measured-here`): the first `FLASH_ATTENTION_EXT` op case
 asserted `host_k && host_v && ring_k && ring_v` at ggml-opencl.cpp:23577 before
 any OK; the CPU arm passed because its nodes did not reach the OpenCL check.
 `ggml-impl.h` now carries a `static_assert(GGML_FA_SRC_PLAN < GGML_MAX_SRC)` for
@@ -7538,7 +7537,7 @@ layers cell's source read would then read outside `src[]`.
 
 ## 0129-kv-stream-usm-clear-and-test-host-store.patch
 
-Two defects the round-3 build hit on the B60, window 269 (`measured-here`).
+Two defects the round-3 build hit on the B60, a card window (`measured-here`).
 
 1. The served start never came up: the stream's USM host buffer is a placeholder
    `cl_mem` of 64 bytes beside host bytes, and `buffer_clear` filled
@@ -7553,16 +7552,16 @@ Two defects the round-3 build hit on the B60, window 269 (`measured-here`).
    in the backend's ordinary buffer, while the serving stream uses USM. The
    dispatcher now copies a regular host store on the device (`clEnqueueCopyBuffer`
    from the host store's one AOS region, the plan through `clEnqueueReadBuffer`,
-   at most 1024 pages) and keeps the USM write path for serving. Window 273 then
+   at most 1024 pages) and keeps the USM write path for serving. A card window then
    showed the same case aborting on "neither USM nor one AOS region": the op test
    uploads its host store whole, and a whole q8_0/q4_0 write splits it into SoA
-   planes (`measured-here`, 2026-11-14, window 273, facet 2). The dispatcher now
+   planes (`measured-here`, 2026-11-14, facet 2). The dispatcher now
    rebuilds a SoA store with the restore kernel into a temporary AOS buffer (the
    same form the ring's reconstruct uses) and copies pages from it; a store whose
    K and V layouts differ aborts with its own message.
 
 The copy geometry is now asserted where the offsets are built (`measured-here`,
-reasoned from window 269's fault): the plan's page count equals both host
+reasoned from a card window's fault): the plan's page count equals both host
 stores' page counts, a host page's bytes equal the ring's page row span, and the
 ring's row stride equals a row of all its heads. A mismatch aborts with the
 message instead of faulting the device; the layers cell checks the same three
@@ -7661,7 +7660,7 @@ rows, where the blocks stage it once per block. The kernel is unchanged.
 
 Measured on the B60 (`measured-here`, 2026-11-14):
 
-- **Op suite** (window 242, trees of 38f96336): wide calls take `form=gqa`; every
+- **Op suite** (trees of 38f96336): wide calls take `form=gqa`; every
   q8_0 / q4_0 and paged case passes, wide and switched off. The red copy (a wide
   call launches one tile fewer) fails exactly the wide cases (9 and 10 rows,
   the paged 10; ERR 0.07-0.23); the block cases stay green. f16 at 32,768 keys
@@ -7669,13 +7668,13 @@ Measured on the B60 (`measured-here`, 2026-11-14):
   hence the 4,096 / 8,192 arms. Full `FLASH_ATTN_EXT` suite: 3,109 of 3,115, the
   failures those f16 cases and the f16 paged prefill with a ring (0123's open
   case).
-- **Served** (window 243, dev binary of f165bf9c at 8 tiles, the agent's
+- **Served** (dev binary of f165bf9c at 8 tiles, the agent's
   command line, a 122,880-token prefix, 16 follow-up tails each, arms in
   A B C C B A order): a 10-token tail took 561 / 560 ms against 653 / 652 with
   the switch off (-14 %); a 20-token tail (120 rows, the blocks) 851 ms on both;
   prefill 232.4-232.7 s on every arm. Decode's 4-8-row verify keeps its kernel and
-  route (`code`); at 8 tiles it took 144.5-147.5 ms a verify step (window 245).
-- **Answers** (window 244, `llama-perplexity`, the agent's Q4_K_M with q8_0 /
+  route (`code`); at 8 tiles it took 144.5-147.5 ms a verify step.
+- **Answers** (`llama-perplexity`, the agent's Q4_K_M with q8_0 /
   q4_0 KV and FA against the Q8_0 CPU reference, 32 chunks of 512 at ubatch 10,
   so 60-row calls): mean KLD 0.009329 against 0.009322 switched off, same top
   96.752 % against 96.777 % (bar: 0.03 nats, 1 point). The red build gives
@@ -7683,17 +7682,17 @@ Measured on the B60 (`measured-here`, 2026-11-14):
 
 **16 tiles (128 rows): left out, open.** A 16-tile build passes the op suite
 (wide calls to 21 tokens, the red fails them), served a 20-token tail in 747 ms
-against 851 (-12 %, window 243), and at ubatch 20 gives the switched-off KL
-bit for bit (window 244). Its 4-8-row verify step, which runs the same kernel
+against 851 (-12 %), and at ubatch 20 gives the switched-off KL
+bit for bit. Its 4-8-row verify step, which runs the same kernel
 built with larger local arrays, took 147.7-148.7 ms against 144.5-147.5 at 8
-tiles (window 245, on greedy texts that diverged), so the trade between those
+tiles (on greedy texts that diverged), so the trade between those
 tails and every decode step is not measured yet. It needs the tile switch and
 the tile-sized kernel arrays back (wide-verify3 f165bf9c has them).
 
-*Retracted* (2026-11-14, windows 245-249). A first reading called the 16-tile
+*Retracted* (2026-11-14). A first reading called the 16-tile
 build defective: one greedy 256-token answer after a 22-token question over
-122,880 tokens came back empty in all five 16-tile arms. Window 248 then gave
-the same empty answer at 8 tiles, and window 249 measured the position: the
+122,880 tokens came back empty in all five 16-tile arms. A card window then gave
+the same empty answer at 8 tiles, and a card window measured the position: the
 package 1.6.2 itself answers it empty, and 30 samples at temperature 1 end at
 once 16 times on the package, 12 on this patch and 11 with it switched off.
 The model puts about 40-50 % on ending there, so the greedy pick flips with the
@@ -7703,7 +7702,7 @@ History. The first form of this patch never ran its kernel. Wide calls reached
 the prompt kernel first, and its two red cases mutated dead code. Its perf
 figures (32 rows at 64k keys: 44.5 ms against 139) were the prompt kernel in one
 call. Served, that one call is slower than the blocks: a 20-23-token tail over
-122,880 tokens took 1,178 ms against 845 ms (window 240, package 1.6.2 with
+122,880 tokens took 1,178 ms against 845 ms (package 1.6.2 with
 `GGML_OPENCL_FA_ROW_BLOCKS=0`), which confirms 0028's own measurement.
 `test-backend-ops` perf is no basis for that comparison with quantized K/V: its
 K/V tensors are flattened, and the dispatcher rebuilds them to blocks once per
@@ -7724,7 +7723,7 @@ only at SG; which size the compiler picked was not read back (`inferred`). The c
 is the evidence: the replay state is wrong from the first launch without the declaration and
 right with it.
 
-**Measured (`measured-here`, 2026-11-14, window 267, the replay-coder tree before this patch,
+**Measured (`measured-here`, 2026-11-14, the replay-coder tree before this patch,
 `test-backend-ops -b GPUOpenCL -o 'GATED_DELTA_NET.*'`, `LLAMA_GDN_REPLAY=1`, one process an
 arm)**: 58/66 on the A770 **and** 58/66 on the B60, the same 8 `GATED_DELTA_NET_REPLAY` chain
 cases failing on both (4 shapes × exact/precision). The exact arms, `[replay != snapshot: max
@@ -7736,20 +7735,20 @@ why the defect survived: the chain cases had never run on a card — the plain `
 GATED_DELTA_NET` matches that name exactly and excludes every `GATED_DELTA_NET_REPLAY` case, and
 the earlier card arms used it.
 
-**Red before, green after** (`measured-here`, 2026-11-14, window 270, the tree with 0127 and
+**Red before, green after** (`measured-here`, 2026-11-14, the tree with 0127 and
 0128): 68/68 on the A770 and 68/68 on the B60; the same tree without 0127 (the red) 58/68 on the
 A770, the 8 chain cases failing again (max `|diff|` 1.50). The no-replay cases stay green. The
 device-free cell is `tests/python/test_gdn_replay_model_branches.py`'s 0127 checks: the replay
 kernel declares the sub-group size, as the other two kernels do (red on the pre-patch tree).
 0128 adds the coder's chain geometry (16 key heads, 2 v repeats = 32 value heads, K 5) beside
-the existing shapes, so the served unit's head counts are in the op suite. Served (window 270):
+the existing shapes, so the served unit's head counts are in the op suite. Served:
 the coder with `LLAMA_GDN_REPLAY=1` on the A770 answers the capital, prefills 32k at 1031.5 t/s
 (1065.9 without replay), decodes at 65k at 34.6-39.7 t/s and scores the acceptance task 10/10;
 the dense agent with replay on the B60 answers the capital, no assert.
 
 ## 0129h-kv-stream-paged-read-bounds-and-request-end-log.patch
 
-Two follow-ups of window 283 (`measured-here`). The paged FA's copy bounds
+Two follow-ups of a card window (`measured-here`). The paged FA's copy bounds
 (0129f) cover what the copies write, not what the kernel reads: under
 `GGML_OPENCL_FA_PAGED_DEBUG=1` the dispatch now reads this layer's table row
 (`GGML_FA_PARAM_PAGES_ROW`), prints its largest ring index and slot against
@@ -7761,7 +7760,7 @@ it streamed.
 
 ## 0129j-kv-stream-paged-layers-table-both-rows.patch
 
-Window 284 (`measured-here`) read `max slot 2147483647 of pool pages 19, max
+A card window (`measured-here`) read `max slot 2147483647 of pool pages 19, max
 ring -1` for the 2-layer op case: its `initialize_tensors` filled only one
 table row (`table[n_pages() + i]`), so row 0 held the `INT32_MAX` fill and
 layer 0's kernel read slot `INT32_MAX` / no ring entry, and the queue failed
@@ -7773,7 +7772,7 @@ the sentinel.
 ## 0129k-kv-stream-paged-read-sentinel-abort.patch
 
 `INT32_MAX` (an unwritten table row's fill) now aborts under
-`GGML_OPENCL_FA_PAGED_DEBUG=1` beside the range checks: window 284's arm
+`GGML_OPENCL_FA_PAGED_DEBUG=1` beside the range checks: a card window's arm
 printed a violation and continued, and a check that prints and continues is
 not a check. It cannot fire on a correct table; the sentinel is named in the
 abort message.
@@ -7800,7 +7799,7 @@ red arm that reads right proves nothing. `synchronize` drains the copy queue.
 
 ## 0129m-kv-stream-request-end-on-seq-rm.patch
 
-Window 284's served log: seven requests, two prepare lines, no request-end
+A card window's served log: seven requests, two prepare lines, no request-end
 line. The served path ends a request by removing its sequence from the cache
 (`llama_kv_cache::seq_rm`), not by `clear()`. The stream's `request_end()` is
 now called there when the removal covers the whole sequence (`p0 < 0 &&
@@ -7809,7 +7808,7 @@ once and not twice.
 
 ## 0129n-kv-stream-paged-overlap-one-layer-lead.patch
 
-Window 286 (`code` + `measured-here`) shows 0129l's form is serial by
+A card window (`code` + `measured-here`) shows 0129l's form is serial by
 construction: its copies sit inside their own layer's FA dispatch and wait a
 marker of the compute queue taken there, so a copy starts only when the
 compute queue reaches that layer, and the FA waits for it -- plus a marker, a
@@ -7832,7 +7831,7 @@ after coalescing and the bytes. The plan-text byte count is `2 x pages` before.
 
 ## 0129p-kv-stream-request-end-api.patch
 
-Window 286 (`measured-here`): zero request-end lines in four served arms. A
+A card window (`measured-here`): zero request-end lines in four served arms. A
 served request is not ended by `seq_rm` -- the cache keeps the prefix for reuse
 and the removal comes at the NEXT request on the divergent tail. The line now
 sits where a completion ends: `llama_memory_request_end(mem)` (llama.h;
@@ -7868,7 +7867,7 @@ Five corrections to `0129n`, all from reading it (`code`):
 
 ## 0129r-kv-stream-request-end-counts.patch
 
-Window 288 (`code` + `measured-here`): zero request-end lines with 0129p in every served
+A card window (`code` + `measured-here`): zero request-end lines with 0129p in every served
 arm, though `generate_spec_lane` calls it (backend_llama.cpp:2605, the MTP-5 path). From the
 code: `llama_kv_stream::request_end()` returned when `logged_first` was false, but
 `logged_first` stays true after the first line a stream ever printed, and `prepare()` prints
@@ -7898,7 +7897,7 @@ that print gate. Now `prepare()` keeps `att_last`/`streamed_last` every ubatch, 
   enough ahead (or the sync drain covers them) and the check is not reaching the race --
   say so rather than claim it; the arm's log then does.
 - The overlap summary line: 0129q printed it from the LAST chain node's dispatch tail, which
-  needs that dispatch to take the tail and its `ov` to hold; window 288's zero count says no
+  needs that dispatch to take the tail and its `ov` to hold; a card window's zero count says no
   dispatch satisfied both, while the DEBUG lead lines prove the 16 issues. It is printed at
   the next graph's start now -- `ggml_backend_opencl_graph_compute` always runs -- with the
   previous graph's "issued ahead / fell back" and the VERIFY totals.
@@ -7922,7 +7921,7 @@ one chunk must mismatch -- proof the comparison can fail without a race. `=1` un
 
 ## 0129u-kv-stream-paged-next-graph-head-lead.patch
 
-Window 289b (`measured-here`) + `0129n`'s code: node 0's copies are the exposed 28.0 ms gap
+A card window (`measured-here`) + `0129n`'s code: node 0's copies are the exposed 28.0 ms gap
 before the first paged FA of every graph. From the code, node 0's copy waits a compute-queue
 marker taken at that dispatch, so it starts only after every kernel before FA 0 (the graph's
 stems and the first GDN layers), and node 1's copies follow it on one in-order copy queue;
@@ -7958,7 +7957,7 @@ DEBUG line now carries both chain lengths ("chain %d, prefetched by chain %d").
 
 ## 0129w-kv-stream-request-summary-and-hybrid-request-end.patch
 
-Window 290 (`measured-here` + `code`): the VERIFY=2 self-test fired correctly (1 of 312 chunk
+A card window (`measured-here` + `code`): the VERIFY=2 self-test fired correctly (1 of 312 chunk
 hashes differed, the flipped byte), but three lines stayed silent.
 - The self-test line tested `o.v_nodes == 0` after `o.v_nodes++`, so it could never print;
   the flag is taken before the increment.
@@ -7982,14 +7981,14 @@ The red half of 0130b (`code`): the 4-7 row decode kernel's depths with quantize
 op case. 0016's depth arms stop at 131,072 and are f16, and the 0088 arms reach 131,072 at 1-3
 rows only, so the served decode (q8_0 K / q4_0 V, head 256, 24 query heads on 4, 4-7 rows) was
 tested at 4,096 and 1,013 but never at 65k or 240k. Added: those types at 4, 5, 6 and 7 rows,
-4,096 / 65,536 / 245,760 keys, eval and perf. Window 291's unitrace says a call at 240k reads
+4,096 / 65,536 / 245,760 keys, eval and perf. A card window's unitrace says a call at 240k reads
 ~938 keys a split and takes 8.34 ms in this form, so this is the case the switch is red against.
 
 ## 0130b-fa-decode-v2-double-buffered-v-stage.patch
 
 `GGML_OPENCL_FA_DECODE_V2=1` (default off), 4-8 row form of `flash_attn_gqa_dpas.cl`
 (`code`): the kernel staged each tile's V between its Q K^T and its P V, so the global loads
-sat on the critical path and the DPAS units were idle while they ran -- window 291 measures
+sat on the critical path and the DPAS units were idle while they ran -- a card window measures
 ~48 GB/s at 240k, and the 2026-10-04 ablations showed staging and products adding up rather
 than overlapping. Now two V stages (16 KB each at head 256, BK 32 -> `local` 42 KB becomes
 58 KB a work-group, still one work-group a core per 0045, 64 KB device limit), the tile t+1
@@ -8002,7 +8001,7 @@ built count and the local bytes. The 1-3 row q8q4 split kernel is untouched.
 
 ## 0130c-kv-stream-paged-lead-reachability-and-request-totals.patch
 
-Window 292 (`measured-here`) + `code`. This patch carries 0129x, 0129y and 0129z folded
+A card window (`measured-here`) + `code`. This patch carries 0129x, 0129y and 0129z folded
 (numbers kept in its comments):
 - **0129x, the dead lead's cause.** `ggml_cl_fa_paged_overlap_after` -- which issues the next
   layer's copies one layer ahead AND, at a graph's last paged FA, calls
@@ -8010,7 +8009,7 @@ Window 292 (`measured-here`) + `code`. This patch carries 0129x, 0129y and 0129z
   `ggml_cl_flash_attn` (`ggml-opencl.cpp:26102`). The split-decode branch, which the served
   decode takes (the GQA kernel runs through `fd_k_split` with `f32_merge`), `return`s at
   :25979 (`code`), before that tail. So on a decode neither the one-layer lead nor the tail
-  prefetch ever ran: window 292's DEBUG arm printed 2,240 "commands (lead)" lines and not one
+  prefetch ever ran: a card window's DEBUG arm printed 2,240 "commands (lead)" lines and not one
   "next-graph lead" line, every node's copies were issued by its own dispatch (`before`'s
   fallback), and every request-end summary read "0 reused, 0 re-copied". The branch now calls
   the tail too, after both kernels are enqueued.
@@ -8020,13 +8019,13 @@ Window 292 (`measured-here`) + `code`. This patch carries 0129x, 0129y and 0129z
   N re-copied", so "the tail never prefetched" is distinguishable from "it prefetched and the
   next graph rejected it".
 - **0129z, the verify-only arm's totals.** The counters rolled up only under `OVERLAP`, so
-  window 292's A-uverify arm (VERIFY=1, OVERLAP unset) printed no totals and could not show it
+  a card window's A-uverify arm (VERIFY=1, OVERLAP unset) printed no totals and could not show it
   had checked anything. The roll-up and the zeroing now run when either switch is on; the
   chain (0129n's lead) stays overlap-only. 0129s/0129t's verification itself is unchanged.
 
 ## 0130d-kv-stream-paged-verify-post-fa.patch
 
-`code` for the mechanism; the card number is owed (not measured on the card yet). The gate is
+`code` for the mechanism; the card number is owed (no GPU here). The gate is
 device-free: `tests/python/test_fa_paged_lead.py`'s `FaPagedPostFA`, three mutations run and
 seen failing.
 - **VERIFY=3, the post-FA hash.** 0129s/0129t's `fa_paged_verify` hashes the streamed rows
@@ -8051,16 +8050,16 @@ seen failing.
 
 ## 0130e-fa-decode-perf-depth-cases.patch
 
-`code` for the mechanism; the timed number is owed (not measured on the card yet). 0130a added the
+`code` for the mechanism; the timed number is owed (no GPU here). 0130a added the
 4-7 row decode kernel's depth cases to the TEST list only; `make_test_cases_perf()` builds
-its own list, so window 293b's perf arms matched nothing (`test-backend-ops perf -o
+its own list, so a card window's perf arms matched nothing (`test-backend-ops perf -o
 FLASH_ATTN_EXT -p '<depth regex>'` ran 0 cases). This patch puts the same 3 K/V pairs x
 {4,5,6,7} rows x {4,096, 65,536, 245,760} keys into the perf list, so a red-first run of the
 filter prints `us/run` for the kernel's own served shapes.
 
 ## 0130f-fa-decode-v-register-prefetch.patch
 
-`code` for the mechanism; the card number is owed (not measured on the card yet). 0130b's V2
+`code` for the mechanism; the card number for this arm (`GGML_OPENCL_FA_DECODE_PRE`) is +17.7 % ms a step on the streamed decode, slower than base, a measured negative (CHANGELOG 1.7.0, `measured-here`, Arc Pro B60; depth as that entry records it). 0130b's V2
 double buffer stores the loaded halves to local memory immediately after the loads, so the
 thread stalls at the store before tile t's products run; the second buffer hides nothing
 within a sub-group. 0130f loads tile t+1's V halves into the thread's private registers at
@@ -8075,7 +8074,7 @@ buffer P V reads, before the products: the red op cases. The gate is device-free
 
 ## 0130g-fa-paged-post-selftest.patch
 
-`code` for the mechanism; the card number is owed (not measured on the card yet). The NOCONSUME window's
+`code` for the mechanism; the card number is owed (no GPU here). A card window's
 NOCONSUME arms printed `post-FA changes 0` on every request-end line at both depths, so
 VERIFY=3's collect and compare path had never been seen to fire. `GGML_OPENCL_FA_PAGED_VERIFY_SELFTEST=3`
 writes ONE byte (pattern 1 byte, offset = the first streamed row's chunk 0) into the K slot on
@@ -8090,7 +8089,7 @@ seen failing.
 
 ## 0130h-fa-paged-forced-race-delay.patch
 
-`code` for the mechanism; the card number is owed (not measured on the card yet).
+`code` for the mechanism; the card number is owed (no GPU here).
 `GGML_OPENCL_FA_PAGED_DELAY=<n>`, development only: a busy-wait of n iterations in its own
 one-work-item kernel on the compute queue, enqueued BETWEEN this FA's split kernels and its
 `k_merge`, so it lengthens FA j's hold of its slot and adds nothing before FA j starts. With
@@ -8098,7 +8097,7 @@ one-work-item kernel on the compute queue, enqueued BETWEEN this FA's split kern
 inside FA j (nonzero `post-FA changes`); with the consumed wait on, the same delay reads
 `post-FA changes 0` -- the measured proof of 0130c. The cross-step prefetch's consumed wait is
 not part of NOCONSUME (0130d's exactly-one-wait arm): it stays unconditional, which is why
-window 294's red arm could not land. Gate: `FaPagedForcedRace`, three mutations run and seen
+a card window's red arm could not land. Gate: `FaPagedForcedRace`, three mutations run and seen
 failing.
 
 ## 0130k-fa-gqa-no-private-memory.patch
@@ -8136,7 +8135,9 @@ kernel that does not preprocess.
 
 ## 0130n-fa-gqa-no-private-host-route.patch
 
-`code`, no host change: the host builds the GQA kernel through
+There is no patch file 0130n: this entry was documentation only (it landed as a README and design note, with no source
+change), and the route it describes is already in the series, in `0000-04-attention-at-depth.patch` and the downgrade
+record of `0100-opencl-downgrade-lines-and-counts.patch` (both carry the `flash_attn_gqa_dpas.cl not built` line). `code`, no host change: the host builds the GQA kernel through
 `build_program_from_source_optional`, so a refused programme is never silent. Base failing
 (`pg == nullptr`) leaves `kernel_fa_gqa_dk[di][i]` null; the V2/PRE/NOPRIV arms skip that pair
 and each warns; the tail prints `ggml_opencl: flash_attn_gqa_dpas.cl not built;
@@ -8177,7 +8178,7 @@ prefetch's consumed wait -- 0130c's own site -- and `NOCONSUME` keeps its meanin
 intra-graph wait in `issue` only). Every development switch prints one line with its value
 when first read (NOCONSUME, NOFIX, DELAY n, VERIFY mode, VERIFY_SELFTEST, TIMELINE), and
 the request-end summary gains `NOCONSUME consumed waits dropped N; NOFIX cross-step waits
-dropped N; delay kernels N; self-test writes N`, so window 296's defect -- no line saying
+dropped N; delay kernels N; self-test writes N`, so a card window's defect -- no line saying
 the red arm had run red -- cannot recur.
 
 ## 0130r-fa-paged-timeline-nofix-gate.patch
@@ -8191,7 +8192,7 @@ the summary's dev-switch line renamed.
 
 ## 0130w-fa-paged-timeline-slot-and-host-time.patch
 
-`code`: window 298b's timeline paired once per ring slot and could not say why a copy did
+`code`: a card window's timeline paired once per ring slot and could not say why a copy did
 not land inside an FA, so this patch carries the three mechanisms as one file -- they are
 one timeline build's measurements, and none changes a runtime default.
 
@@ -8224,7 +8225,7 @@ review that wants them apart splits the hunks).
 
 - **0131c, no marker.** 0130p stamped with `clEnqueueMarkerWithWaitList`, four with output
   events on the compute queue per split-decode FA, a copy-start marker carrying the copy's
-  same wait list and an unflushed copy-end marker on the copy queue. Window 299 measured
+  same wait list and an unflushed copy-end marker on the copy queue. A card window measured
   the overlap's whole gain gone with the switch unset (451.9 ms/step against 261.3/262.1
   before 0130p) and 0131b's early return only hid it while the switch was off. Now:
   `enqueue_ndrange_kernel` hands out its command's event on request, `k_split`'s event is
@@ -8242,7 +8243,7 @@ review that wants them apart splits the hunks).
   copies. The compute-side markers ran only under the switch. A marker is a command: ICC
   schedules it as its own node, and its event exists only to be released. Whether that
   costs 190 ms/step as a submission boundary or as an event-scheduling stall cannot be
-  decided on this host; window 299's numbers are the measurement that matters.
+  decided on this host; a card window's numbers are the measurement that matters.
 - **0131d, VERIFY=4: a post-read pair that waits nothing in the graph.** The same pre-read
   hash 0130s/0130d use, plus a hash of the slot's rows enqueued after the reader's split
   kernels and merge (`verify3_post`'s second hash), plus a re-hash when the slot's next
@@ -8297,14 +8298,14 @@ and the serial stream without the overlap is ordered by the in-order compute que
 
 Gate: `tests/python/test_fa_paged_overlap_order.py` (`fa-paged-overlap-order`), red on the
 series up to 0131i (all three checks fail), green with 0131j. The card arm is the 1.7.0
-gate's KV-window smoke (window 170).
+gate's KV-window smoke.
 
 ## 0131k-fa-paged-predicate-gqa-kernel-and-split-slot.patch
 
 The paged FLASH_ATTN_EXT predicate (`ggml-opencl-fa-paged.h`, 0123zzzzz6) now follows the
 dispatcher's own order, and a paged call can no longer reach a kernel that does not read the page
 table without an abort. The 1.7.0 gate's op suite found the first defect, on the A770 with the new
-tools (window 170, evidence class `measured-here`): the first paged case aborted with "a paged
+tools (evidence class `measured-here`): the first paged case aborted with "a paged
 decode FLASH_ATTN_EXT reached a kernel without a page table". The review of the first fix found
 the rest (`code`). arcint's serving cannot reach any of them: it refuses the KV window off the
 B60, and on the B60 with the agent's shapes (6 query heads per KV head, at most 6 tokens a decode
@@ -8350,7 +8351,7 @@ by assertion on the 0131j header: a split without a GQA kernel, 6 tokens over 4 
 without the split, 11 tokens past the cap (row blocks, not the conversion), the wide verify off.
 The file itself does not compile there (the slot map and the `row_blocks_on` and `merge` caps
 are new); with those removed, the listed cases fail. The card arm is the A770 and B60
-FLASH_ATTN_EXT suites and the KV-window smoke on the release tools (window 170k).
+FLASH_ATTN_EXT suites and the KV-window smoke on the release tools.
 
 ## 0131m-fa-paged-no-row-blocks.patch
 
@@ -8364,15 +8365,15 @@ prefetch into ring slot 0 was neither waited nor invalidated, and the next graph
 pages (`code`).
 
 Found by the 1.7.0 gate (`measured-here`, the B60, Qwen3.8-27B UD-Q5_K_M, q8_0:q4_0, MTP 5): with
-the overlap the served answer moved with timing and differed from the serial stream's (window
-170n at 120k; 171a at 30k with a 256 MiB window: answer md5 1759821941af against 5f932b72915b).
-Switching the prefetch off, or never reusing it, gave the serial answer bit for bit (171a);
+the overlap the served answer moved with timing and differed from the serial stream's (at 120k;
+at 30k with a 256 MiB window: answer md5 1759821941af against 5f932b72915b).
+Switching the prefetch off, or never reusing it, gave the serial answer bit for bit;
 `VERIFY=1` found node 0's reused ring row 0 different from host page 0 in all 8,216 chunks, once
-a run (171b): the question's prefill (about 20 tokens, 120 rows) is the one row-block graph of
+a run: the question's prefill (about 20 tokens, 120 rows) is the one row-block graph of
 each request, and the question's K/V cached from it changed the next request's answer. A store
-generation guarding the host store (an earlier 0131m) refused nothing and cured nothing (171c);
+generation guarding the host store (an earlier 0131m) refused nothing and cured nothing;
 `GGML_OPENCL_FA_ROW_BLOCKS=0` on the unchanged release candidate made the timing-slowed overlap equal
-to the serial stream for the first time (171e: 30k and 120k, md5, accepted drafts and verifies),
+to the serial stream for the first time (30k and 120k, md5, accepted drafts and verifies),
 while at full speed the answer still moved: a second defect, 0131n.
 
 The wide call's dispatch condition (`gqa_wide`) also requires the split's merge kernel, which its
@@ -8389,7 +8390,7 @@ order on the one compute queue.
 Gate: `tests/test_fa_paged_predicate.cpp` (9-64 rows that are not wide take the conversion: 11
 tokens, a 20-token prefill, without the split, without the direct kernel, the wide verify off)
 and `tests/python/test_fa_paged_overlap_order.py` (the row-block condition excludes paged calls).
-Card arm: with 0131n, window 171f (below).
+Card arm: with 0131n, a card window (below).
 
 ## 0131n-fa-paged-overlap-after-every-exit.patch
 
@@ -8404,15 +8405,15 @@ The prompt's K/V went into the cache from attention that may have read another l
 (reasoning: that is how a wrong read in the prompt changes the next request's answer; the read
 itself was not observed, VERIFY's host waits close the window).
 
-Found by the 1.7.0 gate's window 171g (`measured-here`, the B60, Q5, 256 MiB window, 30k, row
+Found by a card window of the 1.7.0 gate (`measured-here`, the B60, Q5, 256 MiB window, 30k, row
 blocks off in every arm): the overlap without the cross-step reuse (`NOREUSE` x2, `NOLEAD` x2) still
 gave three answers other than the serial one (md5 5f932b72915b x3, 4477046395ac against
 98d05d0226bc), while the arm that issues no copy ahead of its own attention (`NOAHEAD`, reuse on)
 equalled the serial stream in both runs, as did `VERIFY=4` (0 pre-read mismatches). The cross-step
-reuse was not the cause; NOLEAD's equality in 171a was timing.
+reuse was not the cause; NOLEAD's equality in that run was timing.
 
 Gate: `tests/python/test_fa_paged_overlap_order.py` (the after-step is the guard, and no exit
-calls it by hand; red on the 0131m tree). Card arms: window 171f (0131m + 0131n, the B60, Q5): the
+calls it by hand; red on the 0131m tree). Card arms: a card window (0131m + 0131n, the B60, Q5): the
 overlap at full speed equal to the serial stream bit for bit (md5, accepted and proposed drafts,
 verifies) in 3 runs at 30k (256 MiB window) and 3 at 120k (1,024 MiB, both requests), with the
 host's timing varied, `VERIFY=1` (1,232 nodes, 0 mismatches) and `VERIFY=4` (0); the release
@@ -8449,6 +8450,8 @@ logged for all three types, none with the switch at 0 (the red case); MUL_MAT 29
 was not run: its id takes the unchanged branch (`code`). The real gap (the fp16 Q5_K and
 Q6_K GEMMs at bandwidth) needs a structural change, an int8 path for those types,
 not a tile.
+That path will not be built: the operator decided on 2026-11-26 that Q6_K and Q5_K weights are never computed through
+an int8 requantised copy, for correctness (`docs/decisions/2026-11-26-no-int8-requantised-q6k-q5k.md`).
 
 ## 0133-inkling2-arch-and-hparams.patch
 
@@ -8635,7 +8638,7 @@ scan must show no `op=MUL_MAT_ID ... kernels-missing` DOWNGRADE. SOFT_MAX over t
 keys is a width below the Intel kernel's required sub-group; three test cases now cover it.
 
 Gate on the card: `test-export-graph-ops` writes the graph's 294 unique op shapes, and
-`test-backend-ops -b OpenCL --test-file` replays them against the CPU reference; the SCALE view,
+`test-backend-ops -b GPUOpenCL --test-file` replays them against the CPU reference; the SCALE view,
 LOG, ARANGE and small SOFT_MAX cases are in the suite directly. No FA kernel is touched.
 
 ## 0146-inkling2-rel-bias-indexed-flash-attention.patch
@@ -8813,3 +8816,6771 @@ Two test-backend-ops cases run the quantized pair's prompt path with the bias, I
 (16,448 keys, 128 rows). No case reached that path before: 0142's quantized bias cases have 4 rows
 (decode) and its prompt case is f16, so the whole FLASH_ATTN_EXT suite passed on 0150 even with
 64-key blocks forced (3,171 / 3,171). With the two cases: 3,173 / 3,173 on 0152 at both block sizes.
+
+## 0153-attn-seq-pos-min.patch
+
+`llama_memory_seq_pos_min` for a hybrid memory is the **max** over its attention and
+recurrent parts, and the recurrent cell sits at the newest position (one cell a sequence),
+so on a hybrid it reports that position and hides the sliding-window cache's oldest cell.
+A window-sized SWA cache (`swa_full = false`) cannot be trimmed to an arbitrary prefix:
+`llama_kv_cache_iswa::seq_rm` forwards to the SWA cache, whose `seq_rm` always returns true,
+so a cut below the retained window drops exactly the keys the next query would attend to.
+arcint had no way to ask the attention part.
+
+0153 adds `llama_memory_attn_seq_pos_min(llama_memory_t, llama_seq_id)` to `llama-ext.h`:
+the SWA cache's `seq_pos_min` for a hybrid-iswa or iswa memory, the memory's own value
+otherwise. `src/llama-context.cpp` implements it by the memory's concrete type (RTTI); it
+reads a cache, writes nothing, and is valid before and after a decode.
+
+**arcint's use** (`code`, `--llama-swa-window`): the flag sets `llama_context_params.swa_full
+= false`, so the SWA layers hold `n_swa + n_ubatch` cells padded to 256 instead of the whole
+context. `src/core/swa_window.h` decides a prefix cut: the retained history (this call)
+must start at or below the next query's oldest key (`common - n_swa + 1`, clamped at 0);
+otherwise the lane resumes from the newest context checkpoint at or below `common` and
+prefills from it, and clears if there is none. The checkpoint's
+`LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY` state already carries the SWA cells at the pin
+(`llama_kv_cache_iswa::state_write` calls `kv_swa->state_write`; the base cache writes
+nothing under the flag), so no state-format change was needed — only the position query.
+
+**CPU measurement** (`measured-here`, the recipe host, the pinned tree with the series,
+`-DGGML_OPENCL=OFF`, Inkling 2 Mini IQ4_NL, the 8-core CPU build, `tools/swa_ckpt_probe.cpp`):
+the partial state at 2,048 tokens is 163.7 MiB and at 512 tokens 83.7 MiB at f16 (delta 80.0
+MiB = 512 cells x 40 SWA layers x 4,096 bytes: the window is in the blob). The probe's arms,
+on the same model: a control arm prefills the same edited prompt in another ubatch split
+(mean KL 0, the CPU's batch-shape floor here), an append-only follow-up against a fresh full
+prefill has the same top token and mean KL 0, and an edited prompt below the ring resumes
+from its checkpoint with the same top token and mean KL 0.001496 (the restored SWA cells are
+re-found in the ring's slot order, so the FA sums them in another order; the model's
+batch-shape floor is 0). The pre-change trim-only arm is skipped on a hybrid (its recurrent
+refusal blocks the trim, `n_rs_seq` 0); on the attention-only SWA models below it runs and
+is the red case. The arcint unit case (`tests/test_swa_window.cpp`) is red 4 of 7 with the
+old always-true rule.
+
+**Other SWA models** (`measured-here`, same host, the same probe): Dory1.0-4B Q5_K_M,
+`per_loop` (24 global + 72 SWA cache layers, window 1,024): floor 0, append-only 0, the
+checkpoint resume same top and mean KL 0.011592; the trim-only arm keeps a hole — mean KL
+5.887903, top token differs. Gemma 4 E4B Q4_K_M (4 global + 20 SWA, window 512): floor 0,
+append-only 0, the checkpoint resume same top and mean KL 0.022537; trim-only mean KL
+22.814130, top differs. Both resumes are inside the 0.03 answer-level bar with the same top
+token; the residual is cell re-placement, not the window.
+
+**The depth cost of the full-size cache on the CPU** (`measured-here`, llama-bench on the
+same 8-thread CPU build, f16 KV, one repetition each; the `swa_full=false` arm is the stock
+tool, the `true` arm is the same tool with `cparams.swa_full` forced true, a measurement
+build only): Gemma 4 E4B at 16,384 depth pp16384 48.33 -> 61.56 t/s and tg64 8.67 -> 12.56
+t/s with the window (prefill +27 %, decode +45 %: its 20 SWA layers over 16k masked keys).
+Inkling 2 Mini at the same depth pp16384 18.79 -> 19.87 and tg16 7.34 -> 7.94 t/s: the
+single 16-token decode reads no separable effect there, its CPU token is weight-bound
+(7-8 t/s) and the two runs sat in different host-load windows; the card is where the
+effect was measured (30.4/31.9 t/s in llama-bench at depth 16,384 against 20.5 q8_0 /
+24.3 f16 served with the full-size cache). The window cache never regressed the CPU decode.
+
+**Dory's `last_loop` is refused with the flag** (`code`, arcint's load): that mode overwrites
+each loop pass's KV, so a prompt's prefill depends on where its chunk boundaries fall
+(upstream compares such a model only against the same batch; DESIGN's Dory paragraph). The
+probe measures it: the floor arm — the *same* prompt in another ubatch split — is mean KL
+0.026827 nats; the append-only follow-up 0.002890 same top, the checkpoint resume 0.008718
+same top, trim-only 6.011353 top differs. A checkpoint resume puts the continuation on other
+boundaries than the full prefill, so the window cache cannot be held to the probe's
+equivalence there; `--llama-dory-kv per_loop` serves with the flag, `last_loop` starts
+without it.
+
+## 0156-opencl-q8_0-mul_mat_id-int8-dot.patch
+
+Inkling 2 Mini's four coda layers keep their experts in Q8_0: gate_up K=2304 and down K=1152,
+128 experts, top-8. Their `MUL_MAT_ID` had no OpenCL fast path, so a decode token took the generic
+flat float kernel (`kernel_mul_mv_id_q8_0_f32_flat`, one float dot per value) with the downgrade
+line `op=MUL_MAT_ID type=q8_0 k=1152|2304 path=generic reason=no-fast-path`: 8 launches at about
+84 us each, 0.67 ms of the token, against the IQ4_NL experts' `kernel_mul_mv_id_iq4_nl_q8_1`
+(88 launches, 4.8 ms, about 330 GB/s on the same card at 1.8.0). The IQ types reach their fast
+path through `ggml_cl_kq_type_index`, which returns -1 for Q8_0, so the Q8_0 product fell through
+to the generic arm.
+
+The new arm, `ggml_cl_mul_mat_id_q8_0`, takes Q8_0's decode shapes the same way the IQ types do:
+`kernel_kq_quantize_q8_1` quantizes the activation to q8_1, and `kernel_mul_mv_id_q8_0_q8_1` in
+`mul_mv_iq_q8_1.cl` runs the int8 dot of the existing `mv_q8_0` helper on the flat Q8_0 planes,
+one work-group per (expert pair, token) on the third dimension. The pair is the group id: slot i =
+k % n_used, token t = k / n_used, the expert from `ids`, the activation column (i % ne11) + t *
+ne11, and the weight blocks at the expert's rows (e * ne01 + row), as the matvec does. Guarded to
+`n_tok < 16` (a decode batch; prefill keeps the flat kernel), Q8_0 / f32 / i32 / f32, ne00 divisible
+by 32, contiguous, the flat SoA planes (`ggml_cl_is_q8_0_soa`), not an expert cache's `.slots` /
+`.bank` (their -1 ids are not placed here), and src0's ne3 = 1. The kernel is built with `-DMV_Q8_0`
+in the one-column program, which is now always done; the q8_0 matvec above stays behind the 0115 arm.
+
+Four test-backend-ops cases take exactly the coda shapes (Q8_0, 128 experts, top-8, K 2304, 2304
+rows, 1 and 4 tokens; K 1152, 2304 rows, 1 and 4 tokens) in the test list and in the perf list, so
+perf mode times them. The CPU build's `test-backend-ops -o MUL_MAT_ID` passes, the OpenCL build
+compiles and the .cl passes the C preprocessor. On the card (`measured-here`, B60): the q8_0
+`MUL_MAT_ID` cases pass, and a red build (the kernel's dot broken) fails 29 of them.
+
+## 0157-opencl-tiny-mv-splitk.patch
+
+Developed as patch 0151 on a working branch and renumbered here (its comments still say 0151): it was written against an older base, so it
+is applied here after 0156 with offsets resolved and the logic unchanged. A one-column decode
+matvec of few output rows leaves most of the card idle: the f32 GEMV puts one work-group per
+output row (out=48 on 160 cores) and the flat q8_0 kernel one work-group every 8 rows (out=24 is
+3 work-groups). Both get a split-K variant that reduces a K slice of one (row) per work-group into
+partials, and `kernel_sum_slices_f32` sums the slices in a fixed order, so a shape sees a fixed
+slice count and a fixed order. `kernel_gemv_f32_f32_splitk` (in `mul_mm_f32_f32_l4_lm.cl`) covers
+f32 weights at one activation row, out < 512 and K >= 1024, the slices picked so out * slices
+reaches about 256 while K divides by 4 * slices; `kernel_mul_mv_q8_0_f32_splitk` (in
+`mul_mv_q8_0_f32_flat.cl`) covers the flat q8_0 planes at one column, 2D weight, out < 512 and K
+>= 1024, blocks divisible by the slice count. A multi-column step (an MTP or spec verify, ne11 > 1)
+keeps the existing kernels. `GGML_OPENCL_F32_SKINNY=0` still turns the f32 arm off.
+
+test-backend-ops carries the Inkling 2 Mini decode shapes (one activation row, K=2304, f32 and q8_0
+weights, out 2, 3, 4, 5, 24, 32, 64, 128, 384) in the test list and the perf list, and the production
+shapes the split-K reaches: the agent 27B's `ssm_alpha` / `ssm_beta` (F32 48 x 5120, and a q8_0 twin),
+the coder's routers (F32 184 x 2048 and 256 x 2048, which stay unsplit) and Flash-Next's MTP head injects
+(Q8_0 4 x 10240, split 64 ways; and 320 x 10240). Two defects were found on the card only and fixed:
+the q8_0 host set one kernel argument too many (CL_INVALID_ARG_INDEX), and the f32 kernel started each
+slice in floats on float4 pointers, so every slice past the first read the wrong rows (the 27B's KL
+went to 0.54). On the card (`measured-here`, B60): `MUL_MAT` 2965 of 2965; the red build (the slice
+bug) fails 14 f32 split-K cases.
+
+The split-K takes every model whose decode has a one-column matvec with out < 512 and K >= 1024
+of f32 or flat q8_0 weights. In the agent's Qwen3.8-27B Q4_K_M all 96 such tensors are the
+48 gated delta-net layers' `ssm_alpha.weight` and `ssm_beta.weight` (5120 x 48, five slices), whose
+F32 weights the f32 arm covers. Qwen3.8-Flash-Next's main model has none; its MTP head's two
+Q8_0 injects (4 x 10240) take the q8_0 arm. The coder's 1-D shared-expert gate (F32 [2048], a
+1 x 2048 product) takes the f32 arm, 32 slices. On the card (`measured-here`, B60/B70): KL to the
+CPU reference at micro-batch 1 the agent 0.010389 -> 0.010350, the coder 0.005796 -> 0.005664,
+Dory and Flash-Next bit-identical; Inkling decode +1.2 to +1.3 % from 0156 + 0157.
+
+## 0158-ggml-norm-clip-fused.patch
+
+Inkling 2 Mini clips three rows per layer visit: the q rows at head width 128 over 24 heads, the
+k rows at 128 over 8, and the relative rows at width 16 over 24 heads. Each clip ran as a chain
+of small ops on the row: the optional per-channel scale, sqr, sum_rows, sqrt, scale_bias(1, eps),
+fill(threshold), div, clamp(0, 1) and mul, 9 nodes with a scale and 8 without, 26 a visit, 48
+visits a decode token. The thresholds are the metadata's `attention.qk_clip` 22.627417 for q and
+k and `attention.relative_clip` 8.0 for the relative rows; the eps is the graph's 1e-6.
+
+The patch adds `GGML_OP_NORM_CLIP`: src0 the rows, src1 the per-channel scale or null, op params
+threshold and eps; `ggml_norm_clip` builds it and the Inkling graph's `clip()` emits it, so no fill
+constant is created. The CPU reference keeps the chain's order: the per-channel mul, the sum of
+squares in row order with the wide accumulator the existing `sum_rows` uses, sqrt, then the
+scale_bias order `norm*1 + eps`, then `threshold/norm`, then MIN(factor, 1) before MAX(factor, 0),
+then the mul. It is bit-identical to the unfused chain at all eight test shapes (max abs 0).
+
+`kernel_norm_clip_f32` in `norm_clip.cl` runs one 32-lane work-group a row, the row sum in a fixed
+lane order (a strided per-lane partial, then a tree with barriers), f32 throughout, and re-reads
+the scaled row for the multiply. `supports_op` admits f32 rows that are contiguous, with no scale
+or an f32 scale of the row's own channel and head count. The OpenCL build compiles and the .cl goes
+through the C preprocessor.
+
+`measured-here`, CPU tree (`test-export-graph-ops` at `-c 2048`, 0157 vs this patch) and the CPU KL
+gate on the IQ4_NL file, base logits the same window:
+
+| | base | patch |
+|---|---|---|
+| decode graph nodes (`tg`) | 10,859 | 9,755 |
+| prefill graph nodes (`pp`) | 10,979 | 9,875 |
+| mean KL vs the base logits, same top | - | 0.000000, 99.967 % |
+
+Both graphs lose 1,104 nodes: the clips' 1,248 launch nodes a token become 144 NORM_CLIP nodes.
+On the card (`measured-here`, B60): `NORM_CLIP` 8 of 8, its red build 0 of 8; Inkling decode
+34.13 -> 35.69 t/s at 4k (+4.6 %), 37.06 -> 38.93 at depth 0, KL to the CPU reference inside the bar.
+
+test-backend-ops `-o NORM_CLIP`: eight cases, the q/k/rel shapes of decode and of a 512-token
+prompt and an odd width (8/8 on the CPU build; on a card the same eight compare the kernel with
+the CPU reference). Red case, dropping MIN(factor, 1) in the CPU op (and in the kernel for the
+card tree): mean KL 3.417977, same top 38.938 %, and the unfused-chain equivalence check mismatches
+all eight shapes (max abs 0.61 to 14.5).
+
+## 0159-opencl-topk-moe-sigmoid-router.patch
+
+Patch 0064's top-k MoE fusion matched only a SOFT_MAX router. Inkling 2 Mini gates with
+`LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID` and a per-expert selection bias, so its router ran
+unfused: sigmoid, reshape, bias add, argsort, view, get_rows, reshape, sum_rows, scale(sum, 1,
+1e-20), div, reshape — 11 nodes a layer, 48 layer visits a decode token.
+
+The matcher (`ggml_opencl_can_fuse_topk_moe_sigmoid`) scans the same tail after the sigmoid:
+ARGSORT, VIEW, GET_ROWS, RESHAPE, SUM_ROWS, then either `SCALE(sum, 1, eps)` + DIV or CLAMP + DIV,
+and the closing RESHAPE; the bias ADD is optional and is used only for the selection, the weights
+stay the unbiased probabilities. The fused kernel (`kernel_topk_moe_sigmoid_norm_n*`) takes one
+token a sub-group, reduces the k maxima over the lanes with descending ties to the lower expert,
+writes ids at the VIEW and weights at DIV (the closing RESHAPE is a view of DIV at the same byte
+offset, but its `nb[1]` is 4 because `ne[0] == 1`; DIV holds the contiguous k-float rows,
+`nb[1] == k*4`, which is the row stride the write needs), accumulates the selected p f32 serially
+by lane 0 in the j order SUM_ROWS uses, then adds eps or clamps and divides. Softmax arms keep
+the existing kernel and the same 9-node dispatch unchanged.
+
+`measured-here`, CPU tree (`test-export-graph-ops` at `-c 2048`, 0158 vs this patch) and the CPU KL
+gate on the IQ4_NL file, base logits the same window:
+
+| | before | after |
+|---|---|---|
+| decode graph nodes (`tg`) | 9,755 | 9,755 |
+| mean KL vs the base logits, default batch | - | 0.000000 |
+| mean KL vs a `-ub 1` base logits at `-ub 1` | - | -0.000000 |
+
+The CPU graph is unchanged by construction: the fusion is OpenCL-only, so the CPU gates cannot
+see it; the card numbers below are the evidence for the fused path. The batch base logits
+compared against the `-ub 1` decode path read 0.001989, a pre-existing path difference.
+
+`measured-here`, card (B60): KL against the CPU reference 0.001950 at the default
+batch and 0.001988 at `-ub 1` (the 0158 build reads 0.001999 / 0.002078, the path difference); KL
+against 0158's own `-ub 1` logits 0.000543, same top 99.251 %; decode d4096 35.52 -> 35.94 t/s,
+d0 38.89 -> 39.15. The 0.000543 is the sigmoid's own codegen: the fused kernel evaluates
+`1/(1+exp(-x))` inside the IQ matvec program, the unfused chain in `sigmoid.cl`'s work-item
+kernel, so p differs in the last bits and near-ties can flip an id; bit-identity of p would
+require dispatching the standalone sigmoid kernel, which deletes the fusion. Stated, not hidden.
+
+An earlier version regressed on the card: its `wnode` (10/9) wrote the closing RESHAPE,
+whose `nb[1] == 4` is not the row stride — 44 op cases failed and prefill fell to 412 t/s; its
+`k % 4` float4 sum path could not be separated from that bug and is dropped. The weight node is
+the DIV, card-proven.
+
+test-backend-ops: the builder gains the `norm_eps` arm and Inkling's router shapes, 128 experts
+top 8, n_tokens 1 and 512, with the bias pinned at +-3 (so a fused arm that writes the biased
+value as the weight fails clearly). The graph is built in the emitted node order; `validate_graph`
+asserts it on every backend, and a fused-launch counter
+(`ggml_backend_opencl_topk_moe_sigmoid_fused_count` through `get_proc_address`) fails the case
+when it did not reach the SIGMOID kernel; the card green run printed "fused arm reached" for the
+cases and `GGML_OPENCL_FUSE_TOPK_MOE=0` passes them on the unfused chain. CPU build 426/426.
+
+Architectures that set `LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID` (`code`): afmoe, cohere2moe,
+glm-dsa, glm4-moe, glm5-next, hy-v3, k2-horizon, laguna, mimo2, nemotron-h-moe, nemotron-h,
+step35 and inkling2 match when metadata has `expert_weights_norm` and there is no group
+selection; deepseek2 routes through `n_expert_groups`, llama4 selects on the logits and has
+`norm_w` false, so they do not match. Production: Inkling matches; Qwen3.8 27B and Dory are
+dense; coder qwen35moe and Flash-Next qwen4exp gate by SOFT_MAX and keep the existing arm.
+
+The red case: a build whose kernel writes the biased selection value as the weight (in
+`mul_mv_iq_q8_1.cl`). The +-3 Inkling cases and the card KL then fail while the ids stay right.
+
+## 0160-card-memory-and-graph-stats.patch
+
+The spill guard's budget is the driver's figure, not OpenCL's. On the B60 the two disagree
+(`measured-here`): `DRM_XE_DEVICE_QUERY_MEM_REGIONS` says 24,480 MiB, `CL_DEVICE_GLOBAL_MEM_SIZE`
+23,256 MiB, and the agent 27B peaked at 24,196 MiB without spilling, so the allocations come out
+of the region total. The patch exposes `llama_device_card_memory(dev, out)` to `llama-ext.h`: the
+loan's existing probe (this process's xe clients by drm-pdev, then the region query on one of
+their render fds), returned as the driver's total, the device-wide used when it is a figure,
+this process's fdinfo vram0, and a reason. The bool is false when no region total is available
+(no `drm/xe_drm.h`, no client, a failed ioctl); a total with the perfmon-less used of 0 is still
+a driver figure and returns true with `used_known` false. The guard then bounds by the total
+with the other clients' share at 0 and says why. It is not part of the loan's rule, which keeps
+its own probe.
+
+It also exposes `llama_context_graph_stats(ctx, out)`: the reserved prompt and token graphs'
+node and split counts, for the "runs" tier's start warning. The values are what the reserve
+logged before, kept as members.
+
+arcint's rule is `src/core/spill_guard.h` (pure, message included) and the load path in
+`src/exec/backend_llama.cpp`. Device demand is the target context's breakdown by kind plus the
+draft context's own breakdown (the in-model MTP context: its KV 416 + reserve/compute 316 + head
+rows 172 = 904 MiB at the agent's 262,144; a separate `--llama-mtp-gguf`/`--llama-dflash`
+drafter adds its own model), the expert cache's own on-card bytes (slots, Q8_0 banks, gather
+mirror, loan tail), and this process's fdinfo bytes above the known demand (a projector, the KV
+stream, lazily grown scratch). Deliberate host bytes — a pinned expert bank, host buffers — are
+a separate line and never a refusal term. Other clients (`used - fdinfo`) count.
+
+The margin is `kSpillGrowthMarginBytes` = 422 MiB = the worst measured growth beyond the full
+prediction (agent 294 at a 255k needle, Inkling 231 with the switch, Flash-Next 184 and 172 on
+two measured first-request legs, Inkling 65,536 full SWA 226) + 128 MiB headroom. A 512 MiB headroom would refuse
+the agent, which is measured to run; 128 keeps it. The card's lazy allocations are inside the
+draft breakdown and the expert-cache bytes, not in this margin.
+
+The Inkling 65,536 full-SWA start fits: breakdown 23,460, predicted 23,459 before the margin,
+23,585 after the first request, a 60,000-token needle answered with VRAM peak 23,686 and GTT at
+most 308 MiB — no spill. Inkling 131,072 full SWA is above the card by its breakdown alone
+(30,372 MiB) and is the red case; Flash-Next `--llama-expert-cache 40000` is the other red case.
+The cross-check is after the first request: `|M2 - G| <= 422 MiB` and `M2 <= card`.
+
+## 0161-qwen4exp-dense-layer-rule.patch
+
+Qwen3.8-Flash-Next's own model card calls it "an experimental preview of the architecture that
+will underpin Qwen4" (`model_type qwen4_exp`), so `qwen4exp` is the code a dense Qwen4 27B will
+serve through. It was MoE-only: every layer built a router and expert tensors, and the graph's
+`GGML_ASSERT(ffn_gate_inp != nullptr)` rejected any layer without one. A dense GGUF could not load.
+
+The per-layer rule is vLLM's reading of the config, now from metadata: a layer is **MoE** iff it is
+not in `mlp_only_layers`, `num_experts > 0`, and `(il+1) % decoder_sparse_step == 0`; otherwise it
+is a dense MLP(`feed_forward_length`). The patch adds `{arch}.mlp_only_layers` as a per-layer bool
+vector (true = mlp-only, the converter translates HF's index list and pads the MTP block: false,
+or true for a checkpoint without expert tensors, whose MTP block is then dense too), and reuses `{arch}.moe_every_n_layers` for `decoder_sparse_step` with 1 as the absent
+default. Dense layers load `ffn_gate`/`ffn_up`/`ffn_down` only; MoE layers take the unchanged
+router/expert/shared-expert code, and the dense branch in `build_layer_ffn` is gated on
+`ffn_gate_inp == nullptr`, so an existing MoE GGUF builds today's graph.
+
+Two assumptions left the loader. The GDN/QSA schedule is read from
+`attention.recurrent_layers`; if that key is absent, `full_attention_interval` is now required
+instead of defaulting to 4 (the 3:1 schedule is not known for Qwen4). The indexer is optional by
+presence: a full-attention layer with none of the four indexer tensors runs dense attention, the
+memory filter allocates the indexer cache only for layers that carry it, and the load log says
+`layer N has no QSA indexer tensors, running dense attention`; a partial set (1-3 of 4) is an
+error, and a file with no indexer key group at all allocates no indexer cache. The load log also names each dense MLP layer and the MoE/dense counts. HC low rank and the
+HC stream count stay metadata-only (a 320 rank is nowhere hard-coded).
+
+`measured-here`, CPU: the dense fixture (0163) fails on the pre-patch build (integer divide by
+`expert_used = 0` in the expert width) and loads and runs after it (PPL 292.9699,
+`llama-perplexity -c 128 -b 16 -t 2`); a synthetic qwen4exp MoE model saved with the new build keeps the old
+build's logits at mean KLD 0.000000 and same top p 100.000 (0165). The real Flash-Next GGUF's
+CPU KL is owed on a host that holds it.
+
+## 0162-qwen4exp-converter-dense-metadata.patch
+
+The converter now accepts a dense qwen4_exp config (`num_experts` 0 or absent) and keeps the arch
+name **qwen4exp**: the runtime decides MoE or dense per layer, so a second dense arch or a
+different GGUF name would split one model family across two code paths for no gain. The same
+converter serves the current Flash-Next file; the new keys are defaults that reproduce today's
+all-MoE graph (step 1, mlp_only false).
+
+`set_gguf_parameters` writes `mlp_only_layers` as the per-layer bool vector (HF's indices, padded
+over `block_count - num_hidden_layers` with false, or with true for a checkpoint without expert
+tensors) and `moe_every_n_layers` from
+`decoder_sparse_step` (default 1, 0 refused). The indexer key group is written only when the
+config carries `indexer_n_heads`, so a checkpoint without QSA carries no indexer keys. `FFN_GATE`,
+`FFN_UP` and `FFN_DOWN` join the arch's tensor list, so `mlp.gate_proj`/`up_proj`/`down_proj`
+map to the dense tensors 0161 asks for; an MoE layer's `mlp.experts.*` and shared-expert names are
+unchanged. Which of the two published dense widths (14336, 17408) is real stays the config's
+`intermediate_size`; the loader reads it, nothing is baked in.
+
+A checkpoint with no MTP block now converts. `_QwenMtpMixin.__init__` used to assert
+`opt_num_mtp_layers != 0`; the count comes from `mtp_num_hidden_layers` or the indexed
+`mtp.layers.N` tensors, and zero now logs `no MTP layers in the checkpoint, converting the
+trunk only` and writes no `nextn_predict_layers` key. One MTP block (`--mtp`, below) still takes
+the shared remapper: `mtp.layers.N.*` to `model.layers.<num_hidden_layers>.*`,
+`mtp.pre_fc_norm_*` to `enorm`/`hnorm`, and qwen4exp's `_MTP_EXTRA` sends
+`fc_embedding`/`fc_hidden` through the `eh_proj` concatenation and `hyper_connection_mixer` to
+`nextn_hc_head`.
+
+The GDN geometry had come from the wrong config layer. `AutoConfig` resolves
+`model_type: qwen4_exp` to the multimodal outer `Qwen4ExpConfig`, which carries only the image
+ids; the text fields live under `text_config`. A checkpoint that spells the GDN counts at the
+root therefore gets `Qwen4ExpTextConfig`'s defaults - 16 key heads, 32 value heads - and
+`_reorder_v_heads` reshapes a 6-element `A_log` into `[16, 2, 1, 1]`. qwen4exp now registers a
+raw `config.json` hparams loader, bypassing `AutoConfig` for this model type; `TextModel`
+merges `text_config` afterwards, so the nested layout (the real one) and a flat text-only
+layout both keep their own `linear_num_key_heads` / `linear_num_value_heads`. The indexed-layer
+spelling is accepted as `full_attention`, `indexed_attention` (transformers 5.8's name) or
+`qwen_sparse_attention` (5.17's canonical name after the text config's `__post_init__`
+rewrite), so compress ratios are written for QSA layers in the real layout too. Evidence: `code` and the transformers source
+(`transformers/models/qwen4_exp/configuration_qwen4_exp.py`, fetched 2026-11-23: defaults 16/32,
+`model_type = "qwen4_exp"`, `sub_configs_defaults.text_config = Qwen4ExpTextConfig`);
+Flash-Next's `text_config` at `de4b8e4d43` has 16/48/128, Qwen3.5-9B's 16/32/128.
+
+The converter keeps the raw-config path for the text model and should: the outer
+`Qwen4ExpConfig` is vision+text and its text class enforces `num_experts > 0` and drops keys
+it does not declare (`intermediate_size`, `mlp_only_layers`, `decoder_sparse_step`,
+`mtp_num_hidden_layers`), which a dense text-only model needs. The fixture's config is still
+authored so transformers accepts it: integer `image_token_id`, `video_token_id`,
+`vision_start_token_id`, `vision_end_token_id` inside the fixture vocabulary, a minimal
+`vision_config`, and a strict-valid text config - `num_experts` 512, `num_experts_per_tok` 1,
+positive `moe_intermediate_size`/`shared_expert_intermediate_size`, `indexer_kv_heads` 1,
+`indexer_budget` divisible by `indexer_compress_ratio`, and `full_attention` entries. Every
+trunk layer is in `mlp_only_layers`, so the runtime still selects the dense path for all of
+them; a checkpoint with no `.mlp.experts` tensors makes the converter pad the MTP block dense
+too (Flash-Next has expert tensors, so its MTP stays MoE). This round-trips through
+`AutoConfig` under transformers 5.17 as well as through the raw path.
+
+The fixture now writes that nested layout (the real checkpoint's `full_attention` spelling),
+and its GDN ratio is 3 (2 key / 6 value heads at 32), the Qwen4 27B's reported 16/48 ratio. `tools/qwen4-v-reorder-check.py` asserts the
+permutation against an explicitly built reference index at ratio 3 (fixture and Flash-Next
+16/48) and at the pre-existing ratio 2 (Qwen3.5-9B 16/32); with torch it runs the converter's
+own `_reorder_v_heads` at all three and fails unless the ratio-2 output equals the old
+permutation. Without torch it checks the numpy reference and says the converter half is
+skipped.
+
+The torch run found the fixture's own writer missing the converter's 1-D reorder: `ssm_a` (the
+converter's `A_log`) and `ssm_dt.bias` are per-V-head tensors, and the converter reorders them
+as `(num_v, head_dim=1)` like `in_proj_a`/`in_proj_b`. The llama.cpp GDN graph consumes the
+tiled V order that the converter emits (the same order `in_proj_z` and `out_proj` carry), so the
+fixture writer now applies the same reorder to `A_log` and `dt_bias`; the earlier 1.4-1.7 max
+diffs were permutations, not rounding. The compare tool now prints a `FAIL values ...` line
+with the element count and only prints the one-ulp note when the tensor is within tolerance.
+`qwen4exp.vocab_size` is removed from the fixture GGUF: the generic loader reads `n_vocab` from
+`tokenizer.ggml.tokens` when the key is absent, and the converter does not write it for a GPT-2
+vocab. `CONVERTED_GGUF=<converted.gguf> tools/qwen4-dense-fixture-check.sh` now runs the
+loader-level gate: the fixture's logits saved by `llama-perplexity`, then the converter's GGUF
+with `--kl-divergence` against them, requiring mean KLD 0 and same top p 100.
+
+The fixture also ships a tokenizer, so `Qwen2Model.set_vocab` runs without an override: a
+minimal byte-level BPE (`tokenizer.json`, `tokenizer_config.json`) with the 256 GPT-2 byte
+tokens and no prefix space. It carries one merge, joining byte 0 and byte 1, so llama.cpp finds
+the merges key a GPT-2 vocab requires; no text contains that pair, so encoding stays one token
+per byte and `get_vocab_base_pre` sees the same sequence; the patch adds its `chkhsh` branch
+mapping to the `gpt-2` pre-tokenizer (the only structural match in llama.cpp). The merged
+string is a normal vocab entry at the last id, so it stays out of the emitted token ids. This
+branch is for the synthetic fixture alone - a real Qwen4 tokenizer keeps its own pre hash.
+The fixture GGUF now writes the same GPT-2 vocab and merges, so the converter's GGUF and the
+fixture's GGUF tokenize `probe.txt` identically and can be compared at the logits; tokenizer
+keys themselves stay outside the comparison.
+
+**Evidence class**: `code` for the converter change, `measured-here` for the torch run (0163).
+That run first found the MTP assert before any file was written; this patch removes it, and the
+fixture gained its tokenizer for the run. The 0163
+fixture writes the same checkpoint as safetensors + `config.json` + tokenizer for that run, and
+its GGUF is written through gguf-py's qwen4exp tensor mapping with the same transforms as
+`modify_tensors`, so the loader test exercises the names and shapes the converter produces. The
+two commands are in 0163; a torch host runs them on the no-MTP and MTP variants.
+
+## 0163-qwen4exp-dense-fixture.patch
+
+No dense Qwen4 weights exist, so the plumbing is built against a synthetic fixture:
+`tools/qwen4-dense-fixture.py` writes random weights with numpy (no transformers model classes,
+no `trust_remote_code`, no Python model loader) at scaled-down published ratios - hidden 512,
+Q 12 : KV 2 heads at head 32 (the 24:4 ratio), HC 4 streams with low rank 64 (640/5120), GDN
+key value 2:6 heads at 32 (16:48), QSA on layers 2 and 4, layer 4 deliberately without indexer
+tensors, a dense SwiGLU MLP of 1408 on all six layers, no PLE keys - as safetensors +
+`config.json`, a minimal byte-level BPE tokenizer, a `probe.txt` for perplexity, and a GGUF.
+A fixed seed makes it reproducible.
+
+`config.json` is the HF layout: outer `model_type` `qwen4_exp`, the text fields under
+`text_config`, as the real checkpoint has them. `--mtp` writes the MTP variant: `mtp_num_hidden_layers` 1 in the text config and one nextn block in
+the qwen35 / Flash-Next layout - a full-attention QSA layer at `mtp.layers.0`, `fc_embedding` +
+`fc_hidden` (concatenated to `eh_proj` as the converter does), `pre_fc_norm_embedding` /
+`pre_fc_norm_hidden`, and a `hyper_connection_mixer` with the down/up pair. The GGUF gets
+`block_count` 7, `nextn_predict_layers` 1 and one extra indexer compress ratio. It also
+carries `mtp.norm`, the qwen35-style `shared_head_norm`: 0161 adds that tensor to the arch's
+list and loads it optional (`TENSOR_NOT_REQUIRED`) because a Qwen4 checkpoint may ship it, but
+`graph_mtp` does not consume it - the head norm the graph uses is `nextn_hc_head_norm`. The
+check asserts both are loaded.
+
+`tools/qwen4-dense-fixture-check.sh` runs the V-head reorder test, generates the fixture, runs
+`llama-perplexity` on the CPU and asserts the indexer-fallback log line, the dense-MLP classification and a finite PPL. It
+runs three arms at `measured-here`, CPU, `-c 128 -b 16 -t 2`: the mixed one above (PPL
+292.9699) and `--no-qsa`, a checkpoint with no indexer keys and no indexer tensors at all
+(dense attention everywhere, PPL 297.9606), and `--mtp` (trunk PPL 292.9699; the same trunk
+weights). RED on the pre-0161 build (integer divide by zero before the loader reaches the
+assert); GREEN after it. The mixed arm runs one dense-attention layer without an indexer
+beside a QSA layer, and no PLE, in the same forward; the no-QSA arm exercises the absent key
+group and the absent cache. The MTP arm loads the nextn tensors (`n_layer_all = 7`) and
+`llama-cli --spec-type draft-mtp` builds and runs the in-model MTP graph (`mtp_tok_embd-6`,
+`mtp_h_input` nodes), which perplexity does not exercise; `nextn.shared_head_norm` loads
+optional when the checkpoint carries it.
+
+**Converter comparison** (a torch host, CPU only, after `convert_hf_to_gguf.py` runs end to end -
+no `set_vocab` override). The reorder check first, then both variants:
+
+```
+python3 tools/qwen4-v-reorder-check.py
+
+python3 tools/qwen4-dense-fixture.py --out <dir> && \
+python3 convert_hf_to_gguf.py <dir>/hf --outtype f32 --outfile <dir>/converted.gguf && \
+python3 tools/qwen4-dense-fixture-compare.py <dir>/qwen4-dense-fixture.gguf <dir>/converted.gguf
+CONVERTED_GGUF=<dir>/converted.gguf bash tools/qwen4-dense-fixture-check.sh
+
+python3 tools/qwen4-dense-fixture.py --out <dir-mtp> --mtp && \
+python3 convert_hf_to_gguf.py <dir-mtp>/hf --outtype f32 --outfile <dir-mtp>/converted.gguf && \
+python3 tools/qwen4-dense-fixture-compare.py <dir-mtp>/qwen4-dense-fixture-mtp.gguf <dir-mtp>/converted.gguf
+```
+
+`qwen4-dense-fixture-compare.py` checks the tensor name set, every shape, every value within
+1e-5 (bit-exactness is reported but not required: torch and numpy libm may differ by one ulp),
+and every `qwen4exp.*` key; tokenizer keys are excluded by design.
+
+`measured-here`, a torch host (CPU only, transformers 5.17): both variants convert end to end and
+match the fixture's GGUF: the plain one 123 tensors and 31 `qwen4exp.*` keys, the MTP one 151
+tensors and 32 keys, every name and shape equal and every value within 1e-5. The V-head reorder
+check passes at ratio 3 (the fixture and Flash-Next's 16/48) and keeps the earlier permutation at
+ratio 2 (Qwen3.5-9B's 16/32).
+
+## 0164-test-backend-ops-dense-qwen4-shapes.patch
+
+Four real-shape groups are added to the eval (and where the GDN cases sit, the perf) list:
+- HC `4 x 5120` with low rank 640, 1 and 4 tokens;
+- QSA attention, 24 query heads on 4 KV heads at head size 256, over the selected 2048 cells,
+  1 decode row and 6 verify rows;
+- GDN 16 key/value heads at 128 with 48 V heads (v_repeat 3), 1 and 4 tokens;
+- a dense SwiGLU FFN at 5120 hidden with intermediate 14336 and the disputed 17408, gate/up and
+  down, a 4-token activation.
+
+`measured-here`, CPU: `HC_MIX` 2/2, `GATED_DELTA_NET -p head_count=16` 21/21 (the group's other
+cases included), `FLASH_ATTN_EXT -p kv=2048` 26/26, and the four FFN `MUL_MAT` cases 4/4 pass. `measured-here`,
+card (B60, OpenCL): `HC_MIX` 2/2, `GATED_DELTA_NET` 21/21, `FLASH_ATTN_EXT` 26/26, the FFN
+`MUL_MAT` groups 21/21 and 2/2, nothing unsupported. The commands:
+
+    LLAMA_BIN=<opencl build> ./bin/test-backend-ops -b <card> -o HC_MIX -p 'n_embd=5120'
+    LLAMA_BIN=<opencl build> ./bin/test-backend-ops -b <card> -o GATED_DELTA_NET -p 'head_count=16'
+    LLAMA_BIN=<opencl build> ./bin/test-backend-ops -b <card> -o FLASH_ATTN_EXT -p 'kv=2048'
+    LLAMA_BIN=<opencl build> ./bin/test-backend-ops -b <card> -o MUL_MAT -p 'm=(14336|17408)'
+    LLAMA_BIN=<opencl build> ./bin/test-backend-ops -b <card> -o MUL_MAT -p 'm=5120,n=4,k=(14336|17408)'
+
+## 0165-qwen4exp-moe-frozen-check.patch
+
+The serving qwen4exp (Flash-Next) path is frozen: its MoE behaviour and its logits must stay
+bit-identical. `tools/qwen4exp-moe-frozen-check.sh` takes `BASE_BIN_DIR` (the pre-change build)
+and `NEW_BIN_DIR`, saves a synthetic qwen4exp MoE model at a fixed seed with the new build,
+writes the base build's logits and compares the new build's logits with `--kl-divergence`. The
+gate is mean KLD 0 and same top p 100 %.
+
+`measured-here`, CPU, pre-0161 against this tree: mean KLD 0.000000, same top p 100.000, PPL
+126.5492 both (evidence: the per-layer rule leaves every MoE layer's `ffn_gate_inp` path and its
+indexer cache in place). The real Flash-Next GGUF's CPU arm (and its KL) is still owed.
+
+`measured-here`, card (B60, OpenCL) against the CPU, the fixture's logits at `-c 128`: the mixed
+fixture mean KLD 0.000137 (same top p 97.18 %) at the default batch and 0.000133 at `-ub 1`;
+`--no-qsa` 0.000001 and 0.000000; the MTP variant's trunk equals the mixed fixture's. The fixture's
+weights are F32 at hidden 512, so its few fallback lines (small-K F32/F16 products) are the
+fixture's shapes, not the 27B's. The commands, at the published dense shapes and the context the
+unit serves:
+
+    # fixture CPU vs OpenCL logits (KL), the same file on both arms
+    tools/qwen4-dense-fixture.py --out <dir>
+    <cpu build>/bin/llama-perplexity -m <dir>/qwen4-dense-fixture.gguf \
+        -f <dir>/probe.txt -c 128 -b 16 --save-all-logits <dir>/cpu.logits
+    <opencl build>/bin/llama-perplexity -m <dir>/qwen4-dense-fixture.gguf \
+        -f <dir>/probe.txt -c 128 -b 16 --kl-divergence \
+        --kl-divergence-base <dir>/cpu.logits
+    # the shapes on the card: the 0164 commands above, and `perf` for the same -o/-p sets
+    # the memory line for the HC model at the served 262,144 context: the load's KV cache,
+    # compute buffer and model MiB, plus the guard's figures (the card's used/total, the
+    # process's fdinfo vram0 and GTT) at `--n-ctx 262144`; the real GGUF is owed
+
+
+## 0167-opencl-q8_0-mul_mat_id-prompt-kernel.patch
+
+Inkling 2 Mini's four coda layers (20-23) keep their experts in Q8_0 while layers 0-19 hold
+IQ4_NL: gate_up K=2304 -> 2 x 2304 rows and down K=1152 -> 2304 rows, 128 experts, top-8.
+0156 serves their **decode** batch (`n_tok < 16`) on the int8 dot; a **prompt** batch had no
+GEMM and fell to `kernel_mul_mv_id_q8_0_f32_flat`, the flat float matvec — one float dot per
+value, at 512 tokens about 800 ms a layer for gate_up against 87 ms for an IQ4_NL layer on the
+same card (`measured-here`, B60, 23.2 % of a pp4096 ub512 profile).
+
+0167 adds `kernel_mul_mm_id_q8_0_i8` to `mul_mm_kq_i8.cl`, beside the IQ3_S and IQ4_NL kernels
+of 0071: one work-group takes I8XT = 32 route pairs of one expert and I8XSG = 8 sub-group
+groups of 16 output rows, stages the pairs' int8 activations a 256-weight super-block in local
+memory, and runs the s8 8x16x32 DPAS a 32-block per 8-pair group, K ascending, scaled by the
+weight block's `d` and the activation's per-32 scale — the IQ4_NL kernel's body and macros
+(`I8_COLS`, `I8_STAGE`, `I8_DPAS`, `I8_STORE`) unchanged. The difference is the weight read:
+a Q8_0 block holds its 32 codes as s8 already, so the b operand is the flat plane's 32 bytes
+read as eight words (no decode, no grid table, no K super-block), and `ws` is the block's half
+scale. The block's index is `(expert * ne01 + row) * (ne00 / 32) + kb / 32`, the flat plane's
+layout 0156's decode kernel uses.
+
+`kq_i8_ops.inc` gains `kq_i8_q80_wanted(GGML_OPENCL_Q8_MM_ID)`: unset is **on** (a Q8_0 prompt
+MUL_MAT_ID has no other GEMM), `0` and `off` (case-insensitive) turn it off. The Q8_0 decode arm
+is not gated by it. The program gate is the union — the int8 program is built when either the
+K-quant arm's `GGML_OPENCL_KQ_MM_ID_I8` or this arm wants it, so the default path pays the
+program compile a unit start. One limitation stays: the kernel is the SG16 s8
+DPAS, so it runs on Intel only (Adreno's SG8 arm is 0156's and the K-quant tile's).
+
+## 0168-opencl-q8_0-mul_mat_id-prompt-dispatch.patch
+
+`ggml_cl_mul_mat_id_q8_0_prompt` takes a prompt batch the way the IQ experts take theirs:
+`kernel_moe_route_tiles` sorts the (token, slot) pairs by expert into 32-pair tiles (the IQ
+arm's route, and its per-ids cache), `kernel_kq_mm_id_quant_i8` quantizes src1's columns to the
+q8_1-style int8 form the tile kernel stages (one activation a column — the frozen gate/up
+broadcast serves one column a token, not one a pair), and `kernel_mul_mm_id_q8_0_i8` runs the
+tile. Guards: `n_tok >= 16`, ne12 == n_tok, src0's ne3 == 1, ne00 a multiple of 32, ne01 a multiple of 16,
+at most 512 experts (the route kernel's local arrays), contiguous, the flat Q8_0 SoA planes, not an expert cache's `.slots` / `.bank`, and the int8 kernels built.
+Anything else keeps the generic arm, so the card's fallback is exactly today's.
+
+The dispatch sits after 0156's decode arm in `ggml_cl_mul_mat_id`; 0156's function and its
+guards are byte-identical.
+
+## 0169-opencl-q8_0-mul_mat_id-prompt-tests.patch
+
+Six test-backend-ops `MUL_MAT_ID` cases in the coda shapes: 128 experts, top-8, 2304 rows, the
+gate/up K 2304 with a broadcast b and the down K 1152 with a column a pair (ne11 = 8), at 16
+tokens (the arm's floor), 512 and 2048 (the prefill chunks). They are in the eval list; the perf
+list keeps 0156's decode cases, which stay as they were.
+
+CPU: `test-backend-ops -b CPU -o MUL_MAT_ID` 1038/1038, the Q8_0 arms 84/84 and the six new
+cases OK; `test-opencl-kq-i8` is all OK device-free.
+
+`measured-here`, card (B60 at its 165 W cap, Inkling 2 Mini IQ4_NL with the Q8_0 coda):
+- `MUL_MAT_ID` 542/616, the 74 failures all `mxfp4` (known, before this patch); the red build
+  (the kernel's `ws` scale dropped) fails 47 Q8_0 cases.
+- `llama-bench -fa 1 -p 4096 -b 4096`, two rounds: `-ub 512` 410.6 -> 522.4 t/s (+27.2 %). The
+  prompt profile's Q8_0 MUL_MAT_ID share falls from 23.2 % on the flat matvec to 2.1 % on the tile.
+- KL against the CPU reference: 0.001952 (same top p 98.50 %) against the baseline's 0.001950
+  (98.34 %) at the default batch; 0.001988 at `-ub 1`, identical to the baseline (the decode
+  batch does not take this arm).
+
+## 0170-opencl-f32-wide-n-gemm.patch
+
+Two of Inkling 2 Mini's three generic-matvec shapes go to the tiled F32 GEMM
+(`kernel_mul_mm_f32_f32_l4_lm`) that `ggml_cl_mul_mat_f32_skinny` already runs: the relative
+bias table (K 16, 1025 rows, a 2-D weight over a 3-D src1 whose ne[2] is the tokens) and the
+controller pairs (K 64, 2304 rows, 512-2048 columns). The GEMV arm's row bound (256 above 8
+columns) is a one-column-shape bound, so the GEMM branch takes any row count; K need only be a
+multiple of the kernel's BK 16 (a single block at K 16, four at K 64, ks stays 1, no slice
+sum). A batched src1 keeps one K slice and advances a batch per 64-column block: the kernel's
+`i13 / r3`, `i12 / r2` split gets r2 = b's batches and r3 = 1, and `batch_stride_b` becomes a
+batch's columns (`ne00 * ne11`) where it was a slice's K. The f16-copy GEMM (0110) declines
+these: it requires a 2-D src1, and it would multiply through an f16 copy of the weight, where
+the l4 path is exact F32. Shapes the arm already accepted are unchanged: for them `kslice` and
+`ne00 * ne11` coincide only when ks == 1 and the batch is flat, and the 2-D case keeps
+`kslice`.
+
+## 0171-opencl-f32-tiny-k-batched.patch
+
+The depth mix's second product — src0 an activation [K <= 8, 2304, tokens], src1 the scores
+[K, 1-3, tokens] — fits none of the existing paths: the tiled GEMM needs K a multiple of BK 16,
+the GEMV arm K % 64, and the f16 copy a 2-D src1. `kernel_mul_mat_f32_f32_smallk` takes it
+batched: a lane a row (a 64-row block), the K loop (1-8) in registers, one work-item a column
+of a batch, the batch on the second dimension. `GGML_OPENCL_F32_SMALLK=0` turns it off and
+leaves the generic matvec.
+
+## 0172-opencl-f32-wide-n-tests.patch
+
+test-backend-ops at the graph's shapes: `MUL_MAT` f32/f32 1025 x 512 and 2048 columns at K 16,
+2304 x the same columns at K 64, and a new `test_mul_mat_f32_wide` (a 2-D weight, a 3-D b) at
+2304 rows, K 1 / 6, one or three columns a token, 512 and 2048 tokens. CPU: 8/8 OK, the CPU
+MUL_MAT suite unchanged; the OpenCL build compiles and the matvec kernel file passes `cpp -P`.
+
+## 0173-expert-cache-projected-bytes.patch
+
+The spill guard's cache suggestion needs on-card bytes for a flag it has not started. The
+cache's own accounting is here: `llama_expert_cache::project_device_bytes(budget)` replays the
+init's slot plan over the stored ranking, recomputes the lend set at that budget, and sizes the
+slot buffer, Q8_0 banks, tables, lend tail, the candidate layers' spare buffers and the gather
+mirror with `ggml_backend_alloc_ctx_tensors_from_buft_size` on the cache's own buffer type, the
+same functions load uses. No allocation is made. `llama_model_expert_cache_projected_bytes`
+exposes it for one cache. arcint walks down from the refused flag (coarse steps, then refined upward) to the largest flag
+whose projected bytes fit the free bytes beside the other terms; the projection is not
+monotonic at low budgets, where a Q8_0 bank holds every expert. The suggestion is a flag value,
+so following it starts. `ARCINT_GUARD_TRACE=1` logs every probe (flag, projected bytes, free
+bytes, verdict).
+
+`measured-here`, B70, Flash-Next on its unit's flags with `--llama-expert-cache 40000`: refused,
+the projection at 40,000 is 40,409 MiB (the load's own figure), the suggestion is 19,107; the
+restart with 19,107 starts (cache 19,437 MiB on the card) and measures 32,402 of 32,656 MiB after
+the first request, against 32,192 predicted.
+
+## 0175-opencl-f32-tiny-k-batched-guard.patch / 0176-opencl-f32-tiny-k-batched-tests.patch
+
+A card profile put [2304, 1|3|4, 512] of the depth mix's second product on the generic F32 matvec:
+1,408 + 384 + 128 calls at 1.078 / 1.667 / 1.498 ms, 4.7 MB of output a call, 22-75 GB/s against
+the card's 456. The arm declined every one of them: it compared src0's rows (ne1 = 2304) with
+dst's *columns* (ne1 = 1..4) instead of dst's ne0. Corrected, with the tensors' own strides
+(src0's K and row steps, src1's, dst's) so a transposed src0 view is in reach, and one lane a
+row, the K loop in registers, a column a block of 64 lanes. At decode the shape [2304, 1, 1] is
+one launch a mix and launch-bound, so a faster kernel does not help there — the launch count
+does, and the transposed copy is the launch to fold: `ggml_cont` of a `ggml_transpose` feeding
+this product. A CPU reference refuses a transposed mul_mat src0
+(`GGML_ASSERT(!ggml_is_transposed(a))`, seen locally), so the fold has to be the backend's own
+read and the graph keeps the copy for now; the fusion of CONT(TRANSPOSE(x)) into this arm is the
+way to take it without a copy.
+
+0171 shipped the tiny-K arm on when unset and 0170's wide-N GEMM unconditional; 0175 put them
+behind `GGML_OPENCL_F32_SMALLK=1` (the mix shapes) and `GGML_OPENCL_F32_WIDE_N=1` (the K 16 / 64
+wide-N ones), and 0180 then made the tiny-K and small-M arms default on. `GGML_OPENCL_F32_WIDE_N` stays default **off** — a card run showed no
+measurable gain from it, so the default tree is the 0175/0176/0178 build on, not 0170's. The
+wide-N GEMM no longer takes shapes the old selection already served (its row bound, or K a
+multiple of the GEMV's 64), and its slice sum runs only above one K slice: unconditional, it
+copied 12,595,200 elements a call, 218 ms of a prompt window, and gained nothing.
+
+The permuted `kernel_cpy_f32_f32_pack` of [24, 1025, 512] (1.33 ms a call, ~75 GB/s each way) is
+producer `ggml_cont(ggml_permute(table, 1, 0, 2, 3))` after the relative-bias table product and
+consumer `ggml_get_rows(table, rel_pos)`: the permute exists because the gather walks the
+distance axis, which get_rows only does on ne1, so folding it needs a gather that walks ne0, not
+a GEMM read.
+
+
+## 0177-opencl-f32-tiny-k-batched-batch-stride.patch
+
+A card run of 0175/0176 with `GGML_OPENCL_F32_SMALLK=1` gave KLD 10.38 at the default batch (top-p
+agreement 0.07 %) and op `MUL_MAT(m=2304,k=6,n=1..4,nb=512,n_slot=8)` ERR ~2.0 — the four shapes
+whose src0 is a 3-D view over the depth-mix stack; the plain 2-D ones and the decode shape
+(nb = 1) passed. Cause: a 3-D src0 is a slab a token at its own nb[2] (the view keeps the stack's
+stride), and the kernel's address had only the K and row steps, so every column read slab 0. The
+batch step is an argument now (0 for a shared 2-D weight), and the arm requires a contiguous 3-D
+src0 so a slab's step is the tensor's own. The CPU cannot show it: the arm is Intel OpenCL only
+and the CPU reference computes the batched product with its own kernel, so only a device run (or
+the op test's CPU comparison on the device) sees the layout.
+
+The card then put the n=3 and n=4 cases on the fault: `MUL_MAT(m=2304,k=6,n=3,nb=512,n_slot=8)`
+read out of bounds ("Engine memory CAT error" and a timed-out job, `clWaitForEvents -14`), which
+is 0179's subject; n=1 was correct from 0177 on.
+
+## 0178-opencl-f32-split-k-gemv-batched.patch / 0179-opencl-f32-tiny-k-batched-column-stride.patch
+
+Two independent F32 arms, both behind their own knob and both off by default.
+
+0178 is the depth mix's **first** product: `scores = mul_mat(states, queries)` in
+`src/models/inkling2.cpp:216`, src0 the `rms_norm` of a `view_3d` of the bank stack (K 2,304 on
+ne0, M the block count 2 on ne1, the 512 tokens on ne2), src1 `msg_query` [2,304, 4] repeated over
+the tokens, dst [2, 4, 512]. The profile put `kernel_mul_mm_f32_f32_l4_lm` at 128x1x512 for exactly
+this dst: the tiled GEMM's column tile is 64, so a call ran 512 batches of a 64x64 tile holding
+8 outputs, each work-group the whole 144-block K loop — 2.0 ms a call, 384 calls, 4.9 % of a
+prompt window (measured-here, B60, pp4096 ub 512). `kernel_gemv_f32_f32_splitk_batch` is its own
+layout: one work-group a (token, column, row), the K split into 16-aligned slices and summed. The
+split is **36, a slice 64** floats: 2,304 = 36 * 64, and a 64-way split would leave 36-long slices,
+off the 16 alignment, so the largest aligned slice is 64. Target: 9.44 MB of src0, 18.87 MB of
+src1 (4.72 MB unique; the repeat is materialized), 16 KB of dst — 28.3 MB, **~71 us at 400 GB/s**
+against 2.0 ms. `GGML_OPENCL_F32_SMALL_M=1` turns it on; unset keeps 0175-0177's selection.
+
+0179 fixes the tiny-K arm's OOB: a batch's columns were flattened as (token, column) and b and
+dst were stepped by the flattened index, so a token's slab step was multiplied by the column
+count (`dst[c*rd]`, `src1[c*rb]`, and src0's slab by `c*ba`). n=1 has one column a token and was
+correct; n=3 and n=4 read src0 3x and 4x past its buffer (src1 and dst are contiguous, so their
+flattened index stayed in range). The column is split into its extents now
+(`nc1 = src1->ne[1]` binds it, b and dst advance a token by their own nb[2], src0's slab by the
+token index), so every read stays inside.
+
+The red series cannot reach the K=1 case by construction: its mutation (0175/0177's K sum cut to
+its first term) is the *whole* sum when K=1, so `MUL_MAT(m=2304,k=1,n=1,nb=512,n_slot=8)` passes
+there and only the K>1 cases fail. What failed the K=1 case on the card was 0177's stride defect
+— the slab-0 read — at ERR 1.999, which is why 0177's own red is the right one for it.
+
+Both arms also compute, before the enqueue, the furthest byte each kernel can reach from the
+global size and the strides handed to it (a view's offset included) and compare it with the
+allocation of the backend buffer the tensor lives in (`CL_MEM_SIZE` of its `data_device`):
+`GGML_OPENCL_BOUNDS=1` aborts a violation, and the check is what an op run on the card exercises
+first. It catches a read or write past the allocation, not one into a neighbouring tensor of the
+same buffer; in the op cases below each tensor is its buffer, so there the max byte equals the
+buffer exactly. 0170's wide-N arm (off by default) has no such check:
+
+0179's cases (the mix layout, src0 a contiguous copy of the transposed slice, k a block count,
+n a query count, nb 512 tokens, n_slot 8):
+- k=6, n=1: src0 6 * 2304 * 512 * 4 = 28.31 MB, src1 1 * 6 * 512 * 4 = 49.2 KB, dst
+  2304 * 1 * 512 * 4 = 4.72 MB — max bytes 28,311,552 / 49,152 / 4,718,592, each equal to its
+  buffer;
+- k=6, n=3: src1 3 * 6 * 512 * 4 = 147.5 KB (max 147,456), dst 2304 * 3 * 512 * 4 = 14.16 MB
+  (max 14,155,776);
+- k=6, n=4: src1 4 * 6 * 512 * 4 = 196.6 KB (max 196,608), dst 2304 * 4 * 512 * 4 = 18.87 MB
+  (max 18,874,368);
+- k=1, n=1: src0 1 * 2304 * 512 * 4 = 4.72 MB (max 4,718,592), dst 4.72 MB.
+0178's shape (k 2304, m 2, n 4, nb 512): src0 2 * 2304 * 512 * 4 = 9,437,184, src1
+4 * 2304 * 512 * 4 = 18,874,368, dst 2 * 4 * 512 * 4 = 16,384, partials 36 * 4096 * 4 = 589,824 —
+each is its buffer's size, read and written to its last float.
+
+
+**Card, measured-here (B60, Inkling 2 Mini IQ4_NL, the series through 0179):** op
+`MUL_MAT` green 2,980/2,980 with `GGML_OPENCL_BOUNDS=1`; the red series fails 6 of the 7 targeted
+cases, and the kernel log shows no fault either way. pp4096 at ub 512: 0167-0169 alone 522.5 t/s,
+`SMALL_M` 538.1 (+3.0 %), `SMALLK` 606.9 (+16.2 %), both 628.2 (+20.2 %), both with the int8
+expert arm 676.6 (+29.5 %); ub 1024 with both and the int8 arm 712.2. Decode at d4096 36.0 ->
+36.4 t/s. KL against the CPU reference with both arms: default batch 0.001979 (0167-0169's baseline
+0.001952), `-ub 1` 0.001949. 0178's kernel reaches ~1.6 ms a call — its gain is mostly the
+`l4_lm` node it removes, not the new arm's own throughput.
+
+**0178's 1.6 ms a call:** the tensors are 28.3 MB (71 us at 400 GB/s), the traffic 75.5 MB (189 us).
+The launch is 36 slices x 4,096 outputs, 147,456 work-groups of which 16 lanes work at a 64-float
+slice. Each work-group reads 256 B of an src0 row and 256 B of an src1
+column and writes one float, so the traffic is 75.5 MB — src0 four times (one per query column,
+9.44 MB each time) and src1 twice (one per slot row, 18.87 MB each time) — and a call is 921
+work-groups a core in 1.6 ms, 1.7 us a group. The time is the barrier tree, not the bytes: four
+steps of the 16-lane reduction and a store per work-group, 36 work-groups a output. The next
+step, not written: one work-group a token, its eight outputs (2 rows x 4 columns) as four
+subgroups of 16 lanes with the K loop inside the subgroup and no split-K or slice-sum launch —
+a token's src0 2 x 9 KB read four times and its src1 4 x 9 KB twice, the same 75.5 MB at a
+barrier-free reduction. Beyond that the repeat is the observation: src1's four query columns are
+the same rows for all 512 tokens (18.9 MB of repeated data, 4.7 MB unique), and reading one slab
+would need the graph to hand the arm the 2-D parent, which the dispatch cannot see.
+
+## 0180-opencl-f32-arms-on-by-default.patch
+
+`GGML_OPENCL_F32_SMALLK` and `GGML_OPENCL_F32_SMALL_M` are on unless set to `0` (`off` also works);
+`GGML_OPENCL_F32_WIDE_N` stays off, its arm having shown no measured gain (0170/0172 stay in the
+series because 0175, 0176 and 0178 are built on their hunks). Unset, the tree takes 0175-0179's
+arms and 0167-0169's dispatch otherwise.
+
+Evidence that no other production model reaches the arms (`measured-here`, the arms on against off
+on the same card, `GGML_OPENCL_BOUNDS=1`): Qwen3.8 27B on the B60, mean KLD 0.000000 between the
+two runs, same top p 100 %; Flash-Next IQ3_S on the B70 (experts on the CPU), 0.000000 and 100 %;
+no bounds abort. That matches the code: both arms take only F32 x F32 products, and no node of
+those models has K <= 8 (SMALLK) or a 3-D activation on both sides with at most 8 rows and columns
+(SMALL_M); their F32 tensors are 2-D weights with K of 128 and more, or 1-D scales.
+
+## 0190-opencl-q8_iq4-mul_mat_id-wide-tile.patch / 0191-...-wide-dispatch.patch / 0192-...-wide-tests.patch
+
+The int8 expert tile (0071, and 0167-0169's Q8_0 prompt arm on it) runs one work-group a (route tile, 128-column band), and a launch is
+`CEIL_DIV(ne01, 128)` bands deep: 18 for a 2,304-row expert, 36 for one of 4,608. Every one of those
+work-groups stages the same tile's 32 pairs of int8 activations into local memory, so a tile's block
+is filled 18 times over. The wide tile takes a 512-column band a work-group instead, 16 sub-groups
+of 16 lanes with two columns a lane, 5 bands over 2,304 rows: the staged block is filled once for
+512 columns, and the launch has 5 bands for the narrow tile's 18.
+
+The model behind it, from the card's per-launch fit (`measured-here`, profiling build, Inkling, I8
+on, pp4096, 44 IQ4_NL visits, 8 chunks at ub 512 = 352 launches a kernel): gate/up `0.71 ms + 6.1
+us a token` and down `0.21 ms + 3.6 us a token`. The floor is launch and empty-tile work (~324 ms a
+run at ub 512, ~80 at 2048); the slope is per-tile work, and a real 32-pair tile is ~1.35 us at
+gate/up and ~0.8 us at down for 248 KB and 124 KB of traffic — weight blocks read a tile once, the
+staged activations read once a band, 18 times a tile. Down's ratio to the reference is worse (1.72x
+a visit against 1.23x) because its staged activation is a larger share of a work-group's bytes: the
+fill's 16-byte loads step 1,152 bytes apart across 32 pairs, 4 sectors to a useful read, while the
+reference's down reads its activation contiguous (trellis-serve, `xpu/csrc/exl3_moe.sycl:559`
+`DownDpasKernel`, `ablk` `[b][r][MB][16]`, and `:432` `GateUpDpasKernel`, `acc = NT*MB*16` at `:466`,
+`MB` 32 at `:795`, `T1` 72 at `:807`, @8f8e2fcc, MIT). The wide tile attacks both terms: bands
+18 -> 5 per tile, so the staging slope falls and the empty/launch floor falls with the work-group
+count. The predicted numbers it has to meet at ub 512 are gate/up 1,378 -> ~1,050 ms and down 742 ->
+~510 ms a run; at ub 2048, gate/up 1,149 -> ~870 and down 671 -> ~470 (the slope coefficient is the
+same a token at both, the floor differs).
+
+Register budget: a lane holds two columns by 32 pair slots = 64 float accumulators, 64 GRF, plus the
+two weight operands (8 words each), two scales and the staged-loop addresses, about 90 GRF of the
+256 the program is built with (`-cl-intel-256-GRF-per-thread`, as the narrow program). The whole
+2,304-row band would be 9 columns a lane, 288 floats, over the budget, and 4,608 rows 576; that is
+why the band is 512 rather than the expert, and the split is the knob's geometry. Whether IGC spills was not
+read from a build log. On the card the kernel times land above the prediction by 11 % (gate/up) and 17 % (down) at ub 512
+and by 7 % and 3 % at ub 2048, not the several-fold a
+rolled K loop gives (inference).
+
+The tile is its own program (`mul_mm_kq_i8_wide.cl`, the helpers and the mm tables prepended as the
+narrow one's), so with `GGML_OPENCL_KQ_MM_ID_I8_WIDE` unset nothing new is compiled and both int8
+paths — the IQ4_NL arm and Q8_0's prompt arm — take the narrow tile and grid exactly as today. The
+knob (`1` or `on`) reaches both. Both kernels keep every buffer the same and add no scratch: the
+route's pairs, tiles and tile count, the int8 activation buffer and its scales, the weight planes and
+dst. Under `GGML_OPENCL_BOUNDS=1` a wide launch checks the furthest byte of each of them
+(`ggml_cl_bounds("int8 wide", ...)`), including `blkmax` over the last expert's last row and last K
+block (on the planes or the stage the kernel reads; see below for a USM bank), `n_cols * ne00` on the activation, `max_tiles * sizeof(cl_int4)` on the tiles, and
+`offsetd + (n_tok-1)*nb2 + (n_used-1)*nb1 + ne01*4` on dst.
+
+Licence: the reference file is MIT; no line of it is copied here — the geometry is followed, the
+code is this tree's OpenCL form of the narrow tile — so no NOTICE entry is owed. A later port that
+copies lines would owe the MIT notice in the file header, a `THIRD_PARTY.md` row, and the repo and
+commit (`trellis-serve` @8f8e2fcc) in the commit message.
+
+Tests: `test-opencl-kq-i8` reads the knob's parse (unset/off/0 off, 1/on on) and assembles the wide
+program as the backend does, text-checking it and compiling it when a clang exists. `test-backend-ops`
+carries Inkling's real expert shapes, 128 experts top-8, at 512 and 2048 tokens. The correctness and perf lists carry
+IQ4_NL gate/up as 2,304 rows at K 2,304, both projections in one tensor, 4,608 rows at K 2,304 (the 9-band launch), and
+down as 2,304 rows at K 1,152 (4.5 super-blocks, so the staging loop's last group is partial); the 4,608-row and skew
+cases are IQ4_NL only. 0192 adds 12 correctness cases: 10 IQ4_NL, 6 real-shape (the three shapes at two batch sizes)
+and 4 skew (two shapes at two batch sizes), and two Q8_0 cases that take 0168's fallback (520 rows, not a multiple of 16;
+520 experts, more than 512). The Q8_0 real-shape cases are 0169's six (two shapes at 16, 512 and 2048 tokens), so the
+two patches carry 16 distinct real-shape cases and the two fallback cases. The perf list has six a batch size: the
+three IQ4_NL shapes, two Q8_0 (2,304 rows K 2,304 and 2,304 rows K 1,152), timed next to the narrow tile, and one skew. It also carries
+`test_mul_mat_id_skew`, every slot of every token on expert 0 (2,304 rows at K 2,304 and at K 1,152; the perf list has
+the K 1,152 one), so one expert takes a whole chunk and
+the rest are empty tiles. A tile is 32 pairs. Uniform top-8 over 128 experts gives ~32 pairs an expert at 512 tokens (one
+tile) and ~128 at 2048 (four). The skew case gives 128 and 512 tiles to expert 0. The band loop, the last band's second
+column past `ne01`, the partial super-block and the empty-tile tail are all reached. Red tree, the named mutation: in
+`mul_mm_kq_i8_wide.cl`, `acc1[g] +=` becomes `acc0[g] +=` in `I8W_MAD`, so column 0 accumulates both products and column
+1 stays zero.
+
+Bounds under `GGML_OPENCL_BOUNDS=1` follow the weight arguments the kernel is given (`ggml_cl_kq_weight_args`): the SoA
+planes with their offset, or the gathered stage an expert cache hands the kernel. The helper carries no branch for a
+Q8_0 tensor stored as it came (not in SoA planes): unreachable (`code`): the IQ4_NL wide kernel exists only for type index 5, and the Q8_0 wide kernel is entered from the Q8_0 prompt arm, which returns before the call unless
+`ggml_cl_is_q8_0_soa(src0)` holds, under `ggml_cl_mul_mat_id`'s `GGML_ASSERT(src0->extra)`. An expert bank in USM host memory
+would be a pointer argument with no buffer size to compare against; the helper returns without bounding it and logs
+nothing. For the wide tile that route does not occur (`code`): an IQ4_NL bank in USM is always gathered first, and the
+Q8_0 arm refuses an expert cache's `.slots` and `.bank` tensors.
+
+Card evidence (`measured-here`, the B60 at a 165 W cap unless the B70 (220 W) is named, Inkling 2 Mini IQ4_NL,
+`GGML_OPENCL_KQ_MM_ID_I8=1` in every arm):
+
+- Op cases with `GGML_OPENCL_BOUNDS=1`, on this revision built from the series itself (apply-series.sh on the pin; the
+  applied tree's `git write-tree` is a5610fc1):
+  - Inkling's 16 distinct real-shape MUL_MAT_ID cases (128 experts, top-8: 0192's 10 IQ4_NL, 0169's six Q8_0) pass 16/16
+    with the knob on and with it off; without the knob, no wide program is built. 0192's two Q8_0 fallback cases (520
+    rows; 520 experts) pass 2/2. The run logs the generic path once for their shared key (`DOWNGRADE src=opencl
+    op=MUL_MAT_ID type=q8_0 k=256 path=generic reason=no-fast-path`, logged once a key), so a per-case path is not
+    shown.
+  - The MUL_MAT_ID suite gives 554 of 628 with the knob on; the 74 failures are the known mxfp4 set.
+  - The red tree, knob on, fails all 16 (10 IQ4_NL, 6 Q8_0).
+  - KL to the CPU reference (`-c 2048 --chunks 3`), knob off / on: ub 512 0.001932 / 0.001932 (same top p 98.208 %
+    both), ub 1024 0.001917 / 0.001917 (98.403 % both).
+  - No bounds abort in any of these.
+  - The earlier rows (the 4,608-row single case 1/1, the suite 556 of 630 with four duplicate cases counted, and
+    everything below) ran on a development worktree, not the applied series. It differed in two refusal conditions of
+    0168 (`ne01 % 16`, more than 512 experts), which pass for every shape it ran, in patches 0161-0165 (the Qwen4
+    converter and model files and their test cases), and in a comment.
+- The kernel time, speed, served and logit rows below were measured on that worktree's earlier revision of these patches
+  and were not re-measured on the applied series. Since
+  then the bounds check follows the kernel's arguments and the test shapes were corrected. The kernel text changed only in its
+  comments, and the dispatch only in the bounds helper (`code`).
+- Kernel time, profiling build, pp4096, per visit (44 IQ4_NL visits a pass; the reference's figures are per visit over its
+  48; the reference's are `measured-here` too: trellis-serve @8f8e2fcc on the same B60 at 165 W, a PTI profile over
+  the same 4,096-token fixture), narrow -> wide:
+
+  | ub | gate/up | down | the reference's gate/up / down |
+  |---|---|---|---|
+  | 512 | 31.32 -> 26.46 ms | 16.87 -> 13.56 ms | 25.4 / 9.8 ms |
+  | 2048 | 26.12 -> 21.21 ms | 15.26 -> 11.03 ms | 20.3 / 7.5 ms |
+
+  The prediction above was missed: gate/up landed at 1,164 / 933 ms a pass (predicted ~1,050 / ~870), down at 597 / 485
+  (predicted ~510 / ~470). Gate/up is within 4-5 % of the reference a visit; down is 1.38x / 1.47x.
+- llama-bench pp4096, knob off -> on: ub 512 676.5 -> 722.2 t/s, ub 1024 712.1 -> 765.7, ub 2048 672.4 -> 723.4.
+- Served, the planned Inkling unit flags (262,144 cells, `--llama-swa-window`, q8_0 KV, `--prefill-ubatch 1024`), a fixed
+  4,096-token prompt three times with `cache_prompt: false`: prefill 671.4 -> 718.4 t/s. Decode is unchanged: 35.17 t/s at a
+  4,096-token depth, 38.94 at 0.
+- Logits, knob on against off:
+  - Inkling: mean KLD 0.000000 and the same top p at 512-token ubatches; against the CPU reference the same 0.001917 /
+    98.403 % at ub 1024 and 0.001968 / 98.012 % at 2048.
+  - The red reaches the tile through `llama-perplexity` at ub 512, 1024 and 2048: KL 3.18 against 0.0019.
+  - Flash-Next IQ3_S on the B70 (no expert cache), with layers 28-47's experts on the card (`-ncmoe 28`, 512-token ubatches): 0.000000. Its
+    down projections are IQ4_NL in 39 of 48 layers, and the red there gives 0.96, so the tile is reached and changes nothing.
+  - Flash-Next on its unit's flags with the expert cache (13,000 MiB, `GGML_OPENCL_BANK_STREAM=1`, MTP 3), knob off
+    against knob on with `GGML_OPENCL_BOUNDS=1`: the same greedy text (same md5) for three prompts of 12, 3,129 and
+    8,391 tokens, and no bounds abort. A red build was not run on this route, so reach on it is not shown.
+  - The agent's Qwen3.8 27B: 0.000000. It is dense; no MUL_MAT_ID node.
+  - `-ub 1` takes the mat-vec, not the tiles.
+- The "512-column band built" load line is printed by `test-backend-ops`. `llama-perplexity` does not print it even when
+  the tile runs, so a red build, not the line, shows reach there.
+
+## 0187-opencl-cpy-transpose.patch
+
+The card's profile joins two slow `kernel_cpy_f32_f32_pack` copies: the bias table's
+`ggml_cont(ggml_permute(table, 1, 0, 2, 3))` (`src/models/inkling2.cpp:390`, 1,353 us at
+`[1025, 24, 512]`, 5,330 at 2048) and the depth mix's `ggml_cont(ggml_transpose(states))`
+(`mix()` line 219, `[2304, k, T]` -> `[k, 2304, T]`, 8-20 B a destination row). Both swap dims 0
+and 1: the source's fastest dimension is dim 1, the destination's is dim 0, so the pack kernel
+gathers one side at a 4,100-B (or 96-B) stride and reaches 74-76 GB/s against a plain copy's
+823-1,016 GB/s at the same bytes (`measured-here`, B60, constant data - the compression was in
+that pair of numbers; on random data the plain rate is 360-390 GB/s).
+
+This patch adds `kernel_cpy_f32_f32_t01`: a 16 x 16 tile of (dim 0, dim 1) through local memory,
+`reqd_work_group_size`, reads coalesced over the source's fastest dimension, a tile barrier, and
+writes coalesced over the destination's. Partial tiles on both edges are guarded per element (the
+bias table's 24 heads and 1,025 bins are not multiples of 16). `ggml_cl_cpy` takes it only when
+`GGML_OPENCL_CPY_TRANSPOSE=1`, only for F32 x F32 copies whose source and destination have the
+same shape, the source's `nb[1] == 4` and `nb[0] == ne[1]*4`, the destination contiguous, and the
+source's dim-2 stride covering the slab with dim 3 stepping by dim 2 (the exact terms are in the
+next paragraph) - **unset, the pack kernel runs exactly as before**. Both
+buffers' furthest byte is checked under `GGML_OPENCL_BOUNDS=1`. The red is a build option,
+`GGML_OPENCL_CPY_TRANSPOSE_RED=1` (`-DCPY_T_RED`): the write guard becomes `bin_w < d1 - 1`, which
+loses the last dim-1 edge - visible on 1,025 bins and on the `[33, 17, 3]` tile case.
+
+**The first card window's finding and the fix.** The first eligibility used `nb02 == nb10 * ne00` and
+`nb03 == nb02 * ne01`, both false for every real source: the token slab's stride is
+`ne00 * ne01 * sizeof(float)` (4 * 1025 * 24 = 98,400 for the bias table), not `4 * ne00`, and
+dim 3 steps by the dim-2 count. The path was therefore never taken (80/80 CONT cases passing off
+and on, the red passing, identical perf and pp) - a stride predicate that was wrong, invisible to
+a CPU test. The predicate is now a **pure function** in `ggml-opencl-cpy-t01.h`
+(`ggml_cl_cpy_t01_eligible`, no cl_ calls): F32 x F32, the same shape, a contiguous destination,
+the source's dim-1 step one float, its **dim-0 step one full fast row (`ne[1]*4`)**, its token
+stride covering the slab (`>= ne[0]*ne[1]*4`), dim-3 stepping by dim 2 - the form the kernel
+actually indexes (`src + gz*s_nb2 + dim0*s_nb0 + dim1*s_nb1`, `dst + gz*d_nb2 + dim1*d_nb1 +
+dim0*4`). `tests/test_opencl_cpy_t01.cpp` (arcint, `opencl-cpy-t01`, unit) feeds it the real
+strides derived from the graph: the bias table's view `[24, 1025, T]` with
+`nb = {4*1025, 4, 4*1025*24, ...}` from `inkling2.cpp:386/390`'s product and permute, and the
+depth mix's transpose view `[k, 2304, T]` with `nb = {9,216, 4, 9,216*slots, ...}` from `mix()`
+line 219 - and the negatives (a contiguous source, a slow step that is not one fast row, a
+non-contiguous destination, an f16 pair). Run here: all pass; **with the old terms put back,
+both real cases FAIL** (`eligible=0, want 1`, exit 1) - that is the red, on the CPU, no card.
+
+**The card can see the path ran** two ways, both in the script: the once-a-process stderr line
+`0187 cpy-transpose taken ne=[24,1025,512,1]` (GGML_LOG_INFO), and the red arm failing - it can
+only fail if the kernel ran. `GGML_OPENCL_CPY_TRANSPOSE_DEBUG=1` adds
+`0187 cpy-transpose rejected: ... nb00==ne01*4 ...` naming which term failed.
+
+Tests: `test_cont_t01` cases in the correctness list (`[1025, 24, 512]`, `[1025, 24, 2048]`,
+`[2304, 4, 512]` with permute (1,0,2) and (0,2,1), the one-token `[1025, 24, 1]`, the partial
+`[33, 17, 3]`, the one-head `[1, 1025, 64]` and `[24, 1025, 7]`) and the perf list (the three
+measured shapes plus `[33, 17, 3]`). Random data, and the eval compares the destination against
+the CPU; every line names `data=random-uniform,checked=out-vs-cpu`.
+
+**Prediction, written before the card run** (`inferred`): against a plain copy's 360-390 GB/s on
+random data - the 16 x 16 tile moves 64 B a read row (16 bins) and 96 B a write row (24 heads),
+so the copy is tile-bound rather than stride-bound; `[1025, 24, 512]` should land at
+**320-360 GB/s = 280-350 us** (3.9-4.8x the 1,353 us), `[1025, 24, 2048]` at **~1,300-1,600 us**
+(3.3-4.1x the 5,330), and `[2304, 4, 512]` at only **~1.6-2x (200-330 us)**: its destination's
+fastest dimension is 4 floats, so 12 of the tile's 16 lanes in dim 0 idle; a `CPY_T_TILE=8` build
+or a narrow-dimension path is the follow-up if that one stays below 2x. Not measured when written;
+the card numbers are below, and the prediction missed on all three shapes.
+
+Gate on the card (`GGML_OPENCL_BOUNDS=1` where the op runs; run, the results are under "Card
+evidence" below, except step (f) for Inkling at ub 512, which is still owed):
+
+    # (a) the single case, knob on, bounds first
+    GGML_OPENCL_BOUNDS=1 GGML_OPENCL_CPY_TRANSPOSE=1 test-backend-ops -b GPUOpenCL -o CONT \
+        -p 'ne=\[1025,24,512,1\]'
+    # (b) the CONT suite, knob off then on
+    GGML_OPENCL_BOUNDS=1 test-backend-ops -b GPUOpenCL -o CONT
+    GGML_OPENCL_BOUNDS=1 GGML_OPENCL_CPY_TRANSPOSE=1 test-backend-ops -b GPUOpenCL -o CONT
+    # (c) the red: the 1,025-bin and 33x17 cases must FAIL
+    GGML_OPENCL_BOUNDS=1 GGML_OPENCL_CPY_TRANSPOSE=1 GGML_OPENCL_CPY_TRANSPOSE_RED=1 \
+        test-backend-ops -b GPUOpenCL -o CONT -p '1025|33,17'
+    # (d) the perf shapes, knob off vs on
+    test-backend-ops perf -b GPUOpenCL -o CONT -p '1025,24' ; GGML_OPENCL_CPY_TRANSPOSE=1 \
+        test-backend-ops perf -b GPUOpenCL -o CONT -p '1025,24'
+    test-backend-ops perf -b GPUOpenCL -o CONT -p '2304,4,512' ; GGML_OPENCL_CPY_TRANSPOSE=1 \
+        test-backend-ops perf -b GPUOpenCL -o CONT -p '2304,4,512'
+    # (e) the prompt, at the Inkling standard arm (`GGML_OPENCL_KQ_MM_ID_I8=1`
+    # GGML_OPENCL_KQ_MM_ID_I8_WIDE=1`, `--llama-swa-window`, ub 1024 the main batch size, 512 and
+    # 2048 as extra columns; decode is unaffected, the wide tile is a prefill path). Reference
+    # (B60, measured-here): pp4096 with WIDE=1 = 722.2 / 765.7 / 723.4 t/s at ub
+    # 512 / 1024 / 2048
+    export GGML_OPENCL_KQ_MM_ID_I8=1 GGML_OPENCL_KQ_MM_ID_I8_WIDE=1
+    llama-bench -m <pinned IQ4_NL>.gguf -fa on -p 4096 -ub 1024 --llama-swa-window -r 3
+    GGML_OPENCL_CPY_TRANSPOSE=1 llama-bench -m <pinned IQ4_NL>.gguf -fa on -p 4096 -ub 1024 --llama-swa-window -r 3
+    # the extra columns, knob off vs on
+    for U in 512 2048; do llama-bench -m <pinned IQ4_NL>.gguf -fa on -p 4096 -ub $U --llama-swa-window -r 3; \
+        GGML_OPENCL_CPY_TRANSPOSE=1 llama-bench -m <pinned IQ4_NL>.gguf -fa on -p 4096 -ub $U --llama-swa-window -r 3; done
+    # (f) KL at ub 512, knob off vs on
+    GGML_OPENCL_KQ_MM_ID_I8=1 GGML_OPENCL_KQ_MM_ID_I8_WIDE=1 \
+    llama-perplexity -m <pinned IQ4_NL>.gguf -f <gate.txt> -c 2048 --chunks 3 -fa on -ub 512 \
+        --kl-divergence --kl-divergence-base <base.logits>
+    GGML_OPENCL_CPY_TRANSPOSE=1 llama-perplexity ...  (same line)
+
+(`llama-bench` has no `--llama-swa-window`; its default `swa_full=false` is the same window. The card
+runs below used plain `llama-bench`.)
+
+Card evidence (`measured-here`, the B60 at a 165 W cap, the card-tested applied series with the kernel still
+inside the guard, git write-tree `b7ea4eea617993d5cbeab0452ab636983fe068a6`, `GGML_OPENCL_KQ_MM_ID_I8=1
+GGML_OPENCL_KQ_MM_ID_I8_WIDE=1`):
+- The path runs. Step (a) printed `0187 cpy-transpose taken ne=[24,1025,512,1]`, and the red (c)
+  failed on 5 cases. The CONT suite passed knob off and on.
+- Op perf, knob off -> on. **The prediction missed: the kernel is slower than predicted on all
+  three shapes.**
+  - `[1025, 24, 512]`: 1,334 -> 415 us (70 -> 227 GB/s as `test-backend-ops` prints it, 2^30 bytes: 75 -> 243 in
+    decimal GB/s; predicted 280-350 us).
+  - `[1025, 24, 2048]`: 5,306 -> 1,660 us (predicted 1,300-1,600).
+  - `[2304, 4, 512]`: 441 -> 356 us, 1.24x (predicted 200-330). The 4-float destination leaves 12
+    of the tile's 16 dim-0 lanes idle.
+
+  The plain copy reaches 360-390 GB/s on random data, so 227 GB/s leaves room. What limits the
+  tile there is not yet known (open).
+- pp4096 t/s, knob off -> on, three interleaved rounds on an idle host (the card host's other
+  model server held, the recipe host quiet):
+
+  | ub | off | on | gain |
+  |---|---|---|---|
+  | 512 | 720.65 / 720.53 / 720.63 | 769.67 / 769.83 / 769.60 | +6.8 % |
+  | 1024 | 763.59 / 763.56 / 763.81 | 816.11 / 815.95 / 816.43 | +6.9 % |
+  | 2048 | 718.39 / 718.66 / 718.49 | 764.40 / 764.21 / 764.33 | +6.4 % |
+
+  At ub 512 that is 5,684 -> 5,322 ms for the 4,096 tokens. The bias-table copy alone accounts for about
+  384 x 919 us = 353 ms of that (`inferred` from the op times); the depth-mix copies give the rest.
+- Reach. The proof is the export: the predicate applied to CPU graph-op exports
+  (`test-export-graph-ops`, every CPY / CONT / DUP line) finds 0 eligible copies in each model:
+  - Qwen3.8-Flash-Next (IQ3_S, q8_0 KV) at its served ub 8192 and at 512: 0 of 27;
+  - the 27B: 0 of 9;
+  - Dory: 0 of 2.
+
+  The Flash-Next MTP head is arcint's own GGUF, not a llama graph, and is not covered by the
+  export. **No effect on them; Inkling only.** (An earlier `llama-bench` run with
+  `GGML_OPENCL_CPY_TRANSPOSE_DEBUG=1` printed no taken and no rejected lines for the 27B and Dory. That
+  is not evidence: `llama-bench` mutes every backend log line unless it runs with `-v`. A check that
+  reads printed lines first asserts that the log is not muted, by counting a line known to print at
+  that verbosity.) A CPU graph-op
+  export of Inkling lists the eligible copies: the bias table `[24, 1025, T]` and the depth-mix
+  stacks `[k, 2304, T]` (k 2..5), at T = 1 as well. So the path is also taken in decode
+  (`inferred` from the CPU export; no decode run on the card printed the line, and the decode
+  rate knob off vs on is not measured).
+- Logits, knob off as the KL base, knob on (Mean KLD / Max KLD / top p):
+
+  2 chunks each: 1,024 tokens at ub 512 / 1024, 512 at ub 1.
+
+  | model | ub 512 | ub 1024 | ub 1 |
+  |---|---|---|---|
+  | Inkling 2 Mini | 0 / 6.2e-5 / 100 % | 0 / 5.6e-5 / 100 % | 0 / 3.7e-5 / 100 % |
+  | Qwen3.8-27B | 0 / 4.4e-5 / 100 % | 0 / 5.0e-5 / 100 % | 0 / 4.1e-5 / 100 % |
+  | Dory 4B | 0 / 5.2e-5 / 100 % | 0 / 5.8e-5 / 100 % | 0 / 4.8e-5 / 100 % |
+
+  The 27B and Dory never take the path, yet their Max KLD is the same 4-6e-5: that is the card's
+  run-to-run floor, not this patch. Inkling's KL against the CPU reference at ub 1024 was 0.001917
+  / 98.403 % in both arms.
+- The pushed patch differs from the card-tested tree in one place: `kernel_cpy_f32_f32_t01` moved below
+  `#endif // GGML_CL_NO_CPY_PACK` in `cpy.cl`. Its creation is unconditional, so a device that defines the
+  guard would have failed to load the program. Only Adreno A6X defines it (`ggml-opencl.cpp`, `no_cpy_pack`),
+  so on Arc the same kernels compile from the same source. Applied series of this commit: write-tree
+  `182258aeb0f232cdbfc5db9eec26f236347e3969`; offline gate 3/3 (default, `GGML_CL_NO_CPY_PACK`, the red;
+  128 GRF, scratch 0).
+- `llama-perplexity` filters ggml's INFO lines at its default verbosity, so the taken line shows only
+  with `-lv 4`. With `GGML_OPENCL_CPY_TRANSPOSE_DEBUG=1` alone it printed 0 taken lines and 644 rejected
+  ones (the model's other copies, e.g. `ne=[3,1024,1,1]` failing `same_shape` and `nb01==4`). With `-lv 4`
+  it printed the taken line, in the Inkling ub 512 identity run too. A per-call counter would still
+  give the count; it belongs to the follow-up on the narrow destination.
+
+- At q8_0 KV (the Inkling units' cache type) the gain holds: Inkling pp4096 ub 1024 763.5 (`GGML_OPENCL_CPY_TRANSPOSE` off) ->
+  816.3 t/s (on), +6.9 % (`measured-here`, llama-bench; not at the units' `--llama-swa-window` / 262,144 context).
+
+## 0193-flash-attn-port-op-sources.patch / 0194-flash-attn-port-sink-positions.patch / 0198-opencl-flash-attn-port-kernel.patch / 0199-flash-attn-port-tests.patch
+
+Inkling 2 Mini's prompt attention after trellis-serve's `fa::Kern<128>` (MIT; `THIRD_PARTY.md`), as an opt-in arm of the
+OpenCL backend: `GGML_OPENCL_FA_PORT=1`. Unset, the dispatch and the model's graph are what they were. The full record -
+the reference kernel, the plan, each card run, the reviews and the design of the next step - is
+`contrib/refkernels/trellis-fa/README.md`.
+
+- **0193** (`ggml.h`, `ggml-impl.h`, `ggml.c`): the op's new sources and their setters - `kpos` / `qpos` (I32), one class a
+  16-key group and one flag a 8-row group (I8), the per-query sink logits (F32 `[n_head, rows]`, src 18) and the window
+  (op param 16). `GGML_MAX_SRC` 14 -> 20 and `GGML_MAX_OP_PARAMS` 64 -> 80: **64 bytes more a tensor, with the knob or
+  without**. The indexed-bias setter accepts the table as `[n_bins, n_head, rows]` too.
+- **0194** (`ops.cpp`, `llama-graph.*`, `llama-kv-cache.*`, `inkling2.cpp`): for a prompt batch (flash attention, causal,
+  the standard window, more than 8 rows, one stream) on a layer whose backend declares the port's sources, the sink is
+  not folded into the table (the table is the bias only, bin-fastest as the MUL_MAT emits it) and rides as src 18; the
+  kv-cache walk fills the positions and classes; the sources are on the op before the backend's `supports_op` is asked.
+  The CPU's kernel reads both table layouts and the per-query sink. Any other graph is today's.
+- **0198** (`fa_port_gate.h`, `ggml-opencl.cpp`, `kernels/flash_attn_port.cl`): the gate as pure functions (the strides the
+  kernel indexes, the 2D block read's alignment, the work-group, the paged forms refused), one decision for `supports_op`
+  and the launch, the port taken first in the dispatch, a bounds check of every buffer under `GGML_OPENCL_BOUNDS=1`, a
+  DOWNGRADE line a refusal, one TAKEN line a process. The kernel: one sub-group a (head, 8-row) tile over 32-key blocks,
+  K/V by 2D block reads, a class a key group and a skip a block, the bias run as one block read and a shuffle, the pad
+  bin read once a tile, the online softmax with the sink as its initial state, Q held in registers at 256 GRF.
+- **0199** (`test-backend-ops.cpp`): the port's cases in the model's layout (the graph export's prompt lines), their twins
+  for the indexed-bias kernels of today on the same data, the pad case, the perf rows, and three device-free checks
+  (`GGML_TEST_FA_PORT_TWINS`, `_DECISIONS`, `_GUARD`), each with a red.
+
+Knobs: `GGML_OPENCL_FA_PORT` (the arm), `_GRF=128|256` (256), `_QHOIST`, `_QF32`, `_SKIP`, `_UNIFORM`, `_QTW`,
+`_RED=1|2|4` (each must fail), `_PROBE=nobias` (a timing probe with wrong answers).
+
+`measured-here`, the card host, B60 at 165 W. The op, us a call, window 1,024, 24 heads on 8, head 128, 1,025 bins:
+
+| shape | the port, 256 GRF | the kernel it replaces (the twin) |
+|---|---|---|
+| q512 x kv1536 | 746 | 2,263 |
+| q2048 x kv2048 | 2,092 | 9,577 |
+| q2048 x kv3072 | 2,926 | 12,645 |
+
+Inkling pp4096, t/s, the port off / on: 769.2 / 909.8 (ub 512), 816.0 / 973.9 (ub 1024), 763.9 / 980.8 (ub 2048), 749.5 /
+975.7 (ub 4096). Mean KL at ub 1024 against the CPU base 0.001917 -> 0.001965, top p 98.40 -> 98.47 %. The op suite is
+complete with the knob on (3,190 cases) and off (3,179); the reds fail every case they run; with the knob unset three
+models match the development build. Not through a release gate.
+
+**Limits, read before any unit uses the knob.** Every number above is at f16 KV (llama-bench's default). This
+revision refused a q8_0 KV cache, which the Inkling units serve: at q8_0 `GGML_OPENCL_FA_PORT` changed nothing then
+(`measured-here`, pp4096 ub 1024 with `GGML_OPENCL_CPY_TRANSPOSE=1`: 816.3 with the port off, 816.6 with it on and 7
+refusals logged; 974 at f16 KV with the port taken). Since 0199q1 / 0199q2 (below) the port reads a q8_0 cache in
+place. At the
+units' own flags (262,144 context, `--llama-swa-window`) f16 KV does not fit the 24 GB card beside the model: arcint's
+load-time spill guard refuses it (`measured-here`: context 8,516 MiB at f16 against 4,526 MiB at q8_0, which loads). So the port helps a served Inkling only once it reads
+a q8_0 cache. Not verified: a partial offload (`-ngl` below all layers). At `-ngl 12` the run faulted (`measured-here`). The
+cause, by code reading and the fault's arithmetic (not reproduced): Inkling's depth-mix stacks are graph leaves written
+through views from layers on both devices, which faults or silently loses rows at a CPU / card boundary. The code
+involved is byte-identical on the development build without the port (`code`). Serve Inkling fully offloaded.
+
+**0199q1 / 0199q2: the port reads a q8_0 K/V cache (on the card: 817.2 -> 945.8 t/s at q8_0 KV).** The same knob. The
+kernel has a second build (`-DPORT_KV8=1`) that reads ggml's q8_0 blocks in place: nothing is staged (the reference
+stages an f16 copy every call, 1,074 MB for one global layer at 262,144 keys - a deviation, named and priced in the
+record). K by five transposed dword reads a 16-key group, V by transformed byte reads on the 4-byte grid the extension
+defines (a third read and a lane splice for the blocks that start 2 bytes off it); the codes become
+f16 by integer operations on the dwords (`1152 + code`, the 1152 taken out through the accumulator's start), K's scale
+multiplies the f32 sum once a block, V's scale goes into P (`f16(p d 128)`). 256 GRF, scratch 0 (`measured-here`, ocloc
+bmg-g21, 9 of 9 variants). The gate accepts K and V both f16 or both q8_0 (`nb[0]` 34, head stride and view offset
+multiples of 4, pitch a multiple of 16 and at least 196); its unit reads the model's export with `-ctk q8_0 -ctv q8_0`
+(K/V nb `[34, 1088, 136]`), red with the rule before and with a wrong stride rule. A CPU model of the read path on
+the cases' own bytes: NMSE 9e-8 against a double-precision attention, every 2D read inside the extension's stated limits,
+four reds 0.012 to 0.5 and a fifth on the 4-byte rule (`measured-here`, the
+recipe host). Red on the card: `GGML_OPENCL_FA_PORT_RED=6` (K's scale twice), `=7` (V's scale from the next block).
+`TAKEN src=opencl op=FLASH_ATTN port=fa_kern kv=q8_0 …` once a process. Prediction (`inference`): pp4096 ub 1,024 at
+q8_0 KV 816 -> 953 t/s (range 935 to 974); the op 930 / 2,630 / 3,720 us at the three shapes against the f16 port's
+736 / 2,078 / 2,906. The record, the prediction's arithmetic and the card commands:
+`contrib/refkernels/trellis-fa/README.md` §q8. **The card** (`measured-here`, B60 at 165 W, applied tree `59732cfe…`): pp4096
+ub 1,024 at q8_0 KV 817.2 t/s off, 945.8 on (+15.7 %), three interleaved rounds; the five q8_0 op cases at nmse
+1.93e-6 .. 2.17e-6 (bound 1e-5), the four reds failing all of them; KL at q8_0 KV 0.002464 off, 0.002545 on, top p
+98.240 / 98.273 %: inside the bar. The op prediction above missed: the op is 3,946 us at q2048 x kv2048 with the
+test's rebuild, about 1.6 to 1.8 x the f16 port without it. So with these two patches the port does take a q8_0
+cache; "refuses q8_0" above describes the build before them. Still not measured: the units' own flags (262,144
+context, `--llama-swa-window`). §q8-card of the record has the figures and what follows from them.
+
+**Both knobs at q8_0 KV, the combined tree** (`measured-here`, the card host, B60 at 165 W, the test merge of the depth
+mix and this read path, applied tree `a52a4c2a…`, pp4096 ub 1,024, `GGML_OPENCL_KQ_MM_ID_I8`, `_WIDE` and
+`GGML_OPENCL_CPY_TRANSPOSE` on every arm, three interleaved rounds): off 816.55, `GGML_OPENCL_DEPTH_MIX=1` 980.46,
+`GGML_OPENCL_FA_PORT=1` 945.74, both **1,171.43 t/s** (1,172.51 / 1,171.43 / 1,170.08). The savings add: 1,171 was
+predicted from the two arms alone, and the window's own additive figure is 1,172.8. Answer level against the CPU
+base, 6 chunks: off 0.002464 ± 0.000073, the depth mix 0.002470 ± 0.000085, the port 0.002545 ± 0.000088, both
+0.002571 ± 0.000087. Paired against the off arm's own logits on the card: the depth mix 0.002041 ± 0.000060, the
+port 0.002083 ± 0.000089, both 0.002125 ± 0.000077, one-ulp noise 0.002031 .. 0.002161 over four seeds (mean
+0.002069, sd 0.000062), a second off run 0.000000: every arm inside the noise. Not at the units' own flags.
+
+Paired against
+the off arm's own logits on the card (6 chunks) the port moves the answer by 0.002083 ± 0.000089 nats, a one-ulp noise
+control by 0.002031 .. 0.002161 over four seeds: inside the noise (§q8-paired).
+
+Red / green without a device: `contrib/refkernels/trellis-fa/port_gate_test.cpp` on `fixtures/inkling-ub*.txt`
+(`-DFA_PORT_GATE_RED`, `-DFA_PORT_GATE_RED_PAGED`), and the three `GGML_TEST_FA_PORT_*` checks above.
+
+## 0223-opencl-flash-attn-port-key-split.patch / 0223b-flash-attn-port-key-split-tests.patch
+
+The key split of the port's global calls, after 0045's rule (llama.cpp CUDA's `parallel_blocks`):
+`GGML_OPENCL_FA_PORT_SPLIT=1`, which acts only with `GGML_OPENCL_FA_PORT=1`. When it is unset, every call
+is today's unsplit kernel, and the unsplit program is byte-identical: the same SPIR-V and the same ISA
+hash on bmg-g21 and bmg-g31, f16 and q8_0 (`measured-here`, ocloc 26.27.1).
+
+**Card result** (`measured-here`, 2026-11-26, B60 at 165 W, the Inkling unit's settings). Row 1, `llama-bench -p 1024`
+at depth, 3 interleaved rounds, a fresh process an arm: at 40,960 the slowest on-run 730.4 t/s against the fastest
+off-run 715.8 (+2.0 %); at 4,096, where no call splits, equal (1,102.9-1,103.4 both). Row 3: the 22 port cases
+against the CPU, the split f16 cases inside 1e-4 (the unsplit f16 port's own error in the same run is 3.88e-5, so
+1e-5 was below the kernel's floor; the bound was raised to 1e-4 by the operator on that basis), q8_0 inside 1e-5;
+the split output against the unsplit output of the same tree, case by case, 1.6e-9 to 5.9e-8 on all 22 (bound 1e-5,
+set before the run), and the lost-seam red (`RED=13`) at 1.74e-4 to 3.54e-4 against it on all six split cases. Row
+4, `llama-perplexity` at 16,384 tokens, 4 chunks: split on against off KL 0.003425 nats, same top 98.572 % (bounds
+0.004 / 98 %), 288 split calls; red 10 0.195. Row 5, the served unit at its own environment plus the knob: the
+capital and the 44,000-token needle right, 288 split calls in the served process. The acceptance task did not
+discriminate: at its 4,000-token cap both arms' thinking used the whole cap and wrote no code (0 of 10 each).
+
+**Why.** At ub 1,024 a call is 1,024 work-groups, 5.12 waves of the B60's 200, so the last wave is 12 % full.
+At depth 40,960 the 8 global calls take 455.7 ms of a 1,290-ms ubatch (`measured-here`, the B60, the
+unit's settings).
+
+**0223** (`fa_port_gate.h`, `ggml-opencl.cpp`, `kernels/flash_attn_port.cl`):
+- **The rule, as pure functions:**
+  - the wave is n_cu / 8 × floor(32 / (G · qtw)) at 256 GRF;
+  - p is the fewest p ≤ min(16, blocks / 128) whose waves are ≥ 95 % full, else the fullest;
+  - every split walks ≥ 128 32-key blocks, so nothing below 8,192 keys splits;
+  - a windowed call never splits.
+- **The kernel:** a lazily built `-DPORT_SPLIT=1` program, with the unsplit build's options.
+  - The grid is kv-head-major, then the split, then the row group.
+  - Split 0 carries the sink. Each split writes its (O, m, l) state, 4,160 B a (split, head, 8-row tile),
+    to the scratch `fa_port_split`: 38.3 MB at ub 1,024 and p = 3. Its growth is logged, because the
+    load-time spill guard does not see it.
+  - The merge kernel `kernel_flash_attn_port_merge` then writes O / l.
+- **The logs:** the TAKEN line gains `split=`; the first split call has a TAKEN line of its own;
+  `GGML_OPENCL_FA_PORT_TRACE=1` adds a line a call.
+- **The other knobs:**
+  - `_SPLIT_MAX=N` caps p;
+  - `_SPLIT_MINBLK=N` sets the floor of blocks a split walks (unset 128, 1 none: for pricing the floor);
+  - `_SPLIT_FORCE=N` forces p (tests);
+  - `_WAVE=W` overrides the wave;
+  - `_RED=10|11|12|13` are the split build's reds: the states without their maxima, split 1 dropped, the
+    sink in every split, and a lost seam block.
+
+**0223b** (`test-backend-ops.cpp`):
+- **The new cases:** six split cases, f16 and q8_0: kv 16384 × nb 1024, kv 12288 × nb 36, and kv 16384 × nb
+  64 with 8,000 empty cells, so that one split is all empty. They run in eval and perf.
+- **What each port case reads:** the backend's record of its launch, through
+  `ggml_backend_opencl_fa_port_split_stats`. It prints `[FA_PORT] split=p`, and fails in three ways: when p
+  is not the rule's, when the work-groups are not n_head_kv × ceil(nb / 8), or when a split case does not
+  split with the knob on. That last check is 0045's blind KL run, made a test.
+- **The counts:** `GGML_TEST_FA_PORT_DECISIONS` counts the split cases apart, and checks that the rule
+  splits them at both cards' waves.
+- **The bound:** 0223b bounded the split cases at 1e-5, f16 as well: a lost seam block moves their f16 answer
+  by NMSE 1.76e-4 .. 3.55e-4 (`inference`, a numpy model), which the older cases' 5e-4 would hide, and
+  `GGML_TEST_FA_PORT_SEAM=1` asked the red at least 10x above the bound. The card ran at that bound first; since
+  0223c (below) the f16 split cases are bounded at 1e-4 and the seam check asks the red above the bound (the f16
+  cells at 1.76x .. 3.55x, the q8_0 cells at 17x or more of their unchanged 1e-5).
+- **Perf:** a perf row whose launch record is wrong prints `FAILED [launch record]`. Two perf cells
+  price the 128-block floor.
+- **The split against the unsplit port:** `GGML_TEST_FA_PORT_DUMP=<dir>` writes each port case's output on the
+  backend (raw f32, under the FNV-1a 64 hash of the case's vars, with an `index.txt`). Two runs of the same seeded case,
+  the key split on and off, can then be compared with each other instead of with the CPU, which is what the split
+  changes, apart from the CPU reference's own floor. The window's bound: NMSE ≤ 1e-5 per case, f16 and q8_0, and
+  RED=13 above it.
+- **The bound on the CPU reference, revised after the first card run:** the unsplit f16 port's own error against the
+  CPU was 3.88e-5 on the card, so the split f16 cases' 1e-5 sat below the kernel's floor by construction (`measured-here`:
+  the split f16 cases 4.3e-5, q8_0 1.9e-6). The operator set the split f16 bound to 1e-4 on that basis. Before 0223c the
+  window judged the split f16 cases at 1e-4 from the logged NMSE and recorded the binary's 1e-5 verdict beside it;
+  with 0223c the binary's own bound is 1e-4 and the two verdicts agree. RED=13 against the CPU: 1.75e-4 .. 3.82e-4
+  (`measured-here`). The red of record for the split is the split-vs-unsplit comparison (bound 1e-5, RED=13 at 17x or more), a window procedure (`GGML_TEST_FA_PORT_DUMP` plus an external compare), not a verdict the binary prints; the f16 CPU-referenced bound detects only a whole lost seam block (1.76x).
+
+**Without a device** (`measured-here`, the recipe host):
+- `contrib/refkernels/trellis-fa/port_split_test.cpp` on the six exports: green rc 0, red
+  (`-DFA_PORT_SPLIT_RED_NO_FLOOR`) rc 1;
+- the four `GGML_TEST_FA_PORT_*` gate checks: rc 0;
+- the split builds: 256 GRF, scratch 0;
+- the reds are visible in the ISA.
+
+**On the card:** the rows are under "Card result" above and in the CHANGELOG's 1.8.3 entry for 0223 / 0223b / 0223c. The
+EXPECT lines are in `contrib/refkernels/trellis-fa/README.md` §split. The knob is on by default for Inkling 2 Mini since
+0269.
+
+**0223c-flash-attn-port-split-f16-bound.patch** (`test-backend-ops.cpp`, tests only)
+- **The change:** the f16 key-split cases are bounded at NMSE 1e-4 against the CPU reference, not 1e-5. The q8_0
+  split cases (1e-5) and every older case are unchanged.
+- **The basis:** set by the operator after the card run, on a basis independent of the split result. The UNSPLIT
+  f16 port's own error against the CPU is 3.88e-5 (`measured-here`, B60, the older f16 port cases), so 0223b's 1e-5
+  sat below the kernel's floor by construction. The split f16 cases measured 4.3e-5 there and failed by that floor,
+  not by the split.
+- **The sharper evidence** is the split against the unsplit port on the same seeded inputs
+  (`GGML_TEST_FA_PORT_DUMP`): 1.6e-9 to 5.9e-8 per case (`measured-here`, B60), bound 1e-5, FORCE=3 over all 22
+  port cases. RED=13 (a lost seam block) exceeds that bound by 17x or more (`measured-here`: 1.74e-4 .. 3.54e-4).
+- **The red of record:** The red of record for the split is the split-vs-unsplit comparison (bound 1e-5, RED=13 at 17x or more), a window procedure (`GGML_TEST_FA_PORT_DUMP` plus an external compare), not a verdict the binary prints; the f16 CPU-referenced bound detects only a whole lost seam block (1.76x).
+- **The comparer:** `tools/fa_port_dump_compare.py SPLIT_DIR UNSPLIT_DIR [--bound 1e-5]` is the external compare of that red. It pairs the two dump directories' cases by hash and fails (exit 1, one line a problem) on a case on one side only, unequal float counts, non-finite values, an NMSE over the bound, or a hash listed twice in one `index.txt` with different lines (the dump appends: use a fresh directory a run). Its last line is `FA PORT DUMP COMPARE: PASS|FAIL (n cases, worst nmse ...)`. Unit test: `tests/python/test_fa_port_dump_compare.py`.
+- **The red still fails at the new bound, with a smaller margin:** a lost seam block moves the f16 split cases by
+  1.76e-4 to 3.55e-4 (`inference`: a numpy model of the cases' fill; `GGML_TEST_FA_PORT_SEAM=1` gives the same on the
+  CPU backend) and by 1.75e-4 to 3.82e-4 on the card (`measured-here`, B60). That is 1.76x to 3.55x 1e-4: the
+  closest cell is kv 16384 x nb 64 with 8,000 empty cells at the B60's split (1.76e-4). It detects a whole lost seam
+  block only; one lost seam of a call's two would sit near half of that, under the bound (`inference`).
+  `GGML_TEST_FA_PORT_SEAM=1` now asks the red to be above the bound (it asked 10x of 1e-5) and prints the factor.
+- **Since 0223d** (`0223d-flash-attn-port-seam-margin.patch`, tests only): `GGML_TEST_FA_PORT_SEAM=1` asks the red
+  above the bound by a margin per type, the stricter direction (accepted by the operator): the q8_0 cells 10x of their
+  unchanged 1e-5, as 0223b did (they stand at 17.3x to 3,046x), the f16 cells 1.5x of 1e-4 (1.76x to 307x; the
+  smallest is case kv 16384 x nb 64 on the B60's split). 0223c had relaxed both to 1x. The case comment's rounding is
+  3.55e-4 and 1.76x.
+- **Since 0226b** (`0226b-flash-attn-port-seam-needles.patch`: tests, three red builds and two more fields of the
+  split's stats record; it applies after 0226, the last of the series): **a key lost or doubled at a split seam is now caught.** The review of 0223 found that no check
+  saw a single key off at a seam: about 0.017x the q8_0 bound, 0.002x the f16 bound, 1.7e-7 against the
+  split-vs-unsplit compare's 1e-5. The partition reads right (`flash_attn_port.cl`, the split's `s_lo` / `s_hi`), but
+  nothing proved it.
+  - **The needle cases** (`needle=1`, six: kv 16384 x nb 1024 and kv 12288 x nb 36, each for f16, q8_0 and the served
+    8:4 = q8_0 K / q4_0 V; split cases, the split cases' bounds, q8_0 K 1e-5, f16 1e-4). At every seam the rule draws
+    for the case (both modelled waves, 200 and 320, and the run's own `_SPLIT_FORCE` / `_MAX` / `_MINBLK`) the key
+    before it and the key at it are dominant (Q all 1, the key's K 1.77 a dim: a logit of 20 against the flat rest's 0
+    and the sink's 6 .. 8), each with its own one-hot V dim; the rest is flat (K, V zero, no bias). Four seam needles
+    at p 3 (keys 5471 / 5472 / 10943 / 10944 for kv 16384, 4095 / 4096 / 8191 / 8192 for kv 12288), and the call's
+    tail: kv - nb - 1 (every row sees it) and every key of the last block, kv - 32 .. kv - 1 (a clipped tail is the
+    same bug class as a lost seam key: keys silently not attended).
+  - **The reds** (`GGML_OPENCL_FA_PORT_RED`, the split build only): **21** (`GB_SPLIT_RED_SEAM_LOSE1`) drops the first
+    key of every split >= 1; **22** (`GB_SPLIT_RED_SEAM_DUP1`) starts every split >= 1 one block early with only the
+    key before its seam live, so that key is walked by both splits; **23** (`GB_SPLIT_RED_TAIL_CLIP1`) ends the last
+    split one block short. Each must FAIL all six needle cases, at the CPU model's figure (the card rows' bands). ocloc
+    (bmg-g21 and bmg-g31, 256 GRF): every program's ISA (f16 / q8_0 / q8_0:q4_0, unsplit and split) is identical to
+    the tree's own; the reds compile and change the split programs.
+  - **The seams come from the launch** (the review's FIX-1): the split stats export the launch's `split_blocks` and
+    `n_kv`. The one change outside the tests and the reds: two more fields of the stats record the test reads, stored
+    only once a reader asked for the record (its proc address handed out, as test-backend-ops does before a port case);
+    a serving process never asks, so its launches gain a load of a static flag and no store. And a needle case with the knob on fails `NEEDLE OFF THE SEAM` unless the launch split, its n_kv is the
+    case's kv, no needle was dropped, and the keys either side of every `s * split_blocks * 32` and the tail keys are
+    needles. So a needle off the device's seam fails the case whatever the override (`_WAVE`, `_QTW`).
+  - **The CPU model of the reds** (`GGML_TEST_FA_PORT_NEEDLE=1`, the CPU backend): LOSE hides the seam's first key,
+    TWICE gives the key before the seam a mask of ln 2 (exp(s + ln 2) = 2 exp(s), the exact effect of counting it
+    twice), CLIP hides the call's last block. Every cell must move the answer past 100x its bound: 30 cells (6 cases x
+    (2 waves x 2 models + CLIP)), the figures in the card rows. The launch-side check, fed launch records: the modelled
+    one passes; `split_blocks + 1`, `n_kv + 32` and the rule at wave 420 where it moves the seams (kv 16384: p 2) fail
+    `NEEDLE OFF THE SEAM` (24 cells). Red of the models: `GGML_TEST_FA_PORT_NEEDLE_RED=1` puts the seam needles 40 keys
+    off the seams, and every LOSE / TWICE cell FAILS.
+  - **The wave (review F3):** a launch that split, or a case that must, at a wave other than the modelled 200 / 320
+    (256 GRF) now FAILS its case (`WAVE NOT MODELLED`): at 128 GRF the B60's wave would be 420, the rule's p and the
+    seams elsewhere. Not with the operator's own `GGML_OPENCL_FA_PORT_WAVE` (0223's red of the check); the needle cases
+    are then still held to the launch's own seams.
+  - **Counts:** the decisions table counts the six apart (`needle 6`); `GGML_TEST_FA_PORT_SEAM` leaves them to the needle
+    check (its 18 cells unchanged). On the card (CHANGELOG 1.8.4, `measured-here`, Arc Pro B60): red 23, the tail clip, at the per-row NMSE 1.649 with 36 of 36
+    rows in the band. Owed: the card rows of the reds 21 and 22 and of the green needle cases, which the CHANGELOG does not record.
+
+## 0225-opencl-flash-attn-port-q4_0-v.patch / 0225b-flash-attn-port-q4_0-v-tests.patch
+
+The FA port reads a **q8_0 K with a q4_0 V** in place (the Inkling unit's target cache, `-ctk q8_0 -ctv q4_0`, with
+every 1.8.3 switch). Before it the gate took f16:f16 and q8_0:q8_0 only. An 8:4 cache therefore ran port-off: the
+9 to 64-row indexed-bias batches went to the CPU ("FLASH_ATTN indexed-bias path=declined reason=row-blocks"), and
+`GGML_OPENCL_FA_PORT_SPLIT` could not act. The knob is the port's own (`GGML_OPENCL_FA_PORT=1`); nothing else changes.
+
+**0225** (`fa_port_gate.h`, `ggml-opencl.cpp`, `kernels/flash_attn_port.cl`):
+- **The gate** accepts K q8_0 with V q4_0 as a third pair. V's rules: `nb[0]` 18, a row pitch that is a multiple of
+  16 and at least 132 (60 + 72), and a head stride and view offset that are multiples of 4. The model's V is
+  `[18, 576, 72]`. A q4_0 K, an f16 K with a q4_0 V and every other pair stay refused ("kv-type").
+  `fa_port_kv_v4` names the pair for the launch.
+- **The kernel** is a build of its own (`-DPORT_KV8=1 -DPORT_V4=1`): the q8_0 build's K, and a q4_0 V read. A q4_0
+  block is 18 bytes, an f16 scale then 16 bytes whose byte j holds value j in its low nibble and j + 16 in its high
+  one.
+  - One transformed byte read a block (16 byte columns x 32 keys) gives both of the block's D chunks.
+  - An odd block's quant bytes start on the 4-byte grid the extension asks of a byte read. An even block's start 2
+    bytes off it; they are read 2 bytes on, and the two missing bytes are spliced in from a read at the block's first
+    byte, as the q8_0 build does for its codes.
+  - The nibbles become f16 by integer operations on whole dwords (`0x6400 | n` = 1024 + n = 1032 + (n − 8)), in the
+    q8_0 build's key order, so P's lane shuffle is unchanged. The accumulator starts 1032 Σ pe lower.
+  - **The scale in P is `pe = f16(p d 8)`**, not q8_0's `p d 128`. q4_0's d is the block's largest-magnitude value
+    over −8: signed, and 16 times q8_0's d for the same values. `p d 8` is p times that value, as q8_0's `p d 128`
+    is, so it stays in f16's range for every block an f16 cache could hold (|value| ≤ 65,504, |d| ≤ 8,188). `8 d` is
+    clamped to ±65,504 on both sides; only blocks past an f16 cache's range (|d| > 8,188, a block maximum past
+    65,504) reach the clamp, and there it is silent, as the q8_0 build's is past its own range. The final division
+    takes the 8 off (`PV_PSCALE`, the merge too). The first form, q8_0's line `fmin(128 d, 65504)`, left f16 above
+    a block maximum of 4,094 at p = 1, and for a negative d it gave −inf in P and NaN rows, with no log line (the
+    review of 0225).
+  - A kernel guard: an even block's V read takes the first 2 bytes of the next block, so the q8_0 builds refuse to
+    compile unless `DKQ % 64 == 0` (the gate's `ne[0] == 128` held it before, the kernel did not say so).
+  - The key split works the same: the split build and the merge store with the q4_0 lane-to-dim map.
+- **The logs:** a TAKEN line of its own, once a process, WARN (0224's rule):
+  `TAKEN src=opencl op=FLASH_ATTN port=fa_kern kv=q8_0:q4_0 …`, the pair written K:V as the repository's DOWNGRADE
+  lines write it. The split's TAKEN line and the per-call trace (`GGML_OPENCL_FA_PORT_TRACE`) name `kv=q8_0:q4_0`.
+  A compile failure of the q4_0 V build reads `reason=compile-q4v`; a rebuilt V reads `kv-rebuilt
+  reason=q4_0-planes` (`q8_0:q4_0-planes` when K's planes were rebuilt too).
+- **The reds** (`GGML_OPENCL_FA_PORT_RED`, the q4_0 V build only): 14 swaps the nibbles, 15 takes V's scale from the
+  next block, 16 restores q8_0's scale line (`p d 128`, clamped above only; ocloc: the same ISA as the first form of
+  0225, on both cards).
+
+**0225b** (`test-backend-ops.cpp`):
+- **The cases:** the five q8_0 port shapes and the three key-split shapes with a q8_0 K and a q4_0 V, the model's
+  layout, filled the same way as the q8_0 cases (per-block amplitudes, so a wrong block's scale moves the answer)
+  and quantized by ggml's q4_0. The three split shapes are in the perf list too.
+- **The large-V case** (`v_amp=4000`, kv 1,040 x nb 20): V's values times 4,000, block maxima 1,000 .. 8,000, about
+  half of them positive (a negative d). RED=16 must FAIL it, the fix pass it at 1e-5. RED=16 can fail it two ways,
+  and either counts: a negative block maximum past 4,094 (d > 511.75) is clamped by the fmin, a finite error up to
+  about half the block's value; a positive one (d < -511.75) gives −inf in P on a key with p > 65,504 / (128 |d|).
+  The card check asserts the FAIL, not a NaN.
+- **The bound:** the q8_0 port cases' 1e-5 against the CPU, stated before any card run.
+- **The counts:** the decisions table counts the new cases apart and asserts that each reaches the q4_0 V build. The
+  device-free seam check covers the new split cases, 18 cells.
+
+**Without a device** (`measured-here`, the recipe host, one core):
+- **The gate unit** (`contrib/refkernels/trellis-fa/port_gate_test.cpp`, now with the q8_0:q4_0 lines and their
+  refusals): green rc 0, red (`-DFA_PORT_GATE_RED_KV84`, the rule before) rc 1, 54 failures. The unit now reads the
+  fixtures' op numbers as their own export's, because the tree's later ops shift the enum; the type numbers are
+  checked against the tree.
+- **The device-free test-backend-ops checks:**
+  - `GGML_TEST_FA_PORT_DECISIONS` rc 0: "q8_0:q4_0 port=1 5, split 3", every case accepted at supports_op and at the
+    launch;
+  - the route red rc 1;
+  - `_GUARD`, `_REFUSED`, `_SETTLE`, `_TWINS` and `_KV8` rc 0;
+  - `_SEAM` rc 0 with 18 cells, the q8_0:q4_0 ones at 17.4x .. 3,034x of 1e-5 (the margin asks 10x).
+- **ocloc 26.27.1** (bmg-g21 and bmg-g31):
+  - the q4_0 V build, unsplit and split, at 256 GRF, scratch 0, no retry dump;
+  - the f16, q8_0 and q8_0 split programs give the same ISA as before on both devices;
+  - the reds change the q4_0 V kernel's ISA.
+
+**The scale fix, without a device** (`measured-here`, the recipe host):
+- **The one expression on the host** (`contrib/refkernels/trellis-fa/v4scale.c`, a C model of ggml's q4_0 quantizer and the kernel's
+  `pe (1024 + n) − 1032 pe` in f32, block maxima 100 .. 65,504 of both signs, p 1 / 0.9 / 0.5 / 0.01): the first
+  form gives non-finite outputs in 8 of the 36 cells (positive maxima 4,200 .. 65,504 at p ≥ 0.9; 65,504 at p 0.5);
+  `clamp(128 d)` alone is finite but 2.5 % .. 94 % off past 4,094; `clamp(8 d)` with the 8 off stays within the f16
+  rounding of pe (≤ 1.6e-4 relative) in every cell.
+- **ocloc** (bmg-g21 and bmg-g31): the f16, q8_0 and q8_0 split programs give the same ISA before and after the
+  fix; the q4_0 V build, unsplit and split, at 256 GRF, scratch 0, no retry dump; RED=16 gives the first form's
+  ISA exactly. The guard: `DKQ=96` with `PORT_KV8` stops at the new `#error`; the first form compiled it.
+
+**On the card** (CHANGELOG 1.8.3, `measured-here`, Arc Pro B60): the red builds caught; the q8_0:q4_0 cases 31 / 31; split
+against unsplit within 1e-5; KL of 0225 plus the 1.8.3 switches against 8:4 port-off at 2k -0.0004 nats / -0.13 pt and at
+32k +0.00003 nats / -0.25 pt (the CHANGELOG records 2k and 32k, not 4k and 40k); the served TAKEN line; the 44k needle right
+with 288 split calls; the "row-blocks" fallback gone.
+
+## 0208-test-backend-ops-inkling-expert-projection-perf.patch
+
+The expert DOWN projection next to the fused GATE_UP as perf cases, so one card run compares them, plus
+one correctness case each so the CPU reference runs both. The shapes, strides and ids layout are the
+Inkling 2 Mini graph export's MUL_MAT_ID lines, named in the ub 512 / 1024 / 2048 exports:
+`ffn_moe_down-0` (IQ4_NL weights `[1152, 2304, 128]`, nb 18 / 648 / 1,492,992; a token's F32
+activations `[1152, 8, n]`, nb 4 / 4,608 / 36,864) and `ffn_moe_gate_up-0` (`[2304, 2304, 128]`,
+nb 18 / 1,296 / 2,985,984; gate and up fused, so b is one broadcast column, `[2304, 1, n]`, nb
+4 / 9,216 / 9,216). The ids are the constructor's own view: a token's 128-wide I32 row with the
+8 used columns, nb1 512. 128 experts, top-8, F32 activations, at 512, 1,024 and 2,048 tokens; 2,304
+rows both ways, K 1,152 for down and K 2,304 for gate/up. The routing is fixed (seed 20261124), each
+token's eight slots eight distinct experts over the 128, not the base case's random re-draw: per-expert
+pair counts 20..51 (mean 32) at 512, 46..91 (64) at 1,024, 100..166 (128) at 2,048, no expert empty.
+`test_mul_mat_id_routed` keeps the routing between perf iterations, so the two arms time the same work.
+
+Prediction before the card (inference): at 512 tokens the wide-tile per-visit figures of 0190 (26.46 ms
+gate/up, 13.56 ms down over 8 ub chunks) are 3,310 and 1,700 us a call; the narrow tile gives 3,915 and
+2,110. Down's narrow-to-wide difference is 0.41 ms a call, which is the 0.43 ms a call the 2026-11-24
+pass reading gives over 384 calls (165 ms); the int8 floor is about 0.11 ms a call. At 1,024 and 2,048
+the weights are re-read once a 512-column band, 2 and 4 times, so about 3.3 / 6.6 ms a call for down and
+6.5 / 12.9 for gate/up, before the empty-tile floor.
+
+Card commands, perf mode:
+```
+GGML_OPENCL_KQ_MM_ID_I8=1 test-backend-ops perf -b GPUOpenCL -o MUL_MAT_ID -p 'routed=1'
+GGML_OPENCL_KQ_MM_ID_I8=1 GGML_OPENCL_KQ_MM_ID_I8_WIDE=1 test-backend-ops perf -b GPUOpenCL -o MUL_MAT_ID -p 'routed=1'
+```
+
+CPU gate: `test-backend-ops -b CPU -o MUL_MAT_ID -p 'routed=1'` gives 2/2 OK (the two new correctness
+cases). The whole `-o MUL_MAT_ID` family did not finish here within a 30-minute cap (163 OK, 0 fail before
+the cap; the suite's large 512-expert cases dominate), so the full-family CPU row is open.
+- Open: `llama-perplexity` does not print the once-a-process INFO line. The KL runs therefore do
+  not themselves show the path was taken, although the `llama-bench` runs on the same binary and
+  env do. Inkling's ub 512 logits arm (gate step (f) as written) was not run. Owed: a `GGML_OPENCL_CPY_TRANSPOSE_DEBUG=1` perplexity run, or a per-call counter.
+## 0204-0207: Inkling 2 Mini's depth mix as one op
+
+**Status: card-proven (2026-11-25).** This section is chronological and nothing in it was edited
+away: the plan as written before any card run comes first, then the card results and the
+defects they named, with retractions on the record. The current numbers are under "Card result
+3" and the tables after it (the op rows, pp4096, the profile, the answer-level arms, the task
+battery, the rows with the FA port); what is still open is the list at the section's end.
+
+**The plan, written before any card run.**
+
+A native DEPTH-MIX kernel for the prefill, ported from the reference's Triton `_mix_kernel`
+(the trellis-serve project, `xpu/exl3xpu/inkling2/fused.py:41`, "a token a program, fp32"; the model's
+`_mix` is `sgl_model.py:52` and the call sites `:612`, `:620`, `:644`, `:658`). The reference's
+form is one launch a mix call: it reads the S states and cur once per chunk, normalizes them per
+state, takes `q . v` as one sum over the embedding width, softmaxes over the states and writes
+`sum_s p v_s`, optionally with an output RMSNorm and per-output weights folded in.
+
+**The sites in the applied tree** (`src/models/inkling2.cpp`, lines as the series through 0192
+has them, i.e. the chain the table below ran; patch 0206 moves them by its own added block):
+`mix()` is `:191`; its chain is the cpy of cur into the store's last row `:213`, the states
+`view_3d` of the store `:216`, the `rms_norm` over the k+1 states `:217`, the `repeat` of the
+query over the tokens `:219-221`, `mul_mat(states, queries)` `:224`, `soft_max_ext` with
+`1/sqrt(n_embd)` `:225`, `cont(transpose(states))` `:227` and `mul_mat(that, scores)` `:227`.
+The call sites are the attn mix `:328` (an SWA layer without messages norms one column and the
+arm folds it; full-attention layers norm three with three separate 1-D weights, kept as nodes)
+and its per-column `ggml_cont` `:330`, the ffn mix `:421` (folded) and the output mix `:456`
+(folded). `write_res_block` `:184` keeps its cpy: it fills the store's block rows, which later
+mix calls read. The controllers (`control()` `:269`) are not part of the chain: they run
+between a cross-pass message and the norm, so those visits keep the message merge, the three
+norms and the ffn norm. The permute-conts that 0187 also takes are `:390` (the relative-bias
+table) and `:394` (`kq_b`), both attention.
+
+**The four probed parts, mapped** (measured-here, B60, one pp4096 pass at ub 512, `I8=1`,
+`WIDE` off; the F32 arms are 0180's default-on):
+
+| part | ms a pass | launches | site | kernel |
+|---|---|---|---|---|
+| stack copies | 341 | 961 | `:227` `ggml_cont(ggml_transpose(states))` | the pack kernel (a transposed view) |
+| first product | 309 | ~960 | `:224` `mul_mat(states, queries)`, dst [k, nq, 512] | `kernel_gemv_f32_f32_splitk_batch` (0178) |
+| weighted sum | 82 | 961 | `:227` `mul_mat(cont(transpose(states)), scores)`, dst [2304, nq, 512] | `kernel_mul_mat_f32_f32_smallk` (0171/0175) |
+| query repeats | 33 | ~960 | `:219-221` `ggml_repeat(queries)` | the repeat kernel |
+| total | 765 | | 12.7 % of the 6,042 ms pass | |
+
+Not in the table and taken by the arm as well (`inference` from the node kinds): the states'
+`rms_norm` `:217`, the cur cpy `:213` and the per-column cont `:357` - one read and one write of
+4.72 MB each a call, plus 4.72 MB an output column.
+
+**The form: a new ggml op with a CPU reference, not a backend fusion.** Both were priced:
+
+- *A backend fusion of the existing nodes* (0049/0051 style; this backend's own `ggml_opencl_can_fuse`
+  patterns for rms_norm+mul+add): the members are not adjacent - the store's block cpy
+  (`write_res_block`) and the cur cpy sit between them, and the output's norm nodes sit after -
+  so it needs `ggml_can_fuse_subgraph_ext` with an explicit skip mask and a whole-subgraph
+  interceptor, and it cannot change a member's layout: the `cont(transpose)` node would have to
+  be *skipped* as a member, and then the fusion must read the transposed view itself. Cost: a
+  matcher that depends on the graph's node order and on every other patch's nodes, no CPU
+  reference (so no op case against a second implementation), no eligibility unit test and no
+  refusal reason; the gain is the same only if the skip mask is right.
+- *A new op* (`GGML_OP_DEPTH_MIX`): an op id, a constructor, a CPU reference, an OpenCL kernel, a
+  dispatch, a test case; `tests/python/test_gdn_replay.py`'s `GGML_OP_COUNT` gate moves with
+  the table, 104 -> 105. Cost: +1 op in `ggml.c`'s tables, the CPU path (mechanical, 0158's
+  shape). Gain: the model emits it behind the knob, so the matcher cannot drift from the graph;
+  the eligibility rule is one pure function (`ggml_depth_mix_refuse`) shared by the model, the
+  dispatch and the CPU op, unit-testable on the graph's own strides; the transpose copy is not
+  a node at all; the dst layout can be chosen ([n_embd, n_tokens, nq], a column's token block
+  contiguous) so the per-column cont goes.
+
+**Kernel layout** (`depth_mix.cl`): a token a work-group of 256 lanes; `n_embd/256` floats of
+each of the k+1 states a lane, read once from global into registers and never written back
+(n_embd <= 2304 keeps that at 9 floats a state, 63 for 7 states). Sum of squares a state and
+the query dots are partials in local memory, reduced in one round of 8 quantities (8
+sub-groups of 32 lanes, a 5-step tree each); the scores, the softmax and the weighted sum run
+on the register copy; the folded norm is a second reduction over the output columns. The
+state/element loops are unrolled over their maxima with runtime guards, which keeps the
+register array's indices compile-time - a dynamic index would spill to scratch, the 0190
+lesson. `k` 1..6 and `nq` 1..4 bound the reduction's local buffer (35 KB at worst, sized at the
+launch), `T > 1` (decode stays with today's chain; the FUSE session's decode block is the other
+half of this chain). The offline gate (`ocloc` 26.27.1 + IGC 2.38.2, the B60 `bmg-g21`, the
+backend's options plus `-cl-intel-256-GRF-per-thread`, base and the red variant): both variants
+compile, `grf 256 simd 32 slm 1024 scratch 0 stack_calls -`, no ISA call, no retry dump - the
+register array stays in GRF (no spill), and 256 GRF is the program's ceiling, so occupancy is
+one work-group's worth; if the card's rate lands at the copies' rather than at the reference's,
+the fallback is the two-pass form (states read twice from global, no register array) that the
+same rule and kernel arguments allow (`inference`, not run).
+
+**Bytes and the rate the reference implies.** One state row of a 512-token chunk is
+2304 x 512 x 4 = 4.72 MB; at k=4 (5 states) a call reads 23.6 MB of states, 9.44 MB of query
+rows (2 columns; 18.4 KB unique, so L2 after the first token) and writes 9.44 MB. The arm moves
+~33 MB of DRAM a call. The reference costs 398.96 ms over ~960 calls, 415 us a call, and its
+kernel reads the states three times (the dots pass, the NORM pass, the output pass): ~89.7 MB a
+call, so 216 GB/s - 47 % of the card's 456 GB/s, `inference` from the operator's trace. The
+arm's traffic is 0.37 of that; at the reference's own rate a call is ~153 us and a pass ~147 ms.
+
+**Prediction** (`inference`, to be checked by the card runs below; nothing was run here, this
+host has no OpenCL ICD):
+
+| ubatch | today's chain, ms a pass | arm, ms a pass | us a call (k 2..5, nq 1..3) |
+|---|---|---|---|
+| 512 | 765 | 120-160 | 110-160 |
+| 1024 | ~765 (bytes the same, launches halved) | 120-160 | 220-320 |
+| 2048 | ~765 | 110-150 | 440-560 |
+
+Against the reference level of 399 ms the arm's *traffic* is below it by construction (one state
+read against three, no copy, no repeat materialization); going further below it needs the rate,
+not less work: at 456 GB/s the 33 MB a call would be 72 us, and the reduction's barriers are
+what stands between 153 and 72 us a call. Said plainly: the arm beats 399 ms if it reaches the
+reference's bytes-per-second; it does not need to reach it to beat 765 ms.
+
+**What 0187 does and what remains of it.** 0187 (another session) speeds the transposed copy
+`kernel_cpy_f32_f32_pack`. Its estimate was 128-171 ms of the same 341 ms; the card measured
+**1.24x** on this copy (441 -> 356 us at k=4, 66 ms of the 341, `measured-here`), so the depth
+mix's share of it is ~66 ms and the rest of 0187's estimate is elsewhere (see the card row
+below). The two gains must not be counted twice:
+
+| arm | `GGML_OPENCL_CPY_TRANSPOSE` unset | `=1` |
+|---|---|---|
+| knob off | 765 ms (today) | ~699 ms (0187's measured 1.24x on this copy) |
+| knob on | 120-160 ms | 120-160 ms - unchanged |
+
+With the arm on, 0187's depth-mix target has nothing left: the [k, 2304, 512] cont of a
+transposed view does not exist (the states are read by the kernel from the store's view and
+cur, and no copy is materialized). What 0187 also takes and the arm does not touch: the
+`[24, 1025, 512]` permute-cont after the relative-bias table product (`:390`) feeding the gather,
+and the `[n_head, n_kv, tokens]` permute-cont of `kq_b` (`:394`) - attention, not depth mix, so
+those shapes remain 0187's.
+
+**The wide int8 tile does not move these numbers** (`code`): `GGML_OPENCL_KQ_MM_ID_I8_WIDE` is
+read only by `ggml_cl_mul_mat_id`'s int8 route, so `MUL_MAT_ID`-only; no depth-mix node is one.
+The card arms below still run with `GGML_OPENCL_KQ_MM_ID_I8=1 GGML_OPENCL_KQ_MM_ID_I8_WIDE=1`,
+the deploy setting.
+
+**Rules the arm carries.** Opt-in (`GGML_OPENCL_DEPTH_MIX=1`; unset, `0`, `off` are off and the
+model emits the chain node for node, decode untouched, other models untouched - they never emit
+the op). One fixed stderr line when the path is taken: `depth_mix: TAKEN opencl f32
+token-a-group`, once a process. A shape, type or stride the rule does not cover leaves
+`DOWNGRADE src=llama op=DEPTH_MIX path=chain reason=<rule>` at the model and `DOWNGRADE
+src=opencl op=DEPTH_MIX path=cpu reason=<rule>` at the dispatch, once a key each.
+`GGML_OPENCL_DEPTH_MIX_STATS=1` prints one line a graph: `depth_mix: graph nodes=<n> calls=<c>
+of <nodes>`. Every buffer is bounded before the launch under `GGML_OPENCL_BOUNDS=1` (blocks,
+cur, queries, norm_w, dst; the furthest byte from the global size and the strides handed to the
+kernel, a view's offset included).
+
+**Correctness.** f32 accumulation as the reference. One summation order changes: the chain
+normalizes a state first and accumulates normalized values in the dot; the kernel accumulates
+raw values and scales the finished dot by `1/sqrt(mean(v^2) + eps)` - the same value, a
+different rounding (`code`). The softmax, the weighted sum and the folded norm keep the chain's
+order. Bit-identity is not claimed; the operator's bar is mean KL <= 0.03 nats worse than
+baseline and top p down <= 1 point.
+
+**Tests.** `test-depth-mix` (device-free, `code`): `ggml_depth_mix_refuse`/`ggml_depth_mix_switch`
+on Inkling's own prefill nodes, built with the graph's constructors at its GGUF sizes (n_embd
+2304, attn_res_block_size 4, store `[2304, 7, 512|2048]`, block view at the store's strides -
+row step 2304 floats, slab step 7 x 2304 floats, k 2..5, nq 1 and 3), and eight red variants
+that must each be refused by name. `test-backend-ops`: Inkling's shapes, k 2..5, 512 and 2048
+tokens, nq 1 and 3, with and without the folded norm, random data; the perf list has k 2, 4, 5
+at both sizes. Red option: `GGML_OPENCL_DEPTH_MIX_OPTS=-DDEPTH_MIX_RED` drops the softmax
+denominator in the kernel only (the CPU op stays right, so the op cases must fail).
+
+**Card result, 2026-11-24 (B60, the series cdd7db8d, `measured-here`): the path never ran.**
+`test-backend-ops -o DEPTH_MIX` printed `not supported [OpenCL]` for every case (0 of 0 executed;
+"2/2 backends passed" was two skips), the red therefore "passed" with 0 failures, and a
+`llama-bench pp4096` at ub 512 with `GGML_OPENCL_DEPTH_MIX=1 GGML_OPENCL_DEPTH_MIX_STATS=1`
+printed no TAKEN line, no stats line and no DOWNGRADE line - the model's node went to the CPU
+silently. Cause (`code`, the applied tree's `supports_op`, `case GGML_OP_DEPTH_MIX`): it also
+required `op->src[i]->extra != nullptr` and `op->extra != nullptr`. `supports_op` is asked
+before any tensor is allocated (test-backend-ops, and the scheduler when it assigns nodes), so
+`extra` was always null: the op was refused everywhere. The rule was right; the dispatch
+disagreed with it behind an allocation-dependent test.
+
+The fix (0205, and 0206/0207 follow): the decision is `ggml_depth_mix_refuse` plus the dst
+layout and the knob - types, shapes and strides only, as the other ops do; device storage is
+the dispatch's invariant (an assert, not a condition). Every refusal logs a DOWNGRADE line
+(`switch-off`, the rule's reason, `dst-layout`, `not-built`), and a graph that hands the arm
+nodes and takes fewer of them logs `reason=not-taken nodes=N taken=T` at WARN once, so a
+silent fallback cannot happen again. `GGML_OPENCL_DEPTH_MIX_STATS=1` prints the graph's node
+and call counts.
+
+Why the device-free test missed it and what now guards it: `test-depth-mix` tested the rule
+and the switch, and the defect was in the backend's own additional condition - the two agreed
+on nothing a device-free harness could see. The test now reads the `supports_op` case out of
+`ggml-opencl.cpp` (`DEPTH_MIX_OPENCL_SRC`) and fails if that segment mentions `->extra`, if it
+does not decide through `ggml_depth_mix_refuse(`, or if it has no `ggml_cl_downgrade(` - the
+shape of the defect, checked as text.
+
+**The real graph's strides** (`measured-here` by the graph export, `inkling-ub{512,
+1024,2048}.txt`, `test-export-graph-ops` at c 4096, fa on; source tensors of the depth-mix
+lines, op 25 `RMS_NORM` into op 29 `MUL_MAT` and op 34 `CPY`): the block store is
+`[2304, 5, tokens]` - attn_res_block_size **6**, so `(24 + 5)/6 + 1 = 5` rows, not the 7 this
+README first assumed - with `nb[1]` 9216 and `nb[2]` 5 * 9216 = **46080**; the states view
+keeps them, 2..5 rows (k = 1..4 block rows, so the observed `k` range of the copies is the
+states' 2..5), and at fewer rows the token slab step exceeds the states' extent; `cur` is
+`[2304, tokens]` with `nb[1]` 9216; the query parent is `[2304, nq]` (nq 1 and 3) with
+`nb[1]` 9216. The rule accepts these (a slab step >= the rows' extent, the rows back to
+back), and `test-depth-mix` now builds exactly them - `[2304, 5, 512|2048]`, row step 9216,
+slab step 46080, k 1..4, nq 1 and 3 - and asserts the literals; the op case set is k 1..4
+(2..5 states) at 512 and 2048 tokens.
+
+**Against 0187, now measured** (`measured-here`, the operator's card row): 0187's tiled
+transpose takes the `[k, 2304, 512]` copies at **1.24x**, 441 -> 356 us at k=4, and pp4096
+at ub 512 from **719.7 to 768.8 t/s** (`I8=1 WIDE=1`). The two gains are not additive; the
+arm's prediction either way:
+
+| baseline | depth-mix parts, ms a pass | arm on, ms a pass | pp4096 ub 512 |
+|---|---|---|---|
+| 0187 off | 765 | 120-160 | 805-815 t/s (from 719.7: 5.69 s a pass, -605..-645 ms saved) |
+| 0187 on | ~699 (341 -> 275) | 120-160 | the same 805-815 - 0187's depth-mix share is subsumed |
+
+With the arm on, 0187's depth-mix target has nothing left in either baseline: the copy is not a
+node. What 0187 still takes and the arm does not touch stays as listed above (`:390`, `:394`).
+A correction to the earlier table's "0187 off/on" row: the off/on pair is 765 against ~699 (not
+594-637, which assumed all of 0187's 128-171 ms came from the depth mix; the measured 1.24x on
+this copy is 66 ms of it).
+
+**Card result 2, 2026-11-24 (mix-on-dev 475cebfb, applied series 4c8f94ba, B60, `measured-here`).**
+The fix ran: the suite executed 19 cases, 16 OK; the red failed 19 (good). **The 3 failures are
+exactly the folded-norm cases**, ERR ~2: `DEPTH_MIX(k=1,nt=512,nq=1,with_norm=1)` ERR 1.990,
+`(k=4,nt=2048,nq=1,with_norm=1)` 1.931, `(k=3,nt=512,nq=3,with_norm=1)` 2.010. Every case
+without the norm passes. The model run (`llama-bench pp4096 ub512`, knob on, `BOUNDS` unset)
+then caused a **GPU page fault** (`clWaitForEvents -14`, 446 fault responses, an engine reset, a
+devcoredump; the card recovered): all 446 are reads, one row each at the start of ~58 slabs
+4,718,592 bytes apart (`inference` from the operator's kernel-log fit) - a [2304, 512] f32 slab
+spacing, which is the compute buffer's per-token tensors (`dst`, `cur`) and equals the folded
+norm calls' count a chunk (~57).
+
+**Named defect #1 (code, fixed): the folded-norm path's local slots aliased the dot results.**
+The first reduction left its results at `red[p*LS]` for `p = 0..ns*(1+nq)-1`; the norm's partial
+sums were written at `red[q*LS + lane]`. For (k=1,nq=3) the norm partials [512..767] cover the
+dot result read at 512, for (k=2,nq=4) [768..1023] covers 768 - writes from one sub-group
+overwriting a result another sub-group may still read (a race; sub-groups do not run in
+lockstep). Verified as an interval overlap (`aliascheck`: 4 overlaps) and fixed by moving the
+norm's quantities past the first reduction's: `red[(np+q)*LS]` with `np = ns*(1+nq)`, the
+reduce taking a base `off`, the dynamic local sized `(np+nq)*256*4`; the same check now finds 0
+overlaps. This does **not** explain the three card failures (their (k,nq) do not overlap).
+
+**Named defect #2 (code, withheld): a norm weight through a view is not covered.** The model's
+norm weights are 1-D tensors, and the fold reached the op as a `reshape_2d` view, whose storage
+resolves through the parent's extra (the backend's own comment flags that path for weight
+tensors). Every folded-norm op case fails on the card while every no-norm case passes, and the
+fault's slab spacing/count matches the folded calls; a host replay of the kernel's index math on
+the graph's strides (`port3`: `blocks` rows + `cur` + `queries` + `dst`, ASan, every access
+range-checked) is clean and agrees with the CPU op to fp32 rounding, so the strides are not the
+fault's cause and the weight's storage is the one argument that replay cannot see. The rule now
+refuses `norm_w->view_src != nullptr` (`nw-view`), the dispatch asserts the weight is the tensor
+itself, and **the model no longer folds the norm**: the norms stay the chain's nodes, exactly as
+today (no behaviour change), and the op suite carries no `with_norm` case until the path has its
+own card evidence. The op's CPU reference and kernel keep the capability for a later patch.
+
+**The arm's bounds are now always on** (not only under `GGML_OPENCL_BOUNDS=1`): the five
+arguments (blocks, cur, queries, norm_w, dst) are checked against their buffers before the
+launch and a violation aborts with the buffer's name and the byte it would reach - a fault
+becomes a diagnosis. The op cases and the model run can therefore be run with `BOUNDS` unset and
+still name any past-buffer launch.
+
+**Card commands** (to run on the B60; `llama-bench` and the op cases need the arm's env):
+
+```
+# 1. one case first, the bounds check on
+GGML_OPENCL_DEPTH_MIX=1 GGML_OPENCL_BOUNDS=1 test-backend-ops -o DEPTH_MIX -p 'k=2 nt=512 nq=1'
+# 2. the whole op set, then the TAKEN line on a model run
+GGML_OPENCL_DEPTH_MIX=1 GGML_OPENCL_BOUNDS=1 test-backend-ops -o DEPTH_MIX
+GGML_OPENCL_DEPTH_MIX=1 GGML_OPENCL_KQ_MM_ID_I8=1 GGML_OPENCL_KQ_MM_ID_I8_WIDE=1 \
+  llama-bench -m <Inkling IQ4_NL> -fa 1 -p 4096 -b 4096 -ub 512 -r 2 2>&1 | grep 'depth_mix: TAKEN'
+# 3. the red: the op cases must fail
+GGML_OPENCL_DEPTH_MIX=1 GGML_OPENCL_BOUNDS=1 GGML_OPENCL_DEPTH_MIX_OPTS=-DDEPTH_MIX_RED \
+  test-backend-ops -o DEPTH_MIX
+# 4. op perf, one launch against the CPU op
+GGML_OPENCL_DEPTH_MIX=1 test-backend-ops perf -o DEPTH_MIX
+# 5. llama-bench pp4096, knob off then on, ub 512 / 1024 / 2048
+for ub in 512 1024 2048; do
+  for dm in 0 1; do
+    GGML_OPENCL_DEPTH_MIX=$dm GGML_OPENCL_KQ_MM_ID_I8=1 GGML_OPENCL_KQ_MM_ID_I8_WIDE=1 \
+      llama-bench -m <Inkling IQ4_NL> -fa 1 -p 4096 -b 4096 -ub $ub -r 2
+  done
+done
+```
+
+**Card result 2, the causes named (2026-11-24; `code`, and `measured-here` on the recipe host
+for the replays - no card run is behind this paragraph).** Both failures of card result 2 have
+a named line, and neither is one of the two defects named above. The retractions first, on the
+record:
+
+- *"Named defect #2" above is retracted.* A norm weight seen through `reshape_2d` was never the
+  problem: a view shares its parent's extra and the offset is `extra->offset + view_offs`, as
+  for every other source of every op. The `nw-view` refusal, the dispatch's assert and the
+  withheld fold are gone again.
+- *The fault paragraph's inference is retracted* ("the compute buffer's per-token tensors,
+  equals the folded norm calls' count"). The fold had no part in the fault, and withholding it
+  would not have stopped it: the faulting read is on a path that never folds.
+- "Named defect #1" (the local-slot alias) stands as a real race and its fix is kept; as its
+  own text says, it explains neither card failure.
+
+**The page fault: `src/models/inkling2.cpp`, the loop model's `message()`** (the lambda at
+the top of `build_layer`; the line `ggml_cont(ggml_view_2d(messages, n_embd, n_tokens,
+messages->nb[2], ctrl*messages->nb[1]))`). Inkling 2 Mini is the loop model
+(`inkling2-loop.cpp`): from the second pass on, every core layer gets `messages = mix(bank,
+bank_out, loop.msg_query, bank_stack)` - a mix over the previous pass's bank store (2 rows:
+one block and cur) with four query columns, one a controller. That call is eligible (k 1,
+nq 4), so with the knob on `mix()` returned the arm's dst, `[n_embd, n_tokens, 4]`, and
+`message()` went on reading it with the chain's layout, `[n_embd, 4, n_tokens]`: a row step of
+`messages->nb[2]`, which on the arm's dst is `n_embd * n_tokens * 4` = **4,718,592 bytes** at
+ub 512 - one 2,304-float row (three pages) at the start of each `[2304, 512]` slab, 512 rows
+far, in a tensor that ends after four. The copy kernel behind the `ggml_cont` read them: reads
+only, one row a group, gaps of 0x480000, exactly the kernel log's fit. `ggml_view_2d` did not
+object because it checks a view's contiguous size, not its strides. The attention call site
+had been given the arm's layout (`took ? ... : ...`); `message()` had not, and the device-free
+test and the op cases covered nq 1 and 3 on the 5-row store only - the export's nq 4 call on
+the 2-row bank store (`node_3060`, `node_3064`) was in neither.
+
+The fix (0204, 0206): every reader of a mix result's columns goes through one function,
+`inkling2_mix_column`, which returns `ggml_depth_mix_column` (a contiguous view, column `c` at
+`c * nb[2]`) for the arm's dst and the chain's strided view plus `ggml_cont` otherwise - the
+expression the graph always had, so the knob unset is today's graph node for node. Both
+branches assert `ggml_view_within_src` (new in ggml.h: a view's furthest byte, strides and
+offset included, against its source), so a wrong layout aborts at graph build with no device
+involved.
+
+The replay (`tests/test_depth_mix.cpp`, `measured-here` on the recipe host): the loop's
+message path at the export's ub 512 shapes on the CPU backend. `arcint-depth-mix
+fault-before` computes the old read: `SEGV ... caused by a READ memory access` in
+`ggml_compute_forward_dup_bytes` under ASan, signal 11 without it. `fault-after` computes the
+fixed read: clean, the four columns equal to the op's. In the unit run the same shapes are
+checked without computing: the old view's row step is asserted to be `2304 * T * 4` and the
+view to leave its source (12 views over the three ubatch sizes), red first against a reach
+check that passes everything (12 failures).
+
+**The three folded-norm op failures: `depth_mix.cl` never added the norm weight's offset.**
+The kernel adjusted `blk`, `cur`, `qry` and `dst` by their offsets and not `nw`: the dispatch
+passed `offn` and the kernel read the weights from the start of their buffer - in
+test-backend-ops, whatever tensor the buffer begins with, hence ERR ~2 on every `with_norm`
+case and none elsewhere; in the model, the start of the weights' buffer. One line: `nw = nw +
+offn`. The handed-over host port could not see it because it gave every argument its own
+buffer at offset 0.
+
+**What now tests it** (`tests/test_depth_mix.cpp` in this repository, a `unit` ctest of the
+recipe; all `measured-here` on the recipe host, device-free):
+
+1. *The rule on the export's lines.* `tests/depth_mix_export_lines.inc` holds 69 lines of the
+   exported graph verbatim (23 a ubatch size: the states' `RMS_NORM` lines `node_91`,
+   `node_1108`, `node_2118`, `node_8944` on the 5-row store and `node_3060` on the bank's 2-row
+   store, at T and at 1; the `MUL_MAT` lines `node_95` .. `node_9639` that pair states with 1,
+   3 and 4 query columns; the two `CPY` lines of cur into a store row; the two `CONT` lines of
+   a chain column read). The 39 prefill calls they describe are built with the model's
+   constructors, compared with the lines' ne and nb, and must be accepted: k 1..4 with nq 1
+   and 3, the nq 1 calls again with a view-backed norm weight, and the bank's k 1, nq 4. The
+   15 decode lines and ten out-of-scope variants must be refused, each by its reason. Red
+   first, on every run: the handed-over rule (`nw-view`) fails exactly the 12 folded calls, a
+   rule that accepts everything fails 25 checks.
+2. *The launch plan.* `ggml_depth_mix_plan_make` (pure; the dispatch binds its strides, counts,
+   local size and bounds from it) on every call: each argument's reach equals its tensor.
+3. *The kernel's own text.* `depth_mix.cl` is compiled as C++ into the test (256 lanes as
+   threads, `barrier()` a real barrier, the local memory shared) and run at the plan's
+   arguments with every source at its own non-zero offset of one buffer, as on the backend,
+   against the CPU op: nmse 2e-15 .. 2e-14 on the 13 calls of ub 512 and 4 of ub 2048. The red
+   build of the same text (`-DDEPTH_MIX_RED_NW`, the offset dropped again) must not match and
+   does not (nmse > 100 on all five folded calls).
+4. *The fault's read*, as above.
+
+`test-backend-ops` (0207) now has the exported shapes only, 45 cases: a ubatch size (512,
+1024, 2048) has the 5-row store's k 1..4 at nq 1, nq 1 with the folded norm, and nq 3; the
+2-row bank store's k 1 at nq 4; and two `cols` cases that add the columns' readers as the
+model has them (a column view, an RMS norm, summed) on the bank's four columns and on a
+full-attention layer's three. The case string is
+`DEPTH_MIX(n_slot=..,k=..,nt=..,nq=..,with_norm=..,cols=..)`.
+
+**The fold is back, with its own switch.** `GGML_OPENCL_DEPTH_MIX=1` folds the output norm
+where the chain norms one mixed column with one weight and no controller sits between (an SWA
+layer's attention in the prelude and the first pass, the ffn mix without messages, the output
+mix). `GGML_OPENCL_DEPTH_MIX=nofold` takes the arm and leaves every norm a node: the card
+bisect of the fold against the mix.
+
+**Bounds.** The arm's five buffers are checked before every launch, always (the plan's reach
+plus the tensor's offset against `CL_MEM_SIZE`); a violation aborts with the buffer's name.
+`GGML_OPENCL_BOUNDS=1` adds the other arms' checks to the same run. Note what this check does
+not see and never could have: the fault was a *different* node's launch (the copy of a bad
+view), which is why the view is now refused where it is built.
+
+**Offline gate** (`measured-here`, ocloc 26.27.1, bmg-g21, the backend's options plus
+`-cl-intel-256-GRF-per-thread`): base, `DEPTH_MIX_RED` and `DEPTH_MIX_RED_NW` compile, each
+`grf 256 simd 32 slm 1024 scratch 0 stack_calls -`, no ISA call, no retry dump: `ocloc 3/3
+variants`.
+
+**Prediction, revised before any card run of this revision (`inference`).** The earlier
+120-160 ms a pass priced the bytes at the reference's rate and nothing else. The kernel also
+passes 15 barriers a work-group at k 4, nq 1 (two reduction rounds of seven, one before), 23
+with the fold, and a 256-lane group at SIMD32 is 8 hardware threads. Assumed, not measured:
+~80 groups in flight at 256 GRF (640 threads), so a 512-token call is ~6.4 waves, and a group
+at 25-45 us (the loads, ~200 flops a lane, the barriers at 1-2 us each):
+
+| ubatch | us a call (k 4, nq 1) | ms a pass (~960 / 480 / 240 calls) | against |
+|---|---|---|---|
+| 512 | 150-300 | 145-290 | the chain 765 (699 with 0187), the reference 399 |
+| 1024 | 300-600 | 145-290 | |
+| 2048 | 600-1200 | 145-290 | |
+
+pp4096 at ub 512, from the measured rows: 0187 on, 768.8 t/s is 5.33 s a pass, less 409-554 ms
+= **833-858 t/s**; 0187 off, 719.7 t/s is 5.69 s, less 475-620 ms = 785-808 t/s. Not priced
+and on top (`inference`): the states' `rms_norm`, the cur copy, the column copies and, with the
+fold, one `rms_norm` and one `mul` a folded call. What would falsify it: `test-backend-ops
+perf` above 300 us a call at `n_slot=5,k=4,nt=512,nq=1`; above ~415 us a call the arm is
+behind the reference and the barriers are the first suspect (the two-pass form without the
+register array, or the reduction in one round, is then the next step - and the place where an
+inline-vISA reduction would be judged, from the ISA dump and that measured gap, not before).
+
+**Card commands for this revision, in order** (the B60; `<dev>` the card's backend name as
+test-backend-ops lists it; every step stops the sequence if it fails):
+
+```
+# 0. the arm's op cases are found at all: must list 45 cases, none "not supported"
+GGML_OPENCL_DEPTH_MIX=1 test-backend-ops support -b <dev> -o DEPTH_MIX
+# 1. ONE model-shaped case, bounds on: the loop's messages with their readers
+GGML_OPENCL_DEPTH_MIX=1 GGML_OPENCL_BOUNDS=1 test-backend-ops test -b <dev> \
+  -o "DEPTH_MIX(n_slot=2,k=1,nt=512,nq=4,with_norm=0,cols=1)"
+#    then one folded case
+GGML_OPENCL_DEPTH_MIX=1 GGML_OPENCL_BOUNDS=1 test-backend-ops test -b <dev> \
+  -o "DEPTH_MIX(n_slot=5,k=4,nt=512,nq=1,with_norm=1,cols=0)"
+# 2. the suite: 45 cases, 0 FAIL
+GGML_OPENCL_DEPTH_MIX=1 GGML_OPENCL_BOUNDS=1 test-backend-ops test -b <dev> -o DEPTH_MIX
+# 3. the reds: every case must FAIL; then only the 12 with_norm=1 cases must FAIL
+GGML_OPENCL_DEPTH_MIX=1 GGML_OPENCL_BOUNDS=1 GGML_OPENCL_DEPTH_MIX_OPTS=-DDEPTH_MIX_RED \
+  test-backend-ops test -b <dev> -o DEPTH_MIX
+GGML_OPENCL_DEPTH_MIX=1 GGML_OPENCL_BOUNDS=1 GGML_OPENCL_DEPTH_MIX_OPTS=-DDEPTH_MIX_RED_NW \
+  test-backend-ops test -b <dev> -o DEPTH_MIX
+# 4. the model, bounds on, one short pass first (-p 512 -r 1), then pp4096: one TAKEN line,
+#    a stats line a graph with calls == nodes > 0, no "DOWNGRADE ... op=DEPTH_MIX", and the
+#    kernel log clean (no fault, no CAT error) before anything else is run
+GGML_OPENCL_DEPTH_MIX=1 GGML_OPENCL_BOUNDS=1 GGML_OPENCL_DEPTH_MIX_STATS=1 \
+GGML_OPENCL_CPY_TRANSPOSE=1 GGML_OPENCL_KQ_MM_ID_I8=1 GGML_OPENCL_KQ_MM_ID_I8_WIDE=1 \
+  llama-bench -m <Inkling IQ4_NL> -fa 1 -p 512 -n 0 -b 4096 -ub 512 -r 1 2>&1 | \
+  grep -E "depth_mix:|DOWNGRADE|reaches"
+#    (repeat with -p 4096)
+# 5. the answer-level bar: llama-perplexity's KL against the knob-off arm's logits on the same
+#    card and window (-b 512 so the prefill path runs), then the same with =nofold if it moves
+# 6. op perf, the prediction's check
+GGML_OPENCL_DEPTH_MIX=1 test-backend-ops perf -b <dev> -o DEPTH_MIX
+# 7. pp4096, 0187 on, the arm off / on, ub 512 / 1024 / 2048
+for ub in 512 1024 2048; do
+  for dm in 0 1; do
+    GGML_OPENCL_DEPTH_MIX=$dm GGML_OPENCL_CPY_TRANSPOSE=1 \
+    GGML_OPENCL_KQ_MM_ID_I8=1 GGML_OPENCL_KQ_MM_ID_I8_WIDE=1 \
+      llama-bench -m <Inkling IQ4_NL> -fa 1 -p 4096 -n 0 -b 4096 -ub $ub -r 3
+  done
+done
+```
+
+The command list further up (written for the previous revision) is superseded by this one: its
+`-p 'k=2 nt=512 nq=1'` matches no case (the params string is comma-separated, and has
+`n_slot` and `cols` now), and its model run read no bounds or stats line.
+
+**The model's own graph, before and after** (`measured-here` on the recipe host:
+`test-export-graph-ops` on the CPU, c 4096, fa on, ub 512, with `GGML_OPENCL_DEPTH_MIX=1`, so
+the lines are what `src/models` emits, not a reconstruction). The handed-over tree's export has
+the faulting node as a line: a `CONT` to `[2304, 512]` whose source is `[2304, 512]` with nb
+`4, 4718592, 2415919104` - a row step of one slab, a 2.4 GB span over an 18.9 MB tensor. This
+revision's export has no source with that row step at any of ub 512, 1024, 2048, and no copy of
+a mix column at all. It has 12 distinct `DEPTH_MIX` lines a ubatch size, the shapes the op
+cases and the unit test use: the 5-row store's k 1..4 at nq 1 (three sources, and four with
+the norm weight) and nq 3, and the bank store's k 1 at nq 4 (`[2304, 1, T]` at slab step
+18432, cur `[2304, T]`, queries `[2304, 4]`). `test-backend-ops --test-file <that export> -o
+DEPTH_MIX` replays exactly those 12 lines (12/12 on the CPU backend here), which is step 2b of
+the card list: the card's op cases from the graph's own lines.
+
+**State of this revision** (`measured-here`, the recipe host): the series applies from the pin
+in byte order, 150 patches, applied tree `92f3a0347c66d7001b160ae950493fd47a6037a8`; the
+recipe (package build and the `unit` set) is green, 51 of 51, `depth-mix` among them;
+test-backend-ops lists 45 `DEPTH_MIX` cases and passes them CPU against CPU (the graphs
+build and the readers run; it says nothing about the card).
+
+```
+# 2b. after step 2: the graph's own DEPTH_MIX lines replayed (12 a file, 0 FAIL)
+for ub in 512 1024 2048; do
+  GGML_OPENCL_DEPTH_MIX=1 GGML_OPENCL_BOUNDS=1 test-backend-ops test -b <dev> \
+    --test-file <knob-on export, ub $ub> -o DEPTH_MIX
+done
+```
+
+**Review of the revision above, and a third defect it found (2026-11-24; `code`, and
+`measured-here` on the recipe host; still no card run).** An independent code read confirmed
+the fault's cause and the offset, and found what neither the op cases nor the replay could
+see, because both compared the op with its own CPU twin:
+
+**The op mixed RAW states; the chain and the reference mix NORMALIZED ones.** In the chain,
+`states = ggml_rms_norm(states)` overwrites the variable, so both products read the normalized
+states: the scores and the weighted sum. The reference's kernel says the same in one line,
+`pw = p / sum(p) * inv`. `depth_mix.cl` and the CPU op used each state's `1/rms` for the score
+and then accumulated `p[s] * v_s` on the raw rows. A norm after the mix hides a global scale,
+not this: it is a per-state reweighting. It was in every revision the card ran, and the
+card's 16 green op cases were green against the same arithmetic.
+
+- Red first (`measured-here`): the unit test now builds **the model's chain** node for node
+  (cpy, rms_norm, repeat, mul_mat, soft_max_ext, cont(transpose), mul_mat, and the column's
+  rms_norm and mul where the call folds) on the exported shapes, with the store's rows at
+  different scales (0.25 .. 4, cur at 3), and compares the op with it. Against the previous
+  revision's library and kernel text: 16 of 16 replayed calls fail on both, nmse 0.0091 to
+  0.64 (0.249 at k 1, nq 1; 0.0096 with the norm folded - the norm hides most of it at k 1, not
+  all).
+- The fix: the weights on the raw rows are `p / sum(p) * inv_s`, in the kernel (both branches)
+  and in the CPU op. Green: the CPU op against the chain over all tokens nmse 2e-14 .. 1e-13,
+  the kernel's text against the chain 7e-15 .. 2e-13, on the 13 calls of ub 512 and 4 of ub
+  2048. The red build `-DDEPTH_MIX_RED_RAW` (the weights without `inv_s`) is kept in the test
+  and must miss the chain: 0.0091 .. 0.68.
+- The op cases (0207) now set the store's rows and cur at those different scales too, so the
+  same red is visible on the card.
+
+**The knob-on model against the knob-off model on the CPU** (`measured-here`, the recipe host,
+no GPU: llama-perplexity, Inkling 2 Mini IQ4_NL, c 256, b 256, 3 chunks, 381 scored tokens,
+the knob-off logits as the base; the CPU backend serves the op with its reference):
+
+| arm | mean KL, nats | max KL | same top p | PPL (base 2.5907) |
+|---|---|---|---|---|
+| knob off again | 0.000000 | 0.000024 | 100.000 % | 2.5974* |
+| `GGML_OPENCL_DEPTH_MIX=1` | 0.001537 ± 0.000238 | 0.0596 | 98.950 ± 0.523 % | 2.5915 |
+| `=nofold` | 0.001549 ± 0.000219 | 0.0364 | 99.213 ± 0.453 % | 2.5877 |
+
+(* the tool's final estimate line of that run; its KL columns are the comparison.) The mean KL
+is a twentieth of the 0.03-nat bar. The top-p agreement of the folded arm is 1.05 points down
+on 381 tokens (4 tokens), which is AT the 1-point bar and inside its own ±0.52: this run does
+not decide that cell, a longer one on the card does (card step 5, both arms). The op agrees
+with the chain to 1e-7 relative a call in the unit test; that a difference of that size
+reaches 1.5e-3 nats at the logits through ~110 mix calls and the expert routing is
+`inference`, not measured. This check was not run on the raw-state revision, so its
+discrimination is not measured either; the chain comparison above is what failed that revision.
+
+**The reds, and which cases each must fail** (45 op cases; the unit test has the last two
+compiled in):
+
+| build option (`GGML_OPENCL_DEPTH_MIX_OPTS`) | what it breaks | must FAIL |
+|---|---|---|
+| `-DDEPTH_MIX_RED` | the first state's weight doubled: the mix's direction, not its scale | all 45 |
+| `-DDEPTH_MIX_RED_RAW` | the weights without `inv_s` (the third defect) | all 45 |
+| `-DDEPTH_MIX_RED_NW` | the norm weight's offset dropped (the second defect) | the 12 `with_norm=1` cases only |
+
+The previous `-DDEPTH_MIX_RED` (the softmax denominator dropped) is gone: it was a per-column
+scale, and on the 12 folded cases the norm cancelled it, so it could not fail them. Offline
+gate for the four builds: `ocloc 4/4 variants`, each `grf 256 simd 32 slm 1024 scratch 0`.
+
+**The knob is the model's, on every backend** (`code`). `GGML_OPENCL_DEPTH_MIX` is read by
+`src/models/inkling2.cpp`, not by the OpenCL backend alone: set, the graph carries
+`GGML_OP_DEPTH_MIX` whatever the backend. The CPU backend serves it with the reference (the
+table above is that), the OpenCL backend with the kernel, and any other GPU backend would send
+the node to the CPU. It is not gated to OpenCL because the CPU arm is the device-free
+model-level check.
+
+**Card step 3 above gains one line** (after the two reds there):
+
+```
+GGML_OPENCL_DEPTH_MIX=1 GGML_OPENCL_BOUNDS=1 GGML_OPENCL_DEPTH_MIX_OPTS=-DDEPTH_MIX_RED_RAW \
+  test-backend-ops test -b <dev> -o DEPTH_MIX      # all 45 must FAIL
+```
+
+**State of this revision** (`measured-here`, the recipe host): supersedes the state paragraph
+above. The series applies from the pin in byte order, 150 patches, applied tree
+`e564f5b5366b9f871bf74a0b5dfe7295c3476cbf`; the recipe result is in the commit that adds this
+paragraph. The knob-on exports are unchanged by this revision (the graph is the same; the
+op's arithmetic changed).
+
+**Where the CPU model difference comes from: the first node that differs** (`measured-here`,
+the recipe host, CPU, one 64-token prompt in one ubatch, every node's output dumped through
+llama's eval callback, knob off twice and knob on; tools in `contrib/llama.cpp/replay/`:
+`mix_node_dump.cpp`, `mix_node_cmp.py`). Knob off against knob off: 1,301 named nodes, none
+above nmse 1e-10 (the CPU is deterministic). Knob on against knob off:
+
+- the first arm mix (layer 0's ffn mix, k 1, nq 1, folded) has inputs bit-identical to the
+  chain run's (block row nmse 0, cur nmse 0);
+- its output, read as the activation of the first expert product, differs from the chain's by
+  nmse 8.6e-15 - a relative rms of 9.3e-8, under one float ulp (the router's logits from the same
+  activation: 2.5e-14);
+- **the first node above 1e-10 is `ffn_moe_gate_up-0`**, `MUL_MAT_ID`, `[2304, 8, 64]`, built by
+  `build_moe_ffn` (`src/llama-graph.cpp`, the `ggml_mul_mat_id` on the gate/up experts): nmse
+  2.5e-9 from an input at 8.6e-15, a factor of 2.9e5 at one node. `code`: the CPU kernel
+  (`ggml_compute_forward_mul_mat_id`, `ggml-cpu.c`) quantizes the activation to the weight
+  type's `vec_dot_type`, Q8_0 for IQ4_NL, so a sub-ulp change flips int8 steps;
+- from there the difference grows with depth: 5.5e-8 at `ffn_moe_out-0`, 5.7e-3 at `l_out-23`;
+- an unfolded arm mix checked in place (float64 chain arithmetic on the node's own dumped
+  inputs): 6e-15.
+
+So no node under the knob reads a wrong store row, a wrong stride or a wrong precision in this
+run; the op's output differs from the chain's at rounding level and the next quantized product
+amplifies it. That the amplification, and not something else, accounts for the 0.0015 nats is
+still `inference` until the noise control has run: knob off, every chain mix result the arm
+would replace moved one ulp up or down at random (`mix_noise_control.diff`, a test-only diff
+that is NOT in the series), three seeds, against the unperturbed chain on the same tokens,
+beside knob on (fold and nofold), on 381 and on 2,032 scored tokens. **Owed; not run yet.**
+
+The unit test also runs T = 256 now (the CPU check's batch; not an exported size): op and
+kernel text against the chain 2e-14 .. 8e-14 on six calls, the raw-state red 0.016 .. 0.64;
+the chain thresholds are 1e-11. Applied tree `c83de73e1fb7d15c44436481ec667d8280b5091c`
+(a comment in the dispatch); the recipe was last run on the previous tip.
+
+**The noise control: the knob's CPU difference is one-ulp amplification** (`measured-here`, the
+recipe host, CPU, llama-perplexity, Inkling 2 Mini IQ4_NL, c 256, b 256, the knob-off logits as
+the base; 16 chunks = 2,032 scored tokens, whose first 3 chunks are the 381-token set of the
+table above). The control is the knob OFF with every chain mix result the arm would replace
+moved one ulp up or down at random (`contrib/llama.cpp/replay/mix_noise_control.diff`, test
+only, not in the series; relative change 6e-8 .. 1.2e-7, the size measured at the first mix):
+
+| arm | tokens | mean KL, nats | max KL | same top p |
+|---|---|---|---|---|
+| knob on (fold) | 381 | 0.00154 ± 0.00024 | | 98.950 ± 0.523 % |
+| noise, seed 1 | 381 | 0.00253 ± 0.00096 | | 99.213 ± 0.453 % |
+| knob on (fold) | 2,032 | 0.00234 ± 0.00062 | 1.229 | 98.376 ± 0.280 % |
+| noise, seed 1 | 2,032 | 0.00213 ± 0.00027 | 0.357 | 98.081 ± 0.304 % |
+
+A one-ulp perturbation of the unchanged chain moves the logits as far as the arm does: the same
+mean KL within the spread, and a top-p agreement 0.3 points LOWER than the arm's on 2,032
+tokens. The arm's CPU difference is therefore the amplification named above (the quantized
+expert product and what follows), not a defect in the graph under the knob. It also says what
+this CPU check can and cannot gate: any rounding change at these sites costs ~0.002 nats and
+~1.6-1.9 points of top p against a bit-fixed base here, so the 1-point cell of the answer-level
+bar has to be read against a baseline arm's own spread on the card, as the bar says
+(comparative), not against a deterministic CPU base. Owed, after the card window: the nofold
+arm and noise seeds 2 and 3 on the same tokens.
+
+**The bars for the card window, stated before it** (the operator's rule, 2026-11-25).
+
+*Primary: the op level.* Every op case on the card against the model's chain, with a bound:
+
+- what is compared: `test-backend-ops` runs the op on the card and on the CPU and compares the
+  outputs (the 45 cases at the export's shapes, and the 12 lines a ubatch size of the knob-on
+  export through `--test-file`). The CPU op is tied to the CHAIN by the unit test, on the same
+  shapes: all 39 exported calls (13 a ubatch size at 512, 1024, 2048) and six at T = 256, the CPU
+  op against the chain built node for node over all tokens, nmse 2e-14 .. 1.1e-13
+  (`measured-here`, the recipe host), gated at 1e-11;
+- **the bound: nmse <= 1e-10 a case**, card against CPU op - now the cases' own tolerance
+  (`max_nmse_err`, in place of the tool's 1e-7), so a case above it prints FAIL with its ERR.
+  With the CPU op within 1.1e-13 of the chain, a passing case is within ~1.1e-10 of the chain;
+- why 1e-10 (`inference`): the kernel is the CPU op's arithmetic in fp32 with the device's
+  `exp` and `rsqrt` under fast-relaxed-math. Its own text on host threads reaches 7e-15 .. 2e-13
+  against the chain; a device `rsqrt` or `exp` off by a few ulp moves a score by ~1e-6 relative
+  and the output by ~1e-12. 1e-10 leaves a factor of 100 over that and is still a relative rms
+  of 1e-5. Every defect this arm has had sat far above: the raw-state mix 9e-3 .. 0.64 against
+  the chain, the dropped weight offset ERR ~2;
+- the reds, as in the table above: `-DDEPTH_MIX_RED` and `-DDEPTH_MIX_RED_RAW` must fail all 45
+  cases, `-DDEPTH_MIX_RED_NW` the 12 `with_norm=1` cases and no other;
+- a row worse than its bound fails the arm. No KL result rescues it.
+
+*Secondary: the answer level.* Knob on against knob off on the card, read comparatively: beside
+it the chain with the one-ulp noise control on the same tokens, or the card's own run-to-run
+arm. A ~2e-3 KL is what one ulp costs here, so this bar cannot see a defect of that size - which
+is why it is secondary.
+
+**The noise control, all arms** (`measured-here`, the recipe host, CPU, llama-perplexity as
+above, the knob-off logits as the base; mean KL in nats, same top p):
+
+| arm | 381 tokens | 2,032 tokens | max KL (2,032) |
+|---|---|---|---|
+| knob on (fold) | 0.00154 ± 0.00024, 98.95 ± 0.52 % | 0.00234 ± 0.00062, 98.38 ± 0.28 % | 1.229 |
+| knob on (`=nofold`) | 0.00155 ± 0.00022, 99.21 ± 0.45 % | 0.00212 ± 0.00049, 98.13 ± 0.30 % | 0.971 |
+| chain + one-ulp noise, seed 1 | 0.00253 ± 0.00096, 99.21 ± 0.45 % | 0.00213 ± 0.00027, 98.08 ± 0.30 % | 0.357 |
+| chain + one-ulp noise, seed 2 | 0.00191 ± 0.00032, 98.69 ± 0.58 % | 0.00194 ± 0.00018, 98.33 ± 0.29 % | 0.266 |
+| chain + one-ulp noise, seed 3 | 0.00204 ± 0.00034, 98.95 ± 0.52 % | 0.00272 ± 0.00091, 98.33 ± 0.29 % | 1.840 |
+
+On 2,032 tokens the three noise seeds span 0.00194 .. 0.00272 nats and 98.08 .. 98.33 % top p;
+the arm sits inside that span with the fold (0.00234, 98.38 %) and without it (0.00212,
+98.13 %). The fold and the nofold arm do not separate. The single-token maxima are as large
+under noise (1.84) as under the arm (1.23). This closes the CPU question: the knob's
+difference from the chain is what one ulp at these sites costs.
+
+**Rebased onto development with the FA port (2026-11-25).** The series is development's
+through 0199, then 0204-0207, then 0208: 155 patches, applied in byte order from the pin;
+0204-0207 are regenerated against the tree before each (no hunk of the port's patches
+conflicted; 0208 applies on top of 0207 unchanged). The FA port's knob
+(`GGML_OPENCL_FA_PORT`) is off by default and the arm's card window runs with it off unless
+stated otherwise.
+Applied tree `4c5f2df145477470efc0f8f4e7294c2d59db4060` (`measured-here`, the recipe host).
+
+**The bound covers the replays, and every depth-mix row prints its error** (0207, test only;
+found by the delta review, `code`). The `--test-file` replays run as the tool's generic case,
+whose tolerance was the default 1e-7, and the tool printed an error only for a failing
+comparison. Two changes in `tests/test-backend-ops.cpp`, nothing else: the generic case's
+tolerance switch has `GGML_OP_DEPTH_MIX` at 1e-10, and the comparison prints
+`[DEPTH_MIX] nmse = <value> (bound <bound>)` for every depth-mix output, pass or fail. So the
+45 cases and the 36 replayed lines all sit under 1e-10 and each row carries the number it
+passed with. Applied tree `13ab33b8232fac4b4fddd2cf6ed414e8328f1868`.
+
+**Card result 3, 2026-11-25: the arm on the B60** (`measured-here`, the operator's window; tree
+`13ab33b8`, `GGML_OPENCL_KQ_MM_ID_I8=1`, `GGML_OPENCL_KQ_MM_ID_I8_WIDE=1`,
+`GGML_OPENCL_CPY_TRANSPOSE=1`, `GGML_OPENCL_FA_PORT` unset; Inkling 2 Mini IQ4_NL; f16 KV unless
+a row says otherwise). The window's script is the command list above in body form; it ran to its
+end without a stop.
+
+*Op level (the primary bar).* The 45 cases and the three replays of the knob-on export (12
+lines each) ran under the 1e-10 bound with no failing row, the two single cases under
+`GGML_OPENCL_BOUNDS=1` first. Every row printed its nmse, card against the CPU op:
+
+| rows | n | nmse, lowest .. worst | bound |
+|---|---|---|---|
+| the 45 cases | 45 of 45 OK | 1.04e-14 .. **1.83e-14** | 1e-10 |
+| the replayed export, ub 512 / 1024 / 2048 | 12 of 12 OK each | 7.15e-15 .. 1.74e-14 | 1e-10 |
+| red `-DDEPTH_MIX_RED` | 45 of 45 FAIL | 0.074 .. 0.20 | must fail all |
+| red `-DDEPTH_MIX_RED_RAW` | 45 of 45 FAIL | 0.026 .. 0.44 | must fail all |
+| red `-DDEPTH_MIX_RED_NW` | the 12 `with_norm=1` FAIL, 33 OK | 2.97 .. 3.25; the 33 at most 1.83e-14 | must fail those 12 only |
+
+The worst row is 5,000 times inside the bound, and at the level the kernel's text reached on
+host threads (2e-13 against the chain); the bound's reasoning allowed for a device `exp` or
+`rsqrt` a few ulp off and none showed.
+
+*The model takes it.* `llama-bench -v`, bounds on: pp512 1,023.1 t/s over 2 graphs; pp4096 907.3
+t/s over 16 graphs, 120 nodes and 120 calls a graph, one TAKEN line, no `DEPTH_MIX` downgrade.
+
+*Prefill, pp4096, knob off -> on:*
+
+| ubatch | chain | arm | gain |
+|---|---|---|---|
+| 512 | 771.1 t/s | 908.1 t/s | +17.8 % |
+| 1024 | 818.6 | 982.1 | +20.0 % |
+| 2048 | 770.0 | 917.4 | +19.1 % |
+
+At the serving unit's settings (ub 1024, three rounds): q8_0 KV 816.4 -> 979.2 t/s with the fold
+and 978.5 with `=nofold`; f16 KV 815.8 -> 978.6.
+
+*The profile, one pp4096 pass at ub 512 (a profiling build; read the ms, not its t/s):* all
+kernels 5,229 ms with the chain, 4,431 ms with the arm; `kernel_depth_mix_f32` **99.1 ms over
+960 launches, 103 us a launch**. The reference's own mix kernel is 399 ms a pass on this card
+(`measured-here` on the reference stack, a trace of its 4,096-token prefill at chunk 512, first
+recorded in this section's plan as 398.96 ms; the reference run's commit is not recorded here),
+the chain's four probed parts were 765 ms (699 with 0187).
+
+*The prediction's miss, on the record.* Predicted 150-300 us a call and 145-290 ms a pass;
+measured 103 us and 99 ms. The barrier cost the revision added to the first estimate was
+overpriced: the first estimate's low end (110 us, bytes at the reference's rate) was nearer.
+The pass saves 798 ms where the four probed parts priced 600-700: the rest is what the
+prediction listed as unpriced (the states' `rms_norm`, the cur copy, the column copies, the
+folded norms). pp4096 at ub 512 was predicted at 833-858 t/s and measured 908.1.
+
+*Answer level (the secondary bar), llama-perplexity against the 3-chunk CPU base made from the
+card's own file (the published GGUF, knob off), 3 chunks of 2,048:*
+
+| arm | mean KL, nats | same top p |
+|---|---|---|
+| chain (twice, identical) | 0.001932 | 98.208 % |
+| arm, fold | 0.001982 | 98.436 % |
+| arm, `=nofold` | 0.002043 | 98.240 % |
+| chain + one-ulp noise, two seeds | 0.002104, 0.001921 | 98.273 %, 98.306 % |
+
+The arm is +0.00005 nats and +0.23 points against the chain with the fold, +0.00011 and +0.03
+without it: inside the answer-level bar (0.03 nats, 1 point) by two orders of magnitude, and
+inside the span of the chain with one-ulp noise. The same arms on 6 chunks and the task
+battery (the capital, an arithmetic chain, a JSON extraction, the binary-search completion) are
+further down.
+
+The README is not part of the applied tree: these paragraphs leave `13ab33b8` as it is.
+
+**Provenance of the numbers in this section.** The card rows (card result 3) ran the published
+Inkling 2 Mini IQ4_NL file (`output.weight` and `token_embd.weight` Q8_0). The recipe host's CPU
+arms above (the first knob-on / knob-off KL, the per-node dump, the noise control) ran a
+re-quantized variant of the same model whose output tensor is Q6_K: they compare arms of one
+file with each other and are not comparable with the card's KL against its CPU base. The CPU
+base for the card's 6-chunk KL is made from the published file (2,456,010,284 bytes, 6 chunks of
+2,048 on the gate text, knob off, tree `13ab33b8`).
+
+**With the FA port, and the 6-chunk answer-level arms** (`measured-here`, B60, tree `13ab33b8`, f16
+KV - on that tree the port refused a q8_0 KV cache; with 0199q1 / 0199q2 it reads one, and the q8_0 row
+of both knobs is in the port's section and below -, int8 expert tile + wide + 0187 on; `GGML_OPENCL_FA_PORT=1` is
+development's opt-in port, another patch set). pp4096 at ub 1024 (`-b 2048`, three interleaved
+rounds):
+
+| arm | t/s, three rounds | device ms a pass (profiling build) |
+|---|---|---|
+| chain, port off | 815.86, 815.77, 815.02 | 4,923.4 |
+| the arm (fold) | 978.48, 978.43, 978.05 | 4,091.8 |
+| the FA port alone | 973.64, 971.71, 972.10 | 4,110.2 |
+| the arm and the port | **1,215.69, 1,215.12, 1,214.52** | 3,275.2 |
+
+Every arm's log carried its own TAKEN lines and none of the other's. The two savings add: 831.6
+ms for the arm and 813.2 ms for the port are 1,644.8 ms, both together save 1,648.2 - an overlap of
+-3.4 ms, on disjoint launches. The reference stack's row on this card is 1,220 t/s
+(`measured-here` on the reference stack; this is the row's first record in the repository, and
+the reference run's commit is not recorded here). At the unit's
+q8_0 KV the arm alone is 979.2 t/s (above); the arm with the port at q8_0 KV is the last table
+of this section.
+
+llama-perplexity against the CPU base of the published file, 6 chunks of 2,048 (`-b 512`; about
+6,100 scored tokens), every arm's path shown by its TAKEN line in the same log:
+
+| arm | mean KL, nats | same top p |
+|---|---|---|
+| chain (twice, identical) | 0.002256 | 98.27 % |
+| the arm, fold | 0.002261 | 98.34 % |
+| the arm, `=nofold` | 0.002266 | 98.26 % |
+| the FA port alone | 0.002237 | 98.49 % |
+| the arm and the port | 0.002172 | 98.49 % |
+| chain + one-ulp noise, two seeds | 0.002346, 0.002270 | 98.16 %, 98.37 % |
+
+The arm is +0.000005 nats and +0.07 points against the chain with the fold, +0.000010 and -0.01
+without it: inside the answer-level bar, and inside the two noise seeds. The answer-level bar
+is met on more than 5,000 tokens.
+
+**The task battery** (`measured-here`, B60, tree `13ab33b8`, the unit's q8_0 KV, all layers on
+the card, temperature 0, `-b 2048 -ub 512`, int8 expert tile + wide + 0187 on; each answer saved
+in full and judged by a script against its known answer; identical text across arms is not
+required at a batched prefill):
+
+| task | prompt tokens | chain | the arm (fold) | text against the chain |
+|---|---|---|---|---|
+| the capital of France, one word | 27 | right | right | identical |
+| an arithmetic chain of six steps (88) | 73 | right | right | differs from char 171 of 548 / 512 |
+| a JSON object of four fields from a 100-record order log | 4,394 | right | right | identical |
+| a binary search completed after 139 code samples, run on 300 random cases | 4,095 | right | right | differs from char 161 of 829 / 752 |
+
+8 of 8 right. The script is the battery in `contrib/llama.cpp/replay/mix_task_battery.sh` (a
+measurement body: it needs `llama-completion`, the model, and three helpers; rehearsed on the CPU
+with a short prompt set first, 8 of 8 there too).
+
+**The arm with the FA port at the unit's q8_0 KV** (`measured-here`, B60, a combined tree that
+adds another patch set's q8_0 support for the port, applied tree `a52a4c2a`; pp4096, medians):
+chain 816.55 t/s, the arm 980.46, the port 945.74, both **1,171.43** (the additive prediction was
+1,171). llama-perplexity against the CPU base on that tree: chain 0.002464 ± 0.000073 nats, the
+arm 0.002470 ± 0.000085.
+
+No measurement in this section is owed any more.
+
+**Open list** (from the final review; none of it changes a result above, and no patch file is
+touched for it now, because that would move the card-proven tree `13ab33b8`):
+
+- the launch (`ggml_cl_depth_mix`) does not call `ggml_depth_mix_refuse` again - it relies on
+  `supports_op` having decided - and the dst-layout check (`F32`, contiguous) sits in
+  `supports_op` beside the pure rule, not inside it;
+- with the knob off the dispatch still counts `GGML_OP_DEPTH_MIX` nodes once a graph (a loop
+  over the graph's nodes; no kernel, no launch);
+- two comments in 0205 are wrong: "0178's bounds helper" at the forward declarations (the helper
+  is 0198's), and "the card run of 0.5.1", which names a version where it means this arm's
+  first card result;
+- the two reference readings in this section (399 ms a pass for its mix kernel, 1,220 t/s for
+  its pp4096 row) are `measured-here` on the reference stack, but no document in the repository
+  names the tree and commit of those runs: they need that line, from the runs' own record;
+- `GGML_OPENCL_DEPTH_MIX_OPTS` (the reds' route: extra compiler options for `depth_mix.cl`) is a
+  test hook that lives in the production dispatch.
+
+## 0209-opencl-q8-q4-view-writes.patch
+
+**Status: card-proven at the op level on the B60** (`measured-here`, the trimmed gate below, 2026-11-25, B60 at its
+165 W cap): the op test red `FAIL (34 of 64 cases failed)`, exactly the reading's set, rc 1; green `PASS (64 cases)`,
+rc 0; the device line names the B60 in both. The green op suite: 14,035 of 14,192 passed, the 157 failing cases equal
+to the last recorded B60 suite's 157 (an older tree; 0 new, 0 gone). The probe's arm B did not separate the trees and
+proves nothing about the defect (a measured result, explained by the code: B compares only the last token against a
+fresh context in other ubatch splits, the edit is a cut late in the window on synthetic tokens, so a dropped write
+hardly moves it, and with `--swa-full` the lane never overwrites the cells a dropped write would leave stale): B KL
+red / green, D, q8_0 0.004499 / 0.003324, 0.001826; `--swa-full` 0.002606 / 0.003324, 0.001826; q8_0:q4_0 0.013151 /
+0.001511, 0.001677; f16 0.000065 on both, 0.000040. The probe's exact arms (`--exact`, below) replace it as the
+served-level red: on the CPU (`measured-here`, q8_0 K / q4_0 V, window-sized) E0, E1 and E2 read back 0 differing
+bytes of 72-87 M and 0 differing logit rows; their card run is part of the 1.8.3 checkpoint gate.
+
+**What.** `ggml_backend_opencl_buffer_set_tensor` writes through a VIEW of a non-weights q8_0 / q4_0 tensor: 0123zzzzz2's
+plain copy (a q8_0 / q4_0 tensor that is not a weight and was never split into scales and quants) now also takes a view
+or a partial range, and writes at `extra->offset + view_offs + offset` through the same staged / blocking write
+`get_tensor` reads from. A view of a split base, or a weights view, keeps the pin's return, which now logs a
+`GGML_LOG_WARN` once a process per type naming the tensor and its base. The generic write (f16 / f32) and the bf16 write
+add `view_offs` as `get_tensor` does. Weights and the whole-tensor split are untouched.
+
+**Why** (`code`). `llama_kv_cache::state_read_data` writes K / V through `ggml_view_2d` stream views. At the pin the
+OpenCL Q8_0 and Q4_0 branches return for any view before writing (pin code, not this series'), so a checkpoint resume
+at q8_0 / q4_0 K/V restored the cells' metadata and none of their bytes: `state_read_meta` clears the lane, the head
+drops to the first freed cell and the restored window lands on cells holding other positions' K/V. Inkling 2 Mini
+(hybrid, standard SWA) takes checkpoints for every hybrid and restores them partial (`LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY`,
+which carries the SWA cells), so it had the defect at q8_0 / q8_0:q4_0 K/V on OpenCL whenever the checkpoint sat above
+`n_swa`, with the full-size SWA cache (1.8.0) and the window-sized one (`--llama-swa-window`); Dory too with the window
+flag. 1.8.1 and 1.8.2 refuse the restore at those K/V types instead; 1.8.3 restores them where arcint's configure
+finds this patch in its llama.cpp tree (`ARCINT_LLAMA_KV_VIEW_WRITES`, `src/core/swa_window.h`), and a build against a
+tree without it keeps the refusal. The missing `view_offs` in the generic and bf16
+writes put a stream s > 0's rows at stream 0's (unnamed lanes over a non-unified cache at f16 / f32 / bf16).
+
+**The trees** (`measured-here`, `git write-tree` of the pin with the series applied by `apply-series.sh`, LC_ALL=C):
+- green, the full series (159 patches): `4fcdadd84d3643eddf07a4f5e6579bb3887b25d2`;
+- red base, the series without 0209 (158 patches): `5610f3f55d95bb4cffdd65b2c3289b5d18294cdd`;
+- red, that base plus 0209's `tests/` part only (`git apply --include='tests/*'`, the op test against the unfixed
+  backend): `b2555eff7baf6542559ba230dee128fa8adf6e60`. Red and green differ in `ggml/src/ggml-opencl/ggml-opencl.cpp`
+  alone. These trees carry 0187's comment as of 1.8.3 (the first card run named instead of a window label; comment
+  only, the line count unchanged); the commit that added this patch named the trees of an older base.
+
+**The op test** (`tests/test-opencl-kv-view-write.cpp`, built under `GGML_OPENCL` without `add_test`; the recipe builds
+llama with tests off, so it is built outside the recipe: `-DLLAMA_BUILD_TESTS=ON`, target
+`test-opencl-kv-view-write`). 64 cases: per type q8_0, q4_0, f16, bf16, a view below and one above the 4 MiB staging
+bound (7 cases each: the buffer is not a weights buffer, view init, the size, view a written whole, view b, a partial
+write inside view a, the base read whole), and per q8_0 / q4_0 a split base whose view write must not be performed and
+must warn once for two writes (4 cases each). Expected red by reading: 34 of 64 (4 per plain arm x 8: view a, view b,
+the partial write and the base read; plus the two warn-once cases); green: PASS (64 cases) with exactly two
+not-performed warnings.
+- CPU format check (`measured-here`, the CPU backend, the OpenCL ICD hidden, both trees' binaries): 60 of 60 plain cases
+  pass on the reference backend (the test's expectations are right), the 4 split cases fail there as they must (the
+  CPU backend does not split, so its view write is performed and nothing warns): `FAIL (4 of 64 cases failed)` on both.
+  This checks the test, not the fix: the fix is OpenCL code.
+
+**The probe** (`tools/swa_ckpt_probe.cpp`, `--ngl`, `--type-k` / `--type-v`, `--swa-full`; built per tree with
+`-DARCINT_LLAMA_DIR` at that tree, target `arcint-swa-ckpt-probe`, CMake's default generator as the recipe uses.
+Configured with Ninja (CMake 3.31, C++20 from arcint), the llama target compiled its model sources one by one instead
+of in unity batches (`measured-here`, the build log), and the pin's `src/models/clef.cpp` does not compile alone: it
+calls `std::find` without `<algorithm>`). On a card the bar is comparative: arm B (an edited prompt resumed from the
+checkpoint) has the same top token and mean KL <= arm D (the same prompt in another ubatch split, the card's floor) +
+0.03 nats, and the run asserts RESTORE TAKEN.
+
+**The exact arms** (`tools/swa_ckpt_probe.cpp --exact`): E0, two contexts prefilling the same prefix in the same calls
+must hold byte-equal states (the premise); E1, the lane runs on past the checkpoint (the ring reuses the cells),
+restores the partial checkpoint and trims to it: the state read back must equal the checkpoint byte for byte and the
+tail's logits must be bit-equal, row for row, to an untouched context with the same calls; E2, the early edit: a full
+state saved, the lane cleared and refilled with other tokens from position 64, the state restored, checked as E1. A
+restore that writes nothing differs by construction in E2, in either cache layout, so the red tree must fail E2.
+
+**The card gate** (B60; its trimmed form ran 2026-11-25, results under Status above). In order: the op test red then green (the device line names the card; red rc 1 with
+its failing set compared to the reading's 34, green `PASS (64 cases)`, rc 0, two warnings, one per type);
+`test-backend-ops -b GPUOpenCL` on both trees (the summary line printed in both, the same total, the same failing set);
+the probe on Inkling 2 Mini IQ4_NL at n_ctx 8192, red then green, 3 rounds of four arms (q8_0 / q8_0, the same with
+`--swa-full`, q8_0 / q4_0, and the f16 control), each run asserting the OpenCL device line, every layer offloaded,
+`config: ngl 99 (card)` with the arm's types and RESTORE TAKEN before its B and D lines are read. Expected: the red
+q8_0 / q4_0 arms B FAIL with a KL far above D's, everything else (the red f16 control included) PASS within D + 0.03.
+Estimated about an hour of card time: the two op suites about 16 minutes each, 24 probe runs at about a minute each
+(the load and some 14k tokens of short prefills; an estimate from the parts, not measured), the op tests seconds.
+A trimmed form for a short window: the op tests as above; the op suite on green only, its failing set compared with
+the last recorded B60 full suite (157 failing of 14,016, from an older tree: the difference is logged, not gated);
+the probe's red arms once each, the three q8_0 / q4_0 arms three times on green, the f16 control once a tree (14
+runs). About 30 minutes by the same estimate.
+
+**The 1.8.3 checkpoint gate** (`measured-here`, 2026-11-25, B60; every criterion met, the checkpoint refusal lifted):
+- the exact arms (q8_0 K / q4_0 V) at `GGML_OPENCL_FA_DPAS2_SPLIT=1`: without 0209 E1 / E2 read back 65,107,885 / 79,139,135 differing
+  bytes and 129 / 129 differing logit rows; with 0209 0 bytes and 1 of 129 rows (the decode row, max |d| 0.0043); the
+  matched raw K/V read 0 differing bytes;
+- at the default split the restored logits differ by rounding: the restored window sits in other cells (positions
+  128..1151 in cells 0..1023), so the dpas2 key split's boundaries move (at one split only the decode row differs);
+- served at about 40k tokens at the Inkling unit's settings of the day (q8_0:q8_0 K/V): the read-back equal (92,977,268 bytes); KL against a full
+  re-read 0.0010-0.0033 nats against a bar of 0.0317 (two arms in other splits + 0.03), 33 / 33 rows, argmax 100 %,
+  the answers right, restored at the expected positions including a late edit at 38,790; the restore 23-29 ms
+  against a 45.5 s re-read, the checkpoint 88.7 MiB in host RAM;
+- without 0209 the served restore reads back 86.9 M differing bytes.
+
+## 0210-vocab-inkling2-ignore-merges.patch
+
+**What.** Inkling 2 Mini's tokenizer pre (`inkling2`, added by 0133) now sets `ignore_merges = true`, as the model's
+Hugging Face `tokenizer.json` does (`"ignore_merges": true`) and as mainline llama.cpp has since d2bceda3d ("vocab:
+enable ignore_merges for inkling2", #32799). With it, a pre-token that is itself a vocabulary entry is taken whole
+instead of being rebuilt from BPE merges.
+
+**Why.** 0133 set the pre type, BOS and `clean_spaces` only, so a word whose single token is in the vocabulary but is
+not reachable by the merges was split: ` welches` (vocabulary id 171256) became ` `, `welch`, `es` (220, 31889, 590).
+The model samples the single token, so a served conversation's re-tokenized history no longer matched the lane's
+cached tokens and the lane re-read the whole prompt; prompts with such words were also tokenized differently from
+training. The operator's measurement on the served unit (1.8.1): two turns with ` welches`, two misses; controls
+(` welcher`, ` sounds`, ` args`), six hits; 337 vocabulary entries affected (239 with a leading space), about one
+occurrence in 18k-24k tokens of English or C++ text, none in 24k of German notes.
+
+**Red / green** (`measured-here`, CPU, `llama-tokenize --ids` on the Inkling 2 Mini GGUF, the applied series a52a4c2a
+without and with this patch): ` welches` [220, 31889, 590] -> [171256]; ` voices` [220, 53430, 590] -> [193067];
+` kwargs` [220, 86226, 70, 82] -> [194390]; ` welcher` [163934] both (control); each green id is the GGUF vocabulary's
+single entry for the word (`Ġwelches` 171256, `Ġvoices` 193067, `Ġkwargs` 194390).
+
+**Other pre types.** `inkling2` is the only pre type this series adds. The pin already sets `ignore_merges` for every
+pre type of the models served here that mainline sets it for (tekken for the writer included).
+
+**What it means for recorded Inkling numbers.** Every Inkling KL and perplexity row in this file and the CHANGELOG was
+computed on text tokenized by the old rule, on both sides of each comparison: they stay valid as comparisons between
+arms. The rate of affected words is small (above); the served prefill and decode rows do not depend on it.
+
+## 0211-opencl-depth-mix-taken-line-level.patch
+
+**What.** The depth mix's TAKEN line (`depth_mix: TAKEN opencl f32 token-a-group`, 0205) is printed with
+`GGML_LOG_WARN` inside a `std::call_once`, as the FA port's TAKEN lines are (0198, 0199q1). The text is unchanged.
+
+**Why.** 0205 printed it with `GGML_LOG_INFO`. arcint's log routing (`route_llama_log`, `src/exec/backend_llama.cpp`)
+shows ERROR and WARN and sends every other level to its verbose level (`-v`), so on a served Inkling unit with
+`GGML_OPENCL_DEPTH_MIX=1` the log showed the FA port's TAKEN line and not the depth mix's: production could not see
+that the mix was on. The once-a-process guard was a plain `static bool`, a data race when two backends launch at once;
+`std::call_once` is the port's guard.
+
+**Test** (device-free, `tests/python/test_depth_mix_taken_line.py`, `ctest -L unit` as `depth-mix-taken-line`): the
+line's macro equals the FA port's, that level is one `route_llama_log` shows outside `-v`, the call sits in a
+`std::call_once` on a static `once_flag`, and the text is the one the card commands above grep for. Red on the series
+through 0210 (`measured-here`, CPU, the applied tree): 3 of 4 cases fail (`GGML_LOG_INFO` against `GGML_LOG_WARN`;
+INFO not among the shown levels; no `call_once`).
+
+## 0212-opencl-fa-bias-gqa-fallback.patch
+
+**What.** An indexed-bias FLASH_ATTN_EXT (0143, Inkling 2 Mini's relative bias) whose decode rows took the GQA
+kernel (`flash_attn_gqa_dpas.cl`, 4-8 rows by default, Xe2) now falls back to the split kernel's bias variant when
+the GQA bias variant fails to build or its kernel cannot be created. Before, the dispatcher aborted ("an
+indexed-bias FLASH_ATTN_EXT reached the dispatcher without a kernel"; 1.8.0's review item S3). The decision is one
+pure function, `ggml_cl_fa_bias_route` in `ggml-opencl-fa-bias-route.h`; the split branch clears `use_fd_gqa`, so
+the launch takes the split kernel's split size, grid and arguments, the same launch the 1-3 row calls take.
+
+**Why the split variant is there.** `supports_op` already builds the split variant (or its quantized pair) for
+every decode-row bias call and declines the call when that fails (`reason=no-bias-kernel`), so a call that reaches
+the dispatcher has it: the fallback is a lookup. The GQA variant is built only at dispatch, which is why its
+failure was not caught earlier. A failed build is memoised (0143's map keeps the null), so it is tried once per
+(head size, KV pair, bins), not on every call. A variant that builds but cannot take the launch counts as failed:
+the builder applies the plain GQA build's rule (`ggml_cl_fa_gqa_fits`: a work-group cap of at least `GQA_SIDES` x 8
+tiles x 16 lanes, local memory within the device's) and releases a variant that fails it, which would otherwise
+die in `clEnqueueNDRangeKernel`.
+
+**Lines.** The failed build logs the compiler's error (`kernel compile error ... building fa gqa bias`; a variant
+that does not fit logs `the indexed-bias GQA decode variant cannot take the launch (work-group cap ..., needs ...;
+local memory ... of ...)` instead), then once a key `ggml_opencl: the indexed-bias GQA decode variant did not build (dk=.. dv=.. kvq=.. bins=..); its calls take
+the split kernel`, and the first fallen-back call leaves `DOWNGRADE src=opencl op=FLASH_ATTN indexed-bias
+path=split reason=gqa-variant-unbuilt` (counted in the downgrade table). A call that takes the GQA variant prints
+`TAKEN src=opencl op=FLASH_ATTN indexed-bias form=gqa` once a process.
+
+**Debug switch (red only).** `GGML_OPENCL_FA_BIAS_GQA_FAIL=1` adds `-DFA_BIAS_GQA_FORCE_FAIL` to the GQA bias
+variant's build, and the kernel turns that define into an `#error`: the card takes the real failed-build path.
+Never set it on a serving unit: it moves the 4-8 row bias calls off the GQA kernel.
+
+**Red / green** (`code`, device-free, in arcint's unit suite): `fa-bias-route` drives the route over every case
+(the failed GQA build reads SPLIT) and the fit rule over the cap and local-memory edges; `fa-bias-route-red`, the
+same cell compiled with `FA_BIAS_ROUTE_RED` (the rules before this patch: no fallback, every built variant used),
+must fail and does (WILL_FAIL); `fa-bias-route-gate` reads the patched tree (the dispatcher asks the route, the
+fallback clears `use_fd_gqa` and leaves the DOWNGRADE line, the abort is left for the NONE route, the fit rule runs
+on the created kernel and releases a refused one, the switch reaches the GQA build only, the kernel's `#error`) and
+fails 5 of 7 cells on the series without this patch. The fit rule's card side cannot be forced on the CPU: the cap
+and local memory are the driver's answers for the compiled kernel, so the cell feeds the rule those values.
+
+**Card check** (the B60 or the B70, this tree's tools; items 1 and 2 are owed, not run on a card; item 3 ran, its
+result below):
+1. green: `GGML_OPENCL_FA_DEBUG=1 test-backend-ops test -b <the OpenCL device> -o FLASH_ATTN_EXT`: the summary line
+   present, `TAKEN src=opencl op=FLASH_ATTN indexed-bias form=gqa` once, `form=gqa` on the rows=4 / 8 bias calls,
+   no `gqa-variant-unbuilt`;
+2. forced, the same with `GGML_OPENCL_FA_BIAS_GQA_FAIL=1`: the compile error, `did not build` once for each of the
+   4 keys, one `DOWNGRADE ... reason=gqa-variant-unbuilt`, no TAKEN line, `form=intel_split` on the rows=4 / 8 bias
+   calls, the same pass / fail counts as green, no abort;
+3. Inkling 2 Mini, `llama-perplexity` KL with `-b 8 -ub 8 -lv 4`, forced against unforced, within the answer-level
+   bar (0.03 nats mean KL, 1 point argmax), after asserting that the forced arm printed the DOWNGRADE line and the
+   unforced one the TAKEN line.
+
+**Card result, item 3** (`measured-here`, 2026-11-25, B60, f16 K/V, `llama-perplexity` over 1,024 scored rows at batch
+8): the forced fallback equals the `GGML_OPENCL_FA_GQA_MIN_ROWS=9` route bit for bit (KL 0.000000, same top 100 %); against
+the unforced kernel it measures 0.001345 nats and same top 98.431 % (-1.57 pt), the same as that existing route.
+"Same top" here is one arm against the other, not against a reference; the paired run against the CPU at the 8:4
+target is not on record.
+
+## 0208b-test-backend-ops-p5-routing-replay.patch
+
+Test-only, on 0208: two routings of 0208's expert projections next to its fixed random draw (`routed=1`). Both use
+IQ4_NL, 128 experts, top-8; down is 2,304 rows at K 1,152, gate/up 2,304 rows at K 2,304 with b broadcast.
+
+- `routed=2`, balanced: token t's slot i takes expert (8t + i) mod 128, so every expert holds exactly 8n/128 pairs.
+  That is 128 tiles at both 128 and 512 tokens. The pair of cells measures the stage and store cost of real pairs at a
+  fixed tile and group count (the wide kernel runs every group of a tile).
+- `routed=3`, a served launch replayed: the per-expert pair counts of nine MUL_MAT_ID launches of Inkling 2 Mini on the
+  4,096-token served fixture (sha256 400a7dd1), three each at 512, 1,024 and 2,048 tokens. They come from one CPU run of
+  the fixture with an eval callback on every MUL_MAT_ID node. The counts are laid out as a run-length list, and token
+  t's slot i takes entry i·n + t, which keeps a token's eight experts distinct while no count exceeds n (asserted).
+
+Every case prints one `P5 ROUTE <vars> tiles32=.. touched=.. max=.. skip8=..` line from the ids it set. Two
+correctness cases sit in the eval list; the perf list has 4 balanced and 18 replay cases. Card evidence (`measured-here`,
+B60 at 165 W, the 2026-11-25 profile):
+
+- Every log tested GPUOpenCL on the B60 with its case count and its ROUTE lines.
+- Option 2's rule held: saving_low 221 − band 2 = 218 ms a 4,096-token pass at ub 1024.
+- The split, from the medians:
+  - down: a 10.50 us a tile, s 0.563 us a real 8-pair group, c = a − 4s = 8.25 us;
+  - gate/up: a 20.11 us, s 0.550 us, c = 17.91 us.
+- The replays sat at routed=1's level (−1.9 % mean), not at the served figure. The wide tile kernel's own time was
+  +11.4 / +13.8 % above another run's served figure. Same-window anchor, ub 1024 chunk: down 2,930 us,
+  gate/up 5,623 us a launch, against the u1024 replays at 3,081-3,147 / 6,079-6,242.
+
+## 0222-opencl-q8_iq4-mul_mat_id-wide-64-pair-tile.patch
+
+The wide int8 expert tile at 64 pairs, behind `GGML_OPENCL_KQ_MM_ID_I8_XT=64`. Unset (or anything but the exact
+`64`) is today's tile and route: the 64-pair program is not built, and the default program's ISA is unchanged (below).
+
+**The change.**
+- The route kernel (unchanged) is handed `tile = 64` and cuts each expert into ceil(c/64) tiles.
+- The wide program (`mul_mm_kq_i8_wide.cl`, shared by the IQ4_NL arm and the Q8_0 prompt arm) is built a second time
+  with `-DI8W_XT=64 -DI8W_SKIP=1`. Under `I8W_SKIP` a tile computes ng = ceil(te.z / 8) once, the same in every lane
+  (`sub_group_broadcast`), and only its groups below ng run:
+  - the two staging loops are bounded by `I8W_ROWS` = ng·8 rows;
+  - the DPAS + scale body is behind `I8W_GROUP_ON(g)` = g < ng.
+- Why the output does not change: a skipped group's slots lie at or past te.z, and `I8W_STORE` never stores those. Per
+  pair the K loop and its order are unchanged, so every output value is the same arithmetic as the 32-pair tile's
+  (inference: the logits should be bit-identical knob off / on; card row 3 checks it).
+- Unset, `I8W_ROWS` is `I8W_XT` and `I8W_GROUP_ON(g)` is 1.
+
+**The gate.** It is a pure host function in `kq_i8_ops.inc`:
+`kq_i8_xt64_refusal(xt_wanted, wide, kernel64_built, cache_src, ne00, ne01, n_expert, n_tok)` → `kq_i8_tile_pairs`.
+The tile is 64 only when all of these hold:
+- the knob asks for 64;
+- the launch is on the wide tile, and the 64-pair kernel is built for the format;
+- the weights are not an expert cache's `.slots` / `.bank`;
+- K is a multiple of 32 and rows a multiple of 16;
+- at most 512 experts and at least 16 tokens.
+
+Each refusal under the knob is a `DOWNGRADE src=opencl op=MUL_MAT_ID type=… path=xt32 reason=…` line (not-wide,
+not-built, expert-cache, shape), counted. The route cache's key carries the tile, so the gate/up and down of a layer
+share one 64-pair route, and the Q8_0 layers cut their own.
+
+**Proof of reach.** The 64-pair kernels carry the 32-pair kernels' names (one source, two programs), so a profile
+cannot tell them apart. Each arm prints one `TAKEN src=opencl op=MUL_MAT_ID type=<iq4_nl|q8_0> path=xt64 tile=64
+skip=1` line a process at its first 64-pair launch. Every card row asserts that line per type, together with the
+absence of `path=xt32` for the Inkling shapes. The IQ4_NL arm prints its line where the int8 route is chosen (inside
+`if (i8)`), before the kernel is picked: on a card with an 8-wide sub-group and the ids8 arm also on, it would print
+while the ids8 kernel runs. On the cards these rows name (B60, B70: 16-wide) that cannot happen (`code`).
+
+**For the day the default flips (note).** With the knob on, every launch the 64-pair tile does not take is a counted
+DOWNGRADE, by design: not-wide for the narrow-tile formats, shape under 16 tokens, expert-cache. A "0 new downgrades"
+release gate will count them, and whether formats that never asked should be DOWNGRADE lines at all is to be decided
+then. With the knob unset nothing is printed; every environment read on the path is a `static`.
+
+**This is a deviation from the reference's geometry** (trellis-serve's `DownDpasKernel`, MB 32, record), priced in
+the 2026-11-25 profile and approved by the operator on those rows (2026-11-25).
+
+**The in-tile skip is part of it.** 0222 builds the group skip (`I8W_SKIP=1`) inside the 64-pair tile. That is
+option 1's mechanism, and on its own it stays within the reference's geometry. A 64-pair tile without it would run
+eight DPAS groups for every tile, more than the 32-pair tile runs today. The routing replay's priced saving (124.4 tiles fewer and
+191.7 groups skipped a launch) needs both. Read every A/B of this knob as **option 2 including the in-tile skip**; the
+skip is not measured apart.
+
+**Tests (CPU, `test-opencl-kq-i8`).**
+- The knob's parse: only `64` asks.
+- The gate on the graph exports' shapes, all accepted at 512 / 1,024 / 2,048 / 16 tokens under the knob, and refused
+  with the right reason when the knob is off, not wide, not built, or on an expert cache:
+  - Inkling `ffn_moe_down` [1152, 2304, 128] and `ffn_moe_gate_up` [2304, 2304, 128], IQ4_NL and Q8_0;
+  - 0192's 4,608-row gate/up;
+  - Flash-Next's down [640, 2560, 512].
+- The shape refusals: K 1,150, rows 2,306, 520 experts, 15 tokens.
+- The skip's text: ng rounds up, both staging loops and the scale index use `I8W_ROWS`, the store stops at te.z, and
+  the defaults restore today's program.
+- With a clang present, the assembled program compiles as OpenCL C both ways.
+
+**Tests (`test-backend-ops`).**
+- `routed=4`, tails: expert e holds (e mod 64) + 1 pairs at 520 tokens, so every count 1..64 occurs twice. That covers
+  every partial last tile at 64 and at 32, and two full 64-pair tiles.
+- Eval: tails for down, gate/up and the Q8_0 arm, plus the served launch u1024a for down (counts up to 685: full 64-pair
+  tiles and a partial last one in one expert). Perf: tails for down and gate/up.
+
+**Reds (named mutations, each in a red tree of its own, knob on).** The bound: an unwritten row costs its share of the
+energy, so NMSE ≈ the dropped fraction against the 5e-4 line.
+- **RED-A, a tile boundary off by one.** In `kernel_moe_route_tiles` (`mul_mm_kq_f16.cl`),
+  `min(tile, cnt[e] - s0)` becomes `min(tile - 1, cnt[e] - s0)`: every full 64-pair tile carries 63, so its 64th pair
+  is never computed.
+  - Dropped: 35 of 4,096 pairs in u512b (8.5e-3), 100 of 8,192 in u1024a (1.2e-2). Must fail those cases.
+  - The tails case drops 2 of 4,160 (4.8e-4) and may pass: it is not this red's evidence.
+- **RED-B, a wrong per-tile real count.** In `mul_mm_kq_i8_wide.cl`, `sub_group_broadcast((te.z + 7) >> 3, 0)` becomes
+  `sub_group_broadcast(te.z >> 3, 0)`: the partial last group of a tile is skipped and its rows store zeros.
+  - Dropped: 448 of 4,160 pairs in tails (0.11), 328 of 4,096 in u512b (8.0e-2), 312 of 8,192 in u1024a (3.8e-2).
+    Must fail all three, and 0208's routed=1 cases.
+- **RED-C, a 64-pair route handed to the 32-pair program**, the one new way to drop pairs silently:
+  - IQ4_NL arm: `i8_kernel = w64;` dropped.
+  - Q8_0 arm: the kernel choice forced to `kernel_mul_mm_id_q8_0_i8_wide`.
+  - The 32-pair program stores slots 1-32 of a tile only, so pairs 33-64 of every 64-pair tile are never computed.
+  - Dropped in tails: 1,056 of 4,160 pairs (0.25), in both arms. Must fail the IQ4_NL tails cases (down, gate/up) and
+    the Q8_0 tails case respectively. The TAKEN line still prints (the route was cut at 64), so this red is caught by the
+    output, not by the reach line.
+- The gate's red (CPU): drop `if (!wide) return KQ_I8_XT_NOT_WIDE;` from `kq_i8_xt64_refusal`; `test-opencl-kq-i8`
+  must fail its not-wide checks (16 of them).
+- RED-A, RED-B and RED-C are card-only (OpenCL kernel text or the OpenCL dispatch).
+
+**CPU evidence (`measured-here`, the recipe host, the tree of pin + 160 patches, 2026-11-25).**
+- `test-opencl-kq-i8`: all OK (0 FAIL). No clang on that host, so its OpenCL compile checks are skipped; the offline
+  compile below covers them.
+- The gate red (the not-wide line dropped, the test built against that .inc): 16 FAIL, all of them the not-wide checks
+  (4 shapes × 4 token counts), nothing else.
+- `test-backend-ops -b CPU -o MUL_MAT_ID -p 'routed='`: 8 / 8 OK (0208's 2, 0208b's 2, 0222's 4). The ROUTE lines
+  are as computed: tails tiles32 192, 128 experts, max 64; u512b 189 / 96 / 441; u1024a 314 / 96 / 685.
+- RED-A and RED-B edit OpenCL kernel text that the CPU backend never runs. They show only on the card (card row 2).
+- The recipe on 4fca07cc: 51 / 51 tests passed, the .deb built (the series of 160 patches, the new kernel text
+  embedded).
+- After the review's follow-up (the TAKEN lines, the static read): `test-opencl-kq-i8` all OK again, and
+  test-backend-ops relinked with the TAKEN format string in it. The CPU eval is unaffected: only the OpenCL dispatch
+  changed. The recipe on that commit is recorded in the commit's own follow-up.
+
+**Offline compile (`measured-here`, ocloc 26.27, 256 GRF, `-DSG=16`, one core; the patched text).**
+
+| program | device | GRF | SLM | scratch | stack calls | `_1_` retries | DPAS a K-block body |
+|---|---|---|---|---|---|---|---|
+| default | bmg-g21, bmg-g31 | 256 | 9,216 B | 0 | none | none | 8 |
+| `I8W_XT=64 I8W_SKIP=1` | bmg-g21, bmg-g31 | 256 | 18,432 B | 0 | none | none | 16 (8 groups × 2 columns, unrolled) |
+
+- Both kernels (IQ4_NL, Q8_0) pass in both programs on both devices.
+- The default program's ISA is identical to the pre-0222 text's on bmg-g21 and on bmg-g31: IQ4_NL 4,113 instruction
+  lines (listing md5 137a6c30), Q8_0 3,681 (206bc764), the same on both devices.
+
+**The series it applies to (note).** 0222 was written on development, before 0209 / 0211 / 0212, which also touch
+`ggml-opencl.cpp`. Its context was refreshed onto the 1.8.3 series (the added and removed lines unchanged); the 1.8.3
+series applies whole (174 patches, LC_ALL=C) and passes the recipe. The card result below ran on the development
+tree (pin + 160 patches). 0208b sorts after 0208 under LC_ALL=C. The four new eval cases change the
+op suite's case total.
+
+**Card rows (written before any run; B60 at 165 W; the unit's settings unless named: 262,144 cells,
+`--llama-swa-window`, ub 1024, q8_0 K/V, FA, all layers on the card, `GGML_OPENCL_KQ_MM_ID_I8=1`, `_I8_WIDE=1`,
+`CPY_TRANSPOSE`, `DEPTH_MIX`, `FA_PORT`; off = `GGML_OPENCL_KQ_MM_ID_I8_XT` unset, on = `=64`).**
+1. **Wall-time A/B of the served pass, first.**
+   - Arms: off / on interleaved, a fresh process each arm, at least 3 rounds. Host load (loadavg, the other containers'
+     CPU) recorded beside each run.
+   - The cell: llama-batched-bench of the 0222 tree (plain build), `-c 262144 -b 1024 -ub 1024 -npp 40960,4096 -ntg 0
+     -npl 1 -fa on -ctk q8_0 -ctv q8_0 -ngl 99`.
+   - EXPECT: the routing replay's option-2 range, 221-492 ms saved a 4,096-token pass (inference, d not measured). At the 40,960-token
+     depth, from ~915 t/s (the anchor, measured with the profiling build) to ~960-1,030 t/s (+5 to +12 %). At pp4096,
+     +5 to +12 % as well. The Q8_0 layers add 4-15 ms (not counted in the range).
+   - The gain counts only if the slowest on-run beats the fastest off-run.
+   - Every on-run's log carries both TAKEN lines and no `path=xt32` line; every off-run's carries neither. Otherwise
+     the round does not count.
+2. **The op rows and the reds.**
+   - `test-backend-ops perf -b GPUOpenCL -o MUL_MAT_ID -p 'routed='`, off and on, 3 fresh-process repeats each.
+     EXPECT a launch to save Δtiles·(c − 4d) + Δgroups·d with d ∈ [DPAS only, c/4]:
+     - u1024a down 3,156 → 2,320-2,780 us;
+     - u1024a gate/up 6,145 → 4,310-5,330 us;
+     - routed=1 n512 (Δtiles 61, Δgroups 180): down 1,911 → 1,440-1,540 us, gate/up 3,789 → 2,760-2,985 us.
+   - The eval list (`-p 'routed='` plus 0192's real-shape cases) on: all OK, and `DOWNGRADE … path=xt32` absent for
+     the IQ4_NL / Q8_0 Inkling shapes. The 64-pair load line and both TAKEN lines (iq4_nl, q8_0) are printed, in every
+     eval and perf log of the on arm, and in none of the off arm.
+   - RED-A fails u512b / u1024a; RED-B fails tails / u512b / u1024a / routed=1; RED-C fails the IQ4_NL tails (down,
+     gate/up) in its IQ4_NL tree and the Q8_0 tails in its Q8_0 tree. With the knob off the red trees' default program
+     is the shared text, so RED-A fails there too (it edits the shared route); RED-B and RED-C pass there.
+3. **The KL arm at the unit's settings.** `llama-perplexity -c 2048 --chunks 6`. The arms: on against off, a second off
+   against the first off (the floor), and each against the CPU base. EXPECT: on vs off KLD 0.000000, same top p 100 %
+   (inference: per-pair arithmetic unchanged, but the two programs are separate compiles). Off vs off is 0.000000 too
+   (record: this path repeated bit-equal on the B60 in an earlier card run).
+   - Reading: 0 / 0 is identity. A non-zero on vs off with a zero floor is a finding (a compiler contraction or a bug),
+     judged by the answer-level bar (+0.03 nats, −1 point against the off arm's KL to the CPU base). Non-zero in both is
+     the card's floor.
+   - The on arm's log carries both TAKEN lines.
+4. **The answers.** The capital, the 45k needle and the task battery at the unit's settings, knob on. EXPECT: the same
+   greedy text as knob off (identical logits), the needle found, the battery's verdicts unchanged. The on server's
+   log carries both TAKEN lines.
+
+**Card result** (`measured-here`, 2026-11-25 23:50 to 2026-11-26 00:30, the B60 at 165 W): rows 1-4 as written, in one
+gated run, on the tree of 0222 with the review's follow-up (both TAKEN lines, RED-C, the KL floor arm; pin + 160
+patches, write-tree `2ff556a460149927033caade18f5fc7c502f2fbe`, the reds `0e01ed9e` / `1cf2e667` / `63bb3992`). Every
+gated check held; the kernel log stayed clean after each step.
+1. A/B, 3 rounds: 40,960 tokens 920.71 / 920.99 / 921.01 off against 1,002.07 / 1,002.17 / 1,002.24 t/s on (+8.81 %),
+   4,096 tokens 1,176.42 / 1,176.90 / 1,176.61 against 1,312.99 / 1,313.38 / 1,312.85 (+11.59 %): the slowest on-run
+   above the fastest off-run at both. Both TAKEN lines in every on-run's log, none in an off-run's, no `path=xt32`.
+2. Ops: the routed eval cases OK on and off; perf a call -15.6 to -26.2 %. u1024a down 3,156.4 -> 2,569.6 us and gate/up
+   6,123.1 -> 4,794.4 inside their expected ranges; routed=1 n512 down 1,910.9 -> 1,612.5 and gate/up 3,783.1 ->
+   3,050.6 gained less than expected (ranges 1,440-1,540 and 2,760-2,985: outside, recorded, not gated). RED-A, RED-B
+   and RED-C each fail their routed cases (red proven).
+3. KL (`-c 2048 --chunks 6`): on against off 0.000000 / 100 %, off against off 0.000000 / 100 % (identity, floor 0);
+   off and on against the CPU base both 0.002289 / 98.273 %.
+4. Answers: the battery (capital, arithmetic, JSON, binary search; its arm runs without the FA port) right with the
+   text identical on and off; the 45k needle right on both.
+On the 1.8.3 series the rows were not re-run one by one: there a served unit with every 1.8.3 knob prints both
+`xt64` TAKEN lines (0224's section), and the configuration's rows are the CHANGELOG's.
+
+## 0220-opencl-q8_0-2d-gemm.patch
+
+**Status: card-proven on the B60, opt-in.** Dense Q8_0 products of a prompt on the 2D-block GEMM family of
+`mul_mm_kq_2d.cl` (0011 / 0013 / 0099), behind `GGML_OPENCL_Q8_2D`, default off.
+
+**Card result** (`measured-here`, 2026-11-26, B60 at 165 W, the Inkling unit's settings): the reds R1 / R1' / R2 /
+R3 / R3' / R0 as stated in the card rows (67 of 67 taken cases FAIL under red 1, none of the others); the op suite
+262 of 262 on arms 0 / 1 / 2 (taken NMSE median 1.42e-5 fp16, 2.46e-5 int8) with `GGML_OPENCL_BOUNDS=1` on arm 2;
+the 3,072 x 2,304 product at 1,024 tokens 427.5 -> 269.2 (fp16) -> 190.8 us (int8); `llama-batched-bench -npp 4096`
+in 3 interleaved rounds 1,176.5 (off) -> 1,230.1 (fp16, +4.6 %) and 1,255.3 t/s (int8, +6.7 %), the slowest on-run
+above the fastest off-run for both; a profile of one 4,096-token chunk 888.5 -> 834.4 ms, the dense Q8_0 products
+88.5 ms of tile -> 36.5 ms of int8 kernel plus 6.8 ms of activation quantization; mean KL against the CPU base over
+the gate text 0.002598 nats / same top 98.159 % off, the fp16 arm identical to off, the int8 arm 0.002825 /
+97.964 % (at ub 32 0.002878 / 98.029 %; slots off and the dedup off identical to the int8 arm); the battery 8 of 8
+right on both arms (the arithmetic and binary search texts differ, the verdicts do not).
+
+**Which arm for a default** (the operator, 2026-11-26): no lossy speed trade. When a default changes, the arm that
+keeps the result's class is preferred: the fp16 arm (`GGML_OPENCL_Q8_2D=1`, KL identical to the tile's on the card)
+over the int8 arm (`=2`, which quantizes the activations: +0.00023 nats, same top -0.2 pt, inside the answer-level
+bar). The int8 arm stays opt-in.
+
+**Why.** On Xe2 every dense Q8_0 product of 16 or more columns runs 0058's local-memory tile,
+`kernel_mul_mm_q8_0_f16` (`code`, `mul_mm_kq_f16.cl`): one work-group of 64 rows x 512 tokens walks all
+of K, stops every 256 of K to dequantise 64 x 256 weights into local memory between two barriers, and
+gathers its `b` operand per lane. The 2D family reads both operands by 2D block loads and gives Q4_K and
+Q4_0 an int8 DPAS kernel; Q8_0 never got it on Xe2 (0099's Q8_0 int8 kernel is the sub-group 8 one).
+Inkling 2 Mini's dense weights are Q8_0: in a B60 device profile of one 1,024-token chunk at depth 4,096
+(the unit's settings, ubatch 1,024, q8_0 K/V) the tile took 9.9 % of the chunk's device time, 88.3 ms in
+351 launches (`measured-here`, provisional profile), i.e. ~350 ms of a 4,096-token pass. Its products
+(the graph export's MUL_MAT lines, `code`): wq and wqkv_gate 3,072 x 2,304, wo 2,304 x 3,072, wk and wv
+1,024 x 2,304, attn_rel 384 x 2,304, attn_sink_proj 24 x 2,304, and the k/v conv projections 32 x 2,304
+(global layers only); 40 SWA visits of 7 products and 8 global visits of 9 are 352 a chunk, the
+profile's 351 (`inference`).
+
+**The reference.** The reference stack runs these products as `torch.nn.functional.linear(x.to(bf16), w)`,
+oneDNN's bf16 GEMM (`code`, trellis-serve `xpu/exl3xpu/inkling2/dense.py:68`); its Inkling port also
+carries a per-row int8 activation route (`dense_w8a8.sycl`, `_int_mm`), with no speed effect at its end
+(`measured-here` there). oneDNN's own tile is not read here (its source is not checked out), so this is
+not the reference's kernel: it is this repository's 2D-block family, whose int8 Q4_K kernel reached
+84.5 TOPS on the B60 (README 0011 / 0099). If the int8 arm stops near 50-60 TOPS, reading oneDNN's tile
+for this shape is the next step. The int8 arm scales activations per (token, 256), finer than the
+port's per-row int8 route.
+
+**What it adds** (all in `mul_mm_kq_2d.cl` under `Q8_2D_KERNELS`, `ggml-opencl.cpp`, `ggml-opencl-q8-2d.h`):
+
+- `kernel_mul_mm_kq2d_q8_0_i8` (`GGML_OPENCL_Q8_2D=2`): the Q4_0 int8 kernel with the decode removed.
+  Q8_0's flat planes (set_tensor's split: 32 s8 codes a block row-major, one f16 scale a block) are the
+  int8 DPAS `b` operand as stored: one transposed block read of 8 dwords a 32-K block, 8 a super-block.
+  Activations from `kernel_quant_i8` (int8 per (token, 256), `TMM` 32 tokens a sub-group). A block's
+  integer product is at most 32 x 127 x 127 = 516,128, exact in f32; it is scaled by the block's scale in
+  f32 and by the activation scale per 256.
+- `kernel_mul_mm_kq2d_q8_0` (`=1`): the fp16 arm, activations as `kernel_cvt_f32_f16` writes them for the
+  tile (layout 0, shared with the tile's conversion cache); each weight `code x scale` rounded once to f16
+  as the tile rounds it (`deq_q8_0`), then 0013's `MUL32`. This is the exact class and the fallback if the
+  int8 activations cost KL.
+- Both take their row band from `get_local_size(0) / 16`: the host sizes the work-group to the rows
+  (`ggml_cl_q8_2d_shape`: 24 and 32 rows one work-group of 2 sub-groups; 384 two of 12; 3,072 twelve of
+  16), where the tile pads 24 rows to 64 and the K-quant kernels to 256.
+- A program of its own: the same text built with `-DQ8_2D_ONLY -DQ8_2D_KERNELS` and the K-quant program's
+  options otherwise (its `TM`/`WG`/`AT` and `GGML_OPENCL_KQ_2D_OPTS`), only at modes 1 and 2, only the
+  mode's kernel created. A failure costs Q8_0 alone (`DOWNGRADE ... what=q8_2d`, the tile keeps it).
+  `Q8_2D_ONLY` removes the K-quants' kernels from that program; the K-quants' own program is the text it
+  was (below).
+- The gate, `ggml_cl_q8_2d_gate` (pure; the dispatch fills it from the nodes): Q8_0 x F32 -> F32 with 16
+  or more columns, else not this path's; then 2-D and contiguous (the weight in ggml's Q8_0 rows, the
+  columns, a destination row of floats), not a view, in the flat planes, K % 256 == 0, at most 8,192 rows
+  (the 201,024-row head of the published file, Q8_0, stays on the tile), the 2D block limits (2 K, rows
+  and columns under 2^24), the device's base alignment a multiple of 64 bytes. A refusal of a Q8_0
+  product of 16 or more columns at modes 1 and 2 is `DOWNGRADE src=opencl op=MUL_MAT type=q8_0 k=<K>
+  cols=16+ path=tile reason=q8-2d-<k|rows|layout|view|not-soa|limit|align|not-built>`; the first product
+  each arm takes prints `TAKEN src=opencl op=MUL_MAT type=q8_0 path=2d-i8|2d-f16 k= m= n= wg=<sg>x<wgs>`.
+- The int8 activations in `GGML_OPENCL_Q8_2D_SLOTS` slots (default 4, at most 16, least recently used
+  replaced; 0: kq_i8's one entry and buffers, as Q4_0's int8 arm). Keyed as kq_i8 (tensor, buffer,
+  offset, size, graph), forgotten with a temporary like the other entries. A visit's products read 3-4
+  inputs (q / rel / sink / gate on inputs[0], k on inputs[1], v on inputs[2], wo on the attention
+  output), interleaved, so one entry re-quantises: the tile's one-entry f16 conversion was measured at
+  3.67 conversions a layer-chunk (`measured-here`, an earlier profile). Each slot holds K x tokens bytes
+  of codes plus scales and sums: ~14 MiB for 4 slots at ub 1,024 and K 3,072.
+- `GGML_OPENCL_Q8_2D_STATS=1`: one line a graph, `q8_2d: graph calls= quants= hits= slots=`.
+- `GGML_OPENCL_BOUNDS=1`: every launch's furthest byte of the q and d planes, the activations and the
+  destination against its buffer, aborting on a violation.
+- The reds, compiled in through `GGML_OPENCL_KQ_2D_OPTS`: `-DQ8_2D_RED=1` drops the codes of the 8th block
+  of every super-block (the read still issues; one K term in eight), `-DQ8_2D_RED=2` gives every lane the
+  scales of its sub-group's first row, `-DQ8_2D_RED=3` (the int8 kernel only) gives every token of a
+  32-token tile the activation scale of the tile's first token. The build line `ggml_opencl: the Q8_0 2D
+  GEMM built: ...` names `GGML_OPENCL_KQ_2D_OPTS` when it is set, so a run's log shows its artefact carries
+  the mutant. Reds 1 and 2 apply to both arms; red 3 leaves the fp16 arm as it is (a control).
+- `GGML_OPENCL_Q8_2D_VISA=1` (default off): the fp16 arm's decode as inline vISA, with the C form as the
+  fallback. The ISA dump showed IGC's planar SIMD16 form of the C (a byte extract, a byte-to-word move, a
+  word-to-float move, a multiply and a float-to-half move for every 16 codes of a lane); the vISA form is
+  0099's `hscale40` pattern: the byte pairs as halves 1024 + (code + 128) by one xor, minus 1152 (exact),
+  times the block's scale (one rounding of the exact product, the C form's value, signed zeros included).
+  Three SIMD32 instructions a b-operand dword. Off until a card row shows the gap: offline only, the
+  kernel's ALU instructions are 3,003 (C) and 2,002 (vISA).
+- test-backend-ops: the served shapes (the seven above, and the 6,552-row attention bundle) at 512, 1,024
+  and 2,048 tokens as op and perf cases; tails at 17, 1,023 and 1,025 tokens (the int8 arm pads tokens to
+  32, the fp16 one to 64) on 3,072 and 24 rows, 255 and 257 rows, K 256, and K 64 (refused: the tile).
+  And `test_mul_mat_spread` (`spread=1` in the case name), the reds' fill: the suite's uniform [-1, 1]
+  fill makes every block scale and every activation scale nearly the same number, so a kernel reading the
+  wrong one passes (an activation scale of the wrong token or 256-block stays near 5e-5 NMSE, a review's
+  numpy model and the unit model below). Its weight row r, 32-block b is scaled by 2^((r + b) % 8 - 4),
+  its activation token t, 256-block s by 2^((t + s) % 8 - 4); 3,072 x 2,304 at 1,024 tokens, 24 rows at
+  1,025, 257 rows at 512, 1,024 x 256 at 512, and the first two again with `big=1` (every token t % 61 == 7
+  times 2^15, past the f16 conversion's 16,384, so the fp16 arm's column scale moves). The uniform cases
+  stay. Every Q8_0 x F32 `MUL_MAT` case prints its NMSE (`[MUL_MAT q8_0] nmse = ... (bound
+  5e-4)`, once a compared node; the output's is the largest), pass or fail, so a red's margin and a red
+  the fill cannot see are numbers in the log.
+- The gate's limit includes K x columns < 2^31: the activations are keyed and sized by an `int` of K x
+  columns (as Q4_0's int8 arm), which K 8,192 at 262,144 columns would overflow.
+
+**Unset, nothing changes** (`code`): the dispatch block and the program build sit behind
+`ggml_cl_q8_2d_mode() != 0`; the slot loop in `ggml_cl_kq_forget` runs over an empty list; the graph's
+counters are reset and never printed. The kernel text's guards are preprocessor lines only: the K-quants'
+program, compiled offline with its run-time options for `bmg-g21` before and after the patch, gives the
+same ISA for all ten of its kernels, byte for byte (`measured-here`, ocloc 26.27.39122.11). And the gate's
+unit test asserts mode 0 refuses every export line as `off`.
+
+**Device-free checks** (`measured-here`, the recipe host):
+
+- arcint `tests/test_opencl_q8_2d.cpp` (`opencl-q8-2d`, unit): the gate on the 42 Q8_0 and head MUL_MAT
+  lines of Inkling 2 Mini's graph export at ub 512 / 1,024 / 2,048 (`tests/q8_2d_export_lines.inc`,
+  verbatim; the export's model variant has a Q6_K head, the published file a Q8_0 one, so the head's row
+  cap is also checked on a synthetic 201,024-row Q8_0 product): the 18 prompt products taken at modes 1
+  and 2, nothing at mode 0, the one-column lines and the head left alone, and 19 constructed variants
+  (K 64, K 2,880, 1 and 15 columns, K x columns at 2^31 and just under, 201,024 and 8,193 rows, a view, not flattened, a 32-byte alignment,
+  a batched weight, strided columns, a strided destination, F16 columns, mode 3, and the taken edges
+  8,192 rows, K 256 at 16 columns, 6,552 rows) each with its verdict. Red first, every run: K % 32 for
+  % 256 fails 2 checks, no row cap 2, accept-every-Q8_0 93, refuse-everything 143. The launch shape on
+  every row count to 20,000 (all rows covered, no idle work-group, at most one sub-group of padding a
+  work-group) and the seven named shapes; its red (16 sub-groups always, the `WG` macro's shape) fails 4.
+- The same test models the arithmetic against the CPU backend's product (activations as Q8_0 per 32,
+  what test-backend-ops compares to) on the suite's uniform fill, 32 tokens, at K 2,304 / 3,072 / 256:
+  NMSE int8 2.4-2.7e-5, fp16 1.4-1.5e-5, against the MUL_MAT bound of 5e-4; red 1 0.12-0.13; red 2
+  1.5-2.1e-3 (3-4x the bound only: on the uniform fill every row's scales are nearly alike), and 0.977 on
+  rows of eight magnitudes; red 3 5.4-6.7e-5 at K 2,304 / 3,072 and 2.95e-4 at K 256: under the bound, so
+  the uniform cases cannot see an activation-scale error (asserted, so the model cannot drift from it). On
+  `test_mul_mat_spread`'s fill at its four shapes (64 rows at most, 32 tokens): int8 2.1-2.6e-5, fp16
+  1.3-1.4e-5, red 1 0.12-0.13, red 2 1.11-1.28, red 3 0.98-1.21. So on the card red 2 fails the uniform
+  cases by a small margin (a case it passes there is that margin) and red 2 and red 3 fail the spread cases
+  at ~1.
+- ocloc (`tools/ocloc_q8_2d.sh`, `bmg-g21` and `bmg-g31`, the backend's options): both kernels and the
+  quantizer at 256 GRF, no scratch, one dump a kernel (no `_1_` recompile), at the default build, with
+  `-DQ8_2D_VISA`, `-DQ8_2D_RED=1`, `-DQ8_2D_RED=2`, `-DQ8_2D_RED=3` (each red's ISA differs from the
+  green's). The int8
+  kernel: 32 DPAS and 16 2D block loads a super-block (8 weight, 8 activation) plus 2 before the loop, the
+  only other loads the block scales and the activation scales; 1,270 ALU instructions. The fp16 kernel: 128
+  DPAS, 40 2D block loads (8 weight, 32 activation). The check's own red: `-DTMM=128` spills, recompiles and
+  FAILs.
+- test-backend-ops on the CPU backend, the 31 new correctness cases: 31/31, the whole `-o MUL_MAT -p
+  type_a=q8_0` filter 289/289 before the spread cases, the 6 spread cases 6/6 (they construct and run; the
+  CPU against itself proves nothing more). With them the filter holds 295 cases (292 distinct parameter
+  sets), 67 of which reach the gate and are taken (the card rows' paragraph below says which, and why).
+
+**Card rows** (the plan; run 2026-11-26, the card result at the top of this section). The B60, by PCI id; the build from the applied series on the pin (development
+`f81d6175` + 0220: write-tree `a6ed9f554cfeb8ad1daa0f43ae1a690947e36f12`); `-b GPUOpenCL`, every suite
+run's summary line and per-class counts asserted, not an OK count; the B60's board power cap named with
+every number. `UENV` is the Inkling unit's prompt switches (`GGML_OPENCL_KQ_MM_ID_I8=1
+GGML_OPENCL_KQ_MM_ID_I8_WIDE=1 GGML_OPENCL_CPY_TRANSPOSE=1 GGML_OPENCL_DEPTH_MIX=1 GGML_OPENCL_FA_PORT=1`);
+`A` is the arm, `GGML_OPENCL_Q8_2D=0|1|2`. `Q8` is the suite filter `-o MUL_MAT -p 'type_a=q8_0'` (295
+cases, 292 distinct parameter sets): 67 are taken by 0220's gate, 61 uniform (4 of them flattened broadcasts)
+and the 6 `spread=1`; the other 225 pass or are not supported (33 on the B60).
+
+Which cases reach the gate is decided by `ggml_cl_mul_mat`'s order of paths, not by the gate alone (`code`;
+the first card run's red 1, `measured-here`, showed both effects, and a count by the gate's terms alone was off
+by 6). Two paths come first:
+- `ggml_cl_flat_cols`: a 2-D weight times a src1 whose batches lie back to back (the suite's `nr` other than
+  `[1,1]` on a plain case) becomes one product of n x nr0 x nr1 columns through a temporary, which the gate
+  sees as an ordinary 2-D product. Four broadcast cases of 4-16 columns a batch reach 16 or 32 columns this way
+  and are taken.
+- 0115's few-column int8 kernel (`ggml_cl_mul_mm_fewq`) takes Q8_0 at 2-16 columns before the gate, unless
+  `ggml_cl_fewq_chosen_off` declines: on the B60 (sub-group 16) when (K / 32 + 7) / 8 < 4 or the weight is under
+  6 MiB. Two 16-column cases at K 14,336 (512 and 1,001 rows, 7.8 and 15.2 MB) go there, not to 0220.
+
+The card window's case classes follow that order (at the B60's defaults, no `GGML_OPENCL_FEWQ_*` set);
+against the first red 1 run they match on all 292 parameter sets.
+
+**Order of the body: the reds first, each with its expected result and its write-up line written into the
+report before it runs**, so a window that stops early still says what it proved. The body writes the
+lines of the table below into its report as `EXPECT` lines at its start; each step then appends its
+`RESULT` line under its `EXPECT`. A red's line names what it proves and the number that proves it.
+
+| # | red (arm, options) | expected | what it proves, the number in the line | min |
+|---|---|---|---|---|
+| R1 | arm 2, `GGML_OPENCL_KQ_2D_OPTS=-DQ8_2D_RED=1`, `$Q8` | the build line names `-DQ8_2D_RED=1`; FAIL on the 67 taken cases at NMSE ~0.12-0.13, the other 225 pass or are not supported | the int8 kernel ran on every taken case and every one of its blocks counts: the count of FAILs = 67 and their NMSE | 3 |
+| R1' | arm 1, the same | the same 67 FAIL, ~0.12 | the same for the fp16 kernel | 3 |
+| R2 | arm 2, `-DQ8_2D_RED=2` | the 6 spread cases FAIL at ~1.1-1.3; the uniform taken cases FAIL at ~1.5-2.1e-3 or pass by a hair | the block-scale row addressing is seen on the spread fill: the spread NMSE; the uniform margin as a number (a uniform pass is that margin) | 3 |
+| R3 | arm 2, `-DQ8_2D_RED=3` | the 6 spread cases FAIL at ~1.0-1.2; every uniform case passes (5-7e-5, 3e-4 at K 256) | the activation-scale token addressing is seen only by the spread fill: the spread NMSE, and the uniform cases' pass on the record (their blindness) | 3 |
+| R3' | arm 1, `-DQ8_2D_RED=3` | every case run passes (262 of the 295 on the B60, 33 not supported) | red 3 is int8-only: a control that the mutant does not reach the fp16 kernel | 2 |
+| R0 | arm 0, `-DQ8_2D_RED=1` | every case run passes, no build line for the Q8_0 program | the red options reach nothing at the knob off: arm 0 is today's dispatch | 2 |
+
+Then the green rows:
+
+| # | step | command shape | expected | min |
+|---|---|---|---|---|
+| 1 | op suite, arms 0 / 1 / 1+vISA / 2, arm 2 with `GGML_OPENCL_BOUNDS=1` | `$A test-backend-ops test -b GPUOpenCL $Q8` | every case run passes on every arm (262 of 295 on the B60), the 6 spread cases green on arms 1 and 2; TAKEN `2d-f16` on arm 1, `2d-i8` on arm 2, none on arm 0; DOWNGRADE keys only `q8-2d-k` and `q8-2d-layout` (the two the first red 1 run printed) | 12 |
+| 3 | op perf, the served shapes x 512 / 1,024 / 2,048 tokens, arms 0 / 1 / 1+vISA / 2 | `$A test-backend-ops perf -b GPUOpenCL -o MUL_MAT -p 'type_a=q8_0,type_b=f32,m=(3072\|2304\|1024\|384\|24\|32\|6552),n=(512\|1024\|2048),k=(2304\|3072),bs=\[1,1\],nr=\[1,1\],per=\[0,1,2,3\],k_v=0'`, median of repeats | 3,072 x 2,304 at 1,024: ~425 us (arm 0) -> <= 240 (arm 2), <= 330 (arm 1); 24 rows <= 30 us on arm 2; 6,552 x 2,304 arm 2 >= 60 TFLOP/s (the tile 21 at 512 and 35 at 2,048 tokens): diagnostics, not the acceptance | 8 |
+| 4 | the pass at the unit's settings, arms 0 / 1 / 2, three interleaved rounds, a fresh process each; one screening run of arm 2 at `GGML_OPENCL_Q8_2D_SLOTS=0` | `env $UENV $A llama-batched-bench -m <the published IQ4_NL file> -ngl 99 -fa on -ctk q8_0 -ctv q8_0 -c 262144 -b 1024 -ub 1024 -npl 1 -ntg 0 -npp 4096` | arm 2 above arm 0 outside the run-to-run spread. +3.8-5.5 % is an upper band (140-200 ms of the tile's ~350 a pass, before the quantizer's cost against the f16 conversion's, ~30 ms a pass): +2-3 % would not indicate a defect. Arm 1 +1.5-3 %. The SLOTS=0 run prices the slots (expected within the spread at ub 1,024) | 25 |
+| 5 | the profile at depth 4,096, arms 0 and 2, `GGML_OPENCL_Q8_2D_STATS=1` | the profiling build's chunk step with `$A` added to its environment | `kernel_mul_mm_q8_0_f16` 0 launches on arm 2 (351 on arm 0), `kernel_mul_mm_kq2d_q8_0_i8` 351 launches, 35-55 ms (was 88.3); per arm the time and launches of `kernel_quant_i8` and `kernel_cvt_f32_f16` next to the GEMMs, so the net is read from the profile; the stats line `calls=351` a chunk graph with `hits > 0` and at most 4 quantizer launches a visit (`quants` <= 192) | 6 |
+| 6 | the answer-level bar | `env $UENV $A llama-perplexity -lv 4 -m <file> -f <gate text> -c 2048 --chunks 6 -fa on -ctk q8_0 -ctv q8_0 -b 1024 -ub 1024 --kl-divergence --kl-divergence-base <the published file's CPU base>`, arms 0 / 1 / 2; arm 2 again at `-ub 32`; and arm 2 with `GGML_OPENCL_Q8_2D_SLOTS=0`, and arm 2 with `GGML_OPENCL_KQ_DEDUP=0`, each against default arm 2 | TAKEN in each arm-1/2 log; arm 1 = arm 0 (the same rounding a weight: a tripwire, not a gate); arm 2 within 0.03 nats and 1 point of arm 0 (Llama 2's Q4_0 int8 cost +0.0006 nats, README 0099); the SLOTS=0 and DEDUP=0 arms within the bar of default arm 2, the stats line `hits > 0` on the default arm and `hits=0` on DEDUP=0 (the slot cache's one served check); `reason=q8-2d-rows` expected here (the published file's Q8_0 head, 201,024 rows, at every scored token) | 22 |
+| 7 | the task battery, arm 2 | `contrib/llama.cpp/replay/mix_task_battery.sh` with `$A` and `UENV` | 8 of 8 right | 8 |
+
+In rows 4-7 no DOWNGRADE key `q8-2d-view`, `-layout`, `-not-soa`, `-align` or `-not-built` (the gate's
+code-read inputs, closed by row 5's `calls=351`); `q8-2d-rows` is the one expected key. Acceptance for arm
+2: row 4 outside the spread, rows 6 and 7; the TOPS lines of row 3 are diagnostics.
+
+About 105 minutes, the reds' 16 first, then the fixture answers on the dev unit with arm 2. If arm 2 fails
+the answer-level bar, arm 1 becomes the candidate and rows 4, 6 and 7 are re-run with it (+25 min). A B70
+row only if a B70 unit gets the knob (Inkling does not run there): the offline check covers `bmg-g31`.
+
+**Integration.** 0220 is diffed against development's series. 0209, 0211 and 0212, from the other 1.8.3
+branches, touch `ggml-opencl.cpp` too; in the 1.8.3 series the whole series applies (174 patches, LC_ALL=C).
+The knob-off ISA comparison of the K-quant program on the combined series is not recorded.
+
+**Open.** The card numbers are the card result at the top of this section (B60, 2026-11-26). The fp16 arm's tile-identity (arm 1 = arm 0) is expected
+from the rounding, not proven: DPAS's internal summation order is the hardware's. The vISA decode is
+checked only on fills whose half products never round to subnormals; before it is proposed for a unit it
+needs a small-magnitude fill case and its own KL row. No op case hits a slot (one product a graph): the
+slot logic's coverage is rows 5 and 6. 0201 (the attention bundle) is not part of this patch.
+
+## 0221-loop-control-op.patch
+
+**Status: card-proven on the B60, opt-in.** The card rows below were written, each with its expected result,
+before any of them ran.
+
+**Card result** (`measured-here`, 2026-11-26, B60 at 165 W, the Inkling unit's settings of the day: q8_0:q8_0 K/V; the
+KL at the 8:4 target, q8_0:q4_0, is owed). Row 0: 13 cases
+SUPPORTED in f32 and bf16; the one case at `GGML_OPENCL_BOUNDS=1` OK (f32 NMSE 1.55e-13, bf16 5.96e-6). Row 1, the
+served 4,096-token fixture, a fresh process an arm, interleaved: off 1,120.9-1,121.6, f32 1,170.0-1,170.6 t/s
+(+4.4 %, the slowest on-run above the fastest off-run, in two runs), bf16 1,165.9-1,166.0 (not ahead of f32, so f32
+is the arm). Row 2, one 4,096-token chunk: device 888.60 -> 850.55 ms (f32) / 854.23 ms (bf16), launches 4,391 ->
+3,239; `kernel_loop_control` 96 launches at 393 us (f32) / 432 us (bf16), bf16 / f32 1.10 (memory-bound). Row 3:
+16 of 16 in f32 (NMSE <= 2.1e-13) and bf16 (<= 8.4e-6), reds 1-5 each 0 of 16 (NMSE 0.028-2.0), the replays at
+512 / 1,024 / 2,048 rows OK. Row 4, `llama-perplexity` on a 400 kB text: paired against off f32 0.000672 nats /
+same top 99.210 %, bf16 0.000771 / 99.153 %; against the CPU base off 0.004705 / 98.030 %, f32 0.004683 / 98.030 %,
+bf16 0.004707 / 98.046 %. Row 5: the capital right, the 44,000-token needle right, the acceptance task 10 of 10
+with the knob on (the off arm's single sampled run reached the 4,000-token cap in its thinking and wrote no code,
+0 of 10: one run an arm at temperature 1.0 does not rank the arms).
+
+The served rows' reach was read from the TAKEN line at arcint's `-v`: the line was GGML_LOG_INFO, which arcint's
+`route_llama_log` keeps for its verbose level, so a unit started without `-v` could not show it (the stacked series'
+first served check). It is WARN, once a process, since 0224. On the stacked series with every 1.8.3 knob on (`measured-here`, B60), a
+served unit without `-v` prints 0221's `loop_control: TAKEN` line next to 0220's and 0222's.
+
+**What it replaces.** Inkling 2 Mini's loop controller (`src/models/inkling2.cpp` `control()`, the loop model's
+message merge) is, per control and a row at a time, `g = down . concat(rms_norm(cur), rms_norm(msg))` [4608 -> 64],
+`out = (cur - tanh(forget . g)*cur) + tanh(gain . g)*msg` [64 -> 2304]. On the card it is 12 launches, each with its
+output in global memory: the d4096 chunk of the 4k profile (B60, 165 W, the unit's settings) has 96 controls a
+1,024-row ubatch (q, k, v and ffn on the 24 loop visits) at **74.2 ms**, 8.3 % of the chunk (`measured-here`, the
+profile step's trace, summed per launch class). The layer's own rms_norm after it (4.6 ms) stays a node.
+
+**The reference and the deviation (operator, 2026-11-25 20:45).** The vLLM-XPU Inkling port (6b71b90,
+`inkling_xpu/csrc/loop_control.sycl`) fuses the controller only at <= 8 rows (decode, `check_rows`); at prompt rows
+it runs its base's (trellis-serve 8f8e2fc, `sgl_model.py` `_control`) torch chain with gain and forget concatenated
+into one bf16 product (`code`). This patch fuses the prompt rows: the operator approved that addition to the reference
+(arm F, prompt rows included), f32 math by default and the bf16 products as an opt-in variant.
+
+**Since 0226 the reference's own case is fused as well.** 0221 emitted the op for more than 8 rows only, so the
+reference's range (1 to 8 rows: every decode step, a draft's verify rows, a short prompt tail) stayed on the chain.
+0226 (its section follows this one) emits the op from one row with the same switch (`GGML_OPENCL_LOOP_CONTROL=f32`)
+and serves at most 8 rows with a pair of small kernels in the reference's geometry; this section's kernel is unchanged
+and serves more than 8 rows. The one-row leg is measured on its own (`f32-t2` keeps one-row decode on the chain), and
+`f32-prompt` is this section's range.
+
+**The op.** `GGML_OP_LOOP_CONTROL(cur, msg, down, gain, forget)`, appended after `GGML_OP_GATED_DELTA_NET_REPLAY`
+(106 ops; no earlier op's id moves, so the knob-off export below compares line for line). One pure rule,
+`ggml_loop_control_refuse` (F32; n_embd a multiple of 256; rank 64; cur and msg `[n_embd, T]` with contiguous rows at
+any row step, a mix column's view included; the weights contiguous), shared by the model, `supports_op` and the
+dispatch; one pure plan, `ggml_loop_control_plan_make` (the geometry, strides and every argument's reach), shared by
+the dispatch and the host replay.
+
+**The CPU has the op, and the model emits it only where a layer's backend declares it.** Both, argued:
+- A CPU reference is needed whatever the emission rule: test-backend-ops compares every backend against the CPU
+  op; the scheduler sends a node the card's `supports_op` refuses to the CPU, and a graph must never abort there;
+  and the unit test ties the CPU op to the chain (below), which is what makes a card case against the CPU op a case
+  against the chain. It is the chain's arithmetic in f32 (`ops.cpp`: the normed row, then the products by
+  `ggml_vec_dot_f32`, tanhf, the chain's mul / sub / mul / add order).
+- The emission follows the FA port's layer guard (`fa_port_layer_attaches`, the design's §3): `control()` emits the
+  op only for a prompt batch (more than 8 rows) on a layer whose backend answers `get_proc_address
+  ("ggml_backend_loop_control")` (OpenCL does). The CPU reference is a plain loop; on a CPU layer it would replace
+  ggml-cpu's tuned products, and on another GPU backend the node would go to the CPU and back 96 times a ubatch. So a
+  CPU-only run with the knob set builds the knob-off graph (measured below), with one line
+  `DOWNGRADE src=llama op=LOOP_CONTROL path=chain reason=layer-backend device=CPU`.
+- `GGML_OPENCL_LOOP_CONTROL=all-layers` lifts the guard: the op on every layer, the CPU serving it. That is the
+  device-free knob-on check (the export and the CPU KL below) and the guard's red.
+- The knob-off identity holds either way: unset, `control()` never reaches the new code and the chain is built node
+  for node.
+- A LoRA adapter, a Hadamard rotation or a precision entry on one of the three weights keeps the chain (`reason=lora`,
+  `hadamard`, `prec`): the chain's products go through `build_lora_mm`, the op's do not.
+
+**Knob and lines.** `GGML_OPENCL_LOOP_CONTROL`: unset, `0`, `off` = off; `1` or `f32` = the f32 kernel; `bf16` = the
+bf16-DPAS build of the same text; `all-layers` = `1` and the guard lifted (0226 adds `f32-t2`, `f32-prompt` and
+`f32-onewg`, and moves `1` / `f32` / `all-layers` to "from one row": its section). Any other value is not a value: the model
+and the backend keep the arm off and each says so in one WARN line (a mistyped `BF16` must not run the f32 kernel;
+review F1). One line when taken: `loop_control: TAKEN opencl <f32|bf16> one-launch rows_wg=<r> n_wg=<n>` (INFO
+in 0221, so a served unit showed it only at arcint's `-v`; WARN, once a process, since 0224). Refusals:
+`DOWNGRADE src=opencl op=LOOP_CONTROL path=cpu reason=<rule reason|switch-off|not-intel|dst-layout|not-built|wg-size|
+local-mem>` (a refused node goes to the CPU reference; the answers stay right, the speed does not).
+`GGML_OPENCL_LOOP_CONTROL_STATS=1`: `loop_control: graph nodes=<n> calls=<c> of <nodes>` a graph (one line a split
+this backend computes, so a request's lines sum to 96 a ubatch). With the knob off the dispatch does not even count
+the op's nodes (0205's open item, not repeated). The kernel's build state (tried, the refusal's reason) belongs to
+the backend context, i.e. the device, so a second device in the process builds its own (review F3).
+The six arguments are bound-checked before every launch, always (the plan's reach plus the offset against
+`CL_MEM_SIZE`). `GGML_OPENCL_LOOP_CONTROL_OPTS` appends compiler options (the reds' route; a test hook, as the depth
+mix's).
+
+**The kernel** (`loop_control.cl`, `kernel_loop_control`, one launch a control, `code`):
+- A work-group of 32 sub-groups of 16 lanes (512) a Xe core: rows_wg = ceil(T / cores) rounded up to 8, at most 64;
+  at 1,024 rows 56 rows x 19 groups on the B60 (20 cores), 32 x 32 on the B70. Local memory 51,200 bytes at 64 rows (g
+  store 16 KB, K-split partials 32 KB, row sums 2 KB), under the 64 KB the device has.
+- Phase A, the down product with the two norms folded in as scales after it: `g = s_c*(down_a . cur) +
+  s_m*(down_b . msg)`. Sub-group s takes the half s / 16 (cur or msg) and its K slice s % 16 (144 of 2,304); lane l
+  the outputs r = l + 16 j. f32: 16-row tiles (an 8-row tail), chunks of 8 k, cur / msg as uniform loads (one load a
+  row, the FMA's scalar operand), the weight rows each lane's own; the slice partials and the rows' sums of squares
+  are reduced in local memory (4 rounds of 16 columns), g stays in local memory. No concat, no normed copy.
+- Phase B, gain and forget and the combine: items of (16 columns, half the rows) round robin over the sub-groups (288
+  items = 9 a sub-group); lane d holds its gain and forget rows (64 floats each) in registers for the whole item; per
+  row the two products, tanh and `(cur - tf*cur) + tg*msg` in registers, out written once.
+- bf16 (`-DLC_BF16`): the same structure on DPAS (`intel_sub_group_bf16_bf16_matrix_mad_k16`, the float-accumulator
+  form; the short8-accumulator form accumulates in bf16 and is never used), the activations (cur, msg, g) rounded to
+  bf16 by round-to-nearest-even, the weights exact (the model's F32 weights are bf16 values); sums of squares,
+  scales, tanh and the combine f32. Operand layout: mul_mm_kq_f16.cl's card-proven SG16 layout. Phase A takes 8-row
+  tiles and two passes of two column sets: with 16-row tiles IGC's first compile spilled 1,472-1,984 bytes beside
+  phase B and its retry rolled the loops into private memory (ocloc, bmg-g21), and the four-set pass spilled through a
+  dynamically indexed pointer array. The f32 build keeps 16.
+- Not folded: the trailing rms_norm (it needs the whole output row before its scale; §10 of the design).
+- No inline vISA: the design admits it only after a measured stall (the knob `GGML_OPENCL_LOOP_CONTROL_ASM` is not
+  built). The C path is the only path.
+
+**Software pipelining, as the ISA has it** (`measured-here`: ocloc 26.27.39122.11, bmg-g21, `tools/isa_pipeline.py`
+on the IGC dump; static, what the schedule allows). In every loop the next block's loads are issued before the
+current block's compute, unconditionally (the index clamped): with conditional loads IGC copied the buffer at the
+branch's join, the copy waiting on the load before the current block's FMAs. What IGC then does with them:
+- f32 phase A (16-row tile, a two-chunk ping-pong, 640 FMA an iteration): 12 of the 24 loads are first waited for in
+  the next iteration (gap 640 compute instructions); IGC sinks the other half (the second chunk's) to just before
+  their FMAs. A one-chunk loop-carried form lost both halves (IGC moved the loads to the top of the next iteration).
+  So the cur / msg rows 4 chunks ahead are prefetched (`prefetch`, IGC's `load.ugm ... null` at L1 uncached / L3
+  cached: one uniform message a row a chunk pair, 80 prefetch sites in the kernel). The prefetched pair is clamped to
+  the slice's last pair (`nc - 2`): clamped to `nc - 1` (the first form, the one the review read) its 16 floats ran 8
+  floats past the K slice, 32 bytes past the tensor on the last row, outside the bounds the dispatch checks (review
+  F2). OpenCL `prefetch()` has no card precedent in this series: the card's first run of it is this kernel's.
+- f32 phase B (2-row blocks, ping-pong): 11 of 40 loads waited in the next iteration, median gap 304; cur / msg 8 rows
+  ahead prefetched.
+- bf16 phase A: a chunk is 2 DPAS, too little to cover any load (the next chunk's data waited for after <= 8 compute
+  instructions), so x and the weight rows 6 chunks ahead are prefetched (`LC_PD`).
+- bf16 phase B: g from local memory for the next 8-row block before the current block's 8 DPAS, cur / msg prefetched
+  a block ahead and read at the combine; gaps 47-772, median 386.
+Whether the card still stalls is the profile row's question (row 2): a launch above 0.2 ms means the next step is
+the stall row (VectorEngineStalls with STALL_SBID), and only then vISA.
+
+**Offline gate** (`tools/ocloc_loop_control.sh`, `measured-here`, ocloc 26.27.39122.11, the backend's options plus
+`-cl-intel-256-GRF-per-thread`): **PASS on bmg-g21 and bmg-g31, both maths** - numGRF=256, scratch 0, one dump (no
+`_1_` retry). Static instruction sites (bmg-g21; bmg-g31 the same):
+
+| build | dpas | load.ugm (incl. prefetch) | prefetch | load.slm | store.ugm | store.slm | sync | asm lines |
+|---|---|---|---|---|---|---|---|---|
+| f32 | 0 | 207 | 80 | 368 | 4 | 34 | 210 | 10,543 |
+| bf16 | 10 | 105 | 46 | 160 | 8 | 7 | 57 | 8,639 |
+
+**Tests** (`measured-here`, the recipe host, device-free):
+
+*The unit test* `tests/test_loop_control.cpp` (`arcint-loop-control`, a `unit` ctest), on the export's own lines
+(`tests/loop_control_export_lines.inc`: the knob-on export's LOOP_CONTROL lines at ub 512 / 1024 / 2048, with and
+without the depth mix, 6 lines):
+- the rule accepts all 6 exported calls (and with cur and msg exchanged, cur a view) and refuses 10 out-of-scope
+  variants each by its reason; red first: an accept-all rule fails exactly the 10 refusals;
+- the plan: every reach equals its tensor's bytes at 20 and 32 cores; 56 x 19 and 32 x 32 at 1,024 rows;
+- **the CPU op against the chain** built node for node on the CPU backend: nmse <= 3.3e-13 at 1, 7, 9, 16, 57 and
+  1,027 rows (bound 1e-7);
+- **loop_control.cl itself on host threads** (512 lane threads a work-group, a sub-group's reduce and DPAS exchanged
+  between its 16 threads, every tensor at its own offset of one buffer, cur / msg at padded row steps, the plan's
+  arguments, 20 and 32 cores), against the CPU op and against the chain:
+
+| build | rows | worst nmse | bound | |
+|---|---|---|---|---|
+| f32 | 1, 7, 9, 16, 57, 1,027 | 3.4e-13 | 1e-6 | green |
+| bf16 | the same | 7.1e-6 | 1e-4 | green |
+| f32 `RED=1` (gain / forget swapped) | 1, 7, 9, 16, 57 | least 1.88 | must exceed 1e-6 | red, every case |
+| f32 `RED=2` (s_c for both halves) | the same | least 1.32 | | red, every case |
+| f32 `RED=3` (the gain's tanh dropped) | the same | least 0.515 | | red, every case |
+| f32 `RED=4` (one K part of msg dropped) | the same | least 0.0243 | | red, every case |
+| bf16 `RED=5` (b pairs swapped) | the same | least 1.70 | must exceed 1e-4 | red, every case |
+
+The replay encodes the documented DPAS layout; whether the card's matches it is op row 3's bf16 cases.
+
+*The knob-off identity, proofs 1 and 2* (`measured-here`, `test-export-graph-ops`, CPU, Inkling 2 Mini
+IQ4_NL, c 4096, fa on):
+- knob unset, this tree against the base tree (development f81d6175 + its series, applied tree 1d3e13b9), ub 512 /
+  1024 / 2048: **byte-identical** files (md5 3c249072 / 594e05dc / db4535e6), 9,875 pp nodes each;
+- `GGML_OPENCL_LOOP_CONTROL=1` on the CPU device: byte-identical to the base as well (the guard), with the one
+  layer-backend DOWNGRADE line;
+- `=all-layers`: 9,875 -> **8,819** pp nodes at every ub, **-1,056 = 96 controls x 11** (12 chain nodes become one
+  LOOP_CONTROL; the tool writes a shape once, so the files carry one LOOP_CONTROL line); with
+  `GGML_OPENCL_DEPTH_MIX=1` as well 8,640 -> 7,584, the same -1,056; tg (decode) unchanged.
+
+*The CPU model check* (`measured-here`, CPU, llama-perplexity, Inkling 2 Mini IQ4_NL, wiki.test, c 256, b = ub = 256,
+6 chunks, 765 scored tokens, the knob-off logits as the base, PPL 8.2679):
+
+| arm | mean KL, nats | max KL | same top p | PPL |
+|---|---|---|---|---|
+| knob off again | 0.000000 | 0.000049 | 99.869 ± 0.131 % | 8.2679 |
+| `GGML_OPENCL_LOOP_CONTROL=1` (CPU device: the guard keeps the chain) | 0.000000 | 0.000049 | 99.869 ± 0.131 % | 8.2679 |
+| `=all-layers` (the op on every layer, the CPU reference) | 0.000757 ± 0.000079 | 0.0341 | 99.081 ± 0.346 % | 8.2982 |
+
+The `=1` run's statistics equal the knob-off-again run's **line for line** (34 lines, `cmp`; guard_check.sh's form,
+proof 2), with the layer-backend DOWNGRADE line. The all-layers arm moves the logits by 0.00076 nats and
+0.79 points of top p: inside the answer-level bar, and below what one ulp at the depth mix's sites cost on this host's
+CPU (0.0015-0.0027 nats, 0204-0207's noise control; the op agrees with the chain at nmse 3e-13 a call, the
+quantized expert products amplify it). The card's comparative reading is row 4.
+
+*test-backend-ops* (this host has no OpenCL device, so the cases ran nowhere; the recipe builds no llama test, so its
+52 / 52 says nothing about this file: it was compiled and linked in a llama build of the applied tree on the recipe
+host, with OpenCL, and the card build is its first build there): 16 LOOP_CONTROL cases - the op at 1, 7, 9, 16,
+1,024, 1,027 rows, plain and as a mix column's view (`mode=0`), at 300 rows as a view (a partial 16-row tile on the
+B60's 20 cores: 16 rows a group, the last 12; review F6), and the twin (`mode=1`, rows 9, 1,024, 1,027): op and
+chain in one graph, the error the op half against the chain half of the SAME backend's output (and the
+CPU's pair beside it), printed as `[LOOP_CONTROL twin] nmse op/chain backend = .., cpu = ..`. Every LOOP_CONTROL
+row prints its nmse and bound. Bounds, stated before the card run: **f32 1e-6** (the op reorders sums only; host
+replay 3.4e-13, so a device tanh / sqrt a few ulp off is still four orders inside), **bf16 1e-4** (host replay
+7.1e-6). The generic replay case (`--test-file`) takes the same bounds. Perf: the op and the chain (`mode=2`) at
+1,024 and 1,027 rows.
+
+**Recipe** (`measured-here`, the recipe host, the commit that adds 0221): `RECIPE 118761c2: 100% tests passed, 0 tests
+failed out of 52 EXIT 0` - the series applies from the pin in byte order (159 patches), `loop-control` among the
+unit tests (19.3 s). The paragraphs filled in after it (this one and the CPU KL table) are README text only.
+
+**Revision 2: the review's fixes** (an independent review of 118761c2 + 0608108b: no wrong-math finding; F1-F6 as
+cited in the paragraphs above): the f32 prefetch clamped to the K slice (F2), the knob's unknown values refused with
+a WARN (F1), the kernel's build state per backend context and the unreachable `not-taken` line removed (F3), both
+bandwidth readings and the bf16 / f32 ratio in row 2 (F4), the public wording (F5), the 300-row op case, the
+softened identity bound and the test-backend-ops compile note (F6), the dry run and the per-process assertions in the
+card plan (F1). Measured on this revision (`measured-here`, the recipe host, applied tree
+`1ccec95c6dcbd2f9ea1b394bf06935ea20554aa6`, 159 patches):
+- offline gate: **PASS** on bmg-g21 and bmg-g31, both maths (256 GRF, scratch 0, one dump); f32 dpas 0, load.ugm 207
+  (80 prefetch), load.slm 368, sync 197, 10,533 asm lines; bf16 dpas 10, load.ugm 105 (46 prefetch), load.slm 160, sync
+  57, 8,639 lines. The f32 phase-A loop keeps 12 of 24 loads waited in the next iteration (median gap 321);
+- unit test: all passed; the replay at 300 rows (20 and 32 cores) f32 1.4e-13 / bf16 6.3e-6, the summary unchanged
+  (CPU op vs chain 3.3e-13, f32 3.4e-13, bf16 7.1e-6, reds least 0.024 .. 1.88); the knob's value table (unknown
+  values -1) holds; it was not run against the previous parser;
+- the llama tree of this revision compiles and links test-backend-ops, test-export-graph-ops and llama-perplexity
+  (OpenCL on, the recipe host); the knob-off exports are still byte-identical to the base tree's at ub 512 / 1024 /
+  2048, `=all-layers` still 8,819 nodes, and `GGML_OPENCL_LOOP_CONTROL=BF16` (not a value) logs the WARN line and
+  exports the base graph byte for byte;
+- **RECIPE 5d0ef6f4: 100% tests passed, 0 tests failed out of 52 EXIT 0** (`loop-control` 21.9 s).
+
+**Card rows (written, not run), in this order** (the B60, `ZE_AFFINITY_MASK=0`, under its 165 W cap; the Inkling
+unit's settings: `U="GGML_OPENCL_KQ_MM_ID_I8=1 GGML_OPENCL_KQ_MM_ID_I8_WIDE=1 GGML_OPENCL_CPY_TRANSPOSE=1
+GGML_OPENCL_DEPTH_MIX=1 GGML_OPENCL_FA_PORT=1"`, q8_0 K/V, ub 1,024; `<tree>` this tree's build, `<dev>` the
+development build; `G` the published Inkling 2 Mini IQ4_NL, staged sha-checked onto the measuring NVMe). Every row's
+expected result and its write-up line are here before the run, so a window that stops early still says something.
+Every card log names the B60 and not the B70 (the tools at `-lv 4`), and every timing row records the host's load.
+
+*What every process asserts* (review F1: a t/s says nothing about which path ran, and row 1 is the kernel's first
+card run): an ON process (`=1` or `=bf16`) prints `loop_control: TAKEN opencl <f32|bf16>` with its own math, no
+`op=LOOP_CONTROL` DOWNGRADE line from either source (`src=llama`: the model kept the chain; `src=opencl`: the
+backend refused, the CPU reference ran), and with `GGML_OPENCL_LOOP_CONTROL_STATS=1` stats lines with `nodes ==
+calls` that sum to a positive multiple of 96; an OFF process prints no TAKEN line and no stats line.
+
+*Row 0 - the dry run, before row 1* (~2 min; review F1): row 3's steps 0 and 1 for f32 and for bf16 (the cases are
+found, one case under `GGML_OPENCL_BOUNDS=1`), the first launch of a never-launched kernel with 512-lane groups,
+local memory, DPAS and prefetches. A failure stops the window here. Support mode lists **13** cases, not 16:
+test-backend-ops drops whole-graph cases from it (`MODE_SUPPORT` removes every `run_whole_graph()` case), so the 3
+twins appear only in the test mode's 16 (`measured-here`: the first card attempt stopped here on a body that
+expected 16; the binary was right). Write-up line: `row 0: f32 13 cases found, one case OK nmse x; bf16 13 found,
+one case OK nmse y`.
+
+*Row 1 - the wall-time A/B of the served pass* (~15 min). The arcint binary of this tree's package, the unit's flags
+(n_ctx 262,144, `--llama-swa-window`, ub 1,024, q8_0 K/V, `$U`), a fresh process per arm on a window port, the served
+fixture of the unit's prefill measurement (4,096 tokens, sha 400a7dd1) as the prompt, the first request of each
+process labelled first-compile and not counted (the same construction under another header). Arms interleaved: off,
+F f32, off, F f32, off, F f32, then F f32, F bf16 three times. Readout: the server's prompt t/s a round; second
+instrument `llama-batched-bench -c 262144 -npp 4096 -ntg 0 -ub 1024 -b 1024` of the same build, per arm.
+- Expected: off 1,067.5 t/s (the unit's measurement, 3,837 ms a pass); F f32 **~1,136-1,143 t/s** (+6.4-7.0 %, 232-252
+  ms a pass saved); F bf16 a further 0.2-1.0 %.
+- The gain counts only if **min(F f32) > max(off)** (no size threshold). Slower or overlapping: stop before the KL
+  arm and run row 2 instead (the fuse precedent: two earlier fusions predicted a gain and measured 5-6 % slower).
+- bf16 becomes the default only if min(F bf16) > max(F f32) and row 4 puts it inside its bound.
+- Write-up line: `row 1: off a / b / c, F f32 d / e / f, F bf16 g / h / i t/s; gain rule met|not met; batched-bench
+  off x, f32 y, bf16 z`.
+
+*Row 2 - the knob-on 4k profile* (~6 min; the profiling build of this tree, the profile step's d4096 chunk, the
+unit's settings, `GGML_OPENCL_LOOP_CONTROL=1` and then `=bf16`, `GGML_OPENCL_LOOP_CONTROL_STATS=1`).
+- Expected: `kernel_loop_control` **96 launches** in the chunk, **0.12-0.16 ms** each (f32), 0.07-0.10 (bf16); the
+  stats line `nodes=96 calls=96` a prompt graph; one TAKEN line.
+- Implied DRAM bandwidth, both readings printed (review F4): **30.7 MB** a control if phase B's re-read of cur / msg
+  hits the cache (cur 9.44 + msg 9.44 + weights 2.36 read, out 9.44 written), **49.6 MB** if it misses (one wave at ub
+  1,024 holds cur + msg 18.9 MB, weights 2.4 MB and out 9.4 MB: against an L2 of the B60's size the re-read misses at
+  least partly, `inference`). The two readings overlap in the expected range, so the discriminator is the same row's
+  **bf16 / f32 launch-time ratio**: near 1 = memory-bound (the pipelining and the bytes are the lever, bf16 gains
+  little); well under 1 (towards 0.5-0.6) = compute-bound (bf16 is the lever). **t > 0.2 ms = the pipelining or the
+  cache reuse failed** -> the stall row next (needs the host owner to set `observation_paranoid` 0).
+- None of the chain's launches remain at the control nodes. Against the knob-off chunk's counts (the launch profile of a 4,096-token chunk):
+  `kernel_rms_norm` at the controls 168 -> 0, `kernel_concat_b4` 288 -> 192, `kernel_mul_mm_f32_f32_l4_lm` 384 -> 96
+  (the relative-position bias table's and the router's), `kernel_sum_slices_f32` 96 -> 0 (the down product's),
+  `kernel_tanh_f32_4` 193 -> 1, `kernel_mul` 272 -> 80, `kernel_sub` 96 -> 0, `kernel_add_row` 440 -> 344;
+  `kernel_rms_norm_mul` stays 110.
+- Write-up line: `row 2: kernel_loop_control n launches, x ms total, y us a launch (f32) / z us (bf16), ratio r,
+  implied u / v GB/s (30.7 / 49.6 MB); chain launches left: ...`.
+
+*Row 3 - op suite and reds* (~11 min). `T=<tree>/bin/test-backend-ops`, `-b GPUOpenCL`.
+
+```
+# 0. the cases are found: 13 LOOP_CONTROL cases (support mode lists no twin), none "not supported"
+GGML_OPENCL_LOOP_CONTROL=1 $T support -b GPUOpenCL -o LOOP_CONTROL
+# 1. one case first, bounds on
+GGML_OPENCL_LOOP_CONTROL=1 GGML_OPENCL_BOUNDS=1 $T test -b GPUOpenCL -o LOOP_CONTROL -p "nt=16,mode=0,view=1"
+# 2. the suite, f32: 16 of 16 OK, every row nmse <= 1e-6
+GGML_OPENCL_LOOP_CONTROL=1 $T test -b GPUOpenCL -o LOOP_CONTROL
+# 3. the reds, f32: every case must FAIL
+for r in 1 2 3 4; do GGML_OPENCL_LOOP_CONTROL=1 GGML_OPENCL_LOOP_CONTROL_OPTS=-DLOOP_CONTROL_RED=$r \
+  $T test -b GPUOpenCL -o LOOP_CONTROL; done
+# 4. bf16: 16 of 16 OK at <= 1e-4; its red must FAIL every case
+GGML_OPENCL_LOOP_CONTROL=bf16 $T test -b GPUOpenCL -o LOOP_CONTROL
+GGML_OPENCL_LOOP_CONTROL=bf16 GGML_OPENCL_LOOP_CONTROL_OPTS=-DLOOP_CONTROL_RED=5 $T test -b GPUOpenCL -o LOOP_CONTROL
+# 5. the graph's own line, ub 512 / 1024 / 2048 (the knob-on exports, all-layers): 1 line each, OK
+for ub in 512 1024 2048; do GGML_OPENCL_LOOP_CONTROL=1 $T test -b GPUOpenCL --test-file <export ub$ub> -o LOOP_CONTROL; done
+# 6. perf, the op against the chain at 1,024 / 1,027 rows
+GGML_OPENCL_LOOP_CONTROL=1 $T perf -b GPUOpenCL -o LOOP_CONTROL
+```
+
+The reds, what each proves and the number it is read by (expected from the host replay; on the card every case must
+FAIL, the twin cases included, since the op half then misses the chain half):
+
+| red | what it breaks | expected (host replay, least) | proves when it fails | write-up line |
+|---|---|---|---|---|
+| `RED=1` | gain and forget swapped in the combine | nmse >= ~1.9 | the cases see which product feeds which term | `RED=1: n/16 FAIL, least nmse x` |
+| `RED=2` | s_c used for both halves (msg's norm scale dropped) | >= ~1.3 | msg at 10x cur makes the second norm's scale visible | `RED=2: n/16 FAIL, least x` |
+| `RED=3` | the gain's tanh dropped | >= ~0.5 | the tanh arguments are unsaturated (near 1) at the cases' scales | `RED=3: n/16 FAIL, least x` |
+| `RED=4` | the last K part of the msg half dropped from the reduction | >= ~0.024 | every K-split part reaches g (the local-memory reduction) | `RED=4: n/16 FAIL, least x` |
+| `RED=5` (bf16) | the b operand's pairs swapped | >= ~1.7 | the bf16 build's DPAS operand order is the card's (with the green bf16 row) | `RED=5: n/16 FAIL, least x` |
+
+Green write-up lines: `f32: 16/16 OK, nmse worst x (bound 1e-6), twin op/chain worst y`; `bf16: 16/16 OK, worst x
+(bound 1e-4)`; `perf: op x us, chain y us at 1,024 rows`. Expected: f32 ~1e-13 .. 1e-10, bf16 ~1e-5, the op ~0.12-0.16
+ms against the chain's ~0.77 ms a control.
+
+*Row 4 - the KL arm* (~16 min; `llama-perplexity -m $G -f <gate text> -c 4096 -b 1024 -ub 1024 --chunks 6 -fa on -ctk
+q8_0 -ctv q8_0 -ngl 99 -lv 4` with `$U`).
+- Arms: `<dev>` knob unset (the base logits on the card, `--kl-divergence-base`); `<dev>` again; **`<tree>` knob unset
+  (the third knob-off proof: KL 0 and top p 100 % against `<dev>` if the card's run-to-run floor is 0, else
+  inside the dev / dev arm's band: KL at most dev / dev's + 0.001 nats, top p at least dev / dev's - 0.5 points)**; `<tree>` F f32; `<tree>` F bf16; each with its TAKEN line (or, knob off,
+  none) and the stats line's 96 a ubatch; then each against the CPU base of the published file.
+- Bounds: paired mean KL (F against off) <= **0.004 nats**; against the CPU base <= 0.03 nats worse than off and top
+  p down <= 1 point. Expected: F f32 inside the one-ulp band (0.0020-0.0022 paired), F bf16 0.002-0.004 paired.
+- Write-up line: `row 4: dev/dev x nats y %; tree-off/dev x nats y %; F f32 paired x, vs CPU base +y nats, top p -z;
+  F bf16 ...`.
+
+*Row 5 - answers with the knob on* (~12 min, the unit's flags, `GGML_OPENCL_LOOP_CONTROL=1`): the capital (one
+word), the 44k needle, the acceptance task; then one start with the knob off for the acceptance task alone (its
+comparison: the score with the knob at least the score without it minus 1). Expected: right, right, the score
+unchanged. Write-up line: `row 5: capital right|wrong, needle at 44k right|wrong, task x/10 on, y/10 off`.
+
+**Card minutes:** row 0 2, row 1 15, row 2 9 (off, f32 and bf16: six processes), row 3 11, row 4 16, row 5 12 (the
+acceptance task with the knob off as well, its comparison), setup 5: **~70 min** (B60). The window body is
+operator-local (not in this repository); it follows these rows and assertions in this order, and on a failed check
+it still requests that step's kernel-fault check, prints the rows not reached and a FAIL verdict.
+
+## 0226-loop-control-small-rows.patch
+
+**Status: card-proven on the B60 at q8_0:q8_0 K/V, opt-in** through 0221's switch. The card rows below were written,
+each with its expected result, before any of them ran.
+
+**Card result** (`measured-here`, 2026-11-26, the B60 at 165 W, q8_0:q8_0 K/V, the 1.8.2 Inkling unit's switches with
+`GGML_OPENCL_LOOP_CONTROL=f32`; every gated check held). The device cases 41 / 41 (worst NMSE 2.11e-13; 1 to 8 rows
+1.74e-13) and the one-work-group arm 27 / 27; RED=1 to 4 each fail all 27 cases of 1 to 8 rows (least NMSE 0.0997);
+RED=6 and RED=7 fail the 23 cases of 2 to 8 rows and pass the four one-row cases, as they must (a one-row tile has
+no row step and no tail). A control: the pair 6.13 / 6.84 / 9.98 / 15.03 / 16.62 us at 1 / 2 / 4 / 6 / 8 rows,
+one work-group 49.2-85.3 us. KL against the CPU, paired on the same base: one-row decode (6 chunks x 2,048 tokens)
+0.002581 / 98.289 % without 0226 and 0.002560 / 98.208 % with it (-0.000021 nats, -0.081 pt), at 2k identical, at
+32k equal; on against off directly at one row 0.000630 nats, same top 99.120 %. Plain decode, 3 rotated rounds:
+depth 0 39.242 -> 42.910 t/s (+9.35 %), 32k 29.450 -> 31.391 (+6.59 %), `f32-t2` at the old figure. The served
+process at the unit's command: the capital right, the `k=64 cols=1-4` key gone. The KL at the 8:4 target
+(q8_0:q4_0) is owed.
+
+**What it adds.** `GGML_OP_LOOP_CONTROL` (0221) for **1 to 8 rows**: a decode step (one row), a draft's verify rows
+(a 5-token draft verifies in 6), a prompt's last ubatch of 2 to 8 rows. That is the range the reference fuses (the
+vLLM-XPU Inkling port 6b71b90, `inkling_xpu/csrc/loop_control.sycl`, `check_rows`: `size(0) >= 1 && size(0) <= 8`,
+`code`) and the one 0221 left on the chain: its model-side condition was `n_tokens > 8`. On a served Inkling 2 Mini
+every decode step is a one-row graph (the loop arch refuses an MTP head, `inkling2-loop.cpp`, and no drafter exists
+for it on this series, `code`; a served unit's 6,000 decode graphs were all one-row, `measured-here`), so today the
+range is decode; 2 to 8 rows reach the chain as a prompt's tail, are the verify shape of a drafter to come, and are
+the source of the keys `DOWNGRADE src=opencl op=MUL_MAT type=f32 k=64 cols=1-4 path=generic reason=no-fast-path` (2 to 4
+rows) and `cols=5-15` at 5 to 8 rows (`measured-here`; at one row the two products are a GEMV and print no key).
+
+**What the chain costs at these row counts** (`measured-here`, 2026-11-26, the B60 at 165 W, the profiling build,
+llama-batched-bench at depth 4,096, ubatch 1,024, the unit's switches with the 1.8.3 ones and `=f32`, a q8_0 K with a
+q4_0 V; device time a graph, medians over 16 to 32 graphs; 96 controls a graph; the controller reads no cache, so its
+cost is the same under the card rows' cache):
+
+| rows | graph, ms | the chain, ms | share | a control, us | its two k=64 products, ms |
+|---|---|---|---|---|---|
+| 1 | 26.055 | 2.473 | 9.49 % | 25.8 | 0.862 (3.31 %) |
+| 4 | 51.887 | 7.961 | 15.34 % | 82.9 | 2.606 (5.02 %) |
+| 6 | 65.018 | 8.400 | 12.92 % | 87.5 | 2.638 (4.06 %) |
+| 8 | 77.054 | 8.441 | 10.95 % | 87.9 | 2.646 (3.43 %) |
+
+Served decode on that unit: 35.7 t/s after a 3,000-token prompt, 29.3 t/s at 32,000. The one-row chain, 2.47 ms of a
+26 ms graph, is the main prize: an op at 0.3 to 0.5 ms a graph would be worth up to about 8 % of decode.
+
+**The geometry decision: a decode-shaped pair, not 0221's kernel at 8 rows** (written down before any card run).
+- 0221's plan gives a work-group ceil(T / cores) rows rounded up to 8, so 1 to 8 rows are **one work-group**: one Xe
+  core (`code`, `ggml_loop_control_plan_make`). A control's weights are 2.36 MB whatever T is (down 1.18 MB, gain and
+  forget 0.59 MB each), and that one core reads all of them.
+- What a work-group of that kernel moves (`measured-here`, 0221's row 2, B60 at 165 W): 393 us a launch at 1,024 rows
+  on 19 work-groups, 30.7 to 49.6 MB a launch by the two readings, so **1.6 to 2.6 MB a work-group in 393 us, 4 to
+  7 GB/s a core**, memory-bound (bf16 / f32 1.10).
+- So at 1 to 8 rows one work-group needs **about 0.35 to 0.6 ms a control for the weights alone** (`inference` from
+  the two lines above; the compute, at most 4.7 M FMA at 8 rows, is some 15 us of a core).
+- The chain it would replace (`measured-here`, one decode token's profile on the B60 at depth 4,096, 5,306 launches,
+  26.48 ms device time): **96 controls a token, 12 launches each, 25.7 us a control at the median (24.2 to 37.0),
+  2.49 ms a token, 9.4 %**. Its two big launches are already spread: the down product as a split-K GEMV (256
+  work-groups of 64 lanes, 4.4 us for the 1.18 MB) and each up product as 2,304 work-groups of 32 lanes (4.5 us).
+- One work-group would therefore be **10 to 20 times slower than the chain at one row** (`inference`), and the
+  reference does not do it either: `control_many` spreads the down product over a work-group a (row, output) and the
+  up products over a work-item a (row, column), in four launches for three controllers (`code`).
+- Decision: at most 8 rows take a **pair of small kernels in the reference's geometry, two launches a control** (the
+  reference's average: four launches for q, k and v together, four for ffn). 0221's kernel stays, unchanged, for more
+  than 8 rows. Both geometries are in the binary: `GGML_OPENCL_LOOP_CONTROL=f32-onewg` serves at most 8 rows with
+  0221's one work-group, so the card measures the decision instead of inheriting it (row a's perf lines).
+- Expected (`inference`, an ESTIMATE): the gate about the split-K GEMV's 4 to 6 us, the out about one up product's 5
+  to 9 us, **10 to 15 us a control against 25.8: 1.0 to 1.4 ms a graph where the chain takes 2.47, about 1.0 to 1.5
+  ms saved of 26.06 (4 to 6 %)** at one row; at 4 to 8 rows, where a control costs 83 to 88 us, 15 to 25 us a control
+  would save 6 to 7 ms of a 52 to 77 ms graph (8 to 12 %). The launch floor of two launches a control (192 a graph at
+  the about 1 us of this card's smallest launches) is 0.2 ms; the 0.3 to 0.5 ms a graph named above needs the pair at
+  3 to 5 us a control, under this estimate. Whether two launches beat twelve at one row is the card's question; the
+  switch has a value for either answer.
+
+**How this build differs from the reference's path at these row counts** (`code`: `loop_control.sycl` at 6b71b90,
+`control_many` and `control_input` / `control_output`). The pair takes the reference's spread of the work, not its
+whole path, so a row c that misses its target is not a verdict on the reference's technique:
+- **Weights.** The reference reads int8 weights with f16 scales, one scale a 32 (`down` [4, 64, 4608] as chars):
+  0.59 MB a control. 0226 reads the model's F32 weights, 2.36 MB a control, and the gate reads `down` once a row (T x
+  1.18 MB). This deviation rests on a rule: the operator's "no lossy speed tricks" (2026-11-26: int8 or other lossy
+  copies of weights are out). If row c misses the target, the int8 path is the operator's question, with the measured
+  price of each side; it is not dropped here as a finding against it.
+- **Controls a launch set.** The reference serves q, k and v in one launch set (C = 3, four launches) and ffn in
+  another; 0226 is one control a pair of launches (the same average, two a control, but each launch a third of the
+  work).
+- **The trailing norm.** The reference folds the layer's rms_norm and its weight into the last launch
+  (`control_output`, and `control_many`'s fourth launch); here the norm stays a node (one more launch a control, 2.3
+  us in the one-row profile).
+- **The down product's layout.** The reference: one group of 32 lanes a (row, output) over the concatenated K = 4,608
+  normed copy, which an earlier launch wrote. 0226: the halves split (128 T groups of 64 lanes), no normed copy, the
+  half's sum of squares recomputed in each of its 64 groups.
+- **The combine.** The reference computes `(1 - tanh f)*a + tanh g*b`; 0226 keeps the chain's node order `(c - tf*c) +
+  tg*m`, which is what the bound against the chain needs.
+- Lossless follow-ups the card's numbers may motivate, none of them built: q / k / v in one launch set (a three-output
+  op, or three nodes one dispatch serves together), the folded norm, the reference's down layout (one pass a row
+  instead of 64 sums of squares), a separate kernel a row template.
+
+**The switch** (no new knob; `ggml_loop_control_mode`, `_min_rows`, `_small_on` in ggml.c, one table in the unit test):
+
+| `GGML_OPENCL_LOOP_CONTROL` | the model emits the op for | at most 8 rows are served by |
+|---|---|---|
+| unset, `0`, `off` | never: the chain, node for node | - |
+| `1`, `f32` | 1 row and more (0221: more than 8) | the small pair |
+| `f32-t2` | 2 rows and more: one-row decode keeps the chain | the small pair |
+| `f32-prompt` | more than 8 rows (0221's range) | - |
+| `f32-onewg` | 1 row and more | 0221's kernel, one work-group (the comparison arm) |
+| `bf16` | more than 8 rows (unchanged) | its own kernel when handed such a node (unchanged) |
+| `all-layers` | 1 row and more, the layer guard lifted (the device-free check) | the small pair |
+
+Any other value is still not a value (WARN, the arm off). `1` and `f32` change their meaning with this patch: a unit
+that sets `f32` now fuses its decode steps too. `f32-t2` is the range to fall back to if the card finds one-row
+decode slower with the op; `f32-prompt` is 0221's behaviour in the same binary. Every other guard of the emission is
+as it was: an adapter, a Hadamard rotation or a precision entry on a controller weight keeps the chain, the layer's
+backend must declare the op, the rule decides.
+
+**The pair** (`loop_control_small.cl`, `code`; built with `loop_control.cl`'s options, 256 GRF):
+- `kernel_loop_control_gate`, global (64, 128, T), local (64, 1, 1): **one work-group of 64 lanes a (row, half,
+  output)**, 128 T groups. A group makes one pass over its half's row (cur or msg, 2,304 floats, 9 float4 a lane): the
+  down product `Wd_h[r] . x_h` and the half's sum of squares together, reduced by `sub_group_reduce_add` and four
+  floats of local memory, and writes the partial `s_h * (Wd_h[r] . x_h)`, `s_h = 1/sqrt(mean(x_h^2) + eps)`, to a
+  scratch `[T][2][64]` (512 T bytes, the backend context's, as the skinny F32 GEMM's slice scratch). 0221's algebra:
+  the norm as a scale after the product, no concat, no normed copy. Every group of a row recomputes the row's sum of
+  squares from the floats it reads anyway (64 times redundant, one FMA an element).
+- `kernel_loop_control_out`, global (2,304), local 64: **a lane a column**. `g = gp[t][0] + gp[t][1]` (uniform loads
+  and a uniform add), the gain and forget products, tanh and `(cur - tf*cur) + tg*msg` in registers, out written
+  once. One pass over the lane's two weight rows serves all T rows: row templates of 1, 2, 4 and 8 accumulator pairs
+  (`out_tr`, the least that holds T; a row past T is the last row again and is not stored).
+- The queue is in order, so a control's out reads the scratch before the next control's gate writes it.
+- The scratch is the one intermediate in global memory (0221's "nothing intermediate" was a requirement of the
+  prompt kernel, 0.26 MB a control there; the reference writes the normed inputs, the hidden and the mixed rows at
+  these row counts).
+- A second TAKEN line, WARN, once a process: `loop_control: TAKEN opencl f32 small two-launch rows=<T> gate_wg=<128 T>
+  out_tr=<1|2|4|8>` (0221's one-launch line stays for more than 8 rows). A pair that does not build refuses nodes of
+  at most 8 rows: `DOWNGRADE src=opencl op=LOOP_CONTROL path=cpu reason=small-not-built` (or `small-wg-size`); the
+  stats line counts a control once.
+- Bounds: the six tensor arguments as in 0221 and the scratch, always, before the two launches.
+- Reds (`GGML_OPENCL_LOOP_CONTROL_OPTS=-DLOOP_CONTROL_RED=<n>`): 1 to 4 as 0221's, in the pair's own text (the swap,
+  s_c for both halves, the gain's tanh dropped, the msg half's last sub-group dropped), so 0221's "every case must
+  FAIL" still holds for the cases of at most 8 rows; 6 the scratch's row step taken as 64 floats; 7 the tail row not
+  stored. 6 and 7 are defects of rows past the first: they must fail every case of 2 to 8 rows and they pass a
+  one-row case, which is why a one-row case alone proves nothing about a row step.
+
+**Offline gate** (`tools/ocloc_loop_control.sh`, extended to the pair and to an ISA md5; `measured-here`, ocloc
+26.27.39122.11): **PASS on bmg-g21 and bmg-g31** - 256 GRF, scratch 0, one dump a kernel (no `_1_` retry). The same
+ISA on both targets:
+
+| kernel | load.ugm | load.slm | store.ugm | store.slm | sync | asm lines | ISA md5 |
+|---|---|---|---|---|---|---|---|
+| `kernel_loop_control_gate` | 13 | 1 | 1 | 2 | 1 | 573 | 1bc13cb5dfe4 |
+| `kernel_loop_control_out` (four templates) | 337 | 0 | 15 | 0 | 102 | 10,875 | 7762724b4383 |
+
+`loop_control.cl` is the same file in both trees (md5 15cc8dbb), and its ISA is identical before and after (f32
+3b5a462fdeed, bf16 9b60dfb1492f, both targets; counts as 0221's revision 2). The pair also compiles at the default
+128 GRF without scratch (informational: which GRF mode dispatches these few hundred threads faster is not known
+here).
+
+**Tests** (`measured-here`, the recipe host, device-free).
+
+*The unit test* (`tests/test_loop_control.cpp`, `arcint-loop-control`), its part 5:
+- the plan's small launch at 1 to 16 rows (small up to 8; `out_tr` 1 / 2 / 4 / 8; gate 64 x 128 x T; the scratch T x
+  128 floats) and the switch's table above (mode, least row count, the pair on or off, 13 values);
+- the rule accepts the 7 new export lines (1, 2, 3, 4, 5, 6 and 8 rows; 13 lines in all);
+- **the pair itself on host threads** (the gate's 64 lane threads a work-group with their sub-group reduce and
+  barrier, the out a lane a column; cur and msg at different padded row steps, the scratch between NaN guards)
+  against the CPU op and against the chain:
+
+| build | rows | nmse | bound | |
+|---|---|---|---|---|
+| the pair | 1, 2, 3, 4, 5, 6, 7, 8 | worst 3.8e-13 | 1e-6 | green |
+| `RED=1` (gain / forget swapped) | the same | least 1.88 | must exceed 1e-6 | red, every case |
+| `RED=2` (s_c for both halves) | the same | least 0.983 | | red, every case |
+| `RED=3` (the gain's tanh dropped) | the same | least 0.39 | | red, every case |
+| `RED=4` (a sub-group of the msg half dropped) | the same | least 0.103 | | red, every case |
+| `RED=6` (the scratch's row step) | 2 .. 8 | least 0.835 | | red, every case; one row passes (1.2e-13), asserted |
+| `RED=7` (the tail row not stored) | 2 .. 8 | least 0.0082 | | red, every case; one row passes, asserted |
+
+  The scratch guards hold in every run. 0221's replay of its own kernel is unchanged (f32 3.4e-13, bf16 7.1e-6).
+
+*The emission, device-free* (`test-export-graph-ops`, CPU, Inkling 2 Mini IQ4_NL, c 4096, fa on; `-b` = `-ub` = T,
+so the tool's prompt graph has T rows and its one-token graph one row):
+
+| T | unset: this tree against the base tree | `=all-layers`, this tree | `=all-layers`, the base tree (the red) |
+|---|---|---|---|
+| 1, 2, 3, 4, 5, 6, 8 | byte-identical files | both graphs -1,056 nodes (96 controls x 11): 9,875 -> 8,819 (T = 1: 9,755 -> 8,699), one-token 9,755 -> 8,699; LOOP_CONTROL lines at 1 and T rows | no LOOP_CONTROL line, the file is the unset file |
+| 9, 1,024 | byte-identical files (1,024: md5 594e05dc, 0221's) | as above | the prompt graph only: 8,819 / 9,755, one line |
+
+  (T = 6 was exported on this tree only; the base tree's red rows are 1, 2, 3, 4, 5, 8, 9 and 1,024.) The range of
+  each value, read from the model's `DOWNGRADE src=llama op=LOOP_CONTROL ... reason=layer-backend device=CPU` line
+  (the op was attempted and the layer guard kept the chain; the file is the unset file byte for byte in every such
+  run): `1` and `f32-onewg` attempt at every T from 1; `f32-t2` not at T = 1, from T = 2; `f32-prompt` and `bf16` not
+  at T <= 8, from T = 9; `BF16` never, with its WARN line. On the base tree the three new values are not values.
+
+*The CPU model check* (`measured-here`, CPU, llama-perplexity, Inkling 2 Mini IQ4_NL, wiki.test, c 256, 3 chunks,
+the BASE tree's switch-unset logits as the base; `-b` = `-ub` = 1, every token a one-row decode, and `-b` = `-ub` =
+4):
+
+| rows a decode | arm | mean KL, nats | max KL | same top p | PPL |
+|---|---|---|---|---|---|
+| 1 | this tree, switch unset | -0.000000 ± 0.000001 | 0.000035 | 100.000 % | 7.3020 |
+| 1 | this tree, `=1` (CPU device: the guard keeps the chain) | -0.000000 ± 0.000001 | 0.000035 | 100.000 % | 7.3020 |
+| 1 | this tree, `=all-layers` (the op at one row on every layer, the CPU reference) | 0.000581 ± 0.000074 | 0.0217 | 97.900 ± 0.735 % | 7.3076 |
+| 4 | this tree, switch unset | -0.000001 ± 0.000001 | 0.000046 | 100.000 % | 7.2407 |
+| 4 | this tree, `=1` | -0.000001 ± 0.000001 | 0.000046 | 100.000 % | 7.2407 |
+| 4 | this tree, `=all-layers` | 0.000573 ± 0.000057 | 0.0131 | 99.475 ± 0.371 % | 7.2605 |
+
+- **The off path's outputs**: the unset arm of this tree against the base tree's logits is KL 0 with the same top
+  token at every one of the 381 scored positions, at one row and at 4 (the residue, a maximum of 3.5e-5 nats, is the
+  base file's own rounding of its logits; 0221's "off again" row has the same size). With the byte-identical exports
+  above that is the off path's identity, graphs and outputs.
+- The `=1` runs' statistics equal the unset runs' **line for line** (34 lines, `cmp`) at both row counts, with the
+  layer-backend DOWNGRADE lines: the guard.
+- The all-layers arms move the logits by 0.0006 nats, under what one ulp at the depth mix's sites costs on this host's
+  CPU (0.0015 to 0.0027 nats, 0204-0207's noise control). The one-row arm changes the top token at 8 of 381 positions
+  (2.1 ± 0.7 points) at that KL.
+- **The one-row arm again on 16 chunks** (the review's check: is 97.9 % sampling?), 2,032 scored positions, the same
+  settings: mean KL **0.000713 ± 0.000035**, max 0.0376, same top p **98.868 ± 0.235 %**, PPL 9.0886 against the
+  base's 9.0612. So the 3-chunk figure was partly sampling, and the settled rate is about 1.1 points of changed top
+  tokens at a KL of 0.0007: the size of 0221's own all-layers row (99.08 % at 0.00076 nats, 256-row batches). These
+  are near-ties moved by a rounding-order change, which the model amplifies; the op agrees with the chain at 3e-13 a
+  call.
+- What that means for the card: this is the CPU reference op (0221's, unchanged) against the chain on a CPU, not the
+  pair, and it is read against the chain itself, where every change counts. Row b reads both arms against the CPU
+  base, where pre is itself about 2 points from it, so only the net of changes towards and away from the base shows;
+  0221's card row moved by 0.000 to 0.016 points that way. A one-row arm that still lands near the 1-point bar on
+  6,144 scored tokens is possible from rounding order alone and would be this effect, not a kernel defect: the op
+  cases and the twins (row a) are what separate the two.
+
+*test-backend-ops* (compiled and linked in a llama build of the applied tree on the recipe host, OpenCL on; no
+device here, so the cases ran nowhere): **41 LOOP_CONTROL cases** (0221: 16) - the op at 1, 2, 3, 4, 5, 6, 7 and 8
+rows plain and as a mix column's view (every row template full and with a tail; 6 rows is the verify of a 5-token
+draft), rows at a padded step (`view=2`: cur every 2nd row, msg every 4th) at 1, 2, 3, 5, 6, 8, 16 and 57 rows - the
+rule takes any row step, and a kernel that steps one tensor by another's stride is right wherever the strides are
+equal - and twins at 1, 2, 4, 6 and 8 rows beside 0221's. Bound, stated before the card run: **1e-6** (the pair
+reorders sums only; host replay 3.8e-13). Perf: the op and the chain at 1, 2, 4, 6 and 8 rows.
+
+**Recipe** (`measured-here`, the recipe host, the commit that adds 0226): `RECIPE ffc4c6d4: 100% tests passed, 0 tests
+failed out of 58 EXIT 0` - the series applies from the pin in byte order (173 patches, applied tree
+`c1934f36dab2bf0007c42bf9c64c7d22f339a1d1`; the series without 0226 `3208b64d6bb6b03f711a3168c76efb8a66cf6c06`),
+`loop-control` (25.4 s) and `taken-lines-183` among the unit tests. This paragraph is README text added after that run.
+The recipe builds no llama test: test-backend-ops was compiled and linked in a separate llama build of the applied
+tree (its 41 LOOP_CONTROL cases run on the CPU backend there, 41/41, which proves they are found and do not abort,
+nothing about a device); the last change to `loop_control_small.cl` after that build (the gate's duplicate load of
+its row dropped) was checked by ocloc and the host replay, not by another llama build.
+
+**Card rows (written, not run), in this order** (the B60, the unit's own Environment lines with any
+`GGML_OPENCL_LOOP_CONTROL` replaced by the arm's; the unit's cache, q8_0 K and q8_0 V - the cost table above was
+taken with a q4_0 V, so its graph totals are not these arms' -, ub 1,024; `G` the published Inkling 2 Mini IQ4_NL).
+Three arms: **pre** = the series without 0226, `=f32` (the op above 8 rows only); **new** = this tree, `=f32`;
+**t2** = this tree, `=f32-t2`. About 60 minutes; about 85 if llama-bench cannot restore its depth state.
+
+*What every process asserts:* the B60 alone; no `op=LOOP_CONTROL` DOWNGRADE line from either source; new prints the
+small TAKEN line wherever it runs a graph of at most 8 rows, pre never prints it.
+
+*Row a - the device op cases* (~8 min). The dry run: 33 cases SUPPORTED (support mode lists no twin), the one-row
+case OK under `GGML_OPENCL_BOUNDS=1`. **The reds first**, on the 27 cases of 1 to 8 rows: `RED=1..4` 0/27 each;
+`RED=6` and `RED=7` 4/27 each, the four one-row cases the ones that pass. Green: 41/41 at <= 1e-6 with both TAKEN
+lines; `=f32-onewg` 27/27 with the one-launch line only. Perf (data, and a NOTE where it fails): the pair, one
+work-group and the chain at 1, 2, 4, 6 and 8 rows; expected the pair 10 to 15 us, the chain about 26 us at one row,
+one work-group 0.2 ms or more. Write-up: `a: 33 found; reds 0/27 x4, 4/27 x2; 41/41 worst x; onewg 27/27; us a run at
+1 / 2 / 4 / 6 / 8 rows: pair .., one-wg .., chain ..`.
+
+*Row b - KL against the CPU bases, pre and new* (~20 min): one-row decode (the 2k base at `-b 1 -ub 1`: every token
+its own graph), then 2k and 32k at ub 1,024. **The bar at each: new at most pre's KL + 0.03 nats and its top p at
+most 1 point below.** Expected within about 0.001 nats. The one-row new arm prints the small TAKEN line and stats
+lines with nodes == calls; the one-row pre arm prints no loop-control TAKEN line at all. Write-up: `b: T1 pre x / y %,
+new x / y %; 2k ..; 32k ..`.
+
+*Row e0 - the paths each arm takes* (~3 min; llama-bench `-v`, 2 / 3 / 4-row prompts and 8 one-row steps): pre
+prints the key `op=MUL_MAT type=f32 k=64 cols=1-4 path=generic reason=no-fast-path` (the check can see it) and no
+small line; new and t2 print the small line and no `type=f32 k=64` key. The timing rows run the same binaries and
+switches without `-v`.
+
+*Row c - the timing, before and after* (~20 min, up to 40): llama-bench `-p 4 -n 128 -r 3 -d 0,32768` and
+llama-batched-bench with 6 sequences (`-npp 16 -ntg 64 -npl 6`: every step a 6-row graph), the three arms in 3
+rotated rounds, a fresh process each, the host's load recorded.
+- **The gate, the operator's condition: one-row decode must not get slower.** new's tg median at depth 0 and at
+  32,768 at least pre's median minus pre's own range over the rounds (at least 1 %).
+- If new fails it and t2 holds it, **0226 covers 2 to 8 rows only** and the verdict says `range=f32-t2`; if both
+  fail, FAIL.
+- pp4 and the 6-row decode: data, with a NOTE unless min(new) > max(pre).
+- Expected (`inference`): tg +3 to +6 % at depth 0, less at depth; t2 level with pre at one row; pp4 and 6 rows
+  above pre (the two k=64 products leave the generic kernel, 14.2 us each at 16 rows in the warm-up graph's profile).
+- Write-up: `c: tg d0 pre a / new b / t2 c, d32768 ..; pp4 ..; 6 rows ..; range f32|f32-t2`.
+
+*Row d - the served process* (~5 min; the unit's command with the arm's binary and switch; the arm row c supports,
+then pre): the capital right; plain decode t/s over 3 counted requests (data; no request drafts); **the prompt
+tail**: a 1,027-token prompt (a full ubatch, then a last ubatch of 3 rows), 3 counted requests, its prefill time,
+with a NOTE if the arm is more than 2 % slower than pre. Write-up: `d: capital right; decode pre x, new y t/s; tail
+1,027 tokens pre a ms, new b ms`.
+
+*Row e - the DOWNGRADE lists of the served logs* (in row d's logs): the arm has **no `type=f32 k=64` key** (cols=1-4
+and, at 5 to 8 rows, 5-15 gone; 16+ and 5-15 above 8 rows are 0221's) and no `op=LOOP_CONTROL` DOWNGRADE, and no key new with 0226; pre, the control, has
+the `k=64 cols=1-4` key after the prompt tail. Both lists are written out and compared.
+
+The window body is operator-local (not in this repository); it was rehearsed against stand-ins for every tool: the
+green run and 21 failure cases (a card named wrong, a red that passes, a red that fails a one-row case, a green
+FAIL, a summary that disagrees, a missing or misplaced TAKEN line, each KL bar, the key missing in the control or
+left in the arm, a slower one-row decode with and without the fallback range, a wrong capital, a refused node, a
+kernel-fault answer, a unit that came back), each stopping at its check or, for the fallback, passing with
+`range=f32-t2`.
+
+## 0224-opencl-taken-lines-warn.patch
+
+**The 1.8.3 items' TAKEN lines at a level a served unit shows, once a process.** arcint routes libllama's and ggml's
+log through `route_llama_log` (`src/exec/backend_llama.cpp`): ERROR and WARN to its error and warn lines, everything
+else to its verbose level, which a unit started without `-v` does not print. 0211 raised the depth mix's TAKEN line
+for that reason. The lines of the 1.8.3 items, read from the applied tree (`code`):
+
+| item | line | before 0224 | since 0224 |
+|---|---|---|---|
+| 0211 depth mix | `depth_mix: TAKEN opencl f32 token-a-group` | WARN, `std::call_once` | unchanged |
+| 0212 FA GQA bias | `TAKEN src=opencl op=FLASH_ATTN indexed-bias form=gqa` | WARN, `std::call_once` | unchanged |
+| 0220 Q8_0 2D GEMM | `TAKEN src=opencl op=MUL_MAT type=q8_0 path=2d-<i8\|f16> ...` | WARN, a static bool a mode | WARN, a static `std::once_flag` a mode |
+| 0221 loop control | `loop_control: TAKEN opencl <f32\|bf16> one-launch ...` | **INFO**, a static bool | **WARN**, `std::call_once` |
+| 0222 64-pair tile | `TAKEN src=opencl op=MUL_MAT_ID type=<t> path=xt64 tile=64 skip=1` (two sites) | WARN, `std::call_once` each | unchanged |
+| 0209 view writes | no TAKEN line (its WARN is a refusal: a view write into a split tensor not performed) | - | - |
+
+So 0221's line moves to WARN, and 0220's guard becomes a `std::once_flag` (the static bool array was a data race
+when two backends launch at once; its level was already WARN). The lines' text is unchanged (the window bodies grep
+it). No default changes.
+
+Kept as they are (they are not TAKEN lines, and they print only behind an opt-in stats switch, one a graph): 0220's
+`q8_2d: graph calls=... hits=...` (`GGML_OPENCL_Q8_2D_STATS=1`) and 0221's `loop_control: graph nodes=... calls=...`
+(`GGML_OPENCL_LOOP_CONTROL_STATS=1`) stay INFO, so a served unit shows them only at `-v`. The programs' "built"
+lines stay INFO.
+
+Earlier reach lines on the Inkling path that are INFO only (out of this patch's scope, reported): 0187's
+`0187 cpy-transpose taken ne=[...]` (`GGML_OPENCL_CPY_TRANSPOSE=1`, a static bool once a process); the int8 expert
+tile's "int8 DPAS expert GEMM (MUL_MAT_ID ...) built" lines and `ggml_opencl: int8 DPAS formats: ...` (build and
+format lines, not a launch). The FA port's TAKEN lines are WARN.
+
+**Test** (`tests/python/test_taken_lines_183.py`, a `unit` ctest, device-free, `measured-here` on the recipe host's
+applied trees): every listed line's macro is one `route_llama_log` shows outside `-v`, and every call site is inside
+a `std::call_once` on a static `std::once_flag` (for 0220's line a mode, the flag array indexed by `mode`: a flag
+shared across the modes fails). Each line is matched by its full format string, so a change to its tail fails too.
+Red on the series without 0224 (aa0744b9, applied tree `78b098f2` on the pin tarball): three failures, 0221's level
+and guard and 0220's guard; two mutants of the green tree fail as well (0220 on `taken[0]`; 0221's line without its
+`n_wg`). Green with 0224 (applied tree `e26e82f8927847c0b016484dae24857888a77765` on the pin tarball, 166 patches); 0211's own test
+still passes.
+
+**0223** (the FA port's key split, in this series since 1.8.3): its new TAKEN lines (the port's two
+lines with the split's state, and `TAKEN src=opencl op=FLASH_ATTN port=fa_kern kv=<q8_0|f16> split=...` a K/V type)
+are WARN under `std::call_once`; its split-scratch growth line is WARN once a growth; its trace line is WARN a call,
+behind `GGML_OPENCL_FA_PORT_TRACE=1`. It needs nothing from 0224. `test_taken_lines_183.py` does not hold its split line
+yet, nor 0225's `kv=q8_0:q4_0` line (owed).
+
+## 0227-opencl-flash-attn-dec27.patch / 0227b-flash-attn-dec27-tests.patch
+
+**Status: on the 24 GB card the op cases, the reds, the kernels' own launch times, the served rounds, a greedy
+pair and the crossover sweep ran (on the tree before the key-count threshold), then the 77k on-against-off detector (identity run -0.000000 nats / 100 %, the one-ulp control 0.000137 / 99.751 %, the arm 0.000136 = 0.99 times the control / 99.774 %),
+and on the tree with the threshold its card check (8,191 keys on today's kernels with the ROUTE line, 8,192 on the
+arm, 8,191 forced on the arm; the 22 cases to 13,056 keys 22 of 22 at the switch's three values). The KL gate
+passed at 2k and 32k (the table at the end of this section).** Opt-in,
+`GGML_OPENCL_FA_DEC27=1`; unset, the dispatch is what it was.
+
+**The form (decided 2026-11-27, after the first card part).** `GGML_OPENCL_FA_DEC27=1` selects one kernel: the P V
+phase with the scale normalised a (32-key block, q4_0 block) by a power of two (called NORM or PVNORM below). There
+is no sub-switch. Three forms were built and measured (`measured-here`, the 24 GB card, the FA family's launch time
+a 6-row call, median (minimum) of one run, us; today = `flash_attn_gqa_dpas` + `flash_attn_f32_merge`):
+
+| | 77,297 keys | 131,072 keys | the V-floor case (nmse, bound 2e-5) | the other 28 cases |
+|---|---|---|---|---|
+| today's kernels | 2,811 (2,773) | 4,693 (4,641) | passes at its 5e-4 | 29 / 29, worst 4.8e-6 |
+| **NORM: the kernel** | **1,186 (1,134): -57.8 %** | **2,048 (1,924): -56.4 %** | **3.4e-6: OK** | 28 / 28, worst 3.3e-6 to 13,056 keys, 5.2e-6 from 32,768 |
+| F32 (P V in f32, no DPAS) | 1,793 (1,696): -36.2 % | 3,137 (2,961): -33.2 % | 3.3e-6: OK | 28 / 28, worst 3.3e-6 / 5.1e-6 |
+| f16(p 8 d), the first form | 976 (937) | 1,672 (1,651) | **4.9e-3: FAIL** | 28 / 28 |
+
+The rule set before the run: the default must be right on every input, and the cheaper correct form becomes the only
+one. The first form is wrong on the V-floor case, so it is out whatever its time. NORM and F32 are both right;
+NORM is a third faster in its own launch times at both depths, so F32 leaves the series. The record of the two
+forms that left is the paragraphs below, which describe the build that was measured: the kernel with all three
+forms and their switches `_PVNORM` / `_PV32`. That build is not in the series. The series'
+kernel is that build's NORM text with the other branches removed: offline its ISA is the NORM build's (main kernel
+md5 `a8c59f52da1f`, merge `43e3fb32fd65`, both targets). What NORM costs offline: its main kernel does not fit 256
+registers (3,648 bytes of scratch at 2 mask slots, 3,584 at 1, 4,416 at 8; no IGC recompile) - the launch times
+above are with that. The reds on the card (the NORM and F32 builds): the six fail every case they are run on; the
+red 7 fails the three odd key counts (7.02e-4 .. 3.98e-2) and passes at 4,096 keys.
+
+**The crossover (decided 2026-11-28): the arm from 8,192 keys on.** Fa_dec27 has a fixed cost of ~153 us a call against ~50 us for flash_attn_gqa_dpas, independent of the keys; below 8192 keys the dispatch keeps today's kernel. How it was
+found (`measured-here`, the 24 GB card): the served part passed (3 rotated rounds against the base series, decode
+means: depth 0 -2.4 %, 32k +3.4 %, 77k +29.5 %, 131k +32.4 %, the ranges overlapping under MTP's sampling); a
+greedy pair (temperature 0, MTP 5, 3 tasks x 2 rotated rounds, d = form - base a pair) then proved 77k (25.81 ->
+30.05 t/s, mean_d 4.24, SE_d 1.35) and 131k (15.41 -> 22.94 t/s, mean_d 7.53, SE_d 0.30) and read depth 0 level
+(42.20 -> 42.29 t/s); but the profiled 6-row verify at depth 0 had the FA family at 1.05 ms on today's kernels and
+2.61 ms on the arm (at 32k: 21.1 -> 8.6 ms). The rule set before that run: such a finding is answered by a key-count
+threshold in the dispatch, not by a revert. The sweep (the FA family's launch time a call from a profile a run, 512
+to 32,768 keys x 4 / 6 / 8 rows, today's kernels against the arm): at 4,096 keys the arm loses the 8-row case
+(+4.7 %), at 8,192 it wins every row (-68 / -46 / -44 %) and at every larger size measured. The threshold is the
+smallest measured size from which the arm wins every row - a measured point, not an interpolation:
+`FA_DEC27_MIN_KV` = 8192 in `fa_dec27_gate.h`. A call the shape's gate accepts with fewer keys is refused
+"below-crossover" and keeps today's kernels; that is the designed route, so it prints no DOWNGRADE line but one
+`ROUTE src=opencl op=FLASH_ATTN dec27=below-crossover ..` line a process. `GGML_OPENCL_FA_DEC27=2` takes the arm
+at every key count (the tests: most cases are below the threshold). The TAKEN line carries `min_kv=8192` (0 when
+forced). Device-free, red first, AS WRITTEN: the decisions check is to refuse 8,191 keys, accept 8,192 and accept
+8,191 forced (`GGML_TEST_FA_DEC27_DECISIONS=nomin` expects the call below the threshold accepted and must fail);
+the gate unit test the same, with a build without the rule (`-DFA_DEC27_GATE_RED_NO_MIN_KV`) that must fail. They were written two commits before they were first built (a card window was running and the host was
+to stay quiet); run on the recipe host since, CPU only: the decisions check rc 0 (its five crossover rows OK), its
+`nomin` mode rc 1 and its contiguous-layout mode rc 1, as they must; the gate unit rc 0 and its five red builds rc 1
+each (1, 23, 4, 15 and 1 failures by the test's own summary line: without the crossover, the stride rule, the
+extra sources, the wave bound, the row-block rule); the CPU check rc 0 on 28 cases; the text check PASS; the offline compile PASS on both targets
+with the seven red builds, the main kernel's ISA unchanged by the threshold (md5 `a8c59f52da1f`: the dispatch
+moved, not the kernel). The first run of the CPU check failed, and that is on the record: the crossover's own case
+of 8,191 keys has an odd key count, and the first build's mask read moves it by 7.95e-5, 7.9 times its bound and
+under the 10 the check asks of the cases that are there to catch that read. The case is in the list for the
+dispatch; the check now names it and does not ask the figure of it (a card would still fail the case on that
+read). Two eval cases, 8,191 and 8,192 keys at 6 rows, carry the rule to the card: with the switch at 1 the first
+runs on today's kernels ("[FA_DEC27] below the crossover", no launch of the arm), the second on the arm. **The
+threshold's card check passed (the status above).** **From the threshold on, every run that tests the arm - the op cases,
+the seven red builds, the perf case of 4,096 keys - needs the switch at 2:** at 1 every case below 8,192 keys runs
+today's kernels, so a red build would pass without the arm in the run and the perf case would time
+`flash_attn_gqa_dpas`. In the greedy pair the answers were the same in both rounds within an arm (9 of 9 each) and the same
+between the arms in 8 of 18: the arm is not bit-exact with today's kernels, and draft accept moved with the
+answers (77k: 44.9 -> 39.0 %); the speed gain is measured with that in it.
+
+Also from that run (`measured-here`): the cache question - at 8 rows NORM moves 492 GB/s gross (6 readers x 77,297
+keys x 1,664 B in 1,567 us), above the card's 456 GB/s read rate, so the cache serves the other tiles; the split
+rule's 32 is the fastest at 77,297 keys (8: 15,725, 16: 14,692, 32: 14,277, 64: 14,481 us wall, the first form); at
+4,096 keys 32 splits of 4 blocks ran 4.8 % faster than the rule's 8 (1,092 against 1,147 us wall) - a later item,
+not in this patch.
+
+**What it is for** (`measured-here`, the B60, the dense 27B hybrid as the agent unit serves it: 16 attention layers,
+head size 256, 24 query heads on 4, K q8_0 : V q4_0, MTP 5, so a verify is 6 rows). The agent's turns sit at a median
+depth of ~77k tokens. There `flash_attn_gqa_dpas` and its merge are 40.4 % of a 115-ms 6-row verify graph, and
+55.2 % of 167 ms at 131k; the kernel moves the cache at 30 to 48 GB/s, 6.5 to 10 % of what the card reads. It converts
+K and V to f16 a 32-key tile into local memory, with three barriers a tile; the 42 KB of local memory let one
+work-group run a core, 10 of a core's 32 threads.
+
+**What it adds.** A decode / verify kernel for **4 to 8 query rows over a q8_0 K and a q4_0 V at head size 256,
+both read in place** (`kernels/flash_attn_dec27.cl`), its pure gate and split rule (`fa_dec27_gate.h`), and the launch.
+
+- **The reads are the FA port's** (0199q1's q8_0 K, 0225's q4_0 V, `flash_attn_port.cl`): raw cache bytes by 2D block
+  reads, the key in the lane for K and the byte column in the lane for V; codes and nibbles become f16 by integer
+  operations on whole dwords (`0x6400 | x`), each block's scale multiplies in f32. No local memory, no barrier, no K
+  or V value rounded before its product.
+- **The class is today's**: Q goes through the DPAS as f16, as `flash_attn_gqa_dpas` has it at 4 to 8 rows. K's
+  codes are exact where today's kernel rounds `code x d` to f16. For V, p is rounded to f16 and then `p 8 d` once
+  more, where today's kernel rounds p and `(n - 8) d` each. Nothing is quantized to int8 (the decision of
+  2026-11-26).
+- **The rows.** A query row of a kv head is a (query head, token) pair, in `flash_attn_gqa_dpas`'s order. A
+  sub-group (one thread) owns 8 of them, a tile, and all 256 output columns: at 6 rows 5 tiles a kv head (36 rows),
+  at 4 rows 3, at 8 rows 6.
+- **Q** is re-read a key group from an f16 scratch that a prepass writes once a call (4,096 bytes a tile, already in
+  the lane order K's codes come out in, with the accumulator starts `-1152 sum q`). A tile's output is 128 of the
+  256 registers, so its Q (64 more) does not stay in registers: `flash_attn_dpas2`'s finding at this head size.
+- **The keys are split across threads**, each split with its own online-softmax state, and a merge kernel joins
+  the states (0045's form). The rule fills **one wave**: the most splits whose threads fit the device's (32 a core
+  at 256 GRF), stepped down to a thread count that is a multiple of the core count, and never less than 16 blocks
+  (512 keys) a split. On the B60 at 6 rows: 32 splits, 640 threads, 2,416 keys a split at 77k; 8 splits at 4,096
+  keys. At 4 rows 50 splits (600 threads), at 8 rows 25 (600).
+- **The mask** is read as runs of 16 halves, one run a token a tile holds (2 at 24 heads on 4), not a key at a time.
+- **The dispatch** asks the gate right after the port's check. An accepted call is three launches (the prepass,
+  the split kernel, the merge).
+- **Only the calls the model emits with 4 to 8 rows.** A 9 to 64-row call is cut by the dispatch into blocks of up
+  to 8 rows that re-enter it; such a block has a verify's shape, and the arm does **not** take it
+  (`fa_dec27_gate_call`, reason `row-block`): that would be a second path, with a prompt's shapes, that the cases
+  and the card rows below do not cover. Those calls keep today's kernels until they are covered. A call
+  of the arm's kind that it does not serve prints `DOWNGRADE src=opencl op=FLASH_ATTN dec27=declined reason=..`
+  (or `dec27=not-built ..`) once and keeps today's kernels; a 1-row step, a prompt and any other cache type are not
+  its kind and print nothing.
+- **The TAKEN line**, WARN once a process: `TAKEN src=opencl op=FLASH_ATTN dec27=in-place kv=q8_0:q4_0 head=256
+  grf=256 n_q=.. n_kv=.. kv_heads=.. tiles=.. mt=.. split=.. blocks=.. threads=.. wave=.. minblk=.. force=..
+  pv=f16|norm|f32` (the form of the P V phase; a red build adds ` RED-BUILD-WRONG-ANSWERS`).
+
+**The gate** refuses, each with its reason: another K/V type pair (`kv-type`), another head size (`head`), fewer
+than 4 or more than 8 rows (`rows`), a block of the row-block split (`row-block`), more than one stream, a sink, a page table, a ring, an indexed bias or the
+port's sources (`extra-sources`), ALiBi, a softcap, a mask that is not f16 with one head, and the strides the reads
+cannot take: a K row pitch below 332 bytes or off 16, a V row pitch below 204 or off 16, a head's first byte off
+the 4-byte grid, a backend alignment that is not a multiple of 64. The model's lines pass: q `[256, T, 24]` nb
+`[4, 24576, 1024]`, K `[256, n_kv, 4]` nb `[34, 1088, 272]`, V nb `[18, 576, 144]` (its graph export, a fixture of
+the gate's unit test).
+
+**Switches.** `GGML_OPENCL_FA_DEC27=1` turns the arm on for calls of 8,192 keys or more (`FA_DEC27_MIN_KV`, the
+measured crossover; a shorter call keeps today's kernels); `=2` turns it on at every key count (the tests, the red
+builds, a perf case below the threshold). `_SPLIT=N` sets the split count, `_MINBLK=N` the least
+32-key blocks a split walks (unset 16), `_CU=N` the compute units the wave is computed from, `_TRACE=1` logs a line
+a call. `_RED=1..7` builds a red kernel (the tests only, with the switch at 2): 1 takes V's scale from the next block, 2 drops the call's
+last key, 3 skips the first block of every split from the second on, 4 merges the states without their maxima, 5
+applies K's scale twice, 6 leaves out the `1 / c` that brings O back from a block's scale, 7 block-reads a mask
+run whatever its pointer.
+
+**The record of the three forms** (the measured build with all three; the series has NORM alone, see "The
+form" above). **The P V phase has three forms, and the first is not the one to adopt.** The kernel was written with 0225's scale in
+P, `pe = f16(p d 8)`. That keeps `p d` inside f16 from above, not from below: f16 has 11 bits down to 6.1e-5 and none
+below 6e-8, and the floor is on the product `p 8 d`, not on d alone. A key whose `p 8 d` is small loses bits or
+vanishes while the denominator still counts it. Today's kernel does not have that floor on V (a subnormal scale times
+an integer nibble is exact in f16); it shares only the floor on p (p is an f16 operand there too, gone below 3e-8).
+The default must be right for every input, so the f16 form stays in the patch as the time reference only, and two
+candidates are built beside it; the cheaper correct one becomes 0227's only form after the card window, the other
+is dropped.
+
+- **NORM** (`GGML_OPENCL_FA_DEC27_PVNORM=1`): the scale normalised a (32-key block, q4_0 block) by a power of two.
+  `c = 2^-e`, e the binary exponent of the largest `|d|` among the 32 keys; `pe = f16(p d c)`; O is taken to that
+  scale, through the two DPAS, and back (`1 / c`) in f32. Exact powers of two: only the rounding point moves, to 11
+  bits under the 32 keys' largest scale. p is still an f16 operand, as in today's kernel. A scale that is inf or
+  NaN is not normalised.
+- **F32** (`GGML_OPENCL_FA_DEC27_PV32=1`): V out of the f16 DPAS altogether. For each key, q4_0 block and row the
+  weight `p d` is a float (p in f32 too: this form has no f16 operand in P V); the key's nibbles come out of the same
+  byte read by shifts, become floats, and `O += w (nibble - 8)` is 16 multiply-adds a (key, block). 32 keys x 8
+  blocks x 16 multiply-adds a key block where the DPAS forms have 48 DPAS.
+
+The rounding of the P V phase alone, 131,072 keys (`dec27_kernel_model.py`, NMSE against a double sum,
+`measured-here`, a model):
+
+| the row's weights | V block maximum | f16 `f16(p 8 d)` | NORM | F32 | today's `f16(p) f16(v)` |
+|---|---|---|---|---|---|
+| flat, p in (0.5, 1] | 1 | 8e-8 | 8e-8 | - | 7e-8 |
+| | 1e-4 | 1.1e-7 | 8e-8 | - | 5e-8 |
+| | 1e-5 | 6.8e-6 | 1.1e-7 | - | 4e-8 |
+| | 1e-6 (the V-floor case) | **6.2e-4** | 5e-8 | lane model: 7e-9 | 4e-8 |
+| a dominant key over a tail at p 1e-6 .. 1e-3 (the tail 19 x the key) | 1 | 1.1e-9 | 1.1e-9 | 3e-11 | 1.6e-8 |
+| | 1e-1 | 1.4e-8 | 2.2e-9 | 4e-11 | 5e-8 |
+| | 1e-2 | 4.7e-7 | 9e-10 | 3e-11 | 2e-8 |
+| the same, the tail at p 1e-7 .. 1e-5 (0.28 x the key) | 1e-2 | 2.2e-7 | 4e-10 | 3e-11 | 2e-8 |
+
+So the f16 form falls off where `p 8 d` reaches f16's subnormals: with weights near 1 that is block maxima below
+~1e-5; under a dominant key with a deep tail it is already 20 to 500 times NORM's error at block maxima of 1e-1 and
+1e-2 (still below the op cases' bound there, which is why only the V-floor case shows it red). NORM stays at today's
+class everywhere; F32 is below both.
+
+**Both candidates spill at 256 registers** (ocloc 26.27.1, bmg-g21 and bmg-g31, `tools/ocloc_fa_dec27.sh`): NORM's
+main kernel 3,648 bytes of scratch (4,716 instructions against the f16 form's 3,744, 80 DPAS), F32's 2,560 bytes
+(11,111 instructions, 32 DPAS). Neither is IGC's retry build with rolled loops (no `_1_` dump, the DPAS counts are
+the unrolled ones). The f16 form's ISA is unchanged by the two (md5 b83a228636f4). What was tried for NORM without
+success: the scales loaded once for both the exponent and P (3,904 bytes), a pass of its own for the exponents
+(3,456), a uniform denominator to free 8 registers (3,008); the kernel's output alone is 128 of the 256. So a card
+time of either candidate carries its spill.
+
+**Context, deciding nothing:** the V blocks of this model on the CPU
+(`contrib/refkernels/dec27-fa/v_scale_hist.cpp`, the dense 27B hybrid at Q5_K_M, 1,024 tokens of C++ source, the 16
+attention layers' V projections, 1,572,864 blocks of 32; `measured-here`): block maxima from 0.19 to 124, median
+2.4, the lowest 0.1 % at 0.35; none below 0.1. On such V the f16 form's floor is the floor on p that today's
+kernel has too.
+
+**How it differs from the Inkling port** (0193-0199, 0223, 0225), whose reads it takes:
+
+| | the port | this arm |
+|---|---|---|
+| calls | a prompt, 9 rows and more, an indexed bias, positions, per-query sinks | 4 to 8 rows, an f16 mask, no bias and no sink |
+| head size | 128 | 256 |
+| a tile | 8 rows of one query head | 8 (query head, token) rows of a kv head: 5 threads at 6 rows where a tile a head would be 6 |
+| Q | held in registers, read from the op's f32 Q (no prepass) | re-read a key group from an f16 scratch (a prepass launch): the output takes 128 registers |
+| K, a key group | 5 dword reads (34 dwords) | 9 (68 dwords), three in flight |
+| the visible keys | group classes and positions, blocks skipped | the mask, runs of 16 halves a token; no block is skipped |
+| a work-group | the query heads of a kv head | one sub-group |
+| the split | opt-in; the fewest splits with a wave 95 % full, 128 blocks a split at least, 16 at most; unsplit calls write the output themselves | always a state and a merge; one wave, 16 blocks a split at least |
+
+The split differs from the port's rule because the two calls differ: a prompt has a thousand work-groups before
+any split and the port splits to fill a ragged wave; a 6-row call has 20 threads a split and needs 32 splits to
+occupy the card at all.
+
+**Deviation from the reference mechanism of today's kernel: the K/V read of a kv head is shared through the
+cache, not in registers and not in a staged copy.** The reference is NInfer's small-T form
+(`src/ops/softmax_attention/kernels/causal/bf16/` (NInfer `64d10fbf`; there is no `small_t_bf16.cuh` at that commit), `code`), which `flash_attn_gqa_dpas` follows: one work-group
+reads K and V once, into shared memory, for every row of the kv head. Here the 8 rows of a tile share a read in
+registers, and the tiles of a kv head (5 at 6 rows, 3 at 4, 6 at 8) each issue the read themselves. The reason: one
+read in registers for all 36 rows of a 6-row call needs every tile's output in one thread, and 256 registers hold
+one tile's (128 of them); a staged copy is what the arm removes (local memory, the barriers, one work-group a
+core). It follows the other reference instead, the port's, where the query heads of a kv head read the same keys
+side by side. Whether the cache serves the other tiles' reads is a card question, and the card rows answer it two
+ways (row 6): the split kernel's time at 4, 6 and 8 rows over the same keys (3, 5 and 6 readers of each byte), and
+its time a key against the cache's size in bytes. If the cache does not serve it, the choice between this arm and
+a staged read is the operator's, with the measured price of each side on the record.
+
+**Without a device** (`measured-here`, the recipe host):
+
+- **ocloc 26.27.1**, bmg-g21 and bmg-g31 (`tools/ocloc_fa_dec27.sh`): the three kernels at 256 GRF, no scratch, no
+  retry dump, no local-memory send (the f16 form; the two candidates' main kernels spill, above). The main kernel a key block: 80 DPAS (32 for S, 48 for P V with its two bias
+  sums a block) and 46 2D block loads (K 18, Q 16, V 12), 36 other loads. Its two flag registers are spilled to a
+  general register (2 stores, 4 loads; not scratch). The five red builds each change the ISA. One set of Q reads
+  for both key groups of a block (8 instead of 16) spilled 3,264 bytes on both targets and is not in the kernel.
+- **The kernel a lane at a time** (`contrib/refkernels/dec27-fa/dec27_kernel_model.py`, on raw cache bytes from
+  ggml's quantizers, against a double-precision attention on the same blocks): 5e-8 to 8e-8 at 4 to 8 rows, 24
+  heads on 4 and 16 on 2, 1 to 4 splits, a split with nothing visible; every output cell written once. The five
+  reds move the answer by 1e-2 to 2.
+- **The kernel's text against the model** (`contrib/refkernels/dec27-fa/dec27_text_check.py`): the hand-written K
+  table (9 reads, 4 pairs of 17 dwords, each of the head's 68 dwords once) parsed out of the kernel; its lane maps
+  cut out, compiled on the host and compared with the model's; the three parameter lists against the launch's
+  `clSetKernelArg` sequences. PASS; two table entries swapped: rc 1.
+- **The gate unit** (`contrib/refkernels/dec27-fa/dec27_gate_test.cpp`, on the model's two FLASH_ATTN_EXT export
+  lines): green rc 0; the lines as exported (1 and 512 rows) refused `rows`, the decode line at 4 to 8 rows
+  accepted at 4,096, 77,297 and 262,144 keys, 32 bent calls refused with their reasons (the op's last source slot
+  among them), an 8-row block of the row-block split refused, the split table, and the crossover (8,191 keys
+  refused `below-crossover`, 8,192 accepted, 8,191 forced accepted). Red, five builds, rc 1 each, the failures as the test's
+  summary line counts them (failed expectations, the run on the head with the threshold): an f16 cache's
+  head-stride rule (23: the model refused; 19 before the crossover's four accepted calls were in the test), a rule
+  that looks at the page table only (4: a bias, the port's sink and the last slot accepted), the split without the
+  wave bound (15), the gate without the row-block rule (1), the gate without the crossover (1: 8,191 keys accepted). The header's slot numbers are checked against ggml-impl.h by static_asserts in the backend.
+- **test-backend-ops** (0227b): 28 cases in the model's layout (26 until the crossover's two, 8,191 and 8,192 keys), the mask as served, one in a layout the gate
+  refuses, and two of 12 and 16 rows, whose row blocks the arm must not take. Among the 26: 13,056 keys at 6 rows
+  (25 splits on 160 compute units, the 25th past the call's blocks: a split that walks nothing; 15 served depths
+  have one), 8,960 cells holding 8,705 tokens (the cache pads to 256: a last split hidden from every row but one),
+  131,072 keys (where the kernel is 55 % of a verify), and the V-floor case. A case the arm does not serve (the
+  switch unset, the refused layout, more than 8 rows) runs on today's kernels at their bound (5e-4) and fails if
+  the arm launched for it. `GGML_TEST_FA_DEC27_DECISIONS=1` rc 0 (every case through the gate, the split for both
+  cards with its empty splits named, the row blocks refused), `=red` rc 1. `GGML_TEST_FA_DEC27_CPU=1` rc 0, 26
+  cases: the CPU backend, which quantizes Q to q8_0, stands up to 2.9e-6 from the double reference to 13,056 keys
+  and 2.9e-6 to 4.7e-6 from 32,768 to 131,072; a dropped last key moves these cases by 7.3e-4 to 3.4e-2 and a
+  lost seam block a split by 1.35e-3 to 5.8e-2 (131,072 keys: 1.35e-3, 68 times its bound).
+- **The model on the new shapes:** the empty split and the hidden padded tail 8e-8 from the reference, each caught
+  by the lost-seam red (4e-2, 5e-2). The three forms lane by lane at 2,085 keys: on the cases' fill 8e-8 (f16 and
+  NORM) and 7e-9 (F32); on the V-floor fill f16 2.6e-3 (it fails), NORM 6e-8, F32 7e-9. Red 6: NORM without its
+  `1 / c` 2e29 or NaN, F32 without the key's scale 5e2 and 5e14. NORM with its operand kept to 4 bits: 5.8e-4 on
+  the V-floor case (the case can fail).
+- **The bound against the CPU, stated before any card run, for a case on the arm:** 1e-5 below 16,384 keys, 2e-5
+  from there. Two levels because the CPU's own distance from the double reference grows with the depth and the
+  card's kernel adds its rounding; 2e-5 is still a bound there because the lost-key reds sit far above it (1.35e-3
+  at least from 32,768 keys on).
+
+**The first card run and what it found** (`measured-here`, the 24 GB card; the cause from the dumps, off the
+card). The dry run of the first card part stopped at its first case: the first build stood 7.02e-4 from the CPU at
+1,013 keys and 6 rows (bound 1e-5). A diagnosis run (the test-only `contrib/llama.cpp/replay/fa_dec27_diag.diff`:
+the error a (token row, query head), both outputs dumped, a key-count sweep) gave:
+
+| keys (6 rows) | first build, all three forms and split 1 alike | today's kernels |
+|---|---|---|
+| 6, 992, 1,008, 1,012, 1,014, 1,024, 1,040, 1,056, 4,096, 8,960, 13,056, 32,768 | 1.3e-7 .. 3.3e-6: OK | 1.6e-7 .. 2.9e-6 |
+| 37 | 8.81e-3 | 1.4e-6 |
+| 1,009 | 3.32e-3 | 2.8e-6 |
+| 1,013 (4 / 5 / 6 / 7 / 8 rows; 2 x 8 heads) | 7.08e-4 / 5.89e-4 / 7.02e-4 / 5.61e-4 / 1.59e-3; 1.10e-3 | 2.7e-6 .. 2.9e-6 |
+| 1,023 | 7.39e-4 | 2.9e-6 |
+| 2,037 | 5.47e-4 | 3.0e-6 |
+| 77,297 | 3.97e-2 | not run |
+
+Every odd key count fails and every even one passes; the three forms and the split forced to 1 give the same
+figures; in a failing case the odd token rows carry the error in every head and column chunk, the even rows are
+clean (3e-6). The cause is one line: the mask run's 16-half block read (`intel_sub_group_block_read_us`). The
+mask is f16 `[n_kv, rows]`, so an odd row's run over an odd key count starts 2 bytes past a 4-byte boundary, and
+on the card such a read gives its odd lanes the cell two before their own. With exactly that read a
+double-precision reference stands 4.4e-7 from the card's dumped answers in every row (1,009, 1,013, 1,023 and
+2,037 keys; as written 5.4e-4 .. 3.3e-3), and the device-free check's figure for it (`GGML_TEST_FA_DEC27_CPU`,
+"a mask run block-read off 4 bytes") gives the card's numbers: 7.07e-4 / 5.89e-4 / 7.01e-4 / 5.60e-4 / 1.59e-3 at
+1,013 keys, 1.10e-3 on 2 x 8 heads, 8.81e-3 at 37, 3.97e-2 at 77,297 (the card: 7.08e-4 / 5.89e-4 / 7.02e-4 /
+5.61e-4 / 1.59e-3, 1.10e-3, 8.81e-3, 3.97e-2). The figure is divided by the read's own answer squared, as the
+harness divides a card's error by the card's output; over the CPU's output it reads 4.13e-2 at 77,297 keys, a
+4 % difference that is this normalisation and no second effect.
+The even rows also show the arm's own arithmetic on the card: 4.4e-7 from the double reference (the lane model
+said 5e-8 .. 9e-8; the CPU backend stands 2.8e-6 from it).
+
+**The fix:** a run that is not on 4 bytes is read a key at a time (`mal[]`); the block read stays for every other
+run, which is every run of a served call (the cache's key counts are multiples of 256). Offline the fixed main
+kernel compiles at 256 registers without scratch on both targets, and the red build 7
+(`GGML_OPENCL_FA_DEC27_RED=7`: the block read whatever the pointer) has the ISA of the first build's kernel
+(md5 `b83a228636f4`): the red is the kernel that failed. The fixed kernel passed the card rows below.
+
+**Why the lane model did not see it:** it took the mask by index (`mask[row, key]`: what the kernel means), not
+by address, so a read's alignment did not exist in it; the case (1,013 keys) was there, the device's read was
+not. Since then: the model reads the mask run by address with the card's measured behaviour and must fail the
+first build's read at an odd key count (0.4e-3 .. 8e-3 on its own fills) while the kernel's guard passes; the
+text check names every block read and write by pointer in the kernel (three: the mask run's under its guard,
+the split state's on float cells) and fails on a new one until its pointer's alignment is shown; the CPU check
+asks the device figure of every case with an odd key count (11 of the 28; a twelfth, the crossover's 8,191 keys, is named and not asked) to be above 10 times the bound.
+What stays unmodelled: the 2D block loads' own contract (their bases are on 64 bytes by the gate) and the
+DPAS's rounding - the even rows' 4.4e-7 on the card is the evidence for those, not the model.
+
+**The card results** (`measured-here`, the Arc Pro B60 capped at 165 W, the dense 27B hybrid at q8_0 K : q4_0 V,
+MTP 5; each row with its bar and what was run):
+
+| row | bar | result | what was run |
+|---|---|---|---|
+| the op cases and the red builds, the fixed kernel | every case on the arm inside its bound, the V-floor case among them; each red fails | PASS (the f16 form of the P V phase, run as the reference: its V-floor case FAILS at 4.9e-3, as expected) | test-backend-ops, the cases of the model's layout, the switch off and on, and the red builds |
+| the kernels' own launch time, a 6-row call | the arm against today's kernels (`flash_attn_gqa_dpas` + `flash_attn_f32_merge`), +-2 % counts as level | 77k keys 2,811 -> 1,186 us, 131k 4,693 -> 2,048 us | a profiling build, the sum of the family's kernel medians over one run, 77,297 and 131,072 keys, 6 rows |
+| KL, the gate, 2k (6 chunks) | within +0.03 nats and 1 point of the off arm, against the CPU base, `-b 6 -ub 6` | off 0.001817 / 99.039 % -> the arm 0.001803 / 99.055 % (-0.000014 nats, +0.016 point); the base series' build equals the off arm to every digit | perplexity, 6 chunks of 2,048 tokens, `-b 6 -ub 6`, the CPU base on the same chunks |
+| KL, the gate, 32k | the same | off 0.001764 / 99.029 % -> the arm 0.001769 / 99.097 % (+0.000005 nats, +0.068 point) | perplexity, 1 chunk of 32,768 tokens, `-b 6 -ub 6`, the CPU base on the same chunk |
+| served decode, 3 rotated rounds | the 77k row counts | depth 0 -2.4 %, 32k +3.4 %, 77k +29.5 %, 131k +32.4 % (the tree before the threshold: the depth 0 row is why there is one) | the served route, prompts at depth 0 / 32k / 77k / 131k, the base series against the arm |
+| a greedy pair | the same answers within an arm | 77k 25.81 -> 30.05 t/s, 131k 15.41 -> 22.94 t/s, depth 0 level | the served route, greedy, two rounds an arm at depth 0, 77k and 131k |
+| the crossover sweep | the smallest key count from which the arm wins at 4, 6 and 8 rows | 4,096 keys lose at 8 rows (+4.7 %), 8,192 win (-68 / -46 / -44 %): the threshold | the FA family's launch time a call at 4 / 6 / 8 rows over a ladder of key counts, today's kernels against the arm |
+| KL at 77k, the detector for a lost tail (no gate) | the arm's KL against the off arm's own logits at most 2 times a one-ulp control's, top-1 not more than 0.5 point under it | the identity run -0.000000 nats / 100 %, the control 0.000137 / 99.751 %, the arm 0.000136 = 0.99 times the control / 99.774 % | perplexity at 77,824 tokens, `-ub 6`, the off arm's own logits as the reference |
+| the threshold's check | 8,191 keys on today's kernels with the ROUTE line, 8,192 on the arm, 8,191 forced on the arm | PASS; the 22 cases to 13,056 keys 22 of 22 at the switch's three values | test-backend-ops on the tree with the threshold, the switch unset, 1 and 2 |
+
+How the rows were taken:
+
+- **KL, the gate (the operator's bar).** Decode-shaped forwards (`-b 6 -ub 6`: every forward is a 6-row call; a
+  batched arm runs the prompt kernels and is blind to the arm), paired on the same chunks. The reference arm is
+  the tree's own binary with the switch unset; that its off path is the base series' is the third figure of the
+  2k row.
+- **KL at 77k.** There is no CPU base at that depth (~60 GB of RAM and hours). The off arm writes its own logits
+  at 77,824 tokens; the arm is compared with them, and so is a control: the off arm with one ulp of noise in the
+  attention's own output at every 4 to 8-row call (`contrib/llama.cpp/replay/fa_noise_control.diff`, test only,
+  never in the series), the same op, the same chunks. The hook is a custom op on the CPU, so the control's graph
+  has a CPU island after every such attention; an identity run of the same hook (the output copied unchanged)
+  shows what the island alone does and the card's own run-to-run difference: nothing, on this card and run.
+- **The served rows** are the base series against the arm, the TAKEN line in the arm's log and no `dec27=`
+  DOWNGRADE key.
+
+Not measured: micro-batch 1 (a 1-row call is not the arm's: it takes 4 to 8 rows, so that path is today's kernels
+by the gate; the gate unit asserts the exported 1-row decode line refused "rows"), any card but the Arc Pro B60, and any model but the dense 27B hybrid at these cache types.
+
+## 0214-inkling2-dspark-target-taps.patch / 0215-dflash-inkling2-dspark-drafter.patch / 0216-speculative-dspark-markov-context.patch
+
+**Renumbered and rebased** (2026-11-25): written as 0210-0213 on `c2d1fc70`, now 0214-0217 on development
+`f81d6175`, where 0210 is the tokenizer's `ignore_merges` patch and the 1.8.3 branches hold 0211-0213. 0215, 0216
+and 0217 are byte-identical to the old 0211-0213. 0214 (the old 0210) was re-cut: 0206 rewrote
+`llama_model_inkling2::graph::build_output` (the depth mix can fold the output norm), and the old hunk no longer
+applied. The last feature is taken after that norm, whichever form it has: with the folded depth mix
+(`GGML_OPENCL_DEPTH_MIX` on) it is the op's own output `om`, not the reshape view of it the lm head reads,
+because ggml-alloc frees a view's source when the view's consumers are done even if the view is marked as an
+output (`ggml_gallocr_free_node` checks the flag of the node it frees, the source; `code`). Without the fold it
+is the norm node, as before. Write-trees and figures below were taken on the old numbering and base, without the
+depth mix; the renumbered series is checked by its own recipe run, and the CPU acceptance check is owed again
+on it with the depth mix on and off. The applied series (`git apply` of 0001-0217 on the extracted pin, then
+`git init` + `git add -A`): write-tree `60cb0c007defebe736429bcd6ccb640f990398d4`.
+
+Inkling 2's own speculative drafter (DSpark, the `mtp.safetensors` of the publisher's checkpoint) on the
+pin's stock `--spec-type draft-dspark`. Written and first checked on the CPU; arcint's own driver and the card runs
+are in 0218's and 0241's sections.
+
+**Reference followed** (`code`): llama.cpp PR #32218 "feat: Inkling 2 DSpark support" (open; head
+`9f57b445`, by Xuan Son Nguyen, Piotr Wilkin and ruixiang63), 974 commits ahead of the pin. Its hunks
+are ported into the pin's layout: the pin keeps DFlash and DSpark in one `src/models/dflash.cpp` and
+one driver struct in `common/speculative.cpp`, upstream has since split both. Licence of the ported
+code: MIT, as llama.cpp (the PR is a contribution to that project; head
+`9f57b4453570c6a5fef01fec8e65a44d783a63e0`); `THIRD_PARTY.md` lists it, and the converter carries the
+notice.
+
+**Opt-in.** Nothing changes unless a DSpark drafter with `dflash.has_markov_context` is loaded:
+the taps are pointer assignments that become graph outputs only when a drafter enables
+`llama_set_embeddings_layer_inp`; the mask flag defaults to off; the new tensors are optional.
+
+What each patch carries:
+
+- **0214, the target taps** (`src/models/inkling2.cpp`, `inkling2-loop.cpp`). `res->t_layer_inp[v]` is the
+  residual stream at the input of layer visit `v`, and `t_layer_inp[n_layer]` the final norm output of
+  every token, taken before `inp_out_ids` selects rows. In the looped model a visit is not a cache slot:
+  visits count in execution order (prelude, then each pass over the core, then the coda), 48 for
+  Inkling 2 Mini, and the drafter's `target_layers` are `[5, 23, 41, 48]`. An assert checks that the
+  visits add up to `n_layer`.
+- **0215, the drafter graph** (`src/models/dflash.cpp`, the arch tables, `llama-batch.cpp`, the attention mask).
+  - Loader: `dflash.has_markov_context`; per layer `ctx_mix` `[4]`, `ctx_norm`, `attn_k_ctx`, `attn_v_ctx`,
+    `attn_k_ctx_norm`; at the root `joint_proj` `{2*n_embd + 2*R, 3*R}` with its bias, `markov_ctx_mix`,
+    `markov_ctx_norm`, `mask_embd` `{n_embd, block_size - 1}`, `markov_w2.bias`, `token_embd_norm`. `fc`
+    and `enc.output_norm` are optional for such a drafter.
+  - Injection: no shared encoder. Each layer mixes the four raw target features itself,
+    `rms_norm(sum_i ctx_mix[i] * target_i) * ctx_norm`, and writes `k_ctx` / `v_ctx` of it into its cache.
+    The same mix with the head's weights (`f_rnn`) goes out as `h_nextn`.
+  - Block input: the anchor's token embedding through `token_embd_norm`, then one mask embedding per
+    draft slot (the mask token id is not used).
+  - The recurrent Markov head. The pin had only the first-order head (`bias = W2 * W1[prev]`). Now, per
+    block position, `joint_proj([state, W1[prev], hidden_i, f_rnn])` gives a gate, a candidate and the
+    Markov vector; `state = gate*state + (1 - gate)*cand`; the logits are
+    `softcap(lm_head(hidden_i) + W2*markov + b2)`, and the argmax is the next `prev`.
+  - A padded lm head borrowed from the target is cut to the vocabulary.
+  - Mask: `swa_block_uniform`. Every query of a block uses the sliding window of the block's first token,
+    so the block sees the trained window before the anchor.
+  - `f_rnn` reaches the head as the per-token state (`embd_state`) of the anchor row.
+- **0216, the driver** (`common/speculative.cpp`). It keeps `f_rnn` of the last `block_size + 1` injected
+  positions per sequence, hands the one of the token before the block to the anchor row, and drafts
+  nothing when that row was not injected.
+
+**Deviations from #32218**, each `code`:
+
+1. **Greedy drafting only.** #32218 also draws each block token in the graph at the request temperature
+   (`--spec-draft-sampling probabilistic`: top-64 candidates, an in-graph draw, the packed `q` rows for
+   rejection sampling). That part is not ported. Reason: the approved step is the greedy CPU check, and
+   the draw needs the verifier's dense-`q` lookup, which the pin does not have (upstream added it
+   during #32218's review after a 4e10-comparison stall). With this port a positive temperature drafts
+   the argmax chain. **Open, the operator's call** before any sampled serving.
+2. **Host features only.** Upstream can read the target's layer inputs from a device buffer
+   (`embd_row`); the pin has only the host copy, as its other DFlash drafters use.
+3. **The mask flag** is `p1 := the sequence's lowest position in the ubatch` in the sliding-window
+   test, not upstream's "reuse the first token's row". For a contiguous non-causal block the two are
+   the same mask (`inferred`).
+4. **The converter** is `tools/inkling2_dspark_to_gguf.py`, numpy only (the recipe host has no torch).
+   It writes #32218's tensor names, shapes and metadata; the tokenizer metadata is copied from a
+   target GGUF. `markov_w2` is stored as f32 (a float64 product has no bfloat16 source).
+
+**The drafter's origin.** `thinkingmachines/Inkling-2-Mini` (Hugging Face, revision `7a67ae23`):
+`mtp.safetensors`, 635,801,416 bytes, sha256
+`7c3b651317f01f73bcf4e1dceba66ef8b7e1a1eac6bc171e882e690a4b10a1d2`, 54 bfloat16 tensors, safetensors
+format; Apache-2.0 with the publisher's Model Acceptable Use Policy. The lm head and the embedding norm
+come from the same checkpoint's `model-00001-of-00001.safetensors` (sha256 `65e60f51...`), where both
+are plain bfloat16.
+
+### The CPU check: prediction and criteria, written before the run
+
+Run: the pin's stock `llama-speculative-simple`, CPU, `--spec-type draft-dspark --spec-draft-n-max 5`,
+greedy (`--temp 0`), target Inkling 2 Mini IQ4_NL, the converted drafter, the 4,096-token fixture prompt
+(prompt-id digest `400a7dd1...`), 256 tokens. The pin's tokenizer reproduces the fixture's ids from the
+prompt text (`measured-here`, 4,096 of 4,096).
+
+The reference on this prompt (vLLM on the 24 GB card, `measured-here`): mean acceptance length 4.52 /
+5.24 / 5.02 at draft max 5, counted as tokens per verification step with the target's own token.
+
+**Prediction** (`inference`):
+- tokens per verification step 4.0-5.3; as `llama-speculative-simple` prints it, `n_accept / n_drafted`
+  0.60-0.86. The target here is IQ4_NL, the reference's an exl3 quant, so the two targets do not agree
+  on every token and the figure can sit under the reference's;
+- the generated text equals plain greedy decoding;
+- no speed claim: a CPU run prices nothing on the card.
+
+**PASS** needs both:
+1. tokens per verification step within 4.0-5.3 (accepted drafts per step 3.0-4.3);
+2. the 256 generated tokens byte-equal to plain greedy decoding (`llama-completion --temp 0`) on the
+   same prompt and the same binary tree.
+
+**Reds, each must FAIL:**
+- R1, the tap shifted by one visit (each `t_layer_inp[visit++]` assigned after its layer, so the
+  drafter reads visits 6 / 24 / 42): tokens per step must fall under 2.0;
+- R2, no rollback (`n_rs_seq = 0` and the checkpoint fallback off, so rejected draft tokens stay in the
+  recurrent state): the text must differ from plain greedy.
+
+A red that passes voids the check that it guards.
+
+## 0217-inkling2-rollback-conv-windows-view.patch
+
+The recurrent-state rollback (`n_rs_seq > 0`) of `inkling2` / `inkling2_loop` aborted on every short
+ubatch. Found by the DSpark CPU check above: its first full-prompt run died in the target, before any
+draft was verified. It is a defect of the target's snapshot path and does not need a drafter.
+
+**Cause** (`code`, `measured-here`). `llm_graph_context::build_conv_state_store` (`src/llama-graph.cpp`,
+from 0134) takes the last `Kw = min(n, n_rs_seq + 1)` conv windows of a ubatch as ONE 4-D view on the
+conv input, `ne = [n_cols, Kw, channels, n_seqs]` with `nb[1]` = one element, so consecutive windows
+overlap; one `SET_ROWS` writes them to the snapshot planes. The pin's `ggml_new_tensor_impl` bounds a
+view by a contiguous tensor of its shape, computed before the strides are set:
+`n_cols*Kw*channels` elements plus the offset `n - Kw + 1` must fit in the source's
+`(n + n_cols)*channels`. With `n_cols = 3` that fails for every `2 <= n < ~3*(n_rs_seq + 1)`, although
+the windows stay inside the source. A verify step of 6 tokens (the last token and 5 drafts) is in that
+range, and so is a prompt whose last ubatch is short. Upstream changed the check itself (ggml #31584,
+"bound views by the bytes their strides reach", `bbb02c93e9`, 2026-11-04); the pin predates it and 0134
+ported a store written against it.
+
+**Fix.** The view is created with one window and its `ne[1]` widened afterwards, the idiom upstream's
+own delta-net store used before #31584. Because the widening skips ggml's check, the true bound is
+asserted right after it: `llm_graph_view_in_source`, offset plus the bytes the strides reach
+(`ggml_nbytes`) within the source's bytes, in `size_t`, a sum that would wrap counts as out of bounds.
+The operator's side decided this narrow fix; the port of #31584 is a later change that removes it.
+
+**What it does not touch** (`code`). `build_conv_state_store` has one caller, `inkling2.cpp`'s
+`convolve`. The GDN models store their conv snapshots elsewhere and with one single-window view and one
+copy per slot, which the pin's bound accepts at every batch size: `qwen35` / `qwen35moe` / `qwen3next`
+in `llm_build_delta_net_base::build_conv_state` (`delta-net-base.cpp`), `qwen4exp` in its own
+`build_conv_state_at`. No code those models run changes.
+
+**The unit**, a mode of `tests/test-llama-archs` (`--rs-rollback`; `--rs-cell <n_rs> <n>` for one
+`n_rs_seq` and batch size, since a failing cell can abort), CPU, the test's tiny random `inkling2` and
+`inkling2_loop` models. It is a standing gate: arcint's unit tests build that file as
+`arcint-llama-archs` against `tests/llama-archs-shim` (arcint does not build llama.cpp's common
+library) and run it as the ctest `inkling-rs-rollback`, which the recipe's `ctest -L unit` includes.
+- A cell: a 24-token prefix, then a batch of `n` tokens per sequence whose last `d` are wrong in
+  sequence 0, `llama_memory_seq_rm` of those `d`, then the next right token of every sequence. Each
+  sequence's logits are compared with a context without snapshot planes that never saw a wrong token.
+- The sweep: `n_rs_seq` 1..8 x `n` 1..16 x every `d` from 0 to `min(n_rs_seq, n - 1)` x one and two
+  sequences x 2 archs = 2,336 cells, 1,824 of them with a rollback. A rollback of `d` tokens reads
+  snapshot slot `d`, so every slot 1..8 is read back (480 / 392 / 312 / 240 / 176 / 120 / 72 / 32
+  cells). With two sequences the second is not rolled back and must keep its state.
+- The bound is NMSE <= 1e-6. The reference decodes the kept tokens one at a time and the cell as one
+  batch, so the two differ by float summation order only; a wrong state is orders above it (below).
+- The bound helper: every valid window view for `n` 1..16 x `Kw` 1..9 accepted, each view one window
+  too wide refused, a wrapping offset refused.
+
+`measured-here` (the recipe host's CPU, seed 1; applied series with 0210-0213 as then
+numbered (now 0214-0217) on c2d1fc70, write-tree
+`6b3c57422ad0cd18ab61f6a83e230c9946474553`):
+
+| arm | result |
+|---|---|
+| before the fix, one process per (`n_rs_seq`, batch), the largest rollback of each, one sequence | 158 of 256 abort at `ggml.c:1815`; `n_rs_seq` 5: batches 2..15; `n_rs_seq` 8: all 16 (the 24-token prefix is itself in range) |
+| after the fix | 2,336 of 2,336 cells pass, 1,824 with a rollback; worst NMSE 2.65e-08 (`inkling2`, two sequences, `n_rs_seq` 8, batch 16, 3 dropped); the 6-token verify at `n_rs_seq` 5 with 5 dropped: 9.6e-15 |
+| mutant: the bound helper returns true | the unit fails: a view one window too wide and a wrapping offset are accepted |
+| mutant: the snapshots written to the slots in ascending order | all 2,336 cells fail, NMSE up to 2.4e-02 (5.7e-04 in the first failing cell) |
+
+Not verified: the widened view on OpenCL. `SET_ROWS` with this source runs on the CPU backend here; a
+card run of the rollback followed in the served DSpark windows (the Arc Pro B60: every verify with a refused draft
+rolls back through it, the answers right; the runs in 0241's section and the CHANGELOG); which backend ran its
+`SET_ROWS` there was not read separately. Also not run at the time of this table: the rollback on Inkling 2 Mini
+itself (the DSpark check above is its first use).
+
+## DSpark CPU check (0214-0217): state after the short-prompt runs
+
+This section is the CPU record from before the card runs; the card runs are in 0241's and 0243's sections.
+
+The pre-registered check above is **not finished**: the full 4,096-token DSpark run has not run with
+the fixed rollback (its first attempt found 0217's defect). What exists is the short-prompt pair and
+four probes. All `measured-here` on the recipe host's CPU, applied series (then numbered 0210-0213, on
+c2d1fc70) write-tree
+`6b3c57422ad0cd18ab61f6a83e230c9946474553` unless a line says otherwise.
+
+**Which target file.** Every figure in this section, and the full-run figures below, are on a variant
+of the IQ4_NL file whose lm head is requantised: **target and drafter head `-out-q4k`, `output.weight`
+Q4_K; the card file has Q8_0** (`token_embd.weight` is Q8_0 in both, and the 12 tokenizer keys are
+identical). The drafter borrows the target's lm head and token embeddings at run time, so acceptance and
+the answer-level items are figures for that variant. The drafter file itself took only tokenizer
+metadata from it. The rollback fix, its unit and the rollback probes do not depend on the head's type.
+The same runs on the card file are queued and are reported beside these.
+
+**The drafter.** `tools/inkling2_dspark_to_gguf.py` on the publisher's checkpoint: 58 tensors,
+851,833,824 bytes, sha256 `12780e3e568af53ed781bfa627aa83c2c17bc36c09613029c46549507dc80e8c`
+(bfloat16 projections as in the source, `markov_w2` f32). It loads:
+`block_size=8, n_extract=4, sample_from_anchor=false, has_markov_context=true`.
+
+**Two slips on the way, corrected.** `-f` strips a prompt file's trailing newline, which made 4,095 ids
+of the fixture's 4,096; every run counted here reads the prompt with `-bf` (the tokenizer check: 4,096 of
+4,096 ids). The plain greedy run on the full prompt is done with the right ids (255 runs, 644 bytes).
+
+**Short prompt** (the last 602 ids of the fixture, 64 tokens, `--temp 0`, `--spec-draft-n-max 5`):
+
+| run | result |
+|---|---|
+| plain (`llama-completion`) | exit 0; 602 prompt tokens, 63 runs |
+| DSpark (`llama-speculative-simple`) | exit 0; `n_predict` 67, `n_drafted` 85, `n_accept` 50 (58.8 %); 17 verify steps, 3.94 tokens a step |
+| the same again, on the test build | the same text and the same counters |
+
+3.94 tokens a step is under the 4.0-5.3 band, which was set for the full prompt; it is not the PASS figure.
+
+**The equality criterion fails as written, and not because of the drafter or the rollback.** The DSpark
+text equals plain greedy for 39 tokens and then takes ` any` (id 1004) where plain takes ` int` (id 407).
+Probes on the short prompt and those 39 tokens, a small program on the built library (logits that predict
+each of the 40 positions; KL and the largest logit difference per position):
+
+| arms compared | worst max abs diff | worst KL | what it shows |
+|---|---|---|---|
+| B (6-token batches) vs B3 (the partition shifted by three), no rollback | 1.29e-05 | 1.02e-12 | the floor between two batched decodes |
+| C (3 right + 3 wrong tokens a batch, the wrong ones rolled back) vs B | 8.58e-06 | 1.83e-12 | the rollback adds nothing: under the floor in the logit difference; the KL is 1.8 times the floor's, below the resolution of the computation (single positions print -1e-15), neither pass nor fail |
+| C with the snapshot restore switched off (a test build) vs B | 13.51 | 0.770 | the red: 1e6 times the floor |
+| D (the real run's 17 batches, rejected tails and removals included) vs the run's own dumped logits | 0 | 0 | the replay is exact, 67 rows |
+| E' (the real run's tokens, no rejected tails, no rollback, no one-token batch) vs D | 1.14e-05 | 8.89e-13 | the real run is reproduced without any rollback, 67 rows |
+| A (one token at a time, plain greedy's path) vs B | 3.41 | 9.5e-03 | single-token decode against batched decode |
+| B'' (a partition whose last batch is one token) vs B | 0.407 at the last position, <= 1.3e-05 elsewhere | 7.9e-05 | the one row a one-token batch produced |
+
+A prediction that was wrong, with its cause: B'' (the partition shifted by two) was predicted to equal B
+within 1e-4 and came out 0.407 away. With 39 tokens that partition is 2 6 6 6 6 6 6 1, so its last batch is
+one token; the per-position table shows the whole difference at that last row. B'' was not a floor arm, B3 is.
+
+At position 39 the single-token arm's margin between ids 407 and 1004 is 0.043 logits. A, B, B3 and C
+take 407; D, E' and a partition that starts with a one-token batch take 1004.
+
+So: decodes without a one-token batch agree to 1.3e-05 whatever their partition and whatever they roll
+back; every row decoded by, or after, a one-token batch is 0.3 to 3.4 logits away. Plain greedy decodes
+one token at a time and a verify step decodes six, so a near-tie can fall either way. Why the one-token
+path differs is not established (open; the first differing graph node is the next step, after the
+check).
+
+Read from this result, not measured on other models: any batched verify has this property against
+single-token greedy on this CPU path, the served MTP verify included. A served text at a temperature
+above 0 is not affected; at temperature 0 it is not reproducible against a run without speculation.
+
+**Dispositions** (the operator's side, 2026-11-25). The flip at token 39 is closed as batching. The
+rollback passes in the logit difference (8.58e-06 against the floor 1.29e-05). "Byte-equal to plain greedy"
+is retired as a criterion on these numbers. The criteria that replace it, as agreed with the operator's
+side:
+
+(i) The rollback is exact: on a verify pattern (right + wrong tokens per batch, the wrong ones removed by
+seq_rm) the logits equal those of the same batches without any rollback within the floor, where the floor =
+two batch partitions of the same tokens WITHOUT a one-token batch and without rollback, in max |logit diff|
+and KL per position.
+
+(ii) A red that can fail: with the rollback disabled (the snapshot restore off), the logits must leave the
+no-rollback batches by more than 100x the floor, in max |logit diff| and KL.
+
+(iii) The answer level on the full 4,096-token fixture prompt:
+  - the acceptance figure in the pre-registered band, 4.0-5.3 tokens a step, else reported as a miss;
+  - the fixture's task answered right;
+  - the first divergence from plain greedy named with its margin in plain single-token decode;
+  - KL of the verified logits vs a batched reference without a one-token batch, within the floor.
+
+(iv) The same three on the card, in DSpark's card window.
+
+State against them: (i) and (ii) are met on the short prompt by the table above (the KL of (i) as
+recorded there); (iii) waits for the full run; (iv) for the card window. Red R2 as written
+("the text must differ from plain greedy") no longer tells anything, since the right text differs too;
+the rollback-off row above replaces it. Red R1 (the tap off by one) was unchanged at that point; its run follows.
+
+**Red R1, run** (the taps one visit late, the short prompt, the test build; its log line says the mutant
+is live): 67 tokens, 44 of 111 drafts accepted, 23 verify steps, 2.91 tokens a step, against the green's
+3.94 on the same prompt. **The pre-registered rule "under 2.0" is not met: 2.91, 26 % fewer than the
+green.** It stays on record so; no threshold is restated after the fact (the operator's side).
+
+**Reds R1b, R1c, R1d, written before they run** (the operator's side, 2026-11-25; the same short prompt,
+the test build, each mutant announced in its log):
+- R1b, the four target features in the wrong order (reversed): expected below 2.0 tokens a step;
+- R1c, the taps three visits late: expected below 2.0;
+- R1d, the features zeroed: expected at or near 1.0 (the drafter blind). It is the control that the
+  number depends on the features at all.
+
+If R1b and R1c do not collapse either, the statement is "acceptance is robust to tap errors", and
+criterion (iii) then proves little about the tap positions; they need a direct comparison of the tapped
+features with the reference's.
+
+**The full prompt** (`-out-q4k`; the 4,096-id fixture, 256 tokens; the test build with no red switch, so
+that its steps and verified logits are dumped): 259 tokens in 57 verify steps, **4.544 tokens a step**,
+202 of 283 drafts accepted; in the 4.0-5.3 band. The generated `binary_search` is right on 2,000 random
+sorted lists and the generated test in its complete lines passes. Its text equals plain greedy's for 409
+characters. The token index of that divergence and its margin are open: a first attempt located it by
+re-tokenising the generated text, which does not give back the generated ids, and is withdrawn. The KL
+item of (iii) is open too: on the full prompt the run's verified logits are 1.4e-03 mean KL from a
+batched reference already at the first row, before any rollback, so the short prompt's floor is not the
+floor at this depth; the floor there is measured next.
+
+**Reds R1b, R1c, R1d, run** (`-out-q4k`, the short prompt, steps counted from each run's dump, every
+mutant's line in its log; expectations as written above before the runs):
+
+| run | tokens / steps | tokens a step | accepted drafts | expectation | |
+|---|---|---|---|---|---|
+| green control | 67 / 17 | 3.941 | 50 of 85 | | text identical to the first short run |
+| R1, one visit late | 67 / 23 | 2.913 | 44 of 111 | under 2.0 | not met |
+| R1b, features reversed | 65 / 36 | 1.806 | 29 of 175 | below 2.0 | met |
+| R1c, three visits late | 65 / 37 | 1.757 | 28 of 178 | below 2.0 | met |
+| R1d, features zeroed | 65 / 59 | 1.102 | 6 of 288 | at or near 1.0 | met |
+
+Acceptance depends on the features, on their order and on the tap depth, in a graded way: one visit off
+costs a quarter, three visits off or the wrong order more than half, no features leave the drafter
+blind. Resident memory of each run: 29 GB, the mapped target file included.
+
+**The tap position against the reference** (`code`, both sides): the reference's runner appends the
+residual stream at the top of its visit loop, before the layer body, for the visit indices in
+`taps[:-1]`, and takes the final hidden state as the last feature
+(`patches/trellis-inkling-external-runner.patch` of the reference at `6b71b909`). That is the tensor and
+the indexing of 0214. A numeric comparison needs features dumped from the reference stack; none exist on
+the recipe host.
+
+**Not run when this was written:** the same runs on the card file, the full-prompt floor set, any card.
+
+## 0218-dspark-markov-chain-length.patch and the arcint DSpark driver
+
+**Status: run on the card** (the Arc Pro B60 capped at 165 W, Inkling 2 Mini IQ4_NL at q8_0:q4_0 K/V,
+`measured-here`): served at width 7 and width 3, the capital right in every arm; accept a round 32.6-37.5 % at width
+7 and 49.4-55.7 % at width 3 (three rounds of five code continuations); with 0240-0243 the decode against DSpark off is
+in 0241's section. The KL gate is owed (below). Opt-in: a unit serves it only with
+`--llama-dflash-gguf <the DSpark drafter>`.
+
+**0218.** The vLLM-XPU Inkling port (6b71b909, `inkling_xpu/dspark.py`, `_block`) drafts with the whole trained block,
+`[anchor, mask x 7]`, at every width, and runs the Markov head over the first `steps` rows of it only (`hidden =
+norm(x[1 : steps + 1])`, the loop over `len(hidden)`; `code`). The llama.cpp port (0215) runs its chain over every row
+of the block it is given, and its driver (0216) gives it `n_max + 1` rows, a block the trained model sees only at
+`n_max = 7` (`code`). `llama_set_dspark_chain(ctx, n)` (`llama-ext.h`; a cparam, part of the graph reuse check) stops
+the chain after `n` draft rows; the rows past it keep the base logits as same-shaped columns and are not drafts. `0`,
+the default, builds the old graph node for node. The 178 patches apply in byte order on the pin; the applied series'
+write-tree (`git apply` of every patch on the extracted pin, then `git init` + `git add -A`) is
+`ac5ddd9e7bd53c6c2c1cd7818ca70c38ad9c2408`.
+
+**The driver** (`src/exec/llama_dspark.cpp`, the rules in `src/exec/dspark_ring.h`). The backend reads the drafter's
+`dflash.has_markov_context`: true goes to this driver, everything else to DFlash2's. Per step, under the speculative
+loop that MTP and DFlash2 already run (`generate_spec`, `walk_verify`):
+- after every target decode (prompt chunks and verifies) the four taps (0214: three layer visits and the final norm's
+  output) go into the drafter as an embedding batch, and the f_rnn rows of the last `block + 1` positions into a ring
+  a lane, keyed by position (0216's ring; the reference's `f_ring[positions % ring]`); a prompt chunk farther than
+  that from the prompt's end or from a checkpoint the prefill saves does not copy its f_rnn rows to the host;
+- a draft is one drafter decode of the trained block at `pos0` (the reference's block; 0218 runs the chain over the
+  first `n_draft` rows), the anchor's state embedding the ring's row of `pos0 - 1` (the reference's
+  `f_ring[(start - 1) % ring]`); no draft when the ring lacks it (0216's rule). The drafts are the argmax of those rows
+  (the HIGHEST id on a tie: ggml's last maximum, `dspark_ring.h`'s `dspark_pick`, and 0240's op; the reference's
+  `argmax(dim=-1)` takes the first, and only an exact tie tells them apart), cut to the step's budget; the block then
+  leaves the draft cache;
+- the verify is `1 + drafts` rows of the target (2 to 8: 0226's fused loop controller covers them); after the walk the
+  target (its `n_rs_seq = --llama-dflash` snapshots, 0217 for the conv windows), the drafter and the ring are cut at
+  the kept end;
+- a context checkpoint carries the drafter's windowed layers (`PARTIAL_ONLY`; the global layer's cells below the cut
+  stay, as the target's do) and the ring's rows before it.
+
+`--llama-dflash N` is the width, 1 to 7, **default 7**: the reference's `INKLING2_DRAFT_MAX` default
+(`scripts/serve-vllm-exl3.sh:106`, `code`). The card leg measures 5 against 7; the default stays 7 unless 5 wins by the
+fixed rule (5's slowest run faster than 7's fastest). `--llama-dflash-min-p` must stay 0 (the drafter has no
+confidence head; the pin refuses it too). `/props` `dflash.kind` is `dspark` or `dflash2`.
+
+**Why it is lossless (`code` + the unit cases).** The drafts are greedy (the in-graph chain is argmax, `cur_p->data[0]`
+in the pin, `argmax` in the reference's greedy mode). The verify walk draws every verified row with the request's own
+sampler (the same chain: temperature, top-k, top-p, min-p, penalties, the tool grammar; the same random stream; the
+history it has itself accepted), emits the drawn token, and goes on to the next row only while the drawn token equals
+the draft at that position. Row `i` holds the target's logits for the prefix `[cells, id_last, d_1 .. d_i]`, and the
+walk reaches row `i` only when every earlier draw equalled its draft, so that prefix is the emitted text. Every emitted
+token is therefore a draw from the target's distribution given the emitted text, as in the plain loop.
+- Greedy (temperature 0): each emitted token is the argmax of the target's row given the emitted prefix.
+- Sampled: this is the standard speculative rejection rule with a one-hot proposal `q = delta(d)`. The draft is kept
+  with probability `p(d)`, and a rejected row's draw is distributed as `p` without `d`, renormalised, which is
+  `(p - q)+` normalised. The drafts move the acceptance rate, never the distribution. With the same seed the output is
+  the plain loop's token for token (`dspark_cycle_sampled_is_the_plain_loop_token_for_token`, 30 seeds x widths 5 and
+  7 x a right and a wrong drafter).
+- What is not covered by this argument: the target's verified rows are computed in a 2-to-8-row batch, not a one-row
+  decode, so their rounding differs (other kernel paths: 0226's small pair, the FA port at T rows, the expert products
+  at T rows). That is the card leg's KL gate (the answer-level bar), not a property of the driver. On the CPU it moved
+  a greedy text at a 0.11-logit near-tie (the DSpark CPU check above).
+
+**Deviations from the reference** (the vLLM-XPU Inkling port at 6b71b909, `code`), each with its reason:
+
+| # | the reference | arcint | why |
+|---|---|---|---|
+| 1 | verification by vLLM's rejection sampler (`standard`; `block` opt-in, `INKLING2_DSPARK_VERIFICATION`) | the sample-and-compare walk (`verify_walk.h`) | the same distribution and the same acceptance probability `p(d)` for a one-hot proposal (above); arcint's walk is the one every drafter uses. `block` verification (a joint acceptance over the block) is not ported |
+| 2 | draft sampling `greedy` by default, `probabilistic` (top-k draws, `INKLING2_DRAFT_SAMPLE_TOPK`) opt-in; its coding-agent profile serves probabilistic + block verification at width 3 | greedy only | the llama.cpp port drafts greedily in-graph (the chain conditions on argmax) and the pin has no verifier that reads a draft distribution `q`; porting #32218's probabilistic drafting is the operator's open question. Lossless either way; at temperature 1.0 greedy drafts accept less than probabilistic ones would (not measured) |
+| 3 | adaptive width (`INKLING2_DSPARK_ADAPTIVE`, a 0.75 confidence cut, requires probabilistic proposals), shortlist (`INKLING2_DSPARK_SHORTLIST`), FP8 global drafter KV (`INKLING2_DRAFT_FP8_GLOBAL`): all opt-in, off by default | not ported | the defaults are matched; each is an opt-in of the reference |
+| 4 | the taps stay on the device (`store()` on the GPU tensors) | the taps go to the host (`llama_get_embeddings_layer_inp`, 4 x 2,304 floats = 36 KiB a token) and back as an embedding batch; the f_rnn rows come back near the end only | libllama's drafter interface is a second context fed by embedding batches (DFlash2's path); a device path needs new libllama API. Its price is the card leg's prefill row |
+| 5 | rejected rows are overwritten in place: position-indexed rings for the drafter and the target's conv state (`attention_prep.sycl`), no rollback | the drafter's K/V of rejected positions are removed (`seq_rm`), the f_rnn ring is cut, the target rolls back through its `n_rs_seq` snapshots (0217) | the pin's memory model; the result is the same state. The snapshots cost a write a verify row: the card leg's verify ms |
+| 6 | the drafter's forward replayed as an XPU graph (`INKLING2_DSPARK_GRAPH`) | OpenCL launches in order, no replay | the installed OpenCL runtime has no command buffers (`flash-next-llama-engine` record); the drafter's launches are part of the propose ms the leg reports |
+| 7 | the f_rnn ring holds 16 positions (64 with the ring prefix cache) | 9 (`block + 1`, 0216's) | keyed by position either way; a draft reads one row, `pos0 - 1` |
+| 8 | the Markov head in bf16 steps (`raw.to(torch.bfloat16)`, the fold `lm @ hidden_out` held in bf16) | the port's f32 graph, `markov_w2` (the fold) in f32 | the llama.cpp port's numerics; precision moves acceptance only |
+| 9 | one sequence (`max_num_seqs` must be 1) | named lanes draft in one decode | arcint's lanes; the card leg is one lane |
+| 10 | `logits.argmax(dim=-1)`: on an exact tie the first maximum (torch) | the last maximum, in the chain's ARGMAX (ggml's CPU rule; the OpenCL op of 0240 keeps it) and in the host pick (`dspark_pick`, moved to it) | one rule for the drafts and the ids the chain conditions on; an OpenCL op must equal the CPU op it replaces |
+| 11 | `markov_w1` in bfloat16 | F32 (the converter's default since 0240, `--markov-w1`; the bfloat16 widened, exact, 204,859,392 B) | OpenCL takes no BF16 GET_ROWS: a BF16 table stays in host memory and its row is a CPU island every Markov step (0240's measurement) |
+
+On an exact tie the drafter takes the highest id where torch's argmax takes the first; the target verifies every draft,
+so the output is unchanged (lossless).
+
+Not deviations: the width default (7), the block (the trained 8 rows at every width, with 0218), the anchor's context
+row (`pos0 - 1`), greedy proposals by argmax, the drafter's K/V in f16 (the reference's serving type) with the global
+layer sized to the context (`max_context`) and the two local layers to their window.
+
+**Tests** (`tests/test_dspark.cpp`, in `arcint-test`, `ctest -L unit`): 13 cases on the ring (by position only, the
+rollback cut, the checkpoint's rows and their refusal), the anchor's row, the block and the verify width (2 to 8 rows,
+never more drafts than the target's snapshots), the argmax pick (not the anchor's row; the highest id on a tie, ggml's ARGMAX rule, since 0240: red 11, the old
+first-maximum pick, fails its case), the
+chunks whose rows come back, and a whole cycle on a synthetic target whose next token depends on the two tokens
+before it (so a draft needs the ring's row): greedy and sampled output equal to the plain loop's, a right drafter
+accepting every draft, a wrong one costing steps and no tokens, every rollback within the snapshots. Red first
+(`measured-here`, a device-free build of these files on the recipe host, `ARCINT_DSPARK_RED`, the CMake cache switch
+of the same name): green 13 of 13 (16 of 16 with the review's three cases below); red 1 (the anchor reads its own row) 5 failed, red 2 (the ring keeps rejected rows)
+1, red 3 (the anchor's row drafted) 4, red 4 (the port's `n_max + 1`-row block) 1, red 5 (a checkpoint carries later
+rows) 1, red 6 (the step's budget ignored) 2, red 7 (the anchor reads the row one position early) 4. The served reds
+for the card leg are the same builds: red 7 drafts from the wrong context (acceptance must fall, graded, as the tap
+reds R1-R1d did), red 1 drafts nothing (its rollback cuts the row it reads), red 4 is the port's own layout (an arm,
+data); and `ARCINT_DFLASH_RED=7` (every draft accepted whatever the target says: the answers must suffer; the backend's
+check, drafter-independent).
+
+**After the review** (a read-only review of the branch before its card leg; driver and patches "land for the card"):
+- the load refuses a target that is not `inkling2` / `inkling2_loop` (`dspark_target_refusal`): a model of the same
+  width and vocabulary size reached the graph's tap assert at its first decode before; red 8 (any target taken) fails
+  its case;
+- a drafter state that does not come back with a checkpoint (`set_carried_state`) is a warning and a cumulative
+  counter, the decode line's `dflash lane failures`: the lane's global drafter layer has no cell below the cut from
+  then on (acceptance falls, the output stays the target's), which was logged at the verbose level only before; the
+  payload's layout is checked by `dspark_state_split` (red 9, a payload read without its bounds; red 10, failures not
+  counted: each fails its case); 16 of 16 green, reds 1-7 fail as before;
+- the think tracker sees each verified token once: on this base the verify walk makes the observation itself
+  (`src/exec/verify_walk.h`; 1.8.3's fix of the twice-fed tracker under `--loop-guard`), and the DSpark cycle calls
+  the walk like every other drafter, so it inherits the single observation.
+
+**`--llama-dflash-kv K[:V]`** (after the review): the DSpark drafter context's K/V type, `f16` by default (as trained,
+the reference's serving type), `q8_0` or `q8_0:q4_0` (the pairs `--llama-kv` admits; anything else is refused at
+parse, the flag without a drafter too, and with a DFlash2 drafter at load). A quantized cache turns flash attention
+on for the draft context, so a context that cannot take the type refuses at load. It touches only the drafter: every
+draft is verified by the target, so the type moves the accept rate, not the output. Its purpose is the context: the
+global drafter layer at 262,144 cells is 1,024 MiB at f16, 544 MiB at q8_0, about 400 MiB at q8_0:q4_0. Precedent in
+the reference: an 8-bit global drafter K/V (`INKLING2_DRAFT_FP8_GLOBAL`, off by default); q4_0 has none. Red first:
+the parse case and the plan case (`dspark_kv_plan`) failed before the flag existed (1 of 1 each), green after; the
+device-free suite 997 cases, 0 failed.
+
+**Done on the card:** the recipe's unit cases; widths 7 and 3 served (tokens a verify, accept rate, verify and propose
+ms); the propose profile (0240's section); decode against DSpark off at depth 0, 32k and 77k with 0241's shortlist.
+**Owed:** n_max 5 against 7 at the three depths; the KL gate against the CPU base at T = 1 and at the verify widths;
+the memory at the unit's context (the drafter's weights, its f16 global layer at the context, its compute buffer); the
+CPU equivalence of this driver with the pin's on the fixture (draft for draft against the pin driver's step file, with
+0218's block at n_max 7, where both drive the same 8 rows).
+
+## 0240-opencl-argmax.patch
+
+**Status: run on the card** (the Arc Pro B60, `measured-here`): the op suite's ARGMAX cases, the scheduler test (ARGMAX in
+the device's split) and the served drafter graph without an ARGMAX on the CPU, with 0242. On by default once applied; `GGML_OPENCL_ARGMAX=0` leaves the op to the CPU (the A/B arm and the scheduler test's red).
+
+**Why.** The DSpark drafter's Markov chain takes `ggml_argmax` of a 200,058-float column at every step but the last
+(0215 / 0218, `build_dspark_markov_head`), and of the K-candidate column with 0241's shortlist. The pin's OpenCL backend has no `GGML_OP_ARGMAX` (`supports_op`'s default
+returns false), so each of those ARGMAX nodes was a CPU split: the queue drained, the column read to the host (781
+KiB), the CPU's argmax, and markov_w1's row (a BF16 weight OpenCL's GET_ROWS declines, so it stayed in host memory)
+gathered there too. Measured on the B60 (`measured-here`, the DSpark profile window, width 7, depth 0, the Inkling
+unit's settings): 16 splits a block graph, 8 on the CPU; a 4.43 ms device propose against 48.82 ms a verify for the
+propose unprofiled; 37.2 ms a propose in the CPU splits' input copies, 0.5 ms of CPU compute.
+
+**What.** `kernel_argmax_f32` (`kernels/argmax.cl`): one work-group a row (256 lanes, halved and rebuilt until both
+the device's and the built kernel's own work-group limits take it), each lane scanning its stride of the row in index
+order, then a tree over the lanes. A program that does not build leaves the op to the CPU with a `DOWNGRADE ...
+op=ARGMAX ... reason=no-kernel` line (`build_program_from_source_optional`), not an abort (the review). F32 rows with contiguous
+elements and any row stride (a view); I32 out, one index a row. Bounded at `ne00`: no padding, the V mod 4 = 2 tail
+of Inkling 2's vocabulary read with scalar loads. Built without the fast-math options (the scan starts at -inf and a
+row of -inf must give the CPU's answer).
+
+**The tie rule is ggml's CPU rule: the LAST maximum.** `ggml_vec_argmax_f32` (`ggml-cpu/vec.h`): `max = MAX(max,
+x[i]); if (max == x[i]) idx = i;`, so an equal value moves the index forward. The kernel keeps it (a lane takes a
+value `>=` its best; the tree keeps the larger index of two equal values): the OpenCL op equals the CPU op it
+replaces. A NaN is never selected by the kernel, where the CPU loop's `MAX` lets one reset its running maximum; a NaN
+in logits is a failure on both paths, named here, not matched. The drafter's host pick (`dspark_pick`) moved to the
+same rule in the same change, so the drafts and the ids the chain conditions on agree on a tie.
+
+**Tests.**
+- `test-backend-ops -o ARGMAX` (against the CPU backend, exact): the stock cases plus [200,058 x 1] and [200,058 x 8]
+  (unique values) and `test_argmax_tie` at 200,058 (rows: a tie between V / 3 and 200,057, the tail; a tie between two
+  neighbouring indices in the middle, an even and the next odd lane, which a lower-lane-wins tree meets in that order;
+  a tie one work-group stride apart, inside one lane; every value equal: the answer is 200,057), the same as a view
+  with a row stride of 200,064 floats starting one row into its tensor (the pad above every real value and a decoy
+  row 0 whose maximum is elsewhere: a kernel that reads past `ne00` or ignores the view offset is wrong), and at 1,000.
+  Red arms, `GGML_OPENCL_ARGMAX_RED`: 1 = the lowest index on a tie, 2 = the lower lane wins a tie in the tree. A
+  CPU emulation of the kernel (scan + tree, on these rows) gives: the green rule right on every row; red 1 wrong on all
+  four tie rows; red 2 wrong on the tail, middle and all-equal rows (the one-lane pair is red 1's row).
+  `GGML_OPENCL_ARGMAX=0`: the cases are "not supported" (the summary's counts asserted, not read as a pass).
+- `test-opencl-argmax-sched` (needs the card; built, run by name): one Markov step (the column -> ARGMAX -> GET_ROWS
+  of a [256 x 200,058] markov_w1 -> a device op) scheduled over OpenCL and the CPU as llama.cpp schedules the drafter:
+  `w1-f32` (the converter's F32 table in an OpenCL buffer) must give one split, no CPU node, the last maximum
+  (200,057) and w1's row exact; `w1-bf16-host` (today's drafter) and `GGML_OPENCL_ARGMAX=0` must fail it.
+- The served graph: the next profile window's block graph has 1 CPU split (the leading one: the anchor's GET_ROWS of
+  the target's host-resident `token_embd`, before any device work), and markov_w1's placement line is gone.
+
+**Not in the clang list** (`tests/opencl_clang_clean.txt`): the recipe host has no clang to measure it with.
+
+**The numbers behind it** (`measured-here`, the B60, width 7, depth 0): 7 islands a propose at 0.50-0.54 ms (3.15 ms;
+the DSpark profile's kernel trace); one island in isolation 0.48 ms of overhead with a round trip of 14.7
+us and the 781 KiB read 382 us (the island probe). With 0241's shortlist the ARGMAX is over K candidates; this op
+removes the island either way.
+
+**The anchor's row stays on the CPU**: the block graph's first split reads the target's
+input-layer `token_embd` (host memory by llama.cpp's input-layer rule, `llama-model.cpp`), which waits on no device
+work and costs a 2,304-float dequantization and a 9 KiB upload.
+
+## 0241-dspark-shortlist.patch
+
+**Status: run on the card** (the Arc Pro B60 capped at 165 W, `measured-here`; the results below).
+**Limit (several lanes):** the graph's ids come back for the last ubatch of a draft decode only. Lanes in a
+non-unified draft context (no `--lane-ctx`) can be split into several ubatches, and a lane in an earlier one then
+gets no ids and drafts nothing that step (the default does not fall back for it: only a decode where no lane got
+ids is a declined drafter). One lane, and named lanes with a unified cache, are one ubatch.
+`llama_set_dspark_shortlist(ctx, K)`, arcint's `--llama-dflash-shortlist K` (0-1024; at 0241 opt-in, 0 the default,
+the full chain node for node). arcint's default became 512 later: an absent flag is the DSpark drafter's 512, `0` is
+the explicit off, a DFlash2 drafter stays off. This section's gate was met at K = 256 (below); the 512 rests on the
+K512 card leg and the K sweep (below). The reference's coding profile serves K = 256
+(`INKLING2_DSPARK_SHORTLIST=256`, `scripts/serve-coding-agent.sh`; `inkling_xpu/dspark.py:282-318` at 6b71b90,
+`code`), and arcint defaults to 512 on that measurement.
+
+**Why** (`measured-here`, the DSpark profile's kernel trace, the B60, width 7, depth 0): the full chain is
+37.67 of the 42.08 ms device propose: 14 vocabulary-wide ADDs at 1.75 ms (one work-group a row: V mod 4 = 2), 7
+cumulative CONCATs (9.61 ms), 7 `markov_w2` GEMVs of 205 MB (3.37 ms, at bandwidth). The reference computes the
+Markov correction for each draft row's 256 best base logits only; nothing of the chain is vocabulary-wide there.
+
+**What** (`src/models/dflash.cpp`, `build_dspark_markov_head`, the `use_short` branch; inkling-shaped drafters only:
+the rnn head, no confidence head, no reduced vocabulary, no `markov_w2` scale):
+- once a propose: `idx = ggml_top_k_ordered(base, K)` over the head's rows; the candidates' base values, fold rows
+  (`markov_w2` [256, V] by GET_ROWS) and biases gathered by `idx`;
+- a step, for every block: the correction over the K (`mul_mat` of the gathered [256, K] fold by the step's markov
+  vector), the bias, the base, the softcap, `ggml_argmax` over the K, and the id it maps to (`GET_ROWS` of `idx`);
+  the next step's `markov_w1` row by that id (F32 with the converter's `--markov-w1 f32`: on the card);
+- the graph's output is the drafted ids, `t_dspark_ids` I32 [steps, blocks]; `res->t_logits` is null on this path (the
+  block's rows ask for no logits); `llama_get_dspark_ids(ctx, seq, out, n)` returns a sequence's ids after the decode
+  (each block's sequence read from its first token at the extraction: the graph's blocks are the ubatch's token runs,
+  whose order is the arrival order of the lanes, not the ascending sequence ids);
+- the fold rows and biases are gathered with the ids flattened (GET_ROWS pairs a 2-D id tensor's rows with the
+  source's third dimension); a shortlist the path cannot take (a confidence head, a reduced vocabulary, a scaled
+  `markov_w2`, K > V, a one-row block) builds the full chain, and the driver warns once that no ids came back.
+
+**`ggml_top_k_ordered`** (new op variant, `op_params[0] = 1` on `GGML_OP_TOP_K`): the k largest with the set
+determined and ordered: among equal values at the cut the higher index gets in (ggml_argmax's rule), and the k indices
+come back in ascending order. CPU: `std::partial_sort` with the total order (value, then index) and a sort of the k.
+OpenCL: `kernel_top_k_f32_ordered` (`top_k_ordered.cl`, its own optional program: a build failure leaves the op to the
+CPU with a DOWNGRADE line; k <= 1024): the stock kernel's radix select, then, when the keys equal to the k-th largest
+exceed the k still needed, the highest indices among them by a descending chunk scan, and a bitonic sort of the k in
+local memory. The stock `ggml_top_k` and its kernel are unchanged (the QSA indexer's path). CPU and OpenCL agree on
+rows without a NaN and without both -0 and +0 at the cut.
+
+**The tie rule is by token id, not by candidate position**: the candidates are in ascending id order, so
+the ARGMAX's last maximum is the highest id among equal maxima, whatever order the radix select found them in; the
+full chain's ARGMAX over the vocabulary picks the same id. The reference takes the lowest id among equal maxima in
+its shortlist (`amin`); lossless either way (the target verifies every draft), a deviation for exact ties only.
+
+**Tests.**
+- `test-backend-ops -o TOP_K`: `test_top_k_ordered` against the CPU backend, exact (the same k indices in the same
+  order): [200,058 x 7] k = 256 with unique values, with the stock case's duplicate fill (ties at the cut), and with
+  a constructed tie of three indices (9, V / 2, V - 1) at ranks 256-258 (the answer: V - 1); K = V at 1,000; k = 1024.
+  Perf: the stock and the ordered op at [200,058 x 7], k = 256 (pre-registered: <= 3 ms on the card, else the
+  shortlist is re-decided before the accept gate).
+- `test-dspark-shortlist` (CPU by default, the card with `gpu`; built, run by name): the shortlist pick against the
+  full chain's, the ops as `dflash.cpp` composes them: K = V on random rows (the same id), K = 256 with the full
+  chain's winner in the base top-256 (the same id), a K = V tie row (the higher id, by both paths), the tie at rank
+  256 / 257 (the higher id in, ascending), and 20 runs of one row (identical). `DSPARK_SHORTLIST_RED=1` (the
+  candidates in descending id order, the position taken as is) must fail the tie case.
+- arcint: `dspark_ids_take` (the budget's prefix; none for a lane the graph returned none for; none at all for an id
+  outside the vocabulary; red 12 drops the bound) and `config_llama_dflash_shortlist` (1-1024, a drafter required,
+  refused with `--stub`).
+- The served gates (card): the TOP_K perf case; accept at width 3 with and without the shortlist, inside the spread
+  of the earlier width-3 accept rounds (49.4-55.7 %); then decode at d0 / 32k / 77k against DSpark off in the same window (Inkling 2 Mini has no MTP head). The default stays off
+  until it beats off by more than 2 SE at the three depths, with the w3 accept inside the spread.
+
+**What stays vocabulary-wide a propose**: the head on the block's rows (1.16 ms on the B60), its pad cut (0.02 ms), and
+the ordered top-k over the 8 rows.
+
+**Measured on the card** (`measured-here`; the Arc Pro B60 capped at 165 W, Inkling 2 Mini IQ4_NL at q8_0:q4_0 K/V,
+width 3, the F32 `markov_w1`, the unit's sampler, 768-token code continuations; DSpark off has no drafter):
+- against DSpark off, paired (the same continuation in the same round, 10 pairs a depth), K = 256: 42.03 -> 49.12
+  t/s at depth 0 (+16.9 %, SE 1.31), 31.30 -> 38.02 at 32,768 (+21.4 %, SE 1.48), 27.74 -> 31.51 at 77,000 (+13.6 %,
+  SE 0.77): more than 2 SE at all three;
+- the accept price at depth 0, against width 3 without the shortlist on the same continuations: 48.58 % against
+  55.67 % (-7.09 points, SE_d 3.90; pooled over the offered drafts -6.96). 0243's probe predicts 4.91 points from
+  the positions whose full-chain pick lies outside the top 256 (12.4 % of the offered positions), with no inside
+  divergence and its membership check clean: read as the design's price (0243's reading). The reference's own
+  width-3 accept with its shortlist is 50.2 % (its benchmark notes at 6b71b90, `paper`);
+- K at depth 0 (two rounds of five): 128 / 256 / 512 accept 48.7 / 49.6 / 51.6 %, 48.55 / 51.26 / 52.68 t/s,
+  propose 6.73 / 6.75 / 6.79 ms a verify;
+- K = 512 against DSpark off, paired (the K512 card leg, ten pairs a depth): +27.9 % at 32,768 (SE 1.36 t/s) and
+  +15.8 % at 77,000 (SE 0.92 t/s), each more than 2 SE;
+- an earlier run on the same card: width 3 with K = 256 against width 3 without the shortlist, 49.23 against 37.15
+  t/s (+32.5 %), propose 27.65 -> 6.75 ms a verify, verify 42.59 / 42.43 ms.
+
+**A drafter the gate declines** (arcint's driver, `src/exec/llama_dspark.cpp`, the rules in `dspark_ring.h`): the
+graph returns no ids and the block asked for no logits, so that step drafts nothing. With the flag absent the driver
+then sets the shortlist to 0 (one log line naming the gate's terms) and the next draft step is the full chain's, as
+with `--llama-dflash-shortlist 0`; a K the flag gave is refused at every step, and the warning names
+`--llama-dflash-shortlist 0`. Unit cases `dspark_shortlist_resolves_at_the_load` and
+`dspark_shortlist_default_falls_back_on_a_declined_drafter` (`tests/test_dspark.cpp`; reds 14 and 15).
+
+## 0242-opencl-argmax-topk-load-on-compute.patch
+
+**Status: run on the card** (the Arc Pro B60: `test-dspark-shortlist gpu`, `test-opencl-argmax-sched direct` and
+`refuse`). A fix to 0240 and 0241.
+
+**What failed** (`measured-here`, the B60, the shortlist window's `test-dspark-shortlist gpu`): `GGML_ASSERT(backend_ctx->
+kernel_argmax_f32 != nullptr) failed` in `ggml_cl_argmax`. In the same window and binary, the op suite's ARGMAX and TOP_K
+cases passed and the scheduler test placed ARGMAX on the card in one split: the programs build on the B60.
+
+**Why** (`code`): 0240 and 0241 load their kernels lazily, and only `supports_op` called the loaders
+(`load_cl_kernels_argmax`, `load_cl_kernels_top_k_ordered`). A graph computed on the OpenCL backend directly
+(`ggml_backend_graph_compute`, as `test-dspark-shortlist` does) never asks `supports_op`, so the kernel pointer was
+still null when `ggml_cl_argmax` ran. Not a compile error, not a missing embed: the op suite and the scheduler ask
+`supports_op` first, and so does the served path (llama.cpp's scheduler), where the program loads.
+
+**Fix:** the compute dispatch loads the kernel too (both ops); without a kernel it refuses the op cleanly (the
+backend's own "op not supported" line) instead of asserting inside the kernel call. `supports_op` already says no when
+the kernel is not there. Test hooks `GGML_OPENCL_ARGMAX_FAIL=1` / `GGML_OPENCL_TOPK_ORDERED_FAIL=1` make the programs
+count as not built (one DOWNGRADE line each), and `GGML_OPENCL_ARGMAX_RED=4` is the red of the refusal (the op claimed
+without its kernel). After the review: both loaders build under a mutex (a second caller on the device's shared
+context waits for the first build's result instead of reading a null kernel), and the compute path keeps the ordered
+top-k's k <= 1024 bound that `supports_op` keeps.
+
+**Tests** (`test-opencl-argmax-sched`, two new modes):
+- `direct`: ARGMAX and `ggml_top_k_ordered` computed on the OpenCL backend directly, no scheduler, the top-k first:
+  the last maximum, the top 256 ascending with both tied maxima in. Red: the 0240 / 0241 build fails there, at the
+  top-k's null kernel first.
+- `refuse`: both programs counted as not built: `supports_op` must refuse both ops, and the scheduled step runs with
+  ARGMAX on the CPU (one CPU node, two splits) and the right answer, no assert; the window counts exactly one
+  ARGMAX DOWNGRADE line. Red:
+  `GGML_OPENCL_ARGMAX_RED=4` fails it.
+- The served path stays the proof that the program loads on the card: the shortlist window's served-graph row counts
+  0 ARGMAX nodes on the CPU and 0 ARGMAX / ordered TOP_K DOWNGRADE lines; any of them is red, not a pass on the CPU.
+
+## 0243-dspark-shortlist-probe.patch
+
+**Status: run on the card** (the Arc Pro B60 capped at 165 W, in two untimed runs; the reading below). A measurement
+aid for 0241, off by default.
+
+**Why:** the shortlist's served gate measured the acceptance about 5 points under DSpark without it (`measured-here`,
+the B60, w3, d0). A shortlist loses a draft exactly where the full chain's pick is not among the base top-K. The
+probe records, at every draft position of a shortlist run, whether it is, so the loss can be predicted from the same
+run and set against the measured one; a measured loss clearly above the prediction would be a defect in the shortlist
+path, not its price.
+
+**What it does** (`llama_set_dspark_probe(ctx, true)`, with the shortlist on): in the shortlist chain's step i, beside
+the shortlist's pick, the full path's step on the same state: the GEMV `w2 . m` (+ b), + the base logits, the softcap,
+the ARGMAX over the vocabulary (`src/llama-dspark-probe.h`, `dspark_probe_full_pick`). The chain goes on with the
+shortlist's pick, so the run's drafts are the shortlist's. The graph also outputs every step's pick of the full chain
+([steps, blocks]) and every row's K candidates ([K, n_tokens]); `llama_get_dspark_probe(ctx, seq, full, inside, n)`
+returns the full chain's picks of a sequence's block and, for each, whether it is among its step's candidates
+(`dspark_probe_inside`). The probe is part of the graph reuse check. It puts the full chain's cost back into every
+step: a probe run is never a timing run.
+
+**arcint** (`--llama-dflash-shortlist-probe FILE`, needs the DSpark drafter, with or without the shortlist): one JSON
+line a verified draft, written at the verify (`src/exec/dspark_ring.h`, `dspark_probe_line`): `seq`, `pos0`,
+`id_last`, the kept count `a`, `sl` (K, or 0), the drafts `d` and, with the shortlist, `f` and `in`. Without the
+shortlist `f` is `d`: that run gives the per-position accept rates the reader needs after a divergence.
+`tools/dspark_probe_read.py` reads the logs: the target's draw at a refused row is the next line's `id_last` (the
+verify samples a row and keeps a draft only when it draws it, `src/exec/verify_walk.h`), so the full chain's pick at
+the first divergence is judged against the same run's draw.
+
+**Tests** (`test-dspark-shortlist`, a new case and a check in the old ones): `probe` builds rows whose full-chain
+argmax lies outside the base top-256 (a base value of -5 under a top-256 cut near 8, a correction of +60): the probe's
+pick must be the full chain's id, not the shortlist's, and read "not inside". In every other case the probe's pick must
+equal the test's own full-chain composition. Red: `LLAMA_DSPARK_PROBE_RED=1` (test only) makes the probe the pick
+over the K candidates (the shortlist's own): `probe` fails, every row reading "inside" with the shortlist's id, and
+only `probe` fails (`measured-here`, the CPU backend).
+
+**The reading, pre-registered** (`tools/dspark_probe_read.py` prints it): measured = the mean paired accept difference
+of the shortlist against width 3 without it at depth 0 (the window's timed pairs) with its SE_d; prediction = the probe
+logs, outside only. GREEN iff |prediction - measured| <= max(2 points, 2 SE_d), inside_loss <= 0.5 points absolute and
+the membership tripwire (a position with in = 0 and f = d, impossible) is 0. INVALID, no verdict, when an arm's
+unpaired lines or the shortlist's refused rows with an unknown draw exceed 5 % of its lines; NOT READ without a
+measured value. The probe runs' own difference is data.
+
+**Run on the card** (`measured-here`, the Arc Pro B60 capped at 165 W, width 3, K = 256, one round of five
+continuations an arm): 1,594 and 1,441 lines, 6 unpaired in each (0.4 %, each request's last line), no unknown draw,
+no draft without a probe, no line lost; tripwire 0, inside_loss 0.00; 12.4 % of the offered positions outside the top
+256, at 176 of the 223 outside refused rows the full chain's pick was the target's draw. Prediction 4.91 points
+against the measured 7.09 (SE_d 3.90): GREEN, inside a band of 7.80 points that the measured side's spread sets; the
+prediction sits under every measured view (7.09 paired, 6.96 pooled, 9.08 between the two probe runs). Not read: the
+accepts after a counterfactual hit come from the run-without's per-position rates, and the positions after the round.
+
+## 0228-opencl-gdn-intel-shape-alignment.patch
+
+The Intel gated delta-net prompt kernel stages two token chunks in one local array and reads both with 16-byte
+sub-group block reads; the second chunk starts 4 x CH_FLOATS bytes in (CH_FLOATS = TC x (2 x 128 + NSG x R + 2)),
+so an override `GGML_OPENCL_GDN_INTEL=r_tg,r_pp,nsg,tc` with CH_FLOATS not a multiple of 4 (for example TC 7 with
+NSG x R = 128) read 8 bytes off a 16-byte boundary, where cl_intel_subgroup_local_block_io requires a
+local block read's pointer to be 16-byte aligned (its section 6.13.X.1, which states the rule for local reads and
+writes only; the 4-byte rule of a global block read is `cl_intel_subgroups`' own). The shape check is now
+`ggml_cl_gdn_intel_shape_ok`
+(ggml-opencl-gdn-shape.h, pure) and refuses such a shape: the existing warning, then the defaults. The default shapes
+(B60: 4, 4, 32, 8; A770: 2, 2, 64, 16) are aligned and unchanged; the kernel is unchanged.
+Tests (`contrib/refkernels/gdn-intel/gdn_shape_test.cpp`, CPU): 13 cases; green rc 0 (13 of 13); the red build
+`-DGGML_CL_GDN_SHAPE_RED_NO_ALIGN` rc 1 (2 of 13 failing, cases 3 and 6). Not run on a card here.
+
+## 0230-opencl-soa-partial-write-refused.patch
+
+A write into a q8_0 / q4_0 tensor on OpenCL that is not a view and that 0209's plain copy does not take (a weights
+tensor, or a non-weights tensor already in the split layout) goes to the split conversion, which uploads the whole
+tensor from the caller's data. A partial write there (offset not 0, or fewer bytes than the tensor) read past the
+caller's data and re-cut the split layout. It is now refused with a WARN, once per process and type
+(`ggml_cl_soa_write_route`, ggml-opencl-soa-route.h, pure); a whole write converts as before, a view keeps 0209's
+WARN. What is split stays as it was: a whole write of a q8_0 / q4_0 tensor converts it, in any buffer; a range or a
+view written into a tensor already split is refused, not written (writing it into the split planes is owed).
+Tests (`contrib/refkernels/soa-route/soa_route_test.cpp`, CPU): green `SOA ROUTE: 8 of 8 cases right`, rc 0, no
+compiler warning; the red build `-DGGML_CL_SOA_ROUTE_RED` (today's routing) `SOA ROUTE: 4 of 8 cases right`, rc 1,
+its four failures cases 4, 5, 6 and 8 (the short write, the offset-to-the-end write, the row range, the q4_0 short
+write), each read as CONVERT where it must be REFUSE_PARTIAL. Not run on a card here.
+
+## 0229-test-backend-ops-fail-on-nothing-run.patch
+
+test-backend-ops ended "OK" with exit 0 when it tested nothing: a `-b` naming no device skipped every device and
+counted each as passed (the OpenCL device is `GPUOpenCL`; three commands in this README said `-b OpenCL` and are
+fixed), and in test mode a backend on which the op / params filter matched no case passed with 0 of 0. Now a `-b`
+that matches no device prints the device names and exits 1, and a backend on which no case ran and none was "not
+supported" fails. A backend that refuses every matching case as not supported still passes (the summary prints the
+not-supported count; a refusal check relies on it). A run with no `-b` on a host where nothing but the CPU
+reference exists tested nothing too: instead of `OK`, it now prints `SKIP: no device to test besides the CPU
+reference` and exits 77 (the skip code this repository's test cells use; a ctest case marks it with SKIP_RETURN_CODE 77) — a check with nothing to run on must not read as passed or as a defect.
+
+The skip is counted apart from the devices tested: the CPU reference (skipped in test mode without `-b`) and a
+`-b` skip do not count, and `ggml_quantize_free()` still runs exactly once on that path — the call after the device
+loop is the single one, the skip block adds none.
+
+Checks (`measured-here`, this host, 2026-11-28: the CPU device is the only one; OpenCL finds no platform, so
+`GPUOpenCL` is not among its devices; `B=build/bin/test-backend-ops` of the build of section 5, one tree, red
+first):
+
+| command | before (0229 red) | after (0229) |
+|---|---|---|
+| `$B -b NOPE -o ADD` | exit 0, `1/1 backends passed`, last line `OK` (every device `Skipping`) | exit 1, `backend filter 'NOPE' matches no device; the devices are: CPU`, last line `FAIL` |
+| `$B -b CPU -o NO_SUCH_OP` | exit 0, `0/0 tests passed`, last line `OK` | exit 1, `0 test cases ran on this backend (the op / params filter matched none): FAIL`, last line `FAIL` |
+| `$B -b CPU -o ADD` | exit 0, last line `OK` | exit 0, last line `OK` (the control) |
+| `$B` (no arguments: test mode) | exit 0, `1/1 backends passed`, last line `OK` (`Skipping CPU backend`) | exit 77, `SKIP: no device to test besides the CPU reference` |
+
+The first two rows above, run again with the skip rule in place, still exit 1.
+
+The refusal stays a pass: `$B -b CPU -o SOFT_MAX_BACK -p 'max_bias=8.000000'` (24 cases the CPU backend refuses,
+0 run) prints `0/0 tests passed` and ends `OK`, exit 0, on the patched build; on the red build the same counters
+path ended `OK` (row 2 above, before). The mutation: with only the `-b` check's `if (!found)` block removed, the first
+row is back to exit 0 and `OK`. The second mutation: with the skip block's `return 77` turned into `return 0`, the
+no-argument run is back to exit 0 (row 4's before column); restored byte-exactly and rebuilt before the commit.
+
+## 0250-opencl-device-tests-skip-77.patch
+
+The three device tests that are built but are not ctest cases — `test-dspark-shortlist gpu`, `test-opencl-argmax-sched`
+and `test-opencl-kv-view-write` (the last one's default device name) — ended 2 / 2 / 1 when the host had no OpenCL
+device: a missing prerequisite read as a defect. They print `SKIP: no OpenCL device (<the reason>)` and exit 77 now,
+as `test-backend-ops` does. The caller-demanded rule stays: `test-opencl-kv-view-write SomeCard` on a host without
+that device still prints its FAIL line and exits 1, because the name was asked for. Numbered 0250: the DSpark series
+holds 0240-0249, and two of the files arrive in 0240 / 0241, after 0229 in the series' byte order.
+
+Checks (`measured-here`, the same host and tree as above, red first):
+
+| command | before (0250 red) | after (0250) |
+|---|---|---|
+| `build/bin/test-dspark-shortlist gpu` | exit 2, `no GPU device` | exit 77, `SKIP: no OpenCL device (no GPU device for the gpu mode)` |
+| `build/bin/test-opencl-argmax-sched` | exit 2, `no GPU device` | exit 77, `SKIP: no OpenCL device (no GPU device)` |
+| `build/bin/test-opencl-kv-view-write` | exit 1, `... FAIL (no device named GPUOpenCL; 0 cases)` | exit 77, `SKIP: no OpenCL device (no device named GPUOpenCL)` |
+| `build/bin/test-opencl-kv-view-write SomeCard` | exit 1, the FAIL line | exit 1, the same FAIL line (explicitly named) |
+
+The CPU modes are untouched: `test-dspark-shortlist` without `gpu` still runs its cases and ends `SHORTLIST PASS`,
+exit 0.
+
+## 0231-opencl-soa-range-write-planes.patch
+
+A q8_0 / q4_0 tensor on OpenCL that was written whole is split into scales and quants, two sub-buffers of its own
+allocation holding the blocks in order. A later write of a byte range of it, or through a view of it, was refused
+(0209's WARN for a view, 0230's for a partial write). In a non-weights buffer it is now performed:
+`ggml_cl_soa_range_write` splits the caller's blocks on the host and writes the scales at 2 bytes a block and the
+quants at 32 / 16 bytes a block into the BASE's planes, at the block that `view_offs + offset` names, with two
+blocking writes on the backend's in-order queue. The route is `ggml_cl_soa_write_route2` (ggml-opencl-soa-route.h,
+pure): a tensor that is not split keeps 0230's route (its first whole write converts); a range that is not whole
+blocks or runs past the tensor is refused with a WARN, once per process and type; in a build with
+`GGML_OPENCL_USE_ADRENO_KERNELS` (transposed and no-shuffle layouts, images, a scale copy) every write into a split
+tensor is refused with the same WARN. A view that covers its whole base is written into the planes, not converted.
+A second defect is closed with it: a WHOLE write into a base that was already split went to the conversion again,
+which read the tensor's extra as the plain one although it was the split one by then. Such a write now goes into the
+existing planes too, in a weights buffer as well; a split base is never converted a second time. A tensor
+re-initialised in the same buffer without a reset gets a fresh plain extra from init_tensor and is erased there from
+the split set, so its next whole write converts again instead of routing into planes the tensor no longer has.
+In a weights buffer that is the only change: a view of a split base keeps 0209's refusal, a partial write 0230's.
+Who is split is unchanged; no kernel changes. This replaces 0230's "writing it into the split planes is owed" for
+non-weights buffers.
+Not changed, known: get_tensor of a view of a split base ignores `view_offs` (read such a tensor through its base).
+Tests (`contrib/refkernels/soa-route/soa_route_test.cpp`, CPU): green rc 0, table 1 `SOA ROUTE: 8 of 8 cases right`,
+table 2 `SOA ROUTE2: 27 of 27 cases right`, no compiler warning; the red build `-DGGML_CL_SOA_ROUTE2_RED` (0230's
+routing) rc 1, `SOA ROUTE2: 13 of 27 cases right`, its fourteen failures the PLANES rows 1, 6, 7, 8, 9, 10, 17, 18,
+19, 21, 22, 23, 24 and 25 (the four whole re-writes read CONVERT, rows 9 and 19 REFUSE_PARTIAL, the other eight
+REFUSE_VIEW); step 1's red build `-DGGML_CL_SOA_ROUTE_RED` stays red, rc 1, table 1 `4 of 8` (cases 4, 5, 6, 8),
+table 2 `26 of 27` (row 3). The tables are host-only; the card runs are the last paragraph of this section.
+`tests/test-opencl-kv-view-write.cpp` (the card): the split cases now expect the view write performed and no warning,
+and a KV-shaped case is added (a split base [4096, 64], rows 8..15 written through a view in two ranges, read back
+through the base) and cases that set a base whole twice (in a non-weights and in a weights buffer) and that
+re-initialise a split base in the same buffer and set it whole again; 88 cases.
+
+**On the card** (`measured-here`, the Arc Pro B60 capped at 165 W, this series' build): `test-opencl-kv-view-write`
+88 of 88; `swa_ckpt_probe --exact` at q8_0 K / q4_0 V, 0 differing bytes; a KV-stream run with its needle found; the
+full op suite 14,127 of 14,284, its failing set equal to the 157 known (no new, none gone); Inkling 2 Mini, the
+dense 27B and Inkling with DSpark (and Flash-Next on the Arc Pro B70) load and answer right, with no refusal line
+and no CPU node reading a split weight.
+
+## 0232-opencl-fa-port-bias-viewoffs.patch
+
+The FA port gate checked the bias table's type, ne and nb/layout but never its `view_offs` (in fa_port_gate.h,
+directly above the indices check). The kernel reads the table through a typed float / uint pointer built from the
+entry's offset and the view's own offset (`eb->offset + fb_table->view_offs`), and its 16-bin run read is a
+sub-group DWORD block read at `tb + trow[r] + (d0 - 15)` floats, the per-key fallback a scalar `tb[...]`. Both
+need the address on a 4-byte boundary, so a table view whose `view_offs` is not a multiple of 4 passed the gate and
+was read through a misaligned uint / float pointer — 0227's mask-run class. The rule, after the layout check:
+`table->view_offs % 4 != 0` refuses `"bias-table-layout"`. 4 bytes, not 64: the run starts at `d0 - 15` floats, not
+on a 64-byte block. It narrows eligibility only: every call the gate accepts today still is accepted (the port's
+table is the consumed MUL_MAT output, contiguous today); no kernel, ggml-opencl.cpp, src/ or llama-tree test
+changes. No card needed (pure gate, CPU test).
+
+Tests (`contrib/refkernels/trellis-fa/port_gate_test.cpp`, inside "what the q8_0 build cannot read, one property at
+a time", after the K/V view-offset rows and before the paged rows): `table view offset 2` must be refused
+`"bias-table-layout"`, `table view offset 4` accepted. Compiled `g++ -std=c++17 -O2 -Wall -Wextra -I<dir>` with the
+header under test and the applied tree's ggml/include headers beside it (the series adds
+`ggml_flash_attn_ext_drop_port_sources` to ggml.h), run on `fixtures/inkling-q8kv-ub512/1024/2048.txt`
+(`measured-here`, the recipe host, no card):
+
+| run | build | result |
+|---|---|---|
+| 0 baseline | unchanged test, pre-edit header | `PASS: 0 failure(s)`, rc 0 |
+| A red | test with the two rows, pre-edit header | `FAIL: 6 failure(s)`, rc 1: exactly the "table view offset 2" rows fail, one at each accepted prompt line 222 and 223, in each of the three fixtures |
+| B green | test with the two rows, edited header | `PASS: 0 failure(s)`, rc 0: every offset-2 line refuses "bias-table-layout", every offset-4 line ACCEPTs |
+| C mutation | edited header with the new rule commented out | `FAIL: 6 failure(s)`, rc 1, the same six lines; rule restored |
+
+The count is 6 because each fixture holds two accepted prompt FLASH_ATTN_EXT lines (222 and 223) and the test's
+existing shape applies the property rows per accepted line: 2 x 3 fixtures. Not run on a card here.
+
+Same alignment class in the same kernel, not read by this rule and left on the roadmap backlog: the indices, the
+sinks, kpos / qpos, and the mask's `view_offs` (half, 16 per run, scalar per key today, so only `% 2` would apply).
+
+## 0233-opencl-kq-i8-arm-refusal.patch
+
+The int8 expert GEMM's refusal, named. A forced `GGML_OPENCL_KQ_MM_ID_I8` (`1` or `2`) that the gate turns away
+used to disappear into the fp16 path silently: no `DOWNGRADE`, no `TAKEN`, nothing. It now prints one
+`DOWNGRADE src=opencl op=MUL_MAT_ID type=… path=… reason=…` a key — 0222's rule, "a refusal under the knob is
+logged once a key, never silent" — which the base arm never got. The dispatch itself is unchanged: the fp16 path
+still runs wherever the conjunction fails.
+
+**The rule.** A pure host function in `kq_i8_ops.inc`, in the `#ifdef __cplusplus` block directly after
+`kq_i8_mode`, shared by the backend and the unit test:
+`kq_i8_arm_refusal(mode_wanted, short_batch, gemm_able, sg, kernels, type_i8, fmt_allowed, fmt_kernel, is_iq3s,
+ne00, ne01)` → one of `KQ_I8_ARM_{OK, NOT_ASKED, NO_GEMM, SG8, NO_KERNELS, FMT_LIST, FMT_KERNEL, SHAPE_NE00,
+SHAPE_NE01, SHORT_BATCH, TYPE}`, and two helpers: `kq_i8_arm_reason()` the `reason=` text and
+`kq_i8_arm_logged()` whether a verdict prints a line and counts one (a refusal does; `ok`, `not-asked` and
+`short-batch` do not). The order is the arm's own conjunction's:
+
+- `not-asked` — the switch is unset or 0 (`kq_i8_mode(env, 16, 1)` returns 0): no switch, nothing to say.
+- `short-batch` — `n_tok` under the GEMM's minimum (16; 64 for an expert cache's `.slots` / `.bank`): a decode
+  step or a verify. That batch is the matvec's designed route whatever the switch says; never printed, never
+  counted, exactly like the `auto` crossover.
+- `no-gemm` — a real refusal: no fp16 tile kernel for the type, or more than 512 experts.
+- `sg8` — a sub-group 8 device: the s8 DPAS is a 16-wide primitive.
+- `no-kernels` — the int8 program's kernels are missing.
+- `type` — the type has no int8 format (anything but IQ3_S / IQ4_NL, a Q4_K expert for one), tested before the
+  list so the line does not say a format was "left out".
+- `fmt-list` — the format is left out of `GGML_OPENCL_KQ_MM_ID_I8_FMT`.
+- `fmt-kernel` — no int8 kernel is built for the format.
+- `shape-ne00` — K or rows are ≤ 0, K is not a multiple of 256 (IQ3_S) or 32 (IQ4_NL).
+- `shape-ne01` — rows are not a multiple of 16 (the tile's conservative rule, as 0222 documents it for 64 pairs).
+
+**The `path=`.** What runs in the arm's place, the third helper's text: `matvec` (no GEMM), `i8-sg8`
+(sub-group 8's int8 arm), `id2` (the tokens-as-a kernel, the sub-group 16 default), `tile`.
+
+**The call site.** `ggml-opencl.cpp`, after `id2` is known: `i8_wanted` is the switch as asked
+(`kq_i8_mode(i8_env, 16, 1)`), `i8_short` the batch against the GEMM's minimum, `i8_gemm_able` the type's kernel
+and the 512-expert bound, and `i8_why` the gate's verdict; the line prints when `!i8 && kq_i8_arm_logged(i8_why)`.
+**The `auto` (text starting with `a`) crossover and the short batch are the two designed routes and print nothing**: an `auto`
+switch that declines by its crossover rule is `ok` there, and a decode step or a verify is the matvec's. A forced
+launch the gate turns away is a line.
+The served log gains no line for decode and verify batches: a unit that sets the switch sees a line only for a batch of GEMM size that the gate turns away.
+`kq_i8_mode`'s contract is
+unchanged (still 0 before the env is parsed on an SG-8 device or a missing kernel), and the log fires only when
+a switch is asked: with the env unset nothing prints, and the environment read stays a `static`.
+
+**Tests (CPU, `test-opencl-kq-i8`, `check_arm_refusal`, 27 rows, called after `check_dispatch`).**
+- the routes that print nothing: unset → not-asked, a forced decode step → short-batch, an `auto` verify →
+  short-batch, a short batch before every refusal → short-batch, and the short batch logged → 0;
+- the refusals: no tile kernel or 512 experts → no-gemm (logged), SG 8 → sg8, no kernels → no-kernels, a Q4_K
+  expert → type (its reason text `type`), the format left out → fmt-list, the format's kernel missing →
+  fmt-kernel;
+- the shapes: IQ3_S K 520 → shape-ne00, IQ4_NL K 520 → shape-ne00, 520 rows → shape-ne01, [256, 16] → ok;
+- the logging: ok and not-asked → 0, type and shape-ne01 → 1;
+- the paths: no GEMM → matvec (and it wins over ids8 / id2), sub-group 8 → i8-sg8, id2 → id2, else → tile;
+- the texts: `kq_i8_arm_reason` of short-batch, shape-ne01 and ok.
+
+**Runs (the recipe host, `measured-here`, the tree of the pin + 186 patches + 0233).**
+- A (red, the rows written before the rule): the target does not compile, `error: too many arguments to
+  function 'int kq_i8_arm_refusal(…)` and `'KQ_I8_ARM_SHORT_BATCH' was not declared in this scope` (and
+  `KQ_I8_ARM_TYPE`, `kq_i8_arm_logged`, `kq_i8_arm_path`), build rc 2.
+- B (green): `test-opencl-kq-i8: all OK`, rc 0, 0 `FAIL:` lines; the `ggml-opencl` target compiles rc 0, no
+  warning at the inserted lines.
+- D (mutation `-DCMAKE_CXX_FLAGS=-DKQ_I8_ARM_RED_SHORT_IS_NO_GEMM`, round 1's verdict): rc 1, exactly 4
+  `FAIL:` lines — the two short-batch rows, "a short batch comes before every refusal", "the short batch prints
+  no line".
+- E (mutation `-DCMAKE_CXX_FLAGS=-DKQ_I8_ARM_RED_NO_TYPE`, the type test out): rc 1, exactly 2 `FAIL:` lines,
+  the two Q4_K rows.
+- C (mutation `-DCMAKE_CXX_FLAGS=-DKQ_I8_ARM_RED_NO_SHAPE`, the shape rules out): rc 1, exactly 3 `FAIL:`
+  lines, the two 520-K shape-ne00 rows and the 520-row shape-ne01 row.
+- B2 (control): B's binary again, `all OK`, rc 0. No row was changed to fit.
+
+**On the card** (`measured-here`, the landing card windows: the Arc Pro B60, Inkling 2 Mini served with the unit's
+switches, `GGML_OPENCL_KQ_MM_ID_I8=1` among them, DSpark at shortlist 512 and at 0, six greedy prompts at 128 and 512
+tokens an arm): 0 `MUL_MAT_ID` DOWNGRADE lines in the served logs, so no new key on a decode or a verify under the
+switch, and the 64-pair int8 route TAKEN for iq4_nl and q8_0. The rule and its rows are host-only. Flash-Next's unit
+does not set the switch; its served log on the same build has no `MUL_MAT_ID` DOWNGRADE line (`measured-here`).
+
+## 0234-opencl-fa-surface-zero-read-comments.patch
+
+**The FA kernels' rule on rows past the surface, in their own text.** Both FA kernels read K/V/Q by 2D block reads
+whose clamps live in the read macros and say nothing about what a clamped row returns; `mul_mm_kq_2d.cl:29-30`
+states the rule in the series ("Rows past the matrix and tokens past the last read as zeros (the block loads clamp
+to the surface) and their results are dropped"), and the fact is recorded host-free in the arcint tree,
+`contrib/refkernels/trellis-fa/README.md:806` (the hardware's clamp at the surface height) and `:1400` ("a group
+wholly at or past the extent lands in zero rows"). This patch puts the same rule in the two FA kernels' comments.
+
+- `ggml/src/ggml-opencl/kernels/flash_attn_dpas2.cl`: a four-line block above the
+  `__builtin_IB_subgroup_block_read_flat_*` declarations (the applied tree's 70-73) says that rows past the surface
+  read zeros, that the QREAD / QREAD2 / KREAD / VREAD macros below pass `n_q - 1`, `n_kv - 1` and `kw - 1` as the
+  clamps, that those rows' results are dropped, and that a shifted row (FA2_RED) is an answer difference, not a
+  fault. The declarations and every macro line stay byte-identical.
+- `ggml/src/ggml-opencl/kernels/flash_attn_port.cl`: the red-case paragraph at 53-55 gains the zeros clause: rows
+  and keys past the surface height read zeros (the 2D block read clamps there) and their results are dropped, then,
+  in its own wording, a shifted row is an answer difference, not a fault. No line outside that paragraph moves and
+  the sink sentence keeps its words.
+
+**Comments only; no behaviour, no test, cannot go red.** The change adds no code path, no macro and no case: a
+kernel text that differs in comment lines only compiles to the same program, so there is nothing a red build could
+catch. The proof is (a) and (b):
+
+- (a) every added and removed line of the scoped diff of the two kernel files is a comment: one hunk adding four
+  `+//` lines at 70 in the dpas2 file, one hunk replacing two `-//` lines by three `+//` lines at 53 in the port
+  file; no line starts with anything else and no code token moves.
+- (b) the recipe green (the compile of the embedded kernel text included).
+
+**Recipe** (`measured-here`, the recipe host, on the patch's own branch, with this patch file and both `.cl` edits
+byte-identical to the landed ones): `100% tests passed, 0 tests failed out of 61 EXIT 0 deb
+arcint_1.8.3-1_amd64.deb | skipped 1: tls`, and `apply-series: 191 patches applied` (190 before 0234 there). The run
+compiles the kernel text, so a comment line that broke a kernel's syntax would fail the build; no file under
+`tests/` names either kernel, so no case compares their text and none was bent to make this green.
+
+## 0243b-dspark-full-chain-argmax-ids.patch
+
+**The number**: the campaign calls this change 0236, but `apply-series.sh` applies patches in byte order, and a
+`0236-` file would be applied before 0240-0243, whose code is this patch's base (0241's `use_short` gate, the
+ids accessor, 0243's `t_dspark_ids` extraction). It is therefore `0243b` — after 0243, before 0250 — and nothing
+but the file name and the number here changed with it.
+
+**Status: CPU test green; reached on the card with sound drafts, its gain not measured** (the card paragraph at the
+end of this section). Opt-in: `llama_set_dspark_ids(ctx, on)`; arcint's DSpark driver turns it on for the full chain
+(`src/exec/llama_dspark.cpp`). 0241's shortlist path is untouched; with a shortlist asked as well, its ids win.
+
+**Why.** The full chain's drafts were the host's pick over the block's logits: `n_block_` rows of the vocabulary
+(≈8 × 781 KiB = 6.4 MB a lane a propose) copied from the drafter's logits to the host, then `dspark_pick`'s scalar
+scan over ≈1.6M floats (`src/exec/dspark_ring.h`; the HIGHEST id on a tie). 0241 already returns the shortlist's ids
+from an in-graph ARGMAX (`src/models/dflash.cpp`, `ggml_argmax`, 0240's op on the card); the full chain can do the
+same. The device propose 0241 removed was measured on the card (0241's section): the full chain is 37.67 of the
+42.08 ms device propose — 14 vocabulary-wide ADDs at 1.75 ms, 7 cumulative CONCATs at 9.61 ms, 7 `markov_w2` GEMVs
+of 205 MB at 3.37 ms — and an earlier run's full-chain propose at width 3 was 27.65 ms a verify, against the
+shortlist's 6.75 ms. The read-back this patch removes is host-side and is not in those device timings: its
+gain over the logits path has not been measured on the card (owed).
+
+**What** (`src/models/dflash.cpp`, the full-chain branch; `src/llama-dspark-ids.h` the step the graph and the test
+share; `src/llama-cparams.h`, `src/llama-graph.h`, `src/llama-context.h` / `.cpp`, `src/llama-ext.h`: the cparam,
+its setter, the reuse check):
+- a gate modelled on 0241's `use_short`: `use_ids = !use_short && cparams.dspark_ids && is_rnn && !has_conf &&
+  !model.d2t && model.dspark_markov_w2_s == nullptr && w2->ne[1] == n_vocab && n_chain > i_draft_beg`;
+- a drafted step is `dspark_ids_step(base_i, bias, softcap)`: base + the Markov bias, the softcap where the full path
+  applies it (the ARGMAX sees what the host's pick sees), then `ggml_argmax` — [n_blocks] I32. The same node is the
+  chain's `prev`, so the step's logits are scanned once and no logits column is built (`cat` stays null);
+- the `[1, n_blocks]` step rows concat into `res->t_dspark_ids`, I32 [steps, n_blocks] (the layout 0241's accessor
+  reads: `dspark_ids[b*steps + s]`), the graph's output; `res->t_logits` is null on this path, and the rows past the
+  chain are not drafts (the ids path ends before them);
+- the host reads them with the existing `llama_get_dspark_ids` — its plumbing is the tensor's presence, not the
+  shortlist's flag, so no parallel accessor. arcint's driver asks for ids first and takes them through
+  `dspark_ids_take` and `dspark_step_drafts`, so no 6.4 MB copy and no scan on the CPU. The rows keep asking for
+  logits outputs (`shortlist_ == 0`, unchanged): with the ids present the graph has no `t_logits`, and
+  `llama-context.cpp`'s logits extraction is guarded on `t_logits`, so nothing is copied.
+
+**The tie rule is the same id.** `ggml_argmax`'s last maximum (ggml-cpu/vec.h's `ggml_vec_argmax_f32`:
+`if (max == x[i]) idx = i`) is the HIGHEST id among equal maxima — the id `dspark_pick`'s `>=` takes on the host
+logits (`dspark_ring.h`'s `dspark_pick`) and 0240's OpenCL ARGMAX takes on the card. The CPU test asserts it, and a mutation
+of the host rule to the first maximum fails that case (below).
+
+**Configurations that fall back** (each gate term keeps the logits path, as the code ran before this patch; arcint
+then reads the block's logits and picks them on the host with `dspark_pick`, and logs once a process): a confidence head
+(`dspark_conf_proj`), a reduced draft vocabulary (`d2t`), a `markov_w2` LoRA (`dspark_markov_w2_s`), no rnn head
+(`dspark_joint_proj` absent), a bias width not the vocabulary (`w2->ne[1] != n_vocab`), and a chain with no drafted
+row (`n_chain == i_draft_beg`). The graph builds the block's logits in those (it declines the ids), and only a decode
+whose ids are absent is read on the host: the graph never yields stale logits for the ids path, it yields none. A
+red-case build (`ARCINT_DSPARK_RED != 0`) keeps the logits path as well — reds 3 and 11 mutate `dspark_pick`, which
+the ids path never calls, so their reach is kept; the ids path's own rule is the CPU test's, and red 12's vocabulary
+bound is reached either way.
+
+**Tests** (`test-dspark-shortlist`, the drafter's existing ggml-only unit file; the CPU backend, device-free, no new
+ctest case; the cases after the 0241 ones): `full` — the ids path on base/bias at the columns the full path's
+strided views read, three steps on three blocks: the graph's ids [steps, n_blocks] equal the host rule's pick on the
+same columns (the logits path's `base + bias`, softcapped), every id is inside [0, V), and one block's ids truncate
+to `n_take` like `dspark_step_drafts` cuts the block; `ftie` — two equal maxima on every drafted row (bias 0, the
+softcap on, equal in / equal out): the graph and the host rule both take the HIGHEST id (300 of 7 and 300); `foov` —
+an id outside [0, V) is refused exactly as `dspark_ids_take` refuses it (nothing drafted; negative too).
+
+**Runs** (the recipe host, a stub-free `-DLLAMA_BUILD_TESTS=ON -DGGML_OPENCL=OFF` build of the applied tree,
+`measured-here`): A (red, the tree before this patch: the test includes the ids step the patch adds) —
+`tests/test-dspark-shortlist.cpp:31:10: fatal error: ../src/llama-dspark-ids.h: No such file or directory`, build rc
+2. B (green) — build rc 0; `DSPARKIDS full PASS`, `DSPARKIDS ftie PASS`, `DSPARKIDS foov PASS`, every 0241
+`SHORTLIST` case still PASS, run rc 0. C (mutation, the host rule's `>=` turned into `>` — red 11's first maximum) —
+`DSPARKIDS ftie FAIL: s 0 b 0: graph 300 host 7 (tie at 7/300)` on every block, run rc 1; C2 (the same binary
+rebuilt after the restore) green again, no case changed.
+
+**Recipe** (`measured-here`, the recipe host, on the patch's own branch, with this patch file and the code edits
+byte-identical to the landed ones): `100% tests passed, 0 tests failed out of 61 EXIT 0 deb
+arcint_1.8.3-1_amd64.deb | skipped 1: tls`, and `apply-series: 194 patches applied` (193 before 0243b). The recipe builds arcint against the
+series-applied llama tree (`ARCINT_LLAMA=ON`), so `src/models/dflash.cpp` and the llama context compile there; the
+61 cases are arcint's, and llama's own `test-dspark-shortlist` build is the separate run above.
+
+**On the card** (`measured-here`; the Arc Pro B60, Inkling 2 Mini IQ4_NL, q8_0 K / q4_0 V, one lane of 262,144,
+width 3, greedy, six short prompts at 128 and at 512 completion tokens, the shortlist off against shortlist 512):
+- the ids path was reached: the load line names the full chain with the ids out, and the log of the 12 requests
+  carries no fallback warning;
+- its drafts are sound: at 512 tokens the accept rate is 47.7-82.2 % a prompt (accepted / rejected 37/8, 100/41,
+  114/60, 117/126, 32/22, 133/146), against the shortlist's 48.1-75.0 % (36/12, 99/45, 108/84, 117/126, 32/22,
+  134/142): above on three prompts, equal on two, below on one;
+- the answers, the reasoning text, the finish reasons and the token counts are the same bytes in both runs. That is
+  not the proof: under greedy decoding the verify emits the target's tokens whatever the drafter proposes, so it
+  holds for wrong drafts too.
+
+**Not shown, owed**: the accepted / rejected counts equal to the logits path's on a card run (the same ids), and any
+speed gain over the logits path. The full chain's propose cost 2-3 times the shortlist's a request in that window
+(0.27-1.78 s against 0.11-0.62 s at 512 tokens), which is 0241's reason, not a measurement of this patch.
+
+## 0245-opencl-topk-ordered-loader-order.patch
+
+0245: the ordered top-k launch no longer loads the argsort program it never uses (the ordered kernel is loaded by 0242's supports_op/compute paths; startup-only, behaviour unchanged).
+
+**Status: compile and recipe green** (`measured-here`, the recipe host): `apply-series: 195 patches applied` and
+`100% tests passed, 0 tests failed out of 61`. Startup-only: the program the launch binds is the same one, so no
+behaviour changes.
+
+**What** (`code`, `ggml/src/ggml-opencl/ggml-opencl.cpp`, `ggml_cl_top_k`): the dispatch called
+`load_cl_kernels_argsort(backend_ctx)` on every launch, the ordered one included, and the ordered launch has no use
+for the argsort program: 0241's `kernel_top_k_f32_ordered` is its own program, loaded by 0242's `supports_op` and
+compute paths (`load_cl_kernels_top_k_ordered`), which refuse the op when it is not built. The loader stays for the
+stock kernel, whose `supports_op` case (`GGML_OP_TOP_K`) never loads it; the ordered branch asserts the ordered
+kernel pointer instead, which 0242 assures is non-null. The stock kernel's program is still built on its first
+`TOP_K`; nothing of the argsort program is built for an ordered-only run.
+
+**Why it was safe** (`code`): the two loaders keep separate `kernels_loaded_*` flags and build separate programs, so
+`load_cl_kernels_argsort` never supplied the ordered kernel — the call only built a program the launch did not bind.
+The saving is one program build a process (the first ordered launch), which no decode can see.
+
+**No test observes it**: a loader runs once a process, so no test line differs; counting the program builds is not
+something the backend exposes. The evidence is the compile and the recipe's 61 cases (195 patches applied, 194
+before 0245).
+
+## 0246-dspark-shortlist-per-step-gather.patch
+
+**Why** (`code`, multi-lane serving only): the 0241 shortlist gathers each step's fold rows and bias values once
+for every row of every block (`fold_k`, a `ggml_get_rows` of `[R, K, n_tok]`), and every step slices its
+`[K, n_blocks]` ids view, its `[R, K, n_blocks]` fold view and its `[K, n_blocks]` bias view out of those gathers
+through `contig()` - a `ggml_cont` whenever the view is strided. The lambda's own comment admits the condition:
+"a view that is already contiguous needs no copy (n_blocks = 1: every step's view is)". With one block there is
+indeed no copy; with `n_blocks > 1` every step carries one int copy of `[K, n_blocks]`, one float copy of
+`[K, n_blocks]` (bias) and `[K, n_blocks]` (base values), and - the wide one - a float copy of
+`[R, K, n_blocks]` for the fold. The copies feed one MUL_MAT a step and exist only because the fold is gathered
+for rows no step reads at once.
+
+**Change** (`code`): the step gathers its own rows. `idx_i` stays its one `contig()` copy (the flatten
+`idx_flat_i = ggml_reshape_1d(ctx0, idx_i, n_short * n_blocks)` asserts a contiguous source, and so does the tok
+gather's `ggml_reshape_3d` of `idx_i` - exactly one ggml_cont of the int ids stays, and none when n_blocks = 1);
+the fold is `fold_i = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, w2, idx_flat_i), rank, n_short, n_blocks)` - a
+GET_ROWS output is contiguous, so no step's float fold needs a copy; the bias the same way from the `bias_w`
+`[1, n_vocab]` reshape of the weight. `idx`, `base_k` (still gathered once for all steps, sliced per step) and
+everything from `corr` on - the softcap, the ARGMAX, the tok map, `ids_all`, the 0243 probe, the non-shortlist
+branch - stay byte-identical to 0241/0243b. Same weight rows, same ids, same arithmetic: the graph trades the
+per-step float copies for a GET_ROWS node a step (fold, bias).
+
+**Test** (`tests/test-dspark-shortlist.cpp`, the 0241 file; stub-free CPU build of the applied tree on the recipe
+host, `-DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_COMMON=ON -DGGML_OPENCL=OFF`): the `ml3` and `ml1` cases compose the
+use_short branch for 3 and 1 blocks a block row and walk the built graph (`struct ggml_cgraph` via the internal
+header, the `test-alloc.cpp` include): no CONT node over the step's fold view, none over the bias view, exactly
+one int ids copy a step (none for one block - the contiguous-view claim, pinned), the base_k copies untouched,
+and the graph's ids `[steps, n_blocks]` equal the single-lane composition's pick for the same rows. Run A (the
+change's red, before it, exit 1): `SHORTLIST ml3 FAIL: 3 ggml_cont copies of the [R, K, 3] fold view, first:
+node 13 " (reshaped) (view) (cont)": CONT of VIEW [256, 128, 3] over GET_ROWS [256, 1536, 1] 3 ggml_cont copies
+of the [K, 3] bias view` - the copies the patch removes; `ml1` passes there and after (one block has no step copy
+today). Run B (after): every case PASS, exit 0. The equality half is the mutation proof: a gather that changed a
+weight row, a stride or an order shows up as a named `(step, block)` id difference, not a silent graph difference.
+
+**The arithmetic is unchanged; the served graph is not** (`code`): each drafted step gathers the same `markov_w2`
+rows by the same ids and feeds the same MUL_MAT, with no kernel, no `ggml-opencl.cpp` and no memory change. The
+served shortlist graph's node list and gather shapes do change, for one lane too: one GET_ROWS for all rows of the
+block became a GET_ROWS a step (fold and bias). The `ml3` / `ml1` cases build their own copy of the composition, so
+`dflash.cpp`'s branch is compiled by the recipe and executed by no test. Nothing was measured for timing; the
+copies' bytes are the code's own shapes.
+
+**On the card** (`measured-here`, the landing card windows: the Arc Pro B60, Inkling 2 Mini IQ4_NL at q8_0 K /
+q4_0 V, width 3, the six greedy prompts of 0243b's section at 512 tokens, on the build of the whole series): with
+`--llama-dflash-shortlist 512` given and with the flag absent the accepted / rejected counts equal those of the
+series before this patch exactly (0243b's section: 36/12, 99/45, 108/84, 117/126, 32/22, 134/142), the two arms
+equal in every field (counts, content, finish reasons, token counts); with `--llama-dflash-shortlist 0` given they
+equal 0243b's full-chain counts exactly (37/8, 100/41, 114/60, 117/126, 32/22, 133/146). No "returned no ids" line
+in any arm, no kernel fault. Nothing was measured for timing.
+
+**Recipe** (`measured-here`, the recipe host, on the patch's own branch, with the patch file byte-identical to the
+landed one): `100% tests passed, 0 tests failed out of 61 EXIT 0 deb arcint_1.8.3-1_amd64.deb | skipped 1: tls`.
+On a fresh pin the whole series reproduces the applied tree: both touched llama files byte-identical to it.
+
+## 0251-opencl-kq-idg-rule-tests.patch
+
+0251: the grouped expert matvec's addressing and its gate as red stubs in `kq_i8_ops.inc`, and their CPU tests on
+the served verify shapes.
+
+**What** (`code`): three helpers in the shared part of `kq_i8_ops.inc` -- the slot, the token and the activation
+column of a routed pair of a `[n_used, n_tok]` ids tensor -- and, in the host-only block, the gate
+`kq_idg_refusal` with its verdicts, the reason texts and the two switches' parsers. The bodies here are stubs: the
+three helpers return -1, the gate answers NOT_ASKED for every input and the parsers answer 0 / 0, so the tests are
+red before the implementation replaces them (0253).
+
+**Test** (`tests/test-opencl-kq-i8.cpp`, `check_idg` / `check_idg_addr`, fixed with this patch; `measured-here`
+before 0253: 1,545 FAIL lines, all `FAIL: idg`): the gate is fed only the four MUL_MAT_ID lines of the two
+verify-shape graph exports at 4 and 8 rows -- IQ4_NL and Q8_0, the down projection with an activation column a slot
+(src1 ne1 8) and the fused gate/up broadcast (ne1 1), 128 experts, a top-8 ids view -- at 1, 2, 3, 4..8, 9 and 15
+rows, with every verdict named and its order tested (an earlier verdict wins), one field bent a case for the shape
+rule, and the Flash-Next expert-cache shape refused with the cache and taken without it. The addressing is walked
+over n_used 8 and T = 2..8: each pair's (slot, token) covers 8 x T exactly once, the ne11 8 column is slot + 8 *
+token, the ne11 1 column is the token, and the T * 8 pair offsets are distinct and inside the output.
+
+**Mutants** (`measured-here`, CPU, the test binary only): `-DKQ_IDG_RED=1` drops the gate's `n_tok > 8` half ->
+exactly 8 FAIL lines (four shapes x 9 and 15 rows); `-DKQ_IDG_RED=2` drops the column's modulo -> exactly 245 FAIL
+lines (7 slots x 35 (slot, token) pairs over T 2..8, all on the ne11 1 checks; the ne11 8 checks stay green
+because the two forms agree there). RED=2 is a CPU mutation only: in a kernel build it would read past the
+activation buffer at small T.
+
+**Path**: the three helpers sit in the shared part, so 0254's second program (this file prepended) puts the same
+text in the grouped kernels; from then the addressing test is a path test. The gate is the exact function 0254's
+dispatch calls at its two sites; the CPU backend never runs that dispatch, so the gate's test is a path test of the
+rule and a rule test of the dispatch. T-K (0252) reaches the kernels and the route and has no CPU path test.
+
+## 0252-test-backend-ops-verify-rows-mul_mat_id.patch
+
+0252: `test-backend-ops`' MUL_MAT_ID cases for a verify of 2..8 rows over the four served expert projections,
+four routings: 112 correctness cases and the same 112 in the perf list.
+
+**What** (`code`): `test_mul_mat_id_verify` builds the served shapes -- IQ4_NL and Q8_0, K 1,152 with 2,304 rows
+(the down projections) and K 2,304 with 2,304 rows (the fused gate/up), 128 experts, a top-8 ids view with nb1 512
+-- at T = 2..8, with four routings a tag: `real` (the fixture's first served ids), `same` (every row the same
+eight), `dist` (every expert once, so every tile one pair) and `dup` (ids repeated inside a row, so an expert holds
+4T pairs and from T = 3 more than one 8-pair tile -- a group is a route tile, not an expert). Every case prints one
+`IDG ROUTE verify=<tag> n=<T> pairs=<pairs> groups=<tiles> max=<largest tile>` line and asserts the tiles
+of 8 pairs and the largest tile's count, so a routing table that changed cannot run. The perf cases keep the
+routing fixed over the iterations.
+
+**Card only** (`code`): the grouped matvec and the route kernel live in the OpenCL backend; on the CPU backend the
+cases compare the CPU with itself and are green before and after the arm. They are the card window's op rows:
+cases that ran, the TAKEN line, and the kernel mutation `KQ_IDG_RED=3` (a group of two or more pairs skips its last
+pair) where `real`, `same` and `dup` must FAIL and the all-distinct `dist` control stay OK. Card evidence (CHANGELOG, Arc Pro B60 uncapped (the default limit, 200 W), `measured-here`): the verify cases ran 75 of 75 OK with the arm and 29 of 29 without; the mutation counts are under 0255. Owed: how the 75 and 29 divide over the 112 cases.
+
+## 0253-opencl-kq-idg-iq4_nl-kernel.patch
+
+0253: the grouped expert matvec's rule bodies and its IQ4_NL kernel text.
+
+**The rule** (`code`): a verify of 2..8 rows on the q8_1 matvec is one work-group slice a routed pair today; the
+grouped arm makes a slice one route tile -- up to 8 pairs of one expert -- and computes the tile's pairs one after
+the other by today's per-pair body (`mv_iq4_nl`, unchanged, NCOLS 1) over the same row band, so the band's weight
+bytes come from card memory once for the group and each output value keeps today's rounding. No new dot, no new
+quantizer, no DPAS. The three helpers of the shared part (`kq_idg_slot(k, n_used) = k % n_used`,
+`kq_idg_tok(k, n_used) = k / n_used`, `kq_idg_col(i, t, ne11) = (i % ne11) + t * ne11`) take the rule out of the
+kernel text: one text serves the host test and the kernels. The gate `kq_idg_refusal` is the dispatch's rule:
+NOT_ASKED, ROWS (`n_tok < GGML_OPENCL_KQ_ID_GROUP_MIN` or over 8), NOT_BUILT, SG (sub-group 16 only), CACHE (an
+expert cache's slots / bank), TYPE, SHAPE (`ne00 % 32`, `ne01 > 0`, `n_used` in 1..16, at most 512 experts -- the
+route kernel's counters -- `ne11` 1 or n_used, at least n_used experts), in that order, then OK. Any other value
+is the fallback: today's per-pair launch, unchanged.
+
+**The kernel** (`code`): `kernel_mul_mv_idg_iq4_nl_q8_1` at the end of `kernels/mul_mv_iq_q8_1.cl`, inside
+`#ifdef KQ_IDG`, so today's builds of that file are byte-identical to before it: one work-group a route tile,
+`g = get_group_id(2)`; `if (g >= ntiles[0]) return;`; `LOCAL_TABLES(2)` (its barrier before the per-sub-group row
+test, as the per-pair kernel has it); `first_row = FIRST_ROW`, `if (first_row >= ne01) return;`; the tile record
+`int4 (expert, first index into pairs[], count, 0)`; then `for (c = 0; c < count; ++c)` with the route's pair
+index, the three helpers and the per-pair call token for token (`mv_iq4_nl(q + offq, dp, ((ulong)e * ne01 +
+first_row) * (ne00 / 32), ...)`, e = the tile's expert). No local accumulator, no hoisted load, no second column
+formula. Arguments: the per-pair kernel's weight, activation and output arguments without `ids` / `offi` / `nbi1`,
+without the expert-cache arguments and without `n_tok`, plus `pairs`, `tiles`, `ntiles`. Undefined in every product
+build: `KQ_IDG_RED` (2 the CPU test's column mutation, 3 the card gate's skip-last-pair mutation).
+
+**Compile** (`measured-here`, offline, no card): the program's text (`kq_i8_ops.inc` + `mul_mv_iq_q8_1.cl`, the
+one-column build's defines plus `-DKQ_IDG=1`) compiles for the B60's target; the kernel reads grf 128, simd 16,
+slm 1,024 (the codebook's local copy), scratch 0, no stack call, no `_1_` retry. The `KQ_IDG_RED=3` form compiles
+the same way. This section's compile check ran on no card. Card evidence (CHANGELOG, Arc Pro B60 uncapped (the default limit, 200 W), `measured-here`): the verify cases with the arm 75 of 75 OK; the MUL_MAT_ID subset of 293 cases gives the same OK / FAIL set with and without it; the verify-shape replays 8 of 8; op rows IQ4_NL arm / today 0.93-0.99. Owed: the 112 `verify=` cases counted at min 2 and min 4.
+
+**Where this differs from the reference and from stage 3c** (`code`): the reference's tiny path runs 4..8 rows
+through its prefill fp16 DPAS tile (its own decode once per block, fp16 math, float out); this arm keeps the int8
+q8_1 dot and calls today's per-pair body once a pair -- the operator's decision is the rounding kept, and the
+reference route stays available through `GGML_OPENCL_KQ_MM_ID_MIN_TOK=4` without any code. The earlier grouped
+arm, Strata's `row_dot_multi` with up to four entries a group, expanded each 32-block's weight words once and
+applied them to every entry a pass (4 x 4 accumulators, a reduction a group); `docs/concepts.md:1045` carries
+that comparison's measured rows (30.5 -> 29.5 t/s, its IQ2_S isolation 120.6 -> 146.9 us, the 2-15-token grouped
+matvec 7.85 -> 9.18 s on the A770, a 3-token window's measured overlap 28 %). No singleton share of a 4..8-row
+routing is measured in this repository, so no such figure is used here. This kernel adds no per-entry work: every
+pair is the same call with the same arguments, so a group of one still runs one body once (the group's gain, if
+any, is the band's second and later reads).
+
+
+## 0254-opencl-kq-idg-dispatch.patch
+
+0254: the grouped expert matvec's own program, its route and its IQ4_NL dispatch with every line.
+
+**The second program** (`code`): `GGML_OPENCL_KQ_ID_GROUP=1` builds one more program directly after the IQ matvec
+build loop -- `kq_i8_ops.inc` + `mul_mv_iq_q8_1.cl` with the one-column build's options as that build succeeded
+(`GGML_OPENCL_IQ_OPTS` is part of them, and `-DGGML_OPENCL_NO_Q3K` / `-DGGML_OPENCL_NO_Q2K` when the one-column
+program had to be built without that type's text) plus `-DKQ_IDG=1`, through the optional build path (a failed
+build is null, not fatal). The existing IQ builds' options and source string are today's, byte for byte. Why its
+own program: the IQ matvec program is built WITHOUT the `.inc`, and adding it there would put the grouped kernels'
+text -- and their compile -- into the program every fallback runs; here a failure costs the grouped arm alone and
+cannot become "IQ matvec not built, IQ weights go to the CPU". From the program only
+`kernel_mul_mv_idg_iq4_nl_q8_1` is created and the program is released (0255 adds the Q8_0 kernel's creation).
+Unset, `0` or any other value: nothing is built and no kernel is created -- today's programs, kernels and
+launches, node for node. A missing `.inc` text, an empty `.cl` text or no one-column program prints one
+`path=fallback reason=not-built what=idg` at load and one WARN line: the grouped matvec is not built, the per-pair
+matvec stays. `ggml_cl_downgrade` prints once a key, so an unbuilt run keeps one line.
+
+**The switches** (`code`): read once a process, as statics. `GGML_OPENCL_KQ_ID_GROUP` on only for the exact text
+`1`; any other non-empty text is off and warns once at load (`ggml_opencl: GGML_OPENCL_KQ_ID_GROUP=%s ignored (0 or
+1)`). `GGML_OPENCL_KQ_ID_GROUP_MIN` is the smallest row count the arm takes, 2..8, default 4; anything not one
+character `2`..`8` (unset and empty included) keeps 4 and -- when set to such a text -- warns once at load
+(`ggml_opencl: GGML_OPENCL_KQ_ID_GROUP_MIN=%s ignored (2..8)`). No `atoi` / `strtol`. The largest row count is 8,
+no switch.
+
+**The gate and the lines** (`code`): at the head of the `!gemm` branch of `ggml_cl_mul_mat_id_kq`, before today's
+activation quantize (which may reallocate its buffers, so it comes before every kernel argument). The verdicts are
+the rule's order (NOT_ASKED, ROWS, NOT_BUILT, SG, CACHE, TYPE, SHAPE, OK). OK: the quantize, the route, the
+grouped kernel's arguments, the bounds check, the launch, one TAKEN line a process for that site, today's function
+returns true. Every other verdict except the two designed ones prints one DOWNGRADE once a key
+(`op=MUL_MAT_ID type=<type> path=matvec reason=<not-built|sg8|expert-cache|type|shape> what=idg`) and falls
+through to today's per-pair launch, which is untouched (the miss publish, the pair order, the bank staging and the
+tile path's block included). Silent: NOT_ASKED and ROWS (a decode step, a designed short batch), and SHAPE's two
+clauses with no check in the fixed tests (`ne01 <= 0`, `n_used < 1`) -- those inputs are declined and the
+per-pair launch runs without a line; every other SHAPE cause prints.
+
+**The route** (`code`): one `static` helper before `ggml_cl_mul_mat_id_kq`, called by both sites. `n_pairs =
+n_used * n_tok`, `tile = 8`, `max_tiles = ceil(n_pairs / 8) + min(n_expert, n_pairs)` (never under: a tile holds
+at least one pair and an expert has `ceil(cnt / 8)` tiles); `prealloc_kq_pairs` / `_tiles` / `_ntiles` allocated
+to those sizes -- a first grouped launch of a process that never ran a prompt tile would otherwise set
+unallocated buffers; `kernel_moe_route_tiles` re-run only under the existing route cache with the existing key
+(ids, graph generation, memory, offset, tile, the three buffers, expert count, slots, rows, `i8 = false`) and the
+existing `GGML_OPENCL_KQ_ROUTE_CACHE`; one work-group of 256; no readback, no `clFinish`. A layer's gate/up and
+down launches share one route when their ids tensor is the same. The tile path's own route block is not edited.
+
+**The launch** (`code`): `global = { ceil(ne01 / (ndst * 4)) * 16, 4, max_tiles }`, `local = { 16, 4, 1 }`,
+`ndst * 4` rows a work-group (`N_DST` x 4 sub-groups); a slice past the device-side tile count returns at once
+(`if (g >= ntiles[0]) return;`). The bounds check covers `xq` (2 * n_vals), `xd` (2 * (n_vals / 32) floats),
+`pairs`, `tiles`, `ntiles` and `dst` to its last written byte.
+
+**Ids the route does not place** (`code`): `kernel_moe_route_tiles` clamps an id at or over the expert count to
+the last expert and gives a negative id no tile, while today's per-pair kernel indexes the weight with the id and
+writes zeros for a negative one. Neither occurs on a tensor this gate lets through: a non-cache MoE's ids come
+from the model's top-k over the expert count, and -1 is an expert cache's marker, which CACHE refuses. No kernel
+branch and no test for it; the behaviour is stated, not tested.
+
+**Checked** (`measured-here`, on the applied tree's build above the patches): the OpenCL backend compiles and
+links; `test-opencl-kq-i8` is green (0 FAIL lines, exit 0). Card evidence for what the CPU cannot reach (CHANGELOG, Arc Pro B60 uncapped (the default limit, 200 W), `measured-here`): the grouped launch and the route ran in the 75 of 75 OK verify cases and the 8 of 8 replays. Owed: the TAKEN lines are not recorded.
+
+## 0255-opencl-kq-idg-q8_0.patch
+
+0255: the grouped expert matvec's Q8_0 arm -- the kernel and its dispatch site -- for the Inkling layers 20-23.
+
+**What** (`code`): `kernel_mul_mv_idg_q8_0_q8_1` beside the IQ4_NL one, inside the same `#ifdef KQ_IDG` block and
+under `#ifdef MV_Q8_0` (the one-column build defines it): the same slice and pair loop, the per-pair body
+`mv_q8_0(q + offq, dp, ((ulong)e * ne01 + first_row) * n32, n32, ...)` token for token, no local table (the Q8_0
+planes are read as they lie), `KQ_IDG_RED=3` skipping a group's last pair the same way. The program's second
+`clCreateKernel` in `load_cl_kernels`; the two kernel members were declared with 0254. The site in
+`ggml_cl_mul_mat_id_q8_0`: the gate after the function's expert-cache refusal (which returns above it) and before
+the activation's quantize, with `cache_src = 0` (a cache's tensors never reach it) and the Q8_0 kernel's type
+check as the arm's own `type_ok = 1`; the grouped launch after the function's declarations, the quantize already
+run, with `e0->q`, `offq = 0`, `e0->d` as the per-pair launch passes them, the same route helper, the same bounds
+list, the same grid and `dst` form, and one TAKEN line a process for this site. Every refusal prints its
+DOWNGRADE once a key, reason `not-built` / `sg8` / `type` / `shape` (the expert cache cannot occur here), and
+falls through to today's per-pair launch, which is untouched.
+
+**Switches and lines** (`code`): the same `GGML_OPENCL_KQ_ID_GROUP` (only `1`) and `GGML_OPENCL_KQ_ID_GROUP_MIN`
+(2..8, default 4) as the IQ4_NL site, read once a process; the same silent verdicts (not-asked, rows, and SHAPE's
+`ne01 <= 0` / `n_used < 1` clauses) and the same one-line WARN at load for a value outside them.
+
+**Checked** (`measured-here`, offline, no card): the program's text (both grouped kernels) compiles for the B60's
+target and the `KQ_IDG_RED=3` form does too; both kernels read grf 128, simd 16, scratch 0, no stack call, no
+`_1_` retry (the two retried kernels of the program are the pre-existing top-k ones, as in the base text); the
+applied tree's OpenCL backend compiles and links and `test-opencl-kq-i8` is green, 0 FAIL lines, exit 0. Card
+evidence (CHANGELOG, Arc Pro B60 uncapped (the default limit, 200 W), `measured-here`): Q8_0 down op rows arm / today 0.795-0.996, the mutant's counts below. Owed: the Q8_0 TAKEN line is not recorded, nor are the counts split by type.
+
+**Card numbers the arm is expected to show** (`code`, read off this repository's own tables): the 112 cases are
+4 routings x T 2..8 x 4 projections (`tests/test-backend-ops.cpp:14298-14304`), and the largest tile a routing's
+ids give is `real` 2..5, `same` 2..8, `dist` 1 everywhere, `dup` 8 (`tests/test-backend-ops.cpp:6629-6634`); the
+mutation line `if (te.z >= 2 && c == te.z - 1) continue;` (`kernels/mul_mv_iq_q8_1.cl:2681`, the Q8_0 one at
+`:2715`) skips a pair only in a group of two or more, so it acts only where the largest tile is over 1. With
+`GGML_OPENCL_KQ_ID_GROUP_MIN=2` all 112 cases take the arm (the row bound, `kq_i8_ops.inc:381`): the 28 `dist`
+cases (7 row counts x 4 projections) stay OK and the 84 `real` / `same` / `dup` cases FAIL. With the default
+minimum 4 the T = 2 and T = 3 cases (32 = 4 routings x 2 row counts x 4 projections) stay on today's per-pair
+launch and are OK; of the 80 that take the arm the 20 `dist` ones (5 row counts x 4 projections) are OK: 60 FAIL /
+52 OK. Any other split is a finding, not a pass. Measured (CHANGELOG, Arc Pro B60 uncapped (the default limit, 200 W)): the mutant failed 49 of 66 cases at min 2 and 13 of 36 at min 4. These are not the 84 and 60 above, and the record names neither the cases counted nor why the arm's run held 75 verify cases, not 112; the prediction is the code's count over all 112 and the two are not reconciled. Owed: the 112-case run with each case's OK / FAIL.
+
+## 0256-opencl-kq-idg-dispatch-ignored-once.patch
+
+0256: a correction to 0254 -- the two switch warnings that report an ignored value print at most once a process.
+
+**What** (`code`): each of the two lines sits in its own `static std::once_flag` with `std::call_once`, the form
+the TAKEN lines use (`ggml/src/ggml-opencl/ggml-opencl.cpp:3206-3208` and `:3213-3215`), instead of a bare
+`GGML_LOG_WARN` in the loader's body, which can be entered more than once. The conditions and the texts are
+0254's, unchanged: `ggml_opencl: GGML_OPENCL_KQ_ID_GROUP=%s ignored (0 or 1)` and
+`ggml_opencl: GGML_OPENCL_KQ_ID_GROUP_MIN=%s ignored (2..8)`. Nothing else changes: the build, the value used
+afterwards and the `ggml_cl_downgrade` lines next to them are as 0254 left them.
+
+**Checked** (`measured-here`, no card): the applied tree's OpenCL backend compiles and links; `test-opencl-kq-i8`
+prints no `FAIL:` line and exits 0. The line itself needs a card (a value outside the two texts) and is owed
+there: the CHANGELOG states the one-line behaviour and records no card run of it.
+
+## 0262-opencl-conv-add-fusion.patch
+
+Inkling 2 Mini's `convolve` ends every short convolution with `ssm_conv`, its `reshape_2d`, then
+`ggml_scale(ggml_add(cur, out), 1/sqrt(...))`: the nodes `SSM_CONV, RESHAPE, ADD, SCALE`, three launches a call,
+the conv's output written by the conv, read by the add and written again, then read and written by the scale (`code`,
+`src/models/inkling2.cpp:314-315`, `:335`). Two of the four calls a layer visit have no dynamic taps (the attention
+and FFN post convs); a conv with taps is followed by its first tap's VIEW, so its residual add is not the conv's
+neighbour and stays the chain.
+
+The stock `ggml_can_fuse` cannot match this chain — the ADD reads the RESHAPE, not the conv — so the fusion has its
+own branch in `ggml_opencl_can_fuse`, ahead of the stock adjacency refusal, taken only for the two-op pattern
+`{SSM_CONV, ADD}`. The rule (the match, the refusals and the switch) is `ggml-opencl-conv-add.h`, pure and
+CPU-testable; the dispatch runs it and then checks the kernels and the aliases. The fused form is
+`{SSM_CONV, [RESHAPE], ADD}`: the same-shape f32 residual is added in the conv kernel's store, an IEEE add of the two
+f32 values the chain also adds, one result in either operand order (`code`). The RESHAPE is a view and runs no kernel.
+
+**The SCALE stays its own node, its own kernel (`kernel_scale_f32(_4)`) and its own rounding** (`code`). Folding
+`x * scale + bias` into the conv's store would put a second body under `-cl-mad-enable`; whether the compiler
+contracts it the same way there is a compiler property, not a construction. The scale therefore runs today's kernel
+on the same bits the chain's scale reads.
+
+The switch is **`GGML_OPENCL_FUSE_CONV_ADD=1`**, opt-in. As this patch built it, exactly the text `1` turned it on;
+since 0283 the switch reads patch 0274's text rule, where `1`, `on`, `true` and `yes` (any letter case) are this
+fusion and `tail` adds 0283's tail. The off words, unset and any other text (that one with the helper's one WARN)
+leave today's programs, kernels and launches, print nothing else, and the rule is never called (`code`). Single
+stream only: a conv over more than one stream is refused and the chain serves it (`code`).
+
+**The lines** (`code`, the tree's form):
+
+- `TAKEN src=opencl op=SSM_CONV_ADD path=fused scale=separate` — WARN, once a process, at the first fused launch.
+- `DOWNGRADE src=opencl op=SSM_CONV_ADD path=chain reason=<rule>` — WARN the first time a distinct line occurs in the
+  process, counted every call. `<rule>` is one of eight names: `type` (an operand off f32), `n-seqs` (a conv over
+  more than one stream), `residual-shape` (the residual off the ADD's shape, or the ADD off the conv's — a broadcast
+  bias is not a residual), `layout` (a non-contiguous operand), `uses` (the conv or its reshape read by another node,
+  or asked as a graph output), `not-adjacent` (a reshape of the conv then something other than the ADD; the
+  dynamic-tap convolutions land here by design), `alias` (the ADD's result over the conv's history or weight, or
+  partially over the residual), `not-built` (the add kernels did not build). A refusal leaves the three nodes to
+  today's kernels.
+
+**The second build of the same file** (`code`): `kernels/ssm_conv.cl` is built twice. With `-DSSM_CONV_ADD=1` its two
+kernels take their own names by a macro and gain three arguments — the residual's buffer, its offset and an `opaque`
+word — and the store adds the residual. Without the define the file's preprocessed text is token for token today's,
+so the plain build's kernels are unchanged; the offline compile gate prints the same register, SIMD, local-memory,
+scratch and stack figures for both plain kernels as the unchanged file, and their ISA hashes equal the unchanged
+file's (`measured-here`). The extra build is made only with the switch on, and it runs the same program options; a
+failed build (logged by the build helper) leaves both kernels null and every match is refused with `not-built`.
+`GGML_OPENCL_CONV_ADD_OPTS`, when set and non-empty, is appended to that build's options for a card run's
+`-DSSM_CONV_ADD_RED=3`. It is a test hook and changes the program silently, so one WARN a process names it:
+`ggml_opencl: GGML_OPENCL_CONV_ADD_OPTS=<text>: the fused conv + add program is built with test options`.
+
+**The `opaque` guard** (`code`; the precedent is `measured-here`): under `-cl-mad-enable
+-cl-unsafe-math-optimizations -cl-finite-math-only -cl-fast-relaxed-math` IGC regrouped `(x * scale) * post` in
+0049's rms_norm + scale into one multiply, and the texts changed. The same options build the conv, so the conv's sum
+passes through an XOR with a kernel argument that is always 0 before the residual is added:
+`d[0] = as_float(as_uint(sumf) ^ opaque) + r`, the conv's f32 sum, then one f32 add. The tap order is unchanged and
+the residual is read before the store, because the result may be the residual's own buffer (the in-place case; each
+work item reads and writes only its own element).
+
+**The alias rule** (`code`): the ADD's result may lie over the conv's history or weight — refused `alias` — and a
+partial overlap with the residual is a race — refused too. The same device buffer at the same start offset as the
+residual is the in-place case the allocator can produce, and it is allowed: the rule guarantees the same shape and
+contiguity. The ADD's result over the CONV node's own buffer needs no test, because the fused launch neither reads
+nor writes that buffer.
+
+**Tests** (`measured-here` on the recipe's builds; both test patches precede this one): 0260 is device-free — 102
+checks, T-R 66 (the shape rule on 84 export lines of six fixture files, a path test of the rule the dispatch calls),
+T-G 24 (the match on product-built graphs, a rule test of the dispatch's decision), the switch 7, T-S 5 (the
+dispatch's text only: the include, the match call and the alias check with the DOWNGRADE format string in
+`ggml_opencl_can_fuse`, the pass's two-op call text, and the switch's reader). Green: 0 failing lines, its last line
+`conv-add rule: all OK device-free`. The mutations: dropping the residual contiguity term reds the 12 `layout` rows;
+dropping the `n-seqs` step reds the six two-stream graphs; deleting the conv-add branch from
+`ggml_opencl_can_fuse` reds T-S's second and third check; the seven clause edits red 1 / 13 / 1 / 1 / 1 / 1 / 1.
+0261 is the twin in `test-backend-ops`, 12 eval and 2 perf cases, **a card check and not a CPU proof**: on the CPU
+both halves run the same CPU code and are equal before and after the change. `SSM_CONV_ADD_TWIN` passes iff `err()`
+== 0 — zero differing 32-bit patterns between each buffer's two halves (a signed zero counts) and NMSE against the
+CPU at most 1e-7 — and the printed bound is 1e-7. The CPU control reads 12/12 and shows only that the graph is
+valid; the kernel, the launch and the alias test are compile-checked only.
+
+**Gain** (`inference`, not measured here): one launch and one read-and-write pass of the conv's output a call without
+taps. No card figure for the conv's tail exists today.
+
+**Card evidence** (`measured-here`, the B60 uncapped (the default limit, 200 W)): the twin green with the switch unset (step 1) and with it on
+(step 2); the red case of step 3 red by its rule; a build of the fused program made to fail through
+`GGML_OPENCL_CONV_ADD_OPTS` refused `not-built`, as specified; KL against the CPU base the same on and off at 2k
+and at 32k; served, the arm on and off answered right (step 4), but the log proves no fused launch (nothing counts
+them; `not-adjacent` 4,672 from the dynamic-tap convolutions, `alias` 0), so the in-place launch's use on the served
+graph is unproven. Step 5 is not recorded here. The
+steps as they were set before the window:
+
+1. the twin with the switch unset: 12/12, a known backend line asserted first, no `SSM_CONV_ADD` line anywhere — the
+   control for the 1e-7 term;
+2. the twin with `GGML_OPENCL_FUSE_CONV_ADD=1`: 12/12, the `TAKEN` line, and the DOWNGRADE reason set exactly
+   {`not-adjacent` for the chain halves, `n-seqs` for the two two-stream cases} — any other reason there is red;
+3. the twin with the switch on and `GGML_OPENCL_CONV_ADD_OPTS=-DSSM_CONV_ADD_RED=3`: the ten one-stream cases fail
+   (`ERR = <count> > 0.000000100`), the two two-stream cases pass — the per-case proof that each one-stream case took
+   the fused launch on a mutated body. The red case flips the last bit of the conv's stored sum in both fused bodies
+   (`as_float(as_uint(sumf) ^ opaque ^ 1u) + r`), so the fused half's patterns differ from the chain half's wherever
+   the add's rounding does not absorb that one bit; the two-stream cases are refused `n-seqs` and both halves stay the
+   chain. The count is the card's, not predicted here.
+4. the served arm, the only check that reaches the in-place launch: the unit at its production flags,
+   `GGML_OPENCL_FUSE_CONV_ADD=1` against unset, one card and one window — the answer-level bar, the `TAKEN` line in
+   the unit log, and the log's DOWNGRADE reason set (`not-adjacent` expected from the dynamic-tap convolutions, an
+   `alias` count reported);
+5. the graph export at the unit's full flag set and ubatch 1,024 (owed since the tests), and one switch-unset row of
+   a unit that serves a conv through the plain build — this patch changed that file's text, and the ISA hash above is
+   the offline evidence.
+
+## 0263-inkling-defaults-switch-tests.patch
+
+**Why** (`code`): Inkling 2 Mini's four fused arms are environment switches that read "unset" as off, so a start
+that sets nothing runs the unfused graph and the whole-context sliding-window cache, while the production unit
+sets all four switches and the window flag. The rule is "only the unset case changes": unset reads what the
+production unit sets, and every set text keeps its 1.8.4 meaning - `0` and `off` turn a switch off, any other
+text of the depth mix is on, the loop control keeps its value table (`f32`, `bf16`, `all-layers`, the range
+texts), an unknown loop-control text stays `-1` with the site's WARN and the arm off, and the port's texts parse
+by `atoi`. The window flag becomes three-state: -1 neither flag (the model's default decides), 1 the flag, 0 the
+`--no-` twin.
+
+**What the tests demand** (`code`, written as tests first by another session, red at this commit): one pure
+function a switch, at every site the switch is read - `ggml_depth_mix_switch` / `ggml_depth_mix_fold_switch`,
+`ggml_loop_control_mode` / `_min_rows` / `_small_on` / `_all_layers`, and the two port functions the model's
+graph, the graph inputs and the backend all call. `tests/test-inkling-defaults.cpp` carries 106 checks (16
+loop-control texts x 4 functions, 9 depth-mix texts x 2, 10 port texts, 12 split `(text, force)` pairs, and 2
+rows for the site's step from `-1` to off); `tests/python/test_inkling_defaults_sites.py` carries the source
+cell (9 methods): each switch name is quoted once in its own file inside its one call, no other product file
+names a switch, the two WARN texts stand character for character, and an unknown loop-control text leaves the
+model's chain and the OpenCL arm off. The window cell (`tests/test_swa_window_default.cpp`, 30 checks) reaches
+the parsed state and the three rules of `src/core/swa_window.h`; its source cell (5 methods) pins the load line,
+the keep texts, the Dory refusal and both flag texts.
+
+**At this commit** (`code`): the C++ cell is red on exactly the unset rows, "inkling defaults: 106 checks, 8
+failed" (loop-control mode, least rows and small pair; depth-mix switch and fold; the port; the split with force
+0 and -1), the source cell at `Ran 9 tests`, `failures=2`, the window cell across parse, model default and
+effective, and its source cell at `failures=5`. The product carries the 1.8.4 bodies and, for the port, a stub
+with the 1.8.4 parse; 0268 makes the sites call it, 0269 changes the unset bodies.
+
+## 0266-opencl-kq-id2d-kernels.patch
+
+0266: the 2D-block int8 expert GEMM's rule bodies and its program text -- MUL_MAT_ID for a prompt batch, IQ4_NL
+and Q8_0 experts, the arm `id2d`. Opt-in (`GGML_OPENCL_KQ_MM_ID_I8_2D=1`, read by 0267); this patch changes no
+launch: the text is not built until 0267 builds it. The tests are 0264 (the rule) and 0265 (the card cases).
+
+**Why** (`measured-here`, the Arc Pro B60): MUL_MAT_ID is 359.5 ms of a 1,013.7 ms 1,024-token chunk of served
+Inkling 2 Mini at depth 32,768 and of a 656.8 ms chunk at depth 0, 323.6 ms of it `kernel_mul_mm_id_iq4_nl_i8_wide`;
+on the same card the dense Q8_0 2D int8 kernel (`kernel_mul_mm_kq2d_q8_0_i8`, 0220) runs 77.4 TOPS and the expert
+tile 11.9 (op rows). `code`: the wide tile stages its activations in local memory with two barriers a 256 of K and
+gathers its weights per lane; the dense kernel reads both operands by 2D block reads and has no local memory. The
+operator ordered the expert GEMM onto that structure (2026-11-29), opt-in, and accepted that it leaves 0190's
+reference geometry (the staged block of the reference tile) and that its rounding order may differ: it is judged by
+the KL gate on the card.
+
+**The rule** (`code`, `kernels/kq_i8_ops.inc`; 0264's stubs get their bodies, nothing else in the file changes).
+Shared part, the text the id2d program gets prepended: `kq_id2d_col` (the source column of a packed row's pair,
+`((p % n_used) % ne11) + (p / n_used) * ne11`), `kq_id2d_xq` (`s * ne00 + k`: packed rows of K bytes, back to
+back), `kq_id2d_xd` (`kb * tp + s`: the scales block-major at pitch `tp`), `kq_id2d_groups` (`(count + 7) / 8`).
+Host part: `kq_id2d_wanted` (only the exact text `1`), `kq_id2d_refusal` with its verdicts in order -- not-asked,
+short-batch, sg8, not-i8, not-built, expert-cache, type, shape, limit, align -- `kq_id2d_reason`, `kq_id2d_logged`
+(every verdict but ok, not-asked and short-batch prints), `kq_id2d_path` (what runs instead: the caller's own
+name off the int8 arm, else `xt64`, `wide` or `i8`) and `kq_id2d_plan` (tile 32, the route's bound, the scale
+pitch `((n_pairs + 62) / 32) * 32`, the packed sizes). SHAPE takes K as a multiple of 32, not of 256 as the dense
+gate does: the served down projection is K 1,152 = 4.5 x 256, and a gate copied from the dense one would refuse
+half of the served launches. The mutations are in the product text behind `KQ_ID2D_RED`: 1 the dense K rule,
+2 the column's modulo dropped (CPU test only: it reads past the activation, never defined in a kernel build),
+3 the pitch without its overhang, 4 a slice's partial last group dropped (CPU and card).
+
+**The program** (`code`, `kernels/mul_mm_id_i8_2d.cl`, new; `kq_i8_ops.inc` is prepended, as for the grouped
+matvec's program). Four kernels:
+- `kernel_id2d_pack`: one sub-group a packed row. Routed pairs are not consecutive tokens and a block read takes
+  consecutive rows, so the per-column int8 activation (today's quantizer, its codes and per-32 scales unchanged)
+  is copied once a route into the route's order: row `s` holds the pair `pairs[s]`, by 512- and 64-byte block
+  copies; the scales go to the block-major plane and the pair's output offset (`kq_idg_tok * nb2 +
+  kq_idg_slot * nb1`) to an offset buffer, so no GEMM lane divides.
+- `kernel_mul_mm_id2d_q8_0_i8`, `kernel_mul_mm_id2d_iq4_nl_i8`: the dense kernel's structure. A lane is a weight
+  row; a sub-group's sixteen rows of a K block come by one transposed 2D block read from the flat code plane (one
+  surface of `n_expert * ne01` rows; 32 bytes are one Q8_0 block or two IQ4_NL blocks); the pairs are the DPAS a
+  operand, 32 packed rows x 32 codes a 2D block read, shared by the work-group's sub-groups through L1; no local
+  memory; the next block's codes and activation rows are read a block ahead; a work-group barrier every 256
+  blocks of K (the dense kernel's 32 super-blocks). A work-group is a (route tile, row band), the tile the fast
+  grid dimension.
+- `kernel_id2d_probe`: one work-item writes what the program was built with (`kq_id2d_groups(15)`, the mutation's
+  number, the pairing, the decode); 0267 reads it back at load, so a red build proves its option reached the
+  program.
+
+What differs from the dense kernel (`code`):
+- **Scales per 32 of K**, not per 256: the activation keeps today's quantizer, so the int8 codes and scales are
+  the wide tile's own and K need not be a multiple of 256. The sum is written as the wide tile writes it, `acc +=
+  float(dot) * ws * xs`, K ascending. The price is one multiply a DPAS a 32-block more than the dense kernel pays.
+  A scale per 256 would be cheaper and is not taken: it changes the quantization (the lossy class).
+- **Two route tiles a work-group** (`ID2D_PAIR`, default 1): the route stays at 32 pairs a tile (0264 fixes
+  that), and a work-group takes two consecutive tiles of one expert, so one weight read and one IQ4_NL decode
+  serve 64 pairs and an expert's weights are walked once per 64 pairs. A tile at an even place among its expert's
+  tiles leads and takes the next; one at an odd place returns at once; the place is found by halving back along
+  the tile list (ten loads at most). `-DID2D_PAIR=0` runs every tile alone.
+- **Group skip**: an 8-pair group past the tile's count is skipped by the whole work-group (`kq_id2d_groups`).
+  The K loop is built once for each state of the two tiles (both full / the second partial / one full / one
+  partial), so the loop taken has no branch on it.
+- **K not a multiple of 128**: the loop walks four blocks at a time (a lane's four block scales are one load) and
+  runs the remaining blocks one at a time; an IQ4_NL read never leaves its row, an odd block count included (the
+  last block is read with the one before it).
+- **IQ4_NL's decode**: a 256-entry table a code byte, 16 gathers a block (default), or `-DID2D_KV_MUX`, the
+  table as a mux tree with no memory read (`mul_mm_id_i8_sg8.cl`'s form).
+- **The extension's stated limits are kept** (`cl_intel_subgroup_2d_block_io`: origins on 64 bytes, widths of 64
+  bytes to 2^24, pitches multiples of 16, heights under 2^24, byte reads at multiples of 4). The packed codes have
+  64 rows of padding that the surface's height names, so a tile's read past the last pair is inside the surface;
+  a sub-group past the rows (a band's padding) reads the expert's last sixteen rows and stores nothing. A surface
+  narrower than 64 bytes (K under 64 for Q8_0, under 128 for IQ4_NL) is refused by 0267's geometry check.
+
+**Checked** (`measured-here`, the recipe host, no card):
+- `test-opencl-kq-i8` on this patch alone: 10 FAIL lines, all `id2d src` (the dispatch text is 0267's); the
+  rule's 347 checks (gate 178, plan 60, pack 109) and the 5 checks on the program's text are green.
+- The mutations, the test compiled with each: `KQ_ID2D_RED=1` 26 FAIL (gate; every one a K 1,152, K 640 or K 32
+  row, the K 2,304 rows green), `=2` 12 (pack, the broadcast column; `ne11 = 8` green), `=3` 32 (plan 20, pack
+  12), `=4` 9 (pack: the three served routings and the tails, twice each, and the count sweep; the two even
+  slopes green), `=0` 0. These are the numbers 0264 names.
+- Offline compile for the card's target (ocloc 26.27.1, `bmg-g21`, the backend's options, CL 3.0, 256 GRF), five
+  variants (default, `ID2D_PAIR=0`, `ID2D_KV_MUX`, both, `KQ_ID2D_RED=4`): 5 of 5 build; every kernel grf 256,
+  simd 16 (the probe 32), scratch 0, no stack call, no `_1_` retry, no private-memory access in the ISA.
+- The ISA of the K loop, both tiles full (instructions a DPAS; the loop is four 32-blocks): Q8_0 974 / 32 =
+  30.4, of them 8 conversions, 8 multiplies and 8 fused multiply-adds a DPAS, with 18 loads and 12 block reads a
+  loop; the dense kernel compiled the same way 711 / 32 = 22.2. IQ4_NL with the table 1,411 / 32 = 44.1 (82
+  loads, 64 of them the table's), with the mux tree 1,980 / 32 = 61.9 (18 loads). Unpaired: Q8_0 520 / 16 = 32.5,
+  IQ4_NL 967 / 16 = 60.4 (table), 1,534 / 16 = 95.9 (mux).
+- The programs that already get `kq_i8_ops.inc` prepended (the int8 tile, the wide tile at 32 and at 64 pairs,
+  the grouped matvec), compiled with the base's text and with this one: 169 of 169 kernels have the same ISA.
+- A host model of the kernels' index logic (the K loops' reads for 2 to 199 blocks, the IQ4_NL pair and half
+  choice, the table against `kq_i8_decode_iq4nl`'s values, the pairing against a count of 64-pair tiles over
+  3,000 routings): no mismatch. A model, not the kernels.
+
+**Not known** (`inference` where a reason is given): whether the pairing, and which decode, is faster on a card.
+The table is the default because the wide tile's lookup is also a gather and its cost is on record (IQ4_NL 3.68
+against Q8_0's 3.20 ms a launch on the same tile); the mux tree has 40 % more instructions a DPAS and no loads.
+The instruction counts say the Q8_0 loop is at 1.37 x the dense kernel's count a DPAS, the per-32 scale's
+multiply being the difference; they are not a rate. No inline vISA is used: that waits for a measured gap on the
+card and names its loop then (the candidates the ISA shows are the int-to-float conversions before the scaling
+and the table's index arithmetic).
+
+**Card evidence** (`measured-here`, the B60 uncapped (the default limit, 200 W)): 0265's 40 cases green with the arm on, the mutation red by
+its rule, both TAKEN lines in the served logs, the rates and the KL rows; they are listed at the end of 0267's
+section, after the steps and the expected numbers. No card case reaches
+the blocks past a multiple of 128 of K (the served K are 1,152 and 2,304): that path is compile-checked and
+modelled only.
+
+## 0267-opencl-kq-id2d-dispatch.patch
+
+0267: the 2D-block int8 expert GEMM's switch, its program's build, its gate at the two MUL_MAT_ID sites and its
+launch. With `GGML_OPENCL_KQ_MM_ID_I8_2D` unset, empty or `0` the switch's own `getenv` is read and nothing else
+is: nothing is compiled, created, allocated or printed, and every launch runs the kernels, the route, the tile and the grid it ran before.
+
+**The switch** (`code`, `ggml_cl_id2d_asked`): read once a process; only the exact text `1` turns the arm on
+(`kq_id2d_wanted`). Any other non-empty text but `0` is off and prints, at most once a process, level WARN,
+`ggml_opencl: GGML_OPENCL_KQ_MM_ID_I8_2D=%s ignored (0 or 1)`.
+
+**The program** (`code`, `ggml_cl_id2d_build`, called in `load_cl_kernels` after the int8 expert programs):
+`kq_i8_ops.inc` + `mul_mm_id_i8_2d.cl` through the optional build path, with the int8 tiles' options (the device's
+CL std, 256 GRF) and then `GGML_OPENCL_KQ_ID2D_OPTS` (measurement and the red case: `-DID2D_PAIR=0`,
+`-DID2D_KV_MUX`, `-DKQ_ID2D_RED=4`). It stands on a sub-group 16 device with the 2D block reads, a base alignment
+that is a multiple of 64 bytes, the int8 arm's quantizer (`kernel_kq_mm_id_quant_i8`) and the route kernel.
+Without one of them, with a source that is missing or empty, a failed compile, a kernel that cannot be created
+or a work-group under one sub-group, the arm is not built for the process: one
+`DOWNGRADE src=opencl path=fallback reason=not-built what=id2d` and one WARN line, `ggml_opencl: the 2D-block
+expert GEMM is not built; today's expert tile stays`. Built, `kernel_id2d_probe` runs once and is read back, and
+one line names what the program itself answers: INFO `ggml_opencl: the 2D-block expert GEMM (MUL_MAT_ID, id2d)
+built: up to %d sub-groups a work-group; the program answers red=%d groups(15)=%d pair=%d kv=%s`, or, when
+`GGML_OPENCL_KQ_ID2D_OPTS` is set, WARN `ggml_opencl: the 2D-block expert GEMM built with
+GGML_OPENCL_KQ_ID2D_OPTS=%s; the program answers red=%d groups(15)=%d pair=%d kv=%s`. A red build answers
+`red=4 groups(15)=1`; an option that did not reach the program answers `red=0 groups(15)=2`.
+
+**The gate** (`code`): the pure function `kq_id2d_refusal`, called for every launch at two sites.
+- `ggml_cl_mul_mat_id_kq` (IQ4_NL), after the 64-pair tile's rule and before the kernel choice, with
+  `short_batch` the int8 arm's own short-batch test, `i8_arm` the arm's verdict, `cache_src` an expert cache's
+  slots / bank or weights in host memory, `type_ok` the type is IQ4_NL.
+- `ggml_cl_mul_mat_id_q8_0_prompt` (Q8_0), after its 64-pair rule and before the route, with `short_batch` 0,
+  `i8_arm` 1, `cache_src` 0, `type_ok` 1 (the function has returned above for a short batch, an expert cache and
+  a switched-off prompt arm).
+- `align_ok` is `ggml_cl_id2d_geometry`: the device's base alignment and the code plane's own origin on 64 bytes,
+  and the surfaces inside the extension's stated limits -- 64 bytes wide at least, a pitch that is a multiple of
+  16. The code plane's row is K bytes for Q8_0 and K / 2 for IQ4_NL, so K under 64 (Q8_0) or under 128 (IQ4_NL)
+  is refused as `align` although SHAPE passes every multiple of 32: a narrower surface is undefined by the
+  extension's text. The scale plane is read by plain loads and needs none of it.
+
+**Both switches** (`code`, decided after the card rows): with `GGML_OPENCL_KQ_MM_ID_I8_XT=64` and
+`GGML_OPENCL_KQ_MM_ID_I8_2D=1` both set the id2d gate is asked first. The 64-pair rule is still evaluated before
+it (a pure function; the DOWNGRADE line's `path=` needs its result), but its consequences -- the kernel, the
+`TAKEN ... path=xt64` line, its own DOWNGRADE -- now stand after the id2d gate and are reached only by a launch
+it declines. A launch id2d takes prints no line of the 64-pair tile.
+
+**Fallbacks and lines** (`code`): OK runs the arm and returns. Every other verdict runs the launch as before,
+unchanged: the same kernel (the wide tile at 64 or 32 pairs, the narrow tile, or whatever the int8 arm's own
+refusal chose), the same route, quantized activation and grid. No verdict aborts.
+- TAKEN, WARN, once a process a weight type at its first id2d launch:
+  `TAKEN src=opencl op=MUL_MAT_ID type=%s path=id2d tile=32 skip=1` (`iq4_nl` / `q8_0`).
+- DOWNGRADE, once a key, counted, for every verdict `kq_id2d_logged` names:
+  `DOWNGRADE src=opencl op=MUL_MAT_ID type=%s path=%s reason=%s what=id2d`, `path=` the name of what runs
+  instead. With the switch on and `GGML_OPENCL_KQ_MM_ID_I8` unset an IQ4_NL prompt launch gives
+  `type=iq4_nl path=id2 reason=not-i8 what=id2d`, deterministically.
+- not-asked and short-batch print nothing and count nothing.
+
+**The launch** (`code`, `ggml_cl_mul_mat_id_id2d`, one function for both sites; no state of a lane or request):
+- the plan, `kq_id2d_plan`;
+- the route at 32 pairs under the int8 tiles' cache entry and key (`kq_route`), so a layer's projections and a
+  launch the gate declines share it;
+- the activation: today's per-column quantizer under today's key (`kq_id8`), then `kernel_id2d_pack`. The pack's
+  buffers (`prealloc_kq_id2d_q` / `_d` / `_o`) and key live in the backend context beside the quantized
+  activation: the tensor, its buffer, offset and size, the graph count (`kq_id2d`), the route's stamp and the
+  output strides. Another lane's or request's graph is another graph count and repacks; a route that ran again
+  repacks (the order inside an expert is not defined); a layer's gate and up share one pack. The code buffer is
+  allocated with 64 rows of padding and the kernels are given that height;
+- the grid: `global = { max_tiles * 16 * sg, bands, 1 }`, `local = { 16 * sg, 1, 1 }`, the bands cut as the
+  dense 2D kernels cut them (`ggml_cl_q8_2d_shape`: 2,304 rows are 9 bands of 16 sub-groups); a work-group past
+  the device-side tile count, and a tile its neighbour took, return at once;
+- `GGML_OPENCL_BOUNDS=1` checks every buffer of the pack and of the GEMM to the furthest byte a kernel can
+  reach: the planes' whole surface, the packed codes with their padding, the scales to the pitch's end, the
+  offsets, the route, `dst`.
+
+**Checked** (`measured-here`, the recipe host, no card): the applied tree's OpenCL backend compiles and links,
+no warning from the added lines; `test-opencl-kq-i8` 0 FAIL lines, exit 0 (363 id2d checks with the 16 on this
+file's text); the mutation of this file -- the gate's call in `ggml_cl_mul_mat_id_kq` replaced by
+`KQ_ID2D_NOT_ASKED` -- gives 1 FAIL line (the call-site check) and the restored file 0; the CPU control of
+0265's cases 40 of 40 with 40 route lines (the CPU compares with itself: it shows the cases build, not the
+launch).
+
+**Not reached by any test here** (`code`): the launch, the pack and its key across lanes and requests, the three
+load lines, the TAKEN and DOWNGRADE lines at run time. A text check proves the dispatch names the rule, not that
+a launch takes it.
+
+**Card steps and the numbers the arm is expected to show** (`code`, read off 0265's tables and this patch's
+rule; `$U` = the served unit's int8 switches, `GGML_OPENCL_KQ_MM_ID_I8=1 GGML_OPENCL_KQ_MM_ID_I8_WIDE=1
+GGML_OPENCL_KQ_MM_ID_I8_XT=64`; `$T` = `test-backend-ops test -b GPUOpenCL -o MUL_MAT_ID -p 'id2d='`). In every
+step the count of cases that RAN is 40 (the summary line), with 40 `ID2D ROUTE` lines.
+1. Off: `$U $T` -- 40 of 40 OK, no line with `id2d` but the route lines, `TAKEN ... path=xt64` for `iq4_nl` and
+   `q8_0`.
+2. On: `$U GGML_OPENCL_KQ_MM_ID_I8_2D=1 GGML_OPENCL_BOUNDS=1 $T` -- the INFO built line with `red=0
+   groups(15)=2 pair=1 kv=table`; two TAKEN lines, `type=iq4_nl path=id2d tile=32 skip=1` and `type=q8_0
+   path=id2d tile=32 skip=1`; no `path=xt64` line and no `what=id2d` DOWNGRADE (every case is taken: K 1,152 and
+   2,304, 16 tokens and more); 40 of 40 OK.
+3. The refusal that must print: `GGML_OPENCL_KQ_MM_ID_I8_2D=1 $T` (the int8 switch unset) -- exactly one
+   `DOWNGRADE src=opencl op=MUL_MAT_ID type=iq4_nl path=id2 reason=not-i8 what=id2d`, one TAKEN line
+   (`type=q8_0 path=id2d`), 40 of 40 OK.
+4. The mutation: `$U GGML_OPENCL_KQ_MM_ID_I8_2D=1 GGML_OPENCL_KQ_ID2D_OPTS=-DKQ_ID2D_RED=4 $T` -- the WARN built
+   line with `red=4 groups(15)=1` (without it the run is not a red, whatever it counts); 32 FAIL, the cases
+   tagged `u1024a` / `u1024b` / `u1024c` / `tails` / `rand`, and 8 OK, `bal` and `skew`. Any other split is a
+   finding.
+5. An ignored text: `$U GGML_OPENCL_KQ_MM_ID_I8_2D=2 $T` -- one `ignored (0 or 1)` line, the rest as step 1.
+6. The screen (one run an arm, `perf` in place of `test`, 20 cases): off; on; on with
+   `GGML_OPENCL_KQ_ID2D_OPTS=-DID2D_PAIR=0`; on with `-DID2D_KV_MUX`. The arm's reason to exist is the rate: the
+   wide tile measured 11.9 TOPS on these shapes and the dense kernel 77.4.
+7. Served: the KL row against the CPU base with the arm off and on, and a two-lane and a
+   two-request answer check (the pack's key).
+
+**Card evidence** (`measured-here`, the B60 uncapped (the default limit, 200 W)): the 40 op cases with the arm off and with the arm on under
+`GGML_OPENCL_BOUNDS=1`, both green; a random-data dry run (16 cases, the bounds check on); the RED-4 mutant red
+by its rule (the option reached the program); Inkling 2 Mini's exported MUL_MAT_ID graph-op rows replayed with
+the arm on, green; the not-i8 refusal and the ignored value `=2` as specified; served requests with 24-row and
+9-row prompt tails answered right with the arm on; the served logs carry both TAKEN `path=id2d` lines (IQ4_NL
+and Q8_0). KL against the
+registered CPU bases, the same with the arm on and off: 0.008307 nats / 96.676 % top-1 at 2k, 0.015284 nats /
+96.686 % at 32k. Served prefill at 32k, two pairs: 1,048 and 1,046 t/s off, 1,098 and 1,094 t/s on (+4.6 %); decode
+per verify step level; MUL_MAT_ID in a 1,024-token chunk 367.5 -> 324.3 ms; the screen of step 6, on against off,
+1.23x over the 20 cases. Not run: the two-lane check of step 7, owed before the arm can become a default.
+
+## 0268-inkling-fa-port-switch-sites.patch
+
+**Why** (`code`): the port's switch was parsed inline in three places - the model's graph, the graph inputs and
+the OpenCL backend - and the key split's switch inline in the backend, so a default could differ between the
+readers without a build or a test noticing; the disagreement would show as a graph one site emits and the
+backend refuses.
+
+**Change** (`code`, no behaviour change): each site is the one call of its switch's pure function -
+`fa_port_switch` in `src/models/inkling2.cpp`, `src/llama-graph.cpp` and `ggml/src/ggml-opencl/ggml-opencl.cpp`,
+and `fa_port_split_switch` in the backend, handed the force value the backend still reads through its own
+integer reader. The functions' bodies still carry the 1.8.4 parse, so every set and unset text reads what it
+read before; each switch name is quoted exactly once in each file, inside its call, and in no other product
+file.
+
+**Test** (`code`): `tests/python/test_inkling_defaults_sites.py` at this commit: `Ran 9 tests`, `OK` - the two
+red port methods hold and the other seven stay green.
+
+**On the card** (CHANGELOG, "Inkling 2 Mini: the code defaults are the production unit's", `measured-here`, Arc Pro B60
+uncapped (the default limit, 200 W)): the port with its split on against off, -0.00028 nats / -0.15 pt at 2k and -0.00008 /
+-0.10 pt at 32k, prefill at 32k +23.4 %. Owed: the served graph's node list and the port's launches, which a CPU cell
+cannot reach.
+
+## 0269-inkling-switch-defaults.patch
+
+**Change** (`code`, `ggml/src/ggml.c`, `ggml/include/ggml.h`, `ggml/src/ggml-opencl/fa_port_gate.h`, and
+comments only elsewhere): unset reads the production unit's value - the depth mix on with the fold, the loop
+control `f32` (mode 1, least rows 1, the small pair on, the layer guard kept), the port on and the key split
+on. Every set text keeps its 1.8.4 meaning; `0` or `off` turns a switch off; an unknown loop-control text is
+still `-1`, the site's WARN and the arm off. The NULL guards in the least-row count, the small pair's test and
+the fold keep the unset case from reading a missing text. The comments that stated "unset = off" now state the
+unset default, the ones outside the brief's list included.
+
+**The red hook** (`code`, `INKLING_DFLT_RED`, a test hook only; no product build defines it): 1 makes the
+depth-mix switch false for NULL; 2 makes the loop-control mode 0 for NULL; 3 makes the port switch 0 for NULL;
+4 makes the split switch `force > 0` for NULL; 5 makes the depth-mix switch true for every text; 6 makes the
+loop-control mode 1 for `0` and `off`; 7 makes the port switch 1 for every text; 8 makes the split switch 1
+always. Each arm is one line at the top of `ggml/src/ggml.c` or after the gate header's include guard.
+
+**Run B** (`code`, the series proof on a fresh pin then the recipe on the recipe host): `apply-series: 199
+patches applied`, the series' tree hash equal to the applied tree's, and the recipe's `100% tests passed, 0
+tests failed out of 65`.
+
+**Run C** (`measured-here` on scratch copies, no commit): the parse cell's eight arms red at 2, 3, 1, 2, 4, 6,
+5, 5 `FAIL: dflt` lines; the source cell's graph-input mutant at `FAILED (failures=1)`, `test_fa_port_sites`
+naming `src/llama-graph.cpp` and no other file; the window source cell's five mutants at failures 1, 1, 2, 1, 1
+(`test_load_line_resolves_the_state`; `test_each_text_names_the_path_that_prints_it`; the same method plus
+`test_load_line_names_who_decided`; `test_dory_site_uses_the_rule`; `test_config_offers_both_flags`).
+
+**On the card** (`measured-here`, Arc Pro B60 uncapped (the default limit, 200 W), served Inkling 2 Mini; CHANGELOG, "Inkling 2 Mini: the code defaults are the production unit's"): KL against the CPU base with each switch on against off, inside the answer-level bar at 2k and 32k; with nothing set the 2k KL is the unit's line (0.008307 nats); served prefill and verify step with each switch on against off. Still owed: the other served models' graphs node for node, and a served start's load line. The CPU cells reach the parse and the source only.
+
+## 0274-inkling-switch-parse-tests.patch
+
+**Why** (`code`): after 0269 the four Inkling 2 Mini switches had one default each but three text rules: the depth
+mix was on for any text but `0` and `off`, the loop control knew its own words and turned the arm off with a WARN at
+each of its two mode sites for any other text, and the port's two switches read `atoi`, so
+`GGML_OPENCL_FA_PORT=on` turned the port off while `GGML_OPENCL_DEPTH_MIX=on` turned the mix on.
+
+**What the tests demand** (`code`, written as tests first by another session, red at this commit): one pure parse
+for all four, `ggml_inkling_switch_value` in `ggml/src/ggml.c` behind `enum ggml_inkling_switch` in
+`ggml/include/ggml.h`, and `ggml_inkling_switch_env`, the process's value with one WARN a switch a process, handed
+by every reader site to its switch's per-switch function. `tests/test-inkling-switch-parse.cpp` carries 523 checks
+(32 texts a switch: the canonical text, the unknown flag, and the switch's functions on that text; 7 rows of the
+split's FORCE knob; 4 names). `tests/test-llama-archs.cpp` gains `--switch-cell`: the tiny `inkling2_loop` model
+(n_embd 256 and the loop op's gate rank, for this mode only) without a device, one context a row count, and at 1,
+2, 9 and 16 rows the depth-mix and loop-control nodes, the model's own DOWNGRADE lines and the unknown-text lines;
+`tests/python/test_inkling_switch_sites_run.py` (17 methods) runs it one process a text, and
+`tests/python/test_inkling_defaults_sites.py` (10 methods) checks that every reader site hands its function the
+helper's text and that the four names and the WARN text live in the helper only. `tests/test-backend-ops.cpp`
+reads the loop control and the key split through the helper; `tests/test-inkling-defaults.cpp` loses its copy of
+the sites' step (104 checks).
+
+**At this commit** (`measured-here`, the recipe host): the stub hands the text on, so the parse cell reads
+`523 checks, 273 failed`, the source cell `Ran 10 tests`, `failures=7`, the site cell `Ran 17 tests`,
+`failures=8`, the defaults cell 104 of 104; the recipe `3 tests failed out of 67`.
+
+## 0275-inkling-switch-parse.patch
+
+**Change** (`code`; `ggml/src/ggml.c` and the reader sites in `src/models/inkling2.cpp`, `src/llama-graph.cpp` and
+`ggml/src/ggml-opencl/ggml-opencl.cpp`; comments only in `ggml/include/ggml.h` and
+`ggml/src/ggml-opencl/fa_port_gate.h`): `ggml_inkling_switch_value` reads a switch's text by one rule. `1`, `on`,
+`true`, `yes` hand on `"1"`; `0`, `off`, `false`, `no` hand on `"0"`; a mode word of that switch (the depth mix's
+`nofold`; the loop control's `f32`, `bf16`, `f32-t2`, `f32-prompt`, `f32-onewg`, `all-layers`) is handed on in its
+lower-case spelling; letter case never matters (ASCII) and nothing is trimmed. Any other text, the empty one
+included, is no value: it is handed on as NULL, exactly the unset case, and `ggml_inkling_switch_env` prints
+`ggml: <NAME>=<text> is not a value of this switch (<values>): the unset value is used (<value>)` at WARN level once a
+switch a process, however many sites in however many libraries read it (an atomic flag a switch). The twelve
+reader sites (the depth mix's three, the loop control's five, the port's three, the key split's one) hand their
+per-switch function `ggml_inkling_switch_env(<switch>)` in place of `getenv`, so those functions only ever see NULL,
+`"1"`, `"0"` or a mode word; their code is unchanged. The two loop-control mode sites lose their own step from `-1`
+to off and their two WARN lines. `GGML_OPENCL_FA_PORT_SPLIT_FORCE` keeps its own integer reader. Every `TAKEN` and
+`DOWNGRADE` line is unchanged.
+
+**What reads differently** (`code`, against 0269, whose set texts were 1.8.4's): the loop control's unknown text runs
+`f32` after one line (was: two lines and the arm off), its `on` / `true` / `yes` run `f32` and its `false` / `no` /
+`OFF` are off, without a line, and its mode words read in any case; the depth mix's `false` / `no` / `OFF` are off
+(were on), `NOFOLD` is `nofold` (was on with the fold), and its unknown text is on with a line (was on without);
+the port's and the key split's `on` / `true` / `yes` are on (were off), a text with `atoi` 0 that is no off word
+(`x`, the empty text) is on after the line (was off), and a number other than `0` / `1` is on with the line (was on).
+
+**The red hook** (`code`, `INKLING_SWPARSE_RED`, a test hook only; no product build defines it; one line
+`#define INKLING_SWPARSE_RED n` at the top of `ggml/src/ggml.c`): 1 compares the bool words in their own case
+only; 11 the mode words in their own case only; 2 knows only `1`, `on`, `0`, `off`; 3 hands on `"0"` for no value;
+4 drops `nofold`; 51 to 56 drop one loop-control word each (`f32`, `bf16`, `f32-t2`, `f32-prompt`, `f32-onewg`,
+`all-layers`); 6 accepts a mode word for every switch; 7 prints the line on every read; 8 prints it for a known text
+too.
+
+**Run B** (`measured-here`, the recipe host): `apply-series: 214 patches applied`, the series' and the applied
+tree's write-tree hashes equal (`5d5cd0d5eacd53fe13fb1cc2cb7b84900fd60037`), and the recipe's `100% tests passed,
+0 tests failed out of 67`; the four cells `523 checks, 0 failed`, `104 checks, 0 failed`, `Ran 10 tests` `OK`, and
+`Ran 17 tests` `OK`.
+
+**Run C** (`measured-here` on scratch copies, no commit): the parse cell's `FAIL: swparse` lines 69, 8, 93, 154, 6,
+2, 10, 3, 3, 3, 3, 78, 0, 0 for the arms 1, 11, 2, 3, 4, 51, 52, 53, 54, 55, 56, 6, 7, 8; the site cell's failure
+counts 4, 1, 4, 4, 2, 1, 2, 1, 1, 1, 2, 0, 4, 12 in the same order; the source cell's site mutant at `FAILED
+(failures=2)`, `test_fa_port_sites` and `test_names_only_in_the_helper` naming `src/models/inkling2.cpp` and no other
+file, and that mutant's site cell at `FAILED (failures=3)`.
+
+**On the card** (`measured-here`, Arc Pro B60 uncapped (the default limit, 200 W), served Inkling 2 Mini, four fresh processes: every switch `on`; `OFF`; mode words and non-values mixed; every switch `bogus`): the `TAKEN` lines of the OpenCL backend's five reader sites and the model's follow each word's meaning, one WARN a switch a process for a word that is not a value, the answers right; with every switch unset the 2k KL is the unit's line (0.008307 nats, 96.676 %). The CPU cells reach the model's reader sites, the graph inputs' reader, the parse and the source.
+
+## 0276-ggml-ftrace-stub-and-tests.patch
+
+**What it is** (`code`; `ggml/include/ggml-ftrace.h`, the stub `ggml/src/ggml-ftrace.cpp`, `tests/test-ggml-ftrace.cpp`,
+`tests/python/test_ftrace_writer_run.py`, `tests/python/test_ftrace_export_run.py`, `tests/python/test_ftrace_sites.py`,
+`tests/python/test_ftrace_launch_compare.py`, `tests/ftrace/cl_launch_count.c`, `ggml/src/CMakeLists.txt`,
+`tests/CMakeLists.txt`): the tests of the trace, committed before the implementation. The public header is the contract:
+the writer's calls (open with a header, begin/node/skip/fused/end a graph, a run's facts, a ubatch, close), the queue's
+two calls (which properties a traced queue needs, whether a command's event may be kept), and the device's eleven calls
+(the probe, the graph brackets, the launch and command hooks). The stub answers as nothing: `queue_props` 0,
+`command_wants_event` false, every call a no-op, the file never opened. It is re-implemented by 0277. The patch was
+re-cut once, in a commit named for it, when the rule driver gained the mode that names a phase
+per call; every rule, expectation and assertion already in it stands as written, and that mode is where the writer's
+counter rule is measured. The structure-only mode of `test-export-graph-ops` (the trace's depth, stated by a record)
+lands here too, so 0277 gives that mode its writer and 0279 its run facts.
+
+**Registered tests** (`code`, `measured-here` at 0276): `ftrace-rules` (the C++ rule driver, 133 checks; a second mode
+of the same binary names a phase per call and prints the step of each, which is what the writer's path test drives),
+`ftrace-writer-run` (the writer's path driven through the binary, 15 tests), `ftrace-sites` (the structure of the two
+files, source-only), `ftrace-launch-compare` (the shim against the real enqueue, compile and no device); the export
+test runs outside CTest as a developer gate. At this commit the rules and the writer's path are red on purpose.
+
+## 0277-ggml-ftrace-writer.patch
+
+**Change** (`code`; `ggml/src/ggml-ftrace.cpp` only): the stub becomes the file. `fusionator-trace v1`, JSON lines, a
+header then one record per executed node; the file is flushed once per graph, so a killed process leaves the graphs
+it finished. The writer stores one record's worth per node and nothing that would let a reader rebuild an earlier
+graph. The header carries `schema`, `version` 1.0, `producer`, `device` and `run`; the run's facts (model, `n_ctx`,
+`n_ubatch`, KV types, flags, `warm`, `steps`, `skip`, `depth_tokens`) are in the header's `run`. Records carry:
+`phase`, `step`, `id`, `op`, `dtype`, `ne`, `nb`, `inputs` by the producing node's id, `view`/`inplace`, `kernel`,
+`device_us` as the stamp difference at the stamp's precision (or null with `device_us_absent` `fused-member`, `view` or
+`not-measured`, never omitted), `launches`, `fused` (group, name, lead), `ggml.kernels`, `ggml.skipped` with its
+reason, and on a graph's first node `ggml.split`, `ggml.graph_nodes`, `ggml.omitted_empty`, `ggml.rows`, `ggml.pos0`
+and the launches no node owns (`ggml.unattributed_launches`, `ggml.unattributed_device_us`). A record's `step` is the graph index of its own
+phase: the phase the producer names owns the counter, and only a phase left to the writer falls back to the ubatch's
+rows, so a verify of four rows counts in `dspark-verify` and a draft of one row in `mtp`, rather than inheriting
+the `prefill` and `decode` counters that a request's prompt pass already walked past.
+
+**What reads differently** (`code`, `measured-here`): a path of an unrunnable kind (`::`, a directory that exists,
+`/nonexistent-dir-x/f.json`) prints
+`ggml_ftrace: cannot open <path> (<reason>): no trace is written` at WARN, and the trace stays off; a line a reader
+needs never depends on a later record, so a process killed mid-run leaves a valid file up to its last flushed graph.
+
+**Cost** (`measured-here`, host only): off, the writer's `ggml_trace_*` calls are one atomic read on a relaxed flag; on,
+one `fprintf` per record and one flush per graph. The device's own figures are not here: the two probe rows and the four card rows of
+the series (launch completeness, perturbation, the bandwidth and launch cost, and what the trace changes for the
+serving route) are owed, and they are the only way to fill them.
+
+## 0278-opencl-ftrace-hooks.patch
+
+**Change** (`code`; `ggml/src/ggml-opencl/ggml-opencl.cpp` only): the backend names the node it runs. On the knob it
+creates its queue with `CL_QUEUE_PROFILING_ENABLE` added to what it already asked for, and probes the machine once: a
+read kernel over 1024 MiB of random bytes with a read-back check, median of nine, and 10000 minimal launches end to
+end divided by 10000, median of nine — measured here, in the same backend that records the commands, not copied from
+another project. Its two source strings are the probe's method rows. Graph execution sets the current node, takes the
+kernel's name once per kernel (demangling the `_Z<len><name>` form), and keeps one event per launch through a per-thread
+slot, read at the node's end: a launch reached through a helper or a callee is attributed to the node the graph is in,
+a command that answers to no node is summed into the graph's first node record (`ggml.unattributed_launches`, `ggml.unattributed_device_us`). Every `clEnqueueNDRangeKernel` in the
+backend and in `fa_port_mm.cpp` and `fa_port_ops.cpp` is hooked (3425 of them), as are the copy and fill commands, which
+carry their command's name and no kernel; the fused groups (19 when written, 21 since 0292) report their members, the gate's prepass of a gated
+delta-net node is skipped with a `reason`, and a node with no compute flag is skipped as `no-compute-flag`. Tracing is
+refused for a second device, with one WARN. An event whose stamps cannot be read writes the node `not-measured` and
+prints `ggml_opencl: fusionator: device stamps of a launch could not be read (<code>): its node is written
+not-measured` once a process per cause.
+
+**What it does not change** (`code`, `measured-here`): the three strings another switch's test pins — the copy queue's
+property line and the two commands of the paged FA self-tests — stay byte-identical; the trace's property is added where
+the queue is created and those two commands are attributed by the hook line that already followed them. They carry no
+device time, because they run outside any traced graph, and only their own item's knobs reach them. `fa-paged-lead`
+passes before this series and after it (29 tests, `measured-here`).
+
+**Cost** (`code`): off, one static atomic read per enqueue site and no event is created, no property is requested and no
+probe runs. On, `graph_end` waits for the events of the graphs it records, and that wait is the trace's own completion
+point: it is added with the knob and runs only then. `graph_compute` on this backend has no completion point of its own
+(the launches are async and the host does not wait for them), so the design's phrase "existing completion point" names
+nothing here. The device's figures were measured on the card (see the CHANGELOG's entry for 0276-0279).
+
+**Counts** (`measured-here`, the B60 uncapped (the default limit, 200 W), Inkling 2 Mini at the unit's line): a record's `kernel` is the
+node's first launch; a node that launched more than one distinct kernel lists them, by name and count, in
+`ggml.kernels`. So two counts of kernel names exist and must not be mixed: by every launch (what the independent
+launch counter counts: 58 names in the completeness run, the trace the same 58) and by each node's first launch (50 in
+that run; 60 over the two phase traces, drafter on and off, which by every launch name 68).
+
+## 0279-llama-ftrace-ubatch-and-run.patch
+
+**Change** (`code`; `src/llama-context.cpp` only): the graph's owner states the run. The first
+context of a process states the run's facts for the header (model, `n_ctx`, `n_ubatch`, the KV types), and each
+ubatch hands the writer its row count and first position, which land as `ggml.rows` and `ggml.pos0` on the graph's
+first node; no marker record is written. The structure test reads these as one block after the graph's
+input copies and one in the ubatch loop; no rule of the engine changes, and with the knob off the calls are the
+writer's no-ops. With the knob unset the run's facts are not asked for at all: the four calls sit behind the knob the
+writer reads, so no description text is formatted and nothing is allocated for a trace that will not be written.
+
+**Cost** (`code`, `measured-here`): the build's warning count is unchanged by these files; the trace's own cells are the
+tests named above. The device rows ran with 0277's and 0278's on the card (the CHANGELOG's entry).
+
+## 0282-opencl-conv-tail-tests.patch
+
+The tests for the conv tail (0283), written before it and fixed since (`code`, `measured-here` on the recipe host).
+
+- `tests/test-opencl-conv-tail.cpp`, 64 checks, device-free. The switch (25): every word of the table through patch
+  0274's text rule and `ggml_cl_conv_add_wanted`, `tail` no value of the other four switches, and two controls (the
+  fifth slot's name; an on word is item C, never the tail). The tail rule (32): graphs built with the product's calls
+  at the served graph's shapes (widths 1024 and 2304; 1, 4, 524 and 1,024 rows; the four- and the five-node form),
+  both operand orders, two streams, the site whose scale is read twice, and one variant a refusal term; one check a
+  graph on every field of the plan and the node order it assumes. The text (7): the rule called once, the line
+  texts, the two declared fusions, the tail program's build option and kernel names, the two stage expressions. A
+  path test of the switch's parse and of the pure rule; the dispatch and the kernel only as text.
+- `tests/test-opencl-conv-add.cpp`: its reader check now asks for the helper's text handed to
+  `ggml_cl_conv_add_wanted`; its seven raw-text rows keep their expectations.
+- `tests/test-backend-ops.cpp`, `SSM_CONV_TAIL_TWIN`: 17 cases and 2 perf cases, the fused form against the chain
+  it replaces in one graph, compared bit for bit half against half (0261's form), one case with a nonzero scale bias.
+  A card check: on the CPU both halves run the same code.
+- arcint's `tests/python/test_ftrace_sites.py` declares the two new fused records.
+
+Against the stubs (an empty rule, the switch's fifth slot without its mode word) 42 of the 64 checks, the reader
+check and the declared-fusions cell were red.
+
+## 0283-opencl-conv-tail.patch
+
+Item C (0262) runs `{SSM_CONV, [RESHAPE], ADD}` of a short convolution as one launch and leaves the SCALE behind it
+its own kernel. Inkling 2 Mini's `convolve` ends with that SCALE (`1/sqrt(5)` on these sites, bias 0), and at 88 of
+the 176 convolutions item C fuses a graph the layer adds the result to its stream right after
+(`ggml_add(stream, scaled)`); at the other 88 a reshape follows (`code`; the served graph's trace, `measured-here`).
+This patch carries item C's store through both: the four-node form `{SSM_CONV, [RESHAPE], ADD, SCALE}` writes the
+SCALE's result, the five-node form `{..., SCALE, ADD}` the second ADD's. Expected beyond item C (`inference` from the
+trace's device times and the card's bandwidth): about 3.6 ms a 1,024-row prompt chunk, about 0.23 ms a verify or
+decode step, 264 launches a graph.
+
+**Bit-exact by construction** (`code`; the offline compile, `measured-here`). The chain rounds three times, each in
+its own kernel: `t = sum + r` (one f32 add), `u = t * scale + bias` (the scale kernel's one `mad`, the bias its
+addend), `y = stream + u` (one f32 add). The fused store does the same three operations in that order. Each value
+entering a stage first passes an XOR with a kernel argument the host sets to 0 (0262's guard), so the program's
+relaxed-math options can neither distribute the scale over the add nor fold the stream into the `mad`. Scale and
+bias are run-time arguments read from the SCALE node as the scale kernel's host code reads them: a literal 0 bias
+would let the compiler emit a `mul`, which differs from the `mad` in the sign of an underflowed zero. The offline
+compile for both Arc Pro targets (B60, B70) shows the store as exactly `xor`, `add`, `xor`, `mad`, `xor`, `add`, no
+spill, and the plain and item C's programs' instructions unchanged.
+
+**The switch** keeps its name and reads patch 0274's one text rule (the helper's fifth slot): `1`, `on`, `true`,
+`yes` (any letter case) are item C exactly as 0262 built it; the mode word `tail` (any letter case) is item C plus
+the tail; `0`, `off`, `false`, `no` and unset are off; any other text prints the helper's one WARN and is off. Off is
+the default. The tail program is a third build of `ssm_conv.cl`, made only for `tail`, with
+`GGML_OPENCL_CONV_ADD_OPTS` appended as for item C's.
+
+**The rule** (`ggml-opencl-conv-add.h`, pure): behind an item C match, the next node a SCALE of the ADD; then, if the
+node after it is an ADD of that SCALE and a same-shape contiguous f32 stream (either operand order), the five-node
+form. Longest form first; a refused stage falls back one form. The scale stage refuses `uses` (the ADD's result read
+elsewhere, or a graph output) and `act` (a unary right behind the SCALE: the place of the scale + activation
+fusion), and defensively `type`, `shape`, `layout` (`ggml_scale` never builds those). The stream stage refuses
+`uses` (the SCALE's result read elsewhere, or a graph output), `type`, `shape`, `layout`. A SCALE read twice in the
+four-node form is taken: the fused store writes the SCALE's own buffer, which every reader reads. The dispatch adds
+`not-built` (the tail program failed: item C's form) and `alias` (the fused result over the conv's input or weight,
+or over the residual or the stream other than exactly in place: the next shorter form). Single stream only: item C
+refuses more than one.
+
+**The lines** (`code`):
+
+- `TAKEN src=opencl op=SSM_CONV_ADD_SCALE path=fused inplace=<none|residual>` and
+  `TAKEN src=opencl op=SSM_CONV_ADD_SCALE_ADD path=fused inplace=<none|residual|stream>` — WARN, each distinct line
+  once a process, before the first launch of that form and placement; `inplace` names the input the result lies
+  exactly over.
+- `DOWNGRADE src=opencl op=SSM_CONV_ADD_SCALE path=conv-add reason=<uses|type|shape|layout|act|not-built|alias>`
+  (item C's form runs) and
+  `DOWNGRADE src=opencl op=SSM_CONV_ADD_SCALE_ADD path=conv-add-scale reason=<uses|type|shape|layout|alias>` (the
+  four-node form runs) — WARN the first time a distinct line occurs, counted every time. Only with `tail`.
+- Item C's lines are unchanged and still print when item C's form runs.
+
+The Fusionator trace names the two forms `ssm_conv_add_scale` and `ssm_conv_add_scale_add`.
+
+**Tests** (0282, fixed before this patch; `measured-here`, the recipe host): the rule cell 64 of 64; 0262's cell
+green with its re-cut reader check; the declared fusions; each refusal term's mutation red on its own row; the red
+kernel builds compile clean. **On the card** (`measured-here`; Arc Pro B60 uncapped (the default limit, 200 W), Arc Pro B70 uncapped (the default limit, 275 W)): the twins
+bit-equal on both cards with the switch unset, `1` and `tail`, including a case whose SCALE is read twice; every red build
+red; the served graph's tail lines with their `inplace` values; the generated ids identical for unset, `1` and `tail`;
+launches a graph `tail` = `1` minus 264; the trace's device time of the affected nodes -4.36 ms a 1,024-row chunk
+against item C (the CHANGELOG has the full rows).
+
+## 0288-opencl-conv-tail-default.patch
+
+`GGML_OPENCL_FUSE_CONV_ADD` unset now reads `tail`: item C (0262) and the conv tail (0283) run with nothing set,
+the operator's decision on the conv tail's card rows. `ggml_cl_conv_add_wanted` reads the helper's NULL (unset, and
+any text that is no value after patch 0274's one WARN) as 2, and the WARN names `tail` as the unset value. `1`,
+`on`, `true`, `yes` are item C alone exactly as 0262 built it; `tail` is the default spelled out; `0`, `off`,
+`false`, `no` are off. The rules, the dispatch, the kernels, the lines and the fallbacks are 0262's and 0283's,
+unchanged (`code`).
+
+**Scope** (`code`): the switch belongs to the OpenCL backend, read once a backend context from the process
+environment, not to a model. Every model the backend loads builds the two fused programs at its first buffer, and
+item C's rule decides node by node: the Qwen gated-delta-net models (a convolution followed by its activation) match
+nothing and print nothing; the architectures whose convolution is followed by a reshape print item C's
+`not-adjacent` line once and run as before; the Mamba layers (a bias add of another shape) print `residual-shape`
+once and run as before. Inkling 2 Mini started unset prints item C's `not-adjacent` line for its 16 dynamic-tap
+convolutions a graph, as `1` and `tail` did.
+
+**Tests** (`code`; `measured-here` on the recipe host): the switch rows of 0282's cell (unset and the six texts that
+are no value now expect 2: before the change exactly those seven were red), 0260's unset row (now 2), a text check
+that only mode 2 builds and takes the tail (two conditions in the dispatch), and arcint's
+`tests/python/test_conv_add_default_text.py` (the WARN's unset text, the switches row). Each red-first row was red
+on the product before the change and is red again under its mutation (unset read as 0; an on word read as 2). **On the
+card** (`measured-here`, Arc Pro B60 uncapped (the default limit, 200 W), the build of 0282/0283 with the switch at `tail`, the value unset
+reads now): the KL row against the CPU references, 2k 0.008307 nats / top-1 96.676 % and 32k 0.015284 / 96.686 %, the
+same as `0` and equal to `1` on every chunk; the tail's TAKEN lines in every `tail` arm; the start-up cost on the
+CHANGELOG's two models within one start's noise.
+
+## 0289-ftrace-fusion-catalogue-stub-and-tests.patch
+
+**Renumbered** (`code`): written as 0284, 0285 and 0286 on development `02df1cb3` and carried onto the conv tail's
+default (0288) by a merge; they apply after it as 0289, 0290 and 0291, and 0284-0287 stay unused. 0290 is
+byte-identical to the old 0285; 0289 and 0291 are re-cut, their hunk positions and index lines only, the added and
+removed lines the old ones. The comments inside the three patches and the docstrings of the four arcint test files
+still say 0284-0286.
+
+**What it is** (`code`; `ggml/include/ggml-ftrace.h`, the stubs in `ggml/src/ggml-ftrace.cpp` and
+`ggml/src/ggml-opencl/ggml-opencl-fusions.h`, `tests/test-opencl-fusions.cpp`, `tests/test-ggml-ftrace.cpp`,
+`tests/CMakeLists.txt`): the tests of the trace's fusion catalogue, committed before the implementation. The public
+header gains the contract: `ggml_ftrace_add_fusion` with a fusion's name, its chains as JSON text, its state (on, off,
+downgraded), a reason and the switch's text. The pure header `ggml-opencl-fusions.h` holds the facts the node loop's
+gates read, the table of the fusions (19 when written, 21 since 0292) and the state rule; its stub has an empty table and calls every fusion on. The
+rule test (235 checks, device-free) pins the table, the state of every fusion on an Intel build with no switch set,
+one row a changed fact, and the range; a third mode of the trace's driver declares twelve fusions, nine of them ones
+the writer must refuse, then one after the header is written. The patch was re-cut once, in a commit named for it, for
+the wording of one comment; no check changed.
+
+**Registered tests** (`code`, `measured-here` at 0289): `ftrace-fusions-rules` (the rule test), and in arcint
+`ftrace-fusions-run` (the writer's path, 6 tests), `ftrace-fusions-sites` (the declaration's source cells, 6) and
+`fusionator-opmap` (the reviewed op map against the ops the applied tree can print, 4); a run with the two validators
+is a developer gate outside CTest. At this commit the rule, the run and the sites were red on purpose (165 of the 235
+checks, 2 of 6, 6 of 6).
+
+## 0290-ftrace-fusion-catalogue-writer.patch
+
+**Change** (`code`; `ggml/src/ggml-ftrace.cpp` only): the writer keeps a backend's declared fusions in call order and
+writes them into the header as `fusion_catalogue`, after the `run` object: each item its name, its chains verbatim,
+its state, and its reason and switch only where they are not empty. A header with a catalogue says `"version":"1.1"`;
+one without is the 1.0 header byte for byte, so a structure-only trace stays 1.0. With the knob unset a declaration
+does nothing. A declaration the header cannot carry is refused with one WARN and changes nothing: without a name
+`ggml_ftrace: a fusion without a name is not declared`; else `ggml_ftrace: fusion "<name>" not declared:` and one of
+`the header is already written`, `the name is already declared`, `no chains`, `unknown state`, `a downgraded fusion
+needs a reason`. Red arms 15 (the catalogue under a 1.0 header), 16 (a downgrade's reason dropped) and 17 (a
+declaration after the header kept).
+
+## 0291-opencl-fusion-catalogue.patch
+
+**Change** (`code`; `ggml/src/ggml-opencl/ggml-opencl-fusions.h`, `ggml/src/ggml-opencl/ggml-opencl.cpp`): the OpenCL
+backend declares its catalogue once a process, at the traced context's first graph, after the knob's own check and
+before the first header is written: the node loop's fusions in loop order (19 when written, 21 since 0292), each with the op chains its groups carry
+(a unary or GLU node by its unary or GLU name; a run of one op as `{"op", "repeat": true}`), its switch's text, and its
+state from the facts the loop's gates read - the same context fields, the two switch texts its matchers read
+themselves, the built kernels, the device family and whether the build carries the Adreno kernels. The rule:
+`GGML_OPENCL_DISABLE_FUSION` turns every fusion off; then a fusion's own switch (off); then what this process lacks
+(`downgraded`: a kernel not built, a device family the kernel was not written for, a build without the kernels); else
+on. A downgrade's reason is a `DOWNGRADE` key; where the backend already logs one for that condition it is that key
+(`path=fallback reason=not-built what=ngpt_slerp`, `op=SSM_CONV_ADD path=chain reason=not-built`); no new log line is
+printed. The state is the run's: a match an `on` fusion refuses in one place shows in the trace as an unfused chain.
+On an Intel build with no switch set: 16 on; `rms_norm_mul_rope` and `ssm_conv_add` off (opt-in); `mul_mat_glu`
+downgraded (`path=fallback reason=not-built what=mul_mat_glu`). The gating fold of 0051 is no entry: its nodes are
+skipped, never a fused group. Red arms 18 (`GGML_OPENCL_DISABLE_FUSION` ignored) and 19 (a downgrade read before the
+switch); a declaration moved before the knob's check is caught by the source cell.
+
+**Tests** (0289, fixed before these patches; `measured-here`, the recipe host): the rule 235 of 235, the writer's path
+6 of 6, the source cells 6 of 6, the op map 4 of 4, the trace's own cells unchanged (the rule driver 133 of 133, the
+writer's path 15 of 15, the sites 9 of 9); the written header validates with the 1.0 reader (rc 0, its version
+warning and the structure-only warning). Each red arm is red on its rows: 15 on the header test and both validator
+rows; 16 on the header test; 17 on the warning lines; 18 on the 36 checks of the disable row; 19 on the four checks of
+the two rows that turn a switch off and lack a kernel or build together; the moved declaration on one source cell.
+**On the card** (`measured-here`, Arc Pro B60 uncapped (the default limit, 200 W)): with the knob unset the launch count of every kernel
+name equal to the build without the catalogue; with it set, on a served Inkling 2 Mini request, the header's fusions with
+the states above, item C's `ssm_conv_add` on with its groups, a conv + add program that did not build listing it
+downgraded with 0262's key, and `GGML_OPENCL_DISABLE_FUSION=1` listing every fusion off with no fused group (0292 adds
+the conv tail's two entries: 21).
+
+## 0292-opencl-fusion-catalogue-conv-tail.patch
+
+**Change** (`code`; `ggml/src/ggml-opencl/ggml-opencl-fusions.h`, `ggml/src/ggml-opencl/ggml-opencl.cpp`,
+`tests/test-opencl-fusions.cpp`): the catalogue of 0291 meets the conv tail (0283) and its default (0288). The node
+loop has 21 fusions since 0283, so the table has 21: after `ssm_conv_add` the tail's `ssm_conv_add_scale`
+(`[["SSM_CONV","ADD","SCALE"]]`, the four-node form) and `ssm_conv_add_scale_add`
+(`[["SSM_CONV","ADD","SCALE","ADD"]]`, the five-node form), the names the dispatch gives their groups; each is an
+entry of its own because a catalogue entry is one `fused.name`. `GGML_OPENCL_FUSE_CONV_ADD` is a fact as its mode (0
+off, 1 item C alone, 2 item C and the tail), and the tail's two kernels are a fact beside item C's. Unset and `tail`
+(the mode 2): the three on. `1`: `ssm_conv_add` on, the tail's two off (`GGML_OPENCL_FUSE_CONV_ADD=1 is item C alone:
+the tail not active`). `0`: the three off (`switched off by GGML_OPENCL_FUSE_CONV_ADD=0`). Downgraded, with the key the
+backend prints for that condition: item C's program not built, the three (`op=SSM_CONV_ADD path=chain
+reason=not-built`; the dispatch reaches the tail only through item C's gate, which prints it); the tail's program
+alone not built, its two (`op=SSM_CONV_ADD_SCALE path=conv-add reason=not-built`). A stage the tail rule or the
+dispatch refuses at one place (`uses`, `type`, `shape`, `layout`, `act`, `alias`) is no state of the run: that site
+runs the next shorter form after its `DOWNGRADE` line, and the trace shows it as that form's group. The three entries'
+switch text names the default and the words. On an Intel build with no switch set: 19 of the 21 on,
+`rms_norm_mul_rope` off (opt-in), `mul_mat_glu` downgraded. Red arms 21 (the mode 1 read as the tail), 22 (the tail's
+kernels read before item C's) and 23 (the mode 0 not read for `ssm_conv_add`).
+
+**Tests** (`code`, `measured-here` on the recipe host): the rule test's table at 21 entries, F0 at the mode 2 with both
+conv programs built, S2 and S3 at the mode 1, S32 at the mode 0, S33-S35 at the mode 2 with a conv program not built:
+285 checks, of which 57 were red under 0291's rule with this patch's contract (the table's 16, F0's 4, the state
+rows' 37); the source cells' fact list with the tail's two kernels (red before the change, as was the table against
+the loop's 21 names). Each red arm red on its rows: 21 on 8 checks (S2, S3), 22 on 2 (S34's reasons), 23 on 2 (S32's
+`ssm_conv_add`); 18 on 41 and 19 on 18; the tail's fact line removed on one source cell. **On the card**
+(`measured-here`, Arc Pro B60 uncapped (the default limit, 200 W)): a served Inkling 2 Mini trace with the switch unset lists the three on
+and 176 groups each of `ssm_conv_add_scale` and `ssm_conv_add_scale_add`; `1` lists the tail's two off with item C's
+reason, `0` the three off; both conv programs failing to build list the three downgraded with item C's key, the tail's
+program alone its two with its key. The Fusionator analyzer finds the catalogue matched and ranks no tail chain as new.
+
+## 0293-dyn-conv-op-tests.patch
+
+The tests for the dynamic-tap convolution as one op (0294), written before it and fixed since (`code`,
+`measured-here` on the recipe host), with what they need to compile: `GGML_OP_DYN_CONV` appended after
+`GGML_OP_LOOP_CONTROL` with its constructor (the op's definition), the sixth slot of patch 0274's text rule
+(`GGML_OPENCL_DYN_CONV`, unset off), the capability's name (`GGML_DYN_CONV_CAPABILITY_PROC`), the CPU dispatch, and
+stubs for the rule, the switch's reading and the CPU reference.
+
+- `tests/test-dyn-conv.cpp`, 71 checks, device-free. The rule (19): the six row counts the served graph ran, built
+  with the model's own constructors, each first asserting the served trace's shapes and strides; three rows
+  accepted by design (two sequences, n_conv 3, a row step between the tap columns); one row a refusal term. The
+  switch through the helper (20). The model's, the backend's and the kernel's text, and `ssm_conv.cl` byte for byte
+  (28). Controls (4).
+- `tests/test-backend-ops.cpp`, `DYN_CONV_TWIN`: 9 cases and 2 perf cases, the op against the chain the model emits
+  over the same leaves (taps that nearly cancel the conv's sum, so a regrouped sum shows), half against half: bit
+  for bit on a GPU, within 1e-12 of the chain's square sum on the CPU.
+- `tests/test-llama-archs.cpp --dyn-conv-cell` and arcint's `tests/python/test_dyn_conv_cell.py`: the model's reader
+  site, one process a text, on the tiny `inkling2_loop` model: the chain node for node on a CPU layer, and exactly
+  the model's line or the helper's one WARN.
+- arcint's op map gains `DYN_CONV`; the conv default's text cell and the GDN replay cell follow the sixth slot and the
+  appended op.
+
+Against the stubs 51 of the 71 checks, the 9 twin cases and 4 of the 7 site cases were red.
+
+## 0294-dyn-conv-op.patch
+
+Inkling 2 Mini's `convolve` gives the K and V convolutions of its eight full-attention layers input-dependent taps:
+per lag, a copy of the conv input's window, its product with the head's tap, an add; then the add of the
+convolution's input and the scale (`1/3` here). That is 16 sites and 224 launches a graph that item C (0262) cannot
+fuse: the node after the conv is a view, and the taps' product comes after the conv in node order (`code`; the
+served graph's trace, `measured-here`). This patch makes each site one op, `GGML_OP_DYN_CONV`, emitted by the model.
+Expected (`arith` over the trace's device times): about 5.4 ms a 1,024-row prompt chunk, 0.41 ms a verify step, 0.40
+ms a decode step, 224 launches a graph.
+
+**The model** (`code`): `convolve` takes the layer index. At a site with taps, with the switch on, the layer's device
+must declare the op through its registry (the loop control's guard), then the shared rule must take the shapes;
+then the op replaces the conv and the chain. The CONCAT that builds the conv's input and the state store are
+unchanged. Otherwise the chain, node for node, after `DOWNGRADE src=llama op=DYN_CONV path=chain
+reason=<layer-backend device=<name|none>|missing|type|shape|layout>`, WARN, once a key a process.
+
+**The rule** (`ggml_dyn_conv_refuse`, pure, shared by the model and the backend; first hit wins): a missing input;
+an input not f32; then shape: a fourth dimension, a weight of other channels, taps not a multiple of n_conv, heads
+that do not divide the channels, a token count other than the taps' columns; then layout: the input or the weight
+not contiguous, the taps' rows not contiguous. Any n_conv and any number of sequences.
+
+**The backend** (`code`): the OpenCL registry declares the op. `supports_op` refuses, each with `DOWNGRADE
+src=opencl op=DYN_CONV path=cpu reason=<r>` once a key, then the CPU reference serves the node: `switch-off`,
+`not-intel`, the rule's reason, `n-conv` (the kernel takes n_conv 4), `dst-layout`, `not-built`. The kernel
+(`kernels/dyn_conv.cl`, its own program, built on first use) runs on the conv kernel's map: a channel, a token, a
+sequence.
+
+**Bit-exact by construction** (`code`; the offline compile, `measured-here`). The chain rounds to f32 after every
+node: the conv's sum, each lag's product, each add, the add of the token's own input, the scale. The kernel does
+the same operations in that order: the conv's dot exactly as `ssm_conv.cl` forms it, then per lag one product and
+one add, then the residual add, then the scale's one `mad` with the bias as its addend (the scale and the bias
+run-time arguments, as the scale kernel takes them). Every value entering an add or the `mad` first passes an XOR
+with a kernel argument the host sets to 0, so the program's relaxed-math options can neither contract a product
+into an add nor regroup the sums. The head index comes from an integer `mul_hi`, not a division, which the device
+would emulate with float operations. The offline compile for both Arc Pro targets (B60, B70): no spill, no retry, no
+call; after the conv's dot exactly four products, five adds and one `mad`, each add and the `mad` reading XORed
+values; the conv programs' instructions unchanged.
+
+**The switch** `GGML_OPENCL_DYN_CONV`, the sixth slot of patch 0274's text rule: `1`, `on`, `true`, `yes` (any
+letter case) on; `0`, `off`, `false`, `no` and unset off; any other text the helper's one WARN, then off. Off is the
+default; the default is decided on the card A/B. `GGML_OPENCL_DYN_CONV_OPTS` appends build options to the program
+(one WARN a process): the red cases `-DDYN_CONV_RED=1` (the stored value's last bit flipped), `=2` (the lags summed
+3, 2, 1, 0), `=3` (the next head's taps), and `-DDYN_CONV_BREAK=1` (the program does not build).
+
+**Tests** (0293, fixed before this patch; `measured-here`, the recipe host): the rule cell 71 of 71; the CPU twin 9
+of 9; the site cell 7 of 7; each of the rule's nine terms red on its own row when dropped, the switch read as on
+when unset and as off for `1` each red on its rows, the model's guard dropped red on the site cell's three on cases,
+the CPU reference reading the next head's taps red on the twin's nine cases. **On the card**
+(`measured-here`, Arc Pro B60 uncapped (the default limit, 200 W), the twins also on the Arc Pro B70 uncapped (the default limit, 275 W)): the twin bit-equal on both cards with
+the switch unset and on; the red builds red and the break refused; the site cell on an OpenCL layer with the op in the
+graph; the served graph's trace: the replaced nodes 6.274 to 0.907 ms a 1,024-row chunk and the launch check passed;
+served pairs -7.45 ms on the prompt pass; the greedy tokens identical to the switch off.
+
+## 0295-conv-direct-tests.patch
+
+The tests for every conv site as one op in the direct layout (0296), written before it and fixed since (`code`,
+`measured-here` on the recipe host), with what they need to compile: the direct layout's constructor
+`ggml_dyn_conv_direct` (the input, the weight, the taps, the history and the stream as sources 0-4, the layout in
+op_params word 3; item C3's constructor leaves it 0), the mode word `direct` in the switch helper's table and its
+WARN's value list, and stubs for the rule, the mode, the CPU reference and the store's small source.
+
+- `tests/test-conv-direct.cpp`, 125 checks, device-free. The rule (47): the four site kinds at the six row counts the
+  served graph ran, built with the model's own constructors, each first asserting the served trace's shapes and
+  strides; six rows accepted by design (two sequences, n_conv 3, a row step); one row a refusal term. The switch
+  through the helper (26). The model's, the backend's and the kernels' text, and the bytes of `ssm_conv.cl`,
+  `dyn_conv.cl` and the conv state store (46). Controls (6).
+- `tests/test-backend-ops.cpp`, `CONV_DIRECT_TWIN`: 24 cases and 4 perf cases, the op against the chain the model
+  emits over the same leaves (the history a channel view of a wider state row), half against half: bit for bit on a
+  GPU, within 1e-12 of the chain's square sum on the CPU.
+- `tests/test-llama-archs.cpp --conv-store-cell`: the store's windows from the small source against the full CONCAT,
+  byte for byte, 36 cells (a rule test); `-b` for `--rs-rollback` (the store itself on a device).
+- arcint's `tests/python/test_conv_direct_cell.py`: the mode word on the model's reader site, one process a text, on
+  the tiny `inkling2_loop` model; item C3's site cell names the new word in its WARN.
+
+Against the stubs 96 of the 125 checks, the 24 twin cases, the 36 store cells and 3 of the 4 site cases were red.
+
+## 0296-conv-direct.patch
+
+Inkling 2 Mini's `convolve` builds every short convolution's input as the CONCAT of the conv history and the
+transposed input: 192 sites a graph, 9.2 ms of a 1,024-row prompt chunk's device time in the served trace
+(`measured-here`). This patch makes every site one `GGML_OP_DYN_CONV` in the direct layout, which reads the input
+where it lies. Expected (`arith` over the trace's node times): about -8.75 ms a 1,024-row chunk, about 0 at a verify
+or decode step (the CONCAT stays there as the store's source), the launches a graph unchanged.
+
+**The model** (`code`): `convolve` takes the layer's stream (`inpSA` at the attention posts that do not start a
+residual block, `ffn_inp` at every FFN post, none elsewhere). In mode 2, before the CONCAT: the layer's device must
+declare the op (item C3's guard and line), then the shared rule must take the shapes; on `stream` it asks again
+without the stream. Taken: the conv state store gets `llm_graph_conv_store_src` (the history and each sequence's last
+`min(T, n_rs_seq + 3)` tokens, so the store reads the same bytes; the store itself is unchanged) and the op is the
+site's result; `build_layer` skips its ADD when the op took the stream. Otherwise the site as mode 1 builds it, after
+`DOWNGRADE src=llama op=DYN_CONV_DIRECT path=<concat reason=<why>|add reason=stream>`, WARN, once a key a process.
+
+**The rule** (`ggml_dyn_conv_direct_refuse`, pure, shared by the model and the backend; first hit wins): a missing
+input; an input not f32; then shape: more dimensions than the layout has, other channels in the weight or the
+history, a history of other than n_conv - 1 columns, tokens not a multiple of the sequences, taps not a multiple of
+n_conv, heads that do not divide the channels, taps of other tokens; then layout: rows not contiguous (the input, the
+history, the taps) or the weight not contiguous; then `stream`: a stream with taps, of another type, shape or row
+layout. Any n_conv from 2 and any number of sequences.
+
+**The backend** (`code`): `supports_op`'s case reads the layout word: item C3's x layout unchanged, the direct layout
+with its own refusals, each `DOWNGRADE src=opencl op=DYN_CONV_DIRECT path=cpu reason=<r>` once a key, then the CPU
+reference serves the node: `switch-off` (the mode is not 2), `not-intel`, the rule's reason, `n-conv`, `dst-layout`,
+`not-built`. The compute dispatch picks the arm by the layout word. The kernels (`kernels/conv_direct.cl`, its own
+program, built on first use): plain, with taps, with the stream, from one body on the conv kernel's map.
+
+**Bit-exact by construction** (`code`; the offline compile, `measured-here`). The four inputs a token reads are the
+bits the CONCAT copies. The conv's sum starts from a run-time zero, so the compiler keeps the plain conv kernel's add
+of the dot to 0 (a literal zero lets it drop that add, which turns a -0 dot into +0); the taps are item C3's lines;
+then the residual add, the scale's one `mad` with the bias as its addend, the stream's one add; every value entering
+an add or the `mad` passes a run-time zero XOR. The offline compile for both Arc Pro targets (B60, B70): no spill, no
+retry, no call; `mul mad mad mad add xor add xor mad` (plain), item C3's sequence token for token (taps), `mul mad mad
+mad add xor add xor mad xor add` (stream); the conv programs' instructions unchanged.
+
+**The switch** `GGML_OPENCL_DYN_CONV`: the mode word `direct` (any letter case) is mode 2; `1` and its words stay item
+C3 exactly; unset, the off words and any other text are off. `GGML_OPENCL_CONV_DIRECT_OPTS` appends build options to
+the program (one WARN a process): `-DCONV_DIRECT_RED=1` (the stored value's last bit flipped), `=2` (the lags summed
+3, 2, 1, 0), `=3` (the next head's taps), `=4` (the history's columns read at every token), and
+`-DCONV_DIRECT_BREAK=1` (the program does not build).
+
+**Tests** (0295, fixed before this patch; `measured-here`, the recipe host): the rule cell 125 of 125; the CPU twin 24
+of 24; the store cell 36 of 36; the site cell 4 of 4 and item C3's 7 of 7; each of the rule's 16 terms red on its own
+row when dropped, the store source's token count, the mode's two readings, the switch table's entry, the model's
+guard and the CPU reference's stream and input reads red on their rows. **On the card**
+(`measured-here`, Arc Pro B60 uncapped (the default limit, 200 W), the twins also on the Arc Pro B70 uncapped (the default limit, 275 W)): the twin bit-equal on both cards with
+the switch at `direct` (unset and `1` report the op unsupported); the red builds red and the break refused; the site cell and the rollback cells on an
+OpenCL layer; the whole graph's device time -21.4 ms a 1,024-row chunk and -0.415 ms a verify step against the build
+before; served pairs -19.3 ms on the prompt pass; the greedy tokens identical to the switch off.
+
+## 0000-02: IQ3_XXS, IQ1_M and IQ4_XS stay in GGUF blocks on the card
+
+Upstream 74e7f44 (060b2fea4, e6192de0a) flattens IQ3_XXS, IQ1_M and IQ4_XS at `set_tensor` into its own extras
+(qs / sas / d planes). Under `GGML_OPENCL_SOA_Q` supports_op gives their MUL_MAT and MUL_MAT_ID only to the kq
+kernels, which read the blocks as stored through `ggml_tensor_extra_cl` (`ggml_cl_kq_as_stored`), so they took the
+flattened extra for a buffer and offset: every MUL_MAT case of the three types and every MUL_MAT_ID iq4_xs case was
+NaN / inf on the B70 (198 + 36 failing). **The change** (`code`, carried in 0000-02 next to
+`ggml_cl_kq_as_stored`): their upstream `set_tensor` / `get_tensor` branches stay off for the types the kq kernels
+read as stored (`ggml_cl_upstream_iq_planes`); upstream's kernels for them are not reached in this build. Card (B70):
+MUL_MAT 198/198, MUL_MAT_ID 35/36 for the three types. The one left is the skipped-id case (`skip=1`,
+negative ids), which the kq MUL_MAT_ID kernels fail for every type (q4_K, iq4_nl, q8_0 too): not a layout defect.
+The Qwen4-35B-A3B UD-Q4_K_M file holds 16 IQ4_XS tensors (ffn_gate/up_exps of 8 layers), no IQ3_XXS or IQ1_M.
+
+## 0296a-opencl-fa-kernel-per-null-pattern.patch
+
+On the B70 (NEO 26.27) the FLASH_ATTN_EXT op suite stopped after the same 91 cases: a hang, or a segfault inside
+`clEnqueueNDRangeKernel` (libigdrcl, gdb on a RelWithDebInfo build), at the first hsk=40 kv=512 nb=3 case. Reduced on
+the card (`measured-here`): a 3-row call on the generic f32_f16 prompt kernel that passes
+NULL for an optional buffer (the K/V/mask pads when n_kv is a multiple of BLOCK_N; the mask and blk without a mask)
+after an earlier call of the same `cl_kernel` had bound a since-released temporary there. A padded call followed by
+an unpadded one and a masked call followed by a mask-less one failed 7 of 8 and 6 of 6 runs; each call alone passes;
+unbinding the arguments after the enqueue did not help.
+
+**The change** (`code`): `ggml_cl_flash_attn` takes, for the prompt/tile launch, a clone of the selected kernel per
+pattern of NULL buffer arguments (mask, sinks, K pad, V pad, mask pad, blk; `ggml_cl_kernel_for_null_pattern`, at most
+64 clones of a kernel, made once), so every argument of a kernel object is either always NULL or always a live
+buffer. No path, kernel or result changes. With it the reduced sequences pass 3 of 3 each and all 224 hsk=40 cases
+pass.
+
+**Further sites** (three more changes): the whole suite then faulted at the next launch of
+the same kind, so the split-decode kernel (mask, page table, ring K/V, bias table/bins), its merge (sinks), the dpas
+prompt kernels (mask, sinks, bias, mask class, carry, parts), the dpas2 combine (sinks) and the K/V-to-f16 conversion
+(page table, ring) take their kernel objects the same way. Card (B70): 91 -> 2838 -> 5948 -> 5953 of 6616 cases with
+0 FAIL; the last of those runs still faulted the GPU (page fault, engine reset) at the first unpaged GQA decode call
+(hsk=256 nr23=[6,1] kv=2048 nb=6) after the paged ring cases, whose page table and ring arguments the same kernel
+object had bound. With the split kernel's paged/bias bits that case passes alone and after the ring cases,
+and the whole FLASH_ATTN_EXT suite finishes: 3654/3654 passed, rc 0, no fault (twice).
+
+Since the re-export of the series in series order, the hunks of the prompt launch and the first two further sites are
+delivered in the text of 0296 (the last earlier patch touching ggml-opencl.cpp) and this patch carries the split kernel's
+paged/bias bits.
+
+## 0350-qwen4-dense-moe-rule-tests.patch
+
+Its title names its own content: device-free red tests for Qwen4's dense/MoE per-layer rule (`mlp_only_layers` and
+`decoder_sparse_step`), with the loader's rule as the test's witness (`GGML_QWEN4_RULE_RED`, `tests/test-qwen4-a3b-rule.cpp`,
+the `qwen4exp.cpp` loader hook). The re-export of the series onto 74e7f44 also placed port content in this patch that
+belongs to earlier patches (`code`): the direct-layout dynamic-tap convolution API and its CPU reference
+(`ggml_dyn_conv_direct` in `ggml.h`, `ggml.c`, `ggml-cpu/ops.cpp`; 0295/0296's content), the gated-delta-net pending
+parameter (`GGML_GDN_PARAM_N_PEND`) in every backend and its `state_out_base` write, and the removal of kernel
+definitions that earlier patches had duplicated in `get_rows.cl`, `scale.cl`, `repeat.cl`, `unary_ext.cl` and
+`mul_mv_iq_q8_1.cl` (a second copy fails the OpenCL program build). The series is therefore whole only from 0350 on:
+applied up to an earlier patch, the OpenCL programs do not build. The applied 235-patch tree has one definition of each
+kernel and is the tree the 1.9.0 card evidence ran on.
+
+## 0351-qwen4-loader-shape-tests.patch
+
+Tests only (`code`): loader-shape red cases for Qwen4's dense/MoE per-layer rule in `tests/test-qwen4-a3b-rule.cpp`.
+A synthetic GGUF carries the dense trio or the expert trio per block, `n_ff` as a scalar or as one array entry a
+block, and both mismatched shapes are refused by the loader; the fixture names a `no_vocab` tokenizer so the loader
+takes the dummy-token path for the embedding table. arcint's `tests/python/test_qwen4_conv_metadata.py` covers the
+converter's side: the rule block cut out of the patched `conversion/qwen4exp.py` and run against a recording writer
+(6 tests; 4 fail with the predicate inverted).
+
+## 0353-fa-port-dense-table-layout.patch
+
+**Fault (`measured-here`, Inkling 2 Mini IQ4_NL on the Arc Pro B70 with the production unit's switches,
+`GGML_OPENCL_FA_PORT=1`):** every start aborted while the graph was reserved, `GGML_ASSERT(ggml_nelements(a) ==
+ne0*ne1*ne2*ne3)` in `ggml_reshape_4d`, under `build_attn_mha`; `llama-perplexity` of the same tree aborted the same
+way.
+
+**Cause (`code`):** Inkling 2 passed the port slot a permuted copy of its indexed-bias table (`[n_head, n_bins, rows]`).
+When the port op is refused, `build_attn_mha`'s dense fallback permutes the table itself to gather by head, so it
+gathered rows of the wrong count and the reshape asserted.
+
+**Fix:** the slot carries the table as the model passes it, `[n_bins, n_head, rows]`, the layout the port kernels
+and the fallback both read. `test-backend-ops` gains a device-free check of the fallback chain on both layouts
+(`GGML_TEST_FA_PORT_DENSE=1`; its red, `GGML_TEST_FA_PORT_DENSE_RED=1`, fails the row count).
+
+**Outcome on the card (`measured-here`, B70):** with this patch the graph builds, but on this llama.cpp base Inkling 2's
+attention takes the dense bias path with the FA port on and off alike: 51,219 MiB of compute buffers and a mean KL of
+0.3367 against 0.0083 for the 1.8.x build (2k, same top 79.29 % against 96.68 %). Without the patch, the graph reserve
+aborts with the port off too. arcint 1.9.0 therefore refuses the `inkling2` architecture at load; the patch stays
+because it is the correct table layout and touches no other model.
+
+## 0354-gdn-replay-rep-n-unread.patch
+
+**Fault (`measured-here`, Qwen3.8-27B Q4_K_M on the B70, one lane, MTP 5 with a draft vocabulary,
+`LLAMA_GDN_REPLAY=1`):** the model loads, and the first chat request aborts with `GGML_ASSERT(buffer)` in
+`ggml_backend_buffer_get_type` (`ggml/src/ggml-backend.cpp:347`). The same binary serves Qwen4-35B-A3B (no
+`LLAMA_GDN_REPLAY`), `llama-perplexity` on the 27B (no MTP) matches the 3e4dfa8 series, and the 3e4dfa8 series serves
+the same command.
+
+**Cause (`code`):** two GDN rollback mechanisms are on together. Upstream's replay (d35dc4d9e, #31669) sets
+`cparams.rs_replay` for qwen35/qwen35moe/qwen4exp whenever `n_rs_seq > 0` (`src/llama-context.cpp:205`), and its
+`build_rs_inp_impl` adds the inputs `rs_rep_cols` and `rs_rep_n`. The series' record replay (0086/0087, folded into
+0000-07) is on with `LLAMA_GDN_REPLAY` for one sequence on the OpenCL backend. `rs_rep_cols` is read by the conv
+window in both modes; `rs_rep_n` is read only by `ggml_gated_delta_net_ext` in `build_recurrent_attn_replay`, and
+`build_recurrent_attn` builds the record-replay op and returns before that dispatch. The graph allocator gives an
+unread input no buffer, and `set_input_rep` asserted `ggml_backend_buffer_is_host(rep_n->buffer)` on the first decode.
+The 3e4dfa8 series has no upstream replay, so no `rs_rep_n`. Same class as the qwen35moe `rs_s_rpl_rows` fault under
+0087.
+
+**Fix:** `build_rs_inp_impl` creates `rs_rep_n` only when `!get_rpl()`, and `set_input_rep` skips it when absent (the
+conv columns are still written). No node changes: under record replay nothing read the tensor. Without
+`LLAMA_GDN_REPLAY` the graph and the inputs are unchanged.
+
+**Test:** `tests/python/test_gdn_replay_rep_n.py` (text cell, `LLAMA_SRC`): `rs_rep_n`'s only reader is
+`build_recurrent_attn_replay`, the record-replay block returns before it, so the input must be created only without
+record replay and `set_input_rep` must accept its absence. Red on the tree without this patch (2 of 7 FAIL), green
+with it. The record-replay gate needs every recurrent layer on the OpenCL backend, so no CPU process engages it: the
+abort and its absence are shown on a card (the served command above).
+
+## 0355-fa-port-model-path-cell.patch
+
+Tests only (`code`). The card reached `build_attn_mha`'s slot-table assert while the graph was reserved, which the
+synthetic tensor test could not see. `test-llama-archs --fa-port-cell` reserves the Inkling 2 graph at 1, 2, 9 and
+16 rows with the port path forced through the product's own red switch and prints the port's sources a row; arcint's
+`tests/python/test_fa_port_model_path.py` asserts them. The dense fallback arm needs a device that declines the op
+and stays the card's (1.9.1's op suites: the dense-fallback cell OK on the Arc Pro B70, `measured-here`).
+
+## 0356-mul-mat-id-skipped-slot.patch
+
+A skipped expert id (-1) left its MUL_MAT_ID dst row unwritten on the OpenCL routes (`code`): the per-pair K-quant
+and Q8_0 matvecs returned before writing the skipped pair's rows, and the routed GEMM and grouped matvec arms wrote
+only the pairs their route holds. The matvecs write the row zero; every route-driven launch zeroes the skipped rows
+first with the existing dst-zero kernel. `test-backend-ops` rows: a decode step and a short verify for IQ4_XS,
+IQ4_NL, Q4_K and Q8_0 experts. Card (`measured-here`, Arc Pro B70 uncapped, 275 W): MUL_MAT_ID's skipped-id cases
+right in 1.9.1's op suites (6,903 of 6,903 over the nine families).
+
+## 0357-dsa-indexer-cache-stream-args.patch
+
+The DSA indexer cache call passed its trailing two arguments in the wrong slots (`code`): the resident-pages argument
+sits between the cache name tag and the indexer flag, so the indexer cache asked for KV streaming on an F16 K/V cache
+and lost its indexer flag. The call passes the cache name and the indexer flag where they belong.
+
+## 0358-opencl-fa-variant-require.patch
+
+Every FA dispatcher call site dropped `ensure_fa_variant`'s false, and the selection after it used `std::map::at`: a
+failed compile died as an uncaught `std::out_of_range` out of a C dispatcher, without a reason (`code`). The variants
+are required through one helper that stops with the variant's name; a failed native quantized build takes the
+documented f32 fallback and requires that.
+
+## 0359-opencl-mul-mat-id-no-arm.patch
+
+With Adreno compiled out, six quantized cases of the MUL_MAT_ID type switch had empty bodies and no break, so the
+V-format types fell into the Q8_0 body and the K-quant types into the MXFP4 tail (`code`). Each case aborts by name on
+the compiled-out path; `GGML_TEST_KQ_ID_REFUSE=<type>` forces the refusal as the red.
+
+## 0360-opencl-fa-dpas-opts-warn.patch
+
+`GGML_OPENCL_FA_DPAS_OPTS`'s five build sites took the variable silently, unlike the q3k options' site, so a stray red
+define could ship a wrong answer without a line (`code`). One WARN a process names it and its value when it carries
+text.
+
+## 0361-fa-dec27-gate-test.patch
+
+A CPU unit test of the decode flash-attention gate's pure functions (`tests/test-fa-dec27-gate.cpp`, `code`): 81
+checks over the served call, the crossover and the tile/split cells at the B70's and the B60's counts; the five
+`FA_DEC27_*_RED` macros are its red builds, three of them built by arcint as `WILL_FAIL` twins. It found
+`fa_dec27_split_blocks` returning blocks-1 for p < 1, clamped here.
+
+## 0362-gdn-conv-state-store-op.patch
+
+Opt-in (`GGML_OPENCL_CONV_STORE`: unset off, `1` one op a layer, `site` one op a site). A verify or decode step
+writes each conv site's rollback windows with a CONCAT, a slot order and a SET_ROWS chain: 5 launches a site, 960 a
+served graph. `GGML_OP_CONV_STATE_STORE` (105, between `DYN_CONV` and `SLEEP`; `GGML_OP_COUNT` 108) writes those
+windows directly, as 32-bit words to the places the state row tiles them. A CPU reference and an Intel OpenCL kernel
+implement the chain's rule as twins; a layout the shared rule cannot prove, or a device without the capability,
+keeps the chain after one DOWNGRADE line a key. `test-conv-store` (`code`): the op's rule and its red arms, the
+switch's words, the model's, the backend's and the kernel's text, and the chain's bytes; 99 checks, 69 fail on the
+tree without the op. No card row yet.
+
+## 0363-opencl-scale-f16-tail.patch
+
+The launch rounds its global size up to a whole local size, so work-items past the element count still executed the
+store: an f16 SCALE wrote 480 bytes past dst at `[10,10,10,10]` and 192 at `[100,10,10,10]` (`code`; the sentinel
+mismatch that had f16 SCALE declined until 1.9.2). Both dense f16 kernels take the element count and return at it, as
+the f32 kernels did; the row-contiguous kernels are unchanged (their grid steps over rows). `supports_op` takes SCALE
+in f32 and f16: the patch that declined f16 (0405) is dropped, its number stays unused. `test-opencl-scale-tail`
+replays the kernels' text against a bounded dst with a sentinel (33 checks; it reports the 480 and 192 bytes with the
+exit removed). `measured-here`, Arc Pro B70: `test-backend-ops` SCALE in f16, 4 of 4 cases right.
+
+## 0364-opencl-add-f16-round-once.patch
+
+An f16 dst with an f32 src1 rounded the src1 to f16 before the add, so the dst carried two roundings where the CPU
+converts both operands to f32, adds and rounds once (`code`): some elements sat one f16 ulp off, the suite's nmse
+around 1e-7 against the 1e-7 bound (1.9.0's open ADD cases). Both f16 add kernels keep the operands in f32 and round
+the sum once. `test-opencl-add-f16` replays the arithmetic at the suite's shapes: green, and 109 of 330 elements one
+ulp off (nmse 1.03e-07) with the two-rounding text. Card (`measured-here`, B70): ADD right in 1.9.1's op suites.
+
+## 0365-fa-indexed-bias-forms.patch
+
+**Fault (`measured-here`, 1.9.0, Inkling 2 Mini IQ4_NL on the Arc Pro B70):** the attention took the dense bias path
+with `GGML_OPENCL_FA_PORT` on and off alike: 51,219 MiB of compute buffers, a mean KL of 0.3367 against the CPU base;
+1.9.0 refused the model at load.
+
+**Cause (`code`):** the port's settle drop installs the table at the op's indexed-bias slots (src 12/13), and every
+biased op was handed the compact bins-major table through the plain form (src 6/7). At the pin the plain form is
+bins-major (`bias[bias_idxs[key, query], head, query]`, the bin count `bias->ne[0]`); on OpenCL, though, src 6/7 are
+the paged ring slots: the gate read the table as ring slots, so the port op was refused, the indexed-bias op
+declined and every attention layer built the fully dense per-head mask. The fallback cleared only the plain form,
+so a backend that read the indexed slots added the bias a second time on top of the mask.
+
+**Fix:** the flag form for a layer whose backend declares the port's sources, the plain bins-major form for the
+others; the slot a refused port hands back carries the head-major `[n_head, n_bins, rows]` table; the dense fallback
+and the non-FA bias fold accept both layouts (a table whose ne0 is not the head count is permuted first), and the
+fallback leaves neither form on the op. The dense-layout test asks both layouts green and the
+unconditional permute red; a row asserts the fallback leaves neither bias form set.
+
+**Outcome (`measured-here`, Arc Pro B70 uncapped, 275 W, against the 1.8.x production build):** compute buffers 1,852
+MiB; KL 0.005266 against 0.008307 at 2k, 0.009484 against 0.015284 at 32k; the answers and the needle right; the B60
+reads the same KL. arcint 1.9.1 admits `inkling2` and `inkling2_loop` again.
+
+## 0366-opencl-moe-skip-negative-ids.patch
+
+The fused MoE bias + GLU epilogue skipped only the bias for a negative id and still read both matmul rows, so its row
+was whatever `swiglu_oai` made of them; the dst-zero kernel zeroed only -1, while the arms and the CPU backend treat
+every negative id as skipped (`code`). The epilogue writes the row zero and reads neither matmul row nor a bias row;
+the zero kernel covers any id below zero. `test-opencl-moe-skip` replays the epilogue, the zero kernel and the
+per-pair band arithmetic from the kernels' text with 12 mutations (six failures with the epilogue's skip branch
+removed). Card (`measured-here`, B70): MUL_MAT_FUSION's skipped-id cases right in 1.9.1's op suites.
+
+## 0367-opencl-topk-moe-grouped-arm-gate.patch
+
+The port's SIGMOID top-k arm claim, added after the grouped cases were in the suite, did not check `n_expert_groups`,
+so a grouped graph claimed an arm whose 10/11-node window it cannot hold: `validate_graph`, backend-independent and
+before any op, failed 10 cases on every backend (`code`). Grouped routers fuse in CUDA/HIP only upstream; the grouped
+cases run the unfused chain, as every other backend does. `fusion_arm()` requires `n_expert_groups == 1`;
+`test-opencl-topk-moe-groups` scans the predicate over the grouped graphs, audits the gate's text and replays the
+unfused chain's selection arithmetic. Card (`measured-here`, B70): TOPK_MOE right in 1.9.1's op suites.
+
+## 0368-opencl-moe-skip-ids-below-zero.patch
+
+A skipped expert slot is any id below zero: the CPU backend zeroes the row for `i02 < 0`, and the dst-zero kernel
+skips on `expert >= 0`. Ten OpenCL branches still tested `== -1` (or `!= -1`): `add_id`, the fused combine bias add,
+the router histogram and scatter, and the six generic-switch matvecs (`code`). They read below zero now. Every
+producer emits -1 or a positive id today, so nothing served changes; an id other than -1 would have read a bias row,
+a routed pair or an expert plane at a negative index. `test-opencl-moe-skip` gains the spelling audit and a replay of
+a negative id that is not -1 through each branch.
+
+## 0400-opencl-f16-mv-9-15-columns.patch
+
+A MUL_MAT of 9 to 15 columns with f16 or bf16 weights (bf16 is stored as f16 on the device) fell to the tiled
+generic GEMM and printed `DOWNGRADE ... cols=5-15 path=generic`; DSpark's injection product (k=2304) was one, once a
+prompt. **The change** (`code`): the few-column rule moves into `ggml-opencl-f16-nc.h` (`ggml_cl_f16_nc_plan`), and a
+9-15 column product runs the 8-column nc / ksplit kernel twice, columns 0-7 and then the rest; each column is
+bit-identical to an 8-column launch. A device-free test holds the rule (red hooks `GGML_CL_F16_NC_RED` 1-3), and
+`test-backend-ops` carries 108 eval and 30 perf cases (`-p f16nc`, card only).
+
+Card (`measured-here`, Arc Pro B70 uncapped, the default limit of 275 W): 108 of 108 right against the CPU with
+and without the patch (the tiled path was right, only slow); the red build `-DGGML_CL_F16_NC_RED=3` fails exactly
+the 84 cases at 9-15 columns and passes the 24 at 8 and 16. Median of three interleaved rounds, before -> after at
+9-15 columns: 2x to 25x faster on all six shapes (the 128-row index projection 296.5 -> 11.8 us at 12 columns, the
+4096 x 4096 square 641.5 -> 244.0 us, the 8192-row PLE key 360.0 -> 184.4 us); at 8 and 16 columns level (0.995 to
+1.022). At 15 columns the 8192-row shape takes 195 us against the 16-column tile's 185: two launches read the
+weight twice. The kernel-fault count did not move.
+
+## 0401-opencl-f32-mv-few-columns.patch
+
+An f32 weight of 257 to 1,024 rows times 9-15 columns fell to ggml's tiled GEMM and printed `DOWNGRADE type=f32
+cols=5-15 path=generic`: the Flash-Next MTP head's f32 router (2,560 -> 512), at prompt time (a cold prompt's tail
+piece, a short follow-up turn after a prefix-cache hit, or several lanes' pending rows in one decode). **The change**
+(`code`): the rule moves into `ggml-opencl-f32-nc.h` (`ggml_cl_f32_gemv_take`), and those products run on
+`kernel_gemv_f32_f32_mc`, the f32 GEMV the 2-8 column products use (an output a work-group), in one launch; weights
+and sums stay f32. A device-free test holds the rule (red hooks `GGML_CL_F32_NC_RED` 1-3); `test-backend-ops`
+carries 85 eval and 51 perf cases (`-p f32nc`, card only). The 256-row router (Qwen4-35B-A3B's) is not taken.
+
+Card (`measured-here`, Arc Pro B70 uncapped, 275 W): 85 of 85 right against the CPU with and without the patch; the
+red build `-DGGML_CL_F32_NC_RED=2` (fewer work-groups launched) fails exactly the 21 cases at 9-15 columns. Median of
+three interleaved rounds at 9-15 columns: the 512-row router 0.067 to 0.100 of before (10x to 15x), the 1,024-row
+shape 0.125 to 0.193 (5x to 8x); the 256-row router level (0.998 to 1.002); 1-8 and 16-17 columns level (0.977 to
+1.006). The router runs once a prompt, so the value is the removed DOWNGRADE key, not a decode speed; no t/s claim.
+The kernel-fault count did not move.
+
+## 0403-opencl-argsort-order-not-ordered-topk.patch
+
+Every unfused ARGSORT in descending order aborted on the OpenCL backend (`GGML_ASSERT` on
+`kernel_top_k_f32_ordered` in `ggml_cl_argsort`), and with it every `ggml_argsort_top_k` (TOPK_MOE). **Cause**
+(`code`): on this pin 0245's block sits in `ggml_cl_argsort` and reads `op_params[0] == 1` as 0241's ordered flag;
+for ARGSORT that slot is the sort order (`GGML_SORT_ORDER_DESC` = 1). Ordered top-k is a TOP_K op: the dispatch sends
+`GGML_OP_TOP_K` to `ggml_cl_top_k` (which handles the ordered kernel itself) and only `GGML_OP_ARGSORT` to
+`ggml_cl_argsort`, and the ordered kernel is loaded only on the TOP_K paths. **The change**: `ggml_cl_argsort` loads
+the stock argsort program unconditionally and launches `kernel_argsort_f32_i32` with the order as its argument, for
+both orders, as before the pin move. Card rows owed: ARGSORT and TOPK_MOE.
+
+## 0404-opencl-silu-f32-only.patch
+
+Contiguous f16 SILU aborted (`clSetKernelArg(kernel, 4)` -> `CL_INVALID_ARG_INDEX`; UNARY_SCALE_FUSION reached the
+same launch). **Cause** (`code`): the base's `kernel_silu_f16` / `kernel_silu_f16_4` take four arguments, the f32
+kernels five (0072's count); the host sets argument 4 for both. The f16 kernels also lack 0072's tail exit, so even
+with four arguments the rounded uniform launch would write past `dst`: there is no correct dense f16 kernel.
+**The change**: `supports_op` takes SILU in f32 only, as before the pin move; f16 SILU falls back to another backend.
+The f32 kernels (dense and the base's non-contiguous one) are unchanged. Card rows owed: SILU, UNARY_SCALE_FUSION.
+
+## 0406- to 0427-: the looped Qwen models (`qwen4exp_loop`, `qwen35_loop`)
+
+Two architectures that run their core blocks T times a forward (T = passes): `qwen4exp_loop` on the Flash-Next graph
+(0406-0413, 0423, 0424, 0426) and `qwen35_loop` on the dense 27B graph (0414-0422). Each pass keeps its KV and
+recurrent state in cache slots of its own that share the block's weights; a file's adapter (workspace entry,
+cross-pass mixer, runtime LoRA) is read at run time and never folded into the base weights. Evidence: `code`, with
+CPU tests on small generated files; no looped model was run on a card. The group builds as a whole: later patches
+carry hunks that fit the earlier ones to this pin, so a prefix of it does not build.
+
+- 0406-qwen4exp-loop-red-tests: the pass API (`llama_set_loop_passes` and its readers) as stubs, the fixture
+  generator `tools/qwen4-loop-fixture.py` and the failing tests.
+- 0407-qwen4exp-loop-arch-loader: the architecture, its `loop.*` keys and adapter tensors, the cache slots, and the
+  pass count per context (part of the graph reuse key; a changed count clears the memory).
+- 0408-qwen4exp-loop-review-fixes: LoopCD keys load, the MTP block is optional, and the slots are reserved for
+  `loop.max_passes` (`LLAMA_QWEN4EXP_LOOP_PASSES` lowers it); a count above the reserve is refused with the reason.
+- 0409-qwen4exp-loop-rank-keys: adapter ranks from `loop.entry_rank`, `loop.mixer_rank` and `loop.lora_rank`;
+  `loop.gate_rank` is the fallback of the first two.
+- 0410-qwen4exp-loop-graph-tests: failing graph tests (a zero adapter equals the unlooped model to the bit, a live
+  one moves each pass, positions, the MTP block, a half-width projection refused).
+- 0411-qwen4exp-loop-graph: the looped graph: prelude, T passes of the core with the mixer and the LoRA from the
+  second on, the coda once, the MTP tap after the last pass. The stock graph's projections go through one hook that
+  is the identity without an adapter. Known defect (`code`): the graph asks for the five gated-delta sites as
+  `self_attn.linear_attn.*`, the loader names them `linear_attn.*`, so their LoRA is left out without a log line.
+- 0412-qwen4exp-loop-cd-tests: failing tests for LoopCD and `llama_set_loop_guards` (outlier mask and damper; 0 = off).
+- 0413-qwen4exp-loop-cd: LoopCD-Hidden between the last pass and the coda, the last pass extrapolated away from an
+  earlier one with its RMS matched; omega 0 builds no node.
+- 0414-qwen35-loop-red-tests: the fixture `tools/qwen35-loop-fixture.py` and failing tests for the 27B.
+- 0415-qwen35-loop-loader: `qwen35_loop`'s keys, tensors and slots; Flash-Next's keys are refused by name.
+- 0416-qwen35-loop-graph-tests: failing graph tests for it.
+- 0417-qwen35-loop-graph-adapter-math: the gate, RMS match, entry, mixer and LoRA terms as functions.
+- 0418-qwen35-projection-seam: the projection hook in `qwen35.cpp`, the identity without an adapter.
+- 0419-qwen35-loop-graph: the looped 27B graph; one pass stays the stock graph.
+- 0420-qwen35-loop-mtp-drafter: its MTP context takes the plain KV memory (a downcast to the hybrid one faulted).
+- 0421-qwen35-loop-cd-tests: failing LoopCD tests, and `llama_set_loop_cd_thinking`.
+- 0422-qwen35-loop-cd-graph: LoopCD for the 27B, only at three passes or more, omega not 0 and thinking on.
+- 0423-qwen4exp-loop-mtp-routing: an MTP graph goes to the MTP head whatever the pass count (above one pass the
+  drafter got the trunk's graph).
+- 0424-qwen4exp-loop-nocoda-coda-index-ple: a file without a coda gets its exit tensor from the passes, and the output
+  rows are selected once, after LoopCD; per-layer embeddings stay on in the coda. Its rule that the coda is all
+  adapted is reverted by 0426.
+- 0425-qwen-loop-per-pass-state-cd-tests: tests only, a split batch against token by token at every pass count.
+- 0426-qwen4exp-loop-coda-tail-walk: `loop.coda_lora_layers` counts the adapted coda blocks; the blocks behind them
+  run to the last one without the adapter.
+- 0427-qwen-loop-gdn-replay: both architectures join the list of models that may use `LLAMA_GDN_REPLAY`.
+
+## 0428-loop-passes-tool-door.patch
+
+The pass count of a looped model could be set only through the API. **The change** (`code`): `--loop-passes N` in
+llama-perplexity (the common argument parser) and llama-bench (its own). 0 makes no call and keeps the file's count; a
+count the context refuses ends the run with an error. llama-bench's rows carry `loop_passes`, the count the context
+reports, and the markdown table shows it when the flag is given.
+
+## 0429-opencl-cpy-coordinate-carry.patch
+
+The generic copy kernels split each element's flat index into coordinates with four 64-bit divisions, which Xe
+emulates (`math.inv`). **The change** (`code`): the split runs once a work-item, as multiplications by constants the
+host computes (`ggml-opencl-cpy-coords.h`), and the next elements follow by stride deltas. The choice between the copy
+kernels is now one pure function (`ggml-opencl-cpy-route.h`), the rules unchanged. `tests/test-opencl-cpy-route`
+compares the constants and the carry with exact division and checks the choice and the kernel text;
+`tests/test-opencl-cpy-ocloc.sh` compiles the kernels offline. From that offline compile for Xe2, no card
+(`measured-here`): seven type-pair kernels from 1,030-1,048 instructions with nine `math.inv` to 692-705 with none, the
+pack kernel from 1,236 with 13 to 907 with four. No time on a card is claimed.
+
+## 0430-fa-bias-table-layout-declared.patch
+
+Flash attention's indexed bias table can be stored with the heads or the bins first, and the kernels told the two
+apart by the shape (its first dimension against the head count). With as many bins as heads the shape does not say
+which. **The change** (`code`): the caller declares the layout (`GGML_FA_BIAS_HEAD_MAJOR` or `GGML_FA_BIAS_BINS_MAJOR`
+in `ggml.h`) and one function, `ggml_flash_attn_ext_bias_table_permute()`, decides from it for graph and kernels.
+`test-backend-ops`' dense-table check gains the ambiguous shape, 4 heads and 4 bins, which fails on the old test. No
+model served today has that shape, so no answer changes.
+
+## 0431-opencl-adreno-moe-skip-below-zero.patch
+
+The rest of 0368: ten skip branches in eight Adreno expert matvec kernels (`gemv_moe_*_ns`) still compared the expert
+id with -1 only. **The change** (`code`): they skip every id below 0, as all other expert kernels do. Adreno builds
+only; nothing changes on Intel.
+
+## 0432-inkling-residual-copy-rows.patch
+
+Inkling's three writes into the residual stack copied a 2-D tensor into a 3-D slice. **Cause** (`code`): the copy
+dispatch sends a copy to the fast rows kernel only when both shapes are equal, so these took the generic per-element
+kernel. **The change** (`code`): the source is reshaped to `[n_embd, 1, n_tokens]` first (`inkling2.cpp`, two, and
+`inkling2-loop.cpp`, one); the values are the same. `test-llama-archs --res-copy-cell` reserves the model's graphs at
+1, 2, 9 and 16 rows on the CPU and requires every one of these copies to choose the rows kernel (0429's function).
+
+## 0433-opencl-cl-error-breadcrumb.patch
+
+A failed OpenCL call printed the call and the error code, not what ran (`clWaitForEvents ... error -14` while a model
+loads says nothing about the operation or the memory). **The change** (`code`): `CL_CHECK`'s line also names the last
+operation started, the bytes of its result and of its first two inputs, and the backend's and the device's memory in
+MiB; what is unknown is printed as such. It is recorded at each kernel launch and at both tensor transfers. The line is
+built in `ggml-opencl-cl-error.h`, tested without a device by `tests/test-opencl-cl-error`.
+
+## 0434-opencl-mem-report-from-used.patch
+
+The device's free memory was reported as its capacity less 1 GiB whatever was in use, so `--fit` could plan an offload
+that does not fit (`code`). **The change** (`code`): the used bytes come from the kernel's xe driver, asked through this
+process's own render device for that PCI address; failing that from the amdgpu counter in sysfs; failing that the old
+figure stays. A used count of 0 counts as no answer. One log line a device says which source it took. The prefill slot
+loan's accounting (`llama-loan-book.h`) now shares this code (`ggml-opencl-card-query.h`).
+`tests/test-opencl-mem-report` runs without a device and has a red build.
+
+## 0435-opencl-cpy-rows-case.patch
+
+Test only (`code`): `test-backend-ops` gains the copy 0432 makes, an f32 `[2560, 1, 9, 1]` into a strided
+`[2560, 2, 9, 1]` store, so that the rows kernel is compared with the CPU in this form.
+
+## 0436-opencl-q5-0-moe-arms.patch
+
+Mixture-of-experts weights in Q5_0 (GPT-OSS 20B: 32 experts, four a token) ran on the CPU. **Cause** (`code`): the
+Q5_0 kernels of MUL_MAT_ID were built for Adreno only, so `supports_op` declined the operation on Intel. **The
+change** (`code`): below 16 tokens a matvec, `kernel_mul_mv_id_q5_0_f32_8x_flat`; from 16 tokens the int8 tile of the
+Q8_0 experts, `kernel_mul_mm_id_q5_0_i8`, where a Q5_0 code less 16 is exact in int8 (`GGML_OPENCL_Q8_MM_ID` switches
+both types; not used with the expert cache). The choice of kernel is a pure function (`ggml-opencl-mul-mat-id.h`)
+tested by `tests/test-opencl-mul-mat-id-q5_0`; `test-backend-ops` carries Q5_0 at 1, 9, 16 and 512 tokens.
+
+## 0437-opencl-get-rows-bf16.patch
+
+A table in bf16 (a DSpark drafter's `markov_w1`) was read on the CPU: `supports_op` declined GET_ROWS on bf16 and
+logged `DOWNGRADE op=GET_ROWS type=bf16 ... reason=device-declines`. **The change** (`code`): the device holds a bf16
+tensor as f16, so the f16 kernel takes it. The rule is a pure function (`ggml-opencl-get-rows-route.h`) tested by
+`tests/test-opencl-get-rows-route`; `test-backend-ops` gains three cases.
+
+## 0438-opencl-moe-bias-glu-decode.patch
+
+GPT-OSS's expert block (two expert matmuls, a bias on each, the GLU) already had a fusion of the biases and the GLU,
+but not at one token. **Cause** (`code`): one-token graphs were left to a fused mxfp4 decode kernel that this series
+does not have, so every decode step ran the biases and the GLU as separate nodes. **The change** (`code`): the fusion
+takes any token count; only mxfp4 experts at one token stay out (`ggml-opencl-moe-bias-glu.h`, tested by
+`tests/test-opencl-moe-bias-glu-route`). Arc Pro B70, 275 W (`measured-here`): GPT-OSS 20B Q5_0 decode 105.17 ->
+106.53 t/s.
+
+## 0439-opencl-mm-bias-epilogue.patch
+
+A dense matmul of one token followed by the add of a bias took two launches. **The change** (`code`): the add goes
+into the matvec's store, in the flat Q5_0 and Q8_0 matvecs and in the sum of a matmul split by K; where no such kernel
+takes it, the add runs on its own as before. `GGML_OPENCL_FUSE_MM_BIAS=0` switches it off. The fusion catalogue has 22
+entries with it. `tests/test-opencl-mm-bias-route` holds the rule (`ggml-opencl-mm-bias.h`), `test-opencl-fusions` the
+entry. Arc Pro B70, 275 W (`measured-here`): GPT-OSS 20B Q5_0 decode 106.07 -> 108.82 t/s, off against on at
+temperature 0, the output byte-identical.
+
+## 0440-opencl-moe-route-gptoss.patch
+
+GPT-OSS picks its experts with eight nodes: the router's bias add, a reshape, the argsort, the view of the top k, the
+gather of their logits, a reshape, the softmax over the k, a reshape. **The change** (`code`): one kernel,
+`kernel_moe_route_gptoss` (`kernels/moe_route.cl`), with the argsort's own order (equal values fall the same way) and
+the softmax's own arithmetic. It takes up to 256 experts and a k from 4 to 32 that is a multiple of 4
+(`ggml-opencl-moe-route.h`); the models that softmax over all experts first keep their own fusion.
+`GGML_OPENCL_FUSE_MOE_ROUTE_GPTOSS=0` switches it off; it is the catalogue's 23rd entry. `tests/test-opencl-moe-route`
+holds the rule, the tie order and the kernel text. Arc Pro B70, 275 W (`measured-here`): GPT-OSS 20B Q5_0 decode
+106.19 -> 108.08 t/s, off against on at temperature 0, the output byte-identical.
+
+## 0441-opencl-f32-k16.patch
+
+Inkling 2's relative-position table printed `DOWNGRADE op=MUL_MAT type=f32 k=16 cols=16+ path=generic
+reason=no-fast-path` on every decode step. **Cause** (`code`): `models/inkling2.cpp` projects r on the bias table,
+`ggml_mul_mat(ggml_pad(attn_rel_bias, 0, 1, 0, 0), Rcur)`: an F32 x F32 product of K = 16 (the relative length) over
+1,025 rows (the 1,024-bin extent and the pad bin), 24 columns a token (96 at a 4-row verify step, 24,576 at a
+1,024-token prompt batch; `ggml_cl_mul_mat` flattens the 3-D Rcur). src0 is an activation (the pad), so it has no f16
+copy; the F32 arms want K <= 8 (tiny K), K a multiple of 64 (skinny) or at most 8 rows, so the product fell to the
+tiled GEMM `kernel_mul_mm_f32_f32_l4_lm`, whose 64 x 64 tiles stage one 16-deep K block through local memory, 48
+launches a verify step on the 24-layer model with its 3-pass loop. **The change** (`code`):
+`kernel_mul_mm_f32_f32_k16`, a program of its own (`kernels/mul_mm_f32_f32_k16.cl`), built on Intel only and only where
+a 16-wide subgroup can be required; where it does not build, the tiled GEMM and its key stay. A lane a row with the
+row's 16 values in registers, 8 columns a work-item, a column's 16 values one row of a subgroup block read (a full
+group's 8 columns one read). Each output is `s = mad(a_k, b_k, s)` for k = 0..15 from 0, the tiled GEMM's operation
+and order at K = 16, so by the code the bits are the tiled GEMM's. The rule (`ggml-opencl-f32-k16.h`: F32, K = 16 exactly, at least 256 rows, 2-D contiguous
+operands, 16-byte offsets) is called where the tiled GEMM is launched for an F32 src0, after every other arm, so it
+takes only products that were on that GEMM. Intel only; `GGML_OPENCL_F32_K16=0` keeps the tiled GEMM. A device-free
+test (`tests/test-opencl-f32-k16.cpp`) holds the rule, the launch, an exact emulation of the kernel and its bit
+equality with a transcription of the tiled GEMM (red hooks `GGML_CL_F32_K16_RED` 1-3); `test-backend-ops` carries 14
+eval and 5 perf cases (`-p f32k16`, card only).
+
+Card (`measured-here`, Arc Pro B70 uncapped, the default limit of 275 W): its op cases right, 14 of 14. About 70,000
+DOWNGRADE lines a run before, none with it. The kernel 3.38 against the tiled GEMM's 6.05 microseconds a launch at 24
+columns. KL against the CPU base at 2k 0.005266 nats with and without. A verify step of the served Inkling 2 Mini 35.98
+ms with it, 36.14 without, level; the output bytes at temperature 0 are equal.
+
+## 0442-opencl-conv-add-lift.patch
+
+Every dynamic-tap convolution of Inkling 2 (K and V of the full-attention layers, 16 sites a verify step) printed
+`DOWNGRADE op=SSM_CONV_ADD path=chain reason=not-adjacent`. **Cause** (`code`): 0261's fusion takes only an ADD right
+behind the convolution's RESHAPE, and these sites build the ADD's other term in between: eight nodes (VIEW, TRANSPOSE,
+CONT, RESHAPE, RESHAPE, VIEW, MUL, RESHAPE). **The change** (`code`): the rule reads through up to 12 views, CONT and
+MUL that do not read the convolution; the dispatch runs them first, each as its own launch, then the fused launch. The
+graph is unchanged. A node that would write over the convolution's history or weight, or a MUL that the expert combine
+would take, keeps the separate launches. `tests/test-opencl-conv-add` covers the rule and the allocator's addresses at
+1, 4, 16 and 1,024 rows (two red builds fail); `test-backend-ops` carries `SSM_CONV_ADD_DYN_TWIN` and the perf row
+`SSM_CONV_ADD_DYN_SITE` (16 sites). Arc Pro B70, 275 W (`measured-here`): about 17,500 DOWNGRADE lines a run before,
+none with it; the fused launch 4 % less time over the perf row's 16 sites; KL identical; a verify step of the served
+Inkling 2 Mini 36.12 ms with it, 36.16 without, level.
+
+## 0443-fa-bias-set-bias-contract.patch
+
+`FLASH_ATTN_EXT`'s indexed bias had two forms in the series: upstream's (`ggml_flash_attn_ext_set_bias`, the table at
+`src[6]` and the bins at `src[7]`) and the series' own (`src[12]` / `src[13]`, an op-param flag, two table layouts told
+apart by a declaration carried beside the table, the sum rounded to f16 again on the CPU). **The change** (`code`): one
+form is left, upstream's.
+
+- Layout: the table is `[n_bins, n_head, rows]`, what `ggml_mul_mat` emits. Inkling 2 hands its table as it is; the
+  port's kernel and the plain indexed-bias kernels (GQA, split, prompt) read that layout. The dense fallback puts it
+  head-major before its `get_rows` gather, the only copy left.
+- Rounding: the mask is f16, the bias is added in f32 and not rounded again, on the CPU and in the plain kernels (the
+  port's kernel did so already).
+- Bins: a key's bin is the op's, `src[7]`. The port's kernel took it from the positions as the clamped distance, which
+  equals the op's bins for Inkling 2 but is not what the op says; it reads them now. A group of 16 keys whose bins fall
+  by one is one block read of the table, a group that is all pad bin no table read, any other group a read a key, all
+  decided on the bins read. `GGML_OPENCL_FA_PORT_RED=30` is the form before.
+- The class pass: asking each group in every row, head and layer cost the B70 4.3 % of the prompt rate at 4k and 9.3 %
+  at 28k (`measured-here`, before the pass, both arms at a 275 W cap). The bins are the same for all heads and for every layer that shares the
+  tensor, so a small kernel (`kernel_flash_attn_port_class`) asks them once and writes one int a (8-row tile, 16-key
+  group): all pad, a run and its first bin, or neither. The port's kernel reads that int, and a group that is neither it
+  asks itself, a row at a time, as it does for every group when there is no class.
+  - What a class belongs to: the bins tensor, its buffer and offset, its shape and the call's rows, keys and bins. Every
+    class is dropped at the start and at the end of a graph_compute, so the second half of a graph computed in two parts
+    asks again. Bins that are no plain input, whose bytes the graph writes between their first and their last reader, or
+    that no attention of the graph reads, are asked again at each launch.
+  - Order: the pass is enqueued on the backend's one compute queue, which is in order, before the launch that reads it.
+    No event is needed.
+  - Size: one int a tile and group, for the whole cache. At a batch of up to 1,024 rows 1 MiB at 32,768 cells and 8 MiB
+    at 262,144; a longer batch doubles it. At most 16 MiB a buffer (2,048 rows at 262,144 cells) and two buffers a
+    device; the context's memory breakdown counts the two at the larger cache's size, 2 MiB at 1,024 rows x 32,768
+    cells and 32 MiB at the most. A call that needs a larger buffer, or a device that refuses one, reads its bins a row
+    at a time as before, with a `DOWNGRADE ... port=class-declined` line. Only Inkling 2's graph has the port's sources.
+  - Short calls: under 12,288 row-groups (rows x heads x groups; 98,304 where the class is not kept) the pass costs more
+    than it saves and is left out. That count is an estimate, 20 us a pass against 0.2 ns a row-group; the second is
+    measured. A decode or verify step (up to 8 rows) does not run the port, so it has no pass.
+- The paged sources: the KV stream's ring sat at `src[6]` / `src[7]`, which `build_attn_mha` wrote first (`set_bias`
+  with no bias). It sits at `src[12]` / `src[13]` now, the builder calls `set_bias` only with a bias, and `set_bias`
+  and `set_pages` each refuse the other's op. The price: a paged op with a ring looked biased to every backend, and
+  the ones that refuse a bias (`ggml_flash_attn_ext_has_bias`) refused it by that. No backend refuses a paged op
+  through the bias slots any more. Its page list is at `src[5]`, where upstream's K/V row list is, and a backend that
+  serves row lists (Metal, CUDA) would take it for one. The KV stream, its only builder, runs on OpenCL and the CPU.
+
+`ggml_flash_attn_ext_add_indexed_bias` / `_has_indexed_bias` stay as upstream's deprecated forwarders. Inkling 2 is the
+only model that sets an indexed bias.
+
+Evidence (`code`, CPU): `test-flash-attn-indexed-bias` pins the slots, the layout, the rounding order and the port's
+gate; `test-llama-archs --fa-port-cell` checks the model's graph; both fail on the tree before the patch.
+`test-backend-ops` carries 20 cases at Inkling 2's prompt shapes whose bins are valid and not the distance: no order at
+all (`scramble=1`, the port and its twin), an offset run that takes both group reads where the positions would not put
+them (`scramble=2`), a near miss, one lane of sixteen off a run or off the pad bin (`scramble=3`), and a tile whose rows
+are runs with different offsets (`scramble=4`). Seven more (`scramble=2`, 36 rows) have keys past the last whole 16-key
+group or 32-key block (2,063, 2,064, 2,079 and, on q8_0:q4_0, 12,303 keys) and a last tile of 4 rows.
+`GGML_TEST_FA_PORT_BINS=1` (CPU) computes each case with the bins a wrong kernel would take: deriving them from the
+positions (`RED=30`) moves the answer by 0.09 to 1.6 NMSE, doing so in the group reads alone (`RED=31`) by 1.4 on the
+offset runs and by nothing on `scramble=1`, asking a group by its two ends (`RED=32`) by 0.08 to 0.09 on the near
+misses, asking a tile by its first row (`RED=36`) by 0.8 on `scramble=4`, taking a group that is not 16 whole keys as
+all pad (`RED=38`) by 0.003 to 0.005 on the five cases that have one; the bounds are 5e-4 (f16) and 1e-5 (q8_0:q4_0).
+`=red` gives the same shapes the distance for bins, and none of the first four moves them.
+`GGML_TEST_FA_PORT_CLASS=1` runs 14 cases of which bins a class is of: shared by several calls, two tensors of one
+shape, two at one address at different times, bytes the graph writes between two calls, the graph computed again with
+other bins and computed in two parts, a short call and an 8-row one. On the CPU it says what a class kept too long would
+change (1.5 to 1.6 NMSE); on a device it runs them, and checks by count which calls had a pass. That says what the cases see;
+the kernel itself runs on the card only.
+
+On the card (`measured-here`, Arc Pro B70 at 230 W; arms with and without the patch, interleaved in one window).
+Kernels, on the series to 0440: `test-backend-ops` 102 cases OK and none failing, the 23 port cases among them; red
+under `GGML_OPENCL_FA_PORT_RED=30` (23 of 23), `=31` (11), `=32` (4), `=36` (4) and `=38` (5); the 14 class cases as
+they must be, and under `=33`, `=34`, `=35` and `=37`. The whole series against 1.9.2, the port and class cases green
+again, on Inkling 2 Mini IQ4_NL: KL at 2k the same (0.005266), three answers at temperature 0 byte-identical, no
+DOWNGRADE line in either arm, the tables this patch hands over computed by 0441's kernel; the prompt rate +0.31 % at
+4k (run-to-run spread 0.45 %) and +0.49 % at 28k (0.28 %), a decode step 0.49 % less time (0.11 %). Not run on a card:
+a class larger than 16 MiB, which reads its bins a row at a time, and a third bins tensor taking a buffer over.
+
+## 0466- to 0480-: one product for a layer's q, k and v (Q5_0)
+
+A decode step computes three products from the same activation, one a projection. **The change**: `GGML_OP_QKV_FUSE`
+computes the three in one launch into one tensor, whose three row bands are q, k and v, each with its bias. The model
+(`llm_graph_context::build_qkv`) emits it only where the layer's own backend declares it.
+
+- When: one token a graph (a decode step without drafts), three Q5_0 weights on an Intel device, the first two row
+  counts multiples of 4, no adapter, clamp or precision override on the three. Any other layer keeps its three
+  products. A layer that was never a candidate by its weights' type or by the token count says nothing; a candidate
+  that the backend refuses prints a `DOWNGRADE` line.
+- Why one token: the launch reads a weight once a token. At one token it saves two launches; at a 512-token prompt it
+  passed over the tile the dense products take (`measured-here`, GPT-OSS 20B Q5_0, Arc Pro B70, the form without the
+  bound: 1,569 against 2,543 t/s). With the bound, same model and card, `llama-bench` tg128, three runs a side in turns: decode
+  119.04-119.32 against 113.25-113.53 t/s (+5.1 %), the prompt rate unchanged.
+- `GGML_OPENCL_FUSE_QKV_MUL=0` turns it off.
+
+Tests (`code`, CPU): `test-opencl-qkv-fuse-dst` (the rule, the bands, the biases, the CPU reference) and
+`test-llama-archs --qkv-arm-cell` (the model's graph). The OpenCL kernel itself has no test of its own: it runs on the
+card only.
+
+## 0481-opencl-moe-route-bytes-test.patch
+
+`test-opencl-moe-route-bytes` runs 0440's routing chain on a device with the fusion on and off and compares the ids and
+the weights byte by byte. It skips without a device. `measured-here`, Arc Pro B70: equal.
+
+## 0482-opencl-dense-q5-0-multi-column.patch
+
+The column count from which a dense Q5_0 product takes the 64x64 tile instead of a matvec a column is a switch now,
+`GGML_OPENCL_Q5_0_TILE_MIN`. The default stays 32: below it the tile is the slower form (`measured-here`, GPT-OSS 20B
+Q5_0, Arc Pro B70, a 512-token prompt in batches of 4: 85.8 t/s on the tile against 147.0). A row length that is no
+multiple of 32, and a device without the tile's kernel, take the matvec.
+
+## 0483-opencl-mul-mat-id-flat-group-name.patch
+
+`MUL_MAT_ID` printed a `DOWNGRADE` line for every type whose per-type kernels are its fast route. **The change**: Q4_0,
+Q5_0 and MXFP4 print one `TAKEN ... path=flat` line. Q8_0, which has arms of its own, still prints the `DOWNGRADE` line
+when they decline a launch. No kernel changes.
+
+## 0484-opencl-fa-dpas-head-64.patch
+
+The XMX prompt form of flash attention is built for heads of 64 as well, with an f16 cache (GPT-OSS). A build that fails
+keeps the previous form and prints a `DOWNGRADE` line; `GGML_OPENCL_FA_DPAS_64=0` turns it off. `measured-here`, Arc
+Pro B70: `test-backend-ops` FLASH_ATTN_EXT 3,715 of 3,715. GPT-OSS 20B Q5_0, the whole series against 1.9.2, served:
+the prompt 2,142 against 1,933 t/s at 4k and 1,623 against 1,283 at 16k. In 1.9.3 (one f16 half) it is the only patch
+that changes GPT-OSS's prompt logits (with the switch off they are 1.9.2's): against the decode path's logits KL 0.0264 and the same top token
+94.1 % with it, 0.0228 and 94.5 % without.
+
+Since 1.9.4 the head-64 form takes Q and P as two f16 halves an operand (`-DFA_X2`), so Q is not rounded to 11 bits
+before the product. `GGML_OPENCL_FA_DPAS_64`: unset or `x2` two halves, `1` or `f16` one half (1.9.3's form), `0` or
+`off` the previous kernel. `measured-here`, the device-free cell `test-opencl-fa-dpas-x2` (20,056 checks; on the
+2,048-key causal row the relative error against a double is 8.8e-7 with two halves, 1.2e-3 with one), and Arc Pro B70,
+GPT-OSS 20B Q5_0, `llama-perplexity` over 8 contexts of 2,048 tokens against the decode path's logits: KL 0.0249 and
+the same top token 94.2 % with two halves, 0.0264 and 94.1 % with one, 0.0228 and 94.5 % off; per context two halves
+minus off +0.0021 ± 0.0014, one half minus off +0.0036 ± 0.0027 (standard error). The prompt: 2,328 t/s with two
+halves, 2,353 with one, 2,190 off, one run each.
+
+## 0485-opencl-mm-bias-yields-router.patch
+
+The fold of a bias into its product (0439) took the router's ADD, so at one token the routing fusion (0440) never ran.
+**The change**: 0439 leaves an ADD that 0440 can take.
+
+## 0486-opencl-dense-q5-0-prefetch.patch and 0487-opencl-dense-q5-0-ndst2.patch
+
+The dense Q5_0 matvec loads the next blocks while it computes (0486), and at decode shapes a work-group takes two rows
+instead of four, so that one launch fills the card (0487). The source's order of sums is unchanged. `measured-here`,
+GPT-OSS 20B Q5_0, Arc Pro B70, two builds in turns, three runs each: 118.9-119.2 against 117.1-117.5 t/s (+1.4 %).

@@ -8,7 +8,7 @@ the lanes; llama.cpp keeps the weights, tokenizer, attention KV and the gated
 delta-net state, one sequence per lane.
 
 Build: `-DARCINT_LLAMA=ON -DARCINT_LLAMA_DIR=<llama.cpp tree>`, the tree at
-commit `3e4dfa8` (ggml-org/llama.cpp, 2026-10-15; `bed0a85` until then) with
+commit `74e7f44` (ggml-org/llama.cpp, 2026-12-03; `3e4dfa8` until 1.8.4) with
 `contrib/llama.cpp/patches` applied (`contrib/llama.cpp/README.md`; configure
 warns when they are missing). It builds as a static subproject with
 `GGML_OPENCL=ON`, Adreno kernels off, kernels embedded. `--device GPU.N` is
@@ -61,7 +61,7 @@ on int8 DPAS (`contrib/llama.cpp/README.md`); its int8 activations cost
 0011-0013 (B60-only kernels).
 
 0014 sets tiles found by a genetic search scored at the endpoint
-(`docs/campaigns/kernel-autotune-ga.md`, `measured-here`, llama-bench):
+(`docs/campaigns/kernel-autotune-ga.md` (on the `qfndev` branch), `measured-here`, llama-bench):
 - coder, A770: 1,613 -> 1,740 t/s at 512 tokens, 1,345 -> 1,431 at 4,096,
   KL unchanged;
 - dense, B60: 930 -> 935 at 4,096 (the same build pair, interleaved).
@@ -77,7 +77,7 @@ layers on the card.
 For scale, the retired OpenVINO engine (`docs/history.md`): coder 1,379 prefill (4k) / 43.9
 decode, dense 1,141 / 24.6 (MTP on), 24.0 plain. What is left
 (`measured-here`, profiles with `GGML_OPENCL_PROFILING`; the ranked levers
-are in `docs/campaigns/llama-engine-kernel-gap.md`):
+are in `docs/campaigns/llama-engine-kernel-gap.md` (on the `qfndev` branch)):
 
 - dense decode, B60: the K-quant matvecs, 22.7 of 26.4 ms device time a
   token at ~400 GB/s; the OpenVINO export's int4 is ~18 % fewer bytes than
@@ -86,7 +86,7 @@ are in `docs/campaigns/llama-engine-kernel-gap.md`):
   tokens, profiled before 0008; prefill attention was 188 ms of it, and
   0008's kernel is 18x faster at test-backend-ops). After 0013 the int8
   Q4_K kernel waits on load latency (~44 % of the int8 rate), and Q6_K has
-  no int8 form yet (`docs/campaigns/llama-engine-kernel-gap.md`, lever 7);
+  no int8 form yet (`docs/campaigns/llama-engine-kernel-gap.md` (on the `qfndev` branch), lever 7);
 - coder prefill: the MoE gate/up GEMM (117 ms of 389, before 0008;
   prefill attention was 97 ms);
 - decode, both: ~1,100 kernel launches a token; NEO exposes no
@@ -125,7 +125,7 @@ replaced it at no measured decode cost on either card.
 
 ## Flash-Next
 
-Qwen3.8-Flash-Next (`qwen4exp`) serves on the B60 from ISTA-DASLab's GGUFs
+Qwen3.8-Flash-Next (`qwen4exp`) serves on the B70 since 1.8.x (on the B60 before, and the record below is mostly the B60's) from ISTA-DASLab's GGUFs
 (`ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF`): IQ3_S by default since 2026-10-20,
 IQ3_XXS from 2026-10-15 to then and kept as the rollback, IQ2_XS before that and as the
 faster option ("Flash-Next quant options" below). The record below is mostly IQ2_XS's. It serves
@@ -149,7 +149,7 @@ then the 500-token long answer, greedy, thinking off): prefill 421-431 t/s,
 decode 33.0-34.8 t/s with 72-74 % of the drafts accepted; the capital, the
 needle and the long answer right. Strata's own engine (its SYCL port, 37.2-37.8
 t/s decode, 620 t/s prefill on this card) is the reference
-(`docs/campaigns/strata-sycl-b60.md`). Its quality, measured since
+(`docs/campaigns/strata-sycl-b60.md` (on the `qfndev` branch)). Its quality, measured since
 (2026-10-09, KL against unsloth's Q8_0 on the CPU, 16 x 512): IQ2_XS 0.2944 nats
 and top-1 87.2 % on the CPU, 0.2941 / 87.1 % served on the B60, against
 UD-Q3_K_XL's 0.1002 / 93.3 %. The 2-bit quant misses the answer-level bar;
@@ -159,7 +159,7 @@ expert cache took only with `contrib/llama.cpp` 0030: before it, those layers
 ran on the CPU. With it every layer is cached and the KL as served is 0.2180,
 within the error bars of the CPU's (0.2211). From the ZFS pool the answer still decodes at 4-5 t/s
 (3.7 before): about 1 GB of storage reads an answer
-(`docs/campaigns/strata-sycl-b60.md`; an earlier 28 t/s was a warm page
+(`docs/campaigns/strata-sycl-b60.md` (on the `qfndev` branch); an earlier 28 t/s was a warm page
 cache from a repeated prompt, retracted).
 
 **The expert cache** (`--llama-expert-cache MIB --llama-expert-profile FILE`
@@ -171,41 +171,6 @@ matvec reads a missed expert from the bank by pointer over the link, as
 Strata's kernels read its pinned mirror; prefill gathers the routed bank
 experts into a card-side mirror first. Its constants take
 `LLAMA_EXPERT_CACHE_{ADAPT_EVERY,MAX_SWAPS,MIN_GAIN,MIN_USAGE,DECAY}`.
-
-`--llama-expert-route-trace DIR` writes the cache's own routing read-back to
-one file a process (`expert-route-<pid>-<unix-time>.000.ert1`, rotated at
-`LLAMA_EXPERT_ROUTE_TRACE_MAX_MB`, default 256 MiB; each file carries its
-header and a resident snapshot so it replays alone) and `<file>.accept` for
-the sampler's accepted drafts; the last graph of a request is written at its
-end, and a rotation happens before the accept line so both land in the new
-file. A missing DIR is created; an existing non-directory path is a file base
-and gets `.001`, `.002` (`code`). Files are opened with `O_EXCL` and never
-appended, so a restarted unit with a reused pid gets a new base, never a second
-header in an old file. **Off by default.** With it on, decode adds no device
-sync (the ids are the cache's existing read-back; `LLAMA_EXPERT_CACHE_ASYNC_IDS=0`
-is respected and costs the wait it asks), a prompt adds one read and one wait,
-an MTP draft graph one read issued behind the graph through the OpenCL
-backend's batch hook (`ggml_backend_reg_get_proc_address(...
-"ggml_backend_opencl_get_tensors_async")`, no wait; a backend without it keeps
-a blocking read), the record written at that context's synchronize (a decode
-that starts before a synchronize waits once),
-and a request-end flush one sync. Off, one `getenv` at load and one cached
-bool. If a write fails, one WARN is logged and tracing stops; no read-back
-continues. A trace with token ids is the prompt and the answer in another form:
-whoever enables it stores every request's content on the serving host. Size: a
-prompt record is `n_tokens × top-k × n_layer × 4 B`, about 1.9 KB a prompt
-token, so a 100k prompt is about 190 MB; put DIR on a dataset with room, not
-the root filesystem. Details and the record layout:
-`contrib/llama.cpp/README.md` 0069, campaign `expert-foresight.md`.
-
-`--llama-expert-cache-save FILE` writes the cache's learned STRP ranking at
-teardown, so a later run can load it with `--llama-expert-profile`
-(`--llama-expert-cache-save-rule xe|cu` picks Strata's xe or cu rule; xe is the
-default). **Off by default:** unset, one `getenv` at the cache's init and no
-allocation, no write. It needs `--llama-expert-cache`, refuses a path equal to
-`--llama-expert-profile`, and writes nothing under a layer split (one path
-cannot name both cards' caches). Details: `contrib/llama.cpp/README.md` 0070,
-audit 14a.
 
 What 0022 adds for it (`contrib/llama.cpp/README.md`): the low-bit IQ and
 Q2_0 kernels in planes, F16/BF16 products on XMX, and the QSA indexer's ops
@@ -311,7 +276,7 @@ The UD-Q3_K_XL file (52 GiB of experts) serves the same way at 235 t/s
 prefill and 12-13 t/s decode without MTP (2026-10-06).
 
 **Two cards** (`--device GPU.0,GPU.1 --llama-layer-split K`;
-`contrib/llama.cpp` 0023 and 0024, `docs/campaigns/layer-split-two-cards.md`).
+`contrib/llama.cpp` 0023 and 0024, `docs/campaigns/layer-split-two-cards.md` (on the `qfndev` branch)).
 llama.cpp's layer split runs layers [0, K) on the
 first card and [K, n_layer) with the output head on the second; each card
 keeps the KV and recurrent state of its own layers. The cards are named as
@@ -443,8 +408,8 @@ in 579 s.
 ## DFlash2 (`--llama-dflash-gguf FILE`, `--llama-dflash N`)
 
 Built 2026-10-16, opt-in, measured below
-(`docs/campaigns/dflash2-agent.md`). A DFlash2 drafter drafts a block in
-place of the MTP head: one drafter pass proposes up to N tokens (default 7,
+(`docs/campaigns/dflash2-agent.md`, on the `qfndev` branch). A DFlash2
+drafter drafts a block in place of the MTP head: one drafter pass proposes up to N tokens (default 7,
 at most its trained block less one), conditioned on the target's hidden
 states, and the target verifies them in one decode through the same verify
 walk and recurrent rollback as MTP. The drafter is llama.cpp's
@@ -513,6 +478,49 @@ fall in the text differs between the drafters. Not attributed further
 2026-10-16); the legs and the red cases are `tests/dflash/legs.sh` and
 `tests/dflash/build-red.sh`.
 
+## DSpark (`--llama-dflash-gguf FILE` with Inkling 2 Mini's drafter)
+
+Opt-in; without the flag nothing changes. A drafter GGUF whose metadata says `dflash.has_markov_context` goes to
+arcint's DSpark driver (`src/exec/llama_dspark.cpp`; every other `dflash` GGUF is DFlash2's, above). It is Inkling 2
+Mini's own speculative drafter, converted from the publisher's checkpoint by `tools/inkling2_dspark_to_gguf.py`
+(`markov_w1` as F32 by default, `--markov-w1`), and the series' patches 0214-0218, 0240-0243b, 0245 and 0246 carry
+it; the patch
+README's sections give the design, the lossless argument and every deviation from the vLLM-XPU reference.
+
+- **What it reads**: four taps of the target (the inputs of three layer visits and the final norm's output) after
+  every decode, prompt chunk or verify, written into the drafter's K/V; the Markov head's context row goes into a ring
+  keyed by position.
+- **A draft**: one drafter decode of the trained 8-row block at the anchor's position; the Markov chain over the first
+  `--llama-dflash N` rows (1-7, default 7) gives N greedy drafts; the target verifies 1 + N rows and rolls back
+  through its recurrent snapshots.
+- **`--llama-dflash-shortlist K`** (0-1024; 0 off; absent: 512 for a DSpark drafter, applied at the load): the chain
+  over each row's K best base logits only, the drafted ids out of the graph instead of the logits. Measured on the
+  Arc Pro B60 against DSpark off, paired: K = 256 +16.9 / +21.4 / +13.6 % at d0 / 32k / 77k (each more than 2 SE,
+  0241's gate); K = 512 +27.9 % at 32k and +15.8 % at 77k (the K512 card leg, Arc Pro B60 at 165 W, width 3:
+  ten pairs a depth, each more than 2 SE), and at d0 52.68 against K = 256's
+  51.26 t/s (the K sweep). The reference's coding profile serves 256, and arcint defaults to 512 on that
+  measurement. A drafter the shortlist does not serve (a confidence head, d2t, a `markov_w2` LoRA, no rnn head, a
+  bias width that is not the vocabulary): with the flag absent it falls back to the full chain after one draft step,
+  with one log line; a given K > 0 drafts nothing there and the warning names `--llama-dflash-shortlist 0`. A DFlash2
+  drafter has no Markov chain: it stays off unless the flag is given, and a given nonzero K is refused. With
+  `--llama-dflash-shortlist 0` the full chain's drafts are ids from an in-graph ARGMAX too (0243b).
+- **Several lanes**: the ids path needs the draft decode in one ubatch. Lanes without `--lane-ctx` share a draft
+  context that can split it; the ids then come back for the last ubatch's lanes only and the others draft nothing
+  that step, without a line (a known limit; one lane and named lanes are not affected; the answers stay right).
+- **`--llama-dflash-kv K[:V]`**: the drafter context's K/V (f16 as trained, q8_0, q8_0:q4_0).
+- **`--llama-dflash-shortlist-probe FILE`** (a measurement aid, off by default): a JSON line a verified draft with
+  the full chain's pick at each position; `tools/dspark_probe_read.py` reads the shortlist's accept price from it. It
+  adds the full chain's cost back to every propose.
+- **Refused**: a target that is not Inkling 2, `--llama-dflash-min-p` (the drafter has no confidence head), with
+  `--llama-mtp`, and the shortlist flags with a DFlash2 drafter.
+- **Logged**: the load line names the driver, the width and the shortlist; `/props` `dflash.kind` is `dspark`.
+
+On the Arc Pro B60 capped at 165 W (`measured-here`; Inkling 2 Mini IQ4_NL at q8_0:q4_0 K/V, width 3, F32
+`markov_w1`, K = 256, 768-token code continuations, paired against DSpark off): +16.9 % decode t/s at depth 0,
++21.4 % at 32,768 and +13.6 % at 77,000, each more than 2 SE; the shortlist's accept 48.6 % against 55.7 % for width
+3 without it, as its probe predicts within the run's spread. The figures and the K sweep are in the CHANGELOG
+("1.8.4"), whose release evidence is uncapped: decode +27.8 % at depth 0 and +21.7 % at 32k, prefill at 32k -5.1 %, a different set from the 165 W rows here. The figures are also in the patch README's 0241 section. Owed: the KL gate against the CPU base, width 5 against 7.
+
 ## Quantized KV (`--llama-kv K[:V]`)
 
 `q8_0` and `q8_0:q4_0` run on the Intel attention kernels of
@@ -532,7 +540,7 @@ The prices, KL and speed are in the 0015 section of
 - its KL is within the noise of f16's.
 
 **Dense 27B, B60, 245,760 tokens** (since 2026-10-12; 196,608 on 2026-10-11,
-`docs/campaigns/agent-context.md`, `measured-here`, arcint 0.7.3, MTP 5):
+`docs/campaigns/agent-context.md` (on the `qfndev` branch), `measured-here`, arcint 0.7.3, MTP 5):
 `--n-ctx 196608 --llama-kv q8_0:q4_0`. The needle at 40 % of a 195,451-token
 prompt is answered (prefill 1,059 s, 184.6 t/s; decode at that depth 12.0
 t/s); the acceptance task 10/10 greedy (one run); KL 0.005950 / 97.30 %
@@ -621,7 +629,7 @@ built and opt-in, measured as not paying for the agent's long contexts
 B60, MTP verify calls (4-8 rows) take a kernel that reads K/V once per KV
 head for all its query heads and rows. With the agent's flags at 62,597
 tokens of depth, decode went from 11.0 to 15.6 t/s (`measured-here`); the
-campaign is `docs/campaigns/gqa-small-t-decode.md`.
+campaign is `docs/campaigns/gqa-small-t-decode.md` (on the `qfndev` branch).
 
 **Mistral Small 3.2 24B / Cydonia 24B (0.5.8), creative writing on the
 B60.** The engine admits the `llama` architecture at that geometry only.
@@ -702,7 +710,7 @@ llama.cpp's own loop (`llama-speculative-simple`, raw prompt) for
 reference: coder 68.1 t/s with 2 drafts, dense 31.9 with 3; four drafts
 fall to 46.0 and 10.7 (a 5-row verify leaves the 4-column K-quant matvec).
 
-Since then (2026-10-03, `docs/campaigns/mtp-cycle-wall.md` has the
+Since then (2026-10-03, `docs/campaigns/mtp-cycle-wall.md` (on the `qfndev` branch) has the
 references and every number):
 
 - `contrib/llama.cpp` 0009 multiplies K-quants by 2 to 16 tokens on XMX,
@@ -750,7 +758,7 @@ The dense model's 20-run sampled arm with that configuration scored 11 of
 
 ## Context checkpoints (`--llama-checkpoints N`, `--llama-checkpoint-step T`)
 
-A count above 0 on a model that is neither hybrid nor recurrent is refused at start: an attention cache trims, so there is nothing to snapshot. The default of 32 is not a request.
+A count above 0 on a model that is neither hybrid nor recurrent, and whose SWA cache is not window-sized (`--llama-swa-window`), is refused at start: a full-size attention cache trims, so there is nothing to snapshot. The default of 32 is not a request.
 
 The Qwen 3.x models are hybrid: their GatedDeltaNet layers carry a recurrent
 state that llama.cpp cannot cut back to an earlier token (it refuses the
@@ -766,28 +774,53 @@ mechanism (`tools/server/server-context.cpp` at the pin, `code`):
   4 + n_ubatch and 4 tokens before the prompt's end. The batches break
   there;
 - **what**: the `LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY` state (the recurrent
-  part), in host memory, with the MTP drafter's carried row (llama.cpp
-  stashes the draft state with each, `common_speculative_get_state`);
+  part, and the sliding window when `--llama-swa-window` sizes the SWA cache),
+  in host memory, with the MTP drafter's carried row (llama.cpp stashes the
+  draft state with each, `common_speculative_get_state`);
 - **how many**: at most N (32) a lane. When full, llama.cpp's eviction
   applies: first those within T of an earlier one that an earlier request
   made, then the oldest;
 - **restore**: the newest at or below the shared prefix. The attention KV
   is then trimmed there;
-- **which models**: only hybrid and recurrent ones. An attention-only cache
-  trims instead, and its partial state would be the whole KV (Cydonia: none
-  taken, its follow-up reused 5,346 of 5,353 tokens by trimming).
+- **which models**: hybrid and recurrent ones, and an attention-only model
+  whose SWA cache is window-sized (`--llama-swa-window`): its partial state is
+  the window, not the whole KV. At the library's full-size SWA default a
+  trim is exact and a partial state would be the whole KV, so no checkpoint is
+  taken (Cydonia: none, its follow-up reused 5,346 of 5,353 tokens by trimming).
+
+**The window-sized SWA cache (`--llama-swa-window`).** The library's default
+sizes the sliding-window layers to the whole context (`swa_full`, DESIGN §3.4).
+The flag sets `swa_full = false`: the SWA layers hold `n_swa + n_ubatch` cells
+(padded to 256), the rest of the KV as before. llama.cpp's `seq_rm` on such a
+cache always returns true and drops the cells from the cut on, so a prefix cut
+below the retained window would leave a hole under the next query's window.
+arcint reads the attention cache's own oldest retained position
+(`llama_memory_attn_seq_pos_min`, patch 0153) before the cut and resumes from
+the newest checkpoint when that history starts above the window; with no
+checkpoint it clears and re-prefills. The rule is `src/core/swa_window.h`; the
+probe is `tools/swa_ckpt_probe.cpp`.
+
+Measured (`measured-here`, CPU, 2026-11-22, f16): the KV at 131,072 cells is
+Inkling 24,576 -> 4,336 MiB, Dory `per_loop` 49,152 -> 12,720, Gemma 4 E4B
+7,168 -> 2,088; a full-window checkpoint is 163.7 / 288.0 / 20.0 MiB. The
+prefill-only arms and the checkpoint resume on the probe are in DESIGN §7.1.
+`--llama-dory-kv last_loop` with the flag is refused at load: that mode's
+prefill is chunk-boundary dependent (the probe's same-prompt floor is 0.026827
+nats mean KL), so a resume cannot be held to the same logits; `per_loop` takes it.
 
 User messages are found by the text that opens one, derived from the GGUF's
-template by rendering it twice (ChatML: the start-of-turn marker followed by
-`user`, trimmed as llama.cpp trims it). llama.cpp's autoparser finds the same
-delimiter; arcint renders with minja, so it derives the delimiter itself.
+template by rendering it twice (ChatML: the start-of-turn marker followed by `user`, trimmed as llama.cpp trims it). llama.cpp's
+autoparser finds the same delimiter; arcint renders with minja, so it derives
+the delimiter itself.
 
 Two deviations from the reference:
 - llama.cpp supersedes a checkpoint at the same token count, while arcint
   keeps the existing one. The tokens below it are unchanged, so is its
   state, and keeping it saves a 150 MiB copy.
-- llama.cpp also checkpoints sliding-window models; arcint serves none on
-  this engine, so that case is not built.
+- llama.cpp's checkpoint reuse criterion (`pos_min_thold`, a `pos_min`/`pos_max`
+  pair it marks as wrong for SWA models, `[TAG_CHECKPOINTS_FIX_POS_MIN]`) is
+  not copied: arcint tests the SWA cache's retained position against the next
+  query's window directly (patch 0153, `src/core/swa_window.h`).
 
 Measured (`measured-here`, 2026-10-05). Each run is a 24.3k-token
 conversation at temperature 0 with thinking on: t1 asks a question, t2
@@ -867,7 +900,7 @@ A context is a multiple of 256, at most the model's trained context, at most
   MTP draft context: lane i finds its cells in its own range and attends
   over that range only. The subagent's 300-token answer decodes 32.0-32.1
   t/s whether the agent lane holds 20k, 64k or 118k tokens; KL equals one
-  lane's (`docs/campaigns/lanes-agent-subagent.md`). Flash-Next's indexed
+  lane's (`docs/campaigns/lanes-agent-subagent.md` (on the `qfndev` branch)). Flash-Next's indexed
   memory refuses windows and keeps the whole-pool views, with a warning at
   load. The expert cache's counters are the model's: with more than one lane
   its per-request line is labelled process-wide.
@@ -886,7 +919,7 @@ A context is a multiple of 256, at most the model's trained context, at most
   15.9 + 15.8 taking turns (+37 %); a lane alone 31.7-31.8 t/s as before;
   the mixed path's KL equals one sequence's (0.004099); the capital, the
   needle and the acceptance task as on one lane
-  (`docs/campaigns/lanes-agent-subagent.md`). Without MTP the lanes still
+  (`docs/campaigns/lanes-agent-subagent.md` (on the `qfndev` branch)). Without MTP the lanes still
   take turns, one lane per `llama_decode`.
 
 ## Access control and metrics (`--api-key`, `--metrics`, TLS)

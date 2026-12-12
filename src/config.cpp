@@ -160,11 +160,13 @@ std::string usage_text() {
         "                            HTTP surface for the device-free suites\n"
         "  --stub-delay-ms N         stub only: artificial latency per token\n"
         "  --device DEV              the N-th GPU over every OpenCL platform in\n"
-        "                            enumeration order (GPU.N, GPU = GPU.0, default\n"
-        "                            GPU.0; non-GPU devices skipped), or a\n"
+        "                            enumeration order (GPU.N, GPU = GPU.0;\n"
+        "                            non-GPU devices skipped), or a\n"
         "                            device-name substring that exactly one GPU\n"
         "                            must match (B70); two cards: GPU.0,GPU.1 for\n"
-        "                            --llama-layer-split\n"
+        "                            --llama-layer-split. A host with more than one\n"
+        "                            GPU refuses a start without one; GPU.0 is the\n"
+        "                            default only on a single-GPU host\n"
         "\n"
         "server\n"
         "  --host ADDR               bind address (default: 127.0.0.1)\n"
@@ -299,6 +301,13 @@ std::string usage_text() {
         "                            unreachable. A no-op when the request declared no\n"
         "                            tools; a request may set the same thing as\n"
         "                            tool_grammar\n"
+        "  --tool-call-cut MODE      item|text (default item): what a turn does with\n"
+        "                            a tool-call block the end of generation cuts\n"
+        "                            after its function name. item: the call is the\n"
+        "                            turn's last tool call, flagged incomplete,\n"
+        "                            its arguments the bytes generated to the\n"
+        "                            cut; text: the block stays in the answer\n"
+        "                            text, the pre-switch behaviour\n"
         "  --loop-guard MODE         off|detect|nudge|slap|door|ladder|ladder-nodoor:\n"
         "                            a reasoning loop detector inside the think block.\n"
         "                            detect counts only; door masks the multi-newline\n"
@@ -382,18 +391,29 @@ std::string usage_text() {
         "  --llama-mtp-cost-seed LIST the round ms per width, one list a context\n"
         "                            bucket: \"T1,T2,..;T1,..;T1,..\" (needs\n"
         "                            --llama-mtp-policy cost)\n"
-        "  --llama-dflash-gguf FILE  draft with this DFlash2 drafter (llama.cpp's\n"
-        "                            'dflash' GGUF for the served model) instead of\n"
-        "                            an MTP head: one drafter pass proposes a block,\n"
+        "  --llama-dflash-gguf FILE  draft with this DFlash2 or Inkling 2 DSpark drafter\n"
+        "                            (llama.cpp's 'dflash' GGUF for the served model;\n"
+        "                            DSpark: tools/inkling2_dspark_to_gguf.py) instead\n"
+        "                            of an MTP head: one drafter pass proposes a block,\n"
         "                            verified in one pass (not with --llama-mtp, not\n"
         "                            under --llama-layer-split)\n"
-        "  --llama-dflash N          drafts a verify with the DFlash2 drafter (1-7,\n"
-        "                            default 7)\n"
+        "  --llama-dflash N          drafts a verify with the DFlash2 or DSpark drafter\n"
+        "                            (1-7, default 7)\n"
         "  --llama-dflash-min-p P    stop the DFlash2 block at a position whose pick\n"
         "                            has less than P of its candidates' softmax (0-1;\n"
-        "                            0 off: always --llama-dflash drafts)\n"
+        "                            0 off: always --llama-dflash drafts; DSpark: 0)\n"
+        "  --llama-dflash-kv K[:V]   the DSpark drafter context's K/V: f16 (default, as\n"
+        "                            trained), q8_0 or q8_0:q4_0 (DFlash2: f16 only)\n"
         "  --llama-dflash-ubatch N   the DFlash2 drafter's ubatch, 8-512 (default 64):\n"
         "                            its compute buffer holds N rows of logits\n"
+        "  --llama-dflash-shortlist K the DSpark chain over each row's K best base\n"
+        "                            logits, the drafted ids out of the graph (0-1024;\n"
+        "                            0: off, the full chain; absent: 512, the DSpark\n"
+        "                            drafter's default). A drafter the shortlist does\n"
+        "                            not serve (a confidence head, d2t, a markov_w2\n"
+        "                            LoRA, rnn off): absent falls back to the full\n"
+        "                            chain (one log line); a given K > 0 drafts\n"
+        "                            nothing there: give 0\n"
         "  --llama-slot-loan MIB     lend the expert cache's tail layers' slots to a\n"
         "                            prompt of more than the resident chunk (2048) and\n"
         "                            reserve the compute buffers at the prompt's chunk\n"
@@ -403,11 +423,12 @@ std::string usage_text() {
         "  --llama-reserve-cells N   reserve the compute buffers for a prompt ubatch at N\n"
         "                            cache cells, not the whole context; deeper prompt\n"
         "                            chunks take smaller ubatches (0: the whole context)\n"
-        "  --llama-checkpoints N     per lane, up to N snapshots of a hybrid model's\n"
-        "                            recurrent state (near the prompt's end, at user\n"
+        "  --llama-checkpoints N     per lane, up to N snapshots of a recurrent or\n"
+        "                            hybrid model's recurrent state, or of a window-\n"
+        "                            sized SWA cache (near the prompt's end, at user\n"
         "                            messages), so a follow-up or an edited message\n"
-        "                            resumes instead of re-prefilling (default 32; 0 off;\n"
-        "                            a model with no recurrent state refuses the flag)\n"
+        "                            resumes instead of re-prefilling (default 32; 0\n"
+        "                            off; a model with neither refuses the flag)\n"
         "  --llama-checkpoint-step T the least spacing of snapshots at earlier user\n"
         "                            messages (default 8192)\n"
         "  --llama-expert-cache MIB  MIB of expert slots on the card for the MoE layers\n"
@@ -443,6 +464,16 @@ std::string usage_text() {
         "                            KV (--llama-dory-kv, or the file's own) and N >=\n"
         "                            --llama-dory-loops; a change of count re-prefills the\n"
         "                            slot. Default 0, off (contrib/llama.cpp 0118)\n"
+        "  --llama-qwen35-loop-passes N\n"
+        "                            a looped 27B (architecture 'qwen35_loop'): run the\n"
+        "                            trunk's core blocks N times per token, 1 to 4 (the artifact's own\n"
+        "                            count is 4 of 8; 0, the default, keeps the file's count, which a\n"
+        "                            context reads as 1 pass until it is set). N is the count of the\n"
+        "                            whole context: a change re-prefills every slot, and it also sets\n"
+        "                            the reserve the loader installs, so N decides how much recurrent\n"
+        "                            state the model carries, not only what it runs. What the file can\n"
+        "                            serve is read back at the load. Opt-in, off by default\n"
+        "                            (contrib/llama.cpp 0414-0422)\n"
         "  --llama-expert-profile F  the expert ranking that fills the cache (Strata's\n"
         "                            STRP profile; default round robin)\n"
         "  --llama-expert-cache-save F\n"
@@ -474,6 +505,22 @@ std::string usage_text() {
         "  --llama-kv K[:V]          the attention cache types, f16, q8_0 or q8_0:q4_0\n"
         "                            (default f16): q8_0 takes the cache to 53 %,\n"
         "                            q8_0:q4_0 to 41 %\n"
+        "  --llama-allow-spill GiB  the largest spill the start may take: a start whose\n"
+        "                            device demand plus the request-growth margin does not fit the\n"
+        "                            card is run anyway ONLY when what it misses the card by is at\n"
+        "                            most GiB AND the host can cover GiB, i.e. MemAvailable minus\n"
+        "                            GiB leaves a 2 GiB floor (xe's BO backups are shmem outside the\n"
+        "                            cgroup, so the host figure is the bound), with a warning that\n"
+        "                            names every part; 0 (the default) refuses such a start at load,\n"
+        "                            no silent fallback\n"
+        "  --llama-swa-window        size the sliding-window KV layers to the model's\n"
+        "                            window + a ubatch, not the whole context. Default: on\n"
+        "                            for Inkling 2 Mini, off for every other model (prefix\n"
+        "                            reuse is exact at the library default). Context\n"
+        "                            checkpoints carry the window, so a cut below it resumes\n"
+        "                            from one instead of re-prefilling\n"
+        "  --no-llama-swa-window     keep the library's full-size sliding-window cache, on\n"
+        "                            Inkling 2 Mini too\n"
         "  --llama-kv-resident MiB    the KV window (opt-in, experimental): K/V pages resident in VRAM\n"
         "                            up to MiB, the rest in host RAM, copied in per attention layer\n"
         "                            (refused unless LLAMA_KV_STREAM_UNSAFE=1; below 4096; the 24 GB\n"
@@ -592,6 +639,23 @@ ArgParse parse_args(int argc, char** argv, Config& cfg) {
         } else if (arg == "--llama-dory-max-loops") {
             if (!value(v) || !parse_int(v, cfg.llama_dory_max_loops) || cfg.llama_dory_max_loops < 0 || cfg.llama_dory_max_loops > 4)
                 return fail("--llama-dory-max-loops needs a loop count from 1 to 4 (0: off)");
+        } else if (arg == "--llama-qwen35-loop-passes") {
+            // the looped 27B (arch 'qwen35_loop', the loop series 0414-0422): the pass count of the context,
+            // 1 to 4 served. What the loaded file can actually do - its loop.max_passes and the reserve the
+            // loader installs - is read back at the load (exec/backend_llama.cpp), where refusing is the
+            // engine's job; here only what cannot be meant is refused. Above 4 the band is unmeasured
+            // (ckpt_final runs 4 of its 8), so it is an experiment and says so.
+            if (!value(v) || !parse_int(v, cfg.llama_qwen35_loop_passes) || cfg.llama_qwen35_loop_passes < 1)
+                return fail("--llama-qwen35-loop-passes needs a pass count >= 1 (an absent or 0 "
+                            "value means the switch is off: one pass, an unlooped trunk; the count the "
+                            "artifact was trained at is its own, reported on /props, not a value here)");
+            if (cfg.llama_qwen35_loop_passes > 4 &&
+                !(std::getenv("ARCINT_EXPERIMENT") && std::atoi(std::getenv("ARCINT_EXPERIMENT")) != 0))
+                return fail("--llama-qwen35-loop-passes " + std::to_string(cfg.llama_qwen35_loop_passes) +
+                            ": above 4 is an experimental opt-in (the artifact runs 4 of its 8 passes and the "
+                            "band above is unmeasured); set ARCINT_EXPERIMENT=1 to serve it. What a context "
+                            "asks and what the load pays are different switches: this flag moves the first, "
+                            "the rows of recurrent state come from LLAMA_QWEN35_LOOP_PASSES at the load");
         } else if (arg == "--llama-mtp-card") {
             if (!value(v) || !parse_int(v, cfg.llama_mtp_card) || cfg.llama_mtp_card < 0)
                 return fail("--llama-mtp-card needs a card index (0: the first --device card)");
@@ -625,7 +689,7 @@ ArgParse parse_args(int argc, char** argv, Config& cfg) {
             if (!value(v)) return fail("--llama-mtp-cost-seed needs a cost table: \"T1,T2,..;T1,..;T1,..\"");
             cfg.llama_mtp_cost_seed = std::string(v);
         } else if (arg == "--llama-dflash-gguf") {
-            if (!value(v)) return fail("--llama-dflash-gguf needs a DFlash2 drafter GGUF");
+            if (!value(v)) return fail("--llama-dflash-gguf needs a DFlash2 or DSpark drafter GGUF");
             cfg.llama_dflash_gguf = std::string(v);
         } else if (arg == "--llama-dflash") {
             if (!value(v) || !parse_int(v, cfg.llama_dflash) || cfg.llama_dflash < 1 || cfg.llama_dflash > 7)
@@ -634,6 +698,31 @@ ArgParse parse_args(int argc, char** argv, Config& cfg) {
             if (!value(v) || !parse_double(v, cfg.llama_dflash_min_p) || cfg.llama_dflash_min_p < 0.0 ||
                 cfg.llama_dflash_min_p > 1.0)
                 return fail("--llama-dflash-min-p needs a probability from 0 to 1");
+        } else if (arg == "--llama-dflash-kv") {
+            if (!value(v)) return fail("--llama-dflash-kv needs K[:V] (f16, q8_0 or q8_0:q4_0)");
+            const std::string kv(v);
+            const size_t colon = kv.find(':');
+            cfg.llama_dflash_kv_k = kv.substr(0, colon);
+            cfg.llama_dflash_kv_v = colon == std::string::npos ? cfg.llama_dflash_kv_k : kv.substr(colon + 1);
+            // the pairs --llama-kv admits (the attention kernels' pairs); f16 is the drafter as trained
+            const std::string& k = cfg.llama_dflash_kv_k;
+            const std::string& vt = cfg.llama_dflash_kv_v;
+            if (!(k == vt && (k == "f16" || k == "q8_0")) && !(k == "q8_0" && vt == "q4_0"))
+                return fail("--llama-dflash-kv takes f16, q8_0 or q8_0:q4_0");
+        } else if (arg == "--llama-dflash-shortlist") {
+            // the reference's coding profile serves 256 (INKLING2_DSPARK_SHORTLIST); the ordered top-k sorts K <= 1024.
+            // 0 is off (the full chain); an absent flag is the DSpark drafter's 512 default, which the load applies (the
+            // drafter's kind is known there, and a DFlash2 one refuses an explicit nonzero K)
+            if (!value(v) || !parse_int(v, cfg.llama_dflash_shortlist) || cfg.llama_dflash_shortlist < 0 ||
+                cfg.llama_dflash_shortlist > 1024)
+                return fail("--llama-dflash-shortlist needs a candidate count from 0 to 1024 (0: off; absent: the DSpark "
+                            "drafter's 512; the reference serves 256)");
+            cfg.llama_dflash_shortlist_given = true;
+        } else if (arg == "--llama-dflash-shortlist-probe") {
+            // patch 0243, a measurement aid: a JSON line a verified draft (tools/dspark_probe_read.py)
+            if (!value(v) || v.empty())
+                return fail("--llama-dflash-shortlist-probe needs a file to write");
+            cfg.llama_dflash_shortlist_probe = v;
         } else if (arg == "--llama-dflash-ubatch") {
             if (!value(v) || !parse_int(v, cfg.llama_dflash_ubatch) || cfg.llama_dflash_ubatch < 8 ||
                 cfg.llama_dflash_ubatch > 512)
@@ -670,6 +759,20 @@ ArgParse parse_args(int argc, char** argv, Config& cfg) {
             const std::string& vt = cfg.llama_kv_v;
             if (!(k == vt && (k == "f16" || k == "q8_0")) && !(k == "q8_0" && vt == "q4_0"))
                 return fail("--llama-kv takes f16, q8_0 or q8_0:q4_0");
+        } else if (arg == "--llama-swa-window") {
+            cfg.llama_swa_window       = true;
+            cfg.llama_swa_window_state = 1;
+        } else if (arg == "--no-llama-swa-window") {
+            cfg.llama_swa_window       = false;
+            cfg.llama_swa_window_state = 0;
+        } else if (arg == "--llama-allow-spill") {
+            // a budget, not a bare flag: a start that does not fit is allowed only when
+            // the host can cover it (core/spill_guard.h, spill_host_allows)
+            int gib = 0;
+            if (!value(v) || !parse_int(v, gib) || gib < 0)
+                return fail("--llama-allow-spill needs a budget in GiB, e.g. --llama-allow-spill 8 (0 = off: "
+                            "refuse as without the flag)");
+            cfg.llama_allow_spill_gib = static_cast<size_t>(gib);
         } else if (arg == "--gguf") {
             if (!value(v)) return fail("--gguf needs a path");
             cfg.gguf_path = std::string(v);
@@ -690,6 +793,7 @@ ArgParse parse_args(int argc, char** argv, Config& cfg) {
         } else if (arg == "--device") {
             if (!value(v)) return fail("--device needs a value");
             cfg.device = std::string(v);
+            cfg.device_given = true;
         } else if (arg == "--host") {
             if (!value(v)) return fail("--host needs a value");
             cfg.host = std::string(v);
@@ -794,6 +898,10 @@ ArgParse parse_args(int argc, char** argv, Config& cfg) {
             cfg.think_budget = n;
         } else if (arg == "--tool-grammar") {
             cfg.tool_grammar = true;
+        } else if (arg == "--tool-call-cut") {
+            if (!value(v) || (std::string(v) != "item" && std::string(v) != "text"))
+                return fail("--tool-call-cut takes item (the default) or text");
+            cfg.tool_call_cut = std::string(v);
         } else if (arg == "--loop-guard") {
             if (!value(v)) return fail("--loop-guard needs off|detect|nudge|slap|door|ladder|ladder-nodoor");
             if (!loop_guard_parse(v)) return fail("--loop-guard needs off|detect|nudge|slap|door|ladder|ladder-nodoor");
@@ -1037,13 +1145,16 @@ ArgParse parse_args(int argc, char** argv, Config& cfg) {
             !cfg.llama_mtp_gguf.empty() || cfg.llama_mtp_min_p > 0.0 || cfg.llama_mtp_policy ||
             !cfg.llama_mtp_cost_seed.empty() || cfg.llama_dflash_on() || cfg.llama_dflash > 0 ||
             cfg.llama_dflash_min_p > 0.0 || cfg.llama_dflash_ubatch > 0 ||
-            cfg.llama_kv_k != "f16" || cfg.llama_kv_v != "f16" || cfg.llama_checkpoints != 32 || cfg.llama_checkpoint_step != 8192 ||
+            cfg.llama_dflash_kv_k != "f16" || cfg.llama_dflash_kv_v != "f16" || cfg.llama_dflash_shortlist > 0 ||
+            !cfg.llama_dflash_shortlist_probe.empty() || cfg.llama_kv_k != "f16" || cfg.llama_kv_v != "f16" || cfg.llama_swa_window_state != -1 || cfg.llama_checkpoints != 32 || cfg.llama_checkpoint_step != 8192 ||
             cfg.llama_expert_cache_on() || !cfg.llama_expert_profile.empty() || cfg.llama_layer_split > 0 || cfg.llama_mtp_card >= 0 ||
-            cfg.llama_dory_loops > 0 || !cfg.llama_dory_kv.empty() || cfg.llama_dory_max_loops > 0 || cfg.llama_reserve_cells > 0 || cfg.tts || !cfg.tts_profiles.empty() || cfg.tts_lang != "de" ||
+            cfg.llama_dory_loops > 0 || !cfg.llama_dory_kv.empty() || cfg.llama_dory_max_loops > 0 ||
+            cfg.llama_qwen35_loop_passes > 0 || cfg.llama_reserve_cells > 0 || cfg.tts || !cfg.tts_profiles.empty() || cfg.tts_lang != "de" ||
             cfg.tts_gen_device != "gpu" || !cfg.mmproj_path.empty())
-            return fail("--llama-cpu-moe, --llama-threads, --llama-mtp, --llama-mtp-vocab/-gguf/-min-p, --llama-dflash/-gguf/-min-p/-ubatch, "
-                        "--llama-kv, --llama-checkpoints/-step, "
-                        "--llama-expert-cache/-profile, --llama-layer-split, --llama-mtp-card, --llama-dory-loops/-kv/-max-loops, --llama-reserve-cells, --mmproj and --tts "
+            return fail("--llama-cpu-moe, --llama-threads, --llama-mtp, --llama-mtp-vocab/-gguf/-min-p, --llama-dflash/-gguf/-min-p/-ubatch/-kv/-shortlist/-shortlist-probe, "
+                        "--llama-kv, --llama-swa-window, --llama-checkpoints/-step, "
+                        "--llama-expert-cache/-profile, --llama-layer-split, --llama-mtp-card, --llama-dory-loops/-kv/-max-loops, "
+                        "--llama-qwen35-loop-passes, --llama-reserve-cells, --mmproj and --tts "
                         "(-profiles/-lang/-gen-device) are options of "
                         "the libllama engine (--gguf), not of --stub");
         return {};
@@ -1091,8 +1202,14 @@ ArgParse parse_args(int argc, char** argv, Config& cfg) {
     if (cfg.llama_dflash > 0 && !cfg.llama_dflash_on()) return fail("--llama-dflash needs --llama-dflash-gguf (the drafter)");
     if (cfg.llama_dflash_min_p > 0.0 && !cfg.llama_dflash_on())
         return fail("--llama-dflash-min-p needs --llama-dflash-gguf (the drafter)");
+    if ((cfg.llama_dflash_kv_k != "f16" || cfg.llama_dflash_kv_v != "f16") && !cfg.llama_dflash_on())
+        return fail("--llama-dflash-kv needs --llama-dflash-gguf (the drafter)");
     if (cfg.llama_dflash_ubatch > 0 && !cfg.llama_dflash_on())
         return fail("--llama-dflash-ubatch needs --llama-dflash-gguf (the drafter)");
+    if (cfg.llama_dflash_shortlist > 0 && !cfg.llama_dflash_on())
+        return fail("--llama-dflash-shortlist needs --llama-dflash-gguf (the drafter)");
+    if (!cfg.llama_dflash_shortlist_probe.empty() && !cfg.llama_dflash_on())
+        return fail("--llama-dflash-shortlist-probe needs --llama-dflash-gguf (the drafter)");
     if (cfg.llama_dflash_on() && (cfg.llama_mtp > 0 || !cfg.llama_mtp_vocab.empty() || !cfg.llama_mtp_gguf.empty() ||
                                   cfg.llama_mtp_min_p > 0.0 || cfg.llama_mtp_policy || !cfg.llama_mtp_cost_seed.empty()))
         return fail("--llama-dflash-gguf and --llama-mtp (-vocab, -gguf, -min-p) are exclusive: one drafter a context, "

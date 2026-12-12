@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <optional>
@@ -113,6 +114,13 @@ struct Config {
     int         llama_dflash        = 0;
     double      llama_dflash_min_p  = 0.0;
     int         llama_dflash_ubatch = 0;
+    std::string llama_dflash_kv_k   = "f16";   // --llama-dflash-kv: the drafter context's K/V (f16 as trained)
+    std::string llama_dflash_kv_v   = "f16";
+    int         llama_dflash_shortlist = 0;  // --llama-dflash-shortlist K: the DSpark chain over each row's base top-K (0: off;
+                                             // absent: the DSpark drafter's 512, applied at the load where the kind is known)
+    bool        llama_dflash_shortlist_given = false;  // --llama-dflash-shortlist was given (then 0 is off, not the default);
+                                                       // a DFlash2 drafter refuses an explicit nonzero one at the load
+    std::string llama_dflash_shortlist_probe;  // --llama-dflash-shortlist-probe FILE: a line a verified DSpark draft (0243; empty: off)
     bool        llama_dflash_on() const { return !llama_dflash_gguf.empty(); }
     // --llama-reserve-cells N: the compute buffers are reserved for a prompt
     // ubatch at N cache cells instead of the whole context, and a prompt chunk
@@ -125,11 +133,36 @@ struct Config {
     // attention kernels of contrib/llama.cpp 0015.
     std::string llama_kv_k = "f16";
     std::string llama_kv_v = "f16";
+    // --llama-swa-window: size the sliding-window (SWA) KV layers to the model's
+    // window plus a ubatch (llama_context_params.swa_full = false) instead of the
+    // library default, which gives them the whole context. On a model with 20 SWA
+    // blocks of 24 and window 1,024 this drops the SWA cache from n_ctx cells to
+    // n_swa + n_ubatch (measured: 8k cells 1,536 -> 496 MiB, 131k 24,576 ->
+    // 4,336 MiB at f16). The cache then cannot be trimmed to an arbitrary prefix;
+    // the context checkpoints carry the SWA window, and a cut whose retained
+    // history starts above the next query's window resumes from one (core/
+    // swa_window.h). Default: the model's own (core/swa_window.h); this bool is true only for the
+    // flag itself.
+    bool llama_swa_window = false;
+    // --llama-swa-window as three state: -1 neither flag (the model's own default decides,
+    // src/core/swa_window.h), 1 --llama-swa-window, 0 --no-llama-swa-window. The bool above is true
+    // only for the flag itself; the load line resolves this state through swa_window_effective, so
+    // the unset case follows the model's default.
+    int llama_swa_window_state = -1;
+    // --llama-allow-spill GiB: a start whose device demand plus the
+    // request-growth margin does not fit the card's driver figure is allowed only when both
+    // hold: what it misses the card by is at most this budget, and the host can cover the
+    // budget (core/spill_guard.h, spill_host_allows: MemAvailable minus the budget must leave
+    // the floor), with a WARN that names every part; the budget is the largest spill the
+    // operator accepts. 0: off, such a start is refused at load (the default: no silent
+    // fallback).
+    size_t llama_allow_spill_gib = 0;
     // --llama-checkpoints N / --llama-checkpoint-step T: per lane, up to N
-    // snapshots of the state llama.cpp cannot roll back (a hybrid model's
-    // recurrent layers), taken where llama.cpp's server takes its context
-    // checkpoints (near the prompt's end, at the last user message, at
-    // earlier user messages T apart; 32 a slot, 8192), so a request sharing
+    // snapshots of the state llama.cpp cannot roll back (a recurrent or
+    // hybrid model's recurrent layers, or a window-sized SWA cache), taken
+    // where llama.cpp's server takes its context checkpoints (near the
+    // prompt's end, at the last user message, at earlier user messages T
+    // apart; 32 a slot, 8192), so a request sharing
     // a prefix with an earlier one resumes from the newest snapshot inside it
     // instead of prefilling from token 0. 0 off.
     int llama_checkpoints     = 32;
@@ -188,6 +221,14 @@ struct Config {
     // that names none (or the unit's default effort's). 0: off, every request runs the unit's
     // count. Needs the last_loop recurrent KV (--llama-dory-kv, or the file's own).
     int         llama_dory_max_loops = 0;
+    // --llama-qwen35-loop-passes N (the looped 27B, arch 'qwen35_loop'; the loop series 0414-0422): run the
+    // trunk's core blocks N times per token, the pass count of the whole context (1 to 4 served; the
+    // engine's own maximum and reserved count are read at the load, exec/backend_llama.cpp). 0: the file's
+    // own loop.count, which a context reads as T = 1 until something sets it (0408: a fresh context reports
+    // one pass). The count also sets the loader's RESERVE (LLAMA_QWEN35_LOOP_PASSES), so it decides how much
+    // state the model carries, not only what it runs: without the flag the shipped file reserves the rows of
+    // its 8 passes. A change re-prefills the slot (0419). The shape is --llama-dory-loops (0108).
+    int         llama_qwen35_loop_passes = 0;
     // --llama-mtp-card N: the card (index into llama_devices) that runs the
     // --llama-mtp-gguf model under the split; it reads only the last
     // layer's rows, through host memory. -1: unset, the first card.
@@ -247,6 +288,9 @@ struct Config {
     // --device: the N-th GPU in OpenCL enumeration (GPU.N) or a device-name
     // substring; two cards, GPU.0,GPU.1, for --llama-layer-split.
     std::string device = "GPU.0";
+    // whether --device was given: the multi-GPU start refusal fires only
+    // when the operator chose no card (the default pick is not a choice).
+    bool device_given = false;
 
     std::string host = "127.0.0.1";
     int         port = 8090;
@@ -357,6 +401,12 @@ struct Config {
     // GBNF grammar, so an unterminated call block is unreachable. Off by
     // default; a no-op when the request declared no tools.
     bool tool_grammar = false;
+
+    // --tool-call-cut item|text (DESIGN.md §3.7): at a turn's end, a call block cut
+    // after its function name is the last call, incomplete (item, the default),
+    // or the markup stays answer text (text, the behaviour before the switch).
+    // /props reports it; prepare_from_chat carries it as tool_call_cut_item.
+    std::string tool_call_cut = "item";
 
     // loop-guard: off|detect|nudge|slap|door|ladder|ladder-nodoor (--loop-guard),
     // and the ladder's

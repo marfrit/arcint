@@ -1,14 +1,10 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: arcint <dev@arcint.invalid>
-Date: Sat, 14 Nov 2026 00:00:00 +0000
-Subject: [PATCH] 0123-tests-fa-paged-backend
+0123: 0123-tests-fa-paged-backend
 
----
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index e63eb28..3168fec 100644
+index 7196ffa9c..4f2fc60e6 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -9264,6 +9264,110 @@ struct test_flash_attn_ext : public test_case {
+@@ -11317,6 +11317,110 @@ struct test_flash_attn_ext : public test_case {
  };
  
  // large Q values, so the online softmax has to rescale the partial results
@@ -119,7 +115,7 @@ index e63eb28..3168fec 100644
  struct test_flash_attn_ext_large_logits : public test_flash_attn_ext {
      static constexpr int q_range = 20;
  
-@@ -12871,6 +12975,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -16454,6 +16558,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
              }
          }
      }

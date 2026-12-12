@@ -1,9 +1,10 @@
 0152: the bias bins in the carried-softmax prompt builds are read at the absolute key (kv0 + key), as the mask is; a quantized pair's blocks past the first read the first block's bins.
 
 diff --git a/ggml/src/ggml-opencl/kernels/flash_attn_dpas.cl b/ggml/src/ggml-opencl/kernels/flash_attn_dpas.cl
+index 0fa96660a..a96d11ab4 100644
 --- a/ggml/src/ggml-opencl/kernels/flash_attn_dpas.cl
 +++ b/ggml/src/ggml-opencl/kernels/flash_attn_dpas.cl
-@@ -198,6 +198,11 @@
+@@ -198,6 +198,11 @@ kernel void flash_attn_f32_f16_dpas(
          : 0;
  #ifdef FA_CARRY
      if (mb != 0) mb += kv0;
@@ -15,7 +16,7 @@ diff --git a/ggml/src/ggml-opencl/kernels/flash_attn_dpas.cl b/ggml/src/ggml-ope
  #endif
  
      // the last key any row of the work-group sees: a row a work-item, its
-@@ -345,7 +350,7 @@
+@@ -345,7 +350,7 @@ kernel void flash_attn_f32_f16_dpas(
                  if (bias_void != 0 && key < n_kv && q_sg + r < n_q) {
                      const int qrow = batch * n_q + qr;
                      const int bin = bix_void != 0
@@ -24,7 +25,7 @@ diff --git a/ggml/src/ggml-opencl/kernels/flash_attn_dpas.cl b/ggml/src/ggml-ope
                      if (bin >= 0 && bin < n_bins) {
                          const float bv = ((global const float *)((global const char *) bias_void + bias_offset))[
                              ((qrow * n_bins + bin) * n_head) + head];
-@@ -675,7 +680,7 @@
+@@ -675,7 +680,7 @@ kernel void flash_attn_f32_f16_dpas(
                      if (bias_void != 0 && vis) {
                          const int qrow = batch * n_q + q_sg + r;
                          const int bin = bix_void != 0
@@ -34,9 +35,10 @@ diff --git a/ggml/src/ggml-opencl/kernels/flash_attn_dpas.cl b/ggml/src/ggml-ope
                              const float bv = ((global const float *)((global const char *) bias_void + bias_offset))[
                                  ((qrow * n_bins + bin) * n_head) + head];
 diff --git a/ggml/src/ggml-opencl/kernels/flash_attn_dpas2.cl b/ggml/src/ggml-opencl/kernels/flash_attn_dpas2.cl
+index 23d4c9745..d3a63ddb4 100644
 --- a/ggml/src/ggml-opencl/kernels/flash_attn_dpas2.cl
 +++ b/ggml/src/ggml-opencl/kernels/flash_attn_dpas2.cl
-@@ -308,7 +308,7 @@
+@@ -308,7 +308,7 @@ kernel void flash_attn_f32_f16_dpas2(
                      if (bias_void != 0 && vis) {
                          const int qrow = batch * n_q + q_sg + r;
                          const int bin = bix_void != 0
@@ -45,7 +47,7 @@ diff --git a/ggml/src/ggml-opencl/kernels/flash_attn_dpas2.cl b/ggml/src/ggml-op
                          if (bin >= 0 && bin < n_bins) {
                              const float bv = ((global const float *)((global const char *) bias_void + bias_offset))[
                                  ((qrow * n_bins + bin) * n_head) + head];
-@@ -332,7 +332,7 @@
+@@ -332,7 +332,7 @@ kernel void flash_attn_f32_f16_dpas2(
                          const int qr = min(q_sg + r, n_q - 1);
                          const int qrow = batch * n_q + qr;
                          const int bin = bix_void != 0
@@ -55,16 +57,17 @@ diff --git a/ggml/src/ggml-opencl/kernels/flash_attn_dpas2.cl b/ggml/src/ggml-op
                          float mk = (float) mh;
                          if (bin >= 0 && bin < n_bins) {
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 6cf61b0e8..5dacf2b99 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -13495,6 +13495,10 @@
+@@ -17196,6 +17196,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      }
      // prefill, and the flattened queries of 8 streams
-     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, 1025, 512, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, true, 1025));
+     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, 1025, 512, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 0, 1, false, true, 1025));
 +    // 0152: the quantized pair's prompt path (K/V dequantized to f16 in blocks of 16384 keys, the
 +    // softmax carried between them): one block, and two blocks, whose second reads its bins at kv0 + key
-+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, 1025, 512, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 0, true, 1025));
-+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, 16448, 128, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 0, true, 1025));
-     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 24, {1, 8}, 1024, 2, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, true, 1025));
++    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, 1025, 512, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 0, 0, 1, false, true, 1025));
++    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, 16448, 128, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 0, 0, 1, false, true, 1025));
+     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 24, {1, 8}, 1024, 2, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 0, 1, false, true, 1025));
  
      test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1},   512, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));

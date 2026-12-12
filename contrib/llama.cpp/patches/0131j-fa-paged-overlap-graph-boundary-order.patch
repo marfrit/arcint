@@ -1,8 +1,10 @@
 0131j: the KV window's overlap keeps the slots' last readers across a graph, flushes the consumed marker, and keys the prefetch reuse by the layer's host store (1.7.0 release review).
 
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index b7ae4b849..af5f4078b 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -1356,6 +1356,9 @@ struct ggml_backend_opencl_context {
+@@ -1536,6 +1536,9 @@ struct ggml_backend_opencl_context {
          std::vector<int32_t> pre_rows;
          std::vector<int32_t> pre_pages;
          int pre_chain_n = 0;
@@ -12,7 +14,7 @@
          int pre_issued = 0, pre_reused = 0, pre_recopied = 0;
          bool pre_head_dead_warned = false;   // 0129y: one line a process for the lead's early returns
          // 0130d: VERIFY=3's pairs, the current dispatch's entry, and the changes seen
-@@ -24336,9 +24339,14 @@ static void ggml_cl_fa_paged_overlap_graph(ggml_backend_opencl_context * ctx) {
+@@ -30709,9 +30712,14 @@ static void ggml_cl_fa_paged_overlap_graph(ggml_backend_opencl_context * ctx) {
                  o.tl_graphs_seen++;
              }
          }
@@ -28,7 +30,7 @@
          }
          o.gen  = ctx->graph_gen;
          o.cur  = 0;
-@@ -24461,6 +24469,7 @@ static void ggml_cl_fa_paged_prefetch_head(ggml_backend_opencl_context * ctx) {
+@@ -30831,6 +30839,7 @@ static void ggml_cl_fa_paged_prefetch_head(ggml_backend_opencl_context * ctx) {
      o.pre_rows   = rows;
      o.pre_pages  = pages;
      o.pre_chain_n = (int) o.chain.size();   // 0129v: the graph whose tail issued these bytes
@@ -36,7 +38,7 @@
      o.pre_issued++;
  }
  
-@@ -24475,6 +24484,10 @@ static bool ggml_cl_fa_paged_prefetch_same(ggml_backend_opencl_context * ctx) {
+@@ -30845,6 +30854,10 @@ static bool ggml_cl_fa_paged_prefetch_same(ggml_backend_opencl_context * ctx) {
      // prepare() numbers ring rows in plan order, so a different streamed set of the same size
      // yields [0..n-1] too; and an MTP head graph's tail can leave its own node 0 in the slot
      if (o.pre_chain_n != (int) o.chain.size()) return false;
@@ -47,7 +49,7 @@
      const int p0 = ggml_cl_fa_paged_overlap_slot(ctx, o.chain[0]);
      if (p0 < 0 || p0 != o.pre_parity) return false;
      int64_t k = 0;
-@@ -24604,6 +24617,9 @@ static void ggml_cl_fa_paged_overlap_after(ggml_backend_opencl_context * ctx, in
+@@ -30972,6 +30985,9 @@ static void ggml_cl_fa_paged_overlap_after(ggml_backend_opencl_context * ctx, in
      if (parity < 0) return;   // that node's copies fell back to the compute queue
      if (o.consumed[parity]) { CL_CHECK(clReleaseEvent(o.consumed[parity])); o.consumed[parity] = nullptr; }
      CL_CHECK(clEnqueueMarkerWithWaitList(ctx->queue, 0, nullptr, &o.consumed[parity]));

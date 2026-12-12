@@ -1,7 +1,10 @@
+0129e: e kv stream host store single release
+
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 397495899..8a37419e2 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -23680,9 +23680,9 @@
+@@ -30094,9 +30094,9 @@ static void ggml_cl_fa_kv_stream_pages(ggml_backend_opencl_context * backend_ctx
      if (!sync_env || atoi(sync_env) != 0) {
          CL_CHECK(clFinish(queue));
      }

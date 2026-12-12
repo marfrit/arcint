@@ -1,0 +1,23 @@
+0403: ARGSORT DESC no longer asserts the ordered top-k kernel. 0245 read op_params[0] == 1 as 0241's ordered flag, but for ARGSORT it is the sort order (GGML_SORT_ORDER_DESC), and ordered top-k is a TOP_K op that runs in ggml_cl_top_k; every unfused ARGSORT DESC (ggml_argsort_top_k, so TOPK_MOE too) aborted. ggml_cl_argsort loads and launches the stock argsort kernel for both orders again.
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 369c360..9884737 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -57537,13 +57537,9 @@ static void ggml_cl_argsort(ggml_backend_t backend, const ggml_tensor * src0, co
+ 
+     ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
+ 
+-    // 0245: the argsort program is the stock kernel's only; the ordered kernel (0241) is loaded by 0242's supports_op
+-    // and compute paths, so the ordered launch asserts it instead of building the program it never uses
+-    if (ggml_get_op_params_i32(dst, 0) == 1) {
+-        GGML_ASSERT(backend_ctx->kernel_top_k_f32_ordered != nullptr);
+-    } else {
+-        load_cl_kernels_argsort(backend_ctx);
+-    }
++    // 0403: ARGSORT's op_params[0] is the sort order (1 = DESC), not 0241's ordered flag: ordered top-k is a TOP_K
++    // op and runs in ggml_cl_top_k, never here, so every ARGSORT takes the stock kernel
++    load_cl_kernels_argsort(backend_ctx);
+ 
+     ggml_tensor_extra_cl * extra0 = (ggml_tensor_extra_cl *)src0->extra;
+     ggml_tensor_extra_cl * extrad = (ggml_tensor_extra_cl *)dst->extra;

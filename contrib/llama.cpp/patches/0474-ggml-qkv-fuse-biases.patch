@@ -1,0 +1,196 @@
+0474: the merged q/k/v matvec takes three optional biases
+
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index ae512e9..e79f146 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -1820,18 +1820,28 @@ extern "C" {
+     // wk [K, RK], wv [K, RV] contiguous, cur [K, T] f32 contiguous; dst [RQ+RK+RV, T] f32
+     // contiguous, its three bands at rows 0, RQ, RQ+RK. One destination tensor replaces the
+     // chain's three, so the graph does not round the merged cell up to three allocations.
++    // bq/bk/bv are optional (NULL: a model without the bias); a present one is [RQ, 1] / [RK, 1] /
++    // [RV, 1] f32 contiguous, and the op folds it into the store: the band row's final accumulator
++    // plus the bias element row-times, one f32 add, the same two values and the same order as the
++    // ADD node it replaces (add.cl: dst = src0 + src1), so the result is bit-exact against it.
+     GGML_API struct ggml_tensor * ggml_qkv_fuse(
+             struct ggml_context * ctx,
+             struct ggml_tensor  * wq,
+             struct ggml_tensor  * wk,
+             struct ggml_tensor  * wv,
++            struct ggml_tensor  * bq,
++            struct ggml_tensor  * bk,
++            struct ggml_tensor  * bv,
+             struct ggml_tensor  * cur);
+ 
+     // the pure type/shape/stride rule the model, the OpenCL dispatch and the CPU op share: NULL
+     // when covered, else a fixed reason for the DOWNGRADE line. Covered: cur f32 [K, T] at T >= 1,
+-    // contiguous, rows of the weights contiguous; the three weights 2-D with ne[0] == K.
++    // contiguous, rows of the weights contiguous; the three weights 2-D with ne[0] == K; a present
++    // bias f32 [w_i->ne[1], 1] contiguous (absent it checks nothing).
+     GGML_API const char * ggml_qkv_fuse_refuse(const struct ggml_tensor * wq, const struct ggml_tensor * wk,
+-                                               const struct ggml_tensor * wv, const struct ggml_tensor * cur);
++                                               const struct ggml_tensor * wv,
++                                               const struct ggml_tensor * bq, const struct ggml_tensor * bk,
++                                               const struct ggml_tensor * bv, const struct ggml_tensor * cur);
+ 
+     // the capability a backend declares through its registry's get_proc_address (any non-null
+     // pointer) when it serves GGML_OP_QKV_FUSE; the model emits the op only on such a layer
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
+index e915f1a..ff73eb6 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.cpp
++++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
+@@ -477,7 +477,8 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
+             return src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 &&
+                    op->type == GGML_TYPE_F32 && ggml_is_contiguous(op);
+         case GGML_OP_QKV_FUSE:
+-            return ggml_qkv_fuse_refuse(op->src[0], op->src[1], op->src[2], op->src[3]) == NULL &&
++            return ggml_qkv_fuse_refuse(op->src[0], op->src[1], op->src[2],
++                                       op->src[4], op->src[5], op->src[6], op->src[3]) == NULL &&
+                    op->type == GGML_TYPE_F32 && ggml_is_contiguous(op);
+         case GGML_OP_SOFT_MAX_BACK: {
+             if (op->src[0]->type != GGML_TYPE_F32 || op->src[1]->type != GGML_TYPE_F32) {
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 6d56a2e..015410a 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -19818,7 +19818,8 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+                 !ggml_qkv_fuse_type_served(op->src[2]->type)) {
+                 return false;
+             }
+-            const char * why = ggml_qkv_fuse_refuse(op->src[0], op->src[1], op->src[2], op->src[3]);
++            const char * why = ggml_qkv_fuse_refuse(op->src[0], op->src[1], op->src[2],
++                                                   op->src[4], op->src[5], op->src[6], op->src[3]);
+             if (backend_ctx->disable_fusion || !backend_ctx->fuse_qkv_mul) {
+                 why = "switch-off";
+             } else if (backend_ctx->kernel_mul_mv_q5_0_f32_flat_qkv == nullptr) {
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 4b63c80..c9eeb97 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -1253,7 +1253,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+ 
+     "sigmoid_back(x)",
+ 
+-    "qkv_fuse(wq, wk, wv, cur)",
++    "qkv_fuse(wq, wk, wv, bq, bk, bv, cur)",
+ };
+ 
+ static_assert(GGML_OP_COUNT == 109, "GGML_OP_COUNT != 109");
+@@ -4782,7 +4782,9 @@ struct ggml_tensor * ggml_loop_control(
+ // the three q/k/v matvecs of a layer as one op (ggml.h). The rule the model, the OpenCL backend
+ // and the CPU op share, then the constructor.
+ const char * ggml_qkv_fuse_refuse(const struct ggml_tensor * wq, const struct ggml_tensor * wk,
+-                                  const struct ggml_tensor * wv, const struct ggml_tensor * cur) {
++                                  const struct ggml_tensor * wv,
++                                  const struct ggml_tensor * bq, const struct ggml_tensor * bk,
++                                  const struct ggml_tensor * bv, const struct ggml_tensor * cur) {
+     if (wq == NULL || wk == NULL || wv == NULL || cur == NULL) {
+         return "missing";
+     }
+@@ -4806,6 +4808,25 @@ const char * ggml_qkv_fuse_refuse(const struct ggml_tensor * wq, const struct gg
+             return i == 0 ? "wq-stride" : (i == 1 ? "wk-stride" : "wv-stride");
+         }
+     }
++    // a present bias is one f32 row per band row, added at the store
++    const struct ggml_tensor * b[3] = { bq, bk, bv };
++    static const char * const bname[3] = { "bq", "bk", "bv" };
++    static const char * const btype[3] = { "bq-type", "bk-type", "bv-type" };
++    static const char * const bstride[3] = { "bq-stride", "bk-stride", "bv-stride" };
++    for (int i = 0; i < 3; ++i) {
++        if (b[i] == NULL) {
++            continue;
++        }
++        if (b[i]->type != GGML_TYPE_F32) {
++            return btype[i];
++        }
++        if (b[i]->ne[0] != w[i]->ne[1] || b[i]->ne[1] != 1 || b[i]->ne[2] != 1 || b[i]->ne[3] != 1) {
++            return bname[i];
++        }
++        if (b[i]->nb[0] != sizeof(float) || !ggml_is_contiguous(b[i])) {
++            return bstride[i];
++        }
++    }
+     return NULL;
+ }
+ 
+@@ -4814,8 +4835,11 @@ struct ggml_tensor * ggml_qkv_fuse(
+         struct ggml_tensor  * wq,
+         struct ggml_tensor  * wk,
+         struct ggml_tensor  * wv,
++        struct ggml_tensor  * bq,
++        struct ggml_tensor  * bk,
++        struct ggml_tensor  * bv,
+         struct ggml_tensor  * cur) {
+-    GGML_ASSERT(ggml_qkv_fuse_refuse(wq, wk, wv, cur) == NULL);
++    GGML_ASSERT(ggml_qkv_fuse_refuse(wq, wk, wv, bq, bk, bv, cur) == NULL);
+ 
+     const int64_t n_rows = wq->ne[1] + wk->ne[1] + wv->ne[1];
+     struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_rows, cur->ne[1]);
+@@ -4825,6 +4849,9 @@ struct ggml_tensor * ggml_qkv_fuse(
+     result->src[1] = wk;
+     result->src[2] = wv;
+     result->src[3] = cur;
++    result->src[4] = bq;
++    result->src[5] = bk;
++    result->src[6] = bv;
+ 
+     return result;
+ }
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index adcb9eb..b816933 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -2284,10 +2284,11 @@ llm_graph_qkv llm_graph_context::build_qkv(
+             // one column: the op's merged launch is a decode step's shape, and above it the three
+             // projections are prefill work where the op is the slower form
+             ggml_qkv_fuse_cols_served(n_tokens) &&
+-            ggml_qkv_fuse_refuse(layer.wq, layer.wk, layer.wv, cur) == nullptr &&
++            ggml_qkv_fuse_refuse(layer.wq, layer.wk, layer.wv, nullptr, nullptr, nullptr, cur) == nullptr &&
+             ggml_qkv_fuse_knob_on() &&
+             ggml_qkv_fuse_layer_attaches(model.dev_layer(il))) {
+-            ggml_tensor * merged = ggml_qkv_fuse(ctx0, layer.wq, layer.wk, layer.wv, cur);
++            ggml_tensor * merged = ggml_qkv_fuse(ctx0, layer.wq, layer.wk, layer.wv,
++                                                 nullptr, nullptr, nullptr, cur);
+             // the layer's own backend, the scheduler's (the settle template of fa_port_gate.h):
+             // asked only if it is the layer's, so the op never reaches another backend
+             ggml_backend_t backend = backend_cpu;
+diff --git a/tests/test-opencl-qkv-fuse-dst.cpp b/tests/test-opencl-qkv-fuse-dst.cpp
+index 203273a..ae406e6 100644
+--- a/tests/test-opencl-qkv-fuse-dst.cpp
++++ b/tests/test-opencl-qkv-fuse-dst.cpp
+@@ -172,7 +172,7 @@ int main(void) {
+     ggml_tensor * gwq = ggml_new_tensor_2d(gctx, GGML_TYPE_Q5_0, K, RQ);
+     ggml_tensor * gwk = ggml_new_tensor_2d(gctx, GGML_TYPE_Q5_0, K, RK);
+     ggml_tensor * gwv = ggml_new_tensor_2d(gctx, GGML_TYPE_Q5_0, K, RK);
+-    ggml_tensor * op = ggml_qkv_fuse(gctx, gwq, gwk, gwv, gact);
++    ggml_tensor * op = ggml_qkv_fuse(gctx, gwq, gwk, gwv, NULL, NULL, NULL, gact);
+     if (ggml_qkv_fuse_layer_attaches(NULL) != 0) {
+         printf("FAIL: a NULL device claims the capability\n");
+         n_fail++;
+@@ -187,7 +187,7 @@ int main(void) {
+     }
+     // more than one token: the merged row stride keeps the bands apart across the rows
+     ggml_tensor * gact2 = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, K, 8);
+-    ggml_tensor * op2 = ggml_qkv_fuse(gctx, gwq, gwk, gwv, gact2);
++    ggml_tensor * op2 = ggml_qkv_fuse(gctx, gwq, gwk, gwv, NULL, NULL, NULL, gact2);
+     const size_t base[3] = { 0, (size_t) RQ * sizeof(float), (size_t) (RQ + RK) * sizeof(float) };
+     const size_t rows[3] = { (size_t) RQ, (size_t) RK, (size_t) RK };
+     int band_overlaps = 0;
+@@ -237,7 +237,7 @@ int main(void) {
+             outs[1] = ggml_mul_mat(ctx, pwk, pact);
+             outs[2] = ggml_mul_mat(ctx, pwv, pact);
+         } else {
+-            ggml_tensor * m = ggml_qkv_fuse(ctx, pwq, pwk, pwv, pact);
++            ggml_tensor * m = ggml_qkv_fuse(ctx, pwq, pwk, pwv, NULL, NULL, NULL, pact);
+             outs[0] = ggml_view_2d(ctx, m, RQ, 1, m->nb[1], 0);
+             outs[1] = ggml_view_2d(ctx, m, RK, 1, m->nb[1], (size_t) RQ * sizeof(float));
+             outs[2] = ggml_view_2d(ctx, m, RK, 1, m->nb[1], (size_t) (RQ + RK) * sizeof(float));
+@@ -294,7 +294,7 @@ int main(void) {
+                 bsrc[1] = ggml_mul_mat(ctx, fwk, fact);
+                 bsrc[2] = ggml_mul_mat(ctx, fwv, fact);
+             } else {
+-                ggml_tensor * m = ggml_qkv_fuse(ctx, fwq, fwk, fwv, fact);
++                ggml_tensor * m = ggml_qkv_fuse(ctx, fwq, fwk, fwv, NULL, NULL, NULL, fact);
+                 bsrc[0] = ggml_view_2d(ctx, m, rq, ntok, m->nb[1], 0);
+                 bsrc[1] = ggml_view_2d(ctx, m, rk, ntok, m->nb[1], (size_t) rq * sizeof(float));
+                 bsrc[2] = ggml_view_2d(ctx, m, rv, ntok, m->nb[1], (size_t) (rq + rk) * sizeof(float));

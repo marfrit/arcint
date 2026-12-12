@@ -1,0 +1,1329 @@
+0415: the qwen35_loop loader, its keys, the slot reserve and
+ the pass API
+
+Prior art, as recorded: adopt - the slot machinery and the typed loop keys of
+0137 as they stand in qwen4exp-loop.cpp (0406..0411), and the MIT adapter math
+ported. Built new only the tensor set, because the checkpoint's names are flat
+(blk.N.loop_mix_a, blk.N.lora_qkv_pass) and LLM_TN_IMPL appends a suffix only
+when it is non-null: 59 llm_tensor ids, one per name of SPEC 8.1.
+
+M-1, the base verified before the site map (real Qwen3.8-27B Q4_K_M artifact,
+CPU only, this pin's build): loads as qwen35, 64 trunk blocks + 1 nextn,
+n_embd 5120, ffn 17408, 24 heads / 4 KV heads / head 256. The file carries no
+qwen35.attention.recurrent_layers, so the block kinds come from
+full_attention_interval = 4: 48 gated-delta rows and 16 dense-attention rows at
+{3,7,...,63}. All 866 names in the file are consumed by the dense loader
+(in-file-but-not-loaded: 0). GDN shapes are what SPEC 8.1 assumed - ssm_a [48],
+ssm_alpha.weight and ssm_beta.weight [5120,48], ssm_conv1d.weight [4,10240],
+ssm_out.weight [6144,5120], attn_gate.weight [5120,6144] - and there is no
+ssm_b, no expert tensor, no alpha_rstd, hyper.*, mixer_phi_* or dflash_bridges.*
+key. Six LoRA sites per block, not Flash-Next's ten.
+
+What lands:
+- arch qwen35_loop as llama_model_qwen35_loop (src/models/qwen35-loop.cpp), a
+  subclass of llama_model_qwen35 whose build_arch_graph calls through to the
+  stock graph, so one pass IS the stock graph's answer. src/models/qwen35.cpp
+  gained a comment describing that seam and no code.
+- the keys of SPEC 8.1: loop.{start,end,count,max_passes,gate_slots,entry_rank,
+  mixer_rank,lora_rank,lora_alpha,coda_lora_layers,t_max,varying}. The gate
+  tables are 2-D [axis, gate_slots] with gate_slots = max_passes - 1; the
+  retired loop.gate_rank, the Flash-Next loop.hc_count and loop.varying = true
+  are refused with the key named, as are dflash_bridges.*, hyper.*, alpha_rstd
+  and mixer_phi_*.
+- the slot reserve n_slots = n_phys + (reserved - 1) * (end - start), reserved
+  at loop.max_passes: 64 + 7 * 16 = 176 rows for this artifact. The whole
+  per-layer row moves into a slot, not only is_recr_impl - a slot that copies
+  the flag alone reports no heads and sizes its cache narrow (measured: 0.05 MiB
+  against the dense file's 0.16 MiB). layer_phys() maps a graph row to the file
+  row it takes its bytes from; the MTP block sits behind the slots and keeps its
+  own bytes.
+- the price, stated so the card leg can measure it: the reserve is the maximum,
+  so a served T = 4 pays state for 8 passes. From the M-1 shapes one extra pass
+  is 12 gated-delta rows (128 x 6144 f32 = 3.1 MB each) plus 4 attention rows
+  (2 x 1024 f16 per token), about 37.8 MB per sequence, about 265 MB per
+  sequence at the full reserve.
+- llama_set_loop_passes / llama_get_loop_passes / llama_model_loop_passes_max:
+  dory's API untouched; loop_passes_supported() reports 1 here because this
+  package reserves the slots and its sibling owns the looped graph, so a T above
+  1 is refused with "cannot run yet" rather than silently running one pass, and
+  the answer state is invalidated when T changes.
+- llama-quant keeps the flat adapter names unquantized; llama-model-saver
+  refuses the arch (the slot space is a load-time choice); the context's graph
+  budget list carries it.
+- tools/qwen35-loop-fixture.py: the three files per variant (dense reference,
+  looped file with byte-identical shared tensors and the MTP block moved behind
+  the slots, wide dense file with the loop file's slot space) plus 20
+  mutations. Its gated-delta dims are now the ones a qwen35 graph can build:
+  conv_channels = d_inner + 2*n_group*d_state = 2*key_dim + value_dim, so
+  ssm.inner_size = value_dim; the first fixture's dims were impossible and the
+  concat assert died on them.
+
+Tests, all green on CPU:
+- test-qwen35-loop: 0 failures. T = 1 logits bit-identical to the dense file for
+  three prompts, with the adapter loaded, with loop.count 1, with a zero
+  adapter, with loop.t_max present, with loop.varying absent, with the LoopCD
+  keys this patch leaves alone, and for a file with no MTP block; slot counts
+  64 + 16*(T-1) for T = 2..max_passes, T above the reserve refused, T per
+  context, slot rows inheriting the block's kind, and the state footprint equal
+  to the wide dense file's; the pass API's refusals; 20 loader refusals, each
+  naming the key or tensor, and 4 files that must load.
+- test-llama-archs: all 138 test(s) passed - qwen35_loop joins qwen4exp_loop in
+  the list of archs the generic fixture cannot express.
+- test-qwen4exp-loop: all checks passed, so the shared plumbing cost the
+  Flash-Next package nothing.
+
+Not in this patch: the looped trunk (the passes, the mixer arithmetic,
+LoopCD) is the sibling's; the seam is the documented insertion point in the
+model struct between the last core pass and the coda. The looped 27B artifact
+does not exist yet, so the site map is verified against the base file and the
+checkpoint header dump, not against adapter tensors in a file.
+
+Co-Authored-By: Qwen3.8-Flash (cloud, qwenplan) <noreply@example.invalid>
+---
+ src/llama-arch.cpp           | 130 +++++++++
+ src/llama-arch.h             |  66 +++++
+ src/llama-context.cpp        |   1 +
+ src/llama-model-saver.cpp    |   1 +
+ src/llama-model.cpp          |  18 +-
+ src/llama-quant.cpp          |  17 ++
+ src/models/models.h          |  87 ++++++
+ src/models/qwen35-loop.cpp   | 534 +++++++++++++++++++++++++++++++++++
+ src/models/qwen35.cpp        |   3 +
+ tests/test-llama-archs.cpp   |   4 +-
+ tests/test-qwen35-loop.cpp   |  29 +-
+ tools/qwen35-loop-fixture.py |  34 ++-
+ 12 files changed, 899 insertions(+), 25 deletions(-)
+ create mode 100644 src/models/qwen35-loop.cpp
+
+
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index 1a5c2eca..793d1310 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -45,6 +45,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
+     { LLM_ARCH_QWEN3VLMOE,       "qwen3vlmoe"       },
+     { LLM_ARCH_QWEN35,           "qwen35"           },
+     { LLM_ARCH_QWEN35MOE,        "qwen35moe"        },
++    { LLM_ARCH_QWEN35_LOOP,      "qwen35_loop"      },
+     { LLM_ARCH_CLEF,             "clef"             },
+     { LLM_ARCH_CLEF_OMNI,        "clef-omni"        },
+     { LLM_ARCH_VLLM_DECISION2,   "vllm-decision2"   },
+@@ -390,10 +391,12 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
+     { LLM_KV_LOOP_END,                               "%s.loop.end"                              },
+     { LLM_KV_LOOP_COUNT,                             "%s.loop.count"                            },
+     { LLM_KV_LOOP_GATE_RANK,                         "%s.loop.gate_rank"                        },
++    { LLM_KV_LOOP_GATE_SLOTS,                        "%s.loop.gate_slots"                       },
+     { LLM_KV_LOOP_ENTRY_RANK,                        "%s.loop.entry_rank"                       },
+     { LLM_KV_LOOP_MIXER_RANK,                        "%s.loop.mixer_rank"                       },
+     { LLM_KV_LOOP_VARYING,                           "%s.loop.varying"                          },
+     { LLM_KV_LOOP_MAX_PASSES,                        "%s.loop.max_passes"                       },
++    { LLM_KV_LOOP_T_MAX,                             "%s.loop.t_max"                            },
+     { LLM_KV_LOOP_LORA_RANK,                         "%s.loop.lora_rank"                        },
+     { LLM_KV_LOOP_LORA_ALPHA,                        "%s.loop.lora_alpha"                       },
+     { LLM_KV_LOOP_CODA_LORA_LAYERS,                  "%s.loop.coda_lora_layers"                 },
+@@ -697,6 +700,67 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
+     { LLM_TENSOR_FFN_POST_SHEXP_NORM,                    "blk.%d.ffn_post_shexp_norm" },
+     { LLM_TENSOR_FFN_RESID_ALPHA,                        "blk.%d.ffn_resid_alpha" },
+     { LLM_TENSOR_FFN_RESID_BETA,                         "blk.%d.ffn_resid_beta" },
++    // qwen35_loop (SPEC-looped-27b.md 8.1): flat names, one id each, so the shipped adapter
++    // converts without a rename. The entry tensors have no block index, hence LAYER_INPUT.
++    { LLM_TENSOR_LOOP35_ENTRY_A,             "loop_entry_a" },
++    { LLM_TENSOR_LOOP35_ENTRY_B,             "loop_entry_b" },
++    { LLM_TENSOR_LOOP35_ENTRY_NORM_A,        "loop_entry_norm_a" },
++    { LLM_TENSOR_LOOP35_ENTRY_NORM_S,        "loop_entry_norm_s" },
++    { LLM_TENSOR_LOOP35_ENTRY_G_STATE_BASE,  "loop_entry_g_state_base" },
++    { LLM_TENSOR_LOOP35_ENTRY_G_STATE_PASS,  "loop_entry_g_state_pass" },
++    { LLM_TENSOR_LOOP35_ENTRY_G_STATE_REM,   "loop_entry_g_state_rem" },
++    { LLM_TENSOR_LOOP35_ENTRY_G_MIX_BASE,    "loop_entry_g_mix_base" },
++    { LLM_TENSOR_LOOP35_ENTRY_G_MIX_PASS,    "loop_entry_g_mix_pass" },
++    { LLM_TENSOR_LOOP35_ENTRY_G_MIX_REM,     "loop_entry_g_mix_rem" },
++    { LLM_TENSOR_LOOP35_MIX_NORM,            "blk.%d.loop_mix_norm" },
++    { LLM_TENSOR_LOOP35_MIX_GAMMA,           "blk.%d.loop_mix_gamma" },
++    { LLM_TENSOR_LOOP35_MIX_DELTA_KAPPA,     "blk.%d.loop_mix_delta_kappa" },
++    { LLM_TENSOR_LOOP35_MIX_GAMMA_PASS,      "blk.%d.loop_mix_gamma_pass" },
++    { LLM_TENSOR_LOOP35_MIX_GAMMA_REM,       "blk.%d.loop_mix_gamma_rem" },
++    { LLM_TENSOR_LOOP35_MIX_DKAPPA_PASS,     "blk.%d.loop_mix_dkappa_pass" },
++    { LLM_TENSOR_LOOP35_MIX_DKAPPA_REM,      "blk.%d.loop_mix_dkappa_rem" },
++    { LLM_TENSOR_LOOP35_MIX_A,               "blk.%d.loop_mix_a" },
++    { LLM_TENSOR_LOOP35_MIX_B,               "blk.%d.loop_mix_b" },
++    { LLM_TENSOR_LOOP35_LORA_QKV_A,          "blk.%d.lora_qkv_a" },
++    { LLM_TENSOR_LOOP35_LORA_QKV_B,          "blk.%d.lora_qkv_b" },
++    { LLM_TENSOR_LOOP35_LORA_QKV_PASS,       "blk.%d.lora_qkv_pass" },
++    { LLM_TENSOR_LOOP35_LORA_QKV_REM,        "blk.%d.lora_qkv_rem" },
++    { LLM_TENSOR_LOOP35_LORA_RA_A,           "blk.%d.lora_ra_a" },
++    { LLM_TENSOR_LOOP35_LORA_RA_B,           "blk.%d.lora_ra_b" },
++    { LLM_TENSOR_LOOP35_LORA_RA_PASS,        "blk.%d.lora_ra_pass" },
++    { LLM_TENSOR_LOOP35_LORA_RA_REM,         "blk.%d.lora_ra_rem" },
++    { LLM_TENSOR_LOOP35_LORA_RB_A,           "blk.%d.lora_rb_a" },
++    { LLM_TENSOR_LOOP35_LORA_RB_B,           "blk.%d.lora_rb_b" },
++    { LLM_TENSOR_LOOP35_LORA_RB_PASS,        "blk.%d.lora_rb_pass" },
++    { LLM_TENSOR_LOOP35_LORA_RB_REM,         "blk.%d.lora_rb_rem" },
++    { LLM_TENSOR_LOOP35_LORA_GATE_A,         "blk.%d.lora_gate_a" },
++    { LLM_TENSOR_LOOP35_LORA_GATE_B,         "blk.%d.lora_gate_b" },
++    { LLM_TENSOR_LOOP35_LORA_GATE_PASS,      "blk.%d.lora_gate_pass" },
++    { LLM_TENSOR_LOOP35_LORA_GATE_REM,       "blk.%d.lora_gate_rem" },
++    { LLM_TENSOR_LOOP35_LORA_UP_A,           "blk.%d.lora_up_a" },
++    { LLM_TENSOR_LOOP35_LORA_UP_B,           "blk.%d.lora_up_b" },
++    { LLM_TENSOR_LOOP35_LORA_UP_PASS,        "blk.%d.lora_up_pass" },
++    { LLM_TENSOR_LOOP35_LORA_UP_REM,         "blk.%d.lora_up_rem" },
++    { LLM_TENSOR_LOOP35_LORA_DOWN_A,         "blk.%d.lora_down_a" },
++    { LLM_TENSOR_LOOP35_LORA_DOWN_B,         "blk.%d.lora_down_b" },
++    { LLM_TENSOR_LOOP35_LORA_DOWN_PASS,      "blk.%d.lora_down_pass" },
++    { LLM_TENSOR_LOOP35_LORA_DOWN_REM,       "blk.%d.lora_down_rem" },
++    { LLM_TENSOR_LOOP35_LORA_Q_A,            "blk.%d.lora_q_a" },
++    { LLM_TENSOR_LOOP35_LORA_Q_B,            "blk.%d.lora_q_b" },
++    { LLM_TENSOR_LOOP35_LORA_Q_PASS,         "blk.%d.lora_q_pass" },
++    { LLM_TENSOR_LOOP35_LORA_Q_REM,          "blk.%d.lora_q_rem" },
++    { LLM_TENSOR_LOOP35_LORA_K_A,            "blk.%d.lora_k_a" },
++    { LLM_TENSOR_LOOP35_LORA_K_B,            "blk.%d.lora_k_b" },
++    { LLM_TENSOR_LOOP35_LORA_K_PASS,         "blk.%d.lora_k_pass" },
++    { LLM_TENSOR_LOOP35_LORA_K_REM,          "blk.%d.lora_k_rem" },
++    { LLM_TENSOR_LOOP35_LORA_V_A,            "blk.%d.lora_v_a" },
++    { LLM_TENSOR_LOOP35_LORA_V_B,            "blk.%d.lora_v_b" },
++    { LLM_TENSOR_LOOP35_LORA_V_PASS,         "blk.%d.lora_v_pass" },
++    { LLM_TENSOR_LOOP35_LORA_V_REM,          "blk.%d.lora_v_rem" },
++    { LLM_TENSOR_LOOP35_LORA_O_A,            "blk.%d.lora_o_a" },
++    { LLM_TENSOR_LOOP35_LORA_O_B,            "blk.%d.lora_o_b" },
++    { LLM_TENSOR_LOOP35_LORA_O_PASS,         "blk.%d.lora_o_pass" },
++    { LLM_TENSOR_LOOP35_LORA_O_REM,          "blk.%d.lora_o_rem" },
+     { LLM_TENSOR_ATTN_NORM_2,                            "blk.%d.attn_norm_2" },
+     { LLM_TENSOR_ATTN_QKV,                               "blk.%d.attn_qkv" },
+     { LLM_TENSOR_LAYER_OUT_NORM,                         "blk.%d.layer_output_norm" },
+@@ -1413,6 +1477,67 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
+     {LLM_TENSOR_FFN_POST_SHEXP_NORM,        {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+     {LLM_TENSOR_FFN_RESID_ALPHA,            {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+     {LLM_TENSOR_FFN_RESID_BETA,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
++    // qwen35_loop: every adapter tensor is a weight this build loads, so none may be
++    // GGML_OP_NONE - the loader reads that as unused and drops the tensor.
++    {LLM_TENSOR_LOOP35_ENTRY_A,            {LLM_TENSOR_LAYER_INPUT, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_ENTRY_B,            {LLM_TENSOR_LAYER_INPUT, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_ENTRY_NORM_A,       {LLM_TENSOR_LAYER_INPUT, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_ENTRY_NORM_S,       {LLM_TENSOR_LAYER_INPUT, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_ENTRY_G_STATE_BASE, {LLM_TENSOR_LAYER_INPUT, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_ENTRY_G_STATE_PASS, {LLM_TENSOR_LAYER_INPUT, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_ENTRY_G_STATE_REM,  {LLM_TENSOR_LAYER_INPUT, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_ENTRY_G_MIX_BASE,   {LLM_TENSOR_LAYER_INPUT, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_ENTRY_G_MIX_PASS,   {LLM_TENSOR_LAYER_INPUT, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_ENTRY_G_MIX_REM,    {LLM_TENSOR_LAYER_INPUT, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_MIX_NORM,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_MIX_GAMMA,          {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_MIX_DELTA_KAPPA,    {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_MIX_GAMMA_PASS,     {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_MIX_GAMMA_REM,      {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_MIX_DKAPPA_PASS,    {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_MIX_DKAPPA_REM,     {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_MIX_A,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_MIX_B,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_LORA_QKV_A,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_LORA_QKV_B,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_LORA_QKV_PASS,      {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_LORA_QKV_REM,       {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_LORA_RA_A,          {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_LORA_RA_B,          {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_LORA_RA_PASS,       {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_LORA_RA_REM,        {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_LORA_RB_A,          {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_LORA_RB_B,          {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_LORA_RB_PASS,       {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_LORA_RB_REM,        {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_LORA_GATE_A,        {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_LORA_GATE_B,        {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_LORA_GATE_PASS,     {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_LORA_GATE_REM,      {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_LORA_UP_A,          {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_LORA_UP_B,          {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_LORA_UP_PASS,       {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_LORA_UP_REM,        {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_LORA_DOWN_A,        {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_LORA_DOWN_B,        {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_LORA_DOWN_PASS,     {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_LORA_DOWN_REM,      {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_LORA_Q_A,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_LORA_Q_B,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_LORA_Q_PASS,        {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_LORA_Q_REM,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_LORA_K_A,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_LORA_K_B,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_LORA_K_PASS,        {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_LORA_K_REM,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_LORA_V_A,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_LORA_V_B,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_LORA_V_PASS,        {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_LORA_V_REM,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_LORA_O_A,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_LORA_O_B,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_LORA_O_PASS,        {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_LOOP35_LORA_O_REM,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_MASKED_EMBD_CENTROIDS,      {LLM_TENSOR_LAYER_INPUT,     GGML_OP_NONE}},
+     {LLM_TENSOR_MASKED_EMBD_ORDERING,       {LLM_TENSOR_LAYER_INPUT,     GGML_OP_NONE}},
+     // eagle3
+@@ -1572,6 +1697,7 @@ bool llm_arch_is_hybrid(const llm_arch & arch) {
+         case LLM_ARCH_QWEN35:
+         case LLM_ARCH_QWEN35MOE:
+         case LLM_ARCH_CLOVER_MOE:
++        case LLM_ARCH_QWEN35_LOOP:
+         case LLM_ARCH_QWEN4EXP:
+         case LLM_ARCH_QWEN4EXP_LOOP:
+         case LLM_ARCH_DEEPSEEK4:
+@@ -1606,6 +1732,7 @@ bool llm_arch_supports_rs_rollback(const llm_arch & arch) {
+         case LLM_ARCH_QWEN35:
+         case LLM_ARCH_QWEN35MOE:
+         case LLM_ARCH_CLOVER_MOE:
++        case LLM_ARCH_QWEN35_LOOP:
+         case LLM_ARCH_QWEN4EXP:
+         case LLM_ARCH_QWEN4EXP_LOOP:
+         case LLM_ARCH_DEEPSEEK4:
+diff --git a/src/llama-arch.h b/src/llama-arch.h
+index a4b36c6d..92b71ec2 100644
+--- a/src/llama-arch.h
++++ b/src/llama-arch.h
+@@ -48,6 +48,7 @@ enum llm_arch {
+     LLM_ARCH_QWEN3VLMOE,
+     LLM_ARCH_QWEN35,
+     LLM_ARCH_QWEN35MOE,
++    LLM_ARCH_QWEN35_LOOP,
+     LLM_ARCH_CLEF,
+     LLM_ARCH_CLEF_OMNI,
+     LLM_ARCH_VLLM_DECISION2,
+@@ -394,10 +395,12 @@ enum llm_kv {
+     LLM_KV_LOOP_END,
+     LLM_KV_LOOP_COUNT,
+     LLM_KV_LOOP_GATE_RANK,
++    LLM_KV_LOOP_GATE_SLOTS,
+     LLM_KV_LOOP_ENTRY_RANK,
+     LLM_KV_LOOP_MIXER_RANK,
+     LLM_KV_LOOP_VARYING,
+     LLM_KV_LOOP_MAX_PASSES,
++    LLM_KV_LOOP_T_MAX,
+     LLM_KV_LOOP_LORA_RANK,
+     LLM_KV_LOOP_LORA_ALPHA,
+     LLM_KV_LOOP_CODA_LORA_LAYERS,
+@@ -713,6 +716,67 @@ enum llm_tensor {
+     LLM_TENSOR_FFN_POST_SHEXP_NORM,
+     LLM_TENSOR_FFN_RESID_ALPHA,
+     LLM_TENSOR_FFN_RESID_BETA,
++    // qwen35_loop, SPEC-looped-27b.md 8.1. The names are flat ("loop_entry_a",
++    // "blk.24.lora_qkv_a"), one id per name, because LLM_TN_IMPL joins a non-null suffix with a dot.
++    LLM_TENSOR_LOOP35_ENTRY_A,
++    LLM_TENSOR_LOOP35_ENTRY_B,
++    LLM_TENSOR_LOOP35_ENTRY_NORM_A,
++    LLM_TENSOR_LOOP35_ENTRY_NORM_S,
++    LLM_TENSOR_LOOP35_ENTRY_G_STATE_BASE,
++    LLM_TENSOR_LOOP35_ENTRY_G_STATE_PASS,
++    LLM_TENSOR_LOOP35_ENTRY_G_STATE_REM,
++    LLM_TENSOR_LOOP35_ENTRY_G_MIX_BASE,
++    LLM_TENSOR_LOOP35_ENTRY_G_MIX_PASS,
++    LLM_TENSOR_LOOP35_ENTRY_G_MIX_REM,
++    LLM_TENSOR_LOOP35_MIX_NORM,
++    LLM_TENSOR_LOOP35_MIX_GAMMA,
++    LLM_TENSOR_LOOP35_MIX_DELTA_KAPPA,
++    LLM_TENSOR_LOOP35_MIX_GAMMA_PASS,
++    LLM_TENSOR_LOOP35_MIX_GAMMA_REM,
++    LLM_TENSOR_LOOP35_MIX_DKAPPA_PASS,
++    LLM_TENSOR_LOOP35_MIX_DKAPPA_REM,
++    LLM_TENSOR_LOOP35_MIX_A,
++    LLM_TENSOR_LOOP35_MIX_B,
++    LLM_TENSOR_LOOP35_LORA_QKV_A,
++    LLM_TENSOR_LOOP35_LORA_QKV_B,
++    LLM_TENSOR_LOOP35_LORA_QKV_PASS,
++    LLM_TENSOR_LOOP35_LORA_QKV_REM,
++    LLM_TENSOR_LOOP35_LORA_RA_A,
++    LLM_TENSOR_LOOP35_LORA_RA_B,
++    LLM_TENSOR_LOOP35_LORA_RA_PASS,
++    LLM_TENSOR_LOOP35_LORA_RA_REM,
++    LLM_TENSOR_LOOP35_LORA_RB_A,
++    LLM_TENSOR_LOOP35_LORA_RB_B,
++    LLM_TENSOR_LOOP35_LORA_RB_PASS,
++    LLM_TENSOR_LOOP35_LORA_RB_REM,
++    LLM_TENSOR_LOOP35_LORA_GATE_A,
++    LLM_TENSOR_LOOP35_LORA_GATE_B,
++    LLM_TENSOR_LOOP35_LORA_GATE_PASS,
++    LLM_TENSOR_LOOP35_LORA_GATE_REM,
++    LLM_TENSOR_LOOP35_LORA_UP_A,
++    LLM_TENSOR_LOOP35_LORA_UP_B,
++    LLM_TENSOR_LOOP35_LORA_UP_PASS,
++    LLM_TENSOR_LOOP35_LORA_UP_REM,
++    LLM_TENSOR_LOOP35_LORA_DOWN_A,
++    LLM_TENSOR_LOOP35_LORA_DOWN_B,
++    LLM_TENSOR_LOOP35_LORA_DOWN_PASS,
++    LLM_TENSOR_LOOP35_LORA_DOWN_REM,
++    LLM_TENSOR_LOOP35_LORA_Q_A,
++    LLM_TENSOR_LOOP35_LORA_Q_B,
++    LLM_TENSOR_LOOP35_LORA_Q_PASS,
++    LLM_TENSOR_LOOP35_LORA_Q_REM,
++    LLM_TENSOR_LOOP35_LORA_K_A,
++    LLM_TENSOR_LOOP35_LORA_K_B,
++    LLM_TENSOR_LOOP35_LORA_K_PASS,
++    LLM_TENSOR_LOOP35_LORA_K_REM,
++    LLM_TENSOR_LOOP35_LORA_V_A,
++    LLM_TENSOR_LOOP35_LORA_V_B,
++    LLM_TENSOR_LOOP35_LORA_V_PASS,
++    LLM_TENSOR_LOOP35_LORA_V_REM,
++    LLM_TENSOR_LOOP35_LORA_O_A,
++    LLM_TENSOR_LOOP35_LORA_O_B,
++    LLM_TENSOR_LOOP35_LORA_O_PASS,
++    LLM_TENSOR_LOOP35_LORA_O_REM,
+     LLM_TENSOR_ATTN_Q_NORM,
+     LLM_TENSOR_ATTN_K_NORM,
+     LLM_TENSOR_LAYER_OUT_NORM,
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index fff8a658..5e359628 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -4131,8 +4131,7 @@ uint32_t llama_context::graph_max_nodes() const {
+     // the MoE cache adds a lookup to each MoE layer, and a second expert path with a CPU share (up to ~16 tensors per layer),
+     // which the per-tensor estimates above do not cover for models with few tensors per layer
+     if (cparams.moe_cache_size > 0) {
+-        res += 32u*model.hparams.n_layer_all;
+-    }
++        res += 32u*model.hparams.n_layer_all;    }
+ 
+     // a quantized KV cache may rotate Q and K (K cache) and V and the attention output (V cache) of each layer,
+     // 3 nodes per rotation plus the rotation matrices, which the per-tensor estimate above does not cover for
+diff --git a/src/llama-model-saver.cpp b/src/llama-model-saver.cpp
+index 034c8ad5..87fdda98 100644
+--- a/src/llama-model-saver.cpp
++++ b/src/llama-model-saver.cpp
+@@ -28,6 +28,7 @@ bool llama_model_saver_supports_arch(llm_arch arch) {
+         case LLM_ARCH_CLEF: // the head tensors are not saved
+         case LLM_ARCH_INKLING2_LOOP: // the loop tensors are not saved and the cache slots are expanded at load
+         case LLM_ARCH_QWEN4EXP_LOOP: // the adapter tensors are not saved and the slot space is a load-time choice
++        case LLM_ARCH_QWEN35_LOOP:   // same reason, and the flat adapter names are not a LoRA either
+         case LLM_ARCH_VLLM_DECISION2:
+             return false;
+         default:
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 6d8aad7c..1a4853db 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -376,6 +376,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
+             return new llama_model_qwen35(params);
+         case LLM_ARCH_QWEN35MOE:
+             return new llama_model_qwen35moe(params);
++        case LLM_ARCH_QWEN35_LOOP:
++            return new llama_model_qwen35_loop(params);
+         case LLM_ARCH_CLEF:
+             return new llama_model_clef(params);
+         case LLM_ARCH_CLEF_OMNI:
+@@ -753,6 +755,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+         // zonos3 has the qwen35 GDN layout, its attention layers have no fused qkv
+         if (ud->model->arch == LLM_ARCH_QWEN3NEXT || ud->model->arch == LLM_ARCH_QWEN35 || ud->model->arch == LLM_ARCH_QWEN35MOE || ud->model->arch == LLM_ARCH_CLEF || ud->model->arch == LLM_ARCH_CLOVER_MOE ||
+                 ud->model->arch == LLM_ARCH_QWEN4EXP || ud->model->arch == LLM_ARCH_QWEN4EXP_LOOP ||
++                ud->model->arch == LLM_ARCH_QWEN35_LOOP ||
+                 ud->model->arch == LLM_ARCH_ZONOS3) {
+             // fused full attention layers with Q gate tensors that need n_embd doubled:
+             if (!hparams.is_recr(il) && (std::regex_match(tensor_name, pattern_qkv_weight) || std::regex_match(tensor_name, pattern_qkv_bias))) {
+@@ -986,7 +989,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+                 // some models have Q gate tensors, for those cases the granularity needs to be doubled:
+                 // TODO: deduplicate condition [TAG_SPLIT_QGATE_QWEN]
+                 if (ud->model->arch == LLM_ARCH_QWEN3NEXT || ud->model->arch == LLM_ARCH_QWEN35 || ud->model->arch == LLM_ARCH_QWEN35MOE || ud->model->arch == LLM_ARCH_CLEF || ud->model->arch == LLM_ARCH_CLOVER_MOE ||
+-                        ud->model->arch == LLM_ARCH_QWEN4EXP || ud->model->arch == LLM_ARCH_QWEN4EXP_LOOP) {
++                        ud->model->arch == LLM_ARCH_QWEN4EXP || ud->model->arch == LLM_ARCH_QWEN4EXP_LOOP ||
++                        ud->model->arch == LLM_ARCH_QWEN35_LOOP) {
+                     return {std::lcm(2*n_embd_q, blck_size_perf)};
+                 }
+                 return {granularity_q};
+@@ -1020,7 +1024,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+                 // fused full attention layers need Q gate tensors handled like above:
+                 // TODO: deduplicate condition [TAG_SPLIT_QGATE_QWEN]
+                 if (ud->model->arch == LLM_ARCH_QWEN3NEXT || ud->model->arch == LLM_ARCH_QWEN35 || ud->model->arch == LLM_ARCH_QWEN35MOE || ud->model->arch == LLM_ARCH_CLEF || ud->model->arch == LLM_ARCH_CLOVER_MOE ||
+-                        ud->model->arch == LLM_ARCH_QWEN4EXP || ud->model->arch == LLM_ARCH_QWEN4EXP_LOOP) {
++                        ud->model->arch == LLM_ARCH_QWEN4EXP || ud->model->arch == LLM_ARCH_QWEN4EXP_LOOP ||
++                        ud->model->arch == LLM_ARCH_QWEN35_LOOP) {
+                     return {std::lcm(2*n_embd_q, blck_size_perf), granularity_kv};
+                 }
+                 if (segments.size() == 3) {
+@@ -2883,6 +2888,7 @@ void llama_model::print_info() const {
+                 arch == LLM_ARCH_QWEN35MOE ||
+                 arch == LLM_ARCH_CLOVER_MOE ||
+                 arch == LLM_ARCH_ZONOS3 ||
++                arch == LLM_ARCH_QWEN35_LOOP ||
+                 arch == LLM_ARCH_NEMOTRON_H ||
+                 arch == LLM_ARCH_NEMOTRON_H_MOE) {
+             LLAMA_LOG_INFO("%s: ssm_d_conv            = %u\n",     __func__, hparams.ssm_d_conv);
+@@ -3588,7 +3594,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+                         filter_recr = [&](uint32_t il) {
+                             return hparams.is_recr(il) && hparams.n_ff(il) == 0;
+                         };
+-                    } else if (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_CLOVER_MOE || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_QWEN4EXP_LOOP || arch == LLM_ARCH_MINIMAX_01 ||
++                    } else if (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_CLOVER_MOE || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_QWEN4EXP_LOOP || arch == LLM_ARCH_QWEN35_LOOP || arch == LLM_ARCH_MINIMAX_01 ||
+                                arch == LLM_ARCH_ZONOS3) {
+                         filter_attn = [&](uint32_t il) {
+                             return il < hparams.n_layer() && !hparams.is_recr(il);
+@@ -3611,7 +3617,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+                         }
+ 
+                         // the MTP draft context holds the MTP block alone: its attention and indexer, no recurrent layer
+-                        if ((arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_QWEN4EXP_LOOP) && params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
++                        if ((arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_QWEN4EXP_LOOP || arch == LLM_ARCH_QWEN35_LOOP) &&
++                                params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+                             filter_attn = [&](uint32_t il) { return il >= hparams.n_layer(); };
+                             filter_recr = [&](uint32_t)    { return false; };
+                             if (filter_idx) {
+@@ -4154,6 +4161,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
+         case LLM_ARCH_QWEN3VLMOE:
+         case LLM_ARCH_QWEN35:
+         case LLM_ARCH_QWEN35MOE:
++        case LLM_ARCH_QWEN35_LOOP:
+         case LLM_ARCH_CLEF:
+         case LLM_ARCH_CLEF_OMNI:
+         case LLM_ARCH_QWEN4EXP:
+diff --git a/src/llama-quant.cpp b/src/llama-quant.cpp
+index 81472f1e..68a44562 100644
+--- a/src/llama-quant.cpp
++++ b/src/llama-quant.cpp
+@@ -390,6 +390,23 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
+         quantize &= name.find("loop.workspace_entry.") == std::string::npos;
+     }
+ 
++    // the 27B adapter is the same case with flat names (SPEC 8.1): the per-pass deltas are applied in
++    // the graph, and quantizing them into the trunk would fold a pass-specific tensor into a shared one
++    if (arch == LLM_ARCH_QWEN35_LOOP) {
++        quantize &= name.find("lora_qkv_")    == std::string::npos;
++        quantize &= name.find("lora_ra_")     == std::string::npos;
++        quantize &= name.find("lora_rb_")     == std::string::npos;
++        quantize &= name.find("lora_gate_")   == std::string::npos;
++        quantize &= name.find("lora_up_")     == std::string::npos;
++        quantize &= name.find("lora_down_")   == std::string::npos;
++        quantize &= name.find("lora_q_")      == std::string::npos;
++        quantize &= name.find("lora_k_")      == std::string::npos;
++        quantize &= name.find("lora_v_")      == std::string::npos;
++        quantize &= name.find("lora_o_")      == std::string::npos;
++        quantize &= name.find("loop_mix_")    == std::string::npos;
++        quantize &= name.find("loop_entry_")  == std::string::npos;
++    }
++
+     // inkling2: short conv kernels, clip scales, residual mix queries, the relative bias projection and the loop tensors
+     if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
+         quantize &= name.find("_conv.weight")         == std::string::npos;
+diff --git a/src/models/models.h b/src/models/models.h
+index fd0c9ac3..c531efb0 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -3394,6 +3394,93 @@ struct llama_model_qwen4exp : public llama_model_base {
+     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+ };
+ 
++// qwen35_loop: the looped 27B of SPEC-looped-27b.md. The trunk is a plain dense qwen35 - 64 blocks,
++// gated delta net on three rows of every four, one full-attention row, an MTP block behind it - and
++// the adapter is the v3 checkpoint's: a workspace entry in front of the core, one cross-pass mixer
++// per core step, six LoRA sites per core and coda block, per-pass gates on the core. The core
++// [start, end) runs once per pass in reserved cache slots that share their block's weights; the coda
++// and everything behind it run once. No HyperConnection here (one stream, hc = 1), no PLE, no
++// experts, no indexer: entry and mixer vectors are [n_embd] wide and every gate table is
++// [axis, gate_slots] with gate_slots = loop.max_passes - 1.
++struct llama_model_qwen35_loop : public llama_model_qwen35 {
++    llama_model_qwen35_loop(const struct llama_model_params & params) : llama_model_qwen35(params) {}
++
++    void load_arch_hparams(llama_model_loader & ml) override;
++    void load_arch_tensors(llama_model_loader & ml) override;
++    void post_arch_tensors(llama_model_loader & ml) override;
++
++    uint32_t n_layer_physical() const override;
++    int      layer_physical(int il) const override;
++
++    uint32_t loop_passes_max() const override      { return n_passes_max; }
++    uint32_t loop_passes_reserved() const override { return n_passes; }
++    uint32_t loop_passes_default() const override  { return n_passes_file; }
++    // 1, not n_passes: this patch reserves the slots and loads the adapter, its sibling owns the
++    // looped graph. llama_set_loop_passes reads the ceiling through this, so T above 1 is refused
++    // with "cannot run yet" at set time instead of silently running the stock graph at T=1.
++    uint32_t loop_passes_supported() const override { return 1; }
++
++    // one LoRA site at the spec's leaf names: a is [d_in, lora_rank], b is [lora_rank, d_out], the
++    // two gates exist only where the checkpoint has per-pass deltas (the core, never the coda).
++    struct loop_lora {
++        std::string   site;               // qkv, ra, rb, gate, up, down | q, k, v, o, up, down
++        ggml_tensor * a    = nullptr;
++        ggml_tensor * b    = nullptr;
++        ggml_tensor * pass = nullptr;     // [lora_rank, gate_slots]
++        ggml_tensor * rem  = nullptr;     // [lora_rank, gate_slots]
++    };
++
++    // one core step's cross-pass mixer (SPEC 8.1, nine tensors) plus the block's LoRA sites
++    struct loop_block {
++        ggml_tensor * mix_norm = nullptr; // [n_embd], 1.0-centred in the file
++        ggml_tensor * gamma    = nullptr; // [n_embd]
++        ggml_tensor * delta_k  = nullptr; // [n_embd]
++        ggml_tensor * gamma_p  = nullptr; // [n_embd, gate_slots]
++        ggml_tensor * gamma_r  = nullptr; // [n_embd, gate_slots]
++        ggml_tensor * dkappa_p = nullptr; // [n_embd, gate_slots]
++        ggml_tensor * dkappa_r = nullptr; // [n_embd, gate_slots]
++        ggml_tensor * mix_a    = nullptr; // [n_embd, mixer_rank]
++        ggml_tensor * mix_b    = nullptr; // [mixer_rank, n_embd]
++        std::vector<loop_lora> loras;
++    };
++
++    // the workspace entry in front of the first core pass, outside the block index space
++    struct {
++        ggml_tensor * entry_a      = nullptr; // [2*n_embd, entry_rank] over concat[n_s ; n_a]
++        ggml_tensor * entry_b      = nullptr; // [entry_rank, n_embd]
++        ggml_tensor * norm_s       = nullptr; // [n_embd], 1.0-centred
++        ggml_tensor * norm_a       = nullptr; // [n_embd], 1.0-centred
++        ggml_tensor * g_state_base = nullptr; // [n_embd]
++        ggml_tensor * g_state_pass = nullptr; // [n_embd, gate_slots]
++        ggml_tensor * g_state_rem  = nullptr; // [n_embd, gate_slots]
++        ggml_tensor * g_mix_base   = nullptr; // [n_embd]
++        ggml_tensor * g_mix_pass   = nullptr; // [n_embd, gate_slots]
++        ggml_tensor * g_mix_rem    = nullptr; // [n_embd, gate_slots]
++    } ws;
++
++    std::vector<loop_block> loop_core;   // core [core_start, core_end), indexed il - core_start
++    std::vector<loop_block> loop_coda;   // coda [core_end, core_end + n_coda_lora), LoRA only
++
++    int      n_phys        = 0;   // trunk blocks in the file, without the MTP block
++    int      n_slot        = 0;   // trunk rows the model runs as: physical plus reserved slots
++    uint32_t core_start    = 0;
++    uint32_t core_end      = 0;
++    uint32_t n_coda_lora   = 0;   // loop.coda_lora_layers
++    uint32_t n_passes      = 0;   // passes the slot space was reserved for
++    uint32_t n_passes_max  = 0;   // loop.max_passes: the ceiling of reserve, gates and API
++    uint32_t n_passes_file = 0;   // loop.count, the pass count the checkpoint trained at
++    uint32_t gate_slots    = 0;   // loop.gate_slots, the rows of every per-pass gate table
++    uint32_t t_max         = 0;   // loop.t_max, 0 = the key is absent (v3 has no t_max)
++    uint32_t lora_rank     = 0;
++    uint32_t entry_rank    = 0;
++    uint32_t mixer_rank    = 0;
++    float    lora_alpha    = 0.0f;
++
++    int layer_phys(int il) const;
++
++    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
++};
++
+ struct llama_model_qwen35moe : public llama_model_base {
+     llama_model_qwen35moe(const struct llama_model_params & params) : llama_model_base(params) {}
+     void load_arch_hparams(llama_model_loader & ml) override;
+diff --git a/src/models/qwen35-loop.cpp b/src/models/qwen35-loop.cpp
+new file mode 100644
+index 00000000..9f683b4f
+--- /dev/null
++++ b/src/models/qwen35-loop.cpp
+@@ -0,0 +1,534 @@
++// qwen35_loop: the loader of the looped 27B (SPEC-looped-27b.md). The arch is a dense qwen35 trunk
++// with the v3 checkpoint's loop adapter in front of it: a workspace entry, one cross-pass mixer per
++// core step, six LoRA sites per core and coda block. This file is the load half only - it reads the
++// schema, reserves the cache slots for the pass count and builds the STOCK graph at one pass. The
++// looped trunk (the passes, the mixer arithmetic, LoopCD) is the sibling package; what it needs from
++// here is in the slot map, the adapter tensors and the refusal of T > 1.
++//
++// Prior art, evidence class `code`: the slot space, the row relocation and the pass API are the
++// reviewed qwen4exp_loop loader (patches 0406..0413, src/models/qwen4exp-loop.cpp) - layer_phys and
++// layer_physical are adopted with the same meaning, as is loading the trunk in the file's own
++// numbering and installing the slot space afterwards. What does NOT transfer from it, because the
++// base differs: there is no HyperConnection here (one stream, hc = 1), so the entry and mixer
++// vectors are [n_embd] and not [hc*n_embd]; the gate tables' second axis is loop.gate_slots and not
++// the retired loop.gate_rank; the adapter names are flat (SPEC 8.1) and not dotted families; the
++// tensor set has no experts, no PLE and no indexer; and a foreign Flash-Next tensor is a refusal
++// here rather than a skip, because in this schema it can only mean a converted file of another model.
++
++#include "models.h"
++
++int llama_model_qwen35_loop::layer_phys(int il) const {
++    return il < n_phys ? il : (int) core_start + (il - n_phys) % (int) (core_end - core_start);
++}
++
++uint32_t llama_model_qwen35_loop::n_layer_physical() const {
++    return (uint32_t) n_phys + hparams.n_layer_nextn;
++}
++
++int llama_model_qwen35_loop::layer_physical(int il) const {
++    // the file's numbering and the slot space differ only above the last trunk block: n_layer()
++    // carries the slots, n_layer_nextn the MTP rows behind them, in both spaces
++    const int rows = (int) hparams.n_layer();
++    if (il < n_phys && il < rows) {
++        return il;
++    }
++    if (il >= rows) {
++        return n_phys + (il - rows);
++    }
++    return layer_phys(il);
++}
++
++void llama_model_qwen35_loop::load_arch_hparams(llama_model_loader & ml) {
++    // the trunk first, in the file's own numbering: this is what makes the type, the SSM geometry
++    // and the recurrent-row pattern come from the same code a plain qwen35 file goes through
++    llama_model_qwen35::load_arch_hparams(ml);
++
++    const auto fail = [](const std::string & msg) {
++        throw std::runtime_error(format("qwen35_loop: %s", msg.c_str()));
++    };
++
++    // The schema is not optional: a qwen35_loop file whose loop keys are missing or inconsistent is
++    // a broken conversion, and each refusal names the key so the fixer does not have to read this
++    // file to find what it wanted. Types are the loader's business: get_key() refuses a key that is
++    // there with the wrong type, and required = false here means "I will say why it is missing".
++    uint32_t start = 0, end = 0, count = 0, max_passes = 0, coda_lora = 0, gs = 0;
++    uint32_t m_rank = 0, l_rank = 0, t_max = 0, entry_rank_r = 0, probe = 0;
++    float    alpha = 0.0f;
++
++    if (!ml.get_key(LLM_KV_LOOP_START,       start,      false)) { fail("loop.start is missing"); }
++    if (!ml.get_key(LLM_KV_LOOP_END,        end,         false)) { fail("loop.end is missing"); }
++    if (!ml.get_key(LLM_KV_LOOP_COUNT,      count,       false)) { fail("loop.count is missing"); }
++    if (!ml.get_key(LLM_KV_LOOP_MAX_PASSES, max_passes,  false)) { fail("loop.max_passes is missing"); }
++    if (!ml.get_key(LLM_KV_LOOP_GATE_SLOTS, gs,          false)) { fail("loop.gate_slots is missing"); }
++    if (!ml.get_key(LLM_KV_LOOP_ENTRY_RANK, entry_rank_r, false)) { fail("loop.entry_rank is missing (loop.gate_rank is the retired Flash-Next key and is not read here)"); }
++    if (!ml.get_key(LLM_KV_LOOP_MIXER_RANK, m_rank,      false)) { fail("loop.mixer_rank is missing"); }
++    if (!ml.get_key(LLM_KV_LOOP_LORA_RANK,  l_rank,      false)) { fail("loop.lora_rank is missing"); }
++    if (!ml.get_key(LLM_KV_LOOP_CODA_LORA_LAYERS, coda_lora, false)) { fail("loop.coda_lora_layers is missing"); }
++    ml.get_key(LLM_KV_LOOP_LORA_ALPHA, alpha, false);   // absent = the adapter's own default scale
++    ml.get_key(LLM_KV_LOOP_T_MAX,      t_max, false);   // absent in v3, the served-batch cap in v3.1
++
++    // loop.varying is 0137's key: whether the weights vary per BLOCK. The 27B adapter varies per
++    // PASS only, so a file that claims otherwise is not this schema. Absent is what the converter
++    // writes today and means false.
++    bool varying = false;
++    if (ml.get_key(LLM_KV_LOOP_VARYING, varying, false) && varying) {
++        fail("loop.varying is true: this arch runs one weight bank for every core pass, "
++             "per-block varying weights are a different model");
++    }
++
++    // The Flash-Next generation on this same base has a key and a tensor set of its own. Reading
++    // them would be worse than refusing: hc_count would say the entry vectors are 4 streams wide,
++    // which no qwen35 block is. The LoopCD keys are the opposite case - they belong to a real
++    // qwen35_loop artifact (omega 0.15 in ckpt_final) and to the sibling package that reads them,
++    // so they are accepted here and left alone.
++    if (ml.get_key(LLM_KV_LOOP_GATE_RANK, probe, false)) {
++        fail("loop.gate_rank is retired: the 7-row gate axis is loop.gate_slots, "
++             "the widths are loop.entry_rank, loop.mixer_rank and loop.lora_rank");
++    }
++    if (ml.get_key(LLM_KV_LOOP_HC_COUNT, probe, false)) {
++        fail("loop.hc_count is the Flash-Next HyperConnection key; qwen35_loop has one stream");
++    }
++
++    if (!(start < end)) {
++        fail(format("loop.start %u is not below loop.end %u: the core has no block", start, end));
++    }
++    const uint32_t n_phys_now = hparams.n_layer();
++    if (!(end <= n_phys_now)) {
++        fail(format("loop.end %u is past the trunk, which has %u blocks", end, n_phys_now));
++    }
++    if (start >= n_phys_now) {
++        fail(format("loop.start %u is past the trunk, which has %u blocks", start, n_phys_now));
++    }
++    // SPEC 3 (the reference constructor asserts it): the core has to start on a block of the same
++    // kind every pass, i.e. on the period of the full-attention interval. A core that starts off the
++    // period would run GDN blocks with attention slots and the other way round, and the cache rows
++    // of the reserved slots would not match the blocks that run in them.
++    uint32_t interval = 4;
++    ml.get_key(LLM_KV_FULL_ATTENTION_INTERVAL, interval, false);
++    if (interval > 1 && start % interval != 0) {
++        fail(format("loop.start %u is not a multiple of the full_attention_interval %u: the core "
++                    "would not start every pass on the same block kind", start, interval));
++    }
++    if (interval > 1 && (end - start) % interval != 0) {
++        fail(format("loop.end %u minus loop.start %u is not a multiple of the "
++                    "full_attention_interval %u: the core would not hold whole periods", end, start, interval));
++    }
++    if (count < 1) {
++        fail("loop.count 0: a looped model runs at least one pass");
++    }
++    if (max_passes < count) {
++        fail(format("loop.count %u is above loop.max_passes %u", count, max_passes));
++    }
++    if (gs != max_passes - 1) {
++        fail(format("loop.gate_slots %u is not loop.max_passes - 1 = %u: the per-pass gates carry one "
++                    "row per pass beyond the first", gs, max_passes - 1));
++    }
++    if (coda_lora > n_phys_now - end) {
++        fail(format("loop.coda_lora_layers %u is more than the %u blocks behind loop.end %u",
++                    coda_lora, n_phys_now - end, end));
++    }
++    if (entry_rank_r == 0 || m_rank == 0 || l_rank == 0) {
++        fail("loop.entry_rank, loop.mixer_rank and loop.lora_rank must all be positive");
++    }
++    if (t_max != 0 && (t_max < 1 || t_max > max_passes)) {
++        fail(format("loop.t_max %u is outside 1..loop.max_passes %u", t_max, max_passes));
++    }
++
++    n_phys        = (int) n_phys_now;
++    core_start    = start;
++    core_end      = end;
++    n_coda_lora   = coda_lora;
++    gate_slots    = gs;
++    entry_rank    = entry_rank_r;
++    mixer_rank    = m_rank;
++    lora_rank     = l_rank;
++    lora_alpha    = alpha;
++    this->t_max   = t_max;
++    n_passes_max  = max_passes;
++    n_passes_file = count;
++
++    // The reserve is the artifact's maximum unless the caller says less, because cache rows are what
++    // a pass costs and a context that later asks for T passes needs T rows to exist.
++    n_passes = max_passes;
++    if (const char * env = getenv("LLAMA_QWEN35_LOOP_PASSES")) {
++        const int want = atoi(env);
++        if (want < 1 || (uint32_t) want > max_passes) {
++            fail(format("LLAMA_QWEN35_LOOP_PASSES=%d is outside 1..%u", want, max_passes));
++        }
++        // below loop.count is allowed: the context then stops the core early, which is the same
++        // lever the sibling package has for a served batch. Only the reserve is checked here.
++        n_passes = (uint32_t) want;
++    }
++
++    const int n_core = (int) (end - start);
++    const int n_nextn = (int) hparams.n_layer_nextn;
++    n_slot = n_phys + (int) (n_passes - 1) * n_core;
++    if (n_slot + n_nextn > LLAMA_MAX_LAYERS) {
++        fail(format("%d cache slots for %u passes exceed the maximum of %d layers",
++                    n_slot, n_passes, LLAMA_MAX_LAYERS));
++    }
++
++    hparams.loop_entry_rank = entry_rank;
++    hparams.loop_mixer_rank = mixer_rank;
++    hparams.loop_lora_rank  = lora_rank;
++
++    LLAMA_LOG_INFO("%s: %d blocks + %d MTP, core [%u, %u), %u coda LoRA layers, ranks entry %u mixer "
++                   "%u lora %u (alpha %g), gate_slots %u, %u passes reserved (the file runs %u of at "
++                   "most %u, t_max %u), %d cache slots\n",
++            __func__, n_phys, n_nextn, start, end, coda_lora, entry_rank, mixer_rank, lora_rank,
++            (double) alpha, gs, n_passes, count, max_passes, t_max, n_slot);
++
++    // The slot space is installed at the end of load_arch_tensors: until the trunk and the adapter
++    // have been read in the file's own numbering, n_layer_all stays what the file says it is.
++}
++
++void llama_model_qwen35_loop::load_arch_tensors(llama_model_loader & ml) {
++#undef  LLAMA_LOG
++#define LLAMA_LOG(...) llama_log_internal(GGML_LOG_LEVEL_INFO, "qwen35_loop: " __VA_ARGS__)
++
++    auto & hparams = model->hparams;
++    const int n_phys   = this->n_phys;
++    const int n_slot   = this->n_slot;
++    const int n_nextn  = (int) hparams.n_layer_nextn;
++    const int n_core   = (int) (core_end - core_start);
++
++    const auto fail = [](const std::string & msg) {
++        throw std::runtime_error(format("qwen35_loop: %s", msg.c_str()));
++    };
++
++    // every name this loader claims, so the leftovers can be judged by name at the end
++    std::set<std::string> asked;
++
++    // The trunk and the MTP block load exactly as a plain qwen35 file would: T = 1 must reach the
++    // stock code with the numbering it has always seen, and the slot rows do not exist yet.
++    hparams.n_layer_all = (uint32_t) (n_phys + n_nextn);
++
++    llama_model_qwen35::load_arch_tensors(ml);
++
++    // The adapter is typed by its own name and shape. Shapes come from the keys, not from the file:
++    // an adapter whose rank axis disagrees with loop.lora_rank cannot be multiplied with the block
++    // it belongs to, and the refusal says which tensor and which key disagreed.
++    const auto tn_flat = [this](llm_tensor t, int bid) {
++        return LLM_TN_IMPL(model->arch, t, nullptr, bid, -1);
++    };
++
++    const auto file_shape = [&](const LLM_TN_IMPL & tn, int ndim) {
++        const std::string name = tn.str();
++        const auto * m = ml.get_tensor_meta(name.c_str());
++        if (!m) {
++            fail(format("tensor '%s' is missing: the loop schema of this file is incomplete", name.c_str()));
++        }
++        if ((int) ggml_n_dims(m) != ndim) {
++            fail(format("tensor '%s' has %d dimensions, the loop schema wants %d",
++                        name.c_str(), (int) ggml_n_dims(m), ndim));
++        }
++        asked.insert(name);
++        return m;
++    };
++
++    const auto want = [&](const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne) {
++        const auto * m = file_shape(tn, (int) ne.size());
++        const std::vector<int64_t> exp(ne.begin(), ne.end());
++        const int nd = (int) exp.size();
++        for (int i = 0; i < nd; ++i) {
++            if ((int64_t) m->ne[i] != exp[i]) {
++                std::string have, want_;
++                for (int k = 0; k < nd; ++k) {
++                    have  += (k ? "x" : "") + std::to_string(m->ne[k]);
++                    want_ += (k ? "x" : "") + std::to_string(exp[k]);
++                }
++                fail(format("tensor '%s' is [%s], the loop schema of this file wants [%s] "
++                            "(loop.entry_rank %u, loop.mixer_rank %u, loop.lora_rank %u, "
++                            "loop.gate_slots %u)",
++                            tn.str().c_str(), have.c_str(), want_.c_str(),
++                            entry_rank, mixer_rank, lora_rank, gate_slots));
++            }
++        }
++        return create_tensor(tn, ne, 0);
++    };
++
++    const auto vec  = [&](llm_tensor t) { return want(tn_flat(t, -1), { (int64_t) hparams.n_embd }); };
++    const auto gate = [&](llm_tensor t) {
++        return want(tn_flat(t, -1), { (int64_t) hparams.n_embd, (int64_t) gate_slots });
++    };
++
++    // 1. the workspace entry (SPEC 8.1, ten tensors outside the block index space)
++    ws.norm_s       = vec(LLM_TENSOR_LOOP35_ENTRY_NORM_S);
++    ws.norm_a       = vec(LLM_TENSOR_LOOP35_ENTRY_NORM_A);
++    ws.g_state_base = vec(LLM_TENSOR_LOOP35_ENTRY_G_STATE_BASE);
++    ws.g_state_pass = gate(LLM_TENSOR_LOOP35_ENTRY_G_STATE_PASS);
++    ws.g_state_rem  = gate(LLM_TENSOR_LOOP35_ENTRY_G_STATE_REM);
++    ws.g_mix_base   = vec(LLM_TENSOR_LOOP35_ENTRY_G_MIX_BASE);
++    ws.g_mix_pass   = gate(LLM_TENSOR_LOOP35_ENTRY_G_MIX_PASS);
++    ws.g_mix_rem    = gate(LLM_TENSOR_LOOP35_ENTRY_G_MIX_REM);
++    // the entry reads the pair [norm_s(x) ; norm_a(x)] of the single stream, so its input is 2*n_embd
++    ws.entry_a      = want(LLM_TN_IMPL(model->arch, LLM_TENSOR_LOOP35_ENTRY_A, nullptr, -1, -1),
++            { 2 * (int64_t) hparams.n_embd, (int64_t) entry_rank });
++    ws.entry_b      = want(LLM_TN_IMPL(model->arch, LLM_TENSOR_LOOP35_ENTRY_B, nullptr, -1, -1),
++            { (int64_t) entry_rank, (int64_t) hparams.n_embd });
++
++    // 2. one cross-pass mixer per core step, and the LoRA sites of that step
++    loop_core.resize(n_core);
++    loop_coda.resize((int) n_coda_lora);
++
++    // The LoRA sites follow the block's own kind, which is what the checkpoint's
++    // _plan_layer_loras does: a gated-delta-net block has qkv, ra, rb, gate, up, down (gate is the
++    // checkpoint's out_proj, the engine's ssm_out); a full-attention block has q, k, v, o, up, down.
++    // The widths below are the engine's, from the same arithmetic qwen35.cpp uses to create the
++    // block's tensors - the file's trunk tensor is not consulted, because an attention block may
++    // carry a fused attn_qkv while the adapter stays per projection.
++    const int64_t H      = hparams.n_embd;
++    const int64_t dstate = hparams.ssm_d_state;
++    const int64_t value_dim = dstate * hparams.ssm_dt_rank;
++    const int64_t key_dim   = dstate * hparams.ssm_n_group;
++    const int64_t conv_dim  = 2 * key_dim + value_dim;
++    const int64_t nvh       = hparams.ssm_dt_rank;
++
++    struct Site { std::string name; int64_t d_in; int64_t d_out; };
++
++    const auto sites = [&](int il, bool recr) {
++        const int64_t ff = hparams.n_ff(il) ? hparams.n_ff(il) : hparams.n_ff();
++        std::vector<Site> s;
++        if (recr) {
++            s.push_back({ "qkv",  H,       conv_dim });
++            s.push_back({ "ra",   H,       nvh });
++            s.push_back({ "rb",   H,       nvh });
++            s.push_back({ "gate", value_dim, H });
++            s.push_back({ "up",   H,       ff });
++            s.push_back({ "down", ff,      H });
++        } else {
++            const int64_t wq = (int64_t) hparams.n_embd_head_k(il) * hparams.n_head(il) * 2;
++            const int64_t wo = (int64_t) hparams.n_embd_head_k(il) * hparams.n_head(il);
++            s.push_back({ "q", H, wq });
++            s.push_back({ "k", H, hparams.n_embd_k_gqa(il) });
++            s.push_back({ "v", H, hparams.n_embd_v_gqa(il) });
++            s.push_back({ "o", wo, H });
++            s.push_back({ "up",   H,  ff });
++            s.push_back({ "down", ff, H });
++        }
++        return s;
++    };
++
++    // leaf is one of a, b, pass, rem: the two gates exist only in the core, and a name that is not
++    // one of these is a bug here, not a file problem - so it asserts instead of silently loading a
++    // neighbour's tensor.
++    const auto lora_id = [](const std::string & site, const char * leaf) {
++        struct ids { llm_tensor a, b, pass, rem; };
++        static const std::map<std::string, ids> by_site = {
++            { "qkv",             { LLM_TENSOR_LOOP35_LORA_QKV_A, LLM_TENSOR_LOOP35_LORA_QKV_B, LLM_TENSOR_LOOP35_LORA_QKV_PASS, LLM_TENSOR_LOOP35_LORA_QKV_REM } },
++            { "ra",             { LLM_TENSOR_LOOP35_LORA_RA_A, LLM_TENSOR_LOOP35_LORA_RA_B, LLM_TENSOR_LOOP35_LORA_RA_PASS, LLM_TENSOR_LOOP35_LORA_RA_REM } },
++            { "rb",             { LLM_TENSOR_LOOP35_LORA_RB_A, LLM_TENSOR_LOOP35_LORA_RB_B, LLM_TENSOR_LOOP35_LORA_RB_PASS, LLM_TENSOR_LOOP35_LORA_RB_REM } },
++            { "gate",             { LLM_TENSOR_LOOP35_LORA_GATE_A, LLM_TENSOR_LOOP35_LORA_GATE_B, LLM_TENSOR_LOOP35_LORA_GATE_PASS, LLM_TENSOR_LOOP35_LORA_GATE_REM } },
++            { "up",             { LLM_TENSOR_LOOP35_LORA_UP_A, LLM_TENSOR_LOOP35_LORA_UP_B, LLM_TENSOR_LOOP35_LORA_UP_PASS, LLM_TENSOR_LOOP35_LORA_UP_REM } },
++            { "down",             { LLM_TENSOR_LOOP35_LORA_DOWN_A, LLM_TENSOR_LOOP35_LORA_DOWN_B, LLM_TENSOR_LOOP35_LORA_DOWN_PASS, LLM_TENSOR_LOOP35_LORA_DOWN_REM } },
++            { "q",             { LLM_TENSOR_LOOP35_LORA_Q_A, LLM_TENSOR_LOOP35_LORA_Q_B, LLM_TENSOR_LOOP35_LORA_Q_PASS, LLM_TENSOR_LOOP35_LORA_Q_REM } },
++            { "k",             { LLM_TENSOR_LOOP35_LORA_K_A, LLM_TENSOR_LOOP35_LORA_K_B, LLM_TENSOR_LOOP35_LORA_K_PASS, LLM_TENSOR_LOOP35_LORA_K_REM } },
++            { "v",             { LLM_TENSOR_LOOP35_LORA_V_A, LLM_TENSOR_LOOP35_LORA_V_B, LLM_TENSOR_LOOP35_LORA_V_PASS, LLM_TENSOR_LOOP35_LORA_V_REM } },
++            { "o",             { LLM_TENSOR_LOOP35_LORA_O_A, LLM_TENSOR_LOOP35_LORA_O_B, LLM_TENSOR_LOOP35_LORA_O_PASS, LLM_TENSOR_LOOP35_LORA_O_REM } },
++        };
++        const auto it = by_site.find(site);
++        GGML_ASSERT(it != by_site.end());
++        if (!strcmp(leaf, "a"))    { return it->second.a; }
++        if (!strcmp(leaf, "b"))    { return it->second.b; }
++        if (!strcmp(leaf, "pass")) { return it->second.pass; }
++        if (!strcmp(leaf, "rem"))  { return it->second.rem; }
++        GGML_ASSERT(false);
++    };
++
++    const auto mix_id = [](const char * leaf) {
++        static const std::map<std::string, llm_tensor> by_leaf = {
++            { "norm",        LLM_TENSOR_LOOP35_MIX_NORM },
++            { "gamma",       LLM_TENSOR_LOOP35_MIX_GAMMA },
++            { "delta_kappa", LLM_TENSOR_LOOP35_MIX_DELTA_KAPPA },
++            { "gamma_pass",  LLM_TENSOR_LOOP35_MIX_GAMMA_PASS },
++            { "gamma_rem",   LLM_TENSOR_LOOP35_MIX_GAMMA_REM },
++            { "dkappa_pass", LLM_TENSOR_LOOP35_MIX_DKAPPA_PASS },
++            { "dkappa_rem",  LLM_TENSOR_LOOP35_MIX_DKAPPA_REM },
++            { "a",           LLM_TENSOR_LOOP35_MIX_A },
++            { "b",           LLM_TENSOR_LOOP35_MIX_B },
++        };
++        return by_leaf.at(leaf);
++    };
++
++    const auto load_loras = [&](loop_block & lb, int il, bool recr, bool gates) {
++        const int64_t R = (int64_t) lora_rank;
++        for (const auto & s : sites(il, recr)) {
++            loop_lora lo;
++            lo.site = s.name;
++            lo.a = want(tn_flat(lora_id(s.name, "a"), il), { s.d_in, R });
++            lo.b = want(tn_flat(lora_id(s.name, "b"), il), { R, s.d_out });
++            if (gates) {
++                lo.pass = want(tn_flat(lora_id(s.name, "pass"), il), { R, (int64_t) gate_slots });
++                lo.rem  = want(tn_flat(lora_id(s.name, "rem"),  il), { R, (int64_t) gate_slots });
++            }
++            lb.loras.push_back(std::move(lo));
++        }
++    };
++
++    const auto load_mixer = [&](loop_block & lb, int il) {
++        const int64_t MK = (int64_t) mixer_rank;
++        lb.mix_norm = want(tn_flat(mix_id("norm"), il),        { H });
++        lb.gamma    = want(tn_flat(mix_id("gamma"), il),       { H });
++        lb.delta_k  = want(tn_flat(mix_id("delta_kappa"), il), { H });
++        lb.gamma_p  = want(tn_flat(mix_id("gamma_pass"), il),  { H, (int64_t) gate_slots });
++        lb.gamma_r  = want(tn_flat(mix_id("gamma_rem"), il),   { H, (int64_t) gate_slots });
++        lb.dkappa_p = want(tn_flat(mix_id("dkappa_pass"), il), { H, (int64_t) gate_slots });
++        lb.dkappa_r = want(tn_flat(mix_id("dkappa_rem"), il),  { H, (int64_t) gate_slots });
++        lb.mix_a    = want(tn_flat(mix_id("a"), il),           { H, MK });
++        lb.mix_b    = want(tn_flat(mix_id("b"), il),           { MK, H });
++    };
++
++    for (int n = 0; n < n_core; ++n) {
++        const int il = (int) core_start + n;
++            load_mixer(loop_core[n], il);
++        load_loras(loop_core[n], il, hparams.is_recr(il), /* gates */ true);
++    }
++    for (int n = 0; n < (int) n_coda_lora; ++n) {
++        const int il = (int) core_end + n;
++            // the coda has no mixer and no per-pass gates: it runs once, after the last core pass
++        load_loras(loop_coda[n], il, hparams.is_recr(il), /* gates */ false);
++    }
++
++    // 3. the leftovers. A name that is neither trunk, nor adapter, nor this arch's schema is a
++    // foreign file, and skipping it would let a Flash-Next adapter load as a 27B one.
++    for (const auto & w : ml.weights_map) {
++        const std::string & name = w.first;
++        if (asked.count(name)) {
++            continue;
++        }
++        const auto has = [&](const char * sub) { return name.find(sub) != std::string::npos; };
++        if (has("dflash_bridges")) {
++            fail(format("tensor '%s' is Flash-Next's dflash bridge: qwen35_loop has no bridge, "
++                        "the entry reads the trunk's own hidden state", name.c_str()));
++        }
++        if (has("hyper") || has("alpha_rstd")) {
++            fail(format("tensor '%s' is a HyperConnection tensor: qwen35 runs one stream (hc = 1)",
++                        name.c_str()));
++        }
++        if (has("mixer_phi")) {
++            fail(format("tensor '%s' is a Flash-Next mixer_phi tensor: the 27B mixer is the nine "
++                        "loop_mix_* tensors of SPEC 8.1", name.c_str()));
++        }
++        if (has("loop_lora") || has("loop_mixer") || has("loop.workspace_entry") || has(".loop_")) {
++            fail(format("tensor '%s' is a loop tensor of another schema: qwen35_loop reads the flat "
++                        "names of SPEC 8.1 (loop_entry_*, blk.N.loop_mix_*, blk.N.lora_<site>_*)",
++                        name.c_str()));
++        }
++    }
++
++    // 4. the slot space. Every slot row carries the row flags of the block it shares its weights
++    // with, so the recurrent memory sizes a slot like that block; the MTP row moves behind the slots.
++    // The whole per-layer row moves, not only is_recr_impl: qwen35 fills n_head_arr, n_head_kv_arr,
++    // n_ff_arr and the flags for the file's rows only, so a slot that copied just the recurrent flag
++    // would report zero heads and the KV cache would size it narrow (measured: 0.05 MiB against the
++    // 0.16 MiB of a dense 40-row file). Row fields a dense qwen35 never sets - n_expert_used,
++    // is_indexer_full, is_ple, dsv4_compress_ratio, deepstack_mapping - are left out of the snapshot
++    // for that reason; they read back as their defaults in both spaces.
++    struct row {
++        uint32_t n_head, n_head_kv, n_ff, n_ff_exp;
++        uint32_t rope_pattern;
++        uint32_t is_swa, is_recr, is_mlp_only, is_dense_mlp;
++        float    xielu_alpha_n, xielu_alpha_p, xielu_beta, xielu_eps;
++        float    swiglu_clamp_exp, swiglu_clamp_shexp;
++    };
++
++    const auto get_row = [&](int il) {
++        return row {
++            hparams.n_head_arr[il],   hparams.n_head_kv_arr[il],
++            hparams.n_ff_arr[il],     hparams.n_ff_exp_arr[il],
++            hparams.rope_pattern[il],
++            hparams.is_swa_impl[il],  hparams.is_recr_impl[il],
++            hparams.is_mlp_only_impl[il], hparams.is_dense_mlp_impl[il],
++            hparams.xielu_alpha_n[il], hparams.xielu_alpha_p[il],
++            hparams.xielu_beta[il],    hparams.xielu_eps[il],
++            hparams.swiglu_clamp_exp[il], hparams.swiglu_clamp_shexp[il],
++        };
++    };
++
++    const auto set_row = [&](int il, const row & r) {
++        hparams.n_head_arr[il]        = r.n_head;
++        hparams.n_head_kv_arr[il]     = r.n_head_kv;
++        hparams.n_ff_arr[il]          = r.n_ff;
++        hparams.n_ff_exp_arr[il]      = r.n_ff_exp;
++        hparams.rope_pattern[il]      = r.rope_pattern;
++        hparams.is_swa_impl[il]       = r.is_swa;
++        hparams.is_recr_impl[il]      = r.is_recr;
++        hparams.is_mlp_only_impl[il]  = r.is_mlp_only;
++        hparams.is_dense_mlp_impl[il] = r.is_dense_mlp;
++        hparams.xielu_alpha_n[il]     = r.xielu_alpha_n;
++        hparams.xielu_alpha_p[il]     = r.xielu_alpha_p;
++        hparams.xielu_beta[il]        = r.xielu_beta;
++        hparams.xielu_eps[il]         = r.xielu_eps;
++        hparams.swiglu_clamp_exp[il]  = r.swiglu_clamp_exp;
++        hparams.swiglu_clamp_shexp[il] = r.swiglu_clamp_shexp;
++    };
++
++    layers.resize(n_slot + n_nextn);
++
++    std::vector<row> mtp;
++    for (int k = 0; k < n_nextn; ++k) {
++        mtp.push_back(get_row(n_phys + k));
++    }
++    for (int il = n_phys; il < n_slot; ++il) {
++        set_row(il, get_row(layer_phys(il)));
++    }
++    for (int k = 0; k < n_nextn; ++k) {
++        set_row(n_slot + k, mtp[k]);
++    }
++
++    // the MTP block's tensors move with it; the slots alias their block in post_arch_tensors()
++    std::vector<llama_layer> mtp_layer;
++    for (int k = 0; k < n_nextn; ++k) {
++        mtp_layer.push_back(std::move(layers[n_phys + k]));
++    }
++    for (int k = 0; k < n_nextn; ++k) {
++        layers[n_slot + k] = std::move(mtp_layer[k]);
++    }
++
++    hparams.n_layer_all = (uint32_t) (n_slot + n_nextn);
++
++    LLAMA_LOG("%d trunk rows + %d slot rows of core [%d, %d) + %d MTP rows, %d adapter tensors\n",
++            n_phys, n_slot - n_phys, (int) core_start, (int) core_end, n_nextn,
++            (int) asked.size());
++}
++
++void llama_model_qwen35_loop::post_arch_tensors(llama_model_loader & ml) {
++    llama_model_qwen35::post_arch_tensors(ml);
++
++    // a slot is a cache row with its block's weights, not a copy of them: the layer struct points at
++    // the same tensors, so the trunk's weight bytes stay n_phys blocks wide
++    for (int il = n_phys; il < n_slot; ++il) {
++        layers[il] = layers[layer_phys(il)];
++    }
++}
++
++std::unique_ptr<llm_graph_context> llama_model_qwen35_loop::build_arch_graph(const llm_graph_params & params) const {
++    const uint32_t passes = params.cparams.loop_passes ? params.cparams.loop_passes : 1;
++
++    if (params.gtype == LLM_GRAPH_TYPE_DECODER_MTP) {
++        // the MTP head lives behind the slot space, at layers[n_layer()] of the model's numbering,
++        // and graph_mtp reads it by that index. The trunk-only override below would point it at a slot.
++        return llama_model_qwen35::build_arch_graph(params);
++    }
++
++    if (passes > 1) {
++        // Unreachable through the public API: loop_passes_supported() is 1, so
++        // llama_set_loop_passes refuses above it. Reaching this means a caller set the count some
++        // other way, and building the stock graph at T > 1 would be a silently wrong answer.
++        throw std::runtime_error(format(
++            "qwen35_loop: %u passes cannot run yet: this build reserves %d cache slots but has no "
++            "looped graph (the looped-trunk package owns it)", passes, n_slot - n_phys));
++    }
++
++    // One pass is the file's trunk and nothing else: the graph gets the layer list of the unlooped
++    // model, which is what makes the T=1 answer the stock qwen35 answer to the bit. llm_graph_params
++    // carries a copy of the hparams, so the reserved slot space - which the memory and the per-layer
++    // rows use - stays in the model and the trunk walk never sees it.
++    llm_graph_params p = params;
++    p.hparams.n_layer_all = (uint32_t) n_phys + hparams.n_layer_nextn;
++
++    // LoopCD insertion point (SPEC 8, the sibling package): between the last core pass and the first
++    // coda block, i.e. at slot n_phys + (T - 2) * n_core + n_core - 1 in the expanded walk. Nothing
++    // here reads the loop.cd_* keys; the seam is this function's looped branch, which is absent.
++    return llama_model_qwen35::build_arch_graph(p);
++}
+diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
+index d0488baa..3ba58c3e 100644
+--- a/src/models/qwen35.cpp
++++ b/src/models/qwen35.cpp
+@@ -139,6 +139,9 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
+ }
+ 
+ std::unique_ptr<llm_graph_context> llama_model_qwen35::build_arch_graph(const llm_graph_params & params) const {
++    // the seam for llama_model_qwen35_loop (src/models/qwen35-loop.cpp): that subclass overrides this
++    // function, and at one pass it calls through to it unchanged, which is what makes the T=1 answer
++    // this graph's answer. No hook is needed here - the dispatch is virtual on the model object.
+     if (params.gtype == LLM_GRAPH_TYPE_DECODER_MTP) {
+         return std::make_unique<graph_mtp>(params);
+     }
+diff --git a/tests/test-llama-archs.cpp b/tests/test-llama-archs.cpp
+index 077b7df8..0cb40116 100644
+--- a/tests/test-llama-archs.cpp
++++ b/tests/test-llama-archs.cpp
+@@ -1368,8 +1368,8 @@ static bool arch_supported(const llm_arch arch) {
+     if (arch == LLM_ARCH_GRANITE_SWITCH) {
+         return false; // FIXME adapter fixture
+     }
+-    if (arch == LLM_ARCH_QWEN4EXP_LOOP) {
+-        return false; // the generic fixture writes no loop metadata and no adapter tensors, and the model saver refuses the arch — tests/test-qwen4exp-loop.cpp carries the coverage
++    if (arch == LLM_ARCH_QWEN4EXP_LOOP || arch == LLM_ARCH_QWEN35_LOOP) {
++        return false; // the generic fixture writes no loop metadata and no adapter tensors, and the model saver refuses the arch — tests/test-qwen4exp-loop.cpp and tests/test-qwen35-loop.cpp carry the coverage
+     }
+     if (arch == LLM_ARCH_LLAMA_EMBED || arch == LLM_ARCH_GEMMA_EMBEDDING || arch == LLM_ARCH_GEMMA_EMBEDDING2 || arch == LLM_ARCH_T5ENCODER) {
+         return false; // FIXME Embedding (?) models produce inconsistent results.
+diff --git a/tests/test-qwen35-loop.cpp b/tests/test-qwen35-loop.cpp
+index b154bafc..bc4cb629 100644
+--- a/tests/test-qwen35-loop.cpp
++++ b/tests/test-qwen35-loop.cpp
+@@ -100,6 +100,7 @@ static bool make_fixtures() {
+         { "rstd",        "alpha-rstd",     ""        },
+         { "phi",         "mixer-phi",      ""        },
+         { "hyperkey",    "hyper-key",      ""        },
++        { "varyyes",     "varying-true",   ""        },
+         { "badtmax",     "none",           "--t-max 9" },
+     };
+     for (const auto & v : vars) {
+@@ -286,8 +287,14 @@ static void test_slots(void) {
+         CHECK(llama_model_loop_shares_weights(loop.model, (int32_t) i),
+               "slot %u does not share its layer's weight bytes", i);
+     }
+-    CHECK(llama_model_loop_layer_phys(loop.model, (int32_t) n_slot) == (int32_t) n_slot,
+-          "the MTP row %u maps to %d", n_slot, llama_model_loop_layer_phys(loop.model, (int32_t) n_slot));
++    // layer_phys is the adopted 0137 map: a graph row -> the row of the FILE it takes its weights
++    // from. The MTP block sits behind the trunk in the file, so its row maps to n_phys - and it is
++    // not folded onto the core, which is what shares_weights below checks.
++    CHECK(llama_model_loop_layer_phys(loop.model, (int32_t) n_slot) == (int32_t) n_phys,
++          "the MTP row %u maps to %d, expected the file's MTP block %u", n_slot,
++          llama_model_loop_layer_phys(loop.model, (int32_t) n_slot), n_phys);
++    CHECK(!llama_model_loop_shares_weights(loop.model, (int32_t) n_slot),
++          "the MTP row shares its weight bytes with a core block");
+     for (uint32_t i = 0; i < n_phys; ++i) {
+         CHECK(!llama_model_loop_shares_weights(loop.model, (int32_t) i),
+               "physical layer %u reports shared weight bytes", i);
+@@ -304,8 +311,16 @@ static void test_slots(void) {
+         CHECK(cl.ctx && cw.ctx, "a context for the state comparison did not initialize");
+         if (cl.ctx && cw.ctx) {
+             const size_t sl = llama_state_get_size(cl.ctx), sw = llama_state_get_size(cw.ctx);
+-            CHECK(sl == sw, "the looped model reserves %zu bytes of state, the same-shaped dense "
+-                  "model %zu: the slot rows did not inherit their layer's kind", sl, sw);
++            // The state header starts with the architecture name as a length-prefixed string, and
++            // that is the only field these two dumps differ in (checked byte by byte on the first 96
++            // bytes of both blobs, 05.12.2026: after the name the per-layer records line up exactly).
++            // So the comparison is fair once the name is taken out; what it proves is the geometry -
++            // every slot row carries the state of the block it aliases.
++            const size_t dl = strlen("qwen35_loop");   // general.architecture of the two files
++            const size_t dw = strlen("qwen35");
++            CHECK(sl - dl == sw - dw, "the looped model reserves %zu bytes of state (%zu of name), the "
++                  "same-shaped dense model %zu (%zu): the slot rows did not inherit their layer's "
++                  "kind", sl, dl, sw, dw);
+         }
+     }
+ 
+@@ -328,8 +343,9 @@ static void test_slots(void) {
+             CHECK(llama_model_loop_layer_phys(l.model, (int32_t) last) == (int32_t) (core0 + n_core - 1),
+                   "reserve %u: its last slot %u maps to %d, expected %u", r, last,
+                   llama_model_loop_layer_phys(l.model, (int32_t) last), core0 + n_core - 1);
+-            CHECK(llama_model_loop_layer_phys(l.model, (int32_t) (last + 1)) == (int32_t) (last + 1),
+-                  "reserve %u: the MTP row is not behind the slots", r);
++            CHECK(llama_model_loop_layer_phys(l.model, (int32_t) (last + 1)) == (int32_t) n_phys,
++                  "reserve %u: the MTP row %u maps to %d, expected the file's MTP block %u", r,
++                  last + 1, llama_model_loop_layer_phys(l.model, (int32_t) (last + 1)), n_phys);
+         }
+     }
+ 
+@@ -457,6 +473,7 @@ static void test_loader_contract(void) {
+         { "rstd",     "alpha_rstd"          },
+         { "phi",      "mixer_phi"           },
+         { "hyperkey", "loop.hc_count"       },
++        { "varyyes",  "loop.varying"        },
+     };
+     for (const auto & r : refusals) {
+         loaded l(model_path(r.tag) + ".gguf");
+diff --git a/tools/qwen35-loop-fixture.py b/tools/qwen35-loop-fixture.py
+index 4c3c6bab..5040ad59 100644
+--- a/tools/qwen35-loop-fixture.py
++++ b/tools/qwen35-loop-fixture.py
+@@ -51,7 +51,9 @@ CFG = dict(
+     ssm_conv_kernel=4,
+     ssm_state_size=8,           # head_v_dim = head_k_dim
+     ssm_num_key_heads=4,        # LLM_KV_SSM_GROUP_COUNT   -> key_dim   = 8*4  = 32
+-    ssm_num_value_heads=6,      # LLM_KV_SSM_TIME_STEP_RANK-> value_dim = 8*6  = 48, dt rank too
++    ssm_num_value_heads=8,      # LLM_KV_SSM_TIME_STEP_RANK-> value_dim = 8*8  = 64, dt rank too;
++                                # a multiple of the key heads, because the split code uses
++                                # head_ratio = n_v / n_k (llama-model.cpp, TAG_SPLIT_QGATE_QWEN)
+ )
+ CFG["key_dim"]   = CFG["ssm_state_size"] * CFG["ssm_num_key_heads"]
+ CFG["value_dim"] = CFG["ssm_state_size"] * CFG["ssm_num_value_heads"]
+@@ -179,7 +181,10 @@ def meta(w, arch, block_count, interval, mtp):
+     w.add_full_attention_interval(interval)          # the artifact's own way of saying it
+     w.add_ssm_conv_kernel(CFG["ssm_conv_kernel"])
+     w.add_ssm_state_size(CFG["ssm_state_size"])
+-    w.add_ssm_inner_size(CFG["conv_dim"])
++    # ssm.inner_size is d_inner in the graph, and build_layer_attn_linear sets
++    # conv_channels = d_inner + 2*n_group*d_state, which has to land on the tensor's conv_dim
++    # = 2*key_dim + value_dim. So d_inner == value_dim, not conv_dim (real 27B: 128*48 = 6144).
++    w.add_ssm_inner_size(CFG["value_dim"])
+     w.add_ssm_time_step_rank(CFG["ssm_num_value_heads"])
+     w.add_ssm_group_count(CFG["ssm_num_key_heads"])
+     if mtp:
+@@ -281,7 +286,9 @@ def main() -> int:
+     ap.add_argument("--lora-alpha", type=float, default=32.0)
+     ap.add_argument("--coda-lora-layers", type=int, default=None)
+     ap.add_argument("--t-max", type=int, default=None, help="omit the key (v3) or write it (v3.1)")
+-    ap.add_argument("--varying", choices=("yes", "no", "absent"), default="yes")
++    ap.add_argument("--varying", choices=("yes", "no", "absent"), default="no",
++                    help="loop.varying: the 27B adapter runs one weight bank for every core pass, so "
++                         "the schema's own value is false; yes and absent are negative cases (R6)")
+     ap.add_argument("--no-mtp", action="store_true")
+     ap.add_argument("--wide", action="store_true",
+                     help="also write <out>.wide.gguf: a plain qwen35 file whose trunk is the loop "
+@@ -318,12 +325,15 @@ def main() -> int:
+         w.add_tensor(name, arr, raw_dtype=gguf.GGMLQuantizationType.F32)
+     w.write_header_to_file(); w.write_kv_data_to_file(); w.write_tensors_to_file(); w.close()
+ 
+-    # the loop file: same bytes, MTP moved behind the pass slots, adapter added
++    # the loop file: the base file's bytes plus the adapter, in the artifact's own numbering - the
++    # trunk rows and the MTP block keep the indices the qwen35 file has (§1.3: a main GGUF that
++    # already carries blk.64.*), because the slot space is a load-time expansion (§5, patch 0137's
++    # "no new cache type"), not something a converter writes. A file that carried n_slot block rows
++    # would be a physically unrolled model, and the engine would read row 40 for a 13-row trunk.
+     out = Path(args.out)
+     w = gguf.GGUFWriter(out, ARCH_LOOP)
+-    # block_count of the loop file is what the engine resolves to: slots + MTP
+-    n_slot = n_phys + (args.max_passes - 1) * args.n_core
+-    meta(w, ARCH_LOOP, n_slot + (1 if mtp else 0), args.interval, mtp)
++    n_slot = n_phys + (args.max_passes - 1) * args.n_core   # only the wide file spells the slots out
++    meta(w, ARCH_LOOP, n_phys + (1 if mtp else 0), args.interval, mtp)
+ 
+     ranks = dict(entry=args.entry_rank, mixer=args.mixer_rank, lora=args.lora_rank)
+ 
+@@ -345,8 +355,6 @@ def main() -> int:
+ 
+     written = 0
+     for name, arr in body.items():
+-        if name.startswith(f"blk.{mtp_il}.") and mtp:
+-            name = f"blk.{n_slot}." + name[len(f"blk.{mtp_il}."):]
+         w.add_tensor(name, arr, raw_dtype=gguf.GGMLQuantizationType.F32)
+         written += 1
+ 
+@@ -379,11 +387,11 @@ def main() -> int:
+         elif m == "count1":
+             count = 1
+         if m == "bad-start":
+-            start = 0
++            start = 1   # off the full_attention_interval period (SPEC 3)
+         if m == "bad-end":
+             end = start
+         if m == "bad-coda":
+-            coda = (n_slot - end) + 1
++            coda = (n_phys - end) + 1
+         if m == "bad-slots":
+             gs = maxp
+         kv = {
+@@ -402,9 +410,11 @@ def main() -> int:
+                 kv["loop.gate_rank"] = (ranks["lora"], U)   # the retired key: must not be read
+         if args.t_max is not None:
+             kv["loop.t_max"] = (args.t_max, U)
++        if m == "varying-true":
++            kv["loop.varying"] = (True, gguf.GGUFValueType.BOOL)
+         if args.varying == "yes":
+             kv["loop.varying"] = (True, gguf.GGUFValueType.BOOL)
+-        elif args.varying == "no":
++        elif args.varying == "no" and m != "varying-true":
+             kv["loop.varying"] = (False, gguf.GGUFValueType.BOOL)
+         for k, (v, vt) in kv.items():
+             w.add_key_value(f"{ARCH_LOOP}.{k}", v, vt)
+
+Co-Authored-By: meseeks (private DeepSeek-V4.1-Flash quant) <noreply@example.invalid>

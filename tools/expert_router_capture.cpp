@@ -752,7 +752,7 @@ int main(int argc, char ** argv) {
     }
 
     const int32_t prompt_len = (int32_t) prompt_tokens.size();
-    llama_batch batch = llama_batch_init(cp.n_batch, 0, 1);
+    llama_batch_ext * batch = llama_batch_ext_init(ctx);
     auto decode_tokens = [&](const std::vector<llama_token> & tokens, int32_t pos0, uint8_t phase) -> bool {
         st.phase = phase;
         st.queued_tokens.assign(tokens.begin(), tokens.end());
@@ -760,18 +760,22 @@ int main(int argc, char ** argv) {
         const size_t chunk = (size_t) cp.n_batch;   // llama_decode's graph size
         for (size_t off = 0; off < tokens.size(); off += chunk) {
             const size_t n = std::min(chunk, tokens.size() - off);
-            batch.n_tokens = (int32_t) n;
-            for (int32_t i = 0; i < batch.n_tokens; ++i) {
-                batch.token[i]     = tokens[off + (size_t) i];
-                batch.pos[i]       = pos0 + (int32_t) off + i;
-                batch.n_seq_id[i]  = 1;
-                batch.seq_id[i][0] = 0;
+            llama_batch_ext_clear(batch);
+            for (int32_t i = 0; i < (int32_t) n; ++i) {
+                const int32_t idx = llama_batch_ext_add_token(batch, 0, tokens[off + (size_t) i]);
+                if (idx < 0) {
+                    st.failure = "llama_batch_ext_add_token failed";
+                    st.failed = true;
+                    return false;
+                }
+                const llama_pos p = pos0 + (int32_t) off + i;
+                llama_batch_ext_set_pos(batch, idx, &p);
                 // every row an output: llama.cpp computes the last layer only for the output rows
                 // (inp_out_ids), so with one output the last layer's router saw one token
-                batch.logits[i]    = true;
+                llama_batch_ext_set_output_logits(batch, idx, true);
             }
-            if (llama_decode(ctx, batch) != 0) {
-                st.failure = "llama_decode failed";
+            if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) {
+                st.failure = "llama_process failed";
                 st.failed = true;
                 return false;
             }
@@ -800,7 +804,7 @@ int main(int argc, char ** argv) {
 
     out.close();
     const uint64_t tokens_written = out.records;
-    llama_batch_free(batch);
+    llama_batch_ext_free(batch);
     llama_free(ctx);
     llama_model_free(model);
     llama_backend_free();

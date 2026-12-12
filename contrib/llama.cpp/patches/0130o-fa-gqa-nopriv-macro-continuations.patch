@@ -1,10 +1,10 @@
-From the patched pin tree: 0130l's NOPRIV stage/store macro bodies lose their continuation
-after the four load lines, so the 64 component stores land outside the macro (ocloc: use of
-undeclared identifier 'dst'). Adds the missing trailing backslashes; no other change.
+0130o: From the patched pin tree: 0130l's NOPRIV stage/store macro bodies lose their continuation
 
+diff --git a/ggml/src/ggml-opencl/kernels/flash_attn_gqa_dpas.cl b/ggml/src/ggml-opencl/kernels/flash_attn_gqa_dpas.cl
+index 7fb1fcd29..6975fae96 100644
 --- a/ggml/src/ggml-opencl/kernels/flash_attn_gqa_dpas.cl
 +++ b/ggml/src/ggml-opencl/kernels/flash_attn_gqa_dpas.cl
-@@ -293,69 +293,69 @@
+@@ -293,69 +293,69 @@ kernel void flash_attn_gqa_dpas(
          const half16 v1 = load16(VT, vrow, 4 * c64 + 1);                                      \
          const half16 v2 = load16(VT, vrow, 4 * c64 + 2);                                      \
          const half16 v3 = load16(VT, vrow, 4 * c64 + 3);                                      \
@@ -137,7 +137,7 @@ undeclared identifier 'dst'). Adds the missing trailing backslashes; no other ch
          (dst)[(64 * c64 + 63) * BK + key] = v3.sf;\
      }
  #else
-@@ -403,69 +403,69 @@
+@@ -403,69 +403,69 @@ kernel void flash_attn_gqa_dpas(
          const int u = lid + it * nthr;                                                        \
          if (u >= BK * DV / 64) continue;                                                      \
          const int key = u % BK, c64 = u / BK;                                                 \

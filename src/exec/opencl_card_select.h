@@ -44,4 +44,16 @@ ClPick pick_cards(const std::vector<ClDeviceDesc>& all, const std::vector<std::s
 // "P:D[,P:D]" in card order
 std::string ggml_opencl_devices_value(const std::vector<ClDeviceDesc>& cards);
 
+// The start refusal for a host with more than one visible GPU where the
+// operator chose none: "" when the host has one GPU or a choice was made
+// (--device given, ZE_AFFINITY_MASK set); otherwise the text that names every
+// visible card, says which one GPU.0 is, and gives both escapes. The loader
+// throws it: without a choice the model loads on GPU.0 alone and spills off
+// the card into system memory. Pure: the device list is faked in the unit
+// tests; the two "was it chosen" flags are read by the caller.
+// GGML_OPENCL_DEVICES is not one of them: the loader always overwrites it
+// with this build's own pick.
+std::string unselected_multi_gpu_refusal(const std::vector<ClDeviceDesc>& all, bool device_given,
+                                         bool ze_affinity_set);
+
 }  // namespace lgc

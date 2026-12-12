@@ -109,7 +109,7 @@ the pinned tree already carries it. Checked against the source at the pin
 | D6 | Card | **the A770 where it fits next to the coder, otherwise the B60 on demand** (the mandate) |
 | D7 | Units | each capability its own **on-demand unit**, the image units' discipline: `Conflicts=`, contract doc, `/health`, `/props` |
 | D8 | Gate tolerances | **set by the operator 2026-10-19** (operator-set, replacing the §6 draft): C3 corpus WER ≤ 0.08 on the FLEURS `de` set and card ≤ CPU + 0.005; C4 corpus round-trip WER ≤ 0.10 with no single sentence above 0.5 on the enlarged ~300-word set; C5 the Seed-TTS-eval WavLM-large SV cosine, calibrated against same-speaker vs cross-speaker recordings; B3 RTF ≥ 1.0 (batch reading); time-to-first-audio recorded, not gated; naturalness listened, no automatic gate. Full text and sources in §6/D8 |
-| D9 | Repository | the rules stand: no host names or credentials in anything committed; do not push, tag, release or open package PRs from the document's author |
+| D9 | Repository | the rules stand: no host names or credentials in anything committed; do not push, tag, release or open package PRs from a development session |
 
 ## 2. The model set
 
@@ -534,7 +534,7 @@ and both load fixes, and the window ran a build of it):**
 
 **Open, and the next step is a campaign:** with both arms failing (WER 2.09
 greedy, 2.1667 stochastic), the `qwen3tts` gen path is wrong on the model side,
-not in the gate. The campaign `docs/campaigns/qwen3tts-german-genpath.md`
+not in the gate. The campaign `docs/campaigns/qwen3tts-german-genpath.md` (on the `qfndev` branch)
 (opened 2026-10-19) resolved it (see the paragraph below): the defect is the
 Q8_0 mmproj's code predictor, and the fix is a bf16 (or code-predictor-bf16
 mixed) mmproj. A4's WAV and the refusals are real; the earlier C4 and B3
@@ -551,7 +551,7 @@ speaker reference. So the defect is the `qwen3tts` gen path's model side, not
 arcint's loop — the loop is faithful to `tts.cpp`.
 
 **Resolved by the campaign (2026-10-19, `measured-here`):**
-`docs/campaigns/qwen3tts-german-genpath.md` isolates it with one variable per
+`docs/campaigns/qwen3tts-german-genpath.md` (on the `qfndev` branch) isolates it with one variable per
 CPU arm: the **backbone quantization is irrelevant**, the **`codec_language`
 mapping is consistent**, **sampling is not the cause** (Qwen's own defaults on
 Q8_0 still run to the cap), and the defect is the **Q8_0 `mmproj`'s code

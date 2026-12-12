@@ -1,57 +1,9 @@
 # arcint — session rules
 
 Source of truth: README.md (scope), DESIGN.md (architecture, invariants,
-milestones), llm.txt (machine summary). Read DESIGN.md before touching
-anything. The invariants in §3.4/§3.8 and the gates in §5 are not negotiable
-**by an agent**; the operator may amend them, and has (§3.4, 2026-10-01).
-
-## Correctness is judged at the answer, not at the bit (operator, 2026-10-01)
-
-The bar is the **result**: the right facts ("the capital of France is
-Paris"), the needle found, the acceptance task passing, the answer quality
-unchanged. Bit-identity of the **output** across configurations, placements,
-timing or request history is not required anywhere. Integrity checks on
-copied data (expert stores, slots, staged tables) are a different thing and
-stay exact. A mechanism that changes rounding, placement or timing is
-acceptable when the answers stay right.
-
-**The answer-level bar**, used wherever an equivalence or quality gate is
-asked for:
-- the answers stay right: the facts, the needle, the task battery;
-- the candidate's mean KL against the reference is at most **0.03 nats**
-  worse than the baseline arm's, on the same card and the same window;
-- argmax agreement drops by at most **1 point**.
-
-The tolerances are a default and the operator may change them. The bar is
-comparative because a card's own floor is no bar: on the A770 it is 0 (any
-moved byte would fail), and on the B60 it is 0.136 nats (nothing would).
-
-Deterministic replay (the same request sequence giving the same output) is a
-debugging convenience: keep it when it is cheap, and drop it when it costs
-measured speed.
-
-## References first: expert engines over our own negatives
-
-Expertise on inference engines lives in the references, and a faulty
-implementation explained in enough jargon looks like a proof. So:
-
-- **Follow what the expert engines do.** Strata (`~/src/Strata-ref`, written
-  for this model on one GPU + RAM), FreeToken (`~/src/FreeToken-ref`),
-  llama.cpp. Their source is the design reference; see
-  `docs/campaigns/research-reference-audit.md`.
-- **An arcint "negative" is settled only if it tested the reference's
-  mechanism.** Before recording a verdict against a reference technique,
-  write down how the build differs from the reference's (source memory,
-  blocking vs not, caching, batch sizes, queues). A materially different
-  build is not a verdict on the technique.
-- **A conflict with an invariant goes to the operator.** When a reference
-  mechanism conflicts with a DESIGN invariant or a rule in this file, do not
-  drop the mechanism and do not rewrite the rule: record the conflict and
-  ask, with the measured price of each side. A deviation from a reference
-  that rests on an invariant must name the invariant.
-- **Scoping a reference's mechanism out is a deviation from it**, so the
-  same rule applies: name the reason, and ask. "Out: an LRU policy; pinning
-  the bank" removed exactly the parts that make the reference mechanism pay.
+the current measured state), llm.txt (machine summary); the dated record
+behind DESIGN.md is on the `qfndev` branch. Read DESIGN.md before touching
+anything; the invariants in §3.4/§3.8 and the gates in §5 are not negotiable.
 
 ## RTFM MANDATE — first, every turn
 
@@ -59,14 +11,16 @@ implementation explained in enough jargon looks like a proof. So:
 Claude Code identically. Before the first substantive tool call of any turn
 that touches a design decision, a mechanism, a milestone or a campaign:
 
-1. Read `docs/campaigns/README.md`, and the campaign document covering the
-   work. Each is written to be sufficient on its own.
+1. Read `docs/campaigns/README.md` (on `qfndev`), and the campaign document covering the
+   work. Each is written to be sufficient on its own. (The campaign, design,
+   milestone and window documents live on the `qfndev` branch only, not on
+   `development` or `main`; `git show origin/qfndev:<path>` reads them from any
+   checkout. AGENTS.md says how; its mandate section is what the session hook
+   injects every turn.)
 2. Check `docs/campaigns/research-*.md` — the prior art may already be
    surveyed.
 3. If the task cites an external project, read its SOURCE, not only its
-   paper (`~/src/Strata-ref`, `~/src/FreeToken-ref`, `~/src/ninfer` are
-   checked out; NInfer serves models fully resident on one GPU, the dense
-   27Bs and the Qwen3.6-35B-A3B, with no expert offload). Where
+   paper (`~/src/Strata-ref`, `~/src/FreeToken-ref`, `~/src/ninfer` are checked out). Where
    paper and code disagree, the code wins.
 4. State the EVIDENCE CLASS of every disposition you write — `paper`,
    `code`, or `measured-here`. A row without one is not a disposition.
@@ -77,10 +31,10 @@ that touches a design decision, a mechanism, a milestone or a campaign:
    leg, card identity by PCI id (DRM numbering is INVERTED vs arcint's GPU.N),
    zombie sweep by pid.
 
-The cost of ignoring this is on the record in `AGENTS.md`: a 0.5.1 serving
-route measured at 7.06x the device residency per layer and 623x the warm
-forward, whose root cause sat in `docs/campaigns/` for ten days before it was
-built. What FreeToken does, from its code: `docs/research-freetoken.md`.
+The cost of ignoring this is on the record in `AGENTS.md` and in
+`docs/research-freetoken-code.md` (on `qfndev`): a 0.5.1 serving route measured at 7.06x
+the device residency per layer and 623x the warm forward, whose root cause
+sat in `docs/campaigns/` for ten days before it was built.
 
 ## This repository is public
 
@@ -103,17 +57,8 @@ release step:
 
 - Quality gate: the acceptance task (a Lua CSV parser to RFC 4180, scored by
   executing the candidate code) at 10/10 for the coder artifact is the bar.
-  Equivalence (cold against warm cache, one lane against two, paged against
-  stateful, MTP on against off, adaptive expert placement against static)
-  is judged by the answer-level bar above. Byte-exactness is not required
-  (amended 2026-10-01; it was before). Byte cells in the suites stay as
-  tripwires: a red one on a change that passes the answer-level bar is
-  reported, not a veto.
-- Gates are per phase. A change that measurably improves prefill or decode
-  and does not regress the other beyond the run-to-run spread is adopted,
-  provided it also passes the answer-level bar. A
-  conjunctive "both must improve" gate discarded measured gains (0075's
-  +6.4 % prefill).
+  Equivalence — cold against warm cache, one lane against two, paged against
+  stateful, MTP on against off — must be byte-exact.
 - A test must be able to fail. Run the red case first; a check that was green
   before the change measures nothing.
 - Measure at the endpoint that matters, and name the card, the depth, the KV

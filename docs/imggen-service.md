@@ -47,7 +47,7 @@ sd-server is sd.cpp's own server; the routes are unchanged from 1.1.0
   removal and photo variants both do. The served form is 17.2 dB from the
   same request on a CPU sd-server, below the gate's proposed floor; 1.1.1
   ships with that gate open (`decision`, operator, 2026-10-18;
-  `docs/campaigns/imggen-served-edit-divergence.md`).
+  `docs/campaigns/imggen-served-edit-divergence.md` (on the `qfndev` branch)).
 - **Seed per request** — append
   `<sd_cpp_extra_args>{"seed":N}</sd_cpp_extra_args>` to the prompt; the
   suffix also carries `steps`, `cfg_scale`, `width`, `height` and other

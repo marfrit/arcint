@@ -1,19 +1,10 @@
 Tests
 
-Folded from the old patches: 0092, 0093.
-
-test-backend-ops cases for the GDN replay chain pool and the rows-ids set.
-
-The old patch files (named in FOLDED.md) are history; the section for each old number
-in contrib/llama.cpp/README.md still describes its measurements. This file is the
-diff between the tree after the previous folded patch and the tree after this one;
-the sum of all folded patches is byte-identical to the old series applied in order.
-
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index d5425d4..7bdc75e 100644
+index 4062793..49ab5a9 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -1273,6 +1273,10 @@ struct test_case {
+@@ -1332,6 +1332,10 @@ struct test_case {
          GGML_UNUSED(ctx);
      }
  
@@ -24,7 +15,7 @@ index d5425d4..7bdc75e 100644
      virtual size_t op_size(ggml_tensor * t) {
          size_t size = ggml_nbytes(t);
          // add source tensors
-@@ -1384,7 +1388,7 @@ struct test_case {
+@@ -1455,7 +1459,7 @@ struct test_case {
          mode = MODE_TEST;
  
          ggml_init_params params = {
@@ -33,7 +24,7 @@ index d5425d4..7bdc75e 100644
              /* .mem_base = */ NULL,
              /* .no_alloc = */ true,
          };
-@@ -1575,7 +1579,7 @@ struct test_case {
+@@ -1671,7 +1675,7 @@ struct test_case {
          static const size_t graph_nodes = 8192;
  
          ggml_init_params params = {
@@ -42,7 +33,7 @@ index d5425d4..7bdc75e 100644
              /* .mem_base = */ NULL,
              /* .no_alloc = */ true,
          };
-@@ -1725,7 +1729,7 @@ struct test_case {
+@@ -1821,7 +1825,7 @@ struct test_case {
          static const size_t graph_nodes = 8192;
  
          ggml_init_params params = {
@@ -51,7 +42,7 @@ index d5425d4..7bdc75e 100644
              /* .mem_base = */ NULL,
              /* .no_alloc = */ true,
          };
-@@ -1759,7 +1763,7 @@ struct test_case {
+@@ -1855,7 +1859,7 @@ struct test_case {
          const std::vector<float> expect = grad_expect();
  
          ggml_init_params params = {
@@ -60,7 +51,7 @@ index d5425d4..7bdc75e 100644
              /* .mem_base = */ NULL,
              /* .no_alloc = */ true,
          };
-@@ -5190,6 +5194,7 @@ struct test_gdn_replay_chain : public test_case {
+@@ -6313,6 +6317,7 @@ struct test_gdn_replay_chain : public test_case {
      }
  
      bool   run_whole_graph() override { return true; }
@@ -68,7 +59,7 @@ index d5425d4..7bdc75e 100644
      double max_nmse_err() override { return exact ? 0.0 : 1e-7; }
  
      double err(const float * a, const float * b, size_t n) override {
-@@ -5422,8 +5427,10 @@ struct test_gated_delta_net : public test_case {
+@@ -6590,8 +6595,10 @@ struct test_gated_delta_net : public test_case {
              } else if (strcmp(t->name, "ids") == 0) {
                  // a row that is neither 0 nor the sequence's ordinal, so a read of
                  // seq instead of ids[seq] cannot pass the reference
@@ -80,3 +71,23 @@ index d5425d4..7bdc75e 100644
              } else {
                  init_tensor_uniform(t);
              }
+@@ -17933,13 +17940,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases(test_mode mode, c
+ }
+ 
+ static bool test_case_selected(const test_mode mode, const char * op_names_filter, const char * params_filter, const char * test_file_path) {
+-    ggml_init_params params = {
+-        /* .mem_size = */ ggml_tensor_overhead()*128 + ggml_graph_overhead(),
+-        /* .mem_base = */ NULL,
+-        /* .no_alloc = */ true,
+-    };
+-
+     for (auto & tc : make_test_cases(mode, params_filter, test_file_path)) {
++        // the case sizes its own context (a replay chain builds many more than 128 tensors)
++        ggml_init_params params = {
++            /* .mem_size = */ ggml_tensor_overhead()*tc->max_tensors() + ggml_graph_overhead(),
++            /* .mem_base = */ NULL,
++            /* .no_alloc = */ true,
++        };
+         ggml_context_ptr ctx(ggml_init(params));
+         GGML_ASSERT(ctx);
+         ggml_context_ptr ctx_weights(tc->use_weight_context() ? ggml_init(params) : nullptr);

@@ -1,0 +1,1567 @@
+0434: the OpenCL memory report reads the card used figure, so the fit plans from availability
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl-card-query.h b/ggml/src/ggml-opencl/ggml-opencl-card-query.h
+new file mode 100644
+index 000000000..23e7f013f
+--- /dev/null
++++ b/ggml/src/ggml-opencl/ggml-opencl-card-query.h
+@@ -0,0 +1,311 @@
++#pragma once
++
++// The card's own state, as plain data: the process's xe clients from /proc/self/fdinfo and the
++// kernel's device-wide VRAM figure, DRM_XE_DEVICE_QUERY_MEM_REGIONS on one of that device's render
++// fds. ggml's OpenCL backend reads the figure for its memory report (the free-memory number --fit
++// plans from), the prefill-slot loan reads it to decide a lend, and arcint's device-free test
++// exercises the same functions on fake fdinfo directories and a fake reply.
++//
++// No llama type and no cl_ call: ggml.h is not needed, the standard library and POSIX are. The
++// scan's directory and the fd are arguments, so a device-free test injects both.
++
++#include <algorithm>
++#include <cerrno>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <dirent.h>
++#include <string>
++#include <vector>
++#include <sys/ioctl.h>   // DRM_XE_DEVICE_QUERY_MEM_REGIONS on the xe render fd
++
++#if __has_include(<drm/xe_drm.h>)
++#include <drm/xe_drm.h>
++#define GGML_CARD_HAVE_XE_QUERY 1
++#else
++#define GGML_CARD_HAVE_XE_QUERY 0
++#endif
++
++namespace ggml_card {
++
++// The process's own residency, read from /proc/self/fdinfo: the xe driver reports the process's
++// device-resident bytes there as `drm-resident-vram0`, per DRM client (`drm-client-id`) and device
++// (`drm-pdev`). Several render fds of one client repeat the same numbers, so the scan keeps one entry
++// a client id. The OpenCL runtime opens TWO clients on one card in one process, so a card's figure is
++// the SUM over every distinct client id whose drm-pdev matches the device -- do not pick one client.
++struct FdinfoClient {
++    long long   client_id = -1;
++    int         fd        = -1;    // the render fd, for the kernel's region query
++    std::string pdev;              // drm-pdev, "domain:bus:device.function"
++    size_t      vram0     = 0;     // drm-resident-vram0 in bytes
++    size_t      gtt       = 0;     // drm-resident-gtt in bytes (the eviction guard's baseline)
++};
++
++struct FdinfoScan {
++    std::vector<FdinfoClient> clients;
++    size_t entries = 0;            // xe entries read
++    size_t deduped = 0;            // extra fds of a client already counted
++};
++
++// One fdinfo value: "<n> KiB" (the driver's unit), also MiB, GiB, TiB or B. An unreadable value is 0,
++// never a silent byte count.
++inline size_t fdinfo_parse_bytes(const char * v) {
++    if (v == nullptr) return 0;
++    char * end = nullptr;
++    const unsigned long long n = std::strtoull(v, &end, 10);
++    if (end == v) return 0;
++    while (*end == ' ' || *end == '\t') ++end;
++    size_t shift = 0;
++    if      (std::strncmp(end, "KiB", 3) == 0) shift = 10;
++    else if (std::strncmp(end, "MiB", 3) == 0) shift = 20;
++    else if (std::strncmp(end, "GiB", 3) == 0) shift = 30;
++    else if (std::strncmp(end, "TiB", 3) == 0) shift = 40;
++    else if (*end == 'B')                      shift = 0;
++    else                                       shift = 0;
++    if (shift != 0 && n > (SIZE_MAX >> shift)) return SIZE_MAX;
++    return (size_t) n << shift;
++}
++
++// A xe client's entry: drm-driver xe, a drm-client-id and drm-resident-vram0. Other drivers' fdinfo
++// (i915, amdgpu) is not this figure; it is skipped.
++inline bool fdinfo_parse_file(const char * path, FdinfoClient & out) {
++    std::FILE * f = std::fopen(path, "r");
++    if (f == nullptr) return false;
++    std::string driver, pdev;
++    long long   cid = -1;
++    size_t      vram0 = 0, gtt = 0;
++    bool        has_cid = false, has_vram = false;
++    char        line[512];
++    while (std::fgets(line, sizeof(line), f) != nullptr) {
++        char * colon = std::strchr(line, ':');
++        if (colon == nullptr) continue;
++        *colon = '\0';
++        char * val = colon + 1;
++        while (*val == ' ' || *val == '\t') ++val;
++        char * e = val + std::strlen(val);
++        while (e > val && (e[-1] == '\n' || e[-1] == '\r' || e[-1] == ' ' || e[-1] == '\t')) --e;
++        *e = '\0';
++        if      (std::strcmp(line, "drm-driver") == 0)        driver = val;
++        else if (std::strcmp(line, "drm-pdev") == 0)          pdev = val;
++        else if (std::strcmp(line, "drm-client-id") == 0)   { cid = std::atoll(val); has_cid = true; }
++        else if (std::strcmp(line, "drm-resident-vram0") == 0) { vram0 = fdinfo_parse_bytes(val); has_vram = true; }
++        else if (std::strcmp(line, "drm-resident-gtt") == 0)   { gtt   = fdinfo_parse_bytes(val); }
++    }
++    std::fclose(f);
++    if (driver != "xe" || !has_cid || !has_vram) return false;
++    out.client_id = cid;
++    out.pdev      = pdev;
++    out.vram0     = vram0;
++    out.gtt       = gtt;
++    return true;
++}
++
++// The directory's xe entries, one a client id (two render fds of one client report the same residency;
++// summing them would double it). `dir` is injectable so a device-free test can read a fake fdinfo
++// directory; production passes /proc/self/fdinfo.
++inline void scan_fdinfo(const char * dir, FdinfoScan & scan) {
++    scan.clients.clear();
++    scan.entries = 0;
++    scan.deduped = 0;
++    DIR * d = opendir(dir);
++    if (d == nullptr) return;
++    while (const dirent * e = readdir(d)) {
++        char * end = nullptr;
++        const long fd = std::strtol(e->d_name, &end, 10);
++        if (end == e->d_name || *end != '\0' || fd < 0) continue;
++        const std::string path = std::string(dir) + "/" + e->d_name;
++        FdinfoClient c;
++        if (!fdinfo_parse_file(path.c_str(), c)) continue;
++        c.fd = (int) fd;   // /proc/self/fdinfo's entry name is the fd (the query's handle)
++        ++scan.entries;
++        bool merged = false;
++        for (FdinfoClient & k : scan.clients) {
++            if (k.client_id != c.client_id) continue;
++            k.vram0 = std::max(k.vram0, c.vram0);
++            k.gtt   = std::max(k.gtt,   c.gtt);
++            if (k.pdev.empty()) k.pdev = c.pdev;
++            ++scan.deduped;
++            merged = true;
++            break;
++        }
++        if (!merged) scan.clients.push_back(c);
++    }
++    closedir(d);
++}
++
++// This device's figure: the SUM over the distinct client ids whose drm-pdev is the device's (the
++// OpenCL device's CL_DEVICE_PCI_BUS_INFO_KHR, "domain:bus:device.function"). Two clients on one pdev
++// are two terms, not a conflict; dedupe is by client id alone (the scan's job). The ioctl is
++// device-wide, so ANY render fd of that pdev answers it. One xe client is trivial; several with no
++// device pdev are the fallback, with a WARN.
++struct FdinfoAgg {
++    size_t      vram0   = 0;   // the sum over the device's clients
++    size_t      gtt     = 0;   // the sum over the device's clients (the guard's baseline)
++    int         fd      = -1;  // any render fd of the device's pdev, for the region query
++    int         clients = 0;   // distinct client ids summed
++    bool        measured = false;
++    const char * why    = nullptr;
++};
++
++inline FdinfoAgg sum_fdinfo(const FdinfoScan & scan, const char * pdev) {
++    FdinfoAgg a;
++    if (scan.clients.empty()) {
++        a.why = "no xe client in the process's fdinfo";
++        return a;
++    }
++    if (pdev == nullptr || *pdev == '\0') {
++        if (scan.clients.size() == 1) {
++            a.vram0    = scan.clients.front().vram0;
++            a.gtt      = scan.clients.front().gtt;
++            a.fd       = scan.clients.front().fd;
++            a.clients  = 1;
++            a.measured = true;
++            a.why      = "one xe client";
++        } else {
++            a.why = "several xe clients and the OpenCL device reports no drm-pdev";
++        }
++        return a;
++    }
++    for (const FdinfoClient & c : scan.clients) {
++        if (c.pdev.empty() || c.pdev != pdev) continue;
++        a.vram0 += c.vram0;
++        a.gtt   += c.gtt;
++        if (a.fd < 0 || c.fd < a.fd) a.fd = c.fd;   // any fd of the pdev: the query is device-wide
++        ++a.clients;
++    }
++    if (a.clients == 0) {
++        a.why = "no xe client on the device's drm-pdev";
++        return a;
++    }
++    a.measured = true;
++    a.why = a.clients == 1 ? "drm-pdev match" : "the device's drm-pdev clients summed";
++    return a;
++}
++
++// The xe query's regions as plain data (one mem_class, its total and used). Kept outside the driver
++// structs so a device-free test feeds the same rule a fake reply.
++struct XeRegion {
++    uint16_t mem_class = 0;
++    uint64_t total     = 0;
++    uint64_t used      = 0;
++};
++constexpr uint16_t kXeVramClass = 1;   // DRM_XE_MEM_REGION_CLASS_VRAM
++
++// Sum only VRAM regions. A reply with no VRAM region is a failed query (the rule has no figure),
++// never a zero total that would pass every check.
++inline bool vram_from_regions(const std::vector<XeRegion> & regions, size_t & total, size_t & used) {
++    total = 0;
++    used  = 0;
++    bool any = false;
++    for (const XeRegion & r : regions) {
++        if (r.mem_class != kXeVramClass) continue;
++        any = true;
++        if (r.total > SIZE_MAX - total || r.used > SIZE_MAX - used) {
++            total = used = SIZE_MAX;
++            return true;
++        }
++        total += (size_t) r.total;
++        used  += (size_t) r.used;
++    }
++    return any;
++}
++
++// Whether the kernel's used/total pair is a figure at all. used == 0 with a total above it is the
++// perfmon-less kernel's placeholder (the `if (perfmon_capable())` around used in older trees), not an
++// empty card: a zero-margin rule would then fit anything. No total, or a total of 0, is no figure.
++inline bool query_is_a_figure(size_t used, size_t total) {
++    return total > 0 && used > 0;
++}
++
++struct CardQuery {
++    bool        ok    = false;
++    size_t      total = 0;
++    size_t      used  = 0;
++    std::string why;   // own storage, so a copied query keeps its reason
++};
++
++// A failed ioctl's reason with errno: "<what>: <strerror> (errno <n>)". A bare reason can hide ENOTTY,
++// EPERM or EINVAL, which ask different next steps.
++inline std::string card_why_errno(const char * what, int err) {
++    char buf[192];
++    std::snprintf(buf, sizeof(buf), "%s: %s (errno %d)", what, std::strerror(err), err);
++    return std::string(buf);
++}
++
++// The kernel's device-wide figure, DRM_XE_DEVICE_QUERY_MEM_REGIONS on this process's xe render fd.
++// `used` is the driver's ttm_resource_manager_usage: every client and the kernel's own VRAM objects,
++// not a process's residency. `size == 0` asks the driver for the reply's size, then the same buffer is
++// filled; a failed ioctl or a reply without VRAM is not a figure. No perfmon capability is required on
++// the served driver.
++inline CardQuery xe_query_card(int fd) {
++    CardQuery q;
++#if GGML_CARD_HAVE_XE_QUERY
++    if (fd < 0) {
++        q.why = "no xe render fd";
++    } else {
++        struct drm_xe_device_query dq = {};
++        dq.query = DRM_XE_DEVICE_QUERY_MEM_REGIONS;
++        dq.size  = 0;
++        if (ioctl(fd, DRM_IOCTL_XE_DEVICE_QUERY, &dq) < 0) {
++            q.why = card_why_errno("DRM_XE_DEVICE_QUERY_MEM_REGIONS size probe failed", errno);
++        } else if (dq.size < sizeof(struct drm_xe_query_mem_regions)) {
++            q.why = "DRM_XE_DEVICE_QUERY_MEM_REGIONS reply is too small";
++        } else {
++            std::vector<char> buf(dq.size);
++            dq.data = (uintptr_t) buf.data();
++            if (ioctl(fd, DRM_IOCTL_XE_DEVICE_QUERY, &dq) < 0) {
++                q.why = card_why_errno("DRM_XE_DEVICE_QUERY_MEM_REGIONS read failed", errno);
++            } else {
++                const auto * mr = reinterpret_cast<const struct drm_xe_query_mem_regions *>(buf.data());
++                const size_t need = sizeof(struct drm_xe_query_mem_regions) +
++                                    (size_t) mr->num_mem_regions * sizeof(struct drm_xe_mem_region);
++                if (need > buf.size()) {
++                    q.why = "DRM_XE_DEVICE_QUERY_MEM_REGIONS reply is truncated";
++                } else {
++                    std::vector<XeRegion> rs;
++                    rs.reserve(mr->num_mem_regions);
++                    for (uint32_t i = 0; i < mr->num_mem_regions; ++i) {
++                        const struct drm_xe_mem_region & r = mr->mem_regions[i];
++                        rs.push_back(XeRegion{ r.mem_class, r.total_size, r.used });
++                    }
++                    if (vram_from_regions(rs, q.total, q.used)) {
++                        q.ok = true;
++                        if (!query_is_a_figure(q.used, q.total)) {
++                            q.ok = false;
++                            char b[192];
++                            std::snprintf(b, sizeof(b), "DRM_XE_DEVICE_QUERY_MEM_REGIONS reports used 0 with a total of %zu bytes: "
++                                          "the kernel's used is not a figure (no CAP_PERFMON)", q.total);
++                            q.why = b;
++                        }
++                    } else {
++                        q.why = "the query has no VRAM region";
++                    }
++                }
++            }
++        }
++    }
++#else
++    (void) fd;
++    q.why = "no drm/xe_drm.h at build";
++#endif
++    return q;
++}
++
++// The card's device-wide figure through the process's own render fd: the fdinfo scan finds a render
++// fd of the device's pdev (`pdev` is the OpenCL device's PCI address), the query answers for the whole
++// card. `dir` is injectable (a fixture directory); production passes /proc/self/fdinfo. `ok == false`
++// with `why` set is not a figure: the caller takes its next source.
++inline CardQuery card_used(const char * pdev, const char * dir = "/proc/self/fdinfo") {
++    FdinfoScan scan;
++    scan_fdinfo(dir, scan);
++    const FdinfoAgg agg = sum_fdinfo(scan, pdev);
++    CardQuery q = xe_query_card(agg.fd);
++    if (!q.ok) {
++        q.why = agg.why != nullptr ? std::string(agg.why) + "; " + q.why : q.why;
++    }
++    return q;
++}
++
++} // namespace ggml_card
+\ No newline at end of file
+diff --git a/ggml/src/ggml-opencl/ggml-opencl-mem-report.h b/ggml/src/ggml-opencl/ggml-opencl-mem-report.h
+new file mode 100644
+index 000000000..27f8ce8b2
+--- /dev/null
++++ b/ggml/src/ggml-opencl/ggml-opencl-mem-report.h
+@@ -0,0 +1,290 @@
++// ggml-opencl-mem-report.h - the OpenCL device's memory report as pure functions (no cl_ call, no backend
++// state), plus the reader that hands them the card's own resident figure.
++//
++// ggml reports a device's free memory and --fit plans the offload from it. OpenCL has no query for the
++// device memory that can still be handed out, so the report was the capacity less a 1 GiB margin. That
++// figure ignores everything already resident on the card - another process's buffers, this process's own -
++// so the fit plans an offload the device cannot hold and the load dies on a device OOM. While the card
++// answers with its device-wide resident figure, the report is the capacity less that figure; while nothing
++// answers (a driver without a counter, a missing file, another OS) it is the margin fallback, the figure
++// this report carried before.
++//
++// The reader takes the figure from the first source that answers: the card's own region query
++// (ggml-opencl-card-query.h, the xe driver's device-wide used bytes), then a driver counter file, then a
++// card's device directory, then the card found by the device's PCI address.
++//
++// Reader paths are parameters and every one of them is a no-op on a host without the file, so a
++// device-free test reads fixture files and a CPU-only host behaves exactly as before.
++#ifndef GGML_OPENCL_MEM_REPORT_H
++#define GGML_OPENCL_MEM_REPORT_H
++
++#include <stddef.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#if defined(__linux__)
++#include <dirent.h>
++#endif
++
++enum ggml_cl_mem_source {
++    GGML_CL_MEM_SOURCE_MEASURED = 0,   // the capacity less the card's resident figure
++    GGML_CL_MEM_SOURCE_CAPACITY = 1,   // the capacity less the margin: nothing to read
++};
++
++struct ggml_cl_mem_report {
++    size_t total_bytes;
++    size_t free_bytes;
++    size_t resident_bytes;             // 0 while the source is the capacity fallback
++    enum ggml_cl_mem_source source;
++    int    clamped;                    // the resident figure reached the total: free is 0, never negative
++};
++
++// the margin the fallback keeps: 1 GiB, the constant the report subtracted before
++static inline size_t ggml_cl_mem_margin(void) {
++    return ((size_t) 1) << 30;
++}
++
++// the fallback report: the capacity less the margin, floored at 0
++static inline struct ggml_cl_mem_report ggml_cl_mem_report_capacity(size_t total) {
++    const size_t margin = ggml_cl_mem_margin();
++    struct ggml_cl_mem_report r;
++
++    r.total_bytes    = total;
++    r.free_bytes     = total > margin ? total - margin : 0;
++    r.resident_bytes = 0;
++    r.source         = GGML_CL_MEM_SOURCE_CAPACITY;
++    r.clamped        = 0;
++    return r;
++}
++
++// the measured report: the capacity less the resident figure. A resident figure at or above the total -
++// a card shared with a driver whose allocation the total does not count - clamps free to 0.
++static inline struct ggml_cl_mem_report ggml_cl_mem_report_resident(size_t total, size_t resident) {
++    struct ggml_cl_mem_report r;
++
++    r.total_bytes    = total;
++    r.resident_bytes = resident;
++    r.source         = GGML_CL_MEM_SOURCE_MEASURED;
++    r.clamped        = resident >= total && total > 0;
++    r.free_bytes     = resident < total ? total - resident : 0;
++    return r;
++}
++
++// the report from a reading: `measured` says whether the resident figure was read, so a measured 0 is an
++// idle card (all of it free) and not a missing counter.
++static inline struct ggml_cl_mem_report ggml_cl_mem_report_make(size_t total, size_t resident, int measured) {
++    return measured ? ggml_cl_mem_report_resident(total, resident) : ggml_cl_mem_report_capacity(total);
++}
++
++// "free <n> MiB of <n> MiB, <measured|capacity fallback>", whole MiB truncated, plus the clamp's mark when
++// the resident figure reached the total. Returns the length snprintf would write.
++static inline int ggml_cl_mem_report_format(char * buf, size_t cap, const struct ggml_cl_mem_report * r) {
++    return snprintf(buf, cap, "free %zu MiB of %zu MiB, %s%s",
++                    r->free_bytes  >> 20,
++                    r->total_bytes >> 20,
++                    r->source == GGML_CL_MEM_SOURCE_MEASURED ? "measured" : "capacity fallback",
++                    r->clamped ? " (clamped at the capacity)" : "");
++}
++
++// One device counter: plain decimal bytes, trailing white space allowed. A missing file, an empty file, a
++// unit suffix, trailing text or a value above size_t is a failure (0) and never a silent byte count.
++static inline int ggml_cl_mem_read_counter(const char * path, size_t * out) {
++    if (path == nullptr || *path == '\0' || out == nullptr) {
++        return 0;
++    }
++
++    FILE * f = fopen(path, "r");
++    if (f == nullptr) {
++        return 0;
++    }
++    char line[64];
++    const char * got = fgets(line, sizeof(line), f);
++    fclose(f);
++    if (got == nullptr) {
++        return 0;
++    }
++
++    char * end = nullptr;
++    const unsigned long long n = strtoull(line, &end, 10);
++    if (end == line) {
++        return 0;
++    }
++    while (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r') {
++        ++end;
++    }
++    if (*end != '\0') {
++        return 0;
++    }
++#if SIZE_MAX < 0xffffffffffffffffull
++    if (n > (unsigned long long) SIZE_MAX) {
++        return 0;
++    }
++#endif
++    *out = (size_t) n;
++    return 1;
++}
++
++// The counters tried inside a card's device directory, in order. amdgpu publishes the device-wide resident
++// figure as mem_info_vram_used (a DEVICE_ATTR of amdgpu_vram_mgr.c, bytes). The xe driver that serves the
++// Arc cards publishes none under sysfs: xe_tile_sysfs.c has only vram_freq there and the TTM managers'
++// used figures sit in debugfs, root only. An xe card's figure comes from the region query instead
++// (ggml-opencl-card-query.h); without it that class reports the capacity fallback.
++static inline const char * ggml_cl_mem_counter_name(int idx) {
++    static const char * const names[] = { "mem_info_vram_used" };
++    const int n = (int) (sizeof(names) / sizeof(names[0]));
++    return idx >= 0 && idx < n ? names[idx] : nullptr;
++}
++
++// every path the reader may look at, and the card query's answer; a null or empty field is "not given"
++struct ggml_cl_mem_paths {
++    const char * sys_root;   // "/sys" unless overridden
++    const char * file;       // one counter file, tried after the card query
++    const char * dev_dir;    // one card's device directory
++    const char * bdf;        // "0000:06:00.0": the card found by the device's PCI address
++    size_t       card_bytes; // the card query's device-wide used figure (ggml-opencl-card-query.h)
++    int          card_measured;  // the card query answered; it wins over every file
++    const char * card_why;   // the card query's reason, for the log
++};
++
++struct ggml_cl_mem_reading {
++    size_t       bytes;
++    int          measured;
++    const char * why;        // a static string, for the log
++};
++
++// The card's device directory from the device's PCI address: <sys_root>/bus/pci/devices/<bdf>/drm/card*.
++// A PCI function carries at most one card; the first "card" entry wins (renderD* is not a card).
++static inline int ggml_cl_mem_card_device_dir(const char * sys_root, const char * bdf, char * out, size_t cap) {
++#if defined(__linux__)
++    char drm[512];
++    snprintf(drm, sizeof(drm), "%s/bus/pci/devices/%s/drm", sys_root, bdf);
++    DIR * d = opendir(drm);
++    if (d == nullptr) {
++        return 0;
++    }
++    int found = 0;
++    while (const struct dirent * e = readdir(d)) {
++        if (strncmp(e->d_name, "card", 4) != 0) {
++            continue;
++        }
++        snprintf(out, cap, "%s/%s/device", drm, e->d_name);
++        found = 1;
++        break;
++    }
++    closedir(d);
++    return found;
++#else
++    (void) sys_root;
++    (void) bdf;
++    (void) out;
++    (void) cap;
++    return 0;
++#endif
++}
++
++// the first counter of a device directory that reads: 1 and the bytes, else 0
++static inline int ggml_cl_mem_read_dir(const char * dir, size_t * out) {
++    if (dir == nullptr || *dir == '\0') {
++        return 0;
++    }
++    char path[900];
++    for (int i = 0; ; ++i) {
++        const char * name = ggml_cl_mem_counter_name(i);
++        if (name == nullptr) {
++            return 0;
++        }
++        snprintf(path, sizeof(path), "%s/%s", dir, name);
++        if (ggml_cl_mem_read_counter(path, out)) {
++            return 1;
++        }
++    }
++}
++
++// The resident figure from the first source that answers: the card's own region query (the driver's
++// device-wide used figure), the explicit counter file, the device directory, the card found by the PCI
++// address. Nothing answers: measured 0 and bytes 0, so the caller reports the capacity fallback, exactly
++// as before this report existed.
++static inline struct ggml_cl_mem_reading ggml_cl_mem_read_resident(const struct ggml_cl_mem_paths * p) {
++    struct ggml_cl_mem_reading rd;
++
++    rd.bytes    = 0;
++    rd.measured = 0;
++    rd.why      = "no device counter path";
++    if (p == nullptr) {
++        return rd;
++    }
++
++    if (p->card_measured) {
++        rd.bytes    = p->card_bytes;
++        rd.measured = 1;
++        rd.why      = p->card_why != nullptr && *p->card_why != '\0' ? p->card_why : "the card's region query";
++        return rd;
++    }
++    if (p->card_why != nullptr && *p->card_why != '\0') {
++        rd.why = p->card_why;   // no figure, but the log says why
++    }
++
++    if (p->file != nullptr && *p->file != '\0') {
++        if (ggml_cl_mem_read_counter(p->file, &rd.bytes)) {
++            rd.measured = 1;
++            rd.why      = "the counter file";
++            return rd;
++        }
++        rd.why = "the counter file does not read";
++    }
++
++    if (ggml_cl_mem_read_dir(p->dev_dir, &rd.bytes)) {
++        rd.measured = 1;
++        rd.why      = "the card's device directory";
++        return rd;
++    }
++
++    if (p->bdf != nullptr && *p->bdf != '\0') {
++        const char * root = p->sys_root != nullptr && *p->sys_root != '\0' ? p->sys_root : "/sys";
++        char dir[800];
++        if (ggml_cl_mem_card_device_dir(root, p->bdf, dir, sizeof(dir))) {
++            if (ggml_cl_mem_read_dir(dir, &rd.bytes)) {
++                rd.measured = 1;
++                rd.why      = "the card found by the device's PCI address";
++                return rd;
++            }
++            rd.why = "no counter in the card's device directory";
++        } else if (p->dev_dir == nullptr) {
++            rd.why = "no card on the device's PCI address";
++        }
++    }
++
++    return rd;
++}
++
++// the production paths: the environment overrides win, then the PCI address the device reports
++static inline struct ggml_cl_mem_paths ggml_cl_mem_paths_default(const char * bdf) {
++    const char * root = getenv("GGML_OPENCL_MEM_SYS_ROOT");
++    const char * file = getenv("GGML_OPENCL_MEM_COUNTER_FILE");
++    const char * dir  = getenv("GGML_OPENCL_MEM_COUNTER_DIR");
++    struct ggml_cl_mem_paths p;
++
++    p.sys_root      = root != nullptr && *root != '\0' ? root : "/sys";
++    p.file          = file != nullptr && *file != '\0' ? file : nullptr;
++    p.dev_dir       = dir  != nullptr && *dir  != '\0' ? dir  : nullptr;
++    p.bdf           = bdf  != nullptr && *bdf  != '\0' ? bdf  : nullptr;
++    p.card_bytes    = 0;
++    p.card_measured = 0;
++    p.card_why      = nullptr;
++    return p;
++}
++
++// the report the backend hands out: the card's counter where it reads, else the capacity fallback
++static inline struct ggml_cl_mem_report ggml_cl_mem_report_read(size_t total, const struct ggml_cl_mem_paths * paths,
++                                                               struct ggml_cl_mem_reading * reading) {
++    const struct ggml_cl_mem_reading rd = ggml_cl_mem_read_resident(paths);
++
++    if (reading != nullptr) {
++        *reading = rd;
++    }
++    return ggml_cl_mem_report_make(total, rd.bytes, rd.measured);
++}
++
++#endif // GGML_OPENCL_MEM_REPORT_H
+\ No newline at end of file
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 74e9ffbc7..853a8f023 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -25,6 +25,8 @@
+ #include "ggml-opencl-fusions.h"   // 0286: the trace's fusion catalogue and each fusion's state in a run, pure (CPU-testable)
+ #include "ggml-opencl-f16-nc.h"   // 0400: the few-column F16 / BF16 matvec's route and launches, pure (CPU-testable)
+ #include "ggml-opencl-f32-nc.h"   // 0401: the F32 skinny path's GEMV route over 1-15 columns, pure (CPU-testable)
++#include "ggml-opencl-card-query.h"   // the kernel's device-wide VRAM figure, pure and injectable (CPU-testable)
++#include "ggml-opencl-mem-report.h"   // the device's memory report from the card's own figure, pure (CPU-testable)
+ #include <cstdarg>
+ #include <cstdio>
+ #include "ggml-backend-impl.h"
+@@ -749,6 +751,7 @@ struct ggml_backend_opencl_device_context {
+     std::regex *opfilter = nullptr; // regex of ops to not claim
+     std::string opfilter_str = ""; // regex string for opfilter
+     size_t global_mem_size = 0;
++    bool   memory_reported = false;   // the memory report's source is logged once per device
+ 
+     // Registry names, distinct per device so -dev / ggml_backend_dev_by_name can
+     // pick one: the first device keeps "GPUOpenCL" / "OpenCL", the others get
+@@ -25879,13 +25882,33 @@ static const char * ggml_backend_opencl_device_get_description(ggml_backend_dev_
+ static void ggml_backend_opencl_device_get_memory(ggml_backend_dev_t dev, size_t * free, size_t * total) {
+     ggml_backend_opencl_device_context * dev_ctx = (ggml_backend_opencl_device_context *) dev->context;
+ 
+-    static const size_t opencl_extra_margin = 1024ull*1024ull*1024ull;
+-
+-    // OpenCL does not provide reliable currently-free device memory.
+-    // Use total/global memory as a best-effort upper bound.
+-    // Improved safety: Reduce by a 1GiB extra margin for common --fit
+-    *total = dev_ctx->global_mem_size;
+-    *free  = *total > opencl_extra_margin ? *total - opencl_extra_margin : 0;
++    // OpenCL has no query for the device memory that can still be handed out, so the figure comes from the
++    // card itself, in this order: (a) the kernel's device-wide used bytes, DRM_XE_DEVICE_QUERY_MEM_REGIONS on
++    // a render fd of the device's PCI address that this process already holds (the xe driver publishes no
++    // sysfs counter, and `used` counts every client and the kernel's objects, not just this process);
++    // (b) the driver's sysfs counter (amdgpu's mem_info_vram_used), found by the device's PCI address;
++    // (c) the capacity less 1 GiB, the figure reported before. Each step no-ops where the host has nothing.
++    struct ggml_cl_mem_paths paths = ggml_cl_mem_paths_default(dev_ctx->pci_id.c_str());
++
++    const char * fdinfo_env = getenv("GGML_OPENCL_MEM_FDINFO_DIR");
++    const char * fdinfo_dir = fdinfo_env != nullptr && *fdinfo_env != '\0' ? fdinfo_env : "/proc/self/fdinfo";
++    const ggml_card::CardQuery card = ggml_card::card_used(dev_ctx->pci_id.c_str(), fdinfo_dir);
++    paths.card_measured = card.ok ? 1 : 0;
++    paths.card_bytes    = card.used;
++    paths.card_why      = card.why.c_str();
++
++    struct ggml_cl_mem_reading reading;
++    const struct ggml_cl_mem_report report = ggml_cl_mem_report_read(dev_ctx->global_mem_size, &paths, &reading);
++
++    *total = report.total_bytes;
++    *free  = report.free_bytes;
++
++    if (!dev_ctx->memory_reported) {
++        char text[160];
++        ggml_cl_mem_report_format(text, sizeof(text), &report);
++        GGML_LOG_INFO("ggml_opencl: %s: %s (%s)\n", dev_ctx->name.c_str(), text, reading.why);
++        dev_ctx->memory_reported = true;
++    }
+ }
+ 
+ static enum ggml_backend_dev_type ggml_backend_opencl_device_get_type(ggml_backend_dev_t dev) {
+diff --git a/src/llama-loan-book.h b/src/llama-loan-book.h
+index e93630462..1e8b5ef28 100644
+--- a/src/llama-loan-book.h
++++ b/src/llama-loan-book.h
+@@ -9,8 +9,10 @@
+ 
+ #include "ggml.h"
+ 
++#include "../ggml/src/ggml-opencl/ggml-opencl-card-query.h"   // the fdinfo scan and the xe region query
++
+ #include <algorithm>
+-#include <cerrno>   // round 22: the query's why carries errno
++#include <cerrno>
+ #include <chrono>
+ #include <cstddef>
+ #include <cstdint>
+@@ -19,17 +21,8 @@
+ #include <cstring>
+ #include <thread>
+ #include <unistd.h>   // round 13: the watchdog's line is one write(2), async-signal-safe
+-#include <dirent.h>
+ #include <string>
+ #include <vector>
+-#include <sys/ioctl.h>   // round 21: DRM_XE_DEVICE_QUERY_MEM_REGIONS on the xe render fd
+-
+-#if __has_include(<drm/xe_drm.h>)
+-#include <drm/xe_drm.h>
+-#define LLAMA_LOAN_HAVE_XE_QUERY 1
+-#else
+-#define LLAMA_LOAN_HAVE_XE_QUERY 0
+-#endif
+ 
+ namespace llama_loan_book {
+ 
+@@ -192,171 +185,29 @@ inline size_t resolve_card_margin(const char * env) {
+     return (size_t) mib << 20;   // clamped above: the shift cannot wrap
+ }
+ 
+-// The process's own residency, read from /proc/self/fdinfo (round 20; round 24
+-// sums a device's clients). The xe driver reports the process's device-resident
+-// bytes there as `drm-resident-vram0`, per DRM client (`drm-client-id`) and
+-// device (`drm-pdev`); several render fds of one client repeat the same numbers,
+-// so the scan keeps one entry a client id. The OpenCL runtime opens TWO clients
+-// on one card in one process (a probe client and the real one, `measured-here`
+-// 2026-10-30, round 22's window), so a card's figure is the SUM over every
+-// distinct client id whose drm-pdev matches the device -- do not pick one
+-// client. The figure is the process's whole residency -- the OpenCL buffers, the
+-// runtime's kernels and scratch, the driver's objects, the bank-stream ring --
+-// which the ggml buffer sum cannot see. The ggml sum stays as the fallback and
+-// as the tripwire's reference.
+-struct FdinfoClient {
+-    long long   client_id = -1;
+-    int         fd        = -1;    // round 21: the render fd, for the kernel's region query
+-    std::string pdev;             // drm-pdev, "domain:bus:device.function"
+-    size_t      vram0     = 0;    // drm-resident-vram0 in bytes
+-    size_t      gtt       = 0;    // drm-resident-gtt in bytes (round 21's eviction guard)
+-};
+-
+-struct FdinfoScan {
+-    std::vector<FdinfoClient> clients;
+-    size_t entries = 0;           // xe entries read
+-    size_t deduped = 0;           // extra fds of a client already counted
+-};
+-
+-// One fdinfo value: "<n> KiB" (the driver's unit), also MiB, GiB, TiB or B. An
+-// unreadable value is 0, never a silent byte count. Round 22 adds TiB: a card
+-// above 1 TiB or a GTT figure reported in TiB would otherwise be read as raw
+-// bytes and understate the residency by a factor of 2^40.
+-inline size_t fdinfo_parse_bytes(const char * v) {
+-    if (v == nullptr) return 0;
+-    char * end = nullptr;
+-    const unsigned long long n = std::strtoull(v, &end, 10);
+-    if (end == v) return 0;
+-    while (*end == ' ' || *end == '\t') ++end;
+-    size_t shift = 0;
+-    if      (std::strncmp(end, "KiB", 3) == 0) shift = 10;
+-    else if (std::strncmp(end, "MiB", 3) == 0) shift = 20;
+-    else if (std::strncmp(end, "GiB", 3) == 0) shift = 30;
+-    else if (std::strncmp(end, "TiB", 3) == 0) shift = 40;
+-    else if (*end == 'B')                      shift = 0;
+-    else                                       shift = 0;
+-    if (shift != 0 && n > (SIZE_MAX >> shift)) return SIZE_MAX;
+-    return (size_t) n << shift;
+-}
+-
+-// A xe client's entry: drm-driver xe, a drm-client-id and drm-resident-vram0.
+-// Other drivers' fdinfo (i915, amdgpu) is not this rule's figure; it is skipped.
+-inline bool fdinfo_parse_file(const char * path, FdinfoClient & out) {
+-    std::FILE * f = std::fopen(path, "r");
+-    if (f == nullptr) return false;
+-    std::string driver, pdev;
+-    long long   cid = -1;
+-    size_t      vram0 = 0, gtt = 0;
+-    bool        has_cid = false, has_vram = false;
+-    char        line[512];
+-    while (std::fgets(line, sizeof(line), f) != nullptr) {
+-        char * colon = std::strchr(line, ':');
+-        if (colon == nullptr) continue;
+-        *colon = '\0';
+-        char * val = colon + 1;
+-        while (*val == ' ' || *val == '\t') ++val;
+-        char * e = val + std::strlen(val);
+-        while (e > val && (e[-1] == '\n' || e[-1] == '\r' || e[-1] == ' ' || e[-1] == '\t')) --e;
+-        *e = '\0';
+-        if      (std::strcmp(line, "drm-driver") == 0)        driver = val;
+-        else if (std::strcmp(line, "drm-pdev") == 0)          pdev = val;
+-        else if (std::strcmp(line, "drm-client-id") == 0)   { cid = std::atoll(val); has_cid = true; }
+-        else if (std::strcmp(line, "drm-resident-vram0") == 0) { vram0 = fdinfo_parse_bytes(val); has_vram = true; }
+-        else if (std::strcmp(line, "drm-resident-gtt") == 0)   { gtt   = fdinfo_parse_bytes(val); }
+-    }
+-    std::fclose(f);
+-    if (driver != "xe" || !has_cid || !has_vram) return false;
+-    out.client_id = cid;
+-    out.pdev      = pdev;
+-    out.vram0     = vram0;
+-    out.gtt       = gtt;
+-    return true;
+-}
+-
+-// The directory's xe entries, one a client id (two render fds of one client
+-// report the same residency; summing them would double it). `dir` is injectable
+-// so a device-free test can read a fake fdinfo directory; production passes
+-// /proc/self/fdinfo.
+-inline void scan_fdinfo(const char * dir, FdinfoScan & scan) {
+-    scan.clients.clear();
+-    scan.entries = 0;
+-    scan.deduped = 0;
+-    DIR * d = opendir(dir);
+-    if (d == nullptr) return;
+-    while (const dirent * e = readdir(d)) {
+-        char * end = nullptr;
+-        const long fd = std::strtol(e->d_name, &end, 10);
+-        if (end == e->d_name || *end != '\0' || fd < 0) continue;
+-        const std::string path = std::string(dir) + "/" + e->d_name;
+-        FdinfoClient c;
+-        if (!fdinfo_parse_file(path.c_str(), c)) continue;
+-        c.fd = (int) fd;   // /proc/self/fdinfo's entry name is the fd (round 21's query)
+-        ++scan.entries;
+-        bool merged = false;
+-        for (FdinfoClient & k : scan.clients) {
+-            if (k.client_id != c.client_id) continue;
+-            k.vram0 = std::max(k.vram0, c.vram0);
+-            k.gtt   = std::max(k.gtt,   c.gtt);
+-            if (k.pdev.empty()) k.pdev = c.pdev;
+-            ++scan.deduped;
+-            merged = true;
+-            break;
+-        }
+-        if (!merged) scan.clients.push_back(c);
+-    }
+-    closedir(d);
+-}
+-
+-// This OpenCL device's figure: every xe client in /proc/self is this process's,
+-// so the card's residency is the SUM of the distinct client ids whose drm-pdev
+-// is the device's (CL_DEVICE_PCI_BUS_INFO_KHR via the device props' device_id).
+-// Two clients on one pdev (the runtime's probe client and the real one) are two
+-// terms, not a conflict; dedupe is by client id alone (the scan's job). The
+-// ioctl is device-wide, so ANY render fd of that pdev answers it. One xe client
+-// is trivial; several with no device drm-pdev are the fallback, with a WARN.
+-struct FdinfoAgg {
+-    size_t      vram0   = 0;   // the sum over the device's clients
+-    size_t      gtt     = 0;   // the sum over the device's clients (the guard's baseline)
+-    int         fd      = -1;  // any render fd of the device's pdev, for the region query
+-    int         clients = 0;   // distinct client ids summed
+-    bool        measured = false;
+-    const char * why    = nullptr;
+-};
+-
+-inline FdinfoAgg sum_fdinfo(const FdinfoScan & scan, const char * pdev) {
+-    FdinfoAgg a;
+-    if (scan.clients.empty()) {
+-        a.why = "no xe client in the process's fdinfo";
+-        return a;
+-    }
+-    if (pdev == nullptr || *pdev == '\0') {
+-        if (scan.clients.size() == 1) {
+-            a.vram0    = scan.clients.front().vram0;
+-            a.gtt      = scan.clients.front().gtt;
+-            a.fd       = scan.clients.front().fd;
+-            a.clients  = 1;
+-            a.measured = true;
+-            a.why      = "one xe client";
+-        } else {
+-            a.why = "several xe clients and the OpenCL device reports no drm-pdev";
+-        }
+-        return a;
+-    }
+-    for (const FdinfoClient & c : scan.clients) {
+-        if (c.pdev.empty() || c.pdev != pdev) continue;
+-        a.vram0 += c.vram0;
+-        a.gtt   += c.gtt;
+-        if (a.fd < 0 || c.fd < a.fd) a.fd = c.fd;   // any fd of the pdev: the query is device-wide
+-        ++a.clients;
+-    }
+-    if (a.clients == 0) {
+-        a.why = "no xe client on the device's drm-pdev";
+-        return a;
+-    }
+-    a.measured = true;
+-    a.why = a.clients == 1 ? "drm-pdev match" : "the device's drm-pdev clients summed";
+-    return a;
+-}
++// ---- The card's own state (ggml-opencl-card-query.h) ----
++
++// The fdinfo scan, the card's device-wide region query and their helpers live in
++// the ggml-side header, so ggml's OpenCL memory report and this loan read the
++// same figure from one implementation (ggml/src/ggml-opencl/ggml-opencl-card-query.h).
++// The names below are this header's own, kept for the callers that were written
++// against them (llama-context.cpp, llama-expert-cache.cpp, arcint's
++// tests/test_loan_book.cpp).
++
++using ggml_card::CardQuery;
++using ggml_card::FdinfoAgg;
++using ggml_card::FdinfoClient;
++using ggml_card::FdinfoScan;
++using ggml_card::XeRegion;
++using ggml_card::card_why_errno;
++using ggml_card::fdinfo_parse_bytes;
++using ggml_card::fdinfo_parse_file;
++using ggml_card::kXeVramClass;
++using ggml_card::query_is_a_figure;
++using ggml_card::scan_fdinfo;
++using ggml_card::sum_fdinfo;
++using ggml_card::vram_from_regions;
++using ggml_card::xe_query_card;
+ 
+ // The figure the card rule uses and the tripwire. A matched client's vram0 below
+ // the ggml sum means the process's own buffers are already evicted to GTT (the
+@@ -379,133 +230,6 @@ inline ResidentRead read_resident(const FdinfoScan & scan, const char * pdev, si
+     }
+     return ResidentRead{ a.vram0, true, false, a.why };
+ }
+-
+-// ---- Round 21: the kernel's own card state, the eviction guard, the dirty mirror ----
+-
+-// The xe query's regions as plain data (one mem_class, its total and used). Kept
+-// outside the driver structs so a device-free test feeds the same rule a fake
+-// reply: tests/test_loan_book.cpp.
+-struct XeRegion {
+-    uint16_t mem_class = 0;
+-    uint64_t total     = 0;
+-    uint64_t used      = 0;
+-};
+-constexpr uint16_t kXeVramClass = 1;   // DRM_XE_MEM_REGION_CLASS_VRAM
+-
+-// Sum only VRAM regions. A reply with no VRAM region is a failed query (the
+-// rule has no figure), never a zero total that would pass every check.
+-inline bool vram_from_regions(const std::vector<XeRegion> & regions, size_t & total, size_t & used) {
+-    total = 0;
+-    used  = 0;
+-    bool any = false;
+-    for (const XeRegion & r : regions) {
+-        if (r.mem_class != kXeVramClass) continue;
+-        any = true;
+-        if (r.total > SIZE_MAX - total || r.used > SIZE_MAX - used) {
+-            total = used = SIZE_MAX;
+-            return true;
+-        }
+-        total += (size_t) r.total;
+-        used  += (size_t) r.used;
+-    }
+-    return any;
+-}
+-
+-// The kernel's device-wide figure, DRM_XE_DEVICE_QUERY_MEM_REGIONS on this
+-// process's xe render fd. `used` is the driver's ttm_resource_manager_usage --
+-// every client and the kernel's own VRAM objects, not a process's residency.
+-// `size == 0` asks the driver for the reply's size, then the same buffer is
+-// filled; a failed ioctl or a reply without VRAM is not a figure (the caller
+-// falls back to the per-process fdinfo figure). No perfmon capability is
+-// required on the served driver (campaign vram-user-space, `code`).
+-// Round 23: whether the kernel's used/total pair is a figure at all. used == 0
+-// with a total above it is the perfmon-less kernel's placeholder, not an empty
+-// card: the zero-margin rule would then fit every loan (campaign
+-// vram-user-space, `code`: the `if (perfmon_capable())` around used in older
+-// trees). No total, or a total of 0, is likewise no figure.
+-inline bool query_is_a_figure(size_t used, size_t total) {
+-    return total > 0 && used > 0;
+-}
+-
+-struct CardQuery {
+-    bool        ok    = false;
+-    size_t      total = 0;
+-    size_t      used  = 0;
+-    std::string why;   // round 23: own storage, so a copied query keeps its reason
+-};
+-
+-// A failed ioctl's reason with errno: "<what>: <strerror> (errno <n>)". A bare
+-// reason can hide ENOTTY, EPERM or EINVAL, which ask different next steps from
+-// the window. Round 23: the reason is a std::string, not a char buffer the
+-// struct points into -- a query is returned by value, and the old pointer kept
+-// pointing into the source's buffer after the copy.
+-inline std::string card_why_errno(const char * what, int err) {
+-    char buf[192];
+-    std::snprintf(buf, sizeof(buf), "%s: %s (errno %d)", what, std::strerror(err), err);
+-    return std::string(buf);
+-}
+-
+-inline CardQuery xe_query_card(int fd) {
+-    CardQuery q;
+-#if LLAMA_LOAN_HAVE_XE_QUERY
+-    if (fd < 0) {
+-        q.why = "no xe render fd";
+-    } else {
+-        struct drm_xe_device_query dq = {};
+-        dq.query = DRM_XE_DEVICE_QUERY_MEM_REGIONS;
+-        dq.size  = 0;
+-        if (ioctl(fd, DRM_IOCTL_XE_DEVICE_QUERY, &dq) < 0) {
+-            q.why = card_why_errno("DRM_XE_DEVICE_QUERY_MEM_REGIONS size probe failed", errno);
+-        } else if (dq.size < sizeof(struct drm_xe_query_mem_regions)) {
+-            q.why = "DRM_XE_DEVICE_QUERY_MEM_REGIONS reply is too small";
+-        } else {
+-            std::vector<char> buf(dq.size);
+-            dq.data = (uintptr_t) buf.data();
+-            if (ioctl(fd, DRM_IOCTL_XE_DEVICE_QUERY, &dq) < 0) {
+-                q.why = card_why_errno("DRM_XE_DEVICE_QUERY_MEM_REGIONS read failed", errno);
+-            } else {
+-                const auto * mr = reinterpret_cast<const struct drm_xe_query_mem_regions *>(buf.data());
+-                const size_t need = sizeof(struct drm_xe_query_mem_regions) +
+-                                    (size_t) mr->num_mem_regions * sizeof(struct drm_xe_mem_region);
+-                if (need > buf.size()) {
+-                    q.why = "DRM_XE_DEVICE_QUERY_MEM_REGIONS reply is truncated";
+-                } else {
+-                    std::vector<XeRegion> rs;
+-                    rs.reserve(mr->num_mem_regions);
+-                    for (uint32_t i = 0; i < mr->num_mem_regions; ++i) {
+-                        const struct drm_xe_mem_region & r = mr->mem_regions[i];
+-                        rs.push_back(XeRegion{ r.mem_class, r.total_size, r.used });
+-                    }
+-                    if (vram_from_regions(rs, q.total, q.used)) {
+-                        q.ok = true;
+-                        // Round 23: a used of 0 with a total above it is no figure.
+-                        // A kernel without CAP_PERFMON (the `if (perfmon_capable())`
+-                        // around used in older trees) reports 0, which would make the
+-                        // zero-margin rule vacuous: a loan would fit any card. Treat
+-                        // it as a failed query, so the fdinfo fallback with its margin
+-                        // decides, and one WARN says why.
+-                        if (!query_is_a_figure(q.used, q.total)) {
+-                            q.ok = false;
+-                            char b[192];
+-                            std::snprintf(b, sizeof(b), "DRM_XE_DEVICE_QUERY_MEM_REGIONS reports used 0 with a total of %zu bytes: "
+-                                          "the kernel's used is not a figure (no CAP_PERFMON); the fdinfo fallback decides", q.total);
+-                            q.why = b;
+-                        }
+-                    } else {
+-                        q.why = "the query has no VRAM region";
+-                    }
+-                }
+-            }
+-        }
+-    }
+-#else
+-    (void) fd;
+-    q.why = "no drm/xe_drm.h at build";
+-#endif
+-    return q;
+-}
+-
+-
+ // Round 22: what the card's used figure holds beyond this process's fdinfo
+ // residency -- the kernel's own VRAM objects and every other client (another
+ // process on the card). It is INFORMATION: `used` already contains those
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 13d52a60f..4f2e02208 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -291,6 +291,25 @@ if (GGML_OPENCL AND NOT GGML_BACKEND_DL)
+     add_test(NAME test-opencl-image-limit COMMAND $<TARGET_FILE:test-opencl-image-limit> ${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp)
+ endif()
+ 
++# the OpenCL device's memory report (ggml-opencl-mem-report.h: the pure rule and the card
++# figure's reader on fixture files; ggml-opencl-card-query.h: the fdinfo scan and the xe region
++# query on fixture directories) and the backend's wiring. Not gated on GGML_OPENCL: neither header
++# has a cl_ call, so a CPU-only build checks the rule too. Device-free.
++#
++# -DGGML_TEST_MEM_REPORT_RED=ON builds the red form: the test then also asserts today's rule (the
++# capacity less the 1 GiB margin, whatever is resident), which fails against the current header.
++option(GGML_TEST_MEM_REPORT_RED "Build test-opencl-mem-report as the red proof of today's memory rule" OFF)
++add_executable(test-opencl-mem-report test-opencl-mem-report.cpp)
++target_include_directories(test-opencl-mem-report PRIVATE
++    ${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl)
++target_compile_definitions(test-opencl-mem-report PRIVATE
++    GGML_OPENCL_SRC_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp")
++if (GGML_TEST_MEM_REPORT_RED)
++    target_compile_definitions(test-opencl-mem-report PRIVATE GGML_TEST_MEM_REPORT_RED)
++endif()
++add_test(NAME test-opencl-mem-report COMMAND $<TARGET_FILE:test-opencl-mem-report>)
++set_tests_properties(test-opencl-mem-report PROPERTIES LABELS unit)
++
+ # the generic copy kernels' destination coordinates (ggml-opencl-cpy-coords.h: the divisor
+ # magic and the carried walk) and the copy dispatch's kernel choice (ggml-opencl-cpy-route.h),
+ # plus a text audit of the kernels and the dispatch. Device-free.
+diff --git a/tests/test-opencl-mem-report.cpp b/tests/test-opencl-mem-report.cpp
+new file mode 100644
+index 000000000..8042f1f59
+--- /dev/null
++++ b/tests/test-opencl-mem-report.cpp
+@@ -0,0 +1,488 @@
++// the OpenCL device's memory report - the pure rule of ggml-opencl-mem-report.h and its reader on
++// fixture files. Device-free: it includes the header and the standard library only, names no device and
++// reads no real /sys entry (every path is a fixture in a temporary directory).
++//
++// The groups: `measured` is the report while the card's resident figure reads (the capacity less it, an
++// idle card all free, the clamp at the capacity, no negative free); `capacity` is the fallback the report
++// carried before this header (the capacity less the 1 GiB margin, floored at 0) and is what every
++// unreadable path yields; `mib` is the exact rendering; `reader` is the card query's answer first, then
++// the counter file, the device directory and the card found by the device's PCI address, each with its
++// missing and its broken fixture; `card` is the fdinfo scan on fixture directories; and `wiring` is the
++// backend's own text - it includes both headers and hands the report out.
++//
++// Today's rule proves itself red: a build configured with -DGGML_TEST_MEM_REPORT_RED (the cell's red
++// form) also asserts the capacity less the margin, whatever is resident, against
++// ggml_cl_mem_report_make(total, resident, measured = 1). On this header that fails; it would pass only
++// while make() ignores the reading. The default build carries no such check and is green.
++#include "ggml-opencl-card-query.h"
++#include "ggml-opencl-mem-report.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++
++#if !defined(_WIN32)
++#include <sys/stat.h>
++#include <unistd.h>
++#endif
++
++static int g_checks = 0;
++static int g_failed = 0;
++
++#define CHECK(cond, ...) do { ++g_checks; if (!(cond)) { ++g_failed; std::printf("FAIL: opencl mem report "); std::printf(__VA_ARGS__); std::printf("\n"); } } while (0)
++
++static const size_t MiB = (size_t) 1024 * 1024;
++static const size_t GiB = (size_t) 1024 * 1024 * 1024;
++
++// the report through the one entry the backend uses
++static struct ggml_cl_mem_report make(size_t total, size_t resident, int measured) {
++    return ggml_cl_mem_report_make(total, resident, measured);
++}
++
++// the paths from `ggml_cl_mem_paths_default`, with the four lookups given and the card figure unset
++static struct ggml_cl_mem_paths paths_of(const char * sys_root, const char * file, const char * dev_dir, const char * bdf) {
++    struct ggml_cl_mem_paths p = {};
++    p.sys_root = sys_root;
++    p.file     = file;
++    p.dev_dir  = dev_dir;
++    p.bdf      = bdf;
++    return p;
++}
++
++static const char * fmt(const struct ggml_cl_mem_report * r) {
++    static char buf[256];
++    ggml_cl_mem_report_format(buf, sizeof(buf), r);
++    return buf;
++}
++
++// ---------------------------------------------------------------------------------------------
++// the measured report: the capacity less the card's resident figure
++
++static void test_measured(void) {
++    const struct ggml_cl_mem_report r = make(36 * GiB, 24 * GiB, 1);
++
++    CHECK(r.total_bytes == 36 * GiB,                  "measured total %zu", r.total_bytes);
++    CHECK(r.resident_bytes == 24 * GiB,               "measured resident %zu", r.resident_bytes);
++    CHECK(r.free_bytes == 12 * GiB,                   "measured free %zu, want %zu", r.free_bytes, (size_t) (12 * GiB));
++    CHECK(r.source == GGML_CL_MEM_SOURCE_MEASURED,    "measured source %d", (int) r.source);
++    CHECK(r.clamped == 0,                             "measured clamp %d", r.clamped);
++    CHECK(std::strcmp(fmt(&r), "free 12288 MiB of 36864 MiB, measured") == 0, "measured text '%s'", fmt(&r));
++
++    // an idle card: a measured 0 is all of it free, not a missing counter
++    const struct ggml_cl_mem_report idle = make(36 * GiB, 0, 1);
++    CHECK(idle.free_bytes == 36 * GiB,                "idle free %zu", idle.free_bytes);
++    CHECK(idle.source == GGML_CL_MEM_SOURCE_MEASURED, "idle source %d", (int) idle.source);
++
++    // a card holding a little more than the margin: the figure is still measured
++    const struct ggml_cl_mem_report tight = make(36 * GiB, 35 * GiB, 1);
++    CHECK(tight.free_bytes == 1 * GiB,                "tight free %zu", tight.free_bytes);
++}
++
++// ---------------------------------------------------------------------------------------------
++// the fallback: today's figure, the capacity less the 1 GiB margin, floored at 0
++
++static void test_capacity(void) {
++    CHECK(ggml_cl_mem_margin() == GiB, "margin %zu", ggml_cl_mem_margin());
++
++    const struct ggml_cl_mem_report r = make(36 * GiB, 0, 0);
++    CHECK(r.source == GGML_CL_MEM_SOURCE_CAPACITY,    "capacity source %d", (int) r.source);
++    CHECK(r.free_bytes == 35 * GiB,                   "capacity free %zu, want %zu", r.free_bytes, (size_t) (35 * GiB));
++    CHECK(r.resident_bytes == 0,                      "capacity resident %zu", r.resident_bytes);
++    CHECK(r.clamped == 0,                             "capacity clamp %d", r.clamped);
++    CHECK(std::strcmp(fmt(&r), "free 35840 MiB of 36864 MiB, capacity fallback") == 0, "capacity text '%s'", fmt(&r));
++
++    // a resident figure that did not read changes nothing: the fallback is the same figure
++    const struct ggml_cl_mem_report unread = make(36 * GiB, 24 * GiB, 0);
++    CHECK(unread.free_bytes == 35 * GiB,              "unread free %zu", unread.free_bytes);
++    CHECK(unread.resident_bytes == 0,                 "unread resident %zu", unread.resident_bytes);
++    CHECK(unread.source == GGML_CL_MEM_SOURCE_CAPACITY, "unread source %d", (int) unread.source);
++
++    // a card smaller than the margin: free 0, never a wrapped size_t
++    const struct ggml_cl_mem_report small = make(512 * MiB, 0, 0);
++    CHECK(small.free_bytes == 0,                      "small free %zu", small.free_bytes);
++    const struct ggml_cl_mem_report empty = make(0, 0, 0);
++    CHECK(empty.free_bytes == 0,                      "empty free %zu", empty.free_bytes);
++    const struct ggml_cl_mem_report exact = make(GiB, 0, 0);
++    CHECK(exact.free_bytes == 0,                      "exact-margin free %zu", exact.free_bytes);
++}
++
++// ---------------------------------------------------------------------------------------------
++// the clamp: a resident figure at or above the total gives 0, never a negative free
++
++static void test_clamp(void) {
++    const struct ggml_cl_mem_report at = make(24 * GiB, 24 * GiB, 1);
++    CHECK(at.free_bytes == 0,   "clamp at free %zu", at.free_bytes);
++    CHECK(at.clamped == 1,      "clamp at %d", at.clamped);
++    CHECK(std::strcmp(fmt(&at), "free 0 MiB of 24576 MiB, measured (clamped at the capacity)") == 0,
++          "clamp at text '%s'", fmt(&at));
++
++    const struct ggml_cl_mem_report over = make(24 * GiB, 30 * GiB, 1);
++    CHECK(over.free_bytes == 0, "clamp over free %zu", over.free_bytes);
++    CHECK(over.clamped == 1,    "clamp over %d", over.clamped);
++    CHECK(over.resident_bytes == 30 * GiB, "clamp over resident %zu", over.resident_bytes);
++
++    // every resident figure above the total clamps; none of them wraps
++    const size_t total = 24 * GiB;
++    for (size_t step = 1; step <= 8; ++step) {
++        const struct ggml_cl_mem_report r = make(total, total + step * GiB, 1);
++        CHECK(r.free_bytes == 0 && r.clamped == 1, "clamp %zu: free %zu clamped %d", step, r.free_bytes, r.clamped);
++    }
++    // an empty card never reports a clamp
++    const struct ggml_cl_mem_report none = make(0, 0, 1);
++    CHECK(none.clamped == 0 && none.free_bytes == 0, "clamp none: free %zu clamped %d", none.free_bytes, none.clamped);
++}
++
++// ---------------------------------------------------------------------------------------------
++// the exact MiB rendering: whole MiB, truncated, plus the source's word
++
++static void test_mib(void) {
++    const struct ggml_cl_mem_report a = make(2048 * MiB, 1024 * MiB, 1);
++    CHECK(std::strcmp(fmt(&a), "free 1024 MiB of 2048 MiB, measured") == 0, "mib measured '%s'", fmt(&a));
++
++    const struct ggml_cl_mem_report b = make(2048 * MiB, 0, 0);
++    CHECK(std::strcmp(fmt(&b), "free 1024 MiB of 2048 MiB, capacity fallback") == 0, "mib capacity '%s'", fmt(&b));
++
++    // below one MiB the rendering is 0 MiB and not a rounded 1
++    const struct ggml_cl_mem_report c = make(3 * MiB + 12345, 0, 1);
++    CHECK(std::strcmp(fmt(&c), "free 3 MiB of 3 MiB, measured") == 0, "mib trunc '%s'", fmt(&c));
++
++    const struct ggml_cl_mem_report small = make(MiB - 1, 0, 1);
++    CHECK(std::strcmp(fmt(&small), "free 0 MiB of 0 MiB, measured") == 0, "mib sub '%s'", fmt(&small));
++
++    // the clamp's mark only where the figure was clamped
++    CHECK(std::strstr(fmt(&a), "clamped") == nullptr, "mib no-clamp mark '%s'", fmt(&a));
++
++    // a too small buffer is truncated by snprintf and never overruns
++    char tiny[8];
++    ggml_cl_mem_report_format(tiny, sizeof(tiny), &a);
++    CHECK(std::strlen(tiny) == 7, "mib tiny '%s' len %zu", tiny, std::strlen(tiny));
++}
++
++#ifdef GGML_TEST_MEM_REPORT_RED
++// ---------------------------------------------------------------------------------------------
++// today's rule, asserted: the capacity less the 1 GiB margin, whatever is resident. This group is the
++// RED proof - it fails on this header by construction and passes only while make() ignores the reading.
++
++static void test_today_rule_red(void) {
++    const struct ggml_cl_mem_report r = make(36 * GiB, 24 * GiB, 1);
++    CHECK(r.free_bytes == 35 * GiB, "today free %zu, want %zu", r.free_bytes, (size_t) (35 * GiB));
++    CHECK(r.source == GGML_CL_MEM_SOURCE_CAPACITY, "today source %d", (int) r.source);
++}
++#endif
++
++#if !defined(_WIN32)
++// ---------------------------------------------------------------------------------------------
++// the reader: the card query's answer, a counter file, a device directory, the card by PCI address
++
++static bool write_file(const char * path, const char * text) {
++    std::FILE * f = std::fopen(path, "w");
++    if (f == nullptr) {
++        return false;
++    }
++    std::fputs(text, f);
++    std::fclose(f);
++    return true;
++}
++
++static bool make_dir(const std::string & path) {
++    return mkdir(path.c_str(), 0700) == 0;
++}
++
++// a fixture card tree: <root>/bus/pci/devices/<bdf>/drm/<card>/device/<counter>
++static std::string fixture_tree(const std::string & root, const char * bdf, const char * card, const char * counter,
++                                const char * text) {
++    const std::string dev = root + "/bus/pci/devices/" + bdf;
++    make_dir(root);
++    make_dir(root + "/bus");
++    make_dir(root + "/bus/pci");
++    make_dir(root + "/bus/pci/devices");
++    make_dir(dev);
++    make_dir(dev + "/drm");
++    make_dir(dev + "/drm/" + card);
++    make_dir(dev + "/drm/" + card + "/device");
++    const std::string path = dev + "/drm/" + card + "/device/" + counter;
++    write_file(path.c_str(), text);
++    return path;
++}
++
++static void test_reader(void) {
++    char tmpl[] = "/tmp/ggml-cl-mem-report-XXXXXX";
++    const char * made = mkdtemp(tmpl);
++    if (made == nullptr) {
++        std::printf("FAIL: opencl mem report no temporary directory\n");
++        ++g_checks;
++        ++g_failed;
++        return;
++    }
++    const std::string tmp = made;
++
++    // (0) the card query's answer comes first and wins over every file; its absence is no figure, and its
++    // reason is carried into the log
++    {
++        const std::string file = tmp + "/counter_loses";
++        write_file(file.c_str(), "1073741824\n");
++        struct ggml_cl_mem_paths p = paths_of(nullptr, file.c_str(), nullptr, nullptr);
++        p.card_measured = 1;
++        p.card_bytes    = 8 * GiB;
++        p.card_why      = "the card's region query";
++        const struct ggml_cl_mem_reading rd = ggml_cl_mem_read_resident(&p);
++        CHECK(rd.measured == 1 && rd.bytes == 8 * GiB, "reader card measured %d bytes %zu", rd.measured, rd.bytes);
++        CHECK(std::strcmp(rd.why, "the card's region query") == 0, "reader card why '%s'", rd.why);
++        const struct ggml_cl_mem_report r = ggml_cl_mem_report_read(36 * GiB, &p, nullptr);
++        CHECK(r.source == GGML_CL_MEM_SOURCE_MEASURED && r.free_bytes == 28 * GiB,
++              "reader card report source %d free %zu", (int) r.source, r.free_bytes);
++
++        // no answer: the files decide, and the query's reason stays the log's first word
++        p.card_measured = 0;
++        p.card_bytes    = 0;
++        p.card_why      = "no xe render fd";
++        const struct ggml_cl_mem_reading f = ggml_cl_mem_read_resident(&p);
++        CHECK(f.measured == 1 && f.bytes == GiB, "reader card-absent measured %d bytes %zu", f.measured, f.bytes);
++
++        p.file = nullptr;
++        const struct ggml_cl_mem_reading none = ggml_cl_mem_read_resident(&p);
++        CHECK(none.measured == 0 && std::strcmp(none.why, "no xe render fd") == 0,
++              "reader card-fallback measured %d why '%s'", none.measured, none.why);
++    }
++
++    // (1) one counter file: plain bytes read, a suffix and an empty file refused
++    {
++        const std::string ok = tmp + "/counter_ok";
++        write_file(ok.c_str(), "25769803776\n");
++        struct ggml_cl_mem_paths p = paths_of(nullptr, ok.c_str(), nullptr, nullptr);
++        const struct ggml_cl_mem_reading rd = ggml_cl_mem_read_resident(&p);
++        CHECK(rd.measured == 1, "reader file measured %d", rd.measured);
++        CHECK(rd.bytes == 24 * GiB, "reader file bytes %zu", rd.bytes);
++
++        const std::string suffix = tmp + "/counter_suffix";
++        write_file(suffix.c_str(), "12 GiB\n");        // the fdinfo grammar is not a sysfs figure
++        p.file = suffix.c_str();
++        const struct ggml_cl_mem_reading bad = ggml_cl_mem_read_resident(&p);
++        CHECK(bad.measured == 0 && bad.bytes == 0, "reader suffix measured %d bytes %zu", bad.measured, bad.bytes);
++
++        const std::string empty = tmp + "/counter_empty";
++        write_file(empty.c_str(), "");
++        p.file = empty.c_str();
++        const struct ggml_cl_mem_reading e = ggml_cl_mem_read_resident(&p);
++        CHECK(e.measured == 0 && e.bytes == 0, "reader empty measured %d bytes %zu", e.measured, e.bytes);
++
++        p.file = (tmp + "/counter_missing").c_str();
++        const struct ggml_cl_mem_reading m = ggml_cl_mem_read_resident(&p);
++        CHECK(m.measured == 0 && m.bytes == 0, "reader missing measured %d bytes %zu", m.measured, m.bytes);
++    }
++
++    // (2) a device directory: the counter beside the driver's other files
++    {
++        const std::string dir = tmp + "/card_device";
++        make_dir(dir);
++        write_file((dir + "/mem_info_vram_used").c_str(), "1073741824\n");
++        struct ggml_cl_mem_paths p = paths_of(nullptr, nullptr, dir.c_str(), nullptr);
++        const struct ggml_cl_mem_reading rd = ggml_cl_mem_read_resident(&p);
++        CHECK(rd.measured == 1 && rd.bytes == GiB, "reader dir measured %d bytes %zu", rd.measured, rd.bytes);
++
++        // the device's directory with the driver's files but no counter (the xe class): nothing reads
++        const std::string bare = tmp + "/card_device_bare";
++        make_dir(bare);
++        write_file((bare + "/uevent").c_str(), "DRIVER=xe\n");
++        p.dev_dir = bare.c_str();
++        const struct ggml_cl_mem_reading none = ggml_cl_mem_read_resident(&p);
++        CHECK(none.measured == 0 && none.bytes == 0, "reader bare measured %d bytes %zu", none.measured, none.bytes);
++        CHECK(none.why != nullptr, "reader bare why is null");
++    }
++
++    // (3) the card found by the PCI address: <root>/bus/pci/devices/<bdf>/drm/card*/device
++    {
++        const std::string root = tmp + "/sys";
++        fixture_tree(root, "0000:06:00.0", "card1", "mem_info_vram_used", "3221225472\n");
++        struct ggml_cl_mem_paths p = paths_of(root.c_str(), nullptr, nullptr, "0000:06:00.0");
++        const struct ggml_cl_mem_reading rd = ggml_cl_mem_read_resident(&p);
++        CHECK(rd.measured == 1 && rd.bytes == 3 * GiB, "reader bdf measured %d bytes %zu", rd.measured, rd.bytes);
++
++        // a render node alone is not a card
++        const std::string root2 = tmp + "/sys2";
++        fixture_tree(root2, "0000:07:00.0", "renderD128", "mem_info_vram_used", "3221225472\n");
++        p.sys_root = root2.c_str();
++        p.bdf = "0000:07:00.0";
++        const struct ggml_cl_mem_reading rn = ggml_cl_mem_read_resident(&p);
++        CHECK(rn.measured == 0 && rn.bytes == 0, "reader render measured %d bytes %zu", rn.measured, rn.bytes);
++
++        // a card whose device directory has no counter
++        const std::string root3 = tmp + "/sys3";
++        fixture_tree(root3, "0000:08:00.0", "card0", "uevent", "DRIVER=xe\n");
++        p.sys_root = root3.c_str();
++        p.bdf = "0000:08:00.0";
++        const struct ggml_cl_mem_reading nc = ggml_cl_mem_read_resident(&p);
++        CHECK(nc.measured == 0 && nc.bytes == 0, "reader no-counter measured %d bytes %zu", nc.measured, nc.bytes);
++
++        // a PCI address with no card at all
++        p.bdf = "0000:99:00.0";
++        const struct ggml_cl_mem_reading no = ggml_cl_mem_read_resident(&p);
++        CHECK(no.measured == 0 && no.bytes == 0, "reader no-card measured %d bytes %zu", no.measured, no.bytes);
++
++        // the whole report through the reader: a reading card and its absence
++        p.sys_root = root.c_str();
++        p.bdf = "0000:06:00.0";
++        const struct ggml_cl_mem_report hit = ggml_cl_mem_report_read(36 * GiB, &p, nullptr);
++        CHECK(hit.source == GGML_CL_MEM_SOURCE_MEASURED, "reader report source %d", (int) hit.source);
++        CHECK(hit.free_bytes == 33 * GiB, "reader report free %zu, want %zu", hit.free_bytes, (size_t) (33 * GiB));
++
++        p.bdf = "0000:99:00.0";
++        const struct ggml_cl_mem_report miss = ggml_cl_mem_report_read(36 * GiB, &p, nullptr);
++        CHECK(miss.source == GGML_CL_MEM_SOURCE_CAPACITY, "reader report miss source %d", (int) miss.source);
++        CHECK(miss.free_bytes == 35 * GiB, "reader report miss free %zu", miss.free_bytes);
++    }
++
++    // (4) no path at all: the report is the fallback the backend reported before this header
++    {
++        struct ggml_cl_mem_paths p = paths_of(tmp.c_str(), nullptr, nullptr, nullptr);
++        struct ggml_cl_mem_reading rd;
++        const struct ggml_cl_mem_report r = ggml_cl_mem_report_read(36 * GiB, &p, &rd);
++        CHECK(rd.measured == 0, "reader none measured %d", rd.measured);
++        CHECK(r.source == GGML_CL_MEM_SOURCE_CAPACITY && r.free_bytes == 35 * GiB,
++              "reader none source %d free %zu", (int) r.source, r.free_bytes);
++    }
++
++    // (5) the environment overrides: the counter file wins, an unset knob is the default
++    {
++        const std::string env = tmp + "/counter_env";
++        write_file(env.c_str(), "536870912\n");
++        setenv("GGML_OPENCL_MEM_COUNTER_FILE", env.c_str(), 1);
++        struct ggml_cl_mem_paths p = ggml_cl_mem_paths_default("0000:06:00.0");
++        const struct ggml_cl_mem_reading rd = ggml_cl_mem_read_resident(&p);
++        CHECK(rd.measured == 1 && rd.bytes == 512 * MiB, "reader env measured %d bytes %zu", rd.measured, rd.bytes);
++        CHECK(p.sys_root != nullptr && std::strcmp(p.sys_root, "/sys") == 0, "reader env sys root '%s'",
++              p.sys_root ? p.sys_root : "(null)");
++        unsetenv("GGML_OPENCL_MEM_COUNTER_FILE");
++        p = ggml_cl_mem_paths_default("");
++        CHECK(p.file == nullptr && p.bdf == nullptr, "reader env unset file '%s' bdf '%s'",
++              p.file ? p.file : "(null)", p.bdf ? p.bdf : "(null)");
++    }
++}
++// ---------------------------------------------------------------------------------------------
++// the card query: this process's xe clients from a fixture fdinfo directory
++
++static void test_card(void) {
++    char tmpl[] = "/tmp/ggml-cl-card-XXXXXX";
++    const char * made = mkdtemp(tmpl);
++    if (made == nullptr) {
++        std::printf("FAIL: opencl mem report no card temporary directory\n");
++        ++g_checks;
++        ++g_failed;
++        return;
++    }
++    const std::string dir = made;
++
++    // two render fds of one client repeat the same residency: one entry, one figure
++    const char * entry = "pos:\t0\nflags:\t02100002\n"
++                         "drm-driver:\txe\ndrm-client-id:\t7\ndrm-pdev:\t0000:03:00.0\n"
++                         "drm-resident-vram0:\t1048576 KiB\ndrm-resident-gtt:\t2048 KiB\n";
++    write_file((dir + "/3").c_str(), entry);
++    write_file((dir + "/4").c_str(), entry);
++    // another driver's entry is not this figure
++    write_file((dir + "/5").c_str(), "drm-driver:\ti915\ndrm-client-id:\t8\ndrm-pdev:\t0000:03:00.0\n"
++                                      "drm-resident-vram0:\t512 KiB\n");
++    // no fd name: not an fdinfo entry
++    write_file((dir + "/notes").c_str(), entry);
++
++    ggml_card::FdinfoScan scan;
++    ggml_card::scan_fdinfo(dir.c_str(), scan);
++    CHECK(scan.clients.size() == 1, "card clients %zu, want 1", scan.clients.size());
++    CHECK(scan.entries == 2, "card entries %zu, want 2", scan.entries);
++    CHECK(scan.deduped == 1, "card deduped %zu, want 1", scan.deduped);
++    CHECK(scan.clients.front().client_id == 7, "card client id %lld", scan.clients.front().client_id);
++    CHECK(scan.clients.front().vram0 == GiB,  "card vram0 %zu", scan.clients.front().vram0);
++    CHECK(scan.clients.front().gtt == 2 * MiB, "card gtt %zu", scan.clients.front().gtt);
++    // which of the two fds the directory lists first is the file system's choice; one entry keeps one
++    const int kept_fd = scan.clients.front().fd;
++    CHECK(kept_fd == 3 || kept_fd == 4, "card fd %d, want one of the two render fds", kept_fd);
++
++    // the pdev the device reports selects the client; another pdev is no figure
++    const ggml_card::FdinfoAgg agg = ggml_card::sum_fdinfo(scan, "0000:03:00.0");
++    CHECK(agg.measured && agg.vram0 == GiB && agg.fd == kept_fd, "card agg measured %d vram0 %zu fd %d (kept %d)",
++          (int) agg.measured, agg.vram0, agg.fd, kept_fd);
++    const ggml_card::FdinfoAgg other = ggml_card::sum_fdinfo(scan, "0000:04:00.0");
++    CHECK(!other.measured && other.why != nullptr, "card other measured %d why '%s'",
++          (int) other.measured, other.why != nullptr ? other.why : "(null)");
++
++    // no xe render fd: the query has no handle and says so
++    const ggml_card::CardQuery nofd = ggml_card::xe_query_card(-1);
++    CHECK(!nofd.ok && !nofd.why.empty(), "card nofd ok %d why '%s'", (int) nofd.ok, nofd.why.c_str());
++
++    // an empty directory holds no xe client
++    const std::string empty = dir + "/empty";
++    make_dir(empty);
++    ggml_card::FdinfoScan none;
++    ggml_card::scan_fdinfo(empty.c_str(), none);
++    CHECK(none.clients.empty() && none.entries == 0, "card empty clients %zu entries %zu",
++          none.clients.size(), none.entries);
++}
++#endif // !_WIN32
++
++// ---------------------------------------------------------------------------------------------
++// the backend's wiring: it includes the header and hands the report out
++
++static char * read_text(const char * path) {
++    std::FILE * f = std::fopen(path, "rb");
++    if (f == nullptr) {
++        return nullptr;
++    }
++    std::fseek(f, 0, SEEK_END);
++    const long n = std::ftell(f);
++    std::fseek(f, 0, SEEK_SET);
++    if (n <= 0) {
++        std::fclose(f);
++        return nullptr;
++    }
++    char * buf = (char *) std::malloc((size_t) n + 1);
++    const size_t got = std::fread(buf, 1, (size_t) n, f);
++    buf[got] = '\0';
++    std::fclose(f);
++    return buf;
++}
++
++#ifndef GGML_OPENCL_SRC_PATH
++#define GGML_OPENCL_SRC_PATH "ggml/src/ggml-opencl/ggml-opencl.cpp"
++#endif
++
++static void test_wiring(void) {
++    char * src = read_text(GGML_OPENCL_SRC_PATH);
++    if (src == nullptr) {
++        std::printf("FAIL: opencl mem report cannot read %s\n", GGML_OPENCL_SRC_PATH);
++        ++g_checks;
++        ++g_failed;
++        return;
++    }
++
++    CHECK(std::strstr(src, "#include \"ggml-opencl-mem-report.h\"") != nullptr,
++          "wiring: the backend does not include the header");
++    CHECK(std::strstr(src, "ggml_cl_mem_report_read(") != nullptr,
++          "wiring: the backend does not hand the report out");
++    CHECK(std::strstr(src, "#include \"ggml-opencl-card-query.h\"") != nullptr,
++          "wiring: the backend does not include the card query's header");
++    CHECK(std::strstr(src, "ggml_card::card_used(") != nullptr,
++          "wiring: the backend does not ask the card query");
++    // the constant subtraction of the report is gone: the margin lives in the header alone
++    CHECK(std::strstr(src, "opencl_extra_margin") == nullptr,
++          "wiring: the backend still subtracts a margin of its own");
++    std::free(src);
++}
++
++int main(void) {
++    test_measured();
++    test_capacity();
++    test_clamp();
++    test_mib();
++#ifdef GGML_TEST_MEM_REPORT_RED
++    test_today_rule_red();
++#endif
++#if !defined(_WIN32)
++    test_reader();
++    test_card();
++#endif
++    test_wiring();
++
++    std::printf("opencl mem report: %d checks, %d failed\n", g_checks, g_failed);
++
++    return g_failed ? 1 : 0;
++}
+\ No newline at end of file

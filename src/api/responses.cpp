@@ -1,10 +1,13 @@
 #include "api/responses.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include "api/error.h"
@@ -33,6 +36,13 @@ HttpResult invalid(std::string message, std::string param = {}) {
                                            "invalid_request", param)};
 }
 
+// The chat table's reason for the same field name, so both surfaces say one
+// thing; the caller's fallback is used only if the field is absent there.
+std::string refused_reason(const char* field, const char* fallback) {
+    const char* r = request_field_refusal_reason(field);
+    return r != nullptr ? r : fallback;
+}
+
 HttpResult unsupported(std::string message, std::string param) {
     return HttpResult{400, responses_error(std::move(message), "invalid_request",
                                            "unsupported_parameter", param)};
@@ -48,7 +58,8 @@ bool known_top_level(std::string_view key) {
         "frequency_penalty", "parallel_tool_calls", "stream", "stream_options",
         "background", "max_output_tokens", "max_tool_calls", "reasoning",
         "safety_identifier", "prompt_cache_key", "truncation", "instructions",
-        "store", "service_tier", "top_logprobs", "arcint"};
+        "store", "service_tier", "top_logprobs", "response_format", "logprobs",
+        "n", "arcint"};
     for (const char* k : kKnown) if (key == k) return true;
     return false;
 }
@@ -507,6 +518,14 @@ std::optional<HttpResult> read_arcint(const json& v, ResponseRequest& req) {
             req.timings = it.value().get<bool>();
             continue;
         }
+        if (it.key() == "return_output_ids") {
+            if (!it.value().is_boolean())
+                return invalid("arcint.return_output_ids must be a boolean",
+                               "arcint.return_output_ids");
+            req.has_return_output_ids = true;
+            req.return_output_ids     = it.value().get<bool>();
+            continue;
+        }
         if (it.key() == "preserve_thinking") {
             if (!it.value().is_boolean())
                 return invalid("arcint.preserve_thinking must be a boolean",
@@ -653,6 +672,36 @@ std::optional<HttpResult> parse_response_request(const json& body, ResponseReque
     if (body.contains("text")) {
         if (auto err = read_text(body["text"], req)) return err;
     }
+
+    // The OpenAI SDK's defaults, on this surface too: response_format
+    // {"type":"text"}, logprobs false, n 1, and top_logprobs null or 0. The
+    // values that would change the output stay refused, by their own names.
+    if (body.contains("response_format") && !body["response_format"].is_null()) {
+        const json& rf = body["response_format"];
+        if (!rf.is_object()) return invalid("response_format must be an object or null", "response_format");
+        const std::string type = rf.value("type", std::string());
+        if (type == "json_object" || type == "json_schema") {
+            return unsupported("response_format is not served: " +
+                                   refused_reason("response_format",
+                                                  "JSON-mode output is not served"),
+                               "response_format");
+        }
+        if (type != "text") return invalid("response_format.type must be text", "response_format");
+    }
+    if (body.contains("logprobs") && !body["logprobs"].is_null()) {
+        if (!body["logprobs"].is_boolean()) return invalid("logprobs must be a boolean or null", "logprobs");
+        if (body["logprobs"].get<bool>()) {
+            return unsupported("logprobs is not served: " +
+                                   refused_reason("logprobs", "this build returns no token probabilities"),
+                               "logprobs");
+        }
+    }
+    if (body.contains("n") && !body["n"].is_null()) {
+        if (!body["n"].is_number_integer()) return invalid("n must be an integer or null", "n");
+        if (body["n"].get<int64_t>() != 1) {
+            return unsupported("n must be 1: one slot serves one sequence", "n");
+        }
+    }
     if (body.contains("reasoning")) {
         if (auto err = read_reasoning(body["reasoning"], req)) return err;
     }
@@ -797,9 +846,16 @@ std::optional<HttpResult> parse_response_request(const json& body, ResponseReque
         return unsupported("max_tool_calls is not served in 1.3.0: no cross-call counting exists "
                            "(docs/campaigns/feyntalk.md Scope)", "max_tool_calls");
     }
-    if (body.contains("top_logprobs")) {
-        return unsupported("top_logprobs is not served in 1.3.0: logprobs are absent from this "
-                           "surface (docs/campaigns/feyntalk.md Scope)", "top_logprobs");
+    if (body.contains("top_logprobs") && !body["top_logprobs"].is_null()) {
+        if (!body["top_logprobs"].is_number_integer()) {
+            return invalid("top_logprobs must be an integer or null", "top_logprobs");
+        }
+        if (body["top_logprobs"].get<int64_t>() != 0) {
+            return unsupported("top_logprobs is not served: " +
+                                   refused_reason("top_logprobs",
+                                                  "this build returns no token probabilities"),
+                               "top_logprobs");
+        }
     }
     if (body.contains("arcint")) {
         if (auto err = read_arcint(body["arcint"], req)) return err;
@@ -931,6 +987,28 @@ std::vector<ChatMessage> assistant_turns_of(const nlohmann::json& output_items) 
         }
     }
     return out;
+}
+
+// docs/campaigns/feyntalk.md "Stored output_ids" (on the qfndev branch): why a continuation is tokenized whole. One INFO
+// line a process for each reason (at most three a process); the splice prints
+// nothing.
+enum class OutIdsFallback { NoIds = 0, Truncated = 1, RenderDiffers = 2 };
+
+void note_outids_fallback(OutIdsFallback why, const std::string& prev_id) {
+    static const char* const kWords[3] = {"no-ids", "truncated", "render-differs"};
+    static std::atomic<bool> logged[3];
+    const int k = static_cast<int>(why);
+#if ARCINT_OUTIDS_RED == 6
+    (void)logged;
+    const bool first = true;   // red case 6 (M-f): the line on every fallback
+#else
+    const bool first = !logged[k].exchange(true, std::memory_order_relaxed);
+#endif
+    if (!first) return;
+    log::info("req",
+              "continuation re-tokenized, stored output ids not used: %s (previous_response_id %s); "
+              "logged once a process for this reason",
+              kWords[k], prev_id.c_str());
 }
 
 }  // namespace
@@ -1075,6 +1153,66 @@ std::optional<HttpResult> prepare_response(const Context& ctx, ResponseRequest r
                                      "engine's differ", "arcint.render.prompt_sha256");
         }
     }
+    // docs/campaigns/feyntalk.md "Stored output_ids" (on the qfndev branch): a continuation serves the stored prompt's
+    // ids, then the ids the model emitted for the stored turn, then the rest of
+    // this turn's render tokenized on its own -- when the stored ids are
+    // complete, no reasoning block was dropped, and the render starts with the
+    // stored prompt and the emitted text byte for byte. Otherwise the render
+    // stays tokenized whole, as before, and the reason is logged once.
+    if (stored) {
+        const std::string& now     = prep.chat.input.prompt;
+        const std::string& before  = stored->prompt;
+        const std::string& emitted = stored->output_text;
+#if ARCINT_OUTIDS_RED == 4
+        const bool has_ids = !stored->prompt_ids.empty();   // red case 4 (M-d)
+#else
+        const bool has_ids = !stored->prompt_ids.empty() && stored->output_ids_complete;
+#endif
+#if ARCINT_OUTIDS_RED == 3
+        const bool truncated = false;                       // red case 3 (M-c)
+#else
+        const bool truncated = stored->prompt_truncated || prep.chat.truncation.blocks_dropped > 0;
+#endif
+        const bool fits = now.size() >= before.size() + emitted.size();
+#if ARCINT_OUTIDS_RED == 2
+        const bool same = fits;                             // red case 2 (M-b)
+#else
+        const bool same = fits && now.compare(0, before.size(), before) == 0 &&
+                          now.compare(before.size(), emitted.size(), emitted) == 0;
+#endif
+        if (!has_ids) {
+            note_outids_fallback(OutIdsFallback::NoIds, prev_id);
+        } else if (truncated) {
+            note_outids_fallback(OutIdsFallback::Truncated, prev_id);
+        } else if (!same) {
+            note_outids_fallback(OutIdsFallback::RenderDiffers, prev_id);
+        } else {
+#if ARCINT_OUTIDS_RED == 5
+            note_outids_fallback(OutIdsFallback::NoIds, prev_id);   // red case 5 (M-e)
+#endif
+            std::vector<int> ids;
+#if ARCINT_OUTIDS_RED != 12
+            ids = stored->prompt_ids;                       // red case 12 (M-l) leaves them out
+#endif
+            ids.insert(ids.end(), stored->output_ids.begin(), stored->output_ids.end());
+            const std::vector<int> tail = ctx.backend->tokenizer().encode(
+                std::string_view(now).substr(before.size() + emitted.size()));
+            ids.insert(ids.end(), tail.begin(), tail.end());
+            // DESIGN §3.8 on the count served: the same refusal an overflowing
+            // render gets, and the chain eviction of a prepare 4xx.
+            const int n_ctx = lane_n_ctx(ctx, prep.chat.lane);
+            if (n_ctx > 0 && static_cast<int>(ids.size()) >= n_ctx) {
+                if (evict_on_error) evict_continuation(ctx, prev_id);
+                return translate_prepare_error(
+                    HttpResult{400, context_overflow(static_cast<int>(ids.size()), n_ctx)});
+            }
+#if ARCINT_OUTIDS_RED != 1
+            prep.chat.prompt_tokens         = static_cast<int>(ids.size());
+            prep.chat.input.prompt_ids_text = std::move(ids);   // red case 1 (M-a) keeps the render's ids
+#endif
+        }
+    }
+
     // One line for the quiet path too: a truncated turn's numbers, so an
     // operator reading the log knows what was served and what was dropped.
     if (prep.chat.truncation.blocks_dropped > 0) {
@@ -1152,42 +1290,84 @@ json response_resource(const ResponseRequest& req, const PreparedChat& prep,
     return body;
 }
 
+OutputIds output_ids_of(const std::vector<std::pair<std::string, int>>& segments) {
+    OutputIds out;
+    for (const auto& [text, id] : segments) {
+#if ARCINT_OUTIDS_RED != 7
+        if (id < 0) return OutputIds{};   // a part of a piece: the turn's ids are not complete
+#endif
+        out.ids.push_back(id);            // red case 7 (M-g) keeps a part's -1 as an id
+        out.text += text;
+    }
+    out.complete = true;
+    return out;
+}
+
+void add_output_ids(json& ext, const ResponseRequest& req, const OutputIds& out, bool stored,
+                    bool with_array) {
+#if ARCINT_OUTIDS_RED != 13
+    if (!req.has_return_output_ids) return;   // not sent: the resource is today's (generate.h)
+#endif
+#if ARCINT_OUTIDS_RED == 9
+    stored = true;                            // red case 9 (M-i)
+#endif
+    ext["v"]                 = 1;
+    ext["output_ids_stored"] = stored;
+    if (req.return_output_ids && with_array)
+        ext["output_ids"] = out.complete ? json(out.ids) : json(nullptr);
+}
+
 json response_resource(const ResponseRequest& req, const PreparedChat& prep,
-                       const ChatGeneration& gen) {
-    const bool completed = gen.reason == FinishReason::Stop;
+                       const ChatGeneration& gen, const OutputIds* out_ids, bool out_ids_stored) {
+    // --tool-call-cut item: a cut call at the turn's end makes the turn
+    // incomplete although the model stopped (spec: an incomplete item needs an
+    // incomplete response). Text mode keeps the base's statuses.
+    const bool cut_last = prep.tool_call_cut_item && gen.any_incomplete;
+    const bool completed = gen.reason == FinishReason::Stop && !cut_last;
 
     json output = json::array();
+    auto push_item = [&](json item) {
+        // Item mode: the terminal status goes to the last output item only,
+        // every earlier item is completed (spec §Items). Text mode: every item
+        // takes the turn's status, as the base does.
+        if (prep.tool_call_cut_item) {
+            for (json& prev : output) prev["status"] = "completed";
+            item["status"] = completed ? "completed" : "incomplete";
+        }
+        output.push_back(std::move(item));
+    };
     if (!gen.reasoning.empty()) {
-        output.push_back(json{{"type", "reasoning"},
-                              {"id", next_id("rs")},
-                              {"status", gen.reasoning_closed ? "completed" : item_status(gen.reason)},
-                              {"summary", json::array()},
-                              {"content",
-                               json::array({{{"type", "reasoning_text"},
-                                             {"text", gen.reasoning}}})}});
+        json item{{"type", "reasoning"},
+                  {"id", next_id("rs")},
+                  {"status", gen.reasoning_closed ? "completed" : item_status(gen.reason)},
+                  {"summary", json::array()},
+                  {"content",
+                   json::array({{{"type", "reasoning_text"},
+                                 {"text", gen.reasoning}}})}};
+        push_item(std::move(item));
     }
     // A message item for a real answer. A turn that produced only tool calls
     // or only reasoning has no message: the markup around the call is not an
     // answer (the chat route reports content null on that turn, not "").
     const bool has_answer = !text::trim(gen.content).empty();
     if (has_answer || (gen.calls.empty() && gen.reasoning.empty())) {
-        output.push_back(json{{"type", "message"},
-                              {"id", next_id("msg")},
-                              {"role", "assistant"},
-                              {"status", item_status(gen.reason)},
-                              {"content",
-                               json::array({{{"type", "output_text"},
-                                             {"annotations", json::array()},
-                                             {"text", gen.content}}})}});
+        push_item(json{{"type", "message"},
+                       {"id", next_id("msg")},
+                       {"role", "assistant"},
+                       {"status", item_status(gen.reason)},
+                       {"content",
+                        json::array({{{"type", "output_text"},
+                                      {"annotations", json::array()},
+                                      {"text", gen.content}}})}});
     }
     for (size_t i = 0; i < gen.calls.size(); ++i) {
         const ToolCall& c = gen.calls[i];
-        output.push_back(json{{"type", "function_call"},
-                              {"id", next_id("fc")},
-                              {"call_id", c.id.empty() ? log::format("call_%zu", i) : c.id},
-                              {"name", c.name},
-                              {"arguments", c.arguments},
-                              {"status", item_status(gen.reason)}});
+        push_item(json{{"type", "function_call"},
+                       {"id", next_id("fc")},
+                       {"call_id", c.id.empty() ? log::format("call_%zu", i) : c.id},
+                       {"name", c.name},
+                       {"arguments", c.arguments},
+                       {"status", item_status(gen.reason)}});
     }
 
     ResponseParts parts;
@@ -1195,11 +1375,13 @@ json response_resource(const ResponseRequest& req, const PreparedChat& prep,
     parts.status    = completed ? "completed" : "incomplete";
     if (!completed) {
         // Length is the token budget, Loop the guard, an Abort is a cancel
-        // (StopSignal never reaches the resource builder: it answers 503).
+        // (StopSignal never reaches the resource builder: it answers 503), and
+        // a Stop with a cut call: the block never closed (--tool-call-cut item).
         parts.incomplete_details =
             json{{"reason", gen.reason == FinishReason::Length ? "max_output_tokens"
                             : gen.reason == FinishReason::Loop ? "loop_guard_abort"
                             : gen.reason == FinishReason::Abort ? "cancelled"
+                            : cut_last ? "tool_call_unterminated"
                                                               : "max_output_tokens"}};
     }
     json ext = json{{"v", 1}};
@@ -1211,6 +1393,14 @@ json response_resource(const ResponseRequest& req, const PreparedChat& prep,
     // arcint.timings: the per-response timing object, only when the request
     // asked; the extension namespace is the spec-typed surface's own.
     if (req.timings) ext["timings"] = timings_json(gen.stats);
+    // arcint.return_output_ids: the turn's ids and whether they are stored
+    if (out_ids != nullptr) {
+#if ARCINT_OUTIDS_RED == 14
+        add_output_ids(ext, req, *out_ids, out_ids_stored, /*with_array=*/false);   // red case 14 (M-n)
+#else
+        add_output_ids(ext, req, *out_ids, out_ids_stored, /*with_array=*/true);
+#endif
+    }
     if (ext.size() > 1) parts.arcint_ext = std::move(ext);
     parts.output = std::move(output);
     parts.usage  = json{{"input_tokens", gen.stats.prompt_tokens},
@@ -1296,7 +1486,7 @@ HttpResult run_response(const Context& ctx, PreparedResponse& prep, int slot) {
     gen.stats  = stats;
     gen.reason = reason;
     gen.keep_parse_input = raw_trace_on();
-    finish_chat_generation(prep.chat, pieces, raw, gen);
+    finish_chat_generation(prep.chat, pieces, raw, gen, reason);
     if (raw_trace_on()) {
         RawTraceRecord r = raw_trace_record(prep.chat, "responses", false, finish_reason_name(reason), raw);
         r.reasoning      = gen.reasoning;
@@ -1306,10 +1496,14 @@ HttpResult run_response(const Context& ctx, PreparedResponse& prep, int slot) {
         r.content        = gen.content;
         raw_trace_write(r);
     }
-    json body = response_resource(prep.req, prep.chat, gen);
+    // docs/campaigns/feyntalk.md "Stored output_ids" (on the qfndev branch): the turn's ids, kept with the turn and, when
+    // the request asked (arcint.return_output_ids), on the body
+    const OutputIds out_ids = output_ids_of(pieces);
+    const bool      stored  = will_remember(ctx, prep) && out_ids.complete;
+    json body = response_resource(prep.req, prep.chat, gen, &out_ids, stored);
     // store=true retains the turn (default true; review R4's entries=0 makes
     // this a no-op inside the store). store=false keeps nothing.
-    remember(ctx, prep, body, slot);
+    remember(ctx, prep, body, slot, out_ids);
     return HttpResult{200, std::move(body)};
 }
 

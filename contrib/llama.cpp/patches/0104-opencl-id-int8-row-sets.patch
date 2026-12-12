@@ -1,19 +1,10 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Markus Fritsche <mfritsche@reauktion.de>
-Date: Fri, 6 Nov 2026 17:45:00 +0000
-Subject: [PATCH] 0104-opencl-id-int8-row-sets
-
----
- ggml/src/ggml-opencl/ggml-opencl.cpp             |  18 +-
- ggml/src/ggml-opencl/kernels/mul_mm_id_i8_sg8.cl | 244 +++++++++++++++++------
- tests/test-backend-ops.cpp                       |   3 +
- 3 files changed, 203 insertions(+), 62 deletions(-)
+0104: 0104-opencl-id-int8-row-sets
 
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index f1f1010..3d931ba 100644
+index a9ed705e7..fc8de5071 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -1216,6 +1216,7 @@ struct ggml_backend_opencl_context {
+@@ -1395,6 +1395,7 @@ struct ggml_backend_opencl_context {
      cl_kernel kernel_mul_mm_id_iq4_nl_i8_sg8 = nullptr;
      cl_kernel kernel_mul_mm_id_q4_K_i8_sg8   = nullptr;
      cl_kernel kernel_id_pack_i8_sg8          = nullptr;
@@ -21,7 +12,7 @@ index f1f1010..3d931ba 100644
      int       kq40_sg8_tm = 32, kq40_sg8_wg = 8;
      cl_kernel kernel_mul_mm_f16w_f16      = nullptr;   // F16 / BF16 weights on the XMX tiles
      cl_kernel kernel_mul_mm_q8_0_f16     = nullptr;   // Q8_0 code+scale on the same XMX tiles (0058)
-@@ -2717,7 +2718,16 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -4424,7 +4425,16 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
  #else
                      const std::string ids8_src = read_file("mul_mm_id_i8_sg8.cl");
  #endif
@@ -39,7 +30,7 @@ index f1f1010..3d931ba 100644
                      if (ids8_prog == nullptr) {
                          ggml_cl_downgrade("path=fallback reason=%s what=%s", "not-built", "id_i8_sg8"), GGML_LOG_WARN("ggml_opencl: int8 sub-group 8 expert GEMM not built; the fp16 tile takes MUL_MAT_ID\n");
                      } else {
-@@ -32515,6 +32525,10 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
+@@ -43316,6 +43326,10 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
                        backend_ctx->kernel_id_pack_i8_sg8 != nullptr && backend_ctx->kernel_quant_i8_sg8 != nullptr &&
                        !cache_src && ((ggml_backend_opencl_buffer_context *) ids8_w->buffer->context)->usm == nullptr &&
                        ne00 % 256 == 0 && ne01 % 8 == 0;
@@ -50,7 +41,7 @@ index f1f1010..3d931ba 100644
      // the tokens-as-a kernel (kernel_mul_mm_id2_*) beat the tile kernel at its
      // old tile (the coder's prefill on an A770 1,032 -> 1,231 t/s at 512
      // tokens). With its tile searched (2,4,2,2) the tile kernel is faster than
-@@ -32796,7 +32810,7 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
+@@ -43597,7 +43611,7 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
          CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &ne00));
          CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &ne01));
          const size_t wg8 = (size_t)backend_ctx->kq40_sg8_wg * 8;
@@ -60,7 +51,7 @@ index f1f1010..3d931ba 100644
          backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
          return true;
 diff --git a/ggml/src/ggml-opencl/kernels/mul_mm_id_i8_sg8.cl b/ggml/src/ggml-opencl/kernels/mul_mm_id_i8_sg8.cl
-index 4241d7c..0654a0f 100644
+index 4241d7cc1..0654a0f29 100644
 --- a/ggml/src/ggml-opencl/kernels/mul_mm_id_i8_sg8.cl
 +++ b/ggml/src/ggml-opencl/kernels/mul_mm_id_i8_sg8.cl
 @@ -60,6 +60,12 @@
@@ -408,10 +399,10 @@ index 4241d7c..0654a0f 100644
          }
      }
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 5408727..b17a14f 100644
+index a233cea8f..db26b2ace 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -11656,6 +11656,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -15026,6 +15026,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          test_cases.emplace_back(new test_mul_mat_id_dup(type_a, GGML_TYPE_F32, 8, 4, false, 64, 64, 256));
          test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 4, true, 64, 64, 256, 1.0f, 0, true));
          test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 4, 4, true, 50, 33, 256));
@@ -421,6 +412,3 @@ index 5408727..b17a14f 100644
      }
  
      // Q2_0 rows of 20 and 12 sub-blocks (4 lanes a row in the OpenCL low-bit matvec) and of 10 (16 lanes):
--- 
-2.47.3
-

@@ -1,7 +1,10 @@
+0130d: d kv stream paged verify post fa
+
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 65a342a94..4e47532f2 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -763,6 +763,24 @@ typedef void * (*ggml_cl_host_alloc_t)(cl_context, const cl_ulong *, size_t, cl_
+@@ -779,6 +779,24 @@ typedef void * (*ggml_cl_host_alloc_t)(cl_context, const cl_ulong *, size_t, cl_
  typedef cl_int (*ggml_cl_mem_free_t)(cl_context, void *);
  typedef cl_int (*ggml_cl_set_arg_ptr_t)(cl_kernel, cl_uint, const void *);
  
@@ -26,7 +29,7 @@ diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-op
  struct ggml_backend_opencl_context {
      int ref_count;
  
-@@ -1338,6 +1356,12 @@ struct ggml_backend_opencl_context {
+@@ -1518,6 +1536,12 @@ struct ggml_backend_opencl_context {
          int pre_chain_n = 0;
          int pre_issued = 0, pre_reused = 0, pre_recopied = 0;
          bool pre_head_dead_warned = false;   // 0129y: one line a process for the lead's early returns
@@ -39,7 +42,7 @@ diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-op
      } fa_paged;
      int             kq_mm_sg = 16;
      ggml_cl_kq_tile kq_mm_plain, kq_mm_id;
-@@ -11752,22 +11776,32 @@ static void ggml_cl_ngpt_fused(ggml_backend_t backend, ggml_tensor * const * n)
+@@ -15193,22 +15217,32 @@ static void ggml_cl_ngpt_fused(ggml_backend_t backend, ggml_tensor * const * n)
      backend_ctx->enqueue_ndrange_kernel(k, 1, gws, lws, y);
  }
  
@@ -75,7 +78,7 @@ diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-op
      g_fa_paged_totals = {};
  }
  
-@@ -11775,10 +11809,15 @@ static void ggml_cl_fewq_prepass(ggml_backend_opencl_context * ctx, const ggml_c
+@@ -15216,10 +15250,15 @@ static void ggml_cl_fewq_prepass(ggml_backend_opencl_context * ctx, const ggml_c
  // 0129n: defined below, used by graph_compute's chain walk
  static bool ggml_cl_fa_paged_overlap_on();
  static bool ggml_cl_fa_paged_verify_on();   // 0129z: the verify-only arm's totals
@@ -91,7 +94,7 @@ diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-op
      // 0129n: the graph's paged FA nodes, in dispatch order, for the overlap's one-layer lead
      if (ggml_cl_fa_paged_overlap_on()) {
          auto & o = backend_ctx->fa_paged;
-@@ -11806,8 +11845,10 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+@@ -15247,8 +15286,10 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
          g_fa_paged_totals.v_nodes    += o.v_nodes;
          g_fa_paged_totals.v_bytes    += o.v_bytes;
          g_fa_paged_totals.v_mismatch += o.v_mismatch;
@@ -102,7 +105,7 @@ diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-op
          o.last_n = (int) o.chain.size();
          o.pre_issued = o.pre_reused = o.pre_recopied = 0;
      }
-@@ -23747,6 +23788,15 @@ static bool ggml_cl_fa_paged_overlap_nowait() {
+@@ -30161,6 +30202,15 @@ static bool ggml_cl_fa_paged_overlap_nowait() {
      static const bool   on = e != nullptr && atoi(e) != 0;
      return on;
  }
@@ -118,7 +121,7 @@ diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-op
  
  // 0129n (C7): the streamed pages of `dst` from its USM host store into its ring on `cq`.
  // Consecutive plan rows whose ring rows are consecutive coalesce into ONE command, so a plan
-@@ -23941,7 +23991,7 @@ static bool ggml_cl_fa_paged_overlap_issue(ggml_backend_opencl_context * ctx, in
+@@ -30355,7 +30405,7 @@ static bool ggml_cl_fa_paged_overlap_issue(ggml_backend_opencl_context * ctx, in
      cl_event wl[2] = { nullptr, nullptr };
      cl_uint  nw = 0;
      cl_event mark = nullptr;
@@ -127,7 +130,7 @@ diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-op
      if (after_inputs) {
          CL_CHECK(clEnqueueMarkerWithWaitList(ctx->queue, 0, nullptr, &mark));
          CL_CHECK(clFlush(ctx->queue));
-@@ -24079,6 +24129,21 @@ __kernel void fa_paged_verify(__global const uchar * base, __global const int *
+@@ -30493,6 +30543,21 @@ __kernel void fa_paged_verify(__global const uchar * base, __global const int *
  }
  )";
  
@@ -149,7 +152,7 @@ diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-op
  static uint32_t ggml_cl_fa_paged_verify_hash(const void * p, size_t n, bool flip = false) {
      const unsigned char * b = (const unsigned char *) p;
      uint32_t h = 2166136261u;
-@@ -24090,7 +24155,8 @@ static void ggml_cl_fa_paged_verify(ggml_backend_opencl_context * ctx, const ggm
+@@ -30504,7 +30569,8 @@ static void ggml_cl_fa_paged_verify(ggml_backend_opencl_context * ctx, const ggm
          cl_mem k_buf, cl_mem v_buf, cl_ulong k_off, cl_ulong v_off, int ps, int rb, int rvb,
          size_t kb, size_t vb, const void * hk, const void * hv,
          const int32_t * pl, int64_t n_pages, int node) {
@@ -159,7 +162,7 @@ diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-op
      // 0129t: the plan index travels with the ring row. The copy loop takes ring row pl[p]
      // from hk + p*kb, p the PLAN index (0129n's enqueue_pages); compacting the rows alone
      // made the host side read page i of the store instead of the i-th page whose pl[p] >= 0,
-@@ -24100,16 +24166,7 @@ static void ggml_cl_fa_paged_verify(ggml_backend_opencl_context * ctx, const ggm
+@@ -30514,16 +30580,7 @@ static void ggml_cl_fa_paged_verify(ggml_backend_opencl_context * ctx, const ggm
      for (int64_t p = 0; p < n_pages; ++p) if (pl[p] >= 0) { rows.push_back(pl[p]); pages.push_back((int32_t) p); }
      if (rows.empty()) return;
      auto & o = ctx->fa_paged;
@@ -177,7 +180,7 @@ diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-op
      const uint32_t chunk = 4096;
      const int64_t nk = (int64_t) ((kb + chunk - 1) / chunk);
      const int64_t nv = (int64_t) ((vb + chunk - 1) / chunk);
-@@ -24182,6 +24239,144 @@ static void ggml_cl_fa_paged_verify(ggml_backend_opencl_context * ctx, const ggm
+@@ -30596,6 +30653,144 @@ static void ggml_cl_fa_paged_verify(ggml_backend_opencl_context * ctx, const ggm
      }
  }
  
@@ -322,7 +325,7 @@ diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-op
  static void ggml_cl_fa_kv_stream_pages(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * dst,
          cl_mem rk_aos_buf, cl_ulong rk_aos_off, cl_ulong rk_aos_nb1,
          cl_mem rv_aos_buf, cl_ulong rv_aos_off, cl_ulong rv_aos_nb1, int * overlap_parity, bool * overlap_copied) {
-@@ -24393,6 +24588,8 @@ static void ggml_cl_fa_kv_stream_pages(ggml_backend_opencl_context * backend_ctx
+@@ -30807,6 +31002,8 @@ static void ggml_cl_fa_kv_stream_pages(ggml_backend_opencl_context * backend_ctx
      // and bytes the FA reads, at the moment it runs.
      ggml_cl_fa_paged_verify(backend_ctx, dst, k_buf, v_buf, k_off, v_off, ps, (int) rb, (int) rvb,
              kb, vb, hk, hv, pl, n_pages, ov_node_out);
@@ -331,7 +334,7 @@ diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-op
      if (ov) {
          *overlap_parity = ov_node_out;
          *overlap_copied = true;
-@@ -26007,6 +26204,9 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -32436,6 +32633,9 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
          size_t merge_lws[3] = { merge_wg, 1, 1 };
          size_t merge_gws[3] = { merge_wg, (size_t)(n_head * n_batch), (size_t) n_q };
          backend_ctx->enqueue_ndrange_kernel(k_merge, 3, merge_gws, merge_lws, dst);
@@ -341,7 +344,7 @@ diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-op
          // 0129x: window 292's DEBUG arm printed 2,240 "commands (lead)" lines and not one
          // "next-graph lead" line, and every request-end summary read "0 reused, 0 re-copied":
          // this branch returns here, before the tail call below, and the served decode takes it
-@@ -26139,6 +26339,8 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -32568,6 +32768,8 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
          size_t global_work_size[] = { (size_t)((n_q + block_m - 1) / block_m) * wg_size, (size_t)(n_head * n_batch) };
          backend_ctx->enqueue_ndrange_kernel(kernel, 2, global_work_size, local_work_size, dst);
      }

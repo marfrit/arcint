@@ -51,6 +51,7 @@
 #include <fstream>
 #include <sstream>
 
+#include "exec/ftrace_phase.h"
 #include "exec/mtp_capture.h"
 #include "exec/mtp_trace.h"
 #include "exec/spec_state.h"
@@ -270,6 +271,10 @@ public:
     }
 
     size_t rows() const { return ids_.size(); }
+
+    // the head's row buffer on the card: allocated by ggml_backend_alloc_ctx_tensors, so it
+    // is not in llama_get_memory_breakdown and the spill guard counts it separately
+    size_t device_bytes() const { return buf_ != nullptr ? ggml_backend_buffer_get_size(buf_) : 0; }
 
     // `name` in `gguf` or, for a split GGUF (split.count > 1, shards named
     // <prefix>-0000k-of-0000N.gguf), in the shard that holds it; `g` stays
@@ -508,6 +513,9 @@ public:
 
     size_t head_rows() const { return head_ ? head_->rows() : 0; }
 
+    llama_context* draft_context() const override { return ctx_dft_; }
+    size_t draft_head_device_bytes() const override { return head_ ? head_->device_bytes() : 0; }
+
     int decode(const int* toks, size_t n, size_t pos, int seq, bool all_logits) override {
         const SpecPart p{ seq, toks, n, pos, all_logits };
         return decode_multi(&p, 1);
@@ -578,6 +586,7 @@ public:
             // (ARCINT_MTP_CAPTURE holds the skip off: the head's rows are what it records)
             const bool skip = head_ && !cap_;
             if (skip) llama_set_embeddings_nextn_skip(ctx_dft_, true);
+            const FtracePhase ftp(GGML_FTRACE_PHASE_MTP);
             const int rd = llama_process(ctx_dft_, LLAMA_PROCESS_TYPE_DECODE, bd_);
             if (skip) llama_set_embeddings_nextn_skip(ctx_dft_, false);
             if (rd != 0) return rd;
@@ -660,6 +669,7 @@ public:
                 }
                 if (!any) break;
             }
+            const FtracePhase ftp(GGML_FTRACE_PHASE_MTP);
             if (llama_process(ctx_dft_, LLAMA_PROCESS_TYPE_DECODE, bd_) != 0) {
                 if (i == 0)
                     for (size_t k = 0; k < n_parts; ++k)

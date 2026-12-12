@@ -1,17 +1,21 @@
 #include "core/chat.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <mutex>
+#include <set>
 #include <fstream>
 #include <sstream>
 
 #include <minja/chat-template.hpp>
 
 #include "core/reasoning.h"
+#include "core/toolcall.h"
 #include "core/markers.h"
 #include "util/log.h"
 #include "util/text.h"
@@ -175,6 +179,27 @@ std::optional<std::string> read_sampler(const json& b, SamplerOverrides& s) {
         if (auto e = integer("max_completion_tokens", s.max_tokens)) return e;
     }
 
+    // llama.cpp's older name for the token budget. -1 is llama.cpp's default
+    // ("unset") and leaves max_tokens alone; 0 means evaluate the prompt only
+    // and has no arcint equivalent, so it is refused. Explicit max_tokens wins.
+    if (!b.contains("n_predict") || b["n_predict"].is_null()) {
+    } else if (!b["n_predict"].is_number_integer()) {
+        return "n_predict must be an integer";
+    } else {
+        const int64_t v = b["n_predict"].get<int64_t>();
+        if (v == -1) {
+            // unset, as llama.cpp reads it
+        } else if (v < 1) {
+            const char* why = request_field_refusal_reason("n_predict");
+            return log::format("n_predict is not served: %s",
+                               why != nullptr ? why : "n_predict 0 is not served");
+        } else if (v > INT32_MAX) {
+            return "n_predict is out of range";
+        } else if (!s.max_tokens) {
+            s.max_tokens = static_cast<int>(v);
+        }
+    }
+
     if (b.contains("seed") && !b["seed"].is_null()) {
         if (!b["seed"].is_number_integer()) return "seed must be an integer";
         s.seed = static_cast<uint64_t>(b["seed"].get<int64_t>());
@@ -261,12 +286,224 @@ std::optional<std::string> read_stream(const json& b, bool& stream, bool& includ
     return std::nullopt;
 }
 
+// llama.cpp server's cache_prompt. True (the default) lets a request reuse
+// the lane's KV; false evaluates its prompt in full. A typed non-boolean is
+// refused rather than read as either.
+std::optional<std::string> read_cache_prompt(const json& b, bool& cache_prompt) {
+    if (!b.contains("cache_prompt") || b["cache_prompt"].is_null()) return std::nullopt;
+    if (!b["cache_prompt"].is_boolean()) return "cache_prompt must be a boolean";
+    cache_prompt = b["cache_prompt"].get<bool>();
+    return std::nullopt;
+}
+
+// The arcint extension namespace, shared by the chat and completions routes.
+// The one field both serve is `timings`; anything else is refused by name
+// rather than accepted and dropped. `v` is optional on these routes (the
+// Responses surface requires it); absent keeps today's body exactly.
+std::optional<std::string> read_arcint(const json& body, bool& timings) {
+    if (!body.contains("arcint") || body["arcint"].is_null()) return std::nullopt;
+    const json& a = body["arcint"];
+    if (!a.is_object()) return "arcint must be an object";
+    for (auto it = a.begin(); it != a.end(); ++it) {
+        if (it.key() == "timings") {
+            if (!it.value().is_boolean()) return "arcint.timings must be a boolean";
+            timings = it.value().get<bool>();
+            continue;
+        }
+        if (it.key() == "v") {
+            if (!it.value().is_number_integer() || it.value().get<int64_t>() != 1)
+                return "arcint.v must be 1 when it is sent";
+            continue;
+        }
+        return log::format("arcint.%s is not served in this build", it.key().c_str());
+    }
+    return std::nullopt;
+}
+
+// The fields benchmark clients send that this build does not serve and that
+// would change the result if dropped. The tree's pattern for an unsupported
+// option is a refusal by name (n > 1, `speed`, unknown `arcint.*`), not a
+// silent drop. Values at the field's own default change nothing and are
+// accepted. Fields this build does serve (seed, ignore_eos, stop,
+// stop_token_ids, top_k/top_p/min_p/temperature, penalties, max_tokens,
+// n_predict >= 1, echo) are read elsewhere and are not in this list.
+//
+// Every refusal's reason comes from request_field_refusals() below; the same
+// rows are listed in the release notes.
+
+bool is_positive_int(const json& v) { return v.is_number_integer() && v.get<int64_t>() > 0; }
+bool is_nonempty_string(const json& v) { return v.is_string() && !v.get<std::string>().empty(); }
+bool is_nonempty_array(const json& v) { return v.is_array() && !v.empty(); }
+bool is_nonempty_object(const json& v) { return v.is_object() && !v.empty(); }
+bool is_true(const json& v) { return v.is_boolean() && v.get<bool>(); }
+bool is_false(const json& v) { return v.is_boolean() && !v.get<bool>(); }
+bool any_present(const json&) { return true; }
+bool nonempty_array_or_string(const json& v) {
+    return (v.is_array() && !v.empty()) || (is_nonempty_string(v));
+}
+bool logit_bias_present(const json& v) {
+    return (v.is_object() && !v.empty()) || (v.is_array() && !v.empty());
+}
+bool not_text_response_format(const json& v) {
+    return !(v.is_object() && v.value("type", std::string()) == "text");
+}
+bool sigma_not_minus_one(const json& v) { return !v.is_number() || v.get<double>() != -1.0; }
+bool n_predict_refused(const json& v) {
+    if (!v.is_number_integer()) return true;
+    const int64_t n = v.get<int64_t>();
+    return n == 0 || n < -1;
+}
+bool logprobs_asks(const json& v) { return is_true(v) || is_positive_int(v); }
+bool best_of_not_one(const json& v) { return !v.is_number_integer() || v.get<int64_t>() != 1; }
+bool truncate_not_minus_one(const json& v) {
+    return !(v.is_number_integer() && v.get<int64_t>() == -1);
+}
+bool float_not_one(const json& v) { return !v.is_number() || v.get<double>() != 1.0; }
+bool float_not_zero(const json& v) { return !v.is_number() || v.get<double>() != 0.0; }
+bool int_not_zero(const json& v) { return !v.is_number_integer() || v.get<int64_t>() != 0; }
+
+// One warning per accepted-and-ignored field per process, naming the field: a
+// client that sends the field on every request does not fill the log.
+void warn_ignored_field_once(const char* field, const char* why) {
+    static std::mutex mu;
+    static std::set<std::string> seen;
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        if (!seen.insert(field).second) return;
+    }
+    log::warn("request", "%s is accepted and ignored: %s (this warning is printed once per process)",
+              field, why != nullptr ? why : "this build does not serve it");
+}
+
+std::optional<std::string> read_result_changing_fields(const json& b) {
+    struct Rule {
+        const char* field;
+        bool (*trips)(const json&);
+    };
+    static const Rule kRules[] = {
+        {"min_tokens", is_positive_int},
+        {"cache_salt", is_nonempty_string},
+        {"n_probs", is_positive_int},
+        {"logprobs", logprobs_asks},
+        {"min_keep", is_positive_int},
+        {"top_logprobs", is_positive_int},
+        {"prompt_logprobs", any_present},
+        {"samplers", nonempty_array_or_string},
+        {"return_tokens", is_true},
+        {"return_progress", is_true},
+        {"timings_per_token", is_true},
+        {"response_fields", nonempty_array_or_string},
+        {"logit_bias", logit_bias_present},
+        {"grammar", is_nonempty_string},
+        {"json_schema", is_nonempty_object},
+        {"response_format", not_text_response_format},
+        {"best_of", best_of_not_one},
+        {"use_beam_search", is_true},
+        {"bad_words", is_nonempty_array},
+        {"allowed_token_ids", is_nonempty_array},
+        {"truncate_prompt_tokens", truncate_not_minus_one},
+        {"typical_p", float_not_one},
+        {"mirostat", int_not_zero},
+        {"dynatemp_range", float_not_zero},
+        {"dynatemp_exponent", float_not_one},
+        {"xtc_probability", float_not_zero},
+        {"tfs_z", float_not_one},
+        {"top_n_sigma", sigma_not_minus_one},
+        {"n_predict", n_predict_refused},
+        {"dry_multiplier", float_not_zero},
+        {"include_stop_str_in_output", is_true},
+        {"skip_special_tokens", is_false},
+        {"spaces_between_special_tokens", is_false},
+        {"chat_format", any_present},
+    };
+    for (const Rule& r : kRules) {
+        if (!b.contains(r.field) || b[r.field].is_null()) continue;
+        if (!r.trips(b[r.field])) continue;
+        const char* why = request_field_refusal_reason(r.field);
+        if (!request_field_refused(r.field)) {
+            warn_ignored_field_once(r.field, why);
+            continue;
+        }
+        return log::format("%s is not served: %s", r.field,
+                           why != nullptr ? why : "this build does not serve it");
+    }
+    return std::nullopt;
+}
+
 }  // namespace
 
-std::optional<std::string> parse_chat_request(const json& body, ChatRequest& out) {
-    if (!body.is_object()) return "request body must be a JSON object";
+// One list, two readers: read_result_changing_fields() and the n_predict
+// check take every refusal's reason from here; the same rows are listed in the
+// release notes. A field's value at its own default is accepted.
+const RequestFieldRefusal kRequestFieldRefusals[] = {
+    {"min_tokens", "this build cannot force a minimum length; use max_tokens or stop", true},
+    {"cache_salt", "this build has no salted KV cache; an unsalted reuse would cross tenants", true},
+    {"n_probs", "this build returns no token probabilities; send 0 or omit it", false},
+    {"logprobs", "this build returns no token probabilities; send 0/false or omit it", false},
+    {"min_keep", "min_keep is a sampler floor for the candidate list; this build serves one sampler row and cannot honour it", false},
+    {"top_logprobs", "this build returns no token probabilities; send 0 or null", false},
+    {"prompt_logprobs", "this build returns no prompt logprobs", true},
+    {"samplers", "the sampler order is the operator's; send no order or omit it", false},
+    {"return_tokens", "this build writes no raw token ids in the response", false},
+    {"return_progress", "this build emits no prompt-processing progress events", false},
+    {"timings_per_token", "this build reports timings once per request, not per token", false},
+    {"response_fields", "this build writes a fixed response body", false},
+    {"logit_bias", "logit_bias changes the distribution; it is not applied here", true},
+    {"grammar", "request-time grammars are not served; --tool-grammar is the operator's switch", true},
+    {"json_schema", "request-time grammars are not served; --tool-grammar is the operator's switch", true},
+    {"response_format", "JSON mode is not enforced; the answer is the model's own text (--tool-grammar constrains tool calls only)", false},
+    {"best_of", "one slot serves one sequence; only 1 is accepted", true},
+    {"use_beam_search", "beam search is not served; one sequence, one sampler", true},
+    {"bad_words", "bad_words would change the distribution; it is not applied here", true},
+    {"allowed_token_ids", "allowed_token_ids would change the distribution; it is not applied here", true},
+    {"truncate_prompt_tokens", "prompt truncation is not served; only -1 (no truncation) is accepted", true},
+    {"n_predict", "n_predict 0 would evaluate the prompt only; only -1 (unset) and >= 1 are accepted; use max_tokens for a token budget", true},
+    {"typical_p", "the served sampler has no typical sampling; use top_p", false},
+    {"mirostat", "mirostat sampling is not served; the served sampler is one row", false},
+    {"dynatemp_range", "dynamic temperature is not served", false},
+    {"dynatemp_exponent", "dynamic temperature is not served", false},
+    {"xtc_probability", "XTC sampling is not served", false},
+    {"tfs_z", "tail-free sampling is not served", false},
+    {"top_n_sigma", "sigma-based truncation is not served", false},
+    {"dry_multiplier", "DRY repetition breaking is not served (loop_guard is the served one)", false},
+    {"include_stop_str_in_output", "the stop string is never echoed into the text", true},
+    {"skip_special_tokens", "special tokens are decoded out; false would ask for text this build cannot produce", true},
+    {"spaces_between_special_tokens", "special tokens are decoded out, so the spacing switch changes nothing this build writes", false},
+    {"chat_format", "the chat template is the model's, chosen by the operator; a request cannot replace it", true},
+};
+
+const RequestFieldRefusal* request_field_refusals() { return kRequestFieldRefusals; }
+
+size_t request_field_refusal_count() {
+    return sizeof(kRequestFieldRefusals) / sizeof(kRequestFieldRefusals[0]);
+}
+
+bool request_field_refused(const char* field) {
+    if (field == nullptr) return false;
+    for (const RequestFieldRefusal& r : kRequestFieldRefusals)
+        if (std::string_view(r.field) == field) return r.refused;
+    return false;
+}
+
+const char* request_field_refusal_reason(const char* field) {
+    if (field == nullptr) return nullptr;
+    for (const RequestFieldRefusal& r : kRequestFieldRefusals)
+        if (std::string_view(r.field) == field) return r.reason;
+    return nullptr;
+}
+
+std::optional<std::string> parse_chat_request(const nlohmann::ordered_json& wire, ChatRequest& out) {
+    if (!wire.is_object()) return "request body must be a JSON object";
+    // The field readers below read values, not key order, and take
+    // nlohmann::json. This one sorted view of the arrived body serves them;
+    // reading each of them from `wire` would copy the whole body per call. The
+    // order is kept where it reaches a template: the tool objects are read from
+    // `wire` itself (below).
+    const json body = wire;
 
     ChatRequest req;
+    if (auto e = read_result_changing_fields(body)) return e;
+    if (auto e = read_cache_prompt(body, req.cache_prompt)) return e;
     if (body.contains("model") && body["model"].is_string()) {
         req.model = body["model"].get<std::string>();
     }
@@ -327,10 +564,14 @@ std::optional<std::string> parse_chat_request(const json& body, ChatRequest& out
         ++index;
     }
 
-    if (body.contains("tools") && !body["tools"].is_null()) {
-        if (!body["tools"].is_array()) return "tools must be an array";
+    // The tool objects are read from the arrived document, not the sorted view:
+    // their key order is what the template renders (§3.7's own source of
+    // truth), and a client that wrote `name` before `description` (or its
+    // schema's keys in its own order) must see that order in the prompt.
+    if (wire.contains("tools") && !wire["tools"].is_null()) {
+        if (!wire["tools"].is_array()) return "tools must be an array";
         size_t ti = 0;
-        for (const json& t : body["tools"]) {
+        for (const nlohmann::ordered_json& t : wire["tools"]) {
             if (!t.is_object()) return log::format("tools[%zu] must be an object", ti);
             if (t.contains("type") && t["type"].is_string() &&
                 t["type"].get<std::string>() != "function") {
@@ -339,7 +580,7 @@ std::optional<std::string> parse_chat_request(const json& body, ChatRequest& out
             if (!t.contains("function") || !t["function"].is_object()) {
                 return log::format("tools[%zu].function is required", ti);
             }
-            const json& fn = t["function"];
+            const nlohmann::ordered_json& fn = t["function"];
             if (!fn.contains("name") || !fn["name"].is_string()) {
                 return log::format("tools[%zu].function.name is required", ti);
             }
@@ -349,7 +590,11 @@ std::optional<std::string> parse_chat_request(const json& body, ChatRequest& out
             if (fn.contains("description") && fn["description"].is_string()) {
                 spec.description = fn["description"].get<std::string>();
             }
-            spec.parameters = fn.contains("parameters") ? fn["parameters"] : json::object();
+            // The grammar and the schema readers take the sorted field view (a
+            // nlohmann::json), unchanged from before; the object above is what
+            // the template dumps, in the client's key order.
+            spec.parameters = fn.contains("parameters") ? json(fn["parameters"]) : json::object();
+            spec.tool_json = t;
             req.tools.push_back(std::move(spec));
             ++ti;
         }
@@ -390,23 +635,7 @@ std::optional<std::string> parse_chat_request(const json& body, ChatRequest& out
     // chat route serves is `timings`; anything else is refused by name rather
     // than accepted and dropped. `v` is optional here (the Responses surface
     // requires it); absent keeps today's body exactly.
-    if (body.contains("arcint") && !body["arcint"].is_null()) {
-        const json& a = body["arcint"];
-        if (!a.is_object()) return "arcint must be an object";
-        for (auto it = a.begin(); it != a.end(); ++it) {
-            if (it.key() == "timings") {
-                if (!it.value().is_boolean()) return "arcint.timings must be a boolean";
-                req.timings = it.value().get<bool>();
-                continue;
-            }
-            if (it.key() == "v") {
-                if (!it.value().is_number_integer() || it.value().get<int64_t>() != 1)
-                    return "arcint.v must be 1 when it is sent";
-                continue;
-            }
-            return log::format("arcint.%s is not served in this build", it.key().c_str());
-        }
-    }
+    if (auto e = read_arcint(body, req.timings)) return e;
 
     // OpenAI's own switch. "none"/"off" turn thinking off and every other
     // level on, minimal included (OpenAI's lowest level, not a switch; the
@@ -426,6 +655,7 @@ std::optional<std::string> parse_chat_request(const json& body, ChatRequest& out
             req.has_enable_thinking = true;
             req.enable_thinking     = num > 0.0;
             req.chat_template_kwargs["reasoning_effort"] = num;
+            req.reasoning_effort_typed_number             = true;
         } else {
             if (!e.is_string()) return "reasoning_effort must be a string or a number in [0, 0.99]";
             const std::string level = e.get<std::string>();
@@ -466,6 +696,7 @@ std::optional<std::string> parse_chat_request(const json& body, ChatRequest& out
             if (!it.value().is_null()) passthrough[it.key()] = it.value();
         // a typed numeric reasoning_effort (above) already sits in the kwargs object: the client's
         // own object replaces it only where it names reasoning_effort itself (1.8.0 review S1)
+        if (passthrough.contains("reasoning_effort")) req.reasoning_effort_typed_number = false;
         if (req.chat_template_kwargs.is_object() && req.chat_template_kwargs.contains("reasoning_effort") &&
             !passthrough.contains("reasoning_effort"))
             passthrough["reasoning_effort"] = req.chat_template_kwargs["reasoning_effort"];
@@ -486,6 +717,9 @@ std::optional<std::string> parse_completion_request(const json& body, Completion
     if (!body.is_object()) return "request body must be a JSON object";
 
     CompletionRequest req;
+    if (auto e = read_result_changing_fields(body)) return e;
+    if (auto e = read_cache_prompt(body, req.cache_prompt)) return e;
+    if (auto e = read_arcint(body, req.timings)) return e;
     if (body.contains("model") && body["model"].is_string()) {
         req.model = body["model"].get<std::string>();
     }
@@ -609,8 +843,31 @@ bool is_inkling_template(std::string_view template_src) {
            template_src.find(markers::kInkContentImage) != std::string_view::npos;
 }
 
+bool is_harmony_template(std::string_view template_src) {
+    // A Harmony template writes the turn header and the channel opener, and at
+    // least one channel name in its own text; the channel name alone is not
+    // enough (a template that renders the word in a sentence is not Harmony's
+    // framing).
+    return template_src.find(markers::kHarmonyStart) != std::string_view::npos &&
+           template_src.find(markers::kHarmonyChannel) != std::string_view::npos &&
+           (template_src.find(markers::kHarmonyChannelAnalysis) != std::string_view::npos ||
+            template_src.find(markers::kHarmonyChannelFinal) != std::string_view::npos);
+}
+
+std::string chat_template_text(const char* embedded) { return embedded ? embedded : ""; }
+
 ChatDialect dialect_from_template(std::string_view template_src, ChatDialect fallback) {
-    return is_inkling_template(template_src) ? ChatDialect(ChatDialect::Inkling) : fallback;
+    if (is_inkling_template(template_src)) return ChatDialect(ChatDialect::Inkling);
+    // Harmony is decided by the template ahead of the neutral/Qwen rule: a model
+    // the admission table names, and any other unit whose template is Harmony's,
+    // speaks it; the table's answer is only the fallback.
+    if (is_harmony_template(template_src)) return ChatDialect(ChatDialect::Harmony);
+    // The "runs" tier's neutral default becomes Qwen only when the template carries the
+    // Qwen call form; a family whose identity is Qwen keeps it (an unmeasured size).
+    if (fallback.neutral() &&
+        template_src.find(tool_call_open(ChatDialect(ChatDialect::Qwen))) != std::string_view::npos)
+        return ChatDialect(ChatDialect::Qwen);
+    return fallback;
 }
 
 bool reserved_template_context_key(std::string_view key) {
@@ -627,10 +884,10 @@ bool reserved_template_context_key(std::string_view key) {
         // The builtins (minja.hpp, Context::builtins()). extra_context is set on
         // a child of that context, so a key naming one shadows the builtin and
         // a template that calls it throws.
-        "==", "count", "default", "dictsort", "e", "equalto", "escape", "in", "indent",
-        "int", "items", "join", "joiner", "last", "length", "list", "lower", "map",
+        "==", "count", "default", "dictsort", "e", "equalto", "escape", "float", "in",
+        "indent", "int", "items", "join", "joiner", "last", "length", "list", "lower", "map",
         "namespace", "raise_exception", "range", "reject", "rejectattr", "safe", "select",
-        "selectattr", "string", "tojson", "trim", "unique", "upper",
+        "selectattr", "sort", "string", "tojson", "trim", "unique", "upper",
     };
     for (std::string_view r : kReserved)
         if (key == r) return true;
@@ -724,6 +981,125 @@ std::vector<std::string> template_reasoning_effort_levels(std::string_view templ
     return out;
 }
 
+namespace {
+bool effort_ident_char(char c) { return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_'; }
+
+std::string effort_lower(std::string_view w) {
+    std::string out(w);
+    for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return out;
+}
+
+// Whether the branch an `if` tag opens (the tag ends after `from`) raises: a
+// raise_exception before that branch's own endif, else or elif. A guard whose branch
+// only sets a default does not close the set.
+bool guard_branch_raises(std::string_view src, size_t from) {
+    size_t i = src.find("%}", from);
+    if (i == std::string_view::npos) return false;
+    i += 2;
+    int depth = 0;
+    for (;;) {
+        const size_t t = src.find("{%", i);
+        const std::string_view text = src.substr(i, t == std::string_view::npos ? std::string_view::npos : t - i);
+        if (text.find("raise_exception") != std::string_view::npos) return true;
+        if (t == std::string_view::npos) return false;
+        size_t k = t + 2;
+        while (k < src.size() && (src[k] == '-' || src[k] == '+' || std::isspace(static_cast<unsigned char>(src[k]))))
+            ++k;
+        size_t e = k;
+        while (e < src.size() && std::isalpha(static_cast<unsigned char>(src[e]))) ++e;
+        const std::string_view kw  = src.substr(k, e - k);
+        const size_t           end = src.find("%}", e);
+        if (end == std::string_view::npos) return false;
+        if (kw == "if") {
+            ++depth;
+        } else if (kw == "endif") {
+            if (depth == 0) return false;
+            --depth;
+        } else if ((kw == "else" || kw == "elif") && depth == 0) {
+            return false;
+        } else if (src.substr(e, end - e).find("raise_exception") != std::string_view::npos) {
+            return true;   // {% set x = raise_exception(...) %}
+        }
+        i = end + 2;
+    }
+}
+
+// The ladder a level outside a closed set is placed on; -1 for a word not on it.
+int reasoning_effort_rank(std::string_view w) {
+    if (w == "minimal") return 0;
+    if (w == "low") return 1;
+    if (w == "medium") return 2;
+    if (w == "high") return 3;
+    if (w == "xhigh") return 4;
+    if (w == "max" || w == "ultra") return 5;
+    return -1;
+}
+}  // namespace
+
+std::vector<std::string> template_reasoning_effort_set(std::string_view src) {
+    std::vector<std::string> out;
+    if (is_inkling_template(src)) return out;
+    static constexpr std::string_view kGuard = "reasoning_effort not in (";
+    for (size_t at = src.find(kGuard); at != std::string_view::npos; at = src.find(kGuard, at + 1)) {
+        // resolved_reasoning_effort (Qwen3.8's) is the template's own value after its own mapping
+        if (at > 0 && effort_ident_char(src[at - 1])) continue;
+        const size_t open  = at + kGuard.size();
+        const size_t close = src.find(')', open);
+        if (close == std::string_view::npos) break;
+        if (!guard_branch_raises(src, close)) continue;   // a default, not a refusal
+        const std::string_view list = src.substr(open, close - open);
+        for (size_t i = 0; i < list.size(); ++i) {
+            const char q = list[i];
+            if (q != '\'' && q != '"') continue;
+            const size_t end = list.find(q, i + 1);
+            if (end == std::string_view::npos) break;
+            out.emplace_back(list.substr(i + 1, end - i - 1));
+            i = end;
+        }
+        if (!out.empty()) return out;
+    }
+    return out;
+}
+
+bool reasoning_effort_off_alias(std::string_view level) {
+    const std::string w = effort_lower(level);
+    return w == "none" || w == "off" || w == "false" || w == "0" || w == "disabled";
+}
+
+bool reasoning_effort_passes_unchanged(std::string_view level, const std::vector<std::string>& set) {
+    return reasoning_effort_off_alias(level) && std::find(set.begin(), set.end(), "off") == set.end();
+}
+
+std::string map_reasoning_effort_to_set(std::string_view level, const std::vector<std::string>& set) {
+    const auto has = [&](std::string_view l) { return std::find(set.begin(), set.end(), l) != set.end(); };
+    if (has(level)) return std::string(level);
+    const std::string folded = effort_lower(level);
+    if (has(folded)) return folded;
+    if (reasoning_effort_off_alias(folded)) return has("off") ? std::string("off") : std::string();
+    const int r = reasoning_effort_rank(folded);
+    if (r < 0) return {};
+    std::string best;
+    int         best_d = 0, best_r = -1;
+    for (const std::string& m : set) {
+        const int mr = reasoning_effort_rank(m);
+        if (mr < 0) continue;
+        const int d = mr > r ? mr - r : r - mr;
+        if (best_r < 0 || d < best_d || (d == best_d && mr > best_r)) {
+            best   = m;
+            best_d = d;
+            best_r = mr;
+        }
+    }
+    return best;
+}
+
+std::string reasoning_effort_set_text(const std::vector<std::string>& set) {
+    std::string out;
+    for (const std::string& l : set) out += (out.empty() ? "" : ", ") + l;
+    return out;
+}
+
 std::optional<std::string> check_strict_reasoning_effort(const ChatRequest& req,
                                                          const std::vector<std::string>& levels) {
     const auto has = [&](std::string_view l) {
@@ -775,6 +1151,12 @@ EffectiveEffort effective_reasoning_effort(const ChatRequest& req) {
     return e;
 }
 
+bool client_enable_thinking_true(const ChatRequest& req) {
+    if (!req.chat_template_kwargs.is_object()) return false;
+    const auto it = req.chat_template_kwargs.find("enable_thinking");
+    return it != req.chat_template_kwargs.end() && it->is_boolean() && it->get<bool>();
+}
+
 nlohmann::json template_context(const ChatRequest& req, std::string& error,
                                 std::string_view template_src) {
     error.clear();
@@ -813,6 +1195,32 @@ nlohmann::json template_context(const ChatRequest& req, std::string& error,
             log::debug("req", "reasoning_effort %s reaches the template context as %s",
                        eff.level.c_str(), level.c_str());
             extra["reasoning_effort"] = level;
+        }
+    }
+    // A template that guards reasoning_effort with a closed set (Qwen4's: xhigh, high,
+    // low, off) raises on any other name, and on a level beside enable_thinking=false.
+    // enable_thinking=false wins: no level. Otherwise the level (the kwarg's or the typed
+    // one, effective_reasoning_effort) goes to the set's nearest one, and a level that maps
+    // to off goes with enable_thinking=false, unless the client's own enable_thinking=true
+    // says otherwise (then no level: the template's default, as on Qwen3.8). An off word
+    // against a set without off passes as before this mapping existed; a word with no
+    // level in the set passes none (prepare_chat has answered it with a 400 naming the
+    // set). A non-string kwarg passes unchanged, as before.
+    if (const std::vector<std::string> set = template_reasoning_effort_set(template_src); !set.empty()) {
+        const EffectiveEffort eff = effective_reasoning_effort(req);
+        if (req.has_enable_thinking && !req.enable_thinking) {
+            extra.erase("reasoning_effort");
+        } else if (eff.present && eff.is_string && !reasoning_effort_passes_unchanged(eff.level, set)) {
+            const std::string level = map_reasoning_effort_to_set(eff.level, set);
+            extra.erase("reasoning_effort");
+            if (level == "off") {
+                if (!client_enable_thinking_true(req)) {
+                    extra["reasoning_effort"] = level;
+                    extra["enable_thinking"]  = false;
+                }
+            } else if (!level.empty()) {
+                extra["reasoning_effort"] = level;
+            }
         }
     }
     // Inkling's template ignores enable_thinking and reads only reasoning_effort,
@@ -861,7 +1269,7 @@ std::string render_chatml_stub(const ChatRequest& req) {
         const bool replay_reasoning = m.role == "assistant" && !m.reasoning.empty() &&
                                       (req.preserve_thinking || i > last_user);
         if (replay_reasoning) {
-            const auto& pairs = think_tag_pairs(false);
+            const auto& pairs = think_tag_pairs(ChatDialect::Qwen);
             if (!pairs.empty()) {
                 out += pairs[0].first;
                 out += "\n";

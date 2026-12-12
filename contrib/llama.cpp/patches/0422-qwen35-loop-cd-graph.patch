@@ -1,0 +1,377 @@
+0422: LoopCD-Hidden at the qwen35_loop seam
+
+---
+ src/llama-arch.cpp            |   4 ++
+ src/llama-arch.h              |   6 ++
+ src/llama-graph.h             |   8 +++
+ src/models/qwen35-loop.cpp    | 108 ++++++++++++++++++++++++++++++----
+ tests/test-qwen35-loop-cd.cpp |  23 ++++++--
+ 5 files changed, 133 insertions(+), 16 deletions(-)
+
+
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index 793d1310..d823e54d 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -408,6 +408,10 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
+     // neither, and the engine defaults are what such a file runs.
+     { LLM_KV_LOOP_CD_RMS_MODE,                       "%s.loop.loop_cd_rms_mode"                 },
+     { LLM_KV_LOOP_CD_RMS_MATCH,                      "%s.loop.loop_cd_rms_match"                },
++    { LLM_KV_LOOP_CD_RMS_MATCH_FLAT,                 "%s.loop.cd_rms_match"                     },
++    { LLM_KV_LOOP_CD_THINKING,                       "%s.loop.cd_thinking"                      },
++    { LLM_KV_LOOP_CD_OUTLIER,                        "%s.loop.cd_outlier_thresh"                },
++    { LLM_KV_RICCATI_RHO_GUARD,                      "%s.loop.riccati_rho_guard"                },
+     { LLM_KV_HYPER_CONNECTION_COUNT,                 "%s.hyper_connection.count"                 },
+     { LLM_KV_HYPER_CONNECTION_SINKHORN_ITERATIONS,   "%s.hyper_connection.sinkhorn_iterations"   },
+     { LLM_KV_HYPER_CONNECTION_EPSILON,               "%s.hyper_connection.epsilon"               },
+diff --git a/src/llama-arch.h b/src/llama-arch.h
+index 92b71ec2..6c46dc6c 100644
+--- a/src/llama-arch.h
++++ b/src/llama-arch.h
+@@ -409,6 +409,12 @@ enum llm_kv {
+     LLM_KV_LOOP_CD_REF,
+     LLM_KV_LOOP_CD_RMS_MODE,
+     LLM_KV_LOOP_CD_RMS_MATCH,
++    // 0422: the flat spelling of the match rail, and the two keys this arch adds. The doubled
++    // name above is the qwen4exp converter's output; a qwen35_loop sidecar writes loop.cd_rms_match.
++    LLM_KV_LOOP_CD_RMS_MATCH_FLAT,
++    LLM_KV_LOOP_CD_THINKING,
++    LLM_KV_LOOP_CD_OUTLIER,
++    LLM_KV_RICCATI_RHO_GUARD,
+     LLM_KV_HYPER_CONNECTION_COUNT,
+     LLM_KV_HYPER_CONNECTION_SINKHORN_ITERATIONS,
+     LLM_KV_HYPER_CONNECTION_EPSILON,
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index be96d8a6..a0a22a68 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1068,6 +1068,14 @@ struct llm_graph_params {
+             return false;
+         }
+ 
++        // and so is the thinking gate. It is a global knob, not a token mask, and it decides
++        // whether the block between the last core pass and the coda is built at all - the same argument
++        // as loop_passes above, and the same 0413 trap: without this a context that switched thinking
++        // off keeps being served the graph that was built with it on.
++        if (cparams.loop_cd_thinking != other.cparams.loop_cd_thinking) {
++            return false;
++        }
++
+         // ARC-LAB 0118: another loop count is another topology. LLAMA_DORY_RED_REUSE (test only) drops the check,
+         // the deliberately wrong build of the experiment
+         if (cparams.dory_loops != other.cparams.dory_loops) {
+diff --git a/src/models/qwen35-loop.cpp b/src/models/qwen35-loop.cpp
+index 3b2d1a28..2171756e 100644
+--- a/src/models/qwen35-loop.cpp
++++ b/src/models/qwen35-loop.cpp
+@@ -17,6 +17,7 @@
+ 
+ #include "models.h"
+ #include "qwen35-loop.h"
++#include "../loop-cd.h"
+ 
+ int llama_model_qwen35_loop::layer_phys(int il) const {
+     return il < n_phys ? il : (int) core_start + (il - n_phys) % (int) (core_end - core_start);
+@@ -55,6 +56,16 @@ void llama_model_qwen35_loop::load_arch_hparams(llama_model_loader & ml) {
+     uint32_t start = 0, end = 0, count = 0, max_passes = 0, coda_lora = 0, gs = 0;
+     uint32_t m_rank = 0, l_rank = 0, t_max = 0, entry_rank_r = 0, probe = 0;
+     float    alpha = 0.0f;
++    // LoopCD (SPEC 4). The defaults are the vendor's own: ckpt_final carries no loop.cd_* key, and its
++    // config resolves that to omega 0.15 with the thinking gate on (modeling_looped_qwen3_5.py:276) -
++    // which is why an ABSENT omega is 0.15 here and not the struct's 0.0. The shipped artifact is inert
++    // for a different reason: it runs at T = 2, and the T < 3 rule at the seam is what makes it so.
++    float       cd_omega    = 0.15f;
++    std::string cd_ref;        // empty = absent -> "prev", the reference adapter's arm
++    bool        cd_thinking   = true;   // the reference reads it off the generation config, on by default
++    bool        cd_rms_match  = true;   // loop_math.py's rms_match_streams, the reference's own call
++    float       cd_outlier    = 0.0f;   // reserved rail (D-5), read and never wired
++    float       cd_rho        = 0.0f;   // reserved rail (D-5), read and never wired
+ 
+     if (!ml.get_key(LLM_KV_LOOP_START,       start,      false)) { fail("loop.start is missing"); }
+     if (!ml.get_key(LLM_KV_LOOP_END,        end,         false)) { fail("loop.end is missing"); }
+@@ -68,6 +79,17 @@ void llama_model_qwen35_loop::load_arch_hparams(llama_model_loader & ml) {
+     ml.get_key(LLM_KV_LOOP_LORA_ALPHA, alpha, false);   // absent = the adapter's own default scale
+     ml.get_key(LLM_KV_LOOP_T_MAX,      t_max, false);   // absent in v3, the served-batch cap in v3.1
+ 
++    // The artifact's setting, not this build's choice: read here, handed to the graph through hparams.
++    ml.get_key(LLM_KV_LOOP_CD_OMEGA,        cd_omega, false);
++    ml.get_key(LLM_KV_LOOP_CD_REF,          cd_ref,   false);
++    ml.get_key(LLM_KV_LOOP_CD_THINKING,     cd_thinking, false);
++    ml.get_key(LLM_KV_LOOP_CD_RMS_MATCH_FLAT,  cd_rms_match, false);
++    ml.get_key(LLM_KV_LOOP_CD_RMS_MATCH,       cd_rms_match, false);  // the qwen4exp converter's spelling
++    // The two reserved rails (SPEC 4, D-5): read so a sidecar that carries them is understood, kept out
++    // of the graph. They exist as keys and knobs only in this patch - see the commit message.
++    ml.get_key(LLM_KV_LOOP_CD_OUTLIER,      cd_outlier, false);
++    ml.get_key(LLM_KV_RICCATI_RHO_GUARD,    cd_rho,     false);
++
+     // loop.varying is 0137's key: whether the weights vary per BLOCK. The 27B adapter varies per
+     // PASS only, so a file that claims otherwise is not this schema. Absent is what the converter
+     // writes today and means false.
+@@ -169,6 +191,37 @@ void llama_model_qwen35_loop::load_arch_hparams(llama_model_loader & ml) {
+                     n_slot, n_passes, LLAMA_MAX_LAYERS));
+     }
+ 
++    // The domain of omega is the reference's (loop_math.py refuses anything outside 0..1); a value that
++    // is not a number is refused rather than guessed at, because omega 0 and omega NaN are different
++    // graphs and only one of them is inert.
++    if (!std::isfinite(cd_omega) || cd_omega < 0.0f || cd_omega > 1.0f) {
++        fail(format("loop.cd_omega %g is outside 0..1", (double) cd_omega));
++    }
++    // An absent key is "prev", m_{T-2} (looped_qwen38.py reads cd_ref from the adapter config, whose
++    // v3 value is prev). "first" names m_0. At T = 2 the two are the same tensor, which G2 asserts.
++    // Unlike 0413's loader, a string this arch does not know does not refuse the file: the reference's
++    // own dispatch has an else-arm that falls back to the previous step, and a key written by a newer
++    // converter (0414's "same") has to load here. It lands on prev and says so in the log.
++    int cd_ref_mode = llama_hparams::LLM_LOOP_CD_REF_PREV;
++    if (cd_ref.empty() || cd_ref == "prev") {
++        cd_ref_mode = llama_hparams::LLM_LOOP_CD_REF_PREV;
++    } else if (cd_ref == "first") {
++        cd_ref_mode = llama_hparams::LLM_LOOP_CD_REF_FIRST;
++    } else if (cd_ref == "absent") {
++        cd_ref_mode = llama_hparams::LLM_LOOP_CD_REF_ABSENT;
++    } else {
++        LLAMA_LOG_WARN("%s: loop.cd_ref '%s' is not first, prev or absent - the reference's else-arm runs"
++                       " it as prev\n", __func__, cd_ref.c_str());
++    }
++    // No rms_mode is read: this adapter is single-stream (hc = 1), so there is no per-stream extent to
++    // select and SPEC 4 says so. The match rail itself is a plain bool, both spellings of the key.
++    hparams.loop_cd_omega           = cd_omega;
++    hparams.loop_cd_ref             = cd_ref_mode;
++    hparams.loop_cd_thinking        = cd_thinking;
++    hparams.loop_cd_rms_match       = cd_rms_match;
++    hparams.loop_cd_outlier_thresh  = cd_outlier;
++    hparams.loop_riccati_rho_guard  = cd_rho;
++
+     hparams.loop_entry_rank = entry_rank;
+     hparams.loop_mixer_rank = mixer_rank;
+     hparams.loop_lora_rank  = lora_rank;
+@@ -745,8 +798,15 @@ struct llm_graph_qwen35_loop : public llama_model_qwen35::graph {
+             inpL = build_block(nullptr, core_start + k, inpL, inp, inp_pos, inp_out_ids, sections, false);
+         }
+         m_prev = inpL;
++        // m_0, the first core step's exit - LoopCD's "first" reference (SPEC 4)
++        ggml_tensor * m_first = m_prev;
++        // m_{T-2}: the exit of the pass before the last one. Recorded at the top of every extra pass,
++        // so after the loop it holds the last pass's entry state, which is pass T-2's exit.
++        ggml_tensor * m_before_last = m_prev;
+ 
+         for (int p = 1; p < T; ++p) {
++            m_before_last = m_prev;
++
+             pe = p - 1;
+             re = T - 1 - p;
+ 
+@@ -774,8 +834,22 @@ struct llm_graph_qwen35_loop : public llama_model_qwen35::graph {
+             m_prev = inpL;
+         }
+ 
+-        // LoopCD insertion point (SPEC 3/4): between the last core pass's exit and the coda.
+-        // 0422 owns that arithmetic; this patch leaves the seam and no CD code.
++        // LoopCD at the seam (SPEC 3/4): between the last core pass's exit and the coda. Three arms
++        // close it (SPEC 4): omega 0, a run of fewer than 3 passes - the vendor's own rule, which is
++        // what makes the shipped 27B artifact, keyless and 2-pass, the graph without the block - and a
++        // thinking gate that is off, either the file's loop.cd_thinking or this context's knob. Closed,
++        // not one node is built: the block returns mf itself.
++        const bool cd_thinking = params.cparams.loop_cd_thinking == LLM_LOOP_CD_THINKING_ON  ? true
++                               : params.cparams.loop_cd_thinking == LLM_LOOP_CD_THINKING_OFF ? false
++                               : hparams.loop_cd_thinking;
++        const float cd_omega   = hparams.loop_cd_omega;
++        ggml_tensor * m_ref    = hparams.loop_cd_ref == llama_hparams::LLM_LOOP_CD_REF_FIRST
++            ? m_first : m_before_last;
++        if (cd_omega != 0.0f && T >= 3 && cd_thinking && hparams.loop_cd_ref != llama_hparams::LLM_LOOP_CD_REF_ABSENT) {
++            inpL = qwen35_loop_cd(ctx0, inpL, m_ref, cd_omega, hparams.loop_cd_rms_match);
++            cb(inpL, "loop_cd", T);
++        }
++        m_prev = inpL;
+ 
+         // coda: the first loop.coda_lora_layers blocks past core_end, adapter on because T > 1
+         // (looped_qwen38.py:1452), their sites without pass gates
+@@ -928,16 +1002,30 @@ ggml_tensor * qwen35_loop_rms_match(ggml_context * ctx, ggml_tensor * x, ggml_te
+     return ggml_mul(ctx, x, ggml_div(ctx, qwen35_loop_rms(ctx, ref), qwen35_loop_rms(ctx, x)));
+ }
+ 
+-// 0421's stub, the way 0412 stubbed src/loop-cd.h: the seam exists, the arithmetic does not yet. Every
+-// inertness arm of tests/test-qwen35-loop-cd.cpp passes through this commit and must still pass after it,
+-// and every live arm fails here and must pass when commit 2 fills this in.
++// LoopCD-Hidden for this arch. The arithmetic is the merged Flash-Next builder (src/loop-cd.h, defined
++// in qwen4exp-loop.cpp:716, 0413) called through the single-stream view the header documents; it is not
++// written twice. 0421 shipped this as an identity stub so the red suite could name the seam.
+ ggml_tensor * qwen35_loop_cd(ggml_context * ctx, ggml_tensor * mf, ggml_tensor * rf,
+                              float omega, bool rms_match) {
+-    GGML_UNUSED(ctx);
+-    GGML_UNUSED(rf);
+-    GGML_UNUSED(omega);
+-    GGML_UNUSED(rms_match);
+-    return mf;
++    // omega 0 is the builder's own early return, before any node and any cast (loop_math.py:519-520) -
++    // the arm that makes an inert file bit-for-bit 0419's graph.
++    if (omega == 0.0f) {
++        GGML_UNUSED(ctx);
++        GGML_UNUSED(rf);
++        GGML_UNUSED(rms_match);
++        return mf;
++    }
++
++    // hc = 1: this arch's stream is [n_embd, n_tokens], the builder's is [d, hc, n]. Handing it the
++    // same memory as [d, 1, n] is the reshape the header documents - a metadata view, no node - and
++    // LLAMA_LOOP_CD_RMS_GLOBAL then reduces the whole n_embd of a token, which is SPEC 3.4's _rms_match
++    // extent. outlier_thresh 0 is the reserved rail's off state (D-5): the plain arithmetic.
++    ggml_tensor * m3 = ggml_reshape_3d(ctx, mf, mf->ne[0], 1, mf->ne[1]);
++    ggml_tensor * r3 = ggml_reshape_3d(ctx, rf, rf->ne[0], 1, rf->ne[1]);
++    ggml_tensor * cd = loop_cd_hidden(ctx, m3, r3, omega, LLAMA_LOOP_CD_RMS_GLOBAL, rms_match, 0.0f);
++
++    // back to the [n_embd, n_tokens] the coda and the MTP tap read
++    return ggml_reshape_2d(ctx, cd, cd->ne[0], cd->ne[2]);
+ }
+ 
+ // RMSNorm times a 1.0-centred weight vector, the form every adapter norm in this
+diff --git a/tests/test-qwen35-loop-cd.cpp b/tests/test-qwen35-loop-cd.cpp
+index e58d739a..c2669690 100644
+--- a/tests/test-qwen35-loop-cd.cpp
++++ b/tests/test-qwen35-loop-cd.cpp
+@@ -40,6 +40,7 @@
+ #include "../src/models/qwen35-loop.h"       // qwen35_loop_cd, qwen35_loop_rms_match, QWEN35_LOOP_RMS_EPS
+ #include "../src/llama-ext.h"               // llama_set_embeddings_nextn / llama_get_embeddings_nextn
+ 
++#include <algorithm>
+ #include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -262,7 +263,7 @@ static void test_cd_builder(void) {
+     const int64_t D = 8, N = 3;                 // [d, n] = [n_embd, n_tokens], hc = 1
+     const int64_t nel = D*N;
+     const float   omega = 0.15f;
+-    const std::vector<float> mf = lcg_block(20261206u, nel);
++    std::vector<float> mf = lcg_block(20261206u, nel);
+     const std::vector<float> rf = lcg_block(77777u, nel);
+ 
+     small_graph sg;
+@@ -377,9 +378,11 @@ static void test_cd_builder(void) {
+         }
+     }
+ 
+-    // a token whose stream is all zero has rms 0: the extrapolation is 0, and the match's division
+-    // must not turn that into a NaN. The reference guards nothing here (loop_math.py:36-40 has an eps
+-    // inside the sqrt, which is the whole guard), so eps is what keeps this finite.
++    // A token whose stream is all zero has rms 0, which is the division the eps inside the sqrt guards
++    // (loop_math.py:36-40 is the whole guard, there is no where() around it): the result stays finite.
++    // What it is NOT is zero - ext = mf + omega*(mf - rf) = -omega*rf, so the match scales a NONZERO
++    // ext by sqrt(0 + eps)/rms(ext). 0421's first draft of this line asserted 0; that was wrong as
++    // written, and it now asserts the reference's own value through the same want() as the other arms.
+     {
+         ggml_tensor * z = ggml_new_tensor_2d(sg.ctx, GGML_TYPE_F32, D, N);
+         ggml_set_zero(z);
+@@ -387,12 +390,20 @@ static void test_cd_builder(void) {
+         const std::vector<float> l = eval_2d(sg.ctx, o2, nel);
+         CHECK(all_finite(l), "B1: a zero stream through the seam is not finite (the coda and the head "
+               "would carry a NaN to the logits)");
++
++        const std::vector<float> mf_saved = mf;
++        std::fill(mf.begin(), mf.end(), 0.0f);
++        std::vector<double> w0;
++        want(true, w0);
++        mf = mf_saved;
++        cmp(l, w0, "a zero stream matched against the reference's rms(0) = sqrt(eps)");
+         double worst = 0.0;
+         for (const float x : l) {
+             worst = std::max(worst, (double) std::fabs(x));
+         }
+-        CHECK(worst < 1e-6, "B1: a zero stream came out at %g, not at 0 - rms_match(0, h) is 0 "
+-              "(sqrt(0 + eps)/sqrt(mean(h^2) + eps) times a zero ext)", worst);
++        // the scale is bounded by eps, so the arm cannot blow up: |out| <= |ext| * sqrt(eps)/rms(ext)
++        CHECK(worst < 1.0, "B1: a zero stream came out at %g, which is not the small scaled answer the "
++              "eps buys - the match divided by a zero rms", worst);
+     }
+ 
+     // one token and three tokens are the same arithmetic per token: the reduction is per token, so a
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index d823e54d..df31138c 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -387,14 +387,9 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
+     { LLM_KV_ATTENTION_RELATIVE_CLIP,                "%s.attention.relative_clip"                },
+     { LLM_KV_ATTENTION_LOG_SCALE_FLOOR,              "%s.attention.log_scale_floor"              },
+     { LLM_KV_ATTENTION_LOG_SCALE_ALPHA,              "%s.attention.log_scale_alpha"              },
+-    { LLM_KV_LOOP_START,                             "%s.loop.start"                            },
+-    { LLM_KV_LOOP_END,                               "%s.loop.end"                              },
+-    { LLM_KV_LOOP_COUNT,                             "%s.loop.count"                            },
+-    { LLM_KV_LOOP_GATE_RANK,                         "%s.loop.gate_rank"                        },
+     { LLM_KV_LOOP_GATE_SLOTS,                        "%s.loop.gate_slots"                       },
+     { LLM_KV_LOOP_ENTRY_RANK,                        "%s.loop.entry_rank"                       },
+     { LLM_KV_LOOP_MIXER_RANK,                        "%s.loop.mixer_rank"                       },
+-    { LLM_KV_LOOP_VARYING,                           "%s.loop.varying"                          },
+     { LLM_KV_LOOP_MAX_PASSES,                        "%s.loop.max_passes"                       },
+     { LLM_KV_LOOP_T_MAX,                             "%s.loop.t_max"                            },
+     { LLM_KV_LOOP_LORA_RANK,                         "%s.loop.lora_rank"                        },
+diff --git a/src/llama-arch.h b/src/llama-arch.h
+index 6c46dc6c..7aa5f2fa 100644
+--- a/src/llama-arch.h
++++ b/src/llama-arch.h
+@@ -391,14 +391,9 @@ enum llm_kv {
+     LLM_KV_ATTENTION_RELATIVE_CLIP,
+     LLM_KV_ATTENTION_LOG_SCALE_FLOOR,
+     LLM_KV_ATTENTION_LOG_SCALE_ALPHA,
+-    LLM_KV_LOOP_START,
+-    LLM_KV_LOOP_END,
+-    LLM_KV_LOOP_COUNT,
+-    LLM_KV_LOOP_GATE_RANK,
+     LLM_KV_LOOP_GATE_SLOTS,
+     LLM_KV_LOOP_ENTRY_RANK,
+     LLM_KV_LOOP_MIXER_RANK,
+-    LLM_KV_LOOP_VARYING,
+     LLM_KV_LOOP_MAX_PASSES,
+     LLM_KV_LOOP_T_MAX,
+     LLM_KV_LOOP_LORA_RANK,
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index a0a22a68..b88d083c 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -968,6 +968,11 @@ struct llm_graph_params {
+ 
+     llm_graph_result * res;
+ 
++    // A model that reports an expanded cache-slot layer space (the looped arches: a pass is a slot
++    // and a slot is a layer index) still walks its PHYSICAL blocks in one pass. This names the
++    // count that pass walks; 0 means the model's own, so nothing else changes.
++    uint32_t n_layer_override = 0;
++
+     // return true if the "other" params would result in a graph with the same topology as with the current params
+     //   having the same topology allows us to reuse the graph in some cases
+     bool allow_reuse(const llm_graph_params & other) const {
+diff --git a/src/models/qwen35-loop.cpp b/src/models/qwen35-loop.cpp
+index 2171756e..c45592e3 100644
+--- a/src/models/qwen35-loop.cpp
++++ b/src/models/qwen35-loop.cpp
+@@ -662,9 +662,9 @@ struct llm_graph_qwen35_loop : public llama_model_qwen35::graph {
+ 
+         ggml_tensor * d = lora_delta(*s, x);   // [out, n]
+         GGML_ASSERT(d->ne[0] == y->ne[0] && d->ne[1] == y->ne[1]*y->ne[2]*y->ne[3]);
+-        if (d->n_dims != y->n_dims) {
+-            d = y->n_dims == 4 ? ggml_reshape_4d(ctx0, d, y->ne[0], y->ne[1], y->ne[2], y->ne[3])
+-                               : ggml_reshape_3d(ctx0, d, y->ne[0], y->ne[1], y->ne[2]);
++        if (ggml_n_dims(d) != ggml_n_dims(y)) {
++            d = ggml_n_dims(y) == 4 ? ggml_reshape_4d(ctx0, d, y->ne[0], y->ne[1], y->ne[2], y->ne[3])
++                                    : ggml_reshape_3d(ctx0, d, y->ne[0], y->ne[1], y->ne[2]);
+         }
+         return ggml_add(ctx0, y, d);
+     }
+@@ -724,7 +724,7 @@ struct llm_graph_qwen35_loop : public llama_model_qwen35::graph {
+         if (hparams.is_recr(il)) {
+             cur = build_layer_attn_linear(inp->get_recr(), cur, il);
+         } else {
+-            cur = build_layer_attn(inp->get_attn(), cur, inp_pos, (int *) sections, il);
++            cur = build_layer_attn(inp->get_attn(), cur, inp_pos, il);
+         }
+ 
+         // the stock narrowing before the last residual: it is also what carries out_ids into the
+@@ -919,7 +919,7 @@ std::unique_ptr<llm_graph_context> llama_model_qwen35_loop::build_arch_graph(con
+     // carries a copy of the hparams, so the reserved slot space - which the memory and the per-layer
+     // rows use - stays in the model and the trunk walk never sees it.
+     llm_graph_params p = params;
+-    p.hparams.n_layer_all = (uint32_t) n_phys + hparams.n_layer_nextn;
++    p.n_layer_override = (uint32_t) n_phys;
+ 
+     // LoopCD insertion point (SPEC 8, the sibling package): between the last core pass and the first
+     // coda block, i.e. at slot n_phys + (T - 2) * n_core + n_core - 1 in the expanded walk. Nothing
+
+Co-Authored-By: meseeks (private DeepSeek-V4.1-Flash quant) <noreply@example.invalid>

@@ -29,7 +29,11 @@ struct StoredResponse {
     ChatRequest chat;                         // the input half (mapping, no assistant turn)
     nlohmann::json output_items = nlohmann::json::array();  // the output half
     int            prompt_tokens = 0;
-    std::vector<int> prompt_ids;              // token mode's concatenation (W6)
+    std::vector<int> prompt_ids;              // the ids of the prompt it served (both modes)
+    std::vector<int> output_ids;              // the ids it emitted, in order (empty unless complete)
+    std::string    output_text;               // those segments' text (empty unless complete)
+    bool           output_ids_complete = false;  // every segment drive handed out had an id
+    bool           prompt_truncated    = false;  // its fit pass dropped a reasoning block
     std::string    prompt;                    // the rendered prompt, for the hash check
     std::string    prefix_hash;              // sha256 of `prompt` (text mode)
     std::string    renderer_hash;            // W6
@@ -100,11 +104,16 @@ private:
 // sha256 of a byte string as lowercase hex: the prefix hash the campaign names.
 std::string sha256_hex(std::string_view bytes);
 
-// Stores a finished turn when `store` is true and a store exists. The assistant
-// turn is not appended to `chat`; the continuation rebuilds it from
-// `output_items` (message text and function_call items).
+// Whether remember() keeps the turn: store=true, a store, and retention on
+// (Limits::entries > 0). arcint.output_ids_stored is this and complete ids.
+bool will_remember(const Context& ctx, const PreparedResponse& prep);
+
+// Stores a finished turn when will_remember() holds. The assistant turn is not
+// appended to `chat`; the continuation rebuilds it from `output_items` (message
+// text and function_call items), and serves `prompt_ids` + `output_ids` when
+// its render still starts with `prompt` + `output_text` (prepare_response).
 void remember(const Context& ctx, const PreparedResponse& prep,
-              const nlohmann::json& resource, int slot);
+              const nlohmann::json& resource, int slot, const OutputIds& out);
 
 // A continuation the server treated as broken must not be silently continued
 // again: evicts the entry it referenced.

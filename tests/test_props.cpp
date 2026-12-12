@@ -107,6 +107,8 @@ TEST(llama_backend_publishes_supports_preserve_thinking) {
     // the levels the template takes, from the same scan the render maps with
     CHECK(src.find("\"reasoning_effort_levels\", template_reasoning_effort_levels(template_src_)") !=
           std::string::npos);
+    // the closed set the route maps a level into, or refuses with (Qwen4's guard)
+    CHECK(src.find("\"reasoning_effort_set\", template_reasoning_effort_set(template_src_)") != std::string::npos);
 }
 
 // The wire from render_chat to the shared construction: only a scan can see it
@@ -165,6 +167,17 @@ TEST(props_reports_the_slot_loan_state) {
     CHECK_EQ(lgc::api::props(ctx).at("slot_loan").at("state").get<std::string>(), std::string("armed"));
     backend.loan_state = "out";
     CHECK_EQ(lgc::api::props(ctx).at("slot_loan").at("state").get<std::string>(), std::string("out"));
+}
+
+// T11 (DESIGN.md §3.7): /props names the --tool-call-cut the server runs
+TEST(props_reports_the_tool_call_cut) {
+    FakeBackend backend;
+    Config      cfg;
+    SlotPool    slots(1);
+    Context     ctx{&cfg, &backend, &slots};
+    CHECK_EQ(lgc::api::props(ctx).value("tool_call_cut", std::string("absent")), std::string("item"));
+    cfg.tool_call_cut = "text";
+    CHECK_EQ(lgc::api::props(ctx).value("tool_call_cut", std::string("absent")), std::string("text"));
 }
 
 TEST(props_reports_the_served_file_and_what_the_backend_knows) {
@@ -317,6 +330,44 @@ TEST(props_reports_the_dory_loops_and_kv_mode) {
     }
 }
 
+// The looped 27B (contrib/llama.cpp 0414-0422): what a served loop must say out loud - the
+// count the context runs, the file's ceiling, the reserve's rows - and null for every other model.
+TEST(props_reports_the_looped_27b_and_what_its_reserve_costs) {
+    {
+        Config cfg;
+        cfg.llama_qwen35_loop_passes = 3;
+        FakeBackend backend;
+        backend.st.loaded               = true;
+        backend.st.arch                 = "qwen35_loop";
+        backend.st.n_layer              = 64;   // the weights' blocks, not the slot space
+        backend.st.loop_present         = true;
+        backend.st.loop_passes          = 3;
+        backend.st.loop_passes_max      = 8;
+        backend.st.loop_passes_reserved = 8;
+        backend.st.loop_passes_file     = 4;
+        backend.st.loop_state_rows      = 176;  // 64 + (8 - 1) x 16
+        SlotPool slots(1);
+        Context  ctx{&cfg, &backend, &slots};
+        const nlohmann::json j = lgc::api::props(ctx);
+        const auto&            l = j.at("qwen35_loop");
+        CHECK_EQ(l.at("passes").get<int>(), 3);
+        CHECK_EQ(l.at("max_passes").get<int>(), 8);
+        CHECK_EQ(l.at("reserved_passes").get<int>(), 8);
+        CHECK_EQ(l.at("file_passes").get<int>(), 4);
+        CHECK_EQ(l.at("switch").get<int>(), 3);
+        // the reserve is why T = 4 pays 8 passes of memory, and the row count is where that shows
+        CHECK_EQ(l.at("state_rows").get<int>(), 176);
+        CHECK_EQ(j.at("model").at("n_layer").get<int>(), 64);
+    }
+    {
+        Config      cfg;
+        FakeBackend backend;   // any other model
+        SlotPool    slots(1);
+        Context     ctx{&cfg, &backend, &slots};
+        CHECK(lgc::api::props(ctx).at("qwen35_loop").is_null());
+    }
+}
+
 // --llama-dory-max-loops: /props names the largest count a request may run and, with it on, the
 // effort -> loops map. Off: max_loops 0 and effort_loops null, nothing else moves.
 TEST(props_reports_the_dory_max_loops_and_the_effort_map) {
@@ -399,8 +450,27 @@ TEST(props_reports_the_dflash_drafter) {
         CHECK_EQ(j.at("dflash").at("requested").get<std::string>(), std::string("on"));
         CHECK(j.at("dflash").at("enabled").get<bool>());
         CHECK_EQ(j.at("dflash").at("drafts").get<int>(), 5);   // what is served, not the flag
+        CHECK(j.at("dflash").at("kind").is_null());              // the backend named no driver
         CHECK_EQ(j.at("mtp").at("requested").get<std::string>(), std::string("off"));
         CHECK(!j.at("mtp").at("enabled").get<bool>());
+    }
+    {
+        // which driver serves the GGUF: Inkling 2's DSpark (dflash.has_markov_context) or DFlash2
+        for (const char* kind : {"dspark", "dflash2"}) {
+            Config cfg;
+            cfg.llama_dflash_gguf = "/m/d.gguf";
+            cfg.llama_dflash      = 7;
+            FakeBackend backend;
+            backend.st.loaded         = true;
+            backend.st.dflash_enabled = true;
+            backend.st.dflash_drafts  = 7;
+            backend.st.dflash_kind    = kind;
+            SlotPool slots(1);
+            Context  ctx{&cfg, &backend, &slots};
+            const nlohmann::json j = lgc::api::props(ctx);
+            CHECK_EQ(j.at("dflash").at("kind").get<std::string>(), std::string(kind));
+            CHECK_EQ(j.at("dflash").at("drafts").get<int>(), 7);
+        }
     }
     {
         // requested but not (yet) loaded: no count to report
@@ -622,4 +692,72 @@ TEST(props_reports_the_chat_template_kwarg_defaults) {
     CHECK(d.value("enable_thinking", nlohmann::json()) == nlohmann::json(false));
     CHECK(d.value("force_nonempty_content", nlohmann::json()) == nlohmann::json(true));
     CHECK(d.value("tone", nlohmann::json()) == nlohmann::json("warm"));
+}
+
+TEST(props_carries_the_checkpoint_state) {
+    // 1.8.1: a client can see that checkpoints are off and why (red: the key absent)
+    Config      cfg;
+    FakeBackend backend;
+    SlotPool    slots(1);
+    Context     ctx{&cfg, &backend, &slots};
+    CHECK(lgc::api::props(ctx).at("checkpoints").is_null());   // the stub says nothing
+    backend.st.checkpoints = "off: a q8_0 / q4_0 sliding-window cache cannot be restored on OpenCL in this release";
+    const nlohmann::json j = lgc::api::props(ctx);
+    CHECK(j.at("checkpoints").get<std::string>().rfind("off: ", 0) == 0);
+}
+
+TEST(props_carries_the_admission_tier_and_the_spill_verdict) {
+    // 1.8.1: the tier decision and the guard's verdict are readable without the log.
+    Config      cfg;
+    FakeBackend backend;
+    SlotPool    slots(1);
+    Context     ctx{&cfg, &backend, &slots};
+    backend.st.admission_tier      = "runs";
+    backend.st.has_chat_template   = false;
+    backend.st.mem_card            = 24480ull * 1024 * 1024;
+    backend.st.mem_card_from_driver = true;
+    backend.st.mem_spill_fits      = true;
+    backend.st.mem_spill_refused   = false;
+    backend.st.mem_spill_verdict   = "fits";
+    backend.st.mem_fit_n_ctx       = 49152;
+    backend.st.mem_fit_cache_flag_mib = 19107;
+    backend.st.mem_fit_cache       = 19439ull * 1024 * 1024;
+    const nlohmann::json j = lgc::api::props(ctx);
+    CHECK_EQ(j.at("admission_tier").get<std::string>(), std::string("runs"));
+    CHECK(!j.at("chat_template").at("present").get<bool>());
+    const nlohmann::json& dm = j.at("device_memory");
+    CHECK_EQ(dm.at("card_source").get<std::string>(), std::string("driver"));
+    CHECK_EQ(dm.at("verdict").at("state").get<std::string>(), std::string("fits"));
+    CHECK(dm.at("verdict").at("fits").get<bool>());
+    CHECK_EQ(dm.at("verdict").at("fit_n_ctx").get<int>(), 49152);
+    CHECK_EQ(dm.at("verdict").at("fit_cache_mib").get<int>(), 19107);
+    CHECK_EQ(dm.at("verdict").at("fit_cache_bytes").get<long long>(), static_cast<long long>(19439) * 1024 * 1024);
+    // a split reports the worst card's verdict
+    backend.st.mem_spill_verdict = "allowed-spill";
+    backend.st.mem_spill_fits    = false;
+    backend.st.mem_worst_card    = 1;
+    backend.st.mem_cards.clear();
+    backend.st.mem_cards.push_back(lgc::CardMemoryStatus{24480ull * 1024 * 1024, 1, 2, 3, 4, 5, 6, 0, true, true, 49152, 0, 0, "fits"});
+    backend.st.mem_cards.push_back(lgc::CardMemoryStatus{24480ull * 1024 * 1024, 7, 8, 9, 10, 11, 12, 0, true, false, 49152, 0, 0, "allowed-spill"});
+    const nlohmann::json j2 = lgc::api::props(ctx);
+    CHECK_EQ(j2.at("device_memory").at("verdict").at("state").get<std::string>(), std::string("allowed-spill"));
+    CHECK_EQ(j2.at("device_memory").at("verdict").at("worst_card").get<int>(), 1);
+    CHECK_EQ(j2.at("device_memory").at("cards").size(), 2u);
+    CHECK_EQ(j2.at("device_memory").at("cards").at(1).at("state").get<std::string>(), std::string("allowed-spill"));
+}
+
+TEST(props_build_names_no_red_case_option_in_a_served_build) {
+    // CMakeLists.txt's red-case options mark /props build.red_case; the packaging refuses
+    // a binary that carries one. The unit suite is built without them: the array is empty.
+    FakeBackend backend;
+    Config     cfg;
+    SlotPool   slots(1);
+    Context    ctx{&cfg, &backend, &slots};
+    const auto rc = lgc::api::props(ctx).at("build").at("red_case");
+    CHECK(rc.is_array());
+#ifdef ARCINT_ASSUME_KV_VIEW_WRITES
+    CHECK_EQ(rc.size(), size_t{1});
+#else
+    CHECK_EQ(rc.size(), size_t{0});
+#endif
 }

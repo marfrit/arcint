@@ -1,18 +1,10 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Markus Fritsche <mfritsche@reauktion.de>
-Date: Sat, 7 Nov 2026 15:00:00 +0000
-Subject: [PATCH] 0110-opencl-f32-weights-f16-copy
-
----
-  ggml/src/ggml-opencl/ggml-opencl.cpp | 268 +++++++++++++++++++++++++++++++++--
-  tests/test-backend-ops.cpp           |  67 +++++++++
-  2 files changed, 327 insertions(+), 8 deletions(-)
+0110: 0110-opencl-f32-weights-f16-copy
 
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 257033f..5a12891 100644
+index b3dcaf2c8..fb9c9cbdc 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -767,6 +767,12 @@ struct ggml_backend_opencl_context {
+@@ -782,6 +782,12 @@ struct ggml_backend_opencl_context {
      cl_device_id device;
      std::string device_name;
  
@@ -25,7 +17,7 @@ index 257033f..5a12891 100644
      ggml_cl_version platform_version;
      ggml_cl_version opencl_c_version;
  
-@@ -9095,6 +9101,8 @@ static void transpose_2d_as_32b(
+@@ -12174,6 +12180,8 @@ static void transpose_2d_as_32b(
  //------------------------------------------------------------------------------
  // Tensor extra management
  //------------------------------------------------------------------------------
@@ -34,7 +26,7 @@ index 257033f..5a12891 100644
  struct ggml_tensor_extra_cl {
      // The buffer object that holds the data.
      cl_mem data_device;
-@@ -9106,11 +9114,36 @@ struct ggml_tensor_extra_cl {
+@@ -12185,11 +12193,36 @@ struct ggml_tensor_extra_cl {
      // The actual size of the cl_mem object. This is needed when returning the
      // block to the pool.
      size_t actual_size;
@@ -71,7 +63,7 @@ index 257033f..5a12891 100644
      }
  };
  
-@@ -11208,6 +11241,12 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+@@ -14648,6 +14681,12 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
      ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
      backend_ctx->graph_gen++;
      backend_ctx->pair_perm_t = nullptr;
@@ -84,7 +76,7 @@ index 257033f..5a12891 100644
      ggml_cl_gdn_gate_prepass(backend_ctx, cgraph);
  
      for (int i = 0; i < cgraph->n_nodes; i++) {
-@@ -12794,6 +12833,7 @@ struct ggml_backend_opencl_buffer_context {
+@@ -16843,6 +16882,7 @@ struct ggml_backend_opencl_buffer_context {
      }
  
      void reset() {
@@ -92,7 +84,7 @@ index 257033f..5a12891 100644
          for (ggml_tensor_extra_cl * e : temp_tensor_extras_in_use) {
              temp_tensor_extras.push_back(e);
          }
-@@ -12924,6 +12964,30 @@ struct ggml_backend_opencl_buffer_context {
+@@ -17049,6 +17089,30 @@ struct ggml_backend_opencl_buffer_context {
      // allocation are enabled.
      std::vector<cl_mem> img;
      std::string name;
@@ -123,7 +115,7 @@ index 257033f..5a12891 100644
  };
  
  static void ggml_backend_opencl_buffer_free_buffer(ggml_backend_buffer_t buffer) {
-@@ -13224,6 +13288,137 @@ static bool ggml_cl_stage_write(ggml_backend_opencl_context * ctx, ggml_backend_
+@@ -17349,6 +17413,137 @@ static bool ggml_cl_stage_write(ggml_backend_opencl_context * ctx, ggml_backend_
      return true;
  }
  
@@ -261,27 +253,29 @@ index 257033f..5a12891 100644
  static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
      if (((ggml_backend_opencl_buffer_context *) buffer->context)->usm) {
          ggml_cl_usm_set_tensor((ggml_backend_opencl_buffer_context *) buffer->context, tensor, data, offset, size);
-@@ -14926,14 +15121,12 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+@@ -19921,15 +20116,14 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
      ggml_tensor_extra_cl * extra = (ggml_tensor_extra_cl *) tensor->extra;
      GGML_ASSERT(extra);
  
--    if (ggml_cl_stage_write(backend_ctx, buffer, extra->data_device, extra->offset + offset, data, size)) {
+-    if (ggml_cl_stage_write(backend_ctx, buffer, extra->data_device, extra->offset + tensor->view_offs + offset, data, size)) {
 -        return;
-+    if (!ggml_cl_stage_write(backend_ctx, buffer, extra->data_device, extra->offset + offset, data, size)) {
++    if (!ggml_cl_stage_write(backend_ctx, buffer, extra->data_device, extra->offset + tensor->view_offs + offset, data, size)) {
++        // a view reuses its parent's extra, whose offset does not include view_offs
 +        CL_CHECK(clEnqueueWriteBuffer(
-+            queue, extra->data_device, CL_TRUE, extra->offset + offset,
++            queue, extra->data_device, CL_TRUE, extra->offset + tensor->view_offs + offset,
 +            size, data, 0, NULL, NULL));
      }
+-    // a view reuses its parent's extra, whose offset does not include view_offs
 -    CL_CHECK(clEnqueueWriteBuffer(
--        queue, extra->data_device, CL_TRUE, extra->offset + offset,
+-        queue, extra->data_device, CL_TRUE, extra->offset + tensor->view_offs + offset,
 -        size, data, 0, NULL, NULL));
--
+ 
 -    GGML_UNUSED(buffer);
-+    ggml_cl_f16_copy_build(backend_ctx, buffer, tensor, data, offset, size);   // 0110
++    ggml_cl_f16_copy_build(backend_ctx, buffer, tensor, data, offset, size);
  }
  
  static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
-@@ -16186,6 +16379,7 @@ static void ggml_backend_opencl_buffer_clear(ggml_backend_buffer_t buffer, uint8
+@@ -21745,6 +21939,7 @@ static void ggml_backend_opencl_buffer_clear(ggml_backend_buffer_t buffer, uint8
      cl_command_queue queue = backend_ctx->queue;
  
      ggml_backend_opencl_buffer_context * ctx = (ggml_backend_opencl_buffer_context *) buffer->context;
@@ -289,7 +283,7 @@ index 257033f..5a12891 100644
      for (cl_mem buf : ctx->buffer) {
          CL_CHECK(clEnqueueFillBuffer(queue, buf, &value, sizeof(value), 0, buffer->size, 0, NULL, NULL));
      }
-@@ -30018,6 +30212,9 @@ static void ggml_cl_downgrade_gemm(const ggml_backend_opencl_context * backend_c
+@@ -39367,6 +39562,9 @@ static void ggml_cl_downgrade_gemm(const ggml_backend_opencl_context * backend_c
      if (backend_ctx->gpu_family != INTEL) {
          return;
      }
@@ -299,7 +293,7 @@ index 257033f..5a12891 100644
      const int64_t cols = src1->ne[1] * src1->ne[2] * src1->ne[3];
      ggml_cl_downgrade("op=MUL_MAT type=%s k=%d cols=%s path=generic reason=no-fast-path", ggml_type_name(src0->type), (int) src0->ne[0],
                        cols <= 4 ? "1-4" : cols < 16 ? "5-15" : "16+");
-@@ -30029,11 +30226,63 @@ static void ggml_cl_downgrade_mv(const ggml_backend_opencl_context * backend_ctx
+@@ -39378,11 +39576,63 @@ static void ggml_cl_downgrade_mv(const ggml_backend_opencl_context * backend_ctx
      if (backend_ctx->gpu_family != INTEL) {
          return;
      }
@@ -364,7 +358,7 @@ index 257033f..5a12891 100644
  static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
      GGML_ASSERT(src0);
      GGML_ASSERT(src0->extra);
-@@ -30055,6 +30304,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+@@ -39409,6 +39659,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
      if (ggml_cl_mul_mat_fwht(backend, src0, src1, dst)) {
          return;
      }
@@ -375,10 +369,10 @@ index 257033f..5a12891 100644
      if (src0->ne[2] == 1 && src0->ne[3] == 1 && (src1->ne[2] > 1 || src1->ne[3] > 1)) {
          const int fc = ggml_cl_flat_cols(src0, src1, dst);
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 5753410..9e716ea 100644
+index ae3e0fa15..3a39eafd7 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -5780,6 +5780,57 @@ struct test_mul_mat : public test_case {
+@@ -7148,6 +7148,57 @@ struct test_mul_mat : public test_case {
      }
  };
  
@@ -436,7 +430,7 @@ index 5753410..9e716ea 100644
  // GGML_HINT_SRC0_IS_HADAMARD
  struct test_mul_mat_hadamard : public test_mul_mat {
      test_mul_mat_hadamard(ggml_type type_a = GGML_TYPE_F32, ggml_type type_b = GGML_TYPE_F32,
-@@ -12643,6 +12694,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -16236,6 +16287,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      for (int64_t hs : {256, 512}) {
          test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, hs, 1, 256, {2, 1}, {4, 1}, {0, 1, 2, 3}, 2048));
      }

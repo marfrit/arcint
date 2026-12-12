@@ -14,7 +14,7 @@
 # (docs/history.md), and older tags are built with the recipe at their tag.
 set -euo pipefail
 
-PKGVER=1.8.0
+PKGVER=1.9.3
 UPSTREAM_TAG=v${PKGVER}
 PKGREL=1
 # The public repository, not the fleet one. The fleet repo (still named
@@ -22,15 +22,15 @@ PKGREL=1
 # and carries operator-local notes; the published tree is the same code without
 # them, so the package is built from what anyone can check.
 SRC_URL="https://github.com/marfrit/arcint/archive/refs/tags/${UPSTREAM_TAG}.tar.gz"
-# sha256 of https://github.com/marfrit/arcint/archive/refs/tags/v1.8.0.tar.gz,
+# sha256 of https://github.com/marfrit/arcint/archive/refs/tags/v1.9.3.tar.gz,
 # taken after the tag was pushed (recorded in the follow-up commit, as for every tag).
-ARCINT_TARBALL_SHA256=${ARCINT_TARBALL_SHA256:-aba103dd086c33cfad50cb28d03faebfa5262ea2224358cb74860672f8be3491}
+ARCINT_TARBALL_SHA256=${ARCINT_TARBALL_SHA256:-19eac8e672f6da98896c3cfe5935d6a3344f6184a3d31df97fa5b265bff16abd}
 # The libllama engine (--engine llama) builds against llama.cpp at this pin
 # with contrib/llama.cpp/patches applied (contrib/llama.cpp/README.md): the
 # GitHub tarball of the commit, checked by sha256.
-LLAMA_COMMIT=3e4dfa8f39f904e681737d9f512a6e6338d848aa
+LLAMA_COMMIT=74e7f44650e264c311e777cd894e24f9847dc050
 LLAMA_URL="https://github.com/ggml-org/llama.cpp/archive/${LLAMA_COMMIT}.tar.gz"
-LLAMA_TARBALL_SHA256=f9046074c9b71eaf9abd5491001e4d09c327591fed6b9e2bfcfddbb575dc5255
+LLAMA_TARBALL_SHA256=f87b6d9bc75ff26a60f706751634f5409c9aea9551499b9421fb1585bb611898
 # 0.7.12 and older link the OpenVINO engine and depend on marfrit-openvino:
 # building one of them here would re-issue a released version without that
 # Depends. Refused; their recipe is the one at their tag.
@@ -128,6 +128,12 @@ cmake -S "$SRC" -B build \
 # built native on its host: Flash-Next with the CPU misses decoded 45.6 against 49.4 t/s (measured-here,
 # 2026-10-15). Asked for explicitly, and checked.
 grep -q '^GGML_NATIVE:BOOL=ON$' build/CMakeCache.txt || { echo "GGML_NATIVE is not ON (ggml-cpu without -march=native)" >&2; exit 1; }
+# A red-case or gate build is never packaged (CMakeLists.txt: ARCINT_ASSUME_KV_VIEW_WRITES restores q8_0 / q4_0
+# sliding-window checkpoints without patch 0209; ARCINT_GATE_TAP and ARCINT_DFLASH_RED are test builds).
+if grep -qE '^(ARCINT_ASSUME_KV_VIEW_WRITES|ARCINT_GATE_TAP):BOOL=ON$|^ARCINT_DFLASH_RED:STRING=[^0]' build/CMakeCache.txt; then
+    echo "a red-case / gate build option is ON in the cache: $(grep -E '^(ARCINT_ASSUME_KV_VIEW_WRITES|ARCINT_GATE_TAP|ARCINT_DFLASH_RED)' build/CMakeCache.txt | tr '\n' ' ')" >&2
+    exit 1
+fi
 cmake --build build -j"$(nproc)"
 # the package is public: no build path (with the build user's home in it) in the binary, and two builds
 # from one tarball differ no more for it
@@ -156,6 +162,10 @@ STRAY=$(cd "$ROOT" && find . -path ./usr/include -prune -print -o \( -name '*.a'
 # The binary carries the engine (its OpenCL kernels are embedded).
 # No pipe: `strings | grep -q` takes SIGPIPE under pipefail (see the ldd
 # probe below).
+# the binary itself: a red-case or gate build says so in a string (/props build.red_case, the load lines)
+if grep -qaE 'RED-CASE BUILD|GATE TAP BUILD' "$ROOT/usr/bin/arcint"; then
+    echo "the binary is a red-case / gate build (RED-CASE BUILD / GATE TAP BUILD string): not packaged" >&2; exit 1
+fi
 grep -qa kernel_mul_mm_kq2d_q4_K_i8 "$ROOT/usr/bin/arcint" || {
     echo "the libllama engine is missing from the binary (ARCINT_LLAMA?)" >&2; exit 1; }
 # The result of GGML_NATIVE=ON, not only the ask: this host is the target host, so a ggml-cpu dot product

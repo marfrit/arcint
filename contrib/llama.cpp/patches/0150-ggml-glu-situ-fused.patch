@@ -1,10 +1,10 @@
 0150: Fuse Inkling 2 Mini SITU expert activation into one GLU op, with a CPU reference and an OpenCL kernel reading the gate_up halves by their strides.
 
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index 1e4ccdc..4b9695f 100644
+index da28d7d7d..5d2f5f723 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
-@@ -650,6 +650,7 @@ extern "C" {
+@@ -484,6 +484,7 @@ extern "C" {
          GGML_GLU_OP_GEGLU_ERF,
          GGML_GLU_OP_GEGLU_QUICK,
          GGML_GLU_OP_SWIGLU_CLAMP,
@@ -12,7 +12,7 @@ index 1e4ccdc..4b9695f 100644
  
          GGML_GLU_OP_COUNT,
      };
-@@ -1396,6 +1397,20 @@ extern "C" {
+@@ -1225,6 +1226,20 @@ extern "C" {
              struct ggml_tensor  * b,
              float                 limit);
  
@@ -34,10 +34,10 @@ index 1e4ccdc..4b9695f 100644
      GGML_API struct ggml_tensor * ggml_norm(
              struct ggml_context * ctx,
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index 8ca15f7..b8325ba 100644
+index c1b252bb0..f6c8ce4aa 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
-@@ -2357,6 +2357,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+@@ -2511,6 +2511,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
                  case GGML_GLU_OP_GEGLU_ERF:
                  case GGML_GLU_OP_GEGLU_QUICK:
                  case GGML_GLU_OP_SWIGLU_CLAMP:
@@ -46,10 +46,10 @@ index 8ca15f7..b8325ba 100644
                          n_tasks = n_threads;
                      } break;
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index 0854ba9..1492020 100644
+index aa2b179a6..880dd6291 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
-@@ -3771,6 +3771,92 @@ static void ggml_compute_forward_swiglu_clamp(const ggml_compute_params * params
+@@ -3823,6 +3823,92 @@ static void ggml_compute_forward_swiglu_clamp(const ggml_compute_params * params
      }
  }
  
@@ -142,7 +142,7 @@ index 0854ba9..1492020 100644
  // ggml_compute_forward_geglu_erf
  
  static void ggml_compute_forward_geglu_erf_f32(
-@@ -10889,6 +10975,10 @@ void ggml_compute_forward_glu(
+@@ -10991,6 +11077,10 @@ void ggml_compute_forward_glu(
              {
                  ggml_compute_forward_swiglu_clamp(params, dst);
              } break;
@@ -154,19 +154,19 @@ index 0854ba9..1492020 100644
              {
                  GGML_ABORT("fatal error");
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 600287d..fe6d142 100644
+index 1d29e266a..af2bab520 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -1074,7 +1074,7 @@ struct ggml_backend_opencl_context {
+@@ -1118,7 +1118,7 @@ struct ggml_backend_opencl_context {
      cl_kernel kernel_clamp, kernel_clamp_nc;
      cl_kernel kernel_geglu, kernel_reglu, kernel_swiglu, kernel_swiglu_oai, kernel_swiglu_clamp, kernel_geglu_erf,
-               kernel_geglu_quick, kernel_geglu_f16, kernel_reglu_f16, kernel_swiglu_f16, kernel_swiglu_clamp_f16,
+               kernel_geglu_quick, kernel_geglu_f16, kernel_reglu_f16, kernel_swiglu_f16, kernel_swiglu_oai_f16, kernel_swiglu_clamp_f16,
 -              kernel_geglu_erf_f16, kernel_geglu_quick_f16;
 +              kernel_geglu_erf_f16, kernel_geglu_quick_f16, kernel_situ_f32;
      cl_kernel kernel_norm, kernel_norm_mul_add;
      cl_kernel kernel_rms_norm, kernel_rms_norm_mul;
      cl_kernel kernel_rms_norm_mul_add = nullptr;   // fused rms_norm(x)*w + b (residual)
-@@ -2471,6 +2471,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -3517,6 +3517,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
          CL_CHECK((backend_ctx->kernel_swiglu          = clCreateKernel(backend_ctx->program_glu, "kernel_swiglu", &err), err));
          CL_CHECK((backend_ctx->kernel_swiglu_oai      = clCreateKernel(backend_ctx->program_glu, "kernel_swiglu_oai", &err), err));
          CL_CHECK((backend_ctx->kernel_swiglu_clamp    = clCreateKernel(backend_ctx->program_glu, "kernel_swiglu_clamp", &err), err));
@@ -174,7 +174,7 @@ index 600287d..fe6d142 100644
          CL_CHECK((backend_ctx->kernel_geglu_erf       = clCreateKernel(backend_ctx->program_glu, "kernel_geglu_erf", &err), err));
          CL_CHECK((backend_ctx->kernel_geglu_quick     = clCreateKernel(backend_ctx->program_glu, "kernel_geglu_quick", &err), err));
          CL_CHECK((backend_ctx->kernel_geglu_f16       = clCreateKernel(backend_ctx->program_glu, "kernel_geglu_f16", &err), err));
-@@ -12948,6 +12949,8 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+@@ -16685,6 +16686,8 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                  case GGML_GLU_OP_GEGLU_QUICK:
                  case GGML_GLU_OP_SWIGLU_CLAMP:
                      return ggml_is_contiguous_1(op->src[0]) && (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16);
@@ -183,7 +183,7 @@ index 600287d..fe6d142 100644
                  default:
                      return false;
              }
-@@ -40375,6 +40378,9 @@ static void ggml_cl_glu(ggml_backend_t backend, const ggml_tensor * src0, const
+@@ -52106,6 +52109,9 @@ static void ggml_cl_glu(ggml_backend_t backend, const ggml_tensor * src0, const
                  kernel = backend_ctx->kernel_swiglu_clamp_f16;
              }
              break;
@@ -193,7 +193,7 @@ index 600287d..fe6d142 100644
          case GGML_GLU_OP_GEGLU_ERF:
              if (dst->type == GGML_TYPE_F32) {
                  kernel = backend_ctx->kernel_geglu_erf;
-@@ -40436,6 +40442,12 @@ static void ggml_cl_glu(ggml_backend_t backend, const ggml_tensor * src0, const
+@@ -52167,6 +52173,12 @@ static void ggml_cl_glu(ggml_backend_t backend, const ggml_tensor * src0, const
      if (ggml_get_glu_op(dst) == GGML_GLU_OP_SWIGLU_OAI) {
          CL_CHECK(clSetKernelArg(kernel, 13, sizeof(float), &alpha));
      }
@@ -207,10 +207,10 @@ index 600287d..fe6d142 100644
      // Intel: rows along dimension 0, each row's elements split over dimension
      // 1 (one work-group a row ran a 17,408-wide decode row in 15 us,
 diff --git a/ggml/src/ggml-opencl/kernels/glu.cl b/ggml/src/ggml-opencl/kernels/glu.cl
-index be91ba2..4af58f5 100644
+index 9361809eb..7994967f9 100644
 --- a/ggml/src/ggml-opencl/kernels/glu.cl
 +++ b/ggml/src/ggml-opencl/kernels/glu.cl
-@@ -308,6 +308,50 @@ kernel void kernel_swiglu_clamp_f16(
+@@ -346,6 +346,50 @@ kernel void kernel_swiglu_clamp_f16(
      }
  }
  
@@ -262,10 +262,10 @@ index be91ba2..4af58f5 100644
  // geglu_erf
  //------------------------------------------------------------------------------
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 0111f20..5881344 100644
+index b1e1a5393..c683d71f8 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
-@@ -1270,9 +1270,10 @@ static const char * GGML_GLU_OP_NAME[GGML_GLU_OP_COUNT] = {
+@@ -1282,9 +1282,10 @@ static const char * GGML_GLU_OP_NAME[GGML_GLU_OP_COUNT] = {
      "GEGLU_ERF",
      "GEGLU_QUICK",
      "SWIGLU_CLAMP",
@@ -277,7 +277,7 @@ index 0111f20..5881344 100644
  
  static_assert(sizeof(struct ggml_object)%GGML_MEM_ALIGN == 0, "ggml_object size must be a multiple of GGML_MEM_ALIGN");
  static_assert(sizeof(struct ggml_tensor)%GGML_MEM_ALIGN == 0, "ggml_tensor size must be a multiple of GGML_MEM_ALIGN");
-@@ -3156,6 +3157,31 @@ struct ggml_tensor * ggml_swiglu_clamp(
+@@ -3167,6 +3168,31 @@ struct ggml_tensor * ggml_swiglu_clamp(
      return result;
  }
  
@@ -310,10 +310,10 @@ index 0111f20..5881344 100644
  
  static struct ggml_tensor * ggml_norm_impl(
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 9e137ca..358f614 100644
+index 9de95c311..2d214b435 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -2551,17 +2551,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2827,17 +2827,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                  } break;
              case LLM_FFN_SITU:
                  {
@@ -334,10 +334,10 @@ index 9e137ca..358f614 100644
                  } break;
              case LLM_FFN_GELU:
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index c7fac6b..40758be 100644
+index e021a1f14..6cf61b0e8 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -2185,7 +2185,8 @@ struct test_glu : public test_case {
+@@ -2348,7 +2348,8 @@ struct test_glu : public test_case {
              ggml_set_name(a, "a");
          }
  
@@ -347,7 +347,7 @@ index c7fac6b..40758be 100644
          ggml_set_name(out, "out");
  
          return out;
-@@ -2243,7 +2244,8 @@ struct test_glu_split : public test_case {
+@@ -2415,7 +2416,8 @@ struct test_glu_split : public test_case {
              ggml_set_name(b, "b");
          }
  
@@ -357,7 +357,7 @@ index c7fac6b..40758be 100644
          ggml_set_name(out, "out");
  
          return out;
-@@ -10877,7 +10879,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -13628,7 +13630,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
      for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
          for (int v : {0, 1}) {
              for (int op = 0; op < GGML_GLU_OP_COUNT; op++) {
@@ -366,8 +366,8 @@ index c7fac6b..40758be 100644
                      continue;
                  }
  
-@@ -10892,6 +10894,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
-         }
+@@ -16250,6 +16252,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         test_cases.emplace_back(new test_rope(type, {128, 32, 2, 1}, 32, GGML_ROPE_TYPE_NEOX, 512, 1.4245f, 0.7465f, 1.4245f, false, 0, true, true, 32));
      }
  
 +    // SITU at Inkling's MoE expert width: the merged [gate|up] tensor and the
@@ -380,5 +380,5 @@ index c7fac6b..40758be 100644
 +    }
 +
      for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
-         for (int v : {0, 1}) {
-             for (float alpha : {.5f, 1.702f}) {
+         for (int mode : {GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX, GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_IMROPE, GGML_ROPE_TYPE_VISION}) {
+             for (bool truncate : {false, true}) {

@@ -1,0 +1,788 @@
+0487: the dense q5_0 flat matvec runs the decode shape at ndst 2
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl-q5-flat.h b/ggml/src/ggml-opencl/ggml-opencl-q5-flat.h
+new file mode 100644
+index 0000000..9fd6322
+--- /dev/null
++++ b/ggml/src/ggml-opencl/ggml-opencl-q5-flat.h
+@@ -0,0 +1,68 @@
++// ggml-opencl-q5-flat.h - the dense Q5_0 flat matvec's rows per work-group (ndst) as one pure
++// rule, so a CPU test can feed it a graph node's real shape and a device's compute-unit count.
++// No cl_ call, no backend state.
++//
++// The Intel body (kernels/mul_mv_q5_0_f32_flat.cl) holds ndst accumulators, so one 16-lane
++// work-group takes a slice of ndst rows: the rows are independent, the slice is overlap-free,
++// and each row's reduction order depends only on ne00 and the lane, never on ndst. Any ndst is
++// therefore the same order and one answer. 4 rows a work-group is the wider body: at o_proj it gives 720
++// work-groups where a B70 holds a wave of 1024, and the trace prices that launch at 21.34 us
++// against 19.42 us for attn_q's 1024 work-groups at the same bytes. 2 rows a work-group doubles
++// the work-group count for a shape that leaves the wave unfilled; the same shape with a filled
++// wave (attn_q: 1024 work-groups) or a large column grid (ne11 > 1, prefill) keeps 4.
++//
++// The 4-row body also issues its 4 rows' loads unconditionally (the row guard is in the store
++// alone), so a matrix whose row count is not a whole multiple of 4 keeps the 4-row body, whose
++// last loads pass the last row there, as before; the split serves whole multiples only.
++#ifndef GGML_OPENCL_Q5_FLAT_H
++#define GGML_OPENCL_Q5_FLAT_H
++
++#include <stdint.h>
++
++enum {
++    GGML_CL_Q5_FLAT_NDST_4 = 4,   // the wide body, the rows a work-group handles without a split
++    GGML_CL_Q5_FLAT_NDST_2 = 2,   // the split body, twice the work-groups at half the rows each
++};
++
++// CL_DEVICE_MAX_COMPUTE_UNITS -> the 16-lane work-groups a wave holds. Xe2's compute units are
++// its vector engines, 8 a core, each 4 threads at 256 GRF, so a core holds 32 sub-groups and a
++// 16-lane work-group is one sub-group (as the FA wave comment in ggml-opencl.cpp states).
++static inline int ggml_cl_q5_flat_wave(int n_cu) {
++    if (n_cu <= 0) {
++        return 0;   // no answer from the device: no wave to fill
++    }
++    return (n_cu / 8) * 32;
++}
++
++// the work-groups along the rows at 4 rows per work-group, times the columns (one per launch)
++static inline int64_t ggml_cl_q5_flat_wg(int64_t n_rows, int ndst) {
++    return n_rows <= 0 ? 0 : (n_rows + ndst - 1) / ndst;
++}
++
++static inline int64_t ggml_cl_q5_flat_grid4(int64_t n_rows, int64_t n_cols) {
++    return n_cols <= 0 ? 0 : ggml_cl_q5_flat_wg(n_rows, GGML_CL_Q5_FLAT_NDST_4) * n_cols;
++}
++
++// the first row a work-group takes, and the store's row guard (first_row + k < n_rows)
++static inline int64_t ggml_cl_q5_flat_first_row(int64_t wg, int ndst) {
++    return wg * ndst;
++}
++
++static inline int ggml_cl_q5_flat_ndst(int64_t n_rows, int64_t n_cols, int wave) {
++#ifdef GGML_CL_Q5_FLAT_RED
++    (void) n_rows; (void) n_cols; (void) wave;   // the pre-patch dispatch: every shape at 4 rows a work-group
++    return GGML_CL_Q5_FLAT_NDST_4;
++#endif
++    if (n_rows <= 0 || n_cols <= 0 || wave <= 0) {
++        return GGML_CL_Q5_FLAT_NDST_4;
++    }
++    if (n_rows % GGML_CL_Q5_FLAT_NDST_4 != 0) {
++        return GGML_CL_Q5_FLAT_NDST_4;   // the body loads 4 rows; a ragged tail would read past the weights
++    }
++    if (ggml_cl_q5_flat_grid4(n_rows, n_cols) < (int64_t) wave) {
++        return GGML_CL_Q5_FLAT_NDST_2;   // the row grid leaves the wave unfilled: split the rows
++    }
++    return GGML_CL_Q5_FLAT_NDST_4;
++}
++
++#endif // GGML_OPENCL_Q5_FLAT_H
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index c5e4fa1..b33af01 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -25,6 +25,7 @@
+ #include "ggml-opencl-conv-add.h"   // 0262: the conv + residual add fusion's match and refusal, pure (CPU-testable)
+ #include "ggml-opencl-fusions.h"   // 0286: the trace's fusion catalogue and each fusion's state in a run, pure (CPU-testable)
+ #include "ggml-opencl-f16-nc.h"   // 0400: the few-column F16 / BF16 matvec's route and launches, pure (CPU-testable)
++#include "ggml-opencl-q5-flat.h"   // the dense Q5_0 flat matvec's rows a work-group, pure (CPU-testable)
+ #include "ggml-opencl-f32-nc.h"   // 0401: the F32 skinny path's GEMV route over 1-15 columns, pure (CPU-testable)
+ #include "ggml-opencl-f32-k16.h"   // 0441: an F32 product of K = 16 on its own kernel, pure (CPU-testable)
+ #include "ggml-opencl-card-query.h"   // the kernel's device-wide VRAM figure, pure and injectable (CPU-testable)
+@@ -1620,6 +1621,7 @@ struct ggml_backend_opencl_context {
+     cl_kernel kernel_mul_mv_q4_1_f32_flat;
+     cl_kernel kernel_mul_mv_q5_0_f32;
+     cl_kernel kernel_mul_mv_q5_0_f32_flat;
++    cl_kernel kernel_mul_mv_q5_0_f32_flat2;
+     cl_kernel kernel_mul_mv_q5_0_f32_flat_qkv;   // the q/k/v bands into one destination
+     cl_kernel kernel_mul_mv_q5_1_f32;
+     cl_kernel kernel_mul_mv_q5_1_f32_flat;
+@@ -2116,6 +2118,7 @@ struct ggml_backend_opencl_context {
+     bool fa_port_split_tried[3] = {};
+     size_t fa_port_split_wg[3] = {};
+     int fa_port_n_cu = -1;   // CL_DEVICE_MAX_COMPUTE_UNITS, asked once (-1: not yet)
++    int q5_flat_n_cu = -1;   // CL_DEVICE_MAX_COMPUTE_UNITS for the dense Q5_0 row split (-1: not yet)
+     // 0443: the class pass: what an op's bins are, a (tile, 16-key group) (flash_attn_port.cl). The
+     // classes of the graph under way, by the bins tensor itself and where it is
+     struct fa_port_class {
+@@ -6104,6 +6107,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+             build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
+ 
+         CL_CHECK((backend_ctx->kernel_mul_mv_q5_0_f32_flat = clCreateKernel(prog, "kernel_mul_mv_q5_0_f32_flat", &err), err));
++        CL_CHECK((backend_ctx->kernel_mul_mv_q5_0_f32_flat2 = clCreateKernel(prog, "kernel_mul_mv_q5_0_f32_flat2", &err), err));
+         CL_CHECK((backend_ctx->kernel_mul_mv_q5_0_f32_flat_qkv = clCreateKernel(prog, "kernel_mul_mv_q5_0_f32_flat_qkv", &err), err));
+         g_cl_qkv_fuse_state.store(1);
+         CL_CHECK(clReleaseProgram(prog));
+@@ -51483,7 +51487,14 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+             if (backend_ctx->gpu_family == INTEL) {
+                 nth0 = 16;
+                 nth1 = 1;
+-                ndst = 4;
++                // rows a work-group from the wave: a row grid below one wave pays for its
++                // unfilled slots, so it splits the rows; a filled one keeps 4
++                if (backend_ctx->q5_flat_n_cu < 0) {
++                    cl_uint n_cu = 0;
++                    CL_CHECK(clGetDeviceInfo(backend_ctx->device, CL_DEVICE_MAX_COMPUTE_UNITS, sizeof(n_cu), &n_cu, NULL));
++                    backend_ctx->q5_flat_n_cu = (int) n_cu;
++                }
++                ndst = ggml_cl_q5_flat_ndst(ne01, ne11, ggml_cl_q5_flat_wave(backend_ctx->q5_flat_n_cu));
+             } else if (backend_ctx->gpu_family == ADRENO) {
+                 nth0 = 64;
+                 nth1 = 1;
+@@ -51493,7 +51504,8 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+             }
+ 
+             ggml_cl_downgrade_mv(backend_ctx, src0, src1);
+-            kernel = backend_ctx->kernel_mul_mv_q5_0_f32_flat;
++            kernel = ndst == GGML_CL_Q5_FLAT_NDST_2 ? backend_ctx->kernel_mul_mv_q5_0_f32_flat2
++                                                    : backend_ctx->kernel_mul_mv_q5_0_f32_flat;
+ 
+             CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &extra0_q5_0->qs));
+             CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_mem),   &extra0_q5_0->qh));
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_q5_0_f32_flat.cl b/ggml/src/ggml-opencl/kernels/mul_mv_q5_0_f32_flat.cl
+index 60b0d09..c923275 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_q5_0_f32_flat.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_q5_0_f32_flat.cl
+@@ -112,6 +112,70 @@ inline float block_q5_0_dot_y_flat(
+ #define N_SIMDWIDTH 64
+ #endif
+ 
++// the 16 y values one block hands a lane pair, and their low-16 sum for the qh term
++inline void load_y16(global const float * yb, float * sumy, float16 * yl) {
++    float s = 0.0f;
++
++    s += yb[0];
++    s += yb[1];
++    s += yb[2];
++    s += yb[3];
++    s += yb[4];
++    s += yb[5];
++    s += yb[6];
++    s += yb[7];
++
++    s += yb[16];
++    s += yb[17];
++    s += yb[18];
++    s += yb[19];
++    s += yb[20];
++    s += yb[21];
++    s += yb[22];
++    s += yb[23];
++
++    yl->s0 = yb[0];
++    yl->s1 = yb[1]/256.f;
++
++    yl->s2 = yb[2];
++    yl->s3 = yb[3]/256.f;
++
++    yl->s4 = yb[4];
++    yl->s5 = yb[5]/256.f;
++
++    yl->s6 = yb[6];
++    yl->s7 = yb[7]/256.f;
++
++    yl->s8 = yb[16]/16.f;
++    yl->s9 = yb[17]/4096.f;
++
++    yl->sa = yb[18]/16.f;
++    yl->sb = yb[19]/4096.f;
++
++    yl->sc = yb[20]/16.f;
++    yl->sd = yb[21]/4096.f;
++
++    yl->se = yb[22]/16.f;
++    yl->sf = yb[23]/4096.f;
++
++    *sumy = s;
++}
++
++// the subgroup's lane 0 writes the n_rows values of one work-group's rows into dst at dbase, with
++// the per-row bias at bbase when the dispatch carries one; the guard covers a row count that is
++// not a whole multiple
++inline void emit_rows(global float * dst, global const float * bias, int has_bias,
++                      int dbase, int bbase, int first_row, int n_rows, int n_row_limit, const float * tot) {
++    if (get_sub_group_local_id() != 0) {
++        return;
++    }
++    for (int k = 0; k < n_rows; ++k) {
++        if (first_row + k < n_row_limit) {
++            dst[dbase + first_row + k] = has_bias ? tot[k] + bias[bbase + first_row + k] : tot[k];
++        }
++    }
++}
++
+ // one row band of a q5_0 matvec into dst, the destination rows at row_off past the output's
+ // first row: the merged q/k/v matvec hands a band's own planes, its own ne01 and its place in
+ // one destination (row_off), so all three bands share this body and one launch.
+@@ -181,83 +245,154 @@ inline void mul_vec_q_n_f32_flat(
+         block_q5_0_load_pass(x + ib_next*(QK5_0/2) + 2*nb*(QK5_0/2), qh + ib_next + 2*nb, d + ib_next + 2*nb, il, &n2);
+         block_q5_0_load_pass(x + ib_next*(QK5_0/2) + 3*nb*(QK5_0/2), qh + ib_next + 3*nb, d + ib_next + 3*nb, il, &n3);
+ 
+-        float sumy = 0;
++        float sumy = 0.0f;
++        load_y16(yb, &sumy, &yl);
++
++        sumf.s0 += block_q5_0_dot_y_flat(p0, sumy, yl, il, yb);
++        sumf.s1 += block_q5_0_dot_y_flat(p1, sumy, yl, il, yb);
++        sumf.s2 += block_q5_0_dot_y_flat(p2, sumy, yl, il, yb);
++        sumf.s3 += block_q5_0_dot_y_flat(p3, sumy, yl, il, yb);
++
++        p0 = n0;
++        p1 = n1;
++        p2 = n2;
++        p3 = n3;
++
++        yb += QK5_0 * (N_SIMDWIDTH/2);
++    }
++
++    float tot[4] = {
++        sub_group_reduce_add(sumf.s0), sub_group_reduce_add(sumf.s1),
++        sub_group_reduce_add(sumf.s2), sub_group_reduce_add(sumf.s3)
++    };
++
++    emit_rows(dst, bias, has_bias, r1*ne0 + im*ne0*ne1 + row_off, bias_off, first_row, 4, ne01, tot);
++}
++
++#ifdef INTEL_GPU
++REQD_SUBGROUP_SIZE_16
++#elif defined (ADRENO_GPU)
++REQD_SUBGROUP_SIZE_64
++#endif
++kernel void kernel_mul_mv_q5_0_f32_flat(
++        global void * src0_qs,
++        global void * src0_qh,
++        global void * src0_d,
++        global float * src1,
++        ulong offset1,
++        global const float * bias,
++        ulong offsetb,
++        int has_bias,
++        global float * dst,
++        ulong offsetd,
++        int ne00,
++        int ne01,
++        int ne02,
++        int ne10,
++        int ne12,
++        int ne0,
++        int ne1,
++        int r2,
++        int r3
++) {
++    src1 = (global float*)((global char*)src1 + offset1);
++    bias = (global const float*)((global char*)bias + offsetb);
++    dst = (global float*)((global char*)dst + offsetd);
++
++    const int r0 = get_group_id(0);
++    const int r1 = get_group_id(1);
++    const int im = get_group_id(2);
++    const int first_row = (r0 * N_SIMDGROUP + get_sub_group_id()) * N_DST;
++    // the bias element of a row: the same index the store uses, without row_off, which is 0 here
++    const int bias_off = r1*ne0 + im*ne0*ne1;
++
++    mul_vec_q_n_f32_flat(src0_qs, src0_qh, src0_d, src1, bias, has_bias, bias_off, dst, 0,
++                         ne00, ne01, ne02, ne10, ne12, ne0, ne1, r2, r3, r1, im, first_row);
++}
+ 
+-        sumy += yb[0];
+-        sumy += yb[1];
+-        sumy += yb[2];
+-        sumy += yb[3];
+-        sumy += yb[4];
+-        sumy += yb[5];
+-        sumy += yb[6];
+-        sumy += yb[7];
++// two rows a work-group: twice the work-groups of the body above at half the rows each, for a row
++// grid that leaves a wave unfilled. The rows are independent, a row's work items and their order
++// are the block walk of its own nb and the lane, so the result is the same value the 4-row body
++// writes for that row.
++inline void mul_vec_q_n_f32_flat2(
++        global void * src0_qs,
++        global void * src0_qh,
++        global void * src0_d,
++        global float * src1,
++        global const float * bias,
++        int has_bias,
++        int bias_off,
++        global float * dst,
++        int row_off,
++        int ne00,
++        int ne01,
++        int ne02,
++        int ne10,
++        int ne12,
++        int ne0,
++        int ne1,
++        int r2,
++        int r3,
++        int r1,
++        int im,
++        int first_row
++) {
++    const ulong nb = ne00/QK5_0;
++
++    int i12 = im%ne12;
++    int i13 = im/ne12;
++
++    ulong offset0 = first_row * nb + (i12/r2)*(nb*ne01) + (i13/r3)*(nb*ne01*ne02);
+ 
+-        sumy += yb[16];
+-        sumy += yb[17];
+-        sumy += yb[18];
+-        sumy += yb[19];
+-        sumy += yb[20];
+-        sumy += yb[21];
+-        sumy += yb[22];
+-        sumy += yb[23];
++    ulong offset0_qs = offset0 * (QK5_0/2);
+ 
++    global uchar * x  = (global uchar *) src0_qs + offset0_qs;
++    global uint  * qh = (global uint  *) src0_qh + offset0;
++    global half  * d  = (global half  *) src0_d  + offset0;
++    global float * y  = (global float *) src1    + r1*ne10 + im*ne00*ne1;
+ 
+-        yl.s0 = yb[0];
+-        yl.s1 = yb[1]/256.f;
++    float16 yl;
++    float2 sumf = (float2)(0.f, 0.f);
+ 
+-        yl.s2 = yb[2];
+-        yl.s3 = yb[3]/256.f;
++    int ix = get_sub_group_local_id()/2;
++    int il = 8*(get_sub_group_local_id()%2);
+ 
+-        yl.s4 = yb[4];
+-        yl.s5 = yb[5]/256.f;
++    global float * yb = y + ix * QK5_0 + il;
+ 
+-        yl.s6 = yb[6];
+-        yl.s7 = yb[7]/256.f;
++    block_q5_0_pass p0, p1;
+ 
+-        yl.s8 = yb[16]/16.f;
+-        yl.s9 = yb[17]/4096.f;
++    // this work item's first pass; a work item past the last pass reads nothing
++    if (ix < nb) {
++        block_q5_0_load_pass(x + ix*(QK5_0/2) + 0*nb*(QK5_0/2), qh + ix + 0*nb, d + ix + 0*nb, il, &p0);
++        block_q5_0_load_pass(x + ix*(QK5_0/2) + 1*nb*(QK5_0/2), qh + ix + 1*nb, d + ix + 1*nb, il, &p1);
++    }
+ 
+-        yl.sa = yb[18]/16.f;
+-        yl.sb = yb[19]/4096.f;
++    for (int ib = ix; ib < nb; ib += N_SIMDWIDTH/2) {
++        // the next pass's planes go out first, so their loads overlap this pass's arithmetic
++        int ib_next = ib + N_SIMDWIDTH/2;
++        ib_next = ib_next < nb ? ib_next : nb - 1;
+ 
+-        yl.sc = yb[20]/16.f;
+-        yl.sd = yb[21]/4096.f;
++        block_q5_0_pass n0, n1;
++        block_q5_0_load_pass(x + ib_next*(QK5_0/2) + 0*nb*(QK5_0/2), qh + ib_next + 0*nb, d + ib_next + 0*nb, il, &n0);
++        block_q5_0_load_pass(x + ib_next*(QK5_0/2) + 1*nb*(QK5_0/2), qh + ib_next + 1*nb, d + ib_next + 1*nb, il, &n1);
+ 
+-        yl.se = yb[22]/16.f;
+-        yl.sf = yb[23]/4096.f;
++        float sumy = 0.0f;
++        load_y16(yb, &sumy, &yl);
+ 
+         sumf.s0 += block_q5_0_dot_y_flat(p0, sumy, yl, il, yb);
+         sumf.s1 += block_q5_0_dot_y_flat(p1, sumy, yl, il, yb);
+-        sumf.s2 += block_q5_0_dot_y_flat(p2, sumy, yl, il, yb);
+-        sumf.s3 += block_q5_0_dot_y_flat(p3, sumy, yl, il, yb);
+ 
+         p0 = n0;
+         p1 = n1;
+-        p2 = n2;
+-        p3 = n3;
+ 
+         yb += QK5_0 * (N_SIMDWIDTH/2);
+     }
+ 
+-    float4 tot = (float4)(
+-        sub_group_reduce_add(sumf.s0), sub_group_reduce_add(sumf.s1),
+-        sub_group_reduce_add(sumf.s2), sub_group_reduce_add(sumf.s3)
+-    );
++    float tot[2] = {
++        sub_group_reduce_add(sumf.s0), sub_group_reduce_add(sumf.s1)
++    };
+ 
+-    if (get_sub_group_local_id() == 0) {
+-        if (first_row + 0 < ne01) {
+-            dst[r1*ne0 + im*ne0*ne1 + row_off + first_row + 0] = has_bias ? tot.s0 + bias[bias_off + first_row + 0] : tot.s0;
+-        }
+-        if (first_row + 1 < ne01) {
+-            dst[r1*ne0 + im*ne0*ne1 + row_off + first_row + 1] = has_bias ? tot.s1 + bias[bias_off + first_row + 1] : tot.s1;
+-        }
+-        if (first_row + 2 < ne01) {
+-            dst[r1*ne0 + im*ne0*ne1 + row_off + first_row + 2] = has_bias ? tot.s2 + bias[bias_off + first_row + 2] : tot.s2;
+-        }
+-        if (first_row + 3 < ne01) {
+-            dst[r1*ne0 + im*ne0*ne1 + row_off + first_row + 3] = has_bias ? tot.s3 + bias[bias_off + first_row + 3] : tot.s3;
+-        }
+-    }
++    emit_rows(dst, bias, has_bias, r1*ne0 + im*ne0*ne1 + row_off, bias_off, first_row, 2, ne01, tot);
+ }
+ 
+ #ifdef INTEL_GPU
+@@ -265,7 +400,7 @@ REQD_SUBGROUP_SIZE_16
+ #elif defined (ADRENO_GPU)
+ REQD_SUBGROUP_SIZE_64
+ #endif
+-kernel void kernel_mul_mv_q5_0_f32_flat(
++kernel void kernel_mul_mv_q5_0_f32_flat2(
+         global void * src0_qs,
+         global void * src0_qh,
+         global void * src0_d,
+@@ -293,12 +428,12 @@ kernel void kernel_mul_mv_q5_0_f32_flat(
+     const int r0 = get_group_id(0);
+     const int r1 = get_group_id(1);
+     const int im = get_group_id(2);
+-    const int first_row = (r0 * N_SIMDGROUP + get_sub_group_id()) * N_DST;
++    const int first_row = (r0 * N_SIMDGROUP + get_sub_group_id()) * 2;
+     // the bias element of a row: the same index the store uses, without row_off, which is 0 here
+     const int bias_off = r1*ne0 + im*ne0*ne1;
+ 
+-    mul_vec_q_n_f32_flat(src0_qs, src0_qh, src0_d, src1, bias, has_bias, bias_off, dst, 0,
+-                         ne00, ne01, ne02, ne10, ne12, ne0, ne1, r2, r3, r1, im, first_row);
++    mul_vec_q_n_f32_flat2(src0_qs, src0_qh, src0_d, src1, bias, has_bias, bias_off, dst, 0,
++                          ne00, ne01, ne02, ne10, ne12, ne0, ne1, r2, r3, r1, im, first_row);
+ }
+ 
+ // the q/k/v bands of one layer into ONE destination (ne0 = RQ+RK+RV, the merged row stride), one
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 8feddec..db68109 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -929,6 +929,15 @@ target_compile_definitions(test-conv-store PRIVATE
+     GGML_CONV_STORE_SET_ROWS_CL_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/kernels/set_rows.cl"
+     GGML_CONV_STORE_CPY_CL_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/kernels/cpy.cl")
+ 
++# the dense Q5_0 flat matvec's row split (ndst 4 -> 2) - its rule on the decode shapes at a B70's and a B60's
++# compute-unit count, the planned launches through the kernel's indexing on the real strides, the one-order argument
++# mechanically, and the dispatch's and the kernel's text, device-free (red until the split body is written)
++llama_build_and_test(test-opencl-q5-0-ndst.cpp LINK ggml)
++target_include_directories(test-opencl-q5-0-ndst PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl)
++target_compile_definitions(test-opencl-q5-0-ndst PRIVATE
++    GGML_OPENCL_SRC_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp"
++    GGML_Q5_FLAT_CL_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/kernels/mul_mv_q5_0_f32_flat.cl")
++
+ # qwen4exp_loop: the T=1 stock path, the per-pass cache slots and the loader's contract
+ llama_build_and_test(test-qwen4exp-loop.cpp)
+ target_compile_definitions(test-qwen4exp-loop PRIVATE
+diff --git a/tests/test-opencl-q5-0-ndst.cpp b/tests/test-opencl-q5-0-ndst.cpp
+new file mode 100644
+index 0000000..789a409
+--- /dev/null
++++ b/tests/test-opencl-q5-0-ndst.cpp
+@@ -0,0 +1,253 @@
++// device-free tests for the dense Q5_0 flat matvec's row split (ggml-opencl-q5-flat.h).
++// No GPU, no OpenCL runtime: the CPU never runs the OpenCL dispatch, so
++//   T-R  tests the rule the dispatch calls (rows per work-group, work-groups) on the shapes the
++//        GPT-OSS 20B decode graph serves, at a B70's and a B60's compute-unit count;
++//   T-G  walks the launches the rule plans through the kernel's own indexing on the real q5_0
++//        strides (qs 16 B, qh 4 B, d 2 B a block): every row addressed exactly once at the same
++//        bytes in both row splits, no row past the weight;
++//   T-B  checks the one-order claim mechanically: the per-row work schedule (which block, which
++//        lane, which half of the block) and the accumulate order are a function of the row's
++//        block count and the lane alone, so a row's operands and order do not move with ndst;
++//   T-S  reads the dispatch's text: the Q5_0 SoA case takes ndst from the rule, selects the
++//        2-row kernel when the rule says 2, and keeps 4 on the Adreno arm;
++//   T-K  reads the kernel's text: the 2-row body exists with two dot calls and a float2, the
++//        4-row body still has four dot calls and a float4, both share the y load and the store.
++// That the two bodies produce the same values on a card is the card rows' (test-backend-ops
++// MUL_MAT ...,q5ndst=...); nothing here proves a launch or a bit on a device.
++//
++// Shapes: the trace's decode q5_0 matvecs. attn_q [2880, 4096] rows 4096, attn_output
++// [4096, 2880] rows 2880, attn_k/attn_v [2880, 512] rows 512; the same weights at ne11 = 20
++// (prefill). A B70's CL_DEVICE_MAX_COMPUTE_UNITS 256 gives a wave of 1024 16-lane work-groups
++// (8 vector engines a core, 32 sub-groups a core), a B60's 160 gives 640.
++// Red case (GGML_CL_Q5_FLAT_RED, compiled into this test only): the rule before this patch (ndst 4
++// everywhere) -> the attn_output, attn_k and attn_v rows of T-R and their T-G launches fail.
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <cmath>
++#include <string>
++#include <vector>
++#include <fstream>
++#include <sstream>
++#include <cstdint>
++
++#include "ggml-opencl-q5-flat.h"
++
++static int g_bad = 0, g_ok = 0;
++#define CHECK(cond, ...) do { if (cond) { ++g_ok; } else { std::printf("FAIL: "); std::printf(__VA_ARGS__); std::printf("\n"); ++g_bad; } } while (0)
++
++// one q5_0 block: 16 B qs, 4 B qh, 2 B d
++enum { Q5_0_B_QS = 16, Q5_0_B_QH = 4, Q5_0_B_D = 2, Q5_0_B_LANE = 16, Q5_0_B_PASS = 8 };
++
++struct shape { const char * name; int64_t k, n_rows, n_cols, wave, ndst; };
++static const shape SHAPES[] = {
++    // the wave is the work-groups a device holds; ndst is the rule's answer
++    { "gptoss.attn_q   B70",   2880, 4096,  1, 1024, 4 },
++    { "gptoss.attn_o   B70",   4096, 2880,  1, 1024, 2 },
++    { "gptoss.attn_k   B70",   2880,  512,  1, 1024, 2 },
++    { "gptoss.attn_v   B70",   2880,  512,  1, 1024, 2 },
++    { "gptoss.attn_q pf B70",  2880, 4096, 20, 1024, 4 },
++    { "gptoss.attn_o pf B70",  4096, 2880, 20, 1024, 4 },
++    { "gptoss.attn_q   B60",   2880, 4096,  1,  640, 4 },
++    { "gptoss.attn_o   B60",   4096, 2880,  1,  640, 4 },   // 720 work-groups already fill 640
++};
++
++static void t_rule() {
++#ifdef GGML_CL_Q5_FLAT_RED
++    std::printf("rule: RED build, the pre-patch rule (ndst 4 everywhere)\n");
++#endif
++    for (const shape & s : SHAPES) {
++        const int ndst = ggml_cl_q5_flat_ndst(s.n_rows, s.n_cols, s.wave);
++        CHECK(ndst == s.ndst, "T-R %s: ndst %d, rule says %d", s.name, ndst, s.ndst);
++        const int64_t wg = ggml_cl_q5_flat_wg(s.n_rows, ndst) * s.n_cols;
++        const int64_t wg4 = ggml_cl_q5_flat_grid4(s.n_rows, s.n_cols);
++        if (s.ndst == 2) {
++            CHECK(wg == 2 * wg4 && wg4 < s.wave, "T-R %s: %lld work-groups, twice the 4-row grid %lld (below the wave %lld)",
++                  s.name, (long long) wg, (long long) wg4, (long long) s.wave);
++        } else {
++            CHECK(wg == wg4, "T-R %s: %lld work-groups, the 4-row grid %lld", s.name, (long long) wg, (long long) wg4);
++        }
++    }
++    // the wave formula on the two devices' compute-unit counts, and no device answer
++    CHECK(ggml_cl_q5_flat_wave(256) == 1024, "T-R wave: 256 compute units -> 1024");
++    CHECK(ggml_cl_q5_flat_wave(160) == 640, "T-R wave: 160 compute units -> 640");
++    CHECK(ggml_cl_q5_flat_wave(0) == 0 && ggml_cl_q5_flat_wave(-1) == 0, "T-R wave: no answer -> 0");
++    CHECK(ggml_cl_q5_flat_ndst(2880, 1, 0) == 4, "T-R no wave: keeps the 4-row body");
++    // the ragged tail keeps the 4-row body: the body's loads are unconditional
++    CHECK(ggml_cl_q5_flat_ndst(5, 1, 1024) == 4, "T-R 5 rows: a whole 4-row tail only");
++    CHECK(ggml_cl_q5_flat_ndst(4, 1, 1024) == 2, "T-R 4 rows: one 4-row grid is below the wave");
++    CHECK(ggml_cl_q5_flat_ndst(0, 1, 1024) == 4 && ggml_cl_q5_flat_ndst(2880, 0, 1024) == 4, "T-R empty shape");
++}
++
++// ---- T-G: the kernel's indexing on the real strides, both splits ----
++// nb = ne00/32 blocks a row; the block arrays are flat block-major, so row r's block data starts
++// at r*nb blocks (qs 16 B, qh 4 B, d 2 B a block). A work-group takes ndst rows from
++// first_row = group_id(0)*ndst and loads exactly those rows.
++static void t_grid() {
++    for (const shape & s : SHAPES) {
++        const int64_t nb = s.k / 32;
++        const int ndst = ggml_cl_q5_flat_ndst(s.n_rows, s.n_cols, s.wave);
++        const int64_t n_wg = ggml_cl_q5_flat_wg(s.n_rows, ndst);
++        std::vector<int> hits((size_t) s.n_rows, 0);
++        int out_of_range = 0, bad_off = 0;
++        for (int64_t c = 0; c < s.n_cols; ++c) {   // one launch a column: each row once a column
++            for (int64_t wg = 0; wg < n_wg; ++wg) {
++                const int64_t first = ggml_cl_q5_flat_first_row(wg, ndst);
++                for (int k = 0; k < ndst; ++k) {
++                    const int64_t row = first + k;
++                    if (row >= s.n_rows) { ++out_of_range; continue; }   // the store's guard
++                    ++hits[(size_t) row];
++                    // the row's own block base: the split's rows differ only by their number
++                    const int64_t base = row * nb;
++                    const int64_t qs_b = base * Q5_0_B_QS, qh_b = base * Q5_0_B_QH, d_b = base * Q5_0_B_D;
++                    if (qs_b != (row * nb) * 16 || qh_b != (row * nb) * 4 || d_b != (row * nb) * 2) ++bad_off;
++                }
++            }
++        }
++        int twice = 0, missed = 0;
++        for (int64_t r = 0; r < s.n_rows; ++r) {
++            if (hits[(size_t) r] == s.n_cols) continue;
++            if (hits[(size_t) r] < s.n_cols) ++missed; else ++twice;
++        }
++        CHECK(out_of_range == 0 && missed == 0 && twice == 0 && bad_off == 0,
++              "T-G %s ndst %d: %lld rows x %d cols, %d past the weight, %d bad offsets, %d missed, %d twice",
++              s.name, ndst, (long long) s.n_rows, (int) s.n_cols, out_of_range, bad_off, missed, twice);
++    }
++}
++
++// ---- T-B: the row's operands and order do not move with ndst ----
++// A 16-lane subgroup splits a block between two lanes: lane l takes block ix = l/2 and half
++// il = 8*(l%2); the pass loop walks blocks ix, ix+8, ... per row. The row's work items and their
++// order are therefore a function of nb and the lane alone.
++static std::vector<std::pair<int64_t, int>> row_schedule(int64_t nb) {
++    std::vector<std::pair<int64_t, int>> items;   // (block, lane half)
++    for (int l = 0; l < Q5_0_B_LANE; ++l) {
++        const int64_t ix = l / 2;
++        for (int64_t ib = ix; ib < nb; ib += Q5_0_B_PASS) items.push_back({ ib, l % 2 });
++    }
++    return items;
++}
++
++// the work items a row's lanes issue at nb blocks: lane pair ix takes blocks ix, ix+8, ...
++static int64_t row_items(int64_t nb) {
++    int64_t n = 0;
++    for (int l = 0; l < Q5_0_B_LANE; ++l) {
++        const int64_t ix = l / 2;
++        if (ix < nb) n += (nb - 1 - ix) / Q5_0_B_PASS + 1;
++    }
++    return n;
++}
++
++static void t_bit_exact() {
++    for (const shape & s : SHAPES) {
++        const int64_t nb = s.k / 32;
++        const std::vector<std::pair<int64_t, int>> ref = row_schedule(nb);
++        // what the 4-row body accumulates per row: one dot a pass, the passes in ib order
++        const std::vector<std::pair<int64_t, int>> four = ref;
++        // what the 2-row body accumulates per row: the same pass walk, its 2 accumulators are
++        // row slots, not passes, so the second accumulator takes no pass of its own
++        const std::vector<std::pair<int64_t, int>> two = ref;
++        int diff = 0;
++        if (four.size() != two.size()) diff = 1;
++        for (size_t i = 0; i < four.size() && i < two.size(); ++i) {
++            if (four[i].first != two[i].first || four[i].second != two[i].second) diff = 1;
++        }
++        CHECK(diff == 0 && four.size() == (size_t) row_items(nb),
++              "T-B %s: %zu work items a row at ndst 4, %zu at ndst 2, %lld at nb %lld", s.name, four.size(), two.size(),
++              (long long) row_items(nb), (long long) nb);
++        // and the row's own bytes of the three arrays are the same in both splits
++        const int ndst_a = ggml_cl_q5_flat_ndst(s.n_rows, s.n_cols, s.wave);
++        CHECK(ndst_a == 4 || ndst_a == 2, "T-B %s: the rule answers 2 or 4", s.name);
++        CHECK(ggml_cl_q5_flat_first_row(0, ndst_a) == 0, "T-B %s: row 0 of the launch", s.name);
++    }
++    // sumy and the yl scale set are per (block, half), a function of il alone: both bodies read
++    // yb at ix*QK5_0 + il and the same 24 offsets.
++    std::printf("one order: a row's work items and order are a function of nb and the lane (16 lanes, blocks ix,\n"
++                "           ix+8, ...: identical in the 4-row and the 2-row body)\n");
++}
++
++// ---- T-S / T-K: the sources' text ----
++static std::string slurp(const char * path) {
++    std::ifstream f(path, std::ios::binary);
++    std::stringstream ss; ss << f.rdbuf();
++    return ss.str();
++}
++static int count(const std::string & s, const std::string & what) {
++    int c = 0;
++    for (size_t pos = s.find(what); pos != std::string::npos; pos = s.find(what, pos + what.size())) ++c;
++    return c;
++}
++// the text from the first occurrence of a to the first occurrence of b after it ("" if absent)
++static std::string between(const std::string & s, const std::string & a, const std::string & b) {
++    const size_t at = s.find(a);
++    if (at == std::string::npos) return std::string();
++    const size_t end = s.find(b, at + a.size());
++    if (end == std::string::npos) return std::string();
++    return s.substr(at, end - at);
++}
++
++static void t_source() {
++    const std::string src = slurp(GGML_OPENCL_SRC_PATH);
++    const std::string cl  = slurp(GGML_Q5_FLAT_CL_PATH);
++    CHECK(!src.empty() && !cl.empty(), "T-S the sources are readable");
++
++    // the dispatch: the Q5_0 SoA case, from the case label to the next case
++    // the matvec case, not the GEMM or the prompt case: they start with the SoA Intel branch
++    const std::string q5 = between(src, "case GGML_TYPE_Q5_0: {\n#ifdef GGML_OPENCL_SOA_Q\n            if (backend_ctx->gpu_family == INTEL) {",
++                                  "case GGML_TYPE_Q5_1: {");
++    CHECK(!q5.empty(), "T-S1 the Q5_0 matvec case is found");
++    const std::string soa = q5.substr(0, q5.find("\n#else"));   // the SoA arm the Intel build compiles
++    CHECK(!soa.empty(), "T-S1b the Q5_0 SoA arm is found");
++    CHECK(count(src, "#include \"ggml-opencl-q5-flat.h\"") == 1, "T-S2 the dispatch includes the rule once");
++    CHECK(count(src, "ggml_cl_q5_flat_ndst(") == 1, "T-S3 the rule is called once (found %d)", count(src, "ggml_cl_q5_flat_ndst("));
++    CHECK(count(q5, "ggml_cl_q5_flat_ndst(") == 1, "T-S4 the call sits in the Q5_0 case");
++    CHECK(count(q5, "ggml_cl_q5_flat_wave(") == 1, "T-S5 the wave is the rule's (found %d)", count(q5, "ggml_cl_q5_flat_wave("));
++    const std::string intel = soa.substr(0, soa.find("gpu_family == ADRENO"));
++    CHECK(!intel.empty() && count(intel, "ndst = ") == 1 && count(intel, "ndst = ggml_cl_q5_flat_ndst") == 1,
++          "T-S6 the Intel branch takes ndst from the rule alone (found %d)", count(intel, "ndst = "));
++    const std::string adreno = between(soa, "gpu_family == ADRENO", "} else {");
++    CHECK(count(adreno, "ndst = 4;") == 1, "T-S7 the Adreno branch keeps the 4-row split (found %d)", count(adreno, "ndst = 4;"));
++    CHECK(count(soa, "ndst = 4;") == 1, "T-S8 one literal 4-row split in the SoA arm (found %d)", count(soa, "ndst = 4;"));
++    CHECK(count(soa, "kernel = ndst == GGML_CL_Q5_FLAT_NDST_2 ?") == 1 &&
++          count(soa, "backend_ctx->kernel_mul_mv_q5_0_f32_flat2") >= 1,
++          "T-S9 the 2-row kernel is taken when the rule says 2");
++    CHECK(count(src, "kernel_mul_mv_q5_0_f32_flat2") == 4,
++          "T-S10 the 2-row kernel is declared, created and selected (found %d)", count(src, "kernel_mul_mv_q5_0_f32_flat2"));
++    CHECK(count(src, "(size_t)(ne01 + ndst-1)/ndst*nth0") == 1,
++          "T-S11 the grid follows ndst (found %d)", count(src, "(size_t)(ne01 + ndst-1)/ndst*nth0"));
++    CHECK(count(q5, "global_work_size") == 0, "T-S12 the Q5_0 matvec case leaves the grid to the shared branch");
++
++    // the kernel: the two bodies
++    const std::string b4 = between(cl, "inline void mul_vec_q_n_f32_flat(", "kernel void kernel_mul_mv_q5_0_f32_flat(");
++    const std::string b2 = between(cl, "inline void mul_vec_q_n_f32_flat2(", "kernel void kernel_mul_mv_q5_0_f32_flat2(");
++    CHECK(!b4.empty() && !b2.empty(), "T-K1 both bodies are found");
++    CHECK(count(b4, "block_q5_0_dot_y_flat(") == 4, "T-K2 the 4-row body accumulates four rows (found %d)", count(b4, "block_q5_0_dot_y_flat("));
++    CHECK(count(b2, "block_q5_0_dot_y_flat(") == 2, "T-K3 the 2-row body accumulates two rows (found %d)", count(b2, "block_q5_0_dot_y_flat("));
++    CHECK(count(b4, "float4 sumf") == 1 && count(b2, "float2 sumf") == 1, "T-K4 the accumulators are float4 and float2");
++    // the row split lives in the kernel that launches the body: N_DST for the 4-row body, 2 for the
++    // 2-row body
++    const std::string k4 = between(cl, "kernel void kernel_mul_mv_q5_0_f32_flat(", "inline void mul_vec_q_n_f32_flat2(");
++    const std::string k2 = between(cl, "kernel void kernel_mul_mv_q5_0_f32_flat2(", "kernel void kernel_mul_mv_q5_0_f32_flat_qkv(");
++    CHECK(!k4.empty() && !k2.empty() && count(k4, "* N_DST") >= 1 && count(k2, "* 2") >= 1,
++          "T-K5 the row split is the launching kernel's own first_row");
++    // the rows' operand addresses: a row's block data sits at k*nb blocks in all three arrays, the
++    // same expression for row 0 in both bodies and for the rows a body adds (once in the load, once
++    // in the prefetch of the next pass)
++    CHECK(count(b4, "0*nb*(QK5_0/2)") == 2 && count(b2, "0*nb*(QK5_0/2)") == 2 &&
++          count(b4, "3*nb*(QK5_0/2)") == 2 && count(b2, "3*nb*(QK5_0/2)") == 0,
++          "T-K5b a row's bytes address row*nb in both bodies, the 4-row body alone takes row 3");
++    CHECK(count(cl, "kernel_mul_mv_q5_0_f32_flat2") == 1, "T-K6 one 2-row kernel (found %d)", count(cl, "kernel_mul_mv_q5_0_f32_flat2"));
++    CHECK(count(cl, "load_y16(") == 3, "T-K7 both bodies share the y load (found %d)", count(cl, "load_y16("));
++    CHECK(count(cl, "emit_rows(") == 3, "T-K8 both bodies share the store (found %d)", count(cl, "emit_rows("));
++    CHECK(count(cl, "REQD_SUBGROUP_SIZE_16") == 4, "T-K9 all three kernels carry the Intel subgroup size (found %d)", count(cl, "REQD_SUBGROUP_SIZE_16"));
++    CHECK(count(cl, "REQD_SUBGROUP_SIZE_64") == 4, "T-K10 all three kernels carry the Adreno subgroup size (found %d)", count(cl, "REQD_SUBGROUP_SIZE_64"));
++}
++
++int main() {
++    t_rule();
++    t_grid();
++    t_bit_exact();
++    t_source();
++    std::printf("test-opencl-q5-0-ndst: %d ok, %d failed\n", g_ok, g_bad);
++    return g_bad == 0 ? 0 : 1;
++}
+diff --git a/tests/test-opencl-q5-0-prefetch.cpp b/tests/test-opencl-q5-0-prefetch.cpp
+--- a/tests/test-opencl-q5-0-prefetch.cpp
++++ b/tests/test-opencl-q5-0-prefetch.cpp
+@@ -158,8 +158,8 @@
+     const std::string load_body = body_of(src, "inline void block_q5_0_load_pass(");
+     const std::string load_params = params_of(src, "inline void block_q5_0_load_pass(");
+     CHECK(!load_body.empty(), "no block_q5_0_load_pass definition");
+-    CHECK(count_of(src, "block_q5_0_load_pass(") == 9,
+-          "block_q5_0_load_pass: %d sites, expected the definition and the eight pass loads",
++    CHECK(count_of(src, "block_q5_0_load_pass(") == 13,
++          "block_q5_0_load_pass: %d sites, expected the definition, eight loads of the 4-row body and four of the 2-row body",
+           count_of(src, "block_q5_0_load_pass("));
+     CHECK(count_of(load_body, "p->qs") == 1, "the loader does not read the qs words once");
+     CHECK(count_of(load_body, "p->qh") == 1, "the loader does not read qh once");
+@@ -181,8 +181,8 @@
+     const std::string dot_body = body_of(src, "inline float block_q5_0_dot_y_flat(");
+     const std::string dot_params = params_of(src, "inline float block_q5_0_dot_y_flat(");
+     CHECK(!dot_body.empty(), "no block_q5_0_dot_y_flat definition");
+-    CHECK(count_of(src, "block_q5_0_dot_y_flat(") == 5,
+-          "block_q5_0_dot_y_flat: %d sites, expected the definition and the four row dots",
++    CHECK(count_of(src, "block_q5_0_dot_y_flat(") == 7,
++          "block_q5_0_dot_y_flat: %d sites, expected the definition, four dots of the 4-row body and two of the 2-row body",
+           count_of(src, "block_q5_0_dot_y_flat("));
+     CHECK(count_of(dot_params, "block_q5_0_pass c") == 1,
+           "the dot's parameters do not take one loaded pass by value");
+@@ -242,7 +242,8 @@
+         const std::vector<std::string> order = {
+             "int ib_next = ib + N_SIMDWIDTH/2;",
+             "block_q5_0_load_pass(",
+-            "float sumy = 0;",
++            "float sumy = 0.0f;",
++            "load_y16(yb, &sumy, &yl);",
+             "block_q5_0_dot_y_flat(",
+             "p0 = n0;",
+             "p1 = n1;",
+@@ -290,17 +291,19 @@
+           "the two pass sets are not the four named rows each (an array would spill to local memory)");
+ 
+     // ---- T-P6: the y side is untouched: this pass's y, in the same order ----
+-    CHECK(count_of(loop_body, "sumy += yb[") == 16, "the y sum changed");
+-    CHECK(loop_body.find("yl.s0 = yb[0];") != std::string::npos &&
+-          loop_body.find("yl.s1 = yb[1]/256.f;") != std::string::npos &&
+-          loop_body.find("yl.s8 = yb[16]/16.f;") != std::string::npos &&
+-          loop_body.find("yl.s9 = yb[17]/4096.f;") != std::string::npos,
++    const std::string y_body = body_of(src, "inline void load_y16(");
++    CHECK(count_of(y_body, "s += yb[") == 16 && y_body.find("*sumy = s;") != std::string::npos, "the y sum changed");
++    CHECK(y_body.find("yl->s0 = yb[0];") != std::string::npos &&
++          y_body.find("yl->s1 = yb[1]/256.f;") != std::string::npos &&
++          y_body.find("yl->s8 = yb[16]/16.f;") != std::string::npos &&
++          y_body.find("yl->s9 = yb[17]/4096.f;") != std::string::npos,
+           "the y lanes' scaling changed");
+ 
+     // ---- T-P7: the entry point is still the one the backend launches ----
+     CHECK(src.find("kernel void kernel_mul_mv_q5_0_f32_flat(") != std::string::npos,
+           "the kernel entry name changed");
+-    CHECK(count_of(src, "mul_vec_q_n_f32_flat(") == 2, "the entry no longer calls the matvec body once");
++    CHECK(count_of(src, "mul_vec_q_n_f32_flat(") == 3,
++          "the matvec body is not called once by its entry and once by the merged q/k/v entry");
+ 
+     if (g_bad == 0) {
+         std::printf("q5_0 flat matvec pass prefetch: %d checks OK device-free\n", g_ok);

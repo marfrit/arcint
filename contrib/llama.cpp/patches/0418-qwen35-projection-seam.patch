@@ -1,0 +1,145 @@
+0418: 0418
+
+diff --git a/src/models/models.h b/src/models/models.h
+index c531efb0..8bd5abb3 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -3059,7 +3059,36 @@ struct llama_model_qwen35 : public llama_model_base {
+ 
+     struct graph : public llm_build_delta_net_base {
+         graph(const llm_graph_params & params);
+-    private:
++
++        // The looped trunk builds the same blocks itself, pass by pass, so it needs a constructor
++        // that only sets the context up and the builders below open to it.
++        struct no_build {};
++        graph(const llm_graph_params & params, no_build);
++
++    protected:
++        // The projection seam the looped graph overrides. Default is build_lora_mm, so a block that
++        // carries no adapter emits the same nodes in the same order as before this seam existed;
++        // `site` is the adapter's leaf name.
++        virtual ggml_tensor * mm(int il, const char * site, ggml_tensor * x,
++                                 ggml_tensor * w) const {
++            (void) il;
++            (void) site;
++            return build_lora_mm(w, x);
++        }
++
++        // A site whose projection the shared builder makes (build_qkv's q, k and v), and a site the
++        // trunk keeps fused into one weight (qkv|z, beta|alpha): the same adapter, applied to the
++        // tensor that came out. y = W x + delta(x) is a post-addition by definition, so a graph that
++        // cannot route the projection itself can still carry the LoRA. Default: no adapter, the
++        // tensor unchanged, node for node.
++        virtual ggml_tensor * proj_site(int il, const char * site, ggml_tensor * x,
++                                        ggml_tensor * y) const {
++            (void) il;
++            (void) site;
++            (void) x;
++            return y;
++        }
++
+         ggml_tensor * build_layer_attn(
+         llm_graph_input_attn_kv * inp_attn,
+                     ggml_tensor * cur,
+@@ -3087,6 +3116,7 @@ struct llama_model_qwen35 : public llama_model_base {
+                             int   il);
+     };
+ 
++
+     struct graph_mtp : public llm_graph_context {
+         graph_mtp(const llm_graph_params & params);
+     };
+diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
+index 3ba58c3e..59b7494a 100644
+--- a/src/models/qwen35.cpp
++++ b/src/models/qwen35.cpp
+@@ -148,8 +148,13 @@ std::unique_ptr<llm_graph_context> llama_model_qwen35::build_arch_graph(const ll
+     return std::make_unique<graph>(params);
+ }
+ 
++// The looped trunk's graph derives from this one and walks the blocks itself, so the setup and the
++// walk are separate: this constructor only binds the model and the context.
++llama_model_qwen35::graph::graph(const llm_graph_params & params, no_build) :
++    llm_build_delta_net_base(params) {}
++
+ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
+-    llm_build_delta_net_base(params) {
++    graph(params, no_build{}) {
+     const int64_t n_embd_head = hparams.n_embd_head_v();
+ 
+     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
+@@ -266,14 +271,18 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen35::graph::build_qkvz(
+         ggml_tensor * z = ggml_view_2d(ctx0, qkvz, n_z, n_seq_tokens * n_seqs, qkvz->nb[1], ggml_row_size(qkvz->type, n_qkv));
+         cb(z, "z", il);
+ 
++        // one weight, two sites: the adapter's qkv and z LoRAs are added to their own row ranges
++        qkv_mixed = proj_site(il, "qkv", input, qkv_mixed);
++        z         = proj_site(il, "z",   input, z);
++
+         return { qkv_mixed, z };
+     }
+ 
+-    ggml_tensor * qkv_mixed = build_lora_mm(model.layers[il].wqkv, input);
++    ggml_tensor * qkv_mixed = mm(il, "qkv", input, model.layers[il].wqkv);
+     qkv_mixed = ggml_reshape_3d(ctx0, qkv_mixed, qkv_mixed->ne[0], n_seq_tokens, n_seqs);
+     cb(qkv_mixed, "linear_attn_qkv_mixed", il);
+ 
+-    ggml_tensor * z = build_lora_mm(model.layers[il].wqkv_gate, input);
++    ggml_tensor * z = mm(il, "z", input, model.layers[il].wqkv_gate);
+     cb(z, "z", il);
+ 
+     return { qkv_mixed, z };
+@@ -306,6 +315,14 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
+             n_embd_head,     n_head_kv,
+             n_embd_head,     n_head_kv,
+             il, false);
++
++    // The three sites build_qkv projects. The shared builder is not this model's, so the adapter
++    // is added to what it returned, which is the same node sequence as a routed projection:
++    // y = W x + scale * B(gate * (A x)). With no adapter live these are the identity.
++    Qcur_full = proj_site(il, "q", cur, Qcur_full);
++    Kcur      = proj_site(il, "k", cur, Kcur);
++    Vcur      = proj_site(il, "v", cur, Vcur);
++
+     cb(Qcur_full, "Qcur_full", il);
+     cb(Kcur, "Kcur", il);
+     cb(Vcur, "Vcur", il);
+@@ -355,7 +372,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
+     cur = ggml_mul(ctx0, cur, gate_sigmoid);
+     cb(cur, "attn_gated", il);
+ 
+-    cur = build_lora_mm(model.layers[il].wo, cur);
++    cur = mm(il, "o", cur, model.layers[il].wo);
+     cb(cur, "attn_output", il);
+ 
+     return cur;
+@@ -394,11 +411,15 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
+                 ggml_element_size(ba), ba->nb[1], ba->nb[1] * n_seq_tokens, 0);
+         alpha = ggml_view_3d(ctx0, ba, num_v_heads, n_seq_tokens, n_seqs,
+                 ba->nb[1], ba->nb[1] * n_seq_tokens, ggml_row_size(ba->type, num_v_heads));
++
++        // one weight, two sites: the adapter's beta and alpha LoRAs are added to their own rows
++        beta  = proj_site(il, "rb", cur, beta);
++        alpha = proj_site(il, "ra", cur, alpha);
+     } else {
+-        beta = build_lora_mm(model.layers[il].ssm_beta, cur);
++        beta = mm(il, "rb", cur, model.layers[il].ssm_beta);
+         beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
+ 
+-        alpha = build_lora_mm(model.layers[il].ssm_alpha, cur);
++        alpha = mm(il, "ra", cur, model.layers[il].ssm_alpha);
+         alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);
+     }
+     cb(beta, "beta", il);
+@@ -529,7 +550,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
+     cb(final_output, "final_output", il);
+ 
+     // Output projection
+-    cur = build_lora_mm(model.layers[il].ssm_out, final_output);
++    cur = mm(il, "gate", final_output, model.layers[il].ssm_out);
+     cb(cur, "linear_attn_out", il);
+ 
+     return cur;
+
+Co-Authored-By: meseeks (private DeepSeek-V4.1-Flash quant) <noreply@example.invalid>

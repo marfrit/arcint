@@ -1,0 +1,320 @@
+0214: Inkling 2 Mini's target taps for the DSpark drafter (llama.cpp PR #32218): the inputs of three layer visits and the final norm's output, taken after the norm in either form of the depth mix.
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 81e0e6f52..c4ecccf7f 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -746,6 +746,10 @@ static void ggml_cl_downgrade(const char * fmt, ...) GGML_ATTRIBUTE_FORMAT(1, 2)
+ static bool ggml_cl_depth_mix_on();
+ static cl_kernel ggml_cl_depth_mix_kernel(ggml_backend_opencl_context * backend_ctx);
+ static void ggml_cl_depth_mix(ggml_backend_t backend, const ggml_tensor * blocks, const ggml_tensor * cur, ggml_tensor * dst);
++// 0221: the loop-controller arm, defined below; supports_op at the top reaches it
++static int ggml_cl_loop_control_mode();
++static cl_kernel ggml_cl_loop_control_kernel(ggml_backend_opencl_context * backend_ctx, const char ** why);
++static void ggml_cl_loop_control(ggml_backend_t backend, const ggml_tensor * cur, const ggml_tensor * msg, ggml_tensor * dst);
+ // 0178's bounds helper, defined below supports_op
+ static void ggml_cl_bounds_always(const char * arm, const char * which, cl_mem buf, size_t upto);
+ static void ggml_cl_downgrade_few_gemm(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * src0, int ncols);
+@@ -1135,6 +1139,14 @@ struct ggml_backend_opencl_context {
+     cl_kernel kernel_depth_mix_f32 = nullptr;
+     int       depth_mix_calls_graph = 0;   // GGML_OPENCL_DEPTH_MIX_STATS=1: launches a graph
+     int       depth_mix_nodes_graph = 0;   // and the nodes the graph handed it
++    // 0221: Inkling 2 Mini's loop controller (loop_control.cl), one launch a control, f32 or
++    // (GGML_OPENCL_LOOP_CONTROL=bf16) bf16 DPAS. Built on first use: unset, the model emits
++    // the chain, no node exists and no kernel is built.
++    cl_kernel kernel_loop_control = nullptr;
++    bool        loop_control_tried  = false;     // per context (a device): a second device builds its own
++    const char * loop_control_reason = nullptr;  // why the build was refused, for the DOWNGRADE line
++    int       loop_control_calls_graph = 0;   // GGML_OPENCL_LOOP_CONTROL_STATS=1: launches a graph
++    int       loop_control_nodes_graph = 0;   // and the nodes the graph handed it
+     cl_kernel kernel_geglu, kernel_reglu, kernel_swiglu, kernel_swiglu_oai, kernel_swiglu_clamp, kernel_geglu_erf,
+               kernel_geglu_quick, kernel_geglu_f16, kernel_reglu_f16, kernel_swiglu_f16, kernel_swiglu_oai_f16, kernel_swiglu_clamp_f16,
+               kernel_geglu_erf_f16, kernel_geglu_quick_f16, kernel_situ_f32;
+@@ -15866,6 +15878,15 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+     for (int i = 0; i < cgraph->n_nodes; ++i) {
+         if (cgraph->nodes[i]->op == GGML_OP_DEPTH_MIX) backend_ctx->depth_mix_nodes_graph++;
+     }
++    // 0221: the same count for the loop-control arm. Unset, the model emits no such node and
++    // this loop does not run (the knob is read once)
++    backend_ctx->loop_control_calls_graph = 0;
++    backend_ctx->loop_control_nodes_graph = 0;
++    if (ggml_cl_loop_control_mode() != 0) {
++        for (int i = 0; i < cgraph->n_nodes; ++i) {
++            if (cgraph->nodes[i]->op == GGML_OP_LOOP_CONTROL) backend_ctx->loop_control_nodes_graph++;
++        }
++    }
+     // 0130d: the previous graph's pre/post pairs: their events are waited here, the frame's
+     // first point that is not inside a dispatch
+     if (ggml_cl_fa_paged_verify_mode() == 3 && g_fa_paged_verify3_ctx)
+@@ -16173,6 +16194,19 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+                       backend_ctx->ngpt_fused, cgraph->n_nodes, backend_ctx->ngpt_inplace, backend_ctx->ngpt_refused);
+     }
+ 
++    if (backend_ctx->loop_control_nodes_graph > 0) {
++        static const bool lc_stats_on = [] {
++            const char * e = getenv("GGML_OPENCL_LOOP_CONTROL_STATS");
++            return e != nullptr && atoi(e) != 0;
++        }();
++        // (no "not-taken" line: a node supports_op refused never enters this backend's graph, and a
++        // dispatch that returns false aborts; the refusal's own DOWNGRADE line is the record)
++        if (lc_stats_on) {
++            GGML_LOG_INFO("loop_control: graph nodes=%d calls=%d of %d\n",
++                          backend_ctx->loop_control_nodes_graph, backend_ctx->loop_control_calls_graph, cgraph->n_nodes);
++        }
++    }
++
+     if (backend_ctx->depth_mix_nodes_graph > 0) {
+         static const bool stats_on = [] {
+             const char * e = getenv("GGML_OPENCL_DEPTH_MIX_STATS");
+@@ -17275,6 +17309,35 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+             }
+             return true;
+         }
++        case GGML_OP_LOOP_CONTROL: {
++            // 0221: opt-in (GGML_OPENCL_LOOP_CONTROL), decided from types, shapes and strides
++            // only (supports_op runs before allocation: no extra is read, 0205's lesson), on
++            // Intel only (sub-groups of 16, and the bf16 build's DPAS). Every refusal leaves a
++            // DOWNGRADE line with its reason, once a key.
++            if (ggml_cl_loop_control_mode() == 0) {
++                ggml_cl_downgrade("op=LOOP_CONTROL path=cpu reason=switch-off");
++                return false;
++            }
++            if (backend_ctx->gpu_family != GPU_FAMILY::INTEL) {
++                ggml_cl_downgrade("op=LOOP_CONTROL path=cpu reason=not-intel");
++                return false;
++            }
++            const char * why = ggml_loop_control_refuse(op->src[0], op->src[1], op->src[2], op->src[3], op->src[4]);
++            if (why != nullptr) {
++                ggml_cl_downgrade("op=LOOP_CONTROL path=cpu reason=%s", why);
++                return false;
++            }
++            if (op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op)) {
++                ggml_cl_downgrade("op=LOOP_CONTROL path=cpu reason=dst-layout");
++                return false;
++            }
++            const char * kwhy = nullptr;
++            if (ggml_cl_loop_control_kernel(backend_ctx, &kwhy) == nullptr) {
++                ggml_cl_downgrade("op=LOOP_CONTROL path=cpu reason=%s", kwhy ? kwhy : "not-built");
++                return false;
++            }
++            return true;
++        }
+         case GGML_OP_NORM_CLIP:
+             return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                    ggml_is_contiguous_rows(op->src[0]) &&
+@@ -24649,6 +24712,12 @@ static void ggml_backend_opencl_reserve_gather(ggml_backend_dev_t dev, size_t q,
+ }
+ 
+ static void * ggml_backend_opencl_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
++    if (strcmp(name, GGML_LOOP_CONTROL_CAPABILITY_PROC) == 0) {
++        // 0221: this backend serves GGML_OP_LOOP_CONTROL; the model emits the op only on a
++        // layer whose backend declares it (a declaration, not something to call)
++        static const int declares_lc = 1;
++        return (void *) &declares_lc;
++    }
+     if (strcmp(name, FA_PORT_CAPABILITY_PROC) == 0) {
+         // 0198: this backend reads the port arm's sources (fa_port_gate.h); the pointer is a
+         // declaration, not something to call
+@@ -27548,6 +27617,171 @@ static void ggml_cl_depth_mix(ggml_backend_t backend, const ggml_tensor * blocks
+     backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
+ }
+ 
++// 0221: Inkling 2 Mini's loop controller as one launch (loop_control.cl). The unfused chain is,
++// a control: rms_norm(cur), rms_norm(msg), concat, the down product (a K-split GEMM and its
++// slice sum), the forget and gain products, two tanh, mul, sub, mul, add - 12 launches, each
++// with its output in global memory (74.2 ms a 1,024-row ubatch on the B60, the profile's d4096
++// chunk). The kernel reads cur, msg and the three weights, keeps g in local memory and writes
++// out once.
++//
++// GGML_OPENCL_LOOP_CONTROL: unset (or 0 / off) the model emits the chain and this is never
++// reached; 1 (or all-layers) the f32 kernel; bf16 the bf16-DPAS build of the same text.
++// GGML_OPENCL_LOOP_CONTROL_OPTS appends compiler options: the reds (-DLOOP_CONTROL_RED=1..5,
++// loop_control.cl's header) - a test hook, as the depth mix's.
++static int ggml_cl_loop_control_mode() {
++    static const int mode = [] {
++        const char * e = getenv("GGML_OPENCL_LOOP_CONTROL");
++        const int m = ggml_loop_control_mode(e);
++        if (m < 0) {
++            GGML_LOG_WARN("ggml_opencl: GGML_OPENCL_LOOP_CONTROL=%s is not a value (0, off, 1, f32, bf16, all-layers): the arm is off\n", e);
++            return 0;
++        }
++        return m;
++    }();
++    return mode;
++}
++
++// built on the first eligible node; a build that fails, or a work-group of 512 the kernel
++// cannot take (CL_KERNEL_WORK_GROUP_SIZE), refuses the op with the reason
++static cl_kernel ggml_cl_loop_control_kernel(ggml_backend_opencl_context * backend_ctx, const char ** why) {
++    // tried / reason are the context's (a device's), not function statics: with two devices in one
++    // process the second must build its own kernel (review F3)
++    bool &        tried  = backend_ctx->loop_control_tried;
++    const char *& reason = backend_ctx->loop_control_reason;
++    if (!tried && backend_ctx->kernel_loop_control == nullptr) {
++        tried = true;
++#ifdef GGML_OPENCL_EMBED_KERNELS
++        const std::string kernel_src {
++            #include "loop_control.cl.h"
++        };
++#else
++        const std::string kernel_src = read_file("loop_control.cl");
++#endif
++        const bool  bf16  = ggml_cl_loop_control_mode() == 2;
++        const char * extra = getenv("GGML_OPENCL_LOOP_CONTROL_OPTS");
++        const std::string opts = backend_ctx->kernel_compile_opts + " -cl-intel-256-GRF-per-thread" +
++                                 (bf16 ? " -DLC_BF16" : "") +
++                                 (extra != nullptr ? std::string(" ") + extra : std::string());
++        cl_program prog = build_program_from_source_optional(backend_ctx, kernel_src.c_str(), opts);
++        if (prog == nullptr) {
++            reason = "not-built";
++            GGML_LOG_WARN("ggml_opencl: loop_control.cl (%s) did not build; GGML_OP_LOOP_CONTROL stays on the CPU\n",
++                          bf16 ? "bf16" : "f32");
++        } else {
++            cl_int err;
++            cl_kernel k = clCreateKernel(prog, "kernel_loop_control", &err);
++            CL_CHECK(err);
++            CL_CHECK(clReleaseProgram(prog));
++            size_t wg = 0;
++            CL_CHECK(clGetKernelWorkGroupInfo(k, backend_ctx->device, CL_KERNEL_WORK_GROUP_SIZE, sizeof(wg), &wg, nullptr));
++            cl_ulong lmem = 0;
++            CL_CHECK(clGetDeviceInfo(backend_ctx->device, CL_DEVICE_LOCAL_MEM_SIZE, sizeof(lmem), &lmem, nullptr));
++            const size_t lsz  = GGML_LOOP_CONTROL_NSG*GGML_LOOP_CONTROL_SG;
++            const size_t need = ((size_t) GGML_LOOP_CONTROL_ROWS_MAX*GGML_LOOP_CONTROL_RANK +
++                                 (size_t) GGML_LOOP_CONTROL_NSG*GGML_LOOP_CONTROL_SG*16 +
++                                 (size_t) GGML_LOOP_CONTROL_NSG*16)*sizeof(float);
++            if (wg < lsz) {
++                reason = "wg-size";
++                GGML_LOG_WARN("ggml_opencl: kernel_loop_control takes %zu work-items a group, it needs %zu\n", wg, lsz);
++                CL_CHECK(clReleaseKernel(k));
++            } else if (lmem < need) {
++                reason = "local-mem";
++                GGML_LOG_WARN("ggml_opencl: kernel_loop_control needs %zu bytes of local memory, the device has %llu\n",
++                              need, (unsigned long long) lmem);
++                CL_CHECK(clReleaseKernel(k));
++            } else {
++                backend_ctx->kernel_loop_control = k;
++            }
++        }
++    }
++    if (why != nullptr) {
++        *why = reason;
++    }
++    return backend_ctx->kernel_loop_control;
++}
++
++static void ggml_cl_loop_control(ggml_backend_t backend, const ggml_tensor * cur, const ggml_tensor * msg, ggml_tensor * dst) {
++    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *)backend->context;
++
++    const ggml_tensor * down   = dst->src[2];
++    const ggml_tensor * gain   = dst->src[3];
++    const ggml_tensor * forget = dst->src[4];
++
++    // supports_op decided from shapes and strides; device storage is this call's invariant
++    GGML_ASSERT(cur->extra && msg->extra && down->extra && gain->extra && forget->extra && dst->extra);
++    GGML_ASSERT(ggml_loop_control_refuse(cur, msg, down, gain, forget) == nullptr);
++
++    ggml_tensor_extra_cl * ec = (ggml_tensor_extra_cl *) cur->extra;
++    ggml_tensor_extra_cl * em = (ggml_tensor_extra_cl *) msg->extra;
++    ggml_tensor_extra_cl * ew = (ggml_tensor_extra_cl *) down->extra;
++    ggml_tensor_extra_cl * eg = (ggml_tensor_extra_cl *) gain->extra;
++    ggml_tensor_extra_cl * ef = (ggml_tensor_extra_cl *) forget->extra;
++    ggml_tensor_extra_cl * ed = (ggml_tensor_extra_cl *) dst->extra;
++
++    const cl_ulong offc = ec->offset + cur->view_offs;
++    const cl_ulong offm = em->offset + msg->view_offs;
++    const cl_ulong offw = ew->offset + down->view_offs;
++    const cl_ulong offg = eg->offset + gain->view_offs;
++    const cl_ulong offf = ef->offset + forget->view_offs;
++    const cl_ulong offd = ed->offset + dst->view_offs;
++
++    // the geometry, strides and reaches: one pure function, shared with the host replay of
++    // loop_control.cl. One work-group a Xe core: Intel reports EUs as compute units, 8 a core
++    ggml_loop_control_plan plan;
++    ggml_loop_control_plan_make(dst, (int) std::max<cl_uint>(1, backend_ctx->fa.compute_units/8), &plan);
++
++    // always on, as the depth mix's: six host calls a launch, and a card fault is not a diagnosis
++    ggml_cl_bounds_always("loop control", "cur",    ec->data_device, (size_t) (offc + plan.reach_cur));
++    ggml_cl_bounds_always("loop control", "msg",    em->data_device, (size_t) (offm + plan.reach_msg));
++    ggml_cl_bounds_always("loop control", "down",   ew->data_device, (size_t) (offw + plan.reach_down));
++    ggml_cl_bounds_always("loop control", "gain",   eg->data_device, (size_t) (offg + plan.reach_gain));
++    ggml_cl_bounds_always("loop control", "forget", ef->data_device, (size_t) (offf + plan.reach_forget));
++    ggml_cl_bounds_always("loop control", "dst",    ed->data_device, (size_t) (offd + plan.reach_dst));
++
++    cl_kernel kernel = ggml_cl_loop_control_kernel(backend_ctx, nullptr);
++    GGML_ASSERT(kernel != nullptr);
++
++    const float eps = ggml_get_op_params_f32(dst, 0);
++    const cl_ulong nbc1 = plan.nbc1, nbm1 = plan.nbm1, nbw1 = plan.nbw1, nbg1 = plan.nbg1, nbf1 = plan.nbf1, nbd1 = plan.nbd1;
++    CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &ec->data_device));
++    CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_ulong), &offc));
++    CL_CHECK(clSetKernelArg(kernel,  2, sizeof(cl_ulong), &nbc1));
++    CL_CHECK(clSetKernelArg(kernel,  3, sizeof(cl_mem),   &em->data_device));
++    CL_CHECK(clSetKernelArg(kernel,  4, sizeof(cl_ulong), &offm));
++    CL_CHECK(clSetKernelArg(kernel,  5, sizeof(cl_ulong), &nbm1));
++    CL_CHECK(clSetKernelArg(kernel,  6, sizeof(cl_mem),   &ew->data_device));
++    CL_CHECK(clSetKernelArg(kernel,  7, sizeof(cl_ulong), &offw));
++    CL_CHECK(clSetKernelArg(kernel,  8, sizeof(cl_ulong), &nbw1));
++    CL_CHECK(clSetKernelArg(kernel,  9, sizeof(cl_mem),   &eg->data_device));
++    CL_CHECK(clSetKernelArg(kernel, 10, sizeof(cl_ulong), &offg));
++    CL_CHECK(clSetKernelArg(kernel, 11, sizeof(cl_ulong), &nbg1));
++    CL_CHECK(clSetKernelArg(kernel, 12, sizeof(cl_mem),   &ef->data_device));
++    CL_CHECK(clSetKernelArg(kernel, 13, sizeof(cl_ulong), &offf));
++    CL_CHECK(clSetKernelArg(kernel, 14, sizeof(cl_ulong), &nbf1));
++    CL_CHECK(clSetKernelArg(kernel, 15, sizeof(cl_mem),   &ed->data_device));
++    CL_CHECK(clSetKernelArg(kernel, 16, sizeof(cl_ulong), &offd));
++    CL_CHECK(clSetKernelArg(kernel, 17, sizeof(cl_ulong), &nbd1));
++    CL_CHECK(clSetKernelArg(kernel, 18, sizeof(int),      &plan.ne0));
++    CL_CHECK(clSetKernelArg(kernel, 19, sizeof(int),      &plan.nt));
++    CL_CHECK(clSetKernelArg(kernel, 20, sizeof(int),      &plan.rows_wg));
++    CL_CHECK(clSetKernelArg(kernel, 21, sizeof(int),      &plan.rsplit));
++    CL_CHECK(clSetKernelArg(kernel, 22, sizeof(float),    &eps));
++    CL_CHECK(clSetKernelArg(kernel, 23, (size_t) plan.local_floats*sizeof(float), nullptr));
++
++    size_t global_work_size[] = { (size_t) plan.n_wg*plan.lsz, 1, 1 };
++    size_t local_work_size[]  = { (size_t) plan.lsz, 1, 1 };
++
++    static bool taken_told = false;
++    if (!taken_told) {
++        taken_told = true;
++        GGML_LOG_INFO("loop_control: TAKEN opencl %s one-launch rows_wg=%d n_wg=%d\n",
++                      ggml_cl_loop_control_mode() == 2 ? "bf16" : "f32", plan.rows_wg, plan.n_wg);
++    }
++    backend_ctx->loop_control_calls_graph++;
++
++    backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
++}
++
+ static void ggml_cl_clamp(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+     GGML_ASSERT(src0);
+     GGML_ASSERT(src0->extra);
+@@ -54791,6 +55025,12 @@ bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor * tensor
+             }
+             func = ggml_cl_depth_mix;
+             break;
++        case GGML_OP_LOOP_CONTROL:
++            if (!any_on_device) {
++                return false;
++            }
++            func = ggml_cl_loop_control;
++            break;
+         case GGML_OP_NORM:
+             if (!any_on_device) {
+                 return false;
+diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
+index e9a1cc646..652a6ab00 100644
+--- a/src/models/inkling2.cpp
++++ b/src/models/inkling2.cpp
+@@ -656,8 +656,11 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
+         cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+     }
+ 
+-    // DSpark target features: the last one is the final norm output of every token
+-    res->t_layer_inp[n_layer] = cur;
++    // DSpark target features: the last one is the final norm output of every token, taken before
++    // inp_out_ids. With the folded depth mix that is the op's own output `om` ([n_embd, n_tokens, 1],
++    // the same bytes as the reshape the lm head reads): a reshape view marked as an output does not
++    // keep its source from being reused by ggml-alloc, the op's node does. Otherwise the norm node.
++    res->t_layer_inp[n_layer] = cur->view_src == om ? om : cur;
+ 
+     if (inp_out_ids) {
+         cur = ggml_get_rows(ctx0, cur, inp_out_ids);
