@@ -383,6 +383,8 @@ class Sites(unittest.TestCase):
                 continue
             if i in off:
                 continue   # Adreno-only code, not in arcint's build
+            if line.lstrip().startswith("#"):
+                continue   # a #define whose body is one of the enqueue calls (0495): not a site
             for pat, kind in KIND.items():
                 if pat in line:
                     sites.append((i, kind, pat.rstrip("(")))
@@ -479,7 +481,30 @@ class Sites(unittest.TestCase):
         ("i + 1", "rms_norm_scale"),
         ("i + 2", "mul_mat_glu"),
         ("i + GGML_CL_MOE_ROUTE_OPS - 1", "moe_route_gptoss"),
+        # the decode graph's launch fusions (0488-0517)
+        ("i + 2", "moe_gu"),
+        ("i + 3", "mv_scale_act"),
+        ("i + 2", "mv_hc_pre"),
+        ("i + 1", "mv_f16_pair"),
+        ("i + 2", "mv_pair_glu"),
+        ("i + 1", "mv_pair"),
+        ("i + 3", "shexp_gate_add"),
+        ("i + 4", "hc_post_norm"),
+        ("i + 2", "hc_post_gate"),
     ]
+
+    # The fusion table's own order (ggml-opencl-fusions.h). A table row is what the ftrace's
+    # usefulness report names, so the table is the markers' names less the ones listed below, in
+    # this order: those four sites report a fused group whose usefulness row the table lacks.
+    FUSION_TABLE = [
+        "ngpt", "scale_act", "cpy_run", "topk_moe", "topk_moe_sigmoid", "norm_mul_add",
+        "group_norm_mul_add", "moe_bias_glu", "moe_bias_combine", "moe_combine", "mm_bias",
+        "rms_norm_mul_add", "rms_norm_mul_rope", "rms_norm_mul", "gdn_cpy", "sigmoid_mul",
+        "ssm_conv_add", "ssm_conv_add_scale", "ssm_conv_add_scale_add", "ssm_conv_silu",
+        "rms_norm_scale", "mul_mat_glu", "moe_route_gptoss", "mv_scale_act", "hc_post_gate",
+        "shexp_gate_add", "mv_hc_pre", "hc_post_norm",
+    ]
+    FUSIONS_UNDECLARED = ("mv_pair", "mv_pair_glu", "mv_f16_pair", "moe_gu")
 
     def test_declared_fusions(self):
         problems = []
@@ -554,7 +579,9 @@ class Sites(unittest.TestCase):
          "GGML_FTRACE_PHASE_PREFILL"),
         ("src/exec/backend_llama.cpp", "if (!decode_locked(seq, &prompt.back(), 1, n_pre, true))", 1,
          "GGML_FTRACE_PHASE_DECODE"),
-        ("src/exec/backend_llama.cpp", "if (!decode_locked(seq, &next, 1, have.size(), true))", 2,
+        ("src/exec/backend_llama.cpp", "if (!decode_locked(seq, &next, 1, have.size(), true))", 1,
+         "GGML_FTRACE_PHASE_DECODE"),
+        ("src/exec/backend_llama.cpp", "const bool ok = decode_locked(seq, &next, 1, have.size(), true);", 1,
          "GGML_FTRACE_PHASE_DECODE"),
         ("src/exec/backend_llama.cpp", "if (!dparts.empty()) spec_->draft_multi(dparts.data(), dparts.size());", 1,
          "dflash_ ? GGML_FTRACE_PHASE_OTHER : GGML_FTRACE_PHASE_MTP"),

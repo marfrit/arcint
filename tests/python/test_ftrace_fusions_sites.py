@@ -108,10 +108,18 @@ class FusionsSites(unittest.TestCase):
             return
         lines = strip_comments(path.read_text(encoding="utf-8", errors="replace"))
         got = [m.group(1) for m in (ENTRY.match(l) for l in lines) if m]
-        want = [name for _, name in TS.Sites.FUSIONS]
+        want = list(TS.Sites.FUSION_TABLE)
         if got != want:
             problems.append("the table declares %s, expected the node loop's %s in that order"
                             % (", ".join(got) or "nothing", ", ".join(want)))
+        marked = [name for _, name in TS.Sites.FUSIONS]
+        for name in got:
+            if name not in marked:
+                problems.append("the table declares %s, the loop has no fused marker for it" % name)
+        for name in marked:
+            if name not in got and name not in TS.Sites.FUSIONS_UNDECLARED:
+                problems.append("the loop's fused marker %s has neither a table row nor a place in "
+                                "FUSIONS_UNDECLARED" % name)
         self.assertEqual(problems, [])
 
     # ---------------------------------------------------------------- C2
