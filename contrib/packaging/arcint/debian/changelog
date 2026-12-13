@@ -1,3 +1,29 @@
+arcint (1.9.4-1) trixie; urgency=medium
+
+  * FASTER (OpenCL) Qwen4-35B-A3B decode: the logits read is queued
+    behind the graph and the argmax the step needs comes from the card, so
+    the row is not read; the products of one activation that sat next to
+    each other run as one launch (0488-0517). A step 10.54 / 10.95 ms at
+    4,096 / 16,384 tokens behind the prompt against 11.51 / 12.02 with
+    every switch off; mean KL 0.000000 (max 0.000044), the 256-token
+    greedy texts identical at both depths, MTP-2 acceptance 3-4 % higher.
+  * NEW: ARCINT_GREEDY_DEVICE (default on, one lane) lets a draw that
+    would be the plain argmax take the index the card computed;
+    ARCINT_LOGITS_INPLACE (default on, one lane) hands the sampler
+    llama's own row instead of a copy. Both off with more than one lane.
+  * FASTER (OpenCL): GPT-OSS 20B's prompt attention takes Q and P as two
+    f16 halves (GGML_OPENCL_FA_DPAS_64: x2 or unset two halves, f16 the
+    1.9.3 form, 0 the previous kernel); KL 0.0249 against 0.0264, the
+    prompt 1 % slower.
+  * CHANGE: a cut tool call is marked incomplete on the chat route
+    (--tool-call-cut item, its default); a Harmony call block's stream
+    span brackets the whole block, and the renderer material names the
+    Harmony block frame.
+  * NOTE: the prefill at a 2,048-token ubatch is a separate measurement
+    and has no row in this release yet.
+
+ -- Markus Fritsche <mfritsche@reauktion.de>  Sun, 13 Dec 2026 09:30:00 +0100
+
 arcint (1.9.3-1) trixie; urgency=medium
 
   * CHANGE: --llama-allow-spill limits the spill: a start that misses the

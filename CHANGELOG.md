@@ -18,7 +18,16 @@ plugin patch series, its patch level part of the package version (`+p1` …
 was retired in 0.8.0. Citations "DESIGN §x" in the entries before 0.8.0
 point into `DESIGN.md` at the tag `openvino-history` (`docs/history.md`).
 
-## 1.9.4 — unreleased
+## 1.9.4 — 2026-12-13
+
+A Qwen4 decode step spends less time waiting between its launches and asks the card for one number instead of a whole
+row: at 4,096 and 16,384 tokens behind the prompt a step takes 10.54 and 10.95 ms where every switch off reads 11.51
+and 12.02 ms, the 256-token greedy texts are identical at both depths and the KL against the all-off capture has mean 0
+and maximum 4.4e-5. The series is 339 patches (309 in 1.9.3). The units are the operator's.
+
+**Runtime dependency:** as in 1.9.3: llama.cpp `74e7f44` (ggml-org/llama.cpp, 2026-12-03) with
+`contrib/llama.cpp/patches` applied in byte order (`apply-series.sh`), compiled into arcint; the host needs the
+OpenCL ICD loader and Intel's compute runtime.
 
 **Read first — what changes with no switch set:**
 - **A cut tool call is marked as one on the chat route** (`code`). A turn that the token budget, the loop guard or a
@@ -33,6 +42,27 @@ point into `DESIGN.md` at the tag `openvino-history` (`docs/history.md`).
   form off, no worse than 1.9.3's form within the per-context spread; the prompt 2,328 against 2,353 t/s, one run each.
   `GGML_OPENCL_FA_DPAS_64=f16` (or `1`) restores 1.9.3's form, `0` the
   previous kernel.
+- **A decode step's gaps close and its neighbouring products share a launch** (`measured-here`, patches 0488-0517).
+  The logits read is queued behind the graph and the argmax the step needs comes back from the card, so the row stays
+  where it was computed; a staged input write moves no epoch, and a synchronize with nothing enqueued since the last
+  one is skipped. The products of one activation that sat next to each other in the graph run as one launch
+  (`mv_pair` and its GLU and far forms, `mv_flat2`, the hc pre-mix, the F16 pair, `moe_gu`/`moe_guq`), and
+  sigmoid-then-scale, a step's shared expert and its hc sites take one launch each. Kernels: the sparse decode's merge
+  computes its exponential once and its mask compaction reads the mask once, the odd q8_0 blocks of its K and V are read
+  in one go, the wide-K q8_0 matvec of a few hundred rows splits K across sub-groups, the q8_0 block reads serve the
+  flat, rowsplit and expert products, and top-k is a radix pass with two barriers.
+  On the Arc Pro B70, a step at 4,096 and 16,384 tokens behind the prompt: 10.54 and 10.95 ms against 11.51 and 12.02
+  with every switch off (`ARCINT_GREEDY_DEVICE=0` and `ARCINT_LOGITS_INPLACE=0`, the patches' `GGML_OPENCL_*` knobs),
+  mean KL 0.000000 and maximum 0.000044 against the all-off capture, the 256-token greedy texts identical at both
+  depths, MTP-2's acceptance 3 to 4 % higher.
+- **The sampler takes the card's argmax and works on llama's own row.** `ARCINT_GREEDY_DEVICE` (default on, one lane)
+  lets a draw that would be the plain argmax take the index the card computed for the step, without the row; a draw
+  that a mask, a penalty, the loop guard's door or a grammar can change reads the row as before, and
+  `ARCINT_GREEDY_DEVICE_CHECK=1` compares the card's index against the sampler's own over the row. `ARCINT_LOGITS_INPLACE`
+  (default on, one lane) hands the sampler llama's row itself instead of a copy (its masks and penalties land there;
+  the next decode rewrites the row whole). Both are off with more than one lane, where the copy stays.
+- **`llama-perplexity` can score only the tail of a chunk** (`LLAMA_PPL_TAIL=<n>`, default the second half), so a deep
+  context is scored over a short tail without holding a chunk of logits on the host.
 
 **Fixed:**
 - **A Harmony tool call's stream span brackets the whole call block** (`code`). In token mode on the Responses route
@@ -44,6 +74,18 @@ point into `DESIGN.md` at the tag `openvino-history` (`docs/history.md`).
   `special_tokens.frame` (the open, channel, message, constrain and end ids and the recipient prefix) and names
   `parser.tool_calls` `harmony/1`, so a client renderer splits a turn by the same ids the engine streams. Other
   dialects' material is unchanged byte for byte.
+
+**Added:**
+- **Two shapes of the served sparse decode in the op suite** (`code`, `test-backend-ops`): the QSA decode shape (2 KV
+  heads, 16 query heads, head size 256, a q8_0 cache) with a mask that keeps 2,051 cells, one that keeps 3 and one that
+  keeps all, for one query row and for the rows of a verify step; and that shape with its sparse selection in the eval
+  suite, on the q8_0 and q4_0 caches.
+
+**Known items:**
+- **The prefill at a 2,048-token ubatch has no row in this release.** It is a separate measurement at the production
+  flags and was not run for 1.9.4; the prefill rows here are at the batch the unit serves. The rows in this section are
+  `measured-here` or `code`; the decode rows are Qwen4-35B-A3B, the prompt row GPT-OSS 20B Q5_0, both on the Arc Pro
+  B70.
 
 ## 1.9.3 — 2026-12-11
 

@@ -28,6 +28,15 @@
 - Flash-Next's production quant is ISTA-DASLab's GSQ-RCO IQ3_S since
   2026-10-20 (operator): 33.3 t/s decode on six answers, KL 0.127 against
   Q8_0 (IQ3_XXS 38.0 t/s, 0.217, the rollback).
+- Version 1.9.4 (2026-12-13): FASTER Qwen4-35B-A3B decode: the logits read queued behind the graph with the argmax
+  taken from the card, the sampler on llama's own row, and neighbouring products of one activation in one launch
+  (0488-0517; ARCINT_GREEDY_DEVICE and ARCINT_LOGITS_INPLACE, both default on with one lane). A step 10.54 / 10.95 ms
+  at 4,096 / 16,384 tokens behind the prompt against 11.51 / 12.02 with every switch off; the 256-token greedy texts
+  identical at both depths, KL mean 0 / max 4.4e-5, MTP-2 acceptance 3-4 % higher. FASTER GPT-OSS 20B prompt: Q and P
+  as two f16 halves (GGML_OPENCL_FA_DPAS_64=x2, the default; KL 0.0249 against 0.0264, the prompt 1 % slower). CHANGE
+  a cut tool call is marked incomplete on the chat route (--tool-call-cut item, its default), the Harmony call block's
+  stream span brackets the whole block, the renderer material names Harmony's block frame. 339 patches. Not measured
+  yet: the prefill at a 2,048-token ubatch.
 - Version 1.9.3 (2026-12-11): CHANGE --llama-allow-spill limits the spill (a unit whose budget is smaller than its
   spill is refused at start). FIX a looped Flash-Next (qwen4exp_loop) runs all of its adapters; f16 SCALE on the card
   again (0405 dropped). FASTER GPT-OSS 20B Q5_0: decode +6.3 % on the B70 (0466-0487), its prompt +11 to +27 %.
