@@ -1,6 +1,8 @@
 0504: opencl, llama: the argmax of the logits row from the card (llama_set_logits_argmax_only)
 
 kernel_argmax_first_f32 folds the row in 16 work-groups of 256 slices, each from its slice's first element with the serial loop's comparison, and the caller folds the 16 (largest, first index) pairs in order: the first index of the largest logit, as a serial argmax keeps it, for a row of finite values. ggml_backend_opencl_argmax_async queues it behind the graph (pairs into USM host memory, or with GGML_OPENCL_ARGMAX_READ=1 into a device buffer and a blocking 128-byte read). llama_set_logits_argmax_only makes a one-row decode ask for it instead of reading the row; llama_get_logits_argmax returns it, llama_get_logits_late reads the row after all. Nothing uses it unless the caller sets it.
+ The kernel joins the cpy.cl program, so its byte count and FNV hash move; the conv-store cell's
+C7 row follows them (the bytes of every other kernel it pins stay as they were).
 
 
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
@@ -77,7 +79,7 @@ index c64566d..81f1072 100644
                  bc->usm_read_used = at + nb;
                  continue;
              }
-@@ -29386,6 +29408,84 @@ static void ggml_backend_opencl_get_tensors_async(const ggml_tensor * const * te
+@@ -29386,6 +29408,86 @@ static void ggml_backend_opencl_get_tensors_async(const ggml_tensor * const * te
      }
  }
  
@@ -113,6 +115,7 @@ index c64566d..81f1072 100644
 +        CL_CHECK(clSetKernelArg(k, 3, sizeof(cl_mem), &bc->argmax_parts));
 +        const size_t lws = 256, gws = lws * groups;
 +        CL_CHECK(clEnqueueNDRangeKernel(bc->queue, k, 1, NULL, &gws, &lws, 0, NULL, NULL));
++        ggml_cl_ftrace_launch(bc, k, nullptr);   // the argmax's own span, as the delay's spin
 +        union { float f[32]; uint32_t u[32]; } parts;
 +        const uint64_t epoch_pre = g_cl_enq_epoch.load(std::memory_order_relaxed);
 +        CL_CHECK(clEnqueueReadBuffer(bc->queue, bc->argmax_parts, CL_TRUE, 0, groups * 8, parts.f, 0, NULL, NULL));
@@ -154,6 +157,7 @@ index c64566d..81f1072 100644
 +    CL_CHECK(bc->usm_set_arg_ptr(k, 3, bc->usm_read + at));
 +    const size_t lws = 256, gws = lws * groups;
 +    CL_CHECK(clEnqueueNDRangeKernel(bc->queue, k, 1, NULL, &gws, &lws, 0, NULL, NULL));
++    ggml_cl_ftrace_launch(bc, k, nullptr);   // the argmax's own span, as the delay's spin
 +    bc->usm_read_pending.push_back({ dst, at, (size_t) groups * 8, groups });
 +    bc->usm_read_used = at + groups * 8;
 +    return true;
@@ -337,3 +341,16 @@ index 421d455..fa93411 100644
  
      // env: LLAMA_GRAPH_REUSE_DISABLE
      bool graph_reuse_disable = false;
+
+diff --git a/tests/test-conv-store.cpp b/tests/test-conv-store.cpp
+--- a/tests/test-conv-store.cpp
++++ b/tests/test-conv-store.cpp
+@@ -459,7 +459,7 @@
+     check_bytes("C4", "dyn_conv.cl", ok_dyn, dyn, 4484, 0x8365148eb37718a7ull);
+     check_bytes("C5", "conv_direct.cl", ok_direct, direct, 7149, 0xbcf151a9c57d1da9ull);
+     check_bytes("C6", "set_rows.cl", ok_rows, set_rows, 23516, 0xb12a6c07745faf9eull);
+-    check_bytes("C7", "cpy.cl", ok_cpy, cpy, 19729, 0x5810a5df71a60928ull);
++    check_bytes("C7", "cpy.cl", ok_cpy, cpy, 21870, 0xb67b33e1c1a1e9cbull);
+ }
+ 
+ // ---------------------------------------------------------------- T6-P: controls
