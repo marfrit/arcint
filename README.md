@@ -792,6 +792,14 @@ service's production flags, Flash-Next's expert cache included
 
 ## Known limits (1.9.4)
 
+- **A serve's greedy ids move against 1.9.3's; the answer set does not** (`measured-here`). At temperature 0 the ids
+  differ from 1.9.3's on 7 of 7 comparison prompts, the first difference after 45 to 230 tokens.
+  `GGML_OPENCL_MV_Q8_ROWSPLIT=0` alone brings 1.9.3's ids back on 7 of 7 and no sampler switch accounts for the
+  difference (`ARCINT_GREEDY_DEVICE=0`, `ARCINT_LOGITS_INPLACE=0`, `ARCINT_ARGMAX_SIMD=0` and
+  `LLAMA_SAMPLER_FAST_TOPK=0`, each on its own, leave it), so it is the q8_0 row-split rounding of 0488 and 0512,
+  intended numerics. At the unit's own flags the answers did not move: 4 of 4 answers, the needle found at 100k and
+  120k, the CSV task 10 of 10 in 3 of 3 runs. A serve that must reproduce 1.9.3's ids on those prompts sets
+  `GGML_OPENCL_MV_Q8_ROWSPLIT=0`.
 - **Inkling 2 is served again in 1.9.1** (1.9.0 refused it at load; patch 0365 gives the indexed attention op one
   bias: KL against the CPU base 0.0053 nats at 2k where the 1.8.x production build reads 0.0083, on the Arc Pro B70
   and the B60). Known items (`measured-here`, the CHANGELOG's 1.9.1 section has the rows): at temperature 0 the CSV

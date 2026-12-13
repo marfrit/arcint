@@ -5,8 +5,18 @@ arcint (1.9.4-1) trixie; urgency=medium
     the row is not read; the products of one activation that sat next to
     each other run as one launch (0488-0517). A step 10.54 / 10.95 ms at
     4,096 / 16,384 tokens behind the prompt against 11.51 / 12.02 with
-    every switch off; mean KL 0.000000 (max 0.000044), the 256-token
-    greedy texts identical at both depths, MTP-2 acceptance 3-4 % higher.
+    every switch off; mean KL 0.000000 (max 0.000044) and the 256-token
+    greedy texts identical at both depths in the one-column capture the
+    KL pair uses; MTP-2 acceptance 3-4 % higher.
+  * NOTE: the ids a serve draws move. At temperature 0 they differ from
+    1.9.3's on 7 of 7 comparison prompts, the first difference after 45
+    to 230 tokens. GGML_OPENCL_MV_Q8_ROWSPLIT=0 alone brings 1.9.3's ids
+    back on 7 of 7, and no sampler switch accounts for it (each of
+    ARCINT_GREEDY_DEVICE=0, ARCINT_LOGITS_INPLACE=0, ARCINT_ARGMAX_SIMD=0
+    and LLAMA_SAMPLER_FAST_TOPK=0 leaves the difference), so it is the
+    q8_0 row-split rounding of 0488 and 0512 as intended. The answers
+    themselves did not move at the unit's own flags: 4 of 4 answers, the
+    needle found at 100k and 120k, the CSV task 10 of 10 in 3 of 3 runs.
   * NEW: ARCINT_GREEDY_DEVICE (default on, one lane) lets a draw that
     would be the plain argmax take the index the card computed;
     ARCINT_LOGITS_INPLACE (default on, one lane) hands the sampler

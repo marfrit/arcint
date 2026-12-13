@@ -22,8 +22,11 @@ point into `DESIGN.md` at the tag `openvino-history` (`docs/history.md`).
 
 A Qwen4 decode step spends less time waiting between its launches and asks the card for one number instead of a whole
 row: at 4,096 and 16,384 tokens behind the prompt a step takes 10.54 and 10.95 ms where every switch off reads 11.51
-and 12.02 ms, the 256-token greedy texts are identical at both depths and the KL against the all-off capture has mean 0
-and maximum 4.4e-5. The series is 339 patches (309 in 1.9.3). The units are the operator's.
+and 12.02 ms, the 256-token greedy texts are identical at both depths in the one-column capture the KL pair uses and
+the KL against the all-off capture has mean 0 and maximum 4.4e-5. The ids a serve draws do move: at temperature 0
+1.9.4's differ from 1.9.3's on all 7 comparison prompts, `GGML_OPENCL_MV_Q8_ROWSPLIT=0` alone restores 1.9.3's ids on
+all 7, and the answer set at the unit's own flags is unchanged (4 of 4 answers, the needle at 100k and 120k, CSV 10 of
+10 in 3 of 3 runs). The series is 339 patches (309 in 1.9.3). The units are the operator's.
 
 **Runtime dependency:** as in 1.9.3: llama.cpp `74e7f44` (ggml-org/llama.cpp, 2026-12-03) with
 `contrib/llama.cpp/patches` applied in byte order (`apply-series.sh`), compiled into arcint; the host needs the
@@ -54,7 +57,17 @@ OpenCL ICD loader and Intel's compute runtime.
   On the Arc Pro B70, a step at 4,096 and 16,384 tokens behind the prompt: 10.54 and 10.95 ms against 11.51 and 12.02
   with every switch off (`ARCINT_GREEDY_DEVICE=0` and `ARCINT_LOGITS_INPLACE=0`, the patches' `GGML_OPENCL_*` knobs),
   mean KL 0.000000 and maximum 0.000044 against the all-off capture, the 256-token greedy texts identical at both
-  depths, MTP-2's acceptance 3 to 4 % higher.
+  depths in that one-column capture, MTP-2's acceptance 3 to 4 % higher.
+- **A serve's greedy ids move against 1.9.3, and the answer set does not** (`measured-here`, `code`). At temperature 0
+  the ids a 1.9.4 serve draws differ from 1.9.3's on 7 of 7 comparison prompts, the first difference after 45 to 230
+  tokens. `GGML_OPENCL_MV_Q8_ROWSPLIT=0` alone brings 1.9.3's ids back on 7 of 7. The sampler switches are not the
+  cause: `ARCINT_GREEDY_DEVICE=0`, `ARCINT_LOGITS_INPLACE=0`, `ARCINT_ARGMAX_SIMD=0` and `LLAMA_SAMPLER_FAST_TOPK=0`,
+  each on its own, leave the ids differing, and each is inert at temperature 0 on this path by reading (the spec lane
+  samples the host rows, the argmax index is identical by construction, a greedy draw returns before the top-k
+  collection). The difference is the q8_0 row-split rounding of 0488 and 0512, intended numerics, so the answer set
+  decides and it is unchanged at the unit's own flags — 4 of 4 answers, the needle found at 100k and 120k,
+  the CSV task 10 of 10 in 3 of 3 runs. The KL pair above runs the one-column decode path, so it does not reach the
+  multi-column verify's logits; the ids A/B above does, and that is where the divergence sits.
 - **The sampler takes the card's argmax and works on llama's own row.** `ARCINT_GREEDY_DEVICE` (default on, one lane)
   lets a draw that would be the plain argmax take the index the card computed for the step, without the row; a draw
   that a mask, a penalty, the loop guard's door or a grammar can change reads the row as before, and

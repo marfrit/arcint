@@ -31,9 +31,14 @@
 - Version 1.9.4 (2026-12-13): FASTER Qwen4-35B-A3B decode: the logits read queued behind the graph with the argmax
   taken from the card, the sampler on llama's own row, and neighbouring products of one activation in one launch
   (0488-0517; ARCINT_GREEDY_DEVICE and ARCINT_LOGITS_INPLACE, both default on with one lane). A step 10.54 / 10.95 ms
-  at 4,096 / 16,384 tokens behind the prompt against 11.51 / 12.02 with every switch off; the 256-token greedy texts
-  identical at both depths, KL mean 0 / max 4.4e-5, MTP-2 acceptance 3-4 % higher. FASTER GPT-OSS 20B prompt: Q and P
-  as two f16 halves (GGML_OPENCL_FA_DPAS_64=x2, the default; KL 0.0249 against 0.0264, the prompt 1 % slower). CHANGE
+  at 4,096 / 16,384 tokens behind the prompt against 11.51 / 12.02 with every switch off; KL mean 0 / max 4.4e-5 and
+  the 256-token greedy texts identical at both depths in that one-column capture, MTP-2 acceptance 3-4 % higher. NOTE
+  the greedy ids a serve draws move: at temperature 0 they differ from 1.9.3's on 7 of 7 comparison prompts, the first
+  difference after 45 to 230 tokens; GGML_OPENCL_MV_Q8_ROWSPLIT=0 alone restores 1.9.3's ids on 7 of 7 and no sampler
+  switch accounts for it, so it is the q8_0 row-split rounding of 0488/0512 as intended. The answer set at the unit's
+  own flags is unchanged: 4/4 answers, the needle at 100k and 120k, CSV 10/10 in 3 of 3 runs. FASTER GPT-OSS 20B
+  prompt: Q and P as two f16 halves (GGML_OPENCL_FA_DPAS_64=x2, the default; KL 0.0249 against 0.0264, the prompt
+  1 % slower). CHANGE
   a cut tool call is marked incomplete on the chat route (--tool-call-cut item, its default), the Harmony call block's
   stream span brackets the whole block, the renderer material names Harmony's block frame. 339 patches. Not measured
   yet: the prefill at a 2,048-token ubatch.
