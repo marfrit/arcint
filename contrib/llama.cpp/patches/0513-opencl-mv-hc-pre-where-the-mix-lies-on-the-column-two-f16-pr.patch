@@ -22,8 +22,48 @@ does not resolve either: 10.9147 / 10.9124 / 10.9352 ms at 4096 tokens, 11.3803 
 deep texts the same.
 
 
+diff --git a/ggml/src/ggml-opencl/ggml-opencl-fusions.h b/ggml/src/ggml-opencl/ggml-opencl-fusions.h
+index 5e29aac..7dd7e5c 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl-fusions.h
++++ b/ggml/src/ggml-opencl/ggml-opencl-fusions.h
+@@ -16,7 +16,7 @@
+ 
+ #include <cstdlib>
+ 
+-#define GGML_CL_FUSION_COUNT 31
++#define GGML_CL_FUSION_COUNT 32
+ 
+ struct ggml_cl_fusion_desc {
+     const char * name;
+@@ -49,6 +49,7 @@ struct ggml_cl_fusion_facts {
+     bool         off_mv_pair_glu, nok_mv_pair_glu;   // 0498: the pair and its SwiGLU in one launch
+     const char * env_moe_gu;   // getenv("GGML_OPENCL_FUSE_MOE_GU"), NULL unset
+     bool         nok_moe_gu;   // its program is not built
++    bool         off_mv_f16_pair, nok_mv_f16_pair;   // 0513: two F16 products of one column in one launch
+ };
+ 
+ struct ggml_cl_fusion_verdict {
+@@ -90,6 +91,7 @@ static const ggml_cl_fusion_desc ggml_cl_fusion_descs[GGML_CL_FUSION_COUNT] = {
+     { "mv_pair", "[[\"MUL_MAT\",\"MUL_MAT\"]]", "GGML_OPENCL_FUSE_MV_PAIR (default on; 0 turns it off)" },
+     { "mv_pair_glu", "[[\"MUL_MAT\",\"MUL_MAT\",\"SWIGLU\"]]", "GGML_OPENCL_FUSE_MV_PAIR_GLU (default on; 0 turns it off)" },
+     { "moe_gu", "[[\"MUL_MAT_ID\",\"MUL_MAT_ID\",\"SWIGLU\"]]", "GGML_OPENCL_FUSE_MOE_GU (default on; 0 turns it off)" },
++    { "mv_f16_pair", "[[\"MUL_MAT\",\"MUL_MAT\"]]", "GGML_OPENCL_FUSE_MV_F16_PAIR (default on; 0 turns it off)" },
+ };
+ 
+ static inline const ggml_cl_fusion_desc * ggml_cl_fusion_table(void) {
+@@ -233,6 +235,10 @@ static inline ggml_cl_fusion_verdict ggml_cl_fusion_state(int id, const ggml_cl_
+             off  = f->env_moe_gu != nullptr && std::atoi(f->env_moe_gu) == 0 ? "switched off by GGML_OPENCL_FUSE_MOE_GU" : nullptr;
+             down = f->nok_moe_gu ? "path=fallback reason=not-built what=moe_gu" : nullptr;
+             break;
++        case 31:  // mv_f16_pair: two F16 products of one column in one launch
++            off  = f->off_mv_f16_pair ? "switched off by GGML_OPENCL_FUSE_MV_F16_PAIR" : nullptr;
++            down = f->nok_mv_f16_pair ? "path=fallback reason=not-built what=mv_f16_pair" : nullptr;
++            break;
+         default:  // 5 norm_mul_add, 6 group_norm_mul_add, 13 rms_norm_mul: only GGML_OPENCL_DISABLE_FUSION
+             break;
+     }
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index dd7f183..248e461 100644
+index 37d5aa9..9a42055 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
 @@ -1578,6 +1578,10 @@ struct ggml_backend_opencl_context {
@@ -175,7 +215,16 @@ index dd7f183..248e461 100644
          ggml_cl_fuse_why("mv_hc_pre", i, ggml_cl_tensors_overlap(pre, xs) ? (ggml_cl_tensors_overlap(pre, mm->src[1]) ? "overlap mix/streams and mix/column" : "overlap mix/streams") : "overlap mix/column");
          return false;
      }
-@@ -18830,6 +18940,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+@@ -18346,6 +18456,8 @@ static ggml_cl_fusion_facts ggml_cl_fusion_facts_of(const ggml_backend_opencl_co
+     f.nok_mv_pair_glu       = backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_glu == nullptr;
+     f.env_moe_gu            = getenv("GGML_OPENCL_FUSE_MOE_GU");
+     f.nok_moe_gu            = backend_ctx->kernel_mul_mv_id_gu_kq_q8_1[0] == nullptr || backend_ctx->kernel_mul_mv_id_gu_kq_q8_1[1] == nullptr;
++    f.off_mv_f16_pair       = !ggml_cl_fuse_env_on("GGML_OPENCL_FUSE_MV_F16_PAIR");
++    f.nok_mv_f16_pair       = backend_ctx->kernel_mul_mat_f16_f32_1row_pair == nullptr;
+     return f;
+ }
+ 
+@@ -18836,6 +18948,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
      backend_ctx->ngpt_fused = backend_ctx->ngpt_refused = backend_ctx->ngpt_inplace = 0;
  
      backend_ctx->mv_pair_skip.clear();
@@ -183,7 +232,7 @@ index dd7f183..248e461 100644
      for (int i = 0; i < cgraph->n_nodes; i++) {
          ggml_tensor * node = cgraph->nodes[i];
          ggml_cl_ftrace_node(backend_ctx, i);
-@@ -18880,9 +18991,14 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+@@ -18886,9 +18999,14 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
                  backend_ctx->mv_epi_scaled = cgraph->nodes[i + 1];
                  backend_ctx->mv_epi_act    = cgraph->nodes[i + 3];
                  memcpy(&backend_ctx->mv_epi_scale, (const float *) cgraph->nodes[i + 1]->op_params, sizeof(float));
@@ -198,7 +247,7 @@ index dd7f183..248e461 100644
                  if (backend_ctx->mv_epi_used) {
                      if (ggml_cl_fuse_debug()) { GGML_LOG_INFO("ggml_opencl: fuse=mv_scale_act node=%d rows=%d\n", i, (int) node->ne[0]); }
                      ggml_cl_ftrace_fused(backend_ctx, i, i + 3, "mv_scale_act");
-@@ -18894,11 +19010,12 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+@@ -18900,11 +19018,12 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
                  backend_ctx->mv_pre_on   = true;
                  backend_ctx->mv_pre_used = false;
                  backend_ctx->mv_pre_node = cgraph->nodes[i + 2];
@@ -212,7 +261,7 @@ index dd7f183..248e461 100644
                      ggml_cl_ftrace_fused(backend_ctx, i, i + 2, "mv_hc_pre");
                      i += 2;
                  } else {
-@@ -18906,6 +19023,35 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+@@ -18912,6 +19031,35 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
                  }
                  continue;   // not taken: the product ran alone, the loop goes on with the pre-mix
              }
@@ -248,7 +297,7 @@ index dd7f183..248e461 100644
              const int pj = ggml_opencl_can_fuse_mv_pair(backend_ctx, cgraph, i);
              if (pj > i) {
                  backend_ctx->mv_pair_on   = true;
-@@ -52424,6 +52570,10 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+@@ -52432,6 +52580,10 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                          use_f16_mrow = true;
                      } else {
                          kernel = backend_ctx->kernel_mul_mat_f16_f32_1row;
@@ -259,7 +308,7 @@ index dd7f183..248e461 100644
                      }
                  } else if (adreno_use_lane_split && ne00 >= 64 && ne00 <= 128) {
                      kernel = backend_ctx->kernel_mul_mat_f16_f32_l4_dr_lq;
-@@ -53157,7 +53307,22 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+@@ -53165,7 +53317,22 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                              epi_n_act = (int) ggml_nelements(ta);
                              epi = 1;
                              backend_ctx->mv_epi_used = true;
@@ -282,7 +331,7 @@ index dd7f183..248e461 100644
                          CL_CHECK(clSetKernelArg(kw,  7, sizeof(cl_mem),   &out_b));
                          CL_CHECK(clSetKernelArg(kw,  8, sizeof(cl_ulong), &out_o));
                          CL_CHECK(clSetKernelArg(kw,  9, sizeof(int),      &ne01));
-@@ -53168,6 +53333,8 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+@@ -53176,6 +53343,8 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                          CL_CHECK(clSetKernelArg(kw, 14, sizeof(cl_ulong), &act_o));
                          CL_CHECK(clSetKernelArg(kw, 15, sizeof(int),      &epi_n_act));
                          CL_CHECK(clSetKernelArg(kw, 16, sizeof(int),      &epi));
@@ -291,7 +340,7 @@ index dd7f183..248e461 100644
                          size_t wgws[2] = { (size_t) 16 * nslices, (size_t) ngroups };
                          size_t wlws[2] = { (size_t) 16 * nslices, 1 };
                          backend_ctx->enqueue_ndrange_kernel(kw, 2, wgws, wlws, dst);
-@@ -53194,10 +53361,16 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+@@ -53202,10 +53371,16 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                      ggml_tensor_extra_cl * ex = (ggml_tensor_extra_cl *) xs->extra;
                      ggml_tensor_extra_cl * ep = (ggml_tensor_extra_cl *) pre->extra;
                      const cl_ulong offx = ex->offset + xs->view_offs, offp = ep->offset + pre->view_offs;
@@ -566,3 +615,55 @@ index 1b912dd..aac1749 100644
      test_cases.emplace_back(new test_hc_up_pre(64, 96));
      test_cases.emplace_back(new test_hc_up_pre(2048, 128));
      test_cases.emplace_back(new test_hc_up_pre(256, 31));     // an odd row count: separate launches
+diff --git a/tests/test-opencl-fusions.cpp b/tests/test-opencl-fusions.cpp
+index 7ae9ed3..09b33e8 100644
+--- a/tests/test-opencl-fusions.cpp
++++ b/tests/test-opencl-fusions.cpp
+@@ -92,6 +92,7 @@ static const expect k_expect[GGML_CL_FUSION_COUNT] = {
+     { "mv_pair", "[[\"MUL_MAT\",\"MUL_MAT\"]]", "GGML_OPENCL_FUSE_MV_PAIR (default on; 0 turns it off)" },
+     { "mv_pair_glu", "[[\"MUL_MAT\",\"MUL_MAT\",\"SWIGLU\"]]", "GGML_OPENCL_FUSE_MV_PAIR_GLU (default on; 0 turns it off)" },
+     { "moe_gu", "[[\"MUL_MAT_ID\",\"MUL_MAT_ID\",\"SWIGLU\"]]", "GGML_OPENCL_FUSE_MOE_GU (default on; 0 turns it off)" },
++    { "mv_f16_pair", "[[\"MUL_MAT\",\"MUL_MAT\"]]", "GGML_OPENCL_FUSE_MV_F16_PAIR (default on; 0 turns it off)" },
+ };
+ 
+ // the id a name has in this table: the checks name a fusion, never a number
+@@ -161,6 +162,9 @@ static ggml_cl_fusion_facts f0(void) {
+     f.env_moe_gu           = nullptr;
+     f.nok_moe_gu           = false;
+ 
++    f.off_mv_f16_pair      = false;
++    f.nok_mv_f16_pair      = false;
++
+     return f;
+ }
+ 
+@@ -806,6 +810,29 @@ static void test_state(void) {
+         expect_state("S45", f, e, 1, 1);
+     }
+ 
++
++    // S46: the mv_f16_pair switch off
++    {
++        ggml_cl_fusion_facts f = f0();
++
++        f.off_mv_f16_pair = true;
++
++        static const named e[] = { OFF("mv_f16_pair", "switched off by GGML_OPENCL_FUSE_MV_F16_PAIR") };
++
++        expect_state("S46", f, e, 1, 1);
++    }
++
++    // S47: its kernel not built
++    {
++        ggml_cl_fusion_facts f = f0();
++
++        f.nok_mv_f16_pair = true;
++
++        static const named e[] = { DOWN("mv_f16_pair", "path=fallback reason=not-built what=mv_f16_pair") };
++
++        expect_state("S47", f, e, 1, 1);
++    }
++
+ }
+ 
+ // group range: an id outside the table is none of the states (the backend never asks one)

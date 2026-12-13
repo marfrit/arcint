@@ -4,8 +4,49 @@ GGML_OPENCL_FUSE_MOE_GU=1 (off here); Q4_K and Q5_K, one token. Op case MOE_GU (
 Measured: 1660 -> 1596 launches a step, 10747 -> 10664 us device, same text.
 
 
+diff --git a/ggml/src/ggml-opencl/ggml-opencl-fusions.h b/ggml/src/ggml-opencl/ggml-opencl-fusions.h
+index 5d8219f..5e29aac 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl-fusions.h
++++ b/ggml/src/ggml-opencl/ggml-opencl-fusions.h
+@@ -16,7 +16,7 @@
+ 
+ #include <cstdlib>
+ 
+-#define GGML_CL_FUSION_COUNT 30
++#define GGML_CL_FUSION_COUNT 31
+ 
+ struct ggml_cl_fusion_desc {
+     const char * name;
+@@ -47,6 +47,8 @@ struct ggml_cl_fusion_facts {
+     bool         off_hc_post_norm, nok_hc_post_norm;
+     bool         off_mv_pair, nok_mv_pair;   // 0497: two q8_0 products of one activation column in one launch
+     bool         off_mv_pair_glu, nok_mv_pair_glu;   // 0498: the pair and its SwiGLU in one launch
++    const char * env_moe_gu;   // getenv("GGML_OPENCL_FUSE_MOE_GU"), NULL unset
++    bool         nok_moe_gu;   // its program is not built
+ };
+ 
+ struct ggml_cl_fusion_verdict {
+@@ -87,6 +89,7 @@ static const ggml_cl_fusion_desc ggml_cl_fusion_descs[GGML_CL_FUSION_COUNT] = {
+     { "hc_post_norm", "[[\"SIGMOID\",\"SCALE\",\"DSV4_HC_POST\",\"RMS_NORM\",\"MUL\"]]", "GGML_OPENCL_FUSE_HC_POST_NORM (default on; 0 turns it off)" },
+     { "mv_pair", "[[\"MUL_MAT\",\"MUL_MAT\"]]", "GGML_OPENCL_FUSE_MV_PAIR (default on; 0 turns it off)" },
+     { "mv_pair_glu", "[[\"MUL_MAT\",\"MUL_MAT\",\"SWIGLU\"]]", "GGML_OPENCL_FUSE_MV_PAIR_GLU (default on; 0 turns it off)" },
++    { "moe_gu", "[[\"MUL_MAT_ID\",\"MUL_MAT_ID\",\"SWIGLU\"]]", "GGML_OPENCL_FUSE_MOE_GU (default on; 0 turns it off)" },
+ };
+ 
+ static inline const ggml_cl_fusion_desc * ggml_cl_fusion_table(void) {
+@@ -226,6 +229,10 @@ static inline ggml_cl_fusion_verdict ggml_cl_fusion_state(int id, const ggml_cl_
+             off  = f->off_mv_pair_glu ? "switched off by GGML_OPENCL_FUSE_MV_PAIR_GLU" : nullptr;
+             down = f->nok_mv_pair_glu ? "path=fallback reason=not-built what=mv_pair_glu" : nullptr;
+             break;
++        case 30:  // moe_gu: the expert gate and up products and their SwiGLU in one launch
++            off  = f->env_moe_gu != nullptr && std::atoi(f->env_moe_gu) == 0 ? "switched off by GGML_OPENCL_FUSE_MOE_GU" : nullptr;
++            down = f->nok_moe_gu ? "path=fallback reason=not-built what=moe_gu" : nullptr;
++            break;
+         default:  // 5 norm_mul_add, 6 group_norm_mul_add, 13 rms_norm_mul: only GGML_OPENCL_DISABLE_FUSION
+             break;
+     }
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 09a6845..7f1a0ad 100644
+index 5a9351c..7a17e79 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
 @@ -2069,6 +2069,10 @@ struct ggml_backend_opencl_context {
@@ -59,7 +100,16 @@ index 09a6845..7f1a0ad 100644
  // ---- three more fusions of the Qwen4 decode step (hyper-connection site and shared expert) ----
  static bool ggml_cl_fuse_env_on(const char * name) {
      const char * e = getenv(name);
-@@ -18714,6 +18744,14 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+@@ -18193,6 +18223,8 @@ static ggml_cl_fusion_facts ggml_cl_fusion_facts_of(const ggml_backend_opencl_co
+     f.nok_mv_pair           = backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit2 == nullptr;
+     f.off_mv_pair_glu       = !ggml_cl_fuse_env_on("GGML_OPENCL_FUSE_MV_PAIR_GLU");
+     f.nok_mv_pair_glu       = backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_glu == nullptr;
++    f.env_moe_gu            = getenv("GGML_OPENCL_FUSE_MOE_GU");
++    f.nok_moe_gu            = backend_ctx->kernel_mul_mv_id_gu_kq_q8_1[0] == nullptr || backend_ctx->kernel_mul_mv_id_gu_kq_q8_1[1] == nullptr;
+     return f;
+ }
+ 
+@@ -18718,6 +18750,14 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
              continue;
          }
  
@@ -74,7 +124,7 @@ index 09a6845..7f1a0ad 100644
          if (!backend_ctx->disable_fusion && node->op == GGML_OP_MUL_MAT) {
              if (ggml_opencl_can_fuse_mv_scale_act(backend_ctx, cgraph, i)) {
                  backend_ctx->mv_epi_on     = true;
-@@ -55431,6 +55469,113 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
+@@ -55437,6 +55477,113 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
  }
  #endif // GGML_OPENCL_SOA_Q
  
@@ -350,3 +400,55 @@ index 4e545b2..afe1494 100644
          test_cases.emplace_back(new test_mul_mat_id(xt, GGML_TYPE_F32, 16, 8, false, 512, 1, 2048));
          test_cases.emplace_back(new test_mul_mat_id(xt, GGML_TYPE_F32, 16, 8, false, 2048, 1, 512));
      }
+diff --git a/tests/test-opencl-fusions.cpp b/tests/test-opencl-fusions.cpp
+index de7baa0..7ae9ed3 100644
+--- a/tests/test-opencl-fusions.cpp
++++ b/tests/test-opencl-fusions.cpp
+@@ -91,6 +91,7 @@ static const expect k_expect[GGML_CL_FUSION_COUNT] = {
+     { "hc_post_norm", "[[\"SIGMOID\",\"SCALE\",\"DSV4_HC_POST\",\"RMS_NORM\",\"MUL\"]]", "GGML_OPENCL_FUSE_HC_POST_NORM (default on; 0 turns it off)" },
+     { "mv_pair", "[[\"MUL_MAT\",\"MUL_MAT\"]]", "GGML_OPENCL_FUSE_MV_PAIR (default on; 0 turns it off)" },
+     { "mv_pair_glu", "[[\"MUL_MAT\",\"MUL_MAT\",\"SWIGLU\"]]", "GGML_OPENCL_FUSE_MV_PAIR_GLU (default on; 0 turns it off)" },
++    { "moe_gu", "[[\"MUL_MAT_ID\",\"MUL_MAT_ID\",\"SWIGLU\"]]", "GGML_OPENCL_FUSE_MOE_GU (default on; 0 turns it off)" },
+ };
+ 
+ // the id a name has in this table: the checks name a fusion, never a number
+@@ -157,6 +158,9 @@ static ggml_cl_fusion_facts f0(void) {
+     f.off_mv_pair_glu      = false;
+     f.nok_mv_pair_glu      = false;
+ 
++    f.env_moe_gu           = nullptr;
++    f.nok_moe_gu           = false;
++
+     return f;
+ }
+ 
+@@ -779,6 +783,29 @@ static void test_state(void) {
+         expect_state("S43", f, e, 1, 1);
+     }
+ 
++
++    // S44: the moe_gu switch off
++    {
++        ggml_cl_fusion_facts f = f0();
++
++        f.env_moe_gu = "0";
++
++        static const named e[] = { OFF("moe_gu", "switched off by GGML_OPENCL_FUSE_MOE_GU") };
++
++        expect_state("S44", f, e, 1, 1);
++    }
++
++    // S45: its kernel not built
++    {
++        ggml_cl_fusion_facts f = f0();
++
++        f.nok_moe_gu = true;
++
++        static const named e[] = { DOWN("moe_gu", "path=fallback reason=not-built what=moe_gu") };
++
++        expect_state("S45", f, e, 1, 1);
++    }
++
+ }
+ 
+ // group range: an id outside the table is none of the states (the backend never asks one)

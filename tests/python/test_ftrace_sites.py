@@ -494,8 +494,8 @@ class Sites(unittest.TestCase):
     ]
 
     # The fusion table's own order (ggml-opencl-fusions.h). A table row is what the ftrace's
-    # usefulness report names, so the table is the markers' names less the ones listed below, in
-    # this order: those four sites report a fused group whose usefulness row the table lacks.
+    # usefulness report names, so the table is the markers' names in the order the catalogue
+    # appends them; a marker without a row has no usefulness record and is listed instead.
     FUSION_TABLE = [
         "ngpt", "scale_act", "cpy_run", "topk_moe", "topk_moe_sigmoid", "norm_mul_add",
         "group_norm_mul_add", "moe_bias_glu", "moe_bias_combine", "moe_combine", "mm_bias",
@@ -503,8 +503,10 @@ class Sites(unittest.TestCase):
         "ssm_conv_add", "ssm_conv_add_scale", "ssm_conv_add_scale_add", "ssm_conv_silu",
         "rms_norm_scale", "mul_mat_glu", "moe_route_gptoss", "mv_scale_act", "hc_post_gate",
         "shexp_gate_add", "mv_hc_pre", "hc_post_norm",
+        # the four rows appended after them (their switches and kernels in the catalogue's facts)
+        "mv_pair", "mv_pair_glu", "moe_gu", "mv_f16_pair",
     ]
-    FUSIONS_UNDECLARED = ("mv_pair", "mv_pair_glu", "mv_f16_pair", "moe_gu")
+    FUSIONS_UNDECLARED = ()
 
     def test_declared_fusions(self):
         problems = []

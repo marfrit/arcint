@@ -14,8 +14,48 @@ Measured (2026-12-12): another 40 launches a step fewer (1660 ->
 ids identical on 7 prompts and behind both depths.
 
 
+diff --git a/ggml/src/ggml-opencl/ggml-opencl-fusions.h b/ggml/src/ggml-opencl/ggml-opencl-fusions.h
+index 12f2fe1..5d8219f 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl-fusions.h
++++ b/ggml/src/ggml-opencl/ggml-opencl-fusions.h
+@@ -16,7 +16,7 @@
+ 
+ #include <cstdlib>
+ 
+-#define GGML_CL_FUSION_COUNT 29
++#define GGML_CL_FUSION_COUNT 30
+ 
+ struct ggml_cl_fusion_desc {
+     const char * name;
+@@ -46,6 +46,7 @@ struct ggml_cl_fusion_facts {
+     bool         off_mv_hc_pre, nok_mv_hc_pre;
+     bool         off_hc_post_norm, nok_hc_post_norm;
+     bool         off_mv_pair, nok_mv_pair;   // 0497: two q8_0 products of one activation column in one launch
++    bool         off_mv_pair_glu, nok_mv_pair_glu;   // 0498: the pair and its SwiGLU in one launch
+ };
+ 
+ struct ggml_cl_fusion_verdict {
+@@ -85,6 +86,7 @@ static const ggml_cl_fusion_desc ggml_cl_fusion_descs[GGML_CL_FUSION_COUNT] = {
+     { "mv_hc_pre", "[[\"MUL_MAT\",\"RESHAPE\",\"DSV4_HC_PRE\"]]", "GGML_OPENCL_FUSE_MV_HC_PRE (default on; 0 turns it off)" },
+     { "hc_post_norm", "[[\"SIGMOID\",\"SCALE\",\"DSV4_HC_POST\",\"RMS_NORM\",\"MUL\"]]", "GGML_OPENCL_FUSE_HC_POST_NORM (default on; 0 turns it off)" },
+     { "mv_pair", "[[\"MUL_MAT\",\"MUL_MAT\"]]", "GGML_OPENCL_FUSE_MV_PAIR (default on; 0 turns it off)" },
++    { "mv_pair_glu", "[[\"MUL_MAT\",\"MUL_MAT\",\"SWIGLU\"]]", "GGML_OPENCL_FUSE_MV_PAIR_GLU (default on; 0 turns it off)" },
+ };
+ 
+ static inline const ggml_cl_fusion_desc * ggml_cl_fusion_table(void) {
+@@ -220,6 +222,10 @@ static inline ggml_cl_fusion_verdict ggml_cl_fusion_state(int id, const ggml_cl_
+             off  = f->off_mv_pair ? "switched off by GGML_OPENCL_FUSE_MV_PAIR" : nullptr;
+             down = f->nok_mv_pair ? "path=fallback reason=not-built what=mv_pair" : nullptr;
+             break;
++        case 29:  // mv_pair_glu: the pair and its SwiGLU in one launch
++            off  = f->off_mv_pair_glu ? "switched off by GGML_OPENCL_FUSE_MV_PAIR_GLU" : nullptr;
++            down = f->nok_mv_pair_glu ? "path=fallback reason=not-built what=mv_pair_glu" : nullptr;
++            break;
+         default:  // 5 norm_mul_add, 6 group_norm_mul_add, 13 rms_norm_mul: only GGML_OPENCL_DISABLE_FUSION
+             break;
+     }
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 042d8a8..9150b1f 100644
+index 522e699..eab0fea 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
 @@ -2043,6 +2043,7 @@ struct ggml_backend_opencl_context {
@@ -72,7 +112,16 @@ index 042d8a8..9150b1f 100644
  // MUL_MAT (f32 weight row, one column -> one value) -> SIGMOID -> MUL (a row by that value) -> ADD (another
  // row): the shared expert's gate and its add to the routed experts' sum. One work-group: the dot in the
  // split-K arm's own order (16-lane tree per 64-element slice, the slices added in order), then
-@@ -18487,10 +18513,16 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+@@ -17936,6 +17962,8 @@ static ggml_cl_fusion_facts ggml_cl_fusion_facts_of(const ggml_backend_opencl_co
+ 
+     f.off_mv_pair           = !ggml_cl_fuse_env_on("GGML_OPENCL_FUSE_MV_PAIR");
+     f.nok_mv_pair           = backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit2 == nullptr;
++    f.off_mv_pair_glu       = !ggml_cl_fuse_env_on("GGML_OPENCL_FUSE_MV_PAIR_GLU");
++    f.nok_mv_pair_glu       = backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_glu == nullptr;
+     return f;
+ }
+ 
+@@ -18489,10 +18517,16 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
                  backend_ctx->mv_pair_on   = true;
                  backend_ctx->mv_pair_used = false;
                  backend_ctx->mv_pair_node = cgraph->nodes[i + 1];
@@ -90,7 +139,7 @@ index 042d8a8..9150b1f 100644
                      if (ggml_cl_fuse_debug()) { GGML_LOG_INFO("ggml_opencl: fuse=mv_pair node=%d rows=%d\n", i, (int) node->ne[0]); }
                      ggml_cl_ftrace_fused(backend_ctx, i, i + 1, "mv_pair");
                      i += 1;
-@@ -52490,6 +52522,33 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+@@ -52492,6 +52526,33 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
                              ggml_tensor_extra_cl_q8_0 * eb = (ggml_tensor_extra_cl_q8_0 *) pb->src[0]->extra;
                              ggml_tensor_extra_cl * edb = (ggml_tensor_extra_cl *) pb->extra;
                              const cl_ulong offsetd_b = edb->offset + pb->view_offs;
@@ -278,3 +327,55 @@ index 09fce77..95c2491 100644
  // Two products of the same activation column with two weights of one shape (the shared expert's gate and
  // up projection): the rowsplit kernel's work-groups for a, then the same for b, in one launch. A work-group
  // does what it does in kernel_mul_mv_q8_0_f32_rowsplit, so the values are the two launches'.
+diff --git a/tests/test-opencl-fusions.cpp b/tests/test-opencl-fusions.cpp
+index 2b30f45..de7baa0 100644
+--- a/tests/test-opencl-fusions.cpp
++++ b/tests/test-opencl-fusions.cpp
+@@ -90,6 +90,7 @@ static const expect k_expect[GGML_CL_FUSION_COUNT] = {
+     { "mv_hc_pre", "[[\"MUL_MAT\",\"RESHAPE\",\"DSV4_HC_PRE\"]]", "GGML_OPENCL_FUSE_MV_HC_PRE (default on; 0 turns it off)" },
+     { "hc_post_norm", "[[\"SIGMOID\",\"SCALE\",\"DSV4_HC_POST\",\"RMS_NORM\",\"MUL\"]]", "GGML_OPENCL_FUSE_HC_POST_NORM (default on; 0 turns it off)" },
+     { "mv_pair", "[[\"MUL_MAT\",\"MUL_MAT\"]]", "GGML_OPENCL_FUSE_MV_PAIR (default on; 0 turns it off)" },
++    { "mv_pair_glu", "[[\"MUL_MAT\",\"MUL_MAT\",\"SWIGLU\"]]", "GGML_OPENCL_FUSE_MV_PAIR_GLU (default on; 0 turns it off)" },
+ };
+ 
+ // the id a name has in this table: the checks name a fusion, never a number
+@@ -153,6 +154,9 @@ static ggml_cl_fusion_facts f0(void) {
+     f.off_mv_pair          = false;
+     f.nok_mv_pair          = false;
+ 
++    f.off_mv_pair_glu      = false;
++    f.nok_mv_pair_glu      = false;
++
+     return f;
+ }
+ 
+@@ -752,6 +756,29 @@ static void test_state(void) {
+         expect_state("S41", f, e, 1, 1);
+     }
+ 
++
++    // S42: the mv_pair_glu switch off
++    {
++        ggml_cl_fusion_facts f = f0();
++
++        f.off_mv_pair_glu = true;
++
++        static const named e[] = { OFF("mv_pair_glu", "switched off by GGML_OPENCL_FUSE_MV_PAIR_GLU") };
++
++        expect_state("S42", f, e, 1, 1);
++    }
++
++    // S43: its kernel not built
++    {
++        ggml_cl_fusion_facts f = f0();
++
++        f.nok_mv_pair_glu = true;
++
++        static const named e[] = { DOWN("mv_pair_glu", "path=fallback reason=not-built what=mv_pair_glu") };
++
++        expect_state("S43", f, e, 1, 1);
++    }
++
+ }
+ 
+ // group range: an id outside the table is none of the states (the backend never asks one)
