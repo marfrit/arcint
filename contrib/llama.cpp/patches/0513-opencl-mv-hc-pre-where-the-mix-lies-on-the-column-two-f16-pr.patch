@@ -1,0 +1,568 @@
+0513: opencl: mv_hc_pre where the mix lies on the column; two F16 products of one column in one launch
+
+mv_hc_pre mirror: at 17 hc mixer sites of Qwen4 the allocator puts the pre-mix on the block the SiLU row
+(the up product's column) just freed, and the fused launch was refused (its work-groups read the column
+while others write the mix). The down launch (mv_scale_act) now writes the SiLU row a second time into a
+small backend buffer when the next node is a product of that row, and the up launch reads the column there
+where its mix lies on the column. Same values, same kernel, same order.
+Switch: GGML_OPENCL_FUSE_MV_HC_PRE_MIRROR (default 1; 0 off; 2 reads the mirror wherever there is one, for
+the op case HC_DOWN_UP).
+
+mv_f16_pair: two F16 / BF16 one-column products of the same column that are neighbours in the graph run as
+one launch of kernel_mul_mat_f16_f32_1row_pair; a row is summed as kernel_mul_mat_f16_f32_1row sums it (the
+host drops the pair when the two kernels got different sub-group sizes). The node loop asks each product's
+dispatch whether it ends at the one-row kernel; one that does not runs as before.
+qwen4exp builds the indexer's q_proj next to its k_proj (LLAMA_QWEN4_MV_ADJACENT).
+Switch: GGML_OPENCL_FUSE_MV_F16_PAIR (default on). Op cases MV_F16_PAIR.
+
+Measured (2026-12-13, B70, Qwen4 UD-Q4_K_M): launches a step 1404 -> 1387 (mirror)
+-> 1377 (pair); traced device time of a step at 4096 tokens 10790.7 -> 10794.4 -> 10707.5 us. The wall
+does not resolve either: 10.9147 / 10.9124 / 10.9352 ms at 4096 tokens, 11.3803 / 11.3958 / 11.4149 at
+16384, the reference again at the end 11.0026 / 11.4099. Mean KL 0.000000, the 7 answers byte-identical,
+deep texts the same.
+
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index dd7f183..248e461 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -1578,6 +1578,10 @@ struct ggml_backend_opencl_context {
+     size_t fwht_workgroup_size[2] = {};
+     cl_kernel kernel_mul_mat_f16_f16;
+     cl_kernel kernel_mul_mat_f16_f32_1row;
++    // two F16 products of one column in one launch (mv_f16_pair). The node loop asks each product's
++    // dispatch whether it ends at the one-row kernel (probe: it says so and launches nothing).
++    cl_kernel kernel_mul_mat_f16_f32_1row_pair = nullptr;
++    bool f16_1row_probe = false, f16_1row_probe_hit = false;
+     cl_program program_mul_mv_f16_f32_mrow;
+     cl_kernel kernel_mul_mat_f16_f32_mrow      = nullptr;  // multi-row decode GEMV (attn proj + lm_head)
+     cl_kernel kernel_mul_mat_f16_f32_mrow_r2   = nullptr;
+@@ -2087,6 +2091,13 @@ struct ggml_backend_opencl_context {
+     // the hc mixer's down product with its scale and SiLU in the same launch (the rowsplit arm): the node
+     // loop sets the request before the product's dispatch, the arm that takes it says so
+     bool  mv_epi_on = false, mv_epi_used = false;
++    // mv_hc_pre where the allocator put the mix on the column (the SiLU row is dead behind the up product,
++    // its block is the next free one): the down launch writes the SiLU row a second time into this buffer
++    // and the up launch reads it there. mv_col_mirror_of: the tensor whose values the buffer holds (this graph).
++    cl_mem mv_col_mirror = nullptr;
++    const ggml_tensor * mv_col_mirror_of = nullptr;
++    bool  mv_epi_mirror = false;
++    bool  mv_pre_mirrored = false;
+     // two rowsplit products of one activation column in one launch: the node loop names the second product
+     // before the first one's dispatch, the rowsplit arm says whether it took both
+     bool  mv_pair_on = false, mv_pair_used = false;
+@@ -6611,6 +6622,33 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+             build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
+ 
+         CL_CHECK((backend_ctx->kernel_mul_mat_f16_f32_1row = clCreateKernel(backend_ctx->program_mul_mv_f16_f32_1row, "kernel_mul_mat_f16_f32_1row", &err), err));
++        if (backend_ctx->gpu_family == INTEL) {
++            // the pair sums a row as the one-row kernel does only with the same sub-group size
++            backend_ctx->kernel_mul_mat_f16_f32_1row_pair = clCreateKernel(backend_ctx->program_mul_mv_f16_f32_1row, "kernel_mul_mat_f16_f32_1row_pair", &err);
++            if (err != CL_SUCCESS) {
++                backend_ctx->kernel_mul_mat_f16_f32_1row_pair = nullptr;
++            }
++#if CL_TARGET_OPENCL_VERSION >= 210
++            if (backend_ctx->kernel_mul_mat_f16_f32_1row_pair != nullptr) {
++                const size_t sg_lws[] = { 32, 1, 1 };
++                size_t sg_one = 0, sg_pair = 1;
++                const cl_int e1 = clGetKernelSubGroupInfo(backend_ctx->kernel_mul_mat_f16_f32_1row, backend_ctx->device, CL_KERNEL_MAX_SUB_GROUP_SIZE_FOR_NDRANGE,
++                        sizeof(sg_lws), sg_lws, sizeof(sg_one), &sg_one, nullptr);
++                const cl_int e2 = clGetKernelSubGroupInfo(backend_ctx->kernel_mul_mat_f16_f32_1row_pair, backend_ctx->device, CL_KERNEL_MAX_SUB_GROUP_SIZE_FOR_NDRANGE,
++                        sizeof(sg_lws), sg_lws, sizeof(sg_pair), &sg_pair, nullptr);
++                if (e1 != CL_SUCCESS || e2 != CL_SUCCESS || sg_one != sg_pair || sg_one == 0) {
++                    GGML_LOG_INFO("ggml_opencl: mv_f16_pair off: sub-group sizes %zu and %zu (errors %d, %d)\n", sg_one, sg_pair, (int) e1, (int) e2);
++                    clReleaseKernel(backend_ctx->kernel_mul_mat_f16_f32_1row_pair);
++                    backend_ctx->kernel_mul_mat_f16_f32_1row_pair = nullptr;
++                }
++            }
++#else
++            if (backend_ctx->kernel_mul_mat_f16_f32_1row_pair != nullptr) {
++                clReleaseKernel(backend_ctx->kernel_mul_mat_f16_f32_1row_pair);
++                backend_ctx->kernel_mul_mat_f16_f32_1row_pair = nullptr;
++            }
++#endif
++        }
+         GGML_LOG_CONT(".");
+     }
+ 
+@@ -17372,6 +17410,75 @@ static void ggml_cl_fuse_why(const char * name, int i, const char * reason) {
+     }
+ }
+ 
++// MUL_MAT, MUL_MAT: two F16 / BF16 weights times the same f32 column, neighbours in the graph (the indexer's
++// k_proj and q_proj, which qwen4exp builds next to each other). GGML_OPENCL_FUSE_MV_F16_PAIR=0 turns it off.
++static bool ggml_opencl_can_fuse_mv_f16_pair(const ggml_backend_opencl_context * backend_ctx, const ggml_cgraph * cgraph, int i) {
++    static const bool on = ggml_cl_fuse_env_on("GGML_OPENCL_FUSE_MV_F16_PAIR");
++    if (!on || backend_ctx->gpu_family != INTEL || backend_ctx->kernel_mul_mat_f16_f32_1row_pair == nullptr || i + 1 >= cgraph->n_nodes) {
++        return false;
++    }
++    const ggml_tensor * a = cgraph->nodes[i], * b = cgraph->nodes[i + 1];
++    if (a->op != GGML_OP_MUL_MAT || b->op != GGML_OP_MUL_MAT || a->src[1] != b->src[1] || a->src[0] == b->src[0]) {
++        return false;
++    }
++    const ggml_tensor * col = a->src[1];
++    if (col->type != GGML_TYPE_F32 || col->ne[1] != 1 || col->ne[2] != 1 || col->ne[3] != 1 || !ggml_is_contiguous(col) ||
++        col->extra == nullptr) {
++        return false;
++    }
++    for (const ggml_tensor * m : { a, b }) {
++        const ggml_tensor * w = m->src[0];
++        if ((w->type != GGML_TYPE_F16 && w->type != GGML_TYPE_BF16) || w->ne[2] != 1 || w->ne[3] != 1 || !ggml_is_contiguous(w) ||
++            w->ne[0] != col->ne[0] || w->extra == nullptr || m->extra == nullptr ||
++            m->type != GGML_TYPE_F32 || m->ne[0] != w->ne[1] || m->ne[1] != 1 || m->ne[2] != 1 || m->ne[3] != 1 || !ggml_is_contiguous(m) ||
++            ggml_get_src_scale(m, 0) || ggml_get_src_scale(m, 1) || ggml_cl_tensors_overlap(m, col)) {
++            return false;
++        }
++    }
++    return !ggml_cl_tensors_overlap(a, b);
++}
++
++// the launch of the two: both dispatches ended at the one-row kernel
++static void ggml_cl_mv_f16_pair_launch(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * a, const ggml_tensor * b) {
++    const ggml_tensor * wa = a->src[0], * wb = b->src[0], * col = a->src[1];
++    const ggml_tensor_extra_cl * ewa = (const ggml_tensor_extra_cl *) wa->extra;
++    const ggml_tensor_extra_cl * ewb = (const ggml_tensor_extra_cl *) wb->extra;
++    const ggml_tensor_extra_cl * ec  = (const ggml_tensor_extra_cl *) col->extra;
++    const ggml_tensor_extra_cl * eda = (const ggml_tensor_extra_cl *) a->extra;
++    const ggml_tensor_extra_cl * edb = (const ggml_tensor_extra_cl *) b->extra;
++    const cl_ulong off_wa = ewa->offset + wa->view_offs, off_wb = ewb->offset + wb->view_offs;
++    const cl_ulong off_c  = ec->offset + col->view_offs;
++    const cl_ulong off_da = eda->offset + a->view_offs, off_db = edb->offset + b->view_offs;
++    const int      ne00 = (int) wa->ne[0], ne01_a = (int) wa->ne[1], ne01_b = (int) wb->ne[1];
++    const cl_ulong nb01_a = wa->nb[1], nb01_b = wb->nb[1];
++    cl_kernel k = backend_ctx->kernel_mul_mat_f16_f32_1row_pair;
++    CL_CHECK(clSetKernelArg(k,  0, sizeof(cl_mem),   &ewa->data_device));
++    CL_CHECK(clSetKernelArg(k,  1, sizeof(cl_ulong), &off_wa));
++    CL_CHECK(clSetKernelArg(k,  2, sizeof(cl_mem),   &ewb->data_device));
++    CL_CHECK(clSetKernelArg(k,  3, sizeof(cl_ulong), &off_wb));
++    CL_CHECK(clSetKernelArg(k,  4, sizeof(cl_mem),   &ec->data_device));
++    CL_CHECK(clSetKernelArg(k,  5, sizeof(cl_ulong), &off_c));
++    CL_CHECK(clSetKernelArg(k,  6, sizeof(cl_mem),   &eda->data_device));
++    CL_CHECK(clSetKernelArg(k,  7, sizeof(cl_ulong), &off_da));
++    CL_CHECK(clSetKernelArg(k,  8, sizeof(cl_mem),   &edb->data_device));
++    CL_CHECK(clSetKernelArg(k,  9, sizeof(cl_ulong), &off_db));
++    CL_CHECK(clSetKernelArg(k, 10, sizeof(int),      &ne00));
++    CL_CHECK(clSetKernelArg(k, 11, sizeof(int),      &ne01_a));
++    CL_CHECK(clSetKernelArg(k, 12, sizeof(cl_ulong), &nb01_a));
++    CL_CHECK(clSetKernelArg(k, 13, sizeof(cl_ulong), &nb01_b));
++    size_t gws[3] = { (size_t) (ne01_a + ne01_b) * 32, 1, 1 };
++    size_t lws[3] = { 32, 1, 1 };
++    backend_ctx->enqueue_ndrange_kernel(k, 3, gws, lws, a);
++}
++
++// GGML_OPENCL_FUSE_MV_HC_PRE_MIRROR: 1 (default) the up launch reads the mirror where its mix lies on the
++// column, 0 off (such a site keeps two launches), 2 it reads the mirror wherever there is one (the op test)
++static int ggml_cl_mv_col_mirror_mode() {
++    static const int mode = [] { const char * e = getenv("GGML_OPENCL_FUSE_MV_HC_PRE_MIRROR"); return e != nullptr ? atoi(e) : 1; }();
++    return mode;
++}
++#define GGML_CL_MV_COL_MIRROR_BYTES 16384
++
+ static bool ggml_opencl_can_fuse_mv_hc_pre(const ggml_backend_opencl_context * backend_ctx, const ggml_cgraph * cgraph, int i) {
+     static const bool on = ggml_cl_fuse_env_on("GGML_OPENCL_FUSE_MV_HC_PRE");
+     if (!on || backend_ctx->gpu_family != INTEL || backend_ctx->kernel_mul_mv_q8_0_f32_hcpre == nullptr || i + 2 >= cgraph->n_nodes) {
+@@ -17400,8 +17507,11 @@ static bool ggml_opencl_can_fuse_mv_hc_pre(const ggml_backend_opencl_context * b
+         ggml_cl_fuse_why("mv_hc_pre", i, "subgraph (the product or its reshape has another reader)");
+         return false;
+     }
+-    // the work-groups read the column and the streams while others write the mix
+-    if (ggml_cl_tensors_overlap(pre, mm->src[1]) || ggml_cl_tensors_overlap(pre, xs)) {
++    // the work-groups read the column and the streams while others write the mix; a column the down launch
++    // mirrored is read from the mirror, so the mix may lie on it
++    const bool col_mirrored = ggml_cl_mv_col_mirror_mode() != 0 && backend_ctx->mv_col_mirror_of == mm->src[1] &&
++                              backend_ctx->mv_col_mirror != nullptr;
++    if ((ggml_cl_tensors_overlap(pre, mm->src[1]) && !col_mirrored) || ggml_cl_tensors_overlap(pre, xs)) {
+         ggml_cl_fuse_why("mv_hc_pre", i, ggml_cl_tensors_overlap(pre, xs) ? (ggml_cl_tensors_overlap(pre, mm->src[1]) ? "overlap mix/streams and mix/column" : "overlap mix/streams") : "overlap mix/column");
+         return false;
+     }
+@@ -18830,6 +18940,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+     backend_ctx->ngpt_fused = backend_ctx->ngpt_refused = backend_ctx->ngpt_inplace = 0;
+ 
+     backend_ctx->mv_pair_skip.clear();
++    backend_ctx->mv_col_mirror_of = nullptr;
+     for (int i = 0; i < cgraph->n_nodes; i++) {
+         ggml_tensor * node = cgraph->nodes[i];
+         ggml_cl_ftrace_node(backend_ctx, i);
+@@ -18880,9 +18991,14 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+                 backend_ctx->mv_epi_scaled = cgraph->nodes[i + 1];
+                 backend_ctx->mv_epi_act    = cgraph->nodes[i + 3];
+                 memcpy(&backend_ctx->mv_epi_scale, (const float *) cgraph->nodes[i + 1]->op_params, sizeof(float));
++                // the next node is a product of the SiLU row: mirror the row for it (mv_hc_pre)
++                backend_ctx->mv_epi_mirror = ggml_cl_mv_col_mirror_mode() != 0 && i + 4 < cgraph->n_nodes &&
++                    cgraph->nodes[i + 4]->op == GGML_OP_MUL_MAT && cgraph->nodes[i + 4]->src[1] == cgraph->nodes[i + 3] &&
++                    ggml_nbytes(cgraph->nodes[i + 3]) <= GGML_CL_MV_COL_MIRROR_BYTES;
+                 const bool ok_mv = ggml_cl_compute_forward(backend, node);
+                 GGML_ASSERT(ok_mv);
+                 backend_ctx->mv_epi_on = false;
++                backend_ctx->mv_epi_mirror = false;
+                 if (backend_ctx->mv_epi_used) {
+                     if (ggml_cl_fuse_debug()) { GGML_LOG_INFO("ggml_opencl: fuse=mv_scale_act node=%d rows=%d\n", i, (int) node->ne[0]); }
+                     ggml_cl_ftrace_fused(backend_ctx, i, i + 3, "mv_scale_act");
+@@ -18894,11 +19010,12 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+                 backend_ctx->mv_pre_on   = true;
+                 backend_ctx->mv_pre_used = false;
+                 backend_ctx->mv_pre_node = cgraph->nodes[i + 2];
++                backend_ctx->mv_pre_mirrored = false;
+                 const bool ok_mv = ggml_cl_compute_forward(backend, node);
+                 GGML_ASSERT(ok_mv);
+                 backend_ctx->mv_pre_on = false;
+                 if (backend_ctx->mv_pre_used) {
+-                    if (ggml_cl_fuse_debug()) { GGML_LOG_INFO("ggml_opencl: fuse=mv_hc_pre node=%d rows=%d\n", i, (int) node->ne[0]); }
++                    if (ggml_cl_fuse_debug()) { GGML_LOG_INFO("ggml_opencl: fuse=mv_hc_pre node=%d rows=%d mirror=%d\n", i, (int) node->ne[0], backend_ctx->mv_pre_mirrored ? 1 : 0); }
+                     ggml_cl_ftrace_fused(backend_ctx, i, i + 2, "mv_hc_pre");
+                     i += 2;
+                 } else {
+@@ -18906,6 +19023,35 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+                 }
+                 continue;   // not taken: the product ran alone, the loop goes on with the pre-mix
+             }
++            if (ggml_opencl_can_fuse_mv_f16_pair(backend_ctx, cgraph, i)) {
++                // each dispatch says whether it ends at the one-row kernel; one that does not has run as it
++                // always does (the second one a node early: it reads the column only and writes its own row)
++                backend_ctx->f16_1row_probe = true;
++                backend_ctx->f16_1row_probe_hit = false;
++                bool ok_mv = ggml_cl_compute_forward(backend, node);
++                const bool hit_a = backend_ctx->f16_1row_probe_hit;
++                bool hit_b = false;
++                if (hit_a) {
++                    backend_ctx->f16_1row_probe_hit = false;
++                    ok_mv = ok_mv && ggml_cl_compute_forward(backend, cgraph->nodes[i + 1]);
++                    hit_b = backend_ctx->f16_1row_probe_hit;
++                }
++                backend_ctx->f16_1row_probe = false;
++                backend_ctx->f16_1row_probe_hit = false;
++                GGML_ASSERT(ok_mv);
++                if (hit_a && hit_b) {
++                    ggml_cl_mv_f16_pair_launch(backend_ctx, node, cgraph->nodes[i + 1]);
++                    if (ggml_cl_fuse_debug()) { GGML_LOG_INFO("ggml_opencl: fuse=mv_f16_pair node=%d rows=%d+%d\n", i, (int) node->ne[0], (int) cgraph->nodes[i + 1]->ne[0]); }
++                    ggml_cl_ftrace_fused(backend_ctx, i, i + 1, "mv_f16_pair");
++                    i += 1;
++                } else if (hit_a) {
++                    // the second one ran on another path: the first one alone now
++                    const bool ok_a = ggml_cl_compute_forward(backend, node);
++                    GGML_ASSERT(ok_a);
++                    i += 1;
++                }
++                continue;   // no hit for the first: it ran alone, the loop goes on with the second
++            }
+             const int pj = ggml_opencl_can_fuse_mv_pair(backend_ctx, cgraph, i);
+             if (pj > i) {
+                 backend_ctx->mv_pair_on   = true;
+@@ -52424,6 +52570,10 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+                         use_f16_mrow = true;
+                     } else {
+                         kernel = backend_ctx->kernel_mul_mat_f16_f32_1row;
++                        if (backend_ctx->f16_1row_probe) {
++                            backend_ctx->f16_1row_probe_hit = true;   // mv_f16_pair: the node loop launches it
++                            return;
++                        }
+                     }
+                 } else if (adreno_use_lane_split && ne00 >= 64 && ne00 <= 128) {
+                     kernel = backend_ctx->kernel_mul_mat_f16_f32_l4_dr_lq;
+@@ -53157,7 +53307,22 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+                             epi_n_act = (int) ggml_nelements(ta);
+                             epi = 1;
+                             backend_ctx->mv_epi_used = true;
++                            if (backend_ctx->mv_epi_mirror) {
++                                if (backend_ctx->mv_col_mirror == nullptr) {
++                                    cl_int merr = CL_SUCCESS;
++                                    backend_ctx->mv_col_mirror = clCreateBuffer(backend_ctx->context, CL_MEM_READ_WRITE, GGML_CL_MV_COL_MIRROR_BYTES, NULL, &merr);
++                                    if (merr != CL_SUCCESS) {
++                                        backend_ctx->mv_col_mirror = nullptr;
++                                    }
++                                }
++                                if (backend_ctx->mv_col_mirror != nullptr) {
++                                    epi = 2;
++                                    backend_ctx->mv_col_mirror_of = ta;
++                                }
++                            }
+                         }
++                        cl_mem mir_b = epi == 2 ? backend_ctx->mv_col_mirror : act_b;
++                        cl_ulong mir_o = epi == 2 ? 0 : act_o;
+                         CL_CHECK(clSetKernelArg(kw,  7, sizeof(cl_mem),   &out_b));
+                         CL_CHECK(clSetKernelArg(kw,  8, sizeof(cl_ulong), &out_o));
+                         CL_CHECK(clSetKernelArg(kw,  9, sizeof(int),      &ne01));
+@@ -53168,6 +53333,8 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+                         CL_CHECK(clSetKernelArg(kw, 14, sizeof(cl_ulong), &act_o));
+                         CL_CHECK(clSetKernelArg(kw, 15, sizeof(int),      &epi_n_act));
+                         CL_CHECK(clSetKernelArg(kw, 16, sizeof(int),      &epi));
++                        CL_CHECK(clSetKernelArg(kw, 17, sizeof(cl_mem),   &mir_b));
++                        CL_CHECK(clSetKernelArg(kw, 18, sizeof(cl_ulong), &mir_o));
+                         size_t wgws[2] = { (size_t) 16 * nslices, (size_t) ngroups };
+                         size_t wlws[2] = { (size_t) 16 * nslices, 1 };
+                         backend_ctx->enqueue_ndrange_kernel(kw, 2, wgws, wlws, dst);
+@@ -53194,10 +53361,16 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+                     ggml_tensor_extra_cl * ex = (ggml_tensor_extra_cl *) xs->extra;
+                     ggml_tensor_extra_cl * ep = (ggml_tensor_extra_cl *) pre->extra;
+                     const cl_ulong offx = ex->offset + xs->view_offs, offp = ep->offset + pre->view_offs;
++                    // the column from the down launch's mirror: where the mix lies on the column itself
++                    const bool from_mirror = backend_ctx->mv_col_mirror != nullptr && backend_ctx->mv_col_mirror_of == src1 &&
++                        (ggml_cl_mv_col_mirror_mode() == 2 || (ggml_cl_mv_col_mirror_mode() == 1 && ggml_cl_tensors_overlap(pre, src1)));
++                    cl_mem   col_b = from_mirror ? backend_ctx->mv_col_mirror : extra1->data_device;
++                    cl_ulong col_o = from_mirror ? 0 : offset1;
++                    backend_ctx->mv_pre_mirrored = from_mirror;
+                     CL_CHECK(clSetKernelArg(kp,  0, sizeof(cl_mem),   &extra0_q8_0->q));
+                     CL_CHECK(clSetKernelArg(kp,  1, sizeof(cl_mem),   &extra0_q8_0->d));
+-                    CL_CHECK(clSetKernelArg(kp,  2, sizeof(cl_mem),   &extra1->data_device));
+-                    CL_CHECK(clSetKernelArg(kp,  3, sizeof(cl_ulong), &offset1));
++                    CL_CHECK(clSetKernelArg(kp,  2, sizeof(cl_mem),   &col_b));
++                    CL_CHECK(clSetKernelArg(kp,  3, sizeof(cl_ulong), &col_o));
+                     CL_CHECK(clSetKernelArg(kp,  4, sizeof(cl_mem),   &ex->data_device));
+                     CL_CHECK(clSetKernelArg(kp,  5, sizeof(cl_ulong), &offx));
+                     CL_CHECK(clSetKernelArg(kp,  6, sizeof(cl_mem),   &ep->data_device));
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_f16_f32_1row.cl b/ggml/src/ggml-opencl/kernels/mul_mv_f16_f32_1row.cl
+index eca4561..7e8d56f 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_f16_f32_1row.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_f16_f32_1row.cl
+@@ -99,3 +99,64 @@ kernel void kernel_mul_mat_f16_f32_1row(
+     }
+ 
+ }
++
++// Two products of the same column in one launch (the node loop: mv_f16_pair): work-groups 0 .. ne01_a - 1
++// take the first weight's rows, the rest the second one's. A row is summed exactly as the kernel above
++// sums it (the host checks that both kernels got the same sub-group size).
++#ifdef ADRENO_GPU
++REQD_SUBGROUP_SIZE_64
++#endif
++kernel void kernel_mul_mat_f16_f32_1row_pair(
++        global char * src0_a,
++        ulong offset0_a,
++        global char * src0_b,
++        ulong offset0_b,
++        global char * src1,
++        ulong offset1,
++        global char * dst_a,
++        ulong offsetd_a,
++        global char * dst_b,
++        ulong offsetd_b,
++        int ne00,
++        int ne01_a,
++        ulong nb01_a,
++        ulong nb01_b
++) {
++    const int g = get_group_id(0);
++    const bool second = g >= ne01_a;
++    const int r0 = second ? g - ne01_a : g;
++
++    global half  * x = second ? (global half *) (src0_b + offset0_b + r0*nb01_b) : (global half *) (src0_a + offset0_a + r0*nb01_a);
++    global float * y = (global float *) (src1 + offset1);
++    global float * dst = second ? (global float *) (dst_b + offsetd_b) : (global float *) (dst_a + offsetd_a);
++
++    const bool row_aligned = (((ulong) x) & 7) == 0 && (((ulong) y) & 15) == 0;
++
++    float sumf = 0;
++    if (ne00 < 128 || !row_aligned) {
++        for (int i = get_sub_group_local_id(); i < ne00; i += get_max_sub_group_size()) {
++            sumf += (float) x[i] * (float) y[i];
++        }
++        float all_sum = sub_group_reduce_add(sumf);
++        if (get_sub_group_local_id() == 0) {
++            dst[r0] = all_sum;
++        }
++    } else {
++        global half4  * x4 = (global half4  *) x;
++        global float4 * y4 = (global float4 *) y;
++
++        for (int i = get_sub_group_local_id(); i < ne00/4; i += get_max_sub_group_size()) {
++            sumf += (float) x4[i].s0 * y4[i].s0;
++            sumf += (float) x4[i].s1 * y4[i].s1;
++            sumf += (float) x4[i].s2 * y4[i].s2;
++            sumf += (float) x4[i].s3 * y4[i].s3;
++        }
++        float all_sum = sub_group_reduce_add(sumf);
++        if (get_sub_group_local_id() == 0) {
++            for (int i = 4*(ne00/4); i < ne00; ++i) {
++                all_sum += (float) x[i] * y[i];
++            }
++            dst[r0] = all_sum;
++        }
++    }
++}
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl b/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl
+index bd197ba..ea33fa7 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl
+@@ -455,7 +455,9 @@ kernel void kernel_mul_mv_q8_0_f32_rowsplit(
+     global char * dst_act,    // ... and the SiLU of its first n_act elements here
+     ulong         offset_act,
+     int           n_act,
+-    int           epi)
++    int           epi,        // 2: the SiLU values go to dst_mir as well
++    global char * dst_mir,
++    ulong         offset_mir)
+ {
+     src1 = (global char*)((global char*)src1 + offset1);
+     dst  = (global char*)((global char*)dst  + offsetd);
+@@ -556,6 +558,7 @@ kernel void kernel_mul_mv_q8_0_f32_rowsplit(
+         }
+         global float * dst_f32 = (global float *) dst;
+         global float * act_f32 = (global float *) ((global char *) dst_act + offset_act);
++        global float * mir_f32 = (global float *) ((global char *) dst_mir + offset_mir);
+         const float o[4] = { acc.s0, acc.s1, acc.s2, acc.s3 };
+         for (int r = 0; r < 4; ++r) {
+             const int row = first_row + r;
+@@ -564,7 +567,11 @@ kernel void kernel_mul_mv_q8_0_f32_rowsplit(
+                 if (epi) {
+                     v = v * epi_scale;
+                     if (row < n_act) {
+-                        act_f32[row] = v / (1.0f + exp(-v));
++                        const float a = v / (1.0f + exp(-v));
++                        act_f32[row] = a;
++                        if (epi == 2) {
++                            mir_f32[row] = a;
++                        }
+                     }
+                 }
+                 dst_f32[row] = v;
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index b7a11fd..c6e4f6f 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -924,6 +924,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+     ggml_tensor * k_raw = build_lora_mm(model.layers[il].index_k_proj, cur);
+     cb(k_raw, "indexer_k_raw", il);
+ 
++    // the query projection reads the same activation: as the key projection's neighbour in the graph the
++    // backend can launch the two together
++    ggml_tensor * q_proj = nullptr;
++    if (qwen4exp_mv_adjacent()) {
++        q_proj = build_lora_mm(model.layers[il].index_q_proj, cur);
++        ggml_build_forward_expand(gf, k_raw);
++        ggml_build_forward_expand(gf, q_proj);
++    }
++
+     ggml_tensor * pzero  = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, idx_dim, n_tokens), 0.0f);
+     ggml_tensor * packed = ggml_reshape_3d(ctx0, ggml_concat(ctx0, k_raw, pzero, 0), 2*idx_dim, 1, n_tokens);
+     ggml_build_forward_expand(gf, mctx_idx->cpy_k(ctx0, packed, inp_kpool->k_idxs, il));
+@@ -956,7 +965,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
+     cb(pooled, "indexer_k", il);
+ 
+-    ggml_tensor * q = build_lora_mm(model.layers[il].index_q_proj, cur);
++    ggml_tensor * q = q_proj != nullptr ? q_proj : build_lora_mm(model.layers[il].index_q_proj, cur);
+     q = ggml_reshape_3d(ctx0, q, idx_dim, n_idx_h, n_tokens);
+     q = build_norm(q, model.layers[il].index_q_norm, nullptr, LLM_NORM_RMS, il);
+     q = build_rope(q, inp_pos, il);
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 1b912dd..aac1749 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -4397,6 +4397,102 @@ struct test_shexp_pair : public test_case {
+     }
+ };
+ 
++// two F16 / BF16 products of one column, neighbours in the graph (the indexer's k_proj and q_proj): mv_f16_pair
++struct test_mv_f16_pair : public test_case {
++    const ggml_type type_w;
++    const int64_t k;
++    const int64_t n;
++    const int64_t m;
++
++    std::string vars() override {
++        return VARS_TO_STR4(type_w, k, n, m);
++    }
++
++    test_mv_f16_pair(ggml_type type_w = GGML_TYPE_BF16, int64_t k = 2048, int64_t n = 128, int64_t m = 512) : type_w(type_w), k(k), n(n), m(m) {}
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "MV_F16_PAIR";
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    double max_nmse_err() override {
++        return 1e-5;
++    }
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * wa = ggml_new_tensor_2d(ctx, type_w, k, n);
++        ggml_set_name(wa, "wa");
++        ggml_tensor * wb = ggml_new_tensor_2d(ctx, type_w, k, m);
++        ggml_set_name(wb, "wb");
++        ggml_tensor * x0 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
++        ggml_set_param(x0);
++        ggml_set_name(x0, "x");
++        ggml_tensor * x = ggml_scale(ctx, x0, 0.75f);
++        ggml_tensor * a = ggml_mul_mat(ctx, wa, x);
++        ggml_tensor * b = ggml_mul_mat(ctx, wb, x);
++        ggml_tensor * out = ggml_concat(ctx, a, b, 0);
++        ggml_set_name(out, "out");
++        return out;
++    }
++};
++
++// the hc mixer's down and up side in one graph as qwen4exp builds them: the down product with its scale and
++// SiLU (mv_scale_act), the up product of the SiLU row with the gated pre-mix (mv_hc_pre). With
++// GGML_OPENCL_FUSE_MV_HC_PRE_MIRROR=2 the up launch reads the SiLU row from the down launch's mirror.
++struct test_hc_down_up : public test_case {
++    const int64_t n_embd;
++    const int64_t n_lo;
++
++    std::string vars() override {
++        return VARS_TO_STR2(n_embd, n_lo);
++    }
++
++    test_hc_down_up(int64_t n_embd = 2048, int64_t n_lo = 256) : n_embd(n_embd), n_lo(n_lo) {}
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "HC_DOWN_UP";
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    double max_nmse_err() override {
++        return 1e-4;
++    }
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        const int64_t hc = 4;
++        ggml_tensor * wd = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, hc * n_embd, n_lo + hc);
++        ggml_set_name(wd, "wd");
++        ggml_tensor * wu = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_lo, hc * n_embd);
++        ggml_set_name(wu, "wu");
++        ggml_tensor * x0 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc * n_embd, 1);
++        ggml_set_param(x0);
++        ggml_set_name(x0, "x");
++        ggml_tensor * xn   = ggml_scale(ctx, x0, 0.75f);
++        ggml_tensor * row  = ggml_scale(ctx, ggml_mul_mat(ctx, wd, xn), 1.0f / (float) hc);
++        ggml_tensor * lo   = ggml_silu(ctx, ggml_view_2d(ctx, row, n_lo, 1, row->nb[1], 0));
++        ggml_tensor * gate = ggml_mul_mat(ctx, wu, lo);
++        ggml_tensor * out  = ggml_dsv4_hc_pre_gated(ctx,
++                ggml_reshape_3d(ctx, xn,   n_embd, hc, 1),
++                ggml_reshape_3d(ctx, gate, n_embd, hc, 1), 1.0f / (float) hc);
++        ggml_set_name(out, "out");
++        return out;
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
++            if (strcmp(ggml_get_name(t), "wd") == 0 || strcmp(ggml_get_name(t), "wu") == 0) {
++                init_tensor_uniform(t, -0.2f, 0.2f);
++            } else {
++                init_tensor_uniform(t);
++            }
++        }
++    }
++};
++
+ // the hc mixer's up projection and gated pre-mix as qwen4exp builds them: gate = W_up lo over 4 * n_embd
+ // rows, mixed = 1/hc * sum_h x[i, h] * sigmoid(gate[i, h]). OpenCL runs both as one launch (mv_hc_pre).
+ struct test_hc_up_pre : public test_case {
+@@ -17707,6 +17803,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_hc_down_act(1024, 256, 4));    // K below the arm: separate launches
+     test_cases.emplace_back(new test_hc_down_act(8192, 60, 4));     // rows below the arm
+     test_cases.emplace_back(new test_hc_up_pre(256, 2048));
++    test_cases.emplace_back(new test_hc_down_up(2048, 256));
++    test_cases.emplace_back(new test_mv_f16_pair(GGML_TYPE_BF16, 2048, 128, 512));
++    test_cases.emplace_back(new test_mv_f16_pair(GGML_TYPE_F16,  2048, 128, 512));
++    test_cases.emplace_back(new test_mv_f16_pair(GGML_TYPE_BF16, 2048, 512, 128));
++    test_cases.emplace_back(new test_mv_f16_pair(GGML_TYPE_F16,  1022, 37, 5));
++    test_cases.emplace_back(new test_mv_f16_pair(GGML_TYPE_F16,  96, 64, 64));
++    test_cases.emplace_back(new test_hc_down_up(2048, 512));
++    test_cases.emplace_back(new test_hc_down_up(1024, 512));
+     test_cases.emplace_back(new test_hc_up_pre(64, 96));
+     test_cases.emplace_back(new test_hc_up_pre(2048, 128));
+     test_cases.emplace_back(new test_hc_up_pre(256, 31));     // an odd row count: separate launches

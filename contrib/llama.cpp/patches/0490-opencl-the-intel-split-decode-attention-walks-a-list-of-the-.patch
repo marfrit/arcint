@@ -1,0 +1,296 @@
+0490: opencl: the Intel split decode attention walks a list of the selected cache rows
+
+A sparse selection (ggml_flash_attn_ext_set_n_kv_max: at most n_kv_max finite
+mask cells a query row, 2,051 of the cache for the QSA layers) read every row
+of a quantized cache and threw most of them away. The mask's finite entries
+are now compacted on the card into a list of cache rows, ascending, one list
+a query row (flash_attn_mask_compact), and the split kernel walks ranges of
+that list: the K/V bytes read no longer grow with the depth. Taken when the
+list is at most 4/5 of the cache, one batch, no bias, no pages; the dense
+kernels are untouched. GGML_OPENCL_FA_SPARSE=0 walks the cache,
+GGML_OPENCL_FA_SPARSE_KV_PER_SPLIT sets the rows a split (32).
+
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index d241b9a..d77aa59 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -792,6 +792,8 @@ struct ggml_opencl_fa_kernels {
+     std::map<std::pair<int, int>, cl_kernel> f32_f16_q1_split;       // flash-decoding K-split
+     std::map<std::pair<int, int>, cl_kernel> f32_f16_q1_split_intel; // the same, lanes along the head dimension
+     std::map<std::pair<int, int>, std::array<cl_kernel, 3>> q_q1_split_intel; // quantized K/V: q8q8, q8q4, q4q4
++    std::map<std::pair<int, int>, std::array<cl_kernel, 3>> q_q1_split_intel_idx; // the same over a list of cache rows (n_kv_max)
++    std::map<std::pair<int, int>, cl_kernel> mask_compact;                    // a mask row's finite entries as that list
+     // vec decode
+     std::map<std::pair<int, int>, cl_kernel> f32_f16_q1_vec;
+     bool f32_f16_vec_512_attempted = false;
+@@ -12381,6 +12383,19 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
+                         if (err != CL_SUCCESS) kq[i] = nullptr;
+                     }
+                     backend_ctx->fa.q_q1_split_intel[{dk, dv}] = kq;
++                    // the sparse decode's kernels: the list walk and the mask compaction
++                    const char * qin[3] = { "flash_attn_q8q8_q1_split_intel_idx", "flash_attn_q8q4_q1_split_intel_idx",
++                                            "flash_attn_q4q4_q1_split_intel_idx" };
++                    std::array<cl_kernel, 3> kqi = {};
++                    for (int i = 0; i < 3; ++i) {
++                        kqi[i] = clCreateKernel(prog, qin[i], &err);
++                        if (err != CL_SUCCESS) kqi[i] = nullptr;
++                    }
++                    cl_kernel k_cmp = clCreateKernel(prog, "flash_attn_mask_compact", &err);
++                    if (err == CL_SUCCESS && k_cmp != nullptr) {
++                        backend_ctx->fa.q_q1_split_intel_idx[{dk, dv}] = kqi;
++                        backend_ctx->fa.mask_compact[{dk, dv}] = k_cmp;
++                    }
+                 }
+             }
+             // q1_vec decode kernel (DV-split + subgroup reduce)
+@@ -38632,10 +38647,35 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+         }
+     }
+     const bool use_fd = (fd_k_split != NULL);
++    // The sparse decode (ggml_flash_attn_ext_set_n_kv_max): every mask row has at most
++    // n_kv_max finite entries, so the quantized split kernel walks a list of those cache
++    // rows instead of the whole cache (a selection of 2,051 cells of 16,384). The list is
++    // made on the card from the mask (flash_attn_mask_compact), ascending, one per query
++    // row; a split is then a range of the list, so the splits stay even whatever the
++    // selection looks like. Taken when the list is at most 4/5 of the cache; one batch,
++    // no bias, no pages. GGML_OPENCL_FA_SPARSE=0 walks the cache.
++    int fa_sparse_n = 0;
++    {
++        static const char * fsp_env = getenv("GGML_OPENCL_FA_SPARSE");
++        static const bool   fsp_on  = fsp_env == nullptr || atoi(fsp_env) != 0;
++        const int n_kv_max = ggml_get_op_params_i32(dst, 4);
++        if (fsp_on && use_fd && use_fd_intel && !use_fd_gqa && !use_fd_mq && intel_q_decode && kvq >= 0 &&
++            fd_k_split == backend_ctx->fa.q_q1_split_intel.at(dk_dv)[kvq] &&
++            backend_ctx->fa.q_q1_split_intel_idx.count(dk_dv) > 0 &&
++            backend_ctx->fa.q_q1_split_intel_idx.at(dk_dv)[kvq] != nullptr &&
++            backend_ctx->fa.mask_compact.count(dk_dv) > 0 && backend_ctx->max_workgroup_size >= 256 &&
++            n_kv_max > 0 && (int64_t) n_kv_max * 5 <= (int64_t) n_kv * 4 && n_batch == 1 &&
++            mask != nullptr && mask_buffer != nullptr && mask->type == GGML_TYPE_F16 && mask_ne2 == 1 &&
++            max_bias == 0.0f && !fa_bias && kv_pages == nullptr &&
++            dst->src[GGML_FA_SRC_RING_K] == nullptr && dst->src[GGML_FA_SRC_RING_V] == nullptr) {
++            fa_sparse_n = n_kv_max;
++            fd_k_split  = backend_ctx->fa.q_q1_split_intel_idx.at(dk_dv)[kvq];
++        }
++    }
+     // 0124: GGML_OPENCL_FA_DEBUG=1 names the form a call takes, with its rows and tiles
+     if (fdbg_on) {
+         GGML_LOG_INFO("ggml_opencl: FA call form=%s rows=%d (head,token)=%d tiles=%d tiles_built=%d wide=%d n_kv=%d kvq=%d mixed=%d\n",
+-                      use_fd_gqa ? "gqa" : use_fd_mq ? "mq" : use_fd_intel ? "intel_split" : use_fd ? "split" : "other",
++                      use_fd_gqa ? "gqa" : use_fd_mq ? "mq" : fa_sparse_n > 0 ? "intel_sparse" : use_fd_intel ? "intel_split" : use_fd ? "split" : "other",
+                       n_q, n_head_kv > 0 ? (n_head / n_head_kv) * n_q : 0, n_head_kv > 0 ? (int) CEIL_DIV((n_head / n_head_kv) * n_q, 8) : 0,
+                       backend_ctx->fa_gqa_tiles, (int) gqa_wide, n_kv, kvq, (int) is_mixed);
+     }
+@@ -38789,7 +38829,16 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+             static const char * gkps_env = getenv("GGML_OPENCL_FA_GQA_KV_PER_SPLIT");
+             fd_kv_per_split = gkps_env && atoi(gkps_env) > 0 ? atoi(gkps_env) : n_kv < 2048 ? 64 : 512;
+         }
+-        int n_splits = (n_kv + fd_kv_per_split - 1) / fd_kv_per_split;
++        // the keys a query row walks: the cache, or the sparse decode's list. A list is short
++        // and its splits are even, so they are small: 32 rows a sub-group
++        // (GGML_OPENCL_FA_SPARSE_KV_PER_SPLIT)
++        const int fd_n = fa_sparse_n > 0 ? fa_sparse_n : n_kv;
++        if (fa_sparse_n > 0) {
++            static const char * skps_env = getenv("GGML_OPENCL_FA_SPARSE_KV_PER_SPLIT");
++            fd_kv_per_split = skps_env && atoi(skps_env) > 0 ? atoi(skps_env) : 32;
++            fd_max_splits   = 256;
++        }
++        int n_splits = (fd_n + fd_kv_per_split - 1) / fd_kv_per_split;
+         if (n_splits < (use_fd_intel ? 1 : FD_MIN_SPLITS)) { n_splits = use_fd_intel ? 1 : FD_MIN_SPLITS; }
+         if (n_splits > fd_max_splits) { n_splits = fd_max_splits; }
+         if (use_fd_mq_decode) {
+@@ -38800,11 +38849,13 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+                 n_splits++;
+             }
+         }
+-        const int kv_per_split = (n_kv + n_splits - 1) / n_splits;
++        const int kv_per_split = (fd_n + n_splits - 1) / n_splits;
+ 
+         const int fa_partial_floats = 2 + d_head_v;
++        // the sparse decode's lists sit behind the records: a count and n_kv_max rows a query row
+         const size_t partial_size_bytes =
+-            (size_t) n_batch * n_head * n_q * n_splits * fa_partial_floats * sizeof(float);
++            (size_t) n_batch * n_head * n_q * n_splits * fa_partial_floats * sizeof(float) +
++            (fa_sparse_n > 0 ? (size_t) n_q * (size_t) (fa_sparse_n + 1) * sizeof(cl_int) : 0);
+ 
+         ggml_cl_flash_attn_temp_buffer temp_partial;
+         cl_mem partial_buffer;
+@@ -38840,6 +38891,22 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+             (rv_aos || dst->src[GGML_FA_SRC_RING_V] != nullptr ? 8u : 0u) |
+             (dst->src[6] != nullptr ? 16u : 0u) | (dst->src[7] != nullptr ? 32u : 0u);
+         cl_kernel k_split = ggml_cl_kernel_for_null_pattern(fd_k_split, split_null_pattern);
++        if (fa_sparse_n > 0) {
++            // the lists first: the split kernel reads them (the queue is in order)
++            cl_kernel k_cmp = backend_ctx->fa.mask_compact.at(dk_dv);
++            const cl_ulong rows_off = (cl_ulong) n_head * n_q * n_splits * fa_partial_floats;
++            int a = 0;
++            CL_CHECK(clSetKernelArg(k_cmp, a++, sizeof(cl_mem),   &mask_buffer));
++            CL_CHECK(clSetKernelArg(k_cmp, a++, sizeof(cl_ulong), &offset_mask));
++            CL_CHECK(clSetKernelArg(k_cmp, a++, sizeof(cl_ulong), &mask_nb1));
++            CL_CHECK(clSetKernelArg(k_cmp, a++, sizeof(int),      &n_kv));
++            CL_CHECK(clSetKernelArg(k_cmp, a++, sizeof(int),      &fa_sparse_n));
++            CL_CHECK(clSetKernelArg(k_cmp, a++, sizeof(cl_mem),   &partial_buffer));
++            CL_CHECK(clSetKernelArg(k_cmp, a++, sizeof(cl_ulong), &rows_off));
++            size_t cgws[2] = { 256, (size_t) n_q };
++            size_t clws[2] = { 256, 1 };
++            backend_ctx->enqueue_ndrange_kernel(k_cmp, 2, cgws, clws, dst);
++        }
+         int argi = 0;
+         cl_mem kv_tmp_table = NULL;   // a host page table uploaded for a paged FA launch
+         CL_CHECK(clSetKernelArg(k_split, argi++, sizeof(cl_mem),   &extra_q->data_device));
+@@ -38883,7 +38950,7 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+         CL_CHECK(clSetKernelArg(k_split, argi++, sizeof(cl_ulong), &offset_v));
+         CL_CHECK(clSetKernelArg(k_split, argi++, sizeof(float),    &scale));
+         CL_CHECK(clSetKernelArg(k_split, argi++, sizeof(int),      &n_q));
+-        CL_CHECK(clSetKernelArg(k_split, argi++, sizeof(int),      &n_kv));
++        CL_CHECK(clSetKernelArg(k_split, argi++, sizeof(int),      &fd_n));
+         CL_CHECK(clSetKernelArg(k_split, argi++, sizeof(int),      &n_head));
+         CL_CHECK(clSetKernelArg(k_split, argi++, sizeof(cl_ulong), &q_nb1));
+         CL_CHECK(clSetKernelArg(k_split, argi++, sizeof(cl_ulong), &q_nb2));
+diff --git a/ggml/src/ggml-opencl/kernels/flash_attn_f32_f16.cl b/ggml/src/ggml-opencl/kernels/flash_attn_f32_f16.cl
+index ce1b2b0..d60757e 100644
+--- a/ggml/src/ggml-opencl/kernels/flash_attn_f32_f16.cl
++++ b/ggml/src/ggml-opencl/kernels/flash_attn_f32_f16.cl
+@@ -2841,7 +2841,7 @@ static inline void fdi_load(const int t, const global char * p, float * out) {
+ #endif
+ #define FDI_PARAMS const global void * q_void, ulong q_offset, const global void * k_void, ulong k_offset, const global void * v_void, ulong v_offset, const float scale, const int n_q, const int n_kv, const int n_head, const ulong q_nb1, const ulong q_nb2, const ulong q_nb3, const ulong k_nb1, const ulong k_nb2, const ulong k_nb3, const ulong v_nb1, const ulong v_nb2, const ulong v_nb3, const float max_bias, const float m0, const float m1, const int n_head_log2, const float logit_softcap, const int n_head_kv, const global void * mask_void, const ulong mask_offset, const ulong mask_nb1, const ulong mask_nb2, const ulong mask_nb3, const int mask_ne2, const int mask_ne3, global float * partial_void, const int n_splits, const int kv_per_split
+ #define FDI_PASS q_void, q_offset, k_void, k_offset, v_void, v_offset, scale, n_q, n_kv, n_head, q_nb1, q_nb2, q_nb3, k_nb1, k_nb2, k_nb3, v_nb1, v_nb2, v_nb3, max_bias, m0, m1, n_head_log2, logit_softcap, n_head_kv, mask_void, mask_offset, mask_nb1, mask_nb2, mask_nb3, mask_ne2, mask_ne3, partial_void, n_splits, kv_per_split
+-static inline void fdi_split_body(FDI_PARAMS FDI_BIAS_PARAMS, const int KT, const int VT) {
++static inline void fdi_split_body(FDI_PARAMS FDI_BIAS_PARAMS, const int KT, const int VT, const int SPARSE) {
+     const int lane           = get_sub_group_local_id();
+     const int head_batch_idx = get_group_id(1);
+     const int split_q_idx    = get_group_id(2);
+@@ -2851,8 +2851,19 @@ static inline void fdi_split_body(FDI_PARAMS FDI_BIAS_PARAMS, const int KT, cons
+     const int head_idx       = head_batch_idx % n_head;
+     const int head_kv_idx    = head_idx / (n_head / n_head_kv);
+ 
++    // SPARSE: the keys are a list of cache rows, one list a query row, written behind
++    // the partial records by flash_attn_mask_compact: its count, then the rows. n_kv is
++    // the list's capacity there, and a split is a range of the list (one batch only).
++    const global int * rows = NULL;
++    int n_list = n_kv;
++    if (SPARSE) {
++        rows = (const global int *) (partial_void + (ulong) n_head * n_q * n_splits * (ulong) FA_PARTIAL_FLOATS) +
++               (ulong) q_idx * (ulong) (n_kv + 1);
++        n_list = min(rows[0], n_kv);
++        rows += 1;
++    }
+     const int kv_start = split_idx * kv_per_split;
+-    const int kv_end   = min(kv_start + kv_per_split, n_kv);
++    const int kv_end   = min(kv_start + kv_per_split, n_list);
+ 
+     const ulong record_idx = (((ulong) batch_idx * n_head + head_idx) * n_q + q_idx) * n_splits + split_idx;
+     global float * rec = partial_void + record_idx * (ulong) FA_PARTIAL_FLOATS;
+@@ -2880,9 +2891,12 @@ static inline void fdi_split_body(FDI_PARAMS FDI_BIAS_PARAMS, const int KT, cons
+ 
+         for (int k0 = kv_start; k0 < kv_end; k0 += FDI_KB) {
+             float s[FDI_KB];
++            int   kx[FDI_KB];   // the cache row of each key of the step
+             #pragma unroll
+             for (int j = 0; j < FDI_KB; ++j) {
+-                const int kj = min(k0 + j, kv_end - 1);
++                const int kp = min(k0 + j, kv_end - 1);
++                const int kj = SPARSE ? rows[kp] : kp;
++                kx[j] = kj;
+                 float kr[FDI_E];
+                 fdi_load(KT, k_base + (ulong) kj * k_nb1, kr);
+                 float d = 0.0f;
+@@ -2896,7 +2910,7 @@ static inline void fdi_split_body(FDI_PARAMS FDI_BIAS_PARAMS, const int KT, cons
+                 // softcap, then the mask (ggml-cpu's order); clamped so that
+                 // exp() never sees -inf under -cl-finite-math-only
+                 if (logit_softcap > 0.0f) s[j] = logit_softcap * tanh(s[j] / logit_softcap);
+-                const int key = min(k0 + j, kv_end - 1);
++                const int key = kx[j];
+ #if FA_BIAS_TABLE > 0
+                 // indexed bias: the f16 mask value plus the f32 bias, the slope after
+                 float mv = mask_ptr != NULL ? (float) vload_half(key, mask_ptr) : 0.0f;
+@@ -2927,7 +2941,7 @@ static inline void fdi_split_body(FDI_PARAMS FDI_BIAS_PARAMS, const int KT, cons
+             for (int j = 0; j < FDI_KB; ++j) {
+                 const float p = k0 + j < kv_end ? exp(s[j] - m_new) : 0.0f;
+                 float vr[FDI_E];
+-                fdi_load(VT, v_base + (ulong) min(k0 + j, kv_end - 1) * v_nb1, vr);
++                fdi_load(VT, v_base + (ulong) kx[j] * v_nb1, vr);
+                 l += p;
+                 #pragma unroll
+                 for (int i = 0; i < FDI_E; ++i) o[i] = fma(p, vr[i], o[i]);
+@@ -3077,11 +3091,77 @@ __kernel void flash_attn_f32_f16_q1_split_intel(
+ #if FDI_SG == 16 && DK % 32 == 0
+ // the same with quantized K / V: 8:8, 8:4, 4:4
+ __attribute__((intel_reqd_sub_group_size(FDI_SG)))
+-__kernel void flash_attn_q8q8_q1_split_intel(FDI_PARAMS FDI_BIAS_PARAMS) { fdi_split_body(FDI_PASS FDI_BIAS_PASS, 1, 1); }
++__kernel void flash_attn_q8q8_q1_split_intel(FDI_PARAMS FDI_BIAS_PARAMS) { fdi_split_body(FDI_PASS FDI_BIAS_PASS, 1, 1, 0); }
++__attribute__((intel_reqd_sub_group_size(FDI_SG)))
++__kernel void flash_attn_q8q4_q1_split_intel(FDI_PARAMS FDI_BIAS_PARAMS) { fdi_split_body(FDI_PASS FDI_BIAS_PASS, 1, 2, 0); }
++__attribute__((intel_reqd_sub_group_size(FDI_SG)))
++__kernel void flash_attn_q4q4_q1_split_intel(FDI_PARAMS FDI_BIAS_PARAMS) { fdi_split_body(FDI_PASS FDI_BIAS_PASS, 2, 2, 0); }
++#if FA_BIAS_TABLE == 0
++// The sparse decode (ggml_flash_attn_ext_set_n_kv_max): the mask of a query row has at
++// most n_kv_max finite entries, and the op may read those cells only. The same body
++// walks a list of cache rows instead of the whole cache; the list comes from
++// flash_attn_mask_compact below, in ascending row order, so the sum order is fixed.
++__attribute__((intel_reqd_sub_group_size(FDI_SG)))
++__kernel void flash_attn_q8q8_q1_split_intel_idx(FDI_PARAMS) { fdi_split_body(FDI_PASS, 1, 1, 1); }
+ __attribute__((intel_reqd_sub_group_size(FDI_SG)))
+-__kernel void flash_attn_q8q4_q1_split_intel(FDI_PARAMS FDI_BIAS_PARAMS) { fdi_split_body(FDI_PASS FDI_BIAS_PASS, 1, 2); }
++__kernel void flash_attn_q8q4_q1_split_intel_idx(FDI_PARAMS) { fdi_split_body(FDI_PASS, 1, 2, 1); }
+ __attribute__((intel_reqd_sub_group_size(FDI_SG)))
+-__kernel void flash_attn_q4q4_q1_split_intel(FDI_PARAMS FDI_BIAS_PARAMS) { fdi_split_body(FDI_PASS FDI_BIAS_PASS, 2, 2); }
++__kernel void flash_attn_q4q4_q1_split_intel_idx(FDI_PARAMS) { fdi_split_body(FDI_PASS, 2, 2, 1); }
++
++// The finite entries of each query row's f16 mask as a list of key indices, ascending:
++// one work-group of FA_COMPACT_WG items a query row. Every item counts the finite
++// entries of its slice of the row, item 0 turns the counts into offsets, then every
++// item writes its indices behind its offset. A list holds at most n_kv_max rows (the
++// op's contract bounds the finite entries by it; what is past it is dropped).
++// out: for query row q, (n_kv_max + 1) ints at rows_offset floats into the partial
++// buffer: the count, then the rows.
++#define FA_COMPACT_WG 256
++__kernel void flash_attn_mask_compact(
++    const global void * mask_void,
++    const ulong mask_offset,
++    const ulong mask_nb1,
++    const int n_kv,
++    const int n_kv_max,
++    global float * partial_void,
++    const ulong rows_offset
++) {
++    const int q_idx = get_group_id(1);
++    const int tid   = get_local_id(0);
++    const global ushort * mask = (const global ushort *) ((const global char *) mask_void + mask_offset + (ulong) q_idx * mask_nb1);
++    global int * out = (global int *) (partial_void + rows_offset) + (ulong) q_idx * (ulong) (n_kv_max + 1);
++
++    const int chunk = (n_kv + FA_COMPACT_WG - 1) / FA_COMPACT_WG;
++    const int i0 = min(tid * chunk, n_kv);
++    const int i1 = min(i0 + chunk, n_kv);
++
++    local int cnt[FA_COMPACT_WG];
++    int c = 0;
++    for (int i = i0; i < i1; ++i) {
++        c += (mask[i] & (ushort) 0x7c00) != (ushort) 0x7c00 ? 1 : 0;
++    }
++    cnt[tid] = c;
++    barrier(CLK_LOCAL_MEM_FENCE);
++    if (tid == 0) {
++        int acc = 0;
++        for (int t = 0; t < FA_COMPACT_WG; ++t) {
++            const int v = cnt[t];
++            cnt[t] = acc;
++            acc += v;
++        }
++        out[0] = min(acc, n_kv_max);
++    }
++    barrier(CLK_LOCAL_MEM_FENCE);
++    int o = cnt[tid];
++    for (int i = i0; i < i1; ++i) {
++        if ((mask[i] & (ushort) 0x7c00) != (ushort) 0x7c00) {
++            if (o < n_kv_max) {
++                out[1 + o] = i;
++            }
++            ++o;
++        }
++    }
++}
++#endif
+ #endif
+ #endif
+ 

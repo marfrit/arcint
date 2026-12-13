@@ -1,0 +1,452 @@
+0500: opencl, qwen4exp: mv_flat2 and the products of one activation as graph neighbours
+
+qwen4exp (LLAMA_QWEN4_MV_ADJACENT, default on; 0 turns it off): attn_q,
+attn_k, attn_v, and attn_qkv_gate with ssm_beta_alpha, are added to the
+graph one after the other. Only the node order changes. attn_k and attn_v
+are then neighbours and take mv_pair (10 launches a step fewer).
+
+mv_flat2 (GGML_OPENCL_FUSE_MV_FLAT2, default on; 0 turns it off): a tall
+q8_0 product of the flat arm and a short one of the same column that takes
+the split-K arm (attn_qkv_gate 12288 rows + ssm_beta_alpha 64 rows) in one
+launch. kernel_mul_mv_q8_0_f32_flat2 keeps each one's order: the tall rows
+as the flat kernel sums them, the short rows slice by slice and the slices
+in order, as the split-K kernel and kernel_sum_slices_f32 do. Three
+launches become one (60 a step fewer). Op case MV_FLAT2.
+
+Measured (2026-12-12, B70; the host was loaded, the
+walls scatter by 0.2 ms): launches a step 1580 -> 1570
+(neighbours) -> 1510 (mv_flat2); traced device time of a step at 4096
+tokens 11.177 -> 10.951 ms; mean KL 0.000000 against the capture with both
+off, for both; 256-token greedy texts at 4096 and 16384 tokens identical.
+
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 6bc98e9..f55377c 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -2059,6 +2059,9 @@ struct ggml_backend_opencl_context {
+     bool  mv_pair_on = false, mv_pair_used = false;
+     const ggml_tensor * mv_pair_node = nullptr;
+     std::vector<uint8_t> mv_pair_skip;           // by node index: a second product that ran early with its first
++    cl_kernel kernel_mul_mv_q8_0_f32_flat2 = nullptr;   // a tall flat product and a short split-K one of the same column (mv_flat2)
++    const ggml_tensor * mv_flat2_node = nullptr;  // the short product the node loop asks the flat arm to take along
++    bool  mv_flat2_used = false;
+     const ggml_tensor * mv_pair_glu  = nullptr;   // the SwiGLU of the two products, when it goes into the launch
+     bool  mv_pair_glu_used = false;
+     float mv_epi_scale = 1.0f;
+@@ -6303,6 +6306,10 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+             if (err != CL_SUCCESS) {
+                 backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit2 = nullptr;
+             }
++            backend_ctx->kernel_mul_mv_q8_0_f32_flat2 = clCreateKernel(backend_ctx->program_mul_mv_q8_0_f32_flat, "kernel_mul_mv_q8_0_f32_flat2", &err);
++            if (err != CL_SUCCESS) {
++                backend_ctx->kernel_mul_mv_q8_0_f32_flat2 = nullptr;
++            }
+             backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_glu = clCreateKernel(backend_ctx->program_mul_mv_q8_0_f32_flat, "kernel_mul_mv_q8_0_f32_rowsplit_glu", &err);
+             if (err != CL_SUCCESS) {
+                 backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_glu = nullptr;
+@@ -17354,6 +17361,76 @@ static bool ggml_opencl_can_fuse_mv_pair_at(const ggml_backend_opencl_context *
+     return true;
+ }
+ 
++// mv_flat2: a tall q8_0 product that takes the flat arm and a short one of the same activation column that
++// takes the split-K arm, in one launch (attn_qkv_gate and ssm_beta_alpha of a GDN block). Returns the node of
++// the short product, or -1. It runs early, in the launch of the tall one: no node between the two may touch
++// the memory its result goes to. Switch GGML_OPENCL_FUSE_MV_FLAT2 (default on; 0 turns it off).
++static int ggml_cl_mv_flat2_slices(int64_t ne00, int64_t ne01) {
++    // the slice count of the split-K arm in ggml_cl_mul_mat for this shape
++    const int nblocks = (int) (ne00 / 32);
++    const int bound = (int) ((256 / ne01) < (nblocks / 4) ? (256 / ne01) : (nblocks / 4));
++    for (int s = bound; s >= 2; --s) {
++        if (nblocks % s == 0) { return s; }
++    }
++    return 0;
++}
++
++static int ggml_opencl_can_fuse_mv_flat2(const ggml_backend_opencl_context * backend_ctx, const ggml_cgraph * cgraph, int i) {
++    static const bool on = ggml_cl_fuse_env_on("GGML_OPENCL_FUSE_MV_FLAT2");
++    if (!on || backend_ctx->gpu_family != INTEL || backend_ctx->kernel_mul_mv_q8_0_f32_flat2 == nullptr ||
++        backend_ctx->kernel_sum_slices_f32 == nullptr) {
++        return -1;
++    }
++    const ggml_tensor * a = cgraph->nodes[i];
++    if (a->op != GGML_OP_MUL_MAT) {
++        return -1;
++    }
++    const ggml_tensor * wa = a->src[0], * x = a->src[1];
++    if (wa->type != GGML_TYPE_Q8_0 || x->type != GGML_TYPE_F32 || a->type != GGML_TYPE_F32 ||
++        x->ne[1] != 1 || x->ne[2] != 1 || x->ne[3] != 1 || !ggml_is_contiguous(x) ||
++        wa->ne[1] < 2048 || wa->ne[1] % 8 != 0 || wa->ne[0] < 1024 || wa->ne[0] % 32 != 0 || wa->ne[2] != 1 || wa->ne[3] != 1 ||
++        wa->view_offs != 0 || !ggml_is_contiguous(wa) || !ggml_cl_is_q8_0_soa(wa) ||
++        wa->nb[1] != (size_t) (wa->ne[0] / 32) * ggml_type_size(GGML_TYPE_Q8_0) ||
++        !ggml_is_contiguous(a) || a->nb[0] != sizeof(float) || a->view_src != nullptr ||
++        ggml_get_src_scale(a, 0) || ggml_get_src_scale(a, 1) || ggml_cl_tensors_overlap(a, x)) {
++        return -1;
++    }
++    const int last = std::min(cgraph->n_nodes - 1, i + 32);
++    for (int j = i + 1; j <= last; ++j) {
++        const ggml_tensor * b = cgraph->nodes[j];
++        if (b->op != GGML_OP_MUL_MAT || b->src[1] != x || (b->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
++            (!backend_ctx->mv_pair_skip.empty() && backend_ctx->mv_pair_skip[j])) {
++            continue;
++        }
++        const ggml_tensor * wb = b->src[0];
++        if (wb == wa || wb->type != GGML_TYPE_Q8_0 || b->type != GGML_TYPE_F32 ||
++            wb->ne[0] != wa->ne[0] || wb->nb[1] != wa->nb[1] || wb->ne[1] < 8 || wb->ne[1] >= 512 || wb->ne[1] % 8 != 0 ||
++            wb->ne[2] != 1 || wb->ne[3] != 1 || wb->view_offs != 0 || !ggml_is_contiguous(wb) || !ggml_cl_is_q8_0_soa(wb) ||
++            !ggml_is_contiguous(b) || b->nb[0] != sizeof(float) || b->view_src != nullptr ||
++            ggml_get_src_scale(b, 0) || ggml_get_src_scale(b, 1) ||
++            ggml_cl_mv_flat2_slices(wb->ne[0], wb->ne[1]) < 2 ||
++            ggml_cl_tensors_overlap(b, x) || ggml_cl_tensors_overlap(a, b)) {
++            continue;
++        }
++        bool clear = true;
++        for (int m = i + 1; m < j && clear; ++m) {
++            const ggml_tensor * t = cgraph->nodes[m];
++            if (ggml_cl_tensors_overlap(b, t)) {
++                clear = false;
++            }
++            for (int k = 0; k < GGML_MAX_SRC && t->src[k] != nullptr && clear; ++k) {
++                if (ggml_cl_tensors_overlap(b, t->src[k])) {
++                    clear = false;
++                }
++            }
++        }
++        if (clear) {
++            return j;
++        }
++    }
++    return -1;
++}
++
+ // the second product of the pair that starts at node i: the next node, or (GGML_OPENCL_FUSE_MV_PAIR_FAR, default on,
+ // 0 turns it off) one of the 24 nodes behind it; -1 when there is none
+ static int ggml_opencl_can_fuse_mv_pair(const ggml_backend_opencl_context * backend_ctx, const ggml_cgraph * cgraph, int i) {
+@@ -18570,6 +18647,24 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+                 }
+                 continue;   // not taken: the first product ran alone, the loop goes on with the second
+             }
++            const int fj = ggml_opencl_can_fuse_mv_flat2(backend_ctx, cgraph, i);
++            if (fj > i) {
++                backend_ctx->mv_flat2_node = cgraph->nodes[fj];
++                backend_ctx->mv_flat2_used = false;
++                const bool ok_mv = ggml_cl_compute_forward(backend, node);
++                GGML_ASSERT(ok_mv);
++                backend_ctx->mv_flat2_node = nullptr;
++                if (backend_ctx->mv_flat2_used) {
++                    if (ggml_cl_fuse_debug()) {
++                        GGML_LOG_INFO("ggml_opencl: fuse=mv_flat2 node=%d second=%d rows=%d+%d\n", i, fj, (int) node->ne[0], (int) cgraph->nodes[fj]->ne[0]);
++                    }
++                    if (backend_ctx->mv_pair_skip.empty()) {
++                        backend_ctx->mv_pair_skip.assign(cgraph->n_nodes, 0);
++                    }
++                    backend_ctx->mv_pair_skip[fj] = 1;
++                }
++                continue;   // not taken: the tall product ran alone, the loop goes on with the rest
++            }
+             const ggml_tensor * sa = nullptr, * sb = nullptr;
+             if (ggml_opencl_can_fuse_shexp_gate_add(backend_ctx, cgraph, i, &sa, &sb)) {
+                 ggml_cl_shexp_gate_add_fused(backend, cgraph, i, sa, sb);
+@@ -52690,6 +52785,42 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+                 }
+             }
+ 
++            if (backend_ctx->mv_flat2_node != nullptr && backend_ctx->kernel_mul_mv_q8_0_f32_flat2 != nullptr &&
++                !backend_ctx->mm_bias_on && !backend_ctx->mv_epi_on && !backend_ctx->mv_pre_on &&
++                ne11 == 1 && ne12 == 1 && ne13 == 1 && ne02 == 1 && ne03 == 1 && ne01 % 8 == 0) {
++                // the short product of the same column (the node loop checked it): one launch, each in its own order
++                const ggml_tensor * pb = backend_ctx->mv_flat2_node;
++                ggml_tensor_extra_cl_q8_0 * eb = (ggml_tensor_extra_cl_q8_0 *) pb->src[0]->extra;
++                ggml_tensor_extra_cl * edb = (ggml_tensor_extra_cl *) pb->extra;
++                const cl_ulong offsetd_b = edb->offset + pb->view_offs;
++                const int ne01_b    = (int) pb->src[0]->ne[1];
++                const int nslices_b = ggml_cl_mv_flat2_slices(ne00, ne01_b);
++                const int nblocks_b = (ne00 / 32) / nslices_b;
++                const int ngroups_a = ne01 / 8;
++                cl_kernel kf = backend_ctx->kernel_mul_mv_q8_0_f32_flat2;
++                CL_CHECK(clSetKernelArg(kf,  0, sizeof(cl_mem),   &extra0_q8_0->q));
++                CL_CHECK(clSetKernelArg(kf,  1, sizeof(cl_mem),   &extra0_q8_0->d));
++                CL_CHECK(clSetKernelArg(kf,  2, sizeof(cl_mem),   &eb->q));
++                CL_CHECK(clSetKernelArg(kf,  3, sizeof(cl_mem),   &eb->d));
++                CL_CHECK(clSetKernelArg(kf,  4, sizeof(cl_mem),   &extra1->data_device));
++                CL_CHECK(clSetKernelArg(kf,  5, sizeof(cl_ulong), &offset1));
++                CL_CHECK(clSetKernelArg(kf,  6, sizeof(cl_mem),   &extrad->data_device));
++                CL_CHECK(clSetKernelArg(kf,  7, sizeof(cl_ulong), &offsetd));
++                CL_CHECK(clSetKernelArg(kf,  8, sizeof(cl_mem),   &edb->data_device));
++                CL_CHECK(clSetKernelArg(kf,  9, sizeof(cl_ulong), &offsetd_b));
++                CL_CHECK(clSetKernelArg(kf, 10, sizeof(int),      &ne00));
++                CL_CHECK(clSetKernelArg(kf, 11, sizeof(int),      &ne01));
++                CL_CHECK(clSetKernelArg(kf, 12, sizeof(int),      &ne01_b));
++                CL_CHECK(clSetKernelArg(kf, 13, sizeof(int),      &ngroups_a));
++                CL_CHECK(clSetKernelArg(kf, 14, sizeof(int),      &nslices_b));
++                CL_CHECK(clSetKernelArg(kf, 15, sizeof(int),      &nblocks_b));
++                size_t fgws[3] = { (size_t) (ngroups_a + ne01_b / 8) * 16, 2, 1 };
++                size_t flws[3] = { 16, 2, 1 };
++                backend_ctx->enqueue_ndrange_kernel(kf, 3, fgws, flws, dst);
++                backend_ctx->mv_flat2_used = true;
++                return;
++            }
++
+             ggml_cl_downgrade_mv(backend_ctx, src0, src1);
+             kernel = backend_ctx->kernel_mul_mv_q8_0_f32_flat;
+ 
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl b/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl
+index 95c2491..3e6ac54 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl
+@@ -205,6 +205,140 @@ kernel void kernel_mul_mv_q8_0_f32_flat(
+     }
+ }
+ 
++// mv_flat2: a tall product (the flat kernel's rows and order: 16 lanes, 4 rows a sub-group, 2 sub-groups a
++// work-group) and a short one of the same activation column (the split-K arm's order: the K slices of a row
++// reduced one by one and summed in slice order, as kernel_mul_mv_q8_0_f32_splitk + kernel_sum_slices_f32 do)
++// in one launch. Work-groups below ngroups_a belong to the tall product, the rest to the short one.
++#ifdef INTEL_GPU
++REQD_SUBGROUP_SIZE_16
++kernel void kernel_mul_mv_q8_0_f32_flat2(
++    global char * q_a,
++    global half * d_a,
++    global char * q_b,
++    global half * d_b,
++    global char * src1,
++    ulong         offset1,
++    global char * dst_a,
++    ulong         offd_a,
++    global char * dst_b,
++    ulong         offd_b,
++    int           ne00,
++    int           ne01_a,
++    int           ne01_b,
++    int           ngroups_a,
++    int           nslices_b,   // K slices of the short product
++    int           nblocks_b)   // q8_0 blocks a slice
++{
++    global float * y = (global float *) ((global char *) src1 + offset1);
++
++    const int nb  = ne00/QK8_0;
++    const int g   = get_group_id(0);
++    const int isb = g >= ngroups_a;
++
++    const int first_row = ((isb ? g - ngroups_a : g)*N_SG_Q8_0 + get_sub_group_id()) * N_R0_Q8_0;
++    const int ne01 = isb ? ne01_b : ne01_a;
++    const int nsl  = isb ? nslices_b : 1;
++    const int nbs  = isb ? nblocks_b : nb;
++
++    global char * src0_q = isb ? q_b : q_a;
++    global half * src0_d = isb ? d_b : d_a;
++    global float * dst_f32 = isb ? (global float *) (dst_b + offd_b) : (global float *) (dst_a + offd_a);
++
++    const ulong r = (ulong) first_row * (ulong) nb;   // blocks in front of the first row
++    global char * ax0 = src0_q + (r + 0*(ulong) nb)*QK8_0;
++    global char * ax1 = src0_q + (r + 1*(ulong) nb)*QK8_0;
++    global char * ax2 = src0_q + (r + 2*(ulong) nb)*QK8_0;
++    global char * ax3 = src0_q + (r + 3*(ulong) nb)*QK8_0;
++    global half * ad0 = src0_d + (r + 0*(ulong) nb);
++    global half * ad1 = src0_d + (r + 1*(ulong) nb);
++    global half * ad2 = src0_d + (r + 2*(ulong) nb);
++    global half * ad3 = src0_d + (r + 3*(ulong) nb);
++
++    const short ix = get_sub_group_local_id()/4;
++    const short il = get_sub_group_local_id()%4;
++
++    float8 yl;
++    float8 qv;
++    float  sumq = 0.f;
++    global char * qs;
++    float4 tot = 0.f;
++
++    for (int s = 0; s < nsl; ++s) {
++        float4 sumf = 0.f;
++        const int b1 = (s + 1) * nbs;
++        for (int ib = s * nbs + ix; ib < b1; ib += N_SIMDWIDTH/4) {
++            yl = vload8(0, y + (ulong) ib*QK8_0 + il*NB_Q8_0);
++
++            qs = ax0 + ib*sizeof(char)*QK8_0 + il*NB_Q8_0;
++            qv = convert_float8(vload8(0, qs));
++            sumq = 0;
++            sumq += qv.s0*yl.s0;
++            sumq += qv.s1*yl.s1;
++            sumq += qv.s2*yl.s2;
++            sumq += qv.s3*yl.s3;
++            sumq += qv.s4*yl.s4;
++            sumq += qv.s5*yl.s5;
++            sumq += qv.s6*yl.s6;
++            sumq += qv.s7*yl.s7;
++            sumf.s0 += sumq*ad0[ib];
++
++            qs = ax1 + ib*sizeof(char)*QK8_0 + il*NB_Q8_0;
++            qv = convert_float8(vload8(0, qs));
++            sumq = 0;
++            sumq += qv.s0*yl.s0;
++            sumq += qv.s1*yl.s1;
++            sumq += qv.s2*yl.s2;
++            sumq += qv.s3*yl.s3;
++            sumq += qv.s4*yl.s4;
++            sumq += qv.s5*yl.s5;
++            sumq += qv.s6*yl.s6;
++            sumq += qv.s7*yl.s7;
++            sumf.s1 += sumq*ad1[ib];
++
++            qs = ax2 + ib*sizeof(char)*QK8_0 + il*NB_Q8_0;
++            qv = convert_float8(vload8(0, qs));
++            sumq = 0;
++            sumq += qv.s0*yl.s0;
++            sumq += qv.s1*yl.s1;
++            sumq += qv.s2*yl.s2;
++            sumq += qv.s3*yl.s3;
++            sumq += qv.s4*yl.s4;
++            sumq += qv.s5*yl.s5;
++            sumq += qv.s6*yl.s6;
++            sumq += qv.s7*yl.s7;
++            sumf.s2 += sumq*ad2[ib];
++
++            qs = ax3 + ib*sizeof(char)*QK8_0 + il*NB_Q8_0;
++            qv = convert_float8(vload8(0, qs));
++            sumq = 0;
++            sumq += qv.s0*yl.s0;
++            sumq += qv.s1*yl.s1;
++            sumq += qv.s2*yl.s2;
++            sumq += qv.s3*yl.s3;
++            sumq += qv.s4*yl.s4;
++            sumq += qv.s5*yl.s5;
++            sumq += qv.s6*yl.s6;
++            sumq += qv.s7*yl.s7;
++            sumf.s3 += sumq*ad3[ib];
++        }
++        const float4 part = (float4)(
++            sub_group_reduce_add(sumf.s0),
++            sub_group_reduce_add(sumf.s1),
++            sub_group_reduce_add(sumf.s2),
++            sub_group_reduce_add(sumf.s3)
++        );
++        tot = s == 0 ? part : tot + part;
++    }
++
++    if (get_sub_group_local_id() == 0) {
++        if (first_row + 0 < ne01) { dst_f32[first_row + 0] = tot.s0; }
++        if (first_row + 1 < ne01) { dst_f32[first_row + 1] = tot.s1; }
++        if (first_row + 2 < ne01) { dst_f32[first_row + 2] = tot.s2; }
++        if (first_row + 3 < ne01) { dst_f32[first_row + 3] = tot.s3; }
++    }
++}
++#endif
++
+ // 0151: split-K variant for one activation column and few output rows. The flat
+ // kernel gives one work-group every N_SG_Q8_0 * N_R0_Q8_0 = 8 output rows, so
+ // out=24 is 3 work-groups; here one subgroup reduces one (row, K slice) into
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 1fffa47..b7a11fd 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -749,6 +749,16 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+     res->t_logits = cur;
+ }
+ 
++// LLAMA_QWEN4_MV_ADJACENT (default on; 0 turns it off): the products that read one activation are added to the
++// graph one after the other. The values do not change, only the node order.
++static bool qwen4exp_mv_adjacent() {
++    static const bool on = []{
++        const char * e = getenv("LLAMA_QWEN4_MV_ADJACENT");
++        return !(e != nullptr && e[0] == '0');
++    }();
++    return on;
++}
++
+ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_qkvz(
+                 ggml_tensor * input,
+                         int   il) {
+@@ -1144,6 +1154,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+     ggml_tensor * Vcur = mm(il, site_names::attn_v, cur, model.layers[il].wv);
+     cb(Vcur, "Vcur", il);
+ 
++    if (qwen4exp_mv_adjacent()) {
++        // q, k and v read the same activation: as neighbours in the graph the backend can launch them together
++        ggml_build_forward_expand(gf, Qcur_full);
++        ggml_build_forward_expand(gf, Kcur);
++        ggml_build_forward_expand(gf, Vcur);
++    }
++
+     Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
+     Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, il);
+     cb(Kcur, "Kcur_normed", il);
+@@ -1218,6 +1235,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
+         ggml_tensor * ba = build_lora_mm(model.layers[il].ssm_beta_alpha_cat, cur);
+         cb(ba, "beta_alpha", il);
+ 
++        if (qwen4exp_mv_adjacent() && model.layers[il].wqkv_z) {
++            // qkvz and beta_alpha read the same activation: neighbours in the graph (see build_attn)
++            ggml_build_forward_expand(gf, z->view_src ? z->view_src : z);
++            ggml_build_forward_expand(gf, ba);
++        }
++
+         beta  = ggml_view_4d(ctx0, ba, 1, num_v_heads, n_seq_tokens, n_seqs,
+                 ggml_element_size(ba), ba->nb[1], ba->nb[1] * n_seq_tokens, 0);
+         alpha = ggml_view_3d(ctx0, ba, num_v_heads, n_seq_tokens, n_seqs,
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index feacfe2..1bb5047 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -4299,6 +4299,50 @@ struct test_hc_down_act : public test_case {
+ };
+ 
+ // the shared expert's gate and up projection as qwen4exp builds them: two q8_0 products of one column,
++
++// a tall q8_0 product and a short one of the same column (attn_qkv_gate and ssm_beta_alpha): mv_flat2
++struct test_mv_flat2 : public test_case {
++    const int64_t k;
++    const int64_t n;
++    const int64_t m;
++    const bool far;
++
++    std::string vars() override {
++        return VARS_TO_STR4(k, n, m, far);
++    }
++
++    test_mv_flat2(int64_t k = 2048, int64_t n = 4096, int64_t m = 64, bool far = false) : k(k), n(n), m(m), far(far) {}
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "MV_FLAT2";
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    double max_nmse_err() override {
++        return 1e-4;
++    }
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * wa = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, n);
++        ggml_set_name(wa, "wa");
++        ggml_tensor * wb = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, m);
++        ggml_set_name(wb, "wb");
++        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
++        ggml_set_param(x);
++        ggml_set_name(x, "x");
++        ggml_tensor * a = ggml_mul_mat(ctx, wa, x);
++        if (far) {
++            a = ggml_scale(ctx, ggml_sqr(ctx, a), 0.5f);
++        }
++        ggml_tensor * b = ggml_mul_mat(ctx, wb, x);
++        ggml_tensor * out = ggml_concat(ctx, a, ggml_silu(ctx, b), 0);
++        ggml_set_name(out, "out");
++        return out;
++    }
++};
++
+ // neighbours in the graph, then their SwiGLU. OpenCL runs the two products as one launch (mv_pair).
+ struct test_shexp_pair : public test_case {
+     const int64_t k;
+@@ -17639,6 +17683,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_shexp_pair(1024, 512));     // K below the arm: separate launches
+     test_cases.emplace_back(new test_shexp_pair(2048, 64));      // rows below the arm
+     test_cases.emplace_back(new test_shexp_pair(2048, 512, true));
++    test_cases.emplace_back(new test_mv_flat2(2048, 4096, 64));
++    test_cases.emplace_back(new test_mv_flat2(2048, 12288, 64));
++    test_cases.emplace_back(new test_mv_flat2(2048, 8192, 24));
++    test_cases.emplace_back(new test_mv_flat2(4096, 2048, 128, true));
++    test_cases.emplace_back(new test_mv_flat2(2048, 4096, 512));   // the short one too tall: not taken
+     test_cases.emplace_back(new test_shexp_pair(4096, 260, true));
+     test_cases.emplace_back(new test_shexp_gate_add(2048, 2048, false));
+     test_cases.emplace_back(new test_shexp_gate_add(2048, 2048, true));

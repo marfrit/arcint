@@ -1,0 +1,135 @@
+0495: opencl: a synchronize with nothing enqueued since the last one returns
+
+A server's decode step calls the backend's synchronize ten times behind the
+logits read, and each of them enqueued a barrier and waited for it, about
+10 us with the card idle. Every command the backend enqueues, on any of its
+queues, now moves an epoch; a synchronize of a backend whose last synchronize
+saw the same epoch has nothing to wait for. GGML_OPENCL_SYNC_SKIP=0 waits
+always.
+
+GGML_OPENCL_ENQ_TIMELINE=<file> also writes the synchronizes and reads behind
+a graph: their count and host time a graph, and the first 1500 by name.
+
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 7c4fc88..4d37a1c 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -73,6 +73,22 @@ typedef const void * (*get_adreno_bin_kernel_func_t)(
+ );
+ 
+ #include <CL/cl.h>
++
++// Every command this file enqueues, on any queue, moves an epoch: a synchronize of a backend whose last
++// synchronize saw the same epoch has nothing to wait for and returns (a decode step of a server calls ten
++// of them behind the logits read, 10 us each with the card idle). GGML_OPENCL_SYNC_SKIP=0 waits always.
++#include <atomic>
++static std::atomic<uint64_t> g_cl_enq_epoch{1};
++#define GGML_CL_ENQ_MOVES(fn, ...) (g_cl_enq_epoch.fetch_add(1, std::memory_order_relaxed), fn(__VA_ARGS__))
++#define clEnqueueNDRangeKernel(...)       GGML_CL_ENQ_MOVES(clEnqueueNDRangeKernel, __VA_ARGS__)
++#define clEnqueueReadBuffer(...)          GGML_CL_ENQ_MOVES(clEnqueueReadBuffer, __VA_ARGS__)
++#define clEnqueueWriteBuffer(...)         GGML_CL_ENQ_MOVES(clEnqueueWriteBuffer, __VA_ARGS__)
++#define clEnqueueFillBuffer(...)          GGML_CL_ENQ_MOVES(clEnqueueFillBuffer, __VA_ARGS__)
++#define clEnqueueCopyBuffer(...)          GGML_CL_ENQ_MOVES(clEnqueueCopyBuffer, __VA_ARGS__)
++#define clEnqueueMarkerWithWaitList(...)  GGML_CL_ENQ_MOVES(clEnqueueMarkerWithWaitList, __VA_ARGS__)
++#define clEnqueueBarrierWithWaitList(...) GGML_CL_ENQ_MOVES(clEnqueueBarrierWithWaitList, __VA_ARGS__)
++#define clEnqueueMapBuffer(...)           GGML_CL_ENQ_MOVES(clEnqueueMapBuffer, __VA_ARGS__)
++#define clEnqueueUnmapMemObject(...)      GGML_CL_ENQ_MOVES(clEnqueueUnmapMemObject, __VA_ARGS__)
+ #if defined(__has_include)
+ #    if __has_include(<CL/cl_ext.h>)
+ #        include <CL/cl_ext.h>   // CL_DEVICE_ID_INTEL (cl_intel_device_attribute_query)
+@@ -1753,6 +1769,7 @@ struct ggml_backend_opencl_context {
+     cl_kernel kernel_mul_mv_q4_K_f32_flat;
+     // Intel: K-quant x q8_1 matvec with integer dot products (mul_mv_kq_q8_1.cl)
+     cl_kernel kernel_kq_quantize_q8_1 = nullptr;
++    uint64_t  sync_epoch = 0;       // g_cl_enq_epoch at this backend's last synchronize (0: none yet)
+     int       kq_quantize_sg = 0;   // > 0: kernel_kq_quantize_q8_1 is the sub-group kernel of that size
+     // per type, ggml_cl_kq_type_index: Q4_K, Q5_K, Q6_K (mul_mv_kq_q8_1.cl),
+     // IQ3_XXS, IQ4_XS, IQ4_NL, and the low-bit types IQ2_XXS, IQ2_S, IQ1_M,
+@@ -15098,22 +15115,50 @@ static bool ggml_backend_opencl_cpy_tensor_async(ggml_backend_t backend, const g
+ // returned), and how often since the last graph
+ static std::chrono::steady_clock::time_point g_cl_enq_last_sync;
+ static int g_cl_enq_syncs = 0;
++static double g_cl_enq_sync_us = 0.0, g_cl_enq_sync_first_us = 0.0;   // their host time: all, and the first (it waits for the graph)
+ struct ggml_cl_enq_sync_mark {
+-    ~ggml_cl_enq_sync_mark() { g_cl_enq_last_sync = std::chrono::steady_clock::now(); g_cl_enq_syncs++; }
++    const ggml_tensor * t = nullptr;   // a read's tensor, nullptr: a synchronize
++    size_t bytes = 0;
++    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
++    ~ggml_cl_enq_sync_mark() {
++        g_cl_enq_last_sync = std::chrono::steady_clock::now();
++        const double us = std::chrono::duration<double, std::micro>(g_cl_enq_last_sync - t0).count();
++        if (g_cl_enq_syncs == 0) { g_cl_enq_sync_first_us = us; }
++        g_cl_enq_sync_us += us;
++        g_cl_enq_syncs++;
++        // the first 1500 of them by name, a line each (the state reads of a checkpoint apart)
++        static const char * path = getenv("GGML_OPENCL_ENQ_TIMELINE");
++        static int lines = 0;
++        if (path != nullptr && path[0] != '\0' && lines < 1500 && (t == nullptr || strncmp(t->name, "cache_", 6) != 0)) {
++            lines++;
++            FILE * ef = fopen(path, "a");
++            if (ef != nullptr) {
++                fprintf(ef, "sync kind=%s name=%s bytes=%zu us=%.1f\n", t != nullptr ? "read" : "synchronize", t != nullptr ? t->name : "-", bytes, us);
++                fclose(ef);
++            }
++        }
++    }
+ };
+ 
+ static void ggml_backend_opencl_synchronize(ggml_backend_t backend) {
+     ggml_cl_enq_sync_mark enq_sync_mark_;
+     auto * backend_ctx = static_cast<ggml_backend_opencl_context *>(backend->context);
++    // nothing was enqueued on any queue since this backend's last synchronize: nothing to wait for
++    static const bool sync_skip = [] { const char * e = getenv("GGML_OPENCL_SYNC_SKIP"); return e == nullptr || atoi(e) != 0; }();
++    const uint64_t epoch = g_cl_enq_epoch.load(std::memory_order_relaxed);
++    if (sync_skip && backend_ctx->sync_epoch == epoch) {
++        return;
++    }
+     // patch 0032: a copy not consumed by a GEMM (a deviation from the learnt order) still reads host memory
+     if (backend_ctx->bstream.q) CL_CHECK(clFinish(backend_ctx->bstream.q));
+     // 0129l: a paged FA's copies still in flight read host memory; drain before the caller frees it
+     if (backend_ctx->fa_paged.q) CL_CHECK(clFinish(backend_ctx->fa_paged.q));
+ 
+     cl_event evt;
+-    CL_CHECK(clEnqueueBarrierWithWaitList(backend_ctx->queue, 0, nullptr, &evt));
++    CL_CHECK((clEnqueueBarrierWithWaitList)(backend_ctx->queue, 0, nullptr, &evt));   // its own barrier moves no epoch
+     CL_CHECK(clWaitForEvents(1, &evt));
+     CL_CHECK(clReleaseEvent(evt));
++    backend_ctx->sync_epoch = epoch;   // the epoch read before the wait: a command enqueued meanwhile is waited for next time
+ }
+ 
+ // Synchronizes the 'backend_ctx's device with others so that commands
+@@ -18182,6 +18227,10 @@ static void ggml_cl_ftrace_graph_end (ggml_backend_opencl_context * ctx, const s
+                 for (double g : gaps) { g05 += g > 0.5; g1 += g > 1.0; g2 += g > 2.0; g5 += g > 5.0; if (g <= 5.0) { idle_small += g; } }
+                 FILE * tf = fopen(tl_path, "a");
+                 if (tf != nullptr) {
++                    // from the last graph's last launch to this graph's first: the card idle between two graphs
++                    static cl_ulong tl_prev_end = 0;
++                    fprintf(tf, "between_us=%.1f ", tl_prev_end != 0 && iv[0].first > tl_prev_end ? (double) (iv[0].first - tl_prev_end) / 1000.0 : -1.0);
++                    tl_prev_end = t_end;
+                     fprintf(tf, "tl nodes=%d launches=%d span_us=%.1f busy_us=%.1f idle_us=%.1f idle_le5_us=%.1f overlaps=%d "
+                                 "gap_p50=%.3f gap_p90=%.3f gap_p99=%.3f gap_max=%.1f gaps_gt0.5=%d gt1=%d gt2=%d gt5=%d enq_us=%.1f wait_us=%.1f\n",
+                             graph != nullptr ? graph->n_nodes : 0, (int) iv.size(), (double) (t_end - iv[0].first) / 1000.0, busy, idle, idle_small, over,
+@@ -18246,8 +18295,12 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+                 // synchronizes since the last graph
+                 const double pre = std::chrono::duration<double, std::micro>(t0 - g_cl_enq_last_sync).count();
+                 FILE * ef = fopen(path, "a");
+-                if (ef != nullptr) { fprintf(ef, "enq nodes=%d us=%.1f pre_us=%.1f syncs=%d\n", nodes, us, pre, g_cl_enq_syncs); fclose(ef); }
+-                g_cl_enq_syncs = 0;
++                if (ef != nullptr) {
++                    fprintf(ef, "enq nodes=%d us=%.1f pre_us=%.1f syncs=%d sync_us=%.1f first_sync_us=%.1f\n", nodes, us, pre, g_cl_enq_syncs,
++                            g_cl_enq_sync_us, g_cl_enq_sync_first_us);
++                    fclose(ef);
++                }
++                g_cl_enq_syncs = 0; g_cl_enq_sync_us = 0.0; g_cl_enq_sync_first_us = 0.0;
+             }
+         }
+     } enq_scope_guard{ enq_path, cgraph->n_nodes, std::chrono::steady_clock::now() };
+@@ -25153,6 +25206,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+ 
+ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+     ggml_cl_enq_sync_mark enq_sync_mark_;
++    enq_sync_mark_.t = tensor; enq_sync_mark_.bytes = size;
+     GGML_ASSERT(tensor->extra);
+     // the read-back a failing read or wait belongs to
+     ggml_cl_breadcrumb(((ggml_backend_opencl_device_context *) buffer->buft->device->context)->backend_ctx, tensor);

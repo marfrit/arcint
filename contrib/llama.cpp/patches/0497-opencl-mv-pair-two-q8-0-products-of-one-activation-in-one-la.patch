@@ -1,0 +1,346 @@
+0497: opencl: mv_pair, two q8_0 products of one activation in one launch
+
+The shared expert computes gate and up from the same column with two
+weights of the same shape (2048 -> 512, 40 blocks): two launches of the
+rowsplit kernel that each read the activation again. kernel_mul_mv_q8_0_
+f32_rowsplit2 takes both weights; a work-group still owns 4 rows of one
+product and sums its K slices in the same order, so each result is the one
+the single launch gives.
+
+Taken for neighbouring MUL_MAT nodes with the same src[1], q8_0 SoA weights
+of one shape, no scale, no overlap between the outputs and the column.
+Switch: GGML_OPENCL_FUSE_MV_PAIR=0. Op case SHEXP_PAIR.
+
+Measured (2026-12-12, B70): 40 launches a step fewer;
+with mv_pair_glu off: 11.5365 -> 11.4245 ms a step behind 4096 tokens,
+11.9881 -> 11.8863 behind 16384; mean KL 0.000000 against the levers-off
+capture; greedy ids identical on 7 prompts and behind both depths.
+
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 9cab272..042d8a8 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -2042,6 +2042,7 @@ struct ggml_backend_opencl_context {
+     cl_kernel kernel_mul_mv_q8_0_f32, kernel_mul_mv_q8_0_f32_flat;
+     cl_kernel kernel_mul_mv_q8_0_f32_splitk = nullptr;  // 0151: one column, few rows, K split over work-groups
+     cl_kernel kernel_mul_mv_q8_0_f32_rowsplit = nullptr; // one column, a wide K, a few hundred rows: K split inside the work-group
++    cl_kernel kernel_mul_mv_q8_0_f32_rowsplit2 = nullptr; // two such products of one column in one launch (mv_pair)
+     cl_kernel kernel_shexp_gate_add = nullptr;           // the shared expert's gate, product and add as one launch
+     cl_kernel kernel_hc_post_rms_norm_mul_1wg = nullptr; // the same as one work-group (the normed streams over the inputs)
+     cl_kernel kernel_hc_post_rms_norm_mul = nullptr;     // the hc combine with the grouped RMS norm and its weight
+@@ -2052,6 +2053,10 @@ struct ggml_backend_opencl_context {
+     // the hc mixer's down product with its scale and SiLU in the same launch (the rowsplit arm): the node
+     // loop sets the request before the product's dispatch, the arm that takes it says so
+     bool  mv_epi_on = false, mv_epi_used = false;
++    // two rowsplit products of one activation column in one launch: the node loop names the second product
++    // before the first one's dispatch, the rowsplit arm says whether it took both
++    bool  mv_pair_on = false, mv_pair_used = false;
++    const ggml_tensor * mv_pair_node = nullptr;
+     float mv_epi_scale = 1.0f;
+     const ggml_tensor * mv_epi_scaled = nullptr;   // the SCALE node: the scaled row
+     const ggml_tensor * mv_epi_act    = nullptr;   // the SILU node: silu of the row's first elements
+@@ -6290,6 +6295,10 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+             if (err != CL_SUCCESS) {
+                 backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit = nullptr;
+             }
++            backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit2 = clCreateKernel(backend_ctx->program_mul_mv_q8_0_f32_flat, "kernel_mul_mv_q8_0_f32_rowsplit2", &err);
++            if (err != CL_SUCCESS) {
++                backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit2 = nullptr;
++            }
+             backend_ctx->kernel_mul_mv_q8_0_f32_hcpre = clCreateKernel(backend_ctx->program_mul_mv_q8_0_f32_flat, "kernel_mul_mv_q8_0_f32_hcpre", &err);
+             if (err != CL_SUCCESS) {
+                 backend_ctx->kernel_mul_mv_q8_0_f32_hcpre = nullptr;
+@@ -17301,6 +17310,34 @@ static void ggml_cl_hc_post_norm_fused(ggml_backend_t backend, ggml_cgraph * cgr
+     backend_ctx->enqueue_ndrange_kernel(k, 1, gws, lws, (ggml_tensor *) mu);
+ }
+ 
++// MUL_MAT, MUL_MAT: two q8_0 products of the same f32 column, neighbours in the graph, weights of one shape
++// (the shared expert's gate and up projection). The rowsplit arm runs both in one launch when it takes the
++// first; the node loop falls back to two launches when another arm ran. GGML_OPENCL_FUSE_MV_PAIR=0 turns it off.
++static bool ggml_opencl_can_fuse_mv_pair(const ggml_backend_opencl_context * backend_ctx, const ggml_cgraph * cgraph, int i) {
++    static const bool on = ggml_cl_fuse_env_on("GGML_OPENCL_FUSE_MV_PAIR");
++    if (!on || backend_ctx->gpu_family != INTEL || backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit2 == nullptr || i + 1 >= cgraph->n_nodes) {
++        return false;
++    }
++    const ggml_tensor * a = cgraph->nodes[i], * b = cgraph->nodes[i + 1];
++    if (a->op != GGML_OP_MUL_MAT || b->op != GGML_OP_MUL_MAT || (b->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
++        return false;
++    }
++    const ggml_tensor * wa = a->src[0], * wb = b->src[0], * x = a->src[1];
++    if (b->src[1] != x || wa == wb || wa->type != GGML_TYPE_Q8_0 || wb->type != GGML_TYPE_Q8_0 || x->type != GGML_TYPE_F32 ||
++        a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 ||
++        ggml_get_src_scale(a, 0) || ggml_get_src_scale(a, 1) || ggml_get_src_scale(b, 0) || ggml_get_src_scale(b, 1) ||
++        !ggml_are_same_shape(wa, wb) || wa->nb[1] != wb->nb[1] || !ggml_are_same_shape(a, b) ||
++        wb->ne[2] != 1 || wb->ne[3] != 1 || wb->view_offs != 0 || !ggml_is_contiguous(wb) || !ggml_cl_is_q8_0_soa(wb) ||
++        !ggml_is_contiguous(b) || b->nb[0] != sizeof(float) || b->view_src != nullptr || a->view_src != nullptr) {
++        return false;
++    }
++    // the launch's work-groups read the column while others write: no output on it, and the two apart
++    if (ggml_cl_tensors_overlap(a, x) || ggml_cl_tensors_overlap(b, x) || ggml_cl_tensors_overlap(a, b)) {
++        return false;
++    }
++    return true;
++}
++
+ // MUL_MAT (f32 weight row, one column -> one value) -> SIGMOID -> MUL (a row by that value) -> ADD (another
+ // row): the shared expert's gate and its add to the routed experts' sum. One work-group: the dot in the
+ // split-K arm's own order (16-lane tree per 64-element slice, the slices added in order), then
+@@ -18446,6 +18483,20 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+                 }
+                 continue;   // not taken: the product ran alone, the loop goes on with the pre-mix
+             }
++            if (ggml_opencl_can_fuse_mv_pair(backend_ctx, cgraph, i)) {
++                backend_ctx->mv_pair_on   = true;
++                backend_ctx->mv_pair_used = false;
++                backend_ctx->mv_pair_node = cgraph->nodes[i + 1];
++                const bool ok_mv = ggml_cl_compute_forward(backend, node);
++                GGML_ASSERT(ok_mv);
++                backend_ctx->mv_pair_on = false;
++                if (backend_ctx->mv_pair_used) {
++                    if (ggml_cl_fuse_debug()) { GGML_LOG_INFO("ggml_opencl: fuse=mv_pair node=%d rows=%d\n", i, (int) node->ne[0]); }
++                    ggml_cl_ftrace_fused(backend_ctx, i, i + 1, "mv_pair");
++                    i += 1;
++                }
++                continue;   // not taken: the first product ran alone, the loop goes on with the second
++            }
+             const ggml_tensor * sa = nullptr, * sb = nullptr;
+             if (ggml_opencl_can_fuse_shexp_gate_add(backend_ctx, cgraph, i, &sa, &sb)) {
+                 ggml_cl_shexp_gate_add_fused(backend, cgraph, i, sa, sb);
+@@ -52433,6 +52484,33 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+                             bias_b = backend_ctx->mm_bias_buf; bias_o = backend_ctx->mm_bias_off; bias_h = 1;
+                             backend_ctx->mm_bias_on = false; backend_ctx->mm_bias_used = true;
+                         }
++                        if (backend_ctx->mv_pair_on && bias_h == 0 && !backend_ctx->mv_epi_on && backend_ctx->mv_pair_node != nullptr) {
++                            // the second product of the same column (the node loop checked its shape): one launch
++                            const ggml_tensor * pb = backend_ctx->mv_pair_node;
++                            ggml_tensor_extra_cl_q8_0 * eb = (ggml_tensor_extra_cl_q8_0 *) pb->src[0]->extra;
++                            ggml_tensor_extra_cl * edb = (ggml_tensor_extra_cl *) pb->extra;
++                            const cl_ulong offsetd_b = edb->offset + pb->view_offs;
++                            cl_kernel k2 = backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit2;
++                            CL_CHECK(clSetKernelArg(k2,  0, sizeof(cl_mem),   &extra0_q8_0->q));
++                            CL_CHECK(clSetKernelArg(k2,  1, sizeof(cl_mem),   &extra0_q8_0->d));
++                            CL_CHECK(clSetKernelArg(k2,  2, sizeof(cl_mem),   &eb->q));
++                            CL_CHECK(clSetKernelArg(k2,  3, sizeof(cl_mem),   &eb->d));
++                            CL_CHECK(clSetKernelArg(k2,  4, sizeof(cl_mem),   &extra1->data_device));
++                            CL_CHECK(clSetKernelArg(k2,  5, sizeof(cl_ulong), &offset1));
++                            CL_CHECK(clSetKernelArg(k2,  6, sizeof(cl_mem),   &extrad->data_device));
++                            CL_CHECK(clSetKernelArg(k2,  7, sizeof(cl_ulong), &offsetd));
++                            CL_CHECK(clSetKernelArg(k2,  8, sizeof(cl_mem),   &edb->data_device));
++                            CL_CHECK(clSetKernelArg(k2,  9, sizeof(cl_ulong), &offsetd_b));
++                            CL_CHECK(clSetKernelArg(k2, 10, sizeof(int),      &ne01));
++                            CL_CHECK(clSetKernelArg(k2, 11, sizeof(int),      &nb_row));
++                            CL_CHECK(clSetKernelArg(k2, 12, sizeof(int),      &nb_slice));
++                            CL_CHECK(clSetKernelArg(k2, 13, sizeof(int),      &ngroups));
++                            size_t pgws[2] = { (size_t) 16 * nslices, (size_t) 2 * ngroups };
++                            size_t plws[2] = { (size_t) 16 * nslices, 1 };
++                            backend_ctx->enqueue_ndrange_kernel(k2, 2, pgws, plws, dst);
++                            backend_ctx->mv_pair_used = true;
++                            return;
++                        }
+                         CL_CHECK(clSetKernelArg(kw,  0, sizeof(cl_mem),   &extra0_q8_0->q));
+                         CL_CHECK(clSetKernelArg(kw,  1, sizeof(cl_mem),   &extra0_q8_0->d));
+                         CL_CHECK(clSetKernelArg(kw,  2, sizeof(cl_mem),   &extra1->data_device));
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl b/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl
+index b146abd..09fce77 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl
+@@ -417,6 +417,135 @@ kernel void kernel_mul_mv_q8_0_f32_rowsplit(
+         }
+     }
+ }
++// Two products of the same activation column with two weights of one shape (the shared expert's gate and
++// up projection): the rowsplit kernel's work-groups for a, then the same for b, in one launch. A work-group
++// does what it does in kernel_mul_mv_q8_0_f32_rowsplit, so the values are the two launches'.
++REQD_SUBGROUP_SIZE_16
++kernel void kernel_mul_mv_q8_0_f32_rowsplit2(
++    global char * src0_q_a,
++    global half * src0_d_a,
++    global char * src0_q_b,
++    global half * src0_d_b,
++    global char * src1,
++    ulong         offset1,
++    global char * dst_a,
++    ulong         offsetd_a,
++    global char * dst_b,
++    ulong         offsetd_b,
++    int           ne01,
++    int           nb_row,     // q8_0 blocks a weight row
++    int           nblocks,    // blocks a slice
++    int           ngroups)    // work-groups a matrix: the groups from here on belong to b
++{
++    src1 = (global char*)((global char*)src1 + offset1);
++    const int second = (int) get_group_id(1) >= ngroups;
++    global char * src0_q = second ? src0_q_b : src0_q_a;
++    global half * src0_d = second ? src0_d_b : src0_d_a;
++    global char * dst    = second ? (global char*)((global char*)dst_b + offsetd_b) : (global char*)((global char*)dst_a + offsetd_a);
++
++    const int sg  = get_sub_group_id();
++    const int nsg = get_num_sub_groups();
++    const int first_row = ((int) get_group_id(1) - (second ? ngroups : 0)) * N_R0_Q8_0;
++
++    // a row past the end is read as the last row and not written
++    const ulong r0 = (ulong) min(first_row + 0, ne01 - 1) * (ulong) nb_row;
++    const ulong r1 = (ulong) min(first_row + 1, ne01 - 1) * (ulong) nb_row;
++    const ulong r2 = (ulong) min(first_row + 2, ne01 - 1) * (ulong) nb_row;
++    const ulong r3 = (ulong) min(first_row + 3, ne01 - 1) * (ulong) nb_row;
++
++    const int b0 = sg * nblocks;
++    const int b1 = b0 + nblocks;
++
++    global float * y = (global float *) src1;   // one activation column
++
++    const short ix = get_sub_group_local_id()/4;
++    const short il = get_sub_group_local_id()%4;
++
++    float4 sumf = 0.f;
++    float8 yl;
++    float8 qv;
++    float  sumq;
++
++    for (int ib = b0 + ix; ib < b1; ib += N_SIMDWIDTH/4) {
++        yl = vload8(0, y + (ulong) ib * QK8_0 + il * NB_Q8_0);
++
++        qv = convert_float8(vload8(0, src0_q + (r0 + ib) * QK8_0 + il * NB_Q8_0));
++        sumq = 0;
++        sumq += qv.s0*yl.s0;
++        sumq += qv.s1*yl.s1;
++        sumq += qv.s2*yl.s2;
++        sumq += qv.s3*yl.s3;
++        sumq += qv.s4*yl.s4;
++        sumq += qv.s5*yl.s5;
++        sumq += qv.s6*yl.s6;
++        sumq += qv.s7*yl.s7;
++        sumf.s0 += sumq*src0_d[r0 + ib];
++
++        qv = convert_float8(vload8(0, src0_q + (r1 + ib) * QK8_0 + il * NB_Q8_0));
++        sumq = 0;
++        sumq += qv.s0*yl.s0;
++        sumq += qv.s1*yl.s1;
++        sumq += qv.s2*yl.s2;
++        sumq += qv.s3*yl.s3;
++        sumq += qv.s4*yl.s4;
++        sumq += qv.s5*yl.s5;
++        sumq += qv.s6*yl.s6;
++        sumq += qv.s7*yl.s7;
++        sumf.s1 += sumq*src0_d[r1 + ib];
++
++        qv = convert_float8(vload8(0, src0_q + (r2 + ib) * QK8_0 + il * NB_Q8_0));
++        sumq = 0;
++        sumq += qv.s0*yl.s0;
++        sumq += qv.s1*yl.s1;
++        sumq += qv.s2*yl.s2;
++        sumq += qv.s3*yl.s3;
++        sumq += qv.s4*yl.s4;
++        sumq += qv.s5*yl.s5;
++        sumq += qv.s6*yl.s6;
++        sumq += qv.s7*yl.s7;
++        sumf.s2 += sumq*src0_d[r2 + ib];
++
++        qv = convert_float8(vload8(0, src0_q + (r3 + ib) * QK8_0 + il * NB_Q8_0));
++        sumq = 0;
++        sumq += qv.s0*yl.s0;
++        sumq += qv.s1*yl.s1;
++        sumq += qv.s2*yl.s2;
++        sumq += qv.s3*yl.s3;
++        sumq += qv.s4*yl.s4;
++        sumq += qv.s5*yl.s5;
++        sumq += qv.s6*yl.s6;
++        sumq += qv.s7*yl.s7;
++        sumf.s3 += sumq*src0_d[r3 + ib];
++    }
++
++    const float4 tot = (float4)(
++        sub_group_reduce_add(sumf.s0),
++        sub_group_reduce_add(sumf.s1),
++        sub_group_reduce_add(sumf.s2),
++        sub_group_reduce_add(sumf.s3)
++    );
++
++    local float4 part[RS_MAX_SG];
++    if (get_sub_group_local_id() == 0) {
++        part[sg] = tot;
++    }
++    barrier(CLK_LOCAL_MEM_FENCE);
++
++    if (get_local_id(0) == 0) {
++        float4 acc = 0.f;
++        for (int k = 0; k < nsg; ++k) {
++            acc += part[k];
++        }
++        global float * dst_f32 = (global float *) dst;
++        const float o[4] = { acc.s0, acc.s1, acc.s2, acc.s3 };
++        for (int r = 0; r < 4; ++r) {
++            const int row = first_row + r;
++            if (row < ne01) {
++                dst_f32[row] = o[r];
++            }
++        }
++    }
++}
+ // The hc mixer's up projection with the gated pre-mix (DSV4_HC_PRE, four streams) in the launch: output
+ // element i needs the rows i, i + n_embd, i + 2 n_embd, i + 3 n_embd of the product. A sub-group takes
+ // those four rows (the flat kernel takes four neighbours), walks them in the flat kernel's block order,
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 8a7a6dd..3e3da8c 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -4298,6 +4298,45 @@ struct test_hc_down_act : public test_case {
+     }
+ };
+ 
++// the shared expert's gate and up projection as qwen4exp builds them: two q8_0 products of one column,
++// neighbours in the graph, then their SwiGLU. OpenCL runs the two products as one launch (mv_pair).
++struct test_shexp_pair : public test_case {
++    const int64_t k;
++    const int64_t n;
++
++    std::string vars() override {
++        return VARS_TO_STR2(k, n);
++    }
++
++    test_shexp_pair(int64_t k = 2048, int64_t n = 512) : k(k), n(n) {}
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "SHEXP_PAIR";
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    double max_nmse_err() override {
++        return 1e-4;
++    }
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * wg = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, n);
++        ggml_set_name(wg, "wg");
++        ggml_tensor * wu = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, n);
++        ggml_set_name(wu, "wu");
++        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
++        ggml_set_param(x);
++        ggml_set_name(x, "x");
++        ggml_tensor * g = ggml_mul_mat(ctx, wg, x);
++        ggml_tensor * u = ggml_mul_mat(ctx, wu, x);
++        ggml_tensor * out = ggml_swiglu_split(ctx, g, u);
++        ggml_set_name(out, "out");
++        return out;
++    }
++};
++
+ // the hc mixer's up projection and gated pre-mix as qwen4exp builds them: gate = W_up lo over 4 * n_embd
+ // rows, mixed = 1/hc * sum_h x[i, h] * sigmoid(gate[i, h]). OpenCL runs both as one launch (mv_hc_pre).
+ struct test_hc_up_pre : public test_case {
+@@ -17584,6 +17623,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_dsv4_hc_post_inject(31, 1, 256, true));
+     test_cases.emplace_back(new test_dsv4_hc_post_inject(2048, 3, 256, true));
+     test_cases.emplace_back(new test_dsv4_hc_post_inject(128, 5, 12, false));
++    test_cases.emplace_back(new test_shexp_pair(2048, 512));
++    test_cases.emplace_back(new test_shexp_pair(4096, 512));
++    test_cases.emplace_back(new test_shexp_pair(2048, 510));     // rows no multiple of 4
++    test_cases.emplace_back(new test_shexp_pair(8192, 260));
++    test_cases.emplace_back(new test_shexp_pair(1024, 512));     // K below the arm: separate launches
++    test_cases.emplace_back(new test_shexp_pair(2048, 64));      // rows below the arm
+     test_cases.emplace_back(new test_shexp_gate_add(2048, 2048, false));
+     test_cases.emplace_back(new test_shexp_gate_add(2048, 2048, true));
+     test_cases.emplace_back(new test_shexp_gate_add(1024, 1024, false));

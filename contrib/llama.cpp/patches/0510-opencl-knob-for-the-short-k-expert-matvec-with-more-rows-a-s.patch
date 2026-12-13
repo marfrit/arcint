@@ -1,0 +1,78 @@
+0510: opencl: knob for the short-K expert matvec with more rows a sub-group
+
+GGML_OPENCL_KQ_ID_NDST_SHORT=<8|16>, GGML_OPENCL_KQ_ID_NSG_SHORT (off). Measured: no gain
+(q5_K 731.1 -> 738.1 / 756.7 us a step at 8 / 16, q6_K 152.9 -> 148.9 / 153.0).
+
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 74fb7af..77019f8 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -2071,6 +2071,10 @@ struct ggml_backend_opencl_context {
+     // round 3: the expert matvec's second build (GGML_OPENCL_KQ_ID_NSG sub-groups a work-group,
+     // GGML_OPENCL_KQ_ID_BLOCKREAD=1 block reads): Q4_K, Q5_K, Q6_K; null without the knobs
+     cl_kernel kernel_mul_mv_id_kq_q8_1_alt[3] = {};
++    // round 3: the expert matvec for K <= 512 (the down product) with more rows a sub-group (GGML_OPENCL_KQ_ID_NDST_SHORT)
++    cl_kernel kernel_mul_mv_id_kq_q8_1_short[3] = {};
++    int kq_id_short_ndst = 0;
++    int kq_id_short_nsg  = 4;
+     // round 3: gate + up + SwiGLU of a decode step's experts in one launch (GGML_OPENCL_FUSE_MOE_GU): Q4_K, Q5_K
+     cl_kernel kernel_mul_mv_id_gu_kq_q8_1[2] = {};
+     int kq_gu_nsg = 4;
+@@ -5347,6 +5351,34 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                         GGML_LOG_WARN("ggml_opencl: the expert matvec's second build failed; the first build's kernels stay\n");
+                     }
+                 }
++                // K <= 512 (the down product walks its K in one step a thread): more rows a sub-group, fewer threads
++                {
++                    const char * nds_env = getenv("GGML_OPENCL_KQ_ID_NDST_SHORT");
++                    const char * nss_env = getenv("GGML_OPENCL_KQ_ID_NSG_SHORT");
++                    const int nds = nds_env != nullptr ? atoi(nds_env) : 0;
++                    int nss = nss_env != nullptr ? atoi(nss_env) : 4;
++                    if (nss != 1 && nss != 2 && nss != 4 && nss != 8) nss = 4;
++                    if (nds == 8 || nds == 16) {
++                        const std::string opts = compile_opts + " -DN_DST=" + std::to_string(nds) +
++                            " -DN_SIMDGROUP=4 -DNCOLS=1 -DQSG=" + std::to_string(sg8 ? 8 : 16) + " -DID_NSG=" + std::to_string(nss) +
++                            (br ? " -DKQ_BR=1" : "");
++                        cl_program sprog = build_program_from_source_optional(backend_ctx, kernel_src.c_str(), opts);
++                        if (sprog != nullptr) {
++                            const char * id_n[3] = { "kernel_mul_mv_id_q4_K_q8_1", "kernel_mul_mv_id_q5_K_q8_1", "kernel_mul_mv_id_q6_K_q8_1" };
++                            for (int i = 0; i < 3; ++i) {
++                                cl_int es = CL_SUCCESS;
++                                backend_ctx->kernel_mul_mv_id_kq_q8_1_short[i] = clCreateKernel(sprog, id_n[i], &es);
++                                if (es != CL_SUCCESS) backend_ctx->kernel_mul_mv_id_kq_q8_1_short[i] = nullptr;
++                            }
++                            backend_ctx->kq_id_short_ndst = nds;
++                            backend_ctx->kq_id_short_nsg  = nss;
++                            CL_CHECK(clReleaseProgram(sprog));
++                            GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT_ID path=matvec-short ndst=%d nsg=%d blockread=%d\n", nds, nss, br);
++                        } else {
++                            GGML_LOG_WARN("ggml_opencl: the short-K expert matvec is not built; the first build's kernels stay\n");
++                        }
++                    }
++                }
+                 // gate + up + SwiGLU in one launch: GGML_OPENCL_FUSE_MOE_GU=1 (its own build, the knobs above apply)
+                 const char * gu_env = getenv("GGML_OPENCL_FUSE_MOE_GU");
+                 if (gu_env != nullptr && atoi(gu_env) != 0) {
+@@ -55233,6 +55265,12 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
+             kernel = backend_ctx->kernel_mul_mv_id_kq_q8_1_alt[ti];
+             id_nsg = backend_ctx->kq_id_alt_nsg;
+         }
++        int id_ndst = backend_ctx->kq_q8_1_ndst;
++        if (ti < 3 && !cache_src && ne00 <= 512 && ne00 % 512 == 0 && backend_ctx->kernel_mul_mv_id_kq_q8_1_short[ti] != nullptr) {
++            kernel  = backend_ctx->kernel_mul_mv_id_kq_q8_1_short[ti];
++            id_nsg  = backend_ctx->kq_id_short_nsg;
++            id_ndst = backend_ctx->kq_id_short_ndst;
++        }
+         ggml_cl_kq_weight_args(kernel, src0, a);
+         CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &backend_ctx->prealloc_kq_xq.buffer));
+         CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &backend_ctx->prealloc_kq_xd.buffer));
+@@ -55297,7 +55335,7 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
+             }
+             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &perm));
+         }
+-        const int rows_per_wg = backend_ctx->kq_q8_1_ndst * id_nsg;
++        const int rows_per_wg = id_ndst * id_nsg;
+         size_t global_work_size[] = { (size_t)CEIL_DIV(ne01, rows_per_wg) * 16, (size_t) id_nsg, (size_t)n_used * n_tok };
+         size_t local_work_size[]  = { 16, (size_t) id_nsg, 1 };
+         backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);

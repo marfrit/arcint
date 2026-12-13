@@ -1,0 +1,1652 @@
+0494: opencl: the hc sites and the shared expert of a decode step in fewer launches
+
+A decode step of Qwen4-35B-A3B ran 2239 launches; 579 of them are gone, with
+the same values (the per-fusion and the combined KL against the chain are 0
+over 768 positions behind 3712 tokens, and the greedy texts are the same).
+
+  mv_scale_act    MUL_MAT (q8_0) -> SCALE -> VIEW -> SILU: the hc mixer's down
+                  matvec writes the scaled row and the activation of its head
+                  (the row-split arm's epilogue)
+  hc_post_gate    SIGMOID -> SCALE -> DSV4_HC_POST: the combine takes the raw
+                  scatter weights and gates them itself
+  hc_post_norm    the same chain with the RMS_NORM -> MUL behind it: a
+                  work-group a stream combines, writes the combined stream and
+                  norms it in kernel_rms_norm_mul's layout; one work-group for
+                  all streams where the normed streams lie on other inputs
+  mv_hc_pre       MUL_MAT (q8_0, four rows an output) -> RESHAPE ->
+                  DSV4_HC_PRE: the up matvec's sub-group computes the four
+                  gate rows of one output and writes the mixed value
+  shexp_gate_add  MUL_MAT (f32 row) -> SIGMOID -> MUL -> ADD: the shared
+                  expert's gate and its add, the dot in the split-K order
+  moe_combine     the routed experts' weighted sum copies the weights into
+                  a scratch only when they lie on the output
+
+The kernels are built with relaxed math, so a fused form computes the chain's
+values only when its expressions keep the chain's shape: the stream loop of
+mv_hc_pre keeps a count the compiler does not know, the combine of
+hc_post_norm keeps its product on both sides of a branch, and the shared
+expert's product is held apart from its sum.
+
+Each fusion has its switch (GGML_OPENCL_FUSE_MV_SCALE_ACT, _HC_POST_GATE,
+_HC_POST_NORM, _MV_HC_PRE, _SHEXP_GATE_ADD = 0; GGML_OPENCL_MOE_COMBINE_COPY=1)
+and its case in the eval suite (HC_DOWN_ACT, HC_POST_INJECT, HC_POST_NORM,
+HC_UP_PRE, SHEXP_GATE_ADD); GGML_OPENCL_FUSE_DEBUG=1 logs the taken fusions.
+
+Diagnostics: GGML_OPENCL_FTRACE_TIMELINE=<file> (with the fusionator trace)
+writes a graph's device timeline (span, busy, idle gaps, launches by kernel),
+GGML_OPENCL_ENQ_TIMELINE=<file> the host time of a graph's enqueue loop and
+the time since the queue last drained; GGML_TEST_PRINT_NMSE=1 prints every
+case's error in test-backend-ops.
+
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl-fusions.h b/ggml/src/ggml-opencl/ggml-opencl-fusions.h
+index b4691dc..f76e242 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl-fusions.h
++++ b/ggml/src/ggml-opencl/ggml-opencl-fusions.h
+@@ -16,7 +16,7 @@
+ 
+ #include <cstdlib>
+ 
+-#define GGML_CL_FUSION_COUNT 23
++#define GGML_CL_FUSION_COUNT 28
+ 
+ struct ggml_cl_fusion_desc {
+     const char * name;
+@@ -40,6 +40,11 @@ struct ggml_cl_fusion_facts {
+     bool         k_ssm_conv_tail;         // both conv-tail kernels (0283)
+     bool         k_mm_bias;               // the flat q5_0, flat q8_0 and slice-sum kernels all exist
+     bool         k_moe_route;             // the routing tops' kernel
++    // the three appended fusions (hc site, shared expert): negative facts, so that a zeroed struct says on
++    bool         off_mv_scale_act, off_hc_post_gate, off_shexp_gate_add;
++    bool         nok_mv_rowsplit, nok_shexp_gate_add;   // their kernels are missing
++    bool         off_mv_hc_pre, nok_mv_hc_pre;
++    bool         off_hc_post_norm, nok_hc_post_norm;
+ };
+ 
+ struct ggml_cl_fusion_verdict {
+@@ -73,6 +78,11 @@ static const ggml_cl_fusion_desc ggml_cl_fusion_descs[GGML_CL_FUSION_COUNT] = {
+     { "rms_norm_scale", "[[\"RMS_NORM\",\"SCALE\"]]", "GGML_OPENCL_FUSE_0049 bit 1 (default 7: on)" },
+     { "mul_mat_glu", "[[\"MUL_MAT\",\"MUL_MAT\",\"REGLU\"],[\"MUL_MAT\",\"MUL_MAT\",\"GEGLU\"],[\"MUL_MAT\",\"MUL_MAT\",\"SWIGLU\"],[\"MUL_MAT\",\"MUL_MAT\",\"GEGLU_ERF\"],[\"MUL_MAT\",\"MUL_MAT\",\"GEGLU_QUICK\"],[\"MUL_MAT\",\"MUL_MAT\",\"SWIGLU_CLAMP\"],[\"MUL_MAT\",\"MUL_MAT\",\"SITU\"]]", "GGML_OPENCL_FUSE_MM_GLU (default on; 0 turns it off; Adreno builds only)" },
+     { "moe_route_gptoss", "[[\"ADD\",\"RESHAPE\",\"ARGSORT\",\"VIEW\",\"GET_ROWS\",\"RESHAPE\",\"SOFT_MAX\",\"RESHAPE\"]]", "GGML_OPENCL_FUSE_MOE_ROUTE_GPTOSS (default on; 0 turns it off)" },
++    { "mv_scale_act", "[[\"MUL_MAT\",\"SCALE\",\"VIEW\",\"SILU\"]]", "GGML_OPENCL_FUSE_MV_SCALE_ACT (default on; 0 turns it off)" },
++    { "hc_post_gate", "[[\"SIGMOID\",\"SCALE\",\"DSV4_HC_POST\"]]", "GGML_OPENCL_FUSE_HC_POST_GATE (default on; 0 turns it off)" },
++    { "shexp_gate_add", "[[\"MUL_MAT\",\"SIGMOID\",\"MUL\",\"ADD\"]]", "GGML_OPENCL_FUSE_SHEXP_GATE_ADD (default on; 0 turns it off)" },
++    { "mv_hc_pre", "[[\"MUL_MAT\",\"RESHAPE\",\"DSV4_HC_PRE\"]]", "GGML_OPENCL_FUSE_MV_HC_PRE (default on; 0 turns it off)" },
++    { "hc_post_norm", "[[\"SIGMOID\",\"SCALE\",\"DSV4_HC_POST\",\"RMS_NORM\",\"MUL\"]]", "GGML_OPENCL_FUSE_HC_POST_NORM (default on; 0 turns it off)" },
+ };
+ 
+ static inline const ggml_cl_fusion_desc * ggml_cl_fusion_table(void) {
+@@ -185,6 +195,25 @@ static inline ggml_cl_fusion_verdict ggml_cl_fusion_state(int id, const ggml_cl_
+             off  = f->fuse_moe_route_gptoss ? nullptr : "switched off by GGML_OPENCL_FUSE_MOE_ROUTE_GPTOSS";
+             down = f->k_moe_route ? nullptr : "path=fallback reason=not-built what=moe_route_gptoss";
+             break;
++        case 23:  // mv_scale_act: the epilogue of the in-group K split matvec
++            off  = f->off_mv_scale_act ? "switched off by GGML_OPENCL_FUSE_MV_SCALE_ACT" : nullptr;
++            down = f->nok_mv_rowsplit ? "path=fallback reason=not-built what=mv_scale_act" : nullptr;
++            break;
++        case 24:  // hc_post_gate
++            off  = f->off_hc_post_gate ? "switched off by GGML_OPENCL_FUSE_HC_POST_GATE" : nullptr;
++            break;
++        case 25:  // shexp_gate_add
++            off  = f->off_shexp_gate_add ? "switched off by GGML_OPENCL_FUSE_SHEXP_GATE_ADD" : nullptr;
++            down = f->nok_shexp_gate_add ? "path=fallback reason=not-built what=shexp_gate_add" : nullptr;
++            break;
++        case 26:  // mv_hc_pre: the epilogue of the flat q8_0 matvec
++            off  = f->off_mv_hc_pre ? "switched off by GGML_OPENCL_FUSE_MV_HC_PRE" : nullptr;
++            down = f->nok_mv_hc_pre ? "path=fallback reason=not-built what=mv_hc_pre" : nullptr;
++            break;
++        case 27:  // hc_post_norm
++            off  = f->off_hc_post_norm ? "switched off by GGML_OPENCL_FUSE_HC_POST_NORM" : nullptr;
++            down = f->nok_hc_post_norm ? "path=fallback reason=not-built what=hc_post_norm" : nullptr;
++            break;
+         default:  // 5 norm_mul_add, 6 group_norm_mul_add, 13 rms_norm_mul: only GGML_OPENCL_DISABLE_FUSION
+             break;
+     }
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index c008830..7c4fc88 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -177,6 +177,7 @@ bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor * tensor
+ static bool ggml_cl_is_q4_0_soa(const ggml_tensor * tensor);
+ static bool ggml_cl_is_q8_0_soa(const ggml_tensor * tensor);
+ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
++static void ggml_cl_dsv4_hc_ex(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const ggml_tensor * post_raw, float post_s2);
+ static void ggml_cl_cpy(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+ static void ggml_cl_fa_decompose_soft_max(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, ggml_tensor * dst, cl_mem sums);
+ #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+@@ -2024,6 +2025,19 @@ struct ggml_backend_opencl_context {
+     cl_kernel kernel_mul_mv_q8_0_f32, kernel_mul_mv_q8_0_f32_flat;
+     cl_kernel kernel_mul_mv_q8_0_f32_splitk = nullptr;  // 0151: one column, few rows, K split over work-groups
+     cl_kernel kernel_mul_mv_q8_0_f32_rowsplit = nullptr; // one column, a wide K, a few hundred rows: K split inside the work-group
++    cl_kernel kernel_shexp_gate_add = nullptr;           // the shared expert's gate, product and add as one launch
++    cl_kernel kernel_hc_post_rms_norm_mul_1wg = nullptr; // the same as one work-group (the normed streams over the inputs)
++    cl_kernel kernel_hc_post_rms_norm_mul = nullptr;     // the hc combine with the grouped RMS norm and its weight
++    cl_kernel kernel_mul_mv_q8_0_f32_hcpre = nullptr;    // the hc up projection with the gated pre-mix in the launch
++    // the request of the node loop to the flat q8_0 arm: the DSV4_HC_PRE node the product feeds
++    bool mv_pre_on = false, mv_pre_used = false;
++    const ggml_tensor * mv_pre_node = nullptr;
++    // the hc mixer's down product with its scale and SiLU in the same launch (the rowsplit arm): the node
++    // loop sets the request before the product's dispatch, the arm that takes it says so
++    bool  mv_epi_on = false, mv_epi_used = false;
++    float mv_epi_scale = 1.0f;
++    const ggml_tensor * mv_epi_scaled = nullptr;   // the SCALE node: the scaled row
++    const ggml_tensor * mv_epi_act    = nullptr;   // the SILU node: silu of the row's first elements
+     cl_kernel kernel_mul_mv_iq4_nl_f32;
+     cl_kernel kernel_mul_mv_iq4_nl_f32_flat;
+     cl_kernel kernel_solve_tri_f32;
+@@ -6259,6 +6273,10 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+             if (err != CL_SUCCESS) {
+                 backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit = nullptr;
+             }
++            backend_ctx->kernel_mul_mv_q8_0_f32_hcpre = clCreateKernel(backend_ctx->program_mul_mv_q8_0_f32_flat, "kernel_mul_mv_q8_0_f32_hcpre", &err);
++            if (err != CL_SUCCESS) {
++                backend_ctx->kernel_mul_mv_q8_0_f32_hcpre = nullptr;
++            }
+         }
+         GGML_LOG_CONT(".");
+     }
+@@ -6626,6 +6644,12 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+         CL_CHECK((backend_ctx->kernel_gemv_f32_f32_mc = clCreateKernel(backend_ctx->program_mul_mm_f32_f32_l4_lm, "kernel_gemv_f32_f32_mc", &err), err));
+         CL_CHECK((backend_ctx->kernel_gemv_f32_f32_splitk = clCreateKernel(backend_ctx->program_mul_mm_f32_f32_l4_lm, "kernel_gemv_f32_f32_splitk", &err), err));
+         CL_CHECK((backend_ctx->kernel_gemv_f32_f32_splitk_batch = clCreateKernel(backend_ctx->program_mul_mm_f32_f32_l4_lm, "kernel_gemv_f32_f32_splitk_batch", &err), err));
++        if (backend_ctx->gpu_family == INTEL) {
++            backend_ctx->kernel_shexp_gate_add = clCreateKernel(backend_ctx->program_mul_mm_f32_f32_l4_lm, "kernel_shexp_gate_add", &err);
++            if (err != CL_SUCCESS) {
++                backend_ctx->kernel_shexp_gate_add = nullptr;
++            }
++        }
+         CL_CHECK((backend_ctx->kernel_sum_slices_f32 = clCreateKernel(backend_ctx->program_mul_mm_f32_f32_l4_lm, "kernel_sum_slices_f32", &err), err));
+         cl_kernel mcr = clCreateKernel(backend_ctx->program_mul_mm_f32_f32_l4_lm, "kernel_gemv_f32_f32_mcr", &err);
+         if (err == CL_SUCCESS) {
+@@ -7023,6 +7047,16 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+ 
+         CL_CHECK((backend_ctx->kernel_rms_norm     = clCreateKernel(backend_ctx->program_rms_norm, "kernel_rms_norm", &err), err));
+         CL_CHECK((backend_ctx->kernel_rms_norm_mul = clCreateKernel(backend_ctx->program_rms_norm, "kernel_rms_norm_mul", &err), err));
++        if (backend_ctx->gpu_family == INTEL) {
++            backend_ctx->kernel_hc_post_rms_norm_mul = clCreateKernel(backend_ctx->program_rms_norm, "kernel_hc_post_rms_norm_mul", &err);
++            if (err != CL_SUCCESS) {
++                backend_ctx->kernel_hc_post_rms_norm_mul = nullptr;
++            }
++            backend_ctx->kernel_hc_post_rms_norm_mul_1wg = clCreateKernel(backend_ctx->program_rms_norm, "kernel_hc_post_rms_norm_mul_1wg", &err);
++            if (err != CL_SUCCESS) {
++                backend_ctx->kernel_hc_post_rms_norm_mul_1wg = nullptr;
++            }
++        }
+         CL_CHECK((backend_ctx->kernel_rms_norm_mul_add = clCreateKernel(backend_ctx->program_rms_norm, "kernel_rms_norm_mul_add", &err), err));
+         CL_CHECK((backend_ctx->kernel_rms_norm_mul_rope_multi = clCreateKernel(backend_ctx->program_rms_norm, "kernel_rms_norm_mul_rope_multi_f32", &err), err));
+         // patch 0114: optional, the separate kernels run without it
+@@ -15060,7 +15094,16 @@ static bool ggml_backend_opencl_cpy_tensor_async(ggml_backend_t backend, const g
+     return false;
+ }
+ 
++// GGML_OPENCL_ENQ_TIMELINE: when the host last knew the queue drained (a synchronize or a tensor read
++// returned), and how often since the last graph
++static std::chrono::steady_clock::time_point g_cl_enq_last_sync;
++static int g_cl_enq_syncs = 0;
++struct ggml_cl_enq_sync_mark {
++    ~ggml_cl_enq_sync_mark() { g_cl_enq_last_sync = std::chrono::steady_clock::now(); g_cl_enq_syncs++; }
++};
++
+ static void ggml_backend_opencl_synchronize(ggml_backend_t backend) {
++    ggml_cl_enq_sync_mark enq_sync_mark_;
+     auto * backend_ctx = static_cast<ggml_backend_opencl_context *>(backend->context);
+     // patch 0032: a copy not consumed by a GEMM (a deviation from the learnt order) still reads host memory
+     if (backend_ctx->bstream.q) CL_CHECK(clFinish(backend_ctx->bstream.q));
+@@ -15641,13 +15684,20 @@ static void ggml_cl_moe_combine_fused(ggml_backend_t backend, const ggml_tensor
+ 
+     // The router weights are tiny ([1,k,nt]) and may share a pool buffer with the output;
+     // copy them into a private scratch so the fused kernel never reads aliased memory.
+-    const size_t w_bytes = ggml_nbytes(weights);
+-    backend_ctx->prealloc_moe_combine_w.allocate(backend_ctx->context, w_bytes);
+-    CL_CHECK(clEnqueueCopyBuffer(backend_ctx->queue, ew->data_device, backend_ctx->prealloc_moe_combine_w.buffer,
+-                                 off_w, 0, w_bytes, 0, NULL, ggml_cl_ftrace_evp(backend_ctx)));
+-    ggml_cl_ftrace_command(backend_ctx, "clEnqueueCopyBuffer", nullptr);
+-    cl_mem   w_dev = backend_ctx->prealloc_moe_combine_w.buffer;
+-    cl_ulong w_off = 0;
++    // The copy is one more command a layer: it is taken only when the weights do lie on the output
++    // (GGML_OPENCL_MOE_COMBINE_COPY=1 copies always, the behaviour before).
++    static const bool copy_always = [] { const char * e = getenv("GGML_OPENCL_MOE_COMBINE_COPY"); return e != nullptr && atoi(e) != 0; }();
++    cl_mem   w_dev = ew->data_device;
++    cl_ulong w_off = off_w;
++    if (copy_always || ggml_cl_tensors_overlap(weights, dst)) {
++        const size_t w_bytes = ggml_nbytes(weights);
++        backend_ctx->prealloc_moe_combine_w.allocate(backend_ctx->context, w_bytes);
++        CL_CHECK(clEnqueueCopyBuffer(backend_ctx->queue, ew->data_device, backend_ctx->prealloc_moe_combine_w.buffer,
++                                     off_w, 0, w_bytes, 0, NULL, ggml_cl_ftrace_evp(backend_ctx)));
++        ggml_cl_ftrace_command(backend_ctx, "clEnqueueCopyBuffer", nullptr);
++        w_dev = backend_ctx->prealloc_moe_combine_w.buffer;
++        w_off = 0;
++    }
+ 
+     cl_kernel kernel = backend_ctx->kernel_moe_combine_f32;
+     int a = 0;
+@@ -16964,6 +17014,331 @@ static void ggml_cl_scale_act_fused(ggml_backend_t backend, ggml_cgraph * cgraph
+     backend_ctx->enqueue_ndrange_kernel(k, 1, gws, lws, d);
+ }
+ 
++// ---- three more fusions of the Qwen4 decode step (hyper-connection site and shared expert) ----
++static bool ggml_cl_fuse_env_on(const char * name) {
++    const char * e = getenv(name);
++    return e == nullptr || atoi(e) != 0;
++}
++static bool ggml_cl_fuse_debug() {
++    static const bool on = [] { const char * e = getenv("GGML_OPENCL_FUSE_DEBUG"); return e != nullptr && atoi(e) != 0; }();
++    return on;
++}
++static bool ggml_cl_same_start(const ggml_tensor * x, const ggml_tensor * y) {
++    ggml_tensor_extra_cl * ex = (ggml_tensor_extra_cl *) x->extra;
++    ggml_tensor_extra_cl * ey = (ggml_tensor_extra_cl *) y->extra;
++    return ex && ey && ex->data_device == ey->data_device && ex->offset + x->view_offs == ey->offset + y->view_offs;
++}
++
++// MUL_MAT (q8_0 weight, one f32 column) -> SCALE -> VIEW of the row's head -> SILU: the hc mixer's down
++// projection. The scaled row stays an output (the inject rows are read from it later), the SiLU of its head
++// is the second one. Only the in-group K split arm of the product takes the epilogue; the node loop asks and
++// falls back to the separate launches when another arm ran. GGML_OPENCL_FUSE_MV_SCALE_ACT=0 turns it off.
++static bool ggml_opencl_can_fuse_mv_scale_act(const ggml_backend_opencl_context * backend_ctx, const ggml_cgraph * cgraph, int i) {
++    static const bool on = ggml_cl_fuse_env_on("GGML_OPENCL_FUSE_MV_SCALE_ACT");
++    if (!on || backend_ctx->gpu_family != INTEL || backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit == nullptr || i + 3 >= cgraph->n_nodes) {
++        return false;
++    }
++    ggml_tensor ** n = cgraph->nodes + i;
++    const ggml_tensor * mm = n[0], * sc = n[1], * vw = n[2], * ac = n[3];
++    if (mm->op != GGML_OP_MUL_MAT || sc->op != GGML_OP_SCALE || vw->op != GGML_OP_VIEW || ac->op != GGML_OP_UNARY ||
++        ggml_get_unary_op(ac) != GGML_UNARY_OP_SILU) {
++        return false;
++    }
++    if (mm->src[0]->type != GGML_TYPE_Q8_0 || mm->src[1]->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 ||
++        ggml_get_src_scale(mm, 0) || ggml_get_src_scale(mm, 1) ||
++        mm->ne[1] != 1 || mm->ne[2] != 1 || mm->ne[3] != 1 ||
++        sc->src[0] != mm || sc->type != GGML_TYPE_F32 || !ggml_are_same_shape(sc, mm) || !ggml_is_contiguous(sc) ||
++        ((const float *) sc->op_params)[1] != 0.0f ||
++        vw->src[0] != sc || vw->view_src != sc || vw->view_offs != 0 || vw->type != GGML_TYPE_F32 ||
++        vw->ne[0] > sc->ne[0] || vw->ne[1] != 1 || vw->ne[2] != 1 || vw->ne[3] != 1 ||
++        ac->src[0] != vw || ac->type != GGML_TYPE_F32 || !ggml_are_same_shape(ac, vw) || !ggml_is_contiguous(ac)) {
++        return false;
++    }
++    static const enum ggml_op ops[4] = { GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY };
++    const int outs[2] = { i + 1, i + 3 };
++    if (!ggml_can_fuse_subgraph(cgraph, i, 4, ops, outs, 2)) {
++        return false;
++    }
++    // the launch's work-groups read the column while others write: neither output may lie on it
++    if (ggml_cl_tensors_overlap(sc, mm->src[1]) || ggml_cl_tensors_overlap(ac, mm->src[1]) || ggml_cl_tensors_overlap(sc, ac)) {
++        return false;
++    }
++    return true;
++}
++
++// SIGMOID -> SCALE -> DSV4_HC_POST, the scaled sigmoid being the op's scatter weights: the hc combine.
++// The kernel computes s * sigmoid(raw) per stream itself. GGML_OPENCL_FUSE_HC_POST_GATE=0 turns it off.
++static bool ggml_opencl_can_fuse_hc_post_gate(const ggml_backend_opencl_context * backend_ctx, const ggml_cgraph * cgraph, int i, float * s2) {
++    static const bool on = ggml_cl_fuse_env_on("GGML_OPENCL_FUSE_HC_POST_GATE");
++    if (!on || backend_ctx->kernel_dsv4_hc_post[0] == nullptr || i + 2 >= cgraph->n_nodes) {
++        return false;
++    }
++    ggml_tensor ** n = cgraph->nodes + i;
++    const ggml_tensor * sg = n[0], * sc = n[1], * po = n[2];
++    if (sg->op != GGML_OP_UNARY || ggml_get_unary_op(sg) != GGML_UNARY_OP_SIGMOID || sc->op != GGML_OP_SCALE || po->op != GGML_OP_DSV4_HC_POST) {
++        return false;
++    }
++    const ggml_tensor * raw = sg->src[0];
++    if (raw->type != GGML_TYPE_F32 || sg->type != GGML_TYPE_F32 || sc->type != GGML_TYPE_F32 || raw->nb[0] != sizeof(float) ||
++        !ggml_are_same_shape(sg, raw) || sc->src[0] != sg || !ggml_are_same_shape(sc, sg) ||
++        ((const float *) sc->op_params)[1] != 0.0f || po->src[2] != sc ||
++        po->src[0] == sc || po->src[1] == sc || po->src[3] == sc) {
++        return false;
++    }
++    static const enum ggml_op ops[3] = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
++    const int outs[1] = { i + 2 };
++    if (!ggml_can_fuse_subgraph(cgraph, i, 3, ops, outs, 1)) {
++        return false;
++    }
++    if (ggml_cl_tensors_overlap(po, raw)) {
++        return false;   // every work-group reads the raw weights while the others write
++    }
++    memcpy(s2, (const float *) sc->op_params, sizeof(float));
++    return true;
++}
++
++// MUL_MAT (q8_0 weight, one f32 column, 4 * n_embd rows) -> RESHAPE -> DSV4_HC_PRE (gated, four streams):
++// the hc mixer's up projection and the pre-mix. Only the flat q8_0 arm takes it; the node loop asks and
++// falls back when another arm ran. GGML_OPENCL_FUSE_MV_HC_PRE=0 turns it off.
++static bool ggml_opencl_can_fuse_mv_hc_pre(const ggml_backend_opencl_context * backend_ctx, const ggml_cgraph * cgraph, int i) {
++    static const bool on = ggml_cl_fuse_env_on("GGML_OPENCL_FUSE_MV_HC_PRE");
++    if (!on || backend_ctx->gpu_family != INTEL || backend_ctx->kernel_mul_mv_q8_0_f32_hcpre == nullptr || i + 2 >= cgraph->n_nodes) {
++        return false;
++    }
++    ggml_tensor ** n = cgraph->nodes + i;
++    const ggml_tensor * mm = n[0], * rs = n[1], * pre = n[2];
++    if (mm->op != GGML_OP_MUL_MAT || rs->op != GGML_OP_RESHAPE || pre->op != GGML_OP_DSV4_HC_PRE) {
++        return false;
++    }
++    const ggml_tensor * xs = pre->src[0];
++    if (mm->src[0]->type != GGML_TYPE_Q8_0 || mm->src[1]->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 ||
++        ggml_get_src_scale(mm, 0) || ggml_get_src_scale(mm, 1) ||
++        mm->ne[1] != 1 || mm->ne[2] != 1 || mm->ne[3] != 1 ||
++        rs->src[0] != mm || pre->src[1] != rs || ggml_get_op_params_i32(pre, 1) == 0 ||
++        xs == rs || xs == mm || xs->type != GGML_TYPE_F32 || pre->type != GGML_TYPE_F32 ||
++        xs->ne[1] != 4 || xs->ne[2] != 1 || xs->ne[3] != 1 || !ggml_is_contiguous(xs) ||
++        rs->ne[0] != xs->ne[0] || rs->ne[1] != 4 || rs->ne[2] != 1 || mm->ne[0] != 4 * xs->ne[0] ||
++        pre->ne[0] != xs->ne[0] || ggml_nelements(pre) != xs->ne[0] || !ggml_is_contiguous(pre)) {
++        return false;
++    }
++    static const enum ggml_op ops[3] = { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE };
++    const int outs[1] = { i + 2 };
++    if (!ggml_can_fuse_subgraph(cgraph, i, 3, ops, outs, 1)) {
++        return false;
++    }
++    // the work-groups read the column and the streams while others write the mix
++    if (ggml_cl_tensors_overlap(pre, mm->src[1]) || ggml_cl_tensors_overlap(pre, xs)) {
++        return false;
++    }
++    return true;
++}
++
++// hc_post_norm's form with a work-group a stream (kernel_rms_norm_mul's own layout): a work-group reads its
++// residual stream before its barrier and writes its normed stream behind it, so the normed streams may lie
++// exactly on the residual streams (in place, where the allocator puts them), and on nothing else a work-group
++// reads.
++static bool ggml_cl_hc_post_norm_rows_ok(const ggml_tensor * x, const ggml_tensor * res, const ggml_tensor * raw, const ggml_tensor * mu) {
++    return !ggml_cl_tensors_overlap(mu, x) && !ggml_cl_tensors_overlap(mu, raw) &&
++           (!ggml_cl_tensors_overlap(mu, res) || ggml_cl_same_start(mu, res));
++}
++
++// SIGMOID -> SCALE -> DSV4_HC_POST (identity form, one token) -> RMS_NORM -> MUL: the hc combine and the next
++// mixer's grouped norm. One work-group a stream computes the combined stream, writes it, and norms it in
++// kernel_rms_norm_mul's own order; both tensors are outputs. GGML_OPENCL_FUSE_HC_POST_NORM=0 turns it off.
++static bool ggml_opencl_can_fuse_hc_post_norm(const ggml_backend_opencl_context * backend_ctx, const ggml_cgraph * cgraph, int i,
++                                              float * s2, const ggml_tensor ** pf) {
++    static const bool on = ggml_cl_fuse_env_on("GGML_OPENCL_FUSE_HC_POST_NORM");
++    if (!on || backend_ctx->gpu_family != INTEL || backend_ctx->kernel_hc_post_rms_norm_mul == nullptr || i + 4 >= cgraph->n_nodes) {
++        return false;
++    }
++    ggml_tensor ** n = cgraph->nodes + i;
++    const ggml_tensor * sg = n[0], * sc = n[1], * po = n[2], * rn = n[3], * mu = n[4];
++    if (sg->op != GGML_OP_UNARY || ggml_get_unary_op(sg) != GGML_UNARY_OP_SIGMOID || sc->op != GGML_OP_SCALE ||
++        po->op != GGML_OP_DSV4_HC_POST || rn->op != GGML_OP_RMS_NORM || mu->op != GGML_OP_MUL) {
++        return false;
++    }
++    const ggml_tensor * raw = sg->src[0], * x = po->src[0], * res = po->src[1];
++    const int64_t n_embd = x->ne[0], hc = res->ne[1];
++    if (raw->type != GGML_TYPE_F32 || sg->type != GGML_TYPE_F32 || sc->type != GGML_TYPE_F32 || raw->nb[0] != sizeof(float) ||
++        !ggml_are_same_shape(sg, raw) || sc->src[0] != sg || !ggml_are_same_shape(sc, sg) ||
++        ((const float *) sc->op_params)[1] != 0.0f || po->src[2] != sc || po->src[3] != nullptr ||
++        x == sc || res == sc || ggml_nelements(raw) != hc ||
++        x->type != GGML_TYPE_F32 || res->type != GGML_TYPE_F32 || po->type != GGML_TYPE_F32 ||
++        hc != 4 || n_embd % 4 != 0 ||
++        ggml_nelements(x) != n_embd || ggml_nelements(res) != n_embd * hc || ggml_nelements(po) != n_embd * hc ||
++        !ggml_is_contiguous(x) || !ggml_is_contiguous(res) || !ggml_is_contiguous(po) || po->ne[0] != n_embd ||
++        rn->src[0] != po || rn->type != GGML_TYPE_F32 || !ggml_are_same_shape(rn, po) ||
++        (mu->src[0] != rn && mu->src[1] != rn) || mu->type != GGML_TYPE_F32 || !ggml_are_same_shape(mu, po) || !ggml_is_contiguous(mu)) {
++        return false;
++    }
++    const ggml_tensor * f = mu->src[0] == rn ? mu->src[1] : mu->src[0];
++    if (f == rn || f->type != GGML_TYPE_F32 || !ggml_is_contiguous(f) || f->ne[0] != n_embd || (f->ne[1] != hc && f->ne[1] != 1) ||
++        ggml_nelements(f) != n_embd * f->ne[1]) {
++        return false;
++    }
++    static const enum ggml_op ops[5] = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL };
++    const int outs[2] = { i + 2, i + 4 };
++    if (!ggml_can_fuse_subgraph(cgraph, i, 5, ops, outs, 2)) {
++        return false;
++    }
++    // one work-group: every read of the block output, the residual and the raw weights is before the
++    // barrier, the normed streams are written behind it, so those may lie on these three (the allocator
++    // puts them there at most sites: all three are dead after this op). The combined streams are written
++    // before the barrier and may lie on nothing.
++    const ggml_tensor * ins[4] = { x, res, raw, f };
++    for (const ggml_tensor * t : ins) {
++        if (ggml_cl_tensors_overlap(po, t)) {
++            return false;
++        }
++    }
++    if (ggml_cl_tensors_overlap(po, mu) || ggml_cl_tensors_overlap(mu, f)) {
++        return false;
++    }
++    // the form with a work-group a stream, else the one work-group (its shape limits)
++    if (!ggml_cl_hc_post_norm_rows_ok(x, res, raw, mu) &&
++        (backend_ctx->kernel_hc_post_rms_norm_mul_1wg == nullptr || n_embd % 128 != 0 || n_embd / 4 > 1024 ||
++         (size_t) (n_embd / 4) > backend_ctx->max_workgroup_size)) {
++        return false;
++    }
++    memcpy(s2, (const float *) sc->op_params, sizeof(float));
++    *pf = f;
++    return true;
++}
++
++static void ggml_cl_hc_post_norm_fused(ggml_backend_t backend, ggml_cgraph * cgraph, int i, float s2, const ggml_tensor * f) {
++    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *) backend->context;
++    ggml_tensor ** n = cgraph->nodes + i;
++    const ggml_tensor * raw = n[0]->src[0], * po = n[2], * rn = n[3], * mu = n[4];
++    const ggml_tensor * x = po->src[0], * res = po->src[1];
++    auto off = [](const ggml_tensor * t) { return (cl_ulong) (((ggml_tensor_extra_cl *) t->extra)->offset + t->view_offs); };
++    auto buf = [](const ggml_tensor * t) { return ((ggml_tensor_extra_cl *) t->extra)->data_device; };
++    const cl_mem bx = buf(x), br = buf(res), bp = buf(raw), bf = buf(f), bc = buf(po), bd = buf(mu);
++    const cl_ulong ox = off(x), orr = off(res), op = off(raw), of = off(f), oc = off(po), od = off(mu);
++    const cl_ulong nbp0 = raw->nb[0];
++    const int n_embd = (int) x->ne[0], hc = (int) res->ne[1], n_f1 = (int) f->ne[1], post_act = 1;
++    float eps;
++    memcpy(&eps, rn->op_params, sizeof(float));
++    const bool rows = ggml_cl_hc_post_norm_rows_ok(x, res, raw, mu);
++    cl_kernel k = rows ? backend_ctx->kernel_hc_post_rms_norm_mul : backend_ctx->kernel_hc_post_rms_norm_mul_1wg;
++    int nth = n_embd / 4;   // the one work-group: a lane a float4 of each stream
++    if (rows) {             // a work-group a stream: kernel_rms_norm_mul's own size
++        nth = 32;
++        while (nth < n_embd && nth < (int) backend_ctx->max_workgroup_size) {
++            nth *= 2;
++        }
++        nth = MIN(nth, (int) backend_ctx->max_workgroup_size);
++        nth = MIN(nth, n_embd);
++    }
++    if (ggml_cl_fuse_debug()) { GGML_LOG_INFO("ggml_opencl: hc_post_norm_form=%s n_embd=%d\n", rows ? "rows" : "one", n_embd); }
++    int arg = 0;
++    CL_CHECK(clSetKernelArg(k, arg++, sizeof(cl_mem),   &bx));
++    CL_CHECK(clSetKernelArg(k, arg++, sizeof(cl_ulong), &ox));
++    CL_CHECK(clSetKernelArg(k, arg++, sizeof(cl_mem),   &br));
++    CL_CHECK(clSetKernelArg(k, arg++, sizeof(cl_ulong), &orr));
++    CL_CHECK(clSetKernelArg(k, arg++, sizeof(cl_mem),   &bp));
++    CL_CHECK(clSetKernelArg(k, arg++, sizeof(cl_ulong), &op));
++    CL_CHECK(clSetKernelArg(k, arg++, sizeof(cl_ulong), &nbp0));
++    CL_CHECK(clSetKernelArg(k, arg++, sizeof(cl_mem),   &bf));
++    CL_CHECK(clSetKernelArg(k, arg++, sizeof(cl_ulong), &of));
++    CL_CHECK(clSetKernelArg(k, arg++, sizeof(cl_mem),   &bc));
++    CL_CHECK(clSetKernelArg(k, arg++, sizeof(cl_ulong), &oc));
++    CL_CHECK(clSetKernelArg(k, arg++, sizeof(cl_mem),   &bd));
++    CL_CHECK(clSetKernelArg(k, arg++, sizeof(cl_ulong), &od));
++    CL_CHECK(clSetKernelArg(k, arg++, sizeof(int),      &n_embd));
++    CL_CHECK(clSetKernelArg(k, arg++, sizeof(int),      &n_f1));
++    CL_CHECK(clSetKernelArg(k, arg++, sizeof(float),    &eps));
++    CL_CHECK(clSetKernelArg(k, arg++, sizeof(int),      &post_act));
++    CL_CHECK(clSetKernelArg(k, arg++, sizeof(float),    &s2));
++    GGML_UNUSED(hc);
++    CL_CHECK(clSetKernelArg(k, arg++, sizeof(float) * 4 * 32, nullptr));
++    size_t gws[1] = { (size_t) (rows ? 4 * nth : nth) }, lws[1] = { (size_t) nth };
++    backend_ctx->enqueue_ndrange_kernel(k, 1, gws, lws, (ggml_tensor *) mu);
++}
++
++// MUL_MAT (f32 weight row, one column -> one value) -> SIGMOID -> MUL (a row by that value) -> ADD (another
++// row): the shared expert's gate and its add to the routed experts' sum. One work-group: the dot in the
++// split-K arm's own order (16-lane tree per 64-element slice, the slices added in order), then
++// dst = b + a * sigmoid(dot), product and sum not contracted, so the values are the separate launches'.
++// GGML_OPENCL_FUSE_SHEXP_GATE_ADD=0 turns it off.
++static bool ggml_opencl_can_fuse_shexp_gate_add(const ggml_backend_opencl_context * backend_ctx, const ggml_cgraph * cgraph, int i,
++                                                const ggml_tensor ** pa, const ggml_tensor ** pb) {
++    static const bool on = ggml_cl_fuse_env_on("GGML_OPENCL_FUSE_SHEXP_GATE_ADD");
++    if (!on || backend_ctx->gpu_family != INTEL || backend_ctx->kernel_shexp_gate_add == nullptr || i + 3 >= cgraph->n_nodes) {
++        return false;
++    }
++    ggml_tensor ** n = cgraph->nodes + i;
++    const ggml_tensor * mm = n[0], * sg = n[1], * mu = n[2], * ad = n[3];
++    if (mm->op != GGML_OP_MUL_MAT || sg->op != GGML_OP_UNARY || ggml_get_unary_op(sg) != GGML_UNARY_OP_SIGMOID ||
++        mu->op != GGML_OP_MUL || ad->op != GGML_OP_ADD) {
++        return false;
++    }
++    const ggml_tensor * w = mm->src[0], * x = mm->src[1];
++    const int64_t K = w->ne[0];
++    if (w->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 || sg->type != GGML_TYPE_F32 ||
++        ggml_get_src_scale(mm, 0) || ggml_get_src_scale(mm, 1) ||
++        ggml_nelements(mm) != 1 || ggml_nelements(w) != K || ggml_nelements(x) != K ||
++        !ggml_is_contiguous(w) || !ggml_is_contiguous(x) || w->nb[0] != sizeof(float) || x->nb[0] != sizeof(float) ||
++        K % 64 != 0 || K < 1024 || K > 4096 || (size_t) (K / 4) > backend_ctx->max_workgroup_size ||
++        sg->src[0] != mm || ggml_nelements(sg) != 1) {
++        return false;
++    }
++    const ggml_tensor * a = mu->src[0] == sg ? mu->src[1] : mu->src[0];
++    if ((mu->src[0] != sg && mu->src[1] != sg) || a == sg) {
++        return false;
++    }
++    const ggml_tensor * b = ad->src[0] == mu ? ad->src[1] : ad->src[0];
++    if ((ad->src[0] != mu && ad->src[1] != mu) || b == mu) {
++        return false;
++    }
++    if (a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 || mu->type != GGML_TYPE_F32 || ad->type != GGML_TYPE_F32 ||
++        !ggml_is_contiguous(a) || !ggml_is_contiguous(b) || !ggml_is_contiguous(ad) ||
++        !ggml_are_same_shape(mu, a) || !ggml_are_same_shape(ad, a) || !ggml_are_same_shape(b, a) ||
++        ggml_nelements(a) > (int64_t) INT_MAX) {
++        return false;
++    }
++    static const enum ggml_op ops[4] = { GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
++    const int outs[1] = { i + 3 };
++    if (!ggml_can_fuse_subgraph(cgraph, i, 4, ops, outs, 1)) {
++        return false;
++    }
++    // a lane reads a[i] and b[i] before it writes dst[i], and every read of the column and the weight is
++    // behind the barrier: dst may be a or b itself, never a shifted piece of one, never the weight
++    if (ggml_cl_tensors_overlap(ad, w) ||
++        (ggml_cl_tensors_overlap(ad, a) && !ggml_cl_same_start(ad, a)) ||
++        (ggml_cl_tensors_overlap(ad, b) && !ggml_cl_same_start(ad, b))) {
++        return false;
++    }
++    *pa = a; *pb = b;
++    return true;
++}
++
++static void ggml_cl_shexp_gate_add_fused(ggml_backend_t backend, ggml_cgraph * cgraph, int i, const ggml_tensor * a, const ggml_tensor * b) {
++    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *) backend->context;
++    const ggml_tensor * mm = cgraph->nodes[i];
++    const ggml_tensor * w = mm->src[0], * x = mm->src[1];
++    const ggml_tensor * d = cgraph->nodes[i + 3];
++    auto off = [](const ggml_tensor * t) { return (cl_ulong) (((ggml_tensor_extra_cl *) t->extra)->offset + t->view_offs); };
++    auto buf = [](const ggml_tensor * t) { return ((ggml_tensor_extra_cl *) t->extra)->data_device; };
++    const cl_mem bw = buf(w), bx = buf(x), ba = buf(a), bb = buf(b), bd = buf(d);
++    const cl_ulong ow = off(w), ox = off(x), oa = off(a), ob = off(b), od = off(d);
++    const int K = (int) w->ne[0], n = (int) ggml_nelements(d);
++    cl_kernel k = backend_ctx->kernel_shexp_gate_add;
++    int arg = 0;
++    CL_CHECK(clSetKernelArg(k, arg++, sizeof(cl_mem),   &bw));
++    CL_CHECK(clSetKernelArg(k, arg++, sizeof(cl_ulong), &ow));
++    CL_CHECK(clSetKernelArg(k, arg++, sizeof(cl_mem),   &bx));
++    CL_CHECK(clSetKernelArg(k, arg++, sizeof(cl_ulong), &ox));
++    CL_CHECK(clSetKernelArg(k, arg++, sizeof(cl_mem),   &ba));
++    CL_CHECK(clSetKernelArg(k, arg++, sizeof(cl_ulong), &oa));
++    CL_CHECK(clSetKernelArg(k, arg++, sizeof(cl_mem),   &bb));
++    CL_CHECK(clSetKernelArg(k, arg++, sizeof(cl_ulong), &ob));
++    CL_CHECK(clSetKernelArg(k, arg++, sizeof(cl_mem),   &bd));
++    CL_CHECK(clSetKernelArg(k, arg++, sizeof(cl_ulong), &od));
++    CL_CHECK(clSetKernelArg(k, arg++, sizeof(int),      &n));
++    size_t gws[1] = { (size_t) K / 4 }, lws[1] = { (size_t) K / 4 };
++    backend_ctx->enqueue_ndrange_kernel(k, 1, gws, lws, (ggml_tensor *) d);
++}
++
+ // patch 0051: the gated delta net's gating folded into its kernel, as
+ // vllm-xpu-kernels' delta stage takes A_log and dt_bias itself
+ // (csrc/xpu/gdn_attn/gated_delta_rule.hpp). For each GDN node whose g is
+@@ -17451,6 +17826,15 @@ static ggml_cl_fusion_facts ggml_cl_fusion_facts_of(const ggml_backend_opencl_co
+     f.fuse_0050             = backend_ctx->fuse_0050;
+     f.env_scale_act         = getenv("GGML_OPENCL_FUSE_SCALE_ACT");
+     f.env_topk_moe          = getenv("GGML_OPENCL_FUSE_TOPK_MOE");
++    f.off_mv_scale_act      = !ggml_cl_fuse_env_on("GGML_OPENCL_FUSE_MV_SCALE_ACT");
++    f.off_hc_post_gate      = !ggml_cl_fuse_env_on("GGML_OPENCL_FUSE_HC_POST_GATE");
++    f.off_shexp_gate_add    = !ggml_cl_fuse_env_on("GGML_OPENCL_FUSE_SHEXP_GATE_ADD");
++    f.nok_mv_rowsplit       = backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit == nullptr;
++    f.nok_shexp_gate_add    = backend_ctx->kernel_shexp_gate_add == nullptr;
++    f.off_mv_hc_pre         = !ggml_cl_fuse_env_on("GGML_OPENCL_FUSE_MV_HC_PRE");
++    f.off_hc_post_norm      = !ggml_cl_fuse_env_on("GGML_OPENCL_FUSE_HC_POST_NORM");
++    f.nok_hc_post_norm      = backend_ctx->kernel_hc_post_rms_norm_mul == nullptr;
++    f.nok_mv_hc_pre         = backend_ctx->kernel_mul_mv_q8_0_f32_hcpre == nullptr;
+     f.k_ngpt_slerp          = backend_ctx->kernel_ngpt_slerp != nullptr;
+     f.k_scale_act           = backend_ctx->kernel_scale_act != nullptr;
+     f.k_cpy_run             = backend_ctx->kernel_cpy_f32_f32_run != nullptr;
+@@ -17501,6 +17885,9 @@ static void ggml_cl_ftrace_declare_fusions(ggml_backend_opencl_context * ctx) {
+ // and read once, after the last node, when the graph is already complete. A node whose stamps cannot
+ // be read is written not-measured, with the warning said once for the process.
+ 
++// GGML_OPENCL_FTRACE_TIMELINE=<file>: a line per recorded graph with the card's busy and idle time between
++// its first launch's start and its last launch's end, and the host's enqueue and wait times
++static std::chrono::steady_clock::time_point g_cl_ftrace_tl_t0;
+ static void ggml_cl_ftrace_graph_begin (ggml_backend_opencl_context * ctx, const struct ggml_cgraph * graph) {
+     if (!g_cl_ftrace_on || ctx != g_cl_ftrace_ctx) {
+         g_cl_ftrace_recording = false;
+@@ -17512,6 +17899,7 @@ static void ggml_cl_ftrace_graph_begin (ggml_backend_opencl_context * ctx, const
+     if (!rec) {
+         return;
+     }
++    g_cl_ftrace_tl_t0 = std::chrono::steady_clock::now();
+     std::lock_guard<std::mutex> lock(g_cl_ftrace_mutex);
+     g_cl_ftrace_cur   = -1;
+     g_cl_ftrace_graph = graph;
+@@ -17708,9 +18096,11 @@ static void ggml_cl_ftrace_graph_end (ggml_backend_opencl_context * ctx, const s
+     for (auto & rec : g_cl_ftrace_un) {
+         if (rec.ev != nullptr) { evs.push_back(rec.ev); }
+     }
++    const auto tl_t1 = std::chrono::steady_clock::now();
+     if (!evs.empty()) {
+         clWaitForEvents((cl_uint) evs.size(), evs.data());
+     }
++    const auto tl_t2 = std::chrono::steady_clock::now();
+ 
+     const int n = graph != nullptr ? graph->n_nodes : 0;
+     std::vector<struct ggml_ftrace_node> nodes((size_t) (n > 0 ? n : 0));
+@@ -17762,6 +18152,61 @@ static void ggml_cl_ftrace_graph_end (ggml_backend_opencl_context * ctx, const s
+         unjson = "{}";
+     }
+ 
++    {
++        static const char * tl_path = getenv("GGML_OPENCL_FTRACE_TIMELINE");
++        if (tl_path != nullptr && tl_path[0] != '\0') {
++            std::vector<std::pair<cl_ulong, cl_ulong>> iv;
++            for (auto & nd : g_cl_ftrace_nodes) {
++                for (auto & rec : nd.launches) {
++                    if (rec.measured) { iv.emplace_back(rec.start, rec.end); }
++                }
++            }
++            for (auto & rec : g_cl_ftrace_un) {
++                if (rec.measured) { iv.emplace_back(rec.start, rec.end); }
++            }
++            if (iv.size() >= 2) {
++                std::sort(iv.begin(), iv.end());
++                double busy = 0.0, idle = 0.0;
++                std::vector<double> gaps;
++                cl_ulong last_end = iv[0].first, t_end = 0;
++                int over = 0;
++                for (auto & p : iv) {
++                    busy += (double) (p.second - p.first) / 1000.0;
++                    if (p.first >= last_end) { gaps.push_back((double) (p.first - last_end) / 1000.0); idle += gaps.back(); }
++                    else { over++; }
++                    if (p.second > last_end) { last_end = p.second; }
++                    if (p.second > t_end) { t_end = p.second; }
++                }
++                std::sort(gaps.begin(), gaps.end());
++                int g05 = 0, g1 = 0, g2 = 0, g5 = 0; double idle_small = 0.0;
++                for (double g : gaps) { g05 += g > 0.5; g1 += g > 1.0; g2 += g > 2.0; g5 += g > 5.0; if (g <= 5.0) { idle_small += g; } }
++                FILE * tf = fopen(tl_path, "a");
++                if (tf != nullptr) {
++                    fprintf(tf, "tl nodes=%d launches=%d span_us=%.1f busy_us=%.1f idle_us=%.1f idle_le5_us=%.1f overlaps=%d "
++                                "gap_p50=%.3f gap_p90=%.3f gap_p99=%.3f gap_max=%.1f gaps_gt0.5=%d gt1=%d gt2=%d gt5=%d enq_us=%.1f wait_us=%.1f\n",
++                            graph != nullptr ? graph->n_nodes : 0, (int) iv.size(), (double) (t_end - iv[0].first) / 1000.0, busy, idle, idle_small, over,
++                            gaps[gaps.size() / 2], gaps[gaps.size() * 9 / 10], gaps[gaps.size() * 99 / 100], gaps.back(), g05, g1, g2, g5,
++                            std::chrono::duration<double, std::micro>(tl_t1 - g_cl_ftrace_tl_t0).count(),
++                            std::chrono::duration<double, std::micro>(tl_t2 - tl_t1).count());
++                    // the launches by kernel name: count and device time (the node record sums a node's kernels)
++                    std::map<std::string, std::pair<int, double>> by;
++                    for (auto & nd : g_cl_ftrace_nodes) {
++                        for (auto & rec : nd.launches) {
++                            if (rec.measured) { auto & e = by[std::string(rec.name)]; e.first++; e.second += (double) (rec.end - rec.start) / 1000.0; }
++                        }
++                    }
++                    for (auto & rec : g_cl_ftrace_un) {
++                        if (rec.measured) { auto & e = by[std::string(rec.name)]; e.first++; e.second += (double) (rec.end - rec.start) / 1000.0; }
++                    }
++                    fprintf(tf, "tk");
++                    for (auto & e : by) { fprintf(tf, " %s=%d:%.1f", e.first.c_str(), e.second.first, e.second.second); }
++                    fprintf(tf, "\n");
++                    fclose(tf);
++                }
++            }
++        }
++    }
++
+     for (auto & nd : g_cl_ftrace_nodes) {
+         for (auto & rec : nd.launches) {
+             if (rec.ev != nullptr) { clReleaseEvent(rec.ev); }
+@@ -17788,6 +18233,24 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+         ~fa_port_class_scope() { ggml_cl_port_class_drop(ctx, nullptr); }
+     } fa_port_class_scope_guard(backend_ctx, cgraph);
+     ggml_cl_ftrace_graph_begin(backend_ctx, cgraph);
++    // GGML_OPENCL_ENQ_TIMELINE=<file>: the host time of this call (the node loop: every launch enqueued,
++    // nothing waited for) for graphs of 1000 nodes or more, a line each
++    static const char * enq_path = getenv("GGML_OPENCL_ENQ_TIMELINE");
++    struct enq_scope {
++        const char * path; int nodes; std::chrono::steady_clock::time_point t0;
++        ~enq_scope() {
++            if (path != nullptr && path[0] != '\0' && nodes >= 1000) {
++                const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
++                // pre_us: from the last drained queue the host saw to this call (sampling, the caller, the
++                // graph's build and allocation: the card has nothing queued meanwhile); syncs: the reads and
++                // synchronizes since the last graph
++                const double pre = std::chrono::duration<double, std::micro>(t0 - g_cl_enq_last_sync).count();
++                FILE * ef = fopen(path, "a");
++                if (ef != nullptr) { fprintf(ef, "enq nodes=%d us=%.1f pre_us=%.1f syncs=%d\n", nodes, us, pre, g_cl_enq_syncs); fclose(ef); }
++                g_cl_enq_syncs = 0;
++            }
++        }
++    } enq_scope_guard{ enq_path, cgraph->n_nodes, std::chrono::steady_clock::now() };
+     // 0220: the Q8_0 2D GEMM's counts for this graph (GGML_OPENCL_Q8_2D_STATS=1 prints them at its end)
+     backend_ctx->q8_2d_calls = backend_ctx->q8_2d_quants = backend_ctx->q8_2d_hits = 0;
+     // 0205: the depth-mix arm's count for this graph, printed at the graph's end
+@@ -17898,6 +18361,67 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+             continue;
+         }
+ 
++        if (!backend_ctx->disable_fusion && node->op == GGML_OP_MUL_MAT) {
++            if (ggml_opencl_can_fuse_mv_scale_act(backend_ctx, cgraph, i)) {
++                backend_ctx->mv_epi_on     = true;
++                backend_ctx->mv_epi_used   = false;
++                backend_ctx->mv_epi_scaled = cgraph->nodes[i + 1];
++                backend_ctx->mv_epi_act    = cgraph->nodes[i + 3];
++                memcpy(&backend_ctx->mv_epi_scale, (const float *) cgraph->nodes[i + 1]->op_params, sizeof(float));
++                const bool ok_mv = ggml_cl_compute_forward(backend, node);
++                GGML_ASSERT(ok_mv);
++                backend_ctx->mv_epi_on = false;
++                if (backend_ctx->mv_epi_used) {
++                    if (ggml_cl_fuse_debug()) { GGML_LOG_INFO("ggml_opencl: fuse=mv_scale_act node=%d rows=%d\n", i, (int) node->ne[0]); }
++                    ggml_cl_ftrace_fused(backend_ctx, i, i + 3, "mv_scale_act");
++                    i += 3;
++                }
++                continue;   // not taken: the product ran alone, the loop goes on with its SCALE
++            }
++            if (ggml_opencl_can_fuse_mv_hc_pre(backend_ctx, cgraph, i)) {
++                backend_ctx->mv_pre_on   = true;
++                backend_ctx->mv_pre_used = false;
++                backend_ctx->mv_pre_node = cgraph->nodes[i + 2];
++                const bool ok_mv = ggml_cl_compute_forward(backend, node);
++                GGML_ASSERT(ok_mv);
++                backend_ctx->mv_pre_on = false;
++                if (backend_ctx->mv_pre_used) {
++                    if (ggml_cl_fuse_debug()) { GGML_LOG_INFO("ggml_opencl: fuse=mv_hc_pre node=%d rows=%d\n", i, (int) node->ne[0]); }
++                    ggml_cl_ftrace_fused(backend_ctx, i, i + 2, "mv_hc_pre");
++                    i += 2;
++                }
++                continue;   // not taken: the product ran alone, the loop goes on with the pre-mix
++            }
++            const ggml_tensor * sa = nullptr, * sb = nullptr;
++            if (ggml_opencl_can_fuse_shexp_gate_add(backend_ctx, cgraph, i, &sa, &sb)) {
++                ggml_cl_shexp_gate_add_fused(backend, cgraph, i, sa, sb);
++                if (ggml_cl_fuse_debug()) { GGML_LOG_INFO("ggml_opencl: fuse=shexp_gate_add node=%d k=%d\n", i, (int) node->src[0]->ne[0]); }
++                ggml_cl_ftrace_fused(backend_ctx, i, i + 3, "shexp_gate_add");
++                i += 3;
++                continue;
++            }
++        }
++        if (!backend_ctx->disable_fusion && node->op == GGML_OP_UNARY) {
++            {
++                float pn_s2 = 0.0f; const ggml_tensor * pn_f = nullptr;
++                if (ggml_opencl_can_fuse_hc_post_norm(backend_ctx, cgraph, i, &pn_s2, &pn_f)) {
++                    ggml_cl_hc_post_norm_fused(backend, cgraph, i, pn_s2, pn_f);
++                    if (ggml_cl_fuse_debug()) { GGML_LOG_INFO("ggml_opencl: fuse=hc_post_norm node=%d\n", i); }
++                    ggml_cl_ftrace_fused(backend_ctx, i, i + 4, "hc_post_norm");
++                    i += 4;
++                    continue;
++                }
++            }
++            float post_s2 = 0.0f;
++            if (ggml_opencl_can_fuse_hc_post_gate(backend_ctx, cgraph, i, &post_s2)) {
++                ggml_tensor * po = cgraph->nodes[i + 2];
++                ggml_cl_dsv4_hc_ex(backend, po->src[0], po->src[1], po, node->src[0], post_s2);
++                if (ggml_cl_fuse_debug()) { GGML_LOG_INFO("ggml_opencl: fuse=hc_post_gate node=%d\n", i); }
++                ggml_cl_ftrace_fused(backend_ctx, i, i + 2, "hc_post_gate");
++                i += 2;
++                continue;
++            }
++        }
+         if (!backend_ctx->disable_fusion) {
+             int act = 0; float s2 = 1.0f;
+             const int nf = ggml_opencl_can_fuse_scale_act(backend_ctx, cgraph, i, &act, &s2);
+@@ -24628,6 +25152,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+ }
+ 
+ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
++    ggml_cl_enq_sync_mark enq_sync_mark_;
+     GGML_ASSERT(tensor->extra);
+     // the read-back a failing read or wait belongs to
+     ggml_cl_breadcrumb(((ggml_backend_opencl_device_context *) buffer->buft->device->context)->backend_ctx, tensor);
+@@ -51860,11 +52385,33 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+                         CL_CHECK(clSetKernelArg(kw,  4, sizeof(cl_mem),   &bias_b));
+                         CL_CHECK(clSetKernelArg(kw,  5, sizeof(cl_ulong), &bias_o));
+                         CL_CHECK(clSetKernelArg(kw,  6, sizeof(int),      &bias_h));
+-                        CL_CHECK(clSetKernelArg(kw,  7, sizeof(cl_mem),   &extrad->data_device));
+-                        CL_CHECK(clSetKernelArg(kw,  8, sizeof(cl_ulong), &offsetd));
++                        // the hc mixer's epilogue (node loop): the row scaled where the SCALE node lives, and
++                        // the SiLU of its first elements where the SILU node lives; this node's own row is not written
++                        cl_mem out_b = extrad->data_device; cl_ulong out_o = offsetd;
++                        cl_mem act_b = extrad->data_device; cl_ulong act_o = offsetd;
++                        float epi_scale = 1.0f; int epi_n_act = 0, epi = 0;
++                        if (backend_ctx->mv_epi_on && bias_h == 0) {
++                            const ggml_tensor * ts = backend_ctx->mv_epi_scaled;
++                            const ggml_tensor * ta = backend_ctx->mv_epi_act;
++                            out_b = ((ggml_tensor_extra_cl *) ts->extra)->data_device;
++                            out_o = ((ggml_tensor_extra_cl *) ts->extra)->offset + ts->view_offs;
++                            act_b = ((ggml_tensor_extra_cl *) ta->extra)->data_device;
++                            act_o = ((ggml_tensor_extra_cl *) ta->extra)->offset + ta->view_offs;
++                            epi_scale = backend_ctx->mv_epi_scale;
++                            epi_n_act = (int) ggml_nelements(ta);
++                            epi = 1;
++                            backend_ctx->mv_epi_used = true;
++                        }
++                        CL_CHECK(clSetKernelArg(kw,  7, sizeof(cl_mem),   &out_b));
++                        CL_CHECK(clSetKernelArg(kw,  8, sizeof(cl_ulong), &out_o));
+                         CL_CHECK(clSetKernelArg(kw,  9, sizeof(int),      &ne01));
+                         CL_CHECK(clSetKernelArg(kw, 10, sizeof(int),      &nb_row));
+                         CL_CHECK(clSetKernelArg(kw, 11, sizeof(int),      &nb_slice));
++                        CL_CHECK(clSetKernelArg(kw, 12, sizeof(float),    &epi_scale));
++                        CL_CHECK(clSetKernelArg(kw, 13, sizeof(cl_mem),   &act_b));
++                        CL_CHECK(clSetKernelArg(kw, 14, sizeof(cl_ulong), &act_o));
++                        CL_CHECK(clSetKernelArg(kw, 15, sizeof(int),      &epi_n_act));
++                        CL_CHECK(clSetKernelArg(kw, 16, sizeof(int),      &epi));
+                         size_t wgws[2] = { (size_t) 16 * nslices, (size_t) ngroups };
+                         size_t wlws[2] = { (size_t) 16 * nslices, 1 };
+                         backend_ctx->enqueue_ndrange_kernel(kw, 2, wgws, wlws, dst);
+@@ -51873,6 +52420,43 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+                 }
+             }
+ 
++            // the hc mixer's up projection (node loop: mv_hc_pre): a sub-group takes one output element and
++            // the four stream rows that feed it, in the flat kernel's own block order, then mixes them with
++            // the normed streams as DSV4_HC_PRE does; the gate rows themselves are not written
++            if (backend_ctx->mv_pre_on && backend_ctx->gpu_family == INTEL && backend_ctx->kernel_mul_mv_q8_0_f32_hcpre != nullptr &&
++                !backend_ctx->mm_bias_on && src1t == GGML_TYPE_F32 && ne11 == 1 && ne12 == 1 && ne13 == 1 && ne02 == 1 && ne03 == 1 &&
++                ne00 % 32 == 0 && src0->view_offs == 0 && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) &&
++                ggml_cl_is_q8_0_soa(src0) && nb01 % ggml_type_size(GGML_TYPE_Q8_0) == 0) {
++                const ggml_tensor * pre = backend_ctx->mv_pre_node;
++                const ggml_tensor * xs  = pre->src[0];
++                const int n_embd = (int) xs->ne[0];
++                if (ne01 == 4 * n_embd && n_embd % 2 == 0) {
++                    cl_kernel kp = backend_ctx->kernel_mul_mv_q8_0_f32_hcpre;
++                    const int   nb_row = (int) (nb01 / ggml_type_size(GGML_TYPE_Q8_0));
++                    const float pscale = ggml_get_op_params_f32(pre, 0);
++                    ggml_tensor_extra_cl * ex = (ggml_tensor_extra_cl *) xs->extra;
++                    ggml_tensor_extra_cl * ep = (ggml_tensor_extra_cl *) pre->extra;
++                    const cl_ulong offx = ex->offset + xs->view_offs, offp = ep->offset + pre->view_offs;
++                    CL_CHECK(clSetKernelArg(kp,  0, sizeof(cl_mem),   &extra0_q8_0->q));
++                    CL_CHECK(clSetKernelArg(kp,  1, sizeof(cl_mem),   &extra0_q8_0->d));
++                    CL_CHECK(clSetKernelArg(kp,  2, sizeof(cl_mem),   &extra1->data_device));
++                    CL_CHECK(clSetKernelArg(kp,  3, sizeof(cl_ulong), &offset1));
++                    CL_CHECK(clSetKernelArg(kp,  4, sizeof(cl_mem),   &ex->data_device));
++                    CL_CHECK(clSetKernelArg(kp,  5, sizeof(cl_ulong), &offx));
++                    CL_CHECK(clSetKernelArg(kp,  6, sizeof(cl_mem),   &ep->data_device));
++                    CL_CHECK(clSetKernelArg(kp,  7, sizeof(cl_ulong), &offp));
++                    CL_CHECK(clSetKernelArg(kp,  8, sizeof(int),      &ne00));
++                    CL_CHECK(clSetKernelArg(kp,  9, sizeof(int),      &n_embd));
++                    CL_CHECK(clSetKernelArg(kp, 10, sizeof(int),      &nb_row));
++                    CL_CHECK(clSetKernelArg(kp, 11, sizeof(float),    &pscale));
++                    size_t pgws[1] = { (size_t) n_embd * 16 };
++                    size_t plws[1] = { 32 };
++                    backend_ctx->enqueue_ndrange_kernel(kp, 1, pgws, plws, dst);
++                    backend_ctx->mv_pre_used = true;
++                    return;
++                }
++            }
++
+             ggml_cl_downgrade_mv(backend_ctx, src0, src1);
+             kernel = backend_ctx->kernel_mul_mv_q8_0_f32_flat;
+ 
+@@ -59302,6 +59886,13 @@ static void ggml_cl_argsort(ggml_backend_t backend, const ggml_tensor * src0, co
+ }
+ 
+ static void ggml_cl_dsv4_hc(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
++    ggml_cl_dsv4_hc_ex(backend, src0, src1, dst, nullptr, 0.0f);
++}
++
++// post_raw (hc_post only): the scatter weights before their gate; the kernel computes post_s2 * sigmoid(raw)
++// itself (the node loop's hc_post_gate fusion) and reads no post tensor
++static void ggml_cl_dsv4_hc_ex(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
++                               const ggml_tensor * post_raw, float post_s2) {
+     auto * backend_ctx = (ggml_backend_opencl_context *) backend->context;
+     const bool pre = dst->op == GGML_OP_DSV4_HC_PRE;
+     const bool vec = !pre && src0->ne[0] % 4 == 0 && src0->nb[0] == sizeof(float) && src1->nb[0] == sizeof(float);
+@@ -59309,7 +59900,7 @@ static void ggml_cl_dsv4_hc(ggml_backend_t backend, const ggml_tensor * src0, co
+ 
+     cl_uint arg = 0;
+     for (int i = 0; i < (pre ? 2 : 4); ++i) {
+-        const ggml_tensor * src = dst->src[i];
++        const ggml_tensor * src = (i == 2 && post_raw != nullptr) ? post_raw : dst->src[i];
+         auto * extra = src ? (ggml_tensor_extra_cl *) src->extra : nullptr;
+         const cl_mem buffer = extra ? extra->data_device : nullptr;
+         const cl_ulong offset = src ? extra->offset + src->view_offs : 0;
+@@ -59334,6 +59925,10 @@ static void ggml_cl_dsv4_hc(ggml_backend_t backend, const ggml_tensor * src0, co
+         const cl_int gated = ggml_get_op_params_i32(dst, 1);
+         CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(float), &scale));
+         CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_int), &gated));
++    } else {
++        const cl_int post_act = post_raw != nullptr ? 1 : 0;
++        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_int), &post_act));
++        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(float), &post_s2));
+     }
+ 
+     const size_t n_work = (size_t) n_embd / (vec ? 4 : 1);
+diff --git a/ggml/src/ggml-opencl/kernels/dsv4_hc.cl b/ggml/src/ggml-opencl/kernels/dsv4_hc.cl
+index 164ab1d..b1de1e0 100644
+--- a/ggml/src/ggml-opencl/kernels/dsv4_hc.cl
++++ b/ggml/src/ggml-opencl/kernels/dsv4_hc.cl
+@@ -73,7 +73,9 @@ kernel void kernel_dsv4_hc_post(
+         global char * dst,
+         ulong offset_dst,
+         long n_embd,
+-        long n_hc
++        long n_hc,
++        int post_act,
++        float post_s2
+ ) {
+     const size_t i = get_global_id(0) * HC_VEC;
+     const size_t h = get_global_id(1);
+@@ -83,7 +85,10 @@ kernel void kernel_dsv4_hc_post(
+     }
+ 
+     const hc_float xv = HC_LOAD(x + offset_x + i*nbx0 + t*nbx1);
+-    const float pv = *(global const float *) (post + offset_p + h*nbp0 + t*nbp1);
++    float pv = *(global const float *) (post + offset_p + h*nbp0 + t*nbp1);
++    if (post_act) {
++        pv = post_s2 / (1.0f + exp(-pv));   // the scatter weights' gate, as the scale_act kernel computes it
++    }
+     residual += offset_r + i*nbr0 + t*nbr2;
+ 
+     hc_float sum = xv * pv;
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_l4_lm.cl b/ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_l4_lm.cl
+index e15561f..77d8b4c 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_l4_lm.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_l4_lm.cl
+@@ -325,6 +325,58 @@ kernel void kernel_sum_slices_f32(
+     dst[i] = has_bias ? s + bias[i] : s;
+ }
+ 
++// The shared expert's epilogue as one launch: g = sigmoid(dot(w, x)) over K values, dst = b + a * g.
++// One work-group of K/4 lanes. The dot is the split-K kernel's above for one output row and 64-element
++// slices: a lane holds one float4 product sum, 16 lanes reduce as a tree, lane 0 adds the slices in
++// order (kernel_sum_slices_f32). Every read of w and x is before the first write. The product and the
++// sum of the epilogue are not contracted: they are two launches' values otherwise.
++kernel void kernel_shexp_gate_add(
++    global const float * w, ulong offw,
++    global const float * x, ulong offx,
++    global const float * a, ulong offa,
++    global const float * b, ulong offb,
++    global float * dst, ulong offd,
++    int n)
++{
++    w   = (global const float *)((global const char *) w + offw);
++    x   = (global const float *)((global const char *) x + offx);
++    a   = (global const float *)((global const char *) a + offa);
++    b   = (global const float *)((global const char *) b + offb);
++    dst = (global float *)((global char *) dst + offd);
++
++    const uint lane = get_local_id(0);
++    const uint W    = get_local_size(0);
++
++    local float red[1024];
++    local float gate[1];
++    {
++        const float4 wv = vload4(lane, w);
++        const float4 xv = vload4(lane, x);
++        float acc = 0.0f;
++        acc += wv.s0*xv.s0 + wv.s1*xv.s1 + wv.s2*xv.s2 + wv.s3*xv.s3;
++        red[lane] = acc;
++    }
++    barrier(CLK_LOCAL_MEM_FENCE);
++    const uint l16 = lane & 15u;
++    for (uint s = 8; s > 0; s >>= 1) {
++        if (l16 < s) red[lane] += red[lane + s];
++        barrier(CLK_LOCAL_MEM_FENCE);
++    }
++    if (lane == 0) {
++        float sum = 0.0f;
++        for (uint k = 0; k < W; k += 16) {
++            sum += red[k];
++        }
++        gate[0] = 1.0f / (1.0f + exp(-sum));
++    }
++    barrier(CLK_LOCAL_MEM_FENCE);
++    const float g = gate[0];
++    for (uint i = lane; i < (uint) n; i += W) {
++        volatile float p = a[i] * g;   // a launch's value in the unfused chain: never contracted into the sum
++        dst[i] = b[i] + p;
++    }
++}
++
+ // Reuse each weight row across the narrow batch, with one accumulator per column.
+ kernel void kernel_gemv_f32_f32_mcr(
+     global const float * src0, ulong offset0,
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl b/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl
+index 1dd7f10..b146abd 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl
+@@ -295,7 +295,12 @@ kernel void kernel_mul_mv_q8_0_f32_rowsplit(
+     ulong         offsetd,
+     int           ne01,
+     int           nb_row,     // q8_0 blocks a weight row
+-    int           nblocks)    // blocks a slice
++    int           nblocks,    // blocks a slice
++    float         epi_scale,  // epi: the row times this ...
++    global char * dst_act,    // ... and the SiLU of its first n_act elements here
++    ulong         offset_act,
++    int           n_act,
++    int           epi)
+ {
+     src1 = (global char*)((global char*)src1 + offset1);
+     dst  = (global char*)((global char*)dst  + offsetd);
+@@ -395,18 +400,146 @@ kernel void kernel_mul_mv_q8_0_f32_rowsplit(
+             acc += part[k];
+         }
+         global float * dst_f32 = (global float *) dst;
+-        if (first_row + 0 < ne01) {
+-            dst_f32[first_row + 0] = has_bias ? acc.s0 + bias_f32[first_row + 0] : acc.s0;
+-        }
+-        if (first_row + 1 < ne01) {
+-            dst_f32[first_row + 1] = has_bias ? acc.s1 + bias_f32[first_row + 1] : acc.s1;
++        global float * act_f32 = (global float *) ((global char *) dst_act + offset_act);
++        const float o[4] = { acc.s0, acc.s1, acc.s2, acc.s3 };
++        for (int r = 0; r < 4; ++r) {
++            const int row = first_row + r;
++            if (row < ne01) {
++                float v = has_bias ? o[r] + bias_f32[row] : o[r];
++                if (epi) {
++                    v = v * epi_scale;
++                    if (row < n_act) {
++                        act_f32[row] = v / (1.0f + exp(-v));
++                    }
++                }
++                dst_f32[row] = v;
++            }
+         }
+-        if (first_row + 2 < ne01) {
+-            dst_f32[first_row + 2] = has_bias ? acc.s2 + bias_f32[first_row + 2] : acc.s2;
+-        }
+-        if (first_row + 3 < ne01) {
+-            dst_f32[first_row + 3] = has_bias ? acc.s3 + bias_f32[first_row + 3] : acc.s3;
++    }
++}
++// The hc mixer's up projection with the gated pre-mix (DSV4_HC_PRE, four streams) in the launch: output
++// element i needs the rows i, i + n_embd, i + 2 n_embd, i + 3 n_embd of the product. A sub-group takes
++// those four rows (the flat kernel takes four neighbours), walks them in the flat kernel's block order,
++// and lane 0 writes scale * sum_h x[i, h] * sigmoid(row_h), the op's own formula and order.
++REQD_SUBGROUP_SIZE_16
++kernel void kernel_mul_mv_q8_0_f32_hcpre(
++    global char * src0_q,
++    global half * src0_d,
++    global char * src1,
++    ulong         offset1,
++    global char * xs,
++    ulong         offsetx,
++    global char * dst,
++    ulong         offsetd,
++    int           ne00,
++    int           n_embd,
++    int           nb_row,     // q8_0 blocks a weight row
++    float         scale)
++{
++    global float * y = (global float *) (src1 + offset1);
++    global const float * x = (global const float *) (xs + offsetx);
++
++    const int nb = ne00/QK8_0;
++    const int i  = min((int) (get_group_id(0)*N_SG_Q8_0 + get_sub_group_id()), n_embd - 1);
++
++    const ulong b0 = (ulong) (i + 0*n_embd) * (ulong) nb_row;
++    const ulong b1 = (ulong) (i + 1*n_embd) * (ulong) nb_row;
++    const ulong b2 = (ulong) (i + 2*n_embd) * (ulong) nb_row;
++    const ulong b3 = (ulong) (i + 3*n_embd) * (ulong) nb_row;
++    global char * ax0 = src0_q + b0*QK8_0; global half * ad0 = src0_d + b0;
++    global char * ax1 = src0_q + b1*QK8_0; global half * ad1 = src0_d + b1;
++    global char * ax2 = src0_q + b2*QK8_0; global half * ad2 = src0_d + b2;
++    global char * ax3 = src0_q + b3*QK8_0; global half * ad3 = src0_d + b3;
++
++    const short ix = get_sub_group_local_id()/4;
++    const short il = get_sub_group_local_id()%4;
++
++    global float * yb = y + ix*QK8_0 + il*NB_Q8_0;
++
++    float8 yl;
++    float8 qv;
++    float4 sumf = 0.f;
++    float  sumq = 0.f;
++    global char * qs;
++
++    for (int ib = ix; ib < nb; ib += N_SIMDWIDTH/4) {
++        yl = vload8(0, yb);
++
++        qs = ax0 + ib*sizeof(char)*QK8_0 + il*NB_Q8_0;
++        qv = convert_float8(vload8(0, qs));
++        sumq = 0;
++        sumq += qv.s0*yl.s0;
++        sumq += qv.s1*yl.s1;
++        sumq += qv.s2*yl.s2;
++        sumq += qv.s3*yl.s3;
++        sumq += qv.s4*yl.s4;
++        sumq += qv.s5*yl.s5;
++        sumq += qv.s6*yl.s6;
++        sumq += qv.s7*yl.s7;
++        sumf.s0 += sumq*ad0[ib];
++
++        qs = ax1 + ib*sizeof(char)*QK8_0 + il*NB_Q8_0;
++        qv = convert_float8(vload8(0, qs));
++        sumq = 0;
++        sumq += qv.s0*yl.s0;
++        sumq += qv.s1*yl.s1;
++        sumq += qv.s2*yl.s2;
++        sumq += qv.s3*yl.s3;
++        sumq += qv.s4*yl.s4;
++        sumq += qv.s5*yl.s5;
++        sumq += qv.s6*yl.s6;
++        sumq += qv.s7*yl.s7;
++        sumf.s1 += sumq*ad1[ib];
++
++        qs = ax2 + ib*sizeof(char)*QK8_0 + il*NB_Q8_0;
++        qv = convert_float8(vload8(0, qs));
++        sumq = 0;
++        sumq += qv.s0*yl.s0;
++        sumq += qv.s1*yl.s1;
++        sumq += qv.s2*yl.s2;
++        sumq += qv.s3*yl.s3;
++        sumq += qv.s4*yl.s4;
++        sumq += qv.s5*yl.s5;
++        sumq += qv.s6*yl.s6;
++        sumq += qv.s7*yl.s7;
++        sumf.s2 += sumq*ad2[ib];
++
++        qs = ax3 + ib*sizeof(char)*QK8_0 + il*NB_Q8_0;
++        qv = convert_float8(vload8(0, qs));
++        sumq = 0;
++        sumq += qv.s0*yl.s0;
++        sumq += qv.s1*yl.s1;
++        sumq += qv.s2*yl.s2;
++        sumq += qv.s3*yl.s3;
++        sumq += qv.s4*yl.s4;
++        sumq += qv.s5*yl.s5;
++        sumq += qv.s6*yl.s6;
++        sumq += qv.s7*yl.s7;
++        sumf.s3 += sumq*ad3[ib];
++
++        yb += N_SIMDWIDTH*NB_Q8_0;
++    }
++
++    const float4 tot = (float4)(
++        sub_group_reduce_add(sumf.s0),
++        sub_group_reduce_add(sumf.s1),
++        sub_group_reduce_add(sumf.s2),
++        sub_group_reduce_add(sumf.s3)
++    );
++
++    if (get_sub_group_local_id() == 0) {
++        // the stream loop keeps a count the compiler does not know (the kernels are built with relaxed
++        // math: a loop of four known steps is unrolled and its sum regrouped), so the mix is evaluated in
++        // kernel_dsv4_hc_pre's order
++        const long n_hc = 4 * (long) ((nb_row * QK8_0) / ne00);
++        float sum = 0.0f;
++        for (long h = 0; h < n_hc; ++h) {
++            const float xv = x[i + h*n_embd];
++            float wv = h == 0 ? tot.s0 : (h == 1 ? tot.s1 : (h == 2 ? tot.s2 : tot.s3));
++            wv = 1.0f / (1.0f + exp(-wv));
++            sum += xv * wv;
+         }
++        ((global float *) (dst + offsetd))[i] = scale * sum;
+     }
+ }
+ #endif
+diff --git a/ggml/src/ggml-opencl/kernels/rms_norm.cl b/ggml/src/ggml-opencl/kernels/rms_norm.cl
+index 68811bb..789a812 100644
+--- a/ggml/src/ggml-opencl/kernels/rms_norm.cl
++++ b/ggml/src/ggml-opencl/kernels/rms_norm.cl
+@@ -645,3 +645,184 @@ kernel void kernel_ngpt_slerp_f32(
+         y[i] = (t*r2)*s2;
+     }
+ }
++
++//------------------------------------------------------------------------------
++// hc combine (identity form, one token, four streams) + grouped rms_norm + mul
++// (norm weight), one work-group of n_embd/4 lanes. A lane holds one float4 of
++// each stream: c_h = x * w_h + r_h is written as the combined stream, then normed
++// as kernel_rms_norm_mul norms it (a float4 a lane, the sub-group sums, then the
++// sum over the sub-groups in a 32-wide reduce), y_h = (c_h * scale_h) * f_h.
++// w_h = post_s2 * sigmoid(raw_h) when post_act. Every read of x, r and raw is
++// before the first barrier and y is written behind the last one, so y may lie
++// on them.
++//------------------------------------------------------------------------------
++#ifdef INTEL_GPU
++REQD_SUBGROUP_SIZE_32
++kernel void kernel_hc_post_rms_norm_mul_1wg(
++        global const char * xb,
++        ulong offx,
++        global const char * rb,
++        ulong offr,
++        global const char * pb,
++        ulong offp,
++        ulong nbp0,
++        global const char * fb,
++        ulong offf,
++        global char * cb,
++        ulong offc,
++        global char * db,
++        ulong offd,
++        int n_embd,
++        int n_f1,
++        float eps,
++        int post_act,
++        float post_s2,
++        local float * sum       // 4 * 32 floats
++) {
++    const int sgl = get_sub_group_local_id();
++    const int sg  = get_sub_group_id();
++    if (sg == 0) {
++        sum[0*32 + sgl] = 0.0f;
++        sum[1*32 + sgl] = 0.0f;
++        sum[2*32 + sgl] = 0.0f;
++        sum[3*32 + sgl] = 0.0f;
++    }
++
++    const int   i00 = get_local_id(0);
++    const ulong row = (ulong) n_embd * sizeof(float);
++
++    const float4 xv = ((global const float4 *) (xb + offx))[i00];
++    float4 v[4];
++    float  sq[4];
++    for (int h = 0; h < 4; ++h) {
++        float pv = *(global const float *) (pb + offp + (ulong) h * nbp0);
++        if (post_act) {
++            pv = post_s2 / (1.0f + exp(-pv));
++        }
++        // kernel_dsv4_hc_post's own shape: the product is used on both sides of a branch the compiler
++        // cannot decide, so it stays a product and the residual is added to it (never one multiply-add)
++        float4 t = xv * pv;
++        if (post_act > 1) {
++            for (int s = 1; s < post_act; ++s) {
++                t += ((global const float4 *) (rb + offr + (ulong) s * row))[i00] * pv;
++            }
++        } else {
++            t += ((global const float4 *) (rb + offr + (ulong) h * row))[i00];
++        }
++        ((global float4 *) (cb + offc + (ulong) h * row))[i00] = t;
++        v[h] = t;
++        float sumf = 0;
++        sumf += dot(t, t);
++        sq[h] = sub_group_reduce_add(sumf);
++    }
++
++    barrier(CLK_LOCAL_MEM_FENCE);
++
++    if (sgl == 0) {
++        sum[0*32 + sg] = sq[0];
++        sum[1*32 + sg] = sq[1];
++        sum[2*32 + sg] = sq[2];
++        sum[3*32 + sg] = sq[3];
++    }
++
++    barrier(CLK_LOCAL_MEM_FENCE);
++
++    for (int h = 0; h < 4; ++h) {
++        float sumf = sum[h*32 + sgl];
++        sumf = sub_group_reduce_add(sumf);
++        float mean  = sumf / n_embd;
++        float scale = 1.0f/sqrt(mean + eps);
++        const float4 fv = ((global const float4 *) (fb + offf + (ulong) (h % n_f1) * row))[i00];
++        // the combined stream is read back behind the barriers: the norm's product is then of a loaded
++        // value, as in kernel_rms_norm_mul (the kernels are built with relaxed math, which regroups by form)
++        const float4 cv = ((global const float4 *) (cb + offc + (ulong) h * row))[i00];
++        ((global float4 *) (db + offd + (ulong) h * row))[i00] = (cv * scale) * fv;
++    }
++}
++#endif
++
++//------------------------------------------------------------------------------
++// The same with a work-group a stream, kernel_rms_norm_mul's own layout and
++// order: work-group h combines its stream (c = x * w_h + r_h, written as the
++// combined stream), sums the squares as that kernel does, and writes
++// y = (c * scale) * f with c read back. Its residual stream is read before the
++// first barrier and its normed stream written behind the last, so the normed
++// streams may lie exactly on the residual streams.
++//------------------------------------------------------------------------------
++#ifdef INTEL_GPU
++REQD_SUBGROUP_SIZE_32
++kernel void kernel_hc_post_rms_norm_mul(
++        global const char * xb,
++        ulong offx,
++        global const char * rb,
++        ulong offr,
++        global const char * pb,
++        ulong offp,
++        ulong nbp0,
++        global const char * fb,
++        ulong offf,
++        global char * cb,
++        ulong offc,
++        global char * db,
++        ulong offd,
++        int n_embd,
++        int n_f1,
++        float eps,
++        int post_act,
++        float post_s2,
++        local float * sum       // 32 floats of the 4 * 32 given
++) {
++    if (get_sub_group_id() == 0) {
++        sum[get_sub_group_local_id()] = 0.0f;
++    }
++
++    const int   h   = get_group_id(0);
++    const ulong row = (ulong) n_embd * sizeof(float);
++
++    float pv = *(global const float *) (pb + offp + (ulong) h * nbp0);
++    if (post_act) {
++        pv = post_s2 / (1.0f + exp(-pv));
++    }
++
++    global const float4 * x = (global const float4 *) (xb + offx);
++    global const float4 * r = (global const float4 *) (rb + offr + (ulong) h * row);
++    global float4 * c = (global float4 *) (cb + offc + (ulong) h * row);
++
++    float sumf = 0;
++    for (int i00 = get_local_id(0); i00 < n_embd/4; i00 += get_local_size(0)) {
++        // kernel_dsv4_hc_post's own shape: the product is used on both sides of a branch the compiler
++        // cannot decide, so it stays a product and the residual is added to it (never one multiply-add)
++        float4 t = x[i00] * pv;
++        if (post_act > 1) {
++            for (int s = 1; s < post_act; ++s) {
++                t += r[i00 + s] * pv;
++            }
++        } else {
++            t += r[i00];
++        }
++        c[i00] = t;
++        sumf += dot(t, t);
++    }
++    sumf = sub_group_reduce_add(sumf);
++
++    barrier(CLK_LOCAL_MEM_FENCE);
++
++    if (get_sub_group_local_id() == 0) {
++        sum[get_sub_group_id()] = sumf;
++    }
++
++    barrier(CLK_LOCAL_MEM_FENCE);
++
++    sumf = sum[get_sub_group_local_id()];
++    sumf = sub_group_reduce_add(sumf);
++
++    float mean  = sumf / n_embd;
++    float scale = 1.0f/sqrt(mean + eps);
++
++    global const float4 * f = (global const float4 *) (fb + offf + (ulong) (h % n_f1) * row);
++    global float4 * y = (global float4 *) (db + offd + (ulong) h * row);
++    for (int i00 = get_local_id(0); i00 < n_embd/4; i00 += get_local_size(0)) {
++        y[i00] = (c[i00] * scale) * f[i00];
++    }
++}
++#endif
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index b558a46..8a7a6dd 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -1691,6 +1691,14 @@ struct test_case {
+                 // stated before the card run, and a passing line must carry the number it passed with
+                 printf("[%s] nmse = %.3g (bound %.3g) ", ggml_op_desc(t1), err, ud->tc->max_err(ud->backend1));
+             }
++            {
++                // GGML_TEST_PRINT_NMSE=1: every case prints its error against the CPU to 12 digits (two runs
++                // of a case with the same line computed the same values: a fused form against its chain)
++                static const bool print_nmse = getenv("GGML_TEST_PRINT_NMSE") != nullptr;
++                if (print_nmse) {
++                    printf("[%s] nmse12 = %.12e ", ggml_op_desc(t1), err);
++                }
++            }
+             if (err > ud->tc->max_err(ud->backend1)) {
+                 printf("[%s] ERR = %.9f > %.9f ", ggml_op_desc(t1), err, ud->tc->max_err(ud->backend1));
+                 //for (int i = 0; i < (int) f1.size(); i++) {
+@@ -4248,6 +4256,153 @@ struct test_sigmoid_scale : public test_case {
+     }
+ };
+ 
++// the hc mixer's down projection as qwen4exp builds it: one q8_0 product for the down rows and the inject
++// rows, scaled by 1/hc, SiLU of the down rows, 2*sigmoid of the inject rows. OpenCL runs product, scale
++// and SiLU as one launch on its in-group K split arm (mv_scale_act).
++struct test_hc_down_act : public test_case {
++    const int64_t k;
++    const int64_t n_lo;
++    const int64_t hc;
++
++    std::string vars() override {
++        return VARS_TO_STR3(k, n_lo, hc);
++    }
++
++    test_hc_down_act(int64_t k = 8192, int64_t n_lo = 256, int64_t hc = 4) : k(k), n_lo(n_lo), hc(hc) {}
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "HC_DOWN_ACT";
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    double max_nmse_err() override {
++        return 1e-4;   // the q8_0 matvec against the CPU: 2e-5 seen with the fusion off (the K sum is grouped differently)
++    }
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, n_lo + hc);
++        ggml_set_name(w, "w");
++        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
++        ggml_set_param(x);
++        ggml_set_name(x, "x");
++        ggml_tensor * row    = ggml_scale(ctx, ggml_mul_mat(ctx, w, x), 1.0f / (float) hc);
++        ggml_tensor * lo     = ggml_view_2d(ctx, row, n_lo, 1, row->nb[1], 0);
++        ggml_tensor * inject = ggml_view_2d(ctx, row, hc, 1, row->nb[1], ggml_row_size(row->type, n_lo));
++        lo = ggml_silu(ctx, lo);
++        ggml_tensor * g   = ggml_scale(ctx, ggml_sigmoid(ctx, inject), 2.0f);
++        ggml_tensor * out = ggml_concat(ctx, lo, g, 0);
++        ggml_set_name(out, "out");
++        return out;
++    }
++};
++
++// the hc mixer's up projection and gated pre-mix as qwen4exp builds them: gate = W_up lo over 4 * n_embd
++// rows, mixed = 1/hc * sum_h x[i, h] * sigmoid(gate[i, h]). OpenCL runs both as one launch (mv_hc_pre).
++struct test_hc_up_pre : public test_case {
++    const int64_t k;
++    const int64_t n_embd;
++
++    std::string vars() override {
++        return VARS_TO_STR2(k, n_embd);
++    }
++
++    test_hc_up_pre(int64_t k = 256, int64_t n_embd = 2048) : k(k), n_embd(n_embd) {}
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "HC_UP_PRE";
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    double max_nmse_err() override {
++        return 1e-4;   // the q8_0 matvec against the CPU: 9e-6 seen with the fusion off
++    }
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        const int64_t hc = 4;
++        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, hc * n_embd);
++        ggml_set_name(w, "w");
++        ggml_tensor * lo0 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
++        ggml_set_param(lo0);
++        ggml_set_name(lo0, "lo");
++        ggml_tensor * x0 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc * n_embd, 1);
++        ggml_set_name(x0, "x");
++        // computed inputs, as in the model (the SiLU of the down rows, the normed streams)
++        ggml_tensor * lo   = ggml_silu(ctx, lo0);
++        ggml_tensor * xn   = ggml_scale(ctx, x0, 0.75f);
++        ggml_tensor * gate = ggml_mul_mat(ctx, w, lo);
++        ggml_tensor * out  = ggml_dsv4_hc_pre_gated(ctx,
++                ggml_reshape_3d(ctx, xn,   n_embd, hc, 1),
++                ggml_reshape_3d(ctx, gate, n_embd, hc, 1), 1.0f / (float) hc);
++        ggml_set_name(out, "out");
++        return out;
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
++            if (strcmp(ggml_get_name(t), "w") == 0) {
++                init_tensor_uniform(t, -0.2f, 0.2f);   // the gate stays where the sigmoid is not flat
++            } else {
++                init_tensor_uniform(t);
++            }
++        }
++    }
++};
++
++// the shared expert's epilogue: out = b + a * sigmoid(w . x). OpenCL runs the four nodes as one launch
++// (shexp_gate_add) for a K of 1024..4096 in 64-element slices.
++struct test_shexp_gate_add : public test_case {
++    const int64_t k;
++    const int64_t n;
++    const bool    swap;
++
++    std::string vars() override {
++        return VARS_TO_STR3(k, n, swap);
++    }
++
++    test_shexp_gate_add(int64_t k = 2048, int64_t n = 2048, bool swap = false) : k(k), n(n), swap(swap) {}
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "SHEXP_GATE_ADD";
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
++        ggml_set_name(w, "w");
++        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
++        ggml_set_param(x);
++        ggml_set_name(x, "x");
++        ggml_tensor * a0 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, 1);
++        ggml_set_name(a0, "a0");
++        ggml_tensor * b0 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, 1);
++        ggml_set_name(b0, "b0");
++        // computed rows, as in the model (the shared expert's output, the routed experts' sum)
++        ggml_tensor * a = ggml_scale(ctx, a0, 0.5f);
++        ggml_tensor * b = ggml_scale(ctx, b0, 1.5f);
++        ggml_tensor * g = ggml_sigmoid(ctx, ggml_mul_mat(ctx, w, x));
++        ggml_tensor * gated = swap ? ggml_mul(ctx, a, g) : ggml_mul(ctx, a, g);
++        ggml_tensor * out   = swap ? ggml_add(ctx, gated, b) : ggml_add(ctx, b, gated);
++        ggml_set_name(out, "out");
++        return out;
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
++            if (strcmp(ggml_get_name(t), "w") == 0) {
++                init_tensor_uniform(t, -0.06f, 0.06f);   // the dot stays where the sigmoid is not flat
++            } else {
++                init_tensor_uniform(t);
++            }
++        }
++    }
++};
++
+ struct test_scale : public test_case {
+     const ggml_type type;
+     const std::array<int64_t, 4> ne;
+@@ -5977,6 +6132,88 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
+     }
+ };
+ 
++// the hc combine as qwen4exp builds it: the inject rows are a slice of the scaled down-projection row,
++// the scatter weights 2*sigmoid of them. OpenCL computes the gate inside the op's launch (hc_post_gate).
++struct test_dsv4_hc_post_inject : public test_dsv4_hc {
++    const int64_t n_embd;
++    const int64_t n_tokens;
++    const int64_t n_lo;
++    const bool    identity;
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "HC_POST_INJECT";
++    }
++
++    std::string vars() override {
++        return VARS_TO_STR4(n_embd, n_tokens, n_lo, identity);
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    test_dsv4_hc_post_inject(int64_t n_embd = 2048, int64_t n_tokens = 1, int64_t n_lo = 256, bool identity = true)
++        : n_embd(n_embd), n_tokens(n_tokens), n_lo(n_lo), identity(identity) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
++        ggml_set_name(x, "x");
++        ggml_tensor * residual = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
++        ggml_set_name(residual, "residual");
++        ggml_tensor * gate = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_lo + hc, n_tokens);
++        ggml_set_name(gate, "gate");
++        ggml_tensor * row    = ggml_scale(ctx, gate, 1.0f / (float) hc);
++        ggml_tensor * inject = ggml_view_2d(ctx, row, hc, n_tokens, row->nb[1], ggml_row_size(row->type, n_lo));
++        ggml_tensor * w      = ggml_scale(ctx, ggml_sigmoid(ctx, inject), 2.0f);
++        ggml_tensor * comb = nullptr;
++        if (!identity) {
++            comb = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hc, hc, n_tokens);
++            ggml_set_name(comb, "comb");
++        }
++        out = ggml_dsv4_hc_post(ctx, x, residual, w, comb);
++        ggml_set_name(out, "out");
++        return out;
++    }
++};
++
++// the hc combine followed by the next mixer's grouped norm, as qwen4exp builds them; the combined streams
++// stay in use (the residual of the next combine). OpenCL runs the five nodes as one launch (hc_post_norm).
++struct test_hc_post_norm : public test_dsv4_hc {
++    const int64_t n_embd;
++    const int64_t n_lo;
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "HC_POST_NORM";
++    }
++
++    std::string vars() override {
++        return VARS_TO_STR2(n_embd, n_lo);
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    test_hc_post_norm(int64_t n_embd = 2048, int64_t n_lo = 256) : n_embd(n_embd), n_lo(n_lo) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, 1);
++        ggml_set_name(x, "x");
++        ggml_tensor * residual = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, 1);
++        ggml_set_name(residual, "residual");
++        ggml_tensor * gate = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_lo + hc, 1);
++        ggml_set_name(gate, "gate");
++        ggml_tensor * w_norm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
++        ggml_set_name(w_norm, "weights");
++        ggml_tensor * row    = ggml_scale(ctx, gate, 1.0f / (float) hc);
++        ggml_tensor * inject = ggml_view_2d(ctx, row, hc, 1, row->nb[1], ggml_row_size(row->type, n_lo));
++        ggml_tensor * w      = ggml_scale(ctx, ggml_sigmoid(ctx, inject), 2.0f);
++        ggml_tensor * comb   = ggml_dsv4_hc_post(ctx, x, residual, w, nullptr);
++        ggml_tensor * xn     = ggml_mul(ctx, ggml_rms_norm(ctx, comb, 1e-6f), w_norm);
++        out = ggml_add(ctx, xn, comb);
++        ggml_set_name(out, "out");
++        return out;
++    }
++};
++
+ struct test_dsv4_hc_chain : public test_case {
+     const ggml_type wtype;
+     const int64_t   n_embd;
+@@ -17328,6 +17565,33 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_sigmoid_scale());             // the hc combine's gate: 4 of 260
+     test_cases.emplace_back(new test_sigmoid_scale(4, 0, 2.0f));
+     test_cases.emplace_back(new test_sigmoid_scale(2048, 64, 0.5f));
++    // the hc site and the shared expert's epilogue at Qwen4's decode shapes, and shapes the fused arms leave alone
++    test_cases.emplace_back(new test_hc_down_act(8192, 256, 4));
++    test_cases.emplace_back(new test_hc_down_act(2048, 508, 4));
++    test_cases.emplace_back(new test_hc_down_act(8192, 255, 4));    // rows no multiple of 4
++    test_cases.emplace_back(new test_hc_down_act(4096, 129, 2));
++    test_cases.emplace_back(new test_hc_down_act(1024, 256, 4));    // K below the arm: separate launches
++    test_cases.emplace_back(new test_hc_down_act(8192, 60, 4));     // rows below the arm
++    test_cases.emplace_back(new test_hc_up_pre(256, 2048));
++    test_cases.emplace_back(new test_hc_up_pre(64, 96));
++    test_cases.emplace_back(new test_hc_up_pre(2048, 128));
++    test_cases.emplace_back(new test_hc_up_pre(256, 31));     // an odd row count: separate launches
++    test_cases.emplace_back(new test_hc_post_norm(2048, 256));
++    test_cases.emplace_back(new test_hc_post_norm(128, 12));
++    test_cases.emplace_back(new test_hc_post_norm(4096, 256));
++    test_cases.emplace_back(new test_hc_post_norm(30, 256));     // no multiple of 4: the gate fusion and a separate norm
++    test_cases.emplace_back(new test_dsv4_hc_post_inject(2048, 1, 256, true));
++    test_cases.emplace_back(new test_dsv4_hc_post_inject(31, 1, 256, true));
++    test_cases.emplace_back(new test_dsv4_hc_post_inject(2048, 3, 256, true));
++    test_cases.emplace_back(new test_dsv4_hc_post_inject(128, 5, 12, false));
++    test_cases.emplace_back(new test_shexp_gate_add(2048, 2048, false));
++    test_cases.emplace_back(new test_shexp_gate_add(2048, 2048, true));
++    test_cases.emplace_back(new test_shexp_gate_add(1024, 1024, false));
++    test_cases.emplace_back(new test_shexp_gate_add(4096, 4096, false));
++    test_cases.emplace_back(new test_shexp_gate_add(3072, 100, false));
++    test_cases.emplace_back(new test_shexp_gate_add(1280, 5000, true));
++    test_cases.emplace_back(new test_shexp_gate_add(960, 960, false));     // K below the arm
++    test_cases.emplace_back(new test_shexp_gate_add(2000, 2000, false));   // K no multiple of 64
+     test_cases.emplace_back(new test_scale(GGML_TYPE_F32, {10, 10, 10, 10}, 2.0f, 1.0f));
+     test_cases.emplace_back(new test_scale(GGML_TYPE_F32, {10, 10, 10, 10}, 2.0f, 1.0f, true)); // inplace test
+     test_cases.emplace_back(new test_scale(GGML_TYPE_F32, {100, 10, 10, 10}, 2.0f, 1.0f));
+diff --git a/tests/test-opencl-fusions.cpp b/tests/test-opencl-fusions.cpp
+index 9036b0b..b58580c 100644
+--- a/tests/test-opencl-fusions.cpp
++++ b/tests/test-opencl-fusions.cpp
+@@ -62,7 +62,7 @@ struct expect {
+ 
+ static const expect k_expect[GGML_CL_FUSION_COUNT] = {
+     { "ngpt", "[[\"RMS_NORM\",\"SCALE\",\"SUB\",\"MUL\",\"ADD\",\"RMS_NORM\",\"SCALE\"]]", "GGML_OPENCL_FUSE_NGPT (default on; 0 turns it off)" },
+-    { "scale_act", "[[\"SCALE\",\"SILU\"],[\"SCALE\",\"SIGMOID\",\"SCALE\"],[\"SCALE\",\"SIGMOID\"]]", "GGML_OPENCL_FUSE_SCALE_ACT (default on; 0 turns it off)" },
++    { "scale_act", "[[\"SCALE\",\"SILU\"],[\"SCALE\",\"SIGMOID\",\"SCALE\"],[\"SCALE\",\"SIGMOID\"],[\"SIGMOID\",\"SCALE\"]]", "GGML_OPENCL_FUSE_SCALE_ACT (default on; 0 turns it off)" },
+     { "cpy_run", "[[{\"op\":\"CPY\",\"repeat\":true}]]", "GGML_OPENCL_FUSE_CPY_RUN (default on; 0 turns it off)" },
+     { "topk_moe", "[[\"SOFT_MAX\",\"ARGSORT\",\"GET_ROWS\",\"SUM_ROWS\",\"CLAMP\",\"DIV\"]]", "GGML_OPENCL_FUSE_TOPK_MOE (default on; 0 turns it off)" },
+     { "topk_moe_sigmoid", "[[\"SIGMOID\",\"ARGSORT\",\"GET_ROWS\",\"SUM_ROWS\",\"CLAMP\",\"DIV\"],[\"SIGMOID\",\"ARGSORT\",\"GET_ROWS\",\"SUM_ROWS\",\"SCALE\",\"DIV\"],[\"SIGMOID\",\"ADD\",\"ARGSORT\",\"GET_ROWS\",\"SUM_ROWS\",\"CLAMP\",\"DIV\"],[\"SIGMOID\",\"ADD\",\"ARGSORT\",\"GET_ROWS\",\"SUM_ROWS\",\"SCALE\",\"DIV\"]]", "GGML_OPENCL_FUSE_TOPK_MOE (default on; 0 turns it off)" },
+@@ -84,6 +84,11 @@ static const expect k_expect[GGML_CL_FUSION_COUNT] = {
+     { "rms_norm_scale", "[[\"RMS_NORM\",\"SCALE\"]]", "GGML_OPENCL_FUSE_0049 bit 1 (default 7: on)" },
+     { "mul_mat_glu", "[[\"MUL_MAT\",\"MUL_MAT\",\"REGLU\"],[\"MUL_MAT\",\"MUL_MAT\",\"GEGLU\"],[\"MUL_MAT\",\"MUL_MAT\",\"SWIGLU\"],[\"MUL_MAT\",\"MUL_MAT\",\"GEGLU_ERF\"],[\"MUL_MAT\",\"MUL_MAT\",\"GEGLU_QUICK\"],[\"MUL_MAT\",\"MUL_MAT\",\"SWIGLU_CLAMP\"],[\"MUL_MAT\",\"MUL_MAT\",\"SITU\"]]", "GGML_OPENCL_FUSE_MM_GLU (default on; 0 turns it off; Adreno builds only)" },
+     { "moe_route_gptoss", "[[\"ADD\",\"RESHAPE\",\"ARGSORT\",\"VIEW\",\"GET_ROWS\",\"RESHAPE\",\"SOFT_MAX\",\"RESHAPE\"]]", "GGML_OPENCL_FUSE_MOE_ROUTE_GPTOSS (default on; 0 turns it off)" },
++    { "mv_scale_act", "[[\"MUL_MAT\",\"SCALE\",\"VIEW\",\"SILU\"]]", "GGML_OPENCL_FUSE_MV_SCALE_ACT (default on; 0 turns it off)" },
++    { "hc_post_gate", "[[\"SIGMOID\",\"SCALE\",\"DSV4_HC_POST\"]]", "GGML_OPENCL_FUSE_HC_POST_GATE (default on; 0 turns it off)" },
++    { "shexp_gate_add", "[[\"MUL_MAT\",\"SIGMOID\",\"MUL\",\"ADD\"]]", "GGML_OPENCL_FUSE_SHEXP_GATE_ADD (default on; 0 turns it off)" },
++    { "mv_hc_pre", "[[\"MUL_MAT\",\"RESHAPE\",\"DSV4_HC_PRE\"]]", "GGML_OPENCL_FUSE_MV_HC_PRE (default on; 0 turns it off)" },
++    { "hc_post_norm", "[[\"SIGMOID\",\"SCALE\",\"DSV4_HC_POST\",\"RMS_NORM\",\"MUL\"]]", "GGML_OPENCL_FUSE_HC_POST_NORM (default on; 0 turns it off)" },
+ };
+ 
+ // the id a name has in this table: the checks name a fusion, never a number
