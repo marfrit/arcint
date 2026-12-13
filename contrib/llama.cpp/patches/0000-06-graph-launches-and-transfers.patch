@@ -3889,7 +3889,7 @@ index 000000000..03d59a112
 +
 +    // mxfp4: the image is created only inside the allowed branch, and the
 +    // refused branch leaves q_img null (the Intel kernels read the q buffer)
-+    const std::string mxfp4_anchor = "// Create image for Q, unless the DG2 + LEO bound refuses it.";
++    const std::string mxfp4_anchor = "// Create image for Q on Adreno only, unless the DG2 + LEO bound refuses it.";
 +    const size_t mx = src.find(mxfp4_anchor);
 +    CHECK(mx != std::string::npos, "mxfp4 image site has the guard comment");
 +    if (mx != std::string::npos) {
