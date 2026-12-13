@@ -71,6 +71,7 @@ extern "C" int stbi_info_from_memory(unsigned char const* buffer, int len, int* 
 #include "exec/llama_spec.h"
 #include "exec/dspark_ring.h"   // dspark_shortlist_resolve
 #include "exec/llama_toolgrammar.h"
+#include "exec/logits_argmax_scope.h"   // the argmax-only flag of one decode call
 #include "exec/spec_depth.h"   // --llama-mtp-depth-max
 #include "exec/verify_walk.h"
 #include "util/log.h"
@@ -2374,11 +2375,14 @@ public:
             int        best = -1;
             {
                 std::lock_guard<std::mutex> lk(mu_);
+                // the argmax-only flag is this scope's: a decode that throws leaves it cleared (a cost, not a
+                // wrong value; llama_get_logits_late still returns the row)
+                LogitsArgmaxScope<llama_context, llama_set_logits_argmax_only> argmax_only(ctx_);
                 const FtracePhase ftp(GGML_FTRACE_PHASE_DECODE);
                 ggml_stage_mark(1, static_cast<int64_t>(have.size()));
-                if (hint) llama_set_logits_argmax_only(ctx_, true);
+                if (hint) argmax_only.arm();
                 const bool ok = decode_locked(seq, &next, 1, have.size(), true);
-                if (hint) llama_set_logits_argmax_only(ctx_, false);
+                argmax_only.clear();
                 if (!ok) throw std::runtime_error("llama_decode failed during decode");
                 ggml_stage_mark(2, 0);
                 have.push_back(next);

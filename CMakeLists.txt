@@ -442,6 +442,7 @@ if(ARCINT_TESTS)
     tests/test_stream_utf8.cpp
     tests/test_stop_think_ids.cpp
     tests/test_decode_stats.cpp
+    tests/test_logits_argmax_scope.cpp
     tests/test_slot_loan.cpp
     tests/test_loan_book.cpp
     tests/test_toolgrammar.cpp
