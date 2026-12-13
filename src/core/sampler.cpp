@@ -1113,7 +1113,52 @@ void Sampler::count_door_eog_masked_(float floor) {
     if (in_set) ++loop_door_eog_masked_;
 }
 
+// The same answer eight logits at a time: the scalar loop below keeps the first index of the largest
+// value (a later equal one is not greater; a NaN is never greater), so the answer is the first index
+// whose value equals the row's maximum under the same comparison. Pass one takes that maximum with the
+// loop's own comparison (blend where x > m, so a NaN never enters), pass two finds its first index.
+// A NaN at index 0 would be kept by the scalar loop for the whole row: that row goes the scalar way.
+// ARCINT_ARGMAX_SIMD=0: the scalar loop always.
+#if defined(__x86_64__) && defined(__GNUC__)
+#include <immintrin.h>
+#include <cstdlib>
+__attribute__((target("avx2")))
+static size_t argmax_avx2(const float* logits, size_t vocab) {
+    __m256 m = _mm256_set1_ps(logits[0]);
+    size_t i = 0;
+    for (; i + 8 <= vocab; i += 8) {
+        const __m256 x = _mm256_loadu_ps(logits + i);
+        m = _mm256_blendv_ps(m, x, _mm256_cmp_ps(x, m, _CMP_GT_OQ));
+    }
+    float lane[8];
+    _mm256_storeu_ps(lane, m);
+    float top = logits[0];
+    for (int k = 0; k < 8; ++k)
+        if (lane[k] > top) top = lane[k];
+    for (; i < vocab; ++i)
+        if (logits[i] > top) top = logits[i];
+    const __m256 t = _mm256_set1_ps(top);
+    for (i = 0; i + 8 <= vocab; i += 8) {
+        const int eq = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(logits + i), t, _CMP_EQ_OQ));
+        if (eq != 0) return i + static_cast<size_t>(__builtin_ctz(static_cast<unsigned>(eq)));
+    }
+    for (; i < vocab; ++i)
+        if (logits[i] == top) return i;
+    return 0;
+}
+static bool argmax_simd_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("ARCINT_ARGMAX_SIMD");
+        return (e == nullptr || std::atoi(e) != 0) && __builtin_cpu_supports("avx2");
+    }();
+    return on;
+}
+#endif
+
 int Sampler::argmax(const float* logits, size_t vocab) {
+#if defined(__x86_64__) && defined(__GNUC__)
+    if (vocab >= 64 && logits[0] == logits[0] && argmax_simd_on()) return static_cast<int>(argmax_avx2(logits, vocab));
+#endif
     size_t best = 0;
     float  top  = logits[0];
     for (size_t i = 1; i < vocab; ++i) {
@@ -1196,8 +1241,9 @@ size_t Sampler::collect_candidates(const float* logits, size_t vocab, bool full,
     return scratch_.size();
 }
 
-int Sampler::sample(float* logits, size_t vocab) {
-    if (vocab == 0) return 0;
+// The tokens sample() returns without looking at the row (the loop guard's nudge and slap, the context
+// guard's closer): true and the token, or false and the draw goes on.
+bool Sampler::forced_token_(size_t vocab, int& out) {
 
     // loop-guard: a forced token is returned at the draw boundary, before the
     // mask and the penalties -- it is not a draw from the model's row, and
@@ -1213,7 +1259,7 @@ int Sampler::sample(float* logits, size_t vocab) {
                 loop_nudge_cursor_ = -1;      // the sentence is delivered once
                 loop_nudge_flush_  = true;    // observe_think_ clears before its piece
             }
-            return id;
+            { out = id; return true; }
         }
         if (loop_slap_pending_) {
             loop_slap_pending_ = false;
@@ -1224,7 +1270,7 @@ int Sampler::sample(float* logits, size_t vocab) {
             const int closer = think_close_id_;
             if (closer >= 0 && static_cast<size_t>(closer) < vocab) {
                 loop_forced_closer_ = true;   // not the model's own draw
-                return closer;
+                { out = closer; return true; }
             }
             if (!loop_closer_warned_) {
                 loop_closer_warned_ = true;
@@ -1265,7 +1311,7 @@ int Sampler::sample(float* logits, size_t vocab) {
                           "the %s reached its budget (%d left); "
                           "the think-block's closer is forced as the next token",
                           ctx_by_think_ ? "thinking budget" : "context guard", ctx_budget_);
-                return closer;
+                { out = closer; return true; }
             }
             ++ctx_no_closer_;
             span_event_("context_guard", "", "", false, ctx_budget_);
@@ -1276,6 +1322,69 @@ int Sampler::sample(float* logits, size_t vocab) {
             }
         }
     }
+    return false;
+}
+
+int Sampler::sample(float* logits, size_t vocab) {
+    if (vocab == 0) return 0;
+    int forced = 0;
+    if (forced_token_(vocab, forced)) return forced;
+    return sample_rest(logits, vocab);
+}
+
+// Would the draw be the plain argmax of the row as the model gave it? Greedy row, no penalty, the loop
+// guard's door shut, no grammar in force. (The think mask is decided per token in sample_hint.)
+bool Sampler::hint_eligible() const {
+    const EffectiveRow row = effective_row();
+    if (!(row.temperature <= 0.0f || row.top_k == 1)) return false;
+    if (params_.repetition_penalty != 1.0f || row.presence_penalty != 0.0f || row.frequency_penalty != 0.0f) return false;
+    if (loop_door_open_ && think_state_ == ThinkState::thinking) return false;
+    if (constraint_ != nullptr && think_state_ != ThinkState::thinking) return false;
+    return true;
+}
+
+// sample() for a caller that holds the row's argmax (`best`, the first index of its largest logit) and not
+// the row. taken: the returned token is what sample() would have returned on that row. Not taken: the
+// caller fetches the row and calls sample_rest(). The masks only lower logits to -inf, so a `best` no mask
+// kills is still the first largest of the masked row; with no penalty and a greedy row the draw is that
+// index, and its door counters have nothing stored to count.
+int Sampler::sample_hint(int best, size_t vocab, bool& taken) {
+    taken = true;
+    if (vocab == 0) return 0;
+    int forced = 0;
+    if (forced_token_(vocab, forced)) return forced;
+    if (best < 0 || static_cast<size_t>(best) >= vocab || !hint_eligible()) {
+        taken = false;
+        return -1;
+    }
+    if (params_.think_eog_mask && think_state_ == ThinkState::thinking) {
+        // mask_illegal_while_thinking's sets and its closer guard, asked for one id
+        bool killed = false;
+        auto kill = [&](const std::vector<int>& ids) {
+            for (int id : ids) {
+                if (closer_in_masked_set_(id)) {
+                    note_closer_stripped_(id);
+                    continue;
+                }
+                if (id == best) killed = true;
+            }
+        };
+        if (!params_.ignore_eos) kill(params_.think_ids.eog);
+        kill(params_.stop_token_ids);
+        kill(params_.think_ids.open_ids);
+        if (killed) {
+            taken = false;
+            return -1;
+        }
+    }
+    door_masked_logits_.clear();       // as mask_door_while_thinking leaves them at every draw
+    door_eog_masked_logits_.clear();
+    return best;
+}
+
+// sample() behind the forced tokens: the masks, the penalties, the draw, the grammar.
+int Sampler::sample_rest(float* logits, size_t vocab) {
+    if (vocab == 0) return 0;
 
     mask_illegal_while_thinking(logits, vocab);
     // loop-guard door: before the penalties and the draw, as the think mask

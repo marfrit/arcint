@@ -202,6 +202,10 @@ public:
     // Picks the next token from one row of logits. The row is scratch space and
     // is modified in place.
     int sample(float* logits, size_t vocab);
+    // the greedy device path (ARCINT_GREEDY_DEVICE): see sampler.cpp
+    bool hint_eligible() const;
+    int  sample_hint(int best, size_t vocab, bool& taken);
+    int  sample_rest(float* logits, size_t vocab);
 
     // llava: the sampler values this draw would use right now -- the thinking
     // row, or the answer row when the block closed in a thinking turn. The
@@ -263,6 +267,7 @@ public:
 
     // Exposed for tests: the pure argmax the greedy path must agree with.
     static int argmax(const float* logits, size_t vocab);
+    bool forced_token_(size_t vocab, int& out);
 
 private:
     int    draw(float* logits, size_t vocab);

@@ -2323,12 +2323,14 @@ public:
 
         // ------------------------------------------------------------- decode
         const auto t_decode = clock_type::now();
+        ggml_stage_mark(9, static_cast<int64_t>(in.sampler.temperature * 1000.0f + 0.5f));
         FinishReason reason = FinishReason::Stop;
         const auto   t_s0   = clock_type::now();
         clock_type::time_point last_peer = t_s0 - std::chrono::seconds(1);   // first check at once
         int          next   = sampler.sample(logits.data(), n_vocab_);
         stats.decode_sample_seconds += seconds_since(t_s0);
         auto is_stop_token = [&](int tok) { return is_stop(in.sampler, tok); };
+        float* row = logits.data();   // the row the sampler works on (ARCINT_LOGITS_INPLACE: llama's own)
         while (true) {
             // The stop signal and the client's connection, at the token
             // boundary: a signal ends the request rather than waiting out a
@@ -2354,31 +2356,76 @@ public:
             ++stats.completion_tokens;
             const auto    t_emit = clock_type::now();
             const std::string piece = tokenizer_->decode_one(next);
+            ggml_stage_mark(5, next);
             const Control ctl    = on_piece(piece, next);
+            ggml_stage_mark(6, 0);
             stats.decode_emit_seconds += seconds_since(t_emit);
             sampler.observe(next, piece);
+            ggml_stage_mark(7, 0);
             if (ctl != Control::Continue) {
                 reason = ctl == Control::Cancel ? FinishReason::Abort : FinishReason::Stop;
                 break;
             }
             const auto t_fwd = clock_type::now();
+            // ARCINT_GREEDY_DEVICE (default on; one lane): a greedy draw without a mask or penalty in its way takes
+            // the row's argmax from the card and leaves the row there
+            static const bool greedy_device = [] { const char* e = std::getenv("ARCINT_GREEDY_DEVICE"); return e == nullptr || std::atoi(e) != 0; }();   // default on, =0 turns it off
+            const bool hint = greedy_device && lanes_ == 1 && sampler.hint_eligible();
+            int        best = -1;
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 const FtracePhase ftp(GGML_FTRACE_PHASE_DECODE);
-                if (!decode_locked(seq, &next, 1, have.size(), true))
-                    throw std::runtime_error("llama_decode failed during decode");
+                ggml_stage_mark(1, static_cast<int64_t>(have.size()));
+                if (hint) llama_set_logits_argmax_only(ctx_, true);
+                const bool ok = decode_locked(seq, &next, 1, have.size(), true);
+                if (hint) llama_set_logits_argmax_only(ctx_, false);
+                if (!ok) throw std::runtime_error("llama_decode failed during decode");
+                ggml_stage_mark(2, 0);
                 have.push_back(next);
-                copy_logits_locked(logits);
+                if (hint) {
+                    best = llama_get_logits_argmax(ctx_);
+                    ggml_stage_mark(8, 2);
+                }
+                if (best < 0) row = logits_row_locked(logits);
             }
             stats.decode_forward_seconds += seconds_since(t_fwd);
             const auto t_s = clock_type::now();
-            next           = sampler.sample(logits.data(), n_vocab_);
+            if (best >= 0) {
+                ++greedy_device_draws_;
+                static const bool check = [] { const char* e = std::getenv("ARCINT_GREEDY_DEVICE_CHECK"); return e != nullptr && std::atoi(e) != 0; }();
+                if (check) {
+                    // the row as well, and the sampler's own argmax of it against the card's
+                    std::lock_guard<std::mutex> lk(mu_);
+                    const float* l = llama_get_logits_late(ctx_);
+                    if (l == nullptr) throw std::runtime_error("llama.cpp returned no logits");
+                    if (Sampler::argmax(l, n_vocab_) != best) ++greedy_device_mismatch_;
+                }
+                bool taken = false;
+                next       = sampler.sample_hint(best, n_vocab_, taken);
+                if (!taken) {
+                    // the sampler needs the row after all (a mask kills the argmax): read it now
+                    std::lock_guard<std::mutex> lk(mu_);
+                    const float* l = llama_get_logits_late(ctx_);
+                    if (l == nullptr) throw std::runtime_error("llama.cpp returned no logits");
+                    std::copy(l, l + n_vocab_, logits.begin());
+                    next = sampler.sample_rest(logits.data(), n_vocab_);
+                    ++greedy_device_rows_;
+                }
+            } else {
+                next = sampler.sample(row, n_vocab_);
+            }
+            ggml_stage_mark(4, next);
             stats.decode_sample_seconds += seconds_since(t_s);
         }
         stats.decode_seconds = seconds_since(t_decode);
         report_tool_grammar(seq, tool_grammar.get(), sampler, stats);
         report_loop_guard(seq, sampler, stats);
         log_expert_cache(seq);
+        if (greedy_device_draws_ > 0) {
+            log::info("slot", "lane %d: greedy device path: %ld draws from the card's argmax, %ld needed the row, %ld argmax mismatches (checked only with ARCINT_GREEDY_DEVICE_CHECK=1)",
+                      seq, greedy_device_draws_, greedy_device_rows_, greedy_device_mismatch_);
+            greedy_device_draws_ = greedy_device_rows_ = greedy_device_mismatch_ = 0;
+        }
         // 0129p: the request's end (a served request is not ended by seq_rm: the cache keeps
         // the prefix for reuse, so the stream's counts need this call). One line per request.
         llama_memory_request_end(llama_get_memory(ctx_));
@@ -2529,9 +2576,12 @@ public:
             ++stats.completion_tokens;
             const auto    t_emit = clock_type::now();
             const std::string piece = tokenizer_->decode_one(next);
+            ggml_stage_mark(5, next);
             const Control ctl    = on_piece(piece, next);
+            ggml_stage_mark(6, 0);
             stats.decode_emit_seconds += seconds_since(t_emit);
             sampler.observe(next, piece);
+            ggml_stage_mark(7, 0);
             if (ctl != Control::Continue) {
                 reason = ctl == Control::Cancel ? FinishReason::Abort : FinishReason::Stop;
                 break;
@@ -2540,14 +2590,17 @@ public:
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 const FtracePhase ftp(GGML_FTRACE_PHASE_DECODE);
+                ggml_stage_mark(1, static_cast<int64_t>(have.size()));
                 if (!decode_locked(seq, &next, 1, have.size(), true))
                     throw std::runtime_error("llama_decode failed during decode");
+                ggml_stage_mark(2, 0);
                 copy_logits_locked(logits);
                 have.push_back(next);
             }
             stats.decode_forward_seconds += seconds_since(t_fwd);
             const auto t_s = clock_type::now();
             next           = sampler.sample(logits.data(), n_vocab_);
+            ggml_stage_mark(4, next);
             stats.decode_sample_seconds += seconds_since(t_s);
         }
         stats.decode_seconds = seconds_since(t_decode);
@@ -3730,10 +3783,31 @@ private:
         return r == 0;
     }
 
+    // The row for the sampler: a copy, because the sampler works on it outside the context's lock and
+    // another lane's decode would overwrite llama's row meanwhile. ARCINT_LOGITS_INPLACE (default on) with one lane:
+    // llama's own row (the sampler's masks and penalties land in it; the next decode rewrites it whole).
+    float* logits_row_locked(std::vector<float>& out) {
+        static const bool inplace = [] { const char* e = std::getenv("ARCINT_LOGITS_INPLACE"); return e == nullptr || std::atoi(e) != 0; }();   // default on, =0 turns it off
+        if (inplace && lanes_ == 1) {
+            float* l = llama_get_logits_ith(ctx_, -1);
+            ggml_stage_mark(8, 0);
+            if (l == nullptr) throw std::runtime_error("llama.cpp returned no logits");
+            ggml_stage_mark(3, 1);
+            return l;
+        }
+        copy_logits_locked(out);
+        return out.data();
+    }
+
+    long greedy_device_rows_ = 0;   // ARCINT_GREEDY_DEVICE: draws that needed the row after all
+    long greedy_device_draws_ = 0, greedy_device_mismatch_ = 0;
+
     void copy_logits_locked(std::vector<float>& out) {
         const float* l = llama_get_logits_ith(ctx_, -1);
+        ggml_stage_mark(8, 0);
         if (l == nullptr) throw std::runtime_error("llama.cpp returned no logits");
         std::copy(l, l + n_vocab_, out.begin());
+        ggml_stage_mark(3, 0);
     }
 
     std::string             expert_profile_;   // --llama-expert-profile, alive for the load
