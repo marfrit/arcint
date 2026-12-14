@@ -250,7 +250,7 @@ Maintainer: Markus Fritsche <mfritsche@reauktion.de>
 Homepage: https://github.com/marfrit/arcint
 Description: LLM inference engine for Intel Arc GPUs
  arcint serves a short list of hybrid Qwen models (and one Mistral Small
- finetune) on the Intel Arc A770 and Arc Pro B60 over an OpenAI-compatible
+ finetune) on the Intel Arc Pro B70, Arc Pro B60 and Arc A770 over an OpenAI-compatible
  HTTP surface. GGUF files run through libllama (llama.cpp at a pinned commit,
  compiled in) with ggml's OpenCL backend and arcint's Intel kernels; arcint
  owns the lanes, MTP speculation, context checkpoints, the expert cache's

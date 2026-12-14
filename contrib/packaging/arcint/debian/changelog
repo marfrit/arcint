@@ -22,9 +22,11 @@ arcint (1.9.4-1) trixie; urgency=medium
     (one-sided Fisher p=0.825) and mean 8.20 against 8.00 cases a run: not
     significantly worse.
   * KNOWN ISSUE: named lanes (--lane-ctx, which turn on llama.cpp unified
-    KV) produce wrong output on this build (measured on the CPU backend:
-    identical garbage across prompts); do not use --lane-ctx. Default
-    starts (--parallel/single lane) are unaffected.
+    KV) produce wrong output on this and earlier builds (measured on the
+    CPU backend: identical garbage across prompts); do not use --lane-ctx.
+    The defect is patch 0119's slot collision, older than 1.9.3's series,
+    so 1.9.3 and earlier show it too. Default starts (--parallel/single
+    lane) are unaffected.
   * NEW: ARCINT_GREEDY_DEVICE (default on, one lane) lets a draw that
     would be the plain argmax take the index the card computed;
     ARCINT_LOGITS_INPLACE (default on, one lane) hands the sampler
@@ -40,7 +42,7 @@ arcint (1.9.4-1) trixie; urgency=medium
   * NOTE: the prefill at a 2,048-token ubatch is a separate measurement
     and has no row in this release yet.
 
- -- Markus Fritsche <mfritsche@reauktion.de>  Sun, 13 Dec 2026 09:30:00 +0100
+ -- Markus Fritsche <mfritsche@reauktion.de>  Mon, 14 Dec 2026 17:00:00 +0100
 
 arcint (1.9.3-1) trixie; urgency=medium
 

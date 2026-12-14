@@ -67,7 +67,10 @@ ExecStart=/usr/bin/arcint \
 #   --llama-kv q8_0:q4_0  a deeper context in the same VRAM (the agent unit
 #                         runs 245,760 tokens with it on a 24 GB card)
 #   --served-model-name A,B --lane-ctx CA,CB
-#                         two named lanes on one copy of the weights
+#                         two named lanes on one copy of the weights; NOT usable in
+#                         1.9.4 (known issue: wrong output on this and earlier
+#                         builds), so run one lane -- --parallel and a single
+#                         lane are unaffected
 #   --llama-checkpoints N recurrent-state checkpoints a lane resumes from
 #                         (default 32)
 #   Flash-Next's expert cache: contrib/systemd/arcint-flashnext.service

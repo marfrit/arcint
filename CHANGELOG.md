@@ -18,7 +18,7 @@ plugin patch series, its patch level part of the package version (`+p1` …
 was retired in 0.8.0. Citations "DESIGN §x" in the entries before 0.8.0
 point into `DESIGN.md` at the tag `openvino-history` (`docs/history.md`).
 
-## 1.9.4 — 2026-12-13
+## 1.9.4 — 2026-12-14
 
 A Qwen4 decode step spends less time waiting between its launches and asks the card for one number instead of a whole
 row: at 4,096 and 16,384 tokens behind the prompt a step takes 10.54 and 10.95 ms where every switch off reads 11.51
@@ -29,8 +29,9 @@ all 7, and the answer set at temperature 0 is unchanged (4 of 4 answers, the nee
 10 in 3 of 3 runs). At the unit's own sampling (temperature 1.0, top-p 0.95, top-k 20) ten seeded answer runs over
 1234..1243 score 7 runs at 10 of 10 against 1.9.3's 6 (one-sided Fisher p=0.825) and mean 8.20 against 8.00 cases a
 run: not significantly worse. **Known issue:** named lanes (`--lane-ctx`, which turn on llama.cpp unified KV)
-produce wrong output on this build (measured on the CPU backend: identical garbage across prompts); do not use
-`--lane-ctx`. Default starts (`--parallel`/single lane) are unaffected. The series is 339 patches (309 in 1.9.3). The units are the operator's.
+produce wrong output on this and earlier builds (measured on the CPU backend: identical garbage across prompts);
+do not use `--lane-ctx`. The defect is patch 0119's slot collision, older than 1.9.3's series, so 1.9.3 and
+earlier show it too. Default starts (`--parallel`/single lane) are unaffected. The series is 339 patches (309 in 1.9.3). The units are the operator's.
 
 **Runtime dependency:** as in 1.9.3: llama.cpp `74e7f44` (ggml-org/llama.cpp, 2026-12-03) with
 `contrib/llama.cpp/patches` applied in byte order (`apply-series.sh`), compiled into arcint; the host needs the
