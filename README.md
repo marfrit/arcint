@@ -797,8 +797,13 @@ service's production flags, Flash-Next's expert cache included
   `GGML_OPENCL_MV_Q8_ROWSPLIT=0` alone brings 1.9.3's ids back on 7 of 7 and no sampler switch accounts for the
   difference (`ARCINT_GREEDY_DEVICE=0`, `ARCINT_LOGITS_INPLACE=0`, `ARCINT_ARGMAX_SIMD=0` and
   `LLAMA_SAMPLER_FAST_TOPK=0`, each on its own, leave it), so it is the q8_0 row-split rounding of 0488 and 0512,
-  intended numerics. At the unit's own flags the answers did not move: 4 of 4 answers, the needle found at 100k and
-  120k, the CSV task 10 of 10 in 3 of 3 runs. A serve that must reproduce 1.9.3's ids on those prompts sets
+  intended numerics. At temperature 0 the answers did not move: 4 of 4 answers, the needle found at 100k and
+  120k, the CSV task 10 of 10 in 3 of 3 runs; at the unit's own sampling (temperature 1.0, top-p 0.95,
+  top-k 20) ten seeded answer runs over 1234..1243 score 7 runs at 10 of 10 against 1.9.3's 6
+  (one-sided Fisher p=0.825), mean 8.20 against 8.00 cases a run -- not significantly worse. **Known
+  issue:** named lanes (`--lane-ctx`, which turn on llama.cpp unified KV) produce wrong output on this
+  build (measured on the CPU backend: identical garbage across prompts); do not use `--lane-ctx`.
+  Default starts (`--parallel`/single lane) are unaffected.
   `GGML_OPENCL_MV_Q8_ROWSPLIT=0`.
 - **Inkling 2 is served again in 1.9.1** (1.9.0 refused it at load; patch 0365 gives the indexed attention op one
   bias: KL against the CPU base 0.0053 nats at 2k where the 1.8.x production build reads 0.0083, on the Arc Pro B70

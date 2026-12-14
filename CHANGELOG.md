@@ -25,8 +25,12 @@ row: at 4,096 and 16,384 tokens behind the prompt a step takes 10.54 and 10.95 m
 and 12.02 ms, the 256-token greedy texts are identical at both depths in the one-column capture the KL pair uses and
 the KL against the all-off capture has mean 0 and maximum 4.4e-5. The ids a serve draws do move: at temperature 0
 1.9.4's differ from 1.9.3's on all 7 comparison prompts, `GGML_OPENCL_MV_Q8_ROWSPLIT=0` alone restores 1.9.3's ids on
-all 7, and the answer set at the unit's own flags is unchanged (4 of 4 answers, the needle at 100k and 120k, CSV 10 of
-10 in 3 of 3 runs). The series is 339 patches (309 in 1.9.3). The units are the operator's.
+all 7, and the answer set at temperature 0 is unchanged (4 of 4 answers, the needle at 100k and 120k, CSV 10 of
+10 in 3 of 3 runs). At the unit's own sampling (temperature 1.0, top-p 0.95, top-k 20) ten seeded answer runs over
+1234..1243 score 7 runs at 10 of 10 against 1.9.3's 6 (one-sided Fisher p=0.825) and mean 8.20 against 8.00 cases a
+run: not significantly worse. **Known issue:** named lanes (`--lane-ctx`, which turn on llama.cpp unified KV)
+produce wrong output on this build (measured on the CPU backend: identical garbage across prompts); do not use
+`--lane-ctx`. Default starts (`--parallel`/single lane) are unaffected. The series is 339 patches (309 in 1.9.3). The units are the operator's.
 
 **Runtime dependency:** as in 1.9.3: llama.cpp `74e7f44` (ggml-org/llama.cpp, 2026-12-03) with
 `contrib/llama.cpp/patches` applied in byte order (`apply-series.sh`), compiled into arcint; the host needs the
