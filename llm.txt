@@ -28,6 +28,26 @@
 - Flash-Next's production quant is ISTA-DASLab's GSQ-RCO IQ3_S since
   2026-10-20 (operator): 33.3 t/s decode on six answers, KL 0.127 against
   Q8_0 (IQ3_XXS 38.0 t/s, 0.217, the rollback).
+- Version 1.9.4 (2026-12-14): FASTER Qwen4-35B-A3B decode: the logits read queued behind the graph with the argmax
+  taken from the card, the sampler on llama's own row, and neighbouring products of one activation in one launch
+  (0488-0517; ARCINT_GREEDY_DEVICE and ARCINT_LOGITS_INPLACE, both default on with one lane). A step 10.54 / 10.95 ms
+  at 4,096 / 16,384 tokens behind the prompt against 11.51 / 12.02 with every switch off; KL mean 0 / max 4.4e-5 and
+  the 256-token greedy texts identical at both depths in that one-column capture, MTP-2 acceptance 3-4 % higher. NOTE
+  the greedy ids a serve draws move: at temperature 0 they differ from 1.9.3's on 7 of 7 comparison prompts, the first
+  difference after 45 to 230 tokens; GGML_OPENCL_MV_Q8_ROWSPLIT=0 alone restores 1.9.3's ids on 7 of 7 and no sampler
+  switch accounts for it, so it is the q8_0 row-split rounding of 0488/0512 as intended. The answer set at the unit's
+  own flags at temperature 0 is unchanged: 4/4 answers, the needle at 100k and 120k, CSV 10/10 in 3 of 3 runs;
+  at the unit's own sampling (temperature 1.0, top-p 0.95, top-k 20) ten seeded answer runs over 1234..1243 score 7 at
+  10/10 against 1.9.3's 6 (one-sided Fisher p=0.825), mean 8.20 against 8.00 cases a run -- not significantly worse.
+  KNOWN ISSUE: named lanes (--lane-ctx, unified KV) produce wrong output on this
+  and earlier builds (CPU backend measured: identical garbage across prompts);
+  do not use --lane-ctx. The defect is patch 0119's slot collision, older than
+  1.9.3's series. Default starts (--parallel/single lane) unaffected.
+  FASTER GPT-OSS 20B prompt: Q and P as two f16 halves (GGML_OPENCL_FA_DPAS_64=x2, the default; KL 0.0249 against 0.0264, the prompt
+  1 % slower). CHANGE
+  a cut tool call is marked incomplete on the chat route (--tool-call-cut item, its default), the Harmony call block's
+  stream span brackets the whole block, the renderer material names Harmony's block frame. 339 patches. Not measured
+  yet: the prefill at a 2,048-token ubatch.
 - Version 1.9.3 (2026-12-11): CHANGE --llama-allow-spill limits the spill (a unit whose budget is smaller than its
   spill is refused at start). FIX a looped Flash-Next (qwen4exp_loop) runs all of its adapters; f16 SCALE on the card
   again (0405 dropped). FASTER GPT-OSS 20B Q5_0: decode +6.3 % on the B70 (0466-0487), its prompt +11 to +27 %.
@@ -267,7 +287,9 @@
   model object carries id, n_ctx (running), n_ctx_train, quant, lanes.
 - Named lanes: --served-model-name A,B --lane-ctx CA,CB serves lanes of
   different context from one process and one KV pool of their sum
-  (kv_unified, a cell window per lane). The model field picks the lane
+  (kv_unified, a cell window per lane). NOT usable in 1.9.4: --lane-ctx is the
+  known issue (wrong output on this and earlier builds), so run one lane.
+  The model field picks the lane
   (empty or the canonical id: the first; unknown: 404); the 400 quotes that
   lane's context; a busy lane is a 503 for itself after --queue-timeout
   (DESIGN 4.2, amended 2026-10-07).
@@ -370,7 +392,9 @@
   at 32k and +15.8 % at 77k. Uncapped (2026-11-29, K 512, 6 pairs a depth):
   +27.8 % at depth 0, +21.7 % at 32k; the 32k prompt pass -5.1 % against
   DSpark off. Limits: B60 and Inkling 2 Mini only; several
-  lanes without --lane-ctx can lose a block's ids to a split draft decode
+  lanes need --lane-ctx, which 1.9.4's known issue makes unusable (wrong
+  output), so a serve runs one lane; without named lanes several lanes can
+  lose a block's ids to a split draft decode
   (that lane drafts nothing that step; answers stay right); the KL gate
   against the CPU base is owed.
 - Context checkpoints (--llama-checkpoints N, --llama-checkpoint-step T):
@@ -471,7 +495,8 @@ exists). Moving the pin: contrib/llama.cpp/README.md "Moving the pin".
 - --tls-cert FILE --tls-key FILE: HTTPS through httplib's OpenSSL server;
   needs a build configured with -DARCINT_TLS=ON (the default build refuses the
   flags and does not link OpenSSL).
-- --served-model-name NAME[,NAME2] with --lane-ctx CA,CB; --parallel N;
+- --served-model-name NAME[,NAME2] with --lane-ctx CA,CB (named lanes are
+  1.9.4's known issue: do not use --lane-ctx); --parallel N;
   --n-ctx N (default the smaller of 32,768 and the trained context);
   --queue-timeout S; --prefill-chunk N; --prefill-ubatch N (n_ubatch, default 512).
 - --chat-template-file PATH: the file's jinja text replaces the GGUF's embedded

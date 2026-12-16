@@ -1,0 +1,272 @@
+0516: opencl: top-k select with two barriers a radix pass
+
+kernel_top_k_f32 zeroed one histogram before each of its four radix passes
+and item 0 walked up to 256 bins one by one: four barriers a pass.
+kernel_top_k_f32_v2 zeroes four histograms once, so a pass has two
+barriers, and item 0 finds the bucket over 16 loads of 16 bins and at most
+16 single ones. Same threshold, same picks, same places in the output; the
+tiled path keeps the old kernel.
+
+GGML_OPENCL_TOPK_FAST (default on, 0 = off), GGML_OPENCL_TOPK_DEBUG=1 names
+the path, GGML_OPENCL_TOPK_NTH caps the work-group (a measurement knob: at
+4,160 scores 256 items were no faster than 512).
+B70, Qwen4 decode: 163-185 -> 112-121 us a step at 4k,
+312-340 -> 244-254 at 16k; alone 10.890 -> 10.856 and 11.380 -> 11.332 ms.
+Op cases: TOP_K (540 cases, 435 calls on the new kernel).
+
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 59192c3..af28dbb 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -1542,6 +1542,7 @@ struct ggml_backend_opencl_context {
+     ggml_cl_adreno_xmem_attn_state adreno_xmem_attn;
+ #endif
+     cl_kernel kernel_top_k_f32, kernel_top_k_merge_f32;
++    cl_kernel kernel_top_k_f32_v2 = nullptr;         // the same picks with fewer barriers (GGML_OPENCL_TOPK_FAST)
+     cl_kernel kernel_top_k_f32_ordered = nullptr;   // 0241: top_k_ordered.cl, ggml_top_k_ordered
+     bool      kernels_loaded_top_k_ordered = false;
+     cl_kernel kernel_top_k_mask[2], kernel_top_k_mask_fill[2];
+@@ -4417,6 +4418,10 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+         cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
+         CL_CHECK((backend_ctx->kernel_top_k_f32 = clCreateKernel(prog, "kernel_top_k_f32", &err), err));
+         CL_CHECK((backend_ctx->kernel_top_k_merge_f32 = clCreateKernel(prog, "kernel_top_k_merge_f32", &err), err));
++        backend_ctx->kernel_top_k_f32_v2 = clCreateKernel(prog, "kernel_top_k_f32_v2", &err);
++        if (err != CL_SUCCESS) {
++            backend_ctx->kernel_top_k_f32_v2 = nullptr;
++        }
+         CL_CHECK(clReleaseProgram(prog));
+         GGML_LOG_CONT(".");
+     }
+@@ -60839,6 +60844,32 @@ static void ggml_cl_top_k(ggml_backend_t backend, const ggml_tensor * src0, cons
+     const int tile_width = tiled ? 4096 : ne00;
+     const int n_tiles = tiled ? 1 + (ne00 - 1)/tile_width : 1;
+     const int n_candidates = (n_tiles - 1)*k + MIN(k, ne00 - (n_tiles - 1)*tile_width);
++    // the untiled select with fewer barriers: GGML_OPENCL_TOPK_FAST (default on, 0 = off). Same work-group, same
++    // picks in the same places. GGML_OPENCL_TOPK_DEBUG=1 names the path of a call.
++    // GGML_OPENCL_TOPK_NTH=<n> caps the work-group (a measurement knob: it changes which of equal scores win)
++    bool tk_v2 = false;
++    {
++        static const char * tkf_env = getenv("GGML_OPENCL_TOPK_FAST");
++        static const bool   tkf_on  = tkf_env == nullptr || atoi(tkf_env) != 0;
++        static const char * tkn_env = getenv("GGML_OPENCL_TOPK_NTH");
++        static const int    tkn     = tkn_env != nullptr ? atoi(tkn_env) : 0;
++        static const char * tkd_env = getenv("GGML_OPENCL_TOPK_DEBUG");
++        static const bool   tkd_on  = tkd_env != nullptr && atoi(tkd_env) != 0;
++        if (tkn >= 16) {
++            while (nth > tkn) {
++                nth /= 2;
++            }
++        }
++        if (tkf_on && !tiled && nth >= 16 && backend_ctx->kernel_top_k_f32_v2 != nullptr &&
++            backend_ctx->get_kernel_workgroup_size(backend_ctx->kernel_top_k_f32_v2) >= (size_t) nth) {
++            kernel = backend_ctx->kernel_top_k_f32_v2;
++            tk_v2  = true;
++        }
++        if (tkd_on) {
++            GGML_LOG_INFO("ggml_opencl: TOP_K path=%s ne00=%d k=%d nth=%d rows=%d\n", tk_v2 ? "v2" : tiled ? "tiled" : "plain",
++                          (int) ne00, k, nth, (int) n_rows);
++        }
++    }
+     cl_mem candidates = nullptr;
+     if (tiled) {
+         GGML_ASSERT(n_rows <= SIZE_MAX/sizeof(cl_uint2)/(size_t) n_candidates);
+@@ -60858,7 +60889,7 @@ static void ggml_cl_top_k(ggml_backend_t backend, const ggml_tensor * src0, cons
+     CL_CHECK(clSetKernelArg(kernel,  9, sizeof(cl_ulong), &nb02));
+     CL_CHECK(clSetKernelArg(kernel, 10, sizeof(cl_ulong), &nb03));
+     CL_CHECK(clSetKernelArg(kernel, 11, sizeof(int),      &k));
+-    CL_CHECK(clSetKernelArg(kernel, 12, MAX(259, 2*nth)*sizeof(cl_uint), nullptr));
++    CL_CHECK(clSetKernelArg(kernel, 12, (tk_v2 ? 4*264 + 2*nth : MAX(259, 2*nth))*sizeof(cl_uint), nullptr));
+     CL_CHECK(clSetKernelArg(kernel, 13, sizeof(cl_mem),   &candidates));
+     CL_CHECK(clSetKernelArg(kernel, 14, sizeof(int),      &tile_width));
+ 
+diff --git a/ggml/src/ggml-opencl/kernels/top_k.cl b/ggml/src/ggml-opencl/kernels/top_k.cl
+index 6b5126e..4005f5d 100644
+--- a/ggml/src/ggml-opencl/kernels/top_k.cl
++++ b/ggml/src/ggml-opencl/kernels/top_k.cl
+@@ -192,6 +192,185 @@ kernel void kernel_top_k_f32(
+     top_k_select(src, dst, candidates, nb00, n, k, base, 0, hist);
+ }
+ 
++// kernel_top_k_f32 with less waiting (GGML_OPENCL_TOPK_FAST), the same threshold, the same picks in the same
++// places: every radix pass has its own zeroed histogram (two barriers a pass, four before), and item 0 finds
++// the bucket over 16 loads of 16 bins and at most 16 single ones (up to 256 single ones before).
++// hist: 4 passes of TK2_STRIDE (256 bins, 3 results), then the last pass's 2 * items.
++#define TK2_STRIDE 264
++#define TK2_FINAL  (4 * TK2_STRIDE)
++void top_k_select2(
++        global const char * src,
++        global int * dst,
++        global uint2 * candidates,
++        ulong nb00,
++        int ne00,
++        int k,
++        int base,
++        int indexed,
++        local uint * hist
++) {
++    const int tid = get_local_id(0);
++    const int nth = get_local_size(0);
++    if (k == ne00) {
++        for (int i = tid; i < ne00; i += nth) {
++            top_k_store(dst, candidates, src, nb00, indexed, base, i, i);
++        }
++        return;
++    }
++
++    for (int i = tid; i < TK2_FINAL; i += nth) {
++        hist[i] = 0;
++    }
++    barrier(CLK_LOCAL_MEM_FENCE);
++
++    uint prefix = 0;
++    uint mask = 0;
++    uint rank = k;
++    local uint * h = hist;
++    for (int shift = 24; shift >= 0; shift -= 8, h += TK2_STRIDE) {
++        for (int i = 4*tid; i < ne00; i += 4*nth) {
++            const uint4 v = top_k_keys(src, i, ne00, nb00);
++            const uint keys[4] = {v.s0, v.s1, v.s2, v.s3};
++            #pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                const uint key = keys[j];
++                if (i + j < ne00 && (key & mask) == prefix) {
++                    atomic_inc(h + ((key >> shift) & 255));
++                }
++            }
++        }
++        barrier(CLK_LOCAL_MEM_FENCE);
++        if (tid == 0) {
++            uint above = 0;
++            int g = 15;
++            for (; g > 0; --g) {
++                const uint16 hv = vload16(g, h);
++                const uint8  h8 = hv.lo + hv.hi;
++                const uint4  h4 = h8.lo + h8.hi;
++                const uint count = h4.s0 + h4.s1 + h4.s2 + h4.s3;
++                if (above + count >= rank) {
++                    break;
++                }
++                above += count;
++            }
++            for (int b = 16*g + 15; b >= 16*g; --b) {
++                const uint count = h[b];
++                if (above + count >= rank) {
++                    h[256] = b;
++                    h[257] = rank - above;
++                    h[258] = count;
++                    break;
++                }
++                above += count;
++            }
++        }
++        barrier(CLK_LOCAL_MEM_FENCE);
++        prefix |= h[256] << shift;
++        rank = h[257];
++        const bool done = h[258] == rank;
++        if (done) {
++            // The whole bucket is selected, so its low bits do not matter.
++            break;
++        }
++        mask |= 255u << shift;
++    }
++
++    local uint * fin = hist + TK2_FINAL;
++    uint greater = 0;
++    uint equal = 0;
++    for (int i = 4*tid; i < ne00; i += 4*nth) {
++        const uint4 v = top_k_keys(src, i, ne00, nb00);
++        const uint keys[4] = {v.s0, v.s1, v.s2, v.s3};
++        #pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            greater += i + j < ne00 && keys[j] > prefix;
++            equal += i + j < ne00 && keys[j] == prefix;
++        }
++    }
++    uint pos_greater;
++    uint pos_equal;
++#ifdef cl_khr_subgroups
++    const uint sg = get_sub_group_id();
++    const uint nsg = get_num_sub_groups();
++    const uint total_greater = sub_group_reduce_add(greater);
++    const uint total_equal = sub_group_reduce_add(equal);
++    pos_greater = sub_group_scan_exclusive_add(greater);
++    pos_equal = sub_group_scan_exclusive_add(equal);
++    if (get_sub_group_local_id() == 0) {
++        fin[sg] = total_greater;
++        fin[nsg + sg] = total_equal;
++    }
++    barrier(CLK_LOCAL_MEM_FENCE);
++    for (uint i = 0; i < nsg; ++i) {
++        pos_equal += fin[i];
++        if (i < sg) {
++            pos_greater += fin[i];
++            pos_equal += fin[nsg + i];
++        }
++    }
++#else
++    fin[tid] = greater;
++    fin[nth + tid] = equal;
++    barrier(CLK_LOCAL_MEM_FENCE);
++    pos_greater = 0;
++    pos_equal = 0;
++    for (int i = 0; i < nth; ++i) {
++        pos_equal += fin[i];
++        if (i < tid) {
++            pos_greater += fin[i];
++            pos_equal += fin[nth + i];
++        }
++    }
++#endif
++    for (int i = 4*tid; i < ne00; i += 4*nth) {
++        const uint4 v = top_k_keys(src, i, ne00, nb00);
++        const uint keys[4] = {v.s0, v.s1, v.s2, v.s3};
++        #pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            if (i + j < ne00) {
++                if (keys[j] > prefix) {
++                    top_k_store(dst, candidates, src, nb00, indexed, base, i + j, pos_greater++);
++                } else if (keys[j] == prefix && pos_equal < k) {
++                    top_k_store(dst, candidates, src, nb00, indexed, base, i + j, pos_equal++);
++                }
++            }
++        }
++    }
++}
++
++kernel void kernel_top_k_f32_v2(
++        global const char * src,
++        ulong offset0,
++        global int * dst,
++        ulong offsetd,
++        int ne00,
++        int ne01,
++        int ne02,
++        ulong nb00,
++        ulong nb01,
++        ulong nb02,
++        ulong nb03,
++        int k_max,
++        local uint * hist,
++        global uint2 * candidates,
++        int tile_width
++) {
++    const ulong row = get_group_id(1);
++    const int part = get_group_id(0);
++    const int parts = get_num_groups(0);
++    const int base = part*tile_width;
++    const int n = min(ne00 - base, tile_width);
++    const int k = min(k_max, n);
++    const int out_width = (parts - 1)*k_max + min(k_max, ne00 - (parts - 1)*tile_width);
++    src += offset0 + (row % ne01)*nb01 + (row / ne01 % ne02)*nb02 + (row / ne01 / ne02)*nb03 + (ulong) base*nb00;
++    if (candidates) {
++        candidates += row*out_width + part*k_max;
++    } else {
++        dst = (global int *) ((global char *) dst + offsetd) + row*out_width + part*k_max;
++    }
++    top_k_select2(src, dst, candidates, nb00, n, k, base, 0, hist);
++}
++
+ kernel void kernel_top_k_merge_f32(
+         global const uint2 * candidates,
+         global int * dst,

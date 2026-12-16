@@ -15561,9 +15561,18 @@ when they decline a launch. No kernel changes.
 The XMX prompt form of flash attention is built for heads of 64 as well, with an f16 cache (GPT-OSS). A build that fails
 keeps the previous form and prints a `DOWNGRADE` line; `GGML_OPENCL_FA_DPAS_64=0` turns it off. `measured-here`, Arc
 Pro B70: `test-backend-ops` FLASH_ATTN_EXT 3,715 of 3,715. GPT-OSS 20B Q5_0, the whole series against 1.9.2, served:
-the prompt 2,142 against 1,933 t/s at 4k and 1,623 against 1,283 at 16k. It is the only patch that changes GPT-OSS's
-prompt logits (with the switch off they are 1.9.2's): against the decode path's logits KL 0.0264 and the same top token
+the prompt 2,142 against 1,933 t/s at 4k and 1,623 against 1,283 at 16k. In 1.9.3 (one f16 half) it is the only patch
+that changes GPT-OSS's prompt logits (with the switch off they are 1.9.2's): against the decode path's logits KL 0.0264 and the same top token
 94.1 % with it, 0.0228 and 94.5 % without.
+
+Since 1.9.4 the head-64 form takes Q and P as two f16 halves an operand (`-DFA_X2`), so Q is not rounded to 11 bits
+before the product. `GGML_OPENCL_FA_DPAS_64`: unset or `x2` two halves, `1` or `f16` one half (1.9.3's form), `0` or
+`off` the previous kernel. `measured-here`, the device-free cell `test-opencl-fa-dpas-x2` (20,056 checks; on the
+2,048-key causal row the relative error against a double is 8.8e-7 with two halves, 1.2e-3 with one), and Arc Pro B70,
+GPT-OSS 20B Q5_0, `llama-perplexity` over 8 contexts of 2,048 tokens against the decode path's logits: KL 0.0249 and
+the same top token 94.2 % with two halves, 0.0264 and 94.1 % with one, 0.0228 and 94.5 % off; per context two halves
+minus off +0.0021 ± 0.0014, one half minus off +0.0036 ± 0.0027 (standard error). The prompt: 2,328 t/s with two
+halves, 2,353 with one, 2,190 off, one run each.
 
 ## 0485-opencl-mm-bias-yields-router.patch
 
@@ -15575,3 +15584,173 @@ The fold of a bias into its product (0439) took the router's ADD, so at one toke
 The dense Q5_0 matvec loads the next blocks while it computes (0486), and at decode shapes a work-group takes two rows
 instead of four, so that one launch fills the card (0487). The source's order of sums is unchanged. `measured-here`,
 GPT-OSS 20B Q5_0, Arc Pro B70, two builds in turns, three runs each: 118.9-119.2 against 117.1-117.5 t/s (+1.4 %).
+
+## 0488- to 0517-: a decode step's host half, and the launches it fuses
+
+Thirty patches on top of 0487, from the development series of a Qwen4 decode step. Two halves: the **host side** of
+a decode step (the logits read, the row's argmax, a synchronize that has nothing to wait for, the staged input
+write, the stage marks of a step) and the **launch fusion** of neighbouring products of one activation, with the
+kernels the sparse decode, the top-k select and the wide-K q8_0 matvec take. Each patch names its switch and its
+default; `docs/switches.md` lists them. `measured-here`, Arc Pro B70, Qwen4-35B-A3B decode, 4,096 / 16,384 tokens
+behind the prompt: 10.54 / 10.95 ms a step against 11.51 / 12.02 with every switch of the thirty off; mean KL
+0.000000 (max 0.000044) against the all-off capture; the 256-token greedy texts identical at both depths, and MTP-2
+acceptance 3-4 % higher. Two cells of the op and eval suites cover the served sparse-decode shape (0489, 0491), and
+`llama-perplexity` can score a chunk's tail (0493).
+
+- 0488-opencl-a-wide-k-q8-0-matvec-with-a-few-hundred-rows-splits-k: a q8_0 product of one activation column into
+  a few hundred rows (rows 129..2047, K from 2048) split its K inside the work-group: one K slice a sub-group, the
+  slice sums meeting in local memory in slice order, so one launch and a fixed sum order for a shape.
+  `GGML_OPENCL_MV_Q8_ROWSPLIT=0` keeps the flat kernel, `=<n>` sets the slice count. `code`; its launches are in
+  the aggregate above, no separate timing claim.
+- 0489-tests-the-qsa-decode-shape-of-the-masked-attention-in-the-op: the op suite's QSA decode shape: two KV heads,
+  sixteen query heads, head size 256, a q8_0 cache, with masks that keep 2,051 cells, 3 (most key splits hold no
+  live key) and all of them, one query row and a verify step's rows. `code`, on a card.
+- 0490-opencl-the-intel-split-decode-attention-walks-a-list-of-the-selected-cache-rows: a sparse selection
+  (`ggml_flash_attn_ext_set_n_kv_max`) used to read every row of a quantized cache and drop most. The mask's finite
+  entries are compacted on the card into the list of live rows, ascending, one a query row, and the split kernel
+  walks ranges of it: the K/V bytes read no longer grow with the depth. Taken when the list is at most 4/5 of the
+  cache, one batch, no bias, no pages; the dense kernels are untouched. `GGML_OPENCL_FA_SPARSE=0` walks the cache,
+  `GGML_OPENCL_FA_SPARSE_KV_PER_SPLIT` (32) sets the rows a split. `code`; the 0489 and 0491 cells.
+- 0491-tests-the-served-qsa-decode-shape-with-its-sparse-selection: the served shape of that selection in the eval
+  suite. `code`, on a card.
+- 0492-opencl-sigmoid-then-scale-runs-as-one-launch-scale-act: the hc combine's gate is `2 * sigmoid(x)` over a
+  slice of a row that was scaled before it was cut, so the scale-sigmoid-scale chain did not match and every site
+  was two launches (80 a decode step on Qwen4-35B-A3B). `scale_act` takes the pair with no leading scale.
+  `GGML_OPENCL_FUSE_SIGMOID_SCALE=0` leaves the two. `code`; op-suite `SIGMOID_SCALE`, three shapes.
+- 0493-perplexity-llama-ppl-tail-scores-the-last-positions-of-a-chunk: a deep chunk scored over its second half
+  held half a context of logits on the host (248k vocabulary by 4,096 tokens: 2 GB of floats and 2 GB of saved
+  log-probs). `LLAMA_PPL_TAIL` scores the last positions only; the capture and the comparison read the same value.
+  `code`.
+- 0494-opencl-the-hc-sites-and-the-shared-expert-of-a-decode-step-in-fewer-launches: 2,239 launches a decode step,
+  579 of them gone with the same values: the hc mixer's down matvec with its scale and activation (`mv_scale_act`),
+  the combine's gate (`hc_post_gate`) and the same chain with the norm behind it (`hc_post_norm`), the up matvec's
+  pre-mix (`mv_hc_pre`), the shared expert's gate and add (`shexp_gate_add`), and the routed sum's copy of the
+  weights (`GGML_OPENCL_MOE_COMBINE_COPY=1`). The kernels are built with relaxed math, so each fused form keeps the
+  chain's expression shape (the stream loop's unknown count, the product on both sides of a branch, the shared
+  expert's product apart from its sum). Every fusion has its off switch and its eval-suite case (`HC_DOWN_ACT`,
+  `HC_POST_INJECT`, `HC_POST_NORM`, `HC_UP_PRE`, `SHEXP_GATE_ADD`); `GGML_OPENCL_FUSE_DEBUG=1` logs a taken site.
+  `measured-here`: KL 0 against the chain over 768 positions behind 3,712 tokens, the greedy texts the same. The
+  patch also brings `GGML_OPENCL_FTRACE_TIMELINE`, `GGML_OPENCL_ENQ_TIMELINE` and `GGML_TEST_PRINT_NMSE`.
+- 0495-opencl-a-synchronize-with-nothing-enqueued-since-the-last-one: a decode step synchronizes ten times behind
+  the logits read, and each enqueued a barrier and waited for it (about 10 us with the card idle). Every command a
+  backend enqueues now moves an epoch; a synchronize whose last one saw the same epoch returns.
+  `GGML_OPENCL_SYNC_SKIP=0` always waits. `code`.
+- 0496-opencl-ggml-opencl-enq-timeline-logs-the-host-time-before-each-synchronize-and-read: the timeline's line of
+  a synchronize or a read carries `gap_us`, the host time since the one before it returned. `code`.
+- 0497-opencl-mv-pair-two-q8-0-products-of-one-activation-in-one-launch: the shared expert's gate and up products
+  of one column (one weight shape) were two rowsplit launches that each read the activation. One work-group still
+  owns 4 rows of one product and sums its K slices in the same order, so each result is the single launch's.
+  `GGML_OPENCL_FUSE_MV_PAIR=0`; op case `SHEXP_PAIR`. `measured-here`: 40 launches a step fewer, 11.5365 -> 11.4245
+  ms a step behind 4,096 tokens and 11.9881 -> 11.8863 behind 16,384 (with `mv_pair_glu` off); mean KL 0.000000
+  against the levers-off capture; the greedy ids identical on 7 prompts and behind both depths.
+- 0498-opencl-mv-pair-glu-the-swiglu-of-a-product-pair-in-the-same-launch: one work-group owns 4 rows of both
+  products (half of its sub-groups each) and writes `silu(gate) * up` with the GLU kernel's statement.
+  `GGML_OPENCL_FUSE_MV_PAIR_GLU=0`. `measured-here`: another 40 launches fewer (1,660 -> 1,580 with `mv_pair`),
+  11.4245 -> 11.3924 ms at 4,096 tokens and 11.8863 -> 11.8644 at 16,384; mean KL 0.000000 (max 0.000044); the ids
+  identical on 7 prompts and behind both depths.
+- 0499-opencl-mv-pair-far-a-pair-whose-second-product-is-not-the-next-node: the second product may sit up to 24
+  nodes behind the first and run in its launch when nothing between touches the memory its result goes to.
+  `GGML_OPENCL_FUSE_MV_PAIR_FAR=0`; op cases with `far=1`. `measured-here`: taken in the op cases (2, 0 with the
+  switch off) and in no site of the Qwen4 decode graph (attn_v and attn_k are the candidates); the launch count
+  stays 1,580, the step is the same with and without it (11.4056 / 11.3924 ms at 4,096 tokens).
+- 0500-opencl-qwen4exp-mv-flat2-and-the-products-of-one-activation-as-graph-neighbours: only the node order changes
+  under `LLAMA_QWEN4_MV_ADJACENT` (default on): attn_q, attn_k, attn_v and attn_qkv_gate with ssm_beta_alpha are
+  added one after the other, so attn_k and attn_v are neighbours and take `mv_pair` (10 launches a step fewer). And
+  `mv_flat2` (`GGML_OPENCL_FUSE_MV_FLAT2`) runs a tall q8_0 product of the flat arm with a short one of the same
+  column in one launch, each summed in the order of the arm it takes alone (three launches become one, 60 fewer a
+  step). Op case `MV_FLAT2`. `measured-here`: 1,580 -> 1,570 (neighbours) -> 1,510 launches a step; the traced
+  device time of a step at 4,096 tokens 11.177 -> 10.951 ms; mean KL 0.000000 against the capture with both off;
+  the 256-token texts at 4,096 and 16,384 tokens identical.
+- 0501-ggml-ggml-stage-timeline-host-timestamps-of-the-stages-of-a-decode-step: `GGML_STAGE_TIMELINE` writes a
+  step's marks (16 bytes: ns, tag, value), kept in memory and written 4,096 at a time and at exit: llama's entry,
+  first ubatch, memory apply, graph ready, inputs set, compute returned, the logits read, and the backend's
+  enqueue loop, synchronizes, tensor reads and writes. Host timestamps only, one line a mark.
+- 0502-llama-the-logits-read-is-queued-behind-the-graph: the OpenCL backend has no `get_tensor_async`, so
+  `ggml_backend_tensor_get_async` synchronized and then read: two round trips with the card idle between them.
+  `LLAMA_LOGITS_READ_ASYNC=1` hands the row to the backend's batch read entry and lets the getter's synchronize
+  wait; `0` is the old path. `code`.
+- 0503-opencl-async-tensor-reads-through-usm-host-memory: `GGML_OPENCL_READ_USM` (off) copies into a USM host
+  staging area instead of issuing a read with a host pointer; the bytes land at the synchronize. `measured-here`:
+  the read call drops from 4,945 to 5 us of host time, the step is not shorter, and the next step's first
+  synchronize takes 33 us instead of 10.
+- 0504-opencl-llama-the-argmax-of-the-logits-row-from-the-card: `kernel_argmax_first_f32` folds the row in 16
+  work-groups of 256 slices, each from its slice's first element with the serial loop's comparison, and the caller
+  folds the 16 (largest, first index) pairs in order: the first index of the largest logit, as a serial argmax
+  keeps it, for a row of finite values. `llama_set_logits_argmax_only` makes a one-row decode ask for it instead of
+  reading the row, `llama_get_logits_argmax` returns it, `llama_get_logits_late` the row after all. Nothing uses it
+  unless the caller sets it. `GGML_OPENCL_ARGMAX_READ=1` reads the 16 pairs back from a device buffer with one
+  blocking 128-byte read instead of USM host memory. The kernel joins the `cpy.cl` program, so its byte count and
+  FNV hash move and the conv-store cell's C7 row follows them; every other kernel that cell pins is unchanged.
+- 0505-opencl-a-staged-input-write-moves-no-epoch: the scheduler synchronized before each user input copy, and with
+  the inputs staged through the USM ring each of those waits was about 10 us for the staged write in front of it
+  (three times a decode step with the card idle). The write is in order before its consumer and reads the ring, so
+  nothing has to wait for it. `GGML_OPENCL_STAGE_SYNC=1` restores the wait. `code`.
+- 0506-llama-opencl-llama-logits-read-async-2-reads-without-the-synchronize: mode 2 (the default) calls the
+  blocking tensor read directly - on the in-order queue it waits for the graph itself - and a blocking read that
+  returns with nothing enqueued meanwhile leaves the backend synchronized, so the getter's synchronize behind it
+  returns (`GGML_OPENCL_READ_IS_SYNC=0` waits). `code`.
+- 0507-opencl-block-reads-for-the-q8-0-matvec-codes-knobs-for-the-matvec-work-group-shapes: the q8_0 matvec's
+  codes by sub-group block reads (`GGML_OPENCL_MV_Q8_BLOCKREAD=<bits 1 flat, 2 rowsplit, 4 hcpre>`), and the
+  knobs `GGML_OPENCL_MV_Q8_FLAT_NSG`, `_ROWSPLIT_MAXROWS`, `GGML_OPENCL_KQ_ID_NSG`, `_BLOCKREAD`. `measured-here`:
+  flat 3,934.8 -> 3,913.1 us a step (bit 1), rowsplit 1,029.3 -> 1,009.8 (bit 2), hcpre 437.1 -> 443.6 (bit 4), the
+  same text; the sub-group knobs moved nothing; `KQ_ID_BLOCKREAD` is slower (q4_K 625.8 -> 857.8 us) and changes
+  the text; `ROWSPLIT_MAXROWS=2048` is slower by 43 us.
+- 0508-opencl-the-expert-gate-and-up-products-and-their-swiglu-in-one-launch: `moe_gu` (Q4_K and Q5_K, one token;
+  `GGML_OPENCL_FUSE_MOE_GU`, its own build under `GGML_OPENCL_MOE_GU_OPTS`), op case `MOE_GU` over the whole graph.
+  `measured-here`: 1,660 -> 1,596 launches a step, 10,747 -> 10,664 us of device time, the same text.
+- 0509-opencl-moe-gu-also-quantizes-its-output-for-the-down-product: `moe_guq` (`GGML_OPENCL_FUSE_MOE_GUQ`) has the
+  same launch quantize its output for the down product. `measured-here`: 1,596 -> 1,564 launches a step, 10,664 ->
+  10,608 us of device time, the same text.
+- 0510-opencl-knob-for-the-short-k-expert-matvec-with-more-rows-a-sub-group: `GGML_OPENCL_KQ_ID_NDST_SHORT`
+  (`8` or `16`) and `_NSG_SHORT` for the expert matvec at K <= 512. `measured-here`: no gain (q5_K 731.1 -> 738.1 /
+  756.7 us a step at 8 / 16, q6_K 152.9 -> 148.9 / 153.0).
+- 0511-opencl-q8-0-block-reads-flat-rowsplit-moe-gu-and-moe-guq-on-by-default: the default of the three switches
+  above (`MV_Q8_BLOCKREAD=3`, `FUSE_MOE_GU`, `FUSE_MOE_GUQ`) with the arms measured against all three off.
+  `measured-here`: 11.6213 -> 11.3334 ms a step at 4,096 tokens and 12.0324 -> 11.8149 at 16,384 (median of three);
+  mean KL 0.000000 (max 0.000044); the greedy ids identical on 7 prompts and at depth; the op suite green with the
+  switches on and off.
+- 0512-opencl-mv-flat2-takes-two-short-products: the tall flat product carries up to two short products of the same
+  column, each summed in the order of the arm it takes alone (split-K, rowsplit or one slice); a short product the
+  node loop would fuse with what follows keeps its own launch. `GGML_OPENCL_FUSE_MV_FLAT3` (default on; `0` the
+  first form) and `GGML_OPENCL_FUSE_WHY=1` (why `mv_hc_pre` or `mv_flat2` was offered and not taken). Op cases
+  `MV_FLAT2` with `m2`. `measured-here`: 1,414 -> 1,404 launches a step, the traced device time at 4,096 tokens
+  10,806.7 -> 10,787.1 us; the wall does not resolve it (10.8875 -> 10.9135 ms at 4,096 tokens, 11.3833 -> 11.3684
+  at 16,384, the reference again at the end 10.9158 / 11.3961); mean KL 0.000000, the 7 answers byte-identical.
+- 0513-opencl-mv-hc-pre-where-the-mix-lies-on-the-column-two-f16-products-of-one-column-in-one-launch: at 17 hc
+  sites of Qwen4 the allocator puts the pre-mix on the block the SiLU row just freed, where the fused launch would
+  read the column while others write it. The down launch (`mv_scale_act`) now writes the SiLU row a second time
+  into a small backend buffer, and the up launch reads its column there
+  (`GGML_OPENCL_FUSE_MV_HC_PRE_MIRROR`: 1 default, 2 wherever a mirror exists for the op case, 0 off). `mv_f16_pair`
+  (`GGML_OPENCL_FUSE_MV_F16_PAIR`) runs two neighbouring F16 / BF16 one-column products of one column in one
+  launch, each row summed as the one-row kernel sums it, and is dropped by the host when the two dispatches did not
+  end at that kernel; qwen4exp builds the indexer's q_proj next to its k_proj. `measured-here`: 1,404 -> 1,387
+  (mirror) -> 1,377 (pair) launches a step, the traced device time at 4,096 tokens 10,790.7 -> 10,794.4 -> 10,707.5
+  us; the wall does not resolve either (10.9147 / 10.9124 / 10.9352 ms at 4,096 tokens, 11.3803 / 11.3958 / 11.4149
+  at 16,384, the reference again 11.0026 / 11.4099); mean KL 0.000000, the answers byte-identical.
+- 0514-opencl-the-sparse-decode-s-merge-computes-exp-once-a-split: the merge ran a serial pass of lane 0 over the
+  split records (65 at 2,051 keys) and then `exp(m_c - m)` again in each of its 64 lanes for every split. The first
+  sub-group now takes the maximum and the exps once into local memory, lane 0 adds `l` from there while the lanes
+  add their values, and a record's 64 values come by one block read; same sums in the same order.
+  `GGML_OPENCL_FA_MERGE_FAST` (1 default, 2 without the block reads, 0 off); op cases `FLASH_ATTN_EXT` QSA shape
+  with sinks and odd cache sizes. `measured-here`: the merge 225 -> 119.5 us a step at 4k and 16k; alone 10.890 ->
+  10.806 ms a step at 4k and 11.380 -> 11.287 at 16k.
+- 0515-opencl-the-sparse-decode-s-mask-compaction-reads-the-mask-once: the compaction read the mask row twice with a
+  scalar load a lane an entry, so it grew with depth (5.2 us a launch at 4k, 16.8 at 16k). It now reads blocks of
+  128 entries by one sub-group block read, turns the lanes' flags into two 64-bit words with two sub-group sums and
+  places an entry by the count of the set bits before it; the same list. `GGML_OPENCL_FA_COMPACT_FAST` (on, 0 off),
+  rows up to 65,536. `measured-here`: 52 -> 42 us a step at 4k, 168 -> 89 at 16k; alone 11.380 -> 11.298 ms at 16k,
+  no change at 4k.
+- 0516-opencl-top-k-select-with-two-barriers-a-radix-pass: the untiled select zeroed one histogram before each of
+  its four radix passes and item 0 walked up to 256 bins: four barriers a pass. `kernel_top_k_f32_v2` zeroes four
+  histograms once, so a pass has two barriers, and item 0 finds the bucket over 16 loads of 16 bins; the same
+  threshold, the same picks in the same places, the tiled path keeps the old kernel. `GGML_OPENCL_TOPK_FAST` (on,
+  0 off), `GGML_OPENCL_TOPK_DEBUG=1` names the path, `GGML_OPENCL_TOPK_NTH` caps the work-group (a measurement
+  knob). `measured-here`: 163-185 -> 112-121 us a step at 4k, 312-340 -> 244-254 at 16k; alone 10.890 -> 10.856 and
+  11.380 -> 11.332 ms. Op cases `TOP_K`: 540 cases, 435 calls on the new kernel.
+- 0517-opencl-the-sparse-decode-reads-the-odd-q8-0-blocks-of-k-and-v-by-block-reads: the list walk took two byte
+  loads a lane for each q8_0 block of a key and a value row. A block is 34 bytes with its values at +2, so an odd
+  block's values start on a 4-byte boundary and come by one sub-group block read, the same byte to the same lane;
+  the even blocks keep the byte loads, because a block read at their address (2 mod 4) returned wrong values (op
+  cases fail, mean KL 0.45), and the host takes the kernel only where offsets and row strides are multiples of 4.
+  `GGML_OPENCL_FA_SPLIT_BR` (on, 0 off). `measured-here`, as an opt-in arm: the list walk 340 -> 321 us a step at
+  4k and 355 -> 335 at 16k; 10.723 -> 10.698 and 11.142 -> 11.095 ms a step.

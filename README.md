@@ -596,7 +596,8 @@ service's production flags, Flash-Next's expert cache included
   numbers; arcint never truncates or shifts a conversation (DESIGN §3.8).
 - Named lanes (`--served-model-name A,B --lane-ctx CA,CB`) serve two names
   with their own contexts from one copy of the weights; the request's
-  `model` field picks the lane.
+  `model` field picks the lane. In 1.9.4 `--lane-ctx` is the known issue
+  (wrong output; see "Read first" below): do not use it.
 - Speculative decoding drafts with the model's own MTP head. A DFlash2
   drafter is opt-in (`--llama-dflash-gguf`, [docs/llama-engine.md](docs/llama-engine.md)):
   on the dense agent it is faster on short code answers, slower on prose
@@ -790,8 +791,22 @@ service's production flags, Flash-Next's expert cache included
   not evict the referenced stored response — it is a lookup, so it refreshes
   that entry's LRU rank like any other read.
 
-## Known limits (1.9.3)
+## Known limits (1.9.4)
 
+- **A serve's greedy ids move against 1.9.3's; the answer set does not** (`measured-here`). At temperature 0 the ids
+  differ from 1.9.3's on 7 of 7 comparison prompts, the first difference after 45 to 230 tokens.
+  `GGML_OPENCL_MV_Q8_ROWSPLIT=0` alone brings 1.9.3's ids back on 7 of 7 and no sampler switch accounts for the
+  difference (`ARCINT_GREEDY_DEVICE=0`, `ARCINT_LOGITS_INPLACE=0`, `ARCINT_ARGMAX_SIMD=0` and
+  `LLAMA_SAMPLER_FAST_TOPK=0`, each on its own, leave it), so it is the q8_0 row-split rounding of 0488 and 0512,
+  intended numerics. At temperature 0 the answers did not move: 4 of 4 answers, the needle found at 100k and
+  120k, the CSV task 10 of 10 in 3 of 3 runs; at the unit's own sampling (temperature 1.0, top-p 0.95,
+  top-k 20) ten seeded answer runs over 1234..1243 score 7 runs at 10 of 10 against 1.9.3's 6
+  (one-sided Fisher p=0.825), mean 8.20 against 8.00 cases a run -- not significantly worse. **Known
+  issue:** named lanes (`--lane-ctx`, which turn on llama.cpp unified KV) produce wrong output on this
+  and earlier builds (measured on the CPU backend: identical garbage across prompts); do not use
+  `--lane-ctx`. The defect is patch 0119's slot collision, older than 1.9.3's series, so 1.9.3 and
+  earlier show it too. Default starts (`--parallel`/single lane) are unaffected.
+  `GGML_OPENCL_MV_Q8_ROWSPLIT=0`.
 - **Inkling 2 is served again in 1.9.1** (1.9.0 refused it at load; patch 0365 gives the indexed attention op one
   bias: KL against the CPU base 0.0053 nats at 2k where the 1.8.x production build reads 0.0083, on the Arc Pro B70
   and the B60). Known items (`measured-here`, the CHANGELOG's 1.9.1 section has the rows): at temperature 0 the CSV
@@ -824,11 +839,12 @@ service's production flags, Flash-Next's expert cache included
   blocks is refused with a WARN (`REFUSE_ALIGN`), and so is a partial write that would convert a tensor (0230). No
   served path makes such a write (code reading). The IQ4_NL split set keeps a stale-entry exposure the two
   others no longer have (a follow-up).
-- **DSpark with several lanes needs named lanes** (`--lane-ctx`). The default shortlist path returns the drafted
-  ids of one draft decode; with several lanes and no `--lane-ctx` that decode can be split into ubatches, the ids
-  come back for the last one only, and a lane that lost its block's ids drafts nothing that step, without a log
-  line. One lane and named lanes are not affected. The answers stay right (every draft is verified); the cost is
-  speed.
+- **DSpark with several lanes needs named lanes** (`--lane-ctx`), and 1.9.4's known issue makes named lanes
+  unusable (wrong output on this and earlier builds, patch 0119), so a DSpark serve runs one lane. Without
+  `--lane-ctx` the default shortlist path returns the drafted ids of one draft decode; with several lanes that
+  decode can be split into ubatches, the ids come back for the last one only, and a lane that lost its block's
+  ids drafts nothing that step, without a log line. One lane is not affected. The answers stay right (every
+  draft is verified); the cost is speed.
 - DSpark is measured on the Arc Pro B60 with Inkling 2 Mini only (at 165 W; uncapped at depth 0 and 32k only);
   its injection product at 9-15 rows runs on the few-column kernels since 1.9.0 (0400); its KL gate against the CPU base is owed, and the fallback for a drafter the shortlist does not
   serve has never executed anywhere (no drafter on record is one the gate declines); only its rule is

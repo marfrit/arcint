@@ -415,3 +415,56 @@ TEST(force_content_unit_default_promotes_one_request_and_the_requests_false_canc
     CHECK_EQ(off["content"].get<std::string>(), std::string(""));
     CHECK_EQ(off["reasoning_content"].get<std::string>(), std::string("still thinking about it"));
 }
+
+// ---------------------------------- the cut call's prose (chat: the real path)
+//
+// A turn whose tool-call block never closed, after a function name the model had
+// already completed, and that wrote prose instead of parameters: the prose is
+// the turn's answer and goes out as content, the call keeps its name and its
+// incomplete mark, and nothing of the prose turns up in its arguments. The
+// helper fixtures are the ones above (ScriptedBackend, message_of, stream_of).
+namespace {
+
+const std::string kProseTurnHead = "<tool_call>\n<function=write_file>\n";
+const std::string kProseText     = "I will write it now.\n";
+
+json prose_message() {
+    return message_of({"Let me.\n", kProseTurnHead, kProseText}, /*think_open=*/false, json::object(),
+                      /*tools=*/true);
+}
+
+}  // namespace
+
+TEST(force_content_nonstream_prose_after_the_opener_is_the_message_content) {
+    const json msg = prose_message();
+    CHECK_EQ(msg["content"].get<std::string>(), std::string("Let me.\nI will write it now."));
+    CHECK(msg.contains("tool_calls"));
+    if (!msg.contains("tool_calls") || msg["tool_calls"].empty()) return;
+    const json& call = msg["tool_calls"][0];
+    CHECK_EQ(call["function"]["name"].get<std::string>(), std::string("write_file"));
+    CHECK_EQ(call["function"]["arguments"].get<std::string>(), std::string("{"));
+    CHECK(call["function"]["arguments"].get<std::string>().find("write it now") == std::string::npos);
+    CHECK_EQ(msg["tool_calls"].size(), static_cast<size_t>(1));
+}
+
+TEST(force_content_stream_prose_after_the_opener_goes_out_as_content) {
+    const std::vector<json> objs =
+        stream_of({"Let me.\n", kProseTurnHead, kProseText}, /*think_open=*/false, json::object(),
+                  /*tools=*/true, FinishReason::Length);
+    std::string content;
+    for (const std::string& c : deltas_of(objs, "content")) content += c;
+    CHECK_EQ(content, std::string("Let me.\nI will write it now."));
+    // the prose is not in the call delta, and the call is the turn's last one
+    std::string args;
+    std::string name;
+    for (const json& o : objs)
+        for (const json& c : o["choices"])
+            if (c.contains("delta") && c["delta"].contains("tool_calls"))
+                for (const json& tc : c["delta"]["tool_calls"]) {
+                    name = tc["function"].value("name", name);
+                    args += tc["function"].value("arguments", std::string());
+                }
+    CHECK_EQ(name, std::string("write_file"));
+    CHECK_EQ(args, std::string("{"));
+    CHECK_EQ(finish_of_stream(objs), std::string("length"));
+}

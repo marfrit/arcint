@@ -18,6 +18,93 @@ plugin patch series, its patch level part of the package version (`+p1` …
 was retired in 0.8.0. Citations "DESIGN §x" in the entries before 0.8.0
 point into `DESIGN.md` at the tag `openvino-history` (`docs/history.md`).
 
+## 1.9.4 — 2026-12-14
+
+A Qwen4 decode step spends less time waiting between its launches and asks the card for one number instead of a whole
+row: at 4,096 and 16,384 tokens behind the prompt a step takes 10.54 and 10.95 ms where every switch off reads 11.51
+and 12.02 ms, the 256-token greedy texts are identical at both depths in the one-column capture the KL pair uses and
+the KL against the all-off capture has mean 0 and maximum 4.4e-5. The ids a serve draws do move: at temperature 0
+1.9.4's differ from 1.9.3's on all 7 comparison prompts, `GGML_OPENCL_MV_Q8_ROWSPLIT=0` alone restores 1.9.3's ids on
+all 7, and the answer set at temperature 0 is unchanged (4 of 4 answers, the needle at 100k and 120k, CSV 10 of
+10 in 3 of 3 runs). At the unit's own sampling (temperature 1.0, top-p 0.95, top-k 20) ten seeded answer runs over
+1234..1243 score 7 runs at 10 of 10 against 1.9.3's 6 (one-sided Fisher p=0.825) and mean 8.20 against 8.00 cases a
+run: not significantly worse. **Known issue:** named lanes (`--lane-ctx`, which turn on llama.cpp unified KV)
+produce wrong output on this and earlier builds (measured on the CPU backend: identical garbage across prompts);
+do not use `--lane-ctx`. The defect is patch 0119's slot collision, older than 1.9.3's series, so 1.9.3 and
+earlier show it too. Default starts (`--parallel`/single lane) are unaffected. The series is 339 patches (309 in 1.9.3). The units are the operator's.
+
+**Runtime dependency:** as in 1.9.3: llama.cpp `74e7f44` (ggml-org/llama.cpp, 2026-12-03) with
+`contrib/llama.cpp/patches` applied in byte order (`apply-series.sh`), compiled into arcint; the host needs the
+OpenCL ICD loader and Intel's compute runtime.
+
+**Read first — what changes with no switch set:**
+- **A cut tool call is marked as one on the chat route** (`code`). A turn that the token budget, the loop guard or a
+  cancel ends inside a tool-call block still serves that call, with no switch set (`--tool-call-cut item`, its default).
+  1.9.3 served it as an ordinary call, `finish_reason` the only signal a client had, and the words the model wrote
+  after the call's name were swallowed into the call's `arguments`. The entry now carries `status` `incomplete` with
+  `incomplete_details.reason` `tool_call_unterminated`, the words the Responses route's item uses, and that prose is
+  the message's text, where a turn without a block puts it. A complete call's entry is unchanged.
+- **GPT-OSS's prompt attention takes Q and P as two f16 halves** (`measured-here`). 1.9.3's head-64 XMX form rounded
+  them to one f16 half; the two halves keep the product's precision for 1 % of the prompt speed. Against the decode
+  path's logits on the Arc Pro B70 (8 contexts of 2,048 tokens): KL 0.0249, 1.9.3's form 0.0264 and 0.0228 with the
+  form off, no worse than 1.9.3's form within the per-context spread; the prompt 2,328 against 2,353 t/s, one run each.
+  `GGML_OPENCL_FA_DPAS_64=f16` (or `1`) restores 1.9.3's form, `0` the
+  previous kernel.
+- **A decode step's gaps close and its neighbouring products share a launch** (`measured-here`, patches 0488-0517).
+  The logits read is queued behind the graph and the argmax the step needs comes back from the card, so the row stays
+  where it was computed; a staged input write moves no epoch, and a synchronize with nothing enqueued since the last
+  one is skipped. The products of one activation that sat next to each other in the graph run as one launch
+  (`mv_pair` and its GLU and far forms, `mv_flat2`, the hc pre-mix, the F16 pair, `moe_gu`/`moe_guq`), and
+  sigmoid-then-scale, a step's shared expert and its hc sites take one launch each. Kernels: the sparse decode's merge
+  computes its exponential once and its mask compaction reads the mask once, the odd q8_0 blocks of its K and V are read
+  in one go, the wide-K q8_0 matvec of a few hundred rows splits K across sub-groups, the q8_0 block reads serve the
+  flat, rowsplit and expert products, and top-k is a radix pass with two barriers.
+  On the Arc Pro B70, a step at 4,096 and 16,384 tokens behind the prompt: 10.54 and 10.95 ms against 11.51 and 12.02
+  with every switch off (`ARCINT_GREEDY_DEVICE=0` and `ARCINT_LOGITS_INPLACE=0`, the patches' `GGML_OPENCL_*` knobs),
+  mean KL 0.000000 and maximum 0.000044 against the all-off capture, the 256-token greedy texts identical at both
+  depths in that one-column capture, MTP-2's acceptance 3 to 4 % higher.
+- **A serve's greedy ids move against 1.9.3, and the answer set does not** (`measured-here`, `code`). At temperature 0
+  the ids a 1.9.4 serve draws differ from 1.9.3's on 7 of 7 comparison prompts, the first difference after 45 to 230
+  tokens. `GGML_OPENCL_MV_Q8_ROWSPLIT=0` alone brings 1.9.3's ids back on 7 of 7. The sampler switches are not the
+  cause: `ARCINT_GREEDY_DEVICE=0`, `ARCINT_LOGITS_INPLACE=0`, `ARCINT_ARGMAX_SIMD=0` and `LLAMA_SAMPLER_FAST_TOPK=0`,
+  each on its own, leave the ids differing, and each is inert at temperature 0 on this path by reading (the spec lane
+  samples the host rows, the argmax index is identical by construction, a greedy draw returns before the top-k
+  collection). The difference is the q8_0 row-split rounding of 0488 and 0512, intended numerics, so the answer set
+  decides and it is unchanged at the unit's own flags — 4 of 4 answers, the needle found at 100k and 120k,
+  the CSV task 10 of 10 in 3 of 3 runs. The KL pair above runs the one-column decode path, so it does not reach the
+  multi-column verify's logits; the ids A/B above does, and that is where the divergence sits.
+- **The sampler takes the card's argmax and works on llama's own row.** `ARCINT_GREEDY_DEVICE` (default on, one lane)
+  lets a draw that would be the plain argmax take the index the card computed for the step, without the row; a draw
+  that a mask, a penalty, the loop guard's door or a grammar can change reads the row as before, and
+  `ARCINT_GREEDY_DEVICE_CHECK=1` compares the card's index against the sampler's own over the row. `ARCINT_LOGITS_INPLACE`
+  (default on, one lane) hands the sampler llama's row itself instead of a copy (its masks and penalties land there;
+  the next decode rewrites the row whole). Both are off with more than one lane, where the copy stays.
+- **`llama-perplexity` can score only the tail of a chunk** (`LLAMA_PPL_TAIL=<n>`, default the second half), so a deep
+  context is scored over a short tail without holding a chunk of logits on the host.
+
+**Fixed:**
+- **A Harmony tool call's stream span brackets the whole call block** (`code`). In token mode on the Responses route
+  (GPT-OSS), the recipient prefix ` to=functions.` arrives split across token pieces; 1.9.3 read it one piece at a time,
+  opened the `tool_call` span late or not at all, and, because the block's closer is the end-of-generation token the
+  backend stops on, closed a complete call as `truncated`. The span now opens at the piece the prefix begins in and ends
+  on the closer; a block the generation limit cuts still ends `truncated`.
+- **The renderer material names Harmony's block frame** (`code`). For a Harmony template the material carries
+  `special_tokens.frame` (the open, channel, message, constrain and end ids and the recipient prefix) and names
+  `parser.tool_calls` `harmony/1`, so a client renderer splits a turn by the same ids the engine streams. Other
+  dialects' material is unchanged byte for byte.
+
+**Added:**
+- **Two shapes of the served sparse decode in the op suite** (`code`, `test-backend-ops`): the QSA decode shape (2 KV
+  heads, 16 query heads, head size 256, a q8_0 cache) with a mask that keeps 2,051 cells, one that keeps 3 and one that
+  keeps all, for one query row and for the rows of a verify step; and that shape with its sparse selection in the eval
+  suite, on the q8_0 and q4_0 caches.
+
+**Known items:**
+- **The prefill at a 2,048-token ubatch has no row in this release.** It is a separate measurement at the production
+  flags and was not run for 1.9.4; the prefill rows here are at the batch the unit serves. The rows in this section are
+  `measured-here` or `code`; the decode rows are Qwen4-35B-A3B, the prompt row GPT-OSS 20B Q5_0, both on the Arc Pro
+  B70.
+
 ## 1.9.3 — 2026-12-11
 
 GPT-OSS 20B (Q5_0) answers 6 % faster and reads its prompt 11 to 27 % faster, a looped Flash-Next applies all of its

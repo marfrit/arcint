@@ -1,11 +1,247 @@
-0484: a DPAS prompt form for flash attention at head 64, its one argument list
+0484: a DPAS prompt form for flash attention at head 64, Q and P as two f16 halves, its one argument list
 
+diff --git a/ggml/src/ggml-opencl/ggml-opencl-fa-dpas-model.h b/ggml/src/ggml-opencl/ggml-opencl-fa-dpas-model.h
+new file mode 100644
+index 0000000..a59e391
+--- /dev/null
++++ b/ggml/src/ggml-opencl/ggml-opencl-fa-dpas-model.h
+@@ -0,0 +1,230 @@
++// GGML OpenCL DPAS flash-attention prompt kernel - a host model of its arithmetic, no device.
++//
++// ggml-opencl-fa-dpas-model.h - one query row of flash_attn_dpas.cl's sub-group 16 form, value
++// for value, beside two references, in plain C++ (no ggml, no cl_ call), so a CPU test can put
++// the kernel's operand forms next to the attention definition: tests/test-opencl-fa-dpas-x2.cpp.
++//
++//   ggml_cl_fa_model::ref64   the definition in double: softmax over the visible keys and the
++//                             sink, times V
++//   ggml_cl_fa_model::f32     an all-f32 online softmax a key at a time: f32 Q, the f16 K/V
++//                             read as f32, f32 sums - flash_attn_f32_f16.cl's precision. ulp != 0
++//                             moves every logit one f32 ulp up or down (a sensitivity control)
++//   ggml_cl_fa_model::dpas    the DPAS kernel: tiles of BK = 32 keys, S = Q K^T as two chains
++//                             over the halves of DK, the tile's maximum, P relative to the
++//                             running maximum, O += P V, the lanes' partial sums of P, the sink
++//                             after the keys. qmode / pmode say how Q / P enter the products:
++//                               0  in f32 (no kernel form; isolates the other operand)
++//                               1  rounded to f16 (the one-half form, GGML_OPENCL_FA_DPAS_64=1)
++//                               2  as two f16 halves, hi + lo / 2048 (-DFA_X2, the default)
++//
++// What the model does not know: the order in which the device's DPAS adds its 16 products (taken
++// as a chain of fused multiply-adds here) and native_exp's last bits (exp here). Both are f32
++// rounding, three orders of magnitude below the one-half form's error.
++#ifndef GGML_OPENCL_FA_DPAS_MODEL_H
++#define GGML_OPENCL_FA_DPAS_MODEL_H
++
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++#include <vector>
++
++namespace ggml_cl_fa_model {
++
++static inline float h2f(uint16_t h) {
++    const uint32_t s = (uint32_t)(h & 0x8000u) << 16;
++    uint32_t e = (h >> 10) & 0x1Fu, m = h & 0x3FFu, u;
++    if (e == 0) {
++        if (m == 0) { u = s; }
++        else { int sh = 0; while (!(m & 0x400u)) { m <<= 1; ++sh; } m &= 0x3FFu; u = s | ((uint32_t)(113 - sh) << 23) | (m << 13); }
++    } else if (e == 31) { u = s | 0x7F800000u | (m << 13); }
++    else { u = s | ((e + 112) << 23) | (m << 13); }
++    float f; std::memcpy(&f, &u, 4); return f;
++}
++
++// round to nearest even, as the device's (half) conversion
++static inline uint16_t f2h(float f) {
++    uint32_t u; std::memcpy(&u, &f, 4);
++    const uint16_t s = (uint16_t)((u >> 16) & 0x8000u);
++    const uint32_t a = u & 0x7FFFFFFFu;
++    if (a >= 0x7F800000u) return (uint16_t)(s | 0x7C00u | (a > 0x7F800000u ? 0x200u : 0));
++    if (a >= 0x477FF000u) return (uint16_t)(s | 0x7C00u);            // rounds to inf
++    if (a < 0x33000000u)  return s;                                   // below half of the least subnormal
++    int e = (int)(a >> 23) - 127;
++    uint32_t m = (a & 0x7FFFFFu) | 0x800000u;                         // 24 bits
++    int shift = e >= -14 ? 13 : 13 + (-14 - e);                       // bits dropped
++    uint32_t q = m >> shift, r = m & ((1u << shift) - 1), half = 1u << (shift - 1);
++    if (r > half || (r == half && (q & 1))) ++q;
++    if (e >= -14) {
++        // q has 11 bits (or 12 after a carry)
++        uint32_t he = (uint32_t)(e + 15);
++        if (q == 0x800u) { q = 0x400u; ++he; }
++        return (uint16_t)(s | (he << 10) | (q & 0x3FFu));
++    }
++    return (uint16_t)(s | q);                                         // subnormal (a carry lands on the least normal)
++}
++
++static inline float rh(float x) { return h2f(f2h(x)); }
++
++struct row {
++    int DK = 0, DV = 0, n_kv = 0;
++    const float * q = nullptr;          // DK
++    const float * k = nullptr;          // n_kv x DK, the f16 cache read as f32 (exact)
++    const float * v = nullptr;          // n_kv x DV
++    const uint16_t * mask = nullptr;    // n_kv f16, 0xFC00 = masked; null: all visible
++    float scale = 1.f;
++    bool  has_sink = false;
++    float sink = 0.f;
++};
++
++static inline bool visible(const row & r, int key) { return r.mask == nullptr || r.mask[key] != 0xFC00u; }
++static inline float maskv(const row & r, int key) { return r.mask ? h2f(r.mask[key]) : 0.f; }
++
++static inline void ref64(const row & r, double * out) {
++    std::vector<double> s(r.n_kv);
++    double M = -INFINITY;
++    for (int j = 0; j < r.n_kv; ++j) {
++        if (!visible(r, j)) continue;
++        double a = 0;
++        for (int d = 0; d < r.DK; ++d) a += (double) r.q[d] * (double) r.k[(size_t) j * r.DK + d];
++        s[j] = a * (double) r.scale + (double) maskv(r, j);
++        if (s[j] > M) M = s[j];
++    }
++    if (r.has_sink && (double) r.sink > M) M = r.sink;
++    std::vector<double> o(r.DV, 0.0);
++    double L = 0;
++    for (int j = 0; j < r.n_kv; ++j) {
++        if (!visible(r, j)) continue;
++        const double p = std::exp(s[j] - M);
++        L += p;
++        const float * vr = r.v + (size_t) j * r.DV;
++        for (int c = 0; c < r.DV; ++c) o[c] += p * (double) vr[c];
++    }
++    if (r.has_sink) L += std::exp((double) r.sink - M);
++    for (int c = 0; c < r.DV; ++c) out[c] = L > 0 ? o[c] / L : 0.0;
++}
++
++static inline uint32_t mix(uint32_t x) { x ^= x >> 16; x *= 0x7feb352dU; x ^= x >> 15; x *= 0x846ca68bU; x ^= x >> 16; return x; }
++
++static inline void f32(const row & r, float * out, int ulp = 0, uint32_t seed = 0) {
++    float M = -INFINITY, S = 0.f;
++    std::vector<float> o(r.DV, 0.f);
++    for (int j = 0; j < r.n_kv; ++j) {
++        if (!visible(r, j)) continue;
++        float a = 0.f;
++        const float * kr = r.k + (size_t) j * r.DK;
++        for (int d = 0; d < r.DK; ++d) a = std::fma(r.q[d] * r.scale, kr[d], a);
++        float s = a + maskv(r, j);
++        if (ulp) s = std::nextafterf(s, (mix(seed * 0x9E3779B9u + (uint32_t) j) & 1) ? INFINITY : -INFINITY);
++        float p = 1.f;
++        if (s > M) {
++            const float ms = std::exp(M - s);
++            M = s; S *= ms;
++            for (int c = 0; c < r.DV; ++c) o[c] *= ms;
++        } else {
++            p = std::exp(s - M);
++        }
++        const float * vr = r.v + (size_t) j * r.DV;
++        for (int c = 0; c < r.DV; ++c) o[c] = std::fma(p, vr[c], o[c]);
++        S += p;
++    }
++    if (r.has_sink) {
++        if (r.sink > M) {
++            const float ms = std::exp(M - r.sink);
++            M = r.sink; S = S * ms + 1.f;
++            for (int c = 0; c < r.DV; ++c) o[c] *= ms;
++        } else {
++            S += std::exp(r.sink - M);
++        }
++    }
++    for (int c = 0; c < r.DV; ++c) out[c] = S > 0.f ? o[c] / S : 0.f;
++}
++
++static const float FA_EMU_M_INIT = -3.0e38f;
++// the kernel's FA_X2_SCALE and FA_X2_MIN (the test reads them from the .cl and compares)
++static const float FA_X2_SCALE = 2048.0f;           // 2^11: the low half's scale, exact
++static const float FA_X2_MIN   = 6.103515625e-5f;   // 2^-14, the least normal half: below it a value is the low half alone
++static const float FA_EMU_LO   = FA_X2_SCALE;
++
++// the two halves of x: hi (0 below FA_X2_MIN, so no f16 subnormal is a hi operand) and lo
++static inline void halves(float x, float & hi, float & lo) {
++    hi = rh(std::fabs(x) >= FA_X2_MIN ? x : 0.f);
++    lo = rh((x - hi) * FA_X2_SCALE);
++}
++
++static inline void dpas(const row & r, float * out, int qmode, int pmode) {
++    const int DK = r.DK, DV = r.DV, BK = 32;
++    std::vector<float> qh(DK), ql(DK, 0.f);
++    for (int d = 0; d < DK; ++d) {
++        const float x = r.q[d] * r.scale;
++        if (qmode == 2) halves(x, qh[d], ql[d]);
++        else qh[d] = qmode == 0 ? x : rh(x);
++    }
++    int kv_end = r.n_kv;
++    while (kv_end > 0 && !visible(r, kv_end - 1)) --kv_end;
++    float m = FA_EMU_M_INIT, l[16];
++    for (int i = 0; i < 16; ++i) l[i] = 0.f;
++    std::vector<float> o(DV, 0.f), o2(DV, 0.f);
++    for (int t0 = 0; t0 < kv_end; t0 += BK) {
++        float s0[32], s1[32], t0a[32], t1a[32], s[32];
++        const float * kr[32]; const float * vr[32];
++        for (int j = 0; j < BK; ++j) {
++            const int kk = t0 + j < r.n_kv ? t0 + j : r.n_kv - 1;
++            kr[j] = r.k + (size_t) kk * DK; vr[j] = r.v + (size_t) kk * DV;
++            s0[j] = s1[j] = t0a[j] = t1a[j] = 0.f;
++        }
++        for (int d = 0; d < DK / 2; ++d) {
++            const float a0 = qh[d], a1 = qh[d + DK / 2];
++            for (int j = 0; j < BK; ++j) { s0[j] = std::fma(a0, kr[j][d], s0[j]); s1[j] = std::fma(a1, kr[j][d + DK / 2], s1[j]); }
++        }
++        if (qmode == 2) {
++            for (int d = 0; d < DK / 2; ++d) {
++                const float a0 = ql[d], a1 = ql[d + DK / 2];
++                for (int j = 0; j < BK; ++j) { t0a[j] = std::fma(a0, kr[j][d], t0a[j]); t1a[j] = std::fma(a1, kr[j][d + DK / 2], t1a[j]); }
++            }
++        }
++        float smax = FA_EMU_M_INIT;
++        for (int j = 0; j < BK; ++j) {
++            const int key = t0 + j;
++            float sv = s0[j] + s1[j];
++            if (qmode == 2) sv += (t0a[j] + t1a[j]) * (1.f / FA_EMU_LO);
++            s[j] = key < r.n_kv && visible(r, key) ? sv + maskv(r, key) : FA_EMU_M_INIT;
++            if (s[j] > smax) smax = s[j];
++        }
++        if (smax > m) {
++            const float corr = std::exp(m - smax);
++            for (int i = 0; i < 16; ++i) l[i] *= corr;
++            for (int c = 0; c < DV; ++c) { o[c] *= corr; o2[c] *= corr; }
++            m = smax;
++        }
++        for (int j = 0; j < BK; ++j) {
++            const float p = s[j] > 0.5f * FA_EMU_M_INIT ? std::exp(s[j] - m) : 0.f;
++            float ph = pmode == 0 ? p : rh(p), pl = 0.f;
++            if (pmode == 2) halves(p, ph, pl);
++            l[j & 15] += pmode == 1 ? ph : p;     // the one-half form sums what P V multiplies
++            for (int c = 0; c < DV; ++c) o[c] = std::fma(ph, vr[j][c], o[c]);
++            if (pmode == 2) {
++                for (int c = 0; c < DV; ++c) o2[c] = std::fma(pl, vr[j][c], o2[c]);
++            }
++        }
++    }
++    if (pmode == 2) for (int c = 0; c < DV; ++c) o[c] += o2[c] * (1.f / FA_EMU_LO);
++    float sk = 0.f;
++    if (r.has_sink) {
++        const float nm = r.sink > m ? r.sink : m;
++        if (nm > m) {
++            const float cs = std::exp(m - nm);
++            for (int i = 0; i < 16; ++i) l[i] *= cs;
++            for (int c = 0; c < DV; ++c) o[c] *= cs;
++        }
++        m = nm;
++        sk = std::exp(r.sink - nm);
++    }
++    float lv = 0.f;
++    for (int i = 0; i < 16; ++i) lv += l[i];
++    lv += sk;
++    for (int c = 0; c < DV; ++c) out[c] = lv > 0.f ? o[c] / lv : 0.f;
++}
++
++} // namespace ggml_cl_fa_model
++
++#endif // GGML_OPENCL_FA_DPAS_MODEL_H
 diff --git a/ggml/src/ggml-opencl/ggml-opencl-fa-dpas-route.h b/ggml/src/ggml-opencl/ggml-opencl-fa-dpas-route.h
 new file mode 100644
-index 000000000..6f2fa534e
+index 0000000..a1711e2
 --- /dev/null
 +++ b/ggml/src/ggml-opencl/ggml-opencl-fa-dpas-route.h
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,113 @@
 +// GGML OpenCL DPAS flash-attention prompt kernels - pure dispatch decision, no device.
 +//
 +// ggml-opencl-fa-dpas-route.h - which head sizes the DPAS prompt kernel
@@ -26,12 +262,19 @@ index 000000000..6f2fa534e
 +//      FA_CARRY and quantized K/V forms are not built there, nor are the decode
 +//      kernels' bias variants; the prompt kernel reads the indexed bias itself.
 +//      The dispatcher passes the cache type as GGML_OPENCL_FA_DPAS_64 allows, unset on.
++//      Its operands (ggml_cl_fa_dpas_64_mode): Q and P as two f16 halves
++//      each (-DFA_X2), 22 bits an operand, unless the switch asks for the one-half
++//      form the entry started with (a measurement arm: every logit then carries
++//      Q's rounding to f16, which GPT-OSS 20B's next-token distribution shows).
 +//
 +// Anything else, an asymmetric head (d_head_v != d_head_q) included, has no
 +// DPAS kernel; flash_attn_f32_f16.cl takes those prompts.
 +
 +#ifndef GGML_OPENCL_FA_DPAS_ROUTE_H
 +#define GGML_OPENCL_FA_DPAS_ROUTE_H
++
++#include <stdlib.h>
++#include <string.h>
 +
 +#define GGML_CL_FA_DPAS_IDX_512 2   // the sinks carve-out, built on first use
 +#define GGML_CL_FA_DPAS_IDX_64  3   // head 64, f16 K/V cache, sub-group 16 build
@@ -73,6 +316,37 @@ index 000000000..6f2fa534e
 +    return idx >= 0 && idx < GGML_CL_FA_DPAS_NIDX && idx != GGML_CL_FA_DPAS_IDX_512;
 +}
 +
++// GGML_OPENCL_FA_DPAS_64, the head-64 entry's switch:
++//   unset, "2", "x2"   on, Q and P as two f16 halves an operand (-DFA_X2)
++//   "1", "f16"         on, one half an operand: 0484's form, kept to measure against
++//   "0", "off"         off, flash_attn_f32_f16.cl takes the head-64 prompts
++#define GGML_CL_FA_DPAS_64_OFF 0
++#define GGML_CL_FA_DPAS_64_F16 1
++#define GGML_CL_FA_DPAS_64_X2  2
++static inline int ggml_cl_fa_dpas_64_mode(const char * env) {
++#ifdef FA_DPAS_X2_RED
++    // the rule without the two f16 halves: any value but 0 is the one-half form
++    return env == NULL || atoi(env) != 0 ? GGML_CL_FA_DPAS_64_F16 : GGML_CL_FA_DPAS_64_OFF;
++#else
++    if (env == NULL || env[0] == 0 || strcmp(env, "x2") == 0) {
++        return GGML_CL_FA_DPAS_64_X2;
++    }
++    if (strcmp(env, "f16") == 0) {
++        return GGML_CL_FA_DPAS_64_F16;
++    }
++    if (strcmp(env, "off") == 0) {
++        return GGML_CL_FA_DPAS_64_OFF;
++    }
++    const int v = atoi(env);
++    return v == 0 ? GGML_CL_FA_DPAS_64_OFF : v == 1 ? GGML_CL_FA_DPAS_64_F16 : GGML_CL_FA_DPAS_64_X2;
++#endif
++}
++
++// what the entry's build adds to the kernel's options: the two-half operands at head 64
++static inline const char * ggml_cl_fa_dpas_xopt(int idx, int mode64) {
++    return idx == GGML_CL_FA_DPAS_IDX_64 && mode64 == GGML_CL_FA_DPAS_64_X2 ? " -DFA_X2" : "";
++}
++
 +// whether the entry has the whole build family: the FA_CARRY and the quantized
 +// K/V forms here, the GQA decode kernels beside it. The head-64 entry is the
 +// plain prompt kernel only, so its calls keep today's route in all those forms
@@ -82,7 +356,7 @@ index 000000000..6f2fa534e
 +
 +#endif // GGML_OPENCL_FA_DPAS_ROUTE_H
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 54cd759ff..9e2702816 100644
+index b81399d..4da3911 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
 @@ -15,6 +15,7 @@
@@ -93,7 +367,7 @@ index 54cd759ff..9e2702816 100644
  #include "ggml-opencl-cpy-t01.h"
  #include "ggml-opencl-cpy-coords.h"   // the copy kernels' division-free coordinates, pure (CPU-testable)
  #include "ggml-opencl-cpy-route.h"    // the copy dispatch's kernel choice, pure (CPU-testable)
-@@ -2067,14 +2068,16 @@ struct ggml_backend_opencl_context {
+@@ -2075,14 +2076,16 @@ struct ggml_backend_opencl_context {
      cl_kernel kernel_gdn_intel_tg = nullptr;
      // Intel, prompt attention on the XMX units (flash_attn_dpas.cl; SG 16 or 8)
      // [0] head size 256, [1] 128, [2] 512 (0106: built on first use, two
@@ -116,7 +390,7 @@ index 54cd759ff..9e2702816 100644
      cl_kernel kernel_fa_mask_cls = nullptr;       // the mask by 8 x 32 blocks (flash_attn_dpas2.cl)
      // 0198: the port arm (flash_attn_port.cl, after trellis-serve's fa::Kern), unset is on, the
      // production unit's value; 0 or off turns it off
-@@ -2117,7 +2120,7 @@ struct ggml_backend_opencl_context {
+@@ -2125,7 +2128,7 @@ struct ggml_backend_opencl_context {
      bool        fa_dpas512_tried = false;
      // the keys split across work-groups (llama.cpp CUDA's parallel_blocks):
      // the states' merge, and the work-groups the card runs at once
@@ -125,7 +399,7 @@ index 54cd759ff..9e2702816 100644
      int       fa_dpas2_wave = 0;
      // Intel Xe2, decode / verify rows on the XMX units, a KV head's query
      // heads and rows in one pass (flash_attn_gqa_dpas.cl): f16, q8q8, q8q4, q4q4
-@@ -8109,9 +8112,15 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -8119,15 +8122,30 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
              backend_ctx->fa_dpas_nsg   = nsg;
              backend_ctx->fa_dpas_xopts = qg_opt + vblk_opt;
              backend_ctx->fa_dpas_qopts = qg_opt;
@@ -135,7 +409,10 @@ index 54cd759ff..9e2702816 100644
 +            // head sizes 256 (the Qwens), 128 (Mistral Small 24B) and 64 (GPT-OSS
 +            // 20B) for an f16 cache; 512 on first use (0106). 64 is the plain
 +            // prompt only: the tile of a head 64 fits with room to spare, and the
-+            // carry and quantized forms and the decode bias variants are not built
++            // carry and quantized forms and the decode bias variants are not built there.
++            // Its Q and P are two f16 halves an operand (-DFA_X2) unless
++            // GGML_OPENCL_FA_DPAS_64 asks for the one-half form
++            const int fa64_mode = ggml_cl_fa_dpas_64_mode(getenv("GGML_OPENCL_FA_DPAS_64"));
 +            for (int di = 0; di < GGML_CL_FA_DPAS_NIDX; ++di) {
 +                if (!ggml_cl_fa_dpas_startup(di) || (di == GGML_CL_FA_DPAS_IDX_64 && sg != 16)) {
 +                    continue;
@@ -143,8 +420,21 @@ index 54cd759ff..9e2702816 100644
 +                const int dk = ggml_cl_fa_dpas_dk(di);
                  cl_program p = build_program_from_source_optional(backend_ctx, kernel_src.c_str(),
                      compile_opts + " -cl-intel-256-GRF-per-thread -DDK=" + std::to_string(dk) + " -DFA_SG=" + std::to_string(sg) +
-                     " -DNSG=" + std::to_string(nsg) + " -DBK=32" + qg_opt + vblk_opt +
-@@ -8151,7 +8160,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+-                    " -DNSG=" + std::to_string(nsg) + " -DBK=32" + qg_opt + vblk_opt +
++                    " -DNSG=" + std::to_string(nsg) + " -DBK=32" + qg_opt + vblk_opt + ggml_cl_fa_dpas_xopt(di, fa64_mode) +
+                     ggml_cl_fa_dpas_opts("dpas v1"));
+                 if (p != nullptr) {
+                     CL_CHECK((backend_ctx->kernel_fa_dpas_dk[di] = clCreateKernel(p, "flash_attn_f32_f16_dpas", &err), err));
++                    if (di == GGML_CL_FA_DPAS_IDX_64) {
++                        GGML_LOG_INFO("ggml_opencl: flash_attn_dpas.cl head 64 operands: %s\n",
++                                      fa64_mode == GGML_CL_FA_DPAS_64_X2 ? "two f16 halves (FA_X2)" :
++                                      fa64_mode == GGML_CL_FA_DPAS_64_F16 ? "one f16 half (GGML_OPENCL_FA_DPAS_64=1)" :
++                                      "built, switched off (GGML_OPENCL_FA_DPAS_64=0)");
++                    }
+                     if (qg) {
+                         // the global-Q build needs its conversion kernel: without it
+                         // the build is dropped, not run on f32 Q
+@@ -8161,7 +8179,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
                  // a quantized prompt's K/V dequantized to f16 a block of keys at a
                  // time, the softmax state carried between the blocks (FA_CARRY;
                  // the sub-group 16 kernel only)
@@ -153,7 +443,7 @@ index 54cd759ff..9e2702816 100644
                      cl_program pc = build_program_from_source_optional(backend_ctx, kernel_src.c_str(),
                          compile_opts + " -cl-intel-256-GRF-per-thread -DDK=" + std::to_string(dk) + " -DFA_SG=16" +
                          " -DNSG=" + std::to_string(nsg) + " -DBK=32 -DFA_CARRY" +
-@@ -8184,7 +8193,8 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -8194,7 +8212,8 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
                  // caches to flash_attn_f32_q8_0.cl / the host dequantization
                  const char * fq_env = getenv("GGML_OPENCL_FA_DPAS_Q");
                  const int kvt[3][2] = { {1, 1}, {1, 2}, {2, 2} };
@@ -163,7 +453,7 @@ index 54cd759ff..9e2702816 100644
                      cl_program pq = build_program_from_source_optional(backend_ctx, kernel_src.c_str(),
                          compile_opts + " -cl-intel-256-GRF-per-thread -DDK=" + std::to_string(dk) + " -DFA_SG=" + std::to_string(sg) +
                          " -DNSG=" + std::to_string(nsg) + " -DBK=32" + qg_opt + " -DKT=" + std::to_string(kvt[i][0]) +
-@@ -8211,6 +8221,8 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -8221,6 +8240,8 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
                  ggml_cl_downgrade("path=fallback reason=%s what=%s", "not-built", "fa_dpas"), GGML_LOG_WARN("ggml_opencl: flash_attn_dpas.cl not built; flash_attn_f32_f16.cl takes the prompt\n");
              } else if (backend_ctx->kernel_fa_dpas_dk[1] == nullptr) {
                  ggml_cl_downgrade("path=fallback reason=%s what=%s", "not-built", "fa_dpas_128"), GGML_LOG_WARN("ggml_opencl: flash_attn_dpas.cl not built at head size 128; flash_attn_f32_f16.cl takes those prompts\n");
@@ -172,22 +462,26 @@ index 54cd759ff..9e2702816 100644
              }
              // the prompt kernel after vLLM's head-256 policy and sycl-tla's
              // mainloop (flash_attn_dpas2.cl): K/V straight into registers by 2D
-@@ -37262,8 +37274,12 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -37388,8 +37409,16 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
      // A prompt goes to flash_attn_dpas.cl here; up to 8 rows with quantized
      // K/V to flash_attn_*_q1_split_intel further down.
      // Intel, a prompt: flash_attn_dpas.cl (the XMX units), f16 or quantized K/V
 -    // head size 256 or 128 (index 0 / 1 of the kernel arrays)
 -    const int fa_dki = d_head_q == 256 && d_head_v == 256 ? 0 : d_head_q == 128 && d_head_v == 128 ? 1 : -1;
 +    // head size 256, 128 or, for an f16 cache, 64 (the kernel arrays' index).
-+    // GGML_OPENCL_FA_DPAS_64=0 leaves a head-64 call on flash_attn_f32_f16.cl; unset is on. It changes a
-+    // prompt's logits, inside the answer-level bar (contrib/llama.cpp/README.md, 0484)
++    // GGML_OPENCL_FA_DPAS_64=0 leaves a head-64 call on flash_attn_f32_f16.cl; unset is on, with Q and P
++    // as two f16 halves an operand (ggml_cl_fa_dpas_64_mode). It changes a prompt's logits, inside the
++    // answer-level bar (contrib/llama.cpp/README.md, 0484). The one-half form (=1, 1.9.3's default) rounds
++    // Q to f16: a layer's output moves by a relative 2e-4 to 9e-4 on GPT-OSS 20B's activations (the f32
++    // path: 2e-7 to 2e-6; 72 prompt calls of 1024+ keys, the host model of ggml-opencl-fa-dpas-model.h
++    // against a double). Its speed, one run each: pp512 1424.8 vs 1369.4 t/s (+4.0 %)
 +    static const char * fa64_env = getenv("GGML_OPENCL_FA_DPAS_64");
-+    static const bool   fa64_on  = fa64_env == nullptr || atoi(fa64_env) != 0;
++    static const bool   fa64_on  = ggml_cl_fa_dpas_64_mode(fa64_env) != GGML_CL_FA_DPAS_64_OFF;
 +    const int fa_dki = ggml_cl_fa_dpas_idx((int) d_head_q, (int) d_head_v, is_mixed && fa64_on ? 1 : 0);
      // 0106: the prompt kernels' index, 2 for head size 512 (two work-groups a
      // head, fa_nvh, each a half of V's columns; the GQA decode arrays stay 0 / 1)
      const int fa_pi  = intel512 ? 2 : fa_dki;
-@@ -37292,8 +37308,10 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -37418,8 +37447,10 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
          (mask == nullptr || (mask->type == GGML_TYPE_F16 && mask->ne[0] >= n_kv && mask->ne[1] >= n_q));
  
      if (backend_ctx->gpu_family == INTEL && n_q > 8 && !fa_dpas_ok && !gqa_wide) {
@@ -199,7 +493,86 @@ index 54cd759ff..9e2702816 100644
      }
      if (fa_dpas_ok) {
          cl_mem    nomask = nullptr;
-@@ -38086,7 +38104,7 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -37437,6 +37468,10 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+         const cl_ulong zero_ul = 0;
+         cl_mem   q16 = nullptr;
+         cl_ulong q16_nb1 = 0, q16_nb2 = 0, q16_nb3 = 0;
++        // the in-place form reads Q itself, or the FA_QG blocks when the sub-group 8
++        // build made them; both prompt forms bind one argument list (run_fa)
++        cl_mem   q1_arg = extra_q->data_device;
++        cl_ulong q1_off = offset_q;
+         auto prep_q16 = [&]() {
+             ggml_cl_buffer & qbuf = backend_ctx->scratch_buffer("fa_dpas2_q16");
+             qbuf.allocate(backend_ctx->context, (size_t) n_batch * n_head * n_q * d_head_q * sizeof(cl_half));
+@@ -37502,8 +37537,8 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+                     (fb_table != nullptr && fb_idx != nullptr ? 4u : 0u) | (mcls != nullptr ? 8u : 0u) |
+                     (carry != nullptr ? 16u : 0u) | (parts != nullptr ? 32u : 0u));
+             int a = 0;
+-            CL_CHECK(clSetKernelArg(kd, a++, sizeof(cl_mem),   v2 ? &q16 : &extra_q->data_device));
+-            CL_CHECK(clSetKernelArg(kd, a++, sizeof(cl_ulong), v2 ? &zero_ul : &offset_q));
++            CL_CHECK(clSetKernelArg(kd, a++, sizeof(cl_mem),   v2 ? &q16 : &q1_arg));
++            CL_CHECK(clSetKernelArg(kd, a++, sizeof(cl_ulong), v2 ? &zero_ul : &q1_off));
+             CL_CHECK(clSetKernelArg(kd, a++, sizeof(cl_mem),   &kbuf));
+             CL_CHECK(clSetKernelArg(kd, a++, sizeof(cl_ulong), &koff));
+             CL_CHECK(clSetKernelArg(kd, a++, sizeof(cl_mem),   &vbuf));
+@@ -37816,8 +37851,6 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+         cl_kernel kd = kd_sel;
+         // sub-group 8 built with FA_QG: Q to f16 a-operand blocks first, the
+         // kernel reads them in place of Q (q_nb* unused)
+-        cl_mem   q_arg  = extra_q->data_device;
+-        cl_ulong q_off  = offset_q;
+         GGML_ASSERT(kd != nullptr);
+         if (backend_ctx->kernel_fa_q_blk_dk[fa_pi] != nullptr) {
+             cl_kernel kq = backend_ctx->kernel_fa_q_blk_dk[fa_pi];
+@@ -37838,41 +37871,13 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+             size_t lws[3] = { (size_t) d_head_q / 8, 4, 1 };
+             size_t gws[3] = { (size_t) d_head_q / 8, (size_t) n_g * 8, (size_t) n_head * n_batch };
+             backend_ctx->enqueue_ndrange_kernel(kq, 3, gws, lws, dst);
+-            q_arg = qbuf.buffer;
+-            q_off = 0;
++            q1_arg = qbuf.buffer;
++            q1_off = 0;
+         }
+-        int a = 0;
+-        CL_CHECK(clSetKernelArg(kd, a++, sizeof(cl_mem),   &q_arg));
+-        CL_CHECK(clSetKernelArg(kd, a++, sizeof(cl_ulong), &q_off));
+-        CL_CHECK(clSetKernelArg(kd, a++, sizeof(cl_mem),   &k_data_device));
+-        CL_CHECK(clSetKernelArg(kd, a++, sizeof(cl_ulong), &offset_k));
+-        CL_CHECK(clSetKernelArg(kd, a++, sizeof(cl_mem),   &v_data_device));
+-        CL_CHECK(clSetKernelArg(kd, a++, sizeof(cl_ulong), &offset_v));
+-        CL_CHECK(clSetKernelArg(kd, a++, sizeof(cl_mem),   mask_buffer ? &mask_buffer : &nomask));
+-        CL_CHECK(clSetKernelArg(kd, a++, sizeof(cl_ulong), &offset_mask));
+-        CL_CHECK(clSetKernelArg(kd, a++, sizeof(cl_mem),   &extra_o->data_device));
+-        CL_CHECK(clSetKernelArg(kd, a++, sizeof(cl_ulong), &offset_o));
+-        CL_CHECK(clSetKernelArg(kd, a++, sizeof(float),    &scale));
+-        CL_CHECK(clSetKernelArg(kd, a++, sizeof(int),      &n_q));
+-        CL_CHECK(clSetKernelArg(kd, a++, sizeof(int),      &n_kv));
+-        CL_CHECK(clSetKernelArg(kd, a++, sizeof(int),      &n_head));
+-        CL_CHECK(clSetKernelArg(kd, a++, sizeof(int),      &n_head_kv));
+-        const cl_ulong nbs[15] = { q_nb1, q_nb2, q_nb3, k_nb1, k_nb2, k_nb3, v_nb1, v_nb2, v_nb3,
+-                                   o_nb1, o_nb2, o_nb3, mask_nb1, mask_nb2, mask_nb3 };
+-        for (const cl_ulong & nb : nbs) {
+-            CL_CHECK(clSetKernelArg(kd, a++, sizeof(cl_ulong), &nb));
+-        }
+-        const int mne2 = mask ? mask_ne2 : 1, mne3 = mask ? mask_ne3 : 1;
+-        const int k_ne3 = (int) k->ne[3], v_ne3 = (int) v->ne[3];
+-        CL_CHECK(clSetKernelArg(kd, a++, sizeof(int), &mne2));
+-        CL_CHECK(clSetKernelArg(kd, a++, sizeof(int), &mne3));
+-        CL_CHECK(clSetKernelArg(kd, a++, sizeof(int), &n_batch));
+-        CL_CHECK(clSetKernelArg(kd, a++, sizeof(int), &k_ne3));
+-        CL_CHECK(clSetKernelArg(kd, a++, sizeof(int), &v_ne3));
+-        const size_t bq = (size_t) backend_ctx->fa_dpas_bq, nthr = (size_t) backend_ctx->fa_dpas_nthr;
+-        size_t gws[3] = { (size_t) CEIL_DIV(n_q, (int) bq) * nthr, (size_t) n_head * fa_nvh, (size_t) n_batch };
+-        size_t lws[3] = { nthr, 1, 1 };
+-        backend_ctx->enqueue_ndrange_kernel(kd, 3, gws, lws, dst);
++        // the in-place form goes through run_fa as well: one argument list for every
++        // prompt launch, so a parameter added to the kernel is set by all of them
++        run_fa(kd, false, k_data_device, offset_k, k_nb1, k_nb2, k_nb3, v_data_device, offset_v, v_nb1, v_nb2, v_nb3,
++               n_kv, false, nullptr, 0, 0, 0);
+         return;
+     }
+     static const char * fdiq_env = getenv("GGML_OPENCL_FA_INTEL_SPLIT");
+@@ -38212,7 +38217,7 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
          }
      }
      bool use_fd_gqa = false;
@@ -208,11 +581,205 @@ index 54cd759ff..9e2702816 100644
          n_head_kv > 0 && n_head % n_head_kv == 0 && (n_head / n_head_kv) * n_q <= backend_ctx->fa_gqa_tiles * 8) {
          const int gi = is_mixed ? 0 : kvq >= 0 ? kvq + 1 : -1;
          // 0089: 1-3 rows take the staged form when the int8 switch built it
+diff --git a/ggml/src/ggml-opencl/kernels/flash_attn_dpas.cl b/ggml/src/ggml-opencl/kernels/flash_attn_dpas.cl
+index a96d11a..d8e75c4 100644
+--- a/ggml/src/ggml-opencl/kernels/flash_attn_dpas.cl
++++ b/ggml/src/ggml-opencl/kernels/flash_attn_dpas.cl
+@@ -18,8 +18,21 @@
+ // GGML_PREC_F32 (which llama.cpp sets on every attention) asks for f32
+ // accumulation, and the CPU reference rounds Q to f16 and accumulates P V
+ // in f16. K/V broadcast over dimension 3 as ggml-cpu does
+-// (k index batch / (n_batch / k_ne3)). No ALiBi, softcap or sinks (the
+-// host keeps those on flash_attn_f32_f16.cl).
++// (k index batch / (n_batch / k_ne3)). No ALiBi or softcap (the host keeps
++// those on flash_attn_f32_f16.cl); the sink and the indexed bias are read here
++// (0144).
++//
++// FA_X2 (the head-64 build, sub-group 16, f16 K/V): Q and P enter the
++// products as two f16 halves each, x = hi + lo / 2048 with hi = (half) x and
++// lo = (half) ((x - hi) * 2048), so an operand carries 22 bits instead of 11.
++// K and V are f16 in the cache, so a product of a half with them is exact in
++// f32 and the two DPAS chains sum to the f32 product of flash_attn_f32_f16.cl
++// up to the order of the additions. With one half an operand (the form above)
++// every logit carries Q's rounding, a relative 2^-12 a component: on GPT-OSS
++// 20B (logits of 30 to 160) that moved a layer's output by a relative 2e-4
++// to 9e-4, a thousand times the f32 path's own rounding. The sum of P is taken from
++// the f32 P. A value below FA_X2_MIN (the least normal half) goes into the
++// low half alone, so no f16 subnormal is ever a hi operand.
+ 
+ #ifndef DK
+ #define DK 256
+@@ -60,8 +73,19 @@
+ #if DVH != DV
+ #error "flash_attn_dpas.cl (SG 16): one work-group a head, all DV columns"
+ #endif
++#ifdef FA_X2
++#ifdef FA_CARRY
++#error "flash_attn_dpas.cl: FA_X2 has no carried form: the carry holds one O a row"
++#endif
++#define FA_X2_SCALE 2048.0f                 // 2^11: the low half's scale, exact
++#define FA_X2_INV   (1.0f / 2048.0f)
++#define FA_X2_MIN   6.103515625e-5f         // 2^-14, the least normal half: below it the value is the low half alone
++#endif
+ 
+ #else
++#ifdef FA_X2
++#error "flash_attn_dpas.cl: FA_X2 is the sub-group 16 form only"
++#endif
+ // SG 8 (Xe-HPG): a pair of sub-groups shares 8 query rows, each owning half
+ // of the output columns (its DV / 2 columns of O, DV / 16 float8, in registers) and
+ // computing S itself; the a operand packs two keys a lane, so P is re-laid
+@@ -220,6 +244,11 @@ kernel void flash_attn_f32_f16_dpas(
+ 
+     float8 o[NDC];
+     for (int c = 0; c < NDC; ++c) o[c] = (float8)(0.f);
++#ifdef FA_X2
++    // P's low halves times V, scaled by FA_X2_SCALE; joined to o at the end
++    float8 o2[NDC];
++    for (int c = 0; c < NDC; ++c) o2[c] = (float8)(0.f);
++#endif
+     // l: this lane's share of each row's sum, reduced once at the end
+     float m[8], l[8];
+     for (int r = 0; r < 8; ++r) { m[r] = M_INIT; l[r] = 0.f; }
+@@ -243,16 +272,30 @@ kernel void flash_attn_f32_f16_dpas(
+     // lane = K-element (column), component = M row, so lane i holds column
+     // c*16+i of all 8 rows.
+     short8 qreg[KC];
++#ifdef FA_X2
++    short8 qlo[KC];
++#endif
+     {
+         const int d0 = lane;
+         for (int c = 0; c < KC; ++c) {
+             half hv[8];
++#ifdef FA_X2
++            half hl[8];
++#endif
+             for (int j = 0; j < 8; ++j) {
+                 const int qr = q_sg + j;
+                 const float xv = qr < n_q ? ((global const float *)(qb + qr * q_nb1))[c * 16 + d0] * scale : 0.f;
++#ifdef FA_X2
++                hv[j] = (half) (fabs(xv) >= FA_X2_MIN ? xv : 0.f);
++                hl[j] = (half) ((xv - (float) hv[j]) * FA_X2_SCALE);
++#else
+                 hv[j] = (half) xv;
++#endif
+             }
+             qreg[c] = as_short8((half8)(hv[0], hv[1], hv[2], hv[3], hv[4], hv[5], hv[6], hv[7]));
++#ifdef FA_X2
++            qlo[c] = as_short8((half8)(hl[0], hl[1], hl[2], hl[3], hl[4], hl[5], hl[6], hl[7]));
++#endif
+         }
+     }
+ 
+@@ -309,6 +352,11 @@ kernel void flash_attn_f32_f16_dpas(
+         // reduction is split in two so four independent DPAS chains overlap
+         float8 s0[NKB], s1[NKB];
+         for (int g = 0; g < NKB; ++g) { s0[g] = (float8)(0.f); s1[g] = (float8)(0.f); }
++#ifdef FA_X2
++        // Q's low halves against the same K operands, their own two chains
++        float8 e0[NKB], e1[NKB];
++        for (int g = 0; g < NKB; ++g) { e0[g] = (float8)(0.f); e1[g] = (float8)(0.f); }
++#endif
+         for (int c = 0; c < KC / 2; ++c) {
+             const short8 a0 = qreg[c];
+             const short8 a1 = qreg[c + KC / 2];
+@@ -317,10 +365,18 @@ kernel void flash_attn_f32_f16_dpas(
+                 s0[g] = DPAS(a0, b0, s0[g]);
+                 const int8 b1 = as_int8(vload8(0, (local const uint *)(kv + (g * 16 + lane) * DK + (c + KC / 2) * 16)));
+                 s1[g] = DPAS(a1, b1, s1[g]);
++#ifdef FA_X2
++                e0[g] = DPAS(qlo[c], b0, e0[g]);
++                e1[g] = DPAS(qlo[c + KC / 2], b1, e1[g]);
++#endif
+             }
+         }
+         float8 s[NKB];
++#ifdef FA_X2
++        for (int g = 0; g < NKB; ++g) s[g] = (s0[g] + s1[g]) + (e0[g] + e1[g]) * (float8)(FA_X2_INV);
++#else
+         for (int g = 0; g < NKB; ++g) s[g] = s0[g] + s1[g];
++#endif
+         barrier(CLK_LOCAL_MEM_FENCE);   // S reads done: kv may be overwritten
+         // V transposed with the key fastest: neighbouring lanes store
+         // neighbouring halves (key-major, they all hit one bank)
+@@ -398,28 +454,57 @@ kernel void flash_attn_f32_f16_dpas(
+             }
+             const float8 cv = (float8)(corr[0], corr[1], corr[2], corr[3], corr[4], corr[5], corr[6], corr[7]);
+             for (int c = 0; c < NDC; ++c) o[c] *= cv;
++#ifdef FA_X2
++            for (int c = 0; c < NDC; ++c) o2[c] *= cv;
++#endif
+         } else {
+             for (int r = 0; r < 8; ++r) corr[r] = 1.0f;
+         }
+         short8 pa[NKB];
++#ifdef FA_X2
++        short8 pb[NKB];
++#endif
+         for (int g = 0; g < NKB; ++g) {
+             float sv[8] = { s[g].s0, s[g].s1, s[g].s2, s[g].s3, s[g].s4, s[g].s5, s[g].s6, s[g].s7 };
+             half  ph[8];
++#ifdef FA_X2
++            half  pl[8];
++#endif
+             for (int r = 0; r < 8; ++r) {
++#ifdef FA_X2
++                // P as two halves; the sum is the f32 P's
++                const float p = sv[r] > 0.5f * M_INIT ? native_exp(sv[r] - m[r]) : 0.f;
++                ph[r] = (half) (p >= FA_X2_MIN ? p : 0.f);
++                pl[r] = (half) ((p - (float) ph[r]) * FA_X2_SCALE);
++                l[r] += p;
++#else
+                 // the sum of what P V multiplies: P rounded to half
+                 ph[r] = (half)(sv[r] > 0.5f * M_INIT ? native_exp(sv[r] - m[r]) : 0.f);
+                 l[r] += (float) ph[r];
++#endif
+             }
+             pa[g] = as_short8((half8)(ph[0], ph[1], ph[2], ph[3], ph[4], ph[5], ph[6], ph[7]));
++#ifdef FA_X2
++            pb[g] = as_short8((half8)(pl[0], pl[1], pl[2], pl[3], pl[4], pl[5], pl[6], pl[7]));
++#endif
+         }
+         for (int c = 0; c < NDC; ++c) {
+             const local half * vrow = kv + (c * 16 + lane) * BK;
+             float8 acc = o[c];
++#ifdef FA_X2
++            float8 acc2 = o2[c];
++#endif
+             for (int g = 0; g < NKB; ++g) {
+                 const int8 b = as_int8(vload8(0, (local const uint *)(vrow + g * 16)));
+                 acc = DPAS(pa[g], b, acc);
++#ifdef FA_X2
++                acc2 = DPAS(pb[g], b, acc2);
++#endif
+             }
+             o[c] = acc;
++#ifdef FA_X2
++            o2[c] = acc2;
++#endif
+         }
+         barrier(CLK_LOCAL_MEM_FENCE);   // PV reads done: kv may be overwritten
+         const int t1 = t0 + BK;
+@@ -461,7 +546,13 @@ kernel void flash_attn_f32_f16_dpas(
+         }
+         const float8 cv = (float8)(cs[0], cs[1], cs[2], cs[3], cs[4], cs[5], cs[6], cs[7]);
+         for (int c = 0; c < NDC; ++c) o[c] *= cv;
++#ifdef FA_X2
++        for (int c = 0; c < NDC; ++c) o2[c] *= cv;
++#endif
+     }
++#ifdef FA_X2
++    for (int c = 0; c < NDC; ++c) o[c] += o2[c] * (float8)(FA_X2_INV);
++#endif
+     float lv[8];
+     for (int r = 0; r < 8; ++r) lv[r] = sub_group_reduce_add(l[r]) + skterm[r];
+     for (int c = 0; c < NDC; ++c) {
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 473e19a27..c9e776189 100644
+index 9aa7e28..c6be238 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -345,6 +345,37 @@ if (GGML_OPENCL AND NOT GGML_BACKEND_DL)
+@@ -360,6 +360,37 @@ if (GGML_OPENCL AND NOT GGML_BACKEND_DL)
      set_tests_properties(test-opencl-get-rows-route PROPERTIES LABELS unit)
  endif()
  
@@ -250,12 +817,43 @@ index 473e19a27..c9e776189 100644
  # the moe_bias_glu shape answer (ggml-opencl-moe-bias-glu.h) fed GPT-OSS 20B's node-real chains at a
  # decode and a prefill token count, its refusals beside them, and a text audit of the predicate. Device-free.
  if (GGML_OPENCL AND NOT GGML_BACKEND_DL)
+@@ -386,6 +417,30 @@ if (GGML_OPENCL AND NOT GGML_BACKEND_DL)
+     set_tests_properties(test-opencl-mm-bias-route PROPERTIES LABELS unit)
+ endif()
+ 
++# the head-64 DPAS prompt kernel's operand form (0484; ggml-opencl-fa-dpas-model.h, the switch in
++# ggml-opencl-fa-dpas-route.h): a host model of the kernel's arithmetic on rows shaped like GPT-OSS 20B's
++# (head 64, 2048 keys, a sink, a causal row and a window row, logits of 30 to 160) against the definition
++# in double - the default form at the f32 path's error, the one-half form two orders above it - the
++# switch's values, and a text audit of the kernel's FA_X2 form and of the backend. Device-free.
++#
++# -DGGML_TEST_FA_DPAS_X2_RED=ON compiles the switch without the two f16 halves (unset = one f16 half
++# an operand): the cell then fails on the model rows and the switch's pins (the red proof), the audits stay green.
++option(GGML_TEST_FA_DPAS_X2_RED "Build test-opencl-fa-dpas-x2 as the red proof of the head-64 two-half operands" OFF)
++if (GGML_OPENCL AND NOT GGML_BACKEND_DL)
++    add_executable(test-opencl-fa-dpas-x2 test-opencl-fa-dpas-x2.cpp)
++    target_include_directories(test-opencl-fa-dpas-x2 PRIVATE
++        ${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl)
++    target_compile_definitions(test-opencl-fa-dpas-x2 PRIVATE
++        FA_DPAS_X2_OPENCL_SRC_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp"
++        FA_DPAS_X2_CL_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/kernels/flash_attn_dpas.cl"
++        FA_DPAS_X2_OCLOC_SH_PATH="${CMAKE_CURRENT_SOURCE_DIR}/test-opencl-fa-dpas-ocloc.sh")
++    if (GGML_TEST_FA_DPAS_X2_RED)
++        target_compile_definitions(test-opencl-fa-dpas-x2 PRIVATE FA_DPAS_X2_RED)
++    endif()
++    add_test(NAME test-opencl-fa-dpas-x2 COMMAND $<TARGET_FILE:test-opencl-fa-dpas-x2>)
++    set_tests_properties(test-opencl-fa-dpas-x2 PROPERTIES LABELS unit)
++endif()
++
+ # the GPT-OSS routing tops' shape answer (ggml-opencl-moe-route.h) fed the node-real chain of a decode and
+ # a prefill token count, its refusals beside them, the argsort's tie rule, the kernel's copied arithmetic and
+ # a text audit of the predicate and the arm. Device-free.
 diff --git a/tests/test-opencl-fa-dpas-ocloc.sh b/tests/test-opencl-fa-dpas-ocloc.sh
 new file mode 100755
-index 000000000..fc87b1adf
+index 0000000..45a1f69
 --- /dev/null
 +++ b/tests/test-opencl-fa-dpas-ocloc.sh
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,111 @@
 +#!/bin/bash
 +# Offline compile gate for the DPAS flash-attention prompt kernel: it is built once a head
 +# size, so every head size the dispatch maps has to compile. GPT-OSS 20B attends with head 64
@@ -265,13 +863,19 @@ index 000000000..fc87b1adf
 +# ocloc compiles the kernel file for bmg-g21 without a GPU. Measured with
 +# ocloc 26.27.1 for bmg-g21, the options of the sub-group 16 build (-DDK=<n> -DFA_SG=16
 +# -DNSG=16 -DBK=32 -cl-intel-256-GRF-per-thread):
-+#   DK=128  grf 256 simd 16 slm 12288  scratch 0     (the build at 128 exists)
-+#   DK=64   grf 256 simd 16 slm  8192  scratch 0     (the new entry)
-+#   DK=256  grf 256 simd 16 slm 20480  scratch 16384 (the 256 build carries the query
-+#                                                     group's options beside these; its own
-+#                                                     limits are not this case's must)
-+# A variant that spills to scratch or grows a call is a loss on the device, so the head-64 build
-+# is pinned: scratch 0, at most 8 KiB of local memory, no call in the ISA.
++#   DK=128          grf 256 simd 16 slm 12288  scratch 0     (the build at 128 exists)
++#   DK=64           grf 256 simd 16 slm  8192  scratch 0     16 dpas (the one-half operands)
++#   DK=64 -DFA_X2   grf 256 simd 16 slm  8192  scratch 0     32 dpas (Q and P as two f16
++#                                                             halves, the head-64 entry's default)
++#   DK=256          grf 256 simd 16 slm 20480  scratch 16384 (the 256 build carries the query
++#                                                             group's options beside these; its own
++#                                                             limits are not this case's must)
++# A variant that spills to scratch or grows a call is a loss on the device, so the head-64 builds
++# are pinned: scratch 0, at most 8 KiB of local memory, no call in the ISA.
++# The two-half build is held to what it is for: twice the one-half build's DPAS (each product
++# once more with the low halves), and the low halves' scale 2048.0 as a multiply in the ISA -
++# the build runs with -cl-fast-relaxed-math, and a compiler that folded x - (float)(half) x to
++# zero would leave neither a difference nor an error message.
 +# Usage: test-opencl-fa-dpas-ocloc.sh <flash_attn_dpas.cl> <work dir>
 +# A host without a usable ocloc skips the case (exit 77).
 +set -uo pipefail
@@ -283,6 +887,8 @@ index 000000000..fc87b1adf
 +# the head sizes the startup builds, ggml-opencl-fa-dpas-route.h's entries but the 512 one
 +# (tests/test-opencl-fa-dpas-route.cpp checks this list against the rule)
 +DKS="-DDK=256 -DDK=128 -DDK=64"
++# and the head-64 entry's default operand form (tests/test-opencl-fa-dpas-x2.cpp checks it is here)
++X2="-DDK=64 -DFA_X2"
 +OPTIONS="-cl-std=CL3.0 -cl-mad-enable -cl-unsafe-math-optimizations -cl-finite-math-only -cl-fast-relaxed-math -cl-intel-256-GRF-per-thread -DFA_SG=16 -DNSG=16 -DBK=32"
 +
 +if ! [ -x "$OCLOC" ]; then
@@ -294,40 +900,77 @@ index 000000000..fc87b1adf
 +mkdir -p "$WORK"
 +
 +bad=0
-+for dko in $DKS; do
-+    dk=${dko#-DDK=}
-+    d=$WORK/dk$dk; mkdir -p "$d/igc"
++n=0
++dpas64=""
++# build <name> <options>: compile, read the limits; sets slm, scratch, calls, dpas, mul2048
++build() {
++    local name=$1 opts=$2 d=$WORK/$1 rc z
++    mkdir -p "$d/igc"
 +    IGC_ShaderDumpEnable=1 IGC_DumpToCustomDir="$d/igc" \
-+        "$OCLOC" compile -device "$DEV" -file "$CL" -output "$d/k" -options "$OPTIONS $dko" > "$d/compile.log" 2>&1
++        "$OCLOC" compile -device "$DEV" -file "$CL" -output "$d/k" -options "$OPTIONS $opts" > "$d/compile.log" 2>&1
 +    rc=$?
 +    if [ $rc -ne 0 ] || ! ls "$d"/k*.bin >/dev/null 2>&1; then
-+        echo "FAIL: ocloc rejected $dko (rc=$rc)"
++        echo "FAIL: ocloc rejected $opts (rc=$rc)"
 +        grep -E " error" "$d/compile.log" | head -5 | sed 's/^/    /'
-+        bad=$((bad+1)); continue
++        return 1
 +    fi
 +    z=$(ls "$d"/igc/*.zeinfo 2>/dev/null | head -1)
 +    if [ -z "$z" ]; then
-+        echo "FAIL: $dko left no .zeinfo, its limits cannot be read"
-+        bad=$((bad+1)); continue
++        echo "FAIL: $opts left no .zeinfo, its limits cannot be read"
++        return 1
 +    fi
 +    calls=$(cat "$d"/igc/*_entry_*.asm 2>/dev/null | grep -v '^ *//' | grep -cwE 'call|calla')
++    dpas=$(cat "$d"/igc/*_entry_*.asm 2>/dev/null | grep -v '^ *//' | grep -cw 'dpas')
++    mul2048=$(cat "$d"/igc/*_entry_*.asm 2>/dev/null | grep -v '^ *//' | grep -cE '^ *mul .*0x45000000:f')
 +    slm=$(grep -m1 -oE 'slm_size: *[0-9]+' "$z" | grep -oE '[0-9]+$')
 +    scratch=$(grep -A4 -m1 'per_thread_memory_buffers' "$z" | grep -cwE 'type: *scratch')
-+    printf 'DK=%-4s built: slm %s, scratch %s, calls %s\n' "$dk" "${slm:-?}" "${scratch:-?}" "${calls:-0}"
-+    if [ "$dk" = 64 ] && { [ "${calls:-1}" -ne 0 ] || [ "${scratch:-1}" -ne 0 ] || [ "${slm:-999999}" -gt 8192 ]; }; then
-+        echo "FAIL: the head-64 variant passes a limit (slm ${slm:-?} > 8192, scratch or calls above 0)"
++    printf '%-16s built: slm %s, scratch %s, calls %s, dpas %s\n' "$opts" "${slm:-?}" "${scratch:-?}" "${calls:-0}" "${dpas:-0}"
++    return 0
++}
++within64() {   # the head-64 limits
++    if [ "${calls:-1}" -ne 0 ] || [ "${scratch:-1}" -ne 0 ] || [ "${slm:-999999}" -gt 8192 ]; then
++        echo "FAIL: the head-64 variant ($1) passes a limit (slm ${slm:-?} > 8192, scratch or calls above 0)"
 +        bad=$((bad+1))
++    fi
++}
++
++for dko in $DKS; do
++    dk=${dko#-DDK=}; n=$((n+1))
++    build "dk$dk" "$dko" || { bad=$((bad+1)); continue; }
++    if [ "$dk" = 64 ]; then
++        within64 "$dko"
++        dpas64=$dpas
 +    fi
 +done
 +
-+[ $bad -eq 0 ] || { echo "ocloc $DEV: $bad of 3 head-size builds are not acceptable"; exit 1; }
-+echo "ocloc $DEV: 3/3 head sizes built, the head-64 variant within its limits"
++n=$((n+1))
++if build "dk64x2" "$X2"; then
++    within64 "$X2"
++    if [ -z "$dpas64" ] || [ "$dpas64" -le 0 ]; then
++        echo "FAIL: the one-half head-64 build shows no dpas in its ISA dump (${dpas64:-none}): the two-half build has nothing to be held against"
++        bad=$((bad+1))
++    elif [ "${dpas:-0}" -ne $((2 * dpas64)) ]; then
++        echo "FAIL: the two-half build has ${dpas:-0} dpas, the one-half build $dpas64: want twice as many (Q's and P's low halves)"
++        bad=$((bad+1))
++    fi
++    if [ "${mul2048:-0}" -lt 1 ]; then
++        echo "FAIL: the two-half build's ISA has no multiply by 2048.0 (0x45000000:f): the low halves were folded away"
++        bad=$((bad+1))
++    else
++        echo "the two-half build: $dpas dpas (one-half: $dpas64), $mul2048 multiplies by 2048.0"
++    fi
++else
++    bad=$((bad+1))
++fi
++
++[ $bad -eq 0 ] || { echo "ocloc $DEV: $bad check(s) of $n builds are not acceptable"; exit 1; }
++echo "ocloc $DEV: $n/$n builds, the head-64 variants within their limits, the two-half form in the ISA"
 diff --git a/tests/test-opencl-fa-dpas-route.cpp b/tests/test-opencl-fa-dpas-route.cpp
 new file mode 100644
-index 000000000..f8fd8ce09
+index 0000000..ba2beef
 --- /dev/null
 +++ b/tests/test-opencl-fa-dpas-route.cpp
-@@ -0,0 +1,247 @@
+@@ -0,0 +1,435 @@
 +// Device-free tests for the DPAS flash-attention prompt kernels' head-size answer
 +// (ggml-opencl-fa-dpas-route.h).
 +//
@@ -353,6 +996,12 @@ index 000000000..f8fd8ce09
 +// T-K reads the kernel: the head size is a build option, and the compile-time guards hold
 +// at 64 with the build's own FA_SG / NSG / BK. The offline compile is its own case
 +// (test-opencl-fa-dpas-ocloc.sh, ocloc, no GPU).
++// T-P puts the two sides side by side: the kernel's parameter list, from its .cl signature,
++// against the argument list every prompt launch sets in the backend, argument by argument
++// (kind and size). The head-64 entry is the first call that reaches the in-place form
++// without the second form beside it, and that form set 35 of the 43 parameters and stopped
++// at v_ne3: clEnqueueNDRangeKernel then answered -52, CL_INVALID_KERNEL_ARGS. The class is
++// a user-space one, so the two texts are its proof.
 +//
 +// -DFA_DPAS_ROUTE_RED compiles the rule as it was before the head-64 entry: T-N fails on
 +// it, the audits stay green because they read the shipped sources.
@@ -361,9 +1010,11 @@ index 000000000..f8fd8ce09
 +#include "ggml-opencl-fa-dpas-route.h"
 +
 +#include <cstdio>
++#include <cstdlib>
 +#include <fstream>
 +#include <sstream>
 +#include <string>
++#include <vector>
 +
 +static int g_ok  = 0;
 +static int g_bad = 0;
@@ -500,197 +1151,6 @@ index 000000000..f8fd8ce09
 +}
 +#endif
 +
-+//------------------------------------------------------------------------------
-+// T-K: the kernel's own arithmetic at head 64
-+//------------------------------------------------------------------------------
-+
-+#ifdef FA_DPAS_ROUTE_CL_PATH
-+static void t_kernel(const std::string & cl) {
-+    CHECK(!cl.empty(), "the kernel source %s is readable", FA_DPAS_ROUTE_CL_PATH);
-+    if (cl.empty()) {
-+        return;
-+    }
-+    // the head size is a build option, and everything else derives from it
-+    CHECK(has(cl, "#ifndef DK") && has(cl, "#define DK 256"), "the kernel takes its head size from -DDK=");
-+    CHECK(has(cl, "#define DV DK"), "V's columns follow DK");
-+    CHECK(has(cl, "#define KC (DK / 16)"), "the a-operand chain count derives from DK");
-+    CHECK(has(cl, "#define NKB (BK / 16)"), "the key block count derives from BK");
-+    CHECK(has(cl, "local half kv[BK * DK];"), "the local tile is BK x DK");
-+
-+    // the guards of the sub-group 16 form, with the build's own options (FA_SG 16,
-+    // NSG 16, BK 32) at every head size the rule names
-+    CHECK(has(cl, "#if BK * DK / 8 > 4 * NTHR"), "the tile guard is compiled");
-+    CHECK(has(cl, "#if KC % 2 != 0"), "the two-chain guard is compiled");
-+    CHECK(has(cl, "#if DVH != DV"), "the one-work-group-a-head guard is compiled");
-+    for (int dk : { 256, 128, 64 }) {
-+        const int nsg = 16, sg = 16, bk = 32, nthr = nsg * sg;
-+        const int kc = dk / 16, nkb = bk / 16, ndc = dk / 16;
-+        CHECK(dk % 16 == 0, "head %d is a whole number of 16-wide DPAS steps", dk);
-+        CHECK(bk * dk / 8 <= 4 * nthr, "head %d: a K/V tile is %d units a work-item, the guard allows %d",
-+              dk, bk * dk / 8, 4 * nthr);
-+        CHECK(kc % 2 == 0, "head %d: Q K^T runs as two chains over %d halves of DK / 16", dk, kc);
-+        CHECK(nkb == 2 && ndc == kc, "head %d: NKB %d, NDC %d", dk, nkb, ndc);
-+        CHECK(bk * dk * 2 <= 16384, "head %d: the local tile is %d bytes, within the 256-wide kernel's",
-+              dk, bk * dk * 2);
-+    }
-+}
-+#endif
-+
-+//------------------------------------------------------------------------------
-+// T-S: the offline compile case names every entry the startup builds
-+//------------------------------------------------------------------------------
-+
-+#ifdef FA_DPAS_ROUTE_OCLOC_SH_PATH
-+static void t_ocloc_list(const std::string & sh) {
-+    CHECK(!sh.empty(), "the offline compile case is readable");
-+    if (sh.empty()) {
-+        return;
-+    }
-+    for (int di = 0; di < GGML_CL_FA_DPAS_NIDX; ++di) {
-+        if (!ggml_cl_fa_dpas_startup(di)) {
-+            continue;
-+        }
-+        const std::string want = std::string("-DDK=") + std::to_string(ggml_cl_fa_dpas_dk(di));
-+        CHECK(has(sh, want.c_str()), "the offline compile case builds the entry's head size (%s)", want.c_str());
-+    }
-+}
-+#endif
-+
-+int main(void) {
-+    t_rule();
-+#ifdef FA_DPAS_ROUTE_OPENCL_SRC_PATH
-+    t_audit(read_file(FA_DPAS_ROUTE_OPENCL_SRC_PATH));
-+#endif
-+#ifdef FA_DPAS_ROUTE_CL_PATH
-+    t_kernel(read_file(FA_DPAS_ROUTE_CL_PATH));
-+#endif
-+#ifdef FA_DPAS_ROUTE_OCLOC_SH_PATH
-+    t_ocloc_list(read_file(FA_DPAS_ROUTE_OCLOC_SH_PATH));
-+#endif
-+
-+    if (g_bad == 0) {
-+        std::printf("OK: %d checks\n", g_ok);
-+        return 0;
-+    }
-+    std::printf("FAILED: %d of %d checks\n", g_bad, g_ok + g_bad);
-+    return 1;
-+}
-diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 9e2702816..ad3284920 100644
---- a/ggml/src/ggml-opencl/ggml-opencl.cpp
-+++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -37329,6 +37329,10 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
-         const cl_ulong zero_ul = 0;
-         cl_mem   q16 = nullptr;
-         cl_ulong q16_nb1 = 0, q16_nb2 = 0, q16_nb3 = 0;
-+        // the in-place form reads Q itself, or the FA_QG blocks when the sub-group 8
-+        // build made them; both prompt forms bind one argument list (run_fa)
-+        cl_mem   q1_arg = extra_q->data_device;
-+        cl_ulong q1_off = offset_q;
-         auto prep_q16 = [&]() {
-             ggml_cl_buffer & qbuf = backend_ctx->scratch_buffer("fa_dpas2_q16");
-             qbuf.allocate(backend_ctx->context, (size_t) n_batch * n_head * n_q * d_head_q * sizeof(cl_half));
-@@ -37394,8 +37398,8 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
-                     (fb_table != nullptr && fb_idx != nullptr ? 4u : 0u) | (mcls != nullptr ? 8u : 0u) |
-                     (carry != nullptr ? 16u : 0u) | (parts != nullptr ? 32u : 0u));
-             int a = 0;
--            CL_CHECK(clSetKernelArg(kd, a++, sizeof(cl_mem),   v2 ? &q16 : &extra_q->data_device));
--            CL_CHECK(clSetKernelArg(kd, a++, sizeof(cl_ulong), v2 ? &zero_ul : &offset_q));
-+            CL_CHECK(clSetKernelArg(kd, a++, sizeof(cl_mem),   v2 ? &q16 : &q1_arg));
-+            CL_CHECK(clSetKernelArg(kd, a++, sizeof(cl_ulong), v2 ? &zero_ul : &q1_off));
-             CL_CHECK(clSetKernelArg(kd, a++, sizeof(cl_mem),   &kbuf));
-             CL_CHECK(clSetKernelArg(kd, a++, sizeof(cl_ulong), &koff));
-             CL_CHECK(clSetKernelArg(kd, a++, sizeof(cl_mem),   &vbuf));
-@@ -37708,8 +37712,6 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
-         cl_kernel kd = kd_sel;
-         // sub-group 8 built with FA_QG: Q to f16 a-operand blocks first, the
-         // kernel reads them in place of Q (q_nb* unused)
--        cl_mem   q_arg  = extra_q->data_device;
--        cl_ulong q_off  = offset_q;
-         GGML_ASSERT(kd != nullptr);
-         if (backend_ctx->kernel_fa_q_blk_dk[fa_pi] != nullptr) {
-             cl_kernel kq = backend_ctx->kernel_fa_q_blk_dk[fa_pi];
-@@ -37730,41 +37732,13 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
-             size_t lws[3] = { (size_t) d_head_q / 8, 4, 1 };
-             size_t gws[3] = { (size_t) d_head_q / 8, (size_t) n_g * 8, (size_t) n_head * n_batch };
-             backend_ctx->enqueue_ndrange_kernel(kq, 3, gws, lws, dst);
--            q_arg = qbuf.buffer;
--            q_off = 0;
-+            q1_arg = qbuf.buffer;
-+            q1_off = 0;
-         }
--        int a = 0;
--        CL_CHECK(clSetKernelArg(kd, a++, sizeof(cl_mem),   &q_arg));
--        CL_CHECK(clSetKernelArg(kd, a++, sizeof(cl_ulong), &q_off));
--        CL_CHECK(clSetKernelArg(kd, a++, sizeof(cl_mem),   &k_data_device));
--        CL_CHECK(clSetKernelArg(kd, a++, sizeof(cl_ulong), &offset_k));
--        CL_CHECK(clSetKernelArg(kd, a++, sizeof(cl_mem),   &v_data_device));
--        CL_CHECK(clSetKernelArg(kd, a++, sizeof(cl_ulong), &offset_v));
--        CL_CHECK(clSetKernelArg(kd, a++, sizeof(cl_mem),   mask_buffer ? &mask_buffer : &nomask));
--        CL_CHECK(clSetKernelArg(kd, a++, sizeof(cl_ulong), &offset_mask));
--        CL_CHECK(clSetKernelArg(kd, a++, sizeof(cl_mem),   &extra_o->data_device));
--        CL_CHECK(clSetKernelArg(kd, a++, sizeof(cl_ulong), &offset_o));
--        CL_CHECK(clSetKernelArg(kd, a++, sizeof(float),    &scale));
--        CL_CHECK(clSetKernelArg(kd, a++, sizeof(int),      &n_q));
--        CL_CHECK(clSetKernelArg(kd, a++, sizeof(int),      &n_kv));
--        CL_CHECK(clSetKernelArg(kd, a++, sizeof(int),      &n_head));
--        CL_CHECK(clSetKernelArg(kd, a++, sizeof(int),      &n_head_kv));
--        const cl_ulong nbs[15] = { q_nb1, q_nb2, q_nb3, k_nb1, k_nb2, k_nb3, v_nb1, v_nb2, v_nb3,
--                                   o_nb1, o_nb2, o_nb3, mask_nb1, mask_nb2, mask_nb3 };
--        for (const cl_ulong & nb : nbs) {
--            CL_CHECK(clSetKernelArg(kd, a++, sizeof(cl_ulong), &nb));
--        }
--        const int mne2 = mask ? mask_ne2 : 1, mne3 = mask ? mask_ne3 : 1;
--        const int k_ne3 = (int) k->ne[3], v_ne3 = (int) v->ne[3];
--        CL_CHECK(clSetKernelArg(kd, a++, sizeof(int), &mne2));
--        CL_CHECK(clSetKernelArg(kd, a++, sizeof(int), &mne3));
--        CL_CHECK(clSetKernelArg(kd, a++, sizeof(int), &n_batch));
--        CL_CHECK(clSetKernelArg(kd, a++, sizeof(int), &k_ne3));
--        CL_CHECK(clSetKernelArg(kd, a++, sizeof(int), &v_ne3));
--        const size_t bq = (size_t) backend_ctx->fa_dpas_bq, nthr = (size_t) backend_ctx->fa_dpas_nthr;
--        size_t gws[3] = { (size_t) CEIL_DIV(n_q, (int) bq) * nthr, (size_t) n_head * fa_nvh, (size_t) n_batch };
--        size_t lws[3] = { nthr, 1, 1 };
--        backend_ctx->enqueue_ndrange_kernel(kd, 3, gws, lws, dst);
-+        // the in-place form goes through run_fa as well: one argument list for every
-+        // prompt launch, so a parameter added to the kernel is set by all of them
-+        run_fa(kd, false, k_data_device, offset_k, k_nb1, k_nb2, k_nb3, v_data_device, offset_v, v_nb1, v_nb2, v_nb3,
-+               n_kv, false, nullptr, 0, 0, 0);
-         return;
-     }
-     static const char * fdiq_env = getenv("GGML_OPENCL_FA_INTEL_SPLIT");
-diff --git a/tests/test-opencl-fa-dpas-route.cpp b/tests/test-opencl-fa-dpas-route.cpp
-index f8fd8ce09..ba2beef3a 100644
---- a/tests/test-opencl-fa-dpas-route.cpp
-+++ b/tests/test-opencl-fa-dpas-route.cpp
-@@ -23,6 +23,12 @@
- // T-K reads the kernel: the head size is a build option, and the compile-time guards hold
- // at 64 with the build's own FA_SG / NSG / BK. The offline compile is its own case
- // (test-opencl-fa-dpas-ocloc.sh, ocloc, no GPU).
-+// T-P puts the two sides side by side: the kernel's parameter list, from its .cl signature,
-+// against the argument list every prompt launch sets in the backend, argument by argument
-+// (kind and size). The head-64 entry is the first call that reaches the in-place form
-+// without the second form beside it, and that form set 35 of the 43 parameters and stopped
-+// at v_ne3: clEnqueueNDRangeKernel then answered -52, CL_INVALID_KERNEL_ARGS. The class is
-+// a user-space one, so the two texts are its proof.
- //
- // -DFA_DPAS_ROUTE_RED compiles the rule as it was before the head-64 entry: T-N fails on
- // it, the audits stay green because they read the shipped sources.
-@@ -31,9 +37,11 @@
- #include "ggml-opencl-fa-dpas-route.h"
- 
- #include <cstdio>
-+#include <cstdlib>
- #include <fstream>
- #include <sstream>
- #include <string>
-+#include <vector>
- 
- static int g_ok  = 0;
- static int g_bad = 0;
-@@ -170,6 +178,183 @@ static void t_audit(const std::string & src) {
- }
- #endif
- 
 +//------------------------------------------------------------------------------
 +// T-P: the kernel's parameter list against the launch's argument list
 +//------------------------------------------------------------------------------
@@ -868,16 +1328,382 @@ index f8fd8ce09..ba2beef3a 100644
 +#endif
 +#endif
 +
- //------------------------------------------------------------------------------
- // T-K: the kernel's own arithmetic at head 64
- //------------------------------------------------------------------------------
-@@ -234,6 +419,9 @@ int main(void) {
- #ifdef FA_DPAS_ROUTE_CL_PATH
-     t_kernel(read_file(FA_DPAS_ROUTE_CL_PATH));
- #endif
++//------------------------------------------------------------------------------
++// T-K: the kernel's own arithmetic at head 64
++//------------------------------------------------------------------------------
++
++#ifdef FA_DPAS_ROUTE_CL_PATH
++static void t_kernel(const std::string & cl) {
++    CHECK(!cl.empty(), "the kernel source %s is readable", FA_DPAS_ROUTE_CL_PATH);
++    if (cl.empty()) {
++        return;
++    }
++    // the head size is a build option, and everything else derives from it
++    CHECK(has(cl, "#ifndef DK") && has(cl, "#define DK 256"), "the kernel takes its head size from -DDK=");
++    CHECK(has(cl, "#define DV DK"), "V's columns follow DK");
++    CHECK(has(cl, "#define KC (DK / 16)"), "the a-operand chain count derives from DK");
++    CHECK(has(cl, "#define NKB (BK / 16)"), "the key block count derives from BK");
++    CHECK(has(cl, "local half kv[BK * DK];"), "the local tile is BK x DK");
++
++    // the guards of the sub-group 16 form, with the build's own options (FA_SG 16,
++    // NSG 16, BK 32) at every head size the rule names
++    CHECK(has(cl, "#if BK * DK / 8 > 4 * NTHR"), "the tile guard is compiled");
++    CHECK(has(cl, "#if KC % 2 != 0"), "the two-chain guard is compiled");
++    CHECK(has(cl, "#if DVH != DV"), "the one-work-group-a-head guard is compiled");
++    for (int dk : { 256, 128, 64 }) {
++        const int nsg = 16, sg = 16, bk = 32, nthr = nsg * sg;
++        const int kc = dk / 16, nkb = bk / 16, ndc = dk / 16;
++        CHECK(dk % 16 == 0, "head %d is a whole number of 16-wide DPAS steps", dk);
++        CHECK(bk * dk / 8 <= 4 * nthr, "head %d: a K/V tile is %d units a work-item, the guard allows %d",
++              dk, bk * dk / 8, 4 * nthr);
++        CHECK(kc % 2 == 0, "head %d: Q K^T runs as two chains over %d halves of DK / 16", dk, kc);
++        CHECK(nkb == 2 && ndc == kc, "head %d: NKB %d, NDC %d", dk, nkb, ndc);
++        CHECK(bk * dk * 2 <= 16384, "head %d: the local tile is %d bytes, within the 256-wide kernel's",
++              dk, bk * dk * 2);
++    }
++}
++#endif
++
++//------------------------------------------------------------------------------
++// T-S: the offline compile case names every entry the startup builds
++//------------------------------------------------------------------------------
++
++#ifdef FA_DPAS_ROUTE_OCLOC_SH_PATH
++static void t_ocloc_list(const std::string & sh) {
++    CHECK(!sh.empty(), "the offline compile case is readable");
++    if (sh.empty()) {
++        return;
++    }
++    for (int di = 0; di < GGML_CL_FA_DPAS_NIDX; ++di) {
++        if (!ggml_cl_fa_dpas_startup(di)) {
++            continue;
++        }
++        const std::string want = std::string("-DDK=") + std::to_string(ggml_cl_fa_dpas_dk(di));
++        CHECK(has(sh, want.c_str()), "the offline compile case builds the entry's head size (%s)", want.c_str());
++    }
++}
++#endif
++
++int main(void) {
++    t_rule();
++#ifdef FA_DPAS_ROUTE_OPENCL_SRC_PATH
++    t_audit(read_file(FA_DPAS_ROUTE_OPENCL_SRC_PATH));
++#endif
++#ifdef FA_DPAS_ROUTE_CL_PATH
++    t_kernel(read_file(FA_DPAS_ROUTE_CL_PATH));
++#endif
 +#if defined(FA_DPAS_ROUTE_OPENCL_SRC_PATH) && defined(FA_DPAS_ROUTE_CL_PATH)
 +    t_args(read_file(FA_DPAS_ROUTE_OPENCL_SRC_PATH), read_file(FA_DPAS_ROUTE_CL_PATH));
 +#endif
- #ifdef FA_DPAS_ROUTE_OCLOC_SH_PATH
-     t_ocloc_list(read_file(FA_DPAS_ROUTE_OCLOC_SH_PATH));
- #endif
++#ifdef FA_DPAS_ROUTE_OCLOC_SH_PATH
++    t_ocloc_list(read_file(FA_DPAS_ROUTE_OCLOC_SH_PATH));
++#endif
++
++    if (g_bad == 0) {
++        std::printf("OK: %d checks\n", g_ok);
++        return 0;
++    }
++    std::printf("FAILED: %d of %d checks\n", g_bad, g_ok + g_bad);
++    return 1;
++}
+diff --git a/tests/test-opencl-fa-dpas-x2.cpp b/tests/test-opencl-fa-dpas-x2.cpp
+new file mode 100644
+index 0000000..f395acf
+--- /dev/null
++++ b/tests/test-opencl-fa-dpas-x2.cpp
+@@ -0,0 +1,295 @@
++// Device-free tests for the head-64 DPAS prompt kernel's operands (flash_attn_dpas.cl, -DFA_X2;
++// ggml-opencl-fa-dpas-route.h's ggml_cl_fa_dpas_64_mode; the host model
++// ggml-opencl-fa-dpas-model.h).
++//
++// The head-64 entry started with the kernel's one-half operands: Q (scaled) and P are rounded
++// to f16 before the products, as at head 256 and 128. The op test passed (3715 FA rows, within
++// its tolerance), and on the B70 GPT-OSS 20B's next-token distribution still moved: KL 0.022 and
++// 5.4 points of top-1 against 1.9.2's prompt path (flash_attn_f32_f16.cl: f32 Q, f32 sums) over
++// 8 x 2048 tokens, where the same build with the entry switched off read KL 0. The op test's
++// inputs are small logits over a few keys; GPT-OSS attends with logits of 30 to 160 over up to
++// 2048 keys behind a sink, and a logit carries Q's rounding in proportion to its size: a
++// relative 2^-12 a component is a few thousandths of a nat at 100, so a layer's output moved by
++// a relative 2e-4 to 9e-4 where the f32 path's own rounding is 2e-7 to 2e-6 (measured on the
++// model's activations with this file's model: 72 prompt calls of 1024+ keys, 512 rows each).
++// P's rounding is a tenth of that (2e-5 to 5e-5).
++//
++// T-M runs the model on rows shaped like that (head 64, 2048 keys, a sink, a causal row and a
++// 128-key window behind a masked head, logits of that size) and holds the entry's default
++// operand form to the f32 path's error against the definition in double. The one-half form is
++// asked the same question and must fail it by two orders of magnitude: that is the defect, kept
++// as a check so the inputs cannot lose their teeth.
++// T-R asks the switch: unset is the two-half form, 1 the one-half form, 0 off.
++// T-K reads the kernel: the FA_X2 form is there in every place the one-half form rounds, with
++// the model's constants. T-A reads the backend: the build passes the rule's option, the prompt
++// branch asks the rule, the load says which form it built.
++// The compiled kernel (twice the DPAS, the low halves' scale in the ISA, no spill) is
++// test-opencl-fa-dpas-ocloc.sh's.
++//
++// -DFA_DPAS_X2_RED compiles the switch as it was before the two f16 halves (unset = the one-half form): T-M
++// and T-R fail on it, the audits stay green because they read the shipped sources.
++//
++// No GPU, no OpenCL runtime.
++#include "ggml-opencl-fa-dpas-route.h"
++#include "ggml-opencl-fa-dpas-model.h"
++
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <fstream>
++#include <sstream>
++#include <string>
++#include <vector>
++
++static int g_ok  = 0;
++static int g_bad = 0;
++
++#define CHECK(cond, ...) do { if (cond) { ++g_ok; } else { std::printf("FAIL: "); std::printf(__VA_ARGS__); std::printf("\n"); ++g_bad; } } while (0)
++
++static std::string read_file(const char * path) {
++    std::ifstream f(path);
++    std::stringstream ss;
++    ss << f.rdbuf();
++    return ss.str();
++}
++
++static bool has(const std::string & s, const char * needle) {
++    return s.find(needle) != std::string::npos;
++}
++
++//------------------------------------------------------------------------------
++// T-M: the operand forms against the definition
++//------------------------------------------------------------------------------
++
++struct lcg {
++    uint64_t s;
++    explicit lcg(uint64_t seed) : s(seed) {}
++    double uni() { s = s * 6364136223846793005ULL + 1442695040888963407ULL; return (double) (s >> 11) / 9007199254740992.0; }
++    // a sum of 12 uniforms: near enough to a normal for magnitudes
++    double nrm() { double a = 0; for (int i = 0; i < 12; ++i) a += uni(); return a - 6.0; }
++};
++
++struct shape {
++    const char * name;
++    int   n_kv;       // keys in the cache
++    int   window;     // 0: every key up to the row's own; else the last `window` keys (the rest masked)
++    float q_std;      // Q before the scale
++    float k_std;
++    float sink;       // the sink's logit
++};
++
++// relative error of each form over `rows` rows of a shape: sqrt(sum |o - ref|^2 / sum |ref|^2)
++struct errs { double f32 = 0, one = 0, two = 0, q1 = 0, p1 = 0; };
++
++static errs run_shape(const shape & sh, int rows, uint64_t seed) {
++    const int DK = 64, DV = 64;
++    const float scale = 0.125f;   // 1 / sqrt(64)
++    lcg g(seed);
++    std::vector<float> k((size_t) sh.n_kv * DK), v((size_t) sh.n_kv * DV), q(DK);
++    // the cache holds f16: K and V are halves read as f32
++    for (float & x : k) x = ggml_cl_fa_model::rh((float) (g.nrm() * sh.k_std));
++    for (float & x : v) x = ggml_cl_fa_model::rh((float) g.nrm());
++    std::vector<uint16_t> mask(sh.n_kv);
++    std::vector<double> ref(DV);
++    std::vector<float>  o(DV);
++    double n = 0, e[5] = {0, 0, 0, 0, 0};
++    for (int r = 0; r < rows; ++r) {
++        // the row's own position: the last key it sees
++        const int last = sh.n_kv - 1 - (int) (g.uni() * (sh.n_kv / 4));
++        const int first = sh.window > 0 ? (last + 1 > sh.window ? last + 1 - sh.window : 0) : 0;
++        for (int j = 0; j < sh.n_kv; ++j) mask[j] = j >= first && j <= last ? 0x0000u : 0xFC00u;
++        for (float & x : q) x = (float) (g.nrm() * sh.q_std);
++        ggml_cl_fa_model::row row;
++        row.DK = DK; row.DV = DV; row.n_kv = sh.n_kv;
++        row.q = q.data(); row.k = k.data(); row.v = v.data(); row.mask = mask.data();
++        row.scale = scale; row.has_sink = true; row.sink = sh.sink;
++        ggml_cl_fa_model::ref64(row, ref.data());
++        for (int c = 0; c < DV; ++c) n += ref[c] * ref[c];
++        for (int f = 0; f < 5; ++f) {
++            if (f == 0) ggml_cl_fa_model::f32(row, o.data());
++            else if (f == 1) ggml_cl_fa_model::dpas(row, o.data(), 1, 1);
++            else if (f == 2) ggml_cl_fa_model::dpas(row, o.data(), 2, 2);
++            else if (f == 3) ggml_cl_fa_model::dpas(row, o.data(), 1, 0);
++            else ggml_cl_fa_model::dpas(row, o.data(), 0, 1);
++            for (int c = 0; c < DV; ++c) { const double d = (double) o[c] - ref[c]; e[f] += d * d; }
++        }
++    }
++    errs out;
++    out.f32 = std::sqrt(e[0] / n); out.one = std::sqrt(e[1] / n); out.two = std::sqrt(e[2] / n);
++    out.q1  = std::sqrt(e[3] / n); out.p1  = std::sqrt(e[4] / n);
++    return out;
++}
++
++static void t_model(void) {
++    // the half conversion the model rounds with
++    CHECK(ggml_cl_fa_model::rh(1.0f) == 1.0f && ggml_cl_fa_model::rh(0.1f) == 0.0999755859375f,
++          "the model's f16 rounding is round-to-nearest (0.1 -> %.13f)", ggml_cl_fa_model::rh(0.1f));
++    CHECK(ggml_cl_fa_model::f2h(65504.0f) == 0x7BFFu && ggml_cl_fa_model::f2h(-0.0f) == 0x8000u &&
++          ggml_cl_fa_model::f2h(5.9604645e-8f) == 0x0001u && ggml_cl_fa_model::h2f(0x0001u) == 5.9604645e-8f,
++          "the model's f16 codes: the largest, the signed zero and the least subnormal");
++    // two halves carry the value: hi + lo / 2048 is x to 2^-22 of it
++    {
++        lcg g(7);
++        double worst = 0;
++        for (int i = 0; i < 20000; ++i) {
++            const float x = (float) (g.nrm() * std::pow(2.0, g.uni() * 24 - 14));
++            float hi, lo;
++            ggml_cl_fa_model::halves(x, hi, lo);
++            const double back = (double) hi + (double) lo / 2048.0;
++            const double rel = x != 0.f ? std::fabs(back - x) / std::fabs(x) : 0;
++            // below 2^-14 the low half alone carries x: 11 bits of a value that small
++            // (down to 2^-25, where the low half itself leaves the normal halves)
++            if (std::fabs(x) < ggml_cl_fa_model::FA_X2_MIN && std::fabs(x) >= 3.0e-8f && rel > worst) worst = rel;
++            CHECK(std::fabs(x) >= ggml_cl_fa_model::FA_X2_MIN || hi == 0.f, "a value below FA_X2_MIN (%g) has no hi half", x);
++        }
++        CHECK(worst <= 4.9e-4, "below FA_X2_MIN two halves are the low half's 11 bits, worst %.3g", worst);
++        worst = 0;
++        for (int i = 0; i < 20000; ++i) {
++            const float x = (float) ((g.uni() < 0.5 ? -1 : 1) * std::pow(2.0, g.uni() * 20 - 14) * (1.0 + g.uni()));
++            float hi, lo;
++            ggml_cl_fa_model::halves(x, hi, lo);
++            const double rel = std::fabs((double) hi + (double) lo / 2048.0 - x) / std::fabs(x);
++            if (rel > worst) worst = rel;
++        }
++        CHECK(worst <= 2.4e-7, "two halves carry a value from 2^-14 up to 2^-22 of it, worst %.3g", worst);
++    }
++
++    // GPT-OSS 20B's prompt rows (measured on its activations, chunks of 2048 tokens: Q * scale
++    // up to 2 to 6, logits up to 30 to 160, the sink within a few nats of the best key,
++    // full layers and 128-key window layers in turn)
++    const shape shapes[] = {
++        { "causal, 2048 keys",              2048,   0, 8.0f, 3.0f, 55.0f },
++        { "window of 128 behind 1900 keys", 2048, 128, 8.0f, 4.0f, 60.0f },
++        { "causal, large logits",           2048,   0, 6.0f, 9.0f, 150.0f },
++        { "causal, the sink leads",         1024,   0, 8.0f, 2.0f, 70.0f },
++    };
++    const int mode = ggml_cl_fa_dpas_64_mode(NULL);
++    for (const shape & sh : shapes) {
++        const errs e = run_shape(sh, 24, 0x0484u + (uint64_t) sh.n_kv * 31 + (uint64_t) sh.window);
++        std::printf("  %-32s rel. error against the definition: f32 %.3g, one half %.3g (Q alone %.3g, P alone %.3g), two halves %.3g\n",
++                    sh.name, e.f32, e.one, e.q1, e.p1, e.two);
++        // the f32 path's own level; a floor keeps a lucky f32 order from deciding
++        const double bar = 4.0 * (e.f32 > 2.5e-7 ? e.f32 : 2.5e-7);
++        const double shipped = mode == GGML_CL_FA_DPAS_64_X2 ? e.two : e.one;
++        CHECK(mode != GGML_CL_FA_DPAS_64_OFF && shipped <= bar,
++              "%s: the entry's default operand form (%s) is at %.3g of the definition, the f32 path at %.3g (bar %.3g)",
++              sh.name, mode == GGML_CL_FA_DPAS_64_X2 ? "two halves" : "one half", shipped, e.f32, bar);
++        // the inputs keep their teeth: the one-half form is two orders above the f32 path on them,
++        // and it is Q's rounding, not P's
++        CHECK(e.one >= 100.0 * e.f32, "%s: the one-half form's error %.3g is not 100 x the f32 path's %.3g", sh.name, e.one, e.f32);
++        CHECK(e.q1 >= 0.8 * e.one && e.p1 <= 0.5 * e.one, "%s: Q's rounding carries the error (Q alone %.3g, P alone %.3g, both %.3g)",
++              sh.name, e.q1, e.p1, e.one);
++        CHECK(e.two <= bar, "%s: the two-half form is at the f32 path's level (%.3g, bar %.3g)", sh.name, e.two, bar);
++    }
++}
++
++//------------------------------------------------------------------------------
++// T-R: the switch
++//------------------------------------------------------------------------------
++
++static void t_rule(void) {
++    CHECK(ggml_cl_fa_dpas_64_mode(NULL) == GGML_CL_FA_DPAS_64_X2, "unset, the entry runs the two-half form, is %d", ggml_cl_fa_dpas_64_mode(NULL));
++    CHECK(ggml_cl_fa_dpas_64_mode("") == GGML_CL_FA_DPAS_64_X2, "an empty value is unset");
++    CHECK(ggml_cl_fa_dpas_64_mode("2") == GGML_CL_FA_DPAS_64_X2 && ggml_cl_fa_dpas_64_mode("x2") == GGML_CL_FA_DPAS_64_X2, "2 and x2 name the two-half form");
++    CHECK(ggml_cl_fa_dpas_64_mode("1") == GGML_CL_FA_DPAS_64_F16 && ggml_cl_fa_dpas_64_mode("f16") == GGML_CL_FA_DPAS_64_F16, "1 and f16 name the one-half form");
++    CHECK(ggml_cl_fa_dpas_64_mode("0") == GGML_CL_FA_DPAS_64_OFF && ggml_cl_fa_dpas_64_mode("off") == GGML_CL_FA_DPAS_64_OFF, "0 and off switch the entry off");
++    // the option reaches the head-64 build only, and only in the two-half form
++    CHECK(std::string(ggml_cl_fa_dpas_xopt(GGML_CL_FA_DPAS_IDX_64, GGML_CL_FA_DPAS_64_X2)) == " -DFA_X2", "the head-64 build gets -DFA_X2");
++    CHECK(std::string(ggml_cl_fa_dpas_xopt(GGML_CL_FA_DPAS_IDX_64, GGML_CL_FA_DPAS_64_F16)).empty(), "the one-half form gets no option");
++    CHECK(std::string(ggml_cl_fa_dpas_xopt(GGML_CL_FA_DPAS_IDX_64, GGML_CL_FA_DPAS_64_OFF)).empty(), "switched off, the build is the one-half form's");
++    for (int idx : { 0, 1, GGML_CL_FA_DPAS_IDX_512, -1 }) {
++        CHECK(std::string(ggml_cl_fa_dpas_xopt(idx, GGML_CL_FA_DPAS_64_X2)).empty(), "entry %d keeps its options (FA_X2 is the head-64 build's)", idx);
++    }
++    // the switch does not reach the rule of the other entries
++    CHECK(ggml_cl_fa_dpas_idx(256, 256, 0) == 0 && ggml_cl_fa_dpas_idx(128, 128, 0) == 1, "256 and 128 do not read the head-64 switch");
++}
++
++//------------------------------------------------------------------------------
++// T-K: the kernel carries the two-half form
++//------------------------------------------------------------------------------
++
++#ifdef FA_DPAS_X2_CL_PATH
++static void t_kernel(const std::string & cl) {
++    CHECK(!cl.empty(), "the kernel source %s is readable", FA_DPAS_X2_CL_PATH);
++    if (cl.empty()) {
++        return;
++    }
++    // the model's constants are the kernel's
++    char want[96];
++    std::snprintf(want, sizeof(want), "#define FA_X2_SCALE %.1ff", (double) ggml_cl_fa_model::FA_X2_SCALE);
++    CHECK(has(cl, want), "the kernel's low-half scale is the model's (%s)", want);
++    CHECK(has(cl, "#define FA_X2_INV   (1.0f / 2048.0f)"), "the kernel joins the low half by the same scale");
++    CHECK(has(cl, "#define FA_X2_MIN   6.103515625e-5f") && ggml_cl_fa_model::FA_X2_MIN == 6.103515625e-5f,
++          "the kernel's hi floor is the model's (2^-14, the least normal half)");
++    // every place the one-half form rounds has its two-half form
++    CHECK(has(cl, "hv[j] = (half) (fabs(xv) >= FA_X2_MIN ? xv : 0.f);") && has(cl, "hl[j] = (half) ((xv - (float) hv[j]) * FA_X2_SCALE);"),
++          "Q is split into two halves");
++    CHECK(has(cl, "e0[g] = DPAS(qlo[c], b0, e0[g]);") && has(cl, "e1[g] = DPAS(qlo[c + KC / 2], b1, e1[g]);"),
++          "Q's low halves run their own two DPAS chains over the same K operands");
++    CHECK(has(cl, "s[g] = (s0[g] + s1[g]) + (e0[g] + e1[g]) * (float8)(FA_X2_INV);"), "S joins the two chains' pairs");
++    CHECK(has(cl, "ph[r] = (half) (p >= FA_X2_MIN ? p : 0.f);") && has(cl, "pl[r] = (half) ((p - (float) ph[r]) * FA_X2_SCALE);"),
++          "P is split into two halves");
++    CHECK(has(cl, "l[r] += p;"), "the sum of P is the f32 P's");
++    CHECK(has(cl, "acc2 = DPAS(pb[g], b, acc2);"), "P's low halves run their own DPAS over the same V operands");
++    CHECK(has(cl, "o[c] += o2[c] * (float8)(FA_X2_INV);"), "O joins the low halves' product before the division");
++    // O's low part follows both rescales (a new maximum in the key loop, the sink after it)
++    size_t n = 0, pos = 0;
++    while ((pos = cl.find("for (int c = 0; c < NDC; ++c) o2[c] *= cv;", pos)) != std::string::npos) { ++n; ++pos; }
++    CHECK(n == 2, "o2 follows the running maximum and the sink, %zu of 2 rescales", n);
++    // the forms the build does not have say so at compile time
++    CHECK(has(cl, "#error \"flash_attn_dpas.cl: FA_X2 has no carried form"), "FA_X2 with FA_CARRY is refused");
++    CHECK(has(cl, "#error \"flash_attn_dpas.cl: FA_X2 is the sub-group 16 form only\""), "FA_X2 on sub-group 8 is refused");
++}
++#endif
++
++//------------------------------------------------------------------------------
++// T-A: the backend builds and says the form
++//------------------------------------------------------------------------------
++
++#ifdef FA_DPAS_X2_OPENCL_SRC_PATH
++static void t_audit(const std::string & src) {
++    CHECK(!src.empty(), "the backend source is readable");
++    if (src.empty()) {
++        return;
++    }
++    CHECK(has(src, "const int fa64_mode = ggml_cl_fa_dpas_64_mode(getenv(\"GGML_OPENCL_FA_DPAS_64\"));"), "the build reads the switch through the rule");
++    CHECK(has(src, "qg_opt + vblk_opt + ggml_cl_fa_dpas_xopt(di, fa64_mode) +"), "the plain prompt build takes the rule's option");
++    CHECK(has(src, "static const bool   fa64_on  = ggml_cl_fa_dpas_64_mode(fa64_env) != GGML_CL_FA_DPAS_64_OFF;"),
++          "the prompt branch asks the same rule whether the entry is on");
++    CHECK(has(src, "ggml_opencl: flash_attn_dpas.cl head 64 operands: %s\\n"), "the load says which operand form it built");
++    CHECK(has(src, "\"two f16 halves (FA_X2)\"") && has(src, "\"one f16 half (GGML_OPENCL_FA_DPAS_64=1)\""), "both forms have a name in that line");
++    CHECK(!has(src, "byte-identical output"), "the head-64 comment no longer claims the f32 path's output");
++}
++#endif
++
++//------------------------------------------------------------------------------
++// T-S: the offline compile case builds the two-half form
++//------------------------------------------------------------------------------
++
++#ifdef FA_DPAS_X2_OCLOC_SH_PATH
++static void t_ocloc(const std::string & sh) {
++    CHECK(!sh.empty(), "the offline compile case is readable");
++    CHECK(has(sh, "-DFA_X2"), "the offline compile case builds the head-64 entry with -DFA_X2");
++}
++#endif
++
++int main(void) {
++    t_model();
++    t_rule();
++#ifdef FA_DPAS_X2_CL_PATH
++    t_kernel(read_file(FA_DPAS_X2_CL_PATH));
++#endif
++#ifdef FA_DPAS_X2_OPENCL_SRC_PATH
++    t_audit(read_file(FA_DPAS_X2_OPENCL_SRC_PATH));
++#endif
++#ifdef FA_DPAS_X2_OCLOC_SH_PATH
++    t_ocloc(read_file(FA_DPAS_X2_OCLOC_SH_PATH));
++#endif
++
++    if (g_bad == 0) {
++        std::printf("OK: %d checks\n", g_ok);
++        return 0;
++    }
++    std::printf("FAILED: %d of %d checks\n", g_bad, g_ok + g_bad);
++    return 1;
++}

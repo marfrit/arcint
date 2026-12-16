@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <initializer_list>
 #include <limits>
 #include <system_error>
 
@@ -316,6 +317,31 @@ size_t partial_marker_len(std::string_view s, std::string_view marker) {
     return 0;
 }
 
+// The same for a run that may end on the start of any of several markers: the
+// longest tail of `s` that is a proper prefix of one of them.
+size_t partial_marker_len_any(std::string_view s, std::initializer_list<std::string_view> markers) {
+    size_t best = 0;
+    for (const std::string_view m : markers) best = std::max(best, partial_marker_len(s, m));
+    return best;
+}
+
+// A run of a cut block's XML body that is markup-free: what the model wrote
+// after a function name it had already completed, instead of parameters. It is
+// the turn's text and goes to the content; it is never an argument. A partial
+// marker at its end is markup being generated and is dropped, one newline at
+// either edge is the block's own formatting (as in a parameter's value), and a
+// run that is only whitespace is the block's layout, not prose.
+void append_block_prose(std::string& prose, std::string_view gap) {
+    gap = gap.substr(0, gap.size() - partial_marker_len_any(gap, {kParamOpen, kParamEnd, kFnClose}));
+    const std::string_view body = strip_one_newline(gap);
+    bool                   blank = true;
+    for (const char c : body) {
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n' && c != '\v' && c != '\f') { blank = false; break; }
+    }
+    if (blank) return;
+    prose.append(body);
+}
+
 // A string value the cut took mid-way: JSON-escaped, without the closing
 // quote. Quotes and backslashes escape, control bytes keep JSON's names, the
 // rest of the text (UTF-8 included) goes out as it was written.
@@ -441,7 +467,10 @@ bool cut_qwen_json(std::string_view b, ToolCall& out) {
 // The outcome of cut_qwen_xml (and of the Qwen block cut in general).
 enum CutCall { kNoCall = 0, kCutCall, kWholeCall };
 
-int cut_qwen_xml(std::string_view body, const ToolSchemas* schemas, ParseEnd end, ToolCall& out) {
+// `prose` receives the body's markup-free runs in generation order (the turn's
+// text; see append_block_prose). The arguments are the parameter bytes only.
+int cut_qwen_xml(std::string_view body, const ToolSchemas* schemas, ParseEnd end, ToolCall& out,
+                 std::string& prose) {
     const size_t fn = body.find(kFnOpen);
     if (fn == std::string_view::npos) return kNoCall;   // no complete name: content
     const size_t name_end = body.find('>', fn + kFnOpen.size());
@@ -472,14 +501,16 @@ int cut_qwen_xml(std::string_view body, const ToolSchemas* schemas, ParseEnd end
     if (fc != std::string_view::npos) params = params.substr(0, fc);   // the brace goes on below
     std::string a = "{";
     bool first = true;
+    bool tail_is_prose = true;   // the run after the last parameter read is still the model's text
     size_t cur = 0;
     while (cur < params.size()) {
         const size_t p = params.find(kParamOpen, cur);
         if (p == std::string_view::npos) break;                       // no further parameter
+        append_block_prose(prose, params.substr(cur, p - cur));       // what stands between two parameters
         const size_t key_end = params.find('>', p + kParamOpen.size());
-        if (key_end == std::string_view::npos) break;                 // the key is being generated
+        if (key_end == std::string_view::npos) { tail_is_prose = false; break; }   // the key is being generated
         const std::string key(std::string(text::trim(params.substr(p + kParamOpen.size(), key_end - p - kParamOpen.size()))));
-        if (key.empty()) break;
+        if (key.empty()) { tail_is_prose = false; break; }
         const size_t v = key_end + 1;
         const size_t vend = params.find(kParamEnd, v);
         std::string type;
@@ -491,7 +522,7 @@ int cut_qwen_xml(std::string_view body, const ToolSchemas* schemas, ParseEnd end
             // the value runs to the cut: a string or undeclared parameter is
             // its JSON prefix without the closing quote, every other type's
             // value is omitted
-            if (!type.empty() && type != "string") break;
+            if (!type.empty() && type != "string") { tail_is_prose = false; break; }
             if (!first) a += ",";
             a += json(key).dump() + ":";
             append_partial_json_string(a, rtrim_partial_codepoint(strip_one_newline(params.substr(v))));
@@ -499,12 +530,13 @@ int cut_qwen_xml(std::string_view body, const ToolSchemas* schemas, ParseEnd end
             return kCutCall;
         }
         json value = coerce(strip_one_newline(params.substr(v, vend - v)), type);
-        if (value.is_discarded()) break;
+        if (value.is_discarded()) { tail_is_prose = false; break; }
         if (!first) a += ",";
         a += json(key).dump() + ":" + value.dump();
         first = false;
         cur = vend + kParamEnd.size();
     }
+    if (tail_is_prose && cur < params.size()) append_block_prose(prose, params.substr(cur));   // the last run
     if (fc != std::string_view::npos) a += "}";   // the brace only at the function closer
     out.arguments = std::move(a);
     return kCutCall;
@@ -1377,10 +1409,12 @@ ToolCallParse parse_qwen_tool_calls(std::string_view text, const ToolSchemas* sc
                     minted      = cut_qwen_json(body, call);
                     call.incomplete = true;
                 } else {
-                    const int rc = cut_qwen_xml(body, schemas, end, call);
+                    std::string prose;   // the body's markup-free runs: the turn's text
+                    const int rc = cut_qwen_xml(body, schemas, end, call, prose);
                     minted        = rc != kNoCall && !call.name.empty();
                     whole_call    = rc == kWholeCall;
                     call.incomplete = !whole_call;
+                    if (minted) result.content.append(prose);
                 }
                 if (minted) {
                     // a whole call at a natural stop: no block is left open

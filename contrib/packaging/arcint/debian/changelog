@@ -1,3 +1,49 @@
+arcint (1.9.4-1) trixie; urgency=medium
+
+  * FASTER (OpenCL) Qwen4-35B-A3B decode: the logits read is queued
+    behind the graph and the argmax the step needs comes from the card, so
+    the row is not read; the products of one activation that sat next to
+    each other run as one launch (0488-0517). A step 10.54 / 10.95 ms at
+    4,096 / 16,384 tokens behind the prompt against 11.51 / 12.02 with
+    every switch off; mean KL 0.000000 (max 0.000044) and the 256-token
+    greedy texts identical at both depths in the one-column capture the
+    KL pair uses; MTP-2 acceptance 3-4 % higher.
+  * NOTE: the ids a serve draws move. At temperature 0 they differ from
+    1.9.3's on 7 of 7 comparison prompts, the first difference after 45
+    to 230 tokens. GGML_OPENCL_MV_Q8_ROWSPLIT=0 alone brings 1.9.3's ids
+    back on 7 of 7, and no sampler switch accounts for it (each of
+    ARCINT_GREEDY_DEVICE=0, ARCINT_LOGITS_INPLACE=0, ARCINT_ARGMAX_SIMD=0
+    and LLAMA_SAMPLER_FAST_TOPK=0 leaves the difference), so it is the
+    q8_0 row-split rounding of 0488 and 0512 as intended. The answers
+    themselves did not move at temperature 0: 4 of 4 answers, the needle
+    found at 100k and 120k, the CSV task 10 of 10 in 3 of 3 runs. At the
+    unit's own sampling (temperature 1.0, top-p 0.95, top-k 20) ten seeded
+    answer runs over 1234..1243 score 7 runs at 10 of 10 against 1.9.3's 6
+    (one-sided Fisher p=0.825) and mean 8.20 against 8.00 cases a run: not
+    significantly worse.
+  * KNOWN ISSUE: named lanes (--lane-ctx, which turn on llama.cpp unified
+    KV) produce wrong output on this and earlier builds (measured on the
+    CPU backend: identical garbage across prompts); do not use --lane-ctx.
+    The defect is patch 0119's slot collision, older than 1.9.3's series,
+    so 1.9.3 and earlier show it too. Default starts (--parallel/single
+    lane) are unaffected.
+  * NEW: ARCINT_GREEDY_DEVICE (default on, one lane) lets a draw that
+    would be the plain argmax take the index the card computed;
+    ARCINT_LOGITS_INPLACE (default on, one lane) hands the sampler
+    llama's own row instead of a copy. Both off with more than one lane.
+  * FASTER (OpenCL): GPT-OSS 20B's prompt attention takes Q and P as two
+    f16 halves (GGML_OPENCL_FA_DPAS_64: x2 or unset two halves, f16 the
+    1.9.3 form, 0 the previous kernel); KL 0.0249 against 0.0264, the
+    prompt 1 % slower.
+  * CHANGE: a cut tool call is marked incomplete on the chat route
+    (--tool-call-cut item, its default); a Harmony call block's stream
+    span brackets the whole block, and the renderer material names the
+    Harmony block frame.
+  * NOTE: the prefill at a 2,048-token ubatch is a separate measurement
+    and has no row in this release yet.
+
+ -- Markus Fritsche <mfritsche@reauktion.de>  Mon, 14 Dec 2026 17:00:00 +0100
+
 arcint (1.9.3-1) trixie; urgency=medium
 
   * CHANGE: --llama-allow-spill limits the spill: a start that misses the

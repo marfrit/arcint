@@ -1,0 +1,244 @@
+0514: opencl: the sparse decode's merge computes exp once a split
+
+flash_attn_f32_merge ran a serial pass of lane 0 over the split records
+(65 at 2,051 keys) and then exp(m_c - m) again in each of its 64 lanes for
+every split. flash_attn_f32_merge_i1 lets the first sub-group take the
+maximum and the exps once into local memory, lane 0 adds l from there while
+the lanes add their values, and a sub-group reads 64 values of a record by
+one block read. Same sums in the same order.
+
+GGML_OPENCL_FA_MERGE_FAST (default 1; 2 = without the block reads; 0 = off).
+B70, Qwen4 decode: the merge 225 -> 119.5 us a step at
+4k and 16k; alone 10.890 -> 10.806 ms a step at 4k, 11.380 -> 11.287 at 16k.
+Op cases: FLASH_ATTN_EXT QSA shape with sinks and odd cache sizes.
+
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 248e461..3f1cd24 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -811,6 +811,8 @@ struct ggml_opencl_fa_kernels {
+     std::map<std::pair<int, int>, std::array<cl_kernel, 3>> q_q1_split_intel; // quantized K/V: q8q8, q8q4, q4q4
+     std::map<std::pair<int, int>, std::array<cl_kernel, 3>> q_q1_split_intel_idx; // the same over a list of cache rows (n_kv_max)
+     std::map<std::pair<int, int>, cl_kernel> mask_compact;                    // a mask row's finite entries as that list
++    std::map<std::pair<int, int>, std::array<cl_kernel, 2>> merge_i;          // the sparse decode's merge: block reads / plain reads
++    // (end of the sparse decode's faster kernels)
+     // vec decode
+     std::map<std::pair<int, int>, cl_kernel> f32_f16_q1_vec;
+     bool f32_f16_vec_512_attempted = false;
+@@ -12669,6 +12671,21 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
+                         backend_ctx->fa.q_q1_split_intel_idx[{dk, dv}] = kqi;
+                         backend_ctx->fa.mask_compact[{dk, dv}] = k_cmp;
+                     }
++                    {
++                        cl_int e2 = CL_SUCCESS;
++                        std::array<cl_kernel, 2> km = {};
++                        km[0] = clCreateKernel(prog, "flash_attn_f32_merge_i1", &e2);
++                        if (e2 != CL_SUCCESS) km[0] = nullptr;
++                        km[1] = clCreateKernel(prog, "flash_attn_f32_merge_i2", &e2);
++                        if (e2 != CL_SUCCESS) km[1] = nullptr;
++                        for (int i = 0; i < 2; ++i) {
++                            if (km[i] != nullptr && backend_ctx->get_kernel_workgroup_size(km[i]) < (size_t) (dv / 4)) {
++                                km[i] = nullptr;
++                            }
++                        }
++                        backend_ctx->fa.merge_i[{dk, dv}] = km;
++                    }
++                    // (the sparse decode's faster kernels are made above)
+                 }
+             }
+             // q1_vec decode kernel (DV-split + subgroup reduce)
+@@ -40049,6 +40066,11 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+     // selection looks like. Taken when the list is at most 4/5 of the cache; one batch,
+     // no bias, no pages. GGML_OPENCL_FA_SPARSE=0 walks the cache.
+     int fa_sparse_n = 0;
++    // the sparse decode's launches with less waiting, the same sums (each default on, 0 = off):
++    // GGML_OPENCL_FA_SPLIT_BR (q8_0 K/V: the odd blocks by sub-group block reads), GGML_OPENCL_FA_COMPACT_FAST (the
++    // mask compaction by block reads) and GGML_OPENCL_FA_MERGE_FAST (the merge: exp once a split; 2 = without its block reads)
++    bool fa_r4a_br = false, fa_r4a_cmp = false;
++    int  fa_r4a_mrg = 0;
+     {
+         static const char * fsp_env = getenv("GGML_OPENCL_FA_SPARSE");
+         static const bool   fsp_on  = fsp_env == nullptr || atoi(fsp_env) != 0;
+@@ -40064,6 +40086,12 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+             dst->src[GGML_FA_SRC_RING_K] == nullptr && dst->src[GGML_FA_SRC_RING_V] == nullptr) {
+             fa_sparse_n = n_kv_max;
+             fd_k_split  = backend_ctx->fa.q_q1_split_intel_idx.at(dk_dv)[kvq];
++            static const char * smf_env = getenv("GGML_OPENCL_FA_MERGE_FAST");
++            static const int    smf     = smf_env == nullptr ? 1 : atoi(smf_env);
++            if ((smf == 1 || smf == 2) && d_head_v % 64 == 0 && backend_ctx->fa.merge_i.count(dk_dv) > 0 &&
++                backend_ctx->fa.merge_i.at(dk_dv)[smf - 1] != nullptr) {
++                fa_r4a_mrg = smf;
++            }
+         }
+     }
+     // 0124: GGML_OPENCL_FA_DEBUG=1 names the form a call takes, with its rows and tiles
+@@ -40072,6 +40100,9 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+                       use_fd_gqa ? "gqa" : use_fd_mq ? "mq" : fa_sparse_n > 0 ? "intel_sparse" : use_fd_intel ? "intel_split" : use_fd ? "split" : "other",
+                       n_q, n_head_kv > 0 ? (n_head / n_head_kv) * n_q : 0, n_head_kv > 0 ? (int) CEIL_DIV((n_head / n_head_kv) * n_q, 8) : 0,
+                       backend_ctx->fa_gqa_tiles, (int) gqa_wide, n_kv, kvq, (int) is_mixed);
++        if (fa_sparse_n > 0) {
++            GGML_LOG_INFO("ggml_opencl: FA sparse split_br=%d compact_sg=%d merge_i=%d\n", (int) fa_r4a_br, (int) fa_r4a_cmp, fa_r4a_mrg);
++        }
+     }
+ 
+     const int n_q_blocks = n_q > 1 ? (n_q + block_m - 1) / block_m : 0;
+@@ -40512,7 +40543,10 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+         // 0130h: the forced race's busy-wait, after the split kernels and before the merge;
+         // 0130y: with DELAY_AT=splits it went out before the split kernels above instead
+         if (!ggml_cl_fa_paged_delay_at_splits()) ggml_cl_fa_paged_delay(backend_ctx);
+-        cl_kernel k_merge = ggml_cl_kernel_for_null_pattern(backend_ctx->fa.f32_merge.at(dk_dv),
++        // the sparse decode's own merge where it holds the splits (256)
++        const bool merge_fast = fa_sparse_n > 0 && fa_r4a_mrg > 0 && n_splits <= 256;
++        cl_kernel k_merge = ggml_cl_kernel_for_null_pattern(merge_fast ? backend_ctx->fa.merge_i.at(dk_dv)[fa_r4a_mrg - 1]
++                                                                       : backend_ctx->fa.f32_merge.at(dk_dv),
+                                                             sinks_buffer != nullptr ? 1u : 0u);
+         argi = 0;
+         CL_CHECK(clSetKernelArg(k_merge, argi++, sizeof(cl_mem),   &partial_buffer));
+diff --git a/ggml/src/ggml-opencl/kernels/flash_attn_f32_f16.cl b/ggml/src/ggml-opencl/kernels/flash_attn_f32_f16.cl
+index d60757e..021fddf 100644
+--- a/ggml/src/ggml-opencl/kernels/flash_attn_f32_f16.cl
++++ b/ggml/src/ggml-opencl/kernels/flash_attn_f32_f16.cl
+@@ -3161,6 +3161,118 @@ __kernel void flash_attn_mask_compact(
+         }
+     }
+ }
++#if DV % 64 == 0
++// flash_attn_f32_merge for the sparse decode (GGML_OPENCL_FA_MERGE_FAST), the same sums in the same order: the
++// first sub-group takes the maximum and exp(m_c - m) of every split once (the plain kernel computes each in
++// every lane, behind a serial pass of lane 0 over the records), lane 0 adds l from local memory while the
++// lanes add their values, and with BR a sub-group reads 64 values of a record by one block read (lane l holds
++// values l, 16 + l, 32 + l, 48 + l of its 64). At most FDI_MERGE_MAX splits.
++#define FDI_MERGE_MAX 256
++static inline void fdi_merge_body(
++    const global float * partial_void, global void * o_void, const ulong o_offset, const int n_head, const int n_splits,
++    const ulong o_nb1, const ulong o_nb2, const ulong o_nb3, const global void * sinks_void, const ulong sinks_offset,
++    const int n_q, local float * e_s, local float * l_s, const int BR
++) {
++    const int lid            = get_local_id(0);
++    const int sg             = get_sub_group_id();
++    const int sl             = get_sub_group_local_id();
++    const int head_batch_idx = get_global_id(1);
++    const int q_idx          = get_global_id(2);
++    const int batch_idx      = head_batch_idx / n_head;
++    const int head_idx       = head_batch_idx % n_head;
++
++    const ulong record_stride = (ulong) FA_PARTIAL_FLOATS;
++    const ulong record_idx_0  = (((ulong) batch_idx * n_head + head_idx) * n_q + q_idx) * n_splits;
++    const global float * rec0 = partial_void + record_idx_0 * record_stride;
++
++    if (sg == 0) {
++        ACC_TYPE mm = FA_M_INIT;
++        for (int c = sl; c < n_splits; c += FDI_SG) {
++            const ACC_TYPE m_c = rec0[c * record_stride + 0];
++            mm = max(mm, m_c);
++        }
++        ACC_TYPE m = sub_group_reduce_max(mm);
++        if (sinks_void != NULL) {
++            const global ACC_TYPE * sinks_ptr =
++                (const global ACC_TYPE *) ((const global char *) sinks_void + sinks_offset);
++            m = max(m, sinks_ptr[head_idx]);
++        }
++        for (int c = sl; c < n_splits; c += FDI_SG) {
++            const ACC_TYPE m_c = rec0[c * record_stride + 0];
++            e_s[c] = m_c > FA_M_INIT ? exp(m_c - m) : -1.0f;      // < 0: an empty split, skipped
++            e_s[FDI_MERGE_MAX + c] = rec0[c * record_stride + 1];
++        }
++        if (sl == 0) {
++            l_s[1] = m;
++        }
++    }
++    barrier(CLK_LOCAL_MEM_FENCE);
++    if (lid == 0) {
++        const ACC_TYPE m = l_s[1];
++        ACC_TYPE l = 0.0f;
++        for (int c = 0; c < n_splits; ++c) {
++            const ACC_TYPE e_c = e_s[c];
++            const ACC_TYPE l_c = e_s[FDI_MERGE_MAX + c];
++            if (e_c >= 0.0f) {
++                l += l_c * e_c;
++            }
++        }
++        if (sinks_void != NULL) {
++            const global ACC_TYPE * sinks_ptr =
++                (const global ACC_TYPE *) ((const global char *) sinks_void + sinks_offset);
++            const ACC_TYPE m_sink = sinks_ptr[head_idx];
++            l += exp(m_sink - m);
++        }
++        l_s[0] = l;
++    }
++
++    ACC_TYPE4 o = (ACC_TYPE4)(0.0f);
++    if (BR) {
++        const global float * base = rec0 + 2 + 64 * sg;
++        for (int c = 0; c < n_splits; ++c) {
++            const ACC_TYPE  scale_c = e_s[c];
++            const ACC_TYPE4 v = as_float4(intel_sub_group_block_read4((const global uint *) (base + c * record_stride)));
++            if (scale_c >= 0.0f) {
++                o = mad((ACC_TYPE4)(scale_c), v, o);
++            }
++        }
++    } else {
++        for (int c = 0; c < n_splits; ++c) {
++            const ACC_TYPE scale_c = e_s[c];
++            if (scale_c < 0.0f) continue;
++            const global float4 * rec_oc = (const global float4 *) (rec0 + c * record_stride + 2);
++            o = mad((ACC_TYPE4)(scale_c), rec_oc[lid], o);
++        }
++    }
++    barrier(CLK_LOCAL_MEM_FENCE);
++    const ACC_TYPE l_final = l_s[0];
++    const ACC_TYPE l_inv   = (l_final > 0.0f) ? (1.0f / l_final) : 0.0f;
++    o = o * l_inv;
++
++    const ulong o_row_offset = (ulong) batch_idx * o_nb3 + (ulong) q_idx * o_nb2 + (ulong) head_idx * o_nb1;
++    if (BR) {
++        global float * o_row = (global float *) ((global char *) o_void + o_offset + o_row_offset);
++        intel_sub_group_block_write4((global uint *) (o_row + 64 * sg), as_uint4(o));
++    } else {
++        global O_DATA_TYPE4 * o_row = (global O_DATA_TYPE4 *) ((global char *) o_void + o_offset + o_row_offset);
++        o_row[lid] = CONVERT_O_DATA4(o);
++    }
++}
++#define FDI_MERGE_PARAMS const global float * partial_void, global void * o_void, const ulong o_offset, const int n_head, const int n_splits, const ulong o_nb1, const ulong o_nb2, const ulong o_nb3, const global void * sinks_void, const ulong sinks_offset, const int n_q
++#define FDI_MERGE_PASS partial_void, o_void, o_offset, n_head, n_splits, o_nb1, o_nb2, o_nb3, sinks_void, sinks_offset, n_q
++__attribute__((intel_reqd_sub_group_size(FDI_SG)))
++__kernel void flash_attn_f32_merge_i1(FDI_MERGE_PARAMS) {
++    local float e_s[2 * FDI_MERGE_MAX];
++    local float l_s[2];
++    fdi_merge_body(FDI_MERGE_PASS, e_s, l_s, 1);
++}
++__attribute__((intel_reqd_sub_group_size(FDI_SG)))
++__kernel void flash_attn_f32_merge_i2(FDI_MERGE_PARAMS) {
++    local float e_s[2 * FDI_MERGE_MAX];
++    local float l_s[2];
++    fdi_merge_body(FDI_MERGE_PASS, e_s, l_s, 0);
++}
++#endif
+ #endif
+ #endif
+ #endif
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index aac1749..bcae2e0 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -20808,6 +20808,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+             }
+         }
+         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, {0, 1, 2, 3}, true, false, 2051));
++        // the same with sinks (the merge's sink term), and a cache that is no multiple of the compaction's block
++        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, 1, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 2051));
++        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv + 37, 1, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 2051));
+         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, {0, 1, 2, 3}, true, false, 2051));
+     }
+     // single head with quantized K (MMQ on Vulkan)
+@@ -22380,6 +22383,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+             }
+         }
+         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, {0, 1, 2, 3}, true, false, 2051));
++        // the same with sinks (the merge's sink term), and a cache that is no multiple of the compaction's block
++        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, 1, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 2051));
++        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv + 37, 1, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 2051));
+         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, {0, 1, 2, 3}, true, false, 2051));
+     }
+ 

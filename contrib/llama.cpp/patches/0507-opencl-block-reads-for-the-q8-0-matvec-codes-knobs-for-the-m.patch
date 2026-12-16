@@ -1,0 +1,460 @@
+0507: opencl: block reads for the q8_0 matvec codes, knobs for the matvec work-group shapes
+
+GGML_OPENCL_MV_Q8_BLOCKREAD=<bits 1 flat, 2 rowsplit, 4 hcpre> (off here), GGML_OPENCL_MV_Q8_FLAT_NSG,
+GGML_OPENCL_MV_Q8_ROWSPLIT_MAXROWS, GGML_OPENCL_KQ_ID_NSG, GGML_OPENCL_KQ_ID_BLOCKREAD; op cases for the
+decode shapes. Measured: flat 3934.8 -> 3913.1 us a step (bit 1), rowsplit 1029.3 -> 1009.8
+(bit 2), hcpre 437.1 -> 443.6 (bit 4), same text; the NSG knobs move nothing, KQ_ID_BLOCKREAD is slower
+(q4_K 625.8 -> 857.8 us) and changes the text, ROWSPLIT_MAXROWS=2048 is slower (+43 us).
+
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index ad6b462..09a6845 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -2057,6 +2057,20 @@ struct ggml_backend_opencl_context {
+     cl_kernel kernel_hc_post_rms_norm_mul_1wg = nullptr; // the same as one work-group (the normed streams over the inputs)
+     cl_kernel kernel_hc_post_rms_norm_mul = nullptr;     // the hc combine with the grouped RMS norm and its weight
+     cl_kernel kernel_mul_mv_q8_0_f32_hcpre = nullptr;    // the hc up projection with the gated pre-mix in the launch
++    // round 3: the same kernels from the -DQ8_BR build (a row's codes by sub-group block reads); the bits of
++    // GGML_OPENCL_MV_Q8_BLOCKREAD that are on (1 flat, 2 rowsplit, 4 hcpre); the flat kernel's sub-groups a
++    // work-group (GGML_OPENCL_MV_Q8_FLAT_NSG); the most rows the rowsplit arm takes (GGML_OPENCL_MV_Q8_ROWSPLIT_MAXROWS)
++    cl_kernel kernel_mul_mv_q8_0_f32_flat_br = nullptr;
++    cl_kernel kernel_mul_mv_q8_0_f32_rowsplit_br = nullptr;
++    cl_kernel kernel_mul_mv_q8_0_f32_hcpre_br = nullptr;
++    int mv_q8_br = 0;
++    int mv_q8_flat_nsg = 2;
++    int mv_q8_rowsplit_maxrows = 2047;
++    // round 3: the expert matvec's second build (GGML_OPENCL_KQ_ID_NSG sub-groups a work-group,
++    // GGML_OPENCL_KQ_ID_BLOCKREAD=1 block reads): Q4_K, Q5_K, Q6_K; null without the knobs
++    cl_kernel kernel_mul_mv_id_kq_q8_1_alt[3] = {};
++    int kq_id_alt_nsg = 4;
++    int kq_id_alt_br = 0;
+     // the request of the node loop to the flat q8_0 arm: the DSV4_HC_PRE node the product feeds
+     bool mv_pre_on = false, mv_pre_used = false;
+     const ggml_tensor * mv_pre_node = nullptr;
+@@ -5298,6 +5312,36 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                 CL_CHECK(clReleaseProgram(prog));
+                 GGML_LOG_CONT(".");
+             }
++            // round 3: a second build of the MUL_MAT_ID kernels, only with its knobs set:
++            // GGML_OPENCL_KQ_ID_NSG=<1|2|8> sub-groups a work-group (4 in the first build),
++            // GGML_OPENCL_KQ_ID_BLOCKREAD=1 the Q4_K / Q5_K codes by sub-group block reads (-DKQ_BR)
++            {
++                const char * nsg_env = getenv("GGML_OPENCL_KQ_ID_NSG");
++                const char * br_env  = getenv("GGML_OPENCL_KQ_ID_BLOCKREAD");
++                int nsg = nsg_env != nullptr ? atoi(nsg_env) : 4;
++                if (nsg != 1 && nsg != 2 && nsg != 4 && nsg != 8) nsg = 4;
++                const int br = br_env != nullptr && atoi(br_env) != 0 ? 1 : 0;
++                if (nsg != 4 || br != 0) {
++                    const std::string opts = compile_opts + " -DN_DST=" + std::to_string(backend_ctx->kq_q8_1_ndst) +
++                        " -DN_SIMDGROUP=4 -DNCOLS=1 -DQSG=" + std::to_string(sg8 ? 8 : 16) + " -DID_NSG=" + std::to_string(nsg) +
++                        (br ? " -DKQ_BR=1" : "");
++                    cl_program aprog = build_program_from_source_optional(backend_ctx, kernel_src.c_str(), opts);
++                    if (aprog != nullptr) {
++                        const char * id_n[3] = { "kernel_mul_mv_id_q4_K_q8_1", "kernel_mul_mv_id_q5_K_q8_1", "kernel_mul_mv_id_q6_K_q8_1" };
++                        for (int i = 0; i < 3; ++i) {
++                            cl_int ea = CL_SUCCESS;
++                            backend_ctx->kernel_mul_mv_id_kq_q8_1_alt[i] = clCreateKernel(aprog, id_n[i], &ea);
++                            if (ea != CL_SUCCESS) backend_ctx->kernel_mul_mv_id_kq_q8_1_alt[i] = nullptr;
++                        }
++                        backend_ctx->kq_id_alt_nsg = nsg;
++                        backend_ctx->kq_id_alt_br  = br;
++                        CL_CHECK(clReleaseProgram(aprog));
++                        GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT_ID path=matvec-alt nsg=%d blockread=%d\n", nsg, br);
++                    } else {
++                        GGML_LOG_WARN("ggml_opencl: the expert matvec's second build failed; the first build's kernels stay\n");
++                    }
++                }
++            }
+             // the IQ types' matvec, the same builds
+             {
+ #ifdef GGML_OPENCL_EMBED_KERNELS
+@@ -6303,8 +6347,47 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+ #else
+         const std::string kernel_src = read_file("mul_mv_q8_0_f32_flat.cl");
+ #endif
++        std::string q8f_opts = compile_opts;
++        if (backend_ctx->gpu_family == INTEL) {
++            if (const char * e = getenv("GGML_OPENCL_MV_Q8_FLAT_NSG")) {
++                const int v = atoi(e);
++                if (v == 1 || v == 2 || v == 4 || v == 8) {
++                    backend_ctx->mv_q8_flat_nsg = v;
++                }
++            }
++            if (backend_ctx->mv_q8_flat_nsg != 2) {
++                q8f_opts += " -DN_SG_FLAT=" + std::to_string(backend_ctx->mv_q8_flat_nsg);
++            }
++            if (const char * e = getenv("GGML_OPENCL_MV_Q8_ROWSPLIT_MAXROWS")) {
++                backend_ctx->mv_q8_rowsplit_maxrows = std::max(129, atoi(e));
++            }
++        }
+         backend_ctx->program_mul_mv_q8_0_f32_flat =
+-            build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
++            build_program_from_source(backend_ctx, kernel_src.c_str(), q8f_opts);
++        // the block-read build: GGML_OPENCL_MV_Q8_BLOCKREAD=<bits> (1 flat, 2 rowsplit, 4 hcpre; 0 or unset: none).
++        // A build the device refuses leaves the plain kernels in place.
++        if (backend_ctx->gpu_family == INTEL) {
++            const char * e = getenv("GGML_OPENCL_MV_Q8_BLOCKREAD");
++            const int bits = e != nullptr ? atoi(e) & 7 : 0;
++            if (bits != 0) {
++                cl_program br_prog = build_program_from_source_optional(backend_ctx, kernel_src.c_str(), q8f_opts + " -DQ8_BR=1");
++                if (br_prog != nullptr) {
++                    cl_int e1 = CL_SUCCESS, e2 = CL_SUCCESS, e3 = CL_SUCCESS;
++                    backend_ctx->kernel_mul_mv_q8_0_f32_flat_br     = clCreateKernel(br_prog, "kernel_mul_mv_q8_0_f32_flat", &e1);
++                    backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_br = clCreateKernel(br_prog, "kernel_mul_mv_q8_0_f32_rowsplit", &e2);
++                    backend_ctx->kernel_mul_mv_q8_0_f32_hcpre_br    = clCreateKernel(br_prog, "kernel_mul_mv_q8_0_f32_hcpre", &e3);
++                    if (e1 != CL_SUCCESS) backend_ctx->kernel_mul_mv_q8_0_f32_flat_br = nullptr;
++                    if (e2 != CL_SUCCESS) backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_br = nullptr;
++                    if (e3 != CL_SUCCESS) backend_ctx->kernel_mul_mv_q8_0_f32_hcpre_br = nullptr;
++                    backend_ctx->mv_q8_br = bits;
++                    CL_CHECK(clReleaseProgram(br_prog));
++                    GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT type=q8_0 path=blockread bits=%d built=%d%d%d\n", bits,
++                                  e1 == CL_SUCCESS, e2 == CL_SUCCESS, e3 == CL_SUCCESS);
++                } else {
++                    GGML_LOG_WARN("ggml_opencl: the block-read q8_0 matvec is not built; the gather kernels stay\n");
++                }
++            }
++        }
+ 
+         CL_CHECK((backend_ctx->kernel_mul_mv_q8_0_f32_flat = clCreateKernel(backend_ctx->program_mul_mv_q8_0_f32_flat, "kernel_mul_mv_q8_0_f32_flat", &err), err));
+         CL_CHECK((backend_ctx->kernel_mul_mv_q8_0_f32_splitk = clCreateKernel(backend_ctx->program_mul_mv_q8_0_f32_flat, "kernel_mul_mv_q8_0_f32_splitk", &err), err));
+@@ -52799,7 +52882,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+                 }();
+                 if (rs_env != 0 && backend_ctx->gpu_family == INTEL && backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit != nullptr &&
+                     src1t == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ne11 == 1 && ne12 == 1 && ne13 == 1 &&
+-                    ne02 == 1 && ne03 == 1 && ne01 > 128 && ne01 < 2048 && ne00 >= 2048 && ne00 % 32 == 0 &&
++                    ne02 == 1 && ne03 == 1 && ne01 > 128 && ne01 <= backend_ctx->mv_q8_rowsplit_maxrows && ne00 >= 2048 && ne00 % 32 == 0 &&
+                     src0->view_offs == 0 && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) &&
+                     ggml_is_contiguous(dst) && dst->nb[0] == sizeof(float) && ggml_cl_is_q8_0_soa(src0) &&
+                     nb01 % ggml_type_size(GGML_TYPE_Q8_0) == 0) {
+@@ -52821,7 +52904,8 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+                     if (nslices >= 2) {
+                         const int nb_row   = (int)(nb01 / ggml_type_size(GGML_TYPE_Q8_0));
+                         const int nb_slice = nblocks / nslices;
+-                        cl_kernel kw = backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit;
++                        cl_kernel kw = ((backend_ctx->mv_q8_br & 2) != 0 && backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_br != nullptr && ne00 % 128 == 0)
++                                     ? backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_br : backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit;
+                         cl_mem bias_b = extrad->data_device; cl_ulong bias_o = offsetd; int bias_h = 0;
+                         if (backend_ctx->mm_bias_on && ne01 == backend_ctx->mm_bias_n) {
+                             bias_b = backend_ctx->mm_bias_buf; bias_o = backend_ctx->mm_bias_off; bias_h = 1;
+@@ -52934,7 +53018,8 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+                 const ggml_tensor * xs  = pre->src[0];
+                 const int n_embd = (int) xs->ne[0];
+                 if (ne01 == 4 * n_embd && n_embd % 2 == 0) {
+-                    cl_kernel kp = backend_ctx->kernel_mul_mv_q8_0_f32_hcpre;
++                    cl_kernel kp = ((backend_ctx->mv_q8_br & 4) != 0 && backend_ctx->kernel_mul_mv_q8_0_f32_hcpre_br != nullptr && ne00 % 128 == 0)
++                                 ? backend_ctx->kernel_mul_mv_q8_0_f32_hcpre_br : backend_ctx->kernel_mul_mv_q8_0_f32_hcpre;
+                     const int   nb_row = (int) (nb01 / ggml_type_size(GGML_TYPE_Q8_0));
+                     const float pscale = ggml_get_op_params_f32(pre, 0);
+                     ggml_tensor_extra_cl * ex = (ggml_tensor_extra_cl *) xs->extra;
+@@ -52997,14 +53082,15 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+             }
+ 
+             ggml_cl_downgrade_mv(backend_ctx, src0, src1);
+-            kernel = backend_ctx->kernel_mul_mv_q8_0_f32_flat;
++            kernel = ((backend_ctx->mv_q8_br & 1) != 0 && backend_ctx->kernel_mul_mv_q8_0_f32_flat_br != nullptr && ne00 % 128 == 0)
++                   ? backend_ctx->kernel_mul_mv_q8_0_f32_flat_br : backend_ctx->kernel_mul_mv_q8_0_f32_flat;
+ 
+             // nth0 - subgroup size
+             // nth1 - number of subgroups per workgroup
+             // ndst - number of output values per workgroup = output per subgroup * number of subgroups
+             if (backend_ctx->gpu_family == INTEL) {
+                 nth0 = 16;
+-                nth1 = 2;
++                nth1 = backend_ctx->mv_q8_flat_nsg;
+                 ndst = nth1*4;
+             } else if (backend_ctx->gpu_family == ADRENO) {
+                 nth0 = 64;
+@@ -55100,6 +55186,13 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
+                               kq_idg_reason(idg_v));
+         }
+         ggml_cl_kq_quantize_src1(backend_ctx, src1, n_vals, dst);
++        // round 3: the second build's kernel and its sub-groups a work-group (block reads: K a multiple of 512)
++        int id_nsg = 4;
++        if (ti < 3 && !cache_src && backend_ctx->kernel_mul_mv_id_kq_q8_1_alt[ti] != nullptr &&
++            (backend_ctx->kq_id_alt_br == 0 || ne00 % 512 == 0)) {
++            kernel = backend_ctx->kernel_mul_mv_id_kq_q8_1_alt[ti];
++            id_nsg = backend_ctx->kq_id_alt_nsg;
++        }
+         ggml_cl_kq_weight_args(kernel, src0, a);
+         CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &backend_ctx->prealloc_kq_xq.buffer));
+         CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &backend_ctx->prealloc_kq_xd.buffer));
+@@ -55164,9 +55257,9 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
+             }
+             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &perm));
+         }
+-        const int rows_per_wg = backend_ctx->kq_q8_1_ndst * 4;
+-        size_t global_work_size[] = { (size_t)CEIL_DIV(ne01, rows_per_wg) * 16, 4, (size_t)n_used * n_tok };
+-        size_t local_work_size[]  = { 16, 4, 1 };
++        const int rows_per_wg = backend_ctx->kq_q8_1_ndst * id_nsg;
++        size_t global_work_size[] = { (size_t)CEIL_DIV(ne01, rows_per_wg) * 16, (size_t) id_nsg, (size_t)n_used * n_tok };
++        size_t local_work_size[]  = { 16, (size_t) id_nsg, 1 };
+         backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
+         return true;
+     }
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl b/ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl
+index 2499826..dbb7cff 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl
+@@ -2,6 +2,10 @@
+ #pragma OPENCL EXTENSION cl_intel_subgroups : enable
+ #pragma OPENCL EXTENSION cl_intel_required_subgroup_size : enable
+ #pragma OPENCL EXTENSION cl_khr_integer_dot_product : enable
++#ifdef KQ_BR
++#pragma OPENCL EXTENSION cl_intel_subgroups_long : enable
++#pragma OPENCL EXTENSION cl_khr_subgroup_shuffle : enable
++#endif
+ 
+ // K-quant x q8_1 matrix-vector products for Intel Arc: the activation is
+ // quantized once to int8 blocks of 32 (llama.cpp's q8_1: codes, the block's
+@@ -168,7 +172,14 @@ static inline void mv_q45_K(
+     #pragma unroll
+     for (int r = 0; r < N_DST; ++r) for (int c = 0; c < MAXC; ++c) acc[r][c] = 0.f;
+ 
++#ifdef KQ_BR
++    // -DKQ_BR (K a multiple of 512): the two blocks' 256 code bytes of a row by two sub-group block reads
++    // and a lane shuffle (lane l bytes 16l .. 16l+15 as the gather below hands them out), Q5_K's 64 high
++    // bits by one; the arithmetic below is the plain build's
++    for (int ib0 = 0, ib = lane >> 3; ib0 < nb; ib0 += 2, ib += 2) {
++#else
+     for (int ib = lane >> 3; ib < nb; ib += 2) {
++#endif
+         const int b32lo = ib * 8 + 2 * j, b32hi = b32lo + 1;
+         uint4 xl[MAXC], xh[MAXC], xl2[MAXC], xh2[MAXC];
+         float dl[MAXC], dh[MAXC], sl[MAXC], sh[MAXC], dl2[MAXC], dh2[MAXC];
+@@ -186,11 +197,27 @@ static inline void mv_q45_K(
+         for (int r = 0; r < N_DST; ++r) {
+             if (first_row + r >= ne01) break;
+             const ulong b = blk0 + (ulong)r * nb + ib;
++#ifdef KQ_BR
++            const ulong bu  = blk0 + (ulong)r * nb + ib0;
++            const ulong wa  = intel_sub_group_block_read_ul((const global ulong *)(q + bu * 128));
++            const ulong wb  = intel_sub_group_block_read_ul((const global ulong *)(q + bu * 128 + 128));
++            const uint  si  = (uint)(2 * lane) & 15u;
++            const ulong wlo = lane < 8 ? sub_group_shuffle(wa, si) : sub_group_shuffle(wb, si);
++            const ulong whi = lane < 8 ? sub_group_shuffle(wa, si + 1) : sub_group_shuffle(wb, si + 1);
++            const uint4 w   = (uint4)((uint)wlo, (uint)(wlo >> 32), (uint)whi, (uint)(whi >> 32));
++#else
+             const uint4 w = vload4(0, (global const uint *)(q + b * 128 + 16 * p));
++#endif
+             uint4 wl = w & 0x0F0F0F0Fu;
+             uint4 wh = (w >> 4) & 0x0F0F0F0Fu;
+             if (q5) {
++#ifdef KQ_BR
++                const uint  qa = intel_sub_group_block_read((const global uint *)(qhp + bu * 32));
++                const uint  qi = (uint)(8 * (lane >> 3) + 4 * h);
++                const uint4 qh = (uint4)(sub_group_shuffle(qa, qi), sub_group_shuffle(qa, qi + 1), sub_group_shuffle(qa, qi + 2), sub_group_shuffle(qa, qi + 3));
++#else
+                 const uint4 qh = vload4(0, (global const uint *)(qhp + b * 32 + 16 * h));
++#endif
+                 wl |= ((qh >> (2 * j)) & 0x01010101u) << 4;
+                 wh |= ((qh >> (2 * j + 1)) & 0x01010101u) << 4;
+             }
+@@ -290,6 +317,11 @@ static inline void mv_q6_K(
+ }
+ 
+ #define FIRST_ROW (int)((get_group_id(0) * N_SIMDGROUP + get_sub_group_id()) * N_DST)
++// the MUL_MAT_ID kernels' own sub-groups a work-group (a second build: GGML_OPENCL_KQ_ID_NSG)
++#ifndef ID_NSG
++#define ID_NSG N_SIMDGROUP
++#endif
++#define FIRST_ROW_ID (int)((get_group_id(0) * ID_NSG + get_sub_group_id()) * N_DST)
+ 
+ // ---- one weight matrix times NCOLS packed columns; dst column c at
+ // offd + c * nb1 ----
+@@ -337,7 +369,7 @@ kernel void kernel_mul_mv_q6_K_q8_1(
+ // dst + t * nb2 + i * nb1.
+ 
+ #define ID_PROLOGUE                                                                         \
+-    const int first_row = FIRST_ROW;                                                        \
++    const int first_row = FIRST_ROW_ID;                                                        \
+     if (first_row >= ne01) return;                                                          \
+     const int nb = ne00 / QK_K;                                                             \
+     const int k = get_group_id(2);                                                          \
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl b/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl
+index 3e6ac54..7113768 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl
+@@ -26,10 +26,26 @@ typedef struct {
+ 
+ #define NB_Q8_0 8
+ 
++// A step of the matvec loops below takes 4 blocks (128 codes) of a weight row: lane l its bytes 8l .. 8l+7.
++// The plain build reads them with a gather a lane (two messages of 16 addresses a row and step). With
++// -DQ8_BR (a second build of this file; K a multiple of 128) the 128 bytes come by one sub-group block
++// read, the same bytes to the same lanes, so the sums are the plain build's.
++#ifdef Q8_BR
++#pragma OPENCL EXTENSION cl_intel_subgroups_long : enable
++#define Q8_STEPS(first, end) for (int ib0 = (first), ib = (first) + ix; ib0 < (end); ib0 += N_SIMDWIDTH/4, ib += N_SIMDWIDTH/4)
++#define Q8_QV(rowq) convert_float8(as_char8(intel_sub_group_block_read_ul((const global ulong *)((rowq) + (ulong) ib0 * QK8_0))))
++#else
++#define Q8_STEPS(first, end) for (int ib = (first) + ix; ib < (end); ib += N_SIMDWIDTH/4)
++#define Q8_QV(rowq) convert_float8(vload8(0, (rowq) + ib*sizeof(char)*QK8_0 + il*NB_Q8_0))
++#endif
++
+ #ifdef INTEL_GPU
+ #define N_R0_Q8_0 4 // number of rows each subgroup works on
+ #define N_SG_Q8_0 2 // number of subgroups in a work group
+ #define N_SIMDWIDTH 16 // subgroup size
++#ifndef N_SG_FLAT
++#define N_SG_FLAT N_SG_Q8_0 // sub-groups a work-group of kernel_mul_mv_q8_0_f32_flat
++#endif
+ #elif defined (ADRENO_GPU)
+ #define N_R0_Q8_0 4
+ #define N_SG_Q8_0 2
+@@ -75,7 +91,7 @@ kernel void kernel_mul_mv_q8_0_f32_flat(
+     int r1 = get_group_id(1);
+     int im = get_group_id(2);
+ 
+-    int first_row = (r0*N_SG_Q8_0 + get_sub_group_id()) * N_R0_Q8_0;
++    int first_row = (r0*N_SG_FLAT + get_sub_group_id()) * N_R0_Q8_0;
+ 
+     uint i12 = im%ne12;
+     uint i13 = im/ne12;
+@@ -122,11 +138,10 @@ kernel void kernel_mul_mv_q8_0_f32_flat(
+     global char * qs;
+ 
+     // each thread handles NB_Q8_0 quants at a time
+-    for (int ib = ix; ib < nb; ib += N_SIMDWIDTH/4) {
++    Q8_STEPS(0, nb) {
+         yl = vload8(0, yb);
+ 
+-        qs = ax0 + ib*sizeof(char)*QK8_0 + il*NB_Q8_0;
+-        qv = convert_float8(vload8(0, qs));
++        qv = Q8_QV(ax0);
+         sumq = 0;
+         sumq += qv.s0*yl.s0;
+         sumq += qv.s1*yl.s1;
+@@ -138,8 +153,7 @@ kernel void kernel_mul_mv_q8_0_f32_flat(
+         sumq += qv.s7*yl.s7;
+         sumf.s0 += sumq*ad0[ib];
+ 
+-        qs = ax1 + ib*sizeof(char)*QK8_0 + il*NB_Q8_0;
+-        qv = convert_float8(vload8(0, qs));
++        qv = Q8_QV(ax1);
+         sumq = 0;
+         sumq += qv.s0*yl.s0;
+         sumq += qv.s1*yl.s1;
+@@ -151,8 +165,7 @@ kernel void kernel_mul_mv_q8_0_f32_flat(
+         sumq += qv.s7*yl.s7;
+         sumf.s1 += sumq*ad1[ib];
+ 
+-        qs = ax2 + ib*sizeof(char)*QK8_0 + il*NB_Q8_0;
+-        qv = convert_float8(vload8(0, qs));
++        qv = Q8_QV(ax2);
+         sumq = 0;
+         sumq += qv.s0*yl.s0;
+         sumq += qv.s1*yl.s1;
+@@ -164,8 +177,7 @@ kernel void kernel_mul_mv_q8_0_f32_flat(
+         sumq += qv.s7*yl.s7;
+         sumf.s2 += sumq*ad2[ib];
+ 
+-        qs = ax3 + ib*sizeof(char)*QK8_0 + il*NB_Q8_0;
+-        qv = convert_float8(vload8(0, qs));
++        qv = Q8_QV(ax3);
+         sumq = 0;
+         sumq += qv.s0*yl.s0;
+         sumq += qv.s1*yl.s1;
+@@ -463,10 +475,10 @@ kernel void kernel_mul_mv_q8_0_f32_rowsplit(
+     float8 qv;
+     float  sumq;
+ 
+-    for (int ib = b0 + ix; ib < b1; ib += N_SIMDWIDTH/4) {
++    Q8_STEPS(b0, b1) {
+         yl = vload8(0, y + (ulong) ib * QK8_0 + il * NB_Q8_0);
+ 
+-        qv = convert_float8(vload8(0, src0_q + (r0 + ib) * QK8_0 + il * NB_Q8_0));
++        qv = Q8_QV(src0_q + r0 * QK8_0);
+         sumq = 0;
+         sumq += qv.s0*yl.s0;
+         sumq += qv.s1*yl.s1;
+@@ -478,7 +490,7 @@ kernel void kernel_mul_mv_q8_0_f32_rowsplit(
+         sumq += qv.s7*yl.s7;
+         sumf.s0 += sumq*src0_d[r0 + ib];
+ 
+-        qv = convert_float8(vload8(0, src0_q + (r1 + ib) * QK8_0 + il * NB_Q8_0));
++        qv = Q8_QV(src0_q + r1 * QK8_0);
+         sumq = 0;
+         sumq += qv.s0*yl.s0;
+         sumq += qv.s1*yl.s1;
+@@ -490,7 +502,7 @@ kernel void kernel_mul_mv_q8_0_f32_rowsplit(
+         sumq += qv.s7*yl.s7;
+         sumf.s1 += sumq*src0_d[r1 + ib];
+ 
+-        qv = convert_float8(vload8(0, src0_q + (r2 + ib) * QK8_0 + il * NB_Q8_0));
++        qv = Q8_QV(src0_q + r2 * QK8_0);
+         sumq = 0;
+         sumq += qv.s0*yl.s0;
+         sumq += qv.s1*yl.s1;
+@@ -502,7 +514,7 @@ kernel void kernel_mul_mv_q8_0_f32_rowsplit(
+         sumq += qv.s7*yl.s7;
+         sumf.s2 += sumq*src0_d[r2 + ib];
+ 
+-        qv = convert_float8(vload8(0, src0_q + (r3 + ib) * QK8_0 + il * NB_Q8_0));
++        qv = Q8_QV(src0_q + r3 * QK8_0);
+         sumq = 0;
+         sumq += qv.s0*yl.s0;
+         sumq += qv.s1*yl.s1;
+@@ -868,11 +880,10 @@ kernel void kernel_mul_mv_q8_0_f32_hcpre(
+     float  sumq = 0.f;
+     global char * qs;
+ 
+-    for (int ib = ix; ib < nb; ib += N_SIMDWIDTH/4) {
++    Q8_STEPS(0, nb) {
+         yl = vload8(0, yb);
+ 
+-        qs = ax0 + ib*sizeof(char)*QK8_0 + il*NB_Q8_0;
+-        qv = convert_float8(vload8(0, qs));
++        qv = Q8_QV(ax0);
+         sumq = 0;
+         sumq += qv.s0*yl.s0;
+         sumq += qv.s1*yl.s1;
+@@ -884,8 +895,7 @@ kernel void kernel_mul_mv_q8_0_f32_hcpre(
+         sumq += qv.s7*yl.s7;
+         sumf.s0 += sumq*ad0[ib];
+ 
+-        qs = ax1 + ib*sizeof(char)*QK8_0 + il*NB_Q8_0;
+-        qv = convert_float8(vload8(0, qs));
++        qv = Q8_QV(ax1);
+         sumq = 0;
+         sumq += qv.s0*yl.s0;
+         sumq += qv.s1*yl.s1;
+@@ -897,8 +907,7 @@ kernel void kernel_mul_mv_q8_0_f32_hcpre(
+         sumq += qv.s7*yl.s7;
+         sumf.s1 += sumq*ad1[ib];
+ 
+-        qs = ax2 + ib*sizeof(char)*QK8_0 + il*NB_Q8_0;
+-        qv = convert_float8(vload8(0, qs));
++        qv = Q8_QV(ax2);
+         sumq = 0;
+         sumq += qv.s0*yl.s0;
+         sumq += qv.s1*yl.s1;
+@@ -910,8 +919,7 @@ kernel void kernel_mul_mv_q8_0_f32_hcpre(
+         sumq += qv.s7*yl.s7;
+         sumf.s2 += sumq*ad2[ib];
+ 
+-        qs = ax3 + ib*sizeof(char)*QK8_0 + il*NB_Q8_0;
+-        qv = convert_float8(vload8(0, qs));
++        qv = Q8_QV(ax3);
+         sumq = 0;
+         sumq += qv.s0*yl.s0;
+         sumq += qv.s1*yl.s1;
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 1bb5047..4e545b2 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -17338,6 +17338,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 1021, 1, 4096, {1, 1}, {1, 1}));
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 128, 1, 8192, {1, 1}, {1, 1}));
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2048, 1, 4096, {1, 1}, {1, 1}));
++    // round 3: the decode step's flat q8_0 shapes with K a multiple of 128 (GGML_OPENCL_MV_Q8_BLOCKREAD), and the
++    // expert matvec at one token, 8 of 16 experts, gate/up and down shapes (GGML_OPENCL_KQ_ID_NSG, GGML_OPENCL_KQ_ID_BLOCKREAD)
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8192, 1, 256, {1, 1}, {1, 1}));
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 12288, 1, 2048, {1, 1}, {1, 1}));
++    for (ggml_type xt : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
++        test_cases.emplace_back(new test_mul_mat_id(xt, GGML_TYPE_F32, 16, 8, false, 512, 1, 2048));
++        test_cases.emplace_back(new test_mul_mat_id(xt, GGML_TYPE_F32, 16, 8, false, 2048, 1, 512));
++    }
+ 
+     // small copies at the Inkling 2 Mini decode shapes: a broadcast row, repeated
+     // 1, 3 and 4 times, a few kilobytes each. Golden is the byte-identical copy.

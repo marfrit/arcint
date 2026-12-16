@@ -1,0 +1,28 @@
+0496: opencl: GGML_OPENCL_ENQ_TIMELINE logs the host time before each synchronize and read
+
+The line of a synchronize or tensor read behind a graph carries gap_us, the
+host time since the one before it returned: with the card idle between two
+decode steps, the gaps are where the host spends that time.
+
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 4d37a1c..9cab272 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -15121,6 +15121,7 @@ struct ggml_cl_enq_sync_mark {
+     size_t bytes = 0;
+     std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+     ~ggml_cl_enq_sync_mark() {
++        const double gap = std::chrono::duration<double, std::micro>(t0 - g_cl_enq_last_sync).count();   // host time since the last one
+         g_cl_enq_last_sync = std::chrono::steady_clock::now();
+         const double us = std::chrono::duration<double, std::micro>(g_cl_enq_last_sync - t0).count();
+         if (g_cl_enq_syncs == 0) { g_cl_enq_sync_first_us = us; }
+@@ -15133,7 +15134,7 @@ struct ggml_cl_enq_sync_mark {
+             lines++;
+             FILE * ef = fopen(path, "a");
+             if (ef != nullptr) {
+-                fprintf(ef, "sync kind=%s name=%s bytes=%zu us=%.1f\n", t != nullptr ? "read" : "synchronize", t != nullptr ? t->name : "-", bytes, us);
++                fprintf(ef, "sync kind=%s name=%s bytes=%zu us=%.1f gap_us=%.1f\n", t != nullptr ? "read" : "synchronize", t != nullptr ? t->name : "-", bytes, us, gap);
+                 fclose(ef);
+             }
+         }

@@ -1,0 +1,67 @@
+0493: perplexity: LLAMA_PPL_TAIL scores the last positions of a chunk only
+
+A deep chunk scored over its second half holds half a context of logits on
+the host: with a 248k vocabulary and 4,096 tokens that is 2 GB of floats and
+2 GB of saved log-probs. The capture and the comparison must use the same value.
+
+
+diff --git a/tools/perplexity/perplexity.cpp b/tools/perplexity/perplexity.cpp
+index cfa60ac..68687a3 100644
+--- a/tools/perplexity/perplexity.cpp
++++ b/tools/perplexity/perplexity.cpp
+@@ -293,6 +293,15 @@ static void process_logits(int n_vocab, const float * logits, const int * tokens
+     }
+ }
+ 
++// The first scored position of a chunk: its second half, or the last LLAMA_PPL_TAIL
++// positions (a deep context scored over a short tail keeps the host logits small
++// with a large vocabulary; the capture and the comparison must use the same value).
++static int ppl_first(int n_ctx) {
++    static const char * e = getenv("LLAMA_PPL_TAIL");
++    const int tail = e ? atoi(e) : 0;
++    return tail > 1 && tail < n_ctx ? n_ctx - tail : n_ctx / 2;
++}
++
+ static results_perplexity perplexity_v2(llama_context * ctx, const common_params & params) {
+     // Download: https://huggingface.co/datasets/ggml-org/ci/resolve/main/wikitext-2-raw-v1.zip
+     // Run `./perplexity -m models/7B/ggml-model-q4_0.bin -f wiki.test.raw`
+@@ -522,7 +531,7 @@ static results_perplexity perplexity(llama_context * ctx, const common_params &
+         logits_stream.write((const char *)&n_chunk, sizeof(n_chunk));
+         logits_stream.write((const char *)tokens.data(), n_chunk*n_ctx*sizeof(tokens[0]));
+         const int nv = 2*((n_vocab + 1)/2) + 4;
+-        log_probs.resize(size_t(n_ctx) * nv);
++        log_probs.resize(size_t(n_ctx - ppl_first(n_ctx)) * nv);   // the scored positions only
+     }
+ 
+     // We get the logits for all the tokens in the context window (params.n_ctx)
+@@ -537,7 +546,7 @@ static results_perplexity perplexity(llama_context * ctx, const common_params &
+     // Example, we have a context window of 512, we will compute perplexity for each of the
+     // last 256 tokens.  Then, we split the input up into context window size chunks to
+     // process the entire prompt.
+-    const int first = n_ctx/2;
++    const int first = ppl_first(n_ctx);
+ 
+     for (int i = 0; i < n_chunk; i += n_seq) {
+         const int start =     i * n_ctx;
+@@ -1739,9 +1748,9 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
+ 
+     common_batch batch(ctx);
+ 
+-    std::vector<uint16_t> log_probs_uint16(size_t(n_ctx - 1 - n_ctx/2) * nv);
+-    std::vector<float>    kld_values(size_t(n_ctx - 1 - n_ctx/2)*n_chunk);
+-    std::vector<float> p_diff_values(size_t(n_ctx - 1 - n_ctx/2)*n_chunk);
++    std::vector<uint16_t> log_probs_uint16(size_t(n_ctx - 1 - ppl_first(n_ctx)) * nv);
++    std::vector<float>    kld_values(size_t(n_ctx - 1 - ppl_first(n_ctx))*n_chunk);
++    std::vector<float> p_diff_values(size_t(n_ctx - 1 - ppl_first(n_ctx))*n_chunk);
+     std::vector<float> logits;
+     if (num_batches > 1) {
+         logits.reserve(size_t(n_ctx) * n_vocab);
+@@ -1773,7 +1782,7 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
+     auto    kld_ptr =    kld_values.data();
+     auto p_diff_ptr = p_diff_values.data();
+ 
+-    const int first = n_ctx/2;
++    const int first = ppl_first(n_ctx);
+ 
+     // test hook (not shipped): LLAMA_PPL_PER_SEQ=1 decodes each sequence of a batch in its own llama_decode,
+     // as arcint's lanes do, keeping each sequence's logits

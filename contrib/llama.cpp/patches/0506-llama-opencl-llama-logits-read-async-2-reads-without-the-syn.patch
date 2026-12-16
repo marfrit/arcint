@@ -1,0 +1,57 @@
+0506: llama, opencl: LLAMA_LOGITS_READ_ASYNC=2 reads without the synchronize; a blocking read counts as one
+
+Mode 2 calls the blocking tensor read directly: on the in-order queue it waits for the graph itself. A blocking read that returns with no side queue in use and nothing enqueued meanwhile leaves the backend synchronized, so the getter's synchronize behind it returns (GGML_OPENCL_READ_IS_SYNC=0: it waits).
+
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index ebb9550..ad6b462 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -27324,9 +27324,20 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
+ 
+     ggml_tensor_extra_cl * extra = (ggml_tensor_extra_cl *) tensor->extra;
+ 
++    const uint64_t epoch_pre = g_cl_enq_epoch.load(std::memory_order_relaxed);
+     CL_CHECK(clEnqueueReadBuffer(
+         queue, extra->data_device, CL_TRUE, extra->offset + tensor->view_offs + offset,
+         size, data, 0, NULL, NULL));
++    // A blocking read on the in-order queue returns with everything enqueued before it complete. With no
++    // side queue (the ones a synchronize also drains) and nothing enqueued meanwhile, the backend is where a
++    // synchronize would leave it: the next one returns instead of a barrier and a wait (10 us with the card
++    // idle, once a decode step behind the logits). GGML_OPENCL_READ_IS_SYNC=0: the read leaves the epoch moved.
++    static const bool read_is_sync = [] { const char * e = getenv("GGML_OPENCL_READ_IS_SYNC"); return e == nullptr || atoi(e) != 0; }();
++    if (read_is_sync && !backend_ctx->bstream.q && !backend_ctx->fa_paged.q &&
++            g_cl_enq_epoch.load(std::memory_order_relaxed) == epoch_pre + 1) {
++        ggml_cl_usm_read_flush(backend_ctx);
++        backend_ctx->sync_epoch = epoch_pre + 1;
++    }
+ 
+     GGML_UNUSED(buffer);
+ }
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 33d2634..fbb7877 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -3640,8 +3640,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+                 // (ggml-backend.cpp falls back to a synchronize and a blocking read, two round trips of
+                 // the host with the card idle between them); its batch entry enqueues the read on the
+                 // graph's queue, and the getter's synchronize waits once for both. Whole f32 rows only.
+-                // LLAMA_LOGITS_READ_ASYNC=0: the blocking read.
+-                static const bool read_async = [] { const char * e = getenv("LLAMA_LOGITS_READ_ASYNC"); return e == nullptr || atoi(e) != 0; }();
++                // LLAMA_LOGITS_READ_ASYNC: 2 (default) the blocking read alone, which on an in-order queue waits
++                // for the graph itself; 1 the batch entry; 0 the synchronize and then the blocking read.
++                static const int read_mode = [] { const char * e = getenv("LLAMA_LOGITS_READ_ASYNC"); return e == nullptr ? 2 : atoi(e); }();
++                const bool read_async = read_mode == 1;
+                 void (*batch)(const ggml_tensor * const *, void * const *, int) = nullptr;
+                 // llama_set_logits_argmax_only: one row, its argmax from the device, the row left there
+                 logits_argmax_id = -1;
+@@ -3676,6 +3678,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+                     void * dsts[1] = { logits_out };
+                     batch(ts, dsts, 1);
+                     sync_pending = true;
++                } else if (read_mode == 2 && ggml_backend_sched_get_n_backends(sched.get()) >= 1 &&
++                           strncmp(ggml_backend_name(backend_res), "OpenCL", 6) == 0) {
++                    ggml_backend_tensor_get(t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                 } else {
+                     ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                 }

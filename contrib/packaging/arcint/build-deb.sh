@@ -14,7 +14,7 @@
 # (docs/history.md), and older tags are built with the recipe at their tag.
 set -euo pipefail
 
-PKGVER=1.9.3
+PKGVER=1.9.4
 UPSTREAM_TAG=v${PKGVER}
 PKGREL=1
 # The public repository, not the fleet one. The fleet repo (still named
@@ -24,6 +24,8 @@ PKGREL=1
 SRC_URL="https://github.com/marfrit/arcint/archive/refs/tags/${UPSTREAM_TAG}.tar.gz"
 # sha256 of https://github.com/marfrit/arcint/archive/refs/tags/v1.9.3.tar.gz,
 # taken after the tag was pushed (recorded in the follow-up commit, as for every tag).
+# 1.9.4's tarball does not exist before the tag, so this is still v1.9.3's sha: the
+# commit after the tag puts 1.9.4's in place of it, as it did for 1.9.3.
 ARCINT_TARBALL_SHA256=${ARCINT_TARBALL_SHA256:-19eac8e672f6da98896c3cfe5935d6a3344f6184a3d31df97fa5b265bff16abd}
 # The libllama engine (--engine llama) builds against llama.cpp at this pin
 # with contrib/llama.cpp/patches applied (contrib/llama.cpp/README.md): the
@@ -248,7 +250,7 @@ Maintainer: Markus Fritsche <mfritsche@reauktion.de>
 Homepage: https://github.com/marfrit/arcint
 Description: LLM inference engine for Intel Arc GPUs
  arcint serves a short list of hybrid Qwen models (and one Mistral Small
- finetune) on the Intel Arc A770 and Arc Pro B60 over an OpenAI-compatible
+ finetune) on the Intel Arc Pro B70, Arc Pro B60 and Arc A770 over an OpenAI-compatible
  HTTP surface. GGUF files run through libllama (llama.cpp at a pinned commit,
  compiled in) with ggml's OpenCL backend and arcint's Intel kernels; arcint
  owns the lanes, MTP speculation, context checkpoints, the expert cache's

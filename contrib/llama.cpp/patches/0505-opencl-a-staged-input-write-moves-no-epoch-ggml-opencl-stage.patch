@@ -1,0 +1,27 @@
+0505: opencl: a staged input write moves no epoch (GGML_OPENCL_STAGE_SYNC=1 restores)
+
+The scheduler synchronizes before it copies each user input; with the inputs staged through the USM ring every such synchronize waited about 10 us for the staged write in front of it, three times a decode step with the card idle. The write is in order before its consumer and reads the ring, not the caller's memory, so nothing has to wait for it.
+
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 81f1072..ebb9550 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -22531,7 +22531,16 @@ static bool ggml_cl_stage_write(ggml_backend_opencl_context * ctx, ggml_backend_
+     if (!red) {
+         memcpy(p, data, size);
+     }
+-    CL_CHECK(clEnqueueWriteBuffer(ctx->queue, dst, CL_FALSE, off, size, p, 0, NULL, NULL));
++    // The copy is queued in order before whatever uses dst and its source is the ring, not the caller's
++    // memory: nothing has to wait for it, so it moves no epoch and the scheduler's synchronize before the
++    // next input (ggml_backend_sched_compute_splits, one a user input) returns at once instead of waiting
++    // 10 us for this copy with the card idle. GGML_OPENCL_STAGE_SYNC=1: it counts as enqueued work.
++    static const bool stage_sync = [] { const char * e = getenv("GGML_OPENCL_STAGE_SYNC"); return e != nullptr && atoi(e) != 0; }();
++    if (stage_sync) {
++        CL_CHECK(clEnqueueWriteBuffer(ctx->queue, dst, CL_FALSE, off, size, p, 0, NULL, NULL));
++    } else {
++        CL_CHECK((clEnqueueWriteBuffer)(ctx->queue, dst, CL_FALSE, off, size, p, 0, NULL, NULL));
++    }
+     return true;
+ }
+ 

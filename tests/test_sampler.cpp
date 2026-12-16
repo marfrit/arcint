@@ -43,6 +43,55 @@ TEST(sampler_greedy_is_argmax) {
     CHECK_EQ(Sampler::argmax(l.data(), l.size()), 1);
 }
 
+// The greedy device path (ARCINT_GREEDY_DEVICE): a caller that holds only the row's argmax draws the row's own
+// token while the draw would be the plain argmax, and reads the row (sample_rest) when something is in its way.
+TEST(sampler_hint_takes_the_plain_argmax) {
+    std::vector<float> l = logits({0.1f, 0.9f, 0.4f, -2.0f});
+    Sampler            s(greedy_params(), 1);
+    const int          best = Sampler::argmax(l.data(), l.size());
+    CHECK(s.hint_eligible());
+    bool taken = false;
+    CHECK_EQ(s.sample_hint(best, l.size(), taken), best);
+    CHECK(taken);
+    std::vector<float> r = l;   // the row as the card gave it
+    CHECK_EQ(s.sample(r.data(), r.size()), best);
+}
+
+TEST(sampler_hint_declines_with_a_penalty_in_force) {
+    SamplerParams p      = greedy_params();
+    p.repetition_penalty = 1.2f;   // a penalty: the draw is not the plain argmax of the row
+    Sampler            s(p, 1);
+    std::vector<float> l = logits({0.1f, 0.9f, 0.4f});
+    CHECK(!s.hint_eligible());
+    bool taken = true;
+    CHECK_EQ(s.sample_hint(1, l.size(), taken), -1);
+    CHECK(!taken);
+    std::vector<float> r = l;
+    CHECK_EQ(s.sample(r.data(), r.size()), 1);
+}
+
+// The argmax's answer (ARCINT_ARGMAX_SIMD: the AVX2 form against the scalar loop, both the first index of the
+// row's maximum): a later equal value is not greater, and 65 and 300 values cross the eight-at-a-time path.
+TEST(sampler_argmax_is_the_first_largest) {
+    for (size_t n : {2, 7, 64, 65, 300}) {
+        std::vector<float> l(n);
+        for (size_t i = 0; i < n; ++i) {
+            l[i] = static_cast<float>((i * 37) % 97) / 97.0f;
+        }
+        l[n / 2] = 5.0f;
+        if (n > 2) l[n - 1] = 5.0f;   // a tie with a later index: the first one wins
+        size_t got = 0;
+        float  top = l[0];
+        for (size_t i = 1; i < n; ++i) {
+            if (l[i] > top) {
+                top = l[i];
+                got = i;
+            }
+        }
+        CHECK_EQ(Sampler::argmax(l.data(), n), static_cast<int>(got));
+    }
+}
+
 TEST(sampler_top_k_one_is_greedy_too) {
     // top_k 1 collapses the distribution exactly as temperature 0 does; both
     // must take the same path or "greedy" means two things.
