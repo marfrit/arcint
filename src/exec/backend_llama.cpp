@@ -12,6 +12,7 @@
 #include "exec/mtp_capture.h"   // the MTP head-fit capture (off by default, ARCINT_MTP_CAPTURE)
 #include "exec/mtp_trace.h"   // the MTP window trace (off by default, ARCINT_MTP_TRACE)
 #include "exec/state_trace.h"  // speculative bookkeeping trace (off by default, ARCINT_STATE_TRACE=1)
+#include "exec/ha_hook.h"      // H-A hypothesis hook (off by default, ARCINT_HA_ROUND=N)
 #include "exec/mtp_head_file.h"   // a head file without output.weight needs --llama-mtp-vocab
 #include "exec/slot_loan.h"
 #include "core/admission.h"
@@ -3291,6 +3292,7 @@ private:
         int wd_zero_proposed = 0;
         int wd_reset_count = 0;
         bool wd_drafting_off = false;
+        HaRound ha_round;
         while (true) {
             // A stop signal or a gone client at the token boundary, as the
             // plain loop (DESIGN §3.7).
@@ -3313,6 +3315,7 @@ private:
             // the round's own bookkeeping: its start, the depth it starts at, and
             // the start-to-start time the trace records (the doc's open question)
             const size_t pos0 = have.size();
+            ha_before_round(ha_round, ctx_, seq, stats.draft_steps, 0, id_last, static_cast<int>(pos0));
             // --llama-mtp-depth-max: the round's depth is the slot's tokens plus
             // id_last, which stands in the context next; past the cutoff the
             // width is 0 and the round is a one-row decode, no draft proposed.
@@ -3346,6 +3349,8 @@ private:
             }
             stats.draft_proposed += static_cast<int>(draft.size());
             ++stats.draft_steps;
+            ha_capture_draft(ha_round, draft);
+            ha_dump_snapshots(ha_round, ctx_);
 #if ARCINT_DFLASH_RED == 7
             // red case (DFlash2's lossless check): every draft token accepted
             // whatever the target's rows say -- the answers must suffer
@@ -3417,6 +3422,7 @@ private:
                     throw std::runtime_error("llama.cpp refused the draft rollback");
             }
             stats.draft_rollback_seconds += seconds_since(t_r);
+            ha_post_trim_and_replay(ha_round, ctx_);
             // --llama-mtp-policy cost: the round's outcome to the rule (section
             // 5.2): the verified window's drafts and probabilities, the walk's
             // accepted count, and the round's own time - its start to here,
