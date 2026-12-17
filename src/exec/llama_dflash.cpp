@@ -144,6 +144,23 @@ public:
             causal = std::strcmp(meta, "true") == 0;
         mask_ = llama_vocab_mask(llama_model_get_vocab(model));
         if (mask_ == LLAMA_TOKEN_NULL) {
+            // A drafter-only GGUF carries no tokenizer: it declares tokenizer.ggml.model = "no_vocab" and its
+            // vocabulary size in dflash.vocab_size, and llama_vocab's no_vocab path returns before it reads
+            // tokenizer.ggml.mask_token_id (llama-vocab.cpp:2293-2316), so special_mask_id stays LLAMA_TOKEN_NULL.
+            // The mask is the draft's own declaration and only its id is used (the draft's rows are filled with it
+            // and the target verifies them), so read the key the file does carry. The id must be inside the
+            // draft's vocabulary, which the check above already made the target's.
+            char meta_mask[32] = {};
+            if (llama_model_meta_val_str(model, "tokenizer.ggml.mask_token_id", meta_mask, sizeof(meta_mask)) >= 0) {
+                const int id = std::atoi(meta_mask);
+                if (id >= 0 && id < n_vocab_dft) {
+                    mask_ = static_cast<llama_token>(id);
+                    log::info("dflash", "the drafter's mask token %d comes from its tokenizer.ggml.mask_token_id "
+                                        "(a drafter-only file has no vocabulary to resolve it in)", id);
+                }
+            }
+        }
+        if (mask_ == LLAMA_TOKEN_NULL) {
             err = "the drafter's vocabulary has no mask token";
             return;
         }
