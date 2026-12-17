@@ -1,0 +1,1230 @@
+From 18ef83075c4f52b542126240329550e40464d7b3 Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sun, 13 Dec 2026 18:21:15 +0100
+Subject: [PATCH 3] opencl: sparse flash attention levers FA_SPLIT_GQA, FA_MERGE_PIPE, FA_LIST and check modes
+
+All off by default (GGML_OPENCL_<switch>=1).
+FA_SPLIT_GQA: list walk with a work-group a (KV head, split); each K / V
+row is read once and shared by the 8 query heads through local memory
+(flash_attn_q8q8_q1_split_intel_gqa).
+FA_MERGE_PIPE: flash_attn_f32_merge_i3, eight splits in flight, the mads
+in the splits order.
+FA_LIST: TOP_K_MASK -> (RESHAPE) -> FLASH_ATTN_EXT without the mask row
+and without the compaction launch: kernel_r5a_pick_list writes the
+ascending list and the listed cells mask values from the picks.
+<switch>_CHECK=1 for every lane-A lever: the lever and the chain of today
+on the same inputs, one line a site (r5a_check ... GREEN / RED); the graph
+goes on with the result of today.
+Op case R5A_FA_LIST. ocloc bmg_g31: no spill, 128 GRF. Not yet run on the
+card.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EWpfhDgYNA21tETDP9ueBE
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp               | 436 ++++++++++++++++++++-
+ ggml/src/ggml-opencl/kernels/flash_attn_f32_f16.cl | 227 ++++++++++-
+ ggml/src/ggml-opencl/kernels/r5a_attn.cl           | 119 ++++++
+ tests/test-backend-ops.cpp                         | 107 +++++
+ 4 files changed, 875 insertions(+), 14 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index d58ae80..c0b6407 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -814,6 +814,10 @@ struct ggml_opencl_fa_kernels {
+     std::map<std::pair<int, int>, std::array<cl_kernel, 2>> merge_i;          // the sparse decode's merge: block reads / plain reads
+     std::map<std::pair<int, int>, cl_kernel> mask_compact_sg;                 // the same list by block reads
+     std::map<std::pair<int, int>, cl_kernel> q8q8_idx_br;                     // q8q8 list walk, block reads
++    // xe-gap round 5, lane A
++    std::map<std::pair<int, int>, std::array<cl_kernel, 2>> q8q8_gqa;         // q8q8 list walk, a row read once a KV head: mask row / list values
++    std::map<std::pair<int, int>, cl_kernel> q8q8_idx_br_lv;                  // q8q8 list walk over kernel_r5a_pick_list's list
++    std::map<std::pair<int, int>, cl_kernel> merge_i3;                        // merge_i1 with eight splits in flight
+     // (end of the sparse decode's faster kernels)
+     // vec decode
+     std::map<std::pair<int, int>, cl_kernel> f32_f16_q1_vec;
+@@ -2346,6 +2350,20 @@ struct ggml_backend_opencl_context {
+     cl_kernel kernel_r5a_fwht_set_rows_64 = nullptr, kernel_r5a_fwht_set_rows_256 = nullptr;
+     cl_kernel kernel_r5a_fwht_gate_64 = nullptr;
+     cl_kernel kernel_r5a_set_row_pad = nullptr, kernel_r5a_get_rows_sum = nullptr, kernel_r5a_indexer_q8 = nullptr;
++    cl_kernel kernel_r5a_pick_list = nullptr;
++    // check modes (GGML_OPENCL_<lever>_CHECK=1, see ggml_cl_r5a_check_run): a lever of one node follows r5a_force
++    // (true: its kernel, false: today's) and names itself in r5a_used; r5a_pend holds the lever's result of a site
++    // until today's chain has written the same place
++    bool        r5a_force = false;
++    std::string r5a_used;
++    struct r5a_pending { int last; int node; std::string name; cl_mem mem; cl_ulong off; std::vector<uint8_t> a; };
++    std::vector<r5a_pending> r5a_pend;
++    // GGML_OPENCL_FA_LIST: the TOP_K_MASK node whose flash attention comes next, whether its mask row was left
++    // unwritten, the node the attention may make its list from, whether it did; the attention shapes that took
++    // the list walk (a mask is only left to a shape that did)
++    const ggml_tensor * r5a_list_m = nullptr, * r5a_list_cur = nullptr;
++    bool r5a_list_deferred = false, r5a_list_taken = false;
++    std::vector<uint64_t> r5a_fa_hist;
+     std::vector<uint8_t> r5a_skip;               // by node index: 1 a node an earlier launch computed, 2 a GET_ROWS
+                                                  // its LIGHTNING_INDEXER reads the cache for
+     cl_kernel kernel_gemv_f32_f32_mcr = nullptr;
+@@ -6987,6 +7005,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+             backend_ctx->kernel_r5a_set_row_pad       = mk("kernel_r5a_set_row_q8_0_pad");
+             backend_ctx->kernel_r5a_get_rows_sum      = mk("kernel_r5a_get_rows_q8_0_sum");
+             backend_ctx->kernel_r5a_indexer_q8        = mk("kernel_r5a_lightning_indexer_q8");
++            backend_ctx->kernel_r5a_pick_list         = mk("kernel_r5a_pick_list");
+             CL_CHECK(clReleaseProgram(prog));
+         }
+         GGML_LOG_CONT(".");
+@@ -12741,6 +12760,29 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
+                             backend_ctx->fa.q8q8_idx_br[{dk, dv}] = kb;
+                         }
+                     }
++                    {
++                        // xe-gap round 5, lane A: optional, a kernel that is not there leaves its lever off
++                        cl_int e2 = CL_SUCCESS;
++                        std::array<cl_kernel, 2> kg = {};
++                        kg[0] = clCreateKernel(prog, "flash_attn_q8q8_q1_split_intel_gqa", &e2);
++                        if (e2 != CL_SUCCESS) kg[0] = nullptr;
++                        kg[1] = clCreateKernel(prog, "flash_attn_q8q8_q1_split_intel_gqa_lv", &e2);
++                        if (e2 != CL_SUCCESS) kg[1] = nullptr;
++                        for (int i = 0; i < 2; ++i) {
++                            if (kg[i] != nullptr && backend_ctx->get_kernel_workgroup_size(kg[i]) < 128) {
++                                kg[i] = nullptr;
++                            }
++                        }
++                        backend_ctx->fa.q8q8_gqa[{dk, dv}] = kg;
++                        cl_kernel kl = clCreateKernel(prog, "flash_attn_q8q8_q1_split_intel_idx_br_lv", &e2);
++                        if (e2 == CL_SUCCESS && kl != nullptr) {
++                            backend_ctx->fa.q8q8_idx_br_lv[{dk, dv}] = kl;
++                        }
++                        cl_kernel k3 = clCreateKernel(prog, "flash_attn_f32_merge_i3", &e2);
++                        if (e2 == CL_SUCCESS && k3 != nullptr && backend_ctx->get_kernel_workgroup_size(k3) >= (size_t) (dv / 4)) {
++                            backend_ctx->fa.merge_i3[{dk, dv}] = k3;
++                        }
++                    }
+                     // (the sparse decode's faster kernels are made above)
+                 }
+             }
+@@ -18910,6 +18952,10 @@ static void ggml_cl_ftrace_graph_end (ggml_backend_opencl_context * ctx, const s
+ //   GGML_OPENCL_FUSE_IDX_POOL=1      GET_ROWS q8_0 -> CONT, ADD ... -> SCALE (mean of the raw keys of a pool)
+ //   GGML_OPENCL_FUSE_IDX_Q8=1        GET_ROWS q8_0 -> LIGHTNING_INDEXER (the pooled keys read from their blocks)
+ //   GGML_OPENCL_FUSE_IDX_NORM_ROPE=1 RMS_NORM, MUL, RESHAPE (same shape), ROPE on patch 0074's kernel (pooled key)
++//   GGML_OPENCL_FA_SPLIT_GQA=1       sparse flash attention: each K / V row read once a KV head, shared by its 8 query heads
++//   GGML_OPENCL_FA_MERGE_PIPE=1      sparse flash attention: the merge with eight splits in flight
++//   GGML_OPENCL_FA_LIST=1            TOP_K_MASK -> FLASH_ATTN_EXT: the list from the picks, no mask row, no compaction
++// <switch>_CHECK=1 for each of them: the lever's launch and today's chain on the same inputs, a line a site (GREEN / RED)
+ static bool ggml_cl_r5a_on(const char * name) {
+     const char * e = getenv(name);
+     return e != nullptr && atoi(e) != 0;
+@@ -18952,11 +18998,223 @@ static void ggml_cl_r5a_mark(ggml_backend_opencl_context * ctx, const ggml_cgrap
+     ctx->r5a_skip[i] = v;
+ }
+ 
++// ---- check modes: GGML_OPENCL_<switch>_CHECK=1 (the switch itself need not be set) ----
++// At a site its lever takes, the lever's launch runs first; its result is read back and the bytes it wrote are
++// put back. Then today's chain runs on the same inputs, and the graph goes on with ITS result. When the chain
++// has written the place, the two results are compared: one line a site, GREEN for the same bytes, RED with the
++// first difference.
++static bool ggml_cl_r5a_chk(const char * name) {
++    const std::string s = std::string(name) + "_CHECK";
++    return ggml_cl_r5a_on(s.c_str());
++}
++static bool ggml_cl_r5a_chk_any() {
++    static const bool any = [] {
++        const char * names[] = { "GGML_OPENCL_FWHT_SG", "GGML_OPENCL_FUSE_FWHT_SET_ROWS", "GGML_OPENCL_FUSE_FWHT_GATE", "GGML_OPENCL_FUSE_IDX_PAD",
++                                 "GGML_OPENCL_FUSE_IDX_POOL", "GGML_OPENCL_FUSE_IDX_Q8", "GGML_OPENCL_FUSE_IDX_NORM_ROPE",
++                                 "GGML_OPENCL_FA_SPLIT_GQA", "GGML_OPENCL_FA_MERGE_PIPE", "GGML_OPENCL_FA_LIST" };
++        for (const char * n : names) {
++            if (ggml_cl_r5a_chk(n)) {
++                return true;
++            }
++        }
++        return false;
++    }();
++    return any;
++}
++// the bytes a node's result occupies; for a SET_ROWS of one row, that row
++static void ggml_cl_r5a_region(ggml_backend_opencl_context * ctx, const ggml_tensor * t, cl_ulong & off, size_t & n) {
++    off = ggml_cl_r5a_off(t);
++    n   = ggml_nbytes(t);
++    const ggml_tensor * idx = t->op == GGML_OP_SET_ROWS ? t->src[1] : nullptr;
++    if (idx != nullptr && idx->extra != nullptr && ggml_nelements(idx) == 1) {
++        int64_t row = 0;
++        if (idx->type == GGML_TYPE_I64) {
++            CL_CHECK(clEnqueueReadBuffer(ctx->queue, ggml_cl_r5a_mem(idx), CL_TRUE, ggml_cl_r5a_off(idx), sizeof(row), &row, 0, NULL, NULL));
++        } else {
++            int32_t r32 = 0;
++            CL_CHECK(clEnqueueReadBuffer(ctx->queue, ggml_cl_r5a_mem(idx), CL_TRUE, ggml_cl_r5a_off(idx), sizeof(r32), &r32, 0, NULL, NULL));
++            row = r32;
++        }
++        if (row >= 0 && row < t->ne[1]) {
++            off += (cl_ulong) row * t->nb[1];
++            n    = t->nb[1];
++        }
++    }
++}
++// name: the lever, or nullptr for a node whose levers name themselves in r5a_used (none named: nothing to check)
++template <typename F>
++static void ggml_cl_r5a_check_run(ggml_backend_opencl_context * ctx, const char * name, int node, int last, const ggml_tensor * out, F && launch) {
++    ggml_backend_opencl_context::r5a_pending p;
++    size_t n = 0;
++    ggml_cl_r5a_region(ctx, out, p.off, n);
++    p.last = last;
++    p.node = node;
++    p.mem  = ggml_cl_r5a_mem(out);
++    p.a.resize(n);
++    std::vector<uint8_t> keep(n);
++    CL_CHECK(clEnqueueReadBuffer(ctx->queue, p.mem, CL_TRUE, p.off, n, keep.data(), 0, NULL, NULL));
++    ctx->r5a_used.clear();
++    launch();
++    CL_CHECK(clEnqueueReadBuffer(ctx->queue, p.mem, CL_TRUE, p.off, n, p.a.data(), 0, NULL, NULL));
++    CL_CHECK(clEnqueueWriteBuffer(ctx->queue, p.mem, CL_TRUE, p.off, n, keep.data(), 0, NULL, NULL));
++    p.name = name != nullptr ? name : ctx->r5a_used;
++    while (!p.name.empty() && p.name.back() == ' ') {
++        p.name.pop_back();
++    }
++    if (!p.name.empty()) {
++        ctx->r5a_pend.push_back(std::move(p));
++    }
++}
++// the sites whose chain ended before node i
++static void ggml_cl_r5a_check_flush(ggml_backend_opencl_context * ctx, int i) {
++    for (size_t k = 0; k < ctx->r5a_pend.size();) {
++        auto & p = ctx->r5a_pend[k];
++        if (p.last >= i) {
++            ++k;
++            continue;
++        }
++        std::vector<uint8_t> b(p.a.size());
++        CL_CHECK(clEnqueueReadBuffer(ctx->queue, p.mem, CL_TRUE, p.off, b.size(), b.data(), 0, NULL, NULL));
++        size_t nd = 0, first = 0;
++        for (size_t j = 0; j < b.size(); ++j) {
++            if (b[j] != p.a[j]) {
++                if (nd == 0) {
++                    first = j;
++                }
++                ++nd;
++            }
++        }
++        if (nd == 0) {
++            GGML_LOG_INFO("ggml_opencl: r5a_check lever=%s node=%d bytes=%zu GREEN\n", p.name.c_str(), p.node, b.size());
++        } else {
++            GGML_LOG_ERROR("ggml_opencl: r5a_check lever=%s node=%d bytes=%zu RED differing=%zu first=%zu lever=0x%02x chain=0x%02x\n",
++                           p.name.c_str(), p.node, b.size(), nd, first, (unsigned) p.a[first], (unsigned) b[first]);
++        }
++        ctx->r5a_pend.erase(ctx->r5a_pend.begin() + k);
++    }
++}
++// a node that carries a lever of its own (a kernel chosen inside its dispatch) with the check set
++static bool ggml_cl_r5a_check_single(const ggml_backend_opencl_context * ctx, const ggml_tensor * node) {
++    if (node->op == GGML_OP_FLASH_ATTN_EXT) {
++        static const bool c = ggml_cl_r5a_chk("GGML_OPENCL_FA_SPLIT_GQA") || ggml_cl_r5a_chk("GGML_OPENCL_FA_MERGE_PIPE") ||
++                              ggml_cl_r5a_chk("GGML_OPENCL_FA_LIST");
++        return c && node->extra != nullptr;
++    }
++    if (node->op == GGML_OP_MUL_MAT) {
++        static const bool c = ggml_cl_r5a_chk("GGML_OPENCL_FWHT_SG");
++        return c && node->extra != nullptr && ggml_cl_mul_mat_can_use_fwht(ctx, node);
++    }
++    return false;
++}
++
++// ---- GGML_OPENCL_FA_LIST: TOP_K_MASK -> (RESHAPE) -> FLASH_ATTN_EXT without the mask row ----
++// Today kernel_top_k_mask writes a mask row of n_kv entries and the attention's first launch scans it back into
++// the list of its finite cells. With the lever the attention makes that list from the picks (kernel_r5a_pick_list),
++// with the mask value of each listed cell behind it, and the mask row is not written. The mask node is only left
++// out for an attention shape that took the list walk in an earlier graph; should the attention then not take it,
++// the mask row is written late (its inputs are untouched: nothing computes between the two nodes, and a site
++// whose attention result lies on one of them is not taken) and the attention runs again.
++static uint64_t ggml_cl_r5a_fa_sig(const ggml_tensor * q, const ggml_tensor * k, int n_kv_max) {
++    return (uint64_t) q->ne[2] | (uint64_t) k->ne[2] << 8 | (uint64_t) q->ne[1] << 16 | (uint64_t) q->ne[0] << 24 | (uint64_t) n_kv_max << 40;
++}
++static bool ggml_cl_r5a_overlap(const ggml_tensor * a, const ggml_tensor * b) {
++    if (a == nullptr || b == nullptr || a->extra == nullptr || b->extra == nullptr || ggml_cl_r5a_mem(a) != ggml_cl_r5a_mem(b)) {
++        return false;
++    }
++    const cl_ulong a0 = ggml_cl_r5a_off(a), a1 = a0 + ggml_nbytes(a), b0 = ggml_cl_r5a_off(b), b1 = b0 + ggml_nbytes(b);
++    return a0 < b1 && b0 < a1;
++}
++// 0: not a site. 1: a site whose mask node still runs (check mode). 2: the mask row is left to the attention.
++static int ggml_cl_r5a_list_site(ggml_backend_opencl_context * ctx, const ggml_cgraph * cgraph, int i) {
++    static const bool on = ggml_cl_r5a_on("GGML_OPENCL_FA_LIST"), chk = ggml_cl_r5a_chk("GGML_OPENCL_FA_LIST");
++    if ((!on && !chk) || ctx->gpu_family != INTEL || ctx->kernel_r5a_pick_list == nullptr) {
++        return 0;
++    }
++    const ggml_tensor * m = cgraph->nodes[i], * via = m;
++    int f = i + 1;
++    if (f < cgraph->n_nodes && cgraph->nodes[f]->op == GGML_OP_RESHAPE && cgraph->nodes[f]->src[0] == m) {
++        via = cgraph->nodes[f];
++        ++f;
++    }
++    if (f >= cgraph->n_nodes || cgraph->nodes[f]->op != GGML_OP_FLASH_ATTN_EXT || cgraph->nodes[f]->src[3] != via ||
++        !ggml_cl_r5a_inner(cgraph, i) || (via != m && !ggml_cl_r5a_inner(cgraph, f - 1))) {
++        return 0;
++    }
++    const ggml_tensor * fa = cgraph->nodes[f], * q = fa->src[0], * k = fa->src[1], * v = fa->src[2];
++    const ggml_tensor * mk = m->src[0], * tk = m->src[1], * sc = m->src[2], * bl = m->src[3], * ex = m->src[4];
++    const int n_kv_max = ggml_get_op_params_i32(fa, 4);
++    if (m->type != GGML_TYPE_F16 || ggml_nrows(m) != 1 || m->ne[0] > 32 * 2048 || m->extra == nullptr || fa->extra == nullptr ||
++        mk == nullptr || mk->type != GGML_TYPE_F16 || mk->ne[0] != m->ne[0] || ggml_nrows(mk) != 1 || mk->extra == nullptr ||
++        tk == nullptr || tk->type != GGML_TYPE_I32 || ggml_nrows(tk) != 1 || tk->extra == nullptr ||
++        (sc != nullptr && (sc->type != GGML_TYPE_F32 || ggml_nrows(sc) != 1 || sc->extra == nullptr)) ||
++        (bl != nullptr && (bl->type != GGML_TYPE_I32 || bl->ne[2] != 1 || bl->ne[3] != 1 || bl->extra == nullptr)) ||
++        (ex != nullptr && (ex->type != GGML_TYPE_I32 || ggml_nrows(ex) != 1 || ex->extra == nullptr)) ||
++        q == nullptr || k == nullptr || v == nullptr || q->ne[1] != 1 || k->type != GGML_TYPE_Q8_0 || v->type != GGML_TYPE_Q8_0 ||
++        n_kv_max <= 0 || (int64_t) n_kv_max * 5 > k->ne[1] * 4) {
++        ggml_cl_fuse_why("r5a_list", i, "shapes");
++        return 0;
++    }
++    for (const ggml_tensor * t : { mk, tk, sc, bl, ex }) {
++        if (ggml_cl_r5a_overlap(fa, t)) {
++            ggml_cl_fuse_why("r5a_list", i, "the attention's result lies on an input of the mask node");
++            return 0;
++        }
++    }
++    if (chk) {
++        return 1;
++    }
++    const uint64_t sig = ggml_cl_r5a_fa_sig(q, k, n_kv_max);
++    if (std::find(ctx->r5a_fa_hist.begin(), ctx->r5a_fa_hist.end(), sig) == ctx->r5a_fa_hist.end()) {
++        ggml_cl_fuse_why("r5a_list", i, "no attention of this shape took the list walk yet");
++        return 0;
++    }
++    return 2;
++}
++static void ggml_cl_r5a_pick_list(ggml_backend_opencl_context * ctx, const ggml_tensor * m, cl_mem out, cl_ulong off_out, int n_kv_max, const ggml_tensor * dst) {
++    const ggml_tensor * mk = m->src[0], * tk = m->src[1], * sc = m->src[2], * bl = m->src[3], * ex = m->src[4];
++    cl_kernel k = ctx->kernel_r5a_pick_list;
++    const cl_mem mm = ggml_cl_r5a_mem(mk), mt = ggml_cl_r5a_mem(tk);
++    const cl_mem ms = sc ? ggml_cl_r5a_mem(sc) : nullptr, mb = bl ? ggml_cl_r5a_mem(bl) : nullptr, me = ex ? ggml_cl_r5a_mem(ex) : nullptr;
++    const cl_ulong om = ggml_cl_r5a_off(mk), ot = ggml_cl_r5a_off(tk);
++    const cl_ulong os = sc ? ggml_cl_r5a_off(sc) : 0, ob = bl ? ggml_cl_r5a_off(bl) : 0, oe = ex ? ggml_cl_r5a_off(ex) : 0;
++    const cl_ulong nem0 = mk->ne[0], nek0 = tk->ne[0], nbk0 = tk->nb[0];
++    const cl_ulong nes0 = sc ? sc->ne[0] : 0, nbs0 = sc ? sc->nb[0] : 0;
++    const cl_ulong neb0 = bl ? bl->ne[0] : 0, neb1 = bl ? bl->ne[1] : 0, nbb0 = bl ? bl->nb[0] : 0, nbb1 = bl ? bl->nb[1] : 0;
++    const cl_ulong nee0 = ex ? ex->ne[0] : 0, nbe0 = ex ? ex->nb[0] : 0;
++    int a = 0;
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem),   &mm));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &om));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem),   &mt));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &ot));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem),   &ms));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &os));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem),   &mb));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &ob));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem),   &me));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &oe));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem),   &out));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &off_out));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nem0));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nek0));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nbk0));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nes0));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nbs0));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &neb0));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &neb1));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nbb0));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nbb1));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nee0));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nbe0));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(int),      &n_kv_max));
++    size_t gws[2] = { 256, 1 }, lws[2] = { 256, 1 };
++    ctx->enqueue_ndrange_kernel(k, 2, gws, lws, dst);
++}
++
+ // MUL_MAT (Hadamard) -> RESHAPE / VIEW ... -> SET_ROWS (one q8_0 row): the index of the SET_ROWS, or -1.
+ // The store runs at the product's place in the graph, so nothing between the two may read or write the cache,
+ // and the row index must be there already.
+ static int ggml_cl_r5a_can_fwht_set_rows(const ggml_backend_opencl_context * ctx, const ggml_cgraph * cgraph, int i) {
+-    static const bool on = ggml_cl_r5a_on("GGML_OPENCL_FUSE_FWHT_SET_ROWS");
++    static const bool on = ggml_cl_r5a_on("GGML_OPENCL_FUSE_FWHT_SET_ROWS") || ggml_cl_r5a_chk("GGML_OPENCL_FUSE_FWHT_SET_ROWS");
+     const ggml_tensor * mm = cgraph->nodes[i];
+     if (!on || ctx->gpu_family != INTEL || mm->op != GGML_OP_MUL_MAT || !ggml_cl_mul_mat_can_use_fwht(ctx, mm)) {
+         return -1;
+@@ -19029,7 +19287,7 @@ static void ggml_cl_r5a_fwht_set_rows(ggml_backend_opencl_context * ctx, const g
+ 
+ // MUL_MAT (Hadamard, 64), RESHAPE, VIEW (the gate's rows), CONT, SIGMOID, MUL: neighbours in the graph
+ static bool ggml_cl_r5a_can_fwht_gate(const ggml_backend_opencl_context * ctx, const ggml_cgraph * cgraph, int i) {
+-    static const bool on = ggml_cl_r5a_on("GGML_OPENCL_FUSE_FWHT_GATE");
++    static const bool on = ggml_cl_r5a_on("GGML_OPENCL_FUSE_FWHT_GATE") || ggml_cl_r5a_chk("GGML_OPENCL_FUSE_FWHT_GATE");
+     if (!on || ctx->gpu_family != INTEL || ctx->kernel_r5a_fwht_gate_64 == nullptr || i + 5 >= cgraph->n_nodes) {
+         return false;
+     }
+@@ -19098,7 +19356,7 @@ static void ggml_cl_r5a_fwht_gate(ggml_backend_opencl_context * ctx, const ggml_
+ 
+ // FILL (0), CONCAT (row, zeros), RESHAPE, VIEW, SET_ROWS (one q8_0 row): neighbours in the graph
+ static bool ggml_cl_r5a_can_idx_pad(const ggml_backend_opencl_context * ctx, const ggml_cgraph * cgraph, int i) {
+-    static const bool on = ggml_cl_r5a_on("GGML_OPENCL_FUSE_IDX_PAD");
++    static const bool on = ggml_cl_r5a_on("GGML_OPENCL_FUSE_IDX_PAD") || ggml_cl_r5a_chk("GGML_OPENCL_FUSE_IDX_PAD");
+     if (!on || ctx->gpu_family != INTEL || ctx->kernel_r5a_set_row_pad == nullptr || i + 4 >= cgraph->n_nodes) {
+         return false;
+     }
+@@ -19150,7 +19408,7 @@ static void ggml_cl_r5a_idx_pad(ggml_backend_opencl_context * ctx, const ggml_cg
+ // GET_ROWS (q8_0 blocks, n rows of one pool), RESHAPE, then VIEW, CONT, and (VIEW, ADD) n - 1 times, SCALE:
+ // the number of rows n, or 0
+ static int ggml_cl_r5a_can_idx_pool(const ggml_backend_opencl_context * ctx, const ggml_cgraph * cgraph, int i) {
+-    static const bool on = ggml_cl_r5a_on("GGML_OPENCL_FUSE_IDX_POOL");
++    static const bool on = ggml_cl_r5a_on("GGML_OPENCL_FUSE_IDX_POOL") || ggml_cl_r5a_chk("GGML_OPENCL_FUSE_IDX_POOL");
+     const ggml_tensor * gr = cgraph->nodes[i];
+     if (!on || ctx->gpu_family != INTEL || ctx->kernel_r5a_get_rows_sum == nullptr || gr->op != GGML_OP_GET_ROWS ||
+         gr->src[0]->type != GGML_TYPE_Q8_0 || gr->type != GGML_TYPE_F32) {
+@@ -19217,7 +19475,7 @@ static void ggml_cl_r5a_idx_pool(ggml_backend_opencl_context * ctx, const ggml_c
+ // GET_ROWS (q8_0 blocks), RESHAPE, [one node that is not in the chain], LIGHTNING_INDEXER with head size 128:
+ // the index of the indexer, or -1. The indexer launches at its own place and reads the cache rows itself.
+ static int ggml_cl_r5a_can_idx_q8(const ggml_backend_opencl_context * ctx, const ggml_cgraph * cgraph, int i) {
+-    static const bool on = ggml_cl_r5a_on("GGML_OPENCL_FUSE_IDX_Q8");
++    static const bool on = ggml_cl_r5a_on("GGML_OPENCL_FUSE_IDX_Q8") || ggml_cl_r5a_chk("GGML_OPENCL_FUSE_IDX_Q8");
+     const ggml_tensor * gr = cgraph->nodes[i];
+     if (!on || ctx->gpu_family != INTEL || ctx->kernel_r5a_indexer_q8 == nullptr || gr->op != GGML_OP_GET_ROWS ||
+         gr->src[0]->type != GGML_TYPE_Q8_0 || gr->type != GGML_TYPE_F32 || i + 2 >= cgraph->n_nodes) {
+@@ -19300,7 +19558,7 @@ static void ggml_cl_r5a_idx_q8(ggml_backend_opencl_context * ctx, const ggml_ten
+ // RMS_NORM, MUL (1-D weight), RESHAPE to the same shape, ROPE (IMROPE): the three-node pattern of patch 0074
+ // with a reshape that changes nothing between the weight and the rotation; its checks, then its kernel
+ static bool ggml_cl_r5a_can_norm_rope(const ggml_backend_opencl_context * ctx, const ggml_cgraph * cgraph, int i) {
+-    static const bool on = ggml_cl_r5a_on("GGML_OPENCL_FUSE_IDX_NORM_ROPE");
++    static const bool on = ggml_cl_r5a_on("GGML_OPENCL_FUSE_IDX_NORM_ROPE") || ggml_cl_r5a_chk("GGML_OPENCL_FUSE_IDX_NORM_ROPE");
+     if (!on || ctx->kernel_rms_norm_mul_rope_multi == nullptr || i + 3 >= cgraph->n_nodes) {
+         return false;
+     }
+@@ -19343,6 +19601,11 @@ static bool ggml_cl_r5a_node(ggml_backend_t backend, const ggml_cgraph * cgraph,
+     switch (node->op) {
+         case GGML_OP_MUL_MAT: {
+             if (ggml_cl_r5a_can_fwht_gate(ctx, cgraph, i)) {
++                static const bool chk = ggml_cl_r5a_chk("GGML_OPENCL_FUSE_FWHT_GATE");
++                if (chk) {
++                    ggml_cl_r5a_check_run(ctx, "FUSE_FWHT_GATE", i, i + 5, cgraph->nodes[i + 5], [&] { ggml_cl_r5a_fwht_gate(ctx, cgraph, i); });
++                    return false;
++                }
+                 ggml_cl_r5a_fwht_gate(ctx, cgraph, i);
+                 ggml_cl_r5a_mark(ctx, cgraph, i + 3);
+                 ggml_cl_r5a_mark(ctx, cgraph, i + 4);
+@@ -19353,6 +19616,11 @@ static bool ggml_cl_r5a_node(ggml_backend_t backend, const ggml_cgraph * cgraph,
+             }
+             const int j = ggml_cl_r5a_can_fwht_set_rows(ctx, cgraph, i);
+             if (j > i) {
++                static const bool chk = ggml_cl_r5a_chk("GGML_OPENCL_FUSE_FWHT_SET_ROWS");
++                if (chk) {
++                    ggml_cl_r5a_check_run(ctx, "FUSE_FWHT_SET_ROWS", i, j, cgraph->nodes[j], [&] { ggml_cl_r5a_fwht_set_rows(ctx, node, cgraph->nodes[j]); });
++                    return false;
++                }
+                 ggml_cl_r5a_fwht_set_rows(ctx, node, cgraph->nodes[j]);
+                 ggml_cl_r5a_mark(ctx, cgraph, j);
+                 if (ggml_cl_fuse_debug()) { GGML_LOG_INFO("ggml_opencl: fuse=r5a_fwht_set_rows node=%d store=%d n=%d\n", i, j, (int) node->src[1]->ne[0]); }
+@@ -19363,6 +19631,12 @@ static bool ggml_cl_r5a_node(ggml_backend_t backend, const ggml_cgraph * cgraph,
+         }
+         case GGML_OP_RMS_NORM: {
+             if (ggml_cl_r5a_can_norm_rope(ctx, cgraph, i)) {
++                static const bool chk = ggml_cl_r5a_chk("GGML_OPENCL_FUSE_IDX_NORM_ROPE");
++                if (chk) {
++                    ggml_cl_r5a_check_run(ctx, "FUSE_IDX_NORM_ROPE", i, i + 3, cgraph->nodes[i + 3], [&] {
++                        ggml_opencl_op_rms_norm_rope_fused(backend, cgraph->nodes[i], cgraph->nodes[i + 1], cgraph->nodes[i + 3]); });
++                    return false;
++                }
+                 ggml_opencl_op_rms_norm_rope_fused(backend, cgraph->nodes[i], cgraph->nodes[i + 1], cgraph->nodes[i + 3]);
+                 ggml_cl_r5a_mark(ctx, cgraph, i + 1);
+                 ggml_cl_r5a_mark(ctx, cgraph, i + 3);
+@@ -19374,6 +19648,11 @@ static bool ggml_cl_r5a_node(ggml_backend_t backend, const ggml_cgraph * cgraph,
+         }
+         case GGML_OP_FILL: {
+             if (ggml_cl_r5a_can_idx_pad(ctx, cgraph, i)) {
++                static const bool chk = ggml_cl_r5a_chk("GGML_OPENCL_FUSE_IDX_PAD");
++                if (chk) {
++                    ggml_cl_r5a_check_run(ctx, "FUSE_IDX_PAD", i, i + 4, cgraph->nodes[i + 4], [&] { ggml_cl_r5a_idx_pad(ctx, cgraph, i); });
++                    return false;
++                }
+                 ggml_cl_r5a_idx_pad(ctx, cgraph, i);
+                 ggml_cl_r5a_mark(ctx, cgraph, i + 1);
+                 ggml_cl_r5a_mark(ctx, cgraph, i + 4);
+@@ -19386,6 +19665,11 @@ static bool ggml_cl_r5a_node(ggml_backend_t backend, const ggml_cgraph * cgraph,
+         case GGML_OP_GET_ROWS: {
+             const int n = ggml_cl_r5a_can_idx_pool(ctx, cgraph, i);
+             if (n > 0) {
++                static const bool chk = ggml_cl_r5a_chk("GGML_OPENCL_FUSE_IDX_POOL");
++                if (chk) {
++                    ggml_cl_r5a_check_run(ctx, "FUSE_IDX_POOL", i, i + 2 + 2 * n, cgraph->nodes[i + 2 + 2 * n], [&] { ggml_cl_r5a_idx_pool(ctx, cgraph, i, n); });
++                    return false;
++                }
+                 ggml_cl_r5a_idx_pool(ctx, cgraph, i, n);
+                 for (int j = 0; j < n; ++j) {
+                     ggml_cl_r5a_mark(ctx, cgraph, i + 3 + 2 * j);
+@@ -19397,6 +19681,10 @@ static bool ggml_cl_r5a_node(ggml_backend_t backend, const ggml_cgraph * cgraph,
+             }
+             const int j = ggml_cl_r5a_can_idx_q8(ctx, cgraph, i);
+             if (j > i) {
++                static const bool chk = ggml_cl_r5a_chk("GGML_OPENCL_FUSE_IDX_Q8");
++                if (chk) {
++                    return false;   // the rows are read as today; the indexer node runs both sides
++                }
+                 ggml_cl_r5a_mark(ctx, cgraph, i, 2);   // nothing now: its indexer reads the rows
+                 return true;
+             }
+@@ -19404,6 +19692,16 @@ static bool ggml_cl_r5a_node(ggml_backend_t backend, const ggml_cgraph * cgraph,
+         }
+         case GGML_OP_LIGHTNING_INDEXER: {
+             const ggml_tensor * rs = node->src[1];
++            static const bool chk = ggml_cl_r5a_chk("GGML_OPENCL_FUSE_IDX_Q8");
++            if (chk && rs != nullptr && rs->op == GGML_OP_RESHAPE && rs->src[0] != nullptr) {
++                for (int k = i - 1; k >= 0 && k >= i - 3; --k) {
++                    if (cgraph->nodes[k] == rs->src[0] && ggml_cl_r5a_can_idx_q8(ctx, cgraph, k) == i) {
++                        ggml_cl_r5a_check_run(ctx, "FUSE_IDX_Q8", i, i, node, [&] { ggml_cl_r5a_idx_q8(ctx, cgraph->nodes[k], node); });
++                        break;
++                    }
++                }
++                return false;
++            }
+             if (ctx->r5a_skip.empty() || rs == nullptr || rs->op != GGML_OP_RESHAPE || rs->src[0] == nullptr) {
+                 return false;
+             }
+@@ -19417,6 +19715,20 @@ static bool ggml_cl_r5a_node(ggml_backend_t backend, const ggml_cgraph * cgraph,
+             }
+             return false;
+         }
++        case GGML_OP_TOP_K_MASK: {
++            const int site = ggml_cl_r5a_list_site(ctx, cgraph, i);
++            if (site == 0) {
++                return false;
++            }
++            ctx->r5a_list_m        = node;
++            ctx->r5a_list_deferred = site == 2;
++            if (site == 2) {
++                if (ggml_cl_fuse_debug()) { GGML_LOG_INFO("ggml_opencl: fuse=r5a_list node=%d cells=%d (the mask row is left to the attention)\n", i, (int) node->ne[0]); }
++                ggml_cl_ftrace_skip(ctx, i, "r5a-list");
++                return true;
++            }
++            return false;
++        }
+         default:
+             return false;
+     }
+@@ -19537,10 +19849,17 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+ 
+     backend_ctx->mv_pair_skip.clear();
+     backend_ctx->r5a_skip.clear();
++    backend_ctx->r5a_pend.clear();
++    backend_ctx->r5a_force = false;
++    backend_ctx->r5a_list_m = backend_ctx->r5a_list_cur = nullptr;
++    backend_ctx->r5a_list_deferred = false;
+     backend_ctx->mv_col_mirror_of = nullptr;
+     for (int i = 0; i < cgraph->n_nodes; i++) {
+         ggml_tensor * node = cgraph->nodes[i];
+         ggml_cl_ftrace_node(backend_ctx, i);
++        if (!backend_ctx->r5a_pend.empty()) {
++            ggml_cl_r5a_check_flush(backend_ctx, i);
++        }
+ 
+         // NOTE: this may oversynchronize by synchronizing with
+         //       backends/devices which don't compute 'cgraph's
+@@ -19570,6 +19889,15 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+         if (!backend_ctx->disable_fusion && ggml_cl_r5a_node(backend, cgraph, i)) {
+             continue;
+         }
++        if (!backend_ctx->disable_fusion && ggml_cl_r5a_chk_any() && ggml_cl_r5a_check_single(backend_ctx, node)) {
++            // a lever inside this node's dispatch: the node once with the lever's kernel, then as today below
++            ggml_cl_r5a_check_run(backend_ctx, nullptr, i, i, node, [&] {
++                backend_ctx->r5a_force = true;
++                const bool ok_chk = ggml_cl_compute_forward(backend, node);
++                backend_ctx->r5a_force = false;
++                GGML_ASSERT(ok_chk);
++            });
++        }
+ 
+         // patch 0114, before the shorter rms_norm patterns its first node also starts
+         if (!backend_ctx->disable_fusion && node->op == GGML_OP_RMS_NORM && ggml_opencl_can_fuse_ngpt(backend_ctx, cgraph, i)) {
+@@ -20030,6 +20358,9 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+         }
+         GGML_ASSERT(ok);
+     }
++    if (!backend_ctx->r5a_pend.empty()) {
++        ggml_cl_r5a_check_flush(backend_ctx, cgraph->n_nodes);
++    }
+ 
+     // once for each distinct (fused, in place, refused) a graph shows: the prompt's and the decode's
+     // graphs, and a later graph that refuses where an earlier one fused, each say so (at most 32 lines)
+@@ -40672,6 +41003,7 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+     // mask compaction by block reads) and GGML_OPENCL_FA_MERGE_FAST (the merge: exp once a split; 2 = without its block reads)
+     bool fa_r4a_br = false, fa_r4a_cmp = false;
+     int  fa_r4a_mrg = 0;
++    bool fa_r5a_gqa = false, fa_r5a_list = false, fa_r5a_pipe = false;   // xe-gap round 5, lane A
+     {
+         static const char * fsp_env = getenv("GGML_OPENCL_FA_SPARSE");
+         static const bool   fsp_on  = fsp_env == nullptr || atoi(fsp_env) != 0;
+@@ -40704,6 +41036,40 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+                 backend_ctx->fa.merge_i.at(dk_dv)[smf - 1] != nullptr) {
+                 fa_r4a_mrg = smf;
+             }
++            // xe-gap round 5, lane A: each off unless its switch is 1; <switch>_CHECK=1 runs both sides of a call
++            //   GGML_OPENCL_FA_SPLIT_GQA   the list walk with each cache row read once a KV head (8 query heads a KV head)
++            //   GGML_OPENCL_FA_MERGE_PIPE  the merge with eight splits in flight
++            //   GGML_OPENCL_FA_LIST        the list from the picks of the TOP_K_MASK node, no mask row (ggml_cl_r5a_list_site)
++            {
++                static const bool gqa_on = ggml_cl_r5a_on("GGML_OPENCL_FA_SPLIT_GQA"), gqa_chk = ggml_cl_r5a_chk("GGML_OPENCL_FA_SPLIT_GQA");
++                static const bool mp_on  = ggml_cl_r5a_on("GGML_OPENCL_FA_MERGE_PIPE"), mp_chk = ggml_cl_r5a_chk("GGML_OPENCL_FA_MERGE_PIPE");
++                if ((gqa_chk ? backend_ctx->r5a_force : gqa_on) && fa_r4a_br && n_head_kv > 0 && n_head == 8 * n_head_kv &&
++                    backend_ctx->fa.q8q8_gqa.count(dk_dv) > 0 && backend_ctx->fa.q8q8_gqa.at(dk_dv)[0] != nullptr) {
++                    fa_r5a_gqa = true;
++                    if (gqa_chk) { backend_ctx->r5a_used += "FA_SPLIT_GQA "; }
++                }
++                if ((mp_chk ? backend_ctx->r5a_force : mp_on) && fa_r4a_mrg == 1 && backend_ctx->fa.merge_i3.count(dk_dv) > 0) {
++                    fa_r5a_pipe = true;
++                    if (mp_chk) { backend_ctx->r5a_used += "FA_MERGE_PIPE "; }
++                }
++                if (fa_r4a_br && n_q == 1) {
++                    const uint64_t sig = ggml_cl_r5a_fa_sig(q, k, n_kv_max);
++                    if (std::find(backend_ctx->r5a_fa_hist.begin(), backend_ctx->r5a_fa_hist.end(), sig) == backend_ctx->r5a_fa_hist.end()) {
++                        backend_ctx->r5a_fa_hist.push_back(sig);
++                    }
++                    const cl_kernel k_lv = fa_r5a_gqa ? (backend_ctx->fa.q8q8_gqa.at(dk_dv)[1])
++                                         : backend_ctx->fa.q8q8_idx_br_lv.count(dk_dv) > 0 ? backend_ctx->fa.q8q8_idx_br_lv.at(dk_dv) : nullptr;
++                    if (backend_ctx->r5a_list_cur != nullptr && k_lv != nullptr) {
++                        fa_r5a_list = true;
++                        backend_ctx->r5a_list_taken = true;
++                    }
++                }
++                if (fa_r5a_gqa) {
++                    fd_k_split = backend_ctx->fa.q8q8_gqa.at(dk_dv)[fa_r5a_list ? 1 : 0];
++                } else if (fa_r5a_list) {
++                    fd_k_split = backend_ctx->fa.q8q8_idx_br_lv.at(dk_dv);
++                }
++            }
+         }
+     }
+     // 0124: GGML_OPENCL_FA_DEBUG=1 names the form a call takes, with its rows and tiles
+@@ -40714,6 +41080,7 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+                       backend_ctx->fa_gqa_tiles, (int) gqa_wide, n_kv, kvq, (int) is_mixed);
+         if (fa_sparse_n > 0) {
+             GGML_LOG_INFO("ggml_opencl: FA sparse split_br=%d compact_sg=%d merge_i=%d\n", (int) fa_r4a_br, (int) fa_r4a_cmp, fa_r4a_mrg);
++            GGML_LOG_INFO("ggml_opencl: FA sparse r5a split_gqa=%d list=%d merge_pipe=%d\n", (int) fa_r5a_gqa, (int) fa_r5a_list, (int) fa_r5a_pipe);
+         }
+     }
+ 
+@@ -40892,7 +41259,8 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+         // the sparse decode's lists sit behind the records: a count and n_kv_max rows a query row
+         const size_t partial_size_bytes =
+             (size_t) n_batch * n_head * n_q * n_splits * fa_partial_floats * sizeof(float) +
+-            (fa_sparse_n > 0 ? (size_t) n_q * (size_t) (fa_sparse_n + 1) * sizeof(cl_int) : 0);
++            (fa_sparse_n > 0 ? (size_t) n_q * (size_t) (fa_sparse_n + 1) * sizeof(cl_int) : 0) +
++            (fa_r5a_list ? (((size_t) fa_sparse_n * sizeof(cl_ushort) + 3) & ~(size_t) 3) : 0);   // kernel_r5a_pick_list's mask values
+ 
+         ggml_cl_flash_attn_temp_buffer temp_partial;
+         cl_mem partial_buffer;
+@@ -40928,7 +41296,11 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+             (rv_aos || dst->src[GGML_FA_SRC_RING_V] != nullptr ? 8u : 0u) |
+             (dst->src[6] != nullptr ? 16u : 0u) | (dst->src[7] != nullptr ? 32u : 0u);
+         cl_kernel k_split = ggml_cl_kernel_for_null_pattern(fd_k_split, split_null_pattern);
+-        if (fa_sparse_n > 0) {
++        if (fa_sparse_n > 0 && fa_r5a_list) {
++            // the list from the picks, in the compaction's place and layout, the mask values behind it
++            const cl_ulong rows_off = (cl_ulong) n_head * n_q * n_splits * fa_partial_floats;
++            ggml_cl_r5a_pick_list(backend_ctx, backend_ctx->r5a_list_cur, partial_buffer, rows_off * sizeof(float), fa_sparse_n, dst);
++        } else if (fa_sparse_n > 0) {
+             // the lists first: the split kernel reads them (the queue is in order)
+             cl_kernel k_cmp = fa_r4a_cmp ? backend_ctx->fa.mask_compact_sg.at(dk_dv) : backend_ctx->fa.mask_compact.at(dk_dv);
+             const cl_ulong rows_off = (cl_ulong) n_head * n_q * n_splits * fa_partial_floats;
+@@ -41127,6 +41499,11 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+             fd_gws[1] = (size_t)(n_head_kv * n_batch);
+             fd_gws[2] = (size_t) n_splits;
+         }
++        if (fa_r5a_gqa) {
++            // a work-group per (KV head, split): its 8 sub-groups are the KV head's query heads
++            fd_lws[0] = fd_gws[0] = 128;
++            fd_gws[1] = (size_t) n_head_kv;
++        }
+         // 0130w: the FA stamps carry the node AND its ring slot; `paged_overlap_parity` is
+         // the dispatch's NODE index (ov_node_out), not the slot -- only nodes 0/1 matched
+         const int fa_slot = (paged_overlap_parity >= 0 &&
+@@ -41157,7 +41534,7 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+         if (!ggml_cl_fa_paged_delay_at_splits()) ggml_cl_fa_paged_delay(backend_ctx);
+         // the sparse decode's own merge where it holds the splits (256)
+         const bool merge_fast = fa_sparse_n > 0 && fa_r4a_mrg > 0 && n_splits <= 256;
+-        cl_kernel k_merge = ggml_cl_kernel_for_null_pattern(merge_fast ? backend_ctx->fa.merge_i.at(dk_dv)[fa_r4a_mrg - 1]
++        cl_kernel k_merge = ggml_cl_kernel_for_null_pattern(merge_fast && fa_r5a_pipe ? backend_ctx->fa.merge_i3.at(dk_dv) : merge_fast ? backend_ctx->fa.merge_i.at(dk_dv)[fa_r4a_mrg - 1]
+                                                                        : backend_ctx->fa.f32_merge.at(dk_dv),
+                                                             sinks_buffer != nullptr ? 1u : 0u);
+         argi = 0;
+@@ -51049,7 +51426,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+         // GGML_OPENCL_FWHT_SG=1 (xe-gap round 5): widths 64 / 128 / 256 on kernel_fwht_f32_N, a 16-wide subgroup a
+         // row without barriers; the same butterflies in the same order as kernel_fwht
+         static const bool fwht_sg = ggml_cl_r5a_on("GGML_OPENCL_FWHT_SG");
+-        if (fwht_sg && ggml_cl_mul_mat_fwht(backend, src0, src1, dst)) {
++        static const bool fwht_chk = ggml_cl_r5a_chk("GGML_OPENCL_FWHT_SG");
++        if ((fwht_chk ? backend_ctx->r5a_force : fwht_sg) && ggml_cl_mul_mat_fwht(backend, src0, src1, dst)) {
++            if (fwht_chk) { backend_ctx->r5a_used += "FWHT_SG "; }
+             if (ggml_cl_fuse_debug()) { GGML_LOG_INFO("ggml_opencl: fuse=r5a_fwht_sg n=%d rows=%d\n", (int) src1->ne[0], (int) ggml_nrows(src1)); }
+             return;
+         }
+@@ -61525,6 +61904,41 @@ static void ggml_cl_top_k(ggml_backend_t backend, const ggml_tensor * src0, cons
+     }
+ }
+ 
++static void ggml_cl_top_k_mask(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
++// FLASH_ATTN_EXT's entry: the node whose mask GGML_OPENCL_FA_LIST left unwritten, or checks (ggml_cl_r5a_list_site)
++static void ggml_cl_r5a_flash_attn(ggml_backend_t backend, ggml_tensor * dst) {
++    ggml_backend_opencl_context * ctx = (ggml_backend_opencl_context *) backend->context;
++    const ggml_tensor * m = ctx->r5a_list_m, * mask = dst->src[3];
++    const bool deferred = ctx->r5a_list_deferred;
++    ctx->r5a_list_deferred = false;
++    if (m == nullptr || mask == nullptr || !(mask == m || mask->view_src == m)) {
++        if (deferred) {
++            // not the attention the mask row was left to (the site's checks rule this out): the row now
++            GGML_LOG_WARN("ggml_opencl: r5a_list: the mask row of %s is written late, its attention did not come next\n", m->name);
++            ggml_cl_top_k_mask(backend, m->src[0], m->src[1], (ggml_tensor *) m);
++            ctx->r5a_list_m = nullptr;
++        }
++        ggml_cl_flash_attn(backend, dst->src[0], dst->src[1], dst);
++        return;
++    }
++    static const bool chk = ggml_cl_r5a_chk("GGML_OPENCL_FA_LIST");
++    ctx->r5a_list_taken = false;
++    ctx->r5a_list_cur   = deferred || (chk && ctx->r5a_force) ? m : nullptr;
++    ggml_cl_flash_attn(backend, dst->src[0], dst->src[1], dst);
++    const bool taken = ctx->r5a_list_taken;
++    ctx->r5a_list_cur = nullptr;
++    if (deferred) {
++        ctx->r5a_list_m = nullptr;
++        if (!taken) {
++            GGML_LOG_WARN("ggml_opencl: r5a_list: the attention %s did not take the list walk; the mask row is written now and it runs again\n", dst->name);
++            ggml_cl_top_k_mask(backend, m->src[0], m->src[1], (ggml_tensor *) m);
++            ggml_cl_flash_attn(backend, dst->src[0], dst->src[1], dst);
++        }
++    } else if (taken) {
++        ctx->r5a_used += "FA_LIST ";
++    }
++}
++
+ static void ggml_cl_top_k_mask(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+     ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *) backend->context;
+     const ggml_tensor * score  = dst->src[2];
+@@ -63066,7 +63480,7 @@ bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor * tensor
+             if (!any_on_device) {
+                 return false;
+             }
+-            ggml_cl_flash_attn(backend, tensor->src[0], tensor->src[1], tensor);
++            ggml_cl_r5a_flash_attn(backend, tensor);
+             return true;
+         default:
+             return false;
+diff --git a/ggml/src/ggml-opencl/kernels/flash_attn_f32_f16.cl b/ggml/src/ggml-opencl/kernels/flash_attn_f32_f16.cl
+index 8823032..4eea76e 100644
+--- a/ggml/src/ggml-opencl/kernels/flash_attn_f32_f16.cl
++++ b/ggml/src/ggml-opencl/kernels/flash_attn_f32_f16.cl
+@@ -2910,6 +2910,11 @@ static inline void fdi_split_body(FDI_PARAMS FDI_BIAS_PARAMS, const int KT, cons
+             mask_ptr = (const global half *) ((const global char *) mask_void + mask_offset +
+                        (batch_idx % mask_ne3) * mask_nb3 + (head_idx % mask_ne2) * mask_nb2 + (ulong) q_idx * mask_nb1);
+         }
++        // SPARSE 2: the list was made from the picks (kernel_r5a_pick_list), and the mask value of each of its
++        // cells sits behind it, at the cell's place in the list: no mask row is read
++        if (SPARSE == 2 && mask_void != NULL) {
++            mask_ptr = (const global half *) (rows + n_kv);
++        }
+         const float slope = get_alibi_slope(max_bias, head_idx, n_head_log2, m0, m1);
+ 
+         for (int k0 = kv_start; k0 < kv_end; k0 += FDI_KB) {
+@@ -2951,7 +2956,7 @@ static inline void fdi_split_body(FDI_PARAMS FDI_BIAS_PARAMS, const int KT, cons
+                 }
+                 s[j] += slope * mv;
+ #else
+-                if (mask_ptr != NULL) s[j] += slope * vload_half(key, mask_ptr);
++                if (mask_ptr != NULL) s[j] += slope * vload_half(SPARSE == 2 ? min(k0 + j, kv_end - 1) : key, mask_ptr);
+ #endif
+                 s[j] = fmax(s[j], FA_M_INIT);
+                 if (k0 + j < kv_end) m_new = fmax(m_new, s[j]);
+@@ -3233,7 +3238,23 @@ static inline void fdi_merge_body(
+     if (lid == 0) {
+         const ACC_TYPE m = l_s[1];
+         ACC_TYPE l = 0.0f;
+-        for (int c = 0; c < n_splits; ++c) {
++        int c = 0;
++        if (BR == 2) {
++            // eight splits a pass: their weights and sums by two loads, added in the splits' order
++            for (; c + 8 <= n_splits; c += 8) {
++                const float8 e8 = vload8(0, e_s + c);
++                const float8 l8 = vload8(0, e_s + FDI_MERGE_MAX + c);
++                const float ea[8] = { e8.s0, e8.s1, e8.s2, e8.s3, e8.s4, e8.s5, e8.s6, e8.s7 };
++                const float la[8] = { l8.s0, l8.s1, l8.s2, l8.s3, l8.s4, l8.s5, l8.s6, l8.s7 };
++                #pragma unroll
++                for (int j = 0; j < 8; ++j) {
++                    if (ea[j] >= 0.0f) {
++                        l += la[j] * ea[j];
++                    }
++                }
++            }
++        }
++        for (; c < n_splits; ++c) {
+             const ACC_TYPE e_c = e_s[c];
+             const ACC_TYPE l_c = e_s[FDI_MERGE_MAX + c];
+             if (e_c >= 0.0f) {
+@@ -3252,7 +3273,27 @@ static inline void fdi_merge_body(
+     ACC_TYPE4 o = (ACC_TYPE4)(0.0f);
+     if (BR) {
+         const global float * base = rec0 + 2 + 64 * sg;
+-        for (int c = 0; c < n_splits; ++c) {
++        int c = 0;
++        if (BR == 2) {
++            // eight splits a pass: the eight block reads and the load of their weights are issued before the
++            // first product waits for one; the products in the splits' order, as below
++            for (; c + 8 <= n_splits; c += 8) {
++                const float8 e8 = vload8(0, e_s + c);
++                ACC_TYPE4 v8[8];
++                #pragma unroll
++                for (int j = 0; j < 8; ++j) {
++                    v8[j] = as_float4(intel_sub_group_block_read4((const global uint *) (base + (c + j) * record_stride)));
++                }
++                const float ea[8] = { e8.s0, e8.s1, e8.s2, e8.s3, e8.s4, e8.s5, e8.s6, e8.s7 };
++                #pragma unroll
++                for (int j = 0; j < 8; ++j) {
++                    if (ea[j] >= 0.0f) {
++                        o = mad((ACC_TYPE4)(ea[j]), v8[j], o);
++                    }
++                }
++            }
++        }
++        for (; c < n_splits; ++c) {
+             const ACC_TYPE  scale_c = e_s[c];
+             const ACC_TYPE4 v = as_float4(intel_sub_group_block_read4((const global uint *) (base + c * record_stride)));
+             if (scale_c >= 0.0f) {
+@@ -3295,6 +3336,13 @@ __kernel void flash_attn_f32_merge_i2(FDI_MERGE_PARAMS) {
+     local float l_s[2];
+     fdi_merge_body(FDI_MERGE_PASS, e_s, l_s, 0);
+ }
++// merge_i1 with eight splits in flight (GGML_OPENCL_FA_MERGE_PIPE, xe-gap round 5): same sums, same order
++__attribute__((intel_reqd_sub_group_size(FDI_SG)))
++__kernel void flash_attn_f32_merge_i3(FDI_MERGE_PARAMS) {
++    local float e_s[2 * FDI_MERGE_MAX];
++    local float l_s[2];
++    fdi_merge_body(FDI_MERGE_PASS, e_s, l_s, 2);
++}
+ #endif
+ // flash_attn_mask_compact's list by sub-group block reads (GGML_OPENCL_FA_COMPACT_FAST): the row in blocks of
+ // 128 entries, a sub-group of 16 a run of blocks. One read brings a block (lane l holds entries 16 j + l), two
+@@ -3402,6 +3450,179 @@ __kernel void flash_attn_mask_compact_sg(
+ // one read an odd block of 32 values where the plain kernel takes two byte loads a lane; same values, same sums
+ __attribute__((intel_reqd_sub_group_size(FDI_SG)))
+ __kernel void flash_attn_q8q8_q1_split_intel_idx_br(FDI_PARAMS) { fdi_split_body(FDI_PASS, 3, 3, 1); }
++// the same walk over the list kernel_r5a_pick_list wrote (GGML_OPENCL_FA_LIST, xe-gap round 5): the mask value of a
++// key from behind the list instead of from the mask row
++__attribute__((intel_reqd_sub_group_size(FDI_SG)))
++__kernel void flash_attn_q8q8_q1_split_intel_idx_br_lv(FDI_PARAMS) { fdi_split_body(FDI_PASS, 3, 3, 2); }
++#if DK % 256 == 0
++// The q8_0 : q8_0 list walk with each cache row read once a KV head (GGML_OPENCL_FA_SPLIT_GQA, xe-gap round 5).
++// flash_attn_q8q8_q1_split_intel_idx_br runs one sub-group a (query head, split), and each of the FDI_G query
++// heads of a KV head gathers the same K and V rows. Here a work-group is the FDI_G sub-groups of one (KV head,
++// split): sub-group g is query head FDI_G * kv + g, and it also reads one of the step's 2 * FDI_KB rows (key g of
++// K for g < FDI_KB, key g - FDI_KB of V else) the way fdi_load does, and leaves lane l's bytes and the blocks'
++// scales in local memory, where the heads take them. Two sets of rows, so a step's rows are read while the
++// step before is summed, one barrier a step. Each head runs fdi_split_body's expressions on the same values in
++// the same order: d * (float) byte, the fma chain over its DK / 16 values, the sub-group sum, the online softmax.
++#define FDI_G 8
++#define FDI_RU (FDI_SG * FDI_E / 4)       // uints a staged row: FDI_E bytes a lane
++#define FDI_RD (FDI_E / 2)                // scales a staged row
++static inline void fdi_stage_row(const global char * p, local uint * sb, local float * sd) {
++    const int lane = get_sub_group_local_id();
++    uint  by[FDI_E];
++    float dl = 0.0f;
++    #pragma unroll
++    for (int b = 0; b < FDI_E / 2; ++b) {
++        const global char * blk = p + b * 34;
++        const float d = vload_half(0, (const global half *) blk);
++        dl = lane == b ? d : dl;
++        if (b & 1) {
++            const uchar2 u = intel_sub_group_block_read_uc2((const global uchar *) (blk + 2));
++            by[2 * b]     = u.s0;
++            by[2 * b + 1] = u.s1;
++        } else {
++            by[2 * b]     = (uchar) blk[2 + lane];
++            by[2 * b + 1] = (uchar) blk[2 + 16 + lane];
++        }
++    }
++    #pragma unroll
++    for (int g = 0; g < FDI_E / 16; ++g) {
++        const uint4 w = (uint4) (by[16 * g +  0] | (by[16 * g +  1] << 8) | (by[16 * g +  2] << 16) | (by[16 * g +  3] << 24),
++                                 by[16 * g +  4] | (by[16 * g +  5] << 8) | (by[16 * g +  6] << 16) | (by[16 * g +  7] << 24),
++                                 by[16 * g +  8] | (by[16 * g +  9] << 8) | (by[16 * g + 10] << 16) | (by[16 * g + 11] << 24),
++                                 by[16 * g + 12] | (by[16 * g + 13] << 8) | (by[16 * g + 14] << 16) | (by[16 * g + 15] << 24));
++        vstore4(w, g * FDI_SG + lane, sb);
++    }
++    if (lane < FDI_RD) {
++        sd[lane] = dl;
++    }
++}
++static inline void fdi_stage_get(local const uint * sb, local const float * sd, float * out) {
++    const int lane = get_sub_group_local_id();
++    #pragma unroll
++    for (int g = 0; g < FDI_E / 16; ++g) {
++        const uint4  w  = vload4(g * FDI_SG + lane, sb);
++        const float8 d8 = vload8(g, sd);
++        const uint  wa[4] = { w.s0, w.s1, w.s2, w.s3 };
++        const float da[8] = { d8.s0, d8.s1, d8.s2, d8.s3, d8.s4, d8.s5, d8.s6, d8.s7 };
++        #pragma unroll
++        for (int i = 0; i < 16; ++i) {
++            out[16 * g + i] = da[i / 2] * (float) (char) ((wa[i / 4] >> (8 * (i % 4))) & 255u);
++        }
++    }
++}
++static inline void fdi_gqa_body(FDI_PARAMS, const int LV, local uint * sb, local float * sd) {
++    const int lane        = get_sub_group_local_id();
++    const int sg          = get_sub_group_id();
++    const int head_kv_idx = get_group_id(1);          // one batch
++    const int split_q_idx = get_group_id(2);
++    const int split_idx   = split_q_idx % n_splits;
++    const int q_idx       = split_q_idx / n_splits;
++    const int head_idx    = head_kv_idx * FDI_G + sg;
++
++    const global int * rows = (const global int *) (partial_void + (ulong) n_head * n_q * n_splits * (ulong) FA_PARTIAL_FLOATS) +
++                              (ulong) q_idx * (ulong) (n_kv + 1);
++    const int n_list = min(rows[0], n_kv);
++    rows += 1;
++    const int kv_start = split_idx * kv_per_split;
++    const int kv_end   = min(kv_start + kv_per_split, n_list);
++
++    const ulong record_idx = (((ulong) head_idx) * n_q + q_idx) * n_splits + split_idx;
++    global float * rec = partial_void + record_idx * (ulong) FA_PARTIAL_FLOATS;
++
++    float o[FDI_E];
++    #pragma unroll
++    for (int i = 0; i < FDI_E; ++i) o[i] = 0.0f;
++    float m = FA_M_INIT, l = 0.0f;
++
++    if (kv_start < kv_end) {
++        const global float * qp = (const global float *) ((const global char *) q_void + q_offset +
++                                   head_idx * q_nb2 + (ulong) q_idx * q_nb1);
++        float q[FDI_E];
++        #pragma unroll
++        for (int i = 0; i < FDI_E; ++i) q[i] = qp[i * FDI_SG + lane] * scale;
++
++        const global char * k_base = (const global char *) k_void + k_offset + head_kv_idx * k_nb2;
++        const global char * v_base = (const global char *) v_void + v_offset + head_kv_idx * v_nb2;
++        const global half * mask_ptr = NULL;
++        if (mask_void != NULL) {
++            mask_ptr = LV ? (const global half *) (rows + n_kv)
++                          : (const global half *) ((const global char *) mask_void + mask_offset +
++                                                   (head_idx % mask_ne2) * mask_nb2 + (ulong) q_idx * mask_nb1);
++        }
++        const float slope = get_alibi_slope(max_bias, head_idx, n_head_log2, m0, m1);
++
++        // sub-group sg's row of the step that starts at key k0_, into row set set_
++        #define FDI_STAGE(k0_, set_) {                                                                      \
++            const int kj_ = rows[min((k0_) + (sg & (FDI_KB - 1)), kv_end - 1)];                             \
++            fdi_stage_row(sg < FDI_KB ? k_base + (ulong) kj_ * k_nb1 : v_base + (ulong) kj_ * v_nb1,        \
++                          sb + ((set_) * 2 * FDI_KB + sg) * FDI_RU, sd + ((set_) * 2 * FDI_KB + sg) * FDI_RD); \
++        }
++        FDI_STAGE(kv_start, 0)
++        barrier(CLK_LOCAL_MEM_FENCE);
++        int set = 0;
++        for (int k0 = kv_start; k0 < kv_end; k0 += FDI_KB, set ^= 1) {
++            if (k0 + FDI_KB < kv_end) {
++                FDI_STAGE(k0 + FDI_KB, set ^ 1)
++            }
++            float s[FDI_KB];
++            #pragma unroll
++            for (int j = 0; j < FDI_KB; ++j) {
++                float kr[FDI_E];
++                fdi_stage_get(sb + (set * 2 * FDI_KB + j) * FDI_RU, sd + (set * 2 * FDI_KB + j) * FDI_RD, kr);
++                float d = 0.0f;
++                #pragma unroll
++                for (int i = 0; i < FDI_E; ++i) d = fma(q[i], kr[i], d);
++                s[j] = sub_group_reduce_add(d);
++            }
++            float m_new = m;
++            #pragma unroll
++            for (int j = 0; j < FDI_KB; ++j) {
++                if (logit_softcap > 0.0f) s[j] = logit_softcap * tanh(s[j] / logit_softcap);
++                const int kp = min(k0 + j, kv_end - 1);
++                if (mask_ptr != NULL) s[j] += slope * vload_half(LV ? kp : rows[kp], mask_ptr);
++                s[j] = fmax(s[j], FA_M_INIT);
++                if (k0 + j < kv_end) m_new = fmax(m_new, s[j]);
++            }
++            const float c = exp(m - m_new);
++            l *= c;
++            #pragma unroll
++            for (int i = 0; i < FDI_E; ++i) o[i] *= c;
++            #pragma unroll
++            for (int j = 0; j < FDI_KB; ++j) {
++                const float p = k0 + j < kv_end ? exp(s[j] - m_new) : 0.0f;
++                float vr[FDI_E];
++                fdi_stage_get(sb + (set * 2 * FDI_KB + FDI_KB + j) * FDI_RU, sd + (set * 2 * FDI_KB + FDI_KB + j) * FDI_RD, vr);
++                l += p;
++                #pragma unroll
++                for (int i = 0; i < FDI_E; ++i) o[i] = fma(p, vr[i], o[i]);
++            }
++            m = m_new;
++            barrier(CLK_LOCAL_MEM_FENCE);
++        }
++        #undef FDI_STAGE
++    }
++    if (lane == 0) {
++        rec[0] = m;
++        rec[1] = l;
++    }
++    #pragma unroll
++    for (int i = 0; i < FDI_E; ++i) rec[2 + i * FDI_SG + lane] = o[i];
++}
++#if FDI_KB == 4
++__attribute__((intel_reqd_sub_group_size(FDI_SG)))
++__kernel void flash_attn_q8q8_q1_split_intel_gqa(FDI_PARAMS) {
++    local uint  sb[2 * 2 * FDI_KB * FDI_RU];
++    local float sd[2 * 2 * FDI_KB * FDI_RD];
++    fdi_gqa_body(FDI_PASS, 0, sb, sd);
++}
++__attribute__((intel_reqd_sub_group_size(FDI_SG)))
++__kernel void flash_attn_q8q8_q1_split_intel_gqa_lv(FDI_PARAMS) {
++    local uint  sb[2 * 2 * FDI_KB * FDI_RU];
++    local float sd[2 * 2 * FDI_KB * FDI_RD];
++    fdi_gqa_body(FDI_PASS, 1, sb, sd);
++}
++#endif
++#endif
+ #endif
+ #endif
+ #endif
+diff --git a/ggml/src/ggml-opencl/kernels/r5a_attn.cl b/ggml/src/ggml-opencl/kernels/r5a_attn.cl
+index 3777ba4..310bb4f 100644
+--- a/ggml/src/ggml-opencl/kernels/r5a_attn.cl
++++ b/ggml/src/ggml-opencl/kernels/r5a_attn.cl
+@@ -247,3 +247,122 @@ kernel void kernel_r5a_lightning_indexer_q8(
+         dst[((ulong) stream*n_tokens + token)*n_keys + key] = score + (float) ((global const half *) mask)[key];
+     }
+ }
++
++// TOP_K_MASK and flash attention's mask compaction in one launch (GGML_OPENCL_FA_LIST): the cells the picks
++// select (kernel_top_k_mask's conditions, top_k_mask.cl) whose mask value is finite (flash_attn_mask_compact's
++// test), ascending, at most n_kv_max: the list the compaction makes from the mask row kernel_top_k_mask writes.
++// out: the count, n_kv_max cells, then the f16 mask value of each listed cell (n_kv_max of them). One row, f16
++// mask, rows of at most 32 * R5A_LW cells. A work-group of 16-wide sub-groups: the picks set bits in local
++// memory, a sub-group counts a run of words, and a cell's place is the count of the bits before it.
++#define R5A_LW 2048
++R5A_REQD_SG16
++kernel void kernel_r5a_pick_list(
++        global const char * mask,
++        ulong               offsetm,
++        global const char * top_k,
++        ulong               offsetk,
++        global const char * score,
++        ulong               offsets,
++        global const char * blocks,
++        ulong               offsetb,
++        global const char * extra,
++        ulong               offsete,
++        global       char * out_void,
++        ulong               offseto,
++        ulong nem0,
++        ulong nek0,
++        ulong nbk0,
++        ulong nes0,
++        ulong nbs0,
++        ulong neb0,
++        ulong neb1,
++        ulong nbb0,
++        ulong nbb1,
++        ulong nee0,
++        ulong nbe0,
++        int   n_kv_max
++) {
++    const int tid = get_local_id(0);
++    const int nth = get_local_size(0);
++    const int sg  = get_sub_group_id();
++    const int nsg = get_num_sub_groups();
++    const int sl  = get_sub_group_local_id();
++    const int nw  = (int) ((nem0 + 31) / 32);
++    local uint bits[R5A_LW];
++    local int  cnt[64];
++    global const ushort * mask_row = (global const ushort *) (mask + offsetm);
++    global int    * out  = (global int *) (out_void + offseto);
++    global ushort * vals = (global ushort *) (out + 1 + n_kv_max);
++
++    for (int w = tid; w < nw; w += nth) {
++        bits[w] = 0;
++    }
++    barrier(CLK_LOCAL_MEM_FENCE);
++    const ulong n_pick = blocks ? neb1 : score ? nes0 : nem0;
++    for (ulong j = tid; j < nek0 + nee0; j += nth) {
++        if (j >= nek0) {
++            const int c = *(global const int *) (extra + offsete + (j - nek0)*nbe0);
++            if (c >= 0 && (ulong) c < nem0 && (mask_row[c] & (ushort) 0x7c00) != (ushort) 0x7c00) {
++                atomic_or(bits + (c >> 5), 1u << (c & 31));
++            }
++            continue;
++        }
++        const int p = *(global const int *) (top_k + offsetk + j*nbk0);
++        if (p < 0 || (ulong) p >= n_pick) {
++            continue;
++        }
++        if (score && !(*(global const float *) (score + offsets + p*nbs0) > -INFINITY)) {
++            continue;
++        }
++        if (blocks) {
++            for (ulong k = 0; k < neb0; ++k) {
++                const int c = *(global const int *) (blocks + offsetb + k*nbb0 + p*nbb1);
++                if (c >= 0 && (ulong) c < nem0 && (mask_row[c] & (ushort) 0x7c00) != (ushort) 0x7c00) {
++                    atomic_or(bits + (c >> 5), 1u << (c & 31));
++                }
++            }
++        } else if ((ulong) p < nem0 && (mask_row[p] & (ushort) 0x7c00) != (ushort) 0x7c00) {
++            atomic_or(bits + (p >> 5), 1u << (p & 31));
++        }
++    }
++    barrier(CLK_LOCAL_MEM_FENCE);
++    const int per = (nw + nsg - 1) / nsg;
++    const int w0  = min(sg * per, nw);
++    const int w1  = min(w0 + per, nw);
++    int c = 0;
++    for (int w = w0 + sl; w < w1; w += R5A_SG) {
++        c += (int) popcount(bits[w]);
++    }
++    c = sub_group_reduce_add(c);
++    if (sl == 0) {
++        cnt[sg] = c;
++    }
++    barrier(CLK_LOCAL_MEM_FENCE);
++    int o = 0;
++    for (int s = 0; s < sg; ++s) {
++        o += cnt[s];
++    }
++    if (sg == 0 && sl == 0) {
++        int acc = 0;
++        for (int s = 0; s < nsg; ++s) {
++            acc += cnt[s];
++        }
++        out[0] = min(acc, n_kv_max);
++    }
++    for (int w = w0; w < w1; ++w) {
++        const uint x = bits[w];
++        #pragma unroll
++        for (int j = 0; j < 2; ++j) {
++            const int bit = R5A_SG * j + sl;
++            if ((x >> bit) & 1u) {
++                const int pos = o + (int) popcount(x & ((1u << bit) - 1u));
++                if (pos < n_kv_max) {
++                    const int cell = w * 32 + bit;
++                    out[1 + pos] = cell;
++                    vals[pos]    = mask_row[cell];
++                }
++            }
++        }
++        o += (int) popcount(x);
++    }
++}
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 05fc9ad..d919fd7 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -15956,6 +15956,108 @@ struct test_top_k_mask : public test_case {
+     }
+ };
+ 
++// xe-gap round 5, lane A: the selection of a QSA decode step as the graph builds it, TOP_K_MASK -> RESHAPE ->
++// FLASH_ATTN_EXT with the sparse hint (16 query heads on 2 KV heads, head size 256, q8_0 cache views), `sites`
++// times in one graph: GGML_OPENCL_FA_LIST leaves a mask row to its attention only for a shape that took the list
++// walk before, so the first site runs as today and the later ones on the list. Pools of 4 cells in a scrambled
++// order, 3 extra cells (one of them also in a pool); `masked`: the source mask hides some cells and carries values.
++struct test_r5a_fa_list : public test_case {
++    const int64_t n_kv;
++    const int64_t n_top;
++    const int     sites;
++    const bool    masked;
++
++    std::string vars() override {
++        return VARS_TO_STR4(n_kv, n_top, sites, masked);
++    }
++
++    test_r5a_fa_list(int64_t n_kv = 4096, int64_t n_top = 512, int sites = 2, bool masked = true)
++        : n_kv(n_kv), n_top(n_top), sites(sites), masked(masked) {}
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "R5A_FA_LIST";
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    double max_nmse_err() override {
++        return 5e-4;
++    }
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        const int64_t n_pick = n_kv / 4;
++        ggml_tensor * out = nullptr;
++        for (int s = 0; s < sites; ++s) {
++            auto named = [&](ggml_tensor * t, const char * base) {
++                ggml_set_name(t, (std::string(base) + std::to_string(s)).c_str());
++                return t;
++            };
++            ggml_tensor * m      = named(ggml_new_tensor_1d(ctx, GGML_TYPE_F16, n_kv), "lm");
++            ggml_tensor * top_k  = named(ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_top), "ltop");
++            ggml_tensor * score  = named(ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_pick), "lscore");
++            ggml_tensor * blocks = named(ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, n_pick), "lblocks");
++            ggml_tensor * extra  = named(ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 3), "lextra");
++            ggml_tensor * sel    = ggml_reshape_2d(ctx, ggml_top_k_mask(ctx, m, top_k, score, blocks, extra), n_kv, 1);
++
++            ggml_tensor * q  = named(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 256, 1, 16), "lq");
++            ggml_tensor * k0 = named(ggml_new_tensor_3d(ctx, GGML_TYPE_Q8_0, 256, 2*n_kv, 2), "lk");
++            ggml_tensor * v0 = named(ggml_new_tensor_3d(ctx, GGML_TYPE_Q8_0, 256, 2*n_kv, 2), "lv");
++            ggml_tensor * k  = ggml_view_3d(ctx, k0, 256, n_kv, 2, k0->nb[1], k0->nb[2], 0);
++            ggml_tensor * v  = ggml_view_3d(ctx, v0, 256, n_kv, 2, v0->nb[1], v0->nb[2], 0);
++            ggml_tensor * fa = ggml_flash_attn_ext(ctx, q, k, v, sel, 1.0f/16.0f, 0.0f, 0.0f);
++            ggml_flash_attn_ext_set_n_kv_max(fa, 4*n_top + 3);
++            out = out ? ggml_add(ctx, out, fa) : fa;
++        }
++        ggml_set_name(out, "out");
++        return out;
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        std::mt19937 gen(0x5AF3);
++        const int64_t n_pick = n_kv / 4;
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
++            if (strncmp(t->name, "lm", 2) == 0) {
++                std::vector<float> f(n_kv, 0.0f);
++                if (masked) {
++                    for (int64_t i = 0; i < n_kv; ++i) {
++                        f[i] = gen() % 13 == 0 ? -INFINITY : -0.03125f * (float) (gen() % 5);
++                    }
++                }
++                std::vector<ggml_fp16_t> h(n_kv);
++                ggml_fp32_to_fp16_row(f.data(), h.data(), n_kv);
++                ggml_backend_tensor_set(t, h.data(), 0, h.size()*sizeof(ggml_fp16_t));
++            } else if (strncmp(t->name, "ltop", 4) == 0) {
++                std::vector<int32_t> order(n_pick);
++                for (int64_t i = 0; i < n_pick; ++i) {
++                    order[i] = (int32_t) i;
++                }
++                std::shuffle(order.begin(), order.end(), gen);
++                ggml_backend_tensor_set(t, order.data(), 0, n_top*sizeof(int32_t));
++            } else if (strncmp(t->name, "lscore", 6) == 0) {
++                std::vector<float> f(n_pick);
++                std::uniform_real_distribution<float> dis(-1.0f, 1.0f);
++                for (auto & x : f) {
++                    x = masked && gen() % 11 == 0 ? -INFINITY : dis(gen);
++                }
++                ggml_backend_tensor_set(t, f.data(), 0, f.size()*sizeof(float));
++            } else if (strncmp(t->name, "lblocks", 7) == 0) {
++                std::vector<int32_t> cells(4*n_pick);
++                for (int64_t i = 0; i < 4*n_pick; ++i) {
++                    cells[i] = (int32_t) i;
++                }
++                std::shuffle(cells.begin(), cells.end(), gen);
++                ggml_backend_tensor_set(t, cells.data(), 0, cells.size()*sizeof(int32_t));
++            } else if (strncmp(t->name, "lextra", 6) == 0) {
++                const int32_t e[3] = { (int32_t) (n_kv - 1), (int32_t) (n_kv - 2), 5 };
++                ggml_backend_tensor_set(t, e, 0, sizeof(e));
++            } else {
++                init_tensor_uniform(t);
++            }
++        }
++    }
++};
++
+ // Deserializable generic test case
+ struct input_tensor {
+     ggml_type type;
+@@ -17976,6 +18078,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F32, 64, 8, 64));
+     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F32, 64, 64, 64));
+     test_cases.emplace_back(new test_r5a_attn_glue(5, 128, 1));
++    test_cases.emplace_back(new test_r5a_fa_list(4096, 512, 2, false));
++    test_cases.emplace_back(new test_r5a_fa_list(4096, 512, 2, true));
++    test_cases.emplace_back(new test_r5a_fa_list(4352, 512, 3, true));
++    test_cases.emplace_back(new test_r5a_fa_list(16640, 512, 2, true));
++    test_cases.emplace_back(new test_r5a_fa_list(1024, 64, 2, true));
+     test_cases.emplace_back(new test_r5a_attn_glue(0, 256, 2));
+     test_cases.emplace_back(new test_r5a_attn_glue(0, 64, 8));
+     test_cases.emplace_back(new test_r5a_attn_glue(1, 64, 64));
+-- 
+2.39.5
+

@@ -1,0 +1,168 @@
+From cc1d8b4ec6b3078ac11533252806b4bea5a4f55b Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sun, 13 Dec 2026 23:31:33 +0100
+Subject: [PATCH 25] opencl: the shared expert gate dot behind two barriers (GGML_OPENCL_SHEXP_GATE_RED1, opt-in)
+
+kernel_shexp_gate_add reduced each 64-element slice of the gate dot by a tree in local memory, a
+barrier a level. kernel_shexp_gate_add_r1 runs at 16 lanes a sub-group, where a slice is a sub-group
+and the sub-group reduction is that tree; lane 0 adds the slice sums in order as before. Two barriers
+a launch instead of six. GGML_OPENCL_SHEXP_GATE_RED1_CHECK=1 runs it into a scratch buffer in front
+of the kernel of today and compares the two outputs, one LAMD-CHECK line a site.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp               | 50 ++++++++++++++++++++
+ .../ggml-opencl/kernels/mul_mm_f32_f32_l4_lm.cl    | 54 ++++++++++++++++++++++
+ 2 files changed, 104 insertions(+)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 9ecec7f..63a0ade 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -2152,6 +2152,7 @@ struct ggml_backend_opencl_context {
+     cl_kernel kernel_mul_mv_q8_0_f32_rowsplit2 = nullptr; // two such products of one column in one launch (mv_pair)
+     cl_kernel kernel_mul_mv_q8_0_f32_rowsplit_glu = nullptr; // the two products and their SwiGLU in one launch (mv_pair_glu)
+     cl_kernel kernel_shexp_gate_add = nullptr;           // the shared expert's gate, product and add as one launch
++    cl_kernel kernel_shexp_gate_add_r1 = nullptr;        // the same with the slice sums by sub-group reduction (GGML_OPENCL_SHEXP_GATE_RED1=1)
+     cl_kernel kernel_hc_post_rms_norm_mul_1wg = nullptr; // the same as one work-group (the normed streams over the inputs)
+     cl_kernel kernel_hc_post_rms_norm_mul = nullptr;     // the hc combine with the grouped RMS norm and its weight
+     cl_kernel kernel_mul_mv_q8_0_f32_hcpre = nullptr;    // the hc up projection with the gated pre-mix in the launch
+@@ -7249,6 +7250,15 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+             if (err != CL_SUCCESS) {
+                 backend_ctx->kernel_shexp_gate_add = nullptr;
+             }
++            if (const char * e = getenv("GGML_OPENCL_SHEXP_GATE_RED1")) {
++                if (atoi(e) != 0) {
++                    backend_ctx->kernel_shexp_gate_add_r1 = clCreateKernel(backend_ctx->program_mul_mm_f32_f32_l4_lm, "kernel_shexp_gate_add_r1", &err);
++                    if (err != CL_SUCCESS) {
++                        backend_ctx->kernel_shexp_gate_add_r1 = nullptr;
++                    }
++                    GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT path=shexp_gate_red1 built=%d\n", backend_ctx->kernel_shexp_gate_add_r1 != nullptr ? 1 : 0);
++                }
++            }
+         }
+         CL_CHECK((backend_ctx->kernel_sum_slices_f32 = clCreateKernel(backend_ctx->program_mul_mm_f32_f32_l4_lm, "kernel_sum_slices_f32", &err), err));
+         cl_kernel mcr = clCreateKernel(backend_ctx->program_mul_mm_f32_f32_l4_lm, "kernel_gemv_f32_f32_mcr", &err);
+@@ -18940,6 +18950,37 @@ static void ggml_cl_shexp_gate_add_fused(ggml_backend_t backend, ggml_cgraph * c
+     const cl_ulong ow = off(w), ox = off(x), oa = off(a), ob = off(b), od = off(d);
+     const int K = (int) w->ne[0], n = (int) ggml_nelements(d);
+     cl_kernel k = backend_ctx->kernel_shexp_gate_add;
++    // GGML_OPENCL_SHEXP_GATE_RED1=1: the two-barrier kernel, where a slice of 64 is a sub-group of 16 lanes (K a
++    // multiple of 64, at most 64 slices). GGML_OPENCL_SHEXP_GATE_RED1_CHECK=1: it runs first into a scratch buffer,
++    // today's kernel then writes the output, both are read back and compared; one LAMD-CHECK line a site.
++    const bool r1_fits = backend_ctx->kernel_shexp_gate_add_r1 != nullptr && K % 64 == 0 && K / 64 <= 64 && K / 4 <= 1024;
++    static const bool r1_chk = [] { const char * e = getenv("GGML_OPENCL_SHEXP_GATE_RED1_CHECK"); return e != nullptr && atoi(e) != 0; }();
++    cl_mem r1_scratch = nullptr;
++    if (r1_fits && r1_chk) {
++        cl_int e1 = CL_SUCCESS;
++        r1_scratch = clCreateBuffer(backend_ctx->context, CL_MEM_READ_WRITE, (size_t) n * sizeof(float), NULL, &e1);
++        if (e1 != CL_SUCCESS) { r1_scratch = nullptr; }
++        if (r1_scratch != nullptr) {
++            cl_kernel k1 = backend_ctx->kernel_shexp_gate_add_r1;
++            const cl_ulong zero = 0;
++            int a1 = 0;
++            CL_CHECK(clSetKernelArg(k1, a1++, sizeof(cl_mem),   &bw));
++            CL_CHECK(clSetKernelArg(k1, a1++, sizeof(cl_ulong), &ow));
++            CL_CHECK(clSetKernelArg(k1, a1++, sizeof(cl_mem),   &bx));
++            CL_CHECK(clSetKernelArg(k1, a1++, sizeof(cl_ulong), &ox));
++            CL_CHECK(clSetKernelArg(k1, a1++, sizeof(cl_mem),   &ba));
++            CL_CHECK(clSetKernelArg(k1, a1++, sizeof(cl_ulong), &oa));
++            CL_CHECK(clSetKernelArg(k1, a1++, sizeof(cl_mem),   &bb));
++            CL_CHECK(clSetKernelArg(k1, a1++, sizeof(cl_ulong), &ob));
++            CL_CHECK(clSetKernelArg(k1, a1++, sizeof(cl_mem),   &r1_scratch));
++            CL_CHECK(clSetKernelArg(k1, a1++, sizeof(cl_ulong), &zero));
++            CL_CHECK(clSetKernelArg(k1, a1++, sizeof(int),      &n));
++            size_t g1[1] = { (size_t) K / 4 }, l1[1] = { (size_t) K / 4 };
++            CL_CHECK(clEnqueueNDRangeKernel(backend_ctx->queue, k1, 1, NULL, g1, l1, 0, NULL, NULL));
++        }
++    } else if (r1_fits) {
++        k = backend_ctx->kernel_shexp_gate_add_r1;
++    }
+     int arg = 0;
+     CL_CHECK(clSetKernelArg(k, arg++, sizeof(cl_mem),   &bw));
+     CL_CHECK(clSetKernelArg(k, arg++, sizeof(cl_ulong), &ow));
+@@ -18954,6 +18995,15 @@ static void ggml_cl_shexp_gate_add_fused(ggml_backend_t backend, ggml_cgraph * c
+     CL_CHECK(clSetKernelArg(k, arg++, sizeof(int),      &n));
+     size_t gws[1] = { (size_t) K / 4 }, lws[1] = { (size_t) K / 4 };
+     backend_ctx->enqueue_ndrange_kernel(k, 1, gws, lws, (ggml_tensor *) d);
++    if (r1_scratch != nullptr) {
++        std::vector<float> va((size_t) n), vb((size_t) n);
++        CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, bd, CL_TRUE, od, (size_t) n * sizeof(float), va.data(), 0, NULL, NULL));
++        CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, r1_scratch, CL_TRUE, 0, (size_t) n * sizeof(float), vb.data(), 0, NULL, NULL));
++        size_t bad = 0;
++        for (int j = 0; j < n; ++j) { bad += memcmp(&va[(size_t) j], &vb[(size_t) j], sizeof(float)) != 0; }
++        GGML_LOG_WARN("LAMD-CHECK lever=shexp_gate_red1 node=%d floats=%d differing=%zu %s\n", i + 3, n, bad, bad == 0 ? "GREEN" : "RED");
++        clReleaseMemObject(r1_scratch);
++    }
+ }
+ 
+ // patch 0051: the gated delta net's gating folded into its kernel, as
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_l4_lm.cl b/ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_l4_lm.cl
+index 77d8b4c..378c81a 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_l4_lm.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_l4_lm.cl
+@@ -377,6 +377,60 @@ kernel void kernel_shexp_gate_add(
+     }
+ }
+ 
++// kernel_shexp_gate_add with the slice sums by the sub-group reduction (GGML_OPENCL_SHEXP_GATE_RED1=1): at 16
++// lanes a sub-group is one 64-element slice and its reduction is the tree above (l + 8, l + 4, then
++// (0 + 2) + (1 + 3)), so the four barriers of the tree go; lane 0 adds the slices in order as before.
++#if defined(cl_intel_required_subgroup_size)
++#ifdef cl_khr_subgroups
++#pragma OPENCL EXTENSION cl_khr_subgroups : enable
++#endif
++__attribute__((intel_reqd_sub_group_size(16)))
++kernel void kernel_shexp_gate_add_r1(
++    global const float * w, ulong offw,
++    global const float * x, ulong offx,
++    global const float * a, ulong offa,
++    global const float * b, ulong offb,
++    global float * dst, ulong offd,
++    int n)
++{
++    w   = (global const float *)((global const char *) w + offw);
++    x   = (global const float *)((global const char *) x + offx);
++    a   = (global const float *)((global const char *) a + offa);
++    b   = (global const float *)((global const char *) b + offb);
++    dst = (global float *)((global char *) dst + offd);
++
++    const uint lane = get_local_id(0);
++    const uint W    = get_local_size(0);
++
++    local float red[64];
++    local float gate[1];
++    float acc = 0.0f;
++    {
++        const float4 wv = vload4(lane, w);
++        const float4 xv = vload4(lane, x);
++        acc += wv.s0*xv.s0 + wv.s1*xv.s1 + wv.s2*xv.s2 + wv.s3*xv.s3;
++    }
++    const float sl = sub_group_reduce_add(acc);
++    if (get_sub_group_local_id() == 0) {
++        red[get_sub_group_id()] = sl;
++    }
++    barrier(CLK_LOCAL_MEM_FENCE);
++    if (lane == 0) {
++        float sum = 0.0f;
++        for (uint k = 0; k < W / 16; ++k) {
++            sum += red[k];
++        }
++        gate[0] = 1.0f / (1.0f + exp(-sum));
++    }
++    barrier(CLK_LOCAL_MEM_FENCE);
++    const float g = gate[0];
++    for (uint i = lane; i < (uint) n; i += W) {
++        volatile float p = a[i] * g;   // as kernel_shexp_gate_add: never contracted into the sum
++        dst[i] = b[i] + p;
++    }
++}
++#endif
++
+ // Reuse each weight row across the narrow batch, with one accumulator per column.
+ kernel void kernel_gemv_f32_f32_mcr(
+     global const float * src0, ulong offset0,
+-- 
+2.39.5
+

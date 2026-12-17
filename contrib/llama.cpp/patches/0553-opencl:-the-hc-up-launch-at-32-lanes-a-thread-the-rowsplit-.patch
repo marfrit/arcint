@@ -1,0 +1,640 @@
+From 4c887349ae9229e0b826b1c30783b0dbc2de0c4a Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Mon, 14 Dec 2026 00:56:22 +0100
+Subject: [PATCH 36] opencl: the hc up launch at 32 lanes a thread, the rowsplit tails a row a lane (both opt-in)
+
+GGML_OPENCL_MV_Q8_FLAT_S32 bit 4: kernel_mul_mv_q8_0_f32_hcpre_s32, the hc up launch with a work-group
+of two outputs as one thread of 32 lanes, by the rule of kernel_mul_mv_q8_0_f32_flat_s32.
+
+GGML_OPENCL_MV_Q8_RS_TAIL1 (1 the rowsplit launch, 2 the pair with its SwiGLU): item 0 of a work-group
+loads the slice sums one after the other and then does the four rows one after the other, at every
+work-group. The _t1 kernels load the slice sums in one round over the lanes of the first sub-group,
+add them in slice order from the registers, and lane r does row r with the statements of the row loop.
+
+With GGML_OPENCL_R5G_CHECK=1 every such launch runs again on the kernel of today and the outputs are
+compared (the q8_hcpre, q8_rowsplit and q8_rowsplit_glu counts).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp               |  72 +++-
+ .../ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl    | 445 +++++++++++++++++++++
+ 2 files changed, 514 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 6928cb0..ac7f1fd 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -2166,6 +2166,11 @@ struct ggml_backend_opencl_context {
+     bool mv_q8_flat_s32 = false;
+     cl_kernel kernel_mul_mv_q8_0_f32_flat2_s32 = nullptr;  // the two-product launch likewise (bit 2 of the switch)
+     bool mv_q8_flat2_s32 = false;
++    // GGML_OPENCL_MV_Q8_RS_TAIL1=<bits>: 1 the rowsplit launch, 2 the pair with its SwiGLU, with the tail a row a lane
++    cl_kernel kernel_mul_mv_q8_0_f32_rowsplit_t1 = nullptr, kernel_mul_mv_q8_0_f32_rowsplit_glu_t1 = nullptr;
++    int mv_q8_rs_tail = 0;
++    cl_kernel kernel_mul_mv_q8_0_f32_hcpre_s32 = nullptr;  // the hc up launch likewise (bit 4 of the switch)
++    bool mv_q8_hcpre_s32 = false;
+     cl_kernel kernel_mul_mv_q8_0_f32_rowsplit_br = nullptr;
+     cl_kernel kernel_mul_mv_q8_0_f32_hcpre_br = nullptr;
+     int mv_q8_br = 0;
+@@ -6849,6 +6854,25 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+         CL_CHECK((backend_ctx->kernel_mul_mv_q8_0_f32_flat = clCreateKernel(backend_ctx->program_mul_mv_q8_0_f32_flat, "kernel_mul_mv_q8_0_f32_flat", &err), err));
+         // GGML_OPENCL_MV_Q8_FLAT_S32=1 (opt-in): the same product and launch with sub-groups of 32 lanes. With
+         // GGML_OPENCL_R5G_CHECK=1 every such product runs again on today's kernel and the outputs are compared.
++        if (backend_ctx->gpu_family == INTEL) {
++            if (const char * e = getenv("GGML_OPENCL_MV_Q8_RS_TAIL1")) {
++                const int tb = atoi(e);
++                cl_int e1 = CL_SUCCESS, e2 = CL_SUCCESS;
++                if ((tb & 1) != 0) {
++                    backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_t1 = clCreateKernel(backend_ctx->program_mul_mv_q8_0_f32_flat, "kernel_mul_mv_q8_0_f32_rowsplit_t1", &e1);
++                    if (e1 != CL_SUCCESS) backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_t1 = nullptr;
++                }
++                if ((tb & 2) != 0) {
++                    backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_glu_t1 = clCreateKernel(backend_ctx->program_mul_mv_q8_0_f32_flat, "kernel_mul_mv_q8_0_f32_rowsplit_glu_t1", &e2);
++                    if (e2 != CL_SUCCESS) backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_glu_t1 = nullptr;
++                }
++                backend_ctx->mv_q8_rs_tail = (backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_t1 != nullptr ? 1 : 0) |
++                                             (backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_glu_t1 != nullptr ? 2 : 0);
++                if ((tb & 3) != 0) {
++                    GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT path=q8_rs_tail1 built=%d\n", backend_ctx->mv_q8_rs_tail);
++                }
++            }
++        }
+         if (backend_ctx->gpu_family == INTEL && backend_ctx->mv_q8_flat_nsg == 2) {
+             if (const char * e = getenv("GGML_OPENCL_MV_Q8_FLAT_S32")) {
+                 // bit 1: the flat product, bit 2: the two-product launch (mv_flat2)
+@@ -6865,8 +6889,15 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                     if (es != CL_SUCCESS) backend_ctx->kernel_mul_mv_q8_0_f32_flat2_s32 = nullptr;
+                     backend_ctx->mv_q8_flat2_s32 = backend_ctx->kernel_mul_mv_q8_0_f32_flat2_s32 != nullptr;
+                 }
+-                if ((s32_bits & 3) != 0) {
+-                    GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT path=q8_flat_s32 flat=%d flat2=%d\n", backend_ctx->mv_q8_flat_s32 ? 1 : 0, backend_ctx->mv_q8_flat2_s32 ? 1 : 0);
++                if ((s32_bits & 4) != 0) {
++                    cl_int es = CL_SUCCESS;
++                    backend_ctx->kernel_mul_mv_q8_0_f32_hcpre_s32 = clCreateKernel(backend_ctx->program_mul_mv_q8_0_f32_flat, "kernel_mul_mv_q8_0_f32_hcpre_s32", &es);
++                    if (es != CL_SUCCESS) backend_ctx->kernel_mul_mv_q8_0_f32_hcpre_s32 = nullptr;
++                    backend_ctx->mv_q8_hcpre_s32 = backend_ctx->kernel_mul_mv_q8_0_f32_hcpre_s32 != nullptr;
++                }
++                if ((s32_bits & 7) != 0) {
++                    GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT path=q8_flat_s32 flat=%d flat2=%d hcpre=%d\n", backend_ctx->mv_q8_flat_s32 ? 1 : 0, backend_ctx->mv_q8_flat2_s32 ? 1 : 0,
++                                  backend_ctx->mv_q8_hcpre_s32 ? 1 : 0);
+                 }
+             }
+         }
+@@ -53464,7 +53495,7 @@ static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * sr
+ // (an output may lie over an input: the hc mix over its streams).
+ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+     ggml_backend_opencl_context * ctx = (ggml_backend_opencl_context *) backend->context;
+-    if (!ctx->r5g_verify || (ctx->mv_q8_r5g == 0 && !ctx->mv_q8_flat_s32 && !ctx->mv_q8_flat2_s32) || ctx->r5g_q8_depth != 0 || src0 == nullptr || src0->type != GGML_TYPE_Q8_0) {
++    if (!ctx->r5g_verify || (ctx->mv_q8_r5g == 0 && !ctx->mv_q8_flat_s32 && !ctx->mv_q8_flat2_s32 && !ctx->mv_q8_hcpre_s32 && ctx->mv_q8_rs_tail == 0) || ctx->r5g_q8_depth != 0 || src0 == nullptr || src0->type != GGML_TYPE_Q8_0) {
+         ggml_cl_mul_mat_inner(backend, src0, src1, dst);
+         return;
+     }
+@@ -56368,6 +56399,12 @@ static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * sr
+                         if (r5g_rs) {
+                             kw = backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_r5g;
+                         }
++                        // the same launch with the tail a row a lane
++                        const bool t1_rs = !r5g_rs && (backend_ctx->mv_q8_rs_tail & 1) != 0 && !backend_ctx->r5g_q8_today &&
++                                           kw == backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit;
++                        if (t1_rs) {
++                            kw = backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_t1;
++                        }
+                         cl_mem bias_b = extrad->data_device; cl_ulong bias_o = offsetd; int bias_h = 0;
+                         if (backend_ctx->mm_bias_on && ne01 == backend_ctx->mm_bias_n) {
+                             bias_b = backend_ctx->mm_bias_buf; bias_o = backend_ctx->mm_bias_off; bias_h = 1;
+@@ -56384,6 +56421,11 @@ static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * sr
+                                 ggml_tensor_extra_cl * edg = (ggml_tensor_extra_cl *) pg->extra;
+                                 const cl_ulong offsetd_g = edg->offset + pg->view_offs;
+                                 cl_kernel k3 = r5g_gl ? backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_glu_r5g : backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_glu;
++                                // the same launch with the tail a row a lane
++                                const bool t1_gl = !r5g_gl && (backend_ctx->mv_q8_rs_tail & 2) != 0 && !backend_ctx->r5g_q8_today;
++                                if (t1_gl) {
++                                    k3 = backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_glu_t1;
++                                }
+                                 CL_CHECK(clSetKernelArg(k3,  0, sizeof(cl_mem),   &extra0_q8_0->q));
+                                 CL_CHECK(clSetKernelArg(k3,  1, sizeof(cl_mem),   &extra0_q8_0->d));
+                                 CL_CHECK(clSetKernelArg(k3,  2, sizeof(cl_mem),   &eb->q));
+@@ -56426,6 +56468,11 @@ static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * sr
+                                         backend_ctx->r5g_q8_outs = { dst, pb, pg };
+                                     }
+                                 }
++                                if (t1_gl) {
++                                    backend_ctx->r5g_sites[8]++;
++                                    backend_ctx->r5g_q8_site = 8;
++                                    backend_ctx->r5g_q8_outs = { dst, pb, pg };
++                                }
+                                 backend_ctx->enqueue_ndrange_kernel(k3, 2, ggws, glws, dst);
+                                 backend_ctx->mv_pair_used = true;
+                                 backend_ctx->mv_pair_glu_used = true;
+@@ -56518,6 +56565,15 @@ static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * sr
+                                 backend_ctx->r5g_q8_outs = { dst };
+                             }
+                         }
++                        if (t1_rs) {
++                            backend_ctx->r5g_sites[7]++;
++                            backend_ctx->r5g_q8_site = 7;
++                            if (epi != 0) {
++                                backend_ctx->r5g_q8_outs = { backend_ctx->mv_epi_scaled, backend_ctx->mv_epi_act };
++                            } else {
++                                backend_ctx->r5g_q8_outs = { dst };
++                            }
++                        }
+                         backend_ctx->enqueue_ndrange_kernel(kw, 2, wgws, wlws, dst);
+                         return;
+                     }
+@@ -56541,6 +56597,11 @@ static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * sr
+                     cl_kernel kp = r5g_pre ? backend_ctx->kernel_mul_mv_q8_0_f32_hcpre_r5g :
+                                    ((backend_ctx->mv_q8_br & 4) != 0 && backend_ctx->kernel_mul_mv_q8_0_f32_hcpre_br != nullptr && ne00 % 128 == 0)
+                                  ? backend_ctx->kernel_mul_mv_q8_0_f32_hcpre_br : backend_ctx->kernel_mul_mv_q8_0_f32_hcpre;
++                    // the same launch with a work-group as one thread of 32 lanes
++                    const bool s32_pre = !r5g_pre && backend_ctx->mv_q8_hcpre_s32 && !backend_ctx->r5g_q8_today && kp == backend_ctx->kernel_mul_mv_q8_0_f32_hcpre;
++                    if (s32_pre) {
++                        kp = backend_ctx->kernel_mul_mv_q8_0_f32_hcpre_s32;
++                    }
+                     const int   nb_row = (int) (nb01 / ggml_type_size(GGML_TYPE_Q8_0));
+                     const float pscale = ggml_get_op_params_f32(pre, 0);
+                     ggml_tensor_extra_cl * ex = (ggml_tensor_extra_cl *) xs->extra;
+@@ -56575,6 +56636,11 @@ static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * sr
+                         backend_ctx->r5g_q8_site = 5;
+                         backend_ctx->r5g_q8_outs = { pre };
+                     }
++                    if (s32_pre) {
++                        backend_ctx->r5g_sites[5]++;
++                        backend_ctx->r5g_q8_site = 5;
++                        backend_ctx->r5g_q8_outs = { pre };
++                    }
+                     backend_ctx->enqueue_ndrange_kernel(kp, 1, pgws, plws, dst);
+                     backend_ctx->mv_pre_used = true;
+                     return;
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl b/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl
+index 51c1c11..38a7b2e 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl
+@@ -912,6 +912,162 @@ kernel void kernel_mul_mv_q8_0_f32_rowsplit(
+         }
+     }
+ }
++
++// kernel_mul_mv_q8_0_f32_rowsplit with its tail spread over the lanes of the first sub-group
++// (GGML_OPENCL_MV_Q8_RS_TAIL1 bit 1). Today item 0 loads the slice sums one after the other, then does the four
++// rows one after the other (bias, scale, SiLU, the stores): a chain of loads in one thread, at every work-group.
++// Here lane l loads the slices l, l + 16, l + 32, l + 48 in one round; the sums are added in slice order from the
++// lanes' registers, and lane r does row r with the statements of today's row loop.
++REQD_SUBGROUP_SIZE_16
++kernel void kernel_mul_mv_q8_0_f32_rowsplit_t1(
++    global char * src0_q,
++    global half * src0_d,
++    global char * src1,
++    ulong         offset1,
++    global const float * bias,
++    ulong         offsetb,
++    int           has_bias,
++    global char * dst,
++    ulong         offsetd,
++    int           ne01,
++    int           nb_row,     // q8_0 blocks a weight row
++    int           nblocks,    // blocks a slice
++    float         epi_scale,  // epi: the row times this ...
++    global char * dst_act,    // ... and the SiLU of its first n_act elements here
++    ulong         offset_act,
++    int           n_act,
++    int           epi,        // 2: the SiLU values go to dst_mir as well
++    global char * dst_mir,
++    ulong         offset_mir)
++{
++    src1 = (global char*)((global char*)src1 + offset1);
++    dst  = (global char*)((global char*)dst  + offsetd);
++    global const float * bias_f32 = (global const float*)((global char*)bias + offsetb);
++
++    const int sg  = get_sub_group_id();
++    const int nsg = get_num_sub_groups();
++    const int first_row = get_group_id(1) * N_R0_Q8_0;
++
++    // a row past the end is read as the last row and not written
++    const ulong r0 = (ulong) min(first_row + 0, ne01 - 1) * (ulong) nb_row;
++    const ulong r1 = (ulong) min(first_row + 1, ne01 - 1) * (ulong) nb_row;
++    const ulong r2 = (ulong) min(first_row + 2, ne01 - 1) * (ulong) nb_row;
++    const ulong r3 = (ulong) min(first_row + 3, ne01 - 1) * (ulong) nb_row;
++
++    const int b0 = sg * nblocks;
++    const int b1 = b0 + nblocks;
++
++    global float * y = (global float *) src1;   // one activation column
++
++    const short ix = get_sub_group_local_id()/4;
++    const short il = get_sub_group_local_id()%4;
++
++    float4 sumf = 0.f;
++    float8 yl;
++    float8 qv;
++    float  sumq;
++
++    Q8_STEPS(b0, b1) {
++        yl = vload8(0, y + (ulong) ib * QK8_0 + il * NB_Q8_0);
++
++        qv = Q8_QV(src0_q + r0 * QK8_0);
++        sumq = 0;
++        sumq += qv.s0*yl.s0;
++        sumq += qv.s1*yl.s1;
++        sumq += qv.s2*yl.s2;
++        sumq += qv.s3*yl.s3;
++        sumq += qv.s4*yl.s4;
++        sumq += qv.s5*yl.s5;
++        sumq += qv.s6*yl.s6;
++        sumq += qv.s7*yl.s7;
++        sumf.s0 += sumq*src0_d[r0 + ib];
++
++        qv = Q8_QV(src0_q + r1 * QK8_0);
++        sumq = 0;
++        sumq += qv.s0*yl.s0;
++        sumq += qv.s1*yl.s1;
++        sumq += qv.s2*yl.s2;
++        sumq += qv.s3*yl.s3;
++        sumq += qv.s4*yl.s4;
++        sumq += qv.s5*yl.s5;
++        sumq += qv.s6*yl.s6;
++        sumq += qv.s7*yl.s7;
++        sumf.s1 += sumq*src0_d[r1 + ib];
++
++        qv = Q8_QV(src0_q + r2 * QK8_0);
++        sumq = 0;
++        sumq += qv.s0*yl.s0;
++        sumq += qv.s1*yl.s1;
++        sumq += qv.s2*yl.s2;
++        sumq += qv.s3*yl.s3;
++        sumq += qv.s4*yl.s4;
++        sumq += qv.s5*yl.s5;
++        sumq += qv.s6*yl.s6;
++        sumq += qv.s7*yl.s7;
++        sumf.s2 += sumq*src0_d[r2 + ib];
++
++        qv = Q8_QV(src0_q + r3 * QK8_0);
++        sumq = 0;
++        sumq += qv.s0*yl.s0;
++        sumq += qv.s1*yl.s1;
++        sumq += qv.s2*yl.s2;
++        sumq += qv.s3*yl.s3;
++        sumq += qv.s4*yl.s4;
++        sumq += qv.s5*yl.s5;
++        sumq += qv.s6*yl.s6;
++        sumq += qv.s7*yl.s7;
++        sumf.s3 += sumq*src0_d[r3 + ib];
++    }
++
++    const float4 tot = (float4)(
++        sub_group_reduce_add(sumf.s0),
++        sub_group_reduce_add(sumf.s1),
++        sub_group_reduce_add(sumf.s2),
++        sub_group_reduce_add(sumf.s3)
++    );
++
++    local float4 part[RS_MAX_SG];
++    if (get_sub_group_local_id() == 0) {
++        part[sg] = tot;
++    }
++    barrier(CLK_LOCAL_MEM_FENCE);
++
++    if (get_sub_group_id() == 0) {
++        const int sl = get_sub_group_local_id();
++        const float4 z4 = 0.f;
++        const float4 p0 = sl      < nsg ? part[sl]      : z4;
++        const float4 p1 = sl + 16 < nsg ? part[sl + 16] : z4;
++        const float4 p2 = sl + 32 < nsg ? part[sl + 32] : z4;
++        const float4 p3 = sl + 48 < nsg ? part[sl + 48] : z4;
++        float4 acc = 0.f;
++        for (int k = 0; k < nsg; ++k) {
++            const float4 pk = k < 16 ? p0 : (k < 32 ? p1 : (k < 48 ? p2 : p3));
++            acc.s0 += sub_group_broadcast(pk.s0, (uint) (k & 15));
++            acc.s1 += sub_group_broadcast(pk.s1, (uint) (k & 15));
++            acc.s2 += sub_group_broadcast(pk.s2, (uint) (k & 15));
++            acc.s3 += sub_group_broadcast(pk.s3, (uint) (k & 15));
++        }
++        global float * dst_f32 = (global float *) dst;
++        global float * act_f32 = (global float *) ((global char *) dst_act + offset_act);
++        global float * mir_f32 = (global float *) ((global char *) dst_mir + offset_mir);
++        const int   row = first_row + sl;
++        const float o   = sl == 0 ? acc.s0 : (sl == 1 ? acc.s1 : (sl == 2 ? acc.s2 : acc.s3));
++        if (sl < 4 && row < ne01) {
++            float v = has_bias ? o + bias_f32[row] : o;
++            if (epi) {
++                v = v * epi_scale;
++                if (row < n_act) {
++                    const float a = v / (1.0f + exp(-v));
++                    act_f32[row] = a;
++                    if (epi == 2) {
++                        mir_f32[row] = a;
++                    }
++                }
++            }
++            dst_f32[row] = v;
++        }
++    }
++}
+ // The pair below with its SwiGLU: a work-group owns the 4 rows of both products (the first half of its
+ // sub-groups a's K slices, the second half b's), adds each product's slices in slice order as the rowsplit
+ // kernel does, and writes a, b and silu(a) * b.
+@@ -1055,6 +1211,161 @@ kernel void kernel_mul_mv_q8_0_f32_rowsplit_glu(
+         }
+     }
+ }
++
++// kernel_mul_mv_q8_0_f32_rowsplit_glu with its tail spread over the lanes of the first sub-group
++// (GGML_OPENCL_MV_Q8_RS_TAIL1 bit 2), as kernel_mul_mv_q8_0_f32_rowsplit_t1: the slice sums of both products in
++// one round of loads, added in slice order, and lane r does row r.
++REQD_SUBGROUP_SIZE_16
++kernel void kernel_mul_mv_q8_0_f32_rowsplit_glu_t1(
++    global char * src0_q_a,
++    global half * src0_d_a,
++    global char * src0_q_b,
++    global half * src0_d_b,
++    global char * src1,
++    ulong         offset1,
++    global char * dst_a,
++    ulong         offsetd_a,
++    global char * dst_b,
++    ulong         offsetd_b,
++    global char * dst_g,      // silu(a) * b
++    ulong         offsetd_g,
++    int           ne01,
++    int           nb_row,     // q8_0 blocks a weight row
++    int           nblocks)    // blocks a slice
++{
++    src1 = (global char*)((global char*)src1 + offset1);
++
++    // the first half of the work-group's sub-groups walks a, the second half b: a slice each
++    const int sg_all = get_sub_group_id();
++    const int nsg    = get_num_sub_groups() / 2;
++    const int second = sg_all >= nsg;
++    const int sg     = second ? sg_all - nsg : sg_all;
++    global char * src0_q = second ? src0_q_b : src0_q_a;
++    global half * src0_d = second ? src0_d_b : src0_d_a;
++    const int first_row = get_group_id(1) * N_R0_Q8_0;
++
++    // a row past the end is read as the last row and not written
++    const ulong r0 = (ulong) min(first_row + 0, ne01 - 1) * (ulong) nb_row;
++    const ulong r1 = (ulong) min(first_row + 1, ne01 - 1) * (ulong) nb_row;
++    const ulong r2 = (ulong) min(first_row + 2, ne01 - 1) * (ulong) nb_row;
++    const ulong r3 = (ulong) min(first_row + 3, ne01 - 1) * (ulong) nb_row;
++
++    const int b0 = sg * nblocks;
++    const int b1 = b0 + nblocks;
++
++    global float * y = (global float *) src1;   // one activation column
++
++    const short ix = get_sub_group_local_id()/4;
++    const short il = get_sub_group_local_id()%4;
++
++    float4 sumf = 0.f;
++    float8 yl;
++    float8 qv;
++    float  sumq;
++
++    for (int ib = b0 + ix; ib < b1; ib += N_SIMDWIDTH/4) {
++        yl = vload8(0, y + (ulong) ib * QK8_0 + il * NB_Q8_0);
++
++        qv = convert_float8(vload8(0, src0_q + (r0 + ib) * QK8_0 + il * NB_Q8_0));
++        sumq = 0;
++        sumq += qv.s0*yl.s0;
++        sumq += qv.s1*yl.s1;
++        sumq += qv.s2*yl.s2;
++        sumq += qv.s3*yl.s3;
++        sumq += qv.s4*yl.s4;
++        sumq += qv.s5*yl.s5;
++        sumq += qv.s6*yl.s6;
++        sumq += qv.s7*yl.s7;
++        sumf.s0 += sumq*src0_d[r0 + ib];
++
++        qv = convert_float8(vload8(0, src0_q + (r1 + ib) * QK8_0 + il * NB_Q8_0));
++        sumq = 0;
++        sumq += qv.s0*yl.s0;
++        sumq += qv.s1*yl.s1;
++        sumq += qv.s2*yl.s2;
++        sumq += qv.s3*yl.s3;
++        sumq += qv.s4*yl.s4;
++        sumq += qv.s5*yl.s5;
++        sumq += qv.s6*yl.s6;
++        sumq += qv.s7*yl.s7;
++        sumf.s1 += sumq*src0_d[r1 + ib];
++
++        qv = convert_float8(vload8(0, src0_q + (r2 + ib) * QK8_0 + il * NB_Q8_0));
++        sumq = 0;
++        sumq += qv.s0*yl.s0;
++        sumq += qv.s1*yl.s1;
++        sumq += qv.s2*yl.s2;
++        sumq += qv.s3*yl.s3;
++        sumq += qv.s4*yl.s4;
++        sumq += qv.s5*yl.s5;
++        sumq += qv.s6*yl.s6;
++        sumq += qv.s7*yl.s7;
++        sumf.s2 += sumq*src0_d[r2 + ib];
++
++        qv = convert_float8(vload8(0, src0_q + (r3 + ib) * QK8_0 + il * NB_Q8_0));
++        sumq = 0;
++        sumq += qv.s0*yl.s0;
++        sumq += qv.s1*yl.s1;
++        sumq += qv.s2*yl.s2;
++        sumq += qv.s3*yl.s3;
++        sumq += qv.s4*yl.s4;
++        sumq += qv.s5*yl.s5;
++        sumq += qv.s6*yl.s6;
++        sumq += qv.s7*yl.s7;
++        sumf.s3 += sumq*src0_d[r3 + ib];
++    }
++
++    const float4 tot = (float4)(
++        sub_group_reduce_add(sumf.s0),
++        sub_group_reduce_add(sumf.s1),
++        sub_group_reduce_add(sumf.s2),
++        sub_group_reduce_add(sumf.s3)
++    );
++
++    local float4 part[RS_MAX_SG];
++    if (get_sub_group_local_id() == 0) {
++        part[sg_all] = tot;
++    }
++    barrier(CLK_LOCAL_MEM_FENCE);
++
++    if (sg_all == 0) {
++        const int sl = get_sub_group_local_id();
++        const int n2 = 2 * nsg;
++        const float4 z4 = 0.f;
++        const float4 p0 = sl      < n2 ? part[sl]      : z4;
++        const float4 p1 = sl + 16 < n2 ? part[sl + 16] : z4;
++        const float4 p2 = sl + 32 < n2 ? part[sl + 32] : z4;
++        const float4 p3 = sl + 48 < n2 ? part[sl + 48] : z4;
++        float4 acc = 0.f;
++        for (int k = 0; k < nsg; ++k) {
++            const float4 pk = k < 16 ? p0 : (k < 32 ? p1 : (k < 48 ? p2 : p3));
++            acc.s0 += sub_group_broadcast(pk.s0, (uint) (k & 15));
++            acc.s1 += sub_group_broadcast(pk.s1, (uint) (k & 15));
++            acc.s2 += sub_group_broadcast(pk.s2, (uint) (k & 15));
++            acc.s3 += sub_group_broadcast(pk.s3, (uint) (k & 15));
++        }
++        float4 acb = 0.f;
++        for (int k = nsg; k < n2; ++k) {
++            const float4 pk = k < 16 ? p0 : (k < 32 ? p1 : (k < 48 ? p2 : p3));
++            acb.s0 += sub_group_broadcast(pk.s0, (uint) (k & 15));
++            acb.s1 += sub_group_broadcast(pk.s1, (uint) (k & 15));
++            acb.s2 += sub_group_broadcast(pk.s2, (uint) (k & 15));
++            acb.s3 += sub_group_broadcast(pk.s3, (uint) (k & 15));
++        }
++        global float * a_f32 = (global float *) ((global char *) dst_a + offsetd_a);
++        global float * b_f32 = (global float *) ((global char *) dst_b + offsetd_b);
++        global float * g_f32 = (global float *) ((global char *) dst_g + offsetd_g);
++        const int row = first_row + sl;
++        if (sl < 4 && row < ne01) {
++            const float x0 = sl == 0 ? acc.s0 : (sl == 1 ? acc.s1 : (sl == 2 ? acc.s2 : acc.s3));
++            const float x1 = sl == 0 ? acb.s0 : (sl == 1 ? acb.s1 : (sl == 2 ? acb.s2 : acb.s3));
++            a_f32[row] = x0;
++            b_f32[row] = x1;
++            const float silu = x0 / (1.0f + exp(-x0));   // kernel_swiglu's expression
++            g_f32[row] = silu*x1;
++        }
++    }
++}
+ // Two products of the same activation column with two weights of one shape (the shared expert's gate and
+ // up projection): the rowsplit kernel's work-groups for a, then the same for b, in one launch. A work-group
+ // does what it does in kernel_mul_mv_q8_0_f32_rowsplit, so the values are the two launches'.
+@@ -1305,4 +1616,138 @@ kernel void kernel_mul_mv_q8_0_f32_hcpre(
+         ((global float *) (dst + offsetd))[i] = scale * sum;
+     }
+ }
++
++// kernel_mul_mv_q8_0_f32_hcpre with a work-group (32 items, two outputs) as one thread of 32 lanes
++// (GGML_OPENCL_MV_Q8_FLAT_S32 bit 4), by the rule of kernel_mul_mv_q8_0_f32_flat_s32: the second half of the
++// lanes is today's second sub-group on its output's four rows; a row's 16 lane sums are reduced alone.
++REQD_SUBGROUP_SIZE_32
++kernel void kernel_mul_mv_q8_0_f32_hcpre_s32(
++    global char * src0_q,
++    global half * src0_d,
++    global char * src1,
++    ulong         offset1,
++    global char * xs,
++    ulong         offsetx,
++    global char * dst,
++    ulong         offsetd,
++    int           ne00,
++    int           n_embd,
++    int           nb_row,     // q8_0 blocks a weight row
++    float         scale)
++{
++    global float * y = (global float *) (src1 + offset1);
++    global const float * x = (global const float *) (xs + offsetx);
++
++    const int nb = ne00/QK8_0;
++    const int s32_half = (int) (get_local_id(0) >> 4);
++    const int s32_lane = (int) (get_local_id(0) & 15);
++    const int i  = min((int) (get_group_id(0)*N_SG_Q8_0 + s32_half), n_embd - 1);
++
++    const ulong b0 = (ulong) (i + 0*n_embd) * (ulong) nb_row;
++    const ulong b1 = (ulong) (i + 1*n_embd) * (ulong) nb_row;
++    const ulong b2 = (ulong) (i + 2*n_embd) * (ulong) nb_row;
++    const ulong b3 = (ulong) (i + 3*n_embd) * (ulong) nb_row;
++    global char * ax0 = src0_q + b0*QK8_0; global half * ad0 = src0_d + b0;
++    global char * ax1 = src0_q + b1*QK8_0; global half * ad1 = src0_d + b1;
++    global char * ax2 = src0_q + b2*QK8_0; global half * ad2 = src0_d + b2;
++    global char * ax3 = src0_q + b3*QK8_0; global half * ad3 = src0_d + b3;
++
++    const short ix = s32_lane/4;
++    const short il = s32_lane%4;
++
++    global float * yb = y + ix*QK8_0 + il*NB_Q8_0;
++
++    float8 yl;
++    float8 qv;
++    float4 sumf = 0.f;
++    float  sumq = 0.f;
++    global char * qs;
++
++    Q8_STEPS(0, nb) {
++        yl = vload8(0, yb);
++
++        qv = Q8_QV(ax0);
++        sumq = 0;
++        sumq += qv.s0*yl.s0;
++        sumq += qv.s1*yl.s1;
++        sumq += qv.s2*yl.s2;
++        sumq += qv.s3*yl.s3;
++        sumq += qv.s4*yl.s4;
++        sumq += qv.s5*yl.s5;
++        sumq += qv.s6*yl.s6;
++        sumq += qv.s7*yl.s7;
++        sumf.s0 += sumq*ad0[ib];
++
++        qv = Q8_QV(ax1);
++        sumq = 0;
++        sumq += qv.s0*yl.s0;
++        sumq += qv.s1*yl.s1;
++        sumq += qv.s2*yl.s2;
++        sumq += qv.s3*yl.s3;
++        sumq += qv.s4*yl.s4;
++        sumq += qv.s5*yl.s5;
++        sumq += qv.s6*yl.s6;
++        sumq += qv.s7*yl.s7;
++        sumf.s1 += sumq*ad1[ib];
++
++        qv = Q8_QV(ax2);
++        sumq = 0;
++        sumq += qv.s0*yl.s0;
++        sumq += qv.s1*yl.s1;
++        sumq += qv.s2*yl.s2;
++        sumq += qv.s3*yl.s3;
++        sumq += qv.s4*yl.s4;
++        sumq += qv.s5*yl.s5;
++        sumq += qv.s6*yl.s6;
++        sumq += qv.s7*yl.s7;
++        sumf.s2 += sumq*ad2[ib];
++
++        qv = Q8_QV(ax3);
++        sumq = 0;
++        sumq += qv.s0*yl.s0;
++        sumq += qv.s1*yl.s1;
++        sumq += qv.s2*yl.s2;
++        sumq += qv.s3*yl.s3;
++        sumq += qv.s4*yl.s4;
++        sumq += qv.s5*yl.s5;
++        sumq += qv.s6*yl.s6;
++        sumq += qv.s7*yl.s7;
++        sumf.s3 += sumq*ad3[ib];
++
++        yb += N_SIMDWIDTH*NB_Q8_0;
++    }
++
++    const float4 tot_a = (float4)(
++        sub_group_reduce_add(s32_half == 0 ? sumf.s0 : -0.0f),
++        sub_group_reduce_add(s32_half == 0 ? sumf.s1 : -0.0f),
++        sub_group_reduce_add(s32_half == 0 ? sumf.s2 : -0.0f),
++        sub_group_reduce_add(s32_half == 0 ? sumf.s3 : -0.0f)
++    );
++    const float4 tot_b = (float4)(
++        sub_group_reduce_add(s32_half == 1 ? sumf.s0 : -0.0f),
++        sub_group_reduce_add(s32_half == 1 ? sumf.s1 : -0.0f),
++        sub_group_reduce_add(s32_half == 1 ? sumf.s2 : -0.0f),
++        sub_group_reduce_add(s32_half == 1 ? sumf.s3 : -0.0f)
++    );
++    float4 tot;
++    tot.s0 = s32_half == 0 ? tot_a.s0 : tot_b.s0;
++    tot.s1 = s32_half == 0 ? tot_a.s1 : tot_b.s1;
++    tot.s2 = s32_half == 0 ? tot_a.s2 : tot_b.s2;
++    tot.s3 = s32_half == 0 ? tot_a.s3 : tot_b.s3;
++
++    if (s32_lane == 0) {
++        // the stream loop keeps a count the compiler does not know (the kernels are built with relaxed
++        // math: a loop of four known steps is unrolled and its sum regrouped), so the mix is evaluated in
++        // kernel_dsv4_hc_pre's order
++        const long n_hc = 4 * (long) ((nb_row * QK8_0) / ne00);
++        float sum = 0.0f;
++        for (long h = 0; h < n_hc; ++h) {
++            const float xv = x[i + h*n_embd];
++            float wv = h == 0 ? tot.s0 : (h == 1 ? tot.s1 : (h == 2 ? tot.s2 : tot.s3));
++            wv = 1.0f / (1.0f + exp(-wv));
++            sum += xv * wv;
++        }
++        ((global float *) (dst + offsetd))[i] = scale * sum;
++    }
++}
+ #endif
+-- 
+2.39.5
+

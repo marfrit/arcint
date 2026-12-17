@@ -1,0 +1,58 @@
+From 1badbc5d1602f42f363d49f4ee7c241e5bcd4495 Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sun, 13 Dec 2026 21:43:11 +0100
+Subject: [PATCH 21] opencl: a check mode for the q/k norm + rope fusion, and KQ_RL_CHECK on one-token sites
+
+GGML_OPENCL_FUSE_QK_NORM_ROPE_CHECK=1 runs the fused launch first, reads its bytes back, restores
+the place and lets the two launches of today follow; one r5a_check line a site. KQ_RL_CHECK left
+every decode site unchecked because the ids of a decode step are a view of the top-k row with the
+row's stride; with one token the stride is never read, so those sites are checked now, and an
+unchecked site names the condition that held it back.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp | 20 ++++++++++++++++----
+ 1 file changed, 16 insertions(+), 4 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 0d20cf1..38195da 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -21864,7 +21864,17 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+         }
+         // the q/k norm and its interleaved M-RoPE in one kernel (patch 0074),
+         // before the norm+mul pair so the three-node pattern wins over its prefix
+-        if (!backend_ctx->disable_fusion && backend_ctx->fuse_qk_norm_rope &&
++        // GGML_OPENCL_FUSE_QK_NORM_ROPE_CHECK=1 (the switch itself need not be set): the fused launch first, its
++        // bytes read back and the place restored, then today's two launches; one r5a_check line a site
++        {
++            static const bool qknr_chk = ggml_cl_r5a_chk("GGML_OPENCL_FUSE_QK_NORM_ROPE");
++            if (qknr_chk && !backend_ctx->disable_fusion && backend_ctx->kernel_rms_norm_mul_rope_multi != nullptr &&
++                ggml_opencl_can_fuse(backend_ctx, cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE })) {
++                ggml_cl_r5a_check_run(backend_ctx, "FUSE_QK_NORM_ROPE", i, i + 2, cgraph->nodes[i+2], [&] {
++                    ggml_opencl_op_rms_norm_rope_fused(backend, node, cgraph->nodes[i+1], cgraph->nodes[i+2]); });
++            }
++        }
++        if (!backend_ctx->disable_fusion && backend_ctx->fuse_qk_norm_rope && !ggml_cl_r5a_chk("GGML_OPENCL_FUSE_QK_NORM_ROPE") &&
+             ggml_opencl_can_fuse(backend_ctx, cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE })) {
+             ggml_opencl_op_rms_norm_rope_fused(backend, node, cgraph->nodes[i+1], cgraph->nodes[i+2]);
+             ggml_cl_ftrace_fused(backend_ctx, i, i + 2, "rms_norm_mul_rope");
+@@ -58241,9 +58251,11 @@ static void ggml_cl_kq_rl_check(ggml_backend_opencl_context * backend_ctx, const
+     const int ne00 = (int) wg->ne[0], ne01 = (int) wg->ne[1], nb = ne00 / 256;
+     const int n_used = (int) ids->ne[0], n_tok = (int) ids->ne[1], n_pairs = n_used * n_tok;
+     cl_kernel k = gu ? backend_ctx->kernel_mul_mv_id_gu_kq_q8_1[ti] : backend_ctx->kernel_mul_mv_id_kq_q8_1[ti];
+-    if (k == nullptr || n_pairs > 256 || ids->nb[1] != (size_t) n_used * sizeof(cl_int)) {
+-        GGML_LOG_WARN("KQRL-CHECK site=%s type=%s pairs=%d: not checked (no stored-order kernel, or more than 256 pairs)\n",
+-                      gu ? "gate+up" : "id", ggml_type_name(wg->type), n_pairs);
++    // one token: the ids are the first n_used entries of the row and its stride is not read
++    if (k == nullptr || n_pairs > 256 || (n_tok > 1 && ids->nb[1] != (size_t) n_used * sizeof(cl_int))) {
++        GGML_LOG_WARN("KQRL-CHECK site=%s type=%s pairs=%d: not checked (%s)\n",
++                      gu ? "gate+up" : "id", ggml_type_name(wg->type), n_pairs,
++                      k == nullptr ? "no stored-order kernel" : n_pairs > 256 ? "more than 256 pairs" : "the id rows are strided");
+         return;
+     }
+     ggml_tensor_extra_cl * extra2 = (ggml_tensor_extra_cl *) ids->extra;
+-- 
+2.39.5
+

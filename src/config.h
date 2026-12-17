@@ -49,6 +49,29 @@ struct Config {
     // context takes one backend, so the flag selects the whole mmproj; the TTS
     // mmproj carries no vision half.
     std::string tts_gen_device = "gpu";
+    // --embedding (llama.cpp server's --embedding/--embeddings): serve the
+    // embeddings surface, POST /v1/embeddings in the OpenAI shape and POST
+    // /embeddings in llama.cpp's own. Without the flag both routes answer the
+    // refusal llama.cpp server answers (501, "This server does not support
+    // embeddings"). The pooling below is a context property, so this is a
+    // load-time decision, not a per-request one; docs/embedding-service.md.
+    bool embedding = false;
+    // --pooling none|mean|cls|last: how the served vector is pooled out of the
+    // decoded tokens. Empty (the default) leaves it to the artifact's own
+    // metadata, which llama.cpp falls back to `none` when the GGUF carries no
+    // pooling key -- and `none` is not OpenAI-compatible, so /v1/embeddings
+    // refuses it. An embedding model whose file does not name its pooling needs
+    // the flag (`last` for the Qwen3 embedding family). llama.cpp's `rank` is
+    // not accepted: it is the reranking endpoint's pooling, which arcint does
+    // not serve.
+    std::string pooling;
+    // --embd-normalize N: the norm a pooled vector carries out -- -1 none,
+    // 0 max-abs (an int16 range), 1 taxicab, 2 euclidean (the default, as in
+    // llama.cpp's common_params), N > 2 the p-norm. A request may override it
+    // per call with its own `embd_normalize` field (llama.cpp server's
+    // extension to the OpenAI shape).
+    int  embd_normalize     = 2;
+    bool embd_normalize_set = false;   // the flag was given (its default is not a choice)
     // --engine: "llama" (ggml's OpenCL backend through libllama; the model is
     // --gguf) is the only engine. The flag is kept for the units' sake;
     // "ov" is refused with a pointer to the tag openvino-history.

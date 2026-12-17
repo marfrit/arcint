@@ -1,0 +1,94 @@
+From 69c8e990953fe66b40ab6a7e9cecbdd762002c4a Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Mon, 14 Dec 2026 01:21:24 +0100
+Subject: [PATCH 39] opencl: the weighted sum of the row-lane down launch with its loads in one round (GGML_OPENCL_KQ_RED_TAIL1, opt-in)
+
+The epilogue of kernel_mul_mv_id_q*_K_q8_1_rl_red adds the slots of a row in a loop of unknown count:
+it asks for a slot value and its weight, waits, adds, and goes on to the next slot. With the switch the
+values of the first eight slots are asked for in one round and then added in the order of the loop
+with the statement of the loop; the steps are kept apart by an xor with a zero the compiler does not
+know. The row-lane check (GGML_OPENCL_KQ_RL_CHECK) compares the launch with the kernels of today.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp           |  7 +++++--
+ ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl | 29 ++++++++++++++++++++++++++
+ 2 files changed, 34 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 4871a8a..bdf78c9 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -5630,8 +5630,11 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+             {
+                 const char * rl_env = getenv("GGML_OPENCL_KQ_RL");
+                 if (rl_env != nullptr && atoi(rl_env) != 0 && !sg8) {
++                    // GGML_OPENCL_KQ_RED_TAIL1=1: the weighted sum of the down launch asks for its values in one round
++                    const char * rt_env = getenv("GGML_OPENCL_KQ_RED_TAIL1");
++                    const bool   red_t1 = rt_env != nullptr && atoi(rt_env) != 0;
+                     const std::string opts = compile_opts + " -DN_DST=" + std::to_string(backend_ctx->kq_q8_1_ndst) +
+-                        " -DN_SIMDGROUP=4 -DNCOLS=1 -DQSG=16 -DKQ_RL=1";
++                        " -DN_SIMDGROUP=4 -DNCOLS=1 -DQSG=16 -DKQ_RL=1" + (red_t1 ? " -DKQ_RED_T1=1" : "");
+                     cl_program lprog = build_program_from_source_optional(backend_ctx, kernel_src.c_str(), opts);
+                     if (lprog != nullptr) {
+                         const char * rl_n[3] = { "kernel_mul_mv_id_q4_K_q8_1_rl", "kernel_mul_mv_id_q5_K_q8_1_rl", "kernel_mul_mv_id_q6_K_q8_1_rl" };
+@@ -5656,7 +5659,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                         CL_CHECK(clReleaseProgram(lprog));
+                         // all or nothing: a tensor in the row-lane order needs every kernel that can meet it
+                         backend_ctx->kq_rl_on = all && backend_ctx->kq_quantize_sg == 16;
+-                        GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT_ID path=kq_rl built=%d\n", backend_ctx->kq_rl_on ? 1 : 0);
++                        GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT_ID path=kq_rl built=%d red_tail1=%d\n", backend_ctx->kq_rl_on ? 1 : 0, red_t1 ? 1 : 0);
+                     } else {
+                         GGML_LOG_WARN("ggml_opencl: the row-lane expert kernels are not built; the stored order stays\n");
+                     }
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl b/ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl
+index 154ff3b..be89bd0 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl
+@@ -1022,6 +1022,34 @@ kernel void kernel_mul_mv_id_gu_q5_K_q8_1_rl(
+     global const float * cxd = xd + (ulong)col * (ne00 / 32);                               \
+     global float * out = (global float *)(dst + offd + i * nb1);
+ 
++#ifdef KQ_RED_T1
++// GGML_OPENCL_KQ_RED_TAIL1: the loop below asks for a slot's two values and waits for them, slot after slot. Here
++// the values of the first eight slots are asked for in one round and then added in the loop's order with the
++// loop's statement; the xor with a zero the compiler does not know keeps the eight steps apart.
++#define KQ_RED_LD(se)                                                                       \
++        const float re##se = (se) < n_used ? E[(uint)(se) * e1] : 0.0f;                     \
++        const float rw##se = (se) < n_used ? W[(uint)(se) * w1] : 0.0f;
++#define KQ_RED_AD(se)                                                                       \
++        if ((se) < n_used) { acc = as_float(as_uint(mad(re##se, rw##se, acc)) ^ rz); }
++#define ID_EPILOGUE_RL_RED                                                                  \
++    intel_sub_group_block_write((global uint *)(out + first_row), e < 0 ? 0u : as_uint(y)); \
++    barrier(CLK_GLOBAL_MEM_FENCE);                                                          \
++    if (i == 0) {                                                                           \
++        const int rl = get_sub_group_local_id();                                            \
++        global const float * E = (global const float *)(dst + offd) + first_row + rl;       \
++        global const float * W = (global const float *)(wbuf + offw);                       \
++        const uint rz = (uint) n_used >> 30;                                                \
++        KQ_RED_LD(0) KQ_RED_LD(1) KQ_RED_LD(2) KQ_RED_LD(3)                                 \
++        KQ_RED_LD(4) KQ_RED_LD(5) KQ_RED_LD(6) KQ_RED_LD(7)                                 \
++        float acc = 0.0f;                                                                   \
++        KQ_RED_AD(0) KQ_RED_AD(1) KQ_RED_AD(2) KQ_RED_AD(3)                                 \
++        KQ_RED_AD(4) KQ_RED_AD(5) KQ_RED_AD(6) KQ_RED_AD(7)                                 \
++        for (int se = 8; se < n_used; ++se) {                                               \
++            acc = mad(E[(uint)se * e1], W[(uint)se * w1], acc);                             \
++        }                                                                                   \
++        ((global float *)(fin + offf))[first_row + rl] = acc;                               \
++    }
++#else
+ #define ID_EPILOGUE_RL_RED                                                                  \
+     intel_sub_group_block_write((global uint *)(out + first_row), e < 0 ? 0u : as_uint(y)); \
+     barrier(CLK_GLOBAL_MEM_FENCE);                                                          \
+@@ -1035,6 +1063,7 @@ kernel void kernel_mul_mv_id_gu_q5_K_q8_1_rl(
+         }                                                                                   \
+         ((global float *)(fin + offf))[first_row + rl] = acc;                               \
+     }
++#endif
+ 
+ __attribute__((intel_reqd_sub_group_size(16)))
+ kernel void kernel_mul_mv_id_q4_K_q8_1_rl_red(
+-- 
+2.39.5
+

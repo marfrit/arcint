@@ -1,0 +1,162 @@
+From a35f75e8fab01ca7de8f1db2804c80b36b91afe7 Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sun, 13 Dec 2026 23:54:36 +0100
+Subject: [PATCH 27] opencl: the norm kernels exchange their sub-group sums behind one barrier (GGML_OPENCL_NORM_B1, opt-in)
+
+kernel_rms_norm_mul, kernel_hc_post_rms_norm_mul and kernel_rms_norm_mul_rope_multi_f32 zeroed the
+slots of the sub-group sums, waited, stored the sums, waited again and loaded a slot a lane. With
+-DNORM_B1 there is no zeroing and no first barrier: a lane past the number of sub-groups takes 0 in
+place of the zeroed slot, so the second reduction has the same values in the same lanes. The fused
+q/k norm with one sub-group a row waits for nothing.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp     | 10 ++++++-
+ ggml/src/ggml-opencl/kernels/rms_norm.cl | 46 ++++++++++++++++++++++----------
+ 2 files changed, 41 insertions(+), 15 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 7180d66..aca9f85 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -7681,8 +7681,16 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+ #else
+         const std::string kernel_src = read_file("rms_norm.cl");
+ #endif
++        // GGML_OPENCL_NORM_B1=1 (opt-in): the norm kernels exchange their sub-group sums behind one barrier (-DNORM_B1)
++        std::string rms_opts = compile_opts;
++        if (const char * e = getenv("GGML_OPENCL_NORM_B1")) {
++            if (atoi(e) != 0 && backend_ctx->gpu_family == INTEL) {
++                rms_opts += " -DNORM_B1=1";
++                GGML_LOG_WARN("TAKEN src=opencl op=RMS_NORM path=norm_b1\n");
++            }
++        }
+         backend_ctx->program_rms_norm =
+-            build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
++            build_program_from_source(backend_ctx, kernel_src.c_str(), rms_opts);
+ 
+         CL_CHECK((backend_ctx->kernel_rms_norm     = clCreateKernel(backend_ctx->program_rms_norm, "kernel_rms_norm", &err), err));
+         CL_CHECK((backend_ctx->kernel_rms_norm_mul = clCreateKernel(backend_ctx->program_rms_norm, "kernel_rms_norm_mul", &err), err));
+diff --git a/ggml/src/ggml-opencl/kernels/rms_norm.cl b/ggml/src/ggml-opencl/kernels/rms_norm.cl
+index 4040530..6d98ecc 100644
+--- a/ggml/src/ggml-opencl/kernels/rms_norm.cl
++++ b/ggml/src/ggml-opencl/kernels/rms_norm.cl
+@@ -18,6 +18,20 @@
+ #define REQD_SUBGROUP_SIZE_128 __attribute__((qcom_reqd_sub_group_size("full")))
+ #endif
+ 
++// The sub-group sums of a work-group meet in local memory. Today: sub-group 0 zeroes the slots, a barrier, every
++// sub-group stores its sum, a barrier, every lane loads a slot. NORM_B1 (GGML_OPENCL_NORM_B1=1): no zeroing and no
++// first barrier; a lane past the number of sub-groups takes 0 in place of the zeroed slot. The same values
++// in the same lanes of the same reduction, one barrier a work-group less.
++#ifdef NORM_B1
++#define NORM_ZERO(sum)
++#define NORM_BARRIER0
++#define NORM_SUM_RD(sum) (get_sub_group_local_id() < get_num_sub_groups() ? (sum)[get_sub_group_local_id()] : 0.0f)
++#else
++#define NORM_ZERO(sum) if (get_sub_group_id() == 0) { (sum)[get_sub_group_local_id()] = 0.0f; }
++#define NORM_BARRIER0 barrier(CLK_LOCAL_MEM_FENCE);
++#define NORM_SUM_RD(sum) (sum)[get_sub_group_local_id()]
++#endif
++
+ //------------------------------------------------------------------------------
+ // rms_norm
+ //------------------------------------------------------------------------------
+@@ -144,9 +158,7 @@ kernel void kernel_rms_norm_mul(
+     // So the number of subgroups per workgroup for this kernel cannot exceed the subgroup size.
+     // This is generally true -
+     // for subgroup size 64, workgroup size should be less than 4096 (the max is usually 1024).
+-    if (get_sub_group_id() == 0) {
+-        sum[get_sub_group_local_id()] = 0.0f;
+-    }
++    NORM_ZERO(sum)
+ 
+     int i03 = get_group_id(2);
+     int i02 = get_group_id(1);
+@@ -163,7 +175,7 @@ kernel void kernel_rms_norm_mul(
+     }
+     sumf = sub_group_reduce_add(sumf);
+ 
+-    barrier(CLK_LOCAL_MEM_FENCE);
++    NORM_BARRIER0
+ 
+     if (get_sub_group_local_id() == 0) {
+         sum[get_sub_group_id()] = sumf;
+@@ -182,7 +194,7 @@ kernel void kernel_rms_norm_mul(
+ 
+     //barrier(CLK_LOCAL_MEM_FENCE);
+ 
+-    sumf = sum[get_sub_group_local_id()];
++    sumf = NORM_SUM_RD(sum);
+     sumf = sub_group_reduce_add(sumf);
+ 
+     float mean  = sumf / ne00;
+@@ -475,9 +487,7 @@ kernel void kernel_rms_norm_mul_rope_multi_f32(
+     global float * ff = (global float *) src2;
+     dst  = dst  + offsetd;
+ 
+-    if (get_sub_group_id() == 0) {
+-        sum[get_sub_group_local_id()] = 0.0f;
+-    }
++    NORM_ZERO(sum)
+ 
+     int i03 = get_group_id(2);
+     int i02 = get_group_id(1);
+@@ -509,13 +519,23 @@ kernel void kernel_rms_norm_mul_rope_multi_f32(
+         sumf = sub_group_reduce_add(sumf);
+     }
+ 
++#ifdef NORM_B1
++    // one sub-group is one thread: nothing to exchange and nothing to wait for
++    if (!one_sg) {
++        if (get_sub_group_local_id() == 0) {
++            sum[get_sub_group_id()] = sumf;
++        }
++        barrier(CLK_LOCAL_MEM_FENCE);
++    }
++#else
+     barrier(CLK_LOCAL_MEM_FENCE);
+     if (!one_sg && get_sub_group_local_id() == 0) {
+         sum[get_sub_group_id()] = sumf;
+     }
+     barrier(CLK_LOCAL_MEM_FENCE);
++#endif
+ 
+-    sumf = one_sg ? sumf : sum[get_sub_group_local_id()];
++    sumf = one_sg ? sumf : NORM_SUM_RD(sum);
+     sumf = sub_group_reduce_add(sumf);
+ 
+     const float scale = 1.0f/sqrt(sumf / ne00 + eps);
+@@ -790,9 +810,7 @@ kernel void kernel_hc_post_rms_norm_mul(
+         float post_s2,
+         local float * sum       // 32 floats of the 4 * 32 given
+ ) {
+-    if (get_sub_group_id() == 0) {
+-        sum[get_sub_group_local_id()] = 0.0f;
+-    }
++    NORM_ZERO(sum)
+ 
+     const int   h   = get_group_id(0);
+     const ulong row = (ulong) n_embd * sizeof(float);
+@@ -823,7 +841,7 @@ kernel void kernel_hc_post_rms_norm_mul(
+     }
+     sumf = sub_group_reduce_add(sumf);
+ 
+-    barrier(CLK_LOCAL_MEM_FENCE);
++    NORM_BARRIER0
+ 
+     if (get_sub_group_local_id() == 0) {
+         sum[get_sub_group_id()] = sumf;
+@@ -831,7 +849,7 @@ kernel void kernel_hc_post_rms_norm_mul(
+ 
+     barrier(CLK_LOCAL_MEM_FENCE);
+ 
+-    sumf = sum[get_sub_group_local_id()];
++    sumf = NORM_SUM_RD(sum);
+     sumf = sub_group_reduce_add(sumf);
+ 
+     float mean  = sumf / n_embd;
+-- 
+2.39.5
+

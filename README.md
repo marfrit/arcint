@@ -50,6 +50,15 @@ to text is [whisper.cpp](https://github.com/ggml-org/whisper.cpp)'s own
 server built against the same patched ggml, its own package `arcint-stt`
 ([contrib/whisper](contrib/whisper)).
 
+Embeddings are served by the same binary with `--embedding`
+([docs/embedding-service.md](docs/embedding-service.md)): `POST /v1/embeddings`
+in the OpenAI shape and `POST /embeddings` in llama.cpp's own, the pooling
+(`--pooling`) and the norm (`--embd-normalize`) properties of the context the
+mode creates and a request's own `embd_normalize` a per-call override. The
+route refuses what it cannot serve as asked — a `mean`- or `cls`-pooled input
+longer than the micro-batch, a media part this route has no projector for —
+rather than answering a vector for a different input.
+
 For mixture-of-experts serving beyond the card's memory arcint follows the
 expert engines [Strata](https://github.com/Niko1221/Strata)
 and [FreeToken](https://github.com/FlashML-org/FreeToken)

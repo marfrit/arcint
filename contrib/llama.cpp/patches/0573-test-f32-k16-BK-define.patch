@@ -1,0 +1,11 @@
+--- a/tests/test-opencl-f32-k16.cpp
++++ b/tests/test-opencl-f32-k16.cpp
+@@ -268,7 +268,7 @@
+           count(kn, "if (n == 8) {") == 1 && count(kn, "intel_sub_group_block_read8(b)") == 1 &&
+           count(kn, "bv[i] = as_float(intel_sub_group_block_read(b + i * 16));") == 1 && count(kn, "if (r < ne01) {") == 1,
+           "T-S9 the column reads: 16 lanes, 8 full columns a read, a remainder a column a read, no store past the rows");
+-    CHECK(count(cl, "#define BK 16") == 1 && count(kt, "sums[sums_idx] = mad(cache_a[cr], cache_b[cc], sums[sums_idx]);") == 1 &&
++    CHECK(count(cl, "#define F32MM_BK 16") == 1 && count(kt, "sums[sums_idx] = mad(cache_a[cr], cache_b[cc], sums[sums_idx]);") == 1 &&
+           count(kt, "sums[i] = 0.0f;") == 1,
+           "T-S8 the tiled GEMM still sums mad(a, b, s) over one 16-deep block from zero (the bits T-B compares with)");
+ }

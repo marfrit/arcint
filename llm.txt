@@ -10,14 +10,16 @@
 > /v1/chat/completions (Qwen2.5-VL, --mmproj, libmtmd), German text to
 > speech with enrolled-voice cloning on /v1/audio/speech (Qwen3-TTS,
 > --tts), and speech to text on /v1/audio/transcriptions (whisper.cpp's
-> server on the same ggml, package arcint-stt, contrib/whisper). Serves the
+> server on the same ggml, package arcint-stt, contrib/whisper), and
+> embeddings on /v1/embeddings and /embeddings (--embedding, --pooling,
+> --embd-normalize, docs/embedding-service.md). Serves the
 > hybrid GatedDeltaNet/attention Qwen family from GGUF files: Qwen3.8-27B
 > (dense, the agent), Qwen3.6-27B-A3B-Coder (MoE, the coder) and
 > Qwen3.8-Flash-Next (512-expert MoE on one card plus host RAM), plus
 > Cydonia 24B (llama architecture) for writing. One engine: libllama
 > (llama.cpp at pinned commit 74e7f44) with ggml's OpenCL backend and
 > arcint's Intel kernel series (contrib/llama.cpp/patches: 0001-0096
-> folded into 12 files, then 0097-0443, 288 patches; FOLDED.md resolves old numbers).
+> folded into 12 files, then 0097-0577, 399 patches; FOLDED.md resolves old numbers).
 > arcint owns the HTTP surface, chat templates, tool calls, the sampler,
 > named lanes, MTP speculative decoding, context checkpoints and the expert
 > cache's policy. The OpenVINO engine of 0.1-0.7.12 was retired in 0.8.0;
@@ -263,7 +265,9 @@
 
 - HTTP: POST /v1/chat/completions, POST /v1/completions (OpenAI-compatible,
   SSE streaming; /v1/completions also takes token-id prompts), GET /health,
-  GET /props, GET /v1/models; with --slots, GET /slots (slot state only — id,
+  GET /props, GET /v1/models; with --embedding, POST /v1/embeddings (the
+  OpenAI list object) and POST /embeddings (llama.cpp's own bare array, one
+  vector a token at pooling none); with --slots, GET /slots (slot state only — id,
   lane, n_ctx, is_processing, n_cache, and a busy slot's request id; no prompt,
   completion, token ids or sampling parameters). No UI.
 - Token surface (llama-server-compatible, behind the same key as every route):

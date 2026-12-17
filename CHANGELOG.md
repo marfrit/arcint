@@ -18,6 +18,66 @@ plugin patch series, its patch level part of the package version (`+p1` …
 was retired in 0.8.0. Citations "DESIGN §x" in the entries before 0.8.0
 point into `DESIGN.md` at the tag `openvino-history` (`docs/history.md`).
 
+## Unreleased
+
+Laminar decode (the xe-gap campaign's step pipeline, 0518-0568): the host gap between launches of a Qwen4 decode step
+is reduced by fusing more of the graph into fewer, wider launches — the CVT producer epilogue, the pooled indexer
+with norm and rope, the grouped GDN layer glue, the sparse flash attention levers, the K-quant column fusions, and
+the G1 defaults shipping on. Laminar prefill batch1 (0569-0571): the K-quant f16 column from the SwiGLU mul and
+silu, the F32 skinny GEMM tiles for the router and the shared expert, and the hc-combine with the grouped norm of
+a prompt batch. The env switches GGML_OPENCL_CVT_FUSE=7, GGML_OPENCL_HC_NORM_ROW=1 and GGML_OPENCL_F32MM_BM=1 are
+new and default off (production units set them). FIX: hc arch's embedding rows are n_embd_out wide, not n_embd; a
+model with hc > 1 crashed with `--embedding --pooling none` (0572). The verify-column Q8_0 flat product
+(0574-0577, opt-in via GGML_OPENCL_MV_Q8_MC=1; +56 % decode ms/tok on the B70, default-off).
+
+The embeddings surface: `POST /v1/embeddings` in the OpenAI shape and `POST /embeddings` in llama.cpp's own, both
+behind `--embedding` and both refused with llama.cpp server's own 501 without it. `--pooling {none,mean,cls,last}` and
+`--embd-normalize N` are load-time properties of the context the mode creates — a pooling or a norm on a language unit
+is a start error, not a silently ignored flag — and a request's own `embd_normalize` overrides the norm per call (`-1`
+or `>= 0`; lower is a 400, where upstream would run the p-norm with a negative exponent). The input shapes, the refusal
+strings, the response objects and the norm are ports of llama.cpp server's `handle_embeddings_impl`,
+`format_embeddings_response_oaicompat` and `common_embd_normalize` at the pin; the ported normaliser is bit-identical
+to upstream's on the norms -1, 0, 1, 2, 3 and 5 (`measured-here`, 2026-12-13, device-free). A token id in an input is
+checked against the vocabulary — negative, past it, or wider than a 32-bit int is a 400 naming `input` — where upstream
+reads the number into an int and decodes whatever it got. `/props` and `/v1/models` publish `n_embd` and the pooling,
+and both routes are on the endpoint list whether or not the unit serves them.
+
+`--embedding` makes the micro-batch the whole batch (`n_ubatch = n_batch`, so `--prefill-chunk` is the flag that lifts
+it), and an input the pooling cannot hold is a 400 naming `input`: a `mean`/`cls`-pooled one longer than the
+micro-batch, and any input over the micro-batch of a model whose attention is not causal (a chunk of a non-causal model
+sees itself alone, so it is not chunked at all; upstream clamps `n_batch` at start and serves the last chunk's pool).
+An input over the lane answers the route's own `context_length_exceeded` body with the numbers. OpenAI's `dimensions`
+is refused by name unless it is the width this unit serves (a JSON `null` is the field absent), where llama.cpp server
+does not read the field at all and answers the full width to a client that asked for a prefix. An embedding request
+leaves its lane with no cells and no recorded tokens — cleared on entry and on every exit, a refusal included
+(`exec/lane_guard.h`) — so the next request on that lane starts from position 0. `--embedding` with named lanes is
+refused at the start: the lanes share one KV pool (llama.cpp's `kv_unified`), and a pooled row read from a shared pool
+is not the row a lane of its own answers; so does a lane count above one, because a request holds the context from its
+first chunk to its pooled row and a second lane's decode would wait behind it. `--device CPU` starts llama.cpp's CPU backend with no card in the model's
+device list and refuses the flags that place something on one (`--llama-expert-cache*`, `--llama-dory*`,
+`--llama-mtp`/`--llama-dflash-gguf`, `--tts*`), unsetting an inherited `GGML_OPENCL_DEVICES`.
+
+Measured (`measured-here`, 2026-12-14): Qwen3-Embedding-0.6B (Q8_0, 1024 floats, pooling `last`), 20 inputs of 0 to
+2000 characters (514 tokens together), 20 of 20 rows at cosine 1.00000000 against llama.cpp server built from the same
+pinned tree, both on the CPU path, largest vector-norm deviation 5.01e-08 against a gate of 0.999. The reference runs
+`-np 1 --no-kv-unified`: the same tree with a unified pool answers a different hidden state for a single 3-token
+sequence. The stub serves the whole surface without a model or a card, so the contract is device-free tested
+(`tests/test_embeddings_oai.cpp`, `tests/test_lane_guard.cpp`, the embeddings section of `tests/roundtrip.sh`). Not
+measured: a card run, `mean` or `cls` pooling against the reference, any input longer than one micro-batch, and a
+model with non-causal attention. No unit file or package ships the mode yet (`docs/embedding-service.md`).
+
+The context's embeddings output is set once, at the load, and never toggled per request: `llama_set_embeddings` lands
+on llama.cpp's scheduler as a re-reserve on every value change, so a per-request toggle rebuilds the graph and its
+buffers on the way in and again on the way out for a flag that cannot change inside a unit. The pooled modes pay for
+that with the LM head, and the price is stated rather than hidden: a context that outputs embeddings with a pooling
+other than `none` builds no LM head at all (`build_logits` drops `t_logits`), so `--embedding --pooling mean|cls|last`
+is a **vector unit** — the language routes refuse with a 400 naming the pooling — while `--pooling none` keeps the head
+and serves both. Its host output buffer is the pooled rows alone, `n_embd` by the sequence count, and never a `n_vocab`
+logits row per output of the batch (llama.cpp patch 0523 sizes that buffer for a pooled context by its sequences, not
+by its outputs); the pooling-none unit keeps the LM head and pays for the logits rows it can actually read.
+
+**Runtime dependency:** as in 1.9.4: llama.cpp `74e7f44` (ggml-org/llama.cpp, 2026-12-03) with `contrib/llama.cpp/patches` applied in byte order (`apply-series.sh`), compiled into arcint; the series is 399 patches (339 in 1.9.4), 0518..0577 new; the host needs the OpenCL ICD loader and Intel's compute runtime.
+
 ## 1.9.4 — 2026-12-14
 
 A Qwen4 decode step spends less time waiting between its launches and asks the card for one number instead of a whole

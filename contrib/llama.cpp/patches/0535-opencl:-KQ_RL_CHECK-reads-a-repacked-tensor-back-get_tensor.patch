@@ -1,0 +1,71 @@
+From 063b9d0fb772db113c490fa826a037fc6cc03272 Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sun, 13 Dec 2026 18:42:53 +0100
+Subject: [PATCH 18] opencl: KQ_RL_CHECK reads a repacked tensor back (get_tensor)
+
+The read of a row-lane tensor (get_tensor puts the stored order back first)
+had no case. With GGML_OPENCL_KQ_RL_CHECK set, a tensor's bytes are read by
+get_tensor before its first reorder and again behind it, compared byte for
+byte, and the tensor is reordered again: one KQRL-READBACK line a tensor, RED
+on a differing byte or when the read left the row-lane order in place.
+=1 checks the first two tensors of each type, =2 every tensor. In an op case
+(test-backend-ops MUL_MAT_ID / MOE_LAYER with GGML_OPENCL_KQ_RL=1) the same
+switch reads the case's expert tensors back.
+
+Nothing of this has run on a card.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EWpfhDgYNA21tETDP9ueBE
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp | 33 +++++++++++++++++++++++++++++++++
+ 1 file changed, 33 insertions(+)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 64873c1..97fd15e 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -57875,7 +57875,40 @@ static bool ggml_cl_kq_rl_use(ggml_backend_opencl_context * backend_ctx, const g
+         return false;
+     }
+     if (!*flag) {
++        // GGML_OPENCL_KQ_RL_CHECK, the read-back of a repacked tensor: the tensor's bytes by get_tensor before the
++        // reorder and again behind it (that read puts the stored order back, as every read of a row-lane tensor
++        // does), compared byte for byte; then the reorder again. =1: the first two tensors of each type; =2: every
++        // tensor. One line a tensor.
++        static const int rb_mode = [] { const char * e = getenv("GGML_OPENCL_KQ_RL_CHECK"); return e != nullptr ? atoi(e) : 0; }();
++        static int rb_seen[3] = { 0, 0, 0 };
++        const int  ti = ggml_cl_kq_type_index(w->type);
++        const bool rb = rb_mode >= 2 || (rb_mode == 1 && rb_seen[ti]++ < 2);
++        const size_t nbytes = ggml_nbytes(w);
++        std::vector<uint8_t> before, after;
++        if (rb) {
++            before.resize(nbytes);
++            ggml_backend_opencl_buffer_get_tensor(w->buffer, w, before.data(), 0, nbytes);
++        }
+         ggml_cl_kq_rl_apply(backend_ctx, w, false);
++        if (rb) {
++            after.resize(nbytes);
++            ggml_backend_opencl_buffer_get_tensor(w->buffer, w, after.data(), 0, nbytes);
++            const bool restored = !*flag;
++            size_t bad = 0, first = 0;
++            for (size_t i = 0; i < nbytes; ++i) {
++                if (before[i] != after[i] && bad++ == 0) {
++                    first = i;
++                }
++            }
++            backend_ctx->kq_rl_chk_n++;
++            if (bad != 0 || !restored) backend_ctx->kq_rl_chk_bad++;
++            GGML_LOG_WARN("KQRL-READBACK tensor=%s type=%s bytes=%zu: %zu bytes differ%s (first at %zu), stored order back by the read %d; sites checked %ld, with a difference %ld\n",
++                          w->name, ggml_type_name(w->type), nbytes, bad, bad != 0 || !restored ? " RED" : "", first, restored ? 1 : 0,
++                          backend_ctx->kq_rl_chk_n, backend_ctx->kq_rl_chk_bad);
++            if (!*flag) {
++                ggml_cl_kq_rl_apply(backend_ctx, w, false);
++            }
++        }
+     }
+     return true;
+ }
+-- 
+2.39.5
+

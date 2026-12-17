@@ -1,0 +1,91 @@
+From edda3d481dd29049d232f3906dd0ad17da151354 Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Mon, 14 Dec 2026 00:30:31 +0100
+Subject: [PATCH 33] opencl: the top-k radix pass finds its bucket by sub-group scans (GGML_OPENCL_TOPK_SCAN, opt-in)
+
+In kernel_top_k_f32_v3 item 0 walked a pass histogram from the top: a load of 16 bins a step for up
+to 16 groups, then up to 16 single bins, each step behind the one before, in one thread. With
+-DTK_SCAN the first sub-group loads the 16 groups at once, a group a lane, and finds the group by an
+inclusive scan of the group counts; then the 16 bins of that group a lane and the bin by a second
+scan. Bucket, rank inside it and count are whole numbers and the same. kernel_top_k_f32_v2 keeps the
+walk, so GGML_OPENCL_TOPK_SLM_CHECK compares the two.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp  | 10 +++++++++-
+ ggml/src/ggml-opencl/kernels/top_k.cl | 37 +++++++++++++++++++++++++++++++++++
+ 2 files changed, 46 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 89144be..09fc8e7 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -4561,7 +4561,15 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+ #else
+         const std::string kernel_src = read_file("top_k.cl");
+ #endif
+-        cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
++        // GGML_OPENCL_TOPK_SCAN=1 (opt-in): kernel_top_k_f32_v3 finds a radix pass's bucket by sub-group scans (-DTK_SCAN)
++        std::string tk_opts = compile_opts;
++        if (const char * e = getenv("GGML_OPENCL_TOPK_SCAN")) {
++            if (atoi(e) != 0 && backend_ctx->gpu_family == INTEL) {
++                tk_opts += " -DTK_SCAN=1";
++                GGML_LOG_WARN("TAKEN src=opencl op=TOP_K path=topk_scan\n");
++            }
++        }
++        cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), tk_opts);
+         CL_CHECK((backend_ctx->kernel_top_k_f32 = clCreateKernel(prog, "kernel_top_k_f32", &err), err));
+         CL_CHECK((backend_ctx->kernel_top_k_merge_f32 = clCreateKernel(prog, "kernel_top_k_merge_f32", &err), err));
+         backend_ctx->kernel_top_k_f32_v2 = clCreateKernel(prog, "kernel_top_k_f32_v2", &err);
+diff --git a/ggml/src/ggml-opencl/kernels/top_k.cl b/ggml/src/ggml-opencl/kernels/top_k.cl
+index c3318e1..75a84d3 100644
+--- a/ggml/src/ggml-opencl/kernels/top_k.cl
++++ b/ggml/src/ggml-opencl/kernels/top_k.cl
+@@ -248,6 +248,43 @@ void top_k_select2(
+             }
+         }
+         barrier(CLK_LOCAL_MEM_FENCE);
++#if defined(TK_SCAN) && defined(cl_khr_subgroups)
++        // TK_SCAN (GGML_OPENCL_TOPK_SCAN=1), the keys-in-local-memory kernel only: item 0 walked the histogram from
++        // the top, a load a step and each step behind the one before (up to 16 groups of 16 bins, then up to 16
++        // bins). Here the first sub-group takes the 16 groups at once, a group a lane, finds the group by a scan
++        // of the group counts, then the 16 bins of that group a lane and the bin by a second scan. The same
++        // bucket, the same rank inside it, the same count: whole numbers.
++        if (SLM && get_max_sub_group_size() >= 16) {
++            if (get_sub_group_id() == 0) {
++                const uint ln = get_sub_group_local_id();
++                uint cg = 0;
++                if (ln < 16) {
++                    const uint16 hv = vload16(ln, h);
++                    const uint8  h8 = hv.lo + hv.hi;
++                    const uint4  h4 = h8.lo + h8.hi;
++                    cg = h4.s0 + h4.s1 + h4.s2 + h4.s3;
++                }
++                const uint tg = sub_group_reduce_add(cg);
++                const uint ag = tg - sub_group_scan_inclusive_add(cg);   // the keys in the groups above this lane's
++                const int  hitg = ln < 16 && ag < rank && ag + cg >= rank;
++                const int  g = sub_group_reduce_max(hitg ? (int) ln : -1);
++                const uint above_g = sub_group_reduce_max(hitg ? ag : 0u);
++                if (g >= 0) {
++                    uint cb = 0;
++                    if (ln < 16) {
++                        cb = h[16*g + (int) ln];
++                    }
++                    const uint tb = sub_group_reduce_add(cb);
++                    const uint ab = above_g + (tb - sub_group_scan_inclusive_add(cb));
++                    if (ln < 16 && ab < rank && ab + cb >= rank) {
++                        h[256] = 16*g + (int) ln;
++                        h[257] = rank - ab;
++                        h[258] = cb;
++                    }
++                }
++            }
++        } else
++#endif
+         if (tid == 0) {
+             uint above = 0;
+             int g = 15;
+-- 
+2.39.5
+

@@ -1,0 +1,64 @@
+From 66fc05760f36dcf216e71ed0a168e797424cf384 Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sun, 13 Dec 2026 23:40:07 +0100
+Subject: [PATCH 26] opencl: the shape-transition probe also at 32 MiB a launch
+
+At 1 MiB a launch the host enqueue period bounds the sequence, so a cost of a shape change inside
+the kernel shows as busy time only. The second pass reads 32 MiB a launch, a dense product read,
+where the device bounds the sequence and the span carries the cost as well.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp | 19 ++++++++++++++-----
+ 1 file changed, 14 insertions(+), 5 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 63a0ade..7180d66 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -14659,13 +14659,20 @@ static void ggml_cl_ftrace_probe(ggml_backend_opencl_context * backend_ctx, stru
+         }
+         static const int pairs[][2] = { {0,0}, {1,1}, {2,2}, {3,3}, {4,4}, {5,5}, {6,6}, {7,7},
+                                         {0,1}, {0,2}, {0,3}, {0,4}, {0,5}, {0,6}, {1,2}, {1,7}, {2,3}, {0,0}, {1,1} };
+-        const int NL = 2000;
+-        std::vector<cl_event> tev((size_t) NL);
++        // twice: 1 MiB a launch, where the host's enqueue period (2.6 us) bounds the sequence and a cost shows as
++        // busy time only, and 32 MiB a launch (a dense product's read), where the device bounds it and a cost
++        // shows in the span as well
++        std::vector<cl_event> tev((size_t) 2000);
++        for (int pass = 0; pass < 2 && tok; pass++) {
++        const int NL = pass == 0 ? 2000 : 400;
++        const cl_uint n4p = pass == 0 ? n4t : 2097152u;
++        for (int i = 0; i < nk; i++) { clSetKernelArg(ks[i].k, 2, sizeof(cl_uint), &n4p); }
+         for (size_t pi = 0; pi < sizeof(pairs) / sizeof(pairs[0]) && tok; pi++) {
++            if (pass == 1 && (pairs[pi][0] > 3 || pairs[pi][1] > 3)) { continue; }
+             double span[5], busy[5], wall[5]; int nr = 0;
+             bool sok = ks[pairs[pi][0]].ok && ks[pairs[pi][1]].ok;
+             for (int run = 0; run < 6 && sok; run++) {
+-                const size_t g = 4096;
++                const size_t g = pass == 0 ? 4096 : 65536;
+                 auto t0 = std::chrono::steady_clock::now();
+                 for (int i = 0; i < NL; i++) {
+                     const tr_k & kk = ks[pairs[pi][i & 1]];
+@@ -14697,13 +14704,15 @@ static void ggml_cl_ftrace_probe(ggml_backend_opencl_context * backend_ctx, stru
+                 GGML_LOG_WARN("ggml_opencl: ftrace_probe_transition seq=%s/%s FAILED (work-group limit or enqueue)\n", ks[pairs[pi][0]].tag, ks[pairs[pi][1]].tag);
+             } else if (nr == 5) {
+                 std::sort(span, span + 5); std::sort(busy, busy + 5); std::sort(wall, wall + 5);
+-                GGML_LOG_WARN("ggml_opencl: ftrace_probe_transition seq=%s/%s launches=%d bytes_a_launch=1048576 span_us=%.3f busy_us=%.3f idle_us=%.3f wall_us=%.3f (a launch, median of 5)\n",
+-                              ks[pairs[pi][0]].tag, ks[pairs[pi][1]].tag, NL, span[2], busy[2], span[2] - busy[2], wall[2]);
++                GGML_LOG_WARN("ggml_opencl: ftrace_probe_transition seq=%s/%s launches=%d bytes_a_launch=%u span_us=%.3f busy_us=%.3f idle_us=%.3f wall_us=%.3f (a launch, median of 5)\n",
++                              ks[pairs[pi][0]].tag, ks[pairs[pi][1]].tag, NL, n4p * 16u, span[2], busy[2], span[2] - busy[2], wall[2]);
+             }
+         }
++        }
+         // a small read by its geometry: 2 MiB (a hyper-connection matrix) and 256 KiB a launch, 2000 launches in a
+         // row of one build, the global size from 256 to 32768 items at work-groups of 16 and of 256
+         {
++            const int NL = 2000;
+             static const size_t sm_g[] = { 256, 512, 1024, 2048, 4096, 8192, 16384, 32768 };
+             static const int    sm_k[] = { 5, 0, 7 };                     // s16 lws 16, s16 lws 256, s32 lws 32
+             static const cl_uint sm_n4[] = { 131072, 16384 };            // 2 MiB, 256 KiB
+-- 
+2.39.5
+

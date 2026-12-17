@@ -1,0 +1,58 @@
+From a633b6222c4755111977958a8014a5e7b8e7c8ee Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Mon, 14 Dec 2026 00:23:34 +0100
+Subject: [PATCH 31] opencl: the 32 MiB pass of the shape-transition probe reads cold memory
+
+A launch of the pass read the same 32 MiB as the launch before it, and the sequences came out above
+the measured peak bandwidth. The pass now walks 24 pieces of the gigabyte in turn, so a launch reads
+what none of the last 23 read, as a decode step reads its weights once.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index f722e89..2c1d924 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -14691,7 +14691,17 @@ static void ggml_cl_ftrace_probe(ggml_backend_opencl_context * backend_ctx, stru
+         // busy time only, and 32 MiB a launch (a dense product's read), where the device bounds it and a cost
+         // shows in the span as well
+         std::vector<cl_event> tev((size_t) 2000);
++        // the 32 MiB pass walks 24 pieces of the gigabyte in turn (768 MiB): a launch reads what no launch of the
++        // last 23 read, as a decode step reads its weights once
++        cl_mem tr_sub[24]; int n_sub = 0;
++        for (int si = 0; si < 24; si++) {
++            cl_buffer_region rg = { (size_t) si * 33554432u, 33554432u };
++            tr_sub[si] = clCreateSubBuffer(buf_src, CL_MEM_READ_ONLY, CL_BUFFER_CREATE_TYPE_REGION, &rg, &err);
++            if (tr_sub[si] == nullptr || err != CL_SUCCESS) { tr_sub[si] = nullptr; break; }
++            n_sub++;
++        }
+         for (int pass = 0; pass < 2 && tok; pass++) {
++        if (pass == 1 && n_sub != 24) { GGML_LOG_WARN("ggml_opencl: ftrace_probe_transition 32 MiB pass skipped: no sub-buffers\n"); break; }
+         const int NL = pass == 0 ? 2000 : 400;
+         const cl_uint n4p = pass == 0 ? n4t : 2097152u;
+         for (int i = 0; i < nk; i++) { clSetKernelArg(ks[i].k, 2, sizeof(cl_uint), &n4p); }
+@@ -14704,6 +14714,7 @@ static void ggml_cl_ftrace_probe(ggml_backend_opencl_context * backend_ctx, stru
+                 auto t0 = std::chrono::steady_clock::now();
+                 for (int i = 0; i < NL; i++) {
+                     const tr_k & kk = ks[pairs[pi][i & 1]];
++                    if (pass == 1) { clSetKernelArg(kk.k, 0, sizeof(cl_mem), &tr_sub[i % 24]); }
+                     if (clEnqueueNDRangeKernel(queue, kk.k, 1, nullptr, &g, &kk.l, 0, nullptr, &tev[(size_t) i]) != CL_SUCCESS) {
+                         clFinish(queue);
+                         for (int j = 0; j < i; j++) { clReleaseEvent(tev[(size_t) j]); }
+@@ -14737,6 +14748,9 @@ static void ggml_cl_ftrace_probe(ggml_backend_opencl_context * backend_ctx, stru
+             }
+         }
+         }
++        for (int i = 0; i < nk; i++) { if (ks[i].k != nullptr) { clSetKernelArg(ks[i].k, 0, sizeof(cl_mem), &buf_src); } }
++        clFinish(queue);
++        for (int si = 0; si < n_sub; si++) { clReleaseMemObject(tr_sub[si]); }
+         // a small read by its geometry: 2 MiB (a hyper-connection matrix) and 256 KiB a launch, 2000 launches in a
+         // row of one build, the global size from 256 to 32768 items at work-groups of 16 and of 256
+         {
+-- 
+2.39.5
+

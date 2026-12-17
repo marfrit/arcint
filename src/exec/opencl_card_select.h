@@ -12,8 +12,14 @@
 //
 // pick_cards() and ggml_opencl_devices_value() are pure: no OpenCL, no
 // environment, for the device-free unit tests.
+//
+// --device CPU names no card: the compute path is llama.cpp's CPU backend,
+// which is always registered, so the enumeration is not consulted and no pick
+// is made. It is a choice of its own -- never a fallback for a card that is
+// not there: a card word this host does not have refuses, unchanged.
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -40,6 +46,32 @@ std::vector<ClDeviceDesc> opencl_enumerate();
 
 // pure: no OpenCL, no environment
 ClPick pick_cards(const std::vector<ClDeviceDesc>& all, const std::vector<std::string>& wanted);
+
+// whether the --device word names the CPU path (CPU, any case). Pure.
+bool device_is_cpu(const std::string& device);
+
+// The words that name no card and no compute path, refused together with the
+// word that does: "none" is what people write for the CPU path, and it is not
+// a synonym of it here. Empty when the word is accepted (a card word is
+// checked against the enumeration, not here). Pure.
+std::string device_word_refusal(const std::string& device);
+
+// What a --device start selects. cpu: no card, no enumeration (cards empty).
+// Otherwise cards holds the pick in the order the words were given; error
+// non-empty means the start is refused, cards is then empty.
+struct DeviceSelection {
+    bool                      cpu = false;
+    std::vector<ClDeviceDesc> cards;
+    std::string               error;
+};
+
+// The selection step the llama backend's constructor branches on, pure apart
+// from the enumeration it is handed: on the CPU path `enumerate` is never
+// called (a start on the CPU touches no OpenCL at all). Otherwise the start
+// refusal for an unchosen card on a multi-GPU host, then the pick, unchanged.
+DeviceSelection select_device(const std::vector<std::string>& wanted,
+                             const std::function<std::vector<ClDeviceDesc>()>& enumerate,
+                             bool device_given, bool ze_affinity_set);
 
 // "P:D[,P:D]" in card order
 std::string ggml_opencl_devices_value(const std::vector<ClDeviceDesc>& cards);

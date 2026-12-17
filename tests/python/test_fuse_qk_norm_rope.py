@@ -118,7 +118,10 @@ class FuseQkNormRopeGate(unittest.TestCase):
 
     def test_switch_defaults_off(self):
         self.assertRegex(self.cpp, r"fuse_qk_norm_rope\s*=\s*false\s*;")
-        self.assertIn('getenv("GGML_OPENCL_FUSE_QK_NORM_ROPE")', self.cpp)
+        self.assertTrue(
+            'getenv("GGML_OPENCL_FUSE_QK_NORM_ROPE")' in self.cpp
+            or 'ggml_cl_lever_default("GGML_OPENCL_FUSE_QK_NORM_ROPE")' in self.cpp,
+            "the switch is read by neither getenv nor lever_default")
 
     def test_dispatch_pattern_and_order(self):
         fused = self.cpp.find("fuse_qk_norm_rope &&")

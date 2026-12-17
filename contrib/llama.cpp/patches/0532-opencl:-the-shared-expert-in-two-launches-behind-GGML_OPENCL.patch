@@ -1,0 +1,502 @@
+From 7b502be746509a1b161e37cc0f98ea751badb11a Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sun, 13 Dec 2026 18:46:48 +0100
+Subject: [PATCH 15] opencl: the shared expert in two launches behind GGML_OPENCL_FUSE_SHEXP2 (xe-gap round 5, lane G)
+
+The gate dot of kernel_shexp_gate_add runs as one more work-group of the pair launch and leaves the gate
+in a scratch float; the down product adds b + out * gate as the last statement of each row. Three launches
+become two (40 a decode step). Default off. Under GGML_OPENCL_R5G_CHECK=1 todays three launches run behind
+it on the same inputs; the chain output and the SwiGLU row are compared (lever shexp2). Test SHEXP_CHAIN.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EWpfhDgYNA21tETDP9ueBE
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp            | 217 ++++++++++++++++++++++--
+ ggml/src/ggml-opencl/kernels/mul_mv_q8_0_r5g.cl |  61 ++++++-
+ tests/test-backend-ops.cpp                      |  66 +++++++
+ 3 files changed, 327 insertions(+), 17 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 1fcf907..23c98cc 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -1198,9 +1198,9 @@ struct ggml_backend_opencl_context {
+     bool gdn_k1_snap   = false;                  // kernel_gated_delta_net_tg built with -DGDN_K1_SNAP
+     cl_kernel kernel_gdn_conv_r5g = nullptr;
+     cl_kernel kernel_rms_norm_mul_sigmul_r5g = nullptr;
+-    uint64_t r5g_sites[9] = { 0, 0, 0, 0, 0, 0, 0, 0, 0 };     // taken sites: conv, cpy1, out, q8 flat, flat2, hcpre, gdn 128 GRF, q8 rowsplit, rowsplit_glu
+-    uint64_t r5g_checked[9] = { 0, 0, 0, 0, 0, 0, 0, 0, 0 };   // of them, verified against today's chain or kernel
+-    uint64_t r5g_bad[9] = { 0, 0, 0, 0, 0, 0, 0, 0, 0 };       // of those, sites with a differing byte
++    uint64_t r5g_sites[10] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };     // taken sites: conv, cpy1, out, q8 flat, flat2, hcpre, gdn 128 GRF, q8 rowsplit, rowsplit_glu
++    uint64_t r5g_checked[10] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };   // of them, verified against today's chain or kernel
++    uint64_t r5g_bad[10] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };       // of those, sites with a differing byte
+     // the q8_0 one-column kernels of kernels/mul_mv_q8_0_r5g.cl (block reads everywhere, loads ahead, more rows a
+     // thread). GGML_OPENCL_MV_Q8_R5G=<bits>: the sites that take them (1 the flat product, 2 the two-product
+     // launch mv_flat2, 4 the hc up launch mv_hc_pre, 8 the rowsplit product, 16 the shared expert's pair with its SwiGLU); GGML_OPENCL_MV_Q8_R5G_NR=<4|8|16> rows a thread (4);
+@@ -1219,6 +1219,18 @@ struct ggml_backend_opencl_context {
+     bool r5g_q8_today = false;                   // the wrapper's second run: today's kernels only
+     int  r5g_q8_site  = -1;                      // the lever index of the site the first run took
+     std::vector<const ggml_tensor *> r5g_q8_outs;   // the tensors that site wrote
++    // GGML_OPENCL_FUSE_SHEXP2=1: the shared expert in two launches instead of three. The gate's dot
++    // (kernel_shexp_gate_add's) runs as one more work-group of the pair launch and leaves the gate in a
++    // scratch float; the down product's launch adds b + out * gate as each row's last statement. Both by
++    // the kernels of mul_mv_q8_0_r5g.cl (rows a thread and loads ahead as the _R5G_NR / _R5G_RA switches say).
++    // Lever index 9 of the r5g counters; under the check switch today's three launches run behind it.
++    bool   fuse_shexp2 = false;
++    cl_mem shx2_g      = nullptr;                // the gate: one float
++    int    shx2_stage  = 0;                      // 1 the pair launch is to take the gate's dot, 2 the down launch the gate-add
++    bool   shx2_done   = false;                  // the launch took it
++    const ggml_tensor * shx2_gw = nullptr;       // the gate row
++    const ggml_tensor * shx2_b  = nullptr;       // the row added to
++    const ggml_tensor * shx2_d  = nullptr;       // the chain's output
+     // GGML_OPENCL_GDN_GRF128=1: kernel_gated_delta_net_tg without -cl-intel-256-GRF-per-thread (it fits 128
+     // registers; the only 256-GRF kernel of a decode step otherwise). Under the verify switch the 256 build
+     // runs behind it and the op's output is compared.
+@@ -6717,7 +6729,8 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+             if (nr == 16 && ra == 2) {
+                 ra = 1;   // 16 rows with two steps ahead do not fit 128 registers (offline: scratch space)
+             }
+-            if (bits != 0) {
++            const bool shx2 = getenv("GGML_OPENCL_FUSE_SHEXP2") != nullptr && atoi(getenv("GGML_OPENCL_FUSE_SHEXP2")) != 0;
++            if (bits != 0 || shx2) {
+ #ifdef GGML_OPENCL_EMBED_KERNELS
+                 const std::string r5g_src {
+                     #include "mul_mv_q8_0_r5g.cl.h"
+@@ -6740,6 +6753,14 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                     if (e2 != CL_SUCCESS) backend_ctx->kernel_mul_mv_q8_0_f32_flat2_r5g = nullptr;
+                     if (e3 != CL_SUCCESS) backend_ctx->kernel_mul_mv_q8_0_f32_hcpre_r5g = nullptr;
+                     backend_ctx->mv_q8_r5g = bits; backend_ctx->mv_q8_r5g_nr = nr; backend_ctx->mv_q8_r5g_ra = ra;
++                    if (shx2 && e1 == CL_SUCCESS && e5 == CL_SUCCESS) {
++                        cl_int eg = CL_SUCCESS;
++                        backend_ctx->shx2_g = clCreateBuffer(backend_ctx->context, CL_MEM_READ_WRITE, 64, NULL, &eg);
++                        backend_ctx->fuse_shexp2 = eg == CL_SUCCESS && backend_ctx->shx2_g != nullptr;
++                    }
++                    if (shx2) {
++                        GGML_LOG_WARN("TAKEN src=opencl path=r5g shexp2=%d nr=%d ra=%d\n", (int) backend_ctx->fuse_shexp2, nr, ra);
++                    }
+                     CL_CHECK(clReleaseProgram(rp));
+                     GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT type=q8_0 path=r5g bits=%d nr=%d ra=%d ds=%d built=%d%d%d%d%d\n", bits, nr, ra, (int) ds,
+                                   e1 == CL_SUCCESS, e2 == CL_SUCCESS, e3 == CL_SUCCESS, e4 == CL_SUCCESS, e5 == CL_SUCCESS);
+@@ -20798,8 +20819,115 @@ static void ggml_cl_r5g_out_run(ggml_backend_t backend, const ggml_cgraph * g, i
+     }
+ }
+ // one line when the counts have moved, at the end of a graph
++// GGML_OPENCL_FUSE_SHEXP2: the shared expert of a decode step, nodes i .. i+7 = gate product, up product,
++// SwiGLU, down product, gate row product, sigmoid, mul, add, as two launches. -1: not that shape, nothing
++// ran. Else the count of nodes behind i that are done (7: the whole chain; 2, 1, 0: the pair arm's own
++// outcomes, the loop goes on behind them as it does without this switch).
++static int ggml_cl_r5g_shexp2(ggml_backend_t backend, ggml_cgraph * cgraph, int i) {
++    ggml_backend_opencl_context * ctx = (ggml_backend_opencl_context *) backend->context;
++    if (!ctx->fuse_shexp2 || ctx->r5g_q8_today || i + 7 >= cgraph->n_nodes) {
++        return -1;
++    }
++    ggml_tensor ** n = cgraph->nodes + i;
++    if (ggml_opencl_can_fuse_mv_pair(ctx, cgraph, i) != i + 1) {
++        return -1;
++    }
++    const ggml_tensor * glu = ggml_opencl_mv_pair_glu(ctx, cgraph, i);
++    ggml_tensor * dn = n[3];
++    if (glu == nullptr || glu != n[2] || dn->op != GGML_OP_MUL_MAT || dn->src[0]->type != GGML_TYPE_Q8_0 || dn->src[1] != glu ||
++        dn->type != GGML_TYPE_F32 || dn->ne[1] != 1 || dn->ne[2] != 1 || dn->ne[3] != 1 || dn->src[0]->ne[0] % 128 != 0 ||
++        n[0]->src[0]->ne[0] % 128 != 0) {
++        return -1;
++    }
++    const ggml_tensor * sa = nullptr, * sb = nullptr;
++    if (!ggml_opencl_can_fuse_shexp_gate_add(ctx, cgraph, i + 4, &sa, &sb) || sa != dn || n[4]->src[1] != n[0]->src[1]) {
++        return -1;
++    }
++    ggml_tensor * out = n[7];
++    for (int q = 0; q < 7; q++) {
++        if (sb == n[q]) {
++            return -1;
++        }
++    }
++    // the down launch writes the output while its other threads read the SwiGLU row and the weight
++    if (ggml_cl_tensors_overlap(out, glu) || ggml_cl_tensors_overlap(out, dn->src[0]) || ggml_nelements(out) != dn->ne[0]) {
++        return -1;
++    }
++    const bool verify = ctx->r5g_verify;
++    std::vector<uint8_t> keep;
++    if (verify) {
++        ggml_cl_r5g_read(ctx, out, ggml_nbytes(out), keep);   // the add may run in place of b
++    }
++    auto pair = [&]() {
++        ctx->mv_pair_on   = true;
++        ctx->mv_pair_used = false;
++        ctx->mv_pair_node = n[1];
++        ctx->mv_pair_glu  = glu;
++        ctx->mv_pair_glu_used = false;
++        const bool ok = ggml_cl_compute_forward(backend, n[0]);
++        GGML_ASSERT(ok);
++        ctx->mv_pair_on = false;
++    };
++    ctx->shx2_stage = 1;
++    ctx->shx2_gw    = n[4]->src[0];
++    ctx->shx2_done  = false;
++    pair();
++    ctx->shx2_stage = 0;
++    if (!ctx->mv_pair_glu_used) {
++        return ctx->mv_pair_used ? 1 : 0;
++    }
++    if (!ctx->shx2_done) {
++        return 2;
++    }
++    ctx->shx2_stage = 2;
++    ctx->shx2_b     = sb;
++    ctx->shx2_d     = out;
++    ctx->shx2_done  = false;
++    {
++        const bool ok = ggml_cl_compute_forward(backend, dn);
++        GGML_ASSERT(ok);
++    }
++    ctx->shx2_stage = 0;
++    if (!ctx->shx2_done) {
++        // the down product ran on another kernel: today's gate launch behind it
++        ggml_cl_shexp_gate_add_fused(backend, cgraph, i + 4, sa, sb);
++        return 7;
++    }
++    ctx->r5g_sites[9]++;
++    if (verify) {
++        static const char * const what[2] = { "out", "swiglu" };
++        std::vector<std::vector<uint8_t>> fu(2), ch(2);
++        ggml_cl_r5g_read(ctx, out, ggml_nbytes(out), fu[0]);
++        ggml_cl_r5g_read(ctx, glu, ggml_nbytes(glu), fu[1]);
++        ggml_cl_r5g_write(ctx, out, keep);
++        const int depth = ctx->r5g_q8_depth;
++        ctx->r5g_q8_depth = 1;
++        ctx->r5g_q8_today = true;
++        pair();
++        if (!ctx->mv_pair_glu_used) {
++            if (!ctx->mv_pair_used) {
++                const bool ok = ggml_cl_compute_forward(backend, n[1]);
++                GGML_ASSERT(ok);
++            }
++            const bool ok = ggml_cl_compute_forward(backend, n[2]);
++            GGML_ASSERT(ok);
++        }
++        {
++            const bool ok = ggml_cl_compute_forward(backend, dn);
++            GGML_ASSERT(ok);
++        }
++        ggml_cl_shexp_gate_add_fused(backend, cgraph, i + 4, sa, sb);
++        ctx->r5g_q8_today = false;
++        ctx->r5g_q8_depth = depth;
++        ggml_cl_r5g_read(ctx, out, ggml_nbytes(out), ch[0]);
++        ggml_cl_r5g_read(ctx, glu, ggml_nbytes(glu), ch[1]);
++        ggml_cl_r5g_judge(ctx, 9, "shexp2", i, fu, ch, what);
++    }
++    return 7;
++}
++
+ static void ggml_cl_r5g_tell(ggml_backend_opencl_context * ctx) {
+-    const uint64_t n = ctx->r5g_sites[0] + ctx->r5g_sites[1] + ctx->r5g_sites[2] + ctx->r5g_sites[3] + ctx->r5g_sites[4] + ctx->r5g_sites[5] + ctx->r5g_sites[6] + ctx->r5g_sites[7] + ctx->r5g_sites[8];
++    const uint64_t n = ctx->r5g_sites[0] + ctx->r5g_sites[1] + ctx->r5g_sites[2] + ctx->r5g_sites[3] + ctx->r5g_sites[4] + ctx->r5g_sites[5] + ctx->r5g_sites[6] + ctx->r5g_sites[7] + ctx->r5g_sites[8] + ctx->r5g_sites[9];
+     if (n == ctx->r5g_told || !(ctx->r5g_verify || ggml_cl_fuse_debug())) {
+         return;
+     }
+@@ -20820,6 +20948,10 @@ static void ggml_cl_r5g_tell(ggml_backend_opencl_context * ctx) {
+                       (unsigned long long) ctx->r5g_sites[5], (unsigned long long) ctx->r5g_checked[5], (unsigned long long) ctx->r5g_bad[5],
+                       (unsigned long long) ctx->r5g_sites[6], (unsigned long long) ctx->r5g_checked[6], (unsigned long long) ctx->r5g_bad[6]);
+     }
++    if (ctx->r5g_sites[9] != 0) {
++        GGML_LOG_WARN("R5G-COUNT shexp2 sites=%llu checked=%llu bad=%llu\n",
++                      (unsigned long long) ctx->r5g_sites[9], (unsigned long long) ctx->r5g_checked[9], (unsigned long long) ctx->r5g_bad[9]);
++    }
+ }
+ 
+ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+@@ -21178,6 +21310,21 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+                 }
+                 continue;   // no hit for the first: it ran alone, the loop goes on with the second
+             }
++            {
++                const int sx = ggml_cl_r5g_shexp2(backend, cgraph, i);
++                if (sx >= 0) {
++                    if (sx == 7) {
++                        if (ggml_cl_fuse_debug()) { GGML_LOG_INFO("ggml_opencl: fuse=shexp2 node=%d rows=%d\n", i, (int) node->ne[0]); }
++                        ggml_cl_ftrace_fused(backend_ctx, i, i + 7, "shexp2");
++                    } else if (sx == 2) {
++                        ggml_cl_ftrace_fused(backend_ctx, i, i + 2, "mv_pair_glu");
++                    } else if (sx == 1) {
++                        ggml_cl_ftrace_fused(backend_ctx, i, i + 1, "mv_pair");
++                    }
++                    i += sx;
++                    continue;
++                }
++            }
+             const int pj = ggml_opencl_can_fuse_mv_pair(backend_ctx, cgraph, i);
+             if (pj > i) {
+                 backend_ctx->mv_pair_on   = true;
+@@ -55518,7 +55665,7 @@ static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * sr
+                         const int  r5g_nr = backend_ctx->mv_q8_r5g_nr;
+                         const bool r5g_rs = (backend_ctx->mv_q8_r5g & 8) != 0 && !backend_ctx->r5g_q8_today &&
+                                             backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_r5g != nullptr && ne00 % 128 == 0;
+-                        const bool r5g_gl = (backend_ctx->mv_q8_r5g & 16) != 0 && !backend_ctx->r5g_q8_today &&
++                        const bool r5g_gl = ((backend_ctx->mv_q8_r5g & 16) != 0 || backend_ctx->shx2_stage == 1) && !backend_ctx->r5g_q8_today &&
+                                             backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_glu_r5g != nullptr && ne00 % 128 == 0;
+                         if (r5g_rs) {
+                             kw = backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_r5g;
+@@ -55557,10 +55704,29 @@ static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * sr
+                                 size_t ggws[2] = { (size_t) 32 * nslices, (size_t) ngroups };
+                                 size_t glws[2] = { (size_t) 32 * nslices, 1 };
+                                 if (r5g_gl) {
+-                                    ggws[1] = (size_t) CEIL_DIV(ne01, r5g_nr);
+-                                    backend_ctx->r5g_sites[8]++;
+-                                    backend_ctx->r5g_q8_site = 8;
+-                                    backend_ctx->r5g_q8_outs = { dst, pb, pg };
++                                    // the gate's dot of the shared expert as one more work-group (FUSE_SHEXP2)
++                                    const ggml_tensor * gwt = backend_ctx->shx2_stage == 1 ? backend_ctx->shx2_gw : nullptr;
++                                    const bool gate = gwt != nullptr && backend_ctx->shx2_g != nullptr && gwt->ne[0] == ne00 &&
++                                                      ne00 % 64 == 0 && ne00 <= 4096;
++                                    cl_mem   gwb = gate ? ((ggml_tensor_extra_cl *) gwt->extra)->data_device : extra1->data_device;
++                                    cl_ulong gwo = gate ? (cl_ulong) (((ggml_tensor_extra_cl *) gwt->extra)->offset + gwt->view_offs) : 0;
++                                    cl_mem   gob = gate ? backend_ctx->shx2_g : extrad->data_device;
++                                    int      gk  = gate ? (int) ne00 : 0;
++                                    int      nrg = (int) CEIL_DIV(ne01, r5g_nr);
++                                    CL_CHECK(clSetKernelArg(k3, 15, sizeof(cl_mem),   &gwb));
++                                    CL_CHECK(clSetKernelArg(k3, 16, sizeof(cl_ulong), &gwo));
++                                    CL_CHECK(clSetKernelArg(k3, 17, sizeof(cl_mem),   &gob));
++                                    CL_CHECK(clSetKernelArg(k3, 18, sizeof(int),      &gk));
++                                    CL_CHECK(clSetKernelArg(k3, 19, sizeof(int),      &nrg));
++                                    ggws[1] = (size_t) nrg + (gate ? 1 : 0);
++                                    if (gate) {
++                                        backend_ctx->shx2_done = true;
++                                    }
++                                    if ((backend_ctx->mv_q8_r5g & 16) != 0) {
++                                        backend_ctx->r5g_sites[8]++;
++                                        backend_ctx->r5g_q8_site = 8;
++                                        backend_ctx->r5g_q8_outs = { dst, pb, pg };
++                                    }
+                                 }
+                                 backend_ctx->enqueue_ndrange_kernel(k3, 2, ggws, glws, dst);
+                                 backend_ctx->mv_pair_used = true;
+@@ -55789,7 +55955,7 @@ static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * sr
+             }
+ 
+             // round 5 lane G: the flat product of one column by kernel_mul_mv_q8_0_f32_flat_r5g
+-            if ((backend_ctx->mv_q8_r5g & 1) != 0 && !backend_ctx->r5g_q8_today && backend_ctx->gpu_family == INTEL &&
++            if (((backend_ctx->mv_q8_r5g & 1) != 0 || backend_ctx->shx2_stage == 2) && !backend_ctx->r5g_q8_today && backend_ctx->gpu_family == INTEL &&
+                 backend_ctx->kernel_mul_mv_q8_0_f32_flat_r5g != nullptr && !backend_ctx->mv_epi_on && !backend_ctx->mv_pre_on &&
+                 src1t == GGML_TYPE_F32 && ne11 == 1 && ne12 == 1 && ne13 == 1 && ne02 == 1 && ne03 == 1 && ne00 % 128 == 0 &&
+                 src0->view_offs == 0 && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_cl_is_q8_0_soa(src0) &&
+@@ -55812,13 +55978,36 @@ static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * sr
+                 CL_CHECK(clSetKernelArg(k5,  8, sizeof(cl_ulong), &offsetd));
+                 CL_CHECK(clSetKernelArg(k5,  9, sizeof(int),      &ne00));
+                 CL_CHECK(clSetKernelArg(k5, 10, sizeof(int),      &ne01));
++                {
++                    // the shared expert's gate-add as the rows' last statement (FUSE_SHEXP2)
++                    const ggml_tensor * gb = backend_ctx->shx2_b, * gd = backend_ctx->shx2_d;
++                    const bool ga = backend_ctx->shx2_stage == 2 && backend_ctx->shx2_g != nullptr && gb != nullptr && gd != nullptr &&
++                                    bias_h == 0 && ggml_nelements(gd) == ne01 && ggml_nelements(gb) == ne01;
++                    cl_mem   gg  = ga ? backend_ctx->shx2_g : extrad->data_device;
++                    cl_mem   gbb = ga ? ((ggml_tensor_extra_cl *) gb->extra)->data_device : extrad->data_device;
++                    cl_ulong gbo = ga ? (cl_ulong) (((ggml_tensor_extra_cl *) gb->extra)->offset + gb->view_offs) : 0;
++                    cl_mem   gdb = ga ? ((ggml_tensor_extra_cl *) gd->extra)->data_device : extrad->data_device;
++                    cl_ulong gdo = ga ? (cl_ulong) (((ggml_tensor_extra_cl *) gd->extra)->offset + gd->view_offs) : 0;
++                    int      gai = ga ? 1 : 0;
++                    CL_CHECK(clSetKernelArg(k5, 11, sizeof(cl_mem),   &gg));
++                    CL_CHECK(clSetKernelArg(k5, 12, sizeof(cl_mem),   &gbb));
++                    CL_CHECK(clSetKernelArg(k5, 13, sizeof(cl_ulong), &gbo));
++                    CL_CHECK(clSetKernelArg(k5, 14, sizeof(cl_mem),   &gdb));
++                    CL_CHECK(clSetKernelArg(k5, 15, sizeof(cl_ulong), &gdo));
++                    CL_CHECK(clSetKernelArg(k5, 16, sizeof(int),      &gai));
++                    if (ga) {
++                        backend_ctx->shx2_done = true;
++                    }
++                }
+                 const int r5g_nr = backend_ctx->mv_q8_r5g_nr;
+                 size_t g5[1] = { (size_t) ((ne01 + r5g_nr - 1) / r5g_nr) * 16 };
+                 size_t l5[1] = { 16 };
+                 backend_ctx->enqueue_ndrange_kernel(k5, 1, g5, l5, dst);
+-                backend_ctx->r5g_sites[3]++;
+-                backend_ctx->r5g_q8_site = 3;
+-                backend_ctx->r5g_q8_outs = { dst };
++                if ((backend_ctx->mv_q8_r5g & 1) != 0) {
++                    backend_ctx->r5g_sites[3]++;
++                    backend_ctx->r5g_q8_site = 3;
++                    backend_ctx->r5g_q8_outs = { dst };
++                }
+                 return;
+             }
+ 
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_r5g.cl b/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_r5g.cl
+index 92852a5..8d71dfa 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_r5g.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_r5g.cl
+@@ -121,11 +121,22 @@ kernel void kernel_mul_mv_q8_0_f32_flat_r5g(
+     global char * dst,
+     ulong         offsetd,
+     int           ne00,
+-    int           ne01)
++    int           ne01,
++    global const float * shx2_g,      // the shared expert's gate (one float, the pair launch wrote it)
++    global const char  * shx2_b,      // the row the gated product is added to
++    ulong         shx2_offb,
++    global char * shx2_dst,
++    ulong         shx2_offd,
++    int           shx2)               // 1: also dst2[row] = b[row] + out[row] * gate (kernel_shexp_gate_add's statement;
++                                      // the product goes through an xor with a zero the compiler does not know, so it
++                                      // stays a product of its own as the volatile there does, without stack space)
+ {
+     global const float * y  = (global const float *) (src1 + offset1);
+     global const float * bf = (global const float *) ((global const char *) bias + offsetb);
+     global float * o = (global float *) (dst + offsetd);
++    global const float * bb = (global const float *) (shx2_b + shx2_offb);
++    global float * o2 = (global float *) (shx2_dst + shx2_offd);
++    const float gv = shx2 ? shx2_g[0] : 0.0f;
+ 
+     const int nb = ne00/QK;
+     const int first_row = (int) get_group_id(0) * Q8_NR;
+@@ -145,7 +156,10 @@ kernel void kernel_mul_mv_q8_0_f32_flat_r5g(
+ #undef WD
+ 
+ #define R_OUT(r) { const float t = sub_group_reduce_add(s##r); \
+-    if (get_sub_group_local_id() == 0 && first_row + r < ne01) { o[first_row + r] = has_bias ? t + bf[first_row + r] : t; } }
++    if (get_sub_group_local_id() == 0 && first_row + r < ne01) { \
++        const float v = has_bias ? t + bf[first_row + r] : t; \
++        o[first_row + r] = v; \
++        if (shx2) { const float p = as_float(as_uint(v * gv) ^ ((uint) shx2 >> 1)); o2[first_row + r] = bb[first_row + r] + p; } } }
+     ROWS(R_OUT)
+ #undef R_OUT
+ }
+@@ -393,10 +407,51 @@ kernel void kernel_mul_mv_q8_0_f32_rowsplit_glu_r5g(
+     ulong         offsetd_g,
+     int           ne01,
+     int           nb_row,     // q8_0 blocks a weight row
+-    int           nblocks)    // blocks a slice
++    int           nblocks,    // blocks a slice
++    global const char * shx2_w,   // the shared expert's gate row (f32, shx2_k values), read by the work-groups behind the rows'
++    ulong         shx2_offw,
++    global float * shx2_g,        // the gate, one float
++    int           shx2_k,
++    int           n_row_groups)   // work-groups (dimension 1) that hold rows; one more computes the gate
+ {
+     global const float * y = (global const float *) (src1 + offset1);
+ 
++    local float red[1024];
++    if ((int) get_group_id(1) >= n_row_groups) {
++        // kernel_shexp_gate_add's dot, statement by statement: lane v of shx2_k/4 takes a float4 product,
++        // 16 neighbours are summed as a tree, the 16-lane sums are added in order from 0. A work-item
++        // here stands for the lanes v = local id, local id + local size, ...
++        global const float * w = (global const float *) (shx2_w + shx2_offw);
++        const uint lane = get_local_id(0);
++        const uint W    = get_local_size(0);
++        const uint V    = (uint) shx2_k / 4;
++        for (uint v = lane; v < V; v += W) {
++            const float4 wv = vload4(v, w);
++            const float4 xv = vload4(v, y);
++            float acc = 0.0f;
++            acc += wv.s0*xv.s0 + wv.s1*xv.s1 + wv.s2*xv.s2 + wv.s3*xv.s3;
++            red[v] = acc;
++        }
++        barrier(CLK_LOCAL_MEM_FENCE);
++        const uint l16 = lane & 15u;
++        for (uint s = 8; s > 0; s >>= 1) {
++            if (l16 < s) {
++                for (uint v = lane; v < V; v += W) {
++                    red[v] += red[v + s];
++                }
++            }
++            barrier(CLK_LOCAL_MEM_FENCE);
++        }
++        if (lane == 0) {
++            float sum = 0.0f;
++            for (uint q = 0; q < V; q += 16) {
++                sum += red[q];
++            }
++            shx2_g[0] = 1.0f / (1.0f + exp(-sum));
++        }
++        return;
++    }
++
+     const int sg_all = get_sub_group_id();
+     const int nsg    = get_num_sub_groups() / 2;
+     const int second = sg_all >= nsg;
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 0a37795..4e4a426 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -4799,6 +4799,66 @@ struct test_shexp_gate_add : public test_case {
+     }
+ };
+ 
++// the shared expert of a decode step whole: gate and up product of one column, SwiGLU, the down product,
++// out = b + down * sigmoid(w . x). OpenCL: three launches (mv_pair_glu, the down product, shexp_gate_add);
++// two with GGML_OPENCL_FUSE_SHEXP2=1.
++struct test_shexp_chain : public test_case {
++    const int64_t k;
++    const int64_t n;
++
++    std::string vars() override {
++        return VARS_TO_STR2(k, n);
++    }
++
++    test_shexp_chain(int64_t k = 2048, int64_t n = 512) : k(k), n(n) {}
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "SHEXP_CHAIN";
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    double max_nmse_err() override {
++        return 1e-4;
++    }
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * wg = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, n);
++        ggml_set_name(wg, "wg");
++        ggml_tensor * wu = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, n);
++        ggml_set_name(wu, "wu");
++        ggml_tensor * wd = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n, k);
++        ggml_set_name(wd, "wd");
++        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
++        ggml_set_name(w, "w");
++        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
++        ggml_set_param(x);
++        ggml_set_name(x, "x");
++        ggml_tensor * b0 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
++        ggml_set_name(b0, "b0");
++        ggml_tensor * b = ggml_scale(ctx, b0, 1.5f);   // a computed row, as the routed experts' sum
++        ggml_tensor * g = ggml_mul_mat(ctx, wg, x);
++        ggml_tensor * u = ggml_mul_mat(ctx, wu, x);
++        ggml_tensor * h = ggml_swiglu_split(ctx, g, u);
++        ggml_tensor * d = ggml_mul_mat(ctx, wd, h);
++        ggml_tensor * gate = ggml_sigmoid(ctx, ggml_mul_mat(ctx, w, x));
++        ggml_tensor * out  = ggml_add(ctx, b, ggml_mul(ctx, d, gate));
++        ggml_set_name(out, "out");
++        return out;
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
++            if (strcmp(ggml_get_name(t), "w") == 0) {
++                init_tensor_uniform(t, -0.06f, 0.06f);   // the dot stays where the sigmoid is not flat
++            } else {
++                init_tensor_uniform(t);
++            }
++        }
++    }
++};
++
+ struct test_scale : public test_case {
+     const ggml_type type;
+     const std::array<int64_t, 4> ne;
+@@ -18344,6 +18404,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_shexp_gate_add(1280, 5000, true));
+     test_cases.emplace_back(new test_shexp_gate_add(960, 960, false));     // K below the arm
+     test_cases.emplace_back(new test_shexp_gate_add(2000, 2000, false));   // K no multiple of 64
++    test_cases.emplace_back(new test_shexp_chain(2048, 512));
++    test_cases.emplace_back(new test_shexp_chain(4096, 512));
++    test_cases.emplace_back(new test_shexp_chain(2048, 480));    // rows no multiple of 128 for the down product: today's gate launch
++    test_cases.emplace_back(new test_shexp_chain(2048, 2048));
++    test_cases.emplace_back(new test_shexp_chain(1024, 256));
++    test_cases.emplace_back(new test_shexp_chain(2048, 64));     // rows below the pair arm
+     test_cases.emplace_back(new test_scale(GGML_TYPE_F32, {10, 10, 10, 10}, 2.0f, 1.0f));
+     test_cases.emplace_back(new test_scale(GGML_TYPE_F32, {10, 10, 10, 10}, 2.0f, 1.0f, true)); // inplace test
+     test_cases.emplace_back(new test_scale(GGML_TYPE_F32, {100, 10, 10, 10}, 2.0f, 1.0f));
+-- 
+2.39.5
+

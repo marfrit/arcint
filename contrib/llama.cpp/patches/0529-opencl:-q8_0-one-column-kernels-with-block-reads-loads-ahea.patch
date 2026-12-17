@@ -1,0 +1,853 @@
+From 5995172a18bc2ae2f5899087c7be1b9104b1a3f1 Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sun, 13 Dec 2026 18:01:10 +0100
+Subject: [PATCH 12] opencl: q8_0 one-column kernels with block reads, loads ahead and 4/8/16 rows a thread (xe-gap round 5, lane G)
+
+kernels/mul_mv_q8_0_r5g.cl: flat, flat2, hcpre, rowsplit, rowsplit_glu in the block-read form.
+GGML_OPENCL_MV_Q8_R5G=<bits> picks the sites (1 flat, 2 flat2, 4 hc up, 8 rowsplit, 16 shared expert pair),
+_R5G_NR=<4|8|16> the rows a thread, _R5G_RA=<0|1|2> the steps a load runs ahead, _R5G_DS=1 the scales of a
+step by one load. Default off. GGML_OPENCL_R5G_CHECK=1 (= _R5G_VERIFY) runs todays kernel behind each
+taken site on the same inputs and compares the bytes (R5G-COUNT, R5G-VERIFY lines).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EWpfhDgYNA21tETDP9ueBE
+
+---
+ ggml/src/ggml-opencl/CMakeLists.txt             |   1 +
+ ggml/src/ggml-opencl/ggml-opencl.cpp            | 243 ++++++++++++-
+ ggml/src/ggml-opencl/kernels/mul_mv_q8_0_r5g.cl | 454 ++++++++++++++++++++++++
+ 3 files changed, 690 insertions(+), 8 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/CMakeLists.txt b/ggml/src/ggml-opencl/CMakeLists.txt
+index e7a5333..c72c792 100644
+--- a/ggml/src/ggml-opencl/CMakeLists.txt
++++ b/ggml/src/ggml-opencl/CMakeLists.txt
+@@ -453,6 +453,7 @@ set(GGML_OPENCL_KERNELS
+     gated_delta_net
+     gated_delta_net_intel
+     gdn_glue_r5g
++    mul_mv_q8_0_r5g
+     flash_attn_dpas
+     flash_attn_dpas2
+     flash_attn_port
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 30b5e7b..03c9649 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -1198,9 +1198,33 @@ struct ggml_backend_opencl_context {
+     bool gdn_k1_snap   = false;                  // kernel_gated_delta_net_tg built with -DGDN_K1_SNAP
+     cl_kernel kernel_gdn_conv_r5g = nullptr;
+     cl_kernel kernel_rms_norm_mul_sigmul_r5g = nullptr;
+-    uint64_t r5g_sites[3] = { 0, 0, 0 };         // taken sites: conv, cpy1, out
+-    uint64_t r5g_checked[3] = { 0, 0, 0 };       // of them, verified against the chain
+-    uint64_t r5g_bad[3] = { 0, 0, 0 };           // of those, sites with a differing byte
++    uint64_t r5g_sites[9] = { 0, 0, 0, 0, 0, 0, 0, 0, 0 };     // taken sites: conv, cpy1, out, q8 flat, flat2, hcpre, gdn 128 GRF, q8 rowsplit, rowsplit_glu
++    uint64_t r5g_checked[9] = { 0, 0, 0, 0, 0, 0, 0, 0, 0 };   // of them, verified against today's chain or kernel
++    uint64_t r5g_bad[9] = { 0, 0, 0, 0, 0, 0, 0, 0, 0 };       // of those, sites with a differing byte
++    // the q8_0 one-column kernels of kernels/mul_mv_q8_0_r5g.cl (block reads everywhere, loads ahead, more rows a
++    // thread). GGML_OPENCL_MV_Q8_R5G=<bits>: the sites that take them (1 the flat product, 2 the two-product
++    // launch mv_flat2, 4 the hc up launch mv_hc_pre, 8 the rowsplit product, 16 the shared expert's pair with its SwiGLU); GGML_OPENCL_MV_Q8_R5G_NR=<4|8|16> rows a thread (4);
++    // GGML_OPENCL_MV_Q8_R5G_RA=<0|1|2> steps a load runs ahead of its use (0); GGML_OPENCL_MV_Q8_R5G_DS=1 a step's
++    // scales of a row by one load instead of a gather. GGML_OPENCL_R5G_VERIFY=1 runs
++    // today's kernel behind each taken site on the same inputs and compares the bytes.
++    int  mv_q8_r5g = 0;
++    int  mv_q8_r5g_nr = 4;
++    int  mv_q8_r5g_ra = 0;
++    cl_kernel kernel_mul_mv_q8_0_f32_flat_r5g  = nullptr;
++    cl_kernel kernel_mul_mv_q8_0_f32_flat2_r5g = nullptr;
++    cl_kernel kernel_mul_mv_q8_0_f32_hcpre_r5g = nullptr;
++    cl_kernel kernel_mul_mv_q8_0_f32_rowsplit_r5g = nullptr;
++    cl_kernel kernel_mul_mv_q8_0_f32_rowsplit_glu_r5g = nullptr;
++    int  r5g_q8_depth = 0;                       // inside the verify wrapper of MUL_MAT
++    bool r5g_q8_today = false;                   // the wrapper's second run: today's kernels only
++    int  r5g_q8_site  = -1;                      // the lever index of the site the first run took
++    std::vector<const ggml_tensor *> r5g_q8_outs;   // the tensors that site wrote
++    // GGML_OPENCL_GDN_GRF128=1: kernel_gated_delta_net_tg without -cl-intel-256-GRF-per-thread (it fits 128
++    // registers; the only 256-GRF kernel of a decode step otherwise). Under the verify switch the 256 build
++    // runs behind it and the op's output is compared.
++    bool gdn_grf128 = false;
++    bool gdn_ref_once = false;
++    cl_kernel kernel_gdn_intel_tg_ref = nullptr;
+     uint64_t r5g_told = 0;
+     int  fuse_0049 = 7;                          // patch 0049's fusions, a bit each: 1 rms_norm + scale, 2 ssm_conv + silu,
+                                                  // 4 sigmoid + mul (GGML_OPENCL_FUSE_0049=<mask>; 0: off)
+@@ -6683,6 +6707,48 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+             }
+         }
+ 
++        if (backend_ctx->gpu_family == INTEL) {
++            // round 5 lane G (kernels/mul_mv_q8_0_r5g.cl), built only when asked for
++            int bits = 0, nr = 4, ra = 0;
++            if (const char * e = getenv("GGML_OPENCL_MV_Q8_R5G"))    { bits = atoi(e) & 31; }
++            if (const char * e = getenv("GGML_OPENCL_MV_Q8_R5G_NR")) { const int v = atoi(e); if (v == 4 || v == 8 || v == 16) nr = v; }
++            if (const char * e = getenv("GGML_OPENCL_MV_Q8_R5G_RA")) { const int v = atoi(e); if (v >= 0 && v <= 2) ra = v; }
++            const bool ds = getenv("GGML_OPENCL_MV_Q8_R5G_DS") != nullptr && atoi(getenv("GGML_OPENCL_MV_Q8_R5G_DS")) != 0;
++            if (nr == 16 && ra == 2) {
++                ra = 1;   // 16 rows with two steps ahead do not fit 128 registers (offline: scratch space)
++            }
++            if (bits != 0) {
++#ifdef GGML_OPENCL_EMBED_KERNELS
++                const std::string r5g_src {
++                    #include "mul_mv_q8_0_r5g.cl.h"
++                };
++#else
++                const std::string r5g_src = read_file("mul_mv_q8_0_r5g.cl");
++#endif
++                const std::string r5g_opts = compile_opts + " -DQ8_NR=" + std::to_string(nr) + (ra != 0 ? " -DQ8_RA=" + std::to_string(ra) : std::string()) + (ds ? " -DQ8_DS=1" : "");
++                cl_program rp = build_program_from_source_optional(backend_ctx, r5g_src.c_str(), r5g_opts);
++                if (rp != nullptr) {
++                    cl_int e1 = CL_SUCCESS, e2 = CL_SUCCESS, e3 = CL_SUCCESS, e4 = CL_SUCCESS, e5 = CL_SUCCESS;
++                    backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_r5g     = clCreateKernel(rp, "kernel_mul_mv_q8_0_f32_rowsplit_r5g", &e4);
++                    backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_glu_r5g = clCreateKernel(rp, "kernel_mul_mv_q8_0_f32_rowsplit_glu_r5g", &e5);
++                    if (e4 != CL_SUCCESS) backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_r5g = nullptr;
++                    if (e5 != CL_SUCCESS) backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_glu_r5g = nullptr;
++                    backend_ctx->kernel_mul_mv_q8_0_f32_flat_r5g  = clCreateKernel(rp, "kernel_mul_mv_q8_0_f32_flat_r5g", &e1);
++                    backend_ctx->kernel_mul_mv_q8_0_f32_flat2_r5g = clCreateKernel(rp, "kernel_mul_mv_q8_0_f32_flat2_r5g", &e2);
++                    backend_ctx->kernel_mul_mv_q8_0_f32_hcpre_r5g = clCreateKernel(rp, "kernel_mul_mv_q8_0_f32_hcpre_r5g", &e3);
++                    if (e1 != CL_SUCCESS) backend_ctx->kernel_mul_mv_q8_0_f32_flat_r5g = nullptr;
++                    if (e2 != CL_SUCCESS) backend_ctx->kernel_mul_mv_q8_0_f32_flat2_r5g = nullptr;
++                    if (e3 != CL_SUCCESS) backend_ctx->kernel_mul_mv_q8_0_f32_hcpre_r5g = nullptr;
++                    backend_ctx->mv_q8_r5g = bits; backend_ctx->mv_q8_r5g_nr = nr; backend_ctx->mv_q8_r5g_ra = ra;
++                    CL_CHECK(clReleaseProgram(rp));
++                    GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT type=q8_0 path=r5g bits=%d nr=%d ra=%d ds=%d built=%d%d%d%d%d\n", bits, nr, ra, (int) ds,
++                                  e1 == CL_SUCCESS, e2 == CL_SUCCESS, e3 == CL_SUCCESS, e4 == CL_SUCCESS, e5 == CL_SUCCESS);
++                } else {
++                    GGML_LOG_WARN("ggml_opencl: mul_mv_q8_0_r5g.cl not built; GGML_OPENCL_MV_Q8_R5G stays off\n");
++                }
++            }
++        }
++
+         CL_CHECK((backend_ctx->kernel_mul_mv_q8_0_f32_flat = clCreateKernel(backend_ctx->program_mul_mv_q8_0_f32_flat, "kernel_mul_mv_q8_0_f32_flat", &err), err));
+         CL_CHECK((backend_ctx->kernel_mul_mv_q8_0_f32_splitk = clCreateKernel(backend_ctx->program_mul_mv_q8_0_f32_flat, "kernel_mul_mv_q8_0_f32_splitk", &err), err));
+         if (backend_ctx->gpu_family == INTEL) {
+@@ -14712,6 +14778,9 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
+         if (const char * env = getenv("GGML_OPENCL_R5G_VERIFY")) {
+             backend_ctx->r5g_verify = atoi(env) != 0;
+         }
++        if (const char * env = getenv("GGML_OPENCL_R5G_CHECK")) {   // the same switch under the check modes' name
++            backend_ctx->r5g_verify = backend_ctx->r5g_verify || atoi(env) != 0;
++        }
+         if (backend_ctx->fuse_gdn_conv != 0 || backend_ctx->fuse_gdn_cpy1 || backend_ctx->fuse_gdn_out) {
+             GGML_LOG_WARN("TAKEN src=opencl path=r5g gdn_conv=%d gdn_cpy1=%d gdn_out=%d verify=%d kernels conv=%d out=%d k1snap=%d\n",
+                           backend_ctx->fuse_gdn_conv, (int) backend_ctx->fuse_gdn_cpy1, (int) backend_ctx->fuse_gdn_out,
+@@ -20715,7 +20784,7 @@ static void ggml_cl_r5g_out_run(ggml_backend_t backend, const ggml_cgraph * g, i
+ }
+ // one line when the counts have moved, at the end of a graph
+ static void ggml_cl_r5g_tell(ggml_backend_opencl_context * ctx) {
+-    const uint64_t n = ctx->r5g_sites[0] + ctx->r5g_sites[1] + ctx->r5g_sites[2];
++    const uint64_t n = ctx->r5g_sites[0] + ctx->r5g_sites[1] + ctx->r5g_sites[2] + ctx->r5g_sites[3] + ctx->r5g_sites[4] + ctx->r5g_sites[5] + ctx->r5g_sites[6] + ctx->r5g_sites[7] + ctx->r5g_sites[8];
+     if (n == ctx->r5g_told || !(ctx->r5g_verify || ggml_cl_fuse_debug())) {
+         return;
+     }
+@@ -20724,6 +20793,18 @@ static void ggml_cl_r5g_tell(ggml_backend_opencl_context * ctx) {
+                   (unsigned long long) ctx->r5g_sites[0], (unsigned long long) ctx->r5g_checked[0], (unsigned long long) ctx->r5g_bad[0],
+                   (unsigned long long) ctx->r5g_sites[1], (unsigned long long) ctx->r5g_checked[1], (unsigned long long) ctx->r5g_bad[1],
+                   (unsigned long long) ctx->r5g_sites[2], (unsigned long long) ctx->r5g_checked[2], (unsigned long long) ctx->r5g_bad[2]);
++    if (ctx->r5g_sites[7] + ctx->r5g_sites[8] != 0) {
++        GGML_LOG_WARN("R5G-COUNT q8_rowsplit sites=%llu checked=%llu bad=%llu | q8_rowsplit_glu sites=%llu checked=%llu bad=%llu\n",
++                      (unsigned long long) ctx->r5g_sites[7], (unsigned long long) ctx->r5g_checked[7], (unsigned long long) ctx->r5g_bad[7],
++                      (unsigned long long) ctx->r5g_sites[8], (unsigned long long) ctx->r5g_checked[8], (unsigned long long) ctx->r5g_bad[8]);
++    }
++    if (ctx->r5g_sites[3] + ctx->r5g_sites[4] + ctx->r5g_sites[5] + ctx->r5g_sites[6] != 0) {
++        GGML_LOG_WARN("R5G-COUNT q8_flat sites=%llu checked=%llu bad=%llu | q8_flat2 sites=%llu checked=%llu bad=%llu | q8_hcpre sites=%llu checked=%llu bad=%llu | gdn_grf128 sites=%llu checked=%llu bad=%llu\n",
++                      (unsigned long long) ctx->r5g_sites[3], (unsigned long long) ctx->r5g_checked[3], (unsigned long long) ctx->r5g_bad[3],
++                      (unsigned long long) ctx->r5g_sites[4], (unsigned long long) ctx->r5g_checked[4], (unsigned long long) ctx->r5g_bad[4],
++                      (unsigned long long) ctx->r5g_sites[5], (unsigned long long) ctx->r5g_checked[5], (unsigned long long) ctx->r5g_bad[5],
++                      (unsigned long long) ctx->r5g_sites[6], (unsigned long long) ctx->r5g_checked[6], (unsigned long long) ctx->r5g_bad[6]);
++    }
+ }
+ 
+ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+@@ -52516,7 +52597,60 @@ static bool ggml_cl_mul_mat_q8_2d(ggml_backend_opencl_context * backend_ctx, con
+     return true;
+ }
+ 
++static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
++// round 5 lane G: MUL_MAT under GGML_OPENCL_R5G_VERIFY. A q8_0 product that one of the r5g kernels took is run
++// again by today's kernels on the same inputs and the outputs are compared; today's bytes stay in the graph.
++// The same inputs: the fusion flags are put back, and so are the bytes of every tensor the launch may write
++// (an output may lie over an input: the hc mix over its streams).
+ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
++    ggml_backend_opencl_context * ctx = (ggml_backend_opencl_context *) backend->context;
++    if (!ctx->r5g_verify || ctx->mv_q8_r5g == 0 || ctx->r5g_q8_depth != 0 || src0 == nullptr || src0->type != GGML_TYPE_Q8_0) {
++        ggml_cl_mul_mat_inner(backend, src0, src1, dst);
++        return;
++    }
++    const bool f_bias_on = ctx->mm_bias_on, f_bias_used = ctx->mm_bias_used, f_pair = ctx->mv_pair_used, f_pair_glu = ctx->mv_pair_glu_used;
++    const bool f_pre_used = ctx->mv_pre_used, f_pre_mir = ctx->mv_pre_mirrored, f_flat2 = ctx->mv_flat2_used, f_epi = ctx->mv_epi_used;
++    const ggml_tensor * f_mir_of = ctx->mv_col_mirror_of;
++    std::vector<const ggml_tensor *> cand = { dst };
++    if (ctx->mv_flat2_node != nullptr)  { cand.push_back(ctx->mv_flat2_node); }
++    if (ctx->mv_flat2_node != nullptr && ctx->mv_flat2_node2 != nullptr) { cand.push_back(ctx->mv_flat2_node2); }
++    if (ctx->mv_pre_on && ctx->mv_pre_node != nullptr) { cand.push_back(ctx->mv_pre_node); }
++    if (ctx->mv_epi_on) { cand.push_back(ctx->mv_epi_scaled); cand.push_back(ctx->mv_epi_act); }
++    if (ctx->mv_pair_on && ctx->mv_pair_node != nullptr) {
++        cand.push_back(ctx->mv_pair_node);
++        if (ctx->mv_pair_glu != nullptr) cand.push_back(ctx->mv_pair_glu);
++    }
++    std::vector<std::vector<uint8_t>> before(cand.size());
++    for (size_t t = 0; t < cand.size(); t++) {
++        if (cand[t] != nullptr && cand[t]->extra != nullptr) ggml_cl_r5g_read(ctx, cand[t], ggml_nbytes(cand[t]), before[t]);
++    }
++    ctx->r5g_q8_depth = 1;
++    ctx->r5g_q8_site  = -1;
++    ctx->r5g_q8_outs.clear();
++    ggml_cl_mul_mat_inner(backend, src0, src1, dst);
++    const int site = ctx->r5g_q8_site;
++    if (site >= 3 && site <= 8 && !ctx->r5g_q8_outs.empty()) {
++        static const char * const what[3] = { "out0", "out1", "out2" };
++        static const char * const name[6] = { "q8_flat", "q8_flat2", "q8_hcpre", "-", "q8_rowsplit", "q8_rowsplit_glu" };
++        const std::vector<const ggml_tensor *> outs = ctx->r5g_q8_outs;
++        std::vector<std::vector<uint8_t>> fu(outs.size()), ch(outs.size());
++        for (size_t t = 0; t < outs.size(); t++) ggml_cl_r5g_read(ctx, outs[t], ggml_nbytes(outs[t]), fu[t]);
++        ctx->mm_bias_on = f_bias_on; ctx->mm_bias_used = f_bias_used; ctx->mv_pair_used = f_pair; ctx->mv_pair_glu_used = f_pair_glu;
++        ctx->mv_pre_used = f_pre_used; ctx->mv_pre_mirrored = f_pre_mir; ctx->mv_flat2_used = f_flat2; ctx->mv_epi_used = f_epi;
++        ctx->mv_col_mirror_of = f_mir_of;
++        for (size_t t = 0; t < cand.size(); t++) {
++            if (!before[t].empty()) ggml_cl_r5g_write(ctx, cand[t], before[t]);
++        }
++        ctx->r5g_q8_today = true;
++        ggml_cl_mul_mat_inner(backend, src0, src1, dst);
++        ctx->r5g_q8_today = false;
++        for (size_t t = 0; t < outs.size(); t++) ggml_cl_r5g_read(ctx, outs[t], ggml_nbytes(outs[t]), ch[t]);
++        ggml_cl_r5g_judge(ctx, site, name[site - 3], -1, fu, ch, what);
++    }
++    ctx->r5g_q8_depth = 0;
++}
++
++static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+     GGML_ASSERT(src0);
+     GGML_ASSERT(src0->extra);
+     GGML_ASSERT(src1);
+@@ -55365,6 +55499,15 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+                         const int nb_slice = nblocks / nslices;
+                         cl_kernel kw = ((backend_ctx->mv_q8_br & 2) != 0 && backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_br != nullptr && ne00 % 128 == 0)
+                                      ? backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_br : backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit;
++                        // round 5 lane G: the same launches (the same slices) with loads ahead and Q8_NR rows a work-group
++                        const int  r5g_nr = backend_ctx->mv_q8_r5g_nr;
++                        const bool r5g_rs = (backend_ctx->mv_q8_r5g & 8) != 0 && !backend_ctx->r5g_q8_today &&
++                                            backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_r5g != nullptr && ne00 % 128 == 0;
++                        const bool r5g_gl = (backend_ctx->mv_q8_r5g & 16) != 0 && !backend_ctx->r5g_q8_today &&
++                                            backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_glu_r5g != nullptr && ne00 % 128 == 0;
++                        if (r5g_rs) {
++                            kw = backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_r5g;
++                        }
+                         cl_mem bias_b = extrad->data_device; cl_ulong bias_o = offsetd; int bias_h = 0;
+                         if (backend_ctx->mm_bias_on && ne01 == backend_ctx->mm_bias_n) {
+                             bias_b = backend_ctx->mm_bias_buf; bias_o = backend_ctx->mm_bias_off; bias_h = 1;
+@@ -55380,7 +55523,7 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+                             if (pg != nullptr && 2 * nslices <= sg_max && (size_t) 32 * nslices <= backend_ctx->max_workgroup_size) {
+                                 ggml_tensor_extra_cl * edg = (ggml_tensor_extra_cl *) pg->extra;
+                                 const cl_ulong offsetd_g = edg->offset + pg->view_offs;
+-                                cl_kernel k3 = backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_glu;
++                                cl_kernel k3 = r5g_gl ? backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_glu_r5g : backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_glu;
+                                 CL_CHECK(clSetKernelArg(k3,  0, sizeof(cl_mem),   &extra0_q8_0->q));
+                                 CL_CHECK(clSetKernelArg(k3,  1, sizeof(cl_mem),   &extra0_q8_0->d));
+                                 CL_CHECK(clSetKernelArg(k3,  2, sizeof(cl_mem),   &eb->q));
+@@ -55398,6 +55541,12 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+                                 CL_CHECK(clSetKernelArg(k3, 14, sizeof(int),      &nb_slice));
+                                 size_t ggws[2] = { (size_t) 32 * nslices, (size_t) ngroups };
+                                 size_t glws[2] = { (size_t) 32 * nslices, 1 };
++                                if (r5g_gl) {
++                                    ggws[1] = (size_t) CEIL_DIV(ne01, r5g_nr);
++                                    backend_ctx->r5g_sites[8]++;
++                                    backend_ctx->r5g_q8_site = 8;
++                                    backend_ctx->r5g_q8_outs = { dst, pb, pg };
++                                }
+                                 backend_ctx->enqueue_ndrange_kernel(k3, 2, ggws, glws, dst);
+                                 backend_ctx->mv_pair_used = true;
+                                 backend_ctx->mv_pair_glu_used = true;
+@@ -55477,6 +55626,19 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+                         CL_CHECK(clSetKernelArg(kw, 18, sizeof(cl_ulong), &mir_o));
+                         size_t wgws[2] = { (size_t) 16 * nslices, (size_t) ngroups };
+                         size_t wlws[2] = { (size_t) 16 * nslices, 1 };
++                        if (r5g_rs) {
++                            wgws[1] = (size_t) CEIL_DIV(ne01, r5g_nr);
++                            backend_ctx->r5g_sites[7]++;
++                            if (epi != 0) {
++                                const ggml_tensor * ts = backend_ctx->mv_epi_scaled;
++                                const ggml_tensor * ta = backend_ctx->mv_epi_act;
++                                backend_ctx->r5g_q8_site = 7;
++                                backend_ctx->r5g_q8_outs = { ts, ta };
++                            } else {
++                                backend_ctx->r5g_q8_site = 7;
++                                backend_ctx->r5g_q8_outs = { dst };
++                            }
++                        }
+                         backend_ctx->enqueue_ndrange_kernel(kw, 2, wgws, wlws, dst);
+                         return;
+                     }
+@@ -55494,7 +55656,11 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+                 const ggml_tensor * xs  = pre->src[0];
+                 const int n_embd = (int) xs->ne[0];
+                 if (ne01 == 4 * n_embd && n_embd % 2 == 0) {
+-                    cl_kernel kp = ((backend_ctx->mv_q8_br & 4) != 0 && backend_ctx->kernel_mul_mv_q8_0_f32_hcpre_br != nullptr && ne00 % 128 == 0)
++                    // round 5 lane G: the same launch with block reads, loads ahead and Q8_NR/4 outputs a thread
++                    const bool r5g_pre = (backend_ctx->mv_q8_r5g & 4) != 0 && !backend_ctx->r5g_q8_today &&
++                                         backend_ctx->kernel_mul_mv_q8_0_f32_hcpre_r5g != nullptr && ne00 % 128 == 0;
++                    cl_kernel kp = r5g_pre ? backend_ctx->kernel_mul_mv_q8_0_f32_hcpre_r5g :
++                                   ((backend_ctx->mv_q8_br & 4) != 0 && backend_ctx->kernel_mul_mv_q8_0_f32_hcpre_br != nullptr && ne00 % 128 == 0)
+                                  ? backend_ctx->kernel_mul_mv_q8_0_f32_hcpre_br : backend_ctx->kernel_mul_mv_q8_0_f32_hcpre;
+                     const int   nb_row = (int) (nb01 / ggml_type_size(GGML_TYPE_Q8_0));
+                     const float pscale = ggml_get_op_params_f32(pre, 0);
+@@ -55521,6 +55687,15 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+                     CL_CHECK(clSetKernelArg(kp, 11, sizeof(float),    &pscale));
+                     size_t pgws[1] = { (size_t) n_embd * 16 };
+                     size_t plws[1] = { 32 };
++                    if (r5g_pre) {
++                        const int n_out = backend_ctx->mv_q8_r5g_nr / 4;   // outputs a thread
++                        pgws[0] = (size_t) ((n_embd + n_out - 1) / n_out) * 16;
++                        plws[0] = 16;
++                        backend_ctx->r5g_sites[5]++;
++                        // comparable when the second run finds the first one's inputs
++                        backend_ctx->r5g_q8_site = 5;
++                        backend_ctx->r5g_q8_outs = { pre };
++                    }
+                     backend_ctx->enqueue_ndrange_kernel(kp, 1, pgws, plws, dst);
+                     backend_ctx->mv_pre_used = true;
+                     return;
+@@ -55538,8 +55713,8 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+                 const int ne01_b    = (int) pb->src[0]->ne[1];
+                 const int nslices_b = ggml_cl_mv_short_slices(backend_ctx, ne00, ne01_b);
+                 const int nblocks_b = (ne00 / 32) / nslices_b;
+-                const int ngroups_a = ne01 / 8;
+-                const int ngroups_b = ne01_b / 8;
++                int ngroups_a = ne01 / 8;
++                int ngroups_b = ne01_b / 8;
+                 // a second short product, or the first one's buffers with no rows
+                 const ggml_tensor * pc = backend_ctx->mv_flat2_node2;
+                 ggml_tensor_extra_cl_q8_0 * ec = pc != nullptr ? (ggml_tensor_extra_cl_q8_0 *) pc->src[0]->extra : eb;
+@@ -55549,6 +55724,16 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+                 const int nslices_c = pc != nullptr ? ggml_cl_mv_short_slices(backend_ctx, ne00, ne01_c) : 1;
+                 const int nblocks_c = (ne00 / 32) / nslices_c;
+                 cl_kernel kf = backend_ctx->kernel_mul_mv_q8_0_f32_flat2;
++                // round 5 lane G: the same launch by block reads (K and the slices in steps of 128 weights)
++                const int  r5g_nr = backend_ctx->mv_q8_r5g_nr;
++                const bool r5g_f2 = (backend_ctx->mv_q8_r5g & 2) != 0 && !backend_ctx->r5g_q8_today &&
++                                    backend_ctx->kernel_mul_mv_q8_0_f32_flat2_r5g != nullptr &&
++                                    ne00 % 128 == 0 && nblocks_b % 4 == 0 && nblocks_c % 4 == 0;
++                if (r5g_f2) {
++                    kf = backend_ctx->kernel_mul_mv_q8_0_f32_flat2_r5g;
++                    ngroups_a = (ne01 + r5g_nr - 1) / r5g_nr;
++                    ngroups_b = (ne01_b + r5g_nr - 1) / r5g_nr;
++                }
+                 CL_CHECK(clSetKernelArg(kf,  0, sizeof(cl_mem),   &extra0_q8_0->q));
+                 CL_CHECK(clSetKernelArg(kf,  1, sizeof(cl_mem),   &extra0_q8_0->d));
+                 CL_CHECK(clSetKernelArg(kf,  2, sizeof(cl_mem),   &eb->q));
+@@ -55575,11 +55760,53 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+                 CL_CHECK(clSetKernelArg(kf, 23, sizeof(int),      &nblocks_c));
+                 size_t fgws[3] = { (size_t) (ngroups_a + ngroups_b + ne01_c / 8) * 16, 2, 1 };
+                 size_t flws[3] = { 16, 2, 1 };
++                if (r5g_f2) {
++                    fgws[0] = (size_t) (ngroups_a + ngroups_b + (ne01_c + r5g_nr - 1) / r5g_nr) * 16;
++                    fgws[1] = 1; flws[1] = 1;
++                    backend_ctx->r5g_sites[4]++;
++                    backend_ctx->r5g_q8_site = 4;
++                    backend_ctx->r5g_q8_outs = { dst, pb };
++                    if (pc != nullptr) backend_ctx->r5g_q8_outs.push_back(pc);
++                }
+                 backend_ctx->enqueue_ndrange_kernel(kf, 3, fgws, flws, dst);
+                 backend_ctx->mv_flat2_used = true;
+                 return;
+             }
+ 
++            // round 5 lane G: the flat product of one column by kernel_mul_mv_q8_0_f32_flat_r5g
++            if ((backend_ctx->mv_q8_r5g & 1) != 0 && !backend_ctx->r5g_q8_today && backend_ctx->gpu_family == INTEL &&
++                backend_ctx->kernel_mul_mv_q8_0_f32_flat_r5g != nullptr && !backend_ctx->mv_epi_on && !backend_ctx->mv_pre_on &&
++                src1t == GGML_TYPE_F32 && ne11 == 1 && ne12 == 1 && ne13 == 1 && ne02 == 1 && ne03 == 1 && ne00 % 128 == 0 &&
++                src0->view_offs == 0 && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_cl_is_q8_0_soa(src0) &&
++                nb01 == (cl_ulong) (ne00 / 32) * ggml_type_size(GGML_TYPE_Q8_0)) {
++                ggml_cl_downgrade_mv(backend_ctx, src0, src1);
++                cl_kernel k5 = backend_ctx->kernel_mul_mv_q8_0_f32_flat_r5g;
++                cl_mem bias_b = extrad->data_device; cl_ulong bias_o = offsetd; int bias_h = 0;
++                if (backend_ctx->mm_bias_on && ne1 == 1 && ne01 == backend_ctx->mm_bias_n) {
++                    bias_b = backend_ctx->mm_bias_buf; bias_o = backend_ctx->mm_bias_off; bias_h = 1;
++                    backend_ctx->mm_bias_on = false; backend_ctx->mm_bias_used = true;
++                }
++                CL_CHECK(clSetKernelArg(k5,  0, sizeof(cl_mem),   &extra0_q8_0->q));
++                CL_CHECK(clSetKernelArg(k5,  1, sizeof(cl_mem),   &extra0_q8_0->d));
++                CL_CHECK(clSetKernelArg(k5,  2, sizeof(cl_mem),   &extra1->data_device));
++                CL_CHECK(clSetKernelArg(k5,  3, sizeof(cl_ulong), &offset1));
++                CL_CHECK(clSetKernelArg(k5,  4, sizeof(cl_mem),   &bias_b));
++                CL_CHECK(clSetKernelArg(k5,  5, sizeof(cl_ulong), &bias_o));
++                CL_CHECK(clSetKernelArg(k5,  6, sizeof(int),      &bias_h));
++                CL_CHECK(clSetKernelArg(k5,  7, sizeof(cl_mem),   &extrad->data_device));
++                CL_CHECK(clSetKernelArg(k5,  8, sizeof(cl_ulong), &offsetd));
++                CL_CHECK(clSetKernelArg(k5,  9, sizeof(int),      &ne00));
++                CL_CHECK(clSetKernelArg(k5, 10, sizeof(int),      &ne01));
++                const int r5g_nr = backend_ctx->mv_q8_r5g_nr;
++                size_t g5[1] = { (size_t) ((ne01 + r5g_nr - 1) / r5g_nr) * 16 };
++                size_t l5[1] = { 16 };
++                backend_ctx->enqueue_ndrange_kernel(k5, 1, g5, l5, dst);
++                backend_ctx->r5g_sites[3]++;
++                backend_ctx->r5g_q8_site = 3;
++                backend_ctx->r5g_q8_outs = { dst };
++                return;
++            }
++
+             ggml_cl_downgrade_mv(backend_ctx, src0, src1);
+             kernel = ((backend_ctx->mv_q8_br & 1) != 0 && backend_ctx->kernel_mul_mv_q8_0_f32_flat_br != nullptr && ne00 % 128 == 0)
+                    ? backend_ctx->kernel_mul_mv_q8_0_f32_flat_br : backend_ctx->kernel_mul_mv_q8_0_f32_flat;
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_r5g.cl b/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_r5g.cl
+new file mode 100644
+index 0000000..92852a5
+--- /dev/null
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_r5g.cl
+@@ -0,0 +1,454 @@
++#pragma OPENCL EXTENSION cl_khr_fp16 : enable
++#pragma OPENCL EXTENSION cl_intel_subgroups : enable
++#pragma OPENCL EXTENSION cl_intel_subgroups_long : enable
++
++// Round 5, lane G: the q8_0 matvec kernels of mul_mv_q8_0_f32_flat.cl for a one-column decode step, in
++// shapes that file does not have (Intel, 16-wide sub-groups, K a multiple of 128, the flattened q8_0
++// layout: codes 32 bytes a block in one buffer, f16 scales in another):
++//   - every weight step by a sub-group block read (one message of 128 bytes a row), also for the
++//     two-product launch (kernel_mul_mv_q8_0_f32_flat2 exists in the gather build only);
++//   - -DQ8_RA=<1|2>: the loads of a step (codes, scales, activation) are issued one or two steps ahead
++//     of the arithmetic that uses them, so a thread has more than one step in flight;
++//   - -DQ8_NR=<4|8|16>: rows a thread (a sub-group); the activation is read once for them;
++//   - -DQ8_DS: a step's 4 scales of a row by one load instead of a 16-address gather.
++// A work-group is one sub-group. The arithmetic of a row is the flat kernel's, statement by statement:
++// lane l of a step takes the bytes 8l .. 8l+7 of the row's 128, sums its 8 products in order from 0,
++// multiplies by the block's scale and adds to the lane's sum; the 16 lanes are reduced by
++// sub_group_reduce_add. No sum changes its order against today's kernels.
++
++#define REQD16 __attribute__((intel_reqd_sub_group_size(16)))
++#define QK 32
++
++#ifndef Q8_NR
++#define Q8_NR 4
++#endif
++#if Q8_NR == 4
++#define ROWS(M) M(0) M(1) M(2) M(3)
++#elif Q8_NR == 8
++#define ROWS(M) M(0) M(1) M(2) M(3) M(4) M(5) M(6) M(7)
++#elif Q8_NR == 16
++#define ROWS(M) M(0) M(1) M(2) M(3) M(4) M(5) M(6) M(7) M(8) M(9) M(10) M(11) M(12) M(13) M(14) M(15)
++#else
++#error "Q8_NR is 4, 8 or 16"
++#endif
++
++#define Q8_RD(ax, i0) intel_sub_group_block_read_ul((const global ulong *)((ax) + (ulong)(i0)*QK))
++#define Q8_ACC(qw, yv, dv, s) { \
++    const float8 qv = convert_float8(as_char8(qw)); \
++    float sumq = 0; \
++    sumq += qv.s0*(yv).s0; \
++    sumq += qv.s1*(yv).s1; \
++    sumq += qv.s2*(yv).s2; \
++    sumq += qv.s3*(yv).s3; \
++    sumq += qv.s4*(yv).s4; \
++    sumq += qv.s5*(yv).s5; \
++    sumq += qv.s6*(yv).s6; \
++    sumq += qv.s7*(yv).s7; \
++    s += sumq*(dv); }
++
++// row r of the thread: its first block (ROWIDX, NBROW, WQ and WD are the kernel's), its lane sum
++#define R_PTR(r)  const ulong rb##r = (ulong) (ROWIDX(r)) * (ulong) (NBROW); \
++                  global const char * ax##r = (WQ) + rb##r*QK; global const half * ad##r = (WD) + rb##r; float s##r = 0.f;
++#define R_ZERO(r) s##r = 0.f;
++#define Q8_Y(i0)  vload8(0, y + (ulong) ((i0) + ix)*QK + il*8)
++// the scale of lane l in the step at block i0 is that of block i0 + l/4. Plain: a gather (16 addresses for 4
++// distinct values). -DQ8_DS: the step's 4 scales by one load at an address all lanes share, a shift a lane.
++#ifdef Q8_DS
++#define Q8_D(ad, i0) ((float) as_half((ushort) (as_ulong(vload4(0, (const global ushort *) ((ad) + (i0)))) >> (16*ix))))
++#else
++#define Q8_D(ad, i0) (ad)[(i0) + ix]
++#endif
++
++#ifdef Q8_RA
++// Q8_RA=1: step k+1 is loaded in step k. Q8_RA=2: step k+2 is loaded in step k (the compiler places a
++// step's loads behind its arithmetic, so with 1 a load is used right after it is issued; with 2 a whole
++// step's arithmetic lies between a load and its use).
++#define R_NXT(r)  nq##r = Q8_RD(ax##r, jb); nd##r = Q8_D(ad##r, jb);
++#define R_CUR(r)  const ulong cq##r = nq##r; const float cd##r = nd##r;
++#define R_ACC(r)  Q8_ACC(cq##r, yc, cd##r, s##r)
++#if Q8_RA >= 2
++#define R_RA(r)   ulong nq##r; float nd##r; ulong mq##r; float md##r;
++#define R_FAR(r)  mq##r = Q8_RD(ax##r, jb); md##r = Q8_D(ad##r, jb);
++#define R_ROT(r)  nq##r = mq##r; nd##r = md##r;
++#define Q8_DECL   ROWS(R_RA) float8 yn; float8 ym;
++#define Q8_RANGE(first, end) { \
++    const int f_ = (first), e_ = (end); \
++    { const int jb = f_; ROWS(R_NXT) yn = Q8_Y(jb); } \
++    { const int jb = min(f_ + 4, e_ - 4); ROWS(R_FAR) ym = Q8_Y(jb); } \
++    for (int ib0 = f_; ib0 < e_; ib0 += 4) { \
++        ROWS(R_CUR) \
++        const float8 yc = yn; \
++        ROWS(R_ROT) yn = ym; \
++        { const int jb = min(ib0 + 8, e_ - 4); ROWS(R_FAR) ym = Q8_Y(jb); } \
++        ROWS(R_ACC) \
++    } }
++#else
++#define R_RA(r)   ulong nq##r; float nd##r;
++#define Q8_DECL   ROWS(R_RA) float8 yn;
++// the blocks first .. end-1 (a multiple of 4 of them); the last step reads itself again
++#define Q8_RANGE(first, end) { \
++    const int f_ = (first), e_ = (end); \
++    { const int jb = f_; ROWS(R_NXT) yn = Q8_Y(jb); } \
++    for (int ib0 = f_; ib0 < e_; ib0 += 4) { \
++        ROWS(R_CUR) \
++        const float8 yc = yn; \
++        { const int jb = min(ib0 + 4, e_ - 4); ROWS(R_NXT) yn = Q8_Y(jb); } \
++        ROWS(R_ACC) \
++    } }
++#endif
++#else
++#define R_ACC(r)  Q8_ACC(Q8_RD(ax##r, ib0), yc, Q8_D(ad##r, ib0), s##r)
++#define Q8_DECL
++#define Q8_RANGE(first, end) { \
++    const int f_ = (first), e_ = (end); \
++    for (int ib0 = f_; ib0 < e_; ib0 += 4) { \
++        const float8 yc = Q8_Y(ib0); \
++        ROWS(R_ACC) \
++    } }
++#endif
++
++// kernel_mul_mv_q8_0_f32_flat's product for one column: ne01 rows of ne00 weights, an optional bias.
++// Launch: global ceil(ne01/Q8_NR)*16, local 16.
++REQD16
++kernel void kernel_mul_mv_q8_0_f32_flat_r5g(
++    global const char * src0_q,
++    global const half * src0_d,
++    global const char * src1,
++    ulong         offset1,
++    global const float * bias,
++    ulong         offsetb,
++    int           has_bias,
++    global char * dst,
++    ulong         offsetd,
++    int           ne00,
++    int           ne01)
++{
++    global const float * y  = (global const float *) (src1 + offset1);
++    global const float * bf = (global const float *) ((global const char *) bias + offsetb);
++    global float * o = (global float *) (dst + offsetd);
++
++    const int nb = ne00/QK;
++    const int first_row = (int) get_group_id(0) * Q8_NR;
++    const int ix = get_sub_group_local_id()/4;
++    const int il = get_sub_group_local_id()%4;
++
++#define ROWIDX(r) min(first_row + r, ne01 - 1)
++#define NBROW nb
++#define WQ src0_q
++#define WD src0_d
++    ROWS(R_PTR)
++    Q8_DECL
++    Q8_RANGE(0, nb)
++#undef ROWIDX
++#undef NBROW
++#undef WQ
++#undef WD
++
++#define R_OUT(r) { const float t = sub_group_reduce_add(s##r); \
++    if (get_sub_group_local_id() == 0 && first_row + r < ne01) { o[first_row + r] = has_bias ? t + bf[first_row + r] : t; } }
++    ROWS(R_OUT)
++#undef R_OUT
++}
++
++// kernel_mul_mv_q8_0_f32_flat2's launch: a tall product (the flat order) and one or two short ones of the
++// same column (the split-K order: the K slices of a row reduced one by one and summed in slice order).
++// Threads below ngroups_a have the tall product's rows, the next ngroups_b the first short one's, the rest
++// the second's. Launch: global (ngroups_a + ngroups_b + ngroups_c)*16, local 16; a group is Q8_NR rows.
++REQD16
++kernel void kernel_mul_mv_q8_0_f32_flat2_r5g(
++    global const char * q_a,
++    global const half * d_a,
++    global const char * q_b,
++    global const half * d_b,
++    global const char * q_c,
++    global const half * d_c,
++    global const char * src1,
++    ulong         offset1,
++    global char * dst_a,
++    ulong         offd_a,
++    global char * dst_b,
++    ulong         offd_b,
++    global char * dst_c,
++    ulong         offd_c,
++    int           ne00,
++    int           ne01_a,
++    int           ne01_b,
++    int           ne01_c,
++    int           ngroups_a,
++    int           ngroups_b,
++    int           nslices_b,   // K slices of the short product
++    int           nblocks_b,   // q8_0 blocks a slice (a multiple of 4)
++    int           nslices_c,   // the same of a second short product (ne01_c 0: none)
++    int           nblocks_c)
++{
++    global const float * y = (global const float *) (src1 + offset1);
++
++    const int nb  = ne00/QK;
++    const int g   = get_group_id(0);
++    const int w   = g < ngroups_a ? 0 : (g < ngroups_a + ngroups_b ? 1 : 2);   // whose rows this thread has
++    const int g0  = w == 0 ? 0 : (w == 1 ? ngroups_a : ngroups_a + ngroups_b);
++
++    const int first_row = (g - g0) * Q8_NR;
++    const int ne01 = w == 0 ? ne01_a : (w == 1 ? ne01_b : ne01_c);
++    const int nsl  = w == 0 ? 1 : (w == 1 ? nslices_b : nslices_c);
++    const int nbs  = w == 0 ? nb : (w == 1 ? nblocks_b : nblocks_c);
++
++    global const char * src0_q = w == 0 ? q_a : (w == 1 ? q_b : q_c);
++    global const half * src0_d = w == 0 ? d_a : (w == 1 ? d_b : d_c);
++    global float * o = w == 0 ? (global float *) (dst_a + offd_a) : (w == 1 ? (global float *) (dst_b + offd_b) : (global float *) (dst_c + offd_c));
++
++    const int ix = get_sub_group_local_id()/4;
++    const int il = get_sub_group_local_id()%4;
++
++#define ROWIDX(r) min(first_row + r, max(ne01, 1) - 1)
++#define NBROW nb
++#define WQ src0_q
++#define WD src0_d
++    ROWS(R_PTR)
++    Q8_DECL
++#define R_TOT(r) float t##r = 0.f;
++    ROWS(R_TOT)
++#undef R_TOT
++    for (int s = 0; s < nsl; ++s) {
++        ROWS(R_ZERO)
++        Q8_RANGE(s * nbs, (s + 1) * nbs)
++#define R_PART(r) { const float part = sub_group_reduce_add(s##r); t##r = s == 0 ? part : t##r + part; }
++        ROWS(R_PART)
++#undef R_PART
++    }
++#undef ROWIDX
++#undef NBROW
++#undef WQ
++#undef WD
++
++#define R_OUT(r) if (get_sub_group_local_id() == 0 && first_row + r < ne01) { o[first_row + r] = t##r; }
++    ROWS(R_OUT)
++#undef R_OUT
++}
++
++// kernel_mul_mv_q8_0_f32_hcpre's launch (the hc mixer's up projection and the mix that reads it): a thread
++// takes Q8_NR/4 output elements and the four stream rows that feed each, then mixes them with the normed
++// streams as DSV4_HC_PRE does (kernel_dsv4_hc_pre's order). Launch: global ceil(n_embd/(Q8_NR/4))*16, local 16.
++#define HC_OUT(o_, r0, r1, r2, r3) { \
++    const float4 tot = (float4)(sub_group_reduce_add(s##r0), sub_group_reduce_add(s##r1), \
++                                sub_group_reduce_add(s##r2), sub_group_reduce_add(s##r3)); \
++    const int i = i0 + o_; \
++    if (get_sub_group_local_id() == 0 && i < n_embd) { \
++        const long n_hc = 4 * (long) ((nb_row * QK) / ne00); \
++        float sum = 0.0f; \
++        for (long h = 0; h < n_hc; ++h) { \
++            const float xv = x[i + h*n_embd]; \
++            float wv = h == 0 ? tot.s0 : (h == 1 ? tot.s1 : (h == 2 ? tot.s2 : tot.s3)); \
++            wv = 1.0f / (1.0f + exp(-wv)); \
++            sum += xv * wv; \
++        } \
++        ((global float *) (dst + offsetd))[i] = scale * sum; \
++    } }
++
++REQD16
++kernel void kernel_mul_mv_q8_0_f32_hcpre_r5g(
++    global const char * src0_q,
++    global const half * src0_d,
++    global const char * src1,
++    ulong         offset1,
++    global const char * xs,
++    ulong         offsetx,
++    global char * dst,
++    ulong         offsetd,
++    int           ne00,
++    int           n_embd,
++    int           nb_row,     // q8_0 blocks a weight row
++    float         scale)
++{
++    global const float * y = (global const float *) (src1 + offset1);
++    global const float * x = (global const float *) (xs + offsetx);
++
++    const int nb = ne00/QK;
++    const int i0 = (int) get_group_id(0) * (Q8_NR/4);
++    const int ix = get_sub_group_local_id()/4;
++    const int il = get_sub_group_local_id()%4;
++
++#define ROWIDX(r) (min(i0 + (r)/4, n_embd - 1) + ((r)%4)*n_embd)
++#define NBROW nb_row
++#define WQ src0_q
++#define WD src0_d
++    ROWS(R_PTR)
++    Q8_DECL
++    Q8_RANGE(0, nb)
++#undef ROWIDX
++#undef NBROW
++#undef WQ
++#undef WD
++
++    HC_OUT(0, 0, 1, 2, 3)
++#if Q8_NR >= 8
++    HC_OUT(1, 4, 5, 6, 7)
++#endif
++#if Q8_NR == 16
++    HC_OUT(2, 8, 9, 10, 11)
++    HC_OUT(3, 12, 13, 14, 15)
++#endif
++}
++
++// kernel_mul_mv_q8_0_f32_rowsplit's launch (a wide K and a few hundred rows: hc down): a work-group owns
++// Q8_NR rows, its sub-groups one K slice of them each; the slice sums meet in local memory and are added
++// in slice order, then the rowsplit kernel's epilogue. Launch: global (16*nslices, ceil(ne01/Q8_NR)),
++// local (16*nslices, 1).
++#define RS_MAX_SG 64
++REQD16
++kernel void kernel_mul_mv_q8_0_f32_rowsplit_r5g(
++    global const char * src0_q,
++    global const half * src0_d,
++    global const char * src1,
++    ulong         offset1,
++    global const float * bias,
++    ulong         offsetb,
++    int           has_bias,
++    global char * dst,
++    ulong         offsetd,
++    int           ne01,
++    int           nb_row,     // q8_0 blocks a weight row
++    int           nblocks,    // blocks a slice
++    float         epi_scale,  // epi: the row times this ...
++    global char * dst_act,    // ... and the SiLU of its first n_act elements here
++    ulong         offset_act,
++    int           n_act,
++    int           epi,        // 2: the SiLU values go to dst_mir as well
++    global char * dst_mir,
++    ulong         offset_mir)
++{
++    global const float * y = (global const float *) (src1 + offset1);
++    global const float * bias_f32 = (global const float *) ((global const char *) bias + offsetb);
++
++    const int sg  = get_sub_group_id();
++    const int nsg = get_num_sub_groups();
++    const int first_row = (int) get_group_id(1) * Q8_NR;
++    const int b0 = sg * nblocks;
++    const int b1 = b0 + nblocks;
++    const int ix = get_sub_group_local_id()/4;
++    const int il = get_sub_group_local_id()%4;
++
++#define ROWIDX(r) min(first_row + r, ne01 - 1)
++#define NBROW nb_row
++#define WQ src0_q
++#define WD src0_d
++    ROWS(R_PTR)
++    Q8_DECL
++    Q8_RANGE(b0, b1)
++#undef ROWIDX
++#undef NBROW
++#undef WQ
++#undef WD
++
++    local float part[RS_MAX_SG * Q8_NR];
++#define R_PART(r) { const float t = sub_group_reduce_add(s##r); if (get_sub_group_local_id() == 0) { part[sg * Q8_NR + r] = t; } }
++    ROWS(R_PART)
++#undef R_PART
++    barrier(CLK_LOCAL_MEM_FENCE);
++
++    if (get_local_id(0) == 0) {
++        global float * dst_f32 = (global float *) (dst + offsetd);
++        global float * act_f32 = (global float *) (dst_act + offset_act);
++        global float * mir_f32 = (global float *) (dst_mir + offset_mir);
++        for (int r = 0; r < Q8_NR; ++r) {
++            const int row = first_row + r;
++            if (row < ne01) {
++                float acc = 0.f;
++                for (int k = 0; k < nsg; ++k) {
++                    acc += part[k * Q8_NR + r];
++                }
++                float v = has_bias ? acc + bias_f32[row] : acc;
++                if (epi) {
++                    v = v * epi_scale;
++                    if (row < n_act) {
++                        const float a = v / (1.0f + exp(-v));
++                        act_f32[row] = a;
++                        if (epi == 2) {
++                            mir_f32[row] = a;
++                        }
++                    }
++                }
++                dst_f32[row] = v;
++            }
++        }
++    }
++}
++
++// kernel_mul_mv_q8_0_f32_rowsplit_glu's launch (the shared expert's gate and up products and their
++// SwiGLU): the first half of a work-group's sub-groups walks a, the second half b, a K slice each.
++// Launch: global (32*nslices, ceil(ne01/Q8_NR)), local (32*nslices, 1).
++REQD16
++kernel void kernel_mul_mv_q8_0_f32_rowsplit_glu_r5g(
++    global const char * src0_q_a,
++    global const half * src0_d_a,
++    global const char * src0_q_b,
++    global const half * src0_d_b,
++    global const char * src1,
++    ulong         offset1,
++    global char * dst_a,
++    ulong         offsetd_a,
++    global char * dst_b,
++    ulong         offsetd_b,
++    global char * dst_g,      // silu(a) * b
++    ulong         offsetd_g,
++    int           ne01,
++    int           nb_row,     // q8_0 blocks a weight row
++    int           nblocks)    // blocks a slice
++{
++    global const float * y = (global const float *) (src1 + offset1);
++
++    const int sg_all = get_sub_group_id();
++    const int nsg    = get_num_sub_groups() / 2;
++    const int second = sg_all >= nsg;
++    const int sg     = second ? sg_all - nsg : sg_all;
++    global const char * src0_q = second ? src0_q_b : src0_q_a;
++    global const half * src0_d = second ? src0_d_b : src0_d_a;
++    const int first_row = (int) get_group_id(1) * Q8_NR;
++    const int b0 = sg * nblocks;
++    const int b1 = b0 + nblocks;
++    const int ix = get_sub_group_local_id()/4;
++    const int il = get_sub_group_local_id()%4;
++
++#define ROWIDX(r) min(first_row + r, ne01 - 1)
++#define NBROW nb_row
++#define WQ src0_q
++#define WD src0_d
++    ROWS(R_PTR)
++    Q8_DECL
++    Q8_RANGE(b0, b1)
++#undef ROWIDX
++#undef NBROW
++#undef WQ
++#undef WD
++
++    local float part[RS_MAX_SG * Q8_NR];
++#define R_PART(r) { const float t = sub_group_reduce_add(s##r); if (get_sub_group_local_id() == 0) { part[sg_all * Q8_NR + r] = t; } }
++    ROWS(R_PART)
++#undef R_PART
++    barrier(CLK_LOCAL_MEM_FENCE);
++
++    if (get_local_id(0) == 0) {
++        global float * a_f32 = (global float *) (dst_a + offsetd_a);
++        global float * b_f32 = (global float *) (dst_b + offsetd_b);
++        global float * g_f32 = (global float *) (dst_g + offsetd_g);
++        for (int r = 0; r < Q8_NR; ++r) {
++            const int row = first_row + r;
++            if (row < ne01) {
++                float acc = 0.f;
++                for (int k = 0; k < nsg; ++k) {
++                    acc += part[k * Q8_NR + r];
++                }
++                float acb = 0.f;
++                for (int k = 0; k < nsg; ++k) {
++                    acb += part[(nsg + k) * Q8_NR + r];
++                }
++                const float x0 = acc;
++                const float x1 = acb;
++                a_f32[row] = x0;
++                b_f32[row] = x1;
++                const float silu = x0 / (1.0f + exp(-x0));   // kernel_swiglu's expression
++                g_f32[row] = silu*x1;
++            }
++        }
++    }
++}
+-- 
+2.39.5
+

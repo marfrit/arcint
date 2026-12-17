@@ -1,0 +1,81 @@
+From deb9d0c817fc8603e58dfff4107d6d054d751e40 Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sun, 13 Dec 2026 18:01:10 +0100
+Subject: [PATCH 13] opencl: the gated delta net kernel at 128 registers a thread behind GGML_OPENCL_GDN_GRF128 (xe-gap round 5, lane G)
+
+kernel_gated_delta_net_tg was the only 256-GRF kernel of a decode step (60 register mode changes a step).
+It compiles without spill at 128. Default off. Under GGML_OPENCL_R5G_CHECK=1 the 256 build runs behind it
+and the op output is compared (lever gdn_grf128).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EWpfhDgYNA21tETDP9ueBE
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp | 37 ++++++++++++++++++++++++++++++++++--
+ 1 file changed, 35 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 03c9649..1fcf907 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -8676,8 +8676,23 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+             // round 5 lane G: with GGML_OPENCL_FUSE_GDN_CPY1 the K == 1 state store goes through the snapshot
+             // pointer (the same address unless the copy into the cache is fused)
+             const bool k1_snap = getenv("GGML_OPENCL_FUSE_GDN_CPY1") != nullptr && atoi(getenv("GGML_OPENCL_FUSE_GDN_CPY1")) != 0;
+-            cl_program tg = build_program_from_source_optional(backend_ctx, kernel_src.c_str(),
+-                base + grf + " -DR=" + std::to_string(r_tg) + (k1_snap ? " -DGDN_K1_SNAP" : ""));
++            // round 5 lane G: GGML_OPENCL_GDN_GRF128=1 builds the generation kernel for 128 registers
++            const bool grf128 = getenv("GGML_OPENCL_GDN_GRF128") != nullptr && atoi(getenv("GGML_OPENCL_GDN_GRF128")) != 0;
++            const std::string tg_opts = " -DR=" + std::to_string(r_tg) + (k1_snap ? " -DGDN_K1_SNAP" : "");
++            cl_program tg = build_program_from_source_optional(backend_ctx, kernel_src.c_str(), base + (grf128 ? "" : grf) + tg_opts);
++            backend_ctx->gdn_grf128 = grf128 && tg != nullptr;
++            if (backend_ctx->gdn_grf128) {
++                const bool want_ref = (getenv("GGML_OPENCL_R5G_VERIFY") != nullptr && atoi(getenv("GGML_OPENCL_R5G_VERIFY")) != 0) ||
++                                      (getenv("GGML_OPENCL_R5G_CHECK") != nullptr && atoi(getenv("GGML_OPENCL_R5G_CHECK")) != 0);
++                cl_program tg_ref = want_ref ? build_program_from_source_optional(backend_ctx, kernel_src.c_str(), base + grf + tg_opts) : nullptr;
++                if (tg_ref != nullptr) {
++                    cl_int e_ref = CL_SUCCESS;
++                    backend_ctx->kernel_gdn_intel_tg_ref = clCreateKernel(tg_ref, "kernel_gated_delta_net_tg", &e_ref);
++                    if (e_ref != CL_SUCCESS) backend_ctx->kernel_gdn_intel_tg_ref = nullptr;
++                    CL_CHECK(clReleaseProgram(tg_ref));
++                }
++                GGML_LOG_WARN("TAKEN src=opencl op=GATED_DELTA_NET path=r5g grf=128 ref256=%d\n", (int) (backend_ctx->kernel_gdn_intel_tg_ref != nullptr));
++            }
+             backend_ctx->gdn_k1_snap = k1_snap && tg != nullptr;
+             cl_program pp = build_program_from_source_optional(backend_ctx, kernel_src.c_str(),
+                 base + (sg8 ? grf : "") + " -DGDN_PP -DR=" + std::to_string(r_pp) + " -DNSG=" + std::to_string(nsg) + " -DTC=" + std::to_string(tc));
+@@ -64431,6 +64446,9 @@ static bool ggml_cl_gated_delta_net_impl(ggml_backend_t backend, ggml_tensor * d
+         static const char * tg_max_env = getenv("GGML_OPENCL_GDN_TG_MAX");
+         static const int    tg_max     = tg_max_env != nullptr ? atoi(tg_max_env) : 8;
+         kernel = (tgpp == 0 || n_tokens <= tg_max) ? backend_ctx->kernel_gdn_intel_tg : backend_ctx->kernel_gdn_intel_pp;
++        if (kernel == backend_ctx->kernel_gdn_intel_tg && backend_ctx->gdn_ref_once && backend_ctx->kernel_gdn_intel_tg_ref != nullptr) {
++            kernel = backend_ctx->kernel_gdn_intel_tg_ref;   // the verify's second run: the 256-GRF build
++        }
+     }
+     GGML_ASSERT(kernel != nullptr);
+     if (snap != nullptr && !gdn_intel) {
+@@ -64649,6 +64667,21 @@ static bool ggml_cl_gated_delta_net_impl(ggml_backend_t backend, ggml_tensor * d
+         size_t global_work_size[3] = { (size_t) H_v * sg, (size_t) n_seqs * nsg, (size_t) S_v / rows };
+         size_t local_work_size[3]  = { sg, nsg, 1 };
+         backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
++        if (backend_ctx->gdn_grf128 && kernel == backend_ctx->kernel_gdn_intel_tg) {
++            // round 5 lane G: the 128-GRF build took the op. Verify: the 256 build on the same inputs (not
++            // where the state goes straight into the cache it is read from)
++            backend_ctx->r5g_sites[6]++;
++            if (backend_ctx->r5g_verify && backend_ctx->kernel_gdn_intel_tg_ref != nullptr && snap == nullptr) {
++                static const char * const what[1] = { "out" };
++                std::vector<std::vector<uint8_t>> fu(1), ch(1);
++                ggml_cl_r5g_read(backend_ctx, dst, ggml_nbytes(dst), fu[0]);
++                backend_ctx->gdn_ref_once = true;
++                ggml_cl_gated_delta_net_impl(backend, dst, snap);
++                backend_ctx->gdn_ref_once = false;
++                ggml_cl_r5g_read(backend_ctx, dst, ggml_nbytes(dst), ch[0]);
++                ggml_cl_r5g_judge(backend_ctx, 6, "gdn_grf128", -1, fu, ch, what);
++            }
++        }
+         return true;
+     }
+ 
+-- 
+2.39.5
+

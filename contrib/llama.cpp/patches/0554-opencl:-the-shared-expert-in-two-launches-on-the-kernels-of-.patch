@@ -1,0 +1,748 @@
+From 0e066fea430f7c0c9e62903a3763c6b4a9c6c1c3 Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Mon, 14 Dec 2026 01:09:28 +0100
+Subject: [PATCH 37] opencl: the shared expert in two launches on the kernels of today (GGML_OPENCL_FUSE_SHEXP2=2, opt-in)
+
+GGML_OPENCL_FUSE_SHEXP2=1 puts the gate of the shared expert into the pair launch and the gate-add into
+the down launch, but only on the block-read kernels, whose pair launch is slower than the one of today
+by about the launch it saves. Value 2 does the same on the kernels of today:
+
+kernel_mul_mv_q8_0_f32_rowsplit_glu_g (and _t1g, with the tail a row a lane): one work-group more, which
+computes g = sigmoid(dot(gate row, column)) by the statements of kernel_shexp_gate_add_r1; the slice
+sums are loaded in one round over the lanes of the first sub-group and added in order.
+
+kernel_mul_mv_q8_0_f32_flat_ga: the flat product with dst2[row] = b[row] + out[row] * g as the last
+statement of a row, the product not contracted into the sum; lane r writes row r.
+
+Value 1 keeps its meaning. With GGML_OPENCL_R5G_CHECK=1 the chain runs again as three launches and the
+output and the SwiGLU row are compared (the shexp2 count).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp               |  73 ++-
+ .../ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl    | 561 +++++++++++++++++++++
+ 2 files changed, 631 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index ac7f1fd..214ad06 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -2169,6 +2169,10 @@ struct ggml_backend_opencl_context {
+     // GGML_OPENCL_MV_Q8_RS_TAIL1=<bits>: 1 the rowsplit launch, 2 the pair with its SwiGLU, with the tail a row a lane
+     cl_kernel kernel_mul_mv_q8_0_f32_rowsplit_t1 = nullptr, kernel_mul_mv_q8_0_f32_rowsplit_glu_t1 = nullptr;
+     int mv_q8_rs_tail = 0;
++    // GGML_OPENCL_FUSE_SHEXP2=2: the shared expert in two launches on the kernels of today (1: on the r5g kernels)
++    cl_kernel kernel_mul_mv_q8_0_f32_rowsplit_glu_g = nullptr, kernel_mul_mv_q8_0_f32_rowsplit_glu_t1g = nullptr;
++    cl_kernel kernel_mul_mv_q8_0_f32_flat_ga = nullptr;
++    bool shx2_today = false;
+     cl_kernel kernel_mul_mv_q8_0_f32_hcpre_s32 = nullptr;  // the hc up launch likewise (bit 4 of the switch)
+     bool mv_q8_hcpre_s32 = false;
+     cl_kernel kernel_mul_mv_q8_0_f32_rowsplit_br = nullptr;
+@@ -6810,7 +6814,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+             if (nr == 16 && ra == 2) {
+                 ra = 1;   // 16 rows with two steps ahead do not fit 128 registers (offline: scratch space)
+             }
+-            const bool shx2 = getenv("GGML_OPENCL_FUSE_SHEXP2") != nullptr && atoi(getenv("GGML_OPENCL_FUSE_SHEXP2")) != 0;
++            const bool shx2 = getenv("GGML_OPENCL_FUSE_SHEXP2") != nullptr && atoi(getenv("GGML_OPENCL_FUSE_SHEXP2")) == 1;
+             if (bits != 0 || shx2) {
+ #ifdef GGML_OPENCL_EMBED_KERNELS
+                 const std::string r5g_src {
+@@ -6872,6 +6876,26 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                     GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT path=q8_rs_tail1 built=%d\n", backend_ctx->mv_q8_rs_tail);
+                 }
+             }
++            if (const char * e = getenv("GGML_OPENCL_FUSE_SHEXP2")) {
++                if (atoi(e) == 2 && backend_ctx->mv_q8_flat_nsg == 2) {
++                    cl_int e1 = CL_SUCCESS, e2 = CL_SUCCESS, e3 = CL_SUCCESS, eg = CL_SUCCESS;
++                    backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_glu_g   = clCreateKernel(backend_ctx->program_mul_mv_q8_0_f32_flat, "kernel_mul_mv_q8_0_f32_rowsplit_glu_g", &e1);
++                    backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_glu_t1g = clCreateKernel(backend_ctx->program_mul_mv_q8_0_f32_flat, "kernel_mul_mv_q8_0_f32_rowsplit_glu_t1g", &e2);
++                    backend_ctx->kernel_mul_mv_q8_0_f32_flat_ga          = clCreateKernel(backend_ctx->program_mul_mv_q8_0_f32_flat, "kernel_mul_mv_q8_0_f32_flat_ga", &e3);
++                    if (e1 != CL_SUCCESS) backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_glu_g = nullptr;
++                    if (e2 != CL_SUCCESS) backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_glu_t1g = nullptr;
++                    if (e3 != CL_SUCCESS) backend_ctx->kernel_mul_mv_q8_0_f32_flat_ga = nullptr;
++                    if (e1 == CL_SUCCESS && e2 == CL_SUCCESS && e3 == CL_SUCCESS) {
++                        if (backend_ctx->shx2_g == nullptr) {
++                            backend_ctx->shx2_g = clCreateBuffer(backend_ctx->context, CL_MEM_READ_WRITE, 64, NULL, &eg);
++                            if (eg != CL_SUCCESS) backend_ctx->shx2_g = nullptr;
++                        }
++                        backend_ctx->shx2_today  = backend_ctx->shx2_g != nullptr;
++                        backend_ctx->fuse_shexp2 = backend_ctx->shx2_today;
++                    }
++                    GGML_LOG_WARN("TAKEN src=opencl path=shexp2_today built=%d\n", backend_ctx->shx2_today ? 1 : 0);
++                }
++            }
+         }
+         if (backend_ctx->gpu_family == INTEL && backend_ctx->mv_q8_flat_nsg == 2) {
+             if (const char * e = getenv("GGML_OPENCL_MV_Q8_FLAT_S32")) {
+@@ -56394,7 +56418,7 @@ static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * sr
+                         const int  r5g_nr = backend_ctx->mv_q8_r5g_nr;
+                         const bool r5g_rs = (backend_ctx->mv_q8_r5g & 8) != 0 && !backend_ctx->r5g_q8_today &&
+                                             backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_r5g != nullptr && ne00 % 128 == 0;
+-                        const bool r5g_gl = ((backend_ctx->mv_q8_r5g & 16) != 0 || backend_ctx->shx2_stage == 1) && !backend_ctx->r5g_q8_today &&
++                        const bool r5g_gl = ((backend_ctx->mv_q8_r5g & 16) != 0 || (backend_ctx->shx2_stage == 1 && !backend_ctx->shx2_today)) && !backend_ctx->r5g_q8_today &&
+                                             backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_glu_r5g != nullptr && ne00 % 128 == 0;
+                         if (r5g_rs) {
+                             kw = backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_r5g;
+@@ -56426,6 +56450,13 @@ static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * sr
+                                 if (t1_gl) {
+                                     k3 = backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_glu_t1;
+                                 }
++                                // the same launch with the shared expert's gate as one more work-group (FUSE_SHEXP2=2)
++                                const ggml_tensor * g_gwt = backend_ctx->shx2_gw;
++                                const bool g_gl = !r5g_gl && backend_ctx->shx2_today && backend_ctx->shx2_stage == 1 && !backend_ctx->r5g_q8_today &&
++                                                  g_gwt != nullptr && backend_ctx->shx2_g != nullptr && g_gwt->ne[0] == ne00 && ne00 % 64 == 0 && ne00 <= 4096;
++                                if (g_gl) {
++                                    k3 = t1_gl ? backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_glu_t1g : backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_glu_g;
++                                }
+                                 CL_CHECK(clSetKernelArg(k3,  0, sizeof(cl_mem),   &extra0_q8_0->q));
+                                 CL_CHECK(clSetKernelArg(k3,  1, sizeof(cl_mem),   &extra0_q8_0->d));
+                                 CL_CHECK(clSetKernelArg(k3,  2, sizeof(cl_mem),   &eb->q));
+@@ -56443,6 +56474,19 @@ static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * sr
+                                 CL_CHECK(clSetKernelArg(k3, 14, sizeof(int),      &nb_slice));
+                                 size_t ggws[2] = { (size_t) 32 * nslices, (size_t) ngroups };
+                                 size_t glws[2] = { (size_t) 32 * nslices, 1 };
++                                if (g_gl) {
++                                    cl_mem   gwb = ((ggml_tensor_extra_cl *) g_gwt->extra)->data_device;
++                                    cl_ulong gwo = (cl_ulong) (((ggml_tensor_extra_cl *) g_gwt->extra)->offset + g_gwt->view_offs);
++                                    int      gk  = (int) ne00;
++                                    int      nrg = (int) ngroups;
++                                    CL_CHECK(clSetKernelArg(k3, 15, sizeof(cl_mem),   &gwb));
++                                    CL_CHECK(clSetKernelArg(k3, 16, sizeof(cl_ulong), &gwo));
++                                    CL_CHECK(clSetKernelArg(k3, 17, sizeof(cl_mem),   &backend_ctx->shx2_g));
++                                    CL_CHECK(clSetKernelArg(k3, 18, sizeof(int),      &gk));
++                                    CL_CHECK(clSetKernelArg(k3, 19, sizeof(int),      &nrg));
++                                    ggws[1] = (size_t) nrg + 1;
++                                    backend_ctx->shx2_done = true;
++                                }
+                                 if (r5g_gl) {
+                                     // the gate's dot of the shared expert as one more work-group (FUSE_SHEXP2)
+                                     const ggml_tensor * gwt = backend_ctx->shx2_stage == 1 ? backend_ctx->shx2_gw : nullptr;
+@@ -56730,7 +56774,7 @@ static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * sr
+             }
+ 
+             // round 5 lane G: the flat product of one column by kernel_mul_mv_q8_0_f32_flat_r5g
+-            if (((backend_ctx->mv_q8_r5g & 1) != 0 || backend_ctx->shx2_stage == 2) && !backend_ctx->r5g_q8_today && backend_ctx->gpu_family == INTEL &&
++            if (((backend_ctx->mv_q8_r5g & 1) != 0 || (backend_ctx->shx2_stage == 2 && !backend_ctx->shx2_today)) && !backend_ctx->r5g_q8_today && backend_ctx->gpu_family == INTEL &&
+                 backend_ctx->kernel_mul_mv_q8_0_f32_flat_r5g != nullptr && !backend_ctx->mv_epi_on && !backend_ctx->mv_pre_on &&
+                 src1t == GGML_TYPE_F32 && ne11 == 1 && ne12 == 1 && ne13 == 1 && ne02 == 1 && ne03 == 1 && ne00 % 128 == 0 &&
+                 src0->view_offs == 0 && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_cl_is_q8_0_soa(src0) &&
+@@ -56789,6 +56833,14 @@ static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * sr
+             ggml_cl_downgrade_mv(backend_ctx, src0, src1);
+             kernel = ((backend_ctx->mv_q8_br & 1) != 0 && backend_ctx->kernel_mul_mv_q8_0_f32_flat_br != nullptr && ne00 % 128 == 0)
+                    ? backend_ctx->kernel_mul_mv_q8_0_f32_flat_br : backend_ctx->kernel_mul_mv_q8_0_f32_flat;
++            // the shared expert's gate-add as the rows' last statement (FUSE_SHEXP2=2)
++            if (backend_ctx->shx2_stage == 2 && backend_ctx->shx2_today && !backend_ctx->r5g_q8_today &&
++                kernel == backend_ctx->kernel_mul_mv_q8_0_f32_flat && backend_ctx->kernel_mul_mv_q8_0_f32_flat_ga != nullptr &&
++                backend_ctx->shx2_g != nullptr && backend_ctx->shx2_b != nullptr && backend_ctx->shx2_d != nullptr &&
++                !backend_ctx->mm_bias_on && ne11 == 1 && ne12 == 1 && ne13 == 1 &&
++                ggml_nelements(backend_ctx->shx2_d) == ne01 && ggml_nelements(backend_ctx->shx2_b) == ne01) {
++                kernel = backend_ctx->kernel_mul_mv_q8_0_f32_flat_ga;
++            }
+             if (backend_ctx->mv_q8_flat_s32 && !backend_ctx->r5g_q8_today && kernel == backend_ctx->kernel_mul_mv_q8_0_f32_flat) {
+                 kernel = backend_ctx->kernel_mul_mv_q8_0_f32_flat_s32;
+                 backend_ctx->r5g_sites[3]++;
+@@ -56841,6 +56893,21 @@ static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * sr
+             CL_CHECK(clSetKernelArg(kernel, 19, sizeof(int),      &ne1));
+             CL_CHECK(clSetKernelArg(kernel, 20, sizeof(int),      &r2));
+             CL_CHECK(clSetKernelArg(kernel, 21, sizeof(int),      &r3));
++            if (backend_ctx->kernel_mul_mv_q8_0_f32_flat_ga != nullptr && kernel == backend_ctx->kernel_mul_mv_q8_0_f32_flat_ga) {
++                const ggml_tensor * gb = backend_ctx->shx2_b, * gd = backend_ctx->shx2_d;
++                cl_mem   gbb = ((ggml_tensor_extra_cl *) gb->extra)->data_device;
++                cl_ulong gbo = (cl_ulong) (((ggml_tensor_extra_cl *) gb->extra)->offset + gb->view_offs);
++                cl_mem   gdb = ((ggml_tensor_extra_cl *) gd->extra)->data_device;
++                cl_ulong gdo = (cl_ulong) (((ggml_tensor_extra_cl *) gd->extra)->offset + gd->view_offs);
++                int      gai = 1;
++                CL_CHECK(clSetKernelArg(kernel, 22, sizeof(cl_mem),   &backend_ctx->shx2_g));
++                CL_CHECK(clSetKernelArg(kernel, 23, sizeof(cl_mem),   &gbb));
++                CL_CHECK(clSetKernelArg(kernel, 24, sizeof(cl_ulong), &gbo));
++                CL_CHECK(clSetKernelArg(kernel, 25, sizeof(cl_mem),   &gdb));
++                CL_CHECK(clSetKernelArg(kernel, 26, sizeof(cl_ulong), &gdo));
++                CL_CHECK(clSetKernelArg(kernel, 27, sizeof(int),      &gai));
++                backend_ctx->shx2_done = true;
++            }
+ #else
+             ggml_cl_downgrade_mv(backend_ctx, src0, src1);
+             kernel = backend_ctx->kernel_mul_mv_q8_0_f32;
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl b/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl
+index 38a7b2e..dc8295f 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl
+@@ -216,6 +216,178 @@ kernel void kernel_mul_mv_q8_0_f32_flat(
+         }
+     }
+ }
++
++// kernel_mul_mv_q8_0_f32_flat with the shared expert's gate-add as the rows' last statement
++// (GGML_OPENCL_FUSE_SHEXP2=2): dst2[row] = b[row] + out[row] * gate, kernel_shexp_gate_add's statement (the
++// product is not contracted into the sum: it is a launch's value in the chain). Lane r writes row r.
++#ifdef INTEL_GPU
++REQD_SUBGROUP_SIZE_16
++kernel void kernel_mul_mv_q8_0_f32_flat_ga(
++    global char * src0_q,
++    global half * src0_d,
++    global char * src1,
++    ulong         offset1,
++    global const float * bias,
++    ulong         offsetb,
++    int           has_bias,
++    global char * dst,
++    ulong         offsetd,
++    int           ne00,
++    int           ne01,
++    ulong         nb01,
++    ulong         nb02,
++    ulong         nb03,
++    int           ne12,
++    ulong         nb11,
++    ulong         nb12,
++    ulong         nb13,
++    int           ne0,
++    int           ne1,
++    int           r2,
++    int           r3,
++    global const float * shx2_g,      // the gate (one float, the pair launch wrote it)
++    global const char  * shx2_b,      // the row the gated product is added to
++    ulong         shx2_offb,
++    global char * shx2_dst,
++    ulong         shx2_offd,
++    int           shx2
++) {
++    src1 = (global char*)((global char*)src1 + offset1);
++    dst  = (global char*)((global char*)dst  + offsetd);
++    global const float * bias_f32 = (global const float*)((global char*)bias + offsetb);
++    global const float * bb = (global const float *) (shx2_b + shx2_offb);
++    global float * o2 = (global float *) (shx2_dst + shx2_offd);
++    const float gv = shx2 ? shx2_g[0] : 0.0f;
++
++    int nb = ne00/QK8_0;
++
++    int r0 = get_group_id(0);
++    int r1 = get_group_id(1);
++    int im = get_group_id(2);
++
++    int first_row = (r0*N_SG_FLAT + get_sub_group_id()) * N_R0_Q8_0;
++
++    uint i12 = im%ne12;
++    uint i13 = im/ne12;
++
++    ulong offset_src1 = r1*nb11 + i12*nb12 + i13*nb13;
++    global float * y  = (global float *) (src1 + offset_src1);
++
++    // pointers to src0 rows
++    uint offset_src0_base = first_row*nb01 + (i12/r2)*nb02 + (i13/r3)*nb03;
++
++    global char * ax0, * ax1, * ax2, * ax3;
++    global half * ad0, * ad1, * ad2, * ad3;
++    uint offset_src0;
++
++    offset_src0 = offset_src0_base + 0*nb01;
++    offset_src0 = offset_src0/34;
++    ax0 = (global char *) ((global char *) src0_q + offset_src0*sizeof(char)*QK8_0);
++    ad0 = (global half *) ((global char *) src0_d + offset_src0*sizeof(half));
++
++    offset_src0 = offset_src0_base + 1*nb01;
++    offset_src0 = offset_src0/34;
++    ax1 = (global char *) ((global char *) src0_q + offset_src0*sizeof(char)*QK8_0);
++    ad1 = (global half *) ((global char *) src0_d + offset_src0*sizeof(half));
++
++    offset_src0 = offset_src0_base + 2*nb01;
++    offset_src0 = offset_src0/34;
++    ax2 = (global char *) ((global char *) src0_q + offset_src0*sizeof(char)*QK8_0);
++    ad2 = (global half *) ((global char *) src0_d + offset_src0*sizeof(half));
++
++    offset_src0 = offset_src0_base + 3*nb01;
++    offset_src0 = offset_src0/34;
++    ax3 = (global char *) ((global char *) src0_q + offset_src0*sizeof(char)*QK8_0);
++    ad3 = (global half *) ((global char *) src0_d + offset_src0*sizeof(half));
++
++    const short ix = get_sub_group_local_id()/4;
++    const short il = get_sub_group_local_id()%4;
++
++    global float * yb = y + ix*QK8_0 + il*NB_Q8_0;
++
++    float8 yl;
++    float8 qv;
++    float4 sumf = 0.f;
++    float  sumq = 0.f;
++    global char * qs;
++
++    // each thread handles NB_Q8_0 quants at a time
++    Q8_STEPS(0, nb) {
++        yl = vload8(0, yb);
++
++        qv = Q8_QV(ax0);
++        sumq = 0;
++        sumq += qv.s0*yl.s0;
++        sumq += qv.s1*yl.s1;
++        sumq += qv.s2*yl.s2;
++        sumq += qv.s3*yl.s3;
++        sumq += qv.s4*yl.s4;
++        sumq += qv.s5*yl.s5;
++        sumq += qv.s6*yl.s6;
++        sumq += qv.s7*yl.s7;
++        sumf.s0 += sumq*ad0[ib];
++
++        qv = Q8_QV(ax1);
++        sumq = 0;
++        sumq += qv.s0*yl.s0;
++        sumq += qv.s1*yl.s1;
++        sumq += qv.s2*yl.s2;
++        sumq += qv.s3*yl.s3;
++        sumq += qv.s4*yl.s4;
++        sumq += qv.s5*yl.s5;
++        sumq += qv.s6*yl.s6;
++        sumq += qv.s7*yl.s7;
++        sumf.s1 += sumq*ad1[ib];
++
++        qv = Q8_QV(ax2);
++        sumq = 0;
++        sumq += qv.s0*yl.s0;
++        sumq += qv.s1*yl.s1;
++        sumq += qv.s2*yl.s2;
++        sumq += qv.s3*yl.s3;
++        sumq += qv.s4*yl.s4;
++        sumq += qv.s5*yl.s5;
++        sumq += qv.s6*yl.s6;
++        sumq += qv.s7*yl.s7;
++        sumf.s2 += sumq*ad2[ib];
++
++        qv = Q8_QV(ax3);
++        sumq = 0;
++        sumq += qv.s0*yl.s0;
++        sumq += qv.s1*yl.s1;
++        sumq += qv.s2*yl.s2;
++        sumq += qv.s3*yl.s3;
++        sumq += qv.s4*yl.s4;
++        sumq += qv.s5*yl.s5;
++        sumq += qv.s6*yl.s6;
++        sumq += qv.s7*yl.s7;
++        sumf.s3 += sumq*ad3[ib];
++
++        yb += N_SIMDWIDTH*NB_Q8_0;
++    }
++
++    global float * dst_f32 = (global float *) dst + (ulong)im*ne0*ne1 + (ulong)r1*ne0;
++
++    float4 tot = (float4)(
++        sub_group_reduce_add(sumf.s0),
++        sub_group_reduce_add(sumf.s1),
++        sub_group_reduce_add(sumf.s2),
++        sub_group_reduce_add(sumf.s3)
++    );
++
++    const int ga_l   = get_sub_group_local_id();
++    const int ga_row = first_row + ga_l;
++    if (ga_l < 4 && ga_row < ne01) {
++        const float ga_t = ga_l == 0 ? tot.s0 : (ga_l == 1 ? tot.s1 : (ga_l == 2 ? tot.s2 : tot.s3));
++        const float ga_v = has_bias ? ga_t + bias_f32[(ulong)im*ne0*ne1 + (ulong)r1*ne0 + ga_row] : ga_t;
++        dst_f32[ga_row] = ga_v;
++        if (shx2) {
++            const float ga_p = as_float(as_uint(ga_v * gv) ^ ((uint) shx2 >> 1));
++            o2[ga_row] = bb[ga_row] + ga_p;
++        }
++    }
++}
++#endif
+ // kernel_mul_mv_q8_0_f32_flat with a work-group (16 x 2 items, 8 rows) as one thread of 32 lanes
+ // (GGML_OPENCL_MV_Q8_FLAT_S32=1): the lanes of the second half are the lanes of today's second sub-group, on its
+ // four rows. A row's 16 lane sums are reduced alone: the other half enters the 32-lane reduction as -0, which
+@@ -1366,6 +1538,395 @@ kernel void kernel_mul_mv_q8_0_f32_rowsplit_glu_t1(
+         }
+     }
+ }
++
++// kernel_mul_mv_q8_0_f32_rowsplit_glu with the shared expert's gate (GGML_OPENCL_FUSE_SHEXP2=2): the launch has one
++// work-group more, and that one computes g = sigmoid(dot(gate row, column)) as kernel_shexp_gate_add_r1 does.
++REQD_SUBGROUP_SIZE_16
++kernel void kernel_mul_mv_q8_0_f32_rowsplit_glu_g(
++    global char * src0_q_a,
++    global half * src0_d_a,
++    global char * src0_q_b,
++    global half * src0_d_b,
++    global char * src1,
++    ulong         offset1,
++    global char * dst_a,
++    ulong         offsetd_a,
++    global char * dst_b,
++    ulong         offsetd_b,
++    global char * dst_g,      // silu(a) * b
++    ulong         offsetd_g,
++    int           ne01,
++    int           nb_row,     // q8_0 blocks a weight row
++    int           nblocks,    // blocks a slice
++    global const char * shx2_w,   // the shared expert's gate row (f32, shx2_k values)
++    ulong         shx2_offw,
++    global float * shx2_g,        // the gate, one float
++    int           shx2_k,
++    int           n_row_groups)   // work-groups (dimension 1) that hold rows; one more computes the gate
++{
++    src1 = (global char*)((global char*)src1 + offset1);
++
++    // the shared expert's gate in the work-group behind the rows': kernel_shexp_gate_add_r1's dot. Lane v of
++    // shx2_k/4 takes a float4 product, 16 neighbours are one sub-group's reduction, the 16-lane sums are added
++    // in order from 0. A work-item stands for the lanes v = local id, local id + local size, ...
++    local float gred[64];
++    if ((int) get_group_id(1) >= n_row_groups) {
++        global const float * gw = (global const float *) (shx2_w + shx2_offw);
++        global const float * gx = (global const float *) src1;
++        const uint W  = get_local_size(0);
++        const uint V  = (uint) shx2_k / 4;
++        const uint nq = V / 16;
++        uint q = get_sub_group_id();
++        for (uint v = get_local_id(0); v < V; v += W) {
++            const float4 wv = vload4(v, gw);
++            const float4 xv = vload4(v, gx);
++            float acc = 0.0f;
++            acc += wv.s0*xv.s0 + wv.s1*xv.s1 + wv.s2*xv.s2 + wv.s3*xv.s3;
++            const float sl = sub_group_reduce_add(acc);
++            if (get_sub_group_local_id() == 0) {
++                gred[q] = sl;
++            }
++            q += W / 16;
++        }
++        barrier(CLK_LOCAL_MEM_FENCE);
++        if (get_sub_group_id() == 0) {
++            const uint l = get_sub_group_local_id();
++            const float g0 = l      < nq ? gred[l]      : 0.0f;
++            const float g1 = l + 16 < nq ? gred[l + 16] : 0.0f;
++            const float g2 = l + 32 < nq ? gred[l + 32] : 0.0f;
++            const float g3 = l + 48 < nq ? gred[l + 48] : 0.0f;
++            float sum = 0.0f;
++            for (uint k = 0; k < nq; ++k) {
++                const float gk = k < 16 ? g0 : (k < 32 ? g1 : (k < 48 ? g2 : g3));
++                sum += sub_group_broadcast(gk, k & 15u);
++            }
++            if (l == 0) {
++                shx2_g[0] = 1.0f / (1.0f + exp(-sum));
++            }
++        }
++        return;
++    }
++
++    // the first half of the work-group's sub-groups walks a, the second half b: a slice each
++    const int sg_all = get_sub_group_id();
++    const int nsg    = get_num_sub_groups() / 2;
++    const int second = sg_all >= nsg;
++    const int sg     = second ? sg_all - nsg : sg_all;
++    global char * src0_q = second ? src0_q_b : src0_q_a;
++    global half * src0_d = second ? src0_d_b : src0_d_a;
++    const int first_row = get_group_id(1) * N_R0_Q8_0;
++
++    // a row past the end is read as the last row and not written
++    const ulong r0 = (ulong) min(first_row + 0, ne01 - 1) * (ulong) nb_row;
++    const ulong r1 = (ulong) min(first_row + 1, ne01 - 1) * (ulong) nb_row;
++    const ulong r2 = (ulong) min(first_row + 2, ne01 - 1) * (ulong) nb_row;
++    const ulong r3 = (ulong) min(first_row + 3, ne01 - 1) * (ulong) nb_row;
++
++    const int b0 = sg * nblocks;
++    const int b1 = b0 + nblocks;
++
++    global float * y = (global float *) src1;   // one activation column
++
++    const short ix = get_sub_group_local_id()/4;
++    const short il = get_sub_group_local_id()%4;
++
++    float4 sumf = 0.f;
++    float8 yl;
++    float8 qv;
++    float  sumq;
++
++    for (int ib = b0 + ix; ib < b1; ib += N_SIMDWIDTH/4) {
++        yl = vload8(0, y + (ulong) ib * QK8_0 + il * NB_Q8_0);
++
++        qv = convert_float8(vload8(0, src0_q + (r0 + ib) * QK8_0 + il * NB_Q8_0));
++        sumq = 0;
++        sumq += qv.s0*yl.s0;
++        sumq += qv.s1*yl.s1;
++        sumq += qv.s2*yl.s2;
++        sumq += qv.s3*yl.s3;
++        sumq += qv.s4*yl.s4;
++        sumq += qv.s5*yl.s5;
++        sumq += qv.s6*yl.s6;
++        sumq += qv.s7*yl.s7;
++        sumf.s0 += sumq*src0_d[r0 + ib];
++
++        qv = convert_float8(vload8(0, src0_q + (r1 + ib) * QK8_0 + il * NB_Q8_0));
++        sumq = 0;
++        sumq += qv.s0*yl.s0;
++        sumq += qv.s1*yl.s1;
++        sumq += qv.s2*yl.s2;
++        sumq += qv.s3*yl.s3;
++        sumq += qv.s4*yl.s4;
++        sumq += qv.s5*yl.s5;
++        sumq += qv.s6*yl.s6;
++        sumq += qv.s7*yl.s7;
++        sumf.s1 += sumq*src0_d[r1 + ib];
++
++        qv = convert_float8(vload8(0, src0_q + (r2 + ib) * QK8_0 + il * NB_Q8_0));
++        sumq = 0;
++        sumq += qv.s0*yl.s0;
++        sumq += qv.s1*yl.s1;
++        sumq += qv.s2*yl.s2;
++        sumq += qv.s3*yl.s3;
++        sumq += qv.s4*yl.s4;
++        sumq += qv.s5*yl.s5;
++        sumq += qv.s6*yl.s6;
++        sumq += qv.s7*yl.s7;
++        sumf.s2 += sumq*src0_d[r2 + ib];
++
++        qv = convert_float8(vload8(0, src0_q + (r3 + ib) * QK8_0 + il * NB_Q8_0));
++        sumq = 0;
++        sumq += qv.s0*yl.s0;
++        sumq += qv.s1*yl.s1;
++        sumq += qv.s2*yl.s2;
++        sumq += qv.s3*yl.s3;
++        sumq += qv.s4*yl.s4;
++        sumq += qv.s5*yl.s5;
++        sumq += qv.s6*yl.s6;
++        sumq += qv.s7*yl.s7;
++        sumf.s3 += sumq*src0_d[r3 + ib];
++    }
++
++    const float4 tot = (float4)(
++        sub_group_reduce_add(sumf.s0),
++        sub_group_reduce_add(sumf.s1),
++        sub_group_reduce_add(sumf.s2),
++        sub_group_reduce_add(sumf.s3)
++    );
++
++    local float4 part[RS_MAX_SG];
++    if (get_sub_group_local_id() == 0) {
++        part[sg_all] = tot;
++    }
++    barrier(CLK_LOCAL_MEM_FENCE);
++
++    if (get_local_id(0) == 0) {
++        float4 acc = 0.f;
++        for (int k = 0; k < nsg; ++k) {
++            acc += part[k];
++        }
++        float4 acb = 0.f;
++        for (int k = 0; k < nsg; ++k) {
++            acb += part[nsg + k];
++        }
++        global float * a_f32 = (global float *) ((global char *) dst_a + offsetd_a);
++        global float * b_f32 = (global float *) ((global char *) dst_b + offsetd_b);
++        global float * g_f32 = (global float *) ((global char *) dst_g + offsetd_g);
++        const float oa[4] = { acc.s0, acc.s1, acc.s2, acc.s3 };
++        const float ob[4] = { acb.s0, acb.s1, acb.s2, acb.s3 };
++        for (int r = 0; r < 4; ++r) {
++            const int row = first_row + r;
++            if (row < ne01) {
++                const float x0 = oa[r];
++                const float x1 = ob[r];
++                a_f32[row] = x0;
++                b_f32[row] = x1;
++                const float silu = x0 / (1.0f + exp(-x0));   // kernel_swiglu's expression
++                g_f32[row] = silu*x1;
++            }
++        }
++    }
++}
++
++// kernel_mul_mv_q8_0_f32_rowsplit_glu_t1 with the shared expert's gate (GGML_OPENCL_FUSE_SHEXP2=2): the launch has one
++// work-group more, and that one computes g = sigmoid(dot(gate row, column)) as kernel_shexp_gate_add_r1 does.
++REQD_SUBGROUP_SIZE_16
++kernel void kernel_mul_mv_q8_0_f32_rowsplit_glu_t1g(
++    global char * src0_q_a,
++    global half * src0_d_a,
++    global char * src0_q_b,
++    global half * src0_d_b,
++    global char * src1,
++    ulong         offset1,
++    global char * dst_a,
++    ulong         offsetd_a,
++    global char * dst_b,
++    ulong         offsetd_b,
++    global char * dst_g,      // silu(a) * b
++    ulong         offsetd_g,
++    int           ne01,
++    int           nb_row,     // q8_0 blocks a weight row
++    int           nblocks,    // blocks a slice
++    global const char * shx2_w,   // the shared expert's gate row (f32, shx2_k values)
++    ulong         shx2_offw,
++    global float * shx2_g,        // the gate, one float
++    int           shx2_k,
++    int           n_row_groups)   // work-groups (dimension 1) that hold rows; one more computes the gate
++{
++    src1 = (global char*)((global char*)src1 + offset1);
++
++    // the shared expert's gate in the work-group behind the rows': kernel_shexp_gate_add_r1's dot. Lane v of
++    // shx2_k/4 takes a float4 product, 16 neighbours are one sub-group's reduction, the 16-lane sums are added
++    // in order from 0. A work-item stands for the lanes v = local id, local id + local size, ...
++    local float gred[64];
++    if ((int) get_group_id(1) >= n_row_groups) {
++        global const float * gw = (global const float *) (shx2_w + shx2_offw);
++        global const float * gx = (global const float *) src1;
++        const uint W  = get_local_size(0);
++        const uint V  = (uint) shx2_k / 4;
++        const uint nq = V / 16;
++        uint q = get_sub_group_id();
++        for (uint v = get_local_id(0); v < V; v += W) {
++            const float4 wv = vload4(v, gw);
++            const float4 xv = vload4(v, gx);
++            float acc = 0.0f;
++            acc += wv.s0*xv.s0 + wv.s1*xv.s1 + wv.s2*xv.s2 + wv.s3*xv.s3;
++            const float sl = sub_group_reduce_add(acc);
++            if (get_sub_group_local_id() == 0) {
++                gred[q] = sl;
++            }
++            q += W / 16;
++        }
++        barrier(CLK_LOCAL_MEM_FENCE);
++        if (get_sub_group_id() == 0) {
++            const uint l = get_sub_group_local_id();
++            const float g0 = l      < nq ? gred[l]      : 0.0f;
++            const float g1 = l + 16 < nq ? gred[l + 16] : 0.0f;
++            const float g2 = l + 32 < nq ? gred[l + 32] : 0.0f;
++            const float g3 = l + 48 < nq ? gred[l + 48] : 0.0f;
++            float sum = 0.0f;
++            for (uint k = 0; k < nq; ++k) {
++                const float gk = k < 16 ? g0 : (k < 32 ? g1 : (k < 48 ? g2 : g3));
++                sum += sub_group_broadcast(gk, k & 15u);
++            }
++            if (l == 0) {
++                shx2_g[0] = 1.0f / (1.0f + exp(-sum));
++            }
++        }
++        return;
++    }
++
++    // the first half of the work-group's sub-groups walks a, the second half b: a slice each
++    const int sg_all = get_sub_group_id();
++    const int nsg    = get_num_sub_groups() / 2;
++    const int second = sg_all >= nsg;
++    const int sg     = second ? sg_all - nsg : sg_all;
++    global char * src0_q = second ? src0_q_b : src0_q_a;
++    global half * src0_d = second ? src0_d_b : src0_d_a;
++    const int first_row = get_group_id(1) * N_R0_Q8_0;
++
++    // a row past the end is read as the last row and not written
++    const ulong r0 = (ulong) min(first_row + 0, ne01 - 1) * (ulong) nb_row;
++    const ulong r1 = (ulong) min(first_row + 1, ne01 - 1) * (ulong) nb_row;
++    const ulong r2 = (ulong) min(first_row + 2, ne01 - 1) * (ulong) nb_row;
++    const ulong r3 = (ulong) min(first_row + 3, ne01 - 1) * (ulong) nb_row;
++
++    const int b0 = sg * nblocks;
++    const int b1 = b0 + nblocks;
++
++    global float * y = (global float *) src1;   // one activation column
++
++    const short ix = get_sub_group_local_id()/4;
++    const short il = get_sub_group_local_id()%4;
++
++    float4 sumf = 0.f;
++    float8 yl;
++    float8 qv;
++    float  sumq;
++
++    for (int ib = b0 + ix; ib < b1; ib += N_SIMDWIDTH/4) {
++        yl = vload8(0, y + (ulong) ib * QK8_0 + il * NB_Q8_0);
++
++        qv = convert_float8(vload8(0, src0_q + (r0 + ib) * QK8_0 + il * NB_Q8_0));
++        sumq = 0;
++        sumq += qv.s0*yl.s0;
++        sumq += qv.s1*yl.s1;
++        sumq += qv.s2*yl.s2;
++        sumq += qv.s3*yl.s3;
++        sumq += qv.s4*yl.s4;
++        sumq += qv.s5*yl.s5;
++        sumq += qv.s6*yl.s6;
++        sumq += qv.s7*yl.s7;
++        sumf.s0 += sumq*src0_d[r0 + ib];
++
++        qv = convert_float8(vload8(0, src0_q + (r1 + ib) * QK8_0 + il * NB_Q8_0));
++        sumq = 0;
++        sumq += qv.s0*yl.s0;
++        sumq += qv.s1*yl.s1;
++        sumq += qv.s2*yl.s2;
++        sumq += qv.s3*yl.s3;
++        sumq += qv.s4*yl.s4;
++        sumq += qv.s5*yl.s5;
++        sumq += qv.s6*yl.s6;
++        sumq += qv.s7*yl.s7;
++        sumf.s1 += sumq*src0_d[r1 + ib];
++
++        qv = convert_float8(vload8(0, src0_q + (r2 + ib) * QK8_0 + il * NB_Q8_0));
++        sumq = 0;
++        sumq += qv.s0*yl.s0;
++        sumq += qv.s1*yl.s1;
++        sumq += qv.s2*yl.s2;
++        sumq += qv.s3*yl.s3;
++        sumq += qv.s4*yl.s4;
++        sumq += qv.s5*yl.s5;
++        sumq += qv.s6*yl.s6;
++        sumq += qv.s7*yl.s7;
++        sumf.s2 += sumq*src0_d[r2 + ib];
++
++        qv = convert_float8(vload8(0, src0_q + (r3 + ib) * QK8_0 + il * NB_Q8_0));
++        sumq = 0;
++        sumq += qv.s0*yl.s0;
++        sumq += qv.s1*yl.s1;
++        sumq += qv.s2*yl.s2;
++        sumq += qv.s3*yl.s3;
++        sumq += qv.s4*yl.s4;
++        sumq += qv.s5*yl.s5;
++        sumq += qv.s6*yl.s6;
++        sumq += qv.s7*yl.s7;
++        sumf.s3 += sumq*src0_d[r3 + ib];
++    }
++
++    const float4 tot = (float4)(
++        sub_group_reduce_add(sumf.s0),
++        sub_group_reduce_add(sumf.s1),
++        sub_group_reduce_add(sumf.s2),
++        sub_group_reduce_add(sumf.s3)
++    );
++
++    local float4 part[RS_MAX_SG];
++    if (get_sub_group_local_id() == 0) {
++        part[sg_all] = tot;
++    }
++    barrier(CLK_LOCAL_MEM_FENCE);
++
++    if (sg_all == 0) {
++        const int sl = get_sub_group_local_id();
++        const int n2 = 2 * nsg;
++        const float4 z4 = 0.f;
++        const float4 p0 = sl      < n2 ? part[sl]      : z4;
++        const float4 p1 = sl + 16 < n2 ? part[sl + 16] : z4;
++        const float4 p2 = sl + 32 < n2 ? part[sl + 32] : z4;
++        const float4 p3 = sl + 48 < n2 ? part[sl + 48] : z4;
++        float4 acc = 0.f;
++        for (int k = 0; k < nsg; ++k) {
++            const float4 pk = k < 16 ? p0 : (k < 32 ? p1 : (k < 48 ? p2 : p3));
++            acc.s0 += sub_group_broadcast(pk.s0, (uint) (k & 15));
++            acc.s1 += sub_group_broadcast(pk.s1, (uint) (k & 15));
++            acc.s2 += sub_group_broadcast(pk.s2, (uint) (k & 15));
++            acc.s3 += sub_group_broadcast(pk.s3, (uint) (k & 15));
++        }
++        float4 acb = 0.f;
++        for (int k = nsg; k < n2; ++k) {
++            const float4 pk = k < 16 ? p0 : (k < 32 ? p1 : (k < 48 ? p2 : p3));
++            acb.s0 += sub_group_broadcast(pk.s0, (uint) (k & 15));
++            acb.s1 += sub_group_broadcast(pk.s1, (uint) (k & 15));
++            acb.s2 += sub_group_broadcast(pk.s2, (uint) (k & 15));
++            acb.s3 += sub_group_broadcast(pk.s3, (uint) (k & 15));
++        }
++        global float * a_f32 = (global float *) ((global char *) dst_a + offsetd_a);
++        global float * b_f32 = (global float *) ((global char *) dst_b + offsetd_b);
++        global float * g_f32 = (global float *) ((global char *) dst_g + offsetd_g);
++        const int row = first_row + sl;
++        if (sl < 4 && row < ne01) {
++            const float x0 = sl == 0 ? acc.s0 : (sl == 1 ? acc.s1 : (sl == 2 ? acc.s2 : acc.s3));
++            const float x1 = sl == 0 ? acb.s0 : (sl == 1 ? acb.s1 : (sl == 2 ? acb.s2 : acb.s3));
++            a_f32[row] = x0;
++            b_f32[row] = x1;
++            const float silu = x0 / (1.0f + exp(-x0));   // kernel_swiglu's expression
++            g_f32[row] = silu*x1;
++        }
++    }
++}
+ // Two products of the same activation column with two weights of one shape (the shared expert's gate and
+ // up projection): the rowsplit kernel's work-groups for a, then the same for b, in one launch. A work-group
+ // does what it does in kernel_mul_mv_q8_0_f32_rowsplit, so the values are the two launches'.
+-- 
+2.39.5
+

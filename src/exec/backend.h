@@ -200,6 +200,21 @@ struct ModelStatus {
     // reference or bytes, which is why /props carries the count and
     // GET /v1/audio/voices the names.
     std::vector<std::string> voices;
+    // The served embedding vector's width: llama_model_n_embd_out, the
+    // dimension a pooled vector has (which differs from the input width for the
+    // models whose two differ). 0 when the backend publishes nothing, which
+    // /props and /v1/models print as null rather than as a zero that would read
+    // as a real dimension.
+    int         n_embd = 0;
+    // --embedding: the routes are served (docs/embedding-service.md). False on
+    // a start without the flag, which is how they refuse clearly.
+    bool        embedding = false;
+    // The pooling the context actually runs, as a name: "none", "mean", "cls"
+    // or "last". The llama backend reads it off the created context
+    // (llama_pooling_type), so it is the artifact's metadata resolved through
+    // --pooling, never the flag alone; empty when the backend publishes
+    // nothing. `none` is not OpenAI-compatible, which the OAI route refuses.
+    std::string pooling;
     bool        dflash_enabled = false;   // --llama-dflash-gguf: the DFlash2 or DSpark drafter loaded
     int         dflash_drafts  = 0;       // its drafts a verify: --llama-dflash capped by its block
     std::string dflash_kind;              // "dflash2" or "dspark" (Inkling 2's Markov drafter); empty when none
@@ -282,6 +297,26 @@ struct SpeechInput {
     std::string text;
     std::string voice;
     SamplerParams sampler;
+};
+
+// One embeddings request (POST /v1/embeddings, POST /embeddings): the inputs
+// already tokenised by the API -- one id vector per input, in the request's
+// order -- and the norm their pooled vectors carry out (-1 none, 0 max-abs,
+// 1 taxicab, 2 euclidean, N > 2 the p-norm; llama.cpp's common_embd_normalize
+// numbering, resolved from --embd-normalize and the request's own override).
+// No sampler rides along: an embeddings request draws no token.
+struct EmbeddingInput {
+    std::vector<std::vector<int>> prompts;
+    int                           normalize = 2;
+};
+
+// One input's answer: the vectors the pooling produced, and the token count
+// the request's usage is the sum of. A pooled context (mean/cls/last) gives one
+// vector per input; pooling `none` gives one per token, which is what
+// llama.cpp's own (non-OpenAI) route answers and the OpenAI route refuses.
+struct EmbeddingRow {
+    std::vector<std::vector<float>> vectors;
+    int                             n_tokens = 0;
 };
 
 // A request the backend cannot serve because of its own content (an image it
@@ -611,6 +646,34 @@ public:
         error = "this backend has no TTS";
         return false;
     }
+
+    // One pooled vector per prompt of `in.prompts` (docs/embedding-service.md).
+    // `slot` is the lane, as in generate(): the sequence its tokens are decoded
+    // on, and the sequence the pooled row is read from. On success `out` holds
+    // one EmbeddingRow per prompt, in order, the vectors already normalised by
+    // `in.normalize`; on failure `error` says why and `out` is NOT usable -- it
+    // is cleared on entry and left partially filled, holding a row for each
+    // input that got through before the failure. A caller that gets false must
+    // not answer those rows (run_embeddings answers 400 or 500 by the error and
+    // drops `rows`).
+    //
+    // An input the client made too long for the pooling is the client's: an
+    // input past the lane throws ContextOverflowError, one that does not fit the
+    // micro-batch a mean/cls row needs, or that a non-causal model cannot chunk,
+    // throws InputError. Both are the handlers' 400.
+    //
+    // The lane is left as the language path expects to find it -- no cells, an
+    // empty token list, no checkpoints -- on every exit, the refusals included.
+    //
+    // The default refuses, as generate_speech's does: the route has already
+    // refused a start without --embedding (prepare_embeddings), so this is the
+    // answer for a caller that reached the seam directly.
+    virtual bool embed(const EmbeddingInput& in, int slot, std::vector<EmbeddingRow>& out,
+                       std::string& error, GenerationStats& stats) {
+        (void)in; (void)slot; (void)out; (void)stats;
+        error = "this backend has no embeddings";
+        return false;
+    }
 };
 
 // The stub's trained context: a plausible stand-in (the larger Qwen3 family's),
@@ -637,12 +700,19 @@ inline std::vector<int> prompt_ids_raw(const GenerationInput& in, Tokenizer& tok
 // `prefill_ubatches`: how many ubatches the simulated prefill takes, so the
 // prefill's cancellation boundaries (a gone client, a stop signal) are on the
 // tested path. 1 keeps the immediate prefill it always had.
+// `cfg`: the start's own configuration, so the stub publishes what the unit
+// asked for -- the embeddings mode, its pooling and the vector width its
+// deterministic vectors have (DESIGN.md §4: the stub serves the whole surface,
+// and a route's refusal is a served configuration, not a missing model). Null
+// outside a server (a test that only needs the generation seam).
+struct Config;
 std::unique_ptr<Backend> make_stub_backend(int n_ctx, int delay_ms = 0,
                                            const std::string& served_name = {},
                                            const std::vector<int>& lane_ctx = {},
                                            const SamplerDefaults& sampler = {},
                                            int prefill_ubatches = 1,
-                                           const nlohmann::json& renderer_material = {});
+                                           const nlohmann::json& renderer_material = {},
+                                           const Config* cfg = nullptr);
 
 #ifdef ARCINT_LLAMA
 // The libllama executor (ggml OpenCL), the GGUF in --gguf.

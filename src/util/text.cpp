@@ -72,6 +72,44 @@ std::string human_bytes(uint64_t bytes) {
     return buf;
 }
 
+std::string base64_encode(std::string_view bytes) {
+    static const char* kAlphabet =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    std::string out;
+    out.reserve(((bytes.size() + 2) / 3) * 4);
+
+    size_t i = 0;
+    for (; i + 2 < bytes.size(); i += 3) {
+        const uint32_t v = (static_cast<uint8_t>(bytes[i]) << 16) |
+                           (static_cast<uint8_t>(bytes[i + 1]) << 8) |
+                           static_cast<uint8_t>(bytes[i + 2]);
+        out.push_back(kAlphabet[(v >> 18) & 0x3f]);
+        out.push_back(kAlphabet[(v >> 12) & 0x3f]);
+        out.push_back(kAlphabet[(v >> 6) & 0x3f]);
+        out.push_back(kAlphabet[v & 0x3f]);
+    }
+    // The tail: two bytes become three characters plus one pad, one byte two
+    // plus two. Encoding it through the same shift keeps the bit order the
+    // three-byte arm has, so a decoder reads the buffer back byte for byte.
+    const size_t rest = bytes.size() - i;
+    if (rest == 2) {
+        const uint32_t v = (static_cast<uint8_t>(bytes[i]) << 16) |
+                           (static_cast<uint8_t>(bytes[i + 1]) << 8);
+        out.push_back(kAlphabet[(v >> 18) & 0x3f]);
+        out.push_back(kAlphabet[(v >> 12) & 0x3f]);
+        out.push_back(kAlphabet[(v >> 6) & 0x3f]);
+        out.push_back('=');
+    } else if (rest == 1) {
+        const uint32_t v = static_cast<uint8_t>(bytes[i]) << 16;
+        out.push_back(kAlphabet[(v >> 18) & 0x3f]);
+        out.push_back(kAlphabet[(v >> 12) & 0x3f]);
+        out.push_back('=');
+        out.push_back('=');
+    }
+    return out;
+}
+
 size_t partial_stop_suffix(std::string_view text, std::string_view stop) {
     if (stop.empty()) return 0;
 

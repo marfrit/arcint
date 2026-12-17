@@ -46,6 +46,16 @@ int gpu_ordinal(const std::string& w, bool* is_index) {
 
 ClPick refuse(std::string e) { return ClPick{{}, std::move(e)}; }
 
+// ASCII case-insensitive equality, so "cpu" and "CPU" are one word
+bool iequals(const std::string& a, const char* b) {
+    size_t i = 0;
+    for (; i < a.size(); ++i, ++b) {
+        if (*b == '\0') return false;
+        if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(*b))) return false;
+    }
+    return *b == '\0';
+}
+
 }  // namespace
 
 std::vector<ClDeviceDesc> opencl_enumerate() {
@@ -114,6 +124,49 @@ ClPick pick_cards(const std::vector<ClDeviceDesc>& all, const std::vector<std::s
         pick.cards.push_back(*hit);
     }
     return pick;
+}
+
+bool device_is_cpu(const std::string& device) { return iequals(device, "cpu"); }
+
+std::string device_word_refusal(const std::string& device) {
+    // "none" reads as "no card" for an operator who has not seen this build's
+    // word. It is not a card (pick_cards would answer with "no OpenCL GPU
+    // matches" over a word the operator meant as a path), and it is not the
+    // CPU path either: refused, with the word that runs on the CPU.
+    if (iequals(device, "none"))
+        return "--device none names no compute path: --device CPU runs llama.cpp's CPU backend "
+               "(a card is GPU.0/GPU.N or a device-name substring)";
+    return {};
+}
+
+DeviceSelection select_device(const std::vector<std::string>& wanted,
+                             const std::function<std::vector<ClDeviceDesc>()>& enumerate,
+                             bool device_given, bool ze_affinity_set) {
+    DeviceSelection sel;
+    // A CPU word picks nothing: no enumeration, no OpenCL, no card check. CPU
+    // is one path, not a card among two, so a list that holds it is refused.
+    size_t n_cpu = 0;
+    for (const std::string& w : wanted) n_cpu += device_is_cpu(w) ? 1 : 0;
+    if (n_cpu > 0) {
+        if (wanted.size() != 1)
+            sel.error = "--device CPU takes no card: give CPU alone (a card is GPU.0/GPU.N or a device-name substring)";
+        else
+            sel.cpu = true;
+        return sel;
+    }
+
+    const std::vector<ClDeviceDesc> all = enumerate();
+    if (const std::string r = unselected_multi_gpu_refusal(all, device_given, ze_affinity_set); !r.empty()) {
+        sel.error = r;
+        return sel;
+    }
+    ClPick picked = pick_cards(all, wanted);
+    if (!picked.error.empty()) {
+        sel.error = std::move(picked.error);
+        return sel;
+    }
+    sel.cards = std::move(picked.cards);
+    return sel;
 }
 
 std::string ggml_opencl_devices_value(const std::vector<ClDeviceDesc>& cards) {

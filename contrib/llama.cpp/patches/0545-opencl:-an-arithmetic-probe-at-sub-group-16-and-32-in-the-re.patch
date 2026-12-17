@@ -1,0 +1,97 @@
+From c381b9ef73751d8b0bb36e89af26796e27771d6f Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sun, 13 Dec 2026 23:59:28 +0100
+Subject: [PATCH 28] opencl: an arithmetic probe at sub-group 16 and 32 in the read sweep
+
+262144 and 32768 items a launch, 256 loop passes an item, nothing read in the loop: a chain of two
+multiply-adds, and the q8_0 step (eight codes to float, eight multiply-adds). A line a kernel with
+the device time a launch. Says whether a thread of 32 lanes does the work of two threads of 16 in
+the same time, the question behind the sub-group size of the dense products.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp | 67 ++++++++++++++++++++++++++++++++++++
+ 1 file changed, 67 insertions(+)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index aca9f85..8f94d91 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -14765,6 +14765,73 @@ static void ggml_cl_ftrace_probe(ggml_backend_opencl_context * backend_ctx, stru
+                 }
+             }
+         }
++        // arithmetic only: 262144 items a launch, 256 loop passes an item, nothing read in the loop. Two bodies (a
++        // chain of two multiply-adds; the q8_0 step: eight codes to float and eight multiply-adds) at sub-group 16
++        // and 32. A line a kernel: device us a launch and ps an item and pass. Says whether a thread of 32 lanes
++        // does the work of two threads of 16 in the same time.
++        if (tok) {
++            static const char * alu_src =
++                "#pragma OPENCL EXTENSION cl_intel_subgroups : enable\n"
++                "#define MAD_BODY const uint gid = get_global_id(0); float a = (float) (gid & 255u) * 0.001f + 1.0f; float acc = 0.0f; "
++                "for (uint i = 0; i < n4; i++) { acc = acc * 1.0001f + a; a = a * 0.999f + 0.001f; } out[gid] = as_uint(acc);\n"
++                "#define CVT_BODY const uint gid = get_global_id(0); ulong q = 0x0102030405060708UL * (ulong) (gid | 1u); float8 y = (float8) ((float) (gid & 63u) * 0.01f); float acc = 0.0f; "
++                "for (uint i = 0; i < n4; i++) { const float8 qv = convert_float8(as_char8(q)); float sq = 0.0f; "
++                "sq += qv.s0*y.s0; sq += qv.s1*y.s1; sq += qv.s2*y.s2; sq += qv.s3*y.s3; sq += qv.s4*y.s4; sq += qv.s5*y.s5; sq += qv.s6*y.s6; sq += qv.s7*y.s7; "
++                "acc += sq * 0.5f; q = q * 6364136223846793005UL + 1442695040888963407UL; } out[gid] = as_uint(acc);\n"
++                "__attribute__((intel_reqd_sub_group_size(16))) kernel void alu_mad_s16(global const uint4 * src, global uint * out, const uint n4) { MAD_BODY }\n"
++                "__attribute__((intel_reqd_sub_group_size(32))) kernel void alu_mad_s32(global const uint4 * src, global uint * out, const uint n4) { MAD_BODY }\n"
++                "__attribute__((intel_reqd_sub_group_size(16))) kernel void alu_cvt_s16(global const uint4 * src, global uint * out, const uint n4) { CVT_BODY }\n"
++                "__attribute__((intel_reqd_sub_group_size(32))) kernel void alu_cvt_s32(global const uint4 * src, global uint * out, const uint n4) { CVT_BODY }\n";
++            cl_program ap = clCreateProgramWithSource(context, 1, &alu_src, nullptr, &err);
++            if (ap != nullptr && clBuildProgram(ap, 1, &device, "", nullptr, nullptr) == CL_SUCCESS) {
++                static const char * an[] = { "alu_mad_s16", "alu_mad_s32", "alu_cvt_s16", "alu_cvt_s32" };
++                static const size_t ag[] = { 262144, 32768 };
++                const cl_uint passes = 256;
++                const int AL = 200;
++                for (int ki = 0; ki < 4; ki++) {
++                    cl_kernel ak = clCreateKernel(ap, an[ki], &err);
++                    if (ak == nullptr) { continue; }
++                    clSetKernelArg(ak, 0, sizeof(cl_mem), &buf_src);
++                    clSetKernelArg(ak, 1, sizeof(cl_mem), &buf_res);
++                    clSetKernelArg(ak, 2, sizeof(cl_uint), &passes);
++                    for (int gi = 0; gi < 2; gi++) {
++                        const size_t g = ag[gi], l = 256;
++                        double busy[3]; int nr = 0; bool aok = true;
++                        for (int run = 0; run < 4 && aok; run++) {
++                            for (int i = 0; i < AL; i++) {
++                                if (clEnqueueNDRangeKernel(queue, ak, 1, nullptr, &g, &l, 0, nullptr, &tev[(size_t) i]) != CL_SUCCESS) {
++                                    clFinish(queue);
++                                    for (int j = 0; j < i; j++) { clReleaseEvent(tev[(size_t) j]); }
++                                    aok = false; break;
++                                }
++                            }
++                            if (!aok) { break; }
++                            clFinish(queue);
++                            double bsum = 0.0;
++                            for (int i = 0; i < AL; i++) {
++                                cl_ulong st = 0, en = 0;
++                                clGetEventProfilingInfo(tev[(size_t) i], CL_PROFILING_COMMAND_START, sizeof(st), &st, nullptr);
++                                clGetEventProfilingInfo(tev[(size_t) i], CL_PROFILING_COMMAND_END, sizeof(en), &en, nullptr);
++                                clReleaseEvent(tev[(size_t) i]);
++                                bsum += (double) (en - st) / 1000.0;
++                            }
++                            if (run > 0) { busy[nr++] = bsum / AL; }
++                        }
++                        if (aok && nr == 3) {
++                            std::sort(busy, busy + 3);
++                            GGML_LOG_WARN("ggml_opencl: ftrace_probe_alu kernel=%s gws=%zu lws=%zu passes=%u launches=%d busy_us=%.3f ps_item_pass=%.2f (a launch, median of 3)\n",
++                                          an[ki], g, l, passes, AL, busy[1], busy[1] * 1e6 / ((double) g * passes));
++                        } else {
++                            GGML_LOG_WARN("ggml_opencl: ftrace_probe_alu kernel=%s gws=%zu FAILED (enqueue)\n", an[ki], g);
++                        }
++                    }
++                    clReleaseKernel(ak);
++                }
++            } else {
++                GGML_LOG_WARN("ggml_opencl: ftrace_probe_alu FAILED (build)\n");
++            }
++            if (ap != nullptr) { clReleaseProgram(ap); }
++        }
+         if (!tok) { GGML_LOG_WARN("ggml_opencl: ftrace_probe_transition FAILED (build or enqueue)\n"); }
+         for (int i = 0; i < nk; i++) { if (ks[i].k != nullptr) { clReleaseKernel(ks[i].k); } }
+         for (int oi = 0; oi < 2; oi++) { if (tp[oi] != nullptr) { clReleaseProgram(tp[oi]); } }
+-- 
+2.39.5
+

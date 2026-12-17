@@ -1,0 +1,29 @@
+From db115668c63bcef760b8f4c2b4c83e61d2857f59 Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sun, 13 Dec 2026 17:34:05 +0100
+Subject: [PATCH 6] opencl: forward declarations for the lane M levers (ggml_cl_fuse_debug, ggml_cl_kq_cached)
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EWpfhDgYNA21tETDP9ueBE
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 596a67e..fcf3883 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -16872,6 +16872,9 @@ static bool ggml_opencl_can_fuse_topk_moe(const ggml_backend_opencl_context * ba
+     return ggml_can_fuse_subgraph(cgraph, i, 10, ops, outs, 2);
+ }
+ 
++static bool ggml_cl_fuse_debug();
++static bool ggml_cl_kq_cached(const ggml_cl_kq_act & c, const ggml_backend_opencl_context * backend_ctx,
++                              const ggml_tensor * src1, cl_mem mem, cl_ulong off, int n_vals);
+ static void ggml_cl_topk_moe_fused(ggml_backend_t backend, ggml_cgraph * cgraph, int i) {
+     ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *) backend->context;
+     ggml_tensor ** n = cgraph->nodes + i;
+-- 
+2.39.5
+

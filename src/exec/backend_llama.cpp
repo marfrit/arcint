@@ -5,6 +5,7 @@
 // llama.cpp keeps the weights, the tokenizer, the attention KV and the
 // recurrent (gated delta-net) state, one sequence per lane.
 #include "exec/backend.h"
+#include "exec/embd_normalize.h"   // the served vector's norm (--embd-normalize)
 #include "exec/ftrace_phase.h"
 #include "exec/tokenize-once.h"
 #include "core/renderer_material.h"
@@ -19,6 +20,7 @@
 #include "core/qwen35_loop.h"
 #include "core/swa_window.h"
 #include "exec/kv_prefix.h"
+#include "exec/lane_guard.h"
 #include "core/markers.h"
 
 #ifdef ARCINT_LLAMA
@@ -261,6 +263,39 @@ size_t marker_count(std::string_view s) {
 // --llama-kv's names (config.cpp admits only these)
 ggml_type kv_type(const std::string& t) {
     return t == "q8_0" ? GGML_TYPE_Q8_0 : t == "q4_0" ? GGML_TYPE_Q4_0 : GGML_TYPE_F16;   // q4_0: V only
+}
+
+// The pooling type, under a name this TU can spell: llama.h declares `enum
+// llama_pooling_type` at file scope and, further down, the function
+// `llama_pooling_type(ctx)` -- in C++ the function's name hides the enum's, so
+// the bare spelling is a value here and not a type (llama.cpp's own C++ only
+// ever calls the function, never names the type). The elaborated form names the
+// same type in this tree and in upstream's.
+using llama_pooling_t = enum llama_pooling_type;
+
+// --pooling as the context takes it (config.h's pooling). An empty value is
+// llama.cpp's UNSPECIFIED: the artifact's own metadata decides, and a GGUF with
+// no pooling key lands on NONE (llama-context.cpp's cparams from params).
+// llama.cpp's `rank` is not reachable from the flag: it is the reranking
+// endpoint's pooling, which arcint does not serve (config.cpp refuses it).
+llama_pooling_t pooling_of(const std::string& p) {
+    if (p == "none") return LLAMA_POOLING_TYPE_NONE;
+    if (p == "mean") return LLAMA_POOLING_TYPE_MEAN;
+    if (p == "cls")  return LLAMA_POOLING_TYPE_CLS;
+    if (p == "last") return LLAMA_POOLING_TYPE_LAST;
+    return LLAMA_POOLING_TYPE_UNSPECIFIED;
+}
+
+// The name /props publishes for the pooling the context actually runs.
+const char* pooling_name(llama_pooling_t t) {
+    switch (t) {
+        case LLAMA_POOLING_TYPE_NONE: return "none";
+        case LLAMA_POOLING_TYPE_MEAN: return "mean";
+        case LLAMA_POOLING_TYPE_CLS:  return "cls";
+        case LLAMA_POOLING_TYPE_LAST: return "last";
+        case LLAMA_POOLING_TYPE_RANK: return "rank";
+        default:                      return "unspecified";
+    }
 }
 
 // contrib/llama.cpp 0209 (the OpenCL q8_0 / q4_0 write through a view) in the llama
@@ -509,29 +544,28 @@ class LlamaBackend final : public Backend {
 
 public:
     LlamaBackend(const Config& cfg, int n_ctx) {
-        // --device: one card, or the two cards of --llama-layer-split in layer order
+        // --device: one card, or the two cards of --llama-layer-split in layer
+        // order. CPU names no card: llama/ggml run on the always-registered CPU
+        // backend, and every card step below is skipped.
         const std::vector<std::string> wanted = cfg.llama_devices.empty() ? std::vector<std::string>{ cfg.device } : cfg.llama_devices;
         // one OpenCL platform may hold several cards: the pick is by device
         // (exec/opencl_card_select.h), and GGML_OPENCL_DEVICES names exactly
-        // those devices for ggml's OpenCL backend (0023), one card or two
-        const std::vector<ClDeviceDesc> visible = opencl_enumerate();
-        // The start refusal: more than one GPU visible and no card chosen (no
-        // --device, no ZE_AFFINITY_MASK). Without a choice the model loads on
-        // GPU.0 alone and spills off the card into system memory the operator
-        // cannot see; the start is refused here, before any pick or load.
-        // GGML_OPENCL_DEVICES is not read: the loader below overwrites it with
-        // this build's own pick.
+        // those devices for ggml's OpenCL backend (0023), one card or two. The
+        // same step holds the start refusal: more than one GPU visible and no
+        // card chosen (no --device, no ZE_AFFINITY_MASK). Without a choice the
+        // model loads on GPU.0 alone and spills off the card into system memory
+        // the operator cannot see; the start is refused here, before any pick
+        // or load. GGML_OPENCL_DEVICES is not read: the loader below overwrites
+        // it with this build's own pick. A CPU start is a choice: nothing is
+        // enumerated, no card is checked.
         const auto env_set = [](const char* name) {
             const char* v = getenv(name);
             return v != nullptr && v[0] != 0;
         };
-        if (const std::string r = unselected_multi_gpu_refusal(
-                visible, cfg.device_given, env_set("ZE_AFFINITY_MASK"));
-            !r.empty())
-            throw std::runtime_error(r);
-        const ClPick picked = pick_cards(visible, wanted);
-        if (!picked.error.empty()) throw std::runtime_error(picked.error);
-        const std::vector<ClDeviceDesc>& cards = picked.cards;
+        const DeviceSelection sel = select_device(wanted, opencl_enumerate, cfg.device_given,
+                                                  env_set("ZE_AFFINITY_MASK"));
+        if (!sel.error.empty()) throw std::runtime_error(sel.error);
+        const std::vector<ClDeviceDesc>& cards = sel.cards;
         const bool split = cards.size() > 1;
         if (split && cfg.llama_layer_split <= 0)
             throw std::runtime_error("two cards need --llama-layer-split K");
@@ -540,25 +574,37 @@ public:
         const std::string cl_ids = ggml_opencl_devices_value(cards);
         // GGML_OPENCL_DEVICES wins over the platform/device pair (0023); a value
         // already in the environment that names other devices is replaced, named
-        // once, because leaving it would place the model on the operator's cards
-        const char* old_devices = getenv("GGML_OPENCL_DEVICES");
-        if (old_devices != nullptr && old_devices[0] != 0 && cl_ids != old_devices)
-            log::warn("load", "--device %s: GGML_OPENCL_DEVICES=%s in the environment, using %s", cfg.device.c_str(),
-                      old_devices, cl_ids.c_str());
-        setenv("GGML_OPENCL_DEVICES", cl_ids.c_str(), 1);
-        unsetenv("GGML_OPENCL_PLATFORM");
-        unsetenv("GGML_OPENCL_DEVICE");
+        // once, because leaving it would place the model on the operator's cards.
+        // A CPU start names no device: an inherited value is UNSET here, not
+        // left for ggml's OpenCL backend to read, so the start is what its flags
+        // say -- the empty device list below keeps every tensor on the CPU and
+        // nothing in the environment can put one back on a card.
+        if (!sel.cpu) {
+            const char* old_devices = getenv("GGML_OPENCL_DEVICES");
+            if (old_devices != nullptr && old_devices[0] != 0 && cl_ids != old_devices)
+                log::warn("load", "--device %s: GGML_OPENCL_DEVICES=%s in the environment, using %s", cfg.device.c_str(),
+                          old_devices, cl_ids.c_str());
+            setenv("GGML_OPENCL_DEVICES", cl_ids.c_str(), 1);
+            unsetenv("GGML_OPENCL_PLATFORM");
+            unsetenv("GGML_OPENCL_DEVICE");
+        } else if (const char* old_devices = getenv("GGML_OPENCL_DEVICES"); old_devices != nullptr && old_devices[0] != 0) {
+            log::warn("load", "--device CPU: GGML_OPENCL_DEVICES=%s in the environment, unset (a CPU start names no device)",
+                      old_devices);
+            unsetenv("GGML_OPENCL_DEVICES");
+        }
         llama_log_set(route_llama_log, nullptr);
         llama_backend_init();
 
         // KV streaming (I5): does the selected device take a paged FLASH_ATTN_EXT? The
         // probe is the node the cache will build (0119's API, 0122's kernel), asked
         // through the device's supports_op before any model loads; a flag it cannot
-        // honour is refused, never run on the CPU reference.
+        // honour is refused, never run on the CPU reference. A CPU start has no card
+        // to ask: the probe is not run, and the rule refuses the flag (the pages are
+        // never streamed to the CPU).
         if (cfg.llama_kv_resident_mib > 0 || cfg.llama_kv_resident_decode_mib > 0) {
             const arcint::KvStreamAsk ask{ cfg.llama_kv_resident_mib, cfg.llama_kv_resident_decode_mib,
-                                   kv_stream_probe(/*n_head_kv*/ 4, /*n_head*/ 24, /*rows*/ 6),
-                                   cards[0].name.find("B60") != std::string::npos,
+                                   sel.cpu ? false : kv_stream_probe(/*n_head_kv*/ 4, /*n_head*/ 24, /*rows*/ 6),
+                                   !sel.cpu && cards[0].name.find("B60") != std::string::npos,
                                    /*flash attention*/ true, /* --llama-kv */ llama_kv_dtype(cfg) };
             const std::string no = arcint::kv_stream_refusal(ask);
             if (!no.empty()) throw std::runtime_error(no);
@@ -596,25 +642,40 @@ public:
         // card and two alike. A build without 0023 lists one, and a platform
         // holding two cards registered both would list both -- a count that is
         // not the pick refuses the start, before a layer can land on the other
-        // card
-        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
-            ggml_backend_dev_t d = ggml_backend_dev_get(i);
-            if (ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU) devs_.push_back(d);
+        // card. A CPU start lists no GPU device at all: the CPU is the path.
+        if (!sel.cpu) {
+            for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+                ggml_backend_dev_t d = ggml_backend_dev_get(i);
+                if (ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU) devs_.push_back(d);
+            }
+            if (devs_.size() != cards.size())
+                throw std::runtime_error(log::format("--device %s: llama.cpp lists %zu GPU devices for GGML_OPENCL_DEVICES=%s, not %zu "
+                                                     "(contrib/llama.cpp patch 0023)", cfg.device.c_str(), devs_.size(), cl_ids.c_str(),
+                                                     cards.size()));
+            // ggml's description is the device's CL_DEVICE_NAME, the name the pick read: a
+            // different name is a different card (e.g. a llama.cpp without 0023, which
+            // ignores GGML_OPENCL_DEVICES and registers platform 0's device), and the
+            // start is refused rather than run on a card the log does not name
+            for (size_t i = 0; i < cards.size(); ++i)
+                if (cards[i].name != ggml_backend_dev_description(devs_[i]))
+                    throw std::runtime_error(log::format("--device %s: llama.cpp's device %zu is %s (%s), not the picked %s",
+                                                         cfg.device.c_str(), i, ggml_backend_dev_name(devs_[i]),
+                                                         ggml_backend_dev_description(devs_[i]), cards[i].name.c_str()));
         }
-        if (devs_.size() != cards.size())
-            throw std::runtime_error(log::format("--device %s: llama.cpp lists %zu GPU devices for GGML_OPENCL_DEVICES=%s, not %zu "
-                                                 "(contrib/llama.cpp patch 0023)", cfg.device.c_str(), devs_.size(), cl_ids.c_str(),
-                                                 cards.size()));
-        // ggml's description is the device's CL_DEVICE_NAME, the name the pick read: a
-        // different name is a different card (e.g. a llama.cpp without 0023, which
-        // ignores GGML_OPENCL_DEVICES and registers platform 0's device), and the
-        // start is refused rather than run on a card the log does not name
-        for (size_t i = 0; i < cards.size(); ++i)
-            if (cards[i].name != ggml_backend_dev_description(devs_[i]))
-                throw std::runtime_error(log::format("--device %s: llama.cpp's device %zu is %s (%s), not the picked %s",
-                                                     cfg.device.c_str(), i, ggml_backend_dev_name(devs_[i]),
-                                                     ggml_backend_dev_description(devs_[i]), cards[i].name.c_str()));
+        // the list is always null-terminated, and a CPU start's is empty: llama.cpp
+        // then places no layer on a device (every tensor host memory, the CPU backend
+        // runs it), and `mp.devices` says so rather than leaving the choice to libllama
         devs_.push_back(nullptr);
+        if (sel.cpu) {
+            // The proof, in the load log rather than in the flag: whatever ggml
+            // registered for its card backend, none of it is in this model's
+            // device list, so no layer lands on a device.
+            size_t n_registered = 0;
+            for (size_t i = 0; i < ggml_backend_dev_count(); ++i)
+                if (ggml_backend_dev_type(ggml_backend_dev_get(i)) == GGML_BACKEND_DEVICE_TYPE_GPU) ++n_registered;
+            log::info("load", "--device CPU: %zu GPU device%s registered, none in the model's device list (no layer on a device)",
+                      n_registered, n_registered == 1 ? "" : "s");
+        }
         if (!split) {
             // exactly the picked device, so libllama cannot place a layer on
             // another one of the platform (mp.devices, null-terminated)
@@ -1069,8 +1130,13 @@ public:
         cp.n_batch         = static_cast<uint32_t>(n_batch_);
         // with the expert cache a prefill ubatch gathers the bank's routed experts
         // over the link once: the whole batch in one ubatch reads them once per
-        // n_batch tokens instead of per 512
-        cp.n_ubatch        = static_cast<uint32_t>(ec_on ? n_batch_ : std::min(n_batch_, 512));
+        // n_batch tokens instead of per 512. --embedding asks the same: a
+        // mean- or cls-pooled row is written per micro-batch, so an input longer
+        // than the micro-batch would answer with its last chunk's pool alone --
+        // the micro-batch is the whole batch there, and an input that still does
+        // not fit is refused by name (embed(), docs/embedding-service.md).
+        const bool whole_ubatch = ec_on || cfg.embedding;
+        cp.n_ubatch        = static_cast<uint32_t>(whole_ubatch ? n_batch_ : std::min(n_batch_, 512));
         // --prefill-ubatch: the operator's micro-batch, capped at the chunk
         if (cfg.prefill_ubatch > 0) cp.n_ubatch = static_cast<uint32_t>(std::min(n_batch_, cfg.prefill_ubatch));
         cp.n_kv_reserve    = cfg.llama_reserve_cells;
@@ -1116,6 +1182,31 @@ public:
             cp.n_outputs_max         = 0;   // 0 = llama.cpp's n_batch
             cp.n_outputs_max_per_seq = 0;   // 0 = n_outputs_max
         }
+        // --embedding (docs/embedding-service.md): both properties are the
+        // context's and are set here, once, at the load: the pooling
+        // (llama_context_params::pooling_type) and the embeddings output.
+        // llama_set_embeddings() is not called on this context again -- it
+        // marks the scheduler for a re-reserve whenever the value changes
+        // (llama-context.cpp's set_embeddings), and a re-reserve inside a
+        // request is the per-request reload a served request must not pay.
+        //
+        // What the permanent flag costs is the pooled modes' LM head: a
+        // context that outputs embeddings with a pooling other than none skips
+        // the LM head in every graph it builds (llama-graph.cpp's build_logits
+        // drops t_logits), so such a unit answers the embedding routes only
+        // and refuses the language ones by name (api/handlers.cpp). --pooling
+        // none keeps the head, so that unit serves both routes.
+        //
+        // The output reservation is lifted as in the TTS arm above, because an
+        // embedding batch outputs EVERY token of the batch (llama.cpp refuses
+        // a pooled embedding otherwise: "pooled embedding requires that all
+        // tokens are output").
+        if (cfg.embedding) {
+            cp.embeddings            = true;
+            cp.pooling_type          = pooling_of(cfg.pooling);
+            cp.n_outputs_max         = 0;   // 0 = llama.cpp's n_batch
+            cp.n_outputs_max_per_seq = 0;   // 0 = n_outputs_max
+        }
 #ifdef ARCINT_LLAMA_SLOT_LOAN
         // the loan asks the context for the loan chunk; without a loan the buffers
         // stay reserved for the resident chunk (a 1,000-token follow-up pays
@@ -1141,9 +1232,12 @@ public:
                 dory_start_forecast(wcard > 0 ? wcard : llama_model_size(model_), status_.dory.kv_layers, cfg.llama_kv_k,
                                     cfg.llama_kv_v, pool, lanes_, cp.kv_unified, cfg.llama_reserve_cells,
                                     static_cast<int>(cp.n_ubatch));
+            // the card's OpenCL figure; a CPU start has no card, and the forecast
+            // and its warning both take 0 as "no figure to compare against"
+            const std::uint64_t card_bytes = cards.empty() ? 0 : cards[0].mem_bytes;
             log::info("load", "%s",
-                      dory_forecast_line(st.card, cards[0].mem_bytes, static_cast<int>(cp.n_ubatch), wcard > 0).c_str());
-            if (const std::string w = dory_fit_warning(st.card, cards[0].mem_bytes, st.cells, status_.dory.kv_layers,
+                      dory_forecast_line(st.card, card_bytes, static_cast<int>(cp.n_ubatch), wcard > 0).c_str());
+            if (const std::string w = dory_fit_warning(st.card, card_bytes, st.cells, status_.dory.kv_layers,
                                                        cfg.llama_kv_k, cfg.llama_kv_v);
                 !w.empty())
                 log::warn("load", "%s", w.c_str());
@@ -1517,6 +1611,24 @@ public:
         status_.kv_stream.paged_fa     = kv_stream_paged_;
         status_.kv_stream.requested    = cfg.llama_kv_stream_on();
         status_.arch          = arch;
+        // The embeddings surface's two published numbers: the width of a
+        // served vector (the OUTPUT width, which is what a pooled row has and
+        // what the OpenAI shape answers; it differs from the input width for
+        // the models whose two differ) and the pooling the context runs, read
+        // off the context so it is the artifact's metadata resolved through
+        // --pooling, never the flag alone. The name is published only in the
+        // mode that creates a pooled context; without --embedding this is a
+        // language context and a pooling name would describe nothing served.
+        status_.n_embd    = llama_model_n_embd_out(model_);
+        status_.embedding = cfg.embedding;
+        if (cfg.embedding) {
+            status_.pooling = pooling_name(llama_pooling_type(ctx_));
+            // the load line the smoke test reads the served pooling off, in the
+            // same "pooling type = N" spelling libllama's own load prints
+            log::info("load", "embeddings | n_embd %d | pooling type = %d (%s) | normalize %d",
+                      status_.n_embd, static_cast<int>(llama_pooling_type(ctx_)),
+                      status_.pooling.c_str(), cfg.embd_normalize);
+        }
         {
             // llama_model_desc is "<arch> <size label> <file type>"; the file
             // type ("Q4_K - Medium", "IQ2_XS - 2.3125 bpw") is the quant
@@ -1557,11 +1669,13 @@ public:
             // backbone (libllama) on the card -- the hybrid placement the
             // TTS real-time campaign measured as the best arm. One mmproj
             // context takes one backend for all its halves (clip.cpp); the TTS
-            // mmproj carries no vision half. "gpu" is the default.
+            // mmproj carries no vision half. "gpu" is the default. A CPU start
+            // places the projector on the CPU as well: no card was named, and
+            // libmtmd's own choice would take one.
             const bool cpu_request = cfg.tts && cfg.tts_gen_device == "cpu";
             const char* force_env  = std::getenv("ARCINT_TTS_GEN_FORCE_GPU");
             const bool  forced_gpu = force_env != nullptr && std::strcmp(force_env, "1") == 0;
-            mtp.use_gpu       = !(cpu_request && !forced_gpu);
+            mtp.use_gpu       = !((cpu_request || sel.cpu) && !forced_gpu);
             mtp.print_timings = cfg.verbosity >= 1;
             mtmd_log_set(route_mtmd_log, nullptr);
             std::string clip_log;
@@ -1665,7 +1779,9 @@ public:
         // budget. A part that is not known before the first request (the OpenCL scratch preallocations, the
         // bank-stream ring, the loan's request-time reserve) is in the margin, measured on a card; anything
         // the process holds on the card above the known demand is the fdinfo residual term below.
-        {
+        // A CPU start has no card to bound: the block runs nothing, mem_cards stays empty and /props'
+        // card block names no card.
+        if (!cards.empty()) {
             std::vector<size_t> card_weights(cards.size(), 0), card_context(cards.size(), 0),
                                 card_compute(cards.size(), 0), card_cache(cards.size(), 0),
                                 card_draft(cards.size(), 0);
@@ -1900,9 +2016,13 @@ public:
             for (int i = 0; i < lanes_; ++i) lane_desc += log::format(" %s%d", i == 0 ? "" : "+ ", cap_[static_cast<size_t>(i)]);
             lane_desc += log::format(" = %lld ctx in one pool", static_cast<long long>(pool));
         }
-        log::info("load", "llama.cpp %s (%s, %.2f GiB) on %s, OpenCL %s %s, in %.1f s; %s%s",
-                  desc, arch, static_cast<double>(llama_model_size(model_)) / (1u << 30), card_names.c_str(),
-                  split ? "devices" : "device", cl_ids.c_str(),
+        // where the model runs: the picked cards with the OpenCL device value, or
+        // the CPU backend (--device CPU: no card was picked, none is named)
+        const std::string placement =
+            sel.cpu ? std::string("on the CPU backend (--device CPU)")
+                    : log::format("on %s, OpenCL %s %s", card_names.c_str(), split ? "devices" : "device", cl_ids.c_str());
+        log::info("load", "llama.cpp %s (%s, %.2f GiB) %s, in %.1f s; %s%s",
+                  desc, arch, static_cast<double>(llama_model_size(model_)) / (1u << 30), placement.c_str(),
                   seconds_since(t_load), lane_desc.c_str(),
                   n_draft_ > 0 ? log::format("; %s drafts up to %d", dspark_ ? "DSpark" : dflash_ ? "DFlash2" : "MTP", n_draft_).c_str() : "");
         if (named_) {
@@ -2670,9 +2790,9 @@ public:
         // the whole ubatch; the synthesis holds the context mutex, as the
         // reference has the context to itself.
         std::lock_guard<std::mutex> lk(mu_);
-        llama_memory_seq_rm(llama_get_memory(ctx_), seq, -1, -1);
-        slot_tokens_[static_cast<size_t>(seq)].clear();
-        ckpts_[static_cast<size_t>(seq)].clear();
+        // the lane is entered and left empty, whatever this call answers (the
+        // helper's embedding positions are not the tokens slot_tokens_ records)
+        LaneGuard lane{clear_lane(seq)};
 
         mtmd_helper_bitmap_wrapper wrap = mtmd_helper_bitmap_init_from_file(
             mctx_, prof.reference_wav.c_str(), /*placeholder*/ false, mtmd_helper_init_opt_default());
@@ -2734,10 +2854,8 @@ public:
         const int lane_cap = cap_[static_cast<size_t>(seq)];
         const int used     = static_cast<int>(llama_memory_seq_pos_max(llama_get_memory(ctx_), seq)) + 1;
         const int asked    = in.sampler.max_tokens >= 0 ? in.sampler.max_tokens : 512;
-        if (lane_cap > 0 && used + 1 >= lane_cap) {
-            llama_memory_seq_rm(llama_get_memory(ctx_), seq, -1, -1);
-            throw ContextOverflowError(used, lane_cap);
-        }
+        if (lane_cap > 0 && used + 1 >= lane_cap)
+            throw ContextOverflowError(used, lane_cap);   // the guard clears on the way out
         const int    max_frames = lane_cap > 0 ? std::min(asked, lane_cap - used - 1) : asked;
         int          n_frames   = 0;
         bool         stop       = false;
@@ -2778,17 +2896,160 @@ public:
         wav.assign(data, data + len);
         stats.completion_tokens = n_frames;
         stats.decode_seconds    = seconds_since(t_gen);
-
-        // leave the lane as the text path expects to find it: the helper's
-        // embedding positions are not the tokens slot_tokens_ records
-        llama_memory_seq_rm(llama_get_memory(ctx_), seq, -1, -1);
-        slot_tokens_[static_cast<size_t>(seq)].clear();
-        ckpts_[static_cast<size_t>(seq)].clear();
-        return true;
+        return true;   // the lane is cleared on the way out (LaneGuard)
     }
 #endif
 
+    // One pooled vector per prompt (POST /v1/embeddings, POST /embeddings;
+    // docs/embedding-service.md). The decode is the language path's own shape
+    // -- one llama_process a micro-batch, the lane's sequence, positions from
+    // zero -- with the two things an embedding needs: every token of the batch
+    // is an output (llama-context.cpp refuses a pooled embedding otherwise),
+    // and the context outputs embeddings. The flag for the latter is the
+    // unit's, set once at the load; this call switches nothing.
+    bool embed(const EmbeddingInput& in, int slot, std::vector<EmbeddingRow>& out,
+               std::string& error, GenerationStats& stats) override {
+        const int  seq    = std::min(std::max(slot, 0), lanes_ - 1);
+        const int  cap    = cap_[static_cast<size_t>(seq)];
+        const int  n_embd = llama_model_n_embd_out(model_);
+        const auto t0     = clock_type::now();
+
+        std::lock_guard<std::mutex> lk(mu_);
+        // Nothing is switched per request here: the context already outputs
+        // embeddings, set once at the load (the ctor). A per-request
+        // llama_set_embeddings() would mark the scheduler for a re-reserve on
+        // the way in and again on the way out, i.e. pay a graph and buffer
+        // rebuild a request for a flag that never had to change.
+
+        // The lane is left as the language path expects to find it, on EVERY
+        // exit of this call: an embedding decode leaves the lane's cells at its
+        // own positions while slot_tokens_ records nothing, and generate() trims
+        // a lane only when its own token list is longer than the common prefix
+        // (`if (common < have.size())`) -- with the token list empty nothing is
+        // removed and the next prompt decodes at position 0 onto occupied
+        // cells. The guard clears on entry, on the ordinary return, on every
+        // `return false` below and on a throw (exec/lane_guard.h).
+        LaneGuard lane{clear_lane(seq)};
+
+        const llama_pooling_t pooling = llama_pooling_type(ctx_);
+        const bool pooled = pooling != LLAMA_POOLING_TYPE_NONE;
+        // A mean- or cls-pooled row is written per micro-batch
+        // (llama-context.cpp's embd_seq), so an input longer than the
+        // micro-batch would answer with the LAST chunk's pool alone. llama.cpp's
+        // server warns about this at start (tools/server/server.cpp wants
+        // n_ubatch >= n_batch for embeddings) and lets the vector be wrong;
+        // arcint refuses and names the flag that lifts it. `last` pools the
+        // sequence's last token, which the chunked decode gives exactly --
+        // because the chunks are one prefill split over the lane's cells, and
+        // that holds for a CAUSAL model only: a later chunk attends to the
+        // earlier ones through the cells. A model with non-causal attention
+        // reads each chunk alone (llama-context.cpp asserts n_ubatch >=
+        // n_tokens for it), so its rows would be the rows of a chunk, not of
+        // the input: not chunkable at all, refused below.
+        const bool   causal    = llama_get_causal_attn(ctx_);
+        const bool   chunkable = causal && (pooling == LLAMA_POOLING_TYPE_LAST || pooling == LLAMA_POOLING_TYPE_NONE);
+        const size_t chunk     = static_cast<size_t>(std::max(1, n_ubatch_));
+
+        out.clear();
+        out.reserve(in.prompts.size());
+        for (const std::vector<int>& ids : in.prompts) {
+            // a lane is one sequence's state: the previous input's cells go, so
+            // a vector never pools over a prefix this request was not given
+            // (the guard covers the first input and the exits)
+            lane.clear_now();
+
+            if (cap > 0 && static_cast<int>(ids.size()) > cap)
+                throw ContextOverflowError(static_cast<int>(ids.size()), cap);
+            if (!chunkable && ids.size() > chunk) {
+                // the client's input, not the server's fault: the handlers
+                // answer an InputError with a 400 (run_embeddings)
+                if (!causal)
+                    throw InputError(log::format(
+                        "an input of %zu tokens does not fit the %zu-token micro-batch of this "
+                        "model, whose attention is not causal: a chunked decode attends to (and "
+                        "pools) each chunk alone, so raise --prefill-chunk to at least %zu tokens "
+                        "(under --embedding the micro-batch is the whole batch, and --prefill-ubatch "
+                        "caps it)",
+                        ids.size(), chunk, ids.size()));
+                throw InputError(log::format(
+                    "an input of %zu tokens does not fit the %zu-token micro-batch this %s-pooled "
+                    "context needs it in: under --embedding the micro-batch is the whole batch, so "
+                    "raise --prefill-chunk (2048 tokens unless it is given) and keep "
+                    "--prefill-ubatch from cutting it -- or serve this model with --pooling last",
+                    ids.size(), chunk, pooling_name(pooling)));
+            }
+
+            EmbeddingRow row;
+            row.n_tokens = static_cast<int>(ids.size());
+            for (size_t from = 0; from < ids.size(); from += chunk) {
+                const size_t n = std::min(chunk, ids.size() - from);
+                if (!decode_embd_locked(seq, ids.data() + from, n, from)) {
+                    error = log::format("the embedding decode failed at token %zu of %zu", from,
+                                        ids.size());
+                    return false;
+                }
+                if (pooled) continue;
+                // pooling none: one row a token, read off THIS call's outputs
+                // before the next chunk overwrites them (llama_get_embeddings_ith
+                // indexes the batch that was just processed)
+                for (size_t i = 0; i < n; ++i) {
+                    const float* e = llama_get_embeddings_ith(ctx_, static_cast<int32_t>(i));
+                    if (e == nullptr) {
+                        error = "llama.cpp returned no token embedding: the context is not outputting "
+                                "embeddings";
+                        return false;
+                    }
+                    row.vectors.emplace_back(e, e + n_embd);
+                }
+            }
+            if (pooled) {
+                const float* e = llama_get_embeddings_seq(ctx_, seq);
+                if (e == nullptr) {
+                    error = log::format(
+                        "llama.cpp returned no pooled embedding for the sequence (pooling %s)",
+                        pooling_name(pooling));
+                    return false;
+                }
+                // llama.cpp's server normalises a pooled row and only a pooled
+                // row (send_embedding): a per-token row of a pooling-none
+                // context goes out as the model produced it
+                row.vectors.push_back(embd_normalize(std::vector<float>(e, e + n_embd),
+                                                     in.normalize));
+            }
+            stats.prompt_tokens += row.n_tokens;
+            out.push_back(std::move(row));
+        }
+        stats.prefill_seconds = seconds_since(t0);
+        return true;
+    }
+
 private:
+    // One lane's state in one clear, for the paths that own a lane without being
+    // the language path: its sequence's cells, the tokens the prefix cache
+    // records for it, its checkpoints, and (with a drafter) the drafter's state
+    // of that sequence. The caller holds mu_ for the scope it hands this to and
+    // wraps it in a LaneGuard, so the clear runs on entry and on every exit
+    // (exec/lane_guard.h); a lane whose cells are cleared while its token list
+    // still names them is the opposite mistake, hence one place for both.
+    struct LaneClear {
+        LlamaBackend& self;
+        int           seq;
+
+        void operator()() const {
+            llama_memory_seq_rm(llama_get_memory(self.ctx_), seq, -1, -1);
+            self.slot_tokens_[static_cast<size_t>(seq)].clear();
+            self.ckpts_[static_cast<size_t>(seq)].clear();
+            if (self.spec_ != nullptr) {
+                // the drafter's lane follows the target's: its carried hidden
+                // row (MTP) or window K/V (DFlash2) belongs to a lane that
+                // still holds the tokens it was written for
+                self.spec_->seq_rm(seq, 0);
+                self.spec_->reset(seq);
+            }
+        }
+    };
+    LaneClear clear_lane(int seq) { return LaneClear{*this, seq}; }
+
     // --llama-mtp: draft, verify [last, drafts...] in one target decode, keep
     // what the sampler agrees with. The sampler draws every verified position
     // in order, from the logits of the prefix it has itself accepted, so the
@@ -3805,6 +4066,32 @@ private:
 
     long greedy_device_rows_ = 0;   // ARCINT_GREEDY_DEVICE: draws that needed the row after all
     long greedy_device_draws_ = 0, greedy_device_mismatch_ = 0;
+
+    // One embedding decode of n tokens of `seq` at positions [pos, pos + n):
+    // decode_locked with EVERY token an output instead of the last one, which
+    // is what a pooled embedding requires (llama-context.cpp: "pooled embedding
+    // requires that all tokens are output"). At the pin the per-token flag is
+    // one flag (include/llama.h: set_output_embd and set_output_logits are
+    // equivalent); the context decides from cparams.embeddings which of the two
+    // its graph builds. Caller holds mu_.
+    bool decode_embd_locked(int seq, const int* toks, size_t n, size_t pos) {
+        llama_batch_ext* b = llama_batch_ext_init(ctx_);
+        for (size_t i = 0; i < n; ++i) {
+            const int32_t idx = llama_batch_ext_add_token(b, seq, toks[i]);
+            if (idx < 0) {
+                log::error("llama", "llama_batch_ext_add_token returned %d", idx);
+                llama_batch_ext_free(b);
+                return false;
+            }
+            const llama_pos p = static_cast<llama_pos>(pos + i);
+            llama_batch_ext_set_pos(b, idx, &p);
+            llama_batch_ext_set_output_embd(b, idx, true);
+        }
+        const int r = llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, b);
+        llama_batch_ext_free(b);
+        if (r != 0) log::error("llama", "llama_process returned %d", r);
+        return r == 0;
+    }
 
     void copy_logits_locked(std::vector<float>& out) {
         const float* l = llama_get_logits_ith(ctx_, -1);

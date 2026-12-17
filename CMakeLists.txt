@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(arcint VERSION 1.9.4 LANGUAGES CXX)
+project(arcint VERSION 1.9.5 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -464,6 +464,8 @@ if(ARCINT_TESTS)
     tests/test_request_defaults.cpp
     tests/test_refusal_table.cpp
     tests/test_request_shapes.cpp
+    tests/test_embeddings_oai.cpp
+    tests/test_lane_guard.cpp
     tests/test_template_file.cpp
   )
   target_link_libraries(arcint-test PRIVATE arcint_core)

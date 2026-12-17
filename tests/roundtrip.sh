@@ -36,7 +36,8 @@ LOG="${WORK}/server.log"
 
 cleanup() {
   local pid
-  for pid in "${SRV_PID:-}" "${CANCEL_PID:-}" "${ALIAS_PID:-}" "${OP_PID:-}" "${HOLD_PID:-}" "${LANES_PID:-}"; do
+  for pid in "${SRV_PID:-}" "${CANCEL_PID:-}" "${ALIAS_PID:-}" "${OP_PID:-}" "${HOLD_PID:-}" "${LANES_PID:-}" \
+             "${EMBED_PID:-}" "${POOLNONE_PID:-}"; do
     if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
       kill "$pid" 2>/dev/null
       wait "$pid" 2>/dev/null
@@ -355,6 +356,241 @@ grep -q -- '--mmproj' "${WORK}/stub-mmproj.log"
 named=$?
 check "--stub refuses --mmproj (a projector it could never load)" \
   "$([[ $rc != 0 && $rc != 124 && $named == 0 ]] && echo 0 || echo 1)"
+
+# ------------------------------------------- embeddings (docs/embedding-service.md)
+#
+# The contract over HTTP: the routes are there whether or not the unit serves
+# embeddings, a unit without --embedding refuses with llama.cpp server's own
+# string, and a unit with it answers the OpenAI list object. The vectors come
+# from the stub (a hash of the token ids), so what is checked is the shape, the
+# summed usage, the base64 arm's bit-identity and the norm -- never a quality.
+EMBED_PORT=$(free_port); need_port "$EMBED_PORT"
+EMBED_BASE="http://127.0.0.1:${EMBED_PORT}"
+EMBED_LOG="${WORK}/embed.log"
+
+code=$(curl -sS -o "${WORK}/embd-off.json" -w '%{http_code}' "${BASE}/v1/embeddings" \
+  -H 'Content-Type: application/json' -d '{"input":"hello"}')
+check "/v1/embeddings without --embedding is a 501" "$([[ $code == 501 ]] && echo 0 || echo 1)"
+jassert "${WORK}/embd-off.json" 'd["error"]["message"]=="This server does not support embeddings. Start it with `--embeddings`"'
+check "the refusal is llama.cpp server's own string" $?
+jassert "${WORK}/embd-off.json" 'd["error"]["type"]=="not_supported_error"'
+check "the refusal carries the not_supported type" $?
+code=$(curl -sS -o "${WORK}/embd-off2.json" -w '%{http_code}' "${BASE}/embeddings" \
+  -H 'Content-Type: application/json' -d '{"content":"hello"}')
+check "/embeddings without --embedding is refused too" "$([[ $code == 501 ]] && echo 0 || echo 1)"
+jassert "${WORK}/props.json" '"/v1/embeddings" in d["endpoints"] and "/embeddings" in d["endpoints"]'
+check "/props lists both embeddings routes on a unit that serves none" $?
+jassert "${WORK}/props.json" 'd["embedding"]["enabled"] is False'
+check "/props says the unit serves no embeddings" $?
+
+# --slots is here for the lane-state checks further down: without the flag the
+# route does not exist (http/server.cpp registers it only under --slots, and a
+# request for it is the 404 envelope), so the contract "an embedding request
+# leaves the lane empty" would have no outside view at all.
+"$BIN" --stub --embedding --pooling last --embd-normalize 2 --host 127.0.0.1 --port "$EMBED_PORT" \
+  --n-ctx 1024 --slots -v >"$EMBED_LOG" 2>&1 &
+EMBED_PID=$!
+for _ in $(seq 1 100); do
+  curl -fsS "${EMBED_BASE}/health" -o /dev/null 2>/dev/null && break
+  kill -0 "$EMBED_PID" 2>/dev/null || { echo "embeddings server died:"; tail -20 "$EMBED_LOG"; break; }
+  sleep 0.1
+done
+
+curl -sS "${EMBED_BASE}/props" -o "${WORK}/eprops.json"
+jassert "${WORK}/eprops.json" 'd["embedding"]["enabled"] and d["embedding"]["normalize"]==2'
+check "an embeddings unit publishes the mode and the norm on /props" $?
+jassert "${WORK}/eprops.json" 'd["model"]["pooling"]=="last" and d["model"]["n_embd"]>0'
+check "/props publishes the pooling and n_embd" $?
+curl -sS "${EMBED_BASE}/v1/models" -o "${WORK}/emodels.json"
+jassert "${WORK}/emodels.json" 'd["data"][0]["n_embd"]>0 and d["data"][0]["pooling"]=="last"'
+check "/v1/models publishes the row width and the pooling" $?
+
+curl -sS "${EMBED_BASE}/v1/embeddings" -H 'Content-Type: application/json' \
+  -d '{"model":"m","input":"hello world"}' -o "${WORK}/embd1.json"
+jassert "${WORK}/embd1.json" 'd["object"]=="list" and len(d["data"])==1 and d["data"][0]["object"]=="embedding" and d["data"][0]["index"]==0'
+check "a string input answers the OpenAI list object" $?
+python3 - "${WORK}/embd1.json" "${WORK}/emodels.json" <<'PY'
+import json, sys
+item = json.load(open(sys.argv[1]))["data"][0]
+n_embd = json.load(open(sys.argv[2]))["data"][0]["n_embd"]
+sys.exit(0 if len(item["embedding"]) == n_embd > 0 else 1)
+PY
+check "the vector has the width /v1/models publishes" $?
+jassert "${WORK}/embd1.json" 'd["usage"]["prompt_tokens"]==d["usage"]["total_tokens"]>0'
+check "usage reports the input's token count" $?
+python3 - "${WORK}/embd1.json" "${WORK}/emodels.json" <<'PY'
+import json, sys
+answered = json.load(open(sys.argv[1]))["model"]
+served = json.load(open(sys.argv[2]))["data"][0]["id"]
+sys.exit(0 if answered == served and answered != "m" else 1)
+PY
+check "the answer names the served model, not the request's field" $?
+python3 - "${WORK}/embd1.json" <<'PY'
+import json, math, sys
+d = json.load(open(sys.argv[1]))
+v = d["data"][0]["embedding"]
+sys.exit(0 if abs(math.sqrt(sum(x * x for x in v)) - 1.0) < 1e-6 else 1)
+PY
+check "--embd-normalize 2 answers a unit vector" $?
+
+curl -sS "${EMBED_BASE}/v1/embeddings" -H 'Content-Type: application/json' \
+  -d '{"input":["one row","a second row","drei"]}' -o "${WORK}/embd3.json"
+jassert "${WORK}/embd3.json" 'len(d["data"])==3 and [x["index"] for x in d["data"]]==[0,1,2]'
+check "an array of inputs answers one item each, in order" $?
+curl -sS "${EMBED_BASE}/v1/embeddings" -H 'Content-Type: application/json' \
+  -d '{"input":"one row"}' -o "${WORK}/embd-row1.json"
+python3 - "${WORK}/embd3.json" "${WORK}/embd-row1.json" <<'PY'
+import json, sys
+batch = json.load(open(sys.argv[1]))
+one = json.load(open(sys.argv[2]))
+n = batch["usage"]["prompt_tokens"]
+sys.exit(0 if n > one["usage"]["prompt_tokens"] > 0 and n == batch["usage"]["total_tokens"] else 1)
+PY
+check "the batch's usage is the sum of the rows' token counts" $?
+python3 - "${WORK}/embd3.json" "${WORK}/embd-row1.json" <<'PY'
+import json, sys
+batch = json.load(open(sys.argv[1]))["data"][0]["embedding"]
+one = json.load(open(sys.argv[2]))["data"][0]["embedding"]
+sys.exit(0 if batch == one else 1)   # a row's vector does not depend on its neighbours
+PY
+check "the first row's vector is the same alone and in the batch" $?
+
+curl -sS "${EMBED_BASE}/v1/embeddings" -H 'Content-Type: application/json' \
+  -d '{"input":"bit identity","encoding_format":"base64"}' -o "${WORK}/embd-b64.json"
+curl -sS "${EMBED_BASE}/v1/embeddings" -H 'Content-Type: application/json' \
+  -d '{"input":"bit identity","encoding_format":"float"}' -o "${WORK}/embd-f32.json"
+python3 - "${WORK}/embd-b64.json" "${WORK}/embd-f32.json" <<'PY'
+import base64, json, struct, sys
+b = json.load(open(sys.argv[1]))["data"][0]
+f = json.load(open(sys.argv[2]))["data"][0]
+if b.get("encoding_format") != "base64" or "encoding_format" in f:
+    sys.exit(1)                      # only the base64 arm carries the field
+raw = base64.b64decode(b["embedding"])
+if len(raw) % 4 or len(raw) != 4 * len(f["embedding"]):
+    sys.exit(1)                      # float32 little-endian, one per dimension
+dec = list(struct.unpack("<%df" % (len(raw) // 4), raw))
+sys.exit(0 if dec == f["embedding"] else 1)   # bit-identical, not approximately
+PY
+check "encoding_format base64 decodes to the float arm's numbers" $?
+
+code=$(curl -sS -o "${WORK}/embd-int8.json" -w '%{http_code}' "${EMBED_BASE}/v1/embeddings" \
+  -H 'Content-Type: application/json' -d '{"input":"x","encoding_format":"int8"}')
+check "encoding_format int8 is a 400" "$([[ $code == 400 ]] && echo 0 || echo 1)"
+jassert "${WORK}/embd-int8.json" 'd["error"]["message"]=="The format to return the embeddings in. Can be either float or base64"'
+check "the format refusal is llama.cpp server's own string" $?
+NEMBD=$(python3 -c "import json;print(json.load(open('${WORK}/emodels.json'))['data'][0]['n_embd'])")
+code=$(curl -sS -o "${WORK}/embd-dims.json" -w '%{http_code}' "${EMBED_BASE}/v1/embeddings" \
+  -H 'Content-Type: application/json' -d "{\"input\":\"x\",\"dimensions\":$((NEMBD - 1))}")
+check "a dimensions field this unit does not serve is a 400" "$([[ $code == 400 ]] && echo 0 || echo 1)"
+jassert "${WORK}/embd-dims.json" 'd["error"]["param"]=="dimensions"'
+check "the dimensions refusal names the field" $?
+code=$(curl -sS -o /dev/null -w '%{http_code}' "${EMBED_BASE}/v1/embeddings" \
+  -H 'Content-Type: application/json' -d "{\"input\":\"x\",\"dimensions\":$NEMBD}")
+check "dimensions at the served width is a no-op and is served" "$([[ $code == 200 ]] && echo 0 || echo 1)"
+code=$(curl -sS -o "${WORK}/embd-none.json" -w '%{http_code}' "${EMBED_BASE}/v1/embeddings" \
+  -H 'Content-Type: application/json' -d '{"model":"m"}')
+check "a request with no input is a 400" "$([[ $code == 400 ]] && echo 0 || echo 1)"
+jassert "${WORK}/embd-none.json" 'd["error"]["message"]=="\"input\" or \"content\" must be provided"'
+check "the missing-input refusal is llama.cpp server's own string" $?
+code=$(curl -sS -o "${WORK}/embd-empty.json" -w '%{http_code}' "${EMBED_BASE}/v1/embeddings" \
+  -H 'Content-Type: application/json' -d '{"input":[]}')
+check "an empty input array is a 400" "$([[ $code == 400 ]] && echo 0 || echo 1)"
+jassert "${WORK}/embd-empty.json" 'd["error"]["message"]=="\"input\" must not be empty"'
+check "the empty-array refusal is llama.cpp server's own string" $?
+code=$(curl -sS -o "${WORK}/embd-emptystr.json" -w '%{http_code}' "${EMBED_BASE}/v1/embeddings" \
+  -H 'Content-Type: application/json' -d '{"input":""}')
+check "an empty input string is a 400" "$([[ $code == 400 ]] && echo 0 || echo 1)"
+jassert "${WORK}/embd-emptystr.json" 'd["error"]["message"]=="Input content cannot be empty"'
+check "the empty-string refusal is llama.cpp server's own string" $?
+
+curl -sS "${EMBED_BASE}/v1/embeddings" -H 'Content-Type: application/json' \
+  -d '{"input":"raw vector","embd_normalize":-1}' -o "${WORK}/embd-raw.json"
+python3 - "${WORK}/embd-raw.json" <<'PY'
+import json, math, sys
+v = json.load(open(sys.argv[1]))["data"][0]["embedding"]
+sys.exit(0 if abs(math.sqrt(sum(x * x for x in v)) - 1.0) > 1e-3 else 1)
+PY
+check "a request's embd_normalize -1 answers the raw vector" $?
+
+curl -sS "${EMBED_BASE}/embeddings" -H 'Content-Type: application/json' \
+  -d '{"content":"llama.cpp route"}' -o "${WORK}/embd-own.json"
+jassert "${WORK}/embd-own.json" 'isinstance(d,list) and len(d)==1 and sorted(d[0])==["embedding","index"] and len(d[0]["embedding"])==1'
+check "POST /embeddings answers llama.cpp's own shape: rows of vectors" $?
+
+code=$(curl -sS -o /dev/null -w '%{http_code}' "${EMBED_BASE}/health")
+check "the embeddings unit answers /health after all of that" "$([[ $code == 200 ]] && echo 0 || echo 1)"
+
+# A --embedding unit whose pooling is not `none` is a VECTOR unit: the
+# context's embeddings output is set once at the load, and a context that outputs
+# embeddings with a pooling other than none builds no LM head at all
+# (llama-graph.cpp's build_logits drops t_logits), so a language route on it
+# would read logits that were never computed. Refused by name, not answered from
+# nothing -- the same shape the --tts unit's refusals have.
+code=$(curl -sS -o "${WORK}/embd-chat.json" -w '%{http_code}' "${EMBED_BASE}/v1/completions" \
+  -H 'Content-Type: application/json' -d '{"model":"m","prompt":"a chat on a vector unit","max_tokens":2}')
+check "a pooled --embedding unit refuses the language routes" "$([[ $code == 400 ]] && echo 0 || echo 1)"
+jassert "${WORK}/embd-chat.json" '"--embedding --pooling last" in d["error"]["message"] and "--pooling none" in d["error"]["message"]'
+check "the refusal names the pooling it runs and the pooling that would serve both" $?
+
+# An input over the lane is the client's 400 carrying the numbers, with the
+# input as the field at fault: an input is not a chat history to compact.
+python3 -c 'print("{\"input\":\"" + "word " * 3000 + "\"}")' > "${WORK}/embd-big-req.json"
+code=$(curl -sS -o "${WORK}/embd-big.json" -w '%{http_code}' "${EMBED_BASE}/v1/embeddings" \
+  -H 'Content-Type: application/json' -d @"${WORK}/embd-big-req.json")
+check "an input over the lane is a 400" "$([[ $code == 400 ]] && echo 0 || echo 1)"
+jassert "${WORK}/embd-big.json" 'd["error"]["code"]=="context_length_exceeded" and d["error"]["param"]=="input" and d["error"]["overflow"]>0'
+check "the over-lane refusal names the input and carries the numbers" $?
+# and the lane is still empty after the refusal
+curl -sS "${EMBED_BASE}/slots" -o "${WORK}/embd-slots2.json"
+jassert "${WORK}/embd-slots2.json" 'isinstance(d,list) and len(d)==1 and d[0]["n_cache"]==0'
+check "a refused embedding input leaves the lane empty too" $?
+
+# pooling none is not OpenAI-compatible: the OAI route refuses, llama.cpp's own
+# route serves the per-token rows.
+POOLNONE_PORT=$(free_port); need_port "$POOLNONE_PORT"
+POOLNONE_BASE="http://127.0.0.1:${POOLNONE_PORT}"
+POOLNONE_LOG="${WORK}/poolnone.log"
+"$BIN" --stub --embedding --pooling none --host 127.0.0.1 --port "$POOLNONE_PORT" --n-ctx 1024 --slots \
+  >"$POOLNONE_LOG" 2>&1 &
+POOLNONE_PID=$!
+for _ in $(seq 1 100); do
+  curl -fsS "${POOLNONE_BASE}/health" -o /dev/null 2>/dev/null && break
+  kill -0 "$POOLNONE_PID" 2>/dev/null || { echo "pooling-none server died:"; tail -20 "$POOLNONE_LOG"; break; }
+  sleep 0.1
+done
+code=$(curl -sS -o "${WORK}/embd-pool.json" -w '%{http_code}' "${POOLNONE_BASE}/v1/embeddings" \
+  -H 'Content-Type: application/json' -d '{"input":"one two three"}')
+check "--pooling none on /v1/embeddings is a 400" "$([[ $code == 400 ]] && echo 0 || echo 1)"
+jassert "${WORK}/embd-pool.json" '"is not OAI compatible" in d["error"]["message"]'
+check "the pooling refusal is llama.cpp server's own string" $?
+curl -sS "${POOLNONE_BASE}/embeddings" -H 'Content-Type: application/json' \
+  -d '{"content":"one two three"}' -o "${WORK}/embd-pool-rows.json"
+jassert "${WORK}/embd-pool-rows.json" 'isinstance(d,list) and len(d[0]["embedding"])>1'
+check "/embeddings serves the per-token rows for pooling none" $?
+
+# --pooling none keeps the LM head, so that unit serves the language routes AND
+# the vectors -- and an embedding request must leave its lane as the language
+# path expects to find it: no cells and no recorded tokens. /slots publishes the
+# cells a lane's sequence holds, so the contract is visible from outside the
+# process -- without the clear, the next request on the lane decodes at position
+# 0 onto occupied cells (exec/backend_llama.cpp, the LaneGuard in embed()).
+# /slots answers an ARRAY of lane objects (api/slots.cpp: one entry per slot,
+# id/lane/n_ctx/is_processing/n_cache), so each read asserts the array shape as
+# well as the number: a body that is an error envelope must read as a failed
+# assertion, not as a KeyError raised from inside the probe.
+curl -sS "${POOLNONE_BASE}/v1/completions" -H 'Content-Type: application/json' \
+  -d '{"model":"m","prompt":"a chat on the lane","max_tokens":2}' -o "${WORK}/embd-chat-pool.json"
+curl -sS "${POOLNONE_BASE}/slots" -o "${WORK}/embd-slots0.json"
+jassert "${WORK}/embd-slots0.json" 'isinstance(d,list) and len(d)==1 and d[0]["n_cache"]>0'
+check "a chat on a pooling-none unit's lane leaves its cells (/slots n_cache > 0)" $?
+curl -sS "${POOLNONE_BASE}/embeddings" -H 'Content-Type: application/json' \
+  -d '{"content":"cells after an embedding"}' -o /dev/null
+curl -sS "${POOLNONE_BASE}/slots" -o "${WORK}/embd-slots.json"
+jassert "${WORK}/embd-slots.json" 'isinstance(d,list) and len(d)==1 and d[0]["n_cache"]==0 and not d[0]["is_processing"]'
+check "an embedding request after it leaves the lane with no cells (/slots n_cache 0)" $?
+
+kill -TERM "$POOLNONE_PID" 2>/dev/null; wait "$POOLNONE_PID" 2>/dev/null; POOLNONE_PID=""
+kill -TERM "$EMBED_PID" 2>/dev/null; wait "$EMBED_PID" 2>/dev/null; EMBED_PID=""
 
 # ------------------------------------------- cancellation on disconnect (§3.7)
 #
