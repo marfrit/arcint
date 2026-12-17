@@ -60,6 +60,13 @@ static inline bool ha_bitwise_eq(const void * a, const void * b, size_t n) {
     return memcmp(a, b, n) == 0;
 }
 
+// outcome word of the pre-round plane check, for the HA-PRE-CHECK line and the
+// check2 field of HA-RESULT; a check with no compared plane is not a pass
+static inline const char * ha_pre_class(int ok, int bad) {
+    if (ok + bad == 0) return "no-planes-checked";
+    return bad == 0 ? "pre-round-intact" : "pre-round-CORRUPT";
+}
+
 // ---- logging --------------------------------------------------------------
 
 __attribute__((format(printf, 1, 2)))
@@ -301,8 +308,8 @@ static inline void ha_post_trim_and_replay(
     // slot > K hold history from before the round and must not change.
     // KV attention cells at pos < pos0 are a separate check (needs KV cache
     // API; not yet implemented — aw ignores this row for KV until then).
+    int pre_ok = 0, pre_bad = 0, pre_skip = 0;
     {
-        int pre_ok = 0, pre_bad = 0, pre_skip = 0;
         for (const auto & pd : r.pre_digs) {
             if (static_cast<int>(pd.slot) <= K) { ++pre_skip; continue; }
             const ggml_tensor * t = (pd.kind == 'R')
@@ -321,7 +328,7 @@ static inline void ha_post_trim_and_replay(
         }
         ha_out("HA-PRE-CHECK round=%d K=%d checked=%d skip_written=%d match=%d mismatch=%d class=%s",
                r.round + 1, K, pre_ok + pre_bad, pre_skip, pre_ok, pre_bad,
-               pre_bad == 0 ? "pre-round-intact" : "pre-round-CORRUPT");
+               ha_pre_class(pre_ok, pre_bad));
     }
 
     // ---- iso-width replay (check 3) ----
@@ -412,6 +419,7 @@ static inline void ha_post_trim_and_replay(
     int32_t rp_ci = ha_find_cell(rc, r.seq);
     bool all_match = true;
     int mismatches = 0;
+    size_t compared = 0;   // rows the replay comparison actually read
 
     if (rp_ci >= 0) {
         size_t dig_i = 0;
@@ -428,7 +436,7 @@ static inline void ha_post_trim_and_replay(
                    (unsigned long long)rb_digs[dig_i].fnv,
                    (unsigned long long)d_rp.fnv,
                    match ? "YES" : "NO");
-            ++dig_i;
+            ++dig_i; ++compared;
         }
         for (uint32_t il = 0; il < rc->s_l.size(); ++il) {
             auto * t = rc->s_l[il];
@@ -445,7 +453,7 @@ static inline void ha_post_trim_and_replay(
                    (unsigned long long)rb_digs[dig_i].fnv,
                    (unsigned long long)d_rp.fnv,
                    match ? "YES" : "NO");
-            ++dig_i;
+            ++dig_i; ++compared;
         }
     }
 
@@ -455,14 +463,26 @@ static inline void ha_post_trim_and_replay(
         ha_out("HA-REPLAY-CRIT round=%d cannot restore rb — the main loop state is corrupt", r.round + 1);
     }
 
-    // 8. classification: check1 (snapshot==current, same physical row, trivially true for R/S)
-    //    AND check3 (replay). Provisional: KV attention cells at pos < pos0 not yet checked.
-    const char * c1 = "PASS";
-    const char * c3 = all_match ? "PASS" : "FAIL";
-    const char * classification = all_match ? "H-B-only(provisional)" : "H-A";
+    // 8. classification, from the two checks that compare something:
+    //    check2 = the R/S planes the round did not write (slot > K) still hold
+    //             their pre-round digests (computed above), and
+    //    check3 = the iso-width replay reproduces the post-trim rows.
+    //    There is no check1: the pre-round snapshot and the post-trim dump read
+    //    the same physical rows of the same cell, so a comparison of the two is
+    //    an identity, not evidence; the field is left out rather than printed
+    //    as a pass. The classification follows check3 alone, check2 is reported
+    //    for the record. Neither check is reported as a pass when it compared
+    //    nothing (no plane past K, or no replay cell), so a green word here
+    //    always means rows were read and matched. Provisional: KV attention
+    //    cells at pos < pos0 are not checked yet.
+    const char * c2 = ha_pre_class(pre_ok, pre_bad);
+    const char * c3 = (compared == 0) ? "no-rows-compared" : (all_match ? "PASS" : "FAIL");
+    const char * classification = (compared == 0) ? "no-verdict(no rows compared)"
+                                 : (all_match ? "H-B-only(provisional)" : "H-A");
     ha_out("HA-RESULT round=%d req=%d seq=%d K=%d accepted=%d "
-           "check1=%s check3=%s classification=%s mismatches=%d",
-           r.round + 1, r.req, r.seq, K, accepted, c1, c3, classification, mismatches);
+           "check2=%s check3=%s classification=%s compared=%zu mismatches=%d pre_mismatch=%d",
+           r.round + 1, r.req, r.seq, K, accepted, c2, c3, classification,
+           compared, mismatches, pre_bad);
 
     r.armed = false;
 }
