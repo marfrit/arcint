@@ -1,0 +1,70 @@
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index d76c991..f47bc79 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -2261,6 +2261,17 @@ struct ggml_backend_opencl_context {
+     // (ggml_cl_mv_short_slices >= 2) runs kernel_mul_mv_q8_0_f32_rowsplit_mc at that slice count: the sums of
+     // the ONE-COLUMN path per column (kernel_mul_mv_q8_0_f32_rowsplit), not the per-column flat kernel's.
+     // With _FLAT_MC_CHECK=1 the reference of the compare is the rowsplit kernel a column.
++    // df2x: GGML_OPENCL_FEWQ_EXACT=<1|2> (unset or 0: off): a Q8_0 weight times 2..16 f32 columns is not given to
++    // the few-column int8 product (whose activation is quantized); it takes the f32-activation matvec, whose
++    // sums a column are the one-column kernel's. 1: with kernel_mul_mv_q8_0_f32_flat_mc, up to 8 columns a launch
++    // and the weights read once a launch (sets mv_q8_flat_mc = 8 unless GGML_OPENCL_MV_Q8_FLAT_MC is given).
++    // 2: with the flat kernel as GGML_OPENCL_FEWQ=0 runs it, a weight pass a column. The other types keep the
++    // int8 product.
++    // GGML_OPENCL_FEWQ_SCOPE=verify: the int8 product is declined, for every type, in a graph the producer
++    // states as a prompt's (ggml_ftrace_get_phase() == GGML_FTRACE_PHASE_PREFILL: arcint's prefill chunks, the
++    // short tail chunks too); every other graph (a verify is a decode-phase graph) keeps it.
++    int  fewq_exact = 1;
++    bool fewq_scope_verify = false;
+     int mv_q8_rowsplit_mc = 1;
+     std::map<int, cl_kernel> mv_q8_rowsplit_mc_kernels;
+     long mv_q8_flat_mc_n = 0, mv_q8_flat_mc_checked = 0, mv_q8_flat_mc_bad = 0;
+@@ -7041,6 +7052,23 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+             if (const char * e = getenv("GGML_OPENCL_MV_Q8_ROWSPLIT_MC")) {
+                 backend_ctx->mv_q8_rowsplit_mc = atoi(e);
+             }
++            if (const char * e = getenv("GGML_OPENCL_FEWQ_EXACT")) {
++                const int v = atoi(e);
++                backend_ctx->fewq_exact = v == 1 || v == 2 ? v : 0;
++                if (backend_ctx->fewq_exact == 1 && getenv("GGML_OPENCL_MV_Q8_FLAT_MC") == nullptr) {
++                    backend_ctx->mv_q8_flat_mc = 8;
++                }
++                if (backend_ctx->fewq_exact != 0) {
++                    GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT type=q8_0 path=fewq-exact value=%d flat-mc=%d\n",
++                                  backend_ctx->fewq_exact, backend_ctx->mv_q8_flat_mc);
++                }
++            }
++            if (const char * e = getenv("GGML_OPENCL_FEWQ_SCOPE")) {
++                backend_ctx->fewq_scope_verify = strcmp(e, "verify") == 0;
++                if (backend_ctx->fewq_scope_verify) {
++                    GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT path=fewq-scope value=verify\n");
++                }
++            }
+             if (backend_ctx->mv_q8_flat_mc > 0) {
+                 backend_ctx->mv_q8_flat_src  = kernel_src;
+                 backend_ctx->mv_q8_flat_opts = q8f_opts;
+@@ -52968,6 +52996,11 @@ static bool ggml_cl_mul_mm_fewq(ggml_backend_opencl_context * backend_ctx, const
+         return false;
+     }
+     const int ncols = (int)(src1->ne[1] * src1->ne[2] * src1->ne[3]);
++    if (backend_ctx->fewq_exact != 0 && ti == 1 && ncols >= 2 && ncols <= 16) {
++        // df2x: Q8_0 goes on to the f32-activation matvec (flat_mc, or the flat kernel a column)
++        ggml_cl_fewq_trace(backend_ctx, src0, ncols, backend_ctx->fewq_exact == 1 ? "declined: FEWQ_EXACT=1" : "declined: FEWQ_EXACT=2");
++        return false;
++    }
+     if (backend_ctx->kq_mv_arm > 4 && ncols >= 2 && ncols <= backend_ctx->kq_mv_arm) {
+         // the arm (GGML_OPENCL_KQ_MV_NCOLS): the q8_1 matvec takes these columns; the IQ types' and Q4_0's
+         // matvecs further down, Q8_0's here
+@@ -53009,6 +53042,11 @@ static bool ggml_cl_mul_mm_fewq(ggml_backend_opencl_context * backend_ctx, const
+     if (ncols < 2 || ncols > 16) {
+         return false;
+     }
++    if (backend_ctx->fewq_scope_verify && ggml_ftrace_get_phase() == GGML_FTRACE_PHASE_PREFILL) {
++        // df2x: a prompt's graph by the producer's statement, read at each product (no state kept a graph)
++        ggml_cl_fewq_trace(backend_ctx, src0, ncols, "declined: FEWQ_SCOPE=verify, a prompt graph");
++        return false;
++    }
+     if (ggml_cl_fewq_chosen_off(backend_ctx, src0, src1)) {
+         ggml_cl_fewq_trace(backend_ctx, src0, ncols, "declined by choice (window, size, K)");
+         return false;

@@ -1,10 +1,8 @@
-0578: DFlash feature source (hc_mixed -> attn_mix via cparams)
-
 diff --git a/include/llama.h b/include/llama.h
-index 9cc17a8..45b8a0d 100644
+index 1f3c1a5..0fcca61 100644
 --- a/include/llama.h
 +++ b/include/llama.h
-@@ -703,6 +703,7 @@ extern "C" {
+@@ -789,6 +789,7 @@ extern "C" {
      // DFlash2 selector: number of candidate tokens the draft keeps per block position from its logits
      // (the packed lattice also holds the top_k x top_k pairwise transition scores); 0 if the model has no selector head
      LLAMA_API int32_t llama_model_dflash_selector_top_k(const struct llama_model * model);
@@ -12,7 +10,7 @@ index 9cc17a8..45b8a0d 100644
  
      // returns pointer to the target-model layer indices
      LLAMA_API const int32_t * llama_model_target_layer_ids  (const struct llama_model * model);
-@@ -1207,6 +1208,7 @@ extern "C" {
+@@ -1367,6 +1368,7 @@ extern "C" {
      // Write the enabled layer inputs to a device buffer [n_layer_inp*n_embd, n_batch] instead of host memory.
      // Row r holds the token at batch index r, layers in ascending layer id order.
      LLAMA_API void llama_set_embeddings_layer_inp_dev(struct llama_context * ctx, bool value);
@@ -21,10 +19,10 @@ index 9cc17a8..45b8a0d 100644
      // Whether decode accepts entries added with llama_batch_ext_add_embd_row()
      // (needs a DFlash/DSpark decoder context whose ctx_other has a layer input device buffer).
 diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
-index 7ce297e..ef7749f 100644
+index df31138..5376220 100644
 --- a/src/llama-arch.cpp
 +++ b/src/llama-arch.cpp
-@@ -461,6 +461,8 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
+@@ -494,6 +494,8 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
      { LLM_KV_DFLASH_SELECTOR_TOP_K,                    "%s.selector_top_k"                    },
      { LLM_KV_DFLASH_SELECTOR_SOFTCAP_AFTER_CORRECTION, "%s.selector_softcap_after_correction" },
      { LLM_KV_DFLASH_HAS_MARKOV_CONTEXT,                "%s.has_markov_context"                },
@@ -34,10 +32,10 @@ index 7ce297e..ef7749f 100644
      { LLM_KV_LILICORR_HIDDEN_SIZE,       "lilicorr.hidden_size"      },
      { LLM_KV_LILICORR_CANDIDATE_TOPK,    "lilicorr.candidate_topk"   },
 diff --git a/src/llama-arch.h b/src/llama-arch.h
-index 9e7eb99..6c6859d 100644
+index 675702c..2e87cc2 100644
 --- a/src/llama-arch.h
 +++ b/src/llama-arch.h
-@@ -507,6 +507,8 @@ enum llm_kv {
+@@ -539,6 +539,8 @@ enum llm_kv {
      LLM_KV_DFLASH_SELECTOR_TOP_K,
      LLM_KV_DFLASH_SELECTOR_SOFTCAP_AFTER_CORRECTION,
      LLM_KV_DFLASH_HAS_MARKOV_CONTEXT,
@@ -47,10 +45,10 @@ index 9e7eb99..6c6859d 100644
      LLM_KV_LILICORR_CANDIDATE_TOPK,
      LLM_KV_LILICORR_NUM_HEADS,
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 8de28ed..595b4c0 100644
+index fbb7877..bfc61b3 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -1464,6 +1464,13 @@ void llama_context::set_embeddings_layer_inp_dev(bool value) {
+@@ -2414,6 +2414,13 @@ void llama_context::set_embeddings_layer_inp_dev(bool value) {
      layer_inp_dev_alloc();
  }
  
@@ -64,7 +62,7 @@ index 8de28ed..595b4c0 100644
  bool llama_context::supports_embd_row() const {
      // the DFlash/DSpark decoder graphs read the device buffer
      if (model.arch != LLM_ARCH_DFLASH) {
-@@ -4783,6 +4790,10 @@ void llama_set_embeddings_layer_inp_dev(llama_context * ctx, bool value) {
+@@ -6251,6 +6258,10 @@ void llama_set_embeddings_layer_inp_dev(llama_context * ctx, bool value) {
      ctx->set_embeddings_layer_inp_dev(value);
  }
  
@@ -76,11 +74,11 @@ index 8de28ed..595b4c0 100644
      return ctx->supports_embd_row();
  }
 diff --git a/src/llama-context.h b/src/llama-context.h
-index e7ababe..4a46551 100644
+index fa93411..2b912ff 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
-@@ -125,6 +125,7 @@ struct llama_context {
-     void set_embeddings_nextn(bool value, bool masked);
+@@ -161,6 +161,7 @@ struct llama_context {
+     int32_t get_dspark_probe(llama_seq_id seq, int32_t * full, int8_t * inside, int32_t n_max);   // 0243
      void set_embeddings_layer_inp(uint32_t lid, bool enable);
      void set_embeddings_layer_inp_dev(bool value);
 +    void set_embeddings_layer_inp_hc_mixed(bool value);
@@ -88,10 +86,10 @@ index e7ababe..4a46551 100644
      // whether decode accepts entries whose embd is a row of ctx_other's layer input device buffer
      bool supports_embd_row() const;
 diff --git a/src/llama-cparams.h b/src/llama-cparams.h
-index d1e7e12..867172b 100644
+index e6e4627..96bb315 100644
 --- a/src/llama-cparams.h
 +++ b/src/llama-cparams.h
-@@ -61,6 +61,7 @@ struct llama_cparams {
+@@ -91,6 +91,7 @@ struct llama_cparams {
  
      std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
      bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host
@@ -100,10 +98,10 @@ index d1e7e12..867172b 100644
  
      enum llama_context_type ctx_type;
 diff --git a/src/llama-hparams.h b/src/llama-hparams.h
-index bc93fe5..6241a29 100644
+index c4fc261..3a993f8 100644
 --- a/src/llama-hparams.h
 +++ b/src/llama-hparams.h
-@@ -309,6 +309,7 @@ struct llama_hparams {
+@@ -313,6 +313,7 @@ struct llama_hparams {
      uint32_t dflash_selector_rank    = 0;
      uint32_t dflash_selector_top_k   = 0;
      bool     dflash_softcap_post     = false; // DFlash2 softcaps the selector scores instead of the logits
@@ -112,10 +110,10 @@ index bc93fe5..6241a29 100644
      uint32_t lilicorr_hidden_size    = 0;
      uint32_t lilicorr_candidate_topk = 0;
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 4de6e71..911e65f 100644
+index f317501..e445ba5 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -3741,6 +3741,10 @@ int32_t llama_model_dflash_selector_top_k(const llama_model * model) {
+@@ -3925,6 +3925,10 @@ int32_t llama_model_dflash_selector_top_k(const llama_model * model) {
      return model->hparams.dflash_selector_top_k;
  }
  
@@ -127,10 +125,10 @@ index 4de6e71..911e65f 100644
      return model->hparams.n_head();
  }
 diff --git a/src/models/dflash.cpp b/src/models/dflash.cpp
-index 04749df..d296920 100644
+index 1aad435..94f3c6d 100644
 --- a/src/models/dflash.cpp
 +++ b/src/models/dflash.cpp
-@@ -59,14 +59,43 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
+@@ -61,14 +61,43 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
  
      hparams.n_embd_inp_enc_impl = (uint32_t) target_layer_ids.size() * hparams.n_embd;
  
@@ -183,10 +181,10 @@ index 04749df..d296920 100644
      ml.get_key(LLM_KV_HYPER_CONNECTION_COUNT, hparams.dsv4_hc_mult, false);
      if (hparams.dsv4_hc_mult > 0) {
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index e88a12e..2d65b9e 100644
+index 2d151a5..4744a27 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
-@@ -505,7 +505,8 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -576,7 +576,8 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
      ggml_build_forward_expand(gf, res_hc);
  
      for (int il = 0; il < n_layer; ++il) {
@@ -196,7 +194,7 @@ index e88a12e..2d65b9e 100644
              res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
              cb(res->t_layer_inp[il], "layer_inp", il);
              ggml_build_forward_expand(gf, res->t_layer_inp[il]);
-@@ -522,6 +523,12 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -593,6 +594,12 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                  model.layers[il].hc_attn_inject,
                  model.layers[il].hc_attn_down_inject,
                  il);

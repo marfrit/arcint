@@ -1,0 +1,229 @@
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index 5376220..1909b20 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -1027,6 +1027,7 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
+     { LLM_TENSOR_MASKED_EMBD_ORDERING,                   "masked_embd_ordering" },
+     { LLM_TENSOR_FC,                                     "fc" },
+     { LLM_TENSOR_D2T,                                    "d2t" },
++    { LLM_TENSOR_D2T_F32,                                "d2t_f32" },
+     { LLM_TENSOR_DSPARK_MARKOV_W1,                       "markov_w1" },
+     { LLM_TENSOR_DSPARK_MARKOV_W2,                       "markov_w2" },
+     { LLM_TENSOR_DSPARK_CONF_PROJ,                       "conf_proj" },
+@@ -1544,6 +1545,7 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
+     // eagle3
+     {LLM_TENSOR_FC,                         {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_D2T,                        {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_SET_ROWS}},
++    {LLM_TENSOR_D2T_F32,                    {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_GET_ROWS}},
+     // dspark
+     {LLM_TENSOR_DSPARK_MARKOV_W1,           {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_GET_ROWS}},
+     {LLM_TENSOR_DSPARK_MARKOV_W2,           {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+diff --git a/src/llama-arch.h b/src/llama-arch.h
+index 2e87cc2..29d5ea6 100644
+--- a/src/llama-arch.h
++++ b/src/llama-arch.h
+@@ -1029,6 +1029,7 @@ enum llm_tensor {
+     LLM_TENSOR_HRM_Z_L_INIT,
+     LLM_TENSOR_FC,
+     LLM_TENSOR_D2T,
++    LLM_TENSOR_D2T_F32,
+     LLM_TENSOR_DSPARK_MARKOV_W1,
+     LLM_TENSOR_DSPARK_MARKOV_W2,
+     LLM_TENSOR_DSPARK_CONF_PROJ,
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 50b5012..5fb0c36 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -927,6 +927,7 @@ struct llama_model {
+     // eagle3 / dflash feature fusion layer
+     struct ggml_tensor * fc   = nullptr;
+     struct ggml_tensor * d2t = nullptr;  // draft to target vocabulary mapping
++    struct ggml_tensor * d2t_f32 = nullptr;  // the same ids as f32 [1, n_vocab_draft]: a DFlash2 compact head maps its top-k through it
+ 
+     // dspark
+     struct ggml_tensor * dspark_markov_w1   = nullptr;
+diff --git a/src/models/dflash.cpp b/src/models/dflash.cpp
+index 94f3c6d..b261052 100644
+--- a/src/models/dflash.cpp
++++ b/src/models/dflash.cpp
+@@ -133,6 +133,7 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
+     if (d2t_meta) {
+         n_vocab_draft = d2t_meta->ne[0];
+         d2t = create_tensor(tn(LLM_TENSOR_D2T), { n_vocab_draft }, 0);
++        d2t_f32 = create_tensor(tn(LLM_TENSOR_D2T_F32), { 1, n_vocab_draft }, TENSOR_NOT_REQUIRED);
+         LLAMA_LOG_INFO("%s: DFlash using d2t mapping (draft_vocab_size = %lld)\n", __func__, (long long) n_vocab_draft);
+     }
+ 
+@@ -596,6 +597,11 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
+     return cur;
+ }
+ 
++bool llama_dflash2_compact_topk(const llama_model & model) {
++    static const bool on = [] { const char * e = getenv("LLAMA_DFLASH_COMPACT_TOPK"); return e == nullptr || atoi(e) != 0; }();
++    return on && model.d2t != nullptr && model.d2t_f32 != nullptr && model.dflash_selector_hidden != nullptr;
++}
++
+ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
+     auto * output = get_lm_head(*this, model);
+     cur = build_lora_mm(output, cur);
+@@ -618,6 +624,15 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
+         }
+     }
+ 
++    // a DFlash2 compact head: the selector takes its top-k on the draft vocabulary and maps the ids through
++    // d2t_f32, so the logits stay draft-sized (no scatter to the target vocabulary, no top-k over it).
++    // LLAMA_DFLASH_COMPACT_TOPK=0 keeps the scatter.
++    if (llama_dflash2_compact_topk(model)) {
++        cb(cur, "result_output", -1);
++        res->t_logits = cur;
++        return cur;
++    }
++
+     // reduced-draft-vocab exports: scatter the draft logits to the target vocabulary via d2t
+     if (model.d2t) {
+         const int64_t n_draft_vocab = cur->ne[0];
+diff --git a/src/models/dflash2.cpp b/src/models/dflash2.cpp
+index c37e962..b5e801d 100644
+--- a/src/models/dflash2.cpp
++++ b/src/models/dflash2.cpp
+@@ -2,6 +2,8 @@
+ 
+ #include "llama-impl.h"
+ 
++#include <cstdlib>
++
+ void llama_model_dflash::load_tensors_dflash2() {
+     LLAMA_LOAD_LOCALS;
+ 
+@@ -142,6 +144,12 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
+     ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_tokens);
+     ggml_tensor * unary       = ggml_reshape_2d(ctx0,
+             ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_tokens);
++    if (llama_dflash2_compact_topk(model)) {
++        // the candidates are rows of the compact head: their token ids come from d2t_f32 (ids < 2^24, exact in f32)
++        GGML_ASSERT(model.d2t_f32->ne[1] == res->t_logits->ne[0]);
++        ggml_tensor * ids_f32 = ggml_get_rows(ctx0, model.d2t_f32, ggml_reshape_1d(ctx0, candidates, top_k * n_tokens));
++        candidates = ggml_reshape_2d(ctx0, ggml_cast(ctx0, ids_f32, GGML_TYPE_I32), top_k, n_tokens);
++    }
+     ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
+ 
+     // Everything below indexes [.., tokens_per_block, n_blocks]: the block
+@@ -210,6 +218,14 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
+     g.cb(packed, "dflash2_lattice", -1);
+     res->t_h_nextn = packed;
+     ggml_build_forward_expand(g.gf, packed);
++
++    // the lattice is the graph's only result: without t_logits the context does not read 8 x n_vocab floats
++    // back to the host each round (nothing reads them). LLAMA_DFLASH2_LOGITS_OUT=1 keeps the read-back; a
++    // compact head never has target-sized logits to hand out.
++    static const bool logits_out = [] { const char * e = getenv("LLAMA_DFLASH2_LOGITS_OUT"); return e != nullptr && atoi(e) != 0; }();
++    if (!logits_out || llama_dflash2_compact_topk(model)) {
++        res->t_logits = nullptr;
++    }
+ }
+ 
+ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params) : graph_base(params) {
+diff --git a/src/models/models.h b/src/models/models.h
+index 733c540..030f492 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -1685,6 +1685,9 @@ struct llama_model_eagle3 : public llama_model_base {
+     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+ };
+ 
++// a DFlash2 draft with a compact head (d2t + d2t_f32): top-k on the draft vocabulary (dflash.cpp)
++bool llama_dflash2_compact_topk(const llama_model & model);
++
+ struct llama_model_dflash : public llama_model_base {
+     llama_model_dflash(const struct llama_model_params & params) : llama_model_base(params) {}
+     void load_arch_hparams(llama_model_loader & ml) override;
+diff --git a/tools/dflash2-mkhead.py b/tools/dflash2-mkhead.py
+new file mode 100644
+index 0000000..e0eeb34
+--- /dev/null
++++ b/tools/dflash2-mkhead.py
+@@ -0,0 +1,84 @@
++#!/usr/bin/env python3
++# mkhead.py - variants of a DFlash2 drafter GGUF (xe-gap fork F3, tq 274). GGUF in, GGUF out; nothing else is read.
++#   --drafter IN --out OUT
++#   [--target T1 [T2 ...] --first N [--tail-from ID]]  a compact head: the rows of the target's output.weight for the
++#        token ids [0, N) plus [ID, n_vocab) (ascending), as output.weight [n_embd, V], with d2t (i64) and d2t_f32
++#   [--head-type q8_0|q4_0]   q8_0 = the target's own rows, byte for byte (the target's must be q8_0); q4_0 = requantized
++#   [--body-type q4_0]        the drafter's blk.* 2-D q8_0 weights requantized (lossy; proposals only)
++import argparse, os, sys, time
++import numpy as np
++sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "gguf-py"))
++import gguf
++from gguf import GGMLQuantizationType as QT
++from gguf import quants
++
++ap = argparse.ArgumentParser()
++ap.add_argument("--drafter", required=True); ap.add_argument("--out", required=True)
++ap.add_argument("--target", nargs="*", default=[]); ap.add_argument("--first", type=int, default=0)
++ap.add_argument("--tail-from", dest="tail_from", type=int, default=-1)
++ap.add_argument("--head-type", dest="head_type", default="q8_0", choices=("q8_0", "q4_0"))
++ap.add_argument("--body-type", dest="body_type", default="", choices=("", "q4_0"))
++a = ap.parse_args()
++for p in [a.drafter] + a.target:
++    if not p.endswith(".gguf"):
++        sys.exit("refused: %s is not a .gguf" % p)
++t0 = time.time()
++rd = gguf.GGUFReader(a.drafter)
++arch = rd.fields[gguf.Keys.General.ARCHITECTURE].contents()
++wr = gguf.GGUFWriter(a.out, arch=arch, endianess=rd.endianess)
++for f in rd.fields.values():
++    if f.name == gguf.Keys.General.ARCHITECTURE or f.name.startswith("GGUF."):
++        continue
++    vt = f.types[0]
++    st = f.types[-1] if vt == gguf.GGUFValueType.ARRAY else None
++    wr.add_key_value(f.name, f.contents(), vt, sub_type=st)
++
++names = {t.name for t in rd.tensors}
++head = None
++if a.first > 0:
++    if "output.weight" in names or "d2t" in names:
++        sys.exit("refused: the drafter already has a head or a d2t")
++    ow = None
++    for tp in a.target:
++        tr = gguf.GGUFReader(tp)
++        for t in tr.tensors:
++            if t.name == "output.weight":
++                ow = t
++        if ow is not None:
++            break
++    if ow is None:
++        sys.exit("refused: no output.weight in the target files")
++    n_embd, n_vocab = int(ow.shape[0]), int(ow.shape[1])
++    ids = list(range(0, min(a.first, n_vocab)))
++    if a.tail_from >= 0:
++        ids += [i for i in range(max(a.tail_from, a.first), n_vocab)]
++    ids = np.array(ids, dtype=np.int64)
++    src_type = ow.tensor_type
++    rows = np.ascontiguousarray(ow.data[ids])          # [V, bytes a row] for a quantized type
++    if a.head_type == "q8_0":
++        if src_type != QT.Q8_0:
++            sys.exit("refused: the target's output.weight is %s, not q8_0 (ask for another --head-type)" % src_type.name)
++        hdata, htype = rows, QT.Q8_0
++    else:
++        f32 = quants.dequantize(rows, src_type).astype(np.float32)
++        hdata, htype = quants.quantize(f32, QT.Q4_0), QT.Q4_0
++    head = (hdata, htype, ids, n_embd, src_type.name)
++
++log = []
++for t in rd.tensors:
++    data, tt = t.data, t.tensor_type
++    if a.body_type == "q4_0" and t.name.startswith("blk.") and tt == QT.Q8_0 and len(t.shape) == 2 and int(t.shape[0]) % 32 == 0:
++        f32 = quants.dequantize(np.ascontiguousarray(data), tt).astype(np.float32)
++        data, tt = quants.quantize(f32, QT.Q4_0), QT.Q4_0
++        log.append(t.name)
++    wr.add_tensor(t.name, np.ascontiguousarray(data), raw_dtype=tt)
++if head is not None:
++    hdata, htype, ids, n_embd, sname = head
++    wr.add_tensor("output.weight", hdata, raw_dtype=htype)
++    wr.add_tensor("d2t", ids)
++    wr.add_tensor("d2t_f32", ids.astype(np.float32).reshape(len(ids), 1))
++wr.write_header_to_file(); wr.write_kv_data_to_file(); wr.write_tensors_to_file(); wr.close()
++print("mkhead: %s -> %s (%d B) in %.1f s; body requantized: %d tensors; head: %s" % (
++    os.path.basename(a.drafter), os.path.basename(a.out), os.path.getsize(a.out), time.time() - t0, len(log),
++    "none" if head is None else "%d rows as %s from the target's %s (ids 0..%d%s)" % (
++        len(head[2]), head[1].name, head[4], a.first - 1, "" if a.tail_from < 0 else " and %d.." % a.tail_from)))
