@@ -855,9 +855,11 @@ contract `docs/imggen-service.md`.
 |---|---|
 | `POST /v1/chat/completions` | OpenAI-compatible; SSE and non-stream; `chat_template_kwargs.enable_thinking`, `reasoning_effort`; `tools` |
 | `POST /v1/completions` | raw completion; accepts token-id prompts |
-| `GET /v1/models` | one entry per served name with the context it is **running with** (§4.2) |
+| `POST /v1/embeddings` | OpenAI-compatible, `--embedding` only (without it: llama.cpp server's 501); `input` a string, a list, token ids or a content list; `encoding_format` `float`/`base64`; a request's own `embd_normalize`; `docs/embedding-service.md` |
+| `POST /embeddings` | llama-server-compatible: `content`, a bare array answer, one vector a token with pooling `none` |
+| `GET /v1/models` | one entry per served name with the context it is **running with** (§4.2), and with `--embedding` the vector width and the pooling |
 | `GET /health` | model, loaded, slots free/total, queue depth; per lane with named lanes |
-| `GET /props` | the served file and architecture, context, KV types, MTP state, sampler defaults and provenance, build info, `downgrades` (paths other than the one a weight's type promises, since the process started) |
+| `GET /props` | the served file and architecture, context, KV types, MTP state, sampler defaults and provenance, build info, the embeddings mode with `n_embd` and the pooling, `downgrades` (paths other than the one a weight's type promises, since the process started) |
 | `POST /tokenize` | llama-server-compatible: `content` → ids, `with_pieces` → `{id, piece}` (a piece that is not valid UTF-8 on its own is its array of byte values); a chat or Responses body → `{tokens, count}`, the prompt the request would decode, through the same prepare path |
 | `POST /detokenize` | llama-server-compatible: `tokens` → `content`, special tokens rendered as text |
 

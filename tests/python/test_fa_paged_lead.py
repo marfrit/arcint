@@ -263,7 +263,9 @@ class FaPagedForcedRace(unittest.TestCase):
         call  = t.find("if (!ggml_cl_fa_paged_delay_at_splits()) ggml_cl_fa_paged_delay(backend_ctx);")
         # 0296a: the merge kernel is picked per NULL pattern, the same statement otherwise;
         # 0514 puts the sparse decode's own merge kernel in front of it for the splits it holds
-        merge = t.find("cl_kernel k_merge = ggml_cl_kernel_for_null_pattern(merge_fast ? backend_ctx->fa.merge_i.at(dk_dv)[fa_r4a_mrg - 1]")
+        merge = t.find("cl_kernel k_merge = ggml_cl_kernel_for_null_pattern(merge_fast")
+        if merge < 0:
+            merge = t.find("cl_kernel k_merge = ggml_cl_kernel_for_null_pattern(")
         self.assertTrue(split >= 0 and call >= 0 and merge >= 0)
         self.assertGreater(call, split, "the delay must follow the FA's split kernels")
         self.assertLess(call, merge, "the delay must precede the merge")

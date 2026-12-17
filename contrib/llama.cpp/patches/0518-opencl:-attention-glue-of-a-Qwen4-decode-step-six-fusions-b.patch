@@ -1,0 +1,1087 @@
+From 0085f5490f3e8dd85f81d7fcfa1f5084208d57ea Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sun, 13 Dec 2026 16:18:30 +0100
+Subject: [PATCH 1] opencl: attention glue of a Qwen4 decode step, six fusions behind switches (xe-gap round 5, lane A)
+
+All default off; each launches one kernel (kernels/r5a_attn.cl, Intel, 16-wide
+required subgroup) that computes the values of the chain it replaces:
+
+  GGML_OPENCL_FWHT_SG=1             Hadamard MUL_MAT of width 64/128/256 on kernel_fwht_f32_N
+                                    (0095, shadowed by kernel_fwht until now)
+  GGML_OPENCL_FUSE_FWHT_SET_ROWS=1  Hadamard product + SET_ROWS of one q8_0 cache row (K, V store)
+  GGML_OPENCL_FUSE_FWHT_GATE=1      Hadamard product + CONT + SIGMOID + MUL (attention gate)
+  GGML_OPENCL_FUSE_IDX_PAD=1        FILL 0 + CONCAT + SET_ROWS of one q8_0 row (raw indexer key)
+  GGML_OPENCL_FUSE_IDX_POOL=1       GET_ROWS q8_0 + CONT + ADDs + SCALE (mean of a pool's raw keys)
+  GGML_OPENCL_FUSE_IDX_Q8=1         GET_ROWS q8_0 + LIGHTNING_INDEXER (keys read from their blocks)
+
+test-backend-ops: R5A_ATTN_GLUE (whole-graph cases of the five chains), Hadamard
+cases at the production shapes, GGML_TEST_SEED=<n> for the same inputs in two runs.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EWpfhDgYNA21tETDP9ueBE
+
+---
+ ggml/src/ggml-opencl/CMakeLists.txt      |   1 +
+ ggml/src/ggml-opencl/ggml-opencl.cpp     | 536 +++++++++++++++++++++++++++++++
+ ggml/src/ggml-opencl/kernels/r5a_attn.cl | 249 ++++++++++++++
+ tests/test-backend-ops.cpp               | 167 +++++++++-
+ 4 files changed, 951 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/CMakeLists.txt b/ggml/src/ggml-opencl/CMakeLists.txt
+index 15b0eb1..9b5ccaa 100644
+--- a/ggml/src/ggml-opencl/CMakeLists.txt
++++ b/ggml/src/ggml-opencl/CMakeLists.txt
+@@ -386,6 +386,7 @@ set(GGML_OPENCL_KERNELS
+     mul_mm_f32_f32_l4_lm
+     mul_mm_f32_f32_k16
+     fwht_f32
++    r5a_attn
+     mul_mm_f16_f32_l4_lm
+     mul_mm_q1_0_f32_l4_lm
+     mul_mm_q4_0_f32_l4_lm
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 1ab9836..0351435 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -2341,6 +2341,13 @@ struct ggml_backend_opencl_context {
+     // ARC-LAB 0095: fast Walsh-Hadamard transforms for MUL_MAT with GGML_HINT_SRC0_IS_HADAMARD
+     cl_kernel kernel_fwht_f32_64 = nullptr, kernel_fwht_f32_128 = nullptr;
+     cl_kernel kernel_fwht_f32_256 = nullptr;
++    // xe-gap round 5, lane A (r5a_attn.cl): fusions of the attention glue of a decode step, each off unless its
++    // switch is 1
++    cl_kernel kernel_r5a_fwht_set_rows_64 = nullptr, kernel_r5a_fwht_set_rows_256 = nullptr;
++    cl_kernel kernel_r5a_fwht_gate_64 = nullptr;
++    cl_kernel kernel_r5a_set_row_pad = nullptr, kernel_r5a_get_rows_sum = nullptr, kernel_r5a_indexer_q8 = nullptr;
++    std::vector<uint8_t> r5a_skip;               // by node index: 1 a node an earlier launch computed, 2 a GET_ROWS
++                                                 // its LIGHTNING_INDEXER reads the cache for
+     cl_kernel kernel_gemv_f32_f32_mcr = nullptr;
+     cl_kernel kernel_mul_mm_f16_f32_l4_lm;
+     cl_kernel kernel_mul_mm_f16_f32_l4_lm_n8;
+@@ -6957,6 +6964,34 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+         GGML_LOG_CONT(".");
+     }
+ 
++    // r5a_attn (xe-gap round 5, lane A): Intel with a required 16-wide subgroup; optional, a kernel that does
++    // not load leaves its fusion off
++    if (backend_ctx->gpu_family == INTEL && backend_ctx->has_intel_reqd_sg) {
++#ifdef GGML_OPENCL_EMBED_KERNELS
++        const std::string kernel_src {
++            #include "r5a_attn.cl.h"
++        };
++#else
++        const std::string kernel_src = read_file("r5a_attn.cl");
++#endif
++        cl_program prog = build_program_from_source_optional(backend_ctx, kernel_src.c_str(), compile_opts);
++        if (prog != nullptr) {
++            auto mk = [&](const char * name) {
++                cl_int e = CL_SUCCESS;
++                cl_kernel k = clCreateKernel(prog, name, &e);
++                return e == CL_SUCCESS ? k : (cl_kernel) nullptr;
++            };
++            backend_ctx->kernel_r5a_fwht_set_rows_64  = mk("kernel_r5a_fwht_set_rows_q8_0_64");
++            backend_ctx->kernel_r5a_fwht_set_rows_256 = mk("kernel_r5a_fwht_set_rows_q8_0_256");
++            backend_ctx->kernel_r5a_fwht_gate_64      = mk("kernel_r5a_fwht_gate_64");
++            backend_ctx->kernel_r5a_set_row_pad       = mk("kernel_r5a_set_row_q8_0_pad");
++            backend_ctx->kernel_r5a_get_rows_sum      = mk("kernel_r5a_get_rows_q8_0_sum");
++            backend_ctx->kernel_r5a_indexer_q8        = mk("kernel_r5a_lightning_indexer_q8");
++            CL_CHECK(clReleaseProgram(prog));
++        }
++        GGML_LOG_CONT(".");
++    }
++
+     // mul_mm_f16_f32_l4_lm
+     {
+ #ifdef GGML_OPENCL_EMBED_KERNELS
+@@ -18864,6 +18899,478 @@ static void ggml_cl_ftrace_graph_end (ggml_backend_opencl_context * ctx, const s
+     ggml_ftrace_graph_end(graph, n > 0 ? nodes.data() : nullptr, unjson.c_str(), unus);
+ }
+ 
++
++// ---- xe-gap round 5, lane A: the attention glue of a Qwen4 decode step (kernels/r5a_attn.cl) ----
++// Each fusion is off unless its switch is 1, and launches one kernel that computes the values of the chain
++// it replaces. GGML_OPENCL_FUSE_DEBUG=1 names each launch, GGML_OPENCL_FUSE_WHY=1 a chain that was not taken.
++//   GGML_OPENCL_FWHT_SG=1            a Hadamard MUL_MAT of width 64/128/256 on kernel_fwht_f32_N (in mul_mat)
++//   GGML_OPENCL_FUSE_FWHT_SET_ROWS=1 MUL_MAT (Hadamard) -> views -> SET_ROWS of one q8_0 row (K and V store)
++//   GGML_OPENCL_FUSE_FWHT_GATE=1     MUL_MAT (Hadamard) -> RESHAPE, VIEW -> CONT -> SIGMOID, MUL (attention gate)
++//   GGML_OPENCL_FUSE_IDX_PAD=1       FILL 0 -> CONCAT -> views -> SET_ROWS of one q8_0 row (raw indexer key)
++//   GGML_OPENCL_FUSE_IDX_POOL=1      GET_ROWS q8_0 -> CONT, ADD ... -> SCALE (mean of the raw keys of a pool)
++//   GGML_OPENCL_FUSE_IDX_Q8=1        GET_ROWS q8_0 -> LIGHTNING_INDEXER (the pooled keys read from their blocks)
++static bool ggml_cl_r5a_on(const char * name) {
++    const char * e = getenv(name);
++    return e != nullptr && atoi(e) != 0;
++}
++static bool ggml_cl_mul_mat_can_use_fwht(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * op);
++static bool ggml_cl_r5a_q8_flat(const ggml_tensor * src0);   // a q8_0 tensor set_tensor flattened (a weight), not ggml's blocks
++
++static const ggml_tensor * ggml_cl_r5a_root(const ggml_tensor * t) {
++    while (t != nullptr && t->view_src != nullptr) {
++        t = t->view_src;
++    }
++    return t;
++}
++// an inner node of a chain: one reader, not an output
++static bool ggml_cl_r5a_inner(const ggml_cgraph * cgraph, int idx, int uses = 1) {
++    return idx < cgraph->n_nodes && !(cgraph->nodes[idx]->flags & GGML_TENSOR_FLAG_OUTPUT) &&
++           ggml_node_get_use_count(cgraph, idx) == uses;
++}
++// a SET_ROWS node that writes one row of ggml's q8_0 blocks from `from`, its row index one element
++static bool ggml_cl_r5a_one_q8_row(const ggml_tensor * sr, const ggml_tensor * from) {
++    if (sr->op != GGML_OP_SET_ROWS || sr->src[0] != from || sr->type != GGML_TYPE_Q8_0 || sr->extra == nullptr ||
++        !(sr->flags & GGML_TENSOR_FLAG_COMPUTE) || ggml_cl_is_q8_0_soa(sr) || ggml_cl_r5a_q8_flat(sr)) {
++        return false;
++    }
++    const ggml_tensor * idx = sr->src[1];
++    return idx != nullptr && idx->extra != nullptr && (idx->type == GGML_TYPE_I64 || idx->type == GGML_TYPE_I32) &&
++           ggml_nelements(idx) == 1 && from->ne[1] == 1 && from->ne[2] == 1 && from->ne[3] == 1 &&
++           from->ne[0] == sr->ne[0] && sr->ne[0] % 32 == 0 && sr->ne[2] == 1 && sr->ne[3] == 1;
++}
++static cl_ulong ggml_cl_r5a_off(const ggml_tensor * t) {
++    return ((const ggml_tensor_extra_cl *) t->extra)->offset + t->view_offs;
++}
++static cl_mem ggml_cl_r5a_mem(const ggml_tensor * t) {
++    return ((const ggml_tensor_extra_cl *) t->extra)->data_device;
++}
++static void ggml_cl_r5a_mark(ggml_backend_opencl_context * ctx, const ggml_cgraph * cgraph, int i, uint8_t v = 1) {
++    if (ctx->r5a_skip.empty()) {
++        ctx->r5a_skip.assign(cgraph->n_nodes, 0);
++    }
++    ctx->r5a_skip[i] = v;
++}
++
++// MUL_MAT (Hadamard) -> RESHAPE / VIEW ... -> SET_ROWS (one q8_0 row): the index of the SET_ROWS, or -1.
++// The store runs at the product's place in the graph, so nothing between the two may read or write the cache,
++// and the row index must be there already.
++static int ggml_cl_r5a_can_fwht_set_rows(const ggml_backend_opencl_context * ctx, const ggml_cgraph * cgraph, int i) {
++    static const bool on = ggml_cl_r5a_on("GGML_OPENCL_FUSE_FWHT_SET_ROWS");
++    const ggml_tensor * mm = cgraph->nodes[i];
++    if (!on || ctx->gpu_family != INTEL || mm->op != GGML_OP_MUL_MAT || !ggml_cl_mul_mat_can_use_fwht(ctx, mm)) {
++        return -1;
++    }
++    const ggml_tensor * x = mm->src[1];
++    const int64_t n = x->ne[0];
++    const cl_kernel k = n == 64 ? ctx->kernel_r5a_fwht_set_rows_64 : n == 256 ? ctx->kernel_r5a_fwht_set_rows_256 : nullptr;
++    if (k == nullptr || x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || x->extra == nullptr || mm->extra == nullptr ||
++        !ggml_cl_r5a_inner(cgraph, i) || ggml_nelements(x) > INT_MAX / 16) {
++        return -1;
++    }
++    const ggml_tensor * cur = mm;
++    int j = -1;
++    for (int k2 = i + 1; k2 < cgraph->n_nodes && k2 <= i + 24; ++k2) {
++        const ggml_tensor * t = cgraph->nodes[k2];
++        if (t->src[0] != cur) {
++            continue;
++        }
++        if (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW) {
++            if (!ggml_cl_r5a_inner(cgraph, k2) || ggml_nelements(t) != ggml_nelements(mm) || !ggml_is_contiguous(t) ||
++                !ggml_cl_same_start(t, mm)) {
++                return -1;
++            }
++            cur = t;
++            continue;
++        }
++        j = t->op == GGML_OP_SET_ROWS ? k2 : -1;
++        break;
++    }
++    if (j < 0 || !ggml_cl_r5a_one_q8_row(cgraph->nodes[j], cur) || cgraph->nodes[j]->ne[0] != ggml_nelements(mm)) {
++        return -1;
++    }
++    const ggml_tensor * sr = cgraph->nodes[j], * idx = sr->src[1], * cache = ggml_cl_r5a_root(sr);
++    for (int k2 = i + 1; k2 < j; ++k2) {
++        const ggml_tensor * t = cgraph->nodes[k2];
++        if (t == idx || t == ggml_cl_r5a_root(idx)) {
++            return -1;
++        }
++        for (int a = 0; a < GGML_MAX_SRC; ++a) {
++            if (t->src[a] != nullptr && ggml_cl_r5a_root(t->src[a]) == cache) {
++                return -1;
++            }
++        }
++        if (ggml_cl_r5a_root(t) == cache) {
++            return -1;
++        }
++    }
++    return j;
++}
++static void ggml_cl_r5a_fwht_set_rows(ggml_backend_opencl_context * ctx, const ggml_tensor * mm, const ggml_tensor * sr) {
++    const ggml_tensor * x = mm->src[1], * idx = sr->src[1];
++    const int      n = (int) x->ne[0], n_rows = (int) (ggml_nelements(x) / n), idx_i64 = idx->type == GGML_TYPE_I64 ? 1 : 0;
++    const float    scale = 1.0f / sqrtf((float) n);
++    const cl_ulong offs = ggml_cl_r5a_off(x), offi = ggml_cl_r5a_off(idx), offd = ggml_cl_r5a_off(sr), nb1 = sr->nb[1];
++    const cl_mem   ms = ggml_cl_r5a_mem(x), mi = ggml_cl_r5a_mem(idx), md = ggml_cl_r5a_mem(sr);
++    cl_kernel k = n == 64 ? ctx->kernel_r5a_fwht_set_rows_64 : ctx->kernel_r5a_fwht_set_rows_256;
++    CL_CHECK(clSetKernelArg(k, 0, sizeof(cl_mem),   &ms));
++    CL_CHECK(clSetKernelArg(k, 1, sizeof(cl_ulong), &offs));
++    CL_CHECK(clSetKernelArg(k, 2, sizeof(cl_mem),   &mi));
++    CL_CHECK(clSetKernelArg(k, 3, sizeof(cl_ulong), &offi));
++    CL_CHECK(clSetKernelArg(k, 4, sizeof(cl_mem),   &md));
++    CL_CHECK(clSetKernelArg(k, 5, sizeof(cl_ulong), &offd));
++    CL_CHECK(clSetKernelArg(k, 6, sizeof(int),      &n_rows));
++    CL_CHECK(clSetKernelArg(k, 7, sizeof(float),    &scale));
++    CL_CHECK(clSetKernelArg(k, 8, sizeof(cl_ulong), &nb1));
++    CL_CHECK(clSetKernelArg(k, 9, sizeof(int),      &idx_i64));
++    size_t gws[1] = { (size_t) n_rows * 16 }, lws[1] = { 16 };
++    ctx->enqueue_ndrange_kernel(k, 1, gws, lws, mm);
++}
++
++// MUL_MAT (Hadamard, 64), RESHAPE, VIEW (the gate's rows), CONT, SIGMOID, MUL: neighbours in the graph
++static bool ggml_cl_r5a_can_fwht_gate(const ggml_backend_opencl_context * ctx, const ggml_cgraph * cgraph, int i) {
++    static const bool on = ggml_cl_r5a_on("GGML_OPENCL_FUSE_FWHT_GATE");
++    if (!on || ctx->gpu_family != INTEL || ctx->kernel_r5a_fwht_gate_64 == nullptr || i + 5 >= cgraph->n_nodes) {
++        return false;
++    }
++    ggml_tensor ** nd = cgraph->nodes + i;
++    const ggml_tensor * mm = nd[0], * rs = nd[1], * vw = nd[2], * ct = nd[3], * sg = nd[4], * mu = nd[5];
++    if (mm->op != GGML_OP_MUL_MAT || !ggml_cl_mul_mat_can_use_fwht(ctx, mm) || mm->src[1]->ne[0] != 64 ||
++        rs->op != GGML_OP_RESHAPE || rs->src[0] != mm || vw->op != GGML_OP_VIEW || ct->op != GGML_OP_CONT || ct->src[0] != vw ||
++        sg->op != GGML_OP_UNARY || ggml_get_unary_op(sg) != GGML_UNARY_OP_SIGMOID || sg->src[0] != ct || mu->op != GGML_OP_MUL ||
++        !((mu->src[0] == rs && mu->src[1] == sg) || (mu->src[0] == sg && mu->src[1] == rs))) {
++        return false;
++    }
++    const ggml_tensor * x = mm->src[1];
++    const int64_t ne = ggml_nelements(mm);
++    for (int k = 0; k < 5; ++k) {
++        if (!ggml_cl_r5a_inner(cgraph, i + k)) {
++            ggml_cl_fuse_why("r5a_fwht_gate", i, "an inner node has another reader");
++            return false;
++        }
++    }
++    if (x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || x->extra == nullptr || ne > INT_MAX / 16 ||
++        ggml_nelements(rs) != ne || !ggml_cl_same_start(rs, mm) ||
++        vw->type != GGML_TYPE_F32 || vw->extra == nullptr || vw->nb[0] != sizeof(float) || vw->ne[2] != 1 || vw->ne[3] != 1 ||
++        vw->ne[0] * vw->ne[1] != ne || ggml_nelements(ct) != ne || !ggml_is_contiguous(ct) || ct->type != GGML_TYPE_F32 ||
++        ggml_nelements(sg) != ne || sg->type != GGML_TYPE_F32 ||
++        mu->type != GGML_TYPE_F32 || ggml_nelements(mu) != ne || !ggml_is_contiguous(mu) || mu->extra == nullptr ||
++        !(mu->flags & GGML_TENSOR_FLAG_COMPUTE)) {
++        ggml_cl_fuse_why("r5a_fwht_gate", i, "shapes");
++        return false;
++    }
++    // a subgroup reads its row of x whole before it writes: the result may lie exactly on x, and nowhere else
++    // on it; it may not touch the gate's rows
++    if (ggml_cl_tensors_overlap(mu, x) && !ggml_cl_same_start(mu, x)) {
++        ggml_cl_fuse_why("r5a_fwht_gate", i, "the result lies across the rotation's input");
++        return false;
++    }
++    if (ggml_cl_r5a_mem(mu) == ggml_cl_r5a_mem(vw)) {
++        const cl_ulong g0 = ggml_cl_r5a_off(vw), g1 = g0 + (cl_ulong) (vw->ne[1] - 1) * vw->nb[1] + (cl_ulong) vw->ne[0] * sizeof(float);
++        const cl_ulong d0 = ggml_cl_r5a_off(mu), d1 = d0 + ggml_nbytes(mu);
++        if (d0 < g1 && g0 < d1) {
++            ggml_cl_fuse_why("r5a_fwht_gate", i, "the result lies on the gate");
++            return false;
++        }
++    }
++    return true;
++}
++static void ggml_cl_r5a_fwht_gate(ggml_backend_opencl_context * ctx, const ggml_cgraph * cgraph, int i) {
++    const ggml_tensor * mm = cgraph->nodes[i], * vw = cgraph->nodes[i + 2], * mu = cgraph->nodes[i + 5], * x = mm->src[1];
++    const int      n_rows = (int) (ggml_nelements(x) / 64), gne0 = (int) vw->ne[0];
++    const float    scale = 1.0f / sqrtf(64.0f);
++    const cl_ulong offs = ggml_cl_r5a_off(x), offg = ggml_cl_r5a_off(vw), offd = ggml_cl_r5a_off(mu), gnb1 = vw->nb[1];
++    const cl_mem   ms = ggml_cl_r5a_mem(x), mg = ggml_cl_r5a_mem(vw), md = ggml_cl_r5a_mem(mu);
++    cl_kernel k = ctx->kernel_r5a_fwht_gate_64;
++    CL_CHECK(clSetKernelArg(k, 0, sizeof(cl_mem),   &ms));
++    CL_CHECK(clSetKernelArg(k, 1, sizeof(cl_ulong), &offs));
++    CL_CHECK(clSetKernelArg(k, 2, sizeof(cl_mem),   &mg));
++    CL_CHECK(clSetKernelArg(k, 3, sizeof(cl_ulong), &offg));
++    CL_CHECK(clSetKernelArg(k, 4, sizeof(cl_mem),   &md));
++    CL_CHECK(clSetKernelArg(k, 5, sizeof(cl_ulong), &offd));
++    CL_CHECK(clSetKernelArg(k, 6, sizeof(int),      &n_rows));
++    CL_CHECK(clSetKernelArg(k, 7, sizeof(float),    &scale));
++    CL_CHECK(clSetKernelArg(k, 8, sizeof(int),      &gne0));
++    CL_CHECK(clSetKernelArg(k, 9, sizeof(cl_ulong), &gnb1));
++    size_t gws[1] = { (size_t) n_rows * 16 }, lws[1] = { 16 };
++    ctx->enqueue_ndrange_kernel(k, 1, gws, lws, mu);
++}
++
++// FILL (0), CONCAT (row, zeros), RESHAPE, VIEW, SET_ROWS (one q8_0 row): neighbours in the graph
++static bool ggml_cl_r5a_can_idx_pad(const ggml_backend_opencl_context * ctx, const ggml_cgraph * cgraph, int i) {
++    static const bool on = ggml_cl_r5a_on("GGML_OPENCL_FUSE_IDX_PAD");
++    if (!on || ctx->gpu_family != INTEL || ctx->kernel_r5a_set_row_pad == nullptr || i + 4 >= cgraph->n_nodes) {
++        return false;
++    }
++    ggml_tensor ** nd = cgraph->nodes + i;
++    const ggml_tensor * fl = nd[0], * cc = nd[1], * rs = nd[2], * vw = nd[3], * sr = nd[4];
++    if (fl->op != GGML_OP_FILL || cc->op != GGML_OP_CONCAT || cc->src[1] != fl || rs->op != GGML_OP_RESHAPE || rs->src[0] != cc ||
++        vw->op != GGML_OP_VIEW || vw->src[0] != rs || sr->op != GGML_OP_SET_ROWS) {
++        return false;
++    }
++    float v = 1.0f;
++    memcpy(&v, (const int32_t *) fl->op_params, sizeof(float));
++    const ggml_tensor * row = cc->src[0];
++    if (v != 0.0f || fl->type != GGML_TYPE_F32 || ggml_get_op_params_i32(cc, 0) != 0 ||
++        row == nullptr || row->type != GGML_TYPE_F32 || !ggml_is_contiguous(row) || row->extra == nullptr ||
++        row->ne[0] % 32 != 0 || fl->ne[0] % 32 != 0 || ggml_nelements(row) != row->ne[0] || ggml_nelements(fl) != fl->ne[0] ||
++        ggml_nelements(vw) != row->ne[0] + fl->ne[0] || !ggml_is_contiguous(vw) || !ggml_cl_same_start(vw, cc) ||
++        !ggml_cl_r5a_one_q8_row(sr, vw)) {
++        ggml_cl_fuse_why("r5a_idx_pad", i, "shapes");
++        return false;
++    }
++    for (int k = 0; k < 4; ++k) {
++        if (!ggml_cl_r5a_inner(cgraph, i + k)) {
++            ggml_cl_fuse_why("r5a_idx_pad", i, "an inner node has another reader");
++            return false;
++        }
++    }
++    return true;
++}
++static void ggml_cl_r5a_idx_pad(ggml_backend_opencl_context * ctx, const ggml_cgraph * cgraph, int i) {
++    const ggml_tensor * fl = cgraph->nodes[i], * row = cgraph->nodes[i + 1]->src[0], * sr = cgraph->nodes[i + 4], * idx = sr->src[1];
++    const int      nblk0 = (int) (row->ne[0] / 32), nblk = (int) (sr->ne[0] / 32), idx_i64 = idx->type == GGML_TYPE_I64 ? 1 : 0;
++    const cl_ulong offs = ggml_cl_r5a_off(row), offi = ggml_cl_r5a_off(idx), offd = ggml_cl_r5a_off(sr), nb1 = sr->nb[1];
++    const cl_mem   ms = ggml_cl_r5a_mem(row), mi = ggml_cl_r5a_mem(idx), md = ggml_cl_r5a_mem(sr);
++    cl_kernel k = ctx->kernel_r5a_set_row_pad;
++    CL_CHECK(clSetKernelArg(k, 0, sizeof(cl_mem),   &ms));
++    CL_CHECK(clSetKernelArg(k, 1, sizeof(cl_ulong), &offs));
++    CL_CHECK(clSetKernelArg(k, 2, sizeof(cl_mem),   &mi));
++    CL_CHECK(clSetKernelArg(k, 3, sizeof(cl_ulong), &offi));
++    CL_CHECK(clSetKernelArg(k, 4, sizeof(cl_mem),   &md));
++    CL_CHECK(clSetKernelArg(k, 5, sizeof(cl_ulong), &offd));
++    CL_CHECK(clSetKernelArg(k, 6, sizeof(int),      &nblk0));
++    CL_CHECK(clSetKernelArg(k, 7, sizeof(int),      &nblk));
++    CL_CHECK(clSetKernelArg(k, 8, sizeof(cl_ulong), &nb1));
++    CL_CHECK(clSetKernelArg(k, 9, sizeof(int),      &idx_i64));
++    size_t gws[1] = { (size_t) nblk };
++    ctx->enqueue_ndrange_kernel(k, 1, gws, nullptr, fl);
++}
++
++// GET_ROWS (q8_0 blocks, n rows of one pool), RESHAPE, then VIEW, CONT, and (VIEW, ADD) n - 1 times, SCALE:
++// the number of rows n, or 0
++static int ggml_cl_r5a_can_idx_pool(const ggml_backend_opencl_context * ctx, const ggml_cgraph * cgraph, int i) {
++    static const bool on = ggml_cl_r5a_on("GGML_OPENCL_FUSE_IDX_POOL");
++    const ggml_tensor * gr = cgraph->nodes[i];
++    if (!on || ctx->gpu_family != INTEL || ctx->kernel_r5a_get_rows_sum == nullptr || gr->op != GGML_OP_GET_ROWS ||
++        gr->src[0]->type != GGML_TYPE_Q8_0 || gr->type != GGML_TYPE_F32) {
++        return 0;
++    }
++    const ggml_tensor * c = gr->src[0], * idx = gr->src[1];
++    const int64_t ne0 = gr->ne[0], n = ggml_nelements(idx);
++    if (n < 2 || n > 8 || i + 2 + 2 * n >= cgraph->n_nodes || ggml_nelements(gr) != ne0 * n || ne0 % 32 != 0 || c->ne[0] != ne0 ||
++        idx->type != GGML_TYPE_I32 || !ggml_is_contiguous(idx) || idx->extra == nullptr || c->extra == nullptr ||
++        ggml_cl_r5a_q8_flat(c) || ggml_cl_is_q8_0_soa(c) || !ggml_is_contiguous(gr)) {
++        return 0;
++    }
++    ggml_tensor ** nd = cgraph->nodes + i;
++    const ggml_tensor * rs = nd[1];
++    if (rs->op != GGML_OP_RESHAPE || rs->src[0] != gr || !ggml_cl_r5a_inner(cgraph, i) || !ggml_cl_r5a_inner(cgraph, i + 1, (int) n) ||
++        !ggml_cl_same_start(rs, gr)) {
++        return 0;
++    }
++    const ggml_tensor * acc = nullptr;
++    for (int j = 0; j < n; ++j) {
++        const ggml_tensor * vw = nd[2 + 2 * j], * op = nd[3 + 2 * j];
++        if (vw->op != GGML_OP_VIEW || vw->src[0] != rs || ggml_nelements(vw) != ne0 || vw->ne[0] != ne0 ||
++            vw->view_offs != rs->view_offs + (size_t) j * ne0 * sizeof(float) || !ggml_cl_r5a_inner(cgraph, i + 2 + 2 * j) ||
++            !ggml_cl_r5a_inner(cgraph, i + 3 + 2 * j) || op->type != GGML_TYPE_F32 || ggml_nelements(op) != ne0) {
++            ggml_cl_fuse_why("r5a_idx_pool", i, "a slice is not the next row");
++            return 0;
++        }
++        if (j == 0 ? (op->op != GGML_OP_CONT || op->src[0] != vw)
++                   : (op->op != GGML_OP_ADD || !((op->src[0] == acc && op->src[1] == vw) || (op->src[0] == vw && op->src[1] == acc)))) {
++            ggml_cl_fuse_why("r5a_idx_pool", i, "not the sum of the slices in their order");
++            return 0;
++        }
++        acc = op;
++    }
++    const ggml_tensor * sc = nd[2 + 2 * n];
++    if (sc->op != GGML_OP_SCALE || sc->src[0] != acc || ggml_get_op_params_f32(sc, 1) != 0.0f || sc->type != GGML_TYPE_F32 ||
++        ggml_nelements(sc) != ne0 || !ggml_is_contiguous(sc) || sc->extra == nullptr || !(sc->flags & GGML_TENSOR_FLAG_COMPUTE)) {
++        ggml_cl_fuse_why("r5a_idx_pool", i, "no plain scale behind the sum");
++        return 0;
++    }
++    return (int) n;
++}
++static void ggml_cl_r5a_idx_pool(ggml_backend_opencl_context * ctx, const ggml_cgraph * cgraph, int i, int n) {
++    const ggml_tensor * gr = cgraph->nodes[i], * c = gr->src[0], * idx = gr->src[1], * sc = cgraph->nodes[i + 2 + 2 * n];
++    const int      ne00 = (int) gr->ne[0];
++    const float    scale = ggml_get_op_params_f32(sc, 0);
++    const cl_ulong offs = ggml_cl_r5a_off(c), offi = ggml_cl_r5a_off(idx), offd = ggml_cl_r5a_off(sc), nb01 = c->nb[1];
++    const cl_mem   ms = ggml_cl_r5a_mem(c), mi = ggml_cl_r5a_mem(idx), md = ggml_cl_r5a_mem(sc);
++    cl_kernel k = ctx->kernel_r5a_get_rows_sum;
++    CL_CHECK(clSetKernelArg(k, 0, sizeof(cl_mem),   &ms));
++    CL_CHECK(clSetKernelArg(k, 1, sizeof(cl_ulong), &offs));
++    CL_CHECK(clSetKernelArg(k, 2, sizeof(cl_mem),   &mi));
++    CL_CHECK(clSetKernelArg(k, 3, sizeof(cl_ulong), &offi));
++    CL_CHECK(clSetKernelArg(k, 4, sizeof(cl_mem),   &md));
++    CL_CHECK(clSetKernelArg(k, 5, sizeof(cl_ulong), &offd));
++    CL_CHECK(clSetKernelArg(k, 6, sizeof(int),      &ne00));
++    CL_CHECK(clSetKernelArg(k, 7, sizeof(int),      &n));
++    CL_CHECK(clSetKernelArg(k, 8, sizeof(cl_ulong), &nb01));
++    CL_CHECK(clSetKernelArg(k, 9, sizeof(float),    &scale));
++    size_t gws[1] = { (size_t) ne00 };
++    ctx->enqueue_ndrange_kernel(k, 1, gws, nullptr, gr);
++}
++
++// GET_ROWS (q8_0 blocks), RESHAPE, [one node that is not in the chain], LIGHTNING_INDEXER with head size 128:
++// the index of the indexer, or -1. The indexer launches at its own place and reads the cache rows itself.
++static int ggml_cl_r5a_can_idx_q8(const ggml_backend_opencl_context * ctx, const ggml_cgraph * cgraph, int i) {
++    static const bool on = ggml_cl_r5a_on("GGML_OPENCL_FUSE_IDX_Q8");
++    const ggml_tensor * gr = cgraph->nodes[i];
++    if (!on || ctx->gpu_family != INTEL || ctx->kernel_r5a_indexer_q8 == nullptr || gr->op != GGML_OP_GET_ROWS ||
++        gr->src[0]->type != GGML_TYPE_Q8_0 || gr->type != GGML_TYPE_F32 || i + 2 >= cgraph->n_nodes) {
++        return -1;
++    }
++    const ggml_tensor * c = gr->src[0], * idx = gr->src[1], * rs = cgraph->nodes[i + 1];
++    if (rs->op != GGML_OP_RESHAPE || rs->src[0] != gr || !ggml_cl_r5a_inner(cgraph, i) || !ggml_cl_r5a_inner(cgraph, i + 1)) {
++        return -1;
++    }
++    int j = -1;
++    for (int k = i + 2; k < cgraph->n_nodes && k <= i + 3; ++k) {
++        if (cgraph->nodes[k]->op == GGML_OP_LIGHTNING_INDEXER && cgraph->nodes[k]->src[1] == rs) {
++            j = k;
++            break;
++        }
++    }
++    if (j < 0) {
++        return -1;
++    }
++    const ggml_tensor * li = cgraph->nodes[j], * q = li->src[0], * w = li->src[2], * mask = li->src[3];
++    const int64_t n_keys = ggml_nelements(idx);
++    if (gr->ne[0] != 128 || c->ne[0] != 128 || q->ne[0] != 128 || q->type != GGML_TYPE_F32 || q->nb[0] != sizeof(float) ||
++        idx->type != GGML_TYPE_I32 || !ggml_is_contiguous(idx) || idx->extra == nullptr || c->extra == nullptr ||
++        ggml_cl_r5a_q8_flat(c) || ggml_cl_is_q8_0_soa(c) || ggml_nelements(gr) != 128 * n_keys ||
++        rs->ne[0] != 128 || rs->ne[1] != 1 || rs->ne[2] != n_keys || rs->ne[3] != 1 || n_keys > INT_MAX / 16 ||
++        w == nullptr || w->type != GGML_TYPE_F32 || mask == nullptr || mask->type != GGML_TYPE_F16 ||
++        li->type != GGML_TYPE_F32 || !ggml_is_contiguous(li) || q->extra == nullptr || w->extra == nullptr ||
++        mask->extra == nullptr || li->extra == nullptr || !(li->flags & GGML_TENSOR_FLAG_COMPUTE)) {
++        ggml_cl_fuse_why("r5a_idx_q8", i, "shapes");
++        return -1;
++    }
++    // the node between the two, if any, must leave the cache and the row list alone
++    for (int k = i + 2; k < j; ++k) {
++        const ggml_tensor * t = cgraph->nodes[k];
++        if (ggml_cl_r5a_root(t) == ggml_cl_r5a_root(c) || ggml_cl_r5a_root(t) == ggml_cl_r5a_root(idx)) {
++            return -1;
++        }
++    }
++    return j;
++}
++static void ggml_cl_r5a_idx_q8(ggml_backend_opencl_context * ctx, const ggml_tensor * gr, const ggml_tensor * li) {
++    const ggml_tensor * q = li->src[0], * c = gr->src[0], * idx = gr->src[1], * w = li->src[2], * mask = li->src[3];
++    const cl_ulong off_q = ggml_cl_r5a_off(q), off_k = ggml_cl_r5a_off(c), off_i = ggml_cl_r5a_off(idx), off_w = ggml_cl_r5a_off(w);
++    const cl_ulong off_m = ggml_cl_r5a_off(mask), off_d = ggml_cl_r5a_off(li);
++    const cl_mem   mq = ggml_cl_r5a_mem(q), mk = ggml_cl_r5a_mem(c), mi = ggml_cl_r5a_mem(idx), mw = ggml_cl_r5a_mem(w);
++    const cl_mem   mm = ggml_cl_r5a_mem(mask), md = ggml_cl_r5a_mem(li);
++    const int      n_heads = (int) q->ne[1], n_tokens = (int) q->ne[2], n_keys = (int) ggml_nelements(idx), n_masks = (int) mask->ne[3];
++    const cl_ulong nbq1 = q->nb[1], nbq2 = q->nb[2], nbq3 = q->nb[3], nbk1 = c->nb[1], nbw1 = w->nb[1], nbw3 = w->nb[3];
++    const cl_ulong nbm1 = mask->nb[1], nbm3 = mask->nb[3];
++    cl_kernel k = ctx->kernel_r5a_indexer_q8;
++    int a = 0;
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem),   &mq));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &off_q));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem),   &mk));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &off_k));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem),   &mi));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &off_i));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem),   &mw));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &off_w));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem),   &mm));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &off_m));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem),   &md));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &off_d));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(int),      &n_heads));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(int),      &n_tokens));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(int),      &n_keys));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(int),      &n_masks));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nbq1));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nbq2));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nbq3));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nbk1));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nbw1));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nbw3));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nbm1));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nbm3));
++    size_t gws[3] = { (size_t) n_keys * 16, (size_t) q->ne[2], (size_t) q->ne[3] }, lws[3] = { 16, 1, 1 };
++    ctx->enqueue_ndrange_kernel(k, 3, gws, lws, li);
++}
++
++// the node loop asks at every node that computes: true when node i is done (launched here, or left to a later node)
++static bool ggml_cl_r5a_node(ggml_backend_t backend, const ggml_cgraph * cgraph, int i) {
++    ggml_backend_opencl_context * ctx = (ggml_backend_opencl_context *) backend->context;
++    const ggml_tensor * node = cgraph->nodes[i];
++    switch (node->op) {
++        case GGML_OP_MUL_MAT: {
++            if (ggml_cl_r5a_can_fwht_gate(ctx, cgraph, i)) {
++                ggml_cl_r5a_fwht_gate(ctx, cgraph, i);
++                ggml_cl_r5a_mark(ctx, cgraph, i + 3);
++                ggml_cl_r5a_mark(ctx, cgraph, i + 4);
++                ggml_cl_r5a_mark(ctx, cgraph, i + 5);
++                if (ggml_cl_fuse_debug()) { GGML_LOG_INFO("ggml_opencl: fuse=r5a_fwht_gate node=%d rows=%d\n", i, (int) (ggml_nelements(node) / 64)); }
++                ggml_cl_ftrace_fused(ctx, i, i + 5, "r5a_fwht_gate");
++                return true;
++            }
++            const int j = ggml_cl_r5a_can_fwht_set_rows(ctx, cgraph, i);
++            if (j > i) {
++                ggml_cl_r5a_fwht_set_rows(ctx, node, cgraph->nodes[j]);
++                ggml_cl_r5a_mark(ctx, cgraph, j);
++                if (ggml_cl_fuse_debug()) { GGML_LOG_INFO("ggml_opencl: fuse=r5a_fwht_set_rows node=%d store=%d n=%d\n", i, j, (int) node->src[1]->ne[0]); }
++                ggml_cl_ftrace_fused(ctx, i, i, "r5a_fwht_set_rows");
++                return true;
++            }
++            return false;
++        }
++        case GGML_OP_FILL: {
++            if (ggml_cl_r5a_can_idx_pad(ctx, cgraph, i)) {
++                ggml_cl_r5a_idx_pad(ctx, cgraph, i);
++                ggml_cl_r5a_mark(ctx, cgraph, i + 1);
++                ggml_cl_r5a_mark(ctx, cgraph, i + 4);
++                if (ggml_cl_fuse_debug()) { GGML_LOG_INFO("ggml_opencl: fuse=r5a_idx_pad node=%d\n", i); }
++                ggml_cl_ftrace_fused(ctx, i, i + 4, "r5a_idx_pad");
++                return true;
++            }
++            return false;
++        }
++        case GGML_OP_GET_ROWS: {
++            const int n = ggml_cl_r5a_can_idx_pool(ctx, cgraph, i);
++            if (n > 0) {
++                ggml_cl_r5a_idx_pool(ctx, cgraph, i, n);
++                for (int j = 0; j < n; ++j) {
++                    ggml_cl_r5a_mark(ctx, cgraph, i + 3 + 2 * j);
++                }
++                ggml_cl_r5a_mark(ctx, cgraph, i + 2 + 2 * n);
++                if (ggml_cl_fuse_debug()) { GGML_LOG_INFO("ggml_opencl: fuse=r5a_idx_pool node=%d rows=%d\n", i, n); }
++                ggml_cl_ftrace_fused(ctx, i, i + 2 + 2 * n, "r5a_idx_pool");
++                return true;
++            }
++            const int j = ggml_cl_r5a_can_idx_q8(ctx, cgraph, i);
++            if (j > i) {
++                ggml_cl_r5a_mark(ctx, cgraph, i, 2);   // nothing now: its indexer reads the rows
++                return true;
++            }
++            return false;
++        }
++        case GGML_OP_LIGHTNING_INDEXER: {
++            const ggml_tensor * rs = node->src[1];
++            if (ctx->r5a_skip.empty() || rs == nullptr || rs->op != GGML_OP_RESHAPE || rs->src[0] == nullptr) {
++                return false;
++            }
++            for (int k = i - 1; k >= 0 && k >= i - 3; --k) {
++                if (cgraph->nodes[k] == rs->src[0] && ctx->r5a_skip[k] == 2) {
++                    ggml_cl_r5a_idx_q8(ctx, cgraph->nodes[k], node);
++                    if (ggml_cl_fuse_debug()) { GGML_LOG_INFO("ggml_opencl: fuse=r5a_idx_q8 node=%d keys=%d\n", i, (int) ggml_nelements(node)); }
++                    ggml_cl_ftrace_fused(ctx, i, i, "r5a_idx_q8");
++                    return true;
++                }
++            }
++            return false;
++        }
++        default:
++            return false;
++    }
++}
++
+ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+     ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
+     backend_ctx->graph_gen++;
+@@ -18978,6 +19485,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+     backend_ctx->ngpt_fused = backend_ctx->ngpt_refused = backend_ctx->ngpt_inplace = 0;
+ 
+     backend_ctx->mv_pair_skip.clear();
++    backend_ctx->r5a_skip.clear();
+     backend_ctx->mv_col_mirror_of = nullptr;
+     for (int i = 0; i < cgraph->n_nodes; i++) {
+         ggml_tensor * node = cgraph->nodes[i];
+@@ -19004,6 +19512,13 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+             ggml_cl_ftrace_skip(backend_ctx, i, "mv-pair-second");
+             continue;   // the second product of a pair: it ran in the first one's launch
+         }
++        if (!backend_ctx->r5a_skip.empty() && backend_ctx->r5a_skip[i] == 1) {
++            ggml_cl_ftrace_skip(backend_ctx, i, "r5a-fused");
++            continue;   // a node an earlier launch of this graph computed (xe-gap round 5, lane A)
++        }
++        if (!backend_ctx->disable_fusion && ggml_cl_r5a_node(backend, cgraph, i)) {
++            continue;
++        }
+ 
+         // patch 0114, before the shorter rms_norm patterns its first node also starts
+         if (!backend_ctx->disable_fusion && node->op == GGML_OP_RMS_NORM && ggml_opencl_can_fuse_ngpt(backend_ctx, cgraph, i)) {
+@@ -29175,6 +29690,20 @@ static void ggml_cl_nop(ggml_backend_t backend, const ggml_tensor * src0, const
+ 
+ static void ggml_cl_kq_weight_args(cl_kernel kernel, const ggml_tensor * src0, cl_uint & a);   // 0116: Q3_K GET_ROWS
+ 
++// xe-gap round 5: as ggml_cl_get_rows tells a flattened q8_0 weight from a cache that keeps ggml's blocks
++static bool ggml_cl_r5a_q8_flat(const ggml_tensor * src0) {
++    const ggml_tensor * base = src0->view_src ? src0->view_src : src0;
++    if (base->buffer) {
++        auto * bctx = (ggml_backend_opencl_buffer_context *) base->buffer->context;
++        for (auto * e : bctx->temp_tensor_extras_q8_0_in_use) {
++            if ((void *) e == base->extra) {
++                return true;
++            }
++        }
++    }
++    return false;
++}
++
+ static void ggml_cl_get_rows(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+     GGML_ASSERT(src0);
+     GGML_ASSERT(src0->extra);
+@@ -50466,6 +50995,13 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+     ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
+ 
+     if (ggml_cl_mul_mat_can_use_fwht(backend_ctx, dst)) {
++        // GGML_OPENCL_FWHT_SG=1 (xe-gap round 5): widths 64 / 128 / 256 on kernel_fwht_f32_N, a 16-wide subgroup a
++        // row without barriers; the same butterflies in the same order as kernel_fwht
++        static const bool fwht_sg = ggml_cl_r5a_on("GGML_OPENCL_FWHT_SG");
++        if (fwht_sg && ggml_cl_mul_mat_fwht(backend, src0, src1, dst)) {
++            if (ggml_cl_fuse_debug()) { GGML_LOG_INFO("ggml_opencl: fuse=r5a_fwht_sg n=%d rows=%d\n", (int) src1->ne[0], (int) ggml_nrows(src1)); }
++            return;
++        }
+         ggml_cl_fwht(backend, src1, dst);
+         return;
+     }
+diff --git a/ggml/src/ggml-opencl/kernels/r5a_attn.cl b/ggml/src/ggml-opencl/kernels/r5a_attn.cl
+new file mode 100644
+index 0000000..3777ba4
+--- /dev/null
++++ b/ggml/src/ggml-opencl/kernels/r5a_attn.cl
+@@ -0,0 +1,249 @@
++#pragma OPENCL EXTENSION cl_khr_fp16 : enable
++#ifdef cl_intel_subgroups
++#pragma OPENCL EXTENSION cl_intel_subgroups : enable
++#define R5A_SHUFFLE_XOR(v, m) intel_sub_group_shuffle_xor((v), (m))
++#else
++#pragma OPENCL EXTENSION cl_khr_subgroups : enable
++#pragma OPENCL EXTENSION cl_khr_subgroup_shuffle : enable
++#define R5A_SHUFFLE_XOR(v, m) sub_group_shuffle_xor((v), (m))
++#endif
++
++#ifdef cl_intel_required_subgroup_size
++#pragma OPENCL EXTENSION cl_intel_required_subgroup_size : enable
++#define R5A_REQD_SG16 __attribute__((intel_reqd_sub_group_size(16)))
++#else
++// a compile fallback only: the host loads these kernels only where a 16-wide subgroup can be required
++#define R5A_REQD_SG16
++#endif
++
++// xe-gap round 5, lane A: fusions of the attention glue of a Qwen4 decode step. Each kernel computes the values
++// of the chain it replaces: the expressions keep the shape of the per-op kernels they are taken from (named at
++// each), because this file builds with the same fast-math options.
++#define R5A_SG 16
++#define R5A_QK 32            // a q8_0 block: half d, 32 int8
++#define R5A_BLK (2 + R5A_QK)
++
++// kernel_fwht_f32_N (fwht_f32.cl) on registers: element e of a row in lane e % 16, register e / 16.
++// kernel_fwht (fwht.cl) runs the same stages h = 1, 2, 4, ... on the same pairs, so the three agree.
++#define R5A_FWHT(N, reg, s, scale, lane)                                            \
++    _Pragma("unroll")                                                               \
++    for (int i = 0; i < N / R5A_SG; ++i) {                                          \
++        reg[i] = s[i * R5A_SG + lane] * scale;                                      \
++    }                                                                               \
++    _Pragma("unroll")                                                               \
++    for (int h = 1; h < R5A_SG; h *= 2) {                                           \
++        _Pragma("unroll")                                                           \
++        for (int j = 0; j < N / R5A_SG; ++j) {                                      \
++            const float v  = reg[j];                                                \
++            const float v2 = R5A_SHUFFLE_XOR(v, (uint) h);                          \
++            reg[j] = (lane & h) == 0 ? v + v2 : v2 - v;                             \
++        }                                                                           \
++    }                                                                               \
++    _Pragma("unroll")                                                               \
++    for (int h = R5A_SG; h < N; h *= 2) {                                           \
++        const int step = h / R5A_SG;                                                \
++        _Pragma("unroll")                                                           \
++        for (int j = 0; j < N / R5A_SG; j += 2 * step) {                            \
++            _Pragma("unroll")                                                       \
++            for (int k = 0; k < step; ++k) {                                        \
++                const float x = reg[j + k];                                         \
++                const float y = reg[j + k + step];                                  \
++                reg[j + k]        = x + y;                                          \
++                reg[j + k + step] = x - y;                                          \
++            }                                                                       \
++        }                                                                           \
++    }
++
++// MUL_MAT (Hadamard hint) -> SET_ROWS of a q8_0 cache row (the K and the V store): the rotation as above, then
++// quantize_q8_0_block (set_rows.cl) on the registers: a block is two registers over the 16 lanes; amax is a
++// maximum (exact in any order), d = amax / 127, id = 127 / amax, q = round(x * id).
++#define R5A_FWHT_SET_ROWS(N)                                                        \
++R5A_REQD_SG16                                                                       \
++kernel void kernel_r5a_fwht_set_rows_q8_0_##N(                                      \
++        global const char * src, ulong offs,                                        \
++        global const char * idx, ulong offi,                                        \
++        global char * dst, ulong offd,                                              \
++        int n_rows, float scale, ulong nb1, int idx_i64) {                          \
++    const int r = get_global_id(0) / R5A_SG;                                        \
++    if (r >= n_rows) {                                                              \
++        return;                                                                     \
++    }                                                                               \
++    const int lane = get_sub_group_local_id();                                      \
++    global const float * s = (global const float *)(src + offs) + (long) r * N;     \
++    const long i1 = idx_i64 ? ((global const long *)(idx + offi))[0]                \
++                            : (long) ((global const int *)(idx + offi))[0];         \
++    global char * row = dst + offd + i1 * nb1 + (long) r * (N / R5A_QK) * R5A_BLK;  \
++    float reg[N / R5A_SG];                                                          \
++    R5A_FWHT(N, reg, s, scale, lane)                                                \
++    _Pragma("unroll")                                                               \
++    for (int b = 0; b < N / R5A_QK; ++b) {                                          \
++        const float x0 = reg[2 * b], x1 = reg[2 * b + 1];                           \
++        const float amax = sub_group_reduce_max(fmax(fabs(x0), fabs(x1)));          \
++        float d  = amax / 127.0f;                                                   \
++        float id = (d != 0.0f) ? 127.0f / amax : 0.0f;                              \
++        global char * y = row + b * R5A_BLK;                                        \
++        if (lane == 0) {                                                            \
++            vstore_half(d, 0, (global half *) y);                                   \
++        }                                                                           \
++        y[2 + lane]          = (char)((int)round(x0 * id));                         \
++        y[2 + R5A_SG + lane] = (char)((int)round(x1 * id));                         \
++    }                                                                               \
++}
++
++R5A_FWHT_SET_ROWS(64)
++R5A_FWHT_SET_ROWS(256)
++
++// MUL_MAT (Hadamard hint) -> [CONT of the gate] -> SIGMOID -> MUL: the rotation back of the attention output
++// and its gate. kernel_sigmoid_mul_f32 (sigmoid.cl): s = 1 / (1 + exp(-g)), dst = s * x. The gate is read from
++// its rows (gne0 values every gnb1 bytes), which the chain copies together first.
++#define R5A_FWHT_GATE(N)                                                            \
++R5A_REQD_SG16                                                                       \
++kernel void kernel_r5a_fwht_gate_##N(                                               \
++        global const char * src, ulong offs,                                        \
++        global const char * gate, ulong offg,                                       \
++        global char * dst, ulong offd,                                              \
++        int n_rows, float scale, int gne0, ulong gnb1) {                            \
++    const int r = get_global_id(0) / R5A_SG;                                        \
++    if (r >= n_rows) {                                                              \
++        return;                                                                     \
++    }                                                                               \
++    const int lane = get_sub_group_local_id();                                      \
++    global const float * s = (global const float *)(src + offs) + (long) r * N;     \
++    global float *       d = (global float *)(dst + offd) + (long) r * N;           \
++    float reg[N / R5A_SG];                                                          \
++    float gv[N / R5A_SG];                                                           \
++    _Pragma("unroll")                                                               \
++    for (int i = 0; i < N / R5A_SG; ++i) {                                          \
++        const int f = r * N + i * R5A_SG + lane;                                    \
++        gv[i] = ((global const float *)(gate + offg + (ulong) (f / gne0) * gnb1))[f % gne0]; \
++    }                                                                               \
++    R5A_FWHT(N, reg, s, scale, lane)                                                \
++    _Pragma("unroll")                                                               \
++    for (int i = 0; i < N / R5A_SG; ++i) {                                          \
++        const float sg = 1.0f / (1.0f + exp(-gv[i]));                               \
++        d[i * R5A_SG + lane] = sg * reg[i];                                         \
++    }                                                                               \
++}
++
++R5A_FWHT_GATE(64)
++
++// quantize_q8_0_block of set_rows.cl, the same text
++inline void r5a_quantize_q8_0_block(global const float * x, global char * qs, global half * d_out) {
++    float amax = 0.0f;
++    for (int j = 0; j < R5A_QK; j++) {
++        amax = fmax(amax, fabs(x[j]));
++    }
++
++    float d  = amax / 127.0f;
++    float id = (d != 0.0f) ? 127.0f / amax : 0.0f;
++
++    vstore_half(d, 0, d_out);
++
++    for (int j = 0; j < R5A_QK; j++) {
++        qs[j] = (char)((int)round(x[j] * id));
++    }
++}
++
++// FILL (0) -> CONCAT -> SET_ROWS of one q8_0 row: the first nblk0 blocks are the row, the others the blocks
++// quantize_q8_0_block writes for zeros (d = 0, q = 0). One work-item a block.
++kernel void kernel_r5a_set_row_q8_0_pad(
++        global const char * src, ulong offs,
++        global const char * idx, ulong offi,
++        global char * dst, ulong offd,
++        int nblk0, int nblk, ulong nb1, int idx_i64) {
++    const int blk = get_global_id(0);
++    if (blk >= nblk) {
++        return;
++    }
++    const long i1 = idx_i64 ? ((global const long *)(idx + offi))[0] : (long) ((global const int *)(idx + offi))[0];
++    global char * y = dst + offd + i1 * nb1 + (long) blk * R5A_BLK;
++    if (blk < nblk0) {
++        r5a_quantize_q8_0_block((global const float *)(src + offs) + blk * R5A_QK, y + 2, (global half *) y);
++    } else {
++        vstore_half(0.0f, 0, (global half *) y);
++        for (int j = 0; j < R5A_QK; j++) {
++            y[2 + j] = 0;
++        }
++    }
++}
++
++// GET_ROWS (q8_0 cache, n rows) -> CONT -> ADD ... -> SCALE: the mean of the last n raw indexer keys.
++// kernel_get_rows_q8_0: y = d * (float) q; kernel_add_row: a + b; kernel_scale_f32_4 with bias 0: x * scale.
++// Each product goes through memory before its add, as the chain stores it: no multiply-add is formed.
++kernel void kernel_r5a_get_rows_q8_0_sum(
++        global const char * src, ulong offs,
++        global const char * idx, ulong offi,
++        global char * dst, ulong offd,
++        int ne00, int n, ulong nb01, float scale) {
++    const int i = get_global_id(0);
++    if (i >= ne00) {
++        return;
++    }
++    global const int * rows = (global const int *)(idx + offi);
++    volatile float t;
++    float acc = 0.0f;
++    for (int j = 0; j < n; ++j) {
++        global const char * x = src + offs + (long) rows[j] * nb01 + (long) (i / R5A_QK) * R5A_BLK;
++        t = vload_half(0, (global const half *) x) * (float) x[2 + i % R5A_QK];
++        const float v = t;
++        acc = j == 0 ? v : acc + v;
++    }
++    ((global float *)(dst + offd))[i] = acc * scale;
++}
++
++// GET_ROWS (q8_0 cache) -> LIGHTNING_INDEXER, head size 128: the keys are read from their blocks
++// (kernel_get_rows_q8_0: d * (float) q) and scored as kernel_lightning_indexer scores them on its 16-lane path:
++// a lane sums its 8 elements with mad, the 16 lane sums fold as strides 8, 4, 2, 1, then
++// score = mad(max(v, 0), w[h], score), and the mask is added. One 16-wide subgroup a key.
++R5A_REQD_SG16
++kernel void kernel_r5a_lightning_indexer_q8(
++        global const char * q, ulong offset_q,
++        global const char * k, ulong offset_k,
++        global const char * idx, ulong offset_i,
++        global const char * w, ulong offset_w,
++        global const char * mask, ulong offset_m,
++        global float * dst, ulong offset_d,
++        int n_heads, int n_tokens, int n_keys, int n_masks,
++        ulong nbq1, ulong nbq2, ulong nbq3,
++        ulong nbk1,
++        ulong nbw1, ulong nbw3,
++        ulong nbm1, ulong nbm3) {
++    const int key = get_global_id(0) / R5A_SG;
++    const int token = get_global_id(1);
++    const int stream = get_global_id(2);
++    if (key >= n_keys) {
++        return;
++    }
++    const int lane = get_sub_group_local_id();
++    q += offset_q + token*nbq2 + stream*nbq3;
++    w += offset_w + token*nbw1 + stream*nbw3;
++    mask += offset_m + token*nbm1 + (stream % n_masks)*nbm3;
++    dst = (global float *) ((global char *) dst + offset_d);
++    const int row = ((global const int *)(idx + offset_i))[key];
++    global const char * kr = k + offset_k + (long) row * nbk1;
++
++    float kv[8];
++    #pragma unroll
++    for (int t = 0; t < 8; ++t) {
++        global const char * x = kr + (t / 2) * R5A_BLK;
++        kv[t] = vload_half(0, (global const half *) x) * (float) x[2 + (t % 2) * R5A_SG + lane];
++    }
++
++    float score = 0.0f;
++    for (int h = 0; h < n_heads; ++h) {
++        global const float * q_head = (global const float *) (q + h*nbq1);
++        float sum = 0.0f;
++        #pragma unroll
++        for (int t = 0; t < 8; ++t) {
++            sum = mad(q_head[lane + t * R5A_SG], kv[t], sum);
++        }
++        sum += R5A_SHUFFLE_XOR(sum, 8u);
++        sum += R5A_SHUFFLE_XOR(sum, 4u);
++        sum += R5A_SHUFFLE_XOR(sum, 2u);
++        sum += R5A_SHUFFLE_XOR(sum, 1u);
++        score = mad(fmax(sum, 0.0f), ((global const float *) w)[h], score);
++    }
++    if (lane == 0) {
++        dst[((ulong) stream*n_tokens + token)*n_keys + key] = score + (float) ((global const half *) mask)[key];
++    }
++}
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index bcae2e0..0939d1b 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -90,7 +90,10 @@ static void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float m
+         static const size_t n_threads = std::max<size_t>(1, std::min<size_t>(nels/1024, std::min<size_t>(4, N_THREADS/2)));
+ 
+         auto init_thread = [&](size_t start, size_t end) {
+-            thread_local std::default_random_engine gen(std::random_device{}());
++            // GGML_TEST_SEED=<n> (n > 0): every thread draws the same sequence in every run, so two runs of a case
++            // (a switch on and off) see the same inputs and GGML_TEST_PRINT_NMSE compares them
++            static const long test_seed = [] { const char * e = getenv("GGML_TEST_SEED"); return e != nullptr ? atol(e) : 0L; }();
++            thread_local std::default_random_engine gen(test_seed > 0 ? (unsigned) test_seed : std::random_device{}());
+             std::uniform_real_distribution<float> distribution(min, max);
+             for (size_t i = start; i < end; i++) {
+                 data[i] = distribution(gen);
+@@ -184,7 +187,8 @@ static void init_tensor_kq_mask(ggml_tensor * tensor, float min = -1.0f, float m
+     std::vector<ggml_fp16_t> data_f16(ne0*ne1*ne2*ne3);
+ 
+     std::random_device rd;
+-    std::mt19937 gen(rd());
++    const char * seed_env = getenv("GGML_TEST_SEED");   // as in init_tensor_uniform
++    std::mt19937 gen(seed_env != nullptr && atol(seed_env) > 0 ? (unsigned) atol(seed_env) : rd());
+     std::uniform_real_distribution<float> dis(min, max);
+ 
+     for (size_t i = 0; i < data_f32.size(); i++) {
+@@ -3115,6 +3119,152 @@ struct test_set_rows : public test_case {
+     }
+ };
+ 
++// xe-gap round 5, lane A: the chains of the Qwen4 decode step's attention glue that OpenCL can launch as one
++// kernel each (GGML_OPENCL_FUSE_FWHT_SET_ROWS, _FWHT_GATE, _IDX_PAD, _IDX_POOL, _IDX_Q8, GGML_OPENCL_FWHT_SG), built
++// as qwen4exp.cpp builds them. The q8_0 cache is never uploaded (it keeps ggml's blocks); only rows the graph
++// wrote are read back.
++//   mode 0: MUL_MAT (Hadamard) -> RESHAPE -> VIEW -> SET_ROWS q8_0, read back        (n = width, r = rows of n)
++//   mode 1: MUL_MAT (Hadamard, 64) -> RESHAPE; VIEW (strided gate) -> CONT -> SIGMOID; MUL
++//   mode 2: FILL 0 -> CONCAT -> RESHAPE -> VIEW -> SET_ROWS q8_0, read back           (n = width of the row)
++//   mode 3: SET_ROWS q8_0, GET_ROWS (r rows) -> RESHAPE -> slices summed -> SCALE     (n = width, r = rows)
++//   mode 4: SET_ROWS q8_0, GET_ROWS (r keys) -> RESHAPE -> LIGHTNING_INDEXER, 4 heads of 128
++struct test_r5a_attn_glue : public test_case {
++    const int mode;
++    const int64_t n;
++    const int64_t r;
++    const int64_t m = 16;   // rows of the cache (mode 4: r + 5)
++
++    std::string vars() override {
++        return VARS_TO_STR3(mode, n, r);
++    }
++
++    test_r5a_attn_glue(int mode = 0, int64_t n = 256, int64_t r = 2) : mode(mode), n(n), r(r) {}
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "R5A_ATTN_GLUE";
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    double max_nmse_err() override {
++        if (mode == 0 || mode == 2) {
++            // one quantized value off by one, as test_set_rows estimates it
++            const double err = 1.0/8.0/8.0;
++            return err*err / (0.25*double(mode == 0 ? n*r : 2*n));
++        }
++        return 1e-6;
++    }
++
++    ggml_tensor * hadamard(ggml_context * ctx, int64_t w) {
++        ggml_tensor * h = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w, w);
++        ggml_set_name(h, "a");
++        return h;
++    }
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * out = nullptr;
++        if (mode == 0) {
++            ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, r);
++            ggml_set_name(x, "x");
++            ggml_tensor * mm = ggml_mul_mat(ctx, hadamard(ctx, n), x);
++            ggml_mul_mat_set_hint(mm, GGML_HINT_SRC0_IS_HADAMARD);
++            ggml_tensor * row = ggml_view_2d(ctx, ggml_reshape_2d(ctx, mm, n*r, 1), n*r, 1, n*r*sizeof(float), 0);
++            ggml_tensor * idx = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, 1);
++            ggml_set_name(idx, "idx");
++            ggml_tensor * idx32 = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
++            ggml_set_name(idx32, "idx32");
++            ggml_tensor * written = ggml_set_rows(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n*r, m), row, idx);
++            out = ggml_get_rows(ctx, written, idx32);
++        } else if (mode == 1) {
++            const int64_t hd = 256, nh = n*r/hd;   // the gate: nh rows of hd behind hd values each of a 2*hd row
++            ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, r);
++            ggml_set_name(x, "x");
++            ggml_tensor * qf = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2*hd*nh, 1);
++            ggml_set_name(qf, "qf");
++            ggml_tensor * mm = ggml_mul_mat(ctx, hadamard(ctx, n), x);
++            ggml_mul_mat_set_hint(mm, GGML_HINT_SRC0_IS_HADAMARD);
++            ggml_tensor * cur = ggml_reshape_2d(ctx, mm, n*r, 1);
++            ggml_tensor * gate = ggml_view_3d(ctx, qf, hd, nh, 1, sizeof(float)*hd*2, sizeof(float)*hd*2*nh, sizeof(float)*hd);
++            gate = ggml_cont_2d(ctx, gate, hd*nh, 1);
++            out = ggml_mul(ctx, cur, ggml_sigmoid(ctx, gate));
++        } else if (mode == 2) {
++            ggml_tensor * k_raw = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, 1);
++            ggml_set_name(k_raw, "x");
++            ggml_tensor * pzero = ggml_fill(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, 1), 0.0f);
++            ggml_tensor * packed = ggml_reshape_3d(ctx, ggml_concat(ctx, k_raw, pzero, 0), 2*n, 1, 1);
++            ggml_tensor * row = ggml_view_2d(ctx, packed, 2*n, 1, 2*n*sizeof(float), 0);
++            ggml_tensor * idx = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, 1);
++            ggml_set_name(idx, "idx");
++            ggml_tensor * idx32 = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
++            ggml_set_name(idx32, "idx32");
++            ggml_tensor * written = ggml_set_rows(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 2*n, m), row, idx);
++            out = ggml_get_rows(ctx, written, idx32);
++        } else {
++            const int64_t mc = mode == 4 ? r + 5 : m;
++            ggml_tensor * src = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, r);
++            ggml_set_name(src, "x");
++            ggml_tensor * idx = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, r);
++            ggml_set_name(idx, "idx");
++            ggml_tensor * idx32 = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, r);
++            ggml_set_name(idx32, "idx32");
++            ggml_tensor * written = ggml_set_rows(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n, mc), src, idx);
++            ggml_tensor * rows = ggml_get_rows(ctx, written, idx32);
++            if (mode == 3) {
++                rows = ggml_reshape_3d(ctx, rows, n, r, 1);
++                for (int64_t i = 0; i < r; ++i) {
++                    ggml_tensor * slice = ggml_view_2d(ctx, rows, n, 1, rows->nb[2], i*rows->nb[1]);
++                    out = out ? ggml_add(ctx, out, slice) : ggml_cont(ctx, slice);
++                }
++                out = ggml_scale(ctx, out, 1.0f/(float) r);
++            } else {
++                const int64_t nh = 4;
++                ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n, nh, 1, 1);
++                ggml_set_name(q, "q");
++                ggml_tensor * k = ggml_reshape_3d(ctx, rows, n, 1, r);
++                ggml_tensor * w = ggml_fill(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nh, 1), 1.0f/sqrtf((float) n));
++                ggml_tensor * mk = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, r, 1, 1, 1);
++                ggml_set_name(mk, "m");
++                out = ggml_lightning_indexer(ctx, q, k, w, mk);
++            }
++        }
++        ggml_set_name(out, "out");
++        return out;
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        const int64_t mc = mode == 4 ? r + 5 : m;
++        std::vector<int64_t> rows(mc);
++        for (int64_t i = 0; i < mc; i++) rows[i] = i;
++        std::shuffle(rows.begin(), rows.end(), std::default_random_engine(4321));
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
++            if (ggml_is_view_op(t->op) || t->op != GGML_OP_NONE || t->type == GGML_TYPE_Q8_0) {
++                continue;
++            }
++            if (strcmp(t->name, "a") == 0) {
++                const int64_t w = t->ne[0];
++                std::vector<float> data(w * w);
++                const float scale = 1.0f / sqrtf((float) w);
++                for (int64_t y = 0; y < w; y++) {
++                    for (int64_t i = 0; i < w; i++) {
++                        data[y*w + i] = (__builtin_popcountll((unsigned long long) (y & i)) % 2 == 0) ? scale : -scale;
++                    }
++                }
++                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
++            } else if (t->type == GGML_TYPE_I64) {
++                ggml_backend_tensor_set(t, rows.data(), 0, ggml_nelements(t) * sizeof(int64_t));
++            } else if (t->type == GGML_TYPE_I32) {
++                std::vector<int32_t> r32(rows.begin(), rows.begin() + ggml_nelements(t));
++                ggml_backend_tensor_set(t, r32.data(), 0, r32.size() * sizeof(int32_t));
++            } else if (strcmp(t->name, "m") == 0) {
++                init_tensor_kq_mask(t);
++            } else if (t->type == GGML_TYPE_F32) {
++                init_tensor_uniform(t);
++            }
++        }
++    }
++};
++
+ // GGML_OP_ROPE + GGML_OP_VIEW + GGML_OP_SET_ROWS
+ struct test_rope_set_rows : public test_case {
+     const ggml_type type;
+@@ -17804,6 +17954,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_hc_down_act(8192, 60, 4));     // rows below the arm
+     test_cases.emplace_back(new test_hc_up_pre(256, 2048));
+     test_cases.emplace_back(new test_hc_down_up(2048, 256));
++    // xe-gap round 5, lane A: the attention glue chains (K store 256 x 2, V store 64 x 8, the gate, the raw
++    // indexer key, the pool of 4, the indexer over cache rows)
++    test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F32, 256, 2, 256));
++    test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F32, 256, 16, 256));
++    test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F32, 64, 8, 64));
++    test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F32, 64, 64, 64));
++    test_cases.emplace_back(new test_r5a_attn_glue(0, 256, 2));
++    test_cases.emplace_back(new test_r5a_attn_glue(0, 64, 8));
++    test_cases.emplace_back(new test_r5a_attn_glue(1, 64, 64));
++    test_cases.emplace_back(new test_r5a_attn_glue(2, 128, 1));
++    test_cases.emplace_back(new test_r5a_attn_glue(3, 128, 4));
++    test_cases.emplace_back(new test_r5a_attn_glue(4, 128, 48));
++    test_cases.emplace_back(new test_r5a_attn_glue(4, 128, 1088));
+     test_cases.emplace_back(new test_mv_f16_pair(GGML_TYPE_BF16, 2048, 128, 512));
+     test_cases.emplace_back(new test_mv_f16_pair(GGML_TYPE_F16,  2048, 128, 512));
+     test_cases.emplace_back(new test_mv_f16_pair(GGML_TYPE_BF16, 2048, 512, 128));
+-- 
+2.39.5
+

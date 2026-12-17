@@ -1,0 +1,96 @@
+From 57456d743e1954dc616a5f5b4f276d6e70d3729d Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Mon, 14 Dec 2026 01:55:48 +0100
+Subject: [PATCH 41] opencl: the router tail reads its logits by block reads (GGML_OPENCL_ROUTER_TAIL1=2)
+
+The tail of the router launch runs in one thread and loaded the table of logits in a load of 64 bytes
+a row of 16. With a full table the rows of a lane are the words of the lane in a block read, so the
+table arrives in reads of 512 bytes. The same values in the same places; the statements behind the
+load are unchanged. Opt-in on top of GGML_OPENCL_ROUTER_TAIL1.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp           |  4 ++-
+ ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl | 42 ++++++++++++++++++++++----
+ 2 files changed, 39 insertions(+), 7 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index ed93a66..8d20360 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -5827,8 +5827,10 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                         // GGML_OPENCL_ROUTER_TAIL1=1 (opt-in): the top-k tail with its picks and weights in registers (-DROUTER_TAIL1)
+                         const char * rtl_env = getenv("GGML_OPENCL_ROUTER_TAIL1");
+                         const bool rtl1 = rtl_env != nullptr && atoi(rtl_env) != 0;
++                        // =2: and its logits by block reads (-DROUTER_TAIL_BR)
++                        const bool rtl2 = rtl1 && atoi(rtl_env) == 2;
+                         cl_program rtprog = build_program_from_source_optional(backend_ctx, iq_src.c_str(), iq_one_col_opts + " -DROUTER_TOPK=1" + (rr1 ? " -DROUTER_RED1=1" : "") +
+-                                                                               (rtl1 ? " -DROUTER_TAIL1=1" : ""));
++                                                                               (rtl1 ? " -DROUTER_TAIL1=1" : "") + (rtl2 ? " -DROUTER_TAIL_BR=1" : ""));
+                         if (rtprog != nullptr) {
+                             const char * rt_n[3] = { "kernel_router_topk_n4", "kernel_router_topk_n8", "kernel_router_topk_n16" };
+                             int rt_built = 0;
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl b/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
+index 1c82065..6acda8b 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
+@@ -2497,6 +2497,41 @@ kernel void kernel_dsv4_hc_post(global const char * x, ulong offx, global const
+         for (int j = 0; j < k; ++j) wo[j] = wo[j] / sum; \
+     }
+ 
++// The logits of the tail (ROUTER_TAIL_BR, GGML_OPENCL_ROUTER_TAIL1=2): p[j] of lane ln is x[ln + 16 j], which is word j
++// of the lane in a block read, so a full table (n_expert = 16 NPER, NPER >= 8) arrives in NPER / 8 reads of 512 bytes
++// instead of NPER loads of 64. The same values in the same p[j]; the maximum takes them in the same order.
++#ifdef ROUTER_TAIL_BR
++#define TOPK_MOE_LOAD_R(NPER) \
++    if (NPER >= 8 && n_expert == NPER * TOPK_MOE_SG_SIZE) { \
++        _Pragma("unroll") \
++        for (int j8 = 0; j8 < NPER / 8; ++j8) { \
++            const uint8 v = intel_sub_group_block_read_ui8((const global uint *)(x + j8 * 8 * TOPK_MOE_SG_SIZE)); \
++            p[(8 * j8 + 0) % NPER] = as_float(v.s0); p[(8 * j8 + 1) % NPER] = as_float(v.s1); \
++            p[(8 * j8 + 2) % NPER] = as_float(v.s2); p[(8 * j8 + 3) % NPER] = as_float(v.s3); \
++            p[(8 * j8 + 4) % NPER] = as_float(v.s4); p[(8 * j8 + 5) % NPER] = as_float(v.s5); \
++            p[(8 * j8 + 6) % NPER] = as_float(v.s6); p[(8 * j8 + 7) % NPER] = as_float(v.s7); \
++        } \
++        _Pragma("unroll") \
++        for (int j = 0; j < NPER; ++j) { \
++            m = fmax(m, p[j]); \
++        } \
++    } else { \
++        _Pragma("unroll") \
++        for (int j = 0; j < NPER; ++j) { \
++            const int i = ln + TOPK_MOE_SG_SIZE * j; \
++            p[j] = i < n_expert ? x[i] : -INFINITY; \
++            m = fmax(m, p[j]); \
++        } \
++    }
++#else
++#define TOPK_MOE_LOAD_R(NPER) \
++    _Pragma("unroll") \
++    for (int j = 0; j < NPER; ++j) { \
++        const int i = ln + TOPK_MOE_SG_SIZE * j; \
++        p[j] = i < n_expert ? x[i] : -INFINITY; \
++        m = fmax(m, p[j]); \
++    }
++#endif
+ // TOPK_MOE_REST for the router launch (ROUTER_TAIL1, GGML_OPENCL_ROUTER_TAIL1=1), k <= 16. The tail runs in one
+ // thread, so every message it waits for counts. Today's rounds test a 64-bit mask a value, store an id and a
+ // weight a round and at the end load the k weights back to divide them. Here a taken value is set below every
+@@ -2509,12 +2544,7 @@ kernel void kernel_dsv4_hc_post(global const char * x, ulong offx, global const
+     global float * wo = (global float *)(w + offw + (ulong)t * nbw1); \
+     float p[NPER]; \
+     float m = -INFINITY; \
+-    _Pragma("unroll") \
+-    for (int j = 0; j < NPER; ++j) { \
+-        const int i = ln + TOPK_MOE_SG_SIZE * j; \
+-        p[j] = i < n_expert ? x[i] : -INFINITY; \
+-        m = fmax(m, p[j]); \
+-    } \
++    TOPK_MOE_LOAD_R(NPER) \
+     m = sub_group_reduce_max(m); \
+     float s = 0.0f; \
+     _Pragma("unroll") \
+-- 
+2.39.5
+

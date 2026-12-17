@@ -1,11 +1,14 @@
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
 
+#include "config.h"
 #include "core/toolcall.h"
 #include "exec/backend.h"
+#include "exec/embd_normalize.h"
 #include "util/log.h"
 #include "util/utf8.h"
 
@@ -15,6 +18,11 @@ namespace {
 // The stub's fixed identity (its plausible trained context is backend.h's
 // kStubNCtxTrain).
 constexpr const char* kStubId = "stub";
+
+// The width of the stub's embedding vectors: wide enough that a norm, a
+// dimension assertion and a base64 round trip all have something to say about,
+// narrow enough that a device-free suite's JSON stays readable.
+constexpr int kStubNEmbd = 16;
 
 // ---------------------------------------------------------------- tokenizer
 //
@@ -94,7 +102,8 @@ class StubBackend final : public Backend {
 public:
     StubBackend(int n_ctx, int delay_ms, const std::string& served_name,
                 const std::vector<int>& lane_ctx, const SamplerDefaults& sampler,
-                int prefill_ubatches, const nlohmann::json& renderer_material)
+                int prefill_ubatches, const nlohmann::json& renderer_material,
+                const Config* cfg)
         : delay_ms_(delay_ms), prefill_ubatches_(std::max(1, prefill_ubatches)), lane_ctx_(lane_ctx),
           renderer_material_(renderer_material) {
         status_.id               = kStubId;
@@ -106,6 +115,17 @@ public:
         status_.mtp_enabled      = false;
         status_.weights_bytes    = 0;
         status_.sampler_defaults = sampler;
+        // The embeddings surface (DESIGN.md §4: the stub serves the whole
+        // surface, so the shape suites run on any host). What the stub
+        // publishes is what the start asked for: the mode, and the pooling the
+        // flag named. Without --pooling it publishes "none", which is where
+        // llama.cpp lands when a GGUF carries no pooling key of its own
+        // (llama-context.cpp's UNSPECIFIED -> hparams -> NONE) -- the stub has
+        // no metadata to fall back to, and a pooling it invented would let the
+        // OpenAI route's refusal go untested.
+        status_.n_embd    = kStubNEmbd;
+        status_.embedding = cfg != nullptr && cfg->embedding;
+        if (status_.embedding) status_.pooling = (cfg->pooling.empty() ? "none" : cfg->pooling);
     }
 
     const ModelStatus& status() const override { return status_; }
@@ -245,6 +265,51 @@ public:
         return false;
     }
 
+    // A deterministic stand-in for a model's pooled vector, so the whole
+    // embeddings surface -- the shapes, the refusals, the norms, the base64
+    // round trip -- is testable with no model and no card. The same ids give
+    // the same floats, different ids different ones; nothing here is a
+    // embedding of anything, and the vector width is the stub's own.
+    //
+    // Two properties of the real backend are modelled because a route test can
+    // see them: an input past the lane is the client's 400 (the llama backend
+    // throws ContextOverflowError for it), and the lane is left EMPTY -- the
+    // stub's `cells` are 0 afterwards, as the real lane's are, so /slots cannot
+    // show an embedding request's cells and the next request on the lane starts
+    // from position 0 (exec/backend_llama.cpp, LaneGuard in embed()).
+    bool embed(const EmbeddingInput& in, int slot, std::vector<EmbeddingRow>& out,
+               std::string& error, GenerationStats& stats) override {
+        if (!status_.embedding) {
+            error = "this backend has no embeddings: the stub serves them with --embedding";
+            return false;
+        }
+        const int cap = lane_ctx_.empty()
+                            ? status_.n_ctx
+                            : lane_ctx_[static_cast<size_t>(std::clamp(slot, 0, static_cast<int>(lane_ctx_.size()) - 1))];
+        const bool pooled = status_.pooling != "none";
+        out.clear();
+        out.reserve(in.prompts.size());
+        note_cells(slot, 0);   // entered empty
+        for (const std::vector<int>& ids : in.prompts) {
+            if (cap > 0 && static_cast<int>(ids.size()) > cap)
+                throw ContextOverflowError(static_cast<int>(ids.size()), cap);
+            EmbeddingRow row;
+            row.n_tokens = static_cast<int>(ids.size());
+            if (pooled) {
+                // one vector for the whole input, as a pooled context gives
+                row.vectors.push_back(embd_normalize(stub_vector(ids), in.normalize));
+            } else {
+                // pooling none: one vector per token, which is what llama.cpp's
+                // own route answers and the OpenAI route refuses
+                for (int id : ids) row.vectors.push_back(stub_vector({id}));
+            }
+            stats.prompt_tokens += row.n_tokens;
+            out.push_back(std::move(row));
+        }
+        note_cells(slot, 0);   // and left empty: no cells, nothing to inherit
+        return true;
+    }
+
 private:
     // The two cancellation sources, one check: the process's stop flag, then
     // the client's connection (the probe peeks the socket and writes nothing).
@@ -311,6 +376,28 @@ private:
         return out;
     }
 
+    // The stub's vector: a hash of the ids spread over the stub's width. No
+    // component is zero (a zero vector would normalise to zero and hide a
+    // normaliser that never ran), and every value is inside [-1, 1), so the
+    // norms differ by the norm asked for and not by the input's scale.
+    static std::vector<float> stub_vector(const std::vector<int>& ids) {
+        uint32_t h = 2166136261u;   // FNV-1a over the ids
+        for (int id : ids) {
+            h ^= static_cast<uint32_t>(id);
+            h *= 16777619u;
+        }
+        std::vector<float> v(static_cast<size_t>(kStubNEmbd));
+        for (int j = 0; j < kStubNEmbd; ++j) {
+            h ^= h << 13;
+            h ^= h >> 17;
+            h ^= h << 5;   // xorshift32: one cheap step per component
+            double u = static_cast<double>(h) / 2147483648.0 - 1.0;
+            if (u == 0.0) u = 0.5;
+            v[static_cast<size_t>(j)] = static_cast<float>(u);
+        }
+        return v;
+    }
+
     // The cells each slot's sequence holds, as generate()'s loop implies them:
     // the prompt's, plus one per decoded token. Held after the request ends —
     // the same shape the engine's KV has, where a released slot keeps its
@@ -356,9 +443,10 @@ std::unique_ptr<Backend> make_stub_backend(int n_ctx, int delay_ms, const std::s
                                            const std::vector<int>& lane_ctx,
                                            const SamplerDefaults& sampler,
                                            int prefill_ubatches,
-                                           const nlohmann::json& renderer_material) {
+                                           const nlohmann::json& renderer_material,
+                                           const Config* cfg) {
     return std::make_unique<StubBackend>(n_ctx, delay_ms, served_name, lane_ctx, sampler,
-                                         prefill_ubatches, renderer_material);
+                                         prefill_ubatches, renderer_material, cfg);
 }
 
 }  // namespace lgc

@@ -1,0 +1,332 @@
+From 1c093d77b65a99aacc8e166434bfdeb3494f4d18 Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Tue, 15 Dec 2026 01:32:11 +0100
+Subject: [PATCH 51] opencl: the laminar G1 decode levers ship default-on
+
+The G1 decode set (lam-d-9, eefb8a3) now defaults to the values it measured.
+One parse table, ggml_cl_lever_default, is the single contract; every G1
+site reads it. An environment assignment wins verbatim, so a knob at 0 is its
+kill switch and 1/2/11 keep the modes G1 measured. Levers with a tree
+condition (KQ_RL, FUSE_TOPK_QUANT, FUSE_ROUTER_TOPK, FUSE_MOE_GU_IQ, !sg8)
+stay default-on but gated by that condition.
+
+Co-Authored-By: pi ds41-flash-mid
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp | 158 +++++++++++++++++++----------------
+ 1 file changed, 84 insertions(+), 74 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 9fab0ae..0219277 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -161,6 +161,37 @@ static thread_local struct ggml_cl_breadcrumb * g_cl_bc = NULL;
+ // make the earlier read-back differ. Device-free plan and pattern in
+ // ggml-opencl-alias.h. Findings are named per block; every scan ends with one
+ // summary line.
++// The decode levers of the laminar lane G1 (lam-d-9, head eefb8a3) ship DEFAULT-ON: unset means the value
++// G1 measured, set means exactly what the caller asks (0 is the kill switch of a lever, 0/1/2 a mode).
++// The defaults live here once so a reader sees the shipped contract in one place; every parse below calls
++// it instead of reading getenv directly.
++static int ggml_cl_lever_default(const char * name) {
++    static const std::pair<const char *, int> d[] = {
++        { "GGML_OPENCL_ROUTER_TAIL1", 2 }, { "GGML_OPENCL_TOPK_NIB", 2 }, { "GGML_OPENCL_FUSE_SHEXP2", 2 },
++        { "GGML_OPENCL_MV_Q8_R5G", 11 },   { "GGML_OPENCL_MV_Q8_R5G_NR", 2 }, { "GGML_OPENCL_FUSE_GDN_CONV", 2 },
++        { "GGML_OPENCL_FA_SPLIT_GQA", 1 }, { "GGML_OPENCL_FA_MERGE_PIPE", 1 }, { "GGML_OPENCL_FA_LIST", 1 },
++        { "GGML_OPENCL_TOPK_SLM", 1 }, { "GGML_OPENCL_FUSE_IDX_Q8", 1 }, { "GGML_OPENCL_FUSE_FWHT_SET_ROWS", 1 },
++        { "GGML_OPENCL_FUSE_IDX_PAD", 1 }, { "GGML_OPENCL_FUSE_IDX_POOL", 1 }, { "GGML_OPENCL_FUSE_IDX_NORM_ROPE", 1 },
++        { "GGML_OPENCL_FUSE_FWHT_GATE", 1 }, { "GGML_OPENCL_FWHT_SG", 1 }, { "GGML_OPENCL_FUSE_QK_NORM_ROPE", 1 },
++        { "GGML_OPENCL_FUSE_MOE_DOWN_RED", 1 }, { "GGML_OPENCL_FUSE_TOPK_QUANT", 1 }, { "GGML_OPENCL_FUSE_ROUTER_TOPK", 1 },
++        { "GGML_OPENCL_FUSE_MOE_GU_IQ", 1 }, { "GGML_OPENCL_KQ_RL", 1 }, { "GGML_OPENCL_GDN_GRF128", 1 },
++        { "GGML_OPENCL_FUSE_GDN_CPY1", 1 }, { "GGML_OPENCL_FUSE_GDN_OUT", 1 }, { "GGML_OPENCL_ROUTER_RED1", 1 },
++        { "GGML_OPENCL_SHEXP_GATE_RED1", 1 }, { "GGML_OPENCL_TOPK_SCAN", 1 }, { "GGML_OPENCL_KQ_RED_TAIL1", 1 },
++        { "GGML_OPENCL_KQ_GU_SPLIT", 1 }, { "GGML_OPENCL_KQ_RED_SPLIT", 1 }, { "GGML_OPENCL_PICK_WIDE", 1 },
++        { "GGML_OPENCL_IDX_PAD_SG", 1 },
++    };
++    static const int n = sizeof(d) / sizeof(d[0]);
++    const char * e = getenv(name);
++    if (e != nullptr) {
++        return atoi(e);
++    }
++    for (int i = 0; i < n; ++i) {
++        if (strcmp(d[i].first, name) == 0) {
++            return d[i].second;
++        }
++    }
++    return 0;
++}
+ static int ggml_cl_alias_scan_device(cl_command_queue q, cl_mem mem, size_t size, const char * what, size_t * n_blocks) {
+     size_t offs[GGML_CL_ALIAS_BLOCKS];
+     const size_t k = ggml_cl_alias_offsets(size, offs, GGML_CL_ALIAS_BLOCKS);
+@@ -4647,17 +4678,16 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+ #endif
+         // GGML_OPENCL_TOPK_SCAN=1 (opt-in): kernel_top_k_f32_v3 finds a radix pass's bucket by sub-group scans (-DTK_SCAN)
+         std::string tk_opts = compile_opts;
+-        if (const char * e = getenv("GGML_OPENCL_TOPK_SCAN")) {
+-            if (atoi(e) != 0 && backend_ctx->gpu_family == INTEL) {
+-                tk_opts += " -DTK_SCAN=1";
+-                GGML_LOG_WARN("TAKEN src=opencl op=TOP_K path=topk_scan\n");
+-            }
++        if (ggml_cl_lever_default("GGML_OPENCL_TOPK_SCAN") != 0 && backend_ctx->gpu_family == INTEL) {
++            tk_opts += " -DTK_SCAN=1";
++            GGML_LOG_WARN("TAKEN src=opencl op=TOP_K path=topk_scan\n");
+         }
+-        // GGML_OPENCL_TOPK_NIB=1 (opt-in): kernel_top_k_f32_v4, the select in passes of 16 bins without atomics (-DTK_NIB)
++        // GGML_OPENCL_TOPK_NIB (default 2): kernel_top_k_f32_v4, the select in passes of 16 bins without atomics (-DTK_NIB)
+         bool tk_nib = false;
+-        if (const char * e = getenv("GGML_OPENCL_TOPK_NIB")) {
+-            if (atoi(e) != 0 && backend_ctx->gpu_family == INTEL) {
+-                tk_opts += atoi(e) == 2 ? " -DTK_NIB=2" : " -DTK_NIB=1";   // =2: a pass reads the rows a row a lane
++        const int nib_v = ggml_cl_lever_default("GGML_OPENCL_TOPK_NIB");
++        {
++            if (nib_v != 0 && backend_ctx->gpu_family == INTEL) {
++                tk_opts += nib_v == 2 ? " -DTK_NIB=2" : " -DTK_NIB=1";   // =2: a pass reads the rows a row a lane
+                 tk_nib = true;
+             }
+         }
+@@ -5688,8 +5718,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+             // round 5 (lane M): the down product + weighted sum launch, its own build of the same source, only
+             // with GGML_OPENCL_FUSE_MOE_DOWN_RED=1. A failed build leaves the two launches.
+             {
+-                const char * rd_env = getenv("GGML_OPENCL_FUSE_MOE_DOWN_RED");
+-                if (rd_env != nullptr && atoi(rd_env) != 0) {
++                if (ggml_cl_lever_default("GGML_OPENCL_FUSE_MOE_DOWN_RED") != 0) {
+                     const std::string opts = compile_opts + " -DN_DST=" + std::to_string(backend_ctx->kq_q8_1_ndst) +
+                         " -DN_SIMDGROUP=4 -DNCOLS=1 -DQSG=" + std::to_string(sg8 ? 8 : 16) + " -DKQ_RED=1";
+                     cl_program rprog = build_program_from_source_optional(backend_ctx, kernel_src.c_str(), opts);
+@@ -5713,11 +5742,9 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+             // round 5 (lane M): the row-lane kernels, their own build of the same source, only with GGML_OPENCL_KQ_RL=1
+             // (sub-group 16, the sub-group quantizer). A failed build leaves the stored order and today's kernels.
+             {
+-                const char * rl_env = getenv("GGML_OPENCL_KQ_RL");
+-                if (rl_env != nullptr && atoi(rl_env) != 0 && !sg8) {
++                if (ggml_cl_lever_default("GGML_OPENCL_KQ_RL") != 0 && !sg8) {
+                     // GGML_OPENCL_KQ_RED_TAIL1=1: the weighted sum of the down launch asks for its values in one round
+-                    const char * rt_env = getenv("GGML_OPENCL_KQ_RED_TAIL1");
+-                    const bool   red_t1 = rt_env != nullptr && atoi(rt_env) != 0;
++                    const bool   red_t1 = ggml_cl_lever_default("GGML_OPENCL_KQ_RED_TAIL1") != 0;
+                     const std::string opts = compile_opts + " -DN_DST=" + std::to_string(backend_ctx->kq_q8_1_ndst) +
+                         " -DN_SIMDGROUP=4 -DNCOLS=1 -DQSG=16 -DKQ_RL=1" + (red_t1 ? " -DKQ_RED_T1=1" : "");
+                     cl_program lprog = build_program_from_source_optional(backend_ctx, kernel_src.c_str(), opts);
+@@ -5738,9 +5765,9 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                             if (el != CL_SUCCESS) { backend_ctx->kernel_mul_mv_id_gu_kq_rl[i] = nullptr; all = false; }
+                         }
+                         // GGML_OPENCL_KQ_RED_SPLIT=1 (opt-in): the down launch with two threads a slot of 16 rows
+-                        if (const char * rs_env = getenv("GGML_OPENCL_KQ_RED_SPLIT")) {
++                        if (ggml_cl_lever_default("GGML_OPENCL_KQ_RED_SPLIT") != 0) {
+                             const char * rs_n[2] = { "kernel_mul_mv_id_q4_K_q8_1_rl_red_sp", "kernel_mul_mv_id_q5_K_q8_1_rl_red_sp" };
+-                            for (int i = 0; i < 2 && atoi(rs_env) != 0; ++i) {
++                            for (int i = 0; i < 2; ++i) {
+                                 cl_int es = CL_SUCCESS;
+                                 backend_ctx->kernel_mul_mv_id_kq_rl_red_sp[i] = clCreateKernel(lprog, rs_n[i], &es);
+                                 if (es != CL_SUCCESS) { backend_ctx->kernel_mul_mv_id_kq_rl_red_sp[i] = nullptr; }
+@@ -5749,9 +5776,9 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                                           (backend_ctx->kernel_mul_mv_id_kq_rl_red_sp[0] != nullptr ? 1 : 0) + (backend_ctx->kernel_mul_mv_id_kq_rl_red_sp[1] != nullptr ? 1 : 0));
+                         }
+                         // GGML_OPENCL_KQ_GU_SPLIT=1 (opt-in): the gate/up launch with two threads a group of 16 rows
+-                        if (const char * sp_env = getenv("GGML_OPENCL_KQ_GU_SPLIT")) {
++                        if (ggml_cl_lever_default("GGML_OPENCL_KQ_GU_SPLIT") != 0) {
+                             const char * sp_n[2] = { "kernel_mul_mv_id_gu_q4_K_q8_1_rl_sp", "kernel_mul_mv_id_gu_q5_K_q8_1_rl_sp" };
+-                            for (int i = 0; i < 2 && atoi(sp_env) != 0; ++i) {
++                            for (int i = 0; i < 2; ++i) {
+                                 cl_int es = CL_SUCCESS;
+                                 backend_ctx->kernel_mul_mv_id_gu_kq_rl_sp[i] = clCreateKernel(lprog, sp_n[i], &es);
+                                 if (es != CL_SUCCESS) { backend_ctx->kernel_mul_mv_id_gu_kq_rl_sp[i] = nullptr; }
+@@ -5871,8 +5898,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                 // build of the one-column source, only with GGML_OPENCL_FUSE_TOPK_QUANT=1. A failed build leaves
+                 // the two launches.
+                 {
+-                    const char * tq_env = getenv("GGML_OPENCL_FUSE_TOPK_QUANT");
+-                    if (tq_env != nullptr && atoi(tq_env) != 0 && iq_one_col_built && !sg8) {
++                    if (ggml_cl_lever_default("GGML_OPENCL_FUSE_TOPK_QUANT") != 0 && iq_one_col_built && !sg8) {
+                         cl_program tprog = build_program_from_source_optional(backend_ctx, iq_src.c_str(), iq_one_col_opts + " -DTOPK_Q=1");
+                         if (tprog != nullptr) {
+                             const char * tq_n[5] = { "kernel_topk_moe_softmax_norm_q_n4", "kernel_topk_moe_softmax_norm_q_n8",
+@@ -5894,8 +5920,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                 // round 5 (lane M): IQ4_XS gate + up + SwiGLU, its own build of the one-column source, only with
+                 // GGML_OPENCL_FUSE_MOE_GU_IQ=1. A failed build leaves the three launches.
+                 {
+-                    const char * gi_env = getenv("GGML_OPENCL_FUSE_MOE_GU_IQ");
+-                    if (gi_env != nullptr && atoi(gi_env) != 0 && iq_one_col_built && !sg8) {
++                    if (ggml_cl_lever_default("GGML_OPENCL_FUSE_MOE_GU_IQ") != 0 && iq_one_col_built && !sg8) {
+                         cl_program giprog = build_program_from_source_optional(backend_ctx, iq_src.c_str(), iq_one_col_opts + " -DGU_IQ=1");
+                         if (giprog != nullptr) {
+                             cl_int eg = CL_SUCCESS;
+@@ -5918,16 +5943,14 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                 // round 5 (lane M): the router product + top-k (+ quantize) kernels, their own build of the one-column
+                 // source, only with GGML_OPENCL_FUSE_ROUTER_TOPK=1. A failed build leaves the launches as they are.
+                 {
+-                    const char * rt_env = getenv("GGML_OPENCL_FUSE_ROUTER_TOPK");
+-                    if (rt_env != nullptr && atoi(rt_env) != 0 && iq_one_col_built && !sg8) {
++                    if (ggml_cl_lever_default("GGML_OPENCL_FUSE_ROUTER_TOPK") != 0 && iq_one_col_built && !sg8) {
+                         // GGML_OPENCL_ROUTER_RED1=1 (opt-in): the product's lane sums behind one barrier (the same tree of sums)
+-                        const char * rr_env = getenv("GGML_OPENCL_ROUTER_RED1");
+-                        const bool rr1 = rr_env != nullptr && atoi(rr_env) != 0;
++                        const bool rr1 = ggml_cl_lever_default("GGML_OPENCL_ROUTER_RED1") != 0;
+                         // GGML_OPENCL_ROUTER_TAIL1=1 (opt-in): the top-k tail with its picks and weights in registers (-DROUTER_TAIL1)
+-                        const char * rtl_env = getenv("GGML_OPENCL_ROUTER_TAIL1");
+-                        const bool rtl1 = rtl_env != nullptr && atoi(rtl_env) != 0;
++                        const int  rtl_v = ggml_cl_lever_default("GGML_OPENCL_ROUTER_TAIL1");
++                        const bool rtl1 = rtl_v != 0;
+                         // =2: and its logits by block reads (-DROUTER_TAIL_BR)
+-                        const bool rtl2 = rtl1 && atoi(rtl_env) == 2;
++                        const bool rtl2 = rtl_v == 2;
+                         cl_program rtprog = build_program_from_source_optional(backend_ctx, iq_src.c_str(), iq_one_col_opts + " -DROUTER_TOPK=1" + (rr1 ? " -DROUTER_RED1=1" : "") +
+                                                                                (rtl1 ? " -DROUTER_TAIL1=1" : "") + (rtl2 ? " -DROUTER_TAIL_BR=1" : ""));
+                         if (rtprog != nullptr) {
+@@ -6986,15 +7009,15 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+ 
+         if (backend_ctx->gpu_family == INTEL) {
+             // round 5 lane G (kernels/mul_mv_q8_0_r5g.cl), built only when asked for
+-            int bits = 0, nr = 4, ra = 0;
+-            if (const char * e = getenv("GGML_OPENCL_MV_Q8_R5G"))    { bits = atoi(e) & 31; }
+-            if (const char * e = getenv("GGML_OPENCL_MV_Q8_R5G_NR")) { const int v = atoi(e); if (v == 1 || v == 2 || v == 4 || v == 8 || v == 16) nr = v; }
++            int bits = ggml_cl_lever_default("GGML_OPENCL_MV_Q8_R5G") & 31, nr = 2, ra = 0;
++            const int nrv = ggml_cl_lever_default("GGML_OPENCL_MV_Q8_R5G_NR");
++            if (nrv == 1 || nrv == 2 || nrv == 4 || nrv == 8 || nrv == 16) nr = nrv;
+             if (const char * e = getenv("GGML_OPENCL_MV_Q8_R5G_RA")) { const int v = atoi(e); if (v >= 0 && v <= 2) ra = v; }
+             const bool ds = getenv("GGML_OPENCL_MV_Q8_R5G_DS") != nullptr && atoi(getenv("GGML_OPENCL_MV_Q8_R5G_DS")) != 0;
+             if (nr == 16 && ra == 2) {
+                 ra = 1;   // 16 rows with two steps ahead do not fit 128 registers (offline: scratch space)
+             }
+-            const bool shx2 = getenv("GGML_OPENCL_FUSE_SHEXP2") != nullptr && atoi(getenv("GGML_OPENCL_FUSE_SHEXP2")) == 1;
++            const bool shx2 = ggml_cl_lever_default("GGML_OPENCL_FUSE_SHEXP2") != 0;
+             if (bits != 0 || shx2) {
+ #ifdef GGML_OPENCL_EMBED_KERNELS
+                 const std::string r5g_src {
+@@ -7056,8 +7079,8 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                     GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT path=q8_rs_tail1 built=%d\n", backend_ctx->mv_q8_rs_tail);
+                 }
+             }
+-            if (const char * e = getenv("GGML_OPENCL_FUSE_SHEXP2")) {
+-                if (atoi(e) == 2 && backend_ctx->mv_q8_flat_nsg == 2) {
++            if (ggml_cl_lever_default("GGML_OPENCL_FUSE_SHEXP2") == 2) {
++                if (backend_ctx->mv_q8_flat_nsg == 2) {
+                     cl_int e1 = CL_SUCCESS, e2 = CL_SUCCESS, e3 = CL_SUCCESS, eg = CL_SUCCESS;
+                     backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_glu_g   = clCreateKernel(backend_ctx->program_mul_mv_q8_0_f32_flat, "kernel_mul_mv_q8_0_f32_rowsplit_glu_g", &e1);
+                     backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_glu_t1g = clCreateKernel(backend_ctx->program_mul_mv_q8_0_f32_flat, "kernel_mul_mv_q8_0_f32_rowsplit_glu_t1g", &e2);
+@@ -7526,14 +7549,12 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+             if (err != CL_SUCCESS) {
+                 backend_ctx->kernel_shexp_gate_add = nullptr;
+             }
+-            if (const char * e = getenv("GGML_OPENCL_SHEXP_GATE_RED1")) {
+-                if (atoi(e) != 0) {
+-                    backend_ctx->kernel_shexp_gate_add_r1 = clCreateKernel(backend_ctx->program_mul_mm_f32_f32_l4_lm, "kernel_shexp_gate_add_r1", &err);
+-                    if (err != CL_SUCCESS) {
+-                        backend_ctx->kernel_shexp_gate_add_r1 = nullptr;
+-                    }
+-                    GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT path=shexp_gate_red1 built=%d\n", backend_ctx->kernel_shexp_gate_add_r1 != nullptr ? 1 : 0);
++            if (ggml_cl_lever_default("GGML_OPENCL_SHEXP_GATE_RED1") != 0) {
++                backend_ctx->kernel_shexp_gate_add_r1 = clCreateKernel(backend_ctx->program_mul_mm_f32_f32_l4_lm, "kernel_shexp_gate_add_r1", &err);
++                if (err != CL_SUCCESS) {
++                    backend_ctx->kernel_shexp_gate_add_r1 = nullptr;
+                 }
++                GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT path=shexp_gate_red1 built=%d\n", backend_ctx->kernel_shexp_gate_add_r1 != nullptr ? 1 : 0);
+             }
+         }
+         CL_CHECK((backend_ctx->kernel_sum_slices_f32 = clCreateKernel(backend_ctx->program_mul_mm_f32_f32_l4_lm, "kernel_sum_slices_f32", &err), err));
+@@ -7617,25 +7638,21 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+             backend_ctx->kernel_r5a_fwht_gate_64      = mk("kernel_r5a_fwht_gate_64");
+             backend_ctx->kernel_r5a_set_row_pad       = mk("kernel_r5a_set_row_q8_0_pad");
+             // GGML_OPENCL_IDX_PAD_SG=1 (opt-in): the padded row store with a block a sub-group of 32 lanes
+-            if (const char * ps_env = getenv("GGML_OPENCL_IDX_PAD_SG")) {
+-                if (atoi(ps_env) != 0) {
+-                    backend_ctx->kernel_r5a_set_row_pad_sg = mk("kernel_r5a_set_row_q8_0_pad_sg");
+-                    GGML_LOG_WARN("TAKEN src=opencl op=SET_ROWS path=idx_pad_sg built=%d\n", backend_ctx->kernel_r5a_set_row_pad_sg != nullptr ? 1 : 0);
+-                }
++            if (ggml_cl_lever_default("GGML_OPENCL_IDX_PAD_SG") != 0) {
++                backend_ctx->kernel_r5a_set_row_pad_sg = mk("kernel_r5a_set_row_q8_0_pad_sg");
++                GGML_LOG_WARN("TAKEN src=opencl op=SET_ROWS path=idx_pad_sg built=%d\n", backend_ctx->kernel_r5a_set_row_pad_sg != nullptr ? 1 : 0);
+             }
+             backend_ctx->kernel_r5a_get_rows_sum      = mk("kernel_r5a_get_rows_q8_0_sum");
+             backend_ctx->kernel_r5a_indexer_q8        = mk("kernel_r5a_lightning_indexer_q8");
+             backend_ctx->kernel_r5a_pick_list         = mk("kernel_r5a_pick_list");
+             // GGML_OPENCL_PICK_WIDE=1 (opt-in): the pick list in a work-group of 1024
+-            if (const char * pw_env = getenv("GGML_OPENCL_PICK_WIDE")) {
+-                if (atoi(pw_env) != 0) {
+-                    backend_ctx->kernel_r5a_pick_list_w = mk("kernel_r5a_pick_list_w");
+-                    if (backend_ctx->kernel_r5a_pick_list_w != nullptr &&
+-                        backend_ctx->get_kernel_workgroup_size(backend_ctx->kernel_r5a_pick_list_w) < 1024) {
+-                        backend_ctx->kernel_r5a_pick_list_w = nullptr;
+-                    }
+-                    GGML_LOG_WARN("TAKEN src=opencl op=FLASH_ATTN_EXT path=pick_wide built=%d\n", backend_ctx->kernel_r5a_pick_list_w != nullptr ? 1 : 0);
++            if (ggml_cl_lever_default("GGML_OPENCL_PICK_WIDE") != 0) {
++                backend_ctx->kernel_r5a_pick_list_w = mk("kernel_r5a_pick_list_w");
++                if (backend_ctx->kernel_r5a_pick_list_w != nullptr &&
++                    backend_ctx->get_kernel_workgroup_size(backend_ctx->kernel_r5a_pick_list_w) < 1024) {
++                    backend_ctx->kernel_r5a_pick_list_w = nullptr;
+                 }
++                GGML_LOG_WARN("TAKEN src=opencl op=FLASH_ATTN_EXT path=pick_wide built=%d\n", backend_ctx->kernel_r5a_pick_list_w != nullptr ? 1 : 0);
+             }
+             CL_CHECK(clReleaseProgram(prog));
+         }
+@@ -9083,9 +9100,9 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+             const std::string grf  = " -cl-intel-256-GRF-per-thread";
+             // round 5 lane G: with GGML_OPENCL_FUSE_GDN_CPY1 the K == 1 state store goes through the snapshot
+             // pointer (the same address unless the copy into the cache is fused)
+-            const bool k1_snap = getenv("GGML_OPENCL_FUSE_GDN_CPY1") != nullptr && atoi(getenv("GGML_OPENCL_FUSE_GDN_CPY1")) != 0;
++            const bool k1_snap = ggml_cl_lever_default("GGML_OPENCL_FUSE_GDN_CPY1") != 0;
+             // round 5 lane G: GGML_OPENCL_GDN_GRF128=1 builds the generation kernel for 128 registers
+-            const bool grf128 = getenv("GGML_OPENCL_GDN_GRF128") != nullptr && atoi(getenv("GGML_OPENCL_GDN_GRF128")) != 0;
++            const bool grf128 = ggml_cl_lever_default("GGML_OPENCL_GDN_GRF128") != 0;
+             const std::string tg_opts = " -DR=" + std::to_string(r_tg) + (k1_snap ? " -DGDN_K1_SNAP" : "");
+             cl_program tg = build_program_from_source_optional(backend_ctx, kernel_src.c_str(), base + (grf128 ? "" : grf) + tg_opts);
+             backend_ctx->gdn_grf128 = grf128 && tg != nullptr;
+@@ -9139,9 +9156,9 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+             }
+             {
+                 // round 5 lane G: the two glue kernels, built only when asked for
+-                const char * e_conv = getenv("GGML_OPENCL_FUSE_GDN_CONV");
+-                const char * e_out  = getenv("GGML_OPENCL_FUSE_GDN_OUT");
+-                if ((e_conv != nullptr && atoi(e_conv) != 0) || (e_out != nullptr && atoi(e_out) != 0)) {
++                const int e_conv = ggml_cl_lever_default("GGML_OPENCL_FUSE_GDN_CONV");
++                const int e_out  = ggml_cl_lever_default("GGML_OPENCL_FUSE_GDN_OUT");
++                if (e_conv != 0 || e_out != 0) {
+ #ifdef GGML_OPENCL_EMBED_KERNELS
+                     const std::string glue_src {
+                         #include "gdn_glue_r5g.cl.h"
+@@ -15540,9 +15557,7 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
+     if (const char * env = getenv("GGML_OPENCL_FUSE_RMS_ADD")) {
+         backend_ctx->fuse_rms_add = atoi(env) != 0;
+     }
+-    if (const char * env = getenv("GGML_OPENCL_FUSE_QK_NORM_ROPE")) {
+-        backend_ctx->fuse_qk_norm_rope = atoi(env) != 0;
+-    }
++    backend_ctx->fuse_qk_norm_rope = ggml_cl_lever_default("GGML_OPENCL_FUSE_QK_NORM_ROPE") != 0;
+     if (const char * env = getenv("GGML_OPENCL_FUSE_0050")) {
+         backend_ctx->fuse_0050 = atoi(env);
+     }
+@@ -15551,16 +15566,12 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
+     }
+     {
+         // round 5 lane G, all default off
+-        if (const char * env = getenv("GGML_OPENCL_FUSE_GDN_CONV")) {
+-            const int v = atoi(env);
++        {
++            const int v = ggml_cl_lever_default("GGML_OPENCL_FUSE_GDN_CONV");
+             backend_ctx->fuse_gdn_conv = (v == 1 || v == 2) ? v : 0;
+         }
+-        if (const char * env = getenv("GGML_OPENCL_FUSE_GDN_CPY1")) {
+-            backend_ctx->fuse_gdn_cpy1 = atoi(env) != 0;
+-        }
+-        if (const char * env = getenv("GGML_OPENCL_FUSE_GDN_OUT")) {
+-            backend_ctx->fuse_gdn_out = atoi(env) != 0;
+-        }
++        backend_ctx->fuse_gdn_cpy1 = ggml_cl_lever_default("GGML_OPENCL_FUSE_GDN_CPY1") != 0;
++        backend_ctx->fuse_gdn_out  = ggml_cl_lever_default("GGML_OPENCL_FUSE_GDN_OUT") != 0;
+         if (const char * env = getenv("GGML_OPENCL_R5G_VERIFY")) {
+             backend_ctx->r5g_verify = atoi(env) != 0;
+         }
+@@ -20495,8 +20506,7 @@ static void ggml_cl_ftrace_graph_end (ggml_backend_opencl_context * ctx, const s
+ //   GGML_OPENCL_TOPK_SLM=1           TOP_K: kernel_top_k_f32_v2 with the row's keys in local memory
+ // <switch>_CHECK=1 for each of them: the lever's launch and today's chain on the same inputs, a line a site (GREEN / RED)
+ static bool ggml_cl_r5a_on(const char * name) {
+-    const char * e = getenv(name);
+-    return e != nullptr && atoi(e) != 0;
++    return ggml_cl_lever_default(name) != 0;
+ }
+ static bool ggml_cl_mul_mat_can_use_fwht(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * op);
+ static bool ggml_cl_r5a_q8_flat(const ggml_tensor * src0);   // a q8_0 tensor set_tensor flattened (a weight), not ggml's blocks
+-- 
+2.39.5
+

@@ -1,0 +1,201 @@
+From d25b9fd57358f1bd98587c029df9f20475c9af9d Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sun, 13 Dec 2026 18:21:16 +0100
+Subject: [PATCH 4] opencl: GGML_OPENCL_TOPK_SLM, top-k with the score row in local memory
+
+kernel_top_k_f32_v3: kernel_top_k_f32_v2 with the keys of an item read
+once into local memory; the radix passes, the count and the store take
+them from there. Same items on the same elements, so the same picks in
+the same places. Rows up to 8192, one tile. Off by default; check mode
+GGML_OPENCL_TOPK_SLM_CHECK=1. Not yet run on the card.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EWpfhDgYNA21tETDP9ueBE
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp  | 26 +++++++++++++++++---
+ ggml/src/ggml-opencl/kernels/top_k.cl | 46 +++++++++++++++++++++++++++++++----
+ 2 files changed, 63 insertions(+), 9 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index c0b6407..ad323d4 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -1548,6 +1548,7 @@ struct ggml_backend_opencl_context {
+ #endif
+     cl_kernel kernel_top_k_f32, kernel_top_k_merge_f32;
+     cl_kernel kernel_top_k_f32_v2 = nullptr;         // the same picks with fewer barriers (GGML_OPENCL_TOPK_FAST)
++    cl_kernel kernel_top_k_f32_v3 = nullptr;         // v2 with the row's keys in local memory (GGML_OPENCL_TOPK_SLM)
+     cl_kernel kernel_top_k_f32_ordered = nullptr;   // 0241: top_k_ordered.cl, ggml_top_k_ordered
+     bool      kernels_loaded_top_k_ordered = false;
+     cl_kernel kernel_top_k_mask[2], kernel_top_k_mask_fill[2];
+@@ -4448,6 +4449,10 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+         if (err != CL_SUCCESS) {
+             backend_ctx->kernel_top_k_f32_v2 = nullptr;
+         }
++        backend_ctx->kernel_top_k_f32_v3 = clCreateKernel(prog, "kernel_top_k_f32_v3", &err);
++        if (err != CL_SUCCESS) {
++            backend_ctx->kernel_top_k_f32_v3 = nullptr;
++        }
+         CL_CHECK(clReleaseProgram(prog));
+         GGML_LOG_CONT(".");
+     }
+@@ -18955,6 +18960,7 @@ static void ggml_cl_ftrace_graph_end (ggml_backend_opencl_context * ctx, const s
+ //   GGML_OPENCL_FA_SPLIT_GQA=1       sparse flash attention: each K / V row read once a KV head, shared by its 8 query heads
+ //   GGML_OPENCL_FA_MERGE_PIPE=1      sparse flash attention: the merge with eight splits in flight
+ //   GGML_OPENCL_FA_LIST=1            TOP_K_MASK -> FLASH_ATTN_EXT: the list from the picks, no mask row, no compaction
++//   GGML_OPENCL_TOPK_SLM=1           TOP_K: kernel_top_k_f32_v2 with the row's keys in local memory
+ // <switch>_CHECK=1 for each of them: the lever's launch and today's chain on the same inputs, a line a site (GREEN / RED)
+ static bool ggml_cl_r5a_on(const char * name) {
+     const char * e = getenv(name);
+@@ -19011,7 +19017,7 @@ static bool ggml_cl_r5a_chk_any() {
+     static const bool any = [] {
+         const char * names[] = { "GGML_OPENCL_FWHT_SG", "GGML_OPENCL_FUSE_FWHT_SET_ROWS", "GGML_OPENCL_FUSE_FWHT_GATE", "GGML_OPENCL_FUSE_IDX_PAD",
+                                  "GGML_OPENCL_FUSE_IDX_POOL", "GGML_OPENCL_FUSE_IDX_Q8", "GGML_OPENCL_FUSE_IDX_NORM_ROPE",
+-                                 "GGML_OPENCL_FA_SPLIT_GQA", "GGML_OPENCL_FA_MERGE_PIPE", "GGML_OPENCL_FA_LIST" };
++                                 "GGML_OPENCL_FA_SPLIT_GQA", "GGML_OPENCL_FA_MERGE_PIPE", "GGML_OPENCL_FA_LIST", "GGML_OPENCL_TOPK_SLM" };
+         for (const char * n : names) {
+             if (ggml_cl_r5a_chk(n)) {
+                 return true;
+@@ -19100,6 +19106,10 @@ static bool ggml_cl_r5a_check_single(const ggml_backend_opencl_context * ctx, co
+                               ggml_cl_r5a_chk("GGML_OPENCL_FA_LIST");
+         return c && node->extra != nullptr;
+     }
++    if (node->op == GGML_OP_TOP_K) {
++        static const bool c = ggml_cl_r5a_chk("GGML_OPENCL_TOPK_SLM");
++        return c && node->extra != nullptr;
++    }
+     if (node->op == GGML_OP_MUL_MAT) {
+         static const bool c = ggml_cl_r5a_chk("GGML_OPENCL_FWHT_SG");
+         return c && node->extra != nullptr && ggml_cl_mul_mat_can_use_fwht(ctx, node);
+@@ -61829,7 +61839,7 @@ static void ggml_cl_top_k(ggml_backend_t backend, const ggml_tensor * src0, cons
+     // the untiled select with fewer barriers: GGML_OPENCL_TOPK_FAST (default on, 0 = off). Same work-group, same
+     // picks in the same places. GGML_OPENCL_TOPK_DEBUG=1 names the path of a call.
+     // GGML_OPENCL_TOPK_NTH=<n> caps the work-group (a measurement knob: it changes which of equal scores win)
+-    bool tk_v2 = false;
++    bool tk_v2 = false, tk_v3 = false;
+     {
+         static const char * tkf_env = getenv("GGML_OPENCL_TOPK_FAST");
+         static const bool   tkf_on  = tkf_env == nullptr || atoi(tkf_env) != 0;
+@@ -61847,8 +61857,16 @@ static void ggml_cl_top_k(ggml_backend_t backend, const ggml_tensor * src0, cons
+             kernel = backend_ctx->kernel_top_k_f32_v2;
+             tk_v2  = true;
+         }
++        // GGML_OPENCL_TOPK_SLM=1 (xe-gap round 5, lane A; _CHECK=1 runs both): v2 with the row's keys in local memory
++        static const bool slm_on = ggml_cl_r5a_on("GGML_OPENCL_TOPK_SLM"), slm_chk = ggml_cl_r5a_chk("GGML_OPENCL_TOPK_SLM");
++        if ((slm_chk ? backend_ctx->r5a_force : slm_on) && tk_v2 && ne00 <= 8192 && backend_ctx->kernel_top_k_f32_v3 != nullptr &&
++            backend_ctx->get_kernel_workgroup_size(backend_ctx->kernel_top_k_f32_v3) >= (size_t) nth) {
++            kernel = backend_ctx->kernel_top_k_f32_v3;
++            tk_v3  = true;
++            if (slm_chk) { backend_ctx->r5a_used += "TOPK_SLM "; }
++        }
+         if (tkd_on) {
+-            GGML_LOG_INFO("ggml_opencl: TOP_K path=%s ne00=%d k=%d nth=%d rows=%d\n", tk_v2 ? "v2" : tiled ? "tiled" : "plain",
++            GGML_LOG_INFO("ggml_opencl: TOP_K path=%s ne00=%d k=%d nth=%d rows=%d\n", tk_v3 ? "v3" : tk_v2 ? "v2" : tiled ? "tiled" : "plain",
+                           (int) ne00, k, nth, (int) n_rows);
+         }
+     }
+@@ -61871,7 +61889,7 @@ static void ggml_cl_top_k(ggml_backend_t backend, const ggml_tensor * src0, cons
+     CL_CHECK(clSetKernelArg(kernel,  9, sizeof(cl_ulong), &nb02));
+     CL_CHECK(clSetKernelArg(kernel, 10, sizeof(cl_ulong), &nb03));
+     CL_CHECK(clSetKernelArg(kernel, 11, sizeof(int),      &k));
+-    CL_CHECK(clSetKernelArg(kernel, 12, (tk_v2 ? 4*264 + 2*nth : MAX(259, 2*nth))*sizeof(cl_uint), nullptr));
++    CL_CHECK(clSetKernelArg(kernel, 12, (tk_v3 ? 4*264 + 2*nth + ne00 + 4 : tk_v2 ? 4*264 + 2*nth : MAX(259, 2*nth))*sizeof(cl_uint), nullptr));
+     CL_CHECK(clSetKernelArg(kernel, 13, sizeof(cl_mem),   &candidates));
+     CL_CHECK(clSetKernelArg(kernel, 14, sizeof(int),      &tile_width));
+ 
+diff --git a/ggml/src/ggml-opencl/kernels/top_k.cl b/ggml/src/ggml-opencl/kernels/top_k.cl
+index 4005f5d..c3318e1 100644
+--- a/ggml/src/ggml-opencl/kernels/top_k.cl
++++ b/ggml/src/ggml-opencl/kernels/top_k.cl
+@@ -207,7 +207,9 @@ void top_k_select2(
+         int k,
+         int base,
+         int indexed,
+-        local uint * hist
++        local uint * hist,
++        local uint * lk,
++        const int SLM
+ ) {
+     const int tid = get_local_id(0);
+     const int nth = get_local_size(0);
+@@ -221,6 +223,12 @@ void top_k_select2(
+     for (int i = tid; i < TK2_FINAL; i += nth) {
+         hist[i] = 0;
+     }
++    if (SLM) {
++        // an item's keys once, for its five passes below (an item reads the same elements in each of them)
++        for (int i = 4*tid; i < ne00; i += 4*nth) {
++            vstore4(top_k_keys(src, i, ne00, nb00), 0, lk + i);
++        }
++    }
+     barrier(CLK_LOCAL_MEM_FENCE);
+ 
+     uint prefix = 0;
+@@ -229,7 +237,7 @@ void top_k_select2(
+     local uint * h = hist;
+     for (int shift = 24; shift >= 0; shift -= 8, h += TK2_STRIDE) {
+         for (int i = 4*tid; i < ne00; i += 4*nth) {
+-            const uint4 v = top_k_keys(src, i, ne00, nb00);
++            const uint4 v = SLM ? vload4(0, lk + i) : top_k_keys(src, i, ne00, nb00);
+             const uint keys[4] = {v.s0, v.s1, v.s2, v.s3};
+             #pragma unroll
+             for (int j = 0; j < 4; ++j) {
+@@ -279,7 +287,7 @@ void top_k_select2(
+     uint greater = 0;
+     uint equal = 0;
+     for (int i = 4*tid; i < ne00; i += 4*nth) {
+-        const uint4 v = top_k_keys(src, i, ne00, nb00);
++        const uint4 v = SLM ? vload4(0, lk + i) : top_k_keys(src, i, ne00, nb00);
+         const uint keys[4] = {v.s0, v.s1, v.s2, v.s3};
+         #pragma unroll
+         for (int j = 0; j < 4; ++j) {
+@@ -323,7 +331,7 @@ void top_k_select2(
+     }
+ #endif
+     for (int i = 4*tid; i < ne00; i += 4*nth) {
+-        const uint4 v = top_k_keys(src, i, ne00, nb00);
++        const uint4 v = SLM ? vload4(0, lk + i) : top_k_keys(src, i, ne00, nb00);
+         const uint keys[4] = {v.s0, v.s1, v.s2, v.s3};
+         #pragma unroll
+         for (int j = 0; j < 4; ++j) {
+@@ -368,7 +376,35 @@ kernel void kernel_top_k_f32_v2(
+     } else {
+         dst = (global int *) ((global char *) dst + offsetd) + row*out_width + part*k_max;
+     }
+-    top_k_select2(src, dst, candidates, nb00, n, k, base, 0, hist);
++    top_k_select2(src, dst, candidates, nb00, n, k, base, 0, hist, hist, 0);
++}
++
++// kernel_top_k_f32_v2 with the row read once (GGML_OPENCL_TOPK_SLM, xe-gap round 5): an item keeps the keys of its
++// elements in local memory and takes them from there in the radix passes, the count and the store. Same items on
++// the same elements, so the same threshold and the same picks in the same places.
++// hist: kernel_top_k_f32_v2's (TK2_FINAL + 2 * items), then ne00 + 4 keys. One tile.
++kernel void kernel_top_k_f32_v3(
++        global const char * src,
++        ulong offset0,
++        global int * dst,
++        ulong offsetd,
++        int ne00,
++        int ne01,
++        int ne02,
++        ulong nb00,
++        ulong nb01,
++        ulong nb02,
++        ulong nb03,
++        int k_max,
++        local uint * hist,
++        global uint2 * candidates,
++        int tile_width
++) {
++    const ulong row = get_group_id(1);
++    const int k = min(k_max, ne00);
++    src += offset0 + (row % ne01)*nb01 + (row / ne01 % ne02)*nb02 + (row / ne01 / ne02)*nb03;
++    dst = (global int *) ((global char *) dst + offsetd) + row*k_max;
++    top_k_select2(src, dst, candidates, nb00, ne00, k, 0, 0, hist, hist + TK2_FINAL + 2*get_local_size(0), 1);
+ }
+ 
+ kernel void kernel_top_k_merge_f32(
+-- 
+2.39.5
+

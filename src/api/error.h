@@ -35,6 +35,12 @@ nlohmann::json context_overflow(int prompt_tokens, int n_ctx);
 nlohmann::json context_overflow_truncated(int prompt_tokens, int n_ctx, int reserve,
                                          int blocks_dropped, int still_over);
 
+// An embedding input over the lane (docs/embedding-service.md): the same 400 and
+// the same numbers as context_overflow, but the field at fault is the input and
+// the text says so -- a client that compacted its history as the chat route's
+// message asks would still send this input unchanged.
+nlohmann::json embeddings_over_context(int n_tokens, int n_ctx);
+
 // The Open Responses error envelope (docs/campaigns/feyntalk.md W1): the same
 // {"error": {message, type, param, code}} shape, with the spec's own type
 // spellings (`invalid_request`, `not_found`, `server_error`, ...) instead of the

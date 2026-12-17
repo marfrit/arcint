@@ -1,0 +1,92 @@
+From ad1bc77b84a1edbe0fa041327e239d44627d26e2 Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Mon, 14 Dec 2026 01:13:02 +0100
+Subject: [PATCH 38] opencl: the new flat and rowsplit variants at the sites of the block-read build
+
+The flat and the rowsplit product run on the block-read build of their kernels by default, so the
+variants that compared against the plain kernel took no site there. kernel_mul_mv_q8_0_f32_flat_ga and
+kernel_mul_mv_q8_0_f32_rowsplit_t1 are created from the block-read build as well and stand in for its
+kernels; the 32-lane flat kernel reads by gathers (its two halves walk different rows) and stands in
+for either build.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp | 28 ++++++++++++++++++++++------
+ 1 file changed, 22 insertions(+), 6 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 214ad06..4871a8a 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -2172,6 +2172,8 @@ struct ggml_backend_opencl_context {
+     // GGML_OPENCL_FUSE_SHEXP2=2: the shared expert in two launches on the kernels of today (1: on the r5g kernels)
+     cl_kernel kernel_mul_mv_q8_0_f32_rowsplit_glu_g = nullptr, kernel_mul_mv_q8_0_f32_rowsplit_glu_t1g = nullptr;
+     cl_kernel kernel_mul_mv_q8_0_f32_flat_ga = nullptr;
++    // the same two from the block-read build, for the sites where that build is the kernel of today
++    cl_kernel kernel_mul_mv_q8_0_f32_flat_ga_br = nullptr, kernel_mul_mv_q8_0_f32_rowsplit_t1_br = nullptr;
+     bool shx2_today = false;
+     cl_kernel kernel_mul_mv_q8_0_f32_hcpre_s32 = nullptr;  // the hc up launch likewise (bit 4 of the switch)
+     bool mv_q8_hcpre_s32 = false;
+@@ -6794,6 +6796,13 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                     if (e1 != CL_SUCCESS) backend_ctx->kernel_mul_mv_q8_0_f32_flat_br = nullptr;
+                     if (e2 != CL_SUCCESS) backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_br = nullptr;
+                     if (e3 != CL_SUCCESS) backend_ctx->kernel_mul_mv_q8_0_f32_hcpre_br = nullptr;
++                    {
++                        cl_int e4 = CL_SUCCESS, e5 = CL_SUCCESS;
++                        backend_ctx->kernel_mul_mv_q8_0_f32_flat_ga_br     = clCreateKernel(br_prog, "kernel_mul_mv_q8_0_f32_flat_ga", &e4);
++                        backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_t1_br = clCreateKernel(br_prog, "kernel_mul_mv_q8_0_f32_rowsplit_t1", &e5);
++                        if (e4 != CL_SUCCESS) backend_ctx->kernel_mul_mv_q8_0_f32_flat_ga_br = nullptr;
++                        if (e5 != CL_SUCCESS) backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_t1_br = nullptr;
++                    }
+                     backend_ctx->mv_q8_br = bits;
+                     CL_CHECK(clReleaseProgram(br_prog));
+                     GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT type=q8_0 path=blockread bits=%d built=%d%d%d\n", bits,
+@@ -56425,9 +56434,11 @@ static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * sr
+                         }
+                         // the same launch with the tail a row a lane
+                         const bool t1_rs = !r5g_rs && (backend_ctx->mv_q8_rs_tail & 1) != 0 && !backend_ctx->r5g_q8_today &&
+-                                           kw == backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit;
++                                           (kw == backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit ||
++                                            (kw == backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_br && backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_t1_br != nullptr));
+                         if (t1_rs) {
+-                            kw = backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_t1;
++                            kw = kw == backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit ? backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_t1
++                                                                                     : backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_t1_br;
+                         }
+                         cl_mem bias_b = extrad->data_device; cl_ulong bias_o = offsetd; int bias_h = 0;
+                         if (backend_ctx->mm_bias_on && ne01 == backend_ctx->mm_bias_n) {
+@@ -56835,13 +56846,17 @@ static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * sr
+                    ? backend_ctx->kernel_mul_mv_q8_0_f32_flat_br : backend_ctx->kernel_mul_mv_q8_0_f32_flat;
+             // the shared expert's gate-add as the rows' last statement (FUSE_SHEXP2=2)
+             if (backend_ctx->shx2_stage == 2 && backend_ctx->shx2_today && !backend_ctx->r5g_q8_today &&
+-                kernel == backend_ctx->kernel_mul_mv_q8_0_f32_flat && backend_ctx->kernel_mul_mv_q8_0_f32_flat_ga != nullptr &&
++                ((kernel == backend_ctx->kernel_mul_mv_q8_0_f32_flat && backend_ctx->kernel_mul_mv_q8_0_f32_flat_ga != nullptr) ||
++                 (kernel == backend_ctx->kernel_mul_mv_q8_0_f32_flat_br && backend_ctx->kernel_mul_mv_q8_0_f32_flat_ga_br != nullptr)) &&
+                 backend_ctx->shx2_g != nullptr && backend_ctx->shx2_b != nullptr && backend_ctx->shx2_d != nullptr &&
+                 !backend_ctx->mm_bias_on && ne11 == 1 && ne12 == 1 && ne13 == 1 &&
+                 ggml_nelements(backend_ctx->shx2_d) == ne01 && ggml_nelements(backend_ctx->shx2_b) == ne01) {
+-                kernel = backend_ctx->kernel_mul_mv_q8_0_f32_flat_ga;
++                kernel = kernel == backend_ctx->kernel_mul_mv_q8_0_f32_flat ? backend_ctx->kernel_mul_mv_q8_0_f32_flat_ga
++                                                                            : backend_ctx->kernel_mul_mv_q8_0_f32_flat_ga_br;
+             }
+-            if (backend_ctx->mv_q8_flat_s32 && !backend_ctx->r5g_q8_today && kernel == backend_ctx->kernel_mul_mv_q8_0_f32_flat) {
++            // the 32-lane kernel reads by gathers: it stands in for the block-read build too
++            if (backend_ctx->mv_q8_flat_s32 && !backend_ctx->r5g_q8_today &&
++                (kernel == backend_ctx->kernel_mul_mv_q8_0_f32_flat || kernel == backend_ctx->kernel_mul_mv_q8_0_f32_flat_br)) {
+                 kernel = backend_ctx->kernel_mul_mv_q8_0_f32_flat_s32;
+                 backend_ctx->r5g_sites[3]++;
+                 backend_ctx->r5g_q8_site = 3;
+@@ -56893,7 +56908,8 @@ static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * sr
+             CL_CHECK(clSetKernelArg(kernel, 19, sizeof(int),      &ne1));
+             CL_CHECK(clSetKernelArg(kernel, 20, sizeof(int),      &r2));
+             CL_CHECK(clSetKernelArg(kernel, 21, sizeof(int),      &r3));
+-            if (backend_ctx->kernel_mul_mv_q8_0_f32_flat_ga != nullptr && kernel == backend_ctx->kernel_mul_mv_q8_0_f32_flat_ga) {
++            if ((backend_ctx->kernel_mul_mv_q8_0_f32_flat_ga != nullptr && kernel == backend_ctx->kernel_mul_mv_q8_0_f32_flat_ga) ||
++                (backend_ctx->kernel_mul_mv_q8_0_f32_flat_ga_br != nullptr && kernel == backend_ctx->kernel_mul_mv_q8_0_f32_flat_ga_br)) {
+                 const ggml_tensor * gb = backend_ctx->shx2_b, * gd = backend_ctx->shx2_d;
+                 cl_mem   gbb = ((ggml_tensor_extra_cl *) gb->extra)->data_device;
+                 cl_ulong gbo = (cl_ulong) (((ggml_tensor_extra_cl *) gb->extra)->offset + gb->view_offs);
+-- 
+2.39.5
+

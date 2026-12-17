@@ -1,0 +1,1043 @@
+From 6860999c04f3299d6284387fe407ab68062c1ede Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Thu, 17 Dec 2026 01:43:08 +0100
+Subject: [PATCH 52] opencl: the K-quant f16 column from the swiglu, mul and silu producers
+
+A producer whose output the next node converts with kernel_cvt_f32_f16 now writes that f16 column
+itself: the same round-to-nearest-even as vstore_half4_rte, scale 1.0f, and one flag a row for a
+value above the threshold, so a column that needs a power-of-two scale is redone from the f32 tensor
+by kernel_cvt_f32_f16_fix with the base kernel's own rule. The f32 store stays in place: the other
+arms of the GEMM dispatch read the f32 tensor, so nothing is left only as f16.
+
+GGML_OPENCL_CVT_FUSE=<bits>, default 0: 1 swiglu, 2 mul, 4 silu, each bit its own kill switch.
+GGML_OPENCL_CVT_FUSE_CHECK=1 is the byte gate: a site runs the base producer and the base conversion
+into scratch buffers first and compares the f32 output, the halves, the column scales and the flag
+set against them. GGML_OPENCL_CVT_FUSE_THR lowers the threshold, which flags every column and so
+runs the redo everywhere.
+
+New kernels kernel_swiglu_cvtf, kernel_mul_cvtf and kernel_silu_nc_cvtf beside the base ones; the
+base kernels, the layouts they write and the f32 tensors are unchanged. test-backend-ops gets the
+four site shapes with the gate armed, plus each with every column flagged.
+
+The three producer kernels compute a row index from a byte stride divided by the element size; the
+host type cl_float is not visible in device code, so sizeof(float) stands there.
+
+Co-Authored-By: [$] qwenplan/deepseek-v4.1-flash
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp          | 342 +++++++++++++++++++++++++-
+ ggml/src/ggml-opencl/kernels/glu.cl           |  66 +++++
+ ggml/src/ggml-opencl/kernels/mul.cl           |  85 +++++++
+ ggml/src/ggml-opencl/kernels/mul_mm_kq_f16.cl |  24 ++
+ ggml/src/ggml-opencl/kernels/silu.cl          |  60 +++++
+ tests/test-backend-ops.cpp                    | 186 ++++++++++++++
+ 6 files changed, 750 insertions(+), 13 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 0219277..66e2a86 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -1421,6 +1421,9 @@ struct ggml_backend_opencl_context {
+     uint64_t       graph_gen = 0;
+     cl_kernel kernel_miss_publish = nullptr, kernel_miss_wait = nullptr;   // patch 0056
+     ggml_cl_buffer prealloc_kq_xh;     // f16 activation of the K-quant GEMMs
++    // GGML_OPENCL_CVT_FUSE: a producer (swiglu, mul, silu) writes that f16 column itself, so the GEMM's conversion is
++    // skipped; prealloc_kq_fflag holds one int a (row, flag slot) for the column a flagged row redoes
++    ggml_cl_buffer prealloc_kq_fflag;
+     ggml_cl_buffer prealloc_kq2_xq;    // the int8 2D GEMM's activations [token][K] (kernel_quant_i8)
+     ggml_cl_buffer prealloc_kq2_xd;    // their scales per 256 [K / 256][tokens padded]
+     ggml_cl_buffer prealloc_kq2_xs;    // and integer sums per 32, f16 [token][K / 32]
+@@ -1964,6 +1967,20 @@ struct ggml_backend_opencl_context {
+     // and MUL_MAT_ID; the sub-group size and tiles
+     cl_kernel kernel_kq_cvt_f32_f16 = nullptr;
+     cl_kernel kernel_kq_cvt_f32_f16_p4 = nullptr;    // the 2D GEMMs' activation order
++    cl_kernel kernel_kq_cvt_f32_f16_fix = nullptr;   // GGML_OPENCL_CVT_FUSE: the redo of a column with a value above the threshold
++    // GGML_OPENCL_CVT_FUSE's producers (their own kernels, the base ones stay) and what a producer left for its consumer
++    cl_kernel kernel_swiglu_cvtf = nullptr, kernel_mul_cvtf = nullptr, kernel_silu_cvtf = nullptr;
++    const ggml_cgraph * cvtf_cg = nullptr;   // the graph and the node being run (a producer looks ahead for its consumer)
++    int cvtf_i = -1;
++    bool cvtf_suspend = false;   // the byte gate's reference launch runs through the same producer entry
++    struct {
++        const ggml_tensor * root = nullptr;   // the tensor whose f16 column a producer wrote
++        cl_mem mem = nullptr; cl_ulong off = 0;
++        int n = 0, k = 0, r = 0;              // n_vals, the GEMM's k, and the flag ints a column
++        uint64_t gen = 0;
++        bool valid = false;
++        float thr = 0;
++    } cvtf;
+     cl_kernel kernel_mul_mm_kq2d_q4_K_i8 = nullptr;  // Q4_K on int8 DPAS (GGML_OPENCL_KQ_2D_I8=0: off)
+     cl_kernel kernel_kq_quant_i8 = nullptr;
+     // Intel Xe2: the K-quant GEMM on 2D block loads (mul_mm_kq_2d.cl), Q4_K,
+@@ -4630,6 +4647,8 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+         CL_CHECK((backend_ctx->kernel_swiglu_clamp_f16 = clCreateKernel(backend_ctx->program_glu, "kernel_swiglu_clamp_f16", &err), err));
+         CL_CHECK((backend_ctx->kernel_geglu_erf_f16   = clCreateKernel(backend_ctx->program_glu, "kernel_geglu_erf_f16", &err), err));
+         CL_CHECK((backend_ctx->kernel_geglu_quick_f16 = clCreateKernel(backend_ctx->program_glu, "kernel_geglu_quick_f16", &err), err));
++        backend_ctx->kernel_swiglu_cvtf = clCreateKernel(backend_ctx->program_glu, "kernel_swiglu_cvtf", &err);   // optional (GGML_OPENCL_CVT_FUSE)
++        if (err != CL_SUCCESS) { backend_ctx->kernel_swiglu_cvtf = nullptr; }
+         GGML_LOG_CONT(".");
+     }
+ 
+@@ -6666,6 +6685,8 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                     }
+                     if (pass == 0) {
+                         CL_CHECK((backend_ctx->kernel_kq_cvt_f32_f16 = clCreateKernel(mm_prog, "kernel_cvt_f32_f16", &err), err));
++                        backend_ctx->kernel_kq_cvt_f32_f16_fix = clCreateKernel(mm_prog, "kernel_cvt_f32_f16_fix", &err);   // optional (GGML_OPENCL_CVT_FUSE)
++                        if (err != CL_SUCCESS) { backend_ctx->kernel_kq_cvt_f32_f16_fix = nullptr; }
+                         CL_CHECK((backend_ctx->kernel_moe_route_tiles = clCreateKernel(mm_prog, "kernel_moe_route_tiles", &err), err));
+                         CL_CHECK((backend_ctx->kernel_moe_gather_experts = clCreateKernel(mm_prog, "kernel_moe_gather_experts", &err), err));
+                         CL_CHECK((backend_ctx->kernel_moe_gather_pairs   = clCreateKernel(mm_prog, "kernel_moe_gather_pairs", &err), err));
+@@ -7947,6 +7968,8 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+         CL_CHECK((backend_ctx->kernel_mul_f16     = clCreateKernel(backend_ctx->program_mul, "kernel_mul_f16", &err), err));
+         CL_CHECK((backend_ctx->kernel_mul_row_f16 = clCreateKernel(backend_ctx->program_mul, "kernel_mul_row_f16", &err), err));
+         CL_CHECK((backend_ctx->kernel_mul_mat_scale = clCreateKernel(backend_ctx->program_mul, "kernel_mul_mat_scale", &err), err));
++        backend_ctx->kernel_mul_cvtf = clCreateKernel(backend_ctx->program_mul, "kernel_mul_cvtf", &err);   // optional (GGML_OPENCL_CVT_FUSE)
++        if (err != CL_SUCCESS) { backend_ctx->kernel_mul_cvtf = nullptr; }
+         GGML_LOG_CONT(".");
+     }
+ 
+@@ -8140,6 +8163,8 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+         CL_CHECK((backend_ctx->kernel_silu_f16    = clCreateKernel(backend_ctx->program_silu, "kernel_silu_f16", &err), err));
+         CL_CHECK((backend_ctx->kernel_silu_f16_4  = clCreateKernel(backend_ctx->program_silu, "kernel_silu_f16_4", &err), err));
+         CL_CHECK((backend_ctx->kernel_silu_f16_nc = clCreateKernel(backend_ctx->program_silu, "kernel_silu_f16_nc", &err), err));
++        backend_ctx->kernel_silu_cvtf = clCreateKernel(backend_ctx->program_silu, "kernel_silu_nc_cvtf", &err);   // optional (GGML_OPENCL_CVT_FUSE)
++        if (err != CL_SUCCESS) { backend_ctx->kernel_silu_cvtf = nullptr; }
+         GGML_LOG_CONT(".");
+     }
+ 
+@@ -22034,8 +22059,10 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+     backend_ctx->r5a_list_m = backend_ctx->r5a_list_cur = nullptr;
+     backend_ctx->r5a_list_deferred = false;
+     backend_ctx->mv_col_mirror_of = nullptr;
++    backend_ctx->cvtf.valid = false;   // a producer's f16 column never outlives its graph
+     for (int i = 0; i < cgraph->n_nodes; i++) {
+         ggml_tensor * node = cgraph->nodes[i];
++        backend_ctx->cvtf_cg = cgraph; backend_ctx->cvtf_i = i;   // a producer looks ahead for the GEMM that reads it
+         ggml_cl_ftrace_node(backend_ctx, i);
+         if (!backend_ctx->r5a_pend.empty()) {
+             ggml_cl_r5a_check_flush(backend_ctx, i);
+@@ -31992,6 +32019,10 @@ static void ggml_backend_opencl_reserve_gather(ggml_backend_dev_t dev, size_t q,
+     if (d) ctx->prealloc_kq_stage_d.allocate(ctx->context, d);
+ }
+ 
++// GGML_OPENCL_CVT_FUSE's test hooks (defined with the fusion, ggml_cl_cvtf_mask's block)
++static void ggml_backend_opencl_cvtf_arm(int mask, int check, float thr);
++static void ggml_backend_opencl_cvtf_stats(int64_t * out);
++
+ static void * ggml_backend_opencl_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+     if (strcmp(name, GGML_LOOP_CONTROL_CAPABILITY_PROC) == 0) {
+         // 0221: this backend serves GGML_OP_LOOP_CONTROL; the model emits the op only on a
+@@ -32023,6 +32054,14 @@ static void * ggml_backend_opencl_reg_get_proc_address(ggml_backend_reg_t reg, c
+         static const int declares = 1;
+         return (void *) &declares;
+     }
++    if (strcmp(name, "ggml_backend_opencl_cvtf_arm") == 0) {
++        // GGML_OPENCL_CVT_FUSE's switches at run time, for test-backend-ops' site cases (-1 keeps the environment's value)
++        return (void *) ggml_backend_opencl_cvtf_arm;
++    }
++    if (strcmp(name, "ggml_backend_opencl_cvtf_stats") == 0) {
++        // and what the sites did: the fire lines, the redos, and the byte gate's sites/differences (see the layout above)
++        return (void *) ggml_backend_opencl_cvtf_stats;
++    }
+     if (strcmp(name, "ggml_backend_opencl_topk_moe_sigmoid_fused_count") == 0) {
+         return (void *) ggml_backend_opencl_topk_moe_sigmoid_fused_count;
+     }
+@@ -33630,6 +33669,204 @@ static void ggml_cl_add(ggml_backend_t backend, const ggml_tensor * src0, const
+     }
+ }
+ 
++//------------------------------------------------------------------------------
++// CVT fusion (GGML_OPENCL_CVT_FUSE): a producer writes the f16 column of the K-quant GEMM that reads its output, so that
++// GEMM's kernel_cvt_f32_f16 launch is skipped. The conversion is today's (mul_mm_kq_f16.cl kernel_cvt_f32_f16: the largest
++// magnitude of the column, the power-of-two scale above 16384, half(x * (1 / scale)) to nearest even): an unflagged column
++// is x * 1.0f with the same rte and the same scale = 1.0f, so its halves are the ones the base kernel writes; a column a
++// producer flagged (a value of the column above the threshold) is redone from the f32 tensor by kernel_cvt_f32_f16_fix
++// with the same rule, and the flag set is a conservative superset (any element above the threshold flags its slot). The
++// producers do today's arithmetic, only the f16 store and the flag are added; no f32 store is given up, because a
++// GEMM's other arms (the int8 DPAS tiles, the 2D block GEMMs, the q8_1 matvecs) read the f32 tensor themselves and the
++// producer cannot know which arm the consumer takes.
++// Bits (this tree's own: the 1.9.5 series numbers bit 1 for its rms_norm_mul producer and bit 2 for DSV4_HC_PRE):
++//   1 swiglu (ffn_down_exps / ffn_down_shexp), 2 mul (ssm_out, attn_output), 4 silu (hc_attn_up / hc_ffn_up).
++// Default 0: off, each bit its own switch, until an arms window measures them.
++// GGML_OPENCL_CVT_FUSE_CHECK=1 is the byte gate: a site runs the base producer and the base conversion into scratch
++// buffers first and compares every byte it wrote (CVTFUSE-CHECK ... differ=0+0). GGML_OPENCL_CVT_FUSE_THR lowers the
++// threshold, which flags every column and so runs the redo everywhere (the gate then covers the redo too).
++//------------------------------------------------------------------------------
++static int   g_cvtf_mask = -1;
++static int   g_cvtf_chk  = -1;
++static float g_cvtf_thr  = -1.0f;
++// what the sites did: [0..2] the fire lines of swiglu / mul / silu, [3] the redos of flagged columns, [4] the byte gate's
++// sites, [5] the sites with a difference or a missed flag, [6] the bytes it compared, [7] the bytes that differed
++static int64_t g_cvtf_taken[4] = { 0, 0, 0, 0 };
++static int64_t g_cvtf_gate_sites = 0, g_cvtf_gate_bad = 0, g_cvtf_gate_bytes = 0, g_cvtf_gate_diff = 0;
++
++static int ggml_cl_cvtf_mask() {
++    if (g_cvtf_mask < 0) { const char * e = getenv("GGML_OPENCL_CVT_FUSE"); g_cvtf_mask = e != nullptr ? atoi(e) : 0; }
++    return g_cvtf_mask;
++}
++static bool ggml_cl_cvtf_check() {
++    if (g_cvtf_chk < 0) { const char * e = getenv("GGML_OPENCL_CVT_FUSE_CHECK"); g_cvtf_chk = e != nullptr && atoi(e) != 0; }
++    return g_cvtf_chk != 0;
++}
++static float ggml_cl_cvtf_thr() {
++    if (g_cvtf_thr < 0.0f) { const char * e = getenv("GGML_OPENCL_CVT_FUSE_THR"); g_cvtf_thr = e != nullptr ? (float) atof(e) : 16384.0f; }
++    return g_cvtf_thr;
++}
++// the tests (get_proc_address "ggml_backend_opencl_cvtf_arm"): -1 keeps the environment's value
++static void ggml_backend_opencl_cvtf_arm(int mask, int check, float thr) {
++    if (mask  >= 0) { g_cvtf_mask = mask; }
++    if (check >= 0) { g_cvtf_chk  = check; }
++    if (thr   >= 0.0f) { g_cvtf_thr = thr; }
++}
++// what the sites did, for the tests (get_proc_address "ggml_backend_opencl_cvtf_stats"):
++//   [0..2] fire lines of the swiglu / mul / silu producers, [3] redos of flagged columns,
++//   [4] byte-gate sites, [5] sites with a difference or a missed flag, [6] bytes compared, [7] bytes that differed
++static void ggml_backend_opencl_cvtf_stats(int64_t * out) {
++    for (int i = 0; i < 4; ++i) { out[i] = g_cvtf_taken[i]; }
++    out[4] = g_cvtf_gate_sites;
++    out[5] = g_cvtf_gate_bad;
++    out[6] = g_cvtf_gate_bytes;
++    out[7] = g_cvtf_gate_diff;
++}
++
++// a producer's site: k = the consumer GEMM's ne[0], r = k / the producer's ne[0] (the rows the conversion's column
++// spans), nsub = the flag slots a row gets (the work-groups of the producer that write it)
++struct ggml_cl_cvtf_site {
++    int k = 0, r = 1, nsub = 1;
++    int64_t nrows = 0, ncols = 0;
++};
++
++// the redo of the flagged columns: the same launch the conversion path runs (idempotent, it converts such a column from
++// the f32 tensor again)
++static void ggml_cl_cvtf_fix(ggml_backend_opencl_context * bc, const ggml_tensor * src, int k, int ncols, int rf) {
++    if (bc->kernel_kq_cvt_f32_f16_fix == nullptr) { return; }
++    ggml_tensor_extra_cl * e = (ggml_tensor_extra_cl *) src->extra;
++    const cl_ulong off = e->offset + src->view_offs;
++    cl_kernel kx = bc->kernel_kq_cvt_f32_f16_fix;
++    CL_CHECK(clSetKernelArg(kx, 0, sizeof(cl_mem),   &e->data_device));
++    CL_CHECK(clSetKernelArg(kx, 1, sizeof(cl_ulong), &off));
++    CL_CHECK(clSetKernelArg(kx, 2, sizeof(cl_mem),   &bc->prealloc_kq_xh.buffer));
++    CL_CHECK(clSetKernelArg(kx, 3, sizeof(cl_mem),   &bc->prealloc_kq_xscale.buffer));
++    CL_CHECK(clSetKernelArg(kx, 4, sizeof(cl_mem),   &bc->prealloc_kq_fflag.buffer));
++    CL_CHECK(clSetKernelArg(kx, 5, sizeof(int),      &k));
++    CL_CHECK(clSetKernelArg(kx, 6, sizeof(int),      &ncols));
++    CL_CHECK(clSetKernelArg(kx, 7, sizeof(int),      &rf));
++    size_t local[1] = { 64 }, global[1] = { (size_t) CEIL_DIV((size_t) ncols, 64) * 64 };
++    bc->enqueue_ndrange_kernel(kx, 1, global, local, src);
++    g_cvtf_taken[3]++;
++}
++
++// the decision at a producer: the switch, the kernels, the tensor's layout (contiguous, so a row's linear index is the
++// kernel's own byte offset / 4 / ne0), and the GEMM that reads this tensor as its src1 with nothing but views between
++// it and the producer (the f16 column lives in prealloc_kq_xh until that node converts it)
++static bool ggml_cl_cvtf_site_ok(ggml_backend_opencl_context * bc, int bit, const ggml_tensor * dst, int nsub, ggml_cl_cvtf_site & s) {
++    if (bc->cvtf_suspend || bc->cvtf_cg == nullptr || bc->cvtf_i < 0) { return false; }
++    if ((ggml_cl_cvtf_mask() & bit) == 0 || bc->kernel_kq_cvt_f32_f16_fix == nullptr || bc->kernel_kq_cvt_f32_f16 == nullptr) { return false; }
++    if (bc->kq_mm_sg == 8) { return false; }   // the SG 8 conversion is a different kernel (its vector form)
++    if (dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) || dst->ne[0] <= 0) { return false; }
++    ggml_tensor_extra_cl * ed = (ggml_tensor_extra_cl *) dst->extra;
++    if (ed == nullptr || ((ed->offset + dst->view_offs) & 15) != 0) { return false; }
++    const int ne0 = (int) dst->ne[0];
++    const int64_t nel = ggml_nelements(dst);
++    const ggml_tensor * root = dst->view_src ? dst->view_src : dst;
++    int gi = -1, k = 0;
++    for (int j = bc->cvtf_i + 1; j < bc->cvtf_cg->n_nodes && j <= bc->cvtf_i + 8; ++j) {
++        const ggml_tensor * n = bc->cvtf_cg->nodes[j];
++        if (n->op == GGML_OP_RESHAPE || n->op == GGML_OP_VIEW || n->op == GGML_OP_PERMUTE || n->op == GGML_OP_TRANSPOSE || n->op == GGML_OP_NONE) { continue; }
++        const ggml_tensor * s1 = n->src[1];
++        if ((n->op == GGML_OP_MUL_MAT || n->op == GGML_OP_MUL_MAT_ID) && n->src[0] != nullptr && s1 != nullptr && n->src[0]->type != GGML_TYPE_F32 &&
++            s1->ne[0] == n->src[0]->ne[0] && s1->view_offs == 0 && (s1->view_src ? s1->view_src : s1) == root && ggml_nelements(s1) == nel) {
++            gi = j; k = (int) n->src[0]->ne[0];
++        }
++        break;   // the node after the producer (views aside) must be the GEMM
++    }
++    if (gi < 0 || k <= 0 || k % ne0 != 0 || k % 4 != 0) { return false; }
++    const int r = k / ne0;
++    const int64_t nrows = nel / ne0;
++    if (nrows <= 0 || nrows % r != 0) { return false; }
++    const int64_t ncols = nrows / r;
++    if (ncols < 17 || ncols > 0x3fffffff || (int64_t) k * ncols != nel) { return false; }
++    s.k = k; s.r = r; s.nsub = nsub; s.nrows = nrows; s.ncols = ncols;
++    bc->prealloc_kq_xh.allocate(bc->context, (size_t) nel * sizeof(cl_half));
++    bc->prealloc_kq_xscale.allocate(bc->context, (size_t) ncols * sizeof(float));
++    bc->prealloc_kq_fflag.allocate(bc->context, (size_t) nrows * nsub * sizeof(int));
++    bc->kq_f16 = {};   // the buffer now holds this producer's columns, not a cached tensor's conversion
++    return true;
++}
++
++// the producer's launch is enqueued: hand the column to the consumer's conversion and print the fire line
++static void ggml_cl_cvtf_done(ggml_backend_opencl_context * bc, const char * producer, int id, const ggml_tensor * dst, const ggml_cl_cvtf_site & s) {
++    ggml_tensor_extra_cl * ed = (ggml_tensor_extra_cl *) dst->extra;
++    bc->cvtf = { dst->view_src ? dst->view_src : dst, ed->data_device, ed->offset + dst->view_offs, (int) ggml_nelements(dst),
++                 s.k, s.r * s.nsub, bc->graph_gen, true, ggml_cl_cvtf_thr() };
++    g_cvtf_taken[id]++;
++    GGML_LOG_WARN("CVTFUSE-TAKEN producer=%s node=%d rows=%lld k=%d ncols=%lld r=%d nsub=%d store_elided=0 site=%lld\n",
++                  producer, bc->cvtf_i, (long long) s.nrows, s.k, (long long) s.ncols, s.r, s.nsub, (long long) g_cvtf_taken[id]);
++}
++
++// the byte gate: the base producer (through the same entry, suspended) and the base conversion into scratch buffers, then
++// the redo, then every byte the site wrote compared: the f32 tensor against the base kernel's, the halves and the column
++// scales against the base conversion's, and the flag set against the scales (no column the base would scale unflagged)
++template <typename F>
++static void ggml_cl_cvtf_gate(ggml_backend_opencl_context * bc, const char * producer, ggml_tensor * dst,
++                             const ggml_cl_cvtf_site & s, const F & base_launch) {
++    const size_t nb = ggml_nbytes(dst);
++    const size_t hb = (size_t) ggml_nelements(dst) * sizeof(cl_half);
++    const size_t sb = (size_t) s.ncols * sizeof(float);
++    const size_t fb = (size_t) s.nrows * s.nsub * sizeof(int);
++    cl_int err = CL_SUCCESS;
++    cl_mem md = clCreateBuffer(bc->context, CL_MEM_READ_WRITE, nb, nullptr, &err); CL_CHECK(err);
++    cl_mem sh = clCreateBuffer(bc->context, CL_MEM_READ_WRITE, hb, nullptr, &err); CL_CHECK(err);
++    cl_mem ss = clCreateBuffer(bc->context, CL_MEM_READ_WRITE, sb, nullptr, &err); CL_CHECK(err);
++    ggml_tensor td = *dst;
++    ggml_tensor_extra_cl ed; ed.reset(); ed.data_device = md; ed.actual_size = nb;
++    td.extra = &ed; td.view_offs = 0; td.view_src = nullptr;
++    bc->cvtf_suspend = true;   // the base kernel, into the scratch copy
++    base_launch(&td);
++    bc->cvtf_suspend = false;
++    ggml_tensor_extra_cl * edst = (ggml_tensor_extra_cl *) dst->extra;
++    const cl_ulong od = edst->offset + dst->view_offs;
++    const int k = s.k, ncols = (int) s.ncols;
++    cl_kernel kb = bc->kernel_kq_cvt_f32_f16;
++    CL_CHECK(clSetKernelArg(kb, 0, sizeof(cl_mem),   &edst->data_device));
++    CL_CHECK(clSetKernelArg(kb, 1, sizeof(cl_ulong), &od));
++    CL_CHECK(clSetKernelArg(kb, 2, sizeof(cl_mem),   &sh));
++    CL_CHECK(clSetKernelArg(kb, 3, sizeof(cl_mem),   &ss));
++    CL_CHECK(clSetKernelArg(kb, 4, sizeof(int),      &k));
++    {
++        size_t l[1] = { 256 }, g[1] = { (size_t) ncols * 256 };
++        bc->enqueue_ndrange_kernel(kb, 1, g, l, dst);
++    }
++    ggml_cl_cvtf_fix(bc, dst, s.k, ncols, (int) (s.r * s.nsub));   // what the consumer's conversion would do
++    std::vector<char> a(nb), b(nb), ah(hb), bh(hb), as(sb), bs(sb);
++    std::vector<int>  fl(fb / sizeof(int));
++    CL_CHECK(clEnqueueReadBuffer(bc->queue, edst->data_device, CL_TRUE, od, nb, a.data(), 0, nullptr, nullptr));
++    CL_CHECK(clEnqueueReadBuffer(bc->queue, md, CL_TRUE, 0, nb, b.data(), 0, nullptr, nullptr));
++    CL_CHECK(clEnqueueReadBuffer(bc->queue, bc->prealloc_kq_xh.buffer, CL_TRUE, 0, hb, ah.data(), 0, nullptr, nullptr));
++    CL_CHECK(clEnqueueReadBuffer(bc->queue, sh, CL_TRUE, 0, hb, bh.data(), 0, nullptr, nullptr));
++    CL_CHECK(clEnqueueReadBuffer(bc->queue, bc->prealloc_kq_xscale.buffer, CL_TRUE, 0, sb, as.data(), 0, nullptr, nullptr));
++    CL_CHECK(clEnqueueReadBuffer(bc->queue, ss, CL_TRUE, 0, sb, bs.data(), 0, nullptr, nullptr));
++    CL_CHECK(clEnqueueReadBuffer(bc->queue, bc->prealloc_kq_fflag.buffer, CL_TRUE, 0, fb, fl.data(), 0, nullptr, nullptr));
++    size_t df32 = 0, dh = 0, ds = 0, miss = 0;
++    for (size_t q = 0; q < nb; ++q) { df32 += a[q] != b[q]; }
++    for (size_t q = 0; q < hb; ++q) { dh   += ah[q] != bh[q]; }
++    for (size_t q = 0; q < sb; ++q) { ds   += as[q] != bs[q]; }
++    const int64_t rf = (int64_t) s.r * s.nsub;
++    for (int64_t c = 0; c < s.ncols; ++c) {
++        float sc = 1.0f;
++        memcpy(&sc, bs.data() + (size_t) c * sizeof(float), sizeof(float));
++        if (sc != 1.0f) {
++            int any = 0;
++            for (int64_t q = 0; q < rf; ++q) { any |= fl[(size_t) (c * rf + q)]; }
++            miss += any == 0;
++        }
++    }
++    g_cvtf_gate_sites++;
++    g_cvtf_gate_bytes += (int64_t) (nb + hb + sb);
++    g_cvtf_gate_diff  += (int64_t) (df32 + dh + ds);
++    if (df32 || dh || ds || miss) { g_cvtf_gate_bad++; }
++    GGML_LOG_WARN("CVTFUSE-CHECK producer=%s node=%d k=%d ncols=%d rows=%lld r=%d store_elided=0 bytes=%zu+%zu differ=%zu+%zu f32=%zu flagmiss=%zu sites/bad=%lld/%lld\n",
++                  producer, bc->cvtf_i, k, ncols, (long long) s.nrows, s.r, hb, sb, dh, ds, df32, miss,
++                  (long long) g_cvtf_gate_sites, (long long) g_cvtf_gate_bad);
++    CL_CHECK(clReleaseMemObject(md));
++    CL_CHECK(clReleaseMemObject(sh));
++    CL_CHECK(clReleaseMemObject(ss));
++}
++
+ static void ggml_cl_add_id(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+     GGML_ASSERT(src0);
+     GGML_ASSERT(src0->extra);
+@@ -33753,6 +33990,8 @@ static void ggml_cl_mul(ggml_backend_t backend, const ggml_tensor * src0, const
+ 
+     bool bcast_row = false;
+     cl_kernel kernel;
++    ggml_cl_cvtf_site cs;   // CVT fusion (GGML_OPENCL_CVT_FUSE bit 2): the f16 column of the product that reads this one
++    bool cvtf = false;
+ 
+     if (ggml_nelements(src1) == ne10 && ggml_is_contiguous(src1) && ne00 % 4 == 0 && ne10 % 4 == 0) {
+         GGML_ASSERT(ggml_is_contiguous(src0));
+@@ -33777,7 +34016,11 @@ static void ggml_cl_mul(ggml_backend_t backend, const ggml_tensor * src0, const
+         CL_CHECK(clSetKernelArg(kernel, 5, sizeof(cl_ulong), &offsetd));
+         CL_CHECK(clSetKernelArg(kernel, 6, sizeof(int),      &ne));
+     } else {
+-        if (src0->type == GGML_TYPE_F32) {
++        // one work-group covers a whole row here, so the row is its own flag slot
++        cvtf = src0->type == GGML_TYPE_F32 && backend_ctx->kernel_mul_cvtf != nullptr && ggml_cl_cvtf_site_ok(backend_ctx, 2, dst, 1, cs);
++        if (cvtf) {
++            kernel = backend_ctx->kernel_mul_cvtf;
++        } else if (src0->type == GGML_TYPE_F32) {
+             kernel = backend_ctx->kernel_mul;
+         } else {
+             kernel = backend_ctx->kernel_mul_f16;
+@@ -33813,6 +34056,14 @@ static void ggml_cl_mul(ggml_backend_t backend, const ggml_tensor * src0, const
+         CL_CHECK(clSetKernelArg(kernel, 27, sizeof(cl_ulong), &nb1));
+         CL_CHECK(clSetKernelArg(kernel, 28, sizeof(cl_ulong), &nb2));
+         CL_CHECK(clSetKernelArg(kernel, 29, sizeof(cl_ulong), &nb3));
++        if (cvtf) {
++            const float thr = ggml_cl_cvtf_thr();
++            CL_CHECK(clSetKernelArg(kernel, 30, sizeof(cl_mem), &backend_ctx->prealloc_kq_xh.buffer));
++            CL_CHECK(clSetKernelArg(kernel, 31, sizeof(cl_mem), &backend_ctx->prealloc_kq_xscale.buffer));
++            CL_CHECK(clSetKernelArg(kernel, 32, sizeof(cl_mem), &backend_ctx->prealloc_kq_fflag.buffer));
++            CL_CHECK(clSetKernelArg(kernel, 33, sizeof(int),    &cs.r));
++            CL_CHECK(clSetKernelArg(kernel, 34, sizeof(float),  &thr));
++        }
+     }
+ 
+     if (bcast_row) {
+@@ -33832,6 +34083,12 @@ static void ggml_cl_mul(ggml_backend_t backend, const ggml_tensor * src0, const
+         size_t local_work_size[] = {nth, 1, 1};
+ 
+         backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
++        if (cvtf) {
++            ggml_cl_cvtf_done(backend_ctx, "mul", 1, dst, cs);
++            if (ggml_cl_cvtf_check()) {
++                ggml_cl_cvtf_gate(backend_ctx, "mul", dst, cs, [&](ggml_tensor * t) { ggml_cl_mul(backend, src0, src1, t); });
++            }
++        }
+     }
+ }
+ 
+@@ -34837,7 +35094,12 @@ static void ggml_cl_silu(ggml_backend_t backend, const ggml_tensor * src0, const
+         GGML_TENSOR_LOCALS(cl_ulong, nb0, src0, nb);
+         GGML_TENSOR_LOCALS(cl_ulong, nb,  dst,  nb);
+ 
+-        cl_kernel kernel = src0->type == GGML_TYPE_F32 ? backend_ctx->kernel_silu_nc : backend_ctx->kernel_silu_f16_nc;
++        // CVT fusion (GGML_OPENCL_CVT_FUSE bit 4): one work-group covers a whole row, so the row is its own flag slot
++        ggml_cl_cvtf_site cs;
++        const bool cvtf = src0->type == GGML_TYPE_F32 && backend_ctx->kernel_silu_cvtf != nullptr && ggml_cl_cvtf_site_ok(backend_ctx, 4, dst, 1, cs);
++
++        cl_kernel kernel = cvtf ? backend_ctx->kernel_silu_cvtf
++                          : src0->type == GGML_TYPE_F32 ? backend_ctx->kernel_silu_nc : backend_ctx->kernel_silu_f16_nc;
+ 
+         CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &extra0->data_device));
+         CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_ulong), &offset0));
+@@ -34852,10 +35114,24 @@ static void ggml_cl_silu(ggml_backend_t backend, const ggml_tensor * src0, const
+         CL_CHECK(clSetKernelArg(kernel, 10, sizeof(cl_ulong), &nb1));
+         CL_CHECK(clSetKernelArg(kernel, 11, sizeof(cl_ulong), &nb2));
+         CL_CHECK(clSetKernelArg(kernel, 12, sizeof(cl_ulong), &nb3));
++        if (cvtf) {
++            const float thr = ggml_cl_cvtf_thr();
++            CL_CHECK(clSetKernelArg(kernel, 13, sizeof(cl_mem), &backend_ctx->prealloc_kq_xh.buffer));
++            CL_CHECK(clSetKernelArg(kernel, 14, sizeof(cl_mem), &backend_ctx->prealloc_kq_xscale.buffer));
++            CL_CHECK(clSetKernelArg(kernel, 15, sizeof(cl_mem), &backend_ctx->prealloc_kq_fflag.buffer));
++            CL_CHECK(clSetKernelArg(kernel, 16, sizeof(int),    &cs.r));
++            CL_CHECK(clSetKernelArg(kernel, 17, sizeof(float),  &thr));
++        }
+ 
+         size_t global_work_size[] = {(size_t)ne01 * 64, (size_t)ne02, (size_t)ne03};
+         size_t local_work_size[] = {64, 1, 1};
+         backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
++        if (cvtf) {
++            ggml_cl_cvtf_done(backend_ctx, "silu", 2, dst, cs);
++            if (ggml_cl_cvtf_check()) {
++                ggml_cl_cvtf_gate(backend_ctx, "silu", dst, cs, [&](ggml_tensor * t) { ggml_cl_silu(backend, src0, src1, t); });
++            }
++        }
+         return;
+     }
+ 
+@@ -51852,6 +52128,20 @@ static void ggml_cl_kq_convert_src1_f16(ggml_backend_opencl_context * backend_ct
+         ggml_cl_kq_cached(backend_ctx->kq_f16, backend_ctx, src1, extra1->data_device, offset1, n_vals)) {
+         return;
+     }
++    // CVT fusion (GGML_OPENCL_CVT_FUSE): a producer wrote this tensor's f16 column and its row flags, so only the flagged
++    // columns are redone (the same rule as this kernel's) and the conversion itself is not launched
++    if (backend_ctx->cvtf.valid) {
++        auto & fz = backend_ctx->cvtf;
++        const ggml_tensor * root = src1->view_src ? src1->view_src : src1;
++        if (!lay && fz.root == root && fz.gen == backend_ctx->graph_gen && fz.mem == extra1->data_device && fz.off == offset1 &&
++            fz.n == n_vals && fz.k == k && backend_ctx->kernel_kq_cvt_f32_f16_fix != nullptr) {
++            ggml_cl_cvtf_fix(backend_ctx, src1, k, ncols, fz.r);
++            fz.valid = false;
++            backend_ctx->kq_f16 = { src1, extra1->data_device, offset1, n_vals, backend_ctx->graph_gen, lay };
++            return;
++        }
++    }
++    backend_ctx->cvtf.valid = false;   // the buffer is about to hold another tensor's conversion
+     backend_ctx->prealloc_kq_xh.allocate(backend_ctx->context, (size_t)n_vals * sizeof(cl_half));
+     backend_ctx->prealloc_kq_xscale.allocate(backend_ctx->context, (size_t)ncols * sizeof(float));
+     cl_kernel kc = lay ? backend_ctx->kernel_kq_cvt_f32_f16_p4 : backend_ctx->kernel_kq_cvt_f32_f16;
+@@ -65630,7 +65920,27 @@ static void ggml_cl_glu(ggml_backend_t backend, const ggml_tensor * src0, const
+ 
+     ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
+ 
+-    cl_kernel kernel;
++    const int ne0       = dst->ne[0];
++
++    // Intel: rows along dimension 0, each row's elements split over dimension
++    // 1 (one work-group a row ran a 17,408-wide decode row in 15 us,
++    // measured-here); elsewhere one work-group of up to 512 a row
++    const size_t nrows = ggml_nrows(src0);
++    const bool   split = backend_ctx->gpu_family == INTEL;
++    const size_t nth_max = split ? 256 : 512;
++    size_t nth = backend_ctx->max_workgroup_size < nth_max ? backend_ctx->max_workgroup_size : nth_max;
++    const size_t nchunks = split ? std::min<size_t>(CEIL_DIV((size_t)ne0, nth), 64) : 1;
++
++    // CVT fusion (GGML_OPENCL_CVT_FUSE bit 1): a row's elements are spread over nchunks work-groups, so the f16 column of
++    // the product that reads this one gets a flag slot a (row, chunk)
++    ggml_cl_cvtf_site cs;
++    const bool cvtf = ggml_get_glu_op(dst) == GGML_GLU_OP_SWIGLU && backend_ctx->kernel_swiglu_cvtf != nullptr &&
++                      ggml_cl_cvtf_site_ok(backend_ctx, 1, dst, (int) nchunks, cs);
++
++    cl_kernel kernel = nullptr;
++    if (cvtf) {
++        kernel = backend_ctx->kernel_swiglu_cvtf;
++    } else {
+     switch (ggml_get_glu_op(dst)) {
+         case GGML_GLU_OP_GEGLU:
+             if (dst->type == GGML_TYPE_F32) {
+@@ -65687,6 +65997,7 @@ static void ggml_cl_glu(ggml_backend_t backend, const ggml_tensor * src0, const
+         default:
+             GGML_ABORT("Unsupported glu op");
+     }
++    }
+ 
+     ggml_tensor_extra_cl * extra0 = (ggml_tensor_extra_cl *)src0->extra;
+     ggml_tensor_extra_cl * extrad = (ggml_tensor_extra_cl *)dst->extra;
+@@ -65698,8 +66009,6 @@ static void ggml_cl_glu(ggml_backend_t backend, const ggml_tensor * src0, const
+ 
+     cl_ulong offset1 = extra1 ? extra1->offset + src1->view_offs : offset0;
+ 
+-    const int ne0       = dst->ne[0];
+-
+     const cl_ulong nb01 = src0->nb[1];
+     const cl_ulong nb11 = src1 ? src1->nb[1] : nb01;
+ 
+@@ -65737,19 +66046,26 @@ static void ggml_cl_glu(ggml_backend_t backend, const ggml_tensor * src0, const
+         CL_CHECK(clSetKernelArg(kernel, 12, sizeof(float), &beta));
+         CL_CHECK(clSetKernelArg(kernel, 13, sizeof(float), &linear_beta));
+     }
++    if (cvtf) {
++        const float thr = ggml_cl_cvtf_thr();
++        CL_CHECK(clSetKernelArg(kernel, 12, sizeof(cl_mem), &backend_ctx->prealloc_kq_xh.buffer));
++        CL_CHECK(clSetKernelArg(kernel, 13, sizeof(cl_mem), &backend_ctx->prealloc_kq_xscale.buffer));
++        CL_CHECK(clSetKernelArg(kernel, 14, sizeof(cl_mem), &backend_ctx->prealloc_kq_fflag.buffer));
++        CL_CHECK(clSetKernelArg(kernel, 15, sizeof(int),    &cs.nsub));
++        CL_CHECK(clSetKernelArg(kernel, 16, sizeof(int),    &cs.r));
++        CL_CHECK(clSetKernelArg(kernel, 17, sizeof(float),  &thr));
++    }
+ 
+-    // Intel: rows along dimension 0, each row's elements split over dimension
+-    // 1 (one work-group a row ran a 17,408-wide decode row in 15 us,
+-    // measured-here); elsewhere one work-group of up to 512 a row
+-    const size_t nrows = ggml_nrows(src0);
+-    const bool   split = backend_ctx->gpu_family == INTEL;
+-    const size_t nth_max = split ? 256 : 512;
+-    size_t nth = backend_ctx->max_workgroup_size < nth_max ? backend_ctx->max_workgroup_size : nth_max;
+-    const size_t nchunks = split ? std::min<size_t>(CEIL_DIV((size_t)ne0, nth), 64) : 1;
+     size_t global_work_size[] = {nrows*nth, nchunks, 1};
+     size_t local_work_size[] = {nth, 1, 1};
+ 
+     backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
++    if (cvtf) {
++        ggml_cl_cvtf_done(backend_ctx, "swiglu", 0, dst, cs);
++        if (ggml_cl_cvtf_check()) {
++            ggml_cl_cvtf_gate(backend_ctx, "swiglu", dst, cs, [&](ggml_tensor * t) { ggml_cl_glu(backend, src0, src1, t); });
++        }
++    }
+ }
+ 
+ 
+diff --git a/ggml/src/ggml-opencl/kernels/glu.cl b/ggml/src/ggml-opencl/kernels/glu.cl
+index 7994967..2417993 100644
+--- a/ggml/src/ggml-opencl/kernels/glu.cl
++++ b/ggml/src/ggml-opencl/kernels/glu.cl
+@@ -1,5 +1,10 @@
+ #pragma OPENCL EXTENSION cl_khr_fp16 : enable
+ 
++#ifdef cl_intel_required_subgroup_size
++#pragma OPENCL EXTENSION cl_intel_required_subgroup_size : enable
++#define INTEL_GPU 1
++#endif
++
+ #define GELU_COEF_A     0.044715f
+ #define GELU_QUICK_COEF -1.702f
+ #define SQRT_2_OVER_PI  0.79788456080286535587989211986876f
+@@ -170,6 +175,67 @@ kernel void kernel_swiglu(
+     }
+ }
+ 
++// swiglu with the f16 column of the K-quant GEMM that reads it (GGML_OPENCL_CVT_FUSE bit 1): the same product as
++// kernel_swiglu, also stored as f16 at the same linear index, and a flag per (row, work-group) when a value of the row
++// is above thr. A one work-group a row grid takes the other kernels: here the row's elements are spread over the
++// ch dimension, so the flag slot is (row, ch). dst is contiguous (host condition), so the row's linear index is the
++// group's own dst byte offset / 4 / ne0.
++#ifdef INTEL_GPU
++kernel void kernel_swiglu_cvtf(
++    global char * src0,
++    ulong  offset0,
++    global char * src1,
++    ulong  offset1,
++    global char * dst,
++    ulong  offsetd,
++    ulong nb01,
++    ulong nb11,
++    int ne0,
++    ulong nb1,
++    int ne00_off,
++    int ne10_off,
++    global half * y16,
++    global float * scale,
++    global int * flags,
++    int nsub,
++    int r,
++    float thr
++) {
++    src0 = (global char*)((global char*)src0 + offset0);
++    src1 = (global char*)((global char*)src1 + offset1);
++    dst  = (global char*)((global char*)dst  + offsetd);
++
++    const int i1 = get_group_id(0);
++    const int ch = get_group_id(1);
++    const long row = (long) (((ulong) i1 * nb1) / sizeof(float) / (ulong) ne0);
++
++    global float * src0_row = (global float *) ((global char *) src0 + (ulong) i1*nb01) + ne00_off;
++    global float * src1_row = (global float *) ((global char *) src1 + (ulong) i1*nb11) + ne10_off;
++    global float * dst_row  = (global float *) ((global char *) dst  + (ulong) i1*nb1);
++    global half  * h_row    = y16 + row * ne0;
++
++    float lm = 0.0f;
++    for (int i0 = ch*get_local_size(0) + get_local_id(0); i0 < ne0; i0 += get_local_size(0)*get_num_groups(1)) {
++        const float x0 = src0_row[i0];
++        const float x1 = src1_row[i0];
++
++        const float silu = x0 / (1.0f + exp(-x0));
++        const float v = silu*x1;
++
++        dst_row[i0] = v;
++        vstore_half_rte(v, 0, h_row + i0);   // the base conversion's half(x * isc) with isc = 1
++        lm = fmax(lm, fabs(v));
++    }
++    const int fl = (int) (work_group_reduce_max(lm) > thr);
++    if (get_local_id(0) == 0) {
++        flags[row * nsub + ch] = fl;
++        if (ch == 0 && row % r == 0) {
++            scale[row / r] = 1.0f;
++        }
++    }
++}
++#endif
++
+ kernel void kernel_swiglu_f16(
+     global char * src0,
+     ulong  offset0,
+diff --git a/ggml/src/ggml-opencl/kernels/mul.cl b/ggml/src/ggml-opencl/kernels/mul.cl
+index eacc3ba..b7c33d0 100644
+--- a/ggml/src/ggml-opencl/kernels/mul.cl
++++ b/ggml/src/ggml-opencl/kernels/mul.cl
+@@ -1,5 +1,10 @@
+ #pragma OPENCL EXTENSION cl_khr_fp16 : enable
+ 
++#ifdef cl_intel_required_subgroup_size
++#pragma OPENCL EXTENSION cl_intel_required_subgroup_size : enable
++#define INTEL_GPU 1
++#endif
++
+ //------------------------------------------------------------------------------
+ // mul
+ //------------------------------------------------------------------------------
+@@ -82,6 +87,86 @@ kernel void kernel_mul_row(
+     dst[gid] = src0[gid] * src1[idx1];
+ }
+ 
++// elementwise mul with the f16 column of the K-quant GEMM that reads it (GGML_OPENCL_CVT_FUSE bit 2): the same product
++// as kernel_mul, also stored as f16 at the same linear index, and a work-group flag for the row it holds. One work-group
++// covers a whole row here (its lanes stride ne0), so the flag is the row's. dst is contiguous (host condition): the
++// row's linear index is the group's own dst byte offset / 4 / ne0, and the column of the conversion holds r rows.
++#ifdef INTEL_GPU
++kernel void kernel_mul_cvtf(
++        global char * src0,
++        ulong offset0,
++        global char * src1,
++        ulong offset1,
++        global char * dst,
++        ulong offsetd,
++        int ne00,
++        int ne01,
++        int ne02,
++        int ne03,
++        ulong nb00,
++        ulong nb01,
++        ulong nb02,
++        ulong nb03,
++        int ne10,
++        int ne11,
++        int ne12,
++        int ne13,
++        ulong nb10,
++        ulong nb11,
++        ulong nb12,
++        ulong nb13,
++        int ne0,
++        int ne1,
++        int ne2,
++        int ne3,
++        ulong nb0,
++        ulong nb1,
++        ulong nb2,
++        ulong nb3,
++        global half * y16,
++        global float * scale,
++        global int * flags,
++        int r,
++        float thr
++) {
++    src0 = src0 + offset0;
++    src1 = src1 + offset1;
++    dst  = dst + offsetd;
++
++    int i03 = get_group_id(2);
++    int i02 = get_group_id(1);
++    int i01 = get_group_id(0);
++
++    int i13 = i03 % ne13;
++    int i12 = i02 % ne12;
++    int i11 = i01 % ne11;
++
++    global char * src0_ptr = src0 + i03*nb03 + i02*nb02 + i01*nb01;
++    global char * src1_ptr = src1 + i13*nb13 + i12*nb12 + i11*nb11;
++    global char * dst_ptr  = dst  + i03*nb3  + i02*nb2  + i01*nb1;
++
++    const long row = (long) (((ulong) i03*nb3 + (ulong) i02*nb2 + (ulong) i01*nb1) / sizeof(float) / (ulong) ne0);
++    global half * h_row = y16 + row * ne0;
++
++    float lm = 0.0f;
++    for (int i0 = get_local_id(0); i0 < ne0; i0 += get_local_size(0)) {
++        const int i10 = i0 % ne10;
++        const float v = *((global float *)(src0_ptr + i0*nb00)) * *((global float *)(src1_ptr + i10*nb10));
++
++        *((global float *)(dst_ptr + i0*nb0)) = v;
++        vstore_half_rte(v, 0, h_row + i0);   // the base conversion's half(x * isc) with isc = 1
++        lm = fmax(lm, fabs(v));
++    }
++    const int fl = (int) (work_group_reduce_max(lm) > thr);
++    if (get_local_id(0) == 0) {
++        flags[row] = fl;
++        if (row % r == 0) {
++            scale[row / r] = 1.0f;
++        }
++    }
++}
++#endif
++
+ kernel void kernel_mul_f16(
+         global char * src0,
+         ulong offset0,
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mm_kq_f16.cl b/ggml/src/ggml-opencl/kernels/mul_mm_kq_f16.cl
+index 76cbf58..229bfdf 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mm_kq_f16.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mm_kq_f16.cl
+@@ -164,6 +164,30 @@ kernel void kernel_cvt_f32_f16(global const char * src, ulong offs, global half
+ #endif
+ }
+ 
++// The redo of a column a producer flagged (GGML_OPENCL_CVT_FUSE): a lane a column, only a column with a flagged row does
++// anything. Such a column is converted as kernel_cvt_f32_f16 converts it (the largest magnitude of the column, the
++// power-of-two scale above 16384, half(x * isc) to nearest even, scale[col]), serially in the one lane: the rare case (a
++// value above the threshold), exact, not fast. flags: r ints a column. Host: offs % 4 == 0, k % 4 == 0.
++kernel void kernel_cvt_f32_f16_fix(global const char * src, ulong offs, global half * dst, global float * scale, global const int * flags,
++                                   int k, int ncols, int r) {
++    const int col = get_global_id(0);
++    if (col >= ncols) return;
++    int fl = 0;
++    for (int s = 0; s < r; ++s) fl |= flags[col * r + s];
++    if (!fl) return;
++    global const float * x = (global const float *)(src + offs) + (ulong)col * k;
++    global half * y = dst + (ulong)col * k;
++    float amax = 0.f;
++    for (int i = 0; i < k; i += 4) {
++        const float4 v = vload4(0, x + i);
++        amax = fmax(amax, fmax(fmax(fabs(v.s0), fabs(v.s1)), fmax(fabs(v.s2), fabs(v.s3))));
++    }
++    const float sc = amax > 16384.f ? ldexp(1.f, (int)ceil(log2(amax / 16384.f))) : 1.f;
++    const float isc = 1.f / sc;
++    for (int i = 0; i < k; i += 4) vstore_half4_rte(vload4(0, x + i) * isc, 0, y + i);
++    scale[col] = sc;
++}
++
+ static inline uint kbyte(uint3 w, int k) {
+     const uint v = k < 4 ? w.s0 : (k < 8 ? w.s1 : w.s2);
+     return (v >> (8 * (k & 3))) & 0xFFu;
+diff --git a/ggml/src/ggml-opencl/kernels/silu.cl b/ggml/src/ggml-opencl/kernels/silu.cl
+index 6d17650..51606d8 100644
+--- a/ggml/src/ggml-opencl/kernels/silu.cl
++++ b/ggml/src/ggml-opencl/kernels/silu.cl
+@@ -1,5 +1,10 @@
+ #pragma OPENCL EXTENSION cl_khr_fp16 : enable
+ 
++#ifdef cl_intel_required_subgroup_size
++#pragma OPENCL EXTENSION cl_intel_required_subgroup_size : enable
++#define INTEL_GPU 1
++#endif
++
+ //------------------------------------------------------------------------------
+ // silu
+ //------------------------------------------------------------------------------
+@@ -71,6 +76,61 @@ kernel void kernel_silu_nc(
+     }
+ }
+ 
++// silu over a strided source with the f16 column of the K-quant GEMM that reads it (GGML_OPENCL_CVT_FUSE bit 4): the same
++// value as kernel_silu_nc, also stored as f16 at the same linear index, and a work-group flag for the row it holds (one
++// work-group a row). dst is contiguous (host condition): the row's linear index is its own dst byte offset / 4 / ne00.
++#ifdef INTEL_GPU
++kernel void kernel_silu_nc_cvtf(
++        global const char * src0,
++        ulong               offset0,
++        global       char * dst,
++        ulong               offsetd,
++        int   ne00,
++        ulong nb00,
++        ulong nb01,
++        ulong nb02,
++        ulong nb03,
++        ulong nb0,
++        ulong nb1,
++        ulong nb2,
++        ulong nb3,
++        global half * y16,
++        global float * scale,
++        global int * flags,
++        int r,
++        float thr
++) {
++    src0 = src0 + offset0;
++    dst  = dst + offsetd;
++
++    const int i3 = get_group_id(2);
++    const int i2 = get_group_id(1);
++    const int i1 = get_group_id(0);
++
++    const long row = (long) (((ulong) i3*nb3 + (ulong) i2*nb2 + (ulong) i1*nb1) / sizeof(float) / (ulong) ne00);
++    global half * h_row = y16 + row * ne00;
++
++    float lm = 0.0f;
++    for (int i0 = get_local_id(0); i0 < ne00; i0 += get_local_size(0)) {
++        global const float * x = (global const float *)(src0 + i3*nb03 + i2*nb02 + i1*nb01 + i0*nb00);
++        global       float * y = (global       float *)(dst  + i3*nb3  + i2*nb2  + i1*nb1  + i0*nb0);
++
++        const float v = *x / (1.0f + exp(-*x));
++
++        *y = v;
++        vstore_half_rte(v, 0, h_row + i0);   // the base conversion's half(x * isc) with isc = 1
++        lm = fmax(lm, fabs(v));
++    }
++    const int fl = (int) (work_group_reduce_max(lm) > thr);
++    if (get_local_id(0) == 0) {
++        flags[row] = fl;
++        if (row % r == 0) {
++            scale[row / r] = 1.0f;
++        }
++    }
++}
++#endif
++
+ kernel void kernel_silu_f16(
+         global half * src0,
+         ulong offset0,
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index d7b4588..c5e1033 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -17010,6 +17010,173 @@ static const ggml_type other_types[] = {
+ #endif
+ 
+ // Test cases for evaluation: should try to cover edge cases while using small input sizes to keep the runtime low
++// GGML_OPENCL_CVT_FUSE's site cases: a producer (swiglu, mul, silu) and the K-quant GEMM that converts its output, at the
++// shapes the prompt graph runs them at. The case arms the producer and the byte gate through the backend's own record
++// (get_proc_address "ggml_backend_opencl_cvtf_arm" / "ggml_backend_opencl_cvtf_stats"): with the gate on, the site runs
++// the base producer and the base conversion into scratch buffers and compares every byte it wrote, so a case passes only
++// if nothing differed and no column the base conversion would scale went unflagged. thr < 0 keeps the backend's default
++// threshold (16384); a low thr flags every column and so runs the redo of the flagged columns everywhere.
++// On a backend without the hook the cases are the plain op chains they name (the CPU reference check only).
++struct test_cvtf_site : public test_case {
++    enum kind { SWIGLU, MUL, MUL_ROWS, SILU };
++
++    const kind    k;
++    const int64_t n_embd;   // the row count of the GEMM's output (SWIGLU/MUL/MUL_ROWS/SILU: the GEMM's ne01)
++    const int64_t n_tok;    // tokens
++    const int64_t n_used;   // experts a token routes to (SWIGLU only)
++    const int64_t n_expert; // experts (SWIGLU only)
++    const int64_t n_ff;     // the producer's ne0 and the GEMM's k
++    const double  thr;      // < 0: the backend's default
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        switch (k) {
++            case SWIGLU:    return "CVTFUSE_SWIGLU";
++            case MUL:       return "CVTFUSE_MUL";
++            case MUL_ROWS:  return "CVTFUSE_MUL_ROWS";
++            case SILU:      return "CVTFUSE_SILU";
++        }
++        return "CVTFUSE";
++    }
++
++    std::string vars() override {
++        return VARS_TO_STR6((int) k, n_embd, n_tok, n_used, n_expert, n_ff) + ",thr=" + std::to_string(thr);
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    // the GEMM is Q8_0 (the conversion this fusion elides); the elementwise producer is exact
++    double max_nmse_err() override { return 5e-4; }
++
++    test_cvtf_site(kind k, int64_t n_embd, int64_t n_tok, int64_t n_used = 2, int64_t n_expert = 32, int64_t n_ff = 512, double thr = -1.0)
++        : k(k), n_embd(n_embd), n_tok(n_tok), n_used(n_used), n_expert(n_expert), n_ff(n_ff), thr(thr) {}
++
++    static int64_t id_of(kind k) { return k == SWIGLU ? 0 : k == MUL || k == MUL_ROWS ? 1 : 2; }
++    static int    bit_of(kind k) { return k == SWIGLU ? 1 : k == MUL || k == MUL_ROWS ? 2 : 4; }
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * h = nullptr;
++        ggml_tensor * y = nullptr;
++        if (k == SWIGLU) {
++            ggml_tensor * up   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_ff, n_used, n_tok);
++            ggml_tensor * gate = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_ff, n_used, n_tok);
++            ggml_set_name(up, "up");
++            ggml_set_name(gate, "gate");
++            h = ggml_swiglu_split(ctx, gate, up);
++            ggml_set_name(h, "swiglu");
++            ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tok);
++            ggml_set_name(ids, "ids");
++            ggml_tensor * w = ggml_new_tensor_3d(ctx, GGML_TYPE_Q8_0, n_ff, n_embd, n_expert);
++            ggml_set_name(w, "w_down");
++            y = ggml_mul_mat_id(ctx, w, h, ids);
++            ggml_set_name(y, "down");
++        } else if (k == MUL) {
++            ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_ff, n_tok);
++            ggml_tensor * g = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_ff, n_tok);
++            ggml_set_name(a, "a");
++            ggml_set_name(g, "gate");
++            h = ggml_mul(ctx, a, g);
++            ggml_set_name(h, "attn_gated");
++            ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_ff, n_embd);
++            ggml_set_name(w, "wo");
++            y = ggml_mul_mat(ctx, w, h);
++            ggml_set_name(y, "out_mm");
++        } else if (k == MUL_ROWS) {
++            // the ssm_out shape: the mixer output is [128, 32, tokens] and the product's k spans all 32 rows a column
++            const int64_t n_head = 32, n_v = n_ff / n_head;
++            ggml_tensor * a = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_v, n_head, n_tok);
++            ggml_tensor * g = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_v, n_head, n_tok);
++            ggml_set_name(a, "a");
++            ggml_set_name(g, "gate");
++            h = ggml_mul(ctx, a, g);
++            ggml_set_name(h, "mixer");
++            ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_ff, n_embd);
++            ggml_set_name(w, "ssm_out");
++            y = ggml_mul_mat(ctx, w, ggml_reshape_2d(ctx, h, n_ff, n_tok));
++            ggml_set_name(y, "out_mm");
++        } else {
++            // the hc_dowm -> silu -> hc_up shape: the silu reads a view (kernel_silu_nc)
++            ggml_tensor * store = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2 * n_ff, n_tok);
++            ggml_set_name(store, "lo_store");
++            ggml_tensor * lo = ggml_view_2d(ctx, store, n_ff, n_tok, store->nb[1], 0);
++            h = ggml_silu(ctx, lo);
++            ggml_set_name(h, "lo");
++            ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_ff, n_embd);
++            ggml_set_name(w, "hc_up");
++            y = ggml_mul_mat(ctx, w, h);
++            ggml_set_name(y, "gate");
++        }
++
++        // both the producer's output and the product's take part: the elements are what the fusion writes twice
++        ggml_tensor * out = ggml_concat(ctx,
++                ggml_reshape_1d(ctx, y, ggml_nelements(y)),
++                ggml_reshape_1d(ctx, h, ggml_nelements(h)), 0);
++        ggml_set_name(out, "out");
++        return out;
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        if (k == SWIGLU) {
++            init_mul_mat_id_tensors(ctx, n_expert);
++        } else {
++            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
++                init_tensor_uniform(t);
++            }
++        }
++    }
++
++    // GGML_OPENCL_CVT_FUSE's switches at run time: the case arms its own producer and the byte gate, and asks afterwards
++    // that the site fired and that not one byte differed. -1 keeps the environment's value a knob does not set.
++    void (*cvtf_arm)(int, int, float) = nullptr;
++    void (*cvtf_stats)(int64_t *) = nullptr;
++    int64_t stats_before[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
++
++    void note_before_eval(ggml_backend_t backend) override {
++        cvtf_arm = nullptr;
++        cvtf_stats = nullptr;
++        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
++        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
++        if (reg == nullptr) {
++            return;
++        }
++        cvtf_arm   = (void (*)(int, int, float)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_opencl_cvtf_arm");
++        cvtf_stats = (void (*)(int64_t *))        ggml_backend_reg_get_proc_address(reg, "ggml_backend_opencl_cvtf_stats");
++        if (cvtf_arm == nullptr || cvtf_stats == nullptr) {
++            cvtf_arm = nullptr;
++            cvtf_stats = nullptr;
++            return;
++        }
++        cvtf_stats(stats_before);
++        cvtf_arm(bit_of(k), 1, (float) thr);   // the producer and the gate; thr < 0 keeps the backend's
++    }
++
++    bool check_after_eval(ggml_backend_t backend) override {
++        GGML_UNUSED(backend);
++        if (cvtf_arm == nullptr || cvtf_stats == nullptr) {
++            return true;   // no such backend: the case is the plain chain and its CPU reference check
++        }
++        int64_t now[8];
++        cvtf_stats(now);
++        cvtf_arm(0, 0, -1.0f);   // every later case runs the base path
++        const int64_t taken  = now[id_of(k)] - stats_before[id_of(k)];
++        const int64_t sites  = now[4] - stats_before[4];
++        const int64_t bad    = now[5] - stats_before[5];
++        const int64_t bytes  = now[6] - stats_before[6];
++        const int64_t differ = now[7] - stats_before[7];
++        printf("[CVTFUSE] producer=%d taken=%lld gate_sites=%lld bytes=%lld differ=%lld bad=%lld ",
++               (int) k, (long long) taken, (long long) sites, (long long) bytes, (long long) differ, (long long) bad);
++        if (taken <= 0) {
++            printf("SITE NOT TAKEN ");      // a case the backend accepted and did not fuse is no pass
++            return false;
++        }
++        if (sites < 1 || bad != 0 || differ != 0) {
++            printf("MISMATCH ");
++            return false;
++        }
++        return true;
++    }
++};
++
+ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     std::vector<std::unique_ptr<test_case>> test_cases;
+     // 0187: the (0,1)-swap copies at the card's joined shapes, with partial tiles on both edges
+@@ -18000,6 +18167,25 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 1021, 1, 4096, {1, 1}, {1, 1}));
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 128, 1, 8192, {1, 1}, {1, 1}));
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2048, 1, 4096, {1, 1}, {1, 1}));
++    // GGML_OPENCL_CVT_FUSE's sites at the prompt graph's shapes: the swiglu of the MoE down products (k 512, 4096 tokens,
++    // 512 and 2048 rows an expert), the two MULs that feed ssm_out (k 4096, the rows of a column in one tensor) and
++    // attn_output, and the silu of the hc ups (k 256); plus each with the threshold lowered so every column is flagged
++    // and the redo of the flagged columns runs
++    for (double thr : { -1.0, 1.0 }) {
++        if (thr < 0.0) {
++            test_cases.emplace_back(new test_cvtf_site(test_cvtf_site::SWIGLU,   512, 4096, 2, 32, 512,  thr));
++            test_cases.emplace_back(new test_cvtf_site(test_cvtf_site::SWIGLU,  2048, 4096, 1, 32, 512,  thr));
++            test_cases.emplace_back(new test_cvtf_site(test_cvtf_site::MUL,     512, 4096, 2, 32, 2048, thr));
++            test_cases.emplace_back(new test_cvtf_site(test_cvtf_site::MUL_ROWS, 512, 4096, 2, 32, 4096, thr));
++            test_cases.emplace_back(new test_cvtf_site(test_cvtf_site::SILU,    512, 4096, 2, 32, 256,  thr));
++        } else {
++            // one of each, at the shapes above, with every column flagged: the redo covers the whole column set
++            test_cases.emplace_back(new test_cvtf_site(test_cvtf_site::SWIGLU,   512, 512,  2, 32, 512,  thr));
++            test_cases.emplace_back(new test_cvtf_site(test_cvtf_site::MUL,     512, 512,  2, 32, 2048, thr));
++            test_cases.emplace_back(new test_cvtf_site(test_cvtf_site::MUL_ROWS, 512, 512,  2, 32, 4096, thr));
++            test_cases.emplace_back(new test_cvtf_site(test_cvtf_site::SILU,    512, 512,  2, 32, 256,  thr));
++        }
++    }
+     // p1: the same weights against many columns (the prompt shape): products of few output rows take the
+     // small tile of the XMX GEMM (GGML_OPENCL_KQ_MM_SMALL); a column count that is no multiple of the tile,
+     // a row count that is no multiple of 64, and the row bound (2048 in, 2049 out)
+-- 
+2.39.5
+

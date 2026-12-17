@@ -1,0 +1,74 @@
+From 12548854bc6d772a02ffe2076c310523809aba70 Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Mon, 14 Dec 2026 00:17:25 +0100
+Subject: [PATCH 30] opencl: the block-read q8_0 kernels with one or two rows a thread (GGML_OPENCL_MV_Q8_R5G_NR=1|2)
+
+Eight rows a thread measured slower than four in every kernel of the file, most where a launch has
+few threads (the 260-row product: 33 work-groups in place of 65). The kernels are written a row, so
+one and two rows a thread are two more row lists. The hyper-connection up kernel needs the four
+stream rows of an output in one thread and is not built below four.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp            |  2 +-
+ ggml/src/ggml-opencl/kernels/mul_mv_q8_0_r5g.cl | 10 ++++++++--
+ 2 files changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index f6b74a9..f722e89 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -6783,7 +6783,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+             // round 5 lane G (kernels/mul_mv_q8_0_r5g.cl), built only when asked for
+             int bits = 0, nr = 4, ra = 0;
+             if (const char * e = getenv("GGML_OPENCL_MV_Q8_R5G"))    { bits = atoi(e) & 31; }
+-            if (const char * e = getenv("GGML_OPENCL_MV_Q8_R5G_NR")) { const int v = atoi(e); if (v == 4 || v == 8 || v == 16) nr = v; }
++            if (const char * e = getenv("GGML_OPENCL_MV_Q8_R5G_NR")) { const int v = atoi(e); if (v == 1 || v == 2 || v == 4 || v == 8 || v == 16) nr = v; }
+             if (const char * e = getenv("GGML_OPENCL_MV_Q8_R5G_RA")) { const int v = atoi(e); if (v >= 0 && v <= 2) ra = v; }
+             const bool ds = getenv("GGML_OPENCL_MV_Q8_R5G_DS") != nullptr && atoi(getenv("GGML_OPENCL_MV_Q8_R5G_DS")) != 0;
+             if (nr == 16 && ra == 2) {
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_r5g.cl b/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_r5g.cl
+index 8d71dfa..b0fa679 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_r5g.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_r5g.cl
+@@ -22,14 +22,18 @@
+ #ifndef Q8_NR
+ #define Q8_NR 4
+ #endif
+-#if Q8_NR == 4
++#if Q8_NR == 1
++#define ROWS(M) M(0)
++#elif Q8_NR == 2
++#define ROWS(M) M(0) M(1)
++#elif Q8_NR == 4
+ #define ROWS(M) M(0) M(1) M(2) M(3)
+ #elif Q8_NR == 8
+ #define ROWS(M) M(0) M(1) M(2) M(3) M(4) M(5) M(6) M(7)
+ #elif Q8_NR == 16
+ #define ROWS(M) M(0) M(1) M(2) M(3) M(4) M(5) M(6) M(7) M(8) M(9) M(10) M(11) M(12) M(13) M(14) M(15)
+ #else
+-#error "Q8_NR is 4, 8 or 16"
++#error "Q8_NR is 1, 2, 4, 8 or 16"
+ #endif
+ 
+ #define Q8_RD(ax, i0) intel_sub_group_block_read_ul((const global ulong *)((ax) + (ulong)(i0)*QK))
+@@ -259,6 +263,7 @@ kernel void kernel_mul_mv_q8_0_f32_flat2_r5g(
+         ((global float *) (dst + offsetd))[i] = scale * sum; \
+     } }
+ 
++#if Q8_NR >= 4   // an output needs its four stream rows in one thread
+ REQD16
+ kernel void kernel_mul_mv_q8_0_f32_hcpre_r5g(
+     global const char * src0_q,
+@@ -303,6 +308,7 @@ kernel void kernel_mul_mv_q8_0_f32_hcpre_r5g(
+     HC_OUT(3, 12, 13, 14, 15)
+ #endif
+ }
++#endif
+ 
+ // kernel_mul_mv_q8_0_f32_rowsplit's launch (a wide K and a few hundred rows: hc down): a work-group owns
+ // Q8_NR rows, its sub-groups one K slice of them each; the slice sums meet in local memory and are added
+-- 
+2.39.5
+

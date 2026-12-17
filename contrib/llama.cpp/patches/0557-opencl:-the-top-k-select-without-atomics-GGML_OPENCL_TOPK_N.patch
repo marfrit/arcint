@@ -1,0 +1,263 @@
+From 8e18ba95551e600ea0c90fc84a1a9e2757c28c27 Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Mon, 14 Dec 2026 01:42:43 +0100
+Subject: [PATCH 40] opencl: the top-k select without atomics (GGML_OPENCL_TOPK_NIB, opt-in)
+
+kernel_top_k_f32_v4 takes the place of kernel_top_k_f32_v3. An item keeps its keys in registers and a
+byte of the key is decided in two passes of 16 bins: the item counts its keys into 16 fields, the
+sub-group adds them, and behind one barrier every sub-group adds the rows of all sub-groups, a bin a
+lane, and finds the bin by one scan from the top. The two passes of a byte give the bin, the rank
+inside it and its count of the 256-bin pass, and the end of the loop is tested once a byte, so the
+threshold and the early end are those of today; the count and the stores are the same statements on
+the same items and elements. GGML_OPENCL_TOPK_SLM_CHECK compares the picks with kernel_top_k_f32_v2.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp  |  28 +++++-
+ ggml/src/ggml-opencl/kernels/top_k.cl | 164 ++++++++++++++++++++++++++++++++++
+ 2 files changed, 190 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index bdf78c9..ed93a66 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -1633,6 +1633,7 @@ struct ggml_backend_opencl_context {
+     cl_kernel kernel_top_k_f32, kernel_top_k_merge_f32;
+     cl_kernel kernel_top_k_f32_v2 = nullptr;         // the same picks with fewer barriers (GGML_OPENCL_TOPK_FAST)
+     cl_kernel kernel_top_k_f32_v3 = nullptr;         // v2 with the row's keys in local memory (GGML_OPENCL_TOPK_SLM)
++    cl_kernel kernel_top_k_f32_v4 = nullptr;         // v3's picks without atomics (GGML_OPENCL_TOPK_NIB)
+     cl_kernel kernel_top_k_f32_ordered = nullptr;   // 0241: top_k_ordered.cl, ggml_top_k_ordered
+     bool      kernels_loaded_top_k_ordered = false;
+     cl_kernel kernel_top_k_mask[2], kernel_top_k_mask_fill[2];
+@@ -4584,7 +4585,23 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                 GGML_LOG_WARN("TAKEN src=opencl op=TOP_K path=topk_scan\n");
+             }
+         }
++        // GGML_OPENCL_TOPK_NIB=1 (opt-in): kernel_top_k_f32_v4, the select in passes of 16 bins without atomics (-DTK_NIB)
++        bool tk_nib = false;
++        if (const char * e = getenv("GGML_OPENCL_TOPK_NIB")) {
++            if (atoi(e) != 0 && backend_ctx->gpu_family == INTEL) {
++                tk_opts += " -DTK_NIB=1";
++                tk_nib = true;
++            }
++        }
+         cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), tk_opts);
++        if (tk_nib) {
++            cl_int e4 = CL_SUCCESS;
++            backend_ctx->kernel_top_k_f32_v4 = clCreateKernel(prog, "kernel_top_k_f32_v4", &e4);
++            if (e4 != CL_SUCCESS) {
++                backend_ctx->kernel_top_k_f32_v4 = nullptr;
++            }
++            GGML_LOG_WARN("TAKEN src=opencl op=TOP_K path=topk_nib built=%d\n", backend_ctx->kernel_top_k_f32_v4 != nullptr ? 1 : 0);
++        }
+         CL_CHECK((backend_ctx->kernel_top_k_f32 = clCreateKernel(prog, "kernel_top_k_f32", &err), err));
+         CL_CHECK((backend_ctx->kernel_top_k_merge_f32 = clCreateKernel(prog, "kernel_top_k_merge_f32", &err), err));
+         backend_ctx->kernel_top_k_f32_v2 = clCreateKernel(prog, "kernel_top_k_f32_v2", &err);
+@@ -64772,7 +64789,7 @@ static void ggml_cl_top_k(ggml_backend_t backend, const ggml_tensor * src0, cons
+     // the untiled select with fewer barriers: GGML_OPENCL_TOPK_FAST (default on, 0 = off). Same work-group, same
+     // picks in the same places. GGML_OPENCL_TOPK_DEBUG=1 names the path of a call.
+     // GGML_OPENCL_TOPK_NTH=<n> caps the work-group (a measurement knob: it changes which of equal scores win)
+-    bool tk_v2 = false, tk_v3 = false;
++    bool tk_v2 = false, tk_v3 = false, tk_v4 = false;
+     {
+         static const char * tkf_env = getenv("GGML_OPENCL_TOPK_FAST");
+         static const bool   tkf_on  = tkf_env == nullptr || atoi(tkf_env) != 0;
+@@ -64798,6 +64815,13 @@ static void ggml_cl_top_k(ggml_backend_t backend, const ggml_tensor * src0, cons
+             tk_v3  = true;
+             if (slm_chk) { backend_ctx->r5a_used += "TOPK_SLM "; }
+         }
++        // GGML_OPENCL_TOPK_NIB=1: v3's place by kernel_top_k_f32_v4 (full sub-groups of 32, at most 16 of them, at most
++        // 16 elements an item)
++        if (tk_v3 && backend_ctx->kernel_top_k_f32_v4 != nullptr && nth >= 32 && nth <= 512 && ne00 <= 16*nth &&
++            backend_ctx->get_kernel_workgroup_size(backend_ctx->kernel_top_k_f32_v4) >= (size_t) nth) {
++            kernel = backend_ctx->kernel_top_k_f32_v4;
++            tk_v4  = true;
++        }
+         if (tkd_on) {
+             GGML_LOG_INFO("ggml_opencl: TOP_K path=%s ne00=%d k=%d nth=%d rows=%d\n", tk_v3 ? "v3" : tk_v2 ? "v2" : tiled ? "tiled" : "plain",
+                           (int) ne00, k, nth, (int) n_rows);
+@@ -64822,7 +64846,7 @@ static void ggml_cl_top_k(ggml_backend_t backend, const ggml_tensor * src0, cons
+     CL_CHECK(clSetKernelArg(kernel,  9, sizeof(cl_ulong), &nb02));
+     CL_CHECK(clSetKernelArg(kernel, 10, sizeof(cl_ulong), &nb03));
+     CL_CHECK(clSetKernelArg(kernel, 11, sizeof(int),      &k));
+-    CL_CHECK(clSetKernelArg(kernel, 12, (tk_v3 ? 4*264 + 2*nth + ne00 + 4 : tk_v2 ? 4*264 + 2*nth : MAX(259, 2*nth))*sizeof(cl_uint), nullptr));
++    CL_CHECK(clSetKernelArg(kernel, 12, (tk_v4 ? 2*nth + 8*16*8 : tk_v3 ? 4*264 + 2*nth + ne00 + 4 : tk_v2 ? 4*264 + 2*nth : MAX(259, 2*nth))*sizeof(cl_uint), nullptr));
+     CL_CHECK(clSetKernelArg(kernel, 13, sizeof(cl_mem),   &candidates));
+     CL_CHECK(clSetKernelArg(kernel, 14, sizeof(int),      &tile_width));
+ 
+diff --git a/ggml/src/ggml-opencl/kernels/top_k.cl b/ggml/src/ggml-opencl/kernels/top_k.cl
+index 75a84d3..0a58f10 100644
+--- a/ggml/src/ggml-opencl/kernels/top_k.cl
++++ b/ggml/src/ggml-opencl/kernels/top_k.cl
+@@ -457,3 +457,167 @@ kernel void kernel_top_k_merge_f32(
+     dst = (global int *) ((global char *) dst + offsetd) + row*k;
+     top_k_select((global const char *) candidates, dst, 0, sizeof(uint2), n_candidates, k, 0, 1, hist);
+ }
++
++// kernel_top_k_f32_v3 without atomics and without a serial search (GGML_OPENCL_TOPK_NIB, -DTK_NIB). The radix
++// passes of top_k_select2 count the keys into 256 bins of local memory by atomic increments, a score at a time,
++// and the step grows with the row: about 4 ns a score. Here an item keeps its keys in registers (at most 16)
++// and a byte of the key is decided in two passes of 16 bins: an item counts its keys in registers (16 fields of
++// 8 bits), the sub-group adds them (fields of 16 bits), lane 0 stores the sub-group's 16 sums, and behind one
++// barrier every sub-group adds the rows of all sub-groups (a bin a lane) and finds the bin by one scan from the top. The two
++// passes of a byte pick the bin, the rank behind it and its count exactly as the 256-bin pass does (the bins
++// above a byte's bin are the high halves above its own, then the low halves above it inside), and the end of the
++// loop is tested once a byte, so the threshold and the early end are top_k_select2's. The count and the stores
++// are top_k_select2's statements on the same items and elements: the same picks in the same places.
++// Local memory: 2 * items, then 8 passes of TKN_ROWS rows of 8.
++#if defined(TK_NIB) && defined(cl_intel_required_subgroup_size)
++#pragma OPENCL EXTENSION cl_intel_required_subgroup_size : enable
++#define TKN_ROWS 16
++#define TKN_ADD(key, inside) { \
++        const uint nb_  = ((key) >> sh) & 15u; \
++        const uint one_ = ((inside) && ((key) & msk) == pfx) ? 1u << ((nb_ & 3u) << 3) : 0u; \
++        const uint w_   = nb_ >> 2; \
++        a0 += w_ == 0u ? one_ : 0u; a1 += w_ == 1u ? one_ : 0u; a2 += w_ == 2u ? one_ : 0u; a3 += w_ == 3u ? one_ : 0u; }
++#define TKN_QUAD(kq, c) if ((c) < nq) { \
++        const int i_ = i0 + (c) * step; \
++        TKN_ADD((kq).s0, i_ < ne00) TKN_ADD((kq).s1, i_ + 1 < ne00) TKN_ADD((kq).s2, i_ + 2 < ne00) TKN_ADD((kq).s3, i_ + 3 < ne00) }
++// one pass of 16 bins over the keys that carry pfx under msk: (bin, rank inside the bin, count of the bin, 0)
++uint4 top_k_nib_pass(const uint4 k0, const uint4 k1, const uint4 k2, const uint4 k3, const int i0, const int step,
++                     const int ne00, const int nq, const uint sh, const uint msk, const uint pfx, const uint rank,
++                     local uint * rows) {
++    uint a0 = 0, a1 = 0, a2 = 0, a3 = 0;
++    TKN_QUAD(k0, 0) TKN_QUAD(k1, 1) TKN_QUAD(k2, 2) TKN_QUAD(k3, 3)
++    // a row of 8: word 2w holds the bins 4w (low half) and 4w + 2, word 2w + 1 the bins 4w + 1 and 4w + 3
++    uint8 s;
++    s.s0 = sub_group_reduce_add(a0 & 0x00ff00ffu); s.s1 = sub_group_reduce_add((a0 >> 8) & 0x00ff00ffu);
++    s.s2 = sub_group_reduce_add(a1 & 0x00ff00ffu); s.s3 = sub_group_reduce_add((a1 >> 8) & 0x00ff00ffu);
++    s.s4 = sub_group_reduce_add(a2 & 0x00ff00ffu); s.s5 = sub_group_reduce_add((a2 >> 8) & 0x00ff00ffu);
++    s.s6 = sub_group_reduce_add(a3 & 0x00ff00ffu); s.s7 = sub_group_reduce_add((a3 >> 8) & 0x00ff00ffu);
++    if (get_sub_group_local_id() == 0) {
++        vstore8(s, get_sub_group_id(), rows);
++    }
++    barrier(CLK_LOCAL_MEM_FENCE);
++    // lane l < 16 takes bin 15 - l of every sub-group's row: the bins from the top along the lanes
++    const uint nsg = get_num_sub_groups();
++    const uint l   = get_sub_group_local_id();
++    const uint b   = (15u - l) & 15u;
++    const uint e   = ((b >> 2) << 1) + (b & 1u);
++    uint c = 0;
++#define TKN_ROW(j) if ((j) < nsg) { c += rows[(j) * 8u + e]; }
++    TKN_ROW(0u) TKN_ROW(1u) TKN_ROW(2u)  TKN_ROW(3u)  TKN_ROW(4u)  TKN_ROW(5u)  TKN_ROW(6u)  TKN_ROW(7u)
++    TKN_ROW(8u) TKN_ROW(9u) TKN_ROW(10u) TKN_ROW(11u) TKN_ROW(12u) TKN_ROW(13u) TKN_ROW(14u) TKN_ROW(15u)
++#undef TKN_ROW
++    c = l < 16u ? (c >> ((b & 2u) << 3)) & 0xffffu : 0u;
++    const uint cum   = sub_group_scan_inclusive_add(c);
++    const uint first = sub_group_reduce_min((l < 16u && cum >= rank) ? l : 15u);
++    const uint cnt   = sub_group_broadcast(c, first);
++    const uint above = sub_group_broadcast(cum, first) - cnt;
++    return (uint4) (15u - first, rank - above, cnt, 0u);
++}
++
++#define TKN_CNT(kq, c) if ((c) < nq) { \
++        const int i_ = i0 + (c) * step; \
++        greater += i_     < ne00 && (kq).s0 > prefix; equal += i_     < ne00 && (kq).s0 == prefix; \
++        greater += i_ + 1 < ne00 && (kq).s1 > prefix; equal += i_ + 1 < ne00 && (kq).s1 == prefix; \
++        greater += i_ + 2 < ne00 && (kq).s2 > prefix; equal += i_ + 2 < ne00 && (kq).s2 == prefix; \
++        greater += i_ + 3 < ne00 && (kq).s3 > prefix; equal += i_ + 3 < ne00 && (kq).s3 == prefix; }
++#define TKN_PUT(key, i) if ((i) < ne00) { \
++        if ((key) > prefix) { \
++            top_k_store(dst, candidates, src, nb00, 0, 0, (i), pos_greater++); \
++        } else if ((key) == prefix && pos_equal < k) { \
++            top_k_store(dst, candidates, src, nb00, 0, 0, (i), pos_equal++); \
++        } }
++#define TKN_OUT(kq, c) if ((c) < nq) { \
++        const int i_ = i0 + (c) * step; \
++        TKN_PUT((kq).s0, i_) TKN_PUT((kq).s1, i_ + 1) TKN_PUT((kq).s2, i_ + 2) TKN_PUT((kq).s3, i_ + 3) }
++
++__attribute__((intel_reqd_sub_group_size(32)))
++kernel void kernel_top_k_f32_v4(
++        global const char * src,
++        ulong offset0,
++        global int * dst,
++        ulong offsetd,
++        int ne00,
++        int ne01,
++        int ne02,
++        ulong nb00,
++        ulong nb01,
++        ulong nb02,
++        ulong nb03,
++        int k_max,
++        local uint * hist,
++        global uint2 * candidates,
++        int tile_width
++) {
++    const ulong row = get_group_id(1);
++    const int k = min(k_max, ne00);
++    src += offset0 + (row % ne01)*nb01 + (row / ne01 % ne02)*nb02 + (row / ne01 / ne02)*nb03;
++    dst = (global int *) ((global char *) dst + offsetd) + row*k_max;
++
++    const int tid = get_local_id(0);
++    const int nth = get_local_size(0);
++    if (k == ne00) {
++        for (int i = tid; i < ne00; i += nth) {
++            top_k_store(dst, candidates, src, nb00, 0, 0, i, i);
++        }
++        return;
++    }
++    local uint * fin  = hist;
++    local uint * rows = hist + 2*nth;
++
++    // the item's elements, as top_k_select2 walks them: 4*tid, 4*tid + 4*nth, ...
++    const int step = 4*nth;
++    const int i0   = 4*tid;
++    const int nq   = (ne00 + step - 1) / step;
++    const uint4 z  = (uint4) (0u);
++    const uint4 k0 = top_k_keys(src, i0, ne00, nb00);
++    uint4 k1 = z, k2 = z, k3 = z;
++    if (nq > 1) { k1 = top_k_keys(src, i0 +   step, ne00, nb00); }
++    if (nq > 2) { k2 = top_k_keys(src, i0 + 2*step, ne00, nb00); }
++    if (nq > 3) { k3 = top_k_keys(src, i0 + 3*step, ne00, nb00); }
++
++    uint prefix = 0;
++    uint mask = 0;
++    uint rank = k;
++    for (int shift = 24; shift >= 0; shift -= 8) {
++        const uint4 hi = top_k_nib_pass(k0, k1, k2, k3, i0, step, ne00, nq, (uint) shift + 4u, mask, prefix, rank, rows);
++        rows += TKN_ROWS * 8;
++        const uint mask_h   = mask | (15u << (shift + 4));
++        const uint prefix_h = prefix | (hi.s0 << (shift + 4));
++        const uint4 lo = top_k_nib_pass(k0, k1, k2, k3, i0, step, ne00, nq, (uint) shift, mask_h, prefix_h, hi.s1, rows);
++        rows += TKN_ROWS * 8;
++        prefix = prefix_h | (lo.s0 << shift);
++        rank = lo.s1;
++        if (lo.s2 == rank) {
++            // The whole bucket is selected, so its low bits do not matter.
++            break;
++        }
++        mask |= 255u << shift;
++    }
++
++    uint greater = 0;
++    uint equal = 0;
++    TKN_CNT(k0, 0) TKN_CNT(k1, 1) TKN_CNT(k2, 2) TKN_CNT(k3, 3)
++    const uint sg  = get_sub_group_id();
++    const uint nsg = get_num_sub_groups();
++    const uint sgl = get_sub_group_local_id();
++    const uint total_greater = sub_group_reduce_add(greater);
++    const uint total_equal   = sub_group_reduce_add(equal);
++    uint pos_greater = sub_group_scan_exclusive_add(greater);
++    uint pos_equal   = sub_group_scan_exclusive_add(equal);
++    if (sgl == 0) {
++        fin[sg] = total_greater;
++        fin[nsg + sg] = total_equal;
++    }
++    barrier(CLK_LOCAL_MEM_FENCE);
++    // top_k_select2 adds the sub-groups' sums one load after the other; here lane j brings sub-group j's two
++    uint fg = 0, fe = 0;
++    if (sgl < nsg) {
++        fg = fin[sgl];
++        fe = fin[nsg + sgl];
++    }
++    pos_equal   += sub_group_reduce_add(fg) + sub_group_reduce_add(sgl < sg ? fe : 0u);
++    pos_greater += sub_group_reduce_add(sgl < sg ? fg : 0u);
++
++    TKN_OUT(k0, 0) TKN_OUT(k1, 1) TKN_OUT(k2, 2) TKN_OUT(k3, 3)
++}
++#endif
+-- 
+2.39.5
+

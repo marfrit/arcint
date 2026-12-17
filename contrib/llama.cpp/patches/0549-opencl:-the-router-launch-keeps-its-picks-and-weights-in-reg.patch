@@ -1,0 +1,136 @@
+From d1e684d3eeead7fea15cbf7cc54f561b034667bd Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Mon, 14 Dec 2026 00:29:00 +0100
+Subject: [PATCH 32] opencl: the router launch keeps its picks and weights in registers (GGML_OPENCL_ROUTER_TAIL1, opt-in)
+
+The top-k tail of the fused router launch runs in one thread behind the 256 products, so every
+message it waits for is time of the whole launch. Its rounds tested a 64-bit mask a value, stored an
+id and a weight a round, and at the end loaded the k weights back to divide them by their clamped
+sum. With -DROUTER_TAIL1 and k <= 16 a taken value is set below every candidate, lane j keeps pick j
+and its weight, and the ids and the normalised weights leave in one store each. The statements that
+make the values are the ones of today.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp           |  6 +-
+ ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl | 77 +++++++++++++++++++++++++-
+ 2 files changed, 81 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 2c1d924..89144be 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -5781,7 +5781,11 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                         // GGML_OPENCL_ROUTER_RED1=1 (opt-in): the product's lane sums behind one barrier (the same tree of sums)
+                         const char * rr_env = getenv("GGML_OPENCL_ROUTER_RED1");
+                         const bool rr1 = rr_env != nullptr && atoi(rr_env) != 0;
+-                        cl_program rtprog = build_program_from_source_optional(backend_ctx, iq_src.c_str(), iq_one_col_opts + " -DROUTER_TOPK=1" + (rr1 ? " -DROUTER_RED1=1" : ""));
++                        // GGML_OPENCL_ROUTER_TAIL1=1 (opt-in): the top-k tail with its picks and weights in registers (-DROUTER_TAIL1)
++                        const char * rtl_env = getenv("GGML_OPENCL_ROUTER_TAIL1");
++                        const bool rtl1 = rtl_env != nullptr && atoi(rtl_env) != 0;
++                        cl_program rtprog = build_program_from_source_optional(backend_ctx, iq_src.c_str(), iq_one_col_opts + " -DROUTER_TOPK=1" + (rr1 ? " -DROUTER_RED1=1" : "") +
++                                                                               (rtl1 ? " -DROUTER_TAIL1=1" : ""));
+                         if (rtprog != nullptr) {
+                             const char * rt_n[3] = { "kernel_router_topk_n4", "kernel_router_topk_n8", "kernel_router_topk_n16" };
+                             int rt_built = 0;
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl b/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
+index d003be8..1c82065 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
+@@ -2497,6 +2497,76 @@ kernel void kernel_dsv4_hc_post(global const char * x, ulong offx, global const
+         for (int j = 0; j < k; ++j) wo[j] = wo[j] / sum; \
+     }
+ 
++// TOPK_MOE_REST for the router launch (ROUTER_TAIL1, GGML_OPENCL_ROUTER_TAIL1=1), k <= 16. The tail runs in one
++// thread, so every message it waits for counts. Today's rounds test a 64-bit mask a value, store an id and a
++// weight a round and at the end load the k weights back to divide them. Here a taken value is set below every
++// candidate (the same exclusion), lane j keeps pick j and its weight, and the ids and the normalised weights
++// leave in one store each. The same statements make the values: gv / s, the sum of them in pick order, the
++// division by the clamped sum.
++#define TOPK_MOE_REST_R(NPER) \
++    global const float * x = (global const float *)(lg + offl + (ulong)t * nbl1); \
++    global int * io = (global int *)(ids + offi + (ulong)t * nbi1); \
++    global float * wo = (global float *)(w + offw + (ulong)t * nbw1); \
++    float p[NPER]; \
++    float m = -INFINITY; \
++    _Pragma("unroll") \
++    for (int j = 0; j < NPER; ++j) { \
++        const int i = ln + TOPK_MOE_SG_SIZE * j; \
++        p[j] = i < n_expert ? x[i] : -INFINITY; \
++        m = fmax(m, p[j]); \
++    } \
++    m = sub_group_reduce_max(m); \
++    float s = 0.0f; \
++    _Pragma("unroll") \
++    for (int j = 0; j < NPER; ++j) { \
++        const int i = ln + TOPK_MOE_SG_SIZE * j; \
++        if (i < n_expert) { p[j] = exp(p[j] - m); s += p[j]; } \
++    } \
++    s = sub_group_reduce_add(s); \
++    \
++    float wsum = 0.0f; \
++    if (k <= TOPK_MOE_SG_SIZE) { \
++        float wl = 0.0f; \
++        int   il = 0; \
++        for (int j = 0; j < k; ++j) { \
++            float bv = -1.0f; \
++            int   bi = INT_MAX; \
++            _Pragma("unroll") \
++            for (int q = 0; q < NPER; ++q) { \
++                if (p[q] > bv) { bv = p[q]; bi = ln + TOPK_MOE_SG_SIZE * q; } \
++            } \
++            const float gv = sub_group_reduce_max(bv); \
++            const int   gi = sub_group_reduce_min(bv == gv ? bi : INT_MAX); \
++            const float wj = gv / s; \
++            if (ln == j) { il = gi; wl = wj; } \
++            wsum += wj; \
++            _Pragma("unroll") \
++            for (int q = 0; q < NPER; ++q) { \
++                if (gi == ln + TOPK_MOE_SG_SIZE * q) p[q] = -2.0f; \
++            } \
++        } \
++        const float sum = clamp(wsum, cmin, cmax); \
++        if (ln < k) { io[ln] = il; wo[ln] = wl / sum; } \
++    } else { \
++        ulong sel = 0; \
++        for (int j = 0; j < k; ++j) { \
++            float bv = -1.0f; \
++            int   bi = INT_MAX; \
++            _Pragma("unroll") \
++            for (int q = 0; q < NPER; ++q) { \
++                if ((sel & (1UL << q)) == 0 && p[q] > bv) { bv = p[q]; bi = ln + TOPK_MOE_SG_SIZE * q; } \
++            } \
++            const float gv = sub_group_reduce_max(bv); \
++            const int   gi = sub_group_reduce_min(bv == gv ? bi : INT_MAX); \
++            if (ln == 0) { io[j] = gi; wo[j] = gv / s; wsum += gv / s; } \
++            if (gi < n_expert && (gi & (TOPK_MOE_SG_SIZE - 1)) == ln) sel |= 1UL << (gi / TOPK_MOE_SG_SIZE); \
++        } \
++        if (ln == 0) { \
++            const float sum = clamp(wsum, cmin, cmax); \
++            for (int j = 0; j < k; ++j) wo[j] = wo[j] / sum; \
++        } \
++    }
++
+ #define TOPK_MOE_KERNEL(N) \
+ __attribute__((intel_reqd_sub_group_size(TOPK_MOE_SG_SIZE))) \
+ kernel void kernel_topk_moe_softmax_norm_n##N(global const char * lg, ulong offl, ulong nbl1, \
+@@ -2683,9 +2753,14 @@ kernel void kernel_router_topk_n##N(global char * lg, ulong offl, ulong nbl1, \
+     } \
+     const int ln = get_sub_group_local_id(); \
+     const int t = 0; \
+-    TOPK_MOE_REST(N) \
++    ROUTER_TAIL(N) \
+ }
+ 
++#ifdef ROUTER_TAIL1
++#define ROUTER_TAIL(N) TOPK_MOE_REST_R(N)
++#else
++#define ROUTER_TAIL(N) TOPK_MOE_REST(N)
++#endif
+ ROUTER_TOPK_KERNEL(4)
+ ROUTER_TOPK_KERNEL(8)
+ ROUTER_TOPK_KERNEL(16)
+-- 
+2.39.5
+

@@ -1,0 +1,136 @@
+From 88fc5e35ddc1eefaedbbb7baf84e89f8fbf7c314 Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sun, 13 Dec 2026 18:31:26 +0100
+Subject: [PATCH 7] opencl: check modes for moe_down_red and topk_moe_quant (GGML_OPENCL_FUSE_MOE_DOWN_RED_CHECK, GGML_OPENCL_FUSE_TOPK_QUANT_CHECK)
+
+A check mode runs today's launches on the same inputs behind the fused one
+and compares the bits: one R5M-CHECK line a site, RED on a difference.
+Off unless asked for.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EWpfhDgYNA21tETDP9ueBE
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp | 78 ++++++++++++++++++++++++++++++++++++
+ 1 file changed, 78 insertions(+)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index fcf3883..865ae16 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -2101,6 +2101,13 @@ struct ggml_backend_opencl_context {
+     const ggml_tensor * moe_red_w   = nullptr;
+     const ggml_tensor * moe_red_out = nullptr;
+     cl_kernel kernel_topk_moe_q[5] = {};
++    // lane M check modes (GGML_OPENCL_..._CHECK=1): a fused site's result is read back, today's launches run on the
++    // same inputs into the same tensors, and the bits are compared when the node loop has passed the site's last node
++    const ggml_tensor * r5m_chk_t = nullptr;
++    int                 r5m_chk_after = -1;
++    const char *        r5m_chk_name = "";
++    std::vector<float>  r5m_chk_ref;
++    long                r5m_chk_n = 0, r5m_chk_bad = 0;
+     int kq_id_alt_nsg = 4;
+     int kq_id_alt_br = 0;
+     // the request of the node loop to the flat q8_0 arm: the DSV4_HC_PRE node the product feeds
+@@ -16875,6 +16882,40 @@ static bool ggml_opencl_can_fuse_topk_moe(const ggml_backend_opencl_context * ba
+ static bool ggml_cl_fuse_debug();
+ static bool ggml_cl_kq_cached(const ggml_cl_kq_act & c, const ggml_backend_opencl_context * backend_ctx,
+                               const ggml_tensor * src1, cl_mem mem, cl_ulong off, int n_vals);
++static void ggml_cl_kq_quantize_src1(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * src1,
++                                     int n_vals, const ggml_tensor * dst);
++static bool ggml_cl_r5m_env(const char * name) {
++    const char * e = getenv(name);
++    return e != nullptr && atoi(e) != 0;
++}
++// a contiguous f32 tensor read back (check modes only: a blocking read)
++static void ggml_cl_r5m_read(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * t, std::vector<float> & v) {
++    ggml_tensor_extra_cl * e = (ggml_tensor_extra_cl *) t->extra;
++    v.resize((size_t) ggml_nelements(t));
++    CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, e->data_device, CL_TRUE, e->offset + t->view_offs, v.size() * sizeof(float), v.data(), 0, NULL, NULL));
++}
++static void ggml_cl_r5m_check_arm(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * t, int after, const char * name) {
++    ggml_cl_r5m_read(backend_ctx, t, backend_ctx->r5m_chk_ref);
++    backend_ctx->r5m_chk_t = t; backend_ctx->r5m_chk_after = after; backend_ctx->r5m_chk_name = name;
++}
++static void ggml_cl_r5m_check_done(ggml_backend_opencl_context * backend_ctx) {
++    std::vector<float> now;
++    ggml_cl_r5m_read(backend_ctx, backend_ctx->r5m_chk_t, now);
++    const std::vector<float> & ref = backend_ctx->r5m_chk_ref;
++    size_t bad = 0, first = 0;
++    for (size_t j = 0; j < now.size() && j < ref.size(); ++j) {
++        if (memcmp(&now[j], &ref[j], sizeof(float)) != 0) { if (bad == 0) first = j; bad++; }
++    }
++    backend_ctx->r5m_chk_n++;
++    if (bad != 0) backend_ctx->r5m_chk_bad++;
++    if (backend_ctx->r5m_chk_n <= 400 || bad != 0 || backend_ctx->r5m_chk_n % 1000 == 0) {
++        GGML_LOG_WARN("R5M-CHECK lever=%s last-node=%d: %zu of %zu elements differ%s (first %zu: fused %.9g today %.9g); sites checked %ld, with a difference %ld\n",
++                      backend_ctx->r5m_chk_name, backend_ctx->r5m_chk_after, bad, now.size(), bad != 0 ? " RED" : "", first,
++                      ref.empty() ? 0.0 : (double) ref[first], now.empty() ? 0.0 : (double) now[first], backend_ctx->r5m_chk_n, backend_ctx->r5m_chk_bad);
++    }
++    backend_ctx->r5m_chk_t = nullptr; backend_ctx->r5m_chk_after = -1;
++}
++
+ static void ggml_cl_topk_moe_fused(ggml_backend_t backend, ggml_cgraph * cgraph, int i) {
+     ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *) backend->context;
+     ggml_tensor ** n = cgraph->nodes + i;
+@@ -17020,6 +17061,31 @@ static void ggml_cl_topk_moe_fused(ggml_backend_t backend, ggml_cgraph * cgraph,
+         static std::once_flag tq_taken;
+         std::call_once(tq_taken, [&] { GGML_LOG_WARN("TAKEN src=opencl op=SOFT_MAX path=topk_moe_quant n=%d\n", qn); });
+         if (ggml_cl_fuse_debug()) { GGML_LOG_INFO("ggml_opencl: fuse=topk_moe_quant node=%d n=%d\n", i, qn); }
++        // GGML_OPENCL_FUSE_TOPK_QUANT_CHECK=1: the three q8_1 buffers read back, today's quantize launch on the same
++        // column into the same buffers, read again, the bytes compared
++        static const bool tq_chk = ggml_cl_r5m_env("GGML_OPENCL_FUSE_TOPK_QUANT_CHECK");
++        if (tq_chk) {
++            const size_t nq = (size_t) qn * 2, nd = (size_t) (qn / 32) * 2 * sizeof(float), ns = (size_t) (qn / 32) * sizeof(float);
++            std::vector<unsigned char> a(nq + nd + ns), b(nq + nd + ns);
++            for (int pass = 0; pass < 2; ++pass) {
++                unsigned char * o = pass == 0 ? a.data() : b.data();
++                if (pass == 1) {
++                    backend_ctx->kq_q8 = {};
++                    ggml_cl_kq_quantize_src1(backend_ctx, qx, qn, n[8]);
++                }
++                CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, backend_ctx->prealloc_kq_xq.buffer, CL_TRUE, 0, nq, o, 0, NULL, NULL));
++                CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, backend_ctx->prealloc_kq_xd.buffer, CL_TRUE, 0, nd, o + nq, 0, NULL, NULL));
++                CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, backend_ctx->prealloc_kq_xs.buffer, CL_TRUE, 0, ns, o + nq + nd, 0, NULL, NULL));
++            }
++            size_t bad = 0;
++            for (size_t j = 0; j < a.size(); ++j) bad += a[j] != b[j] ? 1 : 0;
++            backend_ctx->r5m_chk_n++;
++            if (bad != 0) backend_ctx->r5m_chk_bad++;
++            if (backend_ctx->r5m_chk_n <= 400 || bad != 0 || backend_ctx->r5m_chk_n % 1000 == 0) {
++                GGML_LOG_WARN("R5M-CHECK lever=topk_moe_quant node=%d: %zu of %zu bytes of the q8_1 activation differ%s; sites checked %ld, with a difference %ld\n",
++                              i, bad, a.size(), bad != 0 ? " RED" : "", backend_ctx->r5m_chk_n, backend_ctx->r5m_chk_bad);
++            }
++        }
+     }
+ }
+ 
+@@ -20075,6 +20141,9 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+             });
+         }
+ 
++        if (backend_ctx->r5m_chk_t != nullptr && i > backend_ctx->r5m_chk_after) {
++            ggml_cl_r5m_check_done(backend_ctx);
++        }
+         // patch 0114, before the shorter rms_norm patterns its first node also starts
+         if (!backend_ctx->disable_fusion && node->op == GGML_OP_RMS_NORM && ggml_opencl_can_fuse_ngpt(backend_ctx, cgraph, i)) {
+             ggml_cl_ngpt_fused(backend, cgraph->nodes + i);
+@@ -20103,6 +20172,15 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+                 backend_ctx->moe_red_on = false;
+                 if (backend_ctx->moe_red_used) {
+                     const int red_k = (int) node->ne[1];
++                    // GGML_OPENCL_FUSE_MOE_DOWN_RED_CHECK=1: the fused sum is kept, then the product and (below, as
++                    // today) the MUL, the views and the adds run again; compared behind the last add
++                    static const bool red_chk = ggml_cl_r5m_env("GGML_OPENCL_FUSE_MOE_DOWN_RED_CHECK");
++                    if (red_chk) {
++                        ggml_cl_r5m_check_arm(backend_ctx, red_out, i + 2 * red_k, "moe_down_red");
++                        const bool ok_plain = ggml_cl_compute_forward(backend, node);
++                        GGML_ASSERT(ok_plain);
++                        continue;
++                    }
+                     if (ggml_cl_fuse_debug()) { GGML_LOG_INFO("ggml_opencl: fuse=moe_down_red node=%d rows=%d used=%d\n", i, (int) node->ne[0], red_k); }
+                     ggml_cl_ftrace_fused(backend_ctx, i, i + 2 * red_k, "moe_down_red");
+                     i += 2 * red_k;   // the MUL, the k VIEWs and the k-1 ADDs
+-- 
+2.39.5
+

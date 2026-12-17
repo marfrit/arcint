@@ -1,0 +1,65 @@
+From 6f0eea6f6a60c117a4e54e4554879df91af0bb6f Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Mon, 14 Dec 2026 02:27:08 +0100
+Subject: [PATCH 42] opencl: the top-k pass reads the rows of counts a row a lane (GGML_OPENCL_TOPK_NIB=2)
+
+A pass of kernel_top_k_f32_v4 added the rows of all sub-groups in a load a row. With 32 lanes a lane
+takes half a row, the sub-group adds the halves over its lanes and the lane of a bin picks its word
+out of the eight sums: the same counts in fewer loads. Opt-in next to GGML_OPENCL_TOPK_NIB=1.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp  |  2 +-
+ ggml/src/ggml-opencl/kernels/top_k.cl | 18 ++++++++++++++++++
+ 2 files changed, 19 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 8d20360..ed80070 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -4589,7 +4589,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+         bool tk_nib = false;
+         if (const char * e = getenv("GGML_OPENCL_TOPK_NIB")) {
+             if (atoi(e) != 0 && backend_ctx->gpu_family == INTEL) {
+-                tk_opts += " -DTK_NIB=1";
++                tk_opts += atoi(e) == 2 ? " -DTK_NIB=2" : " -DTK_NIB=1";   // =2: a pass reads the rows a row a lane
+                 tk_nib = true;
+             }
+         }
+diff --git a/ggml/src/ggml-opencl/kernels/top_k.cl b/ggml/src/ggml-opencl/kernels/top_k.cl
+index 0a58f10..d297317 100644
+--- a/ggml/src/ggml-opencl/kernels/top_k.cl
++++ b/ggml/src/ggml-opencl/kernels/top_k.cl
+@@ -502,10 +502,28 @@ uint4 top_k_nib_pass(const uint4 k0, const uint4 k1, const uint4 k2, const uint4
+     const uint b   = (15u - l) & 15u;
+     const uint e   = ((b >> 2) << 1) + (b & 1u);
+     uint c = 0;
++#if TK_NIB == 2
++    // TK_NIB=2: lane l reads half l / 16 of row l % 16 (four words), the sub-group adds the rows of a half over its
++    // 16 lanes, and lane l < 16 takes the word of its bin out of the eight sums. The same whole numbers.
++    {
++        const uint j  = l & 15u;
++        const uint hf = l >> 4;
++        uint4 r = (uint4)(0u);
++        if (j < nsg) { r = vload4(0, rows + j * 8u + hf * 4u); }
++        const uint4 rl = hf == 0u ? r : (uint4)(0u);
++        const uint4 rh = hf == 1u ? r : (uint4)(0u);
++        const uint w0 = sub_group_reduce_add(rl.s0), w1 = sub_group_reduce_add(rl.s1);
++        const uint w2 = sub_group_reduce_add(rl.s2), w3 = sub_group_reduce_add(rl.s3);
++        const uint w4 = sub_group_reduce_add(rh.s0), w5 = sub_group_reduce_add(rh.s1);
++        const uint w6 = sub_group_reduce_add(rh.s2), w7 = sub_group_reduce_add(rh.s3);
++        c = e == 0u ? w0 : (e == 1u ? w1 : (e == 2u ? w2 : (e == 3u ? w3 : (e == 4u ? w4 : (e == 5u ? w5 : (e == 6u ? w6 : w7))))));
++    }
++#else
+ #define TKN_ROW(j) if ((j) < nsg) { c += rows[(j) * 8u + e]; }
+     TKN_ROW(0u) TKN_ROW(1u) TKN_ROW(2u)  TKN_ROW(3u)  TKN_ROW(4u)  TKN_ROW(5u)  TKN_ROW(6u)  TKN_ROW(7u)
+     TKN_ROW(8u) TKN_ROW(9u) TKN_ROW(10u) TKN_ROW(11u) TKN_ROW(12u) TKN_ROW(13u) TKN_ROW(14u) TKN_ROW(15u)
+ #undef TKN_ROW
++#endif
+     c = l < 16u ? (c >> ((b & 2u) << 3)) & 0xffffu : 0u;
+     const uint cum   = sub_group_scan_inclusive_add(c);
+     const uint first = sub_group_reduce_min((l < 16u && cum >= rank) ? l : 15u);
+-- 
+2.39.5
+

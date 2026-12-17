@@ -24,6 +24,20 @@
 //   H the cards written/joined in enumeration order instead of the asked
 //     order -> openclcard_ggml_value_is_the_pick_in_asked_order and
 //     openclcard_two_cards_keep_the_asked_order
+//
+// --device CPU (the selection step the llama backend branches on): the CPU
+// path picks no card and consults no enumeration, a word that is not the CPU
+// still goes through the pick, and a card this host does not have still refuses
+// with the pick's own message (never a fallback to the CPU). The default takes
+// two shapes, and both are today's: GPU.0 picked on a host with one GPU, and
+// the word-for-word choice refusal on a host with more than one, which
+// openclcard_default_on_a_two_gpu_host_is_todays_refusal compares as one
+// string. RED against the stub: the case asserted a CPU selection and got the
+// pick's "no OpenCL GPU matches". One-line mutations: device_is_cpu returning
+// false -> the CPU cases fail; select_device enumerating before the CPU check
+// -> the counter case fails; a GPU word taken as the CPU path -> the
+// un-present-GPU case fails; the refusal text reworded -> the whole-message
+// case fails.
 
 #include "exec/opencl_card_select.h"
 #include "harness.h"
@@ -248,4 +262,159 @@ TEST(openclcard_no_refusal_when_a_card_or_the_visibility_was_chosen) {
     CHECK(unselected_multi_gpu_refusal(new_host(), false, true).empty());   // ZE_AFFINITY_MASK set
     // GGML_OPENCL_DEVICES is not a choice this decision reads: the loader
     // always replaces it with its own pick.
+}
+
+// --device CPU: the word names the CPU path, in any case, and nothing else
+TEST(openclcard_cpu_word_is_the_cpu_path) {
+    CHECK(device_is_cpu("CPU"));
+    CHECK(device_is_cpu("cpu"));
+    CHECK(device_is_cpu("Cpu"));
+    // every card word stays a card word: the default among them
+    CHECK(!device_is_cpu("GPU.0"));
+    CHECK(!device_is_cpu("GPU"));
+    CHECK(!device_is_cpu("B70"));
+    // --device none is not a synonym: refused with the word that runs on the CPU
+    const std::string no = device_word_refusal("none");
+    CHECK(!no.empty());
+    CHECK(has(no, "--device none"));
+    CHECK(has(no, "--device CPU"));
+    CHECK(device_word_refusal("GPU.0").empty());
+    CHECK(device_word_refusal("CPU").empty());
+}
+
+// The selection step: a CPU start picks no card and does NOT consult the
+// enumeration (the counter stays 0), and the main refusal for an unchosen card
+// is not taken -- CPU is a choice, and a two-GPU host must start on it.
+TEST(openclcard_cpu_selection_consults_no_enumeration) {
+    int enumerated = 0;
+    const auto count_host = [&] {
+        ++enumerated;
+        return new_host();
+    };
+    const DeviceSelection sel = select_device(words({"CPU"}), count_host, /*device_given=*/true,
+                                              /*ze_affinity_set=*/false);
+    CHECK_EQ(enumerated, 0);
+    CHECK(sel.cpu);
+    CHECK(sel.cards.empty());
+    CHECK_EQ(sel.error, std::string());
+    // the same with no --device bookkeeping at all and a lower-case word: the
+    // word decides, not the flag
+    const DeviceSelection lower = select_device(words({"cpu"}), count_host, false, false);
+    CHECK_EQ(enumerated, 0);
+    CHECK(lower.cpu);
+    CHECK(lower.cards.empty());
+    CHECK_EQ(lower.error, std::string());
+    // a CPU word beside a card is refused: CPU is one path, not a card
+    const DeviceSelection mixed = select_device(words({"CPU", "GPU.0"}), count_host, true, false);
+    CHECK_EQ(enumerated, 0);
+    CHECK(!mixed.cpu);
+    CHECK(mixed.cards.empty());
+    CHECK(has(mixed.error, "--device CPU takes no card"));
+}
+
+// The default is unchanged: a word that is not the CPU goes through the pick,
+// and the enumeration is consulted for it. "The default" is GPU.0 on a host
+// with one GPU; on a host with two, the default without --device is today's
+// choice refusal, which is asserted word for word below. The two shapes are
+// separate cases because they are two different defaults.
+TEST(openclcard_default_word_still_picks_a_card) {
+    int enumerated = 0;
+    const auto one_gpu = [&] {
+        ++enumerated;
+        return std::vector<ClDeviceDesc>{gpu(0, 0, "Intel(R) Arc(TM) Pro B60 Graphics")};
+    };
+    // the default word (GPU.0), with --device given: the card pick
+    const DeviceSelection given = select_device(words({"GPU.0"}), one_gpu, true, false);
+    CHECK_EQ(enumerated, 1);
+    CHECK(!given.cpu);
+    CHECK_EQ(given.error, std::string());
+    if (given.cards.size() != 1) {
+        CHECK_EQ(given.cards.size(), 1u);
+        return;
+    }
+    CHECK_EQ(given.cards[0].platform, 0);
+    CHECK_EQ(given.cards[0].device, 0);
+    // the same word without --device on a one-GPU host: the same pick, the same
+    // decision (the gate on the card path is the multi-GPU choice refusal, not
+    // whether a word was given)
+    const DeviceSelection dflt = select_device(words({"GPU.0"}), one_gpu, false, false);
+    CHECK_EQ(enumerated, 2);
+    CHECK(!dflt.cpu);
+    CHECK_EQ(dflt.error, std::string());
+    CHECK_EQ(dflt.cards.size(), 1u);
+    if (dflt.cards.size() == 1) CHECK_EQ(dflt.cards[0].name, given.cards[0].name);
+}
+
+// The other default, unchanged word for word: on a host with more than one GPU
+// and no --device, the start is refused with exactly the text the card path
+// threw before --device CPU existed (exec/opencl_card_select.cpp,
+// unselected_multi_gpu_refusal: its wording did not change, so this is the
+// whole message and not a substring of it). No card is picked, and the CPU is
+// not offered: the CPU path is asked for.
+TEST(openclcard_default_on_a_two_gpu_host_is_todays_refusal) {
+    const std::string today =
+        "2 GPU devices are visible and no card was chosen; refusing to start. The OpenCL enumeration "
+        "carries no PCI addresses, so each card is named by its platform:device address, name and total "
+        "memory: GPU.0 is 0:0 (Intel(R) Arc(TM) Pro B60 Graphics), 24.0 GiB; GPU.1 is 0:1 (Intel(R) "
+        "Arc(TM) Pro B70 Graphics), 24.0 GiB. GPU.0 is the first of these; without a choice the model "
+        "loads on GPU.0 alone. Choose a card: pass --device GPU.N or a device-name substring that exactly "
+        "one card matches, or set ZE_AFFINITY_MASK to one card.";
+    const auto host = [] { return new_host(); };
+    const DeviceSelection dflt = select_device(words({"GPU.0"}), host, /*device_given=*/false,
+                                               /*ze_affinity_set=*/false);
+    CHECK(!dflt.cpu);
+    CHECK(dflt.cards.empty());
+    CHECK_EQ(dflt.error, today);
+    // the two escapes hold, and both still pick GPU.0
+    const DeviceSelection given = select_device(words({"GPU.0"}), host, true, false);
+    CHECK_EQ(given.error, std::string());
+    CHECK_EQ(given.cards.size(), 1u);
+    const DeviceSelection masked = select_device(words({"GPU.0"}), host, /*device_given=*/false,
+                                                 /*ze_affinity_set=*/true);
+    CHECK_EQ(masked.error, std::string());
+    CHECK_EQ(masked.cards.size(), 1u);
+}
+
+// No silent fallback: a GPU this host does not have refuses with the pick's own
+// message, on a two-GPU host and on a host without any OpenCL device
+TEST(openclcard_absent_gpu_never_falls_back_to_the_cpu) {
+    const auto host = [] { return new_host(); };
+    const DeviceSelection r = select_device(words({"GPU.2"}), host, /*device_given=*/true,
+                                           /*ze_affinity_set=*/false);
+    CHECK(!r.cpu);
+    CHECK(r.cards.empty());
+    // today's message, shape and words unchanged
+    CHECK(has(r.error, "--device GPU.2: no OpenCL GPU matches"));
+    CHECK(has(r.error, "the GPUs are"));
+    CHECK(has(r.error, "0:0"));
+    CHECK(has(r.error, "0:1"));
+    // and it does not offer the CPU: the CPU path is asked for, never chosen
+    CHECK(!has(r.error, "CPU"));
+    // the same on a host whose enumeration is empty (no OpenCL at all)
+    const DeviceSelection none = select_device(words({"GPU.0"}), [] { return std::vector<ClDeviceDesc>{}; },
+                                               /*device_given=*/true, /*ze_affinity_set=*/false);
+    CHECK(!none.cpu);
+    CHECK(none.cards.empty());
+    CHECK(has(none.error, "--device GPU.0: no OpenCL GPU matches"));
+    CHECK(!has(none.error, "CPU"));
+    // and a name that matches no card, unchanged
+    const DeviceSelection by_name = select_device(words({"B80"}), host, true, false);
+    CHECK(!by_name.cpu);
+    CHECK(has(by_name.error, "--device B80: no OpenCL GPU matches"));
+}
+
+// The main refusal for an unchosen card still runs on the card path (it is the
+// selection step's first check now), and a CPU start is the way out of it
+TEST(openclcard_selection_keeps_the_unchosen_card_refusal) {
+    const auto host = [] { return new_host(); };
+    const DeviceSelection r = select_device(words({"GPU.0"}), host, /*device_given=*/false,
+                                           /*ze_affinity_set=*/false);
+    CHECK(!r.cpu);
+    CHECK(r.cards.empty());
+    CHECK(has(r.error, "2 GPU devices are visible"));
+    CHECK(has(r.error, "no card was chosen"));
+    // the CPU start on the same host does not take it
+    const DeviceSelection cpu = select_device(words({"CPU"}), host, false, false);
+    CHECK_EQ(cpu.error, std::string());
+    CHECK(cpu.cpu);
 }

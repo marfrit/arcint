@@ -1,3 +1,15 @@
+arcint (1.9.5-1) trixie; urgency=medium
+
+  * FASTER (OpenCL) Qwen4-35B-A3B decode: laminar step pipeline reduces
+    host gap between launches; the CVT producer epilogue, F32 router GEMM
+    tiling, hc-combine and grouped norm of a prompt batch (0518-0571).
+  * FIX: hc arch's embedding rows are n_embd_out wide, not n_embd; a
+    model with hc > 1 crashed with --embedding --pooling none (0572).
+  * NEW (OpenCL) verify-column Q8_0 flat product, opt-in via
+    GGML_OPENCL_MV_Q8_MC=1 (0574-0577; +56 % decode ms/tok, default-off).
+
+ -- Markus Fritsche <mfritsche@reauktion.de>  Wed, 17 Dec 2026 12:00:00 +0100
+
 arcint (1.9.4-1) trixie; urgency=medium
 
   * FASTER (OpenCL) Qwen4-35B-A3B decode: the logits read is queued

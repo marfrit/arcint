@@ -1,0 +1,581 @@
+From 3d973cecb1e4b1af759e9e7e5d84b777b56eb97c Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sun, 13 Dec 2026 15:12:31 +0100
+Subject: [PATCH 5] opencl: moe_down_red and topk_moe_quant (round 5, lane M), both off unless asked for
+
+GGML_OPENCL_FUSE_MOE_DOWN_RED=1: a decode step's expert down product (one
+token, Q4_K / Q5_K / Q6_K) and the weighted sum over the experts behind it
+(MUL by the router weights, the views, the adds) run as one launch
+(kernel_mul_mv_id_*_q8_1_red, its own build of mul_mv_kq_q8_1.cl with
+-DKQ_RED). A work-group is the n_used slots of the same N_DST rows: each
+sub-group runs the plain kernel's product and stores its rows where the
+plain kernel does; behind a barrier the slot-0 sub-group runs
+kernel_moe_combine_f32's statement on them. Not taken when the weights lie
+on the output, with an expert cache or a bank.
+
+GGML_OPENCL_FUSE_TOPK_QUANT=1: the router's top-k launch also quantizes the
+experts' activation to q8_1 (kernel_topk_moe_softmax_norm_q_n*, its own
+build of mul_mv_iq_q8_1.cl with -DTOPK_Q): the work-groups behind the
+tokens' ones run kernel_quantize_q8_1_sg's statements, and the expert
+product finds its activation in the cache. One token, K-quant or IQ4_XS
+experts on these ids, the activation the router product's own input.
+
+Op case MOE_LAYER: a decode step's MoE layer as llama-graph builds it.
+
+Unset, no path changes: both builds and both arms are behind their env.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EWpfhDgYNA21tETDP9ueBE
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp           | 215 +++++++++++++++++++++++++
+ ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl |  61 +++++++
+ ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl |  87 ++++++++++
+ tests/test-backend-ops.cpp                     |  74 +++++++++
+ 4 files changed, 437 insertions(+)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index ad323d4..596a67e 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -2093,6 +2093,14 @@ struct ggml_backend_opencl_context {
+     cl_kernel kernel_mul_mv_id_gu_kq_q8_1[2] = {};
+     int kq_gu_nsg = 4;
+     int kq_gu_br  = 0;
++    // round 5 (lane M): the expert down product with the weighted sum over the experts in the same launch
++    // (GGML_OPENCL_FUSE_MOE_DOWN_RED=1; the node loop's request and the matvec arm's answer), and the router's
++    // top-k launch that also quantizes the experts' activation (GGML_OPENCL_FUSE_TOPK_QUANT=1)
++    cl_kernel kernel_mul_mv_id_kq_q8_1_red[3] = {};
++    bool moe_red_on = false, moe_red_used = false;
++    const ggml_tensor * moe_red_w   = nullptr;
++    const ggml_tensor * moe_red_out = nullptr;
++    cl_kernel kernel_topk_moe_q[5] = {};
+     int kq_id_alt_nsg = 4;
+     int kq_id_alt_br = 0;
+     // the request of the node loop to the flat q8_0 arm: the DSV4_HC_PRE node the product feeds
+@@ -5458,6 +5466,31 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                     }
+                 }
+             }
++            // round 5 (lane M): the down product + weighted sum launch, its own build of the same source, only
++            // with GGML_OPENCL_FUSE_MOE_DOWN_RED=1. A failed build leaves the two launches.
++            {
++                const char * rd_env = getenv("GGML_OPENCL_FUSE_MOE_DOWN_RED");
++                if (rd_env != nullptr && atoi(rd_env) != 0) {
++                    const std::string opts = compile_opts + " -DN_DST=" + std::to_string(backend_ctx->kq_q8_1_ndst) +
++                        " -DN_SIMDGROUP=4 -DNCOLS=1 -DQSG=" + std::to_string(sg8 ? 8 : 16) + " -DKQ_RED=1";
++                    cl_program rprog = build_program_from_source_optional(backend_ctx, kernel_src.c_str(), opts);
++                    if (rprog != nullptr) {
++                        const char * rd_n[3] = { "kernel_mul_mv_id_q4_K_q8_1_red", "kernel_mul_mv_id_q5_K_q8_1_red", "kernel_mul_mv_id_q6_K_q8_1_red" };
++                        for (int i = 0; i < 3; ++i) {
++                            cl_int er = CL_SUCCESS;
++                            backend_ctx->kernel_mul_mv_id_kq_q8_1_red[i] = clCreateKernel(rprog, rd_n[i], &er);
++                            if (er != CL_SUCCESS) backend_ctx->kernel_mul_mv_id_kq_q8_1_red[i] = nullptr;
++                        }
++                        CL_CHECK(clReleaseProgram(rprog));
++                        GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT_ID path=moe_down_red built=%d%d%d\n",
++                                      backend_ctx->kernel_mul_mv_id_kq_q8_1_red[0] != nullptr ? 1 : 0,
++                                      backend_ctx->kernel_mul_mv_id_kq_q8_1_red[1] != nullptr ? 1 : 0,
++                                      backend_ctx->kernel_mul_mv_id_kq_q8_1_red[2] != nullptr ? 1 : 0);
++                    } else {
++                        GGML_LOG_WARN("ggml_opencl: the down + weighted sum expert kernel is not built; the two launches stay\n");
++                    }
++                }
++            }
+             // the IQ types' matvec, the same builds
+             {
+ #ifdef GGML_OPENCL_EMBED_KERNELS
+@@ -5553,6 +5586,30 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                     GGML_LOG_CONT(".");
+                 }
+ 
++                // round 5 (lane M): the router's top-k kernels that also quantize the experts' activation, their own
++                // build of the one-column source, only with GGML_OPENCL_FUSE_TOPK_QUANT=1. A failed build leaves
++                // the two launches.
++                {
++                    const char * tq_env = getenv("GGML_OPENCL_FUSE_TOPK_QUANT");
++                    if (tq_env != nullptr && atoi(tq_env) != 0 && iq_one_col_built && !sg8) {
++                        cl_program tprog = build_program_from_source_optional(backend_ctx, iq_src.c_str(), iq_one_col_opts + " -DTOPK_Q=1");
++                        if (tprog != nullptr) {
++                            const char * tq_n[5] = { "kernel_topk_moe_softmax_norm_q_n4", "kernel_topk_moe_softmax_norm_q_n8",
++                                                     "kernel_topk_moe_softmax_norm_q_n16", "kernel_topk_moe_softmax_norm_q_n32",
++                                                     "kernel_topk_moe_softmax_norm_q_n64" };
++                            int tq_built = 0;
++                            for (int i = 0; i < 5; ++i) {
++                                cl_int et = CL_SUCCESS;
++                                backend_ctx->kernel_topk_moe_q[i] = clCreateKernel(tprog, tq_n[i], &et);
++                                if (et != CL_SUCCESS) backend_ctx->kernel_topk_moe_q[i] = nullptr; else tq_built++;
++                            }
++                            CL_CHECK(clReleaseProgram(tprog));
++                            GGML_LOG_WARN("TAKEN src=opencl op=SOFT_MAX path=topk_moe_quant built=%d\n", tq_built);
++                        } else {
++                            GGML_LOG_WARN("ggml_opencl: the top-k + activation quantize kernels are not built; the two launches stay\n");
++                        }
++                    }
++                }
+                 // 0254: the grouped expert matvec (GGML_OPENCL_KQ_ID_GROUP=1): its own program after the IQ
+                 // matvec builds, never a change to them -- kq_i8_ops.inc prepended to mul_mv_iq_q8_1.cl, the
+                 // options the one-column build succeeded with (its GGML_OPENCL_IQ_OPTS included) plus
+@@ -16876,6 +16933,49 @@ static void ggml_cl_topk_moe_fused(ggml_backend_t backend, ggml_cgraph * cgraph,
+         if ((4 << b) * 16 >= n_expert) { bucket = b; break; }
+     }
+     cl_kernel kk = backend_ctx->topk_moe_legacy ? backend_ctx->kernel_topk_moe_legacy : backend_ctx->kernel_topk_moe[bucket];
++    // round 5 (lane M, GGML_OPENCL_FUSE_TOPK_QUANT=1): the experts' activation is quantized in this launch. Taken
++    // for one token when the node behind the router's ten is reached by a K-quant / IQ4_XS expert product on
++    // these ids within the next nodes, its activation is a contiguous f32 column that shares its bytes with
++    // the router product's input (so it is computed), and nothing holds its q8_1 form yet.
++    const ggml_tensor * qx = nullptr;
++    cl_ulong qoffs = 0;
++    int      qn    = 0;
++    if (!backend_ctx->topk_moe_legacy && backend_ctx->kernel_topk_moe_q[bucket] != nullptr && n_tok == 1 &&
++        backend_ctx->kq_quantize_sg == 16 && backend_ctx->kernel_kq_quantize_q8_1 != nullptr) {
++        const ggml_tensor * lgn = logits;   // the router product
++        for (int j = i + 10; j < cgraph->n_nodes && j < i + 16 && qx == nullptr; ++j) {
++            const ggml_tensor * c = cgraph->nodes[j];
++            if (c->op != GGML_OP_MUL_MAT_ID) {
++                continue;
++            }
++            const ggml_tensor * cw = c->src[0], * cx = c->src[1];
++            const bool kq_t = cw->type == GGML_TYPE_Q4_K || cw->type == GGML_TYPE_Q5_K || cw->type == GGML_TYPE_Q6_K ||
++                              cw->type == GGML_TYPE_IQ4_XS;
++            if (c->src[2] != n[3] || !kq_t || cx->type != GGML_TYPE_F32 || cx->extra == nullptr || !ggml_is_contiguous(cx) ||
++                cx->ne[1] != 1 || cx->ne[2] != 1 || cx->ne[3] != 1 || cx->ne[0] % 32 != 0 || cx->ne[0] > (1 << 20) ||
++                lgn->op != GGML_OP_MUL_MAT || lgn->src[1] == nullptr || lgn->src[1]->extra == nullptr) {
++                break;
++            }
++            const ggml_tensor * rx = lgn->src[1];
++            ggml_tensor_extra_cl * ecx = (ggml_tensor_extra_cl *) cx->extra;
++            ggml_tensor_extra_cl * erx = (ggml_tensor_extra_cl *) rx->extra;
++            if (ecx->data_device != erx->data_device || ecx->offset + cx->view_offs != erx->offset + rx->view_offs ||
++                ggml_nbytes(cx) > ggml_nbytes(rx) || ggml_cl_tensors_overlap(cx, n[3]) || ggml_cl_tensors_overlap(cx, n[8])) {
++                break;
++            }
++            const cl_ulong off = ecx->offset + cx->view_offs;
++            if (ggml_cl_kq_cached(backend_ctx->kq_q8, backend_ctx, cx, ecx->data_device, off, (int) cx->ne[0])) {
++                break;
++            }
++            qx = cx; qoffs = off; qn = (int) cx->ne[0];
++        }
++    }
++    if (qx != nullptr) {
++        kk = backend_ctx->kernel_topk_moe_q[bucket];
++        backend_ctx->prealloc_kq_xq.allocate(backend_ctx->context, (size_t) qn * 2);
++        backend_ctx->prealloc_kq_xd.allocate(backend_ctx->context, (size_t) (qn / 32) * 2 * sizeof(float));
++        backend_ctx->prealloc_kq_xs.allocate(backend_ctx->context, (size_t) (qn / 32) * sizeof(float));
++    }
+     int a = 0;
+     CL_CHECK(clSetKernelArg(kk, a++, sizeof(cl_mem),   &el->data_device));
+     CL_CHECK(clSetKernelArg(kk, a++, sizeof(cl_ulong), &offl));
+@@ -16900,7 +17000,24 @@ static void ggml_cl_topk_moe_fused(ggml_backend_t backend, ggml_cgraph * cgraph,
+     }
+     CL_CHECK(clSetKernelArg(kk, a++, sizeof(float),    &cmin));
+     CL_CHECK(clSetKernelArg(kk, a++, sizeof(float),    &cmax));
++    if (qx != nullptr) {
++        ggml_tensor_extra_cl * eqx = (ggml_tensor_extra_cl *) qx->extra;
++        CL_CHECK(clSetKernelArg(kk, a++, sizeof(cl_mem),   &eqx->data_device));
++        CL_CHECK(clSetKernelArg(kk, a++, sizeof(cl_ulong), &qoffs));
++        CL_CHECK(clSetKernelArg(kk, a++, sizeof(cl_mem),   &backend_ctx->prealloc_kq_xq.buffer));
++        CL_CHECK(clSetKernelArg(kk, a++, sizeof(cl_mem),   &backend_ctx->prealloc_kq_xd.buffer));
++        CL_CHECK(clSetKernelArg(kk, a++, sizeof(cl_mem),   &backend_ctx->prealloc_kq_xs.buffer));
++        CL_CHECK(clSetKernelArg(kk, a++, sizeof(int),      &qn));
++        gws[0] += CEIL_DIV((size_t) (qn / 32) * 16, 64) * 64;   // the quantize launch's grid, behind the tokens' groups
++    }
+     backend_ctx->enqueue_ndrange_kernel(kk, 1, gws, lws, n[8]);
++    if (qx != nullptr) {
++        ggml_tensor_extra_cl * eqx = (ggml_tensor_extra_cl *) qx->extra;
++        backend_ctx->kq_q8 = { qx, eqx->data_device, qoffs, qn, backend_ctx->graph_gen };
++        static std::once_flag tq_taken;
++        std::call_once(tq_taken, [&] { GGML_LOG_WARN("TAKEN src=opencl op=SOFT_MAX path=topk_moe_quant n=%d\n", qn); });
++        if (ggml_cl_fuse_debug()) { GGML_LOG_INFO("ggml_opencl: fuse=topk_moe_quant node=%d n=%d\n", i, qn); }
++    }
+ }
+ 
+ // The SIGMOID router arm of the same fusion (llama.cpp's
+@@ -17433,6 +17550,52 @@ static void ggml_cl_scale_act_fused(ggml_backend_t backend, ggml_cgraph * cgraph
+ 
+ // round 3: MUL_MAT_ID (gate) -> MUL_MAT_ID (up) -> SWIGLU of a decode step's experts in one launch; false: not taken
+ static bool ggml_cl_moe_gu_fused(ggml_backend_t backend, const ggml_cgraph * cgraph, int i);
++static bool ggml_cl_fuse_debug();
++// round 5 (lane M): node i is a decode step's expert down product (one token, Q4_K / Q5_K / Q6_K, plain weights)
++// whose only use is the weighted sum over the experts (MUL by the router weights, the k VIEWs, the k-1 ADDs):
++// the matvec arm may run both in one launch (kernel_mul_mv_id_*_q8_1_red). The weights must not lie on the
++// output (the combine's copy is not made here).
++static bool ggml_cl_moe_down_red_wanted(const ggml_backend_opencl_context * backend_ctx, const ggml_cgraph * cgraph, int i,
++                                        const ggml_tensor ** final_add) {
++    const ggml_tensor * dn = cgraph->nodes[i];
++    if (dn->op != GGML_OP_MUL_MAT_ID || i + 1 >= cgraph->n_nodes || dn->type != GGML_TYPE_F32) {
++        return false;
++    }
++    const ggml_tensor * w0 = dn->src[0], * ids = dn->src[2];
++    const int ti = w0->type == GGML_TYPE_Q4_K ? 0 : w0->type == GGML_TYPE_Q5_K ? 1 : w0->type == GGML_TYPE_Q6_K ? 2 : -1;
++    if (ti < 0 || backend_ctx->kernel_mul_mv_id_kq_q8_1_red[ti] == nullptr || ids == nullptr || ids->ne[1] != 1 ||
++        dn->ne[2] != 1 || dn->ne[3] != 1 || !ggml_is_contiguous(dn) || dn->nb[0] != sizeof(float) ||
++        dn->ne[1] != ids->ne[0] || dn->ne[1] < 2 || dn->ne[1] > 16) {
++        return false;
++    }
++    const ggml_tensor * mul = cgraph->nodes[i + 1];
++    if (mul->op != GGML_OP_MUL || mul->src[0] != dn) {
++        return false;
++    }
++    const ggml_tensor * fa = nullptr;
++    if (!ggml_opencl_can_fuse_moe_combine(cgraph, i + 1, &fa)) {
++        return false;
++    }
++    const int k = (int) dn->ne[1];
++    enum ggml_op ops[2 + 16 + 15];
++    int n = 0;
++    ops[n++] = GGML_OP_MUL_MAT_ID;
++    ops[n++] = GGML_OP_MUL;
++    for (int j = 0; j < k;     ++j) { ops[n++] = GGML_OP_VIEW; }
++    for (int j = 0; j < k - 1; ++j) { ops[n++] = GGML_OP_ADD;  }
++    const int outs[] = { i + n - 1 };
++    if (!ggml_can_fuse_subgraph(cgraph, i, n, ops, outs, 1)) {
++        return false;
++    }
++    const ggml_tensor * wts = mul->src[1];
++    if (wts->extra == nullptr || fa->extra == nullptr || ggml_cl_tensors_overlap(wts, fa) || ggml_cl_tensors_overlap(dn, fa) ||
++        ggml_cl_tensors_overlap(wts, dn) || ggml_cl_tensors_overlap(ids, fa) || ggml_cl_tensors_overlap(dn->src[1], fa) ||
++        fa->nb[0] != sizeof(float)) {
++        return false;
++    }
++    *final_add = fa;
++    return true;
++}
+ 
+ // ---- three more fusions of the Qwen4 decode step (hyper-connection site and shared expert) ----
+ static bool ggml_cl_fuse_env_on(const char * name) {
+@@ -19925,6 +20088,24 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+                 i += 2;
+                 continue;
+             }
++            // round 5 (lane M): the down product with the weighted sum over the experts in its launch
++            const ggml_tensor * red_out = nullptr;
++            if (backend_ctx->fuse_moe_combine && ggml_cl_moe_down_red_wanted(backend_ctx, cgraph, i, &red_out)) {
++                backend_ctx->moe_red_on   = true;
++                backend_ctx->moe_red_used = false;
++                backend_ctx->moe_red_w    = cgraph->nodes[i + 1]->src[1];
++                backend_ctx->moe_red_out  = red_out;
++                const bool ok_red = ggml_cl_compute_forward(backend, node);
++                GGML_ASSERT(ok_red);
++                backend_ctx->moe_red_on = false;
++                if (backend_ctx->moe_red_used) {
++                    const int red_k = (int) node->ne[1];
++                    if (ggml_cl_fuse_debug()) { GGML_LOG_INFO("ggml_opencl: fuse=moe_down_red node=%d rows=%d used=%d\n", i, (int) node->ne[0], red_k); }
++                    ggml_cl_ftrace_fused(backend_ctx, i, i + 2 * red_k, "moe_down_red");
++                    i += 2 * red_k;   // the MUL, the k VIEWs and the k-1 ADDs
++                }
++                continue;   // not taken: the product ran alone, the loop goes on with the MUL
++            }
+         }
+         if (!backend_ctx->disable_fusion && node->op == GGML_OP_MUL_MAT) {
+             if (ggml_opencl_can_fuse_mv_scale_act(backend_ctx, cgraph, i)) {
+@@ -56600,6 +56781,16 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
+             id_nsg  = backend_ctx->kq_id_short_nsg;
+             id_ndst = backend_ctx->kq_id_short_ndst;
+         }
++        // round 5 (lane M): the node loop asks for the weighted sum over the experts in this launch
++        bool red = false;
++        if (backend_ctx->moe_red_on && ti < 3 && !cache_src && n_tok == 1 && ne12 == 1 &&
++            backend_ctx->kernel_mul_mv_id_kq_q8_1_red[ti] != nullptr && ne01 % backend_ctx->kq_q8_1_ndst == 0 &&
++            n_used * 16 <= 256 && g_kq_stage_q == nullptr && g_kq_single_q == nullptr && src0->view_src == nullptr &&
++            ((ggml_backend_opencl_buffer_context *) src0->buffer->context)->usm == nullptr &&
++            backend_ctx->moe_red_w != nullptr && backend_ctx->moe_red_out != nullptr) {
++            kernel = backend_ctx->kernel_mul_mv_id_kq_q8_1_red[ti];
++            red    = true;
++        }
+         ggml_cl_kq_weight_args(kernel, src0, a);
+         CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &backend_ctx->prealloc_kq_xq.buffer));
+         CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &backend_ctx->prealloc_kq_xd.buffer));
+@@ -56664,6 +56855,30 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
+             }
+             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &perm));
+         }
++        if (red) {
++            const ggml_tensor * rw = backend_ctx->moe_red_w, * ro = backend_ctx->moe_red_out;
++            ggml_tensor_extra_cl * erw = (ggml_tensor_extra_cl *) rw->extra;
++            ggml_tensor_extra_cl * ero = (ggml_tensor_extra_cl *) ro->extra;
++            const cl_ulong offw = erw->offset + rw->view_offs;
++            const cl_ulong offf = ero->offset + ro->view_offs;
++            const cl_uint  w1   = (cl_uint) (rw->nb[1] / sizeof(float));
++            const cl_uint  e1   = (cl_uint) (nb1 / sizeof(float));
++            CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &erw->data_device));
++            CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &offw));
++            CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_uint),  &w1));
++            CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_uint),  &e1));
++            CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &ero->data_device));
++            CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &offf));
++            // a work-group: the n_used slots of the same N_DST rows
++            size_t red_global[] = { (size_t) (ne01 / backend_ctx->kq_q8_1_ndst) * 16, 1, (size_t) n_used };
++            size_t red_local[]  = { 16, 1, (size_t) n_used };
++            backend_ctx->enqueue_ndrange_kernel(kernel, 3, red_global, red_local, dst);
++            backend_ctx->moe_red_used = true;
++            static std::once_flag red_taken;
++            std::call_once(red_taken, [&] { GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT_ID type=%s path=moe_down_red rows=%d used=%d\n",
++                                                          ggml_type_name(src0->type), ne01, n_used); });
++            return true;
++        }
+         const int rows_per_wg = id_ndst * id_nsg;
+         size_t global_work_size[] = { (size_t)CEIL_DIV(ne01, rows_per_wg) * 16, (size_t) id_nsg, (size_t)n_used * n_tok };
+         size_t local_work_size[]  = { 16, (size_t) id_nsg, 1 };
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl b/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
+index d297c4d..9348606 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
+@@ -2510,6 +2510,67 @@ TOPK_MOE_KERNEL(16)
+ TOPK_MOE_KERNEL(32)
+ TOPK_MOE_KERNEL(64)
+ 
++#ifdef TOPK_Q
++// round 5 (lane M): the router's top-k launch also quantizes the experts' activation to the q8_1 form the
++// expert products read. The work-groups behind the tokens' ones run kernel_quantize_q8_1_sg's statements
++// (mul_mv_kq_q8_1.cl at QSG 16: 16 lanes a block of 32, 4 blocks a work-group of 64), block
++// b = 4 * (group - token groups) + sub-group; the token groups run the body above unchanged.
++#define TOPK_Q_KERNEL(N) \
++__attribute__((intel_reqd_sub_group_size(TOPK_MOE_SG_SIZE))) \
++kernel void kernel_topk_moe_softmax_norm_q_n##N(global const char * lg, ulong offl, ulong nbl1, \
++                                         global char * ids, ulong offi, ulong nbi1, \
++                                         global char * w, ulong offw, ulong nbw1, \
++                                         int n_expert, int k, int n_tok, float cmin, float cmax, \
++                                         global const char * qsrc, ulong qoffs, global char * xq, global float * xd, \
++                                         global float * xs, int n) { \
++    const int tg = (n_tok + TOPK_MOE_TOKENS_PER_WG - 1) / TOPK_MOE_TOKENS_PER_WG; \
++    if ((int)get_group_id(0) >= tg) { \
++        const int b = ((int)get_group_id(0) - tg) * 4 + (int)get_sub_group_id(); \
++        if (b * 32 >= n) return; \
++        const int lane = get_sub_group_local_id(); \
++        global const float * p = (global const float *)(qsrc + qoffs) + b * 32; \
++        float v[32 / 16]; \
++        float amax = 0.f, sum = 0.f; \
++        _Pragma("unroll") \
++        for (int i = 0; i < 32 / 16; ++i) { \
++            v[i] = p[i * 16 + lane]; \
++            amax = fmax(amax, fabs(v[i])); \
++            sum += v[i]; \
++        } \
++        amax = sub_group_reduce_max(amax); \
++        sum  = sub_group_reduce_add(sum); \
++        const float d = amax / 127.f; \
++        const float id = d > 0.f ? 1.f / d : 0.f; \
++        char q[32 / 16]; \
++        float rmax = 0.f; \
++        _Pragma("unroll") \
++        for (int i = 0; i < 32 / 16; ++i) { \
++            q[i] = convert_char_sat_rte(v[i] * id); \
++            xq[b * 32 + i * 16 + lane] = q[i]; \
++            rmax = fmax(rmax, fabs(v[i] - d * (float)q[i])); \
++        } \
++        rmax = sub_group_reduce_max(rmax); \
++        const float d2 = rmax / 127.f; \
++        const float id2 = d2 > 0.f ? 1.f / d2 : 0.f; \
++        _Pragma("unroll") \
++        for (int i = 0; i < 32 / 16; ++i) xq[n + b * 32 + i * 16 + lane] = convert_char_sat_rte((v[i] - d * (float)q[i]) * id2); \
++        if (lane == 0) { \
++            xd[b] = d; \
++            xd[n / 32 + b] = d2; \
++            xs[b] = sum; \
++        } \
++        return; \
++    } \
++    TOPK_MOE_BODY(N) \
++}
++
++TOPK_Q_KERNEL(4)
++TOPK_Q_KERNEL(8)
++TOPK_Q_KERNEL(16)
++TOPK_Q_KERNEL(32)
++TOPK_Q_KERNEL(64)
++#endif // TOPK_Q
++
+ // the previous version: one work-group (256 work-items) per token, the
+ // probabilities and the selection in local memory
+ __attribute__((intel_reqd_sub_group_size(16)))
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl b/ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl
+index c739f3f..649ffe2 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl
+@@ -587,3 +587,90 @@ kernel void kernel_mul_mv_id_gu_q5_K_q8_1(
+     KQ_GU_QUANT
+ }
+ #endif // KQ_GU
++
++#ifdef KQ_RED
++// ---- round 5 (lane M): the expert down product and the weighted sum over the experts in one launch ----
++// One token. A work-group is the n_used (slot) sub-groups of the same N_DST rows: each runs its pair's
++// product with the plain kernel's statements and stores its rows where the plain kernel stores them
++// (dst, the product's own tensor). Behind a barrier the slot-0 sub-group's first N_DST lanes run
++// kernel_moe_combine_f32's statement on the stored rows, acc = mad(experts[row, s], w[s], acc) with s
++// ascending from 0, and store the combined row in `fin` (the last ADD of the chain).
++#define ID_PROLOGUE_RED                                                                     \
++    const int first_row = (int)get_group_id(0) * N_DST;                                     \
++    const int nb = ne00 / QK_K;                                                             \
++    const int i = (int)get_local_id(2);                                                     \
++    const int e = ((global const int *)((global const char *)ids + offi))[i];               \
++    const int col = i % ne11;                                                               \
++    const ulong blk0 = ((ulong)(e < 0 ? 0 : e) * ne01 + first_row) * nb;                    \
++    global const char * cxq = xq + (ulong)col * ne00;                                       \
++    global const float * cxd = xd + (ulong)col * (ne00 / 32);                               \
++    global float * out = (global float *)(dst + offd + i * nb1);
++
++#define ID_ZERO_RED                                                                         \
++        if (get_sub_group_local_id() == 0)                                                  \
++            for (int r = 0; r < N_DST; ++r)                                                 \
++                if (first_row + r < ne01) out[first_row + r] = 0.0f;
++
++#define ID_EPILOGUE_RED                                                                     \
++    barrier(CLK_GLOBAL_MEM_FENCE);                                                          \
++    if (i == 0) {                                                                           \
++        const int rl = get_sub_group_local_id();                                            \
++        if (rl < N_DST && first_row + rl < ne01) {                                          \
++            global const float * E = (global const float *)(dst + offd) + first_row + rl;   \
++            global const float * W = (global const float *)(wbuf + offw);                   \
++            float acc = 0.0f;                                                               \
++            for (int se = 0; se < n_used; ++se) {                                           \
++                acc = mad(E[(uint)se * e1], W[(uint)se * w1], acc);                         \
++            }                                                                               \
++            ((global float *)(fin + offf))[first_row + rl] = acc;                           \
++        }                                                                                   \
++    }
++
++__attribute__((intel_reqd_sub_group_size(16)))
++kernel void kernel_mul_mv_id_q4_K_q8_1_red(
++    global const uchar * q, global const uchar * s, global const half * d, global const half * dm,
++    global const char * xq, global const float * xd, global const float * xs,
++    global const char * ids, ulong offi, ulong nbi1, int n_used, int ne11,
++    global char * dst, ulong offd, ulong nb1, ulong nb2, int ne00, int ne01, ulong res,
++    global const char * wbuf, ulong offw, uint w1, uint e1, global char * fin, ulong offf) {
++    ID_PROLOGUE_RED
++    if (e < 0) {
++        ID_ZERO_RED
++    } else {
++        mv_q45_K(q, q, s, d, dm, 0, blk0, nb, first_row, ne01, cxq, cxd, xs + (ulong)col * (ne00 / 32), out, 0, res);
++    }
++    ID_EPILOGUE_RED
++}
++
++__attribute__((intel_reqd_sub_group_size(16)))
++kernel void kernel_mul_mv_id_q5_K_q8_1_red(
++    global const uchar * q, global const uchar * qh, global const uchar * s, global const half * d, global const half * dm,
++    global const char * xq, global const float * xd, global const float * xs,
++    global const char * ids, ulong offi, ulong nbi1, int n_used, int ne11,
++    global char * dst, ulong offd, ulong nb1, ulong nb2, int ne00, int ne01, ulong res,
++    global const char * wbuf, ulong offw, uint w1, uint e1, global char * fin, ulong offf) {
++    ID_PROLOGUE_RED
++    if (e < 0) {
++        ID_ZERO_RED
++    } else {
++        mv_q45_K(q, qh, s, d, dm, 1, blk0, nb, first_row, ne01, cxq, cxd, xs + (ulong)col * (ne00 / 32), out, 0, res);
++    }
++    ID_EPILOGUE_RED
++}
++
++__attribute__((intel_reqd_sub_group_size(16)))
++kernel void kernel_mul_mv_id_q6_K_q8_1_red(
++    global const uchar * ql, global const uchar * qh, global const char * s, global const half * d,
++    global const char * xq, global const float * xd,
++    global const char * ids, ulong offi, ulong nbi1, int n_used, int ne11,
++    global char * dst, ulong offd, ulong nb1, ulong nb2, int ne00, int ne01, ulong res,
++    global const char * wbuf, ulong offw, uint w1, uint e1, global char * fin, ulong offf) {
++    ID_PROLOGUE_RED
++    if (e < 0) {
++        ID_ZERO_RED
++    } else {
++        mv_q6_K(ql, qh, s, d, blk0, nb, first_row, ne01, cxq, cxd, out, 0, res);
++    }
++    ID_EPILOGUE_RED
++}
++#endif // KQ_RED
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index d919fd7..8a551c8 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -9683,6 +9683,74 @@ struct test_moe_gate_up_swiglu : public test_case {
+     void initialize_tensors(ggml_context * ctx) override { init_mul_mat_id_tensors(ctx, n_mats, false); }
+ };
+ 
++// round 5 (lane M): a decode step's MoE layer as llama-graph builds it, one token: the router product, the
++// softmax top-k with its normalized weights (ten nodes), gate / up / SwiGLU, the down product, the weighted
++// sum over the experts (MUL, the views, the adds). GGML_OPENCL_FUSE_TOPK_QUANT quantizes the experts'
++// activation in the top-k launch, GGML_OPENCL_FUSE_MOE_DOWN_RED runs the down product and the sum as one.
++struct test_moe_layer_decode : public test_case {
++    const ggml_type type_gu, type_dn;
++    const int n_expert, n_used;
++    const int64_t n_embd, n_ff;
++    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "MOE_LAYER"; }
++    std::string vars() override { return VARS_TO_STR6(type_gu, type_dn, n_expert, n_used, n_embd, n_ff); }
++    double max_nmse_err() override { return 5e-4; }
++    bool run_whole_graph() override { return true; }
++    test_moe_layer_decode(ggml_type type_gu, ggml_type type_dn, int n_expert, int n_used, int64_t n_embd, int64_t n_ff)
++        : type_gu(type_gu), type_dn(type_dn), n_expert(n_expert), n_used(n_used), n_embd(n_embd), n_ff(n_ff) {}
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, 1);           ggml_set_name(x, "x");
++        ggml_tensor * wr = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_expert);    ggml_set_name(wr, "gate_inp");
++        ggml_tensor * wg = ggml_new_tensor_3d(ctx, type_gu, n_embd, n_ff, n_expert);    ggml_set_name(wg, "gate_exps");
++        ggml_tensor * wu = ggml_new_tensor_3d(ctx, type_gu, n_embd, n_ff, n_expert);    ggml_set_name(wu, "up_exps");
++        ggml_tensor * wd = ggml_new_tensor_3d(ctx, type_dn, n_ff, n_embd, n_expert);    ggml_set_name(wd, "down_exps");
++        ggml_tensor * logits = ggml_mul_mat(ctx, wr, x);                                ggml_set_name(logits, "logits");
++        ggml_tensor * probs  = ggml_soft_max(ctx, logits);                              ggml_set_name(probs, "probs");
++        ggml_tensor * sel    = ggml_argsort_top_k(ctx, probs, n_used);                  ggml_set_name(sel, "topk");
++        ggml_tensor * probs3 = ggml_reshape_3d(ctx, probs, 1, n_expert, 1);
++        ggml_tensor * weights = ggml_get_rows(ctx, probs3, sel);                        ggml_set_name(weights, "weights");
++        weights = ggml_reshape_2d(ctx, weights, n_used, 1);
++        ggml_tensor * wsum = ggml_sum_rows(ctx, weights);
++        wsum = ggml_clamp(ctx, wsum, 6.103515625e-5, INFINITY);
++        weights = ggml_div(ctx, weights, wsum);                                         ggml_set_name(weights, "weights_norm");
++        weights = ggml_reshape_3d(ctx, weights, 1, n_used, 1);
++        if (mode == MODE_TEST) {
++            ggml_build_forward_expand(gf, weights);   // the router's ten nodes in llama-graph's order
++        }
++        ggml_tensor * cur  = ggml_reshape_3d(ctx, x, n_embd, 1, 1);
++        ggml_tensor * gate = ggml_mul_mat_id(ctx, wg, cur, sel);                        ggml_set_name(gate, "gate");
++        ggml_tensor * up   = ggml_mul_mat_id(ctx, wu, cur, sel);                        ggml_set_name(up, "up");
++        ggml_tensor * act  = ggml_swiglu_split(ctx, gate, up);                          ggml_set_name(act, "swiglu");
++        ggml_tensor * experts = ggml_mul_mat_id(ctx, wd, act, sel);                     ggml_set_name(experts, "down");
++        experts = ggml_mul(ctx, experts, weights);                                      ggml_set_name(experts, "weighted");
++        if (mode == MODE_TEST) {
++            ggml_build_forward_expand(gf, experts);
++        }
++        std::vector<ggml_tensor *> views(n_used);
++        for (int e = 0; e < n_used; ++e) {
++            views[e] = ggml_view_2d(ctx, experts, n_embd, 1, experts->nb[2], e * experts->nb[1]);
++            if (mode == MODE_TEST) {
++                ggml_build_forward_expand(gf, views[e]);
++            }
++        }
++        ggml_tensor * out = views[0];
++        for (int e = 1; e < n_used; ++e) {
++            out = ggml_add(ctx, out, views[e]);
++            if (mode == MODE_TEST) {
++                ggml_build_forward_expand(gf, out);
++            }
++        }
++        ggml_set_name(out, "moe_out");
++        return out;
++    }
++    void initialize_tensors(ggml_context * ctx) override {
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
++            if (t->type != GGML_TYPE_I32) {
++                init_tensor_uniform(t);
++            }
++        }
++    }
++};
++
+ // FP4 W4A8 path on the MoE path (GGML_PREC_Q8 on src1 disallows 4-bit activations)
+ struct test_mul_mat_id_w4a8 : public test_mul_mat_id {
+     test_mul_mat_id_w4a8(ggml_type type_a = GGML_TYPE_NVFP4, ggml_type type_b = GGML_TYPE_F32,
+@@ -17738,6 +17806,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     // expert matvec at one token, 8 of 16 experts, gate/up and down shapes (GGML_OPENCL_KQ_ID_NSG, GGML_OPENCL_KQ_ID_BLOCKREAD)
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8192, 1, 256, {1, 1}, {1, 1}));
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 12288, 1, 2048, {1, 1}, {1, 1}));
++    // round 5 (lane M): the decode step's MoE layer whole (the model's three type pairs; IQ4_XS gate/up runs the
++    // three launches and takes the top-k quantize and the down + sum launch)
++    test_cases.emplace_back(new test_moe_layer_decode(GGML_TYPE_Q4_K,   GGML_TYPE_Q5_K, 32, 8, 2048, 512));
++    test_cases.emplace_back(new test_moe_layer_decode(GGML_TYPE_Q5_K,   GGML_TYPE_Q6_K, 32, 8, 2048, 512));
++    test_cases.emplace_back(new test_moe_layer_decode(GGML_TYPE_IQ4_XS, GGML_TYPE_Q5_K, 32, 8, 2048, 512));
++    test_cases.emplace_back(new test_moe_layer_decode(GGML_TYPE_Q4_K,   GGML_TYPE_Q4_K, 32, 8, 2048, 512));
+     for (ggml_type xt : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+         test_cases.emplace_back(new test_moe_gate_up_swiglu(xt, 16, 8, 512, 2048));
+         test_cases.emplace_back(new test_mul_mat_id(xt, GGML_TYPE_F32, 16, 8, false, 512, 1, 2048));
+-- 
+2.39.5
+

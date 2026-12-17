@@ -1,0 +1,83 @@
+From 65466044fff3ed4f513675adfccfcf1303782781 Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sun, 13 Dec 2026 18:01:11 +0100
+Subject: [PATCH 14] tests: MV_Q8_COLUMN and more shapes for MV_FLAT2 and HC_UP_PRE (xe-gap round 5, lane G)
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EWpfhDgYNA21tETDP9ueBE
+
+---
+ tests/test-backend-ops.cpp | 43 +++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 43 insertions(+)
+
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index d5ad782..0a37795 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -4515,6 +4515,42 @@ struct test_mv_flat2 : public test_case {
+     }
+ };
+ 
++// a q8_0 product of one f32 column (the flat matvec of a decode step: ssm_out, attn_output, the shared
++// expert's down product, the lm-head). GGML_OPENCL_MV_Q8_R5G=1 gives it to kernel_mul_mv_q8_0_f32_flat_r5g
++// (round 5 lane G); with GGML_OPENCL_R5G_VERIFY=1 the backend compares its bytes with today's kernel's.
++struct test_mv_q8_column : public test_case {
++    const int64_t k;
++    const int64_t n;
++
++    std::string vars() override {
++        return VARS_TO_STR2(k, n);
++    }
++
++    test_mv_q8_column(int64_t k = 4096, int64_t n = 2048) : k(k), n(n) {}
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "MV_Q8_COLUMN";
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    double max_nmse_err() override {
++        return 1e-4;
++    }
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, n);
++        ggml_set_name(w, "w");
++        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
++        ggml_set_param(x);
++        ggml_set_name(x, "x");
++        ggml_tensor * out = ggml_scale(ctx, ggml_sqr(ctx, ggml_mul_mat(ctx, w, x)), 0.5f);
++        ggml_set_name(out, "out");
++        return out;
++    }
++};
++
+ // neighbours in the graph, then their SwiGLU. OpenCL runs the two products as one launch (mv_pair).
+ struct test_shexp_pair : public test_case {
+     const int64_t k;
+@@ -18268,6 +18304,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_hc_down_up(1024, 512));
+     test_cases.emplace_back(new test_hc_up_pre(64, 96));
+     test_cases.emplace_back(new test_hc_up_pre(2048, 128));
++    test_cases.emplace_back(new test_hc_up_pre(256, 2050));   // an output count no multiple of 4 (round 5 lane G)
+     test_cases.emplace_back(new test_hc_up_pre(256, 31));     // an odd row count: separate launches
+     test_cases.emplace_back(new test_hc_post_norm(2048, 256));
+     test_cases.emplace_back(new test_hc_post_norm(128, 12));
+@@ -18292,6 +18329,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_mv_flat2(2048, 8192, 512, false, 512));   // attn_q + attn_k + attn_v
+     test_cases.emplace_back(new test_mv_flat2(2048, 4096, 64, false, 512));
+     test_cases.emplace_back(new test_mv_flat2(2048, 4096, 1024, false, 24));
++    test_cases.emplace_back(new test_mv_flat2(2048, 4104, 72));    // rows no multiple of 16 (round 5 lane G)
++    test_cases.emplace_back(new test_mv_q8_column(4096, 2048));    // ssm_out, attn_output
++    test_cases.emplace_back(new test_mv_q8_column(512, 2048));     // the shared expert's down product
++    test_cases.emplace_back(new test_mv_q8_column(2048, 20006));   // a tall one, rows no multiple of 4
++    test_cases.emplace_back(new test_mv_q8_column(256, 8196));
++    test_cases.emplace_back(new test_mv_q8_column(2048, 4100));
+     test_cases.emplace_back(new test_shexp_pair(4096, 260, true));
+     test_cases.emplace_back(new test_shexp_gate_add(2048, 2048, false));
+     test_cases.emplace_back(new test_shexp_gate_add(2048, 2048, true));
+-- 
+2.39.5
+

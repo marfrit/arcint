@@ -289,6 +289,24 @@ struct PreparedSpeech {
     std::string   request_id;  // X-Request-Id of the request, for its log lines
 };
 
+// Everything an embeddings request needs after its own validations: the inputs
+// already tokenised (one id vector each, in the request's order), the norm
+// their vectors carry out, and which of the two response shapes the answer
+// takes. No sampler rides along: an embeddings request draws no token.
+struct PreparedEmbeddings {
+    EmbeddingInput input;
+    // /v1/embeddings answers the OpenAI shape; /embeddings, and any request
+    // whose field is `content` instead of `input`, llama.cpp's own (a bare
+    // array). Both spellings are llama.cpp server's, ported as they are.
+    bool        oai    = true;
+    bool        base64 = false;   // encoding_format: "base64"
+    int         lane   = -1;
+    // The name the response carries: the request's own `model` when it sent
+    // one, else the served name (llama.cpp server echoes the request's field).
+    std::string model;
+    std::string request_id;  // X-Request-Id of the request, for its log lines
+};
+
 // Everything that can be rejected happens here, before a single response byte
 // is committed — including the context-overflow 400 (§3.8).
 // The chat body keeps the keys in the order the client sent them
@@ -320,6 +338,14 @@ std::optional<HttpResult> prepare_completion(const Context& ctx, const nlohmann:
 // unknown-voice 400 and the sampler.
 std::optional<HttpResult> prepare_speech(const Context& ctx, const nlohmann::json& body,
                                          PreparedSpeech& out);
+// POST /v1/embeddings (`oai` true) and POST /embeddings (false): the mode and
+// pooling refusals, the input shapes, encoding_format, the per-request norm and
+// the tokenisation. Ported from llama.cpp server's handle_embeddings_impl
+// (tools/server/server-context.cpp), refusals and their strings included;
+// docs/embedding-service.md records the two places arcint answers a 400 where
+// llama.cpp server lets a type error become a 500.
+std::optional<HttpResult> prepare_embeddings(const Context& ctx, const nlohmann::json& body,
+                                             bool oai, PreparedEmbeddings& out);
 
 HttpResult run_chat(const Context& ctx, const PreparedChat& prep, int slot);
 HttpResult run_completion(const Context& ctx, const PreparedCompletion& prep, int slot);
@@ -332,6 +358,10 @@ struct SpeechResult {
     nlohmann::json    error;
 };
 SpeechResult run_speech(const Context& ctx, const PreparedSpeech& prep, int slot);
+
+// The embeddings answer: the OpenAI list object (or llama.cpp's own bare array
+// on the non-OAI route), built from the rows the backend returned.
+HttpResult run_embeddings(const Context& ctx, const PreparedEmbeddings& prep, int slot);
 
 // GET /v1/audio/voices: the enrolled names only (D5).
 nlohmann::json voices(const Context& ctx);
