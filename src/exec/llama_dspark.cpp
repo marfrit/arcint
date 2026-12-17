@@ -48,6 +48,7 @@
 #include "exec/dspark_ring.h"
 #include "exec/ftrace_phase.h"
 #include "exec/spec_state.h"
+#include "exec/state_trace.h"
 #include "util/log.h"
 
 namespace lgc {
@@ -588,6 +589,12 @@ private:
         if (!p.all_logits && ln.n_end >= 0 && static_cast<int64_t>(p.pos + p.n) >= ln.n_end) {
             ln.n_end = -1;   // the planned prefill is done: what follows are verifies
             ln.ckpts.clear();
+        }
+        if (state_trace_on()) {
+            const llama_pos dft_max = llama_memory_seq_pos_max(llama_get_memory(ctx_dft_), p.seq);
+            st_inject(0, p.seq, static_cast<long long>(p.pos),
+                      static_cast<long long>(p.pos + p.n),
+                      static_cast<long long>(dft_max));
         }
         return 0;
     }

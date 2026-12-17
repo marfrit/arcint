@@ -11,6 +11,7 @@
 #include "core/renderer_material.h"
 #include "exec/mtp_capture.h"   // the MTP head-fit capture (off by default, ARCINT_MTP_CAPTURE)
 #include "exec/mtp_trace.h"   // the MTP window trace (off by default, ARCINT_MTP_TRACE)
+#include "exec/state_trace.h"  // speculative bookkeeping trace (off by default, ARCINT_STATE_TRACE=1)
 #include "exec/mtp_head_file.h"   // a head file without output.weight needs --llama-mtp-vocab
 #include "exec/slot_loan.h"
 #include "core/admission.h"
@@ -3224,8 +3225,14 @@ private:
                     target_refused = true;
                     c      = in.cache_prompt ? restore_ckpt_locked(seq, common) : nullptr;
                     common = c != nullptr ? c->n_tokens : 0;
+                    if (state_trace_on())
+                        st_ckpt(0, seq, target_refused ? "restore" : "trim", common,
+                                c ? static_cast<int>(c->n_tokens) : -1, c ? state_trace_sum(c->dft_state.data(), c->dft_state.size()) : 0,
+                                c ? "ckpt" : "none");
                 }
                 const bool spec_refused = !spec_->seq_rm(seq, common);
+                if (state_trace_on())
+                    st_seq_rm(0, seq, "spec", static_cast<long long>(common), -1LL, !spec_refused, target_refused ? "target_refused" : "trim");
                 if (spec_refused) common = 0;
                 else if (c != nullptr) spec_->set_carried_state(seq, common, c->dft_state);
                 if (target_refused || spec_refused) {
@@ -3280,6 +3287,10 @@ private:
         // format carried round k-1's duration on round k's rows.
         std::optional<MtpTraceRound> pending_trace;
         clock_type::time_point       prev_trace_start = t_decode;
+        int wd_zero_streak = 0;
+        int wd_zero_proposed = 0;
+        int wd_reset_count = 0;
+        bool wd_drafting_off = false;
         while (true) {
             // A stop signal or a gone client at the token boundary, as the
             // plain loop (DESIGN §3.7).
@@ -3307,7 +3318,7 @@ private:
             // width is 0 and the round is a one-row decode, no draft proposed.
             // The depth is read here every round, so a later shorter request on
             // the slot drafts again.
-            const int n_max = spec_width(n_draft_, budget, mtp_depth_max_, pos0 + 1);
+            const int n_max = wd_drafting_off ? 0 : spec_width(n_draft_, budget, mtp_depth_max_, pos0 + 1);
             std::vector<int> draft;
             std::vector<float> probs;   // exec/mtp_trace.h: filled by draft_multi when the trace is on
             const auto   t_start = clock_type::now();
@@ -3389,6 +3400,13 @@ private:
             if (log::enabled(log::Level::Debug))
                 log::debug("spec", "lane %d: verify at %zu: accepted %d/%zu, emitted %d", seq, have.size(), w.accepted,
                            draft.size(), w.emitted);
+            if (state_trace_on()) {
+                llama_context* dc = spec_->draft_context();
+                const llama_pos dft_max = dc ? llama_memory_seq_pos_max(llama_get_memory(dc), seq) : -1;
+                st_verify(0, seq, stats.draft_steps, static_cast<int>(draft.size()), w.accepted,
+                          static_cast<long long>(have.size()), static_cast<long long>(have.size() + w.emitted),
+                          static_cast<long long>(dft_max), 0);
+            }
             spec_round_commit(have, id_last, draft, w);   // exec/verify_walk.h
             const auto t_r = clock_type::now();
             {
@@ -3428,6 +3446,31 @@ private:
                 tr.t_propose_ms    = t_propose_s * 1000.0;
                 tr.t_verify_ms     = t_verify_s * 1000.0;
                 pending_trace      = std::move(tr);
+            }
+            if (!draft.empty() && w.accepted == 0) {
+                ++wd_zero_streak;
+                wd_zero_proposed += static_cast<int>(draft.size());
+            } else {
+                wd_zero_streak = 0;
+                wd_zero_proposed = 0;
+            }
+            if (wd_zero_streak >= 8 && wd_zero_proposed >= 24) {
+                ++wd_reset_count;
+                log::warn("spec", "lane %d: watchdog: %d consecutive verifies with 0 accepted "
+                          "(%d proposed, reset %d/3)",
+                          seq, wd_zero_streak, wd_zero_proposed, wd_reset_count);
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    spec_->reset(seq);
+                }
+                if (wd_reset_count >= 3) {
+                    log::warn("spec", "lane %d: watchdog: %d resets with no recovery; "
+                              "disabling drafting for the rest of this request",
+                              seq, wd_reset_count);
+                    wd_drafting_off = true;
+                }
+                wd_zero_streak = 0;
+                wd_zero_proposed = 0;
             }
             if (w.done) {
                 reason = w.reason;

@@ -46,6 +46,7 @@
 #include "exec/dflash_walk.h"
 #include "exec/ftrace_phase.h"
 #include "exec/spec_state.h"
+#include "exec/state_trace.h"
 #include "util/log.h"
 
 #ifndef ARCINT_DFLASH_RED
@@ -190,6 +191,7 @@ public:
         // logits (common/speculative.cpp:1137)
         llama_set_embeddings_nextn(ctx_dft_, true, /*masked=*/false);
         for (uint32_t id : layers_) llama_set_embeddings_layer_inp(ctx_tgt, id, true);
+        llama_set_embeddings_layer_inp_hc_mixed(ctx_tgt, llama_model_dflash_hc_mixed(llama_get_model(ctx_dft_)));
         bt_ = llama_batch_ext_init(ctx_tgt);
         bd_ = llama_batch_ext_init(ctx_dft_);
         if (bt_ == nullptr || bd_ == nullptr) {
@@ -210,8 +212,10 @@ public:
     }
 
     ~LlamaDflash() override {
-        if (ctx_tgt_ != nullptr)
+        if (ctx_tgt_ != nullptr) {
             for (uint32_t id : layers_) llama_set_embeddings_layer_inp(ctx_tgt_, id, false);
+            llama_set_embeddings_layer_inp_hc_mixed(ctx_tgt_, false);
+        }
         if (bt_ != nullptr) llama_batch_ext_free(bt_);
         if (bd_ != nullptr) llama_batch_ext_free(bd_);
         if (ctx_dft_ != nullptr) llama_free(ctx_dft_);
@@ -458,6 +462,12 @@ private:
                            static_cast<int>(start + static_cast<llama_pos>(at)), rc);
                 return rc;
             }
+        }
+        if (state_trace_on()) {
+            const llama_pos dft_max = llama_memory_seq_pos_max(llama_get_memory(ctx_dft_), p.seq);
+            st_inject(0, p.seq, static_cast<long long>(p.pos),
+                      static_cast<long long>(p.pos + p.n),
+                      static_cast<long long>(dft_max));
         }
         return 0;
     }

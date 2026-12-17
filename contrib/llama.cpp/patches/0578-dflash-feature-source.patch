@@ -1,0 +1,211 @@
+0578: DFlash feature source (hc_mixed -> attn_mix via cparams)
+
+diff --git a/include/llama.h b/include/llama.h
+index 9cc17a8..45b8a0d 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -703,6 +703,7 @@ extern "C" {
+     // DFlash2 selector: number of candidate tokens the draft keeps per block position from its logits
+     // (the packed lattice also holds the top_k x top_k pairwise transition scores); 0 if the model has no selector head
+     LLAMA_API int32_t llama_model_dflash_selector_top_k(const struct llama_model * model);
++    LLAMA_API bool    llama_model_dflash_hc_mixed(const struct llama_model * model);
+ 
+     // returns pointer to the target-model layer indices
+     LLAMA_API const int32_t * llama_model_target_layer_ids  (const struct llama_model * model);
+@@ -1207,6 +1208,7 @@ extern "C" {
+     // Write the enabled layer inputs to a device buffer [n_layer_inp*n_embd, n_batch] instead of host memory.
+     // Row r holds the token at batch index r, layers in ascending layer id order.
+     LLAMA_API void llama_set_embeddings_layer_inp_dev(struct llama_context * ctx, bool value);
++    LLAMA_API void llama_set_embeddings_layer_inp_hc_mixed(struct llama_context * ctx, bool value);
+ 
+     // Whether decode accepts entries added with llama_batch_ext_add_embd_row()
+     // (needs a DFlash/DSpark decoder context whose ctx_other has a layer input device buffer).
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index 7ce297e..ef7749f 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -461,6 +461,8 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
+     { LLM_KV_DFLASH_SELECTOR_TOP_K,                    "%s.selector_top_k"                    },
+     { LLM_KV_DFLASH_SELECTOR_SOFTCAP_AFTER_CORRECTION, "%s.selector_softcap_after_correction" },
+     { LLM_KV_DFLASH_HAS_MARKOV_CONTEXT,                "%s.has_markov_context"                },
++    { LLM_KV_DFLASH_TARGET_FEATURE,                   "%s.target_feature"                   },
++    { LLM_KV_DFLASH_TARGET_FEATURE_SOURCE,            "%s.target.feature_source"            },
+ 
+     { LLM_KV_LILICORR_HIDDEN_SIZE,       "lilicorr.hidden_size"      },
+     { LLM_KV_LILICORR_CANDIDATE_TOPK,    "lilicorr.candidate_topk"   },
+diff --git a/src/llama-arch.h b/src/llama-arch.h
+index 9e7eb99..6c6859d 100644
+--- a/src/llama-arch.h
++++ b/src/llama-arch.h
+@@ -507,6 +507,8 @@ enum llm_kv {
+     LLM_KV_DFLASH_SELECTOR_TOP_K,
+     LLM_KV_DFLASH_SELECTOR_SOFTCAP_AFTER_CORRECTION,
+     LLM_KV_DFLASH_HAS_MARKOV_CONTEXT,
++    LLM_KV_DFLASH_TARGET_FEATURE,
++    LLM_KV_DFLASH_TARGET_FEATURE_SOURCE,
+     LLM_KV_LILICORR_HIDDEN_SIZE,
+     LLM_KV_LILICORR_CANDIDATE_TOPK,
+     LLM_KV_LILICORR_NUM_HEADS,
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 8de28ed..595b4c0 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1464,6 +1464,13 @@ void llama_context::set_embeddings_layer_inp_dev(bool value) {
+     layer_inp_dev_alloc();
+ }
+ 
++void llama_context::set_embeddings_layer_inp_hc_mixed(bool value) {
++    if (cparams.embeddings_layer_inp_hc_mixed != value) {
++        cparams.embeddings_layer_inp_hc_mixed = value;
++        sched_need_reserve = true;
++    }
++}
++
+ bool llama_context::supports_embd_row() const {
+     // the DFlash/DSpark decoder graphs read the device buffer
+     if (model.arch != LLM_ARCH_DFLASH) {
+@@ -4783,6 +4790,10 @@ void llama_set_embeddings_layer_inp_dev(llama_context * ctx, bool value) {
+     ctx->set_embeddings_layer_inp_dev(value);
+ }
+ 
++void llama_set_embeddings_layer_inp_hc_mixed(llama_context * ctx, bool value) {
++    ctx->set_embeddings_layer_inp_hc_mixed(value);
++}
++
+ bool llama_supports_embd_row(const llama_context * ctx) {
+     return ctx->supports_embd_row();
+ }
+diff --git a/src/llama-context.h b/src/llama-context.h
+index e7ababe..4a46551 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -125,6 +125,7 @@ struct llama_context {
+     void set_embeddings_nextn(bool value, bool masked);
+     void set_embeddings_layer_inp(uint32_t lid, bool enable);
+     void set_embeddings_layer_inp_dev(bool value);
++    void set_embeddings_layer_inp_hc_mixed(bool value);
+ 
+     // whether decode accepts entries whose embd is a row of ctx_other's layer input device buffer
+     bool supports_embd_row() const;
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index d1e7e12..867172b 100644
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -61,6 +61,7 @@ struct llama_cparams {
+ 
+     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
+     bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host
++    bool embeddings_layer_inp_hc_mixed = false; // DFlash: use hc_mixed (attn_mix.cur) instead of hc_stream_mean
+     bool embeddings_nextn_dev;     // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()
+ 
+     enum llama_context_type ctx_type;
+diff --git a/src/llama-hparams.h b/src/llama-hparams.h
+index bc93fe5..6241a29 100644
+--- a/src/llama-hparams.h
++++ b/src/llama-hparams.h
+@@ -309,6 +309,7 @@ struct llama_hparams {
+     uint32_t dflash_selector_rank    = 0;
+     uint32_t dflash_selector_top_k   = 0;
+     bool     dflash_softcap_post     = false; // DFlash2 softcaps the selector scores instead of the logits
++    bool     dflash_hc_mixed        = false; // the drafter was trained on hc_mixed features (attn_mix.cur)
+     bool     dspark_f_rnn            = false; // rnn markov head reads f_rnn from embd_state
+     uint32_t lilicorr_hidden_size    = 0;
+     uint32_t lilicorr_candidate_topk = 0;
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 4de6e71..911e65f 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -3741,6 +3741,10 @@ int32_t llama_model_dflash_selector_top_k(const llama_model * model) {
+     return model->hparams.dflash_selector_top_k;
+ }
+ 
++bool llama_model_dflash_hc_mixed(const llama_model * model) {
++    return model->hparams.dflash_hc_mixed;
++}
++
+ int32_t llama_model_n_head(const llama_model * model) {
+     return model->hparams.n_head();
+ }
+diff --git a/src/models/dflash.cpp b/src/models/dflash.cpp
+index 04749df..d296920 100644
+--- a/src/models/dflash.cpp
++++ b/src/models/dflash.cpp
+@@ -59,14 +59,43 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
+ 
+     hparams.n_embd_inp_enc_impl = (uint32_t) target_layer_ids.size() * hparams.n_embd;
+ 
+-    std::string layers;
+-    const char * sep = "";
+-    for (const auto id : target_layer_ids) {
+-        layers += sep;
+-        layers += std::to_string(id);
+-        sep = ", ";
+-    }
+-    LLAMA_LOG_INFO("%s: DFlash extract_layers = [%s]\n", __func__, layers.c_str());
++    {
++        std::string layers;
++        const char * sep = "";
++        for (const auto id : target_layer_ids) {
++            layers += sep;
++            layers += std::to_string(id);
++            sep = ", ";
++        }
++        LLAMA_LOG_INFO("%s: DFlash extract_layers = [%s]\n", __func__, layers.c_str());
++    }
++
++    std::string target_feature;
++    if (ml.get_key(LLM_KV_DFLASH_TARGET_FEATURE, target_feature, false) && !target_feature.empty()) {
++        LLAMA_LOG_INFO("%s: DFlash target_feature (GGUF) = '%s'\n", __func__, target_feature.c_str());
++        if (target_feature != "hc_mean" && target_feature != "hc_mixed" && target_feature != "hc_stream_mean" && target_feature != "attn_mix") {
++            LLAMA_LOG_WARN("%s: unknown DFlash target_feature '%s'\n", __func__, target_feature.c_str());
++        }
++    }
++
++    std::string feature_source;
++    if (!ml.get_key(LLM_KV_DFLASH_TARGET_FEATURE_SOURCE, feature_source, false) || feature_source.empty()) {
++        const char * env = std::getenv("ARCINT_DFLASH_FEATURE_SOURCE");
++        if (env && *env) feature_source = env;
++    }
++    if (feature_source.empty() && target_feature == "hc_mixed") {
++        feature_source = "attn_mix";
++        LLAMA_LOG_INFO("%s: DFlash target_feature=hc_mixed -> feature_source=attn_mix\n", __func__);
++    }
++    if (!feature_source.empty()) {
++        if (feature_source == "mean" || feature_source == "attn_mix") {
++            LLAMA_LOG_INFO("%s: DFlash feature_source = '%s'\n", __func__, feature_source.c_str());
++            if (feature_source == "attn_mix") hparams.dflash_hc_mixed = true;
++        } else {
++            LLAMA_LOG_WARN("%s: unknown DFlash feature_source '%s'; the env switch ARCINT_DFLASH_FEATURE_SOURCE accepts 'mean' or 'attn_mix'\n",
++                           __func__, feature_source.c_str());
++        }
++    }
+ 
+     ml.get_key(LLM_KV_HYPER_CONNECTION_COUNT, hparams.dsv4_hc_mult, false);
+     if (hparams.dsv4_hc_mult > 0) {
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index e88a12e..2d65b9e 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -505,7 +505,8 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+     ggml_build_forward_expand(gf, res_hc);
+ 
+     for (int il = 0; il < n_layer; ++il) {
+-        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
++        const bool want_layer_inp = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
++        if (want_layer_inp && !cparams.embeddings_layer_inp_hc_mixed) {
+             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
+             cb(res->t_layer_inp[il], "layer_inp", il);
+             ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+@@ -522,6 +523,12 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+                 model.layers[il].hc_attn_inject,
+                 model.layers[il].hc_attn_down_inject,
+                 il);
++        if (want_layer_inp && cparams.embeddings_layer_inp_hc_mixed) {
++            res->t_layer_inp[il] = attn_mix.cur;
++            cb(res->t_layer_inp[il], "layer_inp", il);
++            ggml_build_forward_expand(gf, res->t_layer_inp[il]);
++        }
++
+         ggml_tensor * cur = attn_mix.cur;
+ 
+         ggml_build_forward_expand(gf, cur);
