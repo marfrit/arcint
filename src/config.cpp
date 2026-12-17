@@ -1344,7 +1344,7 @@ ArgParse parse_args(int argc, char** argv, Config& cfg) {
             card_only += ", --llama-dory-loops/-kv/-max-loops";
         if (cfg.llama_mtp > 0 || !cfg.llama_mtp_vocab.empty() || !cfg.llama_mtp_gguf.empty() ||
             cfg.llama_mtp_min_p > 0.0 || cfg.llama_mtp_policy || !cfg.llama_mtp_cost_seed.empty() ||
-            cfg.llama_mtp_depth_max > 0 || cfg.llama_dflash_on() || cfg.llama_dflash > 0)
+            cfg.llama_mtp_depth_max > 0 || false /* CPU repro: dflash on CPU */ || false)
             card_only += ", --llama-mtp / --llama-dflash (a drafter on the card)";
         if (cfg.tts || !cfg.tts_profiles.empty() || cfg.tts_lang != "de" || cfg.tts_gen_device != "gpu")
             card_only += ", --tts (-profiles, -lang, -gen-device)";
