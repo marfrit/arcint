@@ -20,6 +20,8 @@ point into `DESIGN.md` at the tag `openvino-history` (`docs/history.md`).
 
 ## Unreleased
 
+## 1.9.5 — 2026-12-17
+
 Laminar decode (the xe-gap campaign's step pipeline, 0518-0568): the host gap between launches of a Qwen4 decode step
 is reduced by fusing more of the graph into fewer, wider launches — the CVT producer epilogue, the pooled indexer
 with norm and rope, the grouped GDN layer glue, the sparse flash attention levers, the K-quant column fusions, and
@@ -28,7 +30,8 @@ silu, the F32 skinny GEMM tiles for the router and the shared expert, and the hc
 a prompt batch. The env switches GGML_OPENCL_CVT_FUSE=7, GGML_OPENCL_HC_NORM_ROW=1 and GGML_OPENCL_F32MM_BM=1 are
 new and default off (production units set them). FIX: hc arch's embedding rows are n_embd_out wide, not n_embd; a
 model with hc > 1 crashed with `--embedding --pooling none` (0572). The verify-column Q8_0 flat product
-(0574-0577, opt-in via GGML_OPENCL_MV_Q8_MC=1; +56 % decode ms/tok on the B70, default-off).
+(0574-0577) is opt-in via `GGML_OPENCL_MV_Q8_MC=1` and off by default: the switch's arm is the slower one, +56 %
+decode ms/tok at MTP=2 on the Arc Pro B70 (13.4 against 8.6 ms/tok), so it is not to be enabled on a unit.
 
 The embeddings surface: `POST /v1/embeddings` in the OpenAI shape and `POST /embeddings` in llama.cpp's own, both
 behind `--embedding` and both refused with llama.cpp server's own 501 without it. `--pooling {none,mean,cls,last}` and
