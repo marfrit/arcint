@@ -1,3 +1,5 @@
+#!/usr/bin/env python3
+''''echo "this cell runs under python3, not a shell: nothing in this file is shell text" >&2; exit 1 # '''
 """The attribution lint: its two rules, and the tree it runs on.
 
 tools/patch_attribution_lint.py holds a patch to two things - a Co-Authored-By trailer in its
@@ -16,7 +18,7 @@ so each rule has a case that fails when the rule is dropped:
 
 The last cell runs the lint on this tree: the frozen baseline plus whatever the series carries.
 It is the cell that fails when a patch lands without a trailer or with a contradictory one.
-Standard library only (the recipe's `ctest -L unit` has python3 and nothing else).
+Standard library only (the recipe's 'ctest -L unit' has python3 and nothing else).
 """
 import subprocess
 import sys

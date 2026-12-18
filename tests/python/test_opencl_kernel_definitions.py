@@ -1,21 +1,23 @@
-"""Two `kernel void` definitions of one name in one .cl file, under guards that can both hold.
+#!/usr/bin/env python3
+''''echo "this cell runs under python3, not a shell: nothing in this file is shell text" >&2; exit 1 # '''
+"""Two 'kernel void' definitions of one name in one .cl file, under guards that can both hold.
 
 An OpenCL program is one translation unit per .cl file, so a second definition of a kernel name
 in the same file is a compile error ("conflicting types") - and the host sees it as a kernel that
 was not built: build_program_from_source_optional returns null, the caller falls back with
 built=0, and nothing that reads the launch table can tell an unbuilt arm from a lean one. The
-guards are what makes it invisible to a reader: one definition sits under `#ifdef INTEL_GPU`, the
-other under `#if defined(INTEL_GPU) && defined(FLAT_MC_NC)`, and each is correct in the build that
+guards are what makes it invisible to a reader: one definition sits under '#ifdef INTEL_GPU', the
+other under '#if defined(INTEL_GPU) && defined(FLAT_MC_NC)', and each is correct in the build that
 sees only itself.
 
 This cell parses the #if structure of every kernels/*.cl of the applied tree (LLAMA_SRC), records
 the conjunction of the guards a definition sits under, and fails when two definitions of one name
 have guards that are satisfiable together. Negated frames (#else, #elif) are tracked, so the
-pick-one forms (`#ifdef X` / `#else`) and the value forms (`#if S == 8` / `#elif S == 16`) do not
+pick-one forms ('#ifdef X' / '#else') and the value forms ('#if S == 8' / '#elif S == 16') do not
 report.
 
 What it does not do, and says so: it is a guard-algebra check, not a preprocessor. A condition it
-cannot read (a `||`, a function-like macro, an arithmetic expression) contributes no constraint and
+cannot read (a '||', a function-like macro, an arithmetic expression) contributes no constraint and
 is counted in the summary, so it can only make this check more suspicious, never less: a
 definition under an unread condition is treated as satisfiable and can therefore be reported as a
 conflict, which a human then rules on. It compiles nothing and needs no card.
@@ -87,7 +89,7 @@ def parse_condition(expr):
 def negate(literals):
     """the negation of a parsed conjunction, as literals (De Morgan: a disjunction of negations).
 
-    The frames only need it for the shapes that occur: #else of `#ifdef X`, #else of `#if X == N`.
+    The frames only need it for the shapes that occur: #else of '#ifdef X', #else of '#if X == N'.
     A conjunction with more than one literal is negated to the empty constraint set (unread), which
     can only widen satisfiability.
     """
@@ -146,7 +148,7 @@ def definitions(path):
     """[(name, line, guard_text, literals, opaque)] for one .cl file."""
     out = []
     frames = []   # each: {"text": str, "literals": [...], "negations": [...]}
-    in_macro = False   # a #define's backslash-continued body: its `kernel void NAME(` is a template
+    in_macro = False   # a #define's backslash-continued body: its 'kernel void NAME(' is a template
     for lineno, line in enumerate(path.read_text(errors="replace").split("\n"), 1):
         if in_macro:
             in_macro = line.rstrip().endswith("\\")
