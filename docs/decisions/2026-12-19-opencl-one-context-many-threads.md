@@ -15,12 +15,14 @@ heads 2 of 8 and 1 of 8, and all of them 0 of 2 at `-j 1`. The aborts carry no `
 heads, so the release-of-a-live-kernel that an earlier window printed is one outcome of the concurrency, not its
 definition.
 
-**The three serialisations.**
+**The serialisations (the review round added the second and third row's second half, the fourth row).**
 
 | what | where | why |
 |---|---|---|
-| the first touch of the device's backend context | `dev_ctx->init_mu` in `ggml_cl_init` | a plain `if` let two threads build two contexts (and every kernel twice) on one device; the loser's context was orphaned while its thread kept using it |
-| the lazy kernel build | `backend_ctx->kernels_mu` in `load_cl_kernels`; the loaded flag is read inside the lock | the build writes the context's program and kernel members, which every backend of the device reads; the flag alone was read outside any lock |
+| the first touch of the device's backend context | `dev_ctx->init_mu` in `ggml_cl_init`, **always taken** (no unlocked fast path) | a plain `if` let two threads build two contexts (and every kernel twice) on one device; an unlocked fast path over a field another thread writes is also a formal data race, and one uncontended mutex per backend-handle creation is not a hot path |
+| the lazy kernel build | `backend_ctx->kernels_mu` in `load_cl_kernels` **and in `load_cl_kernels_argsort`**, the loaded flag read inside the lock | both builds write the context's program and kernel members, which every backend of the device reads; `load_cl_kernels_argsort` is called from `ggml_opencl_supports_op` (outside the dispatch lock) and from the ARGSORT op (inside it) |
+| the program cache's check-and-init | `backend_ctx->kernels_mu`, held for the check and the assignment only and **released before** `load_cl_kernels` | two first buffer allocations could both assign the cache struct while another thread was inside the build reading it; the build takes the same lock itself, so a nested take would deadlock |
+| the flash-attention variants' leaf builders | `backend_ctx->kernels_mu` in `ggml_opencl_ensure_fa_dpas_512` and `ggml_opencl_ensure_fa_variant` | they check and mutate the shared kernel maps and read the loaded flag; the guard is a leaf (nothing inside calls `load_cl_kernels` or another locked function), so which kernels are built and when is unchanged |
 | one graph's dispatch | `backend_ctx->dispatch_mu` in `ggml_backend_opencl_graph_compute` | the dispatch sets the arguments of the context's kernel objects per launch, so two graphs at once handed each other's pointers to the kernels: wrong results and stores outside the output |
 
 The kq2d tuning loop now releases the slot value it read (`k_old`) instead of whatever is in the slot afterwards.
@@ -36,6 +38,32 @@ serialization instead of corruption, which is the intended trade.
 same launches in the same order, so its numerics are unchanged; the quality gate's speed A/B against the prior
 release measures the uncontended lock.
 
+**The final lock order.** `dispatch_mu` -> `kernels_mu`; `init_mu` is taken alone and nests with nothing; nothing
+takes any pair the other way round. The edges, completely:
+
+* `ggml_backend_opencl_graph_compute` takes `dispatch_mu`, and reaches `kernels_mu` through the op paths
+  (`load_cl_kernels`, `load_cl_kernels_argsort`, the two flash-attention leaf builders, every op that builds on
+  first use);
+* `ggml_opencl_supports_op` takes `kernels_mu` directly, with no dispatch lock held;
+* `ggml_backend_opencl_buffer_type_alloc_buffer` takes `kernels_mu` for the cache check-and-init, releases it, and
+  then calls `load_cl_kernels` which takes it again - sequential, never nested;
+* `load_cl_kernels` and `load_cl_kernels_argsort` hold `kernels_mu` and call nothing that takes `dispatch_mu`,
+  `init_mu` or `kernels_mu` again (`load_cl_kernels_argsort` is not called from `load_cl_kernels`: checked in the
+  applied tree, no call site inside that function);
+* `ggml_cl_init` holds `init_mu` only, and builds no kernels (the `load_cl_kernels` call in it is commented out).
+
 **What is not covered.** `ref_count` and teardown (`ggml_cl_free`) stay unsynchronized: a backend is freed after its
 own work has finished, and the device context outlives every backend. A host that frees a backend while another
 thread computes on the same device context is outside what this record claims.
+
+**Unlocked readers of `dev_ctx->backend_ctx` outside `ggml_cl_init`.** The field is read without a lock in
+`ggml_opencl_supports_op`, in `sync_with_other_backends` and in several buffer functions. Those reads are
+pre-existing and are **not** made safe by this patch: it serialises the creation, not those readers. A caller that
+races one of them against the first creation of a context is outside the claim. They were left alone on purpose - a
+rework of every reader (or making the field atomic and re-checking each reading site's expectations) is a wider
+change than this release takes.
+
+**The side-entry host APIs.** `ggml_backend_opencl_argmax_async`, the `get_tensors_async` paths, `lend_*` and
+`set_tensor_slices` do not take `dispatch_mu`. The claim of this record is therefore: **one graph / one slot at a
+time** on a context; those APIs were not audited, and a host that uses them concurrently with a graph compute is
+outside it.
