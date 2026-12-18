@@ -88,7 +88,7 @@ index 7dd7e5c..3d9d0fe 100644
      { "mv_pair_glu", "[[\"MUL_MAT\",\"MUL_MAT\",\"SWIGLU\"]]", "GGML_OPENCL_FUSE_MV_PAIR_GLU (default on; 0 turns it off)" },
      { "moe_gu", "[[\"MUL_MAT_ID\",\"MUL_MAT_ID\",\"SWIGLU\"]]", "GGML_OPENCL_FUSE_MOE_GU (default on; 0 turns it off)" },
      { "mv_f16_pair", "[[\"MUL_MAT\",\"MUL_MAT\"]]", "GGML_OPENCL_FUSE_MV_F16_PAIR (default on; 0 turns it off)" },
-+    { "gdn_conv_norm", "[[\"CONCAT\",\"CPY\",\"SSM_CONV\",\"SILU\",\"RMS_NORM\",\"SCALE\",\"RMS_NORM\",\"SCALE\"]]", "GGML_OPENCL_FUSE_GDN_CONV=2 (default off: the lever is opt-in; 1 takes the conv alone, the q and k norms stay out)" },
++    { "gdn_conv_norm", "[[\"CONCAT\",\"CPY\",\"SSM_CONV\",\"SILU\",\"RMS_NORM\",\"SCALE\",\"RMS_NORM\",\"SCALE\"]]", "GGML_OPENCL_FUSE_GDN_CONV (default on; 0 turns it off; 1 takes the conv alone, the q and k norms stay out)" },
  };
  
  static inline const ggml_cl_fusion_desc * ggml_cl_fusion_table(void) {
@@ -1127,7 +1127,7 @@ index 09b33e8..fc643c8 100644
      { "mv_pair_glu", "[[\"MUL_MAT\",\"MUL_MAT\",\"SWIGLU\"]]", "GGML_OPENCL_FUSE_MV_PAIR_GLU (default on; 0 turns it off)" },
      { "moe_gu", "[[\"MUL_MAT_ID\",\"MUL_MAT_ID\",\"SWIGLU\"]]", "GGML_OPENCL_FUSE_MOE_GU (default on; 0 turns it off)" },
      { "mv_f16_pair", "[[\"MUL_MAT\",\"MUL_MAT\"]]", "GGML_OPENCL_FUSE_MV_F16_PAIR (default on; 0 turns it off)" },
-+    { "gdn_conv_norm", "[[\"CONCAT\",\"CPY\",\"SSM_CONV\",\"SILU\",\"RMS_NORM\",\"SCALE\",\"RMS_NORM\",\"SCALE\"]]", "GGML_OPENCL_FUSE_GDN_CONV=2 (default off: the lever is opt-in; 1 takes the conv alone, the q and k norms stay out)" },
++    { "gdn_conv_norm", "[[\"CONCAT\",\"CPY\",\"SSM_CONV\",\"SILU\",\"RMS_NORM\",\"SCALE\",\"RMS_NORM\",\"SCALE\"]]", "GGML_OPENCL_FUSE_GDN_CONV (default on; 0 turns it off; 1 takes the conv alone, the q and k norms stay out)" },
  };
  
  // the id a name has in this table: the checks name a fusion, never a number
