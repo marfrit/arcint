@@ -10,14 +10,35 @@ kill switch and 1/2/11 keep the modes G1 measured. Levers with a tree
 condition (KQ_RL, FUSE_TOPK_QUANT, FUSE_ROUTER_TOPK, FUSE_MOE_GU_IQ, !sg8)
 stay default-on but gated by that condition.
 
+The fusion table's row for the GDN glue (0528) moves with this: its switch text says
+the lever's shipped default, and the rule test's f0 is the production Intel build, so the
+row is on there and the 0049 mask's row names it beside the other three the mask carries.
+
 Co-Authored-By: pi ds41-flash-mid
+Co-Authored-By: [$] qwenplan/deepseek-v4.1-flash
+
 
 ---
- ggml/src/ggml-opencl/ggml-opencl.cpp | 158 +++++++++++++++++++----------------
- 1 file changed, 84 insertions(+), 74 deletions(-)
+ ggml/src/ggml-opencl/ggml-opencl-fusions.h |   2 +-
+ ggml/src/ggml-opencl/ggml-opencl.cpp       | 158 +++++++++++++++--------------
+ tests/test-opencl-fusions.cpp              |  12 +--
+ 3 files changed, 90 insertions(+), 82 deletions(-)
 
+diff --git a/ggml/src/ggml-opencl/ggml-opencl-fusions.h b/ggml/src/ggml-opencl/ggml-opencl-fusions.h
+index 3d9d0fe..808916c 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl-fusions.h
++++ b/ggml/src/ggml-opencl/ggml-opencl-fusions.h
+@@ -94,7 +94,7 @@ static const ggml_cl_fusion_desc ggml_cl_fusion_descs[GGML_CL_FUSION_COUNT] = {
+     { "mv_pair_glu", "[[\"MUL_MAT\",\"MUL_MAT\",\"SWIGLU\"]]", "GGML_OPENCL_FUSE_MV_PAIR_GLU (default on; 0 turns it off)" },
+     { "moe_gu", "[[\"MUL_MAT_ID\",\"MUL_MAT_ID\",\"SWIGLU\"]]", "GGML_OPENCL_FUSE_MOE_GU (default on; 0 turns it off)" },
+     { "mv_f16_pair", "[[\"MUL_MAT\",\"MUL_MAT\"]]", "GGML_OPENCL_FUSE_MV_F16_PAIR (default on; 0 turns it off)" },
+-    { "gdn_conv_norm", "[[\"CONCAT\",\"CPY\",\"SSM_CONV\",\"SILU\",\"RMS_NORM\",\"SCALE\",\"RMS_NORM\",\"SCALE\"]]", "GGML_OPENCL_FUSE_GDN_CONV=2 (default off: the lever is opt-in; 1 takes the conv alone, the q and k norms stay out)" },
++    { "gdn_conv_norm", "[[\"CONCAT\",\"CPY\",\"SSM_CONV\",\"SILU\",\"RMS_NORM\",\"SCALE\",\"RMS_NORM\",\"SCALE\"]]", "GGML_OPENCL_FUSE_GDN_CONV (default on; 0 turns it off; 1 takes the conv alone, the q and k norms stay out)" },
+ };
+ 
+ static inline const ggml_cl_fusion_desc * ggml_cl_fusion_table(void) {
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 9fab0ae..0219277 100644
+index 552bacb..04acde1 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
 @@ -161,6 +161,37 @@ static thread_local struct ggml_cl_breadcrumb * g_cl_bc = NULL;
@@ -317,7 +338,7 @@ index 9fab0ae..0219277 100644
          if (const char * env = getenv("GGML_OPENCL_R5G_VERIFY")) {
              backend_ctx->r5g_verify = atoi(env) != 0;
          }
-@@ -20495,8 +20506,7 @@ static void ggml_cl_ftrace_graph_end (ggml_backend_opencl_context * ctx, const s
+@@ -20505,8 +20516,7 @@ static void ggml_cl_ftrace_graph_end (ggml_backend_opencl_context * ctx, const s
  //   GGML_OPENCL_TOPK_SLM=1           TOP_K: kernel_top_k_f32_v2 with the row's keys in local memory
  // <switch>_CHECK=1 for each of them: the lever's launch and today's chain on the same inputs, a line a site (GREEN / RED)
  static bool ggml_cl_r5a_on(const char * name) {
@@ -327,6 +348,56 @@ index 9fab0ae..0219277 100644
  }
  static bool ggml_cl_mul_mat_can_use_fwht(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * op);
  static bool ggml_cl_r5a_q8_flat(const ggml_tensor * src0);   // a q8_0 tensor set_tensor flattened (a weight), not ggml's blocks
--- 
-2.39.5
-
+diff --git a/tests/test-opencl-fusions.cpp b/tests/test-opencl-fusions.cpp
+index fc643c8..c37daf9 100644
+--- a/tests/test-opencl-fusions.cpp
++++ b/tests/test-opencl-fusions.cpp
+@@ -93,7 +93,7 @@ static const expect k_expect[GGML_CL_FUSION_COUNT] = {
+     { "mv_pair_glu", "[[\"MUL_MAT\",\"MUL_MAT\",\"SWIGLU\"]]", "GGML_OPENCL_FUSE_MV_PAIR_GLU (default on; 0 turns it off)" },
+     { "moe_gu", "[[\"MUL_MAT_ID\",\"MUL_MAT_ID\",\"SWIGLU\"]]", "GGML_OPENCL_FUSE_MOE_GU (default on; 0 turns it off)" },
+     { "mv_f16_pair", "[[\"MUL_MAT\",\"MUL_MAT\"]]", "GGML_OPENCL_FUSE_MV_F16_PAIR (default on; 0 turns it off)" },
+-    { "gdn_conv_norm", "[[\"CONCAT\",\"CPY\",\"SSM_CONV\",\"SILU\",\"RMS_NORM\",\"SCALE\",\"RMS_NORM\",\"SCALE\"]]", "GGML_OPENCL_FUSE_GDN_CONV=2 (default off: the lever is opt-in; 1 takes the conv alone, the q and k norms stay out)" },
++    { "gdn_conv_norm", "[[\"CONCAT\",\"CPY\",\"SSM_CONV\",\"SILU\",\"RMS_NORM\",\"SCALE\",\"RMS_NORM\",\"SCALE\"]]", "GGML_OPENCL_FUSE_GDN_CONV (default on; 0 turns it off; 1 takes the conv alone, the q and k norms stay out)" },
+ };
+ 
+ // the id a name has in this table: the checks name a fusion, never a number
+@@ -166,7 +166,7 @@ static ggml_cl_fusion_facts f0(void) {
+     f.off_mv_f16_pair      = false;
+     f.nok_mv_f16_pair      = false;
+ 
+-    f.fuse_gdn_conv        = 0;       // opt-in (0528)
++    f.fuse_gdn_conv        = 2;       // the lever's shipped default (0568)
+     f.nok_gdn_conv_norm    = false;
+ 
+     return f;
+@@ -186,9 +186,6 @@ static want f0_want(int id) {
+     if (std::strcmp(name, "mul_mat_glu") == 0) {
+         return { GGML_FTRACE_FUSION_DOWNGRADED, "path=fallback reason=not-built what=mul_mat_glu" };
+     }
+-    if (std::strcmp(name, "gdn_conv_norm") == 0) {
+-        return { GGML_FTRACE_FUSION_OFF, "opt-in: GGML_OPENCL_FUSE_GDN_CONV=2 turns it on" };
+-    }
+ 
+     return { GGML_FTRACE_FUSION_ON, nullptr };
+ }
+@@ -577,7 +574,7 @@ static void test_state(void) {
+         expect_state("S26", f, e, 1, 1);
+     }
+ 
+-    // S27: the 0049 mask empty: its three fusions, each by its own bit
++    // S27: the 0049 mask empty: its four fusions, each by its own bit
+     {
+         ggml_cl_fusion_facts f = f0();
+ 
+@@ -587,9 +584,10 @@ static void test_state(void) {
+             OFF("sigmoid_mul", "GGML_OPENCL_FUSE_0049 bit 4 clear"),
+             OFF("ssm_conv_silu", "GGML_OPENCL_FUSE_0049 bit 2 clear"),
+             OFF("rms_norm_scale", "GGML_OPENCL_FUSE_0049 bit 1 clear"),
++            OFF("gdn_conv_norm", "GGML_OPENCL_FUSE_0049 bit 2 clear"),
+         };
+ 
+-        expect_state("S27", f, e, 3, 1);
++        expect_state("S27", f, e, 4, 1);
+     }
+ 
+     // S28: the sigmoid-mul kernel not built
