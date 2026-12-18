@@ -8,9 +8,10 @@ sub-groups one K slice each, for the multi-column kernel's column window; the sl
 local memory and are added in slice order, so per (row, column) the operations and their order are the
 rowsplit kernel's.
 
-GGML_OPENCL_MV_Q8_ROWSPLIT_MC (default 1, =0 disables) takes it when the one-column path would split at 2
+GGML_OPENCL_MV_Q8_ROWSPLIT_MC (default off, =1 enables) takes it when the one-column path would split at 2
 slices or more; with GGML_OPENCL_MV_Q8_FLAT_MC_CHECK=1 the compare's reference is the rowsplit kernel a
-column.
+column. The sums are the rowsplit kernel's by construction, but that identity is recorded at the kernel and
+not on the served path (no KL or greedy-token row), so the switch stays off.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>
@@ -28,11 +29,11 @@ index 6b413b7..d76c991 100644
      int mv_q8_flat_mc = 8, mv_q8_flat_mc_grf = 1, mv_q8_flat_mc_check = 0;
      std::string mv_q8_flat_src, mv_q8_flat_opts;
      std::map<int, cl_kernel> mv_q8_flat_mc_kernels;   // key: columns * 2 + block-read build
-+    // df2: GGML_OPENCL_MV_Q8_ROWSPLIT_MC=1 (with _FLAT_MC): a product whose one-column form sums K in slices
++    // df2: GGML_OPENCL_MV_Q8_ROWSPLIT_MC (default 0; =1, with _FLAT_MC): a product whose one-column form sums K in slices
 +    // (ggml_cl_mv_short_slices >= 2) runs kernel_mul_mv_q8_0_f32_rowsplit_mc at that slice count: the sums of
 +    // the ONE-COLUMN path per column (kernel_mul_mv_q8_0_f32_rowsplit), not the per-column flat kernel's.
 +    // With _FLAT_MC_CHECK=1 the reference of the compare is the rowsplit kernel a column.
-+    int mv_q8_rowsplit_mc = 1;
++    int mv_q8_rowsplit_mc = 0;
 +    std::map<int, cl_kernel> mv_q8_rowsplit_mc_kernels;
      long mv_q8_flat_mc_n = 0, mv_q8_flat_mc_checked = 0, mv_q8_flat_mc_bad = 0;
      // round 3: the expert matvec's second build (GGML_OPENCL_KQ_ID_NSG sub-groups a work-group,
