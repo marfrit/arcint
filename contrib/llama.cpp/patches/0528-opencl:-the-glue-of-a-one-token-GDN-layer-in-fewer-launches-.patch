@@ -97,7 +97,7 @@ index 7dd7e5c..3d9d0fe 100644
              down = f->nok_mv_f16_pair ? "path=fallback reason=not-built what=mv_f16_pair" : nullptr;
              break;
 +        case 32:  // gdn_conv_norm: the one-token GDN layer's glue and the q and k norms in one launch
-+            off  = f->fuse_gdn_conv == 0   ? "opt-in: GGML_OPENCL_FUSE_GDN_CONV=2 turns it on" :
++            off  = f->fuse_gdn_conv == 0   ? "switched off by GGML_OPENCL_FUSE_GDN_CONV (default 2)" :
 +                   f->fuse_gdn_conv == 1   ? "GGML_OPENCL_FUSE_GDN_CONV=1 takes the conv alone: the norms stay out" :
 +                   !(f->fuse_0049 & 2)     ? "GGML_OPENCL_FUSE_0049 bit 2 clear" : nullptr;
 +            down = f->nok_gdn_conv_norm ? "path=fallback reason=not-built what=gdn_conv_norm" : nullptr;
@@ -1135,7 +1135,7 @@ index 09b33e8..fc643c8 100644
      f.off_mv_f16_pair      = false;
      f.nok_mv_f16_pair      = false;
  
-+    f.fuse_gdn_conv        = 0;       // opt-in (0528)
++    f.fuse_gdn_conv        = 0;       // the switch off: the shipped default is 2 (0568)
 +    f.nok_gdn_conv_norm    = false;
 +
      return f;
@@ -1146,7 +1146,7 @@ index 09b33e8..fc643c8 100644
          return { GGML_FTRACE_FUSION_DOWNGRADED, "path=fallback reason=not-built what=mul_mat_glu" };
      }
 +    if (std::strcmp(name, "gdn_conv_norm") == 0) {
-+        return { GGML_FTRACE_FUSION_OFF, "opt-in: GGML_OPENCL_FUSE_GDN_CONV=2 turns it on" };
++        return { GGML_FTRACE_FUSION_OFF, "switched off by GGML_OPENCL_FUSE_GDN_CONV (default 2)" };
 +    }
  
      return { GGML_FTRACE_FUSION_ON, nullptr };
