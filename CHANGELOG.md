@@ -20,6 +20,15 @@ point into `DESIGN.md` at the tag `openvino-history` (`docs/history.md`).
 
 ## Unreleased
 
+CONCURRENCY (OpenCL): one backend context per device is shared by every backend handle of that device, so two
+threads of one process (a test harness with `-j N`, a host that opens the device twice) reached the same kernel
+objects, the same argument state and the same queue unsynchronized: the first touch could build two contexts, the
+lazy kernel build was guarded by a plain flag, the kq2d tuning loop released the slot it found, and `graph_compute`
+set shared kernels' arguments per launch. The first touch, the lazy build and one graph's dispatch are now
+serialized and the kq2d slots are swapped local-then-assign (`0583`). A unit runs one slot and one graph at a time,
+so the locks are uncontended on the served path; no default, switch, lever or env name changes.
+Record: `docs/decisions/2026-12-19-opencl-one-context-many-threads.md`.
+
 DEFAULT (OpenCL): the levers under audit ship off unless a proof is on record — the nine decode levers the
 intake-laminar gate kept opt-in and the prefill levers (the conversion fusion, the F32 tile lever — two switches — and
 the hc row block), per `docs/decisions/2026-12-18-audited-levers-off-unless-proven.md`. A unit that wants a fused path
