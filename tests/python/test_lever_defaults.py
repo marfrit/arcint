@@ -7,8 +7,9 @@ measured to gain speed with correctness intact: token parity on the served promp
 more than 0.03 nats worse than the baseline arm on the decode path. The proof is a section of the
 decision record (docs/decisions/2026-12-18-audited-levers-off-unless-proven.md) headed by the
 switch name, stating that measurement, and naming a record of it - and that record is read: it has
-to exist in this tree, it has to name the switch itself, and it has to carry the measurement line.
-The decision record cannot be its own proof. A pin turned on without such a section is a finding,
+to resolve inside this tree, it must not be the decision record itself, and it must carry a section
+of its own headed by the switch with the parity statement and the KL figure in it. A file that
+merely mentions the switch somewhere is not a proof. A pin turned on without such a section is a finding,
 and so is a section that does not resolve; the value here is "off until proven", never "off
 forever".
 
@@ -23,8 +24,9 @@ Two sets, kept apart on purpose:
     satisfy the off-unless-proven rule: the rule reads AUDITED only.
 
 A decode switch is read out of ggml_cl_lever_default, whose semantics are C's: the first matching
-row wins. The parser here therefore refuses a duplicate row, an inactive (commented) row and a row
-whose text it cannot parse, instead of silently taking one of them. A prefill switch is not in that
+row wins. The parser therefore reads only that function's body, on comment-stripped text, and
+refuses a duplicate row, an inactive (commented) row, a row whose text it cannot parse, and a
+preprocessor conditional over the table - a region it cannot account for is a failure, never a skip. A prefill switch is not in that
 table: it is read by a plain parse at its site, and the cell judges that parse - the getenv must be
 the only read of the switch, the statement that decides its value must be exactly the one recorded
 here (so an added operand cannot turn it on), and the variable it lands in may be assigned nowhere
@@ -52,7 +54,8 @@ PROOF_KL_LIMIT = 0.03
 PROOF_RULE = (
     "a proof is a section of docs/decisions/2026-12-18-audited-levers-off-unless-proven.md headed by "
     "the switch name, stating token parity and a mean KL no more than 0.03 nats worse than the "
-    "baseline arm on the decode path, and naming a record of that measurement that exists in this tree")
+    "baseline arm on the decode path, and naming a record that resolves inside this tree and carries a "
+    "section of its own for that switch with the same measurement")
 
 TABLE_RE = re.compile(r"static int ggml_cl_lever_default\(const char \* name\) \{(.*?)\n\}", re.S)
 ENTRY_RE = re.compile(r'\{\s*"([A-Z0-9_]+)"\s*,\s*(-?\d+)\s*\}')
@@ -268,43 +271,77 @@ def _strip_comments(text):
     return "".join(out), comments
 
 
-def _initializer(text):
-    """the text between the table's opening brace and its matching close."""
-    at = text.find("d[] = {")
-    if at < 0:
-        raise AssertionError("ggml_cl_lever_default's table initializer is not in ggml-opencl.cpp")
-    at = text.index("{", at)
+FUNCTION_RE = re.compile(r"static int ggml_cl_lever_default\s*\(\s*const char \*\s*name\s*\)\s*\{")
+
+
+def _function_body(text):
+    """ggml_cl_lever_default's body, comment-stripped, found by brace matching on that text.
+
+    Working on the stripped text is what makes a comment harmless: a brace inside one closes
+    nothing, and a decoy initializer inside one is not a table. The body is the only place a table
+    can live, so a row outside it is never read.
+    """
+    code, comments = _strip_comments(text)
+    m = FUNCTION_RE.search(code)
+    if m is None:
+        raise AssertionError("ggml_cl_lever_default is not in ggml-opencl.cpp")
+    start = code.index("{", m.start())
     depth = 0
-    for i in range(at, len(text)):
-        if text[i] == "{":
+    for i in range(start, len(code)):
+        if code[i] == "{":
             depth += 1
-        elif text[i] == "}":
+        elif code[i] == "}":
             depth -= 1
             if depth == 0:
-                return text[at + 1:i]
-    raise AssertionError("ggml_cl_lever_default's table initializer is not closed")
+                return code[start + 1:i], comments
+    raise AssertionError("ggml_cl_lever_default's body is not closed: the parse cannot tell where "
+                         "its table ends")
+
+
+def _initializer(body, comments):
+    """the text between the table's opening brace and its matching close, inside the body."""
+    at = body.find("d[] = {")
+    if at < 0:
+        raise AssertionError("ggml_cl_lever_default's table initializer is not in its body")
+    at = body.index("{", at)
+    depth = 0
+    for i in range(at, len(body)):
+        if body[i] == "{":
+            depth += 1
+        elif body[i] == "}":
+            depth -= 1
+            if depth == 0:
+                init = body[at + 1:i]
+                for comment in comments:
+                    for name in re.findall(r'"([A-Z0-9_]+)"\s*,\s*-?\d*', comment):
+                        if name in init or name in body:
+                            pass        # handled by the caller's commented-row rule below
+                return init, body[at:i + 1]
+    raise AssertionError("ggml_cl_lever_default's table initializer is not closed inside its body")
 
 
 def lever_table(text):
     """name -> shipped default of ggml_cl_lever_default, exactly as C resolves it.
 
-    C reads the initializer's entries in source order and returns the first row whose name
-    matches. So this parse strips the comments first (a commented row is not a row), requires
-    every entry of the initializer to be a row it can read (one it cannot read is a failure, never
-    a skip: C would not skip it either), and refuses a name twice - the table's answer would
-    depend on which row a reader took, and C's answer is the first.
+    C reads the initializer's entries in source order and returns the first row whose name matches.
+    This parse therefore reads only the function's own body, on comment-stripped text (a commented
+    row is not a row, and a decoy initializer in a comment is not a table), requires every entry of
+    the initializer to be a row it can read, refuses a name twice, and refuses a row hidden in a
+    comment or behind a preprocessor conditional - a region it cannot account for is not skipped.
     """
-    m = TABLE_RE.search(text)
-    if m is None:
-        raise AssertionError("ggml_cl_lever_default is not in ggml-opencl.cpp")
-    code, comments = _strip_comments(_initializer(text))
+    body, comments = _function_body(text)
     for comment in comments:
         for name, _value in ENTRY_RE.findall(comment):
             raise AssertionError("a commented row carries a lever default for %s: C does not read it, "
-                                 "so the shipped value would not be the one a reader sees" % name)
+                                 "so the shipped value is not the one a reader sees" % name)
+    if "#" in body:
+        raise AssertionError("ggml_cl_lever_default's body carries a preprocessor directive (%r): a "
+                             "conditional region over the table is not modelled, so the parse cannot "
+                             "say what C compiles" % body[body.index("#"):][:40].split("\n")[0])
+    init, _whole = _initializer(body, comments)
     values = {}
     entries, depth, current = [], 0, []
-    for ch in code:
+    for ch in init:
         if ch == "{":
             depth += 1
         if depth > 0:
@@ -318,7 +355,8 @@ def lever_table(text):
         m2 = re.fullmatch(r'\{\s*"([A-Z0-9_]+)"\s*,\s*(-?\d+)\s*\}\s*,?', entry.strip())
         if m2 is None:
             raise AssertionError("an entry of ggml_cl_lever_default cannot be read as a row: %r - a "
-                                 "row this parse skips could be a lever's shipped default" % norm(entry)[:70])
+                                 "row this parse skips could be a lever's shipped default"
+                                 % norm(entry)[:70])
         name, value = m2.group(1), int(m2.group(2))
         if name in values:
             raise AssertionError("ggml_cl_lever_default has more than one row for %s: C returns the "
@@ -438,47 +476,87 @@ def proof_sections(text):
 
 
 RECORD_PATH_RE = re.compile(r"[A-Za-z0-9_./+-]+\.(?:md|tsv|txt|json)")
+HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$", re.M)
+PARITY_RE = re.compile(r"\bparity\b", re.I)
+KL_RE = re.compile(r"\bkl\b", re.I)
+NATS_RE = re.compile(r"(\d+\.\d+)\s*nats", re.I)
 
 
-def _measurement_in(text, switch):
-    """does this record name the switch and carry the measurement line the rule asks for?"""
-    low = text.lower()
-    if switch not in text:
-        return False
-    if any(w not in low for w in PROOF_WORDS):
-        return False
-    m = re.search(r"(\d+\.\d+)\s*nats", low)
-    return m is not None and float(m.group(1)) <= PROOF_KL_LIMIT
-
-
-def _resolved_records(body, switch, root):
-    """the records a proof section names that resolve: a file in the tree, not the record itself,
-    naming the switch and carrying the measurement."""
-    own = (Path(root) / PROOF_RECORD).resolve()
+def sections(text):
+    """[(heading, body)] of a markdown record: every heading and what stands under it."""
     out = []
-    for raw in RECORD_PATH_RE.findall(body):
-        path = (Path(root) / raw).resolve()
-        if path == own or not path.is_file():
-            continue
-        if _measurement_in(path.read_text(errors="replace"), switch):
-            out.append(raw)
+    marks = list(HEADING_RE.finditer(text))
+    for i, m in enumerate(marks):
+        end = marks[i + 1].start() if i + 1 < len(marks) else len(text)
+        out.append((m.group(2).strip(), text[m.end():end]))
     return out
 
 
+def _measurement_in_section(body):
+    """parity and a mean KL within the bar, judged inside one section only."""
+    if not PARITY_RE.search(body) or not KL_RE.search(body):
+        return False
+    figures = [float(v) for v in NATS_RE.findall(body)]
+    return bool(figures) and all(v <= PROOF_KL_LIMIT for v in figures)
+
+
+def _switch_section(text, switch):
+    """the body of the record's section whose heading names this switch, or None."""
+    for heading, body in sections(text):
+        if re.search(r"(^|[^A-Za-z0-9_])%s([^A-Za-z0-9_]|$)" % re.escape(switch), heading):
+            return body
+    return None
+
+
+def _confined(raw, root, own):
+    """the path a proof names, if it is inside the tree, is not the decision record itself, exists."""
+    candidate = Path(raw)
+    if candidate.is_absolute():
+        return None, "an absolute path is not a path in this tree"
+    base = Path(root).resolve()
+    resolved = (base / candidate).resolve()
+    try:
+        resolved.relative_to(base)
+    except ValueError:
+        return None, "the path leaves the tree (%s)" % raw
+    if resolved == own:
+        return None, "the decision record cannot be its own proof"
+    if not resolved.is_file():
+        return None, "no such file"
+    return resolved, None
+
+
+def _resolved_records(body, switch, root):
+    """(records that resolve, the reasons the others do not)."""
+    own = (Path(root) / PROOF_RECORD).resolve()
+    good, bad = [], []
+    for raw in RECORD_PATH_RE.findall(body):
+        path, why = _confined(raw, root, own)
+        if path is None:
+            bad.append("%s: %s" % (raw, why))
+            continue
+        record = path.read_text(errors="replace")
+        section = _switch_section(record, switch)
+        if section is None:
+            bad.append("%s: the record has no section headed by %s" % (raw, switch))
+            continue
+        if not _measurement_in_section(section):
+            bad.append("%s: its section for %s states no measurement within the bar" % (raw, switch))
+            continue
+        good.append(raw)
+    return good, bad
+
+
 def proven_switches(record_text=None, root=None):
-    """the switches whose section states a proof that resolves to a record in this tree."""
+    """the switches whose section of the decision record resolves to a per-switch record."""
     root = repo_root() if root is None else Path(root)
     if record_text is None:
         record_text = (root / PROOF_RECORD).read_text()
     out = set()
     for name, body in proof_sections(record_text).items():
-        low = body.lower()
-        if any(w not in low for w in PROOF_WORDS):
+        if not _measurement_in_section(body):
             continue
-        m = re.search(r"(\d+\.\d+)\s*nats", low)
-        if m is None or float(m.group(1)) > PROOF_KL_LIMIT:
-            continue
-        if _resolved_records(body, name, root):
+        if _resolved_records(body, name, root)[0]:
             out.add(name)
     return out
 
@@ -492,28 +570,29 @@ def proof_findings(pins=None, record_text=None, root=None):
         if not record_path.is_file():
             return ["the proof record %s is missing: no lever can be pinned on" % PROOF_RECORD]
         record_text = record_path.read_text()
-    sections = proof_sections(record_text)
-    proven = proven_switches(record_text, root)
+    sections_ = proof_sections(record_text)
     out = []
     for name, pin in sorted(pins.items()):
         if pin.value == 0 or name not in AUDITED:
             continue
-        if name not in sections:
+        if name not in sections_:
             out.append("%s: pinned on (%d) and the record has no section for it - %s"
                        % (name, pin.value, PROOF_RULE))
             continue
-        body = sections[name].lower()
-        for word in PROOF_WORDS:
-            if word not in body:
-                out.append("%s: the record's section does not state %s" % (name, word))
-        m = re.search(r"(\d+\.\d+)\s*nats", body)
-        if m is None:
-            out.append("%s: the record's section states no KL figure" % name)
-        elif float(m.group(1)) > PROOF_KL_LIMIT:
-            out.append("%s: the record's KL %s is worse than %s nats" % (name, m.group(1), PROOF_KL_LIMIT))
-        if name not in proven:
-            out.append("%s: the record's section names no record that resolves - it must exist in this "
-                       "tree, name %s itself and carry the measurement" % (name, name))
+        body = sections_[name]
+        if not PARITY_RE.search(body):
+            out.append("%s: the record's section does not state parity" % name)
+        if not KL_RE.search(body):
+            out.append("%s: the record's section does not state a KL figure" % name)
+        figures = [float(v) for v in NATS_RE.findall(body)]
+        if not figures:
+            out.append("%s: the record's section states no KL figure in nats" % name)
+        elif any(v > PROOF_KL_LIMIT for v in figures):
+            out.append("%s: the record's section states a KL of %s nats, worse than %s"
+                       % (name, max(figures), PROOF_KL_LIMIT))
+        good, bad = _resolved_records(body, name, root)
+        if not good:
+            out.append("%s: no record it names resolves (%s)" % (name, "; ".join(bad) or "none named"))
     return out
 
 
@@ -674,7 +753,8 @@ class TheRule(unittest.TestCase):
         root = self._tmp_root({})
         found = proof_findings(pins=pins, record_text=record, root=root)
         self.assertEqual(len(found), 1)
-        self.assertIn("no record that resolves", found[0])
+        self.assertIn("no record it names resolves", found[0])
+        self.assertIn("no such file", found[0])
 
     def test_a_record_that_exists_but_names_no_switch_is_a_finding(self):
         # existence is not a proof: the record has to be a record of THIS lever's measurement
@@ -685,7 +765,44 @@ class TheRule(unittest.TestCase):
                   "mean KL: 0.01 nats\nrecord: CHANGELOG.md\n")
         found = proof_findings(pins=pins, record_text=record, root=root)
         self.assertEqual(len(found), 1)
-        self.assertIn("no record that resolves", found[0])
+        self.assertIn("no section headed by GGML_OPENCL_F32MM_BM", found[0])
+
+    def test_a_whole_file_that_happens_to_carry_the_words_is_no_proof(self):
+        # the reviewer's probe: the switch registry names every switch and states the rule, so a
+        # whole-file substring match would accept it as a proof for any of them
+        pins = dict(PINS)
+        pins["GGML_OPENCL_F32MM_BM"] = PINS["GGML_OPENCL_F32MM_BM"].repin(1)
+        root = repo_root()
+        record = ("### `GGML_OPENCL_F32MM_BM` - proven 2026-12-18\n\ntoken parity: equal\n"
+                  "mean KL: 0.01 nats\nrecord: docs/switches.md\n")
+        found = proof_findings(pins=pins, record_text=record, root=root)
+        self.assertTrue(found, "a file that merely names the switch and the rule passed as a proof")
+        self.assertIn("no section headed by GGML_OPENCL_F32MM_BM", " ".join(found))
+        self.assertNotIn("GGML_OPENCL_F32MM_BM", proven_switches(record_text=record, root=root))
+
+    def test_a_path_that_leaves_the_tree_is_no_proof(self):
+        pins = dict(PINS)
+        pins["GGML_OPENCL_F32MM_BM"] = PINS["GGML_OPENCL_F32MM_BM"].repin(1)
+        root = self._tmp_root({"docs/ok.md":
+                               "## GGML_OPENCL_F32MM_BM\ntoken parity: equal\nmean KL: 0.01 nats\n"})
+        outside = Path(root).parent / "outside-record.md"
+        outside.write_text("## GGML_OPENCL_F32MM_BM\ntoken parity: equal\nmean KL: 0.01 nats\n")
+        self.addCleanup(outside.unlink)
+        for spelling in ("../outside-record.md", str(outside)):
+            record = ("### `GGML_OPENCL_F32MM_BM` - proven\ntoken parity: equal\nmean KL: 0.01 nats\n"
+                      "record: %s\n" % spelling)
+            found = proof_findings(pins=pins, record_text=record, root=root)
+            self.assertTrue(found, "the path %r was accepted as a record in this tree" % spelling)
+
+    def test_a_section_figure_worse_than_the_bar_is_a_finding(self):
+        pins = dict(PINS)
+        pins["GGML_OPENCL_F32MM_BM"] = PINS["GGML_OPENCL_F32MM_BM"].repin(1)
+        root = self._tmp_root({"docs/ok.md":
+                               "## GGML_OPENCL_F32MM_BM\ntoken parity: equal\nmean KL: 0.01 nats\n"})
+        record = ("### `GGML_OPENCL_F32MM_BM` - proven\ntoken parity: equal\nmean KL: 0.01 nats\n"
+                  "a second row read 0.05 nats on another depth\nrecord: docs/ok.md\n")
+        found = proof_findings(pins=pins, record_text=record, root=root)
+        self.assertTrue(found, "a section stating a figure worse than the bar passed")
 
     def test_the_decision_record_cannot_be_its_own_proof(self):
         # the same file under another spelling is still the same file
@@ -702,7 +819,7 @@ class TheRule(unittest.TestCase):
         pins = dict(PINS)
         pins["GGML_OPENCL_F32MM_BM"] = PINS["GGML_OPENCL_F32MM_BM"].repin(1)
         root = self._tmp_root({"docs/measurement-bm-tile.md":
-                               "# the tile's measurement\n\nGGML_OPENCL_F32MM_BM at 2,048 rows\n"
+                               "# the tile's measurement\n\n## GGML_OPENCL_F32MM_BM at 2,048 rows\n\n"
                                "token parity: identical ids to the baseline arm\n"
                                "mean KL: 0.01 nats\n"})
         record = ("### `GGML_OPENCL_F32MM_BM` - proven 2026-12-18\n\ntoken parity: equal\n"
@@ -777,6 +894,36 @@ class Mutations(unittest.TestCase):
             old, old + '\n            if (getenv("GGML_OPENCL_F32MM_GATE1")) { }')
         found = prefill_findings(mutated)
         self.assertTrue(found, "a second parse of the switch still passed the pin")
+
+    def test_a_decoy_initializer_in_a_comment_is_a_finding(self):
+        # the reviewer's probe: a comment carrying the table in front of the function, and the real
+        # row flipped - a parse that searches the file instead of the body reads the decoy
+        body = self.text[self.text.index("static int ggml_cl_lever_default"):]
+        rows = sorted((name, pin.value) for name, pin in PINS.items())[:3]
+        decoy = "// d[] = { " + ", ".join('{ "%s", %d }' % (n, v) for n, v in rows) + " }\n"
+        flipped = body.replace('{ "GGML_OPENCL_TOPK_NIB", 0 }', '{ "GGML_OPENCL_TOPK_NIB", 1 }', 1)
+        mutated = self.text[:self.text.index("static int ggml_cl_lever_default")] + decoy + flipped
+        self.assertNotEqual(mutated, self.text, "the mutation did not apply: the table moved")
+        with self.assertRaises(AssertionError):
+            lever_table(mutated)
+
+    def test_an_unbalanced_brace_in_a_comment_does_not_truncate_the_table(self):
+        # a brace inside a comment closes nothing; counting braces in raw text would cut the table
+        # short and report the levers behind the cut as absent
+        old = '{ "GGML_OPENCL_ROUTER_TAIL1", 0 }'
+        mutated = self.text.replace(old, old + " /* } */", 1)
+        self.assertNotEqual(mutated, self.text, "the mutation did not apply: the row moved")
+        table = lever_table(mutated)
+        self.assertEqual(set(table), set(lever_table(self.text)),
+                         "a comment's brace truncated the table")
+
+    def test_a_row_behind_a_preprocessor_conditional_is_a_finding(self):
+        # a region the parse cannot model is a failure, not a skip
+        old = '{ "GGML_OPENCL_KQ_RED_SPLIT", 0 }'
+        mutated = self.text.replace(old, "#if 0\n" + old + "\n#endif", 1)
+        self.assertNotEqual(mutated, self.text, "the mutation did not apply: the row moved")
+        with self.assertRaises(AssertionError):
+            lever_table(mutated)
 
     def test_an_unreadable_table_row_is_a_finding(self):
         # an entry the parser cannot read must fail, not be skipped: C would evaluate it, and the
