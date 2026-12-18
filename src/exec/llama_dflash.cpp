@@ -43,6 +43,7 @@
 #include <utility>
 #include <vector>
 
+#include "exec/dflash_mask.h"
 #include "exec/dflash_walk.h"
 #include "exec/ftrace_phase.h"
 #include "exec/spec_state.h"
@@ -147,17 +148,16 @@ public:
             // A drafter-only GGUF carries no tokenizer: it declares tokenizer.ggml.model = "no_vocab" and its
             // vocabulary size in dflash.vocab_size, and llama_vocab's no_vocab path returns before it reads
             // tokenizer.ggml.mask_token_id (llama-vocab.cpp:2293-2316), so special_mask_id stays LLAMA_TOKEN_NULL.
-            // The mask is the draft's own declaration and only its id is used (the draft's rows are filled with it
-            // and the target verifies them), so read the key the file does carry. The id must be inside the
-            // draft's vocabulary, which the check above already made the target's.
+            // dflash_mask.h reads the key the file does carry, bound-checked against the draft's vocabulary,
+            // which the check above already made the target's.
             char meta_mask[32] = {};
-            if (llama_model_meta_val_str(model, "tokenizer.ggml.mask_token_id", meta_mask, sizeof(meta_mask)) >= 0) {
-                const int id = std::atoi(meta_mask);
-                if (id >= 0 && id < n_vocab_dft) {
-                    mask_ = static_cast<llama_token>(id);
-                    log::info("dflash", "the drafter's mask token %d comes from its tokenizer.ggml.mask_token_id "
-                                        "(a drafter-only file has no vocabulary to resolve it in)", id);
-                }
+            const bool has_mask_key =
+                llama_model_meta_val_str(model, "tokenizer.ggml.mask_token_id", meta_mask, sizeof(meta_mask)) >= 0;
+            const int id = dflash_mask_token(kDflashNoToken, has_mask_key ? meta_mask : nullptr, n_vocab_dft);
+            if (id != kDflashNoToken) {
+                mask_ = static_cast<llama_token>(id);
+                log::info("dflash", "the drafter's mask token %d comes from its tokenizer.ggml.mask_token_id "
+                                    "(a drafter-only file has no vocabulary to resolve it in)", id);
             }
         }
         if (mask_ == LLAMA_TOKEN_NULL) {
