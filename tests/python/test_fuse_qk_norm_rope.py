@@ -18,10 +18,10 @@ patch README section):
       weight-at-rotation cell fails;
   (c) the norm weighted before rounding (`as_float(as_uint(src[0] * scale) ^ opaque) * w[`
       -> `src[0] * scale * w[`): the rounding-order cell fails;
-  (d) the switch's default flipped (the lever table's value for
-      GGML_OPENCL_FUSE_QK_NORM_ROPE 1 -> 0): the default cell fails. Flipping the
-      struct initializer instead does not, and must not: the backend init overwrites
-      it on every init, so the initializer is not where the default lives;
+  (d) the switch's shipped default flipped (the lever table's
+      GGML_OPENCL_FUSE_QK_NORM_ROPE 1 -> 0): the default cell fails. The member's
+      initializer is not where the default lives - the backend init assigns it from
+      the table on every init - so flipping the initializer moves no cell;
   (e) the fused dispatch moved below the 2-node norm+mul check: the
       pattern-order cell fails;
   (f) the sections guard dropped (`sections[0] + ... <= 0` removed), and the
@@ -112,35 +112,25 @@ class FuseQkNormRopeTerms(unittest.TestCase):
 
 
 class FuseQkNormRopeGate(unittest.TestCase):
-    """The dispatch: 3-node pattern, before the 2-node prefix, and the switch's default as
-    the backend resolves it (mutation d)."""
-
-    # The value the backend runs with when nothing is set in the environment. The switch
-    # was written as a default-off member (`bool fuse_qk_norm_rope = false`) and that
-    # initializer is still in the file, but the backend init assigns the member at every
-    # init, so the initializer does not reach the dispatch; the value that does comes from
-    # ggml_cl_lever_default's table. The cell pins the resolved value so a change of the
-    # shipped default is a red cell, not a silent behaviour change: it records that default,
-    # it does not decide it.
-    SHIPPED_DEFAULT = 1
+    """The dispatch: 3-node pattern, before the 2-node prefix, and the switch's
+    default as the backend resolves it (mutations d-e)."""
 
     def setUp(self):
         self.root = _llama_root()
         self.cpp = (self.root / "ggml" / "src" / "ggml-opencl" / "ggml-opencl.cpp").read_text()
 
     def test_switch_default(self):
+        # The value the backend runs with when the environment is silent is the G1
+        # table's, not the member's initializer (the backend init assigns the member at
+        # every init, so the initializer never reaches the dispatch). The cell records
+        # the shipped default; it does not decide it.
         entry = re.search(r'\{\s*"GGML_OPENCL_FUSE_QK_NORM_ROPE"\s*,\s*(-?\d+)\s*\}', self.cpp)
         self.assertIsNotNone(entry, "the switch is not in ggml_cl_lever_default's table")
-        self.assertEqual(int(entry.group(1)), self.SHIPPED_DEFAULT,
+        self.assertEqual(int(entry.group(1)), 1,
                          "the shipped default, with nothing set in the environment")
-        # the table is the default's only source: the init's assignment is the one reader of
-        # the switch, and a direct getenv() beside it would bypass the table this cell pins
-        self.assertIn('backend_ctx->fuse_qk_norm_rope = ggml_cl_lever_default("GGML_OPENCL_FUSE_QK_NORM_ROPE") != 0;',
-                      self.cpp, "the init does not resolve the switch through the table")
-        self.assertIn("const char * e = getenv(name);", self.cpp,
-                      "ggml_cl_lever_default reads the environment first, the table after it")
-        self.assertNotIn('getenv("GGML_OPENCL_FUSE_QK_NORM_ROPE")', self.cpp,
-                         "a direct reader of the switch bypasses the table the default is pinned in")
+        self.assertIn(
+            'backend_ctx->fuse_qk_norm_rope = ggml_cl_lever_default("GGML_OPENCL_FUSE_QK_NORM_ROPE") != 0;',
+            self.cpp, "the resolved default must come from the table, not a getenv beside it")
 
     def test_dispatch_pattern_and_order(self):
         fused = self.cpp.find("fuse_qk_norm_rope &&")

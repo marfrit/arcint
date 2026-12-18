@@ -1,12 +1,21 @@
 0504: opencl, llama: the argmax of the logits row from the card (llama_set_logits_argmax_only)
 
 kernel_argmax_first_f32 folds the row in 16 work-groups of 256 slices, each from its slice's first element with the serial loop's comparison, and the caller folds the 16 (largest, first index) pairs in order: the first index of the largest logit, as a serial argmax keeps it, for a row of finite values. ggml_backend_opencl_argmax_async queues it behind the graph (pairs into USM host memory, or with GGML_OPENCL_ARGMAX_READ=1 into a device buffer and a blocking 128-byte read). llama_set_logits_argmax_only makes a one-row decode ask for it instead of reading the row; llama_get_logits_argmax returns it, llama_get_logits_late reads the row after all. Nothing uses it unless the caller sets it.
+
+It is a one-row lever, and that is the lever's own limit, not a property of the caller: llama_context::decode
+takes it only when this batch produced exactly one output row and that row is the batch's only one (the rule
+is src/logits-argmax-row.h, so a device-free test can ask it). A speculative verify batch is K+1 rows and
+never enters the lever: it falls through to the full copy of n_outputs*n_vocab floats, the read the lever
+exists to remove, and nothing logs that. The fold is per row (16 pairs, one row's slice layout), so a K+1
+form needs K+1 folds and a pair that carries its row; that form is not here.
+tests/test_logits_argmax_scope.cpp asks the rule at one row and at K+1 without a card.
+
  The kernel joins the cpy.cl program, so its byte count and FNV hash move; the conv-store cell's
 C7 row follows them (the bytes of every other kernel it pins stay as they were).
-
+Co-Authored-By: DeepSeek V4.1 Flash (cloud, qwenplan) <noreply@example.invalid>
 
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index c64566d..81f1072 100644
+index 954e750..910c6fb 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
 @@ -1558,9 +1558,11 @@ struct ggml_backend_opencl_context {
@@ -52,7 +61,7 @@ index c64566d..81f1072 100644
          memcpy(p.dst, backend_ctx->usm_read + p.off, p.bytes);
      }
      backend_ctx->usm_read_pending.clear();
-@@ -27675,6 +27693,7 @@ static void ggml_backend_opencl_set_tensor_slices(ggml_tensor * tensor, const vo
+@@ -27679,6 +27697,7 @@ static void ggml_backend_opencl_set_tensor_slices(ggml_tensor * tensor, const vo
  
  static void ggml_backend_opencl_get_tensors(const ggml_tensor * const * tensors, void * const * dsts, int n);
  static void ggml_backend_opencl_get_tensors_async(const ggml_tensor * const * tensors, void * const * dsts, int n);
@@ -60,7 +69,7 @@ index c64566d..81f1072 100644
  static void ggml_backend_opencl_get_tensor_slices(const ggml_tensor * tensor, void * data, int64_t i2, int64_t n);
  static void ggml_backend_opencl_exchange_slices(ggml_tensor * a, int64_t sa, ggml_tensor * b, int64_t sb);
  static void ggml_backend_opencl_adapt_copy(ggml_tensor * dst, int64_t di, const ggml_tensor * src, int64_t si);
-@@ -28355,6 +28374,9 @@ static void * ggml_backend_opencl_reg_get_proc_address(ggml_backend_reg_t reg, c
+@@ -28359,6 +28378,9 @@ static void * ggml_backend_opencl_reg_get_proc_address(ggml_backend_reg_t reg, c
      if (strcmp(name, "ggml_backend_opencl_get_tensors") == 0) {
          return (void *) ggml_backend_opencl_get_tensors;
      }
@@ -70,7 +79,7 @@ index c64566d..81f1072 100644
      if (strcmp(name, "ggml_backend_opencl_get_tensors_async") == 0) {
          return (void *) ggml_backend_opencl_get_tensors_async;
      }
-@@ -29377,7 +29399,7 @@ static void ggml_backend_opencl_get_tensors_async(const ggml_tensor * const * te
+@@ -29381,7 +29403,7 @@ static void ggml_backend_opencl_get_tensors_async(const ggml_tensor * const * te
                  CL_CHECK(clSetKernelArg(k, 3, sizeof(cl_ulong), &n));
                  const size_t lws = 64, gws = (size_t) ((n + 63) / 64 * 64);
                  CL_CHECK(clEnqueueNDRangeKernel(queue, k, 1, NULL, &gws, &lws, 0, NULL, NULL));
@@ -79,7 +88,7 @@ index c64566d..81f1072 100644
                  bc->usm_read_used = at + nb;
                  continue;
              }
-@@ -29386,6 +29408,86 @@ static void ggml_backend_opencl_get_tensors_async(const ggml_tensor * const * te
+@@ -29390,6 +29412,86 @@ static void ggml_backend_opencl_get_tensors_async(const ggml_tensor * const * te
      }
  }
  
@@ -240,17 +249,24 @@ index 690b73f..1f3c1a5 100644
      // The index matches llama_get_sampled_token_ith().
      // Returns NULL if no probabilities were generated.
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 4bfd0a1..33d2634 100644
+index 4bfd0a1..b97d9a9 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -3643,6 +3643,25 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -1,5 +1,6 @@
+ #include "llama-context.h"
+ #include "../ggml/src/ggml-opencl/fa_port_gate.h"   // 0443: fa_port_class_bytes, pure
++#include "logits-argmax-row.h"   // the argmax lever's one-row rule, pure, device-free test
+ #include "llama-dspark-probe.h"
+ #include "llama-expert-cache.h"
+ #include "llama-expert-route-trace.h"
+@@ -3643,6 +3644,25 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                  // LLAMA_LOGITS_READ_ASYNC=0: the blocking read.
                  static const bool read_async = [] { const char * e = getenv("LLAMA_LOGITS_READ_ASYNC"); return e == nullptr || atoi(e) != 0; }();
                  void (*batch)(const ggml_tensor * const *, void * const *, int) = nullptr;
 +                // llama_set_logits_argmax_only: one row, its argmax from the device, the row left there
 +                logits_argmax_id = -1;
 +                logits_dev_t     = nullptr;
-+                if (logits_argmax_only && n_outputs == 1 && n_outputs_prev == 0 && n_outputs_all == 1 &&
++                if (llama_logits_argmax_row(logits_argmax_only, n_outputs, n_outputs_prev, n_outputs_all) &&
 +                        t_logits->type == GGML_TYPE_F32 && t_logits->buffer != nullptr &&
 +                        (size_t) n_vocab*sizeof(float) == ggml_nbytes(t_logits)) {
 +                    const ggml_backend_dev_t dev = ggml_backend_get_device(backend_res);
@@ -269,7 +285,7 @@ index 4bfd0a1..33d2634 100644
                  if (read_async && t_logits->type == GGML_TYPE_F32 && t_logits->buffer != nullptr &&
                          (size_t) n_outputs*n_vocab*sizeof(float) == ggml_nbytes(t_logits)) {
                      const ggml_backend_dev_t dev = ggml_backend_get_device(backend_res);
-@@ -3661,6 +3680,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -3661,6 +3681,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                      ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
                  }
                  ggml_stage_mark(19, batch != nullptr ? 1 : 0);
@@ -277,7 +293,7 @@ index 4bfd0a1..33d2634 100644
              }
          }
  
-@@ -6345,6 +6365,37 @@ float * llama_get_embeddings_layer_inp(llama_context * ctx, uint32_t lid) {
+@@ -6345,6 +6366,37 @@ float * llama_get_embeddings_layer_inp(llama_context * ctx, uint32_t lid) {
      return ctx->get_embeddings_layer_inp(lid);
  }
  
@@ -341,11 +357,42 @@ index 421d455..fa93411 100644
  
      // env: LLAMA_GRAPH_REUSE_DISABLE
      bool graph_reuse_disable = false;
-
+diff --git a/src/logits-argmax-row.h b/src/logits-argmax-row.h
+new file mode 100644
+index 0000000..0bb2658
+--- /dev/null
++++ b/src/logits-argmax-row.h
+@@ -0,0 +1,25 @@
++// logits-argmax-row.h - the argmax lever's one-row rule, as one pure function (no backend call,
++// no context state), so a device-free test asks it: tests/test_logits_argmax_scope.cpp.
++//
++// llama_set_logits_argmax_only replaces the read of a logits row with kernel_argmax_first_f32's
++// (largest, first index) pairs, and the kernel folds exactly one row: ggml_nelements(t) with the
++// caller's fold of the 16 pairs. So the lever is taken for a decode that produced exactly one
++// output row, and only when that row is the batch's only one (n_outputs_prev == 0 and
++// n_outputs_all == 1): a second row of the same batch - a previous sequence's, an id the caller
++// did not sample, a speculative verify's - has no form here.
++//
++// A verify batch of K+1 rows therefore never enters the lever. It falls through to the full
++// copy of n_outputs*n_vocab floats, the read the lever exists to avoid, and no line says so: the
++// reduction is per row, so a K+1 verify would need K+1 folds, K+1 launches' worth of pairs, and a
++// read of all of them. That form is not here. Anything that widens the rule has to widen the
++// kernel and the fold with it (the pairs of a row a work-item, the row index in the pair).
++//
++// The caller's own checks stay the caller's: an f32 tensor, a device buffer, and one row's bytes.
++#ifndef LOGITS_ARGMAX_ROW_H
++#define LOGITS_ARGMAX_ROW_H
++
++static inline int llama_logits_argmax_row(int argmax_only, int n_outputs, int n_outputs_prev, int n_outputs_all) {
++    return argmax_only && n_outputs == 1 && n_outputs_prev == 0 && n_outputs_all == 1;
++}
++
++#endif
 diff --git a/tests/test-conv-store.cpp b/tests/test-conv-store.cpp
+index a00510e..2a2d2f3 100644
 --- a/tests/test-conv-store.cpp
 +++ b/tests/test-conv-store.cpp
-@@ -459,7 +459,7 @@
+@@ -459,7 +459,7 @@ static void test_text(const char * inkling_path, const char * opencl_path, const
      check_bytes("C4", "dyn_conv.cl", ok_dyn, dyn, 4484, 0x8365148eb37718a7ull);
      check_bytes("C5", "conv_direct.cl", ok_direct, direct, 7149, 0xbcf151a9c57d1da9ull);
      check_bytes("C6", "set_rows.cl", ok_rows, set_rows, 23516, 0xb12a6c07745faf9eull);

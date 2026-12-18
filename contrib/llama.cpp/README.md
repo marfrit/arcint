@@ -15678,9 +15678,15 @@ acceptance 3-4 % higher. Two cells of the op and eval suites cover the served sp
   folds the 16 (largest, first index) pairs in order: the first index of the largest logit, as a serial argmax
   keeps it, for a row of finite values. `llama_set_logits_argmax_only` makes a one-row decode ask for it instead of
   reading the row, `llama_get_logits_argmax` returns it, `llama_get_logits_late` the row after all. Nothing uses it
-  unless the caller sets it. `GGML_OPENCL_ARGMAX_READ=1` reads the 16 pairs back from a device buffer with one
-  blocking 128-byte read instead of USM host memory. The kernel joins the `cpy.cl` program, so its byte count and
-  FNV hash move and the conv-store cell's C7 row follows them; every other kernel that cell pins is unchanged.
+  unless the caller sets it. It is a one-row lever, and that is the lever's own limit: the decode takes it only when
+  the batch produced exactly one output row and that row is the batch's only one (`src/logits-argmax-row.h`). A
+  speculative verify batch is K+1 rows and never enters it - it falls through to the full `n_outputs*n_vocab` copy,
+  the read the lever exists to remove, and no line says so; a K+1 form needs K+1 folds and a pair that carries its
+  row. `GGML_OPENCL_ARGMAX_READ=1` reads the 16 pairs back from a device buffer with one blocking 128-byte read
+  instead of USM host memory. The kernel joins the `cpy.cl` program, so its byte count and FNV hash move and the
+  conv-store cell's C7 row follows them; every other kernel that cell pins is unchanged.
+  `tests/test_logits_argmax_scope.cpp` asks the rule at one row and at K+1 without a card; the launch and the fold
+  are `code` until a card row prices them.
 - 0505-opencl-a-staged-input-write-moves-no-epoch: the scheduler synchronized before each user input copy, and with
   the inputs staged through the USM ring each of those waits was about 10 us for the staged write in front of it
   (three times a decode step with the card idle). The write is in order before its consumer and reads the ring, so
