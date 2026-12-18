@@ -20,8 +20,9 @@ diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-op
 index 5850adb..64873c1 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -57802,8 +57802,9 @@ static void ggml_cl_kq_rl_perm(ggml_backend_opencl_context * backend_ctx, const
-     CL_CHECK(clEnqueueNDRangeKernel(backend_ctx->queue, k, 1, NULL, &g, &l, 0, NULL, NULL));
+@@ -57802,9 +57802,10 @@ static void ggml_cl_kq_rl_perm(ggml_backend_opencl_context * backend_ctx, const
+     CL_CHECK(clEnqueueNDRangeKernel(backend_ctx->queue, k, 1, NULL, &g, &l, 0, NULL, ggml_cl_ftrace_evp(backend_ctx)));
+     ggml_cl_ftrace_launch(backend_ctx, k, nullptr);
  }
  
 -// inv = false: the stored order to the row-lane order; true: back. In place by the scratch plane; it waits for the

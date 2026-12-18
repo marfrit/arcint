@@ -114,7 +114,7 @@ index 66e2a86..00801ac 100644
          GGML_LOG_CONT(".");
      }
  
-@@ -53635,33 +53687,147 @@ static bool ggml_cl_mul_mat_f32_skinny(ggml_backend_t backend, const ggml_tensor
+@@ -53635,33 +53687,149 @@ static bool ggml_cl_mul_mat_f32_skinny(ggml_backend_t backend, const ggml_tensor
      if (ks > 1) {
          backend_ctx->prealloc_f32_splitk.allocate(backend_ctx->context, (size_t)ks * n_out * sizeof(float));
      }
@@ -222,7 +222,8 @@ index 66e2a86..00801ac 100644
 +        set_mm_args(kb, ks == 1 ? d_m : backend_ctx->prealloc_f32_splitk.buffer, ks == 1 ? 0 : zero);
 +        size_t bgws[3] = { (size_t)CEIL_DIV(ne01, 64) * 128, (size_t)CEIL_DIV(ne11, 64), (size_t)ks * (size_t)b_batches };
 +        size_t blws[3] = { 128, 1, 1 };
-+        CL_CHECK(clEnqueueNDRangeKernel(backend_ctx->queue, kb, 3, NULL, bgws, blws, 0, NULL, NULL));
++        CL_CHECK(clEnqueueNDRangeKernel(backend_ctx->queue, kb, 3, NULL, bgws, blws, 0, NULL, ggml_cl_ftrace_evp(backend_ctx)));
++        ggml_cl_ftrace_launch(backend_ctx, kb, nullptr);
 +        if (ks > 1) {
 +            cl_kernel kr = backend_ctx->kernel_sum_slices_f32;
 +            cl_mem b_buf = extrad->data_device; cl_ulong b_off = offsetd; int b_h = 0;
@@ -236,7 +237,8 @@ index 66e2a86..00801ac 100644
 +            CL_CHECK(clSetKernelArg(kr, 7, sizeof(int),      &b_h));
 +            size_t rgws[1] = { (size_t)CEIL_DIV(n_out, 64) * 64 };
 +            size_t rlws[1] = { 64 };
-+            CL_CHECK(clEnqueueNDRangeKernel(backend_ctx->queue, kr, 1, NULL, rgws, rlws, 0, NULL, NULL));
++            CL_CHECK(clEnqueueNDRangeKernel(backend_ctx->queue, kr, 1, NULL, rgws, rlws, 0, NULL, ggml_cl_ftrace_evp(backend_ctx)));
++            ggml_cl_ftrace_launch(backend_ctx, kr, nullptr);
 +        }
 +        std::vector<char> va(dbytes), vb(dbytes);
 +        CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, extrad->data_device, CL_TRUE, offsetd, dbytes, va.data(), 0, NULL, NULL));

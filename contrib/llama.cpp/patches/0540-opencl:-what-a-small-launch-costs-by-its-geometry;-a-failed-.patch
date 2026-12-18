@@ -48,7 +48,7 @@ index 90d4cc3..68d2665 100644
          }
          static const int pairs[][2] = { {0,0}, {1,1}, {2,2}, {3,3}, {4,4}, {5,5}, {6,6}, {7,7},
                                          {0,1}, {0,2}, {0,3}, {0,4}, {0,5}, {0,6}, {1,2}, {1,7}, {2,3}, {0,0}, {1,1} };
-@@ -14645,14 +14650,19 @@ static void ggml_cl_ftrace_probe(ggml_backend_opencl_context * backend_ctx, stru
+@@ -14645,14 +14650,20 @@ static void ggml_cl_ftrace_probe(ggml_backend_opencl_context * backend_ctx, stru
          std::vector<cl_event> tev((size_t) NL);
          for (size_t pi = 0; pi < sizeof(pairs) / sizeof(pairs[0]) && tok; pi++) {
              double span[5], busy[5], wall[5]; int nr = 0;
@@ -65,13 +65,14 @@ index 90d4cc3..68d2665 100644
 +                        for (int j = 0; j < i; j++) { clReleaseEvent(tev[(size_t) j]); }
 +                        sok = false; break;
 +                    }
++                    ggml_cl_ftrace_launch(backend_ctx, kk.k, tev[(size_t) i]);
                  }
 -                if (!tok) { break; }
 +                if (!sok) { break; }
                  clFinish(queue);
                  auto t1 = std::chrono::steady_clock::now();
                  cl_ulong first = 0, last = 0; double b = 0.0;
-@@ -14670,12 +14680,61 @@ static void ggml_cl_ftrace_probe(ggml_backend_opencl_context * backend_ctx, stru
+@@ -14670,12 +14680,62 @@ static void ggml_cl_ftrace_probe(ggml_backend_opencl_context * backend_ctx, stru
                      wall[nr] = std::chrono::duration<double, std::micro>(t1 - t0).count() / NL; nr++;
                  }
              }
@@ -106,6 +107,7 @@ index 90d4cc3..68d2665 100644
 +                                    for (int j = 0; j < i; j++) { clReleaseEvent(tev[(size_t) j]); }
 +                                    sok = false; break;
 +                                }
++                                ggml_cl_ftrace_launch(backend_ctx, kk.k, tev[(size_t) i]);
 +                            }
 +                            if (!sok) { break; }
 +                            clFinish(queue);
