@@ -26,7 +26,7 @@ launches are measurable in one window.
 The kernel is the port of the xeport lane's kernel_hc_post_rms_norm_mul_t; the dispatch, the gate and
 the checks are this change. Not measured: no build, no card, no window.
 
-Co-Authored-By: [$] qwenplan/deepseek-v4.1-flash <noreply@deepseek.com>
+Co-Authored-By: [$] qwenplan/deepseek-v4.1-flash <noreply@anthropic.com>
 
 ---
  ggml/src/ggml-opencl/ggml-opencl.cpp     | 179 +++++++++++++++++++++++++++++++

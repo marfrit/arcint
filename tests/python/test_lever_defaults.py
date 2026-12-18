@@ -1,62 +1,126 @@
 #!/usr/bin/env python3
 ''''echo "this cell runs under python3, not a shell: nothing in this file is shell text" >&2; exit 1 # '''
-"""A decode or prefill lever ships off unless a proof for flipping it is on record.
+"""A lever ships off unless a proof for flipping it is on record, and the record is checked.
 
-The rule (B6): OFF BY DEFAULT, ON ONLY IF PROVEN. A lever may ship default-on only when it is
-measured to gain speed with correctness intact - token parity on the served prompts and mean KL no
-more than 0.03 nats worse than the baseline arm on the decode path. Where such a proof goes:
+The rule: OFF BY DEFAULT, ON ONLY IF PROVEN - a lever may ship default-on only when it is
+measured to gain speed with correctness intact: token parity on the served prompts and mean KL no
+more than 0.03 nats worse than the baseline arm on the decode path. The proof is a section of the
+decision record (docs/decisions/2026-12-18-audited-levers-off-unless-proven.md) headed by the
+switch name, stating that measurement, and naming a record of it - and that record is read: it has
+to resolve inside this tree, it must not be the decision record itself, and it must carry a section
+of its own headed by the switch with the parity statement and the KL figure in it. A file that
+merely mentions the switch somewhere is not a proof. A pin turned on without such a section is a finding,
+and so is a section that does not resolve; the value here is "off until proven", never "off
+forever".
 
-  %s
+Two sets, kept apart on purpose:
 
-So the value here is not "off forever": it is "off until a proof exists", and flipping a switch
-means editing this table with the proof that justifies it. A flip without one fails the build.
+  * AUDITED: the levers the default-orders cover - sixteen switch names for fifteen levers (the
+    F32MM tile lever is two switches). Each is 0 unless its proof resolves. The place for the next
+    names a decision delivers is marked.
+  * FROZEN_SHIPPED: every other switch of the lever table, plus the one audited switch that is a
+    measured threshold rather than an on/off. Their shipped value is frozen so that a change to a
+    default no decision covers is a deliberate edit that shows in the diff. A pin here can never
+    satisfy the off-unless-proven rule: the rule reads AUDITED only.
 
-Scope: the twelve levers under audit. Eleven of their switches are decode switches of
-ggml_cl_lever_default (the nine the intake-laminar gate kept opt-in: topk_nib, pick_wide,
-idx_pad_sg, kq_gu_split, kq_red_split, kq_red_tail1, router_red1, router_tail1, shexp_gate_red1),
-and four are prefill switches parsed straight from the environment (CVT_FUSE, and the two switches
-of the F32MM tile lever, BM and GATE1, and HC_NORM_ROW) - thirteen switch names for twelve levers.
-Everything else the table carries is out of this decision's scope and pinned at the value the
-series ships, so a move there is also a deliberate edit with a source, never a silent side effect.
+A decode switch is read out of ggml_cl_lever_default, whose semantics are C's: the first matching
+row wins. The parser therefore reads only that function's body, on comment-stripped text, and
+refuses a duplicate row, an inactive (commented) row, a row whose text it cannot parse, and a
+preprocessor conditional over the table - a region it cannot account for is a failure, never a skip. A prefill switch is not in that
+table: it is read by a plain parse at its site, and the cell judges that parse - the getenv must be
+the only read of the switch, the statement that decides its value must be exactly the one recorded
+here (so an added operand cannot turn it on), and the variable it lands in may be assigned nowhere
+else (so a later write cannot replace the environment's answer with a constant).
 
-The catalogue-style cells cannot hold a default (they follow whatever the code says); this one
-holds the approved value. Device-free: the levers are read out of the applied tree (LLAMA_SRC),
-no card, no OpenCL compiler. Which levers actually launch, and how they price, is the card's -
-never this cell.
+The applied tree is not optional: this cell gates what that tree ships, so an unset LLAMA_SRC or a
+tree without the backend is a failure, not a skip - a gate that cannot see what it gates passes for
+the wrong reason otherwise.
+
+Device-free: the lever values and the parse sites are source text; no card, no OpenCL compiler.
+Which levers launch and what they cost is the card's business, never this cell's.
 """
 import os
 import re
 import unittest
 from pathlib import Path
 
-PROOF_RECORD = (
-    "a speed measurement with token parity on the served prompts and mean KL no more than 0.03 nats "
-    "worse than the baseline arm on the decode path, recorded with the window that produced it and "
-    "cited in the switch registry (docs/switches.md)"
-)
-
 OPENCL = Path("ggml/src/ggml-opencl/ggml-opencl.cpp")
+REGISTRY = Path("docs/switches.md")
+# the record a proof goes into: one section a switch, with the measurement and a record path
+PROOF_RECORD = Path("docs/decisions/2026-12-18-audited-levers-off-unless-proven.md")
+
+PROOF_WORDS = ("parity", "kl")
+PROOF_KL_LIMIT = 0.03
+PROOF_RULE = (
+    "a proof is a section of docs/decisions/2026-12-18-audited-levers-off-unless-proven.md headed by "
+    "the switch name, stating token parity and a mean KL no more than 0.03 nats worse than the "
+    "baseline arm on the decode path, and naming a record that resolves inside this tree and carries a "
+    "section of its own for that switch with the same measurement")
+
 TABLE_RE = re.compile(r"static int ggml_cl_lever_default\(const char \* name\) \{(.*?)\n\}", re.S)
 ENTRY_RE = re.compile(r'\{\s*"([A-Z0-9_]+)"\s*,\s*(-?\d+)\s*\}')
 
 
 class Pin:
-    """one switch: the value it ships, where that value comes from, and what a flip must name."""
+    """one decode/shipped switch: the value it ships and where that value comes from."""
 
-    __slots__ = ("value", "source", "site", "proof")
+    __slots__ = ("value", "source", "proof")
 
-    def __init__(self, value, source, site=None, proof=None):
+    def __init__(self, value, source, proof=None):
         self.value = value
         self.source = source
-        self.site = site      # a prefill switch: the parse text that is its off-when-unset shape
-        self.proof = proof    # a non-zero value must carry where its proof is recorded
+        self.proof = proof      # a note on the record a flip would have to cite
+
+    def repin(self, value):
+        """the same switch pinned at another value (the fixtures' flips)."""
+        other = self.__class__.__new__(self.__class__)
+        for slot in ("value", "source", "proof"):
+            setattr(other, slot, getattr(self, slot))
+        other.value = value
+        return other
+
+
+class PrefillPin(Pin):
+    """one prefill switch: pinned by the text of every parse it has, not by a table row."""
+
+    __slots__ = ("sites", "vars", "reads")
+
+    def __init__(self, value, source, sites, vars=(), reads=1, proof=None):
+        Pin.__init__(self, value, source, proof)
+        self.sites = sites      # statements that must each occur exactly once (normalized)
+        self.vars = vars        # (variable, every statement allowed to assign it), normalized
+        self.reads = reads      # getenv calls the parse makes (a doubled read is still one door)
+
+    def repin(self, value):
+        other = Pin.repin(self, value)
+        for slot in ("sites", "vars", "reads"):
+            setattr(other, slot, getattr(self, slot))
+        return other
+
+
+class ValuePin(Pin):
+    """a switch that is not off/on but a measured number: the pin is the number."""
+
+    __slots__ = ("sites", "value_re")
+
+    def __init__(self, value, source, sites, value_re, proof=None):
+        Pin.__init__(self, value, source, proof)
+        self.sites = sites        # statements that must each occur exactly once (normalized)
+        self.value_re = value_re  # the group(1) of this regex over the site is the default
+
+    def repin(self, value):
+        other = Pin.repin(self, value)
+        for slot in ("sites", "value_re"):
+            setattr(other, slot, getattr(self, slot))
+        return other
 
 
 KEEP = "B6: off unless a proof is on record"
 GATE = "int-lam verdict: keep opt-in"
 
-PINS = {
-    # --- the audit's twelve, decode half: off, each with the gate row that says why
+# --- the switches this order covers: 0 unless a proof resolves -------------------------------
+AUDITED = {
+    # decode half: table rows of ggml_cl_lever_default
     "GGML_OPENCL_TOPK_NIB":        Pin(0, GATE + " (trace row NO)"),
     "GGML_OPENCL_PICK_WIDE":       Pin(0, GATE + " (trace row NO)"),
     "GGML_OPENCL_IDX_PAD_SG":      Pin(0, GATE + " (trace row NO)"),
@@ -66,95 +130,514 @@ PINS = {
     "GGML_OPENCL_ROUTER_RED1":     Pin(0, GATE + " (no per-lever proof)"),
     "GGML_OPENCL_ROUTER_TAIL1":    Pin(0, GATE + " (no per-lever proof)"),
     "GGML_OPENCL_SHEXP_GATE_RED1": Pin(0, GATE + " (CHECK cut)"),
-
-    # --- the audit's twelve, prefill half: off in their own parse, pinned by that text
-    "GGML_OPENCL_CVT_FUSE":        Pin(0, KEEP, site='g_cvtf_mask = e != nullptr ? atoi(e) : 0;'),
-    "GGML_OPENCL_F32MM_BM":        Pin(0, KEEP, site="bm_e != nullptr && atoi(bm_e) != 0"),
-    "GGML_OPENCL_F32MM_GATE1":     Pin(0, KEEP, site="g1_e != nullptr && atoi(g1_e) != 0"),
-    "GGML_OPENCL_HC_NORM_ROW":     Pin(0, KEEP,
-                                       site='getenv("GGML_OPENCL_HC_NORM_ROW"); return e != nullptr && atoi(e) != 0;'),
-
-    # --- out of this decision's scope: pinned at what the series ships, no proof asked
-    "GGML_OPENCL_FUSE_SHEXP2":      Pin(2, "out of scope: the value the series ships"),
-    "GGML_OPENCL_MV_Q8_R5G":        Pin(11, "out of scope: the value the series ships"),
-    "GGML_OPENCL_MV_Q8_R5G_NR":     Pin(2, "out of scope: the value the series ships"),
-    "GGML_OPENCL_FUSE_GDN_CONV":    Pin(2, "out of scope: the value the series ships"),
-    "GGML_OPENCL_FA_SPLIT_GQA":     Pin(1, "out of scope: the value the series ships"),
-    "GGML_OPENCL_FA_MERGE_PIPE":    Pin(1, "out of scope: the value the series ships"),
-    "GGML_OPENCL_FA_LIST":          Pin(1, "out of scope: the value the series ships"),
-    "GGML_OPENCL_TOPK_SLM":         Pin(1, "out of scope: the value the series ships"),
-    "GGML_OPENCL_FUSE_IDX_Q8":      Pin(1, "out of scope: the value the series ships"),
-    "GGML_OPENCL_FUSE_FWHT_SET_ROWS": Pin(1, "out of scope: the value the series ships"),
-    "GGML_OPENCL_FUSE_IDX_PAD":     Pin(1, "out of scope: the value the series ships"),
-    "GGML_OPENCL_FUSE_IDX_POOL":    Pin(1, "out of scope: the value the series ships"),
-    "GGML_OPENCL_FUSE_IDX_NORM_ROPE": Pin(1, "out of scope: the value the series ships"),
-    "GGML_OPENCL_FUSE_FWHT_GATE":   Pin(1, "out of scope: the value the series ships"),
-    "GGML_OPENCL_FWHT_SG":          Pin(1, "out of scope: the value the series ships"),
-    "GGML_OPENCL_FUSE_QK_NORM_ROPE": Pin(1, "out of scope: the value the series ships"),
-    "GGML_OPENCL_FUSE_MOE_DOWN_RED": Pin(1, "out of scope: the value the series ships"),
-    "GGML_OPENCL_FUSE_TOPK_QUANT":  Pin(1, "out of scope: the value the series ships"),
-    "GGML_OPENCL_FUSE_ROUTER_TOPK": Pin(1, "out of scope: the value the series ships"),
-    "GGML_OPENCL_FUSE_MOE_GU_IQ":   Pin(1, "out of scope: the value the series ships"),
-    "GGML_OPENCL_KQ_RL":            Pin(1, "out of scope: the value the series ships"),
-    "GGML_OPENCL_GDN_GRF128":       Pin(1, "out of scope: the value the series ships"),
-    "GGML_OPENCL_FUSE_GDN_CPY1":    Pin(1, "out of scope: the value the series ships"),
-    "GGML_OPENCL_FUSE_GDN_OUT":     Pin(1, "out of scope: the value the series ships"),
-    "GGML_OPENCL_TOPK_SCAN":        Pin(1, "out of scope: the value the series ships"),
+    "GGML_OPENCL_FUSE_QK_NORM_ROPE": Pin(0, "B2/B3: the card A/B recorded no gain, so off"),
+    "GGML_OPENCL_GDN_RS_INTEL":    PrefillPin(
+        0, "B2/B3: off, its own build is not measured",
+        sites=("if (getenv(\"GGML_OPENCL_GDN_RS_INTEL\") != nullptr && "
+               "atoi(getenv(\"GGML_OPENCL_GDN_RS_INTEL\")) != 0) {",),
+        reads=2),
+    "GGML_OPENCL_MV_Q8_ROWSPLIT_MC": PrefillPin(
+        0, "B2/B3: off, the rowsplit few-column form is not measured on its own",
+        sites=("int mv_q8_rowsplit_mc = 0;",
+               "if (const char * e = getenv(\"GGML_OPENCL_MV_Q8_ROWSPLIT_MC\")) {",
+               "backend_ctx->mv_q8_rowsplit_mc = atoi(e);"),
+        vars=(("mv_q8_rowsplit_mc", ("mv_q8_rowsplit_mc = 0;",
+                                     "mv_q8_rowsplit_mc = atoi(e);")),)),
+    # prefill half: a plain parse at the site; the statements below are that parse
+    "GGML_OPENCL_CVT_FUSE":        PrefillPin(
+        0, KEEP,
+        sites=("const char * e = getenv(\"GGML_OPENCL_CVT_FUSE\");",
+               "g_cvtf_mask = e != nullptr ? atoi(e) : 0;"),
+        vars=(("g_cvtf_mask", ("g_cvtf_mask = -1;",
+                               "g_cvtf_mask = e != nullptr ? atoi(e) : 0;",
+                               "g_cvtf_mask = mask;")),)),
+    # the tile lever has two doors: the build at load and the dispatch that launches it
+    "GGML_OPENCL_F32MM_BM":        PrefillPin(
+        0, KEEP,
+        sites=("const char * bm_e = getenv(\"GGML_OPENCL_F32MM_BM\");",
+               "if (bm_e != nullptr && atoi(bm_e) != 0) {",
+               "static const char * fbm_e = getenv(\"GGML_OPENCL_F32MM_BM\");",
+               "static const bool fbm_on = fbm_e != nullptr && atoi(fbm_e) != 0;"),
+        vars=(("bm_e", ("bm_e = getenv(\"GGML_OPENCL_F32MM_BM\");",)),
+              ("fbm_e", ("fbm_e = getenv(\"GGML_OPENCL_F32MM_BM\");",)),
+              ("fbm_on", ("fbm_on = fbm_e != nullptr && atoi(fbm_e) != 0;",)))),
+    "GGML_OPENCL_F32MM_GATE1":     PrefillPin(
+        0, KEEP,
+        sites=("const char * g1_e = getenv(\"GGML_OPENCL_F32MM_GATE1\");",
+               "if (g1_e != nullptr && atoi(g1_e) != 0) {",
+               "static const char * fg1_e = getenv(\"GGML_OPENCL_F32MM_GATE1\");",
+               "static const bool fg1_on = fg1_e != nullptr && atoi(fg1_e) != 0;"),
+        vars=(("g1_e", ("g1_e = getenv(\"GGML_OPENCL_F32MM_GATE1\");",)),
+              ("fg1_e", ("fg1_e = getenv(\"GGML_OPENCL_F32MM_GATE1\");",)),
+              ("fg1_on", ("fg1_on = fg1_e != nullptr && atoi(fg1_e) != 0;",)))),
+    "GGML_OPENCL_HC_NORM_ROW":     PrefillPin(
+        0, KEEP,
+        sites=("static const bool on = [] { const char * e = getenv(\"GGML_OPENCL_HC_NORM_ROW\"); "
+               "return e != nullptr && atoi(e) != 0; }();",)),
 }
 
-# the levers under audit: thirteen switches, twelve levers (the F32MM tile is two switches)
-AUDITED = {name for name, pin in PINS.items() if pin.source.startswith((GATE, KEEP))}
+# the four names another order delivers: add them here (with their sites) when they arrive
+AUDITED_TO_ADD = ()
 
-# a switch whose parse says "on unless the environment says 0": the shapes a flip to default-on takes
-FLIP_SHAPES = (
-    r'getenv\("%s"\)\s*==\s*nullptr\s*\|\|',
-    r'getenv\("%s"\)\s*!=\s*nullptr\s*\?\s*atoi\([^)]*\)\s*:\s*(?:1|true)\b',
-)
+# --- every other switch of the table: the shipped value is frozen, the rule does not read it ---
+CONCAT_SMALL_MAX_PIN = ValuePin(
+    16384, "B2/B3: the measured threshold; a change needs a recorded decision",
+    sites=("const size_t v = e != nullptr ? (size_t) atoll(e) : (size_t) 16384;",),
+    value_re=r"e != nullptr \? \(size_t\) atoll\(e\) : \(size_t\) (\d+)")
+
+FROZEN_SHIPPED = {
+    "GGML_OPENCL_CONCAT_SMALL_MAX": CONCAT_SMALL_MAX_PIN,
+    "GGML_OPENCL_FUSE_SHEXP2":      Pin(2, "frozen: the value the series ships"),
+    "GGML_OPENCL_MV_Q8_R5G":        Pin(11, "frozen: the value the series ships"),
+    "GGML_OPENCL_MV_Q8_R5G_NR":     Pin(2, "frozen: the value the series ships"),
+    "GGML_OPENCL_FUSE_GDN_CONV":    Pin(2, "frozen: the value the series ships"),
+    "GGML_OPENCL_FA_SPLIT_GQA":     Pin(1, "frozen: the value the series ships"),
+    "GGML_OPENCL_FA_MERGE_PIPE":    Pin(1, "frozen: the value the series ships"),
+    "GGML_OPENCL_FA_LIST":          Pin(1, "frozen: the value the series ships"),
+    "GGML_OPENCL_TOPK_SLM":         Pin(1, "frozen: the value the series ships"),
+    "GGML_OPENCL_FUSE_IDX_Q8":      Pin(1, "frozen: the value the series ships"),
+    "GGML_OPENCL_FUSE_FWHT_SET_ROWS": Pin(1, "frozen: the value the series ships"),
+    "GGML_OPENCL_FUSE_IDX_PAD":     Pin(1, "frozen: the value the series ships"),
+    "GGML_OPENCL_FUSE_IDX_POOL":    Pin(1, "frozen: the value the series ships"),
+    "GGML_OPENCL_FUSE_IDX_NORM_ROPE": Pin(1, "frozen: the value the series ships"),
+    "GGML_OPENCL_FUSE_FWHT_GATE":   Pin(1, "frozen: the value the series ships"),
+    "GGML_OPENCL_FWHT_SG":          Pin(1, "frozen: the value the series ships"),
+    "GGML_OPENCL_FUSE_MOE_DOWN_RED": Pin(1, "frozen: the value the series ships"),
+    "GGML_OPENCL_FUSE_TOPK_QUANT":  Pin(1, "frozen: the value the series ships"),
+    "GGML_OPENCL_FUSE_ROUTER_TOPK": Pin(1, "frozen: the value the series ships"),
+    "GGML_OPENCL_FUSE_MOE_GU_IQ":   Pin(1, "frozen: the value the series ships"),
+    "GGML_OPENCL_KQ_RL":            Pin(1, "frozen: the value the series ships"),
+    "GGML_OPENCL_GDN_GRF128":       Pin(1, "frozen: the value the series ships"),
+    "GGML_OPENCL_FUSE_GDN_CPY1":    Pin(1, "frozen: the value the series ships"),
+    "GGML_OPENCL_FUSE_GDN_OUT":     Pin(1, "frozen: the value the series ships"),
+    "GGML_OPENCL_TOPK_SCAN":        Pin(1, "frozen: the value the series ships"),
+}
+
+PINS = dict(AUDITED)
+for _name, _pin in FROZEN_SHIPPED.items():
+    assert _name not in PINS, "%s is in both sets" % _name
+    PINS[_name] = _pin
 
 
-def _llama_root():
+def norm(text):
+    return " ".join(text.split())
+
+
+def repo_root():
+    return Path(__file__).resolve().parents[2]
+
+
+def applied_tree():
+    """the tree the lever values come from; not being able to read it is a failure, not a skip."""
     raw = os.environ.get("LLAMA_SRC")
     if not raw:
-        raise unittest.SkipTest("LLAMA_SRC is unset: the patched llama tree is not available")
+        raise AssertionError("LLAMA_SRC is unset: this cell gates the shipped defaults of the applied "
+                             "tree and cannot see it, so it fails rather than passing with nothing read")
     root = Path(raw)
     for cand in (root, root.parent):
-        if (cand / OPENCL).exists():
+        if (cand / OPENCL).is_file():
             return cand
-    raise unittest.SkipTest("LLAMA_SRC has no ggml-opencl/ggml-opencl.cpp: the tree lacks the series")
+    raise AssertionError("LLAMA_SRC names no tree holding %s: the cell that gates the shipped "
+                         "defaults cannot read them" % OPENCL)
+
+
+def _strip_comments(text):
+    """the text as the compiler sees it: C comments removed, with the commented text kept aside.
+
+    Returns (code, comments): a row inside a comment is not a row to C, and a lever default found
+    in one is a hidden default rather than a harmless remark.
+    """
+    comments, out, i, n = [], [], 0, len(text)
+    while i < n:
+        if text.startswith("//", i):
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            comments.append(text[i:j])
+            i = j
+        elif text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+            comments.append(text[i:j])
+            i = j
+        elif text[i] == '"' or text[i] == "'":
+            q, j = text[i], i + 1
+            while j < n and text[j] != q:
+                j += 2 if text[j] == "\\" else 1
+            out.append(text[i:j + 1])
+            i = j + 1
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out), comments
+
+
+FUNCTION_RE = re.compile(r"static int ggml_cl_lever_default\s*\(\s*const char \*\s*name\s*\)\s*\{")
+
+
+def _function_body(text):
+    """ggml_cl_lever_default's body, comment-stripped, found by brace matching on that text.
+
+    Working on the stripped text is what makes a comment harmless: a brace inside one closes
+    nothing, and a decoy initializer inside one is not a table. The body is the only place a table
+    can live, so a row outside it is never read.
+    """
+    code, comments = _strip_comments(text)
+    m = FUNCTION_RE.search(code)
+    if m is None:
+        raise AssertionError("ggml_cl_lever_default is not in ggml-opencl.cpp")
+    start = code.index("{", m.start())
+    depth = 0
+    for i in range(start, len(code)):
+        if code[i] == "{":
+            depth += 1
+        elif code[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return code[start + 1:i], comments
+    raise AssertionError("ggml_cl_lever_default's body is not closed: the parse cannot tell where "
+                         "its table ends")
+
+
+def _initializer(body, comments):
+    """the text between the table's opening brace and its matching close, inside the body."""
+    at = body.find("d[] = {")
+    if at < 0:
+        raise AssertionError("ggml_cl_lever_default's table initializer is not in its body")
+    at = body.index("{", at)
+    depth = 0
+    for i in range(at, len(body)):
+        if body[i] == "{":
+            depth += 1
+        elif body[i] == "}":
+            depth -= 1
+            if depth == 0:
+                init = body[at + 1:i]
+                for comment in comments:
+                    for name in re.findall(r'"([A-Z0-9_]+)"\s*,\s*-?\d*', comment):
+                        if name in init or name in body:
+                            pass        # handled by the caller's commented-row rule below
+                return init, body[at:i + 1]
+    raise AssertionError("ggml_cl_lever_default's table initializer is not closed inside its body")
 
 
 def lever_table(text):
-    """name -> shipped default, read out of ggml_cl_lever_default."""
-    m = TABLE_RE.search(text)
-    if m is None:
-        raise AssertionError("ggml_cl_lever_default is not in ggml-opencl.cpp")
-    pairs = ENTRY_RE.findall(m.group(1))
-    if not pairs:
-        raise AssertionError("ggml_cl_lever_default's table parsed to nothing")
-    return {name: int(value) for name, value in pairs}
+    """name -> shipped default of ggml_cl_lever_default, exactly as C resolves it.
 
-
-def shipped_values(text):
-    """switch -> the value the tree ships; a prefill switch is 1 when its parse runs by default."""
-    table = lever_table(text)
+    C reads the initializer's entries in source order and returns the first row whose name matches.
+    This parse therefore reads only the function's own body, on comment-stripped text (a commented
+    row is not a row, and a decoy initializer in a comment is not a table), requires every entry of
+    the initializer to be a row it can read, refuses a name twice, and refuses a row hidden in a
+    comment or behind a preprocessor conditional - a region it cannot account for is not skipped.
+    """
+    body, comments = _function_body(text)
+    for comment in comments:
+        for name, _value in ENTRY_RE.findall(comment):
+            raise AssertionError("a commented row carries a lever default for %s: C does not read it, "
+                                 "so the shipped value is not the one a reader sees" % name)
+    if "#" in body:
+        raise AssertionError("ggml_cl_lever_default's body carries a preprocessor directive (%r): a "
+                             "conditional region over the table is not modelled, so the parse cannot "
+                             "say what C compiles" % body[body.index("#"):][:40].split("\n")[0])
+    init, _whole = _initializer(body, comments)
     values = {}
-    for name, pin in PINS.items():
-        if pin.site is None:
-            if name in table:
-                values[name] = table[name]
-            continue
-        if name not in text:
-            continue
-        flipped = any(re.search(shape % re.escape(name), text) for shape in FLIP_SHAPES)
-        off_shape = pin.site.replace("\n", r"\s*") in re.sub(r"\s+", " ", text)
-        values[name] = 0 if off_shape and not flipped else 1
+    entries, depth, current = [], 0, []
+    for ch in init:
+        if ch == "{":
+            depth += 1
+        if depth > 0:
+            current.append(ch)
+        if ch == "}":
+            depth -= 1
+            if depth == 0:
+                entries.append("".join(current))
+                current = []
+    for entry in entries:
+        m2 = re.fullmatch(r'\{\s*"([A-Z0-9_]+)"\s*,\s*(-?\d+)\s*\}\s*,?', entry.strip())
+        if m2 is None:
+            raise AssertionError("an entry of ggml_cl_lever_default cannot be read as a row: %r - a "
+                                 "row this parse skips could be a lever's shipped default"
+                                 % norm(entry)[:70])
+        name, value = m2.group(1), int(m2.group(2))
+        if name in values:
+            raise AssertionError("ggml_cl_lever_default has more than one row for %s: C returns the "
+                                 "first, so the table is ambiguous" % name)
+        values[name] = value
+    if not values:
+        raise AssertionError("ggml_cl_lever_default's table parsed to nothing")
     return values
 
 
-def pin_findings(values, pins=None, audited=None):
-    """what is wrong with the values the tree ships; [] when the pins hold."""
+def assignments(text, var):
+    """every statement that assigns `var`, normalized (an augmented write included)."""
+    pat = re.compile(r"\b%s\s*(?:[+\-*/%%]?=|\+\+|--)[^;]*;" % re.escape(var))
+    return [norm(m.group(0)) for m in pat.finditer(text)]
+
+
+def _in_line_comment(line, idx):
+    """is the token at idx inside a // comment of this line? (a string before it is walked over)"""
+    in_string = False
+    i = 0
+    while i < idx:
+        c = line[i]
+        if in_string:
+            if c == "\\":
+                i += 2
+                continue
+            if c == '"':
+                in_string = False
+        elif c == '"':
+            in_string = True
+        elif c == "/" and i + 1 < len(line) and line[i + 1] == "/":
+            return True
+        i += 1
+    return False
+
+
+def prefill_findings(text, pins=None, proven=()):
+    """what is wrong with the prefill parses; [] when each is exactly the pinned off form.
+
+    A pin that ships on with a resolving proof is not held to the off form: that is what "off until
+    proven" means. Every other pin is.
+
+    Judged: the switch is read by exactly the parses recorded here (a code occurrence outside
+    them is a second door), every recorded statement is present exactly once - so a wider
+    condition is not the recorded one - and the variables the parse lands in are written nowhere
+    but where it is recorded, so a later statement cannot replace the environment's answer.
+    """
+    pins = {n: p for n, p in (PINS if pins is None else pins).items()
+            if isinstance(p, PrefillPin) and not isinstance(p, ValuePin)}
+    flat = norm(text)
+    out = []
+    for name, pin in sorted(pins.items()):
+        if pin.value != 0 and name in proven:
+            continue
+        code_mentions = 0
+        for line in text.split("\n"):
+            start = 0
+            while True:
+                at = line.find(name, start)
+                if at < 0:
+                    break
+                start = at + 1
+                after = line[at + len(name): at + len(name) + 1]
+                if after.isalnum() or after == "_":
+                    continue          # a longer name that starts with this one
+                is_read = 'getenv("' in line[max(0, at - 8):at]
+                if not is_read and _in_line_comment(line, at):
+                    continue          # a comment mentioning the switch reads nothing
+                code_mentions += 1
+                if not any(norm(site) in norm(line) for site in pin.sites):
+                    out.append("%s: a parse outside the recorded ones: %r" % (name, norm(line)[:90]))
+        if code_mentions == 0:
+            out.append("%s: no code reads the switch any more (its parse moved or was dropped)" % name)
+        for site in pin.sites:
+            n = flat.count(norm(site))
+            if n != 1:
+                out.append("%s: the recorded parse %r occurs %d times" % (name, norm(site)[:70], n))
+        for var, allowed in pin.vars:
+            found = set(assignments(text, var))
+            for stmt in sorted(found - {norm(a) for a in allowed}):
+                out.append("%s: %s is written outside the parse (%r): a later statement can replace "
+                           "the environment's answer" % (name, var, stmt[:70]))
+            for stmt in sorted({norm(a) for a in allowed} - found):
+                out.append("%s: the recorded write of %s is gone (%r)" % (name, var, stmt[:70]))
+    return out
+
+
+def registry_rows(text):
+    """switch -> the evidence cells of its row(s) in the switch registry."""
+    rows = {}
+    for line in text.split("\n"):
+        m = re.match(r"^\|\s*`([A-Z0-9_]+)`\s*\|", line)
+        if m is None:
+            continue
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        evidence = cells[-1] if len(cells) >= 5 else ""
+        rows.setdefault(m.group(1), []).append(evidence)
+    return rows
+
+
+def proof_sections(text):
+    """switch -> the body of the record's section for it (a '### ' heading naming the switch)."""
+    sections, current, body = {}, None, []
+    for line in text.split("\n"):
+        if line.startswith("### "):
+            if current is not None:
+                sections[current] = "\n".join(body)
+            current, body = None, []
+            for name in re.findall(r"`(GGML_OPENCL_[A-Z0-9_]+)`", line):
+                current = name
+            continue
+        if current is not None:
+            body.append(line)
+    if current is not None:
+        sections[current] = "\n".join(body)
+    return sections
+
+
+RECORD_PATH_RE = re.compile(r"[A-Za-z0-9_./+-]+\.(?:md|tsv|txt|json)")
+HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$", re.M)
+PARITY_RE = re.compile(r"\bparity\b", re.I)
+KL_RE = re.compile(r"\bkl\b", re.I)
+NATS_RE = re.compile(r"(\d+\.\d+)\s*nats", re.I)
+
+
+def sections(text):
+    """[(heading, body)] of a markdown record: every heading and what stands under it."""
+    out = []
+    marks = list(HEADING_RE.finditer(text))
+    for i, m in enumerate(marks):
+        end = marks[i + 1].start() if i + 1 < len(marks) else len(text)
+        out.append((m.group(2).strip(), text[m.end():end]))
+    return out
+
+
+def _measurement_in_section(body):
+    """parity and a mean KL within the bar, judged inside one section only."""
+    if not PARITY_RE.search(body) or not KL_RE.search(body):
+        return False
+    figures = [float(v) for v in NATS_RE.findall(body)]
+    return bool(figures) and all(v <= PROOF_KL_LIMIT for v in figures)
+
+
+def _switch_section(text, switch):
+    """the body of the record's section whose heading names this switch, or None."""
+    for heading, body in sections(text):
+        if re.search(r"(^|[^A-Za-z0-9_])%s([^A-Za-z0-9_]|$)" % re.escape(switch), heading):
+            return body
+    return None
+
+
+def _confined(raw, root, own):
+    """the path a proof names, if it is inside the tree, is not the decision record itself, exists."""
+    candidate = Path(raw)
+    if candidate.is_absolute():
+        return None, "an absolute path is not a path in this tree"
+    base = Path(root).resolve()
+    resolved = (base / candidate).resolve()
+    try:
+        resolved.relative_to(base)
+    except ValueError:
+        return None, "the path leaves the tree (%s)" % raw
+    if resolved == own:
+        return None, "the decision record cannot be its own proof"
+    if not resolved.is_file():
+        return None, "no such file"
+    return resolved, None
+
+
+def _resolved_records(body, switch, root):
+    """(records that resolve, the reasons the others do not)."""
+    own = (Path(root) / PROOF_RECORD).resolve()
+    good, bad = [], []
+    for raw in RECORD_PATH_RE.findall(body):
+        path, why = _confined(raw, root, own)
+        if path is None:
+            bad.append("%s: %s" % (raw, why))
+            continue
+        record = path.read_text(errors="replace")
+        section = _switch_section(record, switch)
+        if section is None:
+            bad.append("%s: the record has no section headed by %s" % (raw, switch))
+            continue
+        if not _measurement_in_section(section):
+            bad.append("%s: its section for %s states no measurement within the bar" % (raw, switch))
+            continue
+        good.append(raw)
+    return good, bad
+
+
+def proven_switches(record_text=None, root=None):
+    """the switches whose section of the decision record resolves to a per-switch record."""
+    root = repo_root() if root is None else Path(root)
+    if record_text is None:
+        record_text = (root / PROOF_RECORD).read_text()
+    out = set()
+    for name, body in proof_sections(record_text).items():
+        if not _measurement_in_section(body):
+            continue
+        if _resolved_records(body, name, root)[0]:
+            out.add(name)
+    return out
+
+
+def proof_findings(pins=None, record_text=None, root=None):
+    """an audited pin that ships on must resolve to a proof in the decision record."""
     pins = PINS if pins is None else pins
-    audited = AUDITED if audited is None else audited
+    root = repo_root() if root is None else Path(root)
+    if record_text is None:
+        record_path = root / PROOF_RECORD
+        if not record_path.is_file():
+            return ["the proof record %s is missing: no lever can be pinned on" % PROOF_RECORD]
+        record_text = record_path.read_text()
+    sections_ = proof_sections(record_text)
+    out = []
+    for name, pin in sorted(pins.items()):
+        if pin.value == 0 or name not in AUDITED:
+            continue
+        if name not in sections_:
+            out.append("%s: pinned on (%d) and the record has no section for it - %s"
+                       % (name, pin.value, PROOF_RULE))
+            continue
+        body = sections_[name]
+        if not PARITY_RE.search(body):
+            out.append("%s: the record's section does not state parity" % name)
+        if not KL_RE.search(body):
+            out.append("%s: the record's section does not state a KL figure" % name)
+        figures = [float(v) for v in NATS_RE.findall(body)]
+        if not figures:
+            out.append("%s: the record's section states no KL figure in nats" % name)
+        elif any(v > PROOF_KL_LIMIT for v in figures):
+            out.append("%s: the record's section states a KL of %s nats, worse than %s"
+                       % (name, max(figures), PROOF_KL_LIMIT))
+        good, bad = _resolved_records(body, name, root)
+        if not good:
+            out.append("%s: no record it names resolves (%s)" % (name, "; ".join(bad) or "none named"))
+    return out
+
+
+def value_findings(text, pins=None):
+    """a value pin's number: the site must be there once, and the number it yields is the pin's."""
+    pins = {n: p for n, p in (PINS if pins is None else pins).items() if isinstance(p, ValuePin)}
+    flat = norm(text)
+    out = []
+    for name, pin in sorted(pins.items()):
+        for site in pin.sites:
+            n = flat.count(norm(site))
+            if n != 1:
+                out.append("%s: the recorded site %r occurs %d times" % (name, norm(site)[:70], n))
+        m = re.search(norm(pin.value_re), flat)
+        if m is None:
+            out.append("%s: the site yields no default number any more (%s)" % (name, pin.value_re))
+            continue
+        if int(m.group(1)) != pin.value:
+            out.append("%s: the tree ships %s, pinned %d (%s)" % (name, m.group(1), pin.value, pin.source))
+    return out
+
+
+def shipped_values(text):
+    """switch -> the value the tree ships: a table row, a value site, or 0 while a parse holds."""
+    table = lever_table(text)
+    proven = proven_switches()
+    values = {}
+    for name, pin in PINS.items():
+        if isinstance(pin, ValuePin):
+            flat = norm(text)
+            m = re.search(norm(pin.value_re), flat)
+            values[name] = int(m.group(1)) if m else None
+        elif isinstance(pin, PrefillPin):
+            if pin.value != 0 and name in proven:
+                values[name] = pin.value
+            else:
+                values[name] = 1 if prefill_findings(text, {name: pin}, proven) else 0
+        else:
+            values[name] = table.get(name)
+    return values
+
+
+def drift_findings(values, pins=None):
+    """every pin's shipped value, against the value it is pinned at."""
+    pins = PINS if pins is None else pins
     out = []
     for name in sorted(pins):
         pin = pins[name]
@@ -164,81 +647,314 @@ def pin_findings(values, pins=None, audited=None):
             continue
         if actual != pin.value:
             out.append("%s: ships %s, pinned %d (%s)" % (name, actual, pin.value, pin.source))
-        if name in audited and pin.value != 0 and not pin.proof:
-            out.append("%s: pinned on without a proof on record (%s)" % (name, PROOF_RECORD))
     return out
 
 
 class ShippedDefaults(unittest.TestCase):
-    def setUp(self):
-        self.text = (_llama_root() / OPENCL).read_text()
-        self.values = shipped_values(self.text)
+    @classmethod
+    def setUpClass(cls):
+        cls.root = applied_tree()
+        cls.text = (cls.root / OPENCL).read_text()
 
-    def test_every_pinned_switch_ships_the_pinned_value(self):
-        self.assertEqual(pin_findings(self.values), [])
+    def test_audited_switch_ships_its_pinned_value(self):
+        self.assertEqual(drift_findings(shipped_values(self.text), AUDITED), [])
 
-    def test_no_lever_of_the_table_is_missing_from_the_pins(self):
-        # a new lever starts with a pin: its default is a decision with a source, not whatever the
-        # patch that added it happened to write
+    def test_frozen_switch_ships_its_frozen_value(self):
+        self.assertEqual(drift_findings(shipped_values(self.text), FROZEN_SHIPPED), [])
+
+    def test_value_sites_yield_the_pinned_number(self):
+        self.assertEqual(value_findings(self.text), [])
+
+    def test_prefill_parses_are_exactly_the_pinned_off_forms(self):
+        # the proven set is passed on the gate path too: a lever whose proof resolves may ship a
+        # changed default-on parse, which is what "off until proven" means
+        self.assertEqual(prefill_findings(self.text, proven=proven_switches()), [])
+
+    def test_every_table_row_is_in_exactly_one_set(self):
         for name in sorted(lever_table(self.text)):
-            self.assertIn(name, PINS, "%s has a shipped default and no pin: add one naming the "
-                                       "proof or the gate that keeps it off" % name)
+            self.assertIn(name, PINS, "%s has a shipped default and no pin: add it to AUDITED with its "
+                                      "source, or to FROZEN_SHIPPED" % name)
 
-    def test_the_audited_set_is_the_twelve_levers(self):
-        self.assertEqual(AUDITED, {
-            # nine decode switches
+    def test_the_audited_set_is_the_sixteen_switch_names(self):
+        self.assertEqual(set(AUDITED), {
             "GGML_OPENCL_TOPK_NIB", "GGML_OPENCL_PICK_WIDE", "GGML_OPENCL_IDX_PAD_SG",
             "GGML_OPENCL_KQ_GU_SPLIT", "GGML_OPENCL_KQ_RED_SPLIT", "GGML_OPENCL_KQ_RED_TAIL1",
             "GGML_OPENCL_ROUTER_RED1", "GGML_OPENCL_ROUTER_TAIL1", "GGML_OPENCL_SHEXP_GATE_RED1",
-            # three prefill levers: CVT_FUSE, the F32MM tile (BM and GATE1), HC_NORM_ROW
             "GGML_OPENCL_CVT_FUSE", "GGML_OPENCL_F32MM_BM", "GGML_OPENCL_F32MM_GATE1",
             "GGML_OPENCL_HC_NORM_ROW",
+            # the four the B2/B3 order decided: three off-unless-proven
+            "GGML_OPENCL_FUSE_QK_NORM_ROPE", "GGML_OPENCL_GDN_RS_INTEL",
+            "GGML_OPENCL_MV_Q8_ROWSPLIT_MC",
         })
-        self.assertEqual(len(AUDITED), 13, "thirteen switch names for twelve levers")
+        self.assertEqual(len(AUDITED), 16, "sixteen switch names for fifteen levers")
+        self.assertEqual(AUDITED_TO_ADD, (), "the place for the next names a decision delivers")
 
-    def test_no_prefill_switch_has_a_default_on_shape(self):
-        # the prefill levers are not rows of ggml_cl_lever_default; their parse is where they can be
-        # flipped, so the shapes a flip takes are checked directly
-        for name, pin in PINS.items():
-            if pin.site is None:
-                continue
-            for shape in FLIP_SHAPES:
-                self.assertIsNone(re.search(shape % re.escape(name), self.text),
-                                  "%s has a default-on parse (%s)" % (name, shape))
+    def test_the_record_names_the_rule_and_the_scope(self):
+        text = (repo_root() / PROOF_RECORD).read_text()
+        self.assertIn("0.03 nats", text, "the record does not state the KL bar")
+        self.assertIn("parity", text.lower(), "the record does not state token parity")
+        for name in sorted(AUDITED):
+            self.assertIn(name, text, "the record does not name %s, so no proof for it could live there"
+                          % name)
+        # the threshold switch is not an on/off and lives in its own table of the record
+        self.assertIn("GGML_OPENCL_CONCAT_SMALL_MAX", text)
+        self.assertIn("16384", text)
+        self.assertIn("Proofs on record so far: none", text,
+                      "the record's proof count changed: a proof section belongs there with its record")
+
+    def test_the_registry_names_every_audited_switch(self):
+        rows = registry_rows((repo_root() / REGISTRY).read_text())
+        for name in sorted(AUDITED):
+            self.assertIn(name, rows, "the switch registry has no row for %s, so no proof for it could "
+                                      "be recorded" % name)
 
 
 class TheRule(unittest.TestCase):
-    """the rule itself, on synthetic values: off by default, on only with a proof on record."""
+    """the rule on synthetic values: off unless a recorded proof says otherwise."""
 
     def test_a_flip_without_a_proof_is_a_finding(self):
         values = {name: pin.value for name, pin in PINS.items()}
         values["GGML_OPENCL_F32MM_BM"] = 1
-        self.assertEqual(len(pin_findings(values)), 1)
-        self.assertIn("ships 1, pinned 0", pin_findings(values)[0])
-
-    def test_a_pinned_on_value_with_a_proof_is_allowed(self):
-        # the rule is "off until proven", not "off forever": an entry may be turned on by naming the
-        # measurement that justifies it
-        pins = dict(PINS)
-        pins["GGML_OPENCL_F32MM_BM"] = Pin(1, KEEP, site=PINS["GGML_OPENCL_F32MM_BM"].site,
-                                           proof="window <label>: token parity, KL within 0.03 nats")
-        values = {name: pin.value for name, pin in pins.items()}
-        values["GGML_OPENCL_F32MM_BM"] = 1
-        self.assertEqual(pin_findings(values, pins=pins), [])
-
-    def test_a_pinned_on_value_without_a_proof_is_a_finding(self):
-        pins = dict(PINS)
-        pins["GGML_OPENCL_CVT_FUSE"] = Pin(1, KEEP, site=PINS["GGML_OPENCL_CVT_FUSE"].site)
-        values = {name: pin.value for name, pin in pins.items()}
-        values["GGML_OPENCL_CVT_FUSE"] = 1
-        found = pin_findings(values, pins=pins)
+        found = drift_findings(values, AUDITED)
         self.assertEqual(len(found), 1)
-        self.assertIn("without a proof on record", found[0])
+        self.assertIn("ships 1, pinned 0", found[0])
+
+    def test_a_pinned_on_value_without_a_record_section_is_a_finding(self):
+        pins = dict(PINS)
+        pins["GGML_OPENCL_F32MM_BM"] = PINS["GGML_OPENCL_F32MM_BM"].repin(1)
+        found = proof_findings(pins=pins, record_text="# record\n\nno sections at all\n")
+        self.assertEqual(len(found), 1)
+        self.assertIn("no section for it", found[0])
+
+    def test_the_record_missing_altogether_is_a_finding(self):
+        pins = dict(PINS)
+        pins["GGML_OPENCL_F32MM_BM"] = PINS["GGML_OPENCL_F32MM_BM"].repin(1)
+        out = proof_findings(pins=pins, record_text=None, root=Path("/nonexistent-tree"))
+        self.assertEqual(len(out), 1)
+        self.assertIn("is missing", out[0])
+
+    def _tmp_root(self, files):
+        """a throwaway tree holding the records a fixture names."""
+        import tempfile
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        for name, text in files.items():
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        return root
+
+    def test_a_proof_row_that_does_not_resolve_is_a_finding(self):
+        pins = dict(PINS)
+        pins["GGML_OPENCL_F32MM_BM"] = PINS["GGML_OPENCL_F32MM_BM"].repin(1)
+        record = ("### `GGML_OPENCL_F32MM_BM` - proven 2026-12-18\n\ntoken parity: equal\n"
+                  "mean KL: 0.01 nats\nrecord: docs/no-such-record.md\n")
+        root = self._tmp_root({})
+        found = proof_findings(pins=pins, record_text=record, root=root)
+        self.assertEqual(len(found), 1)
+        self.assertIn("no record it names resolves", found[0])
+        self.assertIn("no such file", found[0])
+
+    def test_a_record_that_exists_but_names_no_switch_is_a_finding(self):
+        # existence is not a proof: the record has to be a record of THIS lever's measurement
+        pins = dict(PINS)
+        pins["GGML_OPENCL_F32MM_BM"] = PINS["GGML_OPENCL_F32MM_BM"].repin(1)
+        root = self._tmp_root({"CHANGELOG.md": "an unrelated change log entry\n"})
+        record = ("### `GGML_OPENCL_F32MM_BM` - proven 2026-12-18\n\ntoken parity: equal\n"
+                  "mean KL: 0.01 nats\nrecord: CHANGELOG.md\n")
+        found = proof_findings(pins=pins, record_text=record, root=root)
+        self.assertEqual(len(found), 1)
+        self.assertIn("no section headed by GGML_OPENCL_F32MM_BM", found[0])
+
+    def test_a_whole_file_that_happens_to_carry_the_words_is_no_proof(self):
+        # the reviewer's probe: the switch registry names every switch and states the rule, so a
+        # whole-file substring match would accept it as a proof for any of them
+        pins = dict(PINS)
+        pins["GGML_OPENCL_F32MM_BM"] = PINS["GGML_OPENCL_F32MM_BM"].repin(1)
+        root = repo_root()
+        record = ("### `GGML_OPENCL_F32MM_BM` - proven 2026-12-18\n\ntoken parity: equal\n"
+                  "mean KL: 0.01 nats\nrecord: docs/switches.md\n")
+        found = proof_findings(pins=pins, record_text=record, root=root)
+        self.assertTrue(found, "a file that merely names the switch and the rule passed as a proof")
+        self.assertIn("no section headed by GGML_OPENCL_F32MM_BM", " ".join(found))
+        self.assertNotIn("GGML_OPENCL_F32MM_BM", proven_switches(record_text=record, root=root))
+
+    def test_a_path_that_leaves_the_tree_is_no_proof(self):
+        pins = dict(PINS)
+        pins["GGML_OPENCL_F32MM_BM"] = PINS["GGML_OPENCL_F32MM_BM"].repin(1)
+        root = self._tmp_root({"docs/ok.md":
+                               "## GGML_OPENCL_F32MM_BM\ntoken parity: equal\nmean KL: 0.01 nats\n"})
+        outside = Path(root).parent / "outside-record.md"
+        outside.write_text("## GGML_OPENCL_F32MM_BM\ntoken parity: equal\nmean KL: 0.01 nats\n")
+        self.addCleanup(outside.unlink)
+        for spelling in ("../outside-record.md", str(outside)):
+            record = ("### `GGML_OPENCL_F32MM_BM` - proven\ntoken parity: equal\nmean KL: 0.01 nats\n"
+                      "record: %s\n" % spelling)
+            found = proof_findings(pins=pins, record_text=record, root=root)
+            self.assertTrue(found, "the path %r was accepted as a record in this tree" % spelling)
+
+    def test_a_section_figure_worse_than_the_bar_is_a_finding(self):
+        pins = dict(PINS)
+        pins["GGML_OPENCL_F32MM_BM"] = PINS["GGML_OPENCL_F32MM_BM"].repin(1)
+        root = self._tmp_root({"docs/ok.md":
+                               "## GGML_OPENCL_F32MM_BM\ntoken parity: equal\nmean KL: 0.01 nats\n"})
+        record = ("### `GGML_OPENCL_F32MM_BM` - proven\ntoken parity: equal\nmean KL: 0.01 nats\n"
+                  "a second row read 0.05 nats on another depth\nrecord: docs/ok.md\n")
+        found = proof_findings(pins=pins, record_text=record, root=root)
+        self.assertTrue(found, "a section stating a figure worse than the bar passed")
+
+    def test_the_decision_record_cannot_be_its_own_proof(self):
+        # the same file under another spelling is still the same file
+        pins = dict(PINS)
+        pins["GGML_OPENCL_F32MM_BM"] = PINS["GGML_OPENCL_F32MM_BM"].repin(1)
+        text = "### `GGML_OPENCL_F32MM_BM` - proven\ntoken parity: equal\nmean KL: 0.01 nats\n"
+        root = repo_root()
+        for spelling in (str(PROOF_RECORD), "./" + str(PROOF_RECORD)):
+            record = text + "record: %s\n" % spelling
+            found = proof_findings(pins=pins, record_text=record, root=root)
+            self.assertEqual(len(found), 1, "the record passed as its own proof via %r" % spelling)
+
+    def test_a_proof_backed_pin_is_allowed(self):
+        pins = dict(PINS)
+        pins["GGML_OPENCL_F32MM_BM"] = PINS["GGML_OPENCL_F32MM_BM"].repin(1)
+        root = self._tmp_root({"docs/measurement-bm-tile.md":
+                               "# the tile's measurement\n\n## GGML_OPENCL_F32MM_BM at 2,048 rows\n\n"
+                               "token parity: identical ids to the baseline arm\n"
+                               "mean KL: 0.01 nats\n"})
+        record = ("### `GGML_OPENCL_F32MM_BM` - proven 2026-12-18\n\ntoken parity: equal\n"
+                  "mean KL: 0.01 nats\nrecord: docs/measurement-bm-tile.md\n")
+        self.assertEqual(proof_findings(pins=pins, record_text=record, root=root), [])
+
+    def test_a_proven_flip_is_not_held_to_the_off_parse(self):
+        # "off until proven": a pin at 1 with a resolving record is not judged by the off form
+        text = "int f(void) { return 0; }"
+        pins = {"GGML_OPENCL_F32MM_BM": PINS["GGML_OPENCL_F32MM_BM"].repin(1)}
+        self.assertNotEqual(prefill_findings(text, pins), [])
+        self.assertEqual(prefill_findings(text, pins, proven={"GGML_OPENCL_F32MM_BM"}), [])
 
     def test_a_missing_switch_is_a_finding(self):
         values = {name: pin.value for name, pin in PINS.items()}
         del values["GGML_OPENCL_TOPK_NIB"]
-        self.assertIn("not in the applied tree", pin_findings(values)[0])
+        self.assertIn("not in the applied tree", drift_findings(values)[0])
+
+    def test_a_frozen_switch_is_not_held_to_the_rule(self):
+        # the off-unless-proven rule reads AUDITED only: a frozen shipped row keeps its value
+        self.assertNotIn("GGML_OPENCL_CONCAT_SMALL_MAX", AUDITED)
+        self.assertTrue(isinstance(FROZEN_SHIPPED["GGML_OPENCL_CONCAT_SMALL_MAX"], ValuePin))
+        self.assertEqual(proof_findings(), [])
+
+
+class Mutations(unittest.TestCase):
+    """the two ways a prefill pin could pass while the lever is on: a widened condition and a
+    later write of the variable. Both are red cells against the applied tree."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.text = (applied_tree() / OPENCL).read_text()
+
+    def test_a_widened_condition_is_a_finding(self):
+        old = "if (bm_e != nullptr && atoi(bm_e) != 0) {"
+        mutated = self.text.replace(old, "if (bm_e != nullptr && atoi(bm_e) != 0 || true) {")
+        self.assertNotEqual(mutated, self.text, "the mutation did not apply: the parse text moved")
+        found = prefill_findings(mutated)
+        self.assertTrue(found, "a condition with an added operand still passed the pin")
+        self.assertTrue(any("F32MM_BM" in f for f in found), found)
+
+    def test_the_gate_path_hands_the_proven_set_to_the_parse_check(self):
+        # the gate cell's own call must hand the proven set to the check: without it, a lever whose
+        # proof resolves can never ship a changed default-on parse, which is "off forever"
+        source = Path(__file__).read_text()
+        call = "self.assertEqual(prefill_findings(self.text, proven=proven_switches()), [])"
+        self.assertIn(call, source,
+                      "the tree cell calls prefill_findings without the proven set, so a proven "
+                      "lever's parse is judged as if it had no proof")
+        # and the behaviour behind it, on the real tree text: a pin at 1 with its proof resolves and
+        # may ship the widened parse; the same pin without the proof is held to the off form
+        pins = {"GGML_OPENCL_F32MM_BM": PINS["GGML_OPENCL_F32MM_BM"].repin(1)}
+        widened = self.text.replace("if (bm_e != nullptr && atoi(bm_e) != 0) {",
+                                    "if (bm_e != nullptr && atoi(bm_e) != 0 || true) {")
+        self.assertNotEqual(widened, self.text, "the mutation did not apply: the parse moved")
+        self.assertTrue(prefill_findings(widened, pins), "an unproven widened parse was not reported")
+        self.assertEqual(prefill_findings(widened, pins, proven=frozenset({"GGML_OPENCL_F32MM_BM"})), [],
+                         "a proven lever's parse was still held to the off form")
+
+    def test_a_post_hoc_default_write_is_a_finding(self):
+        old = "g_cvtf_mask = e != nullptr ? atoi(e) : 0;"
+        mutated = self.text.replace(
+            old, old + " if (g_cvtf_mask == 0) g_cvtf_mask = 7;")
+        self.assertNotEqual(mutated, self.text, "the mutation did not apply: the parse text moved")
+        found = prefill_findings(mutated)
+        self.assertTrue(found, "a second write of the parsed variable still passed the pin")
+        self.assertTrue(any("CVT_FUSE" in f for f in found), found)
+
+    def test_a_second_read_of_the_switch_is_a_finding(self):
+        old = 'const char * g1_e = getenv("GGML_OPENCL_F32MM_GATE1");'
+        mutated = self.text.replace(
+            old, old + '\n            if (getenv("GGML_OPENCL_F32MM_GATE1")) { }')
+        found = prefill_findings(mutated)
+        self.assertTrue(found, "a second parse of the switch still passed the pin")
+
+    def test_a_decoy_initializer_in_a_comment_is_a_finding(self):
+        # the reviewer's probe: a comment carrying the table in front of the function, and the real
+        # row flipped - a parse that searches the file instead of the body reads the decoy
+        body = self.text[self.text.index("static int ggml_cl_lever_default"):]
+        rows = sorted((name, pin.value) for name, pin in PINS.items())[:3]
+        decoy = "// d[] = { " + ", ".join('{ "%s", %d }' % (n, v) for n, v in rows) + " }\n"
+        flipped = body.replace('{ "GGML_OPENCL_TOPK_NIB", 0 }', '{ "GGML_OPENCL_TOPK_NIB", 1 }', 1)
+        mutated = self.text[:self.text.index("static int ggml_cl_lever_default")] + decoy + flipped
+        self.assertNotEqual(mutated, self.text, "the mutation did not apply: the table moved")
+        with self.assertRaises(AssertionError):
+            lever_table(mutated)
+
+    def test_an_unbalanced_brace_in_a_comment_does_not_truncate_the_table(self):
+        # a brace inside a comment closes nothing; counting braces in raw text would cut the table
+        # short and report the levers behind the cut as absent
+        old = '{ "GGML_OPENCL_ROUTER_TAIL1", 0 }'
+        mutated = self.text.replace(old, old + " /* } */", 1)
+        self.assertNotEqual(mutated, self.text, "the mutation did not apply: the row moved")
+        table = lever_table(mutated)
+        self.assertEqual(set(table), set(lever_table(self.text)),
+                         "a comment's brace truncated the table")
+
+    def test_a_row_behind_a_preprocessor_conditional_is_a_finding(self):
+        # a region the parse cannot model is a failure, not a skip
+        old = '{ "GGML_OPENCL_KQ_RED_SPLIT", 0 }'
+        mutated = self.text.replace(old, "#if 0\n" + old + "\n#endif", 1)
+        self.assertNotEqual(mutated, self.text, "the mutation did not apply: the row moved")
+        with self.assertRaises(AssertionError):
+            lever_table(mutated)
+
+    def test_an_unreadable_table_row_is_a_finding(self):
+        # an entry the parser cannot read must fail, not be skipped: C would evaluate it, and the
+        # first row wins there, so a skipped row can be a lever's real default
+        old = '{ "GGML_OPENCL_TOPK_NIB", 0 }'
+        mutated = self.text.replace(old, '{ "GGML_OPENCL_TOPK_NIB", 0x1 }, ' + old, 1)
+        self.assertNotEqual(mutated, self.text, "the mutation did not apply: the row moved")
+        with self.assertRaises(AssertionError):
+            lever_table(mutated)
+
+    def test_a_block_commented_row_is_a_finding(self):
+        # a row inside a block comment is not a row to C; the tree must not carry a lever default
+        # in one, because the value a reader sees would not be the value the build runs
+        old = '{ "GGML_OPENCL_FUSE_SHEXP2", 2 }'
+        mutated = self.text.replace(old, "/* " + old + " */", 1)
+        self.assertNotEqual(mutated, self.text, "the mutation did not apply: the row moved")
+        with self.assertRaises(AssertionError):
+            lever_table(mutated)
+
+    def test_a_duplicate_table_row_is_a_finding(self):
+        old = '{ "GGML_OPENCL_TOPK_NIB", 0 }'
+        mutated = self.text.replace(old, old + ', { "GGML_OPENCL_TOPK_NIB", 2 }')
+        with self.assertRaises(AssertionError):
+            lever_table(mutated)
+
+    def test_a_commented_table_row_is_a_finding(self):
+        old = '{ "GGML_OPENCL_KQ_RED_SPLIT", 0 }'
+        mutated = self.text.replace(old, '// { "GGML_OPENCL_KQ_RED_SPLIT", 1 }')
+        self.assertNotEqual(mutated, self.text, "the mutation did not apply: the row moved")
+        with self.assertRaises(AssertionError):
+            lever_table(mutated)
 
 
 if __name__ == "__main__":
