@@ -18,10 +18,6 @@ FUSE_SHEXP2, the GDN glue kernels), and FUSE_QK_NORM_ROPE - its default member, 
 the fusion catalogue's switch text and the catalogue test, where the fixture and the S23 row now
 ask it off rather than on.
 
-The fusion table's row for the GDN glue (0528) moves with this: its switch text says
-the lever's shipped default, and the rule test's f0 is the production Intel build, so the
-row is on there and the 0049 mask's row names it beside the other three the mask carries.
-
 Co-Authored-By: pi ds41-flash-mid
 Co-Authored-By: DeepSeek V4.1 Flash (cloud, qwenplan) <noreply@example.invalid>
 
@@ -44,13 +40,6 @@ index 7dd7e5c..3cb2109 100644
      { "rms_norm_mul", "[[\"RMS_NORM\",\"MUL\"]]", "GGML_OPENCL_DISABLE_FUSION (set: every fusion off)" },
      { "gdn_cpy", "[[\"GATED_DELTA_NET\",\"CPY\"]]", "GGML_OPENCL_FUSE_0050 bit 1 (default 3: on)" },
      { "sigmoid_mul", "[[\"SIGMOID\",\"MUL\"]]", "GGML_OPENCL_FUSE_0049 bit 4 (default 7: on)" },
-@@ -94,7 +94,7 @@ static const ggml_cl_fusion_desc ggml_cl_fusion_descs[GGML_CL_FUSION_COUNT] = {
-     { "mv_pair_glu", "[[\"MUL_MAT\",\"MUL_MAT\",\"SWIGLU\"]]", "GGML_OPENCL_FUSE_MV_PAIR_GLU (default on; 0 turns it off)" },
-     { "moe_gu", "[[\"MUL_MAT_ID\",\"MUL_MAT_ID\",\"SWIGLU\"]]", "GGML_OPENCL_FUSE_MOE_GU (default on; 0 turns it off)" },
-     { "mv_f16_pair", "[[\"MUL_MAT\",\"MUL_MAT\"]]", "GGML_OPENCL_FUSE_MV_F16_PAIR (default on; 0 turns it off)" },
--    { "gdn_conv_norm", "[[\"CONCAT\",\"CPY\",\"SSM_CONV\",\"SILU\",\"RMS_NORM\",\"SCALE\",\"RMS_NORM\",\"SCALE\"]]", "GGML_OPENCL_FUSE_GDN_CONV=2 (default off: the lever is opt-in; 1 takes the conv alone, 2 with the norms)" },
-+    { "gdn_conv_norm", "[[\"CONCAT\",\"CPY\",\"SSM_CONV\",\"SILU\",\"RMS_NORM\",\"SCALE\",\"RMS_NORM\",\"SCALE\"]]", "GGML_OPENCL_FUSE_GDN_CONV (default on; 0 turns it off; 1 takes the conv alone, 2 with the norms)" },
- };
 @@ -156,7 +156,7 @@ static inline ggml_cl_fusion_verdict ggml_cl_fusion_state(int id, const ggml_cl_
              off  = f->fuse_rms_add ? nullptr : "switched off by GGML_OPENCL_FUSE_RMS_ADD";
              break;
@@ -436,32 +425,6 @@ diff --git a/tests/test-opencl-fusions.cpp b/tests/test-opencl-fusions.cpp
 index 09b33e8..5bd51fd 100644
 --- a/tests/test-opencl-fusions.cpp
 +++ b/tests/test-opencl-fusions.cpp
-@@ -93,7 +93,7 @@ static const expect k_expect[GGML_CL_FUSION_COUNT] = {
-     { "mv_pair_glu", "[[\"MUL_MAT\",\"MUL_MAT\",\"SWIGLU\"]]", "GGML_OPENCL_FUSE_MV_PAIR_GLU (default on; 0 turns it off)" },
-     { "moe_gu", "[[\"MUL_MAT_ID\",\"MUL_MAT_ID\",\"SWIGLU\"]]", "GGML_OPENCL_FUSE_MOE_GU (default on; 0 turns it off)" },
-     { "mv_f16_pair", "[[\"MUL_MAT\",\"MUL_MAT\"]]", "GGML_OPENCL_FUSE_MV_F16_PAIR (default on; 0 turns it off)" },
--    { "gdn_conv_norm", "[[\"CONCAT\",\"CPY\",\"SSM_CONV\",\"SILU\",\"RMS_NORM\",\"SCALE\",\"RMS_NORM\",\"SCALE\"]]", "GGML_OPENCL_FUSE_GDN_CONV=2 (default off: the lever is opt-in; 1 takes the conv alone, 2 with the norms)" },
-+    { "gdn_conv_norm", "[[\"CONCAT\",\"CPY\",\"SSM_CONV\",\"SILU\",\"RMS_NORM\",\"SCALE\",\"RMS_NORM\",\"SCALE\"]]", "GGML_OPENCL_FUSE_GDN_CONV (default on; 0 turns it off; 1 takes the conv alone, 2 with the norms)" },
- };
- 
- // the id a name has in this table: the checks name a fusion, never a number
-@@ -166,7 +166,7 @@ static ggml_cl_fusion_facts f0(void) {
-     f.off_mv_f16_pair      = false;
-     f.nok_mv_f16_pair      = false;
- 
--    f.fuse_gdn_conv        = 0;       // opt-in (0528)
-+    f.fuse_gdn_conv        = 2;       // the lever's shipped default (0568)
-     f.nok_gdn_conv_norm    = false;
- 
-     return f;
-@@ -186,9 +186,6 @@ static want f0_want(int id) {
-     if (std::strcmp(name, "mul_mat_glu") == 0) {
-         return { GGML_FTRACE_FUSION_DOWNGRADED, "path=fallback reason=not-built what=mul_mat_glu" };
-     }
--    if (std::strcmp(name, "gdn_conv_norm") == 0) {
--        return { GGML_FTRACE_FUSION_OFF, "opt-in: GGML_OPENCL_FUSE_GDN_CONV=2 turns it on" };
--    }
- 
 @@ -73,7 +73,7 @@ static const expect k_expect[GGML_CL_FUSION_COUNT] = {
      { "moe_combine", "[[\"MUL\",{\"op\":\"ADD\",\"repeat\":true}]]", "GGML_OPENCL_FUSE_MOE_COMBINE (default on; 0 turns it off)" },
      { "mm_bias", "[[\"MUL_MAT\",\"ADD\"]]", "GGML_OPENCL_FUSE_MM_BIAS (default on; 0 turns it off)" },
