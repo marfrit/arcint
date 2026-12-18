@@ -388,7 +388,6 @@ index 0000000..0bb2658
 +}
 +
 +#endif
-\ No newline at end of file
 diff --git a/tests/test-conv-store.cpp b/tests/test-conv-store.cpp
 index a00510e..2a2d2f3 100644
 --- a/tests/test-conv-store.cpp

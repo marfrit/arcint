@@ -3,7 +3,8 @@ From: Markus Fritsche <mfritsche@reauktion.de>
 Date: Sun, 13 Dec 2026 18:21:15 +0100
 Subject: [PATCH 3] opencl: sparse flash attention levers FA_SPLIT_GQA, FA_MERGE_PIPE, FA_LIST and check modes
 
-All off by default (GGML_OPENCL_<switch>=1).
+All off by default (GGML_OPENCL_<switch>=1) when this was written; the three ship
+default-on in the G1 table, where a set variable is the off switch.
 FA_SPLIT_GQA: list walk with a work-group a (KV head, split); each K / V
 row is read once and shared by the 8 query heads through local memory
 (flash_attn_q8q8_q1_split_intel_gqa).

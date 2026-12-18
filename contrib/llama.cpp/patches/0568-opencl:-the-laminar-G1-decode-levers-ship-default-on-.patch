@@ -8,19 +8,49 @@ One parse table, ggml_cl_lever_default, is the single contract; every G1
 site reads it. An environment assignment wins verbatim, so a knob at 0 is its
 kill switch and 1/2/11 keep the modes G1 measured. Levers with a tree
 condition (KQ_RL, FUSE_TOPK_QUANT, FUSE_ROUTER_TOPK, FUSE_MOE_GU_IQ, !sg8)
-stay default-on but gated by that condition. The seven sites' comments in the backend say so
-now (default on, the variable the off switch) instead of the opt-in text they carried when the
-lever was one.
+stay default-on but gated by that condition.
+
+Every comment and catalogue row that still described these levers as opt-in, or as built only on
+request, now states the shipped default: the seven sites of the flip (TOPK_SCAN, KQ_RED_SPLIT,
+KQ_GU_SPLIT, ROUTER_RED1, ROUTER_TAIL1, IDX_PAD_SG, PICK_WIDE), the lane-M and lane-G sites the
+table's values reach (KQ_RL, FUSE_TOPK_QUANT, FUSE_MOE_GU_IQ, FUSE_ROUTER_TOPK, MV_Q8_R5G with
+FUSE_SHEXP2, the GDN glue kernels), and FUSE_QK_NORM_ROPE - its default member, 0074's comment,
+the fusion catalogue's switch text and the catalogue test, where the fixture and the S23 row now
+ask it off rather than on.
 
 Co-Authored-By: pi ds41-flash-mid
 Co-Authored-By: DeepSeek V4.1 Flash (cloud, qwenplan) <noreply@example.invalid>
 
 ---
- ggml/src/ggml-opencl/ggml-opencl.cpp | 172 ++++++++++++++++++-----------------
- 1 file changed, 91 insertions(+), 81 deletions(-)
+ ggml/src/ggml-opencl/ggml-opencl-fusions.h |   4 +-
+ ggml/src/ggml-opencl/ggml-opencl.cpp       | 201 +++++++++++++++--------------
+ tests/test-opencl-fusions.cpp              |  15 +--
+ 3 files changed, 115 insertions(+), 105 deletions(-)
 
+diff --git a/ggml/src/ggml-opencl/ggml-opencl-fusions.h b/ggml/src/ggml-opencl/ggml-opencl-fusions.h
+index 7dd7e5c..3cb2109 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl-fusions.h
++++ b/ggml/src/ggml-opencl/ggml-opencl-fusions.h
+@@ -72,7 +72,7 @@ static const ggml_cl_fusion_desc ggml_cl_fusion_descs[GGML_CL_FUSION_COUNT] = {
+     { "moe_combine", "[[\"MUL\",{\"op\":\"ADD\",\"repeat\":true}]]", "GGML_OPENCL_FUSE_MOE_COMBINE (default on; 0 turns it off)" },
+     { "mm_bias", "[[\"MUL_MAT\",\"ADD\"]]", "GGML_OPENCL_FUSE_MM_BIAS (default on; 0 turns it off)" },
+     { "rms_norm_mul_add", "[[\"RMS_NORM\",\"MUL\",\"ADD\"]]", "GGML_OPENCL_FUSE_RMS_ADD (default on; 0 turns it off)" },
+-    { "rms_norm_mul_rope", "[[\"RMS_NORM\",\"MUL\",\"ROPE\"]]", "GGML_OPENCL_FUSE_QK_NORM_ROPE (default off; 1 turns it on)" },
++    { "rms_norm_mul_rope", "[[\"RMS_NORM\",\"MUL\",\"ROPE\"]]", "GGML_OPENCL_FUSE_QK_NORM_ROPE (default on; 0 turns it off)" },
+     { "rms_norm_mul", "[[\"RMS_NORM\",\"MUL\"]]", "GGML_OPENCL_DISABLE_FUSION (set: every fusion off)" },
+     { "gdn_cpy", "[[\"GATED_DELTA_NET\",\"CPY\"]]", "GGML_OPENCL_FUSE_0050 bit 1 (default 3: on)" },
+     { "sigmoid_mul", "[[\"SIGMOID\",\"MUL\"]]", "GGML_OPENCL_FUSE_0049 bit 4 (default 7: on)" },
+@@ -156,7 +156,7 @@ static inline ggml_cl_fusion_verdict ggml_cl_fusion_state(int id, const ggml_cl_
+             off  = f->fuse_rms_add ? nullptr : "switched off by GGML_OPENCL_FUSE_RMS_ADD";
+             break;
+         case 12:  // rms_norm_mul_rope
+-            off  = f->fuse_qk_norm_rope ? nullptr : "opt-in: GGML_OPENCL_FUSE_QK_NORM_ROPE=1 turns it on";
++            off  = f->fuse_qk_norm_rope ? nullptr : "switched off by GGML_OPENCL_FUSE_QK_NORM_ROPE";
+             down = f->k_rms_norm_mul_rope ? nullptr : "path=fallback reason=not-built what=rms_norm_mul_rope";
+             break;
+         case 14:  // gdn_cpy
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 03c4030..3614959 100644
+index 03c4030..3365535 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
 @@ -161,6 +161,37 @@ static thread_local struct ggml_cl_breadcrumb * g_cl_bc = NULL;
@@ -61,6 +91,17 @@ index 03c4030..3614959 100644
  static int ggml_cl_alias_scan_device(cl_command_queue q, cl_mem mem, size_t size, const char * what, size_t * n_blocks) {
      size_t offs[GGML_CL_ALIAS_BLOCKS];
      const size_t k = ggml_cl_alias_offsets(size, offs, GGML_CL_ALIAS_BLOCKS);
+@@ -1202,8 +1233,8 @@ struct ggml_backend_opencl_context {
+     bool disable_fusion;
+     bool fuse_mm_glu = true;                     // opt-out GGML_OPENCL_FUSE_MM_GLU=0 (byte-identical gate+up GEMV + GLU, q4_K FFN)
+     bool fuse_rms_add = true;                    // opt-out GGML_OPENCL_FUSE_RMS_ADD=0 (fused rms_norm*w + residual)
+-    bool fuse_qk_norm_rope = false;               // opt-in GGML_OPENCL_FUSE_QK_NORM_ROPE=1 (patch 0074: the q/k norm + its IMRoPE
+-                                                  // in one kernel; off until the card A/B prices it)
++    bool fuse_qk_norm_rope = true;                // GGML_OPENCL_FUSE_QK_NORM_ROPE (default on; 0 turns it off; patch 0074: the q/k norm + its IMRoPE
++                                                  // in one kernel; the lever's default is ggml_cl_lever_default's)
+     bool fuse_cpy_run = true;                    // opt-out GGML_OPENCL_FUSE_CPY_RUN=0 (a run of narrow strided copies in one launch)
+     int  fuse_0050 = 3;                          // the GDN-stage fusions (GGML_OPENCL_FUSE_0050=<mask>): 1 the snapshots into the cache
+                                                  // (patch 0050), 2 the gating into the GDN kernel (patch 0051)
 @@ -4645,19 +4676,18 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
  #else
          const std::string kernel_src = read_file("top_k.cl");
@@ -100,8 +141,13 @@ index 03c4030..3614959 100644
                      const std::string opts = compile_opts + " -DN_DST=" + std::to_string(backend_ctx->kq_q8_1_ndst) +
                          " -DN_SIMDGROUP=4 -DNCOLS=1 -DQSG=" + std::to_string(sg8 ? 8 : 16) + " -DKQ_RED=1";
                      cl_program rprog = build_program_from_source_optional(backend_ctx, kernel_src.c_str(), opts);
-@@ -5713,11 +5742,9 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
-             // round 5 (lane M): the row-lane kernels, their own build of the same source, only with GGML_OPENCL_KQ_RL=1
+@@ -5710,14 +5739,13 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                     }
+                 }
+             }
+-            // round 5 (lane M): the row-lane kernels, their own build of the same source, only with GGML_OPENCL_KQ_RL=1
++            // round 5 (lane M): the row-lane kernels, their own build of the same source, with GGML_OPENCL_KQ_RL (default on; 0
++            // turns it off)
              // (sub-group 16, the sub-group quantizer). A failed build leaves the stored order and today's kernels.
              {
 -                const char * rl_env = getenv("GGML_OPENCL_KQ_RL");
@@ -114,7 +160,7 @@ index 03c4030..3614959 100644
                      const std::string opts = compile_opts + " -DN_DST=" + std::to_string(backend_ctx->kq_q8_1_ndst) +
                          " -DN_SIMDGROUP=4 -DNCOLS=1 -DQSG=16 -DKQ_RL=1" + (red_t1 ? " -DKQ_RED_T1=1" : "");
                      cl_program lprog = build_program_from_source_optional(backend_ctx, kernel_src.c_str(), opts);
-@@ -5737,10 +5764,10 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -5737,10 +5765,10 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
                              backend_ctx->kernel_mul_mv_id_gu_kq_rl[i] = clCreateKernel(lprog, rg_n[i], &el);
                              if (el != CL_SUCCESS) { backend_ctx->kernel_mul_mv_id_gu_kq_rl[i] = nullptr; all = false; }
                          }
@@ -128,7 +174,7 @@ index 03c4030..3614959 100644
                                  cl_int es = CL_SUCCESS;
                                  backend_ctx->kernel_mul_mv_id_kq_rl_red_sp[i] = clCreateKernel(lprog, rs_n[i], &es);
                                  if (es != CL_SUCCESS) { backend_ctx->kernel_mul_mv_id_kq_rl_red_sp[i] = nullptr; }
-@@ -5748,10 +5775,10 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -5748,10 +5776,10 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
                              GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT_ID path=kq_red_split built=%d\n",
                                            (backend_ctx->kernel_mul_mv_id_kq_rl_red_sp[0] != nullptr ? 1 : 0) + (backend_ctx->kernel_mul_mv_id_kq_rl_red_sp[1] != nullptr ? 1 : 0));
                          }
@@ -142,8 +188,12 @@ index 03c4030..3614959 100644
                                  cl_int es = CL_SUCCESS;
                                  backend_ctx->kernel_mul_mv_id_gu_kq_rl_sp[i] = clCreateKernel(lprog, sp_n[i], &es);
                                  if (es != CL_SUCCESS) { backend_ctx->kernel_mul_mv_id_gu_kq_rl_sp[i] = nullptr; }
-@@ -5871,8 +5898,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
-                 // build of the one-column source, only with GGML_OPENCL_FUSE_TOPK_QUANT=1. A failed build leaves
+@@ -5868,11 +5896,10 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                 }
+ 
+                 // round 5 (lane M): the router's top-k kernels that also quantize the experts' activation, their own
+-                // build of the one-column source, only with GGML_OPENCL_FUSE_TOPK_QUANT=1. A failed build leaves
++                // build of the one-column source, with GGML_OPENCL_FUSE_TOPK_QUANT (default on; 0 turns it off). A failed build leaves
                  // the two launches.
                  {
 -                    const char * tq_env = getenv("GGML_OPENCL_FUSE_TOPK_QUANT");
@@ -152,9 +202,14 @@ index 03c4030..3614959 100644
                          cl_program tprog = build_program_from_source_optional(backend_ctx, iq_src.c_str(), iq_one_col_opts + " -DTOPK_Q=1");
                          if (tprog != nullptr) {
                              const char * tq_n[5] = { "kernel_topk_moe_softmax_norm_q_n4", "kernel_topk_moe_softmax_norm_q_n8",
-@@ -5894,8 +5920,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
-                 // round 5 (lane M): IQ4_XS gate + up + SwiGLU, its own build of the one-column source, only with
-                 // GGML_OPENCL_FUSE_MOE_GU_IQ=1. A failed build leaves the three launches.
+@@ -5891,11 +5918,10 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                         }
+                     }
+                 }
+-                // round 5 (lane M): IQ4_XS gate + up + SwiGLU, its own build of the one-column source, only with
+-                // GGML_OPENCL_FUSE_MOE_GU_IQ=1. A failed build leaves the three launches.
++                // round 5 (lane M): IQ4_XS gate + up + SwiGLU, its own build of the one-column source, with
++                // GGML_OPENCL_FUSE_MOE_GU_IQ (default on; 0 turns it off). A failed build leaves the three launches.
                  {
 -                    const char * gi_env = getenv("GGML_OPENCL_FUSE_MOE_GU_IQ");
 -                    if (gi_env != nullptr && atoi(gi_env) != 0 && iq_one_col_built && !sg8) {
@@ -162,9 +217,12 @@ index 03c4030..3614959 100644
                          cl_program giprog = build_program_from_source_optional(backend_ctx, iq_src.c_str(), iq_one_col_opts + " -DGU_IQ=1");
                          if (giprog != nullptr) {
                              cl_int eg = CL_SUCCESS;
-@@ -5918,16 +5943,14 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -5916,18 +5942,16 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                     }
+                 }
                  // round 5 (lane M): the router product + top-k (+ quantize) kernels, their own build of the one-column
-                 // source, only with GGML_OPENCL_FUSE_ROUTER_TOPK=1. A failed build leaves the launches as they are.
+-                // source, only with GGML_OPENCL_FUSE_ROUTER_TOPK=1. A failed build leaves the launches as they are.
++                // source, with GGML_OPENCL_FUSE_ROUTER_TOPK (default on; 0 turns it off). A failed build leaves the launches as they are.
                  {
 -                    const char * rt_env = getenv("GGML_OPENCL_FUSE_ROUTER_TOPK");
 -                    if (rt_env != nullptr && atoi(rt_env) != 0 && iq_one_col_built && !sg8) {
@@ -186,13 +244,16 @@ index 03c4030..3614959 100644
                          cl_program rtprog = build_program_from_source_optional(backend_ctx, iq_src.c_str(), iq_one_col_opts + " -DROUTER_TOPK=1" + (rr1 ? " -DROUTER_RED1=1" : "") +
                                                                                 (rtl1 ? " -DROUTER_TAIL1=1" : "") + (rtl2 ? " -DROUTER_TAIL_BR=1" : ""));
                          if (rtprog != nullptr) {
-@@ -6986,15 +7009,15 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -6985,16 +7009,17 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+         }
  
          if (backend_ctx->gpu_family == INTEL) {
-             // round 5 lane G (kernels/mul_mv_q8_0_r5g.cl), built only when asked for
+-            // round 5 lane G (kernels/mul_mv_q8_0_r5g.cl), built only when asked for
 -            int bits = 0, nr = 4, ra = 0;
 -            if (const char * e = getenv("GGML_OPENCL_MV_Q8_R5G"))    { bits = atoi(e) & 31; }
 -            if (const char * e = getenv("GGML_OPENCL_MV_Q8_R5G_NR")) { const int v = atoi(e); if (v == 1 || v == 2 || v == 4 || v == 8 || v == 16) nr = v; }
++            // round 5 lane G (kernels/mul_mv_q8_0_r5g.cl), built for the bits GGML_OPENCL_MV_Q8_R5G (default 11) or
++            // GGML_OPENCL_FUSE_SHEXP2 (default 2) ask for
 +            int bits = ggml_cl_lever_default("GGML_OPENCL_MV_Q8_R5G") & 31, nr = 2, ra = 0;
 +            const int nrv = ggml_cl_lever_default("GGML_OPENCL_MV_Q8_R5G_NR");
 +            if (nrv == 1 || nrv == 2 || nrv == 4 || nrv == 8 || nrv == 16) nr = nrv;
@@ -206,7 +267,7 @@ index 03c4030..3614959 100644
              if (bits != 0 || shx2) {
  #ifdef GGML_OPENCL_EMBED_KERNELS
                  const std::string r5g_src {
-@@ -7056,8 +7079,8 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -7056,8 +7081,8 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
                      GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT path=q8_rs_tail1 built=%d\n", backend_ctx->mv_q8_rs_tail);
                  }
              }
@@ -217,7 +278,7 @@ index 03c4030..3614959 100644
                      cl_int e1 = CL_SUCCESS, e2 = CL_SUCCESS, e3 = CL_SUCCESS, eg = CL_SUCCESS;
                      backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_glu_g   = clCreateKernel(backend_ctx->program_mul_mv_q8_0_f32_flat, "kernel_mul_mv_q8_0_f32_rowsplit_glu_g", &e1);
                      backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_glu_t1g = clCreateKernel(backend_ctx->program_mul_mv_q8_0_f32_flat, "kernel_mul_mv_q8_0_f32_rowsplit_glu_t1g", &e2);
-@@ -7526,14 +7549,12 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -7526,14 +7551,12 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
              if (err != CL_SUCCESS) {
                  backend_ctx->kernel_shexp_gate_add = nullptr;
              }
@@ -237,7 +298,7 @@ index 03c4030..3614959 100644
              }
          }
          CL_CHECK((backend_ctx->kernel_sum_slices_f32 = clCreateKernel(backend_ctx->program_mul_mm_f32_f32_l4_lm, "kernel_sum_slices_f32", &err), err));
-@@ -7616,26 +7637,22 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -7616,26 +7639,22 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
              backend_ctx->kernel_r5a_fwht_set_rows_256 = mk("kernel_r5a_fwht_set_rows_q8_0_256");
              backend_ctx->kernel_r5a_fwht_gate_64      = mk("kernel_r5a_fwht_gate_64");
              backend_ctx->kernel_r5a_set_row_pad       = mk("kernel_r5a_set_row_q8_0_pad");
@@ -275,7 +336,7 @@ index 03c4030..3614959 100644
              }
              CL_CHECK(clReleaseProgram(prog));
          }
-@@ -9083,9 +9100,9 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -9083,9 +9102,9 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
              const std::string grf  = " -cl-intel-256-GRF-per-thread";
              // round 5 lane G: with GGML_OPENCL_FUSE_GDN_CPY1 the K == 1 state store goes through the snapshot
              // pointer (the same address unless the copy into the cache is fused)
@@ -287,20 +348,23 @@ index 03c4030..3614959 100644
              const std::string tg_opts = " -DR=" + std::to_string(r_tg) + (k1_snap ? " -DGDN_K1_SNAP" : "");
              cl_program tg = build_program_from_source_optional(backend_ctx, kernel_src.c_str(), base + (grf128 ? "" : grf) + tg_opts);
              backend_ctx->gdn_grf128 = grf128 && tg != nullptr;
-@@ -9139,9 +9156,9 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -9138,10 +9157,11 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                 ggml_cl_downgrade("path=fallback reason=%s what=%s", "not-built", "gdn_intel"), GGML_LOG_WARN("ggml_opencl: gated_delta_net_intel.cl not built; gated_delta_net.cl takes the op\n");
              }
              {
-                 // round 5 lane G: the two glue kernels, built only when asked for
+-                // round 5 lane G: the two glue kernels, built only when asked for
 -                const char * e_conv = getenv("GGML_OPENCL_FUSE_GDN_CONV");
 -                const char * e_out  = getenv("GGML_OPENCL_FUSE_GDN_OUT");
 -                if ((e_conv != nullptr && atoi(e_conv) != 0) || (e_out != nullptr && atoi(e_out) != 0)) {
++                // round 5 lane G: the two glue kernels, built for the mode GGML_OPENCL_FUSE_GDN_CONV (default 2) or
++                // GGML_OPENCL_FUSE_GDN_OUT (default on; 0 turns it off) ask for
 +                const int e_conv = ggml_cl_lever_default("GGML_OPENCL_FUSE_GDN_CONV");
 +                const int e_out  = ggml_cl_lever_default("GGML_OPENCL_FUSE_GDN_OUT");
 +                if (e_conv != 0 || e_out != 0) {
  #ifdef GGML_OPENCL_EMBED_KERNELS
                      const std::string glue_src {
                          #include "gdn_glue_r5g.cl.h"
-@@ -15540,9 +15557,7 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
+@@ -15540,9 +15560,7 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
      if (const char * env = getenv("GGML_OPENCL_FUSE_RMS_ADD")) {
          backend_ctx->fuse_rms_add = atoi(env) != 0;
      }
@@ -311,12 +375,14 @@ index 03c4030..3614959 100644
      if (const char * env = getenv("GGML_OPENCL_FUSE_0050")) {
          backend_ctx->fuse_0050 = atoi(env);
      }
-@@ -15551,16 +15566,12 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
+@@ -15550,17 +15568,13 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
+         backend_ctx->fuse_0049 = atoi(env);
      }
      {
-         // round 5 lane G, all default off
+-        // round 5 lane G, all default off
 -        if (const char * env = getenv("GGML_OPENCL_FUSE_GDN_CONV")) {
 -            const int v = atoi(env);
++        // round 5 lane G, its levers' defaults in ggml_cl_lever_default (GDN_CONV 2, GDN_CPY1 and GDN_OUT on)
 +        {
 +            const int v = ggml_cl_lever_default("GGML_OPENCL_FUSE_GDN_CONV");
              backend_ctx->fuse_gdn_conv = (v == 1 || v == 2) ? v : 0;
@@ -332,7 +398,20 @@ index 03c4030..3614959 100644
          if (const char * env = getenv("GGML_OPENCL_R5G_VERIFY")) {
              backend_ctx->r5g_verify = atoi(env) != 0;
          }
-@@ -20503,8 +20514,7 @@ static void ggml_cl_ftrace_graph_end (ggml_backend_opencl_context * ctx, const s
+@@ -17747,9 +17761,9 @@ static void ggml_opencl_op_rms_norm_mul_add_fused(ggml_backend_t backend, ggml_t
+ // patch 0074: the q/k norm and its interleaved M-RoPE in one kernel. The norm's
+ // float4 sum, the epsilon and the weight factor are kernel_rms_norm_mul's; the
+ // rotation is kernel_rope_multi_f32's (mode GGML_ROPE_TYPE_IMROPE); the normed
+-// row's store and its reload by the next kernel are gone. The switch is off by
+-// default (GGML_OPENCL_FUSE_QK_NORM_ROPE=1); it is priced at the wall on both
+-// cards before a default.
++// row's store and its reload by the next kernel are gone. The switch is on by
++// default (GGML_OPENCL_FUSE_QK_NORM_ROPE; 0 turns it off): it was priced at the
++// wall on both cards before the default.
+ // GGML_OPENCL_NORM_B1_CHECK=1. A site sets the arguments of both kernels; in front of today's launch the
+ // one-barrier kernel runs into the same output, its output is read, and the output's bytes of before are put back
+ // (an input may lie on an output). Behind today's launch the output is read again and compared: one LAMD-CHECK
+@@ -20503,8 +20517,7 @@ static void ggml_cl_ftrace_graph_end (ggml_backend_opencl_context * ctx, const s
  //   GGML_OPENCL_TOPK_SLM=1           TOP_K: kernel_top_k_f32_v2 with the row's keys in local memory
  // <switch>_CHECK=1 for each of them: the lever's launch and today's chain on the same inputs, a line a site (GREEN / RED)
  static bool ggml_cl_r5a_on(const char * name) {
@@ -342,3 +421,60 @@ index 03c4030..3614959 100644
  }
  static bool ggml_cl_mul_mat_can_use_fwht(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * op);
  static bool ggml_cl_r5a_q8_flat(const ggml_tensor * src0);   // a q8_0 tensor set_tensor flattened (a weight), not ggml's blocks
+diff --git a/tests/test-opencl-fusions.cpp b/tests/test-opencl-fusions.cpp
+index 09b33e8..5bd51fd 100644
+--- a/tests/test-opencl-fusions.cpp
++++ b/tests/test-opencl-fusions.cpp
+@@ -73,7 +73,7 @@ static const expect k_expect[GGML_CL_FUSION_COUNT] = {
+     { "moe_combine", "[[\"MUL\",{\"op\":\"ADD\",\"repeat\":true}]]", "GGML_OPENCL_FUSE_MOE_COMBINE (default on; 0 turns it off)" },
+     { "mm_bias", "[[\"MUL_MAT\",\"ADD\"]]", "GGML_OPENCL_FUSE_MM_BIAS (default on; 0 turns it off)" },
+     { "rms_norm_mul_add", "[[\"RMS_NORM\",\"MUL\",\"ADD\"]]", "GGML_OPENCL_FUSE_RMS_ADD (default on; 0 turns it off)" },
+-    { "rms_norm_mul_rope", "[[\"RMS_NORM\",\"MUL\",\"ROPE\"]]", "GGML_OPENCL_FUSE_QK_NORM_ROPE (default off; 1 turns it on)" },
++    { "rms_norm_mul_rope", "[[\"RMS_NORM\",\"MUL\",\"ROPE\"]]", "GGML_OPENCL_FUSE_QK_NORM_ROPE (default on; 0 turns it off)" },
+     { "rms_norm_mul", "[[\"RMS_NORM\",\"MUL\"]]", "GGML_OPENCL_DISABLE_FUSION (set: every fusion off)" },
+     { "gdn_cpy", "[[\"GATED_DELTA_NET\",\"CPY\"]]", "GGML_OPENCL_FUSE_0050 bit 1 (default 3: on)" },
+     { "sigmoid_mul", "[[\"SIGMOID\",\"MUL\"]]", "GGML_OPENCL_FUSE_0049 bit 4 (default 7: on)" },
+@@ -134,7 +134,7 @@ static ggml_cl_fusion_facts f0(void) {
+     f.fuse_moe_route_gptoss = true;
+     f.fuse_rms_add         = true;
+     f.fuse_mm_bias         = true;
+-    f.fuse_qk_norm_rope    = false;   // opt-in
++    f.fuse_qk_norm_rope    = true;    // the lever's default (0 turns it off)
+     f.fuse_conv_add        = 2;       // the mode: unset is the tail (0288)
+     f.fuse_mm_glu          = true;
+     f.fuse_0049            = 7;
+@@ -176,9 +176,6 @@ struct want {
+ static want f0_want(int id) {
+     const char * name = k_expect[id].name;
+ 
+-    if (std::strcmp(name, "rms_norm_mul_rope") == 0) {
+-        return { GGML_FTRACE_FUSION_OFF, "opt-in: GGML_OPENCL_FUSE_QK_NORM_ROPE=1 turns it on" };
+-    }
+     if (std::strcmp(name, "mul_mat_glu") == 0) {
+         return { GGML_FTRACE_FUSION_DOWNGRADED, "path=fallback reason=not-built what=mul_mat_glu" };
+     }
+@@ -525,18 +522,18 @@ static void test_state(void) {
+         expect_state("S22", f, e, 1, 1);
+     }
+ 
+-    // S23: the q/k opt-in given
++    // S23: the switch set to 0
+     {
+         ggml_cl_fusion_facts f = f0();
+ 
+-        f.fuse_qk_norm_rope = true;
++        f.fuse_qk_norm_rope = false;
+ 
+-        static const named e[] = { ON("rms_norm_mul_rope") };
++        static const named e[] = { OFF("rms_norm_mul_rope", "switched off by GGML_OPENCL_FUSE_QK_NORM_ROPE") };
+ 
+         expect_state("S23", f, e, 1, 1);
+     }
+ 
+-    // S24: opted in, its kernel not built
++    // S24: on, its kernel not built
+     {
+         ggml_cl_fusion_facts f = f0();
+ 
+-- 
+2.39.5
