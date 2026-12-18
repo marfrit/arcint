@@ -31,7 +31,7 @@ Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>
  4 files changed, 427 insertions(+), 4 deletions(-)
 
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index eb64248..6b413b7 100644
+index eb64248..833de08 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
 @@ -113,6 +113,7 @@ static std::atomic<uint64_t> g_cl_enq_epoch{1};
@@ -110,20 +110,25 @@ index eb64248..6b413b7 100644
                  if (getenv("LLAMA_GDN_REPLAY") != nullptr && atoi(getenv("LLAMA_GDN_REPLAY")) != 0) {
                      cl_program rpl = build_program_from_source_optional(backend_ctx, kernel_src.c_str(),
                          base + grf + " -DR=" + std::to_string(r_tg) + " -DGDN_RPL");
-@@ -38221,7 +38263,11 @@ static void ggml_cl_concat(ggml_backend_t backend, const ggml_tensor * src0, con
+@@ -38221,7 +38263,16 @@ static void ggml_cl_concat(ggml_backend_t backend, const ggml_tensor * src0, con
      const bool concat_pack = (dim == 0 && ne0 < 32 && ts == 4);
      // small copies: one work item per element. The generic kernel walks ne0 in a
      // strided loop per work item, which is latency bound at a few kilobytes.
 -    const bool concat_small = (ts == 4 && (size_t)ne0*ne1*ne2*ne3 <= 16384);
-+    // df2: GGML_OPENCL_CONCAT_SMALL_MAX=<elements> moves the limit (a verify's 8192 x 11 conv-state concat is
-+    // 90112 elements and ran the generic kernel, a work-group a row)
-+    static const size_t concat_small_max = getenv("GGML_OPENCL_CONCAT_SMALL_MAX") != nullptr
-+        ? (size_t) atoll(getenv("GGML_OPENCL_CONCAT_SMALL_MAX")) : (size_t) 1048576;
++    // df2: GGML_OPENCL_CONCAT_SMALL_MAX=<elements> (default 1048576) moves the limit (a verify's 8192 x 11
++    // conv-state concat is 90112 elements and ran the generic kernel, a work-group a row). The limit a start
++    // runs with is reported once, at the first copy, from the variable or from the default.
++    static const size_t concat_small_max = [] {
++        const char * e = getenv("GGML_OPENCL_CONCAT_SMALL_MAX");
++        const size_t v = e != nullptr ? (size_t) atoll(e) : (size_t) 1048576;
++        GGML_LOG_WARN("TAKEN src=opencl op=CONCAT path=small-copy max-elements=%zu\n", v);
++        return v;
++    }();
 +    const bool concat_small = (ts == 4 && (size_t)ne0*ne1*ne2*ne3 <= concat_small_max);
      cl_kernel kernel;
      if (concat_pack) {
          kernel = backend_ctx->kernel_concat_b4_pack;
-@@ -54187,6 +54233,37 @@ static int ggml_cl_dense_q5_0_tile_min_cols() {
+@@ -54187,6 +54238,37 @@ static int ggml_cl_dense_q5_0_tile_min_cols() {
      return ggml_cl_dense_q5_0_tile_min_cols(raw);
  }
  
@@ -161,7 +166,7 @@ index eb64248..6b413b7 100644
  static void ggml_cl_downgrade_mv(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * src0, const ggml_tensor * src1) {
      if (backend_ctx->gpu_family != INTEL) {
          return;
-@@ -57743,6 +57820,102 @@ static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * sr
+@@ -57743,6 +57825,102 @@ static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * sr
                  return;
              }
  
@@ -264,7 +269,7 @@ index eb64248..6b413b7 100644
              ggml_cl_downgrade_mv(backend_ctx, src0, src1);
              kernel = ((backend_ctx->mv_q8_br & 1) != 0 && backend_ctx->kernel_mul_mv_q8_0_f32_flat_br != nullptr && ne00 % 128 == 0)
                     ? backend_ctx->kernel_mul_mv_q8_0_f32_flat_br : backend_ctx->kernel_mul_mv_q8_0_f32_flat;
-@@ -61410,6 +61583,32 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
+@@ -61410,6 +61588,32 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
      GGML_ASSERT(src2->extra);
  
      ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
@@ -297,7 +302,7 @@ index eb64248..6b413b7 100644
  
      ggml_tensor_extra_cl * extra0 = (ggml_tensor_extra_cl *)src0->extra;
      ggml_tensor_extra_cl * extra1 = (ggml_tensor_extra_cl *)src1->extra;
-@@ -66719,7 +66918,11 @@ static bool ggml_cl_gated_delta_net_impl(ggml_backend_t backend, ggml_tensor * d
+@@ -66719,7 +66923,11 @@ static bool ggml_cl_gated_delta_net_impl(ggml_backend_t backend, ggml_tensor * d
          (((ggml_tensor_extra_cl *) src_q->extra)->offset + src_q->view_offs) % 16 == 0 &&
          (((ggml_tensor_extra_cl *) src_k->extra)->offset + src_k->view_offs) % 16 == 0;
      const bool gdn_intel_built = S_v == 128 && kda == 0 && backend_ctx->kernel_gdn_intel_tg != nullptr && !replay;
@@ -310,7 +315,7 @@ index eb64248..6b413b7 100644
      if (gdn_intel_built && !gdn_qk_shared) {
          ggml_cl_downgrade("op=GATED_DELTA_NET path=generic reason=q-k-layout");
      }
-@@ -66732,6 +66935,9 @@ static bool ggml_cl_gated_delta_net_impl(ggml_backend_t backend, ggml_tensor * d
+@@ -66732,6 +66940,9 @@ static bool ggml_cl_gated_delta_net_impl(ggml_backend_t backend, ggml_tensor * d
          static const char * tg_max_env = getenv("GGML_OPENCL_GDN_TG_MAX");
          static const int    tg_max     = tg_max_env != nullptr ? atoi(tg_max_env) : 8;
          kernel = (tgpp == 0 || n_tokens <= tg_max) ? backend_ctx->kernel_gdn_intel_tg : backend_ctx->kernel_gdn_intel_pp;
@@ -320,7 +325,7 @@ index eb64248..6b413b7 100644
          if (kernel == backend_ctx->kernel_gdn_intel_tg && backend_ctx->gdn_ref_once && backend_ctx->kernel_gdn_intel_tg_ref != nullptr) {
              kernel = backend_ctx->kernel_gdn_intel_tg_ref;   // the verify's second run: the 256-GRF build
          }
-@@ -66814,7 +67020,7 @@ static bool ggml_cl_gated_delta_net_impl(ggml_backend_t backend, ggml_tensor * d
+@@ -66814,7 +67025,7 @@ static bool ggml_cl_gated_delta_net_impl(ggml_backend_t backend, ggml_tensor * d
      CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &rq3));
      CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(float),    &scale));
  
@@ -329,7 +334,7 @@ index eb64248..6b413b7 100644
          const ggml_tensor * src_pk  = dst->src[6];
          const ggml_tensor * src_pv  = dst->src[7];
          const ggml_tensor * src_pgb = dst->src[8];
-@@ -66864,6 +67070,9 @@ static bool ggml_cl_gated_delta_net_impl(ggml_backend_t backend, ggml_tensor * d
+@@ -66864,6 +67075,9 @@ static bool ggml_cl_gated_delta_net_impl(ggml_backend_t backend, ggml_tensor * d
          CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_ulong), &spg3));
          CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_mem),   &extra_rep->data_device));
          CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_ulong), &off_rep));
@@ -339,7 +344,7 @@ index eb64248..6b413b7 100644
      }
      CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint), &K));
      if (gdn_intel) {
-@@ -66944,6 +67153,9 @@ static bool ggml_cl_gated_delta_net_impl(ggml_backend_t backend, ggml_tensor * d
+@@ -66944,6 +67158,9 @@ static bool ggml_cl_gated_delta_net_impl(ggml_backend_t backend, ggml_tensor * d
          CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &use_rows));
      }
  
