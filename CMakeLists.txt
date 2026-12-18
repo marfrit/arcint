@@ -765,6 +765,15 @@ if(ARCINT_TESTS)
                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_patch_series_order.py")
   set_tests_properties(patch-series-order PROPERTIES LABELS unit)
 
+  # tools/patch_attribution_lint.py: every patch that is not in the frozen baseline carries a
+  # Co-Authored-By trailer, and a trailer's address never names a vendor its model does not. The
+  # baseline (contrib/llama.cpp/patch-attribution-baseline.txt) records the patches whose writer was
+  # never recorded; it is frozen, so the rule is forward-looking and no trailer is ever guessed.
+  add_test(NAME patch-attribution
+           COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_patch_attribution_lint.py")
+  set_tests_properties(patch-attribution PROPERTIES LABELS unit)
+
   # tools/dspark_probe_read.py: the DSpark shortlist's probe log (patch 0243) read against a hand-counted fixture,
   # device-free; DSPARK_PROBE_READ_RED=1 / 2 / 3 / 4 are its reds (the kept count one too many, the inside divergences
   # folded into the prediction, the membership tripwire not counted, the validity limits not applied)
