@@ -17,7 +17,7 @@ index 5d5b061..f3b0f71 100644
 +    // short tail chunks too); every other graph (a verify is a decode-phase graph) keeps it.
 +    int  fewq_exact = 1;
 +    bool fewq_scope_verify = false;
-     int mv_q8_rowsplit_mc = 1;
+     int mv_q8_rowsplit_mc = 0;
      std::map<int, cl_kernel> mv_q8_rowsplit_mc_kernels;
      long mv_q8_flat_mc_n = 0, mv_q8_flat_mc_checked = 0, mv_q8_flat_mc_bad = 0;
 @@ -7041,6 +7052,25 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {

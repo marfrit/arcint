@@ -9,13 +9,15 @@ kernel_mul_mv_q8_0_f32_flat_mc, built once a (columns, block-read) pair, so the 
 GGML_OPENCL_MV_Q8_FLAT_MC_GRF picks the GRF width (no flag, 256 GRF, auto large GRF) and
 GGML_OPENCL_MV_Q8_FLAT_MC_CHECK=1 runs the flat kernel behind every product and compares the bytes.
 
-GGML_OPENCL_CONCAT_SMALL_MAX=<elements>, default 1048576: the one-work-item-an-element concat is taken up to
-that many elements instead of 16384, so a verify's conv-state concat is one small copy and not a work-group a
-row.
+GGML_OPENCL_CONCAT_SMALL_MAX=<elements>, default 16384: the one-work-item-an-element concat is taken up to
+that many elements. The limit that ships is the one a card window priced; a larger limit has no recorded
+measurement of the prefill path the knob is for, so it stays opt-in (a start may raise it for a
+verify-sized conv-state concat).
 
-GGML_OPENCL_GDN_RS_INTEL, default on, =0 disables: the generation kernel with the replay prologue serves a
+GGML_OPENCL_GDN_RS_INTEL, default off, =1 enables: the generation kernel with the replay prologue serves a
 speculative verify's gated delta net (one step, up to 8 tokens, gathered mode), where the generation form with
-its replay arguments was taken before.
+its replay arguments was taken before. Its sums are the generation kernel's, not the reference kernel's, and
+that difference has no byte-exactness or KL record yet, so the switch stays off.
 
 GGML_OPENCL_MOE_UNIQ_LOG=1 is the measuring switch beside them: it reads the expert ids of every MUL_MAT_ID
 node back and counts the distinct experts against the (row, expert) pairs.
@@ -61,7 +63,7 @@ index eb64248..833de08 100644
      // generation step with a replay prologue and the record epilogue); built
      // only when the switch asks for it, so the default build is unchanged
      cl_kernel kernel_gdn_intel_rpl = nullptr;
-+    // df2: GGML_OPENCL_GDN_RS_INTEL (default on; =0 disables): the rs_replay form of GATED_DELTA_NET (a speculative verify's pending
++    // df2: GGML_OPENCL_GDN_RS_INTEL (default off; =1 enables): the rs_replay form of GATED_DELTA_NET (a speculative verify's pending
 +    // tokens) on the Intel generation kernel with the replay prologue, instead of kernel_gated_delta_net.
 +    // Its sums are the generation kernel's (the plain decode step's), not kernel_gated_delta_net's.
 +    cl_kernel kernel_gdn_intel_rs = nullptr;
@@ -96,7 +98,7 @@ index eb64248..833de08 100644
              if (tg != nullptr && pp != nullptr) {
                  CL_CHECK((backend_ctx->kernel_gdn_intel_tg = clCreateKernel(tg, "kernel_gated_delta_net_tg", &err), err));
                  CL_CHECK((backend_ctx->kernel_gdn_intel_pp = clCreateKernel(pp, "kernel_gated_delta_net_pp", &err), err));
-+                if (getenv("GGML_OPENCL_GDN_RS_INTEL") == nullptr || atoi(getenv("GGML_OPENCL_GDN_RS_INTEL")) != 0) {
++                if (getenv("GGML_OPENCL_GDN_RS_INTEL") != nullptr && atoi(getenv("GGML_OPENCL_GDN_RS_INTEL")) != 0) {
 +                    cl_program rs = build_program_from_source_optional(backend_ctx, kernel_src.c_str(),
 +                        base + grf + " -DR=" + std::to_string(r_tg) + " -DGDN_RS");
 +                    if (rs != nullptr) {
@@ -115,12 +117,12 @@ index eb64248..833de08 100644
      // small copies: one work item per element. The generic kernel walks ne0 in a
      // strided loop per work item, which is latency bound at a few kilobytes.
 -    const bool concat_small = (ts == 4 && (size_t)ne0*ne1*ne2*ne3 <= 16384);
-+    // df2: GGML_OPENCL_CONCAT_SMALL_MAX=<elements> (default 1048576) moves the limit (a verify's 8192 x 11
++    // df2: GGML_OPENCL_CONCAT_SMALL_MAX=<elements> (default 16384) moves the limit (a verify's 8192 x 11
 +    // conv-state concat is 90112 elements and ran the generic kernel, a work-group a row). The limit a start
 +    // runs with is reported once, at the first copy, from the variable or from the default.
 +    static const size_t concat_small_max = [] {
 +        const char * e = getenv("GGML_OPENCL_CONCAT_SMALL_MAX");
-+        const size_t v = e != nullptr ? (size_t) atoll(e) : (size_t) 1048576;
++        const size_t v = e != nullptr ? (size_t) atoll(e) : (size_t) 16384;
 +        GGML_LOG_WARN("TAKEN src=opencl op=CONCAT path=small-copy max-elements=%zu\n", v);
 +        return v;
 +    }();
