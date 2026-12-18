@@ -15,8 +15,8 @@ looks wrong on its own. So a text check runs beside the run checks:
     stand for two enqueues (test_wrapper_attributes, test_every_direct_launch_attributed);
   * the graph entry point brackets its node loop with begin / node / skip / end, including the
     two skips it already has (test_graph_compute_hooks);
-  * each of the fused arms declares its group once, with the span the arm covers
-    (test_declared_fusions);
+  * each of the fused arms declares its group at every one of its call sites, with the span the
+    arm covers, and nowhere else (test_declared_fusions);
   * the four knob names are read in one file only, so a second reader cannot disagree with the
     parse rules (test_knob_names_only_in_ftrace);
   * llama's ubatch and the run facts are reported once each (test_llama_context_sites);
@@ -520,9 +520,8 @@ class Sites(unittest.TestCase):
         ("i + 4", "hc_post_norm_row"),
     ]
 
-    # Fusions whose ftrace call appears in more than one code path (the shexp2
-    # block and the standalone fusion both emit them); the count check allows >= 1.
-    FUSIONS_MULTI_PATH = {"mv_pair_glu", "mv_pair"}
+    # mv_pair and mv_pair_glu have two call sites in the backend, each needing its own declaration.
+    FUSIONS_EXPECTED_COUNT = {"mv_pair_glu": 2, "mv_pair": 2}
 
     # The fusion table's own order (ggml-opencl-fusions.h). A table row is what the ftrace's
     # usefulness report names, so the table is the markers' names in the order the catalogue
@@ -537,8 +536,9 @@ class Sites(unittest.TestCase):
         # the four rows appended after them (their switches and kernels in the catalogue's facts)
         "mv_pair", "mv_pair_glu", "moe_gu", "mv_f16_pair",
     ]
-    # Fusions in the loop but not yet in the fusions header (gdn_conv_norm: a ternary;
-    # the laminar fusions: added to the loop by 0518-0571, header rows owed)
+    # Fusions in the loop but not yet in the fusions header (the laminar fusions: added to the loop
+    # by 0518-0571, header rows owed)
+    # gdn_conv_norm is the known undeclared fusion: its catalogue row needs a change in the series.
     FUSIONS_UNDECLARED = (
         "gdn_conv_norm",
         "r5a_fwht_gate", "r5a_fwht_set_rows", "r5a_idx_pad", "r5a_idx_pool", "r5a_idx_q8",
@@ -549,22 +549,19 @@ class Sites(unittest.TestCase):
     def test_declared_fusions(self):
         problems = []
         flat = re.sub(r"\s+", "", self.ov)
-        multi = getattr(self, "FUSIONS_MULTI_PATH", set())
+        count = getattr(self, "FUSIONS_EXPECTED_COUNT", {})
         for last, name in self.FUSIONS:
             n = 0
             for ctx_name in ("backend_ctx", "ctx"):
                 want = re.sub(r"\s+", "", 'ggml_cl_ftrace_fused(%s, i, %s, "%s");' % (ctx_name, last, name))
                 n += flat.count(want)
-            if name in multi:
-                if n < 1:
-                    problems.append('fusion %s: %d occurrences, expected >= 1' % (name, n))
-            elif n != 1:
-                problems.append('fusion %s: %d occurrences, expected one' % (name, n))
+            expected = count.get(name, 1)
+            if n != expected:
+                problems.append('fusion %s: %d occurrences, expected %d' % (name, n, expected))
         total = len(re.findall(r"ggml_cl_ftrace_fused\(", self.oc))
         fused_names = {name for _, name in self.FUSIONS}
         undeclared_only = sum(1 for u in self.FUSIONS_UNDECLARED if u not in fused_names)
-        expected = (len(self.FUSIONS) + sum(1 for _, name in self.FUSIONS if name in multi)
-                    + undeclared_only)
+        expected = sum(count.get(name, 1) for _, name in self.FUSIONS) + undeclared_only
         if total != expected:
             problems.append("ggml_cl_ftrace_fused( occurs %d times, expected %d (no other fusion "
                             "is declared)" % (total, expected))
