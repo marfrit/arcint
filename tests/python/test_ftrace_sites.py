@@ -516,6 +516,9 @@ class Sites(unittest.TestCase):
         ("i + 10", "router_topk"),
         ("r5g_sig + 1", "rms_norm_mul_sigmoid_mul"),
         ("r5g_cpy", "gdn_cpy1"),
+        # 0528's GDN glue: one site, two names, the conv alone and the same chain with the q and k norms
+        ("r5g_plan.last", "gdn_conv_norm"),
+        ("r5g_plan.last", "gdn_conv"),
         ("i + 7", "shexp2"),
         ("i + 4", "hc_post_norm_row"),
     ]
@@ -535,15 +538,17 @@ class Sites(unittest.TestCase):
         "shexp_gate_add", "mv_hc_pre", "hc_post_norm",
         # the four rows appended after them (their switches and kernels in the catalogue's facts)
         "mv_pair", "mv_pair_glu", "moe_gu", "mv_f16_pair",
+        # 0528's GDN glue, the one fusion of that patch that has its row
+        "gdn_conv_norm",
     ]
     # Fusions in the loop but not yet in the fusions header (the laminar fusions: added to the loop
-    # by 0518-0571, header rows owed)
-    # gdn_conv_norm is the known undeclared fusion: its catalogue row needs a change in the series.
+    # by 0518-0571, header rows owed). gdn_conv is the same site's other name, the conv without the
+    # q and k norms: its row is owed too.
     FUSIONS_UNDECLARED = (
-        "gdn_conv_norm",
         "r5a_fwht_gate", "r5a_fwht_set_rows", "r5a_idx_pad", "r5a_idx_pool", "r5a_idx_q8",
         "r5a_norm_rope", "moe_down_red", "router_topk", "rms_norm_mul_sigmoid_mul",
         "gdn_cpy1", "shexp2", "hc_post_norm_row",
+        "gdn_conv",
     )
 
     def test_declared_fusions(self):

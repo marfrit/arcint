@@ -29,16 +29,26 @@ compares the bytes of every output; R5G-COUNT lines carry the counts.
 
 tests: GDN_DECODE_GLUE builds the decode step's chain (S 128, H 32 and 4).
 
+gdn_conv_norm has its catalogue row: the fusion table's 33rd entry, its chain the
+eight nodes of the long span (CONCAT, CPY, SSM_CONV, SILU and the RMS_NORM + SCALE
+of the q and k rows), its switch GGML_OPENCL_FUSE_GDN_CONV (0 off, 1 the conv
+alone, 2 with the norms) and the glue kernel as the fact of its downgrade. The
+emission names the two spans at two call sites, one name each.
+
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01EWpfhDgYNA21tETDP9ueBE
+Co-Authored-By: [$] qwenplan/deepseek-v4.1-flash
+
 
 ---
  ggml/src/ggml-opencl/CMakeLists.txt                |   1 +
- ggml/src/ggml-opencl/ggml-opencl.cpp               | 605 ++++++++++++++++++++-
+ ggml/src/ggml-opencl/ggml-opencl-fusions.h         |  11 +-
+ ggml/src/ggml-opencl/ggml-opencl.cpp               | 612 ++++++++++++++++++++-
  .../ggml-opencl/kernels/gated_delta_net_intel.cl   |   6 +
  ggml/src/ggml-opencl/kernels/gdn_glue_r5g.cl       | 203 +++++++
  tests/test-backend-ops.cpp                         |  97 ++++
- 5 files changed, 911 insertions(+), 1 deletion(-)
+ tests/test-opencl-fusions.cpp                      |  57 ++
+ 7 files changed, 985 insertions(+), 2 deletions(-)
 
 diff --git a/ggml/src/ggml-opencl/CMakeLists.txt b/ggml/src/ggml-opencl/CMakeLists.txt
 index 9b5ccaa..e7a5333 100644
@@ -52,8 +62,51 @@ index 9b5ccaa..e7a5333 100644
      flash_attn_dpas
      flash_attn_dpas2
      flash_attn_port
+diff --git a/ggml/src/ggml-opencl/ggml-opencl-fusions.h b/ggml/src/ggml-opencl/ggml-opencl-fusions.h
+index 7dd7e5c..3d9d0fe 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl-fusions.h
++++ b/ggml/src/ggml-opencl/ggml-opencl-fusions.h
+@@ -16,7 +16,7 @@
+ 
+ #include <cstdlib>
+ 
+-#define GGML_CL_FUSION_COUNT 32
++#define GGML_CL_FUSION_COUNT 33
+ 
+ struct ggml_cl_fusion_desc {
+     const char * name;
+@@ -50,6 +50,8 @@ struct ggml_cl_fusion_facts {
+     const char * env_moe_gu;   // getenv("GGML_OPENCL_FUSE_MOE_GU"), NULL unset
+     bool         nok_moe_gu;   // its program is not built
+     bool         off_mv_f16_pair, nok_mv_f16_pair;   // 0513: two F16 products of one column in one launch
++    int          fuse_gdn_conv;   // GGML_OPENCL_FUSE_GDN_CONV's mode: 0 off, 1 the conv alone, 2 with the q and k norms
++    bool         nok_gdn_conv_norm;   // the glue kernel of the one-token GDN layer is not built
+ };
+ 
+ struct ggml_cl_fusion_verdict {
+@@ -92,6 +94,7 @@ static const ggml_cl_fusion_desc ggml_cl_fusion_descs[GGML_CL_FUSION_COUNT] = {
+     { "mv_pair_glu", "[[\"MUL_MAT\",\"MUL_MAT\",\"SWIGLU\"]]", "GGML_OPENCL_FUSE_MV_PAIR_GLU (default on; 0 turns it off)" },
+     { "moe_gu", "[[\"MUL_MAT_ID\",\"MUL_MAT_ID\",\"SWIGLU\"]]", "GGML_OPENCL_FUSE_MOE_GU (default on; 0 turns it off)" },
+     { "mv_f16_pair", "[[\"MUL_MAT\",\"MUL_MAT\"]]", "GGML_OPENCL_FUSE_MV_F16_PAIR (default on; 0 turns it off)" },
++    { "gdn_conv_norm", "[[\"CONCAT\",\"CPY\",\"SSM_CONV\",\"SILU\",\"RMS_NORM\",\"SCALE\",\"RMS_NORM\",\"SCALE\"]]", "GGML_OPENCL_FUSE_GDN_CONV=2 (default off: the lever is opt-in; 1 takes the conv alone, the q and k norms stay out)" },
+ };
+ 
+ static inline const ggml_cl_fusion_desc * ggml_cl_fusion_table(void) {
+@@ -239,6 +242,12 @@ static inline ggml_cl_fusion_verdict ggml_cl_fusion_state(int id, const ggml_cl_
+             off  = f->off_mv_f16_pair ? "switched off by GGML_OPENCL_FUSE_MV_F16_PAIR" : nullptr;
+             down = f->nok_mv_f16_pair ? "path=fallback reason=not-built what=mv_f16_pair" : nullptr;
+             break;
++        case 32:  // gdn_conv_norm: the one-token GDN layer's glue and the q and k norms in one launch
++            off  = f->fuse_gdn_conv == 0   ? "opt-in: GGML_OPENCL_FUSE_GDN_CONV=2 turns it on" :
++                   f->fuse_gdn_conv == 1   ? "GGML_OPENCL_FUSE_GDN_CONV=1 takes the conv alone: the norms stay out" :
++                   !(f->fuse_0049 & 2)     ? "GGML_OPENCL_FUSE_0049 bit 2 clear" : nullptr;
++            down = f->nok_gdn_conv_norm ? "path=fallback reason=not-built what=gdn_conv_norm" : nullptr;
++            break;
+         default:  // 5 norm_mul_add, 6 group_norm_mul_add, 13 rms_norm_mul: only GGML_OPENCL_DISABLE_FUSION
+             break;
+     }
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 0ac6cd2..30b5e7b 100644
+index 932548c..bf78b1a 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
 @@ -1186,6 +1186,22 @@ struct ggml_backend_opencl_context {
@@ -154,7 +207,16 @@ index 0ac6cd2..30b5e7b 100644
      backend_ctx->fuse_conv_add = ggml_cl_conv_add_wanted(ggml_inkling_switch_env(GGML_INKLING_SWITCH_FUSE_CONV_ADD));
      if (const char * env = getenv("GGML_OPENCL_FUSE_NGPT")) {
          backend_ctx->fuse_ngpt = atoi(env) != 0;
-@@ -20155,6 +20223,509 @@ static bool ggml_cl_r5a_node(ggml_backend_t backend, const ggml_cgraph * cgraph,
+@@ -18954,6 +19022,8 @@ static ggml_cl_fusion_facts ggml_cl_fusion_facts_of(const ggml_backend_opencl_co
+     f.fuse_mm_bias          = backend_ctx->fuse_mm_bias != 0;
+     f.fuse_0049             = backend_ctx->fuse_0049;
+     f.fuse_0050             = backend_ctx->fuse_0050;
++    f.fuse_gdn_conv         = backend_ctx->fuse_gdn_conv;
++    f.nok_gdn_conv_norm     = backend_ctx->kernel_gdn_conv_r5g == nullptr;
+     f.env_scale_act         = getenv("GGML_OPENCL_FUSE_SCALE_ACT");
+     f.env_topk_moe          = getenv("GGML_OPENCL_FUSE_TOPK_MOE");
+     f.off_mv_scale_act      = !ggml_cl_fuse_env_on("GGML_OPENCL_FUSE_MV_SCALE_ACT");
+@@ -20163,6 +20233,509 @@ static bool ggml_cl_r5a_node(ggml_backend_t backend, const ggml_cgraph * cgraph,
      }
  }
  
@@ -664,7 +726,7 @@ index 0ac6cd2..30b5e7b 100644
  static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
      ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
      backend_ctx->graph_gen++;
-@@ -20323,6 +20894,37 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+@@ -20331,6 +20904,42 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
          if (backend_ctx->r5m_chk_t != nullptr && i > backend_ctx->r5m_chk_after) {
              ggml_cl_r5m_check_done(backend_ctx);
          }
@@ -674,7 +736,12 @@ index 0ac6cd2..30b5e7b 100644
 +            if (ggml_cl_r5g_conv_match(backend_ctx, cgraph, i, &r5g_plan)) {
 +                ggml_cl_r5g_conv_run(backend, cgraph, i, r5g_plan);
 +                if (ggml_cl_fuse_debug()) { GGML_LOG_INFO("ggml_opencl: fuse=gdn_conv node=%d last=%d norms=%d\n", i, r5g_plan.last, (int) (r5g_plan.i_qn >= 0)); }
-+                ggml_cl_ftrace_fused(backend_ctx, i, r5g_plan.last, r5g_plan.i_qn >= 0 ? "gdn_conv_norm" : "gdn_conv");
++                // the marker names the span the launch covers: with the q and k norms it reaches their SCALEs
++                if (r5g_plan.i_qn >= 0) {
++                    ggml_cl_ftrace_fused(backend_ctx, i, r5g_plan.last, "gdn_conv_norm");
++                } else {
++                    ggml_cl_ftrace_fused(backend_ctx, i, r5g_plan.last, "gdn_conv");
++                }
 +                i = r5g_plan.last;
 +                continue;
 +            }
@@ -702,7 +769,7 @@ index 0ac6cd2..30b5e7b 100644
          // patch 0114, before the shorter rms_norm patterns its first node also starts
          if (!backend_ctx->disable_fusion && node->op == GGML_OP_RMS_NORM && ggml_opencl_can_fuse_ngpt(backend_ctx, cgraph, i)) {
              ggml_cl_ngpt_fused(backend, cgraph->nodes + i);
-@@ -20912,6 +21514,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+@@ -20920,6 +21529,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
          }
      }
  
@@ -1052,6 +1119,95 @@ index 8a551c8..d5ad782 100644
      test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   2, 1));
      test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   4, 1));
      test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   4, 1));
+diff --git a/tests/test-opencl-fusions.cpp b/tests/test-opencl-fusions.cpp
+index 09b33e8..fc643c8 100644
+--- a/tests/test-opencl-fusions.cpp
++++ b/tests/test-opencl-fusions.cpp
+@@ -93,6 +93,7 @@ static const expect k_expect[GGML_CL_FUSION_COUNT] = {
+     { "mv_pair_glu", "[[\"MUL_MAT\",\"MUL_MAT\",\"SWIGLU\"]]", "GGML_OPENCL_FUSE_MV_PAIR_GLU (default on; 0 turns it off)" },
+     { "moe_gu", "[[\"MUL_MAT_ID\",\"MUL_MAT_ID\",\"SWIGLU\"]]", "GGML_OPENCL_FUSE_MOE_GU (default on; 0 turns it off)" },
+     { "mv_f16_pair", "[[\"MUL_MAT\",\"MUL_MAT\"]]", "GGML_OPENCL_FUSE_MV_F16_PAIR (default on; 0 turns it off)" },
++    { "gdn_conv_norm", "[[\"CONCAT\",\"CPY\",\"SSM_CONV\",\"SILU\",\"RMS_NORM\",\"SCALE\",\"RMS_NORM\",\"SCALE\"]]", "GGML_OPENCL_FUSE_GDN_CONV=2 (default off: the lever is opt-in; 1 takes the conv alone, the q and k norms stay out)" },
+ };
+ 
+ // the id a name has in this table: the checks name a fusion, never a number
+@@ -165,6 +166,9 @@ static ggml_cl_fusion_facts f0(void) {
+     f.off_mv_f16_pair      = false;
+     f.nok_mv_f16_pair      = false;
+ 
++    f.fuse_gdn_conv        = 0;       // opt-in (0528)
++    f.nok_gdn_conv_norm    = false;
++
+     return f;
+ }
+ 
+@@ -182,6 +186,9 @@ static want f0_want(int id) {
+     if (std::strcmp(name, "mul_mat_glu") == 0) {
+         return { GGML_FTRACE_FUSION_DOWNGRADED, "path=fallback reason=not-built what=mul_mat_glu" };
+     }
++    if (std::strcmp(name, "gdn_conv_norm") == 0) {
++        return { GGML_FTRACE_FUSION_OFF, "opt-in: GGML_OPENCL_FUSE_GDN_CONV=2 turns it on" };
++    }
+ 
+     return { GGML_FTRACE_FUSION_ON, nullptr };
+ }
+@@ -833,6 +840,56 @@ static void test_state(void) {
+         expect_state("S47", f, e, 1, 1);
+     }
+ 
++
++    // S48: the lever at 1, the conv alone: the q and k norms stay out
++    {
++        ggml_cl_fusion_facts f = f0();
++
++        f.fuse_gdn_conv = 1;
++
++        static const named e[] = { OFF("gdn_conv_norm", "GGML_OPENCL_FUSE_GDN_CONV=1 takes the conv alone: the norms stay out") };
++
++        expect_state("S48", f, e, 1, 1);
++    }
++
++    // S49: the lever at 2 with the conv and SiLU pair fused: on
++    {
++        ggml_cl_fusion_facts f = f0();
++
++        f.fuse_gdn_conv = 2;
++
++        static const named e[] = { ON("gdn_conv_norm") };
++
++        expect_state("S49", f, e, 1, 1);
++    }
++
++    // S50: the conv and SiLU pair off (GGML_OPENCL_FUSE_0049 bit 2): the glue's chain has no silu to fold in
++    {
++        ggml_cl_fusion_facts f = f0();
++
++        f.fuse_gdn_conv = 2;
++        f.fuse_0049     = 5;
++
++        static const named e[] = {
++            OFF("gdn_conv_norm", "GGML_OPENCL_FUSE_0049 bit 2 clear"),
++            OFF("ssm_conv_silu", "GGML_OPENCL_FUSE_0049 bit 2 clear"),
++        };
++
++        expect_state("S50", f, e, 2, 1);
++    }
++
++    // S51: the glue's kernel not built
++    {
++        ggml_cl_fusion_facts f = f0();
++
++        f.fuse_gdn_conv     = 2;
++        f.nok_gdn_conv_norm = true;
++
++        static const named e[] = { DOWN("gdn_conv_norm", "path=fallback reason=not-built what=gdn_conv_norm") };
++
++        expect_state("S51", f, e, 1, 1);
++    }
++
+ }
+ 
+ // group range: an id outside the table is none of the states (the backend never asks one)
 -- 
 2.39.5
 
