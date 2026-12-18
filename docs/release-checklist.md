@@ -20,10 +20,16 @@ Scan the new commit's diff for the private-names pattern before the push.
 
 ## Answers against the last release
 
-Same card, same window, the last release's binary as the other arm (DESIGN.md §5). For each served model:
+Same card, same window, the last release's binary as the other arm (DESIGN.md §5, docs/decisions/2026-12-10-answer-quality-release-gate.md). For each served model:
 
 - [ ] KL along the decode path as served: at most 0.03 nats and 1 point of argmax agreement worse than the last release's own repeat (this decides)
-- [ ] answer tasks: 10 runs an arm, interleaved, the best code block scored; FAIL only when significantly worse (one-sided Fisher's exact test, p < 0.05)
+- [ ] answer tasks, 10 runs an arm, interleaved, the same seed per run on both arms, the answer's best code block scored; the decision on those runs is in the tree:
+
+    tests/acceptance/answers.py --rows <dir>/answers-<model>.tsv --label <served model>
+
+  exit 0 = PASS (`ANSWERS PASS`); exit 1 = **FAIL** -- the candidate's perfect runs are significantly fewer, one-sided Fisher's exact test p < 0.05 (2 of 10 against 7 of 10 fails, 3 against 7 does not); exit 2 = UNMEASURABLE (a missing, duplicated or un-interleaved run), which is never a pass. The rows file is one line per run (`seq arm run seed cases`); making the runs is the operator's harness (docs/design-pruefstand-cell.md), deciding them is not.
+
+The `pruefstand` cells below keep their single greedy score as a report: one trajectory cannot carry a paired test, so those cells do not gate the release.
 
 ## Speed against the last release
 
@@ -100,14 +106,14 @@ The served cells' floors are a report; the speed gate is a same-window A/B (DESI
 
 - [ ] `pruefstand` -- external (§5)
       flags: greedy, thinking off, 4,000-token cap, the served model name; the operator's wrapper runs the harness's request script against the deployed package's own port and its Lua scorer over the answer (docs/design-pruefstand-cell.md)
-      gates: nothing: one greedy score on the coder through the deployed package, reported; the gate is the answer task against the last release, 10 runs an arm (§5)
+      gates: nothing: one greedy score on the coder through the deployed package, reported. One greedy run has no paired arms, so this cell reports and is not a gate; the answer-quality gate is tests/acceptance/answers.py on the answer tasks against the last release, 10 runs an arm, interleaved (§5, docs/decisions/2026-12-10-answer-quality-release-gate.md)
       reference: score = 9 points (report, not a veto: lower-is-worse than 9 points is printed REGRESSED, the gate is the A/B, 1 sample(s), 0.0% spread) -- the deployed coder package on the 16 GiB card, its own port, greedy, thinking off, 4,000-token cap; scored by executing the answer against ten RFC 4180 cases, 282 prompt tokens, §5, measured 2026-10-15, the 0.7.12 pre-tag build (ff87cb2) with the coder unit's flags
       timeout: 1800s (the generated per-cell ctest test's own TIMEOUT; run.py --all enforces the same figure itself)
       external: the run manifest's `pruefstand` command (an ARCINT_ACCEPTANCE_* cache variable at configure time); empty -> SKIPPED external-harness-not-configured; the wrapper prints `ACCEPTANCE-METRIC score <n> points`, gated by the reference above
 
 - [ ] `pruefstand-agent` -- external (§5)
       flags: greedy, thinking off, 4,000-token cap, the served model name; the operator's wrapper runs the harness's request script against the deployed package's own port and its Lua scorer over the answer (docs/design-pruefstand-cell.md)
-      gates: nothing: one greedy score on the agent through the deployed package, reported; the gate is the answer task against the last release, 10 runs an arm (§5)
+      gates: nothing: one greedy score on the agent through the deployed package, reported. One greedy run has no paired arms, so this cell reports and is not a gate; the answer-quality gate is tests/acceptance/answers.py on the answer tasks against the last release, 10 runs an arm, interleaved (§5, docs/decisions/2026-12-10-answer-quality-release-gate.md)
       reference: score = 10 points (report, not a veto: lower-is-worse than 9 points is printed REGRESSED, the gate is the A/B, 1 sample(s), 0.0% spread) -- the deployed agent package on the 24 GB card, its own port, greedy, thinking off, 4,000-token cap; scored by executing the answer against ten RFC 4180 cases, 282 prompt tokens, §5, measured 2026-10-15, the 0.7.12 pre-tag build (ff87cb2) with the agent unit's flags
       timeout: 1800s (the generated per-cell ctest test's own TIMEOUT; run.py --all enforces the same figure itself)
       external: the run manifest's `pruefstand_agent` command (an ARCINT_ACCEPTANCE_* cache variable at configure time); empty -> SKIPPED external-harness-not-configured; the wrapper prints `ACCEPTANCE-METRIC score <n> points`, gated by the reference above
