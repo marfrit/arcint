@@ -1,3 +1,20 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Thu, 17 Dec 2026 11:10:42 +0100
+Subject: [PATCH 57] opencl: the q8_0 multi-column dispatch moves into the Q8_0 section of the matvec
+
+The dispatch sat in the Q1_0 arm of the matvec, above the Q8_0 section: the block-read switch, the R5G stage
+and src1's column stride it tests were not the product's yet, so its gate could not be true for a flat site. It
+moves, text unchanged, below the Q8_0 section's own setup, where the variables it reads are the ones the launch
+uses.
+
+The site, the kernel choice and the check mode are the same; a site the gate refused can now be taken.
+
+Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp |   78 +++++++++++++++++-----------------
+ 1 file changed, 39 insertions(+), 39 deletions(-)
+
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
 index fdc2c8c..b862788 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp

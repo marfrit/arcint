@@ -1,3 +1,25 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Thu, 17 Dec 2026 21:47:22 +0100
+Subject: [PATCH 62] opencl: the multi-column product of a K-splitting one-column form
+
+A one-column q8_0 product of a few rows and a wide K splits K inside the work-group (rowsplit, two slices and
+up). Its multi-column form is kernel_mul_mv_q8_0_f32_rowsplit_mc: a work-group owns the same 4 rows, its
+sub-groups one K slice each, for the multi-column kernel's column window; the slice sums of a column meet in
+local memory and are added in slice order, so per (row, column) the operations and their order are the
+rowsplit kernel's.
+
+GGML_OPENCL_MV_Q8_ROWSPLIT_MC (default 1, =0 disables) takes it when the one-column path would split at 2
+slices or more; with GGML_OPENCL_MV_Q8_FLAT_MC_CHECK=1 the compare's reference is the rowsplit kernel a
+column.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp               |   94 +++++++++++++++++-
+ .../ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl    |  103 ++++++++++++++++++++
+ 2 files changed, 191 insertions(+), 6 deletions(-)
+
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
 index 6b413b7..d76c991 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp

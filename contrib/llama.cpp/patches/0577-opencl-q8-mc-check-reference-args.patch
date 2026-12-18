@@ -1,3 +1,20 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Thu, 17 Dec 2026 11:10:42 +0100
+Subject: [PATCH 58] opencl: the q8_0 multi-column check gives its reference kernel the product's arguments
+
+The check mode's reference is a different cl_kernel object from the multi-column kernel, so it started with
+no arguments of its own: the flat kernel read an activation, a destination and a bias nobody had set. The
+reference now gets the product's own arguments (the flat signature's 0..21) from the same variables, so the
+compare compares the two kernels' outputs.
+
+The note on the reference's grid goes with it: the grid was always the flat kernel's own, not a narrowed one.
+
+Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp |   30 ++++++++++++++++++++++++++++--
+ 1 file changed, 28 insertions(+), 2 deletions(-)
+
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
 index b862788..0d29fc2 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp

@@ -1,3 +1,23 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Thu, 17 Dec 2026 21:47:22 +0100
+Subject: [PATCH 63] opencl: the few-column int8 product declines a Q8_0 weight, and a verify-only scope for the arm
+
+The few-column int8 product quantizes the activation it multiplies, so a Q8_0 weight times 2..16 f32 columns
+came out different from the one-column kernel. GGML_OPENCL_FEWQ_EXACT=<1|2> (unset or 0: off) declines that
+case for Q8_0 and leaves it to the f32-activation matvec: 1 with kernel_mul_mv_q8_0_f32_flat_mc, up to 8
+columns a launch (it sets the multi-column window to 8 unless GGML_OPENCL_MV_Q8_FLAT_MC is given), 2 with the
+flat kernel a column. The other types keep the int8 product.
+
+GGML_OPENCL_FEWQ_SCOPE=verify declines the int8 product for every type in a graph the producer states as a
+prompt's (a prefill chunk, the short tail chunks too); a verify is a decode-phase graph and keeps it.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp |   38 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 38 insertions(+)
+
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
 index d76c991..f47bc79 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp

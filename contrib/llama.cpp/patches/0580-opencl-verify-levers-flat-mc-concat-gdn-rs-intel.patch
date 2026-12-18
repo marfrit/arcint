@@ -1,3 +1,35 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Thu, 17 Dec 2026 21:47:22 +0100
+Subject: [PATCH 61] opencl: a verify round's levers - multi-column flat product, small concat limit, gated delta net
+
+Three levers of the verify graph, each behind its own switch:
+
+GGML_OPENCL_MV_Q8_FLAT_MC=<0..8>, default 8, =0 disables: a q8_0 product of 2..16 activation columns runs on
+kernel_mul_mv_q8_0_f32_flat_mc, built once a (columns, block-read) pair, so the weights are read once a launch.
+GGML_OPENCL_MV_Q8_FLAT_MC_GRF picks the GRF width (no flag, 256 GRF, auto large GRF) and
+GGML_OPENCL_MV_Q8_FLAT_MC_CHECK=1 runs the flat kernel behind every product and compares the bytes.
+
+GGML_OPENCL_CONCAT_SMALL_MAX=<elements>, default 1048576: the one-work-item-an-element concat is taken up to
+that many elements instead of 16384, so a verify's conv-state concat is one small copy and not a work-group a
+row.
+
+GGML_OPENCL_GDN_RS_INTEL, default on, =0 disables: the generation kernel with the replay prologue serves a
+speculative verify's gated delta net (one step, up to 8 tokens, gathered mode), where the generation form with
+its replay arguments was taken before.
+
+GGML_OPENCL_MOE_UNIQ_LOG=1 is the measuring switch beside them: it reads the expert ids of every MUL_MAT_ID
+node back and counts the distinct experts against the (row, expert) pairs.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp               |  218 ++++++++++++++++++++
+ .../ggml-opencl/kernels/gated_delta_net_intel.cl   |   55 +++++
+ .../ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl    |  137 +++++++++++++
+ tests/test-backend-ops.cpp                         |   21 ++
+ 4 files changed, 427 insertions(+), 4 deletions(-)
+
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
 index eb64248..6b413b7 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp

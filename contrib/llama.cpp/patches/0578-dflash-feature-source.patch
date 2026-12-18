@@ -1,3 +1,30 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Thu, 17 Dec 2026 20:43:17 +0100
+Subject: [PATCH 59] dflash: the drafter's target feature source is the mixed hyper-connection output when the GGUF says so
+
+A drafter GGUF may declare dflash.target_feature = hc_mixed: the target taps the mixed hyper-connection
+output, not the plain mean of the raw streams. The key is read as a hparam (LLM_KV_DFLASH_TARGET_FEATURE),
+exposed as llama_model_dflash_target_feature(), carried in cparams, and the qwen4exp graph feeds attn_mix.cur
+for a layer whose feature is hc_mixed instead of hc_stream_mean; every other arch and every other value keeps
+the average it had. The converter already applies the layer-index offset, so nothing shifts at run time.
+
+ARCINT_DFLASH_FEATURE_SOURCE overrides what the file says; unset keeps the GGUF's.
+
+Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>
+
+---
+ include/llama.h         |    2 ++
+ src/llama-arch.cpp      |    2 ++
+ src/llama-arch.h        |    2 ++
+ src/llama-context.cpp   |   11 +++++++++++
+ src/llama-context.h     |    1 +
+ src/llama-cparams.h     |    1 +
+ src/llama-hparams.h     |    1 +
+ src/llama-model.cpp     |    4 ++++
+ src/models/dflash.cpp   |   45 +++++++++++++++++++++++++++++++++++++--------
+ src/models/qwen4exp.cpp |    9 ++++++++-
+ 10 files changed, 69 insertions(+), 9 deletions(-)
+
 diff --git a/include/llama.h b/include/llama.h
 index 1f3c1a5..0fcca61 100644
 --- a/include/llama.h
