@@ -1,3 +1,20 @@
+arcint (1.9.6-1) trixie; urgency=medium
+
+  * FIX (diagnostics): the H-A hook reports only the checks that compare rows,
+    and the CPU repro bypass no longer covers the --llama-mtp guard.
+  * FIX (OpenCL): the seven exempted launch sites carry their ftrace hook; the
+    GDN glue's fusion has its catalogue row and the exact-count rule covers it.
+  * FIX (tests): the q/knorm+IMROPE cell pins the resolved default, the FA delay
+    cell pins the merge selection, the fusion catalogue checks an exact count
+    per name, the two bit-exact fusion cells are held to 1e-7, and the
+    drafter's mask-id fallback has a device-free test.
+  * NEW: default-on paths report the value they resolved; the switch registry
+    and the patch records cover the shipped series (0518-0582).
+  * FIX (docs): the 1.9.5 section exists at the tag and the q8_mc line says the
+    switch's arm is the slower one.
+
+ -- Markus Fritsche <mfritsche@reauktion.de>  Fri, 18 Dec 2026 09:20:00 +0100
+
 arcint (1.9.5-1) trixie; urgency=medium
 
   * FASTER (OpenCL) Qwen4-35B-A3B decode: laminar step pipeline reduces

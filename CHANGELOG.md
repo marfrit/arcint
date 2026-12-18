@@ -20,6 +20,22 @@ point into `DESIGN.md` at the tag `openvino-history` (`docs/history.md`).
 
 ## Unreleased
 
+FIX: the H-A diagnostic no longer reports a check it did not run — `check1` was a literal "PASS" beside one real
+comparison; the line now carries only the checks that compared rows and says `no-rows-compared` when none did, and the
+CPU repro bypass no longer swallows the `--llama-mtp` guard (it covers the dflash terms only, as its message says).
+FIX (OpenCL): the seven launch sites the attribution cell had exempted now carry their ftrace hook and the exemption is
+gone; the GDN glue's fusion has its catalogue row (its chain and its downgrade fact), so the catalogue's exact-count
+rule covers it instead of a blanket exemption.
+FIX (tests): the q/k norm + IMROPE switch cell pins the default the backend resolves instead of a dead initializer, the
+FA delay cell pins the merge selection again with the full expression, the fusion catalogue checks an exact expected
+count per name instead of "at least one", the two bit-exact fusion cells are held to the unfused chain's bound
+(1e-7), and the drafter's mask-id fallback has a device-free test.
+NEW: every default-on path that flips a switch reports the value it resolved (`TAKEN … path=fewq-exact`,
+`flat-mc`, `rs-intel`, the compact-head logits row), and the switch registry and the patch records cover the shipped
+series (0518-0582), with the build-time options named beside them.
+FIX (docs): the 1.9.5 section of this file exists at the tag instead of "Unreleased", and the q8_mc line says the
+switch's arm is the slower one.
+
 ## 1.9.5 — 2026-12-17
 
 Laminar decode (the xe-gap campaign's step pipeline, 0518-0568): the host gap between launches of a Qwen4 decode step
