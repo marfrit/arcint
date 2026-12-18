@@ -805,6 +805,13 @@ if(ARCINT_TESTS)
            COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/tests/acceptance/ab_selftest.py")
   set_tests_properties(acceptance-ab PROPERTIES LABELS unit)
 
+  # The release gate's answer task (tests/acceptance/answers.py): the exact
+  # one-sided Fisher on interleaved 10-run arms, and the shape checks that
+  # keep a broken reading from passing. Stdlib only, no card, no model.
+  add_test(NAME acceptance-answers
+           COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/tests/acceptance/answers_selftest.py")
+  set_tests_properties(acceptance-answers PROPERTIES TIMEOUT 120 LABELS unit)
+
   # patch 0070's device-free C++ cell, against the llama tree the build already
   # compiled against (EXPERT_PROFILE_SRC): the selftest's round trip,
   # truncation, version, tie-break, pending-swap, xe, heat-unit and heat-width
