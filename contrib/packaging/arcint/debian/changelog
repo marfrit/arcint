@@ -6,7 +6,9 @@ arcint (1.9.5-1) trixie; urgency=medium
   * FIX: hc arch's embedding rows are n_embd_out wide, not n_embd; a
     model with hc > 1 crashed with --embedding --pooling none (0572).
   * NEW (OpenCL) verify-column Q8_0 flat product, opt-in via
-    GGML_OPENCL_MV_Q8_MC=1 (0574-0577; +56 % decode ms/tok, default-off).
+    GGML_OPENCL_MV_Q8_MC=1 (0574-0577). The switch's arm is the slower
+    one: 56 % more decode ms/tok at MTP=2 (13.4 against 8.6 ms/tok),
+    default-off; do not enable it on a unit.
 
  -- Markus Fritsche <mfritsche@reauktion.de>  Wed, 17 Dec 2026 12:00:00 +0100
 
