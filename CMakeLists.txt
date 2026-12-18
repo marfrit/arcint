@@ -502,6 +502,13 @@ if(ARCINT_TESTS)
       target_include_directories(arcint-test PRIVATE "${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl" "${ARCINT_LLAMA_DIR}/ggml/src")
       target_compile_definitions(arcint-test PRIVATE ARCINT_LLAMA_PLANES=1)
     endif()
+    # contrib/llama.cpp 0504: test_logits_argmax_scope.cpp asks the argmax lever's one-row rule (the pinned
+    # tree's src/logits-argmax-row.h), the condition the decode takes the lever behind: one output row, and
+    # that row the batch's only one. A verify batch of K+1 rows is not that shape, and the lever's kernel
+    # folds one row; the case asks the rule, the card row of the switch record asks the launch.
+    if(EXISTS "${ARCINT_LLAMA_DIR}/src/logits-argmax-row.h")
+      target_compile_definitions(arcint-test PRIVATE ARCINT_LLAMA_ARGMAX_ROW=1)
+    endif()
     # clean-turns step 2's forced-malformed gate on a real vocabulary (vocab-only
     # load, no device). Not a ctest case: it needs the GGUF; run by hand.
     add_executable(arcint-tool-grammar-probe tools/tool_grammar_probe.cpp)

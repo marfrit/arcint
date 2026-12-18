@@ -8,16 +8,19 @@ One parse table, ggml_cl_lever_default, is the single contract; every G1
 site reads it. An environment assignment wins verbatim, so a knob at 0 is its
 kill switch and 1/2/11 keep the modes G1 measured. Levers with a tree
 condition (KQ_RL, FUSE_TOPK_QUANT, FUSE_ROUTER_TOPK, FUSE_MOE_GU_IQ, !sg8)
-stay default-on but gated by that condition.
+stay default-on but gated by that condition. The seven sites' comments in the backend say so
+now (default on, the variable the off switch) instead of the opt-in text they carried when the
+lever was one.
 
 Co-Authored-By: pi ds41-flash-mid
+Co-Authored-By: DeepSeek V4.1 Flash (cloud, qwenplan) <noreply@example.invalid>
 
 ---
- ggml/src/ggml-opencl/ggml-opencl.cpp | 158 +++++++++++++++++++----------------
- 1 file changed, 84 insertions(+), 74 deletions(-)
+ ggml/src/ggml-opencl/ggml-opencl.cpp | 172 ++++++++++++++++++-----------------
+ 1 file changed, 91 insertions(+), 81 deletions(-)
 
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 9fab0ae..0219277 100644
+index 03c4030..3614959 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
 @@ -161,6 +161,37 @@ static thread_local struct ggml_cl_breadcrumb * g_cl_bc = NULL;
@@ -58,9 +61,12 @@ index 9fab0ae..0219277 100644
  static int ggml_cl_alias_scan_device(cl_command_queue q, cl_mem mem, size_t size, const char * what, size_t * n_blocks) {
      size_t offs[GGML_CL_ALIAS_BLOCKS];
      const size_t k = ggml_cl_alias_offsets(size, offs, GGML_CL_ALIAS_BLOCKS);
-@@ -4647,17 +4678,16 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -4645,19 +4676,18 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+ #else
+         const std::string kernel_src = read_file("top_k.cl");
  #endif
-         // GGML_OPENCL_TOPK_SCAN=1 (opt-in): kernel_top_k_f32_v3 finds a radix pass's bucket by sub-group scans (-DTK_SCAN)
+-        // GGML_OPENCL_TOPK_SCAN=1 (opt-in): kernel_top_k_f32_v3 finds a radix pass's bucket by sub-group scans (-DTK_SCAN)
++        // GGML_OPENCL_TOPK_SCAN (default on; =0 turns it off): kernel_top_k_f32_v3 finds a radix pass's bucket by sub-group scans (-DTK_SCAN)
          std::string tk_opts = compile_opts;
 -        if (const char * e = getenv("GGML_OPENCL_TOPK_SCAN")) {
 -            if (atoi(e) != 0 && backend_ctx->gpu_family == INTEL) {
@@ -108,11 +114,13 @@ index 9fab0ae..0219277 100644
                      const std::string opts = compile_opts + " -DN_DST=" + std::to_string(backend_ctx->kq_q8_1_ndst) +
                          " -DN_SIMDGROUP=4 -DNCOLS=1 -DQSG=16 -DKQ_RL=1" + (red_t1 ? " -DKQ_RED_T1=1" : "");
                      cl_program lprog = build_program_from_source_optional(backend_ctx, kernel_src.c_str(), opts);
-@@ -5738,9 +5765,9 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -5737,10 +5764,10 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                             backend_ctx->kernel_mul_mv_id_gu_kq_rl[i] = clCreateKernel(lprog, rg_n[i], &el);
                              if (el != CL_SUCCESS) { backend_ctx->kernel_mul_mv_id_gu_kq_rl[i] = nullptr; all = false; }
                          }
-                         // GGML_OPENCL_KQ_RED_SPLIT=1 (opt-in): the down launch with two threads a slot of 16 rows
+-                        // GGML_OPENCL_KQ_RED_SPLIT=1 (opt-in): the down launch with two threads a slot of 16 rows
 -                        if (const char * rs_env = getenv("GGML_OPENCL_KQ_RED_SPLIT")) {
++                        // GGML_OPENCL_KQ_RED_SPLIT (default on; =0 turns it off): the down launch with two threads a slot of 16 rows
 +                        if (ggml_cl_lever_default("GGML_OPENCL_KQ_RED_SPLIT") != 0) {
                              const char * rs_n[2] = { "kernel_mul_mv_id_q4_K_q8_1_rl_red_sp", "kernel_mul_mv_id_q5_K_q8_1_rl_red_sp" };
 -                            for (int i = 0; i < 2 && atoi(rs_env) != 0; ++i) {
@@ -120,11 +128,13 @@ index 9fab0ae..0219277 100644
                                  cl_int es = CL_SUCCESS;
                                  backend_ctx->kernel_mul_mv_id_kq_rl_red_sp[i] = clCreateKernel(lprog, rs_n[i], &es);
                                  if (es != CL_SUCCESS) { backend_ctx->kernel_mul_mv_id_kq_rl_red_sp[i] = nullptr; }
-@@ -5749,9 +5776,9 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -5748,10 +5775,10 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                             GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT_ID path=kq_red_split built=%d\n",
                                            (backend_ctx->kernel_mul_mv_id_kq_rl_red_sp[0] != nullptr ? 1 : 0) + (backend_ctx->kernel_mul_mv_id_kq_rl_red_sp[1] != nullptr ? 1 : 0));
                          }
-                         // GGML_OPENCL_KQ_GU_SPLIT=1 (opt-in): the gate/up launch with two threads a group of 16 rows
+-                        // GGML_OPENCL_KQ_GU_SPLIT=1 (opt-in): the gate/up launch with two threads a group of 16 rows
 -                        if (const char * sp_env = getenv("GGML_OPENCL_KQ_GU_SPLIT")) {
++                        // GGML_OPENCL_KQ_GU_SPLIT (default on; =0 turns it off): the gate/up launch with two threads a group of 16 rows
 +                        if (ggml_cl_lever_default("GGML_OPENCL_KQ_GU_SPLIT") != 0) {
                              const char * sp_n[2] = { "kernel_mul_mv_id_gu_q4_K_q8_1_rl_sp", "kernel_mul_mv_id_gu_q5_K_q8_1_rl_sp" };
 -                            for (int i = 0; i < 2 && atoi(sp_env) != 0; ++i) {
@@ -158,14 +168,16 @@ index 9fab0ae..0219277 100644
                  {
 -                    const char * rt_env = getenv("GGML_OPENCL_FUSE_ROUTER_TOPK");
 -                    if (rt_env != nullptr && atoi(rt_env) != 0 && iq_one_col_built && !sg8) {
-+                    if (ggml_cl_lever_default("GGML_OPENCL_FUSE_ROUTER_TOPK") != 0 && iq_one_col_built && !sg8) {
-                         // GGML_OPENCL_ROUTER_RED1=1 (opt-in): the product's lane sums behind one barrier (the same tree of sums)
+-                        // GGML_OPENCL_ROUTER_RED1=1 (opt-in): the product's lane sums behind one barrier (the same tree of sums)
 -                        const char * rr_env = getenv("GGML_OPENCL_ROUTER_RED1");
 -                        const bool rr1 = rr_env != nullptr && atoi(rr_env) != 0;
-+                        const bool rr1 = ggml_cl_lever_default("GGML_OPENCL_ROUTER_RED1") != 0;
-                         // GGML_OPENCL_ROUTER_TAIL1=1 (opt-in): the top-k tail with its picks and weights in registers (-DROUTER_TAIL1)
+-                        // GGML_OPENCL_ROUTER_TAIL1=1 (opt-in): the top-k tail with its picks and weights in registers (-DROUTER_TAIL1)
 -                        const char * rtl_env = getenv("GGML_OPENCL_ROUTER_TAIL1");
 -                        const bool rtl1 = rtl_env != nullptr && atoi(rtl_env) != 0;
++                    if (ggml_cl_lever_default("GGML_OPENCL_FUSE_ROUTER_TOPK") != 0 && iq_one_col_built && !sg8) {
++                        // GGML_OPENCL_ROUTER_RED1 (default on; =0 turns it off): the product's lane sums behind one barrier (the same tree of sums)
++                        const bool rr1 = ggml_cl_lever_default("GGML_OPENCL_ROUTER_RED1") != 0;
++                        // GGML_OPENCL_ROUTER_TAIL1 (default 2; 0 turns it off): the top-k tail with its picks and weights in registers (-DROUTER_TAIL1)
 +                        const int  rtl_v = ggml_cl_lever_default("GGML_OPENCL_ROUTER_TAIL1");
 +                        const bool rtl1 = rtl_v != 0;
                          // =2: and its logits by block reads (-DROUTER_TAIL_BR)
@@ -225,15 +237,17 @@ index 9fab0ae..0219277 100644
              }
          }
          CL_CHECK((backend_ctx->kernel_sum_slices_f32 = clCreateKernel(backend_ctx->program_mul_mm_f32_f32_l4_lm, "kernel_sum_slices_f32", &err), err));
-@@ -7617,25 +7638,21 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -7616,26 +7637,22 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+             backend_ctx->kernel_r5a_fwht_set_rows_256 = mk("kernel_r5a_fwht_set_rows_q8_0_256");
              backend_ctx->kernel_r5a_fwht_gate_64      = mk("kernel_r5a_fwht_gate_64");
              backend_ctx->kernel_r5a_set_row_pad       = mk("kernel_r5a_set_row_q8_0_pad");
-             // GGML_OPENCL_IDX_PAD_SG=1 (opt-in): the padded row store with a block a sub-group of 32 lanes
+-            // GGML_OPENCL_IDX_PAD_SG=1 (opt-in): the padded row store with a block a sub-group of 32 lanes
 -            if (const char * ps_env = getenv("GGML_OPENCL_IDX_PAD_SG")) {
 -                if (atoi(ps_env) != 0) {
 -                    backend_ctx->kernel_r5a_set_row_pad_sg = mk("kernel_r5a_set_row_q8_0_pad_sg");
 -                    GGML_LOG_WARN("TAKEN src=opencl op=SET_ROWS path=idx_pad_sg built=%d\n", backend_ctx->kernel_r5a_set_row_pad_sg != nullptr ? 1 : 0);
 -                }
++            // GGML_OPENCL_IDX_PAD_SG (default on; =0 turns it off): the padded row store with a block a sub-group of 32 lanes
 +            if (ggml_cl_lever_default("GGML_OPENCL_IDX_PAD_SG") != 0) {
 +                backend_ctx->kernel_r5a_set_row_pad_sg = mk("kernel_r5a_set_row_q8_0_pad_sg");
 +                GGML_LOG_WARN("TAKEN src=opencl op=SET_ROWS path=idx_pad_sg built=%d\n", backend_ctx->kernel_r5a_set_row_pad_sg != nullptr ? 1 : 0);
@@ -241,7 +255,7 @@ index 9fab0ae..0219277 100644
              backend_ctx->kernel_r5a_get_rows_sum      = mk("kernel_r5a_get_rows_q8_0_sum");
              backend_ctx->kernel_r5a_indexer_q8        = mk("kernel_r5a_lightning_indexer_q8");
              backend_ctx->kernel_r5a_pick_list         = mk("kernel_r5a_pick_list");
-             // GGML_OPENCL_PICK_WIDE=1 (opt-in): the pick list in a work-group of 1024
+-            // GGML_OPENCL_PICK_WIDE=1 (opt-in): the pick list in a work-group of 1024
 -            if (const char * pw_env = getenv("GGML_OPENCL_PICK_WIDE")) {
 -                if (atoi(pw_env) != 0) {
 -                    backend_ctx->kernel_r5a_pick_list_w = mk("kernel_r5a_pick_list_w");
@@ -250,6 +264,7 @@ index 9fab0ae..0219277 100644
 -                        backend_ctx->kernel_r5a_pick_list_w = nullptr;
 -                    }
 -                    GGML_LOG_WARN("TAKEN src=opencl op=FLASH_ATTN_EXT path=pick_wide built=%d\n", backend_ctx->kernel_r5a_pick_list_w != nullptr ? 1 : 0);
++            // GGML_OPENCL_PICK_WIDE (default on; =0 turns it off): the pick list in a work-group of 1024
 +            if (ggml_cl_lever_default("GGML_OPENCL_PICK_WIDE") != 0) {
 +                backend_ctx->kernel_r5a_pick_list_w = mk("kernel_r5a_pick_list_w");
 +                if (backend_ctx->kernel_r5a_pick_list_w != nullptr &&
@@ -317,7 +332,7 @@ index 9fab0ae..0219277 100644
          if (const char * env = getenv("GGML_OPENCL_R5G_VERIFY")) {
              backend_ctx->r5g_verify = atoi(env) != 0;
          }
-@@ -20495,8 +20506,7 @@ static void ggml_cl_ftrace_graph_end (ggml_backend_opencl_context * ctx, const s
+@@ -20503,8 +20514,7 @@ static void ggml_cl_ftrace_graph_end (ggml_backend_opencl_context * ctx, const s
  //   GGML_OPENCL_TOPK_SLM=1           TOP_K: kernel_top_k_f32_v2 with the row's keys in local memory
  // <switch>_CHECK=1 for each of them: the lever's launch and today's chain on the same inputs, a line a site (GREEN / RED)
  static bool ggml_cl_r5a_on(const char * name) {
@@ -327,6 +342,3 @@ index 9fab0ae..0219277 100644
  }
  static bool ggml_cl_mul_mat_can_use_fwht(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * op);
  static bool ggml_cl_r5a_q8_flat(const ggml_tensor * src0);   // a q8_0 tensor set_tensor flattened (a weight), not ggml's blocks
--- 
-2.39.5
-
