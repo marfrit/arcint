@@ -830,6 +830,14 @@ if(ARCINT_TESTS)
                      "${Python3_EXECUTABLE}"
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_lever_defaults.py")
     set_tests_properties(lever-defaults PROPERTIES LABELS unit)
+    # one OpenCL program is one translation unit: two `kernel void` of one name in one .cl file, under
+    # guards that can hold together, is a build that compiles neither arm and logs built=0. The cell reads
+    # every kernels/*.cl of the applied tree and the #if structure a definition sits under.
+    add_test(NAME opencl-kernel-definitions
+             COMMAND "${CMAKE_COMMAND}" -E env "LLAMA_SRC=${ARCINT_LLAMA_DIR}" "PYTHONDONTWRITEBYTECODE=1"
+                     "${Python3_EXECUTABLE}"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_opencl_kernel_definitions.py")
+    set_tests_properties(opencl-kernel-definitions PROPERTIES LABELS unit)
     # the tools' --loop-passes door, source side: both context-loading tools call
     # llama_set_loop_passes once behind their non-zero guard and exit when it answers
     # false; llama-bench's own parser takes the flag and its column is the count the

@@ -8,7 +8,7 @@ index d76c991..f47bc79 100644
      // With _FLAT_MC_CHECK=1 the reference of the compare is the rowsplit kernel a column.
 +    // df2x: GGML_OPENCL_FEWQ_EXACT=<1|2> (unset or 0: off): a Q8_0 weight times 2..16 f32 columns is not given to
 +    // the few-column int8 product (whose activation is quantized); it takes the f32-activation matvec, whose
-+    // sums a column are the one-column kernel's. 1: with kernel_mul_mv_q8_0_f32_flat_mc, up to 8 columns a launch
++    // sums a column are the one-column kernel's. 1: with kernel_mul_mv_q8_0_f32_flat_mc_nc, up to 8 columns a launch
 +    // and the weights read once a launch (sets mv_q8_flat_mc = 8 unless GGML_OPENCL_MV_Q8_FLAT_MC is given).
 +    // 2: with the flat kernel as GGML_OPENCL_FEWQ=0 runs it, a weight pass a column. The other types keep the
 +    // int8 product.
