@@ -14,7 +14,12 @@ without the dropped 0031, 0055, 0061 and 0078 (1.4.1), 0073 on its campaign bran
 retired 0076; 0079 reads no switch). Switches the pinned llama.cpp tree reads by itself
 (`GGML_OPENCL_PLATFORM`, `GGML_OPENCL_FUSE_RMS_ADD`, `GGML_OPENCL_F16_MROW` and
 the others in upstream's `ggml-opencl.cpp`) are upstream's and not listed;
-a patch that only carries one in its context does not add it.
+a patch that only carries one in its context does not add it. Build-time
+options of that tree (`GGML_OPENCL_EMBED_KERNELS`, `GGML_OPENCL_SOA_Q`,
+`GGML_OPENCL_PROFILING`, `GGML_OPENCL_USE_ADRENO_KERNELS`) are not
+environment switches and are not listed either; neither are the source
+indices and macros a patch names (`GGML_FA_SRC_RING_V`, `LLAMA_API`,
+`LLAMA_LOAD_LOCALS`, `LLAMA_LOG_INFO`, `LLAMA_LOG_WARN`).
 Each switch is in exactly one class:
 
 - **operational**: changes how a service runs; a unit file may set it.
