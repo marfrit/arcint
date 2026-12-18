@@ -38,19 +38,21 @@ serialization instead of corruption, which is the intended trade.
 same launches in the same order, so its numerics are unchanged; the quality gate's speed A/B against the prior
 release measures the uncontended lock.
 
-**The final lock order.** `dispatch_mu` -> `kernels_mu`; `init_mu` is taken alone and nests with nothing; nothing
-takes any pair the other way round. The edges, completely:
+**The final lock order.** Verified against the applied source, not assumed: every mutex site in the file was
+enumerated and its enclosing function read.
 
-* `ggml_backend_opencl_graph_compute` takes `dispatch_mu`, and reaches `kernels_mu` through the op paths
-  (`load_cl_kernels`, `load_cl_kernels_argsort`, the two flash-attention leaf builders, every op that builds on
-  first use);
-* `ggml_opencl_supports_op` takes `kernels_mu` directly, with no dispatch lock held;
-* `ggml_backend_opencl_buffer_type_alloc_buffer` takes `kernels_mu` for the cache check-and-init, releases it, and
-  then calls `load_cl_kernels` which takes it again - sequential, never nested;
-* `load_cl_kernels` and `load_cl_kernels_argsort` hold `kernels_mu` and call nothing that takes `dispatch_mu`,
-  `init_mu` or `kernels_mu` again (`load_cl_kernels_argsort` is not called from `load_cl_kernels`: checked in the
-  applied tree, no call site inside that function);
-* `ggml_cl_init` holds `init_mu` only, and builds no kernels (the `load_cl_kernels` call in it is commented out).
+| lock | is taken by | holds, while held |
+|---|---|---|
+| `dispatch_mu` | `ggml_backend_opencl_graph_compute` | -> `kernels_mu` (through every op path that builds on first use), -> `g_cl_downgrade_mu` (the downgrade lines), -> `g_cl_ftrace_mutex` (the launch and command hooks), -> the argmax and top_k loaders' own static mutexes, -> the null-pattern `mtx`, -> the fewq trace `mu` |
+| `kernels_mu` | `load_cl_kernels`, `load_cl_kernels_argsort`, `ggml_opencl_ensure_fa_dpas_512`, `ggml_opencl_ensure_fa_variant` | -> `g_cl_downgrade_mu`, and conditionally -> `g_cl_ftrace_mutex` (`ggml_cl_id2d_build` -> `ggml_cl_ftrace_launch`) |
+| `init_mu` | `ggml_cl_init` | -> `g_cl_ftrace_mutex` (`ggml_cl_ftrace_init` -> the probe's launch); nothing else |
+| the argmax and top_k static mutexes | those two loaders | -> `g_cl_downgrade_mu` |
+| `g_cl_downgrade_mu`, `g_cl_ftrace_mutex`, the null-pattern `mtx`, the fewq `mu`, the registry initialisation mutex | their own functions | nothing: leaves |
+
+The graph is acyclic: no path from any lock leads back to one taken above it. No non-recursive lock is taken twice
+on one thread: the buffer-allocation path takes no lock of its own (it calls `load_cl_kernels`, which takes
+`kernels_mu` once - the cache check-and-init that used to sit there is gone), and `ggml_cl_init` is not called from
+inside any guarded region of this patch.
 
 **What is not covered.** `ref_count` and teardown (`ggml_cl_free`) stay unsynchronized: a backend is freed after its
 own work has finished, and the device context outlives every backend. A host that frees a backend while another
@@ -62,6 +64,14 @@ pre-existing and are **not** made safe by this patch: it serialises the creation
 races one of them against the first creation of a context is outside the claim. They were left alone on purpose - a
 rework of every reader (or making the field atomic and re-checking each reading site's expectations) is a wider
 change than this release takes.
+
+**The flash-attention shared state.** `ggml_opencl_ensure_fa_pre_kernels` mutates the `fa.*` maps and is called
+from `ggml_cl_flash_attn` (under `dispatch_mu` only) and from `ggml_opencl_ensure_fa_variant` (under `kernels_mu`):
+two different locks, so those mutations are **not** serialized against each other. The same holds for the other
+`fa.*` mutations reachable from `ggml_opencl_supports_op`, which takes no dispatch lock. This is a deliberate
+decision, not an oversight: the variant builder's maps are guarded where it builds, and serializing every program
+builder on the shared context is a much larger change than this release carries. It is listed here so a reader does
+not read the patch as covering it.
 
 **The side-entry host APIs.** `ggml_backend_opencl_argmax_async`, the `get_tensors_async` paths, `lend_*` and
 `set_tensor_slices` do not take `dispatch_mu`. The claim of this record is therefore: **one graph / one slot at a
