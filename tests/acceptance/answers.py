@@ -8,6 +8,12 @@ code block is scored; the candidate fails only when its perfect runs are
 significantly fewer -- one-sided Fisher's exact test, p < 0.05 (2 of 10
 against 7 of 10 fails, 3 against 7 does not).
 
+**Only the default invocation is the release gate**: 10 runs an arm, the
+task's 10 cases, the bar p < 0.05. A different run count (never fewer than 10),
+case count or bar is an experiment and has to say so with --experiment; its
+verdict line then says it is not the release gate. Otherwise a caller could
+report PASS against a shape the operator never agreed to.
+
 What this script does NOT do, and why: it does not serve anything and it does
 not score an answer. Scoring means executing the answer's best code block
 against the task's cases, which is the operator's harness (the Prüfstand
@@ -15,7 +21,7 @@ wrapper, docs/design-pruefstand-cell.md) and needs the models and the card.
 This script is the decision on the runs that harness made, so the decision
 lives in the tree instead of in a job directory.
 
-    answers.py --rows <rows.tsv> [--label <served model>] [--cases 10] [--runs 10] [--bar 0.05]
+    answers.py --rows <rows.tsv> [--label <served model>]
 
 `rows.tsv` is one header line and one line per run, in the order the runs
 were made (comma- or whitespace-separated; a line without a comma is read
@@ -24,22 +30,28 @@ as whitespace-separated):
     seq   arm   run   seed   cases
 
 - `seq`   the position in the interleaved sequence, strictly increasing
-- `arm`   `old` (the last release's binary) or `new` (the candidate)
+- `arm`   `old` (the last release's binary) or `new` (the candidate); nothing
+          else -- an unknown arm is a defect of the reading, not a third arm
 - `run`   1..N within its arm
 - `seed`  the sampling seed of that run; the two arms must carry the same
-          seed for the same run number (the interleave is old/new pairs at
-          one seed, not two independent samples)
+          seed for the same run number, and the seeds must be DISTINCT across
+          run numbers (ten rows on one seed are one paired outcome counted
+          ten times, not ten runs)
 - `cases` the cases the answer's best code block got right, 0..--cases
 
 The file is checked before anything is decided: equal run counts per arm,
-identical seed sets, a strict old/new alternation, strictly increasing `seq`,
-no duplicate (arm, run). A run of the task that is missing, duplicated or
-out of the interleave makes the reading UNMEASURABLE (exit 2) -- a missing
-row is never a PASS.
+identical seed sets, distinct seeds, a strict old/new alternation, strictly
+increasing `seq`, no duplicate (arm, run), no unknown arm. A run of the task
+that is missing, duplicated or out of the interleave makes the reading
+UNMEASURABLE -- which is never a PASS.
+
+Every non-decision prints the same token a decision does, so a caller that
+reads stdout alone cannot see a crash as a pass: `ANSWERS PASS|FAIL|UNMEASURABLE`.
 
 Exit status: 0 PASS (the candidate is not significantly worse), 1 FAIL (its
-perfect runs are significantly fewer, p < --bar), 2 UNMEASURABLE (the rows
-are not the shape the gate needs: the gate did not run).
+perfect runs are significantly fewer, p below the bar), 2 UNMEASURABLE (the
+rows are not the shape the gate needs, a usage error, or an internal error:
+the gate did not run). Only a PASS or a FAIL is a decision.
 """
 import argparse
 import os
@@ -47,9 +59,11 @@ import sys
 from fractions import Fraction
 from math import comb
 
-PERFECT_BAR = 0.05      # one-sided; DESIGN.md §5, the answer-level bar
-RUNS_AN_ARM = 10        # the interleaved runs per arm
-CASES = 10              # the RFC 4180 task's cases (docs/llama-engine.md)
+# The gate as the operator fixed it (DESIGN.md §5). Only the default
+# invocation is the release gate; see --experiment.
+PERFECT_BAR = Fraction(1, 20)   # one-sided, p < 0.05
+RUNS_AN_ARM = 10                # the interleaved runs per arm
+CASES = 10                      # the RFC 4180 task's cases (docs/llama-engine.md)
 ARMS = ("old", "new")
 COLUMNS = ("seq", "arm", "run", "seed", "cases")
 
@@ -65,7 +79,10 @@ def read_rows(path):
         lines = [ln for ln in (l.strip() for l in f) if ln and not ln.startswith("#")]
     if not lines:
         return [], f"{path}: empty"
-    head = [h.lower() for h in (lines[0].split(",") if "," in lines[0] else lines[0].split())]
+    # Fields are stripped on both sides, in the header as in the data: a
+    # comma-separated header is normally written "seq, arm, run, seed, cases".
+    head = [h.strip().lower() for h in
+            (lines[0].split(",") if "," in lines[0] else lines[0].split())]
     if head != list(COLUMNS):
         return [], (f"{path}: header must be {' '.join(COLUMNS)} "
                     f"(got {' '.join(head)})")
@@ -90,6 +107,11 @@ def check_shape(rows, runs_an_arm=RUNS_AN_ARM, cases=CASES):
     reason is a defect of the reading, not of the candidate."""
     want = runs_an_arm
     errors = []
+    unknown = sorted({r["arm"] for r in rows} - set(ARMS))
+    for arm in unknown:
+        errors.append(f"arm {arm!r} is neither 'old' nor 'new': the file carries a "
+                      f"third arm, and {sum(1 for r in rows if r['arm'] == arm)} row(s) "
+                      "that no count here would see")
     for arm in ARMS:
         got = [r for r in rows if r["arm"] == arm]
         if len(got) != want:
@@ -104,6 +126,12 @@ def check_shape(rows, runs_an_arm=RUNS_AN_ARM, cases=CASES):
             seen.add(r["run"])
             if not 0 <= r["cases"] <= cases:
                 errors.append(f"{arm} run {r['run']}: cases {r['cases']} outside 0..{cases}")
+        seeds = [r["seed"] for r in got]
+        if len(set(seeds)) != len(seeds):
+            repeated = sorted({s for s in seeds if seeds.count(s) > 1})
+            errors.append(f"the {arm} arm repeats seed(s) {repeated} across run numbers: "
+                          f"{len(seeds) - len(set(seeds))} row(s) are another run's outcome "
+                          "on the same seed, not an independent run")
     seeds = {arm: {r["run"]: r["seed"] for r in rows if r["arm"] == arm} for arm in ARMS}
     for run in sorted(set(seeds["old"]) & set(seeds["new"])):
         if seeds["old"][run] != seeds["new"][run]:
@@ -136,8 +164,9 @@ def fisher_worse(perfect_new, runs_new, perfect_old, runs_old):
 
 
 def decide(rows, cases=CASES, bar=PERFECT_BAR):
-    """(verdict, lines): verdict is PASS/FAIL/UNMEASURABLE, lines the reading
-    to print. Expects rows that already passed check_shape."""
+    """(verdict, lines): verdict is PASS or FAIL, lines the reading to print.
+    Expects rows that already passed check_shape, and a bar as a Fraction:
+    the comparison against p is exact, not through a float."""
     lines = []
     perfect = {}
     means = {}
@@ -156,46 +185,115 @@ def decide(rows, cases=CASES, bar=PERFECT_BAR):
         lines.append(f"{arm:<8}{perfect[arm]:>8}{runs - perfect[arm]:>13}")
     lines.append("")
     lines.append(f"one-sided Fisher: p = {float(p):.6f} (exact {p.numerator}/{p.denominator}); "
-                 f"bar {bar}")
-    if float(p) < bar:
+                 f"bar p < {float(bar):g} (exact {bar})")
+    if p < bar:
         lines.append("the candidate's perfect runs are significantly fewer: FAIL")
         return FAIL, lines
     lines.append("not significantly worse than the last release: PASS")
     return PASS, lines
 
 
-def main(argv=None):
-    ap = argparse.ArgumentParser(description=__doc__,
-                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+def _parser():
+    """argparse, with every usage error turned into the gate's own
+    UNMEASURABLE: a caller that reads the exit status alone must not see a
+    typo as a FAIL (1) or a decision (0)."""
+    class Parser(argparse.ArgumentParser):
+        def error(self, message):
+            self.print_usage(sys.stderr)
+            print(f"{self.prog}: error: {message}", file=sys.stderr)
+            print(f"ANSWERS UNMEASURABLE: usage error: {message} (this is not a decision)")
+            raise SystemExit(UNMEASURABLE)
+
+    ap = Parser(description=__doc__,
+                formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--rows", required=True, help="the runs file (seq arm run seed cases)")
     ap.add_argument("--label", default="", help="the served model, for the log's headline")
-    ap.add_argument("--cases", type=int, default=CASES, help="the task's case count (default 10)")
-    ap.add_argument("--runs", type=int, default=RUNS_AN_ARM,
-                    help="the runs an arm the reading was made with (default 10)")
-    ap.add_argument("--bar", type=float, default=PERFECT_BAR,
-                    help="the one-sided Fisher bar (default 0.05)")
-    args = ap.parse_args(argv)
+    ap.add_argument("--experiment", action="store_true",
+                    help="deliberately depart from the gate's fixed shape (a run count above "
+                         "10, another case count or bar); the verdict then says it is not the "
+                         "release gate")
+    ap.add_argument("--cases", default=str(CASES),
+                    help=f"the task's case count (the gate's is {CASES})")
+    ap.add_argument("--runs", default=str(RUNS_AN_ARM),
+                    help=f"the runs an arm the reading was made with (the gate's is "
+                         f"{RUNS_AN_ARM}, and never fewer)")
+    ap.add_argument("--bar", default=str(float(PERFECT_BAR)),
+                    help=f"the one-sided Fisher bar (the gate's is {float(PERFECT_BAR):g})")
+    return ap
 
+
+def main(argv=None):
+    ap = _parser()
+    args = ap.parse_args(argv)
     label = f" ({args.label})" if args.label else ""
-    rows, error = read_rows(args.rows)
-    if error:
-        print(f"UNMEASURABLE answers{label}: {error}", file=sys.stderr)
+    try:
+        runs, cases, bar = _gate_shape(ap, args)
+        rows, error = read_rows(args.rows)
+        if error:
+            return unmeasurable(label, error)
+        errors = check_shape(rows, runs_an_arm=runs, cases=cases)
+        if errors:
+            for e in errors:
+                print(f"  {e}", file=sys.stderr)
+            # the reason rides the token too: a caller that reads stdout alone
+            # still learns why there is no decision
+            return unmeasurable(label, "the rows are not the gate's shape: "
+                                + "; ".join(errors))
+        print(f"answers against the last release{label}: {args.rows}")
+        verdict, lines = decide(rows, cases=cases, bar=bar)
+        for line in lines:
+            print(line)
+        word = "PASS" if verdict == PASS else "FAIL"
+        shape = "" if (runs, cases, bar) == (RUNS_AN_ARM, CASES, PERFECT_BAR) else \
+            " [EXPERIMENT: not the release gate]"
+        print(f"\nANSWERS {word}{label}: {runs} run(s) an arm, {cases} cases, "
+              f"bar p < {float(bar):g}{shape}")
+        return verdict
+    except SystemExit:
+        raise
+    except Exception as exc:   # noqa: BLE001 -- a crash is not a FAIL
+        print(f"answers.py: internal error: {exc!r}", file=sys.stderr)
+        print("ANSWERS UNMEASURABLE: internal error (see stderr); this is not a decision")
         return UNMEASURABLE
-    errors = check_shape(rows, runs_an_arm=args.runs, cases=args.cases)
-    if errors:
-        for e in errors:
-            print(f"  {e}", file=sys.stderr)
-        print(f"UNMEASURABLE answers{label}: the rows are not the gate's shape "
-              "(see above); this is not a PASS", file=sys.stderr)
-        return UNMEASURABLE
-    verdict, lines = decide(rows, cases=args.cases, bar=args.bar)
-    print(f"answers against the last release{label}: {args.rows}")
-    for line in lines:
-        print(line)
-    word = "PASS" if verdict == PASS else "FAIL"
-    print(f"\nANSWERS {word}{label}: {len(rows) // 2} run(s) an arm, "
-          f"{args.cases} cases, bar p < {args.bar}")
-    return verdict
+
+
+def unmeasurable(label, reason):
+    """The one way out when there is no decision: the detail on stderr, the
+    same `ANSWERS` token on stdout as a decision prints, exit 2."""
+    print(f"UNMEASURABLE answers{label}: {reason}", file=sys.stderr)
+    print(f"ANSWERS UNMEASURABLE{label}: {reason} (this is not a decision)")
+    return UNMEASURABLE
+
+
+def _gate_shape(ap, args):
+    """(runs, cases, bar) as the gate's numbers, or a usage error. Anything
+    away from the operator's shape needs --experiment; a run count below the
+    arm size is refused even then (fewer than 10 runs an arm is not the test
+    the decision was made on)."""
+    def number(text, name):
+        try:
+            return int(text)
+        except ValueError:
+            ap.error(f"--{name} {text!r}: not an integer")
+
+    runs = number(args.runs, "runs")
+    cases = number(args.cases, "cases")
+    try:
+        bar = Fraction(args.bar)
+    except (ValueError, ZeroDivisionError):
+        ap.error(f"--bar {args.bar!r}: not a fraction (0.05, or 1/20)")
+    if runs < RUNS_AN_ARM:
+        ap.error(f"--runs {runs}: the gate's arm size is {RUNS_AN_ARM}, and fewer runs "
+                 "is not the test the operator's bar was set on")
+    if cases < 1:
+        ap.error(f"--cases {cases}: a task has at least one case")
+    if not 0 < bar < 1:
+        ap.error(f"--bar {args.bar}: a p-value bar lies strictly between 0 and 1")
+    if not args.experiment and (runs, cases, bar) != (RUNS_AN_ARM, CASES, PERFECT_BAR):
+        ap.error(f"--runs {runs} --cases {cases} --bar {args.bar} departs from the gate's "
+                 f"shape ({RUNS_AN_ARM} runs an arm, {CASES} cases, p < "
+                 f"{float(PERFECT_BAR):g}); pass --experiment to do that deliberately")
+    return runs, cases, bar
 
 
 if __name__ == "__main__":

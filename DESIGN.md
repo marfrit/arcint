@@ -944,14 +944,18 @@ reported, not a veto.
   "three runs, all perfect" fails the last release itself seven times in
   eight. (2) is decided in the tree, not in a job directory:
   `tests/acceptance/answers.py` reads the two arms' runs, checks the reading
-  (10 an arm, one shared seed a run, interleaved) and prints the exact test
-  and `ANSWERS PASS|FAIL|UNMEASURABLE`; the release checklist carries the
+  (10 an arm, one shared seed a run, distinct seeds across runs, interleaved,
+  no third arm) and prints the exact test and
+  `ANSWERS PASS|FAIL|UNMEASURABLE`; the release checklist carries the
   command and the exit codes, and `docs/decisions/2026-12-10-answer-quality-release-gate.md`
   carries the decision, its primary-record gap (no record of that date
   exists; the rule is stated from a later paraphrase) and what FAIL means.
+  Only the default invocation is the gate (10 runs an arm, 10 cases,
+  p < 0.05); another shape needs `--experiment` and says so, and every
+  outcome that is not a decision prints `ANSWERS UNMEASURABLE` and exits 2.
   Making the runs is the operator's harness (`docs/design-pruefstand-cell.md`),
-  so the `pruefstand` cells stay reports: one greedy trajectory per arm
-  cannot carry a paired test.
+  so the `pruefstand` cells stay reports: one greedy trajectory per cell (no
+  paired second arm) cannot carry a paired test.
 - **Speed against the last release** (`decision`, operator, 2026-10-16):
   the release candidate and the last release's binary served alternately in
   one window (old/new/old/new, the units' flags); the candidate may not be

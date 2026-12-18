@@ -13,14 +13,24 @@ release takes the exact path.
 
 ## What the decision was argued on
 
-From the acceptance window of 2026-12-13/14, the arm carrying the flip against its base
-(`ACCEPTANCE-DF3.md`, `ACCEPTANCE-DEFAULTS.md` D3, the window's own rows):
+Two windows, and the record has to keep them apart. The arm that carried the flip (`ex1`: `FEWQ_EXACT=1`,
+`FLAT_MC=8`, `ROWSPLIT_MC=1`, `CONCAT_SMALL_MAX=1048576`, `GDN_RS_INTEL=1`, default sampling, one pinned binary)
+was measured in **the default-decision window of 2026-12-14**, 20 Prüfstand seeds, and that window's own rows are
+the source of the `ex1` numbers below. Its **quoted base** was not measured in that window: the same table cites
+the base arm (`mtp2`, the shipped MTP-2 shape) of the earlier **DFlash acceptance window of 2026-12-13**, quoted
+cross-window — same card class, same flags, same seeds, the same pinned binary. The base's own
+numbers (10/20, 75.90 t/s, answers 4/4) are from that earlier window; they are not a second arm measured beside
+`ex1`.
 
-| row | arm `ex1` (exact path) | quoted base | reading |
+| row | arm `ex1` (default-decision window, 2026-12-14) | quoted base (DFlash window, 2026-12-13) | reading |
 |---|---|---|---|
 | CSV task, 20 seeds, perfect runs | **15/20** | **10/20** | one-sided Fisher **p = 0.0954** (exact 19039/199578) |
 | deep-context row, 16k | 80.20 / 80.30 | 75.90 | faster |
 | answers, 4 tasks | 4/4 | 4/4 | identical |
+
+The window that produced the `ex1` figures also found and fixed two defects in its own judging (an empty answer
+file read as NOTRUN on top of nothing, and a comparison that accepted unjudged legs), so its verdict was
+re-derived after the fix before it was used; the CSV counts above are that window's post-fix rows.
 
 `tests/acceptance/answers.py` reads the same two counts. In the gate's own direction — "is the candidate
 worse?" — it reports **p = 0.976** for this table and passes, which is the whole point: 15 perfect runs against 10
@@ -39,10 +49,12 @@ change — "the new default is better than the base" — the table gives **p = 0
   the base on this task at this sample size. Fifteen of twenty against ten of twenty is a difference the sample
   cannot separate; at 20 runs an arm it would need 16 against 10 to clear the bar (p = 0.0479) — 15 against 10,
   the row the decision had, is p = 0.0954.
-- **The base is admissible by exactly zero margin.** `ACCEPTANCE-DEFAULTS.md` D3 admits a base at "CSV pass count
-  ≥ 10/20", and the quoted base measures exactly 10/20. An arm can therefore not be "admissible" and "separable
-  from this base" on the same axis: the reference sits on the floor of the admissibility rule, so the comparison
-  starts from the weakest admissible reference the rule allows.
+- **The admissibility rule bounds the measured arm, not the base.** The defaults contract's D3 admits the `ex1`
+  arm when its own CSV pass count is at least 10 of 20 **and** its Wilson interval overlaps the quoted base's; the
+  base is a fixed reference and carries no threshold of its own. `ex1` at 15/20 against the base's 10/20 satisfies
+  the count (15 ≥ 10) and overlaps it (15/20 is [0.531, 0.888], the base's [0.299, 0.701]), so the arm is
+  admissible — but admissibility is not separation: the reference happens to measure 10/20, the weakest number
+  the count rule would accept, so a comparison against it cannot demonstrate much at this sample size.
 - **What carries the decision is the other rows**: 4/4 identical answers, the deep-context speed row, and the
   mechanism's own argument (the int8 product is the lossy one; the exact path is not). Those are the basis; the
   CSV row is not, and nothing here says the default is wrong — the direction of the evidence (exact is not worse
@@ -52,6 +64,9 @@ change — "the new default is better than the base" — the table gives **p = 0
 
 - Do not cite "15/20 against 10/20" as a measured quality gain. It is a non-significant difference at the gate's
   own bar.
-- Do not treat the 10/20 base as a strong reference. It is the weakest base D3 admits.
+- Do not treat the 10/20 base as a strong reference. It is the weakest number the admissibility count would accept,
+  and it was measured in a different window than the arm it is compared with (quoted, not paired).
+- Do not read the `ex1` and base columns as one paired run of the same window: they are two windows, and only the
+  CSV counts are compared across them.
 - If the default is ever re-argued, the argument to make is the one above (mechanism plus the significant rows),
   and the way to settle the CSV half is a larger sample, not a re-reading of this one.
