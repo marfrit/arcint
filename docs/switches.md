@@ -26,36 +26,37 @@ indices and macros a patch names (`GGML_FA_SRC_RING_V`, `LLAMA_API`,
 ## The twelve levers under audit ship off unless a proof is on record
 
 These twelve levers (thirteen switches: the F32MM tile is two) are the set the default-order
-covers. Each ships **off**. It may ship **on** only with a proof in its own row of this registry,
-and the row must carry the marker `proof:` plus all four of:
+covers. Each ships **off**. It may ship **on** only with a recorded proof, and the record is
+`docs/decisions/2026-12-18-audited-levers-off-unless-proven.md`: a section there headed by the
+switch name, stating **token parity** on the served prompts and **mean KL no more than 0.03 nats**
+worse than the baseline arm on the decode path, and naming a record in this repository that holds
+the rows. Nothing in a row of this table can turn a lever on: the evidence cell says what was
+measured, the decision record says whether that is enough.
 
-- the switch name (its own row, in the table below);
-- **token parity** on the served prompts;
-- **mean KL** no more than **0.03 nats** worse than the baseline arm on the decode path;
-- a **record that exists in this tree** naming the measurement (a path under `docs/`, the
-  `CHANGELOG.md`, a campaign document - anything the repository ships).
+The device-free cell `tests/python/test_lever_defaults.py` reads the rule: it holds every lever to
+its shipped default, resolves a pin that ships one on against that record, and fails when the
+record, the section or the record it names is missing.
 
-A row without the marker states no proof and keeps the switch off, however long its evidence cell
-is. The device-free cell `tests/python/test_lever_defaults.py` reads exactly this rule: a pin turned
-on without a resolving row fails the build, and so does a row whose record is missing.
-
-The thirteen switch names and their sites:
+The thirteen switch names and where they are read:
 
 | switch | where it is read | why it is off today |
 |---|---|---|
-| `GGML_OPENCL_TOPK_NIB` | `ggml-opencl.cpp`, the `ggml_cl_lever_default` table | no launch in the trace; no per-lever gain measured |
-| `GGML_OPENCL_PICK_WIDE` | same table | no launch in the trace |
-| `GGML_OPENCL_IDX_PAD_SG` | same table | no launch in the trace |
-| `GGML_OPENCL_KQ_GU_SPLIT` | same table | no launch in the trace |
-| `GGML_OPENCL_KQ_RED_SPLIT` | same table | no launch in the trace |
-| `GGML_OPENCL_KQ_RED_TAIL1` | same table | no launch in the trace |
-| `GGML_OPENCL_ROUTER_RED1` | same table | no per-lever proof: the fused-router check is not this bit |
-| `GGML_OPENCL_ROUTER_TAIL1` | same table | no per-lever proof, as above |
-| `GGML_OPENCL_SHEXP_GATE_RED1` | same table | its check mode was cut from the window's row set |
-| `GGML_OPENCL_CVT_FUSE` | `ggml-opencl.cpp`, the lazy mask read (`g_cvtf_mask`) | not measured on a card with its check mode |
+| `GGML_OPENCL_TOPK_NIB` | `ggml-opencl.cpp`, the `ggml_cl_lever_default` table | never launched in the traces read |
+| `GGML_OPENCL_PICK_WIDE` | same table | never launched in the traces read |
+| `GGML_OPENCL_IDX_PAD_SG` | same table | never launched in the traces read |
+| `GGML_OPENCL_KQ_GU_SPLIT` | same table | never launched in the traces read |
+| `GGML_OPENCL_KQ_RED_SPLIT` | same table | never launched in the traces read |
+| `GGML_OPENCL_KQ_RED_TAIL1` | same table | never launched in the traces read |
+| `GGML_OPENCL_ROUTER_RED1` | same table | launched, no per-lever proof (the fused-router check is not the bit) |
+| `GGML_OPENCL_ROUTER_TAIL1` | same table | launched, no per-lever proof (as above) |
+| `GGML_OPENCL_SHEXP_GATE_RED1` | same table | launched, its check mode was cut from the row set read |
+| `GGML_OPENCL_CVT_FUSE` | `ggml-opencl.cpp`, the lazy mask read | not measured on a card with its check mode |
 | `GGML_OPENCL_F32MM_BM` | `ggml-opencl.cpp`, the load-time build and the dispatch | not measured against the base tile |
 | `GGML_OPENCL_F32MM_GATE1` | `ggml-opencl.cpp`, the load-time build and the dispatch | not measured against the base tile |
 | `GGML_OPENCL_HC_NORM_ROW` | `ggml-opencl.cpp`, the row launch | never built or measured on a card |
+
+A further four names are under decision by a separate order and join this list and the decision
+record when it lands.
 
 Each switch is in exactly one class:
 

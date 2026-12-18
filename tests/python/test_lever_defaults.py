@@ -41,14 +41,16 @@ from pathlib import Path
 
 OPENCL = Path("ggml/src/ggml-opencl/ggml-opencl.cpp")
 REGISTRY = Path("docs/switches.md")
+# the record a proof goes into: one section a switch, with the measurement and a record path
+PROOF_RECORD = Path("docs/decisions/2026-12-18-audited-levers-off-unless-proven.md")
 
 PROOF_MARKER = "proof:"
 PROOF_WORDS = ("parity", "kl")
 PROOF_KL_LIMIT = 0.03
 PROOF_RULE = (
-    "a proof is a row in docs/switches.md that names the switch, carries the marker 'proof:', states "
-    "parity and mean KL no more than 0.03 nats worse than the baseline arm on the decode path, and "
-    "names a record of that measurement which exists in this tree")
+    "a proof is a section of docs/decisions/2026-12-18-audited-levers-off-unless-proven.md headed by "
+    "the switch name, stating token parity and a mean KL no more than 0.03 nats worse than the "
+    "baseline arm on the decode path, and naming a record of that measurement that exists in this tree")
 
 TABLE_RE = re.compile(r"static int ggml_cl_lever_default\(const char \* name\) \{(.*?)\n\}", re.S)
 ENTRY_RE = re.compile(r'\{\s*"([A-Z0-9_]+)"\s*,\s*(-?\d+)\s*\}')
@@ -318,60 +320,75 @@ def registry_rows(text):
     return rows
 
 
-def proven_switches(registry_text=None, root=None):
-    """the switches whose registry row states a proof that resolves to a record in this tree."""
+def proof_sections(text):
+    """switch -> the body of the record's section for it (a '### ' heading naming the switch)."""
+    sections, current, body = {}, None, []
+    for line in text.split("\n"):
+        if line.startswith("### "):
+            if current is not None:
+                sections[current] = "\n".join(body)
+            current, body = None, []
+            for name in re.findall(r"`(GGML_OPENCL_[A-Z0-9_]+)`", line):
+                current = name
+            continue
+        if current is not None:
+            body.append(line)
+    if current is not None:
+        sections[current] = "\n".join(body)
+    return sections
+
+
+def proven_switches(record_text=None, root=None):
+    """the switches whose section states a proof that resolves to a record in this tree."""
     root = repo_root() if root is None else Path(root)
-    if registry_text is None:
-        registry_text = (root / REGISTRY).read_text()
-    rows = registry_rows(registry_text)
+    if record_text is None:
+        record_text = (root / PROOF_RECORD).read_text()
     out = set()
-    for name, evidence in rows.items():
-        for cell in evidence:
-            if PROOF_MARKER not in cell:
-                continue
-            low = cell.lower()
-            m = re.search(r"(\d+\.\d+)\s*nats", low)
-            if any(w not in low for w in PROOF_WORDS) or m is None or float(m.group(1)) > PROOF_KL_LIMIT:
-                continue
-            if [p for p in re.findall(r"[A-Za-z0-9_./+-]+\.(?:md|tsv|txt|json)", cell)
-                if (root / p).is_file()]:
-                out.add(name)
+    for name, body in proof_sections(record_text).items():
+        low = body.lower()
+        if any(w not in low for w in PROOF_WORDS):
+            continue
+        m = re.search(r"(\d+\.\d+)\s*nats", low)
+        if m is None or float(m.group(1)) > PROOF_KL_LIMIT:
+            continue
+        if [p for p in re.findall(r"[A-Za-z0-9_./+-]+\.(?:md|tsv|txt|json)", body)
+            if (root / p).is_file() and p != str(PROOF_RECORD)]:
+            out.add(name)
     return out
 
 
-def proof_findings(pins=None, registry_text=None, root=None):
-    """an audited pin that ships on must resolve to a proof the registry records."""
+def proof_findings(pins=None, record_text=None, root=None):
+    """an audited pin that ships on must resolve to a proof in the decision record."""
     pins = PINS if pins is None else pins
     root = repo_root() if root is None else Path(root)
-    if registry_text is None:
-        registry_text = (root / REGISTRY).read_text()
-    rows = registry_rows(registry_text)
+    if record_text is None:
+        record_path = root / PROOF_RECORD
+        if not record_path.is_file():
+            return ["the proof record %s is missing: no lever can be pinned on" % PROOF_RECORD]
+        record_text = record_path.read_text()
+    sections = proof_sections(record_text)
+    proven = proven_switches(record_text, root)
     out = []
     for name, pin in sorted(pins.items()):
-        if pin.value == 0:
+        if pin.value == 0 or name not in AUDITED:
             continue
-        if name not in AUDITED:
-            continue   # frozen shipped values carry no proof obligation
-        if name not in rows:
-            out.append("%s: pinned on (%d) and the switch registry has no row for it" % (name, pin.value))
+        if name not in sections:
+            out.append("%s: pinned on (%d) and the record has no section for it - %s"
+                       % (name, pin.value, PROOF_RULE))
             continue
-        proofs = [r for r in rows[name] if PROOF_MARKER in r]
-        if not proofs:
-            out.append("%s: pinned on (%d) and no row states a proof - %s" % (name, pin.value, PROOF_RULE))
-            continue
-        proof = proofs[-1].lower()
+        body = sections[name].lower()
         for word in PROOF_WORDS:
-            if word not in proof:
-                out.append("%s: the proof row does not state %s" % (name, word))
-        m = re.search(r"(\d+\.\d+)\s*nats", proof)
+            if word not in body:
+                out.append("%s: the record's section does not state %s" % (name, word))
+        m = re.search(r"(\d+\.\d+)\s*nats", body)
         if m is None:
-            out.append("%s: the proof row states no KL figure" % name)
+            out.append("%s: the record's section states no KL figure" % name)
         elif float(m.group(1)) > PROOF_KL_LIMIT:
-            out.append("%s: the proof row's KL %s is worse than %s nats" % (name, m.group(1), PROOF_KL_LIMIT))
-        records = [p for p in re.findall(r"[A-Za-z0-9_./+-]+\.(?:md|tsv|txt|json)", proofs[-1])
-                   if (root / p).is_file()]
-        if not records:
-            out.append("%s: the proof row names no record that exists in this tree" % name)
+            out.append("%s: the record's KL %s is worse than %s nats" % (name, m.group(1), PROOF_KL_LIMIT))
+        records = [p for p in re.findall(r"[A-Za-z0-9_./+-]+\.(?:md|tsv|txt|json)", sections[name])
+                   if (root / p).is_file() and p != str(PROOF_RECORD)]
+        if name not in proven or not records:
+            out.append("%s: the record's section names no record that exists in this tree" % name)
     return out
 
 
@@ -437,6 +454,16 @@ class ShippedDefaults(unittest.TestCase):
         self.assertEqual(len(AUDITED), 13, "thirteen switch names for twelve levers")
         self.assertEqual(AUDITED_TO_ADD, (), "the four names another order delivers go here")
 
+    def test_the_record_names_the_rule_and_the_scope(self):
+        text = (repo_root() / PROOF_RECORD).read_text()
+        self.assertIn("0.03 nats", text, "the record does not state the KL bar")
+        self.assertIn("parity", text.lower(), "the record does not state token parity")
+        for name in sorted(AUDITED):
+            self.assertIn(name, text, "the record does not name %s, so no proof for it could live there"
+                          % name)
+        self.assertIn("Proofs on record so far: none", text,
+                      "the record's proof count changed: a proof section belongs there with its record")
+
     def test_the_registry_names_every_audited_switch(self):
         rows = registry_rows((repo_root() / REGISTRY).read_text())
         for name in sorted(AUDITED):
@@ -454,37 +481,35 @@ class TheRule(unittest.TestCase):
         self.assertEqual(len(found), 1)
         self.assertIn("ships 1, pinned 0", found[0])
 
-    def test_a_pinned_on_value_without_a_proof_row_is_a_finding(self):
+    def test_a_pinned_on_value_without_a_record_section_is_a_finding(self):
         pins = dict(PINS)
         pins["GGML_OPENCL_F32MM_BM"] = PINS["GGML_OPENCL_F32MM_BM"].repin(1)
-        # its row exists but states no proof
-        registry = "| `GGML_OPENCL_F32MM_BM` | 1 | x | 0570 | code: 0570. |\n"
-        found = proof_findings(pins=pins, registry_text=registry)
+        found = proof_findings(pins=pins, record_text="# record\n\nno sections at all\n")
         self.assertEqual(len(found), 1)
-        self.assertIn("no row states a proof", found[0])
+        self.assertIn("no section for it", found[0])
 
-    def test_a_pinned_on_value_without_a_row_at_all_is_a_finding(self):
+    def test_the_record_missing_altogether_is_a_finding(self):
         pins = dict(PINS)
         pins["GGML_OPENCL_F32MM_BM"] = PINS["GGML_OPENCL_F32MM_BM"].repin(1)
-        found = proof_findings(pins=pins, registry_text="| switch | default | x | y | z |\n")
-        self.assertEqual(len(found), 1)
-        self.assertIn("no row for it", found[0])
+        out = proof_findings(pins=pins, record_text=None, root=Path("/nonexistent-tree"))
+        self.assertEqual(len(out), 1)
+        self.assertIn("is missing", out[0])
 
     def test_a_proof_row_that_does_not_resolve_is_a_finding(self):
         pins = dict(PINS)
         pins["GGML_OPENCL_F32MM_BM"] = PINS["GGML_OPENCL_F32MM_BM"].repin(1)
-        registry = ("| `GGML_OPENCL_F32MM_BM` | 1 | x | 0570 | proof: parity ok, kl 0.01 nats, "
-                    "docs/no-such-record.md |\n")
-        found = proof_findings(pins=pins, registry_text=registry)
+        record = ("### `GGML_OPENCL_F32MM_BM` - proven 2026-12-18\n\ntoken parity: equal\n"
+                  "mean KL: 0.01 nats\nrecord: docs/no-such-record.md\n")
+        found = proof_findings(pins=pins, record_text=record)
         self.assertEqual(len(found), 1)
         self.assertIn("no record that exists", found[0])
 
     def test_a_proof_backed_pin_is_allowed(self):
         pins = dict(PINS)
         pins["GGML_OPENCL_F32MM_BM"] = PINS["GGML_OPENCL_F32MM_BM"].repin(1)
-        registry = ("| `GGML_OPENCL_F32MM_BM` | 1 | x | 0570 | proof: token parity equal, mean KL "
-                    "0.01 nats, CHANGELOG.md |\n")
-        self.assertEqual(proof_findings(pins=pins, registry_text=registry), [])
+        record = ("### `GGML_OPENCL_F32MM_BM` - proven 2026-12-18\n\ntoken parity: equal\n"
+                  "mean KL: 0.01 nats\nrecord: CHANGELOG.md\n")
+        self.assertEqual(proof_findings(pins=pins, record_text=record), [])
 
     def test_a_proven_flip_is_not_held_to_the_off_parse(self):
         # "off until proven": a pin at 1 with a resolving record is not judged by the off form
