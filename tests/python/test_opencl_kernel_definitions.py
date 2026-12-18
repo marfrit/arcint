@@ -213,14 +213,18 @@ def conflicts(path):
 
 
 def _llama_root():
+    """the tree whose kernels are checked; not being able to read it is a failure, not a skip:
+    a check that cannot see the sources it checks would pass for the wrong reason."""
     raw = os.environ.get("LLAMA_SRC")
     if not raw:
-        raise unittest.SkipTest("LLAMA_SRC is unset: the patched llama tree is not available")
+        raise AssertionError("LLAMA_SRC is unset: this cell checks the applied tree's kernels and "
+                             "cannot see it, so it fails rather than passing with nothing read")
     root = Path(raw)
     for cand in (root, root.parent):
         if (cand / "ggml" / "src" / "ggml-opencl" / "kernels").is_dir():
             return cand
-    raise unittest.SkipTest("LLAMA_SRC has no ggml-opencl/kernels: the tree lacks the series")
+    raise AssertionError("LLAMA_SRC names no tree holding ggml-opencl/kernels: the cell that checks "
+                         "the kernels cannot read them")
 
 
 def kernels_dir():
