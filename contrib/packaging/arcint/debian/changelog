@@ -12,6 +12,30 @@ arcint (1.9.6-1) trixie; urgency=medium
     and the patch records cover the shipped series (0518-0582).
   * FIX (docs): the 1.9.5 section exists at the tag and the q8_mc line says the
     switch's arm is the slower one.
+  * DEFAULT (OpenCL): the levers under audit ship off unless a proof is on
+    record — the nine decode levers the intake-laminar gate kept opt-in and
+    the prefill levers (conversion fusion, the F32 tile lever's two switches,
+    hc row block) — per docs/decisions/2026-12-18-audited-levers-off-unless-
+    proven.md. A unit that wants a fused path sets its switch; with the
+    shipped values at 0 an unset switch is off.
+  * DEFAULT (OpenCL): GGML_OPENCL_FUSE_QK_NORM_ROPE is 0 again. A served A/B
+    measured the off arm 1.5-3 % slower, inside that window's own production
+    spread of 2.56 % (coder) and 2.78 % (agent): no gain is established.
+  * DEFAULT (OpenCL): GGML_OPENCL_CONCAT_SMALL_MAX is 16384 elements again.
+    The 64-fold raise had no measurement; on decode 16384 was the fastest of
+    the three values measured (+3.9 % coder, +2.5 % agent against the raised
+    limit; 65536 -1.0 % and -2.7 %).
+  * DEFAULT (OpenCL): GGML_OPENCL_GDN_RS_INTEL is off — its kernel's sums are
+    the generation kernel's, and no exactness row on the served path exists.
+  * DEFAULT (OpenCL): GGML_OPENCL_MV_Q8_ROWSPLIT_MC is 0 — its identity is
+    recorded at the kernel only, nothing on the served path.
+  * FIX (OpenCL): mul_mv_q8_0_f32_flat.cl defined kernel_mul_mv_q8_0_f32_flat_mc
+    twice, so every FLAT_MC_NC build failed with conflicting types and the host
+    fell back with built=0; the NC form is kernel_mul_mv_q8_0_f32_flat_mc_nc.
+  * NEW (tests, tools): the attribution lint's trailer grammar and pinned
+    frozen record, the lever-default pin (a proof is a section of the decision
+    record that resolves in the tree) and the kernel-definition cell (two
+    definitions of one name under guards that can hold together fail it).
 
  -- Markus Fritsche <mfritsche@reauktion.de>  Fri, 18 Dec 2026 09:20:00 +0100
 

@@ -20,6 +20,29 @@ point into `DESIGN.md` at the tag `openvino-history` (`docs/history.md`).
 
 ## Unreleased
 
+DEFAULT (OpenCL): the levers under audit ship off unless a proof is on record — the nine decode levers the
+intake-laminar gate kept opt-in and the prefill levers (the conversion fusion, the F32 tile lever — two switches — and
+the hc row block), per `docs/decisions/2026-12-18-audited-levers-off-unless-proven.md`. A unit that wants a fused path
+sets its switch; with the shipped values at 0 an unset switch is off, and a unit that relied on one being on has to set
+it now.
+DEFAULT (OpenCL): `GGML_OPENCL_FUSE_QK_NORM_ROPE` is 0 again, the value the card window that priced it recorded. A
+served A/B measured the off arm 1.5-3 % slower, inside that window's own production spread of 2.56 % (coder) and
+2.78 % (agent) — no gain is established either way, and a fusion with no proven gain does not ship on.
+DEFAULT (OpenCL): `GGML_OPENCL_CONCAT_SMALL_MAX` is 16384 elements again, the value with a measured basis. The
+64-fold raise had no measurement of the prefill path the knob exists for; on decode, 16384 was the fastest of the
+three values a served window measured (16384 +3.9 % coder and +2.5 % agent in decode tokens a second against the
+raised limit, 65536 -1.0 % and -2.7 %). A start that wants the wide limit sets the switch.
+DEFAULT (OpenCL): `GGML_OPENCL_GDN_RS_INTEL` is off. It serves a verify round's gated delta net on a kernel whose sums
+are the generation kernel's, not the reference kernel's, and no exactness row on the served path exists for it.
+DEFAULT (OpenCL): `GGML_OPENCL_MV_Q8_ROWSPLIT_MC` is 0. Its identity is recorded at the kernel (the rowsplit kernel a
+column as the reference); a served-path parity, KL or speed row does not exist.
+FIX (OpenCL): `mul_mv_q8_0_f32_flat.cl` defined `kernel_mul_mv_q8_0_f32_flat_mc` twice — the verify-batch form with
+a bias and the FLAT_MC_NC block form sit under guards that both hold in an NC build, so that build was one program with
+two definitions of one name: a compile error, a null program and the host's fallback with `built=0`, which is why the
+few-column verify kernel never ran in the configuration it was written for. The NC form is
+`kernel_mul_mv_q8_0_f32_flat_mc_nc` now and the `clCreateKernel` that builds it asks for that name; neither kernel's
+arithmetic changed.
+
 FIX: the H-A diagnostic no longer reports a check it did not run — `check1` was a literal "PASS" beside one real
 comparison; the line now carries only the checks that compared rows and says `no-rows-compared` when none did, and the
 CPU repro bypass no longer swallows the `--llama-mtp` guard (it covers the dflash terms only, as its message says).
@@ -33,6 +56,12 @@ count per name instead of "at least one", the two bit-exact fusion cells are hel
 NEW: every default-on path that flips a switch reports the value it resolved (`TAKEN … path=fewq-exact`,
 `flat-mc`, `rs-intel`, the compact-head logits row), and the switch registry and the patch records cover the shipped
 series (0518-0582), with the build-time options named beside them.
+NEW (tests, tools): the attribution lint defines its trailer grammar and holds its frozen record against a pinned
+identity, so silencing it by appending a key fails instead of passing, and a recorded contradiction is reported rather
+than corrected; the lever-default pin holds every lever's shipped default against the decision record and reads a proof
+only where a section names a record that exists in the tree; the kernel-definition cell parses the `#if` structure of
+every `kernels/*.cl` of the applied tree and fails when two definitions of one name are satisfiable together — it is
+the cell that would have caught the duplicate above.
 FIX (docs): the 1.9.5 section of this file exists at the tag instead of "Unreleased", and the q8_mc line says the
 switch's arm is the slower one.
 
