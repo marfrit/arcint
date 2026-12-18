@@ -30,11 +30,12 @@ the Q8_0 section and left the predicate as it was: on when
 
 What the text has: the patch range, the switch, the number, the default. What
 it does not have: the word *slower*, or the recommendation that no unit may set
-the switch — and no reader of a `CHANGELOG` entry that numbers a change with a
-`+N %` assumes the number is a regression, because every other `+N %` there is
-a gain. `docs/switches.md` had no row for the switch at all, so the release text
-was the only operator-facing statement about it (`code`: the file and the row
-set).
+the switch. A reader of that file takes a `+N %` for a gain; where an entry
+prices something instead, it says so in words — the paged-KV entry's "the format
+cost +55 %", the 0.3.0 entry's "`+7%` / `+25%` / `+72%` of prefill time". This
+entry carries no such word. `docs/switches.md` had no row for the switch at all,
+so the release text was the only operator-facing statement about it (`code`: the
+file and the row set).
 
 Recorded defect: direction. The number is honestly sourced (slice 2), the text
 does not say which way it points.
@@ -52,16 +53,23 @@ medians with min-max:
 with `check_bad=0` on 13 of 13 multi-column cases (the mc kernel byte-identical
 to the flat reference), greedy parity 7/7, and the plain decode arm (MTP=0)
 unchanged (8.76/8.88 against 8.77/8.86: the lever does not fire without
-speculation). Verdict in the same file: ship default-off, do not enable `MC=1`
-in the serving units.
+speculation). Verdict in the same file:
+
+> The mc kernel is 56% slower than the flat kernel at MTP=2 decode (13.4 vs 8.6
+> ms/tok).
+
+and, one paragraph below it, the instruction that no serving unit may set
+`MC=1`.
 
 The arithmetic, checkable from the table: 13.39 / 8.87 = **+51 %** at 4k,
-13.55 / 8.61 = **+57 %** at 16k, and the sentence's 13.4 / 8.6 pair = **+56 %**.
-So the release text's single number is a blend of two per-context regressions of
-different size (`measured-here`: arithmetic on the file's own rows).
+13.55 / 8.61 = **+57 %** at 16k, and the verdict's own rounded pair, 13.4
+against 8.6, = **+56 %**. So the release text's single number is a blend of two
+per-context regressions of different size (`measured-here`: arithmetic on the
+file's own rows).
 
 The mechanism is the one the lane predicted and then lost: the weights are read
-once instead of once a column (a predicted 2-4 ms a verify at three columns),
+once instead of once a column (the file predicts 2 ms a verify at three columns;
+its 2-4 ms range belongs to the column-specialised variant below),
 and the twelve-column accumulator arrays (`float4 sf[12]`, `float4 tot[12]`)
 overflow the B70's 128-GRF budget, so the register spill eats the saving — the
 result file says so itself and marks the spill `inferred` (no IGC dump was
@@ -85,16 +93,30 @@ own text):
 2. The flat-mc dispatch sits in the Q8_0 branch of `ggml_cl_mul_mat_inner`, on
    shape alone (2..16 f32 columns, Intel — it does not test which kernel the
    Q8_0 choice made), and it ends the function with `return;` on success. The
-   `q8_mc` gate is entered 190 lines later in the same function and only once a
-   kernel of the flat family has been chosen (`kernel ==
-   kernel_mul_mv_q8_0_f32_flat || ..._flat_br`).
+   `q8_mc` selection block starts 186 lines later in the same function (its gate
+   condition 204), and it is entered only once a kernel of the flat family has
+   been chosen (`kernel == kernel_mul_mv_q8_0_f32_flat || ..._flat_br`).
 
 So with the shipped default environment a 2..16-column Q8_0 product on Intel is
 handled by flat-mc and `ggml_cl_mul_mat_inner` returns; `GGML_OPENCL_MV_Q8_MC=1`
 alone never reaches the kernel it names. It needs
-`GGML_OPENCL_MV_Q8_FLAT_MC=0` as well, and no document said so. On a device the
-flat-mc block does not serve (it is Intel-only) the lever does keep its own
-switch, with the same predicate.
+`GGML_OPENCL_MV_Q8_FLAT_MC=0` as well, and no document said so.
+
+It has no second door either: the kernel itself is Intel-only. `0574` wraps
+`kernel_mul_mv_q8_0_f32_flat_mc` in `#ifdef INTEL_GPU`, a macro the flat
+kernel's source defines only under `cl_intel_required_subgroup_size`; the load
+names the absent kernel, gets an error and stores a null handle, and the gate
+requires a non-null handle. On any other device `MV_Q8_MC` therefore cannot fire
+in any configuration, and the switch has exactly one live combination left:
+Intel, `MV_Q8_MC` set, `MV_Q8_FLAT_MC=0` (`code`: the patch's kernel guard and
+its load site, the gate in the applied tree).
+
+One more choice sits before the flat-mc block: the int8 few-column product
+(`ggml_cl_mul_mm_fewq`) is offered earlier in the same path, and with
+`GGML_OPENCL_FEWQ_EXACT=0` it serves Q8_0 at 2..16 columns, so the product never
+arrives here. Under the shipped `EXACT=1` default (`0582` declines Q8_0 at 2..16
+columns) it does (`code`: the call site above the block, the decline in
+`0582`).
 
 ## What the three records do and do not disagree about
 
@@ -108,10 +130,10 @@ missing statements:
 | shipped tree | "unreachable under the default" | right, `code` | any document that says so |
 
 The reconciliation is one sentence, and it is the one this file exists for: the
-lever is off, would be a 1.5x regression if it fired, and cannot fire at all
-while `MV_Q8_FLAT_MC` has its default — so the release note quotes a
-non-configuration, and the switch as documented describes a path no default
-start takes.
+lever is off, would be a 1.51x (4k) to 1.57x (16k) regression if it fired, and
+cannot fire at all while `MV_Q8_FLAT_MC` has its default — so the release note
+quotes a non-configuration, and the switch as documented describes a path no
+default start takes.
 
 ## Decision: document the state, do not make the switch reachable
 
@@ -126,7 +148,7 @@ the multiply path plus a card row to prove that the change leaves the default
 configuration's numerics and wall where they are. This record changes
 documentation only, and the reasons are not only procedural:
 
-1. The lever's own verdict is *do not enable*. Making a measured 1.5x
+1. The lever's own verdict is *do not enable*. Making a measured 1.51x/1.57x
    regression selectable spends a hot-path change and a card window on a
    configuration that must not be served.
 2. The shape that would justify the work is a different kernel: the result file
@@ -141,7 +163,8 @@ documentation only, and the reasons are not only procedural:
 What would reopen it, stated so the decision is not taken as permanent: a
 column-specialised kernel measured faster than the flat kernel; or the flat-mc
 default set to `0` (then the lever is reachable again — the row in
-`switches.md` says so, so the change cannot happen unnoticed); or a served
+`switches.md` names that dependency, so the row has to change with the default;
+nothing automated ties the two, no test reads it); or a served
 configuration that wants the lever on. Each of those is its own measurement
 first.
 
