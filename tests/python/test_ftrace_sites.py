@@ -369,18 +369,6 @@ class Sites(unittest.TestCase):
 
     # ---------------------------------------------------------- 4
 
-    # Functions added or changed by the laminar patches (0518-0571) whose enqueue calls do not
-    # carry ftrace attribution yet; the header rows are owed.
-    LAUNCH_ATTR_SKIP_FN = frozenset({
-        "ggml_cl_ftrace_probe",
-        "ggml_cl_mul_mat_f32_skinny",
-        "ggml_cl_mul_mat_id_kq",
-        "ggml_cl_kq_rl_perm",
-        "ggml_cl_kq_rl_apply",
-        "ggml_cl_kq_rl_check",
-        "ggml_cl_mul_mat_id_float",
-    })
-
     def test_every_direct_launch_attributed(self):
         # One hook per enqueue site, matched by position: a site is covered only by a hook that sits
         # after it and before the NEXT site of the same function, so a single hook can never stand for
@@ -404,8 +392,6 @@ class Sites(unittest.TestCase):
         problems = []
         for n, (i, kind, cmd) in enumerate(sites):
             fn = self._fn(i)
-            if fn in self.LAUNCH_ATTR_SKIP_FN:
-                continue
             stop = len(self.lines)
             for j in range(n + 1, len(sites)):
                 if self._fn(sites[j][0]) == fn:

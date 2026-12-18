@@ -838,7 +838,7 @@ diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
 index d7b4588..c5e1033 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -17010,6 +17010,173 @@ static const ggml_type other_types[] = {
+@@ -17010,6 +17010,177 @@ static const ggml_type other_types[] = {
  #endif
  
  // Test cases for evaluation: should try to cover edge cases while using small input sizes to keep the runtime low
@@ -877,8 +877,12 @@ index d7b4588..c5e1033 100644
 +
 +    bool run_whole_graph() override { return true; }
 +
-+    // the GEMM is Q8_0 (the conversion this fusion elides); the elementwise producer is exact
-+    double max_nmse_err() override { return 5e-4; }
++    // The GEMM is Q8_0 (the conversion this fusion elides) and the producer writes the halves the base
++    // conversion would write, which the byte gate compares; so the product reads the same activation
++    // with the fusion on and off, and the case is held to the bound the chain runs at with the fusion
++    // off (the default 1e-7), not to a fusion-tolerant one. The exactness claim itself is the gate's:
++    // one differing byte fails the case in check_after_eval.
++    double max_nmse_err() override { return 1e-7; }
 +
 +    test_cvtf_site(kind k, int64_t n_embd, int64_t n_tok, int64_t n_used = 2, int64_t n_expert = 32, int64_t n_ff = 512, double thr = -1.0)
 +        : k(k), n_embd(n_embd), n_tok(n_tok), n_used(n_used), n_expert(n_expert), n_ff(n_ff), thr(thr) {}

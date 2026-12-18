@@ -101,7 +101,7 @@ index 97fd15e..0d20cf1 100644
          ggml_cl_ftrace_launch(this, kernel, ev_out != nullptr ? *ev_out : nullptr);
  #endif
      }
-@@ -14450,6 +14482,183 @@ static void ggml_cl_ftrace_probe(ggml_backend_opencl_context * backend_ctx, stru
+@@ -14450,6 +14482,184 @@ static void ggml_cl_ftrace_probe(ggml_backend_opencl_context * backend_ctx, stru
              }
          }
      }
@@ -176,6 +176,7 @@ index 97fd15e..0d20cf1 100644
 +                for (int run = 0; run < 6; run++) {
 +                    cl_event ev = nullptr;
 +                    if (clEnqueueNDRangeKernel(queue, sk, 1, nullptr, &v.g, &v.l, 0, nullptr, &ev) != CL_SUCCESS) { okx = false; break; }
++                    ggml_cl_ftrace_launch(backend_ctx, sk, ev);
 +                    clWaitForEvents(1, &ev);
 +                    cl_ulong a = 0, b = 0;
 +                    clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_START, sizeof(a), &a, nullptr);

@@ -1,3 +1,30 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Thu, 17 Dec 2026 21:47:22 +0100
+Subject: [PATCH 60] dflash2: the compact head takes its top-k on the draft vocabulary
+
+A DFlash2 head that carries the draft vocabulary's mapping table (d2t_f32, the draft ids as f32) takes its
+top-k on the draft vocabulary: the selector's candidates are rows of the head, their token ids come from the
+table, so the logits stay draft-sized - no scatter to the target vocabulary and no top-k over it. The graph's
+only result is then the selector lattice, and no logits row is read back to the host a round.
+
+LLAMA_DFLASH_COMPACT_TOPK=0 keeps the scatter, LLAMA_DFLASH2_LOGITS_OUT=1 keeps the host read-back. The table
+is a tensor that is not required: a drafter without it keeps the scatter path.
+
+tools/dflash2-mkhead.py writes the table a converted DFlash2 head carries.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>
+
+---
+ src/llama-arch.cpp      |    2 +
+ src/llama-arch.h        |    1 +
+ src/llama-model.h       |    1 +
+ src/models/dflash.cpp   |   15 ++++++++
+ src/models/dflash2.cpp  |   16 +++++++++
+ src/models/models.h     |    3 ++
+ tools/dflash2-mkhead.py |   84 +++++++++++++++++++++++++++++++++++++++++++++++
+ 7 files changed, 122 insertions(+)
+
 diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
 index 5376220..1909b20 100644
 --- a/src/llama-arch.cpp

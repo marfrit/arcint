@@ -18,7 +18,7 @@ diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-op
 index aca9f85..8f94d91 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -14765,6 +14765,73 @@ static void ggml_cl_ftrace_probe(ggml_backend_opencl_context * backend_ctx, stru
+@@ -14765,6 +14765,74 @@ static void ggml_cl_ftrace_probe(ggml_backend_opencl_context * backend_ctx, stru
                  }
              }
          }
@@ -61,6 +61,7 @@ index aca9f85..8f94d91 100644
 +                                    for (int j = 0; j < i; j++) { clReleaseEvent(tev[(size_t) j]); }
 +                                    aok = false; break;
 +                                }
++                                ggml_cl_ftrace_launch(backend_ctx, ak, tev[(size_t) i]);
 +                            }
 +                            if (!aok) { break; }
 +                            clFinish(queue);

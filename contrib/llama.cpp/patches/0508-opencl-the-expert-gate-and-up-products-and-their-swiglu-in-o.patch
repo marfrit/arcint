@@ -359,7 +359,7 @@ diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
 index 4e545b2..afe1494 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -9389,6 +9389,32 @@ struct test_mul_mat_id_id2d : public test_mul_mat_id {
+@@ -9389,6 +9389,37 @@ struct test_mul_mat_id_id2d : public test_mul_mat_id {
      void reinit_perf_iter(ggml_context * ctx) override { GGML_UNUSED(ctx); }
  };
  
@@ -371,7 +371,12 @@ index 4e545b2..afe1494 100644
 +    const int64_t m, k;
 +    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "MOE_GU"; }
 +    std::string vars() override { return VARS_TO_STR5(type_a, n_mats, n_used, m, k); }
-+    double max_nmse_err() override { return 5e-4; }
++    // The fused launch runs mv_q45_K's per-row arithmetic statement for statement and kernel_swiglu's
++    // epilogue, so the case is held to the bound its unfused twin is held to at the same weights, rows
++    // and k (test_mul_mat_id, the default 1e-7): a fusion that regrouped or reordered the sums shows up
++    // here, and not in a bound chosen for it. The reference is the CPU product, so this cell measures
++    // closeness to the CPU; the two device paths' byte equality is the check modes' question.
++    double max_nmse_err() override { return 1e-7; }
 +    bool run_whole_graph() override { return true; } // the three nodes in one graph, or the fused launch is never taken
 +    test_moe_gate_up_swiglu(ggml_type type_a, int n_mats, int n_used, int64_t m, int64_t k)
 +        : type_a(type_a), n_mats(n_mats), n_used(n_used), m(m), k(k) {}
