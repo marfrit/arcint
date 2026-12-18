@@ -1,11 +1,14 @@
-# Record: the twelve levers under audit ship off, and a proof is what turns one on
+# Record: the levers under audit ship off, a measured threshold stays frozen, and a proof is what turns one on
 
 **Decision.** On 2026-12-18 the operator fixed the rule for the levers the current release looks at:
 **off by default, on only if proven** - a lever may ship default-on only when it is measured to be
 faster with its correctness intact, meaning **token parity** on the served prompts and **mean KL no
-more than 0.03 nats worse** than the baseline arm on the decode path. The rule applies to the twelve
-levers (thirteen switches: the F32MM tile lever is two switches) named below. Every other
-default-on switch of the series is outside this decision and keeps the value it ships.
+more than 0.03 nats worse** than the baseline arm on the decode path. The rule applies to the fifteen
+levers (sixteen switches: the F32MM tile lever is two switches) named below, whose decision is
+"off, and turning one on needs a recorded proof". One further switch of the audited set is not an
+on/off at all: `GGML_OPENCL_CONCAT_SMALL_MAX` is the measured threshold **16384 elements**, and its
+decision is that number, with any change needing a decision of its own. Every other default-on
+switch of the series is outside this decision and keeps the value it ships.
 
 **Why a record.** The build's device-free cell (`tests/python/test_lever_defaults.py`) holds the
 shipped default of every lever against the rule, and reads **this file** to decide whether a lever's
@@ -13,7 +16,7 @@ proof exists. A pin that ships a lever on without a section here that states the
 finding, as is a section whose record does not exist in the tree. So this file is not commentary: it
 is the place a proof goes, and the build fails when a lever is turned on without one.
 
-## The scope: twelve levers, thirteen switches
+## The scope: fifteen levers, sixteen off-switches and one threshold
 
 | lever | switches | reads |
 |---|---|---|
@@ -29,11 +32,18 @@ is the place a proof goes, and the build fails when a lever is turned on without
 | the conversion fusion | `GGML_OPENCL_CVT_FUSE` | its own lazy read |
 | the F32 tile for the router pair | `GGML_OPENCL_F32MM_BM`, `GGML_OPENCL_F32MM_GATE1` | a load-time build and the dispatch |
 | the row block of the hc combine | `GGML_OPENCL_HC_NORM_ROW` | the row launch |
+| the q/k norm + IMRoPE fusion | `GGML_OPENCL_FUSE_QK_NORM_ROPE` | the shared lever table |
+| the rs_replay form of the GDN | `GGML_OPENCL_GDN_RS_INTEL` | its own build's guard |
+| the rowsplit few-column product | `GGML_OPENCL_MV_Q8_ROWSPLIT_MC` | a context default with an override |
 
-A further four lever names are under decision by a separate order; their values and their parse
-sites join this record and the pin when that decision lands:
-`GGML_OPENCL_FUSE_QK_NORM_ROPE`, `GGML_OPENCL_CONCAT_SMALL_MAX`, `GGML_OPENCL_GDN_RS_INTEL`,
-`GGML_OPENCL_MV_Q8_ROWSPLIT_MC`.
+The seventeenth switch of the audited set is a number, not a switch:
+
+| switch | what the decision is | reads |
+|---|---|---|
+| `GGML_OPENCL_CONCAT_SMALL_MAX` | **16384 elements**, the measured threshold of the small-copy CONCAT; a change needs a recorded decision | its own lazy read at the copy site |
+
+The measurements and the reasoning for those four are in `docs/audit-b2-b3-decisions.md`; this
+record names them so the pin can resolve a proof for them like for the others.
 
 ## What the evidence shows
 
@@ -67,6 +77,10 @@ three prerequisites enabled together and compared it with a base build, on four 
 - **Nothing about the three prefill levers' speed.** They were written and priced as code; the card
   rows against their base tile were never run.
 - **Nothing about the ON side of anything that only launched on the other side of a threshold.**
+- **Nothing for the three levers the later decision covered** (the q/k norm + IMRoPE fusion, the
+  rs_replay form, the rowsplit few-column product): their own builds are unmeasured, and the card
+  A/B of the fusion recorded no gain - which is why they are off here, and why the threshold
+  switch beside them is a measured number rather than an on/off.
 
 ## How a proof is recorded here
 

@@ -78,16 +78,34 @@ class Pin:
 class PrefillPin(Pin):
     """one prefill switch: pinned by the text of every parse it has, not by a table row."""
 
-    __slots__ = ("sites", "vars")
+    __slots__ = ("sites", "vars", "reads")
 
-    def __init__(self, value, source, sites, vars=(), proof=None):
+    def __init__(self, value, source, sites, vars=(), reads=1, proof=None):
         Pin.__init__(self, value, source, proof)
         self.sites = sites      # statements that must each occur exactly once (normalized)
         self.vars = vars        # (variable, every statement allowed to assign it), normalized
+        self.reads = reads      # getenv calls the parse makes (a doubled read is still one door)
 
     def repin(self, value):
         other = Pin.repin(self, value)
-        for slot in ("sites", "vars"):
+        for slot in ("sites", "vars", "reads"):
+            setattr(other, slot, getattr(self, slot))
+        return other
+
+
+class ValuePin(Pin):
+    """a switch that is not off/on but a measured number: the pin is the number."""
+
+    __slots__ = ("sites", "value_re")
+
+    def __init__(self, value, source, sites, value_re, proof=None):
+        Pin.__init__(self, value, source, proof)
+        self.sites = sites        # statements that must each occur exactly once (normalized)
+        self.value_re = value_re  # the group(1) of this regex over the site is the default
+
+    def repin(self, value):
+        other = Pin.repin(self, value)
+        for slot in ("sites", "value_re"):
             setattr(other, slot, getattr(self, slot))
         return other
 
@@ -107,6 +125,19 @@ AUDITED = {
     "GGML_OPENCL_ROUTER_RED1":     Pin(0, GATE + " (no per-lever proof)"),
     "GGML_OPENCL_ROUTER_TAIL1":    Pin(0, GATE + " (no per-lever proof)"),
     "GGML_OPENCL_SHEXP_GATE_RED1": Pin(0, GATE + " (CHECK cut)"),
+    "GGML_OPENCL_FUSE_QK_NORM_ROPE": Pin(0, "B2/B3: the card A/B recorded no gain, so off"),
+    "GGML_OPENCL_GDN_RS_INTEL":    PrefillPin(
+        0, "B2/B3: off, its own build is not measured",
+        sites=("if (getenv(\"GGML_OPENCL_GDN_RS_INTEL\") != nullptr && "
+               "atoi(getenv(\"GGML_OPENCL_GDN_RS_INTEL\")) != 0) {",),
+        reads=2),
+    "GGML_OPENCL_MV_Q8_ROWSPLIT_MC": PrefillPin(
+        0, "B2/B3: off, the rowsplit few-column form is not measured on its own",
+        sites=("int mv_q8_rowsplit_mc = 0;",
+               "if (const char * e = getenv(\"GGML_OPENCL_MV_Q8_ROWSPLIT_MC\")) {",
+               "backend_ctx->mv_q8_rowsplit_mc = atoi(e);"),
+        vars=(("mv_q8_rowsplit_mc", ("mv_q8_rowsplit_mc = 0;",
+                                     "mv_q8_rowsplit_mc = atoi(e);")),)),
     # prefill half: a plain parse at the site; the statements below are that parse
     "GGML_OPENCL_CVT_FUSE":        PrefillPin(
         0, KEEP,
@@ -144,7 +175,13 @@ AUDITED = {
 AUDITED_TO_ADD = ()
 
 # --- every other switch of the table: the shipped value is frozen, the rule does not read it ---
+CONCAT_SMALL_MAX_PIN = ValuePin(
+    16384, "B2/B3: the measured threshold; a change needs a recorded decision",
+    sites=("const size_t v = e != nullptr ? (size_t) atoll(e) : (size_t) 16384;",),
+    value_re=r"e != nullptr \? \(size_t\) atoll\(e\) : \(size_t\) (\d+)")
+
 FROZEN_SHIPPED = {
+    "GGML_OPENCL_CONCAT_SMALL_MAX": CONCAT_SMALL_MAX_PIN,
     "GGML_OPENCL_FUSE_SHEXP2":      Pin(2, "frozen: the value the series ships"),
     "GGML_OPENCL_MV_Q8_R5G":        Pin(11, "frozen: the value the series ships"),
     "GGML_OPENCL_MV_Q8_R5G_NR":     Pin(2, "frozen: the value the series ships"),
@@ -160,7 +197,6 @@ FROZEN_SHIPPED = {
     "GGML_OPENCL_FUSE_IDX_NORM_ROPE": Pin(1, "frozen: the value the series ships"),
     "GGML_OPENCL_FUSE_FWHT_GATE":   Pin(1, "frozen: the value the series ships"),
     "GGML_OPENCL_FWHT_SG":          Pin(1, "frozen: the value the series ships"),
-    "GGML_OPENCL_FUSE_QK_NORM_ROPE": Pin(1, "frozen: the value the series ships"),
     "GGML_OPENCL_FUSE_MOE_DOWN_RED": Pin(1, "frozen: the value the series ships"),
     "GGML_OPENCL_FUSE_TOPK_QUANT":  Pin(1, "frozen: the value the series ships"),
     "GGML_OPENCL_FUSE_ROUTER_TOPK": Pin(1, "frozen: the value the series ships"),
@@ -268,7 +304,8 @@ def prefill_findings(text, pins=None, proven=()):
     condition is not the recorded one - and the variables the parse lands in are written nowhere
     but where it is recorded, so a later statement cannot replace the environment's answer.
     """
-    pins = {n: p for n, p in (PINS if pins is None else pins).items() if isinstance(p, PrefillPin)}
+    pins = {n: p for n, p in (PINS if pins is None else pins).items()
+            if isinstance(p, PrefillPin) and not isinstance(p, ValuePin)}
     flat = norm(text)
     out = []
     for name, pin in sorted(pins.items()):
@@ -392,13 +429,36 @@ def proof_findings(pins=None, record_text=None, root=None):
     return out
 
 
+def value_findings(text, pins=None):
+    """a value pin's number: the site must be there once, and the number it yields is the pin's."""
+    pins = {n: p for n, p in (PINS if pins is None else pins).items() if isinstance(p, ValuePin)}
+    flat = norm(text)
+    out = []
+    for name, pin in sorted(pins.items()):
+        for site in pin.sites:
+            n = flat.count(norm(site))
+            if n != 1:
+                out.append("%s: the recorded site %r occurs %d times" % (name, norm(site)[:70], n))
+        m = re.search(norm(pin.value_re), flat)
+        if m is None:
+            out.append("%s: the site yields no default number any more (%s)" % (name, pin.value_re))
+            continue
+        if int(m.group(1)) != pin.value:
+            out.append("%s: the tree ships %s, pinned %d (%s)" % (name, m.group(1), pin.value, pin.source))
+    return out
+
+
 def shipped_values(text):
-    """switch -> the value the tree ships: a table row, or 0 while the prefill parse holds its pin."""
+    """switch -> the value the tree ships: a table row, a value site, or 0 while a parse holds."""
     table = lever_table(text)
     proven = proven_switches()
     values = {}
     for name, pin in PINS.items():
-        if isinstance(pin, PrefillPin):
+        if isinstance(pin, ValuePin):
+            flat = norm(text)
+            m = re.search(norm(pin.value_re), flat)
+            values[name] = int(m.group(1)) if m else None
+        elif isinstance(pin, PrefillPin):
             if pin.value != 0 and name in proven:
                 values[name] = pin.value
             else:
@@ -435,6 +495,9 @@ class ShippedDefaults(unittest.TestCase):
     def test_frozen_switch_ships_its_frozen_value(self):
         self.assertEqual(drift_findings(shipped_values(self.text), FROZEN_SHIPPED), [])
 
+    def test_value_sites_yield_the_pinned_number(self):
+        self.assertEqual(value_findings(self.text), [])
+
     def test_prefill_parses_are_exactly_the_pinned_off_forms(self):
         self.assertEqual(prefill_findings(self.text), [])
 
@@ -443,16 +506,19 @@ class ShippedDefaults(unittest.TestCase):
             self.assertIn(name, PINS, "%s has a shipped default and no pin: add it to AUDITED with its "
                                       "source, or to FROZEN_SHIPPED" % name)
 
-    def test_the_audited_set_is_the_thirteen_switch_names(self):
+    def test_the_audited_set_is_the_sixteen_switch_names(self):
         self.assertEqual(set(AUDITED), {
             "GGML_OPENCL_TOPK_NIB", "GGML_OPENCL_PICK_WIDE", "GGML_OPENCL_IDX_PAD_SG",
             "GGML_OPENCL_KQ_GU_SPLIT", "GGML_OPENCL_KQ_RED_SPLIT", "GGML_OPENCL_KQ_RED_TAIL1",
             "GGML_OPENCL_ROUTER_RED1", "GGML_OPENCL_ROUTER_TAIL1", "GGML_OPENCL_SHEXP_GATE_RED1",
             "GGML_OPENCL_CVT_FUSE", "GGML_OPENCL_F32MM_BM", "GGML_OPENCL_F32MM_GATE1",
             "GGML_OPENCL_HC_NORM_ROW",
+            # the four the B2/B3 order decided: three off-unless-proven
+            "GGML_OPENCL_FUSE_QK_NORM_ROPE", "GGML_OPENCL_GDN_RS_INTEL",
+            "GGML_OPENCL_MV_Q8_ROWSPLIT_MC",
         })
-        self.assertEqual(len(AUDITED), 13, "thirteen switch names for twelve levers")
-        self.assertEqual(AUDITED_TO_ADD, (), "the four names another order delivers go here")
+        self.assertEqual(len(AUDITED), 16, "sixteen switch names for fifteen levers")
+        self.assertEqual(AUDITED_TO_ADD, (), "the place for the next names a decision delivers")
 
     def test_the_record_names_the_rule_and_the_scope(self):
         text = (repo_root() / PROOF_RECORD).read_text()
@@ -461,6 +527,9 @@ class ShippedDefaults(unittest.TestCase):
         for name in sorted(AUDITED):
             self.assertIn(name, text, "the record does not name %s, so no proof for it could live there"
                           % name)
+        # the threshold switch is not an on/off and lives in its own table of the record
+        self.assertIn("GGML_OPENCL_CONCAT_SMALL_MAX", text)
+        self.assertIn("16384", text)
         self.assertIn("Proofs on record so far: none", text,
                       "the record's proof count changed: a proof section belongs there with its record")
 
@@ -525,7 +594,8 @@ class TheRule(unittest.TestCase):
 
     def test_a_frozen_switch_is_not_held_to_the_rule(self):
         # the off-unless-proven rule reads AUDITED only: a frozen shipped row keeps its value
-        self.assertNotIn("GGML_OPENCL_FUSE_QK_NORM_ROPE", AUDITED)
+        self.assertNotIn("GGML_OPENCL_CONCAT_SMALL_MAX", AUDITED)
+        self.assertTrue(isinstance(FROZEN_SHIPPED["GGML_OPENCL_CONCAT_SMALL_MAX"], ValuePin))
         self.assertEqual(proof_findings(), [])
 
 

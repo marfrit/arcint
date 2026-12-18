@@ -23,10 +23,11 @@ environment switches and are not listed either; neither are the source
 indices and macros a patch names (`GGML_FA_SRC_RING_V`, `LLAMA_API`,
 `LLAMA_LOAD_LOCALS`, `LLAMA_LOG_INFO`, `LLAMA_LOG_WARN`).
 
-## The twelve levers under audit ship off unless a proof is on record
+## The levers under audit ship off unless a proof is on record
 
-These twelve levers (thirteen switches: the F32MM tile is two) are the set the default-order
-covers. Each ships **off**. It may ship **on** only with a recorded proof, and the record is
+These fifteen levers are the set the default-order covers: seventeen switches, because the
+F32MM tile lever is two switches and one of the seventeen is a measured threshold rather than an
+on/off (see below). Each ships **off**. It may ship **on** only with a recorded proof, and the record is
 `docs/decisions/2026-12-18-audited-levers-off-unless-proven.md`: a section there headed by the
 switch name, stating **token parity** on the served prompts and **mean KL no more than 0.03 nats**
 worse than the baseline arm on the decode path, and naming a record in this repository that holds
@@ -37,7 +38,7 @@ The device-free cell `tests/python/test_lever_defaults.py` reads the rule: it ho
 its shipped default, resolves a pin that ships one on against that record, and fails when the
 record, the section or the record it names is missing.
 
-The thirteen switch names and where they are read:
+The switches that ship off, and where they are read:
 
 | switch | where it is read | why it is off today |
 |---|---|---|
@@ -54,9 +55,14 @@ The thirteen switch names and where they are read:
 | `GGML_OPENCL_F32MM_BM` | `ggml-opencl.cpp`, the load-time build and the dispatch | not measured against the base tile |
 | `GGML_OPENCL_F32MM_GATE1` | `ggml-opencl.cpp`, the load-time build and the dispatch | not measured against the base tile |
 | `GGML_OPENCL_HC_NORM_ROW` | `ggml-opencl.cpp`, the row launch | never built or measured on a card |
+| `GGML_OPENCL_FUSE_QK_NORM_ROPE` | the shared lever table | the card A/B recorded no gain |
+| `GGML_OPENCL_GDN_RS_INTEL` | `ggml-opencl.cpp`, the rs build's guard | its own build is not measured |
+| `GGML_OPENCL_MV_Q8_ROWSPLIT_MC` | the context's default and its override | the rowsplit few-column form is not measured on its own |
 
-A further four names are under decision by a separate order and join this list and the decision
-record when it lands.
+`GGML_OPENCL_CONCAT_SMALL_MAX` is the seventeenth switch and not an on/off: the decision is the
+measured threshold 16384 elements, recorded in `docs/audit-b2-b3-decisions.md`, and any change to
+it needs a recorded decision of its own. Its value is frozen in the pin cell, not held to the
+off-unless-proven rule.
 
 Each switch is in exactly one class:
 
@@ -226,10 +232,10 @@ These names are not in a table:
 | `GGML_OPENCL_TOPK_NTH` | 0 (the call's own) | Caps the top-k select's work-group: 16 or more halves it until it fits. A measurement knob; it changes which of equal scores win. | 0516 | `code`: 0516:52; 256 items were no faster than 512 at 4,160 scores (`measured-here`). |
 | `GGML_OPENCL_MOE_GU_OPTS` | none | Extra build options of the `moe_gu` program; the expert matvec's knobs apply. | 0508 | `code`: 0508:70. |
 | `GGML_OPENCL_MV_Q8_FLAT_MC` | 8 (`0` disables) | 2..16 activation columns of a q8_0 product on the flat arm run one launch of `kernel_mul_mv_q8_0_f32_flat_mc`, that many columns a launch, so the weight blocks are read once a launch instead of once a column; per output element the same operations in the same order as the flat kernel. `GGML_OPENCL_MV_Q8_FLAT_MC_GRF` (1): `0` no register flag, `1` the 256-GRF build, `2` auto large GRF. Intel only. | 0580 | `code`: 0580 (the struct and its comment; the site in the flat arm). |
-| `GGML_OPENCL_MV_Q8_ROWSPLIT_MC` | 1 | With `GGML_OPENCL_MV_Q8_FLAT_MC`: a product whose one-column form sums K in slices (two or more) runs `kernel_mul_mv_q8_0_f32_rowsplit_mc` at that slice count, so a column's sums are the one-column rowsplit kernel's, not the per-column flat kernel's. `0` leaves the flat kernel's sums. Under `GGML_OPENCL_MV_Q8_FLAT_MC_CHECK` the reference of the compare is the rowsplit kernel a column. Intel only. | 0581 | `code`: 0581 (the struct, the build, the site). |
+| `GGML_OPENCL_MV_Q8_ROWSPLIT_MC` | off (under the audit rule; `1` turns it on) | With `GGML_OPENCL_MV_Q8_FLAT_MC`: a product whose one-column form sums K in slices (two or more) runs `kernel_mul_mv_q8_0_f32_rowsplit_mc` at that slice count, so a column's sums are the one-column rowsplit kernel's, not the per-column flat kernel's. `0` leaves the flat kernel's sums. Under `GGML_OPENCL_MV_Q8_FLAT_MC_CHECK` the reference of the compare is the rowsplit kernel a column. Intel only. | 0581 | `code`: 0581 (the struct, the build, the site). |
 | `GGML_OPENCL_FEWQ_EXACT` | 1 (`0` off) | A Q8_0 weight times 2..16 f32 columns does not take the int8 few-column product (which quantizes the activation): it takes the f32-activation matvec, whose per-column sums are the one-column kernel's. `1`: with `_FLAT_MC`, up to 8 columns a launch, the weights read once a launch (and it sets `mv_q8_flat_mc` to 8 unless `GGML_OPENCL_MV_Q8_FLAT_MC` is given). `2`: the flat kernel as `GGML_OPENCL_FEWQ=0` runs it, a weight pass a column. The other three types keep the int8 product. Intel only; unset reads 1, so a default start diverts that product. | 0582 | `code`: 0582 (the struct and its comment, the parse, the decline in `ggml_cl_mul_mm_fewq`). The exactness arm behind the default is the FEWQ record the patch cites; no number in this file. |
 | `GGML_OPENCL_FEWQ_SCOPE` | off (the text `verify`) | `verify`: the int8 few-column product is declined for every type in a graph the producer states as a prompt's (the prefill phase, short tail chunks included); every other graph, a verify's included, keeps it. Any other text keeps off. | 0582 | `code`: 0582 (the parse, `ggml_ftrace_get_phase` at the product). |
-| `GGML_OPENCL_CONCAT_SMALL_MAX` | 1048576 (elements) | The element count at or below which a 4-byte CONCAT takes the one-work-item-an-element copy instead of the generic kernel, which walks ne0 in a strided loop per work item. | 0580 | `code`: 0580 (the static in the concat dispatch). |
+| `GGML_OPENCL_CONCAT_SMALL_MAX` | 16384 (elements; the measured threshold) | The element count at or below which a 4-byte CONCAT takes the one-work-item-an-element copy instead of the generic kernel, which walks ne0 in a strided loop per work item. | 0580 | `code`: 0580 (the static in the concat dispatch). |
 | `GGML_OPENCL_MV_Q8_MC` | off | The verify form of the flat q8_0 product: one work-group takes its 4 output rows once and loops the 2..12 columns (hc streams x tokens), so the weight blocks are read once; it gathers its activation, so a column's sums are the flat kernel's. `GGML_OPENCL_MV_Q8_MC_CHECK` (off) runs the flat kernel behind it and compares the bytes. | 0574-0577 | `code`: 0574 (the kernel and the site), 0575 (the activation load), 0576 (the site moved into the q8 section), 0577 (the reference's arguments). |
 | `GGML_OPENCL_MV_Q8_R5G` | 11 (bits; `0` off) | The sites that take the `mul_mv_q8_0_r5g.cl` kernels (block reads everywhere, loads ahead, more rows a thread): 1 the flat product, 2 the two-product launch, 4 the hc up launch, 8 the rowsplit product, 16 the shared expert's pair with its SwiGLU. 11 is the flat, the two-product and the rowsplit sites. `GGML_OPENCL_MV_Q8_R5G_NR` (2) sets the rows a thread (1, 2, 4, 8 or 16; the source's row loop is written a row), `GGML_OPENCL_MV_Q8_R5G_RA` (0) the steps a load runs ahead (0..2), `GGML_OPENCL_MV_Q8_R5G_DS` (off) a row's step scales by one load instead of a gather. Intel only. | 0529, 0547 | `code`: 0529 (the kernels, the switch), 0547 (the one- and two-row lists), 0568 (the default 11 and 2). |
 | `GGML_OPENCL_ROUTER_TAIL1` | off (`0`; `1` picks and weights in registers, `2` and the logits by block reads) | The top-k tail of the fused router launch runs in one thread behind the products: `1` (and `2`): a taken value is set below every candidate and lane j keeps pick j and its weight (k at most 16), so the ids and the normalised weights leave in one store each. `2`: and the tail reads the logits table by block reads instead of a 64-byte load a row of 16. | 0549, 0558 | `code`: 0549 (the registers), 0558 (the block reads), 0568 (the default). |
@@ -285,7 +291,7 @@ These names are not in a table:
 | `GGML_OPENCL_FUSE_0049` | 7 | Mask: 1 rms_norm + scale, 2 ssm_conv + silu, 4 sigmoid + mul; 0 off. | 0049 | Flash-Next verify graph 12,346-12,407 -> 11,666-11,678 us; decode 32.0 -> 32.2 t/s (`measured-here`). |
 | `GGML_OPENCL_FUSE_0050` | 3 | Mask: bit 1 GDN snapshots written into the cache, bit 2 the gating fold (0051). `0` keeps the copy. | 0050 | Decode +5.1-5.3 % dense agent, +1.8-2.0 % coder, +1.2-1.9 % Flash-Next (`measured-here`). |
 | `GGML_OPENCL_FUSE_CPY_RUN` | on | `0`: runs of narrow strided f32 copies that share their layouts (the recurrent-state rollback snapshots) are not executed as one launch. | 0065 | `code`: 0065:39-41. |
-| `GGML_OPENCL_FUSE_QK_NORM_ROPE` | on (`0` off; the shared lever table's 1 since 0568) | `1`: the q/k rms_norm + 1-D weight and its interleaved M-RoPE in one kernel (3 nodes, 2 launches fewer a side). | 0074, 0568 | **Card window (`measured-here`): fused-on 45 of 227 fail on the A770, the B60 faults, served −5 % coder / −7 % agent. A card window: the positions' offset was stepped in elements, not bytes — fixed (`code`); the fused-on suite and the A/B are owed, keep off until then.** A card window (`measured-here`): after the positions-offset fix, fused-on 227/227 on both cards; served no decode gain (coder about -1.7 %, agent equal), so it stayed off. The switch is default-on with the other levers of the shared table (0568); the card rows above are what measured it while it was off by default. `GGML_OPENCL_FUSE_QK_NORM_ROPE_CHECK` (off) runs the fused launch first, reads its bytes back, restores the place and lets the two launches follow, one `r5a_check` line a site. |
+| `GGML_OPENCL_FUSE_QK_NORM_ROPE` | off (under the audit rule; `1` turns it on) | `1`: the q/k rms_norm + 1-D weight and its interleaved M-RoPE in one kernel (3 nodes, 2 launches fewer a side). | 0074, 0568 | **Card window (`measured-here`): fused-on 45 of 227 fail on the A770, the B60 faults, served −5 % coder / −7 % agent. A card window: the positions' offset was stepped in elements, not bytes — fixed (`code`); the fused-on suite and the A/B are owed, keep off until then.** A card window (`measured-here`): after the positions-offset fix, fused-on 227/227 on both cards; served no decode gain (coder about -1.7 %, agent equal), so it stayed off. The switch is default-on with the other levers of the shared table (0568); the card rows above are what measured it while it was off by default. `GGML_OPENCL_FUSE_QK_NORM_ROPE_CHECK` (off) runs the fused launch first, reads its bytes back, restores the place and lets the two launches follow, one `r5a_check` line a site. |
 | `GGML_OPENCL_FUSE_SCALE_ACT` | on | `0`: SCALE + SILU / SIGMOID not fused. | 0022 | Fewer launches, text identical, no decode change above the spread (`measured-here`). |
 | `GGML_OPENCL_FUSE_TOPK_MOE` | on | `0`: the MoE routing chain not fused into one kernel. | 0022 | TOPK_MOE 416/416 in test-backend-ops (`measured-here`). |
 | `GGML_OPENCL_FUSE_QKV_MUL` | on (Intel) | `0`: a decode step computes a layer's q, k and v in three launches instead of one (Q5_0 weights, one token a graph). | 0466-0480 | GPT-OSS 20B Q5_0, Arc Pro B70 (`measured-here`, `llama-bench`): decode 119.0-119.3 t/s against 113.3-113.5 without. |
@@ -379,7 +385,7 @@ These names are not in a table:
 | `GGML_OPENCL_FUSE_GDN_CPY1` | on (`0` off) | `kernel_gated_delta_net_tg` is built with `-DGDN_K1_SNAP`: the K = 1 state is written through the snapshot pointer, the cache row the copy behind the op would write. Off, the kernel source is unchanged. | 0528 | `code`: 0528, 0568. |
 | `GGML_OPENCL_FUSE_GDN_OUT` | on (`0` off) | RMS_NORM, MUL, SIGMOID and MUL behind the GDN op in one launch of `kernel_rms_norm_mul_sigmul_r5g` (`kernel_rms_norm_mul`'s sums and work-group, the sigmoid kernel's product in the store). | 0528 | `code`: 0528, 0568. |
 | `GGML_OPENCL_GDN_GRF128` | on (`0` off) | `kernel_gated_delta_net_tg` without `-cl-intel-256-GRF-per-thread`: it compiles without spill at 128 registers, where it was the only 256-GRF kernel of a decode step (about 60 register mode changes a step). The sums are the same kernel's. | 0530 | `code`: 0530, 0568. |
-| `GGML_OPENCL_GDN_RS_INTEL` | on (`0` off) | The rs_replay form of GATED_DELTA_NET — a speculative verify's pending tokens — on the Intel generation kernel with the replay prologue, instead of `kernel_gated_delta_net`: taken at K = 1, one to eight tokens, gathered mode, a shared q/k layout, no gate fold and no snapshot. Its sums are the generation kernel's, the plain decode step's, not `kernel_gated_delta_net`'s: a numerics change on every verify round of the models that take it. | 0580 | `code`: 0580 (the struct, the build, the shape rule at the site). |
+| `GGML_OPENCL_GDN_RS_INTEL` | off (under the audit rule; `1` turns it on) | The rs_replay form of GATED_DELTA_NET — a speculative verify's pending tokens — on the Intel generation kernel with the replay prologue, instead of `kernel_gated_delta_net`: taken at K = 1, one to eight tokens, gathered mode, a shared q/k layout, no gate fold and no snapshot. Its sums are the generation kernel's, the plain decode step's, not `kernel_gated_delta_net`'s: a numerics change on every verify round of the models that take it. | 0580 | `code`: 0580 (the struct, the build, the shape rule at the site). |
 | `LLAMA_DFLASH_COMPACT_TOPK` | on, where the file has the tensors (`0` off) | A DFlash2 compact head takes its selector's top-k on the draft vocabulary and maps the ids through `d2t_f32`, so the logits stay draft-sized: no scatter to the target vocabulary and no top-k over it. `0` keeps the scatter. | 0579 | `code`: 0579 (the tensor, the rule, the graph). |
 
 ### Red case

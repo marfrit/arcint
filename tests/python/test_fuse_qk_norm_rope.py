@@ -18,8 +18,8 @@ patch README section):
       weight-at-rotation cell fails;
   (c) the norm weighted before rounding (`as_float(as_uint(src[0] * scale) ^ opaque) * w[`
       -> `src[0] * scale * w[`): the rounding-order cell fails;
-  (d) the switch's shipped default flipped (the lever table's
-      GGML_OPENCL_FUSE_QK_NORM_ROPE 1 -> 0): the default cell fails. The member's
+  (d) the switch's shipped default changed (the lever table's
+      GGML_OPENCL_FUSE_QK_NORM_ROPE 0 -> 1): the default cell fails. The member's
       initializer is not where the default lives - the backend init assigns it from
       the table on every init - so flipping the initializer moves no cell;
   (e) the fused dispatch moved below the 2-node norm+mul check: the
@@ -126,7 +126,7 @@ class FuseQkNormRopeGate(unittest.TestCase):
         # the shipped default; it does not decide it.
         entry = re.search(r'\{\s*"GGML_OPENCL_FUSE_QK_NORM_ROPE"\s*,\s*(-?\d+)\s*\}', self.cpp)
         self.assertIsNotNone(entry, "the switch is not in ggml_cl_lever_default's table")
-        self.assertEqual(int(entry.group(1)), 1,
+        self.assertEqual(int(entry.group(1)), 0,
                          "the shipped default, with nothing set in the environment")
         self.assertIn(
             'backend_ctx->fuse_qk_norm_rope = ggml_cl_lever_default("GGML_OPENCL_FUSE_QK_NORM_ROPE") != 0;',
