@@ -766,6 +766,15 @@ if(ARCINT_TESTS)
                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_patch_series_order.py")
   set_tests_properties(patch-series-order PROPERTIES LABELS unit)
 
+  # tools/patch_attribution_lint.py: every patch that is not in the frozen baseline carries a
+  # Co-Authored-By trailer, and a trailer's address never names a vendor its model does not. The
+  # baseline (contrib/llama.cpp/patch-attribution-baseline.txt) records the patches whose writer was
+  # never recorded; it is frozen, so the rule is forward-looking and no trailer is ever guessed.
+  add_test(NAME patch-attribution
+           COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_patch_attribution_lint.py")
+  set_tests_properties(patch-attribution PROPERTIES LABELS unit)
+
   # tools/dspark_probe_read.py: the DSpark shortlist's probe log (patch 0243) read against a hand-counted fixture,
   # device-free; DSPARK_PROBE_READ_RED=1 / 2 / 3 / 4 are its reds (the kept count one too many, the inside divergences
   # folded into the prediction, the membership tripwire not counted, the validity limits not applied)
@@ -829,6 +838,23 @@ if(ARCINT_TESTS)
                      "${Python3_EXECUTABLE}"
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_fuse_qk_norm_rope.py")
     set_tests_properties(fuse-qk-norm-rope PROPERTIES LABELS unit)
+    # the decode levers' shipped defaults against the gate that approved them: an explicit table of
+    # (switch, approved value, gate row), read against the applied tree's ggml_cl_lever_default. The
+    # catalogue cells follow whatever default the code has, so they cannot catch a flip; this one fails
+    # on a flip (or a new lever) until the table here names where it was approved. Device-free.
+    add_test(NAME lever-defaults
+             COMMAND "${CMAKE_COMMAND}" -E env "LLAMA_SRC=${ARCINT_LLAMA_DIR}" "PYTHONDONTWRITEBYTECODE=1"
+                     "${Python3_EXECUTABLE}"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_lever_defaults.py")
+    set_tests_properties(lever-defaults PROPERTIES LABELS unit)
+    # one OpenCL program is one translation unit: two `kernel void` of one name in one .cl file, under
+    # guards that can hold together, is a build that compiles neither arm and logs built=0. The cell reads
+    # every kernels/*.cl of the applied tree and the #if structure a definition sits under.
+    add_test(NAME opencl-kernel-definitions
+             COMMAND "${CMAKE_COMMAND}" -E env "LLAMA_SRC=${ARCINT_LLAMA_DIR}" "PYTHONDONTWRITEBYTECODE=1"
+                     "${Python3_EXECUTABLE}"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_opencl_kernel_definitions.py")
+    set_tests_properties(opencl-kernel-definitions PROPERTIES LABELS unit)
     # the tools' --loop-passes door, source side: both context-loading tools call
     # llama_set_loop_passes once behind their non-zero guard and exit when it answers
     # false; llama-bench's own parser takes the flag and its column is the count the

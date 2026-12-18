@@ -46,7 +46,7 @@ index eb64248..833de08 100644
      int mv_q8_flat_nsg = 2;
      int mv_q8_rowsplit_maxrows = 2047;
 +    // df2: GGML_OPENCL_MV_Q8_FLAT_MC=<0..8> (default 8; =0 disables): 2..16 activation columns of a q8_0 product that
-+    // takes the flat kernel run kernel_mul_mv_q8_0_f32_flat_mc, <n> columns a launch, the weights read once a
++    // takes the flat kernel run kernel_mul_mv_q8_0_f32_flat_mc_nc, <n> columns a launch, the weights read once a
 +    // launch instead of once a column. Same operations and order per output element as the flat kernel.
 +    // GGML_OPENCL_MV_Q8_FLAT_MC_GRF=<0|1|2>: no flag, 256 GRF (default), auto large GRF.
 +    // GGML_OPENCL_MV_Q8_FLAT_MC_CHECK=1: every product also runs the flat kernel and the bits are compared.
@@ -132,7 +132,7 @@ index eb64248..833de08 100644
      return ggml_cl_dense_q5_0_tile_min_cols(raw);
  }
  
-+// df2: the flat_mc kernel for nc columns a launch (built on first use; nullptr when the device refuses it)
++// df2: the flat_mc_nc kernel for nc columns a launch (built on first use; nullptr when the device refuses it)
 +static cl_kernel ggml_cl_mv_q8_flat_mc_kernel(ggml_backend_opencl_context * backend_ctx, int nc, bool br) {
 +    const int key = nc * 2 + (br ? 1 : 0);
 +    auto it = backend_ctx->mv_q8_flat_mc_kernels.find(key);
@@ -152,7 +152,7 @@ index eb64248..833de08 100644
 +    cl_program prog = build_program_from_source_optional(backend_ctx, backend_ctx->mv_q8_flat_src.c_str(), opts);
 +    if (prog != nullptr) {
 +        cl_int err = CL_SUCCESS;
-+        k = clCreateKernel(prog, "kernel_mul_mv_q8_0_f32_flat_mc", &err);
++        k = clCreateKernel(prog, "kernel_mul_mv_q8_0_f32_flat_mc_nc", &err);
 +        if (err != CL_SUCCESS) {
 +            k = nullptr;
 +        }
@@ -461,7 +461,7 @@ index b10a905..7091863 100644
 +    sumq += QV.s7*yl.s7; \
 +    ACC
 +REQD_SUBGROUP_SIZE_16
-+kernel void kernel_mul_mv_q8_0_f32_flat_mc(
++kernel void kernel_mul_mv_q8_0_f32_flat_mc_nc(
 +    global char * src0_q,
 +    global half * src0_d,
 +    global char * src1,
