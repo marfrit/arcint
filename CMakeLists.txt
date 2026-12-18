@@ -821,6 +821,15 @@ if(ARCINT_TESTS)
                      "${Python3_EXECUTABLE}"
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_fuse_qk_norm_rope.py")
     set_tests_properties(fuse-qk-norm-rope PROPERTIES LABELS unit)
+    # the decode levers' shipped defaults against the gate that approved them: an explicit table of
+    # (switch, approved value, gate row), read against the applied tree's ggml_cl_lever_default. The
+    # catalogue cells follow whatever default the code has, so they cannot catch a flip; this one fails
+    # on a flip (or a new lever) until the table here names where it was approved. Device-free.
+    add_test(NAME lever-defaults
+             COMMAND "${CMAKE_COMMAND}" -E env "LLAMA_SRC=${ARCINT_LLAMA_DIR}" "PYTHONDONTWRITEBYTECODE=1"
+                     "${Python3_EXECUTABLE}"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_lever_defaults.py")
+    set_tests_properties(lever-defaults PROPERTIES LABELS unit)
     # the tools' --loop-passes door, source side: both context-loading tools call
     # llama_set_loop_passes once behind their non-zero guard and exit when it answers
     # false; llama-bench's own parser takes the flag and its column is the count the
