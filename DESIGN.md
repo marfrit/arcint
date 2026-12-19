@@ -1,9 +1,10 @@
 # arcint — Design
 
-State as of 2026-11-18: arcint **1.7.0** on llama.cpp **`3e4dfa8`** with the
-patch series `contrib/llama.cpp/patches`: 98 patch files, the 12 folded ones
+State as of 2026-12-19: arcint **1.9.6** (unreleased; 1.9.5 released 2026-12-17)
+on llama.cpp **`74e7f44`** (2026-12-03) with the patch series
+`contrib/llama.cpp/patches`: 405 patch files, the 12 folded ones
 (`0000-01` to `0000-12`, the former 0001-0096; `FOLDED.md` there resolves the old
-numbers) and 0097-0131n (0119-0123, 0125, 0126 and 0129-0131n are the KV window, an opt-in; 0126 also widens `GGML_MAX_SRC` for every tensor). One engine: libllama with
+numbers) and 0097-0583 one by one (0119-0123, 0125, 0126 and 0129-0131n are the KV window, an opt-in; 0126 also widens `GGML_MAX_SRC` for every tensor). One engine: libllama with
 ggml's OpenCL backend and arcint's Intel kernels. Three language services run
 in production on Intel Arc cards: the dense Qwen3.8-27B agent on the 24 GB Arc
 Pro B60, Qwen3.8-Flash-Next (125B-A6B) on the 32 GB Arc Pro B70 since 1.8.x
@@ -478,7 +479,7 @@ The cards (`measured-here` unless marked):
    └──────────────────────────────┬─────────────────────────────────┘
                                   │ libllama C API
    ┌──────────────────────────────▼─────────────────────────────────┐
-   │ llama.cpp 3e4dfa8 + contrib/llama.cpp/patches 0001-0079        │
+   │ llama.cpp 74e7f44 + contrib/llama.cpp/patches, 405 files       │
    │  model, tokenizer, unified KV with a window per lane,          │
    │  recurrent state with per-token snapshots,                     │
    │  expert cache: VRAM slots + USM host bank + CPU misses         │
@@ -508,11 +509,13 @@ The cards (`measured-here` unless marked):
 
 ### 3.2 Kernels: the patch series
 
-`contrib/llama.cpp/patches` holds 34 patch files against the pin: 0001-0096
+`contrib/llama.cpp/patches` holds 405 patch files against the pin: 0001-0096
 folded into 12 (`0000-01` to `0000-12`; `FOLDED.md` there resolves the old
-numbers, which stay as labels in the record) and 0097-0118, each with its
-measurement, KL, red case and review in `contrib/llama.cpp/README.md`
-(`measured-here` throughout). By what they change:
+numbers, which stay as labels in the record) and 0097-0583 one by one, their
+measurements, KL, red cases and reviews in `contrib/llama.cpp/README.md` (a
+section a patch, a range section a merge's series; `measured-here` throughout).
+The table below names the mechanisms of the folded series by their old labels;
+`docs/concepts.md` reads the whole catalogue by mechanism. By what they change:
 
 | area | patches | what |
 |---|---|---|
@@ -1105,7 +1108,9 @@ GGUF repack) is at the tag `openvino-history`.
 | 1.1.0 | image generation (charter `docs/milestone-1.1.0.md`): Z-Image Turbo through sd.cpp's `sd-server` on arcint's ggml, patches 0057 and 0058, the `arcint-imggen` package | released 2026-10-18 |
 | 1.1.1 | more image models (charter `docs/milestone-1.1.1.md`): Qwen-Image (German lettering), FLUX.2 klein with editing, ESRGAN upscaling; patches 0059 and 0060; the gate's per-model tolerances | released 2026-10-18 |
 
-Every open lever or defect is a campaign in `docs/campaigns/`.
+The table is complete to 1.1.1; every release after it is in `CHANGELOG.md` with
+its runtime dependency, its card rows and its known issues. Every open lever or
+defect is a campaign in `docs/campaigns/`.
 
 ### 7.1 Current numbers
 

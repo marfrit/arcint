@@ -19,7 +19,7 @@
 > Cydonia 24B (llama architecture) for writing. One engine: libllama
 > (llama.cpp at pinned commit 74e7f44) with ggml's OpenCL backend and
 > arcint's Intel kernel series (contrib/llama.cpp/patches: 0001-0096
-> folded into 12 files, then 0097-0577, 399 patches; FOLDED.md resolves old numbers).
+> folded into 12 files, then 0097-0583, 405 patches; FOLDED.md resolves old numbers).
 > arcint owns the HTTP surface, chat templates, tool calls, the sampler,
 > named lanes, MTP speculative decoding, context checkpoints and the expert
 > cache's policy. The OpenVINO engine of 0.1-0.7.12 was retired in 0.8.0;
@@ -30,6 +30,18 @@
 - Flash-Next's production quant is ISTA-DASLab's GSQ-RCO IQ3_S since
   2026-10-20 (operator): 33.3 t/s decode on six answers, KL 0.127 against
   Q8_0 (IQ3_XXS 38.0 t/s, 0.217, the rollback).
+- Version 1.9.6 (unreleased): the levers under audit ship off unless a proof is on record
+  (docs/decisions/2026-12-18-audited-levers-off-unless-proven.md), the prefill levers with them, and the values the
+  card windows recorded are back; CONCURRENCY (OpenCL): one backend context per device is shared by every backend
+  handle of that device, and the first touch, the lazy build and one graph's dispatch are now serialized (0583).
+  405 patches.
+- Version 1.9.5 (2026-12-17): NEW laminar decode (0518-0568): the conversion epilogue, the pooled indexer, the
+  grouped GDN glue, the sparse attention levers, the K-quant column fusions. NEW laminar prefill batch1 (0569-0571):
+  the K-quant f16 column, the F32 skinny GEMM tiles, the hc-combine with the grouped norm (CVT_FUSE, HC_NORM_ROW,
+  F32MM_BM: new, off by default). NEW the embeddings surface: POST /v1/embeddings and POST /embeddings behind
+  --embedding, --pooling and --embd-normalize, refused without the flag. FIX hc arch's embedding rows are
+  n_embd_out wide (0572). The verify-column Q8_0 flat product (0574-0577, GGML_OPENCL_MV_Q8_MC=1) is opt-in and its
+  arm is the slower one. 399 patches. Not measured: a card run of the embeddings surface, mean or cls pooling.
 - Version 1.9.4 (2026-12-14): FASTER Qwen4-35B-A3B decode: the logits read queued behind the graph with the argmax
   taken from the card, the sampler on llama's own row, and neighbouring products of one activation in one launch
   (0488-0517; ARCINT_GREEDY_DEVICE and ARCINT_LOGITS_INPLACE, both default on with one lane). A step 10.54 / 10.95 ms
