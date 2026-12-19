@@ -17,7 +17,12 @@
 //   batch at the tokens' positions: each drafter layer mixes them into its own
 //   context K/V, and the graph returns f_rnn, the Markov head's context row of
 //   each position (0215, "KV injection"); the rows of the last block + 1
-//   positions go into the lane's ring (exec/dspark_ring.h);
+//   positions go into the lane's ring (exec/dspark_ring.h). Where the target
+//   writes those taps into its device buffer and the drafter can read it
+//   (llama_supports_embd_row), the batch names their rows there instead and
+//   nothing of them crosses the host (llama_batch_ext_add_embd_row) - the
+//   reference keeps them on the device too (its `store()`, the deviation table
+//   in contrib/llama.cpp/README.md);
 // - a draft at pos0 is one drafter decode of the block [id_last, mask x 7] at
 //   pos0..pos0+7 (the trained block, as the reference's _block), the anchor row
 //   carrying the ring's f_rnn of pos0 - 1 as its state embedding; the graph runs
@@ -224,6 +229,18 @@ public:
                                 "and kept counts only");
         }
         for (uint32_t id : taps_) llama_set_embeddings_layer_inp(ctx_tgt, id, true);
+        // Where the taps are read: the target can keep the layer inputs in a device buffer and the drafter read
+        // its rows there (the pin's llama_batch_ext_add_embd_row), so nothing of them crosses the host. Its rows
+        // are the enabled layers in ascending layer id order, the drafter's input row is them in this GGUF's
+        // order, so the two agree only when the tap ids ascend (common/speculative.cpp:1125-1136 makes the same
+        // condition). Otherwise, or without a backend that can read the buffer, the rows stay host copies.
+        const bool ascending = std::adjacent_find(taps_.begin(), taps_.end(),
+                                                  [](uint32_t a, uint32_t b) { return a >= b; }) == taps_.end();
+        if (ascending) {
+            llama_set_embeddings_layer_inp_dev(ctx_tgt, true);
+            use_dev_ = llama_supports_embd_row(ctx_dft_);
+            if (!use_dev_) llama_set_embeddings_layer_inp_dev(ctx_tgt, false);
+        }
         bt_ = llama_batch_ext_init(ctx_tgt);
         bd_ = llama_batch_ext_init(ctx_dft_);
         if (bt_ == nullptr || bd_ == nullptr) {
@@ -238,10 +255,11 @@ public:
         std::string ls;
         for (uint32_t id : taps_) ls += (ls.empty() ? "" : ",") + std::to_string(id);
         log::info("dspark", "DSpark drafter (Inkling 2, Markov context): %d drafts a block of %d (the Markov chain over "
-                            "%d rows), taps at layer visits %s, window %d, %s attention, %s:%s K/V; draft context of n_ctx %u, "
+                            "%d rows), taps at layer visits %s, read from %s, window %d, %s attention, %s:%s K/V; draft context of n_ctx %u, "
                             "ubatch %d; the verify is %d rows; %s",
-                  n_draft_, n_block_, n_draft_, ls.c_str(), n_swa_, causal ? "causal" : "non-causal", kvp.type_k.c_str(),
-                  kvp.type_v.c_str(), llama_n_ctx(ctx_dft_), n_ubatch_dft_, n_draft_ + 1,
+                  n_draft_, n_block_, n_draft_, ls.c_str(),
+                  use_dev_ ? "the target's device buffer" : "host copies", n_swa_, causal ? "causal" : "non-causal",
+                  kvp.type_k.c_str(), kvp.type_v.c_str(), llama_n_ctx(ctx_dft_), n_ubatch_dft_, n_draft_ + 1,
                   shortlist_ > 0 ? log::format("shortlist %d (the chain over each row's base top-%d, the ids out)", shortlist_, shortlist_).c_str()
 #if ARCINT_DSPARK_RED == 0
                                  : "the full chain, the ids out (an in-graph ARGMAX)");
@@ -254,8 +272,12 @@ public:
     }
 
     ~LlamaDspark() override {
-        if (ctx_tgt_ != nullptr)
+        if (ctx_tgt_ != nullptr) {
+            // the last injection's read of the target's layer input buffer is on this queue: it goes before the buffer
+            if (ctx_dft_ != nullptr) llama_synchronize(ctx_dft_);
+            llama_set_embeddings_layer_inp_dev(ctx_tgt_, false);
             for (uint32_t id : taps_) llama_set_embeddings_layer_inp(ctx_tgt_, id, false);
+        }
         if (bt_ != nullptr) llama_batch_ext_free(bt_);
         if (bd_ != nullptr) llama_batch_ext_free(bd_);
         if (ctx_dft_ != nullptr) llama_free(ctx_dft_);
@@ -540,10 +562,11 @@ private:
     int inject(const SpecPart& p, size_t off) {
         Lane&                     ln = lanes_[static_cast<size_t>(p.seq)];
         std::vector<const float*> src(taps_.size());
-        for (size_t k = 0; k < taps_.size(); ++k) {
-            src[k] = llama_get_embeddings_layer_inp(ctx_tgt_, taps_[k]);
-            if (src[k] == nullptr) return -1;
-        }
+        if (!use_dev_)
+            for (size_t k = 0; k < taps_.size(); ++k) {
+                src[k] = llama_get_embeddings_layer_inp(ctx_tgt_, taps_[k]);
+                if (src[k] == nullptr) return -1;
+            }
         const size_t ch   = static_cast<size_t>(n_ubatch_dft_);
         const size_t we   = static_cast<size_t>(n_embd_enc_);
         const size_t wt   = static_cast<size_t>(n_embd_tgt_);
@@ -554,13 +577,17 @@ private:
             const int64_t lo      = static_cast<int64_t>(p.pos + at);
             const int64_t hi      = lo + static_cast<int64_t>(n_chunk);
             const bool    want    = dspark_chunk_needs_rows(lo, hi, p.all_logits, ln.n_end, ln.ckpts, rows);
-            feat_.resize(n_chunk * we);
-            for (size_t k = 0; k < taps_.size(); ++k)
-                for (size_t i = 0; i < n_chunk; ++i)
-                    std::memcpy(feat_.data() + i * we + k * wt, src[k] + (off + at + i) * wt, wt * sizeof(float));
+            if (!use_dev_) {
+                feat_.resize(n_chunk * we);
+                for (size_t k = 0; k < taps_.size(); ++k)
+                    for (size_t i = 0; i < n_chunk; ++i)
+                        std::memcpy(feat_.data() + i * we + k * wt, src[k] + (off + at + i) * wt, wt * sizeof(float));
+            }
             llama_batch_ext_clear(bd_);
             for (size_t i = 0; i < n_chunk; ++i) {
-                const int32_t idx = llama_batch_ext_add_embd(bd_, p.seq, llama_embd{ feat_.data() + i * we, 1, we });
+                const int32_t idx = use_dev_
+                        ? llama_batch_ext_add_embd_row(bd_, p.seq, static_cast<int32_t>(off + at + i))
+                        : llama_batch_ext_add_embd(bd_, p.seq, llama_embd{ feat_.data() + i * we, 1, we });
                 if (idx < 0) return -1;
                 const llama_pos q      = static_cast<llama_pos>(lo) + static_cast<llama_pos>(i);
                 const llama_pos pos[4] = { q, q, q, 0 };
@@ -675,6 +702,7 @@ private:
     int                   n_ubatch_dft_ = 64;
     int                   n_swa_        = 0;
     llama_token           mask_         = 0;
+    bool                  use_dev_      = false;   // the drafter reads the target's layer input device buffer
 };
 
 }  // namespace
