@@ -3493,6 +3493,14 @@ private:
         }
         report_tool_grammar(seq, tool_grammar.get(), sampler, stats);
         report_loop_guard(seq, sampler, stats);
+        {
+            uint64_t cr = 0, cm = 0;
+            spec_->feature_check_report(&cr, &cm);
+            if (cr > 0 || cm > 0)
+                log::warn("dflash", "lane %d: feature device CHECK: %llu rows compared against the host extraction, "
+                          "%llu mismatches (tolerance 0)", seq,
+                          static_cast<unsigned long long>(cr), static_cast<unsigned long long>(cm));
+        }
         log_expert_cache(seq);
         // 0129p: the request's end (a served request is not ended by seq_rm: the cache keeps
         // the prefix for reuse, so the stream's counts need this call). One line per request.

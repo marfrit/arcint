@@ -67,6 +67,13 @@ namespace {
 // would have saved with it.
 constexpr size_t kDflashPrefillRows = 2560;
 
+// ARCINT_DFLASH_FEAT_DEV: the target's layer features handed to the drafter through the layer input device
+// buffer (llama_set_embeddings_layer_inp_dev + llama_batch_ext_add_embd_row) instead of host copies.
+// Default off until the card CHECK and greedy token parity pass; an explicit 0 stays the host fallback.
+#ifndef ARCINT_DFLASH_FEAT_DEV_DEFAULT
+#define ARCINT_DFLASH_FEAT_DEV_DEFAULT 0
+#endif
+
 class LlamaDflash final : public LlamaSpec {
 public:
     LlamaDflash(llama_model* model, llama_context* ctx_tgt, int n_draft, int n_seq, int n_ubatch, int threads,
@@ -209,6 +216,42 @@ public:
         llama_set_embeddings_nextn(ctx_dft_, true, /*masked=*/false);
         for (uint32_t id : layers_) llama_set_embeddings_layer_inp(ctx_tgt, id, true);
         llama_set_embeddings_layer_inp_hc_mixed(ctx_tgt, llama_model_dflash_hc_mixed(llama_get_model(ctx_dft_)));
+        std::string ls;
+        for (uint32_t id : layers_) ls += (ls.empty() ? "" : ",") + std::to_string(id);
+        // the feature handoff device-to-device: the device buffer's columns are in ascending layer id order,
+        // the host feature_ columns in the GGUF's target_layers order; strictly ascending is the precondition
+        bool ascending = true;
+        for (size_t k = 1; k < layers_.size(); ++k)
+            if (layers_[k - 1] >= layers_[k]) ascending = false;
+        const char * dev_env = std::getenv("ARCINT_DFLASH_FEAT_DEV");
+        bool want_dev = dev_env != nullptr ? std::atoi(dev_env) != 0 : ARCINT_DFLASH_FEAT_DEV_DEFAULT != 0;
+        const bool dev_explicit_off = dev_env != nullptr && std::atoi(dev_env) == 0;
+        const char * chk_env = std::getenv("ARCINT_DFLASH_FEAT_DEV_CHECK");
+        bool want_check = chk_env != nullptr && std::atoi(chk_env) != 0;
+        if (want_check && dev_explicit_off) {
+            log::warn("dflash", "ARCINT_DFLASH_FEAT_DEV_CHECK=1 with ARCINT_DFLASH_FEAT_DEV=0: the check is off (the host path has nothing to compare); feature-dev refusals=1");
+            ++feat_dev_refusals_;
+            want_check = false;
+        }
+        if (want_check) want_dev = true;
+        if (want_dev && ascending) {
+            llama_set_embeddings_layer_inp_dev(ctx_tgt_, true);
+            dev_features_ = llama_supports_embd_row(ctx_dft_);
+            if (!dev_features_) {
+                llama_set_embeddings_layer_inp_dev(ctx_tgt_, false);
+                ++feat_dev_refusals_;
+                log::warn("dflash", "feature device handoff unavailable: the draft context cannot read embd rows; "
+                          "running the host path%s; feature-dev refusals=%llu",
+                          want_check ? " (the feature check is off)" : "", static_cast<unsigned long long>(feat_dev_refusals_));
+            } else if (want_check) {
+                llama_set_embeddings_layer_inp_dev_check(ctx_tgt_, true);
+                check_features_ = true;
+            }
+        } else if (want_dev) {
+            ++feat_dev_refusals_;
+            log::warn("dflash", "feature device handoff unavailable: target layers [%s] are not strictly ascending; "
+                      "running the host path; feature-dev refusals=%llu", ls.c_str(), static_cast<unsigned long long>(feat_dev_refusals_));
+        }
         bt_ = llama_batch_ext_init(ctx_tgt);
         bd_ = llama_batch_ext_init(ctx_dft_);
         if (bt_ == nullptr || bd_ == nullptr) {
@@ -217,12 +260,13 @@ public:
         }
         lanes_.resize(static_cast<size_t>(n_seq));
 
-        std::string ls;
-        for (uint32_t id : layers_) ls += (ls.empty() ? "" : ",") + std::to_string(id);
-        log::info("dflash", "DFlash2 drafter: %d drafts a block of %d, top-%d selector, target layer inputs %s, "
+        log::info("dflash", "DFlash2 drafter: %d drafts a block of %d, top-%d selector, target layer inputs %s "
                             "window %d, %s attention, p_min %.2f; draft context of n_ctx %u (its cache holds the window), ubatch %d",
                   n_draft_, block, top_k_, ls.c_str(), n_swa_, causal ? "causal" : "non-causal",
                   static_cast<double>(min_p_), llama_n_ctx(ctx_dft_), n_ubatch_dft_);
+        log::info("dflash", "DFlash2 target features: %s", dev_features_
+                  ? (check_features_ ? "device buffer (CHECK: comparing against the host extraction, tolerance 0)" : "device buffer")
+                  : "host copies");
 #if ARCINT_DFLASH_RED != 0
         log::warn("dflash", "THIS BUILD IS THE DFLASH RED CASE %d (ARCINT_DFLASH_RED): not for serving", ARCINT_DFLASH_RED);
 #endif
@@ -230,6 +274,7 @@ public:
 
     ~LlamaDflash() override {
         if (ctx_tgt_ != nullptr) {
+            llama_set_embeddings_layer_inp_dev(ctx_tgt_, false);
             for (uint32_t id : layers_) llama_set_embeddings_layer_inp(ctx_tgt_, id, false);
             llama_set_embeddings_layer_inp_hc_mixed(ctx_tgt_, false);
         }
@@ -240,6 +285,12 @@ public:
 
     bool ok() const { return bd_ != nullptr; }
     int  n_draft() const { return n_draft_; }
+
+    void feature_check_report(uint64_t* rows, uint64_t* mismatches) override {
+        *rows        = feat_check_rows_;
+        *mismatches  = feat_check_mismatches_;
+        feat_check_rows_ = feat_check_mismatches_ = 0;
+    }
 
     llama_context* draft_context() const override { return ctx_dft_; }
     size_t draft_head_device_bytes() const override { return 0; }   // shares the target's head
@@ -441,36 +492,72 @@ private:
             const llama_pos pm = llama_memory_seq_pos_max(md, p.seq);
             if (pm >= 0 && start > pm + 1) llama_memory_seq_rm(md, p.seq, -1, -1);
         }
-        std::vector<const float*> src(layers_.size());
-        for (size_t k = 0; k < layers_.size(); ++k) {
-            src[k] = llama_get_embeddings_layer_inp(ctx_tgt_, layers_[k]);
-            if (src[k] == nullptr) return -1;
+        // the host extraction is computed on the host path, and in CHECK mode beside the device handoff
+        const bool host_feat = !dev_features_ || check_features_;
+        std::vector<const float*> src(host_feat ? layers_.size() : 0);
+        if (host_feat) {
+            for (size_t k = 0; k < layers_.size(); ++k) {
+                src[k] = llama_get_embeddings_layer_inp(ctx_tgt_, layers_[k]);
+                if (src[k] == nullptr) return -1;
+            }
         }
         const size_t n_rows = p.n - i0;
         const size_t ch     = static_cast<size_t>(n_ubatch_dft_);
         const size_t we     = static_cast<size_t>(n_embd_enc_);
         const size_t wt     = static_cast<size_t>(n_embd_tgt_);
+        std::vector<float> dev_row(check_features_ ? we : 0);
         for (size_t at = 0; at < n_rows; at += ch) {
             const size_t n_chunk = std::min(ch, n_rows - at);
-            feat_.resize(n_chunk * we);
-            for (size_t k = 0; k < layers_.size(); ++k)
-                for (size_t i = 0; i < n_chunk; ++i) {
+            if (host_feat) {
+                feat_.resize(n_chunk * we);
+                for (size_t k = 0; k < layers_.size(); ++k)
+                    for (size_t i = 0; i < n_chunk; ++i) {
 #if ARCINT_DFLASH_RED == 2
-                    const size_t row = off + i0 + at + (n_chunk - 1 - i);   // red case: the rows shuffled (reversed)
+                        const size_t row = off + i0 + at + (n_chunk - 1 - i);   // red case: the rows shuffled (reversed)
 #else
-                    const size_t row = off + i0 + at + i;
+                        const size_t row = off + i0 + at + i;
 #endif
-                    std::memcpy(feat_.data() + i * we + k * wt, src[k] + row * wt, wt * sizeof(float));
-                }
+                        std::memcpy(feat_.data() + i * we + k * wt, src[k] + row * wt, wt * sizeof(float));
+                    }
+            }
             llama_batch_ext_clear(bd_);
             for (size_t i = 0; i < n_chunk; ++i) {
-                const int32_t idx = llama_batch_ext_add_embd(bd_, p.seq, llama_embd{ feat_.data() + i * we, 1, we });
-                if (idx < 0) return -1;
                 const llama_pos q      = start + static_cast<llama_pos>(at + i);
                 // an M-RoPE draft reads four positions an embedding row
                 // (llama_batch_ext::set_token_pos), the others the first
                 const llama_pos pos[4] = { q, q, q, 0 };
+                int32_t idx;
+                if (dev_features_) {
+                    // the row arithmetic is the host path's: target batch row of this part's token
+                    const size_t row = off + i0 + at + i;
+                    if (row > static_cast<size_t>(INT32_MAX)) return -1;
+                    idx = llama_batch_ext_add_embd_row(bd_, p.seq, static_cast<int32_t>(row));
+                } else {
+                    idx = llama_batch_ext_add_embd(bd_, p.seq, llama_embd{ feat_.data() + i * we, 1, we });
+                }
+                if (idx < 0) return -1;
                 llama_batch_ext_set_pos(bd_, idx, pos);
+            }
+            if (check_features_) {
+                // tolerance 0: both rows carry the same bits of the same target layer tensors; the device row is
+                // row-indexed by target batch index, layers in ascending id order, as the host feature_ columns are
+                for (size_t i = 0; i < n_chunk; ++i) {
+                    const size_t row = off + i0 + at + i;
+                    ++feat_check_rows_;
+                    if (!llama_get_embeddings_layer_inp_dev_row(ctx_tgt_, static_cast<int64_t>(row), dev_row.data())) {
+                        ++feat_check_mismatches_;
+                        if (feat_check_mismatch_logs_++ == 0)
+                            log::warn("dflash", "lane %d: feature device CHECK: no device row %zu at pos %d", p.seq, row,
+                                      static_cast<int>(start + static_cast<llama_pos>(at + i)));
+                        continue;
+                    }
+                    if (std::memcmp(feat_.data() + i * we, dev_row.data(), we * sizeof(float)) != 0) {
+                        ++feat_check_mismatches_;
+                        if (feat_check_mismatch_logs_++ < 4)
+                            log::warn("dflash", "lane %d: feature device CHECK: row %zu at pos %d differs from the host row",
+                                      p.seq, row, static_cast<int>(start + static_cast<llama_pos>(at + i)));
+                    }
+                }
             }
             const FtracePhase ftp(GGML_FTRACE_PHASE_OTHER);
             const int rc = llama_process(ctx_dft_, LLAMA_PROCESS_TYPE_DECODE, bd_);
@@ -520,6 +607,10 @@ private:
     int                   n_ubatch_dft_ = 512;
     int                   n_swa_       = 0;
     llama_token           mask_        = LLAMA_TOKEN_NULL;
+    bool                  dev_features_ = false;   // target features through the layer input device buffer
+    bool                  check_features_ = false; // ARCINT_DFLASH_FEAT_DEV_CHECK: host compare beside the device path
+    uint64_t              feat_check_rows_ = 0, feat_check_mismatches_ = 0, feat_check_mismatch_logs_ = 0;
+    uint64_t              feat_dev_refusals_ = 0;  // preconditions that kept the device handoff off (loud, never silent)
 };
 
 }  // namespace
