@@ -697,8 +697,8 @@ service's production flags, Flash-Next's expert cache included
   arcint's line for one request can be matched. Request and response bodies, the
   Responses objects and `/metrics` are unchanged.
 - `--metrics` serves `GET /metrics` in the Prometheus text format (request,
-  token, prefill/decode, cache-hit, draft counters and per-lane
-  queue/slot gauges); a request with `arcint: {timings: true}` gets the
+  token, prefill/decode, cache-hit, draft counters, the logits rows pulled and
+  the decisions the card's argmax answered, and per-lane queue/slot gauges); a request with `arcint: {timings: true}` gets the
   per-response timings back on Chat Completions and Responses.
 - `--slots` serves `GET /slots`: one entry per slot with `id`, `lane`, `n_ctx`,
   `is_processing`, `n_cache` (the KV cells that slot's sequence holds) and, for

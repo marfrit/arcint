@@ -491,6 +491,15 @@ struct GenerationStats {
     double cache_promote_seconds   = 0.0;   // host tier -> pages, when the hit was tiered
     double prefill_wait_seconds    = 0.0;   // waiting for the device
     double decode_seconds    = 0.0;
+    // The host-free loop's first counter: the sampling decisions this request took over a logits row, and how
+    // many rows it pulled to the host to take them. A plain decode step is one decision; a verify round is one,
+    // and its rows are 1 + the drafts in it. A decision the card answered carries its id and pulls no row, so
+    // these two numbers are the transport the loop still pays: a greedy single-lane step without a mask, a
+    // penalty or a grammar in its way is 0 rows of 1, and a verify round is every row of its batch. Printed on
+    // the decode line; the speech path (audio frames, not text) does not count here.
+    int    logits_steps        = 0;   // decisions (plain steps + verify rounds)
+    int    logits_rows_pulled  = 0;   // rows copied to the host for them
+    int    logits_rows_device  = 0;   // rows whose id came from the card's argmax (ARCINT_GREEDY_DEVICE)
     // What the other lane cost this one: graph executions that had to wait for
     // their turn, and how long they waited (DESIGN.md §4.1). Zero on an idle
     // server, which is how a contended run is told from a solo one. The p95 is

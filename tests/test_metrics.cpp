@@ -153,6 +153,10 @@ TEST(metrics_render_carries_counters_and_gauges) {
     s.decode_seconds    = 2.0;
     s.draft_proposed    = 4;
     s.draft_accepted    = 2;
+    // the greedy device path's rows: 32 decisions, 8 rows pulled, 24 answered by the card's argmax
+    s.logits_steps      = 32;
+    s.logits_rows_pulled = 8;
+    s.logits_rows_device = 24;
     m.observe_generation(s);
 
     const std::string text = m.render(f.ctx);
@@ -165,6 +169,9 @@ TEST(metrics_render_carries_counters_and_gauges) {
     CHECK(has(text, "arcint_decode_seconds_total 2.000000"));
     CHECK(has(text, "arcint_draft_proposed_total 4"));
     CHECK(has(text, "arcint_draft_accepted_total 2"));
+    CHECK(has(text, "arcint_logits_steps_total 32"));
+    CHECK(has(text, "arcint_logits_rows_pulled_total 8"));
+    CHECK(has(text, "arcint_logits_rows_device_total 24"));
     CHECK(has(text, "arcint_queue_depth{lane=\"default\"} 0"));
     CHECK(has(text, "arcint_slots_busy{lane=\"default\"} 0"));
     CHECK(has(text, "arcint_slots_total{lane=\"default\"} 1"));

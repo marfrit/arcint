@@ -950,7 +950,9 @@ Three additive serving options, all off by default.
 
 `--metrics` registers `GET /metrics` (Prometheus text format) and records the
 counters behind it: requests by route and status, prompt/completion/cache-hit
-tokens, prefill and decode seconds, speculated and accepted drafts, queue
+tokens, prefill and decode seconds, speculated and accepted drafts, the
+sampling decisions taken over a logits row with the rows pulled to the host
+for them and the ones the card's argmax answered without a copy, queue
 depth and slots busy/total per lane, and the model-loaded gauge. The values
 are the ones arcint already logs; nothing new is measured in the step loop.
 Without the flag the route does not exist. A request may set

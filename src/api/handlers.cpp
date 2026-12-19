@@ -76,6 +76,16 @@ std::string decode_suffix_for(const GenerationStats& stats) {
             stats.decode_forward_seconds, stats.decode_embed_seconds,
             stats.decode_sample_seconds, stats.decode_emit_seconds,
             stats.decode_wait_seconds, other);
+        // The rows the loop still pulls to the host, and the ones it does not: the decision a card's argmax
+        // answered carries the id and leaves the row where it was computed. Zero of N is the fast path; a
+        // verify round is one step and 1 + drafts rows. Printed on every request whose decode took a decision
+        // over a row, so a later arm can assert zero from the line instead of inferring it; a path that counts
+        // nothing (the speech path, the stub) keeps the line it had.
+        if (stats.logits_steps > 0) {
+            decode_suffix += log::format(" | rows pulled %d of %d steps (%d from the card)",
+                                         stats.logits_rows_pulled, stats.logits_steps,
+                                         stats.logits_rows_device);
+        }
     }
     // Printed whenever a subtracted term is non-zero, not only when a draft was
     // proposed: propose time accrues on every paged drafting cycle, so a request

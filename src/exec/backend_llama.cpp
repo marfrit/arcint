@@ -2493,6 +2493,7 @@ public:
             // the row's argmax from the card and leaves the row there
             static const bool greedy_device = [] { const char* e = std::getenv("ARCINT_GREEDY_DEVICE"); return e == nullptr || std::atoi(e) != 0; }();   // default on, =0 turns it off
             const bool hint = greedy_device && lanes_ == 1 && sampler.hint_eligible();
+            ++stats.logits_steps;   // one decision a step, however it is answered
             int        best = -1;
             {
                 std::lock_guard<std::mutex> lk(mu_);
@@ -2511,7 +2512,10 @@ public:
                     best = llama_get_logits_argmax(ctx_);
                     ggml_stage_mark(8, 2);
                 }
-                if (best < 0) row = logits_row_locked(logits);
+                if (best < 0) {
+                    row = logits_row_locked(logits);
+                    ++stats.logits_rows_pulled;
+                }
             }
             stats.decode_forward_seconds += seconds_since(t_fwd);
             const auto t_s = clock_type::now();
@@ -2524,10 +2528,13 @@ public:
                     const float* l = llama_get_logits_late(ctx_);
                     if (l == nullptr) throw std::runtime_error("llama.cpp returned no logits");
                     if (Sampler::argmax(l, n_vocab_) != best) ++greedy_device_mismatch_;
+                    ++stats.logits_rows_pulled;   // the cross-check pulls the row it checks against
                 }
                 bool taken = false;
                 next       = sampler.sample_hint(best, n_vocab_, taken);
-                if (!taken) {
+                if (taken) {
+                    ++stats.logits_rows_device;   // the decision carried the id; no row left the card for it
+                } else {
                     // the sampler needs the row after all (a mask kills the argmax): read it now
                     std::lock_guard<std::mutex> lk(mu_);
                     const float* l = llama_get_logits_late(ctx_);
@@ -2535,9 +2542,10 @@ public:
                     std::copy(l, l + n_vocab_, logits.begin());
                     next = sampler.sample_rest(logits.data(), n_vocab_);
                     ++greedy_device_rows_;
+                    ++stats.logits_rows_pulled;
                 }
             } else {
-                next = sampler.sample(row, n_vocab_);
+                next = sampler.sample(row, n_vocab_);   // the row this step pulled, counted above
             }
             ggml_stage_mark(4, next);
             stats.decode_sample_seconds += seconds_since(t_s);
@@ -2720,6 +2728,8 @@ public:
                     throw std::runtime_error("llama_decode failed during decode");
                 ggml_stage_mark(2, 0);
                 copy_logits_locked(logits);
+                ++stats.logits_steps;   // the multimodal text loop reads its row every step, as before
+                ++stats.logits_rows_pulled;
                 have.push_back(next);
             }
             stats.decode_forward_seconds += seconds_since(t_fwd);
@@ -3343,6 +3353,11 @@ private:
                 stats.draft_verify_seconds += req.t_verify;
                 t_propose_s = req.t_propose;
                 t_verify_s  = req.t_verify;
+                // the round's decision and its rows: step_combined copies every row of the verify batch to
+                // the host (the walk reads them all), one batch of 1 + the drafts a lane. The card's argmax
+                // answers one row only, so a verify round is not a fast-path candidate here (ARCINT_GREEDY_DEVICE)
+                ++stats.logits_steps;
+                stats.logits_rows_pulled += static_cast<int>(rows.size() / static_cast<size_t>(n_vocab_));
             }
             stats.draft_proposed += static_cast<int>(draft.size());
             ++stats.draft_steps;
