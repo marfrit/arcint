@@ -21,6 +21,7 @@
 #include "core/qwen35_loop.h"
 #include "core/swa_window.h"
 #include "exec/kv_prefix.h"
+#include "exec/spec_watchdog.h"   // the drafter watchdog rule (exec/spec_watchdog.h)
 #include "exec/lane_guard.h"
 #include "core/markers.h"
 
@@ -3287,10 +3288,7 @@ private:
         // format carried round k-1's duration on round k's rows.
         std::optional<MtpTraceRound> pending_trace;
         clock_type::time_point       prev_trace_start = t_decode;
-        int wd_zero_streak = 0;
-        int wd_zero_proposed = 0;
-        int wd_reset_count = 0;
-        bool wd_drafting_off = false;
+        SpecWatchdog wd;
         while (true) {
             // A stop signal or a gone client at the token boundary, as the
             // plain loop (DESIGN §3.7).
@@ -3318,7 +3316,7 @@ private:
             // width is 0 and the round is a one-row decode, no draft proposed.
             // The depth is read here every round, so a later shorter request on
             // the slot drafts again.
-            const int n_max = wd_drafting_off ? 0 : spec_width(n_draft_, budget, mtp_depth_max_, pos0 + 1);
+            const int n_max = wd.drafting_off ? 0 : spec_width(n_draft_, budget, mtp_depth_max_, pos0 + 1);
             std::vector<int> draft;
             std::vector<float> probs;   // exec/mtp_trace.h: filled by draft_multi when the trace is on
             const auto   t_start = clock_type::now();
@@ -3380,6 +3378,12 @@ private:
             // correct rule; a slap costs one step and closes the block. No
             // drafter state is advanced past the boundary because spec_->accept
             // is called with the walked acceptance only.
+            // the watchdog's regime: a stochastic target draw makes an all-rejected verify
+            // a normal near-flat-row streak, not evidence of a misaligned drafter
+            {
+                const Sampler::EffectiveRow wr = sampler.effective_row();
+                wd.stochastic = wr.temperature > 0.0f && wr.top_k != 1;
+            }
             const auto t_walk = clock_type::now();
             const VerifyWalk w = walk_verify(
                 rows.data(), batch.size(), n_vocab_, draft, sampler, budget,
@@ -3447,30 +3451,20 @@ private:
                 tr.t_verify_ms     = t_verify_s * 1000.0;
                 pending_trace      = std::move(tr);
             }
-            if (!draft.empty() && w.accepted == 0) {
-                ++wd_zero_streak;
-                wd_zero_proposed += static_cast<int>(draft.size());
-            } else {
-                wd_zero_streak = 0;
-                wd_zero_proposed = 0;
-            }
-            if (wd_zero_streak >= 8 && wd_zero_proposed >= 24) {
-                ++wd_reset_count;
+            if (wd.observe(static_cast<int>(draft.size()), w.accepted, wd.stochastic)) {
                 log::warn("spec", "lane %d: watchdog: %d consecutive verifies with 0 accepted "
-                          "(%d proposed, reset %d/3)",
-                          seq, wd_zero_streak, wd_zero_proposed, wd_reset_count);
+                          "(%d proposed, %s, reset %d/3)",
+                          seq, wd.last_rounds, wd.last_proposed, wd.stochastic ? "stochastic draw" : "greedy draw",
+                          wd.resets);
                 {
                     std::lock_guard<std::mutex> lk(mu_);
                     spec_->reset(seq);
                 }
-                if (wd_reset_count >= 3) {
+                if (wd.fired_off) {
                     log::warn("spec", "lane %d: watchdog: %d resets with no recovery; "
                               "disabling drafting for the rest of this request",
-                              seq, wd_reset_count);
-                    wd_drafting_off = true;
+                              seq, wd.resets);
                 }
-                wd_zero_streak = 0;
-                wd_zero_proposed = 0;
             }
             if (w.done) {
                 reason = w.reason;
