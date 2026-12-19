@@ -686,6 +686,15 @@ if(ARCINT_TESTS)
                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_mtp_width_replay.py")
   set_tests_properties(mtp-width-replay PROPERTIES LABELS unit)
 
+  # The per-round record for a DFlash arm and the drafter's injection as a term
+  # inside verify: the rules are unit-tested (tests/test_mtp_trace.cpp,
+  # tests/test_decode_stats.cpp), this cell pins the sites that connect them -
+  # the lane's record guard, the accrual, and the stats line.
+  add_test(NAME mtp-trace-dflash-arm
+           COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_mtp_trace_dflash_arm.py")
+  set_tests_properties(mtp-trace-dflash-arm PROPERTIES LABELS unit)
+
   # --tool-call-cut on the served stub (DESIGN.md §3.7): the stub's reply
   # ends in a call, so a small budget cuts it on the real HTTP path; every cap
   # over the call, the four routes, the item and text arms. Standard library

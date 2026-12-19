@@ -43,6 +43,13 @@
 // with 0.0, Strata-ref:src/program/generate.cpp:16768-16770 - its replay
 // cannot tell "never drafted" from "probability 0", this one can).
 //
+// A round of an arm that records no head probability writes `p=` empty with
+// any number of rows: a DFlash drafter's selector picks its drafts from its own
+// transition scores, so there is none to list. That is the format's third
+// shape, and a parser that accepts only rows - 1 and rows refuses every line
+// such an arm writes (tools/mtp_width_replay.py does not price a width policy
+// over it - the chain has no probability to price).
+//
 // Device-free so the format is testable without a card and shared by both
 // sides: tests/test_mtp_trace.cpp renders records and checks them against
 // tests/python/fixtures/mtp_trace_lines.txt; tests/python/
@@ -64,7 +71,7 @@ struct MtpTraceRound {
     int                rows      = 0;     // rows verified: 1 + drafts
     int                accepted  = 0;     // drafts the walk kept
     int                nmax      = 0;     // the draft ceiling this round (min(--llama-mtp, budget - 1))
-    double             min_p     = 0.0;   // the unit's --llama-mtp-min-p
+    double             min_p     = 0.0;   // the unit's floor: --llama-mtp-min-p (head) or --llama-dflash-min-p (drafter)
     std::vector<float> probs;             // kept drafts, then the floor's stopping draft
     double             t_propose_ms = 0.0;
     double             t_verify_ms  = 0.0;
@@ -76,6 +83,18 @@ struct MtpTraceRound {
 inline bool mtp_trace_on() {
     const char* f = std::getenv("ARCINT_MTP_TRACE");
     return f != nullptr && f[0] != '\0';
+}
+
+// Does this round write its record? The trace switch is the only condition:
+// the drafter's kind decides nothing about it. A DFlash drafter's rounds are
+// recorded like the MTP head's, because a pipeline read on per-round overlap
+// reads these lines for every drafting arm (tp/tv/ms and the counts); the
+// guard used to exclude them (mtp_trace_on() && !dflash_), and a DFlash arm
+// then had no per-round record at all. `dflash` names the arm for the caller
+// and is not part of the decision; the unit test drives it true and false.
+inline bool mtp_trace_round_recorded(bool trace_on, bool dflash) {
+    (void) dflash;
+    return trace_on;
 }
 
 // The line without its newline, every value at the precision the parser reads
