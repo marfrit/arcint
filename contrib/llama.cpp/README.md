@@ -13097,7 +13097,7 @@ token is therefore a draw from the target's distribution given the emitted text,
 | 8 | the Markov head in bf16 steps (`raw.to(torch.bfloat16)`, the fold `lm @ hidden_out` held in bf16) | the port's f32 graph, `markov_w2` (the fold) in f32 | the llama.cpp port's numerics; precision moves acceptance only |
 | 9 | one sequence (`max_num_seqs` must be 1) | named lanes draft in one decode | arcint's lanes; the card leg is one lane |
 | 10 | `logits.argmax(dim=-1)`: on an exact tie the first maximum (torch) | the last maximum, in the chain's ARGMAX (ggml's CPU rule; the OpenCL op of 0240 keeps it) and in the host pick (`dspark_pick`, moved to it) | one rule for the drafts and the ids the chain conditions on; an OpenCL op must equal the CPU op it replaces |
-| 11 | `markov_w1` in bfloat16 | F32 (the converter's default since 0240, `--markov-w1`; the bfloat16 widened, exact, 204,859,392 B) | OpenCL takes no BF16 GET_ROWS: a BF16 table stays in host memory and its row is a CPU island every Markov step (0240's measurement) |
+| 11 | `markov_w1` in bfloat16 | F32 (the converter's default since 0240, `--markov-w1`; the bfloat16 widened, exact, 204,859,392 B) | the F32 table keeps the reference's values exact on the card, and the rows above were measured with it. A BF16 table is read on the card too since 0437 (the backend converts it once on upload and holds it as f16, so the hold is f16's range), so `--markov-w1 as-outtype` gives the reference's type at half the bytes |
 
 On an exact tie the drafter takes the highest id where torch's argmax takes the first; the target verifies every draft,
 so the output is unchanged (lossless).
