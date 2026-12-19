@@ -2167,7 +2167,7 @@ index 62a2fc8f2..f7955044f 100644
  
      if (weight_before_ffn) {
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index 47f9914b3..deacf0bf1 100644
+index 47f9914..0c476a7 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
 @@ -1046,6 +1046,11 @@ public:
@@ -2182,8 +2182,19 @@ index 47f9914b3..deacf0bf1 100644
      ggml_tensor * get_layer_inp(int il) const { return t_layer_inp[il]; }
  
      ggml_cgraph  * get_gf()  const { return gf; }
-@@ -1089,6 +1094,7 @@ public:
-     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+@@ -1086,9 +1091,17 @@ public:
+     ggml_tensor * t_embd        = nullptr;
+     ggml_tensor * t_embd_pooled = nullptr;
+     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
+-    ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
++    // the drafter's tap: the hidden state the arch publishes for its nextn or draft graph, [n_embd,
++    // n_outputs] rows, or n_embd_out where the arch keeps its residual stream wide. The site is the
++    // arch graph's own, and where the norm sits is not a family rule: qwen35, qwen35moe, qwen3next,
++    // gemma4, mellum and bailingmoe3 tap after the final output norm, step35, mimo2 and openai_moe
++    // before it, and a hyper-connection trunk the pre-mixer residual (qwen4exp, qwen4exp_loop,
++    // deepseek4). Read the tap where the arch builds it, src/models/<arch>.cpp; this declaration is
++    // not its contract.
++    ggml_tensor * t_h_nextn     = nullptr;
  
      std::vector<ggml_tensor *> t_layer_inp;
 +    std::vector<std::pair<int, ggml_tensor *>> t_route_ids;

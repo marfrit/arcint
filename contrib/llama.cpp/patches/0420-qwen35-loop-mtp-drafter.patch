@@ -36,7 +36,7 @@ index 077fee78..8cb6a912 100644
      ggml_tensor * mm(int il, const char * site, ggml_tensor * x, ggml_tensor * w) const override {
          ggml_tensor * y = graph::mm(il, site, x, w);
 diff --git a/tests/test-qwen35-loop-graph.cpp b/tests/test-qwen35-loop-graph.cpp
-index e13a22b2..3c9b43ca 100644
+index b0ef623..2ff3a89 100644
 --- a/tests/test-qwen35-loop-graph.cpp
 +++ b/tests/test-qwen35-loop-graph.cpp
 @@ -35,6 +35,7 @@
@@ -47,7 +47,7 @@ index e13a22b2..3c9b43ca 100644
  
  #include <cmath>
  #include <cstdio>
-@@ -144,10 +145,13 @@ static std::vector<float> logits(llama_context * ctx, llama_model * model,
+@@ -144,10 +145,14 @@ static std::vector<float> logits(llama_context * ctx, llama_model * model,
      return std::vector<float>(l, l + n);
  }
  
@@ -58,14 +58,15 @@ index e13a22b2..3c9b43ca 100644
 +// The drafter's forward, on a context of the MTP type, driven the way common/speculative.cpp drives
 +// a real one: the trunk publishes its nextn hidden state (llama_set_embeddings_nextn), each draft
 +// row carries that state through llama_batch_ext_set_embd_state, and the MTP graph reads it as
-+// h_nextn. For the looped model the state is the LAST core pass's exit (the tap this patch
-+// records), so the child runs the trunk at the pass count it is asked for first. It runs in a forked
-+// child because an abort in the drafter would end the test binary: the child reports its exit status
-+// (0 = the drafter ran, and the state it read came from the loop).
++// h_nextn. For the looped model that state is the last core pass's stream as the graph publishes it
++// - behind the coda, behind the unadapted tail and behind the final output norm, the tensor the LM
++// head reads (qwen35-loop.cpp) - so the child runs the trunk at the pass count it is asked for
++// first. It runs in a forked child because an abort in the drafter would end the test binary: the
++// child reports its exit status (0 = the drafter ran, and the state it read came from the loop).
  static int mtp_child(const std::string & path, const std::vector<llama_token> & tok,
                       const char * passes) {
      fflush(nullptr);   // the child inherits the buffer; without this the banner prints again on abort
-@@ -181,15 +185,54 @@ static int mtp_child(const std::string & path, const std::vector<llama_token> &
+@@ -181,15 +186,54 @@ static int mtp_child(const std::string & path, const std::vector<llama_token> &
          cp.n_seq_max = 1;
          cp.n_threads = 1;
          cp.n_threads_batch = 1;
@@ -123,30 +124,52 @@ index e13a22b2..3c9b43ca 100644
          llama_model_free(m);
          _exit(ok ? 0 : 5);
      }
-@@ -606,6 +649,27 @@ static void test_mtp_head(void) {
+@@ -607,6 +651,49 @@ static void test_mtp_head(void) {
          prev = l;
      }
  
-+    // The other half of R7, at the module and not only at the graph: the tap is the LAST core pass's
-+    // exit. Pass 0 is the stock core on the same prompt, so its exit cannot depend on T; the last
-+    // pass's exit can. Same bits at T=1 and T=3 would mean the head reads pass 0.
++    // R7 at the module, in two arms: "the tap moved" and "the tap reads the wrong value" are different
++    // defects, and only the pair pins the site.
++    //
++    // (a) which node. The trunk publishes the state that stands behind the coda, behind the unadapted
++    // tail and behind the final output norm - the same tensor the LM head reads (qwen35-loop.cpp:
++    // `build_norm(model.output_norm)` after the coda loop, assigned to t_h_nextn and to res->t_embd) -
++    // so at every pass count the nextn rows must equal the embeddings rows, bit for bit. A tap read at
++    // the last core pass's exit (before the coda), at the tail's input, at one block's output, or
++    // before the final norm cannot equal the post-norm state the head reads.
++    //
++    // (b) which pass. Pass 0 is the stock core on the same prompt, so its exit cannot depend on T; the
++    // last pass's exit can. Same bits at T=1 and T=3 would mean the head reads pass 0.
++    llama_set_embeddings(cl.ctx, true);
 +    llama_set_embeddings_nextn(cl.ctx, true, false);
 +    std::vector<float> tap1, tap3;
-+    for (const int t : { 1, 3 }) {
++    for (const int t : { 1, 2, 3, 8 }) {
 +        g_log.clear();
 +        CHECK(!run_pass(cl.ctx, live.model, tok, t).empty(), "the trunk did not run at T=%d with the tap on", t);
 +        const float * h = llama_get_embeddings_nextn(cl.ctx);
++        const float * e = llama_get_embeddings(cl.ctx);
 +        CHECK(h != nullptr, "the looped trunk published no nextn state at T=%d", t);
-+        if (!h) {
++        CHECK(e != nullptr, "the trunk published no embeddings at T=%d, so the site arm cannot run", t);
++        if (!h || !e) {
 +            continue;
 +        }
 +        const size_t n = tok.size() * (size_t) llama_model_n_embd_out(live.model);
-+        (t == 1 ? tap1 : tap3).assign(h, h + n);
++        const std::vector<float> tap(h, h + n), embd(e, e + n);
++        const size_t at = first_diff(tap, embd);
++        CHECK(bits_equal(tap, embd), "T=%d: the tap is not the state the LM head reads - %zu of %zu "
++              "values differ, first at %zu (%g against %g): a tap at the last core pass's exit, at the "
++              "tail's input, at one block's output or before the final norm is some other node",
++              t, n_diff(tap, embd), tap.size(), at,
++              at < tap.size() ? tap[at] : 0.0f, at < embd.size() ? embd[at] : 0.0f);
++        if (t == 1 || t == 3) {
++            (t == 1 ? tap1 : tap3) = tap;
++        }
 +    }
 +    CHECK(!tap1.empty() && tap1.size() == tap3.size(), "the nextn state is missing at one pass count");
 +    CHECK(!bits_equal(tap1, tap3), "the drafter's tap is identical at T=1 and T=3: the head reads pass "
 +          "0's exit and not the last core pass's");
 +    llama_set_embeddings_nextn(cl.ctx, false, false);
++    llama_set_embeddings(cl.ctx, false);
 +
      for (const char * t : { "1", "3" }) {
          const int st = mtp_child(model_path("loop") + ".gguf", tok, t);

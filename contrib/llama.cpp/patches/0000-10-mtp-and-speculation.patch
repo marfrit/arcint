@@ -18,7 +18,7 @@ index 66e32c555..5a5d53a24 100644
      LLAMA_API struct llama_sampler * llama_sampler_init_top_p      (float   p, size_t min_keep);
  
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 2c9012883..4aa601387 100644
+index 2c90128..685e46d 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -1820,11 +1820,32 @@ const char * llama_context_slot_loan_state(llama_context * ctx) {
@@ -62,7 +62,17 @@ index 2c9012883..4aa601387 100644
  
      const uint32_t n_outputs_all = balloc->get_n_outputs();
  
-@@ -3192,6 +3214,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2977,7 +2999,8 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
+         }
+     }
+ 
+-    // extract nextn embeddings (hidden state before the final output norm)
++    // extract nextn embeddings: the arch's drafter tap, read exactly as the arch published it
++    // (t_h_nextn in llama-graph.h - the site, and with it the norm, belongs to the arch graph)
+     if (embd_nextn.data && t_h_nextn && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE) {
+         ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn);
+         GGML_ASSERT(backend_h != nullptr);
+@@ -3192,6 +3215,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
          t_compute_start_us = ggml_time_us();
      }
      n_queued_tokens += n_tokens_all;
@@ -70,7 +80,7 @@ index 2c9012883..4aa601387 100644
  
      output_swaps.clear();
      embd_batch_idxs.clear();
-@@ -3500,7 +3523,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -3500,7 +3524,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
              const int64_t offset = masked ? n_outputs_prev  : n_tokens_prev;
  
              // the device buffer replaces the host extraction, see build_h_nextn_dev()
@@ -79,7 +89,7 @@ index 2c9012883..4aa601387 100644
                  ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn);
                  GGML_ASSERT(backend_h != nullptr);
  
-@@ -3524,7 +3547,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -3524,7 +3548,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
              const auto stride = n_vocab;
  
              // async copy the sampling data from the backend to the host
@@ -97,7 +107,7 @@ index 2c9012883..4aa601387 100644
              copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
              copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
              copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
-@@ -4141,6 +4173,7 @@ ggml_status llama_context::graph_compute(
+@@ -4141,6 +4174,7 @@ ggml_status llama_context::graph_compute(
  
      copy_experts.reset();
  
@@ -105,7 +115,7 @@ index 2c9012883..4aa601387 100644
      auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
      if (status != GGML_STATUS_SUCCESS) {
          LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
-@@ -5294,6 +5327,7 @@ void llama_context::opt_epoch_iter(
+@@ -5294,6 +5328,7 @@ void llama_context::opt_epoch_iter(
          const uint32_t n_tokens_all = balloc->get_n_tokens();
  
          n_queued_tokens += n_tokens_all;
@@ -113,7 +123,7 @@ index 2c9012883..4aa601387 100644
  
          embd_seq.clear();
  
-@@ -5764,6 +5798,10 @@ bool llama_supports_embd_row(const llama_context * ctx) {
+@@ -5764,6 +5799,10 @@ bool llama_supports_embd_row(const llama_context * ctx) {
      return ctx->supports_embd_row();
  }
  
@@ -152,6 +162,19 @@ index 171e53810..263ec967e 100644
  
      // env: LLAMA_GRAPH_REUSE_DISABLE
      bool graph_reuse_disable = false;
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index 8577e64..8ee01dc 100644
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -36,7 +36,7 @@ struct llama_cparams {
+     float yarn_beta_slow;
+ 
+     bool embeddings;
+-    bool embeddings_nextn;        // also extract the hidden state before the final output norm
++    bool embeddings_nextn;        // also extract the arch's drafter tap, as published (t_h_nextn)
+     bool embeddings_nextn_masked; // extract for only rows where batch.logits != 0
+     bool causal_attn;
+     bool offload_kqv;
 diff --git a/src/llama-ext.h b/src/llama-ext.h
 index 2dbe9fa2d..fc7e32d96 100644
 --- a/src/llama-ext.h
