@@ -1,7 +1,5 @@
 arcint (1.9.6-1) trixie; urgency=medium
 
-  * FIX (diagnostics): the H-A hook reports only the checks that compare rows,
-    and the CPU repro bypass no longer covers the --llama-mtp guard.
   * FIX (OpenCL): the seven exempted launch sites carry their ftrace hook; the
     GDN glue's fusion has its catalogue row and the exact-count rule covers it.
   * FIX (tests): the q/knorm+IMROPE cell pins the resolved default, the FA delay
