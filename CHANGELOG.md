@@ -70,6 +70,10 @@ every `kernels/*.cl` of the applied tree and fails when two definitions of one n
 the cell that would have caught the duplicate above.
 FIX (docs): the 1.9.5 section of this file exists at the tag instead of "Unreleased", and the q8_mc line says the
 switch's arm is the slower one.
+FIX (config): `--lane-ctx` is refused at the start, with the reason and the patch that owns it. The named-lane mode
+turns on llama.cpp's unified KV pool, and that pool is the known issue: patch 0119's slot collision, the same wrong text
+for every prompt. One context (`--n-ctx`) and equal lanes (`--parallel N`) are unchanged, and the stub keeps its lanes —
+that is where the device-free lane cells run.
 
 ## 1.9.5 — 2026-12-17
 

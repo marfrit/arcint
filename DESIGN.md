@@ -810,15 +810,21 @@ the page cache: an IQ3_XXS "28 t/s" was warm pages, 4-5 t/s from ZFS,
 
 ### 3.10 Lanes and two cards
 
-- **Named lanes** (`--served-model-name A,B --lane-ctx CA,CB`): one process,
-  one copy of the weights, a context per lane, one unified KV pool in which
-  each lane attends over its own window of cells (0026, 0029). With both
-  lanes decoding, a step combiner drafts for both in one MTP loop and
-  verifies both in one `llama_decode` (0028): 21.6 + 21.7 t/s against 15.9 +
-  15.8 taking turns (dense agent, MTP 5, `measured-here`). Recurrent state
-  and checkpoints stay per lane. Flash-Next's indexed memory refuses
-  windows. The production agent runs one lane: the two-lane test drive of
-  2026-10-08 ended because a lane slowed with the other's pool fill before
+- **Named lanes** (`--served-model-name A,B --lane-ctx CA,CB`) — **known-broken,
+  refused at the start.** The mode's unified KV pool answers the *same* wrong
+  text for every prompt (patch 0119's slot collision, measured on the CPU
+  backend; the known-issue entry is `CHANGELOG.md` 1.9.4 and `README.md`
+  "Known limits"), so `src/config.cpp` refuses `--lane-ctx` at the start rather
+  than serving it, and the numbers in this bullet are the runs made **before**
+  the defect was found — not a description of what this build serves. As
+  designed: one process, one copy of the weights, a context per lane, one
+  unified KV pool in which each lane attends over its own window of cells
+  (0026, 0029). With both lanes decoding, a step combiner drafts for both in
+  one MTP loop and verifies both in one `llama_decode` (0028): 21.6 + 21.7 t/s
+  against 15.9 + 15.8 taking turns (dense agent, MTP 5, `measured-here`).
+  Recurrent state and checkpoints stay per lane. Flash-Next's indexed memory
+  refuses windows. The production agent runs one lane: the two-lane test drive
+  of 2026-10-08 ended because a lane slowed with the other's pool fill before
   0026 (`docs/campaigns/lanes-agent-subagent.md` (on the `qfndev` branch)).
 - **Two cards** (`--device GPU.0,GPU.1 --llama-layer-split K`): layers
   [0, K) on the first card, [K, n_layer) and the output head on the second,

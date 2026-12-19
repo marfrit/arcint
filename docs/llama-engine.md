@@ -865,7 +865,20 @@ batches break:
 The same count of perfect runs; the arms differ by the one 5/10 run. The
 T=0 cell is one case flipping with the batch layout.
 
-## Two lanes (`--served-model-name A,B --lane-ctx CA,CB`)
+## Two lanes (`--served-model-name A,B --lane-ctx CA,CB`) — known-broken, refused at the start
+
+> **Do not read this section as a recommendation.** Named lanes turn on
+> llama.cpp's unified KV pool, and on this series that pool produces **wrong
+> output**: the *same* garbage for every prompt (measured on the CPU backend).
+> The defect is patch 0119's slot collision and is older than this series, so
+> every build back to before 1.9.3 shows it. `--lane-ctx` is therefore
+> **refused at the start** — a start with it exits with the reason, it is not a
+> supported configuration. The known-issue entry is `CHANGELOG.md` (1.9.4) and
+> `README.md` ("Known limits"); one lane (`--n-ctx`) or equal lanes
+> (`--parallel N`) are unaffected. Everything from here to the next heading is
+> the record of what was **measured before the defect was found** — the
+> throughput and KL rows below are those runs' numbers, not a description of
+> what a start of this build serves.
 
 One process and one copy of the weights serve lanes of different context:
 `--served-model-name qwen3.8-agent,qwen3.8-subagent --lane-ctx 131072,32768`

@@ -198,9 +198,11 @@ std::string usage_text() {
         "                            the first; unknown: 404)\n"
         "  --lane-ctx CA,CB          each named lane's context, paired with\n"
         "                            --served-model-name A,B by index; multiples of\n"
-        "                            256, at most 4 lanes. The lanes share one KV pool\n"
-        "                            of their sum (llama.cpp's kv_unified); --parallel\n"
-        "                            and --n-ctx follow from them\n"
+        "                            256, at most 4 lanes. The lanes would share one KV\n"
+        "                            pool of their sum (llama.cpp's kv_unified). REFUSED\n"
+        "                            at the start, except with --stub: the mode\n"
+        "                            produces wrong output on every prompt (the release\n"
+        "                            record's known issue; patch 0119's slot collision)\n"
         "  --parallel N              number of lanes (default: 1)\n"
         "  --queue-timeout S         seconds a request waits for a lane before a 503\n"
         "                            with the lane's free count (default: 0, refuse at\n"
@@ -1232,6 +1234,21 @@ ArgParse parse_args(int argc, char** argv, Config& cfg) {
         return fail("--embedding with named lanes (--served-model-name A,B --lane-ctx CA,CB): the lanes share one KV "
                     "pool (llama.cpp's kv_unified), and a pooled row read from a shared pool is not the row a lane "
                     "of its own answers; serve the embeddings from a unit with one context (--n-ctx)");
+
+    // Named lanes select llama.cpp's unified KV pool (cp.kv_unified, exec/backend_llama.cpp),
+    // and on this series that pool is the known defect: patch 0119's slot collision, so a lane
+    // reads cells another lane's step wrote and the mode answers the same wrong text for every
+    // prompt (the release record's known issue, measured on the CPU backend). The shape checks
+    // above still tell a malformed start what is malformed, and --embedding keeps its own
+    // reason; a well-formed named-lane start is refused here rather than served wrong, because
+    // nothing on the path to the answer is right. The stub has no pool to share and keeps its
+    // lanes: the device-free suites drive the lane surface through it.
+    if (!cfg.stub && cfg.named_lanes())
+        return fail("--lane-ctx (named lanes: one unified KV pool) is not a supported configuration in this "
+                    "build: the mode produces wrong output, the same garbage for every prompt (the release "
+                    "record's known issue, measured on the CPU backend), because of the slot collision in "
+                    "patch 0119, which is older than this series. Serve one context (--n-ctx) or equal lanes "
+                    "(--parallel N)");
 
     // --llama-dory-max-loops (contrib/llama.cpp 0118): a refusal here, never a quiet fallback to the
     // unit's count. That the library has the symbol, that the model is a 'dory' one and that

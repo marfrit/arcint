@@ -44,7 +44,8 @@
   KNOWN ISSUE: named lanes (--lane-ctx, unified KV) produce wrong output on this
   and earlier builds (CPU backend measured: identical garbage across prompts);
   do not use --lane-ctx. The defect is patch 0119's slot collision, older than
-  1.9.3's series. Default starts (--parallel/single lane) unaffected.
+  1.9.3's series. 1.9.6 refuses the flag at the start, with that reason. Default
+  starts (--parallel/single lane) unaffected.
   FASTER GPT-OSS 20B prompt: Q and P as two f16 halves (GGML_OPENCL_FA_DPAS_64=x2, the default; KL 0.0249 against 0.0264, the prompt
   1 % slower). CHANGE
   a cut tool call is marked incomplete on the chat route (--tool-call-cut item, its default), the Harmony call block's
@@ -289,11 +290,11 @@
   model field picks the lane as the generation routes do.
 - --served-model-name NAME sets the id /v1/models and /props report. The
   model object carries id, n_ctx (running), n_ctx_train, quant, lanes.
-- Named lanes: --served-model-name A,B --lane-ctx CA,CB serves lanes of
+- Named lanes: --served-model-name A,B --lane-ctx CA,CB would serve lanes of
   different context from one process and one KV pool of their sum
   (kv_unified, a cell window per lane). NOT usable in 1.9.4: --lane-ctx is the
-  known issue (wrong output on this and earlier builds), so run one lane.
-  The model field picks the lane
+  known issue (wrong output on this and earlier builds), so run one lane; 1.9.6
+  refuses the flag at the start. The model field picks the lane
   (empty or the canonical id: the first; unknown: 404); the 400 quotes that
   lane's context; a busy lane is a 503 for itself after --queue-timeout
   (DESIGN 4.2, amended 2026-10-07).
@@ -500,7 +501,7 @@ exists). Moving the pin: contrib/llama.cpp/README.md "Moving the pin".
   needs a build configured with -DARCINT_TLS=ON (the default build refuses the
   flags and does not link OpenSSL).
 - --served-model-name NAME[,NAME2] with --lane-ctx CA,CB (named lanes are
-  1.9.4's known issue: do not use --lane-ctx); --parallel N;
+  1.9.4's known issue: do not use --lane-ctx; the start refuses it); --parallel N;
   --n-ctx N (default the smaller of 32,768 and the trained context);
   --queue-timeout S; --prefill-chunk N; --prefill-ubatch N (n_ubatch, default 512).
 - --chat-template-file PATH: the file's jinja text replaces the GGUF's embedded

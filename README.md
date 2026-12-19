@@ -603,10 +603,11 @@ service's production flags, Flash-Next's expert cache included
 
 - A prompt longer than the context is refused with HTTP 400 and the
   numbers; arcint never truncates or shifts a conversation (DESIGN §3.8).
-- Named lanes (`--served-model-name A,B --lane-ctx CA,CB`) serve two names
-  with their own contexts from one copy of the weights; the request's
-  `model` field picks the lane. In 1.9.4 `--lane-ctx` is the known issue
-  (wrong output; see "Read first" below): do not use it.
+- Named lanes (`--served-model-name A,B --lane-ctx CA,CB`) would serve two
+  names with their own contexts from one copy of the weights, with the
+  request's `model` field picking the lane. The mode produces wrong output
+  (the known issue, see below) and 1.9.6 refuses `--lane-ctx` at the start:
+  do not use it; one context (`--n-ctx`) or equal lanes (`--parallel N`).
 - Speculative decoding drafts with the model's own MTP head. A DFlash2
   drafter is opt-in (`--llama-dflash-gguf`, [docs/llama-engine.md](docs/llama-engine.md)):
   on the dense agent it is faster on short code answers, slower on prose
@@ -813,7 +814,8 @@ service's production flags, Flash-Next's expert cache included
   (one-sided Fisher p=0.825), mean 8.20 against 8.00 cases a run -- not significantly worse. **Known
   issue:** named lanes (`--lane-ctx`, which turn on llama.cpp unified KV) produce wrong output on this
   and earlier builds (measured on the CPU backend: identical garbage across prompts); do not use
-  `--lane-ctx`. The defect is patch 0119's slot collision, older than 1.9.3's series, so 1.9.3 and
+  `--lane-ctx`. From 1.9.6 the flag is refused at the start, with that reason. The defect is patch
+  0119's slot collision, older than 1.9.3's series, so 1.9.3 and
   earlier show it too. Default starts (`--parallel`/single lane) are unaffected.
   `GGML_OPENCL_MV_Q8_ROWSPLIT=0`.
 - **Inkling 2 is served again in 1.9.1** (1.9.0 refused it at load; patch 0365 gives the indexed attention op one
