@@ -69,9 +69,10 @@ constexpr size_t kDflashPrefillRows = 2560;
 
 // ARCINT_DFLASH_FEAT_DEV: the target's layer features handed to the drafter through the layer input device
 // buffer (llama_set_embeddings_layer_inp_dev + llama_batch_ext_add_embd_row) instead of host copies.
-// Default off until the card CHECK and greedy token parity pass; an explicit 0 stays the host fallback.
+// Default on since the B70 CHECK (184 rows, 0 mismatches, tolerance 0) and host-vs-dev greedy parity
+// (identical 420 B) passed; an explicit 0 stays the host fallback (the CHECK reference).
 #ifndef ARCINT_DFLASH_FEAT_DEV_DEFAULT
-#define ARCINT_DFLASH_FEAT_DEV_DEFAULT 0
+#define ARCINT_DFLASH_FEAT_DEV_DEFAULT 1
 #endif
 
 class LlamaDflash final : public LlamaSpec {
