@@ -1342,18 +1342,10 @@ ArgParse parse_args(int argc, char** argv, Config& cfg) {
             card_only += ", --llama-expert-cache (-mib, -profile, -save)";
         if (cfg.llama_dory_loops > 0 || !cfg.llama_dory_kv.empty() || cfg.llama_dory_max_loops > 0)
             card_only += ", --llama-dory-loops/-kv/-max-loops";
-        // Diagnostic bypass, for the CPU repro of the dflash speculative-rollback
-        // hypothesis: the dflash drafter terms of this guard are skipped so a
-        // --llama-dflash start on the CPU backend can be traced. It covers dflash
-        // only -- every --llama-mtp flag below is still refused -- and it is not a
-        // supported configuration: restoring the two dflash terms and the dflash
-        // half of the message makes the rule uniform again.
-        constexpr bool cpu_repro_dflash = true;
         if (cfg.llama_mtp > 0 || !cfg.llama_mtp_vocab.empty() || !cfg.llama_mtp_gguf.empty() ||
             cfg.llama_mtp_min_p > 0.0 || cfg.llama_mtp_policy || !cfg.llama_mtp_cost_seed.empty() ||
-            cfg.llama_mtp_depth_max > 0 ||
-            (!cpu_repro_dflash && (cfg.llama_dflash_on() || cfg.llama_dflash > 0)))
-            card_only += ", --llama-mtp (a drafter on the card)";
+            cfg.llama_mtp_depth_max > 0 || cfg.llama_dflash_on() || cfg.llama_dflash > 0)
+            card_only += ", --llama-mtp / --llama-dflash (a drafter on the card)";
         if (cfg.tts || !cfg.tts_profiles.empty() || cfg.tts_lang != "de" || cfg.tts_gen_device != "gpu")
             card_only += ", --tts (-profiles, -lang, -gen-device)";
         if (!card_only.empty())

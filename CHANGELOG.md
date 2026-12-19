@@ -52,9 +52,6 @@ few-column verify kernel never ran in the configuration it was written for. The 
 `kernel_mul_mv_q8_0_f32_flat_mc_nc` now and the `clCreateKernel` that builds it asks for that name; neither kernel's
 arithmetic changed.
 
-FIX: the H-A diagnostic no longer reports a check it did not run — `check1` was a literal "PASS" beside one real
-comparison; the line now carries only the checks that compared rows and says `no-rows-compared` when none did, and the
-CPU repro bypass no longer swallows the `--llama-mtp` guard (it covers the dflash terms only, as its message says).
 FIX (OpenCL): the seven launch sites the attribution cell had exempted now carry their ftrace hook and the exemption is
 gone; the GDN glue's fusion has its catalogue row (its chain and its downgrade fact), so the catalogue's exact-count
 rule covers it instead of a blanket exemption.

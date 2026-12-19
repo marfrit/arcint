@@ -965,16 +965,13 @@ TEST(config_embedding_needs_one_lane) {
 // --device CPU has no card to place anything on, so the flags that place
 // something there or run a card kernel are refused -- at the start, naming the
 // flag, rather than silently unhonoured at the load. On a card they stay legal.
-// The one exception is --llama-dflash, and it is a diagnostic bypass in
-// src/config.cpp (the CPU repro of the speculative-rollback hypothesis), not a
-// configuration: its row sits below the table, and --llama-mtp keeps every one
-// of its flags in it.
 TEST(config_device_cpu_refuses_card_only_flags) {
     const std::vector<std::vector<const char*>> cpu_refused{
         {"--device", "CPU", "--llama-dory-loops", "2"},
         {"--device", "CPU", "--llama-dory-kv", "last_loop"},
         {"--device", "CPU", "--llama-dory-max-loops", "2"},
         {"--device", "CPU", "--llama-mtp", "2"},
+        {"--device", "CPU", "--llama-dflash", "7", "--llama-dflash-gguf", "/m/d.gguf"},
         {"--device", "CPU", "--llama-mtp", "2", "--llama-mtp-vocab", "/m/vocab.bin"},
         {"--device", "CPU", "--llama-mtp", "2", "--llama-mtp-gguf", "/m/mtp.gguf"},
         {"--device", "CPU", "--llama-mtp", "2", "--llama-mtp-min-p", "0.5"},
@@ -995,13 +992,6 @@ TEST(config_device_cpu_refuses_card_only_flags) {
         const ArgParse r = run(args, cfg);
         CHECK(!r.ok);
         CHECK(r.error.find("--device CPU") != std::string::npos);
-    }
-    // the bypassed dflash start: accepted on the CPU while the diagnostic bypass
-    // in src/config.cpp stands, and back in cpu_refused above once it is removed
-    {
-        Config cfg;
-        CHECK(run({"--gguf", "/m/q.gguf", "--device", "CPU", "--llama-dflash", "7",
-                   "--llama-dflash-gguf", "/m/d.gguf"}, cfg).ok);
     }
     // the same flags on a card, and a CPU start without them
     {
