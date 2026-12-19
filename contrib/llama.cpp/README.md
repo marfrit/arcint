@@ -12768,8 +12768,14 @@ What each patch carries:
    the draw needs the verifier's dense-`q` lookup, which the pin does not have (upstream added it
    during #32218's review after a 4e10-comparison stall). With this port a positive temperature drafts
    the argmax chain. **Open, the operator's call** before any sampled serving.
-2. **Host features only.** Upstream can read the target's layer inputs from a device buffer
-   (`embd_row`); the pin has only the host copy, as its other DFlash drafters use.
+2. **The taps' transport** (was: host features only). Upstream reads the target's layer inputs from the
+   target's device buffer (`embd_row`) and the pin carries that path — `llama_set_embeddings_layer_inp_dev`,
+   `llama_batch_ext_add_embd_row`, `llama_supports_embd_row`, `src/models/dflash.cpp`'s `build_inp_target_features`;
+   its own `common/speculative.cpp`:1125-1136, :1225-1244 uses it. The port reads them there too, and keeps the host
+   copy as the fallback: the buffer holds the enabled layers in ascending layer id order while a drafter's input row
+   is its taps in the GGUF's order, so an unsorted tap list keeps the host path, and so does a drafter whose backends
+   cannot read the buffer (a draft on another device than the target's output). Same tensors either way, so the taps'
+   values are unchanged.
 3. **The mask flag** is `p1 := the sequence's lowest position in the ubatch` in the sliding-window
    test, not upstream's "reuse the first token's row". For a contiguous non-causal block the two are
    the same mask (`inferred`).
@@ -13090,7 +13096,7 @@ token is therefore a draw from the target's distribution given the emitted text,
 | 1 | verification by vLLM's rejection sampler (`standard`; `block` opt-in, `INKLING2_DSPARK_VERIFICATION`) | the sample-and-compare walk (`verify_walk.h`) | the same distribution and the same acceptance probability `p(d)` for a one-hot proposal (above); arcint's walk is the one every drafter uses. `block` verification (a joint acceptance over the block) is not ported |
 | 2 | draft sampling `greedy` by default, `probabilistic` (top-k draws, `INKLING2_DRAFT_SAMPLE_TOPK`) opt-in; its coding-agent profile serves probabilistic + block verification at width 3 | greedy only | the llama.cpp port drafts greedily in-graph (the chain conditions on argmax) and the pin has no verifier that reads a draft distribution `q`; porting #32218's probabilistic drafting is the operator's open question. Lossless either way; at temperature 1.0 greedy drafts accept less than probabilistic ones would (not measured) |
 | 3 | adaptive width (`INKLING2_DSPARK_ADAPTIVE`, a 0.75 confidence cut, requires probabilistic proposals), shortlist (`INKLING2_DSPARK_SHORTLIST`), FP8 global drafter KV (`INKLING2_DRAFT_FP8_GLOBAL`): all opt-in, off by default | not ported | the defaults are matched; each is an opt-in of the reference |
-| 4 | the taps stay on the device (`store()` on the GPU tensors) | the taps go to the host (`llama_get_embeddings_layer_inp`, 4 x 2,304 floats = 36 KiB a token) and back as an embedding batch; the f_rnn rows come back near the end only | libllama's drafter interface is a second context fed by embedding batches (DFlash2's path); a device path needs new libllama API. Its price is the card leg's prefill row |
+| 4 | the taps stay on the device (`store()` on the GPU tensors) | the taps are read where the target wrote them: its layer input device buffer, the injection batch naming their rows there (`llama_batch_ext_add_embd_row`); host copies are the fallback for an unsorted tap list or a drafter that cannot read the buffer. The f_rnn rows come back near the end only | the pin's libllama keeps the enabled layer inputs in that buffer and `llama_supports_embd_row` says whether a draft context can read it; the port had used the host copy |
 | 5 | rejected rows are overwritten in place: position-indexed rings for the drafter and the target's conv state (`attention_prep.sycl`), no rollback | the drafter's K/V of rejected positions are removed (`seq_rm`), the f_rnn ring is cut, the target rolls back through its `n_rs_seq` snapshots (0217) | the pin's memory model; the result is the same state. The snapshots cost a write a verify row: the card leg's verify ms |
 | 6 | the drafter's forward replayed as an XPU graph (`INKLING2_DSPARK_GRAPH`) | OpenCL launches in order, no replay | the installed OpenCL runtime has no command buffers (`flash-next-llama-engine` record); the drafter's launches are part of the propose ms the leg reports |
 | 7 | the f_rnn ring holds 16 positions (64 with the ring prefix cache) | 9 (`block + 1`, 0216's) | keyed by position either way; a draft reads one row, `pos0 - 1` |
@@ -13207,7 +13213,11 @@ removes the island either way.
 
 **The anchor's row stays on the CPU**: the block graph's first split reads the target's
 input-layer `token_embd` (host memory by llama.cpp's input-layer rule, `llama-model.cpp`), which waits on no device
-work and costs a 2,304-float dequantization and a 9 KiB upload.
+work and costs a 2,304-float dequantization and a 9 KiB upload. A device-side form is not arcint's to make: the input
+layer's buffer list is the CPU list for every model in the loader (`load_tensors`, `pimpl->dev_input`), and the loader
+skips a `tensor_buft_overrides` match for it, so it takes either llama.cpp placing a drafter's `tok_embd` (or a
+device copy of it) where the block runs, or the block's graph taking the anchor row as an embedding entry in an
+otherwise token batch — `graph_dflash` refuses a mixed token/embd ubatch (`ASSERT_EMBD_OR_TOKEN`).
 
 ## 0241-dspark-shortlist.patch
 

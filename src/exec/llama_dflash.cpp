@@ -13,7 +13,11 @@
 //   five rows of n_embd a token) are concatenated per token and decoded into
 //   the draft context as an embedding batch at the tokens' positions: the
 //   drafter writes them into its cache as K/V ("KV injection",
-//   dflash.cpp:844-916);
+//   dflash.cpp:844-916); where the target writes those layer inputs into its
+//   device buffer and the drafter can read it (llama_supports_embd_row), the
+//   batch names their rows there instead and nothing of them crosses the host
+//   (llama_batch_ext_add_embd_row), which is how the pin's own draft-dflash
+//   reads them (common/speculative.cpp:1125-1136, :1225-1244);
 // - a draft is one drafter decode of [id_last, mask x N] at pos0..pos0+N,
 //   non-causal over the injected context and the block (dflash.cpp:953-1045)
 //   with the target's LM head; the DFlash2 selector packs each position's
@@ -28,7 +32,8 @@
 // (carried_state).
 // Beyond the reference: a prefill injects only the prompt rows the drafter's
 // window and the prefill's checkpoints need (kDflashPrefillRows,
-// prefill_plan).
+// prefill_plan), and a decode whose rows are all outside the plan has the
+// target extract no layer inputs at all (set_features).
 #include "exec/llama_spec.h"
 
 #ifdef ARCINT_LLAMA
@@ -44,6 +49,7 @@
 #include <vector>
 
 #include "exec/dflash_mask.h"
+#include "exec/dflash_plan.h"
 #include "exec/dflash_walk.h"
 #include "exec/ftrace_phase.h"
 #include "exec/spec_state.h"
@@ -209,6 +215,18 @@ public:
         llama_set_embeddings_nextn(ctx_dft_, true, /*masked=*/false);
         for (uint32_t id : layers_) llama_set_embeddings_layer_inp(ctx_tgt, id, true);
         llama_set_embeddings_layer_inp_hc_mixed(ctx_tgt, llama_model_dflash_hc_mixed(llama_get_model(ctx_dft_)));
+        // Where the taps are read: the target can keep the layer inputs in a device buffer and the drafter read
+        // its rows there (the pin's llama_batch_ext_add_embd_row), so nothing of them crosses the host. Its rows
+        // are the enabled layers in ascending layer id order, the drafter's input row is them in this GGUF's
+        // order, so the two agree only when the ids ascend (common/speculative.cpp:1125-1136 makes the same
+        // condition). Otherwise, or without a backend that can read the buffer, the rows stay host copies.
+        const bool ascending = std::adjacent_find(layers_.begin(), layers_.end(),
+                                                  [](uint32_t a, uint32_t b) { return a >= b; }) == layers_.end();
+        if (ascending) {
+            llama_set_embeddings_layer_inp_dev(ctx_tgt, true);
+            use_dev_ = llama_supports_embd_row(ctx_dft_);
+            if (!use_dev_) llama_set_embeddings_layer_inp_dev(ctx_tgt, false);
+        }
         bt_ = llama_batch_ext_init(ctx_tgt);
         bd_ = llama_batch_ext_init(ctx_dft_);
         if (bt_ == nullptr || bd_ == nullptr) {
@@ -220,8 +238,9 @@ public:
         std::string ls;
         for (uint32_t id : layers_) ls += (ls.empty() ? "" : ",") + std::to_string(id);
         log::info("dflash", "DFlash2 drafter: %d drafts a block of %d, top-%d selector, target layer inputs %s, "
-                            "window %d, %s attention, p_min %.2f; draft context of n_ctx %u (its cache holds the window), ubatch %d",
-                  n_draft_, block, top_k_, ls.c_str(), n_swa_, causal ? "causal" : "non-causal",
+                            "read from %s, window %d, %s attention, p_min %.2f; draft context of n_ctx %u (its cache holds the window), ubatch %d",
+                  n_draft_, block, top_k_, ls.c_str(),
+                  use_dev_ ? "the target's device buffer" : "host copies", n_swa_, causal ? "causal" : "non-causal",
                   static_cast<double>(min_p_), llama_n_ctx(ctx_dft_), n_ubatch_dft_);
 #if ARCINT_DFLASH_RED != 0
         log::warn("dflash", "THIS BUILD IS THE DFLASH RED CASE %d (ARCINT_DFLASH_RED): not for serving", ARCINT_DFLASH_RED);
@@ -230,6 +249,9 @@ public:
 
     ~LlamaDflash() override {
         if (ctx_tgt_ != nullptr) {
+            // the last injection's read of the target's layer input buffer is on this queue: it goes before the buffer
+            if (ctx_dft_ != nullptr) llama_synchronize(ctx_dft_);
+            llama_set_embeddings_layer_inp_dev(ctx_tgt_, false);
             for (uint32_t id : layers_) llama_set_embeddings_layer_inp(ctx_tgt_, id, false);
             llama_set_embeddings_layer_inp_hc_mixed(ctx_tgt_, false);
         }
@@ -261,6 +283,14 @@ public:
                 llama_batch_ext_set_pos(bt_, idx, &p);
                 if (parts[k].all_logits) llama_batch_ext_set_output_logits(bt_, idx, true);
             }
+        // The rows this decode injects: when the plan leaves every part out, the target need not extract any
+        // layer input for it - no device write, no host copy
+        bool any_rows = false;
+        for (size_t k = 0; k < n_parts && !any_rows; ++k) {
+            const SpecPart& p = parts[k];
+            any_rows = dflash_first_row(lanes_[static_cast<size_t>(p.seq)].keep, p.pos, p.n, p.all_logits) < p.n;
+        }
+        set_features(any_rows);
         const int r = llama_process(ctx_tgt_, LLAMA_PROCESS_TYPE_DECODE, bt_);
         if (r != 0) return r;
         size_t off = 0;
@@ -413,9 +443,38 @@ private:
     struct Lane {
         // a prefill's prompt rows the drafter takes, [from, to) ranges
         // (prefill_plan); none planned: every row
-        std::vector<std::pair<size_t, size_t>> keep;
-        uint64_t                               mismatches = 0;   // drafts whose drafter did not end where the target does
+        DflashKeep keep;
+        uint64_t   mismatches = 0;   // drafts whose drafter did not end where the target does
     };
+
+    // The target's extraction of the layers this drafter reads, on or off for the
+    // decode that follows: a decode whose rows the plan drops needs none of it, so
+    // no layer input is written to the device buffer or copied to the host for it.
+    // The device buffer goes with the layers - libllama's graph writes every
+    // enabled layer into it and expects the buffer to hold exactly them
+    // (llm_graph_context::build_layer_inp_dev) - and it is one allocation either
+    // way, so a flip costs the reserve it forces, once a change and not once a
+    // decode (the plan's decisions are monotone over a prefill: out, then in)
+    void set_features(bool on) {
+        if (on == features_on_) return;
+        if (!on && use_dev_) {
+            // the buffer goes with the flag, and this queue is the one that reads it
+            llama_synchronize(ctx_dft_);
+            llama_set_embeddings_layer_inp_dev(ctx_tgt_, false);
+        }
+        for (uint32_t id : layers_) llama_set_embeddings_layer_inp(ctx_tgt_, id, on);
+        if (on && use_dev_) {
+            llama_set_embeddings_layer_inp_dev(ctx_tgt_, true);
+            if (!llama_supports_embd_row(ctx_dft_)) {
+                // the buffer did not come back (an allocation that no longer fits): the host copies still work
+                use_dev_ = false;
+                if (!warned_dev_) log::warn("dflash", "the target's layer input device buffer did not come back: the "
+                                                      "drafter reads its rows from host copies from here on");
+                warned_dev_ = true;
+            }
+        }
+        features_on_ = on;
+    }
 
     // The part's rows (from batch offset `off` of the target's decode) into
     // the drafter at their positions: the target layers' inputs side by side
@@ -425,13 +484,8 @@ private:
     // n_end ends the last, so a part's rows in them are its tail); a
     // verify's are all injected, as the reference injects every row
     int inject(const SpecPart& p, size_t off) {
-        Lane&  ln = lanes_[static_cast<size_t>(p.seq)];
-        size_t i0 = 0;
-        if (!p.all_logits && !ln.keep.empty()) {
-            i0 = p.n;
-            for (const auto& [a, b] : ln.keep)
-                if (b > p.pos && a < p.pos + p.n) i0 = std::min(i0, a > p.pos ? a - p.pos : 0);
-        }
+        Lane&        ln = lanes_[static_cast<size_t>(p.seq)];
+        const size_t i0 = dflash_first_row(ln.keep, p.pos, p.n, p.all_logits);
         if (i0 >= p.n) return 0;
         llama_memory_t  md    = llama_get_memory(ctx_dft_);
         const llama_pos start = static_cast<llama_pos>(p.pos + i0);
@@ -442,29 +496,36 @@ private:
             if (pm >= 0 && start > pm + 1) llama_memory_seq_rm(md, p.seq, -1, -1);
         }
         std::vector<const float*> src(layers_.size());
-        for (size_t k = 0; k < layers_.size(); ++k) {
-            src[k] = llama_get_embeddings_layer_inp(ctx_tgt_, layers_[k]);
-            if (src[k] == nullptr) return -1;
-        }
+        if (!use_dev_)
+            for (size_t k = 0; k < layers_.size(); ++k) {
+                src[k] = llama_get_embeddings_layer_inp(ctx_tgt_, layers_[k]);
+                if (src[k] == nullptr) return -1;
+            }
         const size_t n_rows = p.n - i0;
         const size_t ch     = static_cast<size_t>(n_ubatch_dft_);
         const size_t we     = static_cast<size_t>(n_embd_enc_);
         const size_t wt     = static_cast<size_t>(n_embd_tgt_);
         for (size_t at = 0; at < n_rows; at += ch) {
             const size_t n_chunk = std::min(ch, n_rows - at);
-            feat_.resize(n_chunk * we);
-            for (size_t k = 0; k < layers_.size(); ++k)
-                for (size_t i = 0; i < n_chunk; ++i) {
+            // this injected row's row in the target's batch
+            const auto row_of = [&](size_t i) -> size_t {
 #if ARCINT_DFLASH_RED == 2
-                    const size_t row = off + i0 + at + (n_chunk - 1 - i);   // red case: the rows shuffled (reversed)
+                return off + i0 + at + (n_chunk - 1 - i);   // red case: the rows shuffled (reversed)
 #else
-                    const size_t row = off + i0 + at + i;
+                return off + i0 + at + i;
 #endif
-                    std::memcpy(feat_.data() + i * we + k * wt, src[k] + row * wt, wt * sizeof(float));
-                }
+            };
+            if (!use_dev_) {
+                feat_.resize(n_chunk * we);
+                for (size_t k = 0; k < layers_.size(); ++k)
+                    for (size_t i = 0; i < n_chunk; ++i)
+                        std::memcpy(feat_.data() + i * we + k * wt, src[k] + row_of(i) * wt, wt * sizeof(float));
+            }
             llama_batch_ext_clear(bd_);
             for (size_t i = 0; i < n_chunk; ++i) {
-                const int32_t idx = llama_batch_ext_add_embd(bd_, p.seq, llama_embd{ feat_.data() + i * we, 1, we });
+                const int32_t idx = use_dev_
+                        ? llama_batch_ext_add_embd_row(bd_, p.seq, static_cast<int32_t>(row_of(i)))
+                        : llama_batch_ext_add_embd(bd_, p.seq, llama_embd{ feat_.data() + i * we, 1, we });
                 if (idx < 0) return -1;
                 const llama_pos q      = start + static_cast<llama_pos>(at + i);
                 // an M-RoPE draft reads four positions an embedding row
@@ -520,6 +581,9 @@ private:
     int                   n_ubatch_dft_ = 512;
     int                   n_swa_       = 0;
     llama_token           mask_        = LLAMA_TOKEN_NULL;
+    bool                  use_dev_     = false;   // the drafter reads the target's layer input device buffer
+    bool                  features_on_ = true;    // the target extracts the layers this drafter reads
+    bool                  warned_dev_  = false;
 };
 
 }  // namespace

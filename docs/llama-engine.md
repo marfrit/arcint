@@ -427,9 +427,16 @@ walk and recurrent rollback as MTP. The drafter is llama.cpp's
   Qwen3.8-27B-DFlash2: 6, 20, 34, 48, 62, the checkpoint's ids + 1). After
   every target decode, prompt chunk or verify, those rows go into the
   drafter as an embedding batch at their positions, where it writes them
-  as K/V. At prefill only the last 2,560 prompt rows go in, and the window
-  before each checkpoint the prefill takes (beyond the reference: the
-  operator's decision, 2026-10-16; the drafter attends 2,048 positions).
+  as K/V. They are read where the target produced them: the target keeps
+  the layer inputs in a device buffer and the injection batch names their
+  rows there (`llama_batch_ext_add_embd_row`), so no row of them crosses
+  the host; host copies are the fallback for a tap list that is not
+  ascending (the buffer holds the layers in ascending id order) or a
+  drafter whose backends cannot read the buffer. At prefill only the last
+  2,560 prompt rows go in, and the window before each checkpoint the
+  prefill takes (beyond the reference: the operator's decision,
+  2026-10-16; the drafter attends 2,048 positions); a decode whose rows
+  all lie outside that plan has the target extract no layer inputs at all.
 - **A draft**: one drafter decode of the last token and N mask tokens per
   lane; the DFlash2 selector packs each position's top-16 candidates and
   their transition scores, and the walk (`src/exec/dflash_walk.h`, a pure
@@ -489,7 +496,9 @@ README's sections give the design, the lossless argument and every deviation fro
 
 - **What it reads**: four taps of the target (the inputs of three layer visits and the final norm's output) after
   every decode, prompt chunk or verify, written into the drafter's K/V; the Markov head's context row goes into a ring
-  keyed by position.
+  keyed by position. The taps are read where the target produced them: the target keeps the layer inputs in a device
+  buffer and the injection batch names their rows there (`llama_batch_ext_add_embd_row`), so no tap crosses the host;
+  host copies are the fallback for a tap list that is not ascending or a drafter whose backends cannot read the buffer.
 - **A draft**: one drafter decode of the trained 8-row block at the anchor's position; the Markov chain over the first
   `--llama-dflash N` rows (1-7, default 7) gives N greedy drafts; the target verifies 1 + N rows and rolls back
   through its recurrent snapshots.

@@ -20,6 +20,16 @@ point into `DESIGN.md` at the tag `openvino-history` (`docs/history.md`).
 
 ## Unreleased
 
+FIX (speculation): the DFlash2 and DSpark drafters read the target's layer inputs where the target produced them.
+The target keeps the enabled layer inputs in a device buffer and the drafter's injection batch names their rows there
+(`llama_batch_ext_add_embd_row`, the pin's own `draft-dflash` path), so on a card that path needs no row of them to
+cross the host; the host copies stay the fallback for a tap list that does not ascend (the buffer holds the layers in
+ascending layer id order) or a drafter whose backends cannot read the buffer. DFlash2 also stops extracting the prompt
+rows its plan leaves out: a decode whose rows its window never reaches asks for no layer inputs at all, which is most
+of a long prefill's decodes. The values are the same tensors either way, so the taps, the drafts and the answers do
+not change. Records: `docs/llama-engine.md` (what the two drafters read), the patch README's DSpark deviation table,
+and `tests/test_dflash_plan.cpp` for the row rule.
+
 CONCURRENCY (OpenCL): one backend context per device is shared by every backend handle of that device, so two
 threads of one process (a test harness with `-j N`, a host that opens the device twice) reached the same kernel
 objects, the same argument state and the same queue unsynchronized: the first touch could build two contexts, the
