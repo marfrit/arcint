@@ -23,10 +23,10 @@ index 77459c1a..1d3a1905 100644
      target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
 diff --git a/tests/test-qwen35-loop-graph.cpp b/tests/test-qwen35-loop-graph.cpp
 new file mode 100644
-index 00000000..d3a0d27a
+index 0000000..6caa49c
 --- /dev/null
 +++ b/tests/test-qwen35-loop-graph.cpp
-@@ -0,0 +1,859 @@
+@@ -0,0 +1,860 @@
 +// Tests for the looped trunk of qwen35_loop: the trunk run T times in its reserved cache slots, the
 +// entry before pass 1, one mixer per core block per extra pass, the runtime LoRA at the block's sites,
 +// the coda after the last pass, and the MTP head beside it. CPU only, synthetic fixture, no download.
@@ -507,9 +507,10 @@ index 00000000..d3a0d27a
 +}
 +
 +// R7: the head beside the loop. The nextn block is in the file; the trunk must run at every pass
-+// count with it loaded, and the drafter graph must build and run. Where the drafter reads from is
-+// stated in qwen35-loop.cpp at the node (the last core pass's exit, before the final norm), because
-+// nothing in the public API exposes a built graph's tensors.
++// count with it loaded, and the drafter graph must build and run. The tap the drafter reads is the
++// state the graph publishes behind the coda, the unadapted tail and the final output norm - the LM
++// head's own input - and the cell in test_mtp_head pins it there by comparing that surface with the
++// nextn state itself; a tap read at any other node does not match it.
 +static void test_mtp_head(void) {
 +    printf("qwen35-loop graph: the MTP head beside the loop (R7)\n");
 +
