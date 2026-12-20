@@ -8,7 +8,6 @@
 #pragma once
 
 #include <cstddef>
-#include <cstdint>
 #include <functional>
 #include <string>
 #include <vector>
@@ -96,35 +95,6 @@ inline void spec_round_commit(std::vector<int>& have, int& id_last, const std::v
     have.push_back(id_last);
     have.insert(have.end(), draft.begin(), draft.begin() + w.accepted);
     id_last = w.last;
-}
-
-
-// The same walk over the k candidate pairs of every row (verified top-k logits on the
-// device): row i's draw is Sampler::sample_k on its k pairs; every emitted token is
-// the target's own draw, so an accepted draft is still the target's token.
-inline VerifyWalk walk_verify_k(const float* vals, const int32_t* ids, size_t n_rows, size_t k, size_t vocab,
-                                const std::vector<int>& draft, Sampler& sampler, int budget,
-                                const std::function<bool(int)>& is_stop,
-                                const std::function<Control(int, std::string&)>& emit) {
-    VerifyWalk w;
-    for (size_t i = 0; i < n_rows; ++i) {
-        const int tok = sampler.sample_k(vals + i * k, ids + i * k, k, vocab);
-        w.last        = tok;
-        if (is_stop(tok)) { w.done = true; break; }
-        if (w.emitted >= budget) { w.done = true; w.reason = FinishReason::Length; break; }
-        std::string   piece;
-        const Control ctl = emit(tok, piece);
-        ++w.emitted;
-        sampler.observe(tok, piece);
-        if (sampler.loop_abort()) { w.done = true; w.reason = FinishReason::Loop; break; }
-        if (ctl != Control::Continue) {
-            w.done = true; w.reason = ctl == Control::Cancel ? FinishReason::Abort : FinishReason::Stop;
-            break;
-        }
-        if (i < draft.size() && tok == draft[i]) { ++w.accepted; continue; }
-        break;
-    }
-    return w;
 }
 
 }  // namespace lgc

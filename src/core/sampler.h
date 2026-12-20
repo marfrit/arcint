@@ -202,19 +202,6 @@ public:
     // Picks the next token from one row of logits. The row is scratch space and
     // is modified in place.
     int sample(float* logits, size_t vocab);
-    // Would every draw of this request be exactly replayed from the k largest
-    // (value, id) pairs of its rows? True only when no penalty, think/loop mask,
-    // forced token and grammar can change a row before the top-k: repetition 1.0,
-    // absence of presence/frequency penalty in both rows, think_eog_mask off,
-    // loop guard off, no constraint, no forced token pending.
-    bool topk_request_eligible() const;
-    // The draw over the k candidate pairs (sorted by value descending, as the
-    // sampler sorts a full row's candidates): the same truncation, min-p, top-p,
-    // temperature and draw the full-row path takes, with no penalty or mask.
-    // Returns false (taken=false) when a forced token and no candidate set apply.
-    int sample_k(const float* vals, const int32_t* ids, size_t k, size_t vocab);
-    // the k the verify top-k graph result is asked for (the largest top_k the current and answer rows use)
-    int topk_request_k() const;
     // the greedy device path (ARCINT_GREEDY_DEVICE): see sampler.cpp
     bool hint_eligible() const;
     int  sample_hint(int best, size_t vocab, bool& taken);
