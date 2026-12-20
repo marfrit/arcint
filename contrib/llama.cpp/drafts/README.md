@@ -73,6 +73,22 @@ green until they are integrated and verified on an Arc Pro B70.
     - `0266` extension for `IQ3_S` route-packed 2D-block int8 XMX DPAS with 128/256-GRF
       MoE tile sweep checklist.
 
+15. [`0588-backend-llama-verify-topk.draft.patch`](0588-backend-llama-verify-topk.draft.patch) (Speculative verify — host transfer)
+    - Verified `CLEAN_APPLY` wiring of `0588` into `src/exec/backend_llama.cpp` (pairs with
+      `0588-llama-verify-topk-standalone.draft.patch` and commit `11a8dbf6`).
+
+16. [`draft-head-on-device-argmax.draft.patch`](draft-head-on-device-argmax.draft.patch) (MTP — DraftHead ping-pong)
+    - In-graph `ggml_argmax` + top-1 prob reducing `DraftHead::pick()` readback to 8 bytes
+      (Phase A), plus Phase B note for D2D `h_` handoff.
+
+17. [`opencl-sampled-ids-get-async.draft.patch`](opencl-sampled-ids-get-async.draft.patch) (OpenCL — hidden sync)
+    - Applies `0502`'s `ggml_backend_opencl_get_tensors_async` pattern to `res->t_sampled_ids`
+      (`0000-10:102`) to avoid the `NULL` `iface.get_tensor_async` blocking fallback.
+
+18. [`dflash-dspark-host-pulls.md`](dflash-dspark-host-pulls.md) (DFlash2 & DSpark — host pulls)
+    - On-device `kernel_dflash_walk` (replaces full lattice pull) and device-resident DSpark
+      `f_rnn` ring design.
+
 ## Companion tools, runbook & CPU gates
 
 - [`B70-INTEGRATION-RUNBOOK.md`](B70-INTEGRATION-RUNBOOK.md) — ordered Phase 0–4 checklist
