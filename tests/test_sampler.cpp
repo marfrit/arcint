@@ -1195,3 +1195,109 @@ TEST(sampler_untruncated_draw_timing) {
         std::printf("timing top_k 20 / temp 0.8 (248,320):          %.1f us per draw\n", us);
     }
 }
+
+// ---------------------------------------------------------------------------
+// The greedy device path (ARCINT_GREEDY_DEVICE), the decision's own cases: the id a card's argmax carries is the
+// id the row's own draw returns, on every row; and every case the hint cannot take (a grammar, a penalty, a
+// non-greedy row, a mask that kills the winner) reads the row exactly as sample() does. What no device-free case
+// can show is the device half - the fold on the card and the pairs read back - which is the card's row.
+
+namespace {
+
+// A tool grammar in force, permissive so nothing is masked: it only has to be there.
+struct PermissiveConstraint : TokenConstraint {
+    int asked = 0;
+    int masks = 0;
+    bool allows(int) override {
+        ++asked;
+        return true;
+    }
+    void mask(float*, size_t) override { ++masks; }
+    void accept(int) override {}
+};
+
+}  // namespace
+
+TEST(sampler_hint_is_the_rows_own_draw_on_many_rows) {
+    // Sizes cross the SIMD argmax's 64-value gate; a tie at the top keeps the first index, which is the index the
+    // card's fold returns too (the same comparison, in order).
+    for (size_t n : {1u, 2u, 3u, 17u, 64u, 65u, 129u, 4096u}) {
+        std::vector<float> l(n);
+        uint32_t           x = 0x9e3779b9u ^ static_cast<uint32_t>(n);
+        for (size_t i = 0; i < n; ++i) {
+            x    = x * 1664525u + 1013904223u;
+            l[i] = static_cast<float>(x >> 8) / 16777216.0f - 0.5f;
+        }
+        if (n > 4) {
+            l[n / 3] = 7.0f;
+            l[n - 1] = 7.0f;   // a tie with a later index: the first one is the draw
+        }
+        const int best = Sampler::argmax(l.data(), n);
+        Sampler   s(greedy_params(), 1);
+        CHECK(s.hint_eligible());
+        bool taken = false;
+        CHECK_EQ(s.sample_hint(best, n, taken), best);
+        CHECK(taken);
+        std::vector<float> r = l;   // the row as the card gave it
+        CHECK_EQ(s.sample(r.data(), r.size()), best);
+    }
+}
+
+TEST(sampler_hint_takes_top_k_one) {
+    // top_k 1 asks for the argmax as a temperature-0 row does (SamplerParams::greedy), so the hint is taken.
+    std::vector<float> l    = logits({0.1f, 0.9f, 0.4f, -2.0f});
+    Sampler            s(sampling_params(1.0f, 1, 1.0f), 5);
+    CHECK(s.hint_eligible());
+    bool taken = false;
+    CHECK_EQ(s.sample_hint(1, l.size(), taken), 1);
+    CHECK(taken);
+}
+
+TEST(sampler_hint_declines_off_the_greedy_row) {
+    // A temperature above 0: the draw is a distribution, not the row's argmax, whatever the card computed.
+    std::vector<float> l = logits({0.1f, 0.9f, 0.4f});
+    Sampler            s(sampling_params(0.7f, 0, 1.0f), 5);
+    CHECK(!s.hint_eligible());
+    bool taken = true;
+    CHECK_EQ(s.sample_hint(1, l.size(), taken), -1);
+    CHECK(!taken);
+}
+
+TEST(sampler_hint_declines_with_a_grammar_in_force) {
+    // A grammar may reject the drawn token and redraw on the masked row, so the plain argmax is not the decision.
+    std::vector<float>   l = logits({0.1f, 0.9f, 0.4f});
+    Sampler              s(greedy_params(), 1);
+    PermissiveConstraint c;
+    s.set_constraint(&c);
+    CHECK(!s.hint_eligible());
+    bool taken = true;
+    CHECK_EQ(s.sample_hint(1, l.size(), taken), -1);
+    CHECK(!taken);
+    std::vector<float> r = l;
+    CHECK_EQ(s.sample(r.data(), r.size()), 1);
+    CHECK(c.asked > 0);   // the grammar was asked, as sample_rest asks it
+}
+
+TEST(sampler_hint_reads_the_row_when_a_mask_kills_the_winner) {
+    // Inside the think block with the end-of-generation mask on, the card's argmax (the end-of-generation id) is
+    // killed by the mask: the hint declines and the row's own draw decides. The same row without the mask takes
+    // the card's id, so the mask is what the row was read for.
+    const auto         l    = eog_first();
+    const int          best = Sampler::argmax(l.data(), l.size());
+    CHECK_EQ(best, 0);
+
+    Sampler open(masked_params(true), 1);
+    open.start_in_think_block(true);
+    CHECK(open.hint_eligible());
+    bool taken = true;
+    CHECK_EQ(open.sample_hint(best, l.size(), taken), -1);
+    CHECK(!taken);
+    std::vector<float> r = l;
+    CHECK_EQ(open.sample(r.data(), r.size()), 3);
+
+    Sampler shut(masked_params(true), 1);
+    shut.start_in_think_block(false);
+    taken = false;
+    CHECK_EQ(shut.sample_hint(best, l.size(), taken), best);
+    CHECK(taken);
+}
