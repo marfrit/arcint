@@ -1,0 +1,34 @@
+# Draft OpenCL Kernels (Not in `patches/`)
+
+These `.draft.cl` reference files live under `contrib/llama.cpp/drafts/` rather
+than `contrib/llama.cpp/patches/` because this environment has no Intel GPU,
+no `ocloc`, and no checked-out `llama.cpp` tree at pin `74e7f44` to apply,
+compile, and byte-check them against `test-backend-ops`.
+
+Keeping them here leaves `apply-series.sh` and `tests/python/test_patch_series_order.py`
+green until they are integrated and verified on an Arc Pro B70.
+
+## Files
+
+1. [`mul_mm_id_q4_K_i8.draft.cl`](mul_mm_id_q4_K_i8.draft.cl) (Tier 2 — prefill)
+   - Exact SG16 int8 XMX DPAS `MUL_MAT_ID` for `Q4_K` SoA planes (`q`, `s`, `d`, `dm`),
+     plus `kernel_kq_mm_id_quant_i8_xs` (emitting exact per-32 activation sums `xsum`).
+   - **Lossless:** `Q4_K` codes are in `[0, 15]` and fit verbatim in signed `int8`
+     without weight requantization; the `-dmin * m * xsum` term is applied exactly.
+   - Complies with `docs/decisions/2026-11-26-no-int8-requantised-q6k-q5k.md`.
+
+2. [`mul_mv_id_q4_K_unroll.draft.cl`](mul_mv_id_q4_K_unroll.draft.cl) (Tier 3 — decode)
+   - Compile-time-unrolled 1-token `Q4_K` expert matvec (`KQ_ID_Q4K_NB=8` for `K=2048`),
+     modelled on `inferzero`'s `moe_t1_ahead_q4k` (-20% on B70 `UD-Q4_K_XL` `Q4_K` gate/up).
+   - **Lossless:** identical arithmetic and reduction order to `mv_q45_K`.
+   - Intentionally `Q4_K` only (`Q5_K` regressed +5% on B70 down in `inferzero`).
+
+## B70 integration checklist
+
+1. Fold each kernel into its target `.cl` file (`mul_mm_kq_i8.cl` / `mul_mv_kq_q8_1.cl`)
+   with a new numbered patch in `contrib/llama.cpp/patches/` and opt-in env switch +
+   `_CHECK=1` byte gate.
+2. Run `test-backend-ops -b GPUOpenCL -o MUL_MAT_ID -p type_a=q4_K` and
+   `GGML_OPENCL_KINFO=1` (confirm 0 new spills; also check `Q5_K` for indirect GRF accesses).
+3. Record prefill/decode proof rows per `docs/decisions/2026-12-18-audited-levers-off-unless-proven.md`
+   and `docs/decisions/2026-12-19-head-defaults.md` before changing any default.
