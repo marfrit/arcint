@@ -18,7 +18,38 @@ plugin patch series, its patch level part of the package version (`+p1` …
 was retired in 0.8.0. Citations "DESIGN §x" in the entries before 0.8.0
 point into `DESIGN.md` at the tag `openvino-history` (`docs/history.md`).
 
-## Unreleased
+## 1.9.6 — 2026-12-20
+
+SLOWER (OpenCL, accepted): Qwen4-35B-A3B without a drafter decodes 3.3 % slower than 1.9.5 at the shipped defaults
+(`measured-here`, Arc Pro B70: 107.9 against 111.7 tokens a second, six runs an arm interleaved in one window at the
+serving flags, 4.8k to 16k decoded tokens a run, within-arm range 0.2 % and 0.6 %). The cause is read by elimination,
+not per lever: `GGML_OPENCL_FEWQ_EXACT=0` leaves the build as slow, the 0583 lock is one uncontended mutex a graph, and
+what remains is the ten decode switches 1.9.5 shipped on and this release ships at 0 under the DEFAULT entries below.
+With its levers set the same build serves 114.6 to 114.7 tokens a second, above 1.9.5; a unit that wants that speed
+sets the switches (`docs/switches.md`). The figure was taken on the release line before its last merges (the drafter
+transport, the `--lane-ctx` refusal, the decode line's row counts); none of them changes a decode kernel. The speed
+gate of `DESIGN.md` §5 is not met on this row and the operator accepted the release with it.
+
+DEFAULT (OpenCL): `GGML_OPENCL_FEWQ_EXACT` is 1 and `GGML_OPENCL_MV_Q8_FLAT_MC` is 8, both new in this release
+(0580, 0582). A Q8_0 weight times 2..16 f32 columns (a verify round, a draft batch) no longer takes the int8
+few-column product, which quantizes the activation: it takes the f32-activation matvec, up to 8 columns a launch with
+the weight blocks read once a launch, and a column's sums are the one-column kernel's. A greedy answer that passes
+through such a product can therefore differ from 1.9.5's. `GGML_OPENCL_FEWQ_EXACT=0` is the way back to 1.9.5's
+product, `GGML_OPENCL_MV_Q8_FLAT_MC=0` turns the few-column kernel off; `GGML_OPENCL_MV_Q8_FLAT_MC_CHECK=1` runs the
+one-column kernel beside it and compares the bits.
+
+NEW (speculation): a watchdog on every drafter arm (`--llama-mtp`, `--llama-dflash`, DSpark). After 8 consecutive
+verify rounds with no draft accepted and at least 24 drafts proposed in them, the drafter's state for that lane is
+reset and a warning names the lane and the count; after the third reset in one request drafting is off for the rest of
+that request and the target decodes alone. The thresholds are constants, there is no switch, and the cell that would
+hold them is owed. The answer is the target's either way; what changes is that a drafter that has stopped agreeing
+with its target stops costing verify rounds.
+
+LOG (decode): the decode line says how much of the greedy decision still leaves the card — `rows pulled N of M steps
+(K from the card)`, one step a plain decode step or a verify round, K the decisions the card's argmax answered — and
+`/metrics` carries the three as counters (`arcint_logits_rows_pulled_total`, `arcint_logits_rows_device_total`,
+`arcint_logits_steps_total`). A path that counts nothing keeps the line it had. Cells: the greedy decision against the
+row's own draw on rows of 1 to 4096 values, and every case the card's hint is declined for.
 
 LOG (speculation): a DFlash drafter's rounds appear in the MTP window trace, and the line records the arm's own floor.
 The per-round record (propose, verify, the round's own duration, the accepted and emitted counts) was gated on the arm

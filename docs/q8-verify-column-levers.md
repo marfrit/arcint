@@ -37,7 +37,7 @@ entry carries no such word. `docs/switches.md` had no row for the switch at all,
 so the release text was the only operator-facing statement about it (`code`: the
 file and the row set).
 
-Recorded defect: direction. The number is honestly sourced (slice 2), the text
+Recorded defect: direction. The number is correctly sourced (slice 2), the text
 does not say which way it points.
 
 ## Slice 2 — the measurement record

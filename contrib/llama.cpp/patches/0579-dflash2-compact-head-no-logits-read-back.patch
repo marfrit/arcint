@@ -191,7 +191,7 @@ index 0000000..e0eeb34
 +++ b/tools/dflash2-mkhead.py
 @@ -0,0 +1,84 @@
 +#!/usr/bin/env python3
-+# mkhead.py - variants of a DFlash2 drafter GGUF (xe-gap fork F3, tq 274). GGUF in, GGUF out; nothing else is read.
++# mkhead.py - variants of a DFlash2 drafter GGUF. GGUF in, GGUF out; nothing else is read.
 +#   --drafter IN --out OUT
 +#   [--target T1 [T2 ...] --first N [--tail-from ID]]  a compact head: the rows of the target's output.weight for the
 +#        token ids [0, N) plus [ID, n_vocab) (ascending), as output.weight [n_embd, V], with d2t (i64) and d2t_f32

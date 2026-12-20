@@ -30,7 +30,7 @@
 - Flash-Next's production quant is ISTA-DASLab's GSQ-RCO IQ3_S since
   2026-10-20 (operator): 33.3 t/s decode on six answers, KL 0.127 against
   Q8_0 (IQ3_XXS 38.0 t/s, 0.217, the rollback).
-- Version 1.9.6 (unreleased): the levers under audit ship off unless a proof is on record
+- Version 1.9.6: the levers under audit ship off unless a proof is on record
   (docs/decisions/2026-12-18-audited-levers-off-unless-proven.md), the prefill levers with them, and the values the
   card windows recorded are back; CONCURRENCY (OpenCL): one backend context per device is shared by every backend
   handle of that device, and the first touch, the lazy build and one graph's dispatch are now serialized (0583).

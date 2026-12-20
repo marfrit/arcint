@@ -1,5 +1,28 @@
 arcint (1.9.6-1) trixie; urgency=medium
 
+  * SLOWER (OpenCL, accepted): Qwen4-35B-A3B without a drafter decodes 3.3 %
+    slower than 1.9.5 at the shipped defaults (107.9 against 111.7 tokens a
+    second, six interleaved runs an arm): the audited decode levers ship off.
+    A unit that sets them serves 114.6 to 114.7.
+  * DEFAULT (OpenCL): GGML_OPENCL_FEWQ_EXACT is 1 and GGML_OPENCL_MV_Q8_FLAT_MC
+    is 8: a Q8_0 weight times 2..16 f32 columns takes the f32-activation
+    matvec instead of the int8 few-column product, so a greedy answer through
+    such a product can differ from 1.9.5's. GGML_OPENCL_FEWQ_EXACT=0 is the
+    way back.
+  * CONCURRENCY (OpenCL): the first touch of a device's shared backend
+    context, the lazy kernel build and one graph's dispatch are serialized
+    (0583).
+  * FIX (speculation): the DFlash2 and DSpark drafters read the target's layer
+    inputs from the device buffer the target wrote them to; DFlash2 extracts
+    no prompt rows its plan leaves out.
+  * NEW (speculation): a watchdog resets a drafter after 8 consecutive verify
+    rounds with nothing accepted (24 or more drafts proposed) and turns
+    drafting off for the request after the third reset.
+  * FIX (config): --lane-ctx is refused at the start, with the reason and the
+    patch that owns it.
+  * LOG: the decode line counts the logits rows pulled and the decisions the
+    card's argmax answered, /metrics carries them as counters; a DFlash arm
+    writes the per-round record of ARCINT_MTP_TRACE.
   * FIX (OpenCL): the seven exempted launch sites carry their ftrace hook; the
     GDN glue's fusion has its catalogue row and the exact-count rule covers it.
   * FIX (tests): the q/knorm+IMROPE cell pins the resolved default, the FA delay
@@ -35,7 +58,7 @@ arcint (1.9.6-1) trixie; urgency=medium
     record that resolves in the tree) and the kernel-definition cell (two
     definitions of one name under guards that can hold together fail it).
 
- -- Markus Fritsche <mfritsche@reauktion.de>  Fri, 18 Dec 2026 09:20:00 +0100
+ -- Markus Fritsche <mfritsche@reauktion.de>  Sun, 20 Dec 2026 13:00:00 +0100
 
 arcint (1.9.5-1) trixie; urgency=medium
 
