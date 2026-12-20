@@ -5,7 +5,12 @@ arcint (1.9.6-1) trixie; urgency=medium
     reference read exactly the previous series'. =1 is the opt-in to the
     f32-activation matvec (GGML_OPENCL_MV_Q8_FLAT_MC columns a launch).
   * DEFAULT (OpenCL): the nine decode levers the audit kept opt-in ship on as
-    a set (operator, 2026-12-19); the prefill levers under audit ship off.
+    a set (operator, 2026-12-19), in the modes the measured arm carried
+    (2026-12-20): TOPK_NIB, ROUTER_TAIL1 and KQ_RED_TAIL1 at 2, six at 1. The
+    prefill levers under audit ship off.
+  * DEFAULT (OpenCL): GGML_OPENCL_MV_Q8_FLAT_MC is 0 (off): the flat
+    few-column product changes the numerics of the products it takes and was
+    slower alone, so it is opt-in until a served speed row prices it.
   * CONCURRENCY (OpenCL): the first touch of a device's shared backend
     context, the lazy kernel build and one graph's dispatch are serialized
     (0583).

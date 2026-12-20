@@ -3,27 +3,31 @@
 """A lever ships off unless a proof for flipping it is on record, and the record is checked.
 
 The rule: OFF BY DEFAULT, ON ONLY IF PROVEN - a lever may ship default-on only when it is
-measured to gain speed with correctness intact: token parity on the served prompts and mean KL no
-more than 0.03 nats worse than the baseline arm on the decode path. The proof is a section of the
-decision record (docs/decisions/2026-12-18-audited-levers-off-unless-proven.md) headed by the
-switch name, stating that measurement, and naming a record of it - and that record is read: it has
-to resolve inside this tree, it must not be the decision record itself, and it must carry a section
-of its own headed by the switch with the parity statement and the KL figure in it. A file that
-merely mentions the switch somewhere is not a proof. A pin turned on without such a section is a finding,
-and so is a section that does not resolve; the value here is "off until proven", never "off
-forever".
+measured to gain speed with correctness intact. A decode lever proves itself on the decode path:
+token parity on the served prompts and mean KL no more than 0.03 nats worse than the baseline arm.
+A prefill lever cannot: a prompt-side fusion leaves the decode graph alone, so no decode KL figure
+of it exists to be compared. It proves itself on the prefill path instead: byte-exact CHECK rows
+on the shipped tree (0 differing), a prefill wall row, and the prompt's text unchanged (identical
+md5). Either proof is a section of the decision record
+(docs/decisions/2026-12-18-audited-levers-off-unless-proven.md) headed by the switch name, stating
+that measurement, and naming a record of it - and that record is read: it has to resolve inside
+this tree, it must not be the decision record itself, and it must carry a section of its own headed
+by the switch with the same measurement in it. A file that merely mentions the switch somewhere is
+not a proof. A pin turned on without such a section is a finding, and so is a section that does not
+resolve; the value here is "off until proven", never "off forever". A section that states a KL
+figure worse than the bar is no proof whichever shape it names.
 
 Two sets, kept apart on purpose:
 
-  * AUDITED: the levers the default-orders cover and still hold to off-unless-proven - the seven
+  * AUDITED: the levers the default-orders cover and still hold to off-unless-proven - the eight
     switch names left after the operator's head-default decision of 19.12.2026 released the nine
-    G1 decode levers on as a set. Each is 0 unless its proof resolves. The place for the next
-    names a decision delivers is marked.
+    G1 decode levers on as a set (their modes then pinned by the audit ruling of 20.12.2026). Each
+    is 0 unless its proof resolves. The place for the next names a decision delivers is marked.
   * FROZEN_SHIPPED: every other switch of the lever table, the nine G1 decode levers the operator
-    released as ON for the 1.9.6 head, plus the one audited switch that is a measured threshold
-    rather than an on/off. Their shipped value is frozen so that a change to a default no
-    decision covers is a deliberate edit that shows in the diff. A pin here can never satisfy the
-    off-unless-proven rule: the rule reads AUDITED only.
+    released as ON for the 1.9.6 head (three of them in the proof arm's mode 2), plus the one
+    audited switch that is a measured threshold rather than an on/off. Their shipped value is
+    frozen so that a change to a default no decision covers is a deliberate edit that shows in the
+    diff. A pin here can never satisfy the off-unless-proven rule: the rule reads AUDITED only.
 
 A decode switch is read out of ggml_cl_lever_default, whose semantics are C's: the first matching
 row wins. The parser therefore reads only that function's body, on comment-stripped text, and
@@ -53,11 +57,18 @@ PROOF_RECORD = Path("docs/decisions/2026-12-18-audited-levers-off-unless-proven.
 
 PROOF_WORDS = ("parity", "kl")
 PROOF_KL_LIMIT = 0.03
+# a prefill proof's shape: no decode KL of a prompt-side fusion exists, so the record states the
+# bytes and the wall instead - the CHECK rows (0 differing), a prefill wall figure, an unchanged text
+PREFILL_PROOF_WORDS = ("prefill", "check", "md5", "parity")
+PREFILL_EXACT_RE = re.compile(r"\b0\s+(?:of\s+[\d,]+\s+)?differ", re.I)
+PREFILL_WALL_RE = re.compile(r"\bwall\b[^\n]*?\b\d[\d.,]*\s*(?:ms|us|\u00b5s|s)\b", re.I)
 PROOF_RULE = (
     "a proof is a section of docs/decisions/2026-12-18-audited-levers-off-unless-proven.md headed by "
-    "the switch name, stating token parity and a mean KL no more than 0.03 nats worse than the "
-    "baseline arm on the decode path, and naming a record that resolves inside this tree and carries a "
-    "section of its own for that switch with the same measurement")
+    "the switch name, stating either the decode measurement - token parity and a mean KL no more than "
+    "0.03 nats worse than the baseline arm - or the prefill measurement: byte-exact CHECK rows on the "
+    "shipped tree with 0 differing, a prefill wall row, and the prompt's text unchanged (identical "
+    "md5). It names a record that resolves inside this tree and carries a section of its own for that "
+    "switch with the same measurement")
 
 TABLE_RE = re.compile(r"static int ggml_cl_lever_default\(const char \* name\) \{(.*?)\n\}", re.S)
 ENTRY_RE = re.compile(r'\{\s*"([A-Z0-9_]+)"\s*,\s*(-?\d+)\s*\}')
@@ -119,13 +130,20 @@ class ValuePin(Pin):
 
 KEEP = "B6: off unless a proof is on record"
 GATE = "int-lam verdict: keep opt-in"
+# the modes the operator's ruling of 20.12.2026 pins the six single-mode levers of the nine at
+G1_SET = ("operator audit ruling 2026-12-20: the nine G1 decode levers ship on as a set, in the modes "
+          "the proven g1nine proof arm carried")
+# and the three whose mode the same ruling pins at the proof arm's 2
+G1_MODE2 = ("operator audit ruling 2026-12-20: the mode (2) the proven g1nine proof arm carried for "
+            "this lever")
 
 # --- the switches this order covers: 0 unless a proof resolves -------------------------------
 AUDITED = {
     # decode half: table rows of ggml_cl_lever_default
     # The nine G1 decode levers moved to the operator's head-default decision of 19.12.2026
-    # (docs/decisions/2026-12-19-head-defaults.md): they ship ON as a set and are pinned in
-    # FROZEN_SHIPPED below, with the environment override kept as the off switch.
+    # (docs/decisions/2026-12-19-head-defaults.md): they ship ON as a set, in the modes the audit
+    # ruling of 20.12.2026 pinned to the proven proof arm, and are pinned in FROZEN_SHIPPED below,
+    # with the environment override kept as the off switch.
     "GGML_OPENCL_FUSE_QK_NORM_ROPE": Pin(0, "B2/B3: the card A/B recorded no gain, so off"),
     "GGML_OPENCL_GDN_RS_INTEL":    PrefillPin(
         0, "B2/B3: off, its own build is not measured",
@@ -170,6 +188,14 @@ AUDITED = {
         0, KEEP,
         sites=("static const bool on = [] { const char * e = getenv(\"GGML_OPENCL_HC_NORM_ROW\"); "
                "return e != nullptr && atoi(e) != 0; }();",)),
+    # the flat q8_0 few-column product: a number, not an on/off, and it changes the numerics of the
+    # products it takes - so it ships 0 (off) until a served speed row prices it, and a start that
+    # wants it states the columns a launch. (FEWQ_EXACT=1 sets 8 on its own, an arm that asks for it.)
+    "GGML_OPENCL_MV_Q8_FLAT_MC":   ValuePin(
+        0, "operator audit ruling 2026-12-20: default 0, the flat few-column product is opt-in until a "
+           "served speed row prices it",
+        sites=("int mv_q8_flat_mc = 0,",),
+        value_re=r"int mv_q8_flat_mc = (\d+),"),
 }
 
 # the four names another order delivers: add them here (with their sites) when they arrive
@@ -182,16 +208,17 @@ CONCAT_SMALL_MAX_PIN = ValuePin(
     value_re=r"e != nullptr \? \(size_t\) atoll\(e\) : \(size_t\) (\d+)")
 
 FROZEN_SHIPPED = {
-    # the nine G1 decode levers the operator released as ON for the 1.9.6 head, as a set
-    "GGML_OPENCL_TOPK_NIB":         Pin(1, "operator 2026-12-19: nine G1 decode levers ship ON as a set"),
-    "GGML_OPENCL_PICK_WIDE":        Pin(1, "operator 2026-12-19: nine G1 decode levers ship ON as a set"),
-    "GGML_OPENCL_IDX_PAD_SG":       Pin(1, "operator 2026-12-19: nine G1 decode levers ship ON as a set"),
-    "GGML_OPENCL_KQ_GU_SPLIT":      Pin(1, "operator 2026-12-19: nine G1 decode levers ship ON as a set"),
-    "GGML_OPENCL_KQ_RED_SPLIT":     Pin(1, "operator 2026-12-19: nine G1 decode levers ship ON as a set"),
-    "GGML_OPENCL_KQ_RED_TAIL1":     Pin(1, "operator 2026-12-19: nine G1 decode levers ship ON as a set"),
-    "GGML_OPENCL_ROUTER_RED1":      Pin(1, "operator 2026-12-19: nine G1 decode levers ship ON as a set"),
-    "GGML_OPENCL_ROUTER_TAIL1":     Pin(1, "operator 2026-12-19: nine G1 decode levers ship ON as a set"),
-    "GGML_OPENCL_SHEXP_GATE_RED1":  Pin(1, "operator 2026-12-19: nine G1 decode levers ship ON as a set"),
+    # the nine G1 decode levers the operator released as ON for the 1.9.6 head, as a set, in the modes
+    # its proof arm carried (the audit ruling of 20.12.2026): three at 2, six at 1
+    "GGML_OPENCL_TOPK_NIB":         Pin(2, G1_MODE2),
+    "GGML_OPENCL_PICK_WIDE":        Pin(1, G1_SET),
+    "GGML_OPENCL_IDX_PAD_SG":       Pin(1, G1_SET),
+    "GGML_OPENCL_KQ_GU_SPLIT":      Pin(1, G1_SET),
+    "GGML_OPENCL_KQ_RED_SPLIT":     Pin(1, G1_SET),
+    "GGML_OPENCL_KQ_RED_TAIL1":     Pin(2, G1_MODE2),
+    "GGML_OPENCL_ROUTER_RED1":      Pin(1, G1_SET),
+    "GGML_OPENCL_ROUTER_TAIL1":     Pin(2, G1_MODE2),
+    "GGML_OPENCL_SHEXP_GATE_RED1":  Pin(1, G1_SET),
     "GGML_OPENCL_CONCAT_SMALL_MAX": CONCAT_SMALL_MAX_PIN,
     "GGML_OPENCL_FUSE_SHEXP2":      Pin(2, "frozen: the value the series ships"),
     "GGML_OPENCL_MV_Q8_R5G":        Pin(11, "frozen: the value the series ships"),
@@ -499,11 +526,31 @@ def sections(text):
 
 
 def _measurement_in_section(body):
-    """parity and a mean KL within the bar, judged inside one section only."""
-    if not PARITY_RE.search(body) or not KL_RE.search(body):
-        return False
+    """does this section state a proof of its lever? A decode one or a prefill one.
+
+    Neither shape may carry a KL figure worse than the bar: a section that states one is no proof,
+    whichever shape it also fills (a prefill section may not smuggle in a decode regression).
+    """
     figures = [float(v) for v in NATS_RE.findall(body)]
-    return bool(figures) and all(v <= PROOF_KL_LIMIT for v in figures)
+    if any(v > PROOF_KL_LIMIT for v in figures):
+        return False
+    if PARITY_RE.search(body) and KL_RE.search(body) and figures:
+        return True
+    return _prefill_measurement_in_section(body)
+
+
+def _prefill_measurement_in_section(body):
+    """the prefill shape: 0 differing CHECK rows, a prefill wall row, an identical text md5.
+
+    A prompt-side fusion cannot move a decode-path KL, so a KL figure proves nothing about it; what
+    it does have to show is that it changes no byte of the answer on the shipped tree (the CHECK
+    rows) and that it is faster at the wall on a prompt (the wall row), with the text unchanged.
+    """
+    low = body.lower()
+    for word in PREFILL_PROOF_WORDS:
+        if word not in low:
+            return False
+    return bool(PREFILL_EXACT_RE.search(body)) and bool(PREFILL_WALL_RE.search(body))
 
 
 def _switch_section(text, switch):
@@ -586,16 +633,12 @@ def proof_findings(pins=None, record_text=None, root=None):
                        % (name, pin.value, PROOF_RULE))
             continue
         body = sections_[name]
-        if not PARITY_RE.search(body):
-            out.append("%s: the record's section does not state parity" % name)
-        if not KL_RE.search(body):
-            out.append("%s: the record's section does not state a KL figure" % name)
         figures = [float(v) for v in NATS_RE.findall(body)]
-        if not figures:
-            out.append("%s: the record's section states no KL figure in nats" % name)
-        elif any(v > PROOF_KL_LIMIT for v in figures):
+        if any(v > PROOF_KL_LIMIT for v in figures):
             out.append("%s: the record's section states a KL of %s nats, worse than %s"
                        % (name, max(figures), PROOF_KL_LIMIT))
+        elif not _measurement_in_section(body):
+            out.append("%s: the record's section states no proof - %s" % (name, PROOF_RULE))
         good, bad = _resolved_records(body, name, root)
         if not good:
             out.append("%s: no record it names resolves (%s)" % (name, "; ".join(bad) or "none named"))
@@ -682,16 +725,20 @@ class ShippedDefaults(unittest.TestCase):
                                       "source, or to FROZEN_SHIPPED" % name)
 
     def test_the_audited_set_is_the_remaining_switch_names(self):
-        # the nine G1 decode levers left this set on 19.12.2026 (operator head decision):
-        # they are pinned at 1 in FROZEN_SHIPPED; these are the switches still off unless proven
+        # the nine G1 decode levers left this set on 19.12.2026 (operator head decision), their modes
+        # pinned on 20.12.2026 (audit ruling): they are pinned in FROZEN_SHIPPED; these are the
+        # switches still off unless proven
         self.assertEqual(set(AUDITED), {
             "GGML_OPENCL_CVT_FUSE", "GGML_OPENCL_F32MM_BM", "GGML_OPENCL_F32MM_GATE1",
             "GGML_OPENCL_HC_NORM_ROW",
             # the four the B2/B3 order decided: three off-unless-proven
             "GGML_OPENCL_FUSE_QK_NORM_ROPE", "GGML_OPENCL_GDN_RS_INTEL",
             "GGML_OPENCL_MV_Q8_ROWSPLIT_MC",
+            # and the flat few-column product, whose numerics change the audit ruling of 20.12.2026
+            # put behind its own switch at 0
+            "GGML_OPENCL_MV_Q8_FLAT_MC",
         })
-        self.assertEqual(len(AUDITED), 7, "seven switch names for the remaining audited levers")
+        self.assertEqual(len(AUDITED), 8, "eight switch names for the remaining audited levers")
         self.assertEqual(AUDITED_TO_ADD, (), "the place for the next names a decision delivers")
 
     def test_the_record_names_the_rule_and_the_scope(self):
@@ -831,6 +878,89 @@ class TheRule(unittest.TestCase):
                   "mean KL: 0.01 nats\nrecord: docs/measurement-bm-tile.md\n")
         self.assertEqual(proof_findings(pins=pins, record_text=record, root=root), [])
 
+    # the prefill shape: a prompt-side fusion has no decode KL to compare, so the record states the
+    # bytes and the wall instead. The cells below are that shape, its two missing halves and the bar
+    # it may not cross.
+    PREFILL_RECORD = (
+        "### `GGML_OPENCL_F32MM_BM` - proven 2026-12-18\n\n"
+        "arm: the tile, the shipped tree, 4096 prompt tokens, against the base tile\n"
+        "CHECK rows: 0 of 2,048 differ\n"
+        "prefill wall: 4,096 tokens 1,204.5 ms against 1,210.7 ms\n"
+        "text parity: identical md5\n"
+        "record: docs/measurement-prefill-tile.md\n")
+    PREFILL_RECORD_FILE = ("# the tile's prefill measurement\n\n## GGML_OPENCL_F32MM_BM at 4,096 tokens\n\n"
+                           "CHECK rows: 0 of 2,048 differ\n"
+                           "prefill wall: 4,096 tokens 1,204.5 ms against 1,210.7 ms\n"
+                           "text parity: identical md5\n")
+
+    def test_a_prefill_proof_is_a_proof(self):
+        # a prefill fusion can never state a decode KL: its proof is the bytes and the wall
+        pins = dict(PINS)
+        pins["GGML_OPENCL_F32MM_BM"] = PINS["GGML_OPENCL_F32MM_BM"].repin(1)
+        root = self._tmp_root({"docs/measurement-prefill-tile.md": self.PREFILL_RECORD_FILE})
+        self.assertEqual(proof_findings(pins=pins, record_text=self.PREFILL_RECORD, root=root), [])
+        self.assertEqual(proven_switches(record_text=self.PREFILL_RECORD, root=root),
+                         {"GGML_OPENCL_F32MM_BM"})
+
+    def test_a_prefill_section_without_the_byte_exact_row_is_no_proof(self):
+        pins = dict(PINS)
+        pins["GGML_OPENCL_F32MM_BM"] = PINS["GGML_OPENCL_F32MM_BM"].repin(1)
+        root = self._tmp_root({"docs/measurement-prefill-tile.md": self.PREFILL_RECORD_FILE})
+        record = self.PREFILL_RECORD.replace("CHECK rows: 0 of 2,048 differ\n", "")
+        found = proof_findings(pins=pins, record_text=record, root=root)
+        self.assertTrue(found, "a prefill section without its CHECK rows passed as a proof")
+        self.assertNotIn("GGML_OPENCL_F32MM_BM", proven_switches(record_text=record, root=root))
+
+    def test_a_prefill_section_with_a_differing_byte_is_no_proof(self):
+        pins = dict(PINS)
+        pins["GGML_OPENCL_F32MM_BM"] = PINS["GGML_OPENCL_F32MM_BM"].repin(1)
+        root = self._tmp_root({"docs/measurement-prefill-tile.md": self.PREFILL_RECORD_FILE})
+        record = self.PREFILL_RECORD.replace("CHECK rows: 0 of 2,048 differ",
+                                             "CHECK rows: 37 of 2,048 differ")
+        found = proof_findings(pins=pins, record_text=record, root=root)
+        self.assertTrue(found, "CHECK rows with differing bytes passed as a proof")
+
+    def test_a_prefill_section_without_the_wall_row_is_no_proof(self):
+        pins = dict(PINS)
+        pins["GGML_OPENCL_F32MM_BM"] = PINS["GGML_OPENCL_F32MM_BM"].repin(1)
+        root = self._tmp_root({"docs/measurement-prefill-tile.md": self.PREFILL_RECORD_FILE})
+        record = self.PREFILL_RECORD.replace(
+            "prefill wall: 4,096 tokens 1,204.5 ms against 1,210.7 ms\n", "")
+        found = proof_findings(pins=pins, record_text=record, root=root)
+        self.assertTrue(found, "a prefill section with no wall row passed as a proof")
+
+    def test_a_prefill_section_may_not_carry_a_kl_over_the_bar(self):
+        # the prefill shape is not a door around the decode bar: a stated figure worse than 0.03 nats
+        # is no proof, whichever shape the section otherwise fills
+        pins = dict(PINS)
+        pins["GGML_OPENCL_F32MM_BM"] = PINS["GGML_OPENCL_F32MM_BM"].repin(1)
+        root = self._tmp_root({"docs/measurement-prefill-tile.md": self.PREFILL_RECORD_FILE})
+        record = self.PREFILL_RECORD.replace("record: docs/measurement-prefill-tile.md",
+                                             "mean KL: 0.05 nats on the decode rows\n"
+                                             "record: docs/measurement-prefill-tile.md")
+        found = proof_findings(pins=pins, record_text=record, root=root)
+        self.assertTrue(found, "a prefill section stating a KL worse than the bar passed")
+
+    def test_a_decode_section_still_needs_its_kl_figure(self):
+        # parity alone is not the decode proof: the KL figure is what carries the bar
+        pins = dict(PINS)
+        pins["GGML_OPENCL_F32MM_BM"] = PINS["GGML_OPENCL_F32MM_BM"].repin(1)
+        root = self._tmp_root({"docs/measurement-bm-tile.md":
+                               "# the tile's measurement\n\n## GGML_OPENCL_F32MM_BM at 2,048 rows\n\n"
+                               "token parity: identical ids to the baseline arm\n"})
+        record = ("### `GGML_OPENCL_F32MM_BM` - proven 2026-12-18\n\ntoken parity: equal\n"
+                  "record: docs/measurement-bm-tile.md\n")
+        self.assertTrue(proof_findings(pins=pins, record_text=record, root=root),
+                        "a decode section with no KL figure passed as a proof")
+
+    def test_a_flat_mc_default_flip_is_a_finding(self):
+        # the number the audit ruling of 20.12.2026 put behind its switch: a tree that ships it on fails
+        values = {name: pin.value for name, pin in PINS.items()}
+        values["GGML_OPENCL_MV_Q8_FLAT_MC"] = 8
+        found = drift_findings(values, AUDITED)
+        self.assertEqual(len(found), 1)
+        self.assertIn("ships 8, pinned 0", found[0])
+
     def test_a_proven_flip_is_not_held_to_the_off_parse(self):
         # "off until proven": a pin at 1 with a resolving record is not judged by the off form
         text = "int f(void) { return 0; }"
@@ -906,7 +1036,7 @@ class Mutations(unittest.TestCase):
         body = self.text[self.text.index("static int ggml_cl_lever_default"):]
         rows = sorted((name, pin.value) for name, pin in PINS.items())[:3]
         decoy = "// d[] = { " + ", ".join('{ "%s", %d }' % (n, v) for n, v in rows) + " }\n"
-        flipped = body.replace('{ "GGML_OPENCL_TOPK_NIB", 1 }', '{ "GGML_OPENCL_TOPK_NIB", 2 }', 1)
+        flipped = body.replace('{ "GGML_OPENCL_TOPK_NIB", 2 }', '{ "GGML_OPENCL_TOPK_NIB", 1 }', 1)
         mutated = self.text[:self.text.index("static int ggml_cl_lever_default")] + decoy + flipped
         self.assertNotEqual(mutated, self.text, "the mutation did not apply: the table moved")
         with self.assertRaises(AssertionError):
@@ -915,7 +1045,7 @@ class Mutations(unittest.TestCase):
     def test_an_unbalanced_brace_in_a_comment_does_not_truncate_the_table(self):
         # a brace inside a comment closes nothing; counting braces in raw text would cut the table
         # short and report the levers behind the cut as absent
-        old = '{ "GGML_OPENCL_ROUTER_TAIL1", 1 }'
+        old = '{ "GGML_OPENCL_ROUTER_TAIL1", 2 }'
         mutated = self.text.replace(old, old + " /* } */", 1)
         self.assertNotEqual(mutated, self.text, "the mutation did not apply: the row moved")
         table = lever_table(mutated)
@@ -933,8 +1063,8 @@ class Mutations(unittest.TestCase):
     def test_an_unreadable_table_row_is_a_finding(self):
         # an entry the parser cannot read must fail, not be skipped: C would evaluate it, and the
         # first row wins there, so a skipped row can be a lever's real default
-        old = '{ "GGML_OPENCL_TOPK_NIB", 1 }'
-        mutated = self.text.replace(old, '{ "GGML_OPENCL_TOPK_NIB", 0x1 }, ' + old, 1)
+        old = '{ "GGML_OPENCL_TOPK_NIB", 2 }'
+        mutated = self.text.replace(old, '{ "GGML_OPENCL_TOPK_NIB", 0x2 }, ' + old, 1)
         self.assertNotEqual(mutated, self.text, "the mutation did not apply: the row moved")
         with self.assertRaises(AssertionError):
             lever_table(mutated)
@@ -949,8 +1079,8 @@ class Mutations(unittest.TestCase):
             lever_table(mutated)
 
     def test_a_duplicate_table_row_is_a_finding(self):
-        old = '{ "GGML_OPENCL_TOPK_NIB", 1 }'
-        mutated = self.text.replace(old, old + ', { "GGML_OPENCL_TOPK_NIB", 2 }')
+        old = '{ "GGML_OPENCL_TOPK_NIB", 2 }'
+        mutated = self.text.replace(old, old + ', { "GGML_OPENCL_TOPK_NIB", 1 }')
         with self.assertRaises(AssertionError):
             lever_table(mutated)
 

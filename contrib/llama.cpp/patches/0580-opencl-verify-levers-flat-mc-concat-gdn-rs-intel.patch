@@ -4,8 +4,12 @@ Subject: [PATCH 61] opencl: a verify round's levers - multi-column flat product,
 
 Three levers of the verify graph, each behind its own switch:
 
-GGML_OPENCL_MV_Q8_FLAT_MC=<0..8>, default 8, =0 disables: a q8_0 product of 2..16 activation columns runs on
+GGML_OPENCL_MV_Q8_FLAT_MC=<0..8>, default 0, =0 disables: a q8_0 product of 2..16 activation columns runs on
 kernel_mul_mv_q8_0_f32_flat_mc, built once a (columns, block-read) pair, so the weights are read once a launch.
+The path changes the numerics of the products it takes and it was slower alone than the flat kernel in the
+lane that wrote it (inject 8192x260 26.9 -> 37.2 us, MUL_MAT 11,030 -> 11,163 us a step), so the default is off
+until a served speed row prices it: a start asks for it with the variable, and a GGML_OPENCL_FEWQ_EXACT=1 arm
+sets it (8) on its own.
 GGML_OPENCL_MV_Q8_FLAT_MC_GRF picks the GRF width (no flag, 256 GRF, auto large GRF) and
 GGML_OPENCL_MV_Q8_FLAT_MC_CHECK=1 runs the flat kernel behind every product and compares the bytes.
 
@@ -30,7 +34,7 @@ Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>
  .../ggml-opencl/kernels/gated_delta_net_intel.cl   |   55 +++++
  .../ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl    |  137 +++++++++++++
  tests/test-backend-ops.cpp                         |   21 ++
- 4 files changed, 427 insertions(+), 4 deletions(-)
+ 4 files changed, 428 insertions(+), 4 deletions(-)
 
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
 index eb64248..833de08 100644
@@ -44,15 +48,16 @@ index eb64248..833de08 100644
  #include <array>
  #include <memory>
  #include <charconv>
-@@ -2248,5 +2248,14 @@ struct ggml_backend_opencl_context {
+@@ -2248,5 +2248,15 @@ struct ggml_backend_opencl_context {
      int mv_q8_flat_nsg = 2;
      int mv_q8_rowsplit_maxrows = 2047;
-+    // df2: GGML_OPENCL_MV_Q8_FLAT_MC=<0..8> (default 8; =0 disables): 2..16 activation columns of a q8_0 product that
++    // df2: GGML_OPENCL_MV_Q8_FLAT_MC=<0..8> (default 0; =0 disables, =1..8 the columns a launch): 2..16 activation
++    // columns of a q8_0 product that
 +    // takes the flat kernel run kernel_mul_mv_q8_0_f32_flat_mc_nc, <n> columns a launch, the weights read once a
 +    // launch instead of once a column. Same operations and order per output element as the flat kernel.
 +    // GGML_OPENCL_MV_Q8_FLAT_MC_GRF=<0|1|2>: no flag, 256 GRF (default), auto large GRF.
 +    // GGML_OPENCL_MV_Q8_FLAT_MC_CHECK=1: every product also runs the flat kernel and the bits are compared.
-+    int mv_q8_flat_mc = 8, mv_q8_flat_mc_grf = 1, mv_q8_flat_mc_check = 0;
++    int mv_q8_flat_mc = 0, mv_q8_flat_mc_grf = 1, mv_q8_flat_mc_check = 0;
 +    std::string mv_q8_flat_src, mv_q8_flat_opts;
 +    std::map<int, cl_kernel> mv_q8_flat_mc_kernels;   // key: columns * 2 + block-read build
 +    long mv_q8_flat_mc_n = 0, mv_q8_flat_mc_checked = 0, mv_q8_flat_mc_bad = 0;

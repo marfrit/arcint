@@ -219,6 +219,22 @@ One text defect of its own, recorded here so it is not lost: `0582`'s comment
 above its struct field says `GGML_OPENCL_FEWQ_EXACT=<1|2> (unset or 0: off)`,
 while the struct default it introduces is `1`. The default is the code's.
 
+## After the audit ruling of 2026-12-20
+
+The default this record was written against has moved: `GGML_OPENCL_MV_Q8_FLAT_MC` ships **0** (operator audit
+ruling, 2026-12-20, `docs/decisions/2026-12-19-head-defaults.md`), because the path changes the numerics of the
+products it takes and was slower alone than the flat kernel a column. Two consequences for the text above, which
+stands as the record of its date:
+
+- The "unreachable under the default" property still holds, for a different reason: with `FEWQ_EXACT=0` the int8
+  few-column product serves Q8_0 at 2..16 columns first, and with `MV_Q8_FLAT_MC=0` the flat-mc dispatch does not
+  take the product. `MV_Q8_MC` still needs a start that declines the int8 product (`FEWQ_EXACT=1` or `2`) together
+  with `MV_Q8_FLAT_MC=0`.
+- The one coupling that survives is `0582`'s: a `FEWQ_EXACT=1` start still sets `mv_q8_flat_mc` to 8 when the
+  variable is unset. It is in the shipped source, its comment says so, and the switch's own row names it.
+
+The row in [`switches.md`](switches.md) changed with the default, as this record said it would.
+
 ## Where it lives
 
 - `GGML_OPENCL_MV_Q8_MC`, `_CHECK`: `0574`-`0577`; `GGML_OPENCL_MV_Q8_FLAT_MC`,

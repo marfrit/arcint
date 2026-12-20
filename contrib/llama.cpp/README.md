@@ -16022,10 +16022,12 @@ fusions and two model fixes, and four levers of the speculative verify of a deco
   it measured, read through one parse table (`ggml_cl_lever_default`) that is the single contract; an environment
   assignment wins verbatim, so `0` is a lever's kill switch and `1`/`2`/`11` keep the modes measured. A lever with a
   tree condition (the row-lane order, the one-column build, sub-group 16) stays default-on behind that condition.
-  Thirty-four names, `GGML_OPENCL_ROUTER_TAIL1` and `GGML_OPENCL_TOPK_NIB` and `GGML_OPENCL_FUSE_SHEXP2` at 2,
-  `GGML_OPENCL_MV_Q8_R5G` at 11, `GGML_OPENCL_FUSE_GDN_CONV` at 2, the rest at 1 including
-  `GGML_OPENCL_FUSE_QK_NORM_ROPE`, which was off by default when its card rows were measured. `code`; the defaults are
-  the lane's measured set (its own patch is the record of that).
+  Thirty-four names, `GGML_OPENCL_ROUTER_TAIL1` and `GGML_OPENCL_TOPK_NIB` and `GGML_OPENCL_KQ_RED_TAIL1` at 2,
+  `GGML_OPENCL_FUSE_SHEXP2` at 2, `GGML_OPENCL_MV_Q8_R5G` at 11, `GGML_OPENCL_FUSE_GDN_CONV` at 2, the rest at 1, and
+  `GGML_OPENCL_FUSE_QK_NORM_ROPE` at 0 (the value its card A/B recorded). `code`; the nine decode levers' modes are the
+  ones the release suite's proof arm carries (the operator's audit ruling of 2026-12-20,
+  `docs/decisions/2026-12-19-head-defaults.md`), and the defaults are otherwise the lane's measured set (its own patch
+  is the record of that).
 - 0569-opencl:-the-K-quant-f16-column-from-the-swiglu-mul-and-silu.patch: a producer whose output the next node
   converts with `kernel_cvt_f32_f16` writes that f16 column itself — the same round-to-nearest-even and scale 1.0f,
   and one flag a row for a value above the threshold, so a column that needs a power-of-two scale is redone from the
@@ -16093,9 +16095,9 @@ fusions and two model fixes, and four levers of the speculative verify of a deco
   vocabulary and no top-k over it. `LLAMA_DFLASH_COMPACT_TOPK=0` keeps the scatter. And the lattice becomes the graph's
   only result: without `t_logits` the context does not read 8 x n_vocab floats back to the host each round, which
   nothing reads; `LLAMA_DFLASH2_LOGITS_OUT=1` keeps the read-back. `code`.
-- 0580-opencl-verify-levers-flat-mc-concat-gdn-rs-intel.patch: four levers of a speculative verify, three of them
-  default-on: the flat q8_0 product's multi-column form (`GGML_OPENCL_MV_Q8_FLAT_MC`, default 8 columns a launch with
-  the `_GRF` sibling and the `_CHECK` gate) and the rowsplit form on top of it (0581); the CONCAT small-copy threshold
+- 0580-opencl-verify-levers-flat-mc-concat-gdn-rs-intel.patch: four levers of a speculative verify, each behind its
+  own switch: the flat q8_0 product's multi-column form (`GGML_OPENCL_MV_Q8_FLAT_MC`, default 0, so a start names the
+  columns a launch, with the `_GRF` sibling and the `_CHECK` gate) and the rowsplit form on top of it (0581); the CONCAT small-copy threshold
   (`GGML_OPENCL_CONCAT_SMALL_MAX`, default 1048576 elements); the rs_replay form of `GATED_DELTA_NET` on the Intel
   generation kernel (`GGML_OPENCL_GDN_RS_INTEL`, default on: a verify's pending tokens at K = 1, one to eight tokens,
   gathered mode, a shared q/k layout — its sums are the generation kernel's, the plain decode step's, not

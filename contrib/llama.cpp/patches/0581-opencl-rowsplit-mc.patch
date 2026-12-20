@@ -26,7 +26,7 @@ index 6b413b7..d76c991 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
 @@ -2257,6 +2257,12 @@ struct ggml_backend_opencl_context {
-     int mv_q8_flat_mc = 8, mv_q8_flat_mc_grf = 1, mv_q8_flat_mc_check = 0;
+     int mv_q8_flat_mc = 0, mv_q8_flat_mc_grf = 1, mv_q8_flat_mc_check = 0;
      std::string mv_q8_flat_src, mv_q8_flat_opts;
      std::map<int, cl_kernel> mv_q8_flat_mc_kernels;   // key: columns * 2 + block-read build
 +    // df2: GGML_OPENCL_MV_Q8_ROWSPLIT_MC (default 0; =1, with _FLAT_MC): a product whose one-column form sums K in slices

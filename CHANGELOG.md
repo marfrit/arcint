@@ -24,7 +24,8 @@ DEFAULT (OpenCL): `GGML_OPENCL_FEWQ_EXACT` is 0 (0582), so a Q8_0 weight times 2
 draft batch) takes the product 1.9.5 took, and the answers through it are 1.9.5's: on the Arc Pro B70, Qwen4-35B-A3B
 Q4_K_M, 1367 rows, the release's logits against the reference read exactly the previous series' at 8 and at 3
 columns (mean KL 0.0161 and 0.0165 nats, argmax agreement 96.12 % and 95.54 %, difference 0.0000; `measured-here`).
-`GGML_OPENCL_FEWQ_EXACT=1` is the opt-in: the f32-activation matvec, up to `GGML_OPENCL_MV_Q8_FLAT_MC` (8) columns
+`GGML_OPENCL_FEWQ_EXACT=1` is the opt-in: the f32-activation matvec, up to `GGML_OPENCL_MV_Q8_FLAT_MC` (8, which
+that arm sets when the variable is unset; the variable's own default is 0) columns
 a launch with the weight blocks read once a launch, a column's sums the one-column kernel's (380,000 products
 compared with `GGML_OPENCL_MV_Q8_FLAT_MC_CHECK=1`, none differs). It does not ship on because the same measurement
 reads it 1.02 points below in argmax agreement at 8 columns (95.10 %, mean KL 0.0162), past the 1-point bar; at 3
@@ -34,6 +35,43 @@ DEFAULT (OpenCL): the nine decode levers the intake-laminar gate kept opt-in shi
 decision of 2026-12-19 (`docs/decisions/2026-12-19-head-defaults.md`): `TOPK_NIB`, `PICK_WIDE`, `IDX_PAD_SG`,
 `KQ_GU_SPLIT`, `KQ_RED_SPLIT`, `KQ_RED_TAIL1`, `ROUTER_RED1`, `ROUTER_TAIL1` and `SHEXP_GATE_RED1`. A value in the
 environment still wins, so `=0` is each one's off switch.
+
+DEFAULT (OpenCL): those nine ship in the **modes the measured arm carried**, not in a mode nobody priced (operator
+audit ruling, 2026-12-20). The release suite's proof arm names its decode set in one lever list (`G1NINE` in its
+`run.sh`), and every recorded gain of the set was taken with it: `TOPK_NIB=2`, `PICK_WIDE=1`, `IDX_PAD_SG=1`,
+`KQ_GU_SPLIT=1`, `KQ_RED_SPLIT=1`, `KQ_RED_TAIL1=2`, `ROUTER_RED1=1`, `ROUTER_TAIL1=2`, `SHEXP_GATE_RED1=1`.
+`TOPK_NIB`, `ROUTER_TAIL1` and `KQ_RED_TAIL1` therefore ship 2 in `ggml_cl_lever_default()` (`0568`) and the other
+six 1; the modes before this correction were all 1, which is three of the nine away from the arm they were measured
+in. The cost of the change is what it buys: `TOPK_NIB=2` reads the rows of counts a row a lane, `ROUTER_TAIL1=2`
+keeps the tail's logits by block reads, `KQ_RED_TAIL1=2` is the row-lane tail of the arm - each is the mode the
+proof ran, and no separate price of the two modes against each other is recorded. An override still wins verbatim:
+`=0` off, `0/1/2` a mode. The switch-default cell pins all nine at these values and goes red on any other.
+Record: `docs/decisions/2026-12-19-head-defaults.md`.
+
+DEFAULT (OpenCL): `GGML_OPENCL_MV_Q8_FLAT_MC` is **0**, off, so the flat q8_0 few-column product (`0580`) is taken
+only when a start asks for it (operator audit ruling, 2026-12-20). It was 8 in this head. The reason is the lane's
+own negative arm: alone the path was slower than the flat kernel a column (inject 8192x260 26.9 -> 37.2 us,
+MUL_MAT 11,030 -> 11,163 us a step), it changes the numerics of the products it takes (a column's sums are the
+one-column flat kernel's rather than the int8 product's), and no served speed row of it on this head exists. It
+already sits behind `GGML_OPENCL_FEWQ_EXACT=0`: with that shipped default the int8 few-column product serves Q8_0
+at 2..16 columns, so a default start reaches neither path. A `GGML_OPENCL_FEWQ_EXACT=1` start sets
+`MV_Q8_FLAT_MC` to 8 by itself - that arm is its own decision and keeps it. `MV_Q8_FLAT_MC=<1..8>` is the opt-in,
+the 0..8 clamp and the `_GRF`/`_CHECK` switches are unchanged. The switch-default cell pins it at 0 in the audited
+half. Record: `docs/decisions/2026-12-19-head-defaults.md`.
+
+RULE (OpenCL, disclosed): the off-unless-proven rule of `docs/decisions/2026-12-18-audited-levers-off-unless-proven.md`
+admits a **prefill proof** beside its decode proof (operator audit ruling, 2026-12-20). A decode proof is token
+parity with a mean KL no more than 0.03 nats worse than the baseline arm; a prompt-side fusion leaves the decode
+graph untouched, so no such figure of it exists, and demanding one kept the three prefill levers off until further
+notice rather than until they are proven. A prefill proof is byte-exact CHECK rows on the shipped tree (0
+differing), a prefill wall row, and token parity on the prompt (identical text md5). The 0.03 nats bar is unchanged
+and binds wherever a decode KL figure is stated: a section that states one worse than the bar is no proof in either
+shape. The device-free cell reads both shapes and still goes red on a pin that ships on without one. Nothing is
+enabled by this: `GGML_OPENCL_CVT_FUSE` (`0569`), `GGML_OPENCL_F32MM_BM` with `GGML_OPENCL_F32MM_GATE1` (`0570`) and
+`GGML_OPENCL_HC_NORM_ROW` (`0571`) ship 0 as before. What is on record for them is a basis: on a 4,096-token graph
+their CHECK rows read 0 differing with an identical text md5, and they took 23.6 ms, 6.2 ms and 22.2 ms off that
+prompt's prefill in that lane arm. Enabling one needs a prefill wall row on the shipping head first, which is not
+taken yet. Record: `docs/decisions/2026-12-18-audited-levers-off-unless-proven.md`.
 
 NEW (speculation): a watchdog on every drafter arm (`--llama-mtp`, `--llama-dflash`, DSpark). After a run of
 consecutive verify rounds with no draft accepted the drafter's state for that lane is reset and a warning names the
