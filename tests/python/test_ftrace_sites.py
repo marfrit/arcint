@@ -586,7 +586,7 @@ class Sites(unittest.TestCase):
 
     def test_llama_context_sites(self):
         problems = []
-        call = "const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);"
+        call = "const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1, sched_ub);"   # 0585: the arena's scheduler
         begins = [i for i, l in enumerate(self.ctx) if "ggml_ftrace_begin_ubatch(" in l]
         at = [i for i, l in enumerate(self.ctx) if call in l]
         if len(begins) != 1:
