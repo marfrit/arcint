@@ -20,6 +20,12 @@ point into `DESIGN.md` at the tag `openvino-history` (`docs/history.md`).
 
 ## Unreleased
 
+LOG (speculation): a DFlash drafter's rounds appear in the MTP window trace, and the line records the arm's own floor.
+The per-round record (propose, verify, the round's own duration, the accepted and emitted counts) was gated on the arm
+not being a DFlash one, so a reading of a DFlash arm's rounds had nothing to read; the switch `ARCINT_MTP_TRACE` is now
+the only condition, the line's fields and format are unchanged, and `minp` carries `--llama-dflash-min-p` for those arms.
+A DFlash round writes `p=` empty: its selector picks drafts from transition scores, not from a head probability.
+
 FIX (speculation): the DFlash2 and DSpark drafters read the target's layer inputs where the target produced them.
 The target keeps the enabled layer inputs in a device buffer and the drafter's injection batch names their rows there
 (`llama_batch_ext_add_embd_row`, the pin's own `draft-dflash` path), so on a card that path needs no row of them to

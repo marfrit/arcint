@@ -114,6 +114,34 @@ class TraceFormat(unittest.TestCase):
         # the value precision survives (0.812345 must not read back as 0.812)
         self.assertAlmostEqual(r0["probs"][0], 0.812345, places=6)
 
+    def test_a_round_without_head_probabilities_is_a_line(self):
+        # A DFlash drafter's rounds carry `p=` empty with a whole block's rows:
+        # the format's third shape (exec/mtp_trace.h). Red before the widening:
+        # the two-shape check refused every line a dflash arm writes, so no
+        # parser could read that arm's trace at all.
+        line = ("mtp2 req=1 seq=0 pos=8192 rows=9 acc=7 nmax=8 minp=0.700000 tp=4.000 tv=33.000"
+                " ms=40.000 p=")
+        r = mw.parse_line(line)
+        self.assertEqual((r["rows"], r["acc"], r["probs"]), (9, 7, []))
+        self.assertEqual(mw.render(r), line)
+        # and the two probability shapes are still checked: a partial list is red
+        with self.assertRaises(mw.TraceError):
+            mw.parse_line("mtp2 req=1 seq=0 pos=0 rows=9 acc=7 nmax=8 minp=0.000000 tp=4.000 tv=33.000"
+                          " ms=40.000 p=0.900000,0.800000")
+
+    def test_a_trace_without_probabilities_is_refused_not_priced(self):
+        # The width policy's chain is priced from a round's probabilities: over
+        # a DFlash arm's trace it would recommend the narrowest window for every
+        # round, which is arithmetic on nothing. The replay says so instead.
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "dflash.txt"
+            write_trace(path, [rec(rows=9, acc=7, nmax=8, probs=()) for _ in range(3)])
+            self.assertEqual(mw.main([str(path)]), 2)
+            # a mixed trace is replayed, with the rounds it could not price named
+            mixed = Path(d) / "mixed.txt"
+            write_trace(mixed, [rec(rows=9, acc=7, nmax=8, probs=())] + [rec()])
+            self.assertEqual(mw.main([str(mixed)]), 0)
+
     def test_malformed_lines_fail_loudly(self):
         # red: without the `mtp2 ` prefix check this parses as a record
         with self.assertRaises(mw.TraceError):

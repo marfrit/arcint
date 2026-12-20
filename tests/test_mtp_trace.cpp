@@ -102,6 +102,42 @@ TEST(mtp_trace_probs_tell_ceiling_end_from_floor_stop) {
     CHECK_EQ(l.substr(l.find(" p=") + 1), std::string("p="));
 }
 
+TEST(mtp_trace_records_a_dflash_arms_rounds) {
+    // The lane's guard (exec/backend_llama.cpp) used to be mtp_trace_on() &&
+    // !dflash_: a DFlash drafter's rounds were never written, so no statement
+    // about a pipeline's per-round overlap could be made for that arm. The
+    // switch is the only condition now, and the arm's kind is not one.
+    CHECK(lgc::mtp_trace_round_recorded(true, false));     // the MTP head's rounds
+    CHECK(lgc::mtp_trace_round_recorded(true, true));      // a DFlash drafter's: the same line
+    CHECK(!lgc::mtp_trace_round_recorded(false, true));    // the switch still turns both off
+    CHECK(!lgc::mtp_trace_round_recorded(false, false));
+
+    // One line a round for a DFlash-shaped round: the selector's drafts carry
+    // no head probability (`p` empty), a whole block verified, min-p the
+    // drafter's. A record per round is what the overlap reading counts.
+    unsigned lines = 0;
+    for (int round = 0; round < 32; ++round) {
+        if (!lgc::mtp_trace_round_recorded(true, /*dflash=*/true)) continue;
+        lgc::MtpTraceRound r;
+        r.req          = 1;
+        r.seq          = 0;
+        r.pos          = static_cast<long long>(round) * 5;
+        r.rows         = 5;
+        r.accepted     = 4;
+        r.nmax         = 4;
+        r.min_p        = 0.7;
+        r.t_propose_ms = 4.0;
+        r.t_verify_ms  = 33.0;
+        r.round_ms     = 40.0;
+        const std::string line = lgc::mtp_trace_line(r);
+        CHECK_EQ(line.rfind("mtp2 ", 0), 0u);
+        CHECK(line.find(" tv=33.000 ms=40.000 p=") != std::string::npos);
+        CHECK_EQ(line.substr(line.find(" p=") + 1), std::string("p="));   // no head probabilities
+        ++lines;
+    }
+    CHECK_EQ(lines, 32u);
+}
+
 TEST(mtp_trace_off_by_default) {
     // the switch is the environment variable, read per call; clear it here so
     // the case is not vacuous when the caller exported ARCINT_MTP_TRACE

@@ -1387,6 +1387,7 @@ public:
                 throw std::runtime_error(log::format("--llama-dflash-gguf %s: %s", cfg.llama_dflash_gguf.c_str(), err.c_str()));
             n_draft_ = n_dft;
             dflash_  = true;
+            mtp_min_p_ = cfg.llama_dflash_min_p;   // the trace's `minp` for this arm
             if (windows_ && !spec_->set_kv_windows(windows.data(), lanes_))
                 log::warn("load", "named lanes: the DFlash draft context takes no cell windows (a sliding-window "
                                   "cache); its attention spans its own window");
@@ -3448,7 +3449,9 @@ private:
             // buffered, because its duration is known only at the next round's
             // start; the replay needs the per-width round time and the chain's
             // own probabilities, and a draft never made is absent from `p`.
-            if (mtp_trace_on() && !dflash_) {
+            // every drafting arm, a DFlash drafter's included: the record is what
+            // a reading of the pipeline's rounds is made of (exec/mtp_trace.h)
+            if (mtp_trace_round_recorded(mtp_trace_on(), dflash_)) {
                 MtpTraceRound tr;
                 tr.req             = req_id;
                 tr.seq             = seq;
@@ -4308,7 +4311,9 @@ private:
     int                                   n_draft_ = 0;
     std::atomic<unsigned long long>       mtp_req_{0};   // requests served, the trace's `req`
 
-    double                                mtp_min_p_ = 0.0;   // --llama-mtp-min-p, for the trace's line
+    // the floor the trace's line records: --llama-mtp-min-p for the head,
+    // --llama-dflash-min-p for a DFlash/DSpark drafter (its selector's stop)
+    double                                mtp_min_p_ = 0.0;
     int                                   mtp_depth_max_ = 0;   // --llama-mtp-depth-max (exec/spec_depth.h): 0 off
     // --llama-checkpoints: per lane, the recurrent state at token counts the
     // lane's tokens still match, oldest first
