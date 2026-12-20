@@ -15,13 +15,15 @@ forever".
 
 Two sets, kept apart on purpose:
 
-  * AUDITED: the levers the default-orders cover - sixteen switch names for fifteen levers (the
-    F32MM tile lever is two switches). Each is 0 unless its proof resolves. The place for the next
+  * AUDITED: the levers the default-orders cover and still hold to off-unless-proven - the seven
+    switch names left after the operator's head-default decision of 19.12.2026 released the nine
+    G1 decode levers on as a set. Each is 0 unless its proof resolves. The place for the next
     names a decision delivers is marked.
-  * FROZEN_SHIPPED: every other switch of the lever table, plus the one audited switch that is a
-    measured threshold rather than an on/off. Their shipped value is frozen so that a change to a
-    default no decision covers is a deliberate edit that shows in the diff. A pin here can never
-    satisfy the off-unless-proven rule: the rule reads AUDITED only.
+  * FROZEN_SHIPPED: every other switch of the lever table, the nine G1 decode levers the operator
+    released as ON for the 1.9.6 head, plus the one audited switch that is a measured threshold
+    rather than an on/off. Their shipped value is frozen so that a change to a default no
+    decision covers is a deliberate edit that shows in the diff. A pin here can never satisfy the
+    off-unless-proven rule: the rule reads AUDITED only.
 
 A decode switch is read out of ggml_cl_lever_default, whose semantics are C's: the first matching
 row wins. The parser therefore reads only that function's body, on comment-stripped text, and
@@ -121,15 +123,9 @@ GATE = "int-lam verdict: keep opt-in"
 # --- the switches this order covers: 0 unless a proof resolves -------------------------------
 AUDITED = {
     # decode half: table rows of ggml_cl_lever_default
-    "GGML_OPENCL_TOPK_NIB":        Pin(0, GATE + " (trace row NO)"),
-    "GGML_OPENCL_PICK_WIDE":       Pin(0, GATE + " (trace row NO)"),
-    "GGML_OPENCL_IDX_PAD_SG":      Pin(0, GATE + " (trace row NO)"),
-    "GGML_OPENCL_KQ_GU_SPLIT":     Pin(0, GATE + " (trace row NO)"),
-    "GGML_OPENCL_KQ_RED_SPLIT":    Pin(0, GATE + " (trace row NO)"),
-    "GGML_OPENCL_KQ_RED_TAIL1":    Pin(0, GATE + " (trace row NO)"),
-    "GGML_OPENCL_ROUTER_RED1":     Pin(0, GATE + " (no per-lever proof)"),
-    "GGML_OPENCL_ROUTER_TAIL1":    Pin(0, GATE + " (no per-lever proof)"),
-    "GGML_OPENCL_SHEXP_GATE_RED1": Pin(0, GATE + " (CHECK cut)"),
+    # The nine G1 decode levers moved to the operator's head-default decision of 19.12.2026
+    # (docs/decisions/2026-12-19-head-defaults.md): they ship ON as a set and are pinned in
+    # FROZEN_SHIPPED below, with the environment override kept as the off switch.
     "GGML_OPENCL_FUSE_QK_NORM_ROPE": Pin(0, "B2/B3: the card A/B recorded no gain, so off"),
     "GGML_OPENCL_GDN_RS_INTEL":    PrefillPin(
         0, "B2/B3: off, its own build is not measured",
@@ -186,6 +182,16 @@ CONCAT_SMALL_MAX_PIN = ValuePin(
     value_re=r"e != nullptr \? \(size_t\) atoll\(e\) : \(size_t\) (\d+)")
 
 FROZEN_SHIPPED = {
+    # the nine G1 decode levers the operator released as ON for the 1.9.6 head, as a set
+    "GGML_OPENCL_TOPK_NIB":         Pin(1, "operator 2026-12-19: nine G1 decode levers ship ON as a set"),
+    "GGML_OPENCL_PICK_WIDE":        Pin(1, "operator 2026-12-19: nine G1 decode levers ship ON as a set"),
+    "GGML_OPENCL_IDX_PAD_SG":       Pin(1, "operator 2026-12-19: nine G1 decode levers ship ON as a set"),
+    "GGML_OPENCL_KQ_GU_SPLIT":      Pin(1, "operator 2026-12-19: nine G1 decode levers ship ON as a set"),
+    "GGML_OPENCL_KQ_RED_SPLIT":     Pin(1, "operator 2026-12-19: nine G1 decode levers ship ON as a set"),
+    "GGML_OPENCL_KQ_RED_TAIL1":     Pin(1, "operator 2026-12-19: nine G1 decode levers ship ON as a set"),
+    "GGML_OPENCL_ROUTER_RED1":      Pin(1, "operator 2026-12-19: nine G1 decode levers ship ON as a set"),
+    "GGML_OPENCL_ROUTER_TAIL1":     Pin(1, "operator 2026-12-19: nine G1 decode levers ship ON as a set"),
+    "GGML_OPENCL_SHEXP_GATE_RED1":  Pin(1, "operator 2026-12-19: nine G1 decode levers ship ON as a set"),
     "GGML_OPENCL_CONCAT_SMALL_MAX": CONCAT_SMALL_MAX_PIN,
     "GGML_OPENCL_FUSE_SHEXP2":      Pin(2, "frozen: the value the series ships"),
     "GGML_OPENCL_MV_Q8_R5G":        Pin(11, "frozen: the value the series ships"),
@@ -675,18 +681,17 @@ class ShippedDefaults(unittest.TestCase):
             self.assertIn(name, PINS, "%s has a shipped default and no pin: add it to AUDITED with its "
                                       "source, or to FROZEN_SHIPPED" % name)
 
-    def test_the_audited_set_is_the_sixteen_switch_names(self):
+    def test_the_audited_set_is_the_remaining_switch_names(self):
+        # the nine G1 decode levers left this set on 19.12.2026 (operator head decision):
+        # they are pinned at 1 in FROZEN_SHIPPED; these are the switches still off unless proven
         self.assertEqual(set(AUDITED), {
-            "GGML_OPENCL_TOPK_NIB", "GGML_OPENCL_PICK_WIDE", "GGML_OPENCL_IDX_PAD_SG",
-            "GGML_OPENCL_KQ_GU_SPLIT", "GGML_OPENCL_KQ_RED_SPLIT", "GGML_OPENCL_KQ_RED_TAIL1",
-            "GGML_OPENCL_ROUTER_RED1", "GGML_OPENCL_ROUTER_TAIL1", "GGML_OPENCL_SHEXP_GATE_RED1",
             "GGML_OPENCL_CVT_FUSE", "GGML_OPENCL_F32MM_BM", "GGML_OPENCL_F32MM_GATE1",
             "GGML_OPENCL_HC_NORM_ROW",
             # the four the B2/B3 order decided: three off-unless-proven
             "GGML_OPENCL_FUSE_QK_NORM_ROPE", "GGML_OPENCL_GDN_RS_INTEL",
             "GGML_OPENCL_MV_Q8_ROWSPLIT_MC",
         })
-        self.assertEqual(len(AUDITED), 16, "sixteen switch names for fifteen levers")
+        self.assertEqual(len(AUDITED), 7, "seven switch names for the remaining audited levers")
         self.assertEqual(AUDITED_TO_ADD, (), "the place for the next names a decision delivers")
 
     def test_the_record_names_the_rule_and_the_scope(self):
@@ -901,7 +906,7 @@ class Mutations(unittest.TestCase):
         body = self.text[self.text.index("static int ggml_cl_lever_default"):]
         rows = sorted((name, pin.value) for name, pin in PINS.items())[:3]
         decoy = "// d[] = { " + ", ".join('{ "%s", %d }' % (n, v) for n, v in rows) + " }\n"
-        flipped = body.replace('{ "GGML_OPENCL_TOPK_NIB", 0 }', '{ "GGML_OPENCL_TOPK_NIB", 1 }', 1)
+        flipped = body.replace('{ "GGML_OPENCL_TOPK_NIB", 1 }', '{ "GGML_OPENCL_TOPK_NIB", 2 }', 1)
         mutated = self.text[:self.text.index("static int ggml_cl_lever_default")] + decoy + flipped
         self.assertNotEqual(mutated, self.text, "the mutation did not apply: the table moved")
         with self.assertRaises(AssertionError):
@@ -910,7 +915,7 @@ class Mutations(unittest.TestCase):
     def test_an_unbalanced_brace_in_a_comment_does_not_truncate_the_table(self):
         # a brace inside a comment closes nothing; counting braces in raw text would cut the table
         # short and report the levers behind the cut as absent
-        old = '{ "GGML_OPENCL_ROUTER_TAIL1", 0 }'
+        old = '{ "GGML_OPENCL_ROUTER_TAIL1", 1 }'
         mutated = self.text.replace(old, old + " /* } */", 1)
         self.assertNotEqual(mutated, self.text, "the mutation did not apply: the row moved")
         table = lever_table(mutated)
@@ -919,7 +924,7 @@ class Mutations(unittest.TestCase):
 
     def test_a_row_behind_a_preprocessor_conditional_is_a_finding(self):
         # a region the parse cannot model is a failure, not a skip
-        old = '{ "GGML_OPENCL_KQ_RED_SPLIT", 0 }'
+        old = '{ "GGML_OPENCL_KQ_RED_SPLIT", 1 }'
         mutated = self.text.replace(old, "#if 0\n" + old + "\n#endif", 1)
         self.assertNotEqual(mutated, self.text, "the mutation did not apply: the row moved")
         with self.assertRaises(AssertionError):
@@ -928,7 +933,7 @@ class Mutations(unittest.TestCase):
     def test_an_unreadable_table_row_is_a_finding(self):
         # an entry the parser cannot read must fail, not be skipped: C would evaluate it, and the
         # first row wins there, so a skipped row can be a lever's real default
-        old = '{ "GGML_OPENCL_TOPK_NIB", 0 }'
+        old = '{ "GGML_OPENCL_TOPK_NIB", 1 }'
         mutated = self.text.replace(old, '{ "GGML_OPENCL_TOPK_NIB", 0x1 }, ' + old, 1)
         self.assertNotEqual(mutated, self.text, "the mutation did not apply: the row moved")
         with self.assertRaises(AssertionError):
@@ -944,14 +949,14 @@ class Mutations(unittest.TestCase):
             lever_table(mutated)
 
     def test_a_duplicate_table_row_is_a_finding(self):
-        old = '{ "GGML_OPENCL_TOPK_NIB", 0 }'
+        old = '{ "GGML_OPENCL_TOPK_NIB", 1 }'
         mutated = self.text.replace(old, old + ', { "GGML_OPENCL_TOPK_NIB", 2 }')
         with self.assertRaises(AssertionError):
             lever_table(mutated)
 
     def test_a_commented_table_row_is_a_finding(self):
-        old = '{ "GGML_OPENCL_KQ_RED_SPLIT", 0 }'
-        mutated = self.text.replace(old, '// { "GGML_OPENCL_KQ_RED_SPLIT", 1 }')
+        old = '{ "GGML_OPENCL_KQ_RED_SPLIT", 1 }'
+        mutated = self.text.replace(old, '// { "GGML_OPENCL_KQ_RED_SPLIT", 2 }')
         self.assertNotEqual(mutated, self.text, "the mutation did not apply: the row moved")
         with self.assertRaises(AssertionError):
             lever_table(mutated)

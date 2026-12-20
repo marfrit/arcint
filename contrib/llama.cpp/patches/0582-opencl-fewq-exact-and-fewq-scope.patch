@@ -6,7 +6,7 @@ index 5d5b061..f3b0f71 100644
      // (ggml_cl_mv_short_slices >= 2) runs kernel_mul_mv_q8_0_f32_rowsplit_mc at that slice count: the sums of
      // the ONE-COLUMN path per column (kernel_mul_mv_q8_0_f32_rowsplit), not the per-column flat kernel's.
      // With _FLAT_MC_CHECK=1 the reference of the compare is the rowsplit kernel a column.
-+    // df2x: GGML_OPENCL_FEWQ_EXACT=<1|2> (unset: 1, on; 0 or another value: off): a Q8_0 weight times 2..16 f32
++    // df2x: GGML_OPENCL_FEWQ_EXACT=<1|2> (unset: 0, off; 1 or 2: on): a Q8_0 weight times 2..16 f32
 +    // columns is not given to the few-column int8 product (whose activation is quantized); it takes the
 +    // f32-activation matvec, whose sums a column are the one-column kernel's. 1: with
 +    // kernel_mul_mv_q8_0_f32_flat_mc_nc, up to 8 columns a launch and the weights read once a launch (sets
@@ -15,7 +15,7 @@ index 5d5b061..f3b0f71 100644
 +    // GGML_OPENCL_FEWQ_SCOPE=verify: the int8 product is declined, for every type, in a graph the producer
 +    // states as a prompt's (ggml_ftrace_get_phase() == GGML_FTRACE_PHASE_PREFILL: arcint's prefill chunks, the
 +    // short tail chunks too); every other graph (a verify is a decode-phase graph) keeps it.
-+    int  fewq_exact = 1;
++    int  fewq_exact = 0;
 +    bool fewq_scope_verify = false;
      int mv_q8_rowsplit_mc = 0;
      std::map<int, cl_kernel> mv_q8_rowsplit_mc_kernels;
@@ -31,8 +31,8 @@ index 5d5b061..f3b0f71 100644
 +                    backend_ctx->mv_q8_flat_mc = 8;
 +                }
 +            }
-+            // the resolved value, not the variable that set it: the default is on, so a start that sets nothing
-+            // still keeps the Q8_0 2..16-column product out of the int8 product, and this line says so
++            // the resolved value, not the variable that set it: the default is off, so a start that sets nothing
++            // keeps the int8 product; a start that sets 1 or 2 prints this line with the resolved value
 +            if (backend_ctx->fewq_exact != 0) {
 +                GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT type=q8_0 path=fewq-exact value=%d flat-mc=%d\n",
 +                              backend_ctx->fewq_exact, backend_ctx->mv_q8_flat_mc);

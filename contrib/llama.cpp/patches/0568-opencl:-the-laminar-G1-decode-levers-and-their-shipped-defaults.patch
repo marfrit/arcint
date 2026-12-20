@@ -8,13 +8,12 @@ ggml_cl_lever_default, is now the single contract, and every G1 site reads it in
 getenv. An environment assignment wins verbatim, so a set variable is exactly what the caller asks
 (0 turns a lever off, 0/1/2 is a mode).
 
-What the table ships is the intake-laminar gate's decision, not G1's: the two defaults that gate
-credits (the id2 tile and the class-map depth gate) are not rows here, and the nine levers it kept
-opt-in are 0 - topk_nib, pick_wide, idx_pad_sg, kq_gu_split, kq_red_split and kq_red_tail1 (a trace
-row that never launched), router_red1 and router_tail1 (no per-lever CHECK; the fused-router CHECK
-is not the bit) and shexp_gate_red1 (its CHECK was cut). The rest of the table keeps the value G1
-measured, with the tree condition it had (KQ_RL, FUSE_TOPK_QUANT, FUSE_ROUTER_TOPK, FUSE_MOE_GU_IQ,
-!sg8).
+What the table ships is the operator's head-default decision for 1.9.6 (19.12.2026): the nine
+G1 levers the intake-laminar gate kept opt-in ship ON as a set - topk_nib, pick_wide, idx_pad_sg,
+kq_gu_split, kq_red_split, kq_red_tail1, router_red1, router_tail1 and shexp_gate_red1 - with the
+environment override kept as the off switch (0 turns one off, 0/1/2 is a mode). The rest of the
+table keeps the value G1 measured, with the tree condition it had (KQ_RL, FUSE_TOPK_QUANT,
+FUSE_ROUTER_TOPK, FUSE_MOE_GU_IQ, !sg8).
 
 Every comment and catalogue row that still described a lever this table leaves on as opt-in, or as
 built only on request, now states that default: the lane-M and lane-G sites (KQ_RL,
@@ -22,9 +21,9 @@ FUSE_TOPK_QUANT, FUSE_MOE_GU_IQ, FUSE_ROUTER_TOPK, MV_Q8_R5G with FUSE_SHEXP2 an
 kernels). FUSE_QK_NORM_ROPE keeps the value its card A/B recorded - off - so its comment says why;
 the fusion catalogue keeps its opt-in switch text unchanged.
 
-The nine opt-in rows are pinned by tests/python/test_lever_defaults.py: a device-free cell with the
-approved value of every row and the gate row that approved it, so a flip without a gate row fails
-the build instead of rewriting the expectation.
+The nine released rows are pinned by tests/python/test_lever_defaults.py: a device-free cell with
+the shipped value of every row and the decision behind it, so a flip without a recorded decision
+fails the build instead of rewriting the expectation.
 
 Co-Authored-By: pi ds41-flash-mid
 Co-Authored-By: DeepSeek V4.1 Flash (cloud, qwenplan) <noreply@example.invalid>
@@ -45,11 +44,11 @@ index 03c4030..f6ec94c 100644
 +// every parse below calls this instead of reading getenv directly. Unset means the value here, a set
 +// variable exactly what the caller asks (0 turns a lever off, 0/1/2 is a mode).
 +// The laminar lane G1 (lam-d-9, head eefb8a3) measured its levers together. The intake-laminar gate kept
-+// the nine it could not credit per lever opt-in at 0 (six with a trace row that never launched, two with
-+// no per-lever CHECK, one with its CHECK cut); the rest of the table is G1's measured value.
++// nine of them opt-in; the operator's 1.9.6 head decision (19.12.2026) ships those nine ON as a set, with
++// the environment override kept as the off switch (0 turns one off). The rest of the table is G1's measured value.
 +static int ggml_cl_lever_default(const char * name) {
 +    static const std::pair<const char *, int> d[] = {
-+        { "GGML_OPENCL_ROUTER_TAIL1", 0 }, { "GGML_OPENCL_TOPK_NIB", 0 }, { "GGML_OPENCL_FUSE_SHEXP2", 2 },
++        { "GGML_OPENCL_ROUTER_TAIL1", 1 }, { "GGML_OPENCL_TOPK_NIB", 1 }, { "GGML_OPENCL_FUSE_SHEXP2", 2 },
 +        { "GGML_OPENCL_MV_Q8_R5G", 11 },   { "GGML_OPENCL_MV_Q8_R5G_NR", 2 }, { "GGML_OPENCL_FUSE_GDN_CONV", 2 },
 +        { "GGML_OPENCL_FA_SPLIT_GQA", 1 }, { "GGML_OPENCL_FA_MERGE_PIPE", 1 }, { "GGML_OPENCL_FA_LIST", 1 },
 +        { "GGML_OPENCL_TOPK_SLM", 1 }, { "GGML_OPENCL_FUSE_IDX_Q8", 1 }, { "GGML_OPENCL_FUSE_FWHT_SET_ROWS", 1 },
@@ -57,10 +56,10 @@ index 03c4030..f6ec94c 100644
 +        { "GGML_OPENCL_FUSE_FWHT_GATE", 1 }, { "GGML_OPENCL_FWHT_SG", 1 }, { "GGML_OPENCL_FUSE_QK_NORM_ROPE", 0 },
 +        { "GGML_OPENCL_FUSE_MOE_DOWN_RED", 1 }, { "GGML_OPENCL_FUSE_TOPK_QUANT", 1 }, { "GGML_OPENCL_FUSE_ROUTER_TOPK", 1 },
 +        { "GGML_OPENCL_FUSE_MOE_GU_IQ", 1 }, { "GGML_OPENCL_KQ_RL", 1 }, { "GGML_OPENCL_GDN_GRF128", 1 },
-+        { "GGML_OPENCL_FUSE_GDN_CPY1", 1 }, { "GGML_OPENCL_FUSE_GDN_OUT", 1 }, { "GGML_OPENCL_ROUTER_RED1", 0 },
-+        { "GGML_OPENCL_SHEXP_GATE_RED1", 0 }, { "GGML_OPENCL_TOPK_SCAN", 1 }, { "GGML_OPENCL_KQ_RED_TAIL1", 0 },
-+        { "GGML_OPENCL_KQ_GU_SPLIT", 0 }, { "GGML_OPENCL_KQ_RED_SPLIT", 0 }, { "GGML_OPENCL_PICK_WIDE", 0 },
-+        { "GGML_OPENCL_IDX_PAD_SG", 0 },
++        { "GGML_OPENCL_FUSE_GDN_CPY1", 1 }, { "GGML_OPENCL_FUSE_GDN_OUT", 1 }, { "GGML_OPENCL_ROUTER_RED1", 1 },
++        { "GGML_OPENCL_SHEXP_GATE_RED1", 1 }, { "GGML_OPENCL_TOPK_SCAN", 1 }, { "GGML_OPENCL_KQ_RED_TAIL1", 1 },
++        { "GGML_OPENCL_KQ_GU_SPLIT", 1 }, { "GGML_OPENCL_KQ_RED_SPLIT", 1 }, { "GGML_OPENCL_PICK_WIDE", 1 },
++        { "GGML_OPENCL_IDX_PAD_SG", 1 },
 +    };
 +    static const int n = sizeof(d) / sizeof(d[0]);
 +    const char * e = getenv(name);
@@ -105,7 +104,7 @@ index 03c4030..f6ec94c 100644
 +            GGML_LOG_WARN("TAKEN src=opencl op=TOP_K path=topk_scan\n");
          }
 -        // GGML_OPENCL_TOPK_NIB=1 (opt-in): kernel_top_k_f32_v4, the select in passes of 16 bins without atomics (-DTK_NIB)
-+        // GGML_OPENCL_TOPK_NIB=1 (opt-in; =2 a pass reads the rows a row a lane): kernel_top_k_f32_v4, the select in passes of 16
++        // GGML_OPENCL_TOPK_NIB (default on; =0 off; =2 a pass reads the rows a row a lane): kernel_top_k_f32_v4, the select in passes of 16
 +        // bins without atomics (-DTK_NIB)
          bool tk_nib = false;
 -        if (const char * e = getenv("GGML_OPENCL_TOPK_NIB")) {

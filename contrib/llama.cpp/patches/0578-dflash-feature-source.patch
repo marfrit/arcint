@@ -193,11 +193,11 @@ index 1aad435..94f3c6d 100644
 +    }
 +    if (feature_source.empty() && target_feature == "hc_mixed") {
 +        feature_source = "attn_mix";
-+        LLAMA_LOG_INFO("%s: DFlash target_feature=hc_mixed -> feature_source=attn_mix\n", __func__);
++        LLAMA_LOG_WARN("%s: DFlash target_feature=hc_mixed -> feature_source=attn_mix\n", __func__);
 +    }
 +    if (!feature_source.empty()) {
 +        if (feature_source == "mean" || feature_source == "attn_mix") {
-+            LLAMA_LOG_INFO("%s: DFlash feature_source = '%s'\n", __func__, feature_source.c_str());
++            LLAMA_LOG_WARN("%s: DFlash feature_source = '%s'\n", __func__, feature_source.c_str());
 +            if (feature_source == "attn_mix") hparams.dflash_hc_mixed = true;
 +        } else {
 +            LLAMA_LOG_WARN("%s: unknown DFlash feature_source '%s'; the env switch ARCINT_DFLASH_FEATURE_SOURCE accepts 'mean' or 'attn_mix'\n",

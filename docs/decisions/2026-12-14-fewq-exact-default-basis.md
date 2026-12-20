@@ -1,5 +1,9 @@
 # Record: the default of `GGML_OPENCL_FEWQ_EXACT` rests on a row that is not significant (p = 0.095)
 
+> Superseded value 2026-12-19: the operator set the head default of `GGML_OPENCL_FEWQ_EXACT` to **0**
+> (`docs/decisions/2026-12-19-head-defaults.md`). The analysis below is the record of the earlier default-1
+> decision and stays as written.
+
 **Decision left in force.** This note changes no default and withdraws nothing. It records what the decision of
 2026-12-14/15 was argued on, as read on 2026-12-18, so that a later reader does not mistake the task row for
 evidence it does not carry.

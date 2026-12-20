@@ -1,0 +1,101 @@
+From 3d9c4761424b73c8583a18dd41561047612a08ec Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sat, 19 Dec 2026 19:33:34 +0100
+Subject: [PATCH] llama: own compute buffers for the graph arenas of a DFlash
+ draft context
+
+Two child schedulers sharing one gallocr invalidate each other on a backend whose
+compute buffer reset frees tensor extras: ggml_gallocr_alloc_graph resets the shared
+buffer and bumps the pool generation, so ggml_gallocr_can_reuse is false for the other
+arena and the two alternate topologies rebuild each other forever (OpenCL reset frees
+extras: measured on the B70, the draft context 0 reused / 100 built while the target
+reused 99/100). A DFlash draft context's small-ubatch arenas now get their own
+scheduler and their own compute buffer (the draft graph's reservation, 63.8 MiB on
+the B70), which appear in memory_breakdown() so the fit accounting counts them.
+
+Co-Authored-By: pi ds41-flash
+---
+ src/llama-context.cpp | 27 +++++++++++++++++++++++----
+ src/llama-context.h   |  7 +++++++
+ 2 files changed, 30 insertions(+), 4 deletions(-)
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index e1bf9c7..dc1fb3f 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -631,6 +631,7 @@ llama_context::llama_context(
+         // with -sm tensor, every reset of the meta compute buffers frees the state of their tensors, so the graphs of
+         // the arenas could not stay allocated
+         gf_res_scheds = !pipeline_parallel && model.split_mode() != LLAMA_SPLIT_MODE_TENSOR;
++        gf_res_standalone = gf_res_scheds && cparams.ctx_other != nullptr && model.arch == LLM_ARCH_DFLASH;
+ 
+         if (cparams.pipeline_parallel) {
+             LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
+@@ -2864,10 +2865,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+     bool on_main = !gf_res_scheds || ubatch.n_tokens >= cparams.n_ubatch;
+ 
+     if (!on_main && !arena.sched) {
+-        // the graphs of the schedulers that share the compute buffers are ordered by the backends, which are the same
+-        // objects, as when one scheduler computes consecutive graphs
+-        arena.sched.reset(ggml_backend_sched_new_child(sched.get(),
+-                backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), graph_max_nodes(), false, cparams.op_offload));
++        if (gf_res_standalone) {
++            arena.sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
++                    graph_max_nodes(), false, cparams.op_offload));
++            arena.own_buffers = true;
++        } else {
++            // the graphs of the schedulers that share the compute buffers are ordered by the backends, which are the same
++            // objects, as when one scheduler computes consecutive graphs
++            arena.sched.reset(ggml_backend_sched_new_child(sched.get(),
++                    backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), graph_max_nodes(), false, cparams.op_offload));
++        }
+         ggml_backend_sched_set_copy_callback(arena.sched.get(), sched_copy_experts, this);
+         ggml_backend_sched_set_realloc_callback(arena.sched.get(), sched_graph_realloc, this);
+     }
+@@ -5589,6 +5596,18 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
+             ret[buft].compute += ggml_backend_sched_get_buffer_size(sched.get(), backend);
+         }
+     }
++    // graph-arena schedulers that own their compute buffers (the DFlash draft context) are
++    // outside the main scheduler's figures; count them so the fit accounting sees them
++    if (gf_res_standalone) {
++        for (auto & arena : gf_res_prev) {
++            if (!arena.own_buffers || !arena.sched) {
++                continue;
++            }
++            for (size_t i = 0; i < backend_ptrs.size(); ++i) {
++                ret[backend_buft[i]].compute += ggml_backend_sched_get_buffer_size(arena.sched.get(), backend_ptrs[i]);
++            }
++        }
++    }
+     // 0443: the FLASH_ATTN port's class buffers, the most a device that runs the model's layers can
+     // allocate. It does so at its first prompt launches, outside the scheduler's buffers, so that a
+     // load-time figure would not see them. Counted with the port off too: which call takes the port is
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 5f24c73..5debed3 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -587,6 +587,7 @@ private:
+         ggml_backend_sched_ptr sched;             // created on first use, kept when the arena takes a new topology
+         bool                   on_main   = false; // the last graph of res was allocated in the main scheduler
+         bool                   allocated = false; // res is allocated in that scheduler
++        bool                   own_buffers = false; // the arena's scheduler owns its compute buffers (not shared with the main one)
+         uint64_t               last_used = 0;
+     };
+     std::vector<gf_res_arena> gf_res_prev;
+@@ -600,6 +601,12 @@ private:
+     // buffers frees the state of their tensors)
+     bool gf_res_scheds = true;
+ 
++    // a DFlash draft context alternates token and injection graphs, and on a backend whose
++    // compute buffer reset frees tensor extras (OpenCL) two schedulers sharing one buffer
++    // invalidate each other's allocation on every switch; its arenas get their own scheduler
++    // and their own compute buffer (the draft graph's reservation, measured 64 MiB on the card)
++    bool gf_res_standalone = false;
++
+     // the graph allocated in the main scheduler
+     llm_graph_result * gf_res_prev_active = nullptr;
+ 
+-- 
+2.47.3
+
