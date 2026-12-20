@@ -48,6 +48,18 @@ green until they are integrated and verified on an Arc Pro B70.
    - `kernel_hc_post_rinv_f32` (combine + next-mixer `1 / rms`) and `kernel_hc_pre_q8_1_f32`
      (HC pre-mix + two-term `q8_1` activation quantize matching `0000-01`).
 
+9. [`dory-self-spec-and-swa.md`](dory-self-spec-and-swa.md) (Dory — self-speculation & SWA)
+   - Feasibility of `--llama-swa-window` with `last_loop` (`0108:465`) and design for zero-weight
+     self-speculative loop drafting (`loops = 1/2` draft -> `loops = N` verify via `0118`).
+
+10. [`0583-delock-refactor-guide.md`](0583-delock-refactor-guide.md) (OpenCL concurrency)
+    - Step-by-step split of `ggml_cl_device_shared` vs. per-handle `ggml_backend_opencl_context`
+      to safely remove `dispatch_mu`, `kernels_mu`, and `init_mu` from `0583`.
+
+11. [`mul_mm_f32_f32_k2560.draft.cl`](mul_mm_f32_f32_k2560.draft.cl) (Flash-Next & Qwen4 — prefill)
+    - Exact F32 tiled SG16 GEMM (`BM=64, BN=64, BK=16`) targeting Flash-Next's remaining
+      `f32 k=2560 cols=16+` MTP-router prompt downgrade (`README.md:872`).
+
 ## B70 integration checklist
 
 1. Fold each kernel into its target `.cl` file (`mul_mm_kq_i8.cl` / `mul_mv_kq_q8_1.cl`)
