@@ -23,6 +23,19 @@ green until they are integrated and verified on an Arc Pro B70.
    - **Lossless:** identical arithmetic and reduction order to `mv_q45_K`.
    - Intentionally `Q4_K` only (`Q5_K` regressed +5% on B70 down in `inferzero`).
 
+3. [`mul_mm_id_iq3_s_i8_wide.draft.cl`](mul_mm_id_iq3_s_i8_wide.draft.cl) (Flash-Next — prefill)
+   - 512-column band wide SG16 int8 XMX tile for `IQ3_S` experts (110 B/superblock plane),
+     matching patch `0190`'s `I8W_*` macros and `0000-09`'s `iq3_s` decode.
+
+4. [`nvfp4_dspark_markov.draft.cl`](nvfp4_dspark_markov.draft.cl) (Inkling 2 Mini — DSpark)
+   - Exact UE4M3 + E2M1 `GET_ROWS` kernel for `GGML_TYPE_NVFP4`, eliminating CPU fallback
+     on unsloth's `dspark-Inkling-2-Mini-Q8_0` `markov_w1`/joint lookup (GitHub #11).
+
+5. [`ngpt_slerp_f32_slm.draft.cl`](ngpt_slerp_f32_slm.draft.cl) (Dory — fused nGPT update)
+   - SLM-cached 2-pass variant of patch `0114`'s `kernel_ngpt_slerp_f32` (10 KiB SLM at
+     `ne00 = 2560`), eliminating the third global read of `x`, `a`, `w` and recompute of `t`.
+   - **Lossless:** bit-for-bit identical to `kernel_ngpt_slerp_f32`.
+
 ## B70 integration checklist
 
 1. Fold each kernel into its target `.cl` file (`mul_mm_kq_i8.cl` / `mul_mv_kq_q8_1.cl`)
