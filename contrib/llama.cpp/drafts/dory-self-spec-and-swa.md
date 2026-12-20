@@ -43,9 +43,11 @@ lossless self-speculation without loading a separate drafter model:
 
 ### Protocol (single lane, `last_loop`, `N = unit_loops >= 2`)
 1. **Draft phase (`k` steps, `loops = 1`):**
-   - Call `llama_set_dory_loops(ctx_, 1)` (must NOT clear the KV cache when in self-spec mode —
-     note `0118`'s `llama_set_dory_loops` currently clears memory on count change; add a
-     `llama_set_dory_loops_keep_kv(ctx_, 1)` variant or separate draft-only flag).
+   - Call `llama_set_dory_loops(ctx_, 1)` — **patch `0118` already guarantees the KV cache is
+     not touched** (`include/llama.h:1229–1231`: *"The cache is not touched"*). It is only
+     `arcint`'s cross-turn slot reuse policy (`dory_reuse()` in `src/core/dory.h:119`) that
+     forces `DoryReuse::Reprefill` across separate requests.
+   - Always restore `unit_loops` on exit/error (see `dory-self-spec-prototype.h`).
    - Decode `k` greedy tokens at `[pos0 .. pos0 + k - 1]`. Because `1`-loop writes only the
      draft tail `[pos0 .. pos0 + k - 1]` into the `last_loop` cache, positions `< pos0` remain
      untouched `N`-loop KV!
