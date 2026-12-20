@@ -36,6 +36,18 @@ green until they are integrated and verified on an Arc Pro B70.
      `ne00 = 2560`), eliminating the third global read of `x`, `a`, `w` and recompute of `t`.
    - **Lossless:** bit-for-bit identical to `kernel_ngpt_slerp_f32`.
 
+6. [`0588-llama-verify-topk-standalone.draft.patch`](0588-llama-verify-topk-standalone.draft.patch) & [`0585-card-fault-diagnosis.md`](0585-card-fault-diagnosis.md) (Speculative verify top-k)
+   - Standalone `0588` rebased onto `sched.get()` (decoupled from `0585`, which faulted the
+     B70 on request 2).
+
+7. [`0119-fix-paged-slot-collision.draft.patch`](0119-fix-paged-slot-collision.draft.patch) & [`0119-slot-collision-analysis.md`](0119-slot-collision-analysis.md) (Unified KV / `--lane-ctx`)
+   - Guards `0119`'s paged K/V checks on `op_params[GGML_FA_PARAM_PAGE_SIZE] > 0` instead of
+     raw `src[5] != nullptr` and fixes `ggml_graph_plan()`'s `col0 > 0` reservation bug.
+
+8. [`hc_decode_fusions.draft.cl`](hc_decode_fusions.draft.cl) (Qwen4-35B-A3B & Flash-Next — decode)
+   - `kernel_hc_post_rinv_f32` (combine + next-mixer `1 / rms`) and `kernel_hc_pre_q8_1_f32`
+     (HC pre-mix + two-term `q8_1` activation quantize matching `0000-01`).
+
 ## B70 integration checklist
 
 1. Fold each kernel into its target `.cl` file (`mul_mm_kq_i8.cl` / `mul_mv_kq_q8_1.cl`)
