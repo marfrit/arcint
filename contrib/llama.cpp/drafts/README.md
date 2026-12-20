@@ -65,14 +65,30 @@ green until they are integrated and verified on an Arc Pro B70.
       `LLM_ARCH_DFLASH` draft contexts (`ARCINT_DFLASH_OWN_ARENAS=1`). Zero `ggml/` changes;
       avoids `0585`'s shared child `gallocr` request-2 card fault.
 
-## Companion tools & CPU gates
+13. [`dory-self-spec-prototype.h`](dory-self-spec-prototype.h) (Dory — self-speculation)
+    - Pure C++ `dory_self_spec_round()` reusing `walk_verify()`/`spec_round_commit()` with
+      RAII loop restoration (`0118`'s `llama_set_dory_loops` already preserves KV).
 
+14. [`mul_mm_id_iq3_s_i8_2d.draft.cl`](mul_mm_id_iq3_s_i8_2d.draft.cl) (Flash-Next — 2D-block int8 MoE)
+    - `0266` extension for `IQ3_S` route-packed 2D-block int8 XMX DPAS with 128/256-GRF
+      MoE tile sweep checklist.
+
+## Companion tools, runbook & CPU gates
+
+- [`B70-INTEGRATION-RUNBOOK.md`](B70-INTEGRATION-RUNBOOK.md) — ordered Phase 0–4 checklist
+  tying together all 14 drafts, sweep scripts, CPU gates, and analysis tools.
 - [`tests/test_unified_kv_0119.sh`](../../../tests/test_unified_kv_0119.sh) — CPU reproducer
   for `0119-fix-paged-slot-collision.draft.patch` (includes the unified-KV embedding cosine
   gate `docs/embedding-service.md:23-26`).
+- [`tests/test_dory_swa_last_loop.sh`](../../../tests/test_dory_swa_last_loop.sh) — wraparound
+  gate (`> 2 * n_swa`) for Dory `last_loop` + `--llama-swa-window`.
 - [`tools/audit_q5k_isa.py`](../../../tools/audit_q5k_isa.py) — offline parser for
   `GGML_OPENCL_KINFO=1` logs and `ocloc` `.asm`/`.zeinfo` dumps flagging spills, indirect GRF
   accesses, and rolled-loop retries in `Q5_K` kernels.
+- [`tools/b70_dflash2_sweep.sh`](../../../tools/b70_dflash2_sweep.sh) — DFlash2 A/B sweep
+  (`ARCINT_DFLASH_DEFER_INJECT`, `ARCINT_DFLASH_OWN_ARENAS`, `ARCINT_SPEC_TOPK_CHECK=1`).
+- [`tools/compare_b70_sweeps.py`](../../../tools/compare_b70_sweeps.py) — aggregates
+  `tools/b70_*_sweep.sh` output directories into a Markdown/JSON comparison table.
 
 ## B70 integration checklist
 
