@@ -9,9 +9,9 @@ Tuning, off-switch, red-case and diagnostic switches are for measuring and
 may change or go without notice.
 
 A switch here is an environment variable read by arcint, by one of its tools,
-or by the llama.cpp patch series in `contrib/llama.cpp/patches` (0001-0582,
+or by the llama.cpp patch series in `contrib/llama.cpp/patches` (0001-0586,
 without the dropped 0031, 0055, 0061 and 0078 (1.4.1), 0073 on its campaign branch and the
-retired 0076; 0079 reads no switch). The rows are not complete for 0518-0582: a
+retired 0076; 0079 reads no switch). The rows are not complete for 0518-0586: a
 switch added there without a row is documented only in its patch, so a missing
 row is not evidence that the switch does not exist. Switches the pinned llama.cpp tree reads by itself
 (`GGML_OPENCL_PLATFORM`, `GGML_OPENCL_FUSE_RMS_ADD`, `GGML_OPENCL_F16_MROW` and

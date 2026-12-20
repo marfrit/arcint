@@ -20,30 +20,30 @@ point into `DESIGN.md` at the tag `openvino-history` (`docs/history.md`).
 
 ## 1.9.6 — 2026-12-20
 
-SLOWER (OpenCL, accepted): Qwen4-35B-A3B without a drafter decodes 3.3 % slower than 1.9.5 at the shipped defaults
-(`measured-here`, Arc Pro B70: 107.9 against 111.7 tokens a second, six runs an arm interleaved in one window at the
-serving flags, 4.8k to 16k decoded tokens a run, within-arm range 0.2 % and 0.6 %). The cause is read by elimination,
-not per lever: `GGML_OPENCL_FEWQ_EXACT=0` leaves the build as slow, the 0583 lock is one uncontended mutex a graph, and
-what remains is the ten decode switches 1.9.5 shipped on and this release ships at 0 under the DEFAULT entries below.
-With its levers set the same build serves 114.6 to 114.7 tokens a second, above 1.9.5; a unit that wants that speed
-sets the switches (`docs/switches.md`). The figure was taken on the release line before its last merges (the drafter
-transport, the `--lane-ctx` refusal, the decode line's row counts); none of them changes a decode kernel. The speed
-gate of `DESIGN.md` §5 is not met on this row and the operator accepted the release with it.
+DEFAULT (OpenCL): `GGML_OPENCL_FEWQ_EXACT` is 0 (0582), so a Q8_0 weight times 2..16 f32 columns (a verify round, a
+draft batch) takes the product 1.9.5 took, and the answers through it are 1.9.5's: on the Arc Pro B70, Qwen4-35B-A3B
+Q4_K_M, 1367 rows, the release's logits against the reference read exactly the previous series' at 8 and at 3
+columns (mean KL 0.0161 and 0.0165 nats, argmax agreement 96.12 % and 95.54 %, difference 0.0000; `measured-here`).
+`GGML_OPENCL_FEWQ_EXACT=1` is the opt-in: the f32-activation matvec, up to `GGML_OPENCL_MV_Q8_FLAT_MC` (8) columns
+a launch with the weight blocks read once a launch, a column's sums the one-column kernel's (380,000 products
+compared with `GGML_OPENCL_MV_Q8_FLAT_MC_CHECK=1`, none differs). It does not ship on because the same measurement
+reads it 1.02 points below in argmax agreement at 8 columns (95.10 %, mean KL 0.0162), past the 1-point bar; at 3
+columns it is inside (95.76 %, 0.0161). Record: `docs/decisions/2026-12-19-head-defaults.md`.
 
-DEFAULT (OpenCL): `GGML_OPENCL_FEWQ_EXACT` is 1 and `GGML_OPENCL_MV_Q8_FLAT_MC` is 8, both new in this release
-(0580, 0582). A Q8_0 weight times 2..16 f32 columns (a verify round, a draft batch) no longer takes the int8
-few-column product, which quantizes the activation: it takes the f32-activation matvec, up to 8 columns a launch with
-the weight blocks read once a launch, and a column's sums are the one-column kernel's. A greedy answer that passes
-through such a product can therefore differ from 1.9.5's. `GGML_OPENCL_FEWQ_EXACT=0` is the way back to 1.9.5's
-product, `GGML_OPENCL_MV_Q8_FLAT_MC=0` turns the few-column kernel off; `GGML_OPENCL_MV_Q8_FLAT_MC_CHECK=1` runs the
-one-column kernel beside it and compares the bits.
+DEFAULT (OpenCL): the nine decode levers the intake-laminar gate kept opt-in ship on, as a set, by the operator's
+decision of 2026-12-19 (`docs/decisions/2026-12-19-head-defaults.md`): `TOPK_NIB`, `PICK_WIDE`, `IDX_PAD_SG`,
+`KQ_GU_SPLIT`, `KQ_RED_SPLIT`, `KQ_RED_TAIL1`, `ROUTER_RED1`, `ROUTER_TAIL1` and `SHEXP_GATE_RED1`. A value in the
+environment still wins, so `=0` is each one's off switch.
 
-NEW (speculation): a watchdog on every drafter arm (`--llama-mtp`, `--llama-dflash`, DSpark). After 8 consecutive
-verify rounds with no draft accepted and at least 24 drafts proposed in them, the drafter's state for that lane is
-reset and a warning names the lane and the count; after the third reset in one request drafting is off for the rest of
-that request and the target decodes alone. The thresholds are constants, there is no switch, and the cell that would
-hold them is owed. The answer is the target's either way; what changes is that a drafter that has stopped agreeing
-with its target stops costing verify rounds.
+NEW (speculation): a watchdog on every drafter arm (`--llama-mtp`, `--llama-dflash`, DSpark). After a run of
+consecutive verify rounds with no draft accepted the drafter's state for that lane is reset and a warning names the
+lane and the count; after the third reset in one request drafting is off for the rest of that request and the target
+decodes alone. The run that counts depends on the draw: 8 rounds with at least 24 drafts proposed under a greedy
+target, where the drafter's pick and the target's are the same argmax and eight misses mean a stale drafter; 64 rounds
+and 192 drafts under a sampled target (temperature above 0, top-k not 1), where a near-flat row makes eight misses an
+ordinary streak. The thresholds are constants, there is no switch; the rule is `src/exec/spec_watchdog.h` with its
+cell `tests/test_spec_watchdog.cpp`. The answer is the target's either way; what changes is that a drafter that has
+stopped agreeing with its target stops costing verify rounds.
 
 LOG (decode): the decode line says how much of the greedy decision still leaves the card — `rows pulled N of M steps
 (K from the card)`, one step a plain decode step or a verify round, K the decisions the card's argmax answered — and
@@ -66,6 +66,13 @@ rows its plan leaves out: a decode whose rows its window never reaches asks for 
 of a long prefill's decodes. The values are the same tensors either way, so the taps, the drafts and the answers do
 not change. Records: `docs/llama-engine.md` (what the two drafters read), the patch README's DSpark deviation table,
 and `tests/test_dflash_plan.cpp` for the row rule.
+`ARCINT_DFLASH_FEAT_DEV=0` keeps the host copies; `ARCINT_DFLASH_FEAT_DEV_CHECK=1` keeps the host extraction beside
+the device buffer, compares every row bit for bit and logs the rows compared and the mismatches (0584). A missing
+precondition is a warning with a refusal count, never a silent fallback, and the lines that name the feature source
+print without `-v`. The device buffer is counted as context in the memory breakdown (about 80 MiB at a batch of
+2048), so the fit check sees it.
+
+LOG (llama): `LLAMA_DECODE_TIMING=1` reports a drafter's context apart from its target's (0586).
 
 CONCURRENCY (OpenCL): one backend context per device is shared by every backend handle of that device, so two
 threads of one process (a test harness with `-j N`, a host that opens the device twice) reached the same kernel
@@ -76,11 +83,11 @@ serialized and the kq2d slots are swapped local-then-assign (`0583`). A unit run
 so the locks are uncontended on the served path; no default, switch, lever or env name changes.
 Record: `docs/decisions/2026-12-19-opencl-one-context-many-threads.md`.
 
-DEFAULT (OpenCL): the levers under audit ship off unless a proof is on record — the nine decode levers the
-intake-laminar gate kept opt-in and the prefill levers (the conversion fusion, the F32 tile lever — two switches — and
-the hc row block), per `docs/decisions/2026-12-18-audited-levers-off-unless-proven.md`. A unit that wants a fused path
-sets its switch; with the shipped values at 0 an unset switch is off, and a unit that relied on one being on has to set
-it now.
+DEFAULT (OpenCL): the prefill levers under audit ship off unless a proof is on record — the conversion fusion, the
+F32 tile lever (two switches) and the hc row block, per
+`docs/decisions/2026-12-18-audited-levers-off-unless-proven.md`. A unit that wants a fused path sets its switch; with
+the shipped values at 0 an unset switch is off, and a unit that relied on one being on has to set it now. The nine
+decode levers of that audit are the exception named above.
 DEFAULT (OpenCL): `GGML_OPENCL_FUSE_QK_NORM_ROPE` is 0 again, the value the card window that priced it recorded. A
 served A/B measured the off arm 1.5-3 % slower, inside that window's own production spread of 2.56 % (coder) and
 2.78 % (agent) — no gain is established either way, and a fusion with no proven gain does not ship on.
@@ -108,7 +115,7 @@ count per name instead of "at least one", the two bit-exact fusion cells are hel
 (1e-7), and the drafter's mask-id fallback has a device-free test.
 NEW: every default-on path that flips a switch reports the value it resolved (`TAKEN … path=fewq-exact`,
 `flat-mc`, `rs-intel`, the compact-head logits row), and the switch registry and the patch records cover the shipped
-series (0518-0582), with the build-time options named beside them.
+series (0518-0586), with the build-time options named beside them.
 NEW (tests, tools): the attribution lint defines its trailer grammar and holds its frozen record against a pinned
 identity, so silencing it by appending a key fails instead of passing, and a recorded contradiction is reported rather
 than corrected; the lever-default pin holds every lever's shipped default against the decision record and reads a proof

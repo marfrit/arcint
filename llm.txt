@@ -30,11 +30,13 @@
 - Flash-Next's production quant is ISTA-DASLab's GSQ-RCO IQ3_S since
   2026-10-20 (operator): 33.3 t/s decode on six answers, KL 0.127 against
   Q8_0 (IQ3_XXS 38.0 t/s, 0.217, the rollback).
-- Version 1.9.6: the levers under audit ship off unless a proof is on record
-  (docs/decisions/2026-12-18-audited-levers-off-unless-proven.md), the prefill levers with them, and the values the
-  card windows recorded are back; CONCURRENCY (OpenCL): one backend context per device is shared by every backend
-  handle of that device, and the first touch, the lazy build and one graph's dispatch are now serialized (0583).
-  405 patches.
+- Version 1.9.6 (2026-12-20): the prefill levers under audit ship off unless a proof is on record
+  (docs/decisions/2026-12-18-audited-levers-off-unless-proven.md), the nine decode levers ship on as a set and
+  GGML_OPENCL_FEWQ_EXACT is 0 (operator, docs/decisions/2026-12-19-head-defaults.md), and the values the card
+  windows recorded are back; CONCURRENCY (OpenCL): one backend context per device is shared by every backend
+  handle of that device, and the first touch, the lazy build and one graph's dispatch are now serialized (0583);
+  the DFlash2/DSpark drafters read the target's layer inputs from a device buffer (ARCINT_DFLASH_FEAT_DEV, =0 the
+  host copies); a drafter watchdog (8 rounds greedy, 64 sampled, off after three resets). 407 patches.
 - Version 1.9.5 (2026-12-17): NEW laminar decode (0518-0568): the conversion epilogue, the pooled indexer, the
   grouped GDN glue, the sparse attention levers, the K-quant column fusions. NEW laminar prefill batch1 (0569-0571):
   the K-quant f16 column, the F32 skinny GEMM tiles, the hc-combine with the grouped norm (CVT_FUSE, HC_NORM_ROW,
