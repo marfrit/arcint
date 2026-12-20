@@ -2,9 +2,9 @@
 
 State as of 2026-12-19: arcint **1.9.6** (unreleased; 1.9.5 released 2026-12-17)
 on llama.cpp **`74e7f44`** (2026-12-03) with the patch series
-`contrib/llama.cpp/patches`: 410 patch files, the 12 folded ones
+`contrib/llama.cpp/patches`: 407 patch files, the 12 folded ones
 (`0000-01` to `0000-12`, the former 0001-0096; `FOLDED.md` there resolves the old
-numbers) and 0097-0588 one by one (0119-0123, 0125, 0126 and 0129-0131n are the KV window, an opt-in; 0126 also widens `GGML_MAX_SRC` for every tensor). One engine: libllama with
+numbers) and 0097-0586 one by one (0119-0123, 0125, 0126 and 0129-0131n are the KV window, an opt-in; 0126 also widens `GGML_MAX_SRC` for every tensor). One engine: libllama with
 ggml's OpenCL backend and arcint's Intel kernels. Three language services run
 in production on Intel Arc cards: the dense Qwen3.8-27B agent on the 24 GB Arc
 Pro B60, Qwen3.8-Flash-Next (125B-A6B) on the 32 GB Arc Pro B70 since 1.8.x
@@ -479,7 +479,7 @@ The cards (`measured-here` unless marked):
    └──────────────────────────────┬─────────────────────────────────┘
                                   │ libllama C API
    ┌──────────────────────────────▼─────────────────────────────────┐
-   │ llama.cpp 74e7f44 + contrib/llama.cpp/patches, 410 files       │
+   │ llama.cpp 74e7f44 + contrib/llama.cpp/patches, 407 files       │
    │  model, tokenizer, unified KV with a window per lane,          │
    │  recurrent state with per-token snapshots,                     │
    │  expert cache: VRAM slots + USM host bank + CPU misses         │
@@ -509,9 +509,9 @@ The cards (`measured-here` unless marked):
 
 ### 3.2 Kernels: the patch series
 
-`contrib/llama.cpp/patches` holds 410 patch files against the pin: 0001-0096
+`contrib/llama.cpp/patches` holds 407 patch files against the pin: 0001-0096
 folded into 12 (`0000-01` to `0000-12`; `FOLDED.md` there resolves the old
-numbers, which stay as labels in the record) and 0097-0588 one by one, their
+numbers, which stay as labels in the record) and 0097-0586 one by one, their
 measurements, KL, red cases and reviews in `contrib/llama.cpp/README.md` (a
 section a patch, a range section a merge's series; `measured-here` throughout).
 The table below names the mechanisms of the folded series by their old labels;
