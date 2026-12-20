@@ -23,17 +23,19 @@ the offline analysis tools.
 
 2. **Host C++ unit tests**
    - `g++ -std=c++17 -Wall -Wextra -Werror -Isrc -Itests -Ithird_party tests/test_main.cpp tests/test_dflash_plan.cpp`
-   - Full CMake build/run of `test_sampler`, `test_verify_walk`, and `tests/test_dory_self_spec.cpp` (for `dory-self-spec-prototype.h`).
+   - `g++ -std=c++17 -Wall -Wextra -Werror -Isrc -Itests -Ithird_party tests/test_main.cpp tests/test_dory_self_spec.cpp`
+   - Full CMake build/run of `test_sampler` and `test_verify_walk`.
 
 ---
 
 ## Phase 1 — Existing `candidate-196` Levers (no patch edits needed)
 Run each sweep twice: once with `--check --with-kinfo`, once for interleaved A/B timing:
-1. **Qwen4-35B-A3B `UD-Q4_K_XL` (Tier 1 lossless: `0569–0571`, `0525`, `0580`):**
+1. **Qwen4-35B-A3B `UD-Q4_K_XL` (Tier 1 lossless: `0569–0571`, `0525`, `0580`, plus `0504` `argmax_usm`):**
    ```bash
    tools/b70_tier1_sweep.sh --model "$QWEN4_GGUF" --check --with-kinfo --out out-t1-chk
    tools/b70_tier1_sweep.sh --model "$QWEN4_GGUF" --pp 4096 --reps 3 --out out-t1-ab
    ```
+   *(Note: verify `argmax_usm` (`GGML_OPENCL_ARGMAX_READ=0`) on a greedy served run with `ARCINT_GREEDY_DEVICE_CHECK=1`.)*
 2. **Qwen3.8-Flash-Next `IQ3_S` (`0168`, `0086/0087`, `0570`):**
    ```bash
    tools/b70_flashnext_sweep.sh --model "$FN_GGUF" --check --with-kinfo --out out-fn-chk
@@ -58,11 +60,13 @@ Run each sweep twice: once with `--check --with-kinfo`, once for interleaved A/B
 ---
 
 ## Phase 2 — Standalone Patch Integrations (low risk, isolated)
-1. [`0588-llama-verify-topk-standalone.draft.patch`](0588-llama-verify-topk-standalone.draft.patch)
-   - Decoupled from reverted `0585`. Verify with `ARCINT_SPEC_TOPK_CHECK=1`.
+1. [`0588-llama-verify-topk-standalone.draft.patch`](0588-llama-verify-topk-standalone.draft.patch) + [`0588-backend-llama-verify-topk.draft.patch`](0588-backend-llama-verify-topk.draft.patch)
+   - Decoupled from reverted `0585`; `backend_llama.cpp` draft verified `CLEAN_APPLY`. Verify with `ARCINT_SPEC_TOPK_CHECK=1`.
 2. [`0587-dflash-standalone-arenas.draft.patch`](0587-dflash-standalone-arenas.draft.patch)
    - Zero `ggml/` changes; test `ARCINT_DFLASH_OWN_ARENAS=1` via `tools/b70_dflash2_sweep.sh`.
    - Confirm plain serving (no DFlash) stays untouched across 2+ consecutive requests and `ctx_other` moves from `0 reused / 100 built` to ~`98/100 reused`.
+3. [`opencl-sampled-ids-get-async.draft.patch`](opencl-sampled-ids-get-async.draft.patch) (quick win matching `0502`) and later [`opencl-get-tensor-async.draft.patch`](opencl-get-tensor-async.draft.patch) (fixes `iface.get_tensor_async == NULL` globally under `0495` epoch rules).
+4. [`draft-head-on-device-argmax.draft.patch`](draft-head-on-device-argmax.draft.patch) — Phase A shrinks `DraftHead::pick()` readback to 8 B (`ARCINT_DRAFT_HEAD_ARGMAX_DEV=1`); Phase B removes the `h_` host round-trip.
 
 ---
 
@@ -80,6 +84,7 @@ check `GGML_OPENCL_KINFO=1` + `tools/audit_q5k_isa.py --strict` for 0 spills:
 | 6 | [`mul_mm_f32_f32_k2560.draft.cl`](mul_mm_f32_f32_k2560.draft.cl) | `mul_mm_f32_f32_l4_lm.cl` | `MUL_MAT -p type_a=f32,type_b=f32` `(2560, 512, 2048)` |
 | 7 | [`nvfp4_dspark_markov.draft.cl`](nvfp4_dspark_markov.draft.cl) | `get_rows.cl` | Confirm `block_nvfp4` field order vs `ggml-common.h` |
 | 8 | [`ngpt_slerp_f32_slm.draft.cl`](ngpt_slerp_f32_slm.draft.cl) | `ngpt_slerp_f32` | Bit-identical to patch `0114` |
+| 9 | [`dflash_walk.draft.cl`](dflash_walk.draft.cl) | `dflash` drafter | Bit-identical to `dflash_walk.h` (`<= 32 B` readback; see [`dflash-dspark-host-pulls.md`](dflash-dspark-host-pulls.md)) |
 
 ---
 

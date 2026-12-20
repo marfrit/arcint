@@ -89,10 +89,19 @@ green until they are integrated and verified on an Arc Pro B70.
     - On-device `kernel_dflash_walk` (replaces full lattice pull) and device-resident DSpark
       `f_rnn` ring design.
 
+19. [`dflash_walk.draft.cl`](dflash_walk.draft.cl) (DFlash2 — on-device lattice walk)
+    - SG16 single-group OpenCL kernel matching `src/exec/dflash_walk.h` (`<= 32 B` output).
+
+20. [`opencl-get-tensor-async.draft.patch`](opencl-get-tensor-async.draft.patch) (OpenCL — global async read)
+    - Longer-term `ggml-opencl.cpp` fix populating `iface.get_tensor_async` with `0495`
+      epoch safety and `0503` USM staging support.
+
 ## Companion tools, runbook & CPU gates
 
 - [`B70-INTEGRATION-RUNBOOK.md`](B70-INTEGRATION-RUNBOOK.md) — ordered Phase 0–4 checklist
-  tying together all 14 drafts, sweep scripts, CPU gates, and analysis tools.
+  tying together all 20 drafts, sweep scripts, CPU gates, and analysis tools.
+- [`tests/test_dory_self_spec.cpp`](../../../tests/test_dory_self_spec.cpp) — host C++ unit
+  tests for `dory-self-spec-prototype.h`.
 - [`tests/test_unified_kv_0119.sh`](../../../tests/test_unified_kv_0119.sh) — CPU reproducer
   for `0119-fix-paged-slot-collision.draft.patch` (includes the unified-KV embedding cosine
   gate `docs/embedding-service.md:23-26`).
