@@ -6,6 +6,8 @@
 #   - 0571: GGML_OPENCL_HC_NORM_ROW=1   (check: GGML_OPENCL_HC_NORM_ROW_CHECK=1)
 #   - 0525: GGML_OPENCL_KQ_RL=1         (check: GGML_OPENCL_KQ_RL_CHECK=1)
 #   - 0580: GGML_OPENCL_GDN_RS_INTEL=1  (no byte-check switch; needs KL/parity row)
+#   - 0504: GGML_OPENCL_ARGMAX_READ=0   (USM zero-copy argmax vs CL_TRUE default 1;
+#                                       check in served run: ARCINT_GREEDY_DEVICE_CHECK=1)
 #
 # Usage:
 #   tools/b70_tier1_sweep.sh --model /path/to/Qwen4-35B-A3B-UD-Q4_K_XL.gguf \
@@ -34,7 +36,7 @@ DRY_RUN=0
 EXTRA_ARGS=()
 
 usage() {
-    sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [[ $# -gt 0 ]]; do
@@ -76,6 +78,7 @@ BASE_ENV=(
     GGML_OPENCL_HC_NORM_ROW=0
     GGML_OPENCL_KQ_RL=0
     GGML_OPENCL_GDN_RS_INTEL=0
+    GGML_OPENCL_ARGMAX_READ=1
 )
 
 # name | extra env vars | check env vars (used when --check is set)
@@ -87,6 +90,7 @@ ARMS=(
     "prefill_all3|GGML_OPENCL_CVT_FUSE=7 GGML_OPENCL_F32MM_BM=1 GGML_OPENCL_F32MM_GATE1=1 GGML_OPENCL_HC_NORM_ROW=1|GGML_OPENCL_CVT_FUSE_CHECK=1 GGML_OPENCL_F32MM_CHECK=1 GGML_OPENCL_HC_NORM_ROW_CHECK=1"
     "kq_rl|GGML_OPENCL_KQ_RL=1|GGML_OPENCL_KQ_RL_CHECK=1"
     "gdn_rs_intel|GGML_OPENCL_GDN_RS_INTEL=1|"
+    "argmax_usm|GGML_OPENCL_ARGMAX_READ=0|ARCINT_GREEDY_DEVICE_CHECK=1"
 )
 
 run_arm() {
