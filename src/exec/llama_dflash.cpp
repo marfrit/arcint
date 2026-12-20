@@ -44,6 +44,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -271,12 +272,15 @@ public:
             return;
         }
         lanes_.resize(static_cast<size_t>(n_seq));
+        const char * defer_env = std::getenv("ARCINT_DFLASH_DEFER_INJECT");
+        defer_inject_ = defer_env != nullptr ? std::atoi(defer_env) != 0 : true;
 
         log::info("dflash", "DFlash2 drafter: %d drafts a block of %d, top-%d selector, target layer inputs %s, "
-                            "read from %s, window %d, %s attention, p_min %.2f; draft context of n_ctx %u (its cache holds the window), ubatch %d",
+                            "read from %s, window %d, %s attention, p_min %.2f, verify inject %s; draft context of n_ctx %u (its cache holds the window), ubatch %d",
                   n_draft_, block, top_k_, ls.c_str(),
                   dev_features_ ? "the target's device buffer" : "host copies", n_swa_, causal ? "causal" : "non-causal",
-                  static_cast<double>(min_p_), llama_n_ctx(ctx_dft_), n_ubatch_dft_);
+                  static_cast<double>(min_p_), defer_inject_ ? "deferred (accepted rows only)" : "immediate (all rows)",
+                  llama_n_ctx(ctx_dft_), n_ubatch_dft_);
         log::info("dflash", "DFlash2 target features: %s", dev_features_
                   ? (check_features_ ? "device buffer (CHECK: comparing against the host extraction, tolerance 0)" : "device buffer")
                   : "host copies");
@@ -316,8 +320,13 @@ public:
     }
 
     // One target decode of every part, then each part's rows into the
-    // drafter (common_speculative_process after every target decode)
+    // drafter (common_speculative_process after every target decode).
+    // For a single-lane verify batch with deferred injection enabled, the
+    // drafter injection waits until accept(seq, n_accepted) so rejected draft
+    // rows are never fed into ctx_dft_ or later removed by seq_rm.
     int decode_multi(const SpecPart* parts, size_t n_parts) override {
+        const int rf = flush_pending();
+        if (rf != 0) return rf;
         llama_batch_ext_clear(bt_);
         for (size_t k = 0; k < n_parts; ++k)
             for (size_t i = 0; i < parts[k].n; ++i) {
@@ -337,6 +346,15 @@ public:
         set_features(any_rows);
         const int r = llama_process(ctx_tgt_, LLAMA_PROCESS_TYPE_DECODE, bt_);
         if (r != 0) return r;
+#if ARCINT_DFLASH_RED != 5
+        // Single-lane verify: defer until accept() tells us which rows survived
+        // walk_verify(). Multi-lane combined verifies stay immediate because
+        // mu_ is released before each lane calls accept().
+        if (defer_inject_ && n_parts == 1 && parts[0].all_logits && parts[0].n > 0) {
+            pending_ = PendingInject{ true, parts[0].seq, parts[0].pos, parts[0].n, 0 };
+            return 0;
+        }
+#endif
         size_t off = 0;
         for (size_t k = 0; k < n_parts; ++k) {
             const int ri = inject(parts[k], off);
@@ -358,6 +376,7 @@ public:
     // n_max + 1), the walk truncated to each lane's budget, then the blocks'
     // K/V out of the draft cache
     void draft_multi(DraftPart* parts, size_t n_parts) override {
+        if (flush_pending() != 0) return;
         llama_batch_ext_clear(bd_);
         std::vector<int32_t> beg(n_parts, -1);
         const int            n_block = n_draft_ + 1;
@@ -402,11 +421,34 @@ public:
         }
     }
 
-    void reset(int /*seq*/) override {}   // the drafter carries no row
+    void reset(int seq) override {
+        if (pending_.valid && pending_.seq == seq) pending_ = {};
+    }
 
-    void accept(int /*seq*/, int /*n_accepted*/) override {}   // llama.cpp's is a no-op
+    // Inject only the accepted prefix (anchor + n_accepted drafts) of a
+    // deferred single-lane verify batch before seq_rm() cuts the rejected tail.
+    void accept(int seq, int n_accepted) override {
+        if (!pending_.valid || pending_.seq != seq) return;
+        const PendingInject p = pending_;
+        pending_ = {};
+        const size_t n_keep = dflash_accepted_rows(p.n, n_accepted);
+        if (n_keep == 0) return;
+        const SpecPart part{ p.seq, nullptr, n_keep, p.pos, true };
+        if (inject(part, p.off) != 0)
+            throw std::runtime_error("DFlash2 draft injection failed");
+    }
 
     bool seq_rm(int seq, size_t from) override {
+        if (pending_.valid && pending_.seq == seq) {
+            const PendingInject p = pending_;
+            pending_ = {};
+            const size_t n_keep = dflash_rows_before(p.pos, p.n, from);
+            if (n_keep > 0) {
+                const SpecPart part{ p.seq, nullptr, n_keep, p.pos, true };
+                if (inject(part, p.off) != 0)
+                    throw std::runtime_error("DFlash2 draft injection failed");
+            }
+        }
         llama_memory_t mt = llama_get_memory(ctx_tgt_);
         llama_memory_t md = llama_get_memory(ctx_dft_);
         if (!llama_memory_seq_rm(mt, seq, static_cast<llama_pos>(from), -1)) {
@@ -431,6 +473,7 @@ public:
         return {};   // red case: checkpoints without the drafter's state
 #else
         if (n == 0) return {};
+        if (pending_.valid && pending_.seq == seq && flush_pending() != 0) return {};
         const size_t size = llama_state_seq_get_size_ext(ctx_dft_, seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         if (size == 0) return {};
         Bytes s = spec_state_alloc(SpecStateKind::DflashWindow, n, size);
@@ -445,6 +488,7 @@ public:
     // server-context.cpp:3770-3771), cut to n; without one the drafter's
     // sequence starts empty and the next injections refill it
     void set_carried_state(int seq, size_t n, const Bytes& state) override {
+        if (pending_.valid && pending_.seq == seq) pending_ = {};
         llama_memory_t md = llama_get_memory(ctx_dft_);
         SpecStateView  v;
         if (n == 0 || !spec_state_view(state, SpecStateKind::DflashWindow, n, v)) {
@@ -490,6 +534,24 @@ private:
         DflashKeep keep;
         uint64_t   mismatches = 0;   // drafts whose drafter did not end where the target does
     };
+
+    struct PendingInject {
+        bool   valid = false;
+        int    seq   = 0;
+        size_t pos   = 0;
+        size_t n     = 0;
+        size_t off   = 0;
+    };
+
+    // Inject a deferred verify batch in full if another operation arrives
+    // before accept() consumed it (e.g. a second lane entering decode_multi()).
+    int flush_pending() {
+        if (!pending_.valid) return 0;
+        const PendingInject p = pending_;
+        pending_ = {};
+        const SpecPart part{ p.seq, nullptr, p.n, p.pos, true };
+        return inject(part, p.off);
+    }
 
     // The target's extraction of the layers this drafter reads, on or off for the
     // decode that follows: a decode whose rows the plan drops needs none of it, so
@@ -661,7 +723,9 @@ private:
     bool                  dev_features_ = false;   // the drafter reads the target's layer input device buffer
     bool                  check_features_ = false; // ARCINT_DFLASH_FEAT_DEV_CHECK: host compare beside the device path
     bool                  features_on_ = true;     // the target extracts the layers this drafter reads
+    bool                  defer_inject_ = true;    // ARCINT_DFLASH_DEFER_INJECT: inject only accepted verify rows
     bool                  warned_dev_  = false;
+    PendingInject         pending_;
     uint64_t              feat_check_rows_ = 0, feat_check_mismatches_ = 0, feat_check_mismatch_logs_ = 0;
     uint64_t              feat_dev_refusals_ = 0;  // preconditions that kept the device handoff off (loud, never silent)
 };

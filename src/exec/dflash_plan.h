@@ -30,4 +30,20 @@ inline size_t dflash_first_row(const DflashKeep& keep, size_t pos, size_t n, boo
     return i0;
 }
 
+// How many rows of a deferred verify batch [pos, pos + n) to inject once
+// `n_accepted` drafts were kept: the anchor (row 0) plus the accepted drafts,
+// clamped to [0, n]. A negative count injects none.
+inline size_t dflash_accepted_rows(size_t n, int n_accepted) {
+    if (n_accepted < 0) return 0;
+    return std::min(n, static_cast<size_t>(n_accepted) + 1);
+}
+
+// How many rows of a deferred verify batch [pos, pos + n) remain valid when
+// the sequence is cut at `from` before accept() ran: zero if the cut drops the
+// whole batch, otherwise the prefix strictly before `from`.
+inline size_t dflash_rows_before(size_t pos, size_t n, size_t from) {
+    if (from <= pos) return 0;
+    return std::min(n, from - pos);
+}
+
 }  // namespace lgc

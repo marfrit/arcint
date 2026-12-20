@@ -97,3 +97,25 @@ TEST(dflash_plan_a_32k_prefill_extracts_only_its_tail) {
     CHECK_EQ(dropped, 14);
     CHECK_EQ(dflash_first_row(keep, 28672, 2048, false), size_t{1536});
 }
+
+// Deferred verify injection keeps the anchor plus accepted drafts, clamped to
+// the verify batch size; negative counts inject nothing.
+TEST(dflash_accepted_rows_keeps_anchor_plus_accepted) {
+    CHECK_EQ(dflash_accepted_rows(8, 0), size_t{1});    // anchor only (all drafts rejected)
+    CHECK_EQ(dflash_accepted_rows(8, 1), size_t{2});
+    CHECK_EQ(dflash_accepted_rows(8, 7), size_t{8});    // all drafts accepted
+    CHECK_EQ(dflash_accepted_rows(8, 9), size_t{8});    // clamped to batch size
+    CHECK_EQ(dflash_accepted_rows(4, -1), size_t{0});
+    CHECK_EQ(dflash_accepted_rows(0, 0), size_t{0});
+}
+
+// If seq_rm cuts a sequence before accept() ran, only rows strictly before the
+// cut are injected; a cut at or before the batch start drops it entirely.
+TEST(dflash_rows_before_trims_to_cut) {
+    CHECK_EQ(dflash_rows_before(100, 8, 90), size_t{0});
+    CHECK_EQ(dflash_rows_before(100, 8, 100), size_t{0});
+    CHECK_EQ(dflash_rows_before(100, 8, 101), size_t{1});
+    CHECK_EQ(dflash_rows_before(100, 8, 104), size_t{4});
+    CHECK_EQ(dflash_rows_before(100, 8, 108), size_t{8});
+    CHECK_EQ(dflash_rows_before(100, 8, 120), size_t{8});
+}
