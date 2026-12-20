@@ -1,0 +1,325 @@
+# DRAFT — NOT IN contrib/llama.cpp/patches/ (no Intel GPU / llama.cpp tree at
+# pin 74e7f44 in this environment to apply, compile, or B70-verify).
+#
+# Standalone (non-shared) graph arenas for DFlash2 draft contexts — safe
+# replacement for reverted 0587 WITHOUT 0585's shared child gallocr.
+#
+# Why this avoids 0585's request-2 card fault:
+#   - Touches ZERO ggml/ files: no ggml_backend_sched_new_child(), no shared
+#     gallocr pool, no ggml_vbuffer_has_reset() / pool->gen invalidation.
+#   - Leaves gf_res_prev[2] (plain serving, single context, non-DFlash) 100%
+#     untouched.
+#   - Gives a DFlash2 draft context (ctx_other != nullptr &&
+#     model.arch == LLM_ARCH_DFLASH) up to 8 LRU topology arenas, each with its
+#     own standalone ggml_backend_sched_new() and compute buffer (~63.8 MiB on
+#     B70, counted in memory_breakdown()).
+#   - Gated behind ARCINT_DFLASH_OWN_ARENAS=1 (default off until B70-verified,
+#     per docs/decisions/2026-12-18-audited-levers-off-unless-proven.md).
+#
+# B70 verification gate:
+#   1. Apply against post-revert pin 74e7f44 (line numbers are approximate
+#      anchors from pre-0585 src/llama-context.{h,cpp}; verify with git apply
+#      --check).
+#   2. Plain serving smoke test (2+ consecutive requests, no DFlash): confirm
+#      zero change in VRAM or behavior and no request-2 fault.
+#   3. DFlash2 with LLAMA_DECODE_TIMING=1 ARCINT_DFLASH_OWN_ARENAS=1: confirm
+#      ctx_other moves from "0 reused / 100 built" to ~"98/100 reused" with
+#      identical accepted tokens and zero card faults.
+#
+# Also note: if combining with 0588-llama-verify-topk-standalone.draft.patch,
+# keep res->get_sched() for both.
+
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1152,6 +1152,10 @@ public:
+     // return true if the graph was updated and can be reused
+     bool can_reuse(const llm_graph_params & params);
+ 
++    // true if a graph built with the new parameters would have the same topology as the existing graph,
++    // the first check of can_reuse, which does not depend on the state of the memory
++    bool allow_reuse(const llm_graph_params & params) const { return this->params.allow_reuse(params); }
++
+     llm_graph_input_i * add_input(llm_graph_input_ptr input);
+ 
+     void add_fused_node(llm_graph_fused_node result);
+@@ -1164,6 +1168,9 @@ public:
+ 
+     void set_params(const llm_graph_params & params);
+ 
++    // the scheduler the graph was built for (nullptr falls back to llama_context::sched)
++    ggml_backend_sched_t get_sched() const { return params.sched; }
++
+     // important graph nodes
+     ggml_tensor * t_inp_tokens  = nullptr;
+     ggml_tensor * t_inp_embd    = nullptr; // [n_embd_inp, n_tokens]
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -571,8 +571,24 @@ private:
+     std::vector<ggml_backend_buffer_type_t> backend_buft;
+     std::vector<size_t>                     backend_buf_exp_size; // expected buffer sizes
+ 
+     // Separate arenas give batches with and without outputs distinct CUDA graph cache keys.
+     std::array<llm_graph_result_ptr, 2> gf_res_prev;
++
++    // Standalone per-topology arenas used ONLY by a DFlash2 draft context
++    // (ARCINT_DFLASH_OWN_ARENAS=1). Each arena owns its own ggml_backend_sched
++    // and compute buffers — never a shared child gallocr — so alternating
++    // draft topologies do not invalidate each other's OpenCL tensor extras.
++    struct dflash_arena {
++        llm_graph_result_ptr   res;
++        ggml_backend_sched_ptr sched;
++        bool                   allocated = false;
++        uint64_t               last_used = 0;
++    };
++    bool                      dflash_own_arenas = false;
++    std::vector<dflash_arena> dflash_arenas;
++    uint32_t                  dflash_arenas_max = 8;
++    uint64_t                  dflash_arena_tick = 0;
++
+     llm_graph_result_ptr gf_res_reserve;
+ 
+     // the graph result that is currently allocated in the main scheduler
+@@ -580,6 +596,9 @@ private:
+ 
+     llm_graph_result * get_gf_res_prev();
++    dflash_arena     & get_dflash_arena(const llm_graph_params & params);
++    void               dflash_arenas_invalidate();
+ 
+     // ...
+     llm_graph_params graph_params(
+                         llm_graph_result * res,
+                       const llama_ubatch & ubatch,
+             const llama_memory_context_i * mctx,
+-                          llm_graph_type   gtype) const;
++                          llm_graph_type   gtype,
++                    ggml_backend_sched_t   sched_arg = nullptr) const;
++
++    ggml_status graph_compute(
++                         ggml_cgraph * gf,
++                                bool   batched,
++                ggml_backend_sched_t   sched_arg = nullptr);
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -626,6 +626,15 @@ llama_context::llama_context(
+ 
+         cparams.pipeline_parallel = pipeline_parallel;
+ 
++        // Standalone arenas are opt-in and restricted to DFlash2 draft contexts
++        // so plain serving keeps the exact post-revert gf_res_prev[2] path.
++        const char * env_dflash_arenas = getenv("ARCINT_DFLASH_OWN_ARENAS");
++        dflash_own_arenas = env_dflash_arenas != nullptr && atoi(env_dflash_arenas) != 0 &&
++                            !pipeline_parallel &&
++                            model.split_mode() != LLAMA_SPLIT_MODE_TENSOR &&
++                            cparams.ctx_other != nullptr &&
++                            model.arch == LLM_ARCH_DFLASH;
++
+         if (cparams.pipeline_parallel) {
+             LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
+         }
+@@ -835,6 +844,12 @@ void llama_context::sched_reserve() {
+     for (auto & res : gf_res_prev) {
+         res->set_max_nodes(max_nodes);
+         res->reset();
+     }
++    for (auto & arena : dflash_arenas) {
++        arena.res->set_max_nodes(max_nodes);
++        arena.res->reset();
++        arena.sched.reset();
++    }
++    dflash_arenas_invalidate();
+ 
+     sched_new({
+@@ -1992,6 +2007,10 @@ bool llama_context::memory_update(bool optimize) {
+         for (auto & res : gf_res_prev) {
+             res->reset();
+         }
++        for (auto & arena : dflash_arenas) {
++            arena.res->reset();
++        }
++        dflash_arenas_invalidate();
+         gf_res_prev_active = nullptr;
+ 
+@@ -2845,28 +2864,62 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         return nullptr;
+     }
+ 
+-    auto * res = get_gf_res_prev();
++    llm_graph_result * res      = nullptr;
++    ggml_backend_sched_t sched_ub = sched.get();
++    bool * arena_alloc          = nullptr;
++    bool   on_main              = true;
++
++    if (dflash_own_arenas && ubatch.n_tokens < cparams.n_ubatch) {
++        auto & arena = get_dflash_arena(graph_params(nullptr, ubatch, mctx, gtype, nullptr));
++        if (!arena.sched) {
++            // Standalone scheduler with its own compute buffers (no shared child gallocr).
++            arena.sched.reset(ggml_backend_sched_new(
++                    backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
++                    graph_max_nodes(), false, cparams.op_offload));
++            ggml_backend_sched_set_copy_callback(arena.sched.get(), sched_copy_experts, this);
++            ggml_backend_sched_set_realloc_callback(arena.sched.get(), sched_graph_realloc, this);
++        }
++        res         = arena.res.get();
++        sched_ub    = arena.sched.get();
++        arena_alloc = &arena.allocated;
++        on_main     = false;
++    } else {
++        res = get_gf_res_prev();
++    }
+     auto * gf  = res->get_gf();
+ 
+     // the new graph parameters
+     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
+-    const auto gparams = graph_params(res, ubatch, mctx, gtype);
++    const auto gparams = graph_params(res, ubatch, mctx, gtype, sched_ub);
+ 
+     decode_timing * dt = g_dt_cur;
+     int64_t dt_t = dt ? ggml_time_us() : 0;
+     ggml_stage_mark(13, 0);
+-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
++    const bool is_alloc = on_main ? (gf_res_prev_active == res) : *arena_alloc;
++    if (!graph_reuse_disable && is_alloc && res->can_reuse(gparams)) {
+         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
+ 
+         n_reused++;
+         if (dt) dt->reused++;
+     } else {
+         if (dt) dt->built++;
+-        gf_res_prev_active = nullptr;
++        if (on_main) {
++            gf_res_prev_active = nullptr;
++        } else {
++            *arena_alloc = false;
++        }
+         res->reset();
+ 
+-        ggml_backend_sched_reset(sched.get());
+-        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
++        ggml_backend_sched_reset(sched_ub);
++        ggml_backend_sched_set_eval_callback(sched_ub, cparams.cb_eval, cparams.cb_eval_user_data);
+ 
+@@ -2881,14 +2934,18 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         }
+ 
+         if (dt) { const int64_t t = ggml_time_us(); dt->t_build += t - dt_t; dt_t = t; }
+-        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
++        if (!ggml_backend_sched_alloc_graph(sched_ub, gf)) {
+             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
+             ret = GGML_STATUS_ALLOC_FAILED;
+             return nullptr;
+         }
+         if (dt) { const int64_t t = ggml_time_us(); dt->t_alloc += t - dt_t; dt_t = t; }
+ 
+-        gf_res_prev_active = res;
++        if (on_main) {
++            gf_res_prev_active = res;
++        } else {
++            *arena_alloc = true;
++        }
+     }
+ 
+@@ -2908,7 +2965,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+ #if !(defined(GGML_FTRACE_RED) && GGML_FTRACE_RED == 13)
+     ggml_ftrace_begin_ubatch(ubatch.n_tokens, ubatch.pos != nullptr ? (int64_t) ubatch.pos[0] : -1);
+ #endif
+-    const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
++    const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1, sched_ub);
+     if (dt) dt->t_compute += ggml_time_us() - dt_t;
+ 
+@@ -3030,7 +3087,8 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
+ 
+     // extract logits
+     if (logits.data && t_logits) {
+-        ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
++        ggml_backend_sched_t sched_res = res->get_sched() ? res->get_sched() : sched.get();
++        ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched_res, t_logits);
+         GGML_ASSERT(backend_res != nullptr);
+         GGML_ASSERT(logits.data != nullptr);
+ 
+@@ -3695,6 +3753,36 @@ llm_graph_result * llama_context::get_gf_res_prev() {
+     return gf_res_prev[n_outputs > 0].get();
+ }
+ 
++void llama_context::dflash_arenas_invalidate() {
++    for (auto & arena : dflash_arenas) {
++        arena.allocated = false;
++    }
++}
++
++llama_context::dflash_arena & llama_context::get_dflash_arena(const llm_graph_params & params) {
++    dflash_arena * lru = nullptr;
++    for (auto & arena : dflash_arenas) {
++        if (arena.res->allow_reuse(params)) {
++            arena.last_used = ++dflash_arena_tick;
++            return arena;
++        }
++        if (lru == nullptr || arena.last_used < lru->last_used) {
++            lru = &arena;
++        }
++    }
++    if (dflash_arenas.size() < dflash_arenas_max) {
++        dflash_arenas.push_back({});
++        lru = &dflash_arenas.back();
++        lru->res = std::make_unique<llm_graph_result>(graph_max_nodes());
++    } else {
++        LLAMA_LOG_DEBUG("%s: recycling LRU standalone DFlash arena, n_tokens = %u\n",
++                __func__, params.ubatch.n_tokens);
++        lru->allocated = false;
++    }
++    lru->last_used = ++dflash_arena_tick;
++    return *lru;
++}
++
+@@ -4322,6 +4410,10 @@ ggml_cgraph * llama_context::graph_reserve(
+     for (auto & res : gf_res_prev) {
+         res->reset();
+     }
++    for (auto & arena : dflash_arenas) {
++        arena.res->reset();
++    }
++    dflash_arenas_invalidate();
+     gf_res_prev_active = nullptr;
+ 
+@@ -4391,13 +4483,15 @@ llm_graph_params llama_context::graph_params(
+                         llm_graph_result * res,
+                       const llama_ubatch & ubatch,
+             const llama_memory_context_i * mctx,
+-                          llm_graph_type   gtype) const {
++                          llm_graph_type   gtype,
++                    ggml_backend_sched_t   sched_arg) const {
++    ggml_backend_sched_t s = sched_arg ? sched_arg : sched.get();
+     return {
+         /*.model       =*/ &model,
+         /*.cparams     =*/ cparams,
+         /*.ubatch      =*/ ubatch,
+         /*.gtype       =*/ gtype,
+-        /*.sched       =*/ sched.get(),
++        /*.sched       =*/ s,
+         /*.backend_cpu =*/ backend_cpu,
+@@ -4437,7 +4531,11 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph
+ 
+ ggml_status llama_context::graph_compute(
+             ggml_cgraph * gf,
+-                   bool   batched) {
++                   bool   batched,
++   ggml_backend_sched_t   sched_arg) {
++    if (sched_arg == nullptr) {
++        sched_arg = this->sched.get();
++    }
+     // replace existing graph_compute's sched.get() references with sched_arg
+     int n_threads = batched ? cparams.n_threads_batch : cparams.n_threads;
+@@ -5589,6 +5687,17 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
+             ret[buft].compute += ggml_backend_sched_get_buffer_size(sched.get(), backend);
+         }
+     }
++    if (dflash_own_arenas) {
++        for (const auto & arena : dflash_arenas) {
++            if (!arena.sched) {
++                continue;
++            }
++            for (size_t i = 0; i < backend_ptrs.size(); ++i) {
++                ret[backend_buft[i]].compute +=
++                    ggml_backend_sched_get_buffer_size(arena.sched.get(), backend_ptrs[i]);
++            }
++        }
++    }
