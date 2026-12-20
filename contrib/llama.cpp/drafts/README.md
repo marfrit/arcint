@@ -60,6 +60,20 @@ green until they are integrated and verified on an Arc Pro B70.
     - Exact F32 tiled SG16 GEMM (`BM=64, BN=64, BK=16`) targeting Flash-Next's remaining
       `f32 k=2560 cols=16+` MTP-router prompt downgrade (`README.md:872`).
 
+12. [`0587-dflash-standalone-arenas.draft.patch`](0587-dflash-standalone-arenas.draft.patch) (DFlash2 — draft arena reuse)
+    - Standalone (non-shared) per-topology `ggml_backend_sched_new()` arenas restricted to
+      `LLM_ARCH_DFLASH` draft contexts (`ARCINT_DFLASH_OWN_ARENAS=1`). Zero `ggml/` changes;
+      avoids `0585`'s shared child `gallocr` request-2 card fault.
+
+## Companion tools & CPU gates
+
+- [`tests/test_unified_kv_0119.sh`](../../../tests/test_unified_kv_0119.sh) — CPU reproducer
+  for `0119-fix-paged-slot-collision.draft.patch` (includes the unified-KV embedding cosine
+  gate `docs/embedding-service.md:23-26`).
+- [`tools/audit_q5k_isa.py`](../../../tools/audit_q5k_isa.py) — offline parser for
+  `GGML_OPENCL_KINFO=1` logs and `ocloc` `.asm`/`.zeinfo` dumps flagging spills, indirect GRF
+  accesses, and rolled-loop retries in `Q5_K` kernels.
+
 ## B70 integration checklist
 
 1. Fold each kernel into its target `.cl` file (`mul_mm_kq_i8.cl` / `mul_mv_kq_q8_1.cl`)
