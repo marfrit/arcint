@@ -26,10 +26,9 @@ Co-Authored-By: pi qwenplan/deepseek-v4.1-flash <noreply@example.invalid>
  3 files changed, 71 insertions(+), 3 deletions(-)
 
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index dad895a..fa1040d 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -2068,6 +2068,7 @@ struct ggml_backend_opencl_context {
+@@ -2066,6 +2066,7 @@ struct ggml_backend_opencl_context {
      // 16 lanes, two columns a lane) in its own program (mul_mm_kq_i8_wide.cl),
      // built only when GGML_OPENCL_KQ_MM_ID_I8_WIDE asks for it.
      cl_kernel kernel_mul_mm_id_iq4_nl_i8_wide = nullptr;
@@ -37,7 +36,7 @@ index dad895a..fa1040d 100644
      cl_kernel kernel_mul_mm_id_q8_0_i8_wide   = nullptr;
      // 0222: the same wide program built a second time with I8W_XT=64 and I8W_SKIP=1 (64-pair tiles, the empty
      // 8-pair groups skipped), only when GGML_OPENCL_KQ_MM_ID_I8_XT=64 asks for it
-@@ -6882,7 +6883,8 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -6874,7 +6875,8 @@ static void load_cl_kernels(ggml_backend
                          // own program (mul_mm_kq_i8_wide.cl), built only when the
                          // switch asks for it: with the knob unset no wide text is
                          // compiled and both int8 formats take the narrow tile.
@@ -47,7 +46,7 @@ index dad895a..fa1040d 100644
                          if (wide_wanted) {
  #ifdef GGML_OPENCL_EMBED_KERNELS
                              const std::string wide_src {
-@@ -6905,6 +6907,9 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -6897,6 +6899,9 @@ static void load_cl_kernels(ggml_backend
                                      ggml_cl_downgrade("path=fallback reason=%s what=%s", "not-built", "id_i8_wide"), GGML_LOG_WARN("ggml_opencl: the wide int8 expert tile is not built; the narrow tile stays\n");
                                  } else {
                                      CL_CHECK((backend_ctx->kernel_mul_mm_id_iq4_nl_i8_wide = clCreateKernel(wide_prog, "kernel_mul_mm_id_iq4_nl_i8_wide", &err), err));
@@ -57,7 +56,7 @@ index dad895a..fa1040d 100644
                                      CL_CHECK((backend_ctx->kernel_mul_mm_id_q8_0_i8_wide = clCreateKernel(wide_prog, "kernel_mul_mm_id_q8_0_i8_wide", &err), err));
                                      CL_CHECK(clReleaseProgram(wide_prog));
                                      GGML_LOG_INFO("ggml_opencl: int8 DPAS expert GEMM (MUL_MAT_ID, 512-column band) built\n");
-@@ -60925,8 +60930,12 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
+@@ -60750,8 +60755,12 @@ static bool ggml_cl_mul_mat_id_kq(ggml_b
      // narrow tile and its grid are what runs; both are bit-identical there.
      static const char * i8w_env = getenv("GGML_OPENCL_KQ_MM_ID_I8_WIDE");
      static const bool   i8w_on  = kq_i8_wide_wanted(i8w_env) != 0;
@@ -72,6 +71,18 @@ index dad895a..fa1040d 100644
      if (i8_wide) {
          i8_kernel = i8w_kernel;
      }
+@@ -61298,6 +61307,11 @@ static bool ggml_cl_mul_mat_id_kq(ggml_b
+                            (size_t) offsetd + (size_t) (n_tok - 1) * nb2 + (size_t) (n_used - 1) * nb1 + (size_t) ne01 * sizeof(float));
+             size_t global_work_size[] = { (size_t) max_tiles * sg, (size_t) CEIL_DIV(ne01, w_bw) * w_xsg, 1 };
+             size_t local_work_size[]  = { (size_t) sg, (size_t) w_xsg, 1 };
++            static std::once_flag wide_taken[2];
++            std::call_once(wide_taken[ti == 10 ? 1 : 0], [&] {
++                GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT_ID type=%s path=%s k=%d rows=%d cols=%d\n",
++                              ggml_type_name(src0->type), ti == 10 ? "iq3_wide" : "iq4_wide", ne00, ne01, ne11);
++            });
+             backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
+             return true;
+         }
 diff --git a/ggml/src/ggml-opencl/kernels/mul_mm_kq_i8_wide.cl b/ggml/src/ggml-opencl/kernels/mul_mm_kq_i8_wide.cl
 index 1e24853..a921016 100644
 --- a/ggml/src/ggml-opencl/kernels/mul_mm_kq_i8_wide.cl
