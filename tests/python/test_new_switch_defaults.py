@@ -43,6 +43,8 @@ PATCH_PINS = {
                                      'getenv("GGML_OPENCL_GET_TENSOR_ASYNC"); return e != nullptr && atoi(e) != 0; }();'),
     "LLAMA_SAMPLED_IDS_READ_ASYNC": ("0591-*.patch",
                                      'getenv("LLAMA_SAMPLED_IDS_READ_ASYNC"); return e != nullptr && atoi(e) != 0; }();'),
+    "GGML_OPENCL_NGPT_SLERP_SLM": ("0597-*.patch",
+                                   'getenv("GGML_OPENCL_NGPT_SLERP_SLM"); return e != nullptr && atoi(e) != 0; }();'),
 }
 
 # the switches that must have a comparison arm beside them

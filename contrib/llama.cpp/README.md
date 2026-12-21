@@ -16148,3 +16148,9 @@ fusions and two model fixes, and four levers of the speculative verify of a deco
   backend's batch entry when the tensor is the whole I32 row buffer, and the result marked pending so the sampler's
   synchronize is the one wait. `LLAMA_SAMPLED_IDS_READ_ASYNC=1` is the switch and unset is the interface call, i.e.
   today's path. `code`.
+- 0597-opencl-ngpt-slerp-in-local-memory.patch: 0114's nGPT residual update reads `x`, `a` and `w` in three passes and recomputes `t` in the
+  third; at 2560 columns a row's `t` is 10 KiB of float4, so a work-group keeps it - the same statements in the same order, the third global
+  read and its recomputation gone, the output the base kernel's byte for byte. `GGML_OPENCL_NGPT_SLERP_SLM` (default 0) takes it for a row that
+  fits the local memory beside the sub-group sums, the base kernel otherwise; `GGML_OPENCL_NGPT_SLERP_SLM_CHECK=1` compares the two (tolerance 0,
+  `NGPTSLM-CHECK`, abort on a difference). The `NGPT_SLERP` cases of 0114 carry the gate (256 and 2560 columns, 1..512 rows, alpha-first,
+  in-place) and 0597 adds the 16384-column row that must decline the local-memory form. `code`.

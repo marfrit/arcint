@@ -51,6 +51,12 @@ verify's injection waits for the target's `accept()` - the anchor plus the accep
 cut - so a rejected draft row never enters the drafter's context. A rejected-row condition warns with the row count
 and the drafter keeps its rows: it never ends a request.
 
+NEW (OpenCL, opt-in): Dory's nGPT residual update keeps its row's `t` in the work-group's local memory
+(`GGML_OPENCL_NGPT_SLERP_SLM`, 0597): the same statements in the same order as 0114's kernel, the third global read
+of x, a and w and the recomputation of t gone, the output byte for byte the base kernel's. Taken only for a row that
+fits the local memory, base kernel otherwise, off until a card row prices it, with a `_CHECK` arm that compares the
+two at tolerance 0.
+
 TEST (ladder): the k-pair walk and `Sampler::sample_k` have device-free cells beside the full-row walk's
 (`tests/test_verify_walk.cpp`), the new switches are pinned off by a source-text cell
 (`tests/python/test_new_switch_defaults.py`), the drafts directory is indexed and guarded
