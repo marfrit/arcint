@@ -140,7 +140,7 @@ diff --git a/ggml/src/ggml-opencl/kernels/get_rows.cl b/ggml/src/ggml-opencl/ker
 index 1271539..5de84a1 100644
 --- a/ggml/src/ggml-opencl/kernels/get_rows.cl
 +++ b/ggml/src/ggml-opencl/kernels/get_rows.cl
-@@ -336,3 +336,59 @@ kernel void kernel_get_rows_q8_0_flat(
+@@ -336,3 +336,63 @@ kernel void kernel_get_rows_q8_0_flat(
  #endif
      }
  }
@@ -152,6 +152,10 @@ index 1271539..5de84a1 100644
 +// The scale and the value table are the ones ggml-quants.c uses: ggml_ue4m3_to_fp32 carries the
 +// half that kvalues_fp4 doubles, and kvalues_fp4 / 2 is the E2M1 magnitude set below, so a product
 +// here is a product there, bit for bit.
++// ggml-common.h's QK_NVFP4 and QK_NVFP4_SUB are host-side constants; a kernel program sees only its
++// own source, so the two the block reader needs are defined here, at the same values
++#define QK_NVFP4     64
++#define QK_NVFP4_SUB 16
 +//------------------------------------------------------------------------------
 +static inline float nvfp4_scale_to_f32(uchar x) {
 +    if (x == 0u || x == 0x7Fu) {
@@ -159,10 +163,10 @@ index 1271539..5de84a1 100644
 +    }
 +    const uint e = (x >> 3) & 0xFu;
 +    const uint m = x & 0x7u;
-+    // 2^(e-7) as a float exponent (e == 0 is the subnormal form, 2^-10); both forms carry the 0.5 that
-+    // ggml_ue4m3_to_fp32 applies, and the magnitude table below is kvalues_fp4's, so a product here is
-+    // the pin's product bit for bit
-+    const float pow2 = as_float((e == 0u ? 117u : e + 120u) << 23);
++    // 2^(e-7) as a float exponent (e == 0 is ldexpf(man, -9), the subnormal form); both forms carry
++    // the 0.5 that ggml_ue4m3_to_fp32 applies, and the magnitude table below is kvalues_fp4's, so a
++    // product here is the pin's product bit for bit
++    const float pow2 = as_float((e == 0u ? 118u : e + 120u) << 23);
 +    const float mant = e == 0u ? (float) m : 1.0f + (float) m * 0.125f;
 +    return mant * pow2 * 0.5f;
 +}

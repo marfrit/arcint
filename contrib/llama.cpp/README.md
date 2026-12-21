@@ -16167,3 +16167,8 @@ fusions and two model fixes, and four levers of the speculative verify of a deco
 - 0596-opencl-f32-wide-k-tile.patch: an F32xF32 tile for a wide K and many columns (the MTP head's router, K 2,560 at 512 rows and 16+ columns), BM 64 /
   BN 64 / BK 16 with A and B staged in local memory and the K accumulation in the `l4_lm` tile's order. `GGML_OPENCL_F32MM_K2560` (default 0) is the
   switch; `_CHECK=1` reports both arms' spread as a measurement, and the gate is test-backend-ops' K 2,560 cases against the CPU reference. `code`.
+- 0593-opencl-q4k-unrolled-matvec.patch: Q4_K's 1-token expert matvec with the super-block count a compile-time constant (8), so the blocks unroll;
+  its own build of the same source, the same statements and order as `mv_q45_K`'s Q4_K loop (bit for bit). `GGML_OPENCL_KQ_ID_Q4K_UNROLL=1`
+  builds and takes it for a stored-order Q4_K tensor at one token and K 2,048 that the row-lane order and the fused weighted sum have not taken - under the
+  shipped `KQ_RL` default that needs `KQ_RL=0` for a gate/up product; the gate is test-backend-ops' one-token case (8 experts, 8 slots, 512 rows, K
+  2,048) against the CPU reference. `code`.

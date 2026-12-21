@@ -1,0 +1,178 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sun, 21 Dec 2026 13:10:00 +0100
+Subject: [PATCH] opencl: Q4_K's one-token expert matvec with its blocks unrolled
+
+The 1-token Q4_K expert matvec walks its super-blocks in a runtime loop with two steps a lane; at
+K = 2,048 (eight blocks) a compile-time trip count lets the compiler unroll it and hoist the weight
+loads across the steps. This is that build: the same source, the same arguments, the same route and
+the same arithmetic statement for statement as mv_q45_K's Q4_K loop, only the blocks' count is the
+constant KQ_ID_Q4K_NB = 8, so every output is the base kernel's bit for bit.
+
+GGML_OPENCL_KQ_ID_Q4K_UNROLL=1 builds and takes it, and it ships unset: the second program compile
+happens only when the switch asks at load, and the kernel is taken only for a stored-order Q4_K
+tensor at one token and K 2,048 that the shipped row-lane order (0525) and the fused weighted sum
+(0522) have not taken - under the shipped defaults those arms run first, so the switch needs
+GGML_OPENCL_KQ_RL=0 to reach a gate/up product. A build that fails leaves the base kernel and says so.
+The gate is test-backend-ops' new one-token case (8 experts, 8 slots, 512 rows, K 2,048) against the
+CPU reference; the existing MUL_MAT_ID cases cover the multi-token shapes unchanged.
+
+Co-Authored-By: pi qwenplan/deepseek-v4.1-flash <noreply@example.invalid>
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp           | 108 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl | 70 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ tests/test-backend-ops.cpp                     | 3 +++
+ files | 108 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 108 insertions(+), 0 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 425f875..dad895a 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -2299,6 +2299,7 @@ struct ggml_backend_opencl_context {
+     // round 3: the expert matvec's second build (GGML_OPENCL_KQ_ID_NSG sub-groups a work-group,
+     // GGML_OPENCL_KQ_ID_BLOCKREAD=1 block reads): Q4_K, Q5_K, Q6_K; null without the knobs
+     cl_kernel kernel_mul_mv_id_kq_q8_1_alt[3] = {};
++    cl_kernel kernel_mul_mv_id_q4_K_q8_1_nb8 = nullptr;   // 0593: Q4_K's 1-token matvec, unrolled (its own build, off)
+     // round 3: the expert matvec for K <= 512 (the down product) with more rows a sub-group (GGML_OPENCL_KQ_ID_NDST_SHORT)
+     cl_kernel kernel_mul_mv_id_kq_q8_1_short[3] = {};
+     int kq_id_short_ndst = 0;
+@@ -5760,6 +5761,31 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                         GGML_LOG_WARN("ggml_opencl: the expert matvec's second build failed; the first build's kernels stay\n");
+                     }
+                 }
++                // 0593: Q4_K's 1-token expert matvec with the super-block count a compile-time constant. Its own
++                // build of the same source, only when GGML_OPENCL_KQ_ID_Q4K_UNROLL asks for it at load (unset:
++                // no second program compile, the base kernel as before).
++                {
++                    const char * q4u_env = getenv("GGML_OPENCL_KQ_ID_Q4K_UNROLL");
++                    static const bool q4u_on = q4u_env != nullptr && atoi(q4u_env) != 0;
++                    if (q4u_on) {
++                        const std::string opts = compile_opts + " -DN_DST=" + std::to_string(backend_ctx->kq_q8_1_ndst) +
++                            " -DN_SIMDGROUP=4 -DNCOLS=1 -DQSG=" + std::to_string(sg8 ? 8 : 16) +
++                            " -DKQ_ID_Q4K_UNROLL=1 -DKQ_ID_Q4K_NB=8";
++                        cl_program uprog = build_program_from_source_optional(backend_ctx, kernel_src.c_str(), opts);
++                        if (uprog != nullptr) {
++                            cl_int eu = CL_SUCCESS;
++                            backend_ctx->kernel_mul_mv_id_q4_K_q8_1_nb8 = clCreateKernel(uprog, "kernel_mul_mv_id_q4_K_q8_1_nb8", &eu);
++                            if (eu != CL_SUCCESS) backend_ctx->kernel_mul_mv_id_q4_K_q8_1_nb8 = nullptr;
++                            CL_CHECK(clReleaseProgram(uprog));
++                        }
++                        if (backend_ctx->kernel_mul_mv_id_q4_K_q8_1_nb8 != nullptr) {
++                            GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT_ID path=q4k-unroll kernel=mv_id_q4_K_nb8\n");
++                        } else {
++                            ggml_cl_downgrade("path=fallback reason=%s what=%s", "not-built", "q4k-unroll"),
++                                GGML_LOG_WARN("ggml_opencl: Q4_K's unrolled matvec build failed; the base kernel stays\n");
++                        }
++                    }
++                }
+                 // K <= 512 (the down product walks its K in one step a thread): more rows a sub-group, fewer threads
+                 {
+                     const char * nds_env = getenv("GGML_OPENCL_KQ_ID_NDST_SHORT");
+@@ -61196,6 +61222,18 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
+             kernel = backend_ctx->kernel_mul_mv_id_kq_q8_1_red[ti];
+             red    = true;
+         }
++        // 0593: Q4_K's 1-token matvec with the blocks unrolled, its own build. A stored-order Q4_K tensor
++        // at one token and K = 8 x 256 (the number in the build) takes it when the switch was on at load; the
++        // row-lane order (0525, the shipped default) and the fused weighted sum keep their own kernels.
++        if (ti == 0 && !gemm && !cache_src && n_tok == 1 && ne00 == 8 * 256 && !red &&
++            backend_ctx->kernel_mul_mv_id_q4_K_q8_1_nb8 != nullptr &&
++            kernel == backend_ctx->kernel_mul_mv_id_kq_q8_1[0]) {
++            kernel = backend_ctx->kernel_mul_mv_id_q4_K_q8_1_nb8;
++            static std::once_flag q4u_taken;
++            std::call_once(q4u_taken, [&] {
++                GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT_ID type=q4_K path=q4k-unroll rows=%d used=%d\n", ne01, n_used);
++            });
++        }
+         ggml_cl_kq_weight_args(kernel, src0, a);
+         CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &backend_ctx->prealloc_kq_xq.buffer));
+         CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &backend_ctx->prealloc_kq_xd.buffer));
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl b/ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl
+index a5a27ee..4215cd6 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl
+@@ -1268,3 +1268,70 @@ kernel void kernel_kq_rl_perm_us(global const ushort * src, global ushort * dst,
+     RL_PERM_BODY
+ }
+ #endif // KQ_RL
++
++// 0593: Q4_K's 1-token expert matvec with the super-block count a compile-time constant, so the loop
++// over the blocks unrolls and IGC can hoist the weight loads across steps. Only this build carries it
++// (-DKQ_ID_Q4K_UNROLL -DKQ_ID_Q4K_NB=8): the same arguments, the same route and the same arithmetic
++// statement for statement as mv_q45_K's Q4_K loop, so every output is the base kernel's bit for bit.
++#ifdef KQ_ID_Q4K_UNROLL
++static inline void mv_q4_K_unrolled(
++    global const uchar * q, global const uchar * sp, global const half * dp, global const half * dmp,
++    ulong blk0, int first_row, int ne01,
++    global const char * xq, global const float * xd, global const float * xs, global float * out, ulong res) {
++    const int lane = get_sub_group_local_id();
++    const int p = lane & 7, j = p >> 1, h = p & 1;
++    global const char  * xq2 = xq + res;
++    global const float * xd2 = xd + res / 32;
++    const int ne00 = KQ_ID_Q4K_NB * QK_K, n32 = KQ_ID_Q4K_NB * 8;
++
++    float acc[N_DST][MAXC];
++    #pragma unroll
++    for (int r = 0; r < N_DST; ++r) for (int c = 0; c < MAXC; ++c) acc[r][c] = 0.f;
++
++    for (int ib = lane >> 3; ib < KQ_ID_Q4K_NB; ib += 2) {
++        const int b32lo = ib * 8 + 2 * j, b32hi = b32lo + 1;
++        uint4 xl[MAXC], xh[MAXC], xl2[MAXC], xh2[MAXC];
++        float dl[MAXC], dh[MAXC], sl[MAXC], sh[MAXC], dl2[MAXC], dh2[MAXC];
++        #pragma unroll
++        for (int c = 0; c < MAXC; ++c) {
++            xl[c] = vload4(0, (global const uint *)(xq + c * ne00 + b32lo * 32 + 16 * h));
++            xh[c] = vload4(0, (global const uint *)(xq + c * ne00 + b32hi * 32 + 16 * h));
++            xl2[c] = vload4(0, (global const uint *)(xq2 + c * ne00 + b32lo * 32 + 16 * h));
++            xh2[c] = vload4(0, (global const uint *)(xq2 + c * ne00 + b32hi * 32 + 16 * h));
++            dl[c] = xd[c * n32 + b32lo]; dh[c] = xd[c * n32 + b32hi];
++            dl2[c] = xd2[c * n32 + b32lo]; dh2[c] = xd2[c * n32 + b32hi];
++            sl[c] = xs[c * n32 + b32lo]; sh[c] = xs[c * n32 + b32hi];
++        }
++        #pragma unroll
++        for (int r = 0; r < N_DST; ++r) {
++            if (first_row + r >= ne01) break;
++            const ulong b = blk0 + (ulong)r * KQ_ID_Q4K_NB + ib;
++            const uint4 w = vload4(0, (global const uint *)(q + b * 128 + 16 * p));
++            uint4 wl = w & 0x0F0F0F0Fu;
++            uint4 wh = (w >> 4) & 0x0F0F0F0Fu;
++            float sc0, m0, sc1, m1;
++            scale_min_pair(sp + b * 12, j, &sc0, &m0, &sc1, &m1);
++            const float d  = vload_half(0, dp + b);
++            const float dm = vload_half(0, dmp + b);
++            #pragma unroll
++            for (int c = 0; c < MAXC; ++c) {
++                const int il = dot4_us(wl, xl[c]),  ih = dot4_us(wh, xh[c]);
++                const int il2 = dot4_us(wl, xl2[c]), ih2 = dot4_us(wh, xh2[c]);
++                acc[r][c] += d * (sc0 * (dl[c] * (float)il + dl2[c] * (float)il2) + sc1 * (dh[c] * (float)ih + dh2[c] * (float)ih2))
++                           - dm * 0.5f * (m0 * sl[c] + m1 * sh[c]);
++            }
++        }
++    }
++    reduce_store(acc, out, 0, first_row, ne01);
++}
++
++__attribute__((intel_reqd_sub_group_size(16)))
++kernel void kernel_mul_mv_id_q4_K_q8_1_nb8(
++    global const uchar * q, global const uchar * s, global const half * d, global const half * dm,
++    global const char * xq, global const float * xd, global const float * xs,
++    global const char * ids, ulong offi, ulong nbi1, int n_used, int ne11,
++    global char * dst, ulong offd, ulong nb1, ulong nb2, int ne00, int ne01, ulong res) {
++    ID_PROLOGUE
++    mv_q4_K_unrolled(q, s, d, dm, blk0, first_row, ne01, cxq, cxd, xs + (ulong)col * (ne00 / 32), out, res);
++}
++#endif // KQ_ID_Q4K_UNROLL
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index cdec380..3a7f8c8 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -19655,6 +19655,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     // CUDA few-row MMQ for MUL_MAT_ID: strided experts, more than 32 experts
+     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32,  16, 4, true,  72, 13, 2048, 80));
+     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 128, 8, false, 72, 16, 2048));
++    // 0593: a one-token Q4_K expert product at K 2,048 (GGML_OPENCL_KQ_ID_Q4K_UNROLL=1): the unrolled matvec's
++    // shape, an expert's gate/up rows (512) with eight slots used
++    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 8, 8, false, 512, 1, 2048));
+     // CUDA few-row MMQ for NVFP4 (also in the loop above): 8-bit src1 (by default and with GGML_PREC_Q8) from 7 tokens (DGX Spark: 9),
+     // 4-bit src1 only with GGML_PREC_Q4, from 6 tokens (DGX Spark: 8), K = 8 units and not a multiple of 256
+     for (int64_t n : {7, 8, 9, 21, 24}) {

@@ -51,6 +51,10 @@ verify's injection waits for the target's `accept()` - the anchor plus the accep
 cut - so a rejected draft row never enters the drafter's context. A rejected-row condition warns with the row count
 and the drafter keeps its rows: it never ends a request.
 
+NEW (OpenCL, opt-in): Q4_K's one-token expert matvec with the blocks unrolled (`GGML_OPENCL_KQ_ID_Q4K_UNROLL`, 0593):
+the same statements as the base kernel, the block count a compile-time constant, its own build at load; off, and
+under the shipped `KQ_RL` default it needs `KQ_RL=0` to reach a gate/up product (the row-lane order runs first).
+
 NEW (OpenCL, opt-in): an F32 tile for a wide K and many columns (`GGML_OPENCL_F32MM_K2560`, 0596) - the MTP
 head's router at K 2,560, 512 rows and 16 or more columns, the shape the shipped F32 tiles fall through on. Same
 summation order as the `l4_lm` tile, off until a card row prices it, `_CHECK` reports both arms' spread.
