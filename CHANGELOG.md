@@ -78,6 +78,13 @@ measurement). Timing Qwen4-35B-A3B pp512/tg128: default 2757.17/106.32, `KQ_RL=0
 existing fp16 path is kept and 0592 is not pursued for 1.9.7 (route kernel relaunched every projection, narrow tile, low
 fill at pp512). It needs `KQ_RL=0` to take a Q4_K tensor under shipped defaults. The first failure record is
 superseded.
+NEW (OpenCL, opt-in): two HC decode launches (0598): `GGML_OPENCL_HC_POST_RINV=1` takes the combine, its inverse
+RMS and the grouped norm of one token in one launch, `GGML_OPENCL_HC_PRE_Q8_1=1` takes the Q8_0 HC up projection,
+its gated pre-mix and the q8_1 activation quantize of the following K-quant product in one launch (the quantizer's own
+statements and two-term encoding, into the shared `kq_q8` buffers). Both gate on their own fusion sites and shapes,
+fall back to the base chain otherwise, and carry a `_CHECK` arm that compares the fused bytes against the base
+launches at tolerance 0.
+
 NEW (OpenCL, opt-in): NVFP4 `GET_ROWS` runs on the card (`GGML_OPENCL_GET_ROWS_NVFP4`, 0599): a 64-value
 block decoded as ggml's `dequantize_row_nvfp4` does, so a drafter whose weights are that type stops reading its
 rows on the CPU. The kernel indexes every drawn row through the id tensor's three dimensions and strides and

@@ -66,6 +66,11 @@ FACT_NEEDLES = (
     # 0292: the conv tail's two kernels (0283), the fact of the tail's two entries
     "backend_ctx->kernel_ssm_conv_tail_f32_f32",
     "backend_ctx->kernel_ssm_conv_tail_f32_f32_4",
+    # 0598: the two opt-in HC decode kernels and their switches
+    "backend_ctx->kernel_hc_post_rinv",
+    "backend_ctx->kernel_mul_mv_q8_0_f32_hcpre_q8_1",
+    'ggml_cl_fuse_env_opt_in("GGML_OPENCL_HC_POST_RINV")',
+    'ggml_cl_fuse_env_opt_in("GGML_OPENCL_HC_PRE_Q8_1")',
     "backend_ctx->gpu_family",
     "GGML_OPENCL_USE_ADRENO_KERNELS",
 )

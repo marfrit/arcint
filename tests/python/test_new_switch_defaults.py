@@ -57,6 +57,10 @@ PATCH_PINS = {
                                    'getenv("GGML_OPENCL_GET_ROWS_NVFP4"); return e != nullptr && atoi(e) != 0; }();'),
     "GGML_OPENCL_NGPT_SLERP_SLM": ("0597-*.patch",
                                    'getenv("GGML_OPENCL_NGPT_SLERP_SLM"); return e != nullptr && atoi(e) != 0; }();'),
+    "GGML_OPENCL_HC_POST_RINV": ("0598-*.patch",
+                                 'getenv("GGML_OPENCL_HC_POST_RINV"); return e != nullptr && atoi(e) != 0; }();'),
+    "GGML_OPENCL_HC_PRE_Q8_1": ("0598-*.patch",
+                                'getenv("GGML_OPENCL_HC_PRE_Q8_1"); return e != nullptr && atoi(e) != 0; }();'),
 }
 
 # the switches that must have a comparison arm beside them

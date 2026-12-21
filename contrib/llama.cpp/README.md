@@ -16187,3 +16187,12 @@ fusions and two model fixes, and four levers of the speculative verify of a deco
   `GGML_OPENCL_MUL_MM_ID_IQ3_S_2D` (default 0) is the switch; K a multiple of 256 and rows a multiple of 16, stored planes only, the i8 arm's own
   gates; with the switch on the program also carries the grid table the decode reads. Gate: test-backend-ops' IQ3_S case at 1,536 rows, K 2,560,
   128 experts, 64 tokens against the CPU reference. `code`.
+- 0598-opencl-hc-decode-fusions.patch: two opt-in HC decode fusion launches. `GGML_OPENCL_HC_POST_RINV=1` runs SIGMOID -> SCALE ->
+  DSV4_HC_POST -> RMS_NORM -> MUL on one token as one launch: the combined stream written once, its squared sum reduced
+  in `kernel_rms_norm_mul`'s own lanes and slots (the same in-place overlap rule as the row form), the inverse RMS folded into
+  the grouped norm. `GGML_OPENCL_HC_PRE_Q8_1=1` runs the Q8_0 HC up projection and gated pre-mix with the following K-quant
+  product's q8_1 activation quantized in the same launch, block for block: `kernel_quantize_q8_1_sg`'s statements in its own
+  order (codes, residual codes, both scales, the sum), written into the `kq_q8` buffers the matvec already reads, SG16 only.
+  Both default off, both with a `_CHECK=1` byte gate against the base launches (`HCPOSTRINV-CHECK`, `HCPREQ8-CHECK`, abort on
+  a difference); catalogue rows `hc_post_rinv` and `hc_pre_q8_1`, gate is `test-backend-ops` `DSV4_HC_POST` (one token,
+  2048 and 128 columns) and `DSV4_HC_PRE` (Q8_0 up, Q6_K product, 256 columns) against the CPU reference. `code`.
