@@ -1,3 +1,23 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Mon, 21 Dec 2026 20:29:00 +0100
+Subject: [PATCH] opencl: 0601 - NVFP4 MUL_MAT and MUL_MAT_ID kernels (default off)
+
+Adds contrib/llama.cpp/patches/0601-opencl-nvfp4-mul-mat.patch:
+- ggml/src/ggml-opencl/kernels/mul_mm_nvfp4.cl (self-contained, defines
+  QK_NVFP4/QK_NVFP4_SUB/nvfp4_scale_to_f32/nvfp4_value_to_f32 matching
+  0599 bit for bit): kernel_mul_mv_nvfp4_f32, kernel_mul_mv_id_nvfp4_f32,
+  and tiled kernel_mul_mm_nvfp4_f32 (BM=32, BN=16, BK=64, 12 KiB SLM).
+- Host wiring behind default-off GGML_OPENCL_NVFP4_MM (cached static bool),
+  with GGML_OPENCL_NVFP4_MM_CHECK=1 comparing the tiled GEMM against the
+  matvec on the same product.
+- test-backend-ops MUL_MAT and MUL_MAT_ID cases (incl. tail row m=33,
+  broadcast and non-broadcast experts).
+
+Verified offline: ocloc compile -device bmg passes with 0 warnings;
+patch-order and switch-default Python tests pass. Card row owed.
+
+Co-Authored-By: caasi (Antigravity) <noreply@example.invalid>
+
 diff --git a/ggml/src/ggml-opencl/CMakeLists.txt b/ggml/src/ggml-opencl/CMakeLists.txt
 index e645771..3bea4dc 100644
 --- a/ggml/src/ggml-opencl/CMakeLists.txt

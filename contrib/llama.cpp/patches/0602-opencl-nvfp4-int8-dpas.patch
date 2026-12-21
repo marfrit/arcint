@@ -1,3 +1,27 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Mon, 21 Dec 2026 20:30:31 +0100
+Subject: [PATCH] opencl: 0602 - exact SG16 int8 XMX DPAS MUL_MAT_ID for NVFP4 (default off)
+
+Adds contrib/llama.cpp/patches/0602-opencl-nvfp4-int8-dpas.patch:
+- ggml/src/ggml-opencl/kernels/mul_mm_nvfp4_i8.cl (self-contained, SG16):
+  kernel_mul_mm_id_nvfp4_i8 (128 rows/wg) and _wide (2 rows/lane, 512 rows/wg).
+  Stores integer kvalues_fp4 ([-12, 12]) verbatim in signed char and runs
+  two half-zeroed K=32 DPAS instructions per 32-element chunk sharing the
+  same staged SLM `av` block-read and `xsv` vector to keep per-16 UE4M3
+  scales exact.
+- Reuses kq_route and kq_id8 caches; checks CL_DEVICE_SUB_GROUP_SIZES_INTEL
+  for SG16 at load time; guards off0/nb01/nb02 % 4 == 0 and contiguous src1;
+  zero-fills dst for skipped expert < 0 slots.
+- Default-off switches GGML_OPENCL_NVFP4_I8 / _WIDE plus _CHECK=1 against
+  0601 matvec.
+
+Verified offline: ocloc compile -device bmg -options "-cl-std=CL2.0
+-cl-intel-256-GRF-per-thread -DSG=16" passes with 0 warnings (renamed
+reserved OpenCL `half` variable to `half_idx`); patch-order and
+switch-default Python tests pass. Card row owed.
+
+Co-Authored-By: caasi (Antigravity) <noreply@example.invalid>
+
 diff --git a/ggml/src/ggml-opencl/CMakeLists.txt b/ggml/src/ggml-opencl/CMakeLists.txt
 index 3bea4dc..d119460 100644
 --- a/ggml/src/ggml-opencl/CMakeLists.txt
@@ -94,7 +118,7 @@ index 8952b59..b546efc 100644
          const ggml_tensor * src2 = dst->src[2];
          ggml_tensor_extra_cl * e0 = (ggml_tensor_extra_cl *) src0->extra;
          ggml_tensor_extra_cl * e1 = (ggml_tensor_extra_cl *) src1->extra;
-@@ -62985,11 +63029,145 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
+@@ -62985,11 +63029,146 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
          const cl_ulong offd = ed->offset + dst->view_offs;
          const int ne00_ = (int) src0->ne[0], ne01_ = (int) src0->ne[1], ne02_ = (int) src0->ne[2];
          const cl_ulong nb01_ = src0->nb[1], nb02_ = src0->nb[2];
@@ -166,6 +190,7 @@ index 8952b59..b546efc 100644
 +            // Zero dst so expert < 0 slots skipped by route_tiles read 0.0f
 +            const float z = 0.0f;
 +            CL_CHECK(clEnqueueFillBuffer(backend_ctx->queue, ed->data_device, &z, sizeof(z), offd, ggml_nbytes(dst), 0, NULL, NULL));
++            ggml_cl_ftrace_command(backend_ctx, "clEnqueueFillBuffer", nullptr);
 +
 +            const bool use_wide = nvfp4_i8_wide && backend_ctx->kernel_mul_mm_id_nvfp4_i8_wide != nullptr;
 +            cl_kernel ki = use_wide ? backend_ctx->kernel_mul_mm_id_nvfp4_i8_wide : backend_ctx->kernel_mul_mm_id_nvfp4_i8;

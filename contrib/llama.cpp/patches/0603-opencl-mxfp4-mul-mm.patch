@@ -1,3 +1,22 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Mon, 21 Dec 2026 20:31:56 +0100
+Subject: [PATCH] opencl: 0603 - Intel SG16 MXFP4 MUL_MAT and MUL_MAT_ID GEMMs (default off)
+
+Adds contrib/llama.cpp/patches/0603-opencl-mxfp4-mul-mm.patch:
+- ggml/src/ggml-opencl/kernels/mul_mm_mxfp4.cl (self-contained, SG16):
+  kernel_mul_mm_mxfp4_f32 (BM=32, BN=16, BK=32, 6 KiB SLM) and
+  kernel_mul_mm_id_mxfp4_f32 over MXFP4 SoA planes (src0_q, src0_e)
+  matching mul_mv_mxfp4_f32_flat.cl element order and E8M0/E2M1 math.
+- Dispatched behind default-off GGML_OPENCL_MXFP4_MM (cached static bool)
+  on Intel for prefill shapes (ne11 >= 16 && ne01 >= 32 dense,
+  n_tok >= 16 routed).
+- test-backend-ops MXFP4 MUL_MAT and MUL_MAT_ID cases included.
+
+Verified offline: ocloc compile -device bmg passes with 0 warnings;
+patch-order and switch-default Python tests pass. Card row owed.
+
+Co-Authored-By: caasi (Antigravity) <noreply@example.invalid>
+
 diff --git a/ggml/src/ggml-opencl/CMakeLists.txt b/ggml/src/ggml-opencl/CMakeLists.txt
 index d119460..cbdcd0e 100644
 --- a/ggml/src/ggml-opencl/CMakeLists.txt

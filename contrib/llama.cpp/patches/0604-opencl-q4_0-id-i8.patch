@@ -1,3 +1,24 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Mon, 21 Dec 2026 20:33:06 +0100
+Subject: [PATCH] opencl: 0604 - exact SG16 int8 XMX DPAS MUL_MAT_ID for Q4_0 (default off)
+
+Adds contrib/llama.cpp/patches/0604-opencl-q4_0-id-i8.patch:
+- ggml/src/ggml-opencl/kernels/mul_mm_id_q4_0_i8.cl (self-contained, SG16):
+  kernel_mul_mm_id_q4_0_i8 (128 rows/wg) and _wide (2 rows/lane, 512 rows/wg).
+  Branchless Q40_S8 maps Q4_0 nibbles verbatim to signed [-8, 7] (exact,
+  zero weight loss) so one intel_sub_group_i8_i8_matrix_mad_k32 computes
+  an entire 32-element block.
+- Reuses kq_route and kq_id8 caches; checks CL_DEVICE_SUB_GROUP_SIZES_INTEL
+  for SG16 at load time; zero-fills dst for skipped expert < 0 slots;
+  default-off GGML_OPENCL_Q4_0_ID_I8 / _WIDE switches.
+- test-backend-ops Q4_0 MUL_MAT_ID cases included (n=1,8,32, tail m=130).
+
+Verified offline: ocloc compile -device bmg -options "-cl-std=CL2.0
+-cl-intel-256-GRF-per-thread -DSG=16" passes with 0 warnings; patch-order
+and switch-default Python tests pass. Card row owed.
+
+Co-Authored-By: caasi (Antigravity) <noreply@example.invalid>
+
 diff --git a/ggml/src/ggml-opencl/CMakeLists.txt b/ggml/src/ggml-opencl/CMakeLists.txt
 index cbdcd0e..444c911 100644
 --- a/ggml/src/ggml-opencl/CMakeLists.txt
@@ -62,7 +83,7 @@ index 25999f6..03819f3 100644
      // solve_tri_f32
      {
  #ifdef GGML_OPENCL_EMBED_KERNELS
-@@ -63090,6 +63124,129 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
+@@ -63090,6 +63124,130 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
          return;
      }
  #ifdef GGML_OPENCL_SOA_Q
@@ -148,6 +169,7 @@ index 25999f6..03819f3 100644
 +                }
 +                const float z = 0.0f;
 +                CL_CHECK(clEnqueueFillBuffer(backend_ctx->queue, ed->data_device, &z, sizeof(z), offd, ggml_nbytes(dst), 0, NULL, NULL));
++                ggml_cl_ftrace_command(backend_ctx, "clEnqueueFillBuffer", nullptr);
 +
 +                const bool use_wide = q40_i8_wide && backend_ctx->kernel_mul_mm_id_q4_0_i8_wide != nullptr;
 +                cl_kernel ki = use_wide ? backend_ctx->kernel_mul_mm_id_q4_0_i8_wide : backend_ctx->kernel_mul_mm_id_q4_0_i8;
