@@ -11,7 +11,7 @@ index d119460..cbdcd0e 100644
      mul_mm_few_i8
      mul_mm_kq_2d
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index b546efc..25999f6 100644
+index 1d89194..52efd68 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
 @@ -1711,6 +1711,9 @@ struct ggml_backend_opencl_context {
@@ -53,7 +53,7 @@ index b546efc..25999f6 100644
      // solve_tri_f32
      {
  #ifdef GGML_OPENCL_EMBED_KERNELS
-@@ -55537,6 +55562,58 @@ static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * sr
+@@ -55541,6 +55566,58 @@ static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * sr
          return;
      }
  
@@ -112,7 +112,7 @@ index b546efc..25999f6 100644
      if (src0t == GGML_TYPE_NVFP4) {
          static const bool nvfp4_mm_on  = [] { const char * e = getenv("GGML_OPENCL_NVFP4_MM"); return e != nullptr && atoi(e) != 0; }();
          static const bool nvfp4_mm_chk = [] { const char * e = getenv("GGML_OPENCL_NVFP4_MM_CHECK"); return e != nullptr && atoi(e) != 0; }();
-@@ -63012,6 +63089,71 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
+@@ -63016,6 +63093,71 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
          ggml_cl_mul_mat_id_float(backend, src0, src1, dst);
          return;
      }
@@ -186,7 +186,7 @@ index b546efc..25999f6 100644
          static const bool nvfp4_i8_wide = [] { const char * e = getenv("GGML_OPENCL_NVFP4_I8_WIDE"); return e != nullptr && atoi(e) != 0; }();
 diff --git a/ggml/src/ggml-opencl/kernels/mul_mm_mxfp4.cl b/ggml/src/ggml-opencl/kernels/mul_mm_mxfp4.cl
 new file mode 100644
-index 0000000..f2821c3
+index 0000000..9989e59
 --- /dev/null
 +++ b/ggml/src/ggml-opencl/kernels/mul_mm_mxfp4.cl
 @@ -0,0 +1,200 @@
@@ -238,8 +238,8 @@ index 0000000..f2821c3
 +
 +    const int i12 = bidx % ne12;
 +    const int i13 = bidx / ne12;
-+    const int i02 = i12 % ne02;
-+    const int i03 = i13 % ne03;
++    const int i02 = i12 / (ne12 / ne02);
++    const int i03 = i13 / (ne13 / ne03);
 +
 +    const int n_blk = ne00 / MXFP4_QK;
 +    const ulong slice_blk = ((ulong) i02 * nb02 + (ulong) i03 * nb03) / 17ul;
