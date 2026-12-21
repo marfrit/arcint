@@ -67,18 +67,17 @@ head's router at K 2,560, 512 rows and 16 or more columns, the shape the shipped
 summation order as the `l4_lm` tile, off until a card row prices it, `_CHECK` reports both arms' spread.
 
 NEW (OpenCL, opt-in): a Q4_K expert tile on the SG16 int8 XMX units (`GGML_OPENCL_KQ_MM_ID_Q4K_I8`, 0592): the
-codes enter the int8 DPAS verbatim and the `-dmin*m*xsum` term is carried by per-32 activation sums, so the arm is
-exact for the quantized activation. It is its own arm and wins over the other expert arms when it is asked for;
-0103's SG8 int8 tile needs a sub-group-8 device, so on Xe2 this is Q4_K's only int8 tile and the fp16 tile is the
-arm to beat. Off until the card row prices it; `_CHECK=1` reports both arms' spread. **Measured on the B70**:
-it fires and fails 19 of 145 Q4_K MUL_MAT_ID cases (ERR about 1.28 on the big shapes), the check arm hung, and the
-shipped arms passed all 145 in the same window. The kernel arithmetic was sound; those failures were host-dispatch
-defects, now corrected in the patch: the tile grid is the kernel's sixteen-lanes-by-eight-sub-groups one (a 512-thread
-1D launch left rows 896..2047 unwritten at m=2048), skipped rows are zeroed before the tile launch (the k=256 skip
-cases), the `_CHECK` arm converts the fp16 activation before running the fp16 tile and sizes its dense read-back, and
-the quantizer runs flat 64-wide over the columns' 32-blocks (its 2D grid returned fifteen of sixteen threads at once).
-Re-measurement on the card is owed; the switch stays off until it passes.
-
+codes enter the int8 DPAS verbatim and the `-dmin*m*xsum` term is carried by per-32 activation sums. It is its own arm
+and wins over the other expert arms when asked; 0103's SG8 int8 tile needs a sub-group-8 device, so on Xe2 this is
+Q4_K's only int8 tile and the fp16 tile is the arm it replaces; `_CHECK=1` reports both arms' spread. Off. **Measured
+on the B70**: the first head-to-head failed 19 of 145 Q4_K MUL_MAT_ID cases and its check arm hung; the failures were
+host-dispatch defects (512-thread tile launch, unzeroed skipped rows, check without conversion buffers, 2D quantizer
+grid), corrected. Re-measured: all arms pass 146/146, `_CHECK` completes and reports max_abs 0.13-0.50 (a
+measurement). Timing Qwen4-35B-A3B pp512/tg128: default 2757.17/106.32, `KQ_RL=0` fp16 2799.55/103.97,
+`KQ_RL=0` + `Q4K_I8=1` 2721.08/103.87 t/s - correct but 2.8-3.2 % slower on prefill and equal on decode, so the
+existing fp16 path is kept and 0592 is not pursued for 1.9.7 (route kernel relaunched every projection, narrow tile, low
+fill at pp512). It needs `KQ_RL=0` to take a Q4_K tensor under shipped defaults. The first failure record is
+superseded.
 NEW (OpenCL, opt-in): NVFP4 `GET_ROWS` runs on the card (`GGML_OPENCL_GET_ROWS_NVFP4`, 0599): a 64-value
 block decoded as ggml's `dequantize_row_nvfp4` does, so a drafter whose weights are that type stops reading its
 rows on the CPU. The kernel indexes every drawn row through the id tensor's three dimensions and strides and

@@ -16164,13 +16164,12 @@ fusions and two model fixes, and four levers of the speculative verify of a deco
   `-dmin*m*xsum` term is carried exactly by the per-32 activation sums the new quantizer emits. It is its own arm, asked for by
   `GGML_OPENCL_KQ_MM_ID_Q4K_I8=1`, and it wins over the other expert arms for that launch - 0103's SG8 int8 tile cannot run on an SG16 device, so the fp16
   tile is what it is measured against; unset, every arm runs as before. The gate is test-backend-ops' Q4_K `MUL_MAT_ID` cases against the CPU reference;
-  `_CHECK=1` reports the two arms' spread on the same route as a card measurement. **Measured on the B70**: the arm fires and fails 19
-  of 145 of those cases (ERR about 1.28 on the big shapes, 0.012 on K 256), and the check arm hung; the shipped arms passed all
-  145 in the same window. The kernel arithmetic was sound; those failures were host-dispatch defects, now corrected: the tile's
-  grid is the kernel's sixteen-lanes-by-eight-sub-groups shape (a 512-thread 1D launch left rows 896..2047 unwritten at m=2048),
-  skipped rows are zeroed before the tile launch, the check arm converts the fp16 activation and checks both buffers before
-  running the fp16 tile, and the quantizer runs a flat 64-wide grid over the columns' 32-blocks. Re-measurement on the card is
-  owed; the arm stays off until it passes. `code`.
+  `_CHECK=1` reports the two arms' spread on the same route as a card measurement. **Measured on the B70**: the first head-to-head fired and failed 19
+  of 145 cases (ERR ~1.28 big shapes, ~0.012 k=256) and its check arm hung; host-dispatch defects (tile grid, skipped-row zero, check buffers,
+  quantizer grid) were corrected. Re-measured: all arms pass 146/146, `_CHECK` completes (Q4KI8-CHECK max_abs 0.13-0.50, a measurement). Timing
+  Qwen4-35B-A3B pp512/tg128: default 2757.17/106.32, `KQ_RL=0` fp16 2799.55/103.97, `KQ_RL=0` + `Q4K_I8=1` 2721.08/103.87 t/s - correct but 2.8-3.2 %
+  slower on prefill and equal on decode, so the existing fp16 path is kept, the arm stays off and is not pursued for 1.9.7. It needs `KQ_RL=0` under the
+  shipped default to take a Q4_K tensor. The first failure record is superseded. `measured-here` + `code`.
 - 0596-opencl-f32-wide-k-tile.patch: an F32xF32 tile for a wide K and many columns (the MTP head's router, K 2,560 at 512 rows and 16+ columns), BM 64 /
   BN 64 / BK 16 with A and B staged in local memory and the K accumulation in the `l4_lm` tile's order. `GGML_OPENCL_F32MM_K2560` (default 0) is the
   switch; `_CHECK=1` reports both arms' spread as a measurement, and the gate is test-backend-ops' K 2,560 cases against the CPU reference. `code`.
