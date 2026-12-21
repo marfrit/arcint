@@ -16165,7 +16165,11 @@ fusions and two model fixes, and four levers of the speculative verify of a deco
   tile is what it is measured against; unset, every arm runs as before. The gate is test-backend-ops' Q4_K `MUL_MAT_ID` cases against the CPU reference;
   `_CHECK=1` reports the two arms' spread on the same route as a card measurement. **Measured on the B70**: the arm fires and fails 19
   of 145 of those cases (ERR about 1.28 on the big shapes, 0.012 on K 256), and the check arm hung; the shipped arms passed all
-  145 in the same window. It stays off and its arithmetic is the fix candidate. `code`.
+  145 in the same window. The kernel arithmetic was sound; those failures were host-dispatch defects, now corrected: the tile's
+  grid is the kernel's sixteen-lanes-by-eight-sub-groups shape (a 512-thread 1D launch left rows 896..2047 unwritten at m=2048),
+  skipped rows are zeroed before the tile launch, the check arm converts the fp16 activation and checks both buffers before
+  running the fp16 tile, and the quantizer runs a flat 64-wide grid over the columns' 32-blocks. Re-measurement on the card is
+  owed; the arm stays off until it passes. `code`.
 - 0596-opencl-f32-wide-k-tile.patch: an F32xF32 tile for a wide K and many columns (the MTP head's router, K 2,560 at 512 rows and 16+ columns), BM 64 /
   BN 64 / BK 16 with A and B staged in local memory and the K accumulation in the `l4_lm` tile's order. `GGML_OPENCL_F32MM_K2560` (default 0) is the
   switch; `_CHECK=1` reports both arms' spread as a measurement, and the gate is test-backend-ops' K 2,560 cases against the CPU reference. `code`.

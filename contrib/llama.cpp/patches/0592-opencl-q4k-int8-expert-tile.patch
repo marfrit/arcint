@@ -21,14 +21,15 @@ on the same route and reports the two arms' spread (Q4KI8-CHECK, max_abs and max
 measurement for the card row, never an assertion.
 
 Co-Authored-By: pi qwenplan/deepseek-v4.1-flash <noreply@example.invalid>
+Co-Authored-By: pi ds41-flash-mid <noreply@example.invalid>
 ---
- ggml/src/ggml-opencl/ggml-opencl.cpp         | 376 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++-
- ggml/src/ggml-opencl/kernels/mul_mm_kq_i8.cl | 168 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
- files | 376 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
- 2 files changed, 375 insertions(+), 1 deletion(-)
+ ggml/src/ggml-opencl/ggml-opencl.cpp         | 219 ++++++++++++++++++++++++++-
+ ggml/src/ggml-opencl/kernels/mul_mm_kq_i8.cl | 164 ++++++++++++++++++++
+ tests/test-opencl-moe-skip.cpp               |   6 +-
+ 3 files changed, 385 insertions(+), 4 deletions(-)
 
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index b967820..4e4355b 100644
+index b08a052..25eff6f 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
 @@ -1418,6 +1418,7 @@ struct ggml_backend_opencl_context {
@@ -39,7 +40,7 @@ index b967820..4e4355b 100644
      // 0103: sub-group 8's int8 MUL_MAT_ID activations in the order of the route's tiles (mul_mm_id_i8_sg8.cl):
      // codes, scales per 256, sums per 32, each pair's output offset
      ggml_cl_buffer prealloc_kq_ids8_q, prealloc_kq_ids8_d, prealloc_kq_ids8_s, prealloc_kq_ids8_o;
-@@ -2059,6 +2060,8 @@ struct ggml_backend_opencl_context {
+@@ -2057,6 +2058,8 @@ struct ggml_backend_opencl_context {
      cl_kernel kernel_mul_mm_id_iq3_s_i8  = nullptr;
      cl_kernel kernel_mul_mm_id_iq4_nl_i8 = nullptr;
      cl_kernel kernel_mul_mm_id_q8_0_i8   = nullptr;   // the Q8_0 prompt arm on the same tile (32 s8 codes a block)
@@ -48,7 +49,7 @@ index b967820..4e4355b 100644
      cl_kernel kernel_mul_mm_id_q5_0_i8   = nullptr;   // the Q5_0 prompt arm on that tile (16+4 bytes a block, unpacked in kernel)
      cl_kernel kernel_kq_mm_id_quant_i8   = nullptr;   // q8_1-style int8 activation per (column, 32)
      // 0190: the wide int8 tile (512-column band a work-group, 16 sub-groups of
-@@ -6626,9 +6629,10 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -6619,9 +6622,10 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
                  // only. SG 16 only: the s8 DPAS is 8x16x32. The gate reads the
                  // device's sub-group directly (sg8), not kq_mm_sg, which is still
                  // its default here.
@@ -60,7 +61,7 @@ index b967820..4e4355b 100644
                  std::string i8_prog_src;
                  if (i8_wanted) {
  #ifdef GGML_OPENCL_EMBED_KERNELS
-@@ -6839,6 +6843,11 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -6832,6 +6836,11 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
                          CL_CHECK((backend_ctx->kernel_mul_mm_id_iq3_s_i8 = clCreateKernel(i8_prog, "kernel_mul_mm_id_iq3_s_i8", &err), err));
                          CL_CHECK((backend_ctx->kernel_mul_mm_id_iq4_nl_i8 = clCreateKernel(i8_prog, "kernel_mul_mm_id_iq4_nl_i8", &err), err));
                          CL_CHECK((backend_ctx->kernel_mul_mm_id_q8_0_i8 = clCreateKernel(i8_prog, "kernel_mul_mm_id_q8_0_i8", &err), err));
@@ -72,7 +73,7 @@ index b967820..4e4355b 100644
                          CL_CHECK((backend_ctx->kernel_mul_mm_id_q5_0_i8 = clCreateKernel(i8_prog, "kernel_mul_mm_id_q5_0_i8", &err), err));
                          CL_CHECK(clReleaseProgram(i8_prog));
                          GGML_LOG_INFO("ggml_opencl: int8 DPAS expert GEMM (MUL_MAT_ID) built\n");
-@@ -60474,6 +60483,196 @@ static bool ggml_cl_mul_mat_id_kq_rl(ggml_backend_opencl_context * backend_ctx,
+@@ -60367,6 +60376,207 @@ static bool ggml_cl_mul_mat_id_kq_rl(ggml_backend_opencl_context * backend_ctx,
      return true;
  }
  
@@ -150,20 +151,20 @@ index b967820..4e4355b 100644
 +        int a = 0;
 +        CL_CHECK(clSetKernelArg(qk, a++, sizeof(cl_mem),   &extra1->data_device));
 +        CL_CHECK(clSetKernelArg(qk, a++, sizeof(cl_ulong), &offset1));
-+        CL_CHECK(clSetKernelArg(qk, a++, sizeof(cl_ulong), &src1->nb[1]));
++        CL_CHECK(clSetKernelArg(qk, a++, sizeof(int),      &n_cols));
++        CL_CHECK(clSetKernelArg(qk, a++, sizeof(int),      &ne00));
 +        CL_CHECK(clSetKernelArg(qk, a++, sizeof(cl_mem),   &backend_ctx->prealloc_kq_id8_q.buffer));
 +        CL_CHECK(clSetKernelArg(qk, a++, sizeof(cl_mem),   &backend_ctx->prealloc_kq_id8_d.buffer));
 +        CL_CHECK(clSetKernelArg(qk, a++, sizeof(cl_mem),   &backend_ctx->prealloc_kq_q4k_xs.buffer));
-+        CL_CHECK(clSetKernelArg(qk, a++, sizeof(int),      &ne00));
-+        CL_CHECK(clSetKernelArg(qk, a++, sizeof(int),      &ne11));
-+        CL_CHECK(clSetKernelArg(qk, a++, sizeof(int),      &ne12));
-+        size_t l[2] = { 16, 1 }, g[2] = { (size_t) n32 * 16, (size_t) n_cols };
-+        backend_ctx->enqueue_ndrange_kernel(qk, 2, g, l, dst);
++        // one work-item a (column, 32-block), 64 a group: contiguous blocks of a column
++        size_t q_local[1]  = { 64 };
++        size_t q_global[1] = { CEIL_DIV((size_t) n_cols * n32, 64) * 64 };
++        backend_ctx->enqueue_ndrange_kernel(qk, 1, q_global, q_local, dst);
 +    }
 +
 +    // the tile: a work-group a route tile, I8XTHR output rows a column block
 +    cl_kernel k = backend_ctx->kernel_mul_mm_id_q4_K_i8;
-+    const int wg = 512;   // 32 sub-groups of 16 lanes: I8XT pairs an 8-row group
++    const int i8_xsg = 8;
 +    {
 +        int a = 0;
 +        const cl_ulong zero = 0;
@@ -189,8 +190,12 @@ index b967820..4e4355b 100644
 +        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nb2));
 +        CL_CHECK(clSetKernelArg(k, a++, sizeof(int),      &ne00));
 +        CL_CHECK(clSetKernelArg(k, a++, sizeof(int),      &ne01));
-+        size_t l[2] = { (size_t) wg, 1 }, g[2] = { (size_t) max_tiles * wg, (size_t) CEIL_DIV(ne01, wg) };
-+        backend_ctx->enqueue_ndrange_kernel(k, 2, g, l, dst);
++        const int sg = backend_ctx->kq_mm_sg;
++        size_t global_work_size[] = { (size_t) max_tiles * sg, (size_t) CEIL_DIV(ne01, i8_xsg * sg) * i8_xsg, 1 };
++        size_t local_work_size[]  = { (size_t) sg, (size_t) i8_xsg, 1 };
++        // the route holds no skipped pair: zero those dst rows first
++        ggml_cl_moe_zero_dst(backend_ctx, ids, dst);
++        backend_ctx->enqueue_ndrange_kernel(k, 3, global_work_size, local_work_size, dst);
 +    }
 +    static std::once_flag taken;
 +    std::call_once(taken, [&] {
@@ -204,8 +209,8 @@ index b967820..4e4355b 100644
 +    // spread reported. Report only: the two arms quantize the activation differently by construction,
 +    // so the numbers are a measurement (the card row), never an assertion.
 +    {
-+        const size_t dbytes = (size_t) (n_tok - 1) * nb2 + (size_t) (n_used - 1) * nb1 + (size_t) ne01 * sizeof(float);
-+        std::vector<float> a_arm(dbytes / sizeof(float)), a_f16(dbytes / sizeof(float));
++        const size_t dvals = (size_t) n_tok * (size_t) n_used * (size_t) ne01;
++        std::vector<float> a_arm(dvals), a_f16(dvals);
 +        for (int64_t t = 0; t < n_tok; ++t) {
 +            for (int64_t u = 0; u < n_used; ++u) {
 +                CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, extrad->data_device, CL_TRUE,
@@ -215,7 +220,11 @@ index b967820..4e4355b 100644
 +            }
 +        }
 +        cl_kernel kf = backend_ctx->kernel_mul_mm_id_kq_f16[0];
-+        if (kf != nullptr) {
++        const bool f16_ready = kf != nullptr && backend_ctx->kernel_kq_cvt_f32_f16 != nullptr;
++        if (f16_ready) {
++            ggml_cl_kq_convert_src1_f16(backend_ctx, src1, ne00, n_cols, dst);
++        }
++        if (f16_ready && backend_ctx->prealloc_kq_xh.buffer != nullptr && backend_ctx->prealloc_kq_xscale.buffer != nullptr) {
 +            cl_uint b = 0;
 +            ggml_cl_kq_weight_args(kf, src0, b);
 +            CL_CHECK(clSetKernelArg(kf, b++, sizeof(cl_mem),   &backend_ctx->prealloc_kq_xh.buffer));
@@ -231,8 +240,11 @@ index b967820..4e4355b 100644
 +            CL_CHECK(clSetKernelArg(kf, b++, sizeof(cl_ulong), &nb2));
 +            CL_CHECK(clSetKernelArg(kf, b++, sizeof(int),      &ne00));
 +            CL_CHECK(clSetKernelArg(kf, b++, sizeof(int),      &ne01));
-+            size_t l[2] = { 32, 1 }, g[2] = { (size_t) max_tiles * 32, (size_t) CEIL_DIV(ne01, 32) };
-+            backend_ctx->enqueue_ndrange_kernel(kf, 2, g, l, dst);
++            const ggml_cl_kq_tile & t = backend_ctx->kq_mm_id;
++            const int sg = backend_ctx->kq_mm_sg;
++            size_t g[] = { (size_t) max_tiles * sg, (size_t) CEIL_DIV(ne01, t.mt()) * t.nsg(), 1 };
++            size_t l[] = { (size_t) sg, (size_t) t.nsg(), 1 };
++            backend_ctx->enqueue_ndrange_kernel(kf, 3, g, l, dst);
 +            for (int64_t t = 0; t < n_tok; ++t) {
 +                for (int64_t u = 0; u < n_used; ++u) {
 +                    CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, extrad->data_device, CL_TRUE,
@@ -269,7 +281,7 @@ index b967820..4e4355b 100644
  static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * src0,
                                    const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
      // GGML_TEST_KQ_ID_REFUSE=<type name>: the red case, a test hook. The route
-@@ -60514,6 +60713,13 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
+@@ -60407,6 +60617,13 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
      const bool   cache_src = (ln0 > 6 && strcmp(nm0 + ln0 - 6, ".slots") == 0) || (ln0 > 5 && strcmp(nm0 + ln0 - 5, ".bank") == 0);
      const bool gemm = n_tok >= (cache_src ? std::max(mm_id_min_tok, mm_id_cache_min_tok) : mm_id_min_tok) &&
                        backend_ctx->kernel_mul_mm_id_kq_f16[ti] != nullptr && n_expert <= 512;
@@ -284,10 +296,10 @@ index b967820..4e4355b 100644
      // matvec; a long one runs the tile route below with the tile kernels built on the row-lane order (rl). Those
      // kernels missing: the matvec at every token count, named once.
 diff --git a/ggml/src/ggml-opencl/kernels/mul_mm_kq_i8.cl b/ggml/src/ggml-opencl/kernels/mul_mm_kq_i8.cl
-index 45feba1..6e9f875 100644
+index 45feba1..5863e76 100644
 --- a/ggml/src/ggml-opencl/kernels/mul_mm_kq_i8.cl
 +++ b/ggml/src/ggml-opencl/kernels/mul_mm_kq_i8.cl
-@@ -280,4 +280,172 @@ kernel void kernel_mul_mm_id_q5_0_i8(global const uchar * qs, ulong offq, global
+@@ -280,4 +280,168 @@ kernel void kernel_mul_mm_id_q5_0_i8(global const uchar * qs, ulong offq, global
          I8_DPAS(ws, bq)
      I8_STORE
  }
@@ -323,20 +335,16 @@ index 45feba1..6e9f875 100644
 +}
 +
 +// the activation of a column and 32-block, its int8 codes and the block's exact float sum
-+__attribute__((intel_reqd_sub_group_size(16)))
-+kernel void kernel_kq_mm_id_quant_i8_xs(global const float * x, ulong offx, ulong nb1,
-+                                        global char * xq, global float * xd, global float * xsum,
-+                                        int ne00, int ne11, int ne12) {
++kernel void kernel_kq_mm_id_quant_i8_xs(global const char * xsrc, ulong offx,
++                                        int n_cols, int ne00,
++                                        global char * xq, global float * xd, global float * xsum) {
 +    const int n32 = ne00 / 32;
-+    const int kb  = (int) get_global_id(0);
-+    const int col = (int) get_global_id(1);
-+    if (kb >= n32 || col >= ne11 * ne12) {
++    const int gid = (int) get_global_id(0);
++    const int col = gid / n32, kb = gid - col * n32;
++    if (col >= n_cols) {
 +        return;
 +    }
-+    const int tok = col % ne11;
-+    const int ch  = col / ne11;
-+    global const float * src = (global const float *) ((global const char *) x + offx +
-+                               (ulong) ch * nb1 * (ulong) ne11 + (ulong) tok * nb1) + kb * 32;
++    global const float * src = (global const float *) (xsrc + offx) + (ulong) col * ne00 + (ulong) kb * 32;
 +    float xv[32];
 +    float sum = 0.f;
 +    _Pragma("unroll")
@@ -460,3 +468,20 @@ index 45feba1..6e9f875 100644
 +    I8_STORE
 +}
  #endif  // SG == 16
+diff --git a/tests/test-opencl-moe-skip.cpp b/tests/test-opencl-moe-skip.cpp
+index eb41b52..e158f37 100644
+--- a/tests/test-opencl-moe-skip.cpp
++++ b/tests/test-opencl-moe-skip.cpp
+@@ -294,9 +294,9 @@ static void check_text_audit(const std::string & dir, const std::string & src) {
+     CHECK(count(read_file((dir + "/mul_mm_kq_f16.cl").c_str()), "if (r < 0) continue;") == 2, "route: the K-quant GEMM's route branches moved");
+ 
+     // the dispatcher: the zero kernel is defined once and launched at the id2d, the
+-    // grouped matvec (both arms), the sg-8 tile, the routed GEMM, the Q8_0 prompt arm and the
+-    // Q5_0 prompt arm (it writes the routed tiles' rows only, like that one)
+-    CHECK(count(src, "ggml_cl_moe_zero_dst(") == 8, "zero kernel: expected one definition and seven launches");
++    // grouped matvec (both arms), the sg-8 tile, the routed GEMM, the Q8_0 prompt arm, the
++    // Q5_0 prompt arm and the SG16 Q4_K tile arm (both write the routed tiles' rows only)
++    CHECK(count(src, "ggml_cl_moe_zero_dst(") == 9, "zero kernel: expected one definition and eight launches");
+     CHECK(has(src, "if (!cache_src) {"), "zero kernel: the routed GEMM launch has no cache guard");
+     CHECK(has(src, "kernel_moe_zero_dst") && has(src, "clSetKernelArg(kernel_zero"), "zero kernel: the generic switch does not launch it");
+ 
