@@ -35,6 +35,11 @@ private:
     uint64_t cache_hit_tokens_  = 0;
     uint64_t draft_proposed_    = 0;
     uint64_t draft_accepted_    = 0;
+    // the host-free loop's counter (GenerationStats::logits_*): the sampling decisions taken over a logits row,
+    // the rows copied to the host for them, and the ones the card's argmax answered without a copy
+    uint64_t logits_steps_       = 0;
+    uint64_t logits_rows_pulled_ = 0;
+    uint64_t logits_rows_device_ = 0;
     double   prefill_seconds_   = 0.0;
     double   decode_seconds_    = 0.0;
 };

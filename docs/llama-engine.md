@@ -427,9 +427,16 @@ walk and recurrent rollback as MTP. The drafter is llama.cpp's
   Qwen3.8-27B-DFlash2: 6, 20, 34, 48, 62, the checkpoint's ids + 1). After
   every target decode, prompt chunk or verify, those rows go into the
   drafter as an embedding batch at their positions, where it writes them
-  as K/V. At prefill only the last 2,560 prompt rows go in, and the window
-  before each checkpoint the prefill takes (beyond the reference: the
-  operator's decision, 2026-10-16; the drafter attends 2,048 positions).
+  as K/V. They are read where the target produced them: the target keeps
+  the layer inputs in a device buffer and the injection batch names their
+  rows there (`llama_batch_ext_add_embd_row`), so no row of them crosses
+  the host; host copies are the fallback for a tap list that is not
+  ascending (the buffer holds the layers in ascending id order) or a
+  drafter whose backends cannot read the buffer. At prefill only the last
+  2,560 prompt rows go in, and the window before each checkpoint the
+  prefill takes (beyond the reference: the operator's decision,
+  2026-10-16; the drafter attends 2,048 positions); a decode whose rows
+  all lie outside that plan has the target extract no layer inputs at all.
 - **A draft**: one drafter decode of the last token and N mask tokens per
   lane; the DFlash2 selector packs each position's top-16 candidates and
   their transition scores, and the walk (`src/exec/dflash_walk.h`, a pure
@@ -489,7 +496,9 @@ README's sections give the design, the lossless argument and every deviation fro
 
 - **What it reads**: four taps of the target (the inputs of three layer visits and the final norm's output) after
   every decode, prompt chunk or verify, written into the drafter's K/V; the Markov head's context row goes into a ring
-  keyed by position.
+  keyed by position. The taps are read where the target produced them: the target keeps the layer inputs in a device
+  buffer and the injection batch names their rows there (`llama_batch_ext_add_embd_row`), so no tap crosses the host;
+  host copies are the fallback for a tap list that is not ascending or a drafter whose backends cannot read the buffer.
 - **A draft**: one drafter decode of the trained 8-row block at the anchor's position; the Markov chain over the first
   `--llama-dflash N` rows (1-7, default 7) gives N greedy drafts; the target verifies 1 + N rows and rolls back
   through its recurrent snapshots.
@@ -865,7 +874,20 @@ batches break:
 The same count of perfect runs; the arms differ by the one 5/10 run. The
 T=0 cell is one case flipping with the batch layout.
 
-## Two lanes (`--served-model-name A,B --lane-ctx CA,CB`)
+## Two lanes (`--served-model-name A,B --lane-ctx CA,CB`) — known-broken, refused at the start
+
+> **Do not read this section as a recommendation.** Named lanes turn on
+> llama.cpp's unified KV pool, and on this series that pool produces **wrong
+> output**: the *same* garbage for every prompt (measured on the CPU backend).
+> The defect is patch 0119's slot collision and is older than this series, so
+> every build back to before 1.9.3 shows it. `--lane-ctx` is therefore
+> **refused at the start** — a start with it exits with the reason, it is not a
+> supported configuration. The known-issue entry is `CHANGELOG.md` (1.9.4) and
+> `README.md` ("Known limits"); one lane (`--n-ctx`) or equal lanes
+> (`--parallel N`) are unaffected. Everything from here to the next heading is
+> the record of what was **measured before the defect was found** — the
+> throughput and KL rows below are those runs' numbers, not a description of
+> what a start of this build serves.
 
 One process and one copy of the weights serve lanes of different context:
 `--served-model-name qwen3.8-agent,qwen3.8-subagent --lane-ctx 131072,32768`
@@ -928,7 +950,9 @@ Three additive serving options, all off by default.
 
 `--metrics` registers `GET /metrics` (Prometheus text format) and records the
 counters behind it: requests by route and status, prompt/completion/cache-hit
-tokens, prefill and decode seconds, speculated and accepted drafts, queue
+tokens, prefill and decode seconds, speculated and accepted drafts, the
+sampling decisions taken over a logits row with the rows pulled to the host
+for them and the ones the card's argmax answered without a copy, queue
 depth and slots busy/total per lane, and the model-loaded gauge. The values
 are the ones arcint already logs; nothing new is measured in the step loop.
 Without the flag the route does not exist. A request may set

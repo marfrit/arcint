@@ -19,7 +19,7 @@
 > Cydonia 24B (llama architecture) for writing. One engine: libllama
 > (llama.cpp at pinned commit 74e7f44) with ggml's OpenCL backend and
 > arcint's Intel kernel series (contrib/llama.cpp/patches: 0001-0096
-> folded into 12 files, then 0097-0577, 399 patches; FOLDED.md resolves old numbers).
+> folded into 12 files, then 0097-0586, 407 patches; FOLDED.md resolves old numbers).
 > arcint owns the HTTP surface, chat templates, tool calls, the sampler,
 > named lanes, MTP speculative decoding, context checkpoints and the expert
 > cache's policy. The OpenVINO engine of 0.1-0.7.12 was retired in 0.8.0;
@@ -30,6 +30,20 @@
 - Flash-Next's production quant is ISTA-DASLab's GSQ-RCO IQ3_S since
   2026-10-20 (operator): 33.3 t/s decode on six answers, KL 0.127 against
   Q8_0 (IQ3_XXS 38.0 t/s, 0.217, the rollback).
+- Version 1.9.6 (2026-12-20): the prefill levers under audit ship off unless a proof is on record
+  (docs/decisions/2026-12-18-audited-levers-off-unless-proven.md), the nine decode levers ship on as a set and
+  GGML_OPENCL_FEWQ_EXACT is 0 (operator, docs/decisions/2026-12-19-head-defaults.md), and the values the card
+  windows recorded are back; CONCURRENCY (OpenCL): one backend context per device is shared by every backend
+  handle of that device, and the first touch, the lazy build and one graph's dispatch are now serialized (0583);
+  the DFlash2/DSpark drafters read the target's layer inputs from a device buffer (ARCINT_DFLASH_FEAT_DEV, =0 the
+  host copies); a drafter watchdog (8 rounds greedy, 64 sampled, off after three resets). 407 patches.
+- Version 1.9.5 (2026-12-17): NEW laminar decode (0518-0568): the conversion epilogue, the pooled indexer, the
+  grouped GDN glue, the sparse attention levers, the K-quant column fusions. NEW laminar prefill batch1 (0569-0571):
+  the K-quant f16 column, the F32 skinny GEMM tiles, the hc-combine with the grouped norm (CVT_FUSE, HC_NORM_ROW,
+  F32MM_BM: new, off by default). NEW the embeddings surface: POST /v1/embeddings and POST /embeddings behind
+  --embedding, --pooling and --embd-normalize, refused without the flag. FIX hc arch's embedding rows are
+  n_embd_out wide (0572). The verify-column Q8_0 flat product (0574-0577, GGML_OPENCL_MV_Q8_MC=1) is opt-in and its
+  arm is the slower one. 399 patches. Not measured: a card run of the embeddings surface, mean or cls pooling.
 - Version 1.9.4 (2026-12-14): FASTER Qwen4-35B-A3B decode: the logits read queued behind the graph with the argmax
   taken from the card, the sampler on llama's own row, and neighbouring products of one activation in one launch
   (0488-0517; ARCINT_GREEDY_DEVICE and ARCINT_LOGITS_INPLACE, both default on with one lane). A step 10.54 / 10.95 ms
@@ -44,7 +58,8 @@
   KNOWN ISSUE: named lanes (--lane-ctx, unified KV) produce wrong output on this
   and earlier builds (CPU backend measured: identical garbage across prompts);
   do not use --lane-ctx. The defect is patch 0119's slot collision, older than
-  1.9.3's series. Default starts (--parallel/single lane) unaffected.
+  1.9.3's series. 1.9.6 refuses the flag at the start, with that reason. Default
+  starts (--parallel/single lane) unaffected.
   FASTER GPT-OSS 20B prompt: Q and P as two f16 halves (GGML_OPENCL_FA_DPAS_64=x2, the default; KL 0.0249 against 0.0264, the prompt
   1 % slower). CHANGE
   a cut tool call is marked incomplete on the chat route (--tool-call-cut item, its default), the Harmony call block's
@@ -289,11 +304,11 @@
   model field picks the lane as the generation routes do.
 - --served-model-name NAME sets the id /v1/models and /props report. The
   model object carries id, n_ctx (running), n_ctx_train, quant, lanes.
-- Named lanes: --served-model-name A,B --lane-ctx CA,CB serves lanes of
+- Named lanes: --served-model-name A,B --lane-ctx CA,CB would serve lanes of
   different context from one process and one KV pool of their sum
   (kv_unified, a cell window per lane). NOT usable in 1.9.4: --lane-ctx is the
-  known issue (wrong output on this and earlier builds), so run one lane.
-  The model field picks the lane
+  known issue (wrong output on this and earlier builds), so run one lane; 1.9.6
+  refuses the flag at the start. The model field picks the lane
   (empty or the canonical id: the first; unknown: 404); the 400 quotes that
   lane's context; a busy lane is a 503 for itself after --queue-timeout
   (DESIGN 4.2, amended 2026-10-07).
@@ -500,7 +515,7 @@ exists). Moving the pin: contrib/llama.cpp/README.md "Moving the pin".
   needs a build configured with -DARCINT_TLS=ON (the default build refuses the
   flags and does not link OpenSSL).
 - --served-model-name NAME[,NAME2] with --lane-ctx CA,CB (named lanes are
-  1.9.4's known issue: do not use --lane-ctx); --parallel N;
+  1.9.4's known issue: do not use --lane-ctx; the start refuses it); --parallel N;
   --n-ctx N (default the smaller of 32,768 and the trained context);
   --queue-timeout S; --prefill-chunk N; --prefill-ubatch N (n_ubatch, default 512).
 - --chat-template-file PATH: the file's jinja text replaces the GGUF's embedded

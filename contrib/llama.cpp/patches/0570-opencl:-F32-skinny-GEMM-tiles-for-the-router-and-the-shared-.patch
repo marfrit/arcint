@@ -13,7 +13,8 @@ tile over at most 256 output rows: 512 threads and the same 32 accumulators a th
 column read at a time instead of 64 B. Neither changes a cell's chain over k, the K slices or their sum, so both
 are bit-identical by construction.
 
-Both are off by default: GGML_OPENCL_F32MM_BM and GGML_OPENCL_F32MM_GATE1, 0 is the kill switch.
+Both ship on: GGML_OPENCL_F32MM_BM and GGML_OPENCL_F32MM_GATE1 default to 1, and 0 is each one's kill switch
+(unset is on, a set variable is exactly what the caller asks).
 GGML_OPENCL_F32MM_CHECK=1 runs the base kernel on the same inputs into a scratch output and compares byte for byte,
 and F32MM-TAKEN names the site and the grid a launch.
 
@@ -35,7 +36,7 @@ Co-Authored-By: [$] qwenplan/deepseek-v4.1-flash
  ggml/src/ggml-opencl/ggml-opencl.cpp               | 215 ++++++++++++++++++---
  .../ggml-opencl/kernels/mul_mm_f32_f32_l4_lm.cl    |  34 +++-
  tests/test-backend-ops.cpp                         |  27 +++
- 3 files changed, 248 insertions(+), 28 deletions(-)
+ 3 files changed, 252 insertions(+), 28 deletions(-)
 
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
 index 66e2a86..00801ac 100644
@@ -64,7 +65,7 @@ index 66e2a86..00801ac 100644
      cl_kernel kernel_gemv_f32_f32_mc;  // multi-column (small-N) f32 GEMV for spec/MTP verify
      cl_kernel kernel_gemv_f32_f32_splitk = nullptr;  // 0151: one column, few rows, K split over work-groups
      cl_kernel kernel_gemv_f32_f32_splitk_batch = nullptr;   // 0178: the same, a token a batch slab
-@@ -7588,6 +7597,49 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -7588,6 +7597,51 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
              }
          }
  
@@ -73,7 +74,8 @@ index 66e2a86..00801ac 100644
 +        // tile's thread count, leaves the base kernel in use (the launch site then keeps the base grid).
 +        if (backend_ctx->gpu_family == INTEL) {
 +            const char * bm_e = getenv("GGML_OPENCL_F32MM_BM");
-+            if (bm_e != nullptr && atoi(bm_e) != 0) {
++            const int    bm_v = bm_e != nullptr ? atoi(bm_e) : 1;   // unset is on; 0 is the kill switch
++            if (bm_v != 0) {
 +                // BM 256, TM 4: 64 row threads x 8 column threads = 512 threads a work-group, 32 accumulators a
 +                // thread, as the base tile
 +                const std::string o = compile_opts + " -DF32MM_BM=256";
@@ -91,7 +93,8 @@ index 66e2a86..00801ac 100644
 +                }
 +            }
 +            const char * g1_e = getenv("GGML_OPENCL_F32MM_GATE1");
-+            if (g1_e != nullptr && atoi(g1_e) != 0) {
++            const int    g1_v = g1_e != nullptr ? atoi(g1_e) : 1;   // unset is on; 0 is the kill switch
++            if (g1_v != 0) {
 +                // BN 32, BK 64, TM 4, TN 4: 16 row threads x 8 column threads = 128 threads a work-group, 16
 +                // accumulators a thread, 24 KB of local memory (64*64 + 32*64 floats)
 +                const std::string o = compile_opts + " -DF32MM_BN=32 -DF32MM_BK=64 -DF32MM_TM=4 -DF32MM_TN=4";
@@ -114,7 +117,7 @@ index 66e2a86..00801ac 100644
          GGML_LOG_CONT(".");
      }
  
-@@ -53635,33 +53687,147 @@ static bool ggml_cl_mul_mat_f32_skinny(ggml_backend_t backend, const ggml_tensor
+@@ -53635,33 +53687,151 @@ static bool ggml_cl_mul_mat_f32_skinny(ggml_backend_t backend, const ggml_tensor
      if (ks > 1) {
          backend_ctx->prealloc_f32_splitk.allocate(backend_ctx->context, (size_t)ks * n_out * sizeof(float));
      }
@@ -123,13 +126,15 @@ index 66e2a86..00801ac 100644
 +    // build (one row tile, so the activation column slab is read once a launch instead of once a row tile), and a
 +    // one-row product takes a BN 32 / BK 64 build (twice the work-groups, and 256 B of a column read at a time
 +    // instead of 64 B). Both builds are the same source with another tile, so a cell's chain over k, the K slices and
-+    // their sum are the base kernel's; the switches only choose which work-group computes a cell. Unset is off, 0 is
-+    // the kill switch.
++    // their sum are the base kernel's; the switches only choose which work-group computes a cell. Unset ships the
++    // tile on, a set variable is exactly what the caller asks, and 0 is the kill switch.
 +    static const char * fbm_e = getenv("GGML_OPENCL_F32MM_BM");
 +    static const char * fg1_e = getenv("GGML_OPENCL_F32MM_GATE1");
 +    static const char * fchk_e = getenv("GGML_OPENCL_F32MM_CHECK");
-+    static const bool   fbm_on  = fbm_e  != nullptr && atoi(fbm_e)  != 0;
-+    static const bool   fg1_on  = fg1_e  != nullptr && atoi(fg1_e)  != 0;
++    static const int    fbm_v  = fbm_e  != nullptr ? atoi(fbm_e) : 1;   // unset is on; 0 is the kill switch
++    static const int    fg1_v  = fg1_e  != nullptr ? atoi(fg1_e) : 1;   // unset is on; 0 is the kill switch
++    static const bool   fbm_on  = fbm_v != 0;
++    static const bool   fg1_on  = fg1_v != 0;
 +    static const bool   fchk_on = fchk_e != nullptr && atoi(fchk_e) != 0;
 +    const bool bm256 = fbm_on && b_batches == 1 && ne01 > 64 && ne01 <= 256 && ne00 % 16 == 0 &&
 +                       backend_ctx->kernel_mul_mm_f32_f32_l4_lm_bm != nullptr;
@@ -222,7 +227,8 @@ index 66e2a86..00801ac 100644
 +        set_mm_args(kb, ks == 1 ? d_m : backend_ctx->prealloc_f32_splitk.buffer, ks == 1 ? 0 : zero);
 +        size_t bgws[3] = { (size_t)CEIL_DIV(ne01, 64) * 128, (size_t)CEIL_DIV(ne11, 64), (size_t)ks * (size_t)b_batches };
 +        size_t blws[3] = { 128, 1, 1 };
-+        CL_CHECK(clEnqueueNDRangeKernel(backend_ctx->queue, kb, 3, NULL, bgws, blws, 0, NULL, NULL));
++        CL_CHECK(clEnqueueNDRangeKernel(backend_ctx->queue, kb, 3, NULL, bgws, blws, 0, NULL, ggml_cl_ftrace_evp(backend_ctx)));
++        ggml_cl_ftrace_launch(backend_ctx, kb, nullptr);
 +        if (ks > 1) {
 +            cl_kernel kr = backend_ctx->kernel_sum_slices_f32;
 +            cl_mem b_buf = extrad->data_device; cl_ulong b_off = offsetd; int b_h = 0;
@@ -236,7 +242,8 @@ index 66e2a86..00801ac 100644
 +            CL_CHECK(clSetKernelArg(kr, 7, sizeof(int),      &b_h));
 +            size_t rgws[1] = { (size_t)CEIL_DIV(n_out, 64) * 64 };
 +            size_t rlws[1] = { 64 };
-+            CL_CHECK(clEnqueueNDRangeKernel(backend_ctx->queue, kr, 1, NULL, rgws, rlws, 0, NULL, NULL));
++            CL_CHECK(clEnqueueNDRangeKernel(backend_ctx->queue, kr, 1, NULL, rgws, rlws, 0, NULL, ggml_cl_ftrace_evp(backend_ctx)));
++            ggml_cl_ftrace_launch(backend_ctx, kr, nullptr);
 +        }
 +        std::vector<char> va(dbytes), vb(dbytes);
 +        CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, extrad->data_device, CL_TRUE, offsetd, dbytes, va.data(), 0, NULL, NULL));
@@ -364,9 +371,9 @@ index c5e1033..b96d19e 100644
  
 +// The prefill row's F32 router pair: the MoE router (2,048 K, 256 output rows) and the shared-expert gate (2,048 K, one
 +// output row), at the 4,096 columns the graph serves and the router at 1,024 and 512. CARD ONLY (on the CPU backend
-+// they compare the CPU with itself). The eval list compares bytes with the switches unset and with
-+// GGML_OPENCL_F32MM_BM=1 / GGML_OPENCL_F32MM_GATE1=1, the perf list times the two arms of a row. The tag names the
-+// shape.
++// they compare the CPU with itself). The tiles are on unless a start sets 0, so the eval list compares the fused bytes
++// with the variable unset (on) and with GGML_OPENCL_F32MM_BM=0 / GGML_OPENCL_F32MM_GATE1=0, the perf list times the two
++// arms of a row. The tag names the shape.
 +struct test_mul_mat_f32mm : public test_mul_mat {
 +    const char * tag;
 +    test_mul_mat_f32mm(const char * tag, int64_t m, int64_t n, int64_t k)
@@ -396,8 +403,8 @@ index c5e1033..b96d19e 100644
          }
      }
  
-+    // The prefill row's F32 router pair, before / after timing with GGML_OPENCL_F32MM_BM / _GATE1 unset and 1: the
-+    // router at 4,096, 1,024 and 512 columns and the gate at 4,096 (-p f32mm)
++    // The prefill row's F32 router pair, before / after timing with GGML_OPENCL_F32MM_BM / _GATE1 unset (on) and 0:
++    // the router at 4,096, 1,024 and 512 columns and the gate at 4,096 (-p f32mm)
 +    test_cases.emplace_back(new test_mul_mat_f32mm("router", 256, 4096, 2048));
 +    test_cases.emplace_back(new test_mul_mat_f32mm("router", 256, 1024, 2048));
 +    test_cases.emplace_back(new test_mul_mat_f32mm("router", 256,  512, 2048));

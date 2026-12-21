@@ -53,3 +53,30 @@ TEST(decode_other_seconds_reports_the_untimed_remainder) {
     s.decode_seconds         = 0.10 + 0.20 + 0.05 + 0.03;  // + 30 ms of untimed accept-loop work
     CHECK_NEAR(decode_other_seconds(s), 0.03, 1e-9);
 }
+
+TEST(decode_line_carries_the_rows_pulled) {
+    // The host-free loop's counter, on the request's own decode line: a decision the card answered carries the
+    // id and pulls no row ("0 of N"), a verify round is one step and 1 + drafts rows, and a path that counts
+    // nothing (the speech path, the stub) keeps the line it had. A later arm asserts zero from this line instead
+    // of inferring it.
+    GenerationStats fast;
+    fast.decode_forward_seconds = 0.90;
+    fast.decode_seconds         = 1.00;
+    fast.logits_steps           = 64;
+    fast.logits_rows_device     = 64;
+    const std::string a = lgc::api::decode_suffix_for(fast);
+    CHECK(a.find("rows pulled 0 of 64 steps (64 from the card)") != std::string::npos);
+
+    GenerationStats spec;
+    spec.decode_seconds     = 1.00;
+    spec.logits_steps       = 8;
+    spec.logits_rows_pulled = 40;
+    CHECK(lgc::api::decode_suffix_for(spec).find("rows pulled 40 of 8 steps (0 from the card)") != std::string::npos);
+
+    GenerationStats uncounted;
+    uncounted.decode_seconds = 1.00;
+    CHECK(lgc::api::decode_suffix_for(uncounted).find("rows pulled") == std::string::npos);
+
+    GenerationStats stub;   // no decode at all: no term, as the stub's line always was
+    CHECK(lgc::api::decode_suffix_for(stub).find("rows pulled") == std::string::npos);
+}

@@ -12768,8 +12768,14 @@ What each patch carries:
    the draw needs the verifier's dense-`q` lookup, which the pin does not have (upstream added it
    during #32218's review after a 4e10-comparison stall). With this port a positive temperature drafts
    the argmax chain. **Open, the operator's call** before any sampled serving.
-2. **Host features only.** Upstream can read the target's layer inputs from a device buffer
-   (`embd_row`); the pin has only the host copy, as its other DFlash drafters use.
+2. **The taps' transport** (was: host features only). Upstream reads the target's layer inputs from the
+   target's device buffer (`embd_row`) and the pin carries that path — `llama_set_embeddings_layer_inp_dev`,
+   `llama_batch_ext_add_embd_row`, `llama_supports_embd_row`, `src/models/dflash.cpp`'s `build_inp_target_features`;
+   its own `common/speculative.cpp`:1125-1136, :1225-1244 uses it. The port reads them there too, and keeps the host
+   copy as the fallback: the buffer holds the enabled layers in ascending layer id order while a drafter's input row
+   is its taps in the GGUF's order, so an unsorted tap list keeps the host path, and so does a drafter whose backends
+   cannot read the buffer (a draft on another device than the target's output). Same tensors either way, so the taps'
+   values are unchanged.
 3. **The mask flag** is `p1 := the sequence's lowest position in the ubatch` in the sliding-window
    test, not upstream's "reuse the first token's row". For a contiguous non-causal block the two are
    the same mask (`inferred`).
@@ -13090,14 +13096,14 @@ token is therefore a draw from the target's distribution given the emitted text,
 | 1 | verification by vLLM's rejection sampler (`standard`; `block` opt-in, `INKLING2_DSPARK_VERIFICATION`) | the sample-and-compare walk (`verify_walk.h`) | the same distribution and the same acceptance probability `p(d)` for a one-hot proposal (above); arcint's walk is the one every drafter uses. `block` verification (a joint acceptance over the block) is not ported |
 | 2 | draft sampling `greedy` by default, `probabilistic` (top-k draws, `INKLING2_DRAFT_SAMPLE_TOPK`) opt-in; its coding-agent profile serves probabilistic + block verification at width 3 | greedy only | the llama.cpp port drafts greedily in-graph (the chain conditions on argmax) and the pin has no verifier that reads a draft distribution `q`; porting #32218's probabilistic drafting is the operator's open question. Lossless either way; at temperature 1.0 greedy drafts accept less than probabilistic ones would (not measured) |
 | 3 | adaptive width (`INKLING2_DSPARK_ADAPTIVE`, a 0.75 confidence cut, requires probabilistic proposals), shortlist (`INKLING2_DSPARK_SHORTLIST`), FP8 global drafter KV (`INKLING2_DRAFT_FP8_GLOBAL`): all opt-in, off by default | not ported | the defaults are matched; each is an opt-in of the reference |
-| 4 | the taps stay on the device (`store()` on the GPU tensors) | the taps go to the host (`llama_get_embeddings_layer_inp`, 4 x 2,304 floats = 36 KiB a token) and back as an embedding batch; the f_rnn rows come back near the end only | libllama's drafter interface is a second context fed by embedding batches (DFlash2's path); a device path needs new libllama API. Its price is the card leg's prefill row |
+| 4 | the taps stay on the device (`store()` on the GPU tensors) | the taps are read where the target wrote them: its layer input device buffer, the injection batch naming their rows there (`llama_batch_ext_add_embd_row`); host copies are the fallback for an unsorted tap list or a drafter that cannot read the buffer. The f_rnn rows come back near the end only | the pin's libllama keeps the enabled layer inputs in that buffer and `llama_supports_embd_row` says whether a draft context can read it; the port had used the host copy |
 | 5 | rejected rows are overwritten in place: position-indexed rings for the drafter and the target's conv state (`attention_prep.sycl`), no rollback | the drafter's K/V of rejected positions are removed (`seq_rm`), the f_rnn ring is cut, the target rolls back through its `n_rs_seq` snapshots (0217) | the pin's memory model; the result is the same state. The snapshots cost a write a verify row: the card leg's verify ms |
 | 6 | the drafter's forward replayed as an XPU graph (`INKLING2_DSPARK_GRAPH`) | OpenCL launches in order, no replay | the installed OpenCL runtime has no command buffers (`flash-next-llama-engine` record); the drafter's launches are part of the propose ms the leg reports |
 | 7 | the f_rnn ring holds 16 positions (64 with the ring prefix cache) | 9 (`block + 1`, 0216's) | keyed by position either way; a draft reads one row, `pos0 - 1` |
 | 8 | the Markov head in bf16 steps (`raw.to(torch.bfloat16)`, the fold `lm @ hidden_out` held in bf16) | the port's f32 graph, `markov_w2` (the fold) in f32 | the llama.cpp port's numerics; precision moves acceptance only |
 | 9 | one sequence (`max_num_seqs` must be 1) | named lanes draft in one decode | arcint's lanes; the card leg is one lane |
 | 10 | `logits.argmax(dim=-1)`: on an exact tie the first maximum (torch) | the last maximum, in the chain's ARGMAX (ggml's CPU rule; the OpenCL op of 0240 keeps it) and in the host pick (`dspark_pick`, moved to it) | one rule for the drafts and the ids the chain conditions on; an OpenCL op must equal the CPU op it replaces |
-| 11 | `markov_w1` in bfloat16 | F32 (the converter's default since 0240, `--markov-w1`; the bfloat16 widened, exact, 204,859,392 B) | OpenCL takes no BF16 GET_ROWS: a BF16 table stays in host memory and its row is a CPU island every Markov step (0240's measurement) |
+| 11 | `markov_w1` in bfloat16 | F32 (the converter's default since 0240, `--markov-w1`; the bfloat16 widened, exact, 204,859,392 B) | the F32 table keeps the reference's values exact on the card, and the rows above were measured with it. A BF16 table is read on the card too since 0437 (the backend converts it once on upload and holds it as f16, so the hold is f16's range), so `--markov-w1 as-outtype` gives the reference's type at half the bytes |
 
 On an exact tie the drafter takes the highest id where torch's argmax takes the first; the target verifies every draft,
 so the output is unchanged (lossless).
@@ -13207,7 +13213,11 @@ removes the island either way.
 
 **The anchor's row stays on the CPU**: the block graph's first split reads the target's
 input-layer `token_embd` (host memory by llama.cpp's input-layer rule, `llama-model.cpp`), which waits on no device
-work and costs a 2,304-float dequantization and a 9 KiB upload.
+work and costs a 2,304-float dequantization and a 9 KiB upload. A device-side form is not arcint's to make: the input
+layer's buffer list is the CPU list for every model in the loader (`load_tensors`, `pimpl->dev_input`), and the loader
+skips a `tensor_buft_overrides` match for it, so it takes either llama.cpp placing a drafter's `tok_embd` (or a
+device copy of it) where the block runs, or the block's graph taking the anchor row as an embedding entry in an
+otherwise token batch — `graph_dflash` refuses a mixed token/embd ubatch (`ASSERT_EMBD_OR_TOKEN`).
 
 ## 0241-dspark-shortlist.patch
 
@@ -15678,9 +15688,15 @@ acceptance 3-4 % higher. Two cells of the op and eval suites cover the served sp
   folds the 16 (largest, first index) pairs in order: the first index of the largest logit, as a serial argmax
   keeps it, for a row of finite values. `llama_set_logits_argmax_only` makes a one-row decode ask for it instead of
   reading the row, `llama_get_logits_argmax` returns it, `llama_get_logits_late` the row after all. Nothing uses it
-  unless the caller sets it. `GGML_OPENCL_ARGMAX_READ=1` reads the 16 pairs back from a device buffer with one
-  blocking 128-byte read instead of USM host memory. The kernel joins the `cpy.cl` program, so its byte count and
-  FNV hash move and the conv-store cell's C7 row follows them; every other kernel that cell pins is unchanged.
+  unless the caller sets it. It is a one-row lever, and that is the lever's own limit: the decode takes it only when
+  the batch produced exactly one output row and that row is the batch's only one (`src/logits-argmax-row.h`). A
+  speculative verify batch is K+1 rows and never enters it - it falls through to the full `n_outputs*n_vocab` copy,
+  the read the lever exists to remove, and no line says so; a K+1 form needs K+1 folds and a pair that carries its
+  row. `GGML_OPENCL_ARGMAX_READ=1` reads the 16 pairs back from a device buffer with one blocking 128-byte read
+  instead of USM host memory. The kernel joins the `cpy.cl` program, so its byte count and FNV hash move and the
+  conv-store cell's C7 row follows them; every other kernel that cell pins is unchanged.
+  `tests/test_logits_argmax_scope.cpp` asks the rule at one row and at K+1 without a card; the launch and the fold
+  are `code` until a card row prices them.
 - 0505-opencl-a-staged-input-write-moves-no-epoch: the scheduler synchronized before each user input copy, and with
   the inputs staged through the USM ring each of those waits was about 10 us for the staged write in front of it
   (three times a decode step with the card idle). The write is in order before its consumer and reads the ring, so
@@ -15754,3 +15770,350 @@ acceptance 3-4 % higher. Two cells of the op and eval suites cover the served sp
   cases fail, mean KL 0.45), and the host takes the kernel only where offsets and row strides are multiples of 4.
   `GGML_OPENCL_FA_SPLIT_BR` (on, 0 off). `measured-here`, as an opt-in arm: the list walk 340 -> 321 us a step at
   4k and 355 -> 335 at 16k; 10.723 -> 10.698 and 11.142 -> 11.095 ms a step.
+
+## 0518- to 0565-: the round-5 lanes, the launches of a Qwen4 decode step
+
+Forty-eight patches from two development lanes of a Qwen4 decode step: **lane A**, the attention glue (the Hadamard
+rotations of the indexer, the indexer's pooled keys, the sparse decode's list and merge), **lane M**, the expert
+routing (the router product and its top-k, the expert gate/up/down launches, the K-quant expert planes in a row-lane
+order) and **lane G**, the one-token GATED_DELTA_NET layer and the q8_0 one-column kernels. Every lever is written
+behind a switch that this range leaves off; `0568` then ships the set at the values its lane measured. The kernels of
+the two new sources (`r5a_attn.cl`, `gdn_glue_r5g.cl`) and the builds of `mul_mv_q8_0_r5g.cl` are Intel only and
+need a 16-wide sub-group for the lane A kernels. `docs/switches.md` carries a row per switch.
+
+- 0518-opencl:-attention-glue-of-a-Qwen4-decode-step-six-fusions-b.patch: six fusions of the attention glue, each one
+  kernel that computes the values of the chain it replaces: a Hadamard `MUL_MAT` of width 64/128/256 on
+  `kernel_fwht_f32_N` (the kernel 0095 added, shadowed by `kernel_fwht` until now), a Hadamard product with the
+  `SET_ROWS` of one q8_0 row (the K and V store), a Hadamard product with `CONT`, `SIGMOID` and `MUL` (the attention
+  gate), `FILL 0` + `CONCAT` + `SET_ROWS` (the raw indexer key), `GET_ROWS` + `CONT`/`ADD`s/`SCALE` (the mean of a
+  pool's raw keys) and `GET_ROWS` + `LIGHTNING_INDEXER` (the pooled keys read from their blocks). Every node pattern
+  is matched by the node loop and refused with a `DOWNGRADE` line when it does not hold. `test-backend-ops` gets
+  `R5A_ATTN_GLUE` (whole-graph cases of the five chains), the Hadamard cases at the production shapes, and
+  `GGML_TEST_SEED=<n>` for the same inputs in two runs. `code`.
+- 0519-opencl:-GGML_OPENCL_FUSE_IDX_NORM_ROPE-the-pooled-indexer-k.patch: the pooled indexer key's `RMS_NORM`, `MUL`,
+  a same-shape `RESHAPE` and `ROPE` in one launch of `kernel_rms_norm_mul_rope_multi`, the kernel of
+  `GGML_OPENCL_FUSE_QK_NORM_ROPE` (the reshape is what breaks that pattern). Op case `R5A_ATTN_GLUE` mode 5. Whether
+  the norm's sum matches `kernel_rms_norm_mul` bit for bit is open until the check mode runs on a card.
+- 0520-opencl:-sparse-flash-attention-levers-FA_SPLIT_GQA-FA_MERGE.patch: three levers of the sparse decode: the list
+  walk with a work-group a (KV head, split), each K and V row read once and shared by its 8 query heads through local
+  memory; the split merge with eight splits in flight (`kernel_flash_attn_f32_merge_i3`, the mads in the splits'
+  order); and `TOP_K_MASK` → `RESHAPE` → `FLASH_ATTN_EXT` without the mask row and without the compaction launch
+  (`kernel_r5a_pick_list` writes the ascending list, the listed cells mask from the picks). Plus the check mode every
+  lane A lever reads: the lever and today's chain on the same inputs, one `r5a_check` line a site, GREEN or RED, and
+  the graph goes on with today's result. `ocloc bmg_g31`: no spill, 128 GRF. Not run on a card when the patch was
+  written. `code`.
+- 0521-opencl:-GGML_OPENCL_TOPK_SLM-top-k-with-the-score-row-in-lo.patch: `kernel_top_k_f32_v3`, `kernel_top_k_f32_v2`
+  with the keys of an item read once into local memory (the radix passes, the count and the store take them from
+  there; the same items on the same elements, so the same picks in the same places), rows up to 8192, one tile. Its
+  check mode compares the picks against `kernel_top_k_f32_v2`. `code`.
+- 0522-opencl:-moe_down_red-and-topk_moe_quant-round-5-lane-M-b.patch: the expert down product with the weighted sum
+  over the experts in one launch (a work-group is the slots of the same `N_DST` rows, each sub-group the plain
+  kernel's product, the slot-0 sub-group the combine's statement behind a barrier; not taken when the weights lie on
+  the output, with an expert cache or a bank), and the router's top-k launch that also quantizes the experts'
+  activation to q8_1 (the work-groups behind the tokens' ones run `kernel_quantize_q8_1_sg`'s statements). Op case
+  `MOE_LAYER`: a decode step's MoE layer as llama's graph builds it. `code`.
+- 0523-opencl:-forward-declarations-for-the-lane-M-levers-ggml_cl_.patch: two forward declarations the lane M sites
+  need. No behaviour.
+- 0524-opencl:-check-modes-for-moe_down_red-and-topk_moe_quant-GGM.patch: the lane M check mode: today's launches run
+  on the same inputs behind the fused one and the bits are compared, one `R5M-CHECK` line a site, RED on a
+  difference. `code`.
+- 0525-opencl:-kq-rl-the-K-quant-expert-planes-in-a-row-lane-order.patch: the Q4_K, Q5_K and Q6_K expert tensors keep
+  their plane bytes and sizes and change their order at their first `MUL_MAT_ID` (in place, by a scratch plane): a
+  sub-group is 16 rows, lane = row, a block's weights of 16 rows come by block reads, the activation is read once for
+  the 16 rows. The kernels are the per-pair matvec, gate + up + SwiGLU, and the down product with its weighted sum;
+  the arithmetic is the stored-order kernels' statement for statement, the lane sums added in
+  `sub_group_reduce_add`'s order. A row-lane tensor takes the per-pair matvec at every token count in this patch (the
+  fp16 tile GEMM reads the stored order; 0533 adds its row-lane build). Its check mode puts a site's experts back into
+  the stored order in scratch planes, runs today's kernel on them and compares the bits. `code`.
+- 0526-opencl:-router_topk-the-router-product-in-the-top-k-launch-.patch: one token and an f32 router of up to 256
+  experts: a work-group an output with `kernel_gemv_f32_f32_mc`'s statements, an arrival counter at device scope, and
+  the group that arrives last runs the top-k body on the stored logits; with the activation's quantize groups riding
+  in the same launch. Its check mode runs today's two launches behind it and compares logits, ids and weights. `code`.
+- 0527-opencl:-moe_gu_iq-IQ4_XS-gate-+-up-+-SwiGLU-in-one-launch-.patch: the IQ4_XS gate and up products on one read
+  of the activation with `kernel_swiglu`'s epilogue, the down product's activation quantized in the launch as the
+  K-quant gate + up kernel does. Its check mode runs today's three launches behind it and compares the bits. `code`.
+- 0528-opencl:-the-glue-of-a-one-token-GDN-layer-in-fewer-launches-.patch: three levers around a one-token
+  `GATED_DELTA_NET`, which runs nine small launches: `CONCAT`, the copy of its last three taps into the cache,
+  `SSM_CONV` and `SILU` in one launch (`/2` adds the q and k rows' `RMS_NORM` + `SCALE`); the K = 1 state written
+  straight into the cache through the snapshot pointer (a build with `-DGDN_K1_SNAP`, the kernel source unchanged
+  without it); and `RMS_NORM`, `MUL`, `SIGMOID`, `MUL` behind the op in one launch. `GGML_OPENCL_R5G_VERIFY` runs, behind
+  every taken site, the chain's own kernels on the same inputs (an in-place cache row restored first) and compares the
+  bytes of every output. Test `GDN_DECODE_GLUE` builds the decode step's chain (S 128, H 32 and 4). `code`.
+- 0529-opencl:-q8_0-one-column-kernels-with-block-reads-loads-ahea.patch: `mul_mv_q8_0_r5g.cl`, the flat, two-product,
+  hc-up, rowsplit and rowsplit-glu kernels in the block-read form with loads ahead and more rows a thread; a bit mask
+  picks the sites, a separate knob the rows a thread, the steps a load runs ahead and the scales' load. `R5G_CHECK`
+  (the same switch as `R5G_VERIFY`) runs today's kernel behind each taken site on the same inputs and compares the
+  bytes. `code`.
+- 0530-opencl:-the-gated-delta-net-kernel-at-128-registers-a-thread.patch: `kernel_gated_delta_net_tg` was the only
+  256-GRF kernel of a decode step (about 60 register mode changes a step) and compiles without spill at 128. Under the
+  verify switch the 256 build runs behind it and the op's output is compared. `code`.
+- 0531-tests:-MV_Q8_COLUMN-and-more-shapes-for-MV_FLAT2-and-HC_UP_P.patch: op cases for the one-column kernel set, and
+  more shapes for the two-product and hc up launches. `code`.
+- 0532-opencl:-the-shared-expert-in-two-launches-behind-GGML_OPENCL.patch: the shared expert in two launches: the gate
+  dot runs as one more work-group of the pair launch and leaves the gate in a scratch float, the down product adds
+  `b + out * gate` as the last statement of each row. Three launches become two, 40 a decode step. Test `SHEXP_CHAIN`;
+  under the verify switch today's three launches run behind it and the chain output and the SwiGLU row are compared.
+  `code`.
+- 0533-opencl:-the-fp16-tile-GEMM-reads-the-row-lane-order-KQ_RL-.patch: the tile and tokens-as-a kernels of Q4_K,
+  Q5_K and Q6_K are built a second time on the row-lane order, so a long batch of a row-lane tensor takes the tile
+  route with the same tiles, the same grid and the same f16 activation; only where a unit's bytes are read from
+  changes. The stored-order build of the changed source is the old ISA (the six kernels' assembly differs in the
+  source hash only). Op case `MUL_MAT_ID` at 16, 33 and 100 token rows in the model's two expert shapes. Nothing of it
+  had run on a card when the patch was written. `code`.
+- 0534-opencl:-KQ_RL-releases-its-scratch-plane-after-each-tensors.patch: the reorder's scratch buffer (the size of
+  the tensor's largest plane, 128 MiB and more on the model's expert tensors) stayed allocated for the life of the
+  context; it is now allocated and released per tensor, behind the `clFinish` that already waits for the last copy.
+  `code`.
+- 0535-opencl:-KQ_RL_CHECK-reads-a-repacked-tensor-back-get_tensor.patch: a row-lane tensor's bytes are read by
+  `get_tensor` before its first reorder and again behind it (the read puts the stored order back), compared byte for
+  byte, and the tensor reordered again: one line a tensor, RED on a differing byte or when the read left the row-lane
+  order in place. `1` checks the first two tensors of each type, `2` every tensor. `code`.
+- 0536-opencl:-the-launches-of-a-graph-as-a-dump-a-read-probe-swee.patch: three trace knobs: a graph's launches in
+  device order with kernel, global and local size, device stamps and the gap to the launch before, a line a node and a
+  line a kernel build with what the driver reports (sub-group size, compile-time work-group size, local, private and
+  spill memory, the register mode); the probe gigabyte read by four other plain kernels at several geometries and both
+  register modes; and rows of 2000 one-megabyte launches of one kernel shape or of two in turn. The GREEN line of a
+  lane A check is printed at the level a served instance shows. `code`.
+- 0537-opencl:-gdn_conv-sums-a-lanes-four-squares-as-kernel_rms_no.patch: the q and k norm of the GDN conv fusion
+  summed a lane's float4 as `x0*x0` and three multiply-adds, where `kernel_rms_norm` rounds four squares and adds them
+  in order, so the sums and about half a row's values differed in the last bit. The squares now pass the opaque xor
+  before they are added: four multiplies and three adds in the norm kernel's order. `code`.
+- 0538-opencl:-a-check-mode-for-the-q-k-norm-+-rope-fusion-and-KQ_.patch: the q/k norm + rope fusion gets its check
+  mode (the fused launch first, its bytes read back and the place restored, then today's two launches); and the KQ_RL
+  check covers one-token decode sites, whose ids are a view of the top-k row with the row's stride (with one token the
+  stride is never read), and names the condition that held a site back. `code`.
+- 0539-opencl:-the-read-sweep-also-at-sub-group-16-.patch: the sweep kernels carried no sub-group attribute and all
+  compiled at 32 lanes, where the dense matvecs run at 16; two of them again with the attribute, so the measured peak
+  covers that width. `code`.
+- 0540-opencl:-what-a-small-launch-costs-by-its-geometry;-a-failed-.patch: the transition probe gains a row of small
+  reads (2 MiB and 256 KiB a launch) over the global size at work-groups of 16, 32 and 256 items; a failed enqueue
+  drains the queue, releases its events and ends that sequence only; a build whose work-group limit is below the
+  wanted local size is skipped and named. `code`.
+- 0541-opencl:-the-q-k-norm-+-rope-kernel-adds-a-row-as-kernel_rms_.patch: the fused norm + rotation ran a row in one
+  sub-group of 32 lanes, so at 256 values a lane added its two float4 before the sub-group reduction, where
+  `kernel_rms_norm_mul` reduces the blocks of 32 float4 one by one and adds the block sums as lanes of a second
+  reduction: the last bit of about half the q and k rows differed. With one sub-group the kernel takes the block sums
+  one by one and places block v in lane v. And the router product's 64 lane values sum behind one barrier instead of
+  seven (the first two add lanes of different sub-groups and are read from local memory by the first sub-group, the
+  last four are the 16-lane sub-group reduction): the same tree of sums. `code`.
+- 0542-opencl:-the-shared-expert-gate-dot-behind-two-barriers-GGML.patch: `kernel_shexp_gate_add` reduced each
+  64-element slice of the gate dot by a tree in local memory, a barrier a level; `kernel_shexp_gate_add_r1` runs at 16
+  lanes a sub-group, where a slice is a sub-group and the sub-group reduction is that tree, lane 0 adding the slice
+  sums in order as before: two barriers a launch instead of six. Its check mode runs it into a scratch buffer in front
+  of the kernel of today and compares the two outputs. `code`.
+- 0543-opencl:-the-shape-transition-probe-also-at-32-MiB-a-launch-.patch: at 1 MiB a launch the host enqueue period
+  bounds the sequence, so a cost of a shape change inside the kernel shows as busy time only; the second pass reads
+  32 MiB a launch, a dense product read, where the device bounds the sequence and the span carries the cost as well.
+  `code`.
+- 0544-opencl:-the-norm-kernels-exchange-their-sub-group-sums-behin.patch: the three norm kernels zeroed the slots of
+  the sub-group sums, waited, stored the sums, waited again and loaded a slot a lane. With `-DNORM_B1` there is no
+  zeroing and no first barrier: a lane past the number of sub-groups takes 0 in place of the zeroed slot, so the
+  second reduction has the same values in the same lanes; the fused q/k norm with one sub-group a row waits for
+  nothing. `code`.
+- 0545-opencl:-an-arithmetic-probe-at-sub-group-16-and-32-in-the-re.patch: 262144 and 32768 items a launch, 256 loop
+  passes an item, nothing read in the loop: a chain of two multiply-adds, and the q8_0 step (eight codes to float,
+  eight multiply-adds). A line a kernel with the device time a launch: whether a thread of 32 lanes does the work of two
+  threads of 16 in the same time, the question behind the sub-group size of the dense products. `code`.
+- 0546-opencl:-check-mode-for-the-one-barrier-norm-kernels-GGML_OP.patch: with `GGML_OPENCL_NORM_B1_CHECK` today's
+  build serves and the `-DNORM_B1` build is a second program; at the three sites (norm * weight, the hyper-connection
+  post norm, the q/k norm with rotation) the one-barrier kernel runs in front of the kernel of today into the same
+  output, its output is read, the bytes of before are put back, and behind today's launch the two outputs are
+  compared: one `LAMD-CHECK` line a launch. `code`.
+- 0547-opencl:-the-block-read-q8_0-kernels-with-one-or-two-rows-a-t.patch: eight rows a thread measured slower than
+  four in every kernel of the file, most where a launch has few threads (the 260-row product: 33 work-groups in place
+  of 65), so the kernels are written a row and one and two rows a thread are two more row lists; the
+  hyper-connection up kernel needs the four stream rows of an output in one thread and is not built below four.
+  `measured-here` (the row counts above), `code` for the kernels.
+- 0548-opencl:-the-32-MiB-pass-of-the-shape-transition-probe-reads-.patch: the pass read the same 32 MiB as the
+  launch before it and the sequences came out above the measured peak bandwidth; it now walks 24 pieces of the
+  gigabyte in turn, so a launch reads what none of the last 23 read, as a decode step reads its weights once. `code`.
+- 0549-opencl:-the-router-launch-keeps-its-picks-and-weights-in-reg.patch: the top-k tail runs in one thread behind
+  the 256 products, so every message it waits for is time of the whole launch. With `-DROUTER_TAIL1` and k at most 16
+  a taken value is set below every candidate, lane j keeps pick j and its weight, and the ids and the normalised
+  weights leave in one store each; the statements that make the values are today's. `code`.
+- 0550-opencl:-the-top-k-radix-pass-finds-its-bucket-by-sub-group-s.patch: item 0 walked a pass histogram from the
+  top, a load of 16 bins a step for up to 16 groups and then up to 16 single bins, each step behind the one before, in
+  one thread. With `-DTK_SCAN` the first sub-group loads the 16 groups at once, a group a lane, finds the group by an
+  inclusive scan, then the 16 bins of that group a lane and the bin by a second scan. Bucket, rank inside it and count
+  are whole numbers and the same. `code`.
+- 0551-opencl:-the-flat-q8_0-product-with-a-work-group-as-one-threa.patch:
+  `kernel_mul_mv_q8_0_f32_flat_s32` as the flat kernel at sub-group 32 on today's launch (16 x 2 items a work-group,
+  8 rows): the second half of the lanes is today's second sub-group on its four rows, so a loop pass does eight rows
+  with about the instructions of four, and a row's 16 lane sums are reduced alone (the other half enters the 32-lane
+  reduction as -0, which the first step adds away). The verify switch runs every such product again on today's kernel
+  and compares the two outputs. `code`.
+- 0552-opencl:-the-two-product-q8_0-launch-at-32-lanes-a-thread-GG.patch: the two-product launch at sub-group 32 by
+  the same rule, and the switch becomes a bit mask: 1 the flat product, 2 the two-product launch. `code`.
+- 0553-opencl:-the-hc-up-launch-at-32-lanes-a-thread-the-rowsplit-.patch: bit 4 puts the hc up launch at sub-group 32
+  by the same rule; and the rowsplit launch (1) and the pair with its SwiGLU (2) load their slice sums in one round
+  over the lanes of the first sub-group and add them in slice order from the registers, lane r taking row r with the
+  statements of the row loop, where item 0 loaded the sums and ran the four rows one after the other. `code`.
+- 0554-opencl:-the-shared-expert-in-two-launches-on-the-kernels-of-.patch: value 2 of the shared-expert lever does on
+  the kernels of today what value 1 does on the block-read pair launch, whose launch is slower than today's by about
+  the launch it saves: `kernel_mul_mv_q8_0_f32_rowsplit_glu_g` (and `_t1g`) as one work-group more, which computes
+  `g = sigmoid(dot(gate row, column))` by `kernel_shexp_gate_add_r1`'s statements, and
+  `kernel_mul_mv_q8_0_f32_flat_ga` with `dst2[row] = b[row] + out[row] * g` as the last statement of a row, the
+  product not contracted into the sum. Value 1 keeps its meaning. `code`.
+- 0555-opencl:-the-new-flat-and-rowsplit-variants-at-the-sites-of-t.patch: the flat and the rowsplit product run on
+  the block-read build by default, so the variants that compared against the plain kernel took no site there; they are
+  now created from the block-read build as well and stand in for its kernels, and the 32-lane flat kernel (which reads
+  by gathers) stands in for either build. `code`.
+- 0556-opencl:-the-weighted-sum-of-the-row-lane-down-launch-with-it.patch: the epilogue of the row-lane down launch
+  added the slots of a row in a loop of unknown count, asking for a slot value and its weight, waiting, adding and
+  going on. With `GGML_OPENCL_KQ_RED_TAIL1` the values of the first eight slots are asked for in one round and then
+  added in the loop's order with the loop's statement, the steps kept apart by an xor with a zero the compiler does not
+  know. The row-lane check compares the launch with today's kernels. `code`.
+- 0557-opencl:-the-top-k-select-without-atomics-GGML_OPENCL_TOPK_N.patch: `kernel_top_k_f32_v4` keeps an item's keys
+  in registers and decides a byte of the key in two passes of 16 bins without atomics: the item counts its keys into
+  16 fields, the sub-group adds them, and behind one barrier every sub-group adds the rows of all sub-groups, a bin a
+  lane, and finds the bin by one scan from the top. The threshold and the early end are those of today; the count and
+  the stores are the same statements on the same items and elements. `code`.
+- 0558-opencl:-the-router-tail-reads-its-logits-by-block-reads-GGM.patch: with the router tail's value 2 the logits
+  table arrives by block reads (512 bytes a read) instead of a 64-byte load a row of 16: the same values in the same
+  places, the statements behind the load unchanged. `code`.
+- 0559-opencl:-the-top-k-pass-reads-the-rows-of-counts-a-row-a-lane.patch: value 2 of the top-k lever: a pass with 32
+  lanes takes half a row each, the sub-group adds the halves over its lanes and the lane of a bin picks its word out of
+  the eight sums, instead of a load a row. `code`.
+- 0560-opencl:-the-small-read-probe-a-third-time-with-a-cold-read-.patch: the small-read probe read the same 2 MiB in
+  every launch; a third round takes each launch from another piece of 512 MiB, so a launch reads what the last 255 did
+  not, as a decode step reads a small matrix once. Same kernels, same geometries, a line of its own a geometry. `code`.
+- 0561-opencl:-the-gate-up-row-lane-launch-with-two-threads-a-group.patch: a thread of the row-lane gate/up kernel
+  reads the blocks of both tensors for its 16 rows one after the other (60 loads a pair of blocks, the launch waiting
+  for the longest chain); the split kernels give the even and the odd blocks of the 16 rows a thread each. A block
+  parity has its own 8 sums in the unsplit kernel too, so each thread keeps its 8, the odd one hands them over through
+  local memory and the even one adds the 16 in the same order, takes the activation and writes the rows. The row-lane
+  check compares the launch with the stored-order kernels. `code`.
+- 0562-opencl:-the-down-row-lane-launch-with-two-threads-a-slot-of-.patch: the same split for a slot of 16 rows of the
+  down launch, Q4_K and Q5_K; the weighted sum follows in the slot-0 sub-group as before, and Q6_K stays on the
+  unsplit kernel. The unsplit kernels compile to the same code. `code`.
+- 0563-opencl:-the-IQ4_XS-gate-up-launch-with-two-rows-a-thread-GG.patch: a work-group of 16 sub-groups, two for each
+  group of four rows, a sub-group two of the four rows: the rows are the statements of the four-rows-a-thread kernel
+  with the row loop over two, and the quantizer of the block of 32 takes the rows from the same places, so half the
+  loads a thread wait behind each other. `code`.
+- 0564-opencl:-the-pick-list-in-a-work-group-of-64-sub-groups-GGML.patch: `kernel_r5a_pick_list_w`, the same list
+  writer for a work-group of 1024: a run is a quarter as long and the counts of the sub-groups in front are added a
+  count a lane instead of one after the other. The same bits in the same places. `code`.
+- 0565-opencl:-the-padded-q8_0-row-store-with-a-lane-an-element-GG.patch: `kernel_r5a_set_row_q8_0_pad_sg` takes a
+  block a sub-group of 32 lanes: one load, the maximum of the same 32 magnitudes over the lanes, one store, where the
+  other kernel takes a block a work item (32 loads for the maximum, 32 for the codes, 32 stores of a byte). The
+  statements of the quantizer an element. `code`.
+
+## 0566- to 0582-: the laminar merge, its defaults, and the verify levers of a Qwen4 step
+
+Seventeen patches: the merge that carries the two round-5 lanes into the tree (with the prefill lane's own levers
+alongside), the patch that makes the decode lane's levers default-on with one parse table as their contract, three
+fusions and two model fixes, and four levers of the speculative verify of a decode step, three of them default-on.
+`docs/switches.md` carries a row per switch.
+
+- 0566-merge:-laminar-decode-lane-eefb8a3-with-the-laminar-prefil.patch: the merge of the decode lane with the prefill
+  lane (without the ablation commit its message names). It carries the prefill lane's levers into the tree together
+  with the decode lane's: `GGML_OPENCL_FA_DPAS2_MCLS` and the prompt attention's block class map, the lightning
+  indexer's register-tiled form (`GGML_OPENCL_IDX_KT`) and its all-masked skip (`GGML_OPENCL_IDX_SKIP`), the expert
+  tile GEMM's second tile (`GGML_OPENCL_KQ_MM_SMALL`, `_ROWS`, `_TILE`) and the tokens-as-a pair table
+  (`GGML_OPENCL_KQ_ID2_PT`), the launch dump's `KINFO` line and the class statistics (`GGML_OPENCL_FA_CLS_STATS`),
+  plus the timing-only ablation `GGML_OPENCL_KQ_ID2_ABL`. A merge; no switch of its own.
+- 0567-opencl:-the-prompt-attention-block-class-map-from-n_kv-20480.patch: the prompt attention's block class map is
+  bought from the depth where the indexer's mask is dense enough: 20480 keys and more, `GGML_OPENCL_FA_DPAS2_MCLS`
+  unset. Set, that variable alone decides, at every depth (the measurement knob stays). The rule lives in
+  `ggml-opencl-fa-mcls-route.h` as a pure function; a bias mask and a missing class kernel keep the map off before the
+  rule. `test-opencl-fa-mcls-route` (device-free) asks the boundary and the two measured prompt depths and reads the
+  backend for the call.
+- 0568-opencl:-the-laminar-G1-decode-levers-ship-default-on-.patch: the decode lane's levers now default to the values
+  it measured, read through one parse table (`ggml_cl_lever_default`) that is the single contract; an environment
+  assignment wins verbatim, so `0` is a lever's kill switch and `1`/`2`/`11` keep the modes measured. A lever with a
+  tree condition (the row-lane order, the one-column build, sub-group 16) stays default-on behind that condition.
+  Thirty-four names, `GGML_OPENCL_ROUTER_TAIL1` and `GGML_OPENCL_TOPK_NIB` and `GGML_OPENCL_KQ_RED_TAIL1` at 2,
+  `GGML_OPENCL_FUSE_SHEXP2` at 2, `GGML_OPENCL_MV_Q8_R5G` at 11, `GGML_OPENCL_FUSE_GDN_CONV` at 2, the rest at 1, and
+  `GGML_OPENCL_FUSE_QK_NORM_ROPE` at 0 (the value its card A/B recorded). `code`; the nine decode levers' modes are the
+  ones the release suite's proof arm carries (the operator's audit ruling of 2026-12-20,
+  `docs/decisions/2026-12-19-head-defaults.md`), and the defaults are otherwise the lane's measured set (its own patch
+  is the record of that).
+- 0569-opencl:-the-K-quant-f16-column-from-the-swiglu-mul-and-silu.patch: a producer whose output the next node
+  converts with `kernel_cvt_f32_f16` writes that f16 column itself — the same round-to-nearest-even and scale 1.0f,
+  and one flag a row for a value above the threshold, so a column that needs a power-of-two scale is redone from the
+  f32 tensor by `kernel_cvt_f32_f16_fix` with the base kernel's own rule. The f32 store stays: the GEMM's other arms
+  read the f32 tensor. Bits 1 swiglu, 2 mul, 4 silu, default 0; the byte gate and the threshold knob are in
+  `docs/switches.md`. New kernels `kernel_swiglu_cvtf`, `kernel_mul_cvtf` and `kernel_silu_nc_cvtf` beside the base
+  ones; `test-backend-ops` gets the four site shapes with the gate armed, each also with every column flagged. `code`.
+- 0570-opencl:-F32-skinny-GEMM-tiles-for-the-router-and-the-shared-.patch: the tile of `mul_mm_f32_f32_l4_lm.cl` is a
+  build-time shape: `-DF32MM_BM=256` builds it a second time with one row tile over at most 256 output rows (512
+  threads, the same 32 accumulators a thread) for the MoE router, so the activation slab is read once a launch instead
+  of once a row tile; `-DF32MM_BN=32 -DF32MM_BK=64` builds it a third time for a one-row product (twice the
+  work-groups, 256 B of a column a read instead of 64 B), the shared expert's gate. Neither changes a cell's chain over
+  k, the K slices or their sum. Both are off by default. The load loops stop at the tile extent as well as the
+  tensor extent: a work-group wider than `BM/LOAD_VEC_A` threads staged the surplus threads' rows into the next local
+  column block, so with BM 256 and 512 threads the wider tile wrote past its `b` buffer — the per-cell mad chain, its
+  order and the tiles are unchanged, the ISA carries the same mad count in both builds. The check runs the base kernel
+  on the same inputs into scratch and prints `max_abs`, `max_rel` and the differing values within 4 ulp, with a line
+  carrying both launch geometries; `GGML_OPENCL_F32MM_CHECK_ABORT=0` reports only. Eval and perf cases: `MUL_MAT` f32
+  x f32 at 256 x 4096 x 2048, at 1024 and 512 columns, and 1 x 4096 x 2048 (`-p f32mm`). `code`.
+- 0571-opencl:-the-hc-combine-and-the-grouped-norm-of-a-prompt-batc.patch: in the prompt graph 77 of the 78 hc_post
+  launches are followed by the grouped `RMS_NORM` + `MUL` of the streams they just wrote, and the existing kernel's
+  shape gate requires a single token, so a prompt block ran two launches and read the combined streams back twice. The
+  row block form is a second dispatch condition: a work-group a (stream, token) of
+  `kernel_hc_post_rms_norm_mul_t`, `kernel_rms_norm_mul`'s own grid and work-group size, so the lanes that sum, the
+  sub-group sums, the slot reduction and the store are that kernel's. A site where the row kernel's work-group limit is
+  below the norm's is refused, not launched narrower, because a narrower group would change the sums; the
+  single-token kernel is untouched. The norm's sum no longer reads the combined streams, the store pass reads them back
+  as before: 32 KB a token, 134 MB a launch at 4096 rows and 10.33 GB over the graph's 77 sites. `GGML_OPENCL_HC_NORM_ROW`
+  (default 0) takes it, `GGML_OPENCL_HC_NORM_ROW_CHECK` compares the two chains byte for byte. The op suite has the
+  graph's own shape (4096 rows, n_embd 2048, four streams, the gated combine) in the test and the perf list. Not built
+  and not measured when the patch was written. `code`.
+- 0572-models-hc-embedding-rows-are-n_embd_out-wide-not-n_e.patch: `qwen4exp` keeps a wide residual of `n_embd*hc`
+  values a token and reduces it through the head mixer to `n_embd` for the LM head; the file names the wide width as
+  the model's `embedding_length_out`, and the embeddings surface takes that width for granted (`output_reserve` sizes
+  the host rows by it, both extraction sites and `llama_get_embeddings_ith`'s row stride read it). `t_embd` was the
+  mixer's output, `n_embd` wide, so a context with embeddings on read 4 rows' worth of data a row: on qwen4exp
+  (n_embd 2048, hc 4) a per-token read asked for 425984 B from a 106496 B tensor and the backend refused it, while the
+  pooled modes stayed inside the tensor only because its row count was larger and answered a smeared vector. With
+  embeddings on and a wide residual that is exactly `n_embd_out()` wide, `t_embd` is now the wide residual; the LM
+  head still reads the mixer's output, a context without embeddings builds the same graph, and an arch whose residual
+  is not that wide (or whose file declares no out length) keeps the mixer's output.
+- 0573-test-f32-k16-BK-define.patch: the F32 K = 16 test reads the tile's block-size define by its new name, since the
+  tile shape became a build-time shape in 0570. `code`.
+- 0574-opencl-q8-mc-verify-column.patch: the verify form of the flat q8_0 product, `kernel_mul_mv_q8_0_f32_flat_mc`:
+  one work-group takes its 4 output rows once and loops the 2..12 columns (hc streams x tokens), so the weight blocks
+  are read once, and it reads its activation by gather, so a column's sums are the flat kernel's. One `MC-SITE` line a
+  call and a summary a graph, so the count is a number in the log; the check runs the flat kernel behind it and
+  compares the bytes. Off by default. `code`.
+- 0575-opencl-q8-mc-activation-load-fix.patch: the activation load of that kernel stepped by the wrong index (a
+  variable the widened loop does not have, the block index instead), and two log lines compared a character against an
+  empty byte string instead of a NUL. `code`.
+- 0576-opencl-q8-mc-move-to-q8-section.patch: the dispatch is moved from the Q1_0 flat arm into the q8_0 arm it belongs
+  to, with the shape rule spelled out (the column stride `nb11` is K floats, not the output row count, so the earlier
+  spelling made the rule false for every flat site). `code`.
+- 0577-opencl-q8-mc-check-reference-args.patch: the check's reference kernel is a different `cl_kernel` object, so its
+  arguments are now set from the same variables the mc kernel used (the flat signature's 0..21); the flat kernel's own
+  geometry then runs unchanged. `code`.
+- 0578-dflash-feature-source.patch: the drafter's feature source as a model key
+  (`<arch>.target.feature_source`, with `<arch>.target_feature`), the two arch enums behind it, a context parameter
+  `set_embeddings_layer_inp_hc_mixed` for the layer-input buffer's hc layout, and `llama_model_dflash_hc_mixed()`.
+  `code`.
+- 0579-dflash2-compact-head-no-logits-read-back.patch: the `d2t_f32` tensor (the same ids as f32, one column) and the
+  compact head: with `d2t`, `d2t_f32` and the selector's hidden state in the file, the selector takes its top-k on the
+  draft vocabulary and maps the ids through `d2t_f32`, so the logits stay draft-sized — no scatter to the target
+  vocabulary and no top-k over it. `LLAMA_DFLASH_COMPACT_TOPK=0` keeps the scatter. And the lattice becomes the graph's
+  only result: without `t_logits` the context does not read 8 x n_vocab floats back to the host each round, which
+  nothing reads; `LLAMA_DFLASH2_LOGITS_OUT=1` keeps the read-back. `code`.
+- 0580-opencl-verify-levers-flat-mc-concat-gdn-rs-intel.patch: four levers of a speculative verify, each behind its
+  own switch: the flat q8_0 product's multi-column form (`GGML_OPENCL_MV_Q8_FLAT_MC`, default 0, so a start names the
+  columns a launch, with the `_GRF` sibling and the `_CHECK` gate) and the rowsplit form on top of it (0581); the CONCAT small-copy threshold
+  (`GGML_OPENCL_CONCAT_SMALL_MAX`, default 1048576 elements); the rs_replay form of `GATED_DELTA_NET` on the Intel
+  generation kernel (`GGML_OPENCL_GDN_RS_INTEL`, default on: a verify's pending tokens at K = 1, one to eight tokens,
+  gathered mode, a shared q/k layout — its sums are the generation kernel's, the plain decode step's, not
+  `kernel_gated_delta_net`'s); and `GGML_OPENCL_MOE_UNIQ_LOG`, which reads the expert ids back and counts the distinct
+  experts against the (row, expert) pairs. The TAKEN lines of the first three name the resolved default at every load.
+  `code`.
+- 0581-opencl-rowsplit-mc.patch: `GGML_OPENCL_MV_Q8_ROWSPLIT_MC` (default 1): a product whose one-column form sums K in
+  slices runs `kernel_mul_mv_q8_0_f32_rowsplit_mc` at that slice count, so a column's sums are the one-column rowsplit
+  kernel's rather than the per-column flat kernel's; the slice count is the one-column form's own (whole 4-block steps
+  a slice), and under `GGML_OPENCL_MV_Q8_FLAT_MC_CHECK` the reference of the compare is the rowsplit kernel a column.
+  `code`.
+- 0582-opencl-fewq-exact-and-fewq-scope.patch: `GGML_OPENCL_FEWQ_EXACT` (default 1, `0` off): a Q8_0 weight times 2..16
+  f32 columns does not take the int8 few-column product, whose activation is quantized, but the f32-activation matvec,
+  whose per-column sums are the one-column kernel's — `1` with the multi-column flat kernel, up to 8 columns a launch
+  and the weights read once a launch, `2` with the flat kernel as `GGML_OPENCL_FEWQ=0` runs it, a weight pass a
+  column; the other three types keep the int8 product. And `GGML_OPENCL_FEWQ_SCOPE=verify`: the int8 product is
+  declined for every type in a graph the producer states as a prompt's (the prefill phase, short tail chunks
+  included), every other graph — a verify is a decode-phase graph — keeps it. `TAKEN ... path=fewq-exact` names the
+  resolved value when the variable is set. `code`.

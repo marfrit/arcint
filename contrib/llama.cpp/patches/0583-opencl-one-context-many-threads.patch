@@ -1,0 +1,188 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Fri, 18 Dec 2026 23:20:00 +0100
+Subject: [PATCH 62] opencl: one backend context, many threads - serialize the first touch, the lazy build and the dispatch
+
+The OpenCL backend creates one cl_context per device and hands every ggml_backend_t of that device
+the same backend context (ggml_cl_init returns dev_ctx->backend_ctx). Two threads of one process -
+test-backend-ops -j N, or any host that opens the device twice - therefore share the context's
+kernel objects, their argument state and its queue, and nothing serialized that:
+  * the first touch of the context was a plain if, so two threads could build two contexts
+    (and every kernel twice) on one device;
+  * load_cl_kernels() was guarded by a plain bool read outside any lock;
+  * the kq2d tuning loop released the slot it found and stored its own kernel afterwards, so a
+    second caller could release the same cl_kernel twice (CL_INVALID_KERNEL);
+  * graph_compute sets the arguments of the shared kernels per launch, so two graphs at once
+    handed each other's pointers to the kernels (wrong results, stores outside the output).
+
+This serializes the first touch (dev_ctx->init_mu, always taken - an unlocked fast path over a field
+another thread writes is a data race), the lazy builds (backend_ctx->kernels_mu around
+load_cl_kernels and load_cl_kernels_argsort, and the two flash-attention variants' leaf builders, the
+loaded flag read inside the lock), the program cache's creation (moved into ggml_cl_init, before the context is published, so no write is
+left to race the builders that read it), and one graph's dispatch (backend_ctx->dispatch_mu); the kq2d
+slots swap local-then-assign. A unit runs one slot and one graph at a time, so the locks are uncontended
+there; a harness that runs several graphs at once is serialized exactly as -j 1 does today.
+No default, switch, lever or env name changes; the single-threaded path is the same launches in
+the same order.
+
+Decision record: docs/decisions/2026-12-19-opencl-one-context-many-threads.md
+
+Co-Authored-By: DeepSeek V4.1 Flash (cloud, qwenplan) <noreply@example.invalid>
+---
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -831,7 +831,6 @@
+ 
+     // Initialized by ggml_cl_init().
+     ggml_backend_opencl_context * backend_ctx = nullptr;
+-
+     // Initialized by ggml_backend_opencl_device_get_buffer_type()
+     ggml_backend_buffer_type buffer_type;
+ 
+@@ -854,6 +853,13 @@
+     // CL_DEVICE_PCI_BUS_INFO_KHR when cl_khr_pci_bus_info is present; the loan
+     // matches the process's fdinfo drm-pdev against it. Empty: no extension.
+     std::string pci_id;
++
++    // This device's backend context is created once, on its first touch, and every backend of the device
++    // shares it: the creation is serialized here so two threads cannot build two contexts (and build every
++    // kernel twice) on one device. A member at the end of the struct: the positional initializer above
++    // names its fields in order and must keep doing so. The mutex is not part of it (value-initialized).
++    // See docs/decisions/2026-12-19-opencl-one-context-many-threads.md.
++    std::mutex init_mu;
+ };
+ 
+ // Lazily-compiled flash-attention kernels and their per-(dk,dv) tile metadata.
+@@ -1189,6 +1195,13 @@
+ 
+ struct ggml_backend_opencl_context {
+     int ref_count;
++    // Concurrency (docs/decisions/2026-12-19-opencl-one-context-many-threads.md): one backend context can be
++    // reached by more than one backend handle at a time (test-backend-ops -j N, any host that opens the device
++    // twice). The kernel objects and their argument state are members of this context, so the lazy build is
++    // serialized on kernels_mu and one graph's dispatch on dispatch_mu. Order, where both are taken:
++    // dispatch_mu then kernels_mu; nothing takes them the other way round.
++    std::mutex kernels_mu;
++    std::mutex dispatch_mu;
+ 
+     cl_device_id device;
+     std::string device_name;
+@@ -3308,6 +3321,11 @@
+ }
+ 
+ static void load_cl_kernels_argsort(ggml_backend_opencl_context *backend_ctx) {
++    // same class as load_cl_kernels: a lazy build on the context every backend of the device shares. Its
++    // callers are ggml_opencl_supports_op (outside the dispatch lock) and the ARGSORT op (inside it); it is
++    // reached from no build that already holds kernels_mu (verified: no call inside load_cl_kernels), so the
++    // same mutex is safe here and no second one is needed.
++    std::lock_guard<std::mutex> kernels_guard(backend_ctx->kernels_mu);
+     // compiler options for general kernels
+     auto opencl_c_std =
+         std::string("CL") + std::to_string(backend_ctx->opencl_c_version.major) + "." + std::to_string(backend_ctx->opencl_c_version.minor);
+@@ -4251,6 +4269,10 @@
+ }
+ 
+ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
++    // one build per context, even when several backends of the device call in at once: the build writes the
++    // context's program and kernel members, which every backend of the device reads. The flag is read inside
++    // the lock, so a second caller waits and then finds the build done.
++    std::lock_guard<std::mutex> kernels_guard(backend_ctx->kernels_mu);
+     if (backend_ctx->kernels_loaded) {
+         return;
+     }
+@@ -6546,11 +6568,20 @@
+                             GGML_LOG_WARN("ggml_opencl: %s=%s ignored (does not build or fit)\n", en.c_str(), tv);
+                             continue;
+                         }
+-                        CL_CHECK(clReleaseKernel(backend_ctx->kernel_mul_mm_kq2d[i]));
++                        // local-then-assign: the slot's own value is released, never whatever a second
++                        // caller may have stored meanwhile (the build is serialized, this keeps the swap
++                        // locally correct as well)
++                        cl_kernel k_old = backend_ctx->kernel_mul_mm_kq2d[i];
+                         backend_ctx->kernel_mul_mm_kq2d[i] = ki;
++                        if (k_old != nullptr) {
++                            CL_CHECK(clReleaseKernel(k_old));
++                        }
+                         if (k8) {
+-                            CL_CHECK(clReleaseKernel(backend_ctx->kernel_mul_mm_kq2d_q4_K_i8));
++                            cl_kernel k8_old = backend_ctx->kernel_mul_mm_kq2d_q4_K_i8;
+                             backend_ctx->kernel_mul_mm_kq2d_q4_K_i8 = k8;
++                            if (k8_old != nullptr) {
++                                CL_CHECK(clReleaseKernel(k8_old));
++                            }
+                         }
+                         backend_ctx->kq2d_tm_t[i] = a; backend_ctx->kq2d_wg_t[i] = b;
+                         CL_CHECK(clReleaseProgram(pi));
+@@ -13283,6 +13314,10 @@
+ // being another 128 GRF; quantized and unaligned f16 K/V reach
+ // flash_attn_dpas2.cl through the f16 blocks of the carry path instead.
+ static void ggml_opencl_ensure_fa_dpas_512(ggml_backend_opencl_context * backend_ctx) {
++    // leaf guard (Fix 4): the check-and-build below touches the context's kernel members and reads
++    // kernels_loaded; nothing in here calls load_cl_kernels or another locked function, so kernels_mu is taken
++    // and released inside this function only. Which kernels are built, and when, is unchanged.
++    std::lock_guard<std::mutex> kernels_guard(backend_ctx->kernels_mu);
+     // the head-256 builds' options come from load_cl_kernels, which a device
+     // runs at its first buffer allocation: not latched before it (a filtered
+     // test-backend-ops run asks supports_op first)
+@@ -13416,6 +13451,9 @@
+ 
+ // Compile one (variant, dk, dv); memoised. false = compiler rejected.
+ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_ctx, int dk, int dv, ggml_opencl_fa_variant variant) {
++    // leaf guard (Fix 4): the variant maps and the kernels they hold are members of the shared context; the
++    // check-and-build is serialized here, nothing inside calls load_cl_kernels or another locked function.
++    std::lock_guard<std::mutex> kernels_guard(backend_ctx->kernels_mu);
+     const std::pair<int, int> dk_dv = {dk, dv};
+ 
+     const ggml_opencl_fa_dim * cfg = nullptr;
+@@ -15445,6 +15483,11 @@
+     GGML_ASSERT(dev_ctx->platform);
+     GGML_ASSERT(dev_ctx->device);
+ 
++    // the first touch, always under the lock: this is one mutex per backend-handle creation (the units create
++    // their backend once at start-up), and an unlocked fast path over a field another thread writes would be
++    // a formal data race. The field has other readers elsewhere (supports_op, sync_with_other_backends, some
++    // buffer functions); they stay unsynchronised as they were - pre-existing, outside this patch.
++    std::lock_guard<std::mutex> init_guard(dev_ctx->init_mu);
+     if (dev_ctx->backend_ctx) {
+         return dev_ctx->backend_ctx;
+     }
+@@ -15787,6 +15830,15 @@
+         backend_ctx->f16_mrow_rpt = (v == 2 || v == 4 || v == 8 || v == 16) ? v : 1;
+     }
+ 
++    // the program cache, created once here and before the context is published: it is a member with two
++    // std::strings and no internal lock, and its readers are spread over every builder of this file
++    // (load_cl_kernels, load_cl_kernels_argmax, load_cl_kernels_top_k_ordered and a dozen sites that read it
++    // without kernels_mu), so no lock taken later on a build path could close a write against them. Creating it
++    // under init_mu, before any other thread can see the context, leaves no write to race with. It needs the
++    // device only; nothing here needs a buffer.
++    backend_ctx->program_cache = cl_program_cache_init(backend_ctx->device);
++    backend_ctx->program_cache_initialized = true;
++
+     dev_ctx->backend_ctx = backend_ctx.release();
+     return dev_ctx->backend_ctx;
+ }
+@@ -22275,6 +22327,11 @@
+ 
+ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+     ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
++    // One graph at a time on a context: the dispatch sets the arguments of the context's kernel objects and
++    // enqueues on the context's queue, so two threads in here would write each other's argument state. A unit
++    // runs one slot and one graph at a time, so this lock is uncontended there; a host that runs several
++    // graphs at once (a test harness with -j N) is serialized here, which is what -j 1 does today.
++    std::lock_guard<std::mutex> dispatch_guard(backend_ctx->dispatch_mu);
+     backend_ctx->graph_gen++;
+     // 0443: a kept class of an op's bins lives inside one graph_compute: dropped here and at every return
+     struct fa_port_class_scope {
+@@ -31436,10 +31493,8 @@
+ static ggml_backend_buffer_t ggml_backend_opencl_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buffer_type, size_t size) {
+     ggml_backend_opencl_context *backend_ctx = ggml_cl_init(buffer_type->device);
+ 
+-    if (!backend_ctx->program_cache_initialized) {
+-        backend_ctx->program_cache = cl_program_cache_init(backend_ctx->device);
+-        backend_ctx->program_cache_initialized = true;
+-    }
++    // the program cache is created in ggml_cl_init, before the context is published (see there): this path
++    // only builds the kernels, and nothing initialises the cache here any more
+     load_cl_kernels(backend_ctx);
+ 
+     // clCreateBuffer returns -61 for size 0

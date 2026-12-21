@@ -1,0 +1,620 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Thu, 17 Dec 2026 21:47:22 +0100
+Subject: [PATCH 61] opencl: a verify round's levers - multi-column flat product, small concat limit, gated delta net
+
+Three levers of the verify graph, each behind its own switch:
+
+GGML_OPENCL_MV_Q8_FLAT_MC=<0..8>, default 0, =0 disables: a q8_0 product of 2..16 activation columns runs on
+kernel_mul_mv_q8_0_f32_flat_mc, built once a (columns, block-read) pair, so the weights are read once a launch.
+The path changes the numerics of the products it takes and it was slower alone than the flat kernel in the
+lane that wrote it (inject 8192x260 26.9 -> 37.2 us, MUL_MAT 11,030 -> 11,163 us a step), so the default is off
+until a served speed row prices it: a start asks for it with the variable, and a GGML_OPENCL_FEWQ_EXACT=1 arm
+sets it (8) on its own.
+GGML_OPENCL_MV_Q8_FLAT_MC_GRF picks the GRF width (no flag, 256 GRF, auto large GRF) and
+GGML_OPENCL_MV_Q8_FLAT_MC_CHECK=1 runs the flat kernel behind every product and compares the bytes.
+
+GGML_OPENCL_CONCAT_SMALL_MAX=<elements>, default 16384: the one-work-item-an-element concat is taken up to
+that many elements. The limit that ships is the one a card window priced; a larger limit has no recorded
+measurement of the prefill path the knob is for, so it stays opt-in (a start may raise it for a
+verify-sized conv-state concat).
+
+GGML_OPENCL_GDN_RS_INTEL, default off, =1 enables: the generation kernel with the replay prologue serves a
+speculative verify's gated delta net (one step, up to 8 tokens, gathered mode), where the generation form with
+its replay arguments was taken before. Its sums are the generation kernel's, not the reference kernel's, and
+that difference has no byte-exactness or KL record yet, so the switch stays off.
+
+GGML_OPENCL_MOE_UNIQ_LOG=1 is the measuring switch beside them: it reads the expert ids of every MUL_MAT_ID
+node back and counts the distinct experts against the (row, expert) pairs.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp               |  218 ++++++++++++++++++++
+ .../ggml-opencl/kernels/gated_delta_net_intel.cl   |   55 +++++
+ .../ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl    |  137 +++++++++++++
+ tests/test-backend-ops.cpp                         |   21 ++
+ 4 files changed, 428 insertions(+), 4 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index eb64248..833de08 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -113,6 +113,7 @@ static std::atomic<uint64_t> g_cl_enq_epoch{1};
+ #include <string>
+ #include <cmath>
+ #include <map>
++#include <limits>
+ #include <array>
+ #include <memory>
+ #include <charconv>
+@@ -2248,5 +2248,15 @@ struct ggml_backend_opencl_context {
+     int mv_q8_flat_nsg = 2;
+     int mv_q8_rowsplit_maxrows = 2047;
++    // df2: GGML_OPENCL_MV_Q8_FLAT_MC=<0..8> (default 0; =0 disables, =1..8 the columns a launch): 2..16 activation
++    // columns of a q8_0 product that
++    // takes the flat kernel run kernel_mul_mv_q8_0_f32_flat_mc_nc, <n> columns a launch, the weights read once a
++    // launch instead of once a column. Same operations and order per output element as the flat kernel.
++    // GGML_OPENCL_MV_Q8_FLAT_MC_GRF=<0|1|2>: no flag, 256 GRF (default), auto large GRF.
++    // GGML_OPENCL_MV_Q8_FLAT_MC_CHECK=1: every product also runs the flat kernel and the bits are compared.
++    int mv_q8_flat_mc = 0, mv_q8_flat_mc_grf = 1, mv_q8_flat_mc_check = 0;
++    std::string mv_q8_flat_src, mv_q8_flat_opts;
++    std::map<int, cl_kernel> mv_q8_flat_mc_kernels;   // key: columns * 2 + block-read build
++    long mv_q8_flat_mc_n = 0, mv_q8_flat_mc_checked = 0, mv_q8_flat_mc_bad = 0;
+     // round 3: the expert matvec's second build (GGML_OPENCL_KQ_ID_NSG sub-groups a work-group,
+     // GGML_OPENCL_KQ_ID_BLOCKREAD=1 block reads): Q4_K, Q5_K, Q6_K; null without the knobs
+     cl_kernel kernel_mul_mv_id_kq_q8_1_alt[3] = {};
+@@ -2472,6 +2482,10 @@ struct ggml_backend_opencl_context {
+     // generation step with a replay prologue and the record epilogue); built
+     // only when the switch asks for it, so the default build is unchanged
+     cl_kernel kernel_gdn_intel_rpl = nullptr;
++    // df2: GGML_OPENCL_GDN_RS_INTEL (default off; =1 enables): the rs_replay form of GATED_DELTA_NET (a speculative verify's pending
++    // tokens) on the Intel generation kernel with the replay prologue, instead of kernel_gated_delta_net.
++    // Its sums are the generation kernel's (the plain decode step's), not kernel_gated_delta_net's.
++    cl_kernel kernel_gdn_intel_rs = nullptr;
+     int gdn_intel_sg = 0, gdn_intel_r_tg = 0, gdn_intel_r_pp = 0, gdn_intel_nsg = 0;
+     cl_kernel kernel_ssm_scan_f32 = nullptr;
+     cl_kernel kernel_ssm_scan_f32_mamba2_d128 = nullptr;
+@@ -7008,6 +7022,23 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+         }
+         backend_ctx->program_mul_mv_q8_0_f32_flat =
+             build_program_from_source(backend_ctx, kernel_src.c_str(), q8f_opts);
++        if (backend_ctx->gpu_family == INTEL) {
++            if (const char * e = getenv("GGML_OPENCL_MV_Q8_FLAT_MC")) {
++                backend_ctx->mv_q8_flat_mc = std::max(0, std::min(8, atoi(e)));
++            }
++            if (const char * e = getenv("GGML_OPENCL_MV_Q8_FLAT_MC_GRF")) {
++                backend_ctx->mv_q8_flat_mc_grf = atoi(e);
++            }
++            if (const char * e = getenv("GGML_OPENCL_MV_Q8_FLAT_MC_CHECK")) {
++                backend_ctx->mv_q8_flat_mc_check = atoi(e);
++            }
++            if (backend_ctx->mv_q8_flat_mc > 0) {
++                backend_ctx->mv_q8_flat_src  = kernel_src;
++                backend_ctx->mv_q8_flat_opts = q8f_opts;
++                GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT type=q8_0 path=flat-mc cols-a-launch=%d grf=%d check=%d\n",
++                              backend_ctx->mv_q8_flat_mc, backend_ctx->mv_q8_flat_mc_grf, backend_ctx->mv_q8_flat_mc_check);
++            }
++        }
+         // the block-read build: GGML_OPENCL_MV_Q8_BLOCKREAD=<bits> (1 flat, 2 rowsplit, 4 hcpre; unset: 3; 0: none).
+         // A build the device refuses leaves the plain kernels in place.
+         if (backend_ctx->gpu_family == INTEL) {
+@@ -9214,6 +9245,17 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+             if (tg != nullptr && pp != nullptr) {
+                 CL_CHECK((backend_ctx->kernel_gdn_intel_tg = clCreateKernel(tg, "kernel_gated_delta_net_tg", &err), err));
+                 CL_CHECK((backend_ctx->kernel_gdn_intel_pp = clCreateKernel(pp, "kernel_gated_delta_net_pp", &err), err));
++                if (getenv("GGML_OPENCL_GDN_RS_INTEL") != nullptr && atoi(getenv("GGML_OPENCL_GDN_RS_INTEL")) != 0) {
++                    cl_program rs = build_program_from_source_optional(backend_ctx, kernel_src.c_str(),
++                        base + grf + " -DR=" + std::to_string(r_tg) + " -DGDN_RS");
++                    if (rs != nullptr) {
++                        CL_CHECK((backend_ctx->kernel_gdn_intel_rs = clCreateKernel(rs, "kernel_gated_delta_net_tg", &err), err));
++                        CL_CHECK(clReleaseProgram(rs));
++                        GGML_LOG_WARN("TAKEN src=opencl op=GATED_DELTA_NET path=rs-intel built=1\n");
++                    } else {
++                        GGML_LOG_WARN("ggml_opencl: gated_delta_net_intel.cl rs_replay kernel not built; kernel_gated_delta_net stays\n");
++                    }
++                }
+                 if (getenv("LLAMA_GDN_REPLAY") != nullptr && atoi(getenv("LLAMA_GDN_REPLAY")) != 0) {
+                     cl_program rpl = build_program_from_source_optional(backend_ctx, kernel_src.c_str(),
+                         base + grf + " -DR=" + std::to_string(r_tg) + " -DGDN_RPL");
+@@ -38221,7 +38263,16 @@ static void ggml_cl_concat(ggml_backend_t backend, const ggml_tensor * src0, con
+     const bool concat_pack = (dim == 0 && ne0 < 32 && ts == 4);
+     // small copies: one work item per element. The generic kernel walks ne0 in a
+     // strided loop per work item, which is latency bound at a few kilobytes.
+-    const bool concat_small = (ts == 4 && (size_t)ne0*ne1*ne2*ne3 <= 16384);
++    // df2: GGML_OPENCL_CONCAT_SMALL_MAX=<elements> (default 16384) moves the limit (a verify's 8192 x 11
++    // conv-state concat is 90112 elements and ran the generic kernel, a work-group a row). The limit a start
++    // runs with is reported once, at the first copy, from the variable or from the default.
++    static const size_t concat_small_max = [] {
++        const char * e = getenv("GGML_OPENCL_CONCAT_SMALL_MAX");
++        const size_t v = e != nullptr ? (size_t) atoll(e) : (size_t) 16384;
++        GGML_LOG_WARN("TAKEN src=opencl op=CONCAT path=small-copy max-elements=%zu\n", v);
++        return v;
++    }();
++    const bool concat_small = (ts == 4 && (size_t)ne0*ne1*ne2*ne3 <= concat_small_max);
+     cl_kernel kernel;
+     if (concat_pack) {
+         kernel = backend_ctx->kernel_concat_b4_pack;
+@@ -54187,6 +54238,37 @@ static int ggml_cl_dense_q5_0_tile_min_cols() {
+     return ggml_cl_dense_q5_0_tile_min_cols(raw);
+ }
+ 
++// df2: the flat_mc_nc kernel for nc columns a launch (built on first use; nullptr when the device refuses it)
++static cl_kernel ggml_cl_mv_q8_flat_mc_kernel(ggml_backend_opencl_context * backend_ctx, int nc, bool br) {
++    const int key = nc * 2 + (br ? 1 : 0);
++    auto it = backend_ctx->mv_q8_flat_mc_kernels.find(key);
++    if (it != backend_ctx->mv_q8_flat_mc_kernels.end()) {
++        return it->second;
++    }
++    std::string opts = backend_ctx->mv_q8_flat_opts + " -DFLAT_MC_NC=" + std::to_string(nc);
++    if (br) {
++        opts += " -DQ8_BR=1";
++    }
++    if (backend_ctx->mv_q8_flat_mc_grf == 1) {
++        opts += " -cl-intel-256-GRF-per-thread";
++    } else if (backend_ctx->mv_q8_flat_mc_grf == 2) {
++        opts += " -cl-intel-enable-auto-large-GRF-mode";
++    }
++    cl_kernel k = nullptr;
++    cl_program prog = build_program_from_source_optional(backend_ctx, backend_ctx->mv_q8_flat_src.c_str(), opts);
++    if (prog != nullptr) {
++        cl_int err = CL_SUCCESS;
++        k = clCreateKernel(prog, "kernel_mul_mv_q8_0_f32_flat_mc_nc", &err);
++        if (err != CL_SUCCESS) {
++            k = nullptr;
++        }
++        CL_CHECK(clReleaseProgram(prog));
++    }
++    GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT type=q8_0 path=flat-mc cols=%d blockread=%d built=%d\n", nc, br ? 1 : 0, k != nullptr);
++    backend_ctx->mv_q8_flat_mc_kernels[key] = k;
++    return k;
++}
++
+ static void ggml_cl_downgrade_mv(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * src0, const ggml_tensor * src1) {
+     if (backend_ctx->gpu_family != INTEL) {
+         return;
+@@ -57743,6 +57825,102 @@ static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * sr
+                 return;
+             }
+ 
++            // df2: 2..16 columns in launches of up to mv_q8_flat_mc columns, the weights read once a launch
++            if (backend_ctx->mv_q8_flat_mc > 0 && backend_ctx->gpu_family == INTEL &&
++                src1t == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ne11 >= 2 && ne11 <= 16 && ne12 == 1 && ne13 == 1 &&
++                ne02 == 1 && ne03 == 1 && ne00 % 32 == 0 && nb11 % sizeof(float) == 0 && ne0 == ne01 && ne1 == ne11) {
++                const bool br  = (backend_ctx->mv_q8_br & 1) != 0 && backend_ctx->kernel_mul_mv_q8_0_f32_flat_br != nullptr && ne00 % 128 == 0;
++                const int  cap = backend_ctx->mv_q8_flat_mc;
++                const int  nsg = backend_ctx->mv_q8_flat_nsg;
++                bool ok = true;
++                for (int c0 = 0; c0 < ne11 && ok; c0 += cap) {
++                    ok = ggml_cl_mv_q8_flat_mc_kernel(backend_ctx, std::min(cap, ne11 - c0), br) != nullptr;
++                }
++                if (ok) {
++                    const size_t nout = (size_t) ne0 * (size_t) ne1;
++                    std::vector<float> ref, got;
++                    if (backend_ctx->mv_q8_flat_mc_check != 0) {
++                        // the flat kernel a column, as the code below runs it
++                        cl_kernel kr = br ? backend_ctx->kernel_mul_mv_q8_0_f32_flat_br : backend_ctx->kernel_mul_mv_q8_0_f32_flat;
++                        int zero = 0;
++                        CL_CHECK(clSetKernelArg(kr,  0, sizeof(cl_mem),   &extra0_q8_0->q));
++                        CL_CHECK(clSetKernelArg(kr,  1, sizeof(cl_mem),   &extra0_q8_0->d));
++                        CL_CHECK(clSetKernelArg(kr,  2, sizeof(cl_mem),   &extra1->data_device));
++                        CL_CHECK(clSetKernelArg(kr,  3, sizeof(cl_ulong), &offset1));
++                        CL_CHECK(clSetKernelArg(kr,  4, sizeof(cl_mem),   &extrad->data_device));
++                        CL_CHECK(clSetKernelArg(kr,  5, sizeof(cl_ulong), &offsetd));
++                        CL_CHECK(clSetKernelArg(kr,  6, sizeof(int),      &zero));
++                        CL_CHECK(clSetKernelArg(kr,  7, sizeof(cl_mem),   &extrad->data_device));
++                        CL_CHECK(clSetKernelArg(kr,  8, sizeof(cl_ulong), &offsetd));
++                        CL_CHECK(clSetKernelArg(kr,  9, sizeof(int),      &ne00));
++                        CL_CHECK(clSetKernelArg(kr, 10, sizeof(int),      &ne01));
++                        CL_CHECK(clSetKernelArg(kr, 11, sizeof(cl_ulong), &nb01));
++                        CL_CHECK(clSetKernelArg(kr, 12, sizeof(cl_ulong), &nb02));
++                        CL_CHECK(clSetKernelArg(kr, 13, sizeof(cl_ulong), &nb03));
++                        CL_CHECK(clSetKernelArg(kr, 14, sizeof(int),      &ne12));
++                        CL_CHECK(clSetKernelArg(kr, 15, sizeof(cl_ulong), &nb11));
++                        CL_CHECK(clSetKernelArg(kr, 16, sizeof(cl_ulong), &nb12));
++                        CL_CHECK(clSetKernelArg(kr, 17, sizeof(cl_ulong), &nb13));
++                        CL_CHECK(clSetKernelArg(kr, 18, sizeof(int),      &ne0));
++                        CL_CHECK(clSetKernelArg(kr, 19, sizeof(int),      &ne1));
++                        CL_CHECK(clSetKernelArg(kr, 20, sizeof(int),      &r2));
++                        CL_CHECK(clSetKernelArg(kr, 21, sizeof(int),      &r3));
++                        const int ndst_r = nsg * 4;
++                        size_t rgws[3] = { (size_t) (ne01 + ndst_r - 1) / ndst_r * 16, (size_t) ne11 * nsg, 1 };
++                        size_t rlws[3] = { 16, (size_t) nsg, 1 };
++                        backend_ctx->enqueue_ndrange_kernel(kr, 3, rgws, rlws, dst);
++                        ref.resize(nout);
++                        got.assign(nout, std::numeric_limits<float>::quiet_NaN());
++                        CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, extrad->data_device, CL_TRUE, offsetd, nout * sizeof(float), ref.data(), 0, NULL, NULL));
++                        CL_CHECK(clEnqueueWriteBuffer(backend_ctx->queue, extrad->data_device, CL_TRUE, offsetd, nout * sizeof(float), got.data(), 0, NULL, NULL));
++                    }
++                    const int ndst_mc = nsg * 4;
++                    for (int c0 = 0; c0 < ne11; c0 += cap) {
++                        const int nc = std::min(cap, ne11 - c0);
++                        cl_kernel km = ggml_cl_mv_q8_flat_mc_kernel(backend_ctx, nc, br);
++                        const cl_ulong off1 = offset1 + (cl_ulong) c0 * nb11;
++                        const cl_ulong offd = offsetd + (cl_ulong) c0 * (cl_ulong) ne0 * sizeof(float);
++                        CL_CHECK(clSetKernelArg(km,  0, sizeof(cl_mem),   &extra0_q8_0->q));
++                        CL_CHECK(clSetKernelArg(km,  1, sizeof(cl_mem),   &extra0_q8_0->d));
++                        CL_CHECK(clSetKernelArg(km,  2, sizeof(cl_mem),   &extra1->data_device));
++                        CL_CHECK(clSetKernelArg(km,  3, sizeof(cl_ulong), &off1));
++                        CL_CHECK(clSetKernelArg(km,  4, sizeof(cl_mem),   &extrad->data_device));
++                        CL_CHECK(clSetKernelArg(km,  5, sizeof(cl_ulong), &offd));
++                        CL_CHECK(clSetKernelArg(km,  6, sizeof(int),      &ne00));
++                        CL_CHECK(clSetKernelArg(km,  7, sizeof(int),      &ne01));
++                        CL_CHECK(clSetKernelArg(km,  8, sizeof(cl_ulong), &nb01));
++                        CL_CHECK(clSetKernelArg(km,  9, sizeof(cl_ulong), &nb11));
++                        CL_CHECK(clSetKernelArg(km, 10, sizeof(int),      &ne0));
++                        size_t mgws[3] = { (size_t) (ne01 + ndst_mc - 1) / ndst_mc * 16, (size_t) nsg, 1 };
++                        size_t mlws[3] = { 16, (size_t) nsg, 1 };
++                        backend_ctx->enqueue_ndrange_kernel(km, 3, mgws, mlws, dst);
++                    }
++                    backend_ctx->mv_q8_flat_mc_n++;
++                    if (backend_ctx->mv_q8_flat_mc_check != 0) {
++                        CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, extrad->data_device, CL_TRUE, offsetd, nout * sizeof(float), got.data(), 0, NULL, NULL));
++                        size_t bad = 0, first = 0;
++                        for (size_t i = 0; i < nout; ++i) {
++                            if (memcmp(&ref[i], &got[i], sizeof(float)) != 0) {
++                                if (bad == 0) first = i;
++                                bad++;
++                            }
++                        }
++                        backend_ctx->mv_q8_flat_mc_checked++;
++                        if (bad != 0) {
++                            backend_ctx->mv_q8_flat_mc_bad++;
++                        }
++                        const long nchk = backend_ctx->mv_q8_flat_mc_checked;
++                        const bool pow10 = nchk == 1 || nchk == 10 || nchk == 100 || nchk == 1000 || nchk % 10000 == 0;
++                        if ((bad != 0 && backend_ctx->mv_q8_flat_mc_bad <= 20) || pow10) {
++                            GGML_LOG_WARN("FLATMC-CHECK k=%d rows=%d cols=%d br=%d: %zu of %zu elements differ%s (first %zu: flat %.9g mc %.9g); products checked %ld, with a difference %ld\n",
++                                          ne00, ne01, ne11, br ? 1 : 0, bad, nout, bad != 0 ? " RED" : "", first, (double) ref[first], (double) got[first],
++                                          nchk, backend_ctx->mv_q8_flat_mc_bad);
++                        }
++                    }
++                    return;
++                }
++            }
++
+             ggml_cl_downgrade_mv(backend_ctx, src0, src1);
+             kernel = ((backend_ctx->mv_q8_br & 1) != 0 && backend_ctx->kernel_mul_mv_q8_0_f32_flat_br != nullptr && ne00 % 128 == 0)
+                    ? backend_ctx->kernel_mul_mv_q8_0_f32_flat_br : backend_ctx->kernel_mul_mv_q8_0_f32_flat;
+@@ -61410,6 +61588,32 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
+     GGML_ASSERT(src2->extra);
+ 
+     ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
++    {
++        // df2: GGML_OPENCL_MOE_UNIQ_LOG=1 reads the expert ids of every node back and counts the distinct
++        // experts against the (row, expert) pairs, by row count. A measuring switch: it waits for the queue.
++        static const bool uniq_log = getenv("GGML_OPENCL_MOE_UNIQ_LOG") != nullptr && atoi(getenv("GGML_OPENCL_MOE_UNIQ_LOG")) != 0;
++        if (uniq_log && src2->type == GGML_TYPE_I32 && ggml_is_contiguous(src2) && src2->ne[1] >= 1 && src2->ne[1] <= 16 &&
++            src2->ne[2] == 1 && src2->ne[3] == 1) {
++            static long nodes[17] = {0}, pairs[17] = {0}, uniq[17] = {0}, total = 0;
++            const ggml_tensor_extra_cl * e2 = (const ggml_tensor_extra_cl *) src2->extra;
++            std::vector<int32_t> ids((size_t) src2->ne[0] * src2->ne[1]);
++            CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, e2->data_device, CL_TRUE, e2->offset + src2->view_offs,
++                                         ids.size() * sizeof(int32_t), ids.data(), 0, NULL, NULL));
++            std::vector<int32_t> u(ids);
++            std::sort(u.begin(), u.end());
++            const long nu = (long) (std::unique(u.begin(), u.end()) - u.begin());
++            const int rows = (int) src2->ne[1];
++            nodes[rows]++; pairs[rows] += (long) ids.size(); uniq[rows] += nu; total++;
++            if (total % 3000 == 0) {
++                for (int r = 1; r <= 16; ++r) {
++                    if (nodes[r] != 0) {
++                        GGML_LOG_WARN("MOE-UNIQ rows=%d nodes=%ld pairs-a-node=%.2f distinct-a-node=%.2f (after %ld nodes)\n", r, nodes[r],
++                                      (double) pairs[r] / nodes[r], (double) uniq[r] / nodes[r], total);
++                    }
++                }
++            }
++        }
++    }
+ 
+     ggml_tensor_extra_cl * extra0 = (ggml_tensor_extra_cl *)src0->extra;
+     ggml_tensor_extra_cl * extra1 = (ggml_tensor_extra_cl *)src1->extra;
+@@ -66719,7 +66923,11 @@ static bool ggml_cl_gated_delta_net_impl(ggml_backend_t backend, ggml_tensor * d
+         (((ggml_tensor_extra_cl *) src_q->extra)->offset + src_q->view_offs) % 16 == 0 &&
+         (((ggml_tensor_extra_cl *) src_k->extra)->offset + src_k->view_offs) % 16 == 0;
+     const bool gdn_intel_built = S_v == 128 && kda == 0 && backend_ctx->kernel_gdn_intel_tg != nullptr && !replay;
+-    const bool gdn_intel = gdn_intel_built && gdn_qk_shared;
++    // df2: the rs_replay form on the generation kernel with the replay prologue (GGML_OPENCL_GDN_RS_INTEL)
++    const bool gdn_rs = replay && S_v == 128 && kda == 0 && backend_ctx->kernel_gdn_intel_rs != nullptr && gdn_qk_shared &&
++        K == 1 && n_tokens >= 1 && n_tokens <= 8 && snap == nullptr && gdn_mode == GGML_GDN_MODE_GATHERED &&
++        backend_ctx->gdn_gate.find(dst) == backend_ctx->gdn_gate.end();
++    const bool gdn_intel = (gdn_intel_built && gdn_qk_shared) || gdn_rs;
+     if (gdn_intel_built && !gdn_qk_shared) {
+         ggml_cl_downgrade("op=GATED_DELTA_NET path=generic reason=q-k-layout");
+     }
+@@ -66732,6 +66940,9 @@ static bool ggml_cl_gated_delta_net_impl(ggml_backend_t backend, ggml_tensor * d
+         static const char * tg_max_env = getenv("GGML_OPENCL_GDN_TG_MAX");
+         static const int    tg_max     = tg_max_env != nullptr ? atoi(tg_max_env) : 8;
+         kernel = (tgpp == 0 || n_tokens <= tg_max) ? backend_ctx->kernel_gdn_intel_tg : backend_ctx->kernel_gdn_intel_pp;
++        if (gdn_rs) {
++            kernel = backend_ctx->kernel_gdn_intel_rs;
++        }
+         if (kernel == backend_ctx->kernel_gdn_intel_tg && backend_ctx->gdn_ref_once && backend_ctx->kernel_gdn_intel_tg_ref != nullptr) {
+             kernel = backend_ctx->kernel_gdn_intel_tg_ref;   // the verify's second run: the 256-GRF build
+         }
+@@ -66814,7 +67025,7 @@ static bool ggml_cl_gated_delta_net_impl(ggml_backend_t backend, ggml_tensor * d
+     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &rq3));
+     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(float),    &scale));
+ 
+-    if (replay) {
++    auto set_replay_args = [&]() {
+         const ggml_tensor * src_pk  = dst->src[6];
+         const ggml_tensor * src_pv  = dst->src[7];
+         const ggml_tensor * src_pgb = dst->src[8];
+@@ -66864,6 +67075,9 @@ static bool ggml_cl_gated_delta_net_impl(ggml_backend_t backend, ggml_tensor * d
+         CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_ulong), &spg3));
+         CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_mem),   &extra_rep->data_device));
+         CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_ulong), &off_rep));
++    };
++    if (replay && !gdn_rs) {
++        set_replay_args();
+     }
+     CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint), &K));
+     if (gdn_intel) {
+@@ -66944,6 +67158,9 @@ static bool ggml_cl_gated_delta_net_impl(ggml_backend_t backend, ggml_tensor * d
+         CL_CHECK(clSetKernelArg(kernel, idx++, sizeof(cl_uint),  &use_rows));
+     }
+ 
++    if (gdn_rs) {
++        set_replay_args();
++    }
+     if (gdn_intel) {
+         // gated_delta_net_intel.cl: the work-group's sub-groups, R rows each
+         const bool   pp   = kernel == backend_ctx->kernel_gdn_intel_pp;
+diff --git a/ggml/src/ggml-opencl/kernels/gated_delta_net_intel.cl b/ggml/src/ggml-opencl/kernels/gated_delta_net_intel.cl
+index 3aab7ed..bd5a5d8 100644
+--- a/ggml/src/ggml-opencl/kernels/gated_delta_net_intel.cl
++++ b/ggml/src/ggml-opencl/kernels/gated_delta_net_intel.cl
+@@ -467,7 +467,18 @@ kernel void kernel_gated_delta_net_tg(
+         // rows mode (patch 0081): the state is the 2D recurrent cache, read at row
+         // rows[seq] (state_row_stride floats from one row to the next) instead of the
+         // gathered scratch; off_rows is in bytes. use_rows 0 keeps the gather's layout.
+-        global const char * rows_buf, ulong off_rows, ulong state_row_stride, uint use_rows) {
++        global const char * rows_buf, ulong off_rows, ulong state_row_stride, uint use_rows
++#ifdef GDN_RS
++        // rs_replay (ggml_gated_delta_net_ext, as kernel_gated_delta_net's REPLAY build takes it): the inputs of up
++        // to n_pend pending tokens, of which rep[seq] are applied to the loaded state before the new tokens; keep:
++        // the state after that replay is the one stored, the new tokens stay pending
++        , uint n_pend, uint keep,
++        global const char * pk_buf,  ulong off_pk,  ulong spk1, ulong spk2, ulong spk3,
++        global const char * pv_buf,  ulong off_pv,  ulong spv1, ulong spv2, ulong spv3,
++        global const char * pgb_buf, ulong off_pgb, ulong spg1, ulong spg2, ulong spg3,
++        global const char * rep_buf, ulong off_rep
++#endif
++        ) {
+     global const float * data_q     = (global const float *)(q_buf     + off_q);
+     global const float * data_k     = (global const float *)(k_buf     + off_k);
+     global const float * data_v     = (global const float *)(v_buf     + off_v);
+@@ -503,6 +514,45 @@ kernel void kernel_gated_delta_net_tg(
+         for (int m = 0; m < KL; ++m)
+             S[r][m] = BLOCK_READ_F(data_state + state_base_rd + (ulong)(row0 + r) * S_V + m * SG);
+ 
++#ifdef GDN_RS
++    {
++        global const float * data_pk  = (global const float *)(pk_buf  + off_pk);
++        global const float * data_pv  = (global const float *)(pv_buf  + off_pv);
++        global const float * data_pgb = (global const float *)(pgb_buf + off_pgb);
++        const uint n_r = (uint)clamp(((global const int *)(rep_buf + off_rep))[seq], 0, (int)n_pend);
++        // a replayed token: the step below without its output (same kv, delta and state update)
++        for (uint t = 0; t < n_r; ++t) {
++            const ulong ko = (ulong)seq * spk3 + (ulong)t * spk2 + (ulong)iq1 * spk1;
++            const ulong vo = (ulong)seq * spv3 + (ulong)t * spv2 + (ulong)head * spv1;
++            const ulong go = (ulong)seq * spg3 + (ulong)t * spg2 + (ulong)head * spg1;
++            float k[KL];
++            #pragma unroll
++            for (int m = 0; m < KL; ++m) k[m] = data_pk[ko + m * SG + lane];
++            const float g = exp(data_pgb[go]), beta = data_pgb[go + (ulong)n_pend * spg2];
++            float kv[R];
++            #pragma unroll
++            for (int r = 0; r < R; ++r) {
++                float p = 0.f;
++                #pragma unroll
++                for (int m = 0; m < KL; ++m) p = fma(S[r][m], k[m], p);
++                kv[r] = sub_group_reduce_add(p) * g;
++            }
++            #pragma unroll
++            for (int r = 0; r < R; ++r) {
++                const float d = (data_pv[vo + row0 + r] - kv[r]) * beta;
++                #pragma unroll
++                for (int m = 0; m < KL; ++m) S[r][m] = fma(k[m], d, g * S[r][m]);
++            }
++        }
++        if (keep) {
++            global float * sb = data_dst + s_off + state_base;
++            #pragma unroll
++            for (int r = 0; r < R; ++r)
++                #pragma unroll
++                for (int m = 0; m < KL; ++m) BLOCK_WRITE_F(sb + (ulong)(row0 + r) * S_V + m * SG, S[r][m]);
++        }
++    }
++#endif
+     // token 0's inputs; then each step fetches the next token's first
+     float kn[KL], qn[KL], vn[R], gn = 0.f, bn = 0.f;
+     if (n_tokens > 0) {
+@@ -580,6 +630,9 @@ kernel void kernel_gated_delta_net_tg(
+         }
+     }
+ 
++#ifdef GDN_RS
++    if (keep) return;
++#endif
+     if (K == 1u) {
+ #ifdef GDN_K1_SNAP
+         // round 5 lane G (GGML_OPENCL_FUSE_GDN_CPY1): the snapshot pointer, which is dst's state region
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl b/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl
+index b10a905..7091863 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl
+@@ -2442,3 +2442,140 @@ kernel void kernel_mul_mv_q8_0_f32_flat_mc(
+     }
+ }
+ #endif
++
++#if defined(INTEL_GPU) && defined(FLAT_MC_NC)
++// FLAT_MC_NC activation columns in one pass over the weights (the 2..8 rows of a speculative verify).
++// kernel_mul_mv_q8_0_f32_flat runs a work-group a column, so the weight bytes are read once a column.
++// Here a sub-group keeps the codes of its 4 rows for a step and walks the columns inside the step.
++// Per (row, column) the operations and their order are the flat kernel's: per lane the step sums in
++// step order, then the sub-group reduce. No bias (the flat kernel takes one at one column only).
++#define MC_ROW(QV, ACC) \
++    sumq = 0; \
++    sumq += QV.s0*yl.s0; \
++    sumq += QV.s1*yl.s1; \
++    sumq += QV.s2*yl.s2; \
++    sumq += QV.s3*yl.s3; \
++    sumq += QV.s4*yl.s4; \
++    sumq += QV.s5*yl.s5; \
++    sumq += QV.s6*yl.s6; \
++    sumq += QV.s7*yl.s7; \
++    ACC
++REQD_SUBGROUP_SIZE_16
++kernel void kernel_mul_mv_q8_0_f32_flat_mc_nc(
++    global char * src0_q,
++    global half * src0_d,
++    global char * src1,
++    ulong         offset1,
++    global char * dst,
++    ulong         offsetd,
++    int           ne00,
++    int           ne01,
++    ulong         nb01,
++    ulong         nb11,
++    int           ne0
++) {
++    src1 = (global char*)((global char*)src1 + offset1);
++    dst  = (global char*)((global char*)dst  + offsetd);
++
++    int nb = ne00/QK8_0;
++
++    int r0 = get_group_id(0);
++
++    int first_row = (r0*N_SG_FLAT + get_sub_group_id()) * N_R0_Q8_0;
++
++    global float * y  = (global float *) src1;
++
++    // pointers to src0 rows
++    uint offset_src0_base = first_row*nb01;
++
++    global char * ax0, * ax1, * ax2, * ax3;
++    global half * ad0, * ad1, * ad2, * ad3;
++    uint offset_src0;
++
++    offset_src0 = offset_src0_base + 0*nb01;
++    offset_src0 = offset_src0/34;
++    ax0 = (global char *) ((global char *) src0_q + offset_src0*sizeof(char)*QK8_0);
++    ad0 = (global half *) ((global char *) src0_d + offset_src0*sizeof(half));
++
++    offset_src0 = offset_src0_base + 1*nb01;
++    offset_src0 = offset_src0/34;
++    ax1 = (global char *) ((global char *) src0_q + offset_src0*sizeof(char)*QK8_0);
++    ad1 = (global half *) ((global char *) src0_d + offset_src0*sizeof(half));
++
++    offset_src0 = offset_src0_base + 2*nb01;
++    offset_src0 = offset_src0/34;
++    ax2 = (global char *) ((global char *) src0_q + offset_src0*sizeof(char)*QK8_0);
++    ad2 = (global half *) ((global char *) src0_d + offset_src0*sizeof(half));
++
++    offset_src0 = offset_src0_base + 3*nb01;
++    offset_src0 = offset_src0/34;
++    ax3 = (global char *) ((global char *) src0_q + offset_src0*sizeof(char)*QK8_0);
++    ad3 = (global half *) ((global char *) src0_d + offset_src0*sizeof(half));
++
++    const short ix = get_sub_group_local_id()/4;
++    const short il = get_sub_group_local_id()%4;
++
++    global float * yb = y + ix*QK8_0 + il*NB_Q8_0;
++    const ulong cs = nb11/sizeof(float);   // floats from a column to the next
++
++    float8 yl;
++    float8 qv0, qv1, qv2, qv3;
++    float4 sumf[FLAT_MC_NC];
++    float  sumq = 0.f;
++    #pragma unroll
++    for (int c = 0; c < FLAT_MC_NC; ++c) {
++        sumf[c] = 0.f;
++    }
++
++    // each thread handles NB_Q8_0 quants at a time
++    Q8_STEPS(0, nb) {
++        qv0 = Q8_QV(ax0);
++        qv1 = Q8_QV(ax1);
++        qv2 = Q8_QV(ax2);
++        qv3 = Q8_QV(ax3);
++        const float d0 = ad0[ib];
++        const float d1 = ad1[ib];
++        const float d2 = ad2[ib];
++        const float d3 = ad3[ib];
++
++        #pragma unroll
++        for (int c = 0; c < FLAT_MC_NC; ++c) {
++            yl = vload8(0, yb + (ulong) c * cs);
++
++            MC_ROW(qv0, sumf[c].s0 += sumq*d0;)
++            MC_ROW(qv1, sumf[c].s1 += sumq*d1;)
++            MC_ROW(qv2, sumf[c].s2 += sumq*d2;)
++            MC_ROW(qv3, sumf[c].s3 += sumq*d3;)
++        }
++
++        yb += N_SIMDWIDTH*NB_Q8_0;
++    }
++
++    #pragma unroll
++    for (int c = 0; c < FLAT_MC_NC; ++c) {
++        global float * dst_f32 = (global float *) dst + (ulong) c * ne0;
++
++        float4 tot = (float4)(
++            sub_group_reduce_add(sumf[c].s0),
++            sub_group_reduce_add(sumf[c].s1),
++            sub_group_reduce_add(sumf[c].s2),
++            sub_group_reduce_add(sumf[c].s3)
++        );
++
++        if (get_sub_group_local_id() == 0) {
++            if (first_row + 0 < ne01) {
++                dst_f32[first_row + 0] = tot.s0;
++            }
++            if (first_row + 1 < ne01) {
++                dst_f32[first_row + 1] = tot.s1;
++            }
++            if (first_row + 2 < ne01) {
++                dst_f32[first_row + 2] = tot.s2;
++            }
++            if (first_row + 3 < ne01) {
++                dst_f32[first_row + 3] = tot.s3;
++            }
++        }
++    }
++}
++#endif
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 8e44b88..de7073b 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -18175,6 +18175,27 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     // one activation column, a wide K, a few hundred rows (the in-group K split): Qwen4's
+     // 8192 -> 260 inject and 2048 -> 512 projections, a row count that is no multiple of 4,
+     // a K whose slices are an odd count, and the bounds of the arm (128 rows, 2048 rows)
++    // df2: the same products at a speculative verify's 2..8 columns and one launch more (9), where the flat
++    // kernel ran a column at a time (GGML_OPENCL_MV_Q8_FLAT_MC; with _CHECK=1 the log carries the bit compare)
++    for (int n : {2, 3, 4, 8, 9}) {
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 260,  n, 8192, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8192, n, 256,  {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 512,  n, 2048, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2048, n, 512,  {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 64,   n, 2048, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 259,  n, 8192, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 1021, n, 4096, {1, 1}, {1, 1}));
++    }
++    // df2: a verify's conv-state concat (3 kept columns and 8 new ones of 8192 channels), and the 9 + 8 one
++    test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {8192, 3, 1, 1}, 8, 1, 0));
++    test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {8192, 9, 1, 1}, 8, 1, 0));
++    test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {8192, 3, 1, 1}, 2, 1, 0));
++    // df2: the rs_replay GDN in Qwen4's shape (16 key heads, 32 value heads), 1..8 new tokens, 8 pending
++    for (bool keep : {true, false}) {
++        for (int nt : {1, 2, 4, 8}) {
++            test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, nt, 1, 2, false, 8, keep));
++        }
++    }
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 260, 1, 8192, {1, 1}, {1, 1}));
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 512, 1, 2048, {1, 1}, {1, 1}));
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 259, 1, 8192, {1, 1}, {1, 1}));

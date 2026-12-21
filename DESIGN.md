@@ -1,9 +1,10 @@
 # arcint — Design
 
-State as of 2026-11-18: arcint **1.7.0** on llama.cpp **`3e4dfa8`** with the
-patch series `contrib/llama.cpp/patches`: 98 patch files, the 12 folded ones
+State as of 2026-12-19: arcint **1.9.6** (unreleased; 1.9.5 released 2026-12-17)
+on llama.cpp **`74e7f44`** (2026-12-03) with the patch series
+`contrib/llama.cpp/patches`: 407 patch files, the 12 folded ones
 (`0000-01` to `0000-12`, the former 0001-0096; `FOLDED.md` there resolves the old
-numbers) and 0097-0131n (0119-0123, 0125, 0126 and 0129-0131n are the KV window, an opt-in; 0126 also widens `GGML_MAX_SRC` for every tensor). One engine: libllama with
+numbers) and 0097-0586 one by one (0119-0123, 0125, 0126 and 0129-0131n are the KV window, an opt-in; 0126 also widens `GGML_MAX_SRC` for every tensor). One engine: libllama with
 ggml's OpenCL backend and arcint's Intel kernels. Three language services run
 in production on Intel Arc cards: the dense Qwen3.8-27B agent on the 24 GB Arc
 Pro B60, Qwen3.8-Flash-Next (125B-A6B) on the 32 GB Arc Pro B70 since 1.8.x
@@ -478,7 +479,7 @@ The cards (`measured-here` unless marked):
    └──────────────────────────────┬─────────────────────────────────┘
                                   │ libllama C API
    ┌──────────────────────────────▼─────────────────────────────────┐
-   │ llama.cpp 3e4dfa8 + contrib/llama.cpp/patches 0001-0079        │
+   │ llama.cpp 74e7f44 + contrib/llama.cpp/patches, 407 files       │
    │  model, tokenizer, unified KV with a window per lane,          │
    │  recurrent state with per-token snapshots,                     │
    │  expert cache: VRAM slots + USM host bank + CPU misses         │
@@ -508,11 +509,13 @@ The cards (`measured-here` unless marked):
 
 ### 3.2 Kernels: the patch series
 
-`contrib/llama.cpp/patches` holds 34 patch files against the pin: 0001-0096
+`contrib/llama.cpp/patches` holds 407 patch files against the pin: 0001-0096
 folded into 12 (`0000-01` to `0000-12`; `FOLDED.md` there resolves the old
-numbers, which stay as labels in the record) and 0097-0118, each with its
-measurement, KL, red case and review in `contrib/llama.cpp/README.md`
-(`measured-here` throughout). By what they change:
+numbers, which stay as labels in the record) and 0097-0586 one by one, their
+measurements, KL, red cases and reviews in `contrib/llama.cpp/README.md` (a
+section a patch, a range section a merge's series; `measured-here` throughout).
+The table below names the mechanisms of the folded series by their old labels;
+`docs/concepts.md` reads the whole catalogue by mechanism. By what they change:
 
 | area | patches | what |
 |---|---|---|
@@ -810,15 +813,21 @@ the page cache: an IQ3_XXS "28 t/s" was warm pages, 4-5 t/s from ZFS,
 
 ### 3.10 Lanes and two cards
 
-- **Named lanes** (`--served-model-name A,B --lane-ctx CA,CB`): one process,
-  one copy of the weights, a context per lane, one unified KV pool in which
-  each lane attends over its own window of cells (0026, 0029). With both
-  lanes decoding, a step combiner drafts for both in one MTP loop and
-  verifies both in one `llama_decode` (0028): 21.6 + 21.7 t/s against 15.9 +
-  15.8 taking turns (dense agent, MTP 5, `measured-here`). Recurrent state
-  and checkpoints stay per lane. Flash-Next's indexed memory refuses
-  windows. The production agent runs one lane: the two-lane test drive of
-  2026-10-08 ended because a lane slowed with the other's pool fill before
+- **Named lanes** (`--served-model-name A,B --lane-ctx CA,CB`) — **known-broken,
+  refused at the start.** The mode's unified KV pool answers the *same* wrong
+  text for every prompt (patch 0119's slot collision, measured on the CPU
+  backend; the known-issue entry is `CHANGELOG.md` 1.9.4 and `README.md`
+  "Known limits"), so `src/config.cpp` refuses `--lane-ctx` at the start rather
+  than serving it, and the numbers in this bullet are the runs made **before**
+  the defect was found — not a description of what this build serves. As
+  designed: one process, one copy of the weights, a context per lane, one
+  unified KV pool in which each lane attends over its own window of cells
+  (0026, 0029). With both lanes decoding, a step combiner drafts for both in
+  one MTP loop and verifies both in one `llama_decode` (0028): 21.6 + 21.7 t/s
+  against 15.9 + 15.8 taking turns (dense agent, MTP 5, `measured-here`).
+  Recurrent state and checkpoints stay per lane. Flash-Next's indexed memory
+  refuses windows. The production agent runs one lane: the two-lane test drive
+  of 2026-10-08 ended because a lane slowed with the other's pool fill before
   0026 (`docs/campaigns/lanes-agent-subagent.md` (on the `qfndev` branch)).
 - **Two cards** (`--device GPU.0,GPU.1 --llama-layer-split K`): layers
   [0, K) on the first card, [K, n_layer) and the output head on the second,
@@ -942,7 +951,20 @@ reported, not a veto.
   against 7 of 10 fails, 3 against 7 does not). It replaces a fixed score on
   sampled runs: at Qwen4-35B-A3B's 5 perfect runs in 10 (`measured-here`),
   "three runs, all perfect" fails the last release itself seven times in
-  eight.
+  eight. (2) is decided in the tree, not in a job directory:
+  `tests/acceptance/answers.py` reads the two arms' runs, checks the reading
+  (10 an arm, one shared seed a run, distinct seeds across runs, interleaved,
+  no third arm) and prints the exact test and
+  `ANSWERS PASS|FAIL|UNMEASURABLE`; the release checklist carries the
+  command and the exit codes, and `docs/decisions/2026-12-10-answer-quality-release-gate.md`
+  carries the decision, its primary-record gap (no record of that date
+  exists; the rule is stated from a later paraphrase) and what FAIL means.
+  Only the default invocation is the gate (10 runs an arm, 10 cases,
+  p < 0.05); another shape needs `--experiment` and says so, and every
+  outcome that is not a decision prints `ANSWERS UNMEASURABLE` and exits 2.
+  Making the runs is the operator's harness (`docs/design-pruefstand-cell.md`),
+  so the `pruefstand` cells stay reports: one greedy trajectory per cell (no
+  paired second arm) cannot carry a paired test.
 - **Speed against the last release** (`decision`, operator, 2026-10-16):
   the release candidate and the last release's binary served alternately in
   one window (old/new/old/new, the units' flags); the candidate may not be
@@ -997,7 +1019,7 @@ reported, not a veto.
 |---|---|---|---|
 | Unit tests | every commit | seconds to minutes | `ctest -L unit` in the stub build; the op suites and red case of any patch that changes |
 | Milestone gates | once per increment | one card window | KL as served, the op suites, and the served check of the service the change touches, one process per configuration |
-| Acceptance | once per release, before the tag | about an hour per card | <!-- BEGIN GENERATED by tools/acceptance_manifest.py; verify with its check mode -->`agent-equivalence` gates the answers right in every arm: two greedy runs, a lane's reused prefix against a fresh process, a checkpoint resume against a full re-prefill, MTP on against off, one lane against two (reports byte equality of each pair (tripwire, §3.4 point 5)); `coder-equivalence` gates the answers right in every arm: two greedy runs, a lane's reused prefix against a fresh process, a checkpoint resume against a full re-prefill, MTP on against off, one lane against two (reports byte equality of each pair (tripwire, §3.4 point 5)); `agent-concurrency` gates no cross-lane bleed in both start orders, both lanes used, the 404 for an unknown lane name, cancellation, the 503 with the lane's numbers after the queue timeout (references: not yet filled); `coder-concurrency` gates no cross-lane bleed in both start orders, both lanes used, the 404 for an unknown lane name, cancellation, the 503 with the lane's numbers after the queue timeout (references: not yet filled); `agent-served` gates Paris and the needle right; prefill at both depths reported against the release floor (the last pre-tag numbers; the speed gate is the same-window A/B against the last release, §5) (reports peak VRAM and GTT) (references: prefill-55k 708.65 t/s (report, not a veto: lower-is-worse than 708.5 t/s is printed REGRESSED, the gate is the A/B); prefill-138k 498.45 t/s (report, not a veto: lower-is-worse than 498.3 t/s is printed REGRESSED, the gate is the A/B)); `coder-served` gates Paris and the needle right; decode on each answer reported against the release floor (the speed gate is the same-window A/B, §5) (reports peak VRAM and GTT) (references: decode-a 51.05 t/s (report, not a veto: lower-is-worse than 50.9 t/s is printed REGRESSED, the gate is the A/B); decode-b 47.45 t/s (report, not a veto: lower-is-worse than 47.3 t/s is printed REGRESSED, the gate is the A/B); decode-c 43.95 t/s (report, not a veto: lower-is-worse than 43.8 t/s is printed REGRESSED, the gate is the A/B); prefill-41k 724.25 t/s (report, not a veto: lower-is-worse than 723.5 t/s is printed REGRESSED, the gate is the A/B)); `flashnext-served` gates Paris and the needle right; prefill at 20k and decode reported against the release floor (the speed gate is the same-window A/B, §5) (reports peak VRAM and GTT) (references: prefill-20k 617.17 t/s (report, not a veto: lower-is-worse than 615.8 t/s is printed REGRESSED, the gate is the A/B); decode 35.27 t/s (report, not a veto: lower-is-worse than 35.0 t/s is printed REGRESSED, the gate is the A/B)); `sanitizers` gates zero sanitizer reports (reports the stub build (no card): unit, roundtrip, stress); `package-build` gates the package build succeeds, is version-stamped, and its ggml-cpu is native (AVX2); a post-deploy smoke run and a fresh container follow the install, outside this cell; `pruefstand` gates nothing: one greedy score on the coder through the deployed package, reported; the gate is the answer task against the last release, 10 runs an arm (§5) (references: score 9 points (report, not a veto: lower-is-worse than 9 points is printed REGRESSED, the gate is the A/B)); `pruefstand-agent` gates nothing: one greedy score on the agent through the deployed package, reported; the gate is the answer task against the last release, 10 runs an arm (§5) (references: score 10 points (report, not a veto: lower-is-worse than 9 points is printed REGRESSED, the gate is the A/B)) <!-- END GENERATED by tools/acceptance_manifest.py --> |
+| Acceptance | once per release, before the tag | about an hour per card | <!-- BEGIN GENERATED by tools/acceptance_manifest.py; verify with its check mode -->`agent-equivalence` gates the answers right in every arm: two greedy runs, a lane's reused prefix against a fresh process, a checkpoint resume against a full re-prefill, MTP on against off, one lane against two (reports byte equality of each pair (tripwire, §3.4 point 5)); `coder-equivalence` gates the answers right in every arm: two greedy runs, a lane's reused prefix against a fresh process, a checkpoint resume against a full re-prefill, MTP on against off, one lane against two (reports byte equality of each pair (tripwire, §3.4 point 5)); `agent-concurrency` gates no cross-lane bleed in both start orders, both lanes used, the 404 for an unknown lane name, cancellation, the 503 with the lane's numbers after the queue timeout (references: not yet filled); `coder-concurrency` gates no cross-lane bleed in both start orders, both lanes used, the 404 for an unknown lane name, cancellation, the 503 with the lane's numbers after the queue timeout (references: not yet filled); `agent-served` gates Paris and the needle right; prefill at both depths reported against the release floor (the last pre-tag numbers; the speed gate is the same-window A/B against the last release, §5) (reports peak VRAM and GTT) (references: prefill-55k 708.65 t/s (report, not a veto: lower-is-worse than 708.5 t/s is printed REGRESSED, the gate is the A/B); prefill-138k 498.45 t/s (report, not a veto: lower-is-worse than 498.3 t/s is printed REGRESSED, the gate is the A/B)); `coder-served` gates Paris and the needle right; decode on each answer reported against the release floor (the speed gate is the same-window A/B, §5) (reports peak VRAM and GTT) (references: decode-a 51.05 t/s (report, not a veto: lower-is-worse than 50.9 t/s is printed REGRESSED, the gate is the A/B); decode-b 47.45 t/s (report, not a veto: lower-is-worse than 47.3 t/s is printed REGRESSED, the gate is the A/B); decode-c 43.95 t/s (report, not a veto: lower-is-worse than 43.8 t/s is printed REGRESSED, the gate is the A/B); prefill-41k 724.25 t/s (report, not a veto: lower-is-worse than 723.5 t/s is printed REGRESSED, the gate is the A/B)); `flashnext-served` gates Paris and the needle right; prefill at 20k and decode reported against the release floor (the speed gate is the same-window A/B, §5) (reports peak VRAM and GTT) (references: prefill-20k 617.17 t/s (report, not a veto: lower-is-worse than 615.8 t/s is printed REGRESSED, the gate is the A/B); decode 35.27 t/s (report, not a veto: lower-is-worse than 35.0 t/s is printed REGRESSED, the gate is the A/B)); `sanitizers` gates zero sanitizer reports (reports the stub build (no card): unit, roundtrip, stress); `package-build` gates the package build succeeds, is version-stamped, and its ggml-cpu is native (AVX2); a post-deploy smoke run and a fresh container follow the install, outside this cell; `pruefstand` gates nothing: one greedy score on the coder through the deployed package, reported. One greedy run has no paired arms, so this cell reports and is not a gate; the answer-quality gate is tests/acceptance/answers.py on the answer tasks against the last release, 10 runs an arm, interleaved (§5, docs/decisions/2026-12-10-answer-quality-release-gate.md) (references: score 9 points (report, not a veto: lower-is-worse than 9 points is printed REGRESSED, the gate is the A/B)); `pruefstand-agent` gates nothing: one greedy score on the agent through the deployed package, reported. One greedy run has no paired arms, so this cell reports and is not a gate; the answer-quality gate is tests/acceptance/answers.py on the answer tasks against the last release, 10 runs an arm, interleaved (§5, docs/decisions/2026-12-10-answer-quality-release-gate.md) (references: score 10 points (report, not a veto: lower-is-worse than 9 points is printed REGRESSED, the gate is the A/B)) <!-- END GENERATED by tools/acceptance_manifest.py --> |
 
 The release procedure around it (pre-tag served check, second-model review,
 the package built and checked, a fresh container) is
@@ -1086,7 +1108,9 @@ GGUF repack) is at the tag `openvino-history`.
 | 1.1.0 | image generation (charter `docs/milestone-1.1.0.md`): Z-Image Turbo through sd.cpp's `sd-server` on arcint's ggml, patches 0057 and 0058, the `arcint-imggen` package | released 2026-10-18 |
 | 1.1.1 | more image models (charter `docs/milestone-1.1.1.md`): Qwen-Image (German lettering), FLUX.2 klein with editing, ESRGAN upscaling; patches 0059 and 0060; the gate's per-model tolerances | released 2026-10-18 |
 
-Every open lever or defect is a campaign in `docs/campaigns/`.
+The table is complete to 1.1.1; every release after it is in `CHANGELOG.md` with
+its runtime dependency, its card rows and its known issues. Every open lever or
+defect is a campaign in `docs/campaigns/`.
 
 ### 7.1 Current numbers
 

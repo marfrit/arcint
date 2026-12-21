@@ -18,7 +18,168 @@ plugin patch series, its patch level part of the package version (`+p1` …
 was retired in 0.8.0. Citations "DESIGN §x" in the entries before 0.8.0
 point into `DESIGN.md` at the tag `openvino-history` (`docs/history.md`).
 
-## Unreleased
+## 1.9.6 — 2026-12-20
+
+DEFAULT (OpenCL): `GGML_OPENCL_FEWQ_EXACT` is 0 (0582), so a Q8_0 weight times 2..16 f32 columns (a verify round, a
+draft batch) takes the product 1.9.5 took, and the answers through it are 1.9.5's: on the Arc Pro B70, Qwen4-35B-A3B
+Q4_K_M, 1367 rows, the release's logits against the reference read exactly the previous series' at 8 and at 3
+columns (mean KL 0.0161 and 0.0165 nats, argmax agreement 96.12 % and 95.54 %, difference 0.0000; `measured-here`).
+`GGML_OPENCL_FEWQ_EXACT=1` is the opt-in: the f32-activation matvec, up to `GGML_OPENCL_MV_Q8_FLAT_MC` (8, which
+that arm sets when the variable is unset; the variable's own default is 0) columns
+a launch with the weight blocks read once a launch, a column's sums the one-column kernel's (380,000 products
+compared with `GGML_OPENCL_MV_Q8_FLAT_MC_CHECK=1`, none differs). It does not ship on because the same measurement
+reads it 1.02 points below in argmax agreement at 8 columns (95.10 %, mean KL 0.0162), past the 1-point bar; at 3
+columns it is inside (95.76 %, 0.0161). Record: `docs/decisions/2026-12-19-head-defaults.md`.
+
+DEFAULT (OpenCL): the nine decode levers the intake-laminar gate kept opt-in ship on, as a set, by the operator's
+decision of 2026-12-19 (`docs/decisions/2026-12-19-head-defaults.md`): `TOPK_NIB`, `PICK_WIDE`, `IDX_PAD_SG`,
+`KQ_GU_SPLIT`, `KQ_RED_SPLIT`, `KQ_RED_TAIL1`, `ROUTER_RED1`, `ROUTER_TAIL1` and `SHEXP_GATE_RED1`. A value in the
+environment still wins, so `=0` is each one's off switch.
+
+DEFAULT (OpenCL): those nine ship in the **modes the measured arm carried**, not in a mode nobody priced (operator
+audit ruling, 2026-12-20). The release suite's proof arm names its decode set in one lever list (`G1NINE` in its
+`run.sh`), and every recorded gain of the set was taken with it: `TOPK_NIB=2`, `PICK_WIDE=1`, `IDX_PAD_SG=1`,
+`KQ_GU_SPLIT=1`, `KQ_RED_SPLIT=1`, `KQ_RED_TAIL1=2`, `ROUTER_RED1=1`, `ROUTER_TAIL1=2`, `SHEXP_GATE_RED1=1`.
+`TOPK_NIB`, `ROUTER_TAIL1` and `KQ_RED_TAIL1` therefore ship 2 in `ggml_cl_lever_default()` (`0568`) and the other
+six 1; the modes before this correction were all 1, which is three of the nine away from the arm they were measured
+in. The cost of the change is what it buys: `TOPK_NIB=2` reads the rows of counts a row a lane, `ROUTER_TAIL1=2`
+keeps the tail's logits by block reads, `KQ_RED_TAIL1=2` is the row-lane tail of the arm - each is the mode the
+proof ran, and no separate price of the two modes against each other is recorded. An override still wins verbatim:
+`=0` off, `0/1/2` a mode. The switch-default cell pins all nine at these values and goes red on any other.
+Record: `docs/decisions/2026-12-19-head-defaults.md`.
+
+DEFAULT (OpenCL): `GGML_OPENCL_MV_Q8_FLAT_MC` is **0**, off, so the flat q8_0 few-column product (`0580`) is taken
+only when a start asks for it (operator audit ruling, 2026-12-20). It was 8 in this head. The reason is the lane's
+own negative arm: alone the path was slower than the flat kernel a column (inject 8192x260 26.9 -> 37.2 us,
+MUL_MAT 11,030 -> 11,163 us a step), it changes the numerics of the products it takes (a column's sums are the
+one-column flat kernel's rather than the int8 product's), and no served speed row of it on this head exists. It
+already sits behind `GGML_OPENCL_FEWQ_EXACT=0`: with that shipped default the int8 few-column product serves Q8_0
+at 2..16 columns, so a default start reaches neither path. A `GGML_OPENCL_FEWQ_EXACT=1` start sets
+`MV_Q8_FLAT_MC` to 8 by itself - that arm is its own decision and keeps it. `MV_Q8_FLAT_MC=<1..8>` is the opt-in,
+the 0..8 clamp and the `_GRF`/`_CHECK` switches are unchanged. The switch-default cell pins it at 0 in the audited
+half. Record: `docs/decisions/2026-12-19-head-defaults.md`.
+
+RULE (OpenCL, disclosed): the off-unless-proven rule of `docs/decisions/2026-12-18-audited-levers-off-unless-proven.md`
+admits a **prefill proof** beside its decode proof (operator audit ruling, 2026-12-20). A decode proof is token
+parity with a mean KL no more than 0.03 nats worse than the baseline arm; a prompt-side fusion leaves the decode
+graph untouched, so no such figure of it exists, and demanding one kept the three prefill levers off until further
+notice rather than until they are proven. A prefill proof is byte-exact CHECK rows on the shipped tree (0
+differing), a prefill wall row, and token parity on the prompt (identical text md5). The 0.03 nats bar is unchanged
+and binds wherever a decode KL figure is stated: a section that states one worse than the bar is no proof in either
+shape. The device-free cell reads both shapes and still goes red on a pin that ships on without one. Nothing is
+enabled by this entry alone: `GGML_OPENCL_CVT_FUSE` (`0569`), `GGML_OPENCL_F32MM_BM` with
+`GGML_OPENCL_F32MM_GATE1` (`0570`) and `GGML_OPENCL_HC_NORM_ROW` (`0571`) shipped 0 with it, and the measurement that
+turns them on is the Sweep entry below. Record: `docs/decisions/2026-12-18-audited-levers-off-unless-proven.md`.
+
+SWEEP (OpenCL, disclosed): the three prefill levers ship **default-ON** - `GGML_OPENCL_CVT_FUSE` **7** (bits 1, 2, 4:
+swiglu, mul and silu), `GGML_OPENCL_F32MM_BM` **1**, `GGML_OPENCL_F32MM_GATE1` **1** and `GGML_OPENCL_HC_NORM_ROW`
+**1** - by the operator's measurement-gated ruling of 2026-12-21, on the prefill-on/off arm of the shipped series:
+every site's CHECK row reads **0 differing**, the mean KL against the all-off baseline arm is **0.0000 nats** (bar
+0.03), the argmax agreement is **1.0000** (bar: within one point of 1.0) and the greedy answer set is
+**byte-identical** (the same text sha256 in both arms, sha256 957215f808c5b89a... on the first served model and
+176b51a2480419f1... on the second). Before this entry all four switches shipped 0, so a start that sets nothing now
+runs the fused prompt graph; a unit that wants the unfused chain back sets `=0` on the lever it wants off, which
+stays the named kill switch for each of the four. The three levers' default and the parse that reads it are pinned
+by the device-free switch-default cell, which also reads the four proof sections of
+`docs/decisions/2026-12-18-audited-levers-off-unless-proven.md`; the rows are in `docs/prefill-lever-proofs.md`.
+Not part of this entry: no wall row of the three on this head is quoted here, and the levers' correctness claim is
+the arm's, at the depths and models it ran. Record: `docs/decisions/2026-12-18-audited-levers-off-unless-proven.md`.
+
+NEW (speculation): a watchdog on every drafter arm (`--llama-mtp`, `--llama-dflash`, DSpark). After a run of
+consecutive verify rounds with no draft accepted the drafter's state for that lane is reset and a warning names the
+lane and the count; after the third reset in one request drafting is off for the rest of that request and the target
+decodes alone. The run that counts depends on the draw: 8 rounds with at least 24 drafts proposed under a greedy
+target, where the drafter's pick and the target's are the same argmax and eight misses mean a stale drafter; 64 rounds
+and 192 drafts under a sampled target (temperature above 0, top-k not 1), where a near-flat row makes eight misses an
+ordinary streak. The thresholds are constants, there is no switch; the rule is `src/exec/spec_watchdog.h` with its
+cell `tests/test_spec_watchdog.cpp`. The answer is the target's either way; what changes is that a drafter that has
+stopped agreeing with its target stops costing verify rounds.
+
+LOG (decode): the decode line says how much of the greedy decision still leaves the card — `rows pulled N of M steps
+(K from the card)`, one step a plain decode step or a verify round, K the decisions the card's argmax answered — and
+`/metrics` carries the three as counters (`arcint_logits_rows_pulled_total`, `arcint_logits_rows_device_total`,
+`arcint_logits_steps_total`). A path that counts nothing keeps the line it had. Cells: the greedy decision against the
+row's own draw on rows of 1 to 4096 values, and every case the card's hint is declined for.
+
+LOG (speculation): a DFlash drafter's rounds appear in the MTP window trace, and the line records the arm's own floor.
+The per-round record (propose, verify, the round's own duration, the accepted and emitted counts) was gated on the arm
+not being a DFlash one, so a reading of a DFlash arm's rounds had nothing to read; the switch `ARCINT_MTP_TRACE` is now
+the only condition, the line's fields and format are unchanged, and `minp` carries `--llama-dflash-min-p` for those arms.
+A DFlash round writes `p=` empty: its selector picks drafts from transition scores, not from a head probability.
+
+FIX (speculation): the DFlash2 and DSpark drafters read the target's layer inputs where the target produced them.
+The target keeps the enabled layer inputs in a device buffer and the drafter's injection batch names their rows there
+(`llama_batch_ext_add_embd_row`, the pin's own `draft-dflash` path), so on a card that path needs no row of them to
+cross the host; the host copies stay the fallback for a tap list that does not ascend (the buffer holds the layers in
+ascending layer id order) or a drafter whose backends cannot read the buffer. DFlash2 also stops extracting the prompt
+rows its plan leaves out: a decode whose rows its window never reaches asks for no layer inputs at all, which is most
+of a long prefill's decodes. The values are the same tensors either way, so the taps, the drafts and the answers do
+not change. Records: `docs/llama-engine.md` (what the two drafters read), the patch README's DSpark deviation table,
+and `tests/test_dflash_plan.cpp` for the row rule.
+`ARCINT_DFLASH_FEAT_DEV=0` keeps the host copies; `ARCINT_DFLASH_FEAT_DEV_CHECK=1` keeps the host extraction beside
+the device buffer, compares every row bit for bit and logs the rows compared and the mismatches (0584). A missing
+precondition is a warning with a refusal count, never a silent fallback, and the lines that name the feature source
+print without `-v`. The device buffer is counted as context in the memory breakdown (about 80 MiB at a batch of
+2048), so the fit check sees it.
+
+LOG (llama): `LLAMA_DECODE_TIMING=1` reports a drafter's context apart from its target's (0586).
+
+CONCURRENCY (OpenCL): one backend context per device is shared by every backend handle of that device, so two
+threads of one process (a test harness with `-j N`, a host that opens the device twice) reached the same kernel
+objects, the same argument state and the same queue unsynchronized: the first touch could build two contexts, the
+lazy kernel build was guarded by a plain flag, the kq2d tuning loop released the slot it found, and `graph_compute`
+set shared kernels' arguments per launch. The first touch, the lazy build and one graph's dispatch are now
+serialized and the kq2d slots are swapped local-then-assign (`0583`). A unit runs one slot and one graph at a time,
+so the locks are uncontended on the served path; no default, switch, lever or env name changes.
+Record: `docs/decisions/2026-12-19-opencl-one-context-many-threads.md`.
+
+DEFAULT (OpenCL): the prefill levers under audit ship off unless a proof is on record — the conversion fusion, the
+F32 tile lever (two switches) and the hc row block, per
+`docs/decisions/2026-12-18-audited-levers-off-unless-proven.md`. A unit that wants a fused path sets its switch; with
+the shipped values at 0 an unset switch is off, and a unit that relied on one being on has to set it now. The nine
+decode levers of that audit are the exception named above.
+DEFAULT (OpenCL): `GGML_OPENCL_FUSE_QK_NORM_ROPE` is 0 again, the value the card window that priced it recorded. A
+served A/B measured the off arm 1.5-3 % slower, inside that window's own production spread of 2.56 % (coder) and
+2.78 % (agent) — no gain is established either way, and a fusion with no proven gain does not ship on.
+DEFAULT (OpenCL): `GGML_OPENCL_CONCAT_SMALL_MAX` is 16384 elements again, the value with a measured basis. The
+64-fold raise had no measurement of the prefill path the knob exists for; on decode, 16384 was the fastest of the
+three values a served window measured (16384 +3.9 % coder and +2.5 % agent in decode tokens a second against the
+raised limit, 65536 -1.0 % and -2.7 %). A start that wants the wide limit sets the switch.
+DEFAULT (OpenCL): `GGML_OPENCL_GDN_RS_INTEL` is off. It serves a verify round's gated delta net on a kernel whose sums
+are the generation kernel's, not the reference kernel's, and no exactness row on the served path exists for it.
+DEFAULT (OpenCL): `GGML_OPENCL_MV_Q8_ROWSPLIT_MC` is 0. Its identity is recorded at the kernel (the rowsplit kernel a
+column as the reference); a served-path parity, KL or speed row does not exist.
+FIX (OpenCL): `mul_mv_q8_0_f32_flat.cl` defined `kernel_mul_mv_q8_0_f32_flat_mc` twice — the verify-batch form with
+a bias and the FLAT_MC_NC block form sit under guards that both hold in an NC build, so that build was one program with
+two definitions of one name: a compile error, a null program and the host's fallback with `built=0`, which is why the
+few-column verify kernel never ran in the configuration it was written for. The NC form is
+`kernel_mul_mv_q8_0_f32_flat_mc_nc` now and the `clCreateKernel` that builds it asks for that name; neither kernel's
+arithmetic changed.
+
+FIX (OpenCL): the seven launch sites the attribution cell had exempted now carry their ftrace hook and the exemption is
+gone; the GDN glue's fusion has its catalogue row (its chain and its downgrade fact), so the catalogue's exact-count
+rule covers it instead of a blanket exemption.
+FIX (tests): the q/k norm + IMROPE switch cell pins the default the backend resolves instead of a dead initializer, the
+FA delay cell pins the merge selection again with the full expression, the fusion catalogue checks an exact expected
+count per name instead of "at least one", the two bit-exact fusion cells are held to the unfused chain's bound
+(1e-7), and the drafter's mask-id fallback has a device-free test.
+NEW: every default-on path that flips a switch reports the value it resolved (`TAKEN … path=fewq-exact`,
+`flat-mc`, `rs-intel`, the compact-head logits row), and the switch registry and the patch records cover the shipped
+series (0518-0586), with the build-time options named beside them.
+NEW (tests, tools): the attribution lint defines its trailer grammar and holds its frozen record against a pinned
+identity, so silencing it by appending a key fails instead of passing, and a recorded contradiction is reported rather
+than corrected; the lever-default pin holds every lever's shipped default against the decision record and reads a proof
+only where a section names a record that exists in the tree; the kernel-definition cell parses the `#if` structure of
+every `kernels/*.cl` of the applied tree and fails when two definitions of one name are satisfiable together — it is
+the cell that would have caught the duplicate above.
+FIX (docs): the 1.9.5 section of this file exists at the tag instead of "Unreleased", and the q8_mc line says the
+switch's arm is the slower one.
+FIX (config): `--lane-ctx` is refused at the start, with the reason and the patch that owns it. The named-lane mode
+turns on llama.cpp's unified KV pool, and that pool is the known issue: patch 0119's slot collision, the same wrong text
+for every prompt. One context (`--n-ctx`) and equal lanes (`--parallel N`) are unchanged, and the stub keeps its lanes —
+that is where the device-free lane cells run.
+
+## 1.9.5 — 2026-12-17
 
 Laminar decode (the xe-gap campaign's step pipeline, 0518-0568): the host gap between launches of a Qwen4 decode step
 is reduced by fusing more of the graph into fewer, wider launches — the CVT producer epilogue, the pooled indexer
@@ -28,7 +189,8 @@ silu, the F32 skinny GEMM tiles for the router and the shared expert, and the hc
 a prompt batch. The env switches GGML_OPENCL_CVT_FUSE=7, GGML_OPENCL_HC_NORM_ROW=1 and GGML_OPENCL_F32MM_BM=1 are
 new and default off (production units set them). FIX: hc arch's embedding rows are n_embd_out wide, not n_embd; a
 model with hc > 1 crashed with `--embedding --pooling none` (0572). The verify-column Q8_0 flat product
-(0574-0577, opt-in via GGML_OPENCL_MV_Q8_MC=1; +56 % decode ms/tok on the B70, default-off).
+(0574-0577) is opt-in via `GGML_OPENCL_MV_Q8_MC=1` and off by default: the switch's arm is the slower one, +56 %
+decode ms/tok at MTP=2 on the Arc Pro B70 (13.4 against 8.6 ms/tok), so it is not to be enabled on a unit.
 
 The embeddings surface: `POST /v1/embeddings` in the OpenAI shape and `POST /embeddings` in llama.cpp's own, both
 behind `--embedding` and both refused with llama.cpp server's own 501 without it. `--pooling {none,mean,cls,last}` and

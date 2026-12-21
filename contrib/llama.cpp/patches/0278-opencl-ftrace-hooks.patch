@@ -1904,6 +1904,16 @@ index 6936738..0b0fec2 100644
          if (bs.ring.empty()) bs.ring.resize(K);   // kept across a relearn (it only grows)
          for (auto & b : bs.ring) b.allocate(ctx->context, bs.max_bytes);
          size_t alias_blocks = 0;
+@@ -50317,7 +50318,8 @@ static void ggml_cl_mul_mat_id_float(ggml_backend_t backend, const ggml_tensor *
+         moe_router_reoerder(backend, src2, nused);
+         backend_ctx->toggle_reorder = true;
+         const float zero = 0.0f;
+-        CL_CHECK(clEnqueueFillBuffer(backend_ctx->queue, extrad->data_device, &zero, sizeof(zero), offsetd, ggml_nbytes(dst), 0, nullptr, nullptr));
++        CL_CHECK(clEnqueueFillBuffer(backend_ctx->queue, extrad->data_device, &zero, sizeof(zero), offsetd, ggml_nbytes(dst), 0, nullptr, ggml_cl_ftrace_evp(backend_ctx)));
++        ggml_cl_ftrace_command(backend_ctx, "clEnqueueFillBuffer", nullptr);
+         kernel = backend_ctx->kernel_mul_mm_id_f32_f32;
+         CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &extra0->data_device));
+         CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_ulong), &offset0));
 @@ -50815,7 +51636,8 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
          const bool cache_t = (ln > 6 && strcmp(nm + ln - 6, ".slots") == 0) || (ln > 5 && strcmp(nm + ln - 5, ".bank") == 0);
          if (cache_t && gemm) {   // the matvec writes a skipped pair's zeros itself

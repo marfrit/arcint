@@ -1,0 +1,56 @@
+From 4b592210f73a86b9cc90759e63541eae9c5c505b Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sat, 19 Dec 2026 18:53:17 +0100
+Subject: [PATCH] llama: decode timing separates a draft context (ctx_other)
+ from the target
+
+LLAMA_DECODE_TIMING=1 bucket and log line now distinguish a context that has ctx_other
+(a draft context) from the target context, so the arena reuse and per-phase costs of the
+draft and the target are read apart instead of summed into one ctx type 0 line.
+
+Co-Authored-By: pi ds41-flash
+---
+ src/llama-context.cpp | 16 +++++++++-------
+ 1 file changed, 9 insertions(+), 7 deletions(-)
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 0261328..e1bf9c7 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -2840,11 +2840,12 @@ static bool decode_timing_on() {
+ }
+ static decode_timing g_dt[8];
+ static decode_timing * g_dt_cur = nullptr;
+-static void decode_timing_log(int type, const decode_timing & d) {
++static void decode_timing_log(int slot, const decode_timing & d) {
+     const double n = d.n > 0 ? (double) d.n : 1.0;
+-    LLAMA_LOG_WARN("decode timing (ctx type %d): %lld decodes, %lld reused / %lld built graphs; us per decode: total %.0f, "
++    LLAMA_LOG_WARN("decode timing (ctx type %d%s): %lld decodes, %lld reused / %lld built graphs; us per decode: total %.0f, "
+                    "pre %.0f, expert step %.0f, build %.0f, alloc %.0f, inputs %.0f, compute %.0f, post %.0f\n",
+-                   type, (long long) d.n, (long long) d.reused, (long long) d.built, d.t_total / n, d.t_pre / n, d.t_step / n,
++                   slot & 3, (slot & 4) ? " ctx_other" : "",
++                   (long long) d.n, (long long) d.reused, (long long) d.built, d.t_total / n, d.t_pre / n, d.t_step / n,
+                    d.t_build / n, d.t_alloc / n, d.t_inputs / n, d.t_compute / n, d.t_post / n);
+ }
+ }
+@@ -3246,12 +3247,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+     struct stage_end_t { ~stage_end_t() { ggml_stage_mark(20, 0); } } stage_end_;
+     const bool    dt_on = decode_timing_on();
+     const int64_t dt_t0 = dt_on ? ggml_time_us() : 0;
+-    decode_timing * dt  = dt_on ? &g_dt[(int) cparams.ctx_type & 7] : nullptr;
++    const int dt_slot  = ((int) cparams.ctx_type & 3) | (cparams.ctx_other != nullptr ? 4 : 0);
++    decode_timing * dt  = dt_on ? &g_dt[dt_slot & 7] : nullptr;
+     g_dt_cur = dt;
+     struct dt_end_t {
+-        decode_timing * dt; int64_t t0; int type;
+-        ~dt_end_t() { if (dt) { dt->t_total += ggml_time_us() - t0; if (++dt->n % 100 == 0) { decode_timing_log(type, *dt); *dt = decode_timing{}; } } }
+-    } dt_end_ { dt, dt_t0, (int) cparams.ctx_type };
++        decode_timing * dt; int64_t t0; int slot;
++        ~dt_end_t() { if (dt) { dt->t_total += ggml_time_us() - t0; if (++dt->n % 100 == 0) { decode_timing_log(slot, *dt); *dt = decode_timing{}; } } }
++    } dt_end_ { dt, dt_t0, dt_slot };
+ 
+     if (batch_inp.n_embd > 0 && batch_inp.n_embd != batch_inp.n_embd_inp) {
+         LLAMA_LOG_ERROR("%s: embd row width %zu does not match the decoder input %zu\n",
+-- 
+2.47.3
+

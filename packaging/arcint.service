@@ -69,8 +69,8 @@ ExecStart=/usr/bin/arcint \
 #   --served-model-name A,B --lane-ctx CA,CB
 #                         two named lanes on one copy of the weights; NOT usable in
 #                         1.9.4 (known issue: wrong output on this and earlier
-#                         builds), so run one lane -- --parallel and a single
-#                         lane are unaffected
+#                         builds) and refused at the start since 1.9.6, so run one
+#                         lane -- --parallel and a single lane are unaffected
 #   --llama-checkpoints N recurrent-state checkpoints a lane resumes from
 #                         (default 32)
 #   Flash-Next's expert cache: contrib/systemd/arcint-flashnext.service

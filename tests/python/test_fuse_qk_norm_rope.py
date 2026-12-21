@@ -18,8 +18,10 @@ patch README section):
       weight-at-rotation cell fails;
   (c) the norm weighted before rounding (`as_float(as_uint(src[0] * scale) ^ opaque) * w[`
       -> `src[0] * scale * w[`): the rounding-order cell fails;
-  (d) the switch's default flipped (`fuse_qk_norm_rope = false` -> `= true`):
-      the default-off cell fails;
+  (d) the switch's shipped default changed (the lever table's
+      GGML_OPENCL_FUSE_QK_NORM_ROPE 0 -> 1): the default cell fails. The member's
+      initializer is not where the default lives - the backend init assigns it from
+      the table on every init - so flipping the initializer moves no cell;
   (e) the fused dispatch moved below the 2-node norm+mul check: the
       pattern-order cell fails;
   (f) the sections guard dropped (`sections[0] + ... <= 0` removed), and the
@@ -32,6 +34,7 @@ Standard library only (unittest), so the recipe's `ctest -L unit` runs it on a
 build host with python3 and nothing else.
 """
 import os
+import re
 import unittest
 from pathlib import Path
 
@@ -109,19 +112,25 @@ class FuseQkNormRopeTerms(unittest.TestCase):
 
 
 class FuseQkNormRopeGate(unittest.TestCase):
-    """The dispatch: 3-node pattern, before the 2-node prefix, switch default off
-    (mutations d-e)."""
+    """The dispatch: 3-node pattern, before the 2-node prefix, and the switch's
+    default as the backend resolves it (mutations d-e)."""
 
     def setUp(self):
         self.root = _llama_root()
         self.cpp = (self.root / "ggml" / "src" / "ggml-opencl" / "ggml-opencl.cpp").read_text()
 
-    def test_switch_defaults_off(self):
-        self.assertRegex(self.cpp, r"fuse_qk_norm_rope\s*=\s*false\s*;")
-        self.assertTrue(
-            'getenv("GGML_OPENCL_FUSE_QK_NORM_ROPE")' in self.cpp
-            or 'ggml_cl_lever_default("GGML_OPENCL_FUSE_QK_NORM_ROPE")' in self.cpp,
-            "the switch is read by neither getenv nor lever_default")
+    def test_switch_default(self):
+        # The value the backend runs with when the environment is silent is the G1
+        # table's, not the member's initializer (the backend init assigns the member at
+        # every init, so the initializer never reaches the dispatch). The cell records
+        # the shipped default; it does not decide it.
+        entry = re.search(r'\{\s*"GGML_OPENCL_FUSE_QK_NORM_ROPE"\s*,\s*(-?\d+)\s*\}', self.cpp)
+        self.assertIsNotNone(entry, "the switch is not in ggml_cl_lever_default's table")
+        self.assertEqual(int(entry.group(1)), 0,
+                         "the shipped default, with nothing set in the environment")
+        self.assertIn(
+            'backend_ctx->fuse_qk_norm_rope = ggml_cl_lever_default("GGML_OPENCL_FUSE_QK_NORM_ROPE") != 0;',
+            self.cpp, "the resolved default must come from the table, not a getenv beside it")
 
     def test_dispatch_pattern_and_order(self):
         fused = self.cpp.find("fuse_qk_norm_rope &&")

@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+''''echo "this cell runs under python3, not a shell: nothing in this file is shell text" >&2; exit 1 # '''
+"""The attribution lint: its rules, its frozen list, and the tree it runs on.
+
+tools/patch_attribution_lint.py holds a patch to three things - a Co-Authored-By trailer the grammar
+accepts (every patch whose series key is not in the frozen list), an address that does not name a
+vendor the trailer's model is not, and a series the frozen list agrees with in both directions. A
+contradiction recorded before the lint existed is a frozen exception and is reported, never
+corrected: this tree does not invent attribution.
+
+The cells here build a small patch series in a temporary directory and ask the lint for its exit
+code, so every rule has a case that fails when the rule is dropped:
+
+  * a patch added after the frozen list without a trailer fails; the same patch listed in the
+    frozen list passes; a placeholder trailer (a bare "x") counts as none and fails;
+  * an address naming another vendor fails without an exception, is reported with one, and a
+    lookalike domain (notanthropic.com) names nobody;
+  * the frozen list itself is pinned: its key count, the hash of its sorted keys and the exception
+    set, so a key appended to silence the lint fails here;
+  * a key in the frozen list whose patch is gone fails, and so does a series whose unattributed
+    count and frozen list disagree.
+
+The last cells run the lint on this tree: the exact patch count, the exact attribution-unknown
+count, the reported exception, and no finding. Standard library only (the recipe's ctest has
+python3 and nothing else).
+"""
+import hashlib
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ARC_ROOT = Path(__file__).resolve().parents[2]
+LINT = ARC_ROOT / "tools" / "patch_attribution_lint.py"
+PATCHES = ARC_ROOT / "contrib" / "llama.cpp" / "patches"
+BASELINE = ARC_ROOT / "contrib" / "llama.cpp" / "patch-attribution-baseline.txt"
+
+# the frozen list as this tree carries it: a key added or removed is a decision somebody records
+EXPECTED_PATCHES = 407   # 0584, 0586: the layer input device check and the per-context decode timing
+EXPECTED_UNKNOWN = 339
+EXPECTED_KEYS_SHA256 = "d1d20be87765502c1c2f608a36dcfa86ecc10f7f1319bb8b0e274343ddfb658f"
+EXPECTED_EXCEPTIONS = {"0571"}
+
+PATCH_BODY = """
+diff --git a/x.txt b/x.txt
+--- a/x.txt
++++ b/x.txt
+@@ -1 +1 @@
+-a
++b
+"""
+
+
+def patch_text(subject, trailers=()):
+    head = "0000: %s\n\nthe body.\n" % subject
+    for t in trailers:
+        head += "\nCo-Authored-By: %s\n" % t
+    return head + PATCH_BODY
+
+
+def baseline_keys():
+    """the keys of the frozen list, as the lint reads them."""
+    keys = set()
+    for line in BASELINE.read_text().split("\n"):
+        line = line.strip()
+        if line and not line.startswith("#"):
+            keys.add(line)
+    return keys
+
+
+class AttributionLint(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.patches = self.root / "contrib" / "llama.cpp" / "patches"
+        self.patches.mkdir(parents=True)
+        self.baseline = self.root / "contrib" / "llama.cpp" / "patch-attribution-baseline.txt"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def frozen(self, keys=(), exceptions=()):
+        text = "# frozen\n" + "".join("%s\n" % k for k in keys)
+        text += "".join("#EXCEPTION %s\n" % k for k in exceptions)
+        self.baseline.write_text(text)
+
+    def lint(self, *args):
+        return subprocess.run([sys.executable, str(LINT), "--root", str(self.root)] + list(args),
+                              capture_output=True, text=True)
+
+    def test_a_new_patch_without_a_trailer_fails(self):
+        (self.patches / "0100-new.patch").write_text(patch_text("a new patch"))
+        self.frozen()
+        r = self.lint()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("no Co-Authored-By trailer", r.stdout)
+
+    def test_a_frozen_patch_without_a_trailer_passes(self):
+        (self.patches / "0100-old.patch").write_text(patch_text("an old patch"))
+        self.frozen(keys=["0100"])
+        r = self.lint()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_a_new_patch_with_a_trailer_passes(self):
+        (self.patches / "0100-new.patch").write_text(
+            patch_text("a new patch", ["Some Model <noreply@example.invalid>"]))
+        self.frozen()
+        r = self.lint()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_a_placeholder_trailer_is_no_trailer(self):
+        # a bare "x" satisfies "has a Co-Authored-By line" but names nobody
+        (self.patches / "0100-new.patch").write_text(patch_text("a new patch", ["x"]))
+        self.frozen()
+        r = self.lint()
+        self.assertEqual(r.returncode, 1, "a placeholder passed as attribution")
+        self.assertIn("placeholder", r.stdout)
+
+    def test_an_address_without_a_name_is_a_finding(self):
+        (self.patches / "0100-new.patch").write_text(
+            patch_text("a new patch", ["<noreply@example.invalid>"]))
+        self.frozen()
+        r = self.lint()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no name beside the address", r.stdout)
+
+    def test_an_address_that_names_another_vendor_fails(self):
+        (self.patches / "0100-new.patch").write_text(
+            patch_text("a new patch", ["DeepSeek V4.1 Flash (cloud, qwenplan) <noreply@anthropic.com>"]))
+        self.frozen()
+        r = self.lint()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("naming anthropic", r.stdout)
+
+    def test_a_lookalike_domain_names_nobody(self):
+        (self.patches / "0100-new.patch").write_text(
+            patch_text("a new patch", ["DeepSeek V4.1 Flash <noreply@notanthropic.com>"]))
+        self.frozen()
+        r = self.lint()
+        self.assertEqual(r.returncode, 0, "a lookalike domain was read as the vendor's: " + r.stdout)
+
+    def test_the_frozen_exception_is_reported_not_failed(self):
+        (self.patches / "0100-old.patch").write_text(
+            patch_text("an old patch", ["DeepSeek V4.1 Flash <noreply@anthropic.com>"]))
+        self.frozen(keys=[], exceptions=["0100"])
+        r = self.lint()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("frozen exception", r.stdout)
+        self.assertIn("recorded, not corrected", r.stdout)
+
+    def test_an_exception_whose_contradiction_is_gone_fails(self):
+        (self.patches / "0100-old.patch").write_text(
+            patch_text("an old patch", ["DeepSeek V4.1 Flash <noreply@deepseek.com>"]))
+        self.frozen(keys=[], exceptions=["0100"])
+        r = self.lint()
+        self.assertEqual(r.returncode, 1, "a stale exception passed")
+        self.assertIn("no longer applies", r.stdout)
+
+    def test_a_neutral_address_passes(self):
+        (self.patches / "0100-new.patch").write_text(
+            patch_text("a new patch", ["DeepSeek V4.1 Flash (cloud, qwenplan) <noreply@example.invalid>"]))
+        self.frozen()
+        self.assertEqual(self.lint().returncode, 0)
+        (self.patches / "0100-new.patch").write_text(patch_text("a new patch", ["pi ds41-flash-mid"]))
+        r = self.lint()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_a_key_in_the_frozen_list_without_a_patch_fails(self):
+        (self.patches / "0100-new.patch").write_text(
+            patch_text("a new patch", ["Some Model <noreply@example.invalid>"]))
+        self.frozen(keys=["0100", "0101"])
+        r = self.lint()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("no such patch", r.stdout)
+
+    def test_a_series_and_a_frozen_list_that_disagree_fail(self):
+        (self.patches / "0100-old.patch").write_text(patch_text("an old patch"))
+        (self.patches / "0101-old.patch").write_text(patch_text("another old patch"))
+        self.frozen(keys=["0100"])       # 0101 is unattributed and not listed
+        r = self.lint()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("the frozen list", " ".join(r.stdout.split()))
+
+    def test_an_empty_series_fails(self):
+        self.frozen()
+        r = self.lint()
+        self.assertEqual(r.returncode, 1, "an empty patch directory passed")
+        self.assertIn("the patch directory is empty", r.stdout)
+
+    def test_the_report_lists_the_unknown_attribution(self):
+        (self.patches / "0100-old.patch").write_text(patch_text("an old patch"))
+        (self.patches / "0101-new.patch").write_text(
+            patch_text("a new patch", ["Some Model <noreply@example.invalid>"]))
+        self.frozen(keys=["0100"])
+        r = self.lint("--report")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("attribution unknown (1 patches", r.stdout)
+        self.assertIn("0100-old.patch", r.stdout)
+
+
+class FrozenList(unittest.TestCase):
+    """the frozen list is an expectation, not a place to silence the lint."""
+
+    def test_the_frozen_list_is_the_one_that_was_recorded(self):
+        keys = baseline_keys()
+        self.assertEqual(len(keys), EXPECTED_UNKNOWN, "the frozen attribution-unknown count changed")
+        digest = hashlib.sha256("\n".join(sorted(keys)).encode()).hexdigest()
+        self.assertEqual(digest, EXPECTED_KEYS_SHA256, "a key was added to or removed from the frozen list")
+
+    def test_the_exception_set_is_the_one_that_was_recorded(self):
+        text = BASELINE.read_text()
+        exceptions = {line.split()[1] for line in text.split("\n") if line.startswith("#EXCEPTION")}
+        self.assertEqual(exceptions, EXPECTED_EXCEPTIONS)
+
+    def test_the_frozen_list_carries_no_commit_sha(self):
+        # keys are series numbers: a name with a sha in it is what this replaced
+        for line in BASELINE.read_text().split("\n"):
+            if not line.strip() or line.startswith("#"):
+                continue
+            self.assertRegex(line.strip(), r"^\d{4}(-\d{2})?[a-z]*\d*$",
+                             "the frozen list line %r is not a bare series key" % line)
+
+
+class ThisTree(unittest.TestCase):
+    def test_the_lint_passes_on_this_tree(self):
+        r = subprocess.run([sys.executable, str(LINT), "--root", str(ARC_ROOT)],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("0 finding(s)", r.stdout)
+
+    def test_the_series_and_the_counts_are_the_ones_recorded(self):
+        patches = sorted(PATCHES.glob("*.patch"))
+        self.assertEqual(len(patches), EXPECTED_PATCHES, "the series size changed: re-read the frozen list")
+        r = subprocess.run([sys.executable, str(LINT), "--root", str(ARC_ROOT)],
+                           capture_output=True, text=True)
+        self.assertIn("%d patches, " % EXPECTED_PATCHES, r.stdout)
+        self.assertIn("%d attribution unknown (frozen)" % EXPECTED_UNKNOWN, r.stdout)
+        self.assertIn("1 frozen exception(s)", r.stdout)
+
+    def test_the_recorded_contradiction_is_reported_and_left_alone(self):
+        r = subprocess.run([sys.executable, str(LINT), "--root", str(ARC_ROOT)],
+                           capture_output=True, text=True)
+        self.assertIn("0571", r.stdout)
+        self.assertIn("recorded, not corrected", r.stdout)
+        self.assertNotIn("invented", r.stdout.lower())
+
+
+if __name__ == "__main__":
+    unittest.main()

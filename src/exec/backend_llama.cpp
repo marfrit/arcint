@@ -11,6 +11,7 @@
 #include "core/renderer_material.h"
 #include "exec/mtp_capture.h"   // the MTP head-fit capture (off by default, ARCINT_MTP_CAPTURE)
 #include "exec/mtp_trace.h"   // the MTP window trace (off by default, ARCINT_MTP_TRACE)
+#include "exec/state_trace.h"  // speculative bookkeeping trace (off by default, ARCINT_STATE_TRACE=1)
 #include "exec/mtp_head_file.h"   // a head file without output.weight needs --llama-mtp-vocab
 #include "exec/slot_loan.h"
 #include "core/admission.h"
@@ -20,6 +21,7 @@
 #include "core/qwen35_loop.h"
 #include "core/swa_window.h"
 #include "exec/kv_prefix.h"
+#include "exec/spec_watchdog.h"   // the drafter watchdog rule (exec/spec_watchdog.h)
 #include "exec/lane_guard.h"
 #include "core/markers.h"
 
@@ -1386,6 +1388,7 @@ public:
                 throw std::runtime_error(log::format("--llama-dflash-gguf %s: %s", cfg.llama_dflash_gguf.c_str(), err.c_str()));
             n_draft_ = n_dft;
             dflash_  = true;
+            mtp_min_p_ = cfg.llama_dflash_min_p;   // the trace's `minp` for this arm
             if (windows_ && !spec_->set_kv_windows(windows.data(), lanes_))
                 log::warn("load", "named lanes: the DFlash draft context takes no cell windows (a sliding-window "
                                   "cache); its attention spans its own window");
@@ -2492,6 +2495,7 @@ public:
             // the row's argmax from the card and leaves the row there
             static const bool greedy_device = [] { const char* e = std::getenv("ARCINT_GREEDY_DEVICE"); return e == nullptr || std::atoi(e) != 0; }();   // default on, =0 turns it off
             const bool hint = greedy_device && lanes_ == 1 && sampler.hint_eligible();
+            ++stats.logits_steps;   // one decision a step, however it is answered
             int        best = -1;
             {
                 std::lock_guard<std::mutex> lk(mu_);
@@ -2510,7 +2514,10 @@ public:
                     best = llama_get_logits_argmax(ctx_);
                     ggml_stage_mark(8, 2);
                 }
-                if (best < 0) row = logits_row_locked(logits);
+                if (best < 0) {
+                    row = logits_row_locked(logits);
+                    ++stats.logits_rows_pulled;
+                }
             }
             stats.decode_forward_seconds += seconds_since(t_fwd);
             const auto t_s = clock_type::now();
@@ -2523,10 +2530,13 @@ public:
                     const float* l = llama_get_logits_late(ctx_);
                     if (l == nullptr) throw std::runtime_error("llama.cpp returned no logits");
                     if (Sampler::argmax(l, n_vocab_) != best) ++greedy_device_mismatch_;
+                    ++stats.logits_rows_pulled;   // the cross-check pulls the row it checks against
                 }
                 bool taken = false;
                 next       = sampler.sample_hint(best, n_vocab_, taken);
-                if (!taken) {
+                if (taken) {
+                    ++stats.logits_rows_device;   // the decision carried the id; no row left the card for it
+                } else {
                     // the sampler needs the row after all (a mask kills the argmax): read it now
                     std::lock_guard<std::mutex> lk(mu_);
                     const float* l = llama_get_logits_late(ctx_);
@@ -2534,9 +2544,10 @@ public:
                     std::copy(l, l + n_vocab_, logits.begin());
                     next = sampler.sample_rest(logits.data(), n_vocab_);
                     ++greedy_device_rows_;
+                    ++stats.logits_rows_pulled;
                 }
             } else {
-                next = sampler.sample(row, n_vocab_);
+                next = sampler.sample(row, n_vocab_);   // the row this step pulled, counted above
             }
             ggml_stage_mark(4, next);
             stats.decode_sample_seconds += seconds_since(t_s);
@@ -2719,6 +2730,8 @@ public:
                     throw std::runtime_error("llama_decode failed during decode");
                 ggml_stage_mark(2, 0);
                 copy_logits_locked(logits);
+                ++stats.logits_steps;   // the multimodal text loop reads its row every step, as before
+                ++stats.logits_rows_pulled;
                 have.push_back(next);
             }
             stats.decode_forward_seconds += seconds_since(t_fwd);
@@ -3224,8 +3237,14 @@ private:
                     target_refused = true;
                     c      = in.cache_prompt ? restore_ckpt_locked(seq, common) : nullptr;
                     common = c != nullptr ? c->n_tokens : 0;
+                    if (state_trace_on())
+                        st_ckpt(0, seq, target_refused ? "restore" : "trim", common,
+                                c ? static_cast<int>(c->n_tokens) : -1, c ? state_trace_sum(c->dft_state.data(), c->dft_state.size()) : 0,
+                                c ? "ckpt" : "none");
                 }
                 const bool spec_refused = !spec_->seq_rm(seq, common);
+                if (state_trace_on())
+                    st_seq_rm(0, seq, "spec", static_cast<long long>(common), -1LL, !spec_refused, target_refused ? "target_refused" : "trim");
                 if (spec_refused) common = 0;
                 else if (c != nullptr) spec_->set_carried_state(seq, common, c->dft_state);
                 if (target_refused || spec_refused) {
@@ -3280,6 +3299,7 @@ private:
         // format carried round k-1's duration on round k's rows.
         std::optional<MtpTraceRound> pending_trace;
         clock_type::time_point       prev_trace_start = t_decode;
+        SpecWatchdog wd;
         while (true) {
             // A stop signal or a gone client at the token boundary, as the
             // plain loop (DESIGN §3.7).
@@ -3307,7 +3327,7 @@ private:
             // width is 0 and the round is a one-row decode, no draft proposed.
             // The depth is read here every round, so a later shorter request on
             // the slot drafts again.
-            const int n_max = spec_width(n_draft_, budget, mtp_depth_max_, pos0 + 1);
+            const int n_max = wd.drafting_off ? 0 : spec_width(n_draft_, budget, mtp_depth_max_, pos0 + 1);
             std::vector<int> draft;
             std::vector<float> probs;   // exec/mtp_trace.h: filled by draft_multi when the trace is on
             const auto   t_start = clock_type::now();
@@ -3332,6 +3352,11 @@ private:
                 stats.draft_verify_seconds += req.t_verify;
                 t_propose_s = req.t_propose;
                 t_verify_s  = req.t_verify;
+                // the round's decision and its rows: step_combined copies every row of the verify batch to
+                // the host (the walk reads them all), one batch of 1 + the drafts a lane. The card's argmax
+                // answers one row only, so a verify round is not a fast-path candidate here (ARCINT_GREEDY_DEVICE)
+                ++stats.logits_steps;
+                stats.logits_rows_pulled += static_cast<int>(rows.size() / static_cast<size_t>(n_vocab_));
             }
             stats.draft_proposed += static_cast<int>(draft.size());
             ++stats.draft_steps;
@@ -3369,6 +3394,12 @@ private:
             // correct rule; a slap costs one step and closes the block. No
             // drafter state is advanced past the boundary because spec_->accept
             // is called with the walked acceptance only.
+            // the watchdog's regime: a stochastic target draw makes an all-rejected verify
+            // a normal near-flat-row streak, not evidence of a misaligned drafter
+            {
+                const Sampler::EffectiveRow wr = sampler.effective_row();
+                wd.stochastic = wr.temperature > 0.0f && wr.top_k != 1;
+            }
             const auto t_walk = clock_type::now();
             const VerifyWalk w = walk_verify(
                 rows.data(), batch.size(), n_vocab_, draft, sampler, budget,
@@ -3389,6 +3420,13 @@ private:
             if (log::enabled(log::Level::Debug))
                 log::debug("spec", "lane %d: verify at %zu: accepted %d/%zu, emitted %d", seq, have.size(), w.accepted,
                            draft.size(), w.emitted);
+            if (state_trace_on()) {
+                llama_context* dc = spec_->draft_context();
+                const llama_pos dft_max = dc ? llama_memory_seq_pos_max(llama_get_memory(dc), seq) : -1;
+                st_verify(0, seq, stats.draft_steps, static_cast<int>(draft.size()), w.accepted,
+                          static_cast<long long>(have.size()), static_cast<long long>(have.size() + w.emitted),
+                          static_cast<long long>(dft_max), 0);
+            }
             spec_round_commit(have, id_last, draft, w);   // exec/verify_walk.h
             const auto t_r = clock_type::now();
             {
@@ -3415,7 +3453,9 @@ private:
             // buffered, because its duration is known only at the next round's
             // start; the replay needs the per-width round time and the chain's
             // own probabilities, and a draft never made is absent from `p`.
-            if (mtp_trace_on() && !dflash_) {
+            // every drafting arm, a DFlash drafter's included: the record is what
+            // a reading of the pipeline's rounds is made of (exec/mtp_trace.h)
+            if (mtp_trace_round_recorded(mtp_trace_on(), dflash_)) {
                 MtpTraceRound tr;
                 tr.req             = req_id;
                 tr.seq             = seq;
@@ -3428,6 +3468,21 @@ private:
                 tr.t_propose_ms    = t_propose_s * 1000.0;
                 tr.t_verify_ms     = t_verify_s * 1000.0;
                 pending_trace      = std::move(tr);
+            }
+            if (wd.observe(static_cast<int>(draft.size()), w.accepted, wd.stochastic)) {
+                log::warn("spec", "lane %d: watchdog: %d consecutive verifies with 0 accepted "
+                          "(%d proposed, %s, reset %d/3)",
+                          seq, wd.last_rounds, wd.last_proposed, wd.stochastic ? "stochastic draw" : "greedy draw",
+                          wd.resets);
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    spec_->reset(seq);
+                }
+                if (wd.fired_off) {
+                    log::warn("spec", "lane %d: watchdog: %d resets with no recovery; "
+                              "disabling drafting for the rest of this request",
+                              seq, wd.resets);
+                }
             }
             if (w.done) {
                 reason = w.reason;
@@ -3450,6 +3505,14 @@ private:
         }
         report_tool_grammar(seq, tool_grammar.get(), sampler, stats);
         report_loop_guard(seq, sampler, stats);
+        {
+            uint64_t cr = 0, cm = 0;
+            spec_->feature_check_report(&cr, &cm);
+            if (cr > 0 || cm > 0)
+                log::warn("dflash", "lane %d: feature device CHECK: %llu rows compared against the host extraction, "
+                          "%llu mismatches (tolerance 0)", seq,
+                          static_cast<unsigned long long>(cr), static_cast<unsigned long long>(cm));
+        }
         log_expert_cache(seq);
         // 0129p: the request's end (a served request is not ended by seq_rm: the cache keeps
         // the prefix for reuse, so the stream's counts need this call). One line per request.
@@ -4250,7 +4313,9 @@ private:
     int                                   n_draft_ = 0;
     std::atomic<unsigned long long>       mtp_req_{0};   // requests served, the trace's `req`
 
-    double                                mtp_min_p_ = 0.0;   // --llama-mtp-min-p, for the trace's line
+    // the floor the trace's line records: --llama-mtp-min-p for the head,
+    // --llama-dflash-min-p for a DFlash/DSpark drafter (its selector's stop)
+    double                                mtp_min_p_ = 0.0;
     int                                   mtp_depth_max_ = 0;   // --llama-mtp-depth-max (exec/spec_depth.h): 0 off
     // --llama-checkpoints: per lane, the recurrent state at token counts the
     // lane's tokens still match, oldest first

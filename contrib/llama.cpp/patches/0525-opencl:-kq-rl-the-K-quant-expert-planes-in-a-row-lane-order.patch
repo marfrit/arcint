@@ -248,7 +248,7 @@ index 865ae16..762f59d 100644
  
  #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
          // Undo the 64-row-tiled canonical pack (kernel_convert_block_q6_k_tiled_ns).
-@@ -56463,6 +56531,323 @@ static void ggml_cl_mul_mat_id_id2d(ggml_backend_opencl_context * backend_ctx, c
+@@ -56463,6 +56531,326 @@ static void ggml_cl_mul_mat_id_id2d(ggml_backend_opencl_context * backend_ctx, c
  // (mul_mv_kq_q8_1.cl). More: the columns as f16, the pairs sorted by expert
  // into tiles on the device, one fp16-DPAS tile per work-group
  // (mul_mm_kq_f16.cl).
@@ -298,7 +298,8 @@ index 865ae16..762f59d 100644
 +    CL_CHECK(clSetKernelArg(k, 6, sizeof(cl_ulong), &rl0));
 +    CL_CHECK(clSetKernelArg(k, 7, sizeof(cl_ulong), &st0));
 +    size_t g = (size_t) ((n_units + 255) / 256) * 256, l = 256;
-+    CL_CHECK(clEnqueueNDRangeKernel(backend_ctx->queue, k, 1, NULL, &g, &l, 0, NULL, NULL));
++    CL_CHECK(clEnqueueNDRangeKernel(backend_ctx->queue, k, 1, NULL, &g, &l, 0, NULL, ggml_cl_ftrace_evp(backend_ctx)));
++    ggml_cl_ftrace_launch(backend_ctx, k, nullptr);
 +}
 +
 +// inv = false: the stored order to the row-lane order; true: back. In place by the scratch plane; it waits for the
@@ -318,7 +319,8 @@ index 865ae16..762f59d 100644
 +        const size_t   sz      = (size_t) n_units * pl[i].usz;
 +        backend_ctx->kq_rl_scratch.allocate(backend_ctx->context, sz);
 +        ggml_cl_kq_rl_perm(backend_ctx, pl[i], pl[i].mem, backend_ctx->kq_rl_scratch.buffer, n_units, nb, inv ? 1 : 0, 0, 0);
-+        CL_CHECK(clEnqueueCopyBuffer(backend_ctx->queue, backend_ctx->kq_rl_scratch.buffer, pl[i].mem, 0, 0, sz, 0, NULL, NULL));
++        CL_CHECK(clEnqueueCopyBuffer(backend_ctx->queue, backend_ctx->kq_rl_scratch.buffer, pl[i].mem, 0, 0, sz, 0, NULL, ggml_cl_ftrace_evp(backend_ctx)));
++        ggml_cl_ftrace_command(backend_ctx, "clEnqueueCopyBuffer", nullptr);
 +        bytes += sz;
 +    }
 +    CL_CHECK(clFinish(backend_ctx->queue));
@@ -455,7 +457,8 @@ index 865ae16..762f59d 100644
 +    const int rows_per_wg = backend_ctx->kq_q8_1_ndst * nsg;
 +    size_t gws[] = { (size_t) CEIL_DIV(ne01, rows_per_wg) * 16, (size_t) nsg, (size_t) n_pairs };
 +    size_t lws[] = { 16, (size_t) nsg, 1 };
-+    CL_CHECK(clEnqueueNDRangeKernel(backend_ctx->queue, k, 3, NULL, gws, lws, 0, NULL, NULL));
++    CL_CHECK(clEnqueueNDRangeKernel(backend_ctx->queue, k, 3, NULL, gws, lws, 0, NULL, ggml_cl_ftrace_evp(backend_ctx)));
++    ggml_cl_ftrace_launch(backend_ctx, k, nullptr);
 +    std::vector<float> va(dbytes / sizeof(float)), vb(dbytes / sizeof(float));
 +    CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, extrad->data_device, CL_TRUE, offsetd, dbytes, va.data(), 0, NULL, NULL));
 +    CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, d_m, CL_TRUE, 0, dbytes, vb.data(), 0, NULL, NULL));

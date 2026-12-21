@@ -9,7 +9,8 @@ value above the threshold, so a column that needs a power-of-two scale is redone
 by kernel_cvt_f32_f16_fix with the base kernel's own rule. The f32 store stays in place: the other
 arms of the GEMM dispatch read the f32 tensor, so nothing is left only as f16.
 
-GGML_OPENCL_CVT_FUSE=<bits>, default 0: 1 swiglu, 2 mul, 4 silu, each bit its own kill switch.
+GGML_OPENCL_CVT_FUSE=<bits>, default 7 (all three producers): 1 swiglu, 2 mul, 4 silu. Each bit is a
+kill switch of its own, so =0 turns the fusion off and a lower mask takes a producer back.
 GGML_OPENCL_CVT_FUSE_CHECK=1 is the byte gate: a site runs the base producer and the base conversion
 into scratch buffers first and compares the f32 output, the halves, the column scales and the flag
 set against them. GGML_OPENCL_CVT_FUSE_THR lowers the threshold, which flags every column and so
@@ -31,7 +32,7 @@ Co-Authored-By: [$] qwenplan/deepseek-v4.1-flash
  ggml/src/ggml-opencl/kernels/mul_mm_kq_f16.cl |  24 ++
  ggml/src/ggml-opencl/kernels/silu.cl          |  60 +++++
  tests/test-backend-ops.cpp                    | 186 ++++++++++++++
- 6 files changed, 750 insertions(+), 13 deletions(-)
+ 6 files changed, 751 insertions(+), 13 deletions(-)
 
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
 index 0219277..66e2a86 100644
@@ -141,7 +142,7 @@ index 0219277..66e2a86 100644
      if (strcmp(name, "ggml_backend_opencl_topk_moe_sigmoid_fused_count") == 0) {
          return (void *) ggml_backend_opencl_topk_moe_sigmoid_fused_count;
      }
-@@ -33630,6 +33669,204 @@ static void ggml_cl_add(ggml_backend_t backend, const ggml_tensor * src0, const
+@@ -33630,6 +33669,205 @@ static void ggml_cl_add(ggml_backend_t backend, const ggml_tensor * src0, const
      }
  }
  
@@ -157,7 +158,8 @@ index 0219277..66e2a86 100644
 +// producer cannot know which arm the consumer takes.
 +// Bits (this tree's own: the 1.9.5 series numbers bit 1 for its rms_norm_mul producer and bit 2 for DSV4_HC_PRE):
 +//   1 swiglu (ffn_down_exps / ffn_down_shexp), 2 mul (ssm_out, attn_output), 4 silu (hc_attn_up / hc_ffn_up).
-+// Default 0: off, each bit its own switch, until an arms window measures them.
++// Default 7: the three producers a prompt graph's conversion leaves behind are fused; =0 kills the fusion and a
++// lower mask takes a producer back. The gate below is the byte compare a start can arm against them.
 +// GGML_OPENCL_CVT_FUSE_CHECK=1 is the byte gate: a site runs the base producer and the base conversion into scratch
 +// buffers first and compares every byte it wrote (CVTFUSE-CHECK ... differ=0+0). GGML_OPENCL_CVT_FUSE_THR lowers the
 +// threshold, which flags every column and so runs the redo everywhere (the gate then covers the redo too).
@@ -171,7 +173,7 @@ index 0219277..66e2a86 100644
 +static int64_t g_cvtf_gate_sites = 0, g_cvtf_gate_bad = 0, g_cvtf_gate_bytes = 0, g_cvtf_gate_diff = 0;
 +
 +static int ggml_cl_cvtf_mask() {
-+    if (g_cvtf_mask < 0) { const char * e = getenv("GGML_OPENCL_CVT_FUSE"); g_cvtf_mask = e != nullptr ? atoi(e) : 0; }
++    if (g_cvtf_mask < 0) { const char * e = getenv("GGML_OPENCL_CVT_FUSE"); g_cvtf_mask = e != nullptr ? atoi(e) : 7; }
 +    return g_cvtf_mask;
 +}
 +static bool ggml_cl_cvtf_check() {
@@ -838,7 +840,7 @@ diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
 index d7b4588..c5e1033 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -17010,6 +17010,173 @@ static const ggml_type other_types[] = {
+@@ -17010,6 +17010,177 @@ static const ggml_type other_types[] = {
  #endif
  
  // Test cases for evaluation: should try to cover edge cases while using small input sizes to keep the runtime low
@@ -877,8 +879,12 @@ index d7b4588..c5e1033 100644
 +
 +    bool run_whole_graph() override { return true; }
 +
-+    // the GEMM is Q8_0 (the conversion this fusion elides); the elementwise producer is exact
-+    double max_nmse_err() override { return 5e-4; }
++    // The GEMM is Q8_0 (the conversion this fusion elides) and the producer writes the halves the base
++    // conversion would write, which the byte gate compares; so the product reads the same activation
++    // with the fusion on and off, and the case is held to the bound the chain runs at with the fusion
++    // off (the default 1e-7), not to a fusion-tolerant one. The exactness claim itself is the gate's:
++    // one differing byte fails the case in check_after_eval.
++    double max_nmse_err() override { return 1e-7; }
 +
 +    test_cvtf_site(kind k, int64_t n_embd, int64_t n_tok, int64_t n_used = 2, int64_t n_expert = 32, int64_t n_ff = 512, double thr = -1.0)
 +        : k(k), n_embd(n_embd), n_tok(n_tok), n_used(n_used), n_expert(n_expert), n_ff(n_ff), thr(thr) {}

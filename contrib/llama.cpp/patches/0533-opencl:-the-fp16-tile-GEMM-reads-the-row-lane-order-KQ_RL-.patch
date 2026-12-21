@@ -146,7 +146,7 @@ index 23c98cc..5850adb 100644
      if (kernel == nullptr) {
          return false;
      }
-@@ -58709,15 +58756,74 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
+@@ -58709,15 +58756,75 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
          backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
          return true;
      }
@@ -179,7 +179,8 @@ index 23c98cc..5850adb 100644
 +        CL_CHECK(clSetKernelArg(ks, b++, sizeof(cl_ulong), &nb2));
 +        CL_CHECK(clSetKernelArg(ks, b++, sizeof(int),      &ne00));
 +        CL_CHECK(clSetKernelArg(ks, b++, sizeof(int),      &ne01));
-+        CL_CHECK(clEnqueueNDRangeKernel(backend_ctx->queue, ks, 3, NULL, gws, lws, 0, NULL, NULL));
++        CL_CHECK(clEnqueueNDRangeKernel(backend_ctx->queue, ks, 3, NULL, gws, lws, 0, NULL, ggml_cl_ftrace_evp(backend_ctx)));
++        ggml_cl_ftrace_launch(backend_ctx, ks, nullptr);
 +        std::vector<float> va(dbytes / sizeof(float)), vb(dbytes / sizeof(float));
 +        CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, extrad->data_device, CL_TRUE, offsetd, dbytes, va.data(), 0, NULL, NULL));
 +        CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, d_m, CL_TRUE, 0, dbytes, vb.data(), 0, NULL, NULL));
