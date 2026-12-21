@@ -70,7 +70,10 @@ NEW (OpenCL, opt-in): a Q4_K expert tile on the SG16 int8 XMX units (`GGML_OPENC
 codes enter the int8 DPAS verbatim and the `-dmin*m*xsum` term is carried by per-32 activation sums, so the arm is
 exact for the quantized activation. It is its own arm and wins over the other expert arms when it is asked for;
 0103's SG8 int8 tile needs a sub-group-8 device, so on Xe2 this is Q4_K's only int8 tile and the fp16 tile is the
-arm to beat. Off until the card row prices it; `_CHECK=1` reports both arms' spread.
+arm to beat. Off until the card row prices it; `_CHECK=1` reports both arms' spread. **Measured on the B70**:
+it fires and fails 19 of 145 Q4_K MUL_MAT_ID cases (ERR about 1.28 on the big shapes), the check arm hung, and the
+shipped arms passed all 145 in the same window - so the existing kernel is the better one and this arm stays off
+pending its arithmetic fix.
 
 NEW (OpenCL, opt-in): NVFP4 `GET_ROWS` runs on the card (`GGML_OPENCL_GET_ROWS_NVFP4`, 0599): a 64-value
 block decoded as ggml's `dequantize_row_nvfp4` does, so a drafter whose weights are that type stops reading its
