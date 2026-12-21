@@ -276,6 +276,25 @@ public:
         const char * defer_env = std::getenv("ARCINT_DFLASH_DEFER_INJECT");
         defer_inject_ = defer_env != nullptr && std::atoi(defer_env) != 0;
 
+        // DFlash2's lattice walk on the device (the draft context's h_nextn buffer, the OpenCL proc): off by
+        // default; ARCINT_DFLASH_WALK_CHECK=1 turns it on and compares the drafted ids with the host walk on
+        // the same rows, tolerance 0
+        const char * walk_env = std::getenv("ARCINT_DFLASH_WALK");
+        bool want_walk = walk_env != nullptr && std::atoi(walk_env) != 0;
+        const char * walk_chk_env = std::getenv("ARCINT_DFLASH_WALK_CHECK");
+        bool want_walk_check = walk_chk_env != nullptr && std::atoi(walk_chk_env) != 0;
+        if (want_walk_check) want_walk = true;
+        if (want_walk) {
+            if (llama_set_embeddings_nextn_dev(ctx_dft_, true)) {
+                walk_dev_ = true;
+                walk_check_ = want_walk_check;
+            } else {
+                ++walk_refusals_;
+                log::warn("dflash", "the lattice walk device buffer is unavailable: the host walk stays active%s; walk-dev refusals=%llu",
+                          want_walk_check ? " (the walk check is off)" : "", static_cast<unsigned long long>(walk_refusals_));
+            }
+        }
+
         log::info("dflash", "DFlash2 drafter: %d drafts a block of %d, top-%d selector, target layer inputs %s, "
                             "read from %s, window %d, %s attention, p_min %.2f, verify inject %s; draft context of n_ctx %u (its cache holds the window), ubatch %d",
                   n_draft_, block, top_k_, ls.c_str(),
@@ -285,6 +304,8 @@ public:
         log::info("dflash", "DFlash2 target features: %s", dev_features_
                   ? (check_features_ ? "device buffer (CHECK: comparing against the host extraction, tolerance 0)" : "device buffer")
                   : "host copies");
+        if (walk_dev_)
+            log::info("dflash", "DFlash2 lattice walk: %s", walk_check_ ? "device buffer (CHECK: comparing the drafted ids with the host walk, tolerance 0)" : "device buffer");
 #if ARCINT_DFLASH_RED != 0
         log::warn("dflash", "THIS BUILD IS THE DFLASH RED CASE %d (ARCINT_DFLASH_RED): not for serving", ARCINT_DFLASH_RED);
 #endif
@@ -406,15 +427,71 @@ public:
         if (!any) return;
         const FtracePhase ftp(GGML_FTRACE_PHASE_OTHER);
         const int rc = llama_process(ctx_dft_, LLAMA_PROCESS_TYPE_DECODE, bd_);
-        const float* lattice = rc == 0 ? llama_get_embeddings_nextn(ctx_dft_) : nullptr;
-        if (lattice == nullptr) log::warn("dflash", "the drafter's decode failed (%d): no drafts this step", rc);
         const size_t stride = static_cast<size_t>(n_embd_dec_);
+        std::vector<int32_t> walk_nmax, walk_ids, walk_counts;
+        bool dev_walk_done = false;
+        if (rc == 0 && walk_dev_) {
+            walk_nmax.assign(n_parts, 0);
+            for (size_t k = 0; k < n_parts; ++k) {
+                if (beg[k] >= 0) walk_nmax[k] = std::min(parts[k].n_max, n_draft_);
+            }
+            walk_ids.assign(n_parts * static_cast<size_t>(n_draft_), 0);
+            walk_counts.assign(n_parts, 0);
+            dev_walk_done = llama_dflash_walk_dev(ctx_dft_, static_cast<int32_t>(n_parts), beg.data(), walk_nmax.data(),
+                                                  n_block, top_k_, min_p_, n_draft_, walk_ids.data(), walk_counts.data());
+            if (!dev_walk_done) {
+                ++walk_refusals_;
+                if (walk_refusal_logs_++ < 2)
+                    log::warn("dflash", "the device lattice walk is unavailable: falling back to the host walk; "
+                                       "walk-dev refusals=%llu", static_cast<unsigned long long>(walk_refusals_));
+            }
+        }
+        const float* lattice = rc == 0 && !walk_dev_ ? llama_get_embeddings_nextn(ctx_dft_) : nullptr;
+        if (rc != 0) log::warn("dflash", "the drafter's decode failed (%d): no drafts this step", rc);
         for (size_t k = 0; k < n_parts; ++k) {
             if (beg[k] < 0) continue;
             DraftPart& p = parts[k];
-            if (lattice != nullptr)
+            const int nmax = std::min(p.n_max, n_draft_);
+            if (dev_walk_done) {
+                const int count = std::min(walk_counts[k], nmax);
+                if (walk_counts[k] < 0 || walk_counts[k] > nmax) {
+                    ++walk_check_diffs_;
+                    log::warn("dflash", "lane %d: the device walk's count %d is outside 0..%d", p.seq, walk_counts[k], nmax);
+                }
+                for (int i = 0; i < count; ++i) p.out->push_back(walk_ids[k * static_cast<size_t>(n_draft_) + i]);
+                if (walk_check_) {
+                    // tolerance 0: the same rows read back from the device buffer, the host walk's own picks
+                    std::vector<float> hbuf(stride * static_cast<size_t>(n_block));
+                    std::vector<int> expect;
+                    if (llama_get_embeddings_nextn_rows(ctx_dft_, beg[k], n_block, hbuf.data()))
+                        expect = dflash_walk(hbuf.data(), static_cast<size_t>(n_block), stride, top_k_, min_p_, nmax);
+                    uint64_t diff = 0;
+                    if (expect.size() != static_cast<size_t>(count)) {
+                        diff += 1;
+                    } else {
+                        for (size_t i = 0; i < expect.size(); ++i) diff += expect[i] != (*p.out)[i] ? 1 : 0;
+                    }
+                    ++walk_check_sites_;
+                    walk_check_diffs_ += diff;
+                    if (diff != 0 || walk_check_sites_ <= 4)
+                        log::warn("dflash", "DFLASHWALK-CHECK lane %d: rows=%d stride=%zu top_k=%d drafted=%d expected=%zu "
+                                  "differ=%llu sites=%llu total-differ=%llu%s", p.seq, n_block, stride, top_k_, count,
+                                  expect.size(), static_cast<unsigned long long>(diff),
+                                  static_cast<unsigned long long>(walk_check_sites_),
+                                  static_cast<unsigned long long>(walk_check_diffs_), diff != 0 ? " RED" : "");
+                    if (diff != 0) std::abort();
+                }
+            } else if (rc == 0 && walk_dev_) {
+                // the proc refused or the kernel was not built: the device buffer still holds the rows
+                std::vector<float> hbuf(stride * static_cast<size_t>(n_block));
+                if (llama_get_embeddings_nextn_rows(ctx_dft_, beg[k], n_block, hbuf.data()))
+                    *p.out = dflash_walk(hbuf.data(), static_cast<size_t>(n_block), stride, top_k_, min_p_, nmax);
+                else
+                    ++walk_refusals_;
+            } else if (lattice != nullptr) {
                 *p.out = dflash_walk(lattice + static_cast<size_t>(beg[k]) * stride, static_cast<size_t>(n_block), stride,
-                                     top_k_, min_p_, std::min(p.n_max, n_draft_));
+                                     top_k_, min_p_, nmax);
+            }
 #if ARCINT_DFLASH_RED != 4
             // the block leaves; the verify's features land at pos0.. next
             llama_memory_seq_rm(llama_get_memory(ctx_dft_), p.seq, static_cast<llama_pos>(p.pos0), -1);
@@ -728,7 +805,10 @@ private:
     bool                  check_features_ = false; // ARCINT_DFLASH_FEAT_DEV_CHECK: host compare beside the device path
     bool                  features_on_ = true;     // the target extracts the layers this drafter reads
     bool                  defer_inject_ = false;   // ARCINT_DFLASH_DEFER_INJECT=1: inject only accepted verify rows
+    bool                  walk_dev_    = false;    // ARCINT_DFLASH_WALK=1: the lattice walk over the h_nextn device buffer
+    bool                  walk_check_  = false;    // ARCINT_DFLASH_WALK_CHECK=1: host compare beside the device walk
     bool                  warned_dev_  = false;
+    uint64_t              walk_refusals_ = 0, walk_refusal_logs_ = 0, walk_check_sites_ = 0, walk_check_diffs_ = 0;
     PendingInject         pending_;
     uint64_t              feat_check_rows_ = 0, feat_check_mismatches_ = 0, feat_check_mismatch_logs_ = 0;
     uint64_t              feat_dev_refusals_ = 0;  // preconditions that kept the device handoff off (loud, never silent)

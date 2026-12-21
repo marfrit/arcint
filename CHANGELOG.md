@@ -78,6 +78,14 @@ measurement). Timing Qwen4-35B-A3B pp512/tg128: default 2757.17/106.32, `KQ_RL=0
 existing fp16 path is kept and 0592 is not pursued for 1.9.7 (route kernel relaunched every projection, narrow tile, low
 fill at pp512). It needs `KQ_RL=0` to take a Q4_K tensor under shipped defaults. The first failure record is
 superseded.
+NEW (OpenCL, opt-in): the DFlash2 drafter's lattice walk runs on the card (0600): `ARCINT_DFLASH_WALK=1` keeps the
+selector lattice in the draft context's h_nextn device buffer and the OpenCL backend's
+`ggml_backend_opencl_dflash_walk` proc walks it there, one work-group a draft lane, copying back only the drafted ids
+and counts; the serving side calls the new `llama_dflash_walk_dev` after the drafter decode, with the selector's
+precondition `top_k + top_k^2 <= stride` and the host walk as loud fallback. `ARCINT_DFLASH_WALK_CHECK=1` compares
+the drafted ids against the host walk over the same rows (tolerance 0, `DFLASHWALK-CHECK`). Off until a card row
+prices it.
+
 NEW (OpenCL, opt-in): two HC decode launches (0598): `GGML_OPENCL_HC_POST_RINV=1` takes the combine, its inverse
 RMS and the grouped norm of one token in one launch, `GGML_OPENCL_HC_PRE_Q8_1=1` takes the Q8_0 HC up projection,
 its gated pre-mix and the q8_1 activation quantize of the following K-quant product in one launch (the quantizer's own

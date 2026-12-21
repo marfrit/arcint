@@ -1,0 +1,548 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Mon, 21 Dec 2026 18:20:00 +0100
+Subject: [PATCH] opencl: the DFlash2 lattice walk on the device
+
+DFlash2's selector lattice sits in the draft context's h_nextn device buffer
+(llama_set_embeddings_nextn_dev) and the serving side walked it on the host
+after pulling every block's rows back. The walk now runs on the device:
+
+- ggml-opencl builds kernel_dflash_walk on Intel devices (one work-group a
+  draft lane, 16-wide sub-group): the previous pick's transition row, its
+  argmax with the lowest index on a tie (the host max_element rule), the
+  p_min softmax-mass stop, the candidate id stored, at most n_max_arr and
+  max_draft picks. Only the drafted ids and counts cross back.
+- ggml_backend_opencl_dflash_walk is exported through the backend registry's
+  get_proc_address; its scratch buffers hold the beg/n_max inputs and ids/counts
+  outputs, and it refuses a missing kernel, a lattice shape the kernel cannot
+  read, top_k + top_k^2 > stride or a block past the buffer's rows.
+- llama.cpp adds llama_dflash_walk_dev (llama-ext.h): waits the h_nextn write
+  event, resolves the proc on the h_nextn buffer's backend, and calls it.
+
+test-opencl-dflash-walk runs the proc over a device lattice beside the host
+walk's rule (greedy, budget, p_min stop, ties, skipped lane, precondition and
+row-bound refusals) and skips without a card. Host compile passes; the card
+row is owed.
+
+Co-Authored-By: pi ds41-flash-mid <noreply@example.invalid>
+
+diff --git a/ggml/src/ggml-opencl/CMakeLists.txt b/ggml/src/ggml-opencl/CMakeLists.txt
+index c72c792..e645771 100644
+--- a/ggml/src/ggml-opencl/CMakeLists.txt
++++ b/ggml/src/ggml-opencl/CMakeLists.txt
+@@ -199,6 +199,7 @@ set(GGML_OPENCL_KERNELS
+     diag
+     div
+     dsv4_hc
++    dflash_walk
+     gelu
+     get_rows
+     glu
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index a8799b2..9ebc3a9 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -1407,6 +1407,8 @@ struct ggml_backend_opencl_context {
+     ggml_cl_buffer prealloc_moe_combine_w;
+     ggml_cl_buffer prealloc_kq_xq;   // q8_1 activation of the K-quant matvec: int8 codes
+     ggml_cl_buffer prealloc_f32_splitk;   // K slices of the skinny F32 GEMM (ggml_cl_mul_mat_f32_skinny)
++    ggml_cl_buffer prealloc_df_in;   // DFlash walk: beg + n_max arrays, int32
++    ggml_cl_buffer prealloc_df_out;  // DFlash walk: ids + counts, int32
+     ggml_cl_buffer prealloc_loop_control_gp;   // 0226: the small pair's gate partials [T <= 8][2][64]
+     ggml_cl_buffer prealloc_fa_partial;   // flash-decoding partial records (split -> merge)
+     ggml_cl_buffer prealloc_kq_xd;   // per-32 scale (float)
+@@ -1562,6 +1564,7 @@ struct ggml_backend_opencl_context {
+     cl_program program_norm;
+     cl_program program_relu;
+     cl_program program_rms_norm;
++    cl_program program_dflash_walk = nullptr;
+     cl_program program_group_norm;
+     cl_program program_rope;
+     cl_program program_rope_apply_f32;
+@@ -1661,6 +1664,7 @@ struct ggml_backend_opencl_context {
+               kernel_geglu_erf_f16, kernel_geglu_quick_f16, kernel_situ_f32;
+     cl_kernel kernel_norm, kernel_norm_mul_add;
+     cl_kernel kernel_rms_norm, kernel_rms_norm_mul;
++    cl_kernel kernel_dflash_walk = nullptr;
+     cl_kernel kernel_rms_norm_mul_add = nullptr;   // fused rms_norm(x)*w + b (residual)
+     cl_kernel kernel_ngpt_slerp = nullptr;         // Dory's nGPT residual update, 7 nodes in one (patch 0114)
+     cl_kernel kernel_ngpt_slerp_slm = nullptr;     // the same with t in local memory (0597, opt-in)
+@@ -8264,6 +8268,30 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+         GGML_LOG_CONT(".");
+     }
+ 
++    // dflash walk: the DFlash2 lattice walk on the device's nextn rows, opt-in at the caller
++    if (backend_ctx->gpu_family == INTEL) {
++#ifdef GGML_OPENCL_EMBED_KERNELS
++        const std::string dflash_src {
++            #include "dflash_walk.cl.h"
++        };
++#else
++        const std::string dflash_src = read_file("dflash_walk.cl");
++#endif
++        cl_program p = build_program_from_source_optional(backend_ctx, dflash_src.c_str(), compile_opts);
++        if (p != nullptr) {
++            cl_int e = CL_SUCCESS;
++            cl_kernel k = clCreateKernel(p, "kernel_dflash_walk", &e);
++            if (e == CL_SUCCESS && k != nullptr) {
++                backend_ctx->program_dflash_walk = p;
++                backend_ctx->kernel_dflash_walk = k;
++            } else {
++                if (k != nullptr) CL_CHECK(clReleaseKernel(k));
++                CL_CHECK(clReleaseProgram(p));
++            }
++        }
++        GGML_LOG_CONT(".");
++    }
++
+     // rms_norm
+     {
+ #ifdef GGML_OPENCL_EMBED_KERNELS
+@@ -32275,6 +32303,9 @@ static void ggml_backend_opencl_get_tensors(const ggml_tensor * const * tensors,
+ static void ggml_backend_opencl_get_tensors_async(const ggml_tensor * const * tensors, void * const * dsts, int n);
+ static bool ggml_backend_opencl_argmax_async(const ggml_tensor * t, int32_t * dst);
+ static void ggml_backend_opencl_get_tensor_slices(const ggml_tensor * tensor, void * data, int64_t i2, int64_t n);
++static bool ggml_backend_opencl_dflash_walk(ggml_backend_t backend, const ggml_tensor * lattice,
++        int n_parts, const int32_t * beg, const int32_t * n_max, int n_rows, int top_k, float p_min,
++        int max_draft, int32_t * out_ids, int32_t * out_count);
+ static void ggml_backend_opencl_exchange_slices(ggml_tensor * a, int64_t sa, ggml_tensor * b, int64_t sb);
+ static void ggml_backend_opencl_adapt_copy(ggml_tensor * dst, int64_t di, const ggml_tensor * src, int64_t si);
+ static void ggml_backend_opencl_adapt_fence(const ggml_tensor * t);
+@@ -32975,6 +33006,9 @@ static void * ggml_backend_opencl_reg_get_proc_address(ggml_backend_reg_t reg, c
+     if (strcmp(name, "ggml_backend_opencl_get_tensor_slices") == 0) {
+         return (void *) ggml_backend_opencl_get_tensor_slices;
+     }
++    if (strcmp(name, "ggml_backend_opencl_dflash_walk") == 0) {
++        return (void *) ggml_backend_opencl_dflash_walk;
++    }
+     if (strcmp(name, "ggml_backend_opencl_lend_write") == 0) {
+         return (void *) ggml_backend_opencl_lend_write;
+     }
+@@ -33997,6 +34031,87 @@ static void ggml_backend_opencl_drain(void) {
+ 
+ // Reads n small plain tensors (not a converted layout) with one wait: an
+ // expert cache's per-layer router ids, read once per decode step.
++// DFlash2's lattice walk on the device: the h_nextn rows of a decode are read in place, one
++// work-group a draft lane, and only the drafted ids and counts cross back to the caller
++// (n_parts * max_draft + n_parts int32). The caller synchronizes the graph's write event first.
++// Returns false where the kernel was not built or the shape/precondition fails, and the caller
++// keeps its host walk.
++static bool ggml_backend_opencl_dflash_walk(ggml_backend_t backend, const ggml_tensor * lattice,
++        int n_parts, const int32_t * beg, const int32_t * n_max, int n_rows, int top_k, float p_min,
++        int max_draft, int32_t * out_ids, int32_t * out_count) {
++    if (backend == nullptr || backend->context == nullptr || lattice == nullptr || lattice->extra == nullptr ||
++        beg == nullptr || n_max == nullptr || out_ids == nullptr || out_count == nullptr) {
++        return false;
++    }
++    ggml_backend_opencl_context * ctx = (ggml_backend_opencl_context *) backend->context;
++    if (ctx->gpu_family != INTEL || ctx->kernel_dflash_walk == nullptr) {
++        return false;
++    }
++    if (lattice->type != GGML_TYPE_F32 || lattice->ne[0] <= 0 || lattice->ne[1] <= 0 ||
++        lattice->ne[2] != 1 || lattice->ne[3] != 1 || lattice->nb[1] != (size_t) lattice->ne[0] * sizeof(float)) {
++        return false;
++    }
++    const int stride = (int) lattice->ne[0];
++    if (n_parts <= 0 || n_rows <= 0 || top_k <= 0 || max_draft <= 0 ||
++        (long long) top_k + (long long) top_k * (long long) top_k > (long long) stride ||
++        (long long) n_parts * (long long) max_draft > (long long) INT32_MAX) {
++        return false;
++    }
++    for (int p = 0; p < n_parts; ++p) {
++        const int b = beg[p];
++        if (b < 0) {
++            continue;
++        }
++        if ((long long) b + (long long) n_rows > (long long) lattice->ne[1]) {
++            return false;
++        }
++    }
++    ggml_tensor_extra_cl * e = (ggml_tensor_extra_cl *) lattice->extra;
++    const cl_ulong off_lat = e->offset + lattice->view_offs;
++    std::vector<int32_t> ins((size_t) n_parts * 2);
++    memcpy(ins.data(), beg, (size_t) n_parts * sizeof(int32_t));
++    memcpy(ins.data() + n_parts, n_max, (size_t) n_parts * sizeof(int32_t));
++    const size_t in_bytes = (size_t) n_parts * 2 * sizeof(int32_t);
++    const size_t ids_bytes = (size_t) n_parts * max_draft * sizeof(int32_t);
++    const size_t cnt_bytes = (size_t) n_parts * sizeof(int32_t);
++    ctx->prealloc_df_in.allocate(ctx->context, in_bytes);
++    ctx->prealloc_df_out.allocate(ctx->context, ids_bytes + cnt_bytes);
++    CL_CHECK(clEnqueueWriteBuffer(ctx->queue, ctx->prealloc_df_in.buffer, CL_TRUE, 0, in_bytes, ins.data(), 0, NULL, NULL));
++    const cl_ulong off_beg = 0, off_nmax = (cl_ulong) n_parts * sizeof(int32_t);
++    const cl_ulong off_ids = 0, off_cnt = (cl_ulong) ids_bytes;
++    cl_mem lb = e->data_device;
++    cl_mem ib = ctx->prealloc_df_in.buffer;
++    cl_mem ob = ctx->prealloc_df_out.buffer;
++    int a_n_parts = n_parts, a_n_rows = n_rows, a_stride = stride, a_top_k = top_k, a_max_draft = max_draft;
++    float a_p_min = p_min;
++    cl_kernel kk = ctx->kernel_dflash_walk;
++    CL_CHECK(clSetKernelArg(kk,  0, sizeof(cl_mem),   &lb));
++    CL_CHECK(clSetKernelArg(kk,  1, sizeof(cl_ulong), &off_lat));
++    CL_CHECK(clSetKernelArg(kk,  2, sizeof(cl_mem),   &ib));
++    CL_CHECK(clSetKernelArg(kk,  3, sizeof(cl_ulong), &off_beg));
++    CL_CHECK(clSetKernelArg(kk,  4, sizeof(cl_ulong), &off_nmax));
++    CL_CHECK(clSetKernelArg(kk,  5, sizeof(cl_mem),   &ob));
++    CL_CHECK(clSetKernelArg(kk,  6, sizeof(cl_ulong), &off_ids));
++    CL_CHECK(clSetKernelArg(kk,  7, sizeof(cl_ulong), &off_cnt));
++    CL_CHECK(clSetKernelArg(kk,  8, sizeof(int),      &a_n_rows));
++    CL_CHECK(clSetKernelArg(kk,  9, sizeof(int),      &a_stride));
++    CL_CHECK(clSetKernelArg(kk, 10, sizeof(int),      &a_top_k));
++    CL_CHECK(clSetKernelArg(kk, 11, sizeof(float),    &a_p_min));
++    CL_CHECK(clSetKernelArg(kk, 12, sizeof(int),      &a_max_draft));
++    CL_CHECK(clSetKernelArg(kk, 13, sizeof(int),      &a_n_parts));
++    size_t gws[1] = { (size_t) n_parts * 16 };
++    size_t lws[1] = { 16 };
++    CL_CHECK(clEnqueueNDRangeKernel(ctx->queue, kk, 1, NULL, gws, lws, 0, NULL, NULL));
++    CL_CHECK(clEnqueueReadBuffer(ctx->queue, ob, CL_TRUE, off_ids, ids_bytes, out_ids, 0, NULL, NULL));
++    CL_CHECK(clEnqueueReadBuffer(ctx->queue, ob, CL_TRUE, off_cnt, cnt_bytes, out_count, 0, NULL, NULL));
++    static std::once_flag taken;
++    std::call_once(taken, [&] {
++        GGML_LOG_WARN("DFLASHWALK-TAKEN parts=%d rows=%d stride=%d top_k=%d max_draft=%d\n", n_parts, n_rows, stride,
++                      top_k, max_draft);
++    });
++    return true;
++}
++
+ static void ggml_backend_opencl_get_tensors(const ggml_tensor * const * tensors, void * const * dsts, int n) {
+     if (n <= 0) {
+         return;
+diff --git a/ggml/src/ggml-opencl/kernels/dflash_walk.cl b/ggml/src/ggml-opencl/kernels/dflash_walk.cl
+new file mode 100644
+index 0000000..ec379de
+--- /dev/null
++++ b/ggml/src/ggml-opencl/kernels/dflash_walk.cl
+@@ -0,0 +1,91 @@
++// DFlash2's lattice walk on the device: one work-group a draft lane, 16 lanes
++// in a sub-group. A row of the lattice is `stride` floats: the first top_k are
++// the candidate token ids, then top_k transition rows of top_k scores. Row 0 is
++// the anchor's and is skipped; from row 1 on the pick is the argmax of the
++// transition row of the previous pick (lowest index on a tie, the host walk's
++// std::max_element rule), stopped before drafting a pick whose softmax mass is
++// below p_min. The output is the drafted ids and their count, at most max_draft
++// and n_max_arr[part] each.
++__attribute__((intel_reqd_sub_group_size(16)))
++kernel void kernel_dflash_walk(
++        global const float * lattice,
++        ulong off_lat,
++        global const int   * ins,
++        ulong off_beg,
++        ulong off_nmax,
++        global int         * outs,
++        ulong off_ids,
++        ulong off_cnt,
++        int n_rows,
++        int stride,
++        int top_k,
++        float p_min,
++        int max_draft,
++        int n_parts)
++{
++    const int part = (int) get_group_id(0);
++    if (part >= n_parts) {
++        return;
++    }
++    const int lane = (int) get_sub_group_local_id();
++    global const int * beg_arr  = (global const int *) ((global const char *) ins + off_beg);
++    global const int * nmax_arr = (global const int *) ((global const char *) ins + off_nmax);
++    const int b    = beg_arr[part];
++    const int nmax = min(nmax_arr[part], max_draft);
++
++    global const int * out_ids = (global const int *) ((global const char *) outs + off_ids) + (ulong) part * (ulong) max_draft;
++    global int * out_count = (global int *) ((global const char *) outs + off_cnt) + part;
++
++    if (b < 0 || nmax <= 0 || top_k <= 0 || top_k + top_k * top_k > stride) {
++        if (lane == 0) {
++            out_count[0] = 0;
++        }
++        return;
++    }
++
++    global const float * base = (global const float *) ((global const char *) lattice + off_lat)
++                              + (ulong) b * (ulong) stride;
++
++    int pred  = 0;
++    int count = 0;
++
++    for (int i = 1; i < n_rows && count < nmax; ++i) {
++        global const float * row    = base + (ulong) i * (ulong) stride;
++        global const float * scores = row + top_k + pred * top_k;
++
++        // the local best over the lane's strided indices; a tie keeps the lower index
++        float best_v = -INFINITY;
++        int   best_j = top_k;
++        for (int j = lane; j < top_k; j += 16) {
++            const float v = scores[j];
++            if (v > best_v || (v == best_v && j < best_j)) {
++                best_v = v;
++                best_j = j;
++            }
++        }
++        const float gmax = sub_group_reduce_max(best_v);
++        const int   cand = (best_v == gmax) ? best_j : top_k;
++        const int   best = sub_group_reduce_min(cand);
++
++        if (p_min > 0.0f) {
++            float lsum = 0.0f;
++            for (int j = lane; j < top_k; j += 16) {
++                lsum += exp(scores[j] - gmax);
++            }
++            const float sum = sub_group_reduce_add(lsum);
++            if (1.0f / sum < p_min) {
++                break;
++            }
++        }
++
++        if (lane == 0) {
++            out_ids[count] = (int) row[best];
++        }
++        ++count;
++        pred = best;
++    }
++
++    if (lane == 0) {
++        out_count[0] = count;
++    }
++}
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index bd4fe01..f87d318 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -2638,6 +2638,35 @@ bool llama_context::set_h_nextn_rows(int64_t row0, int64_t n_rows, const float *
+     return true;
+ }
+ 
++bool llama_context::dflash_walk_dev(int32_t n_parts, const int32_t * beg, const int32_t * n_max, int n_rows, int top_k,
++                                    float p_min, int max_draft, int32_t * out_ids, int32_t * out_count) {
++    if (h_nextn_dev == nullptr || !cparams.embeddings_nextn_dev || h_nextn_dev_dev == nullptr || h_nextn_backend == nullptr ||
++        beg == nullptr || n_max == nullptr || out_ids == nullptr || out_count == nullptr) {
++        return false;
++    }
++    if (n_parts <= 0 || n_rows <= 0 || top_k <= 0 || max_draft <= 0 || h_nextn_dev->ne[0] <= 0 ||
++        (long long) top_k + (long long) top_k * (long long) top_k > (long long) h_nextn_dev->ne[0]) {
++        return false;
++    }
++    const ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(h_nextn_dev_dev);
++    if (reg == nullptr) {
++        return false;
++    }
++    typedef bool (*dflash_walk_fn)(ggml_backend_t, const ggml_tensor *, int, const int32_t *, const int32_t *, int, int,
++                                   float, int, int32_t *, int32_t *);
++    const dflash_walk_fn fn = (dflash_walk_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_opencl_dflash_walk");
++    if (fn == nullptr) {
++        return false;
++    }
++    // the graph queued the h_nextn device writes asynchronously; wait for the last one before the walk reads
++    if (ev_h_nextn_written_recorded) {
++        ggml_backend_event_synchronize(ev_h_nextn_written.get());
++    } else {
++        synchronize();
++    }
++    return fn(h_nextn_backend, h_nextn_dev, n_parts, beg, n_max, n_rows, top_k, p_min, max_draft, out_ids, out_count);
++}
++
+ bool llama_context::set_ctx_state_src(llama_context * ctx_src) {
+     if (cparams.ctx_state_src != ctx_src) {
+         sched_need_reserve = true;
+@@ -6332,6 +6361,11 @@ bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {
+     return ctx->set_ctx_state_src(ctx_src);
+ }
+ 
++bool llama_dflash_walk_dev(llama_context * ctx, int32_t n_parts, const int32_t * beg, const int32_t * n_max, int n_rows,
++                           int top_k, float p_min, int max_draft, int32_t * out_ids, int32_t * out_count) {
++    return ctx->dflash_walk_dev(n_parts, beg, n_max, n_rows, top_k, p_min, max_draft, out_ids, out_count);
++}
++
+ void llama_set_embeddings_layer_inp_dev(llama_context * ctx, bool value) {
+     ctx->set_embeddings_layer_inp_dev(value);
+ }
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 790f738..e249a3b 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -129,6 +129,9 @@ struct llama_context {
+     ggml_tensor * get_layer_inp_dev() const { return layer_inp_dev; }
+     ggml_tensor * get_h_nextn_dev()   const { return h_nextn_dev; }
+ 
++    bool dflash_walk_dev(int32_t n_parts, const int32_t * beg, const int32_t * n_max, int n_rows, int top_k,
++                         float p_min, int max_draft, int32_t * out_ids, int32_t * out_count);
++
+     llama_token * get_sampled_tokens() const;
+     llama_token   get_sampled_token_ith(int32_t idx);
+ 
+diff --git a/src/llama-ext.h b/src/llama-ext.h
+index c58976f..565ed08 100644
+--- a/src/llama-ext.h
++++ b/src/llama-ext.h
+@@ -280,3 +280,11 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
+ 
+ // each sequence is paired with an unconditional one at n_seq_max / 2 + seq_id, in a unified KV cache
+ LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * model);
++
++// DFlash2's lattice walk over the h_nextn device buffer (llama_set_embeddings_nextn_dev(true)):
++// one work-group a draft lane, the drafted ids and their counts copied back (n_parts*max_draft + n_parts int32).
++// beg[k] is the batch row the lane's block starts at (< 0 skips), n_max[k] its draft cap; n_rows the block
++// length. Returns false where the device walk is unavailable or the lattice precondition fails; the caller
++// then keeps its host walk. Precondition: top_k + top_k^2 <= n_embd of the lattice.
++LLAMA_API bool llama_dflash_walk_dev(struct llama_context * ctx, int32_t n_parts, const int32_t * beg,
++        const int32_t * n_max, int n_rows, int top_k, float p_min, int max_draft, int32_t * out_ids, int32_t * out_count);
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 2a8655a..16a12f3 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -378,6 +378,15 @@ if (GGML_OPENCL AND NOT GGML_BACKEND_DL)
+     set_tests_properties(test-opencl-get-rows-route PROPERTIES LABELS unit)
+ endif()
+ 
++# the DFlash2 lattice walk (0600): the backend's proc over a device lattice against the host walk's
++# rule, the tie's lowest index, the p_min stop, the skipped lane and the refusals. Skips without a card.
++if (GGML_OPENCL AND NOT GGML_BACKEND_DL)
++    add_executable(test-opencl-dflash-walk test-opencl-dflash-walk.cpp)
++    target_link_libraries(test-opencl-dflash-walk PRIVATE ggml ggml-base ggml-cpu)
++    add_test(NAME test-opencl-dflash-walk COMMAND $<TARGET_FILE:test-opencl-dflash-walk>)
++    set_tests_properties(test-opencl-dflash-walk PROPERTIES LABELS unit)
++endif()
++
+ # the DPAS flash-attention prompt kernels' head-size answer (ggml-opencl-fa-dpas-route.h): the
+ # entry a call's head size takes, which entries the startup builds and which carry the FA_CARRY,
+ # quantized and GQA decode forms, the kernel's own arithmetic at head 64 and a text audit of the
+diff --git a/tests/test-opencl-dflash-walk.cpp b/tests/test-opencl-dflash-walk.cpp
+new file mode 100644
+index 0000000..decd50e
+--- /dev/null
++++ b/tests/test-opencl-dflash-walk.cpp
+@@ -0,0 +1,136 @@
++// The OpenCL DFlash2 lattice walk (patch 0600): the backend's proc over a device-resident lattice
++// against the host walk's rule on synthetic lattices - the picks, a tie's lowest index, the p_min
++// stop, a skipped lane, and the refusals (the selector's precondition, a block past the buffer).
++#include "ggml.h"
++#include "ggml-backend.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <vector>
++
++typedef bool (*walk_fn)(ggml_backend_t, const ggml_tensor *, int, const int32_t *, const int32_t *, int, int, float,
++                        int, int32_t *, int32_t *);
++
++static std::vector<int> walk_ref(const float * rows, int n_rows, int stride, int top_k, float p_min, int n_max) {
++    std::vector<int> out;
++    if (rows == nullptr || top_k <= 0 || n_max <= 0 ||
++        static_cast<size_t>(top_k) + static_cast<size_t>(top_k) * static_cast<size_t>(top_k) > static_cast<size_t>(stride)) {
++        return out;
++    }
++    const size_t k = static_cast<size_t>(top_k);
++    size_t pred = 0;
++    for (size_t i = 1; i < static_cast<size_t>(n_rows) && static_cast<int>(out.size()) < n_max; ++i) {
++        const float * row = rows + i * stride;
++        const float * scores = row + k + pred * k;
++        pred = static_cast<size_t>(std::max_element(scores, scores + k) - scores);
++        if (p_min > 0.0f) {
++            float sum = 0.0f;
++            for (size_t j = 0; j < k; ++j) sum += std::exp(scores[j] - scores[pred]);
++            if (1.0f / sum < p_min) break;
++        }
++        out.push_back(static_cast<int>(row[pred]));
++    }
++    return out;
++}
++
++static void fill_lattice(std::vector<float> & data, int total_rows, int stride, int top_k, bool tie_row2) {
++    std::fill(data.begin(), data.end(), 0.0f);
++    for (int i = 0; i < total_rows; ++i) {
++        // the id row of block position i is i % 5; rows 0 and 5 are the two blocks' anchors
++        const int pos = i % 5;
++        for (int j = 0; j < top_k; ++j) {
++            data[i * stride + j] = static_cast<float>(pos * 100 + j);
++        }
++        for (int pred = 0; pred < top_k; ++pred) {
++            for (int j = 0; j < top_k; ++j) {
++                float v = static_cast<float>((i * 13 + pred * 5 + j * 3) % 9) / 4.0f;
++                if (tie_row2 && pos == 2) v = 1.0f;   // every candidate of a transition row ties
++                data[i * stride + top_k + pred * top_k + j] = v;
++            }
++        }
++    }
++}
++
++int main(void) {
++    ggml_backend_dev_t dev = nullptr;
++    ggml_backend_reg_t reg = nullptr;
++    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
++        ggml_backend_dev_t d = ggml_backend_dev_get(i);
++        ggml_backend_reg_t r = ggml_backend_dev_backend_reg(d);
++        if (r != nullptr && ggml_backend_reg_name(r) != nullptr && std::strcmp(ggml_backend_reg_name(r), "OpenCL") == 0) {
++            dev = d; reg = r; break;
++        }
++    }
++    if (dev == nullptr || reg == nullptr) {
++        printf("dflash-walk: no OpenCL device, skipped\n");
++        return 0;
++    }
++    walk_fn fn = (walk_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_opencl_dflash_walk");
++    if (fn == nullptr) {
++        printf("dflash-walk: no walk proc (kernel not built), skipped\n");
++        return 0;
++    }
++    const int stride = 32, top_k = 4, max_draft = 7, n_rows = 5, n_parts = 2, total_rows = 10;
++    ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
++    if (backend == nullptr) {
++        printf("dflash-walk: backend init failed\n");
++        return 1;
++    }
++    ggml_init_params params = { ggml_tensor_overhead(), nullptr, true };
++    ggml_context * ctx = ggml_init(params);
++    ggml_tensor * lattice = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, stride, total_rows);
++    ggml_set_name(lattice, "lattice");
++    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_dev_buffer_type(dev));
++    if (buf == nullptr) {
++        printf("dflash-walk: allocation failed\n");
++        return 1;
++    }
++    std::vector<float> data((size_t) stride * total_rows), tie_data((size_t) stride * total_rows);
++    fill_lattice(data, total_rows, stride, top_k, false);
++    fill_lattice(tie_data, total_rows, stride, top_k, true);
++    ggml_backend_tensor_set(lattice, data.data(), 0, data.size() * sizeof(float));
++
++    int failures = 0;
++    auto check = [&](const char * name, const std::vector<float> & lat, int32_t pmin_k, float p_min, int nmx,
++                     bool expect_refusal, int bad_beg) {
++        ggml_backend_tensor_set(lattice, lat.data(), 0, lat.size() * sizeof(float));
++        const int32_t beg[2] = { bad_beg >= 0 ? bad_beg : 0, -1 };
++        const int32_t nmax[2] = { nmx, 0 };
++        std::vector<int32_t> ids((size_t) n_parts * max_draft, -7), cnt(n_parts, -7);
++        const bool ok = fn(backend, lattice, n_parts, beg, nmax, n_rows, pmin_k, p_min, max_draft, ids.data(), cnt.data());
++        if (expect_refusal) {
++            if (ok) { printf("dflash-walk %s: expected a refusal\n", name); ++failures; }
++            return;
++        }
++        if (!ok) { printf("dflash-walk %s: the walk was refused\n", name); ++failures; return; }
++        const std::vector<int> ref = walk_ref(lat.data(), n_rows, stride, pmin_k, p_min, nmx);
++        if (cnt[0] != (int32_t) ref.size() || cnt[1] != 0) {
++            printf("dflash-walk %s: count %d (lane 1 %d), expected %zu\n", name, cnt[0], cnt[1], ref.size());
++            ++failures; return;
++        }
++        for (size_t j = 0; j < ref.size(); ++j) {
++            if (ids[j] != ref[j]) {
++                printf("dflash-walk %s: id %zu = %d, expected %d\n", name, j, ids[j], ref[j]);
++                ++failures; return;
++            }
++        }
++    };
++
++    check("greedy", data, top_k, 0.0f, max_draft, false, -1);
++    check("budget", data, top_k, 0.0f, 3, false, -1);
++    check("min-p", data, top_k, 0.95f, max_draft, false, -1);
++    check("ties", tie_data, top_k, 0.0f, max_draft, false, -1);
++    // the selector's precondition: top_k + top_k^2 <= stride (6 + 36 > 32)
++    check("precondition", data, 6, 0.0f, max_draft, true, -1);
++    // a block whose rows run past the lattice's buffer
++    check("row bound", data, top_k, 0.0f, max_draft, true, 7);
++
++    ggml_backend_buffer_free(buf);
++    ggml_free(ctx);
++    ggml_backend_free(backend);
++    printf("dflash-walk: %d checks, %d failed\n", 6, failures);
++    return failures == 0 ? 0 : 1;
++}

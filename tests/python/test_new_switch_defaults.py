@@ -35,6 +35,10 @@ PINS = {
                                      'argmax_dev_ = e != nullptr && std::atoi(e) != 0;', 0),
     "ARCINT_DFLASH_DEFER_INJECT": (DFLASH,
                                    'defer_inject_ = defer_env != nullptr && std::atoi(defer_env) != 0;', 0),
+    "ARCINT_DFLASH_WALK": (DFLASH,
+                           'bool want_walk = walk_env != nullptr && std::atoi(walk_env) != 0;', 0),
+    "ARCINT_DFLASH_WALK_CHECK": (DFLASH,
+                                 'bool want_walk_check = walk_chk_env != nullptr && std::atoi(walk_chk_env) != 0;', 0),
 }
 
 # the llama.cpp switches this release adds, pinned the same way in the patch text that carries them

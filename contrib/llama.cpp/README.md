@@ -16196,3 +16196,12 @@ fusions and two model fixes, and four levers of the speculative verify of a deco
   Both default off, both with a `_CHECK=1` byte gate against the base launches (`HCPOSTRINV-CHECK`, `HCPREQ8-CHECK`, abort on
   a difference); catalogue rows `hc_post_rinv` and `hc_pre_q8_1`, gate is `test-backend-ops` `DSV4_HC_POST` (one token,
   2048 and 128 columns) and `DSV4_HC_PRE` (Q8_0 up, Q6_K product, 256 columns) against the CPU reference. `code`.
+- 0600-opencl-dflash-walk.patch: DFlash2's lattice walk on the device, two-sided with the serving edit. The OpenCL backend builds
+  `kernel_dflash_walk` (one work-group a draft lane, 16-wide sub-group: argmax of the previous pick's transition row, lowest
+  index on ties, the p_min softmax mass stop, at most n_max_arr/max_draft picks) and exports the proc
+  `ggml_backend_opencl_dflash_walk`; the pinned llama.cpp grows `llama_dflash_walk_dev`, which waits the h_nextn write event
+  and calls the proc over `h_nextn_dev` with only beg/n_max in and drafted ids/counts back (`DFLASHWALK-TAKEN`). Precondition
+  `top_k + top_k^2 <= stride`, block rows inside the buffer; returns false otherwise and the caller keeps the host walk.
+  `ARCINT_DFLASH_WALK` (default 0) is the serving switch, `ARCINT_DFLASH_WALK_CHECK=1` compares the ids with the host walk on
+  the same rows at tolerance 0 (`DFLASHWALK-CHECK`, abort on a difference). Gate: `test-opencl-dflash-walk` over a device
+  lattice against the host rule (greedy, budget, p_min, ties, skipped lane, precondition and row-bound refusals). `code`.
