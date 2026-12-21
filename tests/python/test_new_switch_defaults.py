@@ -59,6 +59,8 @@ PATCH_PINS = {
                                    'getenv("GGML_OPENCL_KQ_MM_ID_Q4K_I8"); return e != nullptr && atoi(e) != 0; }();'),
     "GGML_OPENCL_GET_ROWS_NVFP4": ("0599-*.patch",
                                    'getenv("GGML_OPENCL_GET_ROWS_NVFP4"); return e != nullptr && atoi(e) != 0; }();'),
+    "GGML_OPENCL_NVFP4_MM": ("0601-*.patch",
+                             'getenv("GGML_OPENCL_NVFP4_MM"); return e != nullptr && atoi(e) != 0; }();'),
     "GGML_OPENCL_NGPT_SLERP_SLM": ("0597-*.patch",
                                    'getenv("GGML_OPENCL_NGPT_SLERP_SLM"); return e != nullptr && atoi(e) != 0; }();'),
     "GGML_OPENCL_HC_POST_RINV": ("0598-*.patch",

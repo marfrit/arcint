@@ -94,6 +94,7 @@ fall back to the base chain otherwise, and carry a `_CHECK` arm that compares th
 launches at tolerance 0.
 
 NEW (OpenCL, opt-in): NVFP4 `GET_ROWS` runs on the card (`GGML_OPENCL_GET_ROWS_NVFP4`, 0599): a 64-value
+- `0601` (default off, `GGML_OPENCL_NVFP4_MM=1`): NVFP4 `MUL_MAT` and `MUL_MAT_ID` kernels (`mul_mm_nvfp4.cl`, matching `0599` UE4M3/E2M1 math; `_CHECK=1` GEMM-vs-matvec gate; test-backend-ops cases included). Card row owed.
 block decoded as ggml's `dequantize_row_nvfp4` does, so a drafter whose weights are that type stops reading its
 rows on the CPU. The kernel indexes every drawn row through the id tensor's three dimensions and strides and
 every destination slice through its own, so a slice batch over dims 2 and 3 is written whole; the switch is read once
