@@ -16176,3 +16176,7 @@ fusions and two model fixes, and four levers of the speculative verify of a deco
   the wide tile's staging, DPAS and stores. `GGML_OPENCL_MUL_MM_ID_IQ3_S_WIDE` (default 0) takes it after the narrow arm's own gates; the wide program builds
   when the shared `GGML_OPENCL_KQ_MM_ID_I8_WIDE` or this switch asks, so IQ4_NL's arm is not moved. Gate: test-backend-ops' four IQ3_S cases at 640 rows,
   K 2560, 512 and 2,048 tokens against the CPU reference. `code`.
+- 0595-opencl-iq3s-2d-expert-arm.patch: IQ3_S on 0267's route-packed 2D-block expert arm: the narrow IQ3_S super-block decode inside the 2D loop's macros.
+  `GGML_OPENCL_MUL_MM_ID_IQ3_S_2D` (default 0) is the switch; K a multiple of 256 and rows a multiple of 16, stored planes only, the i8 arm's own
+  gates; with the switch on the program also carries the grid table the decode reads. Gate: test-backend-ops' IQ3_S case at 1,536 rows, K 2,560,
+  128 experts, 64 tokens against the CPU reference. `code`.

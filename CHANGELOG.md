@@ -51,6 +51,9 @@ verify's injection waits for the target's `accept()` - the anchor plus the accep
 cut - so a rejected draft row never enters the drafter's context. A rejected-row condition warns with the row count
 and the drafter keeps its rows: it never ends a request.
 
+NEW (OpenCL, opt-in): IQ3_S on the route-packed 2D-block expert arm (`GGML_OPENCL_MUL_MM_ID_IQ3_S_2D`, 0595): the
+narrow IQ3_S decode in the 2D loop, K a multiple of 256; off, gated by test-backend-ops' IQ3_S case.
+
 NEW (OpenCL, opt-in): IQ3_S's prompt arm on the wide int8 tile (`GGML_OPENCL_MUL_MM_ID_IQ3_S_WIDE`, 0594): the
 512-column band the IQ4_NL arm has, for the Flash-Next experts' default quant; off, gated by test-backend-ops'
 IQ3_S cases at the served shapes against the CPU reference.

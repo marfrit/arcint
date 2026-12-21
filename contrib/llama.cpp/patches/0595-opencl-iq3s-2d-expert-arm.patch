@@ -1,0 +1,250 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sun, 21 Dec 2026 14:05:00 +0100
+Subject: [PATCH] opencl: IQ3_S on the route-packed 2D-block expert arm
+
+0267's 2D-block arm (the route-packed int8 activations read by 2D block loads, a work-group a
+(route tile, row band)) served IQ4_NL and Q8_0; IQ3_S's prompt products kept the narrow tile. This is
+IQ3_S's form of that loop: the narrow kernel's super-block decode, lane by lane (the 110-byte
+super-block plane, the two-half scale byte, the grid index bytes, the sign bytes and qh through
+kq_i8_decode_iq3s), inside the same macros the IQ4_NL and Q8_0 loops use, so the tile, the route,
+the activation pack and the stores are the arm's own.
+
+GGML_OPENCL_MUL_MM_ID_IQ3_S_2D is the switch and it ships off. Its super-blocks are 256 weights, so K
+must be a multiple of that (the shared shape gate allows 32); the other gates are the i8 arm's - the
+iq3_s format list, the 32-pair route, the quantizer - and the planes must be the card's stored planes,
+not an expert cache's or a USM bank's. The program is built when the shared
+GGML_OPENCL_KQ_MM_ID_I8_2D asks for its own arms or when this switch asks; with the switch on (and
+only then) the program also carries the grid table the IQ3_S decode reads, so the IQ4_NL program's
+text is unchanged for every start that does not ask. The gate is test-backend-ops' new IQ3_S case
+(1,536 rows, K 2,560, 128 experts top-8, 64 tokens) against the CPU reference.
+
+Co-Authored-By: pi qwenplan/deepseek-v4.1-flash <noreply@example.invalid>
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp            | 135 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++--------
+ ggml/src/ggml-opencl/kernels/mul_mm_id_i8_2d.cl | 50 ++++++++++++++++++++++++++++++++++++++++++++++++++
+ tests/test-backend-ops.cpp                      | 3 +++
+ files | 135 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 127 insertions(+), 8 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index fa1040d..4c268e2 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -2080,6 +2080,7 @@ struct ggml_backend_opencl_context {
+     // the activation (kq_id2d, keyed as kq_id8: the tensor, its buffer, offset and size, the graph count), the stamp of
+     // the route whose order they are in, and the output strides the offsets were made with.
+     cl_kernel kernel_mul_mm_id2d_iq4_nl = nullptr;
++    cl_kernel kernel_mul_mm_id_iq3_s_i8_2d = nullptr;   // 0595: IQ3_S on the route-packed 2D-block arm (its own switch, off)
+     cl_kernel kernel_mul_mm_id2d_q8_0   = nullptr;
+     cl_kernel kernel_id2d_pack          = nullptr;
+     int       id2d_max_sg               = 0;
+@@ -4189,7 +4190,11 @@ static void ggml_cl_q8_2d_build(ggml_backend_opencl_context * backend_ctx, const
+ // kernel_id2d_probe is run once and read back: what the built program itself answers for its options, so a red build
+ // proves that its option reached the program (groups(15) is 2, and 1 under KQ_ID2D_RED=4).
+ static void ggml_cl_id2d_build(ggml_backend_opencl_context * backend_ctx, const std::string & compile_opts, bool sg8) {
+-    if (ggml_cl_id2d_asked() == 0) {
++    // 0595: the IQ3_S arm is asked for by its own switch and shares this program; the program carries the
++    // IQ3_S grid table (mul_mm_kq_f16.cl) only when that switch is on, so the IQ4_NL program is the text it
++    // was before for every start that does not ask for IQ3_S
++    static const bool q3s_asked = [] { const char * e = getenv("GGML_OPENCL_MUL_MM_ID_IQ3_S_2D"); return e != nullptr && atoi(e) != 0; }();
++    if (ggml_cl_id2d_asked() == 0 && !q3s_asked) {
+         return;
+     }
+     auto not_built = [] {
+@@ -4218,8 +4223,19 @@ static void ggml_cl_id2d_build(ggml_backend_opencl_context * backend_ctx, const
+     }
+     const char * xo = getenv("GGML_OPENCL_KQ_ID2D_OPTS");
+     const bool   has_xo = xo != nullptr && xo[0] != 0;
+-    const std::string opts = compile_opts + " -cl-intel-256-GRF-per-thread" + (has_xo ? std::string(" ") + xo : std::string());
+-    const std::string prog_src = inc_src + cl_src;
++    const std::string opts = compile_opts + " -cl-intel-256-GRF-per-thread" + (has_xo ? std::string(" ") + xo : std::string()) +
++                             (q3s_asked ? " -DSG=16 -DGGML_OPENCL_IQ3S_2D=1" : std::string());
++    std::string prog_src = inc_src + cl_src;
++    if (q3s_asked) {
++#ifdef GGML_OPENCL_EMBED_KERNELS
++        const std::string mm_src {
++            #include "mul_mm_kq_f16.cl.h"
++        };
++#else
++        const std::string mm_src = read_file("mul_mm_kq_f16.cl");
++#endif
++        prog_src = inc_src + mm_src + cl_src;   // the IQ3_S decode reads the grid table that file carries
++    }
+     cl_program p = build_program_from_source_optional(backend_ctx, prog_src.c_str(), opts);
+     if (p == nullptr) {
+         not_built();
+@@ -4264,6 +4280,16 @@ static void ggml_cl_id2d_build(ggml_backend_opencl_context * backend_ctx, const
+         }
+     }
+     CL_CHECK(clReleaseKernel(k[3]));
++    if (q3s_asked) {
++        cl_int e3 = CL_SUCCESS;
++        cl_kernel k3 = clCreateKernel(p, "kernel_mul_mm_id_iq3_s_i8_2d", &e3);
++        if (e3 == CL_SUCCESS) {
++            backend_ctx->kernel_mul_mm_id_iq3_s_i8_2d = k3;
++        } else {
++            ggml_cl_downgrade("path=fallback reason=%s what=%s", "not-built", "iq3s_2d"),
++                GGML_LOG_WARN("ggml_opencl: the IQ3_S 2D-block kernel is not built; the other 2D arms stay\n");
++        }
++    }
+     CL_CHECK(clReleaseProgram(p));
+     backend_ctx->kernel_mul_mm_id2d_iq4_nl = k[0];
+     backend_ctx->kernel_mul_mm_id2d_q8_0   = k[1];
+@@ -60075,6 +60101,15 @@ static void ggml_cl_mul_mat_id_id2d(ggml_backend_opencl_context * backend_ctx, c
+     const int ne11 = (int) src1->ne[1], ne12 = (int) src1->ne[2];
+     const int n_used = (int) ids->ne[0], n_tok = (int) ids->ne[1];
+     const bool iq4 = src0->type == GGML_TYPE_IQ4_NL;
++    // 0595: IQ3_S's weight planes are its stored 110-byte super-blocks (a byte buffer the kernel indexes
++    // itself), so the kernel gets that buffer and its offset in place of the IQ4_NL code/scale pair
++    const bool iq3s = src0->type == GGML_TYPE_IQ3_S;
++    cl_ulong offq3 = 0;
++    if (iq3s) {
++        const ggml_tensor * soa0 = src0->view_src != nullptr ? src0->view_src : src0;
++        ggml_tensor_extra_cl * e0 = (ggml_tensor_extra_cl *) soa0->extra;
++        offq3 = e0->offset + 0;
++    }
+     const kq_id2d_plan_t plan = kq_id2d_plan(ne00, n_expert, n_used, n_tok);
+     const int tile = plan.tile, n_pairs = (int) plan.n_pairs, max_tiles = (int) plan.max_tiles, tp = (int) plan.tp;
+     ggml_tensor_extra_cl * extra1 = (ggml_tensor_extra_cl *) src1->extra;
+@@ -60181,9 +60216,9 @@ static void ggml_cl_mul_mat_id_id2d(ggml_backend_opencl_context * backend_ctx, c
+     // (every expert's rows), the packed codes with their padding rows, the scales to the pitch's end, the offsets,
+     // the route and dst.
+     const int    n_rows = n_expert * ne01;
+-    const size_t pitch  = iq4 ? (size_t) ne00 / 2 : (size_t) ne00;
++    const size_t pitch  = iq3s ? (size_t) (ne00 / 256) * 110 : iq4 ? (size_t) ne00 / 2 : (size_t) ne00;
+     ggml_cl_bounds("op=MUL_MAT_ID id2d", "q",      wq, (size_t) n_rows * pitch);
+-    ggml_cl_bounds("op=MUL_MAT_ID id2d", "d",      wd, (size_t) n_rows * n32 * sizeof(cl_half));
++    if (!iq3s) ggml_cl_bounds("op=MUL_MAT_ID id2d", "d",      wd, (size_t) n_rows * n32 * sizeof(cl_half));
+     ggml_cl_bounds("op=MUL_MAT_ID id2d", "xq",     backend_ctx->prealloc_kq_id2d_q.buffer, (size_t) xq_rows * ne00);
+     ggml_cl_bounds("op=MUL_MAT_ID id2d", "xd",     backend_ctx->prealloc_kq_id2d_d.buffer, (size_t) plan.xd_count * sizeof(float));
+     ggml_cl_bounds("op=MUL_MAT_ID id2d", "oo",     backend_ctx->prealloc_kq_id2d_o.buffer, (size_t) n_pairs * sizeof(cl_ulong));
+@@ -60193,7 +60228,11 @@ static void ggml_cl_mul_mat_id_id2d(ggml_backend_opencl_context * backend_ctx, c
+                    (size_t) offsetd + (size_t) (n_tok - 1) * nb2 + (size_t) (n_used - 1) * nb1 + (size_t) ne01 * sizeof(float));
+     cl_uint a = 0;
+     CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &wq));
+-    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &wd));
++    if (iq3s) {
++        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &offq3));
++    } else {
++        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &wd));
++    }
+     CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &backend_ctx->prealloc_kq_id2d_q.buffer));
+     CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &backend_ctx->prealloc_kq_id2d_d.buffer));
+     CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &backend_ctx->prealloc_kq_id2d_o.buffer));
+@@ -60213,8 +60252,8 @@ static void ggml_cl_mul_mat_id_id2d(ggml_backend_opencl_context * backend_ctx, c
+     size_t local_work_size[]  = { wgn, 1, 1 };
+     backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
+     // the proof of reach: one TAKEN line a process a weight type, at the arm's first launch of that type
+-    static std::once_flag taken[2];
+-    std::call_once(taken[iq4 ? 0 : 1], [&] {
++    static std::once_flag taken[3];
++    std::call_once(taken[iq3s ? 2 : iq4 ? 0 : 1], [&] {
+         GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT_ID type=%s path=id2d tile=32 skip=1\n", ggml_type_name(src0->type));
+     });
+ }
+@@ -60981,6 +61020,36 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
+                               kq_id2d_reason(id2d_v));
+         }
+     }
++    // 0595: IQ3_S on the route-packed 2D-block arm, its own switch. Its super-blocks are 256 weights, so K
++    // must be a multiple of 256 and the rows a multiple of 16; the other gates are the i8 arm's own (iq3_s
++    // in its format list, the 32-pair route, the quantizer) - under them the store planes are on the card.
++    {
++        static const bool q3d_asked = [] { const char * e = getenv("GGML_OPENCL_MUL_MM_ID_IQ3_S_2D"); return e != nullptr && atoi(e) != 0; }();
++        if (q3d_asked) {
++            const ggml_tensor * q3d_w = src0->view_src != nullptr ? src0->view_src : src0;
++            const bool q3d_host = ((ggml_backend_opencl_buffer_context *) q3d_w->buffer->context)->usm != nullptr;
++            const int  q3d_built = backend_ctx->kernel_mul_mm_id_iq3_s_i8_2d != nullptr && backend_ctx->kernel_id2d_pack != nullptr &&
++                                   backend_ctx->kernel_moe_route_tiles != nullptr && backend_ctx->kernel_kq_mm_id_quant_i8 != nullptr;
++            const ggml_tensor_extra_cl * q3d_e = ti == 10 && !cache_src && !q3d_host ? (const ggml_tensor_extra_cl *) q3d_w->extra : nullptr;
++            const int  q3d_align = q3d_e != nullptr ? ggml_cl_id2d_geometry(backend_ctx, q3d_e->data_device, false, ne00) : 0;
++            const int  q3d_v = kq_id2d_refusal(1, i8_short ? 1 : 0, backend_ctx->kq_mm_sg, i8 ? 1 : 0, q3d_built ? 1 : 0,
++                                               (cache_src || q3d_host) ? 1 : 0, ti == 10 ? 1 : 0, q3d_align,
++                                               (long) ne00, (long) ne01, n_expert, n_used, ne11, n_tok);
++            // IQ3_S's own extra: K a multiple of its super-block (256), not the 32 the shared gate allows
++            const bool q3d_k256 = ne00 % 256 == 0;
++            if (q3d_v == KQ_ID2D_OK && q3d_k256 && ggml_cl_kq_as_stored(GGML_TYPE_IQ3_S)) {
++                GGML_ASSERT(ne12 == n_tok && src1->ne[3] == 1 && src0->ne[3] == 1);
++                GGML_ASSERT(ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && src0->view_offs == 0);
++                ggml_cl_mul_mat_id_id2d(backend_ctx, backend_ctx->kernel_mul_mm_id_iq3_s_i8_2d, q3d_e->data_device, nullptr,
++                                        src0, src1, ids, dst);
++                return true;
++            }
++            if (kq_id2d_logged(q3d_v)) {
++                ggml_cl_downgrade("op=MUL_MAT_ID type=iq3_s path=%s reason=%s what=iq3s_2d",
++                                  kq_i8_arm_path(gemm ? 1 : 0, ids8 ? 1 : 0, id2 ? 1 : 0), kq_id2d_reason(q3d_v));
++            }
++        }
++    }
+     if (i8) {
+         if (i8_tile == 64) {
+             i8_kernel = w64;
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mm_id_i8_2d.cl b/ggml/src/ggml-opencl/kernels/mul_mm_id_i8_2d.cl
+index 27265ed..c7f802f 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mm_id_i8_2d.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mm_id_i8_2d.cl
+@@ -438,3 +438,50 @@ kernel void kernel_mul_mm_id2d_iq4_nl_i8(global const uchar * q, global const ha
+     ID2D_RUN(ID2D_IQ4_LOOP)
+     ID2D_EPILOGUE
+ }
++
++// 0595: IQ3_S's route-packed 2D-block arm: the same tile and the same route as 0267's IQ4_NL arm, with
++// the IQ3_S super-block decode in its weight loop. IQ3_S super-blocks are 256 weights (so K is a multiple
++// of 256 for this arm), a lane reads its row's 110-byte super-block planes (the decode of the narrow
++// kernel_mul_mm_id_iq3_s_i8: the two-half scale byte, the grid index bytes, the sign bytes and qh) and
++// the activation comes from the route's packed int8 rows, as IQ4_NL's. It is asked for by its own switch,
++// GGML_OPENCL_MUL_MM_ID_IQ3_S_2D, and its program carries the grid table the decode reads.
++#define ID2D_IQ3_LOOP(H0, H1)                                                                         \
++    ushort acur[ID2D_NT][32];                                                                         \
++    ID2D_A0(H0, H1)                                                                                   \
++    const int   nbr  = ne00 / 256;                                                                    \
++    const ulong nblk = (ulong) ne01 * (ulong) nbr;                                                    \
++    global const uchar *B = q + offq + (ulong) te.x * nblk * 110;                                     \
++    const int   row_l = min(r0 + lane, ne01 - 1);                                                     \
++    for (int kb = 0; kb < n32; ++kb) {                                                                \
++        if ((kb & (ID2D_KSYNC - 1)) == 0) barrier(CLK_LOCAL_MEM_FENCE);                               \
++        const int kbn = min(kb + 1, n32 - 1);                                                         \
++        const int sb  = kb >> 3;                                                                      \
++        const int p   = kb & 7;                                                                       \
++        const ulong bi = (ulong) row_l * (ulong) nbr + (ulong) sb;                                    \
++        const uchar d0 = B[bi * 2], d1 = B[bi * 2 + 1];                                               \
++        const float d  = (float) as_half((ushort) ((uint) d0 | ((uint) d1 << 8)));                    \
++        const int sc   = kq_i8_iq3s_sc(B[nblk * 106 + bi * 4 + (p >> 1)], p);                         \
++        const float ws = d * (float) (1 + 2 * sc);                                                    \
++        const uint2 qw = vload2(bi * 8 + p, (global const uint *) (B + nblk * 2));                    \
++        const kq_u32 s0 = ((global const uint *) (B + nblk * 74))[bi * 8 + p];                        \
++        const kq_u32 qh = B[nblk * 66 + bi * 8 + p];                                                  \
++        kq_u32 w[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };                                             \
++        kq_i8_decode_iq3s(qw.s0, qw.s1, s0, qh, iq3s_grid, w);                                        \
++        const int8 bq = (int8) (as_int(w[0]), as_int(w[1]), as_int(w[2]), as_int(w[3]),               \
++                                as_int(w[4]), as_int(w[5]), as_int(w[6]), as_int(w[7]));              \
++        global const float * xp = xd + kq_id2d_xd(first, kb, tp);                                     \
++        ID2D_HALVES(H0, H1, kbn, bq, ws)                                                              \
++    }
++
++#ifdef GGML_OPENCL_IQ3S_2D
++__attribute__((intel_reqd_sub_group_size(16)))
++kernel void kernel_mul_mm_id_iq3_s_i8_2d(global const uchar * q, ulong offq, global const char * xq,
++                                         global const float * xd, global const ulong * oo,
++                                         global const int4 * tiles, global const int * n_tiles,
++                                         global char * dst, ulong offd,
++                                         int ne00, int ne01, int n_rows, int xq_rows, int tp) {
++    ID2D_PROLOGUE
++    ID2D_RUN(ID2D_IQ3_LOOP)
++    ID2D_EPILOGUE
++}
++#endif // GGML_OPENCL_IQ3S_2D
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index fd683f6..7c323db 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -20134,6 +20134,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ3_S,  GGML_TYPE_F32, 512, 10, true,  640, n, 2560));
+         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ3_S,  GGML_TYPE_F32, 512, 10, false, 640, n, 2560));
+     }
++    // 0595: IQ3_S on the route-packed 2D-block arm (GGML_OPENCL_MUL_MM_ID_IQ3_S_2D=1): an expert's 1,536 rows
++    // at K 2,560 (six super-blocks a row, the 16-row surface), 128 experts top-8, 64 tokens
++    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ3_S,  GGML_TYPE_F32, 128, 8, false, 1536, 64, 2560));
+ 
+     // 0190: the wide int8 tile's served shapes, correctness mode. The constructor
+     // takes (rows m, tokens n, K k), so the wide tile's own geometry is the one
