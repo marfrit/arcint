@@ -16172,3 +16172,7 @@ fusions and two model fixes, and four levers of the speculative verify of a deco
   builds and takes it for a stored-order Q4_K tensor at one token and K 2,048 that the row-lane order and the fused weighted sum have not taken - under the
   shipped `KQ_RL` default that needs `KQ_RL=0` for a gate/up product; the gate is test-backend-ops' one-token case (8 experts, 8 slots, 512 rows, K
   2,048) against the CPU reference. `code`.
+- 0594-opencl-iq3s-wide-tile.patch: IQ3_S's prompt arm on 0190's wide int8 tile (512-column band, two columns a lane): the narrow IQ3_S kernel's decode on
+  the wide tile's staging, DPAS and stores. `GGML_OPENCL_MUL_MM_ID_IQ3_S_WIDE` (default 0) takes it after the narrow arm's own gates; the wide program builds
+  when the shared `GGML_OPENCL_KQ_MM_ID_I8_WIDE` or this switch asks, so IQ4_NL's arm is not moved. Gate: test-backend-ops' four IQ3_S cases at 640 rows,
+  K 2560, 512 and 2,048 tokens against the CPU reference. `code`.

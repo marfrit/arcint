@@ -43,6 +43,8 @@ PATCH_PINS = {
                                      'getenv("GGML_OPENCL_GET_TENSOR_ASYNC"); return e != nullptr && atoi(e) != 0; }();'),
     "LLAMA_SAMPLED_IDS_READ_ASYNC": ("0591-*.patch",
                                      'getenv("LLAMA_SAMPLED_IDS_READ_ASYNC"); return e != nullptr && atoi(e) != 0; }();'),
+    "GGML_OPENCL_MUL_MM_ID_IQ3_S_WIDE": ("0594-*.patch",
+                                        'getenv("GGML_OPENCL_MUL_MM_ID_IQ3_S_WIDE"); return e != nullptr && atoi(e) != 0; }();'),
     "GGML_OPENCL_KQ_ID_Q4K_UNROLL": ("0593-*.patch",
                                     'static const bool q4u_on = q4u_env != nullptr && atoi(q4u_env) != 0;'),
     "GGML_OPENCL_F32MM_K2560": ("0596-*.patch",
