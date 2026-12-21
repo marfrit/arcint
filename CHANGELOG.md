@@ -51,6 +51,12 @@ verify's injection waits for the target's `accept()` - the anchor plus the accep
 cut - so a rejected draft row never enters the drafter's context. A rejected-row condition warns with the row count
 and the drafter keeps its rows: it never ends a request.
 
+NEW (OpenCL, opt-in): a Q4_K expert tile on the SG16 int8 XMX units (`GGML_OPENCL_KQ_MM_ID_Q4K_I8`, 0592): the
+codes enter the int8 DPAS verbatim and the `-dmin*m*xsum` term is carried by per-32 activation sums, so the arm is
+exact for the quantized activation. It is its own arm and wins over the other expert arms when it is asked for;
+0103's SG8 int8 tile needs a sub-group-8 device, so on Xe2 this is Q4_K's only int8 tile and the fp16 tile is the
+arm to beat. Off until the card row prices it; `_CHECK=1` reports both arms' spread.
+
 NEW (OpenCL, opt-in): NVFP4 `GET_ROWS` runs on the card (`GGML_OPENCL_GET_ROWS_NVFP4`, 0599): a 64-value
 block decoded as ggml's `dequantize_row_nvfp4` does, so a drafter whose weights are that type stops reading its
 rows on the CPU. Off, and the gate is `test-backend-ops` against the CPU reference plus the route cell's refusals.
