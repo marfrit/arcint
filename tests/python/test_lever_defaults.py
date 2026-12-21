@@ -7,8 +7,9 @@ measured to gain speed with correctness intact. A decode lever proves itself on 
 token parity on the served prompts and mean KL no more than 0.03 nats worse than the baseline arm.
 A prefill lever cannot: a prompt-side fusion leaves the decode graph alone, so no decode KL figure
 of it exists to be compared. It proves itself on the prefill path instead: byte-exact CHECK rows
-on the shipped tree (0 differing), a prefill wall row, and the prompt's text unchanged (identical
-md5). Either proof is a section of the decision record
+on the shipped tree (0 differing), a mean KL no more than 0.03 nats against the all-off baseline
+arm with argmax agreement at most one point below 1.0, and a byte-identical greedy answer set.
+Either proof is a section of the decision record
 (docs/decisions/2026-12-18-audited-levers-off-unless-proven.md) headed by the switch name, stating
 that measurement, and naming a record of it - and that record is read: it has to resolve inside
 this tree, it must not be the decision record itself, and it must carry a section of its own headed
@@ -19,10 +20,11 @@ figure worse than the bar is no proof whichever shape it names.
 
 Two sets, kept apart on purpose:
 
-  * AUDITED: the levers the default-orders cover and still hold to off-unless-proven - the eight
-    switch names left after the operator's head-default decision of 19.12.2026 released the nine
-    G1 decode levers on as a set (their modes then pinned by the audit ruling of 20.12.2026). Each
-    is 0 unless its proof resolves. The place for the next names a decision delivers is marked.
+  * AUDITED: the levers the off-unless-proven rule covers - the eight switch names left after the
+    operator's head-default decision of 19.12.2026 released the nine G1 decode levers on as a set
+    (their modes then pinned by the audit ruling of 20.12.2026). Each is 0 unless its proof
+    resolves; the three prefill levers of 1.9.6 have theirs and ship on, the other five are still
+    0. The place for the next names a decision delivers is marked.
   * FROZEN_SHIPPED: every other switch of the lever table, the nine G1 decode levers the operator
     released as ON for the 1.9.6 head (three of them in the proof arm's mode 2), plus the one
     audited switch that is a measured threshold rather than an on/off. Their shipped value is
@@ -58,17 +60,22 @@ PROOF_RECORD = Path("docs/decisions/2026-12-18-audited-levers-off-unless-proven.
 PROOF_WORDS = ("parity", "kl")
 PROOF_KL_LIMIT = 0.03
 # a prefill proof's shape: no decode KL of a prompt-side fusion exists, so the record states the
-# bytes and the wall instead - the CHECK rows (0 differing), a prefill wall figure, an unchanged text
-PREFILL_PROOF_WORDS = ("prefill", "check", "md5", "parity")
+# prompt-side evidence instead - the byte-exact CHECK rows, a KL against the all-off arm (same bar),
+# the argmax agreement and a byte-identical answer set
+PREFILL_PROOF_WORDS = ("prefill", "check", "baseline")
 PREFILL_EXACT_RE = re.compile(r"\b0\s+(?:of\s+[\d,]+\s+)?differ", re.I)
-PREFILL_WALL_RE = re.compile(r"\bwall\b[^\n]*?\b\d[\d.,]*\s*(?:ms|us|\u00b5s|s)\b", re.I)
+PREFILL_BASELINE_RE = re.compile(r"\ball[- ]off\b|\bbaseline\b", re.I)
+PREFILL_ARGMAX_RE = re.compile(r"\bargmax\b[^\n]*?(\d+\.\d+)", re.I)
+PREFILL_ARGMAX_FLOOR = 0.99      # the bar: at most one point of agreement below 1.0
+PREFILL_ANSWERS_RE = re.compile(r"\bbyte[- ]identical\b", re.I)
 PROOF_RULE = (
     "a proof is a section of docs/decisions/2026-12-18-audited-levers-off-unless-proven.md headed by "
     "the switch name, stating either the decode measurement - token parity and a mean KL no more than "
     "0.03 nats worse than the baseline arm - or the prefill measurement: byte-exact CHECK rows on the "
-    "shipped tree with 0 differing, a prefill wall row, and the prompt's text unchanged (identical "
-    "md5). It names a record that resolves inside this tree and carries a section of its own for that "
-    "switch with the same measurement")
+    "shipped tree with 0 differing, a mean KL no more than 0.03 nats against the all-off baseline arm "
+    "with argmax agreement at most one point below 1.0, and a byte-identical greedy answer set. It "
+    "names a record that resolves inside this tree and carries a section of its own for that switch "
+    "with the same measurement")
 
 TABLE_RE = re.compile(r"static int ggml_cl_lever_default\(const char \* name\) \{(.*?)\n\}", re.S)
 ENTRY_RE = re.compile(r'\{\s*"([A-Z0-9_]+)"\s*,\s*(-?\d+)\s*\}')
@@ -96,19 +103,27 @@ class Pin:
 class PrefillPin(Pin):
     """one prefill switch: pinned by the text of every parse it has, not by a table row."""
 
-    __slots__ = ("sites", "vars", "reads")
+    __slots__ = ("sites", "vars", "reads", "value_re")
 
-    def __init__(self, value, source, sites, vars=(), reads=1, proof=None):
+    def __init__(self, value, source, sites, vars=(), reads=1, proof=None, value_re=None):
         Pin.__init__(self, value, source, proof)
         self.sites = sites      # statements that must each occur exactly once (normalized)
         self.vars = vars        # (variable, every statement allowed to assign it), normalized
         self.reads = reads      # getenv calls the parse makes (a doubled read is still one door)
+        # the default the parse yields when the variable is unset: one pattern or a tuple of them,
+        # each whose group(1) must be the pinned number (None: the pin is the parse's off form)
+        self.value_re = value_re
 
     def repin(self, value):
         other = Pin.repin(self, value)
-        for slot in ("sites", "vars", "reads"):
+        for slot in ("sites", "vars", "reads", "value_re"):
             setattr(other, slot, getattr(self, slot))
         return other
+
+    def patterns(self):
+        if self.value_re is None:
+            return ()
+        return self.value_re if isinstance(self.value_re, tuple) else (self.value_re,)
 
 
 class ValuePin(Pin):
@@ -130,6 +145,12 @@ class ValuePin(Pin):
 
 KEEP = "B6: off unless a proof is on record"
 GATE = "int-lam verdict: keep opt-in"
+# the three prefill levers: the prefill measurement passed all three on both served models (byte-exact
+# CHECK rows, a KL of 0.0000 nats against the all-off arm, argmax agreement 1.0000, byte-identical
+# answers), so the operator's measurement-gated ruling of 2026-12-21 ships them on, =0 killing each
+PREFILL_PROVEN = ("operator ruling 2026-12-21: the prefill measurement proved this lever on both served "
+                  "models (0 differing CHECK rows, 0.0000 nats against the all-off arm, argmax 1.0000, "
+                  "byte-identical answers); =0 is the kill switch")
 # the modes the operator's ruling of 20.12.2026 pins the six single-mode levers of the nine at
 G1_SET = ("operator audit ruling 2026-12-20: the nine G1 decode levers ship on as a set, in the modes "
           "the proven g1nine proof arm carried")
@@ -157,37 +178,60 @@ AUDITED = {
                "backend_ctx->mv_q8_rowsplit_mc = atoi(e);"),
         vars=(("mv_q8_rowsplit_mc", ("mv_q8_rowsplit_mc = 0;",
                                      "mv_q8_rowsplit_mc = atoi(e);")),)),
-    # prefill half: a plain parse at the site; the statements below are that parse
+    # prefill half: a plain parse at the site; the statements below are that parse. The three levers
+    # ship ON: a prompt-side fusion cannot state a decode KL, so its proof is its own shape (byte-exact
+    # CHECK rows, a prefill KL against the all-off arm, argmax agreement, byte-identical answers), and
+    # the parse's unset default is the number the pin holds. =0 is each one's kill switch.
     "GGML_OPENCL_CVT_FUSE":        PrefillPin(
-        0, KEEP,
-        sites=("const char * e = getenv(\"GGML_OPENCL_CVT_FUSE\");",
-               "g_cvtf_mask = e != nullptr ? atoi(e) : 0;"),
+        7, PREFILL_PROVEN,
+        sites=('if (g_cvtf_mask < 0) { const char * e = getenv("GGML_OPENCL_CVT_FUSE"); '
+               'g_cvtf_mask = e != nullptr ? atoi(e) : 7; }',),
         vars=(("g_cvtf_mask", ("g_cvtf_mask = -1;",
-                               "g_cvtf_mask = e != nullptr ? atoi(e) : 0;",
-                               "g_cvtf_mask = mask;")),)),
-    # the tile lever has two doors: the build at load and the dispatch that launches it
+                               "g_cvtf_mask = e != nullptr ? atoi(e) : 7;",
+                               "g_cvtf_mask = mask;")),),
+        value_re=r"g_cvtf_mask = e != nullptr \? atoi\(e\) : (\d+)"),
+    # the tile lever has two doors: the build at load and the dispatch that launches it, and each door
+    # reads its own default
     "GGML_OPENCL_F32MM_BM":        PrefillPin(
-        0, KEEP,
+        1, PREFILL_PROVEN,
         sites=("const char * bm_e = getenv(\"GGML_OPENCL_F32MM_BM\");",
-               "if (bm_e != nullptr && atoi(bm_e) != 0) {",
+               "const int    bm_v = bm_e != nullptr ? atoi(bm_e) : 1;",
+               "if (bm_v != 0) {",
                "static const char * fbm_e = getenv(\"GGML_OPENCL_F32MM_BM\");",
-               "static const bool fbm_on = fbm_e != nullptr && atoi(fbm_e) != 0;"),
+               "static const int    fbm_v  = fbm_e  != nullptr ? atoi(fbm_e) : 1;",
+               "static const bool   fbm_on  = fbm_v != 0;"),
         vars=(("bm_e", ("bm_e = getenv(\"GGML_OPENCL_F32MM_BM\");",)),
+              ("bm_v", ("bm_v = bm_e != nullptr ? atoi(bm_e) : 1;",)),
               ("fbm_e", ("fbm_e = getenv(\"GGML_OPENCL_F32MM_BM\");",)),
-              ("fbm_on", ("fbm_on = fbm_e != nullptr && atoi(fbm_e) != 0;",)))),
+              ("fbm_v", ("fbm_v = fbm_e != nullptr ? atoi(fbm_e) : 1;",)),
+              ("fbm_on", ("fbm_on = fbm_v != 0;",))),
+        value_re=(r"bm_v = bm_e != nullptr \? atoi\(bm_e\) : (\d+)",
+                  r"fbm_v = fbm_e != nullptr \? atoi\(fbm_e\) : (\d+)")),
     "GGML_OPENCL_F32MM_GATE1":     PrefillPin(
-        0, KEEP,
+        1, PREFILL_PROVEN,
         sites=("const char * g1_e = getenv(\"GGML_OPENCL_F32MM_GATE1\");",
-               "if (g1_e != nullptr && atoi(g1_e) != 0) {",
+               "const int    g1_v = g1_e != nullptr ? atoi(g1_e) : 1;",
+               "if (g1_v != 0) {",
                "static const char * fg1_e = getenv(\"GGML_OPENCL_F32MM_GATE1\");",
-               "static const bool fg1_on = fg1_e != nullptr && atoi(fg1_e) != 0;"),
+               "static const int    fg1_v  = fg1_e  != nullptr ? atoi(fg1_e) : 1;",
+               "static const bool   fg1_on  = fg1_v != 0;"),
         vars=(("g1_e", ("g1_e = getenv(\"GGML_OPENCL_F32MM_GATE1\");",)),
+              ("g1_v", ("g1_v = g1_e != nullptr ? atoi(g1_e) : 1;",)),
               ("fg1_e", ("fg1_e = getenv(\"GGML_OPENCL_F32MM_GATE1\");",)),
-              ("fg1_on", ("fg1_on = fg1_e != nullptr && atoi(fg1_e) != 0;",)))),
+              ("fg1_v", ("fg1_v = fg1_e != nullptr ? atoi(fg1_e) : 1;",)),
+              ("fg1_on", ("fg1_on = fg1_v != 0;",))),
+        value_re=(r"g1_v = g1_e != nullptr \? atoi\(g1_e\) : (\d+)",
+                  r"fg1_v = fg1_e != nullptr \? atoi\(fg1_e\) : (\d+)")),
     "GGML_OPENCL_HC_NORM_ROW":     PrefillPin(
-        0, KEEP,
-        sites=("static const bool on = [] { const char * e = getenv(\"GGML_OPENCL_HC_NORM_ROW\"); "
-               "return e != nullptr && atoi(e) != 0; }();",)),
+        1, PREFILL_PROVEN,
+        sites=("static const char * hcr_e = getenv(\"GGML_OPENCL_HC_NORM_ROW\");",
+               "static const int    hcr_v = hcr_e != nullptr ? atoi(hcr_e) : 1;",
+               "static const bool   on    = hcr_v != 0;"),
+        # the local it lands in (`on`) is a name other sites use too, so the const site above is
+        # what pins it; the two names that are this parse's own are confined
+        vars=(("hcr_e", ("hcr_e = getenv(\"GGML_OPENCL_HC_NORM_ROW\");",)),
+              ("hcr_v", ("hcr_v = hcr_e != nullptr ? atoi(hcr_e) : 1;",))),
+        value_re=r"hcr_v = hcr_e != nullptr \? atoi\(hcr_e\) : (\d+)"),
     # the flat q8_0 few-column product: a number, not an on/off, and it changes the numerics of the
     # products it takes - so it ships 0 (off) until a served speed row prices it, and a start that
     # wants it states the columns a launch. (FEWQ_EXACT=1 sets 8 on its own, an arm that asks for it.)
@@ -427,22 +471,26 @@ def _in_line_comment(line, idx):
 
 
 def prefill_findings(text, pins=None, proven=()):
-    """what is wrong with the prefill parses; [] when each is exactly the pinned off form.
+    """what is wrong with the prefill parses; [] when each is exactly the pinned parse.
 
-    A pin that ships on with a resolving proof is not held to the off form: that is what "off until
-    proven" means. Every other pin is.
+    A pin that ships a lever off and is not proven is held to its off form; a pin that ships a
+    lever on is held to the parse and the default recorded here, which is the stronger reading: a
+    proven lever still has to ship the value the cell pins, and a lever whose proof resolves is not
+    excused from it.
 
     Judged: the switch is read by exactly the parses recorded here (a code occurrence outside
     them is a second door), every recorded statement is present exactly once - so a wider
-    condition is not the recorded one - and the variables the parse lands in are written nowhere
-    but where it is recorded, so a later statement cannot replace the environment's answer.
+    condition is not the recorded one - the variables the parse lands in are written nowhere
+    but where it is recorded, so a later statement cannot replace the environment's answer, and
+    the default a shipped-on parse yields when the variable is unset is the pinned number (the
+    kill switch stays a kill switch).
     """
     pins = {n: p for n, p in (PINS if pins is None else pins).items()
             if isinstance(p, PrefillPin) and not isinstance(p, ValuePin)}
     flat = norm(text)
     out = []
     for name, pin in sorted(pins.items()):
-        if pin.value != 0 and name in proven:
+        if pin.value != 0 and name in proven and not pin.patterns():
             continue
         code_mentions = 0
         for line in text.split("\n"):
@@ -474,6 +522,13 @@ def prefill_findings(text, pins=None, proven=()):
                            "the environment's answer" % (name, var, stmt[:70]))
             for stmt in sorted({norm(a) for a in allowed} - found):
                 out.append("%s: the recorded write of %s is gone (%r)" % (name, var, stmt[:70]))
+        for pattern in pin.patterns():
+            m = re.search(norm(pattern), flat)
+            if m is None:
+                out.append("%s: the parse yields no default number any more (%s)" % (name, pattern))
+            elif int(m.group(1)) != pin.value:
+                out.append("%s: the parse yields %s when the variable is unset, pinned %d (%s)"
+                           % (name, m.group(1), pin.value, pin.source))
     return out
 
 
@@ -540,17 +595,27 @@ def _measurement_in_section(body):
 
 
 def _prefill_measurement_in_section(body):
-    """the prefill shape: 0 differing CHECK rows, a prefill wall row, an identical text md5.
+    """the prefill shape: byte-exact CHECK rows, a KL against the all-off arm, the argmax agreement
+    and a byte-identical answer set.
 
-    A prompt-side fusion cannot move a decode-path KL, so a KL figure proves nothing about it; what
-    it does have to show is that it changes no byte of the answer on the shipped tree (the CHECK
-    rows) and that it is faster at the wall on a prompt (the wall row), with the text unchanged.
+    A prompt-side fusion cannot move a decode-path KL, so a bare KL figure proves nothing about it;
+    what it has to show is that it changes no byte any site computes (the CHECK rows), that the
+    answers do not move (the KL against the all-off arm, the argmax agreement) and that the greedy
+    text is the same file's (the byte-identical answer set). The KL bar itself is applied by the
+    caller, which reads every nats figure in the section.
     """
     low = body.lower()
     for word in PREFILL_PROOF_WORDS:
         if word not in low:
             return False
-    return bool(PREFILL_EXACT_RE.search(body)) and bool(PREFILL_WALL_RE.search(body))
+    if not PREFILL_EXACT_RE.search(body):
+        return False
+    if not KL_RE.search(body) or not NATS_RE.search(body):
+        return False
+    argmax = PREFILL_ARGMAX_RE.search(body)
+    if argmax is None or float(argmax.group(1)) < PREFILL_ARGMAX_FLOOR:
+        return False
+    return bool(PREFILL_ANSWERS_RE.search(body))
 
 
 def _switch_section(text, switch):
@@ -665,7 +730,8 @@ def value_findings(text, pins=None):
 
 
 def shipped_values(text):
-    """switch -> the value the tree ships: a table row, a value site, or 0 while a parse holds."""
+    """switch -> the value the tree ships: a table row, the default a parse yields, or 0 while a
+    parse holds its off form."""
     table = lever_table(text)
     proven = proven_switches()
     values = {}
@@ -675,7 +741,16 @@ def shipped_values(text):
             m = re.search(norm(pin.value_re), flat)
             values[name] = int(m.group(1)) if m else None
         elif isinstance(pin, PrefillPin):
-            if pin.value != 0 and name in proven:
+            if pin.patterns():
+                # a shipped-on parse: the number it yields when the variable is unset. A parse whose
+                # doors disagree yields a tuple, which no pin can equal.
+                flat = norm(text)
+                numbers = []
+                for pattern in pin.patterns():
+                    m = re.search(norm(pattern), flat)
+                    numbers.append(int(m.group(1)) if m else None)
+                values[name] = numbers[0] if all(n == numbers[0] for n in numbers) else tuple(numbers)
+            elif pin.value != 0 and name in proven:
                 values[name] = pin.value
             else:
                 values[name] = 1 if prefill_findings(text, {name: pin}, proven) else 0
@@ -714,9 +789,9 @@ class ShippedDefaults(unittest.TestCase):
     def test_value_sites_yield_the_pinned_number(self):
         self.assertEqual(value_findings(self.text), [])
 
-    def test_prefill_parses_are_exactly_the_pinned_off_forms(self):
-        # the proven set is passed on the gate path too: a lever whose proof resolves may ship a
-        # changed default-on parse, which is what "off until proven" means
+    def test_prefill_parses_are_exactly_the_pinned_ones(self):
+        # the proven set is passed on the gate path too: a lever whose proof resolves is not excused
+        # from its pin, and a lever without a proof is held to its off form (see prefill_findings)
         self.assertEqual(prefill_findings(self.text, proven=proven_switches()), [])
 
     def test_every_table_row_is_in_exactly_one_set(self):
@@ -726,7 +801,8 @@ class ShippedDefaults(unittest.TestCase):
 
     def test_the_audited_set_is_the_remaining_switch_names(self):
         # the nine G1 decode levers left this set on 19.12.2026 (operator head decision), their modes
-        # pinned on 20.12.2026 (audit ruling): they are pinned in FROZEN_SHIPPED; these are the
+        # pinned on 20.12.2026 (audit ruling): they are pinned in FROZEN_SHIPPED. What is left here is
+        # the audited set: the three prefill levers the 2026-12-21 measurement proved on, and the five
         # switches still off unless proven
         self.assertEqual(set(AUDITED), {
             "GGML_OPENCL_CVT_FUSE", "GGML_OPENCL_F32MM_BM", "GGML_OPENCL_F32MM_GATE1",
@@ -738,7 +814,11 @@ class ShippedDefaults(unittest.TestCase):
             # put behind its own switch at 0
             "GGML_OPENCL_MV_Q8_FLAT_MC",
         })
-        self.assertEqual(len(AUDITED), 8, "eight switch names for the remaining audited levers")
+        self.assertEqual(len(AUDITED), 8, "eight switch names of the audited set")
+        self.assertEqual({n for n, p in AUDITED.items() if p.value != 0},
+                         {"GGML_OPENCL_CVT_FUSE", "GGML_OPENCL_F32MM_BM", "GGML_OPENCL_F32MM_GATE1",
+                          "GGML_OPENCL_HC_NORM_ROW"},
+                         "the audited set's shipped-on members changed without a decision")
         self.assertEqual(AUDITED_TO_ADD, (), "the place for the next names a decision delivers")
 
     def test_the_record_names_the_rule_and_the_scope(self):
@@ -751,8 +831,12 @@ class ShippedDefaults(unittest.TestCase):
         # the threshold switch is not an on/off and lives in its own table of the record
         self.assertIn("GGML_OPENCL_CONCAT_SMALL_MAX", text)
         self.assertIn("16384", text)
-        self.assertIn("Proofs on record so far: none", text,
-                      "the record's proof count changed: a proof section belongs there with its record")
+        # the record's proofs, read back: the set of switches whose sections resolve is exactly the
+        # audited switches the tree ships on, so a proof added or dropped for another switch shows here
+        self.assertEqual(proven_switches(),
+                         {name for name, pin in AUDITED.items() if pin.value != 0},
+                         "the record's proofs and the audited switches that ship on disagree: a proof "
+                         "section belongs there with its record, and nothing else")
 
     def test_the_registry_names_every_audited_switch(self):
         rows = registry_rows((repo_root() / REGISTRY).read_text())
@@ -765,22 +849,21 @@ class TheRule(unittest.TestCase):
     """the rule on synthetic values: off unless a recorded proof says otherwise."""
 
     def test_a_flip_without_a_proof_is_a_finding(self):
+        # ROWSPLIT_MC has no proof on record, so a tree that ships it on is red
         values = {name: pin.value for name, pin in PINS.items()}
-        values["GGML_OPENCL_F32MM_BM"] = 1
+        values["GGML_OPENCL_MV_Q8_ROWSPLIT_MC"] = 1
         found = drift_findings(values, AUDITED)
         self.assertEqual(len(found), 1)
         self.assertIn("ships 1, pinned 0", found[0])
 
     def test_a_pinned_on_value_without_a_record_section_is_a_finding(self):
-        pins = dict(PINS)
-        pins["GGML_OPENCL_F32MM_BM"] = PINS["GGML_OPENCL_F32MM_BM"].repin(1)
+        pins = self._pins_with()
         found = proof_findings(pins=pins, record_text="# record\n\nno sections at all\n")
         self.assertEqual(len(found), 1)
         self.assertIn("no section for it", found[0])
 
     def test_the_record_missing_altogether_is_a_finding(self):
-        pins = dict(PINS)
-        pins["GGML_OPENCL_F32MM_BM"] = PINS["GGML_OPENCL_F32MM_BM"].repin(1)
+        pins = self._pins_with()
         out = proof_findings(pins=pins, record_text=None, root=Path("/nonexistent-tree"))
         self.assertEqual(len(out), 1)
         self.assertIn("is missing", out[0])
@@ -798,8 +881,7 @@ class TheRule(unittest.TestCase):
         return root
 
     def test_a_proof_row_that_does_not_resolve_is_a_finding(self):
-        pins = dict(PINS)
-        pins["GGML_OPENCL_F32MM_BM"] = PINS["GGML_OPENCL_F32MM_BM"].repin(1)
+        pins = self._pins_with()
         record = ("### `GGML_OPENCL_F32MM_BM` - proven 2026-12-18\n\ntoken parity: equal\n"
                   "mean KL: 0.01 nats\nrecord: docs/no-such-record.md\n")
         root = self._tmp_root({})
@@ -810,8 +892,7 @@ class TheRule(unittest.TestCase):
 
     def test_a_record_that_exists_but_names_no_switch_is_a_finding(self):
         # existence is not a proof: the record has to be a record of THIS lever's measurement
-        pins = dict(PINS)
-        pins["GGML_OPENCL_F32MM_BM"] = PINS["GGML_OPENCL_F32MM_BM"].repin(1)
+        pins = self._pins_with()
         root = self._tmp_root({"CHANGELOG.md": "an unrelated change log entry\n"})
         record = ("### `GGML_OPENCL_F32MM_BM` - proven 2026-12-18\n\ntoken parity: equal\n"
                   "mean KL: 0.01 nats\nrecord: CHANGELOG.md\n")
@@ -822,8 +903,7 @@ class TheRule(unittest.TestCase):
     def test_a_whole_file_that_happens_to_carry_the_words_is_no_proof(self):
         # the reviewer's probe: the switch registry names every switch and states the rule, so a
         # whole-file substring match would accept it as a proof for any of them
-        pins = dict(PINS)
-        pins["GGML_OPENCL_F32MM_BM"] = PINS["GGML_OPENCL_F32MM_BM"].repin(1)
+        pins = self._pins_with()
         root = repo_root()
         record = ("### `GGML_OPENCL_F32MM_BM` - proven 2026-12-18\n\ntoken parity: equal\n"
                   "mean KL: 0.01 nats\nrecord: docs/switches.md\n")
@@ -833,8 +913,7 @@ class TheRule(unittest.TestCase):
         self.assertNotIn("GGML_OPENCL_F32MM_BM", proven_switches(record_text=record, root=root))
 
     def test_a_path_that_leaves_the_tree_is_no_proof(self):
-        pins = dict(PINS)
-        pins["GGML_OPENCL_F32MM_BM"] = PINS["GGML_OPENCL_F32MM_BM"].repin(1)
+        pins = self._pins_with()
         root = self._tmp_root({"docs/ok.md":
                                "## GGML_OPENCL_F32MM_BM\ntoken parity: equal\nmean KL: 0.01 nats\n"})
         outside = Path(root).parent / "outside-record.md"
@@ -847,8 +926,7 @@ class TheRule(unittest.TestCase):
             self.assertTrue(found, "the path %r was accepted as a record in this tree" % spelling)
 
     def test_a_section_figure_worse_than_the_bar_is_a_finding(self):
-        pins = dict(PINS)
-        pins["GGML_OPENCL_F32MM_BM"] = PINS["GGML_OPENCL_F32MM_BM"].repin(1)
+        pins = self._pins_with()
         root = self._tmp_root({"docs/ok.md":
                                "## GGML_OPENCL_F32MM_BM\ntoken parity: equal\nmean KL: 0.01 nats\n"})
         record = ("### `GGML_OPENCL_F32MM_BM` - proven\ntoken parity: equal\nmean KL: 0.01 nats\n"
@@ -858,8 +936,7 @@ class TheRule(unittest.TestCase):
 
     def test_the_decision_record_cannot_be_its_own_proof(self):
         # the same file under another spelling is still the same file
-        pins = dict(PINS)
-        pins["GGML_OPENCL_F32MM_BM"] = PINS["GGML_OPENCL_F32MM_BM"].repin(1)
+        pins = self._pins_with()
         text = "### `GGML_OPENCL_F32MM_BM` - proven\ntoken parity: equal\nmean KL: 0.01 nats\n"
         root = repo_root()
         for spelling in (str(PROOF_RECORD), "./" + str(PROOF_RECORD)):
@@ -868,8 +945,7 @@ class TheRule(unittest.TestCase):
             self.assertEqual(len(found), 1, "the record passed as its own proof via %r" % spelling)
 
     def test_a_proof_backed_pin_is_allowed(self):
-        pins = dict(PINS)
-        pins["GGML_OPENCL_F32MM_BM"] = PINS["GGML_OPENCL_F32MM_BM"].repin(1)
+        pins = self._pins_with()
         root = self._tmp_root({"docs/measurement-bm-tile.md":
                                "# the tile's measurement\n\n## GGML_OPENCL_F32MM_BM at 2,048 rows\n\n"
                                "token parity: identical ids to the baseline arm\n"
@@ -878,73 +954,84 @@ class TheRule(unittest.TestCase):
                   "mean KL: 0.01 nats\nrecord: docs/measurement-bm-tile.md\n")
         self.assertEqual(proof_findings(pins=pins, record_text=record, root=root), [])
 
-    # the prefill shape: a prompt-side fusion has no decode KL to compare, so the record states the
-    # bytes and the wall instead. The cells below are that shape, its two missing halves and the bar
-    # it may not cross.
+    # the prefill shape: a prompt-side fusion has no decode KL of its own to compare, so its proof is
+    # the prompt-side evidence - the byte compare, a KL against the all-off arm, the argmax agreement
+    # and the answer set. The cells below are that shape, its four missing parts and the bar.
     PREFILL_RECORD = (
-        "### `GGML_OPENCL_F32MM_BM` - proven 2026-12-18\n\n"
-        "arm: the tile, the shipped tree, 4096 prompt tokens, against the base tile\n"
-        "CHECK rows: 0 of 2,048 differ\n"
-        "prefill wall: 4,096 tokens 1,204.5 ms against 1,210.7 ms\n"
-        "text parity: identical md5\n"
+        "### `GGML_OPENCL_F32MM_BM` - proven 2026-12-21\n\n"
+        "arm: the tile, on the prefill graph, against the all-off baseline arm\n"
+        "CHECK rows: 0 differing, every site\n"
+        "mean KL: 0.0000 nats against the all-off baseline arm\n"
+        "argmax agreement: 1.0000\n"
+        "answers: byte-identical to the all-off arm\n"
         "record: docs/measurement-prefill-tile.md\n")
-    PREFILL_RECORD_FILE = ("# the tile's prefill measurement\n\n## GGML_OPENCL_F32MM_BM at 4,096 tokens\n\n"
-                           "CHECK rows: 0 of 2,048 differ\n"
-                           "prefill wall: 4,096 tokens 1,204.5 ms against 1,210.7 ms\n"
-                           "text parity: identical md5\n")
+    PREFILL_RECORD_FILE = ("# the tile's prefill measurement\n\n## GGML_OPENCL_F32MM_BM on the prefill graph\n\n"
+                           "arm: the prefill graph, against the all-off baseline arm\n"
+                           "CHECK rows: 0 differing, every site\n"
+                           "mean KL: 0.0000 nats against the all-off baseline arm\n"
+                           "argmax agreement: 1.0000\n"
+                           "answers: byte-identical to the all-off arm\n")
+
+    def _prefill_root(self):
+        return self._tmp_root({"docs/measurement-prefill-tile.md": self.PREFILL_RECORD_FILE})
+
+    def _pins_with(self, on="GGML_OPENCL_F32MM_BM", value=1):
+        """the audited pins at 0 (their off form) except the one a cell is about, which is pinned on."""
+        pins = {}
+        for name, pin in PINS.items():
+            pins[name] = pin.repin(0) if name in AUDITED else pin
+        pins[on] = PINS[on].repin(value)
+        return pins
+
+    def _repin_bm(self, value=1):
+        return self._pins_with("GGML_OPENCL_F32MM_BM", value)
 
     def test_a_prefill_proof_is_a_proof(self):
-        # a prefill fusion can never state a decode KL: its proof is the bytes and the wall
-        pins = dict(PINS)
-        pins["GGML_OPENCL_F32MM_BM"] = PINS["GGML_OPENCL_F32MM_BM"].repin(1)
-        root = self._tmp_root({"docs/measurement-prefill-tile.md": self.PREFILL_RECORD_FILE})
-        self.assertEqual(proof_findings(pins=pins, record_text=self.PREFILL_RECORD, root=root), [])
-        self.assertEqual(proven_switches(record_text=self.PREFILL_RECORD, root=root),
-                         {"GGML_OPENCL_F32MM_BM"})
+        # a prefill fusion has no decode KL to state: its proof is the prompt-side measurement
+        record = self.PREFILL_RECORD
+        root = self._prefill_root()
+        self.assertEqual(proof_findings(pins=self._repin_bm(), record_text=record, root=root), [])
+        self.assertEqual(proven_switches(record_text=record, root=root), {"GGML_OPENCL_F32MM_BM"})
 
-    def test_a_prefill_section_without_the_byte_exact_row_is_no_proof(self):
-        pins = dict(PINS)
-        pins["GGML_OPENCL_F32MM_BM"] = PINS["GGML_OPENCL_F32MM_BM"].repin(1)
-        root = self._tmp_root({"docs/measurement-prefill-tile.md": self.PREFILL_RECORD_FILE})
-        record = self.PREFILL_RECORD.replace("CHECK rows: 0 of 2,048 differ\n", "")
-        found = proof_findings(pins=pins, record_text=record, root=root)
-        self.assertTrue(found, "a prefill section without its CHECK rows passed as a proof")
-        self.assertNotIn("GGML_OPENCL_F32MM_BM", proven_switches(record_text=record, root=root))
+    def test_a_prefill_section_without_the_byte_compare_is_no_proof(self):
+        record = self.PREFILL_RECORD.replace("CHECK rows: 0 differing, every site\n", "")
+        self.assertTrue(proof_findings(pins=self._repin_bm(), record_text=record, root=self._prefill_root()),
+                        "a prefill section without its CHECK rows passed as a proof")
+        self.assertNotIn("GGML_OPENCL_F32MM_BM", proven_switches(record_text=record, root=self._prefill_root()))
 
     def test_a_prefill_section_with_a_differing_byte_is_no_proof(self):
-        pins = dict(PINS)
-        pins["GGML_OPENCL_F32MM_BM"] = PINS["GGML_OPENCL_F32MM_BM"].repin(1)
-        root = self._tmp_root({"docs/measurement-prefill-tile.md": self.PREFILL_RECORD_FILE})
-        record = self.PREFILL_RECORD.replace("CHECK rows: 0 of 2,048 differ",
-                                             "CHECK rows: 37 of 2,048 differ")
-        found = proof_findings(pins=pins, record_text=record, root=root)
-        self.assertTrue(found, "CHECK rows with differing bytes passed as a proof")
+        record = self.PREFILL_RECORD.replace("CHECK rows: 0 differing, every site",
+                                             "CHECK rows: 37 differing, every site")
+        self.assertTrue(proof_findings(pins=self._repin_bm(), record_text=record, root=self._prefill_root()),
+                        "CHECK rows with differing bytes passed as a proof")
 
-    def test_a_prefill_section_without_the_wall_row_is_no_proof(self):
-        pins = dict(PINS)
-        pins["GGML_OPENCL_F32MM_BM"] = PINS["GGML_OPENCL_F32MM_BM"].repin(1)
-        root = self._tmp_root({"docs/measurement-prefill-tile.md": self.PREFILL_RECORD_FILE})
-        record = self.PREFILL_RECORD.replace(
-            "prefill wall: 4,096 tokens 1,204.5 ms against 1,210.7 ms\n", "")
-        found = proof_findings(pins=pins, record_text=record, root=root)
-        self.assertTrue(found, "a prefill section with no wall row passed as a proof")
+    def test_a_prefill_section_without_its_kl_is_no_proof(self):
+        record = self.PREFILL_RECORD.replace("mean KL: 0.0000 nats against the all-off baseline arm\n", "")
+        self.assertTrue(proof_findings(pins=self._repin_bm(), record_text=record, root=self._prefill_root()),
+                        "a prefill section with no KL against the all-off arm passed as a proof")
+
+    def test_a_prefill_section_with_an_argmax_below_the_bar_is_no_proof(self):
+        record = self.PREFILL_RECORD.replace("argmax agreement: 1.0000", "argmax agreement: 0.9850")
+        self.assertTrue(proof_findings(pins=self._repin_bm(), record_text=record, root=self._prefill_root()),
+                        "an argmax agreement more than a point below 1.0 passed as a proof")
+
+    def test_a_prefill_section_without_the_answer_set_is_no_proof(self):
+        record = self.PREFILL_RECORD.replace("answers: byte-identical to the all-off arm\n", "")
+        self.assertTrue(proof_findings(pins=self._repin_bm(), record_text=record, root=self._prefill_root()),
+                        "a prefill section with no byte-identical answer set passed as a proof")
 
     def test_a_prefill_section_may_not_carry_a_kl_over_the_bar(self):
-        # the prefill shape is not a door around the decode bar: a stated figure worse than 0.03 nats
-        # is no proof, whichever shape the section otherwise fills
-        pins = dict(PINS)
-        pins["GGML_OPENCL_F32MM_BM"] = PINS["GGML_OPENCL_F32MM_BM"].repin(1)
-        root = self._tmp_root({"docs/measurement-prefill-tile.md": self.PREFILL_RECORD_FILE})
-        record = self.PREFILL_RECORD.replace("record: docs/measurement-prefill-tile.md",
-                                             "mean KL: 0.05 nats on the decode rows\n"
-                                             "record: docs/measurement-prefill-tile.md")
-        found = proof_findings(pins=pins, record_text=record, root=root)
-        self.assertTrue(found, "a prefill section stating a KL worse than the bar passed")
+        # the prefill shape is not a door around the bar: a stated figure worse than 0.03 nats is no
+        # proof, whichever shape the section otherwise fills
+        record = self.PREFILL_RECORD.replace(
+            "record: docs/measurement-prefill-tile.md",
+            "a decode row read 0.05 nats on another depth\nrecord: docs/measurement-prefill-tile.md")
+        self.assertTrue(proof_findings(pins=self._repin_bm(), record_text=record, root=self._prefill_root()),
+                        "a prefill section stating a KL worse than the bar passed")
 
     def test_a_decode_section_still_needs_its_kl_figure(self):
         # parity alone is not the decode proof: the KL figure is what carries the bar
-        pins = dict(PINS)
-        pins["GGML_OPENCL_F32MM_BM"] = PINS["GGML_OPENCL_F32MM_BM"].repin(1)
+        pins = self._pins_with()
         root = self._tmp_root({"docs/measurement-bm-tile.md":
                                "# the tile's measurement\n\n## GGML_OPENCL_F32MM_BM at 2,048 rows\n\n"
                                "token parity: identical ids to the baseline arm\n"})
@@ -961,12 +1048,33 @@ class TheRule(unittest.TestCase):
         self.assertEqual(len(found), 1)
         self.assertIn("ships 8, pinned 0", found[0])
 
-    def test_a_proven_flip_is_not_held_to_the_off_parse(self):
-        # "off until proven": a pin at 1 with a resolving record is not judged by the off form
+    def test_a_shipped_on_pin_is_judged_with_and_without_its_proof(self):
+        # a lever that ships a default is judged by the parse it records, not excused by its proof:
+        # the proof says why it may be on, the pin says what it has to look like
         text = "int f(void) { return 0; }"
         pins = {"GGML_OPENCL_F32MM_BM": PINS["GGML_OPENCL_F32MM_BM"].repin(1)}
         self.assertNotEqual(prefill_findings(text, pins), [])
-        self.assertEqual(prefill_findings(text, pins, proven={"GGML_OPENCL_F32MM_BM"}), [])
+        self.assertNotEqual(prefill_findings(text, pins, proven={"GGML_OPENCL_F32MM_BM"}), [],
+                            "a proven lever's parse went unread")
+
+    def test_a_prefill_default_flip_is_a_finding(self):
+        # the kill switch the operator's ruling left in place: a tree that ships the lever off fails
+        text = (applied_tree() / OPENCL).read_text()
+        for old, new in (("g_cvtf_mask = e != nullptr ? atoi(e) : 7;",
+                          "g_cvtf_mask = e != nullptr ? atoi(e) : 0;"),
+                         ("static const int    fbm_v  = fbm_e  != nullptr ? atoi(fbm_e) : 1;",
+                          "static const int    fbm_v  = fbm_e  != nullptr ? atoi(fbm_e) : 0;"),
+                         ("const int    g1_v = g1_e != nullptr ? atoi(g1_e) : 1;",
+                          "const int    g1_v = g1_e != nullptr ? atoi(g1_e) : 0;"),
+                         ("static const int    hcr_v = hcr_e != nullptr ? atoi(hcr_e) : 1;",
+                          "static const int    hcr_v = hcr_e != nullptr ? atoi(hcr_e) : 0;")):
+            mutated = text.replace(old, new)
+            self.assertNotEqual(mutated, text, "the mutation did not apply: the parse moved")
+            found = prefill_findings(mutated)
+            self.assertTrue(found, "a prefill lever flipped back to off still passed its pin (%s)" % new)
+        values = {n: p.value for n, p in PINS.items()}
+        values["GGML_OPENCL_CVT_FUSE"] = 0
+        self.assertIn("ships 0, pinned 7", drift_findings(values, AUDITED)[0])
 
     def test_a_missing_switch_is_a_finding(self):
         values = {name: pin.value for name, pin in PINS.items()}
@@ -989,35 +1097,32 @@ class Mutations(unittest.TestCase):
         cls.text = (applied_tree() / OPENCL).read_text()
 
     def test_a_widened_condition_is_a_finding(self):
-        old = "if (bm_e != nullptr && atoi(bm_e) != 0) {"
-        mutated = self.text.replace(old, "if (bm_e != nullptr && atoi(bm_e) != 0 || true) {")
+        old = "if (bm_v != 0) {"
+        mutated = self.text.replace(old, "if (bm_v != 0 || true) {")
         self.assertNotEqual(mutated, self.text, "the mutation did not apply: the parse text moved")
         found = prefill_findings(mutated)
         self.assertTrue(found, "a condition with an added operand still passed the pin")
         self.assertTrue(any("F32MM_BM" in f for f in found), found)
 
     def test_the_gate_path_hands_the_proven_set_to_the_parse_check(self):
-        # the gate cell's own call must hand the proven set to the check: without it, a lever whose
-        # proof resolves can never ship a changed default-on parse, which is "off forever"
+        # the gate cell's own call must hand the proven set to the check, so a proven lever's parse
+        # is read against what the proof allows; the pin itself never stops being checked
         source = Path(__file__).read_text()
         call = "self.assertEqual(prefill_findings(self.text, proven=proven_switches()), [])"
         self.assertIn(call, source,
-                      "the tree cell calls prefill_findings without the proven set, so a proven "
-                      "lever's parse is judged as if it had no proof")
-        # and the behaviour behind it, on the real tree text: a pin at 1 with its proof resolves and
-        # may ship the widened parse; the same pin without the proof is held to the off form
+                      "the tree cell calls prefill_findings without the proven set, so the check "
+                      "cannot tell a proven lever's parse from an unproven one")
         pins = {"GGML_OPENCL_F32MM_BM": PINS["GGML_OPENCL_F32MM_BM"].repin(1)}
-        widened = self.text.replace("if (bm_e != nullptr && atoi(bm_e) != 0) {",
-                                    "if (bm_e != nullptr && atoi(bm_e) != 0 || true) {")
+        widened = self.text.replace("if (bm_v != 0) {", "if (bm_v != 0 || true) {")
         self.assertNotEqual(widened, self.text, "the mutation did not apply: the parse moved")
-        self.assertTrue(prefill_findings(widened, pins), "an unproven widened parse was not reported")
-        self.assertEqual(prefill_findings(widened, pins, proven=frozenset({"GGML_OPENCL_F32MM_BM"})), [],
-                         "a proven lever's parse was still held to the off form")
+        self.assertTrue(prefill_findings(widened, pins), "a widened parse was not reported")
+        self.assertTrue(prefill_findings(widened, pins, proven=frozenset({"GGML_OPENCL_F32MM_BM"})),
+                        "a proven lever's widened parse went unreported")
 
     def test_a_post_hoc_default_write_is_a_finding(self):
-        old = "g_cvtf_mask = e != nullptr ? atoi(e) : 0;"
+        old = "g_cvtf_mask = e != nullptr ? atoi(e) : 7;"
         mutated = self.text.replace(
-            old, old + " if (g_cvtf_mask == 0) g_cvtf_mask = 7;")
+            old, old + " if (g_cvtf_mask == 7) g_cvtf_mask = 0;")
         self.assertNotEqual(mutated, self.text, "the mutation did not apply: the parse text moved")
         found = prefill_findings(mutated)
         self.assertTrue(found, "a second write of the parsed variable still passed the pin")

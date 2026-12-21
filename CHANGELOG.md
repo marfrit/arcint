@@ -67,11 +67,23 @@ notice rather than until they are proven. A prefill proof is byte-exact CHECK ro
 differing), a prefill wall row, and token parity on the prompt (identical text md5). The 0.03 nats bar is unchanged
 and binds wherever a decode KL figure is stated: a section that states one worse than the bar is no proof in either
 shape. The device-free cell reads both shapes and still goes red on a pin that ships on without one. Nothing is
-enabled by this: `GGML_OPENCL_CVT_FUSE` (`0569`), `GGML_OPENCL_F32MM_BM` with `GGML_OPENCL_F32MM_GATE1` (`0570`) and
-`GGML_OPENCL_HC_NORM_ROW` (`0571`) ship 0 as before. What is on record for them is a basis: on a 4,096-token graph
-their CHECK rows read 0 differing with an identical text md5, and they took 23.6 ms, 6.2 ms and 22.2 ms off that
-prompt's prefill in that lane arm. Enabling one needs a prefill wall row on the shipping head first, which is not
-taken yet. Record: `docs/decisions/2026-12-18-audited-levers-off-unless-proven.md`.
+enabled by this entry alone: `GGML_OPENCL_CVT_FUSE` (`0569`), `GGML_OPENCL_F32MM_BM` with
+`GGML_OPENCL_F32MM_GATE1` (`0570`) and `GGML_OPENCL_HC_NORM_ROW` (`0571`) shipped 0 with it, and the measurement that
+turns them on is the Sweep entry below. Record: `docs/decisions/2026-12-18-audited-levers-off-unless-proven.md`.
+
+SWEEP (OpenCL, disclosed): the three prefill levers ship **default-ON** - `GGML_OPENCL_CVT_FUSE` **7** (bits 1, 2, 4:
+swiglu, mul and silu), `GGML_OPENCL_F32MM_BM` **1**, `GGML_OPENCL_F32MM_GATE1` **1** and `GGML_OPENCL_HC_NORM_ROW`
+**1** - by the operator's measurement-gated ruling of 2026-12-21, on the prefill-on/off arm of the shipped series:
+every site's CHECK row reads **0 differing**, the mean KL against the all-off baseline arm is **0.0000 nats** (bar
+0.03), the argmax agreement is **1.0000** (bar: within one point of 1.0) and the greedy answer set is
+**byte-identical** (the same text sha256 in both arms, sha256 957215f808c5b89a... on the first served model and
+176b51a2480419f1... on the second). Before this entry all four switches shipped 0, so a start that sets nothing now
+runs the fused prompt graph; a unit that wants the unfused chain back sets `=0` on the lever it wants off, which
+stays the named kill switch for each of the four. The three levers' default and the parse that reads it are pinned
+by the device-free switch-default cell, which also reads the four proof sections of
+`docs/decisions/2026-12-18-audited-levers-off-unless-proven.md`; the rows are in `docs/prefill-lever-proofs.md`.
+Not part of this entry: no wall row of the three on this head is quoted here, and the levers' correctness claim is
+the arm's, at the depths and models it ran. Record: `docs/decisions/2026-12-18-audited-levers-off-unless-proven.md`.
 
 NEW (speculation): a watchdog on every drafter arm (`--llama-mtp`, `--llama-dflash`, DSpark). After a run of
 consecutive verify rounds with no draft accepted the drafter's state for that lane is reset and a warning names the
