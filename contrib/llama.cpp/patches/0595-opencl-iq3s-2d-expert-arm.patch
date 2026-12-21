@@ -183,7 +183,7 @@ diff --git a/ggml/src/ggml-opencl/kernels/mul_mm_id_i8_2d.cl b/ggml/src/ggml-ope
 index 27265ed..c7f802f 100644
 --- a/ggml/src/ggml-opencl/kernels/mul_mm_id_i8_2d.cl
 +++ b/ggml/src/ggml-opencl/kernels/mul_mm_id_i8_2d.cl
-@@ -438,3 +438,50 @@ kernel void kernel_mul_mm_id2d_iq4_nl_i8(global const uchar * q, global const ha
+@@ -438,3 +438,52 @@ kernel void kernel_mul_mm_id2d_iq4_nl_i8(global const uchar * q, global const ha
      ID2D_RUN(ID2D_IQ4_LOOP)
      ID2D_EPILOGUE
  }
@@ -229,6 +229,8 @@ index 27265ed..c7f802f 100644
 +                                         global const int4 * tiles, global const int * n_tiles,
 +                                         global char * dst, ulong offd,
 +                                         int ne00, int ne01, int n_rows, int xq_rows, int tp) {
++    // the prologue names the lane's scale row through d; IQ3_S's scales are in the planes above
++    global const half * d = (global const half *) q;
 +    ID2D_PROLOGUE
 +    ID2D_RUN(ID2D_IQ3_LOOP)
 +    ID2D_EPILOGUE
