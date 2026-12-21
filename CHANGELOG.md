@@ -18,6 +18,45 @@ plugin patch series, its patch level part of the package version (`+p1` …
 was retired in 0.8.0. Citations "DESIGN §x" in the entries before 0.8.0
 point into `DESIGN.md` at the tag `openvino-history` (`docs/history.md`).
 
+## 1.9.7 — unreleased
+
+FIX (llama): a `GGML_OP_FLASH_ATTN_EXT` is paged when `ggml_flash_attn_ext_set_pages()` made it paged, not when
+`src[5]` happens to be set (0587). One predicate answers it for the attended-length helper, the CPU plan's gather
+reservation, the paged wrapper's gather and its slot clearing, and the OpenCL backend's split decline and paged
+shape check, so an op that fills `src[5]` with a unified KV row list is no longer given a page table's length or
+stripped of the slots the attention reads. Gate: the CPU reproducer `tests/test_unified_kv_0119.sh` (a non-paged op
+with `src[5]` filled, then the embedding service's unified-KV cosine at `-np 1` against `-np 2`), which needs a
+llama.cpp build and an embedding model and therefore runs by hand.
+
+NEW (speculation, opt-in): a verify round can read the k largest (value, id) pairs of every row off the card instead
+of the full rows (0588 for the graph result, `ARCINT_SPEC_TOPK` in the serving code for the round): 20 pairs a row,
+640 B a round at k = 3 against 3.79 MB of four rows. A round asks for it only for one DFlash lane with a sampler
+that rewrites nothing before the top-k, a one-row round keeps the full row, and `ARCINT_SPEC_TOPK_CHECK=1` reads
+both and compares them against the host's top-k at tolerance 0, counting the rows whose k-th value is tied. Off: the
+switch is 0 and a request's line says how many rows fell back and why.
+
+NEW (OpenCL, opt-in): two reads that used to synchronize the card mid-decode can queue behind the graph instead
+(0590 fills the interface's single-tensor read through patch 0502's batch entry, behind `GGML_OPENCL_GET_TENSOR_ASYNC`;
+0591 puts a decode's sampled ids on the same route behind `LLAMA_SAMPLED_IDS_READ_ASYNC`). Unset, both take the path
+they took before - a synchronize and a blocking read - so no served configuration moves until a card row prices
+them; each has its `_CHECK` arm.
+
+NEW (speculation, opt-in): the draft head computes its argmax and top-1 probability in its own graph
+(`ARCINT_DRAFT_HEAD_ARGMAX_DEV`), so a draft step reads 4 or 8 bytes instead of the whole subset row; armed only
+when the backend serves ARGMAX and GET_ROWS, and off.
+
+DEFAULT (speculation): the DFlash2 candidate's deferred drafter injection ships **off** (`ARCINT_DFLASH_DEFER_INJECT`,
+which the candidate work had on): the sequencing it reorders has no card row on this tree. With it on, a single-lane
+verify's injection waits for the target's `accept()` - the anchor plus the accepted drafts, or the prefix before a
+cut - so a rejected draft row never enters the drafter's context. A rejected-row condition warns with the row count
+and the drafter keeps its rows: it never ends a request.
+
+TEST (ladder): the k-pair walk and `Sampler::sample_k` have device-free cells beside the full-row walk's
+(`tests/test_verify_walk.cpp`), the new switches are pinned off by a source-text cell
+(`tests/python/test_new_switch_defaults.py`), the drafts directory is indexed and guarded
+(`tests/python/test_drafts_index.py`), and the two cells the candidate work brought (the KINFO/ISA auditor and the
+sweep comparator) are in the ladder.
+
 ## 1.9.6 — 2026-12-20
 
 DEFAULT (OpenCL): `GGML_OPENCL_FEWQ_EXACT` is 0 (0582), so a Q8_0 weight times 2..16 f32 columns (a verify round, a

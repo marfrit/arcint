@@ -20,7 +20,6 @@ byte count and the differing reads (tolerance 0).
 Co-Authored-By: pi qwenplan/deepseek-v4.1-flash <noreply@example.invalid>
 ---
  ggml/src/ggml-opencl/ggml-opencl.cpp | 50 ++++++++++++++++++++++++++++++++++++++++++++------
- file | 50 ++++++++++++++++++++++++++++++++++++++++++++++++++
  1 file changed, 44 insertions(+), 6 deletions(-)
 
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp

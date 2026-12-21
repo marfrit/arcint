@@ -772,6 +772,16 @@ if(ARCINT_TESTS)
 
   # contrib/llama.cpp/apply-series.sh's byte order (GitHub issue #6), device-free; its locale case
   # runs where en_US.UTF-8 is installed and is skipped (not failed) on a C-locale host
+  # the switches 1.9.7 adds ship off (source text, device-free) and the drafts directory is indexed
+  add_test(NAME new-switch-defaults
+           COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_new_switch_defaults.py")
+  set_tests_properties(new-switch-defaults PROPERTIES LABELS unit)
+  add_test(NAME drafts-index
+           COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_drafts_index.py")
+  set_tests_properties(drafts-index PROPERTIES LABELS unit)
+
   add_test(NAME patch-series-order
            COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_patch_series_order.py")
