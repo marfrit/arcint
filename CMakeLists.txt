@@ -775,10 +775,12 @@ if(ARCINT_TESTS)
   # the switches 1.9.7 adds ship off (source text, device-free) and the drafts directory is indexed
   add_test(NAME new-switch-defaults
            COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
+                   "${Python3_EXECUTABLE}"
                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_new_switch_defaults.py")
   set_tests_properties(new-switch-defaults PROPERTIES LABELS unit)
   add_test(NAME drafts-index
            COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
+                   "${Python3_EXECUTABLE}"
                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_drafts_index.py")
   set_tests_properties(drafts-index PROPERTIES LABELS unit)
 
