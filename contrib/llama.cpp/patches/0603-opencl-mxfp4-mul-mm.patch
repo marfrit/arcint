@@ -72,7 +72,7 @@ index 1d89194..52efd68 100644
      // solve_tri_f32
      {
  #ifdef GGML_OPENCL_EMBED_KERNELS
-@@ -55541,6 +55566,58 @@ static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * sr
+@@ -55541,6 +55566,65 @@ static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * sr
          return;
      }
  
@@ -82,7 +82,8 @@ index 1d89194..52efd68 100644
 +        src1t == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
 +        src1->ne[1] >= 16 && src0->ne[1] >= 32 && src0->ne[0] % 32 == 0 &&
 +        src1->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float)) {
-+        static const bool mxfp4_mm_on = [] { const char * e = getenv("GGML_OPENCL_MXFP4_MM"); return e != nullptr && atoi(e) != 0; }();
++        static const bool mxfp4_mm_on  = [] { const char * e = getenv("GGML_OPENCL_MXFP4_MM"); return e != nullptr && atoi(e) != 0; }();
++        static const bool mxfp4_mm_chk = [] { const char * e = getenv("GGML_OPENCL_MXFP4_MM_CHECK"); return e != nullptr && atoi(e) != 0; }();
 +        if (mxfp4_mm_on) {
 +            const ggml_tensor_extra_cl_mxfp4 * e0 = (const ggml_tensor_extra_cl_mxfp4 *) src0->extra;
 +            if (e0 != nullptr && e0->q != nullptr && e0->e != nullptr && src0->view_offs == 0) {
@@ -122,6 +123,12 @@ index 1d89194..52efd68 100644
 +                size_t l[3] = { 16, 16, 1 };
 +                size_t g[3] = { (size_t)((ne11_ + 15) / 16) * 16, (size_t)((ne01_ + 31) / 32) * 16, (size_t) ne12_ * (size_t) ne13_ };
 +                backend_ctx->enqueue_ndrange_kernel(km, 3, g, l, dst);
++                if (mxfp4_mm_chk) {
++                    size_t nbytes = ggml_nbytes(dst);
++                    std::vector<float> a_out(nbytes / sizeof(float));
++                    CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, ed->data_device, CL_TRUE, offd, nbytes, a_out.data(), 0, NULL, NULL));
++                    GGML_LOG_WARN("MXFP4-MM-CHECK ne00=%d ne01=%d ne11=%d bytes=%zu\n", ne00_, ne01_, ne11_, nbytes);
++                }
 +                return;
 +            }
 +        }
@@ -131,7 +138,7 @@ index 1d89194..52efd68 100644
      if (src0t == GGML_TYPE_NVFP4) {
          static const bool nvfp4_mm_on  = [] { const char * e = getenv("GGML_OPENCL_NVFP4_MM"); return e != nullptr && atoi(e) != 0; }();
          static const bool nvfp4_mm_chk = [] { const char * e = getenv("GGML_OPENCL_NVFP4_MM_CHECK"); return e != nullptr && atoi(e) != 0; }();
-@@ -63016,6 +63093,71 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
+@@ -63016,6 +63100,71 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
          ggml_cl_mul_mat_id_float(backend, src0, src1, dst);
          return;
      }
