@@ -81,7 +81,9 @@ Re-measurement on the card is owed; the switch stays off until it passes.
 
 NEW (OpenCL, opt-in): NVFP4 `GET_ROWS` runs on the card (`GGML_OPENCL_GET_ROWS_NVFP4`, 0599): a 64-value
 block decoded as ggml's `dequantize_row_nvfp4` does, so a drafter whose weights are that type stops reading its
-rows on the CPU. Off, and the gate is `test-backend-ops` against the CPU reference plus the route cell's refusals.
+rows on the CPU. The kernel indexes every drawn row through the id tensor's three dimensions and strides and
+every destination slice through its own, so a slice batch over dims 2 and 3 is written whole. Off, and the gate
+is `test-backend-ops` against the CPU reference plus the route cell's refusals.
 
 NEW (OpenCL, opt-in): Dory's nGPT residual update keeps its row's `t` in the work-group's local memory
 (`GGML_OPENCL_NGPT_SLERP_SLM`, 0597): the same statements in the same order as 0114's kernel, the third global read
