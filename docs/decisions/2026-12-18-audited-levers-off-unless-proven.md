@@ -12,9 +12,11 @@ compared, and demanding one would keep such a lever off forever rather than unti
 amendment of 2026-12-20, extended on 2026-12-21 by the measurement that proved the three prefill
 levers). Neither shape may carry a KL figure worse than 0.03 nats: the bar holds wherever a KL
 figure is stated. The rule applies to the seventeen levers (eighteen switches: the F32MM tile lever
-is two switches) named below, whose decision is "off, and turning one on needs a recorded proof";
-the three prefill levers are on: their proofs are sections of this record and they ship by the
-operator's measurement-gated ruling of 2026-12-21. One further switch of the audited set is not an on/off at all:
+is two switches) named below, whose decision is "off, and turning one on needs a recorded proof".
+Two groups of that list are no longer held by it: the nine G1 decode levers left it on their set
+proof of 2026-12-19 (see the section under the table), and the three prefill levers of 1.9.6 are on -
+their proofs are sections of this record and they ship by the operator's measurement-gated ruling of
+2026-12-21. One further switch of the audited set is not an on/off at all:
 `GGML_OPENCL_CONCAT_SMALL_MAX` is the measured threshold **16384 elements**, and its decision is that
 number, with any change needing a decision of its own. Every other default-on switch of the series
 is outside this decision and keeps the value it ships.
@@ -45,6 +47,23 @@ is the place a proof goes, and the build fails when a lever is turned on without
 | the rs_replay form of the GDN | `GGML_OPENCL_GDN_RS_INTEL` | its own build's guard |
 | the rowsplit few-column product | `GGML_OPENCL_MV_Q8_ROWSPLIT_MC` | a context default with an override |
 | the flat few-column product | `GGML_OPENCL_MV_Q8_FLAT_MC` | a context default with an override |
+
+### The nine G1 decode levers left this set on their set proof
+
+The nine rows of the table whose read is "the shared lever table" - `GGML_OPENCL_TOPK_NIB`,
+`GGML_OPENCL_PICK_WIDE`, `GGML_OPENCL_IDX_PAD_SG`, `GGML_OPENCL_KQ_GU_SPLIT`,
+`GGML_OPENCL_KQ_RED_SPLIT`, `GGML_OPENCL_KQ_RED_TAIL1`, `GGML_OPENCL_ROUTER_RED1`,
+`GGML_OPENCL_ROUTER_TAIL1`, `GGML_OPENCL_SHEXP_GATE_RED1` - are **not held to this rule**: the
+operator's decision of 2026-12-19 ships them on as a set, in the modes the audit ruling of 2026-12-20
+pinned to the proof arm (`docs/decisions/2026-12-19-head-defaults.md`). They are listed above because
+they were in this set when it was written; what pins them now is the frozen half of the device-free
+cell, at those modes, with `=0` as each one's kill switch.
+
+The set proof: the nine enabled together against the all-off arm read the same answers - a 750-token
+greedy answer set **byte-identical**, answer sha256 `fd739186…`, at `-b 1` a mean KL of
+**+0.0000 nats** with the argmax identical, and **+3.44 %** decode against that arm. That is a
+measurement of the set, not of a lever, which is why it moved the nine out of this rule as one group
+and not one switch at a time.
 
 The eighteenth switch of the audited set is a number, not a switch:
 

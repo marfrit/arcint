@@ -16098,22 +16098,27 @@ fusions and two model fixes, and four levers of the speculative verify of a deco
 - 0580-opencl-verify-levers-flat-mc-concat-gdn-rs-intel.patch: four levers of a speculative verify, each behind its
   own switch: the flat q8_0 product's multi-column form (`GGML_OPENCL_MV_Q8_FLAT_MC`, default 0, so a start names the
   columns a launch, with the `_GRF` sibling and the `_CHECK` gate) and the rowsplit form on top of it (0581); the CONCAT small-copy threshold
-  (`GGML_OPENCL_CONCAT_SMALL_MAX`, default 1048576 elements); the rs_replay form of `GATED_DELTA_NET` on the Intel
-  generation kernel (`GGML_OPENCL_GDN_RS_INTEL`, default on: a verify's pending tokens at K = 1, one to eight tokens,
-  gathered mode, a shared q/k layout — its sums are the generation kernel's, the plain decode step's, not
-  `kernel_gated_delta_net`'s); and `GGML_OPENCL_MOE_UNIQ_LOG`, which reads the expert ids back and counts the distinct
-  experts against the (row, expert) pairs. The TAKEN lines of the first three name the resolved default at every load.
-  `code`.
-- 0581-opencl-rowsplit-mc.patch: `GGML_OPENCL_MV_Q8_ROWSPLIT_MC` (default 1): a product whose one-column form sums K in
+  (`GGML_OPENCL_CONCAT_SMALL_MAX`, default 16384 elements: the patch shipped the 64-fold 1048576 first and a card
+  window then priced the limit, which is why the measured 16384 is the value that ships and the wide one is the
+  opt-in); the rs_replay form of `GATED_DELTA_NET` on the Intel generation kernel (`GGML_OPENCL_GDN_RS_INTEL`,
+  default off, =1 enables: a verify's pending tokens at K = 1, one to eight tokens, gathered mode, a shared q/k
+  layout — its sums are the generation kernel's, the plain decode step's, not `kernel_gated_delta_net`'s, and that
+  difference has no byte-exactness or KL row on the served path, which is why the switch ships off); and
+  `GGML_OPENCL_MOE_UNIQ_LOG`, which reads the expert ids back and counts the distinct experts against the (row,
+  expert) pairs. The TAKEN line of the flat product, of the CONCAT threshold and of the rs form names the value each
+  resolved when its variable is set; unset, the first is 0, the second 16384 and the third off, and the rs kernels
+  are not built at all. `code`.
+- 0581-opencl-rowsplit-mc.patch: `GGML_OPENCL_MV_Q8_ROWSPLIT_MC` (default 0, `1` enables it: the identity of its sums
+  is recorded at the kernel and not on the served path, so it ships off): a product whose one-column form sums K in
   slices runs `kernel_mul_mv_q8_0_f32_rowsplit_mc` at that slice count, so a column's sums are the one-column rowsplit
   kernel's rather than the per-column flat kernel's; the slice count is the one-column form's own (whole 4-block steps
   a slice), and under `GGML_OPENCL_MV_Q8_FLAT_MC_CHECK` the reference of the compare is the rowsplit kernel a column.
   `code`.
-- 0582-opencl-fewq-exact-and-fewq-scope.patch: `GGML_OPENCL_FEWQ_EXACT` (default 1, `0` off): a Q8_0 weight times 2..16
-  f32 columns does not take the int8 few-column product, whose activation is quantized, but the f32-activation matvec,
-  whose per-column sums are the one-column kernel's — `1` with the multi-column flat kernel, up to 8 columns a launch
-  and the weights read once a launch, `2` with the flat kernel as `GGML_OPENCL_FEWQ=0` runs it, a weight pass a
-  column; the other three types keep the int8 product. And `GGML_OPENCL_FEWQ_SCOPE=verify`: the int8 product is
-  declined for every type in a graph the producer states as a prompt's (the prefill phase, short tail chunks
-  included), every other graph — a verify is a decode-phase graph — keeps it. `TAKEN ... path=fewq-exact` names the
-  resolved value when the variable is set. `code`.
+- 0582-opencl-fewq-exact-and-fewq-scope.patch:
+  `GGML_OPENCL_FEWQ_EXACT` (default 0, off; `1` or `2` the opt-in): a Q8_0 weight times 2..16 f32 columns does not take
+  the int8 few-column product, whose activation is quantized, but the f32-activation matvec, whose per-column sums are
+  the one-column kernel's — `1` with the multi-column flat kernel, up to 8 columns a launch and the weights read once a
+  launch, `2` with the flat kernel as `GGML_OPENCL_FEWQ=0` runs it, a weight pass a column; the other three types keep
+  the int8 product. And `GGML_OPENCL_FEWQ_SCOPE=verify`: the int8 product is declined for every type in a graph the
+  producer states as a prompt's (the prefill phase, short tail chunks included), every other graph — a verify is a
+  decode-phase graph — keeps it. `TAKEN ... path=fewq-exact` names the resolved value when the variable is set. `code`.
