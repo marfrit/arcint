@@ -1,0 +1,532 @@
+diff --git a/ggml/src/ggml-opencl/CMakeLists.txt b/ggml/src/ggml-opencl/CMakeLists.txt
+index e645771..3bea4dc 100644
+--- a/ggml/src/ggml-opencl/CMakeLists.txt
++++ b/ggml/src/ggml-opencl/CMakeLists.txt
+@@ -305,6 +305,7 @@ set(GGML_OPENCL_KERNELS
+     mul_mm_kq_f16
+     mul_mm_kq_i8
+     mul_mm_kq_i8_wide
++    mul_mm_nvfp4
+     mul_mm_kq_few
+     mul_mm_few_i8
+     mul_mm_kq_2d
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 9ebc3a9..8952b59 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -1704,6 +1704,10 @@ struct ggml_backend_opencl_context {
+     cl_kernel kernel_get_rows_f32, kernel_get_rows_f16, kernel_get_rows_i32, kernel_get_rows_q4_0;
+     cl_kernel kernel_get_rows_q8_0 = nullptr, kernel_get_rows_q8_0_flat = nullptr;   // low-bit rows
+     cl_kernel kernel_get_rows_nvfp4 = nullptr;   // 0599: NVFP4 rows (the draft's markov weights)
++    cl_program program_mul_mm_nvfp4 = nullptr;
++    cl_kernel kernel_mul_mv_nvfp4_f32 = nullptr;
++    cl_kernel kernel_mul_mv_id_nvfp4_f32 = nullptr;
++    cl_kernel kernel_mul_mm_nvfp4_f32 = nullptr;
+     cl_kernel kernel_get_rows_q3_K = nullptr;   // 0116: Q3_K in planes (mul_mv_iq_q8_1.cl)
+     cl_kernel kernel_get_rows_q2_K = nullptr;   // 0117: Q2_K in planes
+     cl_kernel kernel_set_rows_f32_i64, kernel_set_rows_f32_i32, kernel_set_rows_f16_i64, kernel_set_rows_f16_i32;
+@@ -4896,6 +4900,30 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+         GGML_LOG_CONT(".");
+     }
+ 
++    // mul_mm_nvfp4 (optional; gated by GGML_OPENCL_NVFP4_MM on Intel)
++    if (backend_ctx->gpu_family == INTEL) {
++#ifdef GGML_OPENCL_EMBED_KERNELS
++        const std::string nvfp4_src {
++            #include "mul_mm_nvfp4.cl.h"
++        };
++#else
++        const std::string nvfp4_src = read_file("mul_mm_nvfp4.cl");
++#endif
++        if (!nvfp4_src.empty()) {
++            backend_ctx->program_mul_mm_nvfp4 = build_program_from_source_optional(backend_ctx, nvfp4_src.c_str(), compile_opts);
++            if (backend_ctx->program_mul_mm_nvfp4 != nullptr) {
++                cl_int e0 = CL_SUCCESS, e1 = CL_SUCCESS, e2 = CL_SUCCESS;
++                backend_ctx->kernel_mul_mv_nvfp4_f32    = clCreateKernel(backend_ctx->program_mul_mm_nvfp4, "kernel_mul_mv_nvfp4_f32", &e0);
++                backend_ctx->kernel_mul_mv_id_nvfp4_f32 = clCreateKernel(backend_ctx->program_mul_mm_nvfp4, "kernel_mul_mv_id_nvfp4_f32", &e1);
++                backend_ctx->kernel_mul_mm_nvfp4_f32    = clCreateKernel(backend_ctx->program_mul_mm_nvfp4, "kernel_mul_mm_nvfp4_f32", &e2);
++                if (e0 != CL_SUCCESS) { backend_ctx->kernel_mul_mv_nvfp4_f32 = nullptr; }
++                if (e1 != CL_SUCCESS) { backend_ctx->kernel_mul_mv_id_nvfp4_f32 = nullptr; }
++                if (e2 != CL_SUCCESS) { backend_ctx->kernel_mul_mm_nvfp4_f32 = nullptr; }
++            }
++        }
++        GGML_LOG_CONT(".");
++    }
++
+     // solve_tri_f32
+     {
+ #ifdef GGML_OPENCL_EMBED_KERNELS
+@@ -25538,6 +25566,13 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+                 // / Qwen3.6-35B q8_0 GDN ssm_out) runs on GPU via the per-slice broadcast
+                 // iteration in ggml_cl_mul_mat. No special-casing needed.
+                 return op->src[1]->type == GGML_TYPE_F32;
++            } else if (op->src[0]->type == GGML_TYPE_NVFP4) {
++                static const bool nvfp4_mm_on = [] { const char * e = getenv("GGML_OPENCL_NVFP4_MM"); return e != nullptr && atoi(e) != 0; }();
++                return nvfp4_mm_on && backend_ctx->gpu_family == INTEL &&
++                       backend_ctx->kernel_mul_mv_nvfp4_f32 != nullptr &&
++                       op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
++                       op->src[0]->ne[0] % 64 == 0 &&
++                       op->src[1]->nb[0] == sizeof(float) && op->nb[0] == sizeof(float);
+             }
+             return false;
+         case GGML_OP_MUL_MAT_ID: {
+@@ -25575,6 +25610,16 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+                 ggml_cl_downgrade("op=MUL_MAT_ID type=%s k=%d path=cpu reason=%s", ggml_type_name(op->src[0]->type), (int) op->src[0]->ne[0],
+                                   a.kq_downgrade == 2 ? "kernels-missing" : "shape");
+             }
++            if (route == GGML_CL_MM_ID_ROUTE_NONE && op->src[0]->type == GGML_TYPE_NVFP4) {
++                static const bool nvfp4_mm_on = [] { const char * e = getenv("GGML_OPENCL_NVFP4_MM"); return e != nullptr && atoi(e) != 0; }();
++                return nvfp4_mm_on && backend_ctx->gpu_family == INTEL &&
++                       backend_ctx->kernel_mul_mv_id_nvfp4_f32 != nullptr &&
++                       op->src[1]->type == GGML_TYPE_F32 &&
++                       op->src[2]->type == GGML_TYPE_I32 &&
++                       op->type == GGML_TYPE_F32 &&
++                       op->src[0]->ne[0] % 64 == 0 &&
++                       op->src[1]->nb[0] == sizeof(float) && op->nb[0] == sizeof(float);
++            }
+             return route != GGML_CL_MM_ID_ROUTE_NONE;
+         }
+         case GGML_OP_RESHAPE:
+@@ -55450,6 +55495,80 @@ static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * sr
+         return;
+     }
+ 
++    if (src0t == GGML_TYPE_NVFP4) {
++        static const bool nvfp4_mm_on  = [] { const char * e = getenv("GGML_OPENCL_NVFP4_MM"); return e != nullptr && atoi(e) != 0; }();
++        static const bool nvfp4_mm_chk = [] { const char * e = getenv("GGML_OPENCL_NVFP4_MM_CHECK"); return e != nullptr && atoi(e) != 0; }();
++        GGML_ASSERT(nvfp4_mm_on && backend_ctx->kernel_mul_mv_nvfp4_f32 != nullptr);
++        ggml_tensor_extra_cl * e0 = (ggml_tensor_extra_cl *) src0->extra;
++        ggml_tensor_extra_cl * e1 = (ggml_tensor_extra_cl *) src1->extra;
++        ggml_tensor_extra_cl * ed = (ggml_tensor_extra_cl *) dst->extra;
++        const cl_ulong off0 = e0->offset + src0->view_offs;
++        const cl_ulong off1 = e1->offset + src1->view_offs;
++        const cl_ulong offd = ed->offset + dst->view_offs;
++        const int ne00_ = (int) src0->ne[0], ne01_ = (int) src0->ne[1], ne02_ = (int) src0->ne[2], ne03_ = (int) src0->ne[3];
++        const int ne11_ = (int) src1->ne[1], ne12_ = (int) src1->ne[2], ne13_ = (int) src1->ne[3];
++        const cl_ulong nb01_ = src0->nb[1], nb02_ = src0->nb[2], nb03_ = src0->nb[3];
++        const cl_ulong nb11_ = src1->nb[1], nb12_ = src1->nb[2], nb13_ = src1->nb[3];
++        const cl_ulong nb1_  = dst->nb[1],  nb2_  = dst->nb[2],  nb3_  = dst->nb[3];
++        auto set_args = [&](cl_kernel k) {
++            cl_uint a = 0;
++            CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem),   &e0->data_device));
++            CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &off0));
++            CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem),   &e1->data_device));
++            CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &off1));
++            CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem),   &ed->data_device));
++            CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &offd));
++            CL_CHECK(clSetKernelArg(k, a++, sizeof(int),      &ne00_));
++            CL_CHECK(clSetKernelArg(k, a++, sizeof(int),      &ne01_));
++            CL_CHECK(clSetKernelArg(k, a++, sizeof(int),      &ne02_));
++            CL_CHECK(clSetKernelArg(k, a++, sizeof(int),      &ne03_));
++            CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nb01_));
++            CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nb02_));
++            CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nb03_));
++            CL_CHECK(clSetKernelArg(k, a++, sizeof(int),      &ne11_));
++            CL_CHECK(clSetKernelArg(k, a++, sizeof(int),      &ne12_));
++            CL_CHECK(clSetKernelArg(k, a++, sizeof(int),      &ne13_));
++            CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nb11_));
++            CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nb12_));
++            CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nb13_));
++            CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nb1_));
++            CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nb2_));
++            CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nb3_));
++        };
++        const bool use_mm = backend_ctx->kernel_mul_mm_nvfp4_f32 != nullptr && ne11_ >= 16 && ne01_ >= 32;
++        if (use_mm) {
++            cl_kernel km = backend_ctx->kernel_mul_mm_nvfp4_f32;
++            set_args(km);
++            const size_t l[3] = { 16, 16, 1 };
++            const size_t g[3] = { (size_t)((ne11_ + 15) / 16) * 16, (size_t)((ne01_ + 31) / 32) * 16, (size_t)ne12_ * (size_t)ne13_ };
++            backend_ctx->enqueue_ndrange_kernel(km, 3, g, l, dst);
++            if (nvfp4_mm_chk) {
++                const size_t nbytes = ggml_nbytes(dst);
++                std::vector<float> a_out(nbytes / sizeof(float)), b_out(nbytes / sizeof(float));
++                CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, ed->data_device, CL_TRUE, offd, nbytes, a_out.data(), 0, NULL, NULL));
++                cl_kernel kv = backend_ctx->kernel_mul_mv_nvfp4_f32;
++                set_args(kv);
++                const size_t lv[3] = { 16, 4, 1 };
++                const size_t gv[3] = { 16, (size_t)((ne01_ + 3) / 4) * 4, (size_t)ne11_ * (size_t)ne12_ * (size_t)ne13_ };
++                backend_ctx->enqueue_ndrange_kernel(kv, 3, gv, lv, dst);
++                CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, ed->data_device, CL_TRUE, offd, nbytes, b_out.data(), 0, NULL, NULL));
++                float max_d = 0.0f;
++                for (size_t i = 0; i < a_out.size(); ++i) {
++                    const float d = fabsf(a_out[i] - b_out[i]);
++                    if (d > max_d) { max_d = d; }
++                }
++                GGML_LOG_WARN("NVFP4-MM-CHECK ne00=%d ne01=%d ne11=%d max_diff=%g\n", ne00_, ne01_, ne11_, max_d);
++            }
++        } else {
++            cl_kernel kv = backend_ctx->kernel_mul_mv_nvfp4_f32;
++            set_args(kv);
++            const size_t l[3] = { 16, 4, 1 };
++            const size_t g[3] = { 16, (size_t)((ne01_ + 3) / 4) * 4, (size_t)ne11_ * (size_t)ne12_ * (size_t)ne13_ };
++            backend_ctx->enqueue_ndrange_kernel(kv, 3, g, l, dst);
++        }
++        return;
++    }
++
+ #ifdef GGML_OPENCL_SOA_Q
+     // ARC-LAB 0115: Q4_0, Q8_0, IQ4_XS, IQ4_NL x 2-16 columns, ahead of the Q8_0 GEMMs below (16 columns
+     // and up) and the Q4_0 / IQ4 paths further down
+@@ -62851,6 +62970,55 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
+         ggml_cl_mul_mat_id_float(backend, src0, src1, dst);
+         return;
+     }
++    if (src0->type == GGML_TYPE_NVFP4) {
++        GGML_ASSERT(src0->extra && src1->extra && dst->extra && dst->src[2] && dst->src[2]->extra);
++        ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *) backend->context;
++        GGML_ASSERT(backend_ctx->kernel_mul_mv_id_nvfp4_f32 != nullptr);
++        const ggml_tensor * src2 = dst->src[2];
++        ggml_tensor_extra_cl * e0 = (ggml_tensor_extra_cl *) src0->extra;
++        ggml_tensor_extra_cl * e1 = (ggml_tensor_extra_cl *) src1->extra;
++        ggml_tensor_extra_cl * e2 = (ggml_tensor_extra_cl *) src2->extra;
++        ggml_tensor_extra_cl * ed = (ggml_tensor_extra_cl *) dst->extra;
++        const cl_ulong off0 = e0->offset + src0->view_offs;
++        const cl_ulong off1 = e1->offset + src1->view_offs;
++        const cl_ulong offi = e2->offset + src2->view_offs;
++        const cl_ulong offd = ed->offset + dst->view_offs;
++        const int ne00_ = (int) src0->ne[0], ne01_ = (int) src0->ne[1], ne02_ = (int) src0->ne[2];
++        const cl_ulong nb01_ = src0->nb[1], nb02_ = src0->nb[2];
++        const int ne11_ = (int) src1->ne[1];
++        const cl_ulong nb11_ = src1->nb[1], nb12_ = src1->nb[2];
++        const int n_used_ = (int) src2->ne[0], n_tok_ = (int) src2->ne[1];
++        const cl_ulong nbi0_ = src2->nb[0], nbi1_ = src2->nb[1];
++        const cl_ulong nb1_ = dst->nb[1], nb2_ = dst->nb[2];
++        cl_kernel k = backend_ctx->kernel_mul_mv_id_nvfp4_f32;
++        cl_uint a = 0;
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem),   &e0->data_device));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &off0));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem),   &e1->data_device));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &off1));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem),   &e2->data_device));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &offi));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem),   &ed->data_device));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &offd));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(int),      &ne00_));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(int),      &ne01_));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(int),      &ne02_));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nb01_));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nb02_));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(int),      &ne11_));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nb11_));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nb12_));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(int),      &n_used_));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(int),      &n_tok_));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nbi0_));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nbi1_));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nb1_));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nb2_));
++        const size_t l[3] = { 16, 4, 1 };
++        const size_t g[3] = { 16, (size_t)((ne01_ + 3) / 4) * 4, (size_t)n_used_ * (size_t)n_tok_ };
++        backend_ctx->enqueue_ndrange_kernel(k, 3, g, l, dst);
++        return;
++    }
+ 
+     GGML_ASSERT(src0);
+     GGML_ASSERT(src0->extra);
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mm_nvfp4.cl b/ggml/src/ggml-opencl/kernels/mul_mm_nvfp4.cl
+new file mode 100644
+index 0000000..66e46c9
+--- /dev/null
++++ b/ggml/src/ggml-opencl/kernels/mul_mm_nvfp4.cl
+@@ -0,0 +1,278 @@
++#pragma OPENCL EXTENSION cl_khr_fp16 : enable
++#pragma OPENCL EXTENSION cl_intel_subgroups : enable
++
++//------------------------------------------------------------------------------
++// NVFP4 MUL_MAT and MUL_MAT_ID kernels (block_nvfp4: 4 UE4M3 scale bytes, one
++// per 16-value sub-block, followed by 32 packed E2M1 nibble bytes; 36 bytes
++// per 64 values). Scale and E2M1 value table match ggml dequantize_row_nvfp4
++// bit for bit: nvfp4_scale_to_f32 carries the 0.5 factor paired with integer
++// kvalues_fp4 magnitudes { 0, 1, 2, 3, 4, 6, 8, 12 }.
++//------------------------------------------------------------------------------
++
++#ifndef QK_NVFP4
++#define QK_NVFP4 64
++#endif
++#ifndef QK_NVFP4_SUB
++#define QK_NVFP4_SUB 16
++#endif
++#define NVFP4_N_SUB  (QK_NVFP4 / QK_NVFP4_SUB)
++#define NVFP4_BLK_SZ (NVFP4_N_SUB + QK_NVFP4 / 2)
++
++static inline float nvfp4_scale_to_f32(uchar x) {
++    if (x == 0u || x == 0x7Fu) {
++        return 0.0f;
++    }
++    const uint e = (x >> 3) & 0xFu;
++    const uint m = x & 0x7u;
++    const float pow2 = as_float((e == 0u ? 117u : e + 120u) << 23);
++    const float mant = e == 0u ? (float) m : 1.0f + (float) m * 0.125f;
++    return mant * pow2 * 0.5f;
++}
++
++static inline float nvfp4_value_to_f32(uchar nibble) {
++    const float mag[8] = { 0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f };
++    const float v = mag[nibble & 7u];
++    return (nibble & 8u) ? -v : v;
++}
++
++// Dot product of one 64-value NVFP4 block and 64 f32 values across a 16-lane
++// sub-group. Lane l owns sub-block sb = l >> 2 and byte pair j = (l & 3) * 2,
++// covering indices sb*16 + {j, j+1, j+8, j+9} with one shared scale.
++static inline float nvfp4_block_dot_sg16(
++        global const uchar * bp,
++        global const float * x,
++        int sg_lane) {
++    const int sb = sg_lane >> 2;
++    const int j  = (sg_lane & 3) * 2;
++    const float sc = nvfp4_scale_to_f32(bp[sb]);
++    global const uchar * qs = bp + NVFP4_N_SUB + sb * (QK_NVFP4_SUB / 2) + j;
++    global const float * xs = x + sb * QK_NVFP4_SUB + j;
++    const uchar q0 = qs[0];
++    const uchar q1 = qs[1];
++    float s = 0.0f;
++    s = mad(nvfp4_value_to_f32(q0 & 0x0Fu),        xs[0], s);
++    s = mad(nvfp4_value_to_f32(q1 & 0x0Fu),        xs[1], s);
++    s = mad(nvfp4_value_to_f32((q0 >> 4) & 0x0Fu), xs[8], s);
++    s = mad(nvfp4_value_to_f32((q1 >> 4) & 0x0Fu), xs[9], s);
++    return s * sc;
++}
++
++// 1. Decode MATVEC: dst[col, row] = dot(src0[row, :], src1[col, :])
++//    Launch: lws = {16, N_SG, 1}
++//            gws = {16, ceil_div(ne01, N_SG) * N_SG, ne11 * ne12 * ne13}
++__attribute__((intel_reqd_sub_group_size(16)))
++kernel void kernel_mul_mv_nvfp4_f32(
++        global const char * src0, ulong off0,
++        global const char * src1, ulong off1,
++        global char       * dst,  ulong offd,
++        int   ne00, int ne01, int ne02, int ne03,
++        ulong nb01, ulong nb02, ulong nb03,
++        int   ne11, int ne12, int ne13,
++        ulong nb11, ulong nb12, ulong nb13,
++        ulong nb1,  ulong nb2,  ulong nb3) {
++    const int row = (int) get_global_id(1);
++    const int idx = (int) get_global_id(2);
++    if (row >= ne01 || idx >= ne11 * ne12 * ne13) {
++        return;
++    }
++
++    const int i11 = idx % ne11;
++    const int tmp = idx / ne11;
++    const int i12 = tmp % ne12;
++    const int i13 = tmp / ne12;
++    const int i02 = i12 % ne02;
++    const int i03 = i13 % ne03;
++
++    const int sg_lane = (int) get_sub_group_local_id();
++    const int n_blk   = ne00 / QK_NVFP4;
++
++    global const uchar * wrow = (global const uchar *) (
++        src0 + off0 + (ulong) row * nb01 + (ulong) i02 * nb02 + (ulong) i03 * nb03);
++    global const float * xrow = (global const float *) (
++        src1 + off1 + (ulong) i11 * nb11 + (ulong) i12 * nb12 + (ulong) i13 * nb13);
++
++    float acc = 0.0f;
++    for (int blk = 0; blk < n_blk; ++blk) {
++        acc += nvfp4_block_dot_sg16(
++            wrow + (ulong) blk * NVFP4_BLK_SZ,
++            xrow + (ulong) blk * QK_NVFP4,
++            sg_lane);
++    }
++
++    acc = sub_group_reduce_add(acc);
++    if (sg_lane == 0) {
++        global float * out = (global float *) (
++            dst + offd + (ulong) i11 * nb1 + (ulong) i12 * nb2 + (ulong) i13 * nb3);
++        out[row] = acc;
++    }
++}
++
++// 2. Routed MoE MATVEC: MUL_MAT_ID
++//    src0: [ne00, ne01, ne02] NVFP4 expert weights
++//    src1: [ne00, ne11, ne12] F32 activations (i11 = used % ne11)
++//    ids:  [n_used, n_tok] int32 expert indices
++//    dst:  [ne01, n_used, n_tok] F32
++//    Launch: lws = {16, N_SG, 1}
++//            gws = {16, ceil_div(ne01, N_SG) * N_SG, n_used * n_tok}
++__attribute__((intel_reqd_sub_group_size(16)))
++kernel void kernel_mul_mv_id_nvfp4_f32(
++        global const char * src0, ulong off0,
++        global const char * src1, ulong off1,
++        global const char * ids,  ulong offi,
++        global char       * dst,  ulong offd,
++        int   ne00, int ne01, int ne02,
++        ulong nb01, ulong nb02,
++        int   ne11,
++        ulong nb11, ulong nb12,
++        int   n_used, int n_tok,
++        ulong nbi0, ulong nbi1,
++        ulong nb1,  ulong nb2) {
++    const int row  = (int) get_global_id(1);
++    const int slot = (int) get_global_id(2);
++    if (row >= ne01 || slot >= n_used * n_tok) {
++        return;
++    }
++
++    const int used = slot % n_used;
++    const int tok  = slot / n_used;
++    const int expert = *((global const int *) (
++        ids + offi + (ulong) used * nbi0 + (ulong) tok * nbi1));
++    const int sg_lane = (int) get_sub_group_local_id();
++
++    global float * out = (global float *) (
++        dst + offd + (ulong) used * nb1 + (ulong) tok * nb2);
++
++    if (expert < 0 || expert >= ne02) {
++        if (sg_lane == 0) {
++            out[row] = 0.0f;
++        }
++        return;
++    }
++
++    const int i11   = used % ne11;
++    const int n_blk = ne00 / QK_NVFP4;
++
++    global const uchar * wrow = (global const uchar *) (
++        src0 + off0 + (ulong) row * nb01 + (ulong) expert * nb02);
++    global const float * xrow = (global const float *) (
++        src1 + off1 + (ulong) i11 * nb11 + (ulong) tok * nb12);
++
++    float acc = 0.0f;
++    for (int blk = 0; blk < n_blk; ++blk) {
++        acc += nvfp4_block_dot_sg16(
++            wrow + (ulong) blk * NVFP4_BLK_SZ,
++            xrow + (ulong) blk * QK_NVFP4,
++            sg_lane);
++    }
++
++    acc = sub_group_reduce_add(acc);
++    if (sg_lane == 0) {
++        out[row] = acc;
++    }
++}
++
++// 3. Tiled prefill GEMM: BM = 32, BN = 16, BK = 64 (12 KiB SLM)
++//    Launch: lws = {16, 16, 1}
++//            gws = {ceil_div(ne11, 16) * 16, ceil_div(ne01, 32) * 16, ne12 * ne13}
++#define NVFP4_BM 32
++#define NVFP4_BN 16
++#define NVFP4_BK QK_NVFP4
++
++__attribute__((intel_reqd_sub_group_size(16)))
++kernel void kernel_mul_mm_nvfp4_f32(
++        global const char * src0, ulong off0,
++        global const char * src1, ulong off1,
++        global char       * dst,  ulong offd,
++        int   ne00, int ne01, int ne02, int ne03,
++        ulong nb01, ulong nb02, ulong nb03,
++        int   ne11, int ne12, int ne13,
++        ulong nb11, ulong nb12, ulong nb13,
++        ulong nb1,  ulong nb2,  ulong nb3) {
++    const int lx = (int) get_local_id(0);
++    const int ly = (int) get_local_id(1);
++    const int col_base = (int) get_group_id(0) * NVFP4_BN;
++    const int row_base = (int) get_group_id(1) * NVFP4_BM;
++    const int bidx     = (int) get_group_id(2);
++
++    const int i12 = bidx % ne12;
++    const int i13 = bidx / ne12;
++    const int i02 = i12 % ne02;
++    const int i03 = i13 % ne03;
++
++    const int n_blk = ne00 / QK_NVFP4;
++    const int sb    = lx >> 2;
++    const int j     = (lx & 3) * 2;
++    const int k_off = sb * QK_NVFP4_SUB + j;
++
++    local float As[NVFP4_BM][NVFP4_BK];
++    local float Bs[NVFP4_BN][NVFP4_BK];
++
++    global const char * base0 = src0 + off0 + (ulong) i02 * nb02 + (ulong) i03 * nb03;
++    global const char * base1 = src1 + off1 + (ulong) i12 * nb12 + (ulong) i13 * nb13;
++
++    float acc0 = 0.0f;
++    float acc1 = 0.0f;
++
++    for (int blk = 0; blk < n_blk; ++blk) {
++        _Pragma("unroll")
++        for (int h = 0; h < 2; ++h) {
++            const int r_loc = ly + h * 16;
++            const int r_glb = row_base + r_loc;
++            if (r_glb < ne01) {
++                global const uchar * bp = (global const uchar *) (
++                    base0 + (ulong) r_glb * nb01) + (ulong) blk * NVFP4_BLK_SZ;
++                const float sc = nvfp4_scale_to_f32(bp[sb]);
++                global const uchar * qs = bp + NVFP4_N_SUB + sb * (QK_NVFP4_SUB / 2) + j;
++                const uchar q0 = qs[0];
++                const uchar q1 = qs[1];
++                As[r_loc][k_off]     = nvfp4_value_to_f32(q0 & 0x0Fu)        * sc;
++                As[r_loc][k_off + 1] = nvfp4_value_to_f32(q1 & 0x0Fu)        * sc;
++                As[r_loc][k_off + 8] = nvfp4_value_to_f32((q0 >> 4) & 0x0Fu) * sc;
++                As[r_loc][k_off + 9] = nvfp4_value_to_f32((q1 >> 4) & 0x0Fu) * sc;
++            } else {
++                As[r_loc][k_off]     = 0.0f;
++                As[r_loc][k_off + 1] = 0.0f;
++                As[r_loc][k_off + 8] = 0.0f;
++                As[r_loc][k_off + 9] = 0.0f;
++            }
++        }
++
++        const int c_glb = col_base + ly;
++        const int kx    = lx * 4;
++        if (c_glb < ne11) {
++            global const float * xp = (global const float *) (
++                base1 + (ulong) c_glb * nb11) + (ulong) blk * QK_NVFP4 + kx;
++            Bs[ly][kx]     = xp[0];
++            Bs[ly][kx + 1] = xp[1];
++            Bs[ly][kx + 2] = xp[2];
++            Bs[ly][kx + 3] = xp[3];
++        } else {
++            Bs[ly][kx]     = 0.0f;
++            Bs[ly][kx + 1] = 0.0f;
++            Bs[ly][kx + 2] = 0.0f;
++            Bs[ly][kx + 3] = 0.0f;
++        }
++
++        barrier(CLK_LOCAL_MEM_FENCE);
++
++        for (int k = 0; k < NVFP4_BK; ++k) {
++            const float b = Bs[lx][k];
++            acc0 = mad(As[ly][k],      b, acc0);
++            acc1 = mad(As[ly + 16][k], b, acc1);
++        }
++
++        barrier(CLK_LOCAL_MEM_FENCE);
++    }
++
++    const int col = col_base + lx;
++    if (col < ne11) {
++        global float * out = (global float *) (
++            dst + offd + (ulong) col * nb1 + (ulong) i12 * nb2 + (ulong) i13 * nb3);
++        if (row_base + ly < ne01) {
++            out[row_base + ly] = acc0;
++        }
++        if (row_base + ly + 16 < ne01) {
++            out[row_base + ly + 16] = acc1;
++        }
++    }
++}
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 6aeb7ab..3f4532a 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -17615,6 +17615,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         test_cases.emplace_back(new test_get_rows(GGML_TYPE_NVFP4,  512,    6,  4, 3, 2, v));
+     }
+ 
++    // NVFP4 MUL_MAT (decode mv + prefill mm) and MUL_MAT_ID cases against CPU reference
++    for (int n : { 1, 4, 16, 32 }) {
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 256, n, 128, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 512, n,  64, {1, 1}, {1, 1}));
++    }
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32,  33, 16, 128, {2, 1}, {4, 2}));
++    for (int n : { 1, 4, 16 }) {
++        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 8, 4, true,  256, n, 128));
++        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 8, 4, false, 128, n,  64));
++    }
++
+     for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_Q4_0}) {
+         test_cases.emplace_back(new test_get_rows(type, 300*256,   5,         4,   1,   2, false));
+         test_cases.emplace_back(new test_get_rows(type,     256,   80000, 70000,   2,   1, false));

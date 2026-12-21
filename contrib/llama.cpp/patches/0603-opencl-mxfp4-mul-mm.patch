@@ -1,0 +1,411 @@
+diff --git a/ggml/src/ggml-opencl/CMakeLists.txt b/ggml/src/ggml-opencl/CMakeLists.txt
+index d119460..cbdcd0e 100644
+--- a/ggml/src/ggml-opencl/CMakeLists.txt
++++ b/ggml/src/ggml-opencl/CMakeLists.txt
+@@ -307,6 +307,7 @@ set(GGML_OPENCL_KERNELS
+     mul_mm_kq_i8_wide
+     mul_mm_nvfp4
+     mul_mm_nvfp4_i8
++    mul_mm_mxfp4
+     mul_mm_kq_few
+     mul_mm_few_i8
+     mul_mm_kq_2d
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index b546efc..25999f6 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -1711,6 +1711,9 @@ struct ggml_backend_opencl_context {
+     cl_program program_mul_mm_nvfp4_i8 = nullptr;
+     cl_kernel kernel_mul_mm_id_nvfp4_i8 = nullptr;
+     cl_kernel kernel_mul_mm_id_nvfp4_i8_wide = nullptr;
++    cl_program program_mul_mm_mxfp4 = nullptr;
++    cl_kernel kernel_mul_mm_mxfp4_f32 = nullptr;
++    cl_kernel kernel_mul_mm_id_mxfp4_f32 = nullptr;
+     cl_kernel kernel_get_rows_q3_K = nullptr;   // 0116: Q3_K in planes (mul_mv_iq_q8_1.cl)
+     cl_kernel kernel_get_rows_q2_K = nullptr;   // 0117: Q2_K in planes
+     cl_kernel kernel_set_rows_f32_i64, kernel_set_rows_f32_i32, kernel_set_rows_f16_i64, kernel_set_rows_f16_i32;
+@@ -4958,6 +4961,28 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+         }
+     }
+ 
++    // mul_mm_mxfp4 (optional; gated by GGML_OPENCL_MXFP4_MM on Intel)
++    if (backend_ctx->gpu_family == INTEL) {
++#ifdef GGML_OPENCL_EMBED_KERNELS
++        const std::string mxfp4_src {
++            #include "mul_mm_mxfp4.cl.h"
++        };
++#else
++        const std::string mxfp4_src = read_file("mul_mm_mxfp4.cl");
++#endif
++        if (!mxfp4_src.empty()) {
++            backend_ctx->program_mul_mm_mxfp4 = build_program_from_source_optional(backend_ctx, mxfp4_src.c_str(), compile_opts);
++            if (backend_ctx->program_mul_mm_mxfp4 != nullptr) {
++                cl_int em0 = CL_SUCCESS, em1 = CL_SUCCESS;
++                backend_ctx->kernel_mul_mm_mxfp4_f32    = clCreateKernel(backend_ctx->program_mul_mm_mxfp4, "kernel_mul_mm_mxfp4_f32", &em0);
++                backend_ctx->kernel_mul_mm_id_mxfp4_f32 = clCreateKernel(backend_ctx->program_mul_mm_mxfp4, "kernel_mul_mm_id_mxfp4_f32", &em1);
++                if (em0 != CL_SUCCESS) { backend_ctx->kernel_mul_mm_mxfp4_f32 = nullptr; }
++                if (em1 != CL_SUCCESS) { backend_ctx->kernel_mul_mm_id_mxfp4_f32 = nullptr; }
++            }
++        }
++        GGML_LOG_CONT(".");
++    }
++
+     // solve_tri_f32
+     {
+ #ifdef GGML_OPENCL_EMBED_KERNELS
+@@ -55537,6 +55562,58 @@ static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * sr
+         return;
+     }
+ 
++#ifdef GGML_OPENCL_SOA_Q
++    if (src0t == GGML_TYPE_MXFP4 && backend_ctx->gpu_family == INTEL &&
++        backend_ctx->kernel_mul_mm_mxfp4_f32 != nullptr &&
++        src1t == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
++        src1->ne[1] >= 16 && src0->ne[1] >= 32 && src0->ne[0] % 32 == 0 &&
++        src1->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float)) {
++        static const bool mxfp4_mm_on = [] { const char * e = getenv("GGML_OPENCL_MXFP4_MM"); return e != nullptr && atoi(e) != 0; }();
++        if (mxfp4_mm_on) {
++            const ggml_tensor_extra_cl_mxfp4 * e0 = (const ggml_tensor_extra_cl_mxfp4 *) src0->extra;
++            if (e0 != nullptr && e0->q != nullptr && e0->e != nullptr && src0->view_offs == 0) {
++                const ggml_tensor_extra_cl * e1 = (const ggml_tensor_extra_cl *) src1->extra;
++                const ggml_tensor_extra_cl * ed = (const ggml_tensor_extra_cl *) dst->extra;
++                const cl_ulong off1 = e1->offset + src1->view_offs;
++                const cl_ulong offd = ed->offset + dst->view_offs;
++                const int ne00_ = (int) src0->ne[0], ne01_ = (int) src0->ne[1], ne02_ = (int) src0->ne[2], ne03_ = (int) src0->ne[3];
++                const int ne11_ = (int) src1->ne[1], ne12_ = (int) src1->ne[2], ne13_ = (int) src1->ne[3];
++                const cl_ulong nb01_ = src0->nb[1], nb02_ = src0->nb[2], nb03_ = src0->nb[3];
++                const cl_ulong nb11_ = src1->nb[1], nb12_ = src1->nb[2], nb13_ = src1->nb[3];
++                const cl_ulong nb1_  = dst->nb[1],  nb2_  = dst->nb[2],  nb3_  = dst->nb[3];
++                cl_kernel km = backend_ctx->kernel_mul_mm_mxfp4_f32;
++                cl_uint a = 0;
++                CL_CHECK(clSetKernelArg(km, a++, sizeof(cl_mem),   &e0->q));
++                CL_CHECK(clSetKernelArg(km, a++, sizeof(cl_mem),   &e0->e));
++                CL_CHECK(clSetKernelArg(km, a++, sizeof(cl_mem),   &e1->data_device));
++                CL_CHECK(clSetKernelArg(km, a++, sizeof(cl_ulong), &off1));
++                CL_CHECK(clSetKernelArg(km, a++, sizeof(cl_mem),   &ed->data_device));
++                CL_CHECK(clSetKernelArg(km, a++, sizeof(cl_ulong), &offd));
++                CL_CHECK(clSetKernelArg(km, a++, sizeof(int),      &ne00_));
++                CL_CHECK(clSetKernelArg(km, a++, sizeof(int),      &ne01_));
++                CL_CHECK(clSetKernelArg(km, a++, sizeof(int),      &ne02_));
++                CL_CHECK(clSetKernelArg(km, a++, sizeof(int),      &ne03_));
++                CL_CHECK(clSetKernelArg(km, a++, sizeof(cl_ulong), &nb01_));
++                CL_CHECK(clSetKernelArg(km, a++, sizeof(cl_ulong), &nb02_));
++                CL_CHECK(clSetKernelArg(km, a++, sizeof(cl_ulong), &nb03_));
++                CL_CHECK(clSetKernelArg(km, a++, sizeof(int),      &ne11_));
++                CL_CHECK(clSetKernelArg(km, a++, sizeof(int),      &ne12_));
++                CL_CHECK(clSetKernelArg(km, a++, sizeof(int),      &ne13_));
++                CL_CHECK(clSetKernelArg(km, a++, sizeof(cl_ulong), &nb11_));
++                CL_CHECK(clSetKernelArg(km, a++, sizeof(cl_ulong), &nb12_));
++                CL_CHECK(clSetKernelArg(km, a++, sizeof(cl_ulong), &nb13_));
++                CL_CHECK(clSetKernelArg(km, a++, sizeof(cl_ulong), &nb1_));
++                CL_CHECK(clSetKernelArg(km, a++, sizeof(cl_ulong), &nb2_));
++                CL_CHECK(clSetKernelArg(km, a++, sizeof(cl_ulong), &nb3_));
++                size_t l[3] = { 16, 16, 1 };
++                size_t g[3] = { (size_t)((ne11_ + 15) / 16) * 16, (size_t)((ne01_ + 31) / 32) * 16, (size_t) ne12_ * (size_t) ne13_ };
++                backend_ctx->enqueue_ndrange_kernel(km, 3, g, l, dst);
++                return;
++            }
++        }
++    }
++#endif
++
+     if (src0t == GGML_TYPE_NVFP4) {
+         static const bool nvfp4_mm_on  = [] { const char * e = getenv("GGML_OPENCL_NVFP4_MM"); return e != nullptr && atoi(e) != 0; }();
+         static const bool nvfp4_mm_chk = [] { const char * e = getenv("GGML_OPENCL_NVFP4_MM_CHECK"); return e != nullptr && atoi(e) != 0; }();
+@@ -63012,6 +63089,71 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
+         ggml_cl_mul_mat_id_float(backend, src0, src1, dst);
+         return;
+     }
++#ifdef GGML_OPENCL_SOA_Q
++    if (src0->type == GGML_TYPE_MXFP4 && dst->src[2] != nullptr) {
++        static const bool mxfp4_mm_on  = [] { const char * e = getenv("GGML_OPENCL_MXFP4_MM"); return e != nullptr && atoi(e) != 0; }();
++        static const bool mxfp4_mm_chk = [] { const char * e = getenv("GGML_OPENCL_MXFP4_MM_CHECK"); return e != nullptr && atoi(e) != 0; }();
++        ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *) backend->context;
++        if (mxfp4_mm_on && backend_ctx->gpu_family == INTEL &&
++            backend_ctx->kernel_mul_mm_id_mxfp4_f32 != nullptr &&
++            src1->type == GGML_TYPE_F32 && dst->src[2]->type == GGML_TYPE_I32 && dst->type == GGML_TYPE_F32 &&
++            src0->ne[0] % 32 == 0 && src0->view_offs == 0 && dst->src[2]->ne[1] >= 16 &&
++            src1->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float)) {
++            const ggml_tensor_extra_cl_mxfp4 * e0 = (const ggml_tensor_extra_cl_mxfp4 *) src0->extra;
++            if (e0 != nullptr && e0->q != nullptr && e0->e != nullptr) {
++                const ggml_tensor * src2 = dst->src[2];
++                const ggml_tensor_extra_cl * e1 = (const ggml_tensor_extra_cl *) src1->extra;
++                const ggml_tensor_extra_cl * e2 = (const ggml_tensor_extra_cl *) src2->extra;
++                const ggml_tensor_extra_cl * ed = (const ggml_tensor_extra_cl *) dst->extra;
++                const cl_ulong off1 = e1->offset + src1->view_offs;
++                const cl_ulong offi = e2->offset + src2->view_offs;
++                const cl_ulong offd = ed->offset + dst->view_offs;
++                const int ne00_ = (int) src0->ne[0], ne01_ = (int) src0->ne[1], ne02_ = (int) src0->ne[2];
++                const cl_ulong nb01_ = src0->nb[1], nb02_ = src0->nb[2];
++                const int ne11_ = (int) src1->ne[1];
++                const cl_ulong nb11_ = src1->nb[1], nb12_ = src1->nb[2];
++                const int n_used_ = (int) src2->ne[0], n_tok_ = (int) src2->ne[1];
++                const cl_ulong nbi0_ = src2->nb[0], nbi1_ = src2->nb[1];
++                const cl_ulong nb1_ = dst->nb[1], nb2_ = dst->nb[2];
++                cl_kernel km = backend_ctx->kernel_mul_mm_id_mxfp4_f32;
++                cl_uint a = 0;
++                CL_CHECK(clSetKernelArg(km, a++, sizeof(cl_mem),   &e0->q));
++                CL_CHECK(clSetKernelArg(km, a++, sizeof(cl_mem),   &e0->e));
++                CL_CHECK(clSetKernelArg(km, a++, sizeof(cl_mem),   &e1->data_device));
++                CL_CHECK(clSetKernelArg(km, a++, sizeof(cl_ulong), &off1));
++                CL_CHECK(clSetKernelArg(km, a++, sizeof(cl_mem),   &e2->data_device));
++                CL_CHECK(clSetKernelArg(km, a++, sizeof(cl_ulong), &offi));
++                CL_CHECK(clSetKernelArg(km, a++, sizeof(cl_mem),   &ed->data_device));
++                CL_CHECK(clSetKernelArg(km, a++, sizeof(cl_ulong), &offd));
++                CL_CHECK(clSetKernelArg(km, a++, sizeof(int),      &ne00_));
++                CL_CHECK(clSetKernelArg(km, a++, sizeof(int),      &ne01_));
++                CL_CHECK(clSetKernelArg(km, a++, sizeof(int),      &ne02_));
++                CL_CHECK(clSetKernelArg(km, a++, sizeof(cl_ulong), &nb01_));
++                CL_CHECK(clSetKernelArg(km, a++, sizeof(cl_ulong), &nb02_));
++                CL_CHECK(clSetKernelArg(km, a++, sizeof(int),      &ne11_));
++                CL_CHECK(clSetKernelArg(km, a++, sizeof(cl_ulong), &nb11_));
++                CL_CHECK(clSetKernelArg(km, a++, sizeof(cl_ulong), &nb12_));
++                CL_CHECK(clSetKernelArg(km, a++, sizeof(int),      &n_used_));
++                CL_CHECK(clSetKernelArg(km, a++, sizeof(int),      &n_tok_));
++                CL_CHECK(clSetKernelArg(km, a++, sizeof(cl_ulong), &nbi0_));
++                CL_CHECK(clSetKernelArg(km, a++, sizeof(cl_ulong), &nbi1_));
++                CL_CHECK(clSetKernelArg(km, a++, sizeof(cl_ulong), &nb1_));
++                CL_CHECK(clSetKernelArg(km, a++, sizeof(cl_ulong), &nb2_));
++                size_t l[3] = { 16, 16, 1 };
++                size_t g[3] = { (size_t)((n_used_ * n_tok_ + 15) / 16) * 16, (size_t)((ne01_ + 31) / 32) * 16, 1 };
++                backend_ctx->enqueue_ndrange_kernel(km, 3, g, l, dst);
++                if (mxfp4_mm_chk) {
++                    const size_t nbytes = ggml_nbytes(dst);
++                    std::vector<float> a_out(nbytes / sizeof(float));
++                    CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, ed->data_device, CL_TRUE, offd, nbytes, a_out.data(), 0, NULL, NULL));
++                    GGML_LOG_WARN("MXFP4-MM-ID-CHECK ne00=%d ne01=%d n_used=%d n_tok=%d bytes=%zu\n", ne00_, ne01_, n_used_, n_tok_, nbytes);
++                }
++                return;
++            }
++        }
++    }
++#endif
++
+     if (src0->type == GGML_TYPE_NVFP4) {
+         static const bool nvfp4_i8_on   = [] { const char * e = getenv("GGML_OPENCL_NVFP4_I8"); return e != nullptr && atoi(e) != 0; }();
+         static const bool nvfp4_i8_wide = [] { const char * e = getenv("GGML_OPENCL_NVFP4_I8_WIDE"); return e != nullptr && atoi(e) != 0; }();
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mm_mxfp4.cl b/ggml/src/ggml-opencl/kernels/mul_mm_mxfp4.cl
+new file mode 100644
+index 0000000..f2821c3
+--- /dev/null
++++ b/ggml/src/ggml-opencl/kernels/mul_mm_mxfp4.cl
+@@ -0,0 +1,200 @@
++#pragma OPENCL EXTENSION cl_khr_fp16 : enable
++#pragma OPENCL EXTENSION cl_intel_subgroups : enable
++
++//------------------------------------------------------------------------------
++// Intel SG16 tiled GEMM kernels for MXFP4 SoA planes (src0_q: 16 B/block,
++// src0_e: 1 B E8M0 scale/block; block size = 17 B in original tensor).
++// Matches mul_mv_mxfp4_f32_flat.cl element order and E8M0/E2M1 decoding:
++//   - low nibble of qs[j]  -> element j      (0..15)
++//   - high nibble of qs[j] -> element j + 16 (16..31)
++//------------------------------------------------------------------------------
++
++#define MXFP4_QK 32
++#define MXFP4_BM 32
++#define MXFP4_BN 16
++#define MXFP4_BK MXFP4_QK
++
++static inline float mxfp4_e8m0_to_f32(uchar x) {
++    return as_float((x == 0u) ? 0x00400000u : ((uint) x << 23));
++}
++
++static inline float mxfp4_e2m1_to_f32(uchar nibble) {
++    const float mag[8] = { 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f };
++    const float v = mag[nibble & 7u];
++    return (nibble & 8u) ? -v : v;
++}
++
++// 1. Dense prefill GEMM: dst[col, row] = dot(src0[row, :], src1[col, :])
++//    Launch: lws = {16, 16, 1}
++//            gws = {ceil_div(ne11, 16) * 16, ceil_div(ne01, 32) * 16, ne12 * ne13}
++__attribute__((intel_reqd_sub_group_size(16)))
++kernel void kernel_mul_mm_mxfp4_f32(
++        global const uchar * src0_q,
++        global const uchar * src0_e,
++        global const char  * src1, ulong off1,
++        global char        * dst,  ulong offd,
++        int ne00, int ne01, int ne02, int ne03,
++        ulong nb01, ulong nb02, ulong nb03,
++        int ne11, int ne12, int ne13,
++        ulong nb11, ulong nb12, ulong nb13,
++        ulong nb1,  ulong nb2,  ulong nb3) {
++    const int lx = (int) get_local_id(0);
++    const int ly = (int) get_local_id(1);
++    const int col_base = (int) get_group_id(0) * MXFP4_BN;
++    const int row_base = (int) get_group_id(1) * MXFP4_BM;
++    const int bidx     = (int) get_group_id(2);
++
++    const int i12 = bidx % ne12;
++    const int i13 = bidx / ne12;
++    const int i02 = i12 % ne02;
++    const int i03 = i13 % ne03;
++
++    const int n_blk = ne00 / MXFP4_QK;
++    const ulong slice_blk = ((ulong) i02 * nb02 + (ulong) i03 * nb03) / 17ul;
++    const ulong row_stride_blk = nb01 / 17ul;
++
++    global const char * base1 = src1 + off1 + (ulong) i12 * nb12 + (ulong) i13 * nb13;
++
++    local float As[MXFP4_BM][MXFP4_BK];
++    local float Bs[MXFP4_BN][MXFP4_BK];
++
++    float acc0 = 0.0f;
++    float acc1 = 0.0f;
++
++    for (int blk = 0; blk < n_blk; ++blk) {
++        _Pragma("unroll")
++        for (int h = 0; h < 2; ++h) {
++            const int r_loc = ly + h * 16;
++            const int r_glb = row_base + r_loc;
++            if (r_glb < ne01) {
++                const ulong bidx0 = slice_blk + (ulong) r_glb * row_stride_blk + (ulong) blk;
++                const float sc = mxfp4_e8m0_to_f32(src0_e[bidx0]);
++                const uchar q  = src0_q[bidx0 * 16ul + (ulong) lx];
++                As[r_loc][lx]      = mxfp4_e2m1_to_f32(q & 0x0Fu)        * sc;
++                As[r_loc][lx + 16] = mxfp4_e2m1_to_f32((q >> 4) & 0x0Fu) * sc;
++            } else {
++                As[r_loc][lx]      = 0.0f;
++                As[r_loc][lx + 16] = 0.0f;
++            }
++        }
++
++        const int c_glb = col_base + ly;
++        const int kx    = lx * 2;
++        if (c_glb < ne11) {
++            global const float * xp = (global const float *)(
++                base1 + (ulong) c_glb * nb11) + (ulong) blk * MXFP4_QK + kx;
++            Bs[ly][kx]     = xp[0];
++            Bs[ly][kx + 1] = xp[1];
++        } else {
++            Bs[ly][kx]     = 0.0f;
++            Bs[ly][kx + 1] = 0.0f;
++        }
++
++        barrier(CLK_LOCAL_MEM_FENCE);
++
++        for (int k = 0; k < MXFP4_BK; ++k) {
++            const float b = Bs[lx][k];
++            acc0 = mad(As[ly][k],      b, acc0);
++            acc1 = mad(As[ly + 16][k], b, acc1);
++        }
++
++        barrier(CLK_LOCAL_MEM_FENCE);
++    }
++
++    const int col = col_base + lx;
++    if (col < ne11) {
++        global float * out = (global float *)(
++            dst + offd + (ulong) col * nb1 + (ulong) i12 * nb2 + (ulong) i13 * nb3);
++        if (row_base + ly < ne01)      { out[row_base + ly]      = acc0; }
++        if (row_base + ly + 16 < ne01) { out[row_base + ly + 16] = acc1; }
++    }
++}
++
++// 2. Routed MoE tiled GEMM: MUL_MAT_ID (handles broadcast and per-slot src1)
++//    Launch: lws = {16, 16, 1}
++//            gws = {ceil_div(n_used * n_tok, 16) * 16, ceil_div(ne01, 32) * 16, 1}
++//    Note: loads each active slot's expert row inside the tile cleanly so
++//    prefill batches of any token count share the staged Bs activation tile.
++__attribute__((intel_reqd_sub_group_size(16)))
++kernel void kernel_mul_mm_id_mxfp4_f32(
++        global const uchar * src0_q,
++        global const uchar * src0_e,
++        global const char  * src1, ulong off1,
++        global const char  * ids,  ulong offi,
++        global char        * dst,  ulong offd,
++        int ne00, int ne01, int ne02,
++        ulong nb01, ulong nb02,
++        int ne11,
++        ulong nb11, ulong nb12,
++        int n_used, int n_tok,
++        ulong nbi0, ulong nbi1,
++        ulong nb1,  ulong nb2) {
++    const int lx = (int) get_local_id(0);
++    const int ly = (int) get_local_id(1);
++    const int slot = (int) get_group_id(0) * 16 + lx;
++    const int row0 = (int) get_group_id(1) * 32 + ly;
++    const int row1 = row0 + 16;
++
++    const int n_pairs = n_used * n_tok;
++    const bool s_act  = slot < n_pairs;
++    const int used = s_act ? (slot % n_used) : 0;
++    const int tok  = s_act ? (slot / n_used) : 0;
++    const int expert = s_act
++        ? *((global const int *)(ids + offi + (ulong) used * nbi0 + (ulong) tok * nbi1))
++        : -1;
++    const bool valid = s_act && expert >= 0 && expert < ne02;
++
++    const int n_blk = ne00 / MXFP4_QK;
++    const ulong exp_blk = valid ? (((ulong) expert * nb02) / 17ul) : 0ul;
++    const ulong row_stride_blk = nb01 / 17ul;
++
++    const int i11 = used % ne11;
++    global const float * xrow = (global const float *)(
++        src1 + off1 + (ulong) i11 * nb11 + (ulong) tok * nb12);
++
++    float acc0 = 0.0f;
++    float acc1 = 0.0f;
++    const bool r0_act = valid && row0 < ne01;
++    const bool r1_act = valid && row1 < ne01;
++
++    if (valid && (row0 < ne01 || row1 < ne01)) {
++        for (int blk = 0; blk < n_blk; ++blk) {
++            float xv[32];
++            global const float * xb = xrow + (ulong) blk * MXFP4_QK;
++            _Pragma("unroll")
++            for (int k = 0; k < 32; ++k) { xv[k] = xb[k]; }
++            if (r0_act) {
++                const ulong bi = exp_blk + (ulong) row0 * row_stride_blk + (ulong) blk;
++                const float sc = mxfp4_e8m0_to_f32(src0_e[bi]);
++                global const uchar * qs = src0_q + bi * 16ul;
++                float s = 0.0f;
++                _Pragma("unroll")
++                for (int j = 0; j < 16; ++j) {
++                    const uchar q = qs[j];
++                    s = mad(mxfp4_e2m1_to_f32(q & 0x0Fu),        xv[j],      s);
++                    s = mad(mxfp4_e2m1_to_f32((q >> 4) & 0x0Fu), xv[j + 16], s);
++                }
++                acc0 += s * sc;
++            }
++            if (r1_act) {
++                const ulong bi = exp_blk + (ulong) row1 * row_stride_blk + (ulong) blk;
++                const float sc = mxfp4_e8m0_to_f32(src0_e[bi]);
++                global const uchar * qs = src0_q + bi * 16ul;
++                float s = 0.0f;
++                _Pragma("unroll")
++                for (int j = 0; j < 16; ++j) {
++                    const uchar q = qs[j];
++                    s = mad(mxfp4_e2m1_to_f32(q & 0x0Fu),        xv[j],      s);
++                    s = mad(mxfp4_e2m1_to_f32((q >> 4) & 0x0Fu), xv[j + 16], s);
++                }
++                acc1 += s * sc;
++            }
++        }
++    }
++
++    if (s_act) {
++        global float * out = (global float *)(dst + offd + (ulong) used * nb1 + (ulong) tok * nb2);
++        if (row0 < ne01) { out[row0] = valid ? acc0 : 0.0f; }
++        if (row1 < ne01) { out[row1] = valid ? acc1 : 0.0f; }
++    }
++}
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 3f4532a..c8c95da 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -17626,6 +17626,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 8, 4, false, 128, n,  64));
+     }
+ 
++    // MXFP4 Intel prefill MUL_MAT and MUL_MAT_ID cases against CPU reference
++    for (int n : { 16, 32 }) {
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP4, GGML_TYPE_F32, 128, n, 128, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP4, GGML_TYPE_F32,  33, n,  64, {2, 1}, {4, 2}));
++        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 8, 4, true,  128, n, 128));
++        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 8, 4, false,  64, n,  64));
++    }
++
+     for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_Q4_0}) {
+         test_cases.emplace_back(new test_get_rows(type, 300*256,   5,         4,   1,   2, false));
+         test_cases.emplace_back(new test_get_rows(type,     256,   80000, 70000,   2,   1, false));
