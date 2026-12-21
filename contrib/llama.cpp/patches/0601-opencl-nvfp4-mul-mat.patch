@@ -135,8 +135,8 @@ index 9ebc3a9..8952b59 100644
 +        if (use_mm) {
 +            cl_kernel km = backend_ctx->kernel_mul_mm_nvfp4_f32;
 +            set_args(km);
-+            const size_t l[3] = { 16, 16, 1 };
-+            const size_t g[3] = { (size_t)((ne11_ + 15) / 16) * 16, (size_t)((ne01_ + 31) / 32) * 16, (size_t)ne12_ * (size_t)ne13_ };
++            size_t l[3] = { 16, 16, 1 };
++            size_t g[3] = { (size_t)((ne11_ + 15) / 16) * 16, (size_t)((ne01_ + 31) / 32) * 16, (size_t)ne12_ * (size_t)ne13_ };
 +            backend_ctx->enqueue_ndrange_kernel(km, 3, g, l, dst);
 +            if (nvfp4_mm_chk) {
 +                const size_t nbytes = ggml_nbytes(dst);
@@ -144,8 +144,8 @@ index 9ebc3a9..8952b59 100644
 +                CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, ed->data_device, CL_TRUE, offd, nbytes, a_out.data(), 0, NULL, NULL));
 +                cl_kernel kv = backend_ctx->kernel_mul_mv_nvfp4_f32;
 +                set_args(kv);
-+                const size_t lv[3] = { 16, 4, 1 };
-+                const size_t gv[3] = { 16, (size_t)((ne01_ + 3) / 4) * 4, (size_t)ne11_ * (size_t)ne12_ * (size_t)ne13_ };
++                size_t lv[3] = { 16, 4, 1 };
++                size_t gv[3] = { 16, (size_t)((ne01_ + 3) / 4) * 4, (size_t)ne11_ * (size_t)ne12_ * (size_t)ne13_ };
 +                backend_ctx->enqueue_ndrange_kernel(kv, 3, gv, lv, dst);
 +                CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, ed->data_device, CL_TRUE, offd, nbytes, b_out.data(), 0, NULL, NULL));
 +                float max_d = 0.0f;
@@ -158,8 +158,8 @@ index 9ebc3a9..8952b59 100644
 +        } else {
 +            cl_kernel kv = backend_ctx->kernel_mul_mv_nvfp4_f32;
 +            set_args(kv);
-+            const size_t l[3] = { 16, 4, 1 };
-+            const size_t g[3] = { 16, (size_t)((ne01_ + 3) / 4) * 4, (size_t)ne11_ * (size_t)ne12_ * (size_t)ne13_ };
++            size_t l[3] = { 16, 4, 1 };
++            size_t g[3] = { 16, (size_t)((ne01_ + 3) / 4) * 4, (size_t)ne11_ * (size_t)ne12_ * (size_t)ne13_ };
 +            backend_ctx->enqueue_ndrange_kernel(kv, 3, g, l, dst);
 +        }
 +        return;
@@ -216,8 +216,8 @@ index 9ebc3a9..8952b59 100644
 +        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nbi1_));
 +        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nb1_));
 +        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nb2_));
-+        const size_t l[3] = { 16, 4, 1 };
-+        const size_t g[3] = { 16, (size_t)((ne01_ + 3) / 4) * 4, (size_t)n_used_ * (size_t)n_tok_ };
++        size_t l[3] = { 16, 4, 1 };
++        size_t g[3] = { 16, (size_t)((ne01_ + 3) / 4) * 4, (size_t)n_used_ * (size_t)n_tok_ };
 +        backend_ctx->enqueue_ndrange_kernel(k, 3, g, l, dst);
 +        return;
 +    }
