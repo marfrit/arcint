@@ -1,5 +1,13 @@
 # Draft OpenCL Kernels (Not in `patches/`)
 
+**What has been integrated since this file was written.** Four of the drafts are numbered patches
+now, re-derived from a tree carrying the series and verified with `git apply`: `0119`'s paged-slot
+fix is `0587`, the verify top-k is `0588` (its serving half is a regular edit in `src/`), the
+interface's single-tensor read is `0590` and the sampled-ids read is `0591`. Their files stay here
+as the record of what was proposed; the patch beside them is what ships. The kernels below are not
+integrated yet: each needs its fold, its `test-backend-ops` case and a card window, and a fold is
+invisible until a card compiles it.
+
 These `.draft.cl` reference files live under `contrib/llama.cpp/drafts/` rather
 than `contrib/llama.cpp/patches/` because this environment has no Intel GPU,
 no `ocloc`, and no checked-out `llama.cpp` tree at pin `74e7f44` to apply,
