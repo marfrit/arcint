@@ -83,7 +83,7 @@ index 52efd68..1928e9b 100644
      // solve_tri_f32
      {
  #ifdef GGML_OPENCL_EMBED_KERNELS
-@@ -63090,6 +63124,130 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
+@@ -63090,6 +63124,131 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
          return;
      }
  #ifdef GGML_OPENCL_SOA_Q
