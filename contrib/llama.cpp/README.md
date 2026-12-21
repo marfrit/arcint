@@ -16154,3 +16154,8 @@ fusions and two model fixes, and four levers of the speculative verify of a deco
   fits the local memory beside the sub-group sums, the base kernel otherwise; `GGML_OPENCL_NGPT_SLERP_SLM_CHECK=1` compares the two (tolerance 0,
   `NGPTSLM-CHECK`, abort on a difference). The `NGPT_SLERP` cases of 0114 carry the gate (256 and 2560 columns, 1..512 rows, alpha-first,
   in-place) and 0597 adds the 16384-column row that must decline the local-memory form. `code`.
+- 0599-opencl-nvfp4-get-rows.patch: `GGML_TYPE_NVFP4` GET_ROWS had no OpenCL kernel and was read on the CPU (the DSpark drafter's markov weights are exactly
+  that type). The kernel decodes a 64-value block as `dequantize_row_nvfp4` does - four UE4M3 sub-block scales, the low nibble the first half of a
+  sub-block and the high nibble the second, `kvalues_fp4`'s magnitudes and `ggml_ue4m3_to_fp32`'s two zeros and half. `GGML_OPENCL_GET_ROWS_NVFP4`
+  (default 0) is the switch; the route answer is the pure function the device-free cell pins, and test-backend-ops' NVFP4 cases compare against the CPU
+  reference. `code`.

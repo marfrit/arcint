@@ -51,6 +51,10 @@ verify's injection waits for the target's `accept()` - the anchor plus the accep
 cut - so a rejected draft row never enters the drafter's context. A rejected-row condition warns with the row count
 and the drafter keeps its rows: it never ends a request.
 
+NEW (OpenCL, opt-in): NVFP4 `GET_ROWS` runs on the card (`GGML_OPENCL_GET_ROWS_NVFP4`, 0599): a 64-value
+block decoded as ggml's `dequantize_row_nvfp4` does, so a drafter whose weights are that type stops reading its
+rows on the CPU. Off, and the gate is `test-backend-ops` against the CPU reference plus the route cell's refusals.
+
 NEW (OpenCL, opt-in): Dory's nGPT residual update keeps its row's `t` in the work-group's local memory
 (`GGML_OPENCL_NGPT_SLERP_SLM`, 0597): the same statements in the same order as 0114's kernel, the third global read
 of x, a and w and the recomputation of t gone, the output byte for byte the base kernel's. Taken only for a row that

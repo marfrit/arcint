@@ -38,7 +38,7 @@ PATCHES = ARC_ROOT / "contrib" / "llama.cpp" / "patches"
 BASELINE = ARC_ROOT / "contrib" / "llama.cpp" / "patch-attribution-baseline.txt"
 
 # the frozen list as this tree carries it: a key added or removed is a decision somebody records
-EXPECTED_PATCHES = 412   # 0587-0597: the paged-attention predicate, the verify top-k, two async reads, the nGPT update
+EXPECTED_PATCHES = 413   # 0587-0599: the paged-attention predicate, the verify top-k, two async reads, nGPT, NVFP4 rows
 EXPECTED_UNKNOWN = 339
 EXPECTED_KEYS_SHA256 = "d1d20be87765502c1c2f608a36dcfa86ecc10f7f1319bb8b0e274343ddfb658f"
 EXPECTED_EXCEPTIONS = {"0571"}
