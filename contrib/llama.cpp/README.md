@@ -16158,6 +16158,7 @@ fusions and two model fixes, and four levers of the speculative verify of a deco
 - `0601-opencl-nvfp4-mul-mat.patch`: NVFP4 `MUL_MAT` (SG16 matvec + tiled BM32/BN16/BK64 GEMM) and `MUL_MAT_ID` (SG16 routed matvec) behind `GGML_OPENCL_NVFP4_MM=1` (default off; `_CHECK=1` compares GEMM vs matvec). Compiled clean for BMG; card row owed.
 - `0602-opencl-nvfp4-int8-dpas.patch`: Exact, lossless SG16 int8 XMX DPAS `MUL_MAT_ID` for NVFP4 (`mul_mm_nvfp4_i8.cl`, narrow + 2-row-per-lane wide) behind `GGML_OPENCL_NVFP4_I8=1` / `_WIDE=1` (default off; `_CHECK=1` vs `0601` matvec). Compiled clean for BMG; card row owed.
 - `0603-opencl-mxfp4-mul-mm.patch`: Intel SG16 `MXFP4` tiled `MUL_MAT` and `MUL_MAT_ID` GEMMs (`mul_mm_mxfp4.cl`) behind `GGML_OPENCL_MXFP4_MM=1` (default off; test-backend-ops cases included). Compiled clean for BMG; card row owed.
+- `0604-opencl-q4_0-id-i8.patch`: Exact, lossless SG16 int8 XMX DPAS `MUL_MAT_ID` for `Q4_0` SoA planes (`mul_mm_id_q4_0_i8.cl`, narrow + 2-row-per-lane wide) behind `GGML_OPENCL_Q4_0_ID_I8=1` / `_WIDE=1` (default off; test-backend-ops cases included). Compiled clean for BMG; card row owed.
   that type). The kernel decodes a 64-value block as `dequantize_row_nvfp4` does - four UE4M3 sub-block scales, the low nibble the first half of a
   sub-block and the high nibble the second, `kvalues_fp4`'s magnitudes and `ggml_ue4m3_to_fp32`'s two zeros and half. Every drawn row reads the id
   tensor's three dimensions and strides (the batch's first and third share the z extent) and every destination slice its own strides.
