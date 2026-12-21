@@ -3367,6 +3367,10 @@ private:
             }
             prev_trace_start = t_start;
             double t_propose_s = 0.0, t_verify_s = 0.0;   // the round's halves, out of the step's block
+            // the device's candidate pairs, out of the step's block: the walk reads them after the lock
+            std::vector<float>   pair_vals;
+            std::vector<int32_t> pair_ids;
+            int                  pair_k = 0;
             {
                 // the step, with the other lanes' steps that are ready: one draft
                 // step for all, then one target decode for all the verifies
@@ -3382,6 +3386,11 @@ private:
                 stats.draft_verify_seconds += req.t_verify;
                 t_propose_s = req.t_propose;
                 t_verify_s  = req.t_verify;
+                if (req.topk) {
+                    pair_k   = req.topk_k;
+                    pair_vals = std::move(req.kval);
+                    pair_ids  = std::move(req.kids);
+                }
                 // the round's decision and its rows: step_combined copies every row of the verify batch to
                 // the host (the walk reads them all), one batch of 1 + the drafts a lane. The card's argmax
                 // answers one row only, so a verify round is not a fast-path candidate here (ARCINT_GREEDY_DEVICE)
@@ -3439,8 +3448,8 @@ private:
                 return ctl;   // the walk observes (tok, piece) once
             };
             const auto t_walk = clock_type::now();
-            const VerifyWalk w = req.topk
-                ? walk_verify_k(req.kval.data(), req.kids.data(), batch.size(), static_cast<size_t>(req.topk_k),
+            const VerifyWalk w = pair_k > 0
+                ? walk_verify_k(pair_vals.data(), pair_ids.data(), batch.size(), static_cast<size_t>(pair_k),
                                 n_vocab_, draft, sampler, budget, walk_is_stop, walk_emit)
                 : walk_verify(rows.data(), batch.size(), n_vocab_, draft, sampler, budget, walk_is_stop, walk_emit);
             stats.decode_emit_seconds += emit_s;
