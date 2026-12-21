@@ -25,10 +25,9 @@ Co-Authored-By: pi qwenplan/deepseek-v4.1-flash <noreply@example.invalid>
  3 files changed, 186 insertions(+), 0 deletions(-)
 
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 4e4355b..425f875 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -2592,6 +2592,7 @@ struct ggml_backend_opencl_context {
+@@ -2593,6 +2593,7 @@ struct ggml_backend_opencl_context {
      cl_kernel kernel_mul_mv_id_mxfp4_f32;
      cl_kernel kernel_mul_mv_id_mxfp4_f32_flat;
      cl_kernel kernel_mul_mm_f32_f32_l4_lm;
@@ -36,7 +35,7 @@ index 4e4355b..425f875 100644
      // F32 skinny GEMM builds of the same source: BM 256 for at most 256 output rows (one row tile, the activation
      // read once) and BN 32 with BK 64 for a one-row product. nullptr: the base tile takes both.
      cl_kernel kernel_mul_mm_f32_f32_l4_lm_bm = nullptr;
-@@ -7704,6 +7705,9 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -7754,6 +7755,9 @@ static void load_cl_kernels(ggml_backend
              build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
  
          CL_CHECK((backend_ctx->kernel_mul_mm_f32_f32_l4_lm = clCreateKernel(backend_ctx->program_mul_mm_f32_f32_l4_lm, "kernel_mul_mm_f32_f32_l4_lm", &err), err));
@@ -46,7 +45,7 @@ index 4e4355b..425f875 100644
          CL_CHECK((backend_ctx->kernel_gemv_f32_f32_mc = clCreateKernel(backend_ctx->program_mul_mm_f32_f32_l4_lm, "kernel_gemv_f32_f32_mc", &err), err));
          CL_CHECK((backend_ctx->kernel_gemv_f32_f32_splitk = clCreateKernel(backend_ctx->program_mul_mm_f32_f32_l4_lm, "kernel_gemv_f32_f32_splitk", &err), err));
          CL_CHECK((backend_ctx->kernel_gemv_f32_f32_splitk_batch = clCreateKernel(backend_ctx->program_mul_mm_f32_f32_l4_lm, "kernel_gemv_f32_f32_splitk_batch", &err), err));
-@@ -54032,6 +54036,83 @@ static bool ggml_cl_mul_mat_f32_skinny(g
+@@ -54032,6 +54036,94 @@ static bool ggml_cl_mul_mat_f32_skinny(g
          return true;
      }
      const int ne00 = (int)src0->ne[0], ne01 = (int)src0->ne[1], ne11 = (int)src1->ne[1];
@@ -92,25 +91,36 @@ index 4e4355b..425f875 100644
 +            GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT type=f32 path=wide_k k=%d rows=%d cols=%d\n", ne00, ne01, ne11);
 +        });
 +        if (f32k_chk && backend_ctx->kernel_mul_mm_f32_f32_l4_lm != nullptr) {
-+            // the reference: the l4_lm tile of the same product into the same dst, read back after each
++            // the reference: the l4_lm tile of the same product, one whole-K slice, its own nineteen
++            // arguments and 3-D grid, into the same dst, read back after each
 +            const size_t bytes = (size_t) ne01 * (size_t) ne11 * sizeof(float);
 +            std::vector<float> a_wide(bytes / sizeof(float)), a_ref(bytes / sizeof(float));
 +            CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, xd->data_device, CL_TRUE, od, bytes, a_wide.data(), 0, nullptr, nullptr));
 +            cl_kernel kf = backend_ctx->kernel_mul_mm_f32_f32_l4_lm;
-+            int b = 0;
-+            CL_CHECK(clSetKernelArg(kf, b++, sizeof(cl_mem),   &x0->data_device));
-+            CL_CHECK(clSetKernelArg(kf, b++, sizeof(cl_ulong), &o0));
-+            CL_CHECK(clSetKernelArg(kf, b++, sizeof(cl_ulong), &src0->nb[1]));
-+            CL_CHECK(clSetKernelArg(kf, b++, sizeof(cl_mem),   &x1->data_device));
-+            CL_CHECK(clSetKernelArg(kf, b++, sizeof(cl_ulong), &o1));
-+            CL_CHECK(clSetKernelArg(kf, b++, sizeof(cl_ulong), &src1->nb[1]));
-+            CL_CHECK(clSetKernelArg(kf, b++, sizeof(cl_mem),   &xd->data_device));
-+            CL_CHECK(clSetKernelArg(kf, b++, sizeof(cl_ulong), &od));
-+            CL_CHECK(clSetKernelArg(kf, b++, sizeof(cl_ulong), &dst->nb[1]));
-+            CL_CHECK(clSetKernelArg(kf, b++, sizeof(int),      &ne00));
-+            CL_CHECK(clSetKernelArg(kf, b++, sizeof(int),      &ne01));
-+            CL_CHECK(clSetKernelArg(kf, b++, sizeof(int),      &ne11));
-+            backend_ctx->enqueue_ndrange_kernel(kf, 2, g, l, dst);   // the backend's enqueue: the ftrace hook and the epoch
++            const int one = 1;
++            const int n_out = ne01 * ne11;
++            CL_CHECK(clSetKernelArg(kf,  0, sizeof(cl_mem),   &x0->data_device));
++            CL_CHECK(clSetKernelArg(kf,  1, sizeof(cl_ulong), &o0));
++            CL_CHECK(clSetKernelArg(kf,  2, sizeof(cl_mem),   &x1->data_device));
++            CL_CHECK(clSetKernelArg(kf,  3, sizeof(cl_ulong), &o1));
++            CL_CHECK(clSetKernelArg(kf,  4, sizeof(cl_mem),   &xd->data_device));
++            CL_CHECK(clSetKernelArg(kf,  5, sizeof(cl_ulong), &od));
++            CL_CHECK(clSetKernelArg(kf,  6, sizeof(int),      &ne00));
++            CL_CHECK(clSetKernelArg(kf,  7, sizeof(int),      &ne01));
++            CL_CHECK(clSetKernelArg(kf,  8, sizeof(int),      &one));    // ne02: no batch
++            CL_CHECK(clSetKernelArg(kf,  9, sizeof(int),      &ne11));
++            CL_CHECK(clSetKernelArg(kf, 10, sizeof(int),      &one));    // ne12: no batch
++            CL_CHECK(clSetKernelArg(kf, 11, sizeof(int),      &ne00));   // stride_a
++            CL_CHECK(clSetKernelArg(kf, 12, sizeof(int),      &ne00));   // stride_b
++            CL_CHECK(clSetKernelArg(kf, 13, sizeof(int),      &ne01));   // stride_d
++            CL_CHECK(clSetKernelArg(kf, 14, sizeof(int),      &ne00));   // batch_stride_a
++            CL_CHECK(clSetKernelArg(kf, 15, sizeof(int),      &ne00));   // batch_stride_b
++            CL_CHECK(clSetKernelArg(kf, 16, sizeof(int),      &n_out));  // batch_stride_d
++            CL_CHECK(clSetKernelArg(kf, 17, sizeof(int),      &one));    // r2
++            CL_CHECK(clSetKernelArg(kf, 18, sizeof(int),      &one));    // r3
++            size_t g3[3] = { (size_t) CEIL_DIV(ne01, 64) * 128, (size_t) CEIL_DIV(ne11, 64), 1 };
++            size_t l3[3] = { 128, 1, 1 };
++            backend_ctx->enqueue_ndrange_kernel(kf, 3, g3, l3, dst);
 +            CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, xd->data_device, CL_TRUE, od, bytes, a_ref.data(), 0, nullptr, nullptr));
 +            double max_abs = 0.0, max_rel = 0.0;
 +            size_t differ = 0;
