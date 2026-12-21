@@ -44,7 +44,6 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
-#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -272,8 +271,10 @@ public:
             return;
         }
         lanes_.resize(static_cast<size_t>(n_seq));
+        // off unless a start asks for it: the deferred path reorders the drafter's injections against the
+        // target's accept, and that sequencing has no card row on this tree yet
         const char * defer_env = std::getenv("ARCINT_DFLASH_DEFER_INJECT");
-        defer_inject_ = defer_env != nullptr ? std::atoi(defer_env) != 0 : true;
+        defer_inject_ = defer_env != nullptr && std::atoi(defer_env) != 0;
 
         log::info("dflash", "DFlash2 drafter: %d drafts a block of %d, top-%d selector, target layer inputs %s, "
                             "read from %s, window %d, %s attention, p_min %.2f, verify inject %s; draft context of n_ctx %u (its cache holds the window), ubatch %d",
@@ -434,8 +435,11 @@ public:
         const size_t n_keep = dflash_accepted_rows(p.n, n_accepted);
         if (n_keep == 0) return;
         const SpecPart part{ p.seq, nullptr, n_keep, p.pos, true };
-        if (inject(part, p.off) != 0)
-            throw std::runtime_error("DFlash2 draft injection failed");
+        if (inject(part, p.off) != 0) {
+            // a rejected-row condition is not a served-request failure: the drafter keeps the rows it had and
+            // the next round refills them, so the request goes on and only this round's drafts are dropped
+            log::warn("dflash", "DFlash2 draft injection of %zu accepted rows failed; the drafter keeps its rows", n_keep);
+        }
     }
 
     bool seq_rm(int seq, size_t from) override {
@@ -446,7 +450,7 @@ public:
             if (n_keep > 0) {
                 const SpecPart part{ p.seq, nullptr, n_keep, p.pos, true };
                 if (inject(part, p.off) != 0)
-                    throw std::runtime_error("DFlash2 draft injection failed");
+                    log::warn("dflash", "DFlash2 draft injection of %zu rows before a cut failed; the drafter keeps its rows", n_keep);
             }
         }
         llama_memory_t mt = llama_get_memory(ctx_tgt_);
@@ -723,7 +727,7 @@ private:
     bool                  dev_features_ = false;   // the drafter reads the target's layer input device buffer
     bool                  check_features_ = false; // ARCINT_DFLASH_FEAT_DEV_CHECK: host compare beside the device path
     bool                  features_on_ = true;     // the target extracts the layers this drafter reads
-    bool                  defer_inject_ = true;    // ARCINT_DFLASH_DEFER_INJECT: inject only accepted verify rows
+    bool                  defer_inject_ = false;   // ARCINT_DFLASH_DEFER_INJECT=1: inject only accepted verify rows
     bool                  warned_dev_  = false;
     PendingInject         pending_;
     uint64_t              feat_check_rows_ = 0, feat_check_mismatches_ = 0, feat_check_mismatch_logs_ = 0;
