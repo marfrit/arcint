@@ -31,7 +31,7 @@ index e645771..3bea4dc 100644
      mul_mm_few_i8
      mul_mm_kq_2d
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 9ebc3a9..8952b59 100644
+index 9ebc3a9..892dd1a 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
 @@ -1704,6 +1704,10 @@ struct ggml_backend_opencl_context {
@@ -76,13 +76,15 @@ index 9ebc3a9..8952b59 100644
      // solve_tri_f32
      {
  #ifdef GGML_OPENCL_EMBED_KERNELS
-@@ -25538,6 +25566,13 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+@@ -25538,6 +25566,15 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                  // / Qwen3.6-35B q8_0 GDN ssm_out) runs on GPU via the per-slice broadcast
                  // iteration in ggml_cl_mul_mat. No special-casing needed.
                  return op->src[1]->type == GGML_TYPE_F32;
 +            } else if (op->src[0]->type == GGML_TYPE_NVFP4) {
 +                static const bool nvfp4_mm_on = [] { const char * e = getenv("GGML_OPENCL_NVFP4_MM"); return e != nullptr && atoi(e) != 0; }();
-+                return nvfp4_mm_on && backend_ctx->gpu_family == INTEL &&
++                if (!nvfp4_mm_on) { return false; }
++                load_cl_kernels(backend_ctx);
++                return backend_ctx->gpu_family == INTEL &&
 +                       backend_ctx->kernel_mul_mv_nvfp4_f32 != nullptr &&
 +                       op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
 +                       op->src[0]->ne[0] % 64 == 0 &&
@@ -90,13 +92,15 @@ index 9ebc3a9..8952b59 100644
              }
              return false;
          case GGML_OP_MUL_MAT_ID: {
-@@ -25575,6 +25610,16 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+@@ -25575,6 +25612,18 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
                  ggml_cl_downgrade("op=MUL_MAT_ID type=%s k=%d path=cpu reason=%s", ggml_type_name(op->src[0]->type), (int) op->src[0]->ne[0],
                                    a.kq_downgrade == 2 ? "kernels-missing" : "shape");
              }
 +            if (route == GGML_CL_MM_ID_ROUTE_NONE && op->src[0]->type == GGML_TYPE_NVFP4) {
 +                static const bool nvfp4_mm_on = [] { const char * e = getenv("GGML_OPENCL_NVFP4_MM"); return e != nullptr && atoi(e) != 0; }();
-+                return nvfp4_mm_on && backend_ctx->gpu_family == INTEL &&
++                if (!nvfp4_mm_on) { return false; }
++                load_cl_kernels(backend_ctx);
++                return backend_ctx->gpu_family == INTEL &&
 +                       backend_ctx->kernel_mul_mv_id_nvfp4_f32 != nullptr &&
 +                       op->src[1]->type == GGML_TYPE_F32 &&
 +                       op->src[2]->type == GGML_TYPE_I32 &&
@@ -107,7 +111,7 @@ index 9ebc3a9..8952b59 100644
              return route != GGML_CL_MM_ID_ROUTE_NONE;
          }
          case GGML_OP_RESHAPE:
-@@ -55450,6 +55495,80 @@ static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * sr
+@@ -55450,6 +55499,80 @@ static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * sr
          return;
      }
  
@@ -188,7 +192,7 @@ index 9ebc3a9..8952b59 100644
  #ifdef GGML_OPENCL_SOA_Q
      // ARC-LAB 0115: Q4_0, Q8_0, IQ4_XS, IQ4_NL x 2-16 columns, ahead of the Q8_0 GEMMs below (16 columns
      // and up) and the Q4_0 / IQ4 paths further down
-@@ -62851,6 +62970,55 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
+@@ -62851,6 +62974,55 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
          ggml_cl_mul_mat_id_float(backend, src0, src1, dst);
          return;
      }
@@ -246,7 +250,7 @@ index 9ebc3a9..8952b59 100644
      GGML_ASSERT(src0->extra);
 diff --git a/ggml/src/ggml-opencl/kernels/mul_mm_nvfp4.cl b/ggml/src/ggml-opencl/kernels/mul_mm_nvfp4.cl
 new file mode 100644
-index 0000000..66e46c9
+index 0000000..5269289
 --- /dev/null
 +++ b/ggml/src/ggml-opencl/kernels/mul_mm_nvfp4.cl
 @@ -0,0 +1,278 @@
@@ -332,8 +336,8 @@ index 0000000..66e46c9
 +    const int tmp = idx / ne11;
 +    const int i12 = tmp % ne12;
 +    const int i13 = tmp / ne12;
-+    const int i02 = i12 % ne02;
-+    const int i03 = i13 % ne03;
++    const int i02 = i12 / (ne12 / ne02);
++    const int i03 = i13 / (ne13 / ne03);
 +
 +    const int sg_lane = (int) get_sub_group_local_id();
 +    const int n_blk   = ne00 / QK_NVFP4;
@@ -448,8 +452,8 @@ index 0000000..66e46c9
 +
 +    const int i12 = bidx % ne12;
 +    const int i13 = bidx / ne12;
-+    const int i02 = i12 % ne02;
-+    const int i03 = i13 % ne03;
++    const int i02 = i12 / (ne12 / ne02);
++    const int i03 = i13 / (ne13 / ne03);
 +
 +    const int n_blk = ne00 / QK_NVFP4;
 +    const int sb    = lx >> 2;

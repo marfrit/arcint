@@ -32,7 +32,7 @@ index cbdcd0e..444c911 100644
      mul_mm_few_i8
      mul_mm_kq_2d
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 25999f6..03819f3 100644
+index 52efd68..1928e9b 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
 @@ -1714,6 +1714,9 @@ struct ggml_backend_opencl_context {
@@ -98,6 +98,7 @@ index 25999f6..03819f3 100644
 +            backend_ctx->kernel_kq_mm_id_quant_i8 != nullptr &&
 +            src1->type == GGML_TYPE_F32 && dst->src[2]->type == GGML_TYPE_I32 && dst->type == GGML_TYPE_F32 &&
 +            src0->ne[0] % 32 == 0 && src0->view_offs == 0 &&
++            src0->ne[2] <= 512 && src0->ne[3] == 1 && src1->ne[3] == 1 && dst->src[2]->ne[2] == 1 &&
 +            ggml_is_contiguous(src1) &&
 +            src1->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float)) {
 +            const ggml_tensor_extra_cl_q4_0 * e0 = (const ggml_tensor_extra_cl_q4_0 *) src0->extra;

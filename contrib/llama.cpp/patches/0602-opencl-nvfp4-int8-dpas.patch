@@ -35,7 +35,7 @@ index 3bea4dc..d119460 100644
      mul_mm_few_i8
      mul_mm_kq_2d
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 8952b59..b546efc 100644
+index 892dd1a..1d89194 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
 @@ -1708,6 +1708,9 @@ struct ggml_backend_opencl_context {
@@ -86,18 +86,21 @@ index 8952b59..b546efc 100644
      // solve_tri_f32
      {
  #ifdef GGML_OPENCL_EMBED_KERNELS
-@@ -25612,8 +25646,16 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+@@ -25614,10 +25648,18 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
              }
              if (route == GGML_CL_MM_ID_ROUTE_NONE && op->src[0]->type == GGML_TYPE_NVFP4) {
                  static const bool nvfp4_mm_on = [] { const char * e = getenv("GGML_OPENCL_NVFP4_MM"); return e != nullptr && atoi(e) != 0; }();
--                return nvfp4_mm_on && backend_ctx->gpu_family == INTEL &&
--                       backend_ctx->kernel_mul_mv_id_nvfp4_f32 != nullptr &&
+-                if (!nvfp4_mm_on) { return false; }
 +                static const bool nvfp4_i8_on = [] { const char * e = getenv("GGML_OPENCL_NVFP4_I8"); return e != nullptr && atoi(e) != 0; }();
++                if (!nvfp4_mm_on && !nvfp4_i8_on) { return false; }
+                 load_cl_kernels(backend_ctx);
+-                return backend_ctx->gpu_family == INTEL &&
+-                       backend_ctx->kernel_mul_mv_id_nvfp4_f32 != nullptr &&
 +                const bool i8_ok = nvfp4_i8_on &&
 +                                   backend_ctx->kernel_mul_mm_id_nvfp4_i8 != nullptr &&
 +                                   backend_ctx->kernel_moe_route_tiles != nullptr &&
 +                                   backend_ctx->kernel_kq_mm_id_quant_i8 != nullptr &&
-+                                   ggml_is_contiguous(op->src[1]) &&
++                                   ggml_is_contiguous(op->src[1]) && op->src[0]->ne[2] <= 512 && op->src[0]->ne[3] == 1 && op->src[1]->ne[3] == 1 &&
 +                                   op->src[0]->nb[1] % 4 == 0 && op->src[0]->nb[2] % 4 == 0 &&
 +                                   op->src[0]->view_offs % 4 == 0;
 +                const bool mv_ok = nvfp4_mm_on && backend_ctx->kernel_mul_mv_id_nvfp4_f32 != nullptr;
@@ -105,7 +108,7 @@ index 8952b59..b546efc 100644
                         op->src[1]->type == GGML_TYPE_F32 &&
                         op->src[2]->type == GGML_TYPE_I32 &&
                         op->type == GGML_TYPE_F32 &&
-@@ -62971,9 +63013,11 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
+@@ -62975,9 +63017,11 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
          return;
      }
      if (src0->type == GGML_TYPE_NVFP4) {
@@ -133,7 +136,7 @@ index 8952b59..b546efc 100644
 +                            backend_ctx->kernel_mul_mm_id_nvfp4_i8 != nullptr &&
 +                            backend_ctx->kernel_moe_route_tiles != nullptr &&
 +                            backend_ctx->kernel_kq_mm_id_quant_i8 != nullptr &&
-+                            ggml_is_contiguous(src1) &&
++                            ggml_is_contiguous(src1) && ne02_ <= 512 && src0->ne[3] == 1 && src1->ne[3] == 1 && src2->ne[2] == 1 &&
 +                            (off0 % 4 == 0) && (nb01_ % 4 == 0) && (nb02_ % 4 == 0);
 +        if (can_i8) {
 +            const int n_pairs   = n_used_ * n_tok_;
@@ -222,7 +225,7 @@ index 8952b59..b546efc 100644
 +                backend_ctx->enqueue_ndrange_kernel(ki, 3, g, l, dst);
 +            }
 +            if (nvfp4_i8_chk && backend_ctx->kernel_mul_mv_id_nvfp4_f32 != nullptr) {
-+                const size_t nbytes = ggml_nbytes(dst);
++                size_t nbytes = ggml_nbytes(dst);
 +                std::vector<float> a_out(nbytes / sizeof(float)), b_out(nbytes / sizeof(float));
 +                CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, ed->data_device, CL_TRUE, offd, nbytes, a_out.data(), 0, NULL, NULL));
 +                cl_kernel kv = backend_ctx->kernel_mul_mv_id_nvfp4_f32;
