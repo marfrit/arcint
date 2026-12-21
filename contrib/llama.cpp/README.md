@@ -16164,3 +16164,6 @@ fusions and two model fixes, and four levers of the speculative verify of a deco
   `GGML_OPENCL_KQ_MM_ID_Q4K_I8=1`, and it wins over the other expert arms for that launch - 0103's SG8 int8 tile cannot run on an SG16 device, so the fp16
   tile is what it is measured against; unset, every arm runs as before. The gate is test-backend-ops' Q4_K `MUL_MAT_ID` cases against the CPU reference;
   `_CHECK=1` reports the two arms' spread on the same route as a card measurement. `code`.
+- 0596-opencl-f32-wide-k-tile.patch: an F32xF32 tile for a wide K and many columns (the MTP head's router, K 2,560 at 512 rows and 16+ columns), BM 64 /
+  BN 64 / BK 16 with A and B staged in local memory and the K accumulation in the `l4_lm` tile's order. `GGML_OPENCL_F32MM_K2560` (default 0) is the
+  switch; `_CHECK=1` reports both arms' spread as a measurement, and the gate is test-backend-ops' K 2,560 cases against the CPU reference. `code`.

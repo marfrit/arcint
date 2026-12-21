@@ -1,0 +1,256 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sun, 21 Dec 2026 12:05:00 +0100
+Subject: [PATCH] opencl: an F32 tile for a wide K and many columns
+
+The MTP head's F32 router is K 2,560 at 512 output rows and 16 or more columns; the l4_lm tiles and
+0570's skinny builds fall through on that shape and it is a fifth of a percent of a 4K prompt. This
+tile takes it: BM 64 / BN 64 / BK 16, 16 x 16 threads, four outputs a thread each way, A and B
+staged in local memory with a bank-conflict-free pitch, and the K accumulation in one fixed order -
+kk ascending inside a block and k0 ascending over the blocks, the order the l4_lm tile sums in, so
+a cell is the reference kernel's to within the fma the compiler emits.
+
+GGML_OPENCL_F32MM_K2560 is the switch and it ships off; asked for, the arm runs before the other F32
+arms for a shape it matches (K a multiple of 16, 16 columns or more, more than 256 rows) and the
+shipped selection is untouched otherwise. GGML_OPENCL_F32MM_K2560_CHECK=1 runs the reference tile on
+the same product and reports both arms' spread (F32K-CHECK, max_abs and max_rel) - a measurement for
+the card row; the gate is test-backend-ops' two new cases at K 2,560 (512 rows, 16 and 64 columns)
+against the CPU reference.
+
+Co-Authored-By: pi qwenplan/deepseek-v4.1-flash <noreply@example.invalid>
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp                 | 186 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_l4_lm.cl | 107 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ tests/test-backend-ops.cpp                           | 4 ++++
+ files | 186 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 186 insertions(+), 0 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 4e4355b..425f875 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -2592,6 +2592,7 @@ struct ggml_backend_opencl_context {
+     cl_kernel kernel_mul_mv_id_mxfp4_f32;
+     cl_kernel kernel_mul_mv_id_mxfp4_f32_flat;
+     cl_kernel kernel_mul_mm_f32_f32_l4_lm;
++    cl_kernel kernel_mul_mm_f32_f32_wide_k = nullptr;   // 0596: the wide-K F32 tile (off)
+     // F32 skinny GEMM builds of the same source: BM 256 for at most 256 output rows (one row tile, the activation
+     // read once) and BN 32 with BK 64 for a one-row product. nullptr: the base tile takes both.
+     cl_kernel kernel_mul_mm_f32_f32_l4_lm_bm = nullptr;
+@@ -7704,6 +7705,9 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+             build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
+ 
+         CL_CHECK((backend_ctx->kernel_mul_mm_f32_f32_l4_lm = clCreateKernel(backend_ctx->program_mul_mm_f32_f32_l4_lm, "kernel_mul_mm_f32_f32_l4_lm", &err), err));
++        // 0596: optional, and taken only when GGML_OPENCL_F32MM_K2560 asks (the site reads it)
++        backend_ctx->kernel_mul_mm_f32_f32_wide_k = clCreateKernel(backend_ctx->program_mul_mm_f32_f32_l4_lm, "kernel_mul_mm_f32_f32_wide_k", &err);
++        if (err != CL_SUCCESS) { backend_ctx->kernel_mul_mm_f32_f32_wide_k = nullptr; }
+         CL_CHECK((backend_ctx->kernel_gemv_f32_f32_mc = clCreateKernel(backend_ctx->program_mul_mm_f32_f32_l4_lm, "kernel_gemv_f32_f32_mc", &err), err));
+         CL_CHECK((backend_ctx->kernel_gemv_f32_f32_splitk = clCreateKernel(backend_ctx->program_mul_mm_f32_f32_l4_lm, "kernel_gemv_f32_f32_splitk", &err), err));
+         CL_CHECK((backend_ctx->kernel_gemv_f32_f32_splitk_batch = clCreateKernel(backend_ctx->program_mul_mm_f32_f32_l4_lm, "kernel_gemv_f32_f32_splitk_batch", &err), err));
+@@ -54116,6 +54120,81 @@ static bool ggml_cl_mul_mat_f32_skinny(ggml_backend_t backend, const ggml_tensor
+         return false;   // both kernels read float4
+     }
+ 
++    // 0596: the wide-K tile, opt-in. A router product of many columns and a K the l4_lm tiles fall
++    // through on (2,560 at 16 columns and more) is the shape this kernel exists for; asked for, it runs
++    // before every other arm here. GGML_OPENCL_F32MM_K2560_CHECK=1 runs the reference tile too and
++    // reports the two's spread (F32K-CHECK, max_abs/max_rel; the same fma order, so a difference is a
++    // compiler's, never a different summation).
++    static const bool f32k_on  = [] { const char * e = getenv("GGML_OPENCL_F32MM_K2560"); return e != nullptr && atoi(e) != 0; }();
++    static const bool f32k_chk = [] { const char * e = getenv("GGML_OPENCL_F32MM_K2560_CHECK"); return e != nullptr && atoi(e) != 0; }();
++    if (f32k_on && backend_ctx->kernel_mul_mm_f32_f32_wide_k != nullptr && backend_ctx->gpu_family == INTEL &&
++        ne00 % 16 == 0 && ne11 >= 16 && ne01 > 256 && ne01 <= 4096 &&
++        src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
++        src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
++        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
++        ggml_tensor_extra_cl * x0 = (ggml_tensor_extra_cl *) src0->extra;
++        ggml_tensor_extra_cl * x1 = (ggml_tensor_extra_cl *) src1->extra;
++        ggml_tensor_extra_cl * xd = (ggml_tensor_extra_cl *) dst->extra;
++        const cl_ulong o0 = x0->offset + src0->view_offs;
++        const cl_ulong o1 = x1->offset + src1->view_offs;
++        const cl_ulong od = xd->offset + dst->view_offs;
++        cl_kernel k = backend_ctx->kernel_mul_mm_f32_f32_wide_k;
++        int a = 0;
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem),   &x0->data_device));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &o0));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &src0->nb[1]));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem),   &x1->data_device));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &o1));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &src1->nb[1]));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem),   &xd->data_device));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &od));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &dst->nb[1]));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(int),      &ne00));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(int),      &ne01));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(int),      &ne11));
++        size_t l[2] = { 16, 16 }, g[2] = { (size_t) CEIL_DIV(ne01, 64) * 16, (size_t) CEIL_DIV(ne11, 64) * 16 };
++        backend_ctx->enqueue_ndrange_kernel(k, 2, g, l, dst);
++        static std::once_flag taken;
++        std::call_once(taken, [&] {
++            GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT type=f32 path=wide_k k=%d rows=%d cols=%d\n", ne00, ne01, ne11);
++        });
++        if (f32k_chk && backend_ctx->kernel_mul_mm_f32_f32_l4_lm != nullptr) {
++            // the reference: the l4_lm tile of the same product into the same dst, read back after each
++            const size_t bytes = (size_t) ne01 * (size_t) ne11 * sizeof(float);
++            std::vector<float> a_wide(bytes / sizeof(float)), a_ref(bytes / sizeof(float));
++            CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, xd->data_device, CL_TRUE, od, bytes, a_wide.data(), 0, nullptr, nullptr));
++            cl_kernel kf = backend_ctx->kernel_mul_mm_f32_f32_l4_lm;
++            int b = 0;
++            CL_CHECK(clSetKernelArg(kf, b++, sizeof(cl_mem),   &x0->data_device));
++            CL_CHECK(clSetKernelArg(kf, b++, sizeof(cl_ulong), &o0));
++            CL_CHECK(clSetKernelArg(kf, b++, sizeof(cl_ulong), &src0->nb[1]));
++            CL_CHECK(clSetKernelArg(kf, b++, sizeof(cl_mem),   &x1->data_device));
++            CL_CHECK(clSetKernelArg(kf, b++, sizeof(cl_ulong), &o1));
++            CL_CHECK(clSetKernelArg(kf, b++, sizeof(cl_ulong), &src1->nb[1]));
++            CL_CHECK(clSetKernelArg(kf, b++, sizeof(cl_mem),   &xd->data_device));
++            CL_CHECK(clSetKernelArg(kf, b++, sizeof(cl_ulong), &od));
++            CL_CHECK(clSetKernelArg(kf, b++, sizeof(cl_ulong), &dst->nb[1]));
++            CL_CHECK(clSetKernelArg(kf, b++, sizeof(int),      &ne00));
++            CL_CHECK(clSetKernelArg(kf, b++, sizeof(int),      &ne01));
++            CL_CHECK(clSetKernelArg(kf, b++, sizeof(int),      &ne11));
++            backend_ctx->enqueue_ndrange_kernel(kf, 2, g, l, dst);   // the backend's enqueue: the ftrace hook and the epoch
++            CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, xd->data_device, CL_TRUE, od, bytes, a_ref.data(), 0, nullptr, nullptr));
++            double max_abs = 0.0, max_rel = 0.0;
++            size_t differ = 0;
++            for (size_t i = 0; i < a_wide.size(); ++i) {
++                const double d = (double) a_wide[i] - (double) a_ref[i];
++                const double s = std::fabs((double) a_ref[i]);
++                if (d != 0.0) differ++;
++                max_abs = std::max(max_abs, std::fabs(d));
++                if (s > 0.0) max_rel = std::max(max_rel, std::fabs(d) / s);
++            }
++            GGML_LOG_WARN("F32K-CHECK k=%d rows=%d cols=%d values=%zu differ=%zu max_abs=%.6g max_rel=%.6g\n",
++                          ne00, ne01, ne11, a_wide.size(), differ, max_abs, max_rel);
++            CL_CHECK(clEnqueueWriteBuffer(backend_ctx->queue, xd->data_device, CL_TRUE, od, bytes, a_wide.data(), 0, nullptr, nullptr));
++        }
++        return true;
++    }
++
+     if (gemv) {
+         int stride_a = ne00, stride_b = ne00, stride_d = ne01;
+ 
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_l4_lm.cl b/ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_l4_lm.cl
+index c93e21c..4537206 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_l4_lm.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_l4_lm.cl
+@@ -515,3 +515,106 @@ kernel void kernel_gemv_f32_f32_mcr(
+         }
+     }
+ }
++
++//------------------------------------------------------------------------------
++// 0596: an F32xF32 tile for a wide K with many columns - the MTP head's router
++// (K 2560, 512 output rows, 16 or more columns) is the shape the loads of the
++// tiles above still fall through on, and it is a fifth of a percent of a 4K
++// prompt. BM 64 / BN 64 / BK 16, 16 x 16 threads, four outputs a thread each
++// way, A and B staged in local memory with a bank-conflict-free pitch, and the
++// K accumulation in one fixed order (kk ascending inside a block, k0 ascending
++// over the blocks) - the same order the l4_lm tile sums in, so a cell is the
++// reference kernel's to within the fma the compiler emits, never a different
++// summation.
++//------------------------------------------------------------------------------
++#define F32K_BM 64
++#define F32K_BN 64
++#define F32K_BK 16
++#define F32K_TM 4
++#define F32K_TN 4
++#define F32K_WG_M (F32K_BM / F32K_TM)
++#define F32K_WG_N (F32K_BN / F32K_TN)
++
++__attribute__((intel_reqd_sub_group_size(16)))
++kernel void kernel_mul_mm_f32_f32_wide_k(
++        global const char * src0, ulong off0, ulong nb01,
++        global const char * src1, ulong off1, ulong nb11,
++        global char       * dst,  ulong offd, ulong nb1,
++        int K, int M, int N) {
++    const int tm  = (int) get_local_id(0);
++    const int tn  = (int) get_local_id(1);
++    const int lid = tn * F32K_WG_M + tm;
++    const int bm0 = (int) get_group_id(0) * F32K_BM;
++    const int bn0 = (int) get_group_id(1) * F32K_BN;
++
++    local float sA[F32K_BK][F32K_BM + 1];
++    local float sB[F32K_BK][F32K_BN + 1];
++
++    float acc[F32K_TN][F32K_TM];
++    _Pragma("unroll")
++    for (int j = 0; j < F32K_TN; ++j) {
++        _Pragma("unroll")
++        for (int i = 0; i < F32K_TM; ++i) {
++            acc[j][i] = 0.0f;
++        }
++    }
++
++    for (int k0 = 0; k0 < K; k0 += F32K_BK) {
++        _Pragma("unroll")
++        for (int load = 0; load < 4; ++load) {
++            const int idx = lid + load * 256;
++            const int lm  = idx / F32K_BK;
++            const int lk  = idx % F32K_BK;
++            const int gm  = bm0 + lm;
++            const int gk  = k0 + lk;
++            const float va = (gm < M && gk < K)
++                ? *((global const float *) (src0 + off0 + (ulong) gm * nb01) + gk) : 0.0f;
++            sA[lk][lm] = va;
++
++            const int ln  = idx / F32K_BK;
++            const int gn  = bn0 + ln;
++            const float vb = (gn < N && gk < K)
++                ? *((global const float *) (src1 + off1 + (ulong) gn * nb11) + gk) : 0.0f;
++            sB[lk][ln] = vb;
++        }
++        barrier(CLK_LOCAL_MEM_FENCE);
++
++        _Pragma("unroll")
++        for (int kk = 0; kk < F32K_BK; ++kk) {
++            float a_reg[F32K_TM];
++            float b_reg[F32K_TN];
++            _Pragma("unroll")
++            for (int i = 0; i < F32K_TM; ++i) {
++                a_reg[i] = sA[kk][tm * F32K_TM + i];
++            }
++            _Pragma("unroll")
++            for (int j = 0; j < F32K_TN; ++j) {
++                b_reg[j] = sB[kk][tn * F32K_TN + j];
++            }
++            _Pragma("unroll")
++            for (int j = 0; j < F32K_TN; ++j) {
++                _Pragma("unroll")
++                for (int i = 0; i < F32K_TM; ++i) {
++                    acc[j][i] = fma(a_reg[i], b_reg[j], acc[j][i]);
++                }
++            }
++        }
++        barrier(CLK_LOCAL_MEM_FENCE);
++    }
++
++    _Pragma("unroll")
++    for (int j = 0; j < F32K_TN; ++j) {
++        const int gn = bn0 + tn * F32K_TN + j;
++        if (gn >= N) {
++            continue;
++        }
++        _Pragma("unroll")
++        for (int i = 0; i < F32K_TM; ++i) {
++            const int gm = bm0 + tm * F32K_TM + i;
++            if (gm >= M) {
++                continue;
++            }
++            *((global float *) (dst + offd + (ulong) gn * nb1) + gm) = acc[j][i];
++        }
++    }
++}
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 6615eaf..cdec380 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -20250,6 +20250,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_mul_mat_f32mm("router", 256, 1024, 2048));
+     test_cases.emplace_back(new test_mul_mat_f32mm("router", 256,  512, 2048));
+     test_cases.emplace_back(new test_mul_mat_f32mm("gate",     1, 4096, 2048));
++    // 0596: the wide-K tile's shape - the MTP head's F32 router at K 2,560, 512 rows and 16 and 64 columns,
++    // which the l4_lm tiles fall through on (GGML_OPENCL_F32MM_K2560=1 against the reference tile)
++    test_cases.emplace_back(new test_mul_mat_f32mm("router", 512,   16, 2560));
++    test_cases.emplace_back(new test_mul_mat_f32mm("router", 512,   64, 2560));
+ 
+     // 0441: F32 products of K = 16 (test_mul_mat_f32k16): Inkling 2 Mini's relative-position table at 1-5, 8 and
+     // 1,024 tokens, one and two of the kernel's 8-column groups over its 1,025 rows, and the rule's edges (256 rows

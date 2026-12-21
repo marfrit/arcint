@@ -51,6 +51,10 @@ verify's injection waits for the target's `accept()` - the anchor plus the accep
 cut - so a rejected draft row never enters the drafter's context. A rejected-row condition warns with the row count
 and the drafter keeps its rows: it never ends a request.
 
+NEW (OpenCL, opt-in): an F32 tile for a wide K and many columns (`GGML_OPENCL_F32MM_K2560`, 0596) - the MTP
+head's router at K 2,560, 512 rows and 16 or more columns, the shape the shipped F32 tiles fall through on. Same
+summation order as the `l4_lm` tile, off until a card row prices it, `_CHECK` reports both arms' spread.
+
 NEW (OpenCL, opt-in): a Q4_K expert tile on the SG16 int8 XMX units (`GGML_OPENCL_KQ_MM_ID_Q4K_I8`, 0592): the
 codes enter the int8 DPAS verbatim and the `-dmin*m*xsum` term is carried by per-32 activation sums, so the arm is
 exact for the quantized activation. It is its own arm and wins over the other expert arms when it is asked for;
