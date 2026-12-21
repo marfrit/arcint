@@ -87,7 +87,7 @@ index 1e24853..a921016 100644
 +// kq_i8_decode_iq3s on the table this program also carries; the DPAS, the staged activations and the stores
 +// are the wide tile's. It is asked for by GGML_OPENCL_MUL_MM_ID_IQ3_S_WIDE=1 and ships off.
 +__attribute__((intel_reqd_sub_group_size(16)))
-+kernel void kernel_mul_mm_id_iq3_s_i8_wide(global const uchar * q, ulong offq,
++kernel void kernel_mul_mm_id_iq3_s_i8_wide(global const uchar * q, ulong offq, global const half * dp,
 +                                           global const char * xq, global const float * xd,
 +                                           global const int * pairs, global const int4 * tiles, global const int * n_tiles,
 +                                           int n_used, int ne11, global char * dst, ulong offd, ulong nb1, ulong nb2,

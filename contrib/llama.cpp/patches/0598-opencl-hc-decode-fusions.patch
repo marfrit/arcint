@@ -437,7 +437,7 @@ index 59b8c06..8e80b6d 100644
              if (ggml_cl_hc_post_norm_row(backend, cgraph, i)) {
                  if (ggml_cl_fuse_debug()) { GGML_LOG_INFO("ggml_opencl: fuse=hc_post_norm_row node=%d\n", i); }
                  ggml_cl_ftrace_fused(backend_ctx, i, i + 4, "hc_post_norm_row");
-@@ -57994,6 +58283,104 @@ static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * sr
+@@ -57994,6 +58283,109 @@ static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * sr
                  }
              }
  
@@ -480,15 +480,20 @@ index 59b8c06..8e80b6d 100644
 +                        CL_CHECK(clSetKernelArg(k,  5, sizeof(cl_ulong), &offx));
 +                        CL_CHECK(clSetKernelArg(k,  6, sizeof(cl_mem),   &ep->data_device));
 +                        CL_CHECK(clSetKernelArg(k,  7, sizeof(cl_ulong), &offp));
-+                        CL_CHECK(clSetKernelArg(k,  8, sizeof(int),      &ne00));
-+                        CL_CHECK(clSetKernelArg(k,  9, sizeof(int),      &n_embd));
-+                        CL_CHECK(clSetKernelArg(k, 10, sizeof(int),      &nb_row));
-+                        CL_CHECK(clSetKernelArg(k, 11, sizeof(float),    &pscale));
-+                        if (!fused) { return; }
-+                        CL_CHECK(clSetKernelArg(k, 12, sizeof(cl_mem),   &backend_ctx->prealloc_kq_xq.buffer));
-+                        CL_CHECK(clSetKernelArg(k, 13, sizeof(cl_mem),   &backend_ctx->prealloc_kq_xd.buffer));
-+                        CL_CHECK(clSetKernelArg(k, 14, sizeof(cl_mem),   &backend_ctx->prealloc_kq_xs.buffer));
-+                        CL_CHECK(clSetKernelArg(k, 15, sizeof(cl_float) * 32, nullptr));
++                        // the fused kernel takes the three q8_1 buffers before the shape and scale
++                        if (fused) {
++                            CL_CHECK(clSetKernelArg(k,  8, sizeof(cl_mem),   &backend_ctx->prealloc_kq_xq.buffer));
++                            CL_CHECK(clSetKernelArg(k,  9, sizeof(cl_mem),   &backend_ctx->prealloc_kq_xd.buffer));
++                            CL_CHECK(clSetKernelArg(k, 10, sizeof(cl_mem),   &backend_ctx->prealloc_kq_xs.buffer));
++                        }
++                        const cl_uint ib = fused ? 11 : 8;
++                        CL_CHECK(clSetKernelArg(k, ib + 0, sizeof(int),   &ne00));
++                        CL_CHECK(clSetKernelArg(k, ib + 1, sizeof(int),   &n_embd));
++                        CL_CHECK(clSetKernelArg(k, ib + 2, sizeof(int),   &nb_row));
++                        CL_CHECK(clSetKernelArg(k, ib + 3, sizeof(float), &pscale));
++                        if (fused) {
++                            CL_CHECK(clSetKernelArg(k, 15, sizeof(cl_float) * 32, nullptr));
++                        }
 +                    };
 +                    auto launch_fused = [&] {
 +                        set_args(kp, true);

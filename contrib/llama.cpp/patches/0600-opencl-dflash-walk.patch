@@ -246,7 +246,7 @@ index 0000000..ec379de
 +    const int b    = beg_arr[part];
 +    const int nmax = min(nmax_arr[part], max_draft);
 +
-+    global const int * out_ids = (global const int *) ((global const char *) outs + off_ids) + (ulong) part * (ulong) max_draft;
++    global int * out_ids = (global int *) ((global char *) outs + off_ids) + (ulong) part * (ulong) max_draft;
 +    global int * out_count = (global int *) ((global const char *) outs + off_cnt) + part;
 +
 +    if (b < 0 || nmax <= 0 || top_k <= 0 || top_k + top_k * top_k > stride) {
