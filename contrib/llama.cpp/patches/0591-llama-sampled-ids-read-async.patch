@@ -1,0 +1,58 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sun, 21 Dec 2026 09:57:00 +0100
+Subject: [PATCH] llama: the backend's sampled ids behind the graph, as the logits are
+
+A decode with samplers reads its sampled ids with ggml_backend_tensor_get_async, which on a backend
+without iface.get_tensor_async falls back to a synchronize and a blocking read - the same hidden wait
+patch 0502 removed from the logits row. The ids take the logits' route: one call into the backend's
+batch entry (ggml_backend_opencl_get_tensors_async) when the tensor is the whole I32 row buffer, and
+the result marked pending so the sampler's synchronize is the one wait.
+
+LLAMA_SAMPLED_IDS_READ_ASYNC=1 is the switch and unset is the interface call, i.e. today's path, so
+no served configuration moves without a card row. The tensor's type, its buffer and its byte size
+must all match the row buffer; anything else takes the interface call.
+
+Co-Authored-By: pi qwenplan/deepseek-v4.1-flash <noreply@example.invalid>
+---
+ src/llama-context.cpp | 27 +++++++++++++++++++++++++--
+ file | 27 +++++++++++++++++++++++++++
+ 1 file changed, 25 insertions(+), 2 deletions(-)
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 8d4af63..46311c4 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -3826,8 +3826,31 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+                 ggml_backend_t b = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+                 GGML_ASSERT(b != nullptr && t->ne[0] == (int64_t) n_outputs);
+                 GGML_ASSERT((size_t) n_outputs_prev + n_outputs <= sampling.sampled.size);
+-                ggml_backend_tensor_get_async(b, t, sampling.sampled.data + n_outputs_prev, 0,
+-                        n_outputs * sizeof(llama_token));
++                // the ids are read the way patch 0502 reads the logits: queued behind the graph on the
++                // backend's own entry, so a backend without iface.get_tensor_async (OpenCL) does not
++                // synchronize and block here. LLAMA_SAMPLED_IDS_READ_ASYNC=1 is the switch; unset is the
++                // interface call, which is today's path - a synchronize and a blocking read where the
++                // backend has no entry, and one wait where it has.
++                static const bool sampled_async = [] { const char * e = getenv("LLAMA_SAMPLED_IDS_READ_ASYNC"); return e != nullptr && atoi(e) != 0; }();
++                void (*batch)(const ggml_tensor * const *, void * const *, int) = nullptr;
++                if (sampled_async && t->type == GGML_TYPE_I32 && t->buffer != nullptr &&
++                        (size_t) n_outputs * sizeof(llama_token) == ggml_nbytes(t)) {
++                    const ggml_backend_dev_t dev = ggml_backend_get_device(b);
++                    const ggml_backend_reg_t reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
++                    if (reg != nullptr) {
++                        batch = (void (*)(const ggml_tensor * const *, void * const *, int))
++                            ggml_backend_reg_get_proc_address(reg, "ggml_backend_opencl_get_tensors_async");
++                    }
++                }
++                if (batch != nullptr) {
++                    const ggml_tensor * ts[1] = { t };
++                    void * dsts[1] = { sampling.sampled.data + n_outputs_prev };
++                    batch(ts, dsts, 1);
++                    sync_pending = true;
++                } else {
++                    ggml_backend_tensor_get_async(b, t, sampling.sampled.data + n_outputs_prev, 0,
++                            n_outputs * sizeof(llama_token));
++                }
+             } else {
+                 copy_tensor_async_rows(res->t_sampled,    sampling.sampled,    1,      n_outputs_prev, sched.get());
+             }

@@ -16098,22 +16098,53 @@ fusions and two model fixes, and four levers of the speculative verify of a deco
 - 0580-opencl-verify-levers-flat-mc-concat-gdn-rs-intel.patch: four levers of a speculative verify, each behind its
   own switch: the flat q8_0 product's multi-column form (`GGML_OPENCL_MV_Q8_FLAT_MC`, default 0, so a start names the
   columns a launch, with the `_GRF` sibling and the `_CHECK` gate) and the rowsplit form on top of it (0581); the CONCAT small-copy threshold
-  (`GGML_OPENCL_CONCAT_SMALL_MAX`, default 1048576 elements); the rs_replay form of `GATED_DELTA_NET` on the Intel
-  generation kernel (`GGML_OPENCL_GDN_RS_INTEL`, default on: a verify's pending tokens at K = 1, one to eight tokens,
-  gathered mode, a shared q/k layout — its sums are the generation kernel's, the plain decode step's, not
-  `kernel_gated_delta_net`'s); and `GGML_OPENCL_MOE_UNIQ_LOG`, which reads the expert ids back and counts the distinct
-  experts against the (row, expert) pairs. The TAKEN lines of the first three name the resolved default at every load.
-  `code`.
-- 0581-opencl-rowsplit-mc.patch: `GGML_OPENCL_MV_Q8_ROWSPLIT_MC` (default 1): a product whose one-column form sums K in
+  (`GGML_OPENCL_CONCAT_SMALL_MAX`, default 16384 elements: the 64-fold 1048576 the patch first carried was replaced
+  by the value a card window priced, so the wide limit is the opt-in); the rs_replay form of `GATED_DELTA_NET` on the
+  Intel generation kernel (`GGML_OPENCL_GDN_RS_INTEL`, default off, `=1` enables: a verify's pending tokens at K = 1,
+  one to eight tokens, gathered mode, a shared q/k layout — its sums are the generation kernel's, the plain decode
+  step's, not `kernel_gated_delta_net`'s, and no served-path identity row exists, which is why it ships off); and
+  `GGML_OPENCL_MOE_UNIQ_LOG`, which reads the expert ids back and counts the distinct experts against the (row,
+  expert) pairs. The TAKEN line of the flat product, of the CONCAT threshold and of the rs form names the value each
+  resolved when its variable is set. `code`.
+- 0581-opencl-rowsplit-mc.patch: `GGML_OPENCL_MV_Q8_ROWSPLIT_MC` (default 0, `1` enables it: the identity of its sums
+  is recorded at the kernel and not on the served path, so it ships off): a product whose one-column form sums K in
   slices runs `kernel_mul_mv_q8_0_f32_rowsplit_mc` at that slice count, so a column's sums are the one-column rowsplit
   kernel's rather than the per-column flat kernel's; the slice count is the one-column form's own (whole 4-block steps
   a slice), and under `GGML_OPENCL_MV_Q8_FLAT_MC_CHECK` the reference of the compare is the rowsplit kernel a column.
   `code`.
-- 0582-opencl-fewq-exact-and-fewq-scope.patch: `GGML_OPENCL_FEWQ_EXACT` (default 1, `0` off): a Q8_0 weight times 2..16
-  f32 columns does not take the int8 few-column product, whose activation is quantized, but the f32-activation matvec,
-  whose per-column sums are the one-column kernel's — `1` with the multi-column flat kernel, up to 8 columns a launch
+- 0582-opencl-fewq-exact-and-fewq-scope.patch: `GGML_OPENCL_FEWQ_EXACT` (default 0, off; `1` or `2` the opt-in): a
+  Q8_0 weight times 2..16 f32 columns does not take the int8 few-column product, whose activation is quantized, but
+  the f32-activation matvec, whose per-column sums are the one-column kernel's — `1` with the multi-column flat
+  kernel, up to 8 columns a launch
   and the weights read once a launch, `2` with the flat kernel as `GGML_OPENCL_FEWQ=0` runs it, a weight pass a
   column; the other three types keep the int8 product. And `GGML_OPENCL_FEWQ_SCOPE=verify`: the int8 product is
   declined for every type in a graph the producer states as a prompt's (the prefill phase, short tail chunks
   included), every other graph — a verify is a decode-phase graph — keeps it. `TAKEN ... path=fewq-exact` names the
   resolved value when the variable is set. `code`.
+
+- 0587-ggml-paged-attention-is-the-page-table.patch: `GGML_OP_FLASH_ATTN_EXT` is paged when
+  `ggml_flash_attn_ext_set_pages()` made it paged - the page size parameter above 0 and a table present - and not
+  when `src[5]` happens to be non-null. One predicate, `ggml_flash_attn_ext_is_paged()`, answers it for
+  `ggml_flash_attn_ext_n_kv()`, the CPU plan (which reserved the gather space for a row list), the paged wrapper
+  (which gathered from a table that was not one, and cleared `src[5]` under the attention that reads it) and the
+  OpenCL backend's split decline and paged shape check. Gate: the CPU reproducer `tests/test_unified_kv_0119.sh`
+  (a non-paged op with `src[5]` filled, then the unified-KV embedding cosine at `-np 1` against `-np 2`), which
+  needs a llama.cpp build and an embedding model and therefore runs by hand, not in the device-free ladder. `code`.
+- 0588-llama-verify-logits-topk.patch: `llama_set_logits_topk(ctx, k)` makes a verify decode (every token an output,
+  one batch) append `ggml_top_k_ordered` and the gather of those ids to the target graph, and hand the k (value, id)
+  pairs of every row out as graph results: `llama_get_logits_topk` copies one row's pairs, 20 a row, 640 B a round
+  at k = 3, instead of the full 3.79 MB of four rows. The full-row read is skipped when the pairs are the result;
+  `llama_set_logits_topk_check` keeps the rows for a compare, and a reorder of the output rows swaps the pair
+  buffers with them. k <= 1024, 0 off, and a one-row batch, an embeddings context or a logits tensor that is not
+  the whole vocabulary keep today's path. The caller's switch is `ARCINT_SPEC_TOPK` (arcint's serving code, off).
+  `code`.
+- 0590-opencl-get-tensor-async-hook.patch: the OpenCL interface's own `get_tensor_async` slot, filled through the
+  batch entry patch 0502 added, with one tensor - so a caller that reads one row stops falling back to a
+  synchronize and a blocking read in ggml-backend.cpp. `GGML_OPENCL_GET_TENSOR_ASYNC=1` enables it, unset is
+  today's two steps (a range that is not the whole tensor keeps them too), and
+  `GGML_OPENCL_GET_TENSOR_ASYNC_CHECK=1` reads the range both ways once a process and warns with the byte count and
+  the differing reads (tolerance 0). Off until a card row prices the read. `code`.
+- 0591-llama-sampled-ids-read-async.patch: a decode's sampled ids take the logits' route (0502): one call into the
+  backend's batch entry when the tensor is the whole I32 row buffer, and the result marked pending so the sampler's
+  synchronize is the one wait. `LLAMA_SAMPLED_IDS_READ_ASYNC=1` is the switch and unset is the interface call, i.e.
+  today's path. `code`.

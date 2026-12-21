@@ -1,0 +1,94 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sun, 21 Dec 2026 09:55:00 +0100
+Subject: [PATCH] opencl: the interface's single-tensor read, behind its own switch
+
+The OpenCL interface leaves get_tensor_async NULL, so every ggml_backend_tensor_get_async() falls
+back in ggml-backend.cpp to a synchronize and then a blocking read: the read drains the queue
+mid-decode, and the host waits twice where once would do. Patch 0502 gave the batch entry a home for
+the callers that read several tensors (one wait at the end); this fills the interface's own slot,
+through that same entry with one tensor, so a caller that reads a single row stops hitting the
+fallback.
+
+GGML_OPENCL_GET_TENSOR_ASYNC=1 is the switch and unset is today's two steps - the backend's
+synchronize and a blocking read of the range, which is exactly what the fallback did - so nothing
+moves until a card row prices the read. A range that is not the whole tensor keeps those two steps
+too: the staging areas are whole tensors, and the enqueue bumps the epoch that patch 0495's rules
+rest on, so the caller's synchronize waits for the graph and the read together.
+GGML_OPENCL_GET_TENSOR_ASYNC_CHECK=1 reads the range both ways once a process and warns with the
+byte count and the differing reads (tolerance 0).
+
+Co-Authored-By: pi qwenplan/deepseek-v4.1-flash <noreply@example.invalid>
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp | 50 ++++++++++++++++++++++++++++++++++++++++++++------
+ file | 50 ++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 44 insertions(+), 6 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 83f64dc..b08a052 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -16776,12 +16776,50 @@ static void ggml_backend_opencl_set_tensor_async(ggml_backend_t backend, ggml_te
+     GGML_UNUSED(size);
+ }
+ 
++static void ggml_backend_opencl_synchronize(ggml_backend_t backend);   // below: the fallback's first half
++static void ggml_backend_opencl_get_tensors_async(const ggml_tensor * const * tensors, void * const * dsts, int n);
++
++// The interface's single-tensor read. A series that leaves this slot NULL makes every
++// ggml_backend_tensor_get_async() fall back to a synchronize and then a blocking read, which is what
++// happened here: the read drained the queue mid-decode. GGML_OPENCL_GET_TENSOR_ASYNC=1 enqueues the
++// read behind what the graph left (the caller's synchronize waits for both, the enqueue bumps the
++// epoch patch 0495's rules rest on); unset keeps today's two steps, so nothing moves until a card
++// row prices it. A range other than the whole tensor keeps them too: the staging areas are whole
++// tensors, and a partial read through a host pointer is the fallback's own case.
++// GGML_OPENCL_GET_TENSOR_ASYNC_CHECK=1 reads the range both ways once a process and compares them.
+ static void ggml_backend_opencl_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+-    GGML_UNUSED(backend);
+-    GGML_UNUSED(tensor);
+-    GGML_UNUSED(data);
+-    GGML_UNUSED(offset);
+-    GGML_UNUSED(size);
++    static const bool on = [] { const char * e = getenv("GGML_OPENCL_GET_TENSOR_ASYNC"); return e != nullptr && atoi(e) != 0; }();
++    static const bool check = [] { const char * e = getenv("GGML_OPENCL_GET_TENSOR_ASYNC_CHECK"); return e != nullptr && atoi(e) != 0; }();
++    if (size == 0) {
++        return;
++    }
++    ggml_tensor_extra_cl * extra = (ggml_tensor_extra_cl *) tensor->extra;
++    GGML_ASSERT(extra != nullptr && extra->data_device != nullptr);
++    GGML_ASSERT(offset + size <= ggml_nbytes(tensor));
++    const bool whole = offset == 0 && size == ggml_nbytes(tensor);
++    if (!on || !whole || tensor->buffer == nullptr || tensor->buffer->buft->device == nullptr) {
++        ggml_backend_opencl_synchronize(backend);
++        CL_CHECK(clEnqueueReadBuffer(((ggml_backend_opencl_device_context *) tensor->buffer->buft->device->context)->backend_ctx->queue,
++                                     extra->data_device, CL_TRUE, extra->offset + tensor->view_offs + offset, size, data, 0, NULL, NULL));
++        return;
++    }
++    const ggml_tensor * const ts[1]   = { tensor };
++    void * const              dsts[1] = { data };
++    // the batch entry patch 0502 added, with one tensor; it queues on the tensor's device queue and stages
++    // through patch 0503's USM area exactly as a multiple would
++    ggml_backend_opencl_get_tensors_async(ts, dsts, 1);
++    if (check) {
++        static bool checked = false;
++        if (!checked) {
++            checked = true;
++            ggml_backend_opencl_synchronize(backend);
++            std::vector<char> again(size);
++            CL_CHECK(clEnqueueReadBuffer(((ggml_backend_opencl_device_context *) tensor->buffer->buft->device->context)->backend_ctx->queue,
++                                         extra->data_device, CL_TRUE, extra->offset + tensor->view_offs, size, again.data(), 0, NULL, NULL));
++            const size_t bad = memcmp(again.data(), data, size) == 0 ? 0 : 1;
++            GGML_LOG_WARN("ggml_opencl: get_tensor_async CHECK: %zu bytes, %zu differing reads (tolerance 0)\n", size, bad);
++        }
++    }
+ }
+ 
+ static bool ggml_backend_opencl_cpy_tensor_async(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst) {
+@@ -25514,7 +25552,7 @@ static ggml_backend_i ggml_backend_opencl_i = {
+     /* .get_name                = */ ggml_backend_opencl_name,
+     /* .free                    = */ ggml_backend_opencl_free,
+     /* .set_tensor_async        = */ NULL,  /* ggml_backend_opencl_set_tensor_async */
+-    /* .get_tensor_async        = */ NULL,  /* ggml_backend_opencl_get_tensor_async */
++    /* .get_tensor_async        = */ ggml_backend_opencl_get_tensor_async,   /* off without GGML_OPENCL_GET_TENSOR_ASYNC=1 */
+     /* .set_tensor_2d_async     = */ NULL,
+     /* .get_tensor_2d_async     = */ NULL,
+     /* .cpy_tensor_async        = */ NULL,  /* ggml_backend_opencl_cpy_tensor_async */
