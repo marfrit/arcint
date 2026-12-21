@@ -16158,8 +16158,9 @@ fusions and two model fixes, and four levers of the speculative verify of a deco
   that type). The kernel decodes a 64-value block as `dequantize_row_nvfp4` does - four UE4M3 sub-block scales, the low nibble the first half of a
   sub-block and the high nibble the second, `kvalues_fp4`'s magnitudes and `ggml_ue4m3_to_fp32`'s two zeros and half. Every drawn row reads the id
   tensor's three dimensions and strides (the batch's first and third share the z extent) and every destination slice its own strides.
-  `GGML_OPENCL_GET_ROWS_NVFP4` (default 0) is the switch; the route answer is the pure function the device-free cell pins, and test-backend-ops' NVFP4
-  cases compare against the CPU reference. `code`.
+  `GGML_OPENCL_GET_ROWS_NVFP4` (default 0) is the switch, read once; a work-group spans a bounded power-of-two of blocks. The route answer is the
+  pure function the device-free cell pins, and test-backend-ops' NVFP4 cases compare against the CPU reference. **Measured on the B70**: with the switch
+  on all 10 NVFP4 GET_ROWS cases pass; unset keeps the CPU route. `code`, `measured-here`.
 - 0592-opencl-q4k-int8-expert-tile.patch: Q4_K's expert product on the SG16 int8 XMX tile: the codes enter the signed int8 DPAS verbatim ([0, 15]) and the
   `-dmin*m*xsum` term is carried exactly by the per-32 activation sums the new quantizer emits. It is its own arm, asked for by
   `GGML_OPENCL_KQ_MM_ID_Q4K_I8=1`, and it wins over the other expert arms for that launch - 0103's SG8 int8 tile cannot run on an SG16 device, so the fp16

@@ -19,15 +19,16 @@ drawn row through the id tensor's three dimensions and strides (the batch's firs
 extent) and writes each destination slice with its own strides, so a slice batch over dims 2 and 3 is
 written whole rather than racing on one row.
 
+The switch is read once; a work-group spans a bounded power-of-two of the blocks along a row.
 Co-Authored-By: pi qwenplan/deepseek-v4.1-flash <noreply@example.invalid>
 Co-Authored-By: pi ds41-flash-mid <noreply@example.invalid>
 ---
  ggml/src/ggml-opencl/ggml-opencl-get-rows-route.h |  7 +++
- ggml/src/ggml-opencl/ggml-opencl.cpp              | 54 ++++++++++++++++-
+ ggml/src/ggml-opencl/ggml-opencl.cpp              | 60 ++++++++++++++++++-
  ggml/src/ggml-opencl/kernels/get_rows.cl          | 72 +++++++++++++++++++++++
  tests/test-backend-ops.cpp                        |  5 ++
  tests/test-opencl-get-rows-route.cpp              | 17 ++++++
- 5 files changed, 154 insertions(+), 1 deletion(-)
+ 5 files changed, 160 insertions(+), 1 deletion(-)
 
 diff --git a/ggml/src/ggml-opencl/ggml-opencl-get-rows-route.h b/ggml/src/ggml-opencl/ggml-opencl-get-rows-route.h
 index ce8b6ca..58162e0 100644
@@ -55,7 +56,7 @@ index ce8b6ca..58162e0 100644
              return a->soa_q ? GGML_CL_GET_ROWS_NO : GGML_CL_GET_ROWS_YES;
          default:
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index 59b8c06..2913afe 100644
+index 59b8c06..cba1c63 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
 @@ -1699,6 +1699,7 @@ struct ggml_backend_opencl_context {
@@ -100,14 +101,14 @@ index 59b8c06..2913afe 100644
  
              if (ggml_cl_get_rows_route(&a) == GGML_CL_GET_ROWS_YES) {
                  return true;
-@@ -33099,6 +33111,46 @@ static void ggml_cl_get_rows(ggml_backend_t backend, const ggml_tensor * src0, c
+@@ -33099,6 +33111,52 @@ static void ggml_cl_get_rows(ggml_backend_t backend, const ggml_tensor * src0, c
          return;
      }
  
-+    // 0599: NVFP4 rows, one work-item a 64-value block of the drawn row. The switch is off: unset keeps
-+    // today's route (the CPU), which is what a served start has always done for this type.
-+    if (src0->type == GGML_TYPE_NVFP4 && backend_ctx->kernel_get_rows_nvfp4 != nullptr &&
-+        getenv("GGML_OPENCL_GET_ROWS_NVFP4") != nullptr && atoi(getenv("GGML_OPENCL_GET_ROWS_NVFP4")) != 0) {
++    // 0599: NVFP4 rows, one work-item a 64-value block of the drawn row. The switch is off and read once:
++    // unset keeps today's route (the CPU), which is what a served start has always done for this type.
++    static const bool nvfp4_on = [] { const char * e = getenv("GGML_OPENCL_GET_ROWS_NVFP4"); return e != nullptr && atoi(e) != 0; }();
++    if (src0->type == GGML_TYPE_NVFP4 && backend_ctx->kernel_get_rows_nvfp4 != nullptr && nvfp4_on) {
 +        ggml_tensor_extra_cl * extra0 = (ggml_tensor_extra_cl *) src0->extra;
 +        const cl_ulong offset0 = extra0->offset + src0->view_offs;
 +        cl_kernel k = backend_ctx->kernel_get_rows_nvfp4;
@@ -131,11 +132,17 @@ index 59b8c06..2913afe 100644
 +        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nb1));
 +        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nb2));
 +        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nb3));
-+        // one work-item a block (ggml's own shapes, not a literal), the drawn rows over the batch's three
-+        // dimensions
++        // one work-item a block (ggml's own shapes, not a literal), a bounded work-group along the blocks;
++        // the drawn rows over the batch's three dimensions
 +        const int nv_blck = (int) ggml_blck_size(GGML_TYPE_NVFP4);
-+        size_t global_work_size[] = { (size_t) (ne00 / nv_blck), (size_t) ne11, (size_t) (ne10 * ne12) };
-+        size_t local_work_size[]  = { 1, 1, 1 };
++        const int nblk = ne00 / nv_blck;
++        int nth = 1;
++        const int max_wg = backend_ctx->get_kernel_workgroup_size(k);
++        while (nth < nblk && 2 * nth <= max_wg) {
++            nth *= 2;
++        }
++        size_t global_work_size[] = { (size_t) CEIL_DIV(nblk, nth) * nth, (size_t) ne11, (size_t) (ne10 * ne12) };
++        size_t local_work_size[]  = { (size_t) nth, 1, 1 };
 +        backend_ctx->enqueue_ndrange_kernel(k, 3, global_work_size, local_work_size, dst);
 +        static std::once_flag taken;
 +        std::call_once(taken, [&] {
