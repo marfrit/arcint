@@ -16098,14 +16098,16 @@ fusions and two model fixes, and four levers of the speculative verify of a deco
 - 0580-opencl-verify-levers-flat-mc-concat-gdn-rs-intel.patch: four levers of a speculative verify, each behind its
   own switch: the flat q8_0 product's multi-column form (`GGML_OPENCL_MV_Q8_FLAT_MC`, default 0, so a start names the
   columns a launch, with the `_GRF` sibling and the `_CHECK` gate) and the rowsplit form on top of it (0581); the CONCAT small-copy threshold
-  (`GGML_OPENCL_CONCAT_SMALL_MAX`, default 16384 elements: the 64-fold 1048576 the patch first carried was replaced
-  by the value a card window priced, so the wide limit is the opt-in); the rs_replay form of `GATED_DELTA_NET` on the
-  Intel generation kernel (`GGML_OPENCL_GDN_RS_INTEL`, default off, `=1` enables: a verify's pending tokens at K = 1,
-  one to eight tokens, gathered mode, a shared q/k layout — its sums are the generation kernel's, the plain decode
-  step's, not `kernel_gated_delta_net`'s, and no served-path identity row exists, which is why it ships off); and
+  (`GGML_OPENCL_CONCAT_SMALL_MAX`, default 16384 elements: the patch shipped the 64-fold 1048576 first and a card
+  window then priced the limit, which is why the measured 16384 is the value that ships and the wide one is the
+  opt-in); the rs_replay form of `GATED_DELTA_NET` on the Intel generation kernel (`GGML_OPENCL_GDN_RS_INTEL`,
+  default off, =1 enables: a verify's pending tokens at K = 1, one to eight tokens, gathered mode, a shared q/k
+  layout — its sums are the generation kernel's, the plain decode step's, not `kernel_gated_delta_net`'s, and that
+  difference has no byte-exactness or KL row on the served path, which is why the switch ships off); and
   `GGML_OPENCL_MOE_UNIQ_LOG`, which reads the expert ids back and counts the distinct experts against the (row,
   expert) pairs. The TAKEN line of the flat product, of the CONCAT threshold and of the rs form names the value each
-  resolved when its variable is set. `code`.
+  resolved when its variable is set; unset, the first is 0, the second 16384 and the third off, and the rs kernels
+  are not built at all. `code`.
 - 0581-opencl-rowsplit-mc.patch: `GGML_OPENCL_MV_Q8_ROWSPLIT_MC` (default 0, `1` enables it: the identity of its sums
   is recorded at the kernel and not on the served path, so it ships off): a product whose one-column form sums K in
   slices runs `kernel_mul_mv_q8_0_f32_rowsplit_mc` at that slice count, so a column's sums are the one-column rowsplit

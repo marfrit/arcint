@@ -37,8 +37,13 @@ cell agree in one place:
   feature_source=attn_mix` and `DFlash feature_source = '…'`, so a release check sees the feature
   source without `-v`.
 - **The off-unless-proven rule admits a prefill proof** (operator audit ruling, 20.12. 21:29): a
-  prompt-side fusion cannot state a decode-path KL, so the rule now also accepts byte-exact CHECK
-  rows on the shipped tree (0 differing), a prefill wall row and an identical text md5. The three
-  prefill levers stay off in this head: their enablement needs a prefill wall row on the shipping
-  head, and the byte-exact basis on record is a lane arm's. See
-  `docs/decisions/2026-12-18-audited-levers-off-unless-proven.md`.
+  prompt-side fusion cannot state a decode-path KL, so the rule now also accepts a prompt-side
+  measurement - byte-exact CHECK rows on the shipped tree (0 differing), a mean KL against the
+  all-off baseline arm, the argmax agreement and a byte-identical answer set (extended to this
+  shape on 21.12.). See `docs/decisions/2026-12-18-audited-levers-off-unless-proven.md`.
+- **The three prefill levers ship ON** (operator ruling, 21.12. 06:30, measurement-gated): the
+  prefill-on/off arm passed all three on both served models (0 differing CHECK rows, mean KL 0.0000
+  nats against the all-off arm, argmax agreement 1.0000, byte-identical answers), so
+  `GGML_OPENCL_CVT_FUSE` ships 7, `GGML_OPENCL_F32MM_BM` 1, `GGML_OPENCL_F32MM_GATE1` 1 and
+  `GGML_OPENCL_HC_NORM_ROW` 1, each with `=0` as its kill switch. Their proofs are sections of the
+  off-unless-proven record; the rows are in `docs/prefill-lever-proofs.md`.

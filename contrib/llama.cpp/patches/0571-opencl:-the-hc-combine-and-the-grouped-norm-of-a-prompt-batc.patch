@@ -17,7 +17,7 @@ are the same after the change).
 The norm's sum pass no longer reads the combined streams; the store pass reads them back as before. That
 is 32 KB a token, 134 MB a launch at 4096 rows, and 10.33 GB over the graph's 77 sites.
 
-GGML_OPENCL_HC_NORM_ROW=1 (default 0) takes it. GGML_OPENCL_HC_NORM_ROW_CHECK=1 runs hc_post then
+GGML_OPENCL_HC_NORM_ROW (default 1) takes it, and =0 is the kill switch. GGML_OPENCL_HC_NORM_ROW_CHECK=1 runs hc_post then
 rms_norm_mul into scratch on the same inputs behind the launch and compares both outputs byte for byte
 (HCNORMROW-CHECK, abort on a difference). test-backend-ops has the graph's own shape (4096 rows, n_embd
 2048, four streams, the gated combine) in the test and the perf list, so the row form and the two
@@ -32,7 +32,7 @@ Co-Authored-By: [$] qwenplan/deepseek-v4.1-flash <noreply@anthropic.com>
  ggml/src/ggml-opencl/ggml-opencl.cpp     | 179 +++++++++++++++++++++++++++++++
  ggml/src/ggml-opencl/kernels/rms_norm.cl |  93 ++++++++++++++++
  tests/test-backend-ops.cpp               |  22 ++--
- 3 files changed, 288 insertions(+), 6 deletions(-)
+ 3 files changed, 290 insertions(+), 6 deletions(-)
 
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
 index 00801ac..fcf07df 100644
@@ -50,7 +50,7 @@ index 00801ac..fcf07df 100644
              if (err != CL_SUCCESS) {
                  backend_ctx->kernel_hc_post_rms_norm_mul_1wg = nullptr;
              }
-+            // optional, taken only with GGML_OPENCL_HC_NORM_ROW=1: the row block form of the same fusion
++            // optional (the row block form of the same fusion; GGML_OPENCL_HC_NORM_ROW, default on, =0 kills it)
 +            backend_ctx->kernel_hc_post_rms_norm_mul_t = clCreateKernel(backend_ctx->program_rms_norm, "kernel_hc_post_rms_norm_mul_t", &err);
 +            if (err != CL_SUCCESS) {
 +                backend_ctx->kernel_hc_post_rms_norm_mul_t = nullptr;
@@ -58,11 +58,11 @@ index 00801ac..fcf07df 100644
          }
          CL_CHECK((backend_ctx->kernel_rms_norm_mul_add = clCreateKernel(backend_ctx->program_rms_norm, "kernel_rms_norm_mul_add", &err), err));
          CL_CHECK((backend_ctx->kernel_rms_norm_mul_rope_multi = clCreateKernel(backend_ctx->program_rms_norm, "kernel_rms_norm_mul_rope_multi_f32", &err), err));
-@@ -19237,6 +19243,173 @@ static void ggml_cl_hc_post_norm_fused(ggml_backend_t backend, ggml_cgraph * cgr
+@@ -19237,6 +19243,175 @@ static void ggml_cl_hc_post_norm_fused(ggml_backend_t backend, ggml_cgraph * cgr
      if (b1_k != nullptr) { ggml_cl_norm_b1_post(backend_ctx, "hc_post", b1_out, 2, b1_got); }
  }
  
-+// GGML_OPENCL_HC_NORM_ROW=1 (default 0): the same five nodes for a row block (a prompt batch) in one launch,
++// GGML_OPENCL_HC_NORM_ROW (default 1; =0 is the kill switch): the same five nodes for a row block (a prompt batch) in one launch,
 +// a work-group a (stream, token) of kernel_hc_post_rms_norm_mul_t. The single-token form above is the shipped
 +// decode path and is not touched; this is a second dispatch condition. The norm's sum pass no longer reads the
 +// combined streams: a work-group sums the squares of the float4s it has just combined and stored. The store pass
@@ -73,7 +73,9 @@ index 00801ac..fcf07df 100644
 +// rms_norm_mul) run into scratch on the same inputs and the two outputs are compared byte for byte; a
 +// difference aborts.
 +static bool ggml_cl_hc_post_norm_row(ggml_backend_t backend, ggml_cgraph * cgraph, int i) {
-+    static const bool on = [] { const char * e = getenv("GGML_OPENCL_HC_NORM_ROW"); return e != nullptr && atoi(e) != 0; }();
++    static const char * hcr_e = getenv("GGML_OPENCL_HC_NORM_ROW");
++    static const int    hcr_v = hcr_e != nullptr ? atoi(hcr_e) : 1;   // unset is on; 0 is the kill switch
++    static const bool   on    = hcr_v != 0;
 +    if (!on) {
 +        return false;
 +    }
@@ -355,7 +357,7 @@ index b96d19e..3d8fff7 100644
  // the hc combine followed by the next mixer's grouped norm, as qwen4exp builds them; the combined streams
  // stay in use (the residual of the next combine). OpenCL runs the five nodes as one launch (hc_post_norm).
 +// n_tokens 1 is the decode step; 4096 is the prompt graph's own row block, where OpenCL takes the row form of
-+// the same fusion (GGML_OPENCL_HC_NORM_ROW=1) and the two launches otherwise.
++// the same fusion (GGML_OPENCL_HC_NORM_ROW, default on) and the two launches otherwise.
  struct test_hc_post_norm : public test_dsv4_hc {
      const int64_t n_embd;
      const int64_t n_lo;
@@ -408,7 +410,7 @@ index b96d19e..3d8fff7 100644
      }
  
 +    // the hc combine and the next mixer's grouped norm at the prompt graph's own seam: 4096 rows, four
-+    // streams, the gated combine. GGML_OPENCL_HC_NORM_ROW=1 against unset times the row form against
++    // streams, the gated combine. GGML_OPENCL_HC_NORM_ROW=0 against unset (on) times the row form against
 +    // hc_post then rms_norm_mul in the same window
 +    test_cases.emplace_back(new test_hc_post_norm(2048, 256, 4096));
 +

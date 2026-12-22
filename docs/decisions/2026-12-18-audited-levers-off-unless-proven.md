@@ -5,13 +5,18 @@
 faster with its correctness intact. A lever that acts on the decode path proves itself there:
 **token parity** on the served prompts and **mean KL no more than 0.03 nats worse** than the baseline
 arm. A lever that acts on the prefill path only proves itself there: **byte-exact CHECK rows on the
-shipped tree (0 differing)**, a **prefill wall row**, and **token parity on the prompt (identical
-text md5)** - a prompt-side fusion leaves the decode graph untouched, so no decode KL figure of it
-exists to be compared, and demanding one would keep such a lever off forever rather than until it is
-proven (the amendment of 2026-12-20). Neither shape may carry a KL figure worse than 0.03 nats: the
-bar holds wherever a decode figure is stated. The rule applies to the seventeen levers (eighteen
-switches: the F32MM tile lever is two switches) named below, whose decision is "off, and turning one
-on needs a recorded proof". One further switch of the audited set is not an on/off at all:
+shipped tree (0 differing)**, a **mean KL no more than 0.03 nats against the all-off baseline arm**
+with **argmax agreement at most one point below 1.0**, and a **byte-identical greedy answer set** -
+a prompt-side fusion leaves the decode graph untouched, so no decode KL figure of it exists to be
+compared, and demanding one would keep such a lever off forever rather than until it is proven (the
+amendment of 2026-12-20, extended on 2026-12-21 by the measurement that proved the three prefill
+levers). Neither shape may carry a KL figure worse than 0.03 nats: the bar holds wherever a KL
+figure is stated. The rule applies to the seventeen levers (eighteen switches: the F32MM tile lever
+is two switches) named below, whose decision is "off, and turning one on needs a recorded proof".
+Two groups of that list are no longer held by it: the nine G1 decode levers left it on their set
+proof of 2026-12-19 (see the section under the table), and the three prefill levers of 1.9.6 are on -
+their proofs are sections of this record and they ship by the operator's measurement-gated ruling of
+2026-12-21. One further switch of the audited set is not an on/off at all:
 `GGML_OPENCL_CONCAT_SMALL_MAX` is the measured threshold **16384 elements**, and its decision is that
 number, with any change needing a decision of its own. Every other default-on switch of the series
 is outside this decision and keeps the value it ships.
@@ -42,6 +47,23 @@ is the place a proof goes, and the build fails when a lever is turned on without
 | the rs_replay form of the GDN | `GGML_OPENCL_GDN_RS_INTEL` | its own build's guard |
 | the rowsplit few-column product | `GGML_OPENCL_MV_Q8_ROWSPLIT_MC` | a context default with an override |
 | the flat few-column product | `GGML_OPENCL_MV_Q8_FLAT_MC` | a context default with an override |
+
+### The nine G1 decode levers left this set on their set proof
+
+The nine rows of the table whose read is "the shared lever table" - `GGML_OPENCL_TOPK_NIB`,
+`GGML_OPENCL_PICK_WIDE`, `GGML_OPENCL_IDX_PAD_SG`, `GGML_OPENCL_KQ_GU_SPLIT`,
+`GGML_OPENCL_KQ_RED_SPLIT`, `GGML_OPENCL_KQ_RED_TAIL1`, `GGML_OPENCL_ROUTER_RED1`,
+`GGML_OPENCL_ROUTER_TAIL1`, `GGML_OPENCL_SHEXP_GATE_RED1` - are **not held to this rule**: the
+operator's decision of 2026-12-19 ships them on as a set, in the modes the audit ruling of 2026-12-20
+pinned to the proof arm (`docs/decisions/2026-12-19-head-defaults.md`). They are listed above because
+they were in this set when it was written; what pins them now is the frozen half of the device-free
+cell, at those modes, with `=0` as each one's kill switch.
+
+The set proof: the nine enabled together against the all-off arm read the same answers - a 750-token
+greedy answer set **byte-identical**, answer sha256 `fd739186…`, at `-b 1` a mean KL of
+**+0.0000 nats** with the argmax identical, and **+3.44 %** decode against that arm. That is a
+measurement of the set, not of a lever, which is why it moved the nine out of this rule as one group
+and not one switch at a time.
 
 The eighteenth switch of the audited set is a number, not a switch:
 
@@ -106,35 +128,79 @@ measurement. **A decode lever** states the decode one:
     record: <a path in this repository that holds the rows>
 
 **A prefill lever** states the prefill one - the same measurement rule, the shape a prompt-side
-fusion can actually satisfy (amended 2026-12-20):
+fusion can actually satisfy (amended 2026-12-20, extended 2026-12-21):
 
     ### `GGML_OPENCL_<NAME>` - proven <date>
 
     <the arm and its base, the flags, the model and the prompt depth>
-    CHECK rows: 0 of <n> differ        (the byte compare on the shipped tree)
-    prefill wall: <depth> <figure> ms against <figure> ms
-    text parity: identical md5
+    CHECK rows: 0 differing at every site   (the byte compare on the shipped tree)
+    mean KL: <figure> nats against the all-off baseline arm
+    argmax agreement: <figure of 0.99 or better>
+    answers: byte-identical to the all-off arm
     record: <a path in this repository that holds the rows>
 
 The cell accepts such a section as a proof only when it states its measurement - the decode shape
 (parity and a mean KL no more than 0.03 nats worse than the baseline) or the prefill shape (the
-CHECK rows at 0 differing, a prefill wall figure, an identical text md5) - and names a record that
-exists in this tree and carries a section of its own with the same measurement. A section that
-states a KL figure worse than 0.03 nats is no proof, whichever shape it also fills. Until one does,
-the switch ships off, and a pin that turns it on fails the build.
+CHECK rows at 0 differing, a KL against the all-off arm, the argmax agreement at 0.99 or better,
+a byte-identical answer set) - and names a record that exists in this tree and carries a section of
+its own with the same measurement. A section that states a KL figure worse than 0.03 nats is no
+proof, whichever shape it also fills. A switch without such a section ships off, and a pin that
+turns it on fails the build; a switch whose section resolves ships the value the cell pins and
+fails the build if it ships another.
 
-## The three prefill levers under audit: a basis, not a proof
+## The prefill proofs of 2026-12-21: the three prefill levers
 
-The three prefill levers (`GGML_OPENCL_CVT_FUSE`, `GGML_OPENCL_F32MM_BM` with
-`GGML_OPENCL_F32MM_GATE1`, `GGML_OPENCL_HC_NORM_ROW`) stay off in this head, and what is on record
-for them is a basis a proof would cite, not a proof of the shipping head:
+A prefill-on/off arm ran the shipped series against the all-off arm on both served models, at the
+prompt depths the graph serves, with the three levers at their production masks (the conversion
+fusion on all three of its producers, both F32 tile switches, the hc row block). All three passed:
+the CHECK rows of every site read 0 differing, the mean KL against the all-off arm is 0.0000 nats,
+the argmax agreement is 1.0000, and the greedy answer set is byte-identical. The rows are in
+`docs/prefill-lever-proofs.md`. The operator's ruling of 2026-12-21 ships a lever that passes this
+gate on, with `=0` as its kill switch.
 
-- **The byte compare holds.** On a 4,096-token graph the three arms' CHECK rows read 0 differing,
-  and the prompt's text md5 is identical to the base arm's.
-- **The wall moves.** On that graph the conversion fusion took 23.6 ms off the prefill, the hc row
-  block 22.2 ms and the F32 tile 6.2 ms.
-- **What is missing for a proof.** That row was taken on the lane's candidate tree, not on the
-  shipped series, and it is one depth on one model. Enabling any of the three needs a prefill wall
-  row on the shipping head first; the figures above are what such a row would be measured against.
+### `GGML_OPENCL_CVT_FUSE` - proven 2026-12-21
 
-**Proofs on record so far: none.**
+The conversion fusion on all three producers (swiglu, mul, silu) at the mask 7 the series now ships,
+against the all-off baseline arm (the three levers at 0), on the prefill graph of both served models
+(Qwen4-35B-A3B and Inkling 2 Mini):
+
+    CHECK rows: 0 differing, every site
+    mean KL: 0.0000 nats against the all-off baseline arm
+    argmax agreement: 1.0000
+    answers: byte-identical, greedy (sha256 957215f808c5b89a... and 176b51a2480419f1..., both arms)
+    record: docs/prefill-lever-proofs.md
+
+### `GGML_OPENCL_F32MM_BM` - proven 2026-12-21
+
+The router's tile at the BM 256 build the series now ships, against the same series with
+`GGML_OPENCL_F32MM_BM=0`, on the prefill graph of both served models:
+
+    CHECK rows: 0 differing, every site
+    mean KL: 0.0000 nats against the all-off baseline arm
+    argmax agreement: 1.0000
+    answers: byte-identical, greedy (sha256 957215f808c5b89a... and 176b51a2480419f1..., both arms)
+    record: docs/prefill-lever-proofs.md
+
+### `GGML_OPENCL_F32MM_GATE1` - proven 2026-12-21
+
+The shared-expert gate's one-row tile at the BN 32 / BK 64 build the series now ships, against the
+same series with `GGML_OPENCL_F32MM_GATE1=0`, on the prefill graph of both served models:
+
+    CHECK rows: 0 differing, every site
+    mean KL: 0.0000 nats against the all-off baseline arm
+    argmax agreement: 1.0000
+    answers: byte-identical, greedy (sha256 957215f808c5b89a... and 176b51a2480419f1..., both arms)
+    record: docs/prefill-lever-proofs.md
+
+### `GGML_OPENCL_HC_NORM_ROW` - proven 2026-12-21
+
+The row block form of the hc combine and the grouped norm, against the same series with
+`GGML_OPENCL_HC_NORM_ROW=0`, on the prefill graph of both served models:
+
+    CHECK rows: 0 differing, every site
+    mean KL: 0.0000 nats against the all-off baseline arm
+    argmax agreement: 1.0000
+    answers: byte-identical, greedy (sha256 957215f808c5b89a... and 176b51a2480419f1..., both arms)
+    record: docs/prefill-lever-proofs.md
+
+**Proofs on record so far: these four sections, the three prefill levers of 1.9.6.**
