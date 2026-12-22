@@ -221,6 +221,9 @@ bool is_inkling_template(std::string_view template_src);
 // purpose as the Inkling probe: the template text decides the dialect for a unit
 // the admission table does not name, and the served template wins over the table.
 bool is_harmony_template(std::string_view template_src);
+// Muse Glimmer's framing: the templates that write the turn header marker, the
+// content marker, the message closer and the ATEM function-call wrapper.
+bool is_muse_glimmer_template(std::string_view template_src);
 ChatDialect dialect_from_template(std::string_view template_src, ChatDialect fallback);
 
 // The `extra_context` a request produces: the typed switches

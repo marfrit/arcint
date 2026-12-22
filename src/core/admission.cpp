@@ -126,6 +126,9 @@ Admission admit_model(std::string_view arch, const ModelGeometry& g, bool tts) {
     // GPT-OSS: the architecture alone names it. No measured size, so no geometry row and the
     // "runs" tier: the Harmony dialect is set, token mode and --tool-grammar stay off.
     if (arch == "gpt-oss") return {AdmittedModel::GptOss, AdmissionTier::Runs};
+    // Muse Glimmer: the architecture alone names it at tier "runs" (no measured size row yet);
+    // the MuseGlimmer dialect handles recipient-framed reasoning and ATEM tool-call parsing.
+    if (arch == "muse-glimmer") return {AdmittedModel::MuseGlimmer, AdmissionTier::Runs};
     // Anything libllama loads that the memory guard passed: no identity, neutral dialect.
     return {AdmittedModel::None, AdmissionTier::Runs};
 }
@@ -156,6 +159,8 @@ ChatDialect dialect_of(AdmittedModel m) {
         case AdmittedModel::Inkling2Mini: return ChatDialect::Inkling;
         // GPT-OSS: Harmony's framing; the template probe agrees and wins where it disagrees
         case AdmittedModel::GptOss: return ChatDialect::Harmony;
+        // Muse Glimmer: recipient-framed reasoning and ATEM XML tool calls
+        case AdmittedModel::MuseGlimmer: return ChatDialect::MuseGlimmer;
         case AdmittedModel::None: return ChatDialect::Neutral;
         default: return ChatDialect::Qwen;
     }

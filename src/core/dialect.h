@@ -15,21 +15,23 @@ namespace lgc {
 //   Inkling   Inkling 2 Mini's message-block framing: a reasoning block, one
 //             or more answer blocks and tool-call blocks, all closed by the
 //             same marker; tool calls are its own JSON form
-//   Harmony   GPT-OSS's message-block framing: a header, a named channel
-//             (analysis, commentary or final), an optional recipient and
-//             reply type, a content marker and a closer; a tool call rides a
-//             recipient on the channel. The dialect is set from the template
-//             and the architecture; the reasoning split and the call form
-//             arrive with the packages after this one.
-//   Neutral   the "runs" tier's default: think blocks are split only by the
-//             vocabulary's single-token tag ids (no text scan), no tool-call
-//             parsing. The Qwen dialect replaces it only when the template
-//             carries the Qwen call form (core/chat.cpp).
+//   Harmony      GPT-OSS's message-block framing: a header, a named channel
+//                (analysis, commentary or final), an optional recipient and
+//                reply type, a content marker and a closer; a tool call rides a
+//                recipient on the channel.
+//   MuseGlimmer  Muse Glimmer's message-block framing: recipient headers
+//                (`to=self` for reasoning, `to=commentary`/`to=user` for text,
+//                `to=<tool>` for calls) delimited by a content marker and a
+//                message closer, with ATEM XML tool-call blocks.
+//   Neutral      the "runs" tier's default: think blocks are split only by the
+//                vocabulary's single-token tag ids (no text scan), no tool-call
+//                parsing. The Qwen dialect replaces it only when the template
+//                carries the Qwen call form (core/chat.cpp).
 //
 // The constructor from bool (true = Extended, false = Qwen) is explicit: a
 // bool is not a dialect by accident.
 struct ChatDialect {
-    enum Kind : unsigned char { Qwen, Extended, Gemma4, Inkling, Harmony, Neutral };
+    enum Kind : unsigned char { Qwen, Extended, Gemma4, Inkling, Harmony, MuseGlimmer, Neutral };
     Kind kind = Qwen;
 
     constexpr ChatDialect() = default;
@@ -40,6 +42,7 @@ struct ChatDialect {
     constexpr bool gemma4() const { return kind == Gemma4; }
     constexpr bool inkling() const { return kind == Inkling; }
     constexpr bool harmony() const { return kind == Harmony; }
+    constexpr bool muse_glimmer() const { return kind == MuseGlimmer; }
     constexpr bool neutral() const { return kind == Neutral; }
     // Assistant tool calls are replayed into the template with their arguments as
     // an object, whatever the template's capability probe says. Gemma 4's template
@@ -61,14 +64,18 @@ struct ChatDialect {
     constexpr bool thinks_by_default() const { return kind != Gemma4; }
     // Harmony is not in the object replay: its template's capability probe
     // reports requires_object_arguments false, and the backend's OR leaves the
-    // answer at the probe's, so adding it here would be a guess.
-    constexpr bool replays_arguments_as_object() const { return kind == Gemma4 || kind == Inkling; }
+    // answer at the probe's, so adding it here would be a guess. Muse Glimmer's
+    // template explicitly raises unless tool_call.function.arguments is a mapping.
+    constexpr bool replays_arguments_as_object() const {
+        return kind == Gemma4 || kind == Inkling || kind == MuseGlimmer;
+    }
     // A tool result is rendered with its function's name from our side: Inkling's template
     // looks a nameless result's tool_call_id up over ALL messages and appends every match
     // to the header, so a history whose ids repeat (a proxy that rewrites them per turn)
-    // renders "readbash" and changes earlier prompt text between turns. With a `name` on
+    // renders "readbash" and changes earlier prompt text between turns. Muse Glimmer's
+    // template also scans all messages when `name` is absent. With a `name` on
     // the result the template takes that name and does no lookup (exec/chat_json.h).
-    constexpr bool names_tool_results() const { return kind == Inkling; }
+    constexpr bool names_tool_results() const { return kind == Inkling || kind == MuseGlimmer; }
     // Harmony needs no name: its template takes the function from the call before the
     // result and raises on a result with no call (read off the artifact's bytes, and
     // tests/test_chat_render.cpp keeps both).

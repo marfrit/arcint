@@ -1055,7 +1055,7 @@ public:
         // would constrain the output to a syntax the model does not use: refused at
         // start. Inkling 2 Mini has its own call grammar (core/toolgrammar.h
         // generate_inkling_tool_grammar, after mainline's common/parsers/inkling.cpp).
-        if (dialect_.gemma4() && cfg.tool_grammar)
+        if ((dialect_.gemma4() || dialect_.muse_glimmer()) && cfg.tool_grammar)
             throw std::runtime_error("--tool-grammar constrains the Qwen tool-call form; this model calls tools in its "
                                      "own form (parsed into tool_calls without it): start without --tool-grammar");
         tokenizer_ = std::make_unique<LlamaTokenizer>(vocab_);
@@ -1088,6 +1088,7 @@ public:
         // decides every channel block by its id (the closer is not EOG here: the turn survives
         // its analysis block).
         think_ids_harmony_ = build_think_ids(ChatDialect::Harmony);
+        think_ids_muse_glimmer_ = build_think_ids(ChatDialect::MuseGlimmer);
         think_ids_neutral_ = build_think_ids(ChatDialect::Neutral);
         // One line, at load: what the id rule found, and where the text
         // fallback is in force. A served artifact whose tags the vocabulary
@@ -1575,7 +1576,7 @@ public:
             material_failed_.store(true, std::memory_order_relaxed);
             log::warn("load", "renderer material will not be built: the 'runs' tier parses no tool calls "
                               "with this dialect; token mode is off on this unit");
-        } else if (dialect_.gemma4() || dialect_.inkling()) {
+        } else if (dialect_.gemma4() || dialect_.inkling() || dialect_.muse_glimmer()) {
             // The gateway's renderer material carries the Qwen parser rows only
             // ("qwen3-coder/1"); advertising them for this model would be wrong.
             material_failed_.store(true, std::memory_order_relaxed);
@@ -2227,6 +2228,7 @@ public:
             case ChatDialect::Gemma4: return think_ids_gemma_;
             case ChatDialect::Inkling: return think_ids_inkling_;
             case ChatDialect::Harmony: return think_ids_harmony_;
+            case ChatDialect::MuseGlimmer: return think_ids_muse_glimmer_;
             case ChatDialect::Neutral: return think_ids_neutral_;
             default: return think_ids_qwen_;
         }
@@ -3851,7 +3853,7 @@ private:
         // wrong syntax
         if (dialect_.neutral())
             throw InputError("tool_grammar: the neutral dialect parses no tool calls");
-        if (dialect_.gemma4())
+        if (dialect_.gemma4() || dialect_.muse_glimmer())
             throw InputError("tool_grammar constrains the Qwen tool-call form; this model calls tools in its own form");
         // Inkling: the grammar stays dormant while the model thinks (operator,
         // 2026-11-26: the trigger fires outside the thinking block only), which
@@ -4353,6 +4355,7 @@ private:
     ThinkBlockIds                         think_ids_gemma_;  // Gemma 4's channel
     ThinkBlockIds                         think_ids_inkling_;  // Inkling's message framing
     ThinkBlockIds                         think_ids_harmony_;  // GPT-OSS's channel framing
+    ThinkBlockIds                         think_ids_muse_glimmer_;  // Muse Glimmer's recipient framing
     ThinkBlockIds                         think_ids_neutral_;  // the "runs" tier: id-only tags
     ChatDialect                           dialect_;          // the admitted model's tags and call form
     AdmissionTier                         tier_ = AdmissionTier::Runs;   // the admission decision's tier

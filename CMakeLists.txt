@@ -440,6 +440,7 @@ if(ARCINT_TESTS)
     tests/test_gemma4.cpp
     tests/test_inkling.cpp
     tests/test_harmony.cpp
+    tests/test_muse_glimmer.cpp
     tests/test_qwen4_template.cpp
     tests/test_markers.cpp
     tests/test_stream_utf8.cpp

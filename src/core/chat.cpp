@@ -854,6 +854,17 @@ bool is_harmony_template(std::string_view template_src) {
             template_src.find(markers::kHarmonyChannelFinal) != std::string_view::npos);
 }
 
+bool is_muse_glimmer_template(std::string_view template_src) {
+    // A Muse Glimmer template writes the turn header, content marker, message
+    // closer and ATEM tool-call wrapper. Requiring all four keeps it disjoint
+    // from Harmony (which carries a channel marker and no message closer or
+    // ATEM wrapper) and from plain text templates.
+    return template_src.find(markers::kMuseStart) != std::string_view::npos &&
+           template_src.find(markers::kMuseMessage) != std::string_view::npos &&
+           template_src.find(markers::kMuseEom) != std::string_view::npos &&
+           template_src.find(markers::kAtemCallsOpen) != std::string_view::npos;
+}
+
 std::string chat_template_text(const char* embedded) { return embedded ? embedded : ""; }
 
 ChatDialect dialect_from_template(std::string_view template_src, ChatDialect fallback) {
@@ -862,6 +873,7 @@ ChatDialect dialect_from_template(std::string_view template_src, ChatDialect fal
     // the admission table names, and any other unit whose template is Harmony's,
     // speaks it; the table's answer is only the fallback.
     if (is_harmony_template(template_src)) return ChatDialect(ChatDialect::Harmony);
+    if (is_muse_glimmer_template(template_src)) return ChatDialect(ChatDialect::MuseGlimmer);
     // The "runs" tier's neutral default becomes Qwen only when the template carries the
     // Qwen call form; a family whose identity is Qwen keeps it (an unmeasured size).
     if (fallback.neutral() &&
@@ -886,7 +898,7 @@ bool reserved_template_context_key(std::string_view key) {
         // a template that calls it throws.
         "==", "count", "default", "dictsort", "e", "equalto", "escape", "float", "in",
         "indent", "int", "items", "join", "joiner", "last", "length", "list", "lower", "map",
-        "namespace", "raise_exception", "range", "reject", "rejectattr", "safe", "select",
+        "namespace", "raise_exception", "range", "reject", "rejectattr", "replace", "safe", "select",
         "selectattr", "sort", "string", "tojson", "trim", "unique", "upper",
     };
     for (std::string_view r : kReserved)
@@ -1040,6 +1052,12 @@ int reasoning_effort_rank(std::string_view w) {
 std::vector<std::string> template_reasoning_effort_set(std::string_view src) {
     std::vector<std::string> out;
     if (is_inkling_template(src)) return out;
+    if (is_muse_glimmer_template(src) && src.find("reasoning_effort") != std::string_view::npos &&
+        src.find("raise_exception") != std::string_view::npos) {
+        for (const char* l : {"low", "medium", "high", "xhigh"})
+            if (template_quotes(src, l)) out.emplace_back(l);
+        if (!out.empty()) return out;
+    }
     static constexpr std::string_view kGuard = "reasoning_effort not in (";
     for (size_t at = src.find(kGuard); at != std::string_view::npos; at = src.find(kGuard, at + 1)) {
         // resolved_reasoning_effort (Qwen3.8's) is the template's own value after its own mapping
@@ -1229,6 +1247,17 @@ nlohmann::json template_context(const ChatRequest& req, std::string& error,
     // none is the template's lowest setting, not a guarantee of no reasoning.
     if (inkling && !extra.contains("reasoning_effort") && req.has_enable_thinking && !req.enable_thinking)
         extra["reasoning_effort"] = "none";
+    // Muse Glimmer's template also ignores enable_thinking, defaults to 'xhigh',
+    // and raises on any reasoning_effort outside {low, medium, high, xhigh}. An
+    // explicit off/none or enable_thinking=false maps to its lowest level ('low')
+    // instead of raising or falling back to xhigh.
+    if (is_muse_glimmer_template(template_src) && template_quotes(template_src, "low")) {
+        if (extra.contains("reasoning_effort") && extra["reasoning_effort"].is_string() &&
+            reasoning_effort_off_alias(extra["reasoning_effort"].get<std::string>()))
+            extra["reasoning_effort"] = "low";
+        if (!extra.contains("reasoning_effort") && req.has_enable_thinking && !req.enable_thinking)
+            extra["reasoning_effort"] = "low";
+    }
     return extra;
 }
 
