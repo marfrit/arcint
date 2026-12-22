@@ -507,10 +507,14 @@ class Sites(unittest.TestCase):
         ("r5g_plan.last", "gdn_conv"),
         ("i + 7", "shexp2"),
         ("i + 4", "hc_post_norm_row"),
+        # 0598's two opt-in HC decode sites
+        ("i + 4", "hc_post_rinv"),
+        ("i + 2", "hc_pre_q8_1"),
     ]
 
-    # mv_pair and mv_pair_glu have two call sites in the backend, each needing its own declaration.
-    FUSIONS_EXPECTED_COUNT = {"mv_pair_glu": 2, "mv_pair": 2}
+    # mv_pair and mv_pair_glu have two call sites in the backend, each needing its own declaration;
+    # 0598's two sites have exact-count cells of their own.
+    FUSIONS_EXPECTED_COUNT = {"mv_pair_glu": 2, "mv_pair": 2, "hc_post_rinv": 1, "hc_pre_q8_1": 1}
 
     # The fusion table's own order (ggml-opencl-fusions.h). A table row is what the ftrace's
     # usefulness report names, so the table is the markers' names in the order the catalogue
@@ -526,6 +530,8 @@ class Sites(unittest.TestCase):
         "mv_pair", "mv_pair_glu", "moe_gu", "mv_f16_pair",
         # 0528's GDN glue, the one fusion of that patch that has its row
         "gdn_conv_norm",
+        # 0598's two HC decode fusions, their rows at the end of the table
+        "hc_post_rinv", "hc_pre_q8_1",
     ]
     # Fusions in the loop but not yet in the fusions header (the laminar fusions: added to the loop
     # by 0518-0571, header rows owed). gdn_conv is the same site's other name, the conv without the

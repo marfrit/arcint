@@ -1,0 +1,164 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sun, 21 Dec 2026 13:40:00 +0100
+Subject: [PATCH] opencl: IQ3_S's prompt arm on the wide int8 tile
+
+0190's wide tile (the 512-column band, two columns a lane, its own program) served IQ4_NL and
+Q8_0's prompt GEMM; IQ3_S - the Flash-Next experts' default quant - only had the narrow 128-column
+band tile. This is its wide arm: the narrow kernel's IQ3_S decode, lane by lane and column by
+column (the 110-byte super-block plane, the two-half scale byte, the qh bits and the signs through
+kq_i8_decode_iq3s), on the wide tile's staging, DPAS and stores. A work-group covers a (route tile,
+512-column band) instead of four of them, so a tile's staged activations are filled once for 512
+columns instead of four times at 128.
+
+GGML_OPENCL_MUL_MM_ID_IQ3_S_WIDE is the switch and it ships off; the wide program is built when the
+shared GGML_OPENCL_KQ_MM_ID_I8_WIDE asks for its IQ4_NL arm or when this switch asks, and the IQ3_S
+kernel is taken only for the narrow arm's own gates plus this switch - a start that asks for IQ3_S's
+does not move IQ4_NL's arm, and one that asks for neither keeps the narrow tiles. The gate is
+test-backend-ops' four new IQ3_S cases at the served shapes (640 rows, K 2560, a broadcast and a
+per-slot activation, 512 and 2,048 tokens) against the CPU reference.
+
+Co-Authored-By: pi qwenplan/deepseek-v4.1-flash <noreply@example.invalid>
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp              | 74 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++---
+ ggml/src/ggml-opencl/kernels/mul_mm_kq_i8_wide.cl | 59 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ tests/test-backend-ops.cpp                        | 6 ++++++
+ files | 74 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 71 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -2066,6 +2066,7 @@ struct ggml_backend_opencl_context {
+     // 16 lanes, two columns a lane) in its own program (mul_mm_kq_i8_wide.cl),
+     // built only when GGML_OPENCL_KQ_MM_ID_I8_WIDE asks for it.
+     cl_kernel kernel_mul_mm_id_iq4_nl_i8_wide = nullptr;
++    cl_kernel kernel_mul_mm_id_iq3_s_i8_wide = nullptr;   // 0594: IQ3_S's prompt arm on the wide tile (its own switch, off)
+     cl_kernel kernel_mul_mm_id_q8_0_i8_wide   = nullptr;
+     // 0222: the same wide program built a second time with I8W_XT=64 and I8W_SKIP=1 (64-pair tiles, the empty
+     // 8-pair groups skipped), only when GGML_OPENCL_KQ_MM_ID_I8_XT=64 asks for it
+@@ -6874,7 +6875,8 @@ static void load_cl_kernels(ggml_backend
+                         // own program (mul_mm_kq_i8_wide.cl), built only when the
+                         // switch asks for it: with the knob unset no wide text is
+                         // compiled and both int8 formats take the narrow tile.
+-                        const bool wide_wanted = kq_i8_wide_wanted(getenv("GGML_OPENCL_KQ_MM_ID_I8_WIDE")) != 0;
++                        static const bool q3wide_wanted = [] { const char * e = getenv("GGML_OPENCL_MUL_MM_ID_IQ3_S_WIDE"); return e != nullptr && atoi(e) != 0; }();
++                        const bool wide_wanted = kq_i8_wide_wanted(getenv("GGML_OPENCL_KQ_MM_ID_I8_WIDE")) != 0 || q3wide_wanted;
+                         if (wide_wanted) {
+ #ifdef GGML_OPENCL_EMBED_KERNELS
+                             const std::string wide_src {
+@@ -6897,6 +6899,9 @@ static void load_cl_kernels(ggml_backend
+                                     ggml_cl_downgrade("path=fallback reason=%s what=%s", "not-built", "id_i8_wide"), GGML_LOG_WARN("ggml_opencl: the wide int8 expert tile is not built; the narrow tile stays\n");
+                                 } else {
+                                     CL_CHECK((backend_ctx->kernel_mul_mm_id_iq4_nl_i8_wide = clCreateKernel(wide_prog, "kernel_mul_mm_id_iq4_nl_i8_wide", &err), err));
++                                    // 0594: IQ3_S on the wide tile, optional and taken only when its own switch asks
++                                    backend_ctx->kernel_mul_mm_id_iq3_s_i8_wide = clCreateKernel(wide_prog, "kernel_mul_mm_id_iq3_s_i8_wide", &err);
++                                    if (err != CL_SUCCESS) { backend_ctx->kernel_mul_mm_id_iq3_s_i8_wide = nullptr; }
+                                     CL_CHECK((backend_ctx->kernel_mul_mm_id_q8_0_i8_wide = clCreateKernel(wide_prog, "kernel_mul_mm_id_q8_0_i8_wide", &err), err));
+                                     CL_CHECK(clReleaseProgram(wide_prog));
+                                     GGML_LOG_INFO("ggml_opencl: int8 DPAS expert GEMM (MUL_MAT_ID, 512-column band) built\n");
+@@ -60750,8 +60755,12 @@ static bool ggml_cl_mul_mat_id_kq(ggml_b
+     // narrow tile and its grid are what runs; both are bit-identical there.
+     static const char * i8w_env = getenv("GGML_OPENCL_KQ_MM_ID_I8_WIDE");
+     static const bool   i8w_on  = kq_i8_wide_wanted(i8w_env) != 0;
+-    cl_kernel i8w_kernel = ti == 5 ? backend_ctx->kernel_mul_mm_id_iq4_nl_i8_wide : nullptr;
+-    const bool i8_wide = i8 && i8w_on && i8w_kernel != nullptr;
++    // 0594: IQ3_S's wide tile is asked for by its own switch (off); the shared wide switch keeps
++    // IQ4_NL's alone, so a start that asks for IQ3_S's does not move IQ4_NL's arm
++    static const bool   q3wide_on = [] { const char * e = getenv("GGML_OPENCL_MUL_MM_ID_IQ3_S_WIDE"); return e != nullptr && atoi(e) != 0; }();
++    cl_kernel i8w_kernel = ti == 5 ? backend_ctx->kernel_mul_mm_id_iq4_nl_i8_wide
++                          : ti == 10 && q3wide_on ? backend_ctx->kernel_mul_mm_id_iq3_s_i8_wide : nullptr;
++    const bool i8_wide = i8 && (ti == 10 ? q3wide_on : i8w_on) && i8w_kernel != nullptr;
+     if (i8_wide) {
+         i8_kernel = i8w_kernel;
+     }
+@@ -61298,6 +61307,11 @@ static bool ggml_cl_mul_mat_id_kq(ggml_b
+                            (size_t) offsetd + (size_t) (n_tok - 1) * nb2 + (size_t) (n_used - 1) * nb1 + (size_t) ne01 * sizeof(float));
+             size_t global_work_size[] = { (size_t) max_tiles * sg, (size_t) CEIL_DIV(ne01, w_bw) * w_xsg, 1 };
+             size_t local_work_size[]  = { (size_t) sg, (size_t) w_xsg, 1 };
++            static std::once_flag wide_taken[2];
++            std::call_once(wide_taken[ti == 10 ? 1 : 0], [&] {
++                GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT_ID type=%s path=%s k=%d rows=%d cols=%d\n",
++                              ggml_type_name(src0->type), ti == 10 ? "iq3_wide" : "iq4_wide", ne00, ne01, ne11);
++            });
+             backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
+             return true;
+         }
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mm_kq_i8_wide.cl b/ggml/src/ggml-opencl/kernels/mul_mm_kq_i8_wide.cl
+index 1e24853..a921016 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mm_kq_i8_wide.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mm_kq_i8_wide.cl
+@@ -216,4 +216,57 @@ kernel void kernel_mul_mm_id_q8_0_i8_wide(global const uchar * q, ulong offq, gl
+         I8W_MAD
+     I8W_STORE
+ }
++
++// 0594: IQ3_S's prompt arm on the wide tile (the same tile the narrow kernel_mul_mm_id_iq3_s_i8 uses, built a
++// 512-column band). The weight decode is the narrow kernel's, lane by lane and column by column: IQ3_S's
++// 110-byte super-block plane, the two-half scale byte, the qh bits and the signs, through
++// kq_i8_decode_iq3s on the table this program also carries; the DPAS, the staged activations and the stores
++// are the wide tile's. It is asked for by GGML_OPENCL_MUL_MM_ID_IQ3_S_WIDE=1 and ships off.
++__attribute__((intel_reqd_sub_group_size(16)))
++kernel void kernel_mul_mm_id_iq3_s_i8_wide(global const uchar * q, ulong offq, global const half * dp,
++                                           global const char * xq, global const float * xd,
++                                           global const int * pairs, global const int4 * tiles, global const int * n_tiles,
++                                           int n_used, int ne11, global char * dst, ulong offd, ulong nb1, ulong nb2,
++                                           int ne00, int ne01) {
++    I8W_COLS
++    const int nbr   = ne00 / 256;
++    const int n32   = ne00 / 32;
++    const ulong nblk = (ulong)ne01 * nbr;
++    const ulong rr0 = act0 ? (ulong)r0 : 0, rr1 = act1 ? (ulong)r1 : 0;
++    global const uchar *B = q + offq + (ulong)te.x * nblk * 110;
++    I8W_STAGE
++        const kq_u32 zero = 0u;
++        kq_u32 w0[8] = { zero, zero, zero, zero, zero, zero, zero, zero };
++        kq_u32 w1[8] = { zero, zero, zero, zero, zero, zero, zero, zero };
++        float ws0 = 0.f, ws1 = 0.f;
++        const int sb = kq_i8_iq3s_sb(kb), p = kq_i8_iq3s_p(kb);
++        if (act0) {
++            const ulong bi = rr0 * nbr + sb;
++            const uchar d0 = B[bi * 2], d1 = B[bi * 2 + 1];
++            const float d = (float)as_half((ushort)((uint)d0 | ((uint)d1 << 8)));
++            const int sc = kq_i8_iq3s_sc(B[nblk * 106 + bi * 4 + (p >> 1)], p);
++            ws0 = d * (float)(1 + 2 * sc);
++            const uint2 qw = vload2(bi * 8 + p, (global const uint *)(B + nblk * 2));
++            const kq_u32 s0 = ((global const uint *)(B + nblk * 74))[bi * 8 + p];
++            const kq_u32 qh = B[nblk * 66 + bi * 8 + p];
++            kq_i8_decode_iq3s(qw.s0, qw.s1, s0, qh, iq3s_grid, w0);
++        }
++        if (act1) {
++            const ulong bi = rr1 * nbr + sb;
++            const uchar d0 = B[bi * 2], d1 = B[bi * 2 + 1];
++            const float d = (float)as_half((ushort)((uint)d0 | ((uint)d1 << 8)));
++            const int sc = kq_i8_iq3s_sc(B[nblk * 106 + bi * 4 + (p >> 1)], p);
++            ws1 = d * (float)(1 + 2 * sc);
++            const uint2 qw = vload2(bi * 8 + p, (global const uint *)(B + nblk * 2));
++            const kq_u32 s0 = ((global const uint *)(B + nblk * 74))[bi * 8 + p];
++            const kq_u32 qh = B[nblk * 66 + bi * 8 + p];
++            kq_i8_decode_iq3s(qw.s0, qw.s1, s0, qh, iq3s_grid, w1);
++        }
++        const int8 bq0 = (int8)(as_int(w0[0]), as_int(w0[1]), as_int(w0[2]), as_int(w0[3]),
++                                as_int(w0[4]), as_int(w0[5]), as_int(w0[6]), as_int(w0[7]));
++        const int8 bq1 = (int8)(as_int(w1[0]), as_int(w1[1]), as_int(w1[2]), as_int(w1[3]),
++                                as_int(w1[4]), as_int(w1[5]), as_int(w1[6]), as_int(w1[7]));
++        I8W_MAD
++    I8W_STORE
++}
+ #endif  // SG == 16
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 3a7f8c8..fd683f6 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -20128,6 +20128,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+             test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 512, 10, b, 2560, n, 640));
+         }
+     }
++    // 0594: IQ3_S on the wide tile (GGML_OPENCL_MUL_MM_ID_IQ3_S_WIDE=1) at the served Flash-Next shapes: a
++    // gate/up of 640 rows, K 2,560 and a prefill chunk of 512 and 2,048 tokens (one to four route tiles a band)
++    for (int n : {512, 2048}) {
++        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ3_S,  GGML_TYPE_F32, 512, 10, true,  640, n, 2560));
++        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ3_S,  GGML_TYPE_F32, 512, 10, false, 640, n, 2560));
++    }
+ 
+     // 0190: the wide int8 tile's served shapes, correctness mode. The constructor
+     // takes (rows m, tokens n, K k), so the wide tile's own geometry is the one

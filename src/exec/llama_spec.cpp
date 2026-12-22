@@ -251,9 +251,32 @@ public:
                 m = ggml_add(ctx_, m, ggml_view_1d(ctx_, g, n_embd, static_cast<size_t>(c) * n_embd * sizeof(float)));
             x = ggml_scale(ctx_, m, 1.0f / static_cast<float>(hc));
         }
-        out_ = ggml_mul_mat(ctx_, w_, x);
+        out_ = ggml_mul_mat(ctx_, w_, x);   // [ids_.size(), 1]
+        // ARCINT_DRAFT_HEAD_ARGMAX_DEV=1: the head's argmax and its top-1 probability in the graph, so a
+        // draft step reads 4 or 8 bytes instead of the whole subset row. Off by default, and only when the
+        // backend serves GGML_OP_ARGMAX: the nodes join the one graph the head computes, so an op the device
+        // refuses would cost the head's product as well - the check below is the precondition, and a refusal
+        // keeps today's graph and says so once.
+        {
+            const char * e = std::getenv("ARCINT_DRAFT_HEAD_ARGMAX_DEV");
+            argmax_dev_ = e != nullptr && std::atoi(e) != 0;
+        }
+        if (argmax_dev_) {
+            ggml_tensor * flat = ggml_reshape_1d(ctx_, out_, static_cast<int64_t>(ids_.size()));
+            arg_  = ggml_argmax(ctx_, flat);           // I32 [1]: the first of equal maxima, std::max_element's rule
+            prob_ = ggml_get_rows(ctx_, ggml_soft_max(ctx_, flat), arg_);   // [1]: the subset's softmax at that index
+            if (!ggml_backend_supports_op(be_, arg_) || !ggml_backend_supports_op(be_, prob_)) {
+                log::warn("mtp", "draft head: the backend does not serve ARGMAX/GET_ROWS; the full row is read (ARCINT_DRAFT_HEAD_ARGMAX_DEV ignored)");
+                argmax_dev_ = false;
+                arg_ = prob_ = nullptr;
+            }
+        }
         gf_  = ggml_new_graph(ctx_);
         ggml_build_forward_expand(gf_, out_);
+        if (argmax_dev_) {
+            ggml_build_forward_expand(gf_, arg_);
+            ggml_build_forward_expand(gf_, prob_);
+        }
         buf_ = ggml_backend_alloc_ctx_tensors(ctx_, be_);
         if (buf_ == nullptr) {
             err = "cannot allocate the draft head on the device";
@@ -364,6 +387,13 @@ public:
     int pick(const float* h, float* prob = nullptr) {
         ggml_backend_tensor_set(h_, h, 0, static_cast<size_t>(n_embd_) * sizeof(float));
         if (ggml_backend_graph_compute(be_, gf_) != GGML_STATUS_SUCCESS) return -1;
+        if (argmax_dev_) {
+            int32_t best = -1;
+            ggml_backend_tensor_get(arg_, &best, 0, sizeof(best));
+            if (best < 0 || static_cast<size_t>(best) >= ids_.size()) return -1;
+            if (prob != nullptr) ggml_backend_tensor_get(prob_, prob, 0, sizeof(float));
+            return ids_[static_cast<size_t>(best)];
+        }
         ggml_backend_tensor_get(out_, logits_.data(), 0, logits_.size() * sizeof(float));
         const size_t i = static_cast<size_t>(std::max_element(logits_.begin(), logits_.end()) - logits_.begin());
         if (prob != nullptr) *prob = top_prob(logits_.data(), logits_.size(), logits_[i]);
@@ -390,6 +420,9 @@ private:
     ggml_tensor*          w_    = nullptr;
     ggml_tensor*          h_    = nullptr;
     ggml_tensor*          out_  = nullptr;
+    ggml_tensor*          arg_  = nullptr;   // ARCINT_DRAFT_HEAD_ARGMAX_DEV: [1] the subset's argmax
+    ggml_tensor*          prob_ = nullptr;   // and its softmax probability
+    bool                  argmax_dev_ = false;
     ggml_cgraph*          gf_   = nullptr;
     int                   n_embd_ = 0;
 };

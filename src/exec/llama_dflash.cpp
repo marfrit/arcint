@@ -271,15 +271,41 @@ public:
             return;
         }
         lanes_.resize(static_cast<size_t>(n_seq));
+        // off unless a start asks for it: the deferred path reorders the drafter's injections against the
+        // target's accept, and that sequencing has no card row on this tree yet
+        const char * defer_env = std::getenv("ARCINT_DFLASH_DEFER_INJECT");
+        defer_inject_ = defer_env != nullptr && std::atoi(defer_env) != 0;
+
+        // DFlash2's lattice walk on the device (the draft context's h_nextn buffer, the OpenCL proc): off by
+        // default; ARCINT_DFLASH_WALK_CHECK=1 turns it on and compares the drafted ids with the host walk on
+        // the same rows, tolerance 0
+        const char * walk_env = std::getenv("ARCINT_DFLASH_WALK");
+        bool want_walk = walk_env != nullptr && std::atoi(walk_env) != 0;
+        const char * walk_chk_env = std::getenv("ARCINT_DFLASH_WALK_CHECK");
+        bool want_walk_check = walk_chk_env != nullptr && std::atoi(walk_chk_env) != 0;
+        if (want_walk_check) want_walk = true;
+        if (want_walk) {
+            if (llama_set_embeddings_nextn_dev(ctx_dft_, true)) {
+                walk_dev_ = true;
+                walk_check_ = want_walk_check;
+            } else {
+                ++walk_refusals_;
+                log::warn("dflash", "the lattice walk device buffer is unavailable: the host walk stays active%s; walk-dev refusals=%llu",
+                          want_walk_check ? " (the walk check is off)" : "", static_cast<unsigned long long>(walk_refusals_));
+            }
+        }
 
         log::info("dflash", "DFlash2 drafter: %d drafts a block of %d, top-%d selector, target layer inputs %s, "
-                            "read from %s, window %d, %s attention, p_min %.2f; draft context of n_ctx %u (its cache holds the window), ubatch %d",
+                            "read from %s, window %d, %s attention, p_min %.2f, verify inject %s; draft context of n_ctx %u (its cache holds the window), ubatch %d",
                   n_draft_, block, top_k_, ls.c_str(),
                   dev_features_ ? "the target's device buffer" : "host copies", n_swa_, causal ? "causal" : "non-causal",
-                  static_cast<double>(min_p_), llama_n_ctx(ctx_dft_), n_ubatch_dft_);
+                  static_cast<double>(min_p_), defer_inject_ ? "deferred (accepted rows only)" : "immediate (all rows)",
+                  llama_n_ctx(ctx_dft_), n_ubatch_dft_);
         log::info("dflash", "DFlash2 target features: %s", dev_features_
                   ? (check_features_ ? "device buffer (CHECK: comparing against the host extraction, tolerance 0)" : "device buffer")
                   : "host copies");
+        if (walk_dev_)
+            log::info("dflash", "DFlash2 lattice walk: %s", walk_check_ ? "device buffer (CHECK: comparing the drafted ids with the host walk, tolerance 0)" : "device buffer");
 #if ARCINT_DFLASH_RED != 0
         log::warn("dflash", "THIS BUILD IS THE DFLASH RED CASE %d (ARCINT_DFLASH_RED): not for serving", ARCINT_DFLASH_RED);
 #endif
@@ -316,8 +342,13 @@ public:
     }
 
     // One target decode of every part, then each part's rows into the
-    // drafter (common_speculative_process after every target decode)
+    // drafter (common_speculative_process after every target decode).
+    // For a single-lane verify batch with deferred injection enabled, the
+    // drafter injection waits until accept(seq, n_accepted) so rejected draft
+    // rows are never fed into ctx_dft_ or later removed by seq_rm.
     int decode_multi(const SpecPart* parts, size_t n_parts) override {
+        const int rf = flush_pending();
+        if (rf != 0) return rf;
         llama_batch_ext_clear(bt_);
         for (size_t k = 0; k < n_parts; ++k)
             for (size_t i = 0; i < parts[k].n; ++i) {
@@ -337,6 +368,15 @@ public:
         set_features(any_rows);
         const int r = llama_process(ctx_tgt_, LLAMA_PROCESS_TYPE_DECODE, bt_);
         if (r != 0) return r;
+#if ARCINT_DFLASH_RED != 5
+        // Single-lane verify: defer until accept() tells us which rows survived
+        // walk_verify(). Multi-lane combined verifies stay immediate because
+        // mu_ is released before each lane calls accept().
+        if (defer_inject_ && n_parts == 1 && parts[0].all_logits && parts[0].n > 0) {
+            pending_ = PendingInject{ true, parts[0].seq, parts[0].pos, parts[0].n, 0 };
+            return 0;
+        }
+#endif
         size_t off = 0;
         for (size_t k = 0; k < n_parts; ++k) {
             const int ri = inject(parts[k], off);
@@ -358,6 +398,7 @@ public:
     // n_max + 1), the walk truncated to each lane's budget, then the blocks'
     // K/V out of the draft cache
     void draft_multi(DraftPart* parts, size_t n_parts) override {
+        if (flush_pending() != 0) return;
         llama_batch_ext_clear(bd_);
         std::vector<int32_t> beg(n_parts, -1);
         const int            n_block = n_draft_ + 1;
@@ -386,15 +427,71 @@ public:
         if (!any) return;
         const FtracePhase ftp(GGML_FTRACE_PHASE_OTHER);
         const int rc = llama_process(ctx_dft_, LLAMA_PROCESS_TYPE_DECODE, bd_);
-        const float* lattice = rc == 0 ? llama_get_embeddings_nextn(ctx_dft_) : nullptr;
-        if (lattice == nullptr) log::warn("dflash", "the drafter's decode failed (%d): no drafts this step", rc);
         const size_t stride = static_cast<size_t>(n_embd_dec_);
+        std::vector<int32_t> walk_nmax, walk_ids, walk_counts;
+        bool dev_walk_done = false;
+        if (rc == 0 && walk_dev_) {
+            walk_nmax.assign(n_parts, 0);
+            for (size_t k = 0; k < n_parts; ++k) {
+                if (beg[k] >= 0) walk_nmax[k] = std::min(parts[k].n_max, n_draft_);
+            }
+            walk_ids.assign(n_parts * static_cast<size_t>(n_draft_), 0);
+            walk_counts.assign(n_parts, 0);
+            dev_walk_done = llama_dflash_walk_dev(ctx_dft_, static_cast<int32_t>(n_parts), beg.data(), walk_nmax.data(),
+                                                  n_block, top_k_, min_p_, n_draft_, walk_ids.data(), walk_counts.data());
+            if (!dev_walk_done) {
+                ++walk_refusals_;
+                if (walk_refusal_logs_++ < 2)
+                    log::warn("dflash", "the device lattice walk is unavailable: falling back to the host walk; "
+                                       "walk-dev refusals=%llu", static_cast<unsigned long long>(walk_refusals_));
+            }
+        }
+        const float* lattice = rc == 0 && !walk_dev_ ? llama_get_embeddings_nextn(ctx_dft_) : nullptr;
+        if (rc != 0) log::warn("dflash", "the drafter's decode failed (%d): no drafts this step", rc);
         for (size_t k = 0; k < n_parts; ++k) {
             if (beg[k] < 0) continue;
             DraftPart& p = parts[k];
-            if (lattice != nullptr)
+            const int nmax = std::min(p.n_max, n_draft_);
+            if (dev_walk_done) {
+                const int count = std::min(walk_counts[k], nmax);
+                if (walk_counts[k] < 0 || walk_counts[k] > nmax) {
+                    ++walk_check_diffs_;
+                    log::warn("dflash", "lane %d: the device walk's count %d is outside 0..%d", p.seq, walk_counts[k], nmax);
+                }
+                for (int i = 0; i < count; ++i) p.out->push_back(walk_ids[k * static_cast<size_t>(n_draft_) + i]);
+                if (walk_check_) {
+                    // tolerance 0: the same rows read back from the device buffer, the host walk's own picks
+                    std::vector<float> hbuf(stride * static_cast<size_t>(n_block));
+                    std::vector<int> expect;
+                    if (llama_get_embeddings_nextn_rows(ctx_dft_, beg[k], n_block, hbuf.data()))
+                        expect = dflash_walk(hbuf.data(), static_cast<size_t>(n_block), stride, top_k_, min_p_, nmax);
+                    uint64_t diff = 0;
+                    if (expect.size() != static_cast<size_t>(count)) {
+                        diff += 1;
+                    } else {
+                        for (size_t i = 0; i < expect.size(); ++i) diff += expect[i] != (*p.out)[i] ? 1 : 0;
+                    }
+                    ++walk_check_sites_;
+                    walk_check_diffs_ += diff;
+                    if (diff != 0 || walk_check_sites_ <= 4)
+                        log::warn("dflash", "DFLASHWALK-CHECK lane %d: rows=%d stride=%zu top_k=%d drafted=%d expected=%zu "
+                                  "differ=%llu sites=%llu total-differ=%llu%s", p.seq, n_block, stride, top_k_, count,
+                                  expect.size(), static_cast<unsigned long long>(diff),
+                                  static_cast<unsigned long long>(walk_check_sites_),
+                                  static_cast<unsigned long long>(walk_check_diffs_), diff != 0 ? " RED" : "");
+                    if (diff != 0) std::abort();
+                }
+            } else if (rc == 0 && walk_dev_) {
+                // the proc refused or the kernel was not built: the device buffer still holds the rows
+                std::vector<float> hbuf(stride * static_cast<size_t>(n_block));
+                if (llama_get_embeddings_nextn_rows(ctx_dft_, beg[k], n_block, hbuf.data()))
+                    *p.out = dflash_walk(hbuf.data(), static_cast<size_t>(n_block), stride, top_k_, min_p_, nmax);
+                else
+                    ++walk_refusals_;
+            } else if (lattice != nullptr) {
                 *p.out = dflash_walk(lattice + static_cast<size_t>(beg[k]) * stride, static_cast<size_t>(n_block), stride,
-                                     top_k_, min_p_, std::min(p.n_max, n_draft_));
+                                     top_k_, min_p_, nmax);
+            }
 #if ARCINT_DFLASH_RED != 4
             // the block leaves; the verify's features land at pos0.. next
             llama_memory_seq_rm(llama_get_memory(ctx_dft_), p.seq, static_cast<llama_pos>(p.pos0), -1);
@@ -402,11 +499,37 @@ public:
         }
     }
 
-    void reset(int /*seq*/) override {}   // the drafter carries no row
+    void reset(int seq) override {
+        if (pending_.valid && pending_.seq == seq) pending_ = {};
+    }
 
-    void accept(int /*seq*/, int /*n_accepted*/) override {}   // llama.cpp's is a no-op
+    // Inject only the accepted prefix (anchor + n_accepted drafts) of a
+    // deferred single-lane verify batch before seq_rm() cuts the rejected tail.
+    void accept(int seq, int n_accepted) override {
+        if (!pending_.valid || pending_.seq != seq) return;
+        const PendingInject p = pending_;
+        pending_ = {};
+        const size_t n_keep = dflash_accepted_rows(p.n, n_accepted);
+        if (n_keep == 0) return;
+        const SpecPart part{ p.seq, nullptr, n_keep, p.pos, true };
+        if (inject(part, p.off) != 0) {
+            // a rejected-row condition is not a served-request failure: the drafter keeps the rows it had and
+            // the next round refills them, so the request goes on and only this round's drafts are dropped
+            log::warn("dflash", "DFlash2 draft injection of %zu accepted rows failed; the drafter keeps its rows", n_keep);
+        }
+    }
 
     bool seq_rm(int seq, size_t from) override {
+        if (pending_.valid && pending_.seq == seq) {
+            const PendingInject p = pending_;
+            pending_ = {};
+            const size_t n_keep = dflash_rows_before(p.pos, p.n, from);
+            if (n_keep > 0) {
+                const SpecPart part{ p.seq, nullptr, n_keep, p.pos, true };
+                if (inject(part, p.off) != 0)
+                    log::warn("dflash", "DFlash2 draft injection of %zu rows before a cut failed; the drafter keeps its rows", n_keep);
+            }
+        }
         llama_memory_t mt = llama_get_memory(ctx_tgt_);
         llama_memory_t md = llama_get_memory(ctx_dft_);
         if (!llama_memory_seq_rm(mt, seq, static_cast<llama_pos>(from), -1)) {
@@ -431,6 +554,7 @@ public:
         return {};   // red case: checkpoints without the drafter's state
 #else
         if (n == 0) return {};
+        if (pending_.valid && pending_.seq == seq && flush_pending() != 0) return {};
         const size_t size = llama_state_seq_get_size_ext(ctx_dft_, seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         if (size == 0) return {};
         Bytes s = spec_state_alloc(SpecStateKind::DflashWindow, n, size);
@@ -445,6 +569,7 @@ public:
     // server-context.cpp:3770-3771), cut to n; without one the drafter's
     // sequence starts empty and the next injections refill it
     void set_carried_state(int seq, size_t n, const Bytes& state) override {
+        if (pending_.valid && pending_.seq == seq) pending_ = {};
         llama_memory_t md = llama_get_memory(ctx_dft_);
         SpecStateView  v;
         if (n == 0 || !spec_state_view(state, SpecStateKind::DflashWindow, n, v)) {
@@ -490,6 +615,24 @@ private:
         DflashKeep keep;
         uint64_t   mismatches = 0;   // drafts whose drafter did not end where the target does
     };
+
+    struct PendingInject {
+        bool   valid = false;
+        int    seq   = 0;
+        size_t pos   = 0;
+        size_t n     = 0;
+        size_t off   = 0;
+    };
+
+    // Inject a deferred verify batch in full if another operation arrives
+    // before accept() consumed it (e.g. a second lane entering decode_multi()).
+    int flush_pending() {
+        if (!pending_.valid) return 0;
+        const PendingInject p = pending_;
+        pending_ = {};
+        const SpecPart part{ p.seq, nullptr, p.n, p.pos, true };
+        return inject(part, p.off);
+    }
 
     // The target's extraction of the layers this drafter reads, on or off for the
     // decode that follows: a decode whose rows the plan drops needs none of it, so
@@ -661,7 +804,12 @@ private:
     bool                  dev_features_ = false;   // the drafter reads the target's layer input device buffer
     bool                  check_features_ = false; // ARCINT_DFLASH_FEAT_DEV_CHECK: host compare beside the device path
     bool                  features_on_ = true;     // the target extracts the layers this drafter reads
+    bool                  defer_inject_ = false;   // ARCINT_DFLASH_DEFER_INJECT=1: inject only accepted verify rows
+    bool                  walk_dev_    = false;    // ARCINT_DFLASH_WALK=1: the lattice walk over the h_nextn device buffer
+    bool                  walk_check_  = false;    // ARCINT_DFLASH_WALK_CHECK=1: host compare beside the device walk
     bool                  warned_dev_  = false;
+    uint64_t              walk_refusals_ = 0, walk_refusal_logs_ = 0, walk_check_sites_ = 0, walk_check_diffs_ = 0;
+    PendingInject         pending_;
     uint64_t              feat_check_rows_ = 0, feat_check_mismatches_ = 0, feat_check_mismatch_logs_ = 0;
     uint64_t              feat_dev_refusals_ = 0;  // preconditions that kept the device handoff off (loud, never silent)
 };

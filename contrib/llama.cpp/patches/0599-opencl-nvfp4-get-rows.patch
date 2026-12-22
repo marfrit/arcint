@@ -1,0 +1,294 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sun, 21 Dec 2026 11:25:00 +0100
+Subject: [PATCH] opencl: NVFP4 rows on the device
+
+ggml's NVFP4 GET_ROWS had no OpenCL kernel, so a table of that type was read on the CPU - the
+DSpark drafter of one served model keeps its markov weights in exactly that form, which made that
+drafter slower than plain decoding. This is the kernel: one work-item a 64-value block of the drawn
+row, the four UE4M3 sub-block scales and the 32 nibble bytes decoded as ggml's own
+dequantize_row_nvfp4 does it (the low nibble the first half of a sub-block, the high nibble the
+second, kvalues_fp4's magnitudes, ggml_ue4m3_to_fp32's two zeros and its half).
+
+GGML_OPENCL_GET_ROWS_NVFP4 is the switch and it ships off, so an unset start keeps today's route
+(the CPU) - the type's route answer is one pure function, the header the device-free cell pins, and
+it reports the kernel only when the switch asks for it. The gate is the case, not a second
+in-backend path: test-backend-ops compares the backend's rows against the CPU reference, which is
+the pin's own dequant, at its own tolerance - the three cases (a 2560-wide drafter row, a 512-wide
+slice batch, and the dims-2/3 batch) plus the route cell's four refusals. The kernel indexes every
+drawn row through the id tensor's three dimensions and strides (the batch's first and third share the z
+extent) and writes each destination slice with its own strides, so a slice batch over dims 2 and 3 is
+written whole rather than racing on one row.
+
+The switch is read once; a work-group spans a bounded power-of-two of the blocks along a row.
+Co-Authored-By: pi qwenplan/deepseek-v4.1-flash <noreply@example.invalid>
+Co-Authored-By: pi ds41-flash-mid <noreply@example.invalid>
+---
+ ggml/src/ggml-opencl/ggml-opencl-get-rows-route.h |  7 +++
+ ggml/src/ggml-opencl/ggml-opencl.cpp              | 60 ++++++++++++++++++-
+ ggml/src/ggml-opencl/kernels/get_rows.cl          | 72 +++++++++++++++++++++++
+ tests/test-backend-ops.cpp                        |  5 ++
+ tests/test-opencl-get-rows-route.cpp              | 17 ++++++
+ 5 files changed, 160 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl-get-rows-route.h b/ggml/src/ggml-opencl/ggml-opencl-get-rows-route.h
+index ce8b6ca..58162e0 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl-get-rows-route.h
++++ b/ggml/src/ggml-opencl/ggml-opencl-get-rows-route.h
+@@ -38,6 +38,7 @@ struct ggml_cl_get_rows_args {
+     int planar0;                               // ggml_cl_lb_planar(table): a low-bit table in planes
+     int soa_q;                                 // GGML_OPENCL_SOA_Q is compiled in
+     int has_q8_0, has_q3_k, has_q2_k;          // the get_rows kernels the program built
++    int has_nvfp4;                             // 0599: the NVFP4 rows kernel the program built
+ };
+ 
+ static inline enum ggml_cl_get_rows_kind ggml_cl_get_rows_route(const struct ggml_cl_get_rows_args * a) {
+@@ -62,6 +63,12 @@ static inline enum ggml_cl_get_rows_kind ggml_cl_get_rows_route(const struct ggm
+                     a->view_offs0 == 0 && a->contig0 && a->t_ids == GGML_TYPE_I32 && a->t_dst == GGML_TYPE_F32)
+                        ? GGML_CL_GET_ROWS_YES
+                        : GGML_CL_GET_ROWS_NO;
++        case GGML_TYPE_NVFP4:
++            // 0599: the same three conditions the other quantized rows need, and the kernel built
++            return (a->has_nvfp4 && a->t_ids == GGML_TYPE_I32 && a->t_dst == GGML_TYPE_F32 &&
++                    a->contig0 && a->no_view0 && a->view_offs0 == 0 && a->nb0[0] == a->type_size0)
++                       ? GGML_CL_GET_ROWS_YES
++                       : GGML_CL_GET_ROWS_NO;
+         case GGML_TYPE_Q4_0:
+             return a->soa_q ? GGML_CL_GET_ROWS_NO : GGML_CL_GET_ROWS_YES;
+         default:
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 59b8c06..cba1c63 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -1699,6 +1699,7 @@ struct ggml_backend_opencl_context {
+     int       idx_kt_tokens = 16;
+     cl_kernel kernel_get_rows_f32, kernel_get_rows_f16, kernel_get_rows_i32, kernel_get_rows_q4_0;
+     cl_kernel kernel_get_rows_q8_0 = nullptr, kernel_get_rows_q8_0_flat = nullptr;   // low-bit rows
++    cl_kernel kernel_get_rows_nvfp4 = nullptr;   // 0599: NVFP4 rows (the draft's markov weights)
+     cl_kernel kernel_get_rows_q3_K = nullptr;   // 0116: Q3_K in planes (mul_mv_iq_q8_1.cl)
+     cl_kernel kernel_get_rows_q2_K = nullptr;   // 0117: Q2_K in planes
+     cl_kernel kernel_set_rows_f32_i64, kernel_set_rows_f32_i32, kernel_set_rows_f16_i64, kernel_set_rows_f16_i32;
+@@ -4876,6 +4877,11 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+         CL_CHECK((backend_ctx->kernel_get_rows_q4_0 = clCreateKernel(backend_ctx->program_get_rows, "kernel_get_rows_q4_0", &err), err));
+         CL_CHECK((backend_ctx->kernel_get_rows_q8_0 = clCreateKernel(backend_ctx->program_get_rows, "kernel_get_rows_q8_0", &err), err));
+         CL_CHECK((backend_ctx->kernel_get_rows_q8_0_flat = clCreateKernel(backend_ctx->program_get_rows, "kernel_get_rows_q8_0_flat", &err), err));
++        // 0599: optional, and gated at the site (GGML_OPENCL_GET_ROWS_NVFP4)
++        backend_ctx->kernel_get_rows_nvfp4 = clCreateKernel(backend_ctx->program_get_rows, "kernel_get_rows_nvfp4_f32", &err);
++        if (err != CL_SUCCESS) {
++            backend_ctx->kernel_get_rows_nvfp4 = nullptr;
++        }
+         GGML_LOG_CONT(".");
+     }
+ 
+@@ -24546,7 +24552,7 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+             a.soa_q = 0;
+ #endif
+             if (op->src[0]->type == GGML_TYPE_Q8_0 || op->src[0]->type == GGML_TYPE_Q3_K ||
+-                op->src[0]->type == GGML_TYPE_Q2_K) {
++                op->src[0]->type == GGML_TYPE_Q2_K || op->src[0]->type == GGML_TYPE_NVFP4) {
+                 // the get_rows kernels load at the first buffer allocation: build them first, or a
+                 // support query that comes before any allocation (test-backend-ops) answers no
+                 load_cl_kernels(backend_ctx);
+@@ -24554,6 +24560,12 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+             a.has_q8_0 = backend_ctx->kernel_get_rows_q8_0 != nullptr ? 1 : 0;
+             a.has_q3_k = backend_ctx->kernel_get_rows_q3_K != nullptr ? 1 : 0;
+             a.has_q2_k = backend_ctx->kernel_get_rows_q2_K != nullptr ? 1 : 0;
++            // 0599: the NVFP4 rows kernel, and only when the switch asks for it (the route's answer is
++            // part of what the device-free cell pins, so the switch is read here, once a call)
++            {
++                static const bool nvfp4_on = [] { const char * e = getenv("GGML_OPENCL_GET_ROWS_NVFP4"); return e != nullptr && atoi(e) != 0; }();
++                a.has_nvfp4 = nvfp4_on && backend_ctx->kernel_get_rows_nvfp4 != nullptr ? 1 : 0;
++            }
+ 
+             if (ggml_cl_get_rows_route(&a) == GGML_CL_GET_ROWS_YES) {
+                 return true;
+@@ -33099,6 +33111,52 @@ static void ggml_cl_get_rows(ggml_backend_t backend, const ggml_tensor * src0, c
+         return;
+     }
+ 
++    // 0599: NVFP4 rows, one work-item a 64-value block of the drawn row. The switch is off and read once:
++    // unset keeps today's route (the CPU), which is what a served start has always done for this type.
++    static const bool nvfp4_on = [] { const char * e = getenv("GGML_OPENCL_GET_ROWS_NVFP4"); return e != nullptr && atoi(e) != 0; }();
++    if (src0->type == GGML_TYPE_NVFP4 && backend_ctx->kernel_get_rows_nvfp4 != nullptr && nvfp4_on) {
++        ggml_tensor_extra_cl * extra0 = (ggml_tensor_extra_cl *) src0->extra;
++        const cl_ulong offset0 = extra0->offset + src0->view_offs;
++        cl_kernel k = backend_ctx->kernel_get_rows_nvfp4;
++        int a = 0;
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem),   &extra0->data_device));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &offset0));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem),   &extra1->data_device));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &offset1));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem),   &extrad->data_device));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &offsetd));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(int),      &ne00));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nb01));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nb02));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nb03));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(int),      &ne10));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nb10));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nb11));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nb12));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(int),      &ne11));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(int),      &ne12));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nb1));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nb2));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nb3));
++        // one work-item a block (ggml's own shapes, not a literal), a bounded work-group along the blocks;
++        // the drawn rows over the batch's three dimensions
++        const int nv_blck = (int) ggml_blck_size(GGML_TYPE_NVFP4);
++        const int nblk = ne00 / nv_blck;
++        int nth = 1;
++        const int max_wg = backend_ctx->get_kernel_workgroup_size(k);
++        while (nth < nblk && 2 * nth <= max_wg) {
++            nth *= 2;
++        }
++        size_t global_work_size[] = { (size_t) CEIL_DIV(nblk, nth) * nth, (size_t) ne11, (size_t) (ne10 * ne12) };
++        size_t local_work_size[]  = { (size_t) nth, 1, 1 };
++        backend_ctx->enqueue_ndrange_kernel(k, 3, global_work_size, local_work_size, dst);
++        static std::once_flag taken;
++        std::call_once(taken, [&] {
++            GGML_LOG_WARN("TAKEN src=opencl op=GET_ROWS type=nvfp4 rows=%d ne00=%d\n", ne10, ne00);
++        });
++        return;
++    }
++
+     // 0116: Q3_K in planes (supports_op: no view, an even block count a slice)
+     if (src0->type == GGML_TYPE_Q3_K || src0->type == GGML_TYPE_Q2_K) {   // 0117: Q2_K the same way
+         cl_kernel k = src0->type == GGML_TYPE_Q3_K ? backend_ctx->kernel_get_rows_q3_K : backend_ctx->kernel_get_rows_q2_K;
+diff --git a/ggml/src/ggml-opencl/kernels/get_rows.cl b/ggml/src/ggml-opencl/kernels/get_rows.cl
+index 1271539..a50001d 100644
+--- a/ggml/src/ggml-opencl/kernels/get_rows.cl
++++ b/ggml/src/ggml-opencl/kernels/get_rows.cl
+@@ -336,3 +336,75 @@ kernel void kernel_get_rows_q8_0_flat(
+ #endif
+     }
+ }
++
++//------------------------------------------------------------------------------
++// NVFP4 rows (0599): block_nvfp4 is 4 UE4M3 scale bytes, one a 16-value sub-block, then 32 packed
++// E2M1 nibble bytes; sub-block s reads its 8 bytes at qs[s*8 + j], j = 0..7, the low nibble the
++// value at [s*16 + j] and the high nibble the one at [s*16 + j + 8] (ggml's dequantize_row_nvfp4).
++// The scale and the value table are the ones ggml-quants.c uses: ggml_ue4m3_to_fp32 carries the
++// half that kvalues_fp4 doubles, and kvalues_fp4 / 2 is the E2M1 magnitude set below, so a product
++// here is a product there, bit for bit.
++// ggml-common.h's QK_NVFP4 and QK_NVFP4_SUB are host-side constants; a kernel program sees only its
++// own source, so the two the block reader needs are defined here, at the same values
++#define QK_NVFP4     64
++#define QK_NVFP4_SUB 16
++//------------------------------------------------------------------------------
++static inline float nvfp4_scale_to_f32(uchar x) {
++    if (x == 0u || x == 0x7Fu) {
++        return 0.0f;   // ggml_ue4m3_to_fp32's two zeros
++    }
++    const uint e = (x >> 3) & 0xFu;
++    const uint m = x & 0x7u;
++    // 2^(e-7) as a float exponent (e == 0 is ldexpf(man, -9), the subnormal form); both forms carry
++    // the 0.5 that ggml_ue4m3_to_fp32 applies, and the magnitude table below is kvalues_fp4's, so a
++    // product here is the pin's product bit for bit
++    const float pow2 = as_float((e == 0u ? 118u : e + 120u) << 23);
++    const float mant = e == 0u ? (float) m : 1.0f + (float) m * 0.125f;
++    return mant * pow2 * 0.5f;
++}
++
++static inline float nvfp4_value_to_f32(uchar nibble) {
++    const float mag[8] = { 0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f };
++    const float v = mag[nibble & 7u];
++    return (nibble & 8u) ? -v : v;
++}
++
++kernel void kernel_get_rows_nvfp4_f32(global const char * src0, ulong off0,
++                                      global const char * src1, ulong off1,
++                                      global char       * dst,  ulong offd,
++                                      int ne00, ulong nb01, ulong nb02, ulong nb03,
++                                      int ne10, ulong nb10, ulong nb11, ulong nb12,
++                                      int ne11, int ne12,
++                                      ulong nb1, ulong nb2, ulong nb3) {
++    const int nblk = ne00 / QK_NVFP4;
++    const int blk  = (int) get_global_id(0);
++    const int i11  = (int) get_global_id(1);
++    const int g2   = (int) get_global_id(2);
++    // the batch's first and third dimensions share the z extent (ne10 * ne12)
++    const int i10  = g2 % ne10;
++    const int i12  = g2 / ne10;
++    if (blk >= nblk || i11 >= ne11 || i12 >= ne12) {
++        return;
++    }
++    const int row_idx = *((global const int *) (src1 + off1 +
++                               (ulong) i10 * nb10 + (ulong) i11 * nb11 + (ulong) i12 * nb12));
++    // one block is the scales' bytes and the nibble bytes (ggml-common.h's block_nvfp4)
++    const int bbytes = (QK_NVFP4 / QK_NVFP4_SUB) + QK_NVFP4 / 2;
++    global const uchar * bp = (global const uchar *) (src0 + off0 +
++                               (ulong) row_idx * nb01 + (ulong) i11 * nb02 + (ulong) i12 * nb03) +
++                               (ulong) blk * bbytes;
++    global float * out = (global float *) (dst + offd +
++                               (ulong) i10 * nb1 + (ulong) i11 * nb2 + (ulong) i12 * nb3) +
++                               (ulong) blk * QK_NVFP4;
++
++    for (int sb = 0; sb < QK_NVFP4 / QK_NVFP4_SUB; ++sb) {
++        const float sc = nvfp4_scale_to_f32(bp[sb]);
++        global const uchar * qs = bp + QK_NVFP4 / QK_NVFP4_SUB + sb * (QK_NVFP4_SUB / 2);
++        global float * o = out + sb * QK_NVFP4_SUB;
++        for (int i = 0; i < QK_NVFP4_SUB / 2; ++i) {
++            const uchar q = qs[i];
++            o[i]                        = nvfp4_value_to_f32(q & 0x0Fu) * sc;
++            o[i + QK_NVFP4_SUB / 2]     = nvfp4_value_to_f32((q >> 4) & 0x0Fu) * sc;
++        }
++    }
++}
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 20301f3..2fdc375 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -17512,6 +17512,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         test_cases.emplace_back(new test_get_rows(GGML_TYPE_Q2_K,  512,    5,  4, 1, 1, v));
+         test_cases.emplace_back(new test_get_rows(GGML_TYPE_Q2_K,  512,    6,  4, 3, 2, v));
+         test_cases.emplace_back(new test_get_rows(GGML_TYPE_Q2_K,  256,    5,  4, 1, 1, v));
++        // 0599: NVFP4 rows (GGML_OPENCL_GET_ROWS_NVFP4=1) against the CPU reference: a drafter's markov
++        // row (2560 wide, 40 blocks a row) and a slice batch over dims 2 and 3
++        test_cases.emplace_back(new test_get_rows(GGML_TYPE_NVFP4, 2560, 4096, 64, 1, 1, v));
++        test_cases.emplace_back(new test_get_rows(GGML_TYPE_NVFP4,  512,    5,  4, 1, 1, v));
++        test_cases.emplace_back(new test_get_rows(GGML_TYPE_NVFP4,  512,    6,  4, 3, 2, v));
+     }
+ 
+     for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_Q4_0}) {
+diff --git a/tests/test-opencl-get-rows-route.cpp b/tests/test-opencl-get-rows-route.cpp
+index 097b480..b8f946f 100644
+--- a/tests/test-opencl-get-rows-route.cpp
++++ b/tests/test-opencl-get-rows-route.cpp
+@@ -38,6 +38,7 @@ struct route_facts {
+     int has_q8_0 = 0;
+     int has_q3_k = 0;
+     int has_q2_k = 0;
++    int has_nvfp4 = 0;  // 0599: the NVFP4 rows kernel
+     int planar0  = 0;  // ggml_cl_lb_planar(table)
+ };
+ 
+@@ -59,6 +60,7 @@ static struct ggml_cl_get_rows_args args_of(const ggml_tensor * node, const rout
+     a.has_q8_0   = f.has_q8_0;
+     a.has_q3_k   = f.has_q3_k;
+     a.has_q2_k   = f.has_q2_k;
++    a.has_nvfp4  = f.has_nvfp4;
+     return a;
+ }
+ 
+@@ -108,6 +110,21 @@ static void t_node_real(void) {
+         CHECK(ggml_cl_get_rows_route(&a) == GGML_CL_GET_ROWS_NO, "I32 table into an F32 destination must stay refused");
+     }
+ 
++    // nvfp4 waits for its kernel (0599): an I32 id table, an F32 destination, contiguous, no view
++    {
++        route_facts f;
++        CHECK(route_of(rows_node(ctx, GGML_TYPE_NVFP4), f) == GGML_CL_GET_ROWS_NO,
++              "nvfp4 before its kernel is built must be refused");
++        f.has_nvfp4 = 1;
++        CHECK(route_of(rows_node(ctx, GGML_TYPE_NVFP4), f) == GGML_CL_GET_ROWS_YES,
++              "nvfp4 with its kernel built must be taken");
++        CHECK(route_of(rows_node_view(ctx, GGML_TYPE_NVFP4), f) == GGML_CL_GET_ROWS_NO,
++              "nvfp4 through a view must stay refused");
++        struct ggml_cl_get_rows_args a = args_of(rows_node(ctx, GGML_TYPE_NVFP4), f);
++        a.t_dst = GGML_TYPE_F16;
++        CHECK(ggml_cl_get_rows_route(&a) == GGML_CL_GET_ROWS_NO, "nvfp4 into an F16 destination must stay refused");
++    }
++
+     // q8_0 waits for its kernels
+     {
+         route_facts f;

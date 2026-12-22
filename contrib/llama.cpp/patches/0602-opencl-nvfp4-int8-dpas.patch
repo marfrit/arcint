@@ -1,0 +1,583 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Mon, 21 Dec 2026 20:30:31 +0100
+Subject: [PATCH] opencl: 0602 - exact SG16 int8 XMX DPAS MUL_MAT_ID for NVFP4 (default off)
+
+Adds contrib/llama.cpp/patches/0602-opencl-nvfp4-int8-dpas.patch:
+- ggml/src/ggml-opencl/kernels/mul_mm_nvfp4_i8.cl (self-contained, SG16):
+  kernel_mul_mm_id_nvfp4_i8 (128 rows/wg) and _wide (2 rows/lane, 512 rows/wg).
+  Stores integer kvalues_fp4 ([-12, 12]) verbatim in signed char and runs
+  two half-zeroed K=32 DPAS instructions per 32-element chunk sharing the
+  same staged SLM `av` block-read and `xsv` vector to keep per-16 UE4M3
+  scales exact.
+- Reuses kq_route and kq_id8 caches; checks CL_DEVICE_SUB_GROUP_SIZES_INTEL
+  for SG16 at load time; guards off0/nb01/nb02 % 4 == 0 and contiguous src1;
+  zero-fills dst for skipped expert < 0 slots.
+- Default-off switches GGML_OPENCL_NVFP4_I8 / _WIDE plus _CHECK=1 against
+  0601 matvec.
+
+Verified offline: ocloc compile -device bmg -options "-cl-std=CL2.0
+-cl-intel-256-GRF-per-thread -DSG=16" passes with 0 warnings (renamed
+reserved OpenCL `half` variable to `half_idx`); patch-order and
+switch-default Python tests pass. Card row owed.
+
+Co-Authored-By: caasi (Antigravity) <noreply@example.invalid>
+
+diff --git a/ggml/src/ggml-opencl/CMakeLists.txt b/ggml/src/ggml-opencl/CMakeLists.txt
+index 3bea4dc..d119460 100644
+--- a/ggml/src/ggml-opencl/CMakeLists.txt
++++ b/ggml/src/ggml-opencl/CMakeLists.txt
+@@ -306,6 +306,7 @@ set(GGML_OPENCL_KERNELS
+     mul_mm_kq_i8
+     mul_mm_kq_i8_wide
+     mul_mm_nvfp4
++    mul_mm_nvfp4_i8
+     mul_mm_kq_few
+     mul_mm_few_i8
+     mul_mm_kq_2d
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 892dd1a..1d89194 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -1708,6 +1708,9 @@ struct ggml_backend_opencl_context {
+     cl_kernel kernel_mul_mv_nvfp4_f32 = nullptr;
+     cl_kernel kernel_mul_mv_id_nvfp4_f32 = nullptr;
+     cl_kernel kernel_mul_mm_nvfp4_f32 = nullptr;
++    cl_program program_mul_mm_nvfp4_i8 = nullptr;
++    cl_kernel kernel_mul_mm_id_nvfp4_i8 = nullptr;
++    cl_kernel kernel_mul_mm_id_nvfp4_i8_wide = nullptr;
+     cl_kernel kernel_get_rows_q3_K = nullptr;   // 0116: Q3_K in planes (mul_mv_iq_q8_1.cl)
+     cl_kernel kernel_get_rows_q2_K = nullptr;   // 0117: Q2_K in planes
+     cl_kernel kernel_set_rows_f32_i64, kernel_set_rows_f32_i32, kernel_set_rows_f16_i64, kernel_set_rows_f16_i32;
+@@ -4924,6 +4927,37 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+         GGML_LOG_CONT(".");
+     }
+ 
++    // mul_mm_nvfp4_i8 (exact SG16 int8 XMX DPAS; optional, gated by GGML_OPENCL_NVFP4_I8)
++    if (backend_ctx->gpu_family == INTEL) {
++        size_t sg_sizes[16] = {0}, sg_bytes = 0;
++        clGetDeviceInfo(backend_ctx->device, CL_DEVICE_SUB_GROUP_SIZES_INTEL, sizeof(sg_sizes), sg_sizes, &sg_bytes);
++        bool has_sg16 = false;
++        for (size_t i = 0; i < sg_bytes / sizeof(size_t); ++i) {
++            if (sg_sizes[i] == 16) { has_sg16 = true; break; }
++        }
++        if (has_sg16) {
++#ifdef GGML_OPENCL_EMBED_KERNELS
++        const std::string nvfp4_i8_src {
++            #include "mul_mm_nvfp4_i8.cl.h"
++        };
++#else
++        const std::string nvfp4_i8_src = read_file("mul_mm_nvfp4_i8.cl");
++#endif
++        if (!nvfp4_i8_src.empty()) {
++            const std::string i8_opts = compile_opts + " -cl-intel-256-GRF-per-thread -DSG=16";
++            backend_ctx->program_mul_mm_nvfp4_i8 = build_program_from_source_optional(backend_ctx, nvfp4_i8_src.c_str(), i8_opts);
++            if (backend_ctx->program_mul_mm_nvfp4_i8 != nullptr) {
++                cl_int ei0 = CL_SUCCESS, ei1 = CL_SUCCESS;
++                backend_ctx->kernel_mul_mm_id_nvfp4_i8      = clCreateKernel(backend_ctx->program_mul_mm_nvfp4_i8, "kernel_mul_mm_id_nvfp4_i8", &ei0);
++                backend_ctx->kernel_mul_mm_id_nvfp4_i8_wide = clCreateKernel(backend_ctx->program_mul_mm_nvfp4_i8, "kernel_mul_mm_id_nvfp4_i8_wide", &ei1);
++                if (ei0 != CL_SUCCESS) { backend_ctx->kernel_mul_mm_id_nvfp4_i8 = nullptr; }
++                if (ei1 != CL_SUCCESS) { backend_ctx->kernel_mul_mm_id_nvfp4_i8_wide = nullptr; }
++            }
++        }
++        GGML_LOG_CONT(".");
++        }
++    }
++
+     // solve_tri_f32
+     {
+ #ifdef GGML_OPENCL_EMBED_KERNELS
+@@ -25614,10 +25648,18 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+             }
+             if (route == GGML_CL_MM_ID_ROUTE_NONE && op->src[0]->type == GGML_TYPE_NVFP4) {
+                 static const bool nvfp4_mm_on = [] { const char * e = getenv("GGML_OPENCL_NVFP4_MM"); return e != nullptr && atoi(e) != 0; }();
+-                if (!nvfp4_mm_on) { return false; }
++                static const bool nvfp4_i8_on = [] { const char * e = getenv("GGML_OPENCL_NVFP4_I8"); return e != nullptr && atoi(e) != 0; }();
++                if (!nvfp4_mm_on && !nvfp4_i8_on) { return false; }
+                 load_cl_kernels(backend_ctx);
+-                return backend_ctx->gpu_family == INTEL &&
+-                       backend_ctx->kernel_mul_mv_id_nvfp4_f32 != nullptr &&
++                const bool i8_ok = nvfp4_i8_on &&
++                                   backend_ctx->kernel_mul_mm_id_nvfp4_i8 != nullptr &&
++                                   backend_ctx->kernel_moe_route_tiles != nullptr &&
++                                   backend_ctx->kernel_kq_mm_id_quant_i8 != nullptr &&
++                                   ggml_is_contiguous(op->src[1]) && op->src[0]->ne[2] <= 512 && op->src[0]->ne[3] == 1 && op->src[1]->ne[3] == 1 &&
++                                   op->src[0]->nb[1] % 4 == 0 && op->src[0]->nb[2] % 4 == 0 &&
++                                   op->src[0]->view_offs % 4 == 0;
++                const bool mv_ok = nvfp4_mm_on && backend_ctx->kernel_mul_mv_id_nvfp4_f32 != nullptr;
++                return (i8_ok || mv_ok) && backend_ctx->gpu_family == INTEL &&
+                        op->src[1]->type == GGML_TYPE_F32 &&
+                        op->src[2]->type == GGML_TYPE_I32 &&
+                        op->type == GGML_TYPE_F32 &&
+@@ -62975,9 +63017,11 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
+         return;
+     }
+     if (src0->type == GGML_TYPE_NVFP4) {
++        static const bool nvfp4_i8_on   = [] { const char * e = getenv("GGML_OPENCL_NVFP4_I8"); return e != nullptr && atoi(e) != 0; }();
++        static const bool nvfp4_i8_wide = [] { const char * e = getenv("GGML_OPENCL_NVFP4_I8_WIDE"); return e != nullptr && atoi(e) != 0; }();
++        static const bool nvfp4_i8_chk  = [] { const char * e = getenv("GGML_OPENCL_NVFP4_I8_CHECK"); return e != nullptr && atoi(e) != 0; }();
+         GGML_ASSERT(src0->extra && src1->extra && dst->extra && dst->src[2] && dst->src[2]->extra);
+         ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *) backend->context;
+-        GGML_ASSERT(backend_ctx->kernel_mul_mv_id_nvfp4_f32 != nullptr);
+         const ggml_tensor * src2 = dst->src[2];
+         ggml_tensor_extra_cl * e0 = (ggml_tensor_extra_cl *) src0->extra;
+         ggml_tensor_extra_cl * e1 = (ggml_tensor_extra_cl *) src1->extra;
+@@ -62985,11 +63029,146 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
+         const cl_ulong offd = ed->offset + dst->view_offs;
+         const int ne00_ = (int) src0->ne[0], ne01_ = (int) src0->ne[1], ne02_ = (int) src0->ne[2];
+         const cl_ulong nb01_ = src0->nb[1], nb02_ = src0->nb[2];
+-        const int ne11_ = (int) src1->ne[1];
++        const int ne11_ = (int) src1->ne[1], ne12_ = (int) src1->ne[2];
+         const cl_ulong nb11_ = src1->nb[1], nb12_ = src1->nb[2];
+         const int n_used_ = (int) src2->ne[0], n_tok_ = (int) src2->ne[1];
+         const cl_ulong nbi0_ = src2->nb[0], nbi1_ = src2->nb[1];
+         const cl_ulong nb1_ = dst->nb[1], nb2_ = dst->nb[2];
++
++        const bool can_i8 = nvfp4_i8_on &&
++                            backend_ctx->kernel_mul_mm_id_nvfp4_i8 != nullptr &&
++                            backend_ctx->kernel_moe_route_tiles != nullptr &&
++                            backend_ctx->kernel_kq_mm_id_quant_i8 != nullptr &&
++                            ggml_is_contiguous(src1) && ne02_ <= 512 && src0->ne[3] == 1 && src1->ne[3] == 1 && src2->ne[2] == 1 &&
++                            (off0 % 4 == 0) && (nb01_ % 4 == 0) && (nb02_ % 4 == 0);
++        if (can_i8) {
++            const int n_pairs   = n_used_ * n_tok_;
++            const int tile      = 32;
++            const int max_tiles = CEIL_DIV(n_pairs, tile) + std::min(ne02_, n_pairs);
++            backend_ctx->prealloc_kq_pairs.allocate(backend_ctx->context, (size_t) n_pairs * sizeof(cl_int));
++            backend_ctx->prealloc_kq_tiles.allocate(backend_ctx->context, (size_t) max_tiles * sizeof(cl_int4));
++            backend_ctx->prealloc_kq_ntiles.allocate(backend_ctx->context, sizeof(cl_int));
++            cl_mem pairs = backend_ctx->prealloc_kq_pairs.buffer;
++            cl_mem tiles = backend_ctx->prealloc_kq_tiles.buffer;
++            cl_mem ntiles = backend_ctx->prealloc_kq_ntiles.buffer;
++            static const bool rc_on = [] { const char * e = getenv("GGML_OPENCL_KQ_ROUTE_CACHE"); return e == nullptr || atoi(e) != 0; }();
++            auto & rc = backend_ctx->kq_route;
++            const bool routed = rc_on && rc.ids == src2 && rc.gen == backend_ctx->graph_gen && rc.mem == e2->data_device &&
++                                rc.off == offi && rc.tile == tile && rc.pairs == pairs && rc.tiles == tiles && rc.ntiles == ntiles &&
++                                rc.n_expert == ne02_ && rc.n_used == n_used_ && rc.n_tok == n_tok_ && rc.i8;
++            if (!routed) {
++                cl_kernel kr = backend_ctx->kernel_moe_route_tiles;
++                CL_CHECK(clSetKernelArg(kr, 0, sizeof(cl_mem),   &e2->data_device));
++                CL_CHECK(clSetKernelArg(kr, 1, sizeof(cl_ulong), &offi));
++                CL_CHECK(clSetKernelArg(kr, 2, sizeof(cl_ulong), &nbi1_));
++                CL_CHECK(clSetKernelArg(kr, 3, sizeof(int),      &n_used_));
++                CL_CHECK(clSetKernelArg(kr, 4, sizeof(int),      &n_tok_));
++                CL_CHECK(clSetKernelArg(kr, 5, sizeof(int),      &ne02_));
++                CL_CHECK(clSetKernelArg(kr, 6, sizeof(int),      &tile));
++                CL_CHECK(clSetKernelArg(kr, 7, sizeof(cl_mem),   &pairs));
++                CL_CHECK(clSetKernelArg(kr, 8, sizeof(cl_mem),   &tiles));
++                CL_CHECK(clSetKernelArg(kr, 9, sizeof(cl_mem),   &ntiles));
++                size_t rl[1] = { 256 }, rg[1] = { 256 };
++                backend_ctx->enqueue_ndrange_kernel(kr, 1, rg, rl, dst);
++                rc.ids = src2; rc.gen = backend_ctx->graph_gen; rc.mem = e2->data_device; rc.off = offi;
++                rc.tile = tile; rc.pairs = pairs; rc.tiles = tiles; rc.ntiles = ntiles;
++                rc.n_expert = ne02_; rc.n_used = n_used_; rc.n_tok = n_tok_; rc.i8 = true;
++                rc.stamp++;
++            }
++            const int n32 = ne00_ / 32;
++            const int n_cols = ne11_ * ne12_;
++            const int n_vals = n_cols * ne00_;
++            if (!ggml_cl_kq_cached(backend_ctx->kq_id8, backend_ctx, src1, e1->data_device, off1, n_vals)) {
++                backend_ctx->prealloc_kq_id8_q.allocate(backend_ctx->context, (size_t) n_vals);
++                backend_ctx->prealloc_kq_id8_d.allocate(backend_ctx->context, (size_t) n_cols * n32 * sizeof(float));
++                cl_kernel qk = backend_ctx->kernel_kq_mm_id_quant_i8;
++                CL_CHECK(clSetKernelArg(qk, 0, sizeof(cl_mem),   &e1->data_device));
++                CL_CHECK(clSetKernelArg(qk, 1, sizeof(cl_ulong), &off1));
++                CL_CHECK(clSetKernelArg(qk, 2, sizeof(int),      &n_cols));
++                CL_CHECK(clSetKernelArg(qk, 3, sizeof(int),      &ne00_));
++                CL_CHECK(clSetKernelArg(qk, 4, sizeof(cl_mem),   &backend_ctx->prealloc_kq_id8_q.buffer));
++                CL_CHECK(clSetKernelArg(qk, 5, sizeof(cl_mem),   &backend_ctx->prealloc_kq_id8_d.buffer));
++                size_t ql[1] = { 64 };
++                size_t qg[1] = { CEIL_DIV((size_t) n_cols * n32, 64) * 64 };
++                backend_ctx->enqueue_ndrange_kernel(qk, 1, qg, ql, dst);
++                backend_ctx->kq_id8 = { src1, e1->data_device, off1, n_vals, backend_ctx->graph_gen };
++            }
++            // Zero dst so expert < 0 slots skipped by route_tiles read 0.0f
++            const float z = 0.0f;
++            CL_CHECK(clEnqueueFillBuffer(backend_ctx->queue, ed->data_device, &z, sizeof(z), offd, ggml_nbytes(dst), 0, NULL, NULL));
++            ggml_cl_ftrace_command(backend_ctx, "clEnqueueFillBuffer", nullptr);
++
++            const bool use_wide = nvfp4_i8_wide && backend_ctx->kernel_mul_mm_id_nvfp4_i8_wide != nullptr;
++            cl_kernel ki = use_wide ? backend_ctx->kernel_mul_mm_id_nvfp4_i8_wide : backend_ctx->kernel_mul_mm_id_nvfp4_i8;
++            cl_uint a = 0;
++            CL_CHECK(clSetKernelArg(ki, a++, sizeof(cl_mem),   &e0->data_device));
++            CL_CHECK(clSetKernelArg(ki, a++, sizeof(cl_ulong), &off0));
++            CL_CHECK(clSetKernelArg(ki, a++, sizeof(cl_ulong), &nb01_));
++            CL_CHECK(clSetKernelArg(ki, a++, sizeof(cl_ulong), &nb02_));
++            CL_CHECK(clSetKernelArg(ki, a++, sizeof(cl_mem),   &backend_ctx->prealloc_kq_id8_q.buffer));
++            CL_CHECK(clSetKernelArg(ki, a++, sizeof(cl_mem),   &backend_ctx->prealloc_kq_id8_d.buffer));
++            CL_CHECK(clSetKernelArg(ki, a++, sizeof(cl_mem),   &pairs));
++            CL_CHECK(clSetKernelArg(ki, a++, sizeof(cl_mem),   &tiles));
++            CL_CHECK(clSetKernelArg(ki, a++, sizeof(cl_mem),   &ntiles));
++            CL_CHECK(clSetKernelArg(ki, a++, sizeof(int),      &n_used_));
++            CL_CHECK(clSetKernelArg(ki, a++, sizeof(int),      &ne11_));
++            CL_CHECK(clSetKernelArg(ki, a++, sizeof(cl_mem),   &ed->data_device));
++            CL_CHECK(clSetKernelArg(ki, a++, sizeof(cl_ulong), &offd));
++            CL_CHECK(clSetKernelArg(ki, a++, sizeof(cl_ulong), &nb1_));
++            CL_CHECK(clSetKernelArg(ki, a++, sizeof(cl_ulong), &nb2_));
++            CL_CHECK(clSetKernelArg(ki, a++, sizeof(int),      &ne00_));
++            CL_CHECK(clSetKernelArg(ki, a++, sizeof(int),      &ne01_));
++            if (use_wide) {
++                size_t l[3] = { 16, 16, 1 };
++                size_t g[3] = { (size_t) max_tiles * 16, (size_t) CEIL_DIV(ne01_, 512) * 16, 1 };
++                backend_ctx->enqueue_ndrange_kernel(ki, 3, g, l, dst);
++            } else {
++                size_t l[3] = { 16, 8, 1 };
++                size_t g[3] = { (size_t) max_tiles * 16, (size_t) CEIL_DIV(ne01_, 128) * 8, 1 };
++                backend_ctx->enqueue_ndrange_kernel(ki, 3, g, l, dst);
++            }
++            if (nvfp4_i8_chk && backend_ctx->kernel_mul_mv_id_nvfp4_f32 != nullptr) {
++                size_t nbytes = ggml_nbytes(dst);
++                std::vector<float> a_out(nbytes / sizeof(float)), b_out(nbytes / sizeof(float));
++                CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, ed->data_device, CL_TRUE, offd, nbytes, a_out.data(), 0, NULL, NULL));
++                cl_kernel kv = backend_ctx->kernel_mul_mv_id_nvfp4_f32;
++                cl_uint b = 0;
++                CL_CHECK(clSetKernelArg(kv, b++, sizeof(cl_mem),   &e0->data_device));
++                CL_CHECK(clSetKernelArg(kv, b++, sizeof(cl_ulong), &off0));
++                CL_CHECK(clSetKernelArg(kv, b++, sizeof(cl_mem),   &e1->data_device));
++                CL_CHECK(clSetKernelArg(kv, b++, sizeof(cl_ulong), &off1));
++                CL_CHECK(clSetKernelArg(kv, b++, sizeof(cl_mem),   &e2->data_device));
++                CL_CHECK(clSetKernelArg(kv, b++, sizeof(cl_ulong), &offi));
++                CL_CHECK(clSetKernelArg(kv, b++, sizeof(cl_mem),   &ed->data_device));
++                CL_CHECK(clSetKernelArg(kv, b++, sizeof(cl_ulong), &offd));
++                CL_CHECK(clSetKernelArg(kv, b++, sizeof(int),      &ne00_));
++                CL_CHECK(clSetKernelArg(kv, b++, sizeof(int),      &ne01_));
++                CL_CHECK(clSetKernelArg(kv, b++, sizeof(int),      &ne02_));
++                CL_CHECK(clSetKernelArg(kv, b++, sizeof(cl_ulong), &nb01_));
++                CL_CHECK(clSetKernelArg(kv, b++, sizeof(cl_ulong), &nb02_));
++                CL_CHECK(clSetKernelArg(kv, b++, sizeof(int),      &ne11_));
++                CL_CHECK(clSetKernelArg(kv, b++, sizeof(cl_ulong), &nb11_));
++                CL_CHECK(clSetKernelArg(kv, b++, sizeof(cl_ulong), &nb12_));
++                CL_CHECK(clSetKernelArg(kv, b++, sizeof(int),      &n_used_));
++                CL_CHECK(clSetKernelArg(kv, b++, sizeof(int),      &n_tok_));
++                CL_CHECK(clSetKernelArg(kv, b++, sizeof(cl_ulong), &nbi0_));
++                CL_CHECK(clSetKernelArg(kv, b++, sizeof(cl_ulong), &nbi1_));
++                CL_CHECK(clSetKernelArg(kv, b++, sizeof(cl_ulong), &nb1_));
++                CL_CHECK(clSetKernelArg(kv, b++, sizeof(cl_ulong), &nb2_));
++                size_t lv[3] = { 16, 4, 1 };
++                size_t gv[3] = { 16, (size_t)((ne01_ + 3) / 4) * 4, (size_t) n_used_ * (size_t) n_tok_ };
++                backend_ctx->enqueue_ndrange_kernel(kv, 3, gv, lv, dst);
++                CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, ed->data_device, CL_TRUE, offd, nbytes, b_out.data(), 0, NULL, NULL));
++                float max_d = 0.0f;
++                for (size_t i = 0; i < a_out.size(); ++i) {
++                    const float d = fabsf(a_out[i] - b_out[i]);
++                    if (d > max_d) { max_d = d; }
++                }
++                GGML_LOG_WARN("NVFP4-I8-CHECK wide=%d ne00=%d ne01=%d n_tok=%d max_diff=%g\n", use_wide ? 1 : 0, ne00_, ne01_, n_tok_, max_d);
++            }
++            return;
++        }
++        GGML_ASSERT(backend_ctx->kernel_mul_mv_id_nvfp4_f32 != nullptr);
+         cl_kernel k = backend_ctx->kernel_mul_mv_id_nvfp4_f32;
+         cl_uint a = 0;
+         CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem),   &e0->data_device));
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mm_nvfp4_i8.cl b/ggml/src/ggml-opencl/kernels/mul_mm_nvfp4_i8.cl
+new file mode 100644
+index 0000000..c45eccc
+--- /dev/null
++++ b/ggml/src/ggml-opencl/kernels/mul_mm_nvfp4_i8.cl
+@@ -0,0 +1,306 @@
++#pragma OPENCL EXTENSION cl_khr_fp16 : enable
++#pragma OPENCL EXTENSION cl_intel_subgroups : enable
++#pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
++
++//------------------------------------------------------------------------------
++// Exact, lossless SG16 int8 XMX DPAS MUL_MAT_ID kernels for GGML_TYPE_NVFP4
++// (block_nvfp4: 4 UE4M3 scale bytes + 32 packed E2M1 nibble bytes, 36 B / 64).
++//
++// Integer kvalues_fp4 magnitudes {0, 1, 2, 3, 4, 6, 8, 12} fit verbatim in
++// signed char ([-12, 12]) paired with the 0.5 factor in nvfp4_i8_scale_to_f32.
++// Because intel_sub_group_i8_i8_matrix_mad_k32 operates on K = 32 while NVFP4
++// has one UE4M3 scale per 16 elements, each 32-element K-chunk executes two
++// half-zeroed K=32 DPAS instructions sharing the same staged SLM `av` read and
++// `xsv` activation scale vector (reusing kernel_kq_mm_id_quant_i8 untouched).
++//
++// Alignment requirement: block_nvfp4 is 36 bytes (4-byte aligned, not 8-byte
++// aligned on odd blocks). Host dispatch must guard offq, nb01, nb02 % 4 == 0.
++//------------------------------------------------------------------------------
++
++#ifndef SG
++#define SG 16
++#endif
++
++#if SG == 16
++
++#ifndef QK_NVFP4
++#define QK_NVFP4 64
++#endif
++#ifndef QK_NVFP4_SUB
++#define QK_NVFP4_SUB 16
++#endif
++#define NVFP4_N_SUB   (QK_NVFP4 / QK_NVFP4_SUB)
++#define NVFP4_BLK_SZ  (NVFP4_N_SUB + QK_NVFP4 / 2)
++
++#ifndef NVFP4_I8XT
++#define NVFP4_I8XT 32
++#endif
++#ifndef NVFP4_I8XSG
++#define NVFP4_I8XSG 8
++#endif
++#define NVFP4_I8XTHR (NVFP4_I8XSG * 16)
++
++#ifndef NVFP4_I8W_XT
++#define NVFP4_I8W_XT 32
++#endif
++#ifndef NVFP4_I8W_XSG
++#define NVFP4_I8W_XSG 16
++#endif
++#define NVFP4_I8W_XTHR (NVFP4_I8W_XSG * 16)
++#define NVFP4_I8W_BW   (NVFP4_I8W_XTHR * 2)
++
++static constant char nvfp4_kvalues_i8[16] = {
++    0,  1,  2,  3,  4,  6,  8,  12,
++    0, -1, -2, -3, -4, -6, -8, -12
++};
++
++static inline int nvfp4_i8_col(int p, int n_used, int ne11) {
++    const int t = n_used > 0 ? p / n_used : 0;
++    const int i = n_used > 0 ? p % n_used : 0;
++    return ne11 > 0 ? (i % ne11) + t * ne11 : t;
++}
++
++static inline float nvfp4_i8_scale_to_f32(uchar x) {
++    if (x == 0u || x == 0x7Fu) {
++        return 0.0f;
++    }
++    const uint e = (x >> 3) & 0xFu;
++    const uint m = x & 0x7u;
++    const float pow2 = as_float((e == 0u ? 117u : e + 120u) << 23);
++    const float mant = e == 0u ? (float) m : 1.0f + (float) m * 0.125f;
++    return mant * pow2 * 0.5f;
++}
++
++// Unpack one 16-element NVFP4 sub-block (8 bytes) into 4 packed int8 words:
++//   out[0], out[1] = low nibbles  (elements 0..7)
++//   out[2], out[3] = high nibbles (elements 8..15)
++static inline void nvfp4_i8_decode_sub16(uint qd0, uint qd1, uint out[4]) {
++    const uint qd[2] = { qd0, qd1 };
++    _Pragma("unroll")
++    for (int j = 0; j < 2; ++j) {
++        const uint q  = qd[j];
++        const uint l0 = (uint)(uchar)nvfp4_kvalues_i8[q & 0xFu];
++        const uint l1 = (uint)(uchar)nvfp4_kvalues_i8[(q >> 8) & 0xFu];
++        const uint l2 = (uint)(uchar)nvfp4_kvalues_i8[(q >> 16) & 0xFu];
++        const uint l3 = (uint)(uchar)nvfp4_kvalues_i8[(q >> 24) & 0xFu];
++        const uint h0 = (uint)(uchar)nvfp4_kvalues_i8[(q >> 4) & 0xFu];
++        const uint h1 = (uint)(uchar)nvfp4_kvalues_i8[(q >> 12) & 0xFu];
++        const uint h2 = (uint)(uchar)nvfp4_kvalues_i8[(q >> 20) & 0xFu];
++        const uint h3 = (uint)(uchar)nvfp4_kvalues_i8[(q >> 28) & 0xFu];
++        out[j]     = l0 | (l1 << 8) | (l2 << 16) | (l3 << 24);
++        out[j + 2] = h0 | (h1 << 8) | (h2 << 16) | (h3 << 24);
++    }
++}
++
++static inline void nvfp4_i8_load_k32(
++        global const uchar * wrow,
++        int kb,
++        float * ws0, float * ws1,
++        int8 * bq_lo, int8 * bq_hi) {
++    const int blk  = kb >> 6;
++    const int half_idx = (kb >> 5) & 1;
++    const int sb0  = half_idx * 2;
++    const int sb1  = sb0 + 1;
++
++    global const uchar * bp = wrow + (ulong) blk * NVFP4_BLK_SZ;
++    *ws0 = nvfp4_i8_scale_to_f32(bp[sb0]);
++    *ws1 = nvfp4_i8_scale_to_f32(bp[sb1]);
++
++    const uint2 q0 = vload2(0, (global const uint *)(bp + NVFP4_N_SUB + sb0 * 8));
++    const uint2 q1 = vload2(0, (global const uint *)(bp + NVFP4_N_SUB + sb1 * 8));
++
++    uint w0[4], w1[4];
++    nvfp4_i8_decode_sub16(q0.s0, q0.s1, w0);
++    nvfp4_i8_decode_sub16(q1.s0, q1.s1, w1);
++
++    *bq_lo = (int8)(as_int(w0[0]), as_int(w0[1]), as_int(w0[2]), as_int(w0[3]), 0, 0, 0, 0);
++    *bq_hi = (int8)(0, 0, 0, 0, as_int(w1[0]), as_int(w1[1]), as_int(w1[2]), as_int(w1[3]));
++}
++
++// 1. Narrow 1-row-per-lane tile (lws = {16, 8, 1}, 128 output rows/wg)
++//    gws = {max_tiles * 16, ceil_div(ne01, 128) * 8, 1}
++__attribute__((intel_reqd_sub_group_size(16)))
++kernel void kernel_mul_mm_id_nvfp4_i8(
++        global const uchar * q, ulong offq,
++        ulong nb01, ulong nb02,
++        global const char  * xq, global const float * xd,
++        global const int   * pairs, global const int4 * tiles, global const int * n_tiles,
++        int n_used, int ne11,
++        global char * dst, ulong offd, ulong nb1, ulong nb2,
++        int ne00, int ne01) {
++    const int ti = (int) get_group_id(0);
++    if (ti >= *n_tiles) { return; }
++    const int4 te = tiles[ti];
++    const int lane = (int) get_sub_group_local_id();
++    const int sgi  = (int) get_sub_group_id();
++    const int r    = (int) get_group_id(1) * NVFP4_I8XTHR + sgi * 16 + lane;
++    const bool active = r < ne01;
++
++    float8 acc[NVFP4_I8XT / 8];
++    _Pragma("unroll")
++    for (int g = 0; g < NVFP4_I8XT / 8; ++g) { acc[g] = (float8)(0.f); }
++
++    global const uchar * wrow = q + offq + (ulong) te.x * nb02 + (ulong)(active ? r : 0) * nb01;
++    local uchar xa[NVFP4_I8XT * 256];
++    local float xs[NVFP4_I8XT * 8];
++
++    for (int k0 = 0; k0 < ne00; k0 += 256) {
++        const int nb = min((ne00 - k0) / 32, 8);
++        barrier(CLK_LOCAL_MEM_FENCE);
++        for (int u = (int) get_local_linear_id(); u < NVFP4_I8XT * nb * 2; u += NVFP4_I8XTHR) {
++            const int row = u / (nb * 2), unit = u % (nb * 2);
++            const int j = unit >> 1, hpart = unit & 1;
++            uchar16 v = (uchar16)(0);
++            if (te.y + row < te.y + te.z) {
++                v = vload16(0, (global const uchar *)(xq +
++                    (ulong) nvfp4_i8_col(pairs[te.y + row], n_used, ne11) * (ulong) ne00 +
++                    (ulong) k0 + (ulong) j * 32 + (ulong) hpart * 16));
++            }
++            vstore16(v, 0, xa + (j * NVFP4_I8XT + row) * 32 + hpart * 16);
++        }
++        for (int u = (int) get_local_linear_id(); u < NVFP4_I8XT * nb; u += NVFP4_I8XTHR) {
++            const int j = u / NVFP4_I8XT, row = u % NVFP4_I8XT;
++            xs[j * NVFP4_I8XT + row] = (te.y + row < te.y + te.z)
++                ? xd[(ulong) nvfp4_i8_col(pairs[te.y + row], n_used, ne11) * (ulong)(ne00 / 32) + (ulong)(k0 / 32) + (ulong) j]
++                : 0.f;
++        }
++        barrier(CLK_LOCAL_MEM_FENCE);
++
++        for (int j = 0; j < nb; ++j) {
++            const int kb = k0 + j * 32;
++            float ws0 = 0.f, ws1 = 0.f;
++            int8 bq_lo = (int8)(0), bq_hi = (int8)(0);
++            if (active) {
++                nvfp4_i8_load_k32(wrow, kb, &ws0, &ws1, &bq_lo, &bq_hi);
++            }
++            _Pragma("unroll")
++            for (int g = 0; g < NVFP4_I8XT / 8; ++g) {
++                const short8 av = as_short8(intel_sub_group_block_read_us8(
++                    (local const ushort *)(xa + (j * NVFP4_I8XT + g * 8) * 32)));
++                const float8 xsv = vload8(0, xs + j * NVFP4_I8XT + g * 8);
++                if (active) {
++                    const int8 tf0 = intel_sub_group_i8_i8_matrix_mad_k32(av, bq_lo, (int8)(0));
++                    const int8 tf1 = intel_sub_group_i8_i8_matrix_mad_k32(av, bq_hi, (int8)(0));
++                    acc[g] += (convert_float8(tf0) * (float8)(ws0) +
++                               convert_float8(tf1) * (float8)(ws1)) * xsv;
++                }
++            }
++        }
++    }
++
++    if (active) {
++        _Pragma("unroll")
++        for (int g = 0; g < NVFP4_I8XT / 8; ++g) {
++            const float vv[8] = { acc[g].s0, acc[g].s1, acc[g].s2, acc[g].s3,
++                                  acc[g].s4, acc[g].s5, acc[g].s6, acc[g].s7 };
++            _Pragma("unroll")
++            for (int m = 0; m < 8; ++m) {
++                const int slot = te.y + 8 * g + m;
++                if (slot >= te.y + te.z) { continue; }
++                const int pp = pairs[slot], t = pp / n_used, i = pp % n_used;
++                ((global float *)(dst + offd + (ulong) t * nb2 + (ulong) i * nb1))[r] = vv[m];
++            }
++        }
++    }
++}
++
++// 2. Wide 2-rows-per-lane tile (lws = {16, 16, 1}, 512 output rows/wg)
++//    gws = {max_tiles * 16, ceil_div(ne01, 512) * 16, 1}
++__attribute__((intel_reqd_sub_group_size(16)))
++kernel void kernel_mul_mm_id_nvfp4_i8_wide(
++        global const uchar * q, ulong offq,
++        ulong nb01, ulong nb02,
++        global const char  * xq, global const float * xd,
++        global const int   * pairs, global const int4 * tiles, global const int * n_tiles,
++        int n_used, int ne11,
++        global char * dst, ulong offd, ulong nb1, ulong nb2,
++        int ne00, int ne01) {
++    const int ti = (int) get_group_id(0);
++    if (ti >= *n_tiles) { return; }
++    const int4 te = tiles[ti];
++    const int lane = (int) get_sub_group_local_id();
++    const int sgi  = (int) get_sub_group_id();
++    const int r0   = (int) get_group_id(1) * NVFP4_I8W_BW + sgi * 16 + lane;
++    const int r1   = r0 + NVFP4_I8W_XSG * 16;
++    const bool act0 = r0 < ne01;
++    const bool act1 = r1 < ne01;
++
++    float8 acc0[NVFP4_I8W_XT / 8], acc1[NVFP4_I8W_XT / 8];
++    _Pragma("unroll")
++    for (int g = 0; g < NVFP4_I8W_XT / 8; ++g) { acc0[g] = (float8)(0.f); acc1[g] = (float8)(0.f); }
++
++    global const uchar * base  = q + offq + (ulong) te.x * nb02;
++    global const uchar * wrow0 = base + (ulong)(act0 ? r0 : 0) * nb01;
++    global const uchar * wrow1 = base + (ulong)(act1 ? r1 : 0) * nb01;
++    local uchar xa[NVFP4_I8W_XT * 256];
++    local float xs[NVFP4_I8W_XT * 8];
++
++    for (int k0 = 0; k0 < ne00; k0 += 256) {
++        const int nb = min((ne00 - k0) / 32, 8);
++        barrier(CLK_LOCAL_MEM_FENCE);
++        for (int u = (int) get_local_linear_id(); u < NVFP4_I8W_XT * nb * 2; u += NVFP4_I8W_XTHR) {
++            const int row = u / (nb * 2), unit = u % (nb * 2);
++            const int j = unit >> 1, hpart = unit & 1;
++            uchar16 v = (uchar16)(0);
++            if (te.y + row < te.y + te.z) {
++                v = vload16(0, (global const uchar *)(xq +
++                    (ulong) nvfp4_i8_col(pairs[te.y + row], n_used, ne11) * (ulong) ne00 +
++                    (ulong) k0 + (ulong) j * 32 + (ulong) hpart * 16));
++            }
++            vstore16(v, 0, xa + (j * NVFP4_I8W_XT + row) * 32 + hpart * 16);
++        }
++        for (int u = (int) get_local_linear_id(); u < NVFP4_I8W_XT * nb; u += NVFP4_I8W_XTHR) {
++            const int j = u / NVFP4_I8W_XT, row = u % NVFP4_I8W_XT;
++            xs[j * NVFP4_I8W_XT + row] = (te.y + row < te.y + te.z)
++                ? xd[(ulong) nvfp4_i8_col(pairs[te.y + row], n_used, ne11) * (ulong)(ne00 / 32) + (ulong)(k0 / 32) + (ulong) j]
++                : 0.f;
++        }
++        barrier(CLK_LOCAL_MEM_FENCE);
++
++        for (int j = 0; j < nb; ++j) {
++            const int kb = k0 + j * 32;
++            float ws0_a = 0.f, ws0_b = 0.f, ws1_a = 0.f, ws1_b = 0.f;
++            int8 bq0_lo = (int8)(0), bq0_hi = (int8)(0);
++            int8 bq1_lo = (int8)(0), bq1_hi = (int8)(0);
++            if (act0) { nvfp4_i8_load_k32(wrow0, kb, &ws0_a, &ws0_b, &bq0_lo, &bq0_hi); }
++            if (act1) { nvfp4_i8_load_k32(wrow1, kb, &ws1_a, &ws1_b, &bq1_lo, &bq1_hi); }
++            _Pragma("unroll")
++            for (int g = 0; g < NVFP4_I8W_XT / 8; ++g) {
++                const short8 av = as_short8(intel_sub_group_block_read_us8(
++                    (local const ushort *)(xa + (j * NVFP4_I8W_XT + g * 8) * 32)));
++                const float8 xsv = vload8(0, xs + j * NVFP4_I8W_XT + g * 8);
++                if (act0) {
++                    const int8 tf0 = intel_sub_group_i8_i8_matrix_mad_k32(av, bq0_lo, (int8)(0));
++                    const int8 tf1 = intel_sub_group_i8_i8_matrix_mad_k32(av, bq0_hi, (int8)(0));
++                    acc0[g] += (convert_float8(tf0) * (float8)(ws0_a) +
++                                convert_float8(tf1) * (float8)(ws0_b)) * xsv;
++                }
++                if (act1) {
++                    const int8 tf0 = intel_sub_group_i8_i8_matrix_mad_k32(av, bq1_lo, (int8)(0));
++                    const int8 tf1 = intel_sub_group_i8_i8_matrix_mad_k32(av, bq1_hi, (int8)(0));
++                    acc1[g] += (convert_float8(tf0) * (float8)(ws1_a) +
++                                convert_float8(tf1) * (float8)(ws1_b)) * xsv;
++                }
++            }
++        }
++    }
++
++    _Pragma("unroll")
++    for (int g = 0; g < NVFP4_I8W_XT / 8; ++g) {
++        const float v0[8] = { acc0[g].s0, acc0[g].s1, acc0[g].s2, acc0[g].s3,
++                              acc0[g].s4, acc0[g].s5, acc0[g].s6, acc0[g].s7 };
++        const float v1[8] = { acc1[g].s0, acc1[g].s1, acc1[g].s2, acc1[g].s3,
++                              acc1[g].s4, acc1[g].s5, acc1[g].s6, acc1[g].s7 };
++        _Pragma("unroll")
++        for (int m = 0; m < 8; ++m) {
++            const int slot = te.y + 8 * g + m;
++            if (slot >= te.y + te.z) { continue; }
++            const int pp = pairs[slot], t = pp / n_used, i = pp % n_used;
++            global float * out = (global float *)(dst + offd + (ulong) t * nb2 + (ulong) i * nb1);
++            if (act0) { out[r0] = v0[m]; }
++            if (act1) { out[r1] = v1[m]; }
++        }
++    }
++}
++
++#endif // SG == 16

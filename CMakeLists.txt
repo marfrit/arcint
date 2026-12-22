@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(arcint VERSION 1.9.6 LANGUAGES CXX)
+project(arcint VERSION 1.9.7 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -772,6 +772,18 @@ if(ARCINT_TESTS)
 
   # contrib/llama.cpp/apply-series.sh's byte order (GitHub issue #6), device-free; its locale case
   # runs where en_US.UTF-8 is installed and is skipped (not failed) on a C-locale host
+  # the switches 1.9.7 adds ship off (source text, device-free) and the drafts directory is indexed
+  # (this block sits above the find_package(Python3) of the tools, so the two cells run by their own
+  # path, as patch-series-order and patch-attribution beside them do)
+  add_test(NAME new-switch-defaults
+           COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_new_switch_defaults.py")
+  set_tests_properties(new-switch-defaults PROPERTIES LABELS unit)
+  add_test(NAME drafts-index
+           COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_drafts_index.py")
+  set_tests_properties(drafts-index PROPERTIES LABELS unit)
+
   add_test(NAME patch-series-order
            COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_patch_series_order.py")

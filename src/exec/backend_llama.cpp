@@ -534,6 +534,18 @@ private:
     const llama_vocab* v_;
 };
 
+// ARCINT_SPEC_TOPK: verify logits top-k on the device (off until the card's CHECK arm passes; an
+// explicit 0 keeps the full rows). ARCINT_SPEC_TOPK_CHECK: also read the full rows and compare the
+// device candidate pairs against the host top-k, tolerance 0.
+static bool spec_topk_on() {
+    static const bool on = [] { const char * e = std::getenv("ARCINT_SPEC_TOPK"); return e != nullptr ? std::atoi(e) != 0 : false; }();
+    return on;
+}
+static bool spec_topk_check() {
+    static const bool on = [] { const char * e = std::getenv("ARCINT_SPEC_TOPK_CHECK"); return e != nullptr && std::atoi(e) != 0; }();
+    return on;
+}
+
 class LlamaBackend final : public Backend {
     // A context checkpoint (--llama-checkpoints): what a lane holds after
     // n_tokens tokens
@@ -3201,6 +3213,21 @@ private:
         prepare_think_mask(in, sampler);
         prepare_loop_guard(in, sampler);
         const auto tool_grammar = prepare_tool_grammar(in, prompt, sampler);
+        // the verify logits top-k on the device: a clean sampler on one DFlash lane, k pairs a row
+        bool use_topk = false;
+        int  topk_k   = 0;
+        const bool topk_on    = spec_topk_on();
+        const bool topk_check = spec_topk_check();
+        std::string topk_reason = "env off";
+        if (topk_on && spec_ && dflash_) {
+            if (lanes_ != 1) topk_reason = "multi-lane";
+            else if (!sampler.topk_request_eligible()) topk_reason = "sampler not eligible";
+            else { use_topk = true; topk_k = sampler.topk_request_k(); topk_reason = "on"; }
+        }
+        if (spec_) {
+            llama_set_logits_topk(ctx_, use_topk ? topk_k : 0);
+            llama_set_logits_topk_check(ctx_, use_topk && topk_check);
+        }
         std::vector<int>&  have = slot_tokens_[static_cast<size_t>(seq)];
         std::vector<float> rows;   // the verified rows' logits
 
@@ -3340,18 +3367,30 @@ private:
             }
             prev_trace_start = t_start;
             double t_propose_s = 0.0, t_verify_s = 0.0;   // the round's halves, out of the step's block
+            // the device's candidate pairs, out of the step's block: the walk reads them after the lock
+            std::vector<float>   pair_vals;
+            std::vector<int32_t> pair_ids;
+            int                  pair_k = 0;
             {
                 // the step, with the other lanes' steps that are ready: one draft
                 // step for all, then one target decode for all the verifies
                 // (llama.cpp's server drafts and batches its slots the same way);
                 // the rows leave the context under the lock, before another
                 // decode overwrites them
-                StepReq req{ seq, id_last, have.size(), n_max, &draft, &batch, &rows, &probs };
+                StepReq req{ seq, id_last, have.size(), n_max, &draft, &batch, &rows, &probs,
+                             false, 0, 0.0, 0.0, false, 0, {}, {} };
+                req.topk   = use_topk && n_max > 0;   // a one-row verify has no top-k graph result
+                req.topk_k = topk_k;
                 if (step_combined(req) != 0) throw std::runtime_error("llama_decode failed during verify");
                 stats.draft_propose_seconds += req.t_propose;
                 stats.draft_verify_seconds += req.t_verify;
                 t_propose_s = req.t_propose;
                 t_verify_s  = req.t_verify;
+                if (req.topk) {
+                    pair_k   = req.topk_k;
+                    pair_vals = std::move(req.kval);
+                    pair_ids  = std::move(req.kids);
+                }
                 // the round's decision and its rows: step_combined copies every row of the verify batch to
                 // the host (the walk reads them all), one batch of 1 + the drafts a lane. The card's argmax
                 // answers one row only, so a verify round is not a fast-path candidate here (ARCINT_GREEDY_DEVICE)
@@ -3400,17 +3439,19 @@ private:
                 const Sampler::EffectiveRow wr = sampler.effective_row();
                 wd.stochastic = wr.temperature > 0.0f && wr.top_k != 1;
             }
+            const auto walk_is_stop = [&](int tok) { return is_stop(in.sampler, tok); };
+            const auto walk_emit = [&](int tok, std::string& piece) {
+                const auto t_emit = clock_type::now();
+                piece             = tokenizer_->decode_one(tok);
+                const Control ctl = on_piece(piece, tok);
+                emit_s += seconds_since(t_emit);
+                return ctl;   // the walk observes (tok, piece) once
+            };
             const auto t_walk = clock_type::now();
-            const VerifyWalk w = walk_verify(
-                rows.data(), batch.size(), n_vocab_, draft, sampler, budget,
-                [&](int tok) { return is_stop(in.sampler, tok); },
-                [&](int tok, std::string& piece) {
-                    const auto t_emit = clock_type::now();
-                    piece             = tokenizer_->decode_one(tok);
-                    const Control ctl = on_piece(piece, tok);
-                    emit_s += seconds_since(t_emit);
-                    return ctl;   // the walk observes (tok, piece) once
-                });
+            const VerifyWalk w = pair_k > 0
+                ? walk_verify_k(pair_vals.data(), pair_ids.data(), batch.size(), static_cast<size_t>(pair_k),
+                                n_vocab_, draft, sampler, budget, walk_is_stop, walk_emit)
+                : walk_verify(rows.data(), batch.size(), n_vocab_, draft, sampler, budget, walk_is_stop, walk_emit);
             stats.decode_emit_seconds += emit_s;
             stats.decode_sample_seconds += seconds_since(t_walk) - emit_s;
             stats.completion_tokens += w.emitted;
@@ -3512,6 +3553,19 @@ private:
                 log::warn("dflash", "lane %d: feature device CHECK: %llu rows compared against the host extraction, "
                           "%llu mismatches (tolerance 0)", seq,
                           static_cast<unsigned long long>(cr), static_cast<unsigned long long>(cm));
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            const uint64_t cr = verify_topk_rows_, cd = verify_topk_diffs_, ct = verify_topk_ties_, fr = verify_full_rows_;
+            verify_topk_rows_ = verify_topk_diffs_ = verify_topk_ties_ = verify_full_rows_ = 0;
+            if (cr > 0)
+                log::warn("spec", "lane %d: verify top-k CHECK: %llu rows compared against the host top-k, "
+                          "%llu differences (tolerance 0), %llu rows with a tie at the cut", seq,
+                          static_cast<unsigned long long>(cr), static_cast<unsigned long long>(cd),
+                          static_cast<unsigned long long>(ct));
+            if (topk_on && fr > 0)
+                log::warn("spec", "lane %d: verify logits fallback: %llu full rows read off the host (top-k off: %s)", seq,
+                          static_cast<unsigned long long>(fr), topk_reason.c_str());
         }
         log_expert_cache(seq);
         // 0129p: the request's end (a served request is not ended by seq_rm: the cache keeps
@@ -3896,6 +3950,10 @@ private:
         bool                done    = false;
         int                 rc      = 0;
         double              t_propose = 0.0, t_verify = 0.0;
+        bool                topk   = false;   // the verify logits readback uses the device top-k pairs
+        int                 topk_k = 0;
+        std::vector<float>   kval;            // [batch rows x k] values, sorted descending a row
+        std::vector<int32_t> kids;            // the matching ids
     };
 
     // a lane enters or leaves its decode loop; a leader waiting for it stops
@@ -3982,11 +4040,46 @@ private:
                     size_t off = 0;
                     for (StepReq* q : qs) {
                         const size_t n = q->batch->size();
-                        q->rows->resize(n * n_vocab_);
-                        for (size_t i = 0; i < n; ++i) {
-                            const float* l = llama_get_logits_ith(ctx_, static_cast<int32_t>(off + i));
-                            if (l == nullptr) return -1;
-                            std::copy(l, l + n_vocab_, q->rows->begin() + static_cast<long>(i * n_vocab_));
+                        if (q->topk) {
+                            const int k = q->topk_k;
+                            q->kval.resize(n * k);
+                            q->kids.resize(n * k);
+                            std::vector<float>   tv(k);
+                            std::vector<int32_t> ti(k);
+                            for (size_t i = 0; i < n; ++i) {
+                                if (!llama_get_logits_topk(ctx_, static_cast<int32_t>(off + i), tv.data(), ti.data())) return -1;
+                                std::vector<int> ord(k);
+                                for (int a = 0; a < k; ++a) ord[a] = a;
+                                std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return tv[a] > tv[b]; });
+                                for (int a = 0; a < k; ++a) {
+                                    q->kval[i * k + a] = tv[ord[a]];
+                                    q->kids[i * k + a] = ti[ord[a]];
+                                }
+                                if (spec_topk_check()) {
+                                    const float* row = llama_get_logits_ith(ctx_, static_cast<int32_t>(off + i));
+                                    if (row == nullptr) return -1;
+                                    std::vector<llama_token_data> sel(k);
+                                    llama_top_k_from_logits(row, static_cast<int32_t>(n_vocab_), k, sel.data());
+                                    ++verify_topk_rows_;
+                                    bool diff = false;
+                                    for (int a = 0; a < k; ++a)
+                                        if (std::memcmp(&q->kval[i * k + a], &sel[a].logit, sizeof(float)) != 0 ||
+                                            q->kids[i * k + a] != sel[a].id) diff = true;
+                                    if (diff) ++verify_topk_diffs_;
+                                    const float cut = sel[k - 1].logit;
+                                    int nt = 0;
+                                    for (size_t v = 0; v < n_vocab_; ++v) if (row[v] == cut) ++nt;
+                                    if (nt > 1) ++verify_topk_ties_;
+                                }
+                            }
+                        } else {
+                            q->rows->resize(n * n_vocab_);
+                            for (size_t i = 0; i < n; ++i) {
+                                const float* l = llama_get_logits_ith(ctx_, static_cast<int32_t>(off + i));
+                                if (l == nullptr) return -1;
+                                std::copy(l, l + n_vocab_, q->rows->begin() + static_cast<long>(i * n_vocab_));
+                                ++verify_full_rows_;
+                            }
                         }
                         off += n;
                     }
@@ -4128,6 +4221,7 @@ private:
     }
 
     long greedy_device_rows_ = 0;   // ARCINT_GREEDY_DEVICE: draws that needed the row after all
+    uint64_t verify_topk_rows_ = 0, verify_topk_diffs_ = 0, verify_topk_ties_ = 0, verify_full_rows_ = 0;
     long greedy_device_draws_ = 0, greedy_device_mismatch_ = 0;
 
     // One embedding decode of n tokens of `seq` at positions [pos, pos + n):

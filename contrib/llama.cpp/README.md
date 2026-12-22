@@ -16098,22 +16098,116 @@ fusions and two model fixes, and four levers of the speculative verify of a deco
 - 0580-opencl-verify-levers-flat-mc-concat-gdn-rs-intel.patch: four levers of a speculative verify, each behind its
   own switch: the flat q8_0 product's multi-column form (`GGML_OPENCL_MV_Q8_FLAT_MC`, default 0, so a start names the
   columns a launch, with the `_GRF` sibling and the `_CHECK` gate) and the rowsplit form on top of it (0581); the CONCAT small-copy threshold
-  (`GGML_OPENCL_CONCAT_SMALL_MAX`, default 1048576 elements); the rs_replay form of `GATED_DELTA_NET` on the Intel
-  generation kernel (`GGML_OPENCL_GDN_RS_INTEL`, default on: a verify's pending tokens at K = 1, one to eight tokens,
-  gathered mode, a shared q/k layout — its sums are the generation kernel's, the plain decode step's, not
-  `kernel_gated_delta_net`'s); and `GGML_OPENCL_MOE_UNIQ_LOG`, which reads the expert ids back and counts the distinct
-  experts against the (row, expert) pairs. The TAKEN lines of the first three name the resolved default at every load.
-  `code`.
-- 0581-opencl-rowsplit-mc.patch: `GGML_OPENCL_MV_Q8_ROWSPLIT_MC` (default 1): a product whose one-column form sums K in
+  (`GGML_OPENCL_CONCAT_SMALL_MAX`, default 16384 elements: the patch shipped the 64-fold 1048576 first and a card
+  window then priced the limit, which is why the measured 16384 is the value that ships and the wide one is the
+  opt-in); the rs_replay form of `GATED_DELTA_NET` on the Intel generation kernel (`GGML_OPENCL_GDN_RS_INTEL`,
+  default off, =1 enables: a verify's pending tokens at K = 1, one to eight tokens, gathered mode, a shared q/k
+  layout — its sums are the generation kernel's, the plain decode step's, not `kernel_gated_delta_net`'s, and that
+  difference has no byte-exactness or KL row on the served path, which is why the switch ships off); and
+  `GGML_OPENCL_MOE_UNIQ_LOG`, which reads the expert ids back and counts the distinct experts against the (row,
+  expert) pairs. The TAKEN line of the flat product, of the CONCAT threshold and of the rs form names the value each
+  resolved when its variable is set; unset, the first is 0, the second 16384 and the third off, and the rs kernels
+  are not built at all. `code`.
+- 0581-opencl-rowsplit-mc.patch: `GGML_OPENCL_MV_Q8_ROWSPLIT_MC` (default 0, `1` enables it: the identity of its sums
+  is recorded at the kernel and not on the served path, so it ships off): a product whose one-column form sums K in
   slices runs `kernel_mul_mv_q8_0_f32_rowsplit_mc` at that slice count, so a column's sums are the one-column rowsplit
   kernel's rather than the per-column flat kernel's; the slice count is the one-column form's own (whole 4-block steps
   a slice), and under `GGML_OPENCL_MV_Q8_FLAT_MC_CHECK` the reference of the compare is the rowsplit kernel a column.
   `code`.
-- 0582-opencl-fewq-exact-and-fewq-scope.patch: `GGML_OPENCL_FEWQ_EXACT` (default 1, `0` off): a Q8_0 weight times 2..16
-  f32 columns does not take the int8 few-column product, whose activation is quantized, but the f32-activation matvec,
-  whose per-column sums are the one-column kernel's — `1` with the multi-column flat kernel, up to 8 columns a launch
+- 0582-opencl-fewq-exact-and-fewq-scope.patch: `GGML_OPENCL_FEWQ_EXACT` (default 0, off; `1` or `2` the opt-in): a
+  Q8_0 weight times 2..16 f32 columns does not take the int8 few-column product, whose activation is quantized, but
+  the f32-activation matvec, whose per-column sums are the one-column kernel's — `1` with the multi-column flat
+  kernel, up to 8 columns a launch
   and the weights read once a launch, `2` with the flat kernel as `GGML_OPENCL_FEWQ=0` runs it, a weight pass a
   column; the other three types keep the int8 product. And `GGML_OPENCL_FEWQ_SCOPE=verify`: the int8 product is
   declined for every type in a graph the producer states as a prompt's (the prefill phase, short tail chunks
   included), every other graph — a verify is a decode-phase graph — keeps it. `TAKEN ... path=fewq-exact` names the
   resolved value when the variable is set. `code`.
+
+- 0587-ggml-paged-attention-is-the-page-table.patch: `GGML_OP_FLASH_ATTN_EXT` is paged when
+  `ggml_flash_attn_ext_set_pages()` made it paged - the page size parameter above 0 and a table present - and not
+  when `src[5]` happens to be non-null. One predicate, `ggml_flash_attn_ext_is_paged()`, answers it for
+  `ggml_flash_attn_ext_n_kv()`, the CPU plan (which reserved the gather space for a row list), the paged wrapper
+  (which gathered from a table that was not one, and cleared `src[5]` under the attention that reads it) and the
+  OpenCL backend's split decline and paged shape check. Gate: the CPU reproducer `tests/test_unified_kv_0119.sh`
+  (a non-paged op with `src[5]` filled, then the unified-KV embedding cosine at `-np 1` against `-np 2`), which
+  needs a llama.cpp build and an embedding model and therefore runs by hand, not in the device-free ladder. `code`.
+- 0588-llama-verify-logits-topk.patch: `llama_set_logits_topk(ctx, k)` makes a verify decode (every token an output,
+  one batch) append `ggml_top_k_ordered` and the gather of those ids to the target graph, and hand the k (value, id)
+  pairs of every row out as graph results: `llama_get_logits_topk` copies one row's pairs, 20 a row, 640 B a round
+  at k = 3, instead of the full 3.79 MB of four rows. The full-row read is skipped when the pairs are the result;
+  `llama_set_logits_topk_check` keeps the rows for a compare, and a reorder of the output rows swaps the pair
+  buffers with them. k <= 1024, 0 off, and a one-row batch, an embeddings context or a logits tensor that is not
+  the whole vocabulary keep today's path. The caller's switch is `ARCINT_SPEC_TOPK` (arcint's serving code, off).
+  `code`.
+- 0590-opencl-get-tensor-async-hook.patch: the OpenCL interface's own `get_tensor_async` slot, filled through the
+  batch entry patch 0502 added, with one tensor - so a caller that reads one row stops falling back to a
+  synchronize and a blocking read in ggml-backend.cpp. `GGML_OPENCL_GET_TENSOR_ASYNC=1` enables it, unset is
+  today's two steps (a range that is not the whole tensor keeps them too), and
+  `GGML_OPENCL_GET_TENSOR_ASYNC_CHECK=1` reads the range both ways once a process and warns with the byte count and
+  the differing reads (tolerance 0). Off until a card row prices the read. `code`.
+- 0591-llama-sampled-ids-read-async.patch: a decode's sampled ids take the logits' route (0502): one call into the
+  backend's batch entry when the tensor is the whole I32 row buffer, and the result marked pending so the sampler's
+  synchronize is the one wait. `LLAMA_SAMPLED_IDS_READ_ASYNC=1` is the switch and unset is the interface call, i.e.
+  today's path. `code`.
+- 0597-opencl-ngpt-slerp-in-local-memory.patch: 0114's nGPT residual update reads `x`, `a` and `w` in three passes and recomputes `t` in the
+  third; at 2560 columns a row's `t` is 10 KiB of float4, so a work-group keeps it - the same statements in the same order, the third global
+  read and its recomputation gone, the output the base kernel's byte for byte. `GGML_OPENCL_NGPT_SLERP_SLM` (default 0) takes it for a row that
+  fits the local memory beside the sub-group sums, the base kernel otherwise; `GGML_OPENCL_NGPT_SLERP_SLM_CHECK=1` compares the two (tolerance 0,
+  `NGPTSLM-CHECK`, abort on a difference). The `NGPT_SLERP` cases of 0114 carry the gate (256 and 2560 columns, 1..512 rows, alpha-first,
+  in-place) and 0597 adds the 16384-column row that must decline the local-memory form. `code`.
+- 0599-opencl-nvfp4-get-rows.patch: `GGML_TYPE_NVFP4` GET_ROWS had no OpenCL kernel and was read on the CPU (the DSpark drafter's markov weights are exactly
+- `0601-opencl-nvfp4-mul-mat.patch`: NVFP4 `MUL_MAT` (SG16 matvec + tiled BM32/BN16/BK64 GEMM) and `MUL_MAT_ID` (SG16 routed matvec) behind `GGML_OPENCL_NVFP4_MM=1` (default off; `_CHECK=1` compares GEMM vs matvec). Compiled clean for BMG; card row owed.
+- `0602-opencl-nvfp4-int8-dpas.patch`: Exact, lossless SG16 int8 XMX DPAS `MUL_MAT_ID` for NVFP4 (`mul_mm_nvfp4_i8.cl`, narrow + 2-row-per-lane wide) behind `GGML_OPENCL_NVFP4_I8=1` / `_WIDE=1` (default off; `_CHECK=1` vs `0601` matvec). Compiled clean for BMG; card row owed.
+- `0603-opencl-mxfp4-mul-mm.patch`: Intel SG16 `MXFP4` tiled `MUL_MAT` and `MUL_MAT_ID` GEMMs (`mul_mm_mxfp4.cl`) behind `GGML_OPENCL_MXFP4_MM=1` (default off; test-backend-ops cases included). Compiled clean for BMG; card row owed.
+- `0604-opencl-q4_0-id-i8.patch`: Exact, lossless SG16 int8 XMX DPAS `MUL_MAT_ID` for `Q4_0` SoA planes (`mul_mm_id_q4_0_i8.cl`, narrow + 2-row-per-lane wide) behind `GGML_OPENCL_Q4_0_ID_I8=1` / `_WIDE=1` (default off; test-backend-ops cases included). Compiled clean for BMG; card row owed.
+  that type). The kernel decodes a 64-value block as `dequantize_row_nvfp4` does - four UE4M3 sub-block scales, the low nibble the first half of a
+  sub-block and the high nibble the second, `kvalues_fp4`'s magnitudes and `ggml_ue4m3_to_fp32`'s two zeros and half. Every drawn row reads the id
+  tensor's three dimensions and strides (the batch's first and third share the z extent) and every destination slice its own strides.
+  `GGML_OPENCL_GET_ROWS_NVFP4` (default 0) is the switch, read once; a work-group spans a bounded power-of-two of blocks. The route answer is the
+  pure function the device-free cell pins, and test-backend-ops' NVFP4 cases compare against the CPU reference. **Measured on the B70**: with the switch
+  on all 10 NVFP4 GET_ROWS cases pass; unset keeps the CPU route. `code`, `measured-here`.
+- 0592-opencl-q4k-int8-expert-tile.patch: Q4_K's expert product on the SG16 int8 XMX tile: the codes enter the signed int8 DPAS verbatim ([0, 15]) and the
+  `-dmin*m*xsum` term is carried exactly by the per-32 activation sums the new quantizer emits. It is its own arm, asked for by
+  `GGML_OPENCL_KQ_MM_ID_Q4K_I8=1`, and it wins over the other expert arms for that launch - 0103's SG8 int8 tile cannot run on an SG16 device, so the fp16
+  tile is what it is measured against; unset, every arm runs as before. The gate is test-backend-ops' Q4_K `MUL_MAT_ID` cases against the CPU reference;
+  `_CHECK=1` reports the two arms' spread on the same route as a card measurement. **Measured on the B70**: the first head-to-head fired and failed 19
+  of 145 cases (ERR ~1.28 big shapes, ~0.012 k=256) and its check arm hung; host-dispatch defects (tile grid, skipped-row zero, check buffers,
+  quantizer grid) were corrected. Re-measured: all arms pass 146/146, `_CHECK` completes (Q4KI8-CHECK max_abs 0.13-0.50, a measurement). Timing
+  Qwen4-35B-A3B pp512/tg128: default 2757.17/106.32, `KQ_RL=0` fp16 2799.55/103.97, `KQ_RL=0` + `Q4K_I8=1` 2721.08/103.87 t/s - correct but 2.8-3.2 %
+  slower on prefill and equal on decode, so the existing fp16 path is kept, the arm stays off and is not pursued for 1.9.7. It needs `KQ_RL=0` under the
+  shipped default to take a Q4_K tensor. The first failure record is superseded. `measured-here` + `code`.
+- 0596-opencl-f32-wide-k-tile.patch: an F32xF32 tile for a wide K and many columns (the MTP head's router, K 2,560 at 512 rows and 16+ columns), BM 64 /
+  BN 64 / BK 16 with A and B staged in local memory and the K accumulation in the `l4_lm` tile's order. `GGML_OPENCL_F32MM_K2560` (default 0) is the
+  switch; `_CHECK=1` reports both arms' spread as a measurement, and the gate is test-backend-ops' K 2,560 cases against the CPU reference. `code`.
+- 0593-opencl-q4k-unrolled-matvec.patch: Q4_K's 1-token expert matvec with the super-block count a compile-time constant (8), so the blocks unroll;
+  its own build of the same source, the same statements and order as `mv_q45_K`'s Q4_K loop (bit for bit). `GGML_OPENCL_KQ_ID_Q4K_UNROLL=1`
+  builds and takes it for a stored-order Q4_K tensor at one token and K 2,048 that the row-lane order and the fused weighted sum have not taken - under the
+  shipped `KQ_RL` default that needs `KQ_RL=0` for a gate/up product; the gate is test-backend-ops' one-token case (8 experts, 8 slots, 512 rows, K
+  2,048) against the CPU reference. `code`.
+- 0594-opencl-iq3s-wide-tile.patch: IQ3_S's prompt arm on 0190's wide int8 tile (512-column band, two columns a lane): the narrow IQ3_S kernel's decode on
+  the wide tile's staging, DPAS and stores. `GGML_OPENCL_MUL_MM_ID_IQ3_S_WIDE` (default 0) takes it after the narrow arm's own gates; the wide program builds
+  when the shared `GGML_OPENCL_KQ_MM_ID_I8_WIDE` or this switch asks, so IQ4_NL's arm is not moved. Gate: test-backend-ops' four IQ3_S cases at 640 rows,
+  K 2560, 512 and 2,048 tokens against the CPU reference. `code`.
+- 0595-opencl-iq3s-2d-expert-arm.patch: IQ3_S on 0267's route-packed 2D-block expert arm: the narrow IQ3_S super-block decode inside the 2D loop's macros.
+  `GGML_OPENCL_MUL_MM_ID_IQ3_S_2D` (default 0) is the switch; K a multiple of 256 and rows a multiple of 16, stored planes only, the i8 arm's own
+  gates; with the switch on the program also carries the grid table the decode reads. Gate: test-backend-ops' IQ3_S case at 1,536 rows, K 2,560,
+  128 experts, 64 tokens against the CPU reference. `code`.
+- 0598-opencl-hc-decode-fusions.patch: two opt-in HC decode fusion launches. `GGML_OPENCL_HC_POST_RINV=1` runs SIGMOID -> SCALE ->
+  DSV4_HC_POST -> RMS_NORM -> MUL on one token as one launch: the combined stream written once, its squared sum reduced
+  in `kernel_rms_norm_mul`'s own lanes and slots (the same in-place overlap rule as the row form), the inverse RMS folded into
+  the grouped norm. `GGML_OPENCL_HC_PRE_Q8_1=1` runs the Q8_0 HC up projection and gated pre-mix with the following K-quant
+  product's q8_1 activation quantized in the same launch, block for block: `kernel_quantize_q8_1_sg`'s statements in its own
+  order (codes, residual codes, both scales, the sum), written into the `kq_q8` buffers the matvec already reads, SG16 only.
+  Both default off, both with a `_CHECK=1` byte gate against the base launches (`HCPOSTRINV-CHECK`, `HCPREQ8-CHECK`, abort on
+  a difference); catalogue rows `hc_post_rinv` and `hc_pre_q8_1`, gate is `test-backend-ops` `DSV4_HC_POST` (one token,
+  2048 and 128 columns) and `DSV4_HC_PRE` (Q8_0 up, Q6_K product, 256 columns) against the CPU reference. `code`.
+- 0600-opencl-dflash-walk.patch: DFlash2's lattice walk on the device, two-sided with the serving edit. The OpenCL backend builds
+  `kernel_dflash_walk` (one work-group a draft lane, 16-wide sub-group: argmax of the previous pick's transition row, lowest
+  index on ties, the p_min softmax mass stop, at most n_max_arr/max_draft picks) and exports the proc
+  `ggml_backend_opencl_dflash_walk`; the pinned llama.cpp grows `llama_dflash_walk_dev`, which waits the h_nextn write event
+  and calls the proc over `h_nextn_dev` with only beg/n_max in and drafted ids/counts back (`DFLASHWALK-TAKEN`). Precondition
+  `top_k + top_k^2 <= stride`, block rows inside the buffer; returns false otherwise and the caller keeps the host walk.
+  `ARCINT_DFLASH_WALK` (default 0) is the serving switch, `ARCINT_DFLASH_WALK_CHECK=1` compares the ids with the host walk on
+  the same rows at tolerance 0 (`DFLASHWALK-CHECK`, abort on a difference). Gate: `test-opencl-dflash-walk` over a device
+  lattice against the host rule (greedy, budget, p_min, ties, skipped lane, precondition and row-bound refusals). `code`.
