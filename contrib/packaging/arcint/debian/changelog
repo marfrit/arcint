@@ -1,3 +1,23 @@
+arcint (1.9.7-1) trixie; urgency=medium
+
+  * FIX (llama): paged FLASH_ATTN_EXT predicate (0587): an op is paged when
+    ggml_flash_attn_ext_set_pages() made it paged, not when src[5] happens to be
+    non-null (n_kv, the CPU plan's gather reservation, the paged gather and the
+    OpenCL split decline).
+  * NEW (OpenCL, default off): the one-token Q4_K unroll (0593), the IQ3_S wide
+    (0594) and 2D (0595) expert arms, the F32 wide-K tile (0596), the nGPT slerp
+    in local memory (0597), the two hc decode fusions (0598), NVFP4 GET_ROWS
+    (0599), the DFlash2 lattice walk (0600), the NVFP4 (0601, 0602), MXFP4 (0603)
+    and Q4_0 (0604) kernels; each has a byte gate and test-backend-ops cases.
+  * DEFAULT (serving): verify logits top-k (0588), the async get_tensor hook
+    (0590) and the sampled-ids async read (0591) ship off; the Q4_K SG16 expert
+    tile (0592) ships off: on the B70 it passes all 146 cases against the CPU
+    reference but is slower than the fp16 tile, so it is not pursued.
+  * The 1.9.6 defaults (the three prefill levers on, the nine decode levers on
+    as a set, FEWQ_EXACT 0, flat-mc 0) are unchanged.
+
+ -- Markus Fritsche <mfritsche@reauktion.de>  Tue, 22 Dec 2026 04:30:00 +0100
+
 arcint (1.9.6-1) trixie; urgency=medium
 
   * DEFAULT (OpenCL): GGML_OPENCL_FEWQ_EXACT is 0: a Q8_0 weight times 2..16
