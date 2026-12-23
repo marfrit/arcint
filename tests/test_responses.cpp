@@ -2463,12 +2463,17 @@ TEST(responses_token_mode_request_maps_its_three_fields) {
     CHECK(out.chat.stream);
 }
 
-TEST(responses_token_mode_input_ids_is_accepted_then_refused) {
-    // D1: the field is part of the schema (no "not a field" refusal), but the
-    // served path refuses it until W6f — a clear sentence, not a dropped field.
+TEST(responses_token_mode_input_ids_is_accepted_and_served) {
+    // arcint.input_ids is now accepted and served directly as prompt_ids.
+    ResponseRequest out;
     json b = token_body(kHashA, kHashB);
     b["arcint"]["input_ids"] = json::array({1, 2, 3});
-    check_refusal(b, "unsupported_parameter", "arcint.input_ids", "input_ids before W6f");
+    auto err = api::parse_response_request(b, out);
+    CHECK(!err.has_value());
+    if (err.has_value()) return;
+    CHECK_EQ(out.input_ids.size(), size_t(3));
+    CHECK_EQ(out.input_ids[0], 1);
+    CHECK_EQ(out.input_ids[2], 3);
 }
 
 TEST(responses_token_mode_requires_a_stream) {

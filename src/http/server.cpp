@@ -331,7 +331,7 @@ void HttpServer::Impl::route() {
                                  {"Access-Control-Expose-Headers", api::kRequestIdHeader}});
         svr->Options(R"(.*)", [](const httplib::Request&, httplib::Response& res) {
             res.status = 204;
-            res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+            res.set_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
             res.set_header("Access-Control-Allow-Headers",
                            std::string("Authorization, Content-Type, ") + api::kRequestIdHeader);
             res.set_header("Access-Control-Max-Age", "86400");
@@ -522,6 +522,115 @@ void HttpServer::Impl::route() {
 
 
 
+    // GET /v1/responses/snapshots: list active/persisted snapshots.
+    svr->Get("/v1/responses/snapshots", [this](const httplib::Request&, httplib::Response& res) {
+        if (!ctx.responses) {
+            send_json(res, 200, json{{"object", "list"}, {"data", json::array()}});
+            return;
+        }
+        json data = json::array();
+        for (const api::SnapshotInfo& info : ctx.responses->list_snapshots())
+            data.push_back(api::snapshot_info_json(info));
+        send_json(res, 200, json{{"object", "list"}, {"data", std::move(data)}});
+    });
+
+    // POST /v1/responses/{id}/snapshot: pin (and optionally capture KV + persist)
+    // a stored response so LRU/TTL eviction will not drop it.
+    svr->Post(R"(/v1/responses/([^/]+)/snapshot)", [this](const httplib::Request& req,
+                                                          httplib::Response& res) {
+        const std::string id = req.matches[1];
+        if (!ctx.responses) {
+            send_json(res, 404, api::responses_error(
+                "no snapshot route without a response store: this process keeps none",
+                "not_found", "response_not_found"));
+            return;
+        }
+        bool capture_kv = true;
+        if (!req.body.empty()) {
+            json body;
+            try {
+                body = json::parse(req.body);
+            } catch (const json::exception& e) {
+                send_json(res, 400, api::responses_error(
+                    log::format("request body is not valid JSON: %s", e.what()),
+                    "invalid_request", "invalid_request"));
+                return;
+            }
+            if (!body.is_object()) {
+                send_json(res, 400, api::responses_error(
+                    "snapshot request body must be a JSON object",
+                    "invalid_request", "invalid_request"));
+                return;
+            }
+            if (body.contains("capture_kv")) {
+                if (!body["capture_kv"].is_boolean()) {
+                    send_json(res, 400, api::responses_error(
+                        "capture_kv must be a boolean",
+                        "invalid_request", "invalid_request", "capture_kv"));
+                    return;
+                }
+                capture_kv = body["capture_kv"].get<bool>();
+            }
+        }
+        auto stored = ctx.responses->find_stored_any(id);
+        if (!stored) {
+            send_json(res, 404, api::responses_error(
+                "no stored response with this id", "not_found", "response_not_found"));
+            return;
+        }
+
+        std::shared_ptr<const std::vector<uint8_t>> kv_blob;
+        std::vector<int>                            kv_tokens;
+        if (capture_kv && ctx.backend && stored->slot >= 0 && !stored->prompt_ids.empty()) {
+            std::vector<int> expected = stored->prompt_ids;
+            if (stored->output_ids_complete) {
+                expected.insert(expected.end(), stored->output_ids.begin(), stored->output_ids.end());
+            }
+            auto buf = std::make_shared<std::vector<uint8_t>>();
+            std::vector<int> captured_tokens;
+            if (ctx.backend->capture_slot_state(stored->slot, expected, *buf, captured_tokens) &&
+                !buf->empty()) {
+                kv_blob   = std::move(buf);
+                kv_tokens = std::move(captured_tokens);
+            }
+        }
+
+        std::string persist_err;
+        auto info = ctx.responses->pin_snapshot(id, std::move(kv_blob), std::move(kv_tokens),
+                                                &persist_err);
+        if (!info) {
+            send_json(res, 404, api::responses_error(
+                "no stored response with this id", "not_found", "response_not_found"));
+            return;
+        }
+        if (!persist_err.empty()) {
+            log::warn("req", "snapshot %s pinned in memory but disk persist failed: %s",
+                      id.c_str(), persist_err.c_str());
+        }
+        send_json(res, 200, api::snapshot_info_json(*info));
+    });
+
+    // DELETE /v1/responses/{id}/snapshot: drop a pinned snapshot (and any disk files).
+    svr->Delete(R"(/v1/responses/([^/]+)/snapshot)", [this](const httplib::Request& req,
+                                                            httplib::Response& res) {
+        const std::string id = req.matches[1];
+        if (!ctx.responses) {
+            send_json(res, 404, api::responses_error(
+                "no snapshot route without a response store: this process keeps none",
+                "not_found", "snapshot_not_found"));
+            return;
+        }
+        auto dropped = ctx.responses->drop_snapshot(id);
+        if (!dropped) {
+            send_json(res, 404, api::responses_error(
+                "no pinned snapshot with this id", "not_found", "snapshot_not_found"));
+            return;
+        }
+        send_json(res, 200, json{{"id", dropped->id},
+                                 {"response_id", dropped->response_id},
+                                 {"deleted", true}});
+    });
+
     // POST /v1/responses/{id}/cancel (docs/campaigns/feyntalk.md Cancel, W4; an
     // arcint extension — the spec defines no cancel endpoint or state). An
     // in-flight response: set the flag and answer the in-progress snapshot with
@@ -595,7 +704,7 @@ void HttpServer::Impl::route() {
         auto lease = std::make_shared<api::SlotPool::Lease>();
         int  slot  = -1;
         if (auto err = api::acquire_slot(ctx, prep->chat.lane, *lease, slot, prep->affinity_slot,
-                                         prep->chat.request_id)) {
+                                         prep->chat.request_id, prep->background_priority)) {
             // The spec maps a busy service to 429 too_many_requests; the chat
             // route keeps its 503. The refusal's slots/lanes diagnostics ride
             // into the 429 body (review F1).

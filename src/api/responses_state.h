@@ -26,6 +26,8 @@ struct StoredResponse {
     int         lane = -1;                    // affinity: the lane that served it
     int         slot = -1;                    // the lease index (named lane: its seq)
     std::string previous_response_id;         // its own chain, "" for a first turn
+    std::string session;                      // arcint.session (optional)
+    bool        background   = false;         // arcint.priority == "background"
     ChatRequest chat;                         // the input half (mapping, no assistant turn)
     nlohmann::json output_items = nlohmann::json::array();  // the output half
     int            prompt_tokens = 0;
@@ -45,7 +47,33 @@ struct StoredResponse {
     int64_t  last_used = 0;                  // wall seconds, for the TTL
     uint64_t use_seq   = 0;                  // store-assigned LRU order
     uint64_t bytes     = 0;                  // what this entry retains
+    // Explicit agent-driven snapshot state (POST /v1/responses/{id}/snapshot).
+    // Pinned entries are exempt from LRU eviction and TTL sweep until dropped.
+    bool        pinned      = false;
+    std::string snapshot_id;
+    int64_t     pinned_at   = 0;
+    bool        persisted   = false;
+    std::shared_ptr<const std::vector<uint8_t>> kv_state;
+    std::vector<int>                            kv_tokens;
 };
+
+struct SnapshotInfo {
+    std::string id;
+    std::string response_id;
+    std::string session;
+    int         lane          = -1;
+    int         slot          = -1;
+    int         prompt_tokens = 0;
+    int         output_tokens = 0;
+    uint64_t    bytes         = 0;
+    uint64_t    kv_bytes      = 0;
+    bool        kv_captured   = false;
+    bool        persisted     = false;
+    int64_t     created_at    = 0;
+    int64_t     pinned_at     = 0;
+};
+
+nlohmann::json snapshot_info_json(const SnapshotInfo& info);
 
 // Per-lane limits, LRU eviction by `last_used`, TTL sweep. Operator flags fill
 // Limits; entries == 0 disables retention entirely (review R4).
@@ -87,15 +115,31 @@ public:
     // The TTL sweep, driven by `now`; put/get call it with the wall clock.
     void sweep(int64_t now);
 
+    // Explicit snapshots: pin a stored response against LRU/TTL eviction
+    // (optionally with captured KV state and disk persistence under persist_dir_).
+    void set_persist_dir(const std::string& dir);
+    int  load_persisted_snapshots();
+    std::optional<SnapshotInfo> pin_snapshot(
+        const std::string& response_id,
+        std::shared_ptr<const std::vector<uint8_t>> kv_state = nullptr,
+        std::vector<int> kv_tokens = {},
+        std::string* error = nullptr);
+    std::vector<SnapshotInfo> list_snapshots() const;
+    std::optional<SnapshotInfo> drop_snapshot(const std::string& id_or_response_id);
+
     int      entries() const;
+    int      snapshot_count() const;
     uint64_t bytes() const;
     Limits   limits() const;
 
 private:
     void evict_lane_locked(int lane, int64_t now);
+    bool persist_snapshot_locked(const StoredResponse& e, std::string* error) const;
+    void remove_persisted_files(const std::string& response_id) const;
 
     mutable std::mutex mutex_;
     Limits             limits_;
+    std::string        persist_dir_;
     uint64_t           use_counter_ = 0;
     std::unordered_map<std::string, std::shared_ptr<StoredResponse>> entries_;
     std::unordered_map<std::string, std::shared_ptr<InFlightResponse>> in_flight_;

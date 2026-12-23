@@ -569,21 +569,56 @@ std::optional<HttpResult> read_arcint(const json& v, ResponseRequest& req) {
             continue;
         }
         if (it.key() == "input_ids") {
-            // D1: the renderer-owned prompt path. The field is part of the
-            // schema, so it is not "not a field"; it is refused by its own name
-            // until W6f, when the renderer's encoder has passed its corpus.
             if (!it.value().is_array())
                 return invalid("arcint.input_ids must be an array of token ids", "arcint.input_ids");
-            for (const json& id : it.value())
-                if (!id.is_number_integer() || id.get<int64_t>() < 0)
+            if (it.value().empty())
+                return invalid("arcint.input_ids must not be empty", "arcint.input_ids");
+            req.input_ids.clear();
+            req.input_ids.reserve(it.value().size());
+            for (const json& id : it.value()) {
+                if (!id.is_number_integer())
                     return invalid("arcint.input_ids must hold non-negative integer token ids",
                                    "arcint.input_ids");
-            return unsupported("arcint.input_ids is accepted by the schema but not served in this "
-                               "build: the engine renders the prompt and checks its hash (W6f adds "
-                               "the renderer-owned ids)", "arcint.input_ids");
+                int64_t val = 0;
+                if (id.is_number_unsigned()) {
+                    const uint64_t u = id.get<uint64_t>();
+                    if (u > static_cast<uint64_t>(INT32_MAX))
+                        return invalid("arcint.input_ids token id exceeds int32 range",
+                                       "arcint.input_ids");
+                    val = static_cast<int64_t>(u);
+                } else {
+                    val = id.get<int64_t>();
+                }
+                if (val < 0 || val > static_cast<int64_t>(INT32_MAX))
+                    return invalid("arcint.input_ids must hold non-negative integer token ids",
+                                   "arcint.input_ids");
+                req.input_ids.push_back(static_cast<int>(val));
+            }
+            continue;
         }
-        // Everything beyond the version and the W6a fields belongs to a later
-        // package (spans, ...); accepting and dropping it would be a silent lie.
+        if (it.key() == "session") {
+            if (!it.value().is_string())
+                return invalid("arcint.session must be a string", "arcint.session");
+            const std::string s = it.value().get<std::string>();
+            if (s.empty() || s.size() > 128)
+                return invalid("arcint.session must be 1..128 characters", "arcint.session");
+            req.session     = s;
+            req.has_session = true;
+            continue;
+        }
+        if (it.key() == "priority") {
+            if (!it.value().is_string())
+                return invalid("arcint.priority must be a string", "arcint.priority");
+            const std::string pr = it.value().get<std::string>();
+            if (pr != "interactive" && pr != "background")
+                return invalid("arcint.priority must be interactive or background",
+                               "arcint.priority");
+            req.priority     = pr;
+            req.has_priority = true;
+            continue;
+        }
+        // Everything beyond the known arcint fields is refused explicitly so
+        // nothing is silently dropped.
         return unsupported("arcint." + it.key() + " is not served in this build",
                            "arcint." + it.key());
     }
@@ -591,7 +626,7 @@ std::optional<HttpResult> read_arcint(const json& v, ResponseRequest& req) {
         if (!has_renderer_hash)
             return invalid("arcint.renderer_hash is required with arcint.token_mode: true",
                            "arcint.renderer_hash");
-        if (!has_render)
+        if (!has_render && req.input_ids.empty())
             return invalid("arcint.render.prompt_sha256 is required with arcint.token_mode: true",
                            "arcint.render.prompt_sha256");
     } else if (has_renderer_hash || has_render) {
@@ -860,6 +895,18 @@ std::optional<HttpResult> parse_response_request(const json& body, ResponseReque
     if (body.contains("arcint")) {
         if (auto err = read_arcint(body["arcint"], req)) return err;
     }
+    if (!req.input_ids.empty()) {
+        if (req.has_previous_response_id) {
+            return invalid("arcint.input_ids cannot be combined with previous_response_id",
+                           "arcint.input_ids");
+        }
+        for (const ChatMessage& m : req.chat.messages) {
+            if (!m.images.empty()) {
+                return invalid("arcint.input_ids cannot be combined with image parts",
+                               "arcint.input_ids");
+            }
+        }
+    }
     if (req.token_mode) {
         // Token mode is stream-only: its events ride the SSE writer.
         if (!req.chat.stream)
@@ -1053,6 +1100,10 @@ std::optional<HttpResult> prepare_response(const Context& ctx, ResponseRequest r
             return translate_prepare_error(*err);
         stored = ctx.responses->get(prev_id, lane);
         if (!stored) return previous_not_found(prev_id, "unknown id, another lane, or evicted");
+        if (stored->prompt.empty() && !stored->prompt_ids.empty()) {
+            return previous_not_found(prev_id,
+                                      "previous response used explicit input_ids and has no chat history");
+        }
         // The prefix must still be reproducible by the current renderer. A
         // mismatch means the continuation would not share the stored prompt.
         const std::string rendered = ctx.backend->render_chat(stored->chat);
@@ -1100,12 +1151,27 @@ std::optional<HttpResult> prepare_response(const Context& ctx, ResponseRequest r
         req.chat = std::move(merged);
     }
 
+    if (!req.input_ids.empty()) {
+        const int vocab = ctx.backend->tokenizer().vocab_size();
+        if (vocab > 0) {
+            for (int id : req.input_ids) {
+                if (id < 0 || id >= vocab) {
+                    return invalid(log::format("arcint.input_ids contains token id %d outside "
+                                               "vocabulary size %d",
+                                               id, vocab),
+                                   "arcint.input_ids");
+                }
+            }
+        }
+    }
+
     PreparedResponse prep;
     // Inherited from the caller's struct: the local replaces `out` at the end of
     // this function, and the request id has to survive that. The route lambda
     // set it before prepare ran, so the prepare-time refusals can log it.
     prep.chat.request_id = out.chat.request_id;
     prep.affinity_slot = stored ? stored->slot : -1;
+    prep.background_priority = (req.priority == "background");
     // feyntalk W3.5: `truncation: "auto"` is the cheap compaction tier,
     // reasoning first. The fit reserve is the operator's --think-ctx-reserve
     // when set; otherwise a small default of 256 tokens of answer room, or the
@@ -1116,7 +1182,7 @@ std::optional<HttpResult> prepare_response(const Context& ctx, ResponseRequest r
     // never build a PromptFit and keep today's §3.8 400.
     PromptFit   fit;
     PromptFit*  fitp = nullptr;
-    if (req.truncation == "auto") {
+    if (req.truncation == "auto" && req.input_ids.empty()) {
         const int operator_reserve = ctx.backend->status().sampler_defaults.think_ctx_reserve;
         fit.drop_reasoning = true;
         fit.reserve        = operator_reserve > 0
@@ -1126,12 +1192,21 @@ std::optional<HttpResult> prepare_response(const Context& ctx, ResponseRequest r
                                         : 256);
         fitp = &fit;
     }
-    if (auto err = prepare_from_chat(ctx, req.chat, prep.chat, fitp)) {
+    const std::vector<int>* explicit_ids = req.input_ids.empty() ? nullptr : &req.input_ids;
+    if (auto err = prepare_from_chat(ctx, req.chat, prep.chat, fitp, explicit_ids)) {
         // A continuation the server answers 4xx is a broken chain: evict the
         // referenced entry so a retry cannot silently continue from it. The
         // count path does not evict (see the header).
         if (evict_on_error) evict_continuation(ctx, prev_id);
         return translate_prepare_error(*err);
+    }
+    if (prep.background_priority) {
+        prep.chat.input.preserve_kv  = true;
+        prep.chat.input.cache_prompt = false;
+    } else if (stored && stored->kv_state && !stored->kv_state->empty() &&
+               !stored->kv_tokens.empty()) {
+        prep.chat.input.restore_kv_state  = stored->kv_state;
+        prep.chat.input.restore_kv_tokens = stored->kv_tokens;
     }
     if (req.token_mode) {
         // W6b: the sampler's span sink, one vector per token-mode turn. The
@@ -1142,15 +1217,17 @@ std::optional<HttpResult> prepare_response(const Context& ctx, ResponseRequest r
         // The engine renders the prompt it serves; the gateway's render hash is
         // over that same full history. A mismatch is a 409 before the slot, not
         // a cache miss later: the prompt is never echoed, only the hash.
-        const std::string served = "sha256:" + sha256_hex(prep.chat.input.prompt);
-        if (served != req.render_prompt_sha256) {
-            // A continuation's stored entry is NOT evicted here: nothing of it
-            // was served, no token left the engine, and the client can retry the
-            // same previous_response_id once its render is fixed. Only a
-            // prepare 4xx (the stored prefix itself is broken) evicts.
-            return renderer_conflict("arcint.render.prompt_sha256 does not match the prompt this "
-                                     "unit renders for the turn; the gateway's render and the "
-                                     "engine's differ", "arcint.render.prompt_sha256");
+        if (req.input_ids.empty()) {
+            const std::string served = "sha256:" + sha256_hex(prep.chat.input.prompt);
+            if (served != req.render_prompt_sha256) {
+                // A continuation's stored entry is NOT evicted here: nothing of it
+                // was served, no token left the engine, and the client can retry the
+                // same previous_response_id once its render is fixed. Only a
+                // prepare 4xx (the stored prefix itself is broken) evicts.
+                return renderer_conflict("arcint.render.prompt_sha256 does not match the prompt this "
+                                         "unit renders for the turn; the gateway's render and the "
+                                         "engine's differ", "arcint.render.prompt_sha256");
+            }
         }
     }
     // docs/campaigns/feyntalk.md "Stored output_ids" (on tag qfndev-history): a continuation serves the stored prompt's
@@ -1393,6 +1470,8 @@ json response_resource(const ResponseRequest& req, const PreparedChat& prep,
     // arcint.timings: the per-response timing object, only when the request
     // asked; the extension namespace is the spec-typed surface's own.
     if (req.timings) ext["timings"] = timings_json(gen.stats);
+    if (req.has_session) ext["session"] = req.session;
+    if (req.has_priority) ext["priority"] = req.priority;
     // arcint.return_output_ids: the turn's ids and whether they are stored
     if (out_ids != nullptr) {
 #if ARCINT_OUTIDS_RED == 14

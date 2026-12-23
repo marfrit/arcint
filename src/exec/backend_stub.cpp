@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -178,10 +179,60 @@ public:
         const auto prefill_start = clock::now();
         const auto prompt_ids    = prompt_ids_raw(in, tokenizer_);
         stats.prompt_tokens      = static_cast<int>(prompt_ids.size());
+
+        // Save slot state when preserve_kv is requested (background priority),
+        // restoring it on exit regardless of finish reason.
+        const bool       preserve = in.preserve_kv && slot >= 0;
+        int              saved_cells = 0;
+        std::vector<int> saved_tokens;
+        if (preserve) {
+            std::lock_guard<std::mutex> guard(kv_mutex_);
+            if (static_cast<size_t>(slot) < kv_cells_.size())
+                saved_cells = kv_cells_[static_cast<size_t>(slot)];
+            if (static_cast<size_t>(slot) < slot_tokens_.size())
+                saved_tokens = slot_tokens_[static_cast<size_t>(slot)];
+        }
+        struct PreserveGuard {
+            const StubBackend* self;
+            int                slot;
+            bool               active;
+            int                cells;
+            std::vector<int>   tokens;
+            ~PreserveGuard() {
+                if (!active) return;
+                self->note_cells(slot, cells);
+                self->note_tokens(slot, tokens);
+            }
+        } preserve_guard{this, slot, preserve, saved_cells, std::move(saved_tokens)};
+
+        // Restore captured KV state when provided and the slot doesn't already match.
+        bool restored_snapshot = false;
+        if (!preserve && in.cache_prompt && in.restore_kv_state && !in.restore_kv_state->empty() &&
+            !in.restore_kv_tokens.empty()) {
+            restored_snapshot = restore_slot_state(slot, in.restore_kv_tokens, *in.restore_kv_state);
+        }
+
+        // Stub has no real KV cache (existing tests expect cached_tokens == 0 on
+        // normal turns); report cache_hit_tokens only when a snapshot was explicitly
+        // restored onto this slot so snapshot restore is observable without a GPU.
+        if (restored_snapshot && slot >= 0) {
+            std::lock_guard<std::mutex> guard(kv_mutex_);
+            if (static_cast<size_t>(slot) < slot_tokens_.size()) {
+                const auto& have = slot_tokens_[static_cast<size_t>(slot)];
+                size_t common = 0;
+                const size_t lim = std::min(have.size(), prompt_ids.size());
+                while (common < lim && have[common] == prompt_ids[common]) ++common;
+                if (common == prompt_ids.size() && common > 0) --common;
+                stats.cache_hit_tokens = static_cast<int>(common);
+            }
+        }
+
         // GET /slots reads the cells a slot's sequence holds; the stub has no
         // KV, but it keeps the count its own loop implies, so the field is
         // testable without a card.
+        std::vector<int> live_tokens = prompt_ids;
         note_cells(slot, stats.prompt_tokens);
+        note_tokens(slot, live_tokens);
         // The prefill in its ubatches, as the real backend's loop: one cancel
         // check a boundary, so a gone client or a stop signal is seen there
         // and not only when the first token fails to write (DESIGN §3.7).
@@ -232,7 +283,9 @@ public:
 
             const std::string piece = tokenizer_.decode_one(id);
             ++stats.completion_tokens;
+            live_tokens.push_back(id);
             note_cells(slot, stats.prompt_tokens + stats.completion_tokens);
+            note_tokens(slot, live_tokens);
 
             // A byte-level detokenizer routinely hands out half of a multi-byte
             // code point. Splitting multi-byte pieces here keeps the streaming
@@ -410,9 +463,58 @@ private:
         kv_cells_[static_cast<size_t>(slot)] = cells;
     }
 
+    void note_tokens(int slot, const std::vector<int>& tokens) const {
+        std::lock_guard<std::mutex> guard(kv_mutex_);
+        if (slot < 0) return;
+        if (slot_tokens_.size() <= static_cast<size_t>(slot))
+            slot_tokens_.resize(static_cast<size_t>(slot) + 1);
+        slot_tokens_[static_cast<size_t>(slot)] = tokens;
+    }
+
     std::vector<int> kv_positions() const override {
         std::lock_guard<std::mutex> guard(kv_mutex_);
         return kv_cells_;
+    }
+
+    bool capture_slot_state(int slot, const std::vector<int>& expected_tokens,
+                            std::vector<uint8_t>& out,
+                            std::vector<int>& captured_tokens) override {
+        std::lock_guard<std::mutex> guard(kv_mutex_);
+        if (slot < 0 || static_cast<size_t>(slot) >= slot_tokens_.size()) return false;
+        const auto& have = slot_tokens_[static_cast<size_t>(slot)];
+        if (expected_tokens.empty() || have.empty()) return false;
+        const size_t cmp_len = std::min(have.size(), expected_tokens.size());
+        const size_t min_len = expected_tokens.size() > 1 ? expected_tokens.size() - 1 : expected_tokens.size();
+        if (have.size() < min_len) return false;
+        if (!std::equal(expected_tokens.begin(),
+                        expected_tokens.begin() + static_cast<long>(cmp_len),
+                        have.begin())) {
+            return false;
+        }
+        // Synthetic stub KV blob: 4-byte magic "STKV" + raw int32 token ids.
+        out.resize(4 + have.size() * sizeof(int32_t));
+        out[0] = 'S'; out[1] = 'T'; out[2] = 'K'; out[3] = 'V';
+        for (size_t i = 0; i < have.size(); ++i) {
+            const int32_t v = static_cast<int32_t>(have[i]);
+            std::memcpy(out.data() + 4 + i * sizeof(int32_t), &v, sizeof(int32_t));
+        }
+        captured_tokens = have;
+        return true;
+    }
+
+    bool restore_slot_state(int slot, const std::vector<int>& tokens,
+                            const std::vector<uint8_t>& state) override {
+        std::lock_guard<std::mutex> guard(kv_mutex_);
+        if (slot < 0 || tokens.empty() || state.size() < 4) return false;
+        if (state[0] != 'S' || state[1] != 'T' || state[2] != 'K' || state[3] != 'V') return false;
+        if (state.size() != 4 + tokens.size() * sizeof(int32_t)) return false;
+        if (slot_tokens_.size() <= static_cast<size_t>(slot))
+            slot_tokens_.resize(static_cast<size_t>(slot) + 1);
+        if (kv_cells_.size() <= static_cast<size_t>(slot))
+            kv_cells_.resize(static_cast<size_t>(slot) + 1, 0);
+        slot_tokens_[static_cast<size_t>(slot)] = tokens;
+        kv_cells_[static_cast<size_t>(slot)]    = static_cast<int>(tokens.size());
+        return true;
     }
 
     int           delay_ms_ = 0;
@@ -425,6 +527,7 @@ private:
     StubTokenizer tokenizer_;
     mutable std::mutex kv_mutex_;
     mutable std::vector<int> kv_cells_;   // by slot (the engine's sequence index)
+    mutable std::vector<std::vector<int>> slot_tokens_;
 };
 
 }  // namespace

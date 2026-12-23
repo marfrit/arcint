@@ -235,7 +235,8 @@ SlotPool::Lease::~Lease() {
     if (pool_ != nullptr && index_ >= 0) pool_->release(index_);
 }
 
-SlotPool::Lease SlotPool::acquire_for(double timeout_seconds, std::string_view request_id) {
+SlotPool::Lease SlotPool::acquire_for(double timeout_seconds, std::string_view request_id,
+                                      bool prefer_back) {
     std::unique_lock<std::mutex> lock(mutex_);
     auto some_free = [this] {
         return std::find(busy_.begin(), busy_.end(), false) != busy_.end();
@@ -249,9 +250,19 @@ SlotPool::Lease SlotPool::acquire_for(double timeout_seconds, std::string_view r
         if (!got) return Lease();
     }
 
-    const auto it    = std::find(busy_.begin(), busy_.end(), false);
-    const int  index = static_cast<int>(it - busy_.begin());
-    *it              = true;
+    int index = -1;
+    if (prefer_back) {
+        for (int i = static_cast<int>(busy_.size()) - 1; i >= 0; --i) {
+            if (!busy_[static_cast<size_t>(i)]) {
+                index = i;
+                break;
+            }
+        }
+    } else {
+        const auto it = std::find(busy_.begin(), busy_.end(), false);
+        index         = static_cast<int>(it - busy_.begin());
+    }
+    busy_[static_cast<size_t>(index)] = true;
     // Bound while still under mutex_, in the same act as marking the slot busy:
     // there is no window in which a slot is busy and carries the previous
     // request's id.
@@ -312,11 +323,11 @@ std::vector<SlotPool::State> SlotPool::snapshot() const {
 
 // ------------------------------------------------------------- admission
 std::optional<HttpResult> acquire_slot(const Context& ctx, SlotPool::Lease& out,
-                                       std::string_view request_id) {
+                                       std::string_view request_id, bool prefer_back) {
     // under named lanes every request is admitted on its lane's own pool
     if (!ctx.lanes.empty()) throw std::logic_error("acquire_slot without a lane under named lanes");
     const double timeout = ctx.cfg != nullptr ? ctx.cfg->queue_timeout_s : 0.0;
-    out = ctx.slots->acquire_for(timeout, request_id);
+    out = ctx.slots->acquire_for(timeout, request_id, prefer_back);
     if (out.index() >= 0) return std::nullopt;
 
     // Not "server busy": the numbers that say how many lanes there are and
@@ -417,7 +428,8 @@ int queue_depth(const Context& ctx) {
 }  // namespace
 
 std::optional<HttpResult> acquire_slot(const Context& ctx, int lane, SlotPool::Lease& out, int& slot,
-                                       int affinity_slot, std::string_view request_id) {
+                                       int affinity_slot, std::string_view request_id,
+                                       bool prefer_back) {
     if (lane < 0 || static_cast<size_t>(lane) >= ctx.lanes.size()) {
         // A continuation first tries the slot the referenced response ran on,
         // without waiting; a refusal there falls back to the ordinary acquire
@@ -429,7 +441,7 @@ std::optional<HttpResult> acquire_slot(const Context& ctx, int lane, SlotPool::L
                 return std::nullopt;
             }
         }
-        auto err = acquire_slot(ctx, out, request_id);
+        auto err = acquire_slot(ctx, out, request_id, prefer_back);
         slot     = out.index();
         return err;
     }
@@ -836,7 +848,9 @@ json props(const Context& ctx) {
                        {"normalize", cfg.embd_normalize}}},
         {"endpoints",
          json::array({"/health", "/props", "/v1/chat/completions", "/v1/completions",
-                      "/v1/responses", "/v1/responses/{id}/cancel", "/v1/models", "/v1/audio/speech", "/v1/audio/voices",
+                      "/v1/responses", "/v1/responses/{id}/cancel",
+                      "/v1/responses/snapshots", "/v1/responses/{id}/snapshot",
+                      "/v1/models", "/v1/audio/speech", "/v1/audio/voices",
                       "/v1/embeddings", "/embeddings",
                       "/tokenize", "/detokenize"})}};
     // --metrics adds GET /metrics, so it is named here only when it is served.
@@ -849,10 +863,12 @@ json props(const Context& ctx) {
     if (ctx.responses) {
         const auto limits = ctx.responses->limits();
         p["responses"] = {{"entries", ctx.responses->entries()},
+                          {"snapshots", ctx.responses->snapshot_count()},
                           {"bytes", ctx.responses->bytes()},
                           {"limit_entries", limits.entries},
                           {"limit_bytes", limits.bytes},
-                          {"limit_ttl_s", limits.ttl_s}};
+                          {"limit_ttl_s", limits.ttl_s},
+                          {"persist_dir", !cfg.responses_dir.empty()}};
     } else {
         p["responses"] = nullptr;
     }
@@ -1063,7 +1079,8 @@ static std::optional<HttpResult> refuse_language_on_embedding_unit(const ModelSt
 // same function, so there is one prompt builder and not two
 // (docs/campaigns/feyntalk.md W1).
 std::optional<HttpResult> prepare_from_chat(const Context& ctx, ChatRequest req, PreparedChat& out,
-                                            const PromptFit* fit) {
+                                            const PromptFit* fit,
+                                            const std::vector<int>* explicit_prompt_ids) {
     // The lane first: its name may be a 404, and its cap is the 400's
     int lane = -1;
     if (auto err = resolve_lane(ctx, req.model, lane)) return err;
@@ -1245,7 +1262,19 @@ std::optional<HttpResult> prepare_from_chat(const Context& ctx, ChatRequest req,
     std::string prompt;
     int         fit_tokens = -1;   // N3: the count the fit pass already made
     std::vector<int> fit_ids;      // and the tokens of the prompt it served
-    if (fit != nullptr && fit->drop_reasoning) {
+    const bool has_explicit_ids = explicit_prompt_ids != nullptr && !explicit_prompt_ids->empty();
+    if (has_explicit_ids) {
+        // Explicit token IDs (arcint.input_ids): skip template rendering and
+        // inspect only the tail tokens to detect open/closed think state.
+        const size_t n     = explicit_prompt_ids->size();
+        const size_t start = n > 8 ? n - 8 : 0;
+        std::vector<int> tail(explicit_prompt_ids->begin() + static_cast<long>(start),
+                              explicit_prompt_ids->end());
+        const std::string tail_text = ctx.backend->tokenizer().decode(tail);
+        prep.dialect                = ctx.backend->status().dialect;
+        prep.think_open             = prompt_ends_inside_think_block(tail_text, prep.dialect);
+        prep.think_closed           = !prep.think_open && prompt_ends_after_think_block(tail_text, prep.dialect);
+    } else if (fit != nullptr && fit->drop_reasoning) {
         // feyntalk W3.5: `truncation: "auto"`, reasoning first. The render copy
         // is local: prep.req (the echo and the stored state) keeps the full
         // history. Drop one replayed reasoning block at a time, oldest first,
@@ -1319,11 +1348,13 @@ std::optional<HttpResult> prepare_from_chat(const Context& ctx, ChatRequest req,
     }
     // The template decides whether the answer starts inside a think block; the
     // split of reasoning from content below follows that, not a guess.
-    prep.dialect = ctx.backend->status().dialect;
-    prep.think_open = prompt_ends_inside_think_block(prompt, prep.dialect);
-    // Thinking off on the Qwen templates: the block is already closed, and a
-    // closer the model repeats at the answer's lead is dropped by the split.
-    prep.think_closed = !prep.think_open && prompt_ends_after_think_block(prompt, prep.dialect);
+    if (!has_explicit_ids) {
+        prep.dialect = ctx.backend->status().dialect;
+        prep.think_open = prompt_ends_inside_think_block(prompt, prep.dialect);
+        // Thinking off on the Qwen templates: the block is already closed, and a
+        // closer the model repeats at the answer's lead is dropped by the split.
+        prep.think_closed = !prep.think_open && prompt_ends_after_think_block(prompt, prep.dialect);
+    }
     // The split, like the backend's mask, decides the block by token id where
     // the artifact's vocabulary spells a tag as one special token.
     prep.think_ids = ctx.backend->think_block_ids(prep.dialect);
@@ -1360,7 +1391,8 @@ std::optional<HttpResult> prepare_from_chat(const Context& ctx, ChatRequest req,
         }
     }
     if (auto err = finish_prepare(ctx, lane, prompt, prep.req.sampler, prep.input, prep.prompt_tokens,
-                                  nothink, {}, fit_tokens, fit_ids, model_think_budget)) {
+                                  nothink, has_explicit_ids ? *explicit_prompt_ids : std::vector<int>{},
+                                  fit_tokens, fit_ids, model_think_budget)) {
         return err;
     }
     // llava: the answer row switches only in a turn the request declared as

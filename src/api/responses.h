@@ -48,11 +48,20 @@ struct ResponseRequest {
     int            arcint_v = 1;
     // feyntalk W6a (docs/campaigns/feyntalk.md, D1/D4): token mode in the
     // arcint object. The gateway renders the prompt; the two hashes are
-    // required and are checked before the slot. `input_ids` is accepted by the
-    // schema but refused until W6f (the encode side of the renderer).
+    // required and are checked before the slot. `input_ids` supplies exact
+    // token ids directly, bypassing template rendering and tokenization.
     bool           token_mode = false;
     std::string    renderer_hash;         // "sha256:…" of the served material
     std::string    render_prompt_sha256;  // "sha256:…" of the gateway's render
+    std::vector<int> input_ids;           // explicit prompt token ids (arcint.input_ids)
+    // arcint.session / arcint.priority ("interactive" | "background"):
+    // session groups responses for snapshot management; background priority
+    // preserves the active slot's KV/checkpoints and prefers non-interactive
+    // slots & background-first store eviction.
+    std::string    session;
+    bool           has_session = false;
+    std::string    priority    = "interactive";
+    bool           has_priority = false;
     // arcint.timings: the per-response timing object on the resource. Absent
     // keeps the resource byte-identical.
     bool           timings = false;
@@ -80,6 +89,9 @@ struct PreparedResponse {
     // slot the referenced response ran on, tried non-blockingly before the
     // lane's ordinary acquire. -1: no affinity.
     int affinity_slot = -1;
+    // True when arcint.priority == "background": prefer non-interactive slots
+    // on multi-slot units and preserve existing slot KV on single-slot units.
+    bool background_priority = false;
 };
 
 // Maps a parsed request onto prepare_from_chat, then numbers the response.
