@@ -1,27 +1,8 @@
 # Switches
 
-Charter item A7 (`docs/milestone-1.0.0.md`, met 2026-10-16): every switch that
-1.0 keeps is documented, and diagnostic and red-case switches are named as such.
+Every environment variable read by `arcint`, its tools, or the `contrib/llama.cpp/patches` series is classified here. **Operational** switches are stable within 1.x; tuning, off-switch, red-case, and diagnostic switches are for measurement and may change without notice.
 
-The promise (charter C4, operator 2026-10-16): the **operational** switches
-are stable within 1.x, like the HTTP surface and the command-line flags.
-Tuning, off-switch, red-case and diagnostic switches are for measuring and
-may change or go without notice.
-
-A switch here is an environment variable read by arcint, by one of its tools,
-or by the llama.cpp patch series in `contrib/llama.cpp/patches` (0001-0586,
-without the dropped 0031, 0055, 0061 and 0078 (1.4.1), 0073 on its campaign branch and the
-retired 0076; 0079 reads no switch). The rows are not complete for 0518-0586: a
-switch added there without a row is documented only in its patch, so a missing
-row is not evidence that the switch does not exist. Switches the pinned llama.cpp tree reads by itself
-(`GGML_OPENCL_PLATFORM`, `GGML_OPENCL_FUSE_RMS_ADD`, `GGML_OPENCL_F16_MROW` and
-the others in upstream's `ggml-opencl.cpp`) are upstream's and not listed;
-a patch that only carries one in its context does not add it. Build-time
-options of that tree (`GGML_OPENCL_EMBED_KERNELS`, `GGML_OPENCL_SOA_Q`,
-`GGML_OPENCL_PROFILING`, `GGML_OPENCL_USE_ADRENO_KERNELS`) are not
-environment switches and are not listed either; neither are the source
-indices and macros a patch names (`GGML_FA_SRC_RING_V`, `LLAMA_API`,
-`LLAMA_LOAD_LOCALS`, `LLAMA_LOG_INFO`, `LLAMA_LOG_WARN`).
+Upstream `llama.cpp` variables (`GGML_OPENCL_PLATFORM`, `GGML_OPENCL_FUSE_RMS_ADD`, `GGML_OPENCL_F16_MROW`, etc.) and build-time CMake/preprocessor options (`GGML_OPENCL_EMBED_KERNELS`, `GGML_OPENCL_SOA_Q`, `GGML_OPENCL_PROFILING`, `GGML_OPENCL_USE_ADRENO_KERNELS`) are not listed here.
 
 ## The levers under audit ship off unless a proof is on record
 

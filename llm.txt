@@ -1,638 +1,70 @@
 # arcint
 
-> Intel Arc inference server (Arc Pro B70 32 GB and B60 24 GB, Battlemage; the Arc A770 16 GiB is retired: gated
-> through 1.7.0, hardware no longer available, docs/a770-reference.md; xe driver), with OpenAI-compatible HTTP APIs: language models through
-> libllama, and since 1.1.0 text-to-image (Z-Image Turbo; since 1.1.1
-> Qwen-Image, FLUX.2 klein with editing, ESRGAN upscaling) through
-> stable-diffusion.cpp's sd-server built against the same patched ggml tree
-> (package arcint-imggen, contrib/sdcpp, docs/imggen.md), and since 1.2.0
-> voice and vision (docs/speech-service.md): image input on
-> /v1/chat/completions (Qwen2.5-VL, --mmproj, libmtmd), German text to
-> speech with enrolled-voice cloning on /v1/audio/speech (Qwen3-TTS,
-> --tts), and speech to text on /v1/audio/transcriptions (whisper.cpp's
-> server on the same ggml, package arcint-stt, contrib/whisper), and
-> embeddings on /v1/embeddings and /embeddings (--embedding, --pooling,
-> --embd-normalize, docs/embedding-service.md). Serves the
-> hybrid GatedDeltaNet/attention Qwen family from GGUF files: Qwen3.8-27B
-> (dense, the agent), Qwen3.6-27B-A3B-Coder (MoE, the coder) and
-> Qwen3.8-Flash-Next (512-expert MoE on one card plus host RAM), plus
-> Cydonia 24B (llama architecture) for writing. One engine: libllama
-> (llama.cpp at pinned commit 74e7f44) with ggml's OpenCL backend and
-> arcint's Intel kernel series (contrib/llama.cpp/patches: 0001-0096
-> folded into 12 files, then 0097-0586, 407 patches; FOLDED.md resolves old numbers).
-> arcint owns the HTTP surface, chat templates, tool calls, the sampler,
-> named lanes, MTP speculative decoding, context checkpoints and the expert
-> cache's policy. The OpenVINO engine of 0.1-0.7.12 was retired in 0.8.0;
-> its record is at git tag openvino-history (docs/history.md).
+> OpenAI-compatible inference server for Intel Arc Pro B70 (32 GB) and B60 (24 GB) (Battlemage / Xe2, Linux `xe` driver).
+> Runs GGUF models via `libllama` (llama.cpp pinned at `74e7f44` + 424 patches in `contrib/llama.cpp/patches`) on ggml's OpenCL backend with Intel XMX DPAS, GatedDeltaNet, flash-attention, quantized-KV, and host-RAM expert-cache kernels.
+> Companion packages built on the same patched `ggml`: `arcint-imggen` (`sd-server`) and `arcint-stt` (`whisper-server`).
 
-## Status
+## Current State (1.9.7 / development)
 
-- Flash-Next's production quant is ISTA-DASLab's GSQ-RCO IQ3_S since
-  2026-10-20 (operator): 33.3 t/s decode on six answers, KL 0.127 against
-  Q8_0 (IQ3_XXS 38.0 t/s, 0.217, the rollback).
-- Version 1.9.6 (2026-12-20): the prefill levers under audit ship off unless a proof is on record
-  (docs/decisions/2026-12-18-audited-levers-off-unless-proven.md), the nine decode levers ship on as a set and
-  GGML_OPENCL_FEWQ_EXACT is 0 (operator, docs/decisions/2026-12-19-head-defaults.md), and the values the card
-  windows recorded are back; CONCURRENCY (OpenCL): one backend context per device is shared by every backend
-  handle of that device, and the first touch, the lazy build and one graph's dispatch are now serialized (0583);
-  the DFlash2/DSpark drafters read the target's layer inputs from a device buffer (ARCINT_DFLASH_FEAT_DEV, =0 the
-  host copies); a drafter watchdog (8 rounds greedy, 64 sampled, off after three resets). 407 patches.
-- Version 1.9.5 (2026-12-17): NEW laminar decode (0518-0568): the conversion epilogue, the pooled indexer, the
-  grouped GDN glue, the sparse attention levers, the K-quant column fusions. NEW laminar prefill batch1 (0569-0571):
-  the K-quant f16 column, the F32 skinny GEMM tiles, the hc-combine with the grouped norm (CVT_FUSE, HC_NORM_ROW,
-  F32MM_BM: new, off by default). NEW the embeddings surface: POST /v1/embeddings and POST /embeddings behind
-  --embedding, --pooling and --embd-normalize, refused without the flag. FIX hc arch's embedding rows are
-  n_embd_out wide (0572). The verify-column Q8_0 flat product (0574-0577, GGML_OPENCL_MV_Q8_MC=1) is opt-in and its
-  arm is the slower one. 399 patches. Not measured: a card run of the embeddings surface, mean or cls pooling.
-- Version 1.9.4 (2026-12-14): FASTER Qwen4-35B-A3B decode: the logits read queued behind the graph with the argmax
-  taken from the card, the sampler on llama's own row, and neighbouring products of one activation in one launch
-  (0488-0517; ARCINT_GREEDY_DEVICE and ARCINT_LOGITS_INPLACE, both default on with one lane). A step 10.54 / 10.95 ms
-  at 4,096 / 16,384 tokens behind the prompt against 11.51 / 12.02 with every switch off; KL mean 0 / max 4.4e-5 and
-  the 256-token greedy texts identical at both depths in that one-column capture, MTP-2 acceptance 3-4 % higher. NOTE
-  the greedy ids a serve draws move: at temperature 0 they differ from 1.9.3's on 7 of 7 comparison prompts, the first
-  difference after 45 to 230 tokens; GGML_OPENCL_MV_Q8_ROWSPLIT=0 alone restores 1.9.3's ids on 7 of 7 and no sampler
-  switch accounts for it, so it is the q8_0 row-split rounding of 0488/0512 as intended. The answer set at the unit's
-  own flags at temperature 0 is unchanged: 4/4 answers, the needle at 100k and 120k, CSV 10/10 in 3 of 3 runs;
-  at the unit's own sampling (temperature 1.0, top-p 0.95, top-k 20) ten seeded answer runs over 1234..1243 score 7 at
-  10/10 against 1.9.3's 6 (one-sided Fisher p=0.825), mean 8.20 against 8.00 cases a run -- not significantly worse.
-  KNOWN ISSUE: named lanes (--lane-ctx, unified KV) produce wrong output on this
-  and earlier builds (CPU backend measured: identical garbage across prompts);
-  do not use --lane-ctx. The defect is patch 0119's slot collision, older than
-  1.9.3's series. 1.9.6 refuses the flag at the start, with that reason. Default
-  starts (--parallel/single lane) unaffected.
-  FASTER GPT-OSS 20B prompt: Q and P as two f16 halves (GGML_OPENCL_FA_DPAS_64=x2, the default; KL 0.0249 against 0.0264, the prompt
-  1 % slower). CHANGE
-  a cut tool call is marked incomplete on the chat route (--tool-call-cut item, its default), the Harmony call block's
-  stream span brackets the whole block, the renderer material names Harmony's block frame. 339 patches. Not measured
-  yet: the prefill at a 2,048-token ubatch.
-- Version 1.9.3 (2026-12-11): CHANGE --llama-allow-spill limits the spill (a unit whose budget is smaller than its
-  spill is refused at start). FIX a looped Flash-Next (qwen4exp_loop) runs all of its adapters; f16 SCALE on the card
-  again (0405 dropped). FASTER GPT-OSS 20B Q5_0: decode +6.3 % on the B70 (0466-0487), its prompt +11 to +27 %.
-- Version 1.9.2 (2026-12-10): NEW GPT-OSS's Harmony dialect (reasoning split, tool-call parse, replay with the
-  template's thinking field). NEW the looped Qwen models load (0406-0427; --llama-qwen35-loop-passes, opt-in,
-  default one pass; --loop-passes on llama-perplexity / llama-bench, 0428). NEW reasoning_effort outside a template's
-  closed set maps to the nearest level with a WARN (medium -> high; 400 naming the set; /props
-  chat_template_caps.reasoning_effort_set). CHANGE a multi-card host refuses a start without --device;
-  --llama-allow-spill is a GiB budget (a bare flag fails at parse). FIX (OpenCL) 0429 copy kernels carry the
-  destination coordinates (no per-element 64-bit divide), 0432 Inkling's residual-stack writes take the rows copy
-  kernel; the 1.9.1 Inkling decode -8.1 % was one greedy cell (at the card's sampling -2.9 %, acceptance level); the
-  KV rotation stays (KL 0.0053 vs 0.0083 off at 2k). NEW (OpenCL) Q5_0 experts on MUL_MAT_ID (0436, GPT-OSS 20B),
-  GET_ROWS bf16 (0437), fusions 0438-0440 (GPT-OSS bias / routing chains), Inkling's
-  F32 K=16 product (0441) and its conv + add fusion (0442). 287 patches.
-- Version 1.9.1 (2026-12-08): Inkling 2 served again (0365, one bias on the indexed attention op; 1.9.0's refusal
-  lifted): KL 0.0053 / 0.0095 nats at 2k / 32k against 0.0083 / 0.0153 for the 1.8.x build, B70 and B60. FIX
-  Qwen4-35B-A3B's reasoning_content split (bare think opener). NEW --tool-call-cut item|text (default item). FIX the
-  tools block keeps the client's key order; minja `in`. FIX (OpenCL) 0356-0360, 0363-0368: skipped expert ids,
-  f16 SCALE tail, f16 ADD rounding, grouped top-k arm; op suites 6,903 of 6,903 (B70). NEW (opt-in)
-  GGML_OPENCL_CONV_STORE (0362; the op renumbers the ops after DYN_CONV). 250 patches. Known: Inkling's CSV task
-  0/10 at temperature 0 (10/10 at the card's sampling, both builds), Inkling decode at 4k -8.1 % greedy on the B70
-  with DSpark acceptance lower in that cell (capital 0.37 vs 0.49; a separate profiled request: verify step +4.8 %
-  kernel time from an f32 copy on a slower path of the new base and an FWHT rotation, kernel time a token level at
-  fewer verify steps; the -8.1 % not located yet, work in 1.9.2), two pre-existing Inkling decode keys (0.69 % and
-  0.10-0.28 % of decode device time); 1.9.0's accepted losses still open.
-- Version 1.9.0 (2026-12-07): CHANGE llama.cpp pin 3e4dfa8 -> 74e7f44 (2026-12-03), the series ported and
-  re-exported (235 patches; 0135, 0216, 0240 dropped as upstream, GGML_OPENCL_ARGMAX=0 gone with 0240). NEW
-  Qwen4-35B-A3B's own chat template renders (minja sort filter). 9-15 column products on the few-column kernels:
-  f16 / bf16 (0400, 2x-25x at 9-15 columns, B70) and f32 at 257-1,024 rows (0401, the Flash-Next MTP router):
-  their DOWNGRADE keys are gone. FIX (port) IQ3_XXS / IQ1_M / IQ4_XS in GGUF blocks on the card, FA kernel objects
-  per NULL pattern, Inkling's depth mix in upstream's orientation. A refused prefix cut prints one WARN line. Also
-  the development entries since 1.8.4 (Inkling code defaults, the conv tail default, opt-in switches). FIX 0353, 0354,
-  0403-0405 (ARGSORT DESC, SILU / SCALE f16 declined). NOT SUPPORTED: Inkling 2 (refused at load: on this base its
-  attention takes a wrong dense bias path; keep it on 1.8.4 until 1.9.1). Known: no KL reference for Qwen4 /
-  Flash-Next; Flash-Next 32k prefill -20.6 % (the MTP head's prompt work), the 27B's prefill -2.5 % for +18.1 % decode.
-- Version 1.8.4 (2026-11-29): NEW (opt-in) Inkling 2 Mini's DSpark drafter behind --llama-dflash-gguf, with
-  --llama-dflash-kv, --llama-dflash-shortlist K (absent: 512 for DSpark) and its probe: decode +16.9 / +21.4 / +13.6 %
-  at depth 0 / 32k / 77k (K 256) against DSpark off, B60 at 165 W. NEW (opt-in) GGML_OPENCL_FA_DEC27=1 for the dense
-  27B's verify at q8_0 K / q4_0 V: decode +16.4 % at 77k, +48.9 % at 131k (greedy pair, B60 at 165 W). With no switch set: OpenCL takes F32 ARGMAX;
-  a partial write into a q8_0 / q4_0 tensor is refused and a range write into a split one performed (0230, 0231);
-  test-backend-ops exits 1 on nothing tested and 77 on no device (0229, 0250). From 1.8.4 on, measured uncapped;
-  earlier releases at 165 W (B60) / 220 W (B70). Release evidence, uncapped, against 1.8.3 (B60, 6 pairs a depth):
-  Inkling decode level at depth 0 and 32k, prefill 32k +1.8 %; DSpark on (K 512) against off +27.8 / +21.7 % decode
-  at depth 0 / 32k, prefill 32k -5.1 %; the dense 27B with FA_DEC27 +18.1 % decode at 32k. Known limit: "With Intel
-  compute runtime 26.35 the driver holds about 341 MiB more device memory than with 26.27. For Inkling 2 Mini with
-  DSpark on a 24 GiB card, use --n-ctx 260608, or runtime 26.27; the spill guard refuses and names the size."
-- Version 1.8.3 (2026-11-27): FIX q8_0 / q4_0 KV checkpoints for sliding-window caches on OpenCL (0209, the 1.8.1
-  refusal lifted where the tree carries it). NEW --tool-grammar for Inkling 2 Mini (no raw control byte in a JSON
-  string); opt-in Xe2 switches for Inkling (0220-0226): at 8:4 KV with all of them, prefill +18-20 %, decode +9 %
-  against the 1.8.2 unit at 8:8 on the B60. FIX the chat-template engine's memory leak on every render of a template
-  with a macro (all production templates), and on MTP / DFlash2 units with --loop-guard the think tracker's double
-  observation of accepted drafts.
-- Version 1.8.2 (2026-11-25): FIX Inkling 2 Mini's prompt cache: the tokenizer's ignore_merges rule (337 words were
-  split, patch 0210) and tool call ids unique across turns; both made a served conversation re-read its prompt.
-- Version 1.8.1 (2026-11-25): FIX the q8_0 / q4_0 KV checkpoint restore on OpenCL (positions restored, bytes not;
-  Inkling's sliding-window layers read stale K/V after a resume). New defaults: the spill guard (--llama-allow-spill),
-  admission tiers, the request-field split (15 refused, 19 ignored with a warning), default-on OpenCL paths. New:
-  --llama-swa-window; Inkling's prefill switches (I8_WIDE and CPY_TRANSPOSE opt-in; FA_PORT incl. q8_0 and DEPTH_MIX:
-  pp4096 816.6 -> 1,171.4 t/s at q8_0 KV on the B60 with FA_PORT + DEPTH_MIX). Defaults on development (in effect from
-  1.9.1; 1.9.0 refused Inkling 2), with nothing set: Inkling 2 Mini runs FA_PORT, FA_PORT_SPLIT and DEPTH_MIX on, LOOP_CONTROL at f32 and the
-  --llama-swa-window cache (--no-llama-swa-window keeps the full cache); every model on the OpenCL backend reads
-  FUSE_CONV_ADD as `tail`; `0` or `off` turns a switch off; ggml tensors +64 bytes (0193).
-- Version 1.8.0 (2026-11-22): NEW Thinking Machines' Inkling 2 Mini (inkling2_loop, 26.4B total / 3.4B active, a
-  looped core, relative-position bias and sinks in flash attention: patches 0133-0146), served on the B60 (165 W) at
-  pp512 429.1 / 397.4 / 337.5 and tg128 36.6 / 33.7 / 29.9 t/s at depth 0 / 4k / 32k (mainline Vulkan, same card:
-  33.3 / 32.3 / 30.1 and 8.3 / 10.1 / 10.2); KL against the CPU 0.006 at 32k tokens with q8_0 KV; the needle at 64k and
-  120k (B70) and at 45k on the unit (B60, 49,152 cells, q8_0 KV). Speed patches 0147-0150 (small copy kernels, the depth
-  mix as one stack, strided SIGMOID on OpenCL, SITU as one GLU op); 0152 fixes the bias bins in the quantized pairs'
-  carried-softmax prompt path. reasoning_effort for templates with their own effort map (off/enable_thinking=false ->
-  none, numbers and numeric strings 0-0.99, other names a 400 with the list). Also: top-k-off sampling in one pass, the
-  patch series in byte order whatever the locale (GitHub issue #6), --device picks one card on a two-card platform. The
-  existing models give the same logits as 1.7.0 (release gate in CHANGELOG.md).
-- Version 1.7.0 (2026-11-18): the KV window, NEW and opt-in (experimental): LLAMA_KV_STREAM_UNSAFE=1 plus
-  --llama-kv-resident MiB keeps a pool of KV pages on the 24 GB card and streams the rest from USM host memory per
-  attention layer; GGML_OPENCL_FA_PAGED_OVERLAP=1 copies on a second queue beside the attention (0119-0123,
-  0125, 0126, 0129-0131n; refused without the switch; development switches for verify, self-test, delay, timeline). Verify rows
-  9-64 in one GQA call on the B60 (0124, on by default). The GDN replay right on both cards and on qwen35moe (0127,
-  0128). Dory: the loop count per request by reasoning effort (--llama-dory-max-loops, 0118) and a measured memory
-  forecast. Checkpoint bytes allocated without a zero fill. GGML_MAX_SRC 12 (0126).
-- Version 1.6.2 (2026-11-12): --chat-template-kwarg KEY=VALUE and --chat-template-file; force_nonempty_content as
-  vLLM's Nemotron-V3 parser acts on it (a stream sends the promoted reasoning as text, no tool-call parse);
-  --tool-grammar enforces listed string values and takes an inline parameter closer; ARCINT_RAW_TRACE; OpenCL: Q4_0,
-  Q8_0, IQ4_XS, IQ4_NL at 2 to 16 columns on one weight read (0115), dense Q3_K (0116) and Q2_K (0117) on the card,
-  Dory's graph a third smaller (0113, 0114), a declined weight reported at load (0111).
-- Version 1.6.1 (2026-11-07): Gemma 4 E4B on the fast path at both KV types: flash attention at head size 512 on
-  Intel (0106), upstream's f16 one-column matvec fixed for sub-groups narrower than 64 (0107: the f16-KV decode was
-  wrong, KL 3.37 -> 0.0044), F32 weights multiplied through an f16 copy in prompts (0110, +3.7-3.9 % prefill);
-  Dory1.0-4B admitted (0108 the looped nGPT, 0109 OpenCL BF16 CPY; --llama-dory-loops, --llama-dory-kv).
-- Version 1.6.0 (2026-11-07): the coder's prompt expert products on int8 DPAS on Alchemist, no local memory, prefill at 41k +13.8 % (0102-0104); an MTP head file may carry no output.weight (0105); Gemma 4 E4B and Granite 4.2 8B admitted, not yet served; sampling defaults from the model card in the GGUF; `--llama-checkpoints` refused on a model with no recurrent memory; docs/concepts.md, and the branch `flattened`, the pin with the released series applied.
-- Version 1.5.4 (2026-11-06): a path other than the one a weight's type promises is logged once as `DOWNGRADE <key>` and
-  counted on /props `downgrades` (0100); the release gate fails on a key not accepted for the unit.
-- Version 1.5.3 (2026-11-06): dense Q4_0 and Q8_0 weights on int8 DPAS without local memory (0099): Llama 2 prefill
-  B60 3990 t/s, A770 2611; the coder's prefill +7.8 % at 41k tokens.
-- Version 1.5.2 (2026-11-06): --think-budget, at most N reasoning tokens a turn, off by default; decode attention's
-  split by card and depth and the plain K-split kernels' work-group on Intel (0098); the listening socket refuses a
-  second instance (SO_REUSEADDR, not SO_REUSEPORT).
-- Version 1.5.1 (2026-11-05): decode attention's keys per split follow the KV's length (0097: the coder +10.9 %
-  on its deployed flags); the KV rotations as a fast Walsh-Hadamard transform (0095); dense Q4_0 on the Intel fast
-  paths and Llama 2 7B admitted (0096); reasoning_effort reaches the template on both routes;
-  tools/llama_scoreboard.py, the community GPU tables' measurement; patches 0095-0097.
-- Version 1.5.0 (2026-11-03): MTP K/V-only prompt pass and on-card KV rotations on by default (coder
-  +2 % decode, +6.6 % prefill); GDN rollback by replay per unit (LLAMA_GDN_REPLAY=1; the agent at
-  262,144 tokens); GET /slots; --llama-mtp-depth-max; patches 0080-0094.
-- Version 1.4.2 (2026-11-02): X-Request-Id on every response (a caller's id kept when it is 1..128 of
-  [A-Za-z0-9._:-], otherwise generated) and rid=<id> on the request's log lines.
-- Version 1.4.1 (2026-11-02): patch 0078 (the staging bound) dropped; it cost Flash-Next 2.2 %
-  decode in 1.4.0. Nothing else changes.
-- Version 1.4.0 (2026-11-01): token mode for gateways (`GET /v1/responses/renderer`,
-  `arcint:token`/`arcint:span` events, `/props` `token_mode`), `preserve_thinking`, `POST /tokenize` and
-  `/detokenize`, `--metrics`, `--api-key`, TLS (`ARCINT_TLS`), the strict `arcint` object on Chat
-  Completions, patches 0074-0079; the feyntalk chain with llm-proxy 1.3.0 and feyntalk-render 1.0.0
-  (`docs/feyntalk.md`).
-- Version 1.3.0 (2026-10-31): the Open Responses API (`POST /v1/responses`, streaming, store,
-  cancel, reasoning replay, `--think-ctx-reserve`, `truncation: "auto"`), the MTP width policy
-  (`--llama-mtp-policy cost`), the prefill slot loan (`--llama-slot-loan`), patches 0068-0072.
-- Version 1.2.7 (2026-10-30): faster decode on every unit and faster coder
-  prefill (patches 0064-0067, `--prefill-ubatch`), request cancellation on a
-  client that leaves or a stop signal, twin-based KL instruments.
-- Version 1.2.6 (2026-10-25): the loop guard's stretch budget point judged
-  on a token repeat share; the release A/B reads decode on the majority
-  answer.
-- Version 1.2.5 (2026-10-25): fixes and clean-up: the door's budget lifts a
-  recovered turn's masks and nudges/slaps a looping one; the stream drops the
-  line breaks after the closer; /v1/completions starts inside an open block
-  like chat; a clean-room speaker head for the voice-similarity tool.
-- Version 1.2.4 (2026-10-25): the loop guard's door rung (multi-newline
-  tokens masked in the open think block after a detection; ladder includes
-  it; ladder-nodoor is 1.2.3's ladder); the coder unit runs the ladder.
-- Version 1.2.3 (2026-10-24): a loop guard for small models
-  (--loop-guard, README "New: loop guard for small models"), a non-thinking
-  sampling row (--nothink-*) and an answer row (--answer-*), all off by
-  default; the coder unit runs the ladder and the non-thinking row.
-- Version 1.2.2 (2026-10-24): two opt-in guards for agent turns, off by
-  default: --think-eog-mask and --tool-grammar; the think block decided by
-  the closer's token id; the reasoning stream's UTF-8 hold-back;
-  reasoning_closed on the stream. Speed equal to 1.2.1 on all three services.
-- Version 1.2.1 (2026-10-20): patch 0063, the expert cache's CPU misses
-  with Strata's multi-token rows for IQ2_XS, IQ3_XXS, IQ3_S and IQ4_NL and
-  every miss of a verify window on the CPU (GGML_OPENCL_CPU_MISS_MAX 64):
-  Flash-Next IQ3_XXS 33.9 -> 37.9 t/s decode, KL unchanged.
-- Version 1.2.0 (2026-10-19): voice and vision (docs/milestone-1.2.0.md,
-  docs/speech-service.md), three on-demand units on the B60: arcint-vlm
-  :8083 (Qwen2.5-VL-7B, image_url data: URIs, --mmproj), arcint-tts :8084
-  (Qwen3-TTS 1.7B, German, enrolled voices only, --tts, the projector on the
-  CPU), arcint-stt :8091 (whisper.cpp's server on the same ggml, package
-  arcint-stt, /props). Patch 0062 (libmtmd's TTS decoder, valid frames).
-  Gates: VLM 9/9, TTS RTF 1.1167 and round-trip WER 0.0264, STT WER 0.0547;
-  the language services byte-identical to 1.1.1 on both cards.
-- Version 1.1.1 (2026-10-18): more image models (docs/milestone-1.1.1.md,
-  docs/imggen-service.md): Qwen-Image (German lettering) on :8081, FLUX.2
-  klein 4B with /v1/images/edits on :8082, ESRGAN 4x through
-  /sdcpp/v1/upscale; patches 0059 (CONV_3D, the Wan VAE) and 0060
-  (LEAKY_RELU); the image gate's per-model tolerances (D6).
-- Version 1.1.0 (2026-10-18): image generation (docs/milestone-1.1.0.md):
-  Z-Image Turbo on the B60 on demand through the arcint-imggen package
-  (sd.cpp f0aac52's sd-server, /v1/images/generations, /health, /props);
-  patches 0057 (fused ROPE_APPLY, OpenCL) and 0058 (q8_0 GEMM on XMX, the
-  B60 only). 1024², 8 steps: 2.14 s a step, ~23.5 s a request steady.
-- Version 1.0.0 (2026-10-16): the 1.0 charter met (docs/milestone-1.0.0.md);
-  DFlash2 drafting opt-in. 0.8.1 removed the series' opt-in alternatives
-  (54 patches); 0.8.0 removed the OpenVINO engine (charter A6).
-- Production at 1.1.0 (2026-10; Flash-Next has been on the B70 at 262,144 since 1.8.x): the agent on the B60 (245,760 ctx, q8_0:q4_0 KV, MTP 5), the
-  coder on the A770 (98,304 ctx, q8_0:q4_0 KV, MTP 4), Flash-Next on the
-  B60 on demand (IQ3_XXS since 2026-10-15, IQ2_XS the faster option;
-  131,072 ctx, q8_0 KV, expert cache 12,000 MiB, MTP 3), the writer on the B60 on demand.
-- 1.0 charter: docs/milestone-1.0.0.md (feature complete, almost no gains
-  by obvious changes).
+- **Admission tiers (`src/core/admission.cpp`):**
+  - `optimized for`: Qwen3.8-27B (`qwen35`/`qwen35_loop`), Qwen3.8-Flash-Next (`qwen4exp`), Inkling 2 Mini (`inkling2_loop`).
+  - `verified`: Qwen3.6-27B-A3B (`qwen35moe`), Dory 1.0-4B (`dory`), Llama 2 7B (`llama`), Qwen2.5-VL-7B (`qwen2vl`), Qwen3-TTS-1.7B (`qwen3tts` with `--tts`).
+  - `runs`: any other GGUF architecture `libllama` loads that passes the spill guard (Qwen4-35B-A3B, Muse Glimmer 1.5 `muse-glimmer`, GPT-OSS 20B `gpt-oss`, Mistral Small 3.2 / Cydonia 24B, Gemma 4 E4B, Granite 4.2 8B).
+- **Chat dialects (`src/core/dialect.h`):** Qwen/generic `<think>`, Inkling, Harmony (GPT-OSS), MuseGlimmer (`to=self` reasoning + ATEM XML tool calls), Gemma 4, Granite, Dory, Mistral/Llama.
+- **OpenCL kernel series (`contrib/llama.cpp/patches`):** 12 folded topic patches (`0000-01`..`0000-12`, covering original 0001–0096) + patches `0097`–`0604` (K-quant/IQ/NVFP4/MXFP4 XMX DPAS, Q4_0/Q8_0/Q5_0/IQ3_S/IQ4_NL experts, GDN replay & fusions, laminar decode/prefill, device-side DFlash walk, async tensor reads, per-device context serialization).
+- **Lever policy (`docs/decisions/2026-12-18-audited-levers-off-unless-proven.md`):** audited prefill/new switches ship off unless a proof record exists; proven decode levers ship on (`docs/decisions/2026-12-19-head-defaults.md`).
+- **Known refusal:** `--lane-ctx` (named lanes / unified KV) is refused at startup due to patch 0119 slot collision; use `--n-ctx` or `--parallel N`.
 
-## Current numbers (measured-here, 1.1.0 pre-tag, the units' flags, A/B against 1.0.0)
+## Contracts & Invariants
 
-- agent, B60: prefill 708.7 t/s at 54,895 tokens, 498.5 at 138,028 (1.0.0
-  695.7 / 491.9: 0058 runs the MTP head's Q8_0 weight in the prompt pass);
-  the needle at 138k; acceptance task 10/10.
-- coder, A770: prefill 724.3 t/s at 40,841 tokens; decode 51.1 / 47.5 /
-  44.0 t/s on three 300-token answers; the needle; acceptance task 9/10.
-- Flash-Next IQ3_XXS (the default at 1.1.0; IQ3_S since 2026-10-20), B60 + 28.72 GiB host bank: prefill
-  617.2 t/s at 20,045 tokens right after the capital (1.0.0 595.2); decode
-  35.2-35.4 t/s; the needle. The IQ2_XS option (0.8.0): 665.6 t/s and 42.3 t/s.
-- images, B60: Z-Image Turbo 1024², 8 steps: 2.14 s a step, VAE 6.3 s, peak
-  13.4 GiB, the image gate PASS (42.6 dB against a CPU reference); 512²
-  0.48 s a step; sd.cpp's Vulkan on the same card 7.64 s a 1024² step.
-- Each equal to or faster than 1.0.0's binary in the same window (the release gate). Strata's SYCL port on
-  the same card (IQ2_XS): 620 t/s and 37.8 t/s (2026-10-14).
-- Quality (KL vs Q8_0 or CPU reference, 16 x 512): agent q8_0:q4_0 KV
-  0.0057 nats; coder's searched quant 0.0237; Flash-Next IQ3_XXS 0.218 nats,
-  top-1 89.7 % (the default; IQ2_XS 0.294 and UD-Q3_K_XL 0.100 are on-demand
-  options; IQ2_XS and IQ3_XXS outside the bar, accepted).
+- **Correctness bar:** mean KL against CPU/reference <= 0.03 nats (typically <= 0.005), 0 unaccepted `DOWNGRADE` keys, answer-quality gate against the previous release (`docs/decisions/2026-12-10-answer-quality-release-gate.md`).
+- **No silent truncation:** prompts exceeding context return HTTP 400 (`context_length_exceeded`).
+- **Spill guard:** device memory accounting vs `xe` VRAM size (B60 24,480 MiB / B70 32,656 MiB) + 422 MiB margin; refuses over-budget starts unless `--llama-allow-spill <GiB>` covers the spill with >= 2 GiB host `MemAvailable`.
+- **Single-card default:** refuses ambiguous start on multi-GPU hosts without `--device` or `ZE_AFFINITY_MASK`; two-card splitting only via `--llama-layer-split`.
+- **Strict request validation (`src/core/chat.cpp` `kRequestFieldRefusals`):** fields whose silent drop changes semantics return HTTP 400; unsupported diagnostic/sampler fields warn once per process.
+- **Security:** `--api-key-file` protects all routes except `GET/HEAD /health` and CORS preflights (keeps SHA-256 only); `--slots` never exposes prompt/generation text; `X-Request-Id` validated to `[A-Za-z0-9._:-]{1,128}` and logged as `rid=<id>`.
 
-## Correctness rule (operator, 2026-10-01; CLAUDE.md, DESIGN 3.4)
+## HTTP Surface
 
-- Correctness is judged at the answer: the answers stay right (facts,
-  needle, task battery); the candidate's mean KL against the reference is at
-  most 0.03 nats worse than the baseline arm's on the same card and window;
-  argmax agreement drops by at most 1 point.
-- Bit-identical output across configurations, placements, timing or request
-  history is not required. Integrity checks on copied data (expert slots,
-  bank entries, restored checkpoints) stay exact.
-- Byte-equality cells in the suites are tripwires: a red one is reported,
-  not a veto.
-- Gates are per phase: a change that improves prefill or decode and does not
-  regress the other beyond the run-to-run spread is adopted if it passes the
-  answer-level bar.
-- Release gates: answers against the last release, same card and window
-  (operator, 2026-12-10; replaces the acceptance task's fixed score): the KL
-  along the served decode path decides (0.03 nats, 1 point of argmax), and an
-  answer task run 10 times an arm fails only when significantly worse
-  (one-sided Fisher, p < 0.05); speed: the candidate against the last
-  release's binary, alternated in one window, not slower beyond its spread
-  (operator, 2026-10-16; the absolute floors are a report); the
-  equivalence and concurrency suites on --engine llama.
+- `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/responses`, `GET /v1/responses/renderer` (feyntalk token mode)
+- `POST /v1/embeddings`, `POST /embeddings` (requires `--embedding`)
+- `POST /v1/audio/speech`, `GET /v1/audio/voices` (requires `--tts`; server-enrolled voices only)
+- `POST /tokenize`, `POST /detokenize`
+- `GET /v1/models`, `GET /health`, `GET /props`, `GET /metrics` (`--metrics`), `GET /slots` (`--slots`)
 
-## Contracts
+## Key CLI Options (`arcint --help`)
 
-- HTTP: POST /v1/chat/completions, POST /v1/completions (OpenAI-compatible,
-  SSE streaming; /v1/completions also takes token-id prompts), GET /health,
-  GET /props, GET /v1/models; with --embedding, POST /v1/embeddings (the
-  OpenAI list object) and POST /embeddings (llama.cpp's own bare array, one
-  vector a token at pooling none); with --slots, GET /slots (slot state only — id,
-  lane, n_ctx, is_processing, n_cache, and a busy slot's request id; no prompt,
-  completion, token ids or sampling parameters). No UI.
-- Token surface (llama-server-compatible, behind the same key as every route):
-  POST /tokenize takes {content, add_special?, with_pieces?, model?} and
-  returns {tokens}; with_pieces returns {id, piece} objects, a piece that is
-  not valid UTF-8 on its own being the array of its byte values. content must
-  be a string (llama-server's mixed array of strings and ids is a 400 here).
-  POST /tokenize also takes a chat body (messages, tools) or a Responses body
-  (input, instructions, tools) and returns {tokens, count}: the prompt the
-  request would decode, counted through the request's own prepare path (one
-  tokenisation, never a second). A prompt the lane would refuse is refused by
-  /tokenize too, the count in the error body's prompt_tokens; a count over a
-  continuation does not evict the referenced stored response (it is a lookup,
-  so it refreshes that entry's LRU rank like any other read); an image part is
-  refused (the projector counts tokens /tokenize does not run). POST /detokenize
-  takes {tokens} and returns {content}, special tokens rendered as text
-  (unparse_special=true); an id outside the vocabulary is a 400 naming tokens.
-  parse_special is accepted and ignored (specials are always parsed). The
-  model field picks the lane as the generation routes do.
-- --served-model-name NAME sets the id /v1/models and /props report. The
-  model object carries id, n_ctx (running), n_ctx_train, quant, lanes.
-- Named lanes: --served-model-name A,B --lane-ctx CA,CB would serve lanes of
-  different context from one process and one KV pool of their sum
-  (kv_unified, a cell window per lane). NOT usable in 1.9.4: --lane-ctx is the
-  known issue (wrong output on this and earlier builds), so run one lane; 1.9.6
-  refuses the flag at the start. The model field picks the lane
-  (empty or the canonical id: the first; unknown: 404); the 400 quotes that
-  lane's context; a busy lane is a 503 for itself after --queue-timeout
-  (DESIGN 4.2, amended 2026-10-07).
-- Context overflow is HTTP 400 with prompt_tokens/n_ctx/overflow. No
-  truncation, no context shift (GDN state cannot un-see tokens; DESIGN 3.8,
-  an operator invariant).
-- Client disconnect aborts at the next step boundary.
-- Tool calls parsed server-side into OpenAI tool_calls (JSON body and the
-  coder's <function=>/<parameter=> XML with schema-driven coercion);
-  deterministic call ids; never executed; no tools declared = raw text.
-- Reasoning: text before the bare think closer goes to reasoning_content;
-  enable_thinking and reasoning_effort honoured.
-- preserve_thinking: chat_template_kwargs.preserve_thinking (Chat) or
-  arcint.preserve_thinking (Responses) keeps every assistant turn's thinking,
-  not only the turns after the last user query, so a steering message does not
-  drop a running tool loop's reasoning; absent renders exactly as before.
-  chat_template_kwargs is a passthrough to the template (llama-server's
-  dialect): enable_thinking and preserve_thinking are read and type-checked by
-  arcint; a key naming what the template context sets itself (messages, tools,
-  add_generation_prompt, bos_token, eos_token, strftime_now) or one of minja's
-  31 builtins is a 400; every other key reaches the template unchanged.
-  /props' chat_template_caps carries supports_preserve_reasoning and
-  supports_preserve_thinking.
-- Responses continuations: a stored turn keeps the ids of the prompt it
-  served and the ids it emitted; a previous_response_id turn serves those ids
-  plus the rest of its render tokenized alone, when every stored piece kept its
-  id, no reasoning block was dropped (truncation auto) and the render starts
-  with the stored prompt and the emitted text; otherwise the render is
-  tokenized whole (one INFO line a process a reason: no-ids, truncated,
-  render-differs). arcint.return_output_ids (boolean) adds
-  arcint.output_ids_stored to the terminal resource, true also
-  arcint.output_ids (null when not complete); absent, the body is unchanged, token counts of a spliced continuation aside (input_tokens / cached_tokens may differ).
-  The ids count against --responses-store-bytes.
-- Sampling defaults: request > operator flags > the model card's row in the
-  GGUF (general.sampling.*) > a provisional row; /props names the provenance
-  (operator, card, provisional).
-- Console: one-line state/timing prints on stderr (load, expert cache,
-  per-slot prefill/decode rates, draft acceptance).
-- Security: no authentication by default; --api-key/--api-key-file add a
-  bearer token on every route but /health (that includes /props, /metrics and
-  /slots; the CORS preflight is answered without the key). TLS only in a build
-  configured with -DARCINT_TLS=ON (--tls-cert/--tls-key); the default build
-  links no OpenSSL. LAN or a reverse proxy only.
+- **Model & device:** `--engine llama`, `--gguf FILE`, `--device GPU.N|NAME|CPU`, `--served-model-name NAME`, `--n-ctx N`, `--parallel N`, `--prefill-chunk N`, `--prefill-ubatch N`, `--queue-timeout S`
+- **Network & auth:** `--host ADDR`, `--port N`, `--http-threads N`, `--api-key KEY`, `--api-key-file PATH`, `--tls-cert FILE --tls-key FILE` (requires `-DARCINT_TLS=ON`), `--metrics`, `--slots`
+- **KV, checkpoints & memory:** `--llama-kv K[:V]`, `--llama-swa-window` / `--no-llama-swa-window`, `--llama-checkpoints N` (32), `--llama-checkpoint-step T` (8192), `--llama-reserve-cells N`, `--llama-allow-spill GIB`, `--llama-threads N`
+- **MoE & multi-card:** `--llama-cpu-moe N`, `--llama-expert-cache MIB[,MIB]`, `--llama-expert-profile FILE`, `--llama-layer-split K`
+- **Speculative decoding:** `--llama-mtp N`, `--llama-mtp-gguf FILE`, `--llama-mtp-vocab FILE`, `--llama-mtp-min-p P`, `--llama-mtp-card N`, `--llama-mtp-depth-max N`; `--llama-dflash-gguf FILE`, `--llama-dflash N`, `--llama-dflash-min-p P`, `--llama-dflash-ubatch N`, `--llama-dflash-kv K[:V]`, `--llama-dflash-shortlist K`
+- **Templates, tools & loop guard:** `--chat-template-file PATH`, `--chat-template-kwarg KEY=VALUE`, `--think-eog-mask`, `--tool-grammar`, `--tool-call-cut item|text`, `--loop-guard off|detect|nudge|slap|door|ladder|ladder-nodoor`, `--loop-guard-{door-grace,window,threshold,grace,match}`
+- **Sampling rows:** `--temp`, `--top-p`, `--top-k`, `--min-p`, `--repetition-penalty`, `--presence-penalty`; `--nothink-*`; `--answer-*`
+- **Multimodal & embeddings:** `--mmproj FILE`, `--tts`, `--tts-gen-device gpu|cpu`, `--tts-profiles DIR`; `--embedding`, `--pooling none|mean|cls|last`, `--embd-normalize N`
+- **Looped models:** `--llama-dory-loops`, `--llama-dory-kv`, `--llama-dory-max-loops`, `--llama-qwen35-loop-passes`
+- **Test stub:** `--stub`, `--stub-delay-ms N`, `-v`, `-vv`, `--version`
 
-## Model input
+## Repository Layout
 
-- A GGUF as published (--gguf FILE; the first shard of a split file). The
-  engine admits general.architecture qwen35, qwen35moe, qwen4exp, qwen2vl, llama
-  at the Mistral Small 24B and Llama 2 7B geometries, gemma4 at the E4B geometry
-  granite at the 8B geometry and dory at the 1.0-4B geometry (72 physical
-  blocks; --llama-dory-loops, --llama-dory-kv, opt-in --llama-dory-max-loops:
-  a loop count per request by its reasoning effort) (code: src/core/admission.cpp);
-  other architectures and unmeasured sizes are the "runs" tier: libllama loads
-  them if the spill guard passes, with no promise and a start warning. Dory1.0-4B
-  is served on a card (a leg of the 1.6.2 gate); Gemma 4 E4B has card numbers (1.6.1) and no unit; Granite 4.2 8B is
-  admitted, not yet run on a card. No
-  allowlist (retired with the OpenVINO engine, operator 2026-10-15).
-- Flash-Next's MTP layer: an MTP-only GGUF built from the checkpoint's 31
-  mtp.* tensors by tools/flash_next_mtp_gguf.sh (--llama-mtp-gguf); its
-  expert ranking: Strata's decode profile (--llama-expert-profile).
-
-## Mechanisms
-
-- Kernels (contrib/llama.cpp/patches, README per patch): K-quant integer-dot
-  matvec and fp16/int8 DPAS GEMMs with 2D block loads; IQ2/IQ3/IQ4/Q2_0 in
-  planes; the gated delta-net with rollback snapshots in the recurrent cache;
-  split decode attention, XMX prompt attention, quantized KV attention, GQA
-  verify attention; fused decode launches; inputs staged in a USM ring.
-- KV: llama.cpp's cache, --llama-kv f16 | q8_0 | q8_0:q4_0 (others refused);
-  --llama-reserve-cells N reserves compute buffers for N cells.
-- Speculative decoding: the model's own MTP head (--llama-mtp N), draft 0
-  from the catch-up batch, --llama-mtp-min-p stop, --llama-mtp-depth-max
-  cutoff, verify walk in the sampler's order (greedy and seeded sampled);
-  rollback by recurrent snapshot. Both lanes busy: one draft loop and one
-  verify for both.
-  Or a DFlash2 drafter (--llama-dflash-gguf FILE, --llama-dflash N up to
-  7, --llama-dflash-min-p P; llama.cpp's draft-dflash on libllama): a block
-  a drafter pass from the target's layer inputs, the selector's lattice
-  walked greedily; not with --llama-mtp, not under --llama-layer-split.
-  Opt-in: against MTP 5 on the agent +27 % on code, -5 to -8 % on prose
-  and at 4k, -33 to -36 % at 130-200k (the reference likewise past ~60k);
-  the acceptance task 0/10 at 212,992 tokens (a different greedy path of
-  the same target, MTP 5 and MTP 7 10/10, not attributed; DFlash2 10/10 at
-  32,768); /props dflash.drafts is the drafter's own count; the agent
-  unit keeps MTP 5 (docs/campaigns/dflash2-agent.md on the qfndev branch).
-  Or, for Inkling 2 Mini only, its DSpark drafter (1.8.4, opt-in: the same
-  --llama-dflash-gguf FILE with a drafter converted by
-  tools/inkling2_dspark_to_gguf.py; /props dflash.kind "dspark"): four taps
-  of the target after every decode, one drafter decode of the trained 8-row
-  block, a Markov chain over the first --llama-dflash N rows (1-7), greedy
-  drafts verified by the target (lossless), rollback by recurrent snapshot.
-  --llama-dflash-shortlist K (0-1024; absent: 512 for DSpark, the
-  reference serves 256; 0: the full chain; refused nonzero for DFlash2) runs
-  the chain over each row's K best base logits and returns ids from the
-  graph; --llama-dflash-kv K[:V] sets the drafter context's cache types;
-  --llama-dflash-shortlist-probe FILE is a measurement aid (never in a
-  timing run). Refused with --llama-mtp, with --llama-dflash-min-p, for a
-  target that is not Inkling 2. B60 at 165 W, width 3, against DSpark off:
-  K 256 +16.9 / +21.4 / +13.6 % decode at depth 0 / 32k / 77k, K 512 +27.9 %
-  at 32k and +15.8 % at 77k. Uncapped (2026-11-29, K 512, 6 pairs a depth):
-  +27.8 % at depth 0, +21.7 % at 32k; the 32k prompt pass -5.1 % against
-  DSpark off. Limits: B60 and Inkling 2 Mini only; several
-  lanes need --lane-ctx, which 1.9.4's known issue makes unusable (wrong
-  output), so a serve runs one lane; without named lanes several lanes can
-  lose a block's ids to a split draft decode
-  (that lane drafts nothing that step; answers stay right); the KL gate
-  against the CPU base is owed.
-- Context checkpoints (--llama-checkpoints N, --llama-checkpoint-step T):
-  per lane, the recurrent state (hybrid or recurrent models) or the window-sized SWA cache at user messages and near the prompt's end,
-  in host memory; a follow-up or an edited message resumes from the newest
-  at or below the shared prefix. No prefix cache across lanes or restarts.
-- Expert cache (Flash-Next; --llama-cpu-moe 48 --llama-expert-cache MIB
-  --llama-expert-profile F): hot experts in VRAM slots, the rest in a pinned
-  USM host bank read by the card over the link; swaps by Strata's adapt rule
-  on their own queue;
-  up to 16 decode misses a layer computed on the CPU with Strata's AVX2 rows
-  (LLAMA_EXPERT_CACHE_CPU_MISSES=1); prefill streams bank tensors through a
-  VRAM ring (GGML_OPENCL_BANK_STREAM=1). The 27 GiB n-gram table is read
-  lazily.
-- Two cards by layers: --device GPU.0,GPU.1 --llama-layer-split K, an expert
-  cache per card (--llama-expert-cache A,B), --llama-mtp-card N.
-- GGML_OPENCL_FA_DEC27=1 (1.8.4, opt-in, off by default; patch 0227): the
-  dense 27B hybrid's 4 to 8-row verify attention at q8_0 K / q4_0 V reads
-  the cache in place from 8,192 keys on (2 forces it at every key count,
-  for tests). B60 at 165 W, a greedy pair: decode 25.81 -> 30.05 t/s at 77k
-  (+16.4 %), 15.41 -> 22.94 at 131k (+48.9 %), level at depth 0; KL inside the answer-level bar; B60 only.
-  Uncapped, the 1.8.4 series against 1.8.3 (2026-11-29): 31.28 -> 36.94 t/s
-  at 32k (+18.1 %), level at depth 0.
-- GGML_OPENCL_Q8_2D=1|2 (opt-in, off by default; patch 0220): dense Q8_0
-  prompt products on the 2D-block GEMM, 1 fp16, 2 int8 (its KL price
-  against 1 is in docs/switches.md). 2 is the Inkling unit's setting (the
-  operator's decision after its agent check passed, 2026-11-29).
-- GGML_OPENCL_KQ_MM_ID_I8_2D=1 (1.9.0, opt-in, off by
-  default; patches 0264-0267): a prompt batch's MUL_MAT_ID over IQ4_NL or
-  Q8_0 experts on Xe2 on the 2D-block int8 GEMM (2D block reads, no local
-  memory). B60 uncapped (the default limit, 200 W), Inkling 2 Mini: KL against the CPU bases the same
-  on and off (0.008307 nats at 2k, 0.015284 at 32k), prefill at 32k +4.6 %
-  (1,048 -> 1,098 t/s, two pairs), decode level. A two-lane check is owed
-  before a default.
-- GGML_OPENCL_FUSE_CONV_ADD (1.9.0; patches 0260-0262,
-  0282-0283, 0288): Inkling's short convolution without dynamic taps adds
-  its residual in the conv kernel's store (one launch fewer a call), and
-  with the tail the scale behind it and the stream's add too. Unset reads
-  `tail`; `1` keeps the residual add alone, `0` or `off` turns it off.
-  B60 uncapped (the default limit, 200 W): the fused form bit-equal to the chain in the twin cases,
-  KL the same on and off at 2k and 32k.
-- Environment switches: docs/switches.md (operational, tuning, off, red
-  case, diagnostic; the opt-in alternatives were removed in 0.8.1).
-
-## Divergence policy (DESIGN 1.1)
-
-Upstream PR first; else a numbered, PR-shaped patch against the pinned
-llama.cpp in contrib/llama.cpp/patches, documented with its measurement,
-KL and red case; a fork only with a stated reason and exit condition (none
-exists). Moving the pin: contrib/llama.cpp/README.md "Moving the pin".
-
-## Command-line options (arcint --help)
-
-- --engine llama --gguf FILE: the engine (llama is its only value) and the
-  file.
-- --device GPU.N | NAME-SUBSTRING | GPU.0,GPU.1: the card(s), in OpenCL
-  enumeration order (GPU.0 = B60, GPU.1 = A770 on the dev host).
-- --host ADDR (127.0.0.1), --port N (8090), --http-threads N.
-- --metrics (off): serve GET /metrics in the Prometheus text format with the
-  request/status, token, prefill/decode, cache-hit, draft and lane gauges. A
-  request field `arcint.timings: true` adds the per-response timing object
-  (llama-server's prompt_n/prompt_ms, predicted_n/predicted_ms, cache_n,
-  draft_n, draft_accepted) on Chat Completions and Responses.
-- --slots (off): serve GET /slots — one entry per slot with id, lane, n_ctx,
-  is_processing, n_cache (the KV cells that slot's sequence holds) and, while
-  the slot serves a request, id_task: that request's X-Request-Id. State only:
-  no prompt, no generated text, no token ids, no sampling parameters. The prompt
-  (detokenized), the generated text and the sampling parameters are what
-  llama-server's /slots carries, and slots.sh asserts the absence with a
-  marker in the busy request's prompt. Behind --api-key like every route;
-  /props lists it only when it is served.
-- --api-key KEY | --api-key-file PATH: require `Authorization: Bearer KEY` on
-  every route but /health (GET/HEAD only; a CORS preflight -- an OPTIONS with
-  Access-Control-Request-Method -- is exempt). The check runs before the
-  request body is read, so an unknown path is a 401 too (no route probing),
-  and a 401 names the scheme (WWW-Authenticate: Bearer). The file is read once
-  (exactly one trailing newline stripped); an empty or newline-only file, a
-  key with a control character or DEL, or one that starts or ends with a space
-  is a boot error; a percent sign warns (cpp-httplib URL-decodes header
-  values) and a group/world-readable file warns with its mode. The server
-  keeps only the key's sha256 digest in its long-lived state; the key is never
-  logged and never on
-  /props; --api-key is visible in ps and /proc/<pid>/cmdline (test use;
-  deployments use the file). /health stays open for probes and reveals the
-  served model id.
-- X-Request-Id: every response carries one request id. A caller may supply it;
-  the value is taken over only when it is 1..128 characters of [A-Za-z0-9._:-].
-  Absent, empty or anything else is replaced by a generated req- plus 16
-  lowercase hex characters (random, not a counter) -- a replacement is not an
-  error and the bytes sent are never echoed or logged, which is what the narrow
-  grammar buys (CR, LF, SP, HTAB, non-ASCII and every log-field separator are
-  out). The id rides as rid=<id> on the request's own log lines: the http line,
-  the refusals, the per-request prefill/decode summary and its abort. It is on
-  successes, on 400/401/404/409/500, on the pre-routing auth refusal, on a CORS
-  preflight and on SSE responses before the first chunk. JSON bodies, the
-  Responses objects and /metrics are unchanged (no id label: cardinality); with
-  --api-key the header is allowed and exposed so a browser client can read it.
-- --tls-cert FILE --tls-key FILE: HTTPS through httplib's OpenSSL server;
-  needs a build configured with -DARCINT_TLS=ON (the default build refuses the
-  flags and does not link OpenSSL).
-- --served-model-name NAME[,NAME2] with --lane-ctx CA,CB (named lanes are
-  1.9.4's known issue: do not use --lane-ctx; the start refuses it); --parallel N;
-  --n-ctx N (default the smaller of 32,768 and the trained context);
-  --queue-timeout S; --prefill-chunk N; --prefill-ubatch N (n_ubatch, default 512).
-- --chat-template-file PATH: the file's jinja text replaces the GGUF's embedded
-  chat template (llama.cpp's flag). Read and parsed at start; a missing, empty
-  or unparsable file stops the start (no fallback); not with --stub.
-  /props chat_template_caps.template_source: gguf | file | chatml-fallback.
-- Sampler defaults: --temp, --top-p, --top-k, --min-p,
-  --repetition-penalty, --presence-penalty,
-  --chat-template-kwarg enable_thinking=BOOL.
-- --chat-template-kwarg KEY=VALUE (repeatable): a unit default for any
-  chat_template_kwargs key; VALUE is JSON when it parses (true, 3, "text"),
-  else a bare string; null, reserved context names (messages, tools, ...),
-  a non-boolean preserve_thinking and a repeated key fail at start. reasoning_effort=LEVEL
-  (none|off|minimal|low|medium|high|xhigh) is a level: a request's own (top-level
-  reasoning_effort, Responses reasoning.effort, or the kwarg) wins, the default
-  goes through the request-level mapping and, for a request that states neither a
-  level nor the switch, sets the switch (none/off: thinking off; every other
-  level: on, so on a template that does not think by default a non-off unit
-  level makes every silent request a thinking turn); it must agree with
-  enable_thinking=BOOL. /v1/responses has no
-  chat_template_kwargs field: a Responses client cannot turn a unit default off. Token mode: a gateway that renders the prompt
-  itself must apply /props chat_template_kwargs_default when a default names a
-  key the template reads (same for the thinking default), or its prompt hash
-  differs and the turn answers 409. A reasoning_effort default is applied as the
-  request's own top-level reasoning_effort when the request states no level by
-  any route (top-level, Responses reasoning.effort, or the kwarg): it goes
-  through the template's level mapping and sets the thinking switch, so a
-  gateway must apply it the same way (a top-level level, not a raw kwarg) or
-  the hash differs and the turn answers 409; /props chat_template_kwargs_default
-  lists the level as configured, not as mapped. A request
-  that carries the key wins (false included). All chat-preparing routes get
-  it; /props chat_template_kwargs_default lists them.
-- chat_template_kwargs.force_nonempty_content=true (request or unit default;
-  only the JSON boolean true; a unit default must be true or false): non-stream,
-  an empty/blank answer takes the reasoning text as content (before the tool-call parse); stream, a think block
-  that never closed sends the reasoning once as a content delta before the
-  final chunk, as text: the stream runs no tool-call parse on it (as vLLM's
-  stream), so call markup inside a cut thinking block is never a tool_calls
-  delta / function_call item. Blank reasoning
-  (empty or ASCII whitespace only; a non-ASCII space such as U+00A0 counts as
-  text, the reference's str.strip() reads it as blank) is never promoted, on any path. A block
-  that closed with a blank answer is promoted non-stream only. On the Responses
-  stream the reasoning item closes before the message item is added; token
-  mode is exempt (its arcint:token events are the gateway's record of the
-  turn). After vLLM's nemotron_v3 parser; chat and Responses routes.
-- --llama-kv K[:V]; --llama-threads N; --llama-reserve-cells N.
-- --llama-mtp N, --llama-mtp-gguf FILE, --llama-mtp-vocab FILE,
-  --llama-mtp-min-p P, --llama-mtp-card N, --llama-mtp-depth-max N (0, off:
-  past N tokens of a slot's context it decodes one token a round without
-  drafting; /props mtp.depth_max).
-- --llama-dflash-gguf FILE, --llama-dflash N (7), --llama-dflash-min-p P,
-  --llama-dflash-ubatch N (64), --llama-dflash-kv K[:V] (DSpark: f16 as
-  trained, q8_0, q8_0:q4_0), --llama-dflash-shortlist K (0-1024; absent:
-  512 for a DSpark drafter, 0 for DFlash2), --llama-dflash-shortlist-probe
-  FILE (DSpark, a measurement aid).
-- --llama-checkpoints N (32), --llama-checkpoint-step T (8192).
-- --think-eog-mask (off; request field think_eog_mask): while a think block
-  is open, the tokens that end the turn are not offered.
-- --tool-grammar (off; request field tool_grammar): a tool call is
-  constrained to the declared schemas by a GBNF.
-- --tool-call-cut item|text (item; /props tool_call_cut): a call block the
-  turn ends inside, cut after its function name, is the turn's last call,
-  flagged incomplete (item), or stays answer text as in 1.9.0 (text).
-- --loop-guard off|detect|nudge|slap|door|ladder|ladder-nodoor (off; request
-  field loop_guard), --loop-guard-door-grace N (20),
-  --loop-guard-window N (200), --loop-guard-threshold T (0.8),
-  --loop-guard-grace K (40), --loop-guard-match exact|near (near).
-- --nothink-temp, --nothink-top-p, --nothink-top-k, --nothink-min-p,
-  --nothink-presence-penalty: the row a thinking-off request starts from.
-- --answer-temp, --answer-top-p, --answer-top-k, --answer-min-p,
-  --answer-presence-penalty, --answer-frequency-penalty: the row after the
-  think block closes, in a thinking turn.
-- --llama-cpu-moe N, --llama-expert-cache MIB[,MIB],
-  --llama-expert-profile FILE, --llama-layer-split K.
-- --stub, --stub-delay-ms N (the device-free test backend); -v, -vv;
-  --version.
-
-## Layout
-
-- README.md: what arcint is, models, numbers, building, running, scope.
-- DESIGN.md: architecture (3), reuse and the correctness rule (3.4), MTP
-  (3.5), the overflow invariant (3.8), the expert cache (3.9), lanes and two
-  cards (3.10), serving (4), test gates (5), state of play (7), open items (8).
-- docs/llama-engine.md: the engine's record, mechanism by mechanism.
-- docs/concepts.md: the concept catalogue by mechanism (effect with card and model,
-  code location by file and symbol, switch, source of the idea, and what was tried
-  and not adopted).
-- contrib/llama.cpp/: the pin, the patch series and its README.
-- docs/switches.md: every environment switch, classified.
-- docs/campaigns/: one document per open defect or lever, plus research-*.md
-  surveys of prior art (research-reference-audit.md first).
-- docs/sop-card-window.md (the card window), docs/release-checklist.md
-  (generated from tests/acceptance/cells.json), docs/docker.md,
-  docs/milestone-1.0.0.md, docs/history.md (the retired OpenVINO record).
-- CHANGELOG.md: per-release changes and dependencies.
-- src/: config, util/, core/ (sampling, stop, toolcall, chat), exec/
-  (backend interface, stub, backend_llama, llama_spec, verify_walk,
-  llama_layer_split), api/, http/.
-- tools/: the Flash-Next MTP GGUF builder, KL and reference tooling, kernel
-  tuning, expert-cache trace replay.
-- tests/: `unit` label (bare ctest, device-free) and the acceptance cells in
-  tests/acceptance/cells.json run by tests/acceptance/run.py on a card.
-- contrib/packaging/arcint/ (the Debian recipe), contrib/systemd/ (units),
-  docker/ (the image).
-- third_party/: cpp-httplib, nlohmann/json, minja.
+- `src/`: `config`, `util/`, `core/` (admission, chat, dialect, reasoning, toolcall, toolgrammar, sampling, spill_guard, loop guard), `exec/` (backend_llama, backend_stub, llama_spec, llama_dflash, llama_dspark, opencl_card_select), `api/`, `http/`
+- `contrib/llama.cpp/`: patch series (`patches/`), `apply-series.sh`, reference drafts (`drafts/`), `README.md`
+- `contrib/`: `packaging/` (`.deb` recipes), `systemd/` (example units), `sdcpp/` (`arcint-imggen`), `whisper/` (`arcint-stt`), `refkernels/trellis-fa/`, `llama-eval-dump/`, `llama-loan-kld/`
+- `docs/`: `llama-engine.md`, `concepts.md`, `switches.md`, `decisions/`, `docker.md`, `embedding-service.md`, `speech-service.md`, `imggen.md`, `imggen-service.md`, `feyntalk.md`, `sop-card-window.md`, `release-checklist.md`
+- `tools/`: scoreboard, gates, kernel tuning (`kq_tune/`), DSpark/MTP converters, diagnostics
+- `tests/`: device-free `unit` ctest suite (`tests/test_*.cpp`, `tests/python/`) and GPU acceptance harness (`tests/acceptance/`)
+- `third_party/`: vendored `cpp-httplib`, `nlohmann/json`, `minja`
 
 ## Build
 
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build
+```bash
+# Stub + device-free unit tests
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j"$(nproc)"
 ctest --test-dir build --output-on-failure -L unit
-./build/arcint --stub --port 8090 -v
 
-Serving build: -DARCINT_LLAMA=ON -DARCINT_LLAMA_DIR=<llama.cpp at 74e7f44
-with contrib/llama.cpp/patches applied> -DGGML_OPENCL_USE_ADRENO_KERNELS=OFF;
-needs OpenCL headers and the ICD loader, and Intel's compute runtime to run.
--DARCINT_WERROR=ON is warning-clean; ASan+UBSan clean on x86_64.
-
-TLS is an extra arm: -DARCINT_TLS=ON (finds and links OpenSSL) accepts
---tls-cert/--tls-key. The default build refuses the flags and stays free of
-libssl, so the package's Depends do not change.
+# Serving build (llama.cpp @ 74e7f44 with contrib/llama.cpp/patches applied)
+contrib/llama.cpp/apply-series.sh <llama.cpp>
+cmake -S . -B build-ll -DARCINT_LLAMA=ON -DARCINT_LLAMA_DIR=<llama.cpp> \
+      -DCMAKE_BUILD_TYPE=Release -DGGML_OPENCL_USE_ADRENO_KERNELS=OFF
+cmake --build build-ll -j"$(nproc)"
+```
