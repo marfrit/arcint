@@ -4039,7 +4039,7 @@ private:
             // lane for its whole remaining run after the client has left.
             if (stop_requested(in) || (in.peer_alive && !in.peer_alive())) return false;
             size_t e = at;
-            if (!in.preserve_kv && step(at, list.empty(), newest(), e)) save_ckpt_locked(seq, at);
+            if (step(at, list.empty(), newest(), e) && !in.preserve_kv) save_ckpt_locked(seq, at);
             const FtracePhase ftp(GGML_FTRACE_PHASE_PREFILL);
             if (!decode(prompt.data() + at, e - at, at))
                 throw std::runtime_error("llama_decode failed during prefill");
