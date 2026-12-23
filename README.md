@@ -16,7 +16,7 @@ Companion services built against the same patched `ggml` tree:
 - **Vision & Speech:** multimodal `image_url` input (`--mmproj`) and German TTS with server-enrolled voices (`--tts`, Qwen3-TTS) in `arcint` via `libmtmd`; German/multilingual STT via [whisper.cpp](https://github.com/ggml-org/whisper.cpp) in `arcint-stt` ([contrib/whisper](contrib/whisper), [docs/speech-service.md](docs/speech-service.md)).
 - **Embeddings:** `POST /v1/embeddings` and `POST /embeddings` via `--embedding`, `--pooling`, and `--embd-normalize` ([docs/embedding-service.md](docs/embedding-service.md)).
 
-Further reading: [DESIGN.md](DESIGN.md) (architecture & gates), [llm.txt](llm.txt) (machine summary), [docs/llama-engine.md](docs/llama-engine.md) (engine mechanisms), [docs/concepts.md](docs/concepts.md) (kernel/engine catalogue), [docs/switches.md](docs/switches.md) (environment switches), [CHANGELOG.md](CHANGELOG.md).
+Further reading: [DESIGN.md](DESIGN.md) (architecture & gates), [llm.txt](llm.txt) (machine summary), [docs/llama-engine.md](docs/llama-engine.md) (engine mechanisms), [docs/concepts.md](docs/concepts.md) (kernel/engine catalogue), [docs/switches.md](docs/switches.md) (environment switches), [CHANGELOG.md](CHANGELOG.md). For the overarching glass-box stack mission (`arcint` / `feyntalk` / `harcint` + `interruptus`), see `harcint/MISSION.md`.
 
 ## Models & Admission Tiers
 
