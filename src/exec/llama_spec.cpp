@@ -28,6 +28,7 @@
 // the streams; the head takes their mix (qwen4exp.cpp's build_hc_mix with the
 // nextn.hc_head_* weights), which DraftHead computes before the rows.
 #include "exec/draft_policy.h"   // --llama-mtp-policy cost (campaign research-mtp-width-policy 5.2)
+#include "exec/draft_stop.h"   // the min-p stop rule, host form (ARCINT_MTP_MIN_P_DEV)
 #include "exec/llama_spec.h"
 
 #ifdef ARCINT_LLAMA
@@ -122,7 +123,7 @@ public:
     // MTP head file) has none (patch 0105: a head file without the LM head);
     // empty or equal to `gguf`: no second place to look
     bool init(const std::string& gguf, const std::string& rows_gguf, const std::string& ids_path, int n_in, int n_embd,
-              int n_vocab, std::string& err) {
+              int n_vocab, float min_p, std::string& err) {
         std::ifstream f(ids_path, std::ios::binary);
         if (!f) {
             err = "cannot read " + ids_path;
@@ -271,17 +272,35 @@ public:
                 arg_ = prob_ = nullptr;
             }
         }
+        // ARCINT_MTP_MIN_P_DEV: the min-p stop decided in the graph, on the probability prob_ already
+        // computed (the exact softmax, no lmax - 16 cut - the cut form differs by at most (n - 1) * e^-16,
+        // exec/draft_stop.h). This ggml has no comparison op, so the predicate is the relu margin
+        // relu(floor - prob_): nonzero exactly when prob_ < floor, and relu(0) = 0 keeps the strictness
+        // (a probability equal to the floor is not below it). Only with a floor: at min_p <= 0 the chain
+        // has no stop to decide, and no probability is computed for it. A backend that does not serve
+        // RELU/SUB keeps today's host comparison and says so once.
+        min_p_ = min_p;
+        if (argmax_dev_ && min_p > 0.0f) {
+            thr_   = ggml_new_tensor_1d(ctx_, GGML_TYPE_F32, 1);   // the floor, set after the allocation
+            below_ = ggml_relu(ctx_, ggml_sub(ctx_, thr_, prob_));
+            if (!ggml_backend_supports_op(be_, below_)) {
+                log::warn("mtp", "draft head: the backend does not serve RELU/SUB; the min-p stop stays on the host (ARCINT_MTP_MIN_P_DEV ignored)");
+                below_ = thr_ = nullptr;
+            }
+        }
         gf_  = ggml_new_graph(ctx_);
         ggml_build_forward_expand(gf_, out_);
         if (argmax_dev_) {
             ggml_build_forward_expand(gf_, arg_);
             ggml_build_forward_expand(gf_, prob_);
+            if (below_ != nullptr) ggml_build_forward_expand(gf_, below_);
         }
         buf_ = ggml_backend_alloc_ctx_tensors(ctx_, be_);
         if (buf_ == nullptr) {
             err = "cannot allocate the draft head on the device";
             return false;
         }
+        if (thr_ != nullptr) ggml_backend_tensor_set(thr_, &min_p_, 0, sizeof(min_p_));
         ggml_backend_tensor_set(w_, rows.data(), 0, rows.size());
         if (hc > 1) {
             ggml_backend_tensor_set(wn, hc_norm.data(), 0, hc_norm.size());
@@ -294,6 +313,11 @@ public:
     }
 
     size_t rows() const { return ids_.size(); }
+
+    // whether the graph carries the device min-p predicate (ARCINT_MTP_MIN_P_DEV
+    // can only decide the stop on the card when it does: the floor, the
+    // ARGMAX/GET_ROWS switch, and a backend that serves RELU/SUB)
+    bool has_below() const { return below_ != nullptr; }
 
     // the head's row buffer on the card: allocated by ggml_backend_alloc_ctx_tensors, so it
     // is not in llama_get_memory_breakdown and the spill guard counts it separately
@@ -383,8 +407,10 @@ public:
     }
 
     // the token the head input `h` drafts, -1 when the device refuses; with
-    // `prob`, its probability over the subset's rows
-    int pick(const float* h, float* prob = nullptr) {
+    // `prob`, its probability over the subset's rows; with `below`, whether
+    // the device's predicate put that probability below the floor (only
+    // when the graph built one: has_below())
+    int pick(const float* h, float* prob = nullptr, bool* below = nullptr) {
         ggml_backend_tensor_set(h_, h, 0, static_cast<size_t>(n_embd_) * sizeof(float));
         if (ggml_backend_graph_compute(be_, gf_) != GGML_STATUS_SUCCESS) return -1;
         if (argmax_dev_) {
@@ -392,6 +418,11 @@ public:
             ggml_backend_tensor_get(arg_, &best, 0, sizeof(best));
             if (best < 0 || static_cast<size_t>(best) >= ids_.size()) return -1;
             if (prob != nullptr) ggml_backend_tensor_get(prob_, prob, 0, sizeof(float));
+            if (below != nullptr && below_ != nullptr) {
+                float b = 0.0f;
+                ggml_backend_tensor_get(below_, &b, 0, sizeof(float));
+                *below = b != 0.0f;
+            }
             return ids_[static_cast<size_t>(best)];
         }
         ggml_backend_tensor_get(out_, logits_.data(), 0, logits_.size() * sizeof(float));
@@ -422,6 +453,9 @@ private:
     ggml_tensor*          out_  = nullptr;
     ggml_tensor*          arg_  = nullptr;   // ARCINT_DRAFT_HEAD_ARGMAX_DEV: [1] the subset's argmax
     ggml_tensor*          prob_ = nullptr;   // and its softmax probability
+    ggml_tensor*          thr_  = nullptr;   // ARCINT_MTP_MIN_P_DEV: [1] the min-p floor
+    ggml_tensor*          below_ = nullptr;  // and [1]: relu(floor - prob_), nonzero exactly below the floor
+    float                 min_p_ = 0.0f;
     bool                  argmax_dev_ = false;
     ggml_cgraph*          gf_   = nullptr;
     int                   n_embd_ = 0;
@@ -500,7 +534,24 @@ public:
         }
         if (!vocab.empty()) {
             head_ = std::make_unique<DraftHead>();
-            if (!head_->init(gguf, rows_gguf, vocab, n_embd_, llama_model_n_embd(model), n_vocab_, err)) return;
+            if (!head_->init(gguf, rows_gguf, vocab, n_embd_, llama_model_n_embd(model), n_vocab_, min_p_, err)) return;
+        }
+        // ARCINT_MTP_MIN_P_DEV: the min-p stop decided by the head's graph (the device predicate on
+        // prob_), not by the host comparison. Off by default; ARCINT_MTP_MIN_P_DEV_CHECK turns it on
+        // and compares the predicate against the host rule on the same prob_ readback, tolerance 0.
+        // It needs the head's graph to carry the predicate (ARCINT_DRAFT_HEAD_ARGMAX_DEV and a backend
+        // that serves RELU/SUB, a floor above 0); without one the host stop stays and the refusal is named.
+        {
+            const char* e = std::getenv("ARCINT_MTP_MIN_P_DEV");
+            min_p_dev_ = e != nullptr && std::atoi(e) != 0;
+            const char* chk = std::getenv("ARCINT_MTP_MIN_P_DEV_CHECK");
+            min_p_dev_check_ = chk != nullptr && std::atoi(chk) != 0;
+            if (min_p_dev_check_) min_p_dev_ = true;
+        }
+        if (min_p_dev_ && min_p_ > 0.0f && !head_) {
+            log::warn("mtp", "ARCINT_MTP_MIN_P_DEV needs --llama-mtp-vocab: without the draft head the min-p stop stays on the host (llama_get_logits_ith row)");
+        } else if (min_p_dev_ && min_p_ > 0.0f && head_ && !head_->has_below()) {
+            log::warn("mtp", "ARCINT_MTP_MIN_P_DEV: the head's graph has no device min-p predicate (ARCINT_DRAFT_HEAD_ARGMAX_DEV off, a floor of 0, or the backend does not serve RELU/SUB); the min-p stop stays on the host");
         }
         // ARCINT_MTP_CAPTURE (exec/mtp_capture.h): the target's and the head's rows at every
         // prompt position. It needs the unmasked MTP context, which only the draft vocabulary gives.
@@ -713,12 +764,24 @@ public:
             for (size_t k = 0; k < n_parts; ++k) {
                 if (!st[k].on) continue;
                 if (i == 0) lanes_[static_cast<size_t>(parts[k].seq)].mtp_end = parts[k].pos0 + 1;
-                int          tok  = -1;
-                float        prob = 1.0f;
-                const float* h    = nullptr;
+                int          tok   = -1;
+                float        prob  = 1.0f;
+                bool         below = false;   // ARCINT_MTP_MIN_P_DEV: the graph's predicate on prob
+                const float* h     = nullptr;
+                // the device stop is only available with the head's predicate; a head-less MTP
+                // (or a graph without one) keeps the host comparison below. With the device stop
+                // the probability is read only for what still needs it (the trace, the policy, or
+                // the check): the stop itself is the graph's margin.
+                const bool dev_stop = min_p_dev_ && head_ && head_->has_below();
                 if (head_) {
-                    h   = llama_get_embeddings_nextn_ith(ctx_dft_, st[k].idx);   // unmasked: the batch index
-                    tok = h != nullptr ? head_->pick(h, st[k].want_p ? &prob : nullptr) : -1;
+                    h = llama_get_embeddings_nextn_ith(ctx_dft_, st[k].idx);   // unmasked: the batch index
+                    const bool need_prob =
+                        st[k].want_p && (!dev_stop || st[k].record || policy_ != nullptr || min_p_dev_check_);
+                    tok = h != nullptr ? head_->pick(h, need_prob ? &prob : nullptr, dev_stop ? &below : nullptr) : -1;
+                    if (min_p_dev_check_ && dev_stop && tok >= 0) {
+                        ++min_p_dev_compared_;
+                        if (below != draft_below_floor(prob, min_p_)) ++min_p_dev_mismatches_;
+                    }
                 } else {
                     const float* l = llama_get_logits_ith(ctx_dft_, st[k].idx);
                     h   = llama_get_embeddings_nextn_ith(ctx_dft_, st[k].idx);
@@ -735,8 +798,11 @@ public:
                 }
                 // the min-p floor stays a floor over the policy (the reference's
                 // cost arm has none; section 7.1): a draft below it is never
-                // verified, the policy sees the chain stop there.
-                if (prob < min_p_) {
+                // verified, the policy sees the chain stop there. With
+                // ARCINT_MTP_MIN_P_DEV the decision is the graph's predicate;
+                // otherwise the host comparison on the probability the head
+                // (or the full row) produced.
+                if (dev_stop ? below : prob < min_p_) {
                     if (st[k].record) parts[k].probs->push_back(prob);
                     st[k].floor_stopped = true;
                     st[k].on            = false;
@@ -757,6 +823,10 @@ public:
                 if (!go) st[k].on = false;
             }
         }
+        if (min_p_dev_check_)
+            log::warn("mtp", "MTP-MIN-P-CHECK: device stop compared=%llu mismatches=%llu (tolerance 0)",
+                      static_cast<unsigned long long>(min_p_dev_compared_),
+                      static_cast<unsigned long long>(min_p_dev_mismatches_));
         // --llama-mtp-policy cost: the verify is the policy's width, not the
         // drafted chain (section 5.2). Truncate each part's drafts to
         // best_rows - 1 and the probability list to the verified drafts (the
@@ -953,6 +1023,10 @@ private:
     llama_batch_ext*   bd_      = nullptr;
     int                n_draft_ = 0;
     float              min_p_   = 0.0f;
+    bool               min_p_dev_ = false;        // ARCINT_MTP_MIN_P_DEV: the stop is the graph's predicate
+    bool               min_p_dev_check_ = false;  // ARCINT_MTP_MIN_P_DEV_CHECK: compare it, tolerance 0
+    uint64_t           min_p_dev_compared_ = 0;
+    uint64_t           min_p_dev_mismatches_ = 0;
     std::unique_ptr<DraftPolicy> policy_;   // --llama-mtp-policy cost, one lane
     int                n_embd_  = 0;
     int                n_vocab_ = 0;

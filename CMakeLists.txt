@@ -411,6 +411,7 @@ if(ARCINT_TESTS)
     tests/test_mtp_capture.cpp
     tests/test_draft_policy.cpp
     tests/test_dflash_walk.cpp
+    tests/test_draft_stop.cpp
     tests/test_dflash_plan.cpp
     tests/test_spec_watchdog.cpp
     tests/test_dflash_mask.cpp
