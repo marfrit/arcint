@@ -18,6 +18,18 @@ plugin patch series, its patch level part of the package version (`+p1` …
 was retired in 0.8.0. Citations "DESIGN §x" in the entries before 0.8.0
 point into `DESIGN.md` at the tag `openvino-history` (`docs/history.md`).
 
+## Unreleased
+
+NEW (OpenCL, opt-in): the masked argmax of a logits row (`ARCINT_MASK_DEV`, llama.cpp 0612): a greedy
+single-lane decode with a mask in its way (the think-block's end-of-generation / stop / opener ids, the
+loop-guard door's ids) asks the card for the first index of the largest unmasked logit instead of pulling
+the 0.95 MiB row. The sampler hands the mask's id set to the decode as mask words, the OpenCL kernel
+`kernel_argmax_mask_f32` folds the row in `kernel_argmax_first_f32`'s order skipping the masked indices, and
+`llama_set_logits_argmax_mask` carries the words; every id masked answers -1 and reads the row as today.
+Off; a grammar's mask is a full-vocabulary pass the host owns, so a grammar keeps the row, and the door's
+masked-id counters are not incremented on the device path. `ARCINT_MASK_DEV_CHECK=1` compares the masked
+argmax against the host rule at tolerance 0. The card row is owed.
+
 ## 1.9.7 — 2026-12-22
 
 FIX (llama): a `GGML_OP_FLASH_ATTN_EXT` is paged when `ggml_flash_attn_ext_set_pages()` made it paged, not when

@@ -38,7 +38,7 @@ PATCHES = ARC_ROOT / "contrib" / "llama.cpp" / "patches"
 BASELINE = ARC_ROOT / "contrib" / "llama.cpp" / "patch-attribution-baseline.txt"
 
 # the frozen list as this tree carries it: a key added or removed is a decision somebody records
-EXPECTED_PATCHES = 425   # 0587-0600: paged predicate, verify top-k, two async reads, nGPT, NVFP4 rows, the Q4_K/F32 tiles, unroll, IQ3_S wide/2D, HC decode, DFlash walk; 0601-0604: NVFP4/MXFP4/Q4_0; 0605: arcwell NVMe->VRAM P2P DMA
+EXPECTED_PATCHES = 426   # 0587-0600: paged predicate, verify top-k, two async reads, nGPT, NVFP4 rows, the Q4_K/F32 tiles, unroll, IQ3_S wide/2D, HC decode, DFlash walk; 0601-0604: NVFP4/MXFP4/Q4_0; 0605: arcwell NVMe->VRAM P2P DMA; 0612: the masked argmax fold
 EXPECTED_UNKNOWN = 339
 EXPECTED_KEYS_SHA256 = "d1d20be87765502c1c2f608a36dcfa86ecc10f7f1319bb8b0e274343ddfb658f"
 EXPECTED_EXCEPTIONS = {"0571"}

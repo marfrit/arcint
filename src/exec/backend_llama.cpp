@@ -76,6 +76,7 @@ extern "C" int stbi_info_from_memory(unsigned char const* buffer, int len, int* 
 #include "exec/dspark_ring.h"   // dspark_shortlist_resolve
 #include "exec/llama_toolgrammar.h"
 #include "exec/logits_argmax_scope.h"   // the argmax-only flag of one decode call
+#include "exec/mask_dev.h"   // the masked device argmax rule (ARCINT_MASK_DEV)
 #include "exec/spec_depth.h"   // --llama-mtp-depth-max
 #include "exec/verify_walk.h"
 #include "util/log.h"
@@ -2508,6 +2509,22 @@ public:
             // ARCINT_GREEDY_DEVICE (default on; one lane): a greedy draw without a mask or penalty in its way takes
             // the row's argmax from the card and leaves the row there
             static const bool greedy_device = [] { const char* e = std::getenv("ARCINT_GREEDY_DEVICE"); return e == nullptr || std::atoi(e) != 0; }();   // default on, =0 turns it off
+            // ARCINT_MASK_DEV (off): a greedy draw with a mask (the think-block's end-of-generation/stop/open
+            // ids, the loop-guard door's ids) takes the card's masked argmax - the first index of the largest
+            // unmasked logit (llama.cpp 0612) - and leaves the row there; the row is read when the device
+            // cannot answer (a penalty, a grammar, a forced token, an all-masked row). ARCINT_MASK_DEV_CHECK
+            // reads the row too and compares the masked argmax against the host rule, tolerance 0.
+            static const bool mask_dev = [] { const char* e = std::getenv("ARCINT_MASK_DEV"); return e != nullptr && std::atoi(e) != 0; }();
+            static const bool mask_dev_check = [] { const char* e = std::getenv("ARCINT_MASK_DEV_CHECK"); return e != nullptr && std::atoi(e) != 0; }();
+            bool mask_hint = false;
+            std::vector<uint32_t> mask_words;
+            if (mask_dev && lanes_ == 1 && sampler.device_mask_eligible()) {
+                std::vector<int> mids;
+                if (sampler.device_mask_ids(mids)) {
+                    mask_words = lgc::mask_bits_for_ids(mids, static_cast<size_t>(n_vocab_));
+                    mask_hint   = true;
+                }
+            }
             const bool hint = greedy_device && lanes_ == 1 && sampler.hint_eligible();
             ++stats.logits_steps;   // one decision a step, however it is answered
             int        best = -1;
@@ -2516,26 +2533,55 @@ public:
                 // the argmax-only flag is this scope's: a decode that throws leaves it cleared (a cost, not a
                 // wrong value; llama_get_logits_late still returns the row)
                 LogitsArgmaxScope<llama_context, llama_set_logits_argmax_only> argmax_only(ctx_);
+                if (mask_hint) llama_set_logits_argmax_mask(ctx_, mask_words.data(), static_cast<int32_t>(mask_words.size()));
                 const FtracePhase ftp(GGML_FTRACE_PHASE_DECODE);
                 ggml_stage_mark(1, static_cast<int64_t>(have.size()));
-                if (hint) argmax_only.arm();
+                if (mask_hint || hint) argmax_only.arm();
                 const bool ok = decode_locked(seq, &next, 1, have.size(), true);
                 argmax_only.clear();
+                if (mask_hint) llama_set_logits_argmax_mask(ctx_, nullptr, 0);
                 if (!ok) throw std::runtime_error("llama_decode failed during decode");
                 ggml_stage_mark(2, 0);
                 have.push_back(next);
-                if (hint) {
+                if (mask_hint || hint) {
                     best = llama_get_logits_argmax(ctx_);
                     ggml_stage_mark(8, 2);
                 }
                 if (best < 0) {
+                    // the device did not answer (all masked for the masked fold, or the backend cannot): the row
                     row = logits_row_locked(logits);
                     ++stats.logits_rows_pulled;
+                    if (mask_hint) ++mask_dev_rows_;
                 }
             }
             stats.decode_forward_seconds += seconds_since(t_fwd);
             const auto t_s = clock_type::now();
             if (best >= 0) {
+                if (mask_hint) {
+                    ++mask_dev_draws_;
+                    if (mask_dev_check) {
+                        // the row as well, and the masked argmax of it against the card's
+                        std::lock_guard<std::mutex> lk(mu_);
+                        const float* l = llama_get_logits_late(ctx_);
+                        if (l == nullptr) throw std::runtime_error("llama.cpp returned no logits");
+                        if (lgc::masked_argmax(l, static_cast<size_t>(n_vocab_), mask_words.data(), mask_words.size()) != best)
+                            ++mask_dev_mismatch_;
+                        ++stats.logits_rows_pulled;   // the cross-check pulls the row it checks against
+                    }
+                    bool taken = false;
+                    next       = sampler.sample_hint_masked(best, n_vocab_, taken);
+                    if (taken) {
+                        ++stats.logits_rows_device;
+                    } else {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        const float* l = llama_get_logits_late(ctx_);
+                        if (l == nullptr) throw std::runtime_error("llama.cpp returned no logits");
+                        std::copy(l, l + n_vocab_, logits.begin());
+                        next = sampler.sample_rest(logits.data(), n_vocab_);
+                        ++mask_dev_rows_;
+                        ++stats.logits_rows_pulled;
+                    }
+                } else {
                 ++greedy_device_draws_;
                 static const bool check = [] { const char* e = std::getenv("ARCINT_GREEDY_DEVICE_CHECK"); return e != nullptr && std::atoi(e) != 0; }();
                 if (check) {
@@ -2560,6 +2606,7 @@ public:
                     ++greedy_device_rows_;
                     ++stats.logits_rows_pulled;
                 }
+                }
             } else {
                 next = sampler.sample(row, n_vocab_);   // the row this step pulled, counted above
             }
@@ -2574,6 +2621,11 @@ public:
             log::info("slot", "lane %d: greedy device path: %ld draws from the card's argmax, %ld needed the row, %ld argmax mismatches (checked only with ARCINT_GREEDY_DEVICE_CHECK=1)",
                       seq, greedy_device_draws_, greedy_device_rows_, greedy_device_mismatch_);
             greedy_device_draws_ = greedy_device_rows_ = greedy_device_mismatch_ = 0;
+        }
+        if (mask_dev_draws_ > 0) {
+            log::info("slot", "lane %d: masked device path: %ld draws from the card's masked argmax, %ld needed the row, %ld mismatches (checked only with ARCINT_MASK_DEV_CHECK=1)",
+                      seq, mask_dev_draws_, mask_dev_rows_, mask_dev_mismatch_);
+            mask_dev_draws_ = mask_dev_rows_ = mask_dev_mismatch_ = 0;
         }
         // 0129p: the request's end (a served request is not ended by seq_rm: the cache keeps
         // the prefix for reuse, so the stream's counts need this call). One line per request.
@@ -4223,6 +4275,7 @@ private:
     }
 
     long greedy_device_rows_ = 0;   // ARCINT_GREEDY_DEVICE: draws that needed the row after all
+    long mask_dev_draws_ = 0, mask_dev_rows_ = 0, mask_dev_mismatch_ = 0;   // ARCINT_MASK_DEV: the masked argmax draws
     uint64_t verify_topk_rows_ = 0, verify_topk_diffs_ = 0, verify_topk_ties_ = 0, verify_full_rows_ = 0;
     long greedy_device_draws_ = 0, greedy_device_mismatch_ = 0;
 

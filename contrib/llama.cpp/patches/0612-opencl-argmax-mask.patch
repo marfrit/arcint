@@ -1,0 +1,472 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Thu, 25 Dec 2026 10:00:00 +0100
+Subject: [PATCH] opencl, llama: the masked argmax of a logits row (llama_set_logits_argmax_mask)
+
+A plain decode whose draw is a greedy row with a mask in its way (the
+think-block's end-of-generation / stop / opener ids, the loop-guard door's
+ids) still pulls the whole 0.95 MiB logits row every step: the argmax-only
+lever of patch 0504 folds one row's first index of the largest logit and
+has no way to skip the masked ids. The mask is an id set the host knows, so
+the fold can skip it:
+
+- ggml-opencl builds kernel_argmax_mask_f32 in cpy.cl: kernel_argmax_first_f32's
+  fold (every work-item its contiguous slice from the slice's first element,
+  item 0 folds the group's slices in order, the strict > keeps the first index of
+  equal values), skipping every index whose bit in the mask words is set (word
+  i >> 5, bit i & 31). A fully masked row comes out as the row's length, which
+  the caller reads as -1.
+- ggml_backend_opencl_argmax_mask_async is exported through the backend
+  registry's get_proc_address: it writes the mask words to a device buffer,
+  runs the fold in the same 16 groups x 256 work-items as the plain argmax,
+  reads the 16 groups' pairs back (128 bytes, a blocking read that waits for the
+  graph in front of it) and folds them in order. *dst is the index, or -1 when
+  every index is masked (or the mask words are too few for the row); false:
+  no kernel, not f32, the mask words short, nothing enqueued.
+- llama.cpp adds llama_set_logits_argmax_mask(ctx, bits, n_words): the mask
+  words the argmax-only fold skips; NULL or 0 clears it (the plain argmax). A
+  decode with one output row and the argmax-only flag set asks the masked fold
+  when the mask is set; -1 falls through to the row read as usual. The wording
+  of llama.h documents the bit layout and the short-words refusal.
+
+test-opencl-argmax-mask runs the proc over a device logits row beside the host
+rule (empty mask, the argmax masked, both tied tops masked, index 0 masked,
+every index masked, the tail bit, the mask words too short, a non-f32 tensor)
+and skips without a card. Host compile passes; the card row is owed.
+
+Co-Authored-By: pi coordinator (harcint batch A) <noreply@example.invalid>
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index ad83d60..c0fcc79 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -1736,7 +1736,10 @@ struct ggml_backend_opencl_context {
+     // and are handed to their destinations at the synchronize that waits for them
+     cl_kernel kernel_cpy_flat_u32 = nullptr;
+     cl_kernel kernel_argmax_first_f32 = nullptr;
++    cl_kernel kernel_argmax_mask_f32  = nullptr;   // 0612: the masked argmax fold (kernel_argmax_first_f32's rule, bitset)
+     cl_mem    argmax_parts = nullptr;   // GGML_OPENCL_ARGMAX_READ: the kernel's (largest, index) pairs on the device
++    cl_mem    argmax_mask_bits = nullptr;   // 0612: the mask words on the device
++    size_t    argmax_mask_cap  = 0;         // words
+     char *    usm_read      = nullptr;    // the staging area
+     size_t    usm_read_cap  = 0, usm_read_used = 0;
+     struct usm_read_pending_t { void * dst; size_t off; size_t bytes; int parts = 0; };   // parts > 0: an argmax in that many (largest, index) pairs
+@@ -4569,6 +4572,9 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+         CL_CHECK((backend_ctx->kernel_cpy_f32_f32 = clCreateKernel(prog, "kernel_cpy_f32_f32", &err), err));
+         CL_CHECK((backend_ctx->kernel_cpy_flat_u32 = clCreateKernel(prog, "kernel_cpy_flat_u32", &err), err));
+         CL_CHECK((backend_ctx->kernel_argmax_first_f32 = clCreateKernel(prog, "kernel_argmax_first_f32", &err), err));
++        // 0612: the masked fold joins the same cpy program; an absent kernel leaves the mask reduction off
++        backend_ctx->kernel_argmax_mask_f32 = clCreateKernel(prog, "kernel_argmax_mask_f32", &err);
++        if (err != CL_SUCCESS) { backend_ctx->kernel_argmax_mask_f32 = nullptr; err = CL_SUCCESS; }
+         if (!no_cpy_pack) {
+             CL_CHECK((backend_ctx->kernel_cpy_f32_f32_pack = clCreateKernel(prog, "kernel_cpy_f32_f32_pack", &err), err));
+         }
+@@ -32421,6 +32427,7 @@ static void ggml_backend_opencl_set_tensor_slices(ggml_tensor * tensor, const vo
+ static void ggml_backend_opencl_get_tensors(const ggml_tensor * const * tensors, void * const * dsts, int n);
+ static void ggml_backend_opencl_get_tensors_async(const ggml_tensor * const * tensors, void * const * dsts, int n);
+ static bool ggml_backend_opencl_argmax_async(const ggml_tensor * t, int32_t * dst);
++static bool ggml_backend_opencl_argmax_mask_async(const ggml_tensor * t, const uint32_t * bits, size_t n_words, int32_t * dst);
+ static void ggml_backend_opencl_get_tensor_slices(const ggml_tensor * tensor, void * data, int64_t i2, int64_t n);
+ static bool ggml_backend_opencl_dflash_walk(ggml_backend_t backend, const ggml_tensor * lattice,
+         int n_parts, const int32_t * beg, const int32_t * n_max, int n_rows, int top_k, float p_min,
+@@ -33302,6 +33309,9 @@ static void * ggml_backend_opencl_reg_get_proc_address(ggml_backend_reg_t reg, c
+     if (strcmp(name, "ggml_backend_opencl_argmax_async") == 0) {
+         return (void *) ggml_backend_opencl_argmax_async;
+     }
++    if (strcmp(name, "ggml_backend_opencl_argmax_mask_async") == 0) {
++        return (void *) ggml_backend_opencl_argmax_mask_async;
++    }
+     if (strcmp(name, "ggml_backend_opencl_get_tensors_async") == 0) {
+         return (void *) ggml_backend_opencl_get_tensors_async;
+     }
+@@ -34477,6 +34487,79 @@ static void ggml_backend_opencl_get_tensors_async(const ggml_tensor * const * te
+     }
+ }
+ 
++// 0612: the first index of the largest unmasked element of an f32 row: the mask words (one bit a token,
++// word i >> 5, bit i & 31) are written to a device buffer and kernel_argmax_mask_f32 folds the row in
++// kernel_argmax_first_f32's order (the strict > keeps the first index of equal values). *dst is the
++// index, or -1 when every index is masked (or the mask words are too few for the row). The read is a
++// blocking 128-byte read of the 16 groups' pairs, which waits for the graph in front of it exactly as
++// the plain argmax's; false: not possible here (no kernel, not f32, a planar tensor, the mask words
++// short), nothing was enqueued. Reached through get_proc_address.
++static bool ggml_backend_opencl_argmax_mask_async(const ggml_tensor * t, const uint32_t * bits, size_t n_words,
++                                                  int32_t * dst) {
++    if (t == nullptr || t->type != GGML_TYPE_F32 || t->buffer == nullptr || t->extra == nullptr ||
++        ggml_nelements(t) < 1 || bits == nullptr) {
++        return false;
++    }
++    ggml_backend_opencl_device_context * dev_ctx = (ggml_backend_opencl_device_context *) t->buffer->buft->device->context;
++    ggml_backend_opencl_context * bc = dev_ctx->backend_ctx;
++    if (bc->kernel_argmax_mask_f32 == nullptr) {
++        return false;
++    }
++    const int64_t n = ggml_nelements(t);
++    const size_t  need = (size_t) ((n + 31) / 32);
++    if (n_words < need) {
++        return false;
++    }
++    cl_int err = CL_SUCCESS;
++    if (bc->argmax_mask_bits == nullptr || bc->argmax_mask_cap < need) {
++        if (bc->argmax_mask_bits != nullptr) {
++            clReleaseMemObject(bc->argmax_mask_bits);
++            bc->argmax_mask_bits = nullptr;
++            bc->argmax_mask_cap  = 0;
++        }
++        bc->argmax_mask_bits = clCreateBuffer(bc->context, CL_MEM_READ_ONLY,
++                                              need * sizeof(uint32_t), NULL, &err);
++        if (bc->argmax_mask_bits == nullptr || err != CL_SUCCESS) { bc->argmax_mask_bits = nullptr; return false; }
++        bc->argmax_mask_cap = need;
++    }
++    const int    groups = 16;
++    if (bc->argmax_parts == nullptr) {
++        bc->argmax_parts = clCreateBuffer(bc->context, CL_MEM_READ_WRITE, groups * 8, NULL, &err);
++        if (bc->argmax_parts == nullptr || err != CL_SUCCESS) { bc->argmax_parts = nullptr; return false; }
++    }
++    // the mask words go up before the fold on the one in-order queue; the write needs no wait
++    CL_CHECK(clEnqueueWriteBuffer(bc->queue, bc->argmax_mask_bits, CL_FALSE, 0, need * sizeof(uint32_t), bits, 0, NULL, NULL));
++    ggml_tensor_extra_cl * extra = (ggml_tensor_extra_cl *) t->extra;
++    cl_kernel k = bc->kernel_argmax_mask_f32;
++    const cl_ulong off = extra->offset + t->view_offs, nn = (cl_ulong) n, nw = (cl_ulong) need;
++    CL_CHECK(clSetKernelArg(k, 0, sizeof(cl_mem), &extra->data_device));
++    CL_CHECK(clSetKernelArg(k, 1, sizeof(cl_ulong), &off));
++    CL_CHECK(clSetKernelArg(k, 2, sizeof(cl_ulong), &nn));
++    CL_CHECK(clSetKernelArg(k, 3, sizeof(cl_mem), &bc->argmax_mask_bits));
++    CL_CHECK(clSetKernelArg(k, 4, sizeof(cl_ulong), &nw));
++    CL_CHECK(clSetKernelArg(k, 5, sizeof(cl_mem), &bc->argmax_parts));
++    const size_t lws = 256, gws = lws * groups;
++    CL_CHECK(clEnqueueNDRangeKernel(bc->queue, k, 1, NULL, &gws, &lws, 0, NULL, NULL));
++    ggml_cl_ftrace_launch(bc, k, nullptr);   // the masked argmax's own span, as the plain fold's
++    union { float f[32]; uint32_t u[32]; } parts;
++    const uint64_t epoch_pre = g_cl_enq_epoch.load(std::memory_order_relaxed);
++    CL_CHECK(clEnqueueReadBuffer(bc->queue, bc->argmax_parts, CL_TRUE, 0, groups * 8, parts.f, 0, NULL, NULL));
++    if (!bc->bstream.q && !bc->fa_paged.q && g_cl_enq_epoch.load(std::memory_order_relaxed) == epoch_pre + 1) {
++        ggml_cl_usm_read_flush(bc);
++        bc->sync_epoch = epoch_pre + 1;   // as the blocking tensor read: the queue is drained
++    }
++    float    top  = parts.f[0];
++    uint32_t best = parts.u[1];
++    for (int g = 1; g < groups; ++g) {
++        if (parts.f[2 * g] > top) {
++            top  = parts.f[2 * g];
++            best = parts.u[2 * g + 1];
++        }
++    }
++    *dst = best < (uint32_t) n ? (int32_t) best : -1;
++    return true;
++}
++
+ // The first index of the largest element of an f32 tensor, queued behind what was enqueued before: one
+ // launch writes it to USM host memory, *dst has it after the caller's synchronize. false: not possible
+ // here (no USM entry points, not f32, a planar tensor), nothing was enqueued. Reached through get_proc_address.
+diff --git a/ggml/src/ggml-opencl/kernels/cpy.cl b/ggml/src/ggml-opencl/kernels/cpy.cl
+index bbae49f..7f7f4e7 100644
+--- a/ggml/src/ggml-opencl/kernels/cpy.cl
++++ b/ggml/src/ggml-opencl/kernels/cpy.cl
+@@ -594,6 +594,49 @@ kernel void kernel_cpy_flat_u32(global const char * src, ulong off, global uint
+ // folds the group's slices in order, and the group's (largest, first index) goes to part[2g], part[2g+1]. The
+ // caller folds the groups in order the same way. Comparisons and moves only, so the result is the serial
+ // loop's for a row of finite values. An empty slice reports (x[0], 0), which no fold takes.
++// The first index of the largest unmasked element of n floats: kernel_argmax_first_f32's fold (every
++// work-item its contiguous slice from the slice's first element, item 0 folds the group's slices in
++// order, the strict > keeps the first index of equal values), skipping every index whose bit in mbits
++// is set (word i >> 5, bit i & 31). A slice with no unmasked element reports (-inf, n), which no fold
++// takes; a fully masked row comes out as n (out of range), which the caller reads as -1.
++kernel void kernel_argmax_mask_f32(global const char * src, ulong off, ulong n, global const uint * mbits,
++                                   ulong n_words, global float * part) {
++    local float ltop[256];
++    local uint  lidx[256];
++    global const float * x = (global const float *) (src + off);
++    const uint  lid   = get_local_id(0);
++    const uint  nl    = get_local_size(0);
++    const ulong chunk = (n + get_global_size(0) - 1) / get_global_size(0);
++    const ulong b     = (ulong) get_global_id(0) * chunk;
++    const ulong e     = min(b + chunk, n);
++    float top = -INFINITY;
++    uint  idx = (uint) n;
++    for (ulong i = b; i < e; ++i) {
++        if (((mbits[i >> 5] >> (i & 31)) & 1u) != 0) continue;
++        const float v = x[i];
++        if (v > top) {
++            top = v;
++            idx = (uint) i;
++        }
++    }
++    ltop[lid] = top;
++    lidx[lid] = idx;
++    barrier(CLK_LOCAL_MEM_FENCE);
++    if (lid == 0) {
++        float t    = ltop[0];
++        uint  best = lidx[0];
++        for (uint k = 1; k < nl; ++k) {
++            if (ltop[k] > t) {
++                t    = ltop[k];
++                best = lidx[k];
++            }
++        }
++        const size_t g = get_group_id(0);
++        part[2 * g] = t;
++        ((global uint *) part)[2 * g + 1] = best;
++    }
++}
++
+ kernel void kernel_argmax_first_f32(global const char * src, ulong off, ulong n, global float * part) {
+     local float ltop[256];
+     local uint  lidx[256];
+diff --git a/include/llama.h b/include/llama.h
+index c4ae07f..4f587b8 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -1414,6 +1414,12 @@ extern "C" {
+     // as usual (the backend cannot, or the batch has more rows). llama_get_logits_late: the row after
+     // all, read now; the same pointer llama_get_logits_ith(ctx, -1) returns.
+     LLAMA_API void        llama_set_logits_argmax_only(struct llama_context * ctx, bool on);
++    // 0612: with the argmax-only flag set, the fold skips every token whose bit is set in the mask words
++    // (word i >> 5, bit i & 31; one bit a token of the row's vocabulary): llama_get_logits_argmax is the
++    // first index of the largest unmasked logit, or -1 when every token is masked (the row is then read
++    // as usual). n_words must cover the vocabulary; fewer words refuse the fold. A NULL bits or 0 words
++    // clears the mask (the plain argmax).
++    LLAMA_API void        llama_set_logits_argmax_mask(struct llama_context * ctx, const uint32_t * bits, int32_t n_words);
+     LLAMA_API llama_token llama_get_logits_argmax(struct llama_context * ctx);
+     LLAMA_API float *     llama_get_logits_late(struct llama_context * ctx);
+ 
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index f87d318..3abead5 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -3718,12 +3718,29 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+                         (size_t) n_vocab*sizeof(float) == ggml_nbytes(t_logits)) {
+                     const ggml_backend_dev_t dev = ggml_backend_get_device(backend_res);
+                     const ggml_backend_reg_t reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
+-                    auto amax = reg != nullptr
+-                        ? (bool (*)(const ggml_tensor *, int32_t *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_opencl_argmax_async")
+-                        : nullptr;
+-                    if (amax != nullptr && amax(t_logits, &logits_argmax_id)) {
++                    // 0612: with mask words set the fold skips the masked tokens (the masked argmax);
++                    // without them the plain argmax. -1 (all masked) falls through to the row read below.
++                    bool amax_ok = false;
++                    if (reg != nullptr && !logits_argmax_mask.empty()) {
++                        auto amask = (bool (*)(const ggml_tensor *, const uint32_t *, size_t, int32_t *))
++                            ggml_backend_reg_get_proc_address(reg, "ggml_backend_opencl_argmax_mask_async");
++                        if (amask != nullptr && amask(t_logits, logits_argmax_mask.data(), logits_argmax_mask.size(),
++                                                      &logits_argmax_id)) {
++                            amax_ok = logits_argmax_id >= 0;
++                        }
++                    }
++                    if (!amax_ok && logits_argmax_id < 0 && logits_argmax_mask.empty() && reg != nullptr) {
++                        auto amax = (bool (*)(const ggml_tensor *, int32_t *))
++                            ggml_backend_reg_get_proc_address(reg, "ggml_backend_opencl_argmax_async");
++                        if (amax != nullptr && amax(t_logits, &logits_argmax_id)) {
++                            amax_ok = true;
++                        }
++                    }
++                    if (amax_ok) {
+                         logits_dev_t = t_logits;
+                         sync_pending = true;
++                    } else {
++                        logits_argmax_id = -1;
+                     }
+                 }
+                 if (logits_dev_t != nullptr) {
+@@ -6544,6 +6561,18 @@ void llama_set_logits_argmax_only(llama_context * ctx, bool on) {
+     ctx->set_logits_argmax_only(on);
+ }
+ 
++// 0612: the mask words the masked argmax fold skips; NULL or 0 clears it (the plain argmax)
++void llama_context::set_logits_argmax_mask(const uint32_t * bits, int32_t n_words) {
++    logits_argmax_mask.clear();
++    if (bits != nullptr && n_words > 0) {
++        logits_argmax_mask.assign(bits, bits + n_words);
++    }
++}
++
++void llama_set_logits_argmax_mask(llama_context * ctx, const uint32_t * bits, int32_t n_words) {
++    ctx->set_logits_argmax_mask(bits, n_words);
++}
++
+ llama_token llama_get_logits_argmax(llama_context * ctx) {
+     return (llama_token) ctx->get_logits_argmax();
+ }
+diff --git a/src/llama-context.h b/src/llama-context.h
+index e249a3b..ebeb8f5 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -110,6 +110,7 @@ struct llama_context {
+     float * get_logits_ith(int32_t i);
+     // llama_set_logits_argmax_only and its getters (llama.h)
+     void    set_logits_argmax_only(bool on) { logits_argmax_only = on; }
++    void    set_logits_argmax_mask(const uint32_t * bits, int32_t n_words);   // 0612
+     int32_t get_logits_argmax();
+     float * get_logits_late();
+     void    set_logits_topk(int32_t k);
+@@ -621,6 +622,7 @@ private:
+     // llama_set_logits_argmax_only: the last decode's row is still on the device (logits_dev_t), its argmax here
+     bool          logits_argmax_only = false;
+     int32_t       logits_argmax_id   = -1;
++    std::vector<uint32_t> logits_argmax_mask;   // 0612: the mask words the masked fold skips (empty: plain)
+     // the verify top-k candidate pairs of the last decode, one row's k values and k ids a row, in the
+     // order the output rows are in
+     std::vector<float>   logits_topk_val;
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 16a12f3..3f1c1d4 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -380,6 +380,16 @@ endif()
+ 
+ # the DFlash2 lattice walk (0600): the backend's proc over a device lattice against the host walk's
+ # rule, the tie's lowest index, the p_min stop, the skipped lane and the refusals. Skips without a card.
++# 0612: the masked argmax fold (kernel_argmax_mask_f32, ggml_backend_opencl_argmax_mask_async) over a
++# device logits row beside the host rule - the first index of the largest unmasked logit, a tie, a masked
++# argmax, a fully masked row, the mask words too short, a non-f32 tensor. Skips without a card.
++if (GGML_OPENCL AND NOT GGML_BACKEND_DL)
++    add_executable(test-opencl-argmax-mask test-opencl-argmax-mask.cpp)
++    target_link_libraries(test-opencl-argmax-mask PRIVATE ggml ggml-base ggml-cpu)
++    add_test(NAME test-opencl-argmax-mask COMMAND $<TARGET_FILE:test-opencl-argmax-mask>)
++    set_tests_properties(test-opencl-argmax-mask PROPERTIES LABELS unit)
++endif()
++
+ if (GGML_OPENCL AND NOT GGML_BACKEND_DL)
+     add_executable(test-opencl-dflash-walk test-opencl-dflash-walk.cpp)
+     target_link_libraries(test-opencl-dflash-walk PRIVATE ggml ggml-base ggml-cpu)
+diff --git a/tests/test-conv-store.cpp b/tests/test-conv-store.cpp
+index 2a2d2f3..e1de5ac 100644
+--- a/tests/test-conv-store.cpp
++++ b/tests/test-conv-store.cpp
+@@ -459,7 +459,7 @@ static void test_text(const char * inkling_path, const char * opencl_path, const
+     check_bytes("C4", "dyn_conv.cl", ok_dyn, dyn, 4484, 0x8365148eb37718a7ull);
+     check_bytes("C5", "conv_direct.cl", ok_direct, direct, 7149, 0xbcf151a9c57d1da9ull);
+     check_bytes("C6", "set_rows.cl", ok_rows, set_rows, 23516, 0xb12a6c07745faf9eull);
+-    check_bytes("C7", "cpy.cl", ok_cpy, cpy, 21870, 0xb67b33e1c1a1e9cbull);
++    check_bytes("C7", "cpy.cl", ok_cpy, cpy, 23639, 0x17831a0057cf6e71ull);
+ }
+ 
+ // ---------------------------------------------------------------- T6-P: controls
+diff --git a/tests/test-opencl-argmax-mask.cpp b/tests/test-opencl-argmax-mask.cpp
+new file mode 100644
+index 0000000..0828689
+--- /dev/null
++++ b/tests/test-opencl-argmax-mask.cpp
+@@ -0,0 +1,124 @@
++// The OpenCL masked argmax fold (patch 0612): the backend's proc over a device logits row beside the
++// host rule - the first index of the largest unmasked logit, a tie's first index, a mask cutting the
++// argmax, a fully masked row's -1, a mask word past the vocabulary, and the refusals (mask words
++// short of the row, a non-f32 tensor). Skips without a card.
++#include "ggml.h"
++#include "ggml-backend.h"
++
++#include <algorithm>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <cmath>
++#include <limits>
++#include <vector>
++
++typedef bool (*mask_fn)(const ggml_tensor *, const uint32_t *, size_t, int32_t *);
++
++// the host rule the fold mirrors: the serial loop's first index of the largest unmasked value, -1
++// when every index is masked or the words are short
++static int mask_ref(const float * row, size_t n, const uint32_t * bits, size_t n_words) {
++    if (row == nullptr || bits == nullptr || n == 0 || n_words < (n + 31) / 32) return -1;
++    int best = -1;
++    float top = -std::numeric_limits<float>::infinity();
++    for (size_t i = 0; i < n; ++i) {
++        if ((bits[i >> 5] >> (i & 31)) & 1u) continue;
++        if (row[i] > top) { top = row[i]; best = (int) i; }
++    }
++    return best;
++}
++
++int main(void) {
++    ggml_backend_dev_t dev = nullptr;
++    ggml_backend_reg_t reg = nullptr;
++    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
++        ggml_backend_dev_t d = ggml_backend_dev_get(i);
++        ggml_backend_reg_t r = ggml_backend_dev_backend_reg(d);
++        if (r != nullptr && ggml_backend_reg_name(r) != nullptr && std::strcmp(ggml_backend_reg_name(r), "OpenCL") == 0) {
++            dev = d; reg = r; break;
++        }
++    }
++    if (dev == nullptr || reg == nullptr) {
++        printf("argmax-mask: no OpenCL device, skipped\n");
++        return 0;
++    }
++    mask_fn fn = (mask_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_opencl_argmax_mask_async");
++    if (fn == nullptr) {
++        printf("argmax-mask: no masked-argmax proc (kernel not built), skipped\n");
++        return 0;
++    }
++    const int64_t n = 4096;
++    ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
++    if (backend == nullptr) { printf("argmax-mask: backend init failed\n"); return 1; }
++    ggml_init_params params = { 4 * ggml_tensor_overhead(), nullptr, true };
++    ggml_context * ctx = ggml_init(params);
++    ggml_tensor * row = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
++    ggml_set_name(row, "row");
++    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_dev_buffer_type(dev));
++    if (buf == nullptr) { printf("argmax-mask: allocation failed\n"); return 1; }
++
++    std::vector<float> data((size_t) n);
++    for (size_t i = 0; i < (size_t) n; ++i) data[i] = -10.0f + (float) ((i * 37) % 1000) / 100.0f;
++    data[200] = 5.0f;   // the argmax
++    data[3777] = 5.0f;  // a tie with a later index: the first one wins
++    ggml_backend_tensor_set(row, data.data(), 0, data.size() * sizeof(float));
++
++    int failures = 0;
++    auto words = [&](size_t nw) { return std::vector<uint32_t>(nw, 0u); };
++    auto run = [&](const char * name, const std::vector<uint32_t> & bits, size_t nw_sent) {
++        std::vector<uint32_t> short_bits = bits;
++        int32_t got = -7;
++        const bool ok = fn(row, short_bits.data(), nw_sent, &got);
++        if (!ok) { printf("argmax-mask %s: refused\n", name); ++failures; return; }
++        const int want = mask_ref(data.data(), (size_t) n, bits.data(), (size_t) nw_sent);
++        if (got != want) { printf("argmax-mask %s: got %d, expected %d\n", name, got, want); ++failures; }
++    };
++
++    const size_t nw = (size_t) ((n + 31) / 32);
++    {
++        auto b = words(nw);   // empty mask: the plain argmax
++        run("plain", b, nw);
++    }
++    {
++        auto b = words(nw); b[200 >> 5] |= 1u << (200 & 31);   // the argmax masked: the next best (the tie at 3777)
++        run("argmax masked", b, nw);
++    }
++    {
++        auto b = words(nw); b[200 >> 5] |= 1u << (200 & 31); b[3777 >> 5] |= 1u << (3777 & 31);
++        run("both tied tops masked", b, nw);   // the next unmasked index
++    }
++    {
++        auto b = words(nw); b[0] |= 1u;   // index 0 masked (not the argmax): still 200
++        run("index 0 masked", b, nw);
++    }
++    {
++        auto b = words(nw);
++        for (size_t i = 0; i < (size_t) n; ++i) b[i >> 5] |= 1u << (i & 31);
++        run("all masked", b, nw);   // -1
++    }
++    {
++        auto b = words(nw); b[4095 >> 5] |= 1u << (4095 & 31);   // the last index's bit (word tail)
++        run("tail index masked", b, nw);
++    }
++    // the refusals: mask words short of the row's vocabulary
++    {
++        int32_t got = -7;
++        const bool ok = fn(row, words(1).data(), 1, &got);
++        if (ok) { printf("argmax-mask short mask: expected refusal, got %d\n", got); ++failures; }
++    }
++    // a tensor that is not f32
++    {
++        ggml_tensor * i32 = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 16);
++        ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_dev_buffer_type(dev));
++        int32_t got = -7;
++        const bool ok = fn(i32, words(1).data(), 1, &got);
++        if (ok) { printf("argmax-mask non-f32: expected refusal\n"); ++failures; }
++    }
++
++    ggml_backend_buffer_free(buf);
++    ggml_free(ctx);
++    ggml_backend_free(backend);
++    if (failures) { printf("argmax-mask: %d FAILURE(S)\n", failures); return 1; }
++    printf("argmax-mask: OK\n");
++    return 0;
++}
