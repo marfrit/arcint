@@ -546,6 +546,23 @@ static bool spec_topk_check() {
     return on;
 }
 
+// ARCINT_VERIFY_WALK_DEV: a greedy verify round's decision from the device (off until the card's CHECK
+// arm passes; an explicit 0 keeps the full rows). One compact answer a round - the row ids, the
+// accepted count, the bonus id, a needs-host flag - instead of the 1 + K rows. The reduction answers
+// a round only when the decode is exactly that round's verify batch: a step combined with another
+// lane's rows refuses (the draft is the round's own) and reads the rows, and the request's line says
+// how many rounds fell back.
+// ARCINT_VERIFY_WALK_DEV_CHECK: also read the full rows and compare the device's ids and decision
+// against the host's, tolerance 0.
+static bool verify_walk_dev_on() {
+    static const bool on = [] { const char * e = std::getenv("ARCINT_VERIFY_WALK_DEV"); return e != nullptr ? std::atoi(e) != 0 : false; }();
+    return on;
+}
+static bool verify_walk_dev_check() {
+    static const bool on = [] { const char * e = std::getenv("ARCINT_VERIFY_WALK_DEV_CHECK"); return e != nullptr && std::atoi(e) != 0; }();
+    return on;
+}
+
 class LlamaBackend final : public Backend {
     // A context checkpoint (--llama-checkpoints): what a lane holds after
     // n_tokens tokens
@@ -3230,6 +3247,14 @@ private:
             llama_set_logits_topk(ctx_, use_topk ? topk_k : 0);
             llama_set_logits_topk_check(ctx_, use_topk && topk_check);
         }
+        // ARCINT_VERIFY_WALK_DEV: a greedy verify round's decision from the device (off until the
+        // card's CHECK arm passes). A round asks for it only for one lane, no top-k pairs this round
+        // and a real verify (n > 1); the sampler's own hint rule is the per-round eligibility, asked
+        // when the step is posted. The device's answer is one compact read a round; the rows stay on
+        // the card, and a round the device does not answer reads them and says so once.
+        const bool vwalk_on  = verify_walk_dev_on();
+        bool       use_vwalk = false;
+        if (vwalk_on && !use_topk && lanes_ == 1) use_vwalk = true;
         std::vector<int>&  have = slot_tokens_[static_cast<size_t>(seq)];
         std::vector<float> rows;   // the verified rows' logits
 
@@ -3373,6 +3398,9 @@ private:
             std::vector<float>   pair_vals;
             std::vector<int32_t> pair_ids;
             int                  pair_k = 0;
+            // the device verify walk's ids, out of the step's block: the walk reads them after the lock
+            bool                 vwalk_ids = false;
+            std::vector<int32_t> walk_ids;
             {
                 // the step, with the other lanes' steps that are ready: one draft
                 // step for all, then one target decode for all the verifies
@@ -3383,6 +3411,7 @@ private:
                              false, 0, 0.0, 0.0, false, 0, {}, {} };
                 req.topk   = use_topk && n_max > 0;   // a one-row verify has no top-k graph result
                 req.topk_k = topk_k;
+                req.vwalk  = use_vwalk && n_max > 0 && sampler.hint_eligible();   // a one-row verify is a plain decode
                 if (step_combined(req) != 0) throw std::runtime_error("llama_decode failed during verify");
                 stats.draft_propose_seconds += req.t_propose;
                 stats.draft_verify_seconds += req.t_verify;
@@ -3395,15 +3424,28 @@ private:
                 }
                 // the round's decision and its rows: step_combined copies every row of the verify batch to
                 // the host (the walk reads them all), one batch of 1 + the drafts a lane. The card's argmax
-                // answers one row only, so a verify round is not a fast-path candidate here (ARCINT_GREEDY_DEVICE)
+                // answers one row only, so a verify round is not a fast-path candidate here (ARCINT_GREEDY_DEVICE).
+                // The device verify walk (ARCINT_VERIFY_WALK_DEV) answers the round with the ids and the
+                // decision instead: one compact read, the rows stay on the card, and the decode line counts
+                // that one read as one row's worth - never less than what was read.
                 ++stats.logits_steps;
-                stats.logits_rows_pulled += static_cast<int>(rows.size() / static_cast<size_t>(n_vocab_));
+                if (req.vwalk && !req.vneeds_host && rows.empty()) {
+                    ++stats.logits_rows_pulled;
+                } else {
+                    stats.logits_rows_pulled += static_cast<int>(rows.size() / static_cast<size_t>(n_vocab_));
+                }
+                if (req.vwalk && !req.vneeds_host) {
+                    vwalk_ids = true;
+                    walk_ids  = req.vids;
+                }
             }
             stats.draft_proposed += static_cast<int>(draft.size());
             ++stats.draft_steps;
 #if ARCINT_DFLASH_RED == 7
             // red case (DFlash2's lossless check): every draft token accepted
-            // whatever the target's rows say -- the answers must suffer
+            // whatever the target's rows say -- the answers must suffer. It writes the rows: a round
+            // whose rows never left the card (the device verify walk) has none to write.
+            if (rows.empty()) throw std::runtime_error("ARCINT_DFLASH_RED=7 needs the full rows: run it with ARCINT_VERIFY_WALK_DEV=0");
             for (size_t i = 0; i < draft.size(); ++i) rows[i * n_vocab_ + static_cast<size_t>(draft[i])] = 1e30f;
 #endif
             double     emit_s = 0.0;
@@ -3450,10 +3492,35 @@ private:
                 return ctl;   // the walk observes (tok, piece) once
             };
             const auto t_walk = clock_type::now();
+            // the device verify walk's fallback row: the reduction answered, but a row's hint was not
+            // taken (the think mask killed the argmax, or the request stopped being hint-eligible):
+            // read the rows once and draw them the plain way from there on
+            bool       rows_read = !rows.empty();
+            const auto rows_at   = [&](size_t i) -> float* {
+                if (!rows_read) {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    // fill the host buffer from the card, then read the rows the way the row path
+                    // reads them (get_logits_ith's row index, as copy_rows uses it)
+                    if (llama_get_logits_late(ctx_) == nullptr) throw std::runtime_error("llama.cpp returned no logits");
+                    rows.resize(batch.size() * n_vocab_);
+                    for (size_t j = 0; j < batch.size(); ++j) {
+                        const float* l = llama_get_logits_ith(ctx_, static_cast<int32_t>(j));
+                        if (l == nullptr) throw std::runtime_error("llama.cpp returned no logits");
+                        std::copy(l, l + n_vocab_, rows.begin() + static_cast<long>(j * n_vocab_));
+                    }
+                    rows_read = true;
+                    ++verify_walk_row_reads_;
+                    stats.logits_rows_pulled += static_cast<int>(batch.size());
+                }
+                return rows.data() + i * static_cast<size_t>(n_vocab_);
+            };
             const VerifyWalk w = pair_k > 0
                 ? walk_verify_k(pair_vals.data(), pair_ids.data(), batch.size(), static_cast<size_t>(pair_k),
                                 n_vocab_, draft, sampler, budget, walk_is_stop, walk_emit)
-                : walk_verify(rows.data(), batch.size(), n_vocab_, draft, sampler, budget, walk_is_stop, walk_emit);
+                : (vwalk_ids
+                       ? walk_verify_dev(walk_ids.data(), batch.size(), n_vocab_, draft, sampler, budget,
+                                         walk_is_stop, walk_emit, rows_at)
+                       : walk_verify(rows.data(), batch.size(), n_vocab_, draft, sampler, budget, walk_is_stop, walk_emit));
             stats.decode_emit_seconds += emit_s;
             stats.decode_sample_seconds += seconds_since(t_walk) - emit_s;
             stats.completion_tokens += w.emitted;
@@ -3568,6 +3635,18 @@ private:
             if (topk_on && fr > 0)
                 log::warn("spec", "lane %d: verify logits fallback: %llu full rows read off the host (top-k off: %s)", seq,
                           static_cast<unsigned long long>(fr), topk_reason.c_str());
+        }
+        if (vwalk_on) {
+            std::lock_guard<std::mutex> lk(mu_);
+            const uint64_t vr = verify_walk_rows_, vd = verify_walk_diffs_, vf = verify_walk_fallbacks_,
+                           vrr = verify_walk_row_reads_;
+            verify_walk_rows_ = verify_walk_diffs_ = verify_walk_fallbacks_ = verify_walk_row_reads_ = 0;
+            if (vr > 0 || vd > 0 || vf > 0 || vrr > 0)
+                log::warn("spec", "lane %d: verify walk on the device: %llu rounds answered on the card, "
+                                  "%llu needed the rows mid-walk, %llu fell back to the full rows, "
+                                  "%llu differences in the CHECK arm (tolerance 0)",
+                          seq, static_cast<unsigned long long>(vr), static_cast<unsigned long long>(vrr),
+                          static_cast<unsigned long long>(vf), static_cast<unsigned long long>(vd));
         }
         log_expert_cache(seq);
         // 0129p: the request's end (a served request is not ended by seq_rm: the cache keeps
@@ -3956,6 +4035,11 @@ private:
         int                 topk_k = 0;
         std::vector<float>   kval;            // [batch rows x k] values, sorted descending a row
         std::vector<int32_t> kids;            // the matching ids
+        bool                vwalk     = false;   // the verify round's ids and decision come from the device reduction
+        std::vector<int32_t> vids;               // the device's per-row first-index argmax ids, one a row
+        int                 vaccepted = -1;      // the device's accepted count; -1: it did not answer
+        int                 vbonus    = -1;      // the device's bonus id; -1: none
+        bool                vneeds_host = true;  // true: the device did not answer, the rows were read
     };
 
     // a lane enters or leaves its decode loop; a leader waiting for it stops
@@ -4027,6 +4111,14 @@ private:
                     if (!dparts.empty()) spec_->draft_multi(dparts.data(), dparts.size());
                 }
                 t_p = seconds_since(t0);
+                // llama_set_verify_walk_dev: arm the greedy verify's device reduction with each step's
+                // own draft; a step without a draft (a one-row decode) disarms, so the flag never
+                // outlives the round it was armed for. The CHECK arm keeps the host rows beside the
+                // answer, to compare at tolerance 0.
+                for (StepReq* q : reqs)
+                    llama_set_verify_walk_dev(ctx_, q->vwalk ? q->draft->data() : nullptr,
+                                              q->vwalk ? static_cast<int32_t>(q->draft->size()) : 0);
+                llama_set_verify_walk_dev_check(ctx_, verify_walk_dev_check());
                 const auto            t1 = clock_type::now();
                 std::vector<SpecPart> parts;
                 parts.reserve(reqs.size());
@@ -4073,6 +4165,43 @@ private:
                                     for (size_t v = 0; v < n_vocab_; ++v) if (row[v] == cut) ++nt;
                                     if (nt > 1) ++verify_topk_ties_;
                                 }
+                            }
+                        } else if (q->vwalk) {
+                            // the greedy verify's device reduction: the ids and the decision, a few
+                            // words; the rows stay on the card. A refusal (the kernel missing, a shape
+                            // the reduction cannot read, a step combined with another lane's rows)
+                            // reads the rows after all, and the CHECK arm reads them always, to
+                            // compare at tolerance 0.
+                            q->vids.assign(n, -1);
+                            int32_t acc = -1, bon = -1, nh = 1;
+                            if (llama_get_verify_walk_dev(ctx_, q->vids.data(), &acc, &bon, &nh)) {
+                                q->vaccepted   = acc;
+                                q->vbonus      = bon;
+                                q->vneeds_host = false;
+                                ++verify_walk_rows_;
+                            } else {
+                                q->vneeds_host = true;
+                                ++verify_walk_fallbacks_;
+                            }
+                            if (q->vneeds_host || verify_walk_dev_check()) {
+                                q->rows->resize(n * n_vocab_);
+                                for (size_t i = 0; i < n; ++i) {
+                                    const float* l = llama_get_logits_ith(ctx_, static_cast<int32_t>(off + i));
+                                    if (l == nullptr) return -1;
+                                    std::copy(l, l + n_vocab_, q->rows->begin() + static_cast<long>(i * n_vocab_));
+                                }
+                            }
+                            if (verify_walk_dev_check() && !q->vneeds_host) {
+                                // the device's ids against the host argmax of the same rows, tolerance 0;
+                                // the decision is derived from the ids on the host (verify_walk_reduce),
+                                // and the card test asks the reduction's own accepted/bonus
+                                std::vector<int32_t> hids(n, -1);
+                                for (size_t i = 0; i < n; ++i)
+                                    hids[i] = Sampler::argmax(q->rows->data() + i * static_cast<size_t>(n_vocab_),
+                                                              static_cast<size_t>(n_vocab_));
+                                bool diff = false;
+                                for (size_t i = 0; i < n; ++i) diff = diff || q->vids[i] != hids[i];
+                                if (diff) ++verify_walk_diffs_;
                             }
                         } else {
                             q->rows->resize(n * n_vocab_);
@@ -4224,6 +4353,7 @@ private:
 
     long greedy_device_rows_ = 0;   // ARCINT_GREEDY_DEVICE: draws that needed the row after all
     uint64_t verify_topk_rows_ = 0, verify_topk_diffs_ = 0, verify_topk_ties_ = 0, verify_full_rows_ = 0;
+    uint64_t verify_walk_rows_ = 0, verify_walk_diffs_ = 0, verify_walk_fallbacks_ = 0, verify_walk_row_reads_ = 0;
     long greedy_device_draws_ = 0, greedy_device_mismatch_ = 0;
 
     // One embedding decode of n tokens of `seq` at positions [pos, pos + n):

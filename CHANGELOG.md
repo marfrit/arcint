@@ -18,6 +18,14 @@ plugin patch series, its patch level part of the package version (`+p1` …
 was retired in 0.8.0. Citations "DESIGN §x" in the entries before 0.8.0
 point into `DESIGN.md` at the tag `openvino-history` (`docs/history.md`).
 
+## Unreleased
+
+NEW (speculation, opt-in): a greedy verify round's decision can come from the card instead of its 1 + K logits rows
+(0606, `ARCINT_VERIFY_WALK_DEV`): a work-group a row kernel takes the first-index argmax of every row, the first row
+where an argmax differs from the draft is the boundary, and the compact answer - the row ids, the accepted count, the
+bonus id, a needs-host flag - is the round's one read; the rows stay on the card. Off: the switch is 0, the card row
+is owed, and `ARCINT_VERIFY_WALK_DEV_CHECK=1` compares the device's ids against the host argmax at tolerance 0.
+
 ## 1.9.7 — 2026-12-22
 
 FIX (llama): a `GGML_OP_FLASH_ATTN_EXT` is paged when `ggml_flash_attn_ext_set_pages()` made it paged, not when
