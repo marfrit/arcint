@@ -1,0 +1,768 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Fri, 25 Dec 2026 22:45:00 +0100
+Subject: [PATCH] opencl: fuse DFlash2 grouped causal convolution (240 -> 20 launches/round)
+
+DFlash2 runs four 2-tap grouped causal convolutions per layer across five
+layers; build_dflash2_conv() expanded each site into a 12-op chain
+(cont -> repeat_4d -> add -> pad_ext -> mul -> add), causing ~240 separate
+kernel launches and VRAM round-trips per draft round.
+
+Add GGML_OP_DFLASH2_CONV with:
+- Bit-exact FP32 CPU reference (ggml_compute_forward_dflash2_conv).
+- Single-launch OpenCL kernel (dflash2_conv.cl) with an Intel Xe2 16-lane
+  subgroup fast path (kernel_dflash2_conv_f32_sg16, sub_group_broadcast of
+  scalar dynamic[g] across one exact 64B cacheline of 16 channels) plus a
+  generic fallback for arbitrary group_size.
+- Opt-in runtime switch GGML_OPENCL_DFLASH2_CONV=1 (default off per
+  docs/decisions/2026-12-18-audited-levers-off-unless-proven.md until
+  B70 card-window verified).
+- Standalone twin parity test (tests/test-dflash2-conv.cpp) verified
+  bit-exact (max_err=0, diff_bits=0 across 8 shape/side cases).
+
+Inspired by nanowire.sh (2026-12-25) DFlash2 subgroup-16 fusion analysis.
+
+Co-Authored-By: Antigravity <noreply@example.invalid>
+
+---
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 177b959..140d352 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -459,6 +459,7 @@ extern "C" {
+         GGML_OP_SIGMOID_BACK,
+ 
+         GGML_OP_QKV_FUSE,       // appended last, before COUNT, so every earlier op keeps its id
++        GGML_OP_DFLASH2_CONV,   // 0613: fused DFlash2 grouped causal conv, appended before COUNT
+ 
+         GGML_OP_COUNT,
+     };
+@@ -1887,6 +1888,29 @@ extern "C" {
+     // serves GGML_OP_DYN_CONV; the model emits the op only on a layer whose backend declares it
+     #define GGML_DYN_CONV_CAPABILITY_PROC "ggml_backend_dyn_conv"
+ 
++    // 0613: Fused DFlash2 grouped causal convolution (replaces 12-op chain in dflash2.cpp).
++    // hidden [hidden_size, n_tokens] f32 contiguous; dynamic [2*kernel_size*n_groups, n_tokens] f32 contiguous;
++    // base [hidden_size, kernel_size, 2] f32 contiguous; dst [hidden_size, n_tokens] f32 contiguous.
++    // op_params: i32 side (0), i32 kernel_size (1), i32 group_size (2), i32 block_size (3).
++    GGML_API const char * ggml_dflash2_conv_refuse(
++            const struct ggml_tensor * hidden,
++            const struct ggml_tensor * dynamic,
++            const struct ggml_tensor * base,
++            int32_t                    side,
++            int32_t                    kernel_size,
++            int32_t                    group_size,
++            int32_t                    block_size);
++
++    GGML_API struct ggml_tensor * ggml_dflash2_conv(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * hidden,
++            struct ggml_tensor  * dynamic,
++            struct ggml_tensor  * base,
++            int32_t               side,
++            int32_t               kernel_size,
++            int32_t               group_size,
++            int32_t               block_size);
++
+     // 0295 (stubs) / 0296: the CONCAT lever (C4). Every short convolution of Inkling 2 Mini (convolve(): the K and V
+     // sites, the attention-post and the FFN-post sites) as one GGML_OP_DYN_CONV in the direct layout: the op reads cur
+     // and the history's view where they lie, not the CONCAT x = [history | transpose(cur)], with
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index 8171cfb..ca384fc 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -2110,6 +2110,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
+             {
+                 ggml_compute_forward_dyn_conv(params, tensor);
+             } break;
++        case GGML_OP_DFLASH2_CONV:
++            {
++                ggml_compute_forward_dflash2_conv(params, tensor);
++            } break;
+         case GGML_OP_CONV_STATE_STORE:
+             {
+                 ggml_compute_forward_conv_state_store(params, tensor);
+@@ -2608,6 +2612,10 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+             {
+                 n_tasks = n_threads;
+             } break;
++        case GGML_OP_DFLASH2_CONV:
++            {
++                n_tasks = MIN(n_threads, (int) node->ne[1]);
++            } break;
+         case GGML_OP_CONV_STATE_STORE:
+             {
+                 n_tasks = n_threads;
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
+index ff73eb6..9752c87 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.cpp
++++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
+@@ -480,6 +480,13 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
+             return ggml_qkv_fuse_refuse(op->src[0], op->src[1], op->src[2],
+                                        op->src[4], op->src[5], op->src[6], op->src[3]) == NULL &&
+                    op->type == GGML_TYPE_F32 && ggml_is_contiguous(op);
++        case GGML_OP_DFLASH2_CONV:
++            return ggml_dflash2_conv_refuse(op->src[0], op->src[1], op->src[2],
++                                            ggml_get_op_params_i32(op, 0),
++                                            ggml_get_op_params_i32(op, 1),
++                                            ggml_get_op_params_i32(op, 2),
++                                            ggml_get_op_params_i32(op, 3)) == NULL &&
++                   op->type == GGML_TYPE_F32 && ggml_is_contiguous(op);
+         case GGML_OP_SOFT_MAX_BACK: {
+             if (op->src[0]->type != GGML_TYPE_F32 || op->src[1]->type != GGML_TYPE_F32) {
+                 return false;
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 56be141..bd81b23 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -13992,3 +13992,51 @@ void ggml_compute_forward_lightning_indexer(
+         }
+     }
+ }
++
++// 0613: CPU reference for GGML_OP_DFLASH2_CONV (bit-exact FP32 match to unfused build_dflash2_conv).
++void ggml_compute_forward_dflash2_conv(
++        const struct ggml_compute_params * params,
++        struct ggml_tensor * dst) {
++    const struct ggml_tensor * hidden  = dst->src[0];
++    const struct ggml_tensor * dynamic = dst->src[1];
++    const struct ggml_tensor * base    = dst->src[2];
++
++    const int32_t side        = ggml_get_op_params_i32(dst, 0);
++    const int32_t kernel_size = ggml_get_op_params_i32(dst, 1);
++    const int32_t group_size  = ggml_get_op_params_i32(dst, 2);
++    const int32_t block_size  = ggml_get_op_params_i32(dst, 3);
++
++    const int64_t hidden_size = hidden->ne[0];
++    const int64_t n_tokens    = hidden->ne[1];
++    const int64_t n_groups    = hidden_size / group_size;
++    const int64_t n_taps      = kernel_size < block_size ? kernel_size : block_size;
++
++    const int ith = params->ith;
++    const int nth = params->nth;
++    const int64_t dt  = (n_tokens + nth - 1) / nth;
++    const int64_t it0 = dt * ith;
++    const int64_t it1 = MIN(it0 + dt, n_tokens);
++
++    for (int64_t t = it0; t < it1; ++t) {
++        const int64_t blk = t / block_size;
++        const int64_t pos = t % block_size;
++        const float * dyn_t = (const float *) ((const char *) dynamic->data + t * dynamic->nb[1]);
++        float       * dst_t = (float *) ((char *) dst->data + t * dst->nb[1]);
++
++        for (int64_t c = 0; c < hidden_size; ++c) {
++            const int64_t g = c / group_size;
++            float acc = 0.0f;
++            for (int64_t tap = 0; tap < n_taps; ++tap) {
++                if (pos >= tap) {
++                    const float d = dyn_t[(side * kernel_size + tap) * n_groups + g];
++                    const float b = ((const float *) ((const char *) base->data + tap * base->nb[1] + side * base->nb[2]))[c];
++                    volatile float w = d + b;
++                    const float v = ((const float *) ((const char *) hidden->data + (blk * block_size + (pos - tap)) * hidden->nb[1]))[c];
++                    volatile float term = (float) w * v;
++                    acc = (tap == 0) ? (float) term : (acc + (float) term);
++                }
++            }
++            dst_t[c] = acc;
++        }
++    }
++}
+diff --git a/ggml/src/ggml-cpu/ops.h b/ggml/src/ggml-cpu/ops.h
+index 9d80b58..bcba2f3 100644
+--- a/ggml/src/ggml-cpu/ops.h
++++ b/ggml/src/ggml-cpu/ops.h
+@@ -68,6 +68,7 @@ void ggml_compute_forward_depth_mix(const struct ggml_compute_params * params, s
+ void ggml_compute_forward_loop_control(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_qkv_fuse(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_dyn_conv(const struct ggml_compute_params * params, struct ggml_tensor * dst);
++void ggml_compute_forward_dflash2_conv(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_conv_state_store(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_conv_transpose_1d(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_im2col(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+diff --git a/ggml/src/ggml-opencl/CMakeLists.txt b/ggml/src/ggml-opencl/CMakeLists.txt
+index 3f18102..54b482b 100644
+--- a/ggml/src/ggml-opencl/CMakeLists.txt
++++ b/ggml/src/ggml-opencl/CMakeLists.txt
+@@ -202,6 +202,7 @@ set(GGML_OPENCL_KERNELS
+     div
+     dsv4_hc
+     dflash_walk
++    dflash2_conv
+     verify_walk
+     gelu
+     get_rows
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index ca4d96b..7335671 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -1095,6 +1095,10 @@ static void ggml_cl_conv_direct(ggml_backend_t backend, const ggml_tensor * cur,
+ static bool ggml_cl_dyn_conv_on();
+ static cl_kernel ggml_cl_dyn_conv_kernel(ggml_backend_opencl_context * backend_ctx);
+ static void ggml_cl_dyn_conv(ggml_backend_t backend, const ggml_tensor * x, const ggml_tensor * w, ggml_tensor * dst);
++// 0613: fused DFlash2 grouped causal conv (dflash2_conv.cl)
++static bool ggml_cl_dflash2_conv_on();
++static bool ggml_cl_dflash2_conv_kernels(ggml_backend_opencl_context * backend_ctx);
++static void ggml_cl_dflash2_conv(ggml_backend_t backend, const ggml_tensor * hidden, const ggml_tensor * dynamic, ggml_tensor * dst);
+ // 0178's bounds helper, defined below supports_op
+ static void ggml_cl_bounds_always(const char * arm, const char * which, cl_mem buf, size_t upto);
+ static void ggml_cl_downgrade_few_gemm(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * src0, int ncols);
+@@ -1655,6 +1659,10 @@ struct ggml_backend_opencl_context {
+     // supports_op is asked about, once a context (a device); a failed build leaves it null
+     cl_kernel kernel_dyn_conv_f32_4 = nullptr;
+     bool      dyn_conv_tried        = false;
++    // 0613: fused DFlash2 grouped causal conv (dflash2_conv.cl)
++    cl_kernel kernel_dflash2_conv_f32      = nullptr;
++    cl_kernel kernel_dflash2_conv_f32_sg16 = nullptr;
++    bool      dflash2_conv_tried           = false;
+     // 0296: Inkling 2 Mini's conv sites in the direct layout (conv_direct.cl): the plain, the dynamic-tap and the
+     // stream kernel of one program, built on the first direct node supports_op is asked about, once a context
+     cl_kernel kernel_conv_direct_f32_4        = nullptr;
+@@ -25291,6 +25299,32 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+             }
+             return true;
+         }
++        case GGML_OP_DFLASH2_CONV: {
++            // 0613: fused DFlash2 grouped causal conv (off by default per 2026-12-18 lever rule;
++            // GGML_OPENCL_DFLASH2_CONV=1 enables it).
++            if (!ggml_cl_dflash2_conv_on()) {
++                ggml_cl_downgrade("op=DFLASH2_CONV path=cpu reason=switch-off");
++                return false;
++            }
++            const char * why = ggml_dflash2_conv_refuse(op->src[0], op->src[1], op->src[2],
++                                                        ggml_get_op_params_i32(op, 0),
++                                                        ggml_get_op_params_i32(op, 1),
++                                                        ggml_get_op_params_i32(op, 2),
++                                                        ggml_get_op_params_i32(op, 3));
++            if (why != nullptr) {
++                ggml_cl_downgrade("op=DFLASH2_CONV path=cpu reason=%s", why);
++                return false;
++            }
++            if (op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op)) {
++                ggml_cl_downgrade("op=DFLASH2_CONV path=cpu reason=dst-layout");
++                return false;
++            }
++            if (!ggml_cl_dflash2_conv_kernels(backend_ctx)) {
++                ggml_cl_downgrade("op=DFLASH2_CONV path=cpu reason=not-built");
++                return false;
++            }
++            return true;
++        }
+         case GGML_OP_DYN_CONV: {
+             // 0296: the direct layout's arm (the op's layout word 1, ggml_dyn_conv_direct): the mode 2
+             // ("direct"), the rule the model asked before it emitted the node (types, shapes and strides only:
+@@ -37058,6 +37092,110 @@ static bool ggml_cl_dyn_conv_on() {
+ // the program, built on the first node supports_op is asked about, once a context: a failed build leaves the
+ // kernel null and supports_op refuses every node. GGML_OPENCL_DYN_CONV_OPTS appends build options (the red cases
+ // in dyn_conv.cl's header): a test hook that changes the program silently, so it is named in one WARN a process.
++
++// 0613: GGML_OPENCL_DFLASH2_CONV (default 0 off until B70-verified, per 2026-12-18 lever rule).
++static bool ggml_cl_dflash2_conv_on() {
++    static const bool on = [] {
++        const char * e = getenv("GGML_OPENCL_DFLASH2_CONV");
++        return e != nullptr && strcmp(e, "1") == 0;
++    }();
++    return on;
++}
++
++static bool ggml_cl_dflash2_conv_kernels(ggml_backend_opencl_context * backend_ctx) {
++    if (!backend_ctx->dflash2_conv_tried) {
++        backend_ctx->dflash2_conv_tried = true;
++#ifdef GGML_OPENCL_EMBED_KERNELS
++        const std::string kernel_src {
++            #include "dflash2_conv.cl.h"
++        };
++#else
++        const std::string kernel_src = read_file("dflash2_conv.cl");
++#endif
++        cl_program prog = build_program_from_source_optional(backend_ctx, kernel_src.c_str(), backend_ctx->kernel_compile_opts);
++        if (prog != nullptr) {
++            cl_int err;
++            backend_ctx->kernel_dflash2_conv_f32 = clCreateKernel(prog, "kernel_dflash2_conv_f32", &err);
++            if (err != CL_SUCCESS) backend_ctx->kernel_dflash2_conv_f32 = nullptr;
++            if (backend_ctx->gpu_family == INTEL) {
++                backend_ctx->kernel_dflash2_conv_f32_sg16 = clCreateKernel(prog, "kernel_dflash2_conv_f32_sg16", &err);
++                if (err != CL_SUCCESS) backend_ctx->kernel_dflash2_conv_f32_sg16 = nullptr;
++            }
++            CL_CHECK(clReleaseProgram(prog));
++        }
++    }
++    return backend_ctx->kernel_dflash2_conv_f32 != nullptr;
++}
++
++static void ggml_cl_dflash2_conv(ggml_backend_t backend, const ggml_tensor * hidden, const ggml_tensor * dynamic, ggml_tensor * dst) {
++    const ggml_tensor * base = dst->src[2];
++    GGML_ASSERT(hidden && hidden->extra);
++    GGML_ASSERT(dynamic && dynamic->extra);
++    GGML_ASSERT(base && base->extra);
++    GGML_ASSERT(dst->extra);
++
++    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *) backend->context;
++    const int32_t side        = ggml_get_op_params_i32(dst, 0);
++    const int32_t kernel_size = ggml_get_op_params_i32(dst, 1);
++    const int32_t group_size  = ggml_get_op_params_i32(dst, 2);
++    const int32_t block_size  = ggml_get_op_params_i32(dst, 3);
++
++    const int32_t hidden_size = (int32_t) hidden->ne[0];
++    const int32_t n_tokens    = (int32_t) hidden->ne[1];
++    const int32_t n_groups    = hidden_size / group_size;
++
++    const bool use_sg16 = (group_size == 16) && (backend_ctx->kernel_dflash2_conv_f32_sg16 != nullptr);
++    cl_kernel  kernel   = use_sg16 ? backend_ctx->kernel_dflash2_conv_f32_sg16 : backend_ctx->kernel_dflash2_conv_f32;
++    GGML_ASSERT(kernel != nullptr);
++
++    static std::once_flag taken_once;
++    std::call_once(taken_once, [&] {
++        GGML_LOG_WARN("TAKEN src=opencl op=DFLASH2_CONV path=%s hidden=%d group=%d kernel=%d block=%d
++",
++                      use_sg16 ? "sg16" : "generic", hidden_size, group_size, kernel_size, block_size);
++    });
++
++    ggml_tensor_extra_cl * eh = (ggml_tensor_extra_cl *) hidden->extra;
++    ggml_tensor_extra_cl * ed = (ggml_tensor_extra_cl *) dynamic->extra;
++    ggml_tensor_extra_cl * eb = (ggml_tensor_extra_cl *) base->extra;
++    ggml_tensor_extra_cl * eo = (ggml_tensor_extra_cl *) dst->extra;
++
++    cl_ulong off_h = eh->offset, off_d = ed->offset, off_b = eb->offset, off_o = eo->offset;
++    cl_ulong nb_h1 = hidden->nb[1], nb_d1 = dynamic->nb[1], nb_b1 = base->nb[1], nb_b2 = base->nb[2], nb_o1 = dst->nb[1];
++    cl_uint  opaque = 0u;
++
++    cl_uint arg = 0;
++    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &eh->data_device));
++    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off_h));
++    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &ed->data_device));
++    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off_d));
++    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &eb->data_device));
++    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off_b));
++    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_mem),   &eo->data_device));
++    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &off_o));
++    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb_h1));
++    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb_d1));
++    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb_b1));
++    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb_b2));
++    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_ulong), &nb_o1));
++    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_int),   &hidden_size));
++    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_int),   &n_tokens));
++    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_int),   &block_size));
++    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_int),   &kernel_size));
++    if (!use_sg16) {
++        CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_int), &group_size));
++    }
++    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_int),   &n_groups));
++    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_int),   &side));
++    CL_CHECK(clSetKernelArg(kernel, arg++, sizeof(cl_uint),  &opaque));
++
++    size_t lws0 = use_sg16 ? ((hidden_size % 64 == 0) ? 64 : 16) : 64;
++    size_t gws0 = ((size_t) hidden_size + lws0 - 1) / lws0 * lws0;
++    size_t global_work_size[2] = { gws0, (size_t) n_tokens };
++    size_t local_work_size[2]  = { lws0, 1 };
++    CL_CHECK(clEnqueueNDRangeKernel(backend_ctx->queue, kernel, 2, nullptr, global_work_size, local_work_size, 0, nullptr, nullptr));
++}
++
+ static cl_kernel ggml_cl_dyn_conv_kernel(ggml_backend_opencl_context * backend_ctx) {
+     if (!backend_ctx->dyn_conv_tried) {
+         backend_ctx->dyn_conv_tried = true;
+@@ -69732,6 +69870,12 @@ bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor * tensor
+             }
+             func = ggml_cl_loop_control;
+             break;
++        case GGML_OP_DFLASH2_CONV:
++            if (!any_on_device) {
++                return false;
++            }
++            func = ggml_cl_dflash2_conv;
++            break;
+         case GGML_OP_DYN_CONV:
+             if (!any_on_device) {
+                 return false;
+diff --git a/ggml/src/ggml-opencl/kernels/dflash2_conv.cl b/ggml/src/ggml-opencl/kernels/dflash2_conv.cl
+new file mode 100644
+index 0000000..c05d57f
+--- /dev/null
++++ b/ggml/src/ggml-opencl/kernels/dflash2_conv.cl
+@@ -0,0 +1,121 @@
++// 0613: Fused DFlash2 grouped causal convolution (GGML_OP_DFLASH2_CONV) as one launch.
++// Replaces the 12-op chain in src/models/dflash2.cpp::build_dflash2_conv()
++// (cont -> repeat_4d -> add -> pad_ext -> mul -> add, 4 sites x 5 layers = 240 launches/round)
++// with 1 bit-exact FP32 launch per site (20 launches/round).
++//
++// Fast path on Intel GPUs when group_size == 16: matches Xe2's 16-lane hardware subgroup width
++// (16 contiguous FP32 channels = one exact 64B cacheline). Lane 0 loads dynamic[g] once and
++// broadcasts via sub_group_broadcast; all 16 lanes coalesce-load base and hidden, fuse the
++// taps in GRF, and coalesce-store dst. Generic kernel_dflash2_conv_f32 handles any group_size.
++
++#ifdef INTEL_GPU
++#pragma OPENCL EXTENSION cl_khr_subgroups : enable
++
++__attribute__((intel_reqd_sub_group_size(16)))
++kernel void kernel_dflash2_conv_f32_sg16(
++    global const char * hidden,   // [hidden_size, n_tokens] f32 contiguous
++    ulong               off_h,
++    global const char * dynamic,  // [2 * kernel_size * n_groups, n_tokens] f32 contiguous
++    ulong               off_d,
++    global const char * base,     // [hidden_size, kernel_size, 2] f32 contiguous
++    ulong               off_b,
++    global char       * dst,      // [hidden_size, n_tokens] f32 contiguous
++    ulong               off_o,
++    ulong               nb_h1,
++    ulong               nb_d1,
++    ulong               nb_b1,
++    ulong               nb_b2,
++    ulong               nb_o1,
++    int                 hidden_size,
++    int                 n_tokens,
++    int                 block_size,
++    int                 kernel_size,
++    int                 n_groups,
++    int                 side,
++    uint                opaque
++) {
++    const int c = get_global_id(0);
++    const int t = get_global_id(1);
++    if (c >= hidden_size || t >= n_tokens) {
++        return;
++    }
++
++    const int blk    = t / block_size;
++    const int pos    = t - blk * block_size;
++    const int g      = c >> 4;
++    const int lane   = get_sub_group_local_id();
++    const int n_taps = kernel_size < block_size ? kernel_size : block_size;
++
++    global const float * dyn_t = (global const float *)(dynamic + off_d + (ulong)t * nb_d1);
++    global const char  * b_side = base + off_b + (ulong)side * nb_b2;
++
++    float acc = 0.0f;
++    for (int tap = 0; tap < n_taps; ++tap) {
++        if (pos >= tap) {
++            const float d0 = (lane == 0) ? dyn_t[(side * kernel_size + tap) * n_groups + g] : 0.0f;
++            const float d  = sub_group_broadcast(d0, 0);
++            const float b  = ((global const float *)(b_side + (ulong)tap * nb_b1))[c];
++            const float w  = as_float(as_uint(d + b) ^ opaque);
++            const int   tp = blk * block_size + (pos - tap);
++            const float v  = ((global const float *)(hidden + off_h + (ulong)tp * nb_h1))[c];
++            const float pr = as_float(as_uint(w * v) ^ opaque);
++            acc = (tap == 0) ? pr : (as_float(as_uint(acc) ^ opaque) + pr);
++        }
++    }
++
++    ((global float *)(dst + off_o + (ulong)t * nb_o1))[c] = acc;
++}
++#endif
++
++kernel void kernel_dflash2_conv_f32(
++    global const char * hidden,
++    ulong               off_h,
++    global const char * dynamic,
++    ulong               off_d,
++    global const char * base,
++    ulong               off_b,
++    global char       * dst,
++    ulong               off_o,
++    ulong               nb_h1,
++    ulong               nb_d1,
++    ulong               nb_b1,
++    ulong               nb_b2,
++    ulong               nb_o1,
++    int                 hidden_size,
++    int                 n_tokens,
++    int                 block_size,
++    int                 kernel_size,
++    int                 group_size,
++    int                 n_groups,
++    int                 side,
++    uint                opaque
++) {
++    const int c = get_global_id(0);
++    const int t = get_global_id(1);
++    if (c >= hidden_size || t >= n_tokens) {
++        return;
++    }
++
++    const int blk    = t / block_size;
++    const int pos    = t - blk * block_size;
++    const int g      = c / group_size;
++    const int n_taps = kernel_size < block_size ? kernel_size : block_size;
++
++    global const float * dyn_t  = (global const float *)(dynamic + off_d + (ulong)t * nb_d1);
++    global const char  * b_side = base + off_b + (ulong)side * nb_b2;
++
++    float acc = 0.0f;
++    for (int tap = 0; tap < n_taps; ++tap) {
++        if (pos >= tap) {
++            const float d  = dyn_t[(side * kernel_size + tap) * n_groups + g];
++            const float b  = ((global const float *)(b_side + (ulong)tap * nb_b1))[c];
++            const float w  = as_float(as_uint(d + b) ^ opaque);
++            const int   tp = blk * block_size + (pos - tap);
++            const float v  = ((global const float *)(hidden + off_h + (ulong)tp * nb_h1))[c];
++            const float pr = as_float(as_uint(w * v) ^ opaque);
++            acc = (tap == 0) ? pr : (as_float(as_uint(acc) ^ opaque) + pr);
++        }
++    }
++
++    ((global float *)(dst + off_o + (ulong)t * nb_o1))[c] = acc;
++}
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 2d610aa..b56af58 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -1182,9 +1182,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "SIGMOID_BACK",
+ 
+     "QKV_FUSE",
++    "DFLASH2_CONV",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 109, "GGML_OP_COUNT != 109");
++static_assert(GGML_OP_COUNT == 110, "GGML_OP_COUNT != 110");
+ 
+ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "none",
+@@ -1309,9 +1310,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "sigmoid_back(x)",
+ 
+     "qkv_fuse(wq, wk, wv, bq, bk, bv, cur)",
++    "dflash2_conv(hidden, dynamic, base)",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 109, "GGML_OP_COUNT != 109");
++static_assert(GGML_OP_COUNT == 110, "GGML_OP_COUNT != 110");
+ 
+ static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
+ 
+@@ -4914,6 +4916,55 @@ struct ggml_tensor * ggml_qkv_fuse(
+ 
+ // 0293: the dynamic-tap convolution as one op (ggml.h); the constructor is the op's definition. 0294: the rule the
+ // model and the OpenCL backend share, and the switch's reading, below it.
++// 0613: Fused DFlash2 grouped causal convolution.
++const char * ggml_dflash2_conv_refuse(
++        const struct ggml_tensor * hidden,
++        const struct ggml_tensor * dynamic,
++        const struct ggml_tensor * base,
++        int32_t                    side,
++        int32_t                    kernel_size,
++        int32_t                    group_size,
++        int32_t                    block_size) {
++    if (hidden == NULL || dynamic == NULL || base == NULL) return "null-src";
++    if (hidden->type != GGML_TYPE_F32 || dynamic->type != GGML_TYPE_F32 || base->type != GGML_TYPE_F32) return "type";
++    if (!ggml_is_contiguous(hidden) || !ggml_is_contiguous(dynamic) || !ggml_is_contiguous(base)) return "non-contig";
++    if (side < 0 || side > 1) return "side";
++    if (kernel_size <= 0 || group_size <= 0 || block_size <= 0) return "param";
++    const int64_t hidden_size = hidden->ne[0];
++    const int64_t n_tokens    = hidden->ne[1];
++    if (hidden_size <= 0 || n_tokens <= 0) return "empty";
++    if (hidden_size % group_size != 0) return "group-div";
++    if (n_tokens % block_size != 0) return "block-div";
++    const int64_t n_groups = hidden_size / group_size;
++    if (dynamic->ne[0] != 2 * (int64_t) kernel_size * n_groups || dynamic->ne[1] != n_tokens) return "dyn-shape";
++    if (base->ne[0] != hidden_size || base->ne[1] != kernel_size || base->ne[2] != 2) return "base-shape";
++    return NULL;
++}
++
++struct ggml_tensor * ggml_dflash2_conv(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * hidden,
++        struct ggml_tensor  * dynamic,
++        struct ggml_tensor  * base,
++        int32_t               side,
++        int32_t               kernel_size,
++        int32_t               group_size,
++        int32_t               block_size) {
++    GGML_ASSERT(ggml_dflash2_conv_refuse(hidden, dynamic, base, side, kernel_size, group_size, block_size) == NULL);
++
++    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hidden->ne[0], hidden->ne[1]);
++    ggml_set_op_params_i32(result, 0, side);
++    ggml_set_op_params_i32(result, 1, kernel_size);
++    ggml_set_op_params_i32(result, 2, group_size);
++    ggml_set_op_params_i32(result, 3, block_size);
++
++    result->op     = GGML_OP_DFLASH2_CONV;
++    result->src[0] = hidden;
++    result->src[1] = dynamic;
++    result->src[2] = base;
++    return result;
++}
++
+ struct ggml_tensor * ggml_dyn_conv(
+         struct ggml_context * ctx,
+         struct ggml_tensor  * x,
+diff --git a/src/models/dflash2.cpp b/src/models/dflash2.cpp
+index 967ab34..51da41f 100644
+--- a/src/models/dflash2.cpp
++++ b/src/models/dflash2.cpp
+@@ -92,6 +92,20 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
+     if (!ggml_is_contiguous(dynamic) || dynamic->ne[1] != n_tokens) {
+         dynamic = ggml_cont_2d(ctx0, dynamic, dynamic->ne[0], n_tokens);
+     }
++
++    // 0613: fused single-launch DFlash2 grouped causal conv (240 -> 20 launches/round).
++    // Opt-in via GGML_OPENCL_DFLASH2_CONV=1 (or LLAMA_DFLASH2_CONV_FUSED=1 for CPU tests).
++    static const bool use_fused = [] {
++        const char * e1 = std::getenv("GGML_OPENCL_DFLASH2_CONV");
++        const char * e2 = std::getenv("LLAMA_DFLASH2_CONV_FUSED");
++        return (e1 && std::string(e1) == "1") || (e2 && std::string(e2) == "1");
++    }();
++    if (use_fused &&
++            ggml_dflash2_conv_refuse(hidden, dynamic, base, side, (int32_t) kernel_size,
++                                     (int32_t) group_size, (int32_t) block_size) == nullptr) {
++        return ggml_dflash2_conv(ctx0, hidden, dynamic, base, side,
++                                 (int32_t) kernel_size, (int32_t) group_size, (int32_t) block_size);
++    }
+     ggml_tensor * blocks = ggml_reshape_3d(ctx0, hidden, hidden_size, block_size, n_blocks);
+     ggml_tensor * coeffs = ggml_reshape_4d(ctx0, dynamic, n_groups, kernel_size, 2, n_tokens);
+     ggml_tensor * coeffs_side = ggml_view_3d(ctx0, coeffs, n_groups, kernel_size, n_tokens,
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index f7df229..9b0788a 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -1014,6 +1014,7 @@ if (NOT EMSCRIPTEN)
+     target_compile_definitions(test-qwen35-loop-cd PRIVATE
+         QWEN35_LOOP_FIXTURE="${PROJECT_SOURCE_DIR}/tools/qwen35-loop-fixture.py")
+ endif()
++llama_build_and_test(test-dflash2-conv.cpp)
+ llama_build(test-export-graph-ops.cpp)
+ if (TARGET gguf-model-data)
+     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
+diff --git a/tests/test-dflash2-conv.cpp b/tests/test-dflash2-conv.cpp
+new file mode 100644
+index 0000000..6bbe14f
+--- /dev/null
++++ b/tests/test-dflash2-conv.cpp
+@@ -0,0 +1,139 @@
++// 0613: Twin parity test for GGML_OP_DFLASH2_CONV (fused vs unfused build_dflash2_conv chain).
++#include "ggml.h"
++#include "ggml-backend.h"
++#include "ggml-cpu.h"
++
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <vector>
++
++static ggml_tensor * build_unfused(
++        ggml_context * ctx0,
++        ggml_tensor  * hidden,
++        ggml_tensor  * dynamic,
++        ggml_tensor  * base,
++        int            side,
++        int            kernel_size,
++        int            group_size,
++        int            block_size) {
++    const int64_t hidden_size = hidden->ne[0];
++    const int64_t n_tokens    = hidden->ne[1];
++    const int64_t n_blocks    = n_tokens / block_size;
++    const int64_t n_groups    = hidden_size / group_size;
++
++    ggml_tensor * blocks = ggml_reshape_3d(ctx0, hidden, hidden_size, block_size, n_blocks);
++    ggml_tensor * coeffs = ggml_reshape_4d(ctx0, dynamic, n_groups, kernel_size, 2, n_tokens);
++    ggml_tensor * coeffs_side = ggml_view_3d(ctx0, coeffs, n_groups, kernel_size, n_tokens,
++            coeffs->nb[1], coeffs->nb[3], side * coeffs->nb[2]);
++
++    ggml_tensor * coeff_all = ggml_cont(ctx0, coeffs_side);
++    coeff_all = ggml_reshape_4d(ctx0, coeff_all, 1, n_groups, kernel_size, n_tokens);
++    coeff_all = ggml_repeat_4d(ctx0, coeff_all, group_size, n_groups, kernel_size, n_tokens);
++
++    ggml_tensor * base_side = ggml_reshape_4d(ctx0,
++            ggml_view_1d(ctx0, base, hidden_size * kernel_size, side * base->nb[2]),
++            group_size, n_groups, kernel_size, 1);
++
++    ggml_tensor * weight_all = ggml_add(ctx0, coeff_all, base_side);
++
++    const int64_t n_taps = kernel_size < block_size ? kernel_size : block_size;
++    ggml_tensor * result = nullptr;
++    for (int64_t tap = 0; tap < n_taps; ++tap) {
++        ggml_tensor * values = blocks;
++        if (tap > 0) {
++            ggml_tensor * previous = ggml_view_3d(ctx0, blocks, hidden_size, block_size - tap, n_blocks,
++                    blocks->nb[1], blocks->nb[2], 0);
++            values = ggml_pad_ext(ctx0, previous, 0, 0, (int) tap, 0, 0, 0, 0, 0);
++        }
++        values = ggml_reshape_2d(ctx0, values, hidden_size, n_tokens);
++
++        ggml_tensor * weight = ggml_reshape_2d(ctx0,
++                ggml_cont(ctx0, ggml_view_4d(ctx0, weight_all, group_size, n_groups, 1, n_tokens,
++                        weight_all->nb[1], weight_all->nb[2], weight_all->nb[3], tap * weight_all->nb[2])),
++                hidden_size, n_tokens);
++
++        ggml_tensor * term = ggml_mul(ctx0, weight, values);
++        result = result ? ggml_add(ctx0, result, term) : term;
++    }
++    return result;
++}
++
++static void fill_det(std::vector<float> & v, uint32_t seed) {
++    uint32_t x = seed;
++    for (float & f : v) {
++        x ^= x << 13; x ^= x >> 17; x ^= x << 5;
++        f = ((float)(x & 0xffffu) / 32768.0f) - 1.0f;
++    }
++}
++
++static bool run_case(int hidden_size, int group_size, int kernel_size, int block_size, int n_blocks, int side) {
++    const int n_tokens = block_size * n_blocks;
++    const int n_groups = hidden_size / group_size;
++
++    struct ggml_init_params params = { 64 * 1024 * 1024, nullptr, true };
++    ggml_context * ctx = ggml_init(params);
++
++    ggml_tensor * hidden  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hidden_size, n_tokens);
++    ggml_tensor * dynamic = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2 * kernel_size * n_groups, n_tokens);
++    ggml_tensor * base    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hidden_size, kernel_size, 2);
++
++    ggml_tensor * out_ref   = build_unfused(ctx, hidden, dynamic, base, side, kernel_size, group_size, block_size);
++    ggml_tensor * out_fused = ggml_dflash2_conv(ctx, hidden, dynamic, base, side, kernel_size, group_size, block_size);
++
++    ggml_backend_t cpu = ggml_backend_cpu_init();
++    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cpu);
++
++    std::vector<float> h_data(ggml_nelements(hidden));
++    std::vector<float> d_data(ggml_nelements(dynamic));
++    std::vector<float> b_data(ggml_nelements(base));
++    fill_det(h_data, 0x12345678u ^ (uint32_t)side ^ (uint32_t)block_size);
++    fill_det(d_data, 0x9abcdef0u ^ (uint32_t)group_size);
++    fill_det(b_data, 0x55aa55aau ^ (uint32_t)kernel_size);
++    ggml_backend_tensor_set(hidden,  h_data.data(), 0, h_data.size() * sizeof(float));
++    ggml_backend_tensor_set(dynamic, d_data.data(), 0, d_data.size() * sizeof(float));
++    ggml_backend_tensor_set(base,    b_data.data(), 0, b_data.size() * sizeof(float));
++
++    ggml_cgraph * gf = ggml_new_graph(ctx);
++    ggml_build_forward_expand(gf, out_ref);
++    ggml_build_forward_expand(gf, out_fused);
++
++    ggml_backend_graph_compute(cpu, gf);
++
++    std::vector<float> r_ref(ggml_nelements(out_ref));
++    std::vector<float> r_fus(ggml_nelements(out_fused));
++    ggml_backend_tensor_get(out_ref,   r_ref.data(), 0, r_ref.size() * sizeof(float));
++    ggml_backend_tensor_get(out_fused, r_fus.data(), 0, r_fus.size() * sizeof(float));
++
++    float max_err = 0.0f;
++    size_t n_diff = 0;
++    for (size_t i = 0; i < r_ref.size(); ++i) {
++        const float e = std::fabs(r_ref[i] - r_fus[i]);
++        if (e > max_err) max_err = e;
++        if (std::memcmp(&r_ref[i], &r_fus[i], sizeof(float)) != 0) ++n_diff;
++    }
++
++    ggml_backend_buffer_free(buf);
++    ggml_backend_free(cpu);
++    ggml_free(ctx);
++
++    const bool ok = (max_err == 0.0f && n_diff == 0);
++    std::printf("dflash2_conv H=%d G=%d K=%d B=%d NB=%d side=%d -> max_err=%.3g diff_bits=%zu %s\n",
++                hidden_size, group_size, kernel_size, block_size, n_blocks, side, max_err, n_diff,
++                ok ? "PASS" : "FAIL");
++    return ok;
++}
++
++int main() {
++    bool all_ok = true;
++    all_ok &= run_case(64,   16, 2, 1,  1, 0);
++    all_ok &= run_case(64,   16, 2, 8,  1, 0);
++    all_ok &= run_case(64,   16, 2, 8,  1, 1);
++    all_ok &= run_case(64,   16, 2, 16, 2, 0);
++    all_ok &= run_case(64,   16, 2, 16, 2, 1);
++    all_ok &= run_case(128,  32, 4, 16, 2, 1);
++    all_ok &= run_case(2048, 16, 2, 16, 1, 0);
++    all_ok &= run_case(2048, 16, 2, 16, 2, 1);
++    return all_ok ? 0 : 1;
++}

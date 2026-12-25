@@ -1190,10 +1190,11 @@ public:
                                                     : std::max(1, static_cast<int>(std::thread::hardware_concurrency()) / 2);
         cp.n_threads       = threads;
         cp.n_threads_batch = threads;
-        // --llama-mtp / --llama-dflash: per-token snapshots of the recurrent
+        // --llama-mtp / --llama-dflash / --llama-copy-lookup: per-token snapshots of the recurrent
         // state, so a rejected draft rolls back on the device
         // (llama_memory_seq_rm); a verify of N + 1 rows rolls back up to N
-        const int n_spec = cfg.llama_dflash_on() ? cfg.llama_dflash : std::max(cfg.llama_mtp, 0);
+        const int n_spec = std::max(cfg.llama_copy_lookup,
+                                    cfg.llama_dflash_on() ? cfg.llama_dflash : std::max(cfg.llama_mtp, 0));
         if (n_spec > 0) cp.n_rs_seq = static_cast<uint32_t>(n_spec);
         // logits rows: the last token a step, or a verify's 1 + drafts, per
         // lane (as llama.cpp's speculative loop sets them). Unbounded,
@@ -1424,7 +1425,21 @@ public:
                 log::warn("load", "named lanes: the DFlash draft context takes no cell windows (a sliding-window "
                                   "cache); its attention spans its own window");
         }
-        status_.mtp_enabled    = n_draft_ > 0 && !dflash_;
+        if (cfg.llama_copy_lookup > 0) {
+            if (spec_) {
+                spec_ = make_llama_copy_lookup_overlay(std::move(spec_), n_draft_, cfg.llama_copy_lookup, lanes_,
+                                                       cfg.llama_copy_lookup_ngram, cfg.llama_copy_lookup_min);
+                n_draft_ = std::max(n_draft_, cfg.llama_copy_lookup);
+            } else {
+                std::string err;
+                spec_ = make_llama_copy_lookup(ctx_, cfg.llama_copy_lookup, lanes_, cfg.llama_copy_lookup_ngram,
+                                               cfg.llama_copy_lookup_min, err);
+                if (!spec_)
+                    throw std::runtime_error(log::format("--llama-copy-lookup %d: %s", cfg.llama_copy_lookup, err.c_str()));
+                n_draft_ = cfg.llama_copy_lookup;
+            }
+        }
+        status_.mtp_enabled    = n_draft_ > 0 && !dflash_ && cfg.llama_mtp > 0;
         status_.dflash_enabled = dflash_;
         status_.dflash_drafts  = dflash_ ? n_draft_ : 0;
         status_.dflash_kind    = !dflash_ ? "" : dspark_ ? "dspark" : "dflash2";

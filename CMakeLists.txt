@@ -195,7 +195,7 @@ if(ARCINT_LLAMA)
   add_subdirectory("${ARCINT_LLAMA_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/llama.cpp" EXCLUDE_FROM_ALL)
   find_package(OpenCL REQUIRED)
   target_sources(arcint_core PRIVATE src/exec/backend_llama.cpp src/exec/llama_spec.cpp src/exec/llama_dflash.cpp
-                                     src/exec/llama_dspark.cpp src/exec/llama_toolgrammar.cpp)
+                                     src/exec/llama_dspark.cpp src/exec/llama_copy_lookup.cpp src/exec/llama_toolgrammar.cpp)
   # The DFlash2 drafter's red cases (tests/dflash/legs.sh): a build with a
   # mutant compiled in, which says so at load. 0 is the served build; the
   # cases are listed in src/exec/llama_dflash.cpp and tests/dflash/legs.sh
@@ -411,6 +411,7 @@ if(ARCINT_TESTS)
     tests/test_mtp_capture.cpp
     tests/test_draft_policy.cpp
     tests/test_dflash_walk.cpp
+    tests/test_copy_lookup.cpp
     tests/test_draft_stop.cpp
     tests/test_dflash_plan.cpp
     tests/test_spec_watchdog.cpp

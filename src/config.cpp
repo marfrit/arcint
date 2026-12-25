@@ -747,6 +747,19 @@ ArgParse parse_args(int argc, char** argv, Config& cfg) {
             if (!value(v) || !parse_int(v, cfg.llama_dflash_ubatch) || cfg.llama_dflash_ubatch < 8 ||
                 cfg.llama_dflash_ubatch > 512)
                 return fail("--llama-dflash-ubatch needs a ubatch from 8 to 512");
+        } else if (arg == "--llama-copy-lookup") {
+            if (!value(v) || !parse_int(v, cfg.llama_copy_lookup) || cfg.llama_copy_lookup < 0 ||
+                cfg.llama_copy_lookup > 96)
+                return fail("--llama-copy-lookup needs a draft count from 0 to 96 (0: off)");
+        } else if (arg == "--llama-copy-lookup-ngram") {
+            if (!value(v) || !parse_int(v, cfg.llama_copy_lookup_ngram) || cfg.llama_copy_lookup_ngram < 2 ||
+                cfg.llama_copy_lookup_ngram > 8)
+                return fail("--llama-copy-lookup-ngram needs an n-gram length from 2 to 8 (default 4)");
+        } else if (arg == "--llama-copy-lookup-min") {
+            if (!value(v) || !parse_int(v, cfg.llama_copy_lookup_min) || cfg.llama_copy_lookup_min < 1 ||
+                cfg.llama_copy_lookup_min > 96)
+                return fail("--llama-copy-lookup-min needs a minimum match length from 1 to 96");
+            cfg.llama_copy_lookup_min_given = true;
         } else if (arg == "--llama-slot-loan") {
             int mib = 0;
             if (!value(v) || !parse_int(v, mib) || mib < 0)
@@ -1205,6 +1218,7 @@ ArgParse parse_args(int argc, char** argv, Config& cfg) {
             !cfg.llama_mtp_gguf.empty() || cfg.llama_mtp_min_p > 0.0 || cfg.llama_mtp_policy ||
             !cfg.llama_mtp_cost_seed.empty() || cfg.llama_dflash_on() || cfg.llama_dflash > 0 ||
             cfg.llama_dflash_min_p > 0.0 || cfg.llama_dflash_ubatch > 0 ||
+            cfg.llama_copy_lookup > 0 || cfg.llama_copy_lookup_min_given || cfg.llama_copy_lookup_ngram != 4 ||
             cfg.llama_dflash_kv_k != "f16" || cfg.llama_dflash_kv_v != "f16" || cfg.llama_dflash_shortlist > 0 ||
             !cfg.llama_dflash_shortlist_probe.empty() || cfg.llama_kv_k != "f16" || cfg.llama_kv_v != "f16" || cfg.llama_swa_window_state != -1 || cfg.llama_checkpoints != 32 || cfg.llama_checkpoint_step != 8192 ||
             cfg.llama_expert_cache_on() || !cfg.llama_expert_profile.empty() || cfg.llama_layer_split > 0 || cfg.llama_mtp_card >= 0 ||
@@ -1307,6 +1321,15 @@ ArgParse parse_args(int argc, char** argv, Config& cfg) {
                     "the DFlash2 drafter or the MTP head");
     if (cfg.llama_dflash_on() && cfg.llama_dflash == 0) cfg.llama_dflash = 7;   // the drafter's block of 8
     if (cfg.llama_dflash_on() && cfg.llama_dflash_ubatch == 0) cfg.llama_dflash_ubatch = 64;
+    if (cfg.llama_copy_lookup == 0 && (cfg.llama_copy_lookup_min_given || cfg.llama_copy_lookup_ngram != 4))
+        return fail("--llama-copy-lookup-ngram and --llama-copy-lookup-min need --llama-copy-lookup N");
+    if (cfg.llama_copy_lookup > 0) {
+        const bool has_inner = cfg.llama_dflash_on() || cfg.llama_mtp > 0;
+        if (!cfg.llama_copy_lookup_min_given)
+            cfg.llama_copy_lookup_min = has_inner ? std::min(4, cfg.llama_copy_lookup) : 1;
+        if (cfg.llama_copy_lookup_min > cfg.llama_copy_lookup)
+            return fail("--llama-copy-lookup-min exceeds --llama-copy-lookup");
+    }
     if (!cfg.llama_mtp_vocab.empty() && cfg.llama_mtp <= 0) return fail("--llama-mtp-vocab needs --llama-mtp");
     if (!cfg.llama_mtp_gguf.empty() && cfg.llama_mtp <= 0) return fail("--llama-mtp-gguf needs --llama-mtp");
     if (cfg.llama_mtp_min_p > 0.0 && cfg.llama_mtp <= 0) return fail("--llama-mtp-min-p needs --llama-mtp");

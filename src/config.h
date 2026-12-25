@@ -145,6 +145,14 @@ struct Config {
                                                        // a DFlash2 drafter refuses an explicit nonzero one at the load
     std::string llama_dflash_shortlist_probe;  // --llama-dflash-shortlist-probe FILE: a line a verified DSpark draft (0243; empty: off)
     bool        llama_dflash_on() const { return !llama_dflash_gguf.empty(); }
+    // --llama-copy-lookup N: lossless CPU N-gram copy-lookup drafter (0: off,
+    // 1..96 max verbatim tokens verified per step; zero VRAM). Works standalone
+    // on any model or as a fast-path overlay ahead of --llama-dflash-gguf /
+    // --llama-mtp during verbatim code edits (nanowire.sh, 2026-12-25).
+    int         llama_copy_lookup       = 0;
+    int         llama_copy_lookup_ngram = 4;
+    int         llama_copy_lookup_min   = 0;   // 0 = auto (4 when overlaying another drafter, 1 standalone)
+    bool        llama_copy_lookup_min_given = false;
     // --llama-reserve-cells N: the compute buffers are reserved for a prompt
     // ubatch at N cache cells instead of the whole context, and a prompt chunk
     // deeper in the cache takes smaller ubatches to stay inside them (contrib

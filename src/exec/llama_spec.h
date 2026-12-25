@@ -211,6 +211,14 @@ std::unique_ptr<LlamaSpec> make_llama_dspark(llama_model* model_dft, llama_conte
                                              const std::string& kv_k, const std::string& kv_v, int shortlist,
                                              bool shortlist_given, const std::string& probe_path, std::string& err);
 
+// Standalone lossless CPU N-gram copy-lookup drafter (zero VRAM).
+std::unique_ptr<LlamaSpec> make_llama_copy_lookup(llama_context* ctx_tgt, int n_draft, int n_seq, int ngram,
+                                                  int min_hit, std::string& err);
+
+// Hybrid overlay: tries CPU N-gram copy-lookup first; misses delegate to `inner`.
+std::unique_ptr<LlamaSpec> make_llama_copy_lookup_overlay(std::unique_ptr<LlamaSpec> inner, int inner_n_draft,
+                                                          int copy_max, int n_seq, int ngram, int min_hit);
+
 }  // namespace lgc
 
 #endif  // ARCINT_LLAMA
