@@ -45,6 +45,10 @@ PINS = {
                                  'bool want_walk_check = walk_chk_env != nullptr && std::atoi(walk_chk_env) != 0;', 0),
     "ARCINT_VERIFY_WALK_DEV": (BACKEND,
                                'return e != nullptr ? std::atoi(e) != 0 : false;', 0),
+    "ARCINT_MTP_MIN_P_DEV": (SPEC,
+                             'min_p_dev_ = e != nullptr && std::atoi(e) != 0;', 0),
+    "ARCINT_MTP_MIN_P_DEV_CHECK": (SPEC,
+                                   'min_p_dev_check_ = chk != nullptr && std::atoi(chk) != 0;', 0),
 }
 
 # the llama.cpp switches this release adds, pinned the same way in the patch text that carries them
@@ -90,6 +94,7 @@ CHECKS = {
     "ARCINT_SPEC_TOPK": ("ARCINT_SPEC_TOPK_CHECK", BACKEND),
     "ARCINT_VERIFY_WALK_DEV": ("ARCINT_VERIFY_WALK_DEV_CHECK", BACKEND),
     "ARCINT_MASK_DEV": ("ARCINT_MASK_DEV_CHECK", BACKEND),
+    "ARCINT_MTP_MIN_P_DEV": ("ARCINT_MTP_MIN_P_DEV_CHECK", SPEC),
     "GGML_OPENCL_GET_TENSOR_ASYNC": ("GGML_OPENCL_GET_TENSOR_ASYNC_CHECK",
                                      ROOT / "contrib" / "llama.cpp" / "patches"),
 }
