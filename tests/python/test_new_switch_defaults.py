@@ -29,6 +29,10 @@ DFLASH = ROOT / "src" / "exec" / "llama_dflash.cpp"
 
 # switch -> (file, the statement that decides it, the value an unset variable must yield)
 PINS = {
+    "ARCINT_MASK_DEV": (BACKEND,
+                        'getenv("ARCINT_MASK_DEV"); return e != nullptr && std::atoi(e) != 0; }();', 0),
+    "ARCINT_MASK_DEV_CHECK": (BACKEND,
+                              'getenv("ARCINT_MASK_DEV_CHECK"); return e != nullptr && std::atoi(e) != 0; }();', 0),
     "ARCINT_SPEC_TOPK": (BACKEND,
                          'return e != nullptr ? std::atoi(e) != 0 : false;', 0),
     "ARCINT_DRAFT_HEAD_ARGMAX_DEV": (SPEC,
@@ -85,6 +89,7 @@ PATCH_PINS = {
 CHECKS = {
     "ARCINT_SPEC_TOPK": ("ARCINT_SPEC_TOPK_CHECK", BACKEND),
     "ARCINT_VERIFY_WALK_DEV": ("ARCINT_VERIFY_WALK_DEV_CHECK", BACKEND),
+    "ARCINT_MASK_DEV": ("ARCINT_MASK_DEV_CHECK", BACKEND),
     "GGML_OPENCL_GET_TENSOR_ASYNC": ("GGML_OPENCL_GET_TENSOR_ASYNC_CHECK",
                                      ROOT / "contrib" / "llama.cpp" / "patches"),
 }

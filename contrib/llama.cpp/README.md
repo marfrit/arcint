@@ -29,7 +29,7 @@ Original patches `0001`–`0096` were folded by topic; see [`patches/FOLDED.md`]
 | `0000-11-expert-cache-diagnostics.patch` | Expert route tracing, cache save/profile, USM alias pages |
 | `0000-12-tests.patch` | `test-backend-ops` and host unit test additions for the base series |
 
-### Incremental Series (`0097` .. `0606`, 414 patches)
+### Incremental Series (`0097` .. `0612`, 415 patches)
 
 | Range | Count | Focus |
 |---|---:|---|
@@ -41,6 +41,7 @@ Original patches `0001`–`0096` were folded by topic; see [`patches/FOLDED.md`]
 | `0450`–`0517` | 52 | GPT-OSS prompt/decode speedups (`GGML_OPENCL_FA_DPAS_64`), Qwen4-35B-A3B decode (queued logits/argmax on device, Q8 row-split, adjacent product fusions) |
 | `0518`–`0589` | 70 | Laminar decode & prefill fusions (`CVT_FUSE`, `HC_NORM_ROW`, `F32MM_BM`, pooled indexer, grouped GDN glue), per-device OpenCL context lock (`0583`), 0119 paged-slot guard (`0587`), speculative verify top-k (`0588`) |
 | `0590`–`0606` | 17 | Async `get_tensor_async` & sampled-ID reads (`0590`/`0591`), Q4_K int8 expert tile & unrolled matvec (`0592`/`0593`), IQ3_S wide & 2D expert tiles (`0594`/`0595`), F32 K=2560 tile (`0596`), SLM nGPT SLERP (`0597`), HC decode fusions (`0598`), NVFP4 `GET_ROWS`/GEMM/int8-DPAS (`0599`/`0601`/`0602`), on-device DFlash walk (`0600`), MXFP4 GEMM (`0603`), Q4_0 int8 expert GEMM (`0604`), arcwell NVMe→VRAM P2P expert fill (`0605`), on-device greedy verify reduction (`0606`) |
+| `0590`–`0612` | 17 | Async `get_tensor_async` & sampled-ID reads (`0590`/`0591`), Q4_K int8 expert tile & unrolled matvec (`0592`/`0593`), IQ3_S wide & 2D expert tiles (`0594`/`0595`), F32 K=2560 tile (`0596`), SLM nGPT SLERP (`0597`), HC decode fusions (`0598`), NVFP4 `GET_ROWS`/GEMM/int8-DPAS (`0599`/`0601`/`0602`), on-device DFlash walk (`0600`), MXFP4 GEMM (`0603`), Q4_0 int8 expert GEMM (`0604`), arcwell NVMe->VRAM DMA (`0605`), the masked argmax fold (`0612`) |
 
 ## Reference Drafts & Attribution
 

@@ -218,6 +218,10 @@ public:
     // the greedy device path (ARCINT_GREEDY_DEVICE): see sampler.cpp
     bool hint_eligible() const;
     int  sample_hint(int best, size_t vocab, bool& taken);
+    // the masked device path (ARCINT_MASK_DEV, llama.cpp 0612): see sampler.cpp
+    bool device_mask_eligible() const;
+    bool device_mask_ids(std::vector<int>& out) const;
+    int  sample_hint_masked(int best, size_t vocab, bool& taken);
     int  sample_rest(float* logits, size_t vocab);
 
     // llava: the sampler values this draw would use right now -- the thinking
