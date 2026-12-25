@@ -36,10 +36,10 @@ and skips without a card. Host compile passes; the card row is owed.
 Co-Authored-By: pi coordinator (harcint batch A) <noreply@example.invalid>
 
 diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
-index ad83d60..c0fcc79 100644
+index ca4d96b..e1d52bb 100644
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -1736,7 +1736,10 @@ struct ggml_backend_opencl_context {
+@@ -1741,7 +1741,10 @@ struct ggml_backend_opencl_context {
      // and are handed to their destinations at the synchronize that waits for them
      cl_kernel kernel_cpy_flat_u32 = nullptr;
      cl_kernel kernel_argmax_first_f32 = nullptr;
@@ -50,7 +50,7 @@ index ad83d60..c0fcc79 100644
      char *    usm_read      = nullptr;    // the staging area
      size_t    usm_read_cap  = 0, usm_read_used = 0;
      struct usm_read_pending_t { void * dst; size_t off; size_t bytes; int parts = 0; };   // parts > 0: an argmax in that many (largest, index) pairs
-@@ -4569,6 +4572,9 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+@@ -4574,6 +4577,9 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
          CL_CHECK((backend_ctx->kernel_cpy_f32_f32 = clCreateKernel(prog, "kernel_cpy_f32_f32", &err), err));
          CL_CHECK((backend_ctx->kernel_cpy_flat_u32 = clCreateKernel(prog, "kernel_cpy_flat_u32", &err), err));
          CL_CHECK((backend_ctx->kernel_argmax_first_f32 = clCreateKernel(prog, "kernel_argmax_first_f32", &err), err));
@@ -60,7 +60,7 @@ index ad83d60..c0fcc79 100644
          if (!no_cpy_pack) {
              CL_CHECK((backend_ctx->kernel_cpy_f32_f32_pack = clCreateKernel(prog, "kernel_cpy_f32_f32_pack", &err), err));
          }
-@@ -32421,6 +32427,7 @@ static void ggml_backend_opencl_set_tensor_slices(ggml_tensor * tensor, const vo
+@@ -32454,6 +32460,7 @@ static void ggml_backend_opencl_set_tensor_slices(ggml_tensor * tensor, const vo
  static void ggml_backend_opencl_get_tensors(const ggml_tensor * const * tensors, void * const * dsts, int n);
  static void ggml_backend_opencl_get_tensors_async(const ggml_tensor * const * tensors, void * const * dsts, int n);
  static bool ggml_backend_opencl_argmax_async(const ggml_tensor * t, int32_t * dst);
@@ -68,7 +68,7 @@ index ad83d60..c0fcc79 100644
  static void ggml_backend_opencl_get_tensor_slices(const ggml_tensor * tensor, void * data, int64_t i2, int64_t n);
  static bool ggml_backend_opencl_dflash_walk(ggml_backend_t backend, const ggml_tensor * lattice,
          int n_parts, const int32_t * beg, const int32_t * n_max, int n_rows, int top_k, float p_min,
-@@ -33302,6 +33309,9 @@ static void * ggml_backend_opencl_reg_get_proc_address(ggml_backend_reg_t reg, c
+@@ -33337,6 +33344,9 @@ static void * ggml_backend_opencl_reg_get_proc_address(ggml_backend_reg_t reg, c
      if (strcmp(name, "ggml_backend_opencl_argmax_async") == 0) {
          return (void *) ggml_backend_opencl_argmax_async;
      }
@@ -78,7 +78,7 @@ index ad83d60..c0fcc79 100644
      if (strcmp(name, "ggml_backend_opencl_get_tensors_async") == 0) {
          return (void *) ggml_backend_opencl_get_tensors_async;
      }
-@@ -34477,6 +34487,79 @@ static void ggml_backend_opencl_get_tensors_async(const ggml_tensor * const * te
+@@ -34574,6 +34584,79 @@ static void ggml_backend_opencl_get_tensors_async(const ggml_tensor * const * te
      }
  }
  
@@ -230,7 +230,7 @@ index c4ae07f..4f587b8 100644
      LLAMA_API float *     llama_get_logits_late(struct llama_context * ctx);
  
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index f87d318..3abead5 100644
+index 7739bcd..7542a17 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -3718,12 +3718,29 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
@@ -266,8 +266,8 @@ index f87d318..3abead5 100644
 +                        logits_argmax_id = -1;
                      }
                  }
-                 if (logits_dev_t != nullptr) {
-@@ -6544,6 +6561,18 @@ void llama_set_logits_argmax_only(llama_context * ctx, bool on) {
+                 // llama_set_verify_walk_dev: the greedy verify's reduction - the per-row first-index
+@@ -6592,6 +6609,18 @@ void llama_set_logits_argmax_only(llama_context * ctx, bool on) {
      ctx->set_logits_argmax_only(on);
  }
  
@@ -287,7 +287,7 @@ index f87d318..3abead5 100644
      return (llama_token) ctx->get_logits_argmax();
  }
 diff --git a/src/llama-context.h b/src/llama-context.h
-index e249a3b..ebeb8f5 100644
+index 7193d7f..f44e143 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
 @@ -110,6 +110,7 @@ struct llama_context {
@@ -298,7 +298,7 @@ index e249a3b..ebeb8f5 100644
      int32_t get_logits_argmax();
      float * get_logits_late();
      void    set_logits_topk(int32_t k);
-@@ -621,6 +622,7 @@ private:
+@@ -626,6 +627,7 @@ private:
      // llama_set_logits_argmax_only: the last decode's row is still on the device (logits_dev_t), its argmax here
      bool          logits_argmax_only = false;
      int32_t       logits_argmax_id   = -1;
@@ -307,7 +307,7 @@ index e249a3b..ebeb8f5 100644
      // order the output rows are in
      std::vector<float>   logits_topk_val;
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 16a12f3..3f1c1d4 100644
+index f7df229..855fad9 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -380,6 +380,16 @@ endif()
@@ -342,7 +342,7 @@ index 2a2d2f3..e1de5ac 100644
  // ---------------------------------------------------------------- T6-P: controls
 diff --git a/tests/test-opencl-argmax-mask.cpp b/tests/test-opencl-argmax-mask.cpp
 new file mode 100644
-index 0000000..0828689
+index 0000000..fed3f3d
 --- /dev/null
 +++ b/tests/test-opencl-argmax-mask.cpp
 @@ -0,0 +1,124 @@
