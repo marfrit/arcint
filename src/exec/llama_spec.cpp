@@ -265,7 +265,10 @@ public:
         if (argmax_dev_) {
             ggml_tensor * flat = ggml_reshape_1d(ctx_, out_, static_cast<int64_t>(ids_.size()));
             arg_  = ggml_argmax(ctx_, flat);           // I32 [1]: the first of equal maxima, std::max_element's rule
-            prob_ = ggml_get_rows(ctx_, ggml_soft_max(ctx_, flat), arg_);   // [1]: the subset's softmax at that index
+            // [1]: the subset's softmax at that index - the softmax row viewed as one row a token so
+            // get_rows picks that one element (a get_rows over the [ids] row as a [n_embd=ids,1] tensor
+            // would copy the whole row, not one value)
+            prob_ = ggml_get_rows(ctx_, ggml_reshape_2d(ctx_, ggml_soft_max(ctx_, flat), 1, static_cast<int64_t>(ids_.size())), arg_);
             if (!ggml_backend_supports_op(be_, arg_) || !ggml_backend_supports_op(be_, prob_)) {
                 log::warn("mtp", "draft head: the backend does not serve ARGMAX/GET_ROWS; the full row is read (ARCINT_DRAFT_HEAD_ARGMAX_DEV ignored)");
                 argmax_dev_ = false;
