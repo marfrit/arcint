@@ -787,6 +787,13 @@ if(ARCINT_TESTS)
                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_drafts_index.py")
   set_tests_properties(drafts-index PROPERTIES LABELS unit)
 
+  # tools/card_mtp_curve.sh's card-window recipe for the MTP S(N) curve, and the gate that reads
+  # its log directory: device-free (a fixture log dir, and the recipe's --dry-run argv table).
+  add_test(NAME card-mtp-curve
+           COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_card_mtp_curve_gate.py")
+  set_tests_properties(card-mtp-curve PROPERTIES LABELS unit)
+
   add_test(NAME patch-series-order
            COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_patch_series_order.py")
