@@ -1,0 +1,116 @@
+From eefb8a3b2d1fd58a25e0a2e346972be24dcbf9ed Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Mon, 14 Dec 2026 04:03:37 +0100
+Subject: [PATCH 48] opencl: the padded q8_0 row store with a lane an element (GGML_OPENCL_IDX_PAD_SG)
+
+kernel_r5a_set_row_q8_0_pad takes a block a work-item: 32 loads one after the other for the
+maximum, 32 again for the codes, 32 stores of a byte. kernel_r5a_set_row_q8_0_pad_sg takes a block
+a sub-group of 32 lanes: one load, the maximum of the same 32 magnitudes over the lanes, one store.
+The statements of the quantizer an element. Opt-in.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp     | 15 ++++++++++---
+ ggml/src/ggml-opencl/kernels/r5a_attn.cl | 38 ++++++++++++++++++++++++++++++++
+ 2 files changed, 50 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index fb436ac..6038b4d 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -2487,6 +2487,7 @@ struct ggml_backend_opencl_context {
+     cl_kernel kernel_r5a_fwht_gate_64 = nullptr;
+     cl_kernel kernel_r5a_set_row_pad = nullptr, kernel_r5a_get_rows_sum = nullptr, kernel_r5a_indexer_q8 = nullptr;
+     cl_kernel kernel_r5a_pick_list = nullptr;
++    cl_kernel kernel_r5a_set_row_pad_sg = nullptr;   // a lane an element (GGML_OPENCL_IDX_PAD_SG)
+     cl_kernel kernel_r5a_pick_list_w = nullptr;   // 64 sub-groups a work-group (GGML_OPENCL_PICK_WIDE)
+     // check modes (GGML_OPENCL_<lever>_CHECK=1, see ggml_cl_r5a_check_run): a lever of one node follows r5a_force
+     // (true: its kernel, false: today's) and names itself in r5a_used; r5a_pend holds the lever's result of a site
+@@ -7502,6 +7503,13 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+             backend_ctx->kernel_r5a_fwht_set_rows_256 = mk("kernel_r5a_fwht_set_rows_q8_0_256");
+             backend_ctx->kernel_r5a_fwht_gate_64      = mk("kernel_r5a_fwht_gate_64");
+             backend_ctx->kernel_r5a_set_row_pad       = mk("kernel_r5a_set_row_q8_0_pad");
++            // GGML_OPENCL_IDX_PAD_SG=1 (opt-in): the padded row store with a block a sub-group of 32 lanes
++            if (const char * ps_env = getenv("GGML_OPENCL_IDX_PAD_SG")) {
++                if (atoi(ps_env) != 0) {
++                    backend_ctx->kernel_r5a_set_row_pad_sg = mk("kernel_r5a_set_row_q8_0_pad_sg");
++                    GGML_LOG_WARN("TAKEN src=opencl op=SET_ROWS path=idx_pad_sg built=%d\n", backend_ctx->kernel_r5a_set_row_pad_sg != nullptr ? 1 : 0);
++                }
++            }
+             backend_ctx->kernel_r5a_get_rows_sum      = mk("kernel_r5a_get_rows_q8_0_sum");
+             backend_ctx->kernel_r5a_indexer_q8        = mk("kernel_r5a_lightning_indexer_q8");
+             backend_ctx->kernel_r5a_pick_list         = mk("kernel_r5a_pick_list");
+@@ -20812,7 +20820,8 @@ static void ggml_cl_r5a_idx_pad(ggml_backend_opencl_context * ctx, const ggml_cg
+     const int      nblk0 = (int) (row->ne[0] / 32), nblk = (int) (sr->ne[0] / 32), idx_i64 = idx->type == GGML_TYPE_I64 ? 1 : 0;
+     const cl_ulong offs = ggml_cl_r5a_off(row), offi = ggml_cl_r5a_off(idx), offd = ggml_cl_r5a_off(sr), nb1 = sr->nb[1];
+     const cl_mem   ms = ggml_cl_r5a_mem(row), mi = ggml_cl_r5a_mem(idx), md = ggml_cl_r5a_mem(sr);
+-    cl_kernel k = ctx->kernel_r5a_set_row_pad;
++    const bool pad_sg = ctx->kernel_r5a_set_row_pad_sg != nullptr;
++    cl_kernel k = pad_sg ? ctx->kernel_r5a_set_row_pad_sg : ctx->kernel_r5a_set_row_pad;
+     CL_CHECK(clSetKernelArg(k, 0, sizeof(cl_mem),   &ms));
+     CL_CHECK(clSetKernelArg(k, 1, sizeof(cl_ulong), &offs));
+     CL_CHECK(clSetKernelArg(k, 2, sizeof(cl_mem),   &mi));
+@@ -20823,8 +20832,8 @@ static void ggml_cl_r5a_idx_pad(ggml_backend_opencl_context * ctx, const ggml_cg
+     CL_CHECK(clSetKernelArg(k, 7, sizeof(int),      &nblk));
+     CL_CHECK(clSetKernelArg(k, 8, sizeof(cl_ulong), &nb1));
+     CL_CHECK(clSetKernelArg(k, 9, sizeof(int),      &idx_i64));
+-    size_t gws[1] = { (size_t) nblk };
+-    ctx->enqueue_ndrange_kernel(k, 1, gws, nullptr, fl);
++    size_t gws[1] = { pad_sg ? (size_t) nblk * 32 : (size_t) nblk }, lws[1] = { 32 };
++    ctx->enqueue_ndrange_kernel(k, 1, gws, pad_sg ? lws : nullptr, fl);
+ }
+ 
+ // GET_ROWS (q8_0 blocks, n rows of one pool), RESHAPE, then VIEW, CONT, and (VIEW, ADD) n - 1 times, SCALE:
+diff --git a/ggml/src/ggml-opencl/kernels/r5a_attn.cl b/ggml/src/ggml-opencl/kernels/r5a_attn.cl
+index 07a531d..393d734 100644
+--- a/ggml/src/ggml-opencl/kernels/r5a_attn.cl
++++ b/ggml/src/ggml-opencl/kernels/r5a_attn.cl
+@@ -167,6 +167,44 @@ kernel void kernel_r5a_set_row_q8_0_pad(
+     }
+ }
+ 
++// kernel_r5a_set_row_q8_0_pad with a lane an element (GGML_OPENCL_IDX_PAD_SG=1). The kernel above takes a block a
++// work-item: its 32 values are loaded one after the other for the maximum, and again for the codes, which are
++// stored one after the other. Here a block is a sub-group of 32 lanes: one load, the maximum over the lanes, one
++// store of the codes. r5a_quantize_q8_0_block's statements an element; the maximum of the same 32 magnitudes.
++#ifdef cl_intel_required_subgroup_size
++__attribute__((intel_reqd_sub_group_size(32)))
++kernel void kernel_r5a_set_row_q8_0_pad_sg(
++        global const char * src, ulong offs,
++        global const char * idx, ulong offi,
++        global char * dst, ulong offd,
++        int nblk0, int nblk, ulong nb1, int idx_i64) {
++    const int blk = (int) (get_global_id(0) >> 5);
++    const int j   = get_sub_group_local_id();
++    if (blk >= nblk) {
++        return;
++    }
++    const long i1 = idx_i64 ? ((global const long *)(idx + offi))[0] : (long) ((global const int *)(idx + offi))[0];
++    global char * y = dst + offd + i1 * nb1 + (long) blk * R5A_BLK;
++    if (blk < nblk0) {
++        const float v    = ((global const float *)(src + offs))[blk * R5A_QK + j];
++        const float amax = sub_group_reduce_max(fabs(v));
++
++        float d  = amax / 127.0f;
++        float id = (d != 0.0f) ? 127.0f / amax : 0.0f;
++
++        if (j == 0) {
++            vstore_half(d, 0, (global half *) y);
++        }
++        y[2 + j] = (char)((int)round(v * id));
++    } else {
++        if (j == 0) {
++            vstore_half(0.0f, 0, (global half *) y);
++        }
++        y[2 + j] = 0;
++    }
++}
++#endif
++
+ // GET_ROWS (q8_0 cache, n rows) -> CONT -> ADD ... -> SCALE: the mean of the last n raw indexer keys.
+ // kernel_get_rows_q8_0: y = d * (float) q; kernel_add_row: a + b; kernel_scale_f32_4 with bias 0: x * scale.
+ // Each product goes through memory before its add, as the chain stores it: no multiply-add is formed.
+-- 
+2.39.5
+

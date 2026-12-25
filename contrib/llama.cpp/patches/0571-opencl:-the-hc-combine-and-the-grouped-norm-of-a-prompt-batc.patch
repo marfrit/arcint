@@ -1,0 +1,422 @@
+From ac7493cfddcced3e57f44a51f645fae656181a2e Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Thu, 17 Dec 2026 01:49:59 +0100
+Subject: [PATCH 54] opencl: the hc combine and the grouped norm of a prompt batch in one launch
+
+In the prompt graph 77 of the 78 hc_post launches are followed by the grouped RMS_NORM + MUL of the
+streams they just wrote. kernel_hc_post_rms_norm_mul already serves that seam, but its shape gate
+requires a single token, so a prompt block runs two launches and reads the combined streams back twice.
+
+This adds the row block form as a second dispatch condition: a work-group a (stream, token) of
+kernel_hc_post_rms_norm_mul_t, kernel_rms_norm_mul's own grid over the combined streams and its own
+work-group size, so the lanes that sum, the sub-group sums, the slot reduction and the store are that
+kernel's. The site is refused, not launched narrower, when the row kernel's work-group limit is below the
+norm's - a narrower group would change the sums. The single-token kernel is not touched (its instructions
+are the same after the change).
+
+The norm's sum pass no longer reads the combined streams; the store pass reads them back as before. That
+is 32 KB a token, 134 MB a launch at 4096 rows, and 10.33 GB over the graph's 77 sites.
+
+GGML_OPENCL_HC_NORM_ROW (default 1) takes it, and =0 is the kill switch. GGML_OPENCL_HC_NORM_ROW_CHECK=1 runs hc_post then
+rms_norm_mul into scratch on the same inputs behind the launch and compares both outputs byte for byte
+(HCNORMROW-CHECK, abort on a difference). test-backend-ops has the graph's own shape (4096 rows, n_embd
+2048, four streams, the gated combine) in the test and the perf list, so the row form and the two
+launches are measurable in one window.
+
+The kernel is the port of the xeport lane's kernel_hc_post_rms_norm_mul_t; the dispatch, the gate and
+the checks are this change. Not measured: no build, no card, no window.
+
+Co-Authored-By: [$] qwenplan/deepseek-v4.1-flash <noreply@anthropic.com>
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp     | 179 +++++++++++++++++++++++++++++++
+ ggml/src/ggml-opencl/kernels/rms_norm.cl |  93 ++++++++++++++++
+ tests/test-backend-ops.cpp               |  22 ++--
+ 3 files changed, 290 insertions(+), 6 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 00801ac..fcf07df 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -2220,6 +2220,7 @@ struct ggml_backend_opencl_context {
+     cl_kernel kernel_shexp_gate_add_r1 = nullptr;        // the same with the slice sums by sub-group reduction (GGML_OPENCL_SHEXP_GATE_RED1=1)
+     cl_kernel kernel_hc_post_rms_norm_mul_1wg = nullptr; // the same as one work-group (the normed streams over the inputs)
+     cl_kernel kernel_hc_post_rms_norm_mul = nullptr;     // the hc combine with the grouped RMS norm and its weight
++    cl_kernel kernel_hc_post_rms_norm_mul_t = nullptr;   // the same for a row block: a work-group a (stream, token)
+     cl_kernel kernel_mul_mv_q8_0_f32_hcpre = nullptr;    // the hc up projection with the gated pre-mix in the launch
+     // round 3: the same kernels from the -DQ8_BR build (a row's codes by sub-group block reads); the bits of
+     // GGML_OPENCL_MV_Q8_BLOCKREAD that are on (1 flat, 2 rowsplit, 4 hcpre); the flat kernel's sub-groups a
+@@ -8107,6 +8108,11 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+             if (err != CL_SUCCESS) {
+                 backend_ctx->kernel_hc_post_rms_norm_mul_1wg = nullptr;
+             }
++            // optional (the row block form of the same fusion; GGML_OPENCL_HC_NORM_ROW, default on, =0 kills it)
++            backend_ctx->kernel_hc_post_rms_norm_mul_t = clCreateKernel(backend_ctx->program_rms_norm, "kernel_hc_post_rms_norm_mul_t", &err);
++            if (err != CL_SUCCESS) {
++                backend_ctx->kernel_hc_post_rms_norm_mul_t = nullptr;
++            }
+         }
+         CL_CHECK((backend_ctx->kernel_rms_norm_mul_add = clCreateKernel(backend_ctx->program_rms_norm, "kernel_rms_norm_mul_add", &err), err));
+         CL_CHECK((backend_ctx->kernel_rms_norm_mul_rope_multi = clCreateKernel(backend_ctx->program_rms_norm, "kernel_rms_norm_mul_rope_multi_f32", &err), err));
+@@ -19237,6 +19243,175 @@ static void ggml_cl_hc_post_norm_fused(ggml_backend_t backend, ggml_cgraph * cgr
+     if (b1_k != nullptr) { ggml_cl_norm_b1_post(backend_ctx, "hc_post", b1_out, 2, b1_got); }
+ }
+ 
++// GGML_OPENCL_HC_NORM_ROW (default 1; =0 is the kill switch): the same five nodes for a row block (a prompt batch) in one launch,
++// a work-group a (stream, token) of kernel_hc_post_rms_norm_mul_t. The single-token form above is the shipped
++// decode path and is not touched; this is a second dispatch condition. The norm's sum pass no longer reads the
++// combined streams: a work-group sums the squares of the float4s it has just combined and stored. The store pass
++// reads the combined stream back, as the single-token kernel does, so its product is of a loaded value. The
++// work-group size, the lanes that sum, the sub-group sums and the slot reduction are kernel_rms_norm_mul's own,
++// so the two outputs are the two launches' bytes (kernel_rms_norm_mul is what the chain runs at this site).
++// GGML_OPENCL_HC_NORM_ROW_CHECK=1: in front of nothing, behind the launch, the two launches (hc_post then
++// rms_norm_mul) run into scratch on the same inputs and the two outputs are compared byte for byte; a
++// difference aborts.
++static bool ggml_cl_hc_post_norm_row(ggml_backend_t backend, ggml_cgraph * cgraph, int i) {
++    static const char * hcr_e = getenv("GGML_OPENCL_HC_NORM_ROW");
++    static const int    hcr_v = hcr_e != nullptr ? atoi(hcr_e) : 1;   // unset is on; 0 is the kill switch
++    static const bool   on    = hcr_v != 0;
++    if (!on) {
++        return false;
++    }
++    ggml_backend_opencl_context * ctx = (ggml_backend_opencl_context *) backend->context;
++    if (ctx->gpu_family != INTEL || ctx->kernel_hc_post_rms_norm_mul_t == nullptr || i + 4 >= cgraph->n_nodes) {
++        ggml_cl_fuse_why("hc_post_norm_row", i, ctx->kernel_hc_post_rms_norm_mul_t == nullptr ? "kernel" : "nodes");
++        return false;
++    }
++    ggml_tensor ** n = cgraph->nodes + i;
++    const ggml_tensor * sg = n[0], * sc = n[1], * po = n[2], * rn = n[3], * mu = n[4];
++    if (sg->op != GGML_OP_UNARY || ggml_get_unary_op(sg) != GGML_UNARY_OP_SIGMOID || sc->op != GGML_OP_SCALE ||
++        po->op != GGML_OP_DSV4_HC_POST || rn->op != GGML_OP_RMS_NORM || mu->op != GGML_OP_MUL) {
++        return false;
++    }
++    const ggml_tensor * raw = sg->src[0], * x = po->src[0], * res = po->src[1];
++    const int64_t n_embd = x->ne[0], T = x->ne[1];
++    // the row block: a token stride on x, a stream and a token on the four-stream tensors, the gate weight a token
++    if (T < 2 || raw->type != GGML_TYPE_F32 || sg->type != GGML_TYPE_F32 || sc->type != GGML_TYPE_F32 || raw->nb[0] != sizeof(float) ||
++        !ggml_are_same_shape(sg, raw) || sc->src[0] != sg || !ggml_are_same_shape(sc, sg) ||
++        ((const float *) sc->op_params)[1] != 0.0f || po->src[2] != sc || po->src[3] != nullptr || x == sc || res == sc ||
++        raw->ne[0] != 4 || raw->ne[1] != T || raw->ne[2] != 1 || raw->ne[3] != 1 ||
++        x->type != GGML_TYPE_F32 || res->type != GGML_TYPE_F32 || po->type != GGML_TYPE_F32 || n_embd % 4 != 0 ||
++        x->ne[2] != 1 || x->ne[3] != 1 || !ggml_is_contiguous(x) ||
++        res->ne[0] != n_embd || res->ne[1] != 4 || res->ne[2] != T || res->ne[3] != 1 || !ggml_is_contiguous(res) ||
++        po->ne[0] != n_embd || po->ne[1] != 4 || po->ne[2] != T || po->ne[3] != 1 || !ggml_is_contiguous(po) ||
++        rn->src[0] != po || rn->type != GGML_TYPE_F32 || !ggml_are_same_shape(rn, po) ||
++        (mu->src[0] != rn && mu->src[1] != rn) || mu->type != GGML_TYPE_F32 || !ggml_are_same_shape(mu, po) || !ggml_is_contiguous(mu)) {
++        ggml_cl_fuse_why("hc_post_norm_row", i, "shape");
++        return false;
++    }
++    const ggml_tensor * f = mu->src[0] == rn ? mu->src[1] : mu->src[0];
++    if (f == rn || f->type != GGML_TYPE_F32 || !ggml_is_contiguous(f) || f->ne[0] != n_embd || (f->ne[1] != 4 && f->ne[1] != 1) ||
++        ggml_nelements(f) != n_embd * f->ne[1]) {
++        ggml_cl_fuse_why("hc_post_norm_row", i, "norm weight");
++        return false;
++    }
++    static const enum ggml_op ops[5] = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL };
++    const int outs[2] = { i + 2, i + 4 };
++    if (!ggml_can_fuse_subgraph(cgraph, i, 5, ops, outs, 2)) {
++        ggml_cl_fuse_why("hc_post_norm_row", i, "subgraph");
++        return false;
++    }
++    // the combined streams are written before the work-group's first barrier: on nothing a work-group reads. The
++    // normed streams are written behind its last one, so they may lie on the streams it read (the allocator puts
++    // them there), and on nothing else
++    for (const ggml_tensor * t : { x, res, raw, f }) {
++        if (ggml_cl_tensors_overlap(po, t)) {
++            ggml_cl_fuse_why("hc_post_norm_row", i, "overlap combined/inputs");
++            return false;
++        }
++    }
++    if (ggml_cl_tensors_overlap(po, mu) || ggml_cl_tensors_overlap(mu, f) || !ggml_cl_hc_post_norm_rows_ok(x, res, raw, mu)) {
++        ggml_cl_fuse_why("hc_post_norm_row", i, "overlap normed");
++        return false;
++    }
++    const cl_kernel k = ctx->kernel_hc_post_rms_norm_mul_t;
++    // kernel_rms_norm_mul's own work-group size (ggml_opencl_op_rms_norm_fused): the same lanes sum the same
++    // squares. The row kernel's limit is read, not assumed: a smaller one would change the sub-group sums, so the
++    // site is refused instead of launched narrower
++    const int maxwg = (int) ctx->get_kernel_workgroup_size(ctx->kernel_rms_norm_mul);
++    int nth = 32;
++    while (nth < (int) n_embd && nth < maxwg) {
++        nth *= 2;
++    }
++    nth = MIN(nth, maxwg);
++    nth = MIN(nth, (int) n_embd);
++    if (nth > 1024 || (size_t) nth > ctx->get_kernel_workgroup_size(k)) {
++        ggml_cl_fuse_why("hc_post_norm_row", i, "work-group size");
++        return false;
++    }
++    auto off = [](const ggml_tensor * t) { return (cl_ulong) (((ggml_tensor_extra_cl *) t->extra)->offset + t->view_offs); };
++    auto buf = [](const ggml_tensor * t) { return ((ggml_tensor_extra_cl *) t->extra)->data_device; };
++    const cl_mem bx = buf(x), br = buf(res), bp = buf(raw), bf = buf(f), bc = buf(po), bd = buf(mu);
++    const cl_ulong ox = off(x), orr = off(res), op = off(raw), of = off(f), oc = off(po), od = off(mu);
++    const cl_ulong nbx1 = x->nb[1], nbp0 = raw->nb[0], nbp1 = raw->nb[1];
++    float s2, eps;
++    memcpy(&s2, (const float *) sc->op_params, sizeof(float));
++    memcpy(&eps, rn->op_params, sizeof(float));
++    const int n_e = (int) n_embd, n_f1 = (int) f->ne[1], post_act = 1, nT = (int) T;
++    auto launch = [&] {
++        cl_uint a = 0;
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem),   &bx));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &ox));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nbx1));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem),   &br));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &orr));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem),   &bp));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &op));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nbp0));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nbp1));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem),   &bf));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &of));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem),   &bc));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &oc));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem),   &bd));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &od));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(int),      &n_e));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(int),      &n_f1));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(float),    &eps));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(int),      &post_act));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(float),    &s2));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(float) * 32, nullptr));
++        // the grid of the norm it replaces: four streams, one token a work-group row
++        size_t gws[3] = { (size_t) 4 * nth, (size_t) nT, 1 }, lws[3] = { (size_t) nth, 1, 1 };
++        ctx->enqueue_ndrange_kernel(k, 2, gws, lws, (ggml_tensor *) mu);
++    };
++    // GGML_OPENCL_HC_NORM_ROW_CHECK: the two launches run first, into scratch copies of the combined and the
++    // normed tensor, on the same inputs. They have to run before the fused launch, whose normed streams may lie on
++    // the residual streams the chain reads
++    static const bool chk = [] { const char * e = getenv("GGML_OPENCL_HC_NORM_ROW_CHECK"); return e != nullptr && atoi(e) != 0; }();
++    const size_t nb = ggml_nbytes(po);
++    cl_mem mc = nullptr, md = nullptr;
++    ggml_tensor tpo = *po, trn = *rn, tmu = *mu;
++    ggml_tensor_extra_cl ec, ed;
++    if (chk) {
++        cl_int err = CL_SUCCESS;
++        mc = clCreateBuffer(ctx->context, CL_MEM_READ_WRITE, nb, nullptr, &err); CL_CHECK(err);
++        md = clCreateBuffer(ctx->context, CL_MEM_READ_WRITE, nb, nullptr, &err); CL_CHECK(err);
++        ec.reset(); ec.data_device = mc; ec.actual_size = nb;
++        ed.reset(); ed.data_device = md; ed.actual_size = nb;
++        tpo.extra = &ec; tpo.view_offs = 0; tpo.view_src = nullptr;
++        tmu.extra = &ed; tmu.view_offs = 0; tmu.view_src = nullptr;
++        trn.src[0] = &tpo;
++        if (tmu.src[0] == rn) { tmu.src[0] = &trn; } else { tmu.src[1] = &trn; }
++        ggml_cl_dsv4_hc_ex(backend, x, res, &tpo, raw, s2);
++        ggml_opencl_op_rms_norm_fused(backend, &trn, &tmu);
++    }
++    launch();
++    static std::once_flag taken;
++    std::call_once(taken, [&] {
++        GGML_LOG_WARN("HCNORMROW-TAKEN rows=%d streams=%d out=%zu\n", nT, 4, (size_t) 2 * 4 * n_e * nT);
++    });
++    if (chk) {
++        static long sites = 0, bad = 0;
++        std::vector<char> a(nb), b(nb);
++        size_t dc = 0, dd = 0;
++        CL_CHECK(clEnqueueReadBuffer(ctx->queue, bc, CL_TRUE, oc, nb, a.data(), 0, nullptr, nullptr));
++        CL_CHECK(clEnqueueReadBuffer(ctx->queue, mc, CL_TRUE, 0, nb, b.data(), 0, nullptr, nullptr));
++        for (size_t q = 0; q < nb; ++q) { dc += a[q] != b[q]; }
++        CL_CHECK(clEnqueueReadBuffer(ctx->queue, bd, CL_TRUE, od, nb, a.data(), 0, nullptr, nullptr));
++        CL_CHECK(clEnqueueReadBuffer(ctx->queue, md, CL_TRUE, 0, nb, b.data(), 0, nullptr, nullptr));
++        for (size_t q = 0; q < nb; ++q) { dd += a[q] != b[q]; }
++        CL_CHECK(clReleaseMemObject(mc));
++        CL_CHECK(clReleaseMemObject(md));
++        sites++;
++        if (dc || dd) { bad++; }
++        GGML_LOG_WARN("HCNORMROW-CHECK rows=%d streams=%d bytes=%zu differ=%zu sites/bad=%ld/%ld%s\n", nT, 4, nb,
++                      dc + dd, sites, bad, (dc || dd) ? " RED" : "");
++        if (dc || dd) {
++            GGML_ABORT("HCNORMROW-CHECK: the row form differs from hc_post then rms_norm_mul");
++        }
++    }
++    return true;
++}
++
+ // MUL_MAT, MUL_MAT: two q8_0 products of the same f32 column, neighbours in the graph, weights of one shape
+ // (the shared expert's gate and up projection). The rowsplit arm runs both in one launch when it takes the
+ // first; the node loop falls back to two launches when another arm ran. GGML_OPENCL_FUSE_MV_PAIR=0 turns it off.
+@@ -22427,6 +22600,12 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+             }
+         }
+         if (!backend_ctx->disable_fusion && node->op == GGML_OP_UNARY) {
++            if (ggml_cl_hc_post_norm_row(backend, cgraph, i)) {
++                if (ggml_cl_fuse_debug()) { GGML_LOG_INFO("ggml_opencl: fuse=hc_post_norm_row node=%d\n", i); }
++                ggml_cl_ftrace_fused(backend_ctx, i, i + 4, "hc_post_norm_row");
++                i += 4;
++                continue;
++            }
+             {
+                 float pn_s2 = 0.0f; const ggml_tensor * pn_f = nullptr;
+                 if (ggml_opencl_can_fuse_hc_post_norm(backend_ctx, cgraph, i, &pn_s2, &pn_f)) {
+diff --git a/ggml/src/ggml-opencl/kernels/rms_norm.cl b/ggml/src/ggml-opencl/kernels/rms_norm.cl
+index 6d98ecc..ecfcef2 100644
+--- a/ggml/src/ggml-opencl/kernels/rms_norm.cl
++++ b/ggml/src/ggml-opencl/kernels/rms_norm.cl
+@@ -862,3 +862,96 @@ kernel void kernel_hc_post_rms_norm_mul(
+     }
+ }
+ #endif
++
++//------------------------------------------------------------------------------
++// the same five nodes for a row block (GGML_OPENCL_HC_NORM_ROW): a work-group a
++// (stream, token), kernel_rms_norm_mul's own grid over the combined streams
++// [n_embd, 4, T] and its work-group size. A work-group combines its stream
++// (c = x * w_h + r_h, written as the combined stream), sums the squares as that
++// kernel sums them (same lanes, same sub-group sums, same slot reduction), and
++// writes y = (c * scale) * f with c read back. x is [n_embd, T] (token stride
++// nbx1), the streams and the combined and normed tensors are contiguous
++// [n_embd, 4, T], the raw gate weight (h, t) is at h * nbp0 + t * nbp1. Its
++// residual stream is read before the work-group's first barrier and the normed
++// streams are written behind the last one, so the normed streams may lie on the
++// residual streams.
++//------------------------------------------------------------------------------
++#ifdef INTEL_GPU
++REQD_SUBGROUP_SIZE_32
++kernel void kernel_hc_post_rms_norm_mul_t(
++        global const char * xb,
++        ulong offx,
++        ulong nbx1,
++        global const char * rb,
++        ulong offr,
++        global const char * pb,
++        ulong offp,
++        ulong nbp0,
++        ulong nbp1,
++        global const char * fb,
++        ulong offf,
++        global char * cb,
++        ulong offc,
++        global char * db,
++        ulong offd,
++        int n_embd,
++        int n_f1,
++        float eps,
++        int post_act,
++        float post_s2,
++        local float * sum       // 32 floats: the sub-group sums of a work-group
++) {
++    NORM_ZERO(sum)
++
++    const int   h   = get_group_id(0);
++    const int   tk  = get_group_id(1);
++    const ulong row = (ulong) n_embd * sizeof(float);
++    const ulong hr  = ((ulong) tk * 4 + h) * row;
++
++    float pv = *(global const float *) (pb + offp + (ulong) h * nbp0 + (ulong) tk * nbp1);
++    if (post_act) {
++        pv = post_s2 / (1.0f + exp(-pv));
++    }
++
++    global const float4 * x = (global const float4 *) (xb + offx + (ulong) tk * nbx1);
++    global const float4 * r = (global const float4 *) (rb + offr + hr);
++    global float4 * c = (global float4 *) (cb + offc + hr);
++
++    float sumf = 0;
++    for (int i00 = get_local_id(0); i00 < n_embd/4; i00 += get_local_size(0)) {
++        // kernel_dsv4_hc_post's own shape: the product is used on both sides of a branch the compiler
++        // cannot decide, so it stays a product and the residual is added to it (never one multiply-add)
++        float4 t = x[i00] * pv;
++        if (post_act > 1) {
++            for (int s = 1; s < post_act; ++s) {
++                t += r[i00 + s] * pv;
++            }
++        } else {
++            t += r[i00];
++        }
++        c[i00] = t;
++        sumf += dot(t, t);
++    }
++    sumf = sub_group_reduce_add(sumf);
++
++    NORM_BARRIER0
++
++    if (get_sub_group_local_id() == 0) {
++        sum[get_sub_group_id()] = sumf;
++    }
++
++    barrier(CLK_LOCAL_MEM_FENCE);
++
++    sumf = NORM_SUM_RD(sum);
++    sumf = sub_group_reduce_add(sumf);
++
++    float mean  = sumf / n_embd;
++    float scale = 1.0f/sqrt(mean + eps);
++
++    global const float4 * f = (global const float4 *) (fb + offf + (ulong) (h % n_f1) * row);
++    global float4 * y = (global float4 *) (db + offd + hr);
++    for (int i00 = get_local_id(0); i00 < n_embd/4; i00 += get_local_size(0)) {
++        y[i00] = (c[i00] * scale) * f[i00];
++    }
++}
++#endif
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index b96d19e..3d8fff7 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -6641,9 +6641,12 @@ struct test_dsv4_hc_post_inject : public test_dsv4_hc {
+ 
+ // the hc combine followed by the next mixer's grouped norm, as qwen4exp builds them; the combined streams
+ // stay in use (the residual of the next combine). OpenCL runs the five nodes as one launch (hc_post_norm).
++// n_tokens 1 is the decode step; 4096 is the prompt graph's own row block, where OpenCL takes the row form of
++// the same fusion (GGML_OPENCL_HC_NORM_ROW, default on) and the two launches otherwise.
+ struct test_hc_post_norm : public test_dsv4_hc {
+     const int64_t n_embd;
+     const int64_t n_lo;
++    const int64_t n_tokens;
+ 
+     std::string op_desc(ggml_tensor * t) override {
+         GGML_UNUSED(t);
+@@ -6651,24 +6654,24 @@ struct test_hc_post_norm : public test_dsv4_hc {
+     }
+ 
+     std::string vars() override {
+-        return VARS_TO_STR2(n_embd, n_lo);
++        return VARS_TO_STR3(n_embd, n_lo, n_tokens);
+     }
+ 
+     bool run_whole_graph() override { return true; }
+ 
+-    test_hc_post_norm(int64_t n_embd = 2048, int64_t n_lo = 256) : n_embd(n_embd), n_lo(n_lo) {}
++    test_hc_post_norm(int64_t n_embd = 2048, int64_t n_lo = 256, int64_t n_tokens = 1) : n_embd(n_embd), n_lo(n_lo), n_tokens(n_tokens) {}
+ 
+     ggml_tensor * build_graph(ggml_context * ctx) override {
+-        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, 1);
++        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+         ggml_set_name(x, "x");
+-        ggml_tensor * residual = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, 1);
++        ggml_tensor * residual = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+         ggml_set_name(residual, "residual");
+-        ggml_tensor * gate = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_lo + hc, 1);
++        ggml_tensor * gate = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_lo + hc, n_tokens);
+         ggml_set_name(gate, "gate");
+         ggml_tensor * w_norm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
+         ggml_set_name(w_norm, "weights");
+         ggml_tensor * row    = ggml_scale(ctx, gate, 1.0f / (float) hc);
+-        ggml_tensor * inject = ggml_view_2d(ctx, row, hc, 1, row->nb[1], ggml_row_size(row->type, n_lo));
++        ggml_tensor * inject = ggml_view_2d(ctx, row, hc, n_tokens, row->nb[1], ggml_row_size(row->type, n_lo));
+         ggml_tensor * w      = ggml_scale(ctx, ggml_sigmoid(ctx, inject), 2.0f);
+         ggml_tensor * comb   = ggml_dsv4_hc_post(ctx, x, residual, w, nullptr);
+         ggml_tensor * xn     = ggml_mul(ctx, ggml_rms_norm(ctx, comb, 1e-6f), w_norm);
+@@ -18590,6 +18593,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_hc_post_norm(128, 12));
+     test_cases.emplace_back(new test_hc_post_norm(4096, 256));
+     test_cases.emplace_back(new test_hc_post_norm(30, 256));     // no multiple of 4: the gate fusion and a separate norm
++    test_cases.emplace_back(new test_hc_post_norm(2048, 256, 4096));   // the prompt graph's row block (the row form)
++    test_cases.emplace_back(new test_hc_post_norm(2048, 256, 512));    // a prompt batch, not the row form's shape gate only
+     test_cases.emplace_back(new test_dsv4_hc_post_inject(2048, 1, 256, true));
+     test_cases.emplace_back(new test_dsv4_hc_post_inject(31, 1, 256, true));
+     test_cases.emplace_back(new test_dsv4_hc_post_inject(2048, 3, 256, true));
+@@ -22475,6 +22480,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+         test_cases.emplace_back(new test_dsv4_hc_post(2560, n_tokens, true));       // synthetic, Qwen4-Exp kernel without the gate chain
+     }
+ 
++    // the hc combine and the next mixer's grouped norm at the prompt graph's own seam: 4096 rows, four
++    // streams, the gated combine. GGML_OPENCL_HC_NORM_ROW=0 against unset (on) times the row form against
++    // hc_post then rms_norm_mul in the same window
++    test_cases.emplace_back(new test_hc_post_norm(2048, 256, 4096));
++
+     // Qwen3.8-Flash-Next pooled indexer prefill.
+     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_F32));
+     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_Q4_0));
+-- 
+2.39.5
+

@@ -1,0 +1,184 @@
+From aff94f58e7c047809048fd9c5130c69f5d018ebc Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Mon, 14 Dec 2026 03:22:39 +0100
+Subject: [PATCH 45] opencl: the down row-lane launch with two threads a slot of 16 rows (GGML_OPENCL_KQ_RED_SPLIT)
+
+kernel_mul_mv_id_q4_K/q5_K_q8_1_rl_red_sp: a slot of the down launch by a thread for the even blocks
+and a thread for the odd ones, as the split gate/up launch. The odd thread hands its 8 sums over
+through local memory, the even one adds the 16 in the same order, stores the rows, and the weighted
+sum follows in the slot-0 sub-group as before. The epilogue macro takes the condition of the store;
+the unsplit kernels compile to the same code. Opt-in; Q6_K stays on the unsplit kernel.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp           | 22 ++++++--
+ ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl | 75 +++++++++++++++++++++++---
+ 2 files changed, 88 insertions(+), 9 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 01d74da..70ddc5b 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -2201,6 +2201,7 @@ struct ggml_backend_opencl_context {
+     // round 5 (lane M): GGML_OPENCL_KQ_RL=1, the K-quant expert planes in the row-lane order and their kernels
+     bool      kq_rl_on = false;
+     cl_kernel kernel_mul_mv_id_kq_rl[3] = {}, kernel_mul_mv_id_gu_kq_rl[2] = {}, kernel_mul_mv_id_kq_rl_red[3] = {};
++    cl_kernel kernel_mul_mv_id_kq_rl_red_sp[2] = {};  // the down launch likewise (GGML_OPENCL_KQ_RED_SPLIT)
+     cl_kernel kernel_mul_mv_id_gu_kq_rl_sp[2] = {};   // two threads a group of 16 rows (GGML_OPENCL_KQ_GU_SPLIT)
+     cl_kernel kernel_kq_rl_perm_ui = nullptr, kernel_kq_rl_perm_us = nullptr;
+     cl_kernel kernel_mul_mm_id_kq_f16_rl[3] = {}, kernel_mul_mm_id2_kq_f16_rl[3] = {};   // the tile GEMM on the row-lane order
+@@ -5670,6 +5671,17 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                             backend_ctx->kernel_mul_mv_id_gu_kq_rl[i] = clCreateKernel(lprog, rg_n[i], &el);
+                             if (el != CL_SUCCESS) { backend_ctx->kernel_mul_mv_id_gu_kq_rl[i] = nullptr; all = false; }
+                         }
++                        // GGML_OPENCL_KQ_RED_SPLIT=1 (opt-in): the down launch with two threads a slot of 16 rows
++                        if (const char * rs_env = getenv("GGML_OPENCL_KQ_RED_SPLIT")) {
++                            const char * rs_n[2] = { "kernel_mul_mv_id_q4_K_q8_1_rl_red_sp", "kernel_mul_mv_id_q5_K_q8_1_rl_red_sp" };
++                            for (int i = 0; i < 2 && atoi(rs_env) != 0; ++i) {
++                                cl_int es = CL_SUCCESS;
++                                backend_ctx->kernel_mul_mv_id_kq_rl_red_sp[i] = clCreateKernel(lprog, rs_n[i], &es);
++                                if (es != CL_SUCCESS) { backend_ctx->kernel_mul_mv_id_kq_rl_red_sp[i] = nullptr; }
++                            }
++                            GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT_ID path=kq_red_split built=%d\n",
++                                          (backend_ctx->kernel_mul_mv_id_kq_rl_red_sp[0] != nullptr ? 1 : 0) + (backend_ctx->kernel_mul_mv_id_kq_rl_red_sp[1] != nullptr ? 1 : 0));
++                        }
+                         // GGML_OPENCL_KQ_GU_SPLIT=1 (opt-in): the gate/up launch with two threads a group of 16 rows
+                         if (const char * sp_env = getenv("GGML_OPENCL_KQ_GU_SPLIT")) {
+                             const char * sp_n[2] = { "kernel_mul_mv_id_gu_q4_K_q8_1_rl_sp", "kernel_mul_mv_id_gu_q5_K_q8_1_rl_sp" };
+@@ -58948,7 +58960,11 @@ static bool ggml_cl_mul_mat_id_kq_rl(ggml_backend_opencl_context * backend_ctx,
+     ggml_cl_kq_quantize_src1(backend_ctx, src1, n_vals, dst);
+     const bool red = backend_ctx->moe_red_on && n_tok == 1 && ne12 == 1 && n_used * 16 <= 256 &&
+                      backend_ctx->moe_red_w != nullptr && backend_ctx->moe_red_out != nullptr;
+-    cl_kernel kernel = red ? backend_ctx->kernel_mul_mv_id_kq_rl_red[ti] : backend_ctx->kernel_mul_mv_id_kq_rl[ti];
++    // GGML_OPENCL_KQ_RED_SPLIT: a slot's 16 rows by two sub-groups (the even and the odd blocks)
++    const bool red_sp = red && ti < 2 && backend_ctx->kernel_mul_mv_id_kq_rl_red_sp[ti] != nullptr && ne00 % 512 == 0 && n_used <= 16 &&
++                        backend_ctx->get_kernel_workgroup_size(backend_ctx->kernel_mul_mv_id_kq_rl_red_sp[ti]) >= (size_t) n_used * 32;
++    cl_kernel kernel = red ? (red_sp ? backend_ctx->kernel_mul_mv_id_kq_rl_red_sp[ti] : backend_ctx->kernel_mul_mv_id_kq_rl_red[ti])
++                           : backend_ctx->kernel_mul_mv_id_kq_rl[ti];
+     cl_uint a = 0;
+     ggml_cl_kq_weight_args(kernel, src0, a);
+     CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &backend_ctx->prealloc_kq_xq.buffer));
+@@ -58984,8 +59000,8 @@ static bool ggml_cl_mul_mat_id_kq_rl(ggml_backend_opencl_context * backend_ctx,
+         CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &ero->data_device));
+         CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &offf));
+         // a work-group: the n_used slots of the same 16 rows
+-        size_t red_global[] = { (size_t) ne01, 1, (size_t) n_used };
+-        size_t red_local[]  = { 16, 1, (size_t) n_used };
++        size_t red_global[] = { (size_t) ne01, red_sp ? (size_t) 2 : (size_t) 1, (size_t) n_used };
++        size_t red_local[]  = { 16, red_sp ? (size_t) 2 : (size_t) 1, (size_t) n_used };
+         backend_ctx->enqueue_ndrange_kernel(kernel, 3, red_global, red_local, dst);
+         backend_ctx->moe_red_used = true;
+     } else {
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl b/ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl
+index ba18840..a5a27ee 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl
+@@ -1113,10 +1113,10 @@ kernel void kernel_mul_mv_id_gu_q5_K_q8_1_rl_sp(
+         const float rw##se = (se) < n_used ? W[(uint)(se) * w1] : 0.0f;
+ #define KQ_RED_AD(se)                                                                       \
+         if ((se) < n_used) { acc = as_float(as_uint(mad(re##se, rw##se, acc)) ^ rz); }
+-#define ID_EPILOGUE_RL_RED                                                                  \
+-    intel_sub_group_block_write((global uint *)(out + first_row), e < 0 ? 0u : as_uint(y)); \
++#define ID_EPILOGUE_RL_RED_C(C)                                                                  \
++    if (C) intel_sub_group_block_write((global uint *)(out + first_row), e < 0 ? 0u : as_uint(y)); \
+     barrier(CLK_GLOBAL_MEM_FENCE);                                                          \
+-    if (i == 0) {                                                                           \
++    if (i == 0 && (C)) {                                                                           \
+         const int rl = get_sub_group_local_id();                                            \
+         global const float * E = (global const float *)(dst + offd) + first_row + rl;       \
+         global const float * W = (global const float *)(wbuf + offw);                       \
+@@ -1132,10 +1132,10 @@ kernel void kernel_mul_mv_id_gu_q5_K_q8_1_rl_sp(
+         ((global float *)(fin + offf))[first_row + rl] = acc;                               \
+     }
+ #else
+-#define ID_EPILOGUE_RL_RED                                                                  \
+-    intel_sub_group_block_write((global uint *)(out + first_row), e < 0 ? 0u : as_uint(y)); \
++#define ID_EPILOGUE_RL_RED_C(C)                                                                  \
++    if (C) intel_sub_group_block_write((global uint *)(out + first_row), e < 0 ? 0u : as_uint(y)); \
+     barrier(CLK_GLOBAL_MEM_FENCE);                                                          \
+-    if (i == 0) {                                                                           \
++    if (i == 0 && (C)) {                                                                           \
+         const int rl = get_sub_group_local_id();                                            \
+         global const float * E = (global const float *)(dst + offd) + first_row + rl;       \
+         global const float * W = (global const float *)(wbuf + offw);                       \
+@@ -1146,6 +1146,7 @@ kernel void kernel_mul_mv_id_gu_q5_K_q8_1_rl_sp(
+         ((global float *)(fin + offf))[first_row + rl] = acc;                               \
+     }
+ #endif
++#define ID_EPILOGUE_RL_RED ID_EPILOGUE_RL_RED_C(1)
+ 
+ __attribute__((intel_reqd_sub_group_size(16)))
+ kernel void kernel_mul_mv_id_q4_K_q8_1_rl_red(
+@@ -1183,6 +1184,68 @@ kernel void kernel_mul_mv_id_q6_K_q8_1_rl_red(
+     ID_EPILOGUE_RL_RED
+ }
+ 
++// The down launch with two threads a slot (GGML_OPENCL_KQ_RED_SPLIT=1): a slot's 16 rows by a thread for the even
++// blocks and a thread for the odd ones, as the split gate/up launch does it. A thread keeps the 8 sums of its
++// blocks, the odd one hands them over through local memory, the even one adds the 16 in rl_tree's order and
++// goes on as the unsplit kernel: the rows' store, the fence, the weighted sum in the slot-0 sub-group.
++static inline void mv_q45_K_rl_half(
++    global const uchar * q, global const uchar * qhp, global const uchar * sp, global const half * dp, global const half * dmp,
++    const int q5, const ulong g0, const int nb,
++    global const char * xq, global const float * xd, global const float * xs, const ulong res,
++    const int par, float * acc) {
++    global const char  * xq2 = xq + res;
++    global const float * xd2 = xd + res / 32;
++    #pragma unroll
++    for (int l = 0; l < 8; ++l) acc[l] = 0.f;
++    for (int ib0 = 0; ib0 < nb; ib0 += 2) {
++        const int ib = ib0 + par;
++        const int u = 0;
++        RL_ACT45
++        RL45_BLOCK(q, qhp, sp, dp, dmp, g0, acc)
++    }
++}
++
++#define KQ_RED_SP_BODY(QH, Q5)                                                              \
++    local float lt[16 * 8 * 16];                                                            \
++    ID_PROLOGUE_RL_RED                                                                      \
++    const int par = (int)get_local_id(1);                                                   \
++    float ah[8];                                                                            \
++    mv_q45_K_rl_half(q, QH, s, d, dm, Q5, g0, nb, cxq, cxd, xs + (ulong)col * (ne00 / 32), res, par, ah); \
++    const int sl = get_sub_group_local_id();                                                \
++    if (par == 1) {                                                                         \
++        _Pragma("unroll")                                                                   \
++        for (int c = 0; c < 8; ++c) lt[(i * 8 + c) * 16 + sl] = ah[c];                      \
++    }                                                                                       \
++    barrier(CLK_LOCAL_MEM_FENCE);                                                           \
++    float y = 0.f;                                                                          \
++    if (par == 0) {                                                                         \
++        float v[16];                                                                        \
++        _Pragma("unroll")                                                                   \
++        for (int c = 0; c < 8; ++c) { v[c] = ah[c]; v[8 + c] = lt[(i * 8 + c) * 16 + sl]; } \
++        y = rl_tree(v);                                                                     \
++    }                                                                                       \
++    ID_EPILOGUE_RL_RED_C(par == 0)
++
++__attribute__((intel_reqd_sub_group_size(16)))
++kernel void kernel_mul_mv_id_q4_K_q8_1_rl_red_sp(
++    global const uchar * q, global const uchar * s, global const half * d, global const half * dm,
++    global const char * xq, global const float * xd, global const float * xs,
++    global const char * ids, ulong offi, ulong nbi1, int n_used, int ne11,
++    global char * dst, ulong offd, ulong nb1, ulong nb2, int ne00, int ne01, ulong res,
++    global const char * wbuf, ulong offw, uint w1, uint e1, global char * fin, ulong offf) {
++    KQ_RED_SP_BODY(q, 0)
++}
++
++__attribute__((intel_reqd_sub_group_size(16)))
++kernel void kernel_mul_mv_id_q5_K_q8_1_rl_red_sp(
++    global const uchar * q, global const uchar * qh, global const uchar * s, global const half * d, global const half * dm,
++    global const char * xq, global const float * xd, global const float * xs,
++    global const char * ids, ulong offi, ulong nbi1, int n_used, int ne11,
++    global char * dst, ulong offd, ulong nb1, ulong nb2, int ne00, int ne01, ulong res,
++    global const char * wbuf, ulong offw, uint w1, uint e1, global char * fin, ulong offf) {
++    KQ_RED_SP_BODY(qh, 1)
++}
++
+ // The reorder itself, a plane at a time: unit `gid` of the stored order (row R = gid / (nb * nw), block and unit
+ // below it) and its place in the row-lane order. inv = 0: dst is the row-lane order; inv = 1: dst is the stored
+ // order again. rl0 / st0: where the units start on the row-lane / the stored side (a check's scratch takes single
+-- 
+2.39.5
+

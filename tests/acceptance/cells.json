@@ -353,7 +353,7 @@
     "card_class": "deployed-package",
     "runner": null,
     "flags": "greedy, thinking off, 4,000-token cap, the served model name; the operator's wrapper runs the harness's request script against the deployed package's own port and its Lua scorer over the answer (docs/design-pruefstand-cell.md)",
-    "gates": "nothing: one greedy score on the coder through the deployed package, reported; the gate is the answer task against the last release, 10 runs an arm (§5)",
+    "gates": "nothing: one greedy score on the coder through the deployed package, reported. One greedy run has no paired arms, so this cell reports and is not a gate; the answer-quality gate is tests/acceptance/answers.py on the answer tasks against the last release, 10 runs an arm, interleaved (§5, docs/decisions/2026-12-10-answer-quality-release-gate.md)",
     "reports": null,
     "external": {
       "manifest_key": "pruefstand"
@@ -386,7 +386,7 @@
     "card_class": "deployed-package",
     "runner": null,
     "flags": "greedy, thinking off, 4,000-token cap, the served model name; the operator's wrapper runs the harness's request script against the deployed package's own port and its Lua scorer over the answer (docs/design-pruefstand-cell.md)",
-    "gates": "nothing: one greedy score on the agent through the deployed package, reported; the gate is the answer task against the last release, 10 runs an arm (§5)",
+    "gates": "nothing: one greedy score on the agent through the deployed package, reported. One greedy run has no paired arms, so this cell reports and is not a gate; the answer-quality gate is tests/acceptance/answers.py on the answer tasks against the last release, 10 runs an arm, interleaved (§5, docs/decisions/2026-12-10-answer-quality-release-gate.md)",
     "reports": null,
     "external": {
       "manifest_key": "pruefstand_agent"

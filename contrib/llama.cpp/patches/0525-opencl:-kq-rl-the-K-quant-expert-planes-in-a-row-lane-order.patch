@@ -1,0 +1,1080 @@
+From 3dca85dc114b5a68a11eb1658c4da4de1fe9996c Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sun, 13 Dec 2026 18:31:28 +0100
+Subject: [PATCH 8] opencl: kq-rl, the K-quant expert planes in a row-lane order with block reads (GGML_OPENCL_KQ_RL=1), off unless asked for
+
+Q4_K, Q5_K and Q6_K expert tensors keep their plane bytes and sizes and
+change the order at their first MUL_MAT_ID (in place, by a scratch plane):
+unit w of row 16g + r, block ib at (((g nb + ib) W + w) 16 + r). A
+sub-group is 16 rows, lane = row; a block's weights of 16 rows are block
+reads, the activation is read once for the 16 rows. Kernels: the per-pair
+matvec, gate + up + SwiGLU (+ the down activation's quantize), the down
+product + weighted sum. The arithmetic is the stored-order kernels',
+statement for statement, with the lanes' partial sums added in
+sub_group_reduce_add's order. A row-lane tensor takes the per-pair matvec
+at every token count (the fp16 tile GEMM reads the stored order).
+GGML_OPENCL_KQ_RL_CHECK=1 puts a site's experts back into the stored order
+in scratch planes, runs today's kernel on them and compares the bits
+(KQRL-CHECK, RED on a difference).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EWpfhDgYNA21tETDP9ueBE
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp           | 464 +++++++++++++++++++++++--
+ ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl | 420 ++++++++++++++++++++++
+ 2 files changed, 857 insertions(+), 27 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 865ae16..762f59d 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -2097,6 +2097,15 @@ struct ggml_backend_opencl_context {
+     // (GGML_OPENCL_FUSE_MOE_DOWN_RED=1; the node loop's request and the matvec arm's answer), and the router's
+     // top-k launch that also quantizes the experts' activation (GGML_OPENCL_FUSE_TOPK_QUANT=1)
+     cl_kernel kernel_mul_mv_id_kq_q8_1_red[3] = {};
++    // round 5 (lane M): GGML_OPENCL_KQ_RL=1, the K-quant expert planes in the row-lane order and their kernels
++    bool      kq_rl_on = false;
++    cl_kernel kernel_mul_mv_id_kq_rl[3] = {}, kernel_mul_mv_id_gu_kq_rl[2] = {}, kernel_mul_mv_id_kq_rl_red[3] = {};
++    cl_kernel kernel_kq_rl_perm_ui = nullptr, kernel_kq_rl_perm_us = nullptr;
++    ggml_cl_buffer kq_rl_scratch;
++    int       kq_rl_n = 0;
++    size_t    kq_rl_bytes = 0;
++    int64_t   kq_rl_us = 0;
++    long      kq_rl_chk_n = 0, kq_rl_chk_bad = 0;
+     bool moe_red_on = false, moe_red_used = false;
+     const ggml_tensor * moe_red_w   = nullptr;
+     const ggml_tensor * moe_red_out = nullptr;
+@@ -3732,6 +3741,7 @@ static bool kq_q8_1_enabled(const ggml_backend_opencl_context * backend_ctx) {
+ }
+ 
+ static int ggml_cl_kq_type_index(ggml_type t);
++static void ggml_cl_kq_rl_apply(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * t, bool inv);
+ static int ggml_cl_kq_k_unit(ggml_type t);
+ static void load_cl_kernels(ggml_backend_opencl_context * backend_ctx);
+ 
+@@ -5498,6 +5508,43 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                     }
+                 }
+             }
++            // round 5 (lane M): the row-lane kernels, their own build of the same source, only with GGML_OPENCL_KQ_RL=1
++            // (sub-group 16, the sub-group quantizer). A failed build leaves the stored order and today's kernels.
++            {
++                const char * rl_env = getenv("GGML_OPENCL_KQ_RL");
++                if (rl_env != nullptr && atoi(rl_env) != 0 && !sg8) {
++                    const std::string opts = compile_opts + " -DN_DST=" + std::to_string(backend_ctx->kq_q8_1_ndst) +
++                        " -DN_SIMDGROUP=4 -DNCOLS=1 -DQSG=16 -DKQ_RL=1";
++                    cl_program lprog = build_program_from_source_optional(backend_ctx, kernel_src.c_str(), opts);
++                    if (lprog != nullptr) {
++                        const char * rl_n[3] = { "kernel_mul_mv_id_q4_K_q8_1_rl", "kernel_mul_mv_id_q5_K_q8_1_rl", "kernel_mul_mv_id_q6_K_q8_1_rl" };
++                        const char * rr_n[3] = { "kernel_mul_mv_id_q4_K_q8_1_rl_red", "kernel_mul_mv_id_q5_K_q8_1_rl_red", "kernel_mul_mv_id_q6_K_q8_1_rl_red" };
++                        const char * rg_n[2] = { "kernel_mul_mv_id_gu_q4_K_q8_1_rl", "kernel_mul_mv_id_gu_q5_K_q8_1_rl" };
++                        cl_int el = CL_SUCCESS;
++                        bool all = true;
++                        for (int i = 0; i < 3; ++i) {
++                            backend_ctx->kernel_mul_mv_id_kq_rl[i] = clCreateKernel(lprog, rl_n[i], &el);
++                            if (el != CL_SUCCESS) { backend_ctx->kernel_mul_mv_id_kq_rl[i] = nullptr; all = false; }
++                            backend_ctx->kernel_mul_mv_id_kq_rl_red[i] = clCreateKernel(lprog, rr_n[i], &el);
++                            if (el != CL_SUCCESS) { backend_ctx->kernel_mul_mv_id_kq_rl_red[i] = nullptr; all = false; }
++                        }
++                        for (int i = 0; i < 2; ++i) {
++                            backend_ctx->kernel_mul_mv_id_gu_kq_rl[i] = clCreateKernel(lprog, rg_n[i], &el);
++                            if (el != CL_SUCCESS) { backend_ctx->kernel_mul_mv_id_gu_kq_rl[i] = nullptr; all = false; }
++                        }
++                        backend_ctx->kernel_kq_rl_perm_ui = clCreateKernel(lprog, "kernel_kq_rl_perm_ui", &el);
++                        if (el != CL_SUCCESS) { backend_ctx->kernel_kq_rl_perm_ui = nullptr; all = false; }
++                        backend_ctx->kernel_kq_rl_perm_us = clCreateKernel(lprog, "kernel_kq_rl_perm_us", &el);
++                        if (el != CL_SUCCESS) { backend_ctx->kernel_kq_rl_perm_us = nullptr; all = false; }
++                        CL_CHECK(clReleaseProgram(lprog));
++                        // all or nothing: a tensor in the row-lane order needs every kernel that can meet it
++                        backend_ctx->kq_rl_on = all && backend_ctx->kq_quantize_sg == 16;
++                        GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT_ID path=kq_rl built=%d\n", backend_ctx->kq_rl_on ? 1 : 0);
++                    } else {
++                        GGML_LOG_WARN("ggml_opencl: the row-lane expert kernels are not built; the stored order stays\n");
++                    }
++                }
++            }
+             // the IQ types' matvec, the same builds
+             {
+ #ifdef GGML_OPENCL_EMBED_KERNELS
+@@ -15091,6 +15138,8 @@ struct ggml_tensor_extra_cl_iq4_nl {
+ };
+ 
+ struct ggml_tensor_extra_cl_q4_K {
++    // round 5 (lane M): the planes are in the row-lane order (ggml_cl_kq_rl_apply)
++    bool rl = false;
+     // Quantized values
+     cl_mem q = nullptr;
+     // Quantized values in image1d_buffer_t.
+@@ -15131,6 +15180,8 @@ struct ggml_tensor_extra_cl_q4_K {
+ };
+ 
+ struct ggml_tensor_extra_cl_q5_K {
++    // round 5 (lane M): the planes are in the row-lane order (ggml_cl_kq_rl_apply)
++    bool rl = false;
+     // Lower 4 bits of quantized weights.
+     cl_mem q  = nullptr;
+     // Quantized values in image1d_buffer_t.
+@@ -15422,6 +15473,8 @@ struct ggml_tensor_extra_cl_iq4_xs {
+ };
+ 
+ struct ggml_tensor_extra_cl_q6_K {
++    // round 5 (lane M): the planes are in the row-lane order (ggml_cl_kq_rl_apply)
++    bool rl = false;
+     // Lower 4 bits of quantized weights.
+     cl_mem ql = nullptr;
+     // Lower 4 bits as image1d_buffer_t
+@@ -16916,6 +16969,32 @@ static void ggml_cl_r5m_check_done(ggml_backend_opencl_context * backend_ctx) {
+     backend_ctx->r5m_chk_t = nullptr; backend_ctx->r5m_chk_after = -1;
+ }
+ 
++// the three q8_1 buffers as a fused launch left them, read back; today's quantize launch on the same values into
++// the same buffers; read again; the bytes compared (check modes only)
++static void ggml_cl_r5m_check_q8(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * x, int qn, const ggml_tensor * prof,
++                                 const char * name, int node) {
++    const size_t nq = (size_t) qn * 2, nd = (size_t) (qn / 32) * 2 * sizeof(float), ns = (size_t) (qn / 32) * sizeof(float);
++    std::vector<unsigned char> a(nq + nd + ns), b(nq + nd + ns);
++    for (int pass = 0; pass < 2; ++pass) {
++        unsigned char * o = pass == 0 ? a.data() : b.data();
++        if (pass == 1) {
++            backend_ctx->kq_q8 = {};
++            ggml_cl_kq_quantize_src1(backend_ctx, x, qn, prof);
++        }
++        CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, backend_ctx->prealloc_kq_xq.buffer, CL_TRUE, 0, nq, o, 0, NULL, NULL));
++        CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, backend_ctx->prealloc_kq_xd.buffer, CL_TRUE, 0, nd, o + nq, 0, NULL, NULL));
++        CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, backend_ctx->prealloc_kq_xs.buffer, CL_TRUE, 0, ns, o + nq + nd, 0, NULL, NULL));
++    }
++    size_t bad = 0;
++    for (size_t j = 0; j < a.size(); ++j) bad += a[j] != b[j] ? 1 : 0;
++    backend_ctx->r5m_chk_n++;
++    if (bad != 0) backend_ctx->r5m_chk_bad++;
++    if (backend_ctx->r5m_chk_n <= 400 || bad != 0 || backend_ctx->r5m_chk_n % 1000 == 0) {
++        GGML_LOG_WARN("R5M-CHECK lever=%s node=%d: %zu of %zu bytes of the q8_1 activation differ%s; sites checked %ld, with a difference %ld\n",
++                      name, node, bad, a.size(), bad != 0 ? " RED" : "", backend_ctx->r5m_chk_n, backend_ctx->r5m_chk_bad);
++    }
++}
++
+ static void ggml_cl_topk_moe_fused(ggml_backend_t backend, ggml_cgraph * cgraph, int i) {
+     ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *) backend->context;
+     ggml_tensor ** n = cgraph->nodes + i;
+@@ -17061,30 +17140,10 @@ static void ggml_cl_topk_moe_fused(ggml_backend_t backend, ggml_cgraph * cgraph,
+         static std::once_flag tq_taken;
+         std::call_once(tq_taken, [&] { GGML_LOG_WARN("TAKEN src=opencl op=SOFT_MAX path=topk_moe_quant n=%d\n", qn); });
+         if (ggml_cl_fuse_debug()) { GGML_LOG_INFO("ggml_opencl: fuse=topk_moe_quant node=%d n=%d\n", i, qn); }
+-        // GGML_OPENCL_FUSE_TOPK_QUANT_CHECK=1: the three q8_1 buffers read back, today's quantize launch on the same
+-        // column into the same buffers, read again, the bytes compared
++        // GGML_OPENCL_FUSE_TOPK_QUANT_CHECK=1: the launch's q8_1 form against today's quantize launch
+         static const bool tq_chk = ggml_cl_r5m_env("GGML_OPENCL_FUSE_TOPK_QUANT_CHECK");
+         if (tq_chk) {
+-            const size_t nq = (size_t) qn * 2, nd = (size_t) (qn / 32) * 2 * sizeof(float), ns = (size_t) (qn / 32) * sizeof(float);
+-            std::vector<unsigned char> a(nq + nd + ns), b(nq + nd + ns);
+-            for (int pass = 0; pass < 2; ++pass) {
+-                unsigned char * o = pass == 0 ? a.data() : b.data();
+-                if (pass == 1) {
+-                    backend_ctx->kq_q8 = {};
+-                    ggml_cl_kq_quantize_src1(backend_ctx, qx, qn, n[8]);
+-                }
+-                CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, backend_ctx->prealloc_kq_xq.buffer, CL_TRUE, 0, nq, o, 0, NULL, NULL));
+-                CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, backend_ctx->prealloc_kq_xd.buffer, CL_TRUE, 0, nd, o + nq, 0, NULL, NULL));
+-                CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, backend_ctx->prealloc_kq_xs.buffer, CL_TRUE, 0, ns, o + nq + nd, 0, NULL, NULL));
+-            }
+-            size_t bad = 0;
+-            for (size_t j = 0; j < a.size(); ++j) bad += a[j] != b[j] ? 1 : 0;
+-            backend_ctx->r5m_chk_n++;
+-            if (bad != 0) backend_ctx->r5m_chk_bad++;
+-            if (backend_ctx->r5m_chk_n <= 400 || bad != 0 || backend_ctx->r5m_chk_n % 1000 == 0) {
+-                GGML_LOG_WARN("R5M-CHECK lever=topk_moe_quant node=%d: %zu of %zu bytes of the q8_1 activation differ%s; sites checked %ld, with a difference %ld\n",
+-                              i, bad, a.size(), bad != 0 ? " RED" : "", backend_ctx->r5m_chk_n, backend_ctx->r5m_chk_bad);
+-            }
++            ggml_cl_r5m_check_q8(backend_ctx, qx, qn, n[8], "topk_moe_quant", i);
+         }
+     }
+ }
+@@ -20633,6 +20692,9 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+     if (!backend_ctx->r5a_pend.empty()) {
+         ggml_cl_r5a_check_flush(backend_ctx, cgraph->n_nodes);
+     }
++    if (backend_ctx->r5m_chk_t != nullptr) {
++        ggml_cl_r5m_check_done(backend_ctx);   // a check whose site ends with the graph
++    }
+ 
+     // once for each distinct (fused, in place, refused) a graph shows: the prompt's and the decode's
+     // graphs, and a later graph that refuses where an earlier one fused, each say so (at most 32 lines)
+@@ -26372,6 +26434,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+         // Allocate the new extra and create aliases from the original.
+         ggml_backend_opencl_buffer_context * ctx = (ggml_backend_opencl_buffer_context *) buffer->context;
+         ggml_tensor_extra_cl_q4_K * extra = ctx->ggml_opencl_alloc_temp_tensor_extra_q4_K();
++        extra->rl = false;   // set_tensor writes the stored order
+ 
+         size_t size_d = ggml_nelements(tensor)/ggml_blck_size(tensor->type)*sizeof(ggml_fp16_t);
+         size_t size_dm = ggml_nelements(tensor)/ggml_blck_size(tensor->type)*sizeof(ggml_fp16_t);
+@@ -26576,6 +26639,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+         // Allocate the new extra and create aliases from the original.
+         ggml_backend_opencl_buffer_context * ctx = (ggml_backend_opencl_buffer_context *) buffer->context;
+         ggml_tensor_extra_cl_q5_K * extra = ctx->ggml_opencl_alloc_temp_tensor_extra_q5_K();
++        extra->rl = false;   // set_tensor writes the stored order
+ 
+         size_t size_q  = ggml_nelements(tensor)/ggml_blck_size(tensor->type)*ggml_blck_size(tensor->type)/2;
+         size_t size_qh = ggml_nelements(tensor)/ggml_blck_size(tensor->type)*ggml_blck_size(tensor->type)/8;
+@@ -26793,6 +26857,7 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+         // Allocate the new extra and create aliases from the original.
+         ggml_backend_opencl_buffer_context * ctx = (ggml_backend_opencl_buffer_context *) buffer->context;
+         ggml_tensor_extra_cl_q6_K * extra = ctx->ggml_opencl_alloc_temp_tensor_extra_q6_K();
++        extra->rl = false;   // set_tensor writes the stored order
+ 
+         size_t size_ql = ggml_nelements(tensor)/ggml_blck_size(tensor->type)*ggml_blck_size(tensor->type)/2;
+         size_t size_qh = ggml_nelements(tensor)/ggml_blck_size(tensor->type)*ggml_blck_size(tensor->type)/4;
+@@ -28403,6 +28468,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
+ 
+     if (tensor->type == GGML_TYPE_Q4_K) {
+         ggml_tensor_extra_cl_q4_K * extra = (ggml_tensor_extra_cl_q4_K *)tensor->extra;
++        if (extra->rl) { ggml_cl_kq_rl_apply(backend_ctx, tensor, true); }   // a read wants the stored order
+ 
+         cl_mem data_device = ggml_cl_create_temp_download_buffer(context, queue, ggml_nbytes(tensor), tensor->name);
+         GGML_ASSERT(data_device != NULL && "get_tensor: temp download buffer alloc failed");
+@@ -28571,6 +28637,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
+     }
+     if (tensor->type == GGML_TYPE_Q5_K) {
+         ggml_tensor_extra_cl_q5_K * extra = (ggml_tensor_extra_cl_q5_K *)tensor->extra;
++        if (extra->rl) { ggml_cl_kq_rl_apply(backend_ctx, tensor, true); }   // a read wants the stored order
+ 
+         cl_mem data_device = ggml_cl_create_temp_download_buffer(context, queue, ggml_nbytes(tensor), tensor->name);
+         GGML_ASSERT(data_device != NULL && "get_tensor: temp download buffer alloc failed");
+@@ -28700,6 +28767,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer,
+     }
+     if (tensor->type == GGML_TYPE_Q6_K) {
+         ggml_tensor_extra_cl_q6_K * extra = (ggml_tensor_extra_cl_q6_K *)tensor->extra;
++        if (extra->rl) { ggml_cl_kq_rl_apply(backend_ctx, tensor, true); }   // a read wants the stored order
+ 
+ #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+         // Undo the 64-row-tiled canonical pack (kernel_convert_block_q6_k_tiled_ns).
+@@ -56463,6 +56531,326 @@ static void ggml_cl_mul_mat_id_id2d(ggml_backend_opencl_context * backend_ctx, c
+ // (mul_mv_kq_q8_1.cl). More: the columns as f16, the pairs sorted by expert
+ // into tiles on the device, one fp16-DPAS tile per work-group
+ // (mul_mm_kq_f16.cl).
++// ---- round 5 (lane M): the K-quant expert planes in the row-lane order (GGML_OPENCL_KQ_RL=1) ----
++// The planes of an expert tensor keep their bytes and their size and change their order (mul_mv_kq_q8_1.cl, KQ_RL):
++// in place, by a scratch buffer of one plane, at the tensor's first MUL_MAT_ID. No second copy. From then on every
++// MUL_MAT_ID of the tensor runs the row-lane kernels, at every token count: the fp16 tile GEMM of a long batch reads
++// the stored order and is not built for this one (an open defect, r5m.md), so a prefill of a row-lane tensor is the
++// per-pair matvec. A read of the tensor (get_tensor) puts the stored order back first.
++struct ggml_cl_rl_plane { cl_mem mem; int usz; int nw; };
++
++// the planes in the kernels' argument order: the buffer, the bytes of a unit, the units a (row, block)
++static int ggml_cl_kq_rl_planes(const ggml_tensor * t, ggml_cl_rl_plane pl[5], bool ** flag) {
++    switch (t->type) {
++        case GGML_TYPE_Q4_K: {
++            auto * e = (ggml_tensor_extra_cl_q4_K *) t->extra;
++            pl[0] = { e->q, 4, 32 }; pl[1] = { e->s, 4, 3 }; pl[2] = { e->d, 2, 1 }; pl[3] = { e->dm, 2, 1 };
++            *flag = &e->rl;
++            return 4;
++        }
++        case GGML_TYPE_Q5_K: {
++            auto * e = (ggml_tensor_extra_cl_q5_K *) t->extra;
++            pl[0] = { e->q, 4, 32 }; pl[1] = { e->qh, 4, 8 }; pl[2] = { e->s, 4, 3 }; pl[3] = { e->d, 2, 1 }; pl[4] = { e->dm, 2, 1 };
++            *flag = &e->rl;
++            return 5;
++        }
++        case GGML_TYPE_Q6_K: {
++            auto * e = (ggml_tensor_extra_cl_q6_K *) t->extra;
++            pl[0] = { e->ql, 4, 32 }; pl[1] = { e->qh, 4, 16 }; pl[2] = { e->s, 4, 4 }; pl[3] = { e->d, 2, 1 };
++            *flag = &e->rl;
++            return 4;
++        }
++        default:
++            return 0;
++    }
++}
++
++static void ggml_cl_kq_rl_perm(ggml_backend_opencl_context * backend_ctx, const ggml_cl_rl_plane & p, cl_mem src, cl_mem dst,
++                               cl_ulong n_units, int nb, int inv, cl_ulong rl0, cl_ulong st0) {
++    cl_kernel k = p.usz == 4 ? backend_ctx->kernel_kq_rl_perm_ui : backend_ctx->kernel_kq_rl_perm_us;
++    CL_CHECK(clSetKernelArg(k, 0, sizeof(cl_mem),   &src));
++    CL_CHECK(clSetKernelArg(k, 1, sizeof(cl_mem),   &dst));
++    CL_CHECK(clSetKernelArg(k, 2, sizeof(cl_ulong), &n_units));
++    CL_CHECK(clSetKernelArg(k, 3, sizeof(int),      &nb));
++    CL_CHECK(clSetKernelArg(k, 4, sizeof(int),      &p.nw));
++    CL_CHECK(clSetKernelArg(k, 5, sizeof(int),      &inv));
++    CL_CHECK(clSetKernelArg(k, 6, sizeof(cl_ulong), &rl0));
++    CL_CHECK(clSetKernelArg(k, 7, sizeof(cl_ulong), &st0));
++    size_t g = (size_t) ((n_units + 255) / 256) * 256, l = 256;
++    CL_CHECK(clEnqueueNDRangeKernel(backend_ctx->queue, k, 1, NULL, &g, &l, 0, NULL, ggml_cl_ftrace_evp(backend_ctx)));
++    ggml_cl_ftrace_launch(backend_ctx, k, nullptr);
++}
++
++// inv = false: the stored order to the row-lane order; true: back. In place by the scratch plane; it waits for the
++// card, so the time it prints is the reorder's.
++static void ggml_cl_kq_rl_apply(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * t, bool inv) {
++    ggml_cl_rl_plane pl[5];
++    bool * flag = nullptr;
++    const int np = ggml_cl_kq_rl_planes(t, pl, &flag);
++    GGML_ASSERT(np > 0 && flag != nullptr && *flag == inv && backend_ctx->kernel_kq_rl_perm_ui != nullptr);
++    const int nb = (int) (t->ne[0] / 256);
++    const cl_ulong rows = (cl_ulong) t->ne[1] * (cl_ulong) t->ne[2];
++    GGML_ASSERT(t->ne[0] % 256 == 0 && t->ne[1] % 16 == 0 && t->ne[3] == 1);
++    const int64_t t0 = ggml_time_us();
++    size_t bytes = 0;
++    for (int i = 0; i < np; ++i) {
++        const cl_ulong n_units = rows * nb * pl[i].nw;
++        const size_t   sz      = (size_t) n_units * pl[i].usz;
++        backend_ctx->kq_rl_scratch.allocate(backend_ctx->context, sz);
++        ggml_cl_kq_rl_perm(backend_ctx, pl[i], pl[i].mem, backend_ctx->kq_rl_scratch.buffer, n_units, nb, inv ? 1 : 0, 0, 0);
++        CL_CHECK(clEnqueueCopyBuffer(backend_ctx->queue, backend_ctx->kq_rl_scratch.buffer, pl[i].mem, 0, 0, sz, 0, NULL, ggml_cl_ftrace_evp(backend_ctx)));
++        ggml_cl_ftrace_command(backend_ctx, "clEnqueueCopyBuffer", nullptr);
++        bytes += sz;
++    }
++    CL_CHECK(clFinish(backend_ctx->queue));
++    *flag = !inv;
++    const int64_t dt = ggml_time_us() - t0;
++    backend_ctx->kq_rl_n++;
++    backend_ctx->kq_rl_bytes += bytes;
++    backend_ctx->kq_rl_us    += dt;
++    if (backend_ctx->kq_rl_n <= 3 || backend_ctx->kq_rl_n % 20 == 0 || inv) {
++        GGML_LOG_WARN("KQ-RL reorder %s tensor=%s type=%s bytes=%zu ms=%.2f; so far tensors=%d bytes=%zu ms=%.1f scratch=%zu\n",
++                      inv ? "to-stored" : "to-row-lane", t->name, ggml_type_name(t->type), bytes, dt / 1000.0,
++                      backend_ctx->kq_rl_n, backend_ctx->kq_rl_bytes, backend_ctx->kq_rl_us / 1000.0, backend_ctx->kq_rl_scratch.size);
++    }
++}
++
++// a tensor's own properties only: a tensor is either always or never in the row-lane order
++static bool ggml_cl_kq_rl_eligible(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * w) {
++    if (!backend_ctx->kq_rl_on) {
++        return false;
++    }
++    const int ti = ggml_cl_kq_type_index(w->type);
++    if (ti < 0 || ti > 2) {
++        return false;
++    }
++    const char * nm = w->name;
++    const size_t ln = strlen(nm);
++    if ((ln > 6 && strcmp(nm + ln - 6, ".slots") == 0) || (ln > 5 && strcmp(nm + ln - 5, ".bank") == 0)) {
++        return false;
++    }
++    if (w->view_src != nullptr || w->view_offs != 0 || w->extra == nullptr || w->buffer == nullptr ||
++        ((ggml_backend_opencl_buffer_context *) w->buffer->context)->usm != nullptr ||
++        g_cache_pairs.find(w) != g_cache_pairs.end()) {
++        return false;
++    }
++    return w->ne[3] == 1 && w->ne[2] >= 1 && w->ne[0] % 512 == 0 && w->ne[1] % 16 == 0 && ggml_is_contiguous(w);
++}
++
++static bool ggml_cl_kq_rl_use(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * w) {
++    if (!ggml_cl_kq_rl_eligible(backend_ctx, w)) {
++        return false;
++    }
++    ggml_cl_rl_plane pl[5];
++    bool * flag = nullptr;
++    if (ggml_cl_kq_rl_planes(w, pl, &flag) == 0) {
++        return false;
++    }
++    if (!*flag) {
++        ggml_cl_kq_rl_apply(backend_ctx, w, false);
++    }
++    return true;
++}
++
++static bool ggml_cl_kq_rl_check_on() {
++    static const bool on = [] { const char * e = getenv("GGML_OPENCL_KQ_RL_CHECK"); return e != nullptr && atoi(e) != 0; }();
++    return on;
++}
++
++// GGML_OPENCL_KQ_RL_CHECK=1, behind a row-lane launch: the site's experts are put back into the stored order in
++// scratch planes (one scratch expert a pair), today's kernel (the per-pair matvec, or the gate + up + SwiGLU kernel
++// when wu is given) runs on them with the same quantized activation into a scratch output, and the two outputs are
++// compared bit for bit. One line a site; RED and the NMSE of the difference when a value differs.
++static void ggml_cl_kq_rl_check(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * wg, const ggml_tensor * wu,
++                                const ggml_tensor * ids, const ggml_tensor * dst, int ne11, int n_vals) {
++    const bool gu = wu != nullptr;
++    const int ti = ggml_cl_kq_type_index(wg->type);
++    const int ne00 = (int) wg->ne[0], ne01 = (int) wg->ne[1], nb = ne00 / 256;
++    const int n_used = (int) ids->ne[0], n_tok = (int) ids->ne[1], n_pairs = n_used * n_tok;
++    cl_kernel k = gu ? backend_ctx->kernel_mul_mv_id_gu_kq_q8_1[ti] : backend_ctx->kernel_mul_mv_id_kq_q8_1[ti];
++    if (k == nullptr || n_pairs > 256 || ids->nb[1] != (size_t) n_used * sizeof(cl_int)) {
++        GGML_LOG_WARN("KQRL-CHECK site=%s type=%s pairs=%d: not checked (no stored-order kernel, or more than 256 pairs)\n",
++                      gu ? "gate+up" : "id", ggml_type_name(wg->type), n_pairs);
++        return;
++    }
++    ggml_tensor_extra_cl * extra2 = (ggml_tensor_extra_cl *) ids->extra;
++    ggml_tensor_extra_cl * extrad = (ggml_tensor_extra_cl *) dst->extra;
++    const cl_ulong offsetd = extrad->offset + dst->view_offs;
++    const cl_ulong nb1 = dst->nb[1], nb2 = dst->nb[2];
++    std::vector<cl_int> idv(n_pairs), ids2(n_pairs);
++    CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, extra2->data_device, CL_TRUE, extra2->offset + ids->view_offs,
++                                 n_pairs * sizeof(cl_int), idv.data(), 0, NULL, NULL));
++    for (int j = 0; j < n_pairs; ++j) ids2[j] = idv[j] < 0 ? -1 : j;
++    cl_int err = CL_SUCCESS;
++    cl_mem ids_m = clCreateBuffer(backend_ctx->context, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, n_pairs * sizeof(cl_int), ids2.data(), &err);
++    CL_CHECK(err);
++    std::vector<cl_mem> pm;
++    for (const ggml_tensor * w : { wg, wu }) {
++        if (w == nullptr) continue;
++        ggml_cl_rl_plane pl[5];
++        bool * flag = nullptr;
++        const int np = ggml_cl_kq_rl_planes(w, pl, &flag);
++        for (int i = 0; i < np; ++i) {
++            const cl_ulong per = (cl_ulong) ne01 * nb * pl[i].nw;
++            cl_mem m = clCreateBuffer(backend_ctx->context, CL_MEM_READ_WRITE, (size_t) (per * n_pairs * pl[i].usz), NULL, &err);
++            CL_CHECK(err);
++            for (int j = 0; j < n_pairs; ++j) {
++                if (idv[j] >= 0) ggml_cl_kq_rl_perm(backend_ctx, pl[i], pl[i].mem, m, per, nb, 1, (cl_ulong) idv[j] * per, (cl_ulong) j * per);
++            }
++            pm.push_back(m);
++        }
++    }
++    const size_t dbytes = (size_t) (n_tok - 1) * nb2 + (size_t) (n_used - 1) * nb1 + (size_t) ne01 * sizeof(float);
++    cl_mem d_m = clCreateBuffer(backend_ctx->context, CL_MEM_READ_WRITE, dbytes, NULL, &err);
++    CL_CHECK(err);
++    cl_uint a = 0;
++    for (cl_mem m : pm) CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem), &m));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem), &backend_ctx->prealloc_kq_xq.buffer));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem), &backend_ctx->prealloc_kq_xd.buffer));
++    if (gu || ggml_cl_kq_needs_sums(wg->type)) {
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem), &backend_ctx->prealloc_kq_xs.buffer));
++    }
++    const cl_ulong off0 = 0, nbi1 = ids->nb[1], res = (cl_ulong) n_vals;
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem),   &ids_m));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &off0));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nbi1));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(int),      &n_used));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(int),      &ne11));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem),   &d_m));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &off0));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nb1));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nb2));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(int),      &ne00));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(int),      &ne01));
++    CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &res));
++    int nsg = 4;
++    if (gu) {
++        const int n2 = ne01 * n_used, do_q = 0;
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem), &backend_ctx->prealloc_kq_xq.buffer));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem), &backend_ctx->prealloc_kq_xd.buffer));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem), &backend_ctx->prealloc_kq_xs.buffer));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(int),    &n2));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(int),    &do_q));
++        nsg = backend_ctx->kq_gu_nsg;
++    }
++    const int rows_per_wg = backend_ctx->kq_q8_1_ndst * nsg;
++    size_t gws[] = { (size_t) CEIL_DIV(ne01, rows_per_wg) * 16, (size_t) nsg, (size_t) n_pairs };
++    size_t lws[] = { 16, (size_t) nsg, 1 };
++    CL_CHECK(clEnqueueNDRangeKernel(backend_ctx->queue, k, 3, NULL, gws, lws, 0, NULL, ggml_cl_ftrace_evp(backend_ctx)));
++    ggml_cl_ftrace_launch(backend_ctx, k, nullptr);
++    std::vector<float> va(dbytes / sizeof(float)), vb(dbytes / sizeof(float));
++    CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, extrad->data_device, CL_TRUE, offsetd, dbytes, va.data(), 0, NULL, NULL));
++    CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, d_m, CL_TRUE, 0, dbytes, vb.data(), 0, NULL, NULL));
++    size_t bad = 0, n = 0;
++    double num = 0.0, den = 0.0, mx = 0.0;
++    for (int t = 0; t < n_tok; ++t) {
++        for (int i = 0; i < n_used; ++i) {
++            if (idv[t * n_used + i] < 0) continue;
++            const size_t o = ((size_t) t * nb2 + (size_t) i * nb1) / sizeof(float);
++            for (int r = 0; r < ne01; ++r, ++n) {
++                const float x = va[o + r], y = vb[o + r];
++                if (memcmp(&x, &y, sizeof(float)) != 0) {
++                    bad++;
++                    mx = std::max(mx, fabs((double) x - (double) y));
++                }
++                num += ((double) x - (double) y) * ((double) x - (double) y);
++                den += (double) y * (double) y;
++            }
++        }
++    }
++    backend_ctx->kq_rl_chk_n++;
++    if (bad != 0) backend_ctx->kq_rl_chk_bad++;
++    if (backend_ctx->kq_rl_chk_n <= 400 || bad != 0 || backend_ctx->kq_rl_chk_n % 1000 == 0) {
++        GGML_LOG_WARN("KQRL-CHECK site=%s type=%s k=%d rows=%d pairs=%d: %zu of %zu elements differ%s (nmse row-lane against stored %.3e, max abs %.3e); sites checked %ld, with a difference %ld\n",
++                      gu ? "gate+up" : "id", ggml_type_name(wg->type), ne00, ne01, n_pairs, bad, n, bad != 0 ? " RED" : "",
++                      den > 0.0 ? num / den : 0.0, mx, backend_ctx->kq_rl_chk_n, backend_ctx->kq_rl_chk_bad);
++    }
++    for (cl_mem m : pm) CL_CHECK(clReleaseMemObject(m));
++    CL_CHECK(clReleaseMemObject(ids_m));
++    CL_CHECK(clReleaseMemObject(d_m));
++}
++
++// MUL_MAT_ID of a tensor in the row-lane order: the per-pair matvec, 16 rows a sub-group; with the node loop's
++// request (moe_red_on, one token) the weighted sum over the experts in the same launch. false: the tensor is not
++// eligible and stays in the stored order.
++static bool ggml_cl_mul_mat_id_kq_rl(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * src0,
++                                     const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
++    if (!ggml_cl_kq_rl_use(backend_ctx, src0)) {
++        return false;
++    }
++    GGML_ASSERT(src1->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32 && dst->type == GGML_TYPE_F32);
++    const int ti = ggml_cl_kq_type_index(src0->type);
++    const int ne00 = (int) src0->ne[0], ne01 = (int) src0->ne[1];
++    const int ne11 = (int) src1->ne[1], ne12 = (int) src1->ne[2];
++    const int n_used = (int) ids->ne[0], n_tok = (int) ids->ne[1];
++    GGML_ASSERT(ne12 == n_tok && src1->ne[3] == 1 && ggml_is_contiguous(src1));
++    ggml_tensor_extra_cl * extra2 = (ggml_tensor_extra_cl *) ids->extra;
++    ggml_tensor_extra_cl * extrad = (ggml_tensor_extra_cl *) dst->extra;
++    const cl_ulong offseti = extra2->offset + ids->view_offs;
++    const cl_ulong offsetd = extrad->offset + dst->view_offs;
++    const cl_ulong nbi1 = ids->nb[1], nb1 = dst->nb[1], nb2 = dst->nb[2];
++    const int n_vals = ne00 * ne11 * ne12;
++    g_kq_stage_q = g_kq_stage_d = nullptr;
++    ggml_cl_kq_quantize_src1(backend_ctx, src1, n_vals, dst);
++    const bool red = backend_ctx->moe_red_on && n_tok == 1 && ne12 == 1 && n_used * 16 <= 256 &&
++                     backend_ctx->moe_red_w != nullptr && backend_ctx->moe_red_out != nullptr;
++    cl_kernel kernel = red ? backend_ctx->kernel_mul_mv_id_kq_rl_red[ti] : backend_ctx->kernel_mul_mv_id_kq_rl[ti];
++    cl_uint a = 0;
++    ggml_cl_kq_weight_args(kernel, src0, a);
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &backend_ctx->prealloc_kq_xq.buffer));
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &backend_ctx->prealloc_kq_xd.buffer));
++    if (ggml_cl_kq_needs_sums(src0->type)) {
++        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &backend_ctx->prealloc_kq_xs.buffer));
++    }
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &extra2->data_device));
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &offseti));
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &nbi1));
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &n_used));
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &ne11));
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &extrad->data_device));
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &offsetd));
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &nb1));
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &nb2));
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &ne00));
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &ne01));
++    const cl_ulong res = (cl_ulong) n_vals;
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &res));
++    if (red) {
++        const ggml_tensor * rw = backend_ctx->moe_red_w, * ro = backend_ctx->moe_red_out;
++        ggml_tensor_extra_cl * erw = (ggml_tensor_extra_cl *) rw->extra;
++        ggml_tensor_extra_cl * ero = (ggml_tensor_extra_cl *) ro->extra;
++        const cl_ulong offw = erw->offset + rw->view_offs;
++        const cl_ulong offf = ero->offset + ro->view_offs;
++        const cl_uint  w1   = (cl_uint) (rw->nb[1] / sizeof(float));
++        const cl_uint  e1   = (cl_uint) (nb1 / sizeof(float));
++        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &erw->data_device));
++        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &offw));
++        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_uint),  &w1));
++        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_uint),  &e1));
++        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &ero->data_device));
++        CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &offf));
++        // a work-group: the n_used slots of the same 16 rows
++        size_t red_global[] = { (size_t) ne01, 1, (size_t) n_used };
++        size_t red_local[]  = { 16, 1, (size_t) n_used };
++        backend_ctx->enqueue_ndrange_kernel(kernel, 3, red_global, red_local, dst);
++        backend_ctx->moe_red_used = true;
++    } else {
++        size_t global_work_size[] = { (size_t) ne01, 1, (size_t) n_used * n_tok };
++        size_t local_work_size[]  = { 16, 1, 1 };
++        backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
++    }
++    static bool taken[3][2] = {};
++    if (!taken[ti][red ? 1 : 0]) {
++        taken[ti][red ? 1 : 0] = true;
++        GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT_ID type=%s path=%s rows=%d used=%d tokens=%d\n", ggml_type_name(src0->type),
++                      red ? "kq_rl+moe_down_red" : "kq_rl", ne01, n_used, n_tok);
++    }
++    if (ggml_cl_kq_rl_check_on()) {
++        ggml_cl_kq_rl_check(backend_ctx, src0, nullptr, ids, dst, ne11, n_vals);
++    }
++    return true;
++}
++
+ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * src0,
+                                   const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
+     // GGML_TEST_KQ_ID_REFUSE=<type name>: the red case, a test hook. The route
+@@ -56477,6 +56862,10 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
+     if (ti < 0 || src1->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32) {
+         return false;
+     }
++    // round 5 (lane M): a tensor in the row-lane order has one route, at every token count
++    if (ti < 3 && ggml_cl_mul_mat_id_kq_rl(backend_ctx, src0, src1, ids, dst)) {
++        return true;
++    }
+     const int ne00 = (int)src0->ne[0];
+     const int ne01 = (int)src0->ne[1];
+     const int ne11 = (int)src1->ne[1];
+@@ -57208,8 +57597,14 @@ static bool ggml_cl_moe_gu_fused(ggml_backend_t backend, const ggml_cgraph * cgr
+     const cl_ulong nb1  = sw->nb[1];
+     const cl_ulong nb2  = sw->nb[2];
+     const int n_vals = ne00 * ne11 * ne12;
++    // round 5 (lane M): both tensors in the row-lane order take the row-lane kernel; one of two cannot share a launch
++    const bool rl_g = ggml_cl_kq_rl_use(backend_ctx, wg), rl_u = ggml_cl_kq_rl_use(backend_ctx, wu);
++    if (rl_g != rl_u || (rl_g && (backend_ctx->kernel_mul_mv_id_gu_kq_rl[gi] == nullptr || ne01 % 16 != 0))) {
++        return false;
++    }
++    const bool rl = rl_g;
+     ggml_cl_kq_quantize_src1(backend_ctx, x, n_vals, sw);
+-    cl_kernel kernel = backend_ctx->kernel_mul_mv_id_gu_kq_q8_1[gi];
++    cl_kernel kernel = rl ? backend_ctx->kernel_mul_mv_id_gu_kq_rl[gi] : backend_ctx->kernel_mul_mv_id_gu_kq_q8_1[gi];
+     cl_uint a = 0;
+     ggml_cl_kq_weight_args(kernel, wg, a);
+     ggml_cl_kq_weight_args(kernel, wu, a);
+@@ -57235,7 +57630,9 @@ static bool ggml_cl_moe_gu_fused(ggml_backend_t backend, const ggml_cgraph * cgr
+     // the down product finds its activation quantized. A work-group must be one block: 8 sub-groups x 4 rows.
+     static const bool guq_on = [] { const char * e = getenv("GGML_OPENCL_FUSE_MOE_GUQ"); return e == nullptr || atoi(e) != 0; }();
+     const int n2   = ne01 * n_used;
+-    const int do_q = guq_on && nsg == 8 && backend_ctx->kq_q8_1_ndst == 4 && backend_ctx->kq_quantize_sg == 16 && ne01 % 32 == 0 ? 1 : 0;
++    // (the row-lane kernel: two sub-groups of 16 rows are the block of 32)
++    const int do_q = rl ? (guq_on && backend_ctx->kq_quantize_sg == 16 && ne01 % 32 == 0 ? 1 : 0)
++                        : (guq_on && nsg == 8 && backend_ctx->kq_q8_1_ndst == 4 && backend_ctx->kq_quantize_sg == 16 && ne01 % 32 == 0 ? 1 : 0);
+     if (do_q) {
+         backend_ctx->prealloc_kqg_xq.allocate(backend_ctx->context, (size_t) n2 * 2);
+         backend_ctx->prealloc_kqg_xd.allocate(backend_ctx->context, (size_t) (n2 / 32) * 2 * sizeof(float));
+@@ -57246,10 +57643,20 @@ static bool ggml_cl_moe_gu_fused(ggml_backend_t backend, const ggml_cgraph * cgr
+     CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), do_q ? &backend_ctx->prealloc_kqg_xs.buffer : &backend_ctx->prealloc_kq_xs.buffer));
+     CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),    &n2));
+     CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),    &do_q));
+-    const int rows_per_wg = backend_ctx->kq_q8_1_ndst * nsg;
+-    size_t global_work_size[] = { (size_t) CEIL_DIV(ne01, rows_per_wg) * 16, (size_t) nsg, (size_t) n_used * n_tok };
+-    size_t local_work_size[]  = { 16, (size_t) nsg, 1 };
++    const int rl_nsg      = ne01 % 32 == 0 ? 2 : 1;
++    const int rows_per_wg = rl ? 16 * rl_nsg : backend_ctx->kq_q8_1_ndst * nsg;
++    const int wg_nsg      = rl ? rl_nsg : nsg;
++    size_t global_work_size[] = { (size_t) CEIL_DIV(ne01, rows_per_wg) * 16, (size_t) wg_nsg, (size_t) n_used * n_tok };
++    size_t local_work_size[]  = { 16, (size_t) wg_nsg, 1 };
+     backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, sw);
++    if (rl) {
++        static std::once_flag rl_gu_taken;
++        std::call_once(rl_gu_taken, [&] { GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT_ID type=%s path=kq_rl+moe_gu rows=%d used=%d quant=%d\n",
++                                                        ggml_type_name(wg->type), ne01, n_used, do_q); });
++        if (ggml_cl_kq_rl_check_on()) {
++            ggml_cl_kq_rl_check(backend_ctx, wg, wu, ids, sw, ne11, n_vals);   // before the buffer sets swap
++        }
++    }
+     if (do_q) {
+         std::swap(backend_ctx->prealloc_kq_xq.buffer, backend_ctx->prealloc_kqg_xq.buffer);
+         std::swap(backend_ctx->prealloc_kq_xq.size,   backend_ctx->prealloc_kqg_xq.size);
+@@ -57258,6 +57665,9 @@ static bool ggml_cl_moe_gu_fused(ggml_backend_t backend, const ggml_cgraph * cgr
+         std::swap(backend_ctx->prealloc_kq_xs.buffer, backend_ctx->prealloc_kqg_xs.buffer);
+         std::swap(backend_ctx->prealloc_kq_xs.size,   backend_ctx->prealloc_kqg_xs.size);
+         backend_ctx->kq_q8 = { sw, extrad->data_device, offsetd, n2, backend_ctx->graph_gen };
++        if (rl && ggml_cl_kq_rl_check_on()) {
++            ggml_cl_r5m_check_q8(backend_ctx, sw, n2, sw, "kq_rl+moe_guq", i);
++        }
+         static std::once_flag guq_taken;
+         std::call_once(guq_taken, [&] { GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT_ID path=moe_guq rows=%d used=%d\n", ne01, n_used); });
+     }
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl b/ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl
+index 649ffe2..154ff3b 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl
+@@ -674,3 +674,423 @@ kernel void kernel_mul_mv_id_q6_K_q8_1_red(
+     ID_EPILOGUE_RED
+ }
+ #endif // KQ_RED
++
++#ifdef KQ_RL
++// ---- round 5 (lane M): the row-lane order of the expert planes (GGML_OPENCL_KQ_RL=1) ----
++// The same plane bytes in another order: a plane of W units a (row, block) keeps unit w of row 16g + r, block ib
++// at (((g * nb + ib) * W + w) * 16 + r), g counted over all experts' rows. A sub-group is 16 rows, lane = row: a
++// block's weights of 16 rows are four 512-byte block reads (the stored order needs a 16-address gather a row),
++// its scales, d and dmin one block read each, and the activation is read once for the 16 rows and handed to the
++// lanes by sub_group_broadcast. The arithmetic is mv_q45_K's and mv_q6_K's, statement for statement: the term of
++// (block ib, lane p) of the stored-order kernel goes to acc[(ib & 1) * 8 + p], and rl_tree adds the 16 in the
++// order sub_group_reduce_add takes over the stored-order kernel's lanes (v[i] + v[i + 8], then + 4, + 2, + 1).
++#pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
++
++static inline uint  rl_u4(const uint4 v, const int k) { return k == 0 ? v.s0 : (k == 1 ? v.s1 : (k == 2 ? v.s2 : v.s3)); }
++static inline uint  rl_u8(const uint8 v, const int k) {
++    return k == 0 ? v.s0 : (k == 1 ? v.s1 : (k == 2 ? v.s2 : (k == 3 ? v.s3 : (k == 4 ? v.s4 : (k == 5 ? v.s5 : (k == 6 ? v.s6 : v.s7))))));
++}
++static inline float rl_f8(const float8 v, const int k) {
++    return k == 0 ? v.s0 : (k == 1 ? v.s1 : (k == 2 ? v.s2 : (k == 3 ? v.s3 : (k == 4 ? v.s4 : (k == 5 ? v.s5 : (k == 6 ? v.s6 : v.s7))))));
++}
++// word k (0 .. 63) of the block's 256 activation codes, the same value in every lane
++#define RLX1(X, k) sub_group_broadcast(rl_u4((X), (k) >> 4), (uint)((k) & 15))
++#define RLX4(X, k) (uint4)(RLX1(X, (k)), RLX1(X, (k) + 1), RLX1(X, (k) + 2), RLX1(X, (k) + 3))
++#define RLX2(X, k) (uint2)(RLX1(X, (k)), RLX1(X, (k) + 1))
++
++static inline float rl_tree(const float v[16]) {
++    #pragma clang fp reassociate(off)
++    const float a0 = v[0] + v[8],  a1 = v[1] + v[9],  a2 = v[2] + v[10], a3 = v[3] + v[11];
++    const float a4 = v[4] + v[12], a5 = v[5] + v[13], a6 = v[6] + v[14], a7 = v[7] + v[15];
++    const float b0 = a0 + a4, b1 = a1 + a5, b2 = a2 + a6, b3 = a3 + a7;
++    const float c0 = b0 + b2, c1 = b1 + b3;
++    return c0 + c1;
++}
++
++// scale_min_pair on the three words in registers
++static inline void scale_min_pair_w(const uint3 w, const int j, float * sc0, float * m0, float * sc1, float * m1) {
++    const int k0 = 2 * j, k1 = 2 * j + 1;
++    if (j < 2) {
++        *sc0 = kbyte(w, k0) & 63; *m0 = kbyte(w, k0 + 4) & 63;
++        *sc1 = kbyte(w, k1) & 63; *m1 = kbyte(w, k1 + 4) & 63;
++    } else {
++        *sc0 = (kbyte(w, k0 + 4) & 0xF) | ((kbyte(w, k0 - 4) >> 6) << 4);  *m0 = (kbyte(w, k0 + 4) >> 4) | ((kbyte(w, k0) >> 6) << 4);
++        *sc1 = (kbyte(w, k1 + 4) & 0xF) | ((kbyte(w, k1 - 4) >> 6) << 4);  *m1 = (kbyte(w, k1 + 4) >> 4) | ((kbyte(w, k1) >> 6) << 4);
++    }
++}
++
++// the block's activation, once for the 16 rows (and for both tensors of a gate/up pair)
++#define RL_ACT45                                                                                          \
++            const uint4  X   = intel_sub_group_block_read_ui4((const global uint *)(xq  + ib * 256));     \
++            const uint4  X2  = intel_sub_group_block_read_ui4((const global uint *)(xq2 + ib * 256));     \
++            const float8 XD  = vload8(0, xd  + ib * 8);                                                   \
++            const float8 XD2 = vload8(0, xd2 + ib * 8);                                                   \
++            const float8 XS  = vload8(0, xs  + ib * 8);
++
++// block ib of 16 rows of one Q4_K / Q5_K tensor: its 8 terms a row into ACC[u * 8 + p]
++#define RL45_BLOCK(Q, QHP, SP, DP, DMP, G0, ACC)                                                          \
++        {                                                                                                 \
++            const ulong gb = (G0) + (ulong)ib;                                                            \
++            const uint2 s01 = intel_sub_group_block_read_ui2((const global uint *)((SP) + gb * 192));     \
++            const uint  s2  = intel_sub_group_block_read((const global uint *)((SP) + gb * 192 + 128));   \
++            const uint3 sw  = (uint3)(s01.s0, s01.s1, s2);                                                \
++            const float d   = (float)as_half(intel_sub_group_block_read_us((const global ushort *)(DP) + gb * 16));  \
++            const float dm  = (float)as_half(intel_sub_group_block_read_us((const global ushort *)(DMP) + gb * 16)); \
++            uint8 qh8 = (uint8)(0u);                                                                      \
++            if (q5) qh8 = intel_sub_group_block_read_ui8((const global uint *)((QHP) + gb * 512));        \
++            _Pragma("unroll")                                                                             \
++            for (int j = 0; j < 4; ++j) {                                                                 \
++                const uint8 w8 = intel_sub_group_block_read_ui8((const global uint *)((Q) + gb * 2048 + j * 512)); \
++                float sc0, m0, sc1, m1;                                                                   \
++                scale_min_pair_w(sw, j, &sc0, &m0, &sc1, &m1);                                            \
++                const float dl = rl_f8(XD, 2 * j), dh = rl_f8(XD, 2 * j + 1);                             \
++                const float dl2 = rl_f8(XD2, 2 * j), dh2 = rl_f8(XD2, 2 * j + 1);                         \
++                const float sl = rl_f8(XS, 2 * j), sh = rl_f8(XS, 2 * j + 1);                             \
++                _Pragma("unroll")                                                                         \
++                for (int h = 0; h < 2; ++h) {                                                             \
++                    const uint4 w = h == 0 ? w8.s0123 : w8.s4567;                                         \
++                    uint4 wl = w & 0x0F0F0F0Fu;                                                           \
++                    uint4 wh = (w >> 4) & 0x0F0F0F0Fu;                                                    \
++                    if (q5) {                                                                             \
++                        const uint4 qh = h == 0 ? qh8.s0123 : qh8.s4567;                                  \
++                        wl |= ((qh >> (2 * j)) & 0x01010101u) << 4;                                       \
++                        wh |= ((qh >> (2 * j + 1)) & 0x01010101u) << 4;                                   \
++                    }                                                                                     \
++                    const uint4 xl  = RLX4(X,  16 * j + 4 * h),  xh  = RLX4(X,  16 * j + 8 + 4 * h);      \
++                    const uint4 xl2 = RLX4(X2, 16 * j + 4 * h),  xh2 = RLX4(X2, 16 * j + 8 + 4 * h);      \
++                    const int il = dot4_us(wl, xl),  ih = dot4_us(wh, xh);                                \
++                    const int il2 = dot4_us(wl, xl2), ih2 = dot4_us(wh, xh2);                             \
++                    ACC[u * 8 + 2 * j + h] += d * (sc0 * (dl * (float)il + dl2 * (float)il2) + sc1 * (dh * (float)ih + dh2 * (float)ih2)) \
++                                            - dm * 0.5f * (m0 * sl + m1 * sh);                            \
++                }                                                                                         \
++            }                                                                                             \
++        }
++
++static inline float mv_q45_K_rl(
++    global const uchar * q, global const uchar * qhp, global const uchar * sp, global const half * dp, global const half * dmp,
++    const int q5, const ulong g0, const int nb,
++    global const char * xq, global const float * xd, global const float * xs, const ulong res) {
++    global const char  * xq2 = xq + res;
++    global const float * xd2 = xd + res / 32;
++    float acc[16];
++    #pragma unroll
++    for (int l = 0; l < 16; ++l) acc[l] = 0.f;
++    for (int ib0 = 0; ib0 < nb; ib0 += 2) {
++        #pragma unroll
++        for (int u = 0; u < 2; ++u) {
++            const int ib = ib0 + u;
++            RL_ACT45
++            RL45_BLOCK(q, qhp, sp, dp, dmp, g0, acc)
++        }
++    }
++    return rl_tree(acc);
++}
++
++// gate and up of a pair on one read of the activation; the epilogue is mv_q45_K_gu's
++static inline float mv_q45_K_gu_rl(
++    global const uchar * qg, global const uchar * qhg, global const uchar * sg, global const half * dg, global const half * dmg,
++    global const uchar * qu, global const uchar * qhu, global const uchar * su, global const half * du, global const half * dmu,
++    const int q5, const ulong g0, const int nb,
++    global const char * xq, global const float * xd, global const float * xs, const ulong res) {
++    global const char  * xq2 = xq + res;
++    global const float * xd2 = xd + res / 32;
++    float accg[16], accu[16];
++    #pragma unroll
++    for (int l = 0; l < 16; ++l) { accg[l] = 0.f; accu[l] = 0.f; }
++    for (int ib0 = 0; ib0 < nb; ib0 += 2) {
++        #pragma unroll
++        for (int u = 0; u < 2; ++u) {
++            const int ib = ib0 + u;
++            RL_ACT45
++            RL45_BLOCK(qg, qhg, sg, dg, dmg, g0, accg)
++            RL45_BLOCK(qu, qhu, su, du, dmu, g0, accu)
++        }
++    }
++    const float x0 = rl_tree(accg);
++    const float x1 = rl_tree(accu);
++    const float silu = x0 / (1.0f + exp(-x0));
++    return silu*x1;
++}
++
++// Q6_K's codes less their offset of 32, times the activation: dot(w - 32, x) = dot(w, x) - 32 sum(x), in integers
++// (the stored-order kernel takes the 32 off a byte before the product; the sum of x is the same for the 16 rows)
++static inline int rl_sum2(const uint2 x) {
++    int a = dot_acc_sat_4x8packed_us_int(0x01010101u, x.s0, 0);
++    return dot_acc_sat_4x8packed_us_int(0x01010101u, x.s1, a);
++}
++static inline int rl_dot2(const uint2 w, const uint2 x, const int sx) {
++    int a = dot_acc_sat_4x8packed_us_int(w.s0, x.s0, 0);
++    a = dot_acc_sat_4x8packed_us_int(w.s1, x.s1, a);
++    return a - 32 * sx;
++}
++
++static inline float mv_q6_K_rl(
++    global const uchar * ql, global const uchar * qhp, global const char * sp, global const half * dp,
++    const ulong g0, const int nb, global const char * xq, global const float * xd, const ulong res) {
++    global const char  * xq2 = xq + res;
++    global const float * xd2 = xd + res / 32;
++    float acc[16];
++    #pragma unroll
++    for (int l = 0; l < 16; ++l) acc[l] = 0.f;
++    for (int ib0 = 0; ib0 < nb; ib0 += 2) {
++        #pragma unroll
++        for (int u = 0; u < 2; ++u) {
++            const int ib = ib0 + u;
++            const ulong gb = g0 + (ulong)ib;
++            const uint4  X   = intel_sub_group_block_read_ui4((const global uint *)(xq  + ib * 256));
++            const uint4  Y   = intel_sub_group_block_read_ui4((const global uint *)(xq2 + ib * 256));
++            const float8 XD  = vload8(0, xd  + ib * 8);
++            const float8 XD2 = vload8(0, xd2 + ib * 8);
++            const uint4  sw4 = intel_sub_group_block_read_ui4((const global uint *)(sp + gb * 256));
++            const float  d   = (float)as_half(intel_sub_group_block_read_us((const global ushort *)dp + gb * 16));
++            #pragma unroll
++            for (int n = 0; n < 2; ++n) {
++                const uint8 A  = intel_sub_group_block_read_ui8((const global uint *)(ql + gb * 2048 + (2 * n) * 512));
++                const uint8 C  = intel_sub_group_block_read_ui8((const global uint *)(ql + gb * 2048 + (2 * n + 1) * 512));
++                const uint8 HB = intel_sub_group_block_read_ui8((const global uint *)(qhp + gb * 1024 + n * 512));
++                const uint2 sw = (uint2)(rl_u4(sw4, 2 * n), rl_u4(sw4, 2 * n + 1));
++                const float d0 = rl_f8(XD, 4 * n), d1 = rl_f8(XD, 4 * n + 1), d2 = rl_f8(XD, 4 * n + 2), d3 = rl_f8(XD, 4 * n + 3);
++                const float e0 = rl_f8(XD2, 4 * n), e1 = rl_f8(XD2, 4 * n + 1), e2 = rl_f8(XD2, 4 * n + 2), e3 = rl_f8(XD2, 4 * n + 3);
++                #pragma unroll
++                for (int m = 0; m < 4; ++m) {
++                    const int t0 = 8 * m;
++                    const int is = 8 * n + (t0 >> 4);
++                    const uint2 a  = (uint2)(rl_u8(A, 2 * m), rl_u8(A, 2 * m + 1));
++                    const uint2 c  = (uint2)(rl_u8(C, 2 * m), rl_u8(C, 2 * m + 1));
++                    const uint2 hb = (uint2)(rl_u8(HB, 2 * m), rl_u8(HB, 2 * m + 1));
++                    const uint2 w0 = (a & 0x0F0F0F0Fu)        | ((hb & 0x03030303u) << 4);
++                    const uint2 w1 = (c & 0x0F0F0F0Fu)        | (((hb >> 2) & 0x03030303u) << 4);
++                    const uint2 w2 = ((a >> 4) & 0x0F0F0F0Fu) | (((hb >> 4) & 0x03030303u) << 4);
++                    const uint2 w3 = ((c >> 4) & 0x0F0F0F0Fu) | (((hb >> 6) & 0x03030303u) << 4);
++                    const int sh = 8 * (is & 1);
++                    const float s0 = (float)(char)((sw.s0 >> sh) & 0xFF), s1 = (float)(char)((sw.s0 >> (sh + 16)) & 0xFF);
++                    const float s2 = (float)(char)((sw.s1 >> sh) & 0xFF), s3 = (float)(char)((sw.s1 >> (sh + 16)) & 0xFF);
++                    // word of the activation's 32-block 4n + k at t0: 8 (4n + k) + 2m
++                    const uint2 x0 = RLX2(X, 32 * n + 2 * m),      x1 = RLX2(X, 32 * n + 8 + 2 * m);
++                    const uint2 x2 = RLX2(X, 32 * n + 16 + 2 * m), x3 = RLX2(X, 32 * n + 24 + 2 * m);
++                    const uint2 y0 = RLX2(Y, 32 * n + 2 * m),      y1 = RLX2(Y, 32 * n + 8 + 2 * m);
++                    const uint2 y2 = RLX2(Y, 32 * n + 16 + 2 * m), y3 = RLX2(Y, 32 * n + 24 + 2 * m);
++                    const int i0 = rl_dot2(w0, x0, rl_sum2(x0)), i1 = rl_dot2(w1, x1, rl_sum2(x1));
++                    const int i2 = rl_dot2(w2, x2, rl_sum2(x2)), i3 = rl_dot2(w3, x3, rl_sum2(x3));
++                    const int k0 = rl_dot2(w0, y0, rl_sum2(y0)), k1 = rl_dot2(w1, y1, rl_sum2(y1));
++                    const int k2 = rl_dot2(w2, y2, rl_sum2(y2)), k3 = rl_dot2(w3, y3, rl_sum2(y3));
++                    acc[u * 8 + 4 * n + m] += d * (s0 * (d0 * (float)i0 + e0 * (float)k0) + s1 * (d1 * (float)i1 + e1 * (float)k1) +
++                                                   s2 * (d2 * (float)i2 + e2 * (float)k2) + s3 * (d3 * (float)i3 + e3 * (float)k3));
++                }
++            }
++        }
++    }
++    return rl_tree(acc);
++}
++
++// MUL_MAT_ID in the row-lane order: the argument lists are the stored-order kernels'; a sub-group is 16 rows
++#define ID_PROLOGUE_RL(FR)                                                                  \
++    const int first_row = (FR);                                                             \
++    if (first_row >= ne01) return;                                                          \
++    const int nb = ne00 / QK_K;                                                             \
++    const int k = get_group_id(2);                                                          \
++    const int i = k % n_used, t = k / n_used;                                               \
++    const int e = ((global const int *)((global const char *)ids + offi + t * nbi1))[i];    \
++    global float * out = (global float *)(dst + offd + t * nb2 + i * nb1);                  \
++    if (e < 0) {                                                                            \
++        intel_sub_group_block_write((global uint *)(out + first_row), 0u);                  \
++        return;                                                                             \
++    }                                                                                       \
++    const int col = (i % ne11) + t * ne11;                                                  \
++    const ulong g0 = ((((ulong)e * ne01) + first_row) >> 4) * nb;                           \
++    global const char * cxq = xq + (ulong)col * ne00;                                       \
++    global const float * cxd = xd + (ulong)col * (ne00 / 32);
++
++__attribute__((intel_reqd_sub_group_size(16)))
++kernel void kernel_mul_mv_id_q4_K_q8_1_rl(
++    global const uchar * q, global const uchar * s, global const half * d, global const half * dm,
++    global const char * xq, global const float * xd, global const float * xs,
++    global const char * ids, ulong offi, ulong nbi1, int n_used, int ne11,
++    global char * dst, ulong offd, ulong nb1, ulong nb2, int ne00, int ne01, ulong res) {
++    ID_PROLOGUE_RL((int)get_group_id(0) * 16)
++    const float y = mv_q45_K_rl(q, q, s, d, dm, 0, g0, nb, cxq, cxd, xs + (ulong)col * (ne00 / 32), res);
++    intel_sub_group_block_write((global uint *)(out + first_row), as_uint(y));
++}
++
++__attribute__((intel_reqd_sub_group_size(16)))
++kernel void kernel_mul_mv_id_q5_K_q8_1_rl(
++    global const uchar * q, global const uchar * qh, global const uchar * s, global const half * d, global const half * dm,
++    global const char * xq, global const float * xd, global const float * xs,
++    global const char * ids, ulong offi, ulong nbi1, int n_used, int ne11,
++    global char * dst, ulong offd, ulong nb1, ulong nb2, int ne00, int ne01, ulong res) {
++    ID_PROLOGUE_RL((int)get_group_id(0) * 16)
++    const float y = mv_q45_K_rl(q, qh, s, d, dm, 1, g0, nb, cxq, cxd, xs + (ulong)col * (ne00 / 32), res);
++    intel_sub_group_block_write((global uint *)(out + first_row), as_uint(y));
++}
++
++__attribute__((intel_reqd_sub_group_size(16)))
++kernel void kernel_mul_mv_id_q6_K_q8_1_rl(
++    global const uchar * ql, global const uchar * qh, global const char * s, global const half * d,
++    global const char * xq, global const float * xd,
++    global const char * ids, ulong offi, ulong nbi1, int n_used, int ne11,
++    global char * dst, ulong offd, ulong nb1, ulong nb2, int ne00, int ne01, ulong res) {
++    ID_PROLOGUE_RL((int)get_group_id(0) * 16)
++    const float y = mv_q6_K_rl(ql, qh, s, d, g0, nb, cxq, cxd, res);
++    intel_sub_group_block_write((global uint *)(out + first_row), as_uint(y));
++}
++
++// gate, up and SwiGLU of a pair; with do_q a work-group is two sub-groups = one block of 32 values of column i
++// of the down product's activation, quantized by sub-group 0 with kernel_quantize_q8_1_sg's statements (QSG 16)
++#define KQ_GU_QUANT_RL                                                                                \
++    if (do_q) {                                                                                       \
++        const int lane = get_sub_group_local_id();                                                    \
++        lv[get_sub_group_id() * 16 + lane] = y;                                                       \
++        barrier(CLK_LOCAL_MEM_FENCE);                                                                 \
++        if (get_sub_group_id() == 0) {                                                                \
++            const int b = i * (ne01 / 32) + first_row / 32;                                           \
++            const int n = n2;                                                                         \
++            float v[2];                                                                               \
++            float amax = 0.f, sum = 0.f;                                                              \
++            _Pragma("unroll")                                                                         \
++            for (int i = 0; i < 2; ++i) {                                                             \
++                v[i] = lv[i * 16 + lane];                                                             \
++                amax = fmax(amax, fabs(v[i]));                                                        \
++                sum += v[i];                                                                          \
++            }                                                                                         \
++            amax = sub_group_reduce_max(amax);                                                        \
++            sum  = sub_group_reduce_add(sum);                                                         \
++            const float d = amax / 127.f;                                                             \
++            const float id = d > 0.f ? 1.f / d : 0.f;                                                 \
++            char q[2];                                                                                \
++            float rmax = 0.f;                                                                         \
++            _Pragma("unroll")                                                                         \
++            for (int i = 0; i < 2; ++i) {                                                             \
++                q[i] = convert_char_sat_rte(v[i] * id);                                               \
++                xq2[b * 32 + i * 16 + lane] = q[i];                                                   \
++                rmax = fmax(rmax, fabs(v[i] - d * (float)q[i]));                                      \
++            }                                                                                         \
++            rmax = sub_group_reduce_max(rmax);                                                        \
++            const float d2 = rmax / 127.f;                                                            \
++            const float id2 = d2 > 0.f ? 1.f / d2 : 0.f;                                              \
++            _Pragma("unroll")                                                                         \
++            for (int i = 0; i < 2; ++i) xq2[n + b * 32 + i * 16 + lane] = convert_char_sat_rte((v[i] - d * (float)q[i]) * id2); \
++            if (lane == 0) {                                                                          \
++                xd2[b] = d;                                                                           \
++                xd2[n / 32 + b] = d2;                                                                 \
++                xs2[b] = sum;                                                                         \
++            }                                                                                         \
++        }                                                                                             \
++    }
++
++__attribute__((intel_reqd_sub_group_size(16)))
++kernel void kernel_mul_mv_id_gu_q4_K_q8_1_rl(
++    global const uchar * qg, global const uchar * sg, global const half * dg, global const half * dmg,
++    global const uchar * qu, global const uchar * su, global const half * du, global const half * dmu,
++    global const char * xq, global const float * xd, global const float * xs,
++    global const char * ids, ulong offi, ulong nbi1, int n_used, int ne11,
++    global char * dst, ulong offd, ulong nb1, ulong nb2, int ne00, int ne01, ulong res,
++    global char * xq2, global float * xd2, global float * xs2, int n2, int do_q) {
++    local float lv[32];
++    ID_PROLOGUE_RL(((int)get_group_id(0) * (int)get_local_size(1) + (int)get_sub_group_id()) * 16)
++    const float y = mv_q45_K_gu_rl(qg, qg, sg, dg, dmg, qu, qu, su, du, dmu, 0, g0, nb, cxq, cxd, xs + (ulong)col * (ne00 / 32), res);
++    intel_sub_group_block_write((global uint *)(out + first_row), as_uint(y));
++    KQ_GU_QUANT_RL
++}
++
++__attribute__((intel_reqd_sub_group_size(16)))
++kernel void kernel_mul_mv_id_gu_q5_K_q8_1_rl(
++    global const uchar * qg, global const uchar * qhg, global const uchar * sg, global const half * dg, global const half * dmg,
++    global const uchar * qu, global const uchar * qhu, global const uchar * su, global const half * du, global const half * dmu,
++    global const char * xq, global const float * xd, global const float * xs,
++    global const char * ids, ulong offi, ulong nbi1, int n_used, int ne11,
++    global char * dst, ulong offd, ulong nb1, ulong nb2, int ne00, int ne01, ulong res,
++    global char * xq2, global float * xd2, global float * xs2, int n2, int do_q) {
++    local float lv[32];
++    ID_PROLOGUE_RL(((int)get_group_id(0) * (int)get_local_size(1) + (int)get_sub_group_id()) * 16)
++    const float y = mv_q45_K_gu_rl(qg, qhg, sg, dg, dmg, qu, qhu, su, du, dmu, 1, g0, nb, cxq, cxd, xs + (ulong)col * (ne00 / 32), res);
++    intel_sub_group_block_write((global uint *)(out + first_row), as_uint(y));
++    KQ_GU_QUANT_RL
++}
++
++// the down product and the weighted sum over the experts (kernel_mul_mv_id_q*_K_q8_1_red's work-group: the n_used
++// slots of the same rows; here 16 rows a sub-group, and every lane of the slot-0 sub-group combines its row). A
++// skipped slot (e < 0) runs expert 0's product and stores zeros: no branch around the product, so its loads stay
++// one message for the sub-group
++#define ID_PROLOGUE_RL_RED                                                                  \
++    const int first_row = (int)get_group_id(0) * 16;                                        \
++    const int nb = ne00 / QK_K;                                                             \
++    const int i = (int)get_local_id(2);                                                     \
++    const int e = ((global const int *)((global const char *)ids + offi))[i];               \
++    const int col = i % ne11;                                                               \
++    const ulong g0 = ((((ulong)(e < 0 ? 0 : e) * ne01) + first_row) >> 4) * nb;             \
++    global const char * cxq = xq + (ulong)col * ne00;                                       \
++    global const float * cxd = xd + (ulong)col * (ne00 / 32);                               \
++    global float * out = (global float *)(dst + offd + i * nb1);
++
++#define ID_EPILOGUE_RL_RED                                                                  \
++    intel_sub_group_block_write((global uint *)(out + first_row), e < 0 ? 0u : as_uint(y)); \
++    barrier(CLK_GLOBAL_MEM_FENCE);                                                          \
++    if (i == 0) {                                                                           \
++        const int rl = get_sub_group_local_id();                                            \
++        global const float * E = (global const float *)(dst + offd) + first_row + rl;       \
++        global const float * W = (global const float *)(wbuf + offw);                       \
++        float acc = 0.0f;                                                                   \
++        for (int se = 0; se < n_used; ++se) {                                               \
++            acc = mad(E[(uint)se * e1], W[(uint)se * w1], acc);                             \
++        }                                                                                   \
++        ((global float *)(fin + offf))[first_row + rl] = acc;                               \
++    }
++
++__attribute__((intel_reqd_sub_group_size(16)))
++kernel void kernel_mul_mv_id_q4_K_q8_1_rl_red(
++    global const uchar * q, global const uchar * s, global const half * d, global const half * dm,
++    global const char * xq, global const float * xd, global const float * xs,
++    global const char * ids, ulong offi, ulong nbi1, int n_used, int ne11,
++    global char * dst, ulong offd, ulong nb1, ulong nb2, int ne00, int ne01, ulong res,
++    global const char * wbuf, ulong offw, uint w1, uint e1, global char * fin, ulong offf) {
++    ID_PROLOGUE_RL_RED
++    const float y = mv_q45_K_rl(q, q, s, d, dm, 0, g0, nb, cxq, cxd, xs + (ulong)col * (ne00 / 32), res);
++    ID_EPILOGUE_RL_RED
++}
++
++__attribute__((intel_reqd_sub_group_size(16)))
++kernel void kernel_mul_mv_id_q5_K_q8_1_rl_red(
++    global const uchar * q, global const uchar * qh, global const uchar * s, global const half * d, global const half * dm,
++    global const char * xq, global const float * xd, global const float * xs,
++    global const char * ids, ulong offi, ulong nbi1, int n_used, int ne11,
++    global char * dst, ulong offd, ulong nb1, ulong nb2, int ne00, int ne01, ulong res,
++    global const char * wbuf, ulong offw, uint w1, uint e1, global char * fin, ulong offf) {
++    ID_PROLOGUE_RL_RED
++    const float y = mv_q45_K_rl(q, qh, s, d, dm, 1, g0, nb, cxq, cxd, xs + (ulong)col * (ne00 / 32), res);
++    ID_EPILOGUE_RL_RED
++}
++
++__attribute__((intel_reqd_sub_group_size(16)))
++kernel void kernel_mul_mv_id_q6_K_q8_1_rl_red(
++    global const uchar * ql, global const uchar * qh, global const char * s, global const half * d,
++    global const char * xq, global const float * xd,
++    global const char * ids, ulong offi, ulong nbi1, int n_used, int ne11,
++    global char * dst, ulong offd, ulong nb1, ulong nb2, int ne00, int ne01, ulong res,
++    global const char * wbuf, ulong offw, uint w1, uint e1, global char * fin, ulong offf) {
++    ID_PROLOGUE_RL_RED
++    const float y = mv_q6_K_rl(ql, qh, s, d, g0, nb, cxq, cxd, res);
++    ID_EPILOGUE_RL_RED
++}
++
++// The reorder itself, a plane at a time: unit `gid` of the stored order (row R = gid / (nb * nw), block and unit
++// below it) and its place in the row-lane order. inv = 0: dst is the row-lane order; inv = 1: dst is the stored
++// order again. rl0 / st0: where the units start on the row-lane / the stored side (a check's scratch takes single
++// experts out of a tensor).
++#define RL_PERM_BODY                                                                        \
++    const ulong gid = get_global_id(0);                                                     \
++    if (gid >= n_units) return;                                                             \
++    const ulong per_row = (ulong)nb * nw;                                                   \
++    const ulong R = gid / per_row, rem = gid % per_row;                                     \
++    const ulong ib = rem / nw, w = rem % nw;                                                \
++    const ulong rl = ((((R >> 4) * nb + ib) * nw + w) << 4) + (R & 15);                     \
++    if (inv) dst[gid + st0] = src[rl + rl0]; else dst[rl + rl0] = src[gid + st0];
++
++kernel void kernel_kq_rl_perm_ui(global const uint * src, global uint * dst, ulong n_units, int nb, int nw, int inv,
++                                 ulong rl0, ulong st0) {
++    RL_PERM_BODY
++}
++kernel void kernel_kq_rl_perm_us(global const ushort * src, global ushort * dst, ulong n_units, int nb, int nw, int inv,
++                                 ulong rl0, ulong st0) {
++    RL_PERM_BODY
++}
++#endif // KQ_RL
+-- 
+2.39.5
+

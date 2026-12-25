@@ -1,0 +1,459 @@
+0508: opencl: the expert gate and up products and their SwiGLU in one launch (moe_gu)
+
+GGML_OPENCL_FUSE_MOE_GU=1 (off here); Q4_K and Q5_K, one token. Op case MOE_GU (whole graph).
+Measured: 1660 -> 1596 launches a step, 10747 -> 10664 us device, same text.
+
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl-fusions.h b/ggml/src/ggml-opencl/ggml-opencl-fusions.h
+index 5d8219f..5e29aac 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl-fusions.h
++++ b/ggml/src/ggml-opencl/ggml-opencl-fusions.h
+@@ -16,7 +16,7 @@
+ 
+ #include <cstdlib>
+ 
+-#define GGML_CL_FUSION_COUNT 30
++#define GGML_CL_FUSION_COUNT 31
+ 
+ struct ggml_cl_fusion_desc {
+     const char * name;
+@@ -47,6 +47,8 @@ struct ggml_cl_fusion_facts {
+     bool         off_hc_post_norm, nok_hc_post_norm;
+     bool         off_mv_pair, nok_mv_pair;   // 0497: two q8_0 products of one activation column in one launch
+     bool         off_mv_pair_glu, nok_mv_pair_glu;   // 0498: the pair and its SwiGLU in one launch
++    const char * env_moe_gu;   // getenv("GGML_OPENCL_FUSE_MOE_GU"), NULL unset
++    bool         nok_moe_gu;   // its program is not built
+ };
+ 
+ struct ggml_cl_fusion_verdict {
+@@ -87,6 +89,7 @@ static const ggml_cl_fusion_desc ggml_cl_fusion_descs[GGML_CL_FUSION_COUNT] = {
+     { "hc_post_norm", "[[\"SIGMOID\",\"SCALE\",\"DSV4_HC_POST\",\"RMS_NORM\",\"MUL\"]]", "GGML_OPENCL_FUSE_HC_POST_NORM (default on; 0 turns it off)" },
+     { "mv_pair", "[[\"MUL_MAT\",\"MUL_MAT\"]]", "GGML_OPENCL_FUSE_MV_PAIR (default on; 0 turns it off)" },
+     { "mv_pair_glu", "[[\"MUL_MAT\",\"MUL_MAT\",\"SWIGLU\"]]", "GGML_OPENCL_FUSE_MV_PAIR_GLU (default on; 0 turns it off)" },
++    { "moe_gu", "[[\"MUL_MAT_ID\",\"MUL_MAT_ID\",\"SWIGLU\"]]", "GGML_OPENCL_FUSE_MOE_GU (default on; 0 turns it off)" },
+ };
+ 
+ static inline const ggml_cl_fusion_desc * ggml_cl_fusion_table(void) {
+@@ -226,6 +229,10 @@ static inline ggml_cl_fusion_verdict ggml_cl_fusion_state(int id, const ggml_cl_
+             off  = f->off_mv_pair_glu ? "switched off by GGML_OPENCL_FUSE_MV_PAIR_GLU" : nullptr;
+             down = f->nok_mv_pair_glu ? "path=fallback reason=not-built what=mv_pair_glu" : nullptr;
+             break;
++        case 30:  // moe_gu: the expert gate and up products and their SwiGLU in one launch
++            off  = f->env_moe_gu != nullptr && std::atoi(f->env_moe_gu) == 0 ? "switched off by GGML_OPENCL_FUSE_MOE_GU" : nullptr;
++            down = f->nok_moe_gu ? "path=fallback reason=not-built what=moe_gu" : nullptr;
++            break;
+         default:  // 5 norm_mul_add, 6 group_norm_mul_add, 13 rms_norm_mul: only GGML_OPENCL_DISABLE_FUSION
+             break;
+     }
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 5a9351c..7a17e79 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -2069,6 +2069,10 @@ struct ggml_backend_opencl_context {
+     // round 3: the expert matvec's second build (GGML_OPENCL_KQ_ID_NSG sub-groups a work-group,
+     // GGML_OPENCL_KQ_ID_BLOCKREAD=1 block reads): Q4_K, Q5_K, Q6_K; null without the knobs
+     cl_kernel kernel_mul_mv_id_kq_q8_1_alt[3] = {};
++    // round 3: gate + up + SwiGLU of a decode step's experts in one launch (GGML_OPENCL_FUSE_MOE_GU): Q4_K, Q5_K
++    cl_kernel kernel_mul_mv_id_gu_kq_q8_1[2] = {};
++    int kq_gu_nsg = 4;
++    int kq_gu_br  = 0;
+     int kq_id_alt_nsg = 4;
+     int kq_id_alt_br = 0;
+     // the request of the node loop to the flat q8_0 arm: the DSV4_HC_PRE node the product feeds
+@@ -5341,6 +5345,29 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                         GGML_LOG_WARN("ggml_opencl: the expert matvec's second build failed; the first build's kernels stay\n");
+                     }
+                 }
++                // gate + up + SwiGLU in one launch: GGML_OPENCL_FUSE_MOE_GU=1 (its own build, the knobs above apply)
++                const char * gu_env = getenv("GGML_OPENCL_FUSE_MOE_GU");
++                if (gu_env != nullptr && atoi(gu_env) != 0) {
++                    const char * go_env = getenv("GGML_OPENCL_MOE_GU_OPTS");
++                    const std::string opts = compile_opts + " -DN_DST=" + std::to_string(backend_ctx->kq_q8_1_ndst) +
++                        " -DN_SIMDGROUP=4 -DNCOLS=1 -DQSG=" + std::to_string(sg8 ? 8 : 16) + " -DID_NSG=" + std::to_string(nsg) +
++                        (br ? " -DKQ_BR=1" : "") + " -DKQ_GU=1" + (go_env != nullptr ? std::string(" ") + go_env : std::string());
++                    cl_program gprog = build_program_from_source_optional(backend_ctx, kernel_src.c_str(), opts);
++                    if (gprog != nullptr) {
++                        const char * gu_n[2] = { "kernel_mul_mv_id_gu_q4_K_q8_1", "kernel_mul_mv_id_gu_q5_K_q8_1" };
++                        for (int i = 0; i < 2; ++i) {
++                            cl_int eg = CL_SUCCESS;
++                            backend_ctx->kernel_mul_mv_id_gu_kq_q8_1[i] = clCreateKernel(gprog, gu_n[i], &eg);
++                            if (eg != CL_SUCCESS) backend_ctx->kernel_mul_mv_id_gu_kq_q8_1[i] = nullptr;
++                        }
++                        backend_ctx->kq_gu_nsg = nsg;
++                        backend_ctx->kq_gu_br  = br;
++                        CL_CHECK(clReleaseProgram(gprog));
++                        GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT_ID path=moe_gu nsg=%d blockread=%d\n", nsg, br);
++                    } else {
++                        GGML_LOG_WARN("ggml_opencl: the gate + up + SwiGLU expert kernel is not built; the three launches stay\n");
++                    }
++                }
+             }
+             // the IQ types' matvec, the same builds
+             {
+@@ -17207,6 +17234,9 @@ static void ggml_cl_scale_act_fused(ggml_backend_t backend, ggml_cgraph * cgraph
+     backend_ctx->enqueue_ndrange_kernel(k, 1, gws, lws, d);
+ }
+ 
++// round 3: MUL_MAT_ID (gate) -> MUL_MAT_ID (up) -> SWIGLU of a decode step's experts in one launch; false: not taken
++static bool ggml_cl_moe_gu_fused(ggml_backend_t backend, const ggml_cgraph * cgraph, int i);
++
+ // ---- three more fusions of the Qwen4 decode step (hyper-connection site and shared expert) ----
+ static bool ggml_cl_fuse_env_on(const char * name) {
+     const char * e = getenv(name);
+@@ -18193,6 +18223,8 @@ static ggml_cl_fusion_facts ggml_cl_fusion_facts_of(const ggml_backend_opencl_co
+     f.nok_mv_pair           = backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit2 == nullptr;
+     f.off_mv_pair_glu       = !ggml_cl_fuse_env_on("GGML_OPENCL_FUSE_MV_PAIR_GLU");
+     f.nok_mv_pair_glu       = backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_glu == nullptr;
++    f.env_moe_gu            = getenv("GGML_OPENCL_FUSE_MOE_GU");
++    f.nok_moe_gu            = backend_ctx->kernel_mul_mv_id_gu_kq_q8_1[0] == nullptr || backend_ctx->kernel_mul_mv_id_gu_kq_q8_1[1] == nullptr;
+     return f;
+ }
+ 
+@@ -18718,6 +18750,14 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+             continue;
+         }
+ 
++        if (!backend_ctx->disable_fusion && node->op == GGML_OP_MUL_MAT_ID) {
++            if (ggml_cl_moe_gu_fused(backend, cgraph, i)) {
++                if (ggml_cl_fuse_debug()) { GGML_LOG_INFO("ggml_opencl: fuse=moe_gu node=%d rows=%d\n", i, (int) node->ne[0]); }
++                ggml_cl_ftrace_fused(backend_ctx, i, i + 2, "moe_gu");
++                i += 2;
++                continue;
++            }
++        }
+         if (!backend_ctx->disable_fusion && node->op == GGML_OP_MUL_MAT) {
+             if (ggml_opencl_can_fuse_mv_scale_act(backend_ctx, cgraph, i)) {
+                 backend_ctx->mv_epi_on     = true;
+@@ -55437,6 +55477,113 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
+ }
+ #endif // GGML_OPENCL_SOA_Q
+ 
++// round 3: the experts' gate and up products and their SwiGLU in one launch (kernel_mul_mv_id_gu_*_q8_1).
++// Taken for a decode step only: one token, Q4_K or Q5_K experts of one type in both tensors, the same
++// activation and ids, plain weights on the card (no expert cache, no bank), no scale or precision
++// attributes that differ. Everything else runs the three launches. GGML_OPENCL_FUSE_MOE_GU=1 turns it on.
++static bool ggml_cl_moe_gu_fused(ggml_backend_t backend, const ggml_cgraph * cgraph, int i) {
++#ifdef GGML_OPENCL_SOA_Q
++    ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *) backend->context;
++    if ((backend_ctx->kernel_mul_mv_id_gu_kq_q8_1[0] == nullptr && backend_ctx->kernel_mul_mv_id_gu_kq_q8_1[1] == nullptr) ||
++        i + 2 >= cgraph->n_nodes) {
++        return false;
++    }
++    ggml_tensor * g = cgraph->nodes[i], * u = cgraph->nodes[i + 1], * sw = cgraph->nodes[i + 2];
++    if (g->op != GGML_OP_MUL_MAT_ID || u->op != GGML_OP_MUL_MAT_ID || sw->op != GGML_OP_GLU ||
++        ggml_get_glu_op(sw) != GGML_GLU_OP_SWIGLU || sw->src[0] != g || sw->src[1] != u) {
++        return false;
++    }
++    const ggml_tensor * wg = g->src[0], * wu = u->src[0], * x = g->src[1], * ids = g->src[2];
++    if (u->src[1] != x || u->src[2] != ids || wg->type != wu->type || wg == wu) {
++        return false;
++    }
++    const int gi = wg->type == GGML_TYPE_Q4_K ? 0 : wg->type == GGML_TYPE_Q5_K ? 1 : -1;
++    if (gi < 0 || backend_ctx->kernel_mul_mv_id_gu_kq_q8_1[gi] == nullptr || backend_ctx->kernel_kq_quantize_q8_1 == nullptr ||
++        backend_ctx->kernel_mul_mv_id_kq_q8_1[gi] == nullptr) {
++        return false;
++    }
++    if (x->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 || g->type != GGML_TYPE_F32 || u->type != GGML_TYPE_F32 ||
++        sw->type != GGML_TYPE_F32) {
++        return false;
++    }
++    for (int k = 0; k < 2; ++k) {
++        if (ggml_get_src_scale(g, k) != nullptr || ggml_get_src_scale(u, k) != nullptr) {
++            return false;
++        }
++    }
++    if (ggml_prec_get_src(g, 1) != ggml_prec_get_src(u, 1) || ggml_prec_get_src(g, 1) == GGML_PREC_BF16 ||
++        ggml_prec_get_src(g, 1) == GGML_PREC_F32) {
++        return false;
++    }
++    const int ne00 = (int) wg->ne[0], ne01 = (int) wg->ne[1], n_expert = (int) wg->ne[2];
++    const int ne11 = (int) x->ne[1], ne12 = (int) x->ne[2];
++    const int n_used = (int) ids->ne[0], n_tok = (int) ids->ne[1];
++    if (n_tok != 1 || ne12 != 1 || x->ne[3] != 1 || wg->ne[3] != 1 || !ggml_are_same_shape(wg, wu) || n_expert < n_used ||
++        ne00 % 512 != 0 || ne01 % 4 != 0 || (ne11 != 1 && ne11 != n_used) ||
++        wg->view_src != nullptr || wu->view_src != nullptr || wg->view_offs != 0 || wu->view_offs != 0 ||
++        !ggml_is_contiguous(wg) || !ggml_is_contiguous(wu) || !ggml_is_contiguous(x) || !ggml_is_contiguous(sw) ||
++        !ggml_are_same_shape(sw, g) || !ggml_are_same_shape(g, u) || sw->nb[0] != sizeof(float) ||
++        g->ne[0] != ne01 || g->ne[1] != n_used) {
++        return false;
++    }
++    for (const ggml_tensor * w : { wg, wu }) {
++        const char * nm = w->name;
++        const size_t ln = strlen(nm);
++        if ((ln > 6 && strcmp(nm + ln - 6, ".slots") == 0) || (ln > 5 && strcmp(nm + ln - 5, ".bank") == 0) ||
++            w->buffer == nullptr || ((ggml_backend_opencl_buffer_context *) w->buffer->context)->usm != nullptr ||
++            w->extra == nullptr) {
++            return false;
++        }
++    }
++    static const enum ggml_op gu_ops[3] = { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU };
++    const int gu_outs[1] = { i + 2 };
++    if (!ggml_can_fuse_subgraph(cgraph, i, 3, gu_ops, gu_outs, 1)) {
++        return false;
++    }
++    if (ggml_cl_tensors_overlap(sw, x) || ggml_cl_tensors_overlap(sw, ids)) {
++        return false;
++    }
++    ggml_tensor_extra_cl * extra2 = (ggml_tensor_extra_cl *) ids->extra;
++    ggml_tensor_extra_cl * extrad = (ggml_tensor_extra_cl *) sw->extra;
++    const cl_ulong offseti = extra2->offset + ids->view_offs;
++    const cl_ulong offsetd = extrad->offset + sw->view_offs;
++    const cl_ulong nbi1 = ids->nb[1];
++    const cl_ulong nb1  = sw->nb[1];
++    const cl_ulong nb2  = sw->nb[2];
++    const int n_vals = ne00 * ne11 * ne12;
++    ggml_cl_kq_quantize_src1(backend_ctx, x, n_vals, sw);
++    cl_kernel kernel = backend_ctx->kernel_mul_mv_id_gu_kq_q8_1[gi];
++    cl_uint a = 0;
++    ggml_cl_kq_weight_args(kernel, wg, a);
++    ggml_cl_kq_weight_args(kernel, wu, a);
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &backend_ctx->prealloc_kq_xq.buffer));
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &backend_ctx->prealloc_kq_xd.buffer));
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), &backend_ctx->prealloc_kq_xs.buffer));
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &extra2->data_device));
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &offseti));
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &nbi1));
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &n_used));
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &ne11));
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &extrad->data_device));
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &offsetd));
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &nb1));
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &nb2));
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &ne00));
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &ne01));
++    const cl_ulong res = (cl_ulong) n_vals;
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &res));
++    const int nsg = backend_ctx->kq_gu_nsg;
++    const int rows_per_wg = backend_ctx->kq_q8_1_ndst * nsg;
++    size_t global_work_size[] = { (size_t) CEIL_DIV(ne01, rows_per_wg) * 16, (size_t) nsg, (size_t) n_used * n_tok };
++    size_t local_work_size[]  = { 16, (size_t) nsg, 1 };
++    backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, sw);
++    return true;
++#else
++    GGML_UNUSED(backend); GGML_UNUSED(cgraph); GGML_UNUSED(i);
++    return false;
++#endif
++}
++
+ #ifdef GGML_OPENCL_SOA_Q
+ // 0156: Q8_0's MUL_MAT_ID at a decode batch. The generic flat kernel below does a float dot
+ // per value with the f32 activation; a decode token's top-8 pairs take the IQ types' form:
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl b/ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl
+index dbb7cff..bf79ae4 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl
+@@ -417,3 +417,112 @@ kernel void kernel_mul_mv_id_q6_K_q8_1(
+     ID_PROLOGUE
+     mv_q6_K(ql, qh, s, d, blk0, nb, first_row, ne01, cxq, cxd, out, 0, res);
+ }
++
++#ifdef KQ_GU
++// ---- the expert gate and up products of one (slot, token) pair and their SwiGLU in one launch ----
++// Two MUL_MAT_ID on the same activation and ids, then SWIGLU: a sub-group takes N_DST rows of both weight
++// tensors, reads the quantized activation once a step for both, and lane 0 stores silu(gate) * up. The
++// per-row arithmetic is mv_q45_K's, statement for statement, and the epilogue is kernel_swiglu's.
++#define KQ45_GU_ROWS(Q, QH, S, D, DM, ACC)                                                            \
++        _Pragma("unroll")                                                                             \
++        for (int r = 0; r < N_DST; ++r) {                                                             \
++            if (first_row + r >= ne01) break;                                                         \
++            const ulong b = blk0 + (ulong)r * nb + ib;                                                \
++            KQ45_GU_W(Q)                                                                              \
++            uint4 wl = w & 0x0F0F0F0Fu;                                                               \
++            uint4 wh = (w >> 4) & 0x0F0F0F0Fu;                                                        \
++            if (q5) {                                                                                 \
++                KQ45_GU_QH(QH)                                                                        \
++                wl |= ((qh >> (2 * j)) & 0x01010101u) << 4;                                           \
++                wh |= ((qh >> (2 * j + 1)) & 0x01010101u) << 4;                                       \
++            }                                                                                         \
++            float sc0, m0, sc1, m1;                                                                   \
++            scale_min_pair((S) + b * 12, j, &sc0, &m0, &sc1, &m1);                                    \
++            const float d  = vload_half(0, (D) + b);                                                  \
++            const float dm = vload_half(0, (DM) + b);                                                 \
++            const int il = dot4_us(wl, xl),  ih = dot4_us(wh, xh);                                    \
++            const int il2 = dot4_us(wl, xl2), ih2 = dot4_us(wh, xh2);                                 \
++            ACC[r] += d * (sc0 * (dl * (float)il + dl2 * (float)il2) + sc1 * (dh * (float)ih + dh2 * (float)ih2)) \
++                    - dm * 0.5f * (m0 * sl + m1 * sh);                                                \
++        }
++#ifdef KQ_BR
++#define KQ45_GU_W(Q)                                                                                  \
++            const ulong bu  = blk0 + (ulong)r * nb + ib0;                                             \
++            const ulong wa  = intel_sub_group_block_read_ul((const global ulong *)((Q) + bu * 128));  \
++            const ulong wb  = intel_sub_group_block_read_ul((const global ulong *)((Q) + bu * 128 + 128)); \
++            const uint  si  = (uint)(2 * lane) & 15u;                                                 \
++            const ulong wlo = lane < 8 ? sub_group_shuffle(wa, si) : sub_group_shuffle(wb, si);       \
++            const ulong whi = lane < 8 ? sub_group_shuffle(wa, si + 1) : sub_group_shuffle(wb, si + 1); \
++            const uint4 w   = (uint4)((uint)wlo, (uint)(wlo >> 32), (uint)whi, (uint)(whi >> 32));
++#define KQ45_GU_QH(QH)                                                                                \
++                const uint  qa = intel_sub_group_block_read((const global uint *)((QH) + bu * 32));   \
++                const uint  qi = (uint)(8 * (lane >> 3) + 4 * h);                                     \
++                const uint4 qh = (uint4)(sub_group_shuffle(qa, qi), sub_group_shuffle(qa, qi + 1), sub_group_shuffle(qa, qi + 2), sub_group_shuffle(qa, qi + 3));
++#else
++#define KQ45_GU_W(Q)  const uint4 w = vload4(0, (global const uint *)((Q) + b * 128 + 16 * p));
++#define KQ45_GU_QH(QH) const uint4 qh = vload4(0, (global const uint *)((QH) + b * 32 + 16 * h));
++#endif
++
++static inline void mv_q45_K_gu(
++    global const uchar * qg, global const uchar * qhg, global const uchar * sg, global const half * dg, global const half * dmg,
++    global const uchar * qu, global const uchar * qhu, global const uchar * su, global const half * du, global const half * dmu,
++    const int q5, ulong blk0, int nb, int first_row, int ne01,
++    global const char * xq, global const float * xd, global const float * xs, global float * out, ulong res) {
++    const int lane = get_sub_group_local_id();
++    const int p = lane & 7, j = p >> 1, h = p & 1;
++    global const char  * xq2 = xq + res;       // the residual codes and scales
++    global const float * xd2 = xd + res / 32;
++
++    float accg[N_DST], accu[N_DST];
++    #pragma unroll
++    for (int r = 0; r < N_DST; ++r) { accg[r] = 0.f; accu[r] = 0.f; }
++
++#ifdef KQ_BR
++    for (int ib0 = 0, ib = lane >> 3; ib0 < nb; ib0 += 2, ib += 2) {
++#else
++    for (int ib = lane >> 3; ib < nb; ib += 2) {
++#endif
++        const int b32lo = ib * 8 + 2 * j, b32hi = b32lo + 1;
++        const uint4 xl  = vload4(0, (global const uint *)(xq + b32lo * 32 + 16 * h));
++        const uint4 xh  = vload4(0, (global const uint *)(xq + b32hi * 32 + 16 * h));
++        const uint4 xl2 = vload4(0, (global const uint *)(xq2 + b32lo * 32 + 16 * h));
++        const uint4 xh2 = vload4(0, (global const uint *)(xq2 + b32hi * 32 + 16 * h));
++        const float dl = xd[b32lo], dh = xd[b32hi];
++        const float dl2 = xd2[b32lo], dh2 = xd2[b32hi];
++        const float sl = xs[b32lo], sh = xs[b32hi];
++        KQ45_GU_ROWS(qg, qhg, sg, dg, dmg, accg)
++        KQ45_GU_ROWS(qu, qhu, su, du, dmu, accu)
++    }
++    #pragma unroll
++    for (int r = 0; r < N_DST; ++r) {
++        const float x0 = sub_group_reduce_add(accg[r]);
++        const float x1 = sub_group_reduce_add(accu[r]);
++        if (lane == 0 && first_row + r < ne01) {
++            const float silu = x0 / (1.0f + exp(-x0));
++            out[first_row + r] = silu*x1;
++        }
++    }
++}
++
++__attribute__((intel_reqd_sub_group_size(16)))
++kernel void kernel_mul_mv_id_gu_q4_K_q8_1(
++    global const uchar * qg, global const uchar * sg, global const half * dg, global const half * dmg,
++    global const uchar * qu, global const uchar * su, global const half * du, global const half * dmu,
++    global const char * xq, global const float * xd, global const float * xs,
++    global const char * ids, ulong offi, ulong nbi1, int n_used, int ne11,
++    global char * dst, ulong offd, ulong nb1, ulong nb2, int ne00, int ne01, ulong res) {
++    ID_PROLOGUE
++    mv_q45_K_gu(qg, qg, sg, dg, dmg, qu, qu, su, du, dmu, 0, blk0, nb, first_row, ne01, cxq, cxd, xs + (ulong)col * (ne00 / 32), out, res);
++}
++
++__attribute__((intel_reqd_sub_group_size(16)))
++kernel void kernel_mul_mv_id_gu_q5_K_q8_1(
++    global const uchar * qg, global const uchar * qhg, global const uchar * sg, global const half * dg, global const half * dmg,
++    global const uchar * qu, global const uchar * qhu, global const uchar * su, global const half * du, global const half * dmu,
++    global const char * xq, global const float * xd, global const float * xs,
++    global const char * ids, ulong offi, ulong nbi1, int n_used, int ne11,
++    global char * dst, ulong offd, ulong nb1, ulong nb2, int ne00, int ne01, ulong res) {
++    ID_PROLOGUE
++    mv_q45_K_gu(qg, qhg, sg, dg, dmg, qu, qhu, su, du, dmu, 1, blk0, nb, first_row, ne01, cxq, cxd, xs + (ulong)col * (ne00 / 32), out, res);
++}
++#endif // KQ_GU
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 4e545b2..afe1494 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -9389,6 +9389,37 @@ struct test_mul_mat_id_id2d : public test_mul_mat_id {
+     void reinit_perf_iter(ggml_context * ctx) override { GGML_UNUSED(ctx); }
+ };
+ 
++// round 3: the experts' gate and up products and their SwiGLU, the decode step's chain (one token, n_used of
++// n_mats experts): GGML_OPENCL_FUSE_MOE_GU runs it as one launch
++struct test_moe_gate_up_swiglu : public test_case {
++    const ggml_type type_a;
++    const int n_mats, n_used;
++    const int64_t m, k;
++    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "MOE_GU"; }
++    std::string vars() override { return VARS_TO_STR5(type_a, n_mats, n_used, m, k); }
++    // The fused launch runs mv_q45_K's per-row arithmetic statement for statement and kernel_swiglu's
++    // epilogue, so the case is held to the bound its unfused twin is held to at the same weights, rows
++    // and k (test_mul_mat_id, the default 1e-7): a fusion that regrouped or reordered the sums shows up
++    // here, and not in a bound chosen for it. The reference is the CPU product, so this cell measures
++    // closeness to the CPU; the two device paths' byte equality is the check modes' question.
++    double max_nmse_err() override { return 1e-7; }
++    bool run_whole_graph() override { return true; } // the three nodes in one graph, or the fused launch is never taken
++    test_moe_gate_up_swiglu(ggml_type type_a, int n_mats, int n_used, int64_t m, int64_t k)
++        : type_a(type_a), n_mats(n_mats), n_used(n_used), m(m), k(k) {}
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * wg = ggml_new_tensor_3d(ctx, type_a, k, m, n_mats); ggml_set_name(wg, "gate_exps");
++        ggml_tensor * wu = ggml_new_tensor_3d(ctx, type_a, k, m, n_mats); ggml_set_name(wu, "up_exps");
++        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, 1); ggml_set_name(ids, "ids");
++        ids = ggml_view_2d(ctx, ids, n_used, 1, ids->nb[1], 0); ggml_set_name(ids, "view_of_ids");
++        ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, 1, 1); ggml_set_name(b, "b");
++        ggml_tensor * gate = ggml_mul_mat_id(ctx, wg, b, ids); ggml_set_name(gate, "gate");
++        ggml_tensor * up   = ggml_mul_mat_id(ctx, wu, b, ids); ggml_set_name(up, "up");
++        ggml_tensor * out  = ggml_swiglu_split(ctx, gate, up); ggml_set_name(out, "out");
++        return out;
++    }
++    void initialize_tensors(ggml_context * ctx) override { init_mul_mat_id_tensors(ctx, n_mats, false); }
++};
++
+ // FP4 W4A8 path on the MoE path (GGML_PREC_Q8 on src1 disallows 4-bit activations)
+ struct test_mul_mat_id_w4a8 : public test_mul_mat_id {
+     test_mul_mat_id_w4a8(ggml_type type_a = GGML_TYPE_NVFP4, ggml_type type_b = GGML_TYPE_F32,
+@@ -17343,6 +17369,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8192, 1, 256, {1, 1}, {1, 1}));
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 12288, 1, 2048, {1, 1}, {1, 1}));
+     for (ggml_type xt : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
++        test_cases.emplace_back(new test_moe_gate_up_swiglu(xt, 16, 8, 512, 2048));
+         test_cases.emplace_back(new test_mul_mat_id(xt, GGML_TYPE_F32, 16, 8, false, 512, 1, 2048));
+         test_cases.emplace_back(new test_mul_mat_id(xt, GGML_TYPE_F32, 16, 8, false, 2048, 1, 512));
+     }
+diff --git a/tests/test-opencl-fusions.cpp b/tests/test-opencl-fusions.cpp
+index de7baa0..7ae9ed3 100644
+--- a/tests/test-opencl-fusions.cpp
++++ b/tests/test-opencl-fusions.cpp
+@@ -91,6 +91,7 @@ static const expect k_expect[GGML_CL_FUSION_COUNT] = {
+     { "hc_post_norm", "[[\"SIGMOID\",\"SCALE\",\"DSV4_HC_POST\",\"RMS_NORM\",\"MUL\"]]", "GGML_OPENCL_FUSE_HC_POST_NORM (default on; 0 turns it off)" },
+     { "mv_pair", "[[\"MUL_MAT\",\"MUL_MAT\"]]", "GGML_OPENCL_FUSE_MV_PAIR (default on; 0 turns it off)" },
+     { "mv_pair_glu", "[[\"MUL_MAT\",\"MUL_MAT\",\"SWIGLU\"]]", "GGML_OPENCL_FUSE_MV_PAIR_GLU (default on; 0 turns it off)" },
++    { "moe_gu", "[[\"MUL_MAT_ID\",\"MUL_MAT_ID\",\"SWIGLU\"]]", "GGML_OPENCL_FUSE_MOE_GU (default on; 0 turns it off)" },
+ };
+ 
+ // the id a name has in this table: the checks name a fusion, never a number
+@@ -157,6 +158,9 @@ static ggml_cl_fusion_facts f0(void) {
+     f.off_mv_pair_glu      = false;
+     f.nok_mv_pair_glu      = false;
+ 
++    f.env_moe_gu           = nullptr;
++    f.nok_moe_gu           = false;
++
+     return f;
+ }
+ 
+@@ -779,6 +783,29 @@ static void test_state(void) {
+         expect_state("S43", f, e, 1, 1);
+     }
+ 
++
++    // S44: the moe_gu switch off
++    {
++        ggml_cl_fusion_facts f = f0();
++
++        f.env_moe_gu = "0";
++
++        static const named e[] = { OFF("moe_gu", "switched off by GGML_OPENCL_FUSE_MOE_GU") };
++
++        expect_state("S44", f, e, 1, 1);
++    }
++
++    // S45: its kernel not built
++    {
++        ggml_cl_fusion_facts f = f0();
++
++        f.nok_moe_gu = true;
++
++        static const named e[] = { DOWN("moe_gu", "path=fallback reason=not-built what=moe_gu") };
++
++        expect_state("S45", f, e, 1, 1);
++    }
++
+ }
+ 
+ // group range: an id outside the table is none of the states (the backend never asks one)

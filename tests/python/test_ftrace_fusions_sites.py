@@ -66,6 +66,11 @@ FACT_NEEDLES = (
     # 0292: the conv tail's two kernels (0283), the fact of the tail's two entries
     "backend_ctx->kernel_ssm_conv_tail_f32_f32",
     "backend_ctx->kernel_ssm_conv_tail_f32_f32_4",
+    # 0598: the two opt-in HC decode kernels and their switches
+    "backend_ctx->kernel_hc_post_rinv",
+    "backend_ctx->kernel_mul_mv_q8_0_f32_hcpre_q8_1",
+    'ggml_cl_fuse_env_opt_in("GGML_OPENCL_HC_POST_RINV")',
+    'ggml_cl_fuse_env_opt_in("GGML_OPENCL_HC_PRE_Q8_1")',
     "backend_ctx->gpu_family",
     "GGML_OPENCL_USE_ADRENO_KERNELS",
 )
@@ -108,10 +113,18 @@ class FusionsSites(unittest.TestCase):
             return
         lines = strip_comments(path.read_text(encoding="utf-8", errors="replace"))
         got = [m.group(1) for m in (ENTRY.match(l) for l in lines) if m]
-        want = [name for _, name in TS.Sites.FUSIONS]
+        want = list(TS.Sites.FUSION_TABLE)
         if got != want:
             problems.append("the table declares %s, expected the node loop's %s in that order"
                             % (", ".join(got) or "nothing", ", ".join(want)))
+        marked = [name for _, name in TS.Sites.FUSIONS]
+        for name in got:
+            if name not in marked:
+                problems.append("the table declares %s, the loop has no fused marker for it" % name)
+        for name in marked:
+            if name not in got and name not in TS.Sites.FUSIONS_UNDECLARED:
+                problems.append("the loop's fused marker %s has neither a table row nor a place in "
+                                "FUSIONS_UNDECLARED" % name)
         self.assertEqual(problems, [])
 
     # ---------------------------------------------------------------- C2

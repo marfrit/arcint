@@ -133,12 +133,17 @@ int main(int argc, char** argv) {
             lgc::log::error("boot", "%s", err->c_str());
             return 2;
         }
-        backend = lgc::make_stub_backend(n_ctx, cfg.stub_delay_ms, cfg.served_model_name, cfg.lane_ctx, sampler);
+        backend = lgc::make_stub_backend(n_ctx, cfg.stub_delay_ms, cfg.served_model_name, cfg.lane_ctx,
+                                         sampler, /*prefill_ubatches=*/1, /*renderer_material=*/{},
+                                         &cfg);
 
         lgc::log::warn("boot", "%s",
                        "stub backend: no model, no card, synthetic output. "
                        "Nothing measured here is a model result.");
         lgc::log::info("load", "stub | n_ctx %d (%s)", n_ctx, n_ctx_source);
+        if (cfg.embedding)
+            lgc::log::info("load", "stub | embeddings on | n_embd %d | pooling type %s",
+                           backend->status().n_embd, backend->status().pooling.c_str());
         lgc::log::info("mem", "%s", "no KV cells are allocated");
     } else {
 #ifdef ARCINT_LLAMA

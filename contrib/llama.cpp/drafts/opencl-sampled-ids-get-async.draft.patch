@@ -1,0 +1,59 @@
+# DRAFT — NOT IN contrib/llama.cpp/patches/ (no pinned llama.cpp tree at
+# 74e7f44 or Intel GPU in this environment to apply and test).
+#
+# Fixes the hidden sync + blocking read in patch 0000-10:102:
+#   ggml_backend_tensor_get_async(b, res->t_sampled_ids, ...)
+#
+# Why it stalls today:
+#   As patch 0000-11:254-260 and patch 0502 both document, this series' OpenCL
+#   backend leaves `iface.get_tensor_async == NULL`. Calling
+#   `ggml_backend_tensor_get_async` silently falls back in ggml-backend.cpp to
+#   `synchronize()` + blocking read, draining the queue mid-decode.
+#
+# Patch 0502 already fixed `t_logits` using `ggml_backend_opencl_get_tensors_async`.
+# This draft applies the exact same 0502 pattern to `res->t_sampled_ids`, gated
+# behind LLAMA_SAMPLED_IDS_READ_ASYNC (default 1, matching 0502; set 0 to revert).
+#
+# Longer-term alternative (ggml-opencl.cpp):
+#   Populate `ggml_backend_opencl_interface.get_tensor_async` directly to enqueue
+#   `clEnqueueReadBuffer(..., CL_FALSE, ...)` (when offset/size match and no
+#   active staging hazard) and record the epoch under patch 0495's rules, so ALL
+#   callers stop hitting the hidden sync fallback.
+
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -3553,8 +3553,30 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+                 GGML_ASSERT(b != nullptr && t->ne[0] == (int64_t) n_outputs);
+                 GGML_ASSERT((size_t) n_outputs_prev + n_outputs <= sampling.sampled.size);
+-                ggml_backend_tensor_get_async(b, t, sampling.sampled.data + n_outputs_prev, 0,
+-                        n_outputs * sizeof(llama_token));
++                // Queue the sampled-id read behind the graph without a mid-step sync,
++                // matching patch 0502's LLAMA_LOGITS_READ_ASYNC pattern (OpenCL's
++                // iface.get_tensor_async is NULL, so ggml_backend_tensor_get_async
++                // otherwise synchronizes and issues a blocking read).
++                static const bool sampled_async = [] {
++                    const char * e = getenv("LLAMA_SAMPLED_IDS_READ_ASYNC");
++                    return e == nullptr || atoi(e) != 0;
++                }();
++                void (*batch)(const ggml_tensor * const *, void * const *, int) = nullptr;
++                if (sampled_async && t->type == GGML_TYPE_I32 && t->buffer != nullptr &&
++                        (size_t) n_outputs * sizeof(llama_token) == ggml_nbytes(t)) {
++                    const ggml_backend_dev_t dev = ggml_backend_get_device(b);
++                    const ggml_backend_reg_t reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
++                    if (reg != nullptr) {
++                        batch = (void (*)(const ggml_tensor * const *, void * const *, int))
++                            ggml_backend_reg_get_proc_address(reg, "ggml_backend_opencl_get_tensors_async");
++                    }
++                }
++                if (batch != nullptr) {
++                    const ggml_tensor * ts[1] = { t };
++                    void * dsts[1] = { sampling.sampled.data + n_outputs_prev };
++                    batch(ts, dsts, 1);
++                    sync_pending = true;
++                } else {
++                    ggml_backend_tensor_get_async(b, t, sampling.sampled.data + n_outputs_prev, 0,
++                            n_outputs * sizeof(llama_token));
++                }
+             } else {
+                 copy_tensor_async_rows(res->t_sampled,    sampling.sampled,    1,      n_outputs_prev, sched.get());
+             }

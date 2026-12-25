@@ -1,0 +1,62 @@
+0511: opencl: q8_0 block reads (flat, rowsplit), moe_gu and moe_guq on by default
+
+Off: GGML_OPENCL_MV_Q8_BLOCKREAD=0, GGML_OPENCL_FUSE_MOE_GU=0, GGML_OPENCL_FUSE_MOE_GUQ=0.
+Measured against all three off: 11.6213 -> 11.3334 ms a step at 4096, 12.0324 -> 11.8149 at 16384
+(median of 3), mean KL 0.000000 (max 0.000044), greedy ids identical on 7 prompts and at depth, op suite
+green with the switches on and off.
+
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 77019f8..c6c076e 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -5380,8 +5380,12 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                     }
+                 }
+                 // gate + up + SwiGLU in one launch: GGML_OPENCL_FUSE_MOE_GU=1 (its own build, the knobs above apply)
++                // On unless GGML_OPENCL_FUSE_MOE_GU=0. With moe_guq on (unless GGML_OPENCL_FUSE_MOE_GUQ=0) and no
++                // GGML_OPENCL_KQ_ID_NSG, this build takes 8 sub-groups a work-group (one block of 32 rows).
+                 const char * gu_env = getenv("GGML_OPENCL_FUSE_MOE_GU");
+-                if (gu_env != nullptr && atoi(gu_env) != 0) {
++                const char * gq_env = getenv("GGML_OPENCL_FUSE_MOE_GUQ");
++                if (nsg_env == nullptr && (gq_env == nullptr || atoi(gq_env) != 0)) nsg = 8;
++                if (gu_env == nullptr || atoi(gu_env) != 0) {
+                     const char * go_env = getenv("GGML_OPENCL_MOE_GU_OPTS");
+                     const std::string opts = compile_opts + " -DN_DST=" + std::to_string(backend_ctx->kq_q8_1_ndst) +
+                         " -DN_SIMDGROUP=4 -DNCOLS=1 -DQSG=" + std::to_string(sg8 ? 8 : 16) + " -DID_NSG=" + std::to_string(nsg) +
+@@ -6425,11 +6429,11 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+         }
+         backend_ctx->program_mul_mv_q8_0_f32_flat =
+             build_program_from_source(backend_ctx, kernel_src.c_str(), q8f_opts);
+-        // the block-read build: GGML_OPENCL_MV_Q8_BLOCKREAD=<bits> (1 flat, 2 rowsplit, 4 hcpre; 0 or unset: none).
++        // the block-read build: GGML_OPENCL_MV_Q8_BLOCKREAD=<bits> (1 flat, 2 rowsplit, 4 hcpre; unset: 3; 0: none).
+         // A build the device refuses leaves the plain kernels in place.
+         if (backend_ctx->gpu_family == INTEL) {
+             const char * e = getenv("GGML_OPENCL_MV_Q8_BLOCKREAD");
+-            const int bits = e != nullptr ? atoi(e) & 7 : 0;
++            const int bits = e != nullptr ? atoi(e) & 7 : 3; // flat and rowsplit on; 0 turns the block reads off
+             if (bits != 0) {
+                 cl_program br_prog = build_program_from_source_optional(backend_ctx, kernel_src.c_str(), q8f_opts + " -DQ8_BR=1");
+                 if (br_prog != nullptr) {
+@@ -55512,7 +55516,7 @@ static bool ggml_cl_mul_mat_id_kq(ggml_backend_opencl_context * backend_ctx, con
+ // round 3: the experts' gate and up products and their SwiGLU in one launch (kernel_mul_mv_id_gu_*_q8_1).
+ // Taken for a decode step only: one token, Q4_K or Q5_K experts of one type in both tensors, the same
+ // activation and ids, plain weights on the card (no expert cache, no bank), no scale or precision
+-// attributes that differ. Everything else runs the three launches. GGML_OPENCL_FUSE_MOE_GU=1 turns it on.
++// attributes that differ. Everything else runs the three launches. GGML_OPENCL_FUSE_MOE_GU=0 turns it off.
+ static bool ggml_cl_moe_gu_fused(ggml_backend_t backend, const ggml_cgraph * cgraph, int i) {
+ #ifdef GGML_OPENCL_SOA_Q
+     ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *) backend->context;
+@@ -55605,10 +55609,10 @@ static bool ggml_cl_moe_gu_fused(ggml_backend_t backend, const ggml_cgraph * cgr
+     const cl_ulong res = (cl_ulong) n_vals;
+     CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &res));
+     const int nsg = backend_ctx->kq_gu_nsg;
+-    // moe_guq (GGML_OPENCL_FUSE_MOE_GUQ=1): the launch also writes the q8_1 form of its output, the down product's
++    // moe_guq (off with GGML_OPENCL_FUSE_MOE_GUQ=0): the launch also writes the q8_1 form of its output, the down product's
+     // activation, into the second buffer set; the sets swap behind the launch and the cache names the output, so
+     // the down product finds its activation quantized. A work-group must be one block: 8 sub-groups x 4 rows.
+-    static const bool guq_on = [] { const char * e = getenv("GGML_OPENCL_FUSE_MOE_GUQ"); return e != nullptr && atoi(e) != 0; }();
++    static const bool guq_on = [] { const char * e = getenv("GGML_OPENCL_FUSE_MOE_GUQ"); return e == nullptr || atoi(e) != 0; }();
+     const int n2   = ne01 * n_used;
+     const int do_q = guq_on && nsg == 8 && backend_ctx->kq_q8_1_ndst == 4 && backend_ctx->kq_quantize_sg == 16 && ne01 % 32 == 0 ? 1 : 0;
+     if (do_q) {

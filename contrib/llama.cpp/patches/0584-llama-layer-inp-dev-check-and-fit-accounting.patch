@@ -1,0 +1,191 @@
+From d7f087ade0ea62d7f89d5b7f78171777f52804b1 Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sat, 19 Dec 2026 17:18:11 +0100
+Subject: [PATCH] llama: layer input device buffer in the fit accounting and
+ its CHECK hooks
+
+The layer input device buffer (llama_set_embeddings_layer_inp_dev) is allocated outside
+the model, memory and compute buffers; memory_breakdown() now counts it as context, so
+the fit accounting sees it (about 80 MiB at n_batch 2048 with five taps x 2048 embd).
+
+For the feature-handoff CHECK against the host extraction, llama_set_embeddings_layer_inp_dev_check()
+keeps the host buffers allocated, keeps extract_layer_inputs() running and keeps the t_layer_inp
+graph outputs marked while the graph still writes the device buffer rows; llama_get_embeddings_layer_inp_dev_row()
+copies one device row (batch index r, enabled layers ascending) to host memory. The mode changes work,
+not arithmetic.
+
+Co-Authored-By: pi ds41-flash
+---
+ include/llama.h       |  5 +++++
+ src/llama-context.cpp | 44 ++++++++++++++++++++++++++++++++++++++++---
+ src/llama-context.h   |  2 ++
+ src/llama-cparams.h   |  1 +
+ src/llama-graph.cpp   |  3 ++-
+ 5 files changed, 51 insertions(+), 4 deletions(-)
+
+diff --git a/include/llama.h b/include/llama.h
+index 0fcca61..d929573 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -1368,6 +1368,11 @@ extern "C" {
+     // Write the enabled layer inputs to a device buffer [n_layer_inp*n_embd, n_batch] instead of host memory.
+     // Row r holds the token at batch index r, layers in ascending layer id order.
+     LLAMA_API void llama_set_embeddings_layer_inp_dev(struct llama_context * ctx, bool value);
++    // CHECK mode for the device buffer: keep the host extraction and its graph outputs while the device buffer is
++    // written too, so a caller can compare both. It changes the work, not the arithmetic.
++    LLAMA_API void llama_set_embeddings_layer_inp_dev_check(struct llama_context * ctx, bool value);
++    // Copy one row (batch index r, all enabled layers in ascending order) of the layer input device buffer to host memory.
++    LLAMA_API bool llama_get_embeddings_layer_inp_dev_row(struct llama_context * ctx, int64_t row, float * out);
+     LLAMA_API void llama_set_embeddings_layer_inp_hc_mixed(struct llama_context * ctx, bool value);
+ 
+     // Whether decode accepts entries added with llama_batch_ext_add_embd_row()
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index ad90279..b1108fb 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -228,6 +228,7 @@ llama_context::llama_context(
+     // +1: id n_layer() taps the output of the last layer ("input" of the head)
+     cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, false);
+     cparams.embeddings_layer_inp_dev = false;
++    cparams.embeddings_layer_inp_dev_check = false;
+     cparams.embeddings_nextn_dev     = false;
+     cparams.ctx_state_src            = nullptr;
+     embd_layer_inp.resize(hparams.n_layer() + 1);
+@@ -2411,10 +2412,32 @@ void llama_context::set_embeddings_layer_inp_dev(bool value) {
+     }
+ 
+     cparams.embeddings_layer_inp_dev = value;
++    if (!value) {
++        cparams.embeddings_layer_inp_dev_check = false;
++    }
+ 
+     layer_inp_dev_alloc();
+ }
+ 
++void llama_context::set_embeddings_layer_inp_dev_check(bool value) {
++    LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
++    if (cparams.embeddings_layer_inp_dev_check != value) {
++        sched_need_reserve = true;
++    }
++    cparams.embeddings_layer_inp_dev_check = value;
++}
++
++bool llama_context::get_layer_inp_dev_row(int64_t row, float * out) {
++    if (layer_inp_dev == nullptr || out == nullptr || row < 0 || row >= layer_inp_dev->ne[1]) {
++        return false;
++    }
++    // the writer and its readers are ordered through the context's own synchronize(), as for the
++    // nextn rows; a row copy in CHECK mode is not a serving cost
++    synchronize();
++    ggml_backend_tensor_get(layer_inp_dev, out, (size_t) row * layer_inp_dev->nb[1], (size_t) layer_inp_dev->nb[1]);
++    return true;
++}
++
+ void llama_context::set_embeddings_layer_inp_hc_mixed(bool value) {
+     if (cparams.embeddings_layer_inp_hc_mixed != value) {
+         cparams.embeddings_layer_inp_hc_mixed = value;
+@@ -2492,6 +2515,7 @@ void llama_context::layer_inp_dev_alloc() {
+         // e.g. a large n_batch that does not fit next to the model, keep the host copies
+         LLAMA_LOG_WARN("%s: failed to allocate the layer input device buffer, using host copies\n", __func__);
+         cparams.embeddings_layer_inp_dev = false;
++        cparams.embeddings_layer_inp_dev_check = false;
+         layer_inp_dev     = nullptr;
+         layer_inp_dev_dev = nullptr;
+         ctx_layer_inp_dev.reset();
+@@ -3933,7 +3957,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+     }
+ 
+     for (bool enabled : cparams.embeddings_layer_inp) {
+-        if (enabled && !cparams.embeddings_layer_inp_dev) {
++        if (enabled && (!cparams.embeddings_layer_inp_dev || cparams.embeddings_layer_inp_dev_check)) {
+             embd_layer_inp_float_count += (size_t) n_embd * n_batch;
+         }
+     }
+@@ -4005,7 +4029,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+     offset += embd_nextn.size * sizeof(float);
+ 
+     for (uint32_t il = 0; il < embd_layer_inp.size(); ++il) {
+-        if (cparams.embeddings_layer_inp[il] && !cparams.embeddings_layer_inp_dev) {
++        if (cparams.embeddings_layer_inp[il] && (!cparams.embeddings_layer_inp_dev || cparams.embeddings_layer_inp_dev_check)) {
+             embd_layer_inp[il] = buffer_view<float>{(float *) (base + offset), (size_t) n_embd * n_batch};
+             offset += embd_layer_inp[il].size * sizeof(float);
+         } else {
+@@ -4061,7 +4085,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+ 
+ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens) {
+     bool extracted = false;
+-    if (cparams.embeddings_layer_inp_dev) {
++    if (cparams.embeddings_layer_inp_dev && !cparams.embeddings_layer_inp_dev_check) {
+         return extracted;
+     }
+     for (uint32_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
+@@ -5464,6 +5488,12 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
+             ret[buft].context += size;
+         }
+     }
++    // the layer input device buffer (llama_set_embeddings_layer_inp_dev) is allocated outside the
++    // model, memory and compute buffers; count it as context so the fit accounting sees it
++    if (buf_layer_inp_dev) {
++        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf_layer_inp_dev.get());
++        ret[buft].context += ggml_backend_buffer_get_size(buf_layer_inp_dev.get());
++    }
+     if (model.no_alloc()) {
+         for (size_t i = 0; i < backends.size(); ++i) {
+             ggml_backend_t             backend = backends[i].get();
+@@ -6259,6 +6289,14 @@ void llama_set_embeddings_layer_inp_dev(llama_context * ctx, bool value) {
+     ctx->set_embeddings_layer_inp_dev(value);
+ }
+ 
++void llama_set_embeddings_layer_inp_dev_check(llama_context * ctx, bool value) {
++    ctx->set_embeddings_layer_inp_dev_check(value);
++}
++
++bool llama_get_embeddings_layer_inp_dev_row(llama_context * ctx, int64_t row, float * out) {
++    return ctx->get_layer_inp_dev_row(row, out);
++}
++
+ void llama_set_embeddings_layer_inp_hc_mixed(llama_context * ctx, bool value) {
+     ctx->set_embeddings_layer_inp_hc_mixed(value);
+ }
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 2b912ff..f9c1ee8 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -161,6 +161,8 @@ struct llama_context {
+     int32_t get_dspark_probe(llama_seq_id seq, int32_t * full, int8_t * inside, int32_t n_max);   // 0243
+     void set_embeddings_layer_inp(uint32_t lid, bool enable);
+     void set_embeddings_layer_inp_dev(bool value);
++    void set_embeddings_layer_inp_dev_check(bool value);
++    bool get_layer_inp_dev_row(int64_t row, float * out);
+     void set_embeddings_layer_inp_hc_mixed(bool value);
+ 
+     // whether decode accepts entries whose embd is a row of ctx_other's layer input device buffer
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index 96bb315..b31585c 100644
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -91,6 +91,7 @@ struct llama_cparams {
+ 
+     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
+     bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host
++    bool embeddings_layer_inp_dev_check = false; // CHECK: keep host extraction and outputs too, to compare against the device buffer
+     bool embeddings_layer_inp_hc_mixed = false; // DFlash: use hc_mixed (attn_mix.cur) instead of hc_stream_mean
+     bool embeddings_nextn_dev;     // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()
+ 
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index e5b45f3..b33e8e9 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1807,7 +1807,8 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
+     }
+     {
+         const auto & embeddings_layer_inp = params.cparams.embeddings_layer_inp;
+-        for (size_t il = 0; il < embeddings_layer_inp.size() && !params.cparams.embeddings_layer_inp_dev; ++il) {
++        for (size_t il = 0; il < embeddings_layer_inp.size() &&
++                             (!params.cparams.embeddings_layer_inp_dev || params.cparams.embeddings_layer_inp_dev_check); ++il) {
+             if (embeddings_layer_inp[il]) {
+                 GGML_ASSERT(t_layer_inp[il] != nullptr && "layer input tensor is null");
+                 ggml_set_output(t_layer_inp[il]);
+-- 
+2.47.3
+

@@ -1,0 +1,210 @@
+From 54c320f56c92b9b569fbea24b694ba1c3b0a43c9 Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Mon, 14 Dec 2026 11:22:55 +0100
+Subject: [PATCH 50] opencl: the prompt attention block class map from n_kv 20480 keys
+
+The map is bought from the depth where the indexer's mask is dense enough:
+n_kv >= 20480 keys, GGML_OPENCL_FA_DPAS2_MCLS unset. The variable alone
+decides when it is set (the measurement knob stays at every depth). The rule
+lives in ggml-opencl-fa-mcls-route.h as a pure function; a bias mask and a
+missing class kernel keep the map off before the rule.
+
+test-opencl-fa-mcls-route (device-free) asks the boundary and the two measured
+prompt depths and reads the backend for the call.
+
+Co-Authored-By: pi ds41-flash-mid <no-reply@pi.local>
+
+---
+ ggml/src/ggml-opencl/ggml-opencl-fa-mcls-route.h | 27 +++++++
+ ggml/src/ggml-opencl/ggml-opencl.cpp             | 11 +--
+ tests/CMakeLists.txt                             |  8 +++
+ tests/test-opencl-fa-mcls-route.cpp              | 90 ++++++++++++++++++++++++
+ 4 files changed, 132 insertions(+), 4 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl-fa-mcls-route.h b/ggml/src/ggml-opencl/ggml-opencl-fa-mcls-route.h
+new file mode 100644
+index 0000000..3388787
+--- /dev/null
++++ b/ggml/src/ggml-opencl/ggml-opencl-fa-mcls-route.h
+@@ -0,0 +1,27 @@
++#pragma once
++//
++// The prompt attention block class map: when it is wanted (device-free rule, the long-depth gate).
++//
++// The map is one 8-row x 32-key class byte a block over all n_kv keys, built once a prompt call. It
++// skips the all-zero blocks' mask reads and the all -inf blocks' tiles. Measured on a B70 with a
++// 4096- and a 16384-token prompt: the map leaves 99.5 % (4k) and 92 % (16k) of the causal blocks
++// visible and costs 1.1-1.3 % of the prompt rate at 16k. So it is worth its build only where the
++// keys make the mask dense: from the depth where the indexer's mask is dense enough, and never on a
++// short prompt.
++//
++// The rule: GGML_OPENCL_FA_DPAS2_MCLS set decides alone (1/2 on, 0 off, at any depth: the measurement
++// knob stays); unset, the map is built when n_kv >= GGML_CL_FA_MCLS_MIN_KV. A bias-tensor mask and a
++// missing class kernel keep it off regardless (the caller's checks).
++//
++// T-N of tests/test-opencl-fa-mcls-route.cpp asks the rule; T-A reads the backend for the call.
++
++#include <cstdlib>
++
++#define GGML_CL_FA_MCLS_MIN_KV 20480   // keys: the depth where the map is bought (the long-depth gate)
++
++static inline bool ggml_cl_fa_mcls_wanted(int n_kv, const char * env) {
++    if (env != nullptr && env[0] != '\0') {
++        return atoi(env) != 0;
++    }
++    return n_kv >= GGML_CL_FA_MCLS_MIN_KV;
++}
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 621ab57..9fab0ae 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -17,6 +17,7 @@
+ #include "ggml-opencl-fa-paged.h"
+ #include "ggml-opencl-fa-bias-route.h"   // 0212: the indexed-bias decode route, a pure function (CPU-testable)
+ #include "ggml-opencl-fa-dpas-route.h"   // the prompt kernels' head sizes, a pure function (CPU-testable)
++#include "ggml-opencl-fa-mcls-route.h"   // the block class map's depth gate, a pure function (CPU-testable)
+ #include "ggml-opencl-cpy-t01.h"
+ #include "ggml-opencl-cpy-coords.h"   // the copy kernels' division-free coordinates, pure (CPU-testable)
+ #include "ggml-opencl-cpy-route.h"    // the copy dispatch's kernel choice, pure (CPU-testable)
+@@ -42504,9 +42505,11 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+         };
+         // v2's mask by 8-row x 32-key blocks, once a call over all n_kv keys
+         // (llama.cpp's Vulkan flash_attn_mask_opt): all-zero blocks skip the
+-        // mask reads, all -inf ones the tile. Off unless GGML_OPENCL_FA_DPAS2_MCLS=1: measured here (B70, prompt
+-        // of 4096 and 16384 tokens) the indexer mask leaves 99.5 % (4k) and 92 % (16k) of the causal blocks visible,
+-        // and the map costs 1.1-1.3 % of the prompt rate at 16k
++        // mask reads, all -inf ones the tile. Built from the depth where the map is bought: n_kv >= 20480 keys
++        // (the long-depth gate), measured here (B70, prompt of 4096 and 16384 tokens) the indexer mask leaves 99.5 % (4k)
++        // and 92 % (16k) of the causal blocks visible, and the map costs 1.1-1.3 % of the prompt rate at 16k, so on a
++        // short prompt it is not. GGML_OPENCL_FA_DPAS2_MCLS set decides alone (1 turns it on at any depth, 0 off):
++        // the measurement knob stays. A bias-tensor mask and a missing class kernel keep it off below.
+         static const char * mcls_env = getenv("GGML_OPENCL_FA_DPAS2_MCLS");
+         cl_mem   mcls = nullptr;
+         cl_int   mcls_tiles = 0;
+@@ -42514,7 +42517,7 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+             cl_kernel km = backend_ctx->kernel_fa_mask_cls;
+             // 0144: with a bias every tile reads it (`all-zero` would skip the tiles
+             // the mask alone lets out), so the class map is not built
+-            if (km == nullptr || mask_buffer == nullptr || fa_bias_pre || (mcls_env == nullptr || atoi(mcls_env) == 0)) {
++            if (km == nullptr || mask_buffer == nullptr || fa_bias_pre || !ggml_cl_fa_mcls_wanted(n_kv, mcls_env)) {
+                 return;
+             }
+             mcls_tiles = CEIL_DIV(n_kv, 32);
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 6073626..2a8655a 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -399,6 +399,14 @@ if (GGML_OPENCL AND NOT GGML_BACKEND_DL)
+     endif()
+     add_test(NAME test-opencl-fa-dpas-route COMMAND $<TARGET_FILE:test-opencl-fa-dpas-route>)
+     set_tests_properties(test-opencl-fa-dpas-route PROPERTIES LABELS unit)
++    add_executable(test-opencl-fa-mcls-route test-opencl-fa-mcls-route.cpp)
++    target_include_directories(test-opencl-fa-mcls-route PRIVATE
++        ${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl)
++    target_compile_definitions(test-opencl-fa-mcls-route PRIVATE
++        FA_MCLS_SRC_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp"
++        FA_MCLS_HDR_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/ggml-opencl-fa-mcls-route.h")
++    add_test(NAME test-opencl-fa-mcls-route COMMAND $<TARGET_FILE:test-opencl-fa-mcls-route>)
++    set_tests_properties(test-opencl-fa-mcls-route PROPERTIES LABELS unit)
+     # the same file compiled offline for bmg-g21 at every head size the rule names, the
+     # head-64 variant within its local memory and without a spill (ocloc, no GPU; a host without
+     # one skips)
+diff --git a/tests/test-opencl-fa-mcls-route.cpp b/tests/test-opencl-fa-mcls-route.cpp
+new file mode 100644
+index 0000000..799c04b
+--- /dev/null
++++ b/tests/test-opencl-fa-mcls-route.cpp
+@@ -0,0 +1,90 @@
++// Device-free tests for the prompt attention block class map's depth gate (the long-depth gate,
++// ggml-opencl-fa-mcls-route.h).
++//
++// The map is one 8-row x 32-key class byte a block over all n_kv keys. Measured on a B70: it leaves
++// 99.5 % of the causal blocks visible at 4096 tokens and 92 % at 16384, and costs 1.1-1.3 % of the
++// prompt rate at 16k. So the map is bought from the depth where the mask is dense enough and never on
++// a short prompt: the rule is n_kv >= 20480 with GGML_OPENCL_FA_DPAS2_MCLS unset, and the variable
++// alone decides when it is set (the measurement knob must stay at every depth).
++//
++// T-N asks the rule at the depth boundary and at the two prompt depths of the measurement.
++// T-A reads the backend: the class map's prep asks this rule, the threshold and the variable name
++// live in the header, and the bias-tensor and no-kernel cases stay off before the rule.
++//
++// No GPU, no OpenCL runtime.
++#include "ggml-opencl-fa-mcls-route.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <vector>
++
++static int g_fail = 0;
++static void cell(const char * name, bool ok, const char * detail) {
++    std::printf("%s %s%s%s\n", ok ? "PASS" : "FAIL", name, detail && detail[0] ? " — " : "", detail ? detail : "");
++    if (!ok) { g_fail++; }
++}
++
++static std::string read_file(const char * path) {
++    FILE * f = std::fopen(path, "rb");
++    if (f == nullptr) { return std::string(); }
++    std::string s;
++    char buf[4096];
++    size_t n;
++    while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) { s.append(buf, n); }
++    std::fclose(f);
++    return s;
++}
++
++int main(void) {
++    // ---- T-N: the rule at the boundary and at the measured prompt depths
++    struct r_case { int n_kv; const char * env; bool want; const char * why; };
++    const r_case cases[] = {
++        { 4096,   nullptr, false, "a 4096-token prompt: the map leaves 99.5 % visible and costs the build" },
++        { 16384,  nullptr, false, "16384: below the depth that buys the map (92 % visible, 1.1-1.3 % of the rate)" },
++        { 20479,  nullptr, false, "one key below the gate" },
++        { 20480,  nullptr, true,  "the gate's first key" },
++        { 32768,  nullptr, true,  "a long prompt" },
++        { 4096,   "1",     true,  "the measurement knob on at a short depth" },
++        { 4096,   "0",     false, "the knob off at a short depth" },
++        { 65536,  "0",     false, "the knob off at a long depth overrides the gate" },
++        { 65536,  "1",     true,  "the knob on at a long depth" },
++        { 65536,  "2",     true,  "any non-zero value turns it on, as before" },
++        { 20480,  "",      true,  "an empty variable is unset: the gate decides" },
++    };
++    for (const r_case & c : cases) {
++        const bool got = ggml_cl_fa_mcls_wanted(c.n_kv, c.env);
++        char d[160];
++        std::snprintf(d, sizeof(d), "n_kv=%d env=%s -> %s (%s)", c.n_kv,
++                      c.env == nullptr ? "unset" : (c.env[0] ? c.env : "empty"), got ? "on" : "off", c.why);
++        cell("T-N gate", got == c.want, d);
++    }
++
++    // ---- T-A: the backend asks this rule, and the pieces live in the header
++    const std::string src = read_file(FA_MCLS_SRC_PATH);
++    cell("T-A source readable", !src.empty(), FA_MCLS_SRC_PATH);
++    const bool asks = src.find("ggml_cl_fa_mcls_wanted(n_kv, mcls_env)") != std::string::npos;
++    cell("T-A prep asks the rule", asks,
++         "ggml-opencl.cpp: the class map's prep condition calls ggml_cl_fa_mcls_wanted");
++    const bool includes = src.find("#include \"ggml-opencl-fa-mcls-route.h\"") != std::string::npos;
++    cell("T-A header included", includes, "the backend includes the route header");
++    const bool var = src.find("GGML_OPENCL_FA_DPAS2_MCLS") != std::string::npos;
++    cell("T-A variable name at the call", var, "the knob is read at the call and passed to the rule");
++    // the bias-tensor case: the map is not built for a bias mask, whatever the rule says
++    const bool bias = src.find("fa_bias_pre || !ggml_cl_fa_mcls_wanted") != std::string::npos;
++    cell("T-A bias mask stays off", bias, "fa_bias_pre is checked before the rule");
++    const bool nok = src.find("km == nullptr || mask_buffer == nullptr") != std::string::npos;
++    cell("T-A no kernel or no mask stays off", nok, "the kernel and mask checks stand in front of the rule");
++
++    // the threshold and the knob name are the header's, one place
++    const std::string hdr = read_file(FA_MCLS_HDR_PATH);
++    cell("T-A header readable", !hdr.empty(), FA_MCLS_HDR_PATH);
++    cell("T-A one threshold", hdr.find("#define GGML_CL_FA_MCLS_MIN_KV 20480") != std::string::npos,
++         "GGML_CL_FA_MCLS_MIN_KV = 20480, in the header only");
++    cell("T-A header names the knob", hdr.find("GGML_OPENCL_FA_DPAS2_MCLS") != std::string::npos,
++         "the header's comment names the knob it overrides");
++
++    std::printf("RESULT %s %d failing\n", g_fail == 0 ? "PASS" : "FAIL", g_fail);
++    return g_fail == 0 ? 0 : 1;
++}
+-- 
+2.39.5
+

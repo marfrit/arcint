@@ -202,6 +202,27 @@ public:
     // Picks the next token from one row of logits. The row is scratch space and
     // is modified in place.
     int sample(float* logits, size_t vocab);
+    // Would every draw of this request be exactly replayed from the k largest
+    // (value, id) pairs of its rows? True only when no penalty, think/loop mask,
+    // forced token and grammar can change a row before the top-k: repetition 1.0,
+    // absence of presence/frequency penalty in both rows, think_eog_mask off,
+    // loop guard off, no constraint, no forced token pending.
+    bool topk_request_eligible() const;
+    // The draw over the k candidate pairs (sorted by value descending, as the
+    // sampler sorts a full row's candidates): the same truncation, min-p, top-p,
+    // temperature and draw the full-row path takes, with no penalty or mask.
+    // Returns false (taken=false) when a forced token and no candidate set apply.
+    int sample_k(const float* vals, const int32_t* ids, size_t k, size_t vocab);
+    // the k the verify top-k graph result is asked for (the largest top_k the current and answer rows use)
+    int topk_request_k() const;
+    // the greedy device path (ARCINT_GREEDY_DEVICE): see sampler.cpp
+    bool hint_eligible() const;
+    int  sample_hint(int best, size_t vocab, bool& taken);
+    // the masked device path (ARCINT_MASK_DEV, llama.cpp 0612): see sampler.cpp
+    bool device_mask_eligible() const;
+    bool device_mask_ids(std::vector<int>& out) const;
+    int  sample_hint_masked(int best, size_t vocab, bool& taken);
+    int  sample_rest(float* logits, size_t vocab);
 
     // llava: the sampler values this draw would use right now -- the thinking
     // row, or the answer row when the block closed in a thinking turn. The
@@ -263,6 +284,7 @@ public:
 
     // Exposed for tests: the pure argmax the greedy path must agree with.
     static int argmax(const float* logits, size_t vocab);
+    bool forced_token_(size_t vocab, int& out);
 
 private:
     int    draw(float* logits, size_t vocab);

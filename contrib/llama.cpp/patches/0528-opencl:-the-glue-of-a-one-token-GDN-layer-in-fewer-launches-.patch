@@ -1,0 +1,1213 @@
+From 31d07f7137670c3f0346caef827efd99993c65e5 Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sun, 13 Dec 2026 15:15:21 +0100
+Subject: [PATCH 11] opencl: the glue of a one-token GDN layer in fewer launches (three switches, off)
+
+A decode step runs nine small launches around each GATED_DELTA_NET node
+(concat, cache copy, ssm_conv, two rms_norm, the op, its state copy,
+rms_norm * weight, sigmoid * mul). Three levers, each behind its own switch
+and off unless set:
+
+GGML_OPENCL_FUSE_GDN_CONV=<1|2>: CONCAT, the CPY of its last three taps into
+the cache, SSM_CONV and SILU in one launch of kernel_gdn_conv_r5g; 2 adds
+the RMS_NORM + SCALE of the q and k rows. A sub-group takes 128 channels,
+which is kernel_rms_norm's own layout for a row of 128; the expressions are
+those of kernel_ssm_conv_f32_f32_4, kernel_silu and kernel_rms_norm.
+
+GGML_OPENCL_FUSE_GDN_CPY1=1: kernel_gated_delta_net_tg, built with
+-DGDN_K1_SNAP, writes the K == 1 state through the snapshot pointer, which
+is the cache row the CPY behind the op would copy it to. Without the switch
+the kernel source the compiler sees is unchanged.
+
+GGML_OPENCL_FUSE_GDN_OUT=1: RMS_NORM, MUL, SIGMOID, MUL in one launch of
+kernel_rms_norm_mul_sigmul_r5g (kernel_rms_norm_mul's sums and work-group,
+the sigmoid kernel's product in the store).
+
+GGML_OPENCL_R5G_VERIFY=1 runs, behind every taken site, the chain's own
+kernels on the same inputs (the in-place cache row restored first) and
+compares the bytes of every output; R5G-COUNT lines carry the counts.
+
+tests: GDN_DECODE_GLUE builds the decode step's chain (S 128, H 32 and 4).
+
+gdn_conv_norm has its catalogue row: the fusion table's 33rd entry, its chain the
+eight nodes of the long span (CONCAT, CPY, SSM_CONV, SILU and the RMS_NORM + SCALE
+of the q and k rows), its switch GGML_OPENCL_FUSE_GDN_CONV (0 off, 1 the conv
+alone, 2 with the norms) and the glue kernel as the fact of its downgrade. The
+emission names the two spans at two call sites, one name each.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EWpfhDgYNA21tETDP9ueBE
+Co-Authored-By: [$] qwenplan/deepseek-v4.1-flash
+
+
+---
+ ggml/src/ggml-opencl/CMakeLists.txt                |   1 +
+ ggml/src/ggml-opencl/ggml-opencl-fusions.h         |  11 +-
+ ggml/src/ggml-opencl/ggml-opencl.cpp               | 612 ++++++++++++++++++++-
+ .../ggml-opencl/kernels/gated_delta_net_intel.cl   |   6 +
+ ggml/src/ggml-opencl/kernels/gdn_glue_r5g.cl       | 203 +++++++
+ tests/test-backend-ops.cpp                         |  97 ++++
+ tests/test-opencl-fusions.cpp                      |  57 ++
+ 7 files changed, 985 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/CMakeLists.txt b/ggml/src/ggml-opencl/CMakeLists.txt
+index 9b5ccaa..e7a5333 100644
+--- a/ggml/src/ggml-opencl/CMakeLists.txt
++++ b/ggml/src/ggml-opencl/CMakeLists.txt
+@@ -452,6 +452,7 @@ set(GGML_OPENCL_KERNELS
+     ssm_scan
+     gated_delta_net
+     gated_delta_net_intel
++    gdn_glue_r5g
+     flash_attn_dpas
+     flash_attn_dpas2
+     flash_attn_port
+diff --git a/ggml/src/ggml-opencl/ggml-opencl-fusions.h b/ggml/src/ggml-opencl/ggml-opencl-fusions.h
+index 7dd7e5c..3d9d0fe 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl-fusions.h
++++ b/ggml/src/ggml-opencl/ggml-opencl-fusions.h
+@@ -16,7 +16,7 @@
+ 
+ #include <cstdlib>
+ 
+-#define GGML_CL_FUSION_COUNT 32
++#define GGML_CL_FUSION_COUNT 33
+ 
+ struct ggml_cl_fusion_desc {
+     const char * name;
+@@ -50,6 +50,8 @@ struct ggml_cl_fusion_facts {
+     const char * env_moe_gu;   // getenv("GGML_OPENCL_FUSE_MOE_GU"), NULL unset
+     bool         nok_moe_gu;   // its program is not built
+     bool         off_mv_f16_pair, nok_mv_f16_pair;   // 0513: two F16 products of one column in one launch
++    int          fuse_gdn_conv;   // GGML_OPENCL_FUSE_GDN_CONV's mode: 0 off, 1 the conv alone, 2 with the q and k norms
++    bool         nok_gdn_conv_norm;   // the glue kernel of the one-token GDN layer is not built
+ };
+ 
+ struct ggml_cl_fusion_verdict {
+@@ -92,6 +94,7 @@ static const ggml_cl_fusion_desc ggml_cl_fusion_descs[GGML_CL_FUSION_COUNT] = {
+     { "mv_pair_glu", "[[\"MUL_MAT\",\"MUL_MAT\",\"SWIGLU\"]]", "GGML_OPENCL_FUSE_MV_PAIR_GLU (default on; 0 turns it off)" },
+     { "moe_gu", "[[\"MUL_MAT_ID\",\"MUL_MAT_ID\",\"SWIGLU\"]]", "GGML_OPENCL_FUSE_MOE_GU (default on; 0 turns it off)" },
+     { "mv_f16_pair", "[[\"MUL_MAT\",\"MUL_MAT\"]]", "GGML_OPENCL_FUSE_MV_F16_PAIR (default on; 0 turns it off)" },
++    { "gdn_conv_norm", "[[\"CONCAT\",\"CPY\",\"SSM_CONV\",\"SILU\",\"RMS_NORM\",\"SCALE\",\"RMS_NORM\",\"SCALE\"]]", "GGML_OPENCL_FUSE_GDN_CONV (default on; 0 turns it off; 1 takes the conv alone, the q and k norms stay out)" },
+ };
+ 
+ static inline const ggml_cl_fusion_desc * ggml_cl_fusion_table(void) {
+@@ -239,6 +242,12 @@ static inline ggml_cl_fusion_verdict ggml_cl_fusion_state(int id, const ggml_cl_
+             off  = f->off_mv_f16_pair ? "switched off by GGML_OPENCL_FUSE_MV_F16_PAIR" : nullptr;
+             down = f->nok_mv_f16_pair ? "path=fallback reason=not-built what=mv_f16_pair" : nullptr;
+             break;
++        case 32:  // gdn_conv_norm: the one-token GDN layer's glue and the q and k norms in one launch
++            off  = f->fuse_gdn_conv == 0   ? "switched off by GGML_OPENCL_FUSE_GDN_CONV (default 2)" :
++                   f->fuse_gdn_conv == 1   ? "GGML_OPENCL_FUSE_GDN_CONV=1 takes the conv alone: the norms stay out" :
++                   !(f->fuse_0049 & 2)     ? "GGML_OPENCL_FUSE_0049 bit 2 clear" : nullptr;
++            down = f->nok_gdn_conv_norm ? "path=fallback reason=not-built what=gdn_conv_norm" : nullptr;
++            break;
+         default:  // 5 norm_mul_add, 6 group_norm_mul_add, 13 rms_norm_mul: only GGML_OPENCL_DISABLE_FUSION
+             break;
+     }
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 932548c..bf78b1a 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -1186,6 +1186,22 @@ struct ggml_backend_opencl_context {
+     int  ngpt_fused = 0, ngpt_refused = 0;       // this graph's matches, fused and refused for an overlap
+     int  ngpt_inplace = 0;                       // of the fused, those whose result lies exactly over x or a
+     std::set<std::tuple<int, int, int>> ngpt_told;   // the (fused, in place, refused) counts a graph has logged
++    // round 5, lane G (all off unless set): the glue of a one-token GATED_DELTA_NET layer in fewer launches.
++    // GGML_OPENCL_FUSE_GDN_CONV=<1|2>: concat + cache copy + ssm_conv + silu in one launch (2: the q and k
++    // rms_norm + scale too); GGML_OPENCL_FUSE_GDN_CPY1=1: the K == 1 state written straight into the cache;
++    // GGML_OPENCL_FUSE_GDN_OUT=1: rms_norm + mul and sigmoid + mul behind the op in one launch.
++    // GGML_OPENCL_R5G_VERIFY=1: each taken site's chain runs behind the fused launch and the bytes are compared.
++    int  fuse_gdn_conv = 0;
++    bool fuse_gdn_cpy1 = false;
++    bool fuse_gdn_out  = false;
++    bool r5g_verify    = false;
++    bool gdn_k1_snap   = false;                  // kernel_gated_delta_net_tg built with -DGDN_K1_SNAP
++    cl_kernel kernel_gdn_conv_r5g = nullptr;
++    cl_kernel kernel_rms_norm_mul_sigmul_r5g = nullptr;
++    uint64_t r5g_sites[3] = { 0, 0, 0 };         // taken sites: conv, cpy1, out
++    uint64_t r5g_checked[3] = { 0, 0, 0 };       // of them, verified against the chain
++    uint64_t r5g_bad[3] = { 0, 0, 0 };           // of those, sites with a differing byte
++    uint64_t r5g_told = 0;
+     int  fuse_0049 = 7;                          // patch 0049's fusions, a bit each: 1 rms_norm + scale, 2 ssm_conv + silu,
+                                                  // 4 sigmoid + mul (GGML_OPENCL_FUSE_0049=<mask>; 0: off)
+     int  fuse_conv_add = 0;                      // GGML_OPENCL_FUSE_CONV_ADD through patch 0274's text rule, set by
+@@ -8591,7 +8607,12 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+ #endif
+             const std::string base = compile_opts + " -DS_V=128 -DSG=" + std::to_string(sg);
+             const std::string grf  = " -cl-intel-256-GRF-per-thread";
+-            cl_program tg = build_program_from_source_optional(backend_ctx, kernel_src.c_str(), base + grf + " -DR=" + std::to_string(r_tg));
++            // round 5 lane G: with GGML_OPENCL_FUSE_GDN_CPY1 the K == 1 state store goes through the snapshot
++            // pointer (the same address unless the copy into the cache is fused)
++            const bool k1_snap = getenv("GGML_OPENCL_FUSE_GDN_CPY1") != nullptr && atoi(getenv("GGML_OPENCL_FUSE_GDN_CPY1")) != 0;
++            cl_program tg = build_program_from_source_optional(backend_ctx, kernel_src.c_str(),
++                base + grf + " -DR=" + std::to_string(r_tg) + (k1_snap ? " -DGDN_K1_SNAP" : ""));
++            backend_ctx->gdn_k1_snap = k1_snap && tg != nullptr;
+             cl_program pp = build_program_from_source_optional(backend_ctx, kernel_src.c_str(),
+                 base + (sg8 ? grf : "") + " -DGDN_PP -DR=" + std::to_string(r_pp) + " -DNSG=" + std::to_string(nsg) + " -DTC=" + std::to_string(tc));
+             if (tg != nullptr && pp != nullptr) {
+@@ -8627,6 +8648,31 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+             } else {
+                 ggml_cl_downgrade("path=fallback reason=%s what=%s", "not-built", "gdn_intel"), GGML_LOG_WARN("ggml_opencl: gated_delta_net_intel.cl not built; gated_delta_net.cl takes the op\n");
+             }
++            {
++                // round 5 lane G: the two glue kernels, built only when asked for
++                const char * e_conv = getenv("GGML_OPENCL_FUSE_GDN_CONV");
++                const char * e_out  = getenv("GGML_OPENCL_FUSE_GDN_OUT");
++                if ((e_conv != nullptr && atoi(e_conv) != 0) || (e_out != nullptr && atoi(e_out) != 0)) {
++#ifdef GGML_OPENCL_EMBED_KERNELS
++                    const std::string glue_src {
++                        #include "gdn_glue_r5g.cl.h"
++                    };
++#else
++                    const std::string glue_src = read_file("gdn_glue_r5g.cl");
++#endif
++                    cl_program gp = build_program_from_source_optional(backend_ctx, glue_src.c_str(), compile_opts);
++                    if (gp != nullptr) {
++                        cl_int e1 = CL_SUCCESS, e2 = CL_SUCCESS;
++                        backend_ctx->kernel_gdn_conv_r5g = clCreateKernel(gp, "kernel_gdn_conv_r5g", &e1);
++                        backend_ctx->kernel_rms_norm_mul_sigmul_r5g = clCreateKernel(gp, "kernel_rms_norm_mul_sigmul_r5g", &e2);
++                        if (e1 != CL_SUCCESS) backend_ctx->kernel_gdn_conv_r5g = nullptr;
++                        if (e2 != CL_SUCCESS) backend_ctx->kernel_rms_norm_mul_sigmul_r5g = nullptr;
++                        CL_CHECK(clReleaseProgram(gp));
++                    } else {
++                        GGML_LOG_WARN("ggml_opencl: gdn_glue_r5g.cl not built; GGML_OPENCL_FUSE_GDN_CONV / _OUT stay off\n");
++                    }
++                }
++            }
+             if (tg != nullptr) {
+                 CL_CHECK(clReleaseProgram(tg));
+             }
+@@ -14651,6 +14697,28 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
+     if (const char * env = getenv("GGML_OPENCL_FUSE_0049")) {
+         backend_ctx->fuse_0049 = atoi(env);
+     }
++    {
++        // round 5 lane G, all default off
++        if (const char * env = getenv("GGML_OPENCL_FUSE_GDN_CONV")) {
++            const int v = atoi(env);
++            backend_ctx->fuse_gdn_conv = (v == 1 || v == 2) ? v : 0;
++        }
++        if (const char * env = getenv("GGML_OPENCL_FUSE_GDN_CPY1")) {
++            backend_ctx->fuse_gdn_cpy1 = atoi(env) != 0;
++        }
++        if (const char * env = getenv("GGML_OPENCL_FUSE_GDN_OUT")) {
++            backend_ctx->fuse_gdn_out = atoi(env) != 0;
++        }
++        if (const char * env = getenv("GGML_OPENCL_R5G_VERIFY")) {
++            backend_ctx->r5g_verify = atoi(env) != 0;
++        }
++        if (backend_ctx->fuse_gdn_conv != 0 || backend_ctx->fuse_gdn_cpy1 || backend_ctx->fuse_gdn_out) {
++            GGML_LOG_WARN("TAKEN src=opencl path=r5g gdn_conv=%d gdn_cpy1=%d gdn_out=%d verify=%d kernels conv=%d out=%d k1snap=%d\n",
++                          backend_ctx->fuse_gdn_conv, (int) backend_ctx->fuse_gdn_cpy1, (int) backend_ctx->fuse_gdn_out,
++                          (int) backend_ctx->r5g_verify, (int) (backend_ctx->kernel_gdn_conv_r5g != nullptr),
++                          (int) (backend_ctx->kernel_rms_norm_mul_sigmul_r5g != nullptr), (int) backend_ctx->gdn_k1_snap);
++        }
++    }
+     backend_ctx->fuse_conv_add = ggml_cl_conv_add_wanted(ggml_inkling_switch_env(GGML_INKLING_SWITCH_FUSE_CONV_ADD));
+     if (const char * env = getenv("GGML_OPENCL_FUSE_NGPT")) {
+         backend_ctx->fuse_ngpt = atoi(env) != 0;
+@@ -18954,6 +19022,8 @@ static ggml_cl_fusion_facts ggml_cl_fusion_facts_of(const ggml_backend_opencl_co
+     f.fuse_mm_bias          = backend_ctx->fuse_mm_bias != 0;
+     f.fuse_0049             = backend_ctx->fuse_0049;
+     f.fuse_0050             = backend_ctx->fuse_0050;
++    f.fuse_gdn_conv         = backend_ctx->fuse_gdn_conv;
++    f.nok_gdn_conv_norm     = backend_ctx->kernel_gdn_conv_r5g == nullptr;
+     f.env_scale_act         = getenv("GGML_OPENCL_FUSE_SCALE_ACT");
+     f.env_topk_moe          = getenv("GGML_OPENCL_FUSE_TOPK_MOE");
+     f.off_mv_scale_act      = !ggml_cl_fuse_env_on("GGML_OPENCL_FUSE_MV_SCALE_ACT");
+@@ -20163,6 +20233,509 @@ static bool ggml_cl_r5a_node(ggml_backend_t backend, const ggml_cgraph * cgraph,
+     }
+ }
+ 
++// ---------------------------------------------------------------------------------------------------
++// Round 5, lane G: the glue of a one-token GATED_DELTA_NET layer (kernels/gdn_glue_r5g.cl). Three levers,
++// each off unless its switch is set. A matcher takes only the exact chain it names; anything else in the
++// span (a node that is not a view and not a member) refuses the site, and the chain's own kernels run.
++// ---------------------------------------------------------------------------------------------------
++static bool ggml_cl_r5g_viewlike(const ggml_tensor * t) {
++    return ggml_is_empty(t) || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_TRANSPOSE || t->op == GGML_OP_VIEW ||
++           t->op == GGML_OP_PERMUTE || t->op == GGML_OP_NONE;
++}
++// the next node behind k that is not a view
++static int ggml_cl_r5g_next(const ggml_cgraph * g, int k) {
++    k++;
++    while (k < g->n_nodes && ggml_cl_r5g_viewlike(g->nodes[k])) k++;
++    return k;
++}
++static void ggml_cl_r5g_why(const char * lever, int i, const char * why) {
++    if (ggml_cl_fuse_debug()) {
++        GGML_LOG_INFO("ggml_opencl: fuse=%s node=%d refused=%s\n", lever, i, why);
++    }
++}
++static cl_ulong ggml_cl_r5g_off(const ggml_tensor * t) {
++    return ((ggml_tensor_extra_cl *) t->extra)->offset + t->view_offs;
++}
++static cl_mem ggml_cl_r5g_mem(const ggml_tensor * t) {
++    return ((ggml_tensor_extra_cl *) t->extra)->data_device;
++}
++// a read region and a write region of nbytes each: the same bytes (in place) or apart, in one buffer object
++static bool ggml_cl_r5g_inplace_or_apart(const ggml_tensor * rd, const ggml_tensor * wr, size_t nbytes) {
++    if (rd->extra == nullptr || wr->extra == nullptr || ggml_cl_r5g_mem(rd) != ggml_cl_r5g_mem(wr)) {
++        return false;
++    }
++    const cl_ulong a = ggml_cl_r5g_off(rd), b = ggml_cl_r5g_off(wr);
++    return a == b || a + nbytes <= b || b + nbytes <= a;
++}
++static void ggml_cl_r5g_read(ggml_backend_opencl_context * ctx, const ggml_tensor * t, size_t nbytes, std::vector<uint8_t> & out) {
++    out.resize(nbytes);
++    CL_CHECK(clEnqueueReadBuffer(ctx->queue, ggml_cl_r5g_mem(t), CL_TRUE, ggml_cl_r5g_off(t), nbytes, out.data(), 0, NULL, NULL));
++}
++static void ggml_cl_r5g_write(ggml_backend_opencl_context * ctx, const ggml_tensor * t, const std::vector<uint8_t> & in) {
++    CL_CHECK(clEnqueueWriteBuffer(ctx->queue, ggml_cl_r5g_mem(t), CL_TRUE, ggml_cl_r5g_off(t), in.size(), in.data(), 0, NULL, NULL));
++}
++// the verify mode's verdict for one site: `outs` read behind the fused launch against the same tensors
++// read behind the chain
++static void ggml_cl_r5g_judge(ggml_backend_opencl_context * ctx, int lever, const char * name, int node,
++                              const std::vector<std::vector<uint8_t>> & fused, const std::vector<std::vector<uint8_t>> & chain,
++                              const char * const * what) {
++    ctx->r5g_checked[lever]++;
++    bool bad = false;
++    for (size_t t = 0; t < fused.size(); t++) {
++        if (fused[t].size() != chain[t].size() || memcmp(fused[t].data(), chain[t].data(), fused[t].size()) != 0) {
++            size_t nd = 0, first = (size_t) -1;
++            float fa = 0.0f, fb = 0.0f;
++            const size_t n = std::min(fused[t].size(), chain[t].size()) / sizeof(float);
++            for (size_t e = 0; e < n; e++) {
++                if (memcmp(fused[t].data() + e * 4, chain[t].data() + e * 4, 4) != 0) {
++                    if (first == (size_t) -1) {
++                        first = e;
++                        memcpy(&fa, fused[t].data() + e * 4, 4);
++                        memcpy(&fb, chain[t].data() + e * 4, 4);
++                    }
++                    nd++;
++                }
++            }
++            if (ctx->r5g_bad[lever] < 8) {
++                GGML_LOG_WARN("R5G-VERIFY lever=%s node=%d tensor=%s DIFFERENT floats=%zu of %zu first=%zu fused=%.9g chain=%.9g\n",
++                              name, node, what[t], nd, n, first, (double) fa, (double) fb);
++            }
++            bad = true;
++        }
++    }
++    if (bad) {
++        ctx->r5g_bad[lever]++;
++    }
++}
++
++// --- GGML_OPENCL_FUSE_GDN_CONV ---------------------------------------------------------------------
++struct ggml_cl_r5g_conv_plan {
++    int i_cpy = -1, i_conv = -1, i_silu = -1;
++    int i_qn = -1, i_kn = -1;       // the RMS_NORM nodes, their SCALE behind each (-1: mode 1)
++    int last = -1;
++};
++static bool ggml_cl_r5g_conv_norm(const ggml_backend_opencl_context * ctx, const ggml_cgraph * g, int k, const ggml_tensor * u,
++                                  int64_t C, int * row0, int * rows) {
++    if (k + 1 >= g->n_nodes || !(ctx->fuse_0049 & 1) || !ggml_opencl_can_fuse(ctx, g, k, { GGML_OP_RMS_NORM, GGML_OP_SCALE })) {
++        return false;
++    }
++    const ggml_tensor * n = g->nodes[k], * sc = g->nodes[k + 1], * q = n->src[0];
++    float b0;
++    memcpy(&b0, ((const int32_t *) sc->op_params) + 1, sizeof(float));
++    if (b0 != 0.0f || sc->type != GGML_TYPE_F32 || n->type != GGML_TYPE_F32 || q->type != GGML_TYPE_F32 ||
++        !ggml_is_contiguous(sc) || !ggml_are_same_shape(sc, n) || sc->extra == nullptr) {
++        return false;
++    }
++    const ggml_tensor * root = q->view_src != nullptr ? q->view_src : q;
++    if (root != u || q->ne[0] != 128 || !ggml_is_contiguous(q) || q->view_offs % (128 * sizeof(float)) != 0) {
++        return false;
++    }
++    const int64_t nr = ggml_nelements(q) / 128;
++    const int64_t r0 = (int64_t) (q->view_offs / (128 * sizeof(float)));
++    if (nr < 1 || (r0 + nr) * 128 > C) {
++        return false;
++    }
++    *row0 = (int) r0;
++    *rows = (int) nr;
++    return true;
++}
++static bool ggml_cl_r5g_conv_match(const ggml_backend_opencl_context * ctx, const ggml_cgraph * g, int i, ggml_cl_r5g_conv_plan * plan) {
++    const ggml_tensor * c = g->nodes[i];
++    if (c->op != GGML_OP_CONCAT || ctx->kernel_gdn_conv_r5g == nullptr) {
++        return false;
++    }
++    const ggml_tensor * a = c->src[0], * x = c->src[1];
++    const size_t f = sizeof(float);
++    if (a == nullptr || x == nullptr || a->extra == nullptr || x->extra == nullptr || c->extra == nullptr ||
++        c->type != GGML_TYPE_F32 || a->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32 || ggml_get_op_params_i32(c, 0) != 0) {
++        return false;
++    }
++    const int64_t C = c->ne[1];
++    if (c->ne[0] != 4 || c->ne[2] != 1 || c->ne[3] != 1 || C < 128 || C % 128 != 0 || !ggml_is_contiguous(c) ||
++        a->ne[0] != 3 || a->ne[1] != C || a->ne[2] != 1 || a->ne[3] != 1 || a->nb[0] != f || a->nb[1] != 3 * f ||
++        x->ne[0] != 1 || x->ne[1] != C || x->ne[2] != 1 || x->ne[3] != 1 || x->nb[1] % f != 0 || x->nb[1] == 0) {
++        return false;   // not this chain's concat: silent, every other concat comes through here
++    }
++    // the copy of the last three taps into the cache
++    const int k1 = ggml_cl_r5g_next(g, i);
++    if (k1 >= g->n_nodes) { ggml_cl_r5g_why("gdn_conv", i, "no-cpy"); return false; }
++    const ggml_tensor * p = g->nodes[k1];
++    if (p->op != GGML_OP_CPY || !(p->flags & GGML_TENSOR_FLAG_COMPUTE) || p->src[0] == nullptr || p->src[1] == nullptr) {
++        ggml_cl_r5g_why("gdn_conv", i, "no-cpy"); return false;
++    }
++    const ggml_tensor * tail = p->src[0], * cd = p->src[1];
++    if (tail->view_src != c || tail->view_offs != f || tail->type != GGML_TYPE_F32 || tail->ne[0] != 3 || tail->ne[1] != C ||
++        tail->ne[2] != 1 || tail->ne[3] != 1 || tail->nb[0] != f || tail->nb[1] != 4 * f ||
++        cd->type != GGML_TYPE_F32 || cd->extra == nullptr || !ggml_is_contiguous(cd) || ggml_nelements(cd) != 3 * C) {
++        ggml_cl_r5g_why("gdn_conv", i, "cpy-shape"); return false;
++    }
++    if (!ggml_cl_r5g_inplace_or_apart(a, cd, (size_t) (3 * C) * f)) {
++        ggml_cl_r5g_why("gdn_conv", i, "cache-alias"); return false;
++    }
++    // the conv over the concat, its SiLU in the store (patch 0049's pair)
++    const int k2 = ggml_cl_r5g_next(g, k1);
++    if (k2 + 1 >= g->n_nodes || !(ctx->fuse_0049 & 2)) { ggml_cl_r5g_why("gdn_conv", i, "no-conv"); return false; }
++    const ggml_tensor * v = g->nodes[k2], * u = g->nodes[k2 + 1];
++    if (v->op != GGML_OP_SSM_CONV || v->src[0] != c || u->op != GGML_OP_UNARY || ggml_get_unary_op(u) != GGML_UNARY_OP_SILU ||
++        !ggml_can_fuse(g, k2, { GGML_OP_SSM_CONV, GGML_OP_UNARY })) {
++        ggml_cl_r5g_why("gdn_conv", i, "no-conv-silu"); return false;
++    }
++    const ggml_tensor * w = v->src[1];
++    if (w == nullptr || w->extra == nullptr || u->extra == nullptr || w->type != GGML_TYPE_F32 || w->ne[0] != 4 || w->ne[1] != C ||
++        w->nb[0] != f || w->nb[1] != 4 * f || v->type != GGML_TYPE_F32 || u->type != GGML_TYPE_F32 ||
++        v->ne[0] != C || v->ne[1] != 1 || v->ne[2] != 1 || v->ne[3] != 1 ||
++        !ggml_are_same_shape(u, v) || !ggml_is_contiguous(u) || c->nb[2] != (size_t) (4 * C) * f) {
++        ggml_cl_r5g_why("gdn_conv", i, "conv-shape"); return false;
++    }
++    plan->i_cpy = k1; plan->i_conv = k2; plan->i_silu = k2 + 1; plan->last = k2 + 1;
++    plan->i_qn = plan->i_kn = -1;
++    if (ctx->fuse_gdn_conv == 2) {
++        const int k4 = ggml_cl_r5g_next(g, k2 + 1);
++        int q0 = 0, nq = 0, kk0 = 0, nk = 0;
++        if (k4 < g->n_nodes && ggml_cl_r5g_conv_norm(ctx, g, k4, u, C, &q0, &nq)) {
++            const int k6 = ggml_cl_r5g_next(g, k4 + 1);
++            if (k6 < g->n_nodes && ggml_cl_r5g_conv_norm(ctx, g, k6, u, C, &kk0, &nk) && (q0 + nq <= kk0 || kk0 + nk <= q0)) {
++                plan->i_qn = k4; plan->i_kn = k6; plan->last = k6 + 1;
++            }
++        }
++        if (plan->i_qn < 0) {
++            ggml_cl_r5g_why("gdn_conv", i, "norms-not-taken");
++        }
++    }
++    return true;
++}
++// the chain of a conv site, as the node loop runs it without the lever
++static void ggml_cl_r5g_conv_chain(ggml_backend_t backend, const ggml_cgraph * g, int i, const ggml_cl_r5g_conv_plan & plan) {
++    GGML_ASSERT(ggml_cl_compute_forward(backend, g->nodes[i]));
++    GGML_ASSERT(ggml_cl_compute_forward(backend, g->nodes[plan.i_cpy]));
++    ggml_tensor * v = g->nodes[plan.i_conv];
++    ggml_cl_ssm_conv_impl(backend, v->src[0], v->src[1], v, 1, g->nodes[plan.i_silu]);
++    for (int k : { plan.i_qn, plan.i_kn }) {
++        if (k >= 0) {
++            ggml_tensor * n = g->nodes[k], * sc = g->nodes[k + 1];
++            float s0;
++            memcpy(&s0, ((const int32_t *) sc->op_params) + 0, sizeof(float));
++            ggml_cl_rms_norm_impl(backend, n->src[0], n, s0, sc);
++        }
++    }
++}
++static void ggml_cl_r5g_conv_run(ggml_backend_t backend, const ggml_cgraph * g, int i, const ggml_cl_r5g_conv_plan & plan) {
++    ggml_backend_opencl_context * ctx = (ggml_backend_opencl_context *) backend->context;
++    const ggml_tensor * c = g->nodes[i], * a = c->src[0], * x = c->src[1];
++    const ggml_tensor * cd = g->nodes[plan.i_cpy]->src[1];
++    const ggml_tensor * w  = g->nodes[plan.i_conv]->src[1];
++    const ggml_tensor * u  = g->nodes[plan.i_silu];
++    const int64_t C = c->ne[1];
++    const size_t  f = sizeof(float);
++
++    cl_mem   qn_b = ggml_cl_r5g_mem(u), kn_b = ggml_cl_r5g_mem(u);
++    cl_ulong qn_o = 0, kn_o = 0;
++    int q0 = 0, nq = 0, k0 = 0, nk = 0;
++    float eps_q = 0.0f, post_q = 1.0f, eps_k = 0.0f, post_k = 1.0f;
++    const ggml_tensor * qs = nullptr, * ks = nullptr;
++    if (plan.i_qn >= 0) {
++        const ggml_tensor * n1 = g->nodes[plan.i_qn], * n2 = g->nodes[plan.i_kn];
++        qs = g->nodes[plan.i_qn + 1]; ks = g->nodes[plan.i_kn + 1];
++        q0 = (int) (n1->src[0]->view_offs / (128 * f)); nq = (int) (ggml_nelements(n1->src[0]) / 128);
++        k0 = (int) (n2->src[0]->view_offs / (128 * f)); nk = (int) (ggml_nelements(n2->src[0]) / 128);
++        memcpy(&eps_q, n1->op_params, sizeof(float));
++        memcpy(&eps_k, n2->op_params, sizeof(float));
++        memcpy(&post_q, ((const int32_t *) qs->op_params) + 0, sizeof(float));
++        memcpy(&post_k, ((const int32_t *) ks->op_params) + 0, sizeof(float));
++        qn_b = ggml_cl_r5g_mem(qs); qn_o = ggml_cl_r5g_off(qs);
++        kn_b = ggml_cl_r5g_mem(ks); kn_o = ggml_cl_r5g_off(ks);
++    }
++
++    const bool verify = ctx->r5g_verify;
++    std::vector<uint8_t> keep;
++    if (verify) {
++        ggml_cl_r5g_read(ctx, cd, (size_t) (3 * C) * f, keep);   // the cache row the chain overwrites
++    }
++
++    cl_kernel k = ctx->kernel_gdn_conv_r5g;
++    cl_mem   st_b = ggml_cl_r5g_mem(a),  x_b = ggml_cl_r5g_mem(x), w_b = ggml_cl_r5g_mem(w);
++    cl_mem   cat_b = ggml_cl_r5g_mem(c), cs_b = ggml_cl_r5g_mem(cd), out_b = ggml_cl_r5g_mem(u);
++    cl_ulong st_o = ggml_cl_r5g_off(a),  x_o = ggml_cl_r5g_off(x), w_o = ggml_cl_r5g_off(w);
++    cl_ulong cat_o = ggml_cl_r5g_off(c), cs_o = ggml_cl_r5g_off(cd), out_o = ggml_cl_r5g_off(u);
++    const cl_ulong nbx  = x->nb[1];
++    const int      ne00 = 128;
++    const cl_uint  opaque = 0;
++    int idx = 0;
++    CL_CHECK(clSetKernelArg(k, idx++, sizeof(cl_mem),   &st_b));
++    CL_CHECK(clSetKernelArg(k, idx++, sizeof(cl_ulong), &st_o));
++    CL_CHECK(clSetKernelArg(k, idx++, sizeof(cl_mem),   &x_b));
++    CL_CHECK(clSetKernelArg(k, idx++, sizeof(cl_ulong), &x_o));
++    CL_CHECK(clSetKernelArg(k, idx++, sizeof(cl_ulong), &nbx));
++    CL_CHECK(clSetKernelArg(k, idx++, sizeof(cl_mem),   &w_b));
++    CL_CHECK(clSetKernelArg(k, idx++, sizeof(cl_ulong), &w_o));
++    CL_CHECK(clSetKernelArg(k, idx++, sizeof(cl_mem),   &cat_b));
++    CL_CHECK(clSetKernelArg(k, idx++, sizeof(cl_ulong), &cat_o));
++    CL_CHECK(clSetKernelArg(k, idx++, sizeof(cl_mem),   &cs_b));
++    CL_CHECK(clSetKernelArg(k, idx++, sizeof(cl_ulong), &cs_o));
++    CL_CHECK(clSetKernelArg(k, idx++, sizeof(cl_mem),   &out_b));
++    CL_CHECK(clSetKernelArg(k, idx++, sizeof(cl_ulong), &out_o));
++    CL_CHECK(clSetKernelArg(k, idx++, sizeof(cl_mem),   &qn_b));
++    CL_CHECK(clSetKernelArg(k, idx++, sizeof(cl_ulong), &qn_o));
++    CL_CHECK(clSetKernelArg(k, idx++, sizeof(cl_mem),   &kn_b));
++    CL_CHECK(clSetKernelArg(k, idx++, sizeof(cl_ulong), &kn_o));
++    CL_CHECK(clSetKernelArg(k, idx++, sizeof(int),      &q0));
++    CL_CHECK(clSetKernelArg(k, idx++, sizeof(int),      &nq));
++    CL_CHECK(clSetKernelArg(k, idx++, sizeof(int),      &k0));
++    CL_CHECK(clSetKernelArg(k, idx++, sizeof(int),      &nk));
++    CL_CHECK(clSetKernelArg(k, idx++, sizeof(int),      &ne00));
++    CL_CHECK(clSetKernelArg(k, idx++, sizeof(float),    &eps_q));
++    CL_CHECK(clSetKernelArg(k, idx++, sizeof(float),    &post_q));
++    CL_CHECK(clSetKernelArg(k, idx++, sizeof(float),    &eps_k));
++    CL_CHECK(clSetKernelArg(k, idx++, sizeof(float),    &post_k));
++    CL_CHECK(clSetKernelArg(k, idx++, sizeof(cl_uint),  &opaque));
++    size_t gws[1] = { (size_t) (C / 128) * 32 };
++    size_t lws[1] = { 32 };
++    ctx->enqueue_ndrange_kernel(k, 1, gws, lws, g->nodes[plan.last]);
++    ctx->r5g_sites[0]++;
++
++    if (verify) {
++        static const char * const what[] = { "concat", "cache", "conv_silu", "q_norm", "k_norm" };
++        std::vector<const ggml_tensor *> outs = { c, cd, u };
++        std::vector<size_t> nb = { (size_t) (4 * C) * f, (size_t) (3 * C) * f, (size_t) C * f };
++        if (qs != nullptr) {
++            outs.push_back(qs); nb.push_back(ggml_nbytes(qs));
++            outs.push_back(ks); nb.push_back(ggml_nbytes(ks));
++        }
++        std::vector<std::vector<uint8_t>> fu(outs.size()), ch(outs.size());
++        for (size_t t = 0; t < outs.size(); t++) ggml_cl_r5g_read(ctx, outs[t], nb[t], fu[t]);
++        ggml_cl_r5g_write(ctx, cd, keep);
++        ggml_cl_r5g_conv_chain(backend, g, i, plan);
++        for (size_t t = 0; t < outs.size(); t++) ggml_cl_r5g_read(ctx, outs[t], nb[t], ch[t]);
++        ggml_cl_r5g_judge(ctx, 0, "gdn_conv", i, fu, ch, what);
++    }
++}
++
++// --- GGML_OPENCL_FUSE_GDN_CPY1 ---------------------------------------------------------------------
++// the K == 1 state of a one-token GATED_DELTA_NET written by the generation kernel straight into the
++// cache row the CPY behind it would copy it to. The kernel's sub-groups read their own rows of the old
++// state before they write them, so the cache row may be the state it reads.
++static bool ggml_cl_r5g_cpy1_match(const ggml_backend_opencl_context * ctx, const ggml_cgraph * g, int i, int * i_cpy) {
++    const ggml_tensor * node = g->nodes[i];
++    if (node->op != GGML_OP_GATED_DELTA_NET || !ctx->gdn_k1_snap || node->type != GGML_TYPE_F32 ||
++        ggml_get_op_params_i32(node, 0) != 1 || ggml_get_op_params_i32(node, 1) != GGML_GDN_MODE_GATHERED || node->src[6] != nullptr) {
++        return false;
++    }
++    const ggml_tensor * sv = node->src[2], * st = node->src[5];
++    const int64_t S_v = sv->ne[0], H_v = sv->ne[1], n_tok = sv->ne[2], n_seqs = sv->ne[3];
++    const size_t  f = sizeof(float);
++    if (S_v != 128 || n_tok != 1 || n_seqs != 1 || node->src[3]->ne[0] != 1 || st == nullptr || st->extra == nullptr) {
++        ggml_cl_r5g_why("gdn_cpy1", i, "shape"); return false;
++    }
++    const int64_t D = S_v * S_v * H_v;
++    const size_t  s_off = (size_t) (S_v * H_v * n_tok * n_seqs) * f;
++    // every reader of the op's output is a view; one is the state (its only reader the CPY), the others end before it
++    const int uses = ggml_node_get_use_count(g, i);
++    int found = 0, i_state = -1;
++    for (int k = i + 1; k < g->n_nodes && k <= i + 24; k++) {
++        const ggml_tensor * t = g->nodes[k];
++        bool reads = false;
++        for (int j = 0; j < GGML_MAX_SRC; j++) reads = reads || t->src[j] == node;
++        if (!reads) continue;
++        found++;
++        if ((t->op != GGML_OP_VIEW && t->op != GGML_OP_RESHAPE) || t->view_src != node) {
++            ggml_cl_r5g_why("gdn_cpy1", i, "reader-not-a-view"); return false;
++        }
++        if (t->view_offs == s_off && ggml_nelements(t) == D && ggml_is_contiguous(t) && i_state < 0) {
++            i_state = k;
++        } else if (t->view_offs + ggml_nbytes(t) > s_off) {
++            ggml_cl_r5g_why("gdn_cpy1", i, "state-read-elsewhere"); return false;
++        }
++    }
++    if (found != uses || i_state < 0 || ggml_node_get_use_count(g, i_state) != 1) {
++        ggml_cl_r5g_why("gdn_cpy1", i, "readers"); return false;
++    }
++    const int j = ggml_cl_r5g_next(g, i);
++    if (j >= g->n_nodes) { ggml_cl_r5g_why("gdn_cpy1", i, "no-cpy"); return false; }
++    const ggml_tensor * cp = g->nodes[j];
++    if (cp->op != GGML_OP_CPY || !(cp->flags & GGML_TENSOR_FLAG_COMPUTE) || cp->src[0] != g->nodes[i_state] || cp->src[1] == nullptr) {
++        ggml_cl_r5g_why("gdn_cpy1", i, "no-cpy"); return false;
++    }
++    const ggml_tensor * cd = cp->src[1];
++    if (cd->type != GGML_TYPE_F32 || cd->extra == nullptr || !ggml_is_contiguous(cd) || ggml_nelements(cd) != D ||
++        !ggml_is_contiguous(st) || ggml_nelements(st) != D) {
++        ggml_cl_r5g_why("gdn_cpy1", i, "cpy-shape"); return false;
++    }
++    if (!ggml_cl_r5g_inplace_or_apart(st, cd, (size_t) D * f)) {
++        ggml_cl_r5g_why("gdn_cpy1", i, "cache-alias"); return false;
++    }
++    *i_cpy = j;
++    return true;
++}
++static bool ggml_cl_r5g_cpy1_run(ggml_backend_t backend, const ggml_cgraph * g, int i, int i_cpy) {
++    ggml_backend_opencl_context * ctx = (ggml_backend_opencl_context *) backend->context;
++    ggml_tensor * node = g->nodes[i];
++    const ggml_tensor * cd = g->nodes[i_cpy]->src[1];
++    const ggml_tensor * sv = node->src[2];
++    const size_t f = sizeof(float);
++    const size_t D = (size_t) (sv->ne[0] * sv->ne[0] * sv->ne[1]) * f;
++    const size_t A = (size_t) (sv->ne[0] * sv->ne[1]) * f;      // the attention output in front of the state
++
++    const bool verify = ctx->r5g_verify;
++    std::vector<uint8_t> keep_cd, keep_st;
++    if (verify) {
++        ggml_cl_r5g_read(ctx, cd, D, keep_cd);
++        ggml_cl_r5g_read(ctx, node->src[5], D, keep_st);
++    }
++    ggml_cl_gdn_snap snap;
++    snap.cpy_dst = cd;
++    if (!ggml_cl_gated_delta_net_impl(backend, node, &snap)) {
++        ggml_cl_r5g_why("gdn_cpy1", i, "kernel");
++        return false;
++    }
++    ctx->r5g_sites[1]++;
++    if (verify) {
++        static const char * const what[] = { "attn_out", "cache" };
++        std::vector<std::vector<uint8_t>> fu(2), ch(2);
++        ggml_cl_r5g_read(ctx, node, A, fu[0]);
++        ggml_cl_r5g_read(ctx, cd, D, fu[1]);
++        ggml_cl_r5g_write(ctx, cd, keep_cd);
++        ggml_cl_r5g_write(ctx, node->src[5], keep_st);
++        GGML_ASSERT(ggml_cl_gated_delta_net_impl(backend, node, nullptr));
++        GGML_ASSERT(ggml_cl_compute_forward(backend, g->nodes[i_cpy]));
++        ggml_cl_r5g_read(ctx, node, A, ch[0]);
++        ggml_cl_r5g_read(ctx, cd, D, ch[1]);
++        ggml_cl_r5g_judge(ctx, 1, "gdn_cpy1", i, fu, ch, what);
++    }
++    return true;
++}
++
++// --- GGML_OPENCL_FUSE_GDN_OUT ----------------------------------------------------------------------
++// RMS_NORM, MUL (the norm weight), [views], SIGMOID(z), MUL: kernel_rms_norm_mul and kernel_sigmoid_mul_f32
++// in one launch
++static bool ggml_cl_r5g_out_match(const ggml_backend_opencl_context * ctx, const ggml_cgraph * g, int i, int * i_sig) {
++    if (ctx->kernel_rms_norm_mul_sigmul_r5g == nullptr || ctx->kernel_sigmoid_mul_f32 == nullptr || !(ctx->fuse_0049 & 4) ||
++        g->nodes[i]->op != GGML_OP_RMS_NORM || i + 1 >= g->n_nodes || g->nodes[i + 1]->op != GGML_OP_MUL ||
++        !ggml_opencl_can_fuse(ctx, g, i, { GGML_OP_RMS_NORM, GGML_OP_MUL })) {
++        return false;
++    }
++    const ggml_tensor * rn = g->nodes[i], * m1 = g->nodes[i + 1];
++    const int k = ggml_cl_r5g_next(g, i + 1);
++    if (k + 1 >= g->n_nodes) {
++        return false;
++    }
++    const ggml_tensor * sg = g->nodes[k], * m2 = g->nodes[k + 1];
++    if (sg->op != GGML_OP_UNARY || ggml_get_unary_op(sg) != GGML_UNARY_OP_SIGMOID || m2->op != GGML_OP_MUL ||
++        !(sg->flags & GGML_TENSOR_FLAG_COMPUTE) || !(m2->flags & GGML_TENSOR_FLAG_COMPUTE) ||
++        !((m2->src[0] == m1 && m2->src[1] == sg) || (m2->src[0] == sg && m2->src[1] == m1))) {
++        return false;   // a norm with no gate behind it: silent
++    }
++    const ggml_tensor * z = sg->src[0], * x = rn->src[0];
++    if (!ggml_node_has_n_uses(g, i + 1, 1) || !ggml_node_has_n_uses(g, k, 1)) {
++        ggml_cl_r5g_why("gdn_out", i, "uses"); return false;
++    }
++    if (rn->type != GGML_TYPE_F32 || m1->type != GGML_TYPE_F32 || sg->type != GGML_TYPE_F32 || m2->type != GGML_TYPE_F32 ||
++        z->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32 || z->extra == nullptr || m2->extra == nullptr ||
++        !ggml_are_same_shape(m1, rn) || !ggml_are_same_shape(m1, sg) || !ggml_are_same_shape(m1, m2) || !ggml_are_same_shape(z, sg) ||
++        !ggml_is_contiguous(m1) || !ggml_is_contiguous(m2) || !ggml_is_contiguous(z) || !ggml_is_contiguous(sg) ||
++        x->ne[0] % 4 != 0) {
++        ggml_cl_r5g_why("gdn_out", i, "shape"); return false;
++    }
++    *i_sig = k;
++    return true;
++}
++static void ggml_cl_r5g_out_run(ggml_backend_t backend, const ggml_cgraph * g, int i, int i_sig) {
++    ggml_backend_opencl_context * ctx = (ggml_backend_opencl_context *) backend->context;
++    ggml_tensor * rn = g->nodes[i], * m1 = g->nodes[i + 1], * sg = g->nodes[i_sig], * m2 = g->nodes[i_sig + 1];
++    const ggml_tensor * src0 = rn->src[0];
++    const ggml_tensor * src1 = m1->src[0] == rn ? m1->src[1] : m1->src[0];
++    const ggml_tensor * z    = sg->src[0];
++    const ggml_tensor * dst  = m2;
++
++    cl_mem   b0 = ggml_cl_r5g_mem(src0), b1 = ggml_cl_r5g_mem(src1), bd = ggml_cl_r5g_mem(dst), bz = ggml_cl_r5g_mem(z);
++    cl_ulong o0 = ggml_cl_r5g_off(src0), o1 = ggml_cl_r5g_off(src1), od = ggml_cl_r5g_off(dst), oz = ggml_cl_r5g_off(z);
++    float eps;
++    memcpy(&eps, rn->op_params, sizeof(float));
++    const int ne00 = src0->ne[0], ne01 = src0->ne[1], ne02 = src0->ne[2], ne03 = src0->ne[3];
++    const cl_ulong nb01 = src0->nb[1], nb02 = src0->nb[2], nb03 = src0->nb[3];
++    const int ne10 = src1->ne[0], ne11 = src1->ne[1], ne12 = src1->ne[2], ne13 = src1->ne[3];
++    const cl_ulong nb11 = src1->nb[1], nb12 = src1->nb[2], nb13 = src1->nb[3];
++    const cl_ulong nb1 = dst->nb[1], nb2 = dst->nb[2], nb3 = dst->nb[3];
++
++    // kernel_rms_norm_mul's work-group (ggml_opencl_op_rms_norm_fused)
++    cl_kernel kernel = ctx->kernel_rms_norm_mul_sigmul_r5g;
++    const size_t sgs = 32;
++    int nth = (int) sgs;
++    const int max_workgroup_size = ctx->get_kernel_workgroup_size(ctx->kernel_rms_norm_mul);
++    while (nth < ne00 && nth < max_workgroup_size) {
++        nth *= 2;
++    }
++    nth = MIN(nth, max_workgroup_size);
++    nth = MIN(nth, ne00);
++    size_t gws[] = { (size_t) ne01 * nth, (size_t) ne02, (size_t) ne03 };
++    size_t lws[] = { (size_t) nth, 1, 1 };
++    const cl_uint opaque = 0;
++    CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &b0));
++    CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_ulong), &o0));
++    CL_CHECK(clSetKernelArg(kernel,  2, sizeof(cl_mem),   &b1));
++    CL_CHECK(clSetKernelArg(kernel,  3, sizeof(cl_ulong), &o1));
++    CL_CHECK(clSetKernelArg(kernel,  4, sizeof(cl_mem),   &bd));
++    CL_CHECK(clSetKernelArg(kernel,  5, sizeof(cl_ulong), &od));
++    CL_CHECK(clSetKernelArg(kernel,  6, sizeof(int),      &ne00));
++    CL_CHECK(clSetKernelArg(kernel,  7, sizeof(int),      &ne01));
++    CL_CHECK(clSetKernelArg(kernel,  8, sizeof(int),      &ne02));
++    CL_CHECK(clSetKernelArg(kernel,  9, sizeof(int),      &ne03));
++    CL_CHECK(clSetKernelArg(kernel, 10, sizeof(cl_ulong), &nb01));
++    CL_CHECK(clSetKernelArg(kernel, 11, sizeof(cl_ulong), &nb02));
++    CL_CHECK(clSetKernelArg(kernel, 12, sizeof(cl_ulong), &nb03));
++    CL_CHECK(clSetKernelArg(kernel, 13, sizeof(int),      &ne10));
++    CL_CHECK(clSetKernelArg(kernel, 14, sizeof(int),      &ne11));
++    CL_CHECK(clSetKernelArg(kernel, 15, sizeof(int),      &ne12));
++    CL_CHECK(clSetKernelArg(kernel, 16, sizeof(int),      &ne13));
++    CL_CHECK(clSetKernelArg(kernel, 17, sizeof(cl_ulong), &nb11));
++    CL_CHECK(clSetKernelArg(kernel, 18, sizeof(cl_ulong), &nb12));
++    CL_CHECK(clSetKernelArg(kernel, 19, sizeof(cl_ulong), &nb13));
++    CL_CHECK(clSetKernelArg(kernel, 20, sizeof(cl_ulong), &nb1));
++    CL_CHECK(clSetKernelArg(kernel, 21, sizeof(cl_ulong), &nb2));
++    CL_CHECK(clSetKernelArg(kernel, 22, sizeof(cl_ulong), &nb3));
++    CL_CHECK(clSetKernelArg(kernel, 23, sizeof(float),    &eps));
++    CL_CHECK(clSetKernelArg(kernel, 24, sizeof(float) * sgs, NULL));
++    CL_CHECK(clSetKernelArg(kernel, 25, sizeof(cl_mem),   &bz));
++    CL_CHECK(clSetKernelArg(kernel, 26, sizeof(cl_ulong), &oz));
++    CL_CHECK(clSetKernelArg(kernel, 27, sizeof(cl_uint),  &opaque));
++    ctx->enqueue_ndrange_kernel(kernel, 3, gws, lws, dst);
++    ctx->r5g_sites[2]++;
++
++    if (ctx->r5g_verify) {
++        static const char * const what[] = { "gated" };
++        std::vector<std::vector<uint8_t>> fu(1), ch(1);
++        ggml_cl_r5g_read(ctx, dst, ggml_nbytes(dst), fu[0]);
++        // the chain: kernel_rms_norm_mul into the first MUL's tensor, then kernel_sigmoid_mul_f32
++        ggml_opencl_op_rms_norm_fused(backend, rn, m1);
++        {
++            cl_kernel ks = ctx->kernel_sigmoid_mul_f32;
++            cl_mem   s0 = ggml_cl_r5g_mem(z), s1 = ggml_cl_r5g_mem(m1);
++            cl_ulong p0 = ggml_cl_r5g_off(z), p1 = ggml_cl_r5g_off(m1);
++            CL_CHECK(clSetKernelArg(ks, 0, sizeof(cl_mem),   &s0));
++            CL_CHECK(clSetKernelArg(ks, 1, sizeof(cl_ulong), &p0));
++            CL_CHECK(clSetKernelArg(ks, 2, sizeof(cl_mem),   &s1));
++            CL_CHECK(clSetKernelArg(ks, 3, sizeof(cl_ulong), &p1));
++            CL_CHECK(clSetKernelArg(ks, 4, sizeof(cl_mem),   &bd));
++            CL_CHECK(clSetKernelArg(ks, 5, sizeof(cl_ulong), &od));
++            size_t g1[] = { (size_t) ggml_nelements(m2), 1, 1 };
++            ctx->enqueue_ndrange_kernel(ks, 1, g1, nullptr, m2);
++        }
++        ggml_cl_r5g_read(ctx, dst, ggml_nbytes(dst), ch[0]);
++        ggml_cl_r5g_judge(ctx, 2, "gdn_out", i, fu, ch, what);
++    }
++}
++// one line when the counts have moved, at the end of a graph
++static void ggml_cl_r5g_tell(ggml_backend_opencl_context * ctx) {
++    const uint64_t n = ctx->r5g_sites[0] + ctx->r5g_sites[1] + ctx->r5g_sites[2];
++    if (n == ctx->r5g_told || !(ctx->r5g_verify || ggml_cl_fuse_debug())) {
++        return;
++    }
++    ctx->r5g_told = n;
++    GGML_LOG_WARN("R5G-COUNT gdn_conv sites=%llu checked=%llu bad=%llu | gdn_cpy1 sites=%llu checked=%llu bad=%llu | gdn_out sites=%llu checked=%llu bad=%llu\n",
++                  (unsigned long long) ctx->r5g_sites[0], (unsigned long long) ctx->r5g_checked[0], (unsigned long long) ctx->r5g_bad[0],
++                  (unsigned long long) ctx->r5g_sites[1], (unsigned long long) ctx->r5g_checked[1], (unsigned long long) ctx->r5g_bad[1],
++                  (unsigned long long) ctx->r5g_sites[2], (unsigned long long) ctx->r5g_checked[2], (unsigned long long) ctx->r5g_bad[2]);
++}
++
+ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+     ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
+     backend_ctx->graph_gen++;
+@@ -20331,6 +20904,42 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+         if (backend_ctx->r5m_chk_t != nullptr && i > backend_ctx->r5m_chk_after) {
+             ggml_cl_r5m_check_done(backend_ctx);
+         }
++        // round 5 lane G (each off unless its switch is set)
++        if (!backend_ctx->disable_fusion && backend_ctx->fuse_gdn_conv != 0 && node->op == GGML_OP_CONCAT) {
++            ggml_cl_r5g_conv_plan r5g_plan;
++            if (ggml_cl_r5g_conv_match(backend_ctx, cgraph, i, &r5g_plan)) {
++                ggml_cl_r5g_conv_run(backend, cgraph, i, r5g_plan);
++                if (ggml_cl_fuse_debug()) { GGML_LOG_INFO("ggml_opencl: fuse=gdn_conv node=%d last=%d norms=%d\n", i, r5g_plan.last, (int) (r5g_plan.i_qn >= 0)); }
++                // the marker names the span the launch covers: with the q and k norms it reaches their SCALEs
++                if (r5g_plan.i_qn >= 0) {
++                    ggml_cl_ftrace_fused(backend_ctx, i, r5g_plan.last, "gdn_conv_norm");
++                } else {
++                    ggml_cl_ftrace_fused(backend_ctx, i, r5g_plan.last, "gdn_conv");
++                }
++                i = r5g_plan.last;
++                continue;
++            }
++        }
++        if (!backend_ctx->disable_fusion && backend_ctx->fuse_gdn_cpy1 && node->op == GGML_OP_GATED_DELTA_NET) {
++            int r5g_cpy = -1;
++            if (ggml_cl_r5g_cpy1_match(backend_ctx, cgraph, i, &r5g_cpy) && ggml_cl_r5g_cpy1_run(backend, cgraph, i, r5g_cpy)) {
++                if (ggml_cl_fuse_debug()) { GGML_LOG_INFO("ggml_opencl: fuse=gdn_cpy1 node=%d cpy=%d\n", i, r5g_cpy); }
++                ggml_cl_ftrace_fused(backend_ctx, i, r5g_cpy, "gdn_cpy1");
++                i = r5g_cpy;
++                continue;
++            }
++        }
++        if (!backend_ctx->disable_fusion && backend_ctx->fuse_gdn_out && node->op == GGML_OP_RMS_NORM) {
++            int r5g_sig = -1;
++            if (ggml_cl_r5g_out_match(backend_ctx, cgraph, i, &r5g_sig)) {
++                ggml_cl_r5g_out_run(backend, cgraph, i, r5g_sig);
++                if (ggml_cl_fuse_debug()) { GGML_LOG_INFO("ggml_opencl: fuse=gdn_out node=%d last=%d\n", i, r5g_sig + 1); }
++                ggml_cl_ftrace_fused(backend_ctx, i, r5g_sig + 1, "rms_norm_mul_sigmoid_mul");
++                i = r5g_sig + 1;
++                continue;
++            }
++        }
++
+         // patch 0114, before the shorter rms_norm patterns its first node also starts
+         if (!backend_ctx->disable_fusion && node->op == GGML_OP_RMS_NORM && ggml_opencl_can_fuse_ngpt(backend_ctx, cgraph, i)) {
+             ggml_cl_ngpt_fused(backend, cgraph->nodes + i);
+@@ -20920,6 +21529,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+         }
+     }
+ 
++    ggml_cl_r5g_tell(backend_ctx);
+     ggml_cl_ftrace_graph_end(backend_ctx, cgraph);
+     return GGML_STATUS_SUCCESS;
+ }
+diff --git a/ggml/src/ggml-opencl/kernels/gated_delta_net_intel.cl b/ggml/src/ggml-opencl/kernels/gated_delta_net_intel.cl
+index fedbc05..3aab7ed 100644
+--- a/ggml/src/ggml-opencl/kernels/gated_delta_net_intel.cl
++++ b/ggml/src/ggml-opencl/kernels/gated_delta_net_intel.cl
+@@ -581,7 +581,13 @@ kernel void kernel_gated_delta_net_tg(
+     }
+ 
+     if (K == 1u) {
++#ifdef GDN_K1_SNAP
++        // round 5 lane G (GGML_OPENCL_FUSE_GDN_CPY1): the snapshot pointer, which is dst's state region
++        // unless the copy into the cache is fused. This sub-group read its rows of the old state above.
++        global float * sb = (global float *)(snap_buf + off_snap) + state_base;
++#else
+         global float * sb = data_dst + s_off + state_base;
++#endif
+         #pragma unroll
+         for (int r = 0; r < R; ++r)
+             #pragma unroll
+diff --git a/ggml/src/ggml-opencl/kernels/gdn_glue_r5g.cl b/ggml/src/ggml-opencl/kernels/gdn_glue_r5g.cl
+new file mode 100644
+index 0000000..775d8e2
+--- /dev/null
++++ b/ggml/src/ggml-opencl/kernels/gdn_glue_r5g.cl
+@@ -0,0 +1,203 @@
++#pragma OPENCL EXTENSION cl_khr_fp16 : enable
++
++#ifdef cl_intel_subgroups
++#pragma OPENCL EXTENSION cl_intel_subgroups : enable
++#else
++#pragma OPENCL EXTENSION cl_khr_subgroups : enable
++#endif
++
++#ifdef cl_intel_required_subgroup_size
++#pragma OPENCL EXTENSION cl_intel_required_subgroup_size : enable
++#define INTEL_GPU 1
++#define REQD_SUBGROUP_SIZE_32 __attribute__((intel_reqd_sub_group_size(32)))
++#else
++#define REQD_SUBGROUP_SIZE_32
++#endif
++
++//------------------------------------------------------------------------------
++// Round 5, lane G. The glue around a GATED_DELTA_NET node of a one-token decode step, in fewer launches.
++// Each kernel keeps the expressions of the kernels it stands for (this file is built with the same
++// options, -cl-fast-relaxed-math -cl-mad-enable), so its stores are meant to be the chain's bits;
++// GGML_OPENCL_R5G_VERIFY=1 runs the chain behind every taken site and compares the bytes.
++//------------------------------------------------------------------------------
++
++// kernel_gdn_conv_r5g (GGML_OPENCL_FUSE_GDN_CONV): for C channels (C a multiple of 128)
++//   CONCAT   cat[ch] = { st[ch][0..2], x[ch] }                   (kernel_concat_b4_pack)
++//   CPY      cs[ch]  = { cat[ch][1..3] }                         (kernel_cpy_f32_f32_pack; cs may be st itself)
++//   SSM_CONV out[ch] = silu(dot(cat[ch], w[ch]))                 (kernel_ssm_conv_f32_f32_4 with act)
++//   RMS_NORM + SCALE over rows of 128 channels, for the row ranges [q0, q0+qn) and [k0, k0+kn)
++//                                                                (kernel_rms_norm with post; nq = nk = 0: none)
++// A sub-group of 32 lanes takes 128 channels, lane l the channels 4l .. 4l+3: that is kernel_rms_norm's own
++// layout for a row of 128 (its lanes 0..31 hold one float4 each, the second sub-group of its work-group
++// adds 0). Every lane reads its 12 state floats before it writes them, and no other lane touches them.
++REQD_SUBGROUP_SIZE_32
++kernel void kernel_gdn_conv_r5g(
++        global const char * st_buf,  ulong off_st,
++        global const char * x_buf,   ulong off_x, ulong nbx,
++        global const char * w_buf,   ulong off_w,
++        global       char * cat_buf, ulong off_cat,
++        global       char * cs_buf,  ulong off_cs,
++        global       char * out_buf, ulong off_out,
++        global       char * qn_buf,  ulong off_qn,
++        global       char * kn_buf,  ulong off_kn,
++        int   q0, int nq, int k0, int nk,
++        int   ne00,
++        float eps_q, float post_q,
++        float eps_k, float post_k,
++        uint  opaque
++) {
++    const int grp  = get_group_id(0);
++    const int lane = get_sub_group_local_id();
++    const int ch   = grp * 128 + lane * 4;
++
++    global const float * st  = (global const float *)(st_buf + off_st) + (ulong) ch * 3;
++    global const float * w   = (global const float *)(w_buf + off_w) + (ulong) ch * 4;
++    global       float * cat = (global float *)(cat_buf + off_cat) + (ulong) ch * 4;
++    global       float * cs  = (global float *)(cs_buf + off_cs) + (ulong) ch * 3;
++    global       float * out = (global float *)(out_buf + off_out) + ch;
++
++    // the reads, all before any store
++    const float4 a0 = vload4(0, st);
++    const float4 a1 = vload4(1, st);
++    const float4 a2 = vload4(2, st);
++    const float x0 = *(global const float *)(x_buf + off_x + (ulong)(ch + 0) * nbx);
++    const float x1 = *(global const float *)(x_buf + off_x + (ulong)(ch + 1) * nbx);
++    const float x2 = *(global const float *)(x_buf + off_x + (ulong)(ch + 2) * nbx);
++    const float x3 = *(global const float *)(x_buf + off_x + (ulong)(ch + 3) * nbx);
++
++    // the concat's rows: three state taps and the new column
++    const float4 r0 = (float4)(a0.s0, a0.s1, a0.s2, x0);
++    const float4 r1 = (float4)(a0.s3, a1.s0, a1.s1, x1);
++    const float4 r2 = (float4)(a1.s2, a1.s3, a2.s0, x2);
++    const float4 r3 = (float4)(a2.s1, a2.s2, a2.s3, x3);
++
++    const float4 c0 = vload4(0, w);
++    const float4 c1 = vload4(1, w);
++    const float4 c2 = vload4(2, w);
++    const float4 c3 = vload4(3, w);
++
++    vstore4(r0, 0, cat);
++    vstore4(r1, 1, cat);
++    vstore4(r2, 2, cat);
++    vstore4(r3, 3, cat);
++
++    // the copy into the cache: the last three taps of each row
++    vstore4((float4)(r0.s1, r0.s2, r0.s3, r1.s1), 0, cs);
++    vstore4((float4)(r1.s2, r1.s3, r2.s1, r2.s2), 1, cs);
++    vstore4((float4)(r2.s3, r3.s1, r3.s2, r3.s3), 2, cs);
++
++    // kernel_ssm_conv_f32_f32_4 with nc = 4: one dot a channel, then kernel_silu's formula
++    float s0 = 0.0f; s0 += dot(r0, c0);
++    float s1 = 0.0f; s1 += dot(r1, c1);
++    float s2 = 0.0f; s2 += dot(r2, c2);
++    float s3 = 0.0f; s3 += dot(r3, c3);
++    float4 y;
++    y.s0 = s0 / (1.0f + exp(-s0));
++    y.s1 = s1 / (1.0f + exp(-s1));
++    y.s2 = s2 / (1.0f + exp(-s2));
++    y.s3 = s3 / (1.0f + exp(-s3));
++    vstore4(y, 0, out);
++
++    const bool in_q = grp >= q0 && grp < q0 + nq;
++    const bool in_k = grp >= k0 && grp < k0 + nk;
++    if (in_q || in_k) {
++        // kernel_rms_norm on a row of 128: the lane's float4 squared, its four parts added, the lanes reduced
++        const float4 xv = as_float4(as_uint4(y) ^ opaque);   // the stored row, as the norm's kernel reads it
++        float4 sumf = 0;
++        sumf += xv * xv;
++        float all_sum = sumf.s0 + sumf.s1 + sumf.s2 + sumf.s3;
++        all_sum = sub_group_reduce_add(all_sum);
++        float mean = as_float(as_uint(all_sum) ^ opaque);
++        mean /= ne00;
++        mean = as_float(as_uint(mean) ^ opaque);
++        const float eps   = in_q ? eps_q : eps_k;
++        const float post  = in_q ? post_q : post_k;
++        const float scale = 1.0f / sqrt(mean + eps);
++        global float * nd = in_q ? (global float *)(qn_buf + off_qn) + (ulong)(grp - q0) * 128 + lane * 4
++                                 : (global float *)(kn_buf + off_kn) + (ulong)(grp - k0) * 128 + lane * 4;
++        vstore4(as_float4(as_uint4(xv * scale) ^ opaque) * post, 0, nd);
++    }
++}
++
++// kernel_rms_norm_mul_sigmul_r5g (GGML_OPENCL_FUSE_GDN_OUT): kernel_rms_norm_mul, and the product of its
++// store with sigmoid(z) (kernel_sigmoid_mul_f32) in the same store. The arguments, the work-group and
++// the sums are kernel_rms_norm_mul's; z has dst's shape and is contiguous.
++REQD_SUBGROUP_SIZE_32
++kernel void kernel_rms_norm_mul_sigmul_r5g(
++        global char * src0,
++        ulong offset0,
++        global char * src1,
++        ulong offset1,
++        global char * dst,
++        ulong offsetd,
++        int ne00,
++        int ne01,
++        int ne02,
++        int ne03,
++        ulong nb01,
++        ulong nb02,
++        ulong nb03,
++        int ne10,
++        int ne11,
++        int ne12,
++        int ne13,
++        ulong nb11,
++        ulong nb12,
++        ulong nb13,
++        ulong nb1,
++        ulong nb2,
++        ulong nb3,
++        float eps,
++        local float * sum,
++        global char * srcz,
++        ulong offsetz,
++        uint  opaque
++) {
++    src0 = src0 + offset0;
++    src1 = src1 + offset1;
++    dst  = dst  + offsetd;
++    srcz = srcz + offsetz;
++
++    if (get_sub_group_id() == 0) {
++        sum[get_sub_group_local_id()] = 0.0f;
++    }
++
++    int i03 = get_group_id(2);
++    int i02 = get_group_id(1);
++    int i01 = get_group_id(0);
++
++    global float4 * x = (global float4 *) (src0 + i03*nb03 + i02*nb02 + i01*nb01);
++    global float4 * f = (global float4 *) (src1 + (i03%ne13)*nb13 + (i02%ne12)*nb12 + (i01%ne11)*nb11);
++    global float4 * z = (global float4 *) (srcz + i03*nb3 + i02*nb2 + i01*nb1);
++
++    float sumf = 0;
++
++    // parallel sum
++    for (int i00 = get_local_id(0); i00 < ne00/4; i00 += get_local_size(0)) {
++        sumf += dot(x[i00], x[i00]);
++    }
++    sumf = sub_group_reduce_add(sumf);
++
++    barrier(CLK_LOCAL_MEM_FENCE);
++
++    if (get_sub_group_local_id() == 0) {
++        sum[get_sub_group_id()] = sumf;
++    }
++
++    barrier(CLK_LOCAL_MEM_FENCE);
++
++    sumf = sum[get_sub_group_local_id()];
++    sumf = sub_group_reduce_add(sumf);
++
++    float mean  = sumf / ne00;
++    float scale = 1.0f/sqrt(mean + eps);
++
++    global float4 * y = (global float4 *) (dst + i03*nb3 + i02*nb2 + i01*nb1);
++    for (int i00 = get_local_id(0); i00 < ne00/4; i00 += get_local_size(0)) {
++        // the norm's store, then the sigmoid kernel's s * src1 with that store as src1
++        const float4 t  = as_float4(as_uint4((x[i00] * scale) * f[i00%(ne10/4)]) ^ opaque);
++        const float4 zv = z[i00];
++        const float4 s  = 1.0f / (1.0f + exp(-zv));
++        y[i00] = s * t;
++    }
++}
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 8a551c8..d5ad782 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -8362,6 +8362,101 @@ struct test_gated_delta_net_replay : public test_case {
+ };
+ 
+ // GGML_OP_GATED_DELTA_NET + GGML_OP_CPY (recurrent cache fusion)
++// Round 5 lane G: the glue of a one-token GATED_DELTA_NET layer as a decode step builds it: the conv state
++// concat, its copy back into the cache row it was read from, ssm_conv + silu, the q and k rms_norm + scale,
++// the op with its K == 1 state copied into the cache row it read, and rms_norm * weight gated by sigmoid(z).
++// The OpenCL levers GGML_OPENCL_FUSE_GDN_CONV / _CPY1 / _OUT take these chains; with them unset the same
++// graph runs the chains' own kernels. GGML_OPENCL_R5G_VERIFY=1 compares both on the device, byte for byte.
++struct test_gdn_decode_glue : public test_case {
++    const int64_t S;   // head size
++    const int64_t H;   // v heads; q and k have H / 2
++
++    ggml_tensor * cpy_r = nullptr;
++    ggml_tensor * cpy_s = nullptr;
++    ggml_tensor * conv  = nullptr;
++    ggml_tensor * gated = nullptr;
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "GDN_DECODE_GLUE";
++    }
++
++    std::string vars() override {
++        return VARS_TO_STR2(S, H);
++    }
++
++    bool run_whole_graph() override { return true; }
++    std::vector<ggml_tensor *> fusion_test_nodes() override { return { cpy_r, cpy_s, conv, gated }; }
++
++    test_gdn_decode_glue(int64_t S = 128, int64_t H = 32) : S(S), H(H) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        const int64_t Hk = H / 2;
++        const int64_t C  = 2 * S * Hk + S * H;
++        const int64_t D  = S * S * H;
++
++        ggml_tensor * cache_r = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3 * C, 1);
++        ggml_set_name(cache_r, "cache_r");
++        ggml_tensor * cache_s = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, 1);
++        ggml_set_name(cache_s, "cache_s");
++        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, C, 1, 1);
++        ggml_set_name(x, "x");
++        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, C);
++        ggml_set_name(w, "weight");
++        ggml_tensor * g = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H, 1, 1);
++        ggml_set_name(g, "g");
++        ggml_tensor * beta = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H, 1, 1);
++        ggml_set_name(beta, "beta");
++        ggml_tensor * z = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H, 1, 1);
++        ggml_set_name(z, "z");
++        ggml_tensor * wn = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, S);
++        ggml_set_name(wn, "wnorm");
++
++        ggml_tensor * conv_state = ggml_reshape_3d(ctx, ggml_view_1d(ctx, cache_r, 3 * C, 0), 3, C, 1);
++        ggml_tensor * conv_x     = ggml_concat(ctx, conv_state, ggml_transpose(ctx, x), 0);
++        ggml_tensor * last       = ggml_view_3d(ctx, conv_x, 3, C, 1, conv_x->nb[1], conv_x->nb[2], ggml_element_size(conv_x));
++        cpy_r = ggml_cpy(ctx, last, ggml_view_1d(ctx, cache_r, 3 * C, 0));
++        ggml_set_name(cpy_r, "conv_state_cpy");
++        ggml_build_forward_expand(gf, cpy_r);
++
++        conv = ggml_silu(ctx, ggml_ssm_conv(ctx, conv_x, w));
++        ggml_set_name(conv, "conv_silu");
++        const size_t es = ggml_element_size(conv);
++        ggml_tensor * q = ggml_view_4d(ctx, conv, S, Hk, 1, 1, S * es, C * es, C * es, 0);
++        ggml_tensor * k = ggml_view_4d(ctx, conv, S, Hk, 1, 1, S * es, C * es, C * es, S * Hk * es);
++        ggml_tensor * v = ggml_view_4d(ctx, conv, S, H,  1, 1, S * es, C * es, C * es, 2 * S * Hk * es);
++        q = ggml_scale(ctx, ggml_rms_norm(ctx, q, 1e-6f / (float) S), 1.0f / sqrtf((float) S));
++        k = ggml_scale(ctx, ggml_rms_norm(ctx, k, 1e-6f / (float) S), 1.0f / sqrtf((float) S));
++
++        ggml_tensor * state = ggml_reshape_4d(ctx, ggml_view_1d(ctx, cache_s, D, 0), S, S, H, 1);
++        ggml_tensor * gdn   = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr, false);
++        ggml_set_name(gdn, "gdn_out");
++        ggml_tensor * attn = ggml_view_4d(ctx, gdn, S, H, 1, 1, S * es, S * H * es, S * H * es, 0);
++        ggml_tensor * ns   = ggml_view_4d(ctx, gdn, S, S, H, 1, S * es, S * S * es, D * es, S * H * es);
++        cpy_s = ggml_cpy(ctx, ns, ggml_view_2d(ctx, cache_s, D, 1, cache_s->nb[1], 0));
++        ggml_set_name(cpy_s, "state_cpy");
++        ggml_build_forward_expand(gf, cpy_s);
++
++        ggml_tensor * nm = ggml_mul(ctx, ggml_rms_norm(ctx, attn, 1e-6f), wn);
++        gated = ggml_mul(ctx, nm, ggml_sigmoid(ctx, z));
++        ggml_set_name(gated, "out");
++        return gated;
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
++            if (ggml_is_view_op(t->op)) { continue; }
++            if (strcmp(t->name, "g") == 0) {
++                init_tensor_uniform(t, -20.0f, -1e-4f);
++            } else if (strcmp(t->name, "beta") == 0) {
++                init_tensor_uniform(t, 0.0f, 1.0f);
++            } else {
++                init_tensor_uniform(t);
++            }
++        }
++    }
++};
++
+ struct test_gated_delta_net_cache_fusion : public test_case {
+     const ggml_type type;
+ 
+@@ -21895,6 +21990,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,   8, 2, 2, false, false));
+ 
+     // gdn + cache cpy fusion
++    test_cases.emplace_back(new test_gdn_decode_glue(128, 32));   // round 5 lane G, the decode step's own shape
++    test_cases.emplace_back(new test_gdn_decode_glue(128, 4));
+     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   2, 1));
+     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   4, 1));
+     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   4, 1));
+diff --git a/tests/test-opencl-fusions.cpp b/tests/test-opencl-fusions.cpp
+index 09b33e8..fc643c8 100644
+--- a/tests/test-opencl-fusions.cpp
++++ b/tests/test-opencl-fusions.cpp
+@@ -93,6 +93,7 @@ static const expect k_expect[GGML_CL_FUSION_COUNT] = {
+     { "mv_pair_glu", "[[\"MUL_MAT\",\"MUL_MAT\",\"SWIGLU\"]]", "GGML_OPENCL_FUSE_MV_PAIR_GLU (default on; 0 turns it off)" },
+     { "moe_gu", "[[\"MUL_MAT_ID\",\"MUL_MAT_ID\",\"SWIGLU\"]]", "GGML_OPENCL_FUSE_MOE_GU (default on; 0 turns it off)" },
+     { "mv_f16_pair", "[[\"MUL_MAT\",\"MUL_MAT\"]]", "GGML_OPENCL_FUSE_MV_F16_PAIR (default on; 0 turns it off)" },
++    { "gdn_conv_norm", "[[\"CONCAT\",\"CPY\",\"SSM_CONV\",\"SILU\",\"RMS_NORM\",\"SCALE\",\"RMS_NORM\",\"SCALE\"]]", "GGML_OPENCL_FUSE_GDN_CONV (default on; 0 turns it off; 1 takes the conv alone, the q and k norms stay out)" },
+ };
+ 
+ // the id a name has in this table: the checks name a fusion, never a number
+@@ -165,6 +166,9 @@ static ggml_cl_fusion_facts f0(void) {
+     f.off_mv_f16_pair      = false;
+     f.nok_mv_f16_pair      = false;
+ 
++    f.fuse_gdn_conv        = 0;       // the switch off: the shipped default is 2 (0568)
++    f.nok_gdn_conv_norm    = false;
++
+     return f;
+ }
+ 
+@@ -182,6 +186,9 @@ static want f0_want(int id) {
+     if (std::strcmp(name, "mul_mat_glu") == 0) {
+         return { GGML_FTRACE_FUSION_DOWNGRADED, "path=fallback reason=not-built what=mul_mat_glu" };
+     }
++    if (std::strcmp(name, "gdn_conv_norm") == 0) {
++        return { GGML_FTRACE_FUSION_OFF, "switched off by GGML_OPENCL_FUSE_GDN_CONV (default 2)" };
++    }
+ 
+     return { GGML_FTRACE_FUSION_ON, nullptr };
+ }
+@@ -833,6 +840,56 @@ static void test_state(void) {
+         expect_state("S47", f, e, 1, 1);
+     }
+ 
++
++    // S48: the lever at 1, the conv alone: the q and k norms stay out
++    {
++        ggml_cl_fusion_facts f = f0();
++
++        f.fuse_gdn_conv = 1;
++
++        static const named e[] = { OFF("gdn_conv_norm", "GGML_OPENCL_FUSE_GDN_CONV=1 takes the conv alone: the norms stay out") };
++
++        expect_state("S48", f, e, 1, 1);
++    }
++
++    // S49: the lever at 2 with the conv and SiLU pair fused: on
++    {
++        ggml_cl_fusion_facts f = f0();
++
++        f.fuse_gdn_conv = 2;
++
++        static const named e[] = { ON("gdn_conv_norm") };
++
++        expect_state("S49", f, e, 1, 1);
++    }
++
++    // S50: the conv and SiLU pair off (GGML_OPENCL_FUSE_0049 bit 2): the glue's chain has no silu to fold in
++    {
++        ggml_cl_fusion_facts f = f0();
++
++        f.fuse_gdn_conv = 2;
++        f.fuse_0049     = 5;
++
++        static const named e[] = {
++            OFF("gdn_conv_norm", "GGML_OPENCL_FUSE_0049 bit 2 clear"),
++            OFF("ssm_conv_silu", "GGML_OPENCL_FUSE_0049 bit 2 clear"),
++        };
++
++        expect_state("S50", f, e, 2, 1);
++    }
++
++    // S51: the glue's kernel not built
++    {
++        ggml_cl_fusion_facts f = f0();
++
++        f.fuse_gdn_conv     = 2;
++        f.nok_gdn_conv_norm = true;
++
++        static const named e[] = { DOWN("gdn_conv_norm", "path=fallback reason=not-built what=gdn_conv_norm") };
++
++        expect_state("S51", f, e, 1, 1);
++    }
++
+ }
+ 
+ // group range: an id outside the table is none of the states (the backend never asks one)
+-- 
+2.39.5
+

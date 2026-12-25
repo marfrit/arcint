@@ -32,9 +32,10 @@ Inputs
   --outfile FILE      the drafter GGUF
   --outtype           bf16 (the source's bits, default), f16 or f32 for the 2-D weights
   --markov-w1         f32 (default) or as-outtype: markov_w1's type. F32 is the bfloat16 widened (exact,
-                      2 x the bytes: 204,859,392 B for Inkling 2): the OpenCL backend takes an F32 GET_ROWS
-                      on the card, while a BF16 weight it declines stays in host memory and its row is a CPU
-                      island every Markov step (patch 0240's measurement). The reference keeps it bfloat16.
+                      2 x the bytes: 204,859,392 B for Inkling 2): the table stays exact on the card, and its
+                      row is an F32 GET_ROWS there. Since patch 0437 a BF16 table is read on the card as
+                      well - the backend converts it once on upload and holds it as f16, so the hold is
+                      f16's range - at half the bytes. The reference keeps it bfloat16.
 
 What is computed and not copied (as in #32218)
   markov_w2.weight / .bias = unembed[:unpadded] @ hidden_out.weight / .bias, in float64

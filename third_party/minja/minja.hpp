@@ -1381,7 +1381,7 @@ static bool in(const Value & value, const Value & container) {
 
 class BinaryOpExpr : public Expression {
 public:
-    enum class Op { StrConcat, Add, Sub, Mul, MulMul, Div, DivDiv, Mod, Eq, Ne, Lt, Gt, Le, Ge, And, Or, In, NotIn, Is, IsNot };
+    enum class Op { StrConcat, Add, Sub, Mul, MulMul, Div, DivDiv, Mod, Eq, Ne, Lt, Gt, Le, Ge, And, Or, In, NotIn, Is, IsNot, SameAs, NotSameAs };
 private:
     std::shared_ptr<Expression> left;
     std::shared_ptr<Expression> right;
@@ -1446,6 +1446,18 @@ public:
               case Op::Mod:       return l.get<int64_t>() % r.get<int64_t>();
               case Op::Eq:        return l == r;
               case Op::Ne:        return l != r;
+              case Op::SameAs:
+              case Op::NotSameAs: {
+                bool same = false;
+                if (l.is_null() && r.is_null()) same = true;
+                else if (l.is_boolean() && r.is_boolean()) same = l.get<bool>() == r.get<bool>();
+                else if (l.is_number_integer() && r.is_number_integer()) same = l.get<int64_t>() == r.get<int64_t>();
+                else if (l.is_number_float() && r.is_number_float()) same = l.get<double>() == r.get<double>();
+                else if (l.is_string() && r.is_string()) same = l.get<std::string>() == r.get<std::string>();
+                else if (l.is_array() && r.is_array()) same = l == r;
+                else if (l.is_object() && r.is_object()) same = l == r;
+                return Value(op == Op::SameAs ? same : !same);
+              }
               case Op::Lt:        return l < r;
               case Op::Gt:        return l > r;
               case Op::Le:        return l <= r;
@@ -2047,6 +2059,17 @@ private:
 
               auto identifier = parseIdentifier();
               if (!identifier) throw std::runtime_error("Expected identifier after 'is' keyword");
+
+              // Local patch (2026-12-22): Jinja's `sameas` test (`x is [not] sameas y`),
+              // used by Muse Glimmer 1.5's chat template (`d is not sameas false`). See PATCHES.md.
+              if (identifier->get_name() == "sameas") {
+                auto target = parseStringConcat();
+                if (!target) throw std::runtime_error("Expected expression after 'sameas' test");
+                return std::make_shared<BinaryOpExpr>(
+                    left->location,
+                    std::move(left), std::move(target),
+                    negated ? BinaryOpExpr::Op::NotSameAs : BinaryOpExpr::Op::SameAs);
+              }
 
               return std::make_shared<BinaryOpExpr>(
                   left->location,
@@ -2885,6 +2908,25 @@ inline std::shared_ptr<Context> Context::builtins() {
   };
   globals.set("lower", char_transform_function("lower", ::tolower));
   globals.set("upper", char_transform_function("upper", ::toupper));
+  // Local patch (2026-12-22): Jinja's `replace` filter (`s | replace(old, new[, count])`).
+  // minja had `.replace()` as a string method only; Muse Glimmer 1.5's chat template
+  // chains `value | string | replace(...)` in `esc`/`esc_header`/`esc_attr`. See PATCHES.md.
+  globals.set("replace", simple_function("replace", { "s", "old", "new", "count" }, [](const std::shared_ptr<Context> &, Value & args) -> Value {
+    auto str    = args.at("s").to_str();
+    auto before = args.at("old").get<std::string>();
+    auto after  = args.at("new").get<std::string>();
+    int64_t count = args.contains("count") && !args.at("count").is_null()
+                        ? args.at("count").to_int()
+                        : static_cast<int64_t>(str.size()) + 1;
+    if (before.empty()) return Value(str);
+    size_t pos = 0;
+    while (count > 0 && (pos = str.find(before, pos)) != std::string::npos) {
+      str.replace(pos, before.size(), after);
+      pos += after.size();
+      --count;
+    }
+    return Value(str);
+  }));
   globals.set("default", Value::callable([=](const std::shared_ptr<Context> &, ArgumentsValue & args) {
     args.expectArgs("default", {2, 3}, {0, 1});
     auto & value = args.args[0];
@@ -3079,15 +3121,25 @@ inline std::shared_ptr<Context> Context::builtins() {
   globals.set("in", simple_function("in", { "item", "items" }, [](const std::shared_ptr<Context> &, Value & args) -> Value {
       return in(args.at("item"), args.at("items"));
   }));
-  globals.set("unique", simple_function("unique", { "items" }, [](const std::shared_ptr<Context> &, Value & args) -> Value {
+  // Local patch (2026-12-22): accept Jinja2's `case_sensitive` keyword on `unique`
+  // (Muse Glimmer 1.5's template calls `rt.names | unique(case_sensitive=true)`). See PATCHES.md.
+  globals.set("unique", simple_function("unique", { "items", "case_sensitive" }, [](const std::shared_ptr<Context> &, Value & args) -> Value {
       auto & items = args.at("items");
       if (!items.is_array()) throw std::runtime_error("object is not iterable");
+      const bool case_sensitive = args.get("case_sensitive").to_bool();
       std::unordered_set<Value> seen;
       auto result = Value::array();
       for (size_t i = 0, n = items.size(); i < n; i++) {
-        auto pair = seen.insert(items.at(i));
+        const auto & item = items.at(i);
+        Value key = item;
+        if (!case_sensitive && key.is_string()) {
+          auto text = key.get<std::string>();
+          std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+          key = Value(text);
+        }
+        auto pair = seen.insert(key);
         if (pair.second) {
-          result.push_back(items.at(i));
+          result.push_back(item);
         }
       }
       return result;

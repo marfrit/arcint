@@ -19,6 +19,14 @@ std::vector<std::string_view> split(std::string_view s, char sep);
 // memory-map lines in DESIGN.md §4.
 std::string human_bytes(uint64_t bytes);
 
+// RFC 4648 base64 of the raw bytes, with `=` padding and no line breaks: the
+// spelling llama.cpp server's `encoding_format: "base64"` answers an embedding
+// with (tools/server/server-common.cpp's format_embeddings_response_oaicompat,
+// which encodes the float32 buffer as it sits in memory). Decode is not here:
+// nothing arcint serves reads base64 back, and the image `data:` URI path hands
+// its bytes to the projector's own decoder.
+std::string base64_encode(std::string_view bytes);
+
 // Longest k with 0 < k < stop.size() such that `text` ends with the first k
 // bytes of `stop`. Zero when no proper prefix of `stop` closes `text`.
 //

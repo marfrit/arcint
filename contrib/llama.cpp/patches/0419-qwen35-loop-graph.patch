@@ -20,7 +20,7 @@ index 8bd5abb3..733c540e 100644
      // one LoRA site at the spec's leaf names: a is [d_in, lora_rank], b is [lora_rank, d_out], the
      // two gates exist only where the checkpoint has per-pass deltas (the core, never the coda).
 diff --git a/src/models/qwen35-loop.cpp b/src/models/qwen35-loop.cpp
-index a4b1519d..992ffba6 100644
+index a4b1519..7209229 100644
 --- a/src/models/qwen35-loop.cpp
 +++ b/src/models/qwen35-loop.cpp
 @@ -477,13 +477,18 @@ void llama_model_qwen35_loop::load_arch_tensors(llama_model_loader & ml) {
@@ -49,7 +49,7 @@ index a4b1519d..992ffba6 100644
      }
  
      hparams.n_layer_all = (uint32_t) (n_slot + n_nextn);
-@@ -503,6 +508,322 @@ void llama_model_qwen35_loop::post_arch_tensors(llama_model_loader & ml) {
+@@ -503,6 +508,324 @@ void llama_model_qwen35_loop::post_arch_tensors(llama_model_loader & ml) {
      }
  }
  
@@ -86,12 +86,14 @@ index a4b1519d..992ffba6 100644
 +// is_recr(il) picks the recurrent input, the other blocks the KV input, exactly as
 +// the stock walk does.
 +//
-+// The drafter's tap is the value the LAST core pass hands to the coda, carried
-+// through the coda and the final norm by the stock tail: res->t_h_nextn, which is
-+// what llama_context copies into the nextn block's "mtp_h_input". At T = 1 that is
-+// the stock tap; at T > 1 pass 0's exit is buried under the later passes and cannot
-+// reach the head (R7). 0422 inserts LoopCD between the last pass and the coda,
-+// at the seam below, and the tap follows it without a change here.
++// The drafter's tap is read behind the whole tail, not at a pass's exit: res->t_h_nextn is the
++// output of the final norm that closes the coda and the unadapted tail below, the same tensor the
++// LM head and the embeddings surface read (res->t_embd). What it carries is therefore the LAST core
++// pass's stream, carried through the coda, the tail and that norm - which is what llama_context
++// copies into the nextn block's "mtp_h_input". At T = 1 the stock graph provides the tap instead; at
++// T > 1 pass 0's exit is buried under the later passes and cannot reach the head (R7). 0422 inserts
++// LoopCD between the last pass and the coda, at the seam below, and the tap follows it without a
++// change here.
 +struct llm_graph_qwen35_loop : public llama_model_qwen35::graph {
 +    using loop_block = llama_model_qwen35_loop::loop_block;
 +    using loop_lora  = llama_model_qwen35_loop::loop_lora;
@@ -372,7 +374,7 @@ index a4b1519d..992ffba6 100644
  std::unique_ptr<llm_graph_context> llama_model_qwen35_loop::build_arch_graph(const llm_graph_params & params) const {
      const uint32_t passes = params.cparams.loop_passes ? params.cparams.loop_passes : 1;
  
-@@ -513,12 +834,10 @@ std::unique_ptr<llm_graph_context> llama_model_qwen35_loop::build_arch_graph(con
+@@ -513,12 +836,10 @@ std::unique_ptr<llm_graph_context> llama_model_qwen35_loop::build_arch_graph(con
      }
  
      if (passes > 1) {

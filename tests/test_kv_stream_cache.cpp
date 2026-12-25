@@ -142,8 +142,12 @@ int main() {
     CHECK(has(cpu_plan, "const int64_t col0 = ggml_flash_attn_ext_mask_col0(node);") &&
           has(cpu_plan, "cur += (size_t)n_kv*mask->ne[1]*mask->ne[2]*mask->ne[3]*sizeof(ggml_fp16_t);"),
           "the CPU plan reserves the widened mask beside the page table");
-    CHECK(has(cpu_plan, "pages ? pages->ne[0]*ggml_get_op_params_i32(node, GGML_FA_PARAM_PAGE_SIZE)\n"),
-          "the mask's width comes from the page table or the plain K rows");
+    // the width itself is asked of the one helper that answers "paged?" (0587: the page table, not
+    // src[5] being set), so the plan cannot disagree with the attention about what a row list is
+    CHECK(has(cpu_plan, "const int64_t n_kv = ggml_flash_attn_ext_n_kv(node);"),
+          "the mask's width comes from the page table or the plain K rows (through the paged predicate)");
+    CHECK(has(cpu_plan, "if (ggml_flash_attn_ext_is_paged(node)) {"),
+          "the gather reservation is taken for a page table, not for src[5] being non-null");
 
     if (g_failures != 0) {
         printf("FAILED: %d\n", g_failures);

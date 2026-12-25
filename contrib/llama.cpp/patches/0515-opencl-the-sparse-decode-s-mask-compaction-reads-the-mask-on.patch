@@ -1,0 +1,171 @@
+0515: opencl: the sparse decode's mask compaction reads the mask once, by block reads
+
+flash_attn_mask_compact read the mask row twice with a scalar load a lane
+an entry (65 dependent loads a lane and pass at 16,640 entries), so it grew
+with depth: 5.2 us a launch at 4k, 16.8 at 16k. flash_attn_mask_compact_sg
+reads blocks of 128 entries by one sub-group block read, turns the lanes'
+flags into two 64-bit words with two sub-group sums, keeps the words in
+local memory and places an entry by the count of the set bits before it.
+Same list (finite entries ascending, at most n_kv_max). Rows up to 65,536.
+
+GGML_OPENCL_FA_COMPACT_FAST (default on, 0 = off). B70, Qwen4 decode: 52 -> 42 us a step at 4k, 168 -> 89 at 16k; alone
+11.380 -> 11.298 ms a step at 16k, no change at 4k.
+
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 3f1cd24..59192c3 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -812,6 +812,7 @@ struct ggml_opencl_fa_kernels {
+     std::map<std::pair<int, int>, std::array<cl_kernel, 3>> q_q1_split_intel_idx; // the same over a list of cache rows (n_kv_max)
+     std::map<std::pair<int, int>, cl_kernel> mask_compact;                    // a mask row's finite entries as that list
+     std::map<std::pair<int, int>, std::array<cl_kernel, 2>> merge_i;          // the sparse decode's merge: block reads / plain reads
++    std::map<std::pair<int, int>, cl_kernel> mask_compact_sg;                 // the same list by block reads
+     // (end of the sparse decode's faster kernels)
+     // vec decode
+     std::map<std::pair<int, int>, cl_kernel> f32_f16_q1_vec;
+@@ -12685,6 +12686,13 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
+                         }
+                         backend_ctx->fa.merge_i[{dk, dv}] = km;
+                     }
++                    {
++                        cl_int e2 = CL_SUCCESS;
++                        cl_kernel kc = clCreateKernel(prog, "flash_attn_mask_compact_sg", &e2);
++                        if (e2 == CL_SUCCESS && kc != nullptr) {
++                            backend_ctx->fa.mask_compact_sg[{dk, dv}] = kc;
++                        }
++                    }
+                     // (the sparse decode's faster kernels are made above)
+                 }
+             }
+@@ -40086,6 +40094,9 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+             dst->src[GGML_FA_SRC_RING_K] == nullptr && dst->src[GGML_FA_SRC_RING_V] == nullptr) {
+             fa_sparse_n = n_kv_max;
+             fd_k_split  = backend_ctx->fa.q_q1_split_intel_idx.at(dk_dv)[kvq];
++            static const char * scf_env = getenv("GGML_OPENCL_FA_COMPACT_FAST");
++            static const bool   scf_on  = scf_env == nullptr || atoi(scf_env) != 0;
++            fa_r4a_cmp = scf_on && backend_ctx->fa.mask_compact_sg.count(dk_dv) > 0 && n_kv <= 64 * 1024;
+             static const char * smf_env = getenv("GGML_OPENCL_FA_MERGE_FAST");
+             static const int    smf     = smf_env == nullptr ? 1 : atoi(smf_env);
+             if ((smf == 1 || smf == 2) && d_head_v % 64 == 0 && backend_ctx->fa.merge_i.count(dk_dv) > 0 &&
+@@ -40318,7 +40329,7 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+         cl_kernel k_split = ggml_cl_kernel_for_null_pattern(fd_k_split, split_null_pattern);
+         if (fa_sparse_n > 0) {
+             // the lists first: the split kernel reads them (the queue is in order)
+-            cl_kernel k_cmp = backend_ctx->fa.mask_compact.at(dk_dv);
++            cl_kernel k_cmp = fa_r4a_cmp ? backend_ctx->fa.mask_compact_sg.at(dk_dv) : backend_ctx->fa.mask_compact.at(dk_dv);
+             const cl_ulong rows_off = (cl_ulong) n_head * n_q * n_splits * fa_partial_floats;
+             int a = 0;
+             CL_CHECK(clSetKernelArg(k_cmp, a++, sizeof(cl_mem),   &mask_buffer));
+diff --git a/ggml/src/ggml-opencl/kernels/flash_attn_f32_f16.cl b/ggml/src/ggml-opencl/kernels/flash_attn_f32_f16.cl
+index 021fddf..ec48a4b 100644
+--- a/ggml/src/ggml-opencl/kernels/flash_attn_f32_f16.cl
++++ b/ggml/src/ggml-opencl/kernels/flash_attn_f32_f16.cl
+@@ -3273,6 +3273,107 @@ __kernel void flash_attn_f32_merge_i2(FDI_MERGE_PARAMS) {
+     fdi_merge_body(FDI_MERGE_PASS, e_s, l_s, 0);
+ }
+ #endif
++// flash_attn_mask_compact's list by sub-group block reads (GGML_OPENCL_FA_COMPACT_FAST): the row in blocks of
++// 128 entries, a sub-group of 16 a run of blocks. One read brings a block (lane l holds entries 16 j + l), two
++// sub-group sums turn the lanes' flags into the block's two 64-bit words, kept in local memory, and an entry's
++// place in the list is the count of the set bits before it: the mask is read once (the plain kernel reads it
++// twice, a scalar load a lane an entry). Same list: the finite entries ascending, at most n_kv_max.
++// Rows of at most 64 * FDC_MAXW entries.
++#define FDC_MAXW 1024
++static inline ulong2 fdc_words(const global ushort * mask, const int b, const int n_kv, const int sl) {
++    const int e0 = b * 128;
++    ulong m0 = 0, m1 = 0;
++    if (e0 + 128 <= n_kv) {
++        const ushort8 u = intel_sub_group_block_read_us8(mask + e0);
++        if ((u.s0 & (ushort) 0x7c00) != (ushort) 0x7c00) m0 |= (ulong) 1 << sl;
++        if ((u.s1 & (ushort) 0x7c00) != (ushort) 0x7c00) m0 |= (ulong) 1 << (16 + sl);
++        if ((u.s2 & (ushort) 0x7c00) != (ushort) 0x7c00) m0 |= (ulong) 1 << (32 + sl);
++        if ((u.s3 & (ushort) 0x7c00) != (ushort) 0x7c00) m0 |= (ulong) 1 << (48 + sl);
++        if ((u.s4 & (ushort) 0x7c00) != (ushort) 0x7c00) m1 |= (ulong) 1 << sl;
++        if ((u.s5 & (ushort) 0x7c00) != (ushort) 0x7c00) m1 |= (ulong) 1 << (16 + sl);
++        if ((u.s6 & (ushort) 0x7c00) != (ushort) 0x7c00) m1 |= (ulong) 1 << (32 + sl);
++        if ((u.s7 & (ushort) 0x7c00) != (ushort) 0x7c00) m1 |= (ulong) 1 << (48 + sl);
++    } else {
++        for (int j = 0; j < 4; ++j) {
++            const int e = e0 + 16 * j + sl;
++            if (e < n_kv && (mask[e] & (ushort) 0x7c00) != (ushort) 0x7c00) m0 |= (ulong) 1 << (16 * j + sl);
++            if (e + 64 < n_kv && (mask[e + 64] & (ushort) 0x7c00) != (ushort) 0x7c00) m1 |= (ulong) 1 << (16 * j + sl);
++        }
++    }
++    return (ulong2) (sub_group_reduce_add(m0), sub_group_reduce_add(m1));
++}
++__attribute__((intel_reqd_sub_group_size(16)))
++__kernel void flash_attn_mask_compact_sg(
++    const global void * mask_void,
++    const ulong mask_offset,
++    const ulong mask_nb1,
++    const int n_kv,
++    const int n_kv_max,
++    global float * partial_void,
++    const ulong rows_offset
++) {
++    const int q_idx = get_group_id(1);
++    const int sg    = get_sub_group_id();
++    const int nsg   = get_num_sub_groups();
++    const int sl    = get_sub_group_local_id();
++    const global ushort * mask = (const global ushort *) ((const global char *) mask_void + mask_offset + (ulong) q_idx * mask_nb1);
++    global int * out = (global int *) (partial_void + rows_offset) + (ulong) q_idx * (ulong) (n_kv_max + 1);
++
++    const int nblk = (n_kv + 127) / 128;
++    const int per  = (nblk + nsg - 1) / nsg;
++    const int b0 = min(sg * per, nblk);
++    const int b1 = min(b0 + per, nblk);
++
++    local ulong ws[FDC_MAXW];
++    local int cnt[FA_COMPACT_WG / 16];
++    int c = 0;
++    for (int b = b0; b < b1; ++b) {
++        const ulong2 w = fdc_words(mask, b, n_kv, sl);
++        if (sl == 0) {
++            ws[2 * b]     = w.s0;
++            ws[2 * b + 1] = w.s1;
++        }
++        c += (int) popcount(w.s0) + (int) popcount(w.s1);
++    }
++    if (sl == 0) {
++        cnt[sg] = c;
++    }
++    barrier(CLK_LOCAL_MEM_FENCE);
++    int o = 0;
++    for (int s = 0; s < sg; ++s) {
++        o += cnt[s];
++    }
++    if (sg == 0 && sl == 0) {
++        int acc = 0;
++        for (int s = 0; s < nsg; ++s) {
++            acc += cnt[s];
++        }
++        out[0] = min(acc, n_kv_max);
++    }
++    for (int b = b0; b < b1; ++b) {
++        const ulong w0 = ws[2 * b];
++        const ulong w1 = ws[2 * b + 1];
++        const int   n0 = (int) popcount(w0);
++        #pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            const int bit = 16 * j + sl;
++            const ulong below = ((ulong) 1 << bit) - 1;
++            if ((w0 >> bit) & 1) {
++                const int pos = o + (int) popcount(w0 & below);
++                if (pos < n_kv_max) {
++                    out[1 + pos] = b * 128 + bit;
++                }
++            }
++            if ((w1 >> bit) & 1) {
++                const int pos = o + n0 + (int) popcount(w1 & below);
++                if (pos < n_kv_max) {
++                    out[1 + pos] = b * 128 + 64 + bit;
++                }
++            }
++        }
++        o += n0 + (int) popcount(w1);
++    }
++}
+ #endif
+ #endif
+ #endif

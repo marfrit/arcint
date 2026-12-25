@@ -1,0 +1,110 @@
+0517: opencl: the sparse decode reads the odd q8_0 blocks of K and V by block reads
+
+The list walk took two byte loads a lane for each q8_0 block of a key and a
+value row. A block is 34 bytes with its values at +2, so the odd blocks'
+values start on a 4-byte boundary: flash_attn_q8q8_q1_split_intel_idx_br
+reads those 32 bytes by one sub-group block read, the same byte to the same
+lane. A block read at the even blocks' address (2 mod 4) returned wrong
+values (op cases FAIL, mean KL 0.45), so those keep the
+byte loads; the host takes the kernel only where offsets and row strides
+are multiples of 4.
+
+GGML_OPENCL_FA_SPLIT_BR (default on, 0 = off). B70, Qwen4 decode (as an opt-in arm): the list walk 340 -> 321 us a step at 4k,
+355 -> 335 at 16k; 10.723 -> 10.698 and 11.142 -> 11.095 ms a step.
+
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index af28dbb..1ab9836 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -813,6 +813,7 @@ struct ggml_opencl_fa_kernels {
+     std::map<std::pair<int, int>, cl_kernel> mask_compact;                    // a mask row's finite entries as that list
+     std::map<std::pair<int, int>, std::array<cl_kernel, 2>> merge_i;          // the sparse decode's merge: block reads / plain reads
+     std::map<std::pair<int, int>, cl_kernel> mask_compact_sg;                 // the same list by block reads
++    std::map<std::pair<int, int>, cl_kernel> q8q8_idx_br;                     // q8q8 list walk, block reads
+     // (end of the sparse decode's faster kernels)
+     // vec decode
+     std::map<std::pair<int, int>, cl_kernel> f32_f16_q1_vec;
+@@ -12698,6 +12699,13 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
+                             backend_ctx->fa.mask_compact_sg[{dk, dv}] = kc;
+                         }
+                     }
++                    {
++                        cl_int e2 = CL_SUCCESS;
++                        cl_kernel kb = clCreateKernel(prog, "flash_attn_q8q8_q1_split_intel_idx_br", &e2);
++                        if (e2 == CL_SUCCESS && kb != nullptr) {
++                            backend_ctx->fa.q8q8_idx_br[{dk, dv}] = kb;
++                        }
++                    }
+                     // (the sparse decode's faster kernels are made above)
+                 }
+             }
+@@ -40099,6 +40107,14 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+             dst->src[GGML_FA_SRC_RING_K] == nullptr && dst->src[GGML_FA_SRC_RING_V] == nullptr) {
+             fa_sparse_n = n_kv_max;
+             fd_k_split  = backend_ctx->fa.q_q1_split_intel_idx.at(dk_dv)[kvq];
++            static const char * sbr_env = getenv("GGML_OPENCL_FA_SPLIT_BR");
++            static const bool   sbr_on  = sbr_env == nullptr || atoi(sbr_env) != 0;
++            // its block reads want the odd blocks' values on 4-byte boundaries: rows and offsets multiples of 4
++            if (sbr_on && kvq == 0 && backend_ctx->fa.q8q8_idx_br.count(dk_dv) > 0 &&
++                ((offset_k | offset_v | k_nb1 | v_nb1 | (cl_ulong) k->nb[2] | (cl_ulong) v->nb[2]) & 3) == 0) {
++                fd_k_split = backend_ctx->fa.q8q8_idx_br.at(dk_dv);
++                fa_r4a_br  = true;
++            }
+             static const char * scf_env = getenv("GGML_OPENCL_FA_COMPACT_FAST");
+             static const bool   scf_on  = scf_env == nullptr || atoi(scf_env) != 0;
+             fa_r4a_cmp = scf_on && backend_ctx->fa.mask_compact_sg.count(dk_dv) > 0 && n_kv <= 64 * 1024;
+diff --git a/ggml/src/ggml-opencl/kernels/flash_attn_f32_f16.cl b/ggml/src/ggml-opencl/kernels/flash_attn_f32_f16.cl
+index ec48a4b..8823032 100644
+--- a/ggml/src/ggml-opencl/kernels/flash_attn_f32_f16.cl
++++ b/ggml/src/ggml-opencl/kernels/flash_attn_f32_f16.cl
+@@ -2805,6 +2805,10 @@ static inline void fdi_row(const global half * p, float * out) {
+         out[8 * b + 4] = f.s4; out[8 * b + 5] = f.s5; out[8 * b + 6] = f.s6; out[8 * b + 7] = f.s7;
+     }
+ }
++#if defined(cl_intel_subgroups_char) && FDI_SG == 16
++#pragma OPENCL EXTENSION cl_intel_subgroups_char : enable
++#define FDI_HAVE_UC 1
++#endif
+ // K / V as f16 (0), q8_0 (1) or q4_0 (2), ggml's block layouts (34 / 18
+ // bytes for 32 values): lane l's values i * FDI_SG + l of a row, i < FDI_E.
+ // For the quantized types value i * 16 + l sits in block i / 2 at position
+@@ -2821,6 +2825,25 @@ static inline void fdi_load(const int t, const global char * p, float * out) {
+             out[2 * b]     = d * (float) blk[2 + get_sub_group_local_id()];
+             out[2 * b + 1] = d * (float) blk[2 + 16 + get_sub_group_local_id()];
+         }
++#ifdef FDI_HAVE_UC
++    } else if (t == 3) {
++        // q8_0 again: the 32 bytes of an odd block by one sub-group block read, the same byte to the same lane.
++        // A block is 34 bytes with its values at +2, so only the odd blocks' values start on a 4-byte boundary;
++        // a block read from the even blocks' (2 mod 4) returned wrong bytes
++        #pragma unroll
++        for (int b = 0; b < FDI_E / 2; ++b) {
++            const global char * blk = p + b * 34;
++            const float d = vload_half(0, (const global half *) blk);
++            if (b & 1) {
++                const uchar2 u = intel_sub_group_block_read_uc2((const global uchar *) (blk + 2));
++                out[2 * b]     = d * (float) (char) u.s0;
++                out[2 * b + 1] = d * (float) (char) u.s1;
++            } else {
++                out[2 * b]     = d * (float) blk[2 + get_sub_group_local_id()];
++                out[2 * b + 1] = d * (float) blk[2 + 16 + get_sub_group_local_id()];
++            }
++        }
++#endif
+     } else {
+         #pragma unroll
+         for (int b = 0; b < FDI_E / 2; ++b) {
+@@ -3374,6 +3397,12 @@ __kernel void flash_attn_mask_compact_sg(
+         o += n0 + (int) popcount(w1);
+     }
+ }
++#ifdef FDI_HAVE_UC
++// the q8_0 : q8_0 list walk with half of the cache bytes by sub-group block reads (GGML_OPENCL_FA_SPLIT_BR):
++// one read an odd block of 32 values where the plain kernel takes two byte loads a lane; same values, same sums
++__attribute__((intel_reqd_sub_group_size(FDI_SG)))
++__kernel void flash_attn_q8q8_q1_split_intel_idx_br(FDI_PARAMS) { fdi_split_body(FDI_PASS, 3, 3, 1); }
++#endif
+ #endif
+ #endif
+ #endif

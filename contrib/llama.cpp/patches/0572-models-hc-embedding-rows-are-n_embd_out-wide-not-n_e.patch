@@ -1,0 +1,75 @@
+0532: an hc arch's embedding rows are n_embd_out wide, not n_embd
+
+qwen4exp keeps a wide residual of n_embd*hc values per token (the "hc" stream) and reduces it
+through the head mixer to n_embd for the LM head. The GGUF names the wide width as the model's
+embedding length (embedding_length_out, hparams.n_embd_out()), and the MTP head reads exactly that
+stream -- qwen4exp.cpp asserts n_embd_out() == n_embd*hc on the drafter's side.
+
+The embeddings surface of llama-context takes the same width for granted: output_reserve() sizes the
+host rows by n_embd_out(), and both extraction sites (pooling none: one row a token, offset 0, size
+n_outputs*n_embd_out; the pooled modes: one row a sequence, offset n_embd_out*seq_idx) read
+n_embd_out() floats per row, as llama_get_embeddings_ith()'s row stride does. t_embd was the head
+mixer's output, n_embd wide, so a context with embeddings switched on read 4 rows' worth of 2048-float
+data per row: on qwen4exp (n_embd 2048, hc 4) a per-token read of 13 rows asked for 425984 B from a
+106496 B tensor and ggml_backend.cpp refused it ("tensor read out of bounds"), while the pooled modes
+stayed inside the tensor only because its row count was larger and answered a vector smeared over
+that many rows.
+
+This hands the embedding width the tensor that has it: with embeddings on and a wide residual that is
+exactly n_embd_out() wide, t_embd is the wide residual (the stream the drafter reads, per token), the
+vector the model declares as its embedding. Nothing else moves: the LM head still reads the mixer's
+output, a context without embeddings builds the same graph as before, and an arch whose residual is
+not n_embd_out() wide (or whose file declares no out length) keeps the mixer's output.
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -646,17 +646,24 @@
+ 
+     // the final mixer is the output norm: there is no separate one
+     hc_mix head_mix = build_hc_mix(res_hc,
+             model.hc_head_norm, model.hc_head_down, model.hc_head_up,
+             nullptr, nullptr, -1);
+     ggml_tensor * cur = head_mix.cur;
+ 
+     cb(cur, "result_norm", -1);
+-    res->t_embd = cur;
++    // the embeddings surface reads n_embd_out() wide rows (llama-context's extraction and
++    // llama_get_embeddings_ith); the head mixer's output is n_embd wide, the wide residual
++    // n_embd*hc == n_embd_out(). Hand the embedding width the tensor that has it, so that a
++    // per-token read of n_embd_out floats stays inside its row: with --embedding the
++    // extraction read 8192-float rows out of the 2048-wide mixer output, and the read
++    // walked past the tensor (ggml-backend.cpp, "tensor read out of bounds").
++    res->t_embd = cparams.embeddings && hc > 1 && hparams.n_embd_out() == (uint32_t) (n_embd*hc)
++            ? ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]) : cur;
+ 
+     cur = build_lora_mm(model.output, cur);
+     cb(cur, "result_output", -1);
+     res->t_logits = cur;
+ }
+ 
+ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+     graph(params, no_build{}) {
+--- a/src/models/qwen4exp-loop.cpp
++++ b/src/models/qwen4exp-loop.cpp
+@@ -1410,17 +1410,21 @@
+     }
+ 
+     hc_mix head_mix = build_hc_mix(res_hc,
+             model.hc_head_norm, model.hc_head_down, model.hc_head_up,
+             nullptr, nullptr, -1);
+     ggml_tensor * cur = head_mix.cur;
+ 
+     cb(cur, "result_norm", -1);
+-    res->t_embd = cur;
++    // the embeddings surface reads n_embd_out() wide rows, the head mixer emits n_embd wide and
++    // the wide residual n_embd*hc == n_embd_out() -- qwen4exp.cpp's trunk carries the read that
++    // walked past the mixer output under --embedding
++    res->t_embd = cparams.embeddings && hc > 1 && hparams.n_embd_out() == (uint32_t) (n_embd*hc)
++            ? ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]) : cur;
+ 
+     cur = build_lora_mm(model.output, cur);
+     cb(cur, "result_output", -1);
+     res->t_logits = cur;
+ }
+ 
+ std::unique_ptr<llm_graph_context> llama_model_qwen4exp_loop::build_arch_graph(const llm_graph_params & params) const {
+     const uint32_t passes = params.cparams.loop_passes ? params.cparams.loop_passes : 1;

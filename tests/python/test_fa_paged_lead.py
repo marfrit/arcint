@@ -16,6 +16,7 @@ Red mutations, each run and seen failing before it was restored:
 Source-text assertions, not numerics.
 """
 import os
+import re
 import unittest
 from pathlib import Path
 
@@ -261,8 +262,19 @@ class FaPagedForcedRace(unittest.TestCase):
         t = self.t
         split = t.find("backend_ctx->enqueue_ndrange_kernel(k_split, 3, fd_gws, fd_lws, dst, tl_now ? &ev_split : nullptr);")
         call  = t.find("if (!ggml_cl_fa_paged_delay_at_splits()) ggml_cl_fa_paged_delay(backend_ctx);")
-        # 0296a: the merge kernel is picked per NULL pattern, the same statement otherwise
-        merge = t.find("cl_kernel k_merge = ggml_cl_kernel_for_null_pattern(backend_ctx->fa.f32_merge.at(dk_dv),")
+        # 0296a picks the merge kernel per NULL pattern and 0514 puts the sparse decode's
+        # own merge kernel in front of it, so the anchor is this selection and not the
+        # first for_null_pattern() call in the file: the pipe's merge, the sparse decode's
+        # merge at the split count, and the f32 merge the splits are read by. A different
+        # kernel selection cannot satisfy it, which is what the ordering below is about.
+        pick = re.search(
+            r"cl_kernel\s+k_merge\s*=\s*ggml_cl_kernel_for_null_pattern\(\s*"
+            r"merge_fast\s*&&\s*fa_r5a_pipe\s*\?\s*backend_ctx->fa\.merge_i3\.at\(dk_dv\)\s*:\s*"
+            r"merge_fast\s*\?\s*backend_ctx->fa\.merge_i\.at\(dk_dv\)\[fa_r4a_mrg - 1\]\s*:\s*"
+            r"backend_ctx->fa\.f32_merge\.at\(dk_dv\),\s*"
+            r"sinks_buffer\s*!=\s*nullptr\s*\?\s*1u\s*:\s*0u\);\s*$",
+            t, re.M)
+        merge = pick.start() if pick is not None else -1
         self.assertTrue(split >= 0 and call >= 0 and merge >= 0)
         self.assertGreater(call, split, "the delay must follow the FA's split kernels")
         self.assertLess(call, merge, "the delay must precede the merge")

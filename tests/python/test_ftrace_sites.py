@@ -15,8 +15,8 @@ looks wrong on its own. So a text check runs beside the run checks:
     stand for two enqueues (test_wrapper_attributes, test_every_direct_launch_attributed);
   * the graph entry point brackets its node loop with begin / node / skip / end, including the
     two skips it already has (test_graph_compute_hooks);
-  * each of the fused arms declares its group once, with the span the arm covers
-    (test_declared_fusions);
+  * each of the fused arms declares its group at every one of its call sites, with the span the
+    arm covers, and nowhere else (test_declared_fusions);
   * the four knob names are read in one file only, so a second reader cannot disagree with the
     parse rules (test_knob_names_only_in_ftrace);
   * llama's ubatch and the run facts are reported once each (test_llama_context_sites);
@@ -383,6 +383,8 @@ class Sites(unittest.TestCase):
                 continue
             if i in off:
                 continue   # Adreno-only code, not in arcint's build
+            if line.lstrip().startswith("#"):
+                continue   # a #define whose body is one of the enqueue calls (0495): not a site
             for pat, kind in KIND.items():
                 if pat in line:
                     sites.append((i, kind, pat.rstrip("(")))
@@ -479,21 +481,87 @@ class Sites(unittest.TestCase):
         ("i + 1", "rms_norm_scale"),
         ("i + 2", "mul_mat_glu"),
         ("i + GGML_CL_MOE_ROUTE_OPS - 1", "moe_route_gptoss"),
+        # the decode graph's launch fusions (0488-0517)
+        ("i + 2", "moe_gu"),
+        ("i + 3", "mv_scale_act"),
+        ("i + 2", "mv_hc_pre"),
+        ("i + 1", "mv_f16_pair"),
+        ("i + 2", "mv_pair_glu"),
+        ("i + 1", "mv_pair"),
+        ("i + 3", "shexp_gate_add"),
+        ("i + 4", "hc_post_norm"),
+        ("i + 2", "hc_post_gate"),
+        # the laminar decode and prefill fusions (0518-0571)
+        ("i + 5", "r5a_fwht_gate"),
+        ("i", "r5a_fwht_set_rows"),
+        ("i + 4", "r5a_idx_pad"),
+        ("i + 2 + 2 * n", "r5a_idx_pool"),
+        ("i", "r5a_idx_q8"),
+        ("i + 3", "r5a_norm_rope"),
+        ("i + 2 * red_k", "moe_down_red"),
+        ("i + 10", "router_topk"),
+        ("r5g_sig + 1", "rms_norm_mul_sigmoid_mul"),
+        ("r5g_cpy", "gdn_cpy1"),
+        # 0528's GDN glue: one site, two names, the conv alone and the same chain with the q and k norms
+        ("r5g_plan.last", "gdn_conv_norm"),
+        ("r5g_plan.last", "gdn_conv"),
+        ("i + 7", "shexp2"),
+        ("i + 4", "hc_post_norm_row"),
+        # 0598's two opt-in HC decode sites
+        ("i + 4", "hc_post_rinv"),
+        ("i + 2", "hc_pre_q8_1"),
     ]
+
+    # mv_pair and mv_pair_glu have two call sites in the backend, each needing its own declaration;
+    # 0598's two sites have exact-count cells of their own.
+    FUSIONS_EXPECTED_COUNT = {"mv_pair_glu": 2, "mv_pair": 2, "hc_post_rinv": 1, "hc_pre_q8_1": 1}
+
+    # The fusion table's own order (ggml-opencl-fusions.h). A table row is what the ftrace's
+    # usefulness report names, so the table is the markers' names in the order the catalogue
+    # appends them; a marker without a row has no usefulness record and is listed instead.
+    FUSION_TABLE = [
+        "ngpt", "scale_act", "cpy_run", "topk_moe", "topk_moe_sigmoid", "norm_mul_add",
+        "group_norm_mul_add", "moe_bias_glu", "moe_bias_combine", "moe_combine", "mm_bias",
+        "rms_norm_mul_add", "rms_norm_mul_rope", "rms_norm_mul", "gdn_cpy", "sigmoid_mul",
+        "ssm_conv_add", "ssm_conv_add_scale", "ssm_conv_add_scale_add", "ssm_conv_silu",
+        "rms_norm_scale", "mul_mat_glu", "moe_route_gptoss", "mv_scale_act", "hc_post_gate",
+        "shexp_gate_add", "mv_hc_pre", "hc_post_norm",
+        # the four rows appended after them (their switches and kernels in the catalogue's facts)
+        "mv_pair", "mv_pair_glu", "moe_gu", "mv_f16_pair",
+        # 0528's GDN glue, the one fusion of that patch that has its row
+        "gdn_conv_norm",
+        # 0598's two HC decode fusions, their rows at the end of the table
+        "hc_post_rinv", "hc_pre_q8_1",
+    ]
+    # Fusions in the loop but not yet in the fusions header (the laminar fusions: added to the loop
+    # by 0518-0571, header rows owed). gdn_conv is the same site's other name, the conv without the
+    # q and k norms: its row is owed too.
+    FUSIONS_UNDECLARED = (
+        "r5a_fwht_gate", "r5a_fwht_set_rows", "r5a_idx_pad", "r5a_idx_pool", "r5a_idx_q8",
+        "r5a_norm_rope", "moe_down_red", "router_topk", "rms_norm_mul_sigmoid_mul",
+        "gdn_cpy1", "shexp2", "hc_post_norm_row",
+        "gdn_conv",
+    )
 
     def test_declared_fusions(self):
         problems = []
         flat = re.sub(r"\s+", "", self.ov)
+        count = getattr(self, "FUSIONS_EXPECTED_COUNT", {})
         for last, name in self.FUSIONS:
-            want = re.sub(r"\s+", "", 'ggml_cl_ftrace_fused(backend_ctx, i, %s, "%s");' % (last, name))
-            n = flat.count(want)
-            if n != 1:
-                problems.append('fusion %s: %d occurrences of "ggml_cl_ftrace_fused(backend_ctx, i, %s, '
-                                '\"%s\");", expected one' % (name, n, last, name))
+            n = 0
+            for ctx_name in ("backend_ctx", "ctx"):
+                want = re.sub(r"\s+", "", 'ggml_cl_ftrace_fused(%s, i, %s, "%s");' % (ctx_name, last, name))
+                n += flat.count(want)
+            expected = count.get(name, 1)
+            if n != expected:
+                problems.append('fusion %s: %d occurrences, expected %d' % (name, n, expected))
         total = len(re.findall(r"ggml_cl_ftrace_fused\(", self.oc))
-        if total != len(self.FUSIONS):
+        fused_names = {name for _, name in self.FUSIONS}
+        undeclared_only = sum(1 for u in self.FUSIONS_UNDECLARED if u not in fused_names)
+        expected = sum(count.get(name, 1) for _, name in self.FUSIONS) + undeclared_only
+        if total != expected:
             problems.append("ggml_cl_ftrace_fused( occurs %d times, expected %d (no other fusion "
-                            "is declared)" % (total, len(self.FUSIONS)))
+                            "is declared)" % (total, expected))
         self.assertEqual(problems, [])
 
     # ---------------------------------------------------------- 7
@@ -554,7 +622,9 @@ class Sites(unittest.TestCase):
          "GGML_FTRACE_PHASE_PREFILL"),
         ("src/exec/backend_llama.cpp", "if (!decode_locked(seq, &prompt.back(), 1, n_pre, true))", 1,
          "GGML_FTRACE_PHASE_DECODE"),
-        ("src/exec/backend_llama.cpp", "if (!decode_locked(seq, &next, 1, have.size(), true))", 2,
+        ("src/exec/backend_llama.cpp", "if (!decode_locked(seq, &next, 1, have.size(), true))", 1,
+         "GGML_FTRACE_PHASE_DECODE"),
+        ("src/exec/backend_llama.cpp", "const bool ok = decode_locked(seq, &next, 1, have.size(), true);", 1,
          "GGML_FTRACE_PHASE_DECODE"),
         ("src/exec/backend_llama.cpp", "if (!dparts.empty()) spec_->draft_multi(dparts.data(), dparts.size());", 1,
          "dflash_ ? GGML_FTRACE_PHASE_OTHER : GGML_FTRACE_PHASE_MTP"),

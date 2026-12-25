@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(arcint VERSION 1.9.3 LANGUAGES CXX)
+project(arcint VERSION 1.9.7 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -411,6 +411,10 @@ if(ARCINT_TESTS)
     tests/test_mtp_capture.cpp
     tests/test_draft_policy.cpp
     tests/test_dflash_walk.cpp
+    tests/test_draft_stop.cpp
+    tests/test_dflash_plan.cpp
+    tests/test_spec_watchdog.cpp
+    tests/test_dflash_mask.cpp
     tests/test_dspark.cpp
     tests/test_spec_state.cpp
     tests/test_bytes.cpp
@@ -437,11 +441,14 @@ if(ARCINT_TESTS)
     tests/test_gemma4.cpp
     tests/test_inkling.cpp
     tests/test_harmony.cpp
+    tests/test_muse_glimmer.cpp
     tests/test_qwen4_template.cpp
     tests/test_markers.cpp
     tests/test_stream_utf8.cpp
     tests/test_stop_think_ids.cpp
     tests/test_decode_stats.cpp
+    tests/test_logits_argmax_scope.cpp
+    tests/test_mask_dev.cpp
     tests/test_slot_loan.cpp
     tests/test_loan_book.cpp
     tests/test_toolgrammar.cpp
@@ -463,6 +470,8 @@ if(ARCINT_TESTS)
     tests/test_request_defaults.cpp
     tests/test_refusal_table.cpp
     tests/test_request_shapes.cpp
+    tests/test_embeddings_oai.cpp
+    tests/test_lane_guard.cpp
     tests/test_template_file.cpp
   )
   target_link_libraries(arcint-test PRIVATE arcint_core)
@@ -498,6 +507,13 @@ if(ARCINT_TESTS)
     if(EXISTS "${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/ggml-opencl-planes.h")
       target_include_directories(arcint-test PRIVATE "${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl" "${ARCINT_LLAMA_DIR}/ggml/src")
       target_compile_definitions(arcint-test PRIVATE ARCINT_LLAMA_PLANES=1)
+    endif()
+    # contrib/llama.cpp 0504: test_logits_argmax_scope.cpp asks the argmax lever's one-row rule (the pinned
+    # tree's src/logits-argmax-row.h), the condition the decode takes the lever behind: one output row, and
+    # that row the batch's only one. A verify batch of K+1 rows is not that shape, and the lever's kernel
+    # folds one row; the case asks the rule, the card row of the switch record asks the launch.
+    if(EXISTS "${ARCINT_LLAMA_DIR}/src/logits-argmax-row.h")
+      target_compile_definitions(arcint-test PRIVATE ARCINT_LLAMA_ARGMAX_ROW=1)
     endif()
     # clean-turns step 2's forced-malformed gate on a real vocabulary (vocab-only
     # load, no device). Not a ctest case: it needs the GGUF; run by hand.
@@ -674,6 +690,15 @@ if(ARCINT_TESTS)
                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_mtp_width_replay.py")
   set_tests_properties(mtp-width-replay PROPERTIES LABELS unit)
 
+  # The per-round record for a DFlash arm and the drafter's injection as a term
+  # inside verify: the rules are unit-tested (tests/test_mtp_trace.cpp,
+  # tests/test_decode_stats.cpp), this cell pins the sites that connect them -
+  # the lane's record guard, the accrual, and the stats line.
+  add_test(NAME mtp-trace-dflash-arm
+           COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_mtp_trace_dflash_arm.py")
+  set_tests_properties(mtp-trace-dflash-arm PROPERTIES LABELS unit)
+
   # --tool-call-cut on the served stub (DESIGN.md §3.7): the stub's reply
   # ends in a call, so a small budget cuts it on the real HTTP path; every cap
   # over the call, the four routes, the item and text arms. Standard library
@@ -750,10 +775,38 @@ if(ARCINT_TESTS)
 
   # contrib/llama.cpp/apply-series.sh's byte order (GitHub issue #6), device-free; its locale case
   # runs where en_US.UTF-8 is installed and is skipped (not failed) on a C-locale host
+  # the switches 1.9.7 adds ship off (source text, device-free) and the drafts directory is indexed
+  # (this block sits above the find_package(Python3) of the tools, so the two cells run by their own
+  # path, as patch-series-order and patch-attribution beside them do)
+  add_test(NAME new-switch-defaults
+           COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_new_switch_defaults.py")
+  set_tests_properties(new-switch-defaults PROPERTIES LABELS unit)
+  add_test(NAME drafts-index
+           COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_drafts_index.py")
+  set_tests_properties(drafts-index PROPERTIES LABELS unit)
+
+  # tools/card_mtp_curve.sh's card-window recipe for the MTP S(N) curve, and the gate that reads
+  # its log directory: device-free (a fixture log dir, and the recipe's --dry-run argv table).
+  add_test(NAME card-mtp-curve
+           COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_card_mtp_curve_gate.py")
+  set_tests_properties(card-mtp-curve PROPERTIES LABELS unit)
+
   add_test(NAME patch-series-order
            COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_patch_series_order.py")
   set_tests_properties(patch-series-order PROPERTIES LABELS unit)
+
+  # tools/patch_attribution_lint.py: every patch that is not in the frozen baseline carries a
+  # Co-Authored-By trailer, and a trailer's address never names a vendor its model does not. The
+  # baseline (contrib/llama.cpp/patch-attribution-baseline.txt) records the patches whose writer was
+  # never recorded; it is frozen, so the rule is forward-looking and no trailer is ever guessed.
+  add_test(NAME patch-attribution
+           COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_patch_attribution_lint.py")
+  set_tests_properties(patch-attribution PROPERTIES LABELS unit)
 
   # tools/dspark_probe_read.py: the DSpark shortlist's probe log (patch 0243) read against a hand-counted fixture,
   # device-free; DSPARK_PROBE_READ_RED=1 / 2 / 3 / 4 are its reds (the kept count one too many, the inside divergences
@@ -794,6 +847,13 @@ if(ARCINT_TESTS)
            COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/tests/acceptance/ab_selftest.py")
   set_tests_properties(acceptance-ab PROPERTIES LABELS unit)
 
+  # The release gate's answer task (tests/acceptance/answers.py): the exact
+  # one-sided Fisher on interleaved 10-run arms, and the shape checks that
+  # keep a broken reading from passing. Stdlib only, no card, no model.
+  add_test(NAME acceptance-answers
+           COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/tests/acceptance/answers_selftest.py")
+  set_tests_properties(acceptance-answers PROPERTIES TIMEOUT 120 LABELS unit)
+
   # patch 0070's device-free C++ cell, against the llama tree the build already
   # compiled against (EXPERT_PROFILE_SRC): the selftest's round trip,
   # truncation, version, tie-break, pending-swap, xe, heat-unit and heat-width
@@ -811,6 +871,23 @@ if(ARCINT_TESTS)
                      "${Python3_EXECUTABLE}"
                      "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_fuse_qk_norm_rope.py")
     set_tests_properties(fuse-qk-norm-rope PROPERTIES LABELS unit)
+    # the decode levers' shipped defaults against the gate that approved them: an explicit table of
+    # (switch, approved value, gate row), read against the applied tree's ggml_cl_lever_default. The
+    # catalogue cells follow whatever default the code has, so they cannot catch a flip; this one fails
+    # on a flip (or a new lever) until the table here names where it was approved. Device-free.
+    add_test(NAME lever-defaults
+             COMMAND "${CMAKE_COMMAND}" -E env "LLAMA_SRC=${ARCINT_LLAMA_DIR}" "PYTHONDONTWRITEBYTECODE=1"
+                     "${Python3_EXECUTABLE}"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_lever_defaults.py")
+    set_tests_properties(lever-defaults PROPERTIES LABELS unit)
+    # one OpenCL program is one translation unit: two `kernel void` of one name in one .cl file, under
+    # guards that can hold together, is a build that compiles neither arm and logs built=0. The cell reads
+    # every kernels/*.cl of the applied tree and the #if structure a definition sits under.
+    add_test(NAME opencl-kernel-definitions
+             COMMAND "${CMAKE_COMMAND}" -E env "LLAMA_SRC=${ARCINT_LLAMA_DIR}" "PYTHONDONTWRITEBYTECODE=1"
+                     "${Python3_EXECUTABLE}"
+                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_opencl_kernel_definitions.py")
+    set_tests_properties(opencl-kernel-definitions PROPERTIES LABELS unit)
     # the tools' --loop-passes door, source side: both context-loading tools call
     # llama_set_loop_passes once behind their non-zero guard and exit when it answers
     # false; llama-bench's own parser takes the flag and its column is the count the

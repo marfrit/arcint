@@ -707,6 +707,42 @@ void HttpServer::Impl::route() {
                 return true;
             });
     });
+
+    // The embeddings surface (docs/embedding-service.md): POST /v1/embeddings in
+    // the OpenAI shape and POST /embeddings in llama.cpp's own. Both refuse from
+    // prepare_embeddings when the process was not started with --embedding, with
+    // llama.cpp server's own string. The lane machinery is the speech route's:
+    // admission is a status code before any byte of the answer is committed.
+    auto embeddings_route = [this](bool oai) {
+        return [this, oai](const httplib::Request& req, httplib::Response& res) {
+            json body;
+            if (!read_json(req, res, body)) return;
+
+            auto prep = std::make_shared<api::PreparedEmbeddings>();
+            // The id resolved in the pre-routing handler, off the response it is
+            // answered with: from here every log line of this request names it.
+            prep->request_id = res.get_header_value(api::kRequestIdHeader);
+            if (auto err = api::prepare_embeddings(ctx, body, oai, *prep)) {
+                log_refusal("embeddings", *err, prep->request_id);
+                send_json(res, err->status, err->body);
+                return;
+            }
+
+            auto lease = std::make_shared<api::SlotPool::Lease>();
+            int  slot  = -1;
+            if (auto err = api::acquire_slot(ctx, prep->lane, *lease, slot, -1, prep->request_id)) {
+                send_json(res, err->status, err->body);
+                return;
+            }
+
+            // An embeddings answer is one JSON document, never a stream: the
+            // whole batch is decoded before the first byte is written.
+            const api::HttpResult r = api::run_embeddings(ctx, *prep, slot);
+            send_json(res, r.status, r.body);
+        };
+    };
+    svr->Post("/v1/embeddings", embeddings_route(/*oai=*/true));
+    svr->Post("/embeddings", embeddings_route(/*oai=*/false));
 }
 
 HttpServer::HttpServer(const Config& cfg, api::Context& ctx)

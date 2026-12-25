@@ -1,0 +1,806 @@
+From faaae9b1fee2146f8f657e8bf122ebbd883b6c03 Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Mon, 14 Dec 2026 11:12:54 +0100
+Subject: [PATCH 49] merge: laminar decode lane (eefb8a3) with the laminar prefill lane (d4e5486, without the ablation commit a81ad12)
+
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp              | 277 +++++++++++++++++++---
+ ggml/src/ggml-opencl/kernels/lightning_indexer.cl | 100 +++++++-
+ ggml/src/ggml-opencl/kernels/mul_mm_kq_f16.cl     | 111 +++++----
+ tests/test-backend-ops.cpp                        |  26 +-
+ 4 files changed, 429 insertions(+), 85 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 6038b4d..621ab57 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -1638,6 +1638,8 @@ struct ggml_backend_opencl_context {
+     bool      kernels_loaded_top_k_ordered = false;
+     cl_kernel kernel_top_k_mask[2], kernel_top_k_mask_fill[2];
+     cl_kernel kernel_lightning_indexer;
++    cl_kernel kernel_lightning_indexer_kt = nullptr;   // GGML_OPENCL_IDX_KT: a key a lane, tokens in a tile, the key row in registers
++    int       idx_kt_tokens = 16;
+     cl_kernel kernel_get_rows_f32, kernel_get_rows_f16, kernel_get_rows_i32, kernel_get_rows_q4_0;
+     cl_kernel kernel_get_rows_q8_0 = nullptr, kernel_get_rows_q8_0_flat = nullptr;   // low-bit rows
+     cl_kernel kernel_get_rows_q3_K = nullptr;   // 0116: Q3_K in planes (mul_mv_iq_q8_1.cl)
+@@ -1968,6 +1970,7 @@ struct ggml_backend_opencl_context {
+     int       kq40_sg8_tm = 32, kq40_sg8_wg = 8;
+     cl_kernel kernel_mul_mm_f16w_f16      = nullptr;   // F16 / BF16 weights on the XMX tiles
+     cl_kernel kernel_mul_mm_q8_0_f16     = nullptr;   // Q8_0 code+scale on the same XMX tiles (0058)
++    cl_kernel kernel_mul_mm_q8_0_f16_small = nullptr; // the same kernel built with kq_mm_small: few output rows (p1)
+     // 0220: dense Q8_0 on the 2D-block loads (mul_mm_kq_2d.cl, a program of its own), GGML_OPENCL_Q8_2D
+     cl_kernel kernel_mul_mm_kq2d_q8_0_i8 = nullptr;   // 2: int8 DPAS
+     cl_kernel kernel_mul_mm_kq2d_q8_0    = nullptr;   // 1: fp16 DPAS
+@@ -2124,6 +2127,14 @@ struct ggml_backend_opencl_context {
+     } fa_paged;
+     int             kq_mm_sg = 16;
+     ggml_cl_kq_tile kq_mm_plain, kq_mm_id;
++    // p1: the plain tile holds 512 columns a work-group, so a product with few output rows (a hyper-connection
++    // down-inject: 260 rows x 8192) is 5 work-groups at a 512-token ubatch and leaves the card idle. Products
++    // of at most kq_mm_small_rows output rows take the same kernel built with fewer columns a work-group. Every
++    // (row, column) cell is summed by one sub-group in the same order either way (MM_GEMM), so the result is
++    // the same bits. GGML_OPENCL_KQ_MM_SMALL=1 turns it on (default off); GGML_OPENCL_KQ_MM_SMALL_TILE=rg,tg,nsgm,nsgn and
++    // GGML_OPENCL_KQ_MM_SMALL_ROWS=N set the tile and the row bound.
++    ggml_cl_kq_tile kq_mm_small;
++    int             kq_mm_small_rows = 0;   // 0: off
+     int       kq_q8_1_ndst = 4;
+     // Intel: K-quant x a few columns on the XMX units (mul_mm_kq_few.cl),
+     // [G - 1][Q4_K, Q5_K, Q6_K, Q3_K (0116), Q2_K (0117)]: G = 1 takes up to 8 columns, G = 2 up to 16
+@@ -2645,6 +2656,38 @@ struct ggml_backend_opencl_context {
+         // rejects; round every dimension to a whole local size. The kernels'
+         // bounds make the rounded tail's work-items exit.
+         ggml_cl_round_up_global_work_size(global_work_size, local_work_size, work_dim);
++        // GGML_OPENCL_KINFO=1: the first launch of every kernel at every local size writes one KINFO line: the
++        // runtime's own sub-group size, spill, work-group limits and local memory (the shape of the launch)
++        {
++            static const bool kinfo = getenv("GGML_OPENCL_KINFO") != nullptr && atoi(getenv("GGML_OPENCL_KINFO")) != 0;
++            if (kinfo) {
++                static std::set<std::string> seen;
++                char nm[160] = {0};
++                clGetKernelInfo(kernel, CL_KERNEL_FUNCTION_NAME, sizeof(nm) - 1, nm, nullptr);
++                char key[320];
++                std::snprintf(key, sizeof(key), "%s|%p|%zu,%zu,%zu", nm, (void *) kernel, local_work_size ? local_work_size[0] : 0,
++                              (local_work_size && work_dim > 1) ? local_work_size[1] : 0, (local_work_size && work_dim > 2) ? local_work_size[2] : 0);
++                if (seen.insert(key).second) {
++                    size_t wgmax = 0, pref = 0, cwg[3] = {0, 0, 0}, sgmax = 0, sgn = 0;
++                    cl_ulong lmem = 0, pmem = 0, spill = 0;
++                    clGetKernelWorkGroupInfo(kernel, device, CL_KERNEL_WORK_GROUP_SIZE, sizeof(wgmax), &wgmax, nullptr);
++                    clGetKernelWorkGroupInfo(kernel, device, CL_KERNEL_PREFERRED_WORK_GROUP_SIZE_MULTIPLE, sizeof(pref), &pref, nullptr);
++                    clGetKernelWorkGroupInfo(kernel, device, CL_KERNEL_COMPILE_WORK_GROUP_SIZE, sizeof(cwg), cwg, nullptr);
++                    clGetKernelWorkGroupInfo(kernel, device, CL_KERNEL_LOCAL_MEM_SIZE, sizeof(lmem), &lmem, nullptr);
++                    clGetKernelWorkGroupInfo(kernel, device, CL_KERNEL_PRIVATE_MEM_SIZE, sizeof(pmem), &pmem, nullptr);
++                    clGetKernelWorkGroupInfo(kernel, device, 0x4109 /* CL_KERNEL_SPILL_MEM_SIZE_INTEL */, sizeof(spill), &spill, nullptr);
++                    size_t lws3[3] = { local_work_size ? local_work_size[0] : 1, (local_work_size && work_dim > 1) ? local_work_size[1] : 1,
++                                       (local_work_size && work_dim > 2) ? local_work_size[2] : 1 };
++#if CL_TARGET_OPENCL_VERSION >= 210
++                    clGetKernelSubGroupInfo(kernel, device, CL_KERNEL_MAX_SUB_GROUP_SIZE_FOR_NDRANGE, sizeof(lws3[0]) * work_dim, lws3, sizeof(sgmax), &sgmax, nullptr);
++                    clGetKernelSubGroupInfo(kernel, device, CL_KERNEL_SUB_GROUP_COUNT_FOR_NDRANGE, sizeof(lws3[0]) * work_dim, lws3, sizeof(sgn), &sgn, nullptr);
++#endif
++                    GGML_LOG_WARN("KINFO %s sg=%zu sgcount=%zu spill=%llu private=%llu local_mem=%llu wg_max=%zu wg_pref_mult=%zu compile_wg=%zu,%zu,%zu local=%zu,%zu,%zu global=%zu,%zu,%zu\n",
++                                  nm, sgmax, sgn, (unsigned long long) spill, (unsigned long long) pmem, (unsigned long long) lmem, wgmax, pref,
++                                  cwg[0], cwg[1], cwg[2], lws3[0], lws3[1], lws3[2], global_work_size[0], work_dim > 1 ? global_work_size[1] : 1, work_dim > 2 ? global_work_size[2] : 1);
++                }
++            }
++        }
+         // the op a failing launch or a later wait on it is then named by
+         ggml_cl_breadcrumb(this, tensor);
+ #ifdef GGML_OPENCL_PROFILING
+@@ -4570,6 +4613,25 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+         cl_program prog = build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
+         CL_CHECK((backend_ctx->kernel_lightning_indexer = clCreateKernel(prog, "kernel_lightning_indexer", &err), err));
+         CL_CHECK(clReleaseProgram(prog));
++        {
++            // GGML_OPENCL_IDX_KT=<tokens a tile> (0 = off, default off): the register-tiled form for 128-wide heads
++            const char * ke = getenv("GGML_OPENCL_IDX_KT");
++            const int kt = ke != nullptr ? atoi(ke) : 0;
++            if (kt > 0 && backend_ctx->gpu_family == INTEL && backend_ctx->has_khr_subgroup_shuffle) {
++                const std::string kt_opts = compile_opts + " -cl-intel-256-GRF-per-thread -DIDX_KT=1 -DIDX_TT=" + std::to_string(kt);
++                cl_program pk = build_program_from_source_optional(backend_ctx, kernel_src.c_str(), kt_opts);
++                if (pk != nullptr) {
++                    cl_int e2 = CL_SUCCESS;
++                    backend_ctx->kernel_lightning_indexer_kt = clCreateKernel(pk, "kernel_lightning_indexer_kt", &e2);
++                    if (e2 != CL_SUCCESS) { backend_ctx->kernel_lightning_indexer_kt = nullptr; }
++                    backend_ctx->idx_kt_tokens = kt;
++                    clReleaseProgram(pk);
++                }
++                if (backend_ctx->kernel_lightning_indexer_kt == nullptr) {
++                    GGML_LOG_WARN("ggml_opencl: GGML_OPENCL_IDX_KT=%d: the kernel did not build, the plain form stays\n", kt);
++                }
++            }
++        }
+         GGML_LOG_CONT(".");
+     }
+ 
+@@ -6497,9 +6559,11 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                 // the tokens-as-a MUL_MAT_ID kernel: pairs per tile, sub-groups per
+                 // work-group, 32 x 16 on SG 8 (measured-here, the coder's prefill on
+                 // an A770: 32 x 16, 32 x 32 and 16 x 32 within 3 %, 64 x 16 1.7x
+-                // slower), 32 x 8 on SG 16 (the same 128 rows); overridden by
++                // slower), 32 x 16 on SG 16 as well (measured-here on a B70: 3504 against 3378
++                // t/s over 4096 prompt tokens, bytes identical to 32 x 8 on the op cases);
++                // overridden by
+                 // GGML_OPENCL_KQ_MM_ID2_SHAPE = "XT,XSG"
+-                backend_ctx->kq_id2_xsg = sg8 ? 16 : 8;
++                backend_ctx->kq_id2_xsg = 16;
+                 if (const char * xs = getenv("GGML_OPENCL_KQ_MM_ID2_SHAPE")) {
+                     int xt = 0, xsg = 0;
+                     if (sscanf(xs, "%d,%d", &xt, &xsg) == 2 && xt > 0 && xt % 8 == 0 && xsg > 0 &&
+@@ -6513,17 +6577,65 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                     }
+                 }
+                 const std::string mm_q3k = ggml_cl_q3k_opts("tile GEMM") + ggml_cl_q2k_opts("tile GEMM");   // 0116, 0117
+-                for (int pass = 0; pass < 2; ++pass) {
+-                    const ggml_cl_kq_tile & t = pass == 0 ? backend_ctx->kq_mm_plain : backend_ctx->kq_mm_id;
++                {
++                    static const char * sm_on = getenv("GGML_OPENCL_KQ_MM_SMALL");
++                    static const char * sm_t  = getenv("GGML_OPENCL_KQ_MM_SMALL_TILE");
++                    static const char * sm_r  = getenv("GGML_OPENCL_KQ_MM_SMALL_ROWS");
++                    // window xegap-p1-3 (B70, ubatch 512, us a launch): 2,2,4,8 takes the 260 x 8192 inject from 334 to 210,
++                    // the 512 x 2048 products from 73-90 to 42-60, the 64 x 2048 one from 81 to 47; 2,4,4,8: 308 / 66-84 / 76;
++                    // fewer columns a work-group (4,4,2,1..4) are slower than the plain tile (xegap-p1-2)
++                    backend_ctx->kq_mm_small = ggml_cl_kq_tile{ 2, 2, 4, 8 };
++                    backend_ctx->kq_mm_small_rows = (sm_on == nullptr || atoi(sm_on) == 0) || sg8 ? 0 : 512;
++                    if (sm_r != nullptr && backend_ctx->kq_mm_small_rows > 0) backend_ctx->kq_mm_small_rows = atoi(sm_r);
++                    if (sm_t != nullptr) {
++                        ggml_cl_kq_tile v;
++                        if (sscanf(sm_t, "%d,%d,%d,%d", &v.rg, &v.tg, &v.nsgm, &v.nsgn) == 4 && v.rg > 0 && v.tg > 0 && v.nsgm > 0 && v.nsgn > 0 &&
++                            (cl_ulong)v.mt() * 256 * sizeof(cl_half) <= local_mem &&
++                            (size_t)v.nsg() * backend_ctx->kq_mm_sg <= backend_ctx->max_workgroup_size) {
++                            backend_ctx->kq_mm_small = v;
++                        } else {
++                            GGML_LOG_WARN("ggml_opencl: GGML_OPENCL_KQ_MM_SMALL_TILE=%s ignored (tile does not fit the device)\n", sm_t);
++                        }
++                    }
++                }
++                for (int pass = 0; pass < (backend_ctx->kq_mm_small_rows > 0 ? 3 : 2); ++pass) {
++                    const ggml_cl_kq_tile & t = pass == 0 ? backend_ctx->kq_mm_plain : pass == 1 ? backend_ctx->kq_mm_id : backend_ctx->kq_mm_small;
+                     const std::string mm_opts = compile_opts + " -cl-intel-256-GRF-per-thread" + mm_q3k +
+                         " -DXT=" + std::to_string(backend_ctx->kq_id2_xt) + " -DXSG=" + std::to_string(backend_ctx->kq_id2_xsg) +
+                         " -DSG=" + std::to_string(backend_ctx->kq_mm_sg) + " -DRG=" + std::to_string(t.rg) +
+                         " -DTG=" + std::to_string(t.tg) + " -DNSGM=" + std::to_string(t.nsgm) + " -DNSGN=" + std::to_string(t.nsgn) +
++                        // GGML_OPENCL_KQ_ID2_PT=1: the tokens-as-a expert kernels read a per-tile pair table (default off)
++                        (getenv("GGML_OPENCL_KQ_ID2_PT") != nullptr && atoi(getenv("GGML_OPENCL_KQ_ID2_PT")) != 0 ? std::string(" -DID2_PT=1") : std::string(" -DID2_PT=0")) +
++                        // GGML_OPENCL_KQ_ID2_ABL=<bits>: timing-only ablation of the expert kernels, wrong outputs (1 no activation loads, 2 no staging, 4 no weight loads)
++                        (getenv("GGML_OPENCL_KQ_ID2_ABL") != nullptr ? std::string(" -DID2_ABL=") + std::to_string(atoi(getenv("GGML_OPENCL_KQ_ID2_ABL"))) : std::string()) +
+                         // GGML_OPENCL_IQ_OPTS reaches the low-bit GEMM's decode too (0054, measurement)
+                         (getenv("GGML_OPENCL_IQ_OPTS") ? std::string(" ") + getenv("GGML_OPENCL_IQ_OPTS") : std::string());
+                     bool q3k = false, q2k = false;   // 0116 / 0117: a Q3_K or Q2_K failure costs that type alone
+                     cl_program mm_prog = ggml_cl_build_program_q3k_q2k(backend_ctx, mm_prog_src.c_str(), mm_opts, "kq_xmx:kernel_mul_mm_q3_K_f16",
+                                                                        "kq_xmx:kernel_mul_mm_q2_K_f16", &q3k, &q2k);
++                    if (pass == 2) {
++                        if (mm_prog == nullptr) {
++                            backend_ctx->kq_mm_small_rows = 0;
++                            GGML_LOG_WARN("ggml_opencl: XMX GEMM (small tile) not built; the plain tile takes the short products\n");
++                        } else {
++                            CL_CHECK((backend_ctx->kernel_mul_mm_q8_0_f16_small = clCreateKernel(mm_prog, "kernel_mul_mm_q8_0_f16", &err), err));
++                            CL_CHECK(clReleaseProgram(mm_prog));
++                            // the device's limit for THIS kernel can be under its general one (1,1,8,8 = 1024 threads:
++                            // CL_INVALID_WORK_GROUP_SIZE at the first launch, xegap-p1-3)
++                            size_t kwg = 0;
++                            clGetKernelWorkGroupInfo(backend_ctx->kernel_mul_mm_q8_0_f16_small, backend_ctx->device, CL_KERNEL_WORK_GROUP_SIZE, sizeof(kwg), &kwg, NULL);
++                            if (kwg < (size_t) t.nsg() * backend_ctx->kq_mm_sg) {
++                                GGML_LOG_WARN("ggml_opencl: XMX GEMM small tile %d,%d,%d,%d needs %zu threads a work-group, the kernel takes %zu: the plain tile takes the short products\n",
++                                              t.rg, t.tg, t.nsgm, t.nsgn, (size_t) t.nsg() * backend_ctx->kq_mm_sg, kwg);
++                                CL_CHECK(clReleaseKernel(backend_ctx->kernel_mul_mm_q8_0_f16_small));
++                                backend_ctx->kernel_mul_mm_q8_0_f16_small = nullptr;
++                                backend_ctx->kq_mm_small_rows = 0;
++                                continue;
++                            }
++                            GGML_LOG_INFO("ggml_opencl: XMX GEMM (MUL_MAT, small tile %d,%d,%d,%d for at most %d rows) built\n", t.rg, t.tg, t.nsgm, t.nsgn, backend_ctx->kq_mm_small_rows);
++                        }
++                        continue;
++                    }
+                     if (mm_prog == nullptr) {
+                         ggml_cl_downgrade("path=fallback reason=%s what=%s", "not-built", "kq_xmx"), GGML_LOG_WARN("ggml_opencl: XMX GEMM (%s) not built; ggml's kernels take the K-quants, the IQ types go to the CPU\n", pass == 0 ? "MUL_MAT" : "MUL_MAT_ID");
+                         continue;
+@@ -42392,7 +42504,9 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+         };
+         // v2's mask by 8-row x 32-key blocks, once a call over all n_kv keys
+         // (llama.cpp's Vulkan flash_attn_mask_opt): all-zero blocks skip the
+-        // mask reads, all -inf ones the tile. GGML_OPENCL_FA_DPAS2_MCLS=0: none
++        // mask reads, all -inf ones the tile. Off unless GGML_OPENCL_FA_DPAS2_MCLS=1: measured here (B70, prompt
++        // of 4096 and 16384 tokens) the indexer mask leaves 99.5 % (4k) and 92 % (16k) of the causal blocks visible,
++        // and the map costs 1.1-1.3 % of the prompt rate at 16k
+         static const char * mcls_env = getenv("GGML_OPENCL_FA_DPAS2_MCLS");
+         cl_mem   mcls = nullptr;
+         cl_int   mcls_tiles = 0;
+@@ -42400,7 +42514,7 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+             cl_kernel km = backend_ctx->kernel_fa_mask_cls;
+             // 0144: with a bias every tile reads it (`all-zero` would skip the tiles
+             // the mask alone lets out), so the class map is not built
+-            if (km == nullptr || mask_buffer == nullptr || fa_bias_pre || (mcls_env != nullptr && atoi(mcls_env) == 0)) {
++            if (km == nullptr || mask_buffer == nullptr || fa_bias_pre || (mcls_env == nullptr || atoi(mcls_env) == 0)) {
+                 return;
+             }
+             mcls_tiles = CEIL_DIV(n_kv, 32);
+@@ -42422,6 +42536,23 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+             size_t lws[3] = { 16, 1, 1 };
+             size_t gws[3] = { (size_t) mcls_tiles * 16, (size_t) n_grp, (size_t) mz };
+             backend_ctx->enqueue_ndrange_kernel(km, 3, gws, lws, dst);
++            // GGML_OPENCL_FA_CLS_STATS=1: how many 8-row x 32-key blocks each class holds, against the blocks the
++            // causal bound alone would visit (measurement only: finishes the queue and reads the map back)
++            static const char * cls_stats = getenv("GGML_OPENCL_FA_CLS_STATS");
++            if (cls_stats != nullptr && atoi(cls_stats) != 0) {
++                CL_CHECK(clFinish(backend_ctx->queue));
++                std::vector<unsigned char> h((size_t) mz * n_grp * mcls_tiles);
++                CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, mcls, CL_TRUE, 0, h.size(), h.data(), 0, NULL, NULL));
++                long long c[3] = {0, 0, 0}, causal = 0;
++                for (unsigned char v : h) c[v < 3 ? v : 0]++;
++                for (int g = 0; g < n_grp; ++g) {
++                    const long long last = (long long) n_kv - n_q + std::min(8 * g + 8, (int) n_q);
++                    causal += std::min<long long>(mcls_tiles, (last + 31) / 32);
++                }
++                causal *= mz;
++                GGML_LOG_WARN("FACLS n_q=%d n_kv=%d mz=%d tiles=%zu mixed=%lld zero=%lld none=%lld visible=%lld causal_bound=%lld\n",
++                              (int) n_q, (int) n_kv, (int) mz, h.size(), c[0], c[1], c[2], c[0] + c[1], causal);
++            }
+         };
+         // one call of a prompt kernel (v1 or v2, plain or carry) over keys kv0 .. kv0 + nkv
+         auto run_fa = [&](cl_kernel kd, bool v2, cl_mem kbuf, cl_ulong koff, cl_ulong knb1, cl_ulong knb2, cl_ulong knb3,
+@@ -53837,8 +53968,13 @@ static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * sr
+             src1->ne[2] == 1 && src1->ne[3] == 1 && src0->view_offs == 0 &&
+             ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && dst->nb[0] == sizeof(float) &&
+             ggml_cl_is_q8_0_soa(src0)) {
+-            cl_kernel kernel = backend_ctx->kernel_mul_mm_q8_0_f16;
+             const int ne00_ = (int) src0->ne[0], ne01_ = (int) src0->ne[1], ncols = (int) src1->ne[1];
++            const bool small = backend_ctx->kernel_mul_mm_q8_0_f16_small != nullptr && ne01_ <= backend_ctx->kq_mm_small_rows;
++            cl_kernel kernel = small ? backend_ctx->kernel_mul_mm_q8_0_f16_small : backend_ctx->kernel_mul_mm_q8_0_f16;
++            {
++                static const char * fd = getenv("GGML_OPENCL_FUSE_DEBUG");
++                if (fd != nullptr && atoi(fd) != 0) GGML_LOG_INFO("ggml_opencl: fuse=mm_q8_small taken=%d rows=%d k=%d cols=%d\n", small ? 1 : 0, ne01_, ne00_, ncols);
++            }
+             static const char * red = getenv("GGML_OPENCL_Q8_XMX_RED");
+             const int kzero = red != nullptr && atoi(red) != 0 ? 16 : 0;
+             const ggml_tensor * soa0 = src0->view_src != nullptr ? src0->view_src : src0;
+@@ -53859,7 +53995,7 @@ static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * sr
+             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &ne00_));
+             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &ne01_));
+             CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),      &ncols));
+-            const ggml_cl_kq_tile & t = backend_ctx->kq_mm_plain;
++            const ggml_cl_kq_tile & t = small ? backend_ctx->kq_mm_small : backend_ctx->kq_mm_plain;
+             const int sg = backend_ctx->kq_mm_sg;
+             size_t gws[] = { (size_t)CEIL_DIV(ncols, t.nt(sg)) * sg, (size_t)CEIL_DIV(ne01_, t.mt()) * t.nsg(), 1 };
+             size_t lws[] = { (size_t)sg, (size_t)t.nsg(), 1 };
+@@ -64782,37 +64918,110 @@ static void ggml_cl_lightning_indexer(ggml_backend_t backend, const ggml_tensor
+     const cl_ulong nbm1 = src3->nb[1];
+     const cl_ulong nbm3 = src3->nb[3];
+ 
+-    CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &extra0->data_device));
+-    CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_ulong), &offset0));
+-    CL_CHECK(clSetKernelArg(kernel,  2, sizeof(cl_mem),   &extra1->data_device));
+-    CL_CHECK(clSetKernelArg(kernel,  3, sizeof(cl_ulong), &offset1));
+-    CL_CHECK(clSetKernelArg(kernel,  4, sizeof(cl_mem),   &extra2->data_device));
+-    CL_CHECK(clSetKernelArg(kernel,  5, sizeof(cl_ulong), &offset2));
+-    CL_CHECK(clSetKernelArg(kernel,  6, sizeof(cl_mem),   &extra3->data_device));
+-    CL_CHECK(clSetKernelArg(kernel,  7, sizeof(cl_ulong), &offset3));
+-    CL_CHECK(clSetKernelArg(kernel,  8, sizeof(cl_mem),   &extrad->data_device));
+-    CL_CHECK(clSetKernelArg(kernel,  9, sizeof(cl_ulong), &offsetd));
+-    CL_CHECK(clSetKernelArg(kernel, 10, sizeof(int),      &head_size));
+-    CL_CHECK(clSetKernelArg(kernel, 11, sizeof(int),      &n_heads));
+-    CL_CHECK(clSetKernelArg(kernel, 12, sizeof(int),      &n_tokens));
+-    CL_CHECK(clSetKernelArg(kernel, 13, sizeof(int),      &n_keys));
+-    CL_CHECK(clSetKernelArg(kernel, 14, sizeof(int),      &n_masks));
+-    CL_CHECK(clSetKernelArg(kernel, 15, sizeof(int),      &type_k));
+-    CL_CHECK(clSetKernelArg(kernel, 16, sizeof(cl_ulong), &nbq1));
+-    CL_CHECK(clSetKernelArg(kernel, 17, sizeof(cl_ulong), &nbq2));
+-    CL_CHECK(clSetKernelArg(kernel, 18, sizeof(cl_ulong), &nbq3));
+-    CL_CHECK(clSetKernelArg(kernel, 19, sizeof(cl_ulong), &nbk2));
+-    CL_CHECK(clSetKernelArg(kernel, 20, sizeof(cl_ulong), &nbk3));
+-    CL_CHECK(clSetKernelArg(kernel, 21, sizeof(cl_ulong), &nbw1));
+-    CL_CHECK(clSetKernelArg(kernel, 22, sizeof(cl_ulong), &nbw3));
+-    CL_CHECK(clSetKernelArg(kernel, 23, sizeof(cl_ulong), &nbm1));
+-    CL_CHECK(clSetKernelArg(kernel, 24, sizeof(cl_ulong), &nbm3));
+-    CL_CHECK(clSetKernelArg(kernel, 25, sizeof(int),      &use_shuffle));
++    auto set_common = [&](cl_kernel kernel) {
++        CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &extra0->data_device));
++        CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_ulong), &offset0));
++        CL_CHECK(clSetKernelArg(kernel,  2, sizeof(cl_mem),   &extra1->data_device));
++        CL_CHECK(clSetKernelArg(kernel,  3, sizeof(cl_ulong), &offset1));
++        CL_CHECK(clSetKernelArg(kernel,  4, sizeof(cl_mem),   &extra2->data_device));
++        CL_CHECK(clSetKernelArg(kernel,  5, sizeof(cl_ulong), &offset2));
++        CL_CHECK(clSetKernelArg(kernel,  6, sizeof(cl_mem),   &extra3->data_device));
++        CL_CHECK(clSetKernelArg(kernel,  7, sizeof(cl_ulong), &offset3));
++        CL_CHECK(clSetKernelArg(kernel,  8, sizeof(cl_mem),   &extrad->data_device));
++        CL_CHECK(clSetKernelArg(kernel,  9, sizeof(cl_ulong), &offsetd));
++        CL_CHECK(clSetKernelArg(kernel, 10, sizeof(int),      &head_size));
++        CL_CHECK(clSetKernelArg(kernel, 11, sizeof(int),      &n_heads));
++        CL_CHECK(clSetKernelArg(kernel, 12, sizeof(int),      &n_tokens));
++        CL_CHECK(clSetKernelArg(kernel, 13, sizeof(int),      &n_keys));
++        CL_CHECK(clSetKernelArg(kernel, 14, sizeof(int),      &n_masks));
++        CL_CHECK(clSetKernelArg(kernel, 15, sizeof(int),      &type_k));
++        CL_CHECK(clSetKernelArg(kernel, 16, sizeof(cl_ulong), &nbq1));
++        CL_CHECK(clSetKernelArg(kernel, 17, sizeof(cl_ulong), &nbq2));
++        CL_CHECK(clSetKernelArg(kernel, 18, sizeof(cl_ulong), &nbq3));
++        CL_CHECK(clSetKernelArg(kernel, 19, sizeof(cl_ulong), &nbk2));
++        CL_CHECK(clSetKernelArg(kernel, 20, sizeof(cl_ulong), &nbk3));
++        CL_CHECK(clSetKernelArg(kernel, 21, sizeof(cl_ulong), &nbw1));
++        CL_CHECK(clSetKernelArg(kernel, 22, sizeof(cl_ulong), &nbw3));
++        CL_CHECK(clSetKernelArg(kernel, 23, sizeof(cl_ulong), &nbm1));
++        CL_CHECK(clSetKernelArg(kernel, 24, sizeof(cl_ulong), &nbm3));
++        CL_CHECK(clSetKernelArg(kernel, 25, sizeof(int),      &use_shuffle));
++    };
++    set_common(kernel);
++    // GGML_OPENCL_IDX_SKIP=1: work-groups of 16 keys that are all masked out (-inf) store the mask and skip the
++    // dot products (the shuffle form only). GGML_OPENCL_IDX_SKIP_CHECK=1 runs the launch again without the skip
++    // into a scratch buffer and compares the bytes (IDXSKIP-CHECK).
++    static const bool idx_skip = getenv("GGML_OPENCL_IDX_SKIP") != nullptr && atoi(getenv("GGML_OPENCL_IDX_SKIP")) != 0;
++    static const bool idx_skip_check = getenv("GGML_OPENCL_IDX_SKIP_CHECK") != nullptr && atoi(getenv("GGML_OPENCL_IDX_SKIP_CHECK")) != 0;
++    const int skip_masked = (idx_skip && use_shuffle) ? 1 : 0;
++    CL_CHECK(clSetKernelArg(kernel, 26, sizeof(int),      &skip_masked));
+ 
+     const int keys_per_group = use_shuffle ? 16 : 4;
+     size_t global_work_size[] = {(size_t) ((src1->ne[2] + keys_per_group - 1)/keys_per_group)*64, (size_t) src0->ne[2], (size_t) src0->ne[3]};
+     size_t local_work_size[]  = {64, 1, 1};
++    // GGML_OPENCL_IDX_KT=<tokens>: the register-tiled form (head_size 128, the local-memory form's sums bit for bit);
++    // GGML_OPENCL_IDX_KT_CHECK=1 runs the plain form again into a scratch buffer and compares the bytes (IDXKT-CHECK).
++    static const bool idx_kt_check = getenv("GGML_OPENCL_IDX_KT_CHECK") != nullptr && atoi(getenv("GGML_OPENCL_IDX_KT_CHECK")) != 0;
++    cl_kernel kt = backend_ctx->kernel_lightning_indexer_kt;
++    const bool use_kt = kt != nullptr && head_size == 128 && !use_shuffle && n_tokens >= 2 && nbq1 % 16 == 0 && nbq2 % 16 == 0 && nbq3 % 16 == 0 &&
++                        nbk2 % 16 == 0 && nbk3 % 16 == 0 && offset0 % 16 == 0 && offset1 % 16 == 0;
++    if (use_kt) {
++        set_common(kt);
++        const int skip_kt = idx_skip ? 1 : 0;   // the register-tiled form skips all-masked groups of 16 keys too
++        CL_CHECK(clSetKernelArg(kt, 26, sizeof(int), &skip_kt));
++        const int tt = backend_ctx->idx_kt_tokens;
++        size_t gk[] = { (size_t) ((src1->ne[2] + 63)/64)*64, (size_t) ((src0->ne[2] + tt - 1)/tt), (size_t) src0->ne[3] };
++        size_t lk[] = { 64, 1, 1 };
++        backend_ctx->enqueue_ndrange_kernel(kt, 3, gk, lk, dst);
++        if (idx_kt_check) {
++            static long sites = 0, bad = 0;
++            const size_t nbytes = ggml_nbytes(dst);
++            cl_int err = CL_SUCCESS;
++            cl_mem scratch = clCreateBuffer(backend_ctx->context, CL_MEM_READ_WRITE, nbytes, nullptr, &err);
++            CL_CHECK(err);
++            const cl_ulong off_s = 0;
++            const int no_skip = 0;
++            CL_CHECK(clSetKernelArg(kernel, 8, sizeof(cl_mem),   &scratch));
++            CL_CHECK(clSetKernelArg(kernel, 9, sizeof(cl_ulong), &off_s));
++            CL_CHECK(clSetKernelArg(kernel, 26, sizeof(int),     &no_skip));
++            size_t g2[] = { global_work_size[0], global_work_size[1], global_work_size[2] };
++            backend_ctx->enqueue_ndrange_kernel(kernel, 3, g2, local_work_size, dst);
++            std::vector<char> a(nbytes), b(nbytes);
++            CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, extrad->data_device, CL_TRUE, offsetd, nbytes, a.data(), 0, nullptr, nullptr));
++            CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, scratch, CL_TRUE, 0, nbytes, b.data(), 0, nullptr, nullptr));
++            size_t nd = 0, first = 0;
++            for (size_t i = 0; i < nbytes; ++i) { if (a[i] != b[i]) { if (nd == 0) { first = i; } ++nd; } }
++            sites++; if (nd) { bad++; }
++            GGML_LOG_WARN("IDXKT-CHECK n_tokens=%d n_keys=%d bytes=%zu: %zu bytes differ (first at %zu); sites checked %ld, with a difference %ld\n",
++                          n_tokens, n_keys, nbytes, nd, first, sites, bad);
++            clReleaseMemObject(scratch);
++        }
++        return;
++    }
+     backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
++    if (idx_skip_check && skip_masked) {
++        static long sites = 0, bad = 0;
++        const size_t nbytes = ggml_nbytes(dst);
++        cl_int err = CL_SUCCESS;
++        cl_mem scratch = clCreateBuffer(backend_ctx->context, CL_MEM_READ_WRITE, nbytes, nullptr, &err);
++        CL_CHECK(err);
++        const cl_ulong off_s = 0;
++        const int no_skip = 0;
++        CL_CHECK(clSetKernelArg(kernel, 8, sizeof(cl_mem),   &scratch));
++        CL_CHECK(clSetKernelArg(kernel, 9, sizeof(cl_ulong), &off_s));
++        CL_CHECK(clSetKernelArg(kernel, 26, sizeof(int),     &no_skip));
++        size_t g2[] = { global_work_size[0], global_work_size[1], global_work_size[2] };
++        backend_ctx->enqueue_ndrange_kernel(kernel, 3, g2, local_work_size, dst);
++        std::vector<char> a(nbytes), b(nbytes);
++        CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, extrad->data_device, CL_TRUE, offsetd, nbytes, a.data(), 0, nullptr, nullptr));
++        CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, scratch, CL_TRUE, 0, nbytes, b.data(), 0, nullptr, nullptr));
++        size_t nd = 0, first = 0;
++        for (size_t i = 0; i < nbytes; ++i) { if (a[i] != b[i]) { if (nd == 0) { first = i; } ++nd; } }
++        sites++; if (nd) { bad++; }
++        GGML_LOG_WARN("IDXSKIP-CHECK n_tokens=%d n_keys=%d bytes=%zu: %zu bytes differ (first at %zu); sites checked %ld, with a difference %ld\n",
++                      n_tokens, n_keys, nbytes, nd, first, sites, bad);
++        clReleaseMemObject(scratch);
++        // restore the real arguments for the next call (arguments are set again at every call; nothing to do)
++    }
+ }
+ 
+ static void ggml_cl_top_k(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+diff --git a/ggml/src/ggml-opencl/kernels/lightning_indexer.cl b/ggml/src/ggml-opencl/kernels/lightning_indexer.cl
+index efd2f11..5ee5838 100644
+--- a/ggml/src/ggml-opencl/kernels/lightning_indexer.cl
++++ b/ggml/src/ggml-opencl/kernels/lightning_indexer.cl
+@@ -29,7 +29,8 @@ kernel void kernel_lightning_indexer(
+         ulong nbw3,
+         ulong nbm1,
+         ulong nbm3,
+-        int use_shuffle
++        int use_shuffle,
++        int skip_masked
+ ) {
+     const int tid = get_local_id(0);
+     const int lane = tid & (use_shuffle ? 3 : 15);
+@@ -45,6 +46,19 @@ kernel void kernel_lightning_indexer(
+ 
+ #ifdef cl_khr_subgroup_shuffle
+     if (use_shuffle) {
++        if (skip_masked) {
++            // a work-group whose 16 keys are all masked out (-inf in the half mask) scores nothing: the stored
++            // value is the mask itself, which is what score + mask is for a finite score. The compare is on the
++            // bits (0xFC00): the kernel is built with finite-math-only.
++            const int in_range = key < n_keys;
++            const ushort mbits = in_range ? as_ushort(((global const half *) mask)[key]) : (ushort) 0xFC00;
++            if (work_group_all(mbits == (ushort) 0xFC00)) {
++                if (lane == 0 && in_range) {
++                    dst[((ulong) stream*n_tokens + token)*n_keys + key] = (float) ((global const half *) mask)[key];
++                }
++                return;
++            }
++        }
+         // Each group of four lanes keeps one key for all query heads.
+         float4 cached[8];
+         #pragma unroll
+@@ -109,3 +123,87 @@ kernel void kernel_lightning_indexer(
+         dst[((ulong) stream*n_tokens + token)*n_keys + key] = score + (float) ((global const half *) mask)[key];
+     }
+ }
++
++#ifdef IDX_KT
++// Sub-group per 16 keys, one key a lane, tokens IDX_TT a work-item: the key row is held in registers (128 floats) and
++// scores IDX_TT tokens; the query row of a token is a uniform load. The sums are those of kernel_lightning_indexer's
++// local-memory form, bit for bit: lane i of 16 sums elements i, i+16, .. in order with mad (here p[i]), then the halves
++// add by strides 8, 4, 2, 1 (here the same tree), the heads add in order with mad(fmax(value, 0), w[h], score).
++// Needs head_size 128. Built with 256 GRF.
++__attribute__((intel_reqd_sub_group_size(16)))
++kernel void kernel_lightning_indexer_kt(
++        global const char * q, ulong offset_q, global const char * k, ulong offset_k, global const char * w, ulong offset_w,
++        global const char * mask, ulong offset_m, global float * dst, ulong offset_d,
++        int head_size, int n_heads, int n_tokens, int n_keys, int n_masks, int type_k,
++        ulong nbq1, ulong nbq2, ulong nbq3, ulong nbk2, ulong nbk3, ulong nbw1, ulong nbw3, ulong nbm1, ulong nbm3,
++        int use_shuffle, int skip_masked
++) {
++    const int lane = get_sub_group_local_id();
++    const int key = get_group_id(0)*64 + get_sub_group_id()*16 + lane;
++    const int tok0 = get_group_id(1)*IDX_TT;
++    const int stream = get_group_id(2);
++    const int in_range = key < n_keys;
++    const int kk = in_range ? key : 0;
++    dst = (global float *) ((global char *) dst + offset_d);
++
++    float kr[128];
++    {
++        global const char * kp = k + offset_k + (ulong) kk*nbk2 + stream*nbk3;
++        #pragma unroll
++        for (int i4 = 0; i4 < 32; ++i4) {
++            const float4 v = type_k == 0 ? vload4(0, (global const float *) kp + 4*i4) : convert_float4(vload4(0, (global const half *) kp + 4*i4));
++            kr[4*i4 + 0] = v.s0; kr[4*i4 + 1] = v.s1; kr[4*i4 + 2] = v.s2; kr[4*i4 + 3] = v.s3;
++        }
++    }
++    for (int tt = 0; tt < IDX_TT; ++tt) {
++        const int token = tok0 + tt;
++        if (token >= n_tokens) {
++            break;
++        }
++        global const half * mrow = (global const half *) (mask + offset_m + token*nbm1 + (stream % n_masks)*nbm3);
++        const half mval = mrow[kk];
++        if (skip_masked) {
++            const ushort mbits = in_range ? as_ushort(mval) : (ushort) 0xFC00;
++            if (sub_group_all(mbits == (ushort) 0xFC00)) {
++                if (in_range) {
++                    dst[((ulong) stream*n_tokens + token)*n_keys + key] = (float) mval;
++                }
++                continue;
++            }
++        }
++        global const char * qt = q + offset_q + token*nbq2 + stream*nbq3;
++        global const float * wt = (global const float *) (w + offset_w + token*nbw1 + stream*nbw3);
++        float score = 0.0f;
++        for (int h = 0; h < n_heads; ++h) {
++            global const float * qh = (global const float *) (qt + h*nbq1);
++            float p[16];
++            #pragma unroll
++            for (int l = 0; l < 16; ++l) { p[l] = 0.0f; }
++            #pragma unroll
++            for (int m = 0; m < 8; ++m) {
++                #pragma unroll
++                for (int l4 = 0; l4 < 4; ++l4) {
++                    const float4 qv = vload4(0, qh + 16*m + 4*l4);
++                    p[4*l4 + 0] = mad(qv.s0, kr[16*m + 4*l4 + 0], p[4*l4 + 0]);
++                    p[4*l4 + 1] = mad(qv.s1, kr[16*m + 4*l4 + 1], p[4*l4 + 1]);
++                    p[4*l4 + 2] = mad(qv.s2, kr[16*m + 4*l4 + 2], p[4*l4 + 2]);
++                    p[4*l4 + 3] = mad(qv.s3, kr[16*m + 4*l4 + 3], p[4*l4 + 3]);
++                }
++            }
++            float r8[8];
++            #pragma unroll
++            for (int l = 0; l < 8; ++l) { r8[l] = p[l] + p[l + 8]; }
++            float r4[4];
++            #pragma unroll
++            for (int l = 0; l < 4; ++l) { r4[l] = r8[l] + r8[l + 4]; }
++            const float s0 = r4[0] + r4[2];
++            const float s1 = r4[1] + r4[3];
++            const float value = s0 + s1;
++            score = mad(fmax(value, 0.0f), wt[h], score);
++        }
++        if (in_range) {
++            dst[((ulong) stream*n_tokens + token)*n_keys + key] = score + (float) mval;
++        }
++    }
++}
++#endif
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mm_kq_f16.cl b/ggml/src/ggml-opencl/kernels/mul_mm_kq_f16.cl
+index 9cbe263..76cbf58 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mm_kq_f16.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mm_kq_f16.cl
+@@ -54,6 +54,9 @@ typedef short8 a8_t;
+ #define LOAD_A(p) as_short8(intel_sub_group_block_read_us8((local const ushort *)(p)))
+ #endif
+ #define DPAS(a, b, c) intel_sub_group_f16_f16_matrix_mad_k16(a, b, c)
++#ifndef ID2_ABL
++#define ID2_ABL 0   // timing-only ablation of the expert GEMMs (outputs are wrong): 1 no activation loads, 2 no staging, 4 no weight loads/dequant
++#endif
+ 
+ // ggml-common.h tables (byte-exact copies)
+ constant uint iq3xxs_grid[256] = {
+@@ -2641,6 +2644,51 @@ static inline uint4 id2_perm(uint4 v, const int perm) {
+                    (v.s2 & 0xFFFFu) | (v.s3 << 16), (v.s2 >> 16) | (v.s3 & 0xFFFF0000u));
+ }
+ 
++// ID2_PT: the pair table of a tile (source row, destination offset, activation scale of each of its XT pairs) is
++// computed once a tile by XT work-items into local memory; the staging and the stores of every lane then read it
++// instead of dividing the pair index (n_used is a run-time value) per pair per lane. The stored values are the same
++// products of the same registers.
++#if ID2_PT
++#define ID2_SETUP                                                                               \
++    local long  pt_src[XT];                                                                     \
++    local ulong pt_out[XT];                                                                     \
++    local float pt_sc[XT];                                                                      \
++    for (int tt = lid; tt < XT; tt += XTHR) {                                                   \
++        const int p = pairs[te.y + min(tt, te.z - 1)];                                          \
++        const int tk = p / n_used, ik = p % n_used;                                             \
++        pt_src[tt] = (long)((ik % ne11) + tk * ne11) * ne00;                                    \
++        pt_out[tt] = (ulong)tk * nb2 + (ulong)ik * nb1;                                         \
++        pt_sc[tt]  = xscale[(ik % ne11) + tk * ne11];                                           \
++    }                                                                                           \
++    barrier(CLK_LOCAL_MEM_FENCE);                                                               \
++    long src[XSTAGE];                                                                           \
++    int  dsto[XSTAGE];                                                                          \
++    _Pragma("unroll")                                                                           \
++    for (int j = 0; j < ((ID2_ABL & 2) ? 0 : XSTAGE); ++j) {                                                          \
++        const int u = lid + j * XTHR, t = u >> 5, o8 = u & 31;                                  \
++        src[j]  = pt_src[t] + 8 * o8;                                                           \
++        dsto[j] = LOFF(t, 8 * o8);                                                              \
++    }
++#define ID2_OUT(k)                                                                              \
++    global float * out = (global float *)(dst + offd + pt_out[k]);                             \
++    const float osc = pt_sc[k];
++#else
++#define ID2_SETUP                                                                               \
++    long src[XSTAGE];                                                                           \
++    int  dsto[XSTAGE];                                                                          \
++    _Pragma("unroll")                                                                           \
++    for (int j = 0; j < ((ID2_ABL & 2) ? 0 : XSTAGE); ++j) {                                                          \
++        const int u = lid + j * XTHR, t = u >> 5, o8 = u & 31;                                  \
++        const int p = pairs[te.y + min(t, te.z - 1)];                                           \
++        src[j]  = (long)((p % n_used) % ne11 + (p / n_used) * ne11) * ne00 + 8 * o8;            \
++        dsto[j] = LOFF(t, 8 * o8);                                                              \
++    }
++#define ID2_OUT(k)                                                                              \
++    const int pp_ = pairs[te.y + (k)], t_ = pp_ / n_used, i_ = pp_ % n_used;                    \
++    global float * out = (global float *)(dst + offd + (ulong)t_ * nb2 + (ulong)i_ * nb1);      \
++    const float osc = xscale[(i_ % ne11) + t_ * ne11];
++#endif
++
+ // PREP: per super-block ib, per lane (row `wr`, the expert's row of this lane,
+ // clamped); B16: the lane's b operand for step sl; SCALE: the factor of the
+ // super-block's chain; PERM: the activations' order (id2_perm)
+@@ -2653,15 +2701,7 @@ static inline uint4 id2_perm(uint4 v, const int perm) {
+     const int r = get_group_id(1) * XTHR + get_sub_group_id() * SG + lane;                      \
+     const ulong wr = (ulong)te.x * ne01 + min(r, ne01 - 1);                                     \
+     const int nb = (ne00 + QK_K - 1) / QK_K;                                                    \
+-    long src[XSTAGE];                                                                           \
+-    int  dsto[XSTAGE];                                                                          \
+-    _Pragma("unroll")                                                                           \
+-    for (int j = 0; j < XSTAGE; ++j) {                                                          \
+-        const int u = lid + j * XTHR, t = u >> 5, o8 = u & 31;                                  \
+-        const int p = pairs[te.y + min(t, te.z - 1)];                                           \
+-        src[j]  = (long)((p % n_used) % ne11 + (p / n_used) * ne11) * ne00 + 8 * o8;            \
+-        dsto[j] = LOFF(t, 8 * o8);                                                              \
+-    }                                                                                           \
++    ID2_SETUP                                                                                   \
+     float8 acc[XGR];                                                                            \
+     _Pragma("unroll")                                                                           \
+     for (int g = 0; g < XGR; ++g) acc[g] = (float8)(0.f);                                       \
+@@ -2669,9 +2709,9 @@ static inline uint4 id2_perm(uint4 v, const int perm) {
+         barrier(CLK_LOCAL_MEM_FENCE);                                                           \
+         const int kleft = ne00 - ib * QK_K;                                                     \
+         _Pragma("unroll")                                                                       \
+-        for (int j = 0; j < XSTAGE; ++j) {                                                      \
++        for (int j = 0; j < ((ID2_ABL & 2) ? 0 : XSTAGE); ++j) {                                                      \
+             const int o = (lid + j * XTHR) & 31;                                                \
+-            const uint4 v = 8 * o < kleft ? vload4(0, (global const uint *)(xh + src[j] + ib * QK_K)) : (uint4)(0); \
++            const uint4 v = (ID2_ABL & 1) ? (uint4)(lid + j, ib, 7, 1) : (8 * o < kleft ? vload4(0, (global const uint *)(xh + src[j] + ib * QK_K)) : (uint4)(0)); \
+             vstore4(id2_perm(v, PERM), 0, (local uint *)(xs + dsto[j]));                        \
+         }                                                                                       \
+         PREP;                                                                                   \
+@@ -2681,7 +2721,7 @@ static inline uint4 id2_perm(uint4 v, const int perm) {
+         _Pragma("unroll")                                                                       \
+         for (int g = 0; g < XGR; ++g) tg[g] = (float8)(0.f);                                    \
+         for (int sl = 0; sl < kmax; ++sl) {                                                     \
+-            const int8 bw = B16;                                                                \
++            const int8 bw = (ID2_ABL & 4) ? (int8)(lid + sl + ib) : B16;                                                                \
+             _Pragma("unroll")                                                                   \
+             for (int g = 0; g < XGR; ++g) tg[g] = DPAS(LOAD_A(xs + (g * 16 + sl) * 128), bw, tg[g]); \
+         }                                                                                       \
+@@ -2697,9 +2737,8 @@ static inline uint4 id2_perm(uint4 v, const int perm) {
+         for (int m = 0; m < 8; ++m) {                                                           \
+             const int k = g * 8 + m;                                                            \
+             if (k >= te.z) continue;                                                            \
+-            const int p = pairs[te.y + k], t = p / n_used, i = p % n_used;                      \
+-            global float * out = (global float *)(dst + offd + (ulong)t * nb2 + (ulong)i * nb1); \
+-            out[r] = vv[m] * xscale[(i % ne11) + t * ne11];                                     \
++            ID2_OUT(k)                                                                          \
++            out[r] = vv[m] * osc;                                                               \
+         }                                                                                       \
+     }
+ 
+@@ -2736,24 +2775,16 @@ static inline uint3 id2_rl_s3(const global uint * p) {
+     const int r = get_group_id(1) * XTHR + get_sub_group_id() * SG + lane;                      \
+     const ulong wr = (ulong)te.x * ne01 + min(r, ne01 - 1);                                     \
+     const int nb = ne00 / QK_K;                                                                 \
+-    long src[XSTAGE];                                                                           \
+-    int  dsto[XSTAGE];                                                                          \
+-    _Pragma("unroll")                                                                           \
+-    for (int j = 0; j < XSTAGE; ++j) {                                                          \
+-        const int u = lid + j * XTHR, t = u >> 5, o8 = u & 31;                                  \
+-        const int p = pairs[te.y + min(t, te.z - 1)];                                           \
+-        src[j]  = (long)((p % n_used) % ne11 + (p / n_used) * ne11) * ne00 + 8 * o8;            \
+-        dsto[j] = LOFF(t, 8 * o8);                                                              \
+-    }                                                                                           \
++    ID2_SETUP                                                                                   \
+     float8 acc[XGR];                                                                            \
+     _Pragma("unroll")                                                                           \
+     for (int g = 0; g < XGR; ++g) acc[g] = (float8)(0.f);                                       \
+     for (int ib = 0; ib < nb; ++ib) {                                                           \
+         barrier(CLK_LOCAL_MEM_FENCE);                                                           \
+         _Pragma("unroll")                                                                       \
+-        for (int j = 0; j < XSTAGE; ++j) {                                                      \
++        for (int j = 0; j < ((ID2_ABL & 2) ? 0 : XSTAGE); ++j) {                                                      \
+             const int u = lid + j * XTHR;                                                       \
+-            const uint4 v = vload4(0, (global const uint *)(xh + src[j] + ib * QK_K));          \
++            const uint4 v = (ID2_ABL & 1) ? (uint4)(lid + j, ib, 7, 1) : vload4(0, (global const uint *)(xh + src[j] + ib * QK_K));          \
+             vstore4(id2_perm(v, 1), 0, (local uint *)(xs + dsto[j]));                           \
+             const half8 hv = as_half8(v);                                                       \
+             float sm = (float)hv.s0 + (float)hv.s1 + (float)hv.s2 + (float)hv.s3 +              \
+@@ -2779,7 +2810,7 @@ static inline uint3 id2_rl_s3(const global uint * p) {
+             for (int hh = 0; hh < 2; ++hh) {                                                    \
+                 const uint4 w = ID2_U4(q, 128, 32 * c4 + 16 * hh);                              \
+                 const uint4 h = Q5 ? ID2_U4(QH, 32, 16 * hh) : (uint4)(0);                      \
+-                const int8 bw = b16_q45_codes(w, h, 4 * hi, 2 * c4 + hi, Q5);                   \
++                const int8 bw = (ID2_ABL & 4) ? (int8)(lid + sb + hh + ib) : b16_q45_codes(w, h, 4 * hi, 2 * c4 + hi, Q5);                   \
+                 _Pragma("unroll")                                                               \
+                 for (int g = 0; g < XGR; ++g)                                                   \
+                     tg[g] = DPAS(LOAD_A(xs + (g * 16 + 2 * sb + hh) * 128), bw, tg[g]);         \
+@@ -2801,9 +2832,8 @@ static inline uint3 id2_rl_s3(const global uint * p) {
+         for (int m = 0; m < 8; ++m) {                                                           \
+             const int k = g * 8 + m;                                                            \
+             if (k >= te.z) continue;                                                            \
+-            const int p = pairs[te.y + k], t = p / n_used, i = p % n_used;                      \
+-            global float * out = (global float *)(dst + offd + (ulong)t * nb2 + (ulong)i * nb1); \
+-            out[r] = vv[m] * xscale[(i % ne11) + t * ne11];                                     \
++            ID2_OUT(k)                                                                          \
++            out[r] = vv[m] * osc;                                                               \
+         }                                                                                       \
+     }
+ 
+@@ -2831,24 +2861,16 @@ static inline int8 b16_q6_codes(uint4 w, uint4 h, int sh, int hb) {
+     const int r = get_group_id(1) * XTHR + get_sub_group_id() * SG + lane;                      \
+     const ulong wr = (ulong)te.x * ne01 + min(r, ne01 - 1);                                     \
+     const int nb = ne00 / QK_K;                                                                 \
+-    long src[XSTAGE];                                                                           \
+-    int  dsto[XSTAGE];                                                                          \
+-    _Pragma("unroll")                                                                           \
+-    for (int j = 0; j < XSTAGE; ++j) {                                                          \
+-        const int u = lid + j * XTHR, t = u >> 5, o8 = u & 31;                                  \
+-        const int p = pairs[te.y + min(t, te.z - 1)];                                           \
+-        src[j]  = (long)((p % n_used) % ne11 + (p / n_used) * ne11) * ne00 + 8 * o8;            \
+-        dsto[j] = LOFF(t, 8 * o8);                                                              \
+-    }                                                                                           \
++    ID2_SETUP                                                                                   \
+     float8 acc[XGR];                                                                            \
+     _Pragma("unroll")                                                                           \
+     for (int g = 0; g < XGR; ++g) acc[g] = (float8)(0.f);                                       \
+     for (int ib = 0; ib < nb; ++ib) {                                                           \
+         barrier(CLK_LOCAL_MEM_FENCE);                                                           \
+         _Pragma("unroll")                                                                       \
+-        for (int j = 0; j < XSTAGE; ++j) {                                                      \
++        for (int j = 0; j < ((ID2_ABL & 2) ? 0 : XSTAGE); ++j) {                                                      \
+             const int u = lid + j * XTHR;                                                       \
+-            const uint4 v = vload4(0, (global const uint *)(xh + src[j] + ib * QK_K));          \
++            const uint4 v = (ID2_ABL & 1) ? (uint4)(lid + j, ib, 7, 1) : vload4(0, (global const uint *)(xh + src[j] + ib * QK_K));          \
+             vstore4(id2_perm(v, 1), 0, (local uint *)(xs + dsto[j]));                           \
+             const half8 hv = as_half8(v);                                                       \
+             float sm = (float)hv.s0 + (float)hv.s1 + (float)hv.s2 + (float)hv.s3 +              \
+@@ -2865,7 +2887,7 @@ static inline int8 b16_q6_codes(uint4 w, uint4 h, int sh, int hb) {
+             const float ka = D * ID2_SC(s, 8 * n + 2 * p + hh), kc = 1056.f * ka;               \
+             const uint4 w = ID2_U4(ql, 128, 64 * n + 32 * (p & 1) + 16 * hh);                   \
+             const uint4 h = ID2_U4(qh, 64, 32 * n + 16 * hh);                                   \
+-            const int8 bw = b16_q6_codes(w, h, 4 * (p >> 1), 2 * p);                            \
++            const int8 bw = (ID2_ABL & 4) ? (int8)(lid + sl + ib) : b16_q6_codes(w, h, 4 * (p >> 1), 2 * p);                            \
+             _Pragma("unroll")                                                                   \
+             for (int g = 0; g < XGR; ++g) {                                                     \
+                 const float8 tg = DPAS(LOAD_A(xs + (g * 16 + sl) * 128), bw, (float8)(0.f));    \
+@@ -2884,9 +2906,8 @@ static inline int8 b16_q6_codes(uint4 w, uint4 h, int sh, int hb) {
+         for (int m = 0; m < 8; ++m) {                                                           \
+             const int k = g * 8 + m;                                                            \
+             if (k >= te.z) continue;                                                            \
+-            const int pp = pairs[te.y + k], t = pp / n_used, i = pp % n_used;                   \
+-            global float * out = (global float *)(dst + offd + (ulong)t * nb2 + (ulong)i * nb1); \
+-            out[r] = vv[m] * xscale[(i % ne11) + t * ne11];                                     \
++            ID2_OUT(k)                                                                          \
++            out[r] = vv[m] * osc;                                                               \
+         }                                                                                       \
+     }
+ 
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 68d3b47..d7b4588 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -177,6 +177,12 @@ static void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float m
+     }
+ }
+ 
++// GGML_TEST_SEED=<n> (n > 0): the engines below start from n, so that two runs of a case draw the same masks and ids
++static unsigned test_engine_seed() {
++    const char * e = getenv("GGML_TEST_SEED");
++    return e != nullptr && atol(e) > 0 ? (unsigned) atol(e) : std::random_device{}();
++}
++
+ // generate an F16 mask where certain blocks are randomly masked with -INF value
+ static void init_tensor_kq_mask(ggml_tensor * tensor, float min = -1.0f, float max = 1.0f) {
+     GGML_ASSERT(tensor->type == GGML_TYPE_F16);
+@@ -186,9 +192,9 @@ static void init_tensor_kq_mask(ggml_tensor * tensor, float min = -1.0f, float m
+     std::vector<float>       data_f32(ne0*ne1*ne2*ne3);
+     std::vector<ggml_fp16_t> data_f16(ne0*ne1*ne2*ne3);
+ 
+-    std::random_device rd;
++    std::mt19937 rd(test_engine_seed());
+     const char * seed_env = getenv("GGML_TEST_SEED");   // as in init_tensor_uniform
+-    std::mt19937 gen(seed_env != nullptr && atol(seed_env) > 0 ? (unsigned) atol(seed_env) : rd());
++    std::mt19937 gen(seed_env != nullptr && atol(seed_env) > 0 ? (unsigned) atol(seed_env) : (unsigned) rd());
+     std::uniform_real_distribution<float> dis(min, max);
+ 
+     for (size_t i = 0; i < data_f32.size(); i++) {
+@@ -1670,7 +1676,9 @@ struct test_case {
+             // runs of the same case (the key split on and off, the same seeded inputs) can be compared with each
+             // other instead of with the CPU: the split's own error, apart from the CPU reference's floor
+             static const char * dump_dir = getenv("GGML_TEST_FA_PORT_DUMP");
+-            const std::string dkey = dump_dir != nullptr && t1->op == GGML_OP_FLASH_ATTN_EXT ? ud->tc->dump_key() : std::string();
++            const bool dump_op = t1->op == GGML_OP_MUL_MAT_ID || t1->op == GGML_OP_MUL_MAT || t1->op == GGML_OP_LIGHTNING_INDEXER;
++            const std::string dkey = dump_dir == nullptr ? std::string() :
++                t1->op == GGML_OP_FLASH_ATTN_EXT ? ud->tc->dump_key() : dump_op ? ud->tc->vars() : std::string();
+             if (!dkey.empty()) {
+                 uint64_t h = 1469598103934665603ull;
+                 for (unsigned char c : dkey) { h ^= c; h *= 1099511628211ull; }
+@@ -9293,8 +9301,7 @@ struct test_mul_mat_w4a4 : public test_mul_mat {
+ 
+ static void init_mul_mat_id_ids(ggml_context * ctx, int n_mats, bool skip = false) {
+ 
+-    std::random_device rd;
+-    std::default_random_engine rng(rd());
++    std::default_random_engine rng(test_engine_seed());
+     for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+         if (t->type != GGML_TYPE_I32 || ggml_is_view_op(t->op)) {
+             continue;
+@@ -17993,6 +18000,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 1021, 1, 4096, {1, 1}, {1, 1}));
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 128, 1, 8192, {1, 1}, {1, 1}));
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2048, 1, 4096, {1, 1}, {1, 1}));
++    // p1: the same weights against many columns (the prompt shape): products of few output rows take the
++    // small tile of the XMX GEMM (GGML_OPENCL_KQ_MM_SMALL); a column count that is no multiple of the tile,
++    // a row count that is no multiple of 64, and the row bound (2048 in, 2049 out)
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 260, 512, 8192, {1, 1}, {1, 1}));
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 260, 100, 8192, {1, 1}, {1, 1}));
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 64, 512, 2048, {1, 1}, {1, 1}));
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 512, 33, 2048, {1, 1}, {1, 1}));
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2048, 65, 512, {1, 1}, {1, 1}));
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2049, 65, 512, {1, 1}, {1, 1}));
+     // round 3: the decode step's flat q8_0 shapes with K a multiple of 128 (GGML_OPENCL_MV_Q8_BLOCKREAD), and the
+     // expert matvec at one token, 8 of 16 experts, gate/up and down shapes (GGML_OPENCL_KQ_ID_NSG, GGML_OPENCL_KQ_ID_BLOCKREAD)
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8192, 1, 256, {1, 1}, {1, 1}));
+-- 
+2.39.5
+

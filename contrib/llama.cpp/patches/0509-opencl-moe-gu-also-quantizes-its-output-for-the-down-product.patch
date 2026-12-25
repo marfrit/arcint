@@ -1,0 +1,169 @@
+0509: opencl: moe_gu also quantizes its output for the down product (moe_guq)
+
+GGML_OPENCL_FUSE_MOE_GUQ=1 with GGML_OPENCL_KQ_ID_NSG=8 (off here). Measured: 1596 -> 1564
+launches a step, 10664 -> 10608 us device, same text.
+
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 7f1a0ad..74fb7af 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -1271,6 +1271,8 @@ struct ggml_backend_opencl_context {
+     ggml_cl_buffer prealloc_fa_partial;   // flash-decoding partial records (split -> merge)
+     ggml_cl_buffer prealloc_kq_xd;   // per-32 scale (float)
+     ggml_cl_buffer prealloc_kq_xs;   // per-32 sum (float)
++    // round 3 (moe_guq): the second set the gate + up launch quantizes its output into; the sets swap after it
++    ggml_cl_buffer prealloc_kqg_xq, prealloc_kqg_xd, prealloc_kqg_xs;
+     // 0071: the int8 MUL_MAT_ID activation's own buffers, [column][K] codes and
+     // [column][K / 32] float scales (the fp16 path's column size, not the
+     // route's pair count). Its own, so the q8_1 matvec's prealloc_kq_{xq,xd} and
+@@ -55565,10 +55567,37 @@ static bool ggml_cl_moe_gu_fused(ggml_backend_t backend, const ggml_cgraph * cgr
+     const cl_ulong res = (cl_ulong) n_vals;
+     CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &res));
+     const int nsg = backend_ctx->kq_gu_nsg;
++    // moe_guq (GGML_OPENCL_FUSE_MOE_GUQ=1): the launch also writes the q8_1 form of its output, the down product's
++    // activation, into the second buffer set; the sets swap behind the launch and the cache names the output, so
++    // the down product finds its activation quantized. A work-group must be one block: 8 sub-groups x 4 rows.
++    static const bool guq_on = [] { const char * e = getenv("GGML_OPENCL_FUSE_MOE_GUQ"); return e != nullptr && atoi(e) != 0; }();
++    const int n2   = ne01 * n_used;
++    const int do_q = guq_on && nsg == 8 && backend_ctx->kq_q8_1_ndst == 4 && backend_ctx->kq_quantize_sg == 16 && ne01 % 32 == 0 ? 1 : 0;
++    if (do_q) {
++        backend_ctx->prealloc_kqg_xq.allocate(backend_ctx->context, (size_t) n2 * 2);
++        backend_ctx->prealloc_kqg_xd.allocate(backend_ctx->context, (size_t) (n2 / 32) * 2 * sizeof(float));
++        backend_ctx->prealloc_kqg_xs.allocate(backend_ctx->context, (size_t) (n2 / 32) * sizeof(float));
++    }
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), do_q ? &backend_ctx->prealloc_kqg_xq.buffer : &backend_ctx->prealloc_kq_xq.buffer));
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), do_q ? &backend_ctx->prealloc_kqg_xd.buffer : &backend_ctx->prealloc_kq_xd.buffer));
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem), do_q ? &backend_ctx->prealloc_kqg_xs.buffer : &backend_ctx->prealloc_kq_xs.buffer));
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),    &n2));
++    CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),    &do_q));
+     const int rows_per_wg = backend_ctx->kq_q8_1_ndst * nsg;
+     size_t global_work_size[] = { (size_t) CEIL_DIV(ne01, rows_per_wg) * 16, (size_t) nsg, (size_t) n_used * n_tok };
+     size_t local_work_size[]  = { 16, (size_t) nsg, 1 };
+     backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, sw);
++    if (do_q) {
++        std::swap(backend_ctx->prealloc_kq_xq.buffer, backend_ctx->prealloc_kqg_xq.buffer);
++        std::swap(backend_ctx->prealloc_kq_xq.size,   backend_ctx->prealloc_kqg_xq.size);
++        std::swap(backend_ctx->prealloc_kq_xd.buffer, backend_ctx->prealloc_kqg_xd.buffer);
++        std::swap(backend_ctx->prealloc_kq_xd.size,   backend_ctx->prealloc_kqg_xd.size);
++        std::swap(backend_ctx->prealloc_kq_xs.buffer, backend_ctx->prealloc_kqg_xs.buffer);
++        std::swap(backend_ctx->prealloc_kq_xs.size,   backend_ctx->prealloc_kqg_xs.size);
++        backend_ctx->kq_q8 = { sw, extrad->data_device, offsetd, n2, backend_ctx->graph_gen };
++        static std::once_flag guq_taken;
++        std::call_once(guq_taken, [&] { GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT_ID path=moe_guq rows=%d used=%d\n", ne01, n_used); });
++    }
+     return true;
+ #else
+     GGML_UNUSED(backend); GGML_UNUSED(cgraph); GGML_UNUSED(i);
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl b/ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl
+index bf79ae4..c739f3f 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl
+@@ -467,7 +467,7 @@ static inline void mv_q45_K_gu(
+     global const uchar * qg, global const uchar * qhg, global const uchar * sg, global const half * dg, global const half * dmg,
+     global const uchar * qu, global const uchar * qhu, global const uchar * su, global const half * du, global const half * dmu,
+     const int q5, ulong blk0, int nb, int first_row, int ne01,
+-    global const char * xq, global const float * xd, global const float * xs, global float * out, ulong res) {
++    global const char * xq, global const float * xd, global const float * xs, global float * out, ulong res, float * yv) {
+     const int lane = get_sub_group_local_id();
+     const int p = lane & 7, j = p >> 1, h = p & 1;
+     global const char  * xq2 = xq + res;       // the residual codes and scales
+@@ -497,22 +497,79 @@ static inline void mv_q45_K_gu(
+     for (int r = 0; r < N_DST; ++r) {
+         const float x0 = sub_group_reduce_add(accg[r]);
+         const float x1 = sub_group_reduce_add(accu[r]);
++        const float silu = x0 / (1.0f + exp(-x0));
++        yv[r] = silu*x1;
+         if (lane == 0 && first_row + r < ne01) {
+-            const float silu = x0 / (1.0f + exp(-x0));
+-            out[first_row + r] = silu*x1;
++            out[first_row + r] = yv[r];
+         }
+     }
+ }
+ 
++// The down product's q8_1 activation in the same launch (do_q, a work-group of 8 sub-groups x 4 rows is one
++// block of 32 values of column i): the rows meet in local memory and sub-group 0 quantizes the block with
++// kernel_quantize_q8_1_sg's statements (codes, residual codes, both scales, the sum) into xq2 / xd2 / xs2.
++#if N_DST == 4 && ID_NSG == 8 && defined(QSG) && QSG == 16
++#define KQ_GU_LV local float lv[32];
++#define KQ_GU_QUANT                                                                                   \
++    if (do_q) {                                                                                       \
++        const int qlane = get_sub_group_local_id();                                                   \
++        const float yl = qlane == 0 ? yv[0] : (qlane == 1 ? yv[1] : (qlane == 2 ? yv[2] : yv[3]));    \
++        if (qlane < 4) lv[get_sub_group_id() * 4 + qlane] = yl;                                       \
++        barrier(CLK_LOCAL_MEM_FENCE);                                                                 \
++        if (get_sub_group_id() == 0) {                                                                \
++            const int b = i * (ne01 / 32) + first_row / 32;                                           \
++            const int lane = qlane;                                                                   \
++            const int n = n2;                                                                         \
++            float v[32 / QSG];                                                                        \
++            float amax = 0.f, sum = 0.f;                                                              \
++            _Pragma("unroll")                                                                         \
++            for (int i = 0; i < 32 / QSG; ++i) {                                                      \
++                v[i] = lv[i * QSG + lane];                                                            \
++                amax = fmax(amax, fabs(v[i]));                                                        \
++                sum += v[i];                                                                          \
++            }                                                                                         \
++            amax = sub_group_reduce_max(amax);                                                        \
++            sum  = sub_group_reduce_add(sum);                                                         \
++            const float d = amax / 127.f;                                                             \
++            const float id = d > 0.f ? 1.f / d : 0.f;                                                 \
++            char q[32 / QSG];                                                                         \
++            float rmax = 0.f;                                                                         \
++            _Pragma("unroll")                                                                         \
++            for (int i = 0; i < 32 / QSG; ++i) {                                                      \
++                q[i] = convert_char_sat_rte(v[i] * id);                                               \
++                xq2[b * 32 + i * QSG + lane] = q[i];                                                  \
++                rmax = fmax(rmax, fabs(v[i] - d * (float)q[i]));                                      \
++            }                                                                                         \
++            rmax = sub_group_reduce_max(rmax);                                                        \
++            const float d2 = rmax / 127.f;                                                            \
++            const float id2 = d2 > 0.f ? 1.f / d2 : 0.f;                                              \
++            _Pragma("unroll")                                                                         \
++            for (int i = 0; i < 32 / QSG; ++i) xq2[n + b * 32 + i * QSG + lane] = convert_char_sat_rte((v[i] - d * (float)q[i]) * id2); \
++            if (lane == 0) {                                                                          \
++                xd2[b] = d;                                                                           \
++                xd2[n / 32 + b] = d2;                                                                 \
++                xs2[b] = sum;                                                                         \
++            }                                                                                         \
++        }                                                                                             \
++    }
++#else
++#define KQ_GU_LV
++#define KQ_GU_QUANT
++#endif
++
+ __attribute__((intel_reqd_sub_group_size(16)))
+ kernel void kernel_mul_mv_id_gu_q4_K_q8_1(
+     global const uchar * qg, global const uchar * sg, global const half * dg, global const half * dmg,
+     global const uchar * qu, global const uchar * su, global const half * du, global const half * dmu,
+     global const char * xq, global const float * xd, global const float * xs,
+     global const char * ids, ulong offi, ulong nbi1, int n_used, int ne11,
+-    global char * dst, ulong offd, ulong nb1, ulong nb2, int ne00, int ne01, ulong res) {
++    global char * dst, ulong offd, ulong nb1, ulong nb2, int ne00, int ne01, ulong res,
++    global char * xq2, global float * xd2, global float * xs2, int n2, int do_q) {
++    KQ_GU_LV
+     ID_PROLOGUE
+-    mv_q45_K_gu(qg, qg, sg, dg, dmg, qu, qu, su, du, dmu, 0, blk0, nb, first_row, ne01, cxq, cxd, xs + (ulong)col * (ne00 / 32), out, res);
++    float yv[N_DST];
++    mv_q45_K_gu(qg, qg, sg, dg, dmg, qu, qu, su, du, dmu, 0, blk0, nb, first_row, ne01, cxq, cxd, xs + (ulong)col * (ne00 / 32), out, res, yv);
++    KQ_GU_QUANT
+ }
+ 
+ __attribute__((intel_reqd_sub_group_size(16)))
+@@ -521,8 +578,12 @@ kernel void kernel_mul_mv_id_gu_q5_K_q8_1(
+     global const uchar * qu, global const uchar * qhu, global const uchar * su, global const half * du, global const half * dmu,
+     global const char * xq, global const float * xd, global const float * xs,
+     global const char * ids, ulong offi, ulong nbi1, int n_used, int ne11,
+-    global char * dst, ulong offd, ulong nb1, ulong nb2, int ne00, int ne01, ulong res) {
++    global char * dst, ulong offd, ulong nb1, ulong nb2, int ne00, int ne01, ulong res,
++    global char * xq2, global float * xd2, global float * xs2, int n2, int do_q) {
++    KQ_GU_LV
+     ID_PROLOGUE
+-    mv_q45_K_gu(qg, qhg, sg, dg, dmg, qu, qhu, su, du, dmu, 1, blk0, nb, first_row, ne01, cxq, cxd, xs + (ulong)col * (ne00 / 32), out, res);
++    float yv[N_DST];
++    mv_q45_K_gu(qg, qhg, sg, dg, dmg, qu, qhu, su, du, dmu, 1, blk0, nb, first_row, ne01, cxq, cxd, xs + (ulong)col * (ne00 / 32), out, res, yv);
++    KQ_GU_QUANT
+ }
+ #endif // KQ_GU

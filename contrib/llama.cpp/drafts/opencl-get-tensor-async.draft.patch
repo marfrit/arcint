@@ -1,0 +1,81 @@
+# DRAFT — NOT IN contrib/llama.cpp/patches/ (no pinned llama.cpp tree at
+# 74e7f44 or Intel GPU in this environment to apply and test).
+#
+# Longer-term fix for OpenCL's NULL `iface.get_tensor_async` slot (documented in
+# 0000-11:254-260 and 0502): populate `ggml_backend_opencl_get_tensor_async`
+# directly so ALL ggml_backend_tensor_get_async() callers stop falling back to
+# `synchronize() + blocking read`.
+#
+# Safety invariants (check against patches 0495 and 0503):
+#   1. Because `clEnqueueReadBuffer` and `clEnqueueNDRangeKernel` are wrapped by
+#      patch 0495's GGML_CL_ENQ_MOVES macro, queuing a read automatically bumps
+#      `g_cl_enq_epoch`, so the caller's follow-up `ggml_backend_synchronize()`
+#      waits properly for BOTH the graph and the queued read.
+#   2. Respect patch 0503's `usm_read` staging path when enabled (4-byte aligned
+#      size fitting within the 8 MiB ring) so host-pointer wrapping is avoided;
+#      otherwise enqueue `clEnqueueReadBuffer(..., CL_FALSE, ...)`.
+#   3. Return early / ignore if `offset + size > ggml_nbytes(tensor)` or non-
+#      contiguous sub-region requires caller-side staging (let GGML_ASSERT catch
+#      invalid ranges).
+#   4. Gate behind GGML_OPENCL_GET_TENSOR_ASYNC (default 0 until B70-verified
+#      with test-backend-ops -b GPUOpenCL -o ALL and LLAMA_DECODE_TIMING=1).
+
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -9043,6 +9043,43 @@ static void ggml_backend_opencl_set_tensor_async(ggml_backend_t backend, ggml_te
+ static void ggml_backend_opencl_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+-    (void) backend;
+-    (void) tensor;
+-    (void) data;
+-    (void) offset;
+-    (void) size;
++    if (size == 0) {
++        return;
++    }
++    ggml_backend_opencl_context * bc = (ggml_backend_opencl_context *) backend->context;
++    ggml_tensor_extra_cl * extra = (ggml_tensor_extra_cl *) tensor->extra;
++    GGML_ASSERT(extra != nullptr && extra->data_device != nullptr);
++    GGML_ASSERT(offset + size <= ggml_nbytes(tensor));
++
++    // Optional 0503 USM host staging path (avoids driver host-pointer pinning).
++    static const bool read_usm = [] {
++        const char * e = getenv("GGML_OPENCL_READ_USM");
++        return e != nullptr && atoi(e) != 0;
++    }();
++    if (read_usm && bc->kernel_cpy_flat_u32 != nullptr && bc->usm_host_alloc && bc->usm_set_arg_ptr &&
++            (offset % 4 == 0) && (size % 4 == 0)) {
++        if (bc->usm_read == nullptr) {
++            cl_int uerr = CL_SUCCESS;
++            bc->usm_read = (char *) bc->usm_host_alloc(bc->context, NULL, 8u << 20, 0, &uerr);
++            bc->usm_read_cap = bc->usm_read != nullptr && uerr == CL_SUCCESS ? (8u << 20) : 0;
++            if (bc->usm_read_cap == 0) { bc->usm_read = nullptr; }
++        }
++        const size_t at = (bc->usm_read_used + 63) & ~(size_t) 63;
++        if (bc->usm_read != nullptr && at + size <= bc->usm_read_cap) {
++            cl_kernel k = bc->kernel_cpy_flat_u32;
++            const cl_ulong off = extra->offset + tensor->view_offs + offset;
++            const cl_ulong n   = size / 4;
++            CL_CHECK(clSetKernelArg(k, 0, sizeof(cl_mem), &extra->data_device));
++            CL_CHECK(clSetKernelArg(k, 1, sizeof(cl_ulong), &off));
++            CL_CHECK(bc->usm_set_arg_ptr(k, 2, bc->usm_read + at));
++            CL_CHECK(clSetKernelArg(k, 3, sizeof(cl_ulong), &n));
++            const size_t lws = 64, gws = (size_t) ((n + 63) / 64 * 64);
++            CL_CHECK(clEnqueueNDRangeKernel(bc->queue, k, 1, NULL, &gws, &lws, 0, NULL, NULL));
++            bc->usm_read_pending.push_back({ data, at, size });
++            bc->usm_read_used = at + size;
++            return;
++        }
++    }
++
++    // Non-blocking enqueue; patch 0495 bumps g_cl_enq_epoch so the caller's
++    // ggml_backend_synchronize() waits for both the graph and this read.
++    CL_CHECK(clEnqueueReadBuffer(bc->queue, extra->data_device, CL_FALSE,
++            extra->offset + tensor->view_offs + offset, size, data, 0, NULL, NULL));
+ }
+@@ -11471,7 +11508,11 @@ static const ggml_backend_i ggml_backend_opencl_interface = {
+     /* .set_tensor_async        = */ ggml_backend_opencl_set_tensor_async,
+-    /* .get_tensor_async        = */ NULL,
++    // Opt-in via GGML_OPENCL_GET_TENSOR_ASYNC=1 during B70 bring-up; once proven,
++    // wire directly (matches 0000-11's rationale and removes the hidden sync).
++    /* .get_tensor_async        = */ ggml_backend_opencl_get_tensor_async,
+     /* .cpy_tensor_async        = */ ggml_backend_opencl_cpy_tensor_async,

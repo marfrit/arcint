@@ -1,0 +1,31 @@
+0489: tests: the QSA decode shape of the masked attention in the op suite
+
+Two KV heads, sixteen query heads, head size 256, a q8_0 cache: a mask that
+keeps 2,051 cells, one that keeps 3 (most key splits hold no live key) and
+one that keeps all, for one query row and for the rows of a verify step.
+
+
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index d517cdf..7b6e5b6 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -21792,6 +21792,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 0));
+     }
+ 
++    // The QSA decode shape (2 KV heads, 16 query heads, head size 256, q8_0 cache as a view): a mask
++    // that keeps 2,051 cells of the cache, 3 cells (most splits of the keys hold no live key at all)
++    // and one that keeps every cell, for one query row and for the rows of a verify step.
++    for (int64_t kv : {4096, 16384}) {
++        for (int64_t nq : {1, 2, 8}) {
++            for (int64_t sel : {2051, 3, 0}) {
++                test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, nq, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, sel));
++            }
++        }
++        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, {0, 1, 2, 3}, true, false, 2051));
++        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, {0, 1, 2, 3}, true, false, 2051));
++    }
++
+     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {8, 1}, 7680, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {8, 1}, 7680, 4, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {8, 1}, 7680,   1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0));

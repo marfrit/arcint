@@ -84,6 +84,13 @@ What the replay CANNOT be exact on, and what covers it:
      replay does the same. A per-request restart would price differently. The
      trace's request counter restarts per process, so the replay keys requests
      by (file, req).
+  9. No probabilities at all. A DFlash drafter picks its drafts from its own
+     selector's transition scores, not from a head probability, so its rounds
+     write `p=` empty with a whole block's rows (rows > 1). Such a trace parses
+     (the format's third shape), but the policy's chain is priced from those
+     probabilities: a trace in which no round carries one is refused here with
+     the reason, and a mixed one is warned about. The rounds' own columns
+     (rows, acc, tp, tv, ms) are the reading a DFlash arm gives.
 
 A measured cost table: `--seed-costs "T1,T2,..;T1,..;T1,.."` takes Strata's
 STRATA_SPEC_COST_TABLE form (generate.cpp:16495-16511): comma-separated round
@@ -160,10 +167,13 @@ def parse_line(line):
                 raise TraceError("field %s not a number: %r" % (key, v))
     if rec["rows"] < 1 or rec["acc"] <= -1:
         raise TraceError("rows/acc out of range: %r" % line)
-    # the probability list's two shapes (exec/mtp_trace.h): rows - 1 kept drafts,
+    # the probability list's shapes (exec/mtp_trace.h): rows - 1 kept drafts,
     # or rows when the min-p floor stopped the chain with a stopped draft's own
-    # probability appended. Anything else is not a line this writer makes.
-    if len(rec["probs"]) not in (rec["rows"] - 1, rec["rows"]):
+    # probability appended. An empty list is the third shape: a round of an arm
+    # that records no head probabilities at all - a DFlash drafter's selector
+    # picks its drafts from transition scores, so its `p=` is empty on every
+    # round (limitation 9: such a trace cannot price the width policy).
+    if rec["probs"] and len(rec["probs"]) not in (rec["rows"] - 1, rec["rows"]):
         raise TraceError("%d probabilities for %d rows: %r" % (len(rec["probs"]), rec["rows"], line))
     # a kept draft is never below the floor: the writer stops the chain there
     # (llama_spec.cpp:628). Only the floor-stopping draft (the last, when the
@@ -412,6 +422,7 @@ def replay(records, max_t=KMAXT, margin=MARGIN, constant_cost=None, respects_flo
     never_drafted = 0
     unknown_ms = 0
     guessed_width = 0
+    no_prob_rounds = 0
     requests = set()
     chosen_rounds = []   # (req, seq, pos, rows, acc, cap, chosen, E, v, drafts) a round
 
@@ -440,6 +451,9 @@ def replay(records, max_t=KMAXT, margin=MARGIN, constant_cost=None, respects_flo
             cal[b][0] += 1
             if j < acc:
                 cal[b][1] += 1
+
+        if not r["probs"] and rows > 1:
+            no_prob_rounds += 1              # a DFlash arm's round: no head probabilities (limitation 9)
 
         # the chain: every probability the trace holds, in order, through
         # keep_draft, until it says stop or the recorded chain ends
@@ -511,6 +525,7 @@ def replay(records, max_t=KMAXT, margin=MARGIN, constant_cost=None, respects_flo
         "never_drafted": never_drafted,
         "unknown_ms": unknown_ms,
         "guessed_width": guessed_width,
+        "no_prob_rounds": no_prob_rounds,
         "policy": policy,
         "minp_seen": sorted({r["minp"] for r in records}),
     }
@@ -651,6 +666,10 @@ def report(path, rep, out):
     if rep["minp_seen"] and any(m > 0 for m in rep["minp_seen"]):
         out.append("  WARNING: this trace's min-p > 0: drafts past the floor were never made, so a width the"
                    " policy would want is unpriced (limitation 2). Run the min-p 0 arm.")
+    if rep["no_prob_rounds"]:
+        out.append("  WARNING: %d rounds carry no head probabilities (p= empty: a DFlash drafter picks from its"
+                   " selector's transition scores), so the policy's chain is priced on the rounds that do"
+                   " (limitation 9)." % rep["no_prob_rounds"])
     if rep["wider_than_floor"]:
         out.append("  WARNING: %d rounds where the policy wanted a wider window than the trace ran (limitation 1/3)."
                    % rep["wider_than_floor"])
@@ -684,6 +703,13 @@ def main(argv):
     recs = []
     for t in a.trace:
         recs.extend(read_trace(t))
+    drafted = [r for r in recs if r["rows"] > 1]
+    if drafted and not any(r["probs"] for r in drafted):
+        print("mtp_width_replay: no round of this trace carries a head probability (p= empty: a DFlash drafter"
+              " picks its drafts from its own selector's transition scores). The width policy's chain is priced"
+              " from those probabilities, so it cannot be replayed over this arm; the rounds' own columns"
+              " (rows, acc, tp, tv, ms) are the reading (limitation 9).", file=sys.stderr)
+        return 2
     seeds = parse_cost_table(a.seed_costs) if a.seed_costs else None
     from_legs = measured_costs([r for t in a.costs_from for r in read_trace(t)]) if a.costs_from else None
     rep = replay(recs, max_t=a.max_t, margin=a.margin, constant_cost=a.constant_cost,

@@ -1,0 +1,79 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Thu, 17 Dec 2026 10:29:21 +0100
+Subject: [PATCH 56] opencl: the q8_0 multi-column kernel reads its activation column at the block it is on
+
+The multi-column kernel loads a column's activation bytes at ix * QK8_0, the lane's own row index, where the
+K step is at ib: every column but the first read another token's block and mixed two tokens' activations. The
+load is at ib, the block the Q8_STEPS step is on, as the flat kernel reads it.
+
+The zero-name sentinel of the two log lines is spelled '\0' in the same change.
+
+Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp               |    4 ++--
+ .../ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl    |    8 ++++----
+ 2 files changed, 6 insertions(+), 6 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 0b824e0..fdc2c8c 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -56160,7 +56160,7 @@ static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * sr
+                                                               (unsigned long long) src1->view_offs, (unsigned long long) dst->view_offs,
+                                                               (int) ggml_is_contiguous(src1), (int) ggml_is_contiguous(dst), dst->nb[0],
+                                                               (unsigned long long) nb11, (long long) ne00, (long long) ne01, (long long) ne0,
+-                                                              src0->name[0] != '\x00' ? src0->name : "?",
++                                                              src0->name[0] != '\0' ? src0->name : "?",
+                                                               backend_ctx->shx2_stage, (int) backend_ctx->r5g_q8_today, (int) backend_ctx->mv_q8_br,
+                                                               (int) (backend_ctx->kernel_mul_mv_q8_0_f32_flat_br != nullptr)); });
+                 }
+@@ -56179,7 +56179,7 @@ static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * sr
+                     backend_ctx->mc_sites++;
+                     backend_ctx->mc_sites_graph++;
+                     GGML_LOG_WARN("MC-SITE #%ld cols=%d rows=%d k=%lld name=%s\n", backend_ctx->mc_sites, (int) ne1, (int) ne01, (long long) ne00,
+-                                  src0->name[0] != '\x00' ? src0->name : "?");
++                                  src0->name[0] != '\0' ? src0->name : "?");
+                     static std::once_flag mc_taken;
+                     std::call_once(mc_taken, [&] { GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT path=q8_mc cols=%d rows=%d (one line a process; MC-SITE counts the sites)\n", (int) ne1, (int) ne01); });
+                 }
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl b/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl
+index a48486e..b10a905 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl
+@@ -2389,7 +2389,7 @@ kernel void kernel_mul_mv_q8_0_f32_flat_mc(
+         qv = Q8_QV(ax0);
+         for (int c = 0; c < 12; ++c) {
+             if (c >= ncols) { continue; }
+-            yl = vload8(0, y + c*ycol + ix*QK8_0 + il*NB_Q8_0);
++            yl = vload8(0, y + c*ycol + ib*QK8_0 + il*NB_Q8_0);
+             sumq = 0;
+             sumq += qv.s0*yl.s0; sumq += qv.s1*yl.s1; sumq += qv.s2*yl.s2; sumq += qv.s3*yl.s3;
+             sumq += qv.s4*yl.s4; sumq += qv.s5*yl.s5; sumq += qv.s6*yl.s6; sumq += qv.s7*yl.s7;
+@@ -2398,7 +2398,7 @@ kernel void kernel_mul_mv_q8_0_f32_flat_mc(
+         qv = Q8_QV(ax1);
+         for (int c = 0; c < 12; ++c) {
+             if (c >= ncols) { continue; }
+-            yl = vload8(0, y + c*ycol + ix*QK8_0 + il*NB_Q8_0);
++            yl = vload8(0, y + c*ycol + ib*QK8_0 + il*NB_Q8_0);
+             sumq = 0;
+             sumq += qv.s0*yl.s0; sumq += qv.s1*yl.s1; sumq += qv.s2*yl.s2; sumq += qv.s3*yl.s3;
+             sumq += qv.s4*yl.s4; sumq += qv.s5*yl.s5; sumq += qv.s6*yl.s6; sumq += qv.s7*yl.s7;
+@@ -2407,7 +2407,7 @@ kernel void kernel_mul_mv_q8_0_f32_flat_mc(
+         qv = Q8_QV(ax2);
+         for (int c = 0; c < 12; ++c) {
+             if (c >= ncols) { continue; }
+-            yl = vload8(0, y + c*ycol + ix*QK8_0 + il*NB_Q8_0);
++            yl = vload8(0, y + c*ycol + ib*QK8_0 + il*NB_Q8_0);
+             sumq = 0;
+             sumq += qv.s0*yl.s0; sumq += qv.s1*yl.s1; sumq += qv.s2*yl.s2; sumq += qv.s3*yl.s3;
+             sumq += qv.s4*yl.s4; sumq += qv.s5*yl.s5; sumq += qv.s6*yl.s6; sumq += qv.s7*yl.s7;
+@@ -2416,7 +2416,7 @@ kernel void kernel_mul_mv_q8_0_f32_flat_mc(
+         qv = Q8_QV(ax3);
+         for (int c = 0; c < 12; ++c) {
+             if (c >= ncols) { continue; }
+-            yl = vload8(0, y + c*ycol + ix*QK8_0 + il*NB_Q8_0);
++            yl = vload8(0, y + c*ycol + ib*QK8_0 + il*NB_Q8_0);
+             sumq = 0;
+             sumq += qv.s0*yl.s0; sumq += qv.s1*yl.s1; sumq += qv.s2*yl.s2; sumq += qv.s3*yl.s3;
+             sumq += qv.s4*yl.s4; sumq += qv.s5*yl.s5; sumq += qv.s6*yl.s6; sumq += qv.s7*yl.s7;

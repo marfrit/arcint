@@ -1,0 +1,36 @@
+From 11b319c38c8ebef3043a8823cd5e4d7c88cc3648 Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sun, 13 Dec 2026 21:43:11 +0100
+Subject: [PATCH 20] opencl: gdn_conv sums a lane's four squares as kernel_rms_norm does
+
+The q and k norm of GGML_OPENCL_FUSE_GDN_CONV=2 took x0*x0 and then three multiply-adds for a lane's
+float4, where kernel_rms_norm rounds four squares and adds them in order (its float4 lives across
+a loop). The sums differed in the last bit and so did about half the values of a row. The squares
+now pass the opaque xor before they are added: four multiplies and three adds, in the norm kernel's
+order.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+---
+ ggml/src/ggml-opencl/kernels/gdn_glue_r5g.cl | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/kernels/gdn_glue_r5g.cl b/ggml/src/ggml-opencl/kernels/gdn_glue_r5g.cl
+index 775d8e2..818a68b 100644
+--- a/ggml/src/ggml-opencl/kernels/gdn_glue_r5g.cl
++++ b/ggml/src/ggml-opencl/kernels/gdn_glue_r5g.cl
+@@ -103,8 +103,9 @@ kernel void kernel_gdn_conv_r5g(
+     if (in_q || in_k) {
+         // kernel_rms_norm on a row of 128: the lane's float4 squared, its four parts added, the lanes reduced
+         const float4 xv = as_float4(as_uint4(y) ^ opaque);   // the stored row, as the norm's kernel reads it
+-        float4 sumf = 0;
+-        sumf += xv * xv;
++        // the four squares rounded one by one, then added in order: kernel_rms_norm keeps them in a float4 over
++        // its loop, so none of its adds is a multiply-add; through the xor the compiler cannot contract these
++        const float4 sumf = as_float4(as_uint4(xv * xv) ^ opaque);
+         float all_sum = sumf.s0 + sumf.s1 + sumf.s2 + sumf.s3;
+         all_sum = sub_group_reduce_add(all_sum);
+         float mean = as_float(as_uint(all_sum) ^ opaque);
+-- 
+2.39.5
+

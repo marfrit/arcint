@@ -3889,7 +3889,7 @@ index 000000000..03d59a112
 +
 +    // mxfp4: the image is created only inside the allowed branch, and the
 +    // refused branch leaves q_img null (the Intel kernels read the q buffer)
-+    const std::string mxfp4_anchor = "// Create image for Q, unless the DG2 + LEO bound refuses it.";
++    const std::string mxfp4_anchor = "// Create image for Q on Adreno only, unless the DG2 + LEO bound refuses it.";
 +    const size_t mx = src.find(mxfp4_anchor);
 +    CHECK(mx != std::string::npos, "mxfp4 image site has the guard comment");
 +    if (mx != std::string::npos) {
@@ -3942,17 +3942,20 @@ index 000000000..03d59a112
 +}
 diff --git a/tests/test-opencl-workgroups.cpp b/tests/test-opencl-workgroups.cpp
 new file mode 100644
-index 000000000..b5b5fe8cd
+index 000000000..7dbd4211f85eeade61d8d508fb1e3918e42cdcb6
 --- /dev/null
 +++ b/tests/test-opencl-workgroups.cpp
-@@ -0,0 +1,351 @@
+@@ -0,0 +1,552 @@
 +// 0072: device-free tests for the uniform-work-group rounding rule.
 +//   - the rounding helper itself (every dimension, idempotence, local 0/NULL,
 +//     a local size 1, the tail), and, in the Adreno build of this test
 +//     (-DGGML_OPENCL_USE_ADRENO_KERNELS), that it returns the input unchanged;
 +//   - the text check over ggml-opencl.cpp: every clEnqueueNDRangeKernel call
-+//     that passes a local size is preceded by ggml_cl_round_up_global_work_size,
-+//     so no launch site hands the driver a raw (ragged) count. The two calls
++//     that passes a local size hands the driver a global size that is a whole
++//     multiple of it - a rounding call since the previous launch site, or a
++//     count that is already whole: a literal multiple ({ 2048 } with { 64 },
++//     1 with 1), or the initializer folding its own tail, CEIL_DIV(n, 64)*64
++//     as (n + 63) / 64 * 64 does. A ragged count passes neither. The two calls
 +//     inside enqueue_ndrange_kernel are covered by that wrapper's own call.
 +//   - the kernel sources: a parameter-list line whose comment ends with a
 +//     comma swallowed a declaration separator (the ssm_conv round-2 blocker: a
@@ -3970,6 +3973,7 @@ index 000000000..b5b5fe8cd
 +#include <vector>
 +#include <set>
 +#include <algorithm>
++#include <cctype>
 +#include <dirent.h>
 +
 +#include "ggml-opencl-uniform.h"
@@ -4010,15 +4014,15 @@ index 000000000..b5b5fe8cd
 +#endif
 +}
 +
-+// split the top-level comma arguments of a call, from the '(' after its name
-+static std::vector<std::string> split_args(const std::string & text, size_t open_paren) {
++// split the top-level comma arguments of a list, from its opening bracket
++static std::vector<std::string> split_args(const std::string & text, size_t open) {
 +    std::vector<std::string> args;
 +    int depth = 0;
 +    std::string cur;
-+    for (size_t i = open_paren; i < text.size(); ++i) {
++    for (size_t i = open; i < text.size(); ++i) {
 +        const char c = text[i];
-+        if (c == '(' || c == '[') depth++;
-+        if (c == ')' || c == ']') {
++        if (c == '(' || c == '[' || c == '{') depth++;
++        if (c == ')' || c == ']' || c == '}') {
 +            if (depth == 0) { args.push_back(cur); return args; }
 +            depth--;
 +        }
@@ -4029,10 +4033,201 @@ index 000000000..b5b5fe8cd
 +    return args;
 +}
 +
++static std::string trim(const std::string & s) {
++    const size_t b = s.find_first_not_of(" \t\r\n");
++    const size_t e = s.find_last_not_of(" \t\r\n");
++    return b == std::string::npos ? std::string() : s.substr(b, e - b + 1);
++}
++
++// the expression without its whitespace: `CEIL_DIV(n_blk, 64)*64` becomes the
++// one string the round-up patterns below are written in
++static std::string squeeze(const std::string & s) {
++    std::string r;
++    for (char c : s) {
++        if (c != ' ' && c != '\t' && c != '\r' && c != '\n') r += c;
++    }
++    return r;
++}
++
++static bool is_count(const std::string & s, unsigned long long & v) {
++    if (s.empty()) return false;
++    v = 0;
++    for (char c : s) {
++        if (c < '0' || c > '9') return false;
++        v = v * 10 + (unsigned long long) (c - '0');
++    }
++    return true;
++}
++
++static bool is_identifier(const std::string & s) {
++    if (s.empty()) return false;
++    for (size_t i = 0; i < s.size(); ++i) {
++        const char c = s[i];
++        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (i > 0 && c >= '0' && c <= '9');
++        if (!ok) return false;
++    }
++    return true;
++}
++
++// `(size_t)` and friends: the width a count is cast to does not change its rule
++static std::string strip_cast(const std::string & s) {
++    if (s.empty() || s[0] != '(') return s;
++    const size_t r = s.find(')');
++    if (r == std::string::npos) return s;
++    const std::string cast = squeeze(s.substr(0, r + 1));
++    for (const char * t : { "(size_t)", "(unsignedlonglong)", "(unsignedlong)", "(cl_ulong)", "(unsignedint)", "(cl_uint)", "(int)" }) {
++        if (cast == t) return s.substr(r + 1);
++    }
++    return s;
++}
++
++// The initializer a name stands for at `before`: the items of its `{ ... }`, or
++// its scalar expression, from the last declaration above the launch. A launch
++// argument is `global_work_size`, `gws` or `&one`; the `&` and an extent are
++// skipped. Empty when the name is not declared above the call.
++static std::vector<std::string> declared(const std::string & src, const std::string & arg, size_t before) {
++    std::string name = trim(arg);
++    if (!name.empty() && name[0] == '&') name = trim(name.substr(1));
++    if (!is_identifier(name)) return {};
++    for (size_t p = before; p-- > 0; ) {
++        if (src.compare(p, name.size(), name) != 0) continue;
++        if (p > 0 && (std::isalnum((unsigned char) src[p - 1]) || src[p - 1] == '_')) continue;
++        size_t q = p + name.size();
++        while (q < src.size() && (src[q] == ' ' || src[q] == '\t')) ++q;
++        bool indexed = false;
++        if (q < src.size() && src[q] == '[') {
++            const size_t rb = src.find(']', q);
++            if (rb == std::string::npos) continue;
++            q = rb + 1;
++            while (q < src.size() && (src[q] == ' ' || src[q] == '\t')) ++q;
++            indexed = true;
++        }
++        if (q >= src.size() || src[q] != '=' || (q + 1 < src.size() && src[q + 1] == '=')) continue;
++        ++q;
++        while (q < src.size() && (src[q] == ' ' || src[q] == '\t')) ++q;
++        if (q < src.size() && src[q] == '{') {
++            const size_t rb = src.find('}', q);
++            if (rb == std::string::npos) continue;
++            return split_args(src.substr(q + 1, rb - q - 1), 0);
++        }
++        // an indexed name with a scalar: `gws[0] = n;` sets one element of an
++        // array, it does not say what the whole array holds at the launch, and
++        // an earlier declaration may have been overwritten since
++        if (indexed) return {};
++        // the declarator's value ends at ';' or, in a list (`const size_t lws = 64,
++        // gws = (n + 63) / 64 * 64;`), at the next top-level comma - the comma
++        // starts the next declarator and is not part of this one's expression
++        size_t end = q;
++        int pdepth = 0;
++        for (; end < src.size(); ++end) {
++            const char c = src[end];
++            if (c == '(' || c == '[' || c == '{') ++pdepth;
++            else if (c == ')' || c == ']' || c == '}') { if (pdepth == 0) break; --pdepth; }
++            else if (c == ';') break;
++            else if (c == ',' && pdepth == 0) break;
++        }
++        if (end >= src.size()) continue;
++        return { trim(src.substr(q, end - q)) };
++    }
++    return {};
++}
++
++static bool count_uniform(const std::string & src, const std::string & global_arg, const std::string & local_arg,
++                          size_t at, int depth);
++
++// one dimension: the count is a whole multiple of the local size, either as the
++// literal it is, or as the expression that folds its tail to that local size
++static bool dimension_uniform(const std::string & src, const std::string & global_expr, const std::string & local_expr,
++                              size_t at, int depth) {
++    const std::string l = squeeze(strip_cast(trim(local_expr)));
++    unsigned long long lv = 0;
++    if (!is_count(l, lv)) return false;      // a local size the text cannot name: no answer, and a fail
++    if (lv <= 1) return true;                // local size 1: every count is a multiple of it
++    std::string g = squeeze(strip_cast(trim(global_expr)));
++    if (g.empty()) return true;              // a dimension the initializer leaves out is 0 (no work items)
++    unsigned long long gv = 0;
++    if (is_count(g, gv)) return gv % lv == 0;
++    // the inline tail fold, in the forms the backend and upstream write it:
++    // CEIL_DIV(x, L)*L, (x + L-1) / L * L, and the helper itself
++    const std::string ls = std::to_string(lv);
++    if (g.find("CEIL_DIV(") != std::string::npos && g.find("," + ls + ")*" + ls) != std::string::npos) return true;
++    if (g.find("+" + std::to_string(lv - 1) + ")/" + ls) != std::string::npos &&
++        g.find(")/" + ls + "*" + ls) != std::string::npos) return true;
++    if (g.find("ggml_cl_round_up_global(") != std::string::npos && g.find("," + ls + ")") != std::string::npos) return true;
++    // a count that is a product with the local size as one factor: `lws * groups`,
++    // `(ne01_a + ne01_b) * 32`. An integer expression times the local size is a
++    // whole multiple of it; the split is at the top-level '*' only, so a division
++    // or a fold around the product is not read as one.
++    if (depth < 4) {
++        // the whole expression has to be the product: a tail added to or taken
++        // from it (`lws * groups + 1`) is not a multiple of the local size
++        bool top_add = false;
++        int ad = 0;
++        for (size_t i = 0; i < g.size(); ++i) {
++            const char c = g[i];
++            if (c == '(' || c == '[') ++ad;
++            if (c == ')' || c == ']') --ad;
++            if (ad == 0 && i > 0 && (c == '+' || c == '-') && !(g[i - 1] == '*' && c == '-')) { top_add = true; break; }
++        }
++        std::vector<std::string> factors;
++        std::string cur;
++        int fd = 0;
++        for (char c : g) {
++            if (c == '(' || c == '[') ++fd;
++            if (c == ')' || c == ']') --fd;
++            if (c == '*' && fd == 0) { factors.push_back(cur); cur.clear(); }
++            else cur += c;
++        }
++        factors.push_back(cur);
++        if (top_add) factors.clear();
++        if (factors.size() > 1) {
++            for (const std::string & f : factors) {
++                if (f == ls) return true;
++                if (!is_identifier(f)) continue;
++                const std::vector<std::string> items = declared(src, f, at);
++                if (items.size() == 1 && squeeze(strip_cast(trim(items[0]))) == ls) return true;
++            }
++        }
++    }
++    // a name: one level down to what it was declared as (`nres` is a constant here)
++    if (is_identifier(g) && depth < 4) {
++        const std::vector<std::string> items = declared(src, g, at);
++        if (items.size() == 1) return dimension_uniform(src, items[0], l, at, depth + 1);
++    }
++    return false;
++}
++
++// every dimension of a launch: the local size array decides how many there are
++static bool count_uniform(const std::string & src, const std::string & global_arg, const std::string & local_arg,
++                          size_t at, int depth) {
++    std::vector<std::string> g = declared(src, global_arg, at);
++    const std::vector<std::string> l = declared(src, local_arg, at);
++    if (l.empty() || g.empty()) return false;
++    for (size_t i = 0; i < l.size(); ++i) {
++        const std::string gi = i < g.size() ? g[i] : std::string();
++        if (!dimension_uniform(src, gi, l[i], at, depth)) return false;
++    }
++    return true;
++}
++
 +static void check_launch_sites(const std::string & src) {
-+    // the wrapper's own two calls: it rounds before both, at the top of the
-+    // function; test that separately, then check every other call site for a
-+    // rounding call between it and the previous launch site
++    // A launch with a local size must hand the driver a global size that is a
++    // whole multiple of it: LEO refuses a ragged one (0072). The backend makes a
++    // count uniform in three ways, and all three are accepted, because each says
++    // the same thing about the value and a ragged count passes none of them:
++    //   - a rounding call between this launch and the previous one (the wrapper
++    //     calls ggml_cl_round_up_global_work_size at its top, which also covers
++    //     its own two launches, and every launch that rounds an array in place);
++    //     only that array helper counts here - a scalar ggml_cl_round_up_global
++    //     call in between may round something this launch does not use, and a
++    //     count it did fold is read from the initializer below;
++    //   - a count that is already whole: the probe, grid-export and nop launches
++    //     pass literals ({ 2048 } with { 64 }, 1 with 1);
++    //   - an initializer that folds its own tail: CEIL_DIV(n_blk, 64)*64 or
++    //     (n_blk + 63) / 64 * 64 with { 64, 1, 1 }, the conversion and restore
++    //     launches' upstream text.
++    // A name is resolved one level to its own declaration, so a constant
++    // (`const size_t nres = 262144;`) counts as the literal it is.
 +    const size_t wstart = src.find("void enqueue_ndrange_kernel(");
 +    const size_t wend = src.find("const void * get_adreno_bin_kernel", wstart);
 +    const size_t wround = src.find("ggml_cl_round_up_global_work_size(global_work_size, local_work_size, work_dim);", wstart);
@@ -4044,6 +4239,8 @@ index 000000000..b5b5fe8cd
 +    int checked = 0;
 +    int raw = 0;
 +    int in_wrapper = 0;
++    int rounded = 0;
++    int whole = 0;
 +    for (;;) {
 +        const size_t start = src.find("clEnqueueNDRangeKernel(", pos);
 +        if (start == std::string::npos) break;
@@ -4052,19 +4249,21 @@ index 000000000..b5b5fe8cd
 +        const std::vector<std::string> a = split_args(call, std::strlen("clEnqueueNDRangeKernel("));
 +        pos = args_begin;
 +        if (a.size() < 6) continue;
-+        std::string local = a[5];
-+        const size_t b = local.find_first_not_of(" \t\r\n");
-+        const size_t e = local.find_last_not_of(" \t\r\n");
-+        local = b == std::string::npos ? "" : local.substr(b, e - b + 1);
++        const std::string local = trim(a[5]);
 +        if (local.empty() || local == "NULL" || local == "nullptr") continue;
 +        // the two calls inside the wrapper sit 1.5 KB after its top; the
 +        // wrapper's own rounding is before them, not between the previous site
 +        const bool wrapper_call = start > wstart && start < wend;
 +        if (!wrapper_call) {
 +            const std::string between = src.substr(prev, start - prev);
-+            if (between.find("ggml_cl_round_up_global_work_size(") == std::string::npos) {
-+                std::printf("FAIL: launch at byte %zu passes a local size without rounding: %s\n",
-+                            start, call.substr(0, 120).c_str());
++            if (between.find("ggml_cl_round_up_global_work_size(") != std::string::npos) {
++                ++rounded;
++            } else if (count_uniform(src, trim(a[4]), local, start, 0)) {
++                ++whole;
++            } else {
++                std::printf("FAIL: launch at byte %zu passes a local size %s with a count %s that is not a "
++                            "whole multiple of it: %s\n",
++                            start, local.c_str(), trim(a[4]).c_str(), call.substr(0, 120).c_str());
 +                ++raw;
 +                ++g_bad;
 +            }
@@ -4074,10 +4273,12 @@ index 000000000..b5b5fe8cd
 +        ++checked;
 +        prev = start;
 +    }
-+    CHECK(raw == 0, "no launch site passes a raw count with a local size");
++    CHECK(raw == 0, "no launch site passes a ragged count with a local size");
 +    CHECK(checked > 20, "the text check saw the backend's launch sites");
 +    CHECK(in_wrapper == 2, "both wrapper calls are covered");
-+    std::printf("workgroups: %d launch sites with a local size checked (%d in the wrapper)\n", checked, in_wrapper);
++    CHECK(rounded + whole == checked - in_wrapper, "every launch site is rounded or already whole");
++    std::printf("workgroups: %d launch sites with a local size checked (%d in the wrapper, %d rounded by a call, "
++                "%d whole by construction)\n", checked, in_wrapper, rounded, whole);
 +
 +    // the non-uniform fallback must be gone: no launch picks NULL local size
 +    // because the shape is ragged, and no local_work_size_ptr remains

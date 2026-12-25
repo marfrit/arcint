@@ -104,6 +104,9 @@ void Metrics::observe_generation(const GenerationStats& stats) {
     cache_hit_tokens_  += static_cast<uint64_t>(std::max(0, stats.cache_hit_tokens));
     draft_proposed_    += static_cast<uint64_t>(std::max(0, stats.draft_proposed));
     draft_accepted_    += static_cast<uint64_t>(std::max(0, stats.draft_accepted));
+    logits_steps_       += static_cast<uint64_t>(std::max(0, stats.logits_steps));
+    logits_rows_pulled_ += static_cast<uint64_t>(std::max(0, stats.logits_rows_pulled));
+    logits_rows_device_ += static_cast<uint64_t>(std::max(0, stats.logits_rows_device));
     prefill_seconds_   += stats.prefill_seconds;
     decode_seconds_    += stats.decode_seconds;
 }
@@ -112,6 +115,7 @@ std::string Metrics::render(const Context& ctx) const {
     std::map<std::pair<std::string, int>, uint64_t> requests;
     uint64_t prompt_tokens = 0, completion_tokens = 0, cache_hit_tokens = 0;
     uint64_t draft_proposed = 0, draft_accepted = 0;
+    uint64_t logits_steps = 0, logits_rows_pulled = 0, logits_rows_device = 0;
     double   prefill_seconds = 0.0, decode_seconds = 0.0;
     {
         std::lock_guard<std::mutex> guard(mutex_);
@@ -121,6 +125,9 @@ std::string Metrics::render(const Context& ctx) const {
         cache_hit_tokens = cache_hit_tokens_;
         draft_proposed   = draft_proposed_;
         draft_accepted   = draft_accepted_;
+        logits_steps       = logits_steps_;
+        logits_rows_pulled = logits_rows_pulled_;
+        logits_rows_device = logits_rows_device_;
         prefill_seconds  = prefill_seconds_;
         decode_seconds   = decode_seconds_;
     }
@@ -162,6 +169,17 @@ std::string Metrics::render(const Context& ctx) const {
     add_counter(out, "arcint_draft_proposed_total", "Speculative tokens drafted.", draft_proposed);
     add_counter(out, "arcint_draft_accepted_total", "Speculative tokens accepted.",
                 draft_accepted);
+    // The host-free loop: a decision the card's argmax answered pulls no row, so rows_pulled over steps is the
+    // readback rate a card arm asserts is zero, and rows_device is what it was set against. A verify round is one
+    // step and 1 + drafts rows (the one-row fold the card has cannot answer it yet).
+    add_counter(out, "arcint_logits_steps_total",
+                "Sampling decisions taken over a logits row (plain decode steps and verify rounds).",
+                logits_steps);
+    add_counter(out, "arcint_logits_rows_pulled_total",
+                "Logits rows copied to the host for a sampling decision.", logits_rows_pulled);
+    add_counter(out, "arcint_logits_rows_device_total",
+                "Sampling decisions whose id came from the card's argmax, without a row copy.",
+                logits_rows_device);
 
     auto lane_family = [&](const char* name, const char* help, auto pick) {
         add_help_type(out, name, help, "gauge");

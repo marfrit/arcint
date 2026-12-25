@@ -1,0 +1,138 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sun, 21 Dec 2026 09:50:00 +0100
+Subject: [PATCH] llama: paged attention is the page table, not src[5] being set
+
+A GGML_OP_FLASH_ATTN_EXT is paged when ggml_flash_attn_ext_set_pages() made it paged: that setter
+writes the page size parameter and the page table. src[5] being non-null is the weaker question, and
+the two answers differ wherever an op fills src[5] with something that is not a page table (a
+unified KV row list, the -np 1 / -np 2 layouts of the embedding service). Read as paged, such an op
+was given pages->ne[0] * page_size as its attended length, had its K/V gathered from a page table
+that does not exist, and had the slots the paged path owns cleared under it.
+
+One predicate now answers it for every reader: ggml_flash_attn_ext_is_paged(), page size above 0
+and a table present. ggml_flash_attn_ext_n_kv() uses it; the CPU plan reserves the gather space only
+when it holds, and takes the widened mask's length from the same helper instead of repeating the
+choice; the paged wrapper gathers and clears only what it owns, leaving src[5] alone when it is not
+a table; and the OpenCL backend's split decline and paged shape check ask the same question, so a row
+list no longer reads as a paged op there either.
+
+The gate is the CPU reproducer beside the drafts (tests/test_unified_kv_0119.sh): a non-paged
+FLASH_ATTN_EXT with src[5] filled, then the unified-KV embedding cosine at -np 1 against -np 2. It
+needs a llama.cpp build and an embedding model, so it runs by hand, not in the device-free ladder.
+
+Co-Authored-By: pi qwenplan/deepseek-v4.1-flash <noreply@example.invalid>
+---
+ ggml/src/ggml-cpu/ggml-cpu.c         | 29 ++++++++++++++++++++---------
+ ggml/src/ggml-cpu/ops.cpp            | 21 ++++++++++++++++-----
+ ggml/src/ggml-impl.h                 | 12 +++++++++---
+ ggml/src/ggml-opencl/ggml-opencl.cpp | 4 ++--
+ files | 29 +++++++++++++++++++++++++++++
+ 4 files changed, 20 insertions(+), 9 deletions(-)
+
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index bb474d5..8171cfb 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -3218,9 +3218,10 @@ struct ggml_cplan ggml_graph_plan(
+ 
+                         cur += MAX(prefill, decode);
+ 
+-                        // paged K/V are gathered into contiguous copies at the end of the work buffer
++                        // paged K/V are gathered into contiguous copies at the end of the work buffer; a
++                        // non-page table in src[5] (a unified KV row list) is not paged and reserves nothing
+                         const struct ggml_tensor * pages = node->src[GGML_FA_SRC_PAGES];
+-                        if (pages) {
++                        if (ggml_flash_attn_ext_is_paged(node)) {
+                             const struct ggml_tensor * k = node->src[1];
+                             const struct ggml_tensor * v = node->src[2];
+                             const int64_t n_kv = pages->ne[0]*ggml_get_op_params_i32(node, GGML_FA_PARAM_PAGE_SIZE);
+@@ -3234,8 +3235,7 @@ struct ggml_cplan ggml_graph_plan(
+                         const int64_t col0 = ggml_flash_attn_ext_mask_col0(node);
+                         if (col0 > 0) {
+                             const struct ggml_tensor * mask = node->src[3];
+-                            const int64_t n_kv = pages ? pages->ne[0]*ggml_get_op_params_i32(node, GGML_FA_PARAM_PAGE_SIZE)
+-                                                        : node->src[1]->ne[1];
++                            const int64_t n_kv = ggml_flash_attn_ext_n_kv(node);
+                             cur += (size_t)n_kv*mask->ne[1]*mask->ne[2]*mask->ne[3]*sizeof(ggml_fp16_t);
+                         }
+                     } break;
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 6d925b1..56be141 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -10580,7 +10580,7 @@ static void ggml_compute_forward_flash_attn_ext_paged(
+         ggml_tensor * dst) {
+     const ggml_tensor * k     = dst->src[1];
+     const ggml_tensor * v     = dst->src[2];
+-    const ggml_tensor * pages = dst->src[GGML_FA_SRC_PAGES];
++    const ggml_tensor * pages = ggml_flash_attn_ext_is_paged(dst) ? dst->src[GGML_FA_SRC_PAGES] : nullptr;
+     const ggml_tensor * tag   = dst->src[GGML_FA_SRC_TAG];
+ 
+     const uint32_t t = tag ? (uint32_t) *(const int32_t *) tag->data : 0;
+@@ -10592,8 +10592,13 @@ static void ggml_compute_forward_flash_attn_ext_paged(
+     }
+ 
+     ggml_tensor d = *dst;
++    // only the slots this path owns are cleared: src[5] carries a page table when paged and something else
++    // (a unified KV row list) otherwise, and clearing that would take it from the attention that reads it
+     for (int i : { GGML_FA_SRC_PAGES, GGML_FA_SRC_TAG, GGML_FA_SRC_HOST_K, GGML_FA_SRC_HOST_V, GGML_FA_SRC_PLAN,
+                    GGML_FA_SRC_RING_K, GGML_FA_SRC_RING_V }) {
++        if (i == GGML_FA_SRC_PAGES && pages == nullptr) {
++            continue;
++        }
+         d.src[i] = nullptr;
+     }
+ 
+@@ -10733,7 +10738,7 @@ static void ggml_compute_forward_flash_attn_ext_paged(
+ void ggml_compute_forward_flash_attn_ext(
+         const ggml_compute_params * params,
+         ggml_tensor * dst) {
+-    if (dst->src[GGML_FA_SRC_PAGES] || dst->src[GGML_FA_SRC_TAG] || ggml_flash_attn_ext_mask_col0(dst) > 0) {
++    if (ggml_flash_attn_ext_is_paged(dst) || dst->src[GGML_FA_SRC_TAG] || ggml_flash_attn_ext_mask_col0(dst) > 0) {
+         ggml_compute_forward_flash_attn_ext_paged(params, dst);
+         return;
+     }
+diff --git a/ggml/src/ggml-impl.h b/ggml/src/ggml-impl.h
+index 5dd5e49..b1354f7 100644
+--- a/ggml/src/ggml-impl.h
++++ b/ggml/src/ggml-impl.h
+@@ -279,10 +279,16 @@ static inline const struct ggml_fa_page_runs * ggml_flash_attn_ext_get_page_runs
+     return p;
+ }
+ 
++// only ggml_flash_attn_ext_set_pages() writes PAGE_SIZE > 0; a non-paged op leaves it 0 even when
++// upstream fills src[5] (a unified KV row list is not a page table)
++static inline bool ggml_flash_attn_ext_is_paged(const struct ggml_tensor * t) {
++    return t->op_params[GGML_FA_PARAM_PAGE_SIZE] > 0 && t->src[GGML_FA_SRC_PAGES] != NULL;
++}
++
+ // the attended K/V length of a GGML_OP_FLASH_ATTN_EXT: the logical rows when paged
+ static inline int64_t ggml_flash_attn_ext_n_kv(const struct ggml_tensor * t) {
+     const struct ggml_tensor * pages = t->src[GGML_FA_SRC_PAGES];
+-    return pages ? pages->ne[0]*t->op_params[GGML_FA_PARAM_PAGE_SIZE] : t->src[1]->ne[1];
++    return ggml_flash_attn_ext_is_paged(t) ? pages->ne[0]*t->op_params[GGML_FA_PARAM_PAGE_SIZE] : t->src[1]->ne[1];
+ }
+ 
+ // a mask narrower than the K/V covers its last mask->ne[0] columns; the columns before this one are visible (0)
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index ad31228..83f64dc 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -25224,7 +25224,7 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+                 const bool decode_rows = q->ne[1] <= 8;
+                 if (fdi_env != nullptr && atoi(fdi_env) == 0) {
+                     why = "switched-off";
+-                } else if (op->src[GGML_FA_SRC_PAGES] || op->src[GGML_FA_SRC_PLAN] || op->src[GGML_FA_SRC_TAG]) {
++                } else if (ggml_flash_attn_ext_is_paged(op) || op->src[GGML_FA_SRC_PLAN] || op->src[GGML_FA_SRC_TAG]) {
+                     why = "paged";
+                 } else if (backend_ctx->gpu_family != INTEL) {
+                     why = "device";
+@@ -25301,7 +25301,7 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+                 (!op->src[GGML_FA_SRC_HOST_K] || !op->src[GGML_FA_SRC_HOST_V])) {
+                 return false;
+             }
+-            if (op->src[GGML_FA_SRC_PAGES]) {
++            if (ggml_flash_attn_ext_is_paged(op)) {
+                 const ggml_tensor * q = op->src[0];
+                 const ggml_tensor * k = op->src[1];
+                 const ggml_tensor * v = op->src[2];

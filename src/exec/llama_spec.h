@@ -119,6 +119,12 @@ public:
     virtual int state_failures() const { return 0; }
     virtual llama_context* draft_context() const { return nullptr; }
     virtual size_t draft_head_device_bytes() const { return 0; }
+    // DFlash feature-handoff CHECK (ARCINT_DFLASH_FEAT_DEV_CHECK=1): rows compared against the
+    // host extraction and rows that differed since the last report; the report resets both.
+    virtual void feature_check_report(uint64_t* rows, uint64_t* mismatches) {
+        *rows = 0;
+        *mismatches = 0;
+    }
 
     // Named lanes: the draft context's cell windows, as the target's
     // (llama_memory_seq_windows, contrib/llama.cpp 0026); false when its

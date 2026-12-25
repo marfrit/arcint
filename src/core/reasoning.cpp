@@ -20,7 +20,8 @@ constexpr ThinkTags kTags[] = {{markers::kThinkOpen, markers::kThinkClose},
                                {markers::kThinkOpenSquare, markers::kThinkCloseSquare},
                                {markers::kGemmaThoughtOpen, markers::kGemmaThoughtClose},
                                {markers::kInkThinkOpen, markers::kInkEndMessage},
-                               {markers::kHarmonyAnalysisOpen, markers::kHarmonyEnd}};
+                               {markers::kHarmonyAnalysisOpen, markers::kHarmonyEnd},
+                               {markers::kMuseSelfOpen, markers::kMuseEom}};
 
 // The slice of kTags a dialect honours: the Qwen pair alone, the Qwen pair and
 // the Mistral pairs, or Gemma 4's channel alone (a Gemma model's answer that
@@ -37,6 +38,8 @@ TagRange tag_range(ChatDialect d) {
         // Harmony's own slice: only its analysis pair. An answer that merely carries Qwen
         // text stays content, as for Gemma 4 and Inkling.
         case ChatDialect::Harmony: return {5, 1};
+        // Muse Glimmer's own slice: only its to=self reasoning block and message closer.
+        case ChatDialect::MuseGlimmer: return {6, 1};
         // Neutral: the Qwen pair's ids decide a block where the vocabulary holds them as one
         // token each; the text rule is absent (a "runs" model's tags are not guessed at).
         case ChatDialect::Neutral: return {0, 0};
@@ -141,6 +144,7 @@ const std::vector<std::pair<std::string, std::string>>& think_tag_pairs(ChatDial
     static const std::vector<std::pair<std::string, std::string>> gemma = build_pairs(ChatDialect::Gemma4);
     static const std::vector<std::pair<std::string, std::string>> inkling = build_pairs(ChatDialect::Inkling);
     static const std::vector<std::pair<std::string, std::string>> harmony = build_pairs(ChatDialect::Harmony);
+    static const std::vector<std::pair<std::string, std::string>> muse_glimmer = build_pairs(ChatDialect::MuseGlimmer);
     // Neutral keeps the Qwen pair for the id table, while its text range is empty.
     static const std::vector<std::pair<std::string, std::string>> neutral = build_pairs(ChatDialect::Qwen);
     switch (dialect.kind) {
@@ -148,6 +152,7 @@ const std::vector<std::pair<std::string, std::string>>& think_tag_pairs(ChatDial
         case ChatDialect::Gemma4: return gemma;
         case ChatDialect::Inkling: return inkling;
         case ChatDialect::Harmony: return harmony;
+        case ChatDialect::MuseGlimmer: return muse_glimmer;
         case ChatDialect::Neutral: return neutral;
         default: return qwen;
     }
@@ -161,7 +166,7 @@ ReasoningSplit split_reasoning(std::string_view raw, ThinkStart start, ChatDiale
         out.content = std::string(raw);
         return out;
     }
-    if (dialect.inkling() || dialect.harmony()) {
+    if (dialect.inkling() || dialect.harmony() || dialect.muse_glimmer()) {
         // The framed-block form: one streamer pass over the whole text, so the
         // streaming and non-streaming paths cannot disagree. A reply that never
         // opened a thinking block has content only, and no block is closed.
@@ -251,7 +256,8 @@ ReasoningStreamer::ReasoningStreamer(ThinkStart start, ChatDialect dialect,
     if (dialect_.inkling() && !ids_.empty() && ids_.front().second >= 0) close_id_ = ids_.front().second;
     // Harmony shares one closer across all its channel blocks, so the stream uses it for every
     // block it opens, not only a template-opened one (there is none: the model opens analysis).
-    if (dialect_.harmony() && !ids_.empty() && ids_.front().second >= 0) close_id_ = ids_.front().second;
+    if ((dialect_.harmony() || dialect_.muse_glimmer()) && !ids_.empty() && ids_.front().second >= 0)
+        close_id_ = ids_.front().second;
 }
 
 // The answer's lead after the block closed: layout and a repeated closer are
@@ -279,6 +285,7 @@ TokenField ReasoningStreamer::field_for(int token_id) const {
 ReasoningStreamer::Step ReasoningStreamer::push(std::string_view piece, int token_id) {
     if (dialect_.inkling()) return ink_push(piece, token_id);
     if (dialect_.harmony()) return hm_push(piece, token_id);
+    if (dialect_.muse_glimmer()) return mg_push(piece, token_id);
     Step step;
     if (undecided_) {
         // The model opened the block itself, as one special token: that id
@@ -776,9 +783,203 @@ ReasoningStreamer::Step ReasoningStreamer::hm_flush() {
     return step;
 }
 
+namespace {
+bool mg_ws(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
+bool mg_role_char(char c) {
+    return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-';
+}
+bool mg_recipient_char(char c) {
+    return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-' || c == '.' ||
+           c == ':' || c == '/';
+}
+
+// Whether `buf` could still be the prefix of a Muse Glimmer block header:
+//   [ws][<|start|><role>[ws]]to=<recipient>[ws][<|message|>]
+// Returns false as soon as bytes rule out a header so plain unframed replies
+// stream without waiting.
+bool mg_may_open(std::string_view b) {
+    if (b.size() > 256) return false;
+    while (!b.empty() && mg_ws(b.front())) b.remove_prefix(1);
+    if (b.empty()) return true;
+    if (ink_prefix(b, markers::kMuseEom) || ink_starts(b, markers::kMuseEom) ||
+        ink_prefix(b, markers::kMuseEot) || ink_starts(b, markers::kMuseEot))
+        return true;
+    if (ink_prefix(b, markers::kMuseStart)) return true;
+    if (ink_starts(b, markers::kMuseStart)) {
+        b.remove_prefix(markers::kMuseStart.size());
+        size_t i = 0;
+        while (i < b.size() && mg_role_char(b[i])) ++i;
+        b.remove_prefix(i);
+        while (!b.empty() && (b.front() == ' ' || b.front() == '\t')) b.remove_prefix(1);
+        if (b.empty()) return true;
+        if (ink_prefix(b, markers::kMuseMessage) || ink_starts(b, markers::kMuseMessage)) return true;
+    }
+    if (ink_prefix(b, markers::kMuseTo)) return true;
+    if (ink_starts(b, markers::kMuseTo)) {
+        b.remove_prefix(markers::kMuseTo.size());
+        size_t i = 0;
+        while (i < b.size() && mg_recipient_char(b[i])) ++i;
+        b.remove_prefix(i);
+        while (!b.empty() && (b.front() == ' ' || b.front() == '\t')) b.remove_prefix(1);
+        if (b.empty()) return true;
+        return ink_prefix(b, markers::kMuseMessage) || ink_starts(b, markers::kMuseMessage);
+    }
+    return false;
+}
+
+// Extract the recipient from a completed header before `<|message|>`.
+// Returns empty string when no `to=<recipient>` is present.
+std::string_view mg_extract_recipient(std::string_view header) {
+    const size_t at = header.find(markers::kMuseTo);
+    if (at == std::string_view::npos) return {};
+    std::string_view r = header.substr(at + markers::kMuseTo.size());
+    while (!r.empty() && mg_ws(r.back())) r.remove_suffix(1);
+    return r;
+}
+
+// Find the earliest message or turn closer (`<|eom|>` or `<|eot|>`) in text mode.
+std::pair<size_t, size_t> mg_find_closer(std::string_view s) {
+    const size_t eom = s.find(markers::kMuseEom);
+    const size_t eot = s.find(markers::kMuseEot);
+    if (eom != std::string_view::npos && (eot == std::string_view::npos || eom <= eot))
+        return {eom, markers::kMuseEom.size()};
+    if (eot != std::string_view::npos)
+        return {eot, markers::kMuseEot.size()};
+    return {std::string_view::npos, 0};
+}
+}  // namespace
+
+ReasoningStreamer::Step ReasoningStreamer::mg_push(std::string_view piece, int token_id) {
+    Step step;
+    if (close_id_ >= 0 && token_id == close_id_) {
+        if (mg_stage_ == MgStage::Header) { mg_buf_.clear(); mg_after_block_ = true; return step; }
+        if (mg_stage_ == MgStage::Plain) { mg_buf_.clear(); return step; }
+        if (mg_stage_ == MgStage::BodyReasoning) {
+            mg_buf_.clear();
+            in_reasoning_   = false;
+            closed_         = true;
+            mg_stage_       = MgStage::Header;
+            mg_after_block_ = true;
+            return step;
+        }
+        if (mg_stage_ == MgStage::BodyContent) {
+            mg_buf_.clear();
+            mg_stage_       = MgStage::Header;
+            mg_after_block_ = true;
+            return step;
+        }
+    }
+    mg_buf_.append(piece);
+    for (;;) {
+        switch (mg_stage_) {
+            case MgStage::Header: {
+                if (mg_after_block_) ink_drop_lead(mg_buf_);
+                if (mg_buf_.empty()) return step;
+                if (ink_starts(mg_buf_, markers::kMuseEom)) {
+                    mg_buf_.erase(0, markers::kMuseEom.size());
+                    mg_after_block_ = true;
+                    continue;
+                }
+                if (ink_starts(mg_buf_, markers::kMuseEot)) {
+                    mg_buf_.erase(0, markers::kMuseEot.size());
+                    mg_after_block_ = true;
+                    continue;
+                }
+                const size_t ms = mg_buf_.find(markers::kMuseMessage);
+                if (ms == std::string::npos) {
+                    if (mg_may_open(mg_buf_)) return step;
+                    mg_stage_ = MgStage::Plain;
+                    continue;
+                }
+                const std::string_view header(mg_buf_.data(), ms);
+                if (!mg_may_open(header)) {
+                    mg_stage_ = MgStage::Plain;
+                    continue;
+                }
+                const std::string_view recipient = mg_extract_recipient(header);
+                const bool             is_self   = recipient == "self";
+                mg_buf_.erase(0, ms + markers::kMuseMessage.size());
+                undecided_      = false;
+                mg_after_block_ = false;
+                if (is_self) {
+                    in_reasoning_ = true;
+                    mg_stage_     = MgStage::BodyReasoning;
+                } else {
+                    in_reasoning_ = false;
+                    mg_stage_     = MgStage::BodyContent;
+                }
+                continue;
+            }
+            case MgStage::BodyReasoning: {
+                if (close_id_ >= 0) {
+                    step.reasoning += mg_buf_;
+                    mg_buf_.clear();
+                    return step;
+                }
+                const auto [at, len] = mg_find_closer(mg_buf_);
+                if (at != std::string_view::npos) {
+                    step.reasoning += mg_buf_.substr(0, at);
+                    mg_buf_.erase(0, at + len);
+                    in_reasoning_   = false;
+                    closed_         = true;
+                    mg_stage_       = MgStage::Header;
+                    mg_after_block_ = true;
+                    continue;
+                }
+                const size_t hold = std::max(text::partial_stop_suffix(mg_buf_, markers::kMuseEom),
+                                             text::partial_stop_suffix(mg_buf_, markers::kMuseEot));
+                const size_t safe = mg_buf_.size() - hold;
+                step.reasoning   += mg_buf_.substr(0, safe);
+                mg_buf_.erase(0, safe);
+                return step;
+            }
+            case MgStage::BodyContent: {
+                if (close_id_ >= 0) {
+                    step.content += mg_buf_;
+                    mg_buf_.clear();
+                    return step;
+                }
+                const auto [at, len] = mg_find_closer(mg_buf_);
+                if (at != std::string_view::npos) {
+                    step.content += mg_buf_.substr(0, at);
+                    mg_buf_.erase(0, at + len);
+                    mg_stage_       = MgStage::Header;
+                    mg_after_block_ = true;
+                    continue;
+                }
+                const size_t hold = std::max(text::partial_stop_suffix(mg_buf_, markers::kMuseEom),
+                                             text::partial_stop_suffix(mg_buf_, markers::kMuseEot));
+                const size_t safe = mg_buf_.size() - hold;
+                step.content     += mg_buf_.substr(0, safe);
+                mg_buf_.erase(0, safe);
+                return step;
+            }
+            case MgStage::Plain: {
+                step.content += mg_buf_;
+                mg_buf_.clear();
+                return step;
+            }
+        }
+    }
+}
+
+ReasoningStreamer::Step ReasoningStreamer::mg_flush() {
+    Step step;
+    switch (mg_stage_) {
+        case MgStage::BodyReasoning: step.reasoning = mg_buf_; break;
+        case MgStage::Header:
+            if (!mg_after_block_) step.content = mg_buf_;
+            break;
+        default: step.content = mg_buf_; break;
+    }
+    mg_buf_.clear();
+    return step;
+}
+
 ReasoningStreamer::Step ReasoningStreamer::flush() {
     if (dialect_.inkling()) return ink_flush();
     if (dialect_.harmony()) return hm_flush();
+    if (dialect_.muse_glimmer()) return mg_flush();
     Step step;
     if (buffer_.empty()) return step;
     if (in_reasoning_) step.reasoning = buffer_;   // never closed: it stays reasoning

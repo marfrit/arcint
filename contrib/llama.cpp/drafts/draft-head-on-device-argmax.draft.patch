@@ -1,0 +1,69 @@
+# DRAFT — NOT APPLIED (reference design & patch for src/exec/llama_spec.cpp)
+#
+# Eliminates DraftHead::pick()'s per-draft-token device -> host -> device -> host
+# ping-pong (src/exec/llama_spec.cpp:364-370, 686-694):
+#
+#   Current path (every drafted MTP token):
+#     1. llama_get_embeddings_nextn_ith(ctx_dft_, idx)   // GPU -> CPU pull + sync
+#     2. ggml_backend_tensor_set(h_, h, ...)             // CPU -> GPU push of same row!
+#     3. ggml_backend_graph_compute(be_, gf_)            // DraftHead matmul
+#     4. ggml_backend_tensor_get(out_, logits_.data())   // GPU -> CPU pull of subset logits
+#     5. std::max_element + DraftHead::top_prob on CPU
+#
+#   Phase A (this draft — zero libllama pin changes):
+#     Add ggml_argmax(ctx_, out_) and optional softmax max-prob scalar directly
+#     to DraftHead's ggml graph. Pull only 4 bytes (int32_t idx) or 8 bytes
+#     (idx + float prob) instead of ids_.size() * sizeof(float).
+#     Gate behind ARCINT_DRAFT_HEAD_ARGMAX_DEV=1 (default off until B70-checked
+#     against CPU max_element + top_prob).
+#
+#   Phase B (requires 1-line llama.cpp pin addition):
+#     Expose `llama_get_embeddings_nextn_tensor(ctx_dft_)` returning the device
+#     ggml_tensor* (or backend copy hook) so DraftHead reads row `idx` via
+#     ggml_backend_tensor_copy() device-to-device into `h_`, eliminating steps
+#     1 and 2 entirely.
+#
+# Note on tie-breaking:
+#   Confirm DraftHead's argmax tie order matches std::max_element (lowest index)
+#   or accept that the target verifies every drafted token anyway (lossless).
+
+--- a/src/exec/llama_spec.cpp
++++ b/src/exec/llama_spec.cpp
+@@ -251,7 +251,14 @@
+         }
+         out_ = ggml_mul_mat(ctx_, w_, x);
++        // Phase A (opt-in ARCINT_DRAFT_HEAD_ARGMAX_DEV=1): compute argmax + top-1
++        // probability inside the DraftHead graph so only 8 bytes cross to host.
++        arg_ = ggml_argmax(ctx_, out_);                                // [1] int32_t
++        ggml_tensor* pmax = ggml_soft_max(ctx_, out_);                 // [n_rows] f32
++        prob_ = ggml_get_rows(ctx_, pmax, arg_);                       // [1] f32 (exact top-1 prob)
+         gf_  = ggml_new_graph(ctx_);
+         ggml_build_forward_expand(gf_, out_);
++        ggml_build_forward_expand(gf_, arg_);
++        ggml_build_forward_expand(gf_, prob_);
+         buf_ = ggml_backend_alloc_ctx_tensors(ctx_, be_);
+@@ -362,10 +369,21 @@
+     int pick(const float* h, float* prob = nullptr) {
+         ggml_backend_tensor_set(h_, h, 0, static_cast<size_t>(n_embd_) * sizeof(float));
+         if (ggml_backend_graph_compute(be_, gf_) != GGML_STATUS_SUCCESS) return -1;
++        if (argmax_dev_) {
++            int32_t best = -1;
++            ggml_backend_tensor_get(arg_, &best, 0, sizeof(best));
++            if (best < 0 || static_cast<size_t>(best) >= ids_.size()) return -1;
++            if (prob != nullptr) {
++                ggml_backend_tensor_get(prob_, prob, 0, sizeof(float));
++            }
++            return ids_[static_cast<size_t>(best)];
++        }
+         ggml_backend_tensor_get(out_, logits_.data(), 0, logits_.size() * sizeof(float));
+         const size_t i = static_cast<size_t>(std::max_element(logits_.begin(), logits_.end()) - logits_.begin());
+         if (prob != nullptr) *prob = top_prob(logits_.data(), logits_.size(), logits_[i]);
+         return ids_[i];
+     }
++
++// Verification note on B70:
++//   - Compare DraftHead::pick() with ARCINT_DRAFT_HEAD_ARGMAX_DEV=1 vs 0 on
++//     identical hidden rows: token id must match and |prob_dev - prob_host| < 1e-5.
++//   - For Phase A without Phase B, ggml_backend_tensor_get(arg_) followed by
++//     ggml_backend_tensor_get(prob_) are two tiny reads; batch them via
++//     ggml_backend_opencl_get_tensors_async + one sync if needed.

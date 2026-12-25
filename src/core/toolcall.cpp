@@ -1253,6 +1253,281 @@ ToolCallParse parse_harmony_tool_calls(std::string_view text, const ToolSchemas*
     return result;
 }
 
+// --- MUSE GLIMMER ATEM XML TOOL CALLS ---------------------------------------
+//
+// Muse Glimmer emits one tool call per message block (and parallel calls across
+// consecutive messages), wrapped in ATEM tags:
+//   <atem:function_calls>
+//   <atem:invoke name="fn">
+//   <atem:parameter name="k">value</atem:parameter>
+//   </atem:invoke>
+//   </atem:function_calls>
+// Per the model's template contract, string parameter values are NOT stripped
+// of leading/trailing spaces or newlines, while lists/objects use JSON format
+// and attribute values may carry standard XML entities.
+
+std::string unescape_xml_attr(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '&') {
+            if (s.compare(i, 5, "&amp;") == 0) { out += '&'; i += 4; continue; }
+            if (s.compare(i, 6, "&quot;") == 0) { out += '"'; i += 5; continue; }
+            if (s.compare(i, 5, "&#39;") == 0) { out += '\''; i += 4; continue; }
+            if (s.compare(i, 6, "&apos;") == 0) { out += '\''; i += 5; continue; }
+            if (s.compare(i, 4, "&lt;") == 0) { out += '<'; i += 3; continue; }
+            if (s.compare(i, 4, "&gt;") == 0) { out += '>'; i += 3; continue; }
+        }
+        out += s[i];
+    }
+    return out;
+}
+
+// Parse `name="..."` or `name='...'` inside the attribute section of an ATEM tag.
+bool read_atem_name_attr(std::string_view attrs, std::string& name) {
+    size_t i = 0;
+    while (i < attrs.size()) {
+        while (i < attrs.size() && hm_space(attrs[i])) ++i;
+        const size_t ks = i;
+        while (i < attrs.size() && !hm_space(attrs[i]) && attrs[i] != '=') ++i;
+        const std::string_view key = attrs.substr(ks, i - ks);
+        while (i < attrs.size() && hm_space(attrs[i])) ++i;
+        if (i >= attrs.size() || attrs[i] != '=') return false;
+        ++i;
+        while (i < attrs.size() && hm_space(attrs[i])) ++i;
+        if (i >= attrs.size() || (attrs[i] != '"' && attrs[i] != '\'')) return false;
+        const char   quote = attrs[i++];
+        const size_t vs    = i;
+        const size_t ve    = attrs.find(quote, vs);
+        if (ve == std::string_view::npos) return false;
+        if (key == "name") {
+            name = unescape_xml_attr(attrs.substr(vs, ve - vs));
+            return !name.empty();
+        }
+        i = ve + 1;
+    }
+    return false;
+}
+
+// Find the closing `>` of an ATEM opening tag, skipping over quoted attribute values.
+size_t find_atem_tag_end(std::string_view s, size_t from) {
+    char in_quote = 0;
+    for (size_t i = from; i < s.size(); ++i) {
+        const char c = s[i];
+        if (in_quote) {
+            if (c == in_quote) in_quote = 0;
+        } else if (c == '"' || c == '\'') {
+            in_quote = c;
+        } else if (c == '>') {
+            return i;
+        }
+    }
+    return std::string_view::npos;
+}
+
+json coerce_atem(std::string_view raw, const std::string& type) {
+    if (!type.empty() && type != "string" && text::trim(raw) == "null") return nullptr;
+    return coerce(raw, type);
+}
+
+bool parse_atem_invoke_body(std::string_view name, std::string_view body, const ToolSchemas* schemas,
+                            ToolCall& out) {
+    out.name = std::string(name);
+    const ParamTypes* types = nullptr;
+    if (schemas != nullptr) {
+        auto it = schemas->find(out.name);
+        if (it != schemas->end()) types = &it->second;
+    }
+    json   args   = json::object();
+    size_t cursor = 0;
+    while (cursor < body.size()) {
+        const size_t p = body.find(markers::kAtemParamOpen, cursor);
+        if (p == std::string_view::npos) break;
+        const size_t after_tag = p + markers::kAtemParamOpen.size();
+        if (after_tag < body.size() && !hm_space(body[after_tag]) && body[after_tag] != '>') {
+            cursor = after_tag;
+            continue;
+        }
+        const size_t tag_end = find_atem_tag_end(body, after_tag);
+        if (tag_end == std::string_view::npos) break;
+        std::string key;
+        if (!read_atem_name_attr(body.substr(after_tag, tag_end - after_tag), key)) {
+            cursor = tag_end + 1;
+            continue;
+        }
+        const size_t val_start = tag_end + 1;
+        size_t       val_end   = body.find(markers::kAtemParamClose, val_start);
+        const bool   closed    = val_end != std::string_view::npos;
+        if (!closed) val_end = body.size();
+        // Spaces and newlines are NOT stripped from ATEM string values.
+        const std::string_view raw = body.substr(val_start, val_end - val_start);
+        std::string type;
+        if (types != nullptr) {
+            auto it = types->find(key);
+            if (it != types->end()) type = it->second;
+        }
+        args[key] = coerce_atem(raw, type);
+        cursor    = closed ? val_end + markers::kAtemParamClose.size() : body.size();
+    }
+    out.arguments = args.dump();
+    return true;
+}
+
+bool cut_atem_invoke_body(std::string_view name, std::string_view body, const ToolSchemas* schemas,
+                          ToolCall& out) {
+    out.name = std::string(name);
+    const ParamTypes* types = nullptr;
+    if (schemas != nullptr) {
+        auto it = schemas->find(out.name);
+        if (it != schemas->end()) types = &it->second;
+    }
+    std::string a     = "{";
+    bool        first = true;
+    size_t      cur   = 0;
+    while (cur < body.size()) {
+        const size_t p = body.find(markers::kAtemParamOpen, cur);
+        if (p == std::string_view::npos) break;
+        const size_t after_tag = p + markers::kAtemParamOpen.size();
+        if (after_tag < body.size() && !hm_space(body[after_tag]) && body[after_tag] != '>') {
+            cur = after_tag;
+            continue;
+        }
+        const size_t tag_end = find_atem_tag_end(body, after_tag);
+        if (tag_end == std::string_view::npos) break;
+        std::string key;
+        if (!read_atem_name_attr(body.substr(after_tag, tag_end - after_tag), key)) break;
+        const size_t v    = tag_end + 1;
+        const size_t vend = body.find(markers::kAtemParamClose, v);
+        std::string  type;
+        if (types != nullptr) {
+            auto it = types->find(key);
+            if (it != types->end()) type = it->second;
+        }
+        if (vend == std::string_view::npos) {
+            if (!type.empty() && type != "string") break;
+            std::string_view raw = body.substr(v);
+            raw = raw.substr(0, raw.size() - partial_marker_len(raw, markers::kAtemParamClose));
+            if (!first) a += ",";
+            a += json(key).dump() + ":";
+            append_partial_json_string(a, rtrim_partial_codepoint(raw));
+            out.arguments = std::move(a);
+            return true;
+        }
+        json value = coerce_atem(body.substr(v, vend - v), type);
+        if (value.is_discarded()) break;
+        if (!first) a += ",";
+        a += json(key).dump() + ":" + value.dump();
+        first = false;
+        cur   = vend + markers::kAtemParamClose.size();
+    }
+    out.arguments = std::move(a);
+    return true;
+}
+
+ToolCallParse parse_muse_glimmer_tool_calls(std::string_view text, const ToolSchemas* schemas,
+                                            ParseEnd end) {
+    ToolCallParse result;
+    const std::string_view open_m  = markers::kAtemCallsOpen;
+    const std::string_view close_m = markers::kAtemCallsClose;
+    size_t cursor = 0;
+    while (cursor <= text.size()) {
+        const size_t open = text.find(open_m, cursor);
+        if (open == std::string_view::npos) {
+            result.content.append(text.substr(cursor));
+            break;
+        }
+        result.content.append(text.substr(cursor, open - cursor));
+        const size_t body_start = open + open_m.size();
+        const size_t close      = text.find(close_m, body_start);
+        if (close == std::string_view::npos) {
+            result.truncated = true;
+            if (end != ParseEnd::text) {
+                const std::string_view tail = text.substr(body_start);
+                const std::string_view body =
+                    tail.substr(0, tail.size() - partial_marker_len(tail, close_m));
+                size_t pos        = 0;
+                size_t emitted    = 0;
+                bool   had_cut    = false;
+                while (pos < body.size()) {
+                    const size_t inv = body.find(markers::kAtemInvokeOpen, pos);
+                    if (inv == std::string_view::npos) break;
+                    const size_t after = inv + markers::kAtemInvokeOpen.size();
+                    if (after < body.size() && !hm_space(body[after]) && body[after] != '>') {
+                        pos = after;
+                        continue;
+                    }
+                    const size_t tag_end = find_atem_tag_end(body, after);
+                    if (tag_end == std::string_view::npos) break;
+                    std::string name;
+                    if (!read_atem_name_attr(body.substr(after, tag_end - after), name)) break;
+                    const size_t inv_body  = tag_end + 1;
+                    const size_t inv_close = body.find(markers::kAtemInvokeClose, inv_body);
+                    ToolCall call;
+                    call.id = log::format("call_%zu", result.calls.size());
+                    if (inv_close != std::string_view::npos) {
+                        parse_atem_invoke_body(name, body.substr(inv_body, inv_close - inv_body), schemas, call);
+                        result.calls.push_back(std::move(call));
+                        ++emitted;
+                        pos = inv_close + markers::kAtemInvokeClose.size();
+                    } else {
+                        cut_atem_invoke_body(name, body.substr(inv_body), schemas, call);
+                        call.incomplete = true;
+                        result.calls.push_back(std::move(call));
+                        ++emitted;
+                        had_cut = true;
+                        break;
+                    }
+                }
+                if (emitted > 0) {
+                    if (!had_cut && end == ParseEnd::cut_call_stop) {
+                        result.truncated = false;
+                    } else if (!had_cut) {
+                        result.calls.back().incomplete = true;
+                    }
+                    break;
+                }
+            }
+            result.content.append(text.substr(open));
+            break;
+        }
+        const std::string_view body = text.substr(body_start, close - body_start);
+        size_t pos     = 0;
+        size_t emitted = 0;
+        while (pos < body.size()) {
+            const size_t inv = body.find(markers::kAtemInvokeOpen, pos);
+            if (inv == std::string_view::npos) break;
+            const size_t after = inv + markers::kAtemInvokeOpen.size();
+            if (after < body.size() && !hm_space(body[after]) && body[after] != '>') {
+                pos = after;
+                continue;
+            }
+            const size_t tag_end = find_atem_tag_end(body, after);
+            if (tag_end == std::string_view::npos) break;
+            std::string name;
+            if (!read_atem_name_attr(body.substr(after, tag_end - after), name)) {
+                pos = tag_end + 1;
+                continue;
+            }
+            const size_t inv_body  = tag_end + 1;
+            const size_t inv_close = body.find(markers::kAtemInvokeClose, inv_body);
+            const size_t inv_end   = inv_close != std::string_view::npos ? inv_close : body.size();
+            ToolCall call;
+            call.id = log::format("call_%zu", result.calls.size());
+            if (parse_atem_invoke_body(name, body.substr(inv_body, inv_end - inv_body), schemas, call)) {
+                result.calls.push_back(std::move(call));
+                ++emitted;
+            }
+            pos = inv_close != std::string_view::npos ? inv_close + markers::kAtemInvokeClose.size()
+                                                      : body.size();
+        }
+        if (emitted == 0) {
+            result.content.append(text.substr(open, close + close_m.size() - open));
+        }
+        cursor = close + close_m.size();
+    }
+    return result;
+}
+
 }  // namespace
 
 std::string_view tool_call_open(ChatDialect dialect) {
@@ -1265,6 +1540,7 @@ std::string_view tool_call_open(ChatDialect dialect) {
     // that says "this is a call" is the recipient prefix, and the hold-back
     // never lets it or a part of it reach a client.
     if (dialect.harmony()) return markers::kHarmonyFunctions;
+    if (dialect.muse_glimmer()) return markers::kAtemCallsOpen;
     return dialect.gemma4() ? markers::kGemmaToolOpen : kOpen;
 }
 // The byte a streamed hold-back stops at, or npos when the text holds no call
@@ -1355,6 +1631,7 @@ std::string_view tool_call_close(ChatDialect dialect) {
     if (dialect.neutral()) return {};
     if (dialect.inkling()) return markers::kInkEndMessage;
     if (dialect.harmony()) return markers::kHarmonyEnd;   // every block, call or not
+    if (dialect.muse_glimmer()) return markers::kAtemCallsClose;
     return dialect.gemma4() ? markers::kGemmaToolClose : kClose;
 }
 
@@ -1459,6 +1736,7 @@ ToolCallParse parse_tool_calls(std::string_view text, ChatDialect dialect, const
     }
     if (dialect.inkling()) return parse_inkling_tool_calls(text, end);
     if (dialect.harmony()) return parse_harmony_tool_calls(text, schemas, end);
+    if (dialect.muse_glimmer()) return parse_muse_glimmer_tool_calls(text, schemas, end);
     return dialect.gemma4() ? parse_gemma_tool_calls(text, schemas, end)
                             : parse_qwen_tool_calls(text, schemas, end);
 }

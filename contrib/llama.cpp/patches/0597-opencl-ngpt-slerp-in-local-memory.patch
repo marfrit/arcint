@@ -1,0 +1,280 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sun, 21 Dec 2026 11:20:00 +0100
+Subject: [PATCH] opencl: Dory's nGPT update with its row in local memory
+
+0114's kernel reads x, a and w in three passes and recomputes t in the third. At ne00 = 2560 a row's t
+is 10 KiB of float4, so a work-group can keep it: the same kernel stages t as it computes it in the
+second pass and stores from there, and the third global read of x, a and w - and the recomputation
+behind it - are gone. Every statement, its order and the two reductions are the first kernel's, so
+the output is the first kernel's byte for byte; the kernel is only taken for a row that fits the
+work-group's local memory beside the sub-group partial sums, and the base kernel runs otherwise.
+
+GGML_OPENCL_NGPT_SLERP_SLM is the switch and it ships off. GGML_OPENCL_NGPT_SLERP_SLM_CHECK=1 runs
+the base kernel, reads the row back, runs the local-memory form and compares the bytes (tolerance 0,
+NGPTSLM-CHECK, abort on a difference), which the existing NGPT_SLERP cases carry: they cover 256 and
+2560 columns, one to 512 rows, the alpha-first and in-place forms, and - new here - a 16384-column
+row that must decline the local-memory form, which is the guard's own case.
+
+Co-Authored-By: pi qwenplan/deepseek-v4.1-flash <noreply@example.invalid>
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp     | 207 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++--------------------
+ ggml/src/ggml-opencl/kernels/rms_norm.cl | 86 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ tests/test-backend-ops.cpp               | 3 +++
+ files | 207 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 178 insertions(+), 29 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index b08a052..40c3aa8 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -1662,6 +1662,7 @@ struct ggml_backend_opencl_context {
+     cl_kernel kernel_rms_norm, kernel_rms_norm_mul;
+     cl_kernel kernel_rms_norm_mul_add = nullptr;   // fused rms_norm(x)*w + b (residual)
+     cl_kernel kernel_ngpt_slerp = nullptr;         // Dory's nGPT residual update, 7 nodes in one (patch 0114)
++    cl_kernel kernel_ngpt_slerp_slm = nullptr;     // the same with t in local memory (0597, opt-in)
+     cl_kernel kernel_rms_norm_mul_rope_multi = nullptr;   // fused rms_norm(x)*w then the interleaved M-RoPE (patch 0074)
+     // the -DNORM_B1 build's kernels beside today's (GGML_OPENCL_NORM_B1_CHECK=1 only)
+     cl_kernel kernel_rms_norm_mul_b1 = nullptr, kernel_hc_post_rms_norm_mul_b1 = nullptr, kernel_rms_norm_mul_rope_multi_b1 = nullptr;
+@@ -8239,6 +8240,11 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+             ggml_cl_downgrade("path=fallback reason=%s what=%s", "not-built", "ngpt_slerp"),
+                 GGML_LOG_WARN("ggml_opencl: the nGPT update kernel not built (error %d); its seven nodes run as separate kernels\n", err);
+         }
++        // 0597: optional as well, and only with GGML_OPENCL_NGPT_SLERP_SLM=1 (the switch is read at the site)
++        backend_ctx->kernel_ngpt_slerp_slm = clCreateKernel(backend_ctx->program_rms_norm, "kernel_ngpt_slerp_f32_slm", &err);
++        if (err != CL_SUCCESS) {
++            backend_ctx->kernel_ngpt_slerp_slm = nullptr;
++        }
+         GGML_LOG_CONT(".");
+     }
+ 
+@@ -20304,36 +20310,93 @@ static void ggml_cl_ngpt_fused(ggml_backend_t backend, ggml_tensor * const * n)
+     memcpy(&s2,   n[6]->op_params, sizeof(float));
+     const int red = backend_ctx->ngpt_red;
+     const int sgs = backend_ctx->gpu_family == ADRENO ? 64 : 32;
+-    cl_kernel k = backend_ctx->kernel_ngpt_slerp;
+-    int nth = sgs;
+-    const int max_wg = (int) MIN((size_t) 256, backend_ctx->get_kernel_workgroup_size(k));
+-    while (nth < ne00/4 && nth*2 <= max_wg) {
+-        nth *= 2;
++    // 0597: the local-memory form of the same kernel, opt-in. Its row must fit the work-group's local
++    // memory (n4 float4 a row) beside the sub-group partial sums, and the device must serve that size.
++    static const bool slm_env = [] { const char * e = getenv("GGML_OPENCL_NGPT_SLERP_SLM"); return e != nullptr && atoi(e) != 0; }();
++    static const bool slm_chk = [] { const char * e = getenv("GGML_OPENCL_NGPT_SLERP_SLM_CHECK"); return e != nullptr && atoi(e) != 0; }();
++    const size_t slm_bytes = (size_t) (ne00/4) * sizeof(cl_float4);
++    const cl_ulong lmem   = backend_ctx->local_mem_size;
++    const bool slm = slm_env && backend_ctx->kernel_ngpt_slerp_slm != nullptr && ne00 % 4 == 0 &&
++                     slm_bytes + 4096 <= lmem;
++
++    // one launch of one of the two kernels: the base first, always (it is the default and the CHECK
++    // reference), then the local-memory form when the switch is on and its row fits
++    auto launch = [&](cl_kernel kk, bool with_slm) {
++        int nth = sgs;
++        const int max_wg = (int) MIN((size_t) 256, backend_ctx->get_kernel_workgroup_size(kk));
++        while (nth < ne00/4 && nth*2 <= max_wg) {
++            nth *= 2;
++        }
++        int arg = 0;
++        CL_CHECK(clSetKernelArg(kk, arg++, sizeof(cl_mem),   &ex->data_device));
++        CL_CHECK(clSetKernelArg(kk, arg++, sizeof(cl_ulong), &ox));
++        CL_CHECK(clSetKernelArg(kk, arg++, sizeof(cl_mem),   &ea->data_device));
++        CL_CHECK(clSetKernelArg(kk, arg++, sizeof(cl_ulong), &oa));
++        CL_CHECK(clSetKernelArg(kk, arg++, sizeof(cl_mem),   &ew->data_device));
++        CL_CHECK(clSetKernelArg(kk, arg++, sizeof(cl_ulong), &ow));
++        CL_CHECK(clSetKernelArg(kk, arg++, sizeof(cl_mem),   &ey->data_device));
++        CL_CHECK(clSetKernelArg(kk, arg++, sizeof(cl_ulong), &oy));
++        CL_CHECK(clSetKernelArg(kk, arg++, sizeof(int),      &ne00));
++        CL_CHECK(clSetKernelArg(kk, arg++, sizeof(cl_ulong), &nbx));
++        CL_CHECK(clSetKernelArg(kk, arg++, sizeof(cl_ulong), &nba));
++        CL_CHECK(clSetKernelArg(kk, arg++, sizeof(cl_ulong), &nby));
++        CL_CHECK(clSetKernelArg(kk, arg++, sizeof(float),    &eps1));
++        CL_CHECK(clSetKernelArg(kk, arg++, sizeof(float),    &s1));
++        CL_CHECK(clSetKernelArg(kk, arg++, sizeof(float),    &eps2));
++        CL_CHECK(clSetKernelArg(kk, arg++, sizeof(float),    &s2));
++        CL_CHECK(clSetKernelArg(kk, arg++, sizeof(int),      &red));
++        // local memory for the smallest sub-group the kernel could be built at (8): the kernel counts its
++        // sub-groups from get_max_sub_group_size(), which follows cl_intel_required_subgroup_size when the
++        // device advertises it and the compiler's choice when not
++        CL_CHECK(clSetKernelArg(kk, arg++, sizeof(float) * (nth / 8), NULL));
++        if (with_slm) {
++            // and the row's t, one float4 a lane slot: n4 of them
++            CL_CHECK(clSetKernelArg(kk, arg++, slm_bytes, NULL));
++        }
++        size_t gws[1] = { (size_t) nrows * nth }, lws[1] = { (size_t) nth };
++        backend_ctx->enqueue_ndrange_kernel(kk, 1, gws, lws, y);
++        return nth;
++    };
++
++    launch(backend_ctx->kernel_ngpt_slerp, false);
++    if (!slm) {
++        return;
++    }
++    const size_t row_bytes = (size_t) (ne00/4) * sizeof(cl_float4);
++    std::vector<char> ref;
++    if (slm_chk) {
++        ref.resize(row_bytes * (size_t) nrows);
++        for (int64_t r = 0; r < nrows; ++r) {
++            CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, ey->data_device, CL_TRUE, oy + (cl_ulong) r * nby,
++                                         row_bytes, ref.data() + row_bytes * (size_t) r, 0, nullptr, nullptr));
++        }
++    }
++    launch(backend_ctx->kernel_ngpt_slerp_slm, true);
++    static std::once_flag taken;
++    std::call_once(taken, [&] {
++        GGML_LOG_WARN("TAKEN src=opencl op=NGPT_SLERP path=slm ne00=%d local=%zu\n", ne00, slm_bytes);
++    });
++    if (slm_chk) {
++        static long sites = 0, bad = 0;
++        std::vector<char> got(row_bytes);
++        size_t diff = 0;
++        for (int64_t r = 0; r < nrows; ++r) {
++            CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, ey->data_device, CL_TRUE, oy + (cl_ulong) r * nby,
++                                         row_bytes, got.data(), 0, nullptr, nullptr));
++            for (size_t q = 0; q < row_bytes; ++q) {
++                diff += got[q] != ref[(size_t) r * row_bytes + q];
++            }
++        }
++        sites++;
++        if (diff != 0) {
++            bad++;
++        }
++        GGML_LOG_WARN("NGPTSLM-CHECK rows=%d ne00=%d bytes=%zu differ=%zu sites/bad=%ld/%ld%s\n",
++                      (int) nrows, ne00, row_bytes * (size_t) nrows, diff, sites, bad, diff != 0 ? " RED" : "");
++        if (diff != 0) {
++            GGML_ABORT("NGPTSLM-CHECK: the local-memory form differs from the base kernel");
++        }
+     }
+-    int arg = 0;
+-    CL_CHECK(clSetKernelArg(k, arg++, sizeof(cl_mem),   &ex->data_device));
+-    CL_CHECK(clSetKernelArg(k, arg++, sizeof(cl_ulong), &ox));
+-    CL_CHECK(clSetKernelArg(k, arg++, sizeof(cl_mem),   &ea->data_device));
+-    CL_CHECK(clSetKernelArg(k, arg++, sizeof(cl_ulong), &oa));
+-    CL_CHECK(clSetKernelArg(k, arg++, sizeof(cl_mem),   &ew->data_device));
+-    CL_CHECK(clSetKernelArg(k, arg++, sizeof(cl_ulong), &ow));
+-    CL_CHECK(clSetKernelArg(k, arg++, sizeof(cl_mem),   &ey->data_device));
+-    CL_CHECK(clSetKernelArg(k, arg++, sizeof(cl_ulong), &oy));
+-    CL_CHECK(clSetKernelArg(k, arg++, sizeof(int),      &ne00));
+-    CL_CHECK(clSetKernelArg(k, arg++, sizeof(cl_ulong), &nbx));
+-    CL_CHECK(clSetKernelArg(k, arg++, sizeof(cl_ulong), &nba));
+-    CL_CHECK(clSetKernelArg(k, arg++, sizeof(cl_ulong), &nby));
+-    CL_CHECK(clSetKernelArg(k, arg++, sizeof(float),    &eps1));
+-    CL_CHECK(clSetKernelArg(k, arg++, sizeof(float),    &s1));
+-    CL_CHECK(clSetKernelArg(k, arg++, sizeof(float),    &eps2));
+-    CL_CHECK(clSetKernelArg(k, arg++, sizeof(float),    &s2));
+-    CL_CHECK(clSetKernelArg(k, arg++, sizeof(int),      &red));
+-    // local memory for the smallest sub-group the kernel could be built at (8): the kernel counts its
+-    // sub-groups from get_max_sub_group_size(), which follows cl_intel_required_subgroup_size when the
+-    // device advertises it and the compiler's choice when not
+-    CL_CHECK(clSetKernelArg(k, arg++, sizeof(float) * (nth / 8), NULL));
+-    size_t gws[1] = { (size_t) nrows * nth }, lws[1] = { (size_t) nth };
+-    backend_ctx->enqueue_ndrange_kernel(k, 1, gws, lws, y);
+ }
+ 
+ // 0130d: VERIFY=3's collect is defined below; the request's end flushes the last graph's
+diff --git a/ggml/src/ggml-opencl/kernels/rms_norm.cl b/ggml/src/ggml-opencl/kernels/rms_norm.cl
+index ecfcef2..fe76e26 100644
+--- a/ggml/src/ggml-opencl/kernels/rms_norm.cl
++++ b/ggml/src/ggml-opencl/kernels/rms_norm.cl
+@@ -684,6 +684,89 @@ kernel void kernel_ngpt_slerp_f32(
+     }
+ }
+ 
++// The same update with t staged in local memory: the third pass reads t from the work-group's own
++// memory instead of re-reading x, a and w and recomputing it. Same statements in the same order in
++// the two reduction passes, so the sums - and every byte of the output - are the first kernel's; the
++// row's t is n4 float4 (10 KiB at ne00 = 2560), and the host takes this kernel only for a row that
++// fits the device's local memory.
++#ifdef INTEL_GPU
++REQD_SUBGROUP_SIZE_32
++#elif defined (ADRENO_GPU)
++REQD_SUBGROUP_SIZE_64
++#endif
++kernel void kernel_ngpt_slerp_f32_slm(
++        global char * src_x,
++        ulong off_x,
++        global char * src_a,
++        ulong off_a,
++        global char * src_w,
++        ulong off_w,
++        global char * dst,
++        ulong off_d,
++        int ne00,
++        ulong nb_x,
++        ulong nb_a,
++        ulong nb_d,
++        float eps1,
++        float s1,
++        float eps2,
++        float s2,
++        int red,
++        local float * sum,
++        local float4 * slm_t
++) {
++    const int row = get_group_id(0);
++    global const float4 * x = (global const float4 *) (src_x + off_x + row*nb_x);
++    global const float4 * a = (global const float4 *) (src_a + off_a + row*nb_a);
++    global const float4 * w = (global const float4 *) (src_w + off_w);
++    global float4 * y = (global float4 *) (dst + off_d + row*nb_d);
++    const int n4  = ne00/4;
++    const int lid = get_local_id(0);
++    const int lsz = get_local_size(0);
++    const uint sg  = get_sub_group_id();
++    const uint nsg = get_local_size(0) / get_max_sub_group_size();
++
++    float4 acc = 0.0f;
++    for (int i = lid; i < n4; i += lsz) {
++        const float4 v = x[i];
++        acc += v*v;
++    }
++    float p = sub_group_reduce_add(acc.s0 + acc.s1 + acc.s2 + acc.s3);
++    if (get_sub_group_local_id() == 0) {
++        sum[sg] = p;
++    }
++    barrier(CLK_LOCAL_MEM_FENCE);
++    float tot = 0.0f;
++    for (uint k = 0; k < nsg; ++k) {
++        tot += sum[k];
++    }
++    const float r1 = 1.0f/sqrt(tot/ne00 + eps1);
++    barrier(CLK_LOCAL_MEM_FENCE);
++
++    acc = 0.0f;
++    for (int i = lid; i < n4; i += lsz) {
++        const float4 av = a[i];
++        const float4 wv = red ? (float4)(1.0f) : w[i];
++        const float4 t  = av + ((x[i]*r1)*s1 - av)*wv;
++        slm_t[i] = t;
++        acc += t*t;
++    }
++    p = sub_group_reduce_add(acc.s0 + acc.s1 + acc.s2 + acc.s3);
++    if (get_sub_group_local_id() == 0) {
++        sum[sg] = p;
++    }
++    barrier(CLK_LOCAL_MEM_FENCE);
++    tot = 0.0f;
++    for (uint k = 0; k < nsg; ++k) {
++        tot += sum[k];
++    }
++    const float r2 = 1.0f/sqrt(tot/ne00 + eps2);
++
++    for (int i = lid; i < n4; i += lsz) {
++        y[i] = (slm_t[i]*r2)*s2;
++    }
++}
++
+ //------------------------------------------------------------------------------
+ // hc combine (identity form, one token, four streams) + grouped rms_norm + mul
+ // (norm weight), one work-group of n_embd/4 lanes. A lane holds one float4 of
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index b147719..4596eb5 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -18851,6 +18851,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_ngpt_slerp({2560, 1, 1, 1}, true));
+     test_cases.emplace_back(new test_ngpt_slerp({2560, 7, 1, 1}, false, true));
+     test_cases.emplace_back(new test_ngpt_slerp({2560, 7, 1, 1}, false, false, 0.5f));
++    // 0597: a row wider than a work-group's local memory - the local-memory form declines it and the base
++    // kernel runs, which is the guard's case (64 KiB of t against the 32-64 KiB the devices have)
++    test_cases.emplace_back(new test_ngpt_slerp({16384, 1, 1, 1}));
+     test_cases.emplace_back(new test_ngpt_slerp({2558, 3, 1, 1}));
+ 
+     test_cases.emplace_back(new test_rms_norm_mul_rope({128, 4, 7, 2}));

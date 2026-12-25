@@ -1,0 +1,139 @@
+From 911445bae1cd081adb78be38a37fed01deca3385 Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sun, 13 Dec 2026 18:21:15 +0100
+Subject: [PATCH 2] opencl: GGML_OPENCL_FUSE_IDX_NORM_ROPE, the pooled indexer key on the norm + rope kernel
+
+RMS_NORM, MUL, RESHAPE (same shape), ROPE of the pooled indexer key in one
+launch of kernel_rms_norm_mul_rope_multi (the kernel of FUSE_QK_NORM_ROPE,
+whose pattern the reshape breaks). Off by default. Op case R5A_ATTN_GLUE
+mode 5. Whether the norm sum matches kernel_rms_norm_mul bit for bit is
+open until the check mode ran on the card.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EWpfhDgYNA21tETDP9ueBE
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp | 51 ++++++++++++++++++++++++++++++++++++
+ tests/test-backend-ops.cpp           | 16 +++++++++++
+ 2 files changed, 67 insertions(+)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 0351435..d58ae80 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -18909,6 +18909,7 @@ static void ggml_cl_ftrace_graph_end (ggml_backend_opencl_context * ctx, const s
+ //   GGML_OPENCL_FUSE_IDX_PAD=1       FILL 0 -> CONCAT -> views -> SET_ROWS of one q8_0 row (raw indexer key)
+ //   GGML_OPENCL_FUSE_IDX_POOL=1      GET_ROWS q8_0 -> CONT, ADD ... -> SCALE (mean of the raw keys of a pool)
+ //   GGML_OPENCL_FUSE_IDX_Q8=1        GET_ROWS q8_0 -> LIGHTNING_INDEXER (the pooled keys read from their blocks)
++//   GGML_OPENCL_FUSE_IDX_NORM_ROPE=1 RMS_NORM, MUL, RESHAPE (same shape), ROPE on patch 0074's kernel (pooled key)
+ static bool ggml_cl_r5a_on(const char * name) {
+     const char * e = getenv(name);
+     return e != nullptr && atoi(e) != 0;
+@@ -19296,6 +19297,45 @@ static void ggml_cl_r5a_idx_q8(ggml_backend_opencl_context * ctx, const ggml_ten
+     ctx->enqueue_ndrange_kernel(k, 3, gws, lws, li);
+ }
+ 
++// RMS_NORM, MUL (1-D weight), RESHAPE to the same shape, ROPE (IMROPE): the three-node pattern of patch 0074
++// with a reshape that changes nothing between the weight and the rotation; its checks, then its kernel
++static bool ggml_cl_r5a_can_norm_rope(const ggml_backend_opencl_context * ctx, const ggml_cgraph * cgraph, int i) {
++    static const bool on = ggml_cl_r5a_on("GGML_OPENCL_FUSE_IDX_NORM_ROPE");
++    if (!on || ctx->kernel_rms_norm_mul_rope_multi == nullptr || i + 3 >= cgraph->n_nodes) {
++        return false;
++    }
++    ggml_tensor ** nd = cgraph->nodes + i;
++    const ggml_tensor * rn = nd[0], * mul = nd[1], * rs = nd[2], * rope = nd[3];
++    if (rn->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL || rs->op != GGML_OP_RESHAPE || rope->op != GGML_OP_ROPE ||
++        !(mul->src[0] == rn || mul->src[1] == rn) || mul->src[0] == mul->src[1] || rs->src[0] != mul || rope->src[0] != rs ||
++        !ggml_are_same_shape(rs, mul) || !ggml_cl_same_start(rs, mul) ||
++        !ggml_cl_r5a_inner(cgraph, i) || !ggml_cl_r5a_inner(cgraph, i + 1) || !ggml_cl_r5a_inner(cgraph, i + 2) ||
++        !(rope->flags & GGML_TENSOR_FLAG_COMPUTE)) {
++        return false;
++    }
++    const ggml_tensor * x = rn->src[0], * w = mul->src[0] == rn ? mul->src[1] : mul->src[0];
++    if (x->type != GGML_TYPE_F32 || rn->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
++        rope->type != GGML_TYPE_F32 || x->extra == nullptr || w->extra == nullptr || rope->extra == nullptr ||
++        w->ne[0] != x->ne[0] || w->ne[1] != 1 || w->ne[2] != 1 || w->ne[3] != 1 || w->nb[0] != ggml_element_size(w) ||
++        !ggml_is_contiguous_rows(x) || x->ne[0] % 4 != 0 || !ggml_are_same_shape(x, mul) ||
++        ggml_get_op_params_i32(rope, 2) != GGML_ROPE_TYPE_IMROPE) {
++        return false;
++    }
++    const int n_dims = ggml_get_op_params_i32(rope, 1), n_offs = ggml_get_op_params_i32(rope, 15);
++    int32_t sections[4];
++    memcpy(&sections, (const int32_t *) rope->op_params + 11, sizeof(sections));
++    if (n_dims <= 0 || n_dims % 2 != 0 || n_offs < 0 || n_offs + n_dims > (int) rope->ne[0] ||
++        sections[0] + sections[1] + sections[2] + sections[3] <= 0 ||
++        !ggml_is_contiguous(rope) || rope->nb[0] != sizeof(float) ||
++        rope->src[1] == nullptr || rope->src[1]->type != GGML_TYPE_I32 || !ggml_is_contiguous(rope->src[1]) ||
++        rope->src[1]->extra == nullptr ||
++        (rope->src[2] != nullptr && (rope->src[2]->type != GGML_TYPE_F32 || !ggml_is_contiguous_rows(rope->src[2])))) {
++        ggml_cl_fuse_why("r5a_norm_rope", i, "not the rotation patch 0074's kernel takes");
++        return false;
++    }
++    return true;
++}
++
+ // the node loop asks at every node that computes: true when node i is done (launched here, or left to a later node)
+ static bool ggml_cl_r5a_node(ggml_backend_t backend, const ggml_cgraph * cgraph, int i) {
+     ggml_backend_opencl_context * ctx = (ggml_backend_opencl_context *) backend->context;
+@@ -19321,6 +19361,17 @@ static bool ggml_cl_r5a_node(ggml_backend_t backend, const ggml_cgraph * cgraph,
+             }
+             return false;
+         }
++        case GGML_OP_RMS_NORM: {
++            if (ggml_cl_r5a_can_norm_rope(ctx, cgraph, i)) {
++                ggml_opencl_op_rms_norm_rope_fused(backend, cgraph->nodes[i], cgraph->nodes[i + 1], cgraph->nodes[i + 3]);
++                ggml_cl_r5a_mark(ctx, cgraph, i + 1);
++                ggml_cl_r5a_mark(ctx, cgraph, i + 3);
++                if (ggml_cl_fuse_debug()) { GGML_LOG_INFO("ggml_opencl: fuse=r5a_norm_rope node=%d n=%d\n", i, (int) node->ne[0]); }
++                ggml_cl_ftrace_fused(ctx, i, i + 3, "r5a_norm_rope");
++                return true;
++            }
++            return false;
++        }
+         case GGML_OP_FILL: {
+             if (ggml_cl_r5a_can_idx_pad(ctx, cgraph, i)) {
+                 ggml_cl_r5a_idx_pad(ctx, cgraph, i);
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 0939d1b..05fc9ad 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -3188,6 +3188,18 @@ struct test_r5a_attn_glue : public test_case {
+             ggml_tensor * gate = ggml_view_3d(ctx, qf, hd, nh, 1, sizeof(float)*hd*2, sizeof(float)*hd*2*nh, sizeof(float)*hd);
+             gate = ggml_cont_2d(ctx, gate, hd*nh, 1);
+             out = ggml_mul(ctx, cur, ggml_sigmoid(ctx, gate));
++        } else if (mode == 5) {
++            // the pooled indexer key: norm, weight, a reshape that changes nothing, the interleaved M-RoPE
++            ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, r);
++            ggml_set_name(x, "x");
++            ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
++            ggml_set_name(w, "w");
++            ggml_tensor * pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4);
++            ggml_set_name(pos, "pos");
++            ggml_tensor * cur = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w);
++            cur = ggml_reshape_3d(ctx, cur, n, r, 1);
++            int sections[4] = { (int) n/3, (int) n/3, (int) n/3, 0 };
++            out = ggml_rope_multi(ctx, cur, pos, nullptr, (int) n, sections, GGML_ROPE_TYPE_IMROPE, 0, 10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+         } else if (mode == 2) {
+             ggml_tensor * k_raw = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, 1);
+             ggml_set_name(k_raw, "x");
+@@ -3253,6 +3265,9 @@ struct test_r5a_attn_glue : public test_case {
+                 ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
+             } else if (t->type == GGML_TYPE_I64) {
+                 ggml_backend_tensor_set(t, rows.data(), 0, ggml_nelements(t) * sizeof(int64_t));
++            } else if (strcmp(t->name, "pos") == 0) {
++                const int32_t pos[4] = { 4095, 17, 3, 0 };
++                ggml_backend_tensor_set(t, pos, 0, sizeof(pos));
+             } else if (t->type == GGML_TYPE_I32) {
+                 std::vector<int32_t> r32(rows.begin(), rows.begin() + ggml_nelements(t));
+                 ggml_backend_tensor_set(t, r32.data(), 0, r32.size() * sizeof(int32_t));
+@@ -17960,6 +17975,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F32, 256, 16, 256));
+     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F32, 64, 8, 64));
+     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F32, 64, 64, 64));
++    test_cases.emplace_back(new test_r5a_attn_glue(5, 128, 1));
+     test_cases.emplace_back(new test_r5a_attn_glue(0, 256, 2));
+     test_cases.emplace_back(new test_r5a_attn_glue(0, 64, 8));
+     test_cases.emplace_back(new test_r5a_attn_glue(1, 64, 64));
+-- 
+2.39.5
+

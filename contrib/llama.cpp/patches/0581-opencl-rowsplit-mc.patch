@@ -1,0 +1,293 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Thu, 17 Dec 2026 21:47:22 +0100
+Subject: [PATCH 62] opencl: the multi-column product of a K-splitting one-column form
+
+A one-column q8_0 product of a few rows and a wide K splits K inside the work-group (rowsplit, two slices and
+up). Its multi-column form is kernel_mul_mv_q8_0_f32_rowsplit_mc: a work-group owns the same 4 rows, its
+sub-groups one K slice each, for the multi-column kernel's column window; the slice sums of a column meet in
+local memory and are added in slice order, so per (row, column) the operations and their order are the
+rowsplit kernel's.
+
+GGML_OPENCL_MV_Q8_ROWSPLIT_MC (default off, =1 enables) takes it when the one-column path would split at 2
+slices or more; with GGML_OPENCL_MV_Q8_FLAT_MC_CHECK=1 the compare's reference is the rowsplit kernel a
+column. The sums are the rowsplit kernel's by construction, but that identity is recorded at the kernel and
+not on the served path (no KL or greedy-token row), so the switch stays off.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp               |   94 +++++++++++++++++-
+ .../ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl    |  103 ++++++++++++++++++++
+ 2 files changed, 191 insertions(+), 6 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 6b413b7..d76c991 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -2257,6 +2257,12 @@ struct ggml_backend_opencl_context {
+     int mv_q8_flat_mc = 0, mv_q8_flat_mc_grf = 1, mv_q8_flat_mc_check = 0;
+     std::string mv_q8_flat_src, mv_q8_flat_opts;
+     std::map<int, cl_kernel> mv_q8_flat_mc_kernels;   // key: columns * 2 + block-read build
++    // df2: GGML_OPENCL_MV_Q8_ROWSPLIT_MC (default 0; =1, with _FLAT_MC): a product whose one-column form sums K in slices
++    // (ggml_cl_mv_short_slices >= 2) runs kernel_mul_mv_q8_0_f32_rowsplit_mc at that slice count: the sums of
++    // the ONE-COLUMN path per column (kernel_mul_mv_q8_0_f32_rowsplit), not the per-column flat kernel's.
++    // With _FLAT_MC_CHECK=1 the reference of the compare is the rowsplit kernel a column.
++    int mv_q8_rowsplit_mc = 0;
++    std::map<int, cl_kernel> mv_q8_rowsplit_mc_kernels;
+     long mv_q8_flat_mc_n = 0, mv_q8_flat_mc_checked = 0, mv_q8_flat_mc_bad = 0;
+     // round 3: the expert matvec's second build (GGML_OPENCL_KQ_ID_NSG sub-groups a work-group,
+     // GGML_OPENCL_KQ_ID_BLOCKREAD=1 block reads): Q4_K, Q5_K, Q6_K; null without the knobs
+@@ -7032,6 +7038,9 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+             if (const char * e = getenv("GGML_OPENCL_MV_Q8_FLAT_MC_CHECK")) {
+                 backend_ctx->mv_q8_flat_mc_check = atoi(e);
+             }
++            if (const char * e = getenv("GGML_OPENCL_MV_Q8_ROWSPLIT_MC")) {
++                backend_ctx->mv_q8_rowsplit_mc = atoi(e);
++            }
+             if (backend_ctx->mv_q8_flat_mc > 0) {
+                 backend_ctx->mv_q8_flat_src  = kernel_src;
+                 backend_ctx->mv_q8_flat_opts = q8f_opts;
+@@ -54257,6 +54266,8 @@ static cl_kernel ggml_cl_mv_q8_flat_mc_kernel(ggml_backend_opencl_context * back
+         if (err != CL_SUCCESS) {
+             k = nullptr;
+         }
++        cl_kernel k2 = clCreateKernel(prog, "kernel_mul_mv_q8_0_f32_rowsplit_mc", &err);
++        backend_ctx->mv_q8_rowsplit_mc_kernels[key] = err == CL_SUCCESS ? k2 : nullptr;
+         CL_CHECK(clReleaseProgram(prog));
+     }
+     GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT type=q8_0 path=flat-mc cols=%d blockread=%d built=%d\n", nc, br ? 1 : 0, k != nullptr);
+@@ -57827,14 +57838,65 @@ static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * sr
+                 const bool br  = (backend_ctx->mv_q8_br & 1) != 0 && backend_ctx->kernel_mul_mv_q8_0_f32_flat_br != nullptr && ne00 % 128 == 0;
+                 const int  cap = backend_ctx->mv_q8_flat_mc;
+                 const int  nsg = backend_ctx->mv_q8_flat_nsg;
++                // the one-column form's K slices; rowsplit_mc takes whole 4-block steps a slice
++                int nsl = 1;
++                if (backend_ctx->mv_q8_rowsplit_mc != 0 && src0->view_offs == 0 && ggml_is_contiguous(src0) &&
++                    nb01 % ggml_type_size(GGML_TYPE_Q8_0) == 0 && backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit != nullptr) {
++                    nsl = ggml_cl_mv_short_slices(backend_ctx, ne00, ne01);
++                    const int nblk = ne00 / 32;
++                    if (nsl < 2 || nsl > 64 || nblk % nsl != 0 || (nblk / nsl) % 4 != 0 || (size_t) 16 * nsl > backend_ctx->max_workgroup_size) {
++                        nsl = 1;
++                    }
++                }
++                const int nb_row_mc   = (int) (nb01 / ggml_type_size(GGML_TYPE_Q8_0));
++                const int nb_slice_mc = (ne00 / 32) / nsl;
++                const int ngroups_mc  = (ne01 + 3) / 4;
+                 bool ok = true;
+                 for (int c0 = 0; c0 < ne11 && ok; c0 += cap) {
+                     ok = ggml_cl_mv_q8_flat_mc_kernel(backend_ctx, std::min(cap, ne11 - c0), br) != nullptr;
++                    if (ok && nsl >= 2) {
++                        ok = backend_ctx->mv_q8_rowsplit_mc_kernels[std::min(cap, ne11 - c0) * 2 + (br ? 1 : 0)] != nullptr;
++                    }
+                 }
+                 if (ok) {
+                     const size_t nout = (size_t) ne0 * (size_t) ne1;
+                     std::vector<float> ref, got;
+-                    if (backend_ctx->mv_q8_flat_mc_check != 0) {
++                    if (backend_ctx->mv_q8_flat_mc_check != 0 && nsl >= 2) {
++                        // the rowsplit kernel a column at the same slice count (the one-column form)
++                        cl_kernel kw = ((backend_ctx->mv_q8_br & 2) != 0 && backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_br != nullptr && ne00 % 128 == 0)
++                                     ? backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit_br : backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit;
++                        int zero = 0; float one = 1.0f;
++                        for (int c = 0; c < ne11; ++c) {
++                            const cl_ulong off1 = offset1 + (cl_ulong) c * nb11;
++                            const cl_ulong offd = offsetd + (cl_ulong) c * (cl_ulong) ne0 * sizeof(float);
++                            CL_CHECK(clSetKernelArg(kw,  0, sizeof(cl_mem),   &extra0_q8_0->q));
++                            CL_CHECK(clSetKernelArg(kw,  1, sizeof(cl_mem),   &extra0_q8_0->d));
++                            CL_CHECK(clSetKernelArg(kw,  2, sizeof(cl_mem),   &extra1->data_device));
++                            CL_CHECK(clSetKernelArg(kw,  3, sizeof(cl_ulong), &off1));
++                            CL_CHECK(clSetKernelArg(kw,  4, sizeof(cl_mem),   &extrad->data_device));
++                            CL_CHECK(clSetKernelArg(kw,  5, sizeof(cl_ulong), &offd));
++                            CL_CHECK(clSetKernelArg(kw,  6, sizeof(int),      &zero));
++                            CL_CHECK(clSetKernelArg(kw,  7, sizeof(cl_mem),   &extrad->data_device));
++                            CL_CHECK(clSetKernelArg(kw,  8, sizeof(cl_ulong), &offd));
++                            CL_CHECK(clSetKernelArg(kw,  9, sizeof(int),      &ne01));
++                            CL_CHECK(clSetKernelArg(kw, 10, sizeof(int),      &nb_row_mc));
++                            CL_CHECK(clSetKernelArg(kw, 11, sizeof(int),      &nb_slice_mc));
++                            CL_CHECK(clSetKernelArg(kw, 12, sizeof(float),    &one));
++                            CL_CHECK(clSetKernelArg(kw, 13, sizeof(cl_mem),   &extrad->data_device));
++                            CL_CHECK(clSetKernelArg(kw, 14, sizeof(cl_ulong), &offd));
++                            CL_CHECK(clSetKernelArg(kw, 15, sizeof(int),      &zero));
++                            CL_CHECK(clSetKernelArg(kw, 16, sizeof(int),      &zero));
++                            CL_CHECK(clSetKernelArg(kw, 17, sizeof(cl_mem),   &extrad->data_device));
++                            CL_CHECK(clSetKernelArg(kw, 18, sizeof(cl_ulong), &offd));
++                            size_t wgws[2] = { (size_t) 16 * nsl, (size_t) ngroups_mc };
++                            size_t wlws[2] = { (size_t) 16 * nsl, 1 };
++                            backend_ctx->enqueue_ndrange_kernel(kw, 2, wgws, wlws, dst);
++                        }
++                        ref.resize(nout);
++                        got.assign(nout, std::numeric_limits<float>::quiet_NaN());
++                        CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, extrad->data_device, CL_TRUE, offsetd, nout * sizeof(float), ref.data(), 0, NULL, NULL));
++                        CL_CHECK(clEnqueueWriteBuffer(backend_ctx->queue, extrad->data_device, CL_TRUE, offsetd, nout * sizeof(float), got.data(), 0, NULL, NULL));
++                    } else if (backend_ctx->mv_q8_flat_mc_check != 0) {
+                         // the flat kernel a column, as the code below runs it
+                         cl_kernel kr = br ? backend_ctx->kernel_mul_mv_q8_0_f32_flat_br : backend_ctx->kernel_mul_mv_q8_0_f32_flat;
+                         int zero = 0;
+@@ -57875,6 +57937,24 @@ static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * sr
+                         cl_kernel km = ggml_cl_mv_q8_flat_mc_kernel(backend_ctx, nc, br);
+                         const cl_ulong off1 = offset1 + (cl_ulong) c0 * nb11;
+                         const cl_ulong offd = offsetd + (cl_ulong) c0 * (cl_ulong) ne0 * sizeof(float);
++                        if (nsl >= 2) {
++                            cl_kernel ks = backend_ctx->mv_q8_rowsplit_mc_kernels[nc * 2 + (br ? 1 : 0)];
++                            CL_CHECK(clSetKernelArg(ks,  0, sizeof(cl_mem),   &extra0_q8_0->q));
++                            CL_CHECK(clSetKernelArg(ks,  1, sizeof(cl_mem),   &extra0_q8_0->d));
++                            CL_CHECK(clSetKernelArg(ks,  2, sizeof(cl_mem),   &extra1->data_device));
++                            CL_CHECK(clSetKernelArg(ks,  3, sizeof(cl_ulong), &off1));
++                            CL_CHECK(clSetKernelArg(ks,  4, sizeof(cl_mem),   &extrad->data_device));
++                            CL_CHECK(clSetKernelArg(ks,  5, sizeof(cl_ulong), &offd));
++                            CL_CHECK(clSetKernelArg(ks,  6, sizeof(int),      &ne01));
++                            CL_CHECK(clSetKernelArg(ks,  7, sizeof(int),      &nb_row_mc));
++                            CL_CHECK(clSetKernelArg(ks,  8, sizeof(int),      &nb_slice_mc));
++                            CL_CHECK(clSetKernelArg(ks,  9, sizeof(cl_ulong), &nb11));
++                            CL_CHECK(clSetKernelArg(ks, 10, sizeof(int),      &ne0));
++                            size_t sgws[2] = { (size_t) 16 * nsl, (size_t) ngroups_mc };
++                            size_t slws[2] = { (size_t) 16 * nsl, 1 };
++                            backend_ctx->enqueue_ndrange_kernel(ks, 2, sgws, slws, dst);
++                            continue;
++                        }
+                         CL_CHECK(clSetKernelArg(km,  0, sizeof(cl_mem),   &extra0_q8_0->q));
+                         CL_CHECK(clSetKernelArg(km,  1, sizeof(cl_mem),   &extra0_q8_0->d));
+                         CL_CHECK(clSetKernelArg(km,  2, sizeof(cl_mem),   &extra1->data_device));
+@@ -57907,8 +57987,8 @@ static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * sr
+                         const long nchk = backend_ctx->mv_q8_flat_mc_checked;
+                         const bool pow10 = nchk == 1 || nchk == 10 || nchk == 100 || nchk == 1000 || nchk % 10000 == 0;
+                         if ((bad != 0 && backend_ctx->mv_q8_flat_mc_bad <= 20) || pow10) {
+-                            GGML_LOG_WARN("FLATMC-CHECK k=%d rows=%d cols=%d br=%d: %zu of %zu elements differ%s (first %zu: flat %.9g mc %.9g); products checked %ld, with a difference %ld\n",
+-                                          ne00, ne01, ne11, br ? 1 : 0, bad, nout, bad != 0 ? " RED" : "", first, (double) ref[first], (double) got[first],
++                            GGML_LOG_WARN("FLATMC-CHECK slices=%d k=%d rows=%d cols=%d br=%d: %zu of %zu elements differ%s (first %zu: flat %.9g mc %.9g); products checked %ld, with a difference %ld\n",
++                                          nsl, ne00, ne01, ne11, br ? 1 : 0, bad, nout, bad != 0 ? " RED" : "", first, (double) ref[first], (double) got[first],
+                                           nchk, backend_ctx->mv_q8_flat_mc_bad);
+                         }
+                     }
+@@ -61587,13 +61667,15 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
+         // df2: GGML_OPENCL_MOE_UNIQ_LOG=1 reads the expert ids of every node back and counts the distinct
+         // experts against the (row, expert) pairs, by row count. A measuring switch: it waits for the queue.
+         static const bool uniq_log = getenv("GGML_OPENCL_MOE_UNIQ_LOG") != nullptr && atoi(getenv("GGML_OPENCL_MOE_UNIQ_LOG")) != 0;
+-        if (uniq_log && src2->type == GGML_TYPE_I32 && ggml_is_contiguous(src2) && src2->ne[1] >= 1 && src2->ne[1] <= 16 &&
++        if (uniq_log && src2->type == GGML_TYPE_I32 && src2->nb[0] == sizeof(int32_t) && src2->ne[1] >= 1 && src2->ne[1] <= 16 &&
+             src2->ne[2] == 1 && src2->ne[3] == 1) {
+             static long nodes[17] = {0}, pairs[17] = {0}, uniq[17] = {0}, total = 0;
+             const ggml_tensor_extra_cl * e2 = (const ggml_tensor_extra_cl *) src2->extra;
+             std::vector<int32_t> ids((size_t) src2->ne[0] * src2->ne[1]);
+-            CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, e2->data_device, CL_TRUE, e2->offset + src2->view_offs,
+-                                         ids.size() * sizeof(int32_t), ids.data(), 0, NULL, NULL));
++            for (int64_t r = 0; r < src2->ne[1]; ++r) {
++                CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, e2->data_device, CL_TRUE, e2->offset + src2->view_offs + r * src2->nb[1],
++                                             src2->ne[0] * sizeof(int32_t), ids.data() + r * src2->ne[0], 0, NULL, NULL));
++            }
+             std::vector<int32_t> u(ids);
+             std::sort(u.begin(), u.end());
+             const long nu = (long) (std::unique(u.begin(), u.end()) - u.begin());
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl b/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl
+index 7091863..a398c0b 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl
+@@ -2578,4 +2578,107 @@ kernel void kernel_mul_mv_q8_0_f32_flat_mc(
+         }
+     }
+ }
++
++// The same for a product whose one-column form splits K inside the work-group (kernel_mul_mv_q8_0_f32_rowsplit:
++// few rows, a wide K): a work-group owns 4 rows, its sub-groups one K slice each, for FLAT_MC_NC columns; the
++// slice sums of a column meet in local memory and are added in slice order. Per (row, column) the operations
++// and their order are kernel_mul_mv_q8_0_f32_rowsplit's at the same slice count (no bias, no epilogue).
++REQD_SUBGROUP_SIZE_16
++kernel void kernel_mul_mv_q8_0_f32_rowsplit_mc(
++    global char * src0_q,
++    global half * src0_d,
++    global char * src1,
++    ulong         offset1,
++    global char * dst,
++    ulong         offsetd,
++    int           ne01,
++    int           nb_row,     // q8_0 blocks a weight row
++    int           nblocks,    // blocks a slice
++    ulong         nb11,
++    int           ne0
++) {
++    src1 = (global char*)((global char*)src1 + offset1);
++    dst  = (global char*)((global char*)dst  + offsetd);
++
++    const int sg  = get_sub_group_id();
++    const int nsg = get_num_sub_groups();
++    const int first_row = get_group_id(1) * N_R0_Q8_0;
++
++    // a row past the end is read as the last row and not written
++    const ulong r0 = (ulong) min(first_row + 0, ne01 - 1) * (ulong) nb_row;
++    const ulong r1 = (ulong) min(first_row + 1, ne01 - 1) * (ulong) nb_row;
++    const ulong r2 = (ulong) min(first_row + 2, ne01 - 1) * (ulong) nb_row;
++    const ulong r3 = (ulong) min(first_row + 3, ne01 - 1) * (ulong) nb_row;
++
++    const int b0 = sg * nblocks;
++    const int b1 = b0 + nblocks;
++
++    global float * y = (global float *) src1;
++    const ulong cs = nb11/sizeof(float);   // floats from a column to the next
++
++    const short ix = get_sub_group_local_id()/4;
++    const short il = get_sub_group_local_id()%4;
++
++    float4 sumf[FLAT_MC_NC];
++    float8 yl;
++    float8 qv0, qv1, qv2, qv3;
++    float  sumq;
++    #pragma unroll
++    for (int c = 0; c < FLAT_MC_NC; ++c) {
++        sumf[c] = 0.f;
++    }
++
++    Q8_STEPS(b0, b1) {
++        qv0 = Q8_QV(src0_q + r0 * QK8_0);
++        qv1 = Q8_QV(src0_q + r1 * QK8_0);
++        qv2 = Q8_QV(src0_q + r2 * QK8_0);
++        qv3 = Q8_QV(src0_q + r3 * QK8_0);
++        const float d0 = src0_d[r0 + ib];
++        const float d1 = src0_d[r1 + ib];
++        const float d2 = src0_d[r2 + ib];
++        const float d3 = src0_d[r3 + ib];
++
++        #pragma unroll
++        for (int c = 0; c < FLAT_MC_NC; ++c) {
++            yl = vload8(0, y + (ulong) c * cs + (ulong) ib * QK8_0 + il * NB_Q8_0);
++
++            MC_ROW(qv0, sumf[c].s0 += sumq*d0;)
++            MC_ROW(qv1, sumf[c].s1 += sumq*d1;)
++            MC_ROW(qv2, sumf[c].s2 += sumq*d2;)
++            MC_ROW(qv3, sumf[c].s3 += sumq*d3;)
++        }
++    }
++
++    local float4 part[RS_MAX_SG * FLAT_MC_NC];
++    #pragma unroll
++    for (int c = 0; c < FLAT_MC_NC; ++c) {
++        const float4 tot = (float4)(
++            sub_group_reduce_add(sumf[c].s0),
++            sub_group_reduce_add(sumf[c].s1),
++            sub_group_reduce_add(sumf[c].s2),
++            sub_group_reduce_add(sumf[c].s3)
++        );
++        if (get_sub_group_local_id() == 0) {
++            part[sg * FLAT_MC_NC + c] = tot;
++        }
++    }
++    barrier(CLK_LOCAL_MEM_FENCE);
++
++    if (get_local_id(0) == 0) {
++        for (int c = 0; c < FLAT_MC_NC; ++c) {
++            float4 acc = 0.f;
++            for (int k = 0; k < nsg; ++k) {
++                acc += part[k * FLAT_MC_NC + c];
++            }
++            global float * dst_f32 = (global float *) dst + (ulong) c * ne0;
++            const float o[4] = { acc.s0, acc.s1, acc.s2, acc.s3 };
++            for (int r = 0; r < 4; ++r) {
++                const int row = first_row + r;
++                if (row < ne01) {
++                    dst_f32[row] = o[r];
++                }
++            }
++        }
++    }
++}
+ #endif

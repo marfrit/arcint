@@ -1,0 +1,418 @@
+From a814f3e58b15e095e8bb072f57a06004e944e202 Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Thu, 17 Dec 2026 01:44:09 +0100
+Subject: [PATCH 53] opencl: F32 skinny GEMM tiles for the router and the shared-expert gate
+
+The F32 tiled GEMM serves the MoE router (K 2048, 256 output rows, 4096 columns) with four row tiles of 64 rows, so
+the activation matrix is read four times a launch, and the shared-expert gate (K 2048, one output row) with a
+64-row tile for a one-row product and a 64 B read run a column.
+
+The tile of mul_mm_f32_f32_l4_lm.cl is now a build-time shape. -DF32MM_BM=256 builds it a second time with one row
+tile over at most 256 output rows: 512 threads and the same 32 accumulators a thread as the base tile.
+-DF32MM_BN=32 -DF32MM_BK=64 builds it a third time for a one-row product: twice the work-groups and 256 B of a
+column read at a time instead of 64 B. Neither changes a cell's chain over k, the K slices or their sum, so both
+are bit-identical by construction.
+
+Both ship on: GGML_OPENCL_F32MM_BM and GGML_OPENCL_F32MM_GATE1 default to 1, and 0 is each one's kill switch
+(unset is on, a set variable is exactly what the caller asks).
+GGML_OPENCL_F32MM_CHECK=1 runs the base kernel on the same inputs into a scratch output and compares byte for byte,
+and F32MM-TAKEN names the site and the grid a launch.
+
+A byte count cannot tell a rounding difference from a wrong reference, so the check prints max_abs, max_rel and the
+number of differing values within 4 ulp against those larger, with a F32MM-CHECK-REF line carrying both launch
+geometries and the dst offset. GGML_OPENCL_F32MM_CHECK_ABORT=0 makes a difference report-only.
+
+The load loops stop at the tile extent as well as the tensor extent: a work-group wider than BM/LOAD_VEC_A threads
+staged the surplus threads' rows into the next local column block, so with BM 256 and 512 threads the wider tile
+wrote past its b buffer. The per-cell mad chain, its order and the tiles are unchanged; the ISA carries the same
+mad count in both builds.
+
+Test cases: MUL_MAT f32 x f32 at 256 x 4096 x 2048, the same at 1024 and 512 columns and 1 x 4096 x 2048, in the
+eval and the perf list (-p f32mm).
+
+Co-Authored-By: [$] qwenplan/deepseek-v4.1-flash
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp               | 215 ++++++++++++++++++---
+ .../ggml-opencl/kernels/mul_mm_f32_f32_l4_lm.cl    |  34 +++-
+ tests/test-backend-ops.cpp                         |  27 +++
+ 3 files changed, 252 insertions(+), 28 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 66e2a86..00801ac 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -1569,6 +1569,8 @@ struct ggml_backend_opencl_context {
+     cl_program program_mul_mv_id_mxfp4_f32;
+     cl_program program_mul_mv_id_mxfp4_f32_flat;
+     cl_program program_mul_mm_f32_f32_l4_lm;
++    cl_program program_mul_mm_f32_f32_l4_lm_bm;   // the same source built with BM 256 (GGML_OPENCL_F32MM_BM)
++    cl_program program_mul_mm_f32_f32_l4_lm_g1;   // and with BN 32, BK 64 (GGML_OPENCL_F32MM_GATE1)
+     cl_program program_mul_mm_f16_f32_l4_lm;
+     cl_program program_mul_mm_f16_f32_l4_lm_n8;
+     cl_program program_mul_mm_q8_0_f32_l4_lm;
+@@ -2533,6 +2535,13 @@ struct ggml_backend_opencl_context {
+     cl_kernel kernel_mul_mv_id_mxfp4_f32;
+     cl_kernel kernel_mul_mv_id_mxfp4_f32_flat;
+     cl_kernel kernel_mul_mm_f32_f32_l4_lm;
++    // F32 skinny GEMM builds of the same source: BM 256 for at most 256 output rows (one row tile, the activation
++    // read once) and BN 32 with BK 64 for a one-row product. nullptr: the base tile takes both.
++    cl_kernel kernel_mul_mm_f32_f32_l4_lm_bm = nullptr;
++    cl_kernel kernel_mul_mm_f32_f32_l4_lm_g1 = nullptr;
++    int f32mm_bm_wg = 0;   // work-items a work-group in those builds
++    int f32mm_g1_wg = 0;
++    int f32mm_g1_bn = 0;   // and the gate build's column tile
+     cl_kernel kernel_gemv_f32_f32_mc;  // multi-column (small-N) f32 GEMV for spec/MTP verify
+     cl_kernel kernel_gemv_f32_f32_splitk = nullptr;  // 0151: one column, few rows, K split over work-groups
+     cl_kernel kernel_gemv_f32_f32_splitk_batch = nullptr;   // 0178: the same, a token a batch slab
+@@ -7588,6 +7597,51 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+             }
+         }
+ 
++        // The router's and the shared-expert gate's tile, Intel only: the same source built a second and a third
++        // time with another tile. A program that does not build, or a kernel whose work-group limit is under the
++        // tile's thread count, leaves the base kernel in use (the launch site then keeps the base grid).
++        if (backend_ctx->gpu_family == INTEL) {
++            const char * bm_e = getenv("GGML_OPENCL_F32MM_BM");
++            const int    bm_v = bm_e != nullptr ? atoi(bm_e) : 1;   // unset is on; 0 is the kill switch
++            if (bm_v != 0) {
++                // BM 256, TM 4: 64 row threads x 8 column threads = 512 threads a work-group, 32 accumulators a
++                // thread, as the base tile
++                const std::string o = compile_opts + " -DF32MM_BM=256";
++                cl_program p = build_program_from_source(backend_ctx, kernel_src.c_str(), o, false);
++                cl_kernel kk = p != nullptr ? clCreateKernel(p, "kernel_mul_mm_f32_f32_l4_lm", &err) : nullptr;
++                if (kk == nullptr || backend_ctx->get_kernel_workgroup_size(kk) < 512) {
++                    if (kk != nullptr) CL_CHECK(clReleaseKernel(kk));
++                    if (p != nullptr) CL_CHECK(clReleaseProgram(p));
++                    GGML_LOG_WARN("ggml_opencl: F32 GEMM BM 256 not built, or not 512 threads a work-group; the base tile takes the 256-row products\n");
++                } else {
++                    backend_ctx->program_mul_mm_f32_f32_l4_lm_bm = p;
++                    backend_ctx->kernel_mul_mm_f32_f32_l4_lm_bm = kk;
++                    backend_ctx->f32mm_bm_wg = 512;
++                    GGML_LOG_INFO("ggml_opencl: F32 GEMM BM 256 (MUL_MAT, at most 256 rows) built\n");
++                }
++            }
++            const char * g1_e = getenv("GGML_OPENCL_F32MM_GATE1");
++            const int    g1_v = g1_e != nullptr ? atoi(g1_e) : 1;   // unset is on; 0 is the kill switch
++            if (g1_v != 0) {
++                // BN 32, BK 64, TM 4, TN 4: 16 row threads x 8 column threads = 128 threads a work-group, 16
++                // accumulators a thread, 24 KB of local memory (64*64 + 32*64 floats)
++                const std::string o = compile_opts + " -DF32MM_BN=32 -DF32MM_BK=64 -DF32MM_TM=4 -DF32MM_TN=4";
++                cl_program p = build_program_from_source(backend_ctx, kernel_src.c_str(), o, false);
++                cl_kernel kk = p != nullptr ? clCreateKernel(p, "kernel_mul_mm_f32_f32_l4_lm", &err) : nullptr;
++                if (kk == nullptr || backend_ctx->get_kernel_workgroup_size(kk) < 128) {
++                    if (kk != nullptr) CL_CHECK(clReleaseKernel(kk));
++                    if (p != nullptr) CL_CHECK(clReleaseProgram(p));
++                    GGML_LOG_WARN("ggml_opencl: F32 GEMM gate tile not built, or not 128 threads a work-group; the base tile takes the one-row products\n");
++                } else {
++                    backend_ctx->program_mul_mm_f32_f32_l4_lm_g1 = p;
++                    backend_ctx->kernel_mul_mm_f32_f32_l4_lm_g1 = kk;
++                    backend_ctx->f32mm_g1_wg = 128;
++                    backend_ctx->f32mm_g1_bn = 32;
++                    GGML_LOG_INFO("ggml_opencl: F32 GEMM gate tile (BN 32, BK 64, MUL_MAT, at most 64 rows) built\n");
++                }
++            }
++        }
++
+         GGML_LOG_CONT(".");
+     }
+ 
+@@ -53635,33 +53687,151 @@ static bool ggml_cl_mul_mat_f32_skinny(ggml_backend_t backend, const ggml_tensor
+     if (ks > 1) {
+         backend_ctx->prealloc_f32_splitk.allocate(backend_ctx->context, (size_t)ks * n_out * sizeof(float));
+     }
+-    cl_kernel k = backend_ctx->kernel_mul_mm_f32_f32_l4_lm;
++    // The two products of the prefill row's router pair have their own tile: at most 256 output rows take a BM 256
++    // build (one row tile, so the activation column slab is read once a launch instead of once a row tile), and a
++    // one-row product takes a BN 32 / BK 64 build (twice the work-groups, and 256 B of a column read at a time
++    // instead of 64 B). Both builds are the same source with another tile, so a cell's chain over k, the K slices and
++    // their sum are the base kernel's; the switches only choose which work-group computes a cell. Unset ships the
++    // tile on, a set variable is exactly what the caller asks, and 0 is the kill switch.
++    static const char * fbm_e = getenv("GGML_OPENCL_F32MM_BM");
++    static const char * fg1_e = getenv("GGML_OPENCL_F32MM_GATE1");
++    static const char * fchk_e = getenv("GGML_OPENCL_F32MM_CHECK");
++    static const int    fbm_v  = fbm_e  != nullptr ? atoi(fbm_e) : 1;   // unset is on; 0 is the kill switch
++    static const int    fg1_v  = fg1_e  != nullptr ? atoi(fg1_e) : 1;   // unset is on; 0 is the kill switch
++    static const bool   fbm_on  = fbm_v != 0;
++    static const bool   fg1_on  = fg1_v != 0;
++    static const bool   fchk_on = fchk_e != nullptr && atoi(fchk_e) != 0;
++    const bool bm256 = fbm_on && b_batches == 1 && ne01 > 64 && ne01 <= 256 && ne00 % 16 == 0 &&
++                       backend_ctx->kernel_mul_mm_f32_f32_l4_lm_bm != nullptr;
++    const bool gate1 = !bm256 && fg1_on && b_batches == 1 && ne01 <= 64 && kslice % 64 == 0 &&
++                       backend_ctx->kernel_mul_mm_f32_f32_l4_lm_g1 != nullptr;
++    const char * site = bm256 ? "bm256" : "gate1";
++    cl_kernel k = bm256 ? backend_ctx->kernel_mul_mm_f32_f32_l4_lm_bm :
++                  gate1 ? backend_ctx->kernel_mul_mm_f32_f32_l4_lm_g1 : backend_ctx->kernel_mul_mm_f32_f32_l4_lm;
++    const int row_tile = bm256 ? 256 : 64;
++    const int col_tile = gate1 ? backend_ctx->f32mm_g1_bn : 64;
++    const int lws_x    = gate1 ? backend_ctx->f32mm_g1_wg : (bm256 ? backend_ctx->f32mm_bm_wg : 128);
++    // read before the launch below clears it: only a slice sum can carry the bias, so a one-slice product is compared
++    const bool f32mm_bias = ks > 1 && backend_ctx->mm_bias_on && n_out == backend_ctx->mm_bias_n;
+     const int one = 1;
+     cl_ulong zero = 0;
+-    // batch b = slice b: A and B advance by kslice, the output by one slice
+-    CL_CHECK(clSetKernelArg(k,  0, sizeof(cl_mem),   &extra0->data_device));
+-    CL_CHECK(clSetKernelArg(k,  1, sizeof(cl_ulong), &offset0));
+-    CL_CHECK(clSetKernelArg(k,  2, sizeof(cl_mem),   &extra1->data_device));
+-    CL_CHECK(clSetKernelArg(k,  3, sizeof(cl_ulong), &offset1));
+-    CL_CHECK(clSetKernelArg(k,  4, sizeof(cl_mem),   ks == 1 ? &extrad->data_device : &backend_ctx->prealloc_f32_splitk.buffer));
+-    CL_CHECK(clSetKernelArg(k,  5, sizeof(cl_ulong), ks == 1 ? &offsetd : &zero));
+-    CL_CHECK(clSetKernelArg(k,  6, sizeof(int),      &kslice));   // ne00: K of one slice
+-    CL_CHECK(clSetKernelArg(k,  7, sizeof(int),      &ne01));
+-    CL_CHECK(clSetKernelArg(k,  8, sizeof(int),      &ks));       // ne02
+-    CL_CHECK(clSetKernelArg(k,  9, sizeof(int),      &ne11));
+-    CL_CHECK(clSetKernelArg(k, 10, sizeof(int),      &n_b));      // ne12: batches, or K slices
+-    CL_CHECK(clSetKernelArg(k, 11, sizeof(int),      &ne00));     // stride_a
+-    CL_CHECK(clSetKernelArg(k, 12, sizeof(int),      &ne00));     // stride_b
+-    CL_CHECK(clSetKernelArg(k, 13, sizeof(int),      &ne01));     // stride_d
+-    CL_CHECK(clSetKernelArg(k, 14, sizeof(int),      &kslice));   // batch_stride_a
+-    CL_CHECK(clSetKernelArg(k, 15, sizeof(int),      &bslc));     // batch_stride_b: a batch, or a slice
+-    CL_CHECK(clSetKernelArg(k, 16, sizeof(int),      &n_out));    // batch_stride_d
+-    CL_CHECK(clSetKernelArg(k, 17, sizeof(int),      &b_batches)); // r2
+-    CL_CHECK(clSetKernelArg(k, 18, sizeof(int),      &one));      // r3
+-    size_t gws[3] = { (size_t)CEIL_DIV(ne01, 64) * 128, (size_t)CEIL_DIV(ne11, 64), (size_t)ks * (size_t)b_batches };
+-    size_t lws[3] = { 128, 1, 1 };
++    // the same argument list for every build of the kernel: a slice of K, or one batch of a shared weight
++    auto set_mm_args = [&](cl_kernel kk, cl_mem dbuf, cl_ulong doff) {
++        // batch b = slice b: A and B advance by kslice, the output by one slice
++        CL_CHECK(clSetKernelArg(kk,  0, sizeof(cl_mem),   &extra0->data_device));
++        CL_CHECK(clSetKernelArg(kk,  1, sizeof(cl_ulong), &offset0));
++        CL_CHECK(clSetKernelArg(kk,  2, sizeof(cl_mem),   &extra1->data_device));
++        CL_CHECK(clSetKernelArg(kk,  3, sizeof(cl_ulong), &offset1));
++        CL_CHECK(clSetKernelArg(kk,  4, sizeof(cl_mem),   &dbuf));
++        CL_CHECK(clSetKernelArg(kk,  5, sizeof(cl_ulong), &doff));
++        CL_CHECK(clSetKernelArg(kk,  6, sizeof(int),      &kslice));   // ne00: K of one slice
++        CL_CHECK(clSetKernelArg(kk,  7, sizeof(int),      &ne01));
++        CL_CHECK(clSetKernelArg(kk,  8, sizeof(int),      &ks));       // ne02
++        CL_CHECK(clSetKernelArg(kk,  9, sizeof(int),      &ne11));
++        CL_CHECK(clSetKernelArg(kk, 10, sizeof(int),      &n_b));      // ne12: batches, or K slices
++        CL_CHECK(clSetKernelArg(kk, 11, sizeof(int),      &ne00));     // stride_a
++        CL_CHECK(clSetKernelArg(kk, 12, sizeof(int),      &ne00));     // stride_b
++        CL_CHECK(clSetKernelArg(kk, 13, sizeof(int),      &ne01));     // stride_d
++        CL_CHECK(clSetKernelArg(kk, 14, sizeof(int),      &kslice));   // batch_stride_a
++        CL_CHECK(clSetKernelArg(kk, 15, sizeof(int),      &bslc));     // batch_stride_b: a batch, or a slice
++        CL_CHECK(clSetKernelArg(kk, 16, sizeof(int),      &n_out));    // batch_stride_d
++        CL_CHECK(clSetKernelArg(kk, 17, sizeof(int),      &b_batches)); // r2
++        CL_CHECK(clSetKernelArg(kk, 18, sizeof(int),      &one));      // r3
++    };
++    set_mm_args(k, ks == 1 ? extrad->data_device : backend_ctx->prealloc_f32_splitk.buffer, ks == 1 ? offsetd : zero);
++    size_t gws[3] = { (size_t)CEIL_DIV(ne01, row_tile) * (size_t)lws_x, (size_t)CEIL_DIV(ne11, col_tile), (size_t)ks * (size_t)b_batches };
++    size_t lws[3] = { (size_t)lws_x, 1, 1 };
+     backend_ctx->enqueue_ndrange_kernel(k, 3, gws, lws, dst);
++    if (bm256 || gate1) {
++        GGML_LOG_WARN("F32MM-TAKEN site=%s rows=%d k=%d cols=%d grid=%dx%d ks=%d lws=%d\n", site, ne01, ne00, ne11,
++                      CEIL_DIV(ne01, row_tile), CEIL_DIV(ne11, col_tile), ks, lws_x);
++    }
++    // GGML_OPENCL_F32MM_CHECK=1: the base kernel on the same inputs with the base grid into a scratch output (and,
++    // with more than one K slice, the same slice sum), compared byte for byte against what the launch served. A
++    // check mode, not a timed one; a product with a fused bias is skipped and says so.
++    auto f32mm_check = [&](const char * s) {
++        if (!fchk_on) {
++            return;
++        }
++        // GGML_OPENCL_F32MM_CHECK_ABORT=0: report the numbers and carry on, so the caller's own cases still
++        // run in the same process (a difference is then a result, not the end of the run).
++        static const char * fab_env = getenv("GGML_OPENCL_F32MM_CHECK_ABORT");
++        static const bool   fab_on  = fab_env == nullptr || atoi(fab_env) != 0;
++        if (f32mm_bias) {
++            GGML_LOG_WARN("F32MM-CHECK site=%s rows=%d k=%d cols=%d skipped=1 (a bias is fused into this product)\n",
++                          s, ne01, ne00, ne11);
++            return;
++        }
++        const size_t dbytes = (size_t) n_out * sizeof(float);
++        cl_int err = CL_SUCCESS;
++        cl_mem d_m = clCreateBuffer(backend_ctx->context, CL_MEM_READ_WRITE, dbytes, NULL, &err);
++        CL_CHECK(err);
++        cl_kernel kb = backend_ctx->kernel_mul_mm_f32_f32_l4_lm;
++        set_mm_args(kb, ks == 1 ? d_m : backend_ctx->prealloc_f32_splitk.buffer, ks == 1 ? 0 : zero);
++        size_t bgws[3] = { (size_t)CEIL_DIV(ne01, 64) * 128, (size_t)CEIL_DIV(ne11, 64), (size_t)ks * (size_t)b_batches };
++        size_t blws[3] = { 128, 1, 1 };
++        CL_CHECK(clEnqueueNDRangeKernel(backend_ctx->queue, kb, 3, NULL, bgws, blws, 0, NULL, ggml_cl_ftrace_evp(backend_ctx)));
++        ggml_cl_ftrace_launch(backend_ctx, kb, nullptr);
++        if (ks > 1) {
++            cl_kernel kr = backend_ctx->kernel_sum_slices_f32;
++            cl_mem b_buf = extrad->data_device; cl_ulong b_off = offsetd; int b_h = 0;
++            CL_CHECK(clSetKernelArg(kr, 0, sizeof(cl_mem),   &backend_ctx->prealloc_f32_splitk.buffer));
++            CL_CHECK(clSetKernelArg(kr, 1, sizeof(cl_mem),   &d_m));
++            CL_CHECK(clSetKernelArg(kr, 2, sizeof(cl_ulong), &zero));
++            CL_CHECK(clSetKernelArg(kr, 3, sizeof(int),      &n_out));
++            CL_CHECK(clSetKernelArg(kr, 4, sizeof(int),      &ks));
++            CL_CHECK(clSetKernelArg(kr, 5, sizeof(cl_mem),   &b_buf));
++            CL_CHECK(clSetKernelArg(kr, 6, sizeof(cl_ulong), &b_off));
++            CL_CHECK(clSetKernelArg(kr, 7, sizeof(int),      &b_h));
++            size_t rgws[1] = { (size_t)CEIL_DIV(n_out, 64) * 64 };
++            size_t rlws[1] = { 64 };
++            CL_CHECK(clEnqueueNDRangeKernel(backend_ctx->queue, kr, 1, NULL, rgws, rlws, 0, NULL, ggml_cl_ftrace_evp(backend_ctx)));
++            ggml_cl_ftrace_launch(backend_ctx, kr, nullptr);
++        }
++        std::vector<char> va(dbytes), vb(dbytes);
++        CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, extrad->data_device, CL_TRUE, offsetd, dbytes, va.data(), 0, NULL, NULL));
++        CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, d_m, CL_TRUE, 0, dbytes, vb.data(), 0, NULL, NULL));
++        CL_CHECK(clReleaseMemObject(d_m));
++        size_t nd = 0, firstb = 0;
++        for (size_t x = 0; x < dbytes; ++x) {
++            if (va[x] != vb[x]) { if (nd == 0) { firstb = x; } nd++; }
++        }
++        // the magnitude, not only the count: a rounding/association difference is ulp-sized, a wrong
++        // reference or a wrong index is of the value's own size. ulp = the count of values within 4 ulp.
++        double max_abs = 0.0, max_rel = 0.0;
++        size_t nval = dbytes / sizeof(float), nulp = 0, nbig = 0;
++        for (size_t i = 0; i < nval; ++i) {
++            float a, b;
++            memcpy(&a, va.data() + i * sizeof(float), sizeof(float));
++            memcpy(&b, vb.data() + i * sizeof(float), sizeof(float));
++            const double d = fabs((double) a - (double) b);
++            const double m = fmax(fabs((double) a), fabs((double) b));
++            if (d > max_abs) { max_abs = d; }
++            const double rel = m > 0.0 ? d / m : 0.0;
++            if (rel > max_rel) { max_rel = rel; }
++            if (d != 0.0) {
++                // 4 ulp of the larger magnitude (float eps = 2^-24 relative, 4 ulp = 2^-22 relative)
++                if (rel <= 2.4e-7) { nulp++; } else { nbig++; }
++            }
++        }
++        GGML_LOG_WARN("F32MM-CHECK site=%s rows=%d k=%d cols=%d differ=%zu first=%zu bytes=%zu max_abs=%.9g max_rel=%.3g within4ulp=%zu larger=%zu values=%zu\n",
++                      s, ne01, ne00, ne11, nd, firstb, dbytes, max_abs, max_rel, nulp, nbig, nval);
++        GGML_LOG_WARN("F32MM-CHECK-REF site=%s served_offsetd=%llu served_grid=%dx%d served_lws=%d served_stride_d=%d | ref_offset=0 ref_grid=%dx%d ref_lws=%d ref_bytes=%zu round_trip_dst_offset=%zu\n",
++                      s, (unsigned long long) offsetd, CEIL_DIV(ne01, row_tile), CEIL_DIV(ne11, col_tile), lws_x, n_out,
++                      CEIL_DIV(ne01, 64), CEIL_DIV(ne11, 64), 128, dbytes, (size_t) offsetd);
++        if (nd != 0) {
++            GGML_LOG_ERROR("ggml_opencl: F32MM-CHECK site=%s: %zu of %zu bytes differ from the base kernel\n", s, nd, dbytes);
++            if (fab_on) {
++                GGML_ASSERT(0);
++            } else {
++                GGML_LOG_WARN("ggml_opencl: F32MM-CHECK site=%s: reporting only (GGML_OPENCL_F32MM_CHECK_ABORT=0), the run continues\n", s);
++            }
++        }
++    };
+     if (ks == 1) {
++        if (bm256 || gate1) {
++            f32mm_check(site);
++        }
+         return true;   // one slice: the tiled kernel's buffers were dst's own
+     }
+ 
+@@ -53682,6 +53848,9 @@ static bool ggml_cl_mul_mat_f32_skinny(ggml_backend_t backend, const ggml_tensor
+     size_t rgws[1] = { (size_t)CEIL_DIV(n_out, 64) * 64 };
+     size_t rlws[1] = { 64 };
+     backend_ctx->enqueue_ndrange_kernel(kr, 1, rgws, rlws, dst);
++    if (bm256 || gate1) {
++        f32mm_check(site);
++    }
+     return true;
+ }
+ 
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_l4_lm.cl b/ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_l4_lm.cl
+index 378c81a..c93e21c 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_l4_lm.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mm_f32_f32_l4_lm.cl
+@@ -3,11 +3,30 @@
+ #define LOAD_VEC_A 4
+ #define LOAD_VEC_B 4
+ 
+-#define BM 64
+-#define BN 64
+-#define BK 16
+-#define TM 4
+-#define TN 8
++// The tile is a build-time shape: one program is built per shape the dispatch needs, from this same text. Neither
++// the K block a thread walks nor a cell's chain over k depends on it; the tile only decides which thread computes
++// a cell and what a work-group stages in local memory.
++#ifndef F32MM_BM
++#define F32MM_BM 64
++#endif
++#ifndef F32MM_BN
++#define F32MM_BN 64
++#endif
++#ifndef F32MM_BK
++#define F32MM_BK 16
++#endif
++#ifndef F32MM_TM
++#define F32MM_TM 4
++#endif
++#ifndef F32MM_TN
++#define F32MM_TN 8
++#endif
++
++#define BM F32MM_BM
++#define BN F32MM_BN
++#define BK F32MM_BK
++#define TM F32MM_TM
++#define TN F32MM_TN
+ 
+ kernel void kernel_mul_mm_f32_f32_l4_lm(
+     global float4 * src0,
+@@ -79,6 +98,10 @@ kernel void kernel_mul_mm_f32_f32_l4_lm(
+ 
+     for (int block = 0; block < ne00; block += BK) {
+         for (int l = 0; l < BM; l += loadstride_a) {
++            // the tile's own extent, not only the tensor's: a work-group wider than BM/LOAD_VEC_A
++            // threads stages the surplus threads' rows into the next local column block (BM 256 with
++            // 512 threads leaves 256 threads of surplus in the b stage, which is narrower)
++            if (loadc_a + l >= BM) { continue; }
+             if (ir*BM + loadc_a + l < ne01) {
+                 const int idx = pos_a + (loadc_a + l) * stride_a / LOAD_VEC_A + loadr_a;
+                 buf_a[(loadr_a * LOAD_VEC_A + 0) * BM + loadc_a + l] = src0[idx].s0;
+@@ -94,6 +117,7 @@ kernel void kernel_mul_mm_f32_f32_l4_lm(
+         }
+ 
+         for (int l = 0; l < BN; l += loadstride_b) {
++            if (loadc_b + l >= BN) { continue; }
+             if (ic*BN + loadc_b + l < ne11) {
+                 const int idx = pos_b + (loadc_b + l) * stride_b / LOAD_VEC_B + loadr_b;
+                 buf_b[(loadr_b * LOAD_VEC_B + 0) * BN + loadc_b + l] = src1[idx].s0;
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index c5e1033..b96d19e 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -9751,6 +9751,18 @@ struct test_mul_mat_f32k16 : public test_mul_mat {
+     std::string vars() override { return test_mul_mat::vars() + ",f32k16=" + tag; }
+ };
+ 
++// The prefill row's F32 router pair: the MoE router (2,048 K, 256 output rows) and the shared-expert gate (2,048 K, one
++// output row), at the 4,096 columns the graph serves and the router at 1,024 and 512. CARD ONLY (on the CPU backend
++// they compare the CPU with itself). The tiles are on unless a start sets 0, so the eval list compares the fused bytes
++// with the variable unset (on) and with GGML_OPENCL_F32MM_BM=0 / GGML_OPENCL_F32MM_GATE1=0, the perf list times the two
++// arms of a row. The tag names the shape.
++struct test_mul_mat_f32mm : public test_mul_mat {
++    const char * tag;
++    test_mul_mat_f32mm(const char * tag, int64_t m, int64_t n, int64_t k)
++        : test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}), tag(tag) {}
++    std::string vars() override { return test_mul_mat::vars() + ",f32mm=" + tag; }
++};
++
+ // 0265 (T-K id2d): the 2D-block int8 expert GEMM's op cases, on the served unit's four expert projections.
+ // CARD ONLY: the id2d program, the pack kernel and kernel_moe_route_tiles live in the OpenCL backend; on the
+ // CPU backend these cases compare the CPU with itself and are green before and after the arm. The coordinator
+@@ -20174,6 +20186,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         }
+     }
+ 
++    // The prefill row's F32 router pair (test_mul_mat_f32mm): the MoE router 2,048 -> 256 at 4,096, 1,024 and 512
++    // columns, and the shared-expert gate 2,048 -> 1 at 4,096.
++    // CARD ONLY; select them with -p f32mm.
++    test_cases.emplace_back(new test_mul_mat_f32mm("router", 256, 4096, 2048));
++    test_cases.emplace_back(new test_mul_mat_f32mm("router", 256, 1024, 2048));
++    test_cases.emplace_back(new test_mul_mat_f32mm("router", 256,  512, 2048));
++    test_cases.emplace_back(new test_mul_mat_f32mm("gate",     1, 4096, 2048));
++
+     // 0441: F32 products of K = 16 (test_mul_mat_f32k16): Inkling 2 Mini's relative-position table at 1-5, 8 and
+     // 1,024 tokens, one and two of the kernel's 8-column groups over its 1,025 rows, and the rule's edges (256 rows
+     // taken, 255 not; 17 columns, a remainder of one; K = 32 not taken).
+@@ -22424,6 +22444,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+         }
+     }
+ 
++    // The prefill row's F32 router pair, before / after timing with GGML_OPENCL_F32MM_BM / _GATE1 unset (on) and 0:
++    // the router at 4,096, 1,024 and 512 columns and the gate at 4,096 (-p f32mm)
++    test_cases.emplace_back(new test_mul_mat_f32mm("router", 256, 4096, 2048));
++    test_cases.emplace_back(new test_mul_mat_f32mm("router", 256, 1024, 2048));
++    test_cases.emplace_back(new test_mul_mat_f32mm("router", 256,  512, 2048));
++    test_cases.emplace_back(new test_mul_mat_f32mm("gate",     1, 4096, 2048));
++
+     // 0441: Inkling 2 Mini's relative-position table (K = 16, 1,025 rows, 24 heads a token) at a decode step, a verify
+     // step of three drafts and a prompt batch, and one and two of the kernel's 8-column groups over the same rows,
+     // before / after timing with GGML_OPENCL_F32_K16=0 / unset (-p f32k16)
+-- 
+2.39.5
+

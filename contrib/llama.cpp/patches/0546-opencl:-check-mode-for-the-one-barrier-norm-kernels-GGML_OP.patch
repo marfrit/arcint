@@ -1,0 +1,181 @@
+From 0c04304da154a80769e56f2207a27fb524bdb0c4 Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Mon, 14 Dec 2026 00:10:46 +0100
+Subject: [PATCH 29] opencl: check mode for the one-barrier norm kernels (GGML_OPENCL_NORM_B1_CHECK)
+
+With the switch the build of today serves and the -DNORM_B1 build is a second program. At the three
+sites (norm * weight, the hyper-connection post norm, the q/k norm with rotation) the one-barrier
+kernel runs in front of the kernel of today into the same output; its output is read, the bytes of
+before are put back, and behind the launch of today the two outputs are compared. One LAMD-CHECK
+line a launch.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp | 86 +++++++++++++++++++++++++++++++++++-
+ 1 file changed, 85 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 8f94d91..f6b74a9 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -1608,6 +1608,8 @@ struct ggml_backend_opencl_context {
+     cl_kernel kernel_rms_norm_mul_add = nullptr;   // fused rms_norm(x)*w + b (residual)
+     cl_kernel kernel_ngpt_slerp = nullptr;         // Dory's nGPT residual update, 7 nodes in one (patch 0114)
+     cl_kernel kernel_rms_norm_mul_rope_multi = nullptr;   // fused rms_norm(x)*w then the interleaved M-RoPE (patch 0074)
++    // the -DNORM_B1 build's kernels beside today's (GGML_OPENCL_NORM_B1_CHECK=1 only)
++    cl_kernel kernel_rms_norm_mul_b1 = nullptr, kernel_hc_post_rms_norm_mul_b1 = nullptr, kernel_rms_norm_mul_rope_multi_b1 = nullptr;
+     cl_kernel kernel_l2_norm_f32;
+     cl_kernel kernel_group_norm, kernel_group_norm_mul_add;
+     cl_kernel kernel_diag_f32;
+@@ -7682,9 +7684,27 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+         const std::string kernel_src = read_file("rms_norm.cl");
+ #endif
+         // GGML_OPENCL_NORM_B1=1 (opt-in): the norm kernels exchange their sub-group sums behind one barrier (-DNORM_B1)
++        // GGML_OPENCL_NORM_B1_CHECK=1: today's build serves; the one-barrier build is a second program whose kernels
++        // run in front of today's at every site, into the same output, and the two outputs are compared
+         std::string rms_opts = compile_opts;
++        const bool norm_b1_chk = backend_ctx->gpu_family == INTEL && getenv("GGML_OPENCL_NORM_B1_CHECK") != nullptr && atoi(getenv("GGML_OPENCL_NORM_B1_CHECK")) != 0;
++        if (norm_b1_chk) {
++            cl_program bp = build_program_from_source_optional(backend_ctx, kernel_src.c_str(), compile_opts + " -DNORM_B1=1");
++            if (bp != nullptr) {
++                cl_int e1 = CL_SUCCESS, e2 = CL_SUCCESS, e3 = CL_SUCCESS;
++                backend_ctx->kernel_rms_norm_mul_b1            = clCreateKernel(bp, "kernel_rms_norm_mul", &e1);
++                backend_ctx->kernel_hc_post_rms_norm_mul_b1    = clCreateKernel(bp, "kernel_hc_post_rms_norm_mul", &e2);
++                backend_ctx->kernel_rms_norm_mul_rope_multi_b1 = clCreateKernel(bp, "kernel_rms_norm_mul_rope_multi_f32", &e3);
++                if (e1 != CL_SUCCESS) backend_ctx->kernel_rms_norm_mul_b1 = nullptr;
++                if (e2 != CL_SUCCESS) backend_ctx->kernel_hc_post_rms_norm_mul_b1 = nullptr;
++                if (e3 != CL_SUCCESS) backend_ctx->kernel_rms_norm_mul_rope_multi_b1 = nullptr;
++                CL_CHECK(clReleaseProgram(bp));
++            }
++            GGML_LOG_WARN("TAKEN src=opencl op=RMS_NORM path=norm_b1_check built=%d%d%d\n", backend_ctx->kernel_rms_norm_mul_b1 != nullptr ? 1 : 0,
++                          backend_ctx->kernel_hc_post_rms_norm_mul_b1 != nullptr ? 1 : 0, backend_ctx->kernel_rms_norm_mul_rope_multi_b1 != nullptr ? 1 : 0);
++        }
+         if (const char * e = getenv("GGML_OPENCL_NORM_B1")) {
+-            if (atoi(e) != 0 && backend_ctx->gpu_family == INTEL) {
++            if (atoi(e) != 0 && backend_ctx->gpu_family == INTEL && !norm_b1_chk) {
+                 rms_opts += " -DNORM_B1=1";
+                 GGML_LOG_WARN("TAKEN src=opencl op=RMS_NORM path=norm_b1\n");
+             }
+@@ -17408,6 +17428,42 @@ static void ggml_opencl_op_rms_norm_mul_add_fused(ggml_backend_t backend, ggml_t
+ // row's store and its reload by the next kernel are gone. The switch is off by
+ // default (GGML_OPENCL_FUSE_QK_NORM_ROPE=1); it is priced at the wall on both
+ // cards before a default.
++// GGML_OPENCL_NORM_B1_CHECK=1. A site sets the arguments of both kernels; in front of today's launch the
++// one-barrier kernel runs into the same output, its output is read, and the output's bytes of before are put back
++// (an input may lie on an output). Behind today's launch the output is read again and compared: one LAMD-CHECK
++// line a launch.
++struct ggml_cl_b1_region { cl_mem buf; cl_ulong off; size_t size; };
++static std::vector<std::vector<uint8_t>> ggml_cl_norm_b1_pre(ggml_backend_opencl_context * ctx, cl_kernel k_b1, cl_uint dim,
++                                                             const size_t * gws, const size_t * lws, const ggml_cl_b1_region * out, int n_out) {
++    std::vector<std::vector<uint8_t>> old((size_t) n_out), got((size_t) n_out);
++    for (int j = 0; j < n_out; j++) {
++        old[(size_t) j].resize(out[j].size);
++        got[(size_t) j].resize(out[j].size);
++        CL_CHECK(clEnqueueReadBuffer(ctx->queue, out[j].buf, CL_TRUE, out[j].off, out[j].size, old[(size_t) j].data(), 0, NULL, NULL));
++    }
++    CL_CHECK(clEnqueueNDRangeKernel(ctx->queue, k_b1, dim, NULL, gws, lws, 0, NULL, NULL));
++    for (int j = 0; j < n_out; j++) {
++        CL_CHECK(clEnqueueReadBuffer(ctx->queue, out[j].buf, CL_TRUE, out[j].off, out[j].size, got[(size_t) j].data(), 0, NULL, NULL));
++    }
++    for (int j = 0; j < n_out; j++) {
++        CL_CHECK(clEnqueueWriteBuffer(ctx->queue, out[j].buf, CL_TRUE, out[j].off, out[j].size, old[(size_t) j].data(), 0, NULL, NULL));
++    }
++    return got;
++}
++static void ggml_cl_norm_b1_post(ggml_backend_opencl_context * ctx, const char * site, const ggml_cl_b1_region * out, int n_out,
++                                 const std::vector<std::vector<uint8_t>> & got) {
++    size_t bad = 0, total = 0;
++    for (int j = 0; j < n_out; j++) {
++        std::vector<uint8_t> now(out[j].size);
++        CL_CHECK(clEnqueueReadBuffer(ctx->queue, out[j].buf, CL_TRUE, out[j].off, out[j].size, now.data(), 0, NULL, NULL));
++        for (size_t b = 0; b + 4 <= out[j].size; b += 4) {
++            bad += memcmp(&now[b], &got[(size_t) j][b], 4) != 0;
++            total++;
++        }
++    }
++    GGML_LOG_WARN("LAMD-CHECK lever=norm_b1.%s floats=%zu differing=%zu %s\n", site, total, bad, bad == 0 ? "GREEN" : "RED");
++}
++
+ static void ggml_opencl_op_rms_norm_rope_fused(ggml_backend_t backend, ggml_tensor * rms_norm_tensor,
+                                                ggml_tensor * mul_tensor, ggml_tensor * rope_tensor) {
+     GGML_ASSERT(rms_norm_tensor && mul_tensor && rope_tensor);
+@@ -17483,6 +17539,10 @@ static void ggml_opencl_op_rms_norm_rope_fused(ggml_backend_t backend, ggml_tens
+ 
+     const uint32_t opaque = 0;   // the compiler cannot regroup (x * scale) * w through it
+ 
++    const cl_kernel b1_today = kernel, b1_k = backend_ctx->kernel_rms_norm_mul_rope_multi_b1;
++    for (int b1_i = 0; b1_i < 2; b1_i++) {
++    kernel = b1_i == 0 ? b1_k : b1_today;
++    if (kernel == nullptr) { continue; }
+     CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),   &extra0->data_device));
+     CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_ulong), &offset0));
+     CL_CHECK(clSetKernelArg(kernel,  2, sizeof(cl_mem),   &extraw->data_device));
+@@ -17523,8 +17583,13 @@ static void ggml_opencl_op_rms_norm_rope_fused(ggml_backend_t backend, ggml_tens
+     CL_CHECK(clSetKernelArg(kernel, 37, sizeof(float),    &eps));
+     CL_CHECK(clSetKernelArg(kernel, 38, sizeof(uint32_t), &opaque));
+     CL_CHECK(clSetKernelArg(kernel, 39, sizeof(float)*sgs, NULL));
++    }
+ 
++    const ggml_cl_b1_region b1_out[1] = { { extrad->data_device, offsetd, ggml_nbytes(dst) } };
++    std::vector<std::vector<uint8_t>> b1_got;
++    if (b1_k != nullptr) { b1_got = ggml_cl_norm_b1_pre(backend_ctx, b1_k, 3, global_work_size, local_work_size, b1_out, 1); }
+     backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
++    if (b1_k != nullptr) { ggml_cl_norm_b1_post(backend_ctx, "norm_rope", b1_out, 1, b1_got); }
+ }
+ 
+ // llama.cpp's MoE routing (build_moe_ffn, softmax gating, normalized weights):
+@@ -18727,6 +18792,10 @@ static void ggml_cl_hc_post_norm_fused(ggml_backend_t backend, ggml_cgraph * cgr
+         nth = MIN(nth, n_embd);
+     }
+     if (ggml_cl_fuse_debug()) { GGML_LOG_INFO("ggml_opencl: hc_post_norm_form=%s n_embd=%d\n", rows ? "rows" : "one", n_embd); }
++    const cl_kernel b1_today = k, b1_k = rows ? backend_ctx->kernel_hc_post_rms_norm_mul_b1 : nullptr;
++    for (int b1_i = 0; b1_i < 2; b1_i++) {
++    k = b1_i == 0 ? b1_k : b1_today;
++    if (k == nullptr) { continue; }
+     int arg = 0;
+     CL_CHECK(clSetKernelArg(k, arg++, sizeof(cl_mem),   &bx));
+     CL_CHECK(clSetKernelArg(k, arg++, sizeof(cl_ulong), &ox));
+@@ -18748,8 +18817,14 @@ static void ggml_cl_hc_post_norm_fused(ggml_backend_t backend, ggml_cgraph * cgr
+     CL_CHECK(clSetKernelArg(k, arg++, sizeof(float),    &s2));
+     GGML_UNUSED(hc);
+     CL_CHECK(clSetKernelArg(k, arg++, sizeof(float) * 4 * 32, nullptr));
++    }
+     size_t gws[1] = { (size_t) (rows ? 4 * nth : nth) }, lws[1] = { (size_t) nth };
++    // the rows form: four streams of n_embd floats, the combined ones and the normed ones
++    const ggml_cl_b1_region b1_out[2] = { { bc, oc, (size_t) 4 * (size_t) n_embd * sizeof(float) }, { bd, od, (size_t) 4 * (size_t) n_embd * sizeof(float) } };
++    std::vector<std::vector<uint8_t>> b1_got;
++    if (b1_k != nullptr) { b1_got = ggml_cl_norm_b1_pre(backend_ctx, b1_k, 1, gws, lws, b1_out, 2); }
+     backend_ctx->enqueue_ndrange_kernel(k, 1, gws, lws, (ggml_tensor *) mu);
++    if (b1_k != nullptr) { ggml_cl_norm_b1_post(backend_ctx, "hc_post", b1_out, 2, b1_got); }
+ }
+ 
+ // MUL_MAT, MUL_MAT: two q8_0 products of the same f32 column, neighbours in the graph, weights of one shape
+@@ -35908,6 +35983,10 @@ static void ggml_opencl_op_rms_norm_fused(ggml_backend_t backend, ggml_tensor *
+     size_t global_work_size[] = {(size_t)ne01*nth, (size_t)ne02, (size_t)ne03};
+     size_t local_work_size[] = {(size_t)nth, 1, 1};
+ 
++    const cl_kernel b1_today = kernel, b1_k = backend_ctx->kernel_rms_norm_mul_b1;
++    for (int b1_i = 0; b1_i < 2; b1_i++) {
++    kernel = b1_i == 0 ? b1_k : b1_today;
++    if (kernel == nullptr) { continue; }
+     CL_CHECK(clSetKernelArg(kernel,  0, sizeof(cl_mem),        &extra0->data_device));
+     CL_CHECK(clSetKernelArg(kernel,  1, sizeof(cl_ulong),      &offset0));
+     CL_CHECK(clSetKernelArg(kernel,  2, sizeof(cl_mem),        &extra1->data_device));
+@@ -35933,8 +36012,13 @@ static void ggml_opencl_op_rms_norm_fused(ggml_backend_t backend, ggml_tensor *
+     CL_CHECK(clSetKernelArg(kernel, 22, sizeof(cl_ulong),      &nb3));
+     CL_CHECK(clSetKernelArg(kernel, 23, sizeof(float),         &eps));
+     CL_CHECK(clSetKernelArg(kernel, 24, sizeof(float)*sgs,     NULL));
++    }
+ 
++    const ggml_cl_b1_region b1_out[1] = { { extrad->data_device, offsetd, ggml_nbytes(dst) } };
++    std::vector<std::vector<uint8_t>> b1_got;
++    if (b1_k != nullptr) { b1_got = ggml_cl_norm_b1_pre(backend_ctx, b1_k, 3, global_work_size, local_work_size, b1_out, 1); }
+     backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
++    if (b1_k != nullptr) { ggml_cl_norm_b1_post(backend_ctx, "norm_mul", b1_out, 1, b1_got); }
+ }
+ 
+ static void ggml_opencl_op_norm_fused(ggml_backend_t backend, ggml_tensor * norm_tensor, ggml_tensor * mul_tensor, ggml_tensor * add_tensor) {
+-- 
+2.39.5
+

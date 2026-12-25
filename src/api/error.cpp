@@ -53,6 +53,21 @@ nlohmann::json context_overflow_truncated(int prompt_tokens, int n_ctx, int rese
     return body;
 }
 
+nlohmann::json embeddings_over_context(int n_tokens, int n_ctx) {
+    const int overflow = n_tokens - n_ctx;
+
+    nlohmann::json body = error_body(
+        log::format("an input of %d tokens is %d over the lane's %d: send a shorter input, or start "
+                    "the unit with a larger context (--n-ctx, or --lane-ctx on a unit with named "
+                    "lanes)",
+                    n_tokens, overflow, n_ctx),
+        "invalid_request_error", "context_length_exceeded", "input");
+    body["error"]["prompt_tokens"] = n_tokens;
+    body["error"]["n_ctx"]         = n_ctx;
+    body["error"]["overflow"]      = overflow;
+    return body;
+}
+
 nlohmann::json responses_error(std::string_view message, std::string_view type,
                                std::string_view code, std::string_view param) {
     // Same envelope as error_body, named separately so the chat path's bytes

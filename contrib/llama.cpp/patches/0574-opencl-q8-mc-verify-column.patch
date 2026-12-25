@@ -1,0 +1,313 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Thu, 17 Dec 2026 10:29:21 +0100
+Subject: [PATCH 55] opencl: the q8_0 flat product over 2..12 columns of a verify batch in one launch (GGML_OPENCL_MV_Q8_MC, off by default)
+
+A verify round multiplies one q8_0 weight by 2..12 activation columns (hc streams x tokens). The flat kernel
+takes a column a work-group, so the weight blocks are read once a column. kernel_mul_mv_q8_0_f32_flat_mc takes
+the same 4 output rows once and loops the columns inside the work-group: the per-column sums are the flat
+kernel's (the same per-lane order over K, the same sub-group reduce), the activation is read once a block, and
+the store is a column a float4 with the same bias add.
+
+GGML_OPENCL_MV_Q8_MC=1 (off by default) takes the site: 2..12 columns, one token and one hc stream set,
+contiguous f32 activation and destination, no view offset, and the flat or block-read flat kernel already
+chosen for the product. MC-SHAPE names the first site's shape once a process, MC-SITE every site it takes,
+MC-SITE-SUMMARY the count a graph, TAKEN one line a process.
+GGML_OPENCL_MV_Q8_MC_CHECK=1 runs the flat kernel behind the launch on the same inputs and compares the bytes.
+
+test-backend-ops carries the window's shapes (2, 3 and 12 columns, one column past the window) against the
+CPU product.
+
+Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp               |   77 ++++++++++++
+ .../ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl    |  130 ++++++++++++++++++++
+ tests/test-backend-ops.cpp                         |   14 ++
+ 3 files changed, 219 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 0219277..0b824e0 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -2192,7 +2192,7 @@ struct ggml_backend_opencl_context {
+     cl_kernel kernel_mul_mv_q6_K_f32;
+     cl_kernel kernel_mul_mv_q6_K_f32_flat;
+     cl_kernel kernel_mul_mv_mxfp4_f32, kernel_mul_mv_mxfp4_f32_flat;
+-    cl_kernel kernel_mul_mv_q8_0_f32, kernel_mul_mv_q8_0_f32_flat;
++    cl_kernel kernel_mul_mv_q8_0_f32, kernel_mul_mv_q8_0_f32_flat, kernel_mul_mv_q8_0_f32_flat_mc;
+     cl_kernel kernel_mul_mv_q8_0_f32_splitk = nullptr;  // 0151: one column, few rows, K split over work-groups
+     cl_kernel kernel_mul_mv_q8_0_f32_rowsplit = nullptr; // one column, a wide K, a few hundred rows: K split inside the work-group
+     cl_kernel kernel_mul_mv_q8_0_f32_rowsplit2 = nullptr; // two such products of one column in one launch (mv_pair)
+@@ -2271,6 +2271,8 @@ struct ggml_backend_opencl_context {
+     const char *        r5m_chk_name = "";
+     std::vector<float>  r5m_chk_ref;
+     long                r5m_chk_n = 0, r5m_chk_bad = 0;
++    // the verify-column sites: one MC-SITE line a call, a summary a graph, so the count is a number in the log
++    long                mc_sites = 0, mc_sites_graph = 0;
+     int kq_id_alt_nsg = 4;
+     int kq_id_alt_br = 0;
+     // the request of the node loop to the flat q8_0 arm: the DSV4_HC_PRE node the product feeds
+@@ -7059,6 +7061,11 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+         }
+ 
+         CL_CHECK((backend_ctx->kernel_mul_mv_q8_0_f32_flat = clCreateKernel(backend_ctx->program_mul_mv_q8_0_f32_flat, "kernel_mul_mv_q8_0_f32_flat", &err), err));
++        // kernel_mul_mv_q8_0_f32_flat_mc: the few-column verify form (GGML_OPENCL_MV_Q8_MC=1); null on a device
++        // whose program lacks it (the kernel is built for INTEL only)
++        backend_ctx->kernel_mul_mv_q8_0_f32_flat_mc = clCreateKernel(backend_ctx->program_mul_mv_q8_0_f32_flat,
++                                                                     "kernel_mul_mv_q8_0_f32_flat_mc", &err);
++        if (err != CL_SUCCESS) { backend_ctx->kernel_mul_mv_q8_0_f32_flat_mc = nullptr; }
+         // GGML_OPENCL_MV_Q8_FLAT_S32=1 (opt-in): the same product and launch with sub-groups of 32 lanes. With
+         // GGML_OPENCL_R5G_CHECK=1 every such product runs again on today's kernel and the outputs are compared.
+         if (backend_ctx->gpu_family == INTEL) {
+@@ -22675,6 +22682,10 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+     if (backend_ctx->r5m_chk_t != nullptr) {
+         ggml_cl_r5m_check_done(backend_ctx);   // a check whose site ends with the graph
+     }
++    if (backend_ctx->mc_sites_graph > 0) {
++        GGML_LOG_WARN("MC-SITE-SUMMARY graph_sites=%ld total=%ld\n", backend_ctx->mc_sites_graph, backend_ctx->mc_sites);
++        backend_ctx->mc_sites_graph = 0;
++    }
+ 
+     // once for each distinct (fused, in place, refused) a graph shows: the prompt's and the decode's
+     // graphs, and a later graph that refuses where an earlier one fused, each say so (at most 32 lines)
+@@ -56135,6 +56146,45 @@ static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * sr
+             ggml_cl_downgrade_mv(backend_ctx, src0, src1);
+             kernel = backend_ctx->kernel_mul_mv_q1_0_f32_flat;
+ 
++            // the verify form (GGML_OPENCL_MV_Q8_MC=1): one work-group takes its 4 output rows once and loops
++            // the 2..12 columns (hc streams x tokens), so the weight blocks are read once. It reads qv by gather (the flat
++            // kernel's bytes), so the per-column sums are the flat kernel's; GGML_OPENCL_MV_Q8_MC_CHECK=1 runs
++            // the flat kernel behind it and compares the bytes.
++            {
++                static const bool mc_on = [] { const char * e = getenv("GGML_OPENCL_MV_Q8_MC"); return e != nullptr && atoi(e) != 0; }();
++                if (mc_on) {
++                    // MC=1 only: the first q8 flat site's shape, so a fire-proof that finds no path names why
++                    static std::once_flag mc_shape;
++                    std::call_once(mc_shape, [&] { GGML_LOG_WARN("MC-SHAPE cols=%d ne12=%d ne13=%d ne02=%d ne03=%d src1t=%d dstt=%d s1off=%llu dstoff=%llu cont_s1=%d cont_dst=%d dstnb0=%zu nb11=%llu ne00=%lld ne01=%lld ne0=%lld name=%s stage=%d r5g_today=%d br=%d kernel_br=%d\n",
++                                                              (int) ne1, (int) ne12, (int) ne13, (int) ne02, (int) ne03, (int) src1t, (int) dst->type,
++                                                              (unsigned long long) src1->view_offs, (unsigned long long) dst->view_offs,
++                                                              (int) ggml_is_contiguous(src1), (int) ggml_is_contiguous(dst), dst->nb[0],
++                                                              (unsigned long long) nb11, (long long) ne00, (long long) ne01, (long long) ne0,
++                                                              src0->name[0] != '\x00' ? src0->name : "?",
++                                                              backend_ctx->shx2_stage, (int) backend_ctx->r5g_q8_today, (int) backend_ctx->mv_q8_br,
++                                                              (int) (backend_ctx->kernel_mul_mv_q8_0_f32_flat_br != nullptr)); });
++                }
++                if (mc_on && backend_ctx->kernel_mul_mv_q8_0_f32_flat_mc != nullptr &&
++                    (kernel == backend_ctx->kernel_mul_mv_q8_0_f32_flat ||
++                     kernel == backend_ctx->kernel_mul_mv_q8_0_f32_flat_br) && ne1 >= 2 && ne1 <= 12 &&
++                    ne12 == 1 && ne13 == 1 && ne02 == 1 && ne03 == 1 && src1t == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
++                    src0->view_offs == 0 && src1->view_offs == 0 && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
++                    // nb11 is src1's column stride, so it is K (ne00) floats, not the output row count
++                    // (ne0 = dst->ne[0]): the earlier ne0 spelling made this false for every flat site
++                    // (an 8192 x 260 tensor has nb11 32768 = K x 4 against ne0 260), so the mc path
++                    // could never fire.
++                    dst->nb[0] == sizeof(float) && nb11 == (ulong) ne00 * sizeof(float) &&
++                    backend_ctx->shx2_stage == 0 && !backend_ctx->r5g_q8_today) {
++                    kernel = backend_ctx->kernel_mul_mv_q8_0_f32_flat_mc;
++                    backend_ctx->mc_sites++;
++                    backend_ctx->mc_sites_graph++;
++                    GGML_LOG_WARN("MC-SITE #%ld cols=%d rows=%d k=%lld name=%s\n", backend_ctx->mc_sites, (int) ne1, (int) ne01, (long long) ne00,
++                                  src0->name[0] != '\x00' ? src0->name : "?");
++                    static std::once_flag mc_taken;
++                    std::call_once(mc_taken, [&] { GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT path=q8_mc cols=%d rows=%d (one line a process; MC-SITE counts the sites)\n", (int) ne1, (int) ne01); });
++                }
++            }
++
+             // nth0 - subgroup size
+             // nth1 - number of subgroups per workgroup
+             // ndst - number of output values per workgroup = output per subgroup * number of subgroups
+@@ -58219,7 +58269,30 @@ static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * sr
+             GGML_ASSERT(false && "not implemented");
+     }
+ 
+-    if (src0t == GGML_TYPE_Q4_0 || src0t == GGML_TYPE_MXFP4 ||
++    if (kernel == backend_ctx->kernel_mul_mv_q8_0_f32_flat_mc) {
++        // one WG takes 4 output rows and loops every column: x holds the row groups, one work-group per
++        // (rows, i12, i13); the columns are inside the kernel, so no column in the grid's y (a y of ne11
++        // would run the same 12-column pass once per column and write the same dst bytes several times).
++        // This branch is first: the row-group launch below takes every Q8_0 kernel.
++        size_t global_work_size[] = {(size_t)CEIL_DIV(ne01, ndst)*nth0*nth1, 1, (size_t)ne12*ne13};
++        size_t local_work_size[]  = {(size_t)nth0*nth1, 1, 1};
++        backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
++        static const bool mc_chk = [] { const char * e = getenv("GGML_OPENCL_MV_Q8_MC_CHECK"); return e != nullptr && atoi(e) != 0; }();
++        if (mc_chk) {
++            // read the mc result, then the q8_0 kernel today would run on the same args (one WG a column: the
++            // block-read build when MV_Q8_BLOCKREAD has it, else the plain flat), compare the bytes
++            ggml_cl_r5m_check_arm(backend_ctx, dst, 0, "q8_mc");
++            cl_kernel kref = ((backend_ctx->mv_q8_br & 1) != 0 && backend_ctx->kernel_mul_mv_q8_0_f32_flat_br != nullptr && ne00 % 128 == 0)
++                           ? backend_ctx->kernel_mul_mv_q8_0_f32_flat_br : backend_ctx->kernel_mul_mv_q8_0_f32_flat;
++            // the flat kernel's own geometry: a subgroup in x and the subgroups of a work-group in y, one
++            // column a y work-group. The mc local size is a whole work-group in x, so the flat kernel would
++            // read and write the columns past ne11 and leave the rows its narrowed grid misses.
++            size_t lref[] = {(size_t)nth0, (size_t)nth1, 1};
++            size_t gflat[] = {(size_t)CEIL_DIV(ne01, ndst)*nth0, (size_t)ne11*nth1, (size_t)ne12*ne13};
++            backend_ctx->enqueue_ndrange_kernel(kref, 3, gflat, lref, dst);
++            ggml_cl_r5m_check_done(backend_ctx);
++        }
++    } else if (src0t == GGML_TYPE_Q4_0 || src0t == GGML_TYPE_MXFP4 ||
+         src0t == GGML_TYPE_Q4_1 ||
+         src0t == GGML_TYPE_Q5_0 ||
+         src0t == GGML_TYPE_Q5_1 ||
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl b/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl
+index dc8295f..a48486e 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl
+@@ -2312,3 +2312,133 @@ kernel void kernel_mul_mv_q8_0_f32_hcpre_s32(
+     }
+ }
+ #endif
++
++// kernel_mul_mv_q8_0_f32_flat over the columns of a verify batch (2..12: hc streams x 2..4 tokens): one
++// work-group takes its 4 output rows ONCE and loops the columns, so every weight block is read once and dotted
++// with every column. The sums a column are the flat kernel's: the same per-lane order over K, the same
++// sub-group reduce, and qv is loaded once. Opt-in (GGML_OPENCL_MV_Q8_MC=1) until the check mode has shown
++// the columns byte-equal.
++#ifdef INTEL_GPU
++REQD_SUBGROUP_SIZE_16
++kernel void kernel_mul_mv_q8_0_f32_flat_mc(
++    global char * src0_q,
++    global half * src0_d,
++    global char * src1,
++    ulong         offset1,
++    global const float * bias,
++    ulong         offsetb,
++    int           has_bias,
++    global char * dst,
++    ulong         offsetd,
++    int           ne00,
++    int           ne01,
++    ulong         nb01,
++    ulong         nb02,
++    ulong         nb03,
++    int           ne12,
++    ulong         nb11,
++    ulong         nb12,
++    ulong         nb13,
++    int           ne0,
++    int           ne1,
++    int           r2,
++    int           r3
++) {
++    src1 = (global char*)((global char*)src1 + offset1);
++    dst  = (global char*)((global char*)dst  + offsetd);
++    global const float * bias_f32 = (global const float*)((global char*)bias + offsetb);
++    const int ncols = ne1;
++    const int nb = ne00/QK8_0;
++
++    int r0 = get_group_id(0);
++    int im = get_group_id(2);
++    int first_row = (r0*N_SG_FLAT + get_sub_group_id()) * N_R0_Q8_0;
++    if (first_row >= ne01) { return; }
++    uint i12 = im%ne12;
++    uint i13 = im/ne12;
++
++    global float * y = (global float *) (src1 + i12*nb12 + i13*nb13);
++    const ulong ycol = nb11 / sizeof(float);
++    uint offset_src0_base = first_row*nb01 + (i12/r2)*nb02 + (i13/r3)*nb03;
++    global char * ax0, * ax1, * ax2, * ax3;
++    global half * ad0, * ad1, * ad2, * ad3;
++    uint offset_src0;
++    offset_src0 = offset_src0_base + 0*nb01; offset_src0 = offset_src0/34;
++    ax0 = (global char *) ((global char *) src0_q + offset_src0*sizeof(char)*QK8_0);
++    ad0 = (global half *) ((global char *) src0_d + offset_src0*sizeof(half));
++    offset_src0 = offset_src0_base + 1*nb01; offset_src0 = offset_src0/34;
++    ax1 = (global char *) ((global char *) src0_q + offset_src0*sizeof(char)*QK8_0);
++    ad1 = (global half *) ((global char *) src0_d + offset_src0*sizeof(half));
++    offset_src0 = offset_src0_base + 2*nb01; offset_src0 = offset_src0/34;
++    ax2 = (global char *) ((global char *) src0_q + offset_src0*sizeof(char)*QK8_0);
++    ad2 = (global half *) ((global char *) src0_d + offset_src0*sizeof(half));
++    offset_src0 = offset_src0_base + 3*nb01; offset_src0 = offset_src0/34;
++    ax3 = (global char *) ((global char *) src0_q + offset_src0*sizeof(char)*QK8_0);
++    ad3 = (global half *) ((global char *) src0_d + offset_src0*sizeof(half));
++
++    const short ix = get_sub_group_local_id()/4;
++    const short il = get_sub_group_local_id()%4;
++
++    // sf[c].s0..s3 = the four rows' sums for column c; c beyond ncols stays zero and is never written
++    float4 sf[12];
++    for (int c = 0; c < 12; ++c) { sf[c] = (float4)(0.f, 0.f, 0.f, 0.f); }
++    float8 qv, yl;
++    float  sumq;
++
++    Q8_STEPS(0, nb) {
++        qv = Q8_QV(ax0);
++        for (int c = 0; c < 12; ++c) {
++            if (c >= ncols) { continue; }
++            yl = vload8(0, y + c*ycol + ix*QK8_0 + il*NB_Q8_0);
++            sumq = 0;
++            sumq += qv.s0*yl.s0; sumq += qv.s1*yl.s1; sumq += qv.s2*yl.s2; sumq += qv.s3*yl.s3;
++            sumq += qv.s4*yl.s4; sumq += qv.s5*yl.s5; sumq += qv.s6*yl.s6; sumq += qv.s7*yl.s7;
++            sf[c].s0 += sumq*ad0[ib];
++        }
++        qv = Q8_QV(ax1);
++        for (int c = 0; c < 12; ++c) {
++            if (c >= ncols) { continue; }
++            yl = vload8(0, y + c*ycol + ix*QK8_0 + il*NB_Q8_0);
++            sumq = 0;
++            sumq += qv.s0*yl.s0; sumq += qv.s1*yl.s1; sumq += qv.s2*yl.s2; sumq += qv.s3*yl.s3;
++            sumq += qv.s4*yl.s4; sumq += qv.s5*yl.s5; sumq += qv.s6*yl.s6; sumq += qv.s7*yl.s7;
++            sf[c].s1 += sumq*ad1[ib];
++        }
++        qv = Q8_QV(ax2);
++        for (int c = 0; c < 12; ++c) {
++            if (c >= ncols) { continue; }
++            yl = vload8(0, y + c*ycol + ix*QK8_0 + il*NB_Q8_0);
++            sumq = 0;
++            sumq += qv.s0*yl.s0; sumq += qv.s1*yl.s1; sumq += qv.s2*yl.s2; sumq += qv.s3*yl.s3;
++            sumq += qv.s4*yl.s4; sumq += qv.s5*yl.s5; sumq += qv.s6*yl.s6; sumq += qv.s7*yl.s7;
++            sf[c].s2 += sumq*ad2[ib];
++        }
++        qv = Q8_QV(ax3);
++        for (int c = 0; c < 12; ++c) {
++            if (c >= ncols) { continue; }
++            yl = vload8(0, y + c*ycol + ix*QK8_0 + il*NB_Q8_0);
++            sumq = 0;
++            sumq += qv.s0*yl.s0; sumq += qv.s1*yl.s1; sumq += qv.s2*yl.s2; sumq += qv.s3*yl.s3;
++            sumq += qv.s4*yl.s4; sumq += qv.s5*yl.s5; sumq += qv.s6*yl.s6; sumq += qv.s7*yl.s7;
++            sf[c].s3 += sumq*ad3[ib];
++        }
++    }
++
++    // every lane takes part in the sub-group reductions; only lane 0 writes (as the flat kernel does)
++    float4 tot[12];
++    for (int c = 0; c < ncols; ++c) {
++        tot[c] = (float4)(
++            sub_group_reduce_add(sf[c].s0), sub_group_reduce_add(sf[c].s1),
++            sub_group_reduce_add(sf[c].s2), sub_group_reduce_add(sf[c].s3));
++    }
++    if (get_sub_group_local_id() != 0) { return; }
++    for (int c = 0; c < ncols; ++c) {
++        global float * dst_c = (global float *) dst + (ulong)c*ne0 + first_row;
++        ulong bias_base = (ulong)c*ne0 + first_row;
++        if (first_row + 0 < ne01) dst_c[0] = has_bias ? tot[c].s0 + bias_f32[bias_base + 0] : tot[c].s0;
++        if (first_row + 1 < ne01) dst_c[1] = has_bias ? tot[c].s1 + bias_f32[bias_base + 1] : tot[c].s1;
++        if (first_row + 2 < ne01) dst_c[2] = has_bias ? tot[c].s2 + bias_f32[bias_base + 2] : tot[c].s2;
++        if (first_row + 3 < ne01) dst_c[3] = has_bias ? tot[c].s3 + bias_f32[bias_base + 3] : tot[c].s3;
++    }
++}
++#endif
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index d7b4588..3658d9a 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -18013,6 +18013,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     // expert matvec at one token, 8 of 16 experts, gate/up and down shapes (GGML_OPENCL_KQ_ID_NSG, GGML_OPENCL_KQ_ID_BLOCKREAD)
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8192, 1, 256, {1, 1}, {1, 1}));
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 12288, 1, 2048, {1, 1}, {1, 1}));
++    // the verify batch of a speculative decode: 2..12 columns of one weight, the shapes the few-column
++    // flat product takes; 3 is two tokens and one hc stream, 12 the upper bound of its column window.
++    // The reference is the CPU product of the same weights and columns.
++    for (int nv : {2, 3, 12}) {
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 260,  nv, 8192, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 512,  nv, 2048, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 64,   nv, 2048, {1, 1}, {1, 1}));
++        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8192, nv, 256,  {1, 1}, {1, 1}));
++    }
++    // one column past the window: the same weights keep the row-group kernel
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 260, 13, 8192, {1, 1}, {1, 1}));
++    // the wider verify of the other lane's shapes: 5 columns, and the 12288-row gate/up projection at 3
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8192,  5, 256,  {1, 1}, {1, 1}));
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 12288, 3, 2048, {1, 1}, {1, 1}));
+     // round 5 (lane M): the decode step's MoE layer whole (the model's three type pairs; IQ4_XS gate/up runs the
+     // three launches and takes the top-k quantize and the down + sum launch)
+     test_cases.emplace_back(new test_moe_layer_decode(GGML_TYPE_Q4_K,   GGML_TYPE_Q5_K, 32, 8, 2048, 512));

@@ -123,3 +123,20 @@ checklist's external line), `CMakeLists.txt` (cache variable, manifest),
 script, fake cells), `docs/release-checklist.md` and the DESIGN §5.1 span
 (regenerated), `docs/design-0.3.1-test-ladder.md` §3 (the "external
 dependency" paragraph superseded by this note).
+
+## 5. Addendum, 2026-12-18: the score is a report, not a gate
+
+Since the release gate moved to "the candidate against the last release" (2026-12-10,
+`docs/decisions/2026-12-10-answer-quality-release-gate.md`), both cells' `score` reference carries
+`"gate": "report"` in `tests/acceptance/cells.json`. The comparison still runs — a score below `gate_at` prints
+`REGRESSED … (report only, not a failure)` — but it no longer fails the cell, and with it no release: the cell
+is one greedy trajectory per cell, with no paired second arm (`run.py` invokes the external command once per cell;
+`cells.json` carries one `score` reference at one sample), and a fixed score on one trajectory was exactly what the
+decision retired. §1's "below `gate_at` is a regression (FAIL under `--cell`)" is therefore superseded for these two
+references; the metric channel, the manifest key and the missing-metric rule are unchanged (a cell that prints no
+score still fails).
+
+The answer-quality gate is `tests/acceptance/answers.py`: two arms, 10 runs each, interleaved, one shared seed a
+run and distinct seeds across runs, the best code block scored, one-sided Fisher exact, p < 0.05. Making those runs
+is this harness's job — the request script and the Lua scorer — which is why the decision on them is the tree's and
+the runs are not.

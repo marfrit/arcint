@@ -1,0 +1,979 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Mon, 21 Dec 2026 17:55:00 +0100
+Subject: [PATCH] opencl: two opt-in HC decode fusion launches
+
+The HC decode chain's combine and grouped norm run as two launches (the
+combine writes the streams and its inverse RMS through the norm) and the HC
+up projection, gated pre-mix and the next K-quant product's q8_1 activation
+run as two launches too. Both pairs are now one launch each, opt-in:
+
+- GGML_OPENCL_HC_POST_RINV=1: SIGMOID -> SCALE -> DSV4_HC_POST -> RMS_NORM ->
+  MUL on one token as kernel_hc_post_rinv, one work-group a stream, the
+  combined stream written before its barrier, the squared sum reduced in
+  kernel_rms_norm_mul's own lanes and sub-group slots, the inverse RMS folded
+  into the grouped norm (the row form's in-place overlap rule).
+- GGML_OPENCL_HC_PRE_Q8_1=1: the q8_0 up product, RESHAPE and DSV4_HC_PRE
+  followed by a K-quant matvec, as kernel_mul_mv_q8_0_f32_hcpre_q8_1: one
+  work-group a 32-value block of the mixed row, the pre-mix in the old hcpre
+  kernel's own block order and formula, then sub-group 0 quantizes that block
+  statement for statement as kernel_quantize_q8_1_sg (codes, residual codes,
+  both scales, the sum) into the kq_q8 buffers the matvec reads, SG16 only.
+
+Both ship off with a _CHECK=1 byte gate against the base launches
+(HCPOSTRINV-CHECK, HCPREQ8-CHECK, abort on a difference), a fusion catalogue
+row and an ftrace site with an exact-count cell, and test-backend-ops cases
+against the CPU reference. Host compile and the text cells pass; the card
+row is owed.
+
+Co-Authored-By: pi ds41-flash-mid <noreply@example.invalid>
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl-fusions.h b/ggml/src/ggml-opencl/ggml-opencl-fusions.h
+index 6d22428..ea99f36 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl-fusions.h
++++ b/ggml/src/ggml-opencl/ggml-opencl-fusions.h
+@@ -16,7 +16,7 @@
+ 
+ #include <cstdlib>
+ 
+-#define GGML_CL_FUSION_COUNT 33
++#define GGML_CL_FUSION_COUNT 35
+ 
+ struct ggml_cl_fusion_desc {
+     const char * name;
+@@ -52,6 +52,8 @@ struct ggml_cl_fusion_facts {
+     bool         off_mv_f16_pair, nok_mv_f16_pair;   // 0513: two F16 products of one column in one launch
+     int          fuse_gdn_conv;   // GGML_OPENCL_FUSE_GDN_CONV's mode: 0 off, 1 the conv alone, 2 with the q and k norms
+     bool         nok_gdn_conv_norm;   // the glue kernel of the one-token GDN layer is not built
++    bool         off_hc_post_rinv, nok_hc_post_rinv;       // 0598: the hc combine, inverse RMS and norm in one launch
++    bool         off_hc_pre_q8_1, nok_hc_pre_q8_1;         // 0598: the hc pre-mix with its q8_1 activation quantized
+ };
+ 
+ struct ggml_cl_fusion_verdict {
+@@ -95,6 +97,8 @@ static const ggml_cl_fusion_desc ggml_cl_fusion_descs[GGML_CL_FUSION_COUNT] = {
+     { "moe_gu", "[[\"MUL_MAT_ID\",\"MUL_MAT_ID\",\"SWIGLU\"]]", "GGML_OPENCL_FUSE_MOE_GU (default on; 0 turns it off)" },
+     { "mv_f16_pair", "[[\"MUL_MAT\",\"MUL_MAT\"]]", "GGML_OPENCL_FUSE_MV_F16_PAIR (default on; 0 turns it off)" },
+     { "gdn_conv_norm", "[[\"CONCAT\",\"CPY\",\"SSM_CONV\",\"SILU\",\"RMS_NORM\",\"SCALE\",\"RMS_NORM\",\"SCALE\"]]", "GGML_OPENCL_FUSE_GDN_CONV (default on; 0 turns it off; 1 takes the conv alone, the q and k norms stay out)" },
++    { "hc_post_rinv", "[[\"SIGMOID\",\"SCALE\",\"DSV4_HC_POST\",\"RMS_NORM\",\"MUL\"]]", "GGML_OPENCL_HC_POST_RINV (default off; 1 turns it on)" },
++    { "hc_pre_q8_1", "[[\"MUL_MAT\",\"RESHAPE\",\"DSV4_HC_PRE\"]]", "GGML_OPENCL_HC_PRE_Q8_1 (default off; 1 turns it on)" },
+ };
+ 
+ static inline const ggml_cl_fusion_desc * ggml_cl_fusion_table(void) {
+@@ -248,6 +252,14 @@ static inline ggml_cl_fusion_verdict ggml_cl_fusion_state(int id, const ggml_cl_
+                    !(f->fuse_0049 & 2)     ? "GGML_OPENCL_FUSE_0049 bit 2 clear" : nullptr;
+             down = f->nok_gdn_conv_norm ? "path=fallback reason=not-built what=gdn_conv_norm" : nullptr;
+             break;
++        case 33:  // hc_post_rinv: the hc combine and the inverse RMS of each stream
++            off  = f->off_hc_post_rinv ? "switched off by GGML_OPENCL_HC_POST_RINV (default off; 1 turns it on)" : nullptr;
++            down = f->nok_hc_post_rinv ? "path=fallback reason=not-built what=hc_post_rinv" : nullptr;
++            break;
++        case 34:  // hc_pre_q8_1: the hc pre-mix with its q8_1 activation quantized
++            off  = f->off_hc_pre_q8_1 ? "switched off by GGML_OPENCL_HC_PRE_Q8_1 (default off; 1 turns it on)" : nullptr;
++            down = f->nok_hc_pre_q8_1 ? "path=fallback reason=not-built what=hc_pre_q8_1" : nullptr;
++            break;
+         default:  // 5 norm_mul_add, 6 group_norm_mul_add, 13 rms_norm_mul: only GGML_OPENCL_DISABLE_FUSION
+             break;
+     }
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 59b8c06..8e80b6d 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -2245,7 +2245,9 @@ struct ggml_backend_opencl_context {
+     cl_kernel kernel_hc_post_rms_norm_mul_1wg = nullptr; // the same as one work-group (the normed streams over the inputs)
+     cl_kernel kernel_hc_post_rms_norm_mul = nullptr;     // the hc combine with the grouped RMS norm and its weight
+     cl_kernel kernel_hc_post_rms_norm_mul_t = nullptr;   // the same for a row block: a work-group a (stream, token)
++    cl_kernel kernel_hc_post_rinv = nullptr;            // 0598: the combine, inverse RMS and norm of a stream, opt-in
+     cl_kernel kernel_mul_mv_q8_0_f32_hcpre = nullptr;    // the hc up projection with the gated pre-mix in the launch
++    cl_kernel kernel_mul_mv_q8_0_f32_hcpre_q8_1 = nullptr; // 0598: the same and the mixed row as q8_1, opt-in
+     // round 3: the same kernels from the -DQ8_BR build (a row's codes by sub-group block reads); the bits of
+     // GGML_OPENCL_MV_Q8_BLOCKREAD that are on (1 flat, 2 rowsplit, 4 hcpre); the flat kernel's sub-groups a
+     // work-group (GGML_OPENCL_MV_Q8_FLAT_NSG); the most rows the rowsplit arm takes (GGML_OPENCL_MV_Q8_ROWSPLIT_MAXROWS)
+@@ -2350,6 +2352,11 @@ struct ggml_backend_opencl_context {
+     // the request of the node loop to the flat q8_0 arm: the DSV4_HC_PRE node the product feeds
+     bool mv_pre_on = false, mv_pre_used = false;
+     const ggml_tensor * mv_pre_node = nullptr;
++    // 0598: the hc pre-mix with its q8_1 activation, the node loop asks for the following K-quant product's tensor
++    bool mv_pre_q8_on = false, mv_pre_q8_used = false;
++    const ggml_tensor * mv_pre_q8_node = nullptr;
++    const ggml_tensor * mv_pre_q8_qx = nullptr;
++    int  mv_pre_q8_qn = 0;
+     // the hc mixer's down product with its scale and SiLU in the same launch (the rowsplit arm): the node
+     // loop sets the request before the product's dispatch, the arm that takes it says so
+     bool  mv_epi_on = false, mv_epi_used = false;
+@@ -7365,6 +7372,11 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+             if (err != CL_SUCCESS) {
+                 backend_ctx->kernel_mul_mv_q8_0_f32_hcpre = nullptr;
+             }
++            // 0598: optional, taken only with GGML_OPENCL_HC_PRE_Q8_1=1
++            backend_ctx->kernel_mul_mv_q8_0_f32_hcpre_q8_1 = clCreateKernel(backend_ctx->program_mul_mv_q8_0_f32_flat, "kernel_mul_mv_q8_0_f32_hcpre_q8_1", &err);
++            if (err != CL_SUCCESS) {
++                backend_ctx->kernel_mul_mv_q8_0_f32_hcpre_q8_1 = nullptr;
++            }
+         }
+         GGML_LOG_CONT(".");
+     }
+@@ -8300,6 +8312,11 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+             if (err != CL_SUCCESS) {
+                 backend_ctx->kernel_hc_post_rms_norm_mul_t = nullptr;
+             }
++            // 0598: optional, taken only with GGML_OPENCL_HC_POST_RINV=1
++            backend_ctx->kernel_hc_post_rinv = clCreateKernel(backend_ctx->program_rms_norm, "kernel_hc_post_rinv", &err);
++            if (err != CL_SUCCESS) {
++                backend_ctx->kernel_hc_post_rinv = nullptr;
++            }
+         }
+         CL_CHECK((backend_ctx->kernel_rms_norm_mul_add = clCreateKernel(backend_ctx->program_rms_norm, "kernel_rms_norm_mul_add", &err), err));
+         CL_CHECK((backend_ctx->kernel_rms_norm_mul_rope_multi = clCreateKernel(backend_ctx->program_rms_norm, "kernel_rms_norm_mul_rope_multi_f32", &err), err));
+@@ -19180,6 +19197,10 @@ static bool ggml_cl_fuse_env_on(const char * name) {
+     const char * e = getenv(name);
+     return e == nullptr || atoi(e) != 0;
+ }
++static bool ggml_cl_fuse_env_opt_in(const char * name) {
++    const char * e = getenv(name);
++    return e != nullptr && atoi(e) != 0;
++}
+ static bool ggml_cl_fuse_debug() {
+     static const bool on = [] { const char * e = getenv("GGML_OPENCL_FUSE_DEBUG"); return e != nullptr && atoi(e) != 0; }();
+     return on;
+@@ -19388,6 +19409,146 @@ static bool ggml_cl_hc_post_norm_rows_ok(const ggml_tensor * x, const ggml_tenso
+            (!ggml_cl_tensors_overlap(mu, res) || ggml_cl_same_start(mu, res));
+ }
+ 
++// 0598: SIGMOID -> SCALE -> DSV4_HC_POST -> RMS_NORM -> MUL on one token: the combine, its inverse RMS and the
++// grouped norm in one launch. Opt-in GGML_OPENCL_HC_POST_RINV=1 (default off).
++static bool ggml_opencl_can_fuse_hc_post_rinv(const ggml_backend_opencl_context * ctx, const ggml_cgraph * cgraph, int i,
++                                               float * s2, const ggml_tensor ** pf) {
++    static const bool on = [] { const char * e = getenv("GGML_OPENCL_HC_POST_RINV"); return e != nullptr && atoi(e) != 0; }();
++    if (!on || ctx->gpu_family != INTEL || ctx->kernel_hc_post_rinv == nullptr || i + 4 >= cgraph->n_nodes) {
++        return false;
++    }
++    ggml_tensor ** n = cgraph->nodes + i;
++    const ggml_tensor * sg = n[0], * sc = n[1], * po = n[2], * rn = n[3], * mu = n[4];
++    if (sg->op != GGML_OP_UNARY || ggml_get_unary_op(sg) != GGML_UNARY_OP_SIGMOID || sc->op != GGML_OP_SCALE ||
++        po->op != GGML_OP_DSV4_HC_POST || rn->op != GGML_OP_RMS_NORM || mu->op != GGML_OP_MUL) {
++        return false;
++    }
++    const ggml_tensor * raw = sg->src[0], * x = po->src[0], * res = po->src[1];
++    const int64_t n_embd = x->ne[0];
++    if (x->ne[1] != 1 || x->ne[2] != 1 || x->ne[3] != 1 ||
++        raw->type != GGML_TYPE_F32 || sg->type != GGML_TYPE_F32 || sc->type != GGML_TYPE_F32 || raw->nb[0] != sizeof(float) ||
++        !ggml_are_same_shape(sg, raw) || sc->src[0] != sg || !ggml_are_same_shape(sc, sg) ||
++        ((const float *) sc->op_params)[1] != 0.0f || po->src[2] != sc || po->src[3] != nullptr || x == sc || res == sc ||
++        raw->ne[0] != 4 || raw->ne[1] != 1 || raw->ne[2] != 1 || raw->ne[3] != 1 ||
++        x->type != GGML_TYPE_F32 || res->type != GGML_TYPE_F32 || po->type != GGML_TYPE_F32 ||
++        n_embd % 4 != 0 || !ggml_is_contiguous(x) || !ggml_is_contiguous(res) || !ggml_is_contiguous(po) ||
++        res->ne[0] != n_embd || res->ne[1] != 4 || res->ne[2] != 1 || res->ne[3] != 1 ||
++        po->ne[0] != n_embd || po->ne[1] != 4 || po->ne[2] != 1 || po->ne[3] != 1 ||
++        rn->src[0] != po || rn->type != GGML_TYPE_F32 || !ggml_are_same_shape(rn, po) ||
++        (mu->src[0] != rn && mu->src[1] != rn) || mu->type != GGML_TYPE_F32 || !ggml_are_same_shape(mu, po) ||
++        !ggml_is_contiguous(mu)) {
++        return false;
++    }
++    const ggml_tensor * f = mu->src[0] == rn ? mu->src[1] : mu->src[0];
++    if (f == rn || f->type != GGML_TYPE_F32 || !ggml_is_contiguous(f) || f->ne[0] != n_embd ||
++        (f->ne[1] != 4 && f->ne[1] != 1) || ggml_nelements(f) != n_embd * f->ne[1]) {
++        return false;
++    }
++    static const enum ggml_op ops[5] = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL };
++    const int outs[2] = { i + 2, i + 4 };
++    if (!ggml_can_fuse_subgraph(cgraph, i, 5, ops, outs, 2)) {
++        return false;
++    }
++    for (const ggml_tensor * t : { x, res, raw, f }) {
++        if (ggml_cl_tensors_overlap(po, t)) {
++            return false;
++        }
++    }
++    if (ggml_cl_tensors_overlap(po, mu) || ggml_cl_tensors_overlap(mu, f) ||
++        !ggml_cl_hc_post_norm_rows_ok(x, res, raw, mu)) {
++        return false;
++    }
++    const int maxwg = (int) ctx->get_kernel_workgroup_size(ctx->kernel_rms_norm_mul);
++    int nth = 32;
++    while (nth < (int) n_embd && nth < maxwg) {
++        nth *= 2;
++    }
++    nth = MIN(nth, maxwg);
++    nth = MIN(nth, (int) n_embd);
++    if (nth > 1024 || (size_t) nth > ctx->get_kernel_workgroup_size(ctx->kernel_hc_post_rinv)) {
++        return false;
++    }
++    memcpy(s2, (const float *) sc->op_params, sizeof(float));
++    *pf = f;
++    return true;
++}
++
++// 0598: MUL_MAT (q8_0 up) -> RESHAPE -> DSV4_HC_PRE and the next q8_1-quantizing product of the mixed row:
++// the pre-mix and the activation quantize in one launch (the quantizer's own two-term encoding).
++// GGML_OPENCL_HC_PRE_Q8_1=1 (default off).
++static bool ggml_opencl_can_fuse_hc_pre_q8_1(const ggml_backend_opencl_context * ctx, const ggml_cgraph * cgraph, int i,
++                                             const ggml_tensor ** pqx, int * pqn) {
++    static const bool on = [] { const char * e = getenv("GGML_OPENCL_HC_PRE_Q8_1"); return e != nullptr && atoi(e) != 0; }();
++    if (!on || ctx->gpu_family != INTEL || ctx->kernel_mul_mv_q8_0_f32_hcpre_q8_1 == nullptr ||
++        ctx->kernel_kq_quantize_q8_1 == nullptr || ctx->kq_quantize_sg != 16 || i + 4 >= cgraph->n_nodes ||
++        ctx->get_kernel_workgroup_size(ctx->kernel_mul_mv_q8_0_f32_hcpre_q8_1) < 512) {
++        return false;
++    }
++    ggml_tensor ** n = cgraph->nodes + i;
++    const ggml_tensor * mm = n[0], * rs = n[1], * pre = n[2];
++    if (mm->op != GGML_OP_MUL_MAT || rs->op != GGML_OP_RESHAPE || pre->op != GGML_OP_DSV4_HC_PRE) {
++        return false;
++    }
++    const ggml_tensor * xs = pre->src[0];
++    if (mm->src[0]->type != GGML_TYPE_Q8_0 || mm->src[1]->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 ||
++        ggml_get_src_scale(mm, 0) || ggml_get_src_scale(mm, 1) || mm->ne[1] != 1 || mm->ne[2] != 1 || mm->ne[3] != 1 ||
++        rs->src[0] != mm || pre->src[1] != rs || ggml_get_op_params_i32(pre, 1) == 0 ||
++        xs == rs || xs == mm || xs->type != GGML_TYPE_F32 || pre->type != GGML_TYPE_F32 ||
++        xs->ne[1] != 4 || xs->ne[2] != 1 || xs->ne[3] != 1 || !ggml_is_contiguous(xs) ||
++        rs->ne[0] != xs->ne[0] || rs->ne[1] != 4 || rs->ne[2] != 1 || mm->ne[0] != 4 * xs->ne[0] ||
++        pre->ne[0] != xs->ne[0] || ggml_nelements(pre) != xs->ne[0] || !ggml_is_contiguous(pre) ||
++        pre->ne[0] % 32 != 0 || ggml_nbytes(pre) != (size_t) pre->ne[0] * sizeof(float)) {
++        return false;
++    }
++    const int n_embd = (int) pre->ne[0];
++    static const enum ggml_op ops[3] = { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE };
++    const int outs[1] = { i + 2 };
++    if (!ggml_can_fuse_subgraph(cgraph, i, 3, ops, outs, 1)) {
++        return false;
++    }
++    const bool col_mirrored = ggml_cl_mv_col_mirror_mode() != 0 && ctx->mv_col_mirror_of == mm->src[1] &&
++                              ctx->mv_col_mirror != nullptr;
++    if ((ggml_cl_tensors_overlap(pre, mm->src[1]) && !col_mirrored) || ggml_cl_tensors_overlap(pre, xs)) {
++        return false;
++    }
++    // the quantize reads the whole mixed row; find the K-quantizer product that reads it, the first reader
++    // of the memory the mix lives in must be a q8_1 matvec whose column is that row (no rewrite in between)
++    const ggml_tensor * qx = nullptr;
++    int qj = -1;
++    for (int j = i + 3; j < cgraph->n_nodes && j <= i + 14; ++j) {
++        const ggml_tensor * c = cgraph->nodes[j];
++        if (c->op == GGML_OP_MUL_MAT && c->src[0] != nullptr && c->src[1] != nullptr &&
++            ggml_cl_kq_type_index(c->src[0]->type) >= 0 &&
++            c->src[0]->ne[0] == c->src[1]->ne[0] && c->src[0]->ne[1] >= 1 && c->src[0]->ne[2] == 1 && c->src[0]->ne[3] == 1 &&
++            c->src[1]->type == GGML_TYPE_F32 && c->type == GGML_TYPE_F32 &&
++            ggml_is_contiguous(c->src[0]) && c->src[0]->view_offs == 0 &&
++            c->src[1]->ne[1] == 1 && c->src[1]->ne[2] == 1 && c->src[1]->ne[3] == 1) {
++            const ggml_tensor * in1 = c->src[1];
++            const ggml_tensor_extra_cl * ex = (const ggml_tensor_extra_cl *) in1->extra;
++            const ggml_tensor_extra_cl * ep = (const ggml_tensor_extra_cl *) pre->extra;
++            if (in1->type == GGML_TYPE_F32 && ggml_nelements(in1) == n_embd && ex != nullptr && ep != nullptr &&
++                ex->data_device == ep->data_device &&
++                ex->offset + in1->view_offs == ep->offset + pre->view_offs &&
++                ggml_nbytes(in1) <= ggml_nbytes(pre)) {
++                qx = in1;
++                qj = j;
++                break;
++            }
++        }
++    }
++    if (qx == nullptr) {
++        return false;
++    }
++    for (int m = i + 3; m < qj; ++m) {
++        const ggml_tensor * c = cgraph->nodes[m];
++        if (ggml_cl_tensors_overlap(pre, c)) { return false; }
++        if (c->op == GGML_OP_MUL_MAT && c->src[1] == qx) { return false; }
++    }
++    *pqx = qx;
++    *pqn = n_embd;
++    return true;
++}
++
+ // SIGMOID -> SCALE -> DSV4_HC_POST (identity form, one token) -> RMS_NORM -> MUL: the hc combine and the next
+ // mixer's grouped norm. One work-group a stream computes the combined stream, writes it, and norms it in
+ // kernel_rms_norm_mul's own order; both tensors are outputs. GGML_OPENCL_FUSE_HC_POST_NORM=0 turns it off.
+@@ -19678,6 +19839,98 @@ static bool ggml_cl_hc_post_norm_row(ggml_backend_t backend, ggml_cgraph * cgrap
+     return true;
+ }
+ 
++// 0598: the hc combine, its inverse RMS and the grouped norm in one launch (GGML_OPENCL_HC_POST_RINV=1).
++static bool ggml_cl_hc_post_rinv_fused(ggml_backend_t backend, ggml_cgraph * cgraph, int i, float s2, const ggml_tensor * f) {
++    ggml_backend_opencl_context * ctx = (ggml_backend_opencl_context *) backend->context;
++    ggml_tensor ** n = cgraph->nodes + i;
++    const ggml_tensor * raw = n[0]->src[0], * po = n[2], * rn = n[3], * mu = n[4];
++    const ggml_tensor * x = po->src[0], * res = po->src[1];
++    auto off = [](const ggml_tensor * t) { return (cl_ulong) (((ggml_tensor_extra_cl *) t->extra)->offset + t->view_offs); };
++    auto buf = [](const ggml_tensor * t) { return ((ggml_tensor_extra_cl *) t->extra)->data_device; };
++    const cl_mem bx = buf(x), br = buf(res), bp = buf(raw), bf = buf(f), bc = buf(po), bd = buf(mu);
++    const cl_ulong ox = off(x), orr = off(res), op = off(raw), of = off(f), oc = off(po), od = off(mu);
++    const cl_ulong nbx1 = x->nb[1], nbp0 = raw->nb[0], nbp1 = raw->nb[1];
++    const int n_e = (int) x->ne[0], n_f1 = (int) f->ne[1], post_act = 1;
++    float eps;
++    memcpy(&eps, rn->op_params, sizeof(float));
++    const int maxwg = (int) ctx->get_kernel_workgroup_size(ctx->kernel_rms_norm_mul);
++    int nth = 32;
++    while (nth < n_e && nth < maxwg) { nth *= 2; }
++    nth = MIN(nth, maxwg);
++    nth = MIN(nth, n_e);
++    const cl_kernel k = ctx->kernel_hc_post_rinv;
++    auto launch = [&] {
++        cl_uint a = 0;
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem),   &bx));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &ox));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nbx1));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem),   &br));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &orr));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem),   &bp));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &op));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nbp0));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nbp1));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem),   &bf));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &of));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem),   &bc));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &oc));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_mem),   &bd));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &od));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(int),      &n_e));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(int),      &n_f1));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(float),    &eps));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(int),      &post_act));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(float),    &s2));
++        CL_CHECK(clSetKernelArg(k, a++, sizeof(float) * (size_t) MAX(32, nth), nullptr));
++        size_t gws[3] = { (size_t) 4 * nth, 1, 1 }, lws[3] = { (size_t) nth, 1, 1 };
++        ctx->enqueue_ndrange_kernel(k, 2, gws, lws, (ggml_tensor *) mu);
++    };
++    static const bool chk = [] { const char * e = getenv("GGML_OPENCL_HC_POST_RINV_CHECK"); return e != nullptr && atoi(e) != 0; }();
++    const size_t nb = ggml_nbytes(po);
++    cl_mem mc = nullptr, md = nullptr;
++    ggml_tensor tpo = *po, trn = *rn, tmu = *mu;
++    ggml_tensor_extra_cl ec, ed;
++    if (chk) {
++        cl_int err = CL_SUCCESS;
++        mc = clCreateBuffer(ctx->context, CL_MEM_READ_WRITE, nb, nullptr, &err); CL_CHECK(err);
++        md = clCreateBuffer(ctx->context, CL_MEM_READ_WRITE, nb, nullptr, &err); CL_CHECK(err);
++        ec.reset(); ec.data_device = mc; ec.actual_size = nb;
++        ed.reset(); ed.data_device = md; ed.actual_size = nb;
++        tpo.extra = &ec; tpo.view_offs = 0; tpo.view_src = nullptr;
++        tmu.extra = &ed; tmu.view_offs = 0; tmu.view_src = nullptr;
++        trn.src[0] = &tpo;
++        if (tmu.src[0] == rn) { tmu.src[0] = &trn; } else { tmu.src[1] = &trn; }
++        ggml_cl_dsv4_hc_ex(backend, x, res, &tpo, raw, s2);
++        ggml_opencl_op_rms_norm_fused(backend, &trn, &tmu);
++    }
++    launch();
++    static std::once_flag taken;
++    std::call_once(taken, [&] {
++        GGML_LOG_WARN("HCPOSTRINV-TAKEN n_embd=%d hc=4 rows=1\n", n_e);
++    });
++    if (chk) {
++        static long sites = 0, bad = 0;
++        std::vector<char> a(nb), b(nb);
++        size_t dc = 0, dd = 0;
++        CL_CHECK(clEnqueueReadBuffer(ctx->queue, bc, CL_TRUE, oc, nb, a.data(), 0, nullptr, nullptr));
++        CL_CHECK(clEnqueueReadBuffer(ctx->queue, mc, CL_TRUE, 0, nb, b.data(), 0, nullptr, nullptr));
++        for (size_t q = 0; q < nb; ++q) { dc += a[q] != b[q]; }
++        CL_CHECK(clEnqueueReadBuffer(ctx->queue, bd, CL_TRUE, od, nb, a.data(), 0, nullptr, nullptr));
++        CL_CHECK(clEnqueueReadBuffer(ctx->queue, md, CL_TRUE, 0, nb, b.data(), 0, nullptr, nullptr));
++        for (size_t q = 0; q < nb; ++q) { dd += a[q] != b[q]; }
++        CL_CHECK(clReleaseMemObject(mc));
++        CL_CHECK(clReleaseMemObject(md));
++        sites++;
++        if (dc || dd) { bad++; }
++        GGML_LOG_WARN("HCPOSTRINV-CHECK n_embd=%d rows=1 bytes=%zu differ=%zu sites/bad=%ld/%ld%s\n", n_e, nb,
++                      dc + dd, sites, bad, (dc || dd) ? " RED" : "");
++        if (dc || dd) {
++            GGML_ABORT("HCPOSTRINV-CHECK: hc_post_rinv differs from hc_post then rms_norm_mul");
++        }
++    }
++    return true;
++}
++
+ // MUL_MAT, MUL_MAT: two q8_0 products of the same f32 column, neighbours in the graph, weights of one shape
+ // (the shared expert's gate and up projection). The rowsplit arm runs both in one launch when it takes the
+ // first; the node loop falls back to two launches when another arm ran. GGML_OPENCL_FUSE_MV_PAIR=0 turns it off.
+@@ -20595,6 +20848,11 @@ static ggml_cl_fusion_facts ggml_cl_fusion_facts_of(const ggml_backend_opencl_co
+     f.nok_moe_gu            = backend_ctx->kernel_mul_mv_id_gu_kq_q8_1[0] == nullptr || backend_ctx->kernel_mul_mv_id_gu_kq_q8_1[1] == nullptr;
+     f.off_mv_f16_pair       = !ggml_cl_fuse_env_on("GGML_OPENCL_FUSE_MV_F16_PAIR");
+     f.nok_mv_f16_pair       = backend_ctx->kernel_mul_mat_f16_f32_1row_pair == nullptr;
++    // 0598: the two opt-in sites, off with the switch unset (a value other than 0 turns each on)
++    f.off_hc_post_rinv      = !ggml_cl_fuse_env_opt_in("GGML_OPENCL_HC_POST_RINV");
++    f.nok_hc_post_rinv      = backend_ctx->kernel_hc_post_rinv == nullptr;
++    f.off_hc_pre_q8_1       = !ggml_cl_fuse_env_opt_in("GGML_OPENCL_HC_PRE_Q8_1");
++    f.nok_hc_pre_q8_1       = backend_ctx->kernel_mul_mv_q8_0_f32_hcpre_q8_1 == nullptr;
+     return f;
+ }
+ 
+@@ -22821,6 +23079,27 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+                 }
+                 continue;   // not taken: the product ran alone, the loop goes on with its SCALE
+             }
++            {
++                const ggml_tensor * q8_qx = nullptr; int q8_qn = 0;
++                if (ggml_opencl_can_fuse_hc_pre_q8_1(backend_ctx, cgraph, i, &q8_qx, &q8_qn)) {
++                    backend_ctx->mv_pre_q8_on   = true;
++                    backend_ctx->mv_pre_q8_used = false;
++                    backend_ctx->mv_pre_q8_node = cgraph->nodes[i + 2];
++                    backend_ctx->mv_pre_q8_qx   = q8_qx;
++                    backend_ctx->mv_pre_q8_qn   = q8_qn;
++                    const bool ok_mv = ggml_cl_compute_forward(backend, node);
++                    GGML_ASSERT(ok_mv);
++                    backend_ctx->mv_pre_q8_on = false;
++                    if (backend_ctx->mv_pre_q8_used) {
++                        if (ggml_cl_fuse_debug()) { GGML_LOG_INFO("ggml_opencl: fuse=hc_pre_q8_1 node=%d qn=%d\n", i, q8_qn); }
++                        ggml_cl_ftrace_fused(backend_ctx, i, i + 2, "hc_pre_q8_1");
++                        i += 2;
++                    } else {
++                        ggml_cl_fuse_why("hc_pre_q8_1", i, "the matvec arm did not take it");
++                    }
++                    continue;
++                }
++            }
+             if (ggml_opencl_can_fuse_mv_hc_pre(backend_ctx, cgraph, i)) {
+                 backend_ctx->mv_pre_on   = true;
+                 backend_ctx->mv_pre_used = false;
+@@ -22945,6 +23224,16 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+             }
+         }
+         if (!backend_ctx->disable_fusion && node->op == GGML_OP_UNARY) {
++            {
++                float hr_s2 = 0.0f; const ggml_tensor * hr_f = nullptr;
++                if (ggml_opencl_can_fuse_hc_post_rinv(backend_ctx, cgraph, i, &hr_s2, &hr_f)) {
++                    ggml_cl_hc_post_rinv_fused(backend, cgraph, i, hr_s2, hr_f);
++                    if (ggml_cl_fuse_debug()) { GGML_LOG_INFO("ggml_opencl: fuse=hc_post_rinv node=%d\n", i); }
++                    ggml_cl_ftrace_fused(backend_ctx, i, i + 4, "hc_post_rinv");
++                    i += 4;
++                    continue;
++                }
++            }
+             if (ggml_cl_hc_post_norm_row(backend, cgraph, i)) {
+                 if (ggml_cl_fuse_debug()) { GGML_LOG_INFO("ggml_opencl: fuse=hc_post_norm_row node=%d\n", i); }
+                 ggml_cl_ftrace_fused(backend_ctx, i, i + 4, "hc_post_norm_row");
+@@ -57994,6 +58283,109 @@ static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * sr
+                 }
+             }
+ 
++            // 0598: the hc up projection, the gated pre-mix and the following K-quant product's q8_1
++            // activation in one launch (GGML_OPENCL_HC_PRE_Q8_1=1): the quantizer's own two-term encoding
++            if (backend_ctx->mv_pre_q8_on && backend_ctx->gpu_family == INTEL &&
++                backend_ctx->kernel_mul_mv_q8_0_f32_hcpre_q8_1 != nullptr && backend_ctx->kq_quantize_sg == 16 &&
++                backend_ctx->kernel_kq_quantize_q8_1 != nullptr && !backend_ctx->mm_bias_on &&
++                src1t == GGML_TYPE_F32 && ne11 == 1 && ne12 == 1 && ne13 == 1 && ne02 == 1 && ne03 == 1 &&
++                ne00 % 32 == 0 && src0->view_offs == 0 && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) &&
++                ggml_cl_is_q8_0_soa(src0) && nb01 % ggml_type_size(GGML_TYPE_Q8_0) == 0) {
++                const ggml_tensor * pre = backend_ctx->mv_pre_q8_node;
++                const ggml_tensor * xs  = pre->src[0];
++                const ggml_tensor * qx  = backend_ctx->mv_pre_q8_qx;
++                const int n_embd = (int) xs->ne[0];
++                const int qn = backend_ctx->mv_pre_q8_qn;
++                if (ne01 == 4 * n_embd && n_embd % 32 == 0 && qx != nullptr && qn == n_embd) {
++                    const int nb_row = (int) (nb01 / ggml_type_size(GGML_TYPE_Q8_0));
++                    const float pscale = ggml_get_op_params_f32(pre, 0);
++                    ggml_tensor_extra_cl * ex = (ggml_tensor_extra_cl *) xs->extra;
++                    ggml_tensor_extra_cl * ep = (ggml_tensor_extra_cl *) pre->extra;
++                    ggml_tensor_extra_cl * eqx = (ggml_tensor_extra_cl *) qx->extra;
++                    const cl_ulong offx = ex->offset + xs->view_offs, offp = ep->offset + pre->view_offs;
++                    const cl_ulong offq = eqx->offset + qx->view_offs;
++                    const bool from_mirror = backend_ctx->mv_col_mirror != nullptr && backend_ctx->mv_col_mirror_of == src1 &&
++                        (ggml_cl_mv_col_mirror_mode() == 2 || (ggml_cl_mv_col_mirror_mode() == 1 && ggml_cl_tensors_overlap(pre, src1)));
++                    cl_mem   col_b = from_mirror ? backend_ctx->mv_col_mirror : extra1->data_device;
++                    cl_ulong col_o = from_mirror ? 0 : offset1;
++                    const int n32 = qn / 32;
++                    backend_ctx->prealloc_kq_xq.allocate(backend_ctx->context, (size_t) qn * 2);
++                    backend_ctx->prealloc_kq_xd.allocate(backend_ctx->context, (size_t) n32 * 2 * sizeof(float));
++                    backend_ctx->prealloc_kq_xs.allocate(backend_ctx->context, (size_t) n32 * sizeof(float));
++                    cl_kernel kp = backend_ctx->kernel_mul_mv_q8_0_f32_hcpre_q8_1;
++                    auto set_args = [&](cl_kernel k, bool fused) {
++                        CL_CHECK(clSetKernelArg(k,  0, sizeof(cl_mem),   &extra0_q8_0->q));
++                        CL_CHECK(clSetKernelArg(k,  1, sizeof(cl_mem),   &extra0_q8_0->d));
++                        CL_CHECK(clSetKernelArg(k,  2, sizeof(cl_mem),   &col_b));
++                        CL_CHECK(clSetKernelArg(k,  3, sizeof(cl_ulong), &col_o));
++                        CL_CHECK(clSetKernelArg(k,  4, sizeof(cl_mem),   &ex->data_device));
++                        CL_CHECK(clSetKernelArg(k,  5, sizeof(cl_ulong), &offx));
++                        CL_CHECK(clSetKernelArg(k,  6, sizeof(cl_mem),   &ep->data_device));
++                        CL_CHECK(clSetKernelArg(k,  7, sizeof(cl_ulong), &offp));
++                        // the fused kernel takes the three q8_1 buffers before the shape and scale
++                        if (fused) {
++                            CL_CHECK(clSetKernelArg(k,  8, sizeof(cl_mem),   &backend_ctx->prealloc_kq_xq.buffer));
++                            CL_CHECK(clSetKernelArg(k,  9, sizeof(cl_mem),   &backend_ctx->prealloc_kq_xd.buffer));
++                            CL_CHECK(clSetKernelArg(k, 10, sizeof(cl_mem),   &backend_ctx->prealloc_kq_xs.buffer));
++                        }
++                        const cl_uint ib = fused ? 11 : 8;
++                        CL_CHECK(clSetKernelArg(k, ib + 0, sizeof(int),   &ne00));
++                        CL_CHECK(clSetKernelArg(k, ib + 1, sizeof(int),   &n_embd));
++                        CL_CHECK(clSetKernelArg(k, ib + 2, sizeof(int),   &nb_row));
++                        CL_CHECK(clSetKernelArg(k, ib + 3, sizeof(float), &pscale));
++                        if (fused) {
++                            CL_CHECK(clSetKernelArg(k, 15, sizeof(cl_float) * 32, nullptr));
++                        }
++                    };
++                    auto launch_fused = [&] {
++                        set_args(kp, true);
++                        size_t gws[1] = { (size_t) n_embd * 16 }, lws[1] = { 512 };
++                        backend_ctx->enqueue_ndrange_kernel(kp, 1, gws, lws, dst);
++                    };
++                    launch_fused();
++                    backend_ctx->kq_q8 = { qx, eqx->data_device, offq, qn, backend_ctx->graph_gen };
++                    static std::once_flag taken;
++                    std::call_once(taken, [&] {
++                        GGML_LOG_WARN("HCPREQ8-TAKEN n_embd=%d qn=%d rows=%d\n", n_embd, qn, (int) (ne01 / n_embd));
++                    });
++                    static const bool chk = [] { const char * e = getenv("GGML_OPENCL_HC_PRE_Q8_1_CHECK"); return e != nullptr && atoi(e) != 0; }();
++                    if (chk) {
++                        static long sites = 0, bad = 0;
++                        const size_t np = ggml_nbytes(pre), nqb = (size_t) qn * 2, ndb = (size_t) n32 * 2 * sizeof(float), nsb = (size_t) n32 * sizeof(float);
++                        std::vector<char> ap(np), bp(np), aq(nqb), bq(nqb), ad(ndb), bd(ndb), as(nsb), bs(nsb);
++                        CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, ep->data_device, CL_TRUE, offp, np, ap.data(), 0, nullptr, nullptr));
++                        CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, backend_ctx->prealloc_kq_xq.buffer, CL_TRUE, 0, nqb, aq.data(), 0, nullptr, nullptr));
++                        CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, backend_ctx->prealloc_kq_xd.buffer, CL_TRUE, 0, ndb, ad.data(), 0, nullptr, nullptr));
++                        CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, backend_ctx->prealloc_kq_xs.buffer, CL_TRUE, 0, nsb, as.data(), 0, nullptr, nullptr));
++                        // the reference: the old pre-mix kernel then the quantizer
++                        cl_kernel ko = backend_ctx->kernel_mul_mv_q8_0_f32_hcpre;
++                        set_args(ko, false);
++                        size_t ogws[1] = { (size_t) n_embd * 16 }, olws[1] = { 32 };
++                        backend_ctx->enqueue_ndrange_kernel(ko, 1, ogws, olws, dst);
++                        backend_ctx->kq_q8 = {};
++                        ggml_cl_kq_quantize_src1(backend_ctx, qx, qn, dst);
++                        CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, ep->data_device, CL_TRUE, offp, np, bp.data(), 0, nullptr, nullptr));
++                        CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, backend_ctx->prealloc_kq_xq.buffer, CL_TRUE, 0, nqb, bq.data(), 0, nullptr, nullptr));
++                        CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, backend_ctx->prealloc_kq_xd.buffer, CL_TRUE, 0, ndb, bd.data(), 0, nullptr, nullptr));
++                        CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, backend_ctx->prealloc_kq_xs.buffer, CL_TRUE, 0, nsb, bs.data(), 0, nullptr, nullptr));
++                        size_t d = 0;
++                        for (size_t q = 0; q < np; ++q) d += ap[q] != bp[q];
++                        for (size_t q = 0; q < nqb; ++q) d += aq[q] != bq[q];
++                        for (size_t q = 0; q < ndb; ++q) d += ad[q] != bd[q];
++                        for (size_t q = 0; q < nsb; ++q) d += as[q] != bs[q];
++                        sites++;
++                        if (d) { bad++; }
++                        GGML_LOG_WARN("HCPREQ8-CHECK n_embd=%d qn=%d bytes=%zu differ=%zu sites/bad=%ld/%ld%s\n",
++                                      n_embd, qn, np + nqb + ndb + nsb, d, sites, bad, d ? " RED" : "");
++                        if (d) {
++                            GGML_ABORT("HCPREQ8-CHECK: the fused pre-mix and quantize differ from the two launches");
++                        }
++                    }
++                    backend_ctx->mv_pre_q8_used = true;
++                    return;
++                }
++            }
++
+             // the hc mixer's up projection (node loop: mv_hc_pre): a sub-group takes one output element and
+             // the four stream rows that feed it, in the flat kernel's own block order, then mixes them with
+             // the normed streams as DSV4_HC_PRE does; the gate rows themselves are not written
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl b/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl
+index 268f17a..b5da81a 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl
+@@ -2311,6 +2311,173 @@ kernel void kernel_mul_mv_q8_0_f32_hcpre_s32(
+         ((global float *) (dst + offsetd))[i] = scale * sum;
+     }
+ }
++
++// 0598: the hc up projection, the gated pre-mix and the two-term q8_1 activation in one launch. One work-group
++// owns a 32-value block of the mixed row: its 32 sub-groups (16 lanes each) take one output element each in
++// kernel_mul_mv_q8_0_f32_hcpre's own block order and formula, lane 0 writes both the f32 mixed value and its
++// value in the block's local table; behind the barrier sub-group 0 quantizes that block with kernel_quantize_q8_1_sg's
++// statements in the same order (QSG=16, two values a lane). GGML_OPENCL_HC_PRE_Q8_1=1.
++REQD_SUBGROUP_SIZE_16
++kernel void kernel_mul_mv_q8_0_f32_hcpre_q8_1(
++    global char * src0_q,
++    global half * src0_d,
++    global char * src1,
++    ulong         offset1,
++    global char * xs,
++    ulong         offsetx,
++    global char * dst,
++    ulong         offsetd,
++    global char * xq,
++    global float * xd,
++    global float * xsum,
++    int           ne00,
++    int           n_embd,
++    int           nb_row,
++    float         scale,
++    local float * mix
++)
++{
++    global float * y = (global float *) (src1 + offset1);
++    global const float * x = (global const float *) (xs + offsetx);
++
++    const int nb = ne00/QK8_0;
++    const int block = (int) get_group_id(0);
++    const int sg    = (int) get_sub_group_id();
++    const int i     = block * 32 + sg;
++
++    const ulong b0 = (ulong) (i + 0*n_embd) * (ulong) nb_row;
++    const ulong b1 = (ulong) (i + 1*n_embd) * (ulong) nb_row;
++    const ulong b2 = (ulong) (i + 2*n_embd) * (ulong) nb_row;
++    const ulong b3 = (ulong) (i + 3*n_embd) * (ulong) nb_row;
++    global char * ax0 = src0_q + b0*QK8_0; global half * ad0 = src0_d + b0;
++    global char * ax1 = src0_q + b1*QK8_0; global half * ad1 = src0_d + b1;
++    global char * ax2 = src0_q + b2*QK8_0; global half * ad2 = src0_d + b2;
++    global char * ax3 = src0_q + b3*QK8_0; global half * ad3 = src0_d + b3;
++
++    const short ix = get_sub_group_local_id()/4;
++    const short il = get_sub_group_local_id()%4;
++
++    global float * yb = y + ix*QK8_0 + il*NB_Q8_0;
++
++    float8 yl;
++    float8 qv;
++    float4 sumf = 0.f;
++    float  sumq = 0.f;
++    global char * qs;
++
++    Q8_STEPS(0, nb) {
++        yl = vload8(0, yb);
++
++        qv = Q8_QV(ax0);
++        sumq = 0;
++        sumq += qv.s0*yl.s0;
++        sumq += qv.s1*yl.s1;
++        sumq += qv.s2*yl.s2;
++        sumq += qv.s3*yl.s3;
++        sumq += qv.s4*yl.s4;
++        sumq += qv.s5*yl.s5;
++        sumq += qv.s6*yl.s6;
++        sumq += qv.s7*yl.s7;
++        sumf.s0 += sumq*ad0[ib];
++
++        qv = Q8_QV(ax1);
++        sumq = 0;
++        sumq += qv.s0*yl.s0;
++        sumq += qv.s1*yl.s1;
++        sumq += qv.s2*yl.s2;
++        sumq += qv.s3*yl.s3;
++        sumq += qv.s4*yl.s4;
++        sumq += qv.s5*yl.s5;
++        sumq += qv.s6*yl.s6;
++        sumq += qv.s7*yl.s7;
++        sumf.s1 += sumq*ad1[ib];
++
++        qv = Q8_QV(ax2);
++        sumq = 0;
++        sumq += qv.s0*yl.s0;
++        sumq += qv.s1*yl.s1;
++        sumq += qv.s2*yl.s2;
++        sumq += qv.s3*yl.s3;
++        sumq += qv.s4*yl.s4;
++        sumq += qv.s5*yl.s5;
++        sumq += qv.s6*yl.s6;
++        sumq += qv.s7*yl.s7;
++        sumf.s2 += sumq*ad2[ib];
++
++        qv = Q8_QV(ax3);
++        sumq = 0;
++        sumq += qv.s0*yl.s0;
++        sumq += qv.s1*yl.s1;
++        sumq += qv.s2*yl.s2;
++        sumq += qv.s3*yl.s3;
++        sumq += qv.s4*yl.s4;
++        sumq += qv.s5*yl.s5;
++        sumq += qv.s6*yl.s6;
++        sumq += qv.s7*yl.s7;
++        sumf.s3 += sumq*ad3[ib];
++
++        yb += N_SIMDWIDTH*NB_Q8_0;
++    }
++
++    const float4 tot = (float4)(
++        sub_group_reduce_add(sumf.s0),
++        sub_group_reduce_add(sumf.s1),
++        sub_group_reduce_add(sumf.s2),
++        sub_group_reduce_add(sumf.s3)
++    );
++
++    if (get_sub_group_local_id() == 0) {
++        const long n_hc = 4 * (long) ((nb_row * QK8_0) / ne00);
++        float sum = 0.0f;
++        for (long h = 0; h < n_hc; ++h) {
++            const float xv = x[i + h*n_embd];
++            float wv = h == 0 ? tot.s0 : (h == 1 ? tot.s1 : (h == 2 ? tot.s2 : tot.s3));
++            wv = 1.0f / (1.0f + exp(-wv));
++            sum += xv * wv;
++        }
++        const float val = scale * sum;
++        ((global float *) (dst + offsetd))[i] = val;
++        mix[sg] = val;
++    }
++
++    barrier(CLK_LOCAL_MEM_FENCE);
++
++    if (sg == 0) {
++        const int lane = get_sub_group_local_id();
++        const int b = block;
++        const int n = n_embd;
++        float v[2];
++        float amax = 0.f, sum = 0.f;
++        _Pragma("unroll")
++        for (int k = 0; k < 2; ++k) {
++            v[k] = mix[k * 16 + lane];
++            amax = fmax(amax, fabs(v[k]));
++            sum += v[k];
++        }
++        amax = sub_group_reduce_max(amax);
++        sum  = sub_group_reduce_add(sum);
++        const float d = amax / 127.f;
++        const float id = d > 0.f ? 1.f / d : 0.f;
++        char q[2];
++        float rmax = 0.f;
++        _Pragma("unroll")
++        for (int k = 0; k < 2; ++k) {
++            q[k] = convert_char_sat_rte(v[k] * id);
++            xq[b * 32 + k * 16 + lane] = q[k];
++            rmax = fmax(rmax, fabs(v[k] - d * (float)q[k]));
++        }
++        rmax = sub_group_reduce_max(rmax);
++        const float d2 = rmax / 127.f;
++        const float id2 = d2 > 0.f ? 1.f / d2 : 0.f;
++        _Pragma("unroll")
++        for (int k = 0; k < 2; ++k) xq[n + b * 32 + k * 16 + lane] = convert_char_sat_rte((v[k] - d * (float)q[k]) * id2);
++        if (lane == 0) {
++            xd[b] = d;
++            xd[n / 32 + b] = d2;
++            xsum[b] = sum;
++        }
++    }
++}
+ #endif
+ 
+ // kernel_mul_mv_q8_0_f32_flat over the columns of a verify batch (2..12: hc streams x 2..4 tokens): one
+diff --git a/ggml/src/ggml-opencl/kernels/rms_norm.cl b/ggml/src/ggml-opencl/kernels/rms_norm.cl
+index fe76e26..9eb935a 100644
+--- a/ggml/src/ggml-opencl/kernels/rms_norm.cl
++++ b/ggml/src/ggml-opencl/kernels/rms_norm.cl
+@@ -1038,3 +1038,92 @@ kernel void kernel_hc_post_rms_norm_mul_t(
+     }
+ }
+ #endif
++
++//------------------------------------------------------------------------------
++// 0598: the hc combine and the inverse RMS of each stream, one work-group a
++// (stream, token). The combined stream is written to cb, its squared sum is
++// reduced in kernel_rms_norm_mul's own lanes and sub-group slots, and rinv is
++// the scalar 1/sqrt(mean + eps) that the next mixer's norm uses. The normed
++// stream (c * rinv) * f is written behind the last barrier, so cb and db may
++// lie on the residual streams the combine reads. An opt-in form of the same
++// five-node chain (GGML_OPENCL_HC_POST_RINV=1).
++//------------------------------------------------------------------------------
++#ifdef INTEL_GPU
++REQD_SUBGROUP_SIZE_32
++kernel void kernel_hc_post_rinv(
++        global const char * xb,
++        ulong offx,
++        ulong nbx1,
++        global const char * rb,
++        ulong offr,
++        global const char * pb,
++        ulong offp,
++        ulong nbp0,
++        ulong nbp1,
++        global const char * fb,
++        ulong offf,
++        global char * cb,
++        ulong offc,
++        global char * db,
++        ulong offd,
++        int n_embd,
++        int n_f1,
++        float eps,
++        int post_act,
++        float post_s2,
++        local float * sum       // 32 floats: the sub-group sums of a work-group
++) {
++    NORM_ZERO(sum)
++
++    const int   h   = get_group_id(0);
++    const int   tk  = get_group_id(1);
++    const ulong row = (ulong) n_embd * sizeof(float);
++    const ulong hr  = ((ulong) tk * 4 + h) * row;
++
++    float pv = *(global const float *) (pb + offp + (ulong) h * nbp0 + (ulong) tk * nbp1);
++    if (post_act) {
++        pv = post_s2 / (1.0f + exp(-pv));
++    }
++
++    global const float4 * x = (global const float4 *) (xb + offx + (ulong) tk * nbx1);
++    global const float4 * r = (global const float4 *) (rb + offr + hr);
++    global float4 * c = (global float4 *) (cb + offc + hr);
++
++    float sumf = 0;
++    for (int i00 = get_local_id(0); i00 < n_embd/4; i00 += get_local_size(0)) {
++        // the chain's own product shape: the product is used on both sides of a branch the compiler
++        // cannot decide, so it stays a product and the residual is added to it
++        float4 t = x[i00] * pv;
++        if (post_act > 1) {
++            for (int s = 1; s < post_act; ++s) {
++                t += r[i00 + s] * pv;
++            }
++        } else {
++            t += r[i00];
++        }
++        c[i00] = t;
++        sumf += dot(t, t);
++    }
++    sumf = sub_group_reduce_add(sumf);
++
++    NORM_BARRIER0
++
++    if (get_sub_group_local_id() == 0) {
++        sum[get_sub_group_id()] = sumf;
++    }
++
++    barrier(CLK_LOCAL_MEM_FENCE);
++
++    sumf = NORM_SUM_RD(sum);
++    sumf = sub_group_reduce_add(sumf);
++
++    float mean = sumf / n_embd;
++    float rinv = 1.0f / sqrt(mean + eps);
++
++    global const float4 * f = (global const float4 *) (fb + offf + (ulong) (h % n_f1) * row);
++    global float4 * y = (global float4 *) (db + offd + hr);
++    for (int i00 = get_local_id(0); i00 < n_embd/4; i00 += get_local_size(0)) {
++        y[i00] = (c[i00] * rinv) * f[i00];
++    }
++}
++#endif
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 20301f3..b36f95d 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -6681,6 +6681,102 @@ struct test_hc_post_norm : public test_dsv4_hc {
+     }
+ };
+ 
++// 0598: the hc combine, its inverse RMS and the grouped norm on one token (GGML_OPENCL_HC_POST_RINV=1)
++struct test_hc_post_rinv : public test_dsv4_hc {
++    const int64_t n_embd;
++    const int64_t n_lo;
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "DSV4_HC_POST";
++    }
++
++    std::string vars() override {
++        return VARS_TO_STR2(n_embd, n_lo);
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    test_hc_post_rinv(int64_t n_embd = 2048, int64_t n_lo = 256) : n_embd(n_embd), n_lo(n_lo) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        const int64_t n_tokens = 1;
++        ggml_tensor * x        = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
++        ggml_set_name(x, "x");
++        ggml_tensor * residual = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
++        ggml_set_name(residual, "residual");
++        ggml_tensor * gate     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_lo + hc, n_tokens);
++        ggml_set_name(gate, "gate");
++        ggml_tensor * w_norm   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
++        ggml_set_name(w_norm, "weights");
++        ggml_tensor * row      = ggml_scale(ctx, gate, 1.0f / (float) hc);
++        ggml_tensor * inject   = ggml_view_2d(ctx, row, hc, n_tokens, row->nb[1], ggml_row_size(row->type, n_lo));
++        ggml_tensor * w        = ggml_scale(ctx, ggml_sigmoid(ctx, inject), 2.0f);
++        ggml_tensor * comb     = ggml_dsv4_hc_post(ctx, x, residual, w, nullptr);
++        ggml_tensor * xn       = ggml_mul(ctx, ggml_rms_norm(ctx, comb, 1e-6f), w_norm);
++        out = xn;
++        ggml_set_name(out, "out");
++        return out;
++    }
++};
++
++// 0598: the q8_0 hc up projection with the gated pre-mix and the q8_1 activation of the next K-quant product in
++// one launch (GGML_OPENCL_HC_PRE_Q8_1=1)
++struct test_hc_pre_q8_1 : public test_case {
++    const int64_t n_embd;
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "DSV4_HC_PRE";
++    }
++
++    std::string vars() override {
++        return VARS_TO_STR1(n_embd);
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    double max_nmse_err() override {
++        return 1e-4;
++    }
++
++    test_hc_pre_q8_1(int64_t n_embd = 256) : n_embd(n_embd) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        const int64_t hc = 4, k = 4 * n_embd;
++        ggml_tensor * w_up = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, hc * n_embd);
++        ggml_set_name(w_up, "w_up");
++        ggml_tensor * lo0 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
++        ggml_set_param(lo0);
++        ggml_set_name(lo0, "lo");
++        ggml_tensor * x0 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc * n_embd, 1);
++        ggml_set_name(x0, "x");
++        ggml_tensor * lo   = ggml_silu(ctx, lo0);
++        ggml_tensor * xn   = ggml_scale(ctx, x0, 0.75f);
++        ggml_tensor * gate = ggml_mul_mat(ctx, w_up, lo);
++        ggml_tensor * pre  = ggml_dsv4_hc_pre_gated(ctx,
++                ggml_reshape_3d(ctx, xn, n_embd, hc, 1),
++                ggml_reshape_3d(ctx, gate, n_embd, hc, 1), 1.0f / (float) hc);
++        ggml_tensor * wk   = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, n_embd, 32);
++        ggml_set_name(wk, "wk");
++        ggml_tensor * blk  = ggml_mul_mat(ctx, wk, pre);
++        ggml_set_name(blk, "out");
++        return blk;
++    }
++
++    void initialize_tensors(ggml_context * ctx) override {
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
++            if (strcmp(ggml_get_name(t), "w_up") == 0) {
++                init_tensor_uniform(t, -0.2f, 0.2f);
++            } else if (strcmp(ggml_get_name(t), "wk") == 0) {
++                init_tensor_uniform(t, -0.2f, 0.2f);
++            } else {
++                init_tensor_uniform(t);
++            }
++        }
++    }
++};
++
+ struct test_dsv4_hc_chain : public test_case {
+     const ggml_type wtype;
+     const int64_t   n_embd;
+@@ -18633,6 +18729,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_hc_up_pre(2048, 128));
+     test_cases.emplace_back(new test_hc_up_pre(256, 2050));   // an output count no multiple of 4 (round 5 lane G)
+     test_cases.emplace_back(new test_hc_up_pre(256, 31));     // an odd row count: separate launches
++    test_cases.emplace_back(new test_hc_post_rinv(2048, 256));
++    test_cases.emplace_back(new test_hc_post_rinv(128, 12));
++    test_cases.emplace_back(new test_hc_pre_q8_1(256));
+     test_cases.emplace_back(new test_hc_post_norm(2048, 256));
+     test_cases.emplace_back(new test_hc_post_norm(128, 12));
+     test_cases.emplace_back(new test_hc_post_norm(4096, 256));
+diff --git a/tests/test-opencl-fusions.cpp b/tests/test-opencl-fusions.cpp
+index f5ec9fe..ecbc08a 100644
+--- a/tests/test-opencl-fusions.cpp
++++ b/tests/test-opencl-fusions.cpp
+@@ -94,6 +94,8 @@ static const expect k_expect[GGML_CL_FUSION_COUNT] = {
+     { "moe_gu", "[[\"MUL_MAT_ID\",\"MUL_MAT_ID\",\"SWIGLU\"]]", "GGML_OPENCL_FUSE_MOE_GU (default on; 0 turns it off)" },
+     { "mv_f16_pair", "[[\"MUL_MAT\",\"MUL_MAT\"]]", "GGML_OPENCL_FUSE_MV_F16_PAIR (default on; 0 turns it off)" },
+     { "gdn_conv_norm", "[[\"CONCAT\",\"CPY\",\"SSM_CONV\",\"SILU\",\"RMS_NORM\",\"SCALE\",\"RMS_NORM\",\"SCALE\"]]", "GGML_OPENCL_FUSE_GDN_CONV (default on; 0 turns it off; 1 takes the conv alone, the q and k norms stay out)" },
++    { "hc_post_rinv", "[[\"SIGMOID\",\"SCALE\",\"DSV4_HC_POST\",\"RMS_NORM\",\"MUL\"]]", "GGML_OPENCL_HC_POST_RINV (default off; 1 turns it on)" },
++    { "hc_pre_q8_1", "[[\"MUL_MAT\",\"RESHAPE\",\"DSV4_HC_PRE\"]]", "GGML_OPENCL_HC_PRE_Q8_1 (default off; 1 turns it on)" },
+ };
+ 
+ // the id a name has in this table: the checks name a fusion, never a number
+@@ -169,6 +171,11 @@ static ggml_cl_fusion_facts f0(void) {
+     f.fuse_gdn_conv        = 0;       // the switch off: the shipped default is 2 (0568)
+     f.nok_gdn_conv_norm    = false;
+ 
++    f.off_hc_post_rinv     = true;    // 0598: opt-in, off with the switch unset
++    f.nok_hc_post_rinv     = false;
++    f.off_hc_pre_q8_1      = true;
++    f.nok_hc_pre_q8_1      = false;
++
+     return f;
+ }
+ 
+@@ -189,6 +196,12 @@ static want f0_want(int id) {
+     if (std::strcmp(name, "gdn_conv_norm") == 0) {
+         return { GGML_FTRACE_FUSION_OFF, "switched off by GGML_OPENCL_FUSE_GDN_CONV (default 2)" };
+     }
++    if (std::strcmp(name, "hc_post_rinv") == 0) {
++        return { GGML_FTRACE_FUSION_OFF, "switched off by GGML_OPENCL_HC_POST_RINV (default off; 1 turns it on)" };
++    }
++    if (std::strcmp(name, "hc_pre_q8_1") == 0) {
++        return { GGML_FTRACE_FUSION_OFF, "switched off by GGML_OPENCL_HC_PRE_Q8_1 (default off; 1 turns it on)" };
++    }
+ 
+     return { GGML_FTRACE_FUSION_ON, nullptr };
+ }

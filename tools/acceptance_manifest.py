@@ -242,12 +242,38 @@ def render_checklist(cells):
     lines.append("")
     lines.append("## Answers against the last release")
     lines.append("")
-    lines.append("Same card, same window, the last release's binary as the other arm (DESIGN.md §5). For each served model:")
+    lines.append("Same card, same window, the last release's binary as the other arm (DESIGN.md §5, "
+                 "docs/decisions/2026-12-10-answer-quality-release-gate.md). For each served model:")
     lines.append("")
     lines.append("- [ ] KL along the decode path as served: at most 0.03 nats and 1 point of argmax agreement worse "
-                 "than the last release's own repeat (this decides)")
-    lines.append("- [ ] answer tasks: 10 runs an arm, interleaved, the best code block scored; "
-                 "FAIL only when significantly worse (one-sided Fisher's exact test, p < 0.05)")
+                 "than the last release's own repeat (this decides). Two runs of the last release are the baseline "
+                 "arm and the candidate is read beside them:")
+    lines.append("")
+    lines.append("    tools/capture_vs_capture.py <f32 reference capture> --baseline <release run A> "
+                 "<release run B> --candidate <candidate capture> --window <W> [--mask FILE | --spans FILE]")
+    lines.append("")
+    lines.append("  the line that decides is `bar (answer-level, unchanged): mean KL at most +0.03 nats worse "
+                 "than the baseline arm (...): pass|FAIL; argmax agreement at most 1 point below (...): "
+                 "pass|FAIL -> pass|FAIL`; that last FAIL is a release FAIL. The tool's exit status is not the "
+                 "verdict — it prints the card's own run-to-run floor and the answer-level bar apart, and the "
+                 "bar is the one to read.")
+    lines.append("- [ ] answer tasks, 10 runs an arm, interleaved, the same seed per run on both arms (distinct "
+                 "across runs), the answer's best code block scored; the decision on those runs is in the tree:")
+    lines.append("")
+    lines.append("    tests/acceptance/answers.py --rows <dir>/answers-<model>.tsv --label <served model>")
+    lines.append("")
+    lines.append("  exit 0 = PASS (`ANSWERS PASS`); exit 1 = **FAIL** -- the candidate's perfect runs are "
+                 "significantly fewer, one-sided Fisher's exact test p < 0.05 (2 of 10 against 7 of 10 fails, "
+                 "3 against 7 does not); exit 2 = UNMEASURABLE (a missing, duplicated, un-interleaved or "
+                 "repeated-seed run, a usage error, an internal error) and it prints `ANSWERS UNMEASURABLE`: "
+                 "never a pass. The rows file is one line per run (`seq arm run seed cases`); making the runs is "
+                 "the operator's harness (docs/design-pruefstand-cell.md), deciding them is not. Only that "
+                 "invocation is the gate: another run count (never fewer than 10), case count or bar needs "
+                 "`--experiment` and the verdict line then says it is not the release gate.")
+    lines.append("")
+    lines.append("The `pruefstand` cells below keep their single greedy score as a report: one trajectory "
+                 "per cell with no second arm cannot carry a paired test, so those cells do not gate the "
+                 "release.")
     lines.append("")
     lines.append("## Speed against the last release")
     lines.append("")

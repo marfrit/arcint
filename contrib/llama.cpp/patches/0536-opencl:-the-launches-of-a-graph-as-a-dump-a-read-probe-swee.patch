@@ -1,0 +1,410 @@
+From 730409c906e9ad468ef76750a0f28992524c0b4d Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sun, 13 Dec 2026 21:37:57 +0100
+Subject: [PATCH 19] opencl: the launches of a graph as a dump, a read-probe sweep and a shape-transition probe (trace knobs, off unless set)
+
+GGML_OPENCL_FTRACE_LAUNCHES=<file> writes, for the first graphs behind a prompt, every launch in
+device order with its kernel, global and local size, device stamps and the gap to the launch before,
+a line a node with its sources, and a line a kernel build with what the driver reports: sub-group
+size, compile-time work-group size, local, private and spill memory, and the register mode of the
+program. GGML_OPENCL_FTRACE_PROBE_SWEEP=1 reads the probe gigabyte with four plain kernels at
+several geometries and both register modes, and times rows of 2000 one-megabyte launches of one
+kernel shape or of two in turn. The GREEN line of a lane-A check is printed at the level a served
+instance shows.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp | 318 ++++++++++++++++++++++++++++++++++-
+ 1 file changed, 315 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 97fd15e..0d20cf1 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -598,8 +598,28 @@ struct ggml_cl_ftrace_launch_rec {
+     cl_event     ev;              // owned by the record; null: the site asked for none
+     cl_ulong     start, end;      // device stamps, when they could be read
+     bool         measured;
++    cl_kernel    k;               // the kernel, when the launch went through enqueue_ndrange_kernel
++    int          dim;             // its work dimensions, 0: not known
++    size_t       g[3], l[3];      // global and local size as enqueued (local 0: left to the driver)
+ };
+ 
++// the geometry of the launch the calling thread is about to record: set by enqueue_ndrange_kernel,
++// taken by the hook
++struct ggml_cl_ftrace_geom_rec { cl_kernel k; int dim; size_t g[3], l[3]; };
++static thread_local ggml_cl_ftrace_geom_rec g_cl_ftrace_geom = { nullptr, 0, {0, 0, 0}, {0, 0, 0} };
++static bool g_cl_ftrace_recording_peek();
++static void ggml_cl_ftrace_geom_set (cl_kernel kernel, cl_uint dim, const size_t * g, const size_t * l) {
++    if (!g_cl_ftrace_recording_peek()) {
++        return;
++    }
++    g_cl_ftrace_geom.k   = kernel;
++    g_cl_ftrace_geom.dim = (int) (dim > 3 ? 3 : dim);
++    for (int i = 0; i < 3; i++) {
++        g_cl_ftrace_geom.g[i] = (cl_uint) i < dim && g != nullptr ? g[i] : 0;
++        g_cl_ftrace_geom.l[i] = (cl_uint) i < dim && l != nullptr ? l[i] : 0;
++    }
++}
++
+ struct ggml_cl_ftrace_node_rec {
+     std::vector<ggml_cl_ftrace_launch_rec> launches;
+     const char * skipped;                     // null, or the reason the backend passed
+@@ -689,13 +709,23 @@ static const char * ggml_cl_ftrace_kname (cl_kernel kernel) {
+     return cache.emplace(kernel, name).first->second.c_str();
+ }
+ 
+-static void ggml_cl_ftrace_keep (const char * name, cl_event ev) {
++static bool g_cl_ftrace_recording_peek() { return g_cl_ftrace_recording; }
++
++static void ggml_cl_ftrace_keep (const char * name, cl_event ev, cl_kernel kernel = nullptr) {
+     ggml_cl_ftrace_launch_rec rec;
+     rec.name     = name;
+     rec.ev       = ev;
+     rec.start    = 0;
+     rec.end      = 0;
+     rec.measured = false;
++    rec.k        = kernel;
++    rec.dim      = 0;
++    for (int i = 0; i < 3; i++) { rec.g[i] = 0; rec.l[i] = 0; }
++    if (kernel != nullptr && g_cl_ftrace_geom.k == kernel) {
++        rec.dim = g_cl_ftrace_geom.dim;
++        for (int i = 0; i < 3; i++) { rec.g[i] = g_cl_ftrace_geom.g[i]; rec.l[i] = g_cl_ftrace_geom.l[i]; }
++    }
++    g_cl_ftrace_geom.k = nullptr;
+     if (g_cl_ftrace_cur >= 0 && (size_t) g_cl_ftrace_cur < g_cl_ftrace_nodes.size()) {
+         g_cl_ftrace_nodes[g_cl_ftrace_cur].launches.push_back(rec);
+     } else {
+@@ -725,7 +755,7 @@ static void ggml_cl_ftrace_launch(ggml_backend_opencl_context * ctx, cl_kernel k
+         ev = g_cl_ftrace_pending;
+         g_cl_ftrace_pending = nullptr;
+     }
+-    ggml_cl_ftrace_keep(ggml_cl_ftrace_kname(kernel), ev);
++    ggml_cl_ftrace_keep(ggml_cl_ftrace_kname(kernel), ev, kernel);
+ }
+ 
+ // A command that is not a kernel launch and is never part of one: a copy or a fill of the device's
+@@ -2596,6 +2626,7 @@ struct ggml_backend_opencl_context {
+ #ifdef GGML_OPENCL_PROFILING
+         cl_event evt;
+         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, work_dim, NULL, global_work_size, local_work_size, 0, NULL, &evt));
++        ggml_cl_ftrace_geom_set(kernel, work_dim, global_work_size, local_work_size);
+         ggml_cl_ftrace_launch(this, kernel, evt);
+         if (ev_out != nullptr) { CL_CHECK(clRetainEvent(evt)); *ev_out = evt; }   // 0131c: the caller's stamp
+ 
+@@ -2608,6 +2639,7 @@ struct ggml_backend_opencl_context {
+         // 0131c: with a stamp requested the command's own event is kept; without one, no event
+         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, work_dim, NULL, global_work_size, local_work_size, 0, NULL,
+                 ev_out != nullptr ? ev_out : ggml_cl_ftrace_evp(this)));
++        ggml_cl_ftrace_geom_set(kernel, work_dim, global_work_size, local_work_size);
+         ggml_cl_ftrace_launch(this, kernel, ev_out != nullptr ? *ev_out : nullptr);
+ #endif
+     }
+@@ -14450,6 +14482,184 @@ static void ggml_cl_ftrace_probe(ggml_backend_opencl_context * backend_ctx, stru
+             }
+         }
+     }
++    // GGML_OPENCL_FTRACE_PROBE_SWEEP=1: the same gigabyte read by other plain kernels and geometries, at 128 and
++    // at 256 registers a thread; every run's XOR is checked. One line a variant, the median of 5.
++    if (!bad && getenv("GGML_OPENCL_FTRACE_PROBE_SWEEP") != nullptr) {
++        static const char * sweep_src =
++            "#pragma OPENCL EXTENSION cl_intel_subgroups : enable\n"
++            "kernel void sw_strided(global const uint4 * src, global uint * out, const uint n4) {\n"
++            "    const uint gid = get_global_id(0);\n"
++            "    const uint gsz = get_global_size(0);\n"
++            "    uint4 acc = (uint4)(0u);\n"
++            "    for (uint i = gid; i < n4; i += gsz) { acc ^= src[i]; }\n"
++            "    out[gid] = acc.x ^ acc.y ^ acc.z ^ acc.w;\n"
++            "}\n"
++            "kernel void sw_chunk4(global const uint4 * src, global uint * out, const uint n4) {\n"
++            "    const uint gid = get_global_id(0);\n"
++            "    const uint per = n4 / (uint) get_global_size(0);\n"
++            "    global const uint4 * p = src + (ulong) gid * per;\n"
++            "    uint4 acc = (uint4)(0u);\n"
++            "    for (uint i = 0; i < per; i++) { acc ^= p[i]; }\n"
++            "    out[gid] = acc.x ^ acc.y ^ acc.z ^ acc.w;\n"
++            "}\n"
++            "kernel void sw_chunk16(global const uint16 * src, global uint * out, const uint n4) {\n"
++            "    const uint gid = get_global_id(0);\n"
++            "    const uint per = (n4 / 4u) / (uint) get_global_size(0);\n"
++            "    global const uint16 * p = src + (ulong) gid * per;\n"
++            "    uint16 a = (uint16)(0u);\n"
++            "    for (uint i = 0; i < per; i++) { a ^= p[i]; }\n"
++            "    const uint8 b = a.lo ^ a.hi;\n"
++            "    const uint4 c = b.lo ^ b.hi;\n"
++            "    out[gid] = c.x ^ c.y ^ c.z ^ c.w;\n"
++            "}\n"
++            "kernel void sw_block8(global const uint * src, global uint * out, const uint n4) {\n"
++            "    const ulong sgs = get_max_sub_group_size();\n"
++            "    const ulong nsg = (ulong) get_num_groups(0) * get_num_sub_groups();\n"
++            "    const ulong sgi = (ulong) get_group_id(0) * get_num_sub_groups() + get_sub_group_id();\n"
++            "    const ulong per = ((ulong) n4 * 4ul) / nsg;\n"
++            "    global const uint * p = src + sgi * per;\n"
++            "    uint8 a = (uint8)(0u);\n"
++            "    for (ulong i = 0; i < per; i += 8ul * sgs) { a ^= intel_sub_group_block_read8(p + i); }\n"
++            "    const uint4 c = a.lo ^ a.hi;\n"
++            "    out[get_global_id(0)] = c.x ^ c.y ^ c.z ^ c.w;\n"
++            "}\n";
++        struct sw_var { const char * kn; size_t g, l; };
++        static const sw_var vars[] = {
++            { "sw_strided", 262144, 256 }, { "sw_strided", 65536, 256 }, { "sw_strided", 16384, 256 },
++            { "sw_chunk4", 262144, 256 }, { "sw_chunk4", 65536, 256 }, { "sw_chunk4", 16384, 256 }, { "sw_chunk4", 4096, 256 },
++            { "sw_chunk4", 65536, 64 }, { "sw_chunk4", 65536, 1024 }, { "sw_chunk4", 1024, 16 }, { "sw_chunk4", 2048, 16 },
++            { "sw_chunk16", 262144, 256 }, { "sw_chunk16", 65536, 256 }, { "sw_chunk16", 16384, 256 }, { "sw_chunk16", 4096, 256 },
++            { "sw_block8", 262144, 256 }, { "sw_block8", 65536, 256 }, { "sw_block8", 16384, 256 }, { "sw_block8", 4096, 256 },
++            { "sw_block8", 65536, 64 }, { "sw_block8", 65536, 1024 }, { "sw_block8", 16384, 16 }, { "sw_block8", 16384, 32 },
++        };
++        static const char * sw_opts[] = { "", "-cl-intel-256-GRF-per-thread" };
++        for (int oi = 0; oi < 2; oi++) {
++            cl_program sp = clCreateProgramWithSource(context, 1, &sweep_src, nullptr, &err);
++            if (sp == nullptr || clBuildProgram(sp, 1, &device, sw_opts[oi], nullptr, nullptr) != CL_SUCCESS) {
++                GGML_LOG_WARN("ggml_opencl: ftrace_probe_sweep opts='%s' build failed\n", sw_opts[oi]);
++                if (sp != nullptr) { clReleaseProgram(sp); }
++                continue;
++            }
++            for (const sw_var & v : vars) {
++                cl_kernel sk = clCreateKernel(sp, v.kn, &err);
++                if (sk == nullptr) { continue; }
++                clSetKernelArg(sk, 0, sizeof(cl_mem), &buf_src);
++                clSetKernelArg(sk, 1, sizeof(cl_mem), &buf_res);
++                clSetKernelArg(sk, 2, sizeof(cl_uint), &n4);
++                double r5[5]; int nr = 0; bool okx = true; size_t sg = 0;
++#if CL_TARGET_OPENCL_VERSION >= 210
++                clGetKernelSubGroupInfo(sk, device, CL_KERNEL_MAX_SUB_GROUP_SIZE_FOR_NDRANGE, sizeof(size_t), &v.l, sizeof(sg), &sg, nullptr);
++#endif
++                for (int run = 0; run < 6; run++) {
++                    cl_event ev = nullptr;
++                    if (clEnqueueNDRangeKernel(queue, sk, 1, nullptr, &v.g, &v.l, 0, nullptr, &ev) != CL_SUCCESS) { okx = false; break; }
++                    ggml_cl_ftrace_launch(backend_ctx, sk, ev);
++                    clWaitForEvents(1, &ev);
++                    cl_ulong a = 0, b = 0;
++                    clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_START, sizeof(a), &a, nullptr);
++                    clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_END, sizeof(b), &b, nullptr);
++                    clReleaseEvent(ev);
++                    if (clEnqueueReadBuffer(queue, buf_res, CL_TRUE, 0, v.g * sizeof(cl_uint), back, 0, nullptr, nullptr) != CL_SUCCESS) { okx = false; break; }
++                    cl_uint x = 0;
++                    for (size_t i = 0; i < v.g; i++) { x ^= back[i]; }
++                    if (x != want) { okx = false; break; }
++                    if (run > 0 && b > a) { r5[nr++] = (double) bytes / (double) (b - a); }
++                }
++                if (okx && nr == 5) {
++                    std::sort(r5, r5 + 5);
++                    GGML_LOG_WARN("ggml_opencl: ftrace_probe_sweep opts='%s' kernel=%s gws=%zu lws=%zu sg=%zu gbs_median=%.1f gbs_max=%.1f gbs_min=%.1f xor=ok\n",
++                                  sw_opts[oi], v.kn, v.g, v.l, sg, r5[2], r5[4], r5[0]);
++                } else {
++                    GGML_LOG_WARN("ggml_opencl: ftrace_probe_sweep opts='%s' kernel=%s gws=%zu lws=%zu FAILED (xor or enqueue)\n", sw_opts[oi], v.kn, v.g, v.l);
++                }
++                clReleaseKernel(sk);
++            }
++            clReleaseProgram(sp);
++        }
++    }
++    // the same switch: what a change of kernel shape between two launches costs. A megabyte read a launch by
++    // one kernel body in five builds (sub-group 16 or 32, 128 or 256 registers, with local memory), 2000 launches
++    // in a row of one build or of two in turn, at one work-group size or two in turn. A line a sequence: the
++    // device's span, busy time and idle time a launch, and the host's wall.
++    if (!bad && getenv("GGML_OPENCL_FTRACE_PROBE_SWEEP") != nullptr) {
++        static const char * tr_src =
++            "#pragma OPENCL EXTENSION cl_intel_subgroups : enable\n"
++            "#define BODY const uint gid = get_global_id(0); const uint per = n4 / (uint) get_global_size(0); "
++            "global const uint4 * p = src + (ulong) gid * per; uint4 acc = (uint4)(0u); "
++            "for (uint i = 0; i < per; i++) { acc ^= p[i]; }\n"
++            "__attribute__((intel_reqd_sub_group_size(16))) kernel void tr_s16(global const uint4 * src, global uint * out, const uint n4) { BODY out[gid] = acc.x ^ acc.y ^ acc.z ^ acc.w; }\n"
++            "__attribute__((intel_reqd_sub_group_size(32))) kernel void tr_s32(global const uint4 * src, global uint * out, const uint n4) { BODY out[gid] = acc.x ^ acc.y ^ acc.z ^ acc.w; }\n"
++            "__attribute__((intel_reqd_sub_group_size(16))) kernel void tr_s16_slm(global const uint4 * src, global uint * out, const uint n4) {\n"
++            "    local uint slm[1024];\n"
++            "    BODY\n"
++            "    slm[get_local_id(0)] = acc.x ^ acc.y;\n"
++            "    barrier(CLK_LOCAL_MEM_FENCE);\n"
++            "    out[gid] = slm[get_local_id(0) ^ 1u] ^ acc.z ^ acc.w;\n"
++            "}\n";
++        cl_program tp[2] = { nullptr, nullptr };
++        static const char * tr_opts[] = { "", "-cl-intel-256-GRF-per-thread" };
++        bool tok = true;
++        for (int oi = 0; oi < 2; oi++) {
++            tp[oi] = clCreateProgramWithSource(context, 1, &tr_src, nullptr, &err);
++            if (tp[oi] == nullptr || clBuildProgram(tp[oi], 1, &device, tr_opts[oi], nullptr, nullptr) != CL_SUCCESS) { tok = false; }
++        }
++        struct tr_k { const char * tag; int prog; const char * kn; size_t l; cl_kernel k; };
++        tr_k ks[] = {
++            { "s16g128w256",    0, "tr_s16",     256, nullptr }, { "s32g128w256",   0, "tr_s32",     256, nullptr },
++            { "s16g256w256",    1, "tr_s16",     256, nullptr }, { "s32g256w256",   1, "tr_s32",     256, nullptr },
++            { "s16g128w256slm", 0, "tr_s16_slm", 256, nullptr }, { "s16g128w16",    0, "tr_s16",     16,  nullptr },
++            { "s16g128w1024",   0, "tr_s16",     1024, nullptr }, { "s32g128w32",   0, "tr_s32",     32,  nullptr },
++        };
++        const int nk = (int) (sizeof(ks) / sizeof(ks[0]));
++        const cl_uint n4t = 65536;                        // 1 MiB a launch
++        for (int i = 0; i < nk && tok; i++) {
++            ks[i].k = clCreateKernel(tp[ks[i].prog], ks[i].kn, &err);
++            if (ks[i].k == nullptr) { tok = false; break; }
++            clSetKernelArg(ks[i].k, 0, sizeof(cl_mem), &buf_src);
++            clSetKernelArg(ks[i].k, 1, sizeof(cl_mem), &buf_res);
++            clSetKernelArg(ks[i].k, 2, sizeof(cl_uint), &n4t);
++        }
++        static const int pairs[][2] = { {0,0}, {1,1}, {2,2}, {3,3}, {4,4}, {5,5}, {6,6}, {7,7},
++                                        {0,1}, {0,2}, {0,3}, {0,4}, {0,5}, {0,6}, {1,2}, {1,7}, {2,3}, {0,0}, {1,1} };
++        const int NL = 2000;
++        std::vector<cl_event> tev((size_t) NL);
++        for (size_t pi = 0; pi < sizeof(pairs) / sizeof(pairs[0]) && tok; pi++) {
++            double span[5], busy[5], wall[5]; int nr = 0;
++            for (int run = 0; run < 6 && tok; run++) {
++                const size_t g = 4096;
++                auto t0 = std::chrono::steady_clock::now();
++                for (int i = 0; i < NL; i++) {
++                    const tr_k & kk = ks[pairs[pi][i & 1]];
++                    if (clEnqueueNDRangeKernel(queue, kk.k, 1, nullptr, &g, &kk.l, 0, nullptr, &tev[(size_t) i]) != CL_SUCCESS) { tok = false; break; }
++                }
++                if (!tok) { break; }
++                clFinish(queue);
++                auto t1 = std::chrono::steady_clock::now();
++                cl_ulong first = 0, last = 0; double b = 0.0;
++                for (int i = 0; i < NL; i++) {
++                    cl_ulong a = 0, e = 0;
++                    clGetEventProfilingInfo(tev[(size_t) i], CL_PROFILING_COMMAND_START, sizeof(a), &a, nullptr);
++                    clGetEventProfilingInfo(tev[(size_t) i], CL_PROFILING_COMMAND_END, sizeof(e), &e, nullptr);
++                    clReleaseEvent(tev[(size_t) i]);
++                    if (i == 0) { first = a; }
++                    last = e;
++                    b += (double) (e - a) / 1000.0;
++                }
++                if (run > 0) {
++                    span[nr] = (double) (last - first) / 1000.0 / NL; busy[nr] = b / NL;
++                    wall[nr] = std::chrono::duration<double, std::micro>(t1 - t0).count() / NL; nr++;
++                }
++            }
++            if (tok && nr == 5) {
++                std::sort(span, span + 5); std::sort(busy, busy + 5); std::sort(wall, wall + 5);
++                GGML_LOG_WARN("ggml_opencl: ftrace_probe_transition seq=%s/%s launches=%d bytes_a_launch=1048576 span_us=%.3f busy_us=%.3f idle_us=%.3f wall_us=%.3f (a launch, median of 5)\n",
++                              ks[pairs[pi][0]].tag, ks[pairs[pi][1]].tag, NL, span[2], busy[2], span[2] - busy[2], wall[2]);
++            }
++        }
++        if (!tok) { GGML_LOG_WARN("ggml_opencl: ftrace_probe_transition FAILED (build or enqueue)\n"); }
++        for (int i = 0; i < nk; i++) { if (ks[i].k != nullptr) { clReleaseKernel(ks[i].k); } }
++        for (int oi = 0; oi < 2; oi++) { if (tp[oi] != nullptr) { clReleaseProgram(tp[oi]); } }
++    }
+     if (!bad && ngbs == 9 && nbus == 9) {
+         std::sort(gbs, gbs + 9);
+         std::sort(bus, bus + 9);
+@@ -19536,6 +19745,109 @@ static void ggml_cl_ftrace_graph_end (ggml_backend_opencl_context * ctx, const s
+         }
+     }
+ 
++
++    // GGML_OPENCL_FTRACE_LAUNCHES=<file>: the launches of a graph in the order the device ran them, one line
++    // each (L), a line a node (N) and a line a kernel and local size (K) with what the driver says about the
++    // build: sub-group size, compile-time work-group size, local, private and spill memory, and whether the
++    // program was built with 256 registers a thread. Written for graph 1 and for the first six graphs behind
++    // every graph of more than GGML_OPENCL_FTRACE_LAUNCHES_MAX launches (default 2000: a prompt's graphs), the
++    // node lines for the first of the six only.
++    {
++        static const char * ln_path  = getenv("GGML_OPENCL_FTRACE_LAUNCHES");
++        static const char * ln_ev    = getenv("GGML_OPENCL_FTRACE_LAUNCHES_MAX");
++        static const size_t ln_max   = ln_ev != nullptr ? (size_t) atoi(ln_ev) : 2000;
++        static int          ln_graph = 0;
++        static int          ln_since = 0;
++        const int gno = ln_graph++;
++        if (ln_path != nullptr && ln_path[0] != '\0' && graph != nullptr) {
++            struct ln_row { cl_ulong start; int node; const ggml_cl_ftrace_launch_rec * rec; };
++            std::vector<ln_row> rows;
++            for (size_t i = 0; i < g_cl_ftrace_nodes.size(); i++) {
++                for (auto & rec : g_cl_ftrace_nodes[i].launches) {
++                    if (rec.measured) { rows.push_back({ rec.start, (int) i, &rec }); }
++                }
++            }
++            for (auto & rec : g_cl_ftrace_un) {
++                if (rec.measured) { rows.push_back({ rec.start, -1, &rec }); }
++            }
++            std::stable_sort(rows.begin(), rows.end(), [](const ln_row & a, const ln_row & b) { return a.start < b.start; });
++            const bool ln_big = rows.size() > ln_max;
++            if (ln_big) { ln_since = 0; } else { ln_since++; }
++            const bool ln_dump  = gno == 1 || (!ln_big && ln_since <= 6);
++            const bool ln_nodes = gno == 1 || (!ln_big && ln_since == 1);
++            FILE * lf = ln_dump ? fopen(ln_path, "a") : nullptr;
++            if (lf != nullptr && !rows.empty()) {
++                static std::set<std::string> said;
++                fprintf(lf, "G graph=%d nodes=%d launches=%zu enq_us=%.1f wait_us=%.1f\n", gno, n, rows.size(),
++                        std::chrono::duration<double, std::micro>(tl_t1 - g_cl_ftrace_tl_t0).count(),
++                        std::chrono::duration<double, std::micro>(tl_t2 - tl_t1).count());
++                for (int i = 0; i < n && ln_nodes; i++) {
++                    const struct ggml_tensor * t = graph->nodes[i];
++                    const bool has = (size_t) i < g_cl_ftrace_nodes.size();
++                    fprintf(lf, "N g=%d node=%d op=%s name=%s type=%s ne=%lld,%lld,%lld,%lld bytes=%zu view=%d group=%s skipped=%s", gno, i,
++                            ggml_op_name(t->op), t->name[0] ? t->name : "-", ggml_type_name(t->type),
++                            (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2], (long long) t->ne[3], ggml_nbytes(t),
++                            t->view_src != nullptr ? 1 : 0,
++                            has && g_cl_ftrace_nodes[i].fused_group[0] ? g_cl_ftrace_nodes[i].fused_group : "-",
++                            has && g_cl_ftrace_nodes[i].skipped != nullptr ? g_cl_ftrace_nodes[i].skipped : "-");
++                    for (int j = 0; j < GGML_MAX_SRC; j++) {
++                        const struct ggml_tensor * a = t->src[j];
++                        if (a == nullptr) { continue; }
++                        fprintf(lf, " src=%s|%s|%s|%zu|%lld,%lld,%lld,%lld", a->op == GGML_OP_NONE ? "leaf" : ggml_op_name(a->op),
++                                a->name[0] ? a->name : "-", ggml_type_name(a->type), ggml_nbytes(a),
++                                (long long) a->ne[0], (long long) a->ne[1], (long long) a->ne[2], (long long) a->ne[3]);
++                    }
++                    fprintf(lf, "\n");
++                }
++                const cl_ulong t0 = rows[0].start;
++                cl_ulong prev_end = t0;
++                for (size_t r = 0; r < rows.size(); r++) {
++                    const ggml_cl_ftrace_launch_rec & rec = *rows[r].rec;
++                    if (rec.k != nullptr && g_cl_ftrace_ctx != nullptr) {
++                        char key[160];
++                        snprintf(key, sizeof(key), "%p/%zu,%zu,%zu", (void *) rec.k, rec.l[0], rec.l[1], rec.l[2]);
++                        if (said.insert(key).second) {
++                            size_t cw[3] = { 0, 0, 0 }, mult = 0, sg = 0, sgc = 0;
++                            cl_ulong slm = 0, priv = 0, spill = 0;
++                            cl_device_id dev = g_cl_ftrace_ctx->device;
++                            clGetKernelWorkGroupInfo(rec.k, dev, CL_KERNEL_COMPILE_WORK_GROUP_SIZE, sizeof(cw), cw, nullptr);
++                            clGetKernelWorkGroupInfo(rec.k, dev, CL_KERNEL_LOCAL_MEM_SIZE, sizeof(slm), &slm, nullptr);
++                            clGetKernelWorkGroupInfo(rec.k, dev, CL_KERNEL_PRIVATE_MEM_SIZE, sizeof(priv), &priv, nullptr);
++                            clGetKernelWorkGroupInfo(rec.k, dev, CL_KERNEL_PREFERRED_WORK_GROUP_SIZE_MULTIPLE, sizeof(mult), &mult, nullptr);
++                            const cl_int se = clGetKernelWorkGroupInfo(rec.k, dev, 0x4109 /* CL_KERNEL_SPILL_MEM_SIZE_INTEL */, sizeof(spill), &spill, nullptr);
++#if CL_TARGET_OPENCL_VERSION >= 210
++                            if (rec.dim > 0 && rec.l[0] > 0) {
++                                clGetKernelSubGroupInfo(rec.k, dev, CL_KERNEL_MAX_SUB_GROUP_SIZE_FOR_NDRANGE, sizeof(size_t) * (size_t) rec.dim, rec.l, sizeof(sg), &sg, nullptr);
++                                clGetKernelSubGroupInfo(rec.k, dev, CL_KERNEL_SUB_GROUP_COUNT_FOR_NDRANGE, sizeof(size_t) * (size_t) rec.dim, rec.l, sizeof(sgc), &sgc, nullptr);
++                            }
++#endif
++                            int grf = 0; unsigned long oh = 5381;
++                            cl_program prg = nullptr;
++                            if (clGetKernelInfo(rec.k, CL_KERNEL_PROGRAM, sizeof(prg), &prg, nullptr) == CL_SUCCESS && prg != nullptr) {
++                                size_t on = 0;
++                                if (clGetProgramBuildInfo(prg, dev, CL_PROGRAM_BUILD_OPTIONS, 0, nullptr, &on) == CL_SUCCESS && on > 0) {
++                                    std::string ot(on, '\0');
++                                    clGetProgramBuildInfo(prg, dev, CL_PROGRAM_BUILD_OPTIONS, on, &ot[0], nullptr);
++                                    grf = ot.find("256-GRF") != std::string::npos ? 256 : 128;
++                                    for (char c : ot) { if (c != '\0') { oh = oh * 33ul + (unsigned char) c; } }
++                                }
++                            }
++                            fprintf(lf, "K k=%p kernel=%s lws=%zu,%zu,%zu sg=%zu sgcount=%zu cwgs=%zu,%zu,%zu slm=%llu priv=%llu spill=%lld mult=%zu grf_opt=%d opts=%08lx\n",
++                                    (void *) rec.k, rec.name, rec.l[0], rec.l[1], rec.l[2], sg, sgc, cw[0], cw[1], cw[2],
++                                    (unsigned long long) slm, (unsigned long long) priv, se == CL_SUCCESS ? (long long) spill : -1ll, mult, grf, oh & 0xfffffffful);
++                        }
++                    }
++                    fprintf(lf, "L g=%d i=%zu node=%d k=%p kernel=%s dim=%d gws=%zu,%zu,%zu lws=%zu,%zu,%zu start_ns=%llu dur_ns=%llu gap_ns=%lld\n",
++                            gno, r, rows[r].node, (void *) rec.k, rec.name, rec.dim, rec.g[0], rec.g[1], rec.g[2], rec.l[0], rec.l[1], rec.l[2],
++                            (unsigned long long) (rec.start - t0), (unsigned long long) (rec.end - rec.start),
++                            (long long) rec.start - (long long) prev_end);
++                    if (rec.end > prev_end) { prev_end = rec.end; }
++                }
++            }
++            if (lf != nullptr) { fclose(lf); }
++        }
++    }
++
+     for (auto & nd : g_cl_ftrace_nodes) {
+         for (auto & rec : nd.launches) {
+             if (rec.ev != nullptr) { clReleaseEvent(rec.ev); }
+@@ -19697,7 +20009,7 @@ static void ggml_cl_r5a_check_flush(ggml_backend_opencl_context * ctx, int i) {
+             }
+         }
+         if (nd == 0) {
+-            GGML_LOG_INFO("ggml_opencl: r5a_check lever=%s node=%d bytes=%zu GREEN\n", p.name.c_str(), p.node, b.size());
++            GGML_LOG_WARN("ggml_opencl: r5a_check lever=%s node=%d bytes=%zu GREEN\n", p.name.c_str(), p.node, b.size());
+         } else {
+             GGML_LOG_ERROR("ggml_opencl: r5a_check lever=%s node=%d bytes=%zu RED differing=%zu first=%zu lever=0x%02x chain=0x%02x\n",
+                            p.name.c_str(), p.node, b.size(), nd, first, (unsigned) p.a[first], (unsigned) b[first]);
+-- 
+2.39.5
+

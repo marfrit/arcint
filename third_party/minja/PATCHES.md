@@ -140,3 +140,25 @@ stable) and is always case-sensitive (its FIXME); the signature is followed,
 the semantics are Jinja2's. The reserved template-context keys
 (`core/chat.cpp`) now name `sort`, and `float`, which its 2026-11-22 entry added
 without reserving. Tests: `tests/test_qwen4_template.cpp`.
+
+## `sameas` test, `unique(case_sensitive=)`, and `replace` filter (2026-12-22)
+
+`minja.hpp`, `Parser::parseLogicalCompare`, `BinaryOpExpr`, and `Context::builtins`
+(`unique`, `replace`): Muse Glimmer 1.5's `chat_template` uses `d is not sameas false` /
+`mfn.defer_loading is sameas false` (namespace tool deferral),
+`rt.names | unique(case_sensitive=true)` (valid recipients list), and
+`value | string | replace(...)` (`esc`/`esc_header`/`esc_attr`). Without `sameas`
+the template fails to parse at model load; without `replace` as a filter every
+render throws `Value is not callable: null`; without `case_sensitive` every tool
+render throws `Named argument case_sensitive not found for function unique`.
+
+`sameas` checks strict type and value identity (`false is sameas false` is true;
+`0 is sameas false` and `none is sameas false` are false). `unique` accepts
+`case_sensitive` (default false, ASCII-lowercased string keys as in Jinja2; true
+compares values directly). `replace` exposes `replace(s, old, new, count=none)`
+matching Jinja2's filter, and is added to `reserved_template_context_key`
+(`core/chat.cpp`). In `chat-template.hpp`, the tool-call capability probe also
+recognizes `name="argument_needle"` (ATEM XML parameter attributes) so
+`supports_tool_calls`, `requires_object_arguments`, `supports_parallel_tool_calls`,
+and `supports_tool_responses` report accurately on Muse Glimmer templates.
+Tests: `tests/test_muse_glimmer.cpp`.

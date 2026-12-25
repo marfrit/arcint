@@ -1,0 +1,197 @@
+From cb7961727f700dd51e09fb322af829f3a9feec99 Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Mon, 14 Dec 2026 04:02:25 +0100
+Subject: [PATCH 47] opencl: the pick list in a work-group of 64 sub-groups (GGML_OPENCL_PICK_WIDE)
+
+kernel_r5a_pick_list writes the cells of the list a sub-group a run of words, word after word, and
+the launch waits for the longest run. kernel_r5a_pick_list_w is the same kernel for a work-group of
+1024: a run is a quarter as long, and the counts of the sub-groups in front are added a count a
+lane instead of one after the other. The same bits and the same places. Opt-in.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp     |  17 ++++-
+ ggml/src/ggml-opencl/kernels/r5a_attn.cl | 120 +++++++++++++++++++++++++++++++
+ 2 files changed, 135 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index f90df1e..fb436ac 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -2487,6 +2487,7 @@ struct ggml_backend_opencl_context {
+     cl_kernel kernel_r5a_fwht_gate_64 = nullptr;
+     cl_kernel kernel_r5a_set_row_pad = nullptr, kernel_r5a_get_rows_sum = nullptr, kernel_r5a_indexer_q8 = nullptr;
+     cl_kernel kernel_r5a_pick_list = nullptr;
++    cl_kernel kernel_r5a_pick_list_w = nullptr;   // 64 sub-groups a work-group (GGML_OPENCL_PICK_WIDE)
+     // check modes (GGML_OPENCL_<lever>_CHECK=1, see ggml_cl_r5a_check_run): a lever of one node follows r5a_force
+     // (true: its kernel, false: today's) and names itself in r5a_used; r5a_pend holds the lever's result of a site
+     // until today's chain has written the same place
+@@ -7504,6 +7505,17 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+             backend_ctx->kernel_r5a_get_rows_sum      = mk("kernel_r5a_get_rows_q8_0_sum");
+             backend_ctx->kernel_r5a_indexer_q8        = mk("kernel_r5a_lightning_indexer_q8");
+             backend_ctx->kernel_r5a_pick_list         = mk("kernel_r5a_pick_list");
++            // GGML_OPENCL_PICK_WIDE=1 (opt-in): the pick list in a work-group of 1024
++            if (const char * pw_env = getenv("GGML_OPENCL_PICK_WIDE")) {
++                if (atoi(pw_env) != 0) {
++                    backend_ctx->kernel_r5a_pick_list_w = mk("kernel_r5a_pick_list_w");
++                    if (backend_ctx->kernel_r5a_pick_list_w != nullptr &&
++                        backend_ctx->get_kernel_workgroup_size(backend_ctx->kernel_r5a_pick_list_w) < 1024) {
++                        backend_ctx->kernel_r5a_pick_list_w = nullptr;
++                    }
++                    GGML_LOG_WARN("TAKEN src=opencl op=FLASH_ATTN_EXT path=pick_wide built=%d\n", backend_ctx->kernel_r5a_pick_list_w != nullptr ? 1 : 0);
++                }
++            }
+             CL_CHECK(clReleaseProgram(prog));
+         }
+         GGML_LOG_CONT(".");
+@@ -20581,7 +20593,8 @@ static int ggml_cl_r5a_list_site(ggml_backend_opencl_context * ctx, const ggml_c
+ }
+ static void ggml_cl_r5a_pick_list(ggml_backend_opencl_context * ctx, const ggml_tensor * m, cl_mem out, cl_ulong off_out, int n_kv_max, const ggml_tensor * dst) {
+     const ggml_tensor * mk = m->src[0], * tk = m->src[1], * sc = m->src[2], * bl = m->src[3], * ex = m->src[4];
+-    cl_kernel k = ctx->kernel_r5a_pick_list;
++    const bool pick_w = ctx->kernel_r5a_pick_list_w != nullptr;
++    cl_kernel k = pick_w ? ctx->kernel_r5a_pick_list_w : ctx->kernel_r5a_pick_list;
+     const cl_mem mm = ggml_cl_r5a_mem(mk), mt = ggml_cl_r5a_mem(tk);
+     const cl_mem ms = sc ? ggml_cl_r5a_mem(sc) : nullptr, mb = bl ? ggml_cl_r5a_mem(bl) : nullptr, me = ex ? ggml_cl_r5a_mem(ex) : nullptr;
+     const cl_ulong om = ggml_cl_r5a_off(mk), ot = ggml_cl_r5a_off(tk);
+@@ -20615,7 +20628,7 @@ static void ggml_cl_r5a_pick_list(ggml_backend_opencl_context * ctx, const ggml_
+     CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nee0));
+     CL_CHECK(clSetKernelArg(k, a++, sizeof(cl_ulong), &nbe0));
+     CL_CHECK(clSetKernelArg(k, a++, sizeof(int),      &n_kv_max));
+-    size_t gws[2] = { 256, 1 }, lws[2] = { 256, 1 };
++    size_t gws[2] = { pick_w ? (size_t) 1024 : (size_t) 256, 1 }, lws[2] = { pick_w ? (size_t) 1024 : (size_t) 256, 1 };
+     ctx->enqueue_ndrange_kernel(k, 2, gws, lws, dst);
+ }
+ 
+diff --git a/ggml/src/ggml-opencl/kernels/r5a_attn.cl b/ggml/src/ggml-opencl/kernels/r5a_attn.cl
+index 310bb4f..07a531d 100644
+--- a/ggml/src/ggml-opencl/kernels/r5a_attn.cl
++++ b/ggml/src/ggml-opencl/kernels/r5a_attn.cl
+@@ -366,3 +366,123 @@ kernel void kernel_r5a_pick_list(
+         o += (int) popcount(x);
+     }
+ }
++
++// kernel_r5a_pick_list for a work-group of up to 64 sub-groups (GGML_OPENCL_PICK_WIDE=1). A sub-group writes the
++// cells of its run of words one word after the other, so the launch waits for the longest run: with 64 sub-groups
++// a run is a quarter of what it is with 16. The counts of the sub-groups in front are added by the lanes (a count
++// a lane, 16 a round) instead of one after the other. The same bits, the same places: whole numbers.
++R5A_REQD_SG16
++kernel void kernel_r5a_pick_list_w(
++        global const char * mask,
++        ulong               offsetm,
++        global const char * top_k,
++        ulong               offsetk,
++        global const char * score,
++        ulong               offsets,
++        global const char * blocks,
++        ulong               offsetb,
++        global const char * extra,
++        ulong               offsete,
++        global       char * out_void,
++        ulong               offseto,
++        ulong nem0,
++        ulong nek0,
++        ulong nbk0,
++        ulong nes0,
++        ulong nbs0,
++        ulong neb0,
++        ulong neb1,
++        ulong nbb0,
++        ulong nbb1,
++        ulong nee0,
++        ulong nbe0,
++        int   n_kv_max
++) {
++    const int tid = get_local_id(0);
++    const int nth = get_local_size(0);
++    const int sg  = get_sub_group_id();
++    const int nsg = get_num_sub_groups();
++    const int sl  = get_sub_group_local_id();
++    const int nw  = (int) ((nem0 + 31) / 32);
++    local uint bits[R5A_LW];
++    local int  cnt[64];
++    global const ushort * mask_row = (global const ushort *) (mask + offsetm);
++    global int    * out  = (global int *) (out_void + offseto);
++    global ushort * vals = (global ushort *) (out + 1 + n_kv_max);
++
++    for (int w = tid; w < nw; w += nth) {
++        bits[w] = 0;
++    }
++    barrier(CLK_LOCAL_MEM_FENCE);
++    const ulong n_pick = blocks ? neb1 : score ? nes0 : nem0;
++    for (ulong j = tid; j < nek0 + nee0; j += nth) {
++        if (j >= nek0) {
++            const int c = *(global const int *) (extra + offsete + (j - nek0)*nbe0);
++            if (c >= 0 && (ulong) c < nem0 && (mask_row[c] & (ushort) 0x7c00) != (ushort) 0x7c00) {
++                atomic_or(bits + (c >> 5), 1u << (c & 31));
++            }
++            continue;
++        }
++        const int p = *(global const int *) (top_k + offsetk + j*nbk0);
++        if (p < 0 || (ulong) p >= n_pick) {
++            continue;
++        }
++        if (score && !(*(global const float *) (score + offsets + p*nbs0) > -INFINITY)) {
++            continue;
++        }
++        if (blocks) {
++            for (ulong k = 0; k < neb0; ++k) {
++                const int c = *(global const int *) (blocks + offsetb + k*nbb0 + p*nbb1);
++                if (c >= 0 && (ulong) c < nem0 && (mask_row[c] & (ushort) 0x7c00) != (ushort) 0x7c00) {
++                    atomic_or(bits + (c >> 5), 1u << (c & 31));
++                }
++            }
++        } else if ((ulong) p < nem0 && (mask_row[p] & (ushort) 0x7c00) != (ushort) 0x7c00) {
++            atomic_or(bits + (p >> 5), 1u << (p & 31));
++        }
++    }
++    barrier(CLK_LOCAL_MEM_FENCE);
++    const int per = (nw + nsg - 1) / nsg;
++    const int w0  = min(sg * per, nw);
++    const int w1  = min(w0 + per, nw);
++    int c = 0;
++    for (int w = w0 + sl; w < w1; w += R5A_SG) {
++        c += (int) popcount(bits[w]);
++    }
++    c = sub_group_reduce_add(c);
++    if (sl == 0) {
++        cnt[sg] = c;
++    }
++    barrier(CLK_LOCAL_MEM_FENCE);
++    int o = 0;
++    for (int b = 0; b < sg; b += R5A_SG) {
++        const int s = b + sl;
++        o += sub_group_reduce_add(s < sg ? cnt[s] : 0);
++    }
++    if (sg == 0) {
++        int acc = 0;
++        for (int b = 0; b < nsg; b += R5A_SG) {
++            const int s = b + sl;
++            acc += sub_group_reduce_add(s < nsg ? cnt[s] : 0);
++        }
++        if (sl == 0) {
++            out[0] = min(acc, n_kv_max);
++        }
++    }
++    for (int w = w0; w < w1; ++w) {
++        const uint x = bits[w];
++        #pragma unroll
++        for (int j = 0; j < 2; ++j) {
++            const int bit = R5A_SG * j + sl;
++            if ((x >> bit) & 1u) {
++                const int pos = o + (int) popcount(x & ((1u << bit) - 1u));
++                if (pos < n_kv_max) {
++                    const int cell = w * 32 + bit;
++                    out[1 + pos] = cell;
++                    vals[pos]    = mask_row[cell];
++                }
++            }
++        }
++        o += (int) popcount(x);
++    }
++}
+-- 
+2.39.5
+

@@ -1,9 +1,11 @@
 # arcint — Design
 
-State as of 2026-11-18: arcint **1.7.0** on llama.cpp **`3e4dfa8`** with the
-patch series `contrib/llama.cpp/patches`: 98 patch files, the 12 folded ones
+State as of 2026-12-21: arcint **1.9.6**, released 2026-12-21 (tag `v1.9.6`; the
+`CHANGELOG.md` entry is headed 2026-12-20; 1.9.5 released 2026-12-17)
+on llama.cpp **`74e7f44`** (2026-12-03) with the patch series
+`contrib/llama.cpp/patches`: 407 patch files, the 12 folded ones
 (`0000-01` to `0000-12`, the former 0001-0096; `FOLDED.md` there resolves the old
-numbers) and 0097-0131n (0119-0123, 0125, 0126 and 0129-0131n are the KV window, an opt-in; 0126 also widens `GGML_MAX_SRC` for every tensor). One engine: libllama with
+numbers) and 0097-0586 one by one (0119-0123, 0125, 0126 and 0129-0131n are the KV window, an opt-in; 0126 also widens `GGML_MAX_SRC` for every tensor). One engine: libllama with
 ggml's OpenCL backend and arcint's Intel kernels. Three language services run
 in production on Intel Arc cards: the dense Qwen3.8-27B agent on the 24 GB Arc
 Pro B60, Qwen3.8-Flash-Next (125B-A6B) on the 32 GB Arc Pro B70 since 1.8.x
@@ -478,7 +480,7 @@ The cards (`measured-here` unless marked):
    └──────────────────────────────┬─────────────────────────────────┘
                                   │ libllama C API
    ┌──────────────────────────────▼─────────────────────────────────┐
-   │ llama.cpp 3e4dfa8 + contrib/llama.cpp/patches 0001-0079        │
+   │ llama.cpp 74e7f44 + contrib/llama.cpp/patches, 407 files       │
    │  model, tokenizer, unified KV with a window per lane,          │
    │  recurrent state with per-token snapshots,                     │
    │  expert cache: VRAM slots + USM host bank + CPU misses         │
@@ -508,11 +510,13 @@ The cards (`measured-here` unless marked):
 
 ### 3.2 Kernels: the patch series
 
-`contrib/llama.cpp/patches` holds 34 patch files against the pin: 0001-0096
+`contrib/llama.cpp/patches` holds 407 patch files against the pin: 0001-0096
 folded into 12 (`0000-01` to `0000-12`; `FOLDED.md` there resolves the old
-numbers, which stay as labels in the record) and 0097-0118, each with its
-measurement, KL, red case and review in `contrib/llama.cpp/README.md`
-(`measured-here` throughout). By what they change:
+numbers, which stay as labels in the record) and 0097-0586 one by one, their
+measurements, KL, red cases and reviews in `contrib/llama.cpp/README.md` (a
+section a patch, a range section a merge's series; `measured-here` throughout).
+The table below names the mechanisms of the folded series by their old labels;
+`docs/concepts.md` reads the whole catalogue by mechanism. By what they change:
 
 | area | patches | what |
 |---|---|---|
@@ -668,8 +672,11 @@ count) fail that test.
   target's own pick, though the target's picks depend on how many rows a
   verify carries, so the text is not the plain loop's. A checkpoint carries
   the drafter's window, as llama.cpp's server's does; a prefill injects only the rows the window and the
-  checkpoints need (the operator's call, beyond the reference). Built and
-  opt-in; measured in §8.5.
+  checkpoints need (the operator's call, beyond the reference). Since 1.9.6
+  the drafter reads the target's layer inputs where the target produced them,
+  device to device, with the host copies as the fallback and as the bit-for-bit
+  reference of the check (§8.5); a decode whose rows its window never reaches
+  asks for no layer inputs at all. Built and opt-in; measured in §8.5.
 
 ### 3.6 Sampling
 
@@ -810,15 +817,21 @@ the page cache: an IQ3_XXS "28 t/s" was warm pages, 4-5 t/s from ZFS,
 
 ### 3.10 Lanes and two cards
 
-- **Named lanes** (`--served-model-name A,B --lane-ctx CA,CB`): one process,
-  one copy of the weights, a context per lane, one unified KV pool in which
-  each lane attends over its own window of cells (0026, 0029). With both
-  lanes decoding, a step combiner drafts for both in one MTP loop and
-  verifies both in one `llama_decode` (0028): 21.6 + 21.7 t/s against 15.9 +
-  15.8 taking turns (dense agent, MTP 5, `measured-here`). Recurrent state
-  and checkpoints stay per lane. Flash-Next's indexed memory refuses
-  windows. The production agent runs one lane: the two-lane test drive of
-  2026-10-08 ended because a lane slowed with the other's pool fill before
+- **Named lanes** (`--served-model-name A,B --lane-ctx CA,CB`) — **known-broken,
+  refused at the start.** The mode's unified KV pool answers the *same* wrong
+  text for every prompt (patch 0119's slot collision, measured on the CPU
+  backend; the known-issue entry is `CHANGELOG.md` 1.9.4 and `README.md`
+  "Known limits"), so `src/config.cpp` refuses `--lane-ctx` at the start rather
+  than serving it, and the numbers in this bullet are the runs made **before**
+  the defect was found — not a description of what this build serves. As
+  designed: one process, one copy of the weights, a context per lane, one
+  unified KV pool in which each lane attends over its own window of cells
+  (0026, 0029). With both lanes decoding, a step combiner drafts for both in
+  one MTP loop and verifies both in one `llama_decode` (0028): 21.6 + 21.7 t/s
+  against 15.9 + 15.8 taking turns (dense agent, MTP 5, `measured-here`).
+  Recurrent state and checkpoints stay per lane. Flash-Next's indexed memory
+  refuses windows. The production agent runs one lane: the two-lane test drive
+  of 2026-10-08 ended because a lane slowed with the other's pool fill before
   0026 (`docs/campaigns/lanes-agent-subagent.md` (on the `qfndev` branch)).
 - **Two cards** (`--device GPU.0,GPU.1 --llama-layer-split K`): layers
   [0, K) on the first card, [K, n_layer) and the output head on the second,
@@ -855,11 +868,14 @@ contract `docs/imggen-service.md`.
 |---|---|
 | `POST /v1/chat/completions` | OpenAI-compatible; SSE and non-stream; `chat_template_kwargs.enable_thinking`, `reasoning_effort`; `tools` |
 | `POST /v1/completions` | raw completion; accepts token-id prompts |
-| `GET /v1/models` | one entry per served name with the context it is **running with** (§4.2) |
+| `POST /v1/embeddings` | OpenAI-compatible, `--embedding` only (without it: llama.cpp server's 501); `input` a string, a list, token ids or a content list; `encoding_format` `float`/`base64`; a request's own `embd_normalize`; `docs/embedding-service.md` |
+| `POST /embeddings` | llama-server-compatible: `content`, a bare array answer, one vector a token with pooling `none` |
+| `GET /v1/models` | one entry per served name with the context it is **running with** (§4.2), and with `--embedding` the vector width and the pooling |
 | `GET /health` | model, loaded, slots free/total, queue depth; per lane with named lanes |
-| `GET /props` | the served file and architecture, context, KV types, MTP state, sampler defaults and provenance, build info, `downgrades` (paths other than the one a weight's type promises, since the process started) |
+| `GET /props` | the served file and architecture, context, KV types, MTP state, sampler defaults and provenance, build info, the embeddings mode with `n_embd` and the pooling, `downgrades` (paths other than the one a weight's type promises, since the process started) |
 | `POST /tokenize` | llama-server-compatible: `content` → ids, `with_pieces` → `{id, piece}` (a piece that is not valid UTF-8 on its own is its array of byte values); a chat or Responses body → `{tokens, count}`, the prompt the request would decode, through the same prepare path |
 | `POST /detokenize` | llama-server-compatible: `tokens` → `content`, special tokens rendered as text |
+| `GET /metrics` | with `--metrics`: counters, among them the decode's `arcint_logits_rows_pulled_total`, `arcint_logits_rows_device_total` and `arcint_logits_steps_total` (§8.7) |
 
 `usage.completion_tokens_details` carries `accepted_prediction_tokens` /
 `rejected_prediction_tokens`. Console output goes to stderr, one greppable
@@ -940,7 +956,20 @@ reported, not a veto.
   against 7 of 10 fails, 3 against 7 does not). It replaces a fixed score on
   sampled runs: at Qwen4-35B-A3B's 5 perfect runs in 10 (`measured-here`),
   "three runs, all perfect" fails the last release itself seven times in
-  eight.
+  eight. (2) is decided in the tree, not in a job directory:
+  `tests/acceptance/answers.py` reads the two arms' runs, checks the reading
+  (10 an arm, one shared seed a run, distinct seeds across runs, interleaved,
+  no third arm) and prints the exact test and
+  `ANSWERS PASS|FAIL|UNMEASURABLE`; the release checklist carries the
+  command and the exit codes, and `docs/decisions/2026-12-10-answer-quality-release-gate.md`
+  carries the decision, its primary-record gap (no record of that date
+  exists; the rule is stated from a later paraphrase) and what FAIL means.
+  Only the default invocation is the gate (10 runs an arm, 10 cases,
+  p < 0.05); another shape needs `--experiment` and says so, and every
+  outcome that is not a decision prints `ANSWERS UNMEASURABLE` and exits 2.
+  Making the runs is the operator's harness (`docs/design-pruefstand-cell.md`),
+  so the `pruefstand` cells stay reports: one greedy trajectory per cell (no
+  paired second arm) cannot carry a paired test.
 - **Speed against the last release** (`decision`, operator, 2026-10-16):
   the release candidate and the last release's binary served alternately in
   one window (old/new/old/new, the units' flags); the candidate may not be
@@ -995,7 +1024,7 @@ reported, not a veto.
 |---|---|---|---|
 | Unit tests | every commit | seconds to minutes | `ctest -L unit` in the stub build; the op suites and red case of any patch that changes |
 | Milestone gates | once per increment | one card window | KL as served, the op suites, and the served check of the service the change touches, one process per configuration |
-| Acceptance | once per release, before the tag | about an hour per card | <!-- BEGIN GENERATED by tools/acceptance_manifest.py; verify with its check mode -->`agent-equivalence` gates the answers right in every arm: two greedy runs, a lane's reused prefix against a fresh process, a checkpoint resume against a full re-prefill, MTP on against off, one lane against two (reports byte equality of each pair (tripwire, §3.4 point 5)); `coder-equivalence` gates the answers right in every arm: two greedy runs, a lane's reused prefix against a fresh process, a checkpoint resume against a full re-prefill, MTP on against off, one lane against two (reports byte equality of each pair (tripwire, §3.4 point 5)); `agent-concurrency` gates no cross-lane bleed in both start orders, both lanes used, the 404 for an unknown lane name, cancellation, the 503 with the lane's numbers after the queue timeout (references: not yet filled); `coder-concurrency` gates no cross-lane bleed in both start orders, both lanes used, the 404 for an unknown lane name, cancellation, the 503 with the lane's numbers after the queue timeout (references: not yet filled); `agent-served` gates Paris and the needle right; prefill at both depths reported against the release floor (the last pre-tag numbers; the speed gate is the same-window A/B against the last release, §5) (reports peak VRAM and GTT) (references: prefill-55k 708.65 t/s (report, not a veto: lower-is-worse than 708.5 t/s is printed REGRESSED, the gate is the A/B); prefill-138k 498.45 t/s (report, not a veto: lower-is-worse than 498.3 t/s is printed REGRESSED, the gate is the A/B)); `coder-served` gates Paris and the needle right; decode on each answer reported against the release floor (the speed gate is the same-window A/B, §5) (reports peak VRAM and GTT) (references: decode-a 51.05 t/s (report, not a veto: lower-is-worse than 50.9 t/s is printed REGRESSED, the gate is the A/B); decode-b 47.45 t/s (report, not a veto: lower-is-worse than 47.3 t/s is printed REGRESSED, the gate is the A/B); decode-c 43.95 t/s (report, not a veto: lower-is-worse than 43.8 t/s is printed REGRESSED, the gate is the A/B); prefill-41k 724.25 t/s (report, not a veto: lower-is-worse than 723.5 t/s is printed REGRESSED, the gate is the A/B)); `flashnext-served` gates Paris and the needle right; prefill at 20k and decode reported against the release floor (the speed gate is the same-window A/B, §5) (reports peak VRAM and GTT) (references: prefill-20k 617.17 t/s (report, not a veto: lower-is-worse than 615.8 t/s is printed REGRESSED, the gate is the A/B); decode 35.27 t/s (report, not a veto: lower-is-worse than 35.0 t/s is printed REGRESSED, the gate is the A/B)); `sanitizers` gates zero sanitizer reports (reports the stub build (no card): unit, roundtrip, stress); `package-build` gates the package build succeeds, is version-stamped, and its ggml-cpu is native (AVX2); a post-deploy smoke run and a fresh container follow the install, outside this cell; `pruefstand` gates nothing: one greedy score on the coder through the deployed package, reported; the gate is the answer task against the last release, 10 runs an arm (§5) (references: score 9 points (report, not a veto: lower-is-worse than 9 points is printed REGRESSED, the gate is the A/B)); `pruefstand-agent` gates nothing: one greedy score on the agent through the deployed package, reported; the gate is the answer task against the last release, 10 runs an arm (§5) (references: score 10 points (report, not a veto: lower-is-worse than 9 points is printed REGRESSED, the gate is the A/B)) <!-- END GENERATED by tools/acceptance_manifest.py --> |
+| Acceptance | once per release, before the tag | about an hour per card | <!-- BEGIN GENERATED by tools/acceptance_manifest.py; verify with its check mode -->`agent-equivalence` gates the answers right in every arm: two greedy runs, a lane's reused prefix against a fresh process, a checkpoint resume against a full re-prefill, MTP on against off, one lane against two (reports byte equality of each pair (tripwire, §3.4 point 5)); `coder-equivalence` gates the answers right in every arm: two greedy runs, a lane's reused prefix against a fresh process, a checkpoint resume against a full re-prefill, MTP on against off, one lane against two (reports byte equality of each pair (tripwire, §3.4 point 5)); `agent-concurrency` gates no cross-lane bleed in both start orders, both lanes used, the 404 for an unknown lane name, cancellation, the 503 with the lane's numbers after the queue timeout (references: not yet filled); `coder-concurrency` gates no cross-lane bleed in both start orders, both lanes used, the 404 for an unknown lane name, cancellation, the 503 with the lane's numbers after the queue timeout (references: not yet filled); `agent-served` gates Paris and the needle right; prefill at both depths reported against the release floor (the last pre-tag numbers; the speed gate is the same-window A/B against the last release, §5) (reports peak VRAM and GTT) (references: prefill-55k 708.65 t/s (report, not a veto: lower-is-worse than 708.5 t/s is printed REGRESSED, the gate is the A/B); prefill-138k 498.45 t/s (report, not a veto: lower-is-worse than 498.3 t/s is printed REGRESSED, the gate is the A/B)); `coder-served` gates Paris and the needle right; decode on each answer reported against the release floor (the speed gate is the same-window A/B, §5) (reports peak VRAM and GTT) (references: decode-a 51.05 t/s (report, not a veto: lower-is-worse than 50.9 t/s is printed REGRESSED, the gate is the A/B); decode-b 47.45 t/s (report, not a veto: lower-is-worse than 47.3 t/s is printed REGRESSED, the gate is the A/B); decode-c 43.95 t/s (report, not a veto: lower-is-worse than 43.8 t/s is printed REGRESSED, the gate is the A/B); prefill-41k 724.25 t/s (report, not a veto: lower-is-worse than 723.5 t/s is printed REGRESSED, the gate is the A/B)); `flashnext-served` gates Paris and the needle right; prefill at 20k and decode reported against the release floor (the speed gate is the same-window A/B, §5) (reports peak VRAM and GTT) (references: prefill-20k 617.17 t/s (report, not a veto: lower-is-worse than 615.8 t/s is printed REGRESSED, the gate is the A/B); decode 35.27 t/s (report, not a veto: lower-is-worse than 35.0 t/s is printed REGRESSED, the gate is the A/B)); `sanitizers` gates zero sanitizer reports (reports the stub build (no card): unit, roundtrip, stress); `package-build` gates the package build succeeds, is version-stamped, and its ggml-cpu is native (AVX2); a post-deploy smoke run and a fresh container follow the install, outside this cell; `pruefstand` gates nothing: one greedy score on the coder through the deployed package, reported. One greedy run has no paired arms, so this cell reports and is not a gate; the answer-quality gate is tests/acceptance/answers.py on the answer tasks against the last release, 10 runs an arm, interleaved (§5, docs/decisions/2026-12-10-answer-quality-release-gate.md) (references: score 9 points (report, not a veto: lower-is-worse than 9 points is printed REGRESSED, the gate is the A/B)); `pruefstand-agent` gates nothing: one greedy score on the agent through the deployed package, reported. One greedy run has no paired arms, so this cell reports and is not a gate; the answer-quality gate is tests/acceptance/answers.py on the answer tasks against the last release, 10 runs an arm, interleaved (§5, docs/decisions/2026-12-10-answer-quality-release-gate.md) (references: score 10 points (report, not a veto: lower-is-worse than 9 points is printed REGRESSED, the gate is the A/B)) <!-- END GENERATED by tools/acceptance_manifest.py --> |
 
 The release procedure around it (pre-tag served check, second-model review,
 the package built and checked, a fresh container) is
@@ -1084,9 +1113,54 @@ GGUF repack) is at the tag `openvino-history`.
 | 1.1.0 | image generation (charter `docs/milestone-1.1.0.md`): Z-Image Turbo through sd.cpp's `sd-server` on arcint's ggml, patches 0057 and 0058, the `arcint-imggen` package | released 2026-10-18 |
 | 1.1.1 | more image models (charter `docs/milestone-1.1.1.md`): Qwen-Image (German lettering), FLUX.2 klein with editing, ESRGAN upscaling; patches 0059 and 0060; the gate's per-model tolerances | released 2026-10-18 |
 
-Every open lever or defect is a campaign in `docs/campaigns/`.
+The table is complete to 1.1.1; every release after it is in `CHANGELOG.md` with
+its runtime dependency, its card rows and its known issues. Every open lever or
+defect is a campaign in `docs/campaigns/`.
 
 ### 7.1 Current numbers
+
+#### The 1.9.6 release gate (2026-12-21)
+
+1.9.6 is gated by the same-window A/B of §5, not by a fresh absolute table.
+One model at a time, the candidate's package and 1.9.5's package are served
+alternately in one card window on the units' own flags; the KL arm runs
+`llama-perplexity` over a CPU-f32 reference capture, both arms capturing at the
+reference's own geometry (read from the file's header): Qwen4-35B-A3B at 2,735
+tokens and one chunk, Inkling 2 Mini at 4,096 tokens and one chunk, the same
+corpus and the same token ids on both sides. The references were captured on
+64-bit ARM hosts and both arms run x86-64, so the absolute KL against the
+reference carries one common offset; the deciding figure is the candidate
+against the 1.9.5 twin, both x86-64 in the same window, where that offset
+cancels. The answers run ten times an arm, interleaved, one shared seed a run,
+decided by `tests/acceptance/answers.py`; the speed arm reads the majority
+answer's runs (`tests/acceptance/ab.py`, both §5). `measured-here`.
+
+| model | gate | figure |
+|---|---|---|
+| Qwen4-35B-A3B Q4_K_M, B70 | KL along the decode path as served, candidate against the 1.9.5 twin | mean KL **+0.0000 nats**, against the window's own repeatability floor of 0.0167 nats |
+| Inkling 2 Mini, B60 | the same | mean KL **+0.0000 nats**, floor 0.0112 nats |
+| both | answers against 1.9.5, 10 runs an arm interleaved | **PASS**, one-sided Fisher p < 0.05 |
+| both | speed, old/new/old/new in one window | **PASS**: every answer's md5 identical in both arms; Qwen4-35B-A3B decodes 42.7 and 40.7 t/s, Inkling 2 Mini 42.6-42.8 and 40.6-40.8, prefill inside the allowance |
+| both | the three prefill levers against the all-off arm (their own prefill arm) | mean KL **0.0000 nats**, argmax agreement **1.0000**, greedy answers byte-identical (sha256 `957215f808c5b89a…` and `176b51a2480419f1…`) |
+
+The candidate is KL-identical to 1.9.5: 1.9.6 changes the prompt graph and the
+switch defaults, not the answers, and the one place it would have changed them
+(the exact few-column product) is the opt-in rather than the default (§7.3).
+
+**The levers 1.9.6 ships.** Nine decode levers of the series' laminar decode
+pipeline ship **on as a set**, in the modes the proof arm carried (`TOPK_NIB`,
+`ROUTER_TAIL1` and `KQ_RED_TAIL1` at 2, the other six at 1); each keeps its
+environment variable as its off switch (`=0`). The three prefill levers ship
+on, measurement-gated, on the proof above: `CVT_FUSE` 7 (bits 1, 2 and 4 —
+swiglu, mul, silu), `F32MM_BM` 1 with `F32MM_GATE1` 1, `HC_NORM_ROW` 1, each
+with `=0` as its kill switch. The switches the release audit moved ship at the
+value the measurement supports: `FEWQ_EXACT` 0, `MV_Q8_FLAT_MC` 0,
+`CONCAT_SMALL_MAX` 16,384 elements, `MV_Q8_ROWSPLIT_MC` 0, `GDN_RS_INTEL` off,
+`FUSE_QK_NORM_ROPE` off (the card A/B established no gain either way). Every
+switch row is in `docs/switches.md`; the decisions and the proofs are in
+`docs/decisions/`.
+
+#### The last full served table: 1.1.0's pre-tag check (2026-10-18)
 
 1.1.0's pre-tag check: the release package, the units' flags, the served
 check of each service (`tests/acceptance/cells/served_check.py`) through the
@@ -1185,6 +1259,49 @@ package from 0.5.5 to 0.7.11 shipped an SSE-only ggml-cpu (the recipe's
 `SOURCE_DATE_EPOCH` turned `GGML_NATIVE` off), found in 0.7.12 when the
 CPU misses made it cost 7.7 %.
 
+Four more fell in 1.9.6, each decided by the row it had never been given:
+
+- **"The exact few-column product is the safe default" — refuted, and in the
+  pro-exactness direction.** `GGML_OPENCL_FEWQ_EXACT=1` shipped on the
+  mechanism argument that the int8 few-column product is the lossy one and
+  the f32-activation path is not. With the row that decides it, the exact path
+  reads **1.02 points below** 1.9.5 in argmax agreement at 8 columns (95.10 %
+  against 96.12 %, bar 1.0) at a mean KL of 0.0162 against 0.0161 nats; at 3
+  columns it is inside (95.76 % against 95.54 %, 0.0161 against 0.0165), and
+  the served acceptance answer moved under it. `=0` is bit-identical to 1.9.5
+  at both column counts (`measured-here`, the B70, Qwen4-35B-A3B Q4_K_M, 1,367
+  rows). The `-b 1` KL the default had been argued on never reached the
+  2..16-column shape. `=1` is the opt-in.
+- **"A lever that never launched in the trace, or whose CHECK row was cut, has
+  no exactness evidence" — retracted as a precision claim.** In the audit
+  before 1.9.6, coverage gaps of one instrumentation pass (six audited
+  decode switches that never launched in the graphs that were read, one check
+  mode recorded as cut) were written into the record as reasons of exactness.
+  The same window's own captures were byte-identical with all eighteen levers
+  on (the same logit md5 at both batch sizes, both models), and the set was
+  later measured byte-identical at the answer with KL +0.0000 nats and +3.44 %
+  decode. A gap in what was instrumented is not a divergence; the record now
+  says which of the two it is, and the opposite reading — that an unmeasured
+  switch was a measured loss — cost a release cycle a 3.3 % decode regression
+  (111.1-111.8 against 107.8-108.0 t/s, six interleaved runs an arm) before it
+  was reversed.
+- **"The three prefill levers' speed was never run, and a prefill lever must
+  prove itself on the decode path" — retracted, both halves.** The prefill
+  wall rows existed: -23.6 / -22.2 / -6.2 ms of device time on a 4,096-token
+  prefill graph for the conversion fusion, the hc row block and the router
+  tile, each with its byte compare at 0 differing and the prompt text md5
+  identical in all six arms (`measured-here`). And the rule that held the
+  three off had been written for the decode path, which a prompt-side fusion
+  cannot move; 1.9.6 admits a prefill proof (byte-exact CHECK rows on the
+  shipped tree, KL against the all-off arm, argmax agreement, a byte-identical
+  answer set) and ships the three on it.
+- **"The flat few-column product is a gain" — retracted: it was never measured
+  as one.** `MV_Q8_FLAT_MC` shipped at 8 without a served speed row; its own
+  lane measured it slower than the flat kernel a column alone (an injected
+  8,192 x 260 product 26.9 -> 37.2 us, MUL_MAT 11,030 -> 11,163 us a step), and
+  it changes the numerics of the products it takes. It ships 0, behind its own
+  switch; a served speed row is what re-opens it.
+
 ## 8. Open items, against the references
 
 Each item names the reference to follow and the measured starting point.
@@ -1217,9 +1334,10 @@ before a move past it).
 
 ### 8.3 Flash-Next's quant options
 
-- **IQ3_XXS**: the default since 2026-10-15 (§7.2). Its 18 IQ4_NL down
-  projections made the CPU misses fault before 0.8.0 (the slow path read the
-  split IQ4_NL bank as GGUF blocks; fixed in 0056, `measured-here`). Owed:
+- **IQ3_XXS**: the default from 2026-10-15 until 2026-10-20, and the rollback
+  option since (§7.2). Its 18 IQ4_NL down projections made the CPU misses
+  fault before 0.8.0 (the slow path read the split IQ4_NL bank as GGUF blocks;
+  fixed in 0056, `measured-here`). Owed:
   its slot budget searched finer than the two points measured (12,000 MiB
   serves, 13,400 thrashed).
 - **UD-Q3_K_XL**: served at 235 t/s prefill and 12-13 t/s decode without
@@ -1264,6 +1382,26 @@ fall in the text differs between the drafters. Not attributed further
 2026-10-16). The legs are `tests/dflash/legs.sh`
 (`docs/campaigns/dflash2-agent.md`, on the `qfndev` branch).
 
+**What 1.9.6 adds, and what it leaves open.** The drafter now reads the
+target's layer inputs where the target produced them: the target keeps its
+enabled layer inputs in a device buffer and the injection batch names their rows
+there, so on a card no row of them crosses the host. The host extraction stays
+as the fallback (a tap list that does not ascend — the buffer holds the layers
+in ascending id order — or a drafter whose backends cannot read the buffer) and
+as the check's reference: `ARCINT_DFLASH_FEAT_DEV=0` is the host path,
+`ARCINT_DFLASH_FEAT_DEV_CHECK=1` runs both and compares every injected row bit
+for bit (`measured-here`, the B70: 184 rows compared, 0 mismatches,
+host-versus-device greedy bytes identical over 420 bytes; a red row that
+reverses the host rows is caught, 46 of 49 rows). DFlash2 also stops extracting
+the prompt rows its plan leaves out. A missing precondition is a warning with a
+refusal count, never a silent fallback, and the device buffer is counted as
+context in the memory breakdown (about 80 MiB at a batch of 2,048). A drafter's
+rounds now appear in the MTP window trace (`ARCINT_MTP_TRACE` is the only
+condition), and `LLAMA_DECODE_TIMING=1` reports a drafter's context apart from
+its target's. **Still open, unchanged by that**: where the port falls behind the
+reference below ~60k (-8 % at 4k and -2 % at 55k against +30 % and +15 %), and
+the 0/10 acceptance at 212,992 where MTP scored 10/10 — neither attributed.
+
 ### 8.6 Levers priced below 2 % (charter B1)
 
 Priced by a ceiling and not built (`measured-here`, 2026-10-15): the GDN
@@ -1286,6 +1424,14 @@ the OpenVINO engine's flags were refused by name from then on, `/props` and
 block), `/props` gained `model.architecture`, `quant` named the GGUF's file
 type, `kv_dtype` reported `--llama-kv` (it had read "f16" whatever the flag
 said), and the 503 bodies lost `reservation` and `kv_blocks_free`.
+
+1.9.6 changes four things a unit or a client sees: `--lane-ctx` is refused at
+the start (§3.10); the request's decode line carries `rows pulled N of M steps
+(K from the card)` and `/metrics` carries the three counters behind it;
+`ARCINT_DFLASH_FEAT_DEV` (on, `0` the host path) and
+`ARCINT_DFLASH_FEAT_DEV_CHECK` are new switches, and a line that names a
+drafter's feature source prints at WARN without `-v`; `ARCINT_MTP_TRACE` is now
+the single condition for a drafter's per-round record.
 
 ### 8.8 Other open items
 
@@ -1323,3 +1469,51 @@ said), and the 503 bodies lost `reservation` and `kv_blocks_free`.
   `--llama-checkpoints N` above 0 on a model that is neither hybrid nor recurrent
   is refused at start, because it could not do what it says; the default of 32
   is not a request and is logged as no checkpoints.
+
+### 8.9 Closed in 1.9.6 (kept as record)
+
+Each of these was open against the record before 1.9.6. Each is closed by a
+measurement or a decision, and the number stays here because it is what the
+decision rests on; what was wrong stays in §7.3.
+
+- **The few-column exact default** (`GGML_OPENCL_FEWQ_EXACT`). Closed: it ships
+  0, and `=0` is bit-identical to 1.9.5 at 8 and at 3 columns; the opt-in `=1`
+  reads 1.02 points below in argmax agreement at 8 columns (95.10 % against
+  96.12 %, bar 1.0) at mean KL 0.0162 against 0.0161 nats (`measured-here`, the
+  B70, Qwen4-35B-A3B Q4_K_M, 1,367 rows).
+- **The three prefill levers** (`CVT_FUSE`, `F32MM_BM` with `F32MM_GATE1`,
+  `HC_NORM_ROW`). Closed: they ship on, measurement-gated, on a prefill-on/off
+  arm that passed all three on both served models — 0 differing CHECK rows,
+  mean KL 0.0000 nats against the all-off arm, argmax agreement 1.0000,
+  byte-identical greedy answers. The proof shape that admits a prompt-side
+  fusion is §7.3's third retraction.
+- **The flat few-column product's default** (`MV_Q8_FLAT_MC`). Closed: it ships
+  0, behind its own switch; the lane's negative row is §7.3's fourth entry, and
+  a served speed row is the only thing that re-opens it.
+- **The nine decode levers' modes.** Closed: they ship in the modes the proof
+  arm carried, not at a uniform 1 — `TOPK_NIB`, `ROUTER_TAIL1` and
+  `KQ_RED_TAIL1` at 2, the other six at 1 — and the switch-default cell pins
+  exactly those values.
+
+### 8.10 Open after 1.9.6, named by its release audit
+
+- **`LLAMA_SAMPLER_FAST_TOPK`** is exact (the same entries and the same order
+  of equal logits as the partial sort, with a device-free cell) and ships off.
+  The +1.9 % / +1.85 % behind it was measured on the fork's stack, not on ours:
+  the card A/B is owed, one window, greedy and a tool-call request, `=0`
+  against `=1`.
+- **The device-argmax lever answers one output row.** A speculative verify asks
+  for K+1 rows, so it does not enter the shortcut and the full
+  `n_outputs * n_vocab` copy survives inside the verify loop. Widening the
+  shortcut needs a kernel and a fold change; §8.7's decode line is where the
+  rows read are visible meanwhile.
+- **`MV_Q8_ROWSPLIT_MC`** is off for want of a served speed row, while its
+  output is token-identical to the reference kernel a column. If a served row
+  for the flat product with the rowsplit form behind it ever lands, this is the
+  first candidate to re-open.
+- **The patch record still names defaults the tree no longer ships** (0568's
+  mode values together with `FUSE_QK_NORM_ROPE` on, 0580's concat limit and
+  `GDN_RS_INTEL`, 0581's rowsplit, 0582's `FEWQ_EXACT`). The tree ships the
+  corrected values and `docs/switches.md` carries them; the patch record's prose
+  is a text-only correction that is owed, in `contrib/llama.cpp/README.md`, so
+  no patch text and no apply-check impact.

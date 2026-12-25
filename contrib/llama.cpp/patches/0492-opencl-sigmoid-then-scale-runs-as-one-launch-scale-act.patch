@@ -1,0 +1,120 @@
+0492: opencl: sigmoid then scale runs as one launch (scale_act)
+
+The hc combine gate is 2 * sigmoid(x) over a slice of a row that was scaled
+before it was cut, so the scale-sigmoid-scale chain did not match and the two
+nodes were two launches at every site (80 a decode step on Qwen4-35B-A3B).
+The scale_act kernel takes the pair with no leading scale.
+GGML_OPENCL_FUSE_SIGMOID_SCALE=0 leaves the two launches.
+
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl-fusions.h b/ggml/src/ggml-opencl/ggml-opencl-fusions.h
+index 808cd12..b4691dc 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl-fusions.h
++++ b/ggml/src/ggml-opencl/ggml-opencl-fusions.h
+@@ -51,7 +51,7 @@ struct ggml_cl_fusion_verdict {
+ // The routing tops' arm runs before the MoE epilogue arms and its entry sits last.
+ static const ggml_cl_fusion_desc ggml_cl_fusion_descs[GGML_CL_FUSION_COUNT] = {
+     { "ngpt", "[[\"RMS_NORM\",\"SCALE\",\"SUB\",\"MUL\",\"ADD\",\"RMS_NORM\",\"SCALE\"]]", "GGML_OPENCL_FUSE_NGPT (default on; 0 turns it off)" },
+-    { "scale_act", "[[\"SCALE\",\"SILU\"],[\"SCALE\",\"SIGMOID\",\"SCALE\"],[\"SCALE\",\"SIGMOID\"]]", "GGML_OPENCL_FUSE_SCALE_ACT (default on; 0 turns it off)" },
++    { "scale_act", "[[\"SCALE\",\"SILU\"],[\"SCALE\",\"SIGMOID\",\"SCALE\"],[\"SCALE\",\"SIGMOID\"],[\"SIGMOID\",\"SCALE\"]]", "GGML_OPENCL_FUSE_SCALE_ACT (default on; 0 turns it off)" },
+     { "cpy_run", "[[{\"op\":\"CPY\",\"repeat\":true}]]", "GGML_OPENCL_FUSE_CPY_RUN (default on; 0 turns it off)" },
+     { "topk_moe", "[[\"SOFT_MAX\",\"ARGSORT\",\"GET_ROWS\",\"SUM_ROWS\",\"CLAMP\",\"DIV\"]]", "GGML_OPENCL_FUSE_TOPK_MOE (default on; 0 turns it off)" },
+     { "topk_moe_sigmoid", "[[\"SIGMOID\",\"ARGSORT\",\"GET_ROWS\",\"SUM_ROWS\",\"CLAMP\",\"DIV\"],[\"SIGMOID\",\"ARGSORT\",\"GET_ROWS\",\"SUM_ROWS\",\"SCALE\",\"DIV\"],[\"SIGMOID\",\"ADD\",\"ARGSORT\",\"GET_ROWS\",\"SUM_ROWS\",\"CLAMP\",\"DIV\"],[\"SIGMOID\",\"ADD\",\"ARGSORT\",\"GET_ROWS\",\"SUM_ROWS\",\"SCALE\",\"DIV\"]]", "GGML_OPENCL_FUSE_TOPK_MOE (default on; 0 turns it off)" },
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index d77aa59..c008830 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -16884,6 +16884,24 @@ static int ggml_opencl_can_fuse_scale_act(const ggml_backend_opencl_context * ba
+         return 0;
+     }
+     ggml_tensor ** n = cgraph->nodes + i;
++    // SIGMOID then SCALE (s * sigmoid(x): the hc combine's gate, whose input is a slice of a
++    // row that was scaled before it was cut): the same kernel with no leading scale, act 2
++    // (GGML_OPENCL_FUSE_SIGMOID_SCALE=0 leaves the two launches)
++    static const char * env_ss = getenv("GGML_OPENCL_FUSE_SIGMOID_SCALE");
++    if ((env_ss == nullptr || atoi(env_ss) != 0) &&
++        n[0]->op == GGML_OP_UNARY && ggml_get_unary_op(n[0]) == GGML_UNARY_OP_SIGMOID &&
++        n[0]->type == GGML_TYPE_F32 && n[0]->src[0]->type == GGML_TYPE_F32 &&
++        ggml_is_contiguous(n[0]) && ggml_is_contiguous(n[0]->src[0]) && ggml_are_same_shape(n[0], n[0]->src[0]) &&
++        n[1]->op == GGML_OP_SCALE && n[1]->src[0] == n[0] && n[1]->type == GGML_TYPE_F32 &&
++        ggml_is_contiguous(n[1]) && ggml_are_same_shape(n[0], n[1]) && ((const float *) n[1]->op_params)[1] == 0.0f) {
++        static const enum ggml_op ops[2] = { GGML_OP_UNARY, GGML_OP_SCALE };
++        const int outs[1] = { i + 1 };
++        if (ggml_can_fuse_subgraph(cgraph, i, 2, ops, outs, 1)) {
++            *act = 2; memcpy(s2, (const float *) n[1]->op_params, sizeof(float));
++            return 2;
++        }
++        return 0;
++    }
+     if (n[0]->op != GGML_OP_SCALE || n[0]->type != GGML_TYPE_F32 || n[0]->src[0]->type != GGML_TYPE_F32 ||
+         !ggml_is_contiguous(n[0]) || !ggml_is_contiguous(n[0]->src[0]) || n[1]->op != GGML_OP_UNARY || n[1]->src[0] != n[0] ||
+         n[1]->type != GGML_TYPE_F32 || !ggml_is_contiguous(n[1]) || !ggml_are_same_shape(n[0], n[1])) {
+@@ -16924,8 +16942,12 @@ static void ggml_cl_scale_act_fused(ggml_backend_t backend, ggml_cgraph * cgraph
+     ggml_tensor_extra_cl * ed = (ggml_tensor_extra_cl *) d->extra;
+     const cl_ulong offx = ex->offset + x->view_offs, offd = ed->offset + d->view_offs;
+     float s1 = 1.0f, b1 = 0.0f;
+-    memcpy(&s1, (const float *) cgraph->nodes[i]->op_params + 0, sizeof(float));
+-    memcpy(&b1, (const float *) cgraph->nodes[i]->op_params + 1, sizeof(float));
++    if (act == 2) {
++        act = 1;   // SIGMOID then SCALE: node i is the sigmoid, there is no leading scale
++    } else {
++        memcpy(&s1, (const float *) cgraph->nodes[i]->op_params + 0, sizeof(float));
++        memcpy(&b1, (const float *) cgraph->nodes[i]->op_params + 1, sizeof(float));
++    }
+     const int n = (int) ggml_nelements(d);
+     cl_kernel k = backend_ctx->kernel_scale_act;
+     int a = 0;
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 289a14d..b558a46 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -4215,6 +4215,39 @@ struct test_add_id : public test_case {
+ };
+ 
+ // GGML_OP_SCALE
++// s * sigmoid(x) where x is a slice of a longer row (the hc combine's gate: the last hc values of the
++// scaled down-projection, then 2 * sigmoid). OpenCL runs the two nodes as one launch (scale_act).
++struct test_sigmoid_scale : public test_case {
++    const int64_t n;     // the slice
++    const int64_t off;   // its first element in the row
++    const float scale;
++
++    std::string vars() override {
++        return VARS_TO_STR3(n, off, scale);
++    }
++
++    test_sigmoid_scale(int64_t n = 4, int64_t off = 256, float scale = 2.0f) : n(n), off(off), scale(scale) {}
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "SIGMOID_SCALE";
++    }
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * a = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, off + n);
++        ggml_set_param(a);
++        ggml_set_name(a, "a");
++        ggml_tensor * row = ggml_scale(ctx, a, 0.25f);
++        ggml_tensor * lo  = ggml_silu(ctx, ggml_view_1d(ctx, row, off > 0 ? off : n, 0));
++        ggml_tensor * w   = ggml_scale(ctx, ggml_sigmoid(ctx, ggml_view_1d(ctx, row, n, off * sizeof(float))), scale);
++        ggml_set_name(w, "w");
++        // both uses of the row in the output, so that neither branch is dead
++        ggml_tensor * out = ggml_concat(ctx, lo, w, 0);
++        ggml_set_name(out, "out");
++        return out;
++    }
++};
++
+ struct test_scale : public test_case {
+     const ggml_type type;
+     const std::array<int64_t, 4> ne;
+@@ -17292,6 +17325,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_bin_bcast(ggml_add, GGML_TYPE_F32, {16, 5, 4, 3}, {1, 1, 1, 1}, 16));
+ 
+     test_cases.emplace_back(new test_scale());
++    test_cases.emplace_back(new test_sigmoid_scale());             // the hc combine's gate: 4 of 260
++    test_cases.emplace_back(new test_sigmoid_scale(4, 0, 2.0f));
++    test_cases.emplace_back(new test_sigmoid_scale(2048, 64, 0.5f));
+     test_cases.emplace_back(new test_scale(GGML_TYPE_F32, {10, 10, 10, 10}, 2.0f, 1.0f));
+     test_cases.emplace_back(new test_scale(GGML_TYPE_F32, {10, 10, 10, 10}, 2.0f, 1.0f, true)); // inplace test
+     test_cases.emplace_back(new test_scale(GGML_TYPE_F32, {100, 10, 10, 10}, 2.0f, 1.0f));

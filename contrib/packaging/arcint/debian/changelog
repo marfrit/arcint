@@ -1,3 +1,150 @@
+arcint (1.9.7-1) trixie; urgency=medium
+
+  * FIX (llama): paged FLASH_ATTN_EXT predicate (0587): an op is paged when
+    ggml_flash_attn_ext_set_pages() made it paged, not when src[5] happens to be
+    non-null (n_kv, the CPU plan's gather reservation, the paged gather and the
+    OpenCL split decline).
+  * NEW (OpenCL, default off): the one-token Q4_K unroll (0593), the IQ3_S wide
+    (0594) and 2D (0595) expert arms, the F32 wide-K tile (0596), the nGPT slerp
+    in local memory (0597), the two hc decode fusions (0598), NVFP4 GET_ROWS
+    (0599), the DFlash2 lattice walk (0600), the NVFP4 (0601, 0602), MXFP4 (0603)
+    and Q4_0 (0604) kernels; each has a byte gate and test-backend-ops cases.
+  * DEFAULT (serving): verify logits top-k (0588), the async get_tensor hook
+    (0590) and the sampled-ids async read (0591) ship off; the Q4_K SG16 expert
+    tile (0592) ships off: on the B70 it passes all 146 cases against the CPU
+    reference but is slower than the fp16 tile, so it is not pursued.
+  * The 1.9.6 defaults (the three prefill levers on, the nine decode levers on
+    as a set, FEWQ_EXACT 0, flat-mc 0) are unchanged.
+
+ -- Markus Fritsche <mfritsche@reauktion.de>  Tue, 22 Dec 2026 04:30:00 +0100
+
+arcint (1.9.6-1) trixie; urgency=medium
+
+  * DEFAULT (OpenCL): GGML_OPENCL_FEWQ_EXACT is 0: a Q8_0 weight times 2..16
+    f32 columns takes the product 1.9.5 took, and the logits against the
+    reference read exactly the previous series'. =1 is the opt-in to the
+    f32-activation matvec (GGML_OPENCL_MV_Q8_FLAT_MC columns a launch).
+  * DEFAULT (OpenCL): the nine decode levers the audit kept opt-in ship on as
+    a set (operator, 2026-12-19), in the modes the measured arm carried
+    (2026-12-20): TOPK_NIB, ROUTER_TAIL1 and KQ_RED_TAIL1 at 2, six at 1. The
+    prefill levers under audit ship off.
+  * DEFAULT (OpenCL): GGML_OPENCL_MV_Q8_FLAT_MC is 0 (off): the flat
+    few-column product changes the numerics of the products it takes and was
+    slower alone, so it is opt-in until a served speed row prices it.
+  * CONCURRENCY (OpenCL): the first touch of a device's shared backend
+    context, the lazy kernel build and one graph's dispatch are serialized
+    (0583).
+  * FIX (speculation): the DFlash2 and DSpark drafters read the target's layer
+    inputs from the device buffer the target wrote them to; DFlash2 extracts
+    no prompt rows its plan leaves out.
+    ARCINT_DFLASH_FEAT_DEV=0 keeps the host copies,
+    ARCINT_DFLASH_FEAT_DEV_CHECK=1 compares the two bit for bit.
+  * NEW (speculation): a watchdog resets a drafter after a run of verify
+    rounds with nothing accepted (8 rounds and 24 drafts under a greedy
+    target, 64 and 192 under a sampled one) and turns drafting off for the
+    request after the third reset.
+  * FIX (config): --lane-ctx is refused at the start, with the reason and the
+    patch that owns it.
+  * LOG: the decode line counts the logits rows pulled and the decisions the
+    card's argmax answered, /metrics carries them as counters; a DFlash arm
+    writes the per-round record of ARCINT_MTP_TRACE.
+  * FIX (OpenCL): the seven exempted launch sites carry their ftrace hook; the
+    GDN glue's fusion has its catalogue row and the exact-count rule covers it.
+  * FIX (tests): the q/knorm+IMROPE cell pins the resolved default, the FA delay
+    cell pins the merge selection, the fusion catalogue checks an exact count
+    per name, the two bit-exact fusion cells are held to 1e-7, and the
+    drafter's mask-id fallback has a device-free test.
+  * NEW: default-on paths report the value they resolved; the switch registry
+    and the patch records cover the shipped series (0518-0582).
+  * FIX (docs): the 1.9.5 section exists at the tag and the q8_mc line says the
+    switch's arm is the slower one.
+  * DEFAULT (OpenCL): the levers under audit ship off unless a proof is on
+    record — the nine decode levers the intake-laminar gate kept opt-in and
+    the prefill levers (conversion fusion, the F32 tile lever's two switches,
+    hc row block) — per docs/decisions/2026-12-18-audited-levers-off-unless-
+    proven.md. A unit that wants a fused path sets its switch; with the
+    shipped values at 0 an unset switch is off.
+  * DEFAULT (OpenCL): GGML_OPENCL_FUSE_QK_NORM_ROPE is 0 again. A served A/B
+    measured the off arm 1.5-3 % slower, inside that window's own production
+    spread of 2.56 % (coder) and 2.78 % (agent): no gain is established.
+  * DEFAULT (OpenCL): GGML_OPENCL_CONCAT_SMALL_MAX is 16384 elements again.
+    The 64-fold raise had no measurement; on decode 16384 was the fastest of
+    the three values measured (+3.9 % coder, +2.5 % agent against the raised
+    limit; 65536 -1.0 % and -2.7 %).
+  * DEFAULT (OpenCL): GGML_OPENCL_GDN_RS_INTEL is off — its kernel's sums are
+    the generation kernel's, and no exactness row on the served path exists.
+  * DEFAULT (OpenCL): GGML_OPENCL_MV_Q8_ROWSPLIT_MC is 0 — its identity is
+    recorded at the kernel only, nothing on the served path.
+  * FIX (OpenCL): mul_mv_q8_0_f32_flat.cl defined kernel_mul_mv_q8_0_f32_flat_mc
+    twice, so every FLAT_MC_NC build failed with conflicting types and the host
+    fell back with built=0; the NC form is kernel_mul_mv_q8_0_f32_flat_mc_nc.
+  * NEW (tests, tools): the attribution lint's trailer grammar and pinned
+    frozen record, the lever-default pin (a proof is a section of the decision
+    record that resolves in the tree) and the kernel-definition cell (two
+    definitions of one name under guards that can hold together fail it).
+
+ -- Markus Fritsche <mfritsche@reauktion.de>  Sun, 20 Dec 2026 13:00:00 +0100
+
+arcint (1.9.5-1) trixie; urgency=medium
+
+  * FASTER (OpenCL) Qwen4-35B-A3B decode: laminar step pipeline reduces
+    host gap between launches; the CVT producer epilogue, F32 router GEMM
+    tiling, hc-combine and grouped norm of a prompt batch (0518-0571).
+  * FIX: hc arch's embedding rows are n_embd_out wide, not n_embd; a
+    model with hc > 1 crashed with --embedding --pooling none (0572).
+  * NEW (OpenCL) verify-column Q8_0 flat product, opt-in via
+    GGML_OPENCL_MV_Q8_MC=1 (0574-0577). The switch's arm is the slower
+    one: 56 % more decode ms/tok at MTP=2 (13.4 against 8.6 ms/tok),
+    default-off; do not enable it on a unit.
+
+ -- Markus Fritsche <mfritsche@reauktion.de>  Wed, 17 Dec 2026 12:00:00 +0100
+
+arcint (1.9.4-1) trixie; urgency=medium
+
+  * FASTER (OpenCL) Qwen4-35B-A3B decode: the logits read is queued
+    behind the graph and the argmax the step needs comes from the card, so
+    the row is not read; the products of one activation that sat next to
+    each other run as one launch (0488-0517). A step 10.54 / 10.95 ms at
+    4,096 / 16,384 tokens behind the prompt against 11.51 / 12.02 with
+    every switch off; mean KL 0.000000 (max 0.000044) and the 256-token
+    greedy texts identical at both depths in the one-column capture the
+    KL pair uses; MTP-2 acceptance 3-4 % higher.
+  * NOTE: the ids a serve draws move. At temperature 0 they differ from
+    1.9.3's on 7 of 7 comparison prompts, the first difference after 45
+    to 230 tokens. GGML_OPENCL_MV_Q8_ROWSPLIT=0 alone brings 1.9.3's ids
+    back on 7 of 7, and no sampler switch accounts for it (each of
+    ARCINT_GREEDY_DEVICE=0, ARCINT_LOGITS_INPLACE=0, ARCINT_ARGMAX_SIMD=0
+    and LLAMA_SAMPLER_FAST_TOPK=0 leaves the difference), so it is the
+    q8_0 row-split rounding of 0488 and 0512 as intended. The answers
+    themselves did not move at temperature 0: 4 of 4 answers, the needle
+    found at 100k and 120k, the CSV task 10 of 10 in 3 of 3 runs. At the
+    unit's own sampling (temperature 1.0, top-p 0.95, top-k 20) ten seeded
+    answer runs over 1234..1243 score 7 runs at 10 of 10 against 1.9.3's 6
+    (one-sided Fisher p=0.825) and mean 8.20 against 8.00 cases a run: not
+    significantly worse.
+  * KNOWN ISSUE: named lanes (--lane-ctx, which turn on llama.cpp unified
+    KV) produce wrong output on this and earlier builds (measured on the
+    CPU backend: identical garbage across prompts); do not use --lane-ctx.
+    The defect is patch 0119's slot collision, older than 1.9.3's series,
+    so 1.9.3 and earlier show it too. Default starts (--parallel/single
+    lane) are unaffected.
+  * NEW: ARCINT_GREEDY_DEVICE (default on, one lane) lets a draw that
+    would be the plain argmax take the index the card computed;
+    ARCINT_LOGITS_INPLACE (default on, one lane) hands the sampler
+    llama's own row instead of a copy. Both off with more than one lane.
+  * FASTER (OpenCL): GPT-OSS 20B's prompt attention takes Q and P as two
+    f16 halves (GGML_OPENCL_FA_DPAS_64: x2 or unset two halves, f16 the
+    1.9.3 form, 0 the previous kernel); KL 0.0249 against 0.0264, the
+    prompt 1 % slower.
+  * CHANGE: a cut tool call is marked incomplete on the chat route
+    (--tool-call-cut item, its default); a Harmony call block's stream
+    span brackets the whole block, and the renderer material names the
+    Harmony block frame.
+  * NOTE: the prefill at a 2,048-token ubatch is a separate measurement
+    and has no row in this release yet.
+
+ -- Markus Fritsche <mfritsche@reauktion.de>  Mon, 14 Dec 2026 17:00:00 +0100
+
 arcint (1.9.3-1) trixie; urgency=medium
 
   * CHANGE: --llama-allow-spill limits the spill: a start that misses the

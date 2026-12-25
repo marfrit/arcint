@@ -1,0 +1,56 @@
+From b572ae7518ece776d3b23b3e13732df5a88a8588 Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sun, 13 Dec 2026 21:55:27 +0100
+Subject: [PATCH 22] opencl: the read sweep also at sub-group 16
+
+The sweep kernels carried no sub-group attribute and all compiled at 32 lanes; the dense matvecs run
+at 16. Two of them again with the attribute, so the measured peak covers that width.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp | 21 +++++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 38195da..90d4cc3 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -14502,6 +14502,24 @@ static void ggml_cl_ftrace_probe(ggml_backend_opencl_context * backend_ctx, stru
+             "    for (uint i = 0; i < per; i++) { acc ^= p[i]; }\n"
+             "    out[gid] = acc.x ^ acc.y ^ acc.z ^ acc.w;\n"
+             "}\n"
++            "__attribute__((intel_reqd_sub_group_size(16))) kernel void sw_chunk4_s16(global const uint4 * src, global uint * out, const uint n4) {\n"
++            "    const uint gid = get_global_id(0);\n"
++            "    const uint per = n4 / (uint) get_global_size(0);\n"
++            "    global const uint4 * p = src + (ulong) gid * per;\n"
++            "    uint4 acc = (uint4)(0u);\n"
++            "    for (uint i = 0; i < per; i++) { acc ^= p[i]; }\n"
++            "    out[gid] = acc.x ^ acc.y ^ acc.z ^ acc.w;\n"
++            "}\n"
++            "__attribute__((intel_reqd_sub_group_size(16))) kernel void sw_block8_s16(global const uint * src, global uint * out, const uint n4) {\n"
++            "    const ulong nsg = (ulong) get_num_groups(0) * get_num_sub_groups();\n"
++            "    const ulong sgi = (ulong) get_group_id(0) * get_num_sub_groups() + get_sub_group_id();\n"
++            "    const ulong per = ((ulong) n4 * 4ul) / nsg;\n"
++            "    global const uint * p = src + sgi * per;\n"
++            "    uint8 a = (uint8)(0u);\n"
++            "    for (ulong i = 0; i < per; i += 128ul) { a ^= intel_sub_group_block_read8(p + i); }\n"
++            "    const uint4 c = a.lo ^ a.hi;\n"
++            "    out[get_global_id(0)] = c.x ^ c.y ^ c.z ^ c.w;\n"
++            "}\n"
+             "kernel void sw_chunk16(global const uint16 * src, global uint * out, const uint n4) {\n"
+             "    const uint gid = get_global_id(0);\n"
+             "    const uint per = (n4 / 4u) / (uint) get_global_size(0);\n"
+@@ -14531,6 +14549,9 @@ static void ggml_cl_ftrace_probe(ggml_backend_opencl_context * backend_ctx, stru
+             { "sw_chunk16", 262144, 256 }, { "sw_chunk16", 65536, 256 }, { "sw_chunk16", 16384, 256 }, { "sw_chunk16", 4096, 256 },
+             { "sw_block8", 262144, 256 }, { "sw_block8", 65536, 256 }, { "sw_block8", 16384, 256 }, { "sw_block8", 4096, 256 },
+             { "sw_block8", 65536, 64 }, { "sw_block8", 65536, 1024 }, { "sw_block8", 16384, 16 }, { "sw_block8", 16384, 32 },
++            { "sw_chunk4_s16", 262144, 256 }, { "sw_chunk4_s16", 65536, 256 }, { "sw_chunk4_s16", 16384, 256 }, { "sw_chunk4_s16", 16384, 16 },
++            { "sw_block8_s16", 262144, 256 }, { "sw_block8_s16", 65536, 256 }, { "sw_block8_s16", 16384, 256 }, { "sw_block8_s16", 16384, 16 },
++            { "sw_block8_s16", 65536, 1024 }, { "sw_block8_s16", 4096, 256 },
+         };
+         static const char * sw_opts[] = { "", "-cl-intel-256-GRF-per-thread" };
+         for (int oi = 0; oi < 2; oi++) {
+-- 
+2.39.5
+

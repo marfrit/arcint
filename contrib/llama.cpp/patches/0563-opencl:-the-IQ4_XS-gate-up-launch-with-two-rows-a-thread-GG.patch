@@ -1,0 +1,193 @@
+From bcd0162a2e4049fb1012f7404c9ea57074382bc9 Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Mon, 14 Dec 2026 03:36:01 +0100
+Subject: [PATCH 46] opencl: the IQ4_XS gate/up launch with two rows a thread (GGML_OPENCL_GU_IQ_SPLIT)
+
+kernel_mul_mv_id_gu_iq4_xs_q8_1_sp: a work-group of 16 sub-groups, two for each group of four rows,
+a sub-group two of the four. The rows are the statements of the kernel with four rows a thread (the
+text of that kernel with the row loop over two), and the quantizer of the block of 32 takes the rows
+from the same places. Half the loads a thread wait behind each other. Opt-in.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp           |  18 +++-
+ ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl | 114 +++++++++++++++++++++++++
+ 2 files changed, 130 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 70ddc5b..f90df1e 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -2214,6 +2214,7 @@ struct ggml_backend_opencl_context {
+     // round 5 (lane M): GGML_OPENCL_FUSE_ROUTER_TOPK=1, the router product in the top-k launch
+     cl_kernel kernel_router_topk[3] = {};
+     cl_kernel kernel_mul_mv_id_gu_iq4_xs = nullptr;   // GGML_OPENCL_FUSE_MOE_GU_IQ=1
++    cl_kernel kernel_mul_mv_id_gu_iq4_xs_sp = nullptr;   // two rows a thread (GGML_OPENCL_GU_IQ_SPLIT)
+     cl_mem    router_cnt = nullptr;            // the launch's arrival counter, 0 between launches
+     const ggml_tensor * rt_router = nullptr;   // the node loop's request to the top-k launch: the router product
+     bool      rt_used = false;
+@@ -5835,6 +5836,15 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                             cl_int eg = CL_SUCCESS;
+                             backend_ctx->kernel_mul_mv_id_gu_iq4_xs = clCreateKernel(giprog, "kernel_mul_mv_id_gu_iq4_xs_q8_1", &eg);
+                             if (eg != CL_SUCCESS) backend_ctx->kernel_mul_mv_id_gu_iq4_xs = nullptr;
++                            // GGML_OPENCL_GU_IQ_SPLIT=1 (opt-in): two rows a thread instead of four
++                            if (const char * is_env = getenv("GGML_OPENCL_GU_IQ_SPLIT")) {
++                                if (atoi(is_env) != 0) {
++                                    cl_int es = CL_SUCCESS;
++                                    backend_ctx->kernel_mul_mv_id_gu_iq4_xs_sp = clCreateKernel(giprog, "kernel_mul_mv_id_gu_iq4_xs_q8_1_sp", &es);
++                                    if (es != CL_SUCCESS) backend_ctx->kernel_mul_mv_id_gu_iq4_xs_sp = nullptr;
++                                    GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT_ID path=gu_iq_split built=%d\n", backend_ctx->kernel_mul_mv_id_gu_iq4_xs_sp != nullptr ? 1 : 0);
++                                }
++                            }
+                             CL_CHECK(clReleaseProgram(giprog));
+                         }
+                         GGML_LOG_WARN("TAKEN src=opencl op=MUL_MAT_ID path=moe_gu_iq built=%d\n", backend_ctx->kernel_mul_mv_id_gu_iq4_xs != nullptr ? 1 : 0);
+@@ -59865,7 +59875,11 @@ static bool ggml_cl_moe_gu_fused(ggml_backend_t backend, const ggml_cgraph * cgr
+     ggml_cl_kq_quantize_src1(backend_ctx, x, n_vals, sw);
+     // GGML_OPENCL_KQ_GU_SPLIT: the block of 32 rows by four sub-groups (rows 0..15 and 16..31, even and odd blocks)
+     const bool gu_sp = rl && backend_ctx->kernel_mul_mv_id_gu_kq_rl_sp[gi] != nullptr && ne01 % 32 == 0 && ne00 % 512 == 0;
+-    cl_kernel kernel = rl ? (gu_sp ? backend_ctx->kernel_mul_mv_id_gu_kq_rl_sp[gi] : backend_ctx->kernel_mul_mv_id_gu_kq_rl[gi]) : gu_k;
++    // GGML_OPENCL_GU_IQ_SPLIT: the IQ4_XS launch with 16 sub-groups a block of 32 rows, two rows each
++    const bool iq_sp = !rl && gi == 2 && backend_ctx->kernel_mul_mv_id_gu_iq4_xs_sp != nullptr && ne01 % 32 == 0 &&
++                       backend_ctx->kq_gu_nsg == 8 && backend_ctx->kq_q8_1_ndst == 4;
++    cl_kernel kernel = rl ? (gu_sp ? backend_ctx->kernel_mul_mv_id_gu_kq_rl_sp[gi] : backend_ctx->kernel_mul_mv_id_gu_kq_rl[gi])
++                          : (iq_sp ? backend_ctx->kernel_mul_mv_id_gu_iq4_xs_sp : gu_k);
+     cl_uint a = 0;
+     ggml_cl_kq_weight_args(kernel, wg, a);
+     ggml_cl_kq_weight_args(kernel, wu, a);
+@@ -59906,7 +59920,7 @@ static bool ggml_cl_moe_gu_fused(ggml_backend_t backend, const ggml_cgraph * cgr
+     CL_CHECK(clSetKernelArg(kernel, a++, sizeof(int),    &do_q));
+     const int rl_nsg      = ne01 % 32 == 0 ? 2 : 1;
+     const int rows_per_wg = rl ? 16 * rl_nsg : backend_ctx->kq_q8_1_ndst * nsg;
+-    const int wg_nsg      = rl ? (gu_sp ? 4 : rl_nsg) : nsg;
++    const int wg_nsg      = rl ? (gu_sp ? 4 : rl_nsg) : (iq_sp ? 16 : nsg);
+     size_t global_work_size[] = { (size_t) CEIL_DIV(ne01, rows_per_wg) * 16, (size_t) wg_nsg, (size_t) n_used * n_tok };
+     size_t local_work_size[]  = { 16, (size_t) wg_nsg, 1 };
+     backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, sw);
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl b/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
+index 6acda8b..5ad8ce6 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
+@@ -3135,4 +3135,118 @@ kernel void kernel_mul_mv_id_gu_iq4_xs_q8_1(
+     }
+ #endif
+ }
++// The launch with two rows a thread (GGML_OPENCL_GU_IQ_SPLIT=1). A thread of the kernel above takes four rows of
++// both tensors, block pair after block pair: a long chain of loads a thread. Here a work-group is 16 sub-groups,
++// two for each group of four rows, and a sub-group takes two of the four. A row's arithmetic does not know its
++// neighbours, so the rows are the same statements; the quantizer's block of 32 is filled row by row as before.
++#if N_DST == 4
++static inline void mv_iq4xs_gu_h(global const uchar * qg, global const uchar * qu, ulong row0_off, ulong row_bytes, int nb,
++                               int first_row, int ne01, global const char * xq, global const float * xd, ulong res,
++                               global float * out, local const uint * kvt, float * yv) {
++    const int lane = get_sub_group_local_id();
++    const int p = lane & 7;
++    global const char  * xq2 = xq + res;
++    global const float * xd2 = xd + res / 32;
++
++    float accg[N_DST], accu[N_DST];
++    #pragma unroll
++    for (int r = 0; r < 2; ++r) { accg[r] = 0.f; accu[r] = 0.f; }
++
++    for (int ib = lane >> 3; ib < nb; ib += 2) {
++        const int b32 = ib * 8 + p;
++        global const char * xc = xq + b32 * 32;
++        global const char * yc = xq2 + b32 * 32;
++        const uint4 xa = vload4(0, (global const uint *)xc), xb = vload4(0, (global const uint *)(xc + 16));
++        const uint4 ya = vload4(0, (global const uint *)yc), yb = vload4(0, (global const uint *)(yc + 16));
++        const float dx = xd[b32], dy = xd2[b32];
++        #pragma unroll
++        for (int r = 0; r < 2; ++r) {
++            if (first_row + r >= ne01) break;
++            uint w[8];
++            float s;
++            s = iq4xs_expand(qg + row0_off + (ulong)r * row_bytes + (ulong)ib * 136, p, w, kvt);
++            accg[r] += s * (dx * (float)dot8_ss(w, xa, xb) + dy * (float)dot8_ss(w, ya, yb));
++            s = iq4xs_expand(qu + row0_off + (ulong)r * row_bytes + (ulong)ib * 136, p, w, kvt);
++            accu[r] += s * (dx * (float)dot8_ss(w, xa, xb) + dy * (float)dot8_ss(w, ya, yb));
++        }
++    }
++    #pragma unroll
++    for (int r = 0; r < 2; ++r) {
++        const float x0 = sub_group_reduce_add(accg[r]);
++        const float x1 = sub_group_reduce_add(accu[r]);
++        const float silu = x0 / (1.0f + exp(-x0));
++        yv[r] = silu*x1;
++        if (lane == 0 && first_row + r < ne01) {
++            out[first_row + r] = yv[r];
++        }
++    }
++}
++
++__attribute__((intel_reqd_sub_group_size(16)))
++kernel void kernel_mul_mv_id_gu_iq4_xs_q8_1_sp(
++    global const uchar * qg, ulong offqg, global const half * dpg,
++    global const uchar * qu, ulong offqu, global const half * dpu,
++    global const char * xq, global const float * xd, global const float * xs,
++    global const char * ids, ulong offi, ulong nbi1, int n_used, int ne11,
++    global char * dst, ulong offd, ulong nb1, ulong nb2, int ne00, int ne01, ulong res,
++    global char * xq2, global float * xd2, global float * xs2, int n2, int do_q) {
++    local float lv[32];
++    LOCAL_TABLES(1)
++    const int k = get_group_id(2);
++    const int i = k % n_used, t = k / n_used;
++    const int e = ((global const int *)(ids + offi + t * nbi1))[i];
++    const int hf = (int)get_sub_group_id() & 1;
++    const int first_row = (int)((get_group_id(0) * 8 + (get_sub_group_id() >> 1)) * N_DST) + 2 * hf;
++    if (first_row >= ne01) return;
++    const int nb = ne00 / QK_K;
++    const int col = (i % ne11) + t * ne11;
++    float yv[N_DST];
++    mv_iq4xs_gu_h(qg + offqg, qu + offqu, ((ulong)e * ne01 + first_row) * ROW_BYTES(1, nb), ROW_BYTES(1, nb), nb,
++                first_row, ne01, xq + (ulong)col * ne00, xd + (ulong)col * (ne00 / 32), res,
++                (global float *)(dst + offd + t * nb2 + i * nb1), (local const uint *)lsigns, yv);
++#if N_DST == 4
++    if (do_q) {
++        const int qlane = get_sub_group_local_id();
++        const float yl = qlane == 0 ? yv[0] : yv[1];
++        if (qlane < 2) lv[(get_sub_group_id() >> 1) * 4 + 2 * hf + qlane] = yl;
++        barrier(CLK_LOCAL_MEM_FENCE);
++        if (get_sub_group_id() == 0) {
++            const int b = i * (ne01 / 32) + first_row / 32;
++            const int lane = qlane;
++            const int n = n2;
++            float v[32 / 16];
++            float amax = 0.f, sum = 0.f;
++            #pragma unroll
++            for (int i = 0; i < 32 / 16; ++i) {
++                v[i] = lv[i * 16 + lane];
++                amax = fmax(amax, fabs(v[i]));
++                sum += v[i];
++            }
++            amax = sub_group_reduce_max(amax);
++            sum  = sub_group_reduce_add(sum);
++            const float d = amax / 127.f;
++            const float id = d > 0.f ? 1.f / d : 0.f;
++            char q[32 / 16];
++            float rmax = 0.f;
++            #pragma unroll
++            for (int i = 0; i < 32 / 16; ++i) {
++                q[i] = convert_char_sat_rte(v[i] * id);
++                xq2[b * 32 + i * 16 + lane] = q[i];
++                rmax = fmax(rmax, fabs(v[i] - d * (float)q[i]));
++            }
++            rmax = sub_group_reduce_max(rmax);
++            const float d2 = rmax / 127.f;
++            const float id2 = d2 > 0.f ? 1.f / d2 : 0.f;
++            #pragma unroll
++            for (int i = 0; i < 32 / 16; ++i) xq2[n + b * 32 + i * 16 + lane] = convert_char_sat_rte((v[i] - d * (float)q[i]) * id2);
++            if (lane == 0) {
++                xd2[b] = d;
++                xd2[n / 32 + b] = d2;
++                xs2[b] = sum;
++            }
++        }
++    }
++#endif
++}
++#endif
+ #endif // GU_IQ
+-- 
+2.39.5
+

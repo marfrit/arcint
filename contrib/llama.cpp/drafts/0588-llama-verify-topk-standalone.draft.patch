@@ -1,0 +1,248 @@
+// DRAFT (standalone, rebased off reverted 0585: res->get_sched() -> sched.get())
+// Verify on tree with apply-series.sh applied at pin 74e7f44 before moving into patches/.
+
+From 4057883ef9613d2ddda955eaf3698fddb60fb086 Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sat, 19 Dec 2026 20:09:19 +0100
+Subject: [PATCH] llama: verify logits top-k as graph results, small host
+ readback
+
+llama_set_logits_topk(ctx,k) makes a verify decode (every token an output, one batch) append
+ggml_top_k_ordered + get_rows to the target graph and hand the k (value, id) pairs per row
+out as graph results; the context extracts k*n_rows pairs (20 x 4 rows = 640 B a round at
+K=3) into host buffers instead of n_rows x n_vocab f32 (3.79 MB), and skips the full logits
+read when the top-k tensor is in the graph. llama_get_logits_topk copies one row's pairs.
+llama_set_logits_topk_check keeps the full rows for the CHECK compare; k <= 1024;
+the graph reserve gets 16 nodes of slack. Output row swaps apply to the pair buffers.
+
+Co-Authored-By: pi ds41-flash
+---
+ include/llama.h       | 10 ++++++++++
+ src/llama-context.cpp | 46 ++++++++++++++++++++++++++++++++++++++++++-
+ src/llama-context.h   |  6 ++++++
+ src/llama-cparams.h   |  2 ++
+ src/llama-graph.cpp   | 23 ++++++++++++++++++++++
+ src/llama-graph.h     |  2 ++
+ 6 files changed, 88 insertions(+), 1 deletion(-)
+
+diff --git a/include/llama.h b/include/llama.h
+index d929573..3f84175 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -1417,6 +1417,16 @@ extern "C" {
+     LLAMA_API llama_token llama_get_logits_argmax(struct llama_context * ctx);
+     LLAMA_API float *     llama_get_logits_late(struct llama_context * ctx);
+ 
++    // verify logits top-k on the device: k > 0 makes a decode whose batch has every token an output (a verify)
++    // hand out the k largest (value, id) pairs of every row as graph results (ids from ggml_top_k_ordered, values
++    // gathered from the logits), instead of the full logits rows to the host. k <= 1024; 0 turns it off.
++    // llama_set_logits_topk_check: also extract the full rows to the host so a caller can compare.
++    LLAMA_API void llama_set_logits_topk(struct llama_context * ctx, int32_t k);
++    LLAMA_API void llama_set_logits_topk_check(struct llama_context * ctx, bool on);
++    // Copy output row i's k candidate values and ids (both in the order the device returned: ids ascending by id,
++    // values the matching logits) to host memory; false when the last decode did not produce the top-k.
++    LLAMA_API bool llama_get_logits_topk(struct llama_context * ctx, int32_t i, float * vals, int32_t * ids);
++
+     // Get the backend sampled probabilities for the ith token
+     // The index matches llama_get_sampled_token_ith().
+     // Returns NULL if no probabilities were generated.
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index dc1fb3f..21663d0 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -3706,7 +3706,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+         }
+ 
+         // extract logits
+-        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
++        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers) &&
++            !(cparams.logits_topk > 0 && !cparams.logits_topk_check && res->t_logits_topk_val != nullptr)) {
+             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
+             GGML_ASSERT(backend_res != nullptr);
+             GGML_ASSERT(logits.data != nullptr);
+@@ -3770,6 +3771,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+             }
+         }
+ 
++        if (cparams.logits_topk > 0 && res->t_logits_topk_val != nullptr && res->t_logits_topk_ids != nullptr && n_outputs > 0) {
++            const int k = cparams.logits_topk;
++            GGML_ASSERT((size_t) (n_outputs_prev + n_outputs)*k <= logits_topk_val.size());
++            ggml_backend_tensor_get(res->t_logits_topk_val, logits_topk_val.data() + n_outputs_prev*k, 0, n_outputs*k*sizeof(float));
++            ggml_backend_tensor_get(res->t_logits_topk_ids, logits_topk_ids.data() + n_outputs_prev*k, 0, n_outputs*k*sizeof(int32_t));
++        }
++
+         // extract embeddings
+         if (embd.data && t_embd_span) {
+             output_embd_spans(ubatch, t_embd_span, sched.get());
+@@ -3996,6 +4004,10 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+     size_t embd_layer_inp_float_count = 0;
+ 
+     logits.size     = has_logits     ? n_vocab*n_outputs_max     : 0;
++    if (cparams.logits_topk > 0) {
++        const size_t n = (size_t) cparams.logits_topk * n_outputs_max;
++        if (logits_topk_val.size() < n) { logits_topk_val.resize(n); logits_topk_ids.resize(n); }
++    }
+     embd.size       = has_embd       ? n_embd_out*n_outputs_max  : 0;
+     embd_nextn.size = has_embd_nextn ? n_embd_out*n_outputs_max  : 0;
+ 
+@@ -4182,6 +4194,13 @@ void llama_context::output_reorder() {
+                 std::swap(logits.data[i0*n_vocab + k], logits.data[i1*n_vocab + k]);
+             }
+         }
++        if (cparams.logits_topk > 0 && !logits_topk_val.empty()) {
++            const uint64_t kt = (uint64_t) cparams.logits_topk;
++            for (uint64_t k = 0; k < kt; k++) {
++                std::swap(logits_topk_val[i0*kt + k], logits_topk_val[i1*kt + k]);
++                std::swap(logits_topk_ids[i0*kt + k], logits_topk_ids[i1*kt + k]);
++            }
++        }
+ 
+         if (embd.size > 0) {
+             for (uint64_t k = 0; k < n_embd_out; k++) {
+@@ -4255,6 +4274,7 @@ void llama_context::output_reorder() {
+ 
+ uint32_t llama_context::graph_max_nodes() const {
+     uint32_t res = std::max<uint32_t>(1024u, model.graph_nodes_per_tensor()*model.n_tensors());
++    if (cparams.logits_topk > 0) res += 16u;   // the verify top-k nodes (top_k, get_rows, reshapes)
+ 
+     // shared weights do not reflect the expanded recurrent graph size, which the per-tensor estimate
+     // above is based on -- reserve 128 nodes per expanded layer
+@@ -6527,6 +6547,26 @@ int32_t llama_context::get_logits_argmax() {
+     return logits_dev_t != nullptr ? logits_argmax_id : -1;
+ }
+ 
++void llama_context::set_logits_topk(int32_t k) {
++    if (k < 0 || k > 1024) k = 0;
++    if (cparams.logits_topk != k) { cparams.logits_topk = k; sched_need_reserve = true; }
++}
++
++void llama_context::set_logits_topk_check(bool on) {
++    if (cparams.logits_topk_check != on) { cparams.logits_topk_check = on; }
++}
++
++bool llama_context::get_logits_topk(int32_t i, float * vals, int32_t * ids) {
++    synchronize();
++    if (cparams.logits_topk <= 0 || logits_topk_val.empty() || vals == nullptr || ids == nullptr) return false;
++    const int64_t row = output_resolve_row(i);
++    const size_t k = (size_t) cparams.logits_topk;
++    if (row < 0 || (size_t) row*k + k > logits_topk_val.size()) return false;
++    std::copy(logits_topk_val.begin() + (size_t) row*k, logits_topk_val.begin() + (size_t) row*k + k, vals);
++    std::copy(logits_topk_ids.begin() + (size_t) row*k, logits_topk_ids.begin() + (size_t) row*k + k, ids);
++    return true;
++}
++
+ float * llama_context::get_logits_late() {
+     synchronize();
+     if (logits_dev_t != nullptr) {
+@@ -6553,6 +6593,10 @@ float * llama_get_logits_late(llama_context * ctx) {
+     return ctx->get_logits_late();
+ }
+ 
++void llama_set_logits_topk(llama_context * ctx, int32_t k) { ctx->set_logits_topk(k); }
++void llama_set_logits_topk_check(llama_context * ctx, bool on) { ctx->set_logits_topk_check(on); }
++bool llama_get_logits_topk(llama_context * ctx, int32_t i, float * vals, int32_t * ids) { return ctx->get_logits_topk(i, vals, ids); }
++
+ bool llama_set_sampler(llama_context * ctx, llama_seq_id seq_id, llama_sampler * smpl) {
+     return ctx->set_sampler(seq_id, smpl);
+ }
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 5debed3..ee1c289 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -112,6 +112,9 @@ struct llama_context {
+     void    set_logits_argmax_only(bool on) { logits_argmax_only = on; }
+     int32_t get_logits_argmax();
+     float * get_logits_late();
++    void    set_logits_topk(int32_t k);
++    void    set_logits_topk_check(bool on);
++    bool    get_logits_topk(int32_t i, float * vals, int32_t * ids);
+ 
+     float * get_embeddings();
+     float * get_embeddings_ith(int32_t i);
+@@ -651,6 +654,9 @@ private:
+     // llama_set_logits_argmax_only: the last decode's row is still on the device (logits_dev_t), its argmax here
+     bool          logits_argmax_only = false;
+     int32_t       logits_argmax_id   = -1;
++    // verify top-k candidate pairs of the last decode, output rows in the same order as logits
++    std::vector<float>   logits_topk_val;
++    std::vector<int32_t> logits_topk_ids;
+     ggml_tensor * logits_dev_t       = nullptr;
+ 
+     // env: LLAMA_GRAPH_REUSE_DISABLE
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index b31585c..e6c4dd8 100644
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -94,6 +94,8 @@ struct llama_cparams {
+     bool embeddings_layer_inp_dev_check = false; // CHECK: keep host extraction and outputs too, to compare against the device buffer
+     bool embeddings_layer_inp_hc_mixed = false; // DFlash: use hc_mixed (attn_mix.cur) instead of hc_stream_mean
+     bool embeddings_nextn_dev;     // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()
++    int32_t logits_topk = 0;        // >0: a verify batch (all rows outputs, one lane) hands out its k largest logits per row as graph results
++    bool logits_topk_check = false; // CHECK: also keep the full logits rows on the host (llama_get_logits_ith) for the compare
+ 
+     enum llama_context_type ctx_type;
+     enum llama_rope_scaling_type rope_scaling_type;
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index b33e8e9..0f2dcb7 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1738,6 +1738,8 @@ void llm_graph_result::reset() {
+     t_inp_tokens  = nullptr;
+     t_inp_embd    = nullptr;
+     t_logits      = nullptr;
++    t_logits_topk_ids = nullptr;
++    t_logits_topk_val = nullptr;
+     t_embd        = nullptr;
+     t_embd_pooled = nullptr;
+     t_embd_span   = nullptr;
+@@ -1793,6 +1795,10 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
+     if (t_logits != nullptr) {
+         ggml_set_output(t_logits);
+     }
++    if (t_logits_topk_ids != nullptr) {
++        ggml_set_output(t_logits_topk_ids);
++        ggml_set_output(t_logits_topk_val);
++    }
+     if (t_embd != nullptr) {
+         ggml_set_output(t_embd);
+     }
+@@ -5367,6 +5373,23 @@ void llm_graph_context::build_logits() const {
+     if (res->t_logits != nullptr) {
+         ggml_build_forward_expand(gf, res->t_logits);
+     }
++
++    // verify top-k on the device: the graph hands the k largest logits per row out as (id, value) pairs, so
++    // the context reads k*n_rows pairs instead of n_rows*n_vocab floats for a verify decode
++    if (cparams.logits_topk > 0 && cparams.logits_topk <= 1024 && n_outputs > 1 && n_outputs == n_tokens &&
++        res->t_logits != nullptr && res->t_logits->type == GGML_TYPE_F32 && !cparams.embeddings &&
++        res->t_logits->ne[0] == model.vocab.n_tokens() && res->t_logits->ne[1] == (int64_t) n_tokens) {
++        const int k = cparams.logits_topk;
++        ggml_tensor * lg   = res->t_logits;
++        ggml_tensor * ids  = ggml_top_k_ordered(ctx0, lg, k);            // [k, n_tokens] I32, ascending by id
++        ggml_tensor * lg3  = ggml_reshape_3d(ctx0, lg, 1, lg->ne[0], lg->ne[1]);
++        ggml_tensor * vals = ggml_get_rows(ctx0, lg3, ids);              // [1, k, n_tokens]
++        vals = ggml_reshape_2d(ctx0, vals, k, lg->ne[1]);                // [k, n_tokens] F32
++        ids  = ggml_reshape_2d(ctx0, ids,  k, lg->ne[1]);
++        ggml_build_forward_expand(gf, vals);
++        res->t_logits_topk_ids = ids;
++        res->t_logits_topk_val = vals;
++    }
+ }
+ 
+ void llm_graph_context::build_layer_inp_dev() const {
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index ba2a8a6..9e00ac9 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1175,6 +1175,8 @@ public:
+     ggml_tensor * t_inp_tokens  = nullptr;
+     ggml_tensor * t_inp_embd    = nullptr; // [n_embd_inp, n_tokens]
+     ggml_tensor * t_logits      = nullptr;
++    ggml_tensor * t_logits_topk_ids = nullptr; // I32 [k, n_outputs], the verify top-k candidate ids (ascending id)
++    ggml_tensor * t_logits_topk_val = nullptr; // F32 [k, n_outputs], the matching logits values
+     ggml_tensor * t_embd        = nullptr;
+     ggml_tensor * t_embd_pooled = nullptr;
+     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
+-- 
+2.47.3
+

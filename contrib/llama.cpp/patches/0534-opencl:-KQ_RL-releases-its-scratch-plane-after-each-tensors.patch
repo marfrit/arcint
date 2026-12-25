@@ -1,0 +1,62 @@
+From ad44bf6ad7d90bb0a4ed689d1911e16a402bf34f Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sun, 13 Dec 2026 18:42:53 +0100
+Subject: [PATCH 17] opencl: KQ_RL releases its scratch plane after each tensor's reorder
+
+The reorder's scratch buffer (the size of the tensor's largest plane, 128 MiB
+and more on the model's expert tensors) stayed allocated for the life of the
+context. It is now allocated in ggml_cl_kq_rl_apply and released at its end,
+behind the clFinish that already waits for the last copy. The log line keeps
+the size it had.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EWpfhDgYNA21tETDP9ueBE
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp | 16 ++++++++++++----
+ 1 file changed, 12 insertions(+), 4 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 5850adb..64873c1 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -57802,9 +57802,10 @@ static void ggml_cl_kq_rl_perm(ggml_backend_opencl_context * backend_ctx, const
+     CL_CHECK(clEnqueueNDRangeKernel(backend_ctx->queue, k, 1, NULL, &g, &l, 0, NULL, ggml_cl_ftrace_evp(backend_ctx)));
+     ggml_cl_ftrace_launch(backend_ctx, k, nullptr);
+ }
+ 
+-// inv = false: the stored order to the row-lane order; true: back. In place by the scratch plane; it waits for the
+-// card, so the time it prints is the reorder's.
++// inv = false: the stored order to the row-lane order; true: back. In place by the scratch plane (the size of the
++// tensor's largest plane, allocated for this call and released at its end); it waits for the card, so the time it
++// prints is the reorder's.
+ static void ggml_cl_kq_rl_apply(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * t, bool inv) {
+     ggml_cl_rl_plane pl[5];
+     bool * flag = nullptr;
+@@ -57824,14 +57825,21 @@ static void ggml_cl_kq_rl_apply(ggml_backend_opencl_context * backend_ctx, const
+     }
+     CL_CHECK(clFinish(backend_ctx->queue));
+     *flag = !inv;
++    // the scratch plane lives for one tensor's reorder: nothing of it stays on the card behind the last copy
++    const size_t scratch_peak = backend_ctx->kq_rl_scratch.size;
++    if (backend_ctx->kq_rl_scratch.buffer != nullptr) {
++        CL_CHECK(clReleaseMemObject(backend_ctx->kq_rl_scratch.buffer));
++        backend_ctx->kq_rl_scratch.buffer = nullptr;
++        backend_ctx->kq_rl_scratch.size   = 0;
++    }
+     const int64_t dt = ggml_time_us() - t0;
+     backend_ctx->kq_rl_n++;
+     backend_ctx->kq_rl_bytes += bytes;
+     backend_ctx->kq_rl_us    += dt;
+     if (backend_ctx->kq_rl_n <= 3 || backend_ctx->kq_rl_n % 20 == 0 || inv) {
+-        GGML_LOG_WARN("KQ-RL reorder %s tensor=%s type=%s bytes=%zu ms=%.2f; so far tensors=%d bytes=%zu ms=%.1f scratch=%zu\n",
++        GGML_LOG_WARN("KQ-RL reorder %s tensor=%s type=%s bytes=%zu ms=%.2f; so far tensors=%d bytes=%zu ms=%.1f scratch=%zu (released)\n",
+                       inv ? "to-stored" : "to-row-lane", t->name, ggml_type_name(t->type), bytes, dt / 1000.0,
+-                      backend_ctx->kq_rl_n, backend_ctx->kq_rl_bytes, backend_ctx->kq_rl_us / 1000.0, backend_ctx->kq_rl_scratch.size);
++                      backend_ctx->kq_rl_n, backend_ctx->kq_rl_bytes, backend_ctx->kq_rl_us / 1000.0, scratch_peak);
+     }
+ }
+ 
+-- 
+2.39.5
+

@@ -1,0 +1,115 @@
+0503: opencl: async tensor reads through USM host memory (GGML_OPENCL_READ_USM, off)
+
+A copy launch into a USM host staging area instead of a read command with a host pointer; the bytes reach their destination at the synchronize. Measured on the B70: the read call drops from 4945 to 5 us of host time but the step is not shorter and the next step's first synchronize takes 33 us instead of 10. Off by default; the staging area is what the argmax entry uses.
+
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index ae55df0..c64566d 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -1555,6 +1555,13 @@ struct ggml_backend_opencl_context {
+     cl_kernel kernel_rope_multi_f32, kernel_rope_multi_f16, kernel_rope_vision_f32, kernel_rope_vision_f16;
+     cl_kernel kernel_rope_apply_f32;   // the fused precomputed-RoPE op (GGML_OP_ROPE_APPLY)
+     cl_kernel kernel_cpy_f16_f16, kernel_cpy_f16_f32, kernel_cpy_f32_f16, kernel_cpy_f32_f32, kernel_cpy_i32_i32, kernel_cpy_i32_f32, kernel_cpy_f32_i32;
++    // GGML_OPENCL_READ_USM: the async tensor reads land in a USM host staging area through a copy launch
++    // and are handed to their destinations at the synchronize that waits for them
++    cl_kernel kernel_cpy_flat_u32 = nullptr;
++    char *    usm_read      = nullptr;    // the staging area
++    size_t    usm_read_cap  = 0, usm_read_used = 0;
++    struct usm_read_pending_t { void * dst; size_t off; size_t bytes; };
++    std::vector<usm_read_pending_t> usm_read_pending;
+     cl_kernel kernel_cpy_f32_f32_pack = nullptr;
+     cl_kernel kernel_cpy_f32_f32_t01 = nullptr;   // 0187: a (0,1)-swapped f32 copy, tiled transpose
+     cl_kernel kernel_cpy_f32_f32_run = nullptr;   // a run of narrow strided copies, one launch
+@@ -4123,6 +4130,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+         CL_CHECK((backend_ctx->kernel_cpy_f16_f32 = clCreateKernel(prog, "kernel_cpy_f16_f32", &err), err));
+         CL_CHECK((backend_ctx->kernel_cpy_f32_f16 = clCreateKernel(prog, "kernel_cpy_f32_f16", &err), err));
+         CL_CHECK((backend_ctx->kernel_cpy_f32_f32 = clCreateKernel(prog, "kernel_cpy_f32_f32", &err), err));
++        CL_CHECK((backend_ctx->kernel_cpy_flat_u32 = clCreateKernel(prog, "kernel_cpy_flat_u32", &err), err));
+         if (!no_cpy_pack) {
+             CL_CHECK((backend_ctx->kernel_cpy_f32_f32_pack = clCreateKernel(prog, "kernel_cpy_f32_f32_pack", &err), err));
+         }
+@@ -15168,6 +15176,15 @@ struct ggml_cl_enq_sync_mark {
+     }
+ };
+ 
++// The staged reads of GGML_OPENCL_READ_USM, complete once the queue drained: to their destinations.
++static void ggml_cl_usm_read_flush(ggml_backend_opencl_context * backend_ctx) {
++    for (const auto & p : backend_ctx->usm_read_pending) {
++        memcpy(p.dst, backend_ctx->usm_read + p.off, p.bytes);
++    }
++    backend_ctx->usm_read_pending.clear();
++    backend_ctx->usm_read_used = 0;
++}
++
+ static void ggml_backend_opencl_synchronize(ggml_backend_t backend) {
+     ggml_cl_enq_sync_mark enq_sync_mark_;
+     enq_sync_mark_.stage();
+@@ -15187,6 +15204,7 @@ static void ggml_backend_opencl_synchronize(ggml_backend_t backend) {
+     CL_CHECK((clEnqueueBarrierWithWaitList)(backend_ctx->queue, 0, nullptr, &evt));   // its own barrier moves no epoch
+     CL_CHECK(clWaitForEvents(1, &evt));
+     CL_CHECK(clReleaseEvent(evt));
++    ggml_cl_usm_read_flush(backend_ctx);
+     backend_ctx->sync_epoch = epoch;   // the epoch read before the wait: a command enqueued meanwhile is waited for next time
+ }
+ 
+@@ -29319,6 +29337,7 @@ static void ggml_backend_opencl_get_tensors(const ggml_tensor * const * tensors,
+         CL_CHECK(clEnqueueReadBuffer(queue, extra->data_device, CL_FALSE, extra->offset + t->view_offs, ggml_nbytes(t), dsts[i], 0, NULL, NULL));
+     }
+     CL_CHECK(clFinish(queue));
++    ggml_cl_usm_read_flush(dev_ctx->backend_ctx);
+ }
+ 
+ // The same without the wait: the reads queue behind what was enqueued before
+@@ -29335,6 +29354,34 @@ static void ggml_backend_opencl_get_tensors_async(const ggml_tensor * const * te
+         // one device: every read goes to tensors[0]'s queue
+         GGML_ASSERT(t->buffer->buft->device == tensors[0]->buffer->buft->device);
+         ggml_tensor_extra_cl * extra = (ggml_tensor_extra_cl *) t->extra;
++        // GGML_OPENCL_READ_USM=1: a copy launch into USM host memory instead of a read command with a host
++        // pointer (the driver wraps that pointer for the card at every call); the bytes reach dsts[i] at the
++        // synchronize the caller owes anyway. Whole 4-byte words, a staging area of 8 MiB, else the read.
++        static const bool read_usm = [] { const char * e = getenv("GGML_OPENCL_READ_USM"); return e != nullptr && atoi(e) != 0; }();
++        ggml_backend_opencl_context * bc = dev_ctx->backend_ctx;
++        const size_t nb = ggml_nbytes(t);
++        if (read_usm && bc->kernel_cpy_flat_u32 != nullptr && bc->usm_host_alloc && bc->usm_set_arg_ptr && nb % 4 == 0 && nb > 0) {
++            if (bc->usm_read == nullptr) {
++                cl_int uerr = CL_SUCCESS;
++                bc->usm_read = (char *) bc->usm_host_alloc(bc->context, NULL, 8u << 20, 0, &uerr);
++                bc->usm_read_cap = bc->usm_read != nullptr && uerr == CL_SUCCESS ? (8u << 20) : 0;
++                if (bc->usm_read_cap == 0) { bc->usm_read = nullptr; }
++            }
++            const size_t at = (bc->usm_read_used + 63) & ~(size_t) 63;
++            if (bc->usm_read != nullptr && at + nb <= bc->usm_read_cap) {
++                cl_kernel k = bc->kernel_cpy_flat_u32;
++                const cl_ulong off = extra->offset + t->view_offs, n = nb / 4;
++                CL_CHECK(clSetKernelArg(k, 0, sizeof(cl_mem), &extra->data_device));
++                CL_CHECK(clSetKernelArg(k, 1, sizeof(cl_ulong), &off));
++                CL_CHECK(bc->usm_set_arg_ptr(k, 2, bc->usm_read + at));
++                CL_CHECK(clSetKernelArg(k, 3, sizeof(cl_ulong), &n));
++                const size_t lws = 64, gws = (size_t) ((n + 63) / 64 * 64);
++                CL_CHECK(clEnqueueNDRangeKernel(queue, k, 1, NULL, &gws, &lws, 0, NULL, NULL));
++                bc->usm_read_pending.push_back({ dsts[i], at, nb });
++                bc->usm_read_used = at + nb;
++                continue;
++            }
++        }
+         CL_CHECK(clEnqueueReadBuffer(queue, extra->data_device, CL_FALSE, extra->offset + t->view_offs, ggml_nbytes(t), dsts[i], 0, NULL, NULL));
+     }
+ }
+diff --git a/ggml/src/ggml-opencl/kernels/cpy.cl b/ggml/src/ggml-opencl/kernels/cpy.cl
+index 1a2f963..df6e261 100644
+--- a/ggml/src/ggml-opencl/kernels/cpy.cl
++++ b/ggml/src/ggml-opencl/kernels/cpy.cl
+@@ -579,3 +579,12 @@ kernel void kernel_cpy_f32_i32(
+         cpy_dst_advance(step, ne0, ne1, ne2, nb0, nb1, nb2, nb3, &i0, &i1, &i2, &i3, &off);
+     }
+ }
++
++// A flat copy of n 4-byte words from a byte offset of src to dst (dst may be USM host memory: an async
++// tensor read lands there without a host-pointer read command).
++kernel void kernel_cpy_flat_u32(global const char * src, ulong off, global uint * dst, ulong n) {
++    const ulong i = get_global_id(0);
++    if (i < n) {
++        dst[i] = ((global const uint *) (src + off))[i];
++    }
++}

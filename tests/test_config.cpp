@@ -1,6 +1,7 @@
 #include "config.h"
 #include "core/sampling.h"
 #include "exec/llama_layer_split.h"
+#include "exec/opencl_card_select.h"
 #include "harness.h"
 
 #include <cstdlib>
@@ -842,6 +843,175 @@ TEST(config_llama_layer_split) {
     }
 }
 
+// --device CPU: llama.cpp's CPU backend, no card (exec/opencl_card_select.h).
+// The default and every card word keep their path unchanged; a word that names
+// no compute path is refused with the word that runs on the CPU.
+TEST(config_device_cpu) {
+    {
+        Config cfg;
+        CHECK(run({"--gguf", "/m/q.gguf", "--device", "CPU"}, cfg).ok);
+        CHECK(device_is_cpu(cfg.device));
+        CHECK(cfg.device_given);
+        CHECK(cfg.llama_devices == (std::vector<std::string>{"CPU"}));
+        CHECK_EQ(cfg.llama_layer_split, 0);
+    }
+    {
+        // any case, the value is arcint's
+        Config cfg;
+        CHECK(run({"--gguf", "/m/q.gguf", "--device", "cpu"}, cfg).ok);
+        CHECK(device_is_cpu(cfg.device));
+    }
+    {
+        // the default is unchanged: GPU.0, and the card path
+        Config cfg;
+        CHECK(run({"--gguf", "/m/q.gguf"}, cfg).ok);
+        CHECK_EQ(cfg.device, std::string("GPU.0"));
+        CHECK(!cfg.device_given);
+        CHECK(!device_is_cpu(cfg.device));
+        CHECK(cfg.llama_devices == (std::vector<std::string>{"GPU.0"}));
+    }
+    {
+        // a card word keeps its path, the CPU is not consulted
+        Config cfg;
+        CHECK(run({"--gguf", "/m/q.gguf", "--device", "B70"}, cfg).ok);
+        CHECK(!device_is_cpu(cfg.device));
+        CHECK(cfg.llama_devices == (std::vector<std::string>{"B70"}));
+    }
+    CHECK(rejected({"--gguf", "/m/q.gguf", "--device", "CPU,GPU.0"}));   // CPU is not a card
+    CHECK(rejected({"--gguf", "/m/q.gguf", "--device", "CPU", "--llama-layer-split", "24"}));
+    {
+        // --device none: refused, with the word that runs on the CPU
+        Config cfg;
+        const ArgParse r = run({"--gguf", "/m/q.gguf", "--device", "none"}, cfg);
+        CHECK(!r.ok);
+        CHECK(r.error.find("--device none") != std::string::npos);
+        CHECK(r.error.find("--device CPU") != std::string::npos);
+    }
+    {
+        // the stub picks no device at all: its --device word stays free
+        Config cfg;
+        CHECK(run({"--stub", "--device", "CPU"}, cfg).ok);
+        CHECK(device_is_cpu(cfg.device));
+        Config any;
+        CHECK(run({"--stub", "--device", "none"}, any).ok);
+    }
+}
+
+// --embedding with named lanes is refused at the start (src/config.cpp): named
+// lanes are llama.cpp's kv_unified, one KV pool the lanes share, and a pooled row
+// read from that pool is not the row a lane of its own answers. The stub keeps
+// named lanes with --embedding: it has no pool to share, and the device-free
+// contract tests drive the lane-picking surface through it. A libllama
+// named-lane start is refused for the mode's own reason
+// (TEST(config_lane_ctx_is_refused)); this cell pins that --embedding's is the
+// one such a start gets.
+TEST(config_embedding_refuses_named_lanes) {
+    {
+        Config cfg;
+        const ArgParse r = run({"--gguf", "/m/e.gguf", "--embedding", "--served-model-name", "a,b",
+                                "--lane-ctx", "512,512"}, cfg);
+        CHECK(!r.ok);
+        CHECK(r.error.find("--embedding") != std::string::npos);
+        CHECK(r.error.find("--lane-ctx") != std::string::npos);
+        CHECK(r.error.find("kv_unified") != std::string::npos);
+        CHECK(r.error.find("--n-ctx") != std::string::npos);   // what to start instead
+    }
+    {
+        // one context serves embeddings
+        Config cfg;
+        CHECK(run({"--gguf", "/m/e.gguf", "--embedding", "--pooling", "last", "--n-ctx", "512"}, cfg).ok);
+        CHECK(cfg.embedding);
+        CHECK(cfg.lane_names.empty());
+    }
+    {
+        // and the same start without --embedding is refused for the lanes' own
+        // reason: the mode is not served on this series, --embedding or not
+        Config cfg;
+        const ArgParse r = run({"--gguf", "/m/e.gguf", "--served-model-name", "a,b", "--lane-ctx", "512,512"}, cfg);
+        CHECK(!r.ok);
+        CHECK(r.error.find("0119") != std::string::npos);
+        CHECK(r.error.find("--embedding") == std::string::npos);
+    }
+    {
+        // the stub has no shared pool: its named-lane starts keep --embedding
+        Config cfg;
+        CHECK(run({"--stub", "--embedding", "--pooling", "last", "--served-model-name", "a,b",
+                   "--lane-ctx", "512,512"}, cfg).ok);
+        CHECK_EQ(cfg.lane_names.size(), size_t{2});
+    }
+}
+
+// --embedding keeps one lane (src/config.cpp): an embedding request holds the
+// context from its first chunk to its pooled row, and the language path takes
+// the same lock a decode step, so a second lane would wait for the whole
+// request behind it. One lane serves both routes in turn.
+TEST(config_embedding_needs_one_lane) {
+    {
+        Config cfg;
+        const ArgParse r = run({"--gguf", "/m/e.gguf", "--embedding", "--pooling", "last", "--parallel", "2",
+                                "--n-ctx", "512"}, cfg);
+        CHECK(!r.ok);
+        CHECK(r.error.find("--embedding") != std::string::npos);
+        CHECK(r.error.find("--parallel 1") != std::string::npos);
+    }
+    {
+        // one lane is the shape the surface is measured in
+        Config cfg;
+        CHECK(run({"--gguf", "/m/e.gguf", "--embedding", "--pooling", "last", "--n-ctx", "512"}, cfg).ok);
+        CHECK_EQ(cfg.parallel, 1);
+    }
+    {
+        // and the same lane count without --embedding stays legal
+        Config cfg;
+        CHECK(run({"--gguf", "/m/q.gguf", "--parallel", "4"}, cfg).ok);
+        CHECK_EQ(cfg.parallel, 4);
+    }
+}
+
+// --device CPU has no card to place anything on, so the flags that place
+// something there or run a card kernel are refused -- at the start, naming the
+// flag, rather than silently unhonoured at the load. On a card they stay legal.
+TEST(config_device_cpu_refuses_card_only_flags) {
+    const std::vector<std::vector<const char*>> cpu_refused{
+        {"--device", "CPU", "--llama-dory-loops", "2"},
+        {"--device", "CPU", "--llama-dory-kv", "last_loop"},
+        {"--device", "CPU", "--llama-dory-max-loops", "2"},
+        {"--device", "CPU", "--llama-mtp", "2"},
+        {"--device", "CPU", "--llama-dflash", "7", "--llama-dflash-gguf", "/m/d.gguf"},
+        {"--device", "CPU", "--llama-mtp", "2", "--llama-mtp-vocab", "/m/vocab.bin"},
+        {"--device", "CPU", "--llama-mtp", "2", "--llama-mtp-gguf", "/m/mtp.gguf"},
+        {"--device", "CPU", "--llama-mtp", "2", "--llama-mtp-min-p", "0.5"},
+        {"--device", "CPU", "--llama-mtp", "2", "--llama-mtp-depth-max", "4"},
+        {"--device", "CPU", "--llama-mtp", "2", "--llama-mtp-policy", "cost"},
+        {"--device", "CPU", "--llama-mtp", "2", "--llama-mtp-policy", "cost",
+         "--llama-mtp-cost-seed", "100,110;100,110,120"},
+        {"--device", "CPU", "--llama-expert-cache", "64", "--llama-cpu-moe", "8"},
+        {"--device", "CPU", "--llama-expert-profile", "/tmp/p.bin", "--llama-expert-cache", "64", "--llama-cpu-moe", "8"},
+        {"--device", "CPU", "--tts", "--mmproj", "/m/p.gguf", "--tts-profiles", "/tmp/voices"},
+        {"--device", "CPU", "--tts", "--mmproj", "/m/p.gguf", "--tts-profiles", "/tmp/voices",
+         "--tts-gen-device", "cpu"},
+    };
+    for (const std::vector<const char*>& tail : cpu_refused) {
+        std::vector<const char*> args{"--gguf", "/m/q.gguf"};
+        for (const char* a : tail) args.push_back(a);
+        Config cfg;
+        const ArgParse r = run(args, cfg);
+        CHECK(!r.ok);
+        CHECK(r.error.find("--device CPU") != std::string::npos);
+    }
+    // the same flags on a card, and a CPU start without them
+    {
+        Config cfg;
+        CHECK(run({"--gguf", "/m/q.gguf", "--device", "GPU.0", "--llama-dory-loops", "2"}, cfg).ok);
+        CHECK_EQ(cfg.llama_dory_loops, 2);
+    }
+    {
+        Config cfg;
+        CHECK(run({"--gguf", "/m/q.gguf", "--device", "CPU"}, cfg).ok);
+        CHECK(device_is_cpu(cfg.device));
+    }
+}
+
 // Dory (a looped nGPT): the loop count and the recurrent KV mode. Unset serves the GGUF's own.
 TEST(config_llama_dory_loops_and_kv) {
     {
@@ -1010,8 +1180,10 @@ TEST(llama_layer_split_fractions_place_k_exactly) {
 
 // Named lanes (DESIGN §4.2, amended 2026-10-07;
 // docs/campaigns/lanes-agent-subagent.md): --served-model-name A,B with
-// --lane-ctx CA,CB on the libllama engine, paired by index; the lane count is
-// the number of names.
+// --lane-ctx CA,CB, paired by index; the lane count is the number of names.
+// The libllama start is refused (TEST(config_lane_ctx_is_refused): the mode is
+// the known-broken unified KV pool); the shape of the pairing is pinned on the
+// stub, which goes through the same checks and is where the lanes still serve.
 namespace {
 // The refusal, and that it is the lanes' refusal and not some earlier one.
 bool refused_for(std::vector<const char*> args, const char* needle) {
@@ -1028,7 +1200,7 @@ bool refused_for(std::vector<const char*> args, const char* needle) {
 
 TEST(config_named_lanes_pair_names_with_contexts) {
     Config cfg;
-    CHECK(run({"--gguf", "/m/q.gguf", "--served-model-name", "qwen3.8-agent,qwen3.8-subagent",
+    CHECK(run({"--stub", "--served-model-name", "qwen3.8-agent,qwen3.8-subagent",
                "--lane-ctx", "131072,32768"}, cfg).ok);
     CHECK(cfg.named_lanes());
     CHECK_EQ(cfg.lane_names, (std::vector<std::string>{"qwen3.8-agent", "qwen3.8-subagent"}));
@@ -1037,17 +1209,26 @@ TEST(config_named_lanes_pair_names_with_contexts) {
     // the first name is the served one (where an unnamed request goes)
     CHECK_EQ(cfg.served_model_name, std::string("qwen3.8-agent"));
 
+    // same words on the libllama engine: the pairing is well formed and the start is
+    // refused anyway, because the mode it selects is the known-broken one
+    Config ll;
+    const ArgParse r = run({"--gguf", "/m/q.gguf", "--served-model-name", "qwen3.8-agent,qwen3.8-subagent",
+                            "--lane-ctx", "131072,32768"}, ll);
+    CHECK(!r.ok);
+    CHECK(r.error.find("0119") != std::string::npos);
+    CHECK(r.error.find("multiple of 256") == std::string::npos);   // not a shape complaint
+
     // --parallel that agrees is accepted, one that disagrees is refused
     Config agree;
-    CHECK(run({"--gguf", "/m/q.gguf", "--served-model-name", "a,b", "--lane-ctx", "512,256",
+    CHECK(run({"--stub", "--served-model-name", "a,b", "--lane-ctx", "512,256",
                "--parallel", "2"}, agree).ok);
     CHECK_EQ(agree.parallel, 2);
-    CHECK(refused_for({"--gguf", "/m/q.gguf", "--served-model-name", "a,b", "--lane-ctx", "512,256",
+    CHECK(refused_for({"--stub", "--served-model-name", "a,b", "--lane-ctx", "512,256",
                        "--parallel", "1"}, "--parallel"));
-    CHECK(refused_for({"--gguf", "/m/q.gguf", "--served-model-name", "a,b", "--lane-ctx", "512,256",
+    CHECK(refused_for({"--stub", "--served-model-name", "a,b", "--lane-ctx", "512,256",
                        "--parallel", "3"}, "--parallel"));
 
-    // the stub serves them too, for the device-free suites
+    // the stub serves them, for the device-free suites
     Config stub;
     CHECK(run({"--stub", "--served-model-name", "a,b", "--lane-ctx", "512,256"}, stub).ok);
     CHECK_EQ(stub.parallel, 2);
@@ -1081,11 +1262,56 @@ TEST(config_named_lanes_refusals) {
     CHECK(refused_for({"--gguf", "/m/q.gguf", "--served-model-name", "a,b,c,d,e",
                        "--lane-ctx", "256,256,256,256,256"}, "4"));
     Config four;
-    CHECK(run({"--gguf", "/m/q.gguf", "--served-model-name", "a,b,c,d", "--lane-ctx", "256,256,256,256"}, four).ok);
+    CHECK(run({"--stub", "--served-model-name", "a,b,c,d", "--lane-ctx", "256,256,256,256"}, four).ok);
     CHECK_EQ(four.parallel, 4);
     // --n-ctx alongside: the lanes' contexts are the context
     CHECK(refused_for({"--gguf", "/m/q.gguf", "--served-model-name", "a,b", "--lane-ctx", "512,256",
                        "--n-ctx", "768"}, "--n-ctx"));
+}
+
+// --lane-ctx is refused at the start (src/config.cpp): the named-lane mode turns
+// on llama.cpp's unified KV pool, and on this series that pool is the known-broken
+// one -- patch 0119's slot collision, the same garbage for every prompt, measured
+// on the CPU backend -- so the mode is refused rather than served wrong. The stub
+// has no pool to share and keeps its lanes: the device-free suites drive the
+// lane-picking surface through it.
+TEST(config_lane_ctx_is_refused) {
+    {
+        Config cfg;
+        const ArgParse r = run({"--gguf", "/m/q.gguf", "--served-model-name", "a,b", "--lane-ctx", "512,256"}, cfg);
+        CHECK(!r.ok);
+        CHECK(r.error.find("--lane-ctx") != std::string::npos);            // the flag
+        CHECK(r.error.find("0119") != std::string::npos);                  // the patch that owns the defect
+        CHECK(r.error.find("wrong output") != std::string::npos);          // the defect
+        CHECK(r.error.find("not a supported configuration") != std::string::npos);
+        CHECK(r.error.find("--n-ctx") != std::string::npos);                // what to start instead
+    }
+    {
+        // an ordinary start is unchanged: one context, and equal lanes
+        Config cfg;
+        CHECK(run({"--gguf", "/m/q.gguf", "--n-ctx", "4096"}, cfg).ok);
+        CHECK(!cfg.named_lanes());
+        CHECK_EQ(cfg.parallel, 1);
+        Config eq;
+        CHECK(run({"--gguf", "/m/q.gguf", "--parallel", "2"}, eq).ok);
+        CHECK(!eq.named_lanes());
+        CHECK_EQ(eq.parallel, 2);
+    }
+    {
+        // a malformed start is still told what is malformed: the shape checks run first
+        Config cfg;
+        const ArgParse r = run({"--gguf", "/m/q.gguf", "--served-model-name", "a,b", "--lane-ctx", "512,1000"}, cfg);
+        CHECK(!r.ok);
+        CHECK(r.error.find("256") != std::string::npos);
+        CHECK(r.error.find("0119") == std::string::npos);
+    }
+    {
+        // the stub has no pool to share: its named-lane starts keep the lanes
+        Config stub;
+        CHECK(run({"--stub", "--served-model-name", "a,b", "--lane-ctx", "512,256"}, stub).ok);
+        CHECK(stub.named_lanes());
+        CHECK_EQ(stub.lane_ctx, (std::vector<int>{512, 256}));
+    }
 }
 
 TEST(config_one_name_is_unchanged) {

@@ -1,0 +1,287 @@
+0488: opencl: a wide-K q8_0 matvec with a few hundred rows splits K inside the work-group
+
+One activation column against an 8192 -> 260 projection ran on the flat
+kernel: one sub-group every four rows, 65 sub-groups in all, each walking
+8192 values alone. The work-group now keeps its four rows and gives each of
+its sub-groups one K slice; the slice sums meet in local memory and are
+added in slice order, so the product stays one launch and its sum order is
+fixed for a shape. Rows 129..2047 with K from 2048;
+GGML_OPENCL_MV_Q8_ROWSPLIT=0 turns the arm off, =<n> sets the slice count.
+
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 62bc1b3..b0b8ef5 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -2021,6 +2021,7 @@ struct ggml_backend_opencl_context {
+     cl_kernel kernel_mul_mv_mxfp4_f32, kernel_mul_mv_mxfp4_f32_flat;
+     cl_kernel kernel_mul_mv_q8_0_f32, kernel_mul_mv_q8_0_f32_flat;
+     cl_kernel kernel_mul_mv_q8_0_f32_splitk = nullptr;  // 0151: one column, few rows, K split over work-groups
++    cl_kernel kernel_mul_mv_q8_0_f32_rowsplit = nullptr; // one column, a wide K, a few hundred rows: K split inside the work-group
+     cl_kernel kernel_mul_mv_iq4_nl_f32;
+     cl_kernel kernel_mul_mv_iq4_nl_f32_flat;
+     cl_kernel kernel_solve_tri_f32;
+@@ -6251,6 +6252,12 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+ 
+         CL_CHECK((backend_ctx->kernel_mul_mv_q8_0_f32_flat = clCreateKernel(backend_ctx->program_mul_mv_q8_0_f32_flat, "kernel_mul_mv_q8_0_f32_flat", &err), err));
+         CL_CHECK((backend_ctx->kernel_mul_mv_q8_0_f32_splitk = clCreateKernel(backend_ctx->program_mul_mv_q8_0_f32_flat, "kernel_mul_mv_q8_0_f32_splitk", &err), err));
++        if (backend_ctx->gpu_family == INTEL) {
++            backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit = clCreateKernel(backend_ctx->program_mul_mv_q8_0_f32_flat, "kernel_mul_mv_q8_0_f32_rowsplit", &err);
++            if (err != CL_SUCCESS) {
++                backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit = nullptr;
++            }
++        }
+         GGML_LOG_CONT(".");
+     }
+ 
+@@ -51723,6 +51730,68 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+                 }
+             }
+ 
++            // one activation column, a wide K and a few hundred output rows (an 8192 -> 260
++            // projection): the flat kernel below gives one sub-group every 4 rows, each
++            // walking the whole K alone, and the split-K arm above stops at 128 rows. Here a
++            // work-group's sub-groups share its 4 rows, one K slice each, and add the slice
++            // sums in slice order: one launch, a fixed order for a shape. The slice count
++            // doubles while the launch stays within ~1024 sub-groups.
++            // GGML_OPENCL_MV_Q8_ROWSPLIT=0 turns the arm off, =<n> sets the slice count
++            {
++                static const int rs_env = []{
++                    const char * e = getenv("GGML_OPENCL_MV_Q8_ROWSPLIT");
++                    return (e && e[0]) ? atoi(e) : -1;
++                }();
++                if (rs_env != 0 && backend_ctx->gpu_family == INTEL && backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit != nullptr &&
++                    src1t == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ne11 == 1 && ne12 == 1 && ne13 == 1 &&
++                    ne02 == 1 && ne03 == 1 && ne01 > 128 && ne01 < 2048 && ne00 >= 2048 && ne00 % 32 == 0 &&
++                    src0->view_offs == 0 && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) &&
++                    ggml_is_contiguous(dst) && dst->nb[0] == sizeof(float) && ggml_cl_is_q8_0_soa(src0) &&
++                    nb01 % ggml_type_size(GGML_TYPE_Q8_0) == 0) {
++                    const int nblocks = ne00 / 32;
++                    const int ngroups = CEIL_DIV(ne01, 4);
++                    const int sg_max  = std::min<int>(64, (int) (backend_ctx->max_workgroup_size / 16));
++                    int nslices = 1;
++                    if (rs_env > 0) {
++                        nslices = std::min(rs_env, sg_max);
++                    } else {
++                        while (nslices * 2 <= sg_max && nslices * 2 * ngroups <= 1024) {
++                            nslices *= 2;
++                        }
++                    }
++                    // a slice is a whole number of 4-block steps
++                    while (nslices > 1 && (nblocks % nslices != 0 || (nblocks / nslices) % 4 != 0)) {
++                        nslices--;
++                    }
++                    if (nslices >= 2) {
++                        const int nb_row   = (int)(nb01 / ggml_type_size(GGML_TYPE_Q8_0));
++                        const int nb_slice = nblocks / nslices;
++                        cl_kernel kw = backend_ctx->kernel_mul_mv_q8_0_f32_rowsplit;
++                        cl_mem bias_b = extrad->data_device; cl_ulong bias_o = offsetd; int bias_h = 0;
++                        if (backend_ctx->mm_bias_on && ne01 == backend_ctx->mm_bias_n) {
++                            bias_b = backend_ctx->mm_bias_buf; bias_o = backend_ctx->mm_bias_off; bias_h = 1;
++                            backend_ctx->mm_bias_on = false; backend_ctx->mm_bias_used = true;
++                        }
++                        CL_CHECK(clSetKernelArg(kw,  0, sizeof(cl_mem),   &extra0_q8_0->q));
++                        CL_CHECK(clSetKernelArg(kw,  1, sizeof(cl_mem),   &extra0_q8_0->d));
++                        CL_CHECK(clSetKernelArg(kw,  2, sizeof(cl_mem),   &extra1->data_device));
++                        CL_CHECK(clSetKernelArg(kw,  3, sizeof(cl_ulong), &offset1));
++                        CL_CHECK(clSetKernelArg(kw,  4, sizeof(cl_mem),   &bias_b));
++                        CL_CHECK(clSetKernelArg(kw,  5, sizeof(cl_ulong), &bias_o));
++                        CL_CHECK(clSetKernelArg(kw,  6, sizeof(int),      &bias_h));
++                        CL_CHECK(clSetKernelArg(kw,  7, sizeof(cl_mem),   &extrad->data_device));
++                        CL_CHECK(clSetKernelArg(kw,  8, sizeof(cl_ulong), &offsetd));
++                        CL_CHECK(clSetKernelArg(kw,  9, sizeof(int),      &ne01));
++                        CL_CHECK(clSetKernelArg(kw, 10, sizeof(int),      &nb_row));
++                        CL_CHECK(clSetKernelArg(kw, 11, sizeof(int),      &nb_slice));
++                        size_t wgws[2] = { (size_t) 16 * nslices, (size_t) ngroups };
++                        size_t wlws[2] = { (size_t) 16 * nslices, 1 };
++                        backend_ctx->enqueue_ndrange_kernel(kw, 2, wgws, wlws, dst);
++                        return;
++                    }
++                }
++            }
++
+             ggml_cl_downgrade_mv(backend_ctx, src0, src1);
+             kernel = backend_ctx->kernel_mul_mv_q8_0_f32_flat;
+ 
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl b/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl
+index 97c9714..1dd7f10 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_q8_0_f32_flat.cl
+@@ -271,3 +271,142 @@ kernel void kernel_mul_mv_q8_0_f32_splitk(
+         ((global float *) dst)[(ulong)slice * (ulong)n_out + (ulong)out] = sumf;
+     }
+ }
++
++// One activation column, a wide K and a few hundred output rows (an 8192 -> 260
++// projection): the flat kernel gives one sub-group every N_R0_Q8_0 rows, 65
++// sub-groups for 260 rows, each walking 8192 values alone, and the card idles.
++// Here a work-group still owns N_R0_Q8_0 rows, but its sub-groups each take one
++// K slice of them; the slice sums meet in local memory and sub-group 0 adds
++// them in slice order, so one launch does the product and the order of the sum
++// is fixed for a shape. Same per-slice operand order as the flat kernel; only
++// the slice grouping differs. A slice is a multiple of 4 blocks.
++#ifdef INTEL_GPU
++#define RS_MAX_SG 64
++REQD_SUBGROUP_SIZE_16
++kernel void kernel_mul_mv_q8_0_f32_rowsplit(
++    global char * src0_q,
++    global half * src0_d,
++    global char * src1,
++    ulong         offset1,
++    global const float * bias,
++    ulong         offsetb,
++    int           has_bias,
++    global char * dst,
++    ulong         offsetd,
++    int           ne01,
++    int           nb_row,     // q8_0 blocks a weight row
++    int           nblocks)    // blocks a slice
++{
++    src1 = (global char*)((global char*)src1 + offset1);
++    dst  = (global char*)((global char*)dst  + offsetd);
++    global const float * bias_f32 = (global const float*)((global char*)bias + offsetb);
++
++    const int sg  = get_sub_group_id();
++    const int nsg = get_num_sub_groups();
++    const int first_row = get_group_id(1) * N_R0_Q8_0;
++
++    // a row past the end is read as the last row and not written
++    const ulong r0 = (ulong) min(first_row + 0, ne01 - 1) * (ulong) nb_row;
++    const ulong r1 = (ulong) min(first_row + 1, ne01 - 1) * (ulong) nb_row;
++    const ulong r2 = (ulong) min(first_row + 2, ne01 - 1) * (ulong) nb_row;
++    const ulong r3 = (ulong) min(first_row + 3, ne01 - 1) * (ulong) nb_row;
++
++    const int b0 = sg * nblocks;
++    const int b1 = b0 + nblocks;
++
++    global float * y = (global float *) src1;   // one activation column
++
++    const short ix = get_sub_group_local_id()/4;
++    const short il = get_sub_group_local_id()%4;
++
++    float4 sumf = 0.f;
++    float8 yl;
++    float8 qv;
++    float  sumq;
++
++    for (int ib = b0 + ix; ib < b1; ib += N_SIMDWIDTH/4) {
++        yl = vload8(0, y + (ulong) ib * QK8_0 + il * NB_Q8_0);
++
++        qv = convert_float8(vload8(0, src0_q + (r0 + ib) * QK8_0 + il * NB_Q8_0));
++        sumq = 0;
++        sumq += qv.s0*yl.s0;
++        sumq += qv.s1*yl.s1;
++        sumq += qv.s2*yl.s2;
++        sumq += qv.s3*yl.s3;
++        sumq += qv.s4*yl.s4;
++        sumq += qv.s5*yl.s5;
++        sumq += qv.s6*yl.s6;
++        sumq += qv.s7*yl.s7;
++        sumf.s0 += sumq*src0_d[r0 + ib];
++
++        qv = convert_float8(vload8(0, src0_q + (r1 + ib) * QK8_0 + il * NB_Q8_0));
++        sumq = 0;
++        sumq += qv.s0*yl.s0;
++        sumq += qv.s1*yl.s1;
++        sumq += qv.s2*yl.s2;
++        sumq += qv.s3*yl.s3;
++        sumq += qv.s4*yl.s4;
++        sumq += qv.s5*yl.s5;
++        sumq += qv.s6*yl.s6;
++        sumq += qv.s7*yl.s7;
++        sumf.s1 += sumq*src0_d[r1 + ib];
++
++        qv = convert_float8(vload8(0, src0_q + (r2 + ib) * QK8_0 + il * NB_Q8_0));
++        sumq = 0;
++        sumq += qv.s0*yl.s0;
++        sumq += qv.s1*yl.s1;
++        sumq += qv.s2*yl.s2;
++        sumq += qv.s3*yl.s3;
++        sumq += qv.s4*yl.s4;
++        sumq += qv.s5*yl.s5;
++        sumq += qv.s6*yl.s6;
++        sumq += qv.s7*yl.s7;
++        sumf.s2 += sumq*src0_d[r2 + ib];
++
++        qv = convert_float8(vload8(0, src0_q + (r3 + ib) * QK8_0 + il * NB_Q8_0));
++        sumq = 0;
++        sumq += qv.s0*yl.s0;
++        sumq += qv.s1*yl.s1;
++        sumq += qv.s2*yl.s2;
++        sumq += qv.s3*yl.s3;
++        sumq += qv.s4*yl.s4;
++        sumq += qv.s5*yl.s5;
++        sumq += qv.s6*yl.s6;
++        sumq += qv.s7*yl.s7;
++        sumf.s3 += sumq*src0_d[r3 + ib];
++    }
++
++    const float4 tot = (float4)(
++        sub_group_reduce_add(sumf.s0),
++        sub_group_reduce_add(sumf.s1),
++        sub_group_reduce_add(sumf.s2),
++        sub_group_reduce_add(sumf.s3)
++    );
++
++    local float4 part[RS_MAX_SG];
++    if (get_sub_group_local_id() == 0) {
++        part[sg] = tot;
++    }
++    barrier(CLK_LOCAL_MEM_FENCE);
++
++    if (get_local_id(0) == 0) {
++        float4 acc = 0.f;
++        for (int k = 0; k < nsg; ++k) {
++            acc += part[k];
++        }
++        global float * dst_f32 = (global float *) dst;
++        if (first_row + 0 < ne01) {
++            dst_f32[first_row + 0] = has_bias ? acc.s0 + bias_f32[first_row + 0] : acc.s0;
++        }
++        if (first_row + 1 < ne01) {
++            dst_f32[first_row + 1] = has_bias ? acc.s1 + bias_f32[first_row + 1] : acc.s1;
++        }
++        if (first_row + 2 < ne01) {
++            dst_f32[first_row + 2] = has_bias ? acc.s2 + bias_f32[first_row + 2] : acc.s2;
++        }
++        if (first_row + 3 < ne01) {
++            dst_f32[first_row + 3] = has_bias ? acc.s3 + bias_f32[first_row + 3] : acc.s3;
++        }
++    }
++}
++#endif
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 7b6e5b6..c0b1d0b 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -16966,6 +16966,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         test_cases.emplace_back(new test_repeat(GGML_TYPE_BF16, {10, 5, 4, ne3}, {2, 1, 1, 1}));
+     }
+ 
++    // one activation column, a wide K, a few hundred rows (the in-group K split): Qwen4's
++    // 8192 -> 260 inject and 2048 -> 512 projections, a row count that is no multiple of 4,
++    // a K whose slices are an odd count, and the bounds of the arm (128 rows, 2048 rows)
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 260, 1, 8192, {1, 1}, {1, 1}));
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 512, 1, 2048, {1, 1}, {1, 1}));
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 259, 1, 8192, {1, 1}, {1, 1}));
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 129, 1, 2304, {1, 1}, {1, 1}));
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 1021, 1, 4096, {1, 1}, {1, 1}));
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 128, 1, 8192, {1, 1}, {1, 1}));
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2048, 1, 4096, {1, 1}, {1, 1}));
++
+     // small copies at the Inkling 2 Mini decode shapes: a broadcast row, repeated
+     // 1, 3 and 4 times, a few kilobytes each. Golden is the byte-identical copy.
+     test_cases.emplace_back(new test_repeat(GGML_TYPE_F32, {2304, 1, 1, 1}, {1, 1, 1, 1}));
+@@ -22164,6 +22175,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, 1, 2304, {1, 1}, {1, 1}));
+     }
+ 
++    // the in-group K split's shapes (Qwen4's decode token), timed with the arm on and off
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 260, 1, 8192, {1, 1}, {1, 1}));
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 512, 1, 2048, {1, 1}, {1, 1}));
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8192, 1, 256, {1, 1}, {1, 1}));
++    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2048, 1, 512, {1, 1}, {1, 1}));
++
+     return test_cases;
+ }
+ 

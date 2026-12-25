@@ -2,6 +2,7 @@
 
 #include "core/chat.h"
 #include "core/sampling.h"
+#include "exec/opencl_card_select.h"
 
 #include <cerrno>
 #include <cmath>
@@ -156,6 +157,20 @@ std::string usage_text() {
         "                            or cpu (the hybrid: backbone on the card, the\n"
         "                            speaker encoder, code predictor and code2wav on\n"
         "                            the CPU; the best measured TTS arm)\n"
+        "  --embedding               serve the embeddings surface: POST /v1/embeddings\n"
+        "                            (OpenAI shape) and POST /embeddings (llama.cpp's\n"
+        "                            own). Without it both answer 501. Use it with a\n"
+        "                            dedicated embedding model\n"
+        "  --pooling TYPE            how a served vector is pooled out of the decoded\n"
+        "                            tokens: none, mean, cls or last. Default: the\n"
+        "                            artifact's own metadata, which llama.cpp falls\n"
+        "                            back to none -- and none is not OpenAI-compatible,\n"
+        "                            so /v1/embeddings refuses it. Needs --embedding\n"
+        "  --embd-normalize N        the norm a pooled vector carries out: -1 none,\n"
+        "                            0 max-abs (int16 range), 1 taxicab, 2 euclidean\n"
+        "                            (default), N > 2 the p-norm. Needs --embedding; a\n"
+        "                            request may override it with its own\n"
+        "                            embd_normalize field\n"
         "  --stub                    serve the stub backend (no model, no GPU): the whole\n"
         "                            HTTP surface for the device-free suites\n"
         "  --stub-delay-ms N         stub only: artificial latency per token\n"
@@ -166,7 +181,10 @@ std::string usage_text() {
         "                            must match (B70); two cards: GPU.0,GPU.1 for\n"
         "                            --llama-layer-split. A host with more than one\n"
         "                            GPU refuses a start without one; GPU.0 is the\n"
-        "                            default only on a single-GPU host\n"
+        "                            default only on a single-GPU host. CPU (any\n"
+        "                            case) picks no card: llama.cpp runs on its CPU\n"
+        "                            backend, and a card that is not there still\n"
+        "                            refuses rather than falling back to the CPU\n"
         "\n"
         "server\n"
         "  --host ADDR               bind address (default: 127.0.0.1)\n"
@@ -180,9 +198,11 @@ std::string usage_text() {
         "                            the first; unknown: 404)\n"
         "  --lane-ctx CA,CB          each named lane's context, paired with\n"
         "                            --served-model-name A,B by index; multiples of\n"
-        "                            256, at most 4 lanes. The lanes share one KV pool\n"
-        "                            of their sum (llama.cpp's kv_unified); --parallel\n"
-        "                            and --n-ctx follow from them\n"
+        "                            256, at most 4 lanes. The lanes would share one KV\n"
+        "                            pool of their sum (llama.cpp's kv_unified). REFUSED\n"
+        "                            at the start, except with --stub: the mode\n"
+        "                            produces wrong output on every prompt (the release\n"
+        "                            record's known issue; patch 0119's slot collision)\n"
         "  --parallel N              number of lanes (default: 1)\n"
         "  --queue-timeout S         seconds a request waits for a lane before a 503\n"
         "                            with the lane's free count (default: 0, refuse at\n"
@@ -790,6 +810,18 @@ ArgParse parse_args(int argc, char** argv, Config& cfg) {
         } else if (arg == "--tts-gen-device") {
             if (!value(v)) return fail("--tts-gen-device needs a device");
             cfg.tts_gen_device = std::string(v);
+        } else if (arg == "--embedding" || arg == "--embeddings") {
+            // both spellings, as llama.cpp server takes them (common/arg.cpp's
+            // {"--embedding", "--embeddings"}); the refusal text names the plural
+            cfg.embedding = true;
+        } else if (arg == "--pooling") {
+            if (!value(v)) return fail("--pooling needs one of none, mean, cls, last");
+            cfg.pooling = std::string(v);
+        } else if (arg == "--embd-normalize") {
+            if (!value(v) || !parse_int(v, cfg.embd_normalize))
+                return fail("--embd-normalize needs an integer (-1 none, 0 max-abs, 1 taxicab, "
+                            "2 euclidean, > 2 the p-norm)");
+            cfg.embd_normalize_set = true;
         } else if (arg == "--device") {
             if (!value(v)) return fail("--device needs a value");
             cfg.device = std::string(v);
@@ -1058,6 +1090,34 @@ ArgParse parse_args(int argc, char** argv, Config& cfg) {
             cfg.tts_profiles = env;
     }
 
+    // The embeddings mode's companions (docs/embedding-service.md). Both are
+    // load-time properties of the context the mode creates: a pooling or a norm
+    // silently ignored on a language unit would be a served configuration
+    // /props could not tell the truth about, so they are refused instead.
+    if (!cfg.pooling.empty() && cfg.pooling != "none" && cfg.pooling != "mean" &&
+        cfg.pooling != "cls" && cfg.pooling != "last") {
+        return fail("--pooling takes none, mean, cls or last (llama.cpp's rank is the reranking "
+                    "endpoint's, which arcint does not serve)");
+    }
+    if (!cfg.embedding) {
+        if (!cfg.pooling.empty()) return fail("--pooling needs --embedding");
+        if (cfg.embd_normalize_set) return fail("--embd-normalize needs --embedding");
+    }
+    // --embedding holds the context for a whole request: one lock around every
+    // input and every chunk of a batch, from the first decode to the pooled
+    // read (exec/backend_llama.cpp's embed()), because the embedding flag and
+    // the output buffers it needs are the context's, not a lane's. The
+    // language path takes the same lock a decode step, so with more than one
+    // lane every other lane's token waits behind an embedding request -- one
+    // many-input request is a long stall, not a short one. Refused at the
+    // start rather than served slower than a reader expects; a unit that has
+    // to decode while vectors are made is two units (the CPU one serves the
+    // vectors, see --device CPU).
+    if (cfg.embedding && cfg.parallel > 1)
+        return fail("--embedding needs --parallel 1: an embedding request holds the context from its first chunk "
+                    "to its pooled row, so a second lane's decode would wait behind it; serve the vectors from a "
+                    "unit of their own (--device CPU) instead");
+
     if (cfg.port < 1 || cfg.port > 65535) return fail("--port must be in [1, 65535]");
     // A served name that is empty or blank would put an unusable id on
     // /v1/models, and a roster discovering names from there would take it.
@@ -1159,6 +1219,37 @@ ArgParse parse_args(int argc, char** argv, Config& cfg) {
                         "the libllama engine (--gguf), not of --stub");
         return {};
     }
+    // --embedding with named lanes: named lanes are llama.cpp's kv_unified
+    // (cp.kv_unified above), so every lane's cells are read out of the one pool
+    // they share, and a single sequence's pooled row answered from a unified
+    // pool is not the row a context of its own answers -- measured on this
+    // stack, a 3-token reference sequence at the same pin answers a different
+    // hidden state from token 0 when the reference runs with a unified pool
+    // instead of `--no-kv-unified`. A unit that serves embeddings therefore
+    // keeps one context for them (--n-ctx). Refused at the start rather than
+    // served unverified; the embedding surface does not need named lanes (its
+    // batch is one slot, one sequence), and a lane's pick is a request field,
+    // not a vector's.
+    if (cfg.embedding && !cfg.lane_names.empty())
+        return fail("--embedding with named lanes (--served-model-name A,B --lane-ctx CA,CB): the lanes share one KV "
+                    "pool (llama.cpp's kv_unified), and a pooled row read from a shared pool is not the row a lane "
+                    "of its own answers; serve the embeddings from a unit with one context (--n-ctx)");
+
+    // Named lanes select llama.cpp's unified KV pool (cp.kv_unified, exec/backend_llama.cpp),
+    // and on this series that pool is the known defect: patch 0119's slot collision, so a lane
+    // reads cells another lane's step wrote and the mode answers the same wrong text for every
+    // prompt (the release record's known issue, measured on the CPU backend). The shape checks
+    // above still tell a malformed start what is malformed, and --embedding keeps its own
+    // reason; a well-formed named-lane start is refused here rather than served wrong, because
+    // nothing on the path to the answer is right. The stub has no pool to share and keeps its
+    // lanes: the device-free suites drive the lane surface through it.
+    if (!cfg.stub && cfg.named_lanes())
+        return fail("--lane-ctx (named lanes: one unified KV pool) is not a supported configuration in this "
+                    "build: the mode produces wrong output, the same garbage for every prompt (the release "
+                    "record's known issue, measured on the CPU backend), because of the slot collision in "
+                    "patch 0119, which is older than this series. Serve one context (--n-ctx) or equal lanes "
+                    "(--parallel N)");
+
     // --llama-dory-max-loops (contrib/llama.cpp 0118): a refusal here, never a quiet fallback to the
     // unit's count. That the library has the symbol, that the model is a 'dory' one and that
     // the tables took the count are checked at the load (exec/backend_llama.cpp).
@@ -1240,6 +1331,44 @@ ArgParse parse_args(int argc, char** argv, Config& cfg) {
         for (size_t j = 0; j < i; ++j)
             if (cfg.llama_devices[i] == cfg.llama_devices[j]) return fail("--device names " + cfg.llama_devices[i] + " twice");
     if (cfg.llama_devices.size() > 2) return fail("--device takes one card, or two for --llama-layer-split");
+    // --device CPU names no card (exec/opencl_card_select.h): it is one path, not
+    // a card among two, so a list that holds it and a word that names no compute
+    // path at all are refused here, before any OpenCL
+    {
+        size_t n_cpu = 0;
+        for (const std::string& w : cfg.llama_devices) n_cpu += device_is_cpu(w) ? 1 : 0;
+        for (const std::string& w : cfg.llama_devices)
+            if (const std::string no = device_word_refusal(w); !no.empty()) return fail(no);
+        if (n_cpu > 0 && cfg.llama_devices.size() > 1)
+            return fail("--device CPU takes no card: give CPU alone (a card is GPU.0/GPU.N or a device-name substring)");
+    }
+    // --device CPU has no card, so the flags that place something on one or run
+    // a card kernel cannot be honoured: the expert cache's slots are card
+    // memory, Dory's recurrent KV and its forecasts are the card's, a draft head
+    // (MTP/DFlash2) is a second context on the card, and the TTS projector's own
+    // graphs are the card's too. Refused at the start, with the word that runs
+    // on the CPU -- a start that silently ignored them would serve a
+    // configuration /props could not describe. (--llama-kv-resident/-decode are
+    // refused by the KV stream rule itself, which takes the ask without a
+    // device.)
+    const bool cpu_device = cfg.llama_devices.size() == 1 && device_is_cpu(cfg.llama_devices[0]);
+    if (cpu_device) {
+        std::string card_only;
+        if (cfg.llama_expert_cache_on() || !cfg.llama_expert_cache_mib_dev.empty() ||
+            !cfg.llama_expert_profile.empty() || !cfg.llama_expert_cache_save.empty())
+            card_only += ", --llama-expert-cache (-mib, -profile, -save)";
+        if (cfg.llama_dory_loops > 0 || !cfg.llama_dory_kv.empty() || cfg.llama_dory_max_loops > 0)
+            card_only += ", --llama-dory-loops/-kv/-max-loops";
+        if (cfg.llama_mtp > 0 || !cfg.llama_mtp_vocab.empty() || !cfg.llama_mtp_gguf.empty() ||
+            cfg.llama_mtp_min_p > 0.0 || cfg.llama_mtp_policy || !cfg.llama_mtp_cost_seed.empty() ||
+            cfg.llama_mtp_depth_max > 0 || cfg.llama_dflash_on() || cfg.llama_dflash > 0)
+            card_only += ", --llama-mtp / --llama-dflash (a drafter on the card)";
+        if (cfg.tts || !cfg.tts_profiles.empty() || cfg.tts_lang != "de" || cfg.tts_gen_device != "gpu")
+            card_only += ", --tts (-profiles, -lang, -gen-device)";
+        if (!card_only.empty())
+            return fail("--device CPU runs llama.cpp's CPU backend and can place nothing on a card: " +
+                        card_only.substr(2) + " need one (start with a card, --device GPU.N)");
+    }
     if (cfg.llama_devices.size() == 2 && cfg.llama_layer_split <= 0)
         return fail("two cards need --llama-layer-split K (layers [0, K) on the first card; there is no automatic split)");
     if (cfg.llama_layer_split > 0 && cfg.llama_devices.size() != 2)

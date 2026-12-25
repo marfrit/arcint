@@ -1,0 +1,134 @@
+From 20bafbd98ee8b05bdd72f36a61fdd2daf297546d Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sun, 13 Dec 2026 23:29:06 +0100
+Subject: [PATCH 24] opencl: the q/k norm + rope kernel adds a row as kernel_rms_norm_mul does; the router sum behind one barrier
+
+The fused norm + rotation runs a row in one sub-group of 32 lanes, so at 256 values a lane had two
+float4 and added them before the sub-group reduction; kernel_rms_norm_mul at its launch geometry
+reduces the blocks of 32 float4 one by one and adds the block sums as lanes of a second reduction.
+The last bit of about half the q and k rows differed. With one sub-group the kernel now takes the
+block sums one by one and places block v in lane v.
+
+GGML_OPENCL_ROUTER_RED1=1 (opt-in, with GGML_OPENCL_FUSE_ROUTER_TOPK=1): the router product summed
+its 64 lane values by six halvings with a barrier each. The first two add lanes of different
+sub-groups and are read from local memory by the first sub-group; the last four are the sub-group
+reduction at 16 lanes. One barrier a work-group instead of seven, the same tree of sums.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp           |  5 ++++-
+ ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl | 26 ++++++++++++++++++++----
+ ggml/src/ggml-opencl/kernels/rms_norm.cl       | 28 +++++++++++++++++++++-----
+ 3 files changed, 49 insertions(+), 10 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 68d2665..9ecec7f 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -5775,7 +5775,10 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                 {
+                     const char * rt_env = getenv("GGML_OPENCL_FUSE_ROUTER_TOPK");
+                     if (rt_env != nullptr && atoi(rt_env) != 0 && iq_one_col_built && !sg8) {
+-                        cl_program rtprog = build_program_from_source_optional(backend_ctx, iq_src.c_str(), iq_one_col_opts + " -DROUTER_TOPK=1");
++                        // GGML_OPENCL_ROUTER_RED1=1 (opt-in): the product's lane sums behind one barrier (the same tree of sums)
++                        const char * rr_env = getenv("GGML_OPENCL_ROUTER_RED1");
++                        const bool rr1 = rr_env != nullptr && atoi(rr_env) != 0;
++                        cl_program rtprog = build_program_from_source_optional(backend_ctx, iq_src.c_str(), iq_one_col_opts + " -DROUTER_TOPK=1" + (rr1 ? " -DROUTER_RED1=1" : ""));
+                         if (rtprog != nullptr) {
+                             const char * rt_n[3] = { "kernel_router_topk_n4", "kernel_router_topk_n8", "kernel_router_topk_n16" };
+                             int rt_built = 0;
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl b/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
+index 01bbf65..d003be8 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_iq_q8_1.cl
+@@ -2580,6 +2580,27 @@ TOPK_Q_KERNEL(64)
+ // quantize as kernel_topk_moe_softmax_norm_q's do. A group that has stored its logit counts itself in `cnt`
+ // (device scope, 0 before the launch); the group that brings the count to n_expert runs the top-k body on the
+ // stored logits in its first sub-group and puts the counter back to 0.
++// The 64 lane sums of a work-group as one: the tree of halvings (lane l takes lane l + s for s = 32 .. 1).
++// ROUTER_RED1 (GGML_OPENCL_ROUTER_RED1=1): the same tree behind the one barrier in front of it instead of a
++// barrier a halving. The first two halvings add lanes of different sub-groups, which the first sub-group reads
++// from local memory; the last four are the sub-group reduction's own order at 16 lanes (l + 8, l + 4, then
++// (0 + 2) + (1 + 3)). The xor with a zero the compiler cannot know keeps the two inner sums as written.
++#ifdef ROUTER_RED1
++#define ROUTER_RED_TREE \
++        if (get_sub_group_id() == 0) { \
++            const uint rz = (uint)get_num_groups(0) >> 31; \
++            const float ra = as_float(as_uint(red[lane] + red[lane + 32]) ^ rz); \
++            const float rb = as_float(as_uint(red[lane + 16] + red[lane + 48]) ^ rz); \
++            const float rr = sub_group_reduce_add(as_float(as_uint(ra + rb) ^ rz)); \
++            if (lane == 0) red[0] = rr; \
++        }
++#else
++#define ROUTER_RED_TREE \
++        for (uint s = 32; s > 0; s >>= 1) { \
++            if (lane < s) red[lane] += red[lane + s]; \
++            barrier(CLK_LOCAL_MEM_FENCE); \
++        }
++#endif
+ #define ROUTER_TOPK_KERNEL(N) \
+ __attribute__((intel_reqd_sub_group_size(TOPK_MOE_SG_SIZE))) \
+ kernel void kernel_router_topk_n##N(global char * lg, ulong offl, ulong nbl1, \
+@@ -2644,10 +2665,7 @@ kernel void kernel_router_topk_n##N(global char * lg, ulong offl, ulong nbl1, \
+         } \
+         red[lane] = acc; \
+         barrier(CLK_LOCAL_MEM_FENCE); \
+-        for (uint s = 32; s > 0; s >>= 1) { \
+-            if (lane < s) red[lane] += red[lane + s]; \
+-            barrier(CLK_LOCAL_MEM_FENCE); \
+-        } \
++        ROUTER_RED_TREE \
+         if (get_sub_group_id() != 0) return; \
+         int is_last = 0; \
+         if (get_sub_group_local_id() == 0) { \
+diff --git a/ggml/src/ggml-opencl/kernels/rms_norm.cl b/ggml/src/ggml-opencl/kernels/rms_norm.cl
+index 789a812..4040530 100644
+--- a/ggml/src/ggml-opencl/kernels/rms_norm.cl
++++ b/ggml/src/ggml-opencl/kernels/rms_norm.cl
+@@ -485,19 +485,37 @@ kernel void kernel_rms_norm_mul_rope_multi_f32(
+ 
+     global float4 * x = (global float4 *) (src0 + i03*nb03 + i02*nb02 + i01*nb01);
+ 
++    // kernel_rms_norm_mul runs a row at ne00 lanes: lane l has the one float4 l, sub-group v sums the float4s
++    // 32 v .. 32 v + 31 and the sub-group sums are added as lanes of one more reduction. This kernel's work-group
++    // is one sub-group when the row's pairs fit it, and a lane then has several float4s; adding them in the lane
++    // first is another order (the last bit of about half the rows). So with one sub-group the sums of the
++    // float4 blocks of 32 are taken one by one and block v's sum is placed in lane v, as the per-op kernel has it.
++    const bool one_sg = get_local_size(0) == get_max_sub_group_size() && ne00/4 <= 32*32;
+     float sumf = 0;
+-    for (int i00 = get_local_id(0); i00 < ne00/4; i00 += get_local_size(0)) {
+-        sumf += dot(x[i00], x[i00]);
++    if (one_sg) {
++        const int lane = get_sub_group_local_id();
++        for (int v = 0; 32*v < ne00/4; ++v) {
++            float d = 0;
++            if (32*v + lane < ne00/4) {
++                d += dot(x[32*v + lane], x[32*v + lane]);
++            }
++            const float r = sub_group_reduce_add(d);
++            sumf = lane == v ? r : sumf;
++        }
++    } else {
++        for (int i00 = get_local_id(0); i00 < ne00/4; i00 += get_local_size(0)) {
++            sumf += dot(x[i00], x[i00]);
++        }
++        sumf = sub_group_reduce_add(sumf);
+     }
+-    sumf = sub_group_reduce_add(sumf);
+ 
+     barrier(CLK_LOCAL_MEM_FENCE);
+-    if (get_sub_group_local_id() == 0) {
++    if (!one_sg && get_sub_group_local_id() == 0) {
+         sum[get_sub_group_id()] = sumf;
+     }
+     barrier(CLK_LOCAL_MEM_FENCE);
+ 
+-    sumf = sum[get_sub_group_local_id()];
++    sumf = one_sg ? sumf : sum[get_sub_group_local_id()];
+     sumf = sub_group_reduce_add(sumf);
+ 
+     const float scale = 1.0f/sqrt(sumf / ne00 + eps);
+-- 
+2.39.5
+

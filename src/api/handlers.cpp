@@ -3,6 +3,8 @@
 #include <stdexcept>
 #include <optional>
 #include <functional>
+#include <cstdint>
+#include <limits>
 #include <string_view>
 #include <algorithm>
 #include <atomic>
@@ -50,9 +52,9 @@ bool prompt_ends_inside_think_block(std::string_view prompt, ChatDialect dialect
 
 bool prompt_ends_after_think_block(std::string_view prompt, ChatDialect dialect) {
     if (dialect.neutral()) return false;   // ids only, and the rendered prompt carries no text tag
-    // Inkling ends every message block, the last user turn included, with the
-    // same closer; a prompt that ends there did not end after a think block.
-    if (dialect.inkling()) return false;
+    // Inkling and Muse Glimmer end every message block with a shared closer;
+    // a prompt that ends there did not end after a think block.
+    if (dialect.inkling() || dialect.muse_glimmer()) return false;
     // The layout after the closer is the template's, not part of the tag.
     while (!prompt.empty() && (prompt.back() == '\n' || prompt.back() == ' ')) prompt.remove_suffix(1);
     for (const auto& [open, close] : think_tag_pairs(dialect)) {
@@ -74,6 +76,16 @@ std::string decode_suffix_for(const GenerationStats& stats) {
             stats.decode_forward_seconds, stats.decode_embed_seconds,
             stats.decode_sample_seconds, stats.decode_emit_seconds,
             stats.decode_wait_seconds, other);
+        // The rows the loop still pulls to the host, and the ones it does not: the decision a card's argmax
+        // answered carries the id and leaves the row where it was computed. Zero of N is the fast path; a
+        // verify round is one step and 1 + drafts rows. Printed on every request whose decode took a decision
+        // over a row, so a later arm can assert zero from the line instead of inferring it; a path that counts
+        // nothing (the speech path, the stub) keeps the line it had.
+        if (stats.logits_steps > 0) {
+            decode_suffix += log::format(" | rows pulled %d of %d steps (%d from the card)",
+                                         stats.logits_rows_pulled, stats.logits_steps,
+                                         stats.logits_rows_device);
+        }
     }
     // Printed whenever a subtracted term is non-zero, not only when a draft was
     // proposed: propose time accrues on every paged drafting cycle, so a request
@@ -512,6 +524,12 @@ json props(const Context& ctx) {
     model["n_ctx_train"]   = maybe_int(st.n_ctx_train);
     model["n_layer"]       = maybe_int(st.n_layer);
     model["weights_bytes"] = st.weights_bytes > 0 ? json(st.weights_bytes) : json(nullptr);
+    // The embeddings surface's two model facts: the width of a served vector
+    // and the pooling the context runs (read off the loaded context, so it is
+    // the artifact's metadata resolved through --pooling). Null on a unit that
+    // publishes neither, as the other model fields do.
+    model["n_embd"]        = maybe_int(st.n_embd);
+    model["pooling"]       = maybe_str(st.pooling);
 
     json p = json{
         {"model", std::move(model)},
@@ -765,9 +783,19 @@ json props(const Context& ctx) {
           {"audio", st.mmproj_audio}}},
         {"tts", st.tts},
         {"voices", static_cast<int>(st.voices.size())},
+        // The embeddings mode as served (docs/embedding-service.md): the gate
+        // the routes read, the pooling the context runs and the norm its
+        // vectors carry out. `normalize` is the flag's value because that is
+        // what a request gets when it does not override it with its own
+        // embd_normalize; the pooling comes off the model status, as the model
+        // fields above do.
+        {"embedding", {{"enabled", st.embedding},
+                       {"pooling", st.pooling.empty() ? json(nullptr) : json(st.pooling)},
+                       {"normalize", cfg.embd_normalize}}},
         {"endpoints",
          json::array({"/health", "/props", "/v1/chat/completions", "/v1/completions",
                       "/v1/responses", "/v1/responses/{id}/cancel", "/v1/models", "/v1/audio/speech", "/v1/audio/voices",
+                      "/v1/embeddings", "/embeddings",
                       "/tokenize", "/detokenize"})}};
     // --metrics adds GET /metrics, so it is named here only when it is served.
     if (cfg.metrics) p["endpoints"].push_back("/metrics");
@@ -820,6 +848,11 @@ json models(const Context& ctx) {
                {"n_ctx", maybe_int(n_ctx)},
                {"n_ctx_train", maybe_int(st.n_ctx_train)},
                {"quant", st.quant.empty() ? json(nullptr) : json(st.quant)},
+               // the embedding vector's width and its pooling: a client that
+               // discovers what it can ask this model for reads them here, as
+               // it reads n_ctx (docs/embedding-service.md)
+               {"n_embd", maybe_int(st.n_embd)},
+               {"pooling", st.pooling.empty() ? json(nullptr) : json(st.pooling)},
                {"lanes", lanes}};
         // The artifact this endpoint actually serves, which --served-model-name
         // may have renamed. Always present, so a rename never hides identity.
@@ -942,6 +975,23 @@ static bool drop_oldest_reasoning(std::vector<ChatMessage>& messages) {
     return false;
 }
 
+// A --embedding unit with a pooling other than none is a VECTOR unit. Its
+// context's embeddings output is set once, at the load, and never toggled
+// (exec/backend_llama.cpp's ctor), and a context that outputs embeddings with a
+// pooling other than none skips the LM head in every graph it builds
+// (llama-graph.cpp's build_logits drops t_logits), so a generation on it would
+// read logits that were never computed. --pooling none keeps the head and
+// serves both routes. Refused where the request arrives, naming the reason and
+// the way out, in the shape the --tts unit's refusals have.
+static std::optional<HttpResult> refuse_language_on_embedding_unit(const ModelStatus& st) {
+    if (!st.embedding || st.pooling.empty() || st.pooling == "none") return std::nullopt;
+    return HttpResult{400, invalid_request(log::format(
+        "this unit serves embeddings (--embedding --pooling %s): its context outputs pooled vectors and builds no "
+        "LM head, so it answers no language route. POST /v1/embeddings for vectors; serve text from a unit "
+        "without --embedding, or from an --embedding --pooling none unit (per-token rows, POST /embeddings)",
+        st.pooling.c_str()))};
+}
+
 // The half of the old prepare_chat that runs after the body is parsed: lane
 // resolution, the template default, the render, the sampler and the think
 // state. The Responses route maps its request into a ChatRequest and calls this
@@ -976,6 +1026,8 @@ std::optional<HttpResult> prepare_from_chat(const Context& ctx, ChatRequest req,
         return HttpResult{400, invalid_request("this unit serves speech (--tts): POST /v1/audio/speech; "
                                                "chat completions are not served here")};
     }
+    // A pooled --embedding unit has no LM head to read (see the helper's note).
+    if (auto err = refuse_language_on_embedding_unit(st)) return err;
     // The "runs" tier without a template: no ChatML guess. /v1/completions serves; the chat
     // route names the cause, never a rendered prompt the model was not trained on.
     if (!st.has_chat_template) {
@@ -1244,6 +1296,8 @@ std::optional<HttpResult> prepare_completion(const Context& ctx, const json& bod
         return HttpResult{400, invalid_request("this unit serves speech (--tts): POST /v1/audio/speech; "
                                                "completions are not served here")};
     }
+    // A pooled --embedding unit has no LM head to read (see the helper's note).
+    if (auto err = refuse_language_on_embedding_unit(ctx.backend->status())) return err;
 
     PreparedCompletion prep;
     prep.request_id = out.request_id;  // inherited: the local replaces `out`
@@ -1304,6 +1358,9 @@ std::optional<HttpResult> prepare_speech(const Context& ctx, const json& body, P
     // process's own --tts is checked first, then the projector, so a text-only
     // server answers the same clear "no TTS" it always would.
     const ModelStatus& st = ctx.backend->status();
+    // A pooled --embedding context builds no LM head, so a talker sampling
+    // tokens from it would read logits that were never computed (helper above).
+    if (auto err = refuse_language_on_embedding_unit(st)) return err;
     if (!ctx.cfg->tts)
         return HttpResult{400, invalid_request("this build has no TTS: run with --tts and an "
                                                "audio-generation --mmproj (docs/milestone-1.2.0.md D4)")};
@@ -1341,6 +1398,284 @@ std::optional<HttpResult> prepare_speech(const Context& ctx, const json& body, P
     prep.input.voice   = prep.req.voice;
     prep.input.sampler = std::move(sampler);
 
+    out = std::move(prep);
+    return std::nullopt;
+}
+
+namespace {
+
+// llama.cpp server's json_is_array_and_contains_numbers (tools/server/
+// server-common.cpp): true when any element of the array is an integer, which
+// is how it tells a list of inputs from one input given as a list of token ids.
+bool array_has_numbers(const json& v) {
+    if (!v.is_array()) return false;
+    for (const json& e : v) {
+        if (e.is_number_integer()) return true;
+    }
+    return false;
+}
+
+// The 400 llama.cpp server answers for an input it cannot read
+// (server-common.cpp's tokenize_input_subprompt).
+HttpResult bad_input_shape() {
+    return HttpResult{400, invalid_request(
+        "\"input\" elements must be a string, a list of tokens, a JSON object containing a "
+        "content list, or a list of mixed strings & tokens",
+        "input")};
+}
+
+// One token id a client named: an integer the vocabulary holds. A negative id,
+// an id past the vocabulary and a value that does not fit a 32-bit int are all
+// the client's mistake, and each names the id it sent -- llama.cpp server reads
+// the number into an int (or a 64-bit one into 32 bits) and decodes whatever it
+// got, which reaches the model as some other token. `n_vocab` 0 is a tokenizer
+// that cannot enumerate: only the sign and the 64-bit range are checked then.
+std::optional<HttpResult> bad_token_id(const json& e, int n_vocab) {
+    if (!e.is_number_integer()) return bad_input_shape();
+    // a JSON number wider than a signed 32-bit int, in either sign: refused
+    // rather than truncated to an int
+    long long v = 0;
+    if (e.is_number_unsigned()) {
+        const auto u = e.get<unsigned long long>();
+        if (u > static_cast<unsigned long long>(std::numeric_limits<int>::max()))
+            return HttpResult{400, invalid_request(log::format(
+                "a token id of %llu does not fit this vocabulary: ids are 32-bit, 0..%d",
+                u, n_vocab > 0 ? n_vocab - 1 : 0), "input")};
+        v = static_cast<long long>(u);
+    } else {
+        v = static_cast<long long>(e.get<std::int64_t>());
+    }
+    if (v < 0)
+        return HttpResult{400, invalid_request(log::format(
+            "a token id of %lld is negative: this vocabulary's ids start at 0", v), "input")};
+    if (n_vocab > 0 && v >= n_vocab)
+        return HttpResult{400, invalid_request(log::format(
+            "a token id of %lld is past this vocabulary: its ids are 0..%d", v, n_vocab - 1), "input")};
+    return std::nullopt;
+}
+
+// One input's tokens, in the shapes llama.cpp server accepts
+// (server-common.cpp's tokenize_input_subprompt and
+// tokenize_oai_content_array): a string, a list of token ids, a mix of the two,
+// or the OpenAI content array's text parts concatenated. A media part needs the
+// projector, which this route does not run, so it is refused rather than
+// embedded as the text around it. An id is checked against the vocabulary
+// wherever it sits -- the id list and the mixed list alike.
+std::optional<HttpResult> tokenize_embedding_input(Tokenizer& tok, const json& p,
+                                                   std::vector<int>& ids) {
+    if (p.is_string()) {
+        // add_special, as llama.cpp server tokenises an embedding input
+        ids = tok.encode(p.get<std::string>(), /*add_special=*/true);
+        return std::nullopt;
+    }
+    if (p.is_array()) {
+        bool numbers = false, strings = false;
+        for (const json& e : p) {
+            if (e.is_number_integer()) { numbers = true; continue; }
+            if (e.is_string()) { strings = true; continue; }
+            return bad_input_shape();
+        }
+        const int n_vocab = tok.vocab_size();
+        if (numbers && !strings) {   // a list of token ids
+            ids.reserve(p.size());
+            for (const json& e : p) {
+                if (auto err = bad_token_id(e, n_vocab)) return err;
+                ids.push_back(e.get<int>());
+            }
+            return std::nullopt;
+        }
+        std::string text;   // strings alone, or llama.cpp's mixed list
+        for (const json& e : p) {
+            if (e.is_string()) { text += e.get<std::string>(); continue; }
+            if (auto err = bad_token_id(e, n_vocab)) return err;
+            text += tok.decode_one(e.get<int>());
+        }
+        ids = tok.encode(text, /*add_special=*/true);
+        return std::nullopt;
+    }
+    if (p.is_object() && p.contains("content")) {
+        const json& c = p["content"];
+        if (!c.is_array()) return HttpResult{400, invalid_request("\"content\" must be an array", "input")};
+        std::string text;
+        for (const json& part : c) {
+            if (!part.is_object()) return bad_input_shape();
+            const std::string type = part.value("type", std::string());
+            if (!type.empty() && type != "text") {
+                return HttpResult{400, invalid_request(log::format(
+                    "a '%s' part cannot be embedded by this route: an image, audio or video part "
+                    "needs the multimodal projector, which the embeddings route does not run",
+                    type.c_str()), "input")};
+            }
+            auto t = part.find("text");
+            if (t == part.end()) continue;
+            if (!t->is_string()) return bad_input_shape();
+            text += t->get<std::string>();
+        }
+        ids = tok.encode(text, /*add_special=*/true);
+        return std::nullopt;
+    }
+    return bad_input_shape();
+}
+
+}  // namespace
+
+std::optional<HttpResult> prepare_embeddings(const Context& ctx, const json& body, bool oai,
+                                             PreparedEmbeddings& out) {
+    // The refusals in llama.cpp server's own order (tools/server/
+    // server-context.cpp, handle_embeddings_impl): the mode, then the pooling,
+    // then the body -- so a unit that cannot embed says so whatever the request
+    // looks like, and both messages are its strings.
+    if (ctx.cfg == nullptr || !ctx.cfg->embedding)
+        return HttpResult{501, error_body(
+            "This server does not support embeddings. Start it with `--embeddings`",
+            "not_supported_error", "not_supported")};
+    if (!body.is_object()) return HttpResult{400, invalid_request("request body must be a JSON object")};
+
+    // `content` downgrades the answer to llama.cpp's own shape, so the pooling
+    // refusal is decided by the ROUTE's shape, as upstream decides it by
+    // res_type before it looks at the body.
+    bool oai_shape = oai;
+    if (oai_shape && ctx.backend->status().pooling == "none")
+        return HttpResult{400, invalid_request(
+            "Pooling type 'none' is not OAI compatible. Please use a different pooling type",
+            "pooling")};
+
+    json prompt;
+    if (body.contains("input")) {
+        prompt = body["input"];
+    } else if (body.contains("content")) {
+        oai_shape = false;   // "content" is not OpenAI's field
+        prompt    = body["content"];
+    } else {
+        return HttpResult{400, invalid_request("\"input\" or \"content\" must be provided", "input")};
+    }
+
+    bool base64 = false;
+    if (body.contains("encoding_format")) {
+        const json& f = body["encoding_format"];
+        // A value that is not a string is the same 400: llama.cpp server reads
+        // it into a std::string and lets the type error surface as a 500
+        if (!f.is_string() || (f.get<std::string>() != "base64" && f.get<std::string>() != "float"))
+            return HttpResult{400, invalid_request(
+                "The format to return the embeddings in. Can be either float or base64",
+                "encoding_format")};
+        base64 = f.get<std::string>() == "base64";
+    }
+    if (base64 && !oai_shape)
+        return HttpResult{400, invalid_request(
+            "encoding_format \"base64\" is supported on /v1/embeddings only",
+            "encoding_format")};
+
+    // OpenAI's `dimensions` asks for a shortened vector (a Matryoshka model's
+    // prefix). Neither this route nor llama.cpp server's reads the field
+    // (handle_embeddings_impl has no `dimensions`), so a client that asked for
+    // 8 would be answered the artifact's full width with a 200 -- a vector of a
+    // size it did not ask for, stored as if it were the size it did. The rule
+    // this tree applies to a field that would change the result is a refusal by
+    // name, not a silent drop: the width asked for is served only when it is
+    // the width this unit has. A JSON null is the field absent -- what a client
+    // that builds the body from typed values sends for "not set" -- and a value
+    // that is not an integer is a type error with its own text.
+    if (body.contains("dimensions") && !body["dimensions"].is_null()) {
+        const json& d      = body["dimensions"];
+        const int   n_embd = ctx.backend->status().n_embd;
+        if (!d.is_number_integer())
+            return HttpResult{400, invalid_request(
+                log::format("dimensions must be an integer: the width of the vector in floats (this unit "
+                            "serves %d, or omit the field)", n_embd), "dimensions")};
+        if (n_embd <= 0 ||
+            (d.is_number_unsigned()
+                 ? d.get<unsigned long long>() != static_cast<unsigned long long>(n_embd)
+                 : d.get<std::int64_t>() != static_cast<std::int64_t>(n_embd)))
+            return HttpResult{400, invalid_request(log::format(
+                "dimensions asks for a vector this unit does not serve: it answers %d floats and "
+                "truncates nothing, so send %d or omit the field",
+                n_embd, n_embd), "dimensions")};
+    }
+
+    // arcint's lanes (DESIGN.md §4.2): the `model` field picks one, as on the
+    // generation routes. Resolved after the shape refusals above, which are
+    // llama.cpp server's order, and before the tokenisation, which is the work.
+    const std::string requested = body.contains("model") && body["model"].is_string()
+                                      ? body["model"].get<std::string>() : std::string();
+    int lane = -1;
+    if (auto err = resolve_lane(ctx, requested, lane)) return err;
+
+    // The input shapes: one entry a string, an array with no integer in it one
+    // entry an element, and an array with an integer in it ONE entry of token
+    // ids -- llama.cpp server's dispatch, its helper's rule included.
+    Tokenizer&                  tok = ctx.backend->tokenizer();
+    std::vector<std::vector<int>> prompts;
+    if (prompt.is_array() && !array_has_numbers(prompt)) {
+        prompts.reserve(prompt.size());
+        for (const json& p : prompt) {
+            std::vector<int> ids;
+            if (auto err = tokenize_embedding_input(tok, p, ids)) return err;
+            prompts.push_back(std::move(ids));
+        }
+    } else {
+        std::vector<int> ids;
+        if (auto err = tokenize_embedding_input(tok, prompt, ids)) return err;
+        prompts.push_back(std::move(ids));
+    }
+    if (prompts.empty())
+        return HttpResult{400, invalid_request("\"input\" must not be empty", "input")};
+    for (const std::vector<int>& ids : prompts) {
+        // necessary for a vocabulary that adds no BOS: an empty input has
+        // nothing to pool
+        if (ids.empty())
+            return HttpResult{400, invalid_request("Input content cannot be empty", "input")};
+    }
+
+    // The norm: --embd-normalize, which a request may override per call
+    // (llama.cpp server's own extension to the OpenAI shape). -1 (none) is the
+    // floor: common_embd_normalize takes -1 as "no norm" and every n >= 0 as a
+    // p-norm, so a value below -1 would reach the p-norm with a negative
+    // exponent. Refused here rather than computed.
+    int normalize = ctx.cfg->embd_normalize;
+    if (body.contains("embd_normalize")) {
+        const json& n = body["embd_normalize"];
+        if (!n.is_number_integer())
+            return HttpResult{400, invalid_request("embd_normalize must be an integer",
+                                                   "embd_normalize")};
+        // read as a 64-bit signed value, so a JSON number outside a 32-bit int
+        // is refused by the range check below instead of wrapping into one
+        long long v = 0;
+        if (n.is_number_unsigned()) {
+            const auto u = n.get<unsigned long long>();
+            v = u > static_cast<unsigned long long>(std::numeric_limits<long long>::max())
+                    ? std::numeric_limits<long long>::max()
+                    : static_cast<long long>(u);
+        } else {
+            v = static_cast<long long>(n.get<std::int64_t>());
+        }
+        if (v < -1)
+            return HttpResult{400, invalid_request(
+                "embd_normalize must be -1 (no norm) or >= 0 (the p-norm): -1 is the floor",
+                "embd_normalize")};
+        if (v > std::numeric_limits<int>::max())
+            return HttpResult{400, invalid_request(
+                "embd_normalize is the norm's p as a 32-bit integer: this value is past that range",
+                "embd_normalize")};
+        normalize = static_cast<int>(v);
+    }
+
+    PreparedEmbeddings prep;
+    prep.request_id  = out.request_id;  // inherited: the local replaces `out`
+    prep.input.prompts   = std::move(prompts);
+    prep.input.normalize = normalize;
+    prep.oai      = oai_shape;
+    prep.base64   = base64;
+    prep.lane     = lane;
+    // The name the answer carries: the lane that served it, else the served
+    // name -- the house rule of the generation routes, where the `model` field
+    // selects and the answer names what served. llama.cpp server echoes the
+    // request's own field here (server-common.cpp,
+    // format_embeddings_response_oaicompat); echoing a name this unit does not
+    // serve would answer with a model it does not have
+    // (docs/embedding-service.md, the deviations).
+    prep.model    = lane >= 0 ? ctx.lanes[static_cast<size_t>(lane)].name
+                              : ctx.backend->status().served_id;
     out = std::move(prep);
     return std::nullopt;
 }
@@ -1540,6 +1875,98 @@ SpeechResult run_speech(const Context& ctx, const PreparedSpeech& prep, int slot
               rid_suffix(prep.request_id).c_str());
     if (ctx.metrics != nullptr) ctx.metrics->observe_generation(stats);
     return SpeechResult{200, std::move(wav), json::object()};
+}
+
+// --------------------------------------------------------------- embeddings
+HttpResult run_embeddings(const Context& ctx, const PreparedEmbeddings& prep, int slot) {
+    GenerationStats           stats;
+    std::vector<EmbeddingRow> rows;
+    std::string               error;
+    try {
+        if (!ctx.backend->embed(prep.input, slot, rows, error, stats)) {
+            // The backend's own faults are here: a decode that did not run, a
+            // pooling the context does not produce a row for. What the client
+            // made too long is thrown, not returned (ContextOverflowError for
+            // the lane, InputError for the micro-batch), and the two catches
+            // below answer it with a 400; `rows` is then discarded, not served.
+            log::error(log::format("slot %d", slot), "embeddings: %s%s", error.c_str(),
+                       rid_suffix(prep.request_id).c_str());
+            return HttpResult{500, error_body(error, "internal_error")};
+        }
+    } catch (const ContextOverflowError& e) {
+        log::warn(log::format("slot %d", slot), "embeddings refused: an input of %d tokens, lane %d%s",
+                  e.prompt_tokens, e.n_ctx, rid_suffix(prep.request_id).c_str());
+        return HttpResult{400, embeddings_over_context(e.prompt_tokens, e.n_ctx)};
+    } catch (const InputError& e) {
+        // the request's own content, refused inside the backend: an input the
+        // micro-batch of a mean/cls-pooled context cannot hold, or one a model
+        // with non-causal attention cannot chunk
+        log::warn(log::format("slot %d", slot), "embeddings refused: %s%s", e.what(),
+                  rid_suffix(prep.request_id).c_str());
+        return HttpResult{400, invalid_request(e.what(), "input")};
+    } catch (const std::exception& e) {
+        log::error(log::format("slot %d", slot), "embeddings failed: %s%s", e.what(),
+                   rid_suffix(prep.request_id).c_str());
+        return HttpResult{500, error_body(e.what(), "internal_error")};
+    }
+    if (rows.size() != prep.input.prompts.size()) {
+        // one row an input, in order, is the contract the indexes below assert
+        log::error(log::format("slot %d", slot), "embeddings: the backend answered %zu rows for %zu inputs%s",
+                   rows.size(), prep.input.prompts.size(), rid_suffix(prep.request_id).c_str());
+        return HttpResult{500, error_body("the backend answered a different number of vectors than "
+                                          "the request had inputs", "internal_error")};
+    }
+
+    // The answer, ported from llama.cpp server's
+    // format_embeddings_response_oaicompat (tools/server/server-common.cpp) and
+    // server_task_result_embd::to_json (tools/server/server-task.cpp): the same
+    // keys, one item an input in the request's order, usage.prompt_tokens the
+    // SUM of the per-input token counts, and a base64 item carrying its own
+    // encoding_format. The base64 arm encodes the float32 buffer as it sits in
+    // memory, so it decodes to the same floats bit for bit.
+    json data = json::array();
+    int  n_tokens = 0;
+    int  index    = 0;
+    for (const EmbeddingRow& row : rows) {
+        n_tokens += row.n_tokens;
+        if (!prep.oai) {
+            // llama.cpp's own shape: the rows as the pooling produced them (one
+            // vector for a pooled context, one a token for pooling none)
+            data.push_back({{"index", index++}, {"embedding", row.vectors}});
+            continue;
+        }
+        if (row.vectors.empty()) {
+            log::error(log::format("slot %d", slot), "embeddings: input %d produced no vector%s",
+                       index, rid_suffix(prep.request_id).c_str());
+            return HttpResult{500, error_body("the backend produced no vector for an input",
+                                              "internal_error")};
+        }
+        if (prep.base64) {
+            const std::vector<float>& v = row.vectors[0];
+            const std::string_view bytes(reinterpret_cast<const char*>(v.data()),
+                                         v.size() * sizeof(float));
+            data.push_back({{"embedding", text::base64_encode(bytes)},
+                            {"index", index++},
+                            {"object", "embedding"},
+                            {"encoding_format", "base64"}});
+        } else {
+            data.push_back({{"embedding", row.vectors[0]},
+                            {"index", index++},
+                            {"object", "embedding"}});
+        }
+    }
+
+    log::info(log::format("slot %d", slot), "embeddings: %zu input%s, %d tokens, %.2f s%s",
+              rows.size(), rows.size() == 1 ? "" : "s", stats.prompt_tokens, stats.prefill_seconds,
+              rid_suffix(prep.request_id).c_str());
+    if (ctx.metrics != nullptr) ctx.metrics->observe_generation(stats);
+
+    if (!prep.oai) return HttpResult{200, std::move(data)};   // a bare array, as llama.cpp answers it
+    json body = {{"model", prep.model},
+                 {"object", "list"},
+                 {"usage", {{"prompt_tokens", n_tokens}, {"total_tokens", n_tokens}}},
+                 {"data", std::move(data)}};
+    return HttpResult{200, std::move(body)};
 }
 
 // ----------------------------------------------------------------- streaming

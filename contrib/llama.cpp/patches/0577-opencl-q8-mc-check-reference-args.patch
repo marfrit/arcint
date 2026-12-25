@@ -1,0 +1,59 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Thu, 17 Dec 2026 11:10:42 +0100
+Subject: [PATCH 58] opencl: the q8_0 multi-column check gives its reference kernel the product's arguments
+
+The check mode's reference is a different cl_kernel object from the multi-column kernel, so it started with
+no arguments of its own: the flat kernel read an activation, a destination and a bias nobody had set. The
+reference now gets the product's own arguments (the flat signature's 0..21) from the same variables, so the
+compare compares the two kernels' outputs.
+
+The note on the reference's grid goes with it: the grid was always the flat kernel's own, not a narrowed one.
+
+Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp |   30 ++++++++++++++++++++++++++++--
+ 1 file changed, 28 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index b862788..0d29fc2 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -58284,9 +58284,35 @@ static void ggml_cl_mul_mat_inner(ggml_backend_t backend, const ggml_tensor * sr
+             ggml_cl_r5m_check_arm(backend_ctx, dst, 0, "q8_mc");
+             cl_kernel kref = ((backend_ctx->mv_q8_br & 1) != 0 && backend_ctx->kernel_mul_mv_q8_0_f32_flat_br != nullptr && ne00 % 128 == 0)
+                            ? backend_ctx->kernel_mul_mv_q8_0_f32_flat_br : backend_ctx->kernel_mul_mv_q8_0_f32_flat;
++            // the reference kernel is a different cl_kernel object: set its arguments from the same
++            // variables the mc kernel used (the flat signature is identical, arguments 0..21)
++            {
++                cl_mem bias_b = extrad->data_device; cl_ulong bias_o = offsetd; int bias_h = 0;
++                CL_CHECK(clSetKernelArg(kref,  0, sizeof(cl_mem),   &extra0_q8_0->q));
++                CL_CHECK(clSetKernelArg(kref,  1, sizeof(cl_mem),   &extra0_q8_0->d));
++                CL_CHECK(clSetKernelArg(kref,  2, sizeof(cl_mem),   &extra1->data_device));
++                CL_CHECK(clSetKernelArg(kref,  3, sizeof(cl_ulong), &offset1));
++                CL_CHECK(clSetKernelArg(kref,  4, sizeof(cl_mem),   &bias_b));
++                CL_CHECK(clSetKernelArg(kref,  5, sizeof(cl_ulong), &bias_o));
++                CL_CHECK(clSetKernelArg(kref,  6, sizeof(int),      &bias_h));
++                CL_CHECK(clSetKernelArg(kref,  7, sizeof(cl_mem),   &extrad->data_device));
++                CL_CHECK(clSetKernelArg(kref,  8, sizeof(cl_ulong), &offsetd));
++                CL_CHECK(clSetKernelArg(kref,  9, sizeof(int),      &ne00));
++                CL_CHECK(clSetKernelArg(kref, 10, sizeof(int),      &ne01));
++                CL_CHECK(clSetKernelArg(kref, 11, sizeof(cl_ulong), &nb01));
++                CL_CHECK(clSetKernelArg(kref, 12, sizeof(cl_ulong), &nb02));
++                CL_CHECK(clSetKernelArg(kref, 13, sizeof(cl_ulong), &nb03));
++                CL_CHECK(clSetKernelArg(kref, 14, sizeof(int),      &ne12));
++                CL_CHECK(clSetKernelArg(kref, 15, sizeof(cl_ulong), &nb11));
++                CL_CHECK(clSetKernelArg(kref, 16, sizeof(cl_ulong), &nb12));
++                CL_CHECK(clSetKernelArg(kref, 17, sizeof(cl_ulong), &nb13));
++                CL_CHECK(clSetKernelArg(kref, 18, sizeof(int),      &ne0));
++                CL_CHECK(clSetKernelArg(kref, 19, sizeof(int),      &ne1));
++                CL_CHECK(clSetKernelArg(kref, 20, sizeof(int),      &r2));
++                CL_CHECK(clSetKernelArg(kref, 21, sizeof(int),      &r3));
++            }
+             // the flat kernel's own geometry: a subgroup in x and the subgroups of a work-group in y, one
+-            // column a y work-group. The mc local size is a whole work-group in x, so the flat kernel would
+-            // read and write the columns past ne11 and leave the rows its narrowed grid misses.
++            // column a y work-group
+             size_t lref[] = {(size_t)nth0, (size_t)nth1, 1};
+             size_t gflat[] = {(size_t)CEIL_DIV(ne01, ndst)*nth0, (size_t)ne11*nth1, (size_t)ne12*ne13};
+             backend_ctx->enqueue_ndrange_kernel(kref, 3, gflat, lref, dst);

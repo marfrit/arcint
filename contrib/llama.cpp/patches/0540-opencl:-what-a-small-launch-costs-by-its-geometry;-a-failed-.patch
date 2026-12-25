@@ -1,0 +1,159 @@
+From 87ebd68e60ade056383232293250b5e23bd991e1 Mon Sep 17 00:00:00 2001
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sun, 13 Dec 2026 22:03:34 +0100
+Subject: [PATCH 23] opencl: what a small launch costs by its geometry; a failed probe sequence ends only itself
+
+The transition probe gains a row of small reads (2 MiB and 256 KiB a launch) over the global size at
+work-groups of 16, 32 and 256 items. A failed enqueue now drains the queue, releases its events and
+ends that sequence only; a build whose work-group limit is below the wanted local size is skipped
+and named. The q/k norm + rope check switch is read once.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+---
+ ggml/src/ggml-opencl/ggml-opencl.cpp | 81 +++++++++++++++++++++++++++++++-----
+ 1 file changed, 70 insertions(+), 11 deletions(-)
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 90d4cc3..68d2665 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -14623,12 +14623,12 @@ static void ggml_cl_ftrace_probe(ggml_backend_opencl_context * backend_ctx, stru
+             tp[oi] = clCreateProgramWithSource(context, 1, &tr_src, nullptr, &err);
+             if (tp[oi] == nullptr || clBuildProgram(tp[oi], 1, &device, tr_opts[oi], nullptr, nullptr) != CL_SUCCESS) { tok = false; }
+         }
+-        struct tr_k { const char * tag; int prog; const char * kn; size_t l; cl_kernel k; };
++        struct tr_k { const char * tag; int prog; const char * kn; size_t l; cl_kernel k; bool ok; };
+         tr_k ks[] = {
+-            { "s16g128w256",    0, "tr_s16",     256, nullptr }, { "s32g128w256",   0, "tr_s32",     256, nullptr },
+-            { "s16g256w256",    1, "tr_s16",     256, nullptr }, { "s32g256w256",   1, "tr_s32",     256, nullptr },
+-            { "s16g128w256slm", 0, "tr_s16_slm", 256, nullptr }, { "s16g128w16",    0, "tr_s16",     16,  nullptr },
+-            { "s16g128w1024",   0, "tr_s16",     1024, nullptr }, { "s32g128w32",   0, "tr_s32",     32,  nullptr },
++            { "s16g128w256",    0, "tr_s16",     256, nullptr, true }, { "s32g128w256",   0, "tr_s32",     256, nullptr, true },
++            { "s16g256w256",    1, "tr_s16",     256, nullptr, true }, { "s32g256w256",   1, "tr_s32",     256, nullptr, true },
++            { "s16g128w256slm", 0, "tr_s16_slm", 256, nullptr, true }, { "s16g128w16",    0, "tr_s16",     16,  nullptr, true },
++            { "s16g128w1024",   0, "tr_s16",     1024, nullptr, true }, { "s32g128w32",   0, "tr_s32",     32,  nullptr, true },
+         };
+         const int nk = (int) (sizeof(ks) / sizeof(ks[0]));
+         const cl_uint n4t = 65536;                        // 1 MiB a launch
+@@ -14638,6 +14638,11 @@ static void ggml_cl_ftrace_probe(ggml_backend_opencl_context * backend_ctx, stru
+             clSetKernelArg(ks[i].k, 0, sizeof(cl_mem), &buf_src);
+             clSetKernelArg(ks[i].k, 1, sizeof(cl_mem), &buf_res);
+             clSetKernelArg(ks[i].k, 2, sizeof(cl_uint), &n4t);
++            size_t wgmax = 0;
++            if (clGetKernelWorkGroupInfo(ks[i].k, device, CL_KERNEL_WORK_GROUP_SIZE, sizeof(wgmax), &wgmax, nullptr) == CL_SUCCESS && wgmax > 0 && wgmax < ks[i].l) {
++                ks[i].ok = false;
++                GGML_LOG_WARN("ggml_opencl: ftrace_probe_transition build=%s skipped: work-group limit %zu < %zu\n", ks[i].tag, wgmax, ks[i].l);
++            }
+         }
+         static const int pairs[][2] = { {0,0}, {1,1}, {2,2}, {3,3}, {4,4}, {5,5}, {6,6}, {7,7},
+                                         {0,1}, {0,2}, {0,3}, {0,4}, {0,5}, {0,6}, {1,2}, {1,7}, {2,3}, {0,0}, {1,1} };
+@@ -14645,14 +14650,20 @@ static void ggml_cl_ftrace_probe(ggml_backend_opencl_context * backend_ctx, stru
+         std::vector<cl_event> tev((size_t) NL);
+         for (size_t pi = 0; pi < sizeof(pairs) / sizeof(pairs[0]) && tok; pi++) {
+             double span[5], busy[5], wall[5]; int nr = 0;
+-            for (int run = 0; run < 6 && tok; run++) {
++            bool sok = ks[pairs[pi][0]].ok && ks[pairs[pi][1]].ok;
++            for (int run = 0; run < 6 && sok; run++) {
+                 const size_t g = 4096;
+                 auto t0 = std::chrono::steady_clock::now();
+                 for (int i = 0; i < NL; i++) {
+                     const tr_k & kk = ks[pairs[pi][i & 1]];
+-                    if (clEnqueueNDRangeKernel(queue, kk.k, 1, nullptr, &g, &kk.l, 0, nullptr, &tev[(size_t) i]) != CL_SUCCESS) { tok = false; break; }
++                    if (clEnqueueNDRangeKernel(queue, kk.k, 1, nullptr, &g, &kk.l, 0, nullptr, &tev[(size_t) i]) != CL_SUCCESS) {
++                        clFinish(queue);
++                        for (int j = 0; j < i; j++) { clReleaseEvent(tev[(size_t) j]); }
++                        sok = false; break;
++                    }
++                    ggml_cl_ftrace_launch(backend_ctx, kk.k, tev[(size_t) i]);
+                 }
+-                if (!tok) { break; }
++                if (!sok) { break; }
+                 clFinish(queue);
+                 auto t1 = std::chrono::steady_clock::now();
+                 cl_ulong first = 0, last = 0; double b = 0.0;
+@@ -14670,12 +14680,62 @@ static void ggml_cl_ftrace_probe(ggml_backend_opencl_context * backend_ctx, stru
+                     wall[nr] = std::chrono::duration<double, std::micro>(t1 - t0).count() / NL; nr++;
+                 }
+             }
+-            if (tok && nr == 5) {
++            if (!sok) {
++                GGML_LOG_WARN("ggml_opencl: ftrace_probe_transition seq=%s/%s FAILED (work-group limit or enqueue)\n", ks[pairs[pi][0]].tag, ks[pairs[pi][1]].tag);
++            } else if (nr == 5) {
+                 std::sort(span, span + 5); std::sort(busy, busy + 5); std::sort(wall, wall + 5);
+                 GGML_LOG_WARN("ggml_opencl: ftrace_probe_transition seq=%s/%s launches=%d bytes_a_launch=1048576 span_us=%.3f busy_us=%.3f idle_us=%.3f wall_us=%.3f (a launch, median of 5)\n",
+                               ks[pairs[pi][0]].tag, ks[pairs[pi][1]].tag, NL, span[2], busy[2], span[2] - busy[2], wall[2]);
+             }
+         }
++        // a small read by its geometry: 2 MiB (a hyper-connection matrix) and 256 KiB a launch, 2000 launches in a
++        // row of one build, the global size from 256 to 32768 items at work-groups of 16 and of 256
++        {
++            static const size_t sm_g[] = { 256, 512, 1024, 2048, 4096, 8192, 16384, 32768 };
++            static const int    sm_k[] = { 5, 0, 7 };                     // s16 lws 16, s16 lws 256, s32 lws 32
++            static const cl_uint sm_n4[] = { 131072, 16384 };            // 2 MiB, 256 KiB
++            for (size_t ni = 0; ni < 2 && tok; ni++) {
++                for (size_t ki = 0; ki < 3 && tok; ki++) {
++                    const tr_k & kk = ks[sm_k[ki]];
++                    if (!kk.ok) { continue; }
++                    clSetKernelArg(kk.k, 2, sizeof(cl_uint), &sm_n4[ni]);
++                    for (size_t gi = 0; gi < sizeof(sm_g) / sizeof(sm_g[0]); gi++) {
++                        const size_t g = sm_g[gi];
++                        if (g < kk.l || (size_t) sm_n4[ni] < g) { continue; }
++                        double span[3], busy[3]; int nr = 0; bool sok = true;
++                        for (int run = 0; run < 4 && sok; run++) {
++                            for (int i = 0; i < NL; i++) {
++                                if (clEnqueueNDRangeKernel(queue, kk.k, 1, nullptr, &g, &kk.l, 0, nullptr, &tev[(size_t) i]) != CL_SUCCESS) {
++                                    clFinish(queue);
++                                    for (int j = 0; j < i; j++) { clReleaseEvent(tev[(size_t) j]); }
++                                    sok = false; break;
++                                }
++                                ggml_cl_ftrace_launch(backend_ctx, kk.k, tev[(size_t) i]);
++                            }
++                            if (!sok) { break; }
++                            clFinish(queue);
++                            cl_ulong first = 0, last = 0; double bsum = 0.0;
++                            for (int i = 0; i < NL; i++) {
++                                cl_ulong st = 0, en = 0;
++                                clGetEventProfilingInfo(tev[(size_t) i], CL_PROFILING_COMMAND_START, sizeof(st), &st, nullptr);
++                                clGetEventProfilingInfo(tev[(size_t) i], CL_PROFILING_COMMAND_END, sizeof(en), &en, nullptr);
++                                clReleaseEvent(tev[(size_t) i]);
++                                if (i == 0) { first = st; }
++                                last = en;
++                                bsum += (double) (en - st) / 1000.0;
++                            }
++                            if (run > 0) { span[nr] = (double) (last - first) / 1000.0 / NL; busy[nr] = bsum / NL; nr++; }
++                        }
++                        if (sok && nr == 3) {
++                            std::sort(span, span + 3); std::sort(busy, busy + 3);
++                            GGML_LOG_WARN("ggml_opencl: ftrace_probe_small build=%s bytes_a_launch=%u gws=%zu lws=%zu launches=%d span_us=%.3f busy_us=%.3f idle_us=%.3f (a launch, median of 3)\n",
++                                          kk.tag, (unsigned) sm_n4[ni] * 16u, g, kk.l, NL, span[1], busy[1], span[1] - busy[1]);
++                        }
++                    }
++                    clSetKernelArg(kk.k, 2, sizeof(cl_uint), &n4t);
++                }
++            }
++        }
+         if (!tok) { GGML_LOG_WARN("ggml_opencl: ftrace_probe_transition FAILED (build or enqueue)\n"); }
+         for (int i = 0; i < nk; i++) { if (ks[i].k != nullptr) { clReleaseKernel(ks[i].k); } }
+         for (int oi = 0; oi < 2; oi++) { if (tp[oi] != nullptr) { clReleaseProgram(tp[oi]); } }
+@@ -21887,15 +21946,15 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+         // before the norm+mul pair so the three-node pattern wins over its prefix
+         // GGML_OPENCL_FUSE_QK_NORM_ROPE_CHECK=1 (the switch itself need not be set): the fused launch first, its
+         // bytes read back and the place restored, then today's two launches; one r5a_check line a site
++        static const bool qknr_chk = ggml_cl_r5a_chk("GGML_OPENCL_FUSE_QK_NORM_ROPE");
+         {
+-            static const bool qknr_chk = ggml_cl_r5a_chk("GGML_OPENCL_FUSE_QK_NORM_ROPE");
+             if (qknr_chk && !backend_ctx->disable_fusion && backend_ctx->kernel_rms_norm_mul_rope_multi != nullptr &&
+                 ggml_opencl_can_fuse(backend_ctx, cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE })) {
+                 ggml_cl_r5a_check_run(backend_ctx, "FUSE_QK_NORM_ROPE", i, i + 2, cgraph->nodes[i+2], [&] {
+                     ggml_opencl_op_rms_norm_rope_fused(backend, node, cgraph->nodes[i+1], cgraph->nodes[i+2]); });
+             }
+         }
+-        if (!backend_ctx->disable_fusion && backend_ctx->fuse_qk_norm_rope && !ggml_cl_r5a_chk("GGML_OPENCL_FUSE_QK_NORM_ROPE") &&
++        if (!backend_ctx->disable_fusion && backend_ctx->fuse_qk_norm_rope && !qknr_chk &&
+             ggml_opencl_can_fuse(backend_ctx, cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE })) {
+             ggml_opencl_op_rms_norm_rope_fused(backend, node, cgraph->nodes[i+1], cgraph->nodes[i+2]);
+             ggml_cl_ftrace_fused(backend_ctx, i, i + 2, "rms_norm_mul_rope");
+-- 
+2.39.5
+
