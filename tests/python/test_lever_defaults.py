@@ -16,7 +16,10 @@ this tree, it must not be the decision record itself, and it must carry a sectio
 by the switch with the same measurement in it. A file that merely mentions the switch somewhere is
 not a proof. A pin turned on without such a section is a finding, and so is a section that does not
 resolve; the value here is "off until proven", never "off forever". A section that states a KL
-figure worse than the bar is no proof whichever shape it names.
+figure worse than the bar is no proof whichever shape it names, and so is one that states there is
+no measurement or that the decision is off - the words of a condition that would reverse it are not
+a measurement. Sections split on any heading, a bare heading carries no body, and a record is the
+same file as the decision record by inode, not by path: a hardlink of it is still it.
 
 Two sets, kept apart on purpose:
 
@@ -34,7 +37,12 @@ Two sets, kept apart on purpose:
 A decode switch is read out of ggml_cl_lever_default, whose semantics are C's: the first matching
 row wins. The parser therefore reads only that function's body, on comment-stripped text, and
 refuses a duplicate row, an inactive (commented) row, a row whose text it cannot parse, and a
-preprocessor conditional over the table - a region it cannot account for is a failure, never a skip. A prefill switch is not in that
+preprocessor conditional over the table - a region it cannot account for is a failure, never a skip.
+Comment-stripping follows C's own splicing: a backslash-newline joins the next line into a //
+comment, so a row under a '// ... \' line is a commented row, never the table. The body beyond the
+table is pinned as the resolver's contract too - it may name no lever, carry no string literal or
+nonzero constant, and must still return the environment verbatim, the table's row, then 0 - because
+a special case there forces a lever on with the table unchanged. A prefill switch is not in that
 table: it is read by a plain parse at its site, and the cell judges that parse - the getenv must be
 the only read of the switch, the statement that decides its value must be exactly the one recorded
 here (so an added operand cannot turn it on), and the variable it lands in may be assigned nowhere
@@ -296,6 +304,22 @@ for _name, _pin in FROZEN_SHIPPED.items():
     PINS[_name] = _pin
 
 
+def decode_proof_section(switch, date="2026-12-18"):
+    """a decision-record section that proves `switch` with the decode measurement."""
+    return ("### `%s` - proven %s\n\ntoken parity: equal\nmean KL: 0.01 nats\n"
+            "record: docs/measurement-%s.md\n" % (switch, date, switch.lower()))
+
+
+def proof_record_file(switch):
+    """the record a proof section names: it must carry the switch's own measurement section.
+
+    The switch name lives in the section heading only: a title naming it would be the first
+    section _switch_section finds, and an empty one is no measurement.
+    """
+    return ("# the measurement\n\n## %s at the shipped depth\n\ntoken parity: identical ids "
+            "to the baseline arm\nmean KL: 0.01 nats\n" % switch)
+
+
 def norm(text):
     return " ".join(text.split())
 
@@ -327,10 +351,26 @@ def _strip_comments(text):
     comments, out, i, n = [], [], 0, len(text)
     while i < n:
         if text.startswith("//", i):
-            j = text.find("\n", i)
-            j = n if j < 0 else j
-            comments.append(text[i:j])
-            i = j
+            # C splices a backslash-newline (translation phase 2) into a // comment: the comment
+            # runs on until a line that does not end in a backslash, so a row under a
+            # '// ... \' line is commented to C and must not be read as the table here. Without
+            # the splice, a decoy (or the real) row under such a line is code to this parse and a
+            # comment to the compiler - the shipped value a reader sees and the one the build runs
+            # would be different files.
+            j, end = i, n
+            while j < n:
+                k = text.find("\n", j)
+                if k < 0:
+                    end = n
+                    break
+                if k > 0 and (text[k - 1] == "\\"
+                              or (k > 1 and text[k - 1] == "\r" and text[k - 2] == "\\")):
+                    j = k + 1          # spliced: the comment continues on the next line
+                    continue
+                end = k
+                break
+            comments.append(text[i:end])
+            i = end
         elif text.startswith("/*", i):
             j = text.find("*/", i + 2)
             j = n if j < 0 else j + 2
@@ -444,6 +484,42 @@ def lever_table(text):
     return values
 
 
+# the resolver's contract beyond its table: the environment's value returned verbatim (the kill
+# switch), the matched row returned, then 0 for a name the table does not carry
+RESOLVER_CONTRACT = ("getenv(name)", "atoi(e)", "d[i].second")
+
+
+def resolver_findings(text):
+    """what is wrong with ggml_cl_lever_default's body beyond its table, [] when it is the contract.
+
+    The table's rows pin the shipped values; the body around them is the resolver's whole contract
+    and nothing more. A body that names a lever, carries a string literal or a nonzero constant
+    outside the table, or stops returning the environment or the row, can force a lever on - or off
+    - with the table unchanged (a special case before the lookup, a flipped fallback, a dropped env
+    door), so each of those is a finding.
+    """
+    body, comments = _function_body(text)
+    _init, whole = _initializer(body, comments)
+    rest = body.replace(whole, "", 1)
+    out = []
+    for name in sorted(set(re.findall(r"GGML_OPENCL_[A-Z0-9_]+", rest))):
+        out.append("the resolver names %s outside its table: a special case forces a value the "
+                   "table does not carry" % name)
+    if '"' in rest or "'" in rest:
+        out.append("the resolver carries a string literal outside its table: a comparison against "
+                   "a name forces a value the table does not carry")
+    for m in re.finditer(r"\breturn\b([^;]*);", rest):
+        expr = norm(m.group(1))
+        if re.search(r"\d", expr) and not re.fullmatch(r"0+", expr):
+            out.append("the resolver returns %s outside its table: a constant forces a value the "
+                       "table does not carry" % expr)
+    for needle in RESOLVER_CONTRACT:
+        if needle not in rest:
+            out.append("the resolver no longer carries %r: the recorded contract is the "
+                       "environment's value verbatim, the table's row, then 0" % needle)
+    return out
+
+
 def assignments(text, var):
     """every statement that assigns `var`, normalized (an augmented write included)."""
     pat = re.compile(r"\b%s\s*(?:[+\-*/%%]?=|\+\+|--)[^;]*;" % re.escape(var))
@@ -545,11 +621,18 @@ def registry_rows(text):
     return rows
 
 
+PROOF_HEAD_RE = re.compile(r"^#{1,6}\s+")
+
+
 def proof_sections(text):
-    """switch -> the body of the record's section for it (a '### ' heading naming the switch)."""
+    """switch -> the body of the record's section for it (a heading of any level naming the switch).
+
+    Every heading closes the section above it, not only '### ': a bare heading with no body must not
+    swallow the sections below it, whose record paths and figures are theirs and not its.
+    """
     sections, current, body = {}, None, []
     for line in text.split("\n"):
-        if line.startswith("### "):
+        if PROOF_HEAD_RE.match(line):
             if current is not None:
                 sections[current] = "\n".join(body)
             current, body = None, []
@@ -568,6 +651,15 @@ HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$", re.M)
 PARITY_RE = re.compile(r"\bparity\b", re.I)
 KL_RE = re.compile(r"\bkl\b", re.I)
 NATS_RE = re.compile(r"(\d+\.\d+)\s*nats", re.I)
+# a section that states the absence of a measurement, or a decision to keep the lever off, is no
+# proof of an on-flip whichever words of the measurement shape it also carries: the audit record's
+# GDN_RS_INTEL section says 'There is none in this record' and 'Decision: off', while its 'what
+# would reverse it' sentence names parity, KL and 0.03 nats, and the lexical check alone accepted
+# it. The words of a condition that would reverse a switch are not a measurement of it.
+NO_MEASUREMENT_RE = re.compile(
+    r"(?:\bno\s+measurement\b|\bthere\s+is\s+none\b|\bnone\s+in\s+this\s+record\b"
+    r"|\bnot\s+measured\b|\bunmeasured\b|\bdecision:\s*off\b|\bdoes\s+not\s+ship\s+on\b"
+    r"|\bship(?:s|ping)?\s+off\b|\bno\s+exactness\b)", re.I)
 
 
 def sections(text):
@@ -584,8 +676,13 @@ def _measurement_in_section(body):
     """does this section state a proof of its lever? A decode one or a prefill one.
 
     Neither shape may carry a KL figure worse than the bar: a section that states one is no proof,
-    whichever shape it also fills (a prefill section may not smuggle in a decode regression).
+    whichever shape it also fills (a prefill section may not smuggle in a decode regression). A
+    section that states there is no measurement, or that the decision is off, is no proof whichever
+    words of the shapes it also carries: the audit record's own off-decisions name parity, KL and
+    the bar in their 'what would reverse it' sentences.
     """
+    if NO_MEASUREMENT_RE.search(body):
+        return False
     figures = [float(v) for v in NATS_RE.findall(body)]
     if any(v > PROOF_KL_LIMIT for v in figures):
         return False
@@ -626,6 +723,20 @@ def _switch_section(text, switch):
     return None
 
 
+def _same_file(a, b):
+    """inode identity when both paths exist: a hardlink of a file is that file.
+
+    Path.resolve() follows symlinks but two names of one inode resolve to different paths, so a
+    path comparison alone let a hardlink of the decision record pass as a proof of itself.
+    """
+    try:
+        if os.path.samefile(str(a), str(b)):
+            return True
+    except OSError:
+        pass
+    return Path(a).resolve() == Path(b).resolve()
+
+
 def _confined(raw, root, own):
     """the path a proof names, if it is inside the tree, is not the decision record itself, exists."""
     candidate = Path(raw)
@@ -637,7 +748,7 @@ def _confined(raw, root, own):
         resolved.relative_to(base)
     except ValueError:
         return None, "the path leaves the tree (%s)" % raw
-    if resolved == own:
+    if _same_file(resolved, own):
         return None, "the decision record cannot be its own proof"
     if not resolved.is_file():
         return None, "no such file"
@@ -788,6 +899,12 @@ class ShippedDefaults(unittest.TestCase):
 
     def test_value_sites_yield_the_pinned_number(self):
         self.assertEqual(value_findings(self.text), [])
+
+    def test_the_resolver_body_beyond_its_table_is_the_contract(self):
+        # the table pins the values; the body around them may force none: a named special case, a
+        # constant, a string or a dropped env/table read there moves a lever with the table
+        # unchanged, so the body is pinned as the contract too
+        self.assertEqual(resolver_findings(self.text), [])
 
     def test_prefill_parses_are_exactly_the_pinned_ones(self):
         # the proven set is passed on the gate path too: a lever whose proof resolves is not excused
@@ -944,6 +1061,115 @@ class TheRule(unittest.TestCase):
             found = proof_findings(pins=pins, record_text=record, root=root)
             self.assertEqual(len(found), 1, "the record passed as its own proof via %r" % spelling)
 
+    def test_a_hardlink_of_the_record_is_not_its_own_proof(self):
+        # inode identity, not path identity: a hardlink resolves to its own path, so the old
+        # resolved-path comparison let a clone of the decision record prove the record itself
+        pins = self._pins_with()
+        text = "### `GGML_OPENCL_F32MM_BM` - proven\ntoken parity: equal\nmean KL: 0.01 nats\n"
+        root = self._tmp_root({str(PROOF_RECORD): text})
+        link = root / "docs/record-clone.md"
+        link.parent.mkdir(parents=True, exist_ok=True)
+        os.link(str(root / PROOF_RECORD), str(link))
+        self.assertTrue(_same_file(link, root / PROOF_RECORD),
+                        "the probe did not build: the two names are not one inode")
+        record = text + "record: docs/record-clone.md\n"
+        found = proof_findings(pins=pins, record_text=record, root=root)
+        self.assertTrue(found, "a hardlink of the decision record passed as its own proof")
+        self.assertTrue(any("cannot be its own proof" in f for f in found), found)
+        self.assertNotIn("GGML_OPENCL_F32MM_BM", proven_switches(record_text=record, root=root))
+
+    def test_a_hardlink_of_a_proof_record_still_resolves(self):
+        # the check is against the decision record, not against hardlinks as such
+        pins = self._pins_with()
+        root = self._tmp_root({"docs/measurement-bm-tile.md":
+                               "# the tile's measurement\n\n## GGML_OPENCL_F32MM_BM at 2,048 rows\n\n"
+                               "token parity: identical ids to the baseline arm\nmean KL: 0.01 nats\n"})
+        link = root / "docs/tile-clone.md"
+        os.link(str(root / "docs/measurement-bm-tile.md"), str(link))
+        record = ("### `GGML_OPENCL_F32MM_BM` - proven 2026-12-18\n\ntoken parity: equal\n"
+                  "mean KL: 0.01 nats\nrecord: docs/tile-clone.md\n")
+        self.assertEqual(proof_findings(pins=pins, record_text=record, root=root), [])
+
+    def test_proving_any_audited_switch_works(self):
+        # the fixtures are not tied to one name: a proof section and a record for ANY audited switch
+        # resolve the same way - a false negative here would keep a proven lever off (TQ #367 (6))
+        for name in sorted(AUDITED):
+            with self.subTest(switch=name):
+                pins = self._pins_with(name, 1)
+                root = self._tmp_root({"docs/measurement-%s.md" % name.lower():
+                                       proof_record_file(name)})
+                record = decode_proof_section(name)
+                self.assertEqual(proof_findings(pins=pins, record_text=record, root=root), [],
+                                 "a valid proof for %s did not resolve" % name)
+                self.assertEqual(proven_switches(record_text=record, root=root), {name})
+
+    def test_strip_comments_splices_a_backslash_newline(self):
+        # C's translation phase 2: a backslash-newline joins the next line into a // comment, so a
+        # row under a '// ... \' line is commented to C and must not be code here (TQ #367 (1))
+        for tail in ("\n", "\r\n"):
+            text = '// fallback table: \\' + tail + '{ "GGML_OPENCL_TOPK_NIB", 1 },' + tail + 'real;\n'
+            code, comments = _strip_comments(text)
+            self.assertNotIn("GGML_OPENCL_TOPK_NIB", code,
+                             "the spliced row was read as code: the parse and C disagree")
+            self.assertTrue(any("GGML_OPENCL_TOPK_NIB" in c for c in comments),
+                            "the spliced row was not kept as a comment")
+            self.assertIn("real;", code, "the comment ran past the line that ends it")
+
+    def test_a_section_stating_no_measurement_is_no_proof(self):
+        # the audit record's off-decisions: 'The measurement. There is none in this record' and
+        # 'Decision: off', while the 'what would reverse it' sentences name parity, KL and 0.03 nats,
+        # which satisfied the lexical check alone (TQ #367 (2))
+        audit = (repo_root() / "docs/audit-b2-b3-decisions.md").read_text()
+        for name in ("GGML_OPENCL_GDN_RS_INTEL", "GGML_OPENCL_MV_Q8_ROWSPLIT_MC",
+                     "GGML_OPENCL_FUSE_QK_NORM_ROPE"):
+            section = _switch_section(audit, name)
+            self.assertIsNotNone(section, "the audit record has no section for %s" % name)
+            self.assertFalse(_measurement_in_section(section),
+                             "%s: a section stating there is no measurement passed as a proof" % name)
+        gdn = _switch_section(audit, "GGML_OPENCL_GDN_RS_INTEL")
+        self.assertTrue(PARITY_RE.search(gdn) and KL_RE.search(gdn) and NATS_RE.search(gdn),
+                        "the decoy wording changed: the cell no longer proves the point")
+
+    def test_a_record_whose_section_states_no_measurement_is_no_proof(self):
+        # the same decoy at the resolver: the decision record's section may fill the shape, but the
+        # record it names must carry a measurement of its own, not the absence of one
+        pins = self._pins_with("GGML_OPENCL_GDN_RS_INTEL", 1)
+        record = ("### `GGML_OPENCL_GDN_RS_INTEL` - proven\n\ntoken parity: equal\n"
+                  "mean KL: 0.01 nats\nrecord: docs/audit-b2-b3-decisions.md\n")
+        root = repo_root()
+        found = proof_findings(pins=pins, record_text=record, root=root)
+        self.assertTrue(found, "a record stating there is no measurement passed as a proof")
+        self.assertNotIn("GGML_OPENCL_GDN_RS_INTEL",
+                         proven_switches(record_text=record, root=root))
+
+    def test_proof_sections_split_on_any_heading(self):
+        # every heading closes the section above it, not only '### ': a bare heading carries no body,
+        # and a section under a '## ' heading belongs to that heading's switch
+        record = ("# the record\n\n## context\n\n### `GGML_OPENCL_CVT_FUSE` - proven\n"
+                  "## `GGML_OPENCL_F32MM_BM` - proven\n\ntoken parity: equal\n"
+                  "mean KL: 0.01 nats\nrecord: docs/ok.md\n")
+        secs = proof_sections(record)
+        self.assertIn("GGML_OPENCL_CVT_FUSE", secs)
+        self.assertEqual(secs["GGML_OPENCL_CVT_FUSE"].strip(), "",
+                         "a bare heading carried the section below it")
+        self.assertIn("token parity", secs["GGML_OPENCL_F32MM_BM"])
+        self.assertNotIn("GGML_OPENCL_F32MM_BM", secs["GGML_OPENCL_CVT_FUSE"])
+
+    def test_a_bare_heading_cannot_borrow_a_later_sections_proof(self):
+        # a '### <switch> - proven' heading with no body must not swallow a later section's record
+        # path: the old parse split only on '### ', so the '## ' section below ran into it (TQ #367 (3))
+        pins = self._pins_with("GGML_OPENCL_CVT_FUSE", 1)
+        root = self._tmp_root({"docs/elsewhere.md":
+                               "## GGML_OPENCL_CVT_FUSE\ntoken parity: equal\nmean KL: 0.01 nats\n"})
+        record = ("### `GGML_OPENCL_CVT_FUSE` - proven\n"
+                  "## the unrelated section\n\ntoken parity: equal\nmean KL: 0.01 nats\n"
+                  "record: docs/elsewhere.md\n\n"
+                  "### `GGML_OPENCL_F32MM_BM` - proven\n\ntoken parity: equal\n"
+                  "mean KL: 0.01 nats\n")
+        found = proof_findings(pins=pins, record_text=record, root=root)
+        self.assertTrue(found, "a bare heading swallowed a later section's record as its proof")
+        self.assertNotIn("GGML_OPENCL_CVT_FUSE", proven_switches(record_text=record, root=root))
+
     def test_a_proof_backed_pin_is_allowed(self):
         pins = self._pins_with()
         root = self._tmp_root({"docs/measurement-bm-tile.md":
@@ -956,24 +1182,28 @@ class TheRule(unittest.TestCase):
 
     # the prefill shape: a prompt-side fusion has no decode KL of its own to compare, so its proof is
     # the prompt-side evidence - the byte compare, a KL against the all-off arm, the argmax agreement
-    # and the answer set. The cells below are that shape, its four missing parts and the bar.
-    PREFILL_RECORD = (
-        "### `GGML_OPENCL_F32MM_BM` - proven 2026-12-21\n\n"
-        "arm: the tile, on the prefill graph, against the all-off baseline arm\n"
-        "CHECK rows: 0 differing, every site\n"
-        "mean KL: 0.0000 nats against the all-off baseline arm\n"
-        "argmax agreement: 1.0000\n"
-        "answers: byte-identical to the all-off arm\n"
-        "record: docs/measurement-prefill-tile.md\n")
-    PREFILL_RECORD_FILE = ("# the tile's prefill measurement\n\n## GGML_OPENCL_F32MM_BM on the prefill graph\n\n"
-                           "arm: the prefill graph, against the all-off baseline arm\n"
-                           "CHECK rows: 0 differing, every site\n"
-                           "mean KL: 0.0000 nats against the all-off baseline arm\n"
-                           "argmax agreement: 1.0000\n"
-                           "answers: byte-identical to the all-off arm\n")
+    # and the answer set. The cells below are that shape, its four missing parts and the bar. The
+    # fixtures name their switch, so a cell can be written against any audited name, not only the
+    # tile's: proving another switch must not fail a synthetic test by spelling.
+    def _prefill_record(self, switch="GGML_OPENCL_F32MM_BM"):
+        return ("### `%s` - proven 2026-12-21\n\n"
+                "arm: the lever, on the prefill graph, against the all-off baseline arm\n"
+                "CHECK rows: 0 differing, every site\n"
+                "mean KL: 0.0000 nats against the all-off baseline arm\n"
+                "argmax agreement: 1.0000\n"
+                "answers: byte-identical to the all-off arm\n"
+                "record: docs/measurement-prefill.md\n" % switch)
 
-    def _prefill_root(self):
-        return self._tmp_root({"docs/measurement-prefill-tile.md": self.PREFILL_RECORD_FILE})
+    def _prefill_record_file(self, switch="GGML_OPENCL_F32MM_BM"):
+        return ("# the prefill measurement\n\n## %s on the prefill graph\n\n"
+                "arm: the prefill graph, against the all-off baseline arm\n"
+                "CHECK rows: 0 differing, every site\n"
+                "mean KL: 0.0000 nats against the all-off baseline arm\n"
+                "argmax agreement: 1.0000\n"
+                "answers: byte-identical to the all-off arm\n" % switch)
+
+    def _prefill_root(self, switch="GGML_OPENCL_F32MM_BM"):
+        return self._tmp_root({"docs/measurement-prefill.md": self._prefill_record_file(switch)})
 
     def _pins_with(self, on="GGML_OPENCL_F32MM_BM", value=1):
         """the audited pins at 0 (their off form) except the one a cell is about, which is pinned on."""
@@ -988,44 +1218,56 @@ class TheRule(unittest.TestCase):
 
     def test_a_prefill_proof_is_a_proof(self):
         # a prefill fusion has no decode KL to state: its proof is the prompt-side measurement
-        record = self.PREFILL_RECORD
+        record = self._prefill_record()
         root = self._prefill_root()
         self.assertEqual(proof_findings(pins=self._repin_bm(), record_text=record, root=root), [])
         self.assertEqual(proven_switches(record_text=record, root=root), {"GGML_OPENCL_F32MM_BM"})
 
+    def test_a_prefill_proof_resolves_for_any_audited_switch(self):
+        # the shape is switch-independent: a proof for any audited name resolves the same way, so a
+        # false negative here cannot keep a proven lever off
+        for name in ("GGML_OPENCL_GDN_RS_INTEL", "GGML_OPENCL_CVT_FUSE", "GGML_OPENCL_HC_NORM_ROW"):
+            with self.subTest(switch=name):
+                root = self._prefill_root(name)
+                record = self._prefill_record(name)
+                pins = self._pins_with(name, 1)
+                self.assertEqual(proof_findings(pins=pins, record_text=record, root=root), [],
+                                 "a valid prefill proof for %s did not resolve" % name)
+                self.assertEqual(proven_switches(record_text=record, root=root), {name})
+
     def test_a_prefill_section_without_the_byte_compare_is_no_proof(self):
-        record = self.PREFILL_RECORD.replace("CHECK rows: 0 differing, every site\n", "")
+        record = self._prefill_record().replace("CHECK rows: 0 differing, every site\n", "")
         self.assertTrue(proof_findings(pins=self._repin_bm(), record_text=record, root=self._prefill_root()),
                         "a prefill section without its CHECK rows passed as a proof")
         self.assertNotIn("GGML_OPENCL_F32MM_BM", proven_switches(record_text=record, root=self._prefill_root()))
 
     def test_a_prefill_section_with_a_differing_byte_is_no_proof(self):
-        record = self.PREFILL_RECORD.replace("CHECK rows: 0 differing, every site",
-                                             "CHECK rows: 37 differing, every site")
+        record = self._prefill_record().replace("CHECK rows: 0 differing, every site",
+                                                "CHECK rows: 37 differing, every site")
         self.assertTrue(proof_findings(pins=self._repin_bm(), record_text=record, root=self._prefill_root()),
                         "CHECK rows with differing bytes passed as a proof")
 
     def test_a_prefill_section_without_its_kl_is_no_proof(self):
-        record = self.PREFILL_RECORD.replace("mean KL: 0.0000 nats against the all-off baseline arm\n", "")
+        record = self._prefill_record().replace("mean KL: 0.0000 nats against the all-off baseline arm\n", "")
         self.assertTrue(proof_findings(pins=self._repin_bm(), record_text=record, root=self._prefill_root()),
                         "a prefill section with no KL against the all-off arm passed as a proof")
 
     def test_a_prefill_section_with_an_argmax_below_the_bar_is_no_proof(self):
-        record = self.PREFILL_RECORD.replace("argmax agreement: 1.0000", "argmax agreement: 0.9850")
+        record = self._prefill_record().replace("argmax agreement: 1.0000", "argmax agreement: 0.9850")
         self.assertTrue(proof_findings(pins=self._repin_bm(), record_text=record, root=self._prefill_root()),
                         "an argmax agreement more than a point below 1.0 passed as a proof")
 
     def test_a_prefill_section_without_the_answer_set_is_no_proof(self):
-        record = self.PREFILL_RECORD.replace("answers: byte-identical to the all-off arm\n", "")
+        record = self._prefill_record().replace("answers: byte-identical to the all-off arm\n", "")
         self.assertTrue(proof_findings(pins=self._repin_bm(), record_text=record, root=self._prefill_root()),
                         "a prefill section with no byte-identical answer set passed as a proof")
 
     def test_a_prefill_section_may_not_carry_a_kl_over_the_bar(self):
         # the prefill shape is not a door around the bar: a stated figure worse than 0.03 nats is no
         # proof, whichever shape the section otherwise fills
-        record = self.PREFILL_RECORD.replace(
-            "record: docs/measurement-prefill-tile.md",
-            "a decode row read 0.05 nats on another depth\nrecord: docs/measurement-prefill-tile.md")
+        record = self._prefill_record().replace(
+            "record: docs/measurement-prefill.md",
+            "a decode row read 0.05 nats on another depth\nrecord: docs/measurement-prefill.md")
         self.assertTrue(proof_findings(pins=self._repin_bm(), record_text=record, root=self._prefill_root()),
                         "a prefill section stating a KL worse than the bar passed")
 
@@ -1195,6 +1437,65 @@ class Mutations(unittest.TestCase):
         self.assertNotEqual(mutated, self.text, "the mutation did not apply: the row moved")
         with self.assertRaises(AssertionError):
             lever_table(mutated)
+
+    def test_a_row_under_a_spliced_comment_is_a_finding(self):
+        # the reviewer's probe (TQ #367 (1)): C splices a backslash-newline into the // comment, so
+        # the row below a '// ... \' line is commented to C; the old parse ended the comment at the
+        # raw newline, read the row as the shipped table and the cell stayed green while C returned
+        # the fallback
+        old = '{ "GGML_OPENCL_TOPK_NIB", 2 }'
+        mutated = self.text.replace(old, "// fallback table: \\\n" + old, 1)
+        self.assertNotEqual(mutated, self.text, "the mutation did not apply: the row moved")
+        with self.assertRaises(AssertionError):
+            lever_table(mutated)
+
+    def _resolver_mutated(self, old, new):
+        # a mutation inside ggml_cl_lever_default's body, with the table left untouched
+        start = self.text.index("static int ggml_cl_lever_default")
+        end = self.text.index("\n}", start) + 2
+        region = self.text[start:end]
+        mutated = region.replace(old, new, 1)
+        self.assertNotEqual(mutated, region, "the mutation did not apply: the resolver moved")
+        return self.text[:start] + mutated + self.text[end:]
+
+    def test_a_resolver_special_case_forcing_a_lever_on_is_a_finding(self):
+        # the table unchanged, the body forcing the lever: a named special case before the lookup
+        # (TQ #367 (4))
+        mutated = self._resolver_mutated(
+            "    const char * e = getenv(name);",
+            '    if (strcmp(name, "GGML_OPENCL_FUSE_QK_NORM_ROPE") == 0) return 1;\n'
+            "    const char * e = getenv(name);")
+        self.assertEqual(lever_table(mutated), lever_table(self.text),
+                         "the probe changed the table too")
+        found = resolver_findings(mutated)
+        self.assertTrue(found, "a resolver special case forcing a lever on passed the gate")
+        self.assertTrue(any("FUSE_QK_NORM_ROPE" in f for f in found), found)
+
+    def test_a_flipped_resolver_fallback_is_a_finding(self):
+        # the table unchanged, the fallback flipped: an unknown name now answers on
+        mutated = self._resolver_mutated("    return 0;", "    return 1;")
+        self.assertEqual(lever_table(mutated), lever_table(self.text),
+                         "the probe changed the table too")
+        found = resolver_findings(mutated)
+        self.assertTrue(found, "a flipped resolver fallback passed the gate")
+
+    def test_a_dropped_resolver_env_door_is_a_finding(self):
+        # the table unchanged, the environment door dropped: the =0 kill switch would stop working
+        mutated = self._resolver_mutated("    const char * e = getenv(name);",
+                                         "    const char * e = nullptr;")
+        self.assertEqual(lever_table(mutated), lever_table(self.text),
+                         "the probe changed the table too")
+        found = resolver_findings(mutated)
+        self.assertTrue(found, "a resolver that no longer reads the environment passed the gate")
+
+    def test_a_dropped_resolver_table_read_is_a_finding(self):
+        # the table unchanged, the lookup's row read dropped: the resolver would answer 0 for every
+        # name, flipping every shipped-on lever with the table untouched
+        mutated = self._resolver_mutated("            return d[i].second;", "            continue;")
+        self.assertEqual(lever_table(mutated), lever_table(self.text),
+                         "the probe changed the table too")
+        found = resolver_findings(mutated)
+        self.assertTrue(found, "a resolver that no longer returns the table's row passed the gate")
 
 
 if __name__ == "__main__":
