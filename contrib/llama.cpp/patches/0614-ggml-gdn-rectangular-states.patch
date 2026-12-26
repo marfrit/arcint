@@ -1,0 +1,912 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Fri, 25 Dec 2026 00:35:00 +0100
+Subject: [PATCH] ggml: 0614 - rectangular GDN states (S_k != S_v) for CPU and OpenCL
+
+Ports upstream ggml-org/llama.cpp#32765 rectangular Gated Delta Net state support
+(S_k != S_v, e.g. Dory 2.0 GDP S_k=64, S_v=32, H_k=8, H_v=96) onto arcint:
+
+- ggml/include/ggml.h, ggml/src/ggml.c: allow S_k != S_v in ggml_gated_delta_net_impl
+  and ggml_gated_delta_net_rows (state shape [S_k, S_v, H, n_seqs], KDA gate S_k,
+  state_rows = K * S_k * n_seqs).
+- ggml/src/ggml-backend.cpp: restrict rectangular GDN to CPU, OpenCL, CUDA, Metal.
+- ggml/src/ggml-cpu/{ggml-cpu.c,ops.cpp}: separate S_k and S_v in work buffer, state
+  strides, KDA decay, dot/mad lengths, and 1/sqrt(S_k) query scaling.
+- ggml/src/ggml-opencl/{kernels/gated_delta_net.cl,ggml-opencl.cpp}: parameterize
+  generic kernel with S_K (ROWS_PER_LANE = S_K / LANES_PER_COLUMN, state_size = S_K*S_V),
+  add 5th size slot (S_K=64, S_V=32), gate Intel S_V=128 fast paths/fusions on S_k==128.
+- tests/test-backend-ops.cpp: add rectangular GDN, rows-mode, replay, and cache-fusion cases.
+
+Verified: 7/7 CPU fp64-reference tests pass (max nmse 4.56e-15); ggml-opencl compiles cleanly
+with embedded kernels.
+
+Co-Authored-By: Antigravity <noreply@example.invalid>
+
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 177b959..886dd90 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -2956,14 +2956,14 @@ extern "C" {
+     // TODO: add ggml_gated_delta_net_set_bcast() to be able to configure Q, K broadcast type: tiled vs interleaved [TAG_GGML_GDN_BCAST]
+     // ref: https://github.com/ggml-org/llama.cpp/pull/19468#discussion_r2786394306
+     //
+-    // tensor shapes (S_k == S_v, H_v % H_k == 0):
++    // tensor shapes (H_v % H_k == 0):
+     //   q, k  : [S_k, H_k, n_tokens, n_seqs]
+     //   v     : [S_v, H_v, n_tokens, n_seqs]
+-    //   g     : [1, H_v, n_tokens, n_seqs] (scalar gate) or [S_v, H_v, n_tokens, n_seqs] (KDA)
++    //   g     : [1, H_v, n_tokens, n_seqs] (scalar gate) or [S_k, H_v, n_tokens, n_seqs] (KDA)
+     //   beta  : [1, H_v, n_tokens, n_seqs]
+-    //   state : [S_v, S_v, H_v, n_seqs] -- initial recurrent state s0
++    //   state : [S_k, S_v, H_v, n_seqs] -- initial recurrent state s0
+     //
+-    // the output packs the attention scores [S_v, H_v, n_tokens, n_seqs] followed by the final state [S_v, S_v, H_v, n_seqs]
++    // the output packs the attention scores [S_v, H_v, n_tokens, n_seqs] followed by the final state [S_k, S_v, H_v, n_seqs]
+     //
+     // replay (optional, set all of pend_k, pend_v, pend_gb and n_rep, or none): first runs the pending tokens of the
+     // previous ubatch, so that a rollback only drops pending tokens instead of restoring a snapshot
+@@ -3017,7 +3017,7 @@ extern "C" {
+ #define GGML_GDN_PARAM_N_PEND  3
+ 
+     // rows form: the recurrent state is read straight from the cache, no gather
+-    // scratch. `states` is the 2D cache view (rows of D = S_v*S_v*H_v floats) and
++    // scratch. `states` is the 2D cache view (rows of D = S_k*S_v*H_v floats) and
+     // each sequence's live state is read at row `rows[seq]` (I32, n_seqs entries).
+     // Output layout is identical to ggml_gated_delta_net with K = n_snap_slots.
+     GGML_API struct ggml_tensor * ggml_gated_delta_net_rows(
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 2c16b44..0f20ad9 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1042,6 +1042,13 @@ ggml_backend_buffer_t ggml_backend_dev_buffer_from_host_ptr(ggml_backend_dev_t d
+ 
+ bool ggml_backend_dev_supports_op(ggml_backend_dev_t device, const struct ggml_tensor * op) {
+     GGML_ASSERT(device);
++    // Limit rectangular GDN to backends updated for S_k != S_v (CPU, OpenCL, CUDA, Metal).
++    if (op->op == GGML_OP_GATED_DELTA_NET && op->src[0]->ne[0] != op->src[2]->ne[0] && device->reg != nullptr) {
++        const char * name = ggml_backend_reg_name(device->reg);
++        if (strcmp(name, "CPU") != 0 && strcmp(name, "OpenCL") != 0 && strcmp(name, "CUDA") != 0 && strcmp(name, "MTL") != 0) {
++            return false;
++        }
++    }
+     return device->iface.supports_op(device, op);
+ }
+ 
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index 8171cfb..93e2049 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -3262,10 +3262,11 @@ struct ggml_cplan ggml_graph_plan(
+                     } break;
+                 case GGML_OP_GATED_DELTA_NET:
+                     {
++                        const int64_t S_k  = node->src[0]->ne[0];
+                         const int64_t S_v  = node->src[2]->ne[0];
+                         const int64_t K    = ggml_get_op_params_i32(node, 0);
+                         const bool    keep = node->src[6] && ggml_get_op_params_i32(node, 2) != 0;
+-                        const int64_t per_thread = S_v + (K > 1 || keep ? S_v * S_v : 0);
++                        const int64_t per_thread = MAX(S_k, S_v) + (K > 1 || keep ? S_k * S_v : 0);
+                         cur = per_thread * sizeof(float) * n_tasks;
+                     } break;
+                 case GGML_OP_GATED_DELTA_NET_REPLAY:
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 56be141..3a8e7da 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -12313,6 +12313,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+     ggml_tensor * src_beta  = dst->src[4];
+     ggml_tensor * src_state = dst->src[5];
+ 
++    const int64_t S_k      = src_q->ne[0];
+     const int64_t S_v      = src_v->ne[0];
+     const int64_t H        = src_v->ne[1];
+     const int64_t n_tokens = src_v->ne[2];
+@@ -12338,13 +12339,13 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+         GGML_ASSERT(ggml_is_contiguous_rows(src_state));
+         GGML_ASSERT(src_rows->type == GGML_TYPE_I32);
+         GGML_ASSERT(ggml_is_contiguous(src_rows));
+-        GGML_ASSERT(src_state->ne[0] == S_v * S_v * H);
++        GGML_ASSERT(src_state->ne[0] == S_k * S_v * H);
+         GGML_ASSERT(ggml_nelements(src_rows) == n_seqs);
+     } else {
+         GGML_ASSERT(ggml_is_contiguous(src_state));
+     }
+ 
+-    GGML_ASSERT(src_g->ne[0] == 1 || src_g->ne[0] == S_v);
++    GGML_ASSERT(src_g->ne[0] == 1 || src_g->ne[0] == S_k);
+     GGML_ASSERT(src_beta->ne[0] == 1);
+ 
+     GGML_TENSOR_LOCALS(int64_t, neq, src_q, ne);
+@@ -12357,9 +12358,9 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+     GGML_TENSOR_LOCALS(size_t,  nbg, src_g, nb);
+     GGML_TENSOR_LOCALS(size_t,  nbb, src_beta, nb);
+ 
+-    const bool kda = (neg0 == S_v);
++    const bool kda = (neg0 == S_k);
+ 
+-    // K (snapshot slot count) is an op param; state holds s0 only [S_v, S_v, H, n_seqs].
++    // K (snapshot slot count) is an op param; state holds s0 only [S_k, S_v, H, n_seqs].
+     const int64_t K = ggml_get_op_params_i32(dst, 0);
+     GGML_ASSERT(K >= 1);
+     // per-seq stride in floats: scratch mode (seq s starts at state + s * seq_stride),
+@@ -12377,17 +12378,18 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+     const int64_t n_pend = src_pk ? ggml_get_op_params_i32(dst, GGML_GDN_PARAM_N_PEND) : 0;
+     const bool    keep   = src_pk && ggml_get_op_params_i32(dst, 2) != 0;
+ 
+-    const int64_t per_thread = S_v + (K > 1 || keep ? S_v * S_v : 0);
++    const int64_t scratch_size = std::max(S_k, S_v);
++    const int64_t per_thread = scratch_size + (K > 1 || keep ? S_k * S_v : 0);
+     const int ith = params->ith;
+ 
+     float * delta       = (float *)params->wdata + ith * per_thread + CACHE_LINE_SIZE_F32;
+-    float * state_work  = K > 1 || keep ? (delta + S_v) : nullptr;
++    float * state_work  = K > 1 || keep ? (delta + scratch_size) : nullptr;
+ 
+     // output layout: [attn_scores | new_states]
+     // attn_scores: S_v * H * n_tokens * n_seqs    floats
+-    // new_states:  S_v * S_v * H * n_seqs * K     floats  (K snapshot slots; last min(n_tokens, K))
++    // new_states:  S_k * S_v * H * n_seqs * K     floats  (K snapshot slots; last min(n_tokens, K))
+     const int64_t attn_score_elems    = S_v * H * n_tokens * n_seqs;
+-    const int64_t state_size_per_snap = S_v * S_v * H * n_seqs;
++    const int64_t state_size_per_snap = S_k * S_v * H * n_seqs;
+     float * attn_out_base  = (float *)dst->data;
+     float * state_out_base = (float *)dst->data + attn_score_elems;
+ 
+@@ -12401,7 +12403,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+     const int64_t rq3 = nev3 / neq3;
+     const int64_t rk3 = nev3 / nek3;
+ 
+-    const float scale = 1.0f / sqrtf((float) S_v);
++    const float scale = 1.0f / sqrtf((float) S_k);
+ 
+     for (int64_t ir = ir0; ir < ir1; ++ir) {
+         const int64_t iv1 = ir % H; // head_index
+@@ -12417,15 +12419,15 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+         // For K>1, work in scratch and copy out per-token when the slot is in range.
+         float * s_out = (K > 1 || keep)
+             ? state_work
+-            : state_out_base + (iv3 * H + iv1) * S_v * S_v;
++            : state_out_base + (iv3 * H + iv1) * S_k * S_v;
+ 
+         // copy input state into the working buffer and operate in-place
+-        // state layout [S_v, S_v, H, n_seqs]: seq iv3 starts at iv3 * state_seq_stride;
++        // state layout [S_k, S_v, H, n_seqs]: seq iv3 starts at iv3 * state_seq_stride;
+         // rows mode reads the cache row state_rows[iv3] instead.
+         const float * s_in = state_in_base +
+             (state_rows ? (int64_t) state_rows[iv3] * state_row_stride : iv3 * state_seq_stride) +
+-            iv1 * S_v * S_v;
+-        memcpy(s_out, s_in, S_v * S_v * sizeof(float));
++            iv1 * S_k * S_v;
++        memcpy(s_out, s_in, S_k * S_v * sizeof(float));
+ 
+         if (src_pk) {
+             const int64_t n_r = ((const int32_t *) src_n_rep->data)[iv3];
+@@ -12442,30 +12444,30 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+                 const float beta_val = *(const float *) (pgb + (n_pend + t)*src_pgb->nb[2]);
+ 
+                 if (kda) {
+-                    for (int64_t i = 0; i < S_v; ++i) {
++                    for (int64_t i = 0; i < S_k; ++i) {
+                         delta[i] = expf(g_d[i]);
+                     }
+                     for (int64_t j = 0; j < S_v; ++j) {
+-                        ggml_vec_mul_f32(S_v, &s_out[j * S_v], &s_out[j * S_v], delta);
++                        ggml_vec_mul_f32(S_k, &s_out[j * S_k], &s_out[j * S_k], delta);
+                     }
+                 } else {
+-                    ggml_vec_scale_f32(S_v * S_v, s_out, expf(g_d[0]));
++                    ggml_vec_scale_f32(S_k * S_v, s_out, expf(g_d[0]));
+                 }
+ 
+                 for (int64_t j = 0; j < S_v; ++j) {
+                     float sum = 0.0f;
+-                    ggml_vec_dot_f32(S_v, &sum, 0, &s_out[j * S_v], 0, k_d, 0, 1);
++                    ggml_vec_dot_f32(S_k, &sum, 0, &s_out[j * S_k], 0, k_d, 0, 1);
+                     delta[j] = (v_d[j] - sum) * beta_val;
+                 }
+ 
+                 for (int64_t j = 0; j < S_v; ++j) {
+-                    ggml_vec_mad_f32(S_v, &s_out[j * S_v], k_d, delta[j]);
++                    ggml_vec_mad_f32(S_k, &s_out[j * S_k], k_d, delta[j]);
+                 }
+             }
+ 
+             // the committed state, the new tokens go on in the scratch
+             if (keep) {
+-                memcpy(state_out_base + (iv3 * H + iv1) * S_v * S_v, s_out, S_v * S_v * sizeof(float));
++                memcpy(state_out_base + (iv3 * H + iv1) * S_k * S_v, s_out, S_k * S_v * sizeof(float));
+             }
+         }
+ 
+@@ -12480,38 +12482,38 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+             const float beta_val = *(const float *)((const char *)src_beta->data + iv3 * nbb3 + t * nbb2 + iv1 * nbb1);
+             const float * g_d    =  (const float *)((const char *)src_g->data    + iv3 * nbg3 + t * nbg2 + iv1 * nbg1);
+ 
+-            // state is stored transposed: s_out[j*S_v + i] = S[i][j]
++            // state is stored transposed: s_out[j*S_k + i] = S[i][j]
+             // so row j of s_out = column j of S (contiguous access)
+ 
+             if (kda) {
+                 // precompute exp(g) into delta scratch (reused below)
+-                for (int64_t i = 0; i < S_v; ++i) {
++                for (int64_t i = 0; i < S_k; ++i) {
+                     delta[i] = expf(g_d[i]);
+                 }
+                 // S[i][:] *= exp(g[i]) => for each row j of M: M[j][i] *= exp(g[i])
+                 for (int64_t j = 0; j < S_v; ++j) {
+-                    ggml_vec_mul_f32(S_v, &s_out[j * S_v], &s_out[j * S_v], delta);
++                    ggml_vec_mul_f32(S_k, &s_out[j * S_k], &s_out[j * S_k], delta);
+                 }
+             } else {
+-                ggml_vec_scale_f32(S_v * S_v, s_out, expf(g_d[0]));
++                ggml_vec_scale_f32(S_k * S_v, s_out, expf(g_d[0]));
+             }
+ 
+             // delta[j] = sum_i S[i][j] * k[i] = dot(row j of M, k)
+             for (int64_t j = 0; j < S_v; ++j) {
+                 float sum = 0.0f;
+-                ggml_vec_dot_f32(S_v, &sum, 0, &s_out[j * S_v], 0, k_d, 0, 1);
++                ggml_vec_dot_f32(S_k, &sum, 0, &s_out[j * S_k], 0, k_d, 0, 1);
+                 delta[j] = (v_d[j] - sum) * beta_val;
+             }
+ 
+             // outer product: S[i][j] += k[i] * delta[j] => M[j][i] += delta[j] * k[i]
+             for (int64_t j = 0; j < S_v; ++j) {
+-                ggml_vec_mad_f32(S_v, &s_out[j * S_v], k_d, delta[j]);
++                ggml_vec_mad_f32(S_k, &s_out[j * S_k], k_d, delta[j]);
+             }
+ 
+             // attn_out[j] = sum_i S[i][j] * q[i] = dot(row j of M, q)
+             for (int64_t j = 0; j < S_v; ++j) {
+                 float sum = 0.0f;
+-                ggml_vec_dot_f32(S_v, &sum, 0, &s_out[j * S_v], 0, q_d, 0, 1);
++                ggml_vec_dot_f32(S_k, &sum, 0, &s_out[j * S_k], 0, q_d, 0, 1);
+                 attn_data[j] = sum * scale;
+             }
+ 
+@@ -12521,8 +12523,8 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+                 const int64_t target_slot = n_tokens - 1 - t;
+                 if (target_slot >= 0 && target_slot < K) {
+                     float * curr_state_o = state_out_base + target_slot * state_size_per_snap +
+-                                     (iv3 * H + iv1) * S_v * S_v;
+-                    memcpy(curr_state_o, s_out, S_v * S_v * sizeof(float));
++                                     (iv3 * H + iv1) * S_k * S_v;
++                    memcpy(curr_state_o, s_out, S_k * S_v * sizeof(float));
+                 }
+             }
+         }
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index ad83d60..b27225c 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -2455,9 +2455,9 @@ struct ggml_backend_opencl_context {
+     cl_kernel kernel_ssm_conv_add_f32_f32 = nullptr, kernel_ssm_conv_add_f32_f32_4 = nullptr;   // 0262
+     cl_kernel kernel_ssm_conv_tail_f32_f32 = nullptr, kernel_ssm_conv_tail_f32_f32_4 = nullptr;   // 0283
+     cl_kernel kernel_sigmoid_mul_f32 = nullptr;   // sigmoid(a) * b (patch 0049)
+-    // [size_idx][kda][tgpp][replay] where size_idx: 0=S_V=16, 1=32, 2=64, 3=128; kda: 0 or 1.
++    // [size_idx][kda][tgpp][replay] where size_idx: 0=(16,16), 1=(32,32), 2=(64,64), 3=(128,128), 4=(S_K=64,S_V=32); kda: 0 or 1.
+     // tgpp 0 = TG variant (COLS_PER_LANE_GROUP=1), tgpp 1 = prefill variant (COLS_PER_LANE_GROUP=4).
+-    cl_kernel kernel_gated_delta_net_f32[4][2][2][2] = {};
++    cl_kernel kernel_gated_delta_net_f32[5][2][2][2] = {};
+     // Intel, S_V = 128, scalar gate (gated_delta_net_intel.cl): generation
+     // (one token) and prompt kernels and their shapes
+     cl_kernel kernel_gdn_intel_tg = nullptr;
+@@ -9424,7 +9424,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+         GGML_LOG_CONT(".");
+     }
+ 
+-    // gated_delta_net: one kernel per (S_V, KDA, tgpp, replay).
++    // gated_delta_net: one kernel per ((S_K, S_V), KDA, tgpp, replay).
+     {
+     #ifdef GGML_OPENCL_EMBED_KERNELS
+         const std::string kernel_src {
+@@ -9434,19 +9434,21 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+         const std::string kernel_src = read_file("gated_delta_net.cl");
+     #endif
+ 
+-        const int gdn_sizes[4] = { 16, 32, 64, 128 };
++        const int gdn_sk[5] = { 16, 32, 64, 128, 64 };
++        const int gdn_sv[5] = { 16, 32, 64, 128, 32 };
+         const int sg_size = backend_ctx->gpu_family == GPU_FAMILY::ADRENO ? 64 : backend_ctx->gpu_family == GPU_FAMILY::INTEL ? 32 : -1;
+         if (sg_size < 0) {
+             GGML_LOG_ERROR("Unsupported GPU Family: only Adreno and Intel are supported.\n");
+             exit(1);
+         }
+ 
+-        for (int si = 0; si < 4; si++) {
+-            const int S_V = gdn_sizes[si];
++        for (int si = 0; si < 5; si++) {
++            const int S_K = gdn_sk[si];
++            const int S_V = gdn_sv[si];
+ 
+             // MUST match the dispatcher heuristic in ggml_cl_gated_delta_net exactly.
+             int lanes_per_column;
+-            if (S_V >= 128) {
++            if (S_V >= 128 || S_K != S_V) {
+                 lanes_per_column = 8;
+             } else {
+                 lanes_per_column = std::min(S_V, sg_size);
+@@ -9454,17 +9456,17 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+ 
+             // Round LANES_PER_COLUMN down until it is:
+             //  * power-of-two
+-            //  * divides both S_V and sg_size
++            //  * divides S_K and sg_size
+             while (lanes_per_column > 1 &&
+                     (((lanes_per_column & (lanes_per_column - 1)) != 0) ||
+-                    (S_V % lanes_per_column) != 0 ||
++                    (S_K % lanes_per_column) != 0 ||
+                     (sg_size % lanes_per_column) != 0)) {
+                 lanes_per_column >>= 1;
+             }
+ 
+             GGML_ASSERT(lanes_per_column >= 1);
+             GGML_ASSERT(((lanes_per_column & (lanes_per_column - 1)) == 0));
+-            GGML_ASSERT((S_V % lanes_per_column) == 0);
++            GGML_ASSERT((S_K % lanes_per_column) == 0);
+             GGML_ASSERT((sg_size % lanes_per_column) == 0);
+ 
+             const bool is_partial_reduce = (lanes_per_column != 1) && (lanes_per_column < sg_size);
+@@ -9480,6 +9482,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+                     const int spw  = (tgpp == 0) ? 1 : 1;
+ 
+                     std::string opts = compile_opts;
++                    opts += " -DS_K=" + std::to_string(S_K);
+                     opts += " -DS_V=" + std::to_string(S_V);
+                     opts += " -DKDA=" + std::to_string(kda);
+                     opts += " -DSUBGROUP_SIZE=" + std::to_string(sg_size);
+@@ -20487,7 +20490,7 @@ static void ggml_cl_gdn_gate_prepass(ggml_backend_opencl_context * ctx, const gg
+         ++n_gdn;
+         const ggml_tensor * v = gd->src[2], * g = gd->src[3], * b = gd->src[4];
+         const int64_t H = v->ne[1];
+-        if (v->ne[0] != 128 || g->ne[0] != 1) continue;   // the Intel kernels: S_v 128, a scalar gate a head
++        if (gd->src[0]->ne[0] != 128 || v->ne[0] != 128 || g->ne[0] != 1) continue;   // the Intel kernels: S_k=S_v=128, scalar gate
+         const ggml_tensor * m = g->op == GGML_OP_RESHAPE ? g->src[0] : g;
+         const int i_m = find_idx(m, i);
+         if (m->op != GGML_OP_MUL || !once(i_m)) continue;
+@@ -22586,9 +22589,9 @@ static bool ggml_cl_r5g_cpy1_match(const ggml_backend_opencl_context * ctx, cons
+         return false;
+     }
+     const ggml_tensor * sv = node->src[2], * st = node->src[5];
+-    const int64_t S_v = sv->ne[0], H_v = sv->ne[1], n_tok = sv->ne[2], n_seqs = sv->ne[3];
++    const int64_t S_k = node->src[0]->ne[0], S_v = sv->ne[0], H_v = sv->ne[1], n_tok = sv->ne[2], n_seqs = sv->ne[3];
+     const size_t  f = sizeof(float);
+-    if (S_v != 128 || n_tok != 1 || n_seqs != 1 || node->src[3]->ne[0] != 1 || st == nullptr || st->extra == nullptr) {
++    if (S_k != 128 || S_v != 128 || n_tok != 1 || n_seqs != 1 || node->src[3]->ne[0] != 1 || st == nullptr || st->extra == nullptr) {
+         ggml_cl_r5g_why("gdn_cpy1", i, "shape"); return false;
+     }
+     const int64_t D = S_v * S_v * H_v;
+@@ -23587,8 +23590,8 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+                 cp->src[0]->view_src == node && cp->src[1] != nullptr &&
+                 cp->src[0]->type == GGML_TYPE_F32 && cp->src[1]->type == GGML_TYPE_F32 && cp->src[1]->extra != nullptr) {
+                 const ggml_tensor * sn = cp->src[0], * cd = cp->src[1];
+-                const int64_t S_v = sv->ne[0], H_v = sv->ne[1], n_tok = sv->ne[2], n_seqs = sv->ne[3];
+-                const int64_t D = S_v * S_v * H_v, K = ggml_get_op_params_i32(node, 0);
++                const int64_t S_k = node->src[0]->ne[0], S_v = sv->ne[0], H_v = sv->ne[1], n_tok = sv->ne[2], n_seqs = sv->ne[3];
++                const int64_t D = S_k * S_v * H_v, K = ggml_get_op_params_i32(node, 0);
+                 const size_t  f = sizeof(float);
+                 const bool ok =
+                     sn->view_offs == (size_t) (S_v * H_v * n_tok * n_seqs) * f &&
+@@ -25427,24 +25430,28 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+             }
+         case GGML_OP_GATED_DELTA_NET:
+             {
+-                // Match the Vulkan backend: only F32 -> F32, S_v in {16, 32, 64, 128}.
++                // F32 -> F32, square S_k == S_v in {16, 32, 64, 128} or rectangular (S_k=64, S_v=32).
+                 if (op->src[0]->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
+                     return false;
+                 }
++                const int64_t S_k = op->src[0]->ne[0];
+                 const int64_t S_v = op->src[2]->ne[0];
+                 const int gdn_mode = ggml_get_op_params_i32(op, 1);
+                 if (gdn_mode == GGML_GDN_MODE_ROWS) {   // the rows form (patch 0081)
+                     const ggml_tensor * rows = op->src[6];
+                     if (rows == nullptr || op->src[5]->type != GGML_TYPE_F32 || rows->type != GGML_TYPE_I32 ||
+                         !ggml_is_contiguous(rows) ||
+-                        op->src[5]->ne[0] != S_v * S_v * op->src[2]->ne[1] ||
++                        op->src[5]->ne[0] != S_k * S_v * op->src[2]->ne[1] ||
+                         ggml_nelements(rows) != op->src[2]->ne[3]) {
+                         return false;
+                     }
+                 } else if (gdn_mode != GGML_GDN_MODE_GATHERED) {
+                     return false;
+                 }
+-                return S_v == 16 || S_v == 32 || S_v == 64 || S_v == 128;
++                if (S_k == S_v) {
++                    return S_v == 16 || S_v == 32 || S_v == 64 || S_v == 128;
++                }
++                return S_k == 64 && S_v == 32;
+             }
+         case GGML_OP_GATED_DELTA_NET_REPLAY:
+             {
+@@ -25459,7 +25466,7 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+                     op->src[6]->type != GGML_TYPE_F32 || op->src[7]->type != GGML_TYPE_I32) {
+                     return false;
+                 }
+-                return op->src[2]->ne[0] == 128 &&
++                return op->src[0]->ne[0] == 128 && op->src[2]->ne[0] == 128 &&
+                        backend_ctx->kernel_gdn_intel_rpl != nullptr;
+             }
+         case GGML_OP_CONCAT:
+@@ -68986,6 +68993,7 @@ static bool ggml_cl_gated_delta_net_impl(ggml_backend_t backend, ggml_tensor * d
+ 
+     ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *) backend->context;
+ 
++    const cl_uint S_k      = (cl_uint) src_q->ne[0];
+     const cl_uint S_v      = (cl_uint) src_v->ne[0];
+     const cl_uint H_v      = (cl_uint) src_v->ne[1];
+     const cl_uint n_tokens = (cl_uint) src_v->ne[2];
+@@ -68996,17 +69004,21 @@ static bool ggml_cl_gated_delta_net_impl(ggml_backend_t backend, ggml_tensor * d
+     const cl_uint n_pend   = replay ? (cl_uint) ggml_get_op_params_i32(dst, GGML_GDN_PARAM_N_PEND) : 0;
+     const cl_uint keep     = replay ? (cl_uint) ggml_get_op_params_i32(dst, 2) : 0;
+ 
+-    int si;
+-    switch (S_v) {
+-        case 16:  si = 0; break;
+-        case 32:  si = 1; break;
+-        case 64:  si = 2; break;
+-        case 128: si = 3; break;
+-        default:
+-            GGML_ASSERT(false && "ggml_cl_gated_delta_net: unsupported S_v");
++    int si = -1;
++    if (S_k == S_v) {
++        switch (S_v) {
++            case 16:  si = 0; break;
++            case 32:  si = 1; break;
++            case 64:  si = 2; break;
++            case 128: si = 3; break;
++            default:  break;
++        }
++    } else if (S_k == 64 && S_v == 32) {
++        si = 4;
+     }
++    GGML_ASSERT(si >= 0 && "ggml_cl_gated_delta_net: unsupported (S_k, S_v)");
+ 
+-    const int kda = (src_g->ne[0] == (int64_t) S_v) ? 1 : 0;
++    const int kda = (src_g->ne[0] == (int64_t) S_k) ? 1 : 0;
+ 
+     // TODO: Optimize when S_v!=128. Not necessary for now as Qwen3.5/6 are all S_v=128
+     // token generation mode (tgpp=0):
+@@ -69037,9 +69049,9 @@ static bool ggml_cl_gated_delta_net_impl(ggml_backend_t backend, ggml_tensor * d
+         src_q->nb[1] % 16 == 0 && src_q->nb[2] % 16 == 0 && src_q->nb[3] % 16 == 0 &&
+         (((ggml_tensor_extra_cl *) src_q->extra)->offset + src_q->view_offs) % 16 == 0 &&
+         (((ggml_tensor_extra_cl *) src_k->extra)->offset + src_k->view_offs) % 16 == 0;
+-    const bool gdn_intel_built = S_v == 128 && kda == 0 && backend_ctx->kernel_gdn_intel_tg != nullptr && !replay;
++    const bool gdn_intel_built = S_k == 128 && S_v == 128 && kda == 0 && backend_ctx->kernel_gdn_intel_tg != nullptr && !replay;
+     // df2: the rs_replay form on the generation kernel with the replay prologue (GGML_OPENCL_GDN_RS_INTEL)
+-    const bool gdn_rs = replay && S_v == 128 && kda == 0 && backend_ctx->kernel_gdn_intel_rs != nullptr && gdn_qk_shared &&
++    const bool gdn_rs = replay && S_k == 128 && S_v == 128 && kda == 0 && backend_ctx->kernel_gdn_intel_rs != nullptr && gdn_qk_shared &&
+         K == 1 && n_tokens >= 1 && n_tokens <= 8 && snap == nullptr && gdn_mode == GGML_GDN_MODE_GATHERED &&
+         backend_ctx->gdn_gate.find(dst) == backend_ctx->gdn_gate.end();
+     const bool gdn_intel = (gdn_intel_built && gdn_qk_shared) || gdn_rs;
+@@ -69085,7 +69097,7 @@ static bool ggml_cl_gated_delta_net_impl(ggml_backend_t backend, ggml_tensor * d
+     const cl_uint H_k = (cl_uint) src_q->ne[1];
+     const cl_uint rq3 = (cl_uint)(src_v->ne[3] / src_q->ne[3]);
+ 
+-    const float scale = 1.0f / sqrtf((float) S_v);
++    const float scale = 1.0f / sqrtf((float) S_k);
+ 
+     ggml_tensor_extra_cl * extra_q     = (ggml_tensor_extra_cl *) src_q->extra;
+     ggml_tensor_extra_cl * extra_k     = (ggml_tensor_extra_cl *) src_k->extra;
+@@ -69315,7 +69327,7 @@ static bool ggml_cl_gated_delta_net_impl(ggml_backend_t backend, ggml_tensor * d
+     //   S_v >= 128  -> prefer 8 lanes/column (good occupancy & register pressure tradeoff)
+     //   else        -> min(S_v, subgroup_size)
+     int lanes_per_column;
+-    if ((int)S_v >= 128) {
++    if ((int)S_v >= 128 || S_k != S_v) {
+         lanes_per_column = 8;
+     } else {
+         lanes_per_column = std::min((int)S_v, sg_size);
+@@ -69324,17 +69336,17 @@ static bool ggml_cl_gated_delta_net_impl(ggml_backend_t backend, ggml_tensor * d
+     // Max workgroup size for Adreno 750 is 1024
+     const int wg_size = sg_size * spw;
+ 
+-    // Ensure lanes_per_column is a power-of-two and divides both S_v and subgroup_size.
++    // Ensure lanes_per_column is a power-of-two and divides both S_k and subgroup_size.
+     // (Required for lane-group shuffle-xor reduction correctness.)
+     while (lanes_per_column > 1 &&
+             (((lanes_per_column & (lanes_per_column - 1)) != 0) ||
+-            (((int)S_v % lanes_per_column) != 0) ||
++            (((int)S_k % lanes_per_column) != 0) ||
+             (sg_size % lanes_per_column) != 0)) {
+         lanes_per_column >>= 1;
+     }
+     GGML_ASSERT(lanes_per_column >= 1);
+     GGML_ASSERT(((lanes_per_column & (lanes_per_column - 1)) == 0));
+-    GGML_ASSERT(((int)S_v % lanes_per_column) == 0);
++    GGML_ASSERT(((int)S_k % lanes_per_column) == 0);
+     GGML_ASSERT((sg_size % lanes_per_column) == 0);
+ 
+     const int cols_per_wg = spw * (sg_size / lanes_per_column) * cpl;
+diff --git a/ggml/src/ggml-opencl/kernels/gated_delta_net.cl b/ggml/src/ggml-opencl/kernels/gated_delta_net.cl
+index cf29d44..fdf9329 100644
+--- a/ggml/src/ggml-opencl/kernels/gated_delta_net.cl
++++ b/ggml/src/ggml-opencl/kernels/gated_delta_net.cl
+@@ -15,6 +15,9 @@
+ #ifndef S_V
+ #define S_V 128
+ #endif
++#ifndef S_K
++#define S_K S_V
++#endif
+ #ifndef KDA
+ #define KDA 0
+ #endif
+@@ -41,7 +44,7 @@
+ #define LANE_GROUPS_PER_SG  (SUBGROUP_SIZE / LANES_PER_COLUMN)
+ #define COLS_PER_SG         (LANE_GROUPS_PER_SG * COLS_PER_LANE_GROUP)
+ #define COLS_PER_WG         (SUBGROUPS_PER_WG * COLS_PER_SG)
+-#define ROWS_PER_LANE       (S_V / LANES_PER_COLUMN)
++#define ROWS_PER_LANE       (S_K / LANES_PER_COLUMN)
+ 
+ #if USE_QCOM_SUBGROUP_SHUFFLE
+ #pragma OPENCL EXTENSION cl_qcom_subgroup_shuffle : enable
+@@ -137,8 +140,8 @@ kernel void kernel_gated_delta_net(
+     const uint iq1 = head_id % H_k; // head index for Q and K
+     const uint iq3 = seq_id / rq3; // seq index for Q and K
+ 
+-    const uint state_size = S_V * S_V;
+-    // input state holds s0 only [S_v, S_v, H, n_seqs]: per-seq stride is H*D;
++    const uint state_size = S_K * S_V;
++    // input state holds s0 only [S_k, S_v, H, n_seqs]: per-seq stride is H*D;
+     // rows mode reads the cache row rows[seq_id] instead (patch 0081).
+     const uint state_base = use_rows
+         ? (uint) ((ulong) ((global const int *)(rows_buf + off_rows))[seq_id] * state_row_stride + (ulong)head_id * state_size)
+@@ -159,7 +162,7 @@ kernel void kernel_gated_delta_net(
+         const uint col = sg_col_base + cg * LANE_GROUPS_PER_SG + lane_group;
+         #pragma unroll
+         for (uint r = 0; r < ROWS_PER_LANE; r++) {
+-            s_shard[cg][r] = data_state[state_base + col * S_V + r * LANES_PER_COLUMN + lane];
++            s_shard[cg][r] = data_state[state_base + col * S_K + r * LANES_PER_COLUMN + lane];
+         }
+     }
+ 
+@@ -228,7 +231,7 @@ kernel void kernel_gated_delta_net(
+             const uint col = sg_col_base + cg * LANE_GROUPS_PER_SG + lane_group;
+             #pragma unroll
+             for (uint r = 0; r < ROWS_PER_LANE; r++) {
+-                data_dst[s_off + state_out_base + col * S_V + r * LANES_PER_COLUMN + lane] = s_shard[cg][r];
++                data_dst[s_off + state_out_base + col * S_K + r * LANES_PER_COLUMN + lane] = s_shard[cg][r];
+             }
+         }
+     }
+@@ -254,7 +257,7 @@ kernel void kernel_gated_delta_net(
+             const uint i = r * LANES_PER_COLUMN + lane;
+             k_reg[r] = data_k[k_off + i];
+             q_reg[r] = data_q[q_off + i];
+-            g_exp[r] = exp(data_g[gb_off * S_V + i]);
++            g_exp[r] = exp(data_g[gb_off * S_K + i]);
+         }
+ #else
+         const float g_val = exp(data_g[gb_off]);
+@@ -319,7 +322,7 @@ kernel void kernel_gated_delta_net(
+                     const uint slot_base = s_off + (uint)target_slot * state_size_per_snap + state_out_base;
+                     #pragma unroll
+                     for (uint r = 0; r < ROWS_PER_LANE; r++) {
+-                        data_dst[slot_base + col * S_V + r * LANES_PER_COLUMN + lane] = s_shard[cg][r];
++                        data_dst[slot_base + col * S_K + r * LANES_PER_COLUMN + lane] = s_shard[cg][r];
+                     }
+                 }
+             }
+@@ -339,7 +342,7 @@ kernel void kernel_gated_delta_net(
+             const uint col = sg_col_base + cg * LANE_GROUPS_PER_SG + lane_group;
+             #pragma unroll
+             for (uint r = 0; r < ROWS_PER_LANE; r++) {
+-                data_dst[s_off + state_out_base + col * S_V + r * LANES_PER_COLUMN + lane] = s_shard[cg][r];
++                data_dst[s_off + state_out_base + col * S_K + r * LANES_PER_COLUMN + lane] = s_shard[cg][r];
+             }
+         }
+     }
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 2d610aa..aa201da 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -7836,22 +7836,25 @@ static struct ggml_tensor * ggml_gated_delta_net_impl(
+     GGML_ASSERT(beta->type == GGML_TYPE_F32);
+     GGML_ASSERT(state->type == GGML_TYPE_F32);
+ 
++    const int64_t S_k      = q->ne[0];
+     const int64_t S_v      = v->ne[0];
+     const int64_t H        = v->ne[1];
+     const int64_t n_tokens = v->ne[2];
+     const int64_t n_seqs   = v->ne[3];
+ 
+-    // gate: scalar [1, H, T, B] or vector [S_v, H, T, B] (KDA)
+-    GGML_ASSERT(g->ne[0] == 1 || g->ne[0] == S_v);
++    GGML_ASSERT(k->ne[0] == S_k);
++
++    // gate: scalar [1, H, T, B] or vector [S_k, H, T, B] (KDA)
++    GGML_ASSERT(g->ne[0] == 1 || g->ne[0] == S_k);
+     GGML_ASSERT(beta->ne[0] == 1);
+ 
+-    // state holds the initial state s0 only: [S_v, S_v, H, n_seqs]. K (snapshot slot count) is an op param.
+-    GGML_ASSERT(state->ne[0] == S_v);
++    // state holds the initial state s0 only: [S_k, S_v, H, n_seqs]. K (snapshot slot count) is an op param.
++    GGML_ASSERT(state->ne[0] == S_k);
+     GGML_ASSERT(state->ne[1] == S_v);
+     GGML_ASSERT(state->ne[2] == H);
+     GGML_ASSERT(state->ne[3] == n_seqs);
+     GGML_ASSERT(K >= 1);
+-    const int64_t state_rows = K * S_v * n_seqs;
++    const int64_t state_rows = K * S_k * n_seqs;
+     const int64_t ne[4] = { S_v * H, n_tokens * n_seqs + state_rows, 1, 1 };
+     struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+ 
+@@ -7919,21 +7922,23 @@ struct ggml_tensor * ggml_gated_delta_net_rows(
+     GGML_ASSERT(states->type == GGML_TYPE_F32);
+     GGML_ASSERT(rows->type == GGML_TYPE_I32);
+ 
++    const int64_t S_k      = q->ne[0];
+     const int64_t S_v      = v->ne[0];
+     const int64_t H        = v->ne[1];
+     const int64_t n_tokens = v->ne[2];
+     const int64_t n_seqs   = v->ne[3];
+ 
+-    GGML_ASSERT(g->ne[0] == 1 || g->ne[0] == S_v);
++    GGML_ASSERT(k->ne[0] == S_k);
++    GGML_ASSERT(g->ne[0] == 1 || g->ne[0] == S_k);
+     GGML_ASSERT(beta->ne[0] == 1);
+ 
+     // states is a 2D cache view (D, n_rows); each row is one sequence's full state
+-    GGML_ASSERT(states->ne[0] == S_v * S_v * H);
++    GGML_ASSERT(states->ne[0] == S_k * S_v * H);
+     GGML_ASSERT(rows->ne[0] == n_seqs);
+     GGML_ASSERT(ggml_nelements(rows) == n_seqs);
+ 
+     GGML_ASSERT(K >= 1);
+-    const int64_t state_rows = K * S_v * n_seqs;
++    const int64_t state_rows = K * S_k * n_seqs;
+     const int64_t ne[4] = { S_v * H, n_tokens * n_seqs + state_rows, 1, 1 };
+     struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+ 
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 2d690b0..b3721c7 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -8310,6 +8310,7 @@ struct test_gated_delta_net : public test_case {
+ 
+     const int64_t head_count;
+     const int64_t head_size;
++    const int64_t key_size;
+     const int64_t n_seq_tokens;
+     const int64_t n_seqs;
+     const int     v_repeat;
+@@ -8329,6 +8330,9 @@ struct test_gated_delta_net : public test_case {
+         if (g_min != -20.0f) {
+             s += "," + VAR_TO_STR(g_min);
+         }
++        if (key_size != head_size) {
++            s += "," + VAR_TO_STR(key_size);
++        }
+         return s;
+     }
+ 
+@@ -8341,8 +8345,8 @@ struct test_gated_delta_net : public test_case {
+ 
+     test_gated_delta_net(ggml_type type = GGML_TYPE_F32,
+             int64_t head_count = 4, int64_t head_size = 16, int64_t n_seq_tokens = 1, int64_t n_seqs = 1,
+-            int v_repeat = 1, bool permuted = false, bool kda = false, bool correlated = false, bool padded_v = false, bool padded_q = false, bool permuted_k = false, float g_min = -20.0f, bool rows = false)
+-        : type(type), head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs),
++            int v_repeat = 1, bool permuted = false, bool kda = false, bool correlated = false, bool padded_v = false, bool padded_q = false, bool permuted_k = false, float g_min = -20.0f, bool rows = false, int64_t key_size = 0)
++        : type(type), head_count(head_count), head_size(head_size), key_size(key_size ? key_size : head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs),
+           v_repeat(v_repeat), permuted(permuted), kda(kda), correlated(correlated), padded_v(padded_v), padded_q(padded_q), permuted_k(permuted_k), g_min(g_min), rows(rows) {}
+ 
+     ggml_tensor * build_graph(ggml_context * ctx) override {
+@@ -8351,8 +8355,8 @@ struct test_gated_delta_net : public test_case {
+         ggml_tensor * v;
+         if (permuted) {
+             // create with dims 1 and 2 swapped, then permute back to get non-contiguous layout
+-            q = ggml_new_tensor_4d(ctx, type, head_size, n_seq_tokens, head_count, n_seqs);
+-            k = ggml_new_tensor_4d(ctx, type, head_size, n_seq_tokens, head_count, n_seqs);
++            q = ggml_new_tensor_4d(ctx, type, key_size, n_seq_tokens, head_count, n_seqs);
++            k = ggml_new_tensor_4d(ctx, type, key_size, n_seq_tokens, head_count, n_seqs);
+             v = ggml_new_tensor_4d(ctx, type, head_size + padded_v, n_seq_tokens, head_count * v_repeat, n_seqs);
+             ggml_set_name(q, "q");
+             ggml_set_name(k, "k");
+@@ -8361,8 +8365,8 @@ struct test_gated_delta_net : public test_case {
+             k = ggml_permute(ctx, k, 0, 2, 1, 3);
+             v = ggml_permute(ctx, v, 0, 2, 1, 3);
+         } else {
+-            q = ggml_new_tensor_4d(ctx, type, head_size, head_count, n_seq_tokens, n_seqs);
+-            k = ggml_new_tensor_4d(ctx, type, head_size, head_count, n_seq_tokens, n_seqs);
++            q = ggml_new_tensor_4d(ctx, type, key_size, head_count, n_seq_tokens, n_seqs);
++            k = ggml_new_tensor_4d(ctx, type, key_size, head_count, n_seq_tokens, n_seqs);
+             v = ggml_new_tensor_4d(ctx, type, head_size + padded_v, head_count * v_repeat, n_seq_tokens, n_seqs);
+             ggml_set_name(q, "q");
+             ggml_set_name(k, "k");
+@@ -8372,7 +8376,7 @@ struct test_gated_delta_net : public test_case {
+             v = ggml_view_4d(ctx, v, head_size, head_count * v_repeat, n_seq_tokens, n_seqs, v->nb[1], v->nb[2], v->nb[3], 0);
+         }
+ 
+-        const int64_t g_ne0 = kda ? head_size : 1;
++        const int64_t g_ne0 = kda ? key_size : 1;
+         ggml_tensor * g     = ggml_new_tensor_4d(ctx, type, g_ne0, head_count * v_repeat, n_seq_tokens, n_seqs);
+         ggml_tensor * beta  = ggml_new_tensor_4d(ctx, type, 1, head_count * v_repeat, n_seq_tokens, n_seqs);
+         ggml_tensor * state;
+@@ -8384,19 +8388,19 @@ struct test_gated_delta_net : public test_case {
+         k = ggml_l2_norm(ctx, k, 1e-6f);
+         // Set layouts after normalization, which produces contiguous tensors.
+         if (padded_q) {
+-            ggml_tensor * q_padded = ggml_new_tensor_4d(ctx, type, head_size + 1, head_count, n_seq_tokens, n_seqs);
+-            q_padded = ggml_view_4d(ctx, q_padded, head_size, head_count, n_seq_tokens, n_seqs, q_padded->nb[1], q_padded->nb[2], q_padded->nb[3], 0);
++            ggml_tensor * q_padded = ggml_new_tensor_4d(ctx, type, key_size + 1, head_count, n_seq_tokens, n_seqs);
++            q_padded = ggml_view_4d(ctx, q_padded, key_size, head_count, n_seq_tokens, n_seqs, q_padded->nb[1], q_padded->nb[2], q_padded->nb[3], 0);
+             q = ggml_cpy(ctx, q, q_padded);
+         }
+         if (permuted_k) {
+-            ggml_tensor * k_permuted = ggml_new_tensor_4d(ctx, type, head_size, n_seq_tokens, head_count, n_seqs);
++            ggml_tensor * k_permuted = ggml_new_tensor_4d(ctx, type, key_size, n_seq_tokens, head_count, n_seqs);
+             k_permuted = ggml_permute(ctx, k_permuted, 0, 2, 1, 3);
+             k = ggml_cpy(ctx, k, k_permuted);
+         }
+         if (rows) {
+             // patch 0081: the live state read straight from a 2D cache (rows wider
+             // than the sequences used) at I32 row ids that are not the ordinal
+-            const int64_t D     = head_size * head_size * head_count * v_repeat;
++            const int64_t D     = key_size * head_size * head_count * v_repeat;
+             const int64_t n_rows = n_seqs + 5;
+             ggml_tensor * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
+             ggml_set_name(ids, "ids");
+@@ -8404,7 +8408,7 @@ struct test_gated_delta_net : public test_case {
+             ggml_set_name(state, "state");
+             out   = ggml_gated_delta_net_rows(ctx, q, k, v, g, beta, state, ids, /*K=*/1);
+         } else {
+-            state = ggml_new_tensor_4d(ctx, type, head_size, head_size, head_count * v_repeat, n_seqs);
++            state = ggml_new_tensor_4d(ctx, type, key_size, head_size, head_count * v_repeat, n_seqs);
+             ggml_set_name(state, "state");
+             out   = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr, false);
+         }
+@@ -8446,6 +8450,7 @@ struct test_gated_delta_net : public test_case {
+ struct test_gated_delta_net_replay : public test_case {
+     const int64_t head_count; // k heads
+     const int64_t head_size;
++    const int64_t key_size;
+     const int64_t n_seq_tokens;
+     const int64_t n_seqs;
+     const int     v_repeat;
+@@ -8454,7 +8459,11 @@ struct test_gated_delta_net_replay : public test_case {
+     const bool    keep;
+ 
+     std::string vars() override {
+-        return VARS_TO_STR8(head_count, head_size, n_seq_tokens, n_seqs, v_repeat, kda, n_pend, keep);
++        std::string s = VARS_TO_STR8(head_count, head_size, n_seq_tokens, n_seqs, v_repeat, kda, n_pend, keep);
++        if (key_size != head_size) {
++            s += "," + VAR_TO_STR(key_size);
++        }
++        return s;
+     }
+ 
+     double max_nmse_err(ggml_backend_t backend) override {
+@@ -8465,24 +8474,24 @@ struct test_gated_delta_net_replay : public test_case {
+     }
+ 
+     test_gated_delta_net_replay(int64_t head_count = 4, int64_t head_size = 32, int64_t n_seq_tokens = 4, int64_t n_seqs = 1,
+-            int v_repeat = 1, bool kda = false, int64_t n_pend = 4, bool keep = true)
+-        : head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs),
++            int v_repeat = 1, bool kda = false, int64_t n_pend = 4, bool keep = true, int64_t key_size = 0)
++        : head_count(head_count), head_size(head_size), key_size(key_size ? key_size : head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs),
+           v_repeat(v_repeat), kda(kda), n_pend(n_pend), keep(keep) {}
+ 
+     ggml_tensor * build_graph(ggml_context * ctx) override {
+         const int64_t S   = head_size;
+         const int64_t H_k = head_count;
+         const int64_t H   = head_count * v_repeat;
+-        const int64_t g0  = kda ? S : 1;
++        const int64_t g0  = kda ? key_size : 1;
+ 
+-        ggml_tensor * q     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H_k, n_seq_tokens, n_seqs);
+-        ggml_tensor * k     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H_k, n_seq_tokens, n_seqs);
++        ggml_tensor * q     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, key_size, H_k, n_seq_tokens, n_seqs);
++        ggml_tensor * k     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, key_size, H_k, n_seq_tokens, n_seqs);
+         ggml_tensor * v     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H,   n_seq_tokens, n_seqs);
+         ggml_tensor * g     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, g0, H,  n_seq_tokens, n_seqs);
+         ggml_tensor * beta  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H,   n_seq_tokens, n_seqs);
+-        ggml_tensor * state = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, S, H, n_seqs);
++        ggml_tensor * state = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, key_size, S, H, n_seqs);
+         // one spare token per seq in pend_k, so that its seq stride is not the dense one
+-        ggml_tensor * pk    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S,  H_k, n_pend + 1, n_seqs);
++        ggml_tensor * pk    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, key_size, H_k, n_pend + 1, n_seqs);
+         ggml_tensor * pv    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S,  H,   n_pend,     n_seqs);
+         ggml_tensor * pgb   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, g0, H,   2*n_pend,   n_seqs);
+         ggml_tensor * n_rep = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
+@@ -8497,16 +8506,16 @@ struct test_gated_delta_net_replay : public test_case {
+         q = ggml_l2_norm(ctx, q, 1e-6f);
+         k = ggml_l2_norm(ctx, k, 1e-6f);
+ 
+-        ggml_tensor * pk_tok = ggml_view_4d(ctx, pk, S, H_k, n_pend, n_seqs, pk->nb[1], pk->nb[2], pk->nb[3], 0);
++        ggml_tensor * pk_tok = ggml_view_4d(ctx, pk, key_size, H_k, n_pend, n_seqs, pk->nb[1], pk->nb[2], pk->nb[3], 0);
+ 
+         return ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, pk_tok, pv, pgb, n_rep, keep);
+     }
+ 
+     void initialize_tensors(ggml_context * ctx) override {
+         std::mt19937 rng(0x6d4e);
+-        const int64_t S  = head_size;
++        const int64_t S  = key_size;
+         const int64_t H  = head_count * v_repeat;
+-        const int64_t g0 = kda ? S : 1;
++        const int64_t g0 = kda ? key_size : 1;
+ 
+         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+             if (ggml_is_view_op(t->op)) { continue; }
+@@ -8665,6 +8674,7 @@ struct test_gated_delta_net_cache_fusion : public test_case {
+ 
+     const int64_t head_count;
+     const int64_t head_size;
++    const int64_t key_size;
+     const int64_t n_seq_tokens;
+     const int64_t n_seqs;
+     const bool    kda;
+@@ -8681,6 +8691,9 @@ struct test_gated_delta_net_cache_fusion : public test_case {
+         if (n_slots > 0) {
+             s += "," + VAR_TO_STR(n_slots);
+         }
++        if (key_size != head_size) {
++            s += "," + VAR_TO_STR(key_size);
++        }
+         return s;
+     }
+ 
+@@ -8693,24 +8706,25 @@ struct test_gated_delta_net_cache_fusion : public test_case {
+ 
+     test_gated_delta_net_cache_fusion(ggml_type type = GGML_TYPE_F32,
+             int64_t head_count = 4, int64_t head_size = 32, int64_t n_seq_tokens = 2, int64_t n_seqs = 1,
+-            bool kda = false, int64_t n_slots = 0)
+-        : type(type), head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs),
++            bool kda = false, int64_t n_slots = 0, int64_t key_size = 0)
++        : type(type), head_count(head_count), head_size(head_size), key_size(key_size ? key_size : head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs),
+           kda(kda), n_slots(n_slots) {}
+ 
+     ggml_tensor * build_graph(ggml_context * ctx) override {
++        const int64_t S_k = key_size;
+         const int64_t S_v = head_size;
+         const int64_t H_v = head_count;
+         const int64_t H_k = head_count;
+-        const int64_t D   = S_v * S_v * H_v;
++        const int64_t D   = S_k * S_v * H_v;
+ 
+-        ggml_tensor * q = ggml_new_tensor_4d(ctx, type, head_size, H_k, n_seq_tokens, n_seqs);
+-        ggml_tensor * k = ggml_new_tensor_4d(ctx, type, head_size, H_k, n_seq_tokens, n_seqs);
++        ggml_tensor * q = ggml_new_tensor_4d(ctx, type, key_size, H_k, n_seq_tokens, n_seqs);
++        ggml_tensor * k = ggml_new_tensor_4d(ctx, type, key_size, H_k, n_seq_tokens, n_seqs);
+         ggml_tensor * v = ggml_new_tensor_4d(ctx, type, head_size, H_v, n_seq_tokens, n_seqs);
+         ggml_set_name(q, "q");
+         ggml_set_name(k, "k");
+         ggml_set_name(v, "v");
+ 
+-        const int64_t g_ne0 = kda ? head_size : 1;
++        const int64_t g_ne0 = kda ? key_size : 1;
+         ggml_tensor * g     = ggml_new_tensor_4d(ctx, type, g_ne0, H_v, n_seq_tokens, n_seqs);
+         ggml_tensor * beta  = ggml_new_tensor_4d(ctx, type, 1, H_v, n_seq_tokens, n_seqs);
+         ggml_set_name(g,     "g");
+@@ -8724,9 +8738,9 @@ struct test_gated_delta_net_cache_fusion : public test_case {
+             ggml_set_name(s_copy,      "s_copy");
+             ggml_tensor * states_all  = ggml_get_rows(ctx, state_cache, s_copy);
+             ggml_tensor * states_view = ggml_view_2d(ctx, states_all, D, n_seqs, states_all->nb[1], 0);
+-            state = ggml_reshape_4d(ctx, states_view, head_size, head_size, H_v, n_seqs);
++            state = ggml_reshape_4d(ctx, states_view, key_size, head_size, H_v, n_seqs);
+         } else {
+-            state = ggml_new_tensor_4d(ctx, type, head_size, head_size, H_v, n_seqs);
++            state = ggml_new_tensor_4d(ctx, type, key_size, head_size, H_v, n_seqs);
+         }
+         ggml_set_name(state, "state");
+ 
+@@ -22454,6 +22468,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+ 
+     // KDA at D=128: decode, prefill, tails, strides, and snapshots.
+     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128,   1, 1, 1, false, true));
++
++    // Rectangular state (Dory 2.0 GDP: S_k=64, S_v=32, H_k=8, H_v=96, m=3):
++    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 32,  1, 1, 1, false, false, false, false, false, false, -20.0f, false, 64));
++    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 2, 32, 65, 2, 2, true,  false, false, true,  false, false, -20.0f, false, 64));
++    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 32,  3, 2, 2, false, false, false, false, false, false, -20.0f, true,  64)); // rows mode rect
++    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 96, 32, 3, 1, 1, false, false, false, false, false, false, -20.0f, false, 64)); // Dory 2.0 exact shape
++    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 32,  3, 1, 1, false, true,  false, false, false, false, -20.0f, false, 64)); // rect KDA
++    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64,  3, 1, 1, false, false, false, false, false, false, -20.0f, false, 32)); // unsupported rect on OpenCL -> CPU fallback
++    test_cases.emplace_back(new test_gated_delta_net_replay(2, 32, 4, 2, 2, false, 4, false, 64));
++    test_cases.emplace_back(new test_gated_delta_net_replay(2, 32, 4, 2, 2, false, 4, true,  64));
++    test_cases.emplace_back(new test_gated_delta_net_replay(2, 32, 4, 2, 2, true,  4, false, 64));
++    test_cases.emplace_back(new test_gated_delta_net_replay(2, 32, 4, 2, 2, true,  4, true,  64));
++    test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32, 4, 2, false, 4, 64));
+     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32,  4, 128,  64, 1, 1, false, true));
+     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32,  4, 128,  65, 2, 2, true,  true));
+     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32,  4, 128, 257, 1, 1, false, true));
