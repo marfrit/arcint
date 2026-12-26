@@ -23,6 +23,8 @@ ModelGeometry dory_4b() { return {72, 2560, 16, 4, 256, 131072}; }
 ModelGeometry inkling2_mini() { return {24, 2304, 24, 8, 128, 200058}; }
 // Nanbeige 4.3 3B: the PHYSICAL block count (22), not the 44 cache slots its two loop passes execute
 ModelGeometry nanbeige_43_3b() { return {22, 3072, 48, 8, 128, 166144}; }
+// Neutrino-2: Inkling 2 Mini's physical geometry with the fv51 flag (contrib/llama.cpp 0616)
+ModelGeometry neutrino2() { return {24, 2304, 24, 8, 128, 200058, true}; }
 // the measured qwen sizes (`code`: files' metadata)
 ModelGeometry qwen35_agent() { return {64, 5120, 24, 4, 256, 248320}; }
 // as libllama reports the file: 41 blocks minus the MTP layer
@@ -182,6 +184,35 @@ TEST(admission_nanbeige_43_3b_is_named_at_runs) {
     ModelGeometry wrong = nanbeige_43_3b();
     wrong.n_embd = 2560;
     CHECK(a("nanbeige", wrong).model != AdmittedModel::Nanbeige43_3B);
+}
+
+// Neutrino-2 (`inkling2_loop` with `inkling2_loop.fv51 = true`, TQ #460): Fermion Research's
+// compression of Inkling-2-Mini at the same physical geometry - 24 blocks, 2304 wide, 24/8 heads,
+// key length 128, 200,058 unpadded tokens - so the fv51 flag is what tells the two files apart
+// (core/admission.cpp). The dialect is Inkling's (the bundled template writes the identical
+// framing, core/neutrino2.h); the backend hands admission llama_model_n_layer_physical, as for
+// Inkling. No card row yet: the tier is "runs" until the B60 window measures it (TQ #461).
+TEST(admission_neutrino2_is_named_at_runs) {
+    const ModelGeometry g = neutrino2();   // the shipped file's geometry, fv51 set
+    CHECK(a("inkling2_loop", g).model == AdmittedModel::Neutrino2);
+    CHECK(a("inkling2_loop", g).tier == AdmissionTier::Runs);
+    CHECK(dialect_of(a("inkling2_loop", g).model) == ChatDialect::Inkling);
+    // the uncompressed file at the same geometry keeps its own identity and tier: an fv51 file is
+    // never admitted as the model it compresses, whose "optimized for" row measured another path
+    ModelGeometry uncompressed = neutrino2();
+    uncompressed.fv51          = false;
+    CHECK(a("inkling2_loop", uncompressed).model == AdmittedModel::Inkling2Mini);
+    CHECK(a("inkling2_loop", uncompressed).tier == AdmissionTier::Optimized);
+    // an fv51 file at a near-miss geometry takes no identity at all: "runs", neutral, the
+    // template probe deciding the dialect
+    ModelGeometry near_miss = neutrino2();
+    near_miss.n_layer       = 23;
+    CHECK(a("inkling2_loop", near_miss).model == AdmittedModel::None);
+    CHECK(a("inkling2_loop", near_miss).tier == AdmissionTier::Runs);
+    // and the executed count is not the identity: a geometry on the 48-slot space is not this file
+    ModelGeometry slot_space = neutrino2();
+    slot_space.n_layer       = 48;
+    CHECK(a("inkling2_loop", slot_space).model != AdmittedModel::Neutrino2);
 }
 
 // The accessor is the fix: a call site that reads the plain count silently serves the shipped file

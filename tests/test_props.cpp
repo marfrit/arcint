@@ -364,6 +364,53 @@ TEST(props_reports_the_nanbeige_loops_and_kv) {
     }
 }
 
+// Neutrino-2 (arch 'inkling2_loop' with fv51=true, contrib/llama.cpp 0616/0617): the fv51 flag,
+// the loop geometry the file declares, the KV (execution) layers they imply (the prelude and coda
+// once, the core once per pass - 48 for the bundled file, core/neutrino2.h), the sliding-window /
+// full-attention split of those layers, the window the SWA layers keep and the model's default
+// thinking budget - and null for every other model.
+TEST(props_reports_the_neutrino2_geometry_and_budget) {
+    {
+        Config cfg;
+        FakeBackend backend;
+        backend.st.loaded                 = true;
+        backend.st.arch                   = "inkling2_loop";
+        backend.st.n_layer                = 24;   // the physical blocks, as the weights count
+        backend.st.neutrino2_present      = true;
+        backend.st.neutrino2_block_count  = 24;
+        backend.st.neutrino2_loop_start   = 6;
+        backend.st.neutrino2_loop_end     = 18;
+        backend.st.neutrino2_loop_passes  = 3;
+        backend.st.neutrino2_kv_layers    = 48;
+        backend.st.neutrino2_swa_layers   = 40;
+        backend.st.neutrino2_full_layers  = 8;
+        backend.st.neutrino2_swa_window   = 1024;
+        backend.st.neutrino2_think_budget = 4096;
+        SlotPool    slots(1);
+        Context     ctx{&cfg, &backend, &slots};
+        const nlohmann::json j = lgc::api::props(ctx);
+        const auto&   n2 = j.at("neutrino2");
+        CHECK_EQ(n2.at("fv51").get<bool>(), true);
+        CHECK_EQ(n2.at("block_count").get<int>(), 24);
+        CHECK_EQ(n2.at("loop_start").get<int>(), 6);
+        CHECK_EQ(n2.at("loop_end").get<int>(), 18);
+        CHECK_EQ(n2.at("loop_passes").get<int>(), 3);
+        CHECK_EQ(n2.at("kv_cache_layers").get<int>(), 48);
+        CHECK_EQ(n2.at("swa_layers").get<int>(), 40);
+        CHECK_EQ(n2.at("full_layers").get<int>(), 8);
+        CHECK_EQ(n2.at("swa_window").get<int>(), 1024);
+        CHECK_EQ(n2.at("thinking_budget_default").get<int>(), 4096);
+        CHECK_EQ(j.at("model").at("n_layer").get<int>(), 24);   // the weights' count, not the executed one
+    }
+    {
+        Config cfg;
+        FakeBackend backend;   // any other model, Inkling 2 Mini included
+        SlotPool    slots(1);
+        Context     ctx{&cfg, &backend, &slots};
+        CHECK(lgc::api::props(ctx).at("neutrino2").is_null());
+    }
+}
+
 // The looped 27B (contrib/llama.cpp 0414-0422): what a served loop must say out loud - the
 // count the context runs, the file's ceiling, the reserve's rows - and null for every other model.
 TEST(props_reports_the_looped_27b_and_what_its_reserve_costs) {

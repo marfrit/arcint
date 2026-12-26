@@ -85,6 +85,7 @@ add_library(arcint_core STATIC
   src/core/dory.cpp
   src/core/qwen35_loop.cpp
   src/core/nanbeige.cpp
+  src/core/neutrino2.cpp
   src/core/reasoning.cpp
   src/core/renderer_material.cpp
   src/core/sampler.cpp
@@ -441,6 +442,7 @@ if(ARCINT_TESTS)
     tests/test_dory2.cpp
     tests/test_qwen35_loop.cpp
     tests/test_nanbeige.cpp
+    tests/test_neutrino2.cpp
     tests/test_dory_request.cpp
     tests/test_gemma4.cpp
     tests/test_inkling.cpp

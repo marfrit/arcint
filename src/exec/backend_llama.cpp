@@ -20,6 +20,7 @@
 #include "core/prefix_reuse.h"
 #include "core/qwen35_loop.h"
 #include "core/nanbeige.h"
+#include "core/neutrino2.h"
 #include "core/swa_window.h"
 #include "exec/kv_prefix.h"
 #include "exec/spec_watchdog.h"   // the drafter watchdog rule (exec/spec_watchdog.h)
@@ -954,6 +955,14 @@ public:
             llama_model_meta_val_str(model_, (a + ".attention.key_length").c_str(), head_dim, sizeof(head_dim));
             geometry.head_dim = std::atoi(head_dim);
         }
+        {
+            // The FV51 flag (contrib/llama.cpp 0616): what tells a Neutrino-2 file from an
+            // Inkling 2 Mini file with the same physical geometry (core/admission.cpp).
+            // libllama renders a boolean as "true"/"false"; absent reads false.
+            char fv51[8] = {};
+            llama_model_meta_val_str(model_, (a + ".fv51").c_str(), fv51, sizeof(fv51));
+            geometry.fv51 = std::string(fv51) == "true";
+        }
         // --tts admits the audio-generation backbone's own architecture (Qwen3-TTS;
         // docs/milestone-1.2.0.md D4): its gen half needs --mmproj, checked after
         // this, and its text path is not served (the asset is not a language model).
@@ -1055,6 +1064,51 @@ public:
         if (a == "nanbeige")
             throw std::runtime_error("a nanbeige model: this build's llama.cpp lacks contrib/llama.cpp patch 0108 "
                                      "(llama_model_n_layer_physical); the looped trunk's KV sizing cannot be checked without it");
+#endif
+        // Neutrino-2 (arch 'inkling2_loop' with fv51=true, TQ #460): the layers libllama built must
+        // be the ones the file's loop geometry implies - the KV cache carries one slot per execution
+        // layer (48 for the bundled file: 24 blocks, core [6, 18) at 3 passes, the pin's expansion,
+        // contrib/llama.cpp 0137) and the weights the block_count physical blocks - or the start is
+        // refused, never served unlooped at the wrong KV (the same rule as Nanbeige's,
+        // core/neutrino2.h). The file's sliding-window pattern splits those execution layers into
+        // windowed and full (40 + 8 for the bundled file); an unread pattern leaves the split at
+        // zero and the check above does not depend on it. The numbers go to the load log and /props.
+#ifdef ARCINT_LLAMA_DORY
+        if (admitted.model == AdmittedModel::Neutrino2) {
+            auto n2_meta_str = [&](const std::string& key) {
+                char buf[512] = {};
+                return llama_model_meta_val_str(model_, key.c_str(), buf, sizeof(buf)) >= 0 ? std::string(buf) : std::string();
+            };
+            const int blocks = std::atoi(n2_meta_str(a + ".block_count").c_str());
+            // 0 when a key is absent: the engine's own default is one pass (the bare file)
+            const int lstart = std::atoi(n2_meta_str(a + ".loop.start").c_str());
+            const int lend   = std::atoi(n2_meta_str(a + ".loop.end").c_str());
+            const int passes = std::atoi(n2_meta_str(a + ".loop.count").c_str());
+            if (const std::string no = neutrino2_check_loaded(blocks, lstart, lend, passes,
+                                                              llama_model_n_layer(model_), llama_model_n_layer_physical(model_));
+                !no.empty())
+                throw std::runtime_error(no);
+            const auto split = neutrino2_attention_split(
+                neutrino2_parse_swa_pattern(n2_meta_str(a + ".attention.sliding_window_pattern")), lstart, lend, passes);
+            status_.neutrino2_present      = true;
+            status_.neutrino2_block_count  = blocks;
+            status_.neutrino2_loop_start   = lstart;
+            status_.neutrino2_loop_end     = lend;
+            status_.neutrino2_loop_passes  = passes < 1 ? 1 : passes;
+            status_.neutrino2_kv_layers    = neutrino2_kv_layers(blocks, lstart, lend, passes);
+            status_.neutrino2_swa_layers   = split.swa;
+            status_.neutrino2_full_layers  = split.full;
+            status_.neutrino2_swa_window   = n_swa_;
+            status_.neutrino2_think_budget = kNeutrino2ThinkBudgetDefault;
+            log::info("load", "neutrino2: %d physical blocks, loop core [%d, %d) x %d passes = %d KV layers "
+                              "(fv51; %d windowed + %d full, window %d)",
+                      blocks, lstart, lend, status_.neutrino2_loop_passes, status_.neutrino2_kv_layers,
+                      split.swa, split.full, n_swa_);
+        }
+#else
+        if (admitted.model == AdmittedModel::Neutrino2)
+            throw std::runtime_error("a neutrino2 model: this build's llama.cpp lacks contrib/llama.cpp patch 0137 "
+                                     "(llama_model_n_layer_physical); the looped core's KV sizing cannot be checked without it");
 #endif
         // GDN rollback by replay is a list of arches. The qwen looped arches are on it: a pass is a
         // cache slot of its trunk block and its state is that slot's base row, which is the row the

@@ -245,6 +245,25 @@ struct ModelStatus {
     int  nanbeige_kv_layers   = 0;
     bool nanbeige_skip_norm   = false;
 
+    // Neutrino-2 (arch 'inkling2_loop' with fv51=true, contrib/llama.cpp 0616/0617):
+    // the fv51 flag, the loop geometry the file declares, the KV (execution) layers
+    // they imply (core/neutrino2.h: the prelude and coda once, the core once per
+    // pass - 48 for the bundled file's 24 blocks at 3 passes over core [6, 18)),
+    // the sliding-window / full-attention split of those layers, the window the
+    // SWA layers keep and the model's default thinking budget (the reference
+    // server's effort-scaled table at medium). present is false for every other
+    // model and for the stub, which /props prints as null.
+    bool neutrino2_present      = false;
+    int  neutrino2_block_count  = 0;
+    int  neutrino2_loop_start   = 0;
+    int  neutrino2_loop_end     = 0;
+    int  neutrino2_loop_passes  = 0;
+    int  neutrino2_kv_layers    = 0;
+    int  neutrino2_swa_layers   = 0;
+    int  neutrino2_full_layers  = 0;
+    int  neutrino2_swa_window   = 0;
+    int  neutrino2_think_budget = 0;
+
     // The KV precision actually served, as --llama-kv set it ("f16", "q8_0",
     // "q8_0:q4_0"; config.h's llama_kv_dtype): /props reads this instead of
     // guessing from cfg. Empty when nothing is loaded (the stub backend),
