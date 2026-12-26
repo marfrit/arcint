@@ -1,0 +1,398 @@
+0616: OpenCL Xe2 rect-GDN (S_K=64, S_V=32) Intel kernels and the sin/cos unary for Dory 2.0
+
+Dory 2.0's GDP state is rectangular: S_K=64, S_V=32, H_k=8, H_v=96, a scalar gate, rank-3
+Householder expanded to m*nt tokens. Patch 0614 added the generic gated_delta_net.cl slot 4
+(S_K=64, S_V=32), but the Intel register-state kernel gated_delta_net_intel.cl (0000-07 / 0228 /
+0530) stayed hard-coded at S_V=128, so every rect call fell to the generic kernel. This patch
+parameterizes the Intel kernel with S_K (KL = S_K / SG, state row stride S_K, chunk width S_K,
+state size S_K*S_V) and builds the rectangular pair next to the 128x128 one:
+
+- gated_delta_net_intel.cl: -DS_K (default S_V) replaces every S_V key-dimension use (KL,
+  chunk_load, shared q/k chunk widths, state read/write row stride, state_size = S_K*S_V);
+  S_V stays the value-row dimension (rows S_V, v stride S_V, output S_V, launch grid Z = S_V /
+  rows). The RPL replay kernel keeps S_V (its op is 128x128 only).
+- ggml-opencl-gdn-shape.h: ggml_cl_gdn_intel_shape_ok takes s_k/s_v (default 128/128); KL >= 1,
+  S_V % r_pp == 0, S_V % (r_pp * nsg) == 0, CH_FLOATS = tc * (2*s_k + nsg*r_pp + 2).
+- ggml-opencl.cpp: builds kernel_gdn_intel_rect_{tg,pp} for -DS_K=64 -DS_V=32 with
+  (R_tg,R_pp,NSG,TC) = (2,2,4,8) at SG 16/8 when the shape fits and the work-group limit holds;
+  dispatch sets gdn_intel_rect for S_K=64, S_V=32, kda=0 (scalar gate), gathered/rows form,
+  and the 0050 snapshot stride is S_k*S_V*H_v*n_seqs.
+
+Also adds GGML_OP_SIN / GGML_OP_COS to OpenCL: unary_ext.cl's UNARY_EXT macro gives the f32/f32_4/
+f16/f16_4/f32_nc/f16_nc variants, supports_op admits F32/F16 in/out, compute_forward dispatches
+ggml_cl_sin / ggml_cl_cos. Dory 2.0's build_condition runs arange, scale, exp, cos, sin and a
+concat per loop; arange/scale/exp/concat already ran on the device, sin/cos fell to the CPU with
+a sync per loop.
+
+Verified (CPU-only, no GPU card window): apply-series.sh 430/430 clean on pin 74e7f44;
+ggml-opencl builds cleanly with embedded unary_ext.cl and gated_delta_net_intel.cl; offline
+ocloc compile of the rect pair rc=0 on bmg-g21, bmg-g31 and acm-g10 (no spill: Scratch 0, no
+.spill size); test_opencl_kernel_definitions and test_lever_defaults pass on the applied tree.
+Card verification owde: test-backend-ops GATED_DELTA_NET rect and SIN/COS cases on B60/B70.
+
+Co-Authored-By: ds41-flash <noreply@example.invalid>
+
+diff --git a/ggml/src/ggml-opencl/ggml-opencl-gdn-shape.h b/ggml/src/ggml-opencl/ggml-opencl-gdn-shape.h
+index eab327f..728f622 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl-gdn-shape.h
++++ b/ggml/src/ggml-opencl/ggml-opencl-gdn-shape.h
+@@ -9,11 +9,12 @@
+ #include <cstdint>
+ 
+ static inline bool ggml_cl_gdn_intel_shape_ok(int r_tg, int r_pp, int nsg, int tc, int sg, size_t max_wg_size,
+-                                              uint64_t local_mem) {
+-    const auto fits = [&](int r) { return r > 0 && 128 % r == 0 && r <= sg; };
+-    if (!(fits(r_tg) && fits(r_pp) && nsg > 0 && tc > 0 && 128 % (r_pp * nsg) == 0)) return false;
++                                              uint64_t local_mem, int s_k = 128, int s_v = 128) {
++    if (s_k < sg || s_k % sg != 0) return false;                 // KL = s_k / sg >= 1
++    const auto fits = [&](int r) { return r > 0 && s_v % r == 0 && r <= sg; };
++    if (!(fits(r_tg) && fits(r_pp) && nsg > 0 && tc > 0 && s_v % (r_pp * nsg) == 0)) return false;
+     if ((size_t)nsg * sg > max_wg_size) return false;
+-    const uint64_t ch_floats = (uint64_t)tc * (2 * 128 + (uint64_t)nsg * r_pp + 2);
++    const uint64_t ch_floats = (uint64_t)tc * (2 * (uint64_t)s_k + (uint64_t)nsg * r_pp + 2);
+     if ((uint64_t)2 * ch_floats * sizeof(float) > local_mem) return false;
+ #ifndef GGML_CL_GDN_SHAPE_RED_NO_ALIGN
+     if (ch_floats % 4 != 0) return false;   // buf[1] on a 16-byte boundary
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 55bec4a..fcedac8 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -2456,6 +2456,8 @@ struct ggml_backend_opencl_context {
+     cl_kernel kernel_trunc_f32, kernel_trunc_f32_4, kernel_trunc_f32_nc, kernel_trunc_f16, kernel_trunc_f16_4, kernel_trunc_f16_nc;
+     cl_kernel kernel_leaky_relu_f32, kernel_leaky_relu_f32_4, kernel_leaky_relu_f32_nc, kernel_leaky_relu_f16, kernel_leaky_relu_f16_4, kernel_leaky_relu_f16_nc;  // 0060
+     cl_kernel kernel_log_f32, kernel_log_f32_4, kernel_log_f32_nc, kernel_log_f16, kernel_log_f16_4, kernel_log_f16_nc;
++    cl_kernel kernel_sin_f32, kernel_sin_f32_4, kernel_sin_f32_nc, kernel_sin_f16, kernel_sin_f16_4, kernel_sin_f16_nc;   // 0616: dory2 loop-conditioning sin
++    cl_kernel kernel_cos_f32, kernel_cos_f32_4, kernel_cos_f32_nc, kernel_cos_f16, kernel_cos_f16_4, kernel_cos_f16_nc;   // 0616: dory2 loop-conditioning cos
+     cl_kernel kernel_softplus_f32, kernel_softplus_f32_4, kernel_softplus_f32_nc;
+     cl_kernel kernel_softplus_f16, kernel_softplus_f16_4, kernel_softplus_f16_nc;
+     cl_kernel kernel_upscale;
+@@ -2477,6 +2479,10 @@ struct ggml_backend_opencl_context {
+     // Intel, S_V = 128, scalar gate (gated_delta_net_intel.cl): generation
+     // (one token) and prompt kernels and their shapes
+     cl_kernel kernel_gdn_intel_tg = nullptr;
++    // 0616: the rectangular state's (S_K != S_V, Dory 2.0 GDP 64 x 32) Intel generation and prompt
++    // kernels of gated_delta_net_intel.cl, built next to the 128 x 128 pair. Null: gated_delta_net.cl.
++    cl_kernel kernel_gdn_intel_rect_tg = nullptr, kernel_gdn_intel_rect_pp = nullptr;
++    int gdn_intel_rect_sg = 0, gdn_intel_rect_r_tg = 0, gdn_intel_rect_r_pp = 0, gdn_intel_rect_nsg = 0;
+     // Intel, prompt attention on the XMX units (flash_attn_dpas.cl; SG 16 or 8)
+     // [0] head size 256, [1] 128, [2] 512 (0106: built on first use, two
+     // work-groups a head, one a half of V's columns), [3] 64 with an f16 cache
+@@ -9125,6 +9131,8 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+         CL_UNARY_EXT_K(round)
+         CL_UNARY_EXT_K(trunc)
+         CL_UNARY_EXT_K(log)
++        CL_UNARY_EXT_K(sin)
++        CL_UNARY_EXT_K(cos)
+ #undef CL_UNARY_EXT_K
+         CL_CHECK((backend_ctx->kernel_xielu_f32 = clCreateKernel(prog, "kernel_xielu_f32", &err), err));
+         CL_CHECK((backend_ctx->kernel_xielu_f16 = clCreateKernel(prog, "kernel_xielu_f16", &err), err));
+@@ -9672,6 +9680,49 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+             } else {
+                 ggml_cl_downgrade("path=fallback reason=%s what=%s", "not-built", "gdn_intel"), GGML_LOG_WARN("ggml_opencl: gated_delta_net_intel.cl not built; gated_delta_net.cl takes the op\n");
+             }
++            // 0616: the rectangular pair (S_K=64, S_V=32, scalar gate), the Dory 2.0 GDP state. Its shape:
++            // the generation kernel one sub-group per R rows, the prompt one NSG sub-groups per NSG*R rows
++            // and TC tokens staged in local memory. Fits: S_V % R == 0 and R <= SG, S_V % (NSG*R) == 0, NSG*SG
++            // under the work-group limit, 2 * TC * (2*S_K + NSG*R + 2) floats in local memory, CH_FLOATS % 4
++            // (the prompt's second chunk read on a 16-byte boundary). A build the device refuses leaves the
++            // pair null: gated_delta_net.cl takes the op.
++            {
++                const int r_s_tg = 2, r_s_pp = 2, nsg_s = 4, tc_s = 8;
++                const bool rect_ok = ggml_cl_gdn_intel_shape_ok(r_s_tg, r_s_pp, nsg_s, tc_s, sg, backend_ctx->max_workgroup_size,
++                                                                (uint64_t)local_mem, 64, 32);
++                if (on && rect_ok) {
++                    const std::string rbase = compile_opts + " -DS_K=64 -DS_V=32 -DSG=" + std::to_string(sg);
++                    cl_program rtg = build_program_from_source_optional(backend_ctx, kernel_src.c_str(),
++                        rbase + grf + " -DR=" + std::to_string(r_s_tg));
++                    cl_program rpp = build_program_from_source_optional(backend_ctx, kernel_src.c_str(),
++                        rbase + " -DGDN_PP -DR=" + std::to_string(r_s_pp) + " -DNSG=" + std::to_string(nsg_s) + " -DTC=" + std::to_string(tc_s));
++                    bool rok = rtg != nullptr && rpp != nullptr;
++                    cl_kernel rtg_k = nullptr, rpp_k = nullptr;
++                    if (rok) {
++                        CL_CHECK((rtg_k = clCreateKernel(rtg, "kernel_gated_delta_net_tg", &err), err));
++                        CL_CHECK((rpp_k = clCreateKernel(rpp, "kernel_gated_delta_net_pp", &err), err));
++                        size_t wg_r = 0;
++                        CL_CHECK(clGetKernelWorkGroupInfo(rpp_k, backend_ctx->device, CL_KERNEL_WORK_GROUP_SIZE, sizeof(wg_r), &wg_r, NULL));
++                        rok = wg_r >= (size_t)nsg_s * sg;
++                    }
++                    if (rok) {
++                        backend_ctx->kernel_gdn_intel_rect_tg = rtg_k;
++                        backend_ctx->kernel_gdn_intel_rect_pp = rpp_k;
++                        backend_ctx->gdn_intel_rect_sg   = sg;
++                        backend_ctx->gdn_intel_rect_r_tg = r_s_tg;
++                        backend_ctx->gdn_intel_rect_r_pp = r_s_pp;
++                        backend_ctx->gdn_intel_rect_nsg  = nsg_s;
++                    } else {
++                        if (rtg_k != nullptr) CL_CHECK(clReleaseKernel(rtg_k));
++                        if (rpp_k != nullptr) CL_CHECK(clReleaseKernel(rpp_k));
++                    }
++                    if (rtg != nullptr) CL_CHECK(clReleaseProgram(rtg));
++                    if (rpp != nullptr) CL_CHECK(clReleaseProgram(rpp));
++                    if (!rok) {
++                        GGML_LOG_WARN("ggml_opencl: gated_delta_net_intel.cl rect (S_K=64,S_V=32) not built; gated_delta_net.cl takes the op\n");
++                    }
++                }
++            }
+             {
+                 // round 5 lane G: the two glue kernels, built for the mode GGML_OPENCL_FUSE_GDN_CONV (default 2) or
+                 // GGML_OPENCL_FUSE_GDN_OUT (default on; 0 turns it off) ask for
+@@ -25160,6 +25211,8 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+         case GGML_OP_ADD_ID:
+             return op->src[0]->type == GGML_TYPE_F32;
+         case GGML_OP_LOG:
++        case GGML_OP_SIN:
++        case GGML_OP_COS:
+             return op->src[0]->type == op->type && (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16);
+         case GGML_OP_SQR:
+         case GGML_OP_SQRT:
+@@ -39068,6 +39121,8 @@ GGML_CL_UNARY_EXT_WRAP(ggml_cl_ceil,        ceil)
+ GGML_CL_UNARY_EXT_WRAP(ggml_cl_round,       round)
+ GGML_CL_UNARY_EXT_WRAP(ggml_cl_trunc,       trunc)
+ GGML_CL_UNARY_EXT_WRAP(ggml_cl_log,         log)
++GGML_CL_UNARY_EXT_WRAP(ggml_cl_sin,         sin)
++GGML_CL_UNARY_EXT_WRAP(ggml_cl_cos,         cos)
+ 
+ #undef GGML_CL_UNARY_EXT_WRAP
+ 
+@@ -69366,7 +69421,13 @@ static bool ggml_cl_gated_delta_net_impl(ggml_backend_t backend, ggml_tensor * d
+         src_q->nb[1] % 16 == 0 && src_q->nb[2] % 16 == 0 && src_q->nb[3] % 16 == 0 &&
+         (((ggml_tensor_extra_cl *) src_q->extra)->offset + src_q->view_offs) % 16 == 0 &&
+         (((ggml_tensor_extra_cl *) src_k->extra)->offset + src_k->view_offs) % 16 == 0;
+-    const bool gdn_intel_built = S_k == 128 && S_v == 128 && kda == 0 && backend_ctx->kernel_gdn_intel_tg != nullptr && !replay;
++    // 0616: the rectangular state (S_K=64, S_V=32, scalar gate): the same Intel generation and prompt
++    // kernels built with -DS_K=64 -DS_V=32, next to the square S_K=S_V=128 pair. The generic
++    // gated_delta_net.cl takes it otherwise.
++    const bool gdn_intel_sq   = S_k == 128 && S_v == 128 && kda == 0 && backend_ctx->kernel_gdn_intel_tg != nullptr && !replay;
++    const bool gdn_intel_rect = S_k == 64  && S_v == 32  && kda == 0 && backend_ctx->kernel_gdn_intel_rect_tg != nullptr &&
++                                backend_ctx->kernel_gdn_intel_rect_pp != nullptr && !replay;
++    const bool gdn_intel_built = gdn_intel_sq || gdn_intel_rect;
+     // df2: the rs_replay form on the generation kernel with the replay prologue (GGML_OPENCL_GDN_RS_INTEL)
+     const bool gdn_rs = replay && S_k == 128 && S_v == 128 && kda == 0 && backend_ctx->kernel_gdn_intel_rs != nullptr && gdn_qk_shared &&
+         K == 1 && n_tokens >= 1 && n_tokens <= 8 && snap == nullptr && gdn_mode == GGML_GDN_MODE_GATHERED &&
+@@ -69383,7 +69444,11 @@ static bool ggml_cl_gated_delta_net_impl(ggml_backend_t backend, ggml_tensor * d
+         // moves the limit, 1 = the prompt kernel for every batch over one token
+         static const char * tg_max_env = getenv("GGML_OPENCL_GDN_TG_MAX");
+         static const int    tg_max     = tg_max_env != nullptr ? atoi(tg_max_env) : 8;
+-        kernel = (tgpp == 0 || n_tokens <= tg_max) ? backend_ctx->kernel_gdn_intel_tg : backend_ctx->kernel_gdn_intel_pp;
++        if (gdn_intel_rect) {
++            kernel = (tgpp == 0 || n_tokens <= tg_max) ? backend_ctx->kernel_gdn_intel_rect_tg : backend_ctx->kernel_gdn_intel_rect_pp;
++        } else {
++            kernel = (tgpp == 0 || n_tokens <= tg_max) ? backend_ctx->kernel_gdn_intel_tg : backend_ctx->kernel_gdn_intel_pp;
++        }
+         if (gdn_rs) {
+             kernel = backend_ctx->kernel_gdn_intel_rs;
+         }
+@@ -69527,7 +69592,7 @@ static bool ggml_cl_gated_delta_net_impl(ggml_backend_t backend, ggml_tensor * d
+     if (gdn_intel) {
+         cl_mem   sbuf    = extra_dst->data_device;
+         cl_ulong soff    = off_dst + (cl_ulong) s_off * sizeof(float);
+-        cl_ulong sstride = (cl_ulong) S_v * S_v * H_v * n_seqs;   // a snapshot's floats
++        cl_ulong sstride = (cl_ulong) S_k * S_v * H_v * n_seqs;   // a snapshot's floats
+         if (snap != nullptr) {
+             const ggml_tensor * cd = snap->cpy_dst;
+             ggml_tensor_extra_cl * ec = (ggml_tensor_extra_cl *) cd->extra;
+@@ -69607,10 +69672,12 @@ static bool ggml_cl_gated_delta_net_impl(ggml_backend_t backend, ggml_tensor * d
+     }
+     if (gdn_intel) {
+         // gated_delta_net_intel.cl: the work-group's sub-groups, R rows each
+-        const bool   pp   = kernel == backend_ctx->kernel_gdn_intel_pp;
+-        const size_t sg   = backend_ctx->gdn_intel_sg;
+-        const size_t nsg  = pp ? backend_ctx->gdn_intel_nsg : 1;
+-        const size_t rows = nsg * (pp ? backend_ctx->gdn_intel_r_pp : backend_ctx->gdn_intel_r_tg);
++        const bool   pp   = kernel == backend_ctx->kernel_gdn_intel_pp || kernel == backend_ctx->kernel_gdn_intel_rect_pp;
++        const bool    rc  = kernel == backend_ctx->kernel_gdn_intel_rect_tg || kernel == backend_ctx->kernel_gdn_intel_rect_pp;
++        const size_t sg   = rc ? backend_ctx->gdn_intel_rect_sg  : backend_ctx->gdn_intel_sg;
++        const size_t nsg  = pp ? (rc ? backend_ctx->gdn_intel_rect_nsg : backend_ctx->gdn_intel_nsg) : 1;
++        const size_t rows = nsg * (pp ? (rc ? backend_ctx->gdn_intel_rect_r_pp : backend_ctx->gdn_intel_r_pp)
++                                      : (rc ? backend_ctx->gdn_intel_rect_r_tg : backend_ctx->gdn_intel_r_tg));
+         size_t global_work_size[3] = { (size_t) H_v * sg, (size_t) n_seqs * nsg, (size_t) S_v / rows };
+         size_t local_work_size[3]  = { sg, nsg, 1 };
+         backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
+@@ -69769,6 +69836,18 @@ bool ggml_cl_compute_forward(ggml_backend_t backend, struct ggml_tensor * tensor
+             }
+             func = ggml_cl_log;
+             break;
++        case GGML_OP_SIN:
++            if (!any_on_device) {
++                return false;
++            }
++            func = ggml_cl_sin;
++            break;
++        case GGML_OP_COS:
++            if (!any_on_device) {
++                return false;
++            }
++            func = ggml_cl_cos;
++            break;
+         case GGML_OP_SQR:
+             if (!any_on_device) {
+                 return false;
+diff --git a/ggml/src/ggml-opencl/kernels/gated_delta_net_intel.cl b/ggml/src/ggml-opencl/kernels/gated_delta_net_intel.cl
+index bd5a5d8..b15e841 100644
+--- a/ggml/src/ggml-opencl/kernels/gated_delta_net_intel.cl
++++ b/ggml/src/ggml-opencl/kernels/gated_delta_net_intel.cl
+@@ -24,13 +24,18 @@
+ #ifndef S_V
+ #define S_V 128
+ #endif
++// 0616: rectangular state S_K != S_V (Dory 2.0 GDP: S_K=64, S_V=32, scalar gate). The
++// default keeps the square path. Row j (0..S_V-1) holds keys i = 0..S_K-1 contiguously.
++#ifndef S_K
++#define S_K S_V
++#endif
+ #ifndef SG
+ #define SG 16
+ #endif
+ #ifndef R
+ #define R 2
+ #endif
+-#define KL (S_V / SG)
++#define KL (S_K / SG)
+ 
+ #define BLOCK_READ_F(p)     as_float(intel_sub_group_block_read((global const uint *)(p)))
+ #define BLOCK_WRITE_F(p, v) intel_sub_group_block_write((global uint *)(p), as_uint(v))
+@@ -241,7 +246,7 @@ kernel void kernel_gated_delta_net_rpl(
+ #define ROWS (NSG * R)
+ #define NTHR (NSG * SG)
+ // one chunk: q[TC][S_V], k[TC][S_V], v[TC][ROWS], g[TC], beta[TC]
+-#define CH_FLOATS (TC * (2 * S_V + ROWS + 2))
++#define CH_FLOATS (TC * (2 * S_K + ROWS + 2))
+ #define PER_THR ((CH_FLOATS + NTHR - 1) / NTHR)
+ 
+ // element e of a chunk (0 <= e < CH_FLOATS): where it comes from in global
+@@ -252,12 +257,12 @@ static inline float chunk_load(int e, uint t0, uint n_tokens,
+         ulong q_base, ulong v_base, ulong gb_base, uint sq2, uint sv2, uint sb2, uint row0,
+         float dt_h, float a_h, uint gating, uint opaque) {
+     int t, x;
+-    if (e < TC * S_V)                 { t = e / S_V; x = e % S_V;
++    if (e < TC * S_K)                 { t = e / S_K; x = e % S_K;
+         return t0 + t < n_tokens ? dq[q_base + (ulong)(t0 + t) * sq2 + x] : 0.f; }
+-    e -= TC * S_V;
+-    if (e < TC * S_V)                 { t = e / S_V; x = e % S_V;
++    e -= TC * S_K;
++    if (e < TC * S_K)                 { t = e / S_K; x = e % S_K;
+         return t0 + t < n_tokens ? dk[q_base + (ulong)(t0 + t) * sq2 + x] : 0.f; }
+-    e -= TC * S_V;
++    e -= TC * S_K;
+     if (e < TC * ROWS)                { t = e / ROWS; x = e % ROWS;
+         return t0 + t < n_tokens ? dv[v_base + (ulong)(t0 + t) * sv2 + row0 + x] : 0.f; }
+     e -= TC * ROWS;
+@@ -325,7 +330,7 @@ kernel void kernel_gated_delta_net_pp(
+ 
+     const uint iq1 = head % H_k;
+     const uint iq3 = seq / rq3;
+-    const ulong state_size = (ulong)S_V * S_V;
++    const ulong state_size = (ulong)S_K * S_V;
+     // 0081 fix: the rows form READS the state from its cache row, but the snapshot and dst writes keep the
+     // per-sequence layout the CPU reference writes (ops.cpp: s_out = state_out_base + (seq * H + head) * S_v * S_v).
+     const ulong state_base = ((ulong)seq * H_v + head) * state_size;
+@@ -341,7 +346,7 @@ kernel void kernel_gated_delta_net_pp(
+     for (int r = 0; r < R; ++r)
+         #pragma unroll
+         for (int m = 0; m < KL; ++m)
+-            S[r][m] = BLOCK_READ_F(data_state + state_base_rd + (ulong)(row0 + r) * S_V + m * SG);
++            S[r][m] = BLOCK_READ_F(data_state + state_base_rd + (ulong)(row0 + r) * S_K + m * SG);
+ 
+     // chunk 0 straight into buffer 0
+     #pragma unroll
+@@ -372,11 +377,11 @@ kernel void kernel_gated_delta_net_pp(
+             float k[KL], q[KL];
+             #pragma unroll
+             for (int m = 0; m < KL; ++m) {
+-                q[m] = LBLOCK_READ_F(cb + tt * S_V + m * SG);
+-                k[m] = LBLOCK_READ_F(cb + TC * S_V + tt * S_V + m * SG);
++                q[m] = LBLOCK_READ_F(cb + tt * S_K + m * SG);
++                k[m] = LBLOCK_READ_F(cb + TC * S_K + tt * S_K + m * SG);
+             }
+-            const float g    = exp(cb[2 * TC * S_V + TC * ROWS + tt]);
+-            const float beta = cb[2 * TC * S_V + TC * ROWS + TC + tt];
++            const float g    = exp(cb[2 * TC * S_K + TC * ROWS + tt]);
++            const float beta = cb[2 * TC * S_K + TC * ROWS + TC + tt];
+ 
+             float kv[R];
+             #pragma unroll
+@@ -389,7 +394,7 @@ kernel void kernel_gated_delta_net_pp(
+             float out[R];
+             #pragma unroll
+             for (int r = 0; r < R; ++r) {
+-                const float d = (cb[2 * TC * S_V + tt * ROWS + sg * R + r] - kv[r]) * beta;
++                const float d = (cb[2 * TC * S_K + tt * ROWS + sg * R + r] - kv[r]) * beta;
+                 float p = 0.f;
+                 #pragma unroll
+                 for (int m = 0; m < KL; ++m) {
+@@ -411,7 +416,7 @@ kernel void kernel_gated_delta_net_pp(
+                     #pragma unroll
+                     for (int r = 0; r < R; ++r)
+                         #pragma unroll
+-                        for (int m = 0; m < KL; ++m) BLOCK_WRITE_F(sb + (ulong)(row0 + r) * S_V + m * SG, S[r][m]);
++                        for (int m = 0; m < KL; ++m) BLOCK_WRITE_F(sb + (ulong)(row0 + r) * S_K + m * SG, S[r][m]);
+                 }
+             }
+         }
+@@ -431,7 +436,7 @@ kernel void kernel_gated_delta_net_pp(
+         #pragma unroll
+         for (int r = 0; r < R; ++r)
+             #pragma unroll
+-            for (int m = 0; m < KL; ++m) BLOCK_WRITE_F(sb + (ulong)(row0 + r) * S_V + m * SG, S[r][m]);
++            for (int m = 0; m < KL; ++m) BLOCK_WRITE_F(sb + (ulong)(row0 + r) * S_K + m * SG, S[r][m]);
+     }
+ }
+ 
+@@ -496,7 +501,7 @@ kernel void kernel_gated_delta_net_tg(
+ 
+     const uint iq1 = head % H_k;
+     const uint iq3 = seq / rq3;
+-    const ulong state_size = (ulong)S_V * S_V;
++    const ulong state_size = (ulong)S_K * S_V;
+     // 0081 fix: the rows form READS the state from its cache row, but the snapshot and dst writes keep the
+     // per-sequence layout the CPU reference writes (ops.cpp: s_out = state_out_base + (seq * H + head) * S_v * S_v).
+     const ulong state_base = ((ulong)seq * H_v + head) * state_size;
+@@ -512,7 +517,7 @@ kernel void kernel_gated_delta_net_tg(
+     for (int r = 0; r < R; ++r)
+         #pragma unroll
+         for (int m = 0; m < KL; ++m)
+-            S[r][m] = BLOCK_READ_F(data_state + state_base_rd + (ulong)(row0 + r) * S_V + m * SG);
++            S[r][m] = BLOCK_READ_F(data_state + state_base_rd + (ulong)(row0 + r) * S_K + m * SG);
+ 
+ #ifdef GDN_RS
+     {
+@@ -549,7 +554,7 @@ kernel void kernel_gated_delta_net_tg(
+             #pragma unroll
+             for (int r = 0; r < R; ++r)
+                 #pragma unroll
+-                for (int m = 0; m < KL; ++m) BLOCK_WRITE_F(sb + (ulong)(row0 + r) * S_V + m * SG, S[r][m]);
++                for (int m = 0; m < KL; ++m) BLOCK_WRITE_F(sb + (ulong)(row0 + r) * S_K + m * SG, S[r][m]);
+         }
+     }
+ #endif
+@@ -625,7 +630,7 @@ kernel void kernel_gated_delta_net_tg(
+                 #pragma unroll
+                 for (int r = 0; r < R; ++r)
+                     #pragma unroll
+-                    for (int m = 0; m < KL; ++m) BLOCK_WRITE_F(sb + (ulong)(row0 + r) * S_V + m * SG, S[r][m]);
++                    for (int m = 0; m < KL; ++m) BLOCK_WRITE_F(sb + (ulong)(row0 + r) * S_K + m * SG, S[r][m]);
+             }
+         }
+     }
+@@ -644,7 +649,7 @@ kernel void kernel_gated_delta_net_tg(
+         #pragma unroll
+         for (int r = 0; r < R; ++r)
+             #pragma unroll
+-            for (int m = 0; m < KL; ++m) BLOCK_WRITE_F(sb + (ulong)(row0 + r) * S_V + m * SG, S[r][m]);
++            for (int m = 0; m < KL; ++m) BLOCK_WRITE_F(sb + (ulong)(row0 + r) * S_K + m * SG, S[r][m]);
+     }
+ }
+ 
+diff --git a/ggml/src/ggml-opencl/kernels/unary_ext.cl b/ggml/src/ggml-opencl/kernels/unary_ext.cl
+index 2fd3556..87d59b6 100644
+--- a/ggml/src/ggml-opencl/kernels/unary_ext.cl
++++ b/ggml/src/ggml-opencl/kernels/unary_ext.cl
+@@ -79,6 +79,8 @@ kernel void kernel_##NAME##_f16_nc(                                       \
+ }
+ 
+ UNARY_EXT(log,          log(x),                                            log(x))
++UNARY_EXT(sin,          sin(x),                                            sin(x))
++UNARY_EXT(cos,          cos(x),                                            cos(x))
+ UNARY_EXT(sgn,          sign(x),                                           sign(x))
+ UNARY_EXT(step,         x > 0.0f ? 1.0f : 0.0f,                            select((float4)0.0f, (float4)1.0f, x > 0.0f))
+ UNARY_EXT(elu,          x > 0.0f ? x : expm1(x),                           select(expm1(x), x, x > 0.0f))
