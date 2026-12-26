@@ -487,9 +487,10 @@ These names are not in a table:
 
 arcint's flags are on the command line (`arcint --help`, `llm.txt`). It
 reads the environment switches in the table below: two for the TTS unit
-(since 1.2.0), the MTP trace (since 1.3.0), the raw trace, and since 1.9.4 the
+(since 1.2.0), the MTP trace (since 1.3.0), the raw trace, since 1.9.4 the
 decode lane's four (the greedy draw from the card's argmax, its check, the
-in-place row, the SIMD argmax); the 38 it read before 0.8.0 belonged to the
+in-place row, the SIMD argmax), and the lever check report (`ARCINT_CHECK_LEVERS`,
+`--check-levers`; TQ #302); the 38 it read before 0.8.0 belonged to the
 retired OpenVINO engine (`src/exec/backend_ov.cpp`) and are listed in this file
 at the tag `openvino-history` (`git show openvino-history:docs/switches.md`).
 
@@ -517,6 +518,7 @@ at the tag `openvino-history` (`git show openvino-history:docs/switches.md`).
 | `ARCINT_DFLASH_WALK` | tuning | off (`1` on) | The DFlash2 drafter keeps its selector lattice in the draft context's h_nextn device buffer (`llama_set_embeddings_nextn_dev`) and takes the drafts on the card: the OpenCL backend's `ggml_backend_opencl_dflash_walk` proc walks one work-group a draft lane over the lattice rows in place and copies back only the drafted ids and counts (`n_parts * n_draft + n_parts` int32), replacing the `[n_block, n_embd_dec]` lattice pull and the host `dflash_walk`. Precondition `top_k + top_k^2 <= stride` and each lane's block inside the buffer; unavailable proc or shape logs a WARN with the refusals counter and keeps the host walk. Off until a card row prices it. | `code`: `src/exec/llama_dflash.cpp` `draft_multi`; patch 0600 (kernel, proc, `llama_dflash_walk_dev`); cell `test-opencl-dflash-walk` |
 | `ARCINT_DFLASH_WALK_CHECK` | diagnostic | unset (off) | `1`: turns the device walk on and after every draft round compares its drafted ids with the host `dflash_walk` over the same rows read back (tolerance 0, `DFLASHWALK-CHECK ... differ=0`, abort on a difference). | `code`: `src/exec/llama_dflash.cpp` `draft_multi`; patch 0600 |
 | `ARCINT_ARGMAX_SIMD` | off switch | on (`0` the scalar loop) | The sampler's argmax over 64 or more values runs eight at a time in two passes (first the maximum with the scalar loop's comparison, then its first index), and gives the scalar loop's answer: the first index of the row's maximum, a later equal value is not greater, a NaN never enters. Unset: on when the CPU has AVX2, off otherwise. | `code`: `src/core/sampler.cpp:1151`; cell `tests/test_sampler.cpp` (`sampler_argmax_*` against a plain loop) |
+| `ARCINT_CHECK_LEVERS` | diagnostic | unset (off) | `1`: at boot, before the backend, one `lever` log line a tracked lever - every pin of the lever cell (`docs/decisions/2026-12-18-audited-levers-off-unless-proven.md`, held by `tests/python/test_lever_defaults.py` against the applied tree) plus arcint's own default-on serving knobs (`ARCINT_GREEDY_DEVICE`, `ARCINT_LOGITS_INPLACE`, `ARCINT_DFLASH_FEAT_DEV`, `ARCINT_ARGMAX_SIMD`) - with the setting it resolves (on, off, or the number: a mode, a mask, a threshold) and the door that set it: `default`, `env` with the environment's raw text, or `cli` (no tracked lever carries a CLI flag today). The sibling flag `--check-levers` prints the same report to stdout and exits: read-only, device-free, no model, no card, and it changes no lever default. The registry's values are held against the lever cell's pins in both directions by `tests/python/test_lever_check_mode.py`, the resolver (the environment read as the engine's `atoi`, the kill switch and the raw text) by `tests/test_lever_report.cpp`. | `code`: `src/util/lever_report.h`, `src/util/lever_report.cpp` (the registry and the resolver), `src/main.cpp` (the two doors), `src/config.cpp` (`--check-levers`); cells `tests/test_lever_report.cpp`, `tests/python/test_lever_check_mode.py` |
 
 The voice-similarity tool reads `ARCINT_SIM_MODEL`, the speaker model's
 safetensors path when `--model` is not given (`tools/tts_voice_sim.py`; a

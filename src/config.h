@@ -475,6 +475,9 @@ struct Config {
 
     bool show_help    = false;
     bool show_version = false;
+    // --check-levers: the lever check mode's report on stdout, then exit (TQ
+    // #302). Read-only and device-free: no model, no card, no default changed.
+    bool check_levers = false;
 };
 
 struct ArgParse {

@@ -380,6 +380,11 @@ std::string usage_text() {
         "misc\n"
         "  -v, -vv                   raise console verbosity\n"
         "  --version                 print version and exit\n"
+        "  --check-levers            print the tracked levers' resolved settings\n"
+        "                            (the lever check mode: value and the door that\n"
+        "                            set it, default/env/cli) and exit; read-only,\n"
+        "                            changes no lever default (ARCINT_CHECK_LEVERS=1\n"
+        "                            logs the same report at boot)\n"
         "  -h, --help                print this help and exit\n"
         "\n"
         "libllama engine\n"
@@ -578,6 +583,8 @@ ArgParse parse_args(int argc, char** argv, Config& cfg) {
             cfg.show_help = true;
         } else if (arg == "--version") {
             cfg.show_version = true;
+        } else if (arg == "--check-levers") {
+            cfg.check_levers = true;
         } else if (arg == "-v") {
             cfg.verbosity = 1;
         } else if (arg == "-vv") {
@@ -1073,7 +1080,7 @@ ArgParse parse_args(int argc, char** argv, Config& cfg) {
         }
     }
 
-    if (cfg.show_help || cfg.show_version) return {};
+    if (cfg.show_help || cfg.show_version || cfg.check_levers) return {};
 
     // ------------------------------------------------------------ validation
     if (cfg.stub && !cfg.gguf_path.empty()) return fail("--gguf and --stub are mutually exclusive");

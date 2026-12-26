@@ -20,6 +20,16 @@ point into `DESIGN.md` at the tag `openvino-history` (`docs/history.md`).
 
 ## Unreleased
 
+NEW (ops): the lever check mode (TQ #302): `--check-levers` prints the tracked levers' resolved settings - every pin of
+the lever cell (`docs/decisions/2026-12-18-audited-levers-off-unless-proven.md`, held against the applied tree by
+`tests/python/test_lever_defaults.py`) plus arcint's own default-on serving knobs (`ARCINT_GREEDY_DEVICE`,
+`ARCINT_LOGITS_INPLACE`, `ARCINT_DFLASH_FEAT_DEV`, `ARCINT_ARGMAX_SIMD`) - each with the setting it resolves (on, off,
+or the number: a mode, a mask, a threshold) and the door that set it (`default`, `env` with the environment's raw
+text, or `cli`; no tracked lever carries a CLI flag today), and exits; `ARCINT_CHECK_LEVERS=1` logs the same report
+at boot, before the backend. Read-only: the report changes no lever default, writes no environment, and needs no
+model and no card. The registry's values are held against the lever cell's pins in both directions by
+`tests/python/test_lever_check_mode.py`, the resolver by `tests/test_lever_report.cpp`; no lever default changed
+(`test_lever_defaults.py`, `patch_attribution_lint.py` and `test_patch_series_order.py` stay as they were).
 NEW (speculation, opt-in): a greedy verify round's decision can come from the card instead of its 1 + K logits rows
 (0606, `ARCINT_VERIFY_WALK_DEV`): a work-group a row kernel takes the first-index argmax of every row, the first row
 where an argmax differs from the draft is the boundary, and the compact answer - the row ids, the accepted count, the

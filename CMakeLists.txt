@@ -77,6 +77,7 @@ add_library(arcint_core STATIC
   src/config.cpp
   src/util/log.cpp
   src/util/canonical_json.cpp
+  src/util/lever_report.cpp
   src/util/sha256.cpp
   src/util/utf8.cpp
   src/util/text.cpp
@@ -405,6 +406,7 @@ if(ARCINT_TESTS)
     tests/test_chat_render.cpp
     tests/test_text.cpp
     tests/test_config.cpp
+    tests/test_lever_report.cpp
     tests/test_swa_window.cpp
     tests/test_prefix_reuse.cpp
     tests/test_verify_walk.cpp
@@ -788,6 +790,18 @@ if(ARCINT_TESTS)
            COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_new_switch_defaults.py")
   set_tests_properties(new-switch-defaults PROPERTIES LABELS unit)
+
+  # TQ #302's lever check mode: the registry in src/util/lever_report.cpp against
+  # the lever cell's pins (tests/python/test_lever_defaults.py), the wiring, and
+  # the built binary's --check-levers output. Device-free: the report reads the
+  # environment and its own registry, no card, no model, and the flag answers
+  # before the engine loads, so the stub binary runs it too.
+  add_test(NAME lever-check-mode
+           COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_lever_check_mode.py"
+                   "--arcint" "$<TARGET_FILE:arcint>")
+  set_tests_properties(lever-check-mode PROPERTIES LABELS unit)
+
   add_test(NAME drafts-index
            COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_drafts_index.py")
