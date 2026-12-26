@@ -1,6 +1,6 @@
 # Patches Carried Against Pinned `llama.cpp`
 
-`arcint` builds against upstream `llama.cpp` pinned at **`74e7f44650e264c311e777cd894e24f9847dc050`** (`74e7f44`) with the **434** patches in [`patches/`](patches/) applied in byte order:
+`arcint` builds against upstream `llama.cpp` pinned at **`74e7f44650e264c311e777cd894e24f9847dc050`** (`74e7f44`) with the **435** patches in [`patches/`](patches/) applied in byte order:
 
 ```bash
 contrib/llama.cpp/apply-series.sh <llama.cpp>

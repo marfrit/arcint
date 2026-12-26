@@ -1268,6 +1268,17 @@ if(ARCINT_TESTS)
     target_compile_options(arcint-fv51 PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME fv51 COMMAND arcint-fv51)
     set_tests_properties(fv51 PROPERTIES LABELS unit)
+    # patch 0620: the FV51 OpenCL kernels' text replayed on host threads (the .cl files + the
+    # shared fv51_ops.inc text) against the CPU backend's 0616 ops, with a red build of the
+    # trellis symbol that must miss the CPU. Device-free.
+    add_executable(arcint-opencl-fv51 tests/test_opencl_fv51.cpp)
+    target_link_libraries(arcint-opencl-fv51 PRIVATE arcint_core)
+    target_include_directories(arcint-opencl-fv51 PRIVATE
+        "${ARCINT_LLAMA_DIR}/ggml/include"
+        "${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/kernels")
+    target_compile_options(arcint-opencl-fv51 PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME opencl-fv51 COMMAND arcint-opencl-fv51)
+    set_tests_properties(opencl-fv51 PROPERTIES LABELS unit)
     # patch 0211: the depth mix's TAKEN line at the FA port's level, once a process, and that
     # level one route_llama_log shows outside -v (read out of the patched tree and src/exec)
     add_test(NAME depth-mix-taken-line
